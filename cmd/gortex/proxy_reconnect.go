@@ -1,0 +1,368 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/zzet/gortex/internal/daemon"
+)
+
+// Timings of the stdio proxy's reconnect logic, one named constant each. The
+// relay and the dialer read them through proxyTimings, so tests pass their own
+// values instead of changing package state.
+const (
+	// proxyReplayHold is how long an in-flight replayable read waits for the
+	// next handoff after the daemon connection drops. It also bounds the
+	// protocol restore on a new connection.
+	proxyReplayHold = 5 * time.Second
+	// proxyWriteDeadline bounds every frame written to the daemon socket. A
+	// daemon that stops reading counts as a lost connection once it passes.
+	proxyWriteDeadline = 5 * time.Second
+	// proxyBackoffMin and proxyBackoffMax bound the dialer's delay between
+	// attempts. The delay doubles from the minimum to the maximum, and the
+	// dialer never gives up.
+	proxyBackoffMin = 250 * time.Millisecond
+	proxyBackoffMax = time.Second
+	// proxyResetCoalesce is the shortest gap between two sets of restart
+	// notifications. A trailing set always follows the last restart.
+	proxyResetCoalesce = 2 * time.Second
+	// proxyDropLogInterval limits the stderr line for host notifications
+	// dropped while the daemon is unavailable to one per kind per interval.
+	proxyDropLogInterval = 60 * time.Second
+)
+
+type proxyTimings struct {
+	replayHold      time.Duration
+	writeDeadline   time.Duration
+	backoffMin      time.Duration
+	backoffMax      time.Duration
+	resetCoalesce   time.Duration
+	dropLogInterval time.Duration
+}
+
+func defaultProxyTimings() proxyTimings {
+	return proxyTimings{
+		replayHold:      proxyReplayHold,
+		writeDeadline:   proxyWriteDeadline,
+		backoffMin:      proxyBackoffMin,
+		backoffMax:      proxyBackoffMax,
+		resetCoalesce:   proxyResetCoalesce,
+		dropLogInterval: proxyDropLogInterval,
+	}
+}
+
+// nextProxyBackoff returns the delay after a failed attempt that followed a
+// delay of current: the minimum first, then doubling up to the maximum.
+func nextProxyBackoff(current time.Duration, timings proxyTimings) time.Duration {
+	if current < timings.backoffMin {
+		return timings.backoffMin
+	}
+	next := current * 2
+	if next > timings.backoffMax {
+		next = timings.backoffMax
+	}
+	return next
+}
+
+// proxyRestoreSnapshot is the host protocol state a new daemon instance must
+// be given before the relay may use the connection.
+type proxyRestoreSnapshot struct {
+	// stateGen is the relay's protocol-state generation the snapshot was
+	// taken at. A result for an older generation is discarded.
+	stateGen    uint64
+	initialize  []byte
+	initialized []byte
+	// planning is the host's last successful planning-mode toggle.
+	planning []byte
+	// previousInstance is the daemon instance the session last used; a
+	// connection to the same instance keeps the daemon-side session.
+	previousInstance string
+}
+
+// proxyDialResult is what the dialer hands the relay: a restored client, or
+// the error of a failed attempt.
+type proxyDialResult struct {
+	stateGen uint64
+	client   *daemon.Client
+	// preserved means the daemon kept the logical session (same instance),
+	// so nothing was restored.
+	preserved bool
+	// prelude holds daemon frames that arrived during the restore, in order.
+	prelude          [][]byte
+	planningRestored bool
+	err              error
+}
+
+// proxyDialer owns dialing and protocol restore, off the relay goroutine. The
+// relay asks for a connection on want, nudges a waiting dialer on kick, and
+// receives restored clients and attempt errors on results.
+type proxyDialer struct {
+	handshake daemon.Handshake
+	dial      func(daemon.Handshake) (*daemon.Client, error)
+	timings   proxyTimings
+	// idSuffix makes restore request ids unique to this process, so they
+	// never collide with an id the host chose.
+	idSuffix string
+
+	want    chan proxyRestoreSnapshot
+	kick    chan struct{}
+	results chan proxyDialResult
+}
+
+func newProxyDialer(h daemon.Handshake, dial func(daemon.Handshake) (*daemon.Client, error), timings proxyTimings) *proxyDialer {
+	return &proxyDialer{
+		handshake: h,
+		dial:      dial,
+		timings:   timings,
+		idSuffix:  newProxyRestoreIDSuffix(),
+		want:      make(chan proxyRestoreSnapshot, 1),
+		kick:      make(chan struct{}, 1),
+		results:   make(chan proxyDialResult, 1),
+	}
+}
+
+func (d *proxyDialer) run(ctx context.Context) {
+	for {
+		var snapshot proxyRestoreSnapshot
+		select {
+		case <-ctx.Done():
+			return
+		case snapshot = <-d.want:
+		}
+		d.connect(ctx, snapshot)
+	}
+}
+
+// connect dials until it hands the relay a restored client or ctx ends. The
+// first attempt is immediate; failures back off, and a kick or a newer
+// snapshot cuts the wait short.
+func (d *proxyDialer) connect(ctx context.Context, snapshot proxyRestoreSnapshot) {
+	var delay time.Duration
+	for {
+		select {
+		case snapshot = <-d.want:
+		default:
+		}
+		result := d.attempt(snapshot)
+		if ctx.Err() != nil {
+			if result.client != nil {
+				_ = result.client.Close()
+			}
+			return
+		}
+		if result.client != nil {
+			select {
+			case newer := <-d.want:
+				// The host's protocol state changed during the restore.
+				_ = result.client.Close()
+				snapshot = newer
+				continue
+			default:
+			}
+			select {
+			case d.results <- result:
+			case <-ctx.Done():
+				_ = result.client.Close()
+			}
+			return
+		}
+		// Report the failure without waiting: the relay only uses the latest
+		// error to describe the outage.
+		select {
+		case d.results <- result:
+		default:
+		}
+		delay = nextProxyBackoff(delay, d.timings)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		case <-d.kick:
+			timer.Stop()
+		case snapshot = <-d.want:
+			timer.Stop()
+		}
+	}
+}
+
+func (d *proxyDialer) attempt(snapshot proxyRestoreSnapshot) proxyDialResult {
+	result := proxyDialResult{stateGen: snapshot.stateGen}
+	client, err := d.dial(d.handshake)
+	if err != nil {
+		result.err = err
+		return result
+	}
+	if client == nil {
+		result.err = daemon.ErrDaemonUnavailable
+		return result
+	}
+	result.preserved = proxySessionPreserved(snapshot.previousInstance, d.handshake.LogicalSessionID, client)
+	if !result.preserved {
+		prelude, planningRestored, err := restoreProxyProtocol(client, snapshot, d.idSuffix, d.timings.replayHold)
+		if err != nil {
+			_ = client.Close()
+			result.err = fmt.Errorf("restore MCP protocol state: %w", err)
+			return result
+		}
+		result.prelude = prelude
+		result.planningRestored = planningRestored
+	}
+	result.client = client
+	return result
+}
+
+// proxySessionPreserved reports whether client reached the daemon instance the
+// session last used and that instance kept the logical session.
+func proxySessionPreserved(previousInstance, logicalSessionID string, client *daemon.Client) bool {
+	return previousInstance != "" &&
+		client.Ack.DaemonInstance == previousInstance &&
+		logicalSessionID != "" &&
+		client.Ack.SessionID == logicalSessionID
+}
+
+// restoreProxyProtocol gives a new daemon instance the host's protocol state:
+// its initialize and initialized (or its server/discover), then its last
+// planning-mode toggle. The whole exchange is bounded by deadline. Frames the
+// daemon sends meanwhile are returned in order as the prelude. A rejected
+// planning toggle is not an error: planningRestored reports it, and the relay
+// treats planning mode as lost.
+func restoreProxyProtocol(client *daemon.Client, snapshot proxyRestoreSnapshot, idSuffix string, deadline time.Duration) (prelude [][]byte, planningRestored bool, err error) {
+	if len(snapshot.initialize) == 0 && len(snapshot.planning) == 0 {
+		return nil, false, nil
+	}
+	if client.Conn != nil {
+		if deadlineErr := client.Conn.SetDeadline(time.Now().Add(deadline)); deadlineErr != nil {
+			return nil, false, fmt.Errorf("set protocol restore deadline: %w", deadlineErr)
+		}
+		defer func() {
+			if clearErr := client.Conn.SetDeadline(time.Time{}); clearErr != nil && err == nil {
+				err = fmt.Errorf("clear protocol restore deadline: %w", clearErr)
+			}
+		}()
+	}
+
+	if len(snapshot.initialize) > 0 {
+		response, frames, callErr := proxyRestoreCall(client, snapshot.initialize, "gortex-reconnect-initialize-"+idSuffix)
+		prelude = append(prelude, frames...)
+		if callErr != nil {
+			return prelude, false, callErr
+		}
+		if rejected := jsonRPCErrorText(response); rejected != "" {
+			return prelude, false, fmt.Errorf("initialize rejected: %s", rejected)
+		}
+		initialized := bytes.TrimSpace(snapshot.initialized)
+		if len(initialized) == 0 && peekFrameMethod(snapshot.initialize) != "server/discover" {
+			initialized = []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+		}
+		if len(initialized) > 0 {
+			if writeErr := client.WriteMCPFrame(initialized); writeErr != nil {
+				return prelude, false, writeErr
+			}
+		}
+	}
+
+	if len(snapshot.planning) > 0 {
+		response, frames, callErr := proxyRestoreCall(client, snapshot.planning, "gortex-reconnect-planning-"+idSuffix)
+		prelude = append(prelude, frames...)
+		if callErr != nil {
+			return prelude, false, callErr
+		}
+		planningRestored = proxyToolCallSucceeded(response)
+	}
+	return prelude, planningRestored, nil
+}
+
+// proxyRestoreCall sends frame under the restore id and reads until the
+// matching response. Notifications and server-initiated requests may legally
+// arrive first; they are returned in order so the host still receives them.
+func proxyRestoreCall(client *daemon.Client, frame []byte, id string) (response []byte, prelude [][]byte, err error) {
+	request, key, err := proxyFrameWithID(frame, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := client.WriteMCPFrame(request); err != nil {
+		return nil, nil, err
+	}
+	for {
+		response, err = client.ReadMCPFrame()
+		if err != nil {
+			return nil, prelude, err
+		}
+		if gotKey, ok := responseIDKey(response); ok && gotKey == key {
+			return response, prelude, nil
+		}
+		prelude = append(prelude, response)
+	}
+}
+
+// proxyFrameWithID returns frame with its id replaced, and the canonical key
+// of the new id.
+func proxyFrameWithID(frame []byte, id string) ([]byte, string, error) {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(frame, &envelope); err != nil {
+		return nil, "", err
+	}
+	rawID, err := json.Marshal(id)
+	if err != nil {
+		return nil, "", err
+	}
+	envelope["id"] = rawID
+	out, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, "", err
+	}
+	key, ok := canonicalJSONRPCID(rawID)
+	if !ok {
+		return nil, "", fmt.Errorf("invalid restore request id %q", id)
+	}
+	return out, key, nil
+}
+
+// jsonRPCErrorText returns the raw error member of a JSON-RPC response, or ""
+// when it has none.
+func jsonRPCErrorText(response []byte) string {
+	var envelope struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(response, &envelope) != nil {
+		return "invalid response"
+	}
+	raw := bytes.TrimSpace(envelope.Error)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return ""
+	}
+	return string(raw)
+}
+
+// proxyToolCallSucceeded reports whether a tools/call response carries a
+// result that is not a tool error.
+func proxyToolCallSucceeded(response []byte) bool {
+	var envelope struct {
+		Error  json.RawMessage `json:"error"`
+		Result *struct {
+			IsError bool `json:"isError"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(response, &envelope) != nil {
+		return false
+	}
+	if raw := bytes.TrimSpace(envelope.Error); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+		return false
+	}
+	return envelope.Result != nil && !envelope.Result.IsError
+}
+
+func newProxyRestoreIDSuffix() string {
+	var raw [6]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(raw[:])
+}

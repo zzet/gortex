@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -72,23 +73,12 @@ func TestRelayProxySessionReplaysSafeReadAfterDaemonRestart(t *testing.T) {
 }
 
 func TestRelayProxySessionKeepsTransportAfterEditingContextInterruptedByRestart(t *testing.T) {
-	oldDial := dialDaemon
-	oldWindow := proxyDialRetryWindow
-	oldInterval := proxyDialRetryInterval
-	t.Cleanup(func() {
-		dialDaemon = oldDial
-		proxyDialRetryWindow = oldWindow
-		proxyDialRetryInterval = oldInterval
-	})
-	proxyDialRetryWindow = 10 * time.Millisecond
-	proxyDialRetryInterval = time.Millisecond
-
 	initialClient, initialDaemon := testDaemonPipe()
 	recoveredClient, recoveredDaemon := testDaemonPipe()
 	recoveredClient.Ack.DaemonInstance = "daemon-instance-b"
 	var daemonRecovered atomic.Bool
 	var recoveredClientTaken atomic.Bool
-	dialDaemon = func(daemon.Handshake) (*daemon.Client, error) {
+	dial := func(daemon.Handshake) (*daemon.Client, error) {
 		if !daemonRecovered.Load() {
 			return nil, daemon.ErrDaemonUnavailable
 		}
@@ -102,9 +92,12 @@ func TestRelayProxySessionKeepsTransportAfterEditingContextInterruptedByRestart(
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
 	var stderr bytes.Buffer
+	cfg := testRelayConfig(initialClient, stdinR, stdoutW, &stderr, dial)
+	// The interrupted read waits this long for a daemon to come back.
+	cfg.timings.replayHold = 20 * time.Millisecond
 	done := make(chan error, 1)
 	go func() {
-		done <- relayProxySession(ctx, testProxyHandshake(), initialClient, stdinR, stdoutW, &stderr, nil, nil)
+		done <- relayProxySessionWithConfig(ctx, cfg)
 	}()
 
 	interrupted := []byte(`{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"read","arguments":{"operation":"editing_context","target":{"file":"internal/mcp/tools_explore.go"},"context":{"compress_bodies":true}}}}` + "\n")
@@ -115,12 +108,13 @@ func TestRelayProxySessionKeepsTransportAfterEditingContextInterruptedByRestart(
 	if err := initialDaemon.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// No daemon came back within the replay hold: the read fails, retryable.
 	assertTestResponse(t, mustReadTestFrame(t, stdoutR), 41, true)
 	assertRelayRunning(t, done)
 
+	// The proxy reconnects in the background and reports the new daemon
+	// instance before the host sends anything.
 	daemonRecovered.Store(true)
-	restartTrigger := []byte(`{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"read","arguments":{"operation":"editing_context","target":{"file":"internal/mcp/facade_tools.go"},"context":{"compress_bodies":true}}}}` + "\n")
-	mustWriteTestFrame(t, stdinW, restartTrigger)
 	warning := mustReadTestFrame(t, stdoutR)
 	var notification struct {
 		Method string `json:"method"`
@@ -140,22 +134,17 @@ func TestRelayProxySessionKeepsTransportAfterEditingContextInterruptedByRestart(
 	if err := json.Unmarshal(listChanged, &listNotification); err != nil || listNotification.Method != "notifications/tools/list_changed" {
 		t.Fatalf("missing tools/list_changed after restart: %s (%v)", listChanged, err)
 	}
-	resetError := mustReadTestFrame(t, stdoutR)
-	assertTestResponse(t, resetError, 42, true)
-	if !bytes.Contains(resetError, []byte(`"session_reset":true`)) {
-		t.Fatalf("restart error is not machine-detectable: %s", resetError)
-	}
 	assertRelayRunning(t, done)
 
-	// The request that discovers a new daemon instance is deliberately not
-	// forwarded. An explicit retry succeeds on the same host stdio transport.
-	retry := []byte(`{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"read","arguments":{"operation":"editing_context","target":{"file":"internal/mcp/facade_tools.go"},"context":{"compress_bodies":true}}}}` + "\n")
-	mustWriteTestFrame(t, stdinW, retry)
-	if got := mustReadTestFrame(t, recoveredDaemon); !bytes.Equal(got, retry) {
-		t.Fatalf("post-restart retry mismatch:\n got %s\nwant %s", got, retry)
+	// The next read goes to the new daemon instance on the same host stdio
+	// transport.
+	next := []byte(`{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"read","arguments":{"operation":"editing_context","target":{"file":"internal/mcp/facade_tools.go"},"context":{"compress_bodies":true}}}}` + "\n")
+	mustWriteTestFrame(t, stdinW, next)
+	if got := mustReadTestFrame(t, recoveredDaemon); !bytes.Equal(got, next) {
+		t.Fatalf("post-restart read mismatch:\n got %s\nwant %s", got, next)
 	}
-	mustWriteTestFrame(t, recoveredDaemon, []byte(`{"jsonrpc":"2.0","id":43,"result":{"content":[]}}`+"\n"))
-	assertTestResponse(t, mustReadTestFrame(t, stdoutR), 43, false)
+	mustWriteTestFrame(t, recoveredDaemon, []byte(`{"jsonrpc":"2.0","id":42,"result":{"content":[]}}`+"\n"))
+	assertTestResponse(t, mustReadTestFrame(t, stdoutR), 42, false)
 	assertRelayRunning(t, done)
 
 	cancel()
@@ -165,24 +154,11 @@ func TestRelayProxySessionKeepsTransportAfterEditingContextInterruptedByRestart(
 }
 
 func TestRelayProxySessionKeepsTransportAcrossUnavailableDaemon(t *testing.T) {
-	oldDial := dialDaemon
-	oldWindow := proxyDialRetryWindow
-	oldInterval := proxyDialRetryInterval
-	t.Cleanup(func() {
-		dialDaemon = oldDial
-		proxyDialRetryWindow = oldWindow
-		proxyDialRetryInterval = oldInterval
-	})
-	proxyDialRetryWindow = 10 * time.Millisecond
-	proxyDialRetryInterval = time.Millisecond
-
 	initialClient, initialDaemon := testDaemonPipe()
 	recoveredClient, recoveredDaemon := testDaemonPipe()
 	var daemonRecovered atomic.Bool
-	var dialCalls atomic.Int32
 	var recoveredClientTaken atomic.Bool
-	dialDaemon = func(daemon.Handshake) (*daemon.Client, error) {
-		dialCalls.Add(1)
+	dial := func(daemon.Handshake) (*daemon.Client, error) {
 		if !daemonRecovered.Load() {
 			return nil, daemon.ErrDaemonUnavailable
 		}
@@ -195,10 +171,10 @@ func TestRelayProxySessionKeepsTransportAcrossUnavailableDaemon(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
-	var stderr bytes.Buffer
+	stderr := &lockedBuffer{}
 	done := make(chan error, 1)
 	go func() {
-		done <- relayProxySession(ctx, testProxyHandshake(), initialClient, stdinR, stdoutW, &stderr, nil, nil)
+		done <- relayProxySessionWithConfig(ctx, testRelayConfig(initialClient, stdinR, stdoutW, stderr, dial))
 	}()
 
 	mutation := []byte(`{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"edit","arguments":{"operation":"file"}}}` + "\n")
@@ -211,9 +187,6 @@ func TestRelayProxySessionKeepsTransportAcrossUnavailableDaemon(t *testing.T) {
 	}
 	mutationError := mustReadTestFrame(t, stdoutR)
 	assertNullIDError(t, mutationError, false, true)
-	if got := dialCalls.Load(); got != 0 {
-		t.Fatalf("mutation was replayed: dial calls = %d, want 0", got)
-	}
 	assertRelayRunning(t, done)
 
 	// Notifications never receive synthetic JSON-RPC responses. While the
@@ -227,9 +200,14 @@ func TestRelayProxySessionKeepsTransportAcrossUnavailableDaemon(t *testing.T) {
 	assertTestResponse(t, unavailableError, 11, true)
 	assertRelayRunning(t, done)
 
+	// The same daemon instance comes back; the session is preserved, so the
+	// reconnect is silent on stdout.
 	daemonRecovered.Store(true)
+	waitForLockedBuffer(t, stderr, "reconnected to daemon")
 	recovered := []byte(`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"search","arguments":{"operation":"symbols","query":"y"}}}` + "\n")
 	mustWriteTestFrame(t, stdinW, recovered)
+	// The first frame the recovered daemon sees is the new request: the
+	// interrupted mutation was sent exactly once, to the old connection.
 	if got := mustReadTestFrame(t, recoveredDaemon); !bytes.Equal(got, recovered) {
 		t.Fatalf("post-restart request mismatch or earlier unsafe frame replayed:\n got %s\nwant %s", got, recovered)
 	}
@@ -245,12 +223,13 @@ func TestRelayProxySessionKeepsTransportAcrossUnavailableDaemon(t *testing.T) {
 }
 
 func TestRelayProxySessionZeroByteMutationIsRetryableButNotReplayed(t *testing.T) {
-	oldDial := dialDaemon
-	t.Cleanup(func() { dialDaemon = oldDial })
-	var dialCalls atomic.Int32
-	dialDaemon = func(daemon.Handshake) (*daemon.Client, error) {
-		dialCalls.Add(1)
-		return nil, daemon.ErrDaemonUnavailable
+	recoveredClient, recoveredDaemon := testDaemonPipe()
+	var taken atomic.Bool
+	dial := func(daemon.Handshake) (*daemon.Client, error) {
+		if taken.Swap(true) {
+			return nil, daemon.ErrDaemonUnavailable
+		}
+		return recoveredClient, nil
 	}
 
 	conn := &zeroWriteConn{closed: make(chan struct{})}
@@ -264,9 +243,10 @@ func TestRelayProxySessionZeroByteMutationIsRetryableButNotReplayed(t *testing.T
 	ctx, cancel := context.WithCancel(context.Background())
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
+	stderr := &lockedBuffer{}
 	done := make(chan error, 1)
 	go func() {
-		done <- relayProxySession(ctx, testProxyHandshake(), initial, stdinR, stdoutW, io.Discard, nil, nil)
+		done <- relayProxySessionWithConfig(ctx, testRelayConfig(initial, stdinR, stdoutW, stderr, dial))
 	}()
 
 	request := []byte(`{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"edit"}}` + "\n")
@@ -287,13 +267,23 @@ func TestRelayProxySessionZeroByteMutationIsRetryableButNotReplayed(t *testing.T
 	if envelope.ID != 30 || !envelope.Error.Data.Retryable || envelope.Error.Data.DeliveryUnknown {
 		t.Fatalf("zero-byte mutation response = %s", response)
 	}
-	if dialCalls.Load() != 0 {
-		t.Fatalf("zero-byte mutation was auto-replayed: dial calls=%d", dialCalls.Load())
+	assertRelayRunning(t, done)
+
+	// The proxy reconnects in the background, but the mutation is not
+	// re-sent: the first frame on the new connection is the next request.
+	waitForLockedBuffer(t, stderr, "reconnected to daemon")
+	probe := []byte(`{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"read"}}` + "\n")
+	mustWriteTestFrame(t, stdinW, probe)
+	if got := mustReadTestFrame(t, recoveredDaemon); !bytes.Equal(got, probe) {
+		t.Fatalf("zero-byte mutation was auto-replayed: first frame after reconnect = %s", got)
 	}
+	mustWriteTestFrame(t, recoveredDaemon, []byte(`{"jsonrpc":"2.0","id":31,"result":{"content":[]}}`+"\n"))
+	assertTestResponse(t, mustReadTestFrame(t, stdoutR), 31, false)
 	assertRelayRunning(t, done)
 
 	cancel()
 	_ = stdinW.Close()
+	_ = recoveredDaemon.Close()
 	waitRelay(t, done)
 }
 
@@ -332,15 +322,14 @@ func (c *deadlineErrorConn) SetDeadline(deadline time.Time) error {
 
 func TestRestoreProtocolStateRejectsDeadlineFailures(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	initialize := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	snapshot := proxyRestoreSnapshot{initialize: []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)}
 	t.Run("set", func(t *testing.T) {
 		sentinel := errors.New("set deadline")
 		proxyConn, daemonConn := net.Pipe()
 		defer proxyConn.Close()
 		defer daemonConn.Close()
 		client := &daemon.Client{Conn: &deadlineErrorConn{Conn: proxyConn, setErr: sentinel}}
-		state := &proxyRelayState{initialize: initialize}
-		if err := state.restoreProtocolState(client); !errors.Is(err, sentinel) {
+		if _, _, err := restoreProxyProtocol(client, snapshot, "test", proxyReplayHold); !errors.Is(err, sentinel) {
 			t.Fatalf("restore error = %v, want wrapped set-deadline error", err)
 		}
 	})
@@ -350,8 +339,7 @@ func TestRestoreProtocolStateRejectsDeadlineFailures(t *testing.T) {
 		client, cleanup := testProtocolRestoreClient(t)
 		defer cleanup()
 		client.Conn = &deadlineErrorConn{Conn: client.Conn, clearErr: sentinel}
-		state := &proxyRelayState{initialize: initialize}
-		if err := state.restoreProtocolState(client); !errors.Is(err, sentinel) {
+		if _, _, err := restoreProxyProtocol(client, snapshot, "test", proxyReplayHold); !errors.Is(err, sentinel) {
 			t.Fatalf("restore error = %v, want wrapped clear-deadline error", err)
 		}
 	})
@@ -366,12 +354,18 @@ func TestRestoreProtocolStateForwardsInterleavedNotification(t *testing.T) {
 	daemonSide := &daemon.Client{Conn: daemonConn}
 	initialize := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
 	notification := []byte(`{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`)
-	response := []byte(`{"jsonrpc":"2.0","id":"gortex-reconnect-initialize","result":{"protocolVersion":"2025-06-18"}}`)
-	var stdout bytes.Buffer
 
 	done := make(chan error, 1)
 	go func() {
-		if _, err := daemonSide.ReadMCPFrame(); err != nil {
+		request, err := daemonSide.ReadMCPFrame()
+		if err != nil {
+			done <- err
+			return
+		}
+		var envelope struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if err := json.Unmarshal(request, &envelope); err != nil {
 			done <- err
 			return
 		}
@@ -379,43 +373,35 @@ func TestRestoreProtocolStateForwardsInterleavedNotification(t *testing.T) {
 			done <- err
 			return
 		}
+		response := []byte(`{"jsonrpc":"2.0","id":` + string(envelope.ID) + `,"result":{"protocolVersion":"2025-06-18"}}`)
 		if err := daemonSide.WriteMCPFrame(response); err != nil {
 			done <- err
 			return
 		}
-		_, err := daemonSide.ReadMCPFrame() // notifications/initialized
+		_, err = daemonSide.ReadMCPFrame() // notifications/initialized
 		done <- err
 	}()
 
-	state := &proxyRelayState{initialize: initialize, stdout: &stdout}
-	if err := state.restoreProtocolState(client); err != nil {
+	prelude, _, err := restoreProxyProtocol(client, proxyRestoreSnapshot{initialize: initialize}, "test", proxyReplayHold)
+	if err != nil {
 		t.Fatalf("restore protocol state: %v", err)
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("daemon side: %v", err)
 	}
-	if got := bytes.TrimSpace(stdout.Bytes()); !bytes.Equal(got, notification) {
-		t.Fatalf("forwarded frame = %s, want %s", got, notification)
+	// The interleaved frame is handed to the relay, which writes it to the
+	// host before anything else from the new connection.
+	if len(prelude) != 1 || !bytes.Equal(bytes.TrimSpace(prelude[0]), notification) {
+		t.Fatalf("prelude = %q, want [%s]", prelude, notification)
 	}
 }
 
 func TestRelayProxySessionReportsDaemonProcessReset(t *testing.T) {
-	oldDial := dialDaemon
-	oldWindow := proxyDialRetryWindow
-	oldInterval := proxyDialRetryInterval
-	t.Cleanup(func() {
-		dialDaemon = oldDial
-		proxyDialRetryWindow = oldWindow
-		proxyDialRetryInterval = oldInterval
-	})
-	proxyDialRetryWindow = 20 * time.Millisecond
-	proxyDialRetryInterval = time.Millisecond
-
 	initialClient, initialDaemon := testDaemonPipe()
 	recoveredClient, recoveredDaemon := testDaemonPipe()
 	recoveredClient.Ack.DaemonInstance = "daemon-instance-b"
 	var taken atomic.Bool
-	dialDaemon = func(daemon.Handshake) (*daemon.Client, error) {
+	dial := func(daemon.Handshake) (*daemon.Client, error) {
 		if taken.Swap(true) {
 			return nil, daemon.ErrDaemonUnavailable
 		}
@@ -428,17 +414,15 @@ func TestRelayProxySessionReportsDaemonProcessReset(t *testing.T) {
 	var stderr bytes.Buffer
 	done := make(chan error, 1)
 	go func() {
-		done <- relayProxySession(ctx, testProxyHandshake(), initialClient, stdinR, stdoutW, &stderr, nil, nil)
+		done <- relayProxySessionWithConfig(ctx, testRelayConfig(initialClient, stdinR, stdoutW, &stderr, dial))
 	}()
 
-	// Disconnect without an in-flight request, then let the next call trigger
-	// a reconnect to a different daemon process.
+	// Disconnect without an in-flight request. The proxy reconnects to a
+	// different daemon process in the background and reports the reset
+	// without waiting for the host's next call.
 	if err := initialDaemon.Close(); err != nil {
 		t.Fatal(err)
 	}
-	request := []byte(`{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"search"}}` + "\n")
-	mustWriteTestFrame(t, stdinW, request)
-
 	warning := mustReadTestFrame(t, stdoutR)
 	var notification struct {
 		Method string `json:"method"`
@@ -458,19 +442,13 @@ func TestRelayProxySessionReportsDaemonProcessReset(t *testing.T) {
 	if err := json.Unmarshal(listChanged, &listNotification); err != nil || listNotification.Method != "notifications/tools/list_changed" {
 		t.Fatalf("missing tools/list_changed after reset: %s (%v)", listChanged, err)
 	}
-	resetError := mustReadTestFrame(t, stdoutR)
-	assertNullIDError(t, resetError, true, false)
-	if bytes.Contains(resetError, []byte(`"session_reset":true`)) == false {
-		t.Fatalf("reset error is not machine-detectable: %s", resetError)
-	}
 	assertRelayRunning(t, done)
 
-	// The triggering request was not executed. A later, explicit retry uses
-	// the fresh daemon session normally.
-	retry := []byte(`{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"search"}}` + "\n")
-	mustWriteTestFrame(t, stdinW, retry)
-	if got := mustReadTestFrame(t, recoveredDaemon); !bytes.Equal(got, retry) {
-		t.Fatalf("fresh-session retry mismatch:\n got %s\nwant %s", got, retry)
+	// The next call uses the fresh daemon session normally.
+	next := []byte(`{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"search"}}` + "\n")
+	mustWriteTestFrame(t, stdinW, next)
+	if got := mustReadTestFrame(t, recoveredDaemon); !bytes.Equal(got, next) {
+		t.Fatalf("fresh-session call mismatch:\n got %s\nwant %s", got, next)
 	}
 	mustWriteTestFrame(t, recoveredDaemon, []byte(`{"jsonrpc":"2.0","id":22,"result":{}}`+"\n"))
 	assertTestResponse(t, mustReadTestFrame(t, stdoutR), 22, false)
@@ -490,13 +468,11 @@ func TestRelayProxySessionDoesNotReplayCompletedRequestAfterDisconnect(t *testin
 		{name: "canceled", response: `{"jsonrpc":"2.0","id":1,"error":{"code":-32800,"message":"context canceled"}}` + "\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			oldDial := dialDaemon
-			t.Cleanup(func() { dialDaemon = oldDial })
 			initialClient, initialDaemon := testDaemonPipe()
 			recoveredClient, recoveredDaemon := testDaemonPipe()
 			recoveredClient.Ack.DaemonInstance = "daemon-instance-b"
 			var dialCalls atomic.Int32
-			dialDaemon = func(daemon.Handshake) (*daemon.Client, error) {
+			dial := func(daemon.Handshake) (*daemon.Client, error) {
 				dialCalls.Add(1)
 				return recoveredClient, nil
 			}
@@ -506,7 +482,7 @@ func TestRelayProxySessionDoesNotReplayCompletedRequestAfterDisconnect(t *testin
 			stdout := bufio.NewReader(stdoutR)
 			done := make(chan error, 1)
 			go func() {
-				done <- relayProxySession(ctx, testProxyHandshake(), initialClient, stdinR, stdoutW, io.Discard, nil, nil)
+				done <- relayProxySessionWithConfig(ctx, testRelayConfig(initialClient, stdinR, stdoutW, io.Discard, dial))
 			}()
 			defer func() {
 				// Keep relay I/O valid until genuine stdin EOF has stopped and
@@ -540,8 +516,6 @@ func TestRelayProxySessionDoesNotReplayCompletedRequestAfterDisconnect(t *testin
 			if err := initialDaemon.Close(); err != nil {
 				t.Fatal(err)
 			}
-			trigger := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read"}}` + "\n")
-			mustWriteTestFrame(t, stdinW, trigger)
 			warning := mustReadTestFrame(t, stdout)
 			if !jsonFrameMethod(warning, "notifications/message") || !bytes.Contains(warning, []byte(`"gortex_session_reset"`)) {
 				t.Fatalf("expected reset warning before any replay: %s", warning)
@@ -549,18 +523,13 @@ func TestRelayProxySessionDoesNotReplayCompletedRequestAfterDisconnect(t *testin
 			if got := mustReadTestFrame(t, stdout); !jsonFrameMethod(got, "notifications/tools/list_changed") {
 				t.Fatalf("expected tools/list_changed: %s", got)
 			}
-			reset := mustReadTestFrame(t, stdout)
-			assertTestResponse(t, reset, 2, true)
-			if !bytes.Contains(reset, []byte(`"session_reset":true`)) {
-				t.Fatalf("expected reset error for the new request: %s", reset)
+			next := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read"}}` + "\n")
+			mustWriteTestFrame(t, stdinW, next)
+			if got := mustReadTestFrame(t, recoveredDaemon); !bytes.Equal(got, next) {
+				t.Fatalf("completed request replayed instead of the next call: %s", got)
 			}
-			retry := []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read"}}` + "\n")
-			mustWriteTestFrame(t, stdinW, retry)
-			if got := mustReadTestFrame(t, recoveredDaemon); !bytes.Equal(got, retry) {
-				t.Fatalf("completed request replayed instead of explicit retry: %s", got)
-			}
-			mustWriteTestFrame(t, recoveredDaemon, []byte(`{"jsonrpc":"2.0","id":3,"result":{}}`+"\n"))
-			assertTestResponse(t, mustReadTestFrame(t, stdout), 3, false)
+			mustWriteTestFrame(t, recoveredDaemon, []byte(`{"jsonrpc":"2.0","id":2,"result":{}}`+"\n"))
+			assertTestResponse(t, mustReadTestFrame(t, stdout), 2, false)
 			if got := dialCalls.Load(); got != 1 {
 				t.Fatalf("dial calls = %d, want 1", got)
 			}
@@ -646,6 +615,61 @@ const (
 	testLogicalSessionID = "0123456789abcdef0123456789abcdef"
 	testDaemonInstance   = "daemon-instance-a"
 )
+
+// testProxyTimings keeps relay tests fast: the dialer retries within
+// milliseconds and restart notifications are never coalesced.
+func testProxyTimings() proxyTimings {
+	return proxyTimings{
+		replayHold:      time.Second,
+		writeDeadline:   time.Second,
+		backoffMin:      time.Millisecond,
+		backoffMax:      5 * time.Millisecond,
+		resetCoalesce:   0,
+		dropLogInterval: time.Minute,
+	}
+}
+
+func testRelayConfig(initial *daemon.Client, stdin io.Reader, stdout, stderr io.Writer, dial func(daemon.Handshake) (*daemon.Client, error)) proxyRelayConfig {
+	return proxyRelayConfig{
+		handshake: testProxyHandshake(),
+		initial:   initial,
+		stdin:     stdin,
+		stdout:    stdout,
+		stderr:    stderr,
+		dial:      dial,
+		timings:   testProxyTimings(),
+	}
+}
+
+// lockedBuffer is a stderr sink a test can read while the relay writes it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func waitForLockedBuffer(t *testing.T, b *lockedBuffer, want string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(b.String(), want) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("stderr never contained %q:\n%s", want, b.String())
+}
 
 func testProxyHandshake() daemon.Handshake {
 	return daemon.Handshake{

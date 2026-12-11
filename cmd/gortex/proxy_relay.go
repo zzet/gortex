@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/zzet/gortex/internal/daemon"
@@ -19,9 +21,23 @@ const (
 	proxySessionResetCode      = -32097
 )
 
-var proxyReinitializeTimeout = 5 * time.Second
+// proxyToolsListChangedFrame tells the host to re-read tools/list.
+const proxyToolsListChangedFrame = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n"
+
+// proxyPlanningModeLost names planning mode in the lost-state list when a new
+// daemon instance rejected the replayed planning-mode toggle.
+const proxyPlanningModeLost = "planning mode"
 
 type proxyFrameEvent struct {
+	frame []byte
+	err   error
+}
+
+// proxyDaemonEvent is one frame or read error from a daemon connection,
+// tagged with the connection's generation so events from a replaced
+// connection are dropped.
+type proxyDaemonEvent struct {
+	gen   uint64
 	frame []byte
 	err   error
 }
@@ -33,8 +49,35 @@ type proxyPendingRequest struct {
 	idempotent             bool
 	definitelyNotDelivered bool
 	replayed               bool
+	// tool is the tool name of a tools/call request, "" for other methods.
+	tool string
+	// planningToggle marks a tools/call that switches planning mode.
+	planningToggle bool
+	// resetNote asks for the daemon-restart note to be added to the result.
+	resetNote bool
+	// parkedUntil is set while a replayable read waits for a handoff after
+	// the connection that carried it dropped.
+	parkedUntil time.Time
 }
 
+// proxyRelayConfig is everything one relay session needs. dial and timings
+// default to the package dialer and the named timing constants.
+type proxyRelayConfig struct {
+	handshake daemon.Handshake
+	initial   *daemon.Client
+	stdin     io.Reader
+	stdout    io.Writer
+	stderr    io.Writer
+	surface   *gortexmcp.ToolSurface
+	orphan    <-chan struct{}
+	clientCWD clientCWDProbe
+	dial      func(daemon.Handshake) (*daemon.Client, error)
+	timings   proxyTimings
+}
+
+// proxyRelayState is owned by the relay goroutine. It never dials and never
+// blocks on the daemon for longer than one frame's write deadline; the dialer
+// connects and restores in the background and hands over finished clients.
 type proxyRelayState struct {
 	ctx       context.Context
 	handshake daemon.Handshake
@@ -44,15 +87,53 @@ type proxyRelayState struct {
 	// clientCWD reports the host's current directory for stamping onto each
 	// tools/call (see stampClientCWD). Nil disables stamping.
 	clientCWD clientCWDProbe
+	timings   proxyTimings
+	dialer    *proxyDialer
 
 	client *daemon.Client
-	// connCancel stops the reader of the current daemon connection.
-	connCancel     context.CancelFunc
-	responses      <-chan proxyFrameEvent
+	// connGen identifies the current connection; daemon events carry the
+	// generation of the connection they were read from.
+	connGen    uint64
+	connCancel context.CancelFunc
+	events     chan proxyDaemonEvent
+	// everConnected is false until the first connection, so the first
+	// connect after a cold start is not reported as a restart.
+	everConnected bool
+	// lastErr is the latest connection loss or failed attempt, used to
+	// describe the outage in -32098 replies.
+	lastErr error
+
 	pending        map[string]*proxyPendingRequest
 	daemonInstance string
-	initialize     []byte
-	initialized    []byte
+
+	// stateGen counts changes to the protocol state below; a restored client
+	// for an older generation is discarded.
+	stateGen    uint64
+	initialize  []byte
+	initialized []byte
+	planning    []byte
+
+	// sessionWrites names the tools whose successful calls left session
+	// state on the current daemon instance that a new instance cannot get
+	// back (see proxySessionStateTool).
+	sessionWrites map[string]bool
+	// fenceLost is non-empty while the write fence is armed: the next
+	// mutating call is refused once with -32097, naming this lost state.
+	fenceLost []string
+	// The first forwarded tools/call result after a restart carries a note
+	// naming what was lost and what was restored.
+	noteArmed    bool
+	noteLost     []string
+	noteRestored bool
+
+	parkTimer *time.Timer
+
+	lastResetAt  time.Time
+	resetPending bool
+	resetFrom    string
+	resetTimer   *time.Timer
+
+	dropLogged map[string]time.Time
 }
 
 func relayProxySession(
@@ -80,25 +161,57 @@ func relayProxySessionWithClientCWD(
 	orphan <-chan struct{},
 	clientCWD clientCWDProbe,
 ) error {
-	relayCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	state := &proxyRelayState{
-		ctx:       relayCtx,
+	return relayProxySessionWithConfig(ctx, proxyRelayConfig{
 		handshake: h,
+		initial:   initial,
+		stdin:     stdin,
 		stdout:    stdout,
 		stderr:    stderr,
 		surface:   surface,
+		orphan:    orphan,
 		clientCWD: clientCWD,
-		pending:   make(map[string]*proxyPendingRequest),
+		dial:      dialDaemon,
+		timings:   defaultProxyTimings(),
+	})
+}
+
+// relayProxySessionWithConfig relays one MCP stdio session to the daemon. It
+// returns only on stdin EOF, orphan detection, context cancellation, or a
+// stdout write error; a lost daemon is reconnected in the background.
+func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) error {
+	relayCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	dial := cfg.dial
+	if dial == nil {
+		dial = dialDaemon
 	}
-	state.attach(initial)
-	if initial != nil {
-		state.daemonInstance = initial.Ack.DaemonInstance
+	state := &proxyRelayState{
+		ctx:           relayCtx,
+		handshake:     cfg.handshake,
+		stdout:        cfg.stdout,
+		stderr:        cfg.stderr,
+		surface:       cfg.surface,
+		clientCWD:     cfg.clientCWD,
+		timings:       cfg.timings,
+		dialer:        newProxyDialer(cfg.handshake, dial, cfg.timings),
+		events:        make(chan proxyDaemonEvent, 16),
+		pending:       make(map[string]*proxyPendingRequest),
+		sessionWrites: make(map[string]bool),
+		dropLogged:    make(map[string]time.Time),
 	}
+	go state.dialer.run(relayCtx)
+	defer state.stopTimers()
 	defer state.closeClient()
 
-	inbound := streamProxyFrames(relayCtx, stdin)
+	if cfg.initial != nil {
+		state.install(cfg.initial)
+		state.daemonInstance = cfg.initial.Ack.DaemonInstance
+	} else {
+		state.requestConnect()
+	}
+
+	inbound := streamProxyFrames(relayCtx, cfg.stdin)
 	for {
 		select {
 		case event, ok := <-inbound:
@@ -111,81 +224,33 @@ func relayProxySessionWithClientCWD(
 				}
 				return event.err
 			}
-			if state.surface != nil && state.surface.Active() {
-				if reply, gated := gateToolCallFrame(event.frame, state.surface); gated {
-					if _, err := writeProxyFrame(state.stdout, reply); err != nil {
-						return err
-					}
-					continue
-				}
-			}
-
-			if state.client == nil {
-				preserved, err := state.connect()
-				if err != nil {
-					if state.ctx.Err() != nil {
-						return nil
-					}
-					if err := state.replyUnavailable(event.frame, err); err != nil {
-						return err
-					}
-					continue
-				}
-				if !preserved {
-					if err := state.replySessionReset(event.frame); err != nil {
-						return err
-					}
-					continue
-				}
-			}
-
-			event.frame = stampClientCWD(event.frame, liveClientCWD(state.clientCWD))
-			state.noteProtocolFrame(event.frame)
-			pending, hasID := pendingRequest(event.frame)
-			if hasID {
-				state.pending[pending.key] = pending
-			}
-			n, writeErr := writeProxyFrame(state.client.Conn, event.frame)
-			if writeErr == nil {
-				continue
-			}
-			if hasID && n == 0 {
-				// No byte reached the old socket. Mutations are still never
-				// replayed automatically, but the error may tell the host that an
-				// explicit retry is safe.
-				pending.definitelyNotDelivered = true
-			}
-			if err := state.recover(writeErr); err != nil {
+			if err := state.handleHostFrame(event.frame); err != nil {
 				return err
 			}
 
-		case event, ok := <-state.responses:
-			if !ok {
-				if state.client != nil {
-					if err := state.recover(io.EOF); err != nil {
-						return err
-					}
-				}
-				continue
-			}
-			if event.err != nil {
-				if err := state.recover(event.err); err != nil {
-					return err
-				}
-				continue
-			}
-			if key, ok := responseIDKey(event.frame); ok {
-				delete(state.pending, key)
-			}
-			out := event.frame
-			if state.surface != nil && state.surface.Active() {
-				out = filterToolsListFrame(out, state.surface)
-			}
-			if _, err := writeProxyFrame(state.stdout, out); err != nil {
+		case event := <-state.events:
+			if err := state.handleDaemonEvent(event); err != nil {
 				return err
 			}
 
-		case <-orphan:
+		case result := <-state.dialer.results:
+			if err := state.handleDialResult(result); err != nil {
+				return err
+			}
+
+		case <-timerChan(state.parkTimer):
+			state.parkTimer = nil
+			if err := state.expireParked(); err != nil {
+				return err
+			}
+
+		case <-timerChan(state.resetTimer):
+			state.resetTimer = nil
+			if err := state.flushReset(); err != nil {
+				return err
+			}
+
+		case <-cfg.orphan:
 			return nil
 		case <-ctx.Done():
 			return nil
@@ -193,48 +258,203 @@ func relayProxySessionWithClientCWD(
 	}
 }
 
-func (s *proxyRelayState) attach(client *daemon.Client) {
-	s.client = client
-	if client == nil || client.Conn == nil {
-		s.responses = nil
-		return
+func timerChan(t *time.Timer) <-chan time.Time {
+	if t == nil {
+		return nil
 	}
-	connCtx, cancel := context.WithCancel(s.ctx)
-	s.connCancel = cancel
-	s.responses = streamDaemonFrames(connCtx, client)
+	return t.C
 }
 
-func (s *proxyRelayState) connect() (bool, error) {
-	client, _, err := dialDaemonWithRetry(s.ctx, s.handshake)
-	if client == nil {
-		if err == nil {
-			err = daemon.ErrDaemonUnavailable
-		}
-		return false, err
+func (s *proxyRelayState) stopTimers() {
+	if s.parkTimer != nil {
+		s.parkTimer.Stop()
+		s.parkTimer = nil
 	}
+	if s.resetTimer != nil {
+		s.resetTimer.Stop()
+		s.resetTimer = nil
+	}
+}
 
-	previousInstance := s.daemonInstance
-	preserved := previousInstance != "" &&
-		client.Ack.DaemonInstance == previousInstance &&
-		s.handshake.LogicalSessionID != "" &&
-		client.Ack.SessionID == s.handshake.LogicalSessionID
-	if !preserved {
-		if err := s.restoreProtocolState(client); err != nil {
-			_ = client.Close()
-			return false, fmt.Errorf("restore MCP protocol state: %w", err)
+func (s *proxyRelayState) handleHostFrame(frame []byte) error {
+	if s.surface != nil && s.surface.Active() {
+		if reply, gated := gateToolCallFrame(frame, s.surface); gated {
+			return s.writeHost(reply)
 		}
 	}
+	frame = stampClientCWD(frame, liveClientCWD(s.clientCWD))
+	s.noteProtocolFrame(frame)
+	pending, hasID := pendingRequest(frame)
+	if s.client == nil {
+		return s.answerDisconnected(frame, pending, hasID)
+	}
+	if hasID && len(s.fenceLost) > 0 && pending.tool != "" && daemon.IsMutating(pending.tool) {
+		lost := s.fenceLost
+		s.fenceLost = nil
+		return s.writeSessionReset(pending.id, lost)
+	}
+	if hasID {
+		if s.noteArmed && pending.tool != "" {
+			pending.resetNote = true
+			s.noteArmed = false
+		}
+		s.pending[pending.key] = pending
+	}
+	n, err := s.writeDaemon(frame)
+	if err == nil {
+		return nil
+	}
+	if hasID && n == 0 {
+		// No byte reached the old socket. Mutations are still never replayed
+		// automatically, but the error may tell the host that an explicit
+		// retry is safe.
+		pending.definitelyNotDelivered = true
+	}
+	return s.lose(err)
+}
 
-	s.attach(client)
-	s.daemonInstance = client.Ack.DaemonInstance
-	logProxyConnection(s.stderr, client, true)
-	if !preserved {
-		if err := s.notifySessionReset(previousInstance, client.Ack.DaemonInstance); err != nil {
-			s.closeClient()
-			return false, err
+// answerDisconnected answers a host frame that arrived with no daemon
+// connection. Requests are answered at once and wake the dialer;
+// notifications and replies to daemon requests are dropped.
+func (s *proxyRelayState) answerDisconnected(frame []byte, pending *proxyPendingRequest, hasID bool) error {
+	if !hasID {
+		s.logDropped(frame)
+		return nil
+	}
+	if peekFrameMethod(frame) == "ping" {
+		return s.writeHost(append(jsonRPCResult(pending.id, map[string]any{}), '\n'))
+	}
+	s.kickDialer()
+	return s.writeUnavailable(pending.id, s.outageCause(), true, false)
+}
+
+func (s *proxyRelayState) logDropped(frame []byte) {
+	if s.stderr == nil {
+		return
+	}
+	kind := peekFrameMethod(frame)
+	if kind == "" {
+		kind = "reply"
+	}
+	if len(kind) > 64 {
+		kind = kind[:64]
+	}
+	now := time.Now()
+	if last, ok := s.dropLogged[kind]; ok && now.Sub(last) < s.timings.dropLogInterval {
+		return
+	}
+	s.dropLogged[kind] = now
+	fmt.Fprintf(s.stderr, "[gortex mcp] daemon unavailable; dropped host %q (further drops of this kind are not logged for %s)\n", kind, s.timings.dropLogInterval)
+}
+
+func (s *proxyRelayState) handleDaemonEvent(event proxyDaemonEvent) error {
+	if s.client == nil || event.gen != s.connGen {
+		// From a connection that was already replaced: its requests have
+		// been answered, so a late reply must not reach the host twice.
+		return nil
+	}
+	if event.err != nil {
+		return s.lose(event.err)
+	}
+	out := event.frame
+	if key, ok := responseIDKey(event.frame); ok {
+		if pending, found := s.pending[key]; found {
+			delete(s.pending, key)
+			out = s.completeRequest(pending, event.frame)
 		}
 	}
-	return preserved, nil
+	if s.surface != nil && s.surface.Active() {
+		out = filterToolsListFrame(out, s.surface)
+	}
+	return s.writeHost(out)
+}
+
+// completeRequest records what a finished tools/call changed in the daemon's
+// session and adds the restart note when it is due. It returns the frame to
+// forward.
+func (s *proxyRelayState) completeRequest(pending *proxyPendingRequest, response []byte) []byte {
+	if pending.tool == "" {
+		return response
+	}
+	if proxyToolCallSucceeded(response) {
+		switch {
+		case pending.planningToggle:
+			s.planning = append([]byte(nil), pending.frame...)
+			s.stateGen++
+		case proxySessionStateTool(pending.tool):
+			s.sessionWrites[pending.tool] = true
+		}
+	}
+	if pending.resetNote {
+		if noted, ok := appendProxyResetNote(response, s.resetNoteText()); ok {
+			return noted
+		}
+		// No result to carry the note: keep it for the next call.
+		s.noteArmed = true
+	}
+	return response
+}
+
+func (s *proxyRelayState) handleDialResult(result proxyDialResult) error {
+	if result.client == nil {
+		if result.err != nil && s.client == nil {
+			s.lastErr = result.err
+		}
+		return nil
+	}
+	if s.client != nil {
+		_ = result.client.Close()
+		return nil
+	}
+	if result.stateGen != s.stateGen {
+		// Restored from protocol state the host has since changed.
+		_ = result.client.Close()
+		s.requestConnect()
+		return nil
+	}
+	return s.handoff(result)
+}
+
+// handoff makes a restored client the live connection. It writes, in order:
+// frames the daemon sent during the restore, the restart notifications, and
+// the answers for reads parked by the outage.
+func (s *proxyRelayState) handoff(result proxyDialResult) error {
+	previous := s.daemonInstance
+	firstConnect := !s.everConnected
+	s.install(result.client)
+	s.daemonInstance = result.client.Ack.DaemonInstance
+	logProxyConnection(s.stderr, result.client, !firstConnect)
+	for _, frame := range result.prelude {
+		if err := s.writeHost(frame); err != nil {
+			return err
+		}
+	}
+	if result.preserved {
+		return s.replayParked()
+	}
+	if firstConnect {
+		if !s.modernSession() {
+			if err := s.writeHost([]byte(proxyToolsListChangedFrame)); err != nil {
+				return err
+			}
+		}
+	} else {
+		s.beginReset(result.planningRestored)
+		if err := s.notifyReset(previous); err != nil {
+			return err
+		}
+	}
+	return s.answerParkedWithReset()
+}
+
+func (s *proxyRelayState) install(client *daemon.Client) {
+	s.connGen++
+	s.client = client
+	s.everConnected = true
+	s.lastErr = nil
+	connCtx, cancel := context.WithCancel(s.ctx)
+	s.connCancel = cancel
+	go readProxyDaemonFrames(connCtx, client, s.connGen, s.events)
 }
 
 func (s *proxyRelayState) closeClient() {
@@ -246,162 +466,270 @@ func (s *proxyRelayState) closeClient() {
 		_ = s.client.Close()
 	}
 	s.client = nil
-	s.responses = nil
 }
 
-func (s *proxyRelayState) recover(cause error) error {
-	s.closeClient()
-	if s.stderr != nil {
-		fmt.Fprintf(s.stderr, "[gortex mcp] daemon connection lost (%v); keeping MCP stdio active\n", cause)
+// requestConnect asks the dialer for a connection restored from the current
+// protocol state, replacing any request it has not picked up yet.
+func (s *proxyRelayState) requestConnect() {
+	snapshot := proxyRestoreSnapshot{
+		stateGen:         s.stateGen,
+		initialize:       s.initialize,
+		initialized:      s.initialized,
+		planning:         s.planning,
+		previousInstance: s.daemonInstance,
 	}
+	select {
+	case <-s.dialer.want:
+	default:
+	}
+	select {
+	case s.dialer.want <- snapshot:
+	default:
+	}
+}
 
-	retry := make([]*proxyPendingRequest, 0, len(s.pending))
+func (s *proxyRelayState) kickDialer() {
+	select {
+	case s.dialer.kick <- struct{}{}:
+	default:
+	}
+}
+
+// writeDaemon writes one frame under the per-frame write deadline. A timeout
+// is a lost connection like any other write error.
+func (s *proxyRelayState) writeDaemon(frame []byte) (int, error) {
+	conn := s.client.Conn
+	if conn == nil {
+		return 0, io.ErrClosedPipe
+	}
+	if s.timings.writeDeadline > 0 {
+		_ = conn.SetWriteDeadline(time.Now().Add(s.timings.writeDeadline))
+	}
+	return writeProxyFrame(conn, frame)
+}
+
+func (s *proxyRelayState) writeHost(frame []byte) error {
+	_, err := writeProxyFrame(s.stdout, frame)
+	return err
+}
+
+// lose handles a dropped daemon connection. In-flight requests that are not
+// replayable are answered at once and never re-sent; replayable reads are
+// parked until the next handoff or the replay hold. The dialer reconnects in
+// the background.
+func (s *proxyRelayState) lose(cause error) error {
+	s.closeClient()
+	s.lastErr = cause
+	if s.stderr != nil {
+		fmt.Fprintf(s.stderr, "[gortex mcp] daemon connection lost (%v); keeping MCP stdio active and reconnecting\n", cause)
+	}
+	now := time.Now()
 	for key, pending := range s.pending {
 		if pending.idempotent && !pending.replayed {
-			retry = append(retry, pending)
+			if pending.parkedUntil.IsZero() {
+				pending.parkedUntil = now.Add(s.timings.replayHold)
+			}
 			continue
 		}
 		retryable := pending.idempotent || pending.definitelyNotDelivered
 		deliveryUnknown := !pending.definitelyNotDelivered
+		delete(s.pending, key)
+		s.rearmNote(pending)
 		if err := s.writeUnavailable(pending.id, cause, retryable, deliveryUnknown); err != nil {
 			return err
 		}
-		delete(s.pending, key)
 	}
-	if len(retry) == 0 {
-		return nil
-	}
-
-	preserved, err := s.connect()
-	if err != nil {
-		for _, pending := range retry {
-			if writeErr := s.writeUnavailable(pending.id, err, true, !pending.definitelyNotDelivered); writeErr != nil {
-				return writeErr
-			}
-			delete(s.pending, pending.key)
-		}
-		return nil
-	}
-	if !preserved {
-		for _, pending := range retry {
-			if writeErr := s.writeSessionReset(pending.id); writeErr != nil {
-				return writeErr
-			}
-			delete(s.pending, pending.key)
-		}
-		return nil
-	}
-
-	for _, pending := range retry {
-		pending.replayed = true
-		if _, err := writeProxyFrame(s.client.Conn, pending.frame); err != nil {
-			s.closeClient()
-			for _, failed := range retry {
-				if writeErr := s.writeUnavailable(failed.id, err, true, true); writeErr != nil {
-					return writeErr
-				}
-				delete(s.pending, failed.key)
-			}
-			return nil
-		}
-	}
+	s.armParkTimer()
+	s.requestConnect()
 	return nil
 }
 
-func (s *proxyRelayState) noteProtocolFrame(frame []byte) {
-	var envelope struct {
-		Method string `json:"method"`
-	}
-	if json.Unmarshal(frame, &envelope) != nil {
-		return
-	}
-	switch envelope.Method {
-	case "initialize", "server/discover":
-		s.initialize = append(s.initialize[:0], frame...)
-	case "notifications/initialized":
-		s.initialized = append(s.initialized[:0], frame...)
+// rearmNote keeps the restart note for the next call when the call that was
+// to carry it is answered by the proxy instead.
+func (s *proxyRelayState) rearmNote(pending *proxyPendingRequest) {
+	if pending.resetNote {
+		s.noteArmed = true
 	}
 }
 
-func (s *proxyRelayState) restoreProtocolState(client *daemon.Client) (err error) {
-	if len(s.initialize) == 0 {
-		return nil
-	}
-	frame, responseKey, err := reconnectInitializeFrame(s.initialize)
-	if err != nil {
-		return err
-	}
-	if client.Conn != nil {
-		if deadlineErr := client.Conn.SetDeadline(time.Now().Add(proxyReinitializeTimeout)); deadlineErr != nil {
-			return fmt.Errorf("set protocol restore deadline: %w", deadlineErr)
+func (s *proxyRelayState) parked() []*proxyPendingRequest {
+	var out []*proxyPendingRequest
+	for _, pending := range s.pending {
+		if !pending.parkedUntil.IsZero() {
+			out = append(out, pending)
 		}
-		defer func() {
-			if clearErr := client.Conn.SetDeadline(time.Time{}); clearErr != nil && err == nil {
-				err = fmt.Errorf("clear protocol restore deadline: %w", clearErr)
-			}
-		}()
 	}
-	if err := client.WriteMCPFrame(frame); err != nil {
-		return err
+	return out
+}
+
+func (s *proxyRelayState) armParkTimer() {
+	if s.parkTimer != nil {
+		s.parkTimer.Stop()
+		s.parkTimer = nil
 	}
-	var response []byte
-	for {
-		response, err = client.ReadMCPFrame()
-		if err != nil {
+	var earliest time.Time
+	for _, pending := range s.parked() {
+		if earliest.IsZero() || pending.parkedUntil.Before(earliest) {
+			earliest = pending.parkedUntil
+		}
+	}
+	if !earliest.IsZero() {
+		s.parkTimer = time.NewTimer(time.Until(earliest))
+	}
+}
+
+// expireParked answers the parked reads whose replay hold has passed.
+func (s *proxyRelayState) expireParked() error {
+	now := time.Now()
+	for _, pending := range s.parked() {
+		if pending.parkedUntil.After(now) {
+			continue
+		}
+		delete(s.pending, pending.key)
+		s.rearmNote(pending)
+		if err := s.writeUnavailable(pending.id, s.outageCause(), true, true); err != nil {
 			return err
 		}
-		gotKey, ok := responseIDKey(response)
-		if ok && gotKey == responseKey {
-			break
+	}
+	s.armParkTimer()
+	return nil
+}
+
+// replayParked re-sends parked reads to the same daemon instance, which
+// deduplicates a request it already answered. Each is replayed once.
+func (s *proxyRelayState) replayParked() error {
+	for _, pending := range s.parked() {
+		pending.parkedUntil = time.Time{}
+		pending.replayed = true
+		n, err := s.writeDaemon(pending.frame)
+		if err != nil {
+			if n == 0 {
+				pending.definitelyNotDelivered = true
+			}
+			return s.lose(err)
 		}
-		// MCP notifications and server-initiated requests may legally race the
-		// initialize response. Preserve their ordering on the host transport
-		// instead of treating the first unrelated frame as a reconnect failure.
-		if _, writeErr := writeProxyFrame(s.stdout, response); writeErr != nil {
-			return fmt.Errorf("forward protocol-restore frame: %w", writeErr)
+	}
+	s.armParkTimer()
+	return nil
+}
+
+// answerParkedWithReset refuses parked reads after a new daemon instance took
+// over: they were not executed there, and the session they ran in is gone.
+func (s *proxyRelayState) answerParkedWithReset() error {
+	for _, pending := range s.parked() {
+		delete(s.pending, pending.key)
+		if err := s.writeSessionReset(pending.id, nil); err != nil {
+			return err
 		}
 	}
-	var envelope struct {
-		Error json.RawMessage `json:"error"`
+	s.armParkTimer()
+	return nil
+}
+
+// beginReset records what a new daemon instance lost: the session state of
+// every effectful call that succeeded on the old one, and planning mode when
+// its replay was rejected. Lost state arms the write fence; every restart
+// arms the note.
+func (s *proxyRelayState) beginReset(planningRestored bool) {
+	lostSet := make(map[string]bool, len(s.fenceLost)+len(s.sessionWrites)+1)
+	for _, name := range s.fenceLost {
+		lostSet[name] = true
 	}
-	if json.Unmarshal(response, &envelope) != nil {
-		return fmt.Errorf("invalid initialize response")
+	for name := range s.sessionWrites {
+		lostSet[name] = true
 	}
-	if len(envelope.Error) > 0 && string(envelope.Error) != "null" {
-		return fmt.Errorf("initialize rejected: %s", envelope.Error)
+	if len(s.planning) > 0 && !planningRestored {
+		lostSet[proxyPlanningModeLost] = true
 	}
-	initialized := bytes.TrimSpace(s.initialized)
-	if len(initialized) == 0 {
-		if peekFrameMethod(s.initialize) == "server/discover" {
+	lost := make([]string, 0, len(lostSet))
+	for name := range lostSet {
+		lost = append(lost, name)
+	}
+	sort.Strings(lost)
+
+	s.sessionWrites = make(map[string]bool)
+	s.fenceLost = nil
+	if len(lost) > 0 {
+		s.fenceLost = lost
+	}
+	s.noteArmed = true
+	s.noteLost = lost
+	s.noteRestored = len(s.planning) > 0 && planningRestored
+}
+
+func (s *proxyRelayState) resetNoteText() string {
+	var parts []string
+	if len(s.noteLost) > 0 {
+		parts = append(parts, "lost: "+strings.Join(s.noteLost, ", "))
+	}
+	if s.noteRestored {
+		parts = append(parts, "restored: planning mode")
+	}
+	text := "Gortex daemon restarted; session state was reset"
+	if len(parts) > 0 {
+		text += " (" + strings.Join(parts, "; ") + ")"
+	}
+	return text + ". Re-orient before relying on earlier context."
+}
+
+// modernSession reports whether the host opened the session with
+// server/discover (MCP 2026-07-28). Such a host receives only the
+// notifications its subscriptions/listen opted in to.
+func (s *proxyRelayState) modernSession() bool {
+	return peekFrameMethod(s.initialize) == "server/discover"
+}
+
+// notifyReset tells an initialize-era host that the daemon restarted. Sets of
+// notifications are at least resetCoalesce apart; a restart inside the gap is
+// reported by one trailing set when the gap ends.
+func (s *proxyRelayState) notifyReset(previous string) error {
+	if s.modernSession() {
+		return nil
+	}
+	if !s.resetPending {
+		s.resetFrom = previous
+	}
+	if s.resetPending {
+		return nil
+	}
+	if !s.lastResetAt.IsZero() {
+		if wait := s.timings.resetCoalesce - time.Since(s.lastResetAt); wait > 0 {
+			s.resetPending = true
+			s.resetTimer = time.NewTimer(wait)
 			return nil
 		}
-		initialized = []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
 	}
-	return client.WriteMCPFrame(initialized)
+	return s.flushReset()
 }
 
-func reconnectInitializeFrame(frame []byte) ([]byte, string, error) {
-	var envelope map[string]json.RawMessage
-	if err := json.Unmarshal(frame, &envelope); err != nil {
-		return nil, "", err
+func (s *proxyRelayState) flushReset() error {
+	if s.resetTimer != nil {
+		s.resetTimer.Stop()
+		s.resetTimer = nil
 	}
-	id, err := json.Marshal("gortex-reconnect-initialize")
-	if err != nil {
-		return nil, "", err
-	}
-	envelope["id"] = id
-	out, err := json.Marshal(envelope)
-	if err != nil {
-		return nil, "", err
-	}
-	key, ok := canonicalJSONRPCID(id)
-	if !ok {
-		return nil, "", fmt.Errorf("invalid reconnect initialize id")
-	}
-	return out, key, nil
+	s.resetPending = false
+	s.lastResetAt = time.Now()
+	previous := s.resetFrom
+	s.resetFrom = ""
+	return s.writeResetNotifications(previous, s.daemonInstance)
 }
 
-func (s *proxyRelayState) notifySessionReset(previous, current string) error {
+func (s *proxyRelayState) noteProtocolFrame(frame []byte) {
+	switch peekFrameMethod(frame) {
+	case "initialize", "server/discover":
+		s.initialize = append([]byte(nil), frame...)
+	case "notifications/initialized":
+		s.initialized = append([]byte(nil), frame...)
+	default:
+		return
+	}
+	s.stateGen++
+	if s.client == nil {
+		s.requestConnect()
+	}
+}
+
+func (s *proxyRelayState) writeResetNotifications(previous, current string) error {
 	message := map[string]any{
 		"jsonrpc": "2.0",
 		"method":  "notifications/message",
@@ -421,54 +749,62 @@ func (s *proxyRelayState) notifySessionReset(previous, current string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := writeProxyFrame(s.stdout, append(frame, '\n')); err != nil {
+	if err := s.writeHost(append(frame, '\n')); err != nil {
 		return err
 	}
-	_, err = writeProxyFrame(s.stdout, []byte("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n"))
-	return err
+	return s.writeHost([]byte(proxyToolsListChangedFrame))
 }
 
-func (s *proxyRelayState) replySessionReset(frame []byte) error {
-	pending, ok := pendingRequest(frame)
-	if !ok {
-		return nil
+// writeSessionReset answers a request the proxy did not forward because the
+// daemon restarted. lost names the session state the restart lost, for the
+// write fence.
+func (s *proxyRelayState) writeSessionReset(id json.RawMessage, lost []string) error {
+	message := "Gortex daemon restarted and daemon-owned MCP session state was reset. The request was not executed; re-orient and retry."
+	data := map[string]any{
+		"retryable":       true,
+		"session_reset":   true,
+		"required_action": "reorient_then_retry",
 	}
-	return s.writeSessionReset(pending.id)
-}
-
-func (s *proxyRelayState) writeSessionReset(id json.RawMessage) error {
+	if len(lost) > 0 {
+		message = "Gortex daemon restarted and session state was lost (" + strings.Join(lost, ", ") +
+			"). The request was not executed; re-orient, then retry."
+		data["lost"] = lost
+	}
 	reply, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
 		"error": map[string]any{
 			"code":    proxySessionResetCode,
-			"message": "Gortex daemon restarted and daemon-owned MCP session state was reset. The request was not executed; re-orient and retry.",
-			"data": map[string]any{
-				"retryable":       true,
-				"session_reset":   true,
-				"required_action": "reorient_then_retry",
-			},
+			"message": message,
+			"data":    data,
 		},
 	})
 	if err != nil {
 		return err
 	}
-	_, err = writeProxyFrame(s.stdout, append(reply, '\n'))
-	return err
+	return s.writeHost(append(reply, '\n'))
 }
 
-func (s *proxyRelayState) replyUnavailable(frame []byte, cause error) error {
-	pending, ok := pendingRequest(frame)
-	if !ok {
-		// JSON-RPC notifications never receive responses. Dropping one while
-		// disconnected is preferable to inventing protocol traffic or
-		// replaying an operation whose delivery is unknown.
-		if s.stderr != nil {
-			fmt.Fprintf(s.stderr, "[gortex mcp] daemon unavailable; notification not forwarded: %v\n", cause)
-		}
-		return nil
+// outageCause is the error that describes the current outage.
+func (s *proxyRelayState) outageCause() error {
+	if s.lastErr != nil {
+		return s.lastErr
 	}
-	return s.writeUnavailable(pending.id, cause, true, false)
+	return daemon.ErrDaemonUnavailable
+}
+
+// daemonState classifies the outage for -32098 replies: no attempt has
+// failed yet (starting), nothing listens on the socket (stopped), or the
+// daemon is there but not usable (unreachable).
+func (s *proxyRelayState) daemonState() string {
+	switch {
+	case s.lastErr == nil:
+		return "starting"
+	case errors.Is(s.lastErr, daemon.ErrDaemonUnavailable):
+		return "stopped"
+	default:
+		return "unreachable"
+	}
 }
 
 func (s *proxyRelayState) writeUnavailable(id json.RawMessage, cause error, retryable, deliveryUnknown bool) error {
@@ -481,6 +817,7 @@ func (s *proxyRelayState) writeUnavailable(id json.RawMessage, cause error, retr
 	data := map[string]any{
 		"retryable":        retryable,
 		"delivery_unknown": deliveryUnknown,
+		"daemon_state":     s.daemonState(),
 	}
 	if cause != nil {
 		data["cause"] = cause.Error()
@@ -497,8 +834,94 @@ func (s *proxyRelayState) writeUnavailable(id json.RawMessage, cause error, retr
 	if err != nil {
 		return err
 	}
-	_, err = writeProxyFrame(s.stdout, append(reply, '\n'))
-	return err
+	return s.writeHost(append(reply, '\n'))
+}
+
+// proxySessionStateTool reports whether a successful call to the tool leaves
+// daemon-held session state that a new daemon instance cannot get back. The
+// daemon's effect registry decides. The proxy replays planning mode itself,
+// and the host re-derives tools_search promotions and subscriptions from the
+// tools/list_changed it is sent, so those are not counted.
+func proxySessionStateTool(name string) bool {
+	if !daemon.HasEffect(name, daemon.EffectSessionWrite) {
+		return false
+	}
+	switch {
+	case name == "tools_search", strings.HasPrefix(name, "subscribe_"), strings.HasPrefix(name, "unsubscribe_"):
+		return false
+	}
+	return true
+}
+
+// appendProxyResetNote adds note as a text content item to a tools/call
+// result. ok is false when the response has no result object.
+func appendProxyResetNote(response []byte, note string) ([]byte, bool) {
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(response, &envelope) != nil {
+		return nil, false
+	}
+	rawResult, found := envelope["result"]
+	if !found {
+		return nil, false
+	}
+	var result map[string]json.RawMessage
+	if json.Unmarshal(rawResult, &result) != nil || result == nil {
+		return nil, false
+	}
+	var content []json.RawMessage
+	if rawContent, has := result["content"]; has {
+		if json.Unmarshal(rawContent, &content) != nil {
+			return nil, false
+		}
+	}
+	item, err := json.Marshal(map[string]string{"type": "text", "text": note})
+	if err != nil {
+		return nil, false
+	}
+	rawContent, err := json.Marshal(append(content, item))
+	if err != nil {
+		return nil, false
+	}
+	result["content"] = rawContent
+	if rawResult, err = json.Marshal(result); err != nil {
+		return nil, false
+	}
+	envelope["result"] = rawResult
+	out, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, false
+	}
+	return append(out, '\n'), true
+}
+
+// proxyToolCallInfo returns the tool name of a tools/call frame and whether
+// the call switches planning mode (set_planning_mode, or the session facade's
+// planning_mode operation).
+func proxyToolCallInfo(frame []byte) (tool string, planningToggle bool) {
+	var envelope struct {
+		Method string `json:"method"`
+		Params struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(frame, &envelope) != nil || envelope.Method != "tools/call" {
+		return "", false
+	}
+	tool = envelope.Params.Name
+	switch tool {
+	case "set_planning_mode":
+		return tool, true
+	case "session":
+		var args struct {
+			Operation string `json:"operation"`
+		}
+		if json.Unmarshal(envelope.Params.Arguments, &args) == nil &&
+			strings.EqualFold(strings.TrimSpace(args.Operation), "planning_mode") {
+			return tool, true
+		}
+	}
+	return tool, false
 }
 
 func pendingRequest(frame []byte) (*proxyPendingRequest, bool) {
@@ -513,12 +936,14 @@ func pendingRequest(frame []byte) (*proxyPendingRequest, bool) {
 	if !ok {
 		return nil, false
 	}
-	idempotent := retryableProxyRequest(frame)
+	tool, planningToggle := proxyToolCallInfo(frame)
 	return &proxyPendingRequest{
-		id:         append(json.RawMessage(nil), envelope.ID...),
-		key:        key,
-		frame:      append([]byte(nil), frame...),
-		idempotent: idempotent,
+		id:             append(json.RawMessage(nil), envelope.ID...),
+		key:            key,
+		frame:          append([]byte(nil), frame...),
+		idempotent:     retryableProxyRequest(frame),
+		tool:           tool,
+		planningToggle: planningToggle,
 	}, true
 }
 
@@ -654,30 +1079,25 @@ func streamProxyFrames(ctx context.Context, src io.Reader) <-chan proxyFrameEven
 	return out
 }
 
-// streamDaemonFrames reads daemon frames through the Client's own buffered
-// reader. The handshake and the protocol restore read through that reader
-// too, so a frame the daemon sent in the same socket write as the handshake
-// ack or the restore response is already buffered there; reading the raw
-// connection instead would lose it. ctx belongs to this connection: closing
-// the connection cancels it, so the reader never outlives its connection's
-// events.
-func streamDaemonFrames(ctx context.Context, client *daemon.Client) <-chan proxyFrameEvent {
-	out := make(chan proxyFrameEvent, 16)
-	go func() {
-		defer close(out)
-		for {
-			frame, err := client.ReadMCPFrame()
-			select {
-			case out <- proxyFrameEvent{frame: frame, err: err}:
-			case <-ctx.Done():
-				return
-			}
-			if err != nil {
-				return
-			}
+// readProxyDaemonFrames reads one daemon connection through the Client's own
+// buffered reader. The handshake and the protocol restore read through that
+// reader too, so a frame the daemon sent in the same socket write as the
+// handshake ack or the restore response is already buffered there; reading
+// the raw connection would lose it. Events carry gen, the connection's
+// generation. ctx belongs to the connection, so the reader never blocks once
+// the connection is replaced.
+func readProxyDaemonFrames(ctx context.Context, client *daemon.Client, gen uint64, out chan<- proxyDaemonEvent) {
+	for {
+		frame, err := client.ReadMCPFrame()
+		select {
+		case out <- proxyDaemonEvent{gen: gen, frame: frame, err: err}:
+		case <-ctx.Done():
+			return
 		}
-	}()
-	return out
+		if err != nil {
+			return
+		}
+	}
 }
 
 func writeProxyFrame(dst io.Writer, frame []byte) (int, error) {
