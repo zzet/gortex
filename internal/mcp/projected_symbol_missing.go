@@ -75,13 +75,28 @@ func (s *Server) removedByPendingProjection(ctx context.Context, req mcplib.Call
 	return false, nil
 }
 
-func removedProjectedSymbolGuidance(id string, isError bool) *mcplib.CallToolResult {
-	result := newRecoverableResult(RecoverableGuidance{
+// removedProjectedSymbolReason names why a known declaration is absent from
+// the current parsed projection.
+const removedProjectedSymbolReason = "removed by pending edit"
+
+// removedProjectedSymbolGuidance is get_symbol's answer for a declaration a
+// pending edit removed: success-shaped guidance, like its plain miss.
+func removedProjectedSymbolGuidance(id string) *mcplib.CallToolResult {
+	return newRecoverableResult(RecoverableGuidance{
 		Condition:      ErrCodeSymbolNotFound,
-		Message:        "symbol not found: removed by pending edit",
+		Message:        "symbol not found: " + removedProjectedSymbolReason,
 		SuggestedTools: []string{"get_file_summary", "search_symbols"},
-		Data:           map[string]any{"id": id, "reason": "removed by pending edit"},
+		Data:           map[string]any{"id": id, "reason": removedProjectedSymbolReason},
 	})
-	result.IsError = isError
-	return result
+}
+
+// removedProjectedSymbolError is get_symbol_source's answer for the same
+// absence. A source read reports a miss as an error, so this one is typed:
+// the ordinary not-found headline for the id, and the removal in data.
+func removedProjectedSymbolError(id string) *mcplib.CallToolResult {
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeSymbolNotFound,
+		Message:   "symbol not found: " + id,
+		Data:      map[string]any{"id": id, "reason": removedProjectedSymbolReason},
+	})
 }

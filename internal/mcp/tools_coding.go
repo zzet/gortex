@@ -935,7 +935,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 			return s.metadataReadError(ctx, req, err), nil
 		}
 		if removed {
-			return removedProjectedSymbolGuidance(id, true), nil
+			return removedProjectedSymbolError(id), nil
 		}
 		if pending := s.pendingSourceMiss(ctx, req, id); pending != nil {
 			return pending, nil
