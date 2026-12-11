@@ -109,7 +109,7 @@ func TestSearchDoesNotStartACheckoutWhosePrimaryIsMoving(t *testing.T) {
 	id := dormantRoutedFamily(t, f, CoordinatorLimits{}, "stop-wt")[0]
 	asked := recordSearchActivations(t)
 
-	release := f.lc.fenceSearchActivation([]string{id}, searchStopPrimaryMoving)
+	release := f.lc.fenceActivation([]string{id}, searchStopPrimaryMoving)
 	searchStopped(t, f, asked, id, searchStopPrimaryMoving)
 	// The fence is read where the activation is admitted, so a search that
 	// passed its first check before the fence still cannot start one.
@@ -218,7 +218,7 @@ func TestSetPrimaryFencesSearchWhileItsDependentsAreDropped(t *testing.T) {
 	assert.Zero(t, *asked, "the move's own rehome is not a search activation")
 	assert.True(t, f.lc.coordinatorRegistered(id), "the rehome installs the dependent's coordinator")
 	f.lc.coordMu.Lock()
-	_, fenced := f.lc.capState.searchFences[id]
+	_, fenced := f.lc.capState.activationFences[id]
 	f.lc.coordMu.Unlock()
 	assert.False(t, fenced, "the fence lifts when the move ends")
 }

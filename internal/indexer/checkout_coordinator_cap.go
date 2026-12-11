@@ -209,10 +209,10 @@ type coordinatorCapState struct {
 	// searchAdmission replaces the catalog reads a search's activation is
 	// decided on (searchCatalogVerdict; test seam, nil reads the catalog).
 	searchAdmission func(ctx context.Context, checkoutID string) (qualifies bool, stop string)
-	// searchFences holds the checkouts a deliberate stop in progress keeps a
-	// search from starting, with the stop's reason (fenceSearchActivation).
-	// Guarded by coordMu.
-	searchFences map[string]*searchFence
+	// activationFences holds the checkouts a deliberate stop in progress keeps
+	// every activation from starting a coordinator for, with the stop's reason
+	// (fenceActivation). Guarded by coordMu.
+	activationFences map[string]*activationFence
 	// searchWait overrides unparkSearchWait when positive; a negative value
 	// turns the search's start-and-wait off (SetSearchActivationWait).
 	searchWait atomic.Int64
@@ -220,8 +220,8 @@ type coordinatorCapState struct {
 
 // activateParkedCheckout is how a search asks for a coordinator back, for a
 // parked checkout or a routed one with none; a variable so a test can observe
-// the request without building one. The default refuses, in the admitting
-// critical section, a checkout a stop has fenced.
+// the request without building one. The default, like every activation,
+// refuses a checkout a stop has fenced.
 var activateParkedCheckout = (*CheckoutLifecycle).activateForSearch
 
 // wakeParker asks the park loop for a pass. It never blocks, and does
@@ -443,32 +443,36 @@ const (
 	searchStopPrimaryMoving = "the checkout's family is moving to another primary"
 )
 
-// searchFence is one checkout's fence: the stop's reason, and how many stops
+// activationFence is one checkout's fence: the stop's reason, and how many stops
 // hold it.
-type searchFence struct {
+type activationFence struct {
 	why   string
 	holds int
 }
 
-// fenceSearchActivation keeps a search from starting a coordinator for any of
-// checkoutIDs until the returned release runs: a search that arrives answers
-// at once with why, and one already waiting gives up with it. The fence is
-// set under coordMu, the lock a search's activation is admitted under
-// (activateForSearch), so a search either started its coordinator before the
-// fence, which the stop then drops like any other, or is refused.
-func (l *CheckoutLifecycle) fenceSearchActivation(checkoutIDs []string, why string) func() {
+// fenceActivation keeps every activation path from starting a coordinator for
+// any of checkoutIDs until the returned release runs. A search that arrives
+// answers at once with why, and one already waiting gives up with it.
+//
+// The fence is read under coordMu twice: where an activation is admitted
+// (beginCheckoutActivation), and where the coordinator it built is installed
+// (installFencedCoordinatorAtHead). An activation admitted before the fence
+// is therefore refused at its install and closes what it built, so the stop
+// that holds the fence is the only thing that installs a coordinator for the
+// checkout while it does; its own installs do not read the fence.
+func (l *CheckoutLifecycle) fenceActivation(checkoutIDs []string, why string) func() {
 	if l == nil || len(checkoutIDs) == 0 {
 		return func() {}
 	}
 	l.coordMu.Lock()
-	if l.capState.searchFences == nil {
-		l.capState.searchFences = map[string]*searchFence{}
+	if l.capState.activationFences == nil {
+		l.capState.activationFences = map[string]*activationFence{}
 	}
 	for _, id := range checkoutIDs {
-		fence := l.capState.searchFences[id]
+		fence := l.capState.activationFences[id]
 		if fence == nil {
-			fence = &searchFence{why: why}
-			l.capState.searchFences[id] = fence
+			fence = &activationFence{why: why}
+			l.capState.activationFences[id] = fence
 		}
 		fence.holds++
 	}
@@ -479,9 +483,9 @@ func (l *CheckoutLifecycle) fenceSearchActivation(checkoutIDs []string, why stri
 			l.coordMu.Lock()
 			defer l.coordMu.Unlock()
 			for _, id := range checkoutIDs {
-				if fence := l.capState.searchFences[id]; fence != nil {
+				if fence := l.capState.activationFences[id]; fence != nil {
 					if fence.holds--; fence.holds <= 0 {
-						delete(l.capState.searchFences, id)
+						delete(l.capState.activationFences, id)
 					}
 				}
 			}
@@ -514,31 +518,29 @@ func (l *CheckoutLifecycle) searchActivationWait() (time.Duration, bool) {
 	}
 }
 
-// activateForSearch is ActivateCheckout for a search: it refuses a checkout a
-// stop has fenced, in the critical section that admits the activation.
+// activateForSearch is ActivateCheckout for a search. A fenced checkout's
+// activation is refused at admission, as every activation's is.
 func (l *CheckoutLifecycle) activateForSearch(checkoutID, reason string) bool {
-	return l.activateCheckoutUnless(checkoutID, reason, func() bool {
-		return l.searchStopLocked(checkoutID) != ""
-	})
+	return l.ActivateCheckout(checkoutID, reason)
 }
 
-// searchStopLocked is the in-memory half of a deliberate stop: a lifecycle
+// activationStopLocked is the in-memory half of a deliberate stop: a lifecycle
 // that is closing, or a fence. Callers hold coordMu.
-func (l *CheckoutLifecycle) searchStopLocked(checkoutID string) string {
+func (l *CheckoutLifecycle) activationStopLocked(checkoutID string) string {
 	if l.coordinatorClosing {
 		return searchUnservedClosing
 	}
-	if fence := l.capState.searchFences[checkoutID]; fence != nil {
+	if fence := l.capState.activationFences[checkoutID]; fence != nil {
 		return fence.why
 	}
 	return ""
 }
 
-// searchStopInMemory is searchStopLocked plus the repository admission
+// searchStopInMemory is activationStopLocked plus the repository admission
 // shutdown, which has a lock of its own.
 func (l *CheckoutLifecycle) searchStopInMemory(checkoutID string) string {
 	l.coordMu.Lock()
-	stop := l.searchStopLocked(checkoutID)
+	stop := l.activationStopLocked(checkoutID)
 	l.coordMu.Unlock()
 	if stop != "" {
 		return stop
@@ -649,8 +651,9 @@ func checkoutSearchStop(checkout store_sqlite.Checkout) string {
 // demoted or moved to another primary, being untracked or already untracked,
 // or a lifecycle that is shutting down, answers at once with the reason and
 // starts nothing; the stop is checked before the activation, inside its
-// admission (activateForSearch), and again after every unlocked step, so one
-// that lands mid-wait returns its reason rather than the coordinator.
+// admission and at its install (fenceActivation), and again after every
+// unlocked step, so one that lands mid-wait returns its reason rather than
+// the coordinator.
 //
 // The live-coordinator cap never refuses this activation: the park loop
 // makes room by parking an idle checkout, or the daemon runs over the cap.
@@ -690,7 +693,7 @@ func (l *CheckoutLifecycle) awaitSearchCoordinator(ctx context.Context, checkout
 	defer ticker.Stop()
 	for {
 		l.coordMu.Lock()
-		coordinator, stop := l.coordinators[checkoutID], l.searchStopLocked(checkoutID)
+		coordinator, stop := l.coordinators[checkoutID], l.activationStopLocked(checkoutID)
 		pending := coordinator == nil && l.searchActivationPendingLocked(checkoutID)
 		l.coordMu.Unlock()
 		if stop != "" {

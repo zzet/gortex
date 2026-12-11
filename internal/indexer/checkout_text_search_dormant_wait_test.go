@@ -166,7 +166,7 @@ func TestSearchWaitGivesWayToAStopThatLandsMidWait(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the search never asked for the coordinator")
 	}
-	release := tl.fenceSearchActivation([]string{"moving"}, searchStopPrimaryMoving)
+	release := tl.fenceActivation([]string{"moving"}, searchStopPrimaryMoving)
 	defer release()
 	select {
 	case why := <-got:

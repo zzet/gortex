@@ -33,6 +33,11 @@ var ErrPrimaryNotReady = errors.New("indexer: this graph cannot become the famil
 // has no coordinator, which no external caller can hit deterministically.
 var setPrimaryDependentsDropped func()
 
+// rehomeBeforeInstall, when set, runs in rehomeCheckout after the rebuilt
+// coordinator has moved the route and before it is installed. It is a test
+// seam for an install that lands in that window.
+var rehomeBeforeInstall func(checkoutID string)
+
 // SetPrimaryPreview is what moving a family's primary base would do.
 type SetPrimaryPreview struct {
 	FamilyID string
@@ -196,14 +201,16 @@ func (l *CheckoutLifecycle) SetPrimary(ctx context.Context, graphID string) (Set
 		return out, nil
 	}
 	defer l.beginBatch()()
-	// A text search must not start a dependent's coordinator while the move is
-	// in flight: the drops below are deliberate, and the rehome at the end
-	// installs each dependent's coordinator over the new primary.
+	// Nothing but this move may start a dependent's coordinator while it is in
+	// flight, whether a selection, a search or a sweep. The drops below are
+	// deliberate, and the rehome at the end installs each dependent's
+	// coordinator over the new primary. An activation admitted before the
+	// fence is refused at its install.
 	dependents := make([]string, 0, len(preview.Dependents))
 	for _, dependent := range preview.Dependents {
 		dependents = append(dependents, dependent.ID)
 	}
-	defer l.fenceSearchActivation(dependents, searchStopPrimaryMoving)()
+	defer l.fenceActivation(dependents, searchStopPrimaryMoving)()
 
 	// A move that then fails the compare-and-set leaves every dependent
 	// coordinator-less with its route untouched, so the automatic views keep
@@ -277,6 +284,10 @@ func (l *CheckoutLifecycle) SetPrimary(ctx context.Context, graphID string) (Set
 // rehomeCheckout rebuilds one automatic checkout's stack over a new base and
 // installs it in one route write.
 //
+// An install that finds the slot taken returns an error: the rebuilt
+// coordinator is closed and another one, which the move did not build, is
+// registered, so the checkout is not rebuilt whatever its route says.
+//
 // The running coordinator is dropped first, and the replacement is not
 // registered until the rebuild has landed. Both halves matter: a coordinator
 // built for the old primary stamps the old primary's repo prefix onto
@@ -302,9 +313,19 @@ func (l *CheckoutLifecycle) rehomeCheckout(
 		l.oweRetirement(coordinator.DrainRetirements()...)
 		return err
 	}
-	l.installCoordinator(checkout.CheckoutID, coordinator)
+	if hook := rehomeBeforeInstall; hook != nil {
+		hook(checkout.CheckoutID)
+	}
+	if !l.installCoordinator(checkout.CheckoutID, coordinator) {
+		l.oweRetirement(coordinator.DrainRetirements()...)
+		return errRehomeInstallRaced
+	}
 	return nil
 }
+
+// errRehomeInstallRaced reports a rehome whose install found another
+// coordinator registered for the checkout.
+var errRehomeInstallRaced = errors.New("indexer: another coordinator was installed while the checkout was rebuilt")
 
 // hasCoordinator reports whether this process is running one checkout's build
 // loop — the registered coordinator, or the one a transition is driving a
