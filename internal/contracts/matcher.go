@@ -1,6 +1,10 @@
 package contracts
 
-import "strings"
+import (
+	"cmp"
+	"slices"
+	"strings"
+)
 
 // CrossLink represents a matched provider-consumer pair, possibly across repos.
 type CrossLink struct {
@@ -162,6 +166,13 @@ func Match(reg *Registry) MatchResult {
 	joinRPCCanonical(&result)
 	joinTRPCCanonical(&result)
 
+	// The buckets above are Go maps, so the orphans come out in a different
+	// order on every call. Callers that show a capped prefix of them (the
+	// end-of-turn hook briefing, compact output) would show a different
+	// subset each time, which reads as new findings when nothing changed.
+	slices.SortStableFunc(result.OrphanProviders, compareContracts)
+	slices.SortStableFunc(result.OrphanConsumers, compareContracts)
+
 	return result
 }
 
@@ -176,6 +187,19 @@ func isExternalConsumer(c Contract) bool {
 	}
 	ext, _ := c.Meta["external"].(bool)
 	return ext
+}
+
+// compareContracts orders contracts by ID, then by where they are declared.
+func compareContracts(a, b Contract) int {
+	return cmp.Or(
+		cmp.Compare(a.ID, b.ID),
+		cmp.Compare(a.EffectiveWorkspace(), b.EffectiveWorkspace()),
+		cmp.Compare(a.EffectiveProject(), b.EffectiveProject()),
+		cmp.Compare(a.RepoPrefix, b.RepoPrefix),
+		cmp.Compare(a.FilePath, b.FilePath),
+		cmp.Compare(a.Line, b.Line),
+		cmp.Compare(a.SymbolID, b.SymbolID),
+	)
 }
 
 // isOptionalProvider reports whether a provider was extracted as an optional
