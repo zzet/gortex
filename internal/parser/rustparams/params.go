@@ -1,0 +1,123 @@
+// Package rustparams reads Rust function arguments from the declaration grammar.
+package rustparams
+
+import (
+	"strings"
+
+	"github.com/zzet/gortex/internal/parser"
+	sitter "github.com/zzet/gortex/internal/parser/tsitter"
+	"github.com/zzet/gortex/internal/parser/tsitter/rust"
+)
+
+// Binding returns the pattern and type of a typed, non-receiver argument.
+// A destructuring pattern is one argument regardless of how many names it binds.
+func Binding(decl *sitter.Node) (pattern, typ *sitter.Node) {
+	if decl.Type() != "parameter" {
+		return nil, nil
+	}
+	pattern = decl.ChildByFieldName("pattern")
+	if pattern == nil || pattern.Type() == "self" {
+		return nil, nil
+	}
+	return pattern, decl.ChildByFieldName("type")
+}
+
+// Shape retains the spelling of each explicit type for diagnostics, and its
+// grammar tokens for comparisons that ignore formatting and comments.
+type Shape struct {
+	Types []string
+	Keys  []string
+}
+
+// Parse returns ordered explicit parameter types, or false when the signature
+// does not describe one complete, fixed-arity Rust function declaration.
+func Parse(signature string) (Shape, bool) {
+	sig := strings.TrimSpace(signature)
+	if sig == "" {
+		return Shape{}, false
+	}
+	// The index stores declarations without a body or semicolon. Terminate
+	// them as function_signature_items. A newline ends any trailing // comment.
+	src := append([]byte(sig), '\n', ';')
+	tree, err := parser.ParseFile(src, rust.GetLanguage())
+	if err != nil {
+		return Shape{}, false
+	}
+	defer tree.Close()
+	root := tree.RootNode()
+	if root.HasError() {
+		return Shape{}, false
+	}
+	var fn *sitter.Node
+	for item := range root.NamedChildren() {
+		switch item.Type() {
+		case "line_comment", "block_comment":
+		case "attribute_item":
+			if fn != nil {
+				return Shape{}, false
+			}
+		case "empty_statement":
+			// If the input already contained a body or terminator, only
+			// the semicolon we appended may follow the declaration.
+			if int(item.StartByte()) != len(src)-1 {
+				return Shape{}, false
+			}
+		case "function_item", "function_signature_item":
+			if fn != nil {
+				return Shape{}, false
+			}
+			fn = item
+		default:
+			return Shape{}, false
+		}
+	}
+	if fn == nil {
+		return Shape{}, false
+	}
+	params := fn.ChildByFieldName("parameters")
+	var shape Shape
+	for i := 0; i < int(params.ChildCount()); i++ {
+		decl := params.Child(i)
+		switch decl.Type() {
+		case "(", ")", ",", "self_parameter", "attribute_item", "line_comment", "block_comment":
+			continue
+		case "variadic_parameter":
+			return Shape{}, false // no fixed call arity (also the old fn name(...) placeholder)
+		case "parameter":
+			_, typ := Binding(decl)
+			if typ == nil {
+				continue // self: Type
+			}
+			decl = typ
+		}
+		// Type-only arguments in trait signatures are themselves type nodes.
+		text := decl.Content(src)
+		key := text
+		if decl.ChildCount() != 0 {
+			var b strings.Builder
+			writeTypeTokens(&b, decl, src)
+			key = b.String()
+		}
+		shape.Types = append(shape.Types, text)
+		shape.Keys = append(shape.Keys, key)
+	}
+	return shape, true
+}
+
+func writeTypeTokens(b *strings.Builder, n *sitter.Node, src []byte) {
+	switch n.Type() {
+	case "line_comment", "block_comment":
+		return
+	case "token_tree", "string_literal", "raw_string_literal":
+		// Macro token spacing and literal contents can be significant.
+	default:
+		if count := int(n.ChildCount()); count != 0 {
+			for i := 0; i < count; i++ {
+				writeTypeTokens(b, n.Child(i), src)
+			}
+			return
+		}
+	}
+	b.Write(src[n.StartByte():n.EndByte()])
+	b.WriteByte(0) // distinguish adjacent tokens from one combined token
+}

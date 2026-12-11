@@ -711,7 +711,7 @@ Gortex captures every large tool response into a bounded per-session ring; these
 
 | Tool | Description |
 |------|-------------|
-| `verify_change` | Check proposed signature changes against all callers and interface implementors |
+| `verify_change` | Check proposed signature changes against all callers and interface implementors. Rust arity counts explicit arguments, excluding `self`. If a Rust signature cannot be verified, `clean` is false and `errors` identifies the unknown arity. |
 | `check_guards` | Evaluate project guard rules (`.gortex.yaml`) against changed symbols |
 | `audit_agent_config` | Scan CLAUDE.md / AGENTS.md / `.cursor/rules` / `.github/copilot-instructions.md` / `.windsurf/rules` / `.antigravity/rules` for stale symbol references, dead file paths, and bloat — validated against the live graph. Only files inside the indexed repositories are read; cited paths outside them are listed under `unchecked_paths` instead of being checked for existence |
 

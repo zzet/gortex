@@ -6,7 +6,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/query"
 	"pgregory.net/rapid"
 )
@@ -436,6 +438,99 @@ func TestPropertyContractViolation_InterfaceNoChange(t *testing.T) {
 			rt.Errorf("result should be clean when signature is unchanged, got %d violations", len(result.Violations))
 		}
 	})
+}
+
+// The indexed declaration is Nushell 35d699790; the proposal is the exact
+// change.verify input. Supply the two known call edges, not a resolver mock.
+func TestVerifyChanges_RustUniq(t *testing.T) {
+	const dir = "nushell/crates/nu-command/src/filters/"
+	const file = dir + "uniq.rs"
+	const id = file + "::uniq"
+	const original = `pub fn uniq(
+    engine_state: &EngineState,
+    stack: &mut Stack,
+    call: &Call,
+    input: Vec<Value>,
+    item_mapper: Box<dyn Fn(ItemMapperState) -> Result<ValueCounter, ShellError>>,
+    metadata: Option<PipelineMetadata>,
+) -> Result<PipelineData, ShellError> {}`
+	const proposal = "pub(super) fn uniq(engine_state: &EngineState, stack: &mut Stack, call: &Call, input: PipelineData, columns: Vec<PathMember>) -> Result<PipelineData, ShellError>"
+	indexed, err := languages.NewRustExtractor().Extract(file, []byte(original))
+	require.NoError(t, err)
+	g := graph.New()
+	for _, n := range indexed.Nodes {
+		g.AddNode(n)
+	}
+	callers := []string{file + "::Uniq.run", dir + "uniq_by.rs::UniqBy.run"}
+	for _, caller := range callers {
+		g.AddNode(&graph.Node{ID: caller, Name: "run", Kind: graph.KindMethod, Language: "rust"})
+		g.AddEdge(&graph.Edge{From: caller, To: id, Kind: graph.EdgeCalls})
+	}
+	r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: id, NewSignature: proposal}})
+	require.Empty(t, r.Errors)
+	require.False(t, r.Clean)
+	require.Equal(t, 2, r.CheckedCallers)
+	var flagged []string
+	for _, v := range r.Violations {
+		require.Equal(t, "caller_mismatch", v.Kind)
+		require.Equal(t, "parameter count changed from 6 to 5 in "+id, v.Description)
+		flagged = append(flagged, v.SymbolID)
+	}
+	require.ElementsMatch(t, callers, flagged)
+}
+
+func TestVerifyChanges_RustMethod(t *testing.T) {
+	const method = "lib.rs::A.run"
+	const impl = "lib.rs::B.run"
+	const stored = "fn run(&self, _: usize, (x, y): (T, U), f: Box<dyn Fn(T) -> Result<V, E>>)"
+	const proposed = "pub(super) fn run(self: &Self, _: usize, (x, y): (T,U), mut f: Box<dyn Fn(T)->Result<V, /* error */ E>>)"
+	for _, tc := range []struct {
+		name, old, new, other string
+		unknown               string
+	}{
+		{"patterns", stored, proposed, stored, ""},
+		{"zero", "fn run()", "pub(crate) fn run()", "fn run()", ""},
+		{"missing metadata", "", "fn run()", stored, method + ": indexed"},
+		{"truncated proposal", stored, "pub(super) fn run(&self, x: Result<T,", "fn run()", method + ": proposed"},
+		{"unparseable implementor", stored, proposed, "fn run(", impl + ": implementor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := graph.New()
+			for _, n := range []*graph.Node{
+				{ID: "A", Kind: graph.KindType}, {ID: "B", Kind: graph.KindType}, {ID: "Trait", Kind: graph.KindInterface},
+				{ID: method, Name: "run", Kind: graph.KindMethod, Language: "rust"},
+				{ID: impl, Name: "run", Kind: graph.KindMethod, Language: "rust", Meta: map[string]any{"signature": tc.other}},
+				{ID: "caller", Kind: graph.KindFunction},
+			} {
+				if n.ID == method && tc.old != "" {
+					n.Meta = map[string]any{"signature": tc.old}
+				}
+				g.AddNode(n)
+			}
+			for _, e := range []*graph.Edge{
+				{From: method, To: "A", Kind: graph.EdgeMemberOf}, {From: impl, To: "B", Kind: graph.EdgeMemberOf},
+				{From: "A", To: "Trait", Kind: graph.EdgeImplements}, {From: "B", To: "Trait", Kind: graph.EdgeImplements},
+				{From: "caller", To: method, Kind: graph.EdgeCalls, Meta: map[string]any{graph.MetaReturnUsage: graph.ReturnUsageReturned}},
+			} {
+				g.AddEdge(e)
+			}
+			r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: method, NewSignature: tc.new}})
+			require.Empty(t, r.Violations)
+			require.Equal(t, 1, r.CheckedCallers)
+			require.Len(t, r.ReturnUsage, 1)
+			require.Equal(t, 1, r.ReturnUsage[0].Counts[graph.ReturnUsageReturned])
+			if tc.unknown == "" {
+				require.True(t, r.Clean)
+				require.Empty(t, r.Errors)
+				require.Equal(t, 1, r.CheckedImpls)
+			} else {
+				require.False(t, r.Clean)
+				require.Len(t, r.Errors, 1)
+				require.Contains(t, r.Errors[0], tc.unknown)
+				require.Contains(t, r.Errors[0], "arity unknown")
+			}
+		})
+	}
 }
 
 // --- Unit Test for missing symbol ID ---
