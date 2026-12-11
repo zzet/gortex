@@ -468,8 +468,8 @@ type BuildReport struct {
 	// set, whose re-derivation matched the layer below exactly, and which the
 	// generation therefore carries nothing for. ContextMasks is their count,
 	// and ContextWithdrawnNodes / ContextWithdrawnEdges how many payload rows
-	// left the corpus with them — rows that never reached the store at all on
-	// the in-memory route, and rows withdrawn after the fact on the other.
+	// left the corpus with them, including declared-only clone relations
+	// omitted before the direct store write.
 	// ContextHeldInMemory says which of the two happened.
 	ContextPaths          []string
 	ContextMasks          int
@@ -1206,6 +1206,11 @@ func (b *SparseGenerationBuilder) runPass(
 	defer idx.Close()
 	idx.headProvenance = req.headProvenance
 	idx.passCheckNeeded = req.checkNeeded
+	// An enrichment provider can inspect even the incoming adjacency of
+	// read-only files. Keep the whole graph whenever such a pass is possible.
+	if len(plan.declared) > 0 && (b.Semantic == nil || !enrichesWorkingCopy(req.Identity) || (req.Enrich == nil && req.committedTypecheck == nil)) {
+		idx.passCloneFilter = &declaredCloneFilter{handle: handle, declared: plan.declared}
+	}
 
 	// The read-only-context mode. Installing the filter is what lets a pass
 	// writing through a derived generation handle hold its corpus in memory at
@@ -1305,6 +1310,12 @@ func (b *SparseGenerationBuilder) runPass(
 		report.NodeCount = result.NodeCount
 		report.EdgeCount = result.EdgeCount
 		report.PassNodeCount, report.PassEdgeCount = result.NodeCount, result.EdgeCount
+		if filter := idx.passCloneFilter; filter != nil {
+			// Pass counts include logical output. Store counters measure the
+			// writes that actually reached SQLite.
+			report.PassEdgeCount += filter.withheld
+			report.ContextWithdrawnEdges = filter.withheld
+		}
 		if filtered {
 			report.NodeCount, report.EdgeCount = filteredNodes, filteredEdges
 		}
@@ -1634,8 +1645,8 @@ type contextCorpus interface {
 // the store: no node rows, no edge rows, no files inventory, no symbol FTS, no
 // clone or constant-value projection, no vectors. Against the generation
 // handle (the fallback, when the pass could not take the in-memory route) the
-// rows were already written and this withdraws them, which removes the durable
-// duplication but not the transient write.
+// rows already written are withdrawn here. Clone links between proven
+// read-only files can be omitted earlier, at materialization.
 func (b *SparseGenerationBuilder) withholdContextPayload(
 	ctx context.Context,
 	req BuildRequest,
@@ -1994,7 +2005,7 @@ func (s contextSeparation) record(plan *buildPlan, report *BuildReport) {
 	report.ContextMasks = len(s.withheldPaths)
 	report.ContextRetainedPaths = s.retainedPaths
 	report.ContextWithdrawnNodes = s.nodes
-	report.ContextWithdrawnEdges = s.edges
+	report.ContextWithdrawnEdges += s.edges
 }
 
 // separateContextPayload is the fallback mode: the pass wrote its whole file
