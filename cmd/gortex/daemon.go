@@ -830,9 +830,6 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			if deferredRetirements != nil {
 				deferredRetirements.MarkReady()
 			}
-			// Seed held back the payload deletion of any untrack the last
-			// stop interrupted; with the graph queryable it can run now.
-			state.lifecycle.ReleaseHeldRepositoryCleanups()
 		})
 		mw, warmup := warmupDaemonStateContext(ctx, state, logger, markReady, controller.startAndAttachWatcher)
 		if !warmup.canFinalize(ctx) {
@@ -917,6 +914,11 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			state.mcpServer.MigrateSymbolAnchors(logger)
 			migrationStep()
 		}
+		// Seed held back the physical cleanup of any untrack the last stop
+		// interrupted; release it now that warmup's own base publications and
+		// migrations have settled (the deferred call on warmup exit also
+		// releases it if warmup ends early).
+		state.lifecycle.ReleaseHeldRepositoryCleanups()
 		compactionScheduled = scheduleDaemonCompactionWithGate(compactionTask, warmupTask, compactionGate, state, logger)
 		if warmup != nil && warmup.resolveErr != nil {
 			catchupTask.start(func(ctx context.Context) {

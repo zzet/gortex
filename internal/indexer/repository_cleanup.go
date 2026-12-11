@@ -379,17 +379,17 @@ func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID 
 	_ = l.detachWatcherContext(ctx, state.identity.RepoPrefix)
 	finalize := l.repositoryConfigFinalizer(state.identity.RootPath, state.cause)
 	_, _, err = l.mi.purgeRepoForCleanup(ctx, state.identity.RepoPrefix, finalize)
-	if state.identity.RootPath != "" {
-		// A held startup cleanup was never registered in this process, so
-		// purgeRepoForCleanup sees nil metadata and skips forgetRepoLoad.
-		// Drop any lingering load record for its root here as a second guard.
-		l.mi.forgetRepoLoad(state.identity.RootPath)
-	}
 	if l.mi.GetMetadata(state.identity.RepoPrefix) == nil {
 		l.notifyTrackedSetChanged()
 	}
 	if err != nil {
 		return err
+	}
+	if state.identity.RootPath != "" {
+		// A held startup cleanup was never registered in this process, so
+		// purgeRepoForCleanup sees nil metadata and skips forgetRepoLoad.
+		// Drop any lingering load record for its root once the purge succeeds.
+		l.mi.forgetRepoLoad(state.identity.RootPath)
 	}
 	state.payloadPurged = true
 	return nil
@@ -620,6 +620,16 @@ func (l *CheckoutLifecycle) cancelRepositoryCleanup() *repositoryCleanupRuntime 
 		runtime.cancel()
 	}
 	return runtime
+}
+
+// StopRepositoryCleanupForTest stops the cleanup runtime and joins its
+// goroutines without waiting on active reader leases, so a restart test can
+// release a pinned lease afterwards without racing the cleanup worker.
+func (l *CheckoutLifecycle) StopRepositoryCleanupForTest() {
+	if l == nil {
+		return
+	}
+	l.closeRepositoryCleanup()
 }
 
 func (l *CheckoutLifecycle) closeRepositoryCleanup() {

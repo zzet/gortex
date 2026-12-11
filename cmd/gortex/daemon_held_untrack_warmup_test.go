@@ -42,15 +42,13 @@ func TestWarmupSkipsHeldUntrackAndLeavesNoLoadRecord(t *testing.T) {
 		require.ErrorIs(t, err, indexer.ErrRepositoryCleanupPending)
 	}
 	require.True(t, out.Pending, "untrack finished under a pinned reader")
-	first.basePublisher.Close()
-	// SharedServer.Close runs CheckoutLifecycle.Close, which stops the cleanup
-	// runtime before draining active reader leases. Release the pin once Close
-	// is waiting on the lease drain so the untrack remains interrupted on disk.
-	closeErr := make(chan error, 1)
-	go func() { closeErr <- first.shared.Close() }()
-	time.Sleep(100 * time.Millisecond)
+	// Stop the cleanup runtime deterministically before releasing the reader
+	// lease so the cleanup worker cannot wake and finish the untrack in this
+	// process; Close then drains the released lease without running cleanup.
+	first.lifecycle.StopRepositoryCleanupForTest()
 	pin.Release()
-	require.NoError(t, <-closeErr)
+	first.basePublisher.Close()
+	require.NoError(t, first.shared.Close())
 
 	// Process 2: simulate daemon startup with deferred seed retirements and
 	// boot-time repo announcement before Seed + warmup.

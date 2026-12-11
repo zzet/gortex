@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql/driver"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -135,4 +136,117 @@ func TestUncatalogedRepositoryPurgeCancelAfterRestubRollsBack(t *testing.T) {
 	restored, err := s.PayloadInputRevisionContext(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, revision, restored, "canceling inside the transaction must not publish topology")
+}
+
+func TestPurgeRepoWithRestubsYieldsBasePurgeChunksToConcurrentWrites(t *testing.T) {
+	s, plan := untrackContextFixture(t)
+
+	// Populate more than basePurgeNodeChunkSize base nodes + intra-repo edges
+	// so PurgeRepoWithRestubsContext takes the chunked yielding path.
+	const extraNodes = basePurgeNodeChunkSize*2 + 250
+	nodes := make([]*graph.Node, 0, extraNodes)
+	edges := make([]*graph.Edge, 0, extraNodes)
+	for i := 0; i < extraNodes; i++ {
+		id := fmt.Sprintf("provider/pkg_%04d.go::Fn%04d", i/20, i)
+		nodes = append(nodes, &graph.Node{
+			ID:         id,
+			Name:       fmt.Sprintf("Fn%04d", i),
+			RepoPrefix: "provider",
+			FilePath:   fmt.Sprintf("provider/pkg_%04d.go", i/20),
+			Kind:       graph.KindFunction,
+		})
+		if i > 0 {
+			edges = append(edges, &graph.Edge{
+				From:     nodes[i-1].ID,
+				To:       id,
+				Kind:     graph.EdgeCalls,
+				FilePath: nodes[i-1].FilePath,
+				Line:     10 + i,
+			})
+		}
+	}
+	require.NoError(t, s.AddBatchChecked(nodes, edges))
+
+	revision, err := s.PayloadInputRevisionContext(t.Context())
+	require.NoError(t, err)
+
+	var chunks int
+	var interleavedErr error
+	const interleavedID = "consumer/app.go::WrittenBetweenChunks"
+	prevHook := basePurgeChunkCommittedHook
+	basePurgeChunkCommittedHook = func(prefix string, deletedNodes int) {
+		chunks++
+		if chunks == 1 {
+			// Must succeed without deadlocking: writeMu is released between chunks.
+			interleavedErr = s.AddBatchChecked([]*graph.Node{{
+				ID:         interleavedID,
+				Name:       "WrittenBetweenChunks",
+				RepoPrefix: "consumer",
+				FilePath:   "consumer/app.go",
+				Kind:       graph.KindFunction,
+			}}, nil)
+		}
+	}
+	t.Cleanup(func() { basePurgeChunkCommittedHook = prevHook })
+
+	committed, err := s.PurgeRepoWithRestubsContext(t.Context(), "provider", revision, plan)
+	require.NoError(t, err)
+	require.True(t, committed)
+	require.NoError(t, interleavedErr)
+	require.GreaterOrEqual(t, chunks, 3, "expected base purge to split into multiple chunks")
+
+	// All provider rows are gone, consumer's incoming edge was restubbed, and
+	// the write committed between chunks survived.
+	require.Empty(t, s.GetRepoNodes("provider"))
+	require.NotNil(t, s.GetNode(interleavedID))
+	calls := s.GetOutEdges(untrackBoundaryCaller)
+	require.Len(t, calls, 1)
+	require.Equal(t, untrackBoundaryStub, calls[0].To)
+}
+
+func TestPurgeRepoWithRestubsChunkedCancelResumesCleanly(t *testing.T) {
+	s, plan := untrackContextFixture(t)
+
+	const extraNodes = basePurgeNodeChunkSize + 300
+	nodes := make([]*graph.Node, 0, extraNodes)
+	for i := 0; i < extraNodes; i++ {
+		nodes = append(nodes, &graph.Node{
+			ID:         fmt.Sprintf("provider/f_%04d.go::F%04d", i/20, i),
+			Name:       fmt.Sprintf("F%04d", i),
+			RepoPrefix: "provider",
+			FilePath:   fmt.Sprintf("provider/f_%04d.go", i/20),
+			Kind:       graph.KindFunction,
+		})
+	}
+	require.NoError(t, s.AddBatchChecked(nodes, nil))
+
+	revision, err := s.PayloadInputRevisionContext(t.Context())
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	prevHook := basePurgeChunkCommittedHook
+	basePurgeChunkCommittedHook = func(prefix string, deletedNodes int) {
+		cancel()
+	}
+	t.Cleanup(func() { basePurgeChunkCommittedHook = prevHook })
+
+	committed, err := s.PurgeRepoWithRestubsContext(ctx, "provider", revision, plan)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, committed)
+	remaining := s.GetRepoNodes("provider")
+	require.NotEmpty(t, remaining, "second chunk should still remain after cancel")
+	require.Less(t, len(remaining), extraNodes+1, "first chunk should have reduced remaining nodes")
+
+	// Retry with a fresh context and witness finishes the remaining rows.
+	basePurgeChunkCommittedHook = nil
+	nextRev, err := s.PayloadInputRevisionContext(t.Context())
+	require.NoError(t, err)
+	committed, err = s.PurgeRepoWithRestubsContext(t.Context(), "provider", nextRev, nil)
+	require.NoError(t, err)
+	require.True(t, committed)
+	require.Empty(t, s.GetRepoNodes("provider"))
+	calls := s.GetOutEdges(untrackBoundaryCaller)
+	require.Len(t, calls, 1)
+	require.Equal(t, untrackBoundaryStub, calls[0].To)
 }

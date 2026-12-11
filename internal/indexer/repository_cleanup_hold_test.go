@@ -286,10 +286,11 @@ func TestMeasureInterruptedUntrackStartup(t *testing.T) {
 	require.NotNil(t, f.store.GetNode(write.ID))
 	healthy := time.Since(started)
 
-	// Issue a bounded series of writes to the healthy repository while the
-	// deferred delete runs (spanning both payload retirement and the base-row
-	// purge) so we measure how much the delete stalls the edit path without
-	// starving PurgeRepoWithRestubsContext's payload-input witness forever.
+	// Issue writes to the healthy repository every 750 ms for the whole
+	// post-ready delete (spanning both payload retirement and the chunked
+	// base-row purge) so write_p50 and write_max cover both phases while
+	// leaving enough quiet gap between ticks (and avoiding a 1 s phase-lock)
+	// for PurgeRepoWithRestubsContext's pre-commit witness check to land.
 	stopWrites := make(chan struct{})
 	var writeMu sync.Mutex
 	var writeDurs []time.Duration
@@ -298,9 +299,9 @@ func TestMeasureInterruptedUntrackStartup(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		ticker := time.NewTicker(500 * time.Millisecond)
+		ticker := time.NewTicker(750 * time.Millisecond)
 		defer ticker.Stop()
-		for i := 0; i < 10; i++ {
+		for i := 0; ; i++ {
 			select {
 			case <-stopWrites:
 				return
