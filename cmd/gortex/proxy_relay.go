@@ -191,6 +191,9 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) erro
 	if dial == nil {
 		dial = dialDaemon
 	}
+	if cfg.timings == (proxyTimings{}) {
+		cfg.timings = defaultProxyTimings()
+	}
 	state := &proxyRelayState{
 		ctx:           relayCtx,
 		handshake:     cfg.handshake,
