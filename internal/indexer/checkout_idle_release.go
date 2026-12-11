@@ -269,7 +269,7 @@ func (l *CheckoutLifecycle) releaseIdleCheckout(ctx context.Context, checkout st
 	}
 	// The coordinator first: a live one would rebuild the cleared route on
 	// its next cycle. Its owed retirements move to the lifecycle.
-	l.dropCoordinator(checkout.CheckoutID)
+	l.stopCoordinator(checkout.CheckoutID, checkout.Incarnation, false)
 	err = l.catalog.FlipCheckoutRoute(ctx, store_sqlite.FlipCheckoutRouteRequest{
 		CheckoutID: checkout.CheckoutID, GraphID: route.GraphID,
 		CommitGenerationID: 0, DirtyGenerationID: 0,

@@ -216,6 +216,16 @@ func (l *CheckoutLifecycle) SetPrimary(ctx context.Context, graphID string) (Set
 		return out, err
 	}
 
+	l.coordMu.Lock()
+	for _, dependent := range preview.Dependents {
+		if restart := l.textRestarts[dependent.ID]; restart != nil &&
+			restart.owner.primary.GraphID == preview.CurrentGraphID &&
+			restart.owner.primaryEpoch == preview.PrimaryEpoch {
+			l.revokeCheckoutTextRestartLocked(dependent.ID)
+		}
+	}
+	l.coordMu.Unlock()
+
 	// If the replacement primary already has a servable committed base (it may
 	// have published while still a secondary), no new adoption event will fire for
 	// it, so re-mark readiness now — otherwise a rehome waits for the global latch.
@@ -260,7 +270,7 @@ func (l *CheckoutLifecycle) SetPrimary(ctx context.Context, graphID string) (Set
 func (l *CheckoutLifecycle) rehomeCheckout(
 	ctx context.Context, checkout store_sqlite.Checkout, graphID string,
 ) error {
-	l.dropCoordinator(checkout.CheckoutID)
+	l.stopCoordinator(checkout.CheckoutID, checkout.Incarnation, false)
 	coordinator, err := l.buildCoordinator(ctx, graphID, checkout)
 	if err != nil {
 		return err

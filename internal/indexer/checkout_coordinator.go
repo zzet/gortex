@@ -721,12 +721,17 @@ type CheckoutCoordinator struct {
 	// the checkout's text searcher is keyed by — see checkout_text_search.go.
 	dirtyFingerprint string
 
-	// textMu guards the checkout's own trigram searcher and is held across the
-	// build, so concurrent searches on one checkout pay for one index.
+	// textMu guards the checkout's trigram searcher and its full-build
+	// reservation. The full build itself runs outside the mutex.
 	textMu    sync.Mutex
 	textIndex *trigram.Searcher
 	textKey   string
 	textState checkoutTextState
+	// textOwner is fixed before lifecycle registration. Incoming snapshots
+	// can be attached at registration and cleared by the actor's shutdown.
+	textOwner       checkoutTextOwner
+	textIncoming    atomic.Pointer[checkoutTextSnapshot]
+	textDestination atomic.Pointer[checkoutTextRestart]
 
 	cycleDone func(CheckoutCycle)
 	// prewarm loads the view reader's masks for a stack a flip will route
