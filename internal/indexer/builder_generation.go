@@ -760,14 +760,14 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 			if !published && !keepsReservationOnCancel(ctx) {
 				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), generationAbandonTimeout)
 				defer cancel()
-				b.abandon(cleanupCtx, generationID)
+				cause := physicalErr
+				if cause == nil {
+					// Panic unwinding has no named return error. The outer defer
+					// still completes the flight and re-panics the original value.
+					cause = fmt.Errorf("indexer: payload generation %d exited before publication", generationID)
+				}
+				b.abandon(cleanupCtx, generationID, generationFailureReason(ctx, cause, "build abandoned before publication"))
 				if failed != nil {
-					cause := physicalErr
-					if cause == nil {
-						// Panic unwinding has no named return error. The outer defer
-						// still completes the flight and re-panics the original value.
-						cause = fmt.Errorf("indexer: payload generation %d exited before publication", generationID)
-					}
 					if err := failed(cleanupCtx, cause); err != nil && physicalErr != nil {
 						// Retain errors.Is for the physical failure. A refused/lost
 						// notification must not make the failed build successful.
@@ -3437,16 +3437,38 @@ func (b *SparseGenerationBuilder) declareProducers(
 	return nil
 }
 
+// generationFailureReason chooses the diagnostic stored in view_generations.error
+// when an unpublished generation leaves building for failed. When a build
+// stopped on context.Canceled whose context carries a richer cancel cause (such
+// as verified working-tree motion or live contract demand), prefer that cause
+// so operators can tell preemption apart from a real build error.
+func generationFailureReason(ctx context.Context, cause error, fallback string) string {
+	if cause != nil && errors.Is(cause, context.Canceled) && ctx != nil {
+		if ctxCause := context.Cause(ctx); ctxCause != nil && ctxCause != context.Canceled {
+			if msg := strings.TrimSpace(ctxCause.Error()); msg != "" {
+				return msg
+			}
+		}
+	}
+	if cause != nil {
+		if msg := strings.TrimSpace(cause.Error()); msg != "" {
+			return msg
+		}
+	}
+	return fallback
+}
+
 // abandon moves a generation whose build did not reach publish out of the
 // building state, so nothing adopts it and a sweep can collect it.
 //
-// A generation that has already left building is left alone: the pre-publish
-// step supersedes the one it refuses, and re-stating that verdict as a failure
-// would lose the distinction between "this build broke" and "this build's
-// inputs moved".
-func (b *SparseGenerationBuilder) abandon(ctx context.Context, generationID int64) {
-	err := b.Store.Catalog().SetViewGenerationState(
-		ctx, generationID, store_sqlite.ViewGenerationFailed, store_sqlite.ViewGenerationBuilding)
+// A generation that has already left building is left alone so an earlier
+// transition (such as tear recording a working-tree move) keeps its cause.
+func (b *SparseGenerationBuilder) abandon(ctx context.Context, generationID int64, reason string) {
+	if strings.TrimSpace(reason) == "" {
+		reason = "build abandoned before publication"
+	}
+	err := b.Store.Catalog().FailViewGeneration(
+		ctx, generationID, reason, store_sqlite.ViewGenerationBuilding)
 	if err != nil && !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
 		b.Logger.Warn("indexer: could not mark an abandoned generation failed",
 			zap.Int64("generation", generationID), zap.Error(err))
@@ -3463,9 +3485,12 @@ func (b *SparseGenerationBuilder) abandon(ctx context.Context, generationID int6
 // only by caller discipline. Failed is neither, so a torn build can never be
 // routed, served or chained on; the retirement sweeps collect failed
 // generations like superseded ones, leases respected.
-func (b *SparseGenerationBuilder) tear(ctx context.Context, generationID int64) error {
-	return b.Store.Catalog().SetViewGenerationState(
-		ctx, generationID, store_sqlite.ViewGenerationFailed, store_sqlite.ViewGenerationBuilding)
+func (b *SparseGenerationBuilder) tear(ctx context.Context, generationID int64, reason string) error {
+	if strings.TrimSpace(reason) == "" {
+		reason = "working-tree build torn before publication"
+	}
+	return b.Store.Catalog().FailViewGeneration(
+		ctx, generationID, reason, store_sqlite.ViewGenerationBuilding)
 }
 
 // derivedGenerationTarget reports whether a store handle is pinned to a

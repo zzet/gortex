@@ -35,7 +35,7 @@ import (
 // index changes in a way an old on-disk DB would not already have, and append a
 // matching schemaMigrations entry describing how to bring an older store
 // forward (in place, or by rebuild).
-const currentSchemaVersion = 45
+const currentSchemaVersion = 46
 
 // schemaMigration is one forward step. Exactly one strategy applies:
 //   - rebuild=true: the change introduces structure/data that can only come
@@ -155,6 +155,7 @@ var schemaMigrations = []schemaMigration{
 	{version: 43, name: "cover workspace dead-code candidate seeks", inPlace: coverDeadCodeEligibleWorkspaceIndex, preserveAnalysis: true},
 	{version: 44, name: "seek registered checkout roots", inPlace: createCheckoutRootIndexes, preserveAnalysis: true},
 	{version: 45, name: "fence published bare owner transfers", inPlace: createBareOwnerTransitions, preserveAnalysis: true},
+	{version: 46, name: "cover scoped exact-name reads", inPlace: coverNodeDeclarationIndex, preserveAnalysis: true},
 }
 
 // An existing v42 key must be replaced: IF NOT EXISTS cannot upgrade its shape.
@@ -178,7 +179,8 @@ func createEffectiveWorkspaceIndex(tx *sql.Tx) error {
 // Rebuild just the secondary index; graph payload, identity and receipts stay
 // unchanged. The same DDL serves fresh stores and existing bulk sealing. An
 // upgrade from v25 or older already rebuilt nodes_by_name in its current shape
-// at v26, so an index that matches is left alone rather than built twice.
+// at v26, and one from v37 or older does so at v38, so an index that matches is
+// left alone rather than built twice. v46 added the ownership columns.
 func coverNodeDeclarationIndex(tx *sql.Tx) error {
 	current, err := indexColumnsMatch(tx, "nodes_by_name", nodesByNameIndexColumns)
 	if err != nil || current {

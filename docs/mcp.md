@@ -344,8 +344,9 @@ lanes. REST `/v1/tools/<name>` calls run their handlers directly and are not
 admitted through these lanes. Mutating calls have two reserved slots and can
 also use free shared slots. A dry-run rename (`rename_symbol` or `refactor`
 `rename` with `dry_run: true`) writes nothing and is admitted as a fast read;
-a rename that writes stays mutating. Slow calls (`outline`, `dead_code`
-and analysis) hold at most two slots; other calls use the fast lane. Free slots
+a rename that writes stays mutating. Slow calls (`outline`, `dead_code`,
+analysis, and the `ask` research agent, which makes up to 16 model calls)
+hold at most two slots; other calls use the fast lane. Free slots
 serve queued mutating calls first, then fast, then slow, with one bound: while
 a queued slow call has room in the slow lane, at most four grants in a row go
 to the other lanes before the slow lane takes the next one. That turn never
@@ -410,7 +411,7 @@ over a very large tree, or `ask` against a slow local model.
 | `edit_symbol` | Edit a symbol's source directly by ID — no Read needed. Line-ending tolerant: an LF-authored `old_source` matches a CRLF file (and vice versa) and the replacement adopts the file's endings (`eol_normalized: true` rides on the response). Optional `base_sha` content-hash guard refuses the write when the on-disk SHA has drifted; every success carries `new_sha` so the next edit can pipeline without re-reading |
 | `edit_file` | Edit any file (markdown, config, spec, template, source) by exact string replacement — accepts absolute paths or repo-rooted paths. Line-ending tolerant: an LF-authored `old_string` matches a CRLF file (and vice versa) and the replacement is written with the file's own endings (`eol_normalized: true` rides on the response). Same `base_sha` / `new_sha` drift guard. Kills Read-before-Edit for files not in the graph |
 | `write_file` | Create or overwrite any file — atomic temp+rename, re-indexes on write. Same `base_sha` / `new_sha` drift guard |
-| `mutation_status` | What a file mutation actually did, after the fact. Reports `disk_status` (`committed` / `not_applied` / `failed` / `in_flight`) separately from `graph_status` (`fresh` / `pending` / `stale` / `failed`), selected by `receipt`, `mutation_id`, or `path`. Use it instead of retrying when an edit call was abandoned at its deadline |
+| `mutation_status` | What a file mutation actually did, after the fact. Reports `disk_status` (`committed` / `not_applied` / `failed` / `in_flight`) separately from `graph_status` (`fresh` / `pending` / `stale` / `failed`), selected by `receipt`, `mutation_id`, `path`, or a batch `transaction_id`. A batch can also report `graph_status=untracked`: replay the identical batch with the same ID to re-admit publication. Use it instead of retrying when an edit call was abandoned at its deadline |
 | `rename_symbol` | Coordinated multi-file rename with all references — definition, graph usages, receiver lines, and test names that embed the old identifier. A C++ method also gets its in-class declaration (not a graph node), and a virtual method its whole override family; a C++ rename that cannot cover all of that (base method outside the graph, overloaded declaration, class not in the graph, a non-virtual method linked as an override of its namesake, a declaration or family site in a file still being reindexed) is refused. An out-of-line method of a lower-case class (`void my_class::run()`) is indexed as a free function, so its declaration is not renamed. Replacement is whole-identifier, so renaming `Get` leaves `GetUser` intact. Every target line is re-verified against disk and every affected file is parse-gated before anything is written, so the rename lands completely or is refused; `dry_run: true` returns the identical edit list without writing. Successful responses carry `status` (`applied` / `would_apply` / `no_edits`) plus per-file `bytes_written` / `new_sha` / `reindexed`. An existing unindexed target returns a structured `symbol_not_indexed` error only when the configured extractor anchors the requested declaration. Its `safe_fallback.request` is a guarded exact edit of that declaration line (`scope: declaration_only`); same-file and cross-file references remain explicitly unproven, and the refusal itself writes no bytes |
 | `move_symbol` | Relocate a function / method / type / variable / const to another file. Cross-package moves rewrite every qualified reference, drop the source import, add the target import, synthesise the target file if missing. Go for now |
 | `inline_symbol` | Replace every callsite of a trivial single-statement / single-expression callee with the body — refuses cleanly on defer, spawn, close-over-scope, multi-return, or side-effecting arg. `delete_after: true` removes the declaration. Go for now |
@@ -502,8 +503,8 @@ all* is a third question — see the next section.
 
 A tool call is bounded (`GORTEX_MCP_TOOL_TIMEOUT`, default 60s). When a handler
 outruns that budget the transport is released and the handler keeps running, so
-a write can land *after* the client was answered. The mutating tools make that
-observable instead of leaving it unknown:
+a write can land *after* the client was answered. The single-file edit tools
+make that observable instead of leaving it unknown:
 
 - **Before the disk commit**, a cancelled request is refused and nothing is
   written. The response says `disk_status=not_applied` and retrying is safe.
@@ -516,10 +517,24 @@ observable instead of leaving it unknown:
 - `edit_file` / `write_file` / `edit_symbol` accept an optional `mutation_id`
   idempotency key. Retrying with the same key and the identical edit replays
   the original result without writing again; reusing it for a different edit is
-  refused. `batch_edit` has the equivalent `transaction_id`.
+  refused.
 
-Successful edit responses carry `disk_status`, `graph_status`, and
+Successful single-file edit responses carry `disk_status`, `graph_status`, and
 `mutation_receipt` alongside the existing `new_sha` / `reindexed` fields.
+
+For `edit.batch` (legacy `batch_edit`), the optional `transaction_id` identifies
+the durable transaction. The server allocates one if omitted and includes it in
+the success or `batch_transaction={...}` deadline response. Supply the ID
+before sending the edit if you need to recover from losing the entire reply.
+
+Query the original checkout with `change` operation `receipt` and
+`options.transaction_id`, or ask for batch status without edits. Neither lookup
+writes files or admits publication. If the journal was interrupted or
+`graph_status=untracked`, replay the identical edits under the same ID to
+resume recovery or publication without repeating the source writes. Pending
+publication is still tracked and can finish on its own. A `failed` publication
+is terminal for that transaction; repair it separately with
+`workspace_admin` operation `reindex`.
 
 `physical_evidence` and `disk_status` answer different questions and compose:
 the first attests *what bytes* are on disk, the second whether the write

@@ -400,7 +400,7 @@ func (d *mcpDispatcher) SessionStarted(sess *daemon.Session, write func([]byte) 
 		return
 	}
 	if err := d.srv.ConnectSession(sess.ID, write); err != nil {
-		d.logger.Debug("daemon: notification session unavailable",
+		d.logger.Warn("daemon: notification session unavailable",
 			zap.String("session_id", sess.ID), zap.Error(err))
 	}
 }

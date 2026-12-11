@@ -214,7 +214,15 @@ func (s *Server) handleRunInspections(ctx context.Context, req mcp.CallToolReque
 		if !want[sp.ID] {
 			continue
 		}
+		// Each inspection is a whole-scope pass; stop between them once
+		// the call is cancelled or out of budget.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		raw := sp.Run(ctx, s, scope)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		// Apply per-call filters: severity + cap.
 		filtered := make([]inspectionViolation, 0, len(raw))
 		for _, v := range raw {

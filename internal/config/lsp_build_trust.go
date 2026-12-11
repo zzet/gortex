@@ -228,7 +228,9 @@ func cleanTrustRoot(root string) string {
 //     repository too;
 //   - "global" trusts every server in every repository.
 //
-// It changes the in-memory config only; call Save to persist it.
+// It changes the in-memory config only; call Save to persist it. It is for
+// explicit user commands: Save writes a change made here even when the config
+// file is missing, while a background save of trust loaded earlier does not.
 func (gc *GlobalConfig) SetLSPBuildTrust(mode, root string) error {
 	_, err := gc.SetLSPBuildTrustReport(mode, root)
 	return err
@@ -269,6 +271,7 @@ func (gc *GlobalConfig) SetLSPBuildTrustReport(mode, root string) ([]string, err
 	default:
 		return nil, fmt.Errorf("lsp build trust: unknown mode %q (want off, project or global)", mode)
 	}
+	gc.buildTrustSet = true
 	return removed, nil
 }
 
