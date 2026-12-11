@@ -62,12 +62,16 @@ The schema step is one-way: an older binary refuses the upgraded store. To
 downgrade, restore a backup taken before the upgrade.
 
 The first start of this version gives a repository a full re-track if an
-older binary was killed while re-indexing it. That interrupted re-index left
-no freshness row, and the new start reads a missing row as an interrupted
-re-index. Nothing needs to be done.
+older binary was killed while re-indexing it through the path that deletes
+the freshness row first. The new start reads the missing row as an
+interrupted re-index. Nothing needs to be done. An older binary killed while
+it re-indexed a repository on request (`index_repository`), which keeps the
+freshness row until it finishes, leaves nothing this version can detect; run
+`index_repository` on that repository again.
 
-Automatic recovery is limited to three interrupted attempts per repository.
+Automatic recovery is limited to three unfinished attempts per repository.
 After that, the daemon stops retrying, logs `automatic recovery stopped`, and
 reports the repository as `recovery stopped` in `gortex daemon status`,
-`gortex repos` and `index_health`. Run `index_repository` on it once the cause
-(for example, memory pressure) is dealt with.
+`gortex repos` and `index_health`. Until then the repository is served as the
+store holds it, so queries may be incomplete. Run `index_repository` on it once
+the cause (for example, memory pressure) is dealt with.
