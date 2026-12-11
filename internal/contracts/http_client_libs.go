@@ -183,6 +183,7 @@ func (h *HTTPExtractor) detectClientLibConsumers(
 	suppliedTree *parser.ParseTree,
 	store EndpointConstStore,
 	repoPrefix string,
+	fileConsts *sameFileURLConsts,
 ) []Contract {
 	libs := httpClientLibraries[lang]
 	ad := clientLibAdapters[lang]
@@ -226,6 +227,9 @@ func (h *HTTPExtractor) detectClientLibConsumers(
 
 	var out []Contract
 	seen := map[string]bool{}
+	if fileConsts == nil {
+		fileConsts = &sameFileURLConsts{text: string(src)}
+	}
 	ad.walkCalls(root, src, func(recv, method string, args []*sitter.Node, line int) {
 		libName, ok := env[recv]
 		if !ok {
@@ -235,8 +239,21 @@ func (h *HTTPExtractor) detectClientLibConsumers(
 		if urlArg == nil {
 			return
 		}
-		path, ok := ResolveEndpointArg(urlArg, src, filePath, repoPrefix, store, true)
-		if !ok || path == "" {
+		path, unresolvedBase, handled := resolveInterpolatedClientURL(urlArg, src, fileConsts, filePath, repoPrefix, store)
+		if !handled {
+			var resolvedOK bool
+			path, resolvedOK = ResolveEndpointArg(urlArg, src, filePath, repoPrefix, store, true)
+			if !resolvedOK && urlArg.Type() == "identifier" {
+				if v, found := fileConsts.lookup(strings.TrimSpace(urlArg.Content(src))); found && isValidConstURLFallback(v) {
+					path, resolvedOK = v, true
+				}
+			}
+			if !resolvedOK || path == "" {
+				return
+			}
+			path, unresolvedBase = resolveLeadingTemplateURL(path, fileConsts)
+		}
+		if path == "" {
 			return
 		}
 		// Reject filesystem / static-asset literals the same way the regex
@@ -245,7 +262,14 @@ func (h *HTTPExtractor) detectClientLibConsumers(
 			(!IsLikelyHTTPRouteLiteral(path, "") || IsStaticAssetPath(path)) {
 			return
 		}
+		host := extractHTTPURLHost(path)
+		if hasUnresolvedURLHost(path) {
+			unresolvedBase = true
+		}
 		normPath, origNames := NormalizeHTTPPathWithParams(path)
+		if shouldDropUnresolvedDynamicConsumer(host, normPath, unresolvedBase) {
+			return
+		}
 		contractID := fmt.Sprintf("http::%s::%s", httpMethod, normPath)
 		// One contract per (id, line) so a chained call walked twice does not
 		// double-emit.
@@ -256,12 +280,12 @@ func (h *HTTPExtractor) detectClientLibConsumers(
 		seen[dedup] = true
 
 		c := Contract{
-			ID:         contractID,
-			Type:       ContractHTTP,
-			Role:       RoleConsumer,
-			SymbolID:   findEnclosingSymbol(fileNodes, line),
-			FilePath:   filePath,
-			Line:       line,
+			ID:       contractID,
+			Type:     ContractHTTP,
+			Role:     RoleConsumer,
+			SymbolID: findEnclosingSymbol(fileNodes, line),
+			FilePath: filePath,
+			Line:     line,
 			Meta: map[string]any{
 				"method":    httpMethod,
 				"path":      normPath,
@@ -269,6 +293,7 @@ func (h *HTTPExtractor) detectClientLibConsumers(
 			},
 			Confidence: 0.9,
 		}
+		stampHTTPClientHost(c.Meta, host)
 		if len(origNames) > 0 {
 			c.Meta["path_param_names"] = origNames
 		}
