@@ -51,6 +51,7 @@ type sqliteReindexMutation struct {
 	oldKey             sqliteReindexKey
 	newRow             sqliteReindexRow
 	resolvedConversion bool
+	refreshIdentity    bool
 }
 
 type sqliteResolvedConversionPlan struct {
@@ -77,6 +78,9 @@ type sqliteReindexSetStats struct {
 	deletedRows                                int
 	insertedRows                               int
 	fastPath, genericFallback, receiptFallback int
+	// refreshUpdatedRows is the part of updatedRows that identity refreshes
+	// moved in place (reindex_rebind.go). Tests and benchmarks read it.
+	refreshUpdatedRows int
 }
 
 func (s sqliteReindexSetStats) writeStatements() int {
@@ -94,6 +98,7 @@ func (s *sqliteReindexSetStats) add(other sqliteReindexSetStats) {
 	s.fastPath += other.fastPath
 	s.genericFallback += other.genericFallback
 	s.receiptFallback += other.receiptFallback
+	s.refreshUpdatedRows += other.refreshUpdatedRows
 }
 
 func (s *Store) reindexEdgesSetOriented(batch []graph.EdgeReindex) (sqliteReindexSetStats, error) {
@@ -359,6 +364,16 @@ func (s *Store) applySQLiteReindexSetTx(ctx context.Context, tx *sql.Tx, mutatio
 		resolvedConversionFastPath = false
 		stats.receiptFallback = 1
 	}
+	// A chunk that is not one uniform conversion is split per mutation: rows
+	// that share no identity with any other row are written in place, the
+	// rest run through the simulator (reindex_rebind.go). A chunk with nothing
+	// to write in place, and a uniform reverse conversion held back for an
+	// active receipt, keep the whole-chunk simulator below.
+	if allowFastPath && !resolvedConversionFastPath && stats.receiptFallback == 0 {
+		if split, ok := planSQLiteReindexSplit(mutations, receipt != nil); ok {
+			return s.applySQLiteReindexSplitTx(tx, split, variableLimit, receipt)
+		}
+	}
 
 	var deletes []sqliteReindexKey
 	var inserts []sqliteReindexRow
@@ -466,6 +481,7 @@ func sqliteReindexMutations(batch []graph.EdgeReindex) ([]sqliteReindexMutation,
 			newRow: newRow,
 			resolvedConversion: !reindex.RefreshIdentity &&
 				graph.IsUnresolvedTarget(oldKey.toID) != graph.IsUnresolvedTarget(newRow.key.toID),
+			refreshIdentity: reindex.RefreshIdentity,
 		})
 	}
 	return mutations, nil
