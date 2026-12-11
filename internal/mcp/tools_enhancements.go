@@ -3188,7 +3188,12 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		fileMap[fp] = append(fileMap[fp], sym)
 	}
 
-	// Compute per-file risk
+	// Compute per-file risk. Every file's walk draws on one impact budget, so
+	// the call's impact time does not grow with the number of changed files;
+	// files the budget does not reach score UNKNOWN.
+	impactCtx, cancelImpact := newDetectBudget(ctx).phaseContext(ctx, detectImpactCap, detectImpactShare)
+	defer cancelImpact()
+	impactTruncated := false
 	var groups []diffFileGroup
 	for fp, syms := range fileMap {
 		if err := ctx.Err(); err != nil {
@@ -3199,11 +3204,12 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		for i, sym := range syms {
 			symbolIDs[i] = sym.ID
 		}
-		impact := diffImpactContext(ctx, reader, symbolIDs, communities, processes)
+		risk, cut := diffImpactBudgetedRisk(impactCtx, ctx, reader, symbolIDs, communities, processes)
+		impactTruncated = impactTruncated || cut
 
 		groups = append(groups, diffFileGroup{
 			FilePath: fp,
-			Risk:     string(impact.Risk),
+			Risk:     risk,
 			Symbols:  syms,
 		})
 	}
@@ -3261,12 +3267,19 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		return mcp.NewToolResultText(b.String()), nil
 	}
 
-	return s.respondJSONOrTOON(ctx, req, map[string]any{
+	result := map[string]any{
 		"files":         groups,
 		"total_symbols": totalSymbols,
 		"total_files":   len(groups),
 		"truncated":     truncated,
-	})
+	}
+	if impactTruncated {
+		// A per-file risk is a lower bound, or UNKNOWN where the shared impact
+		// budget ran out before the file was walked.
+		result["complete"] = false
+		result["impact_truncated"] = true
+	}
+	return s.respondJSONOrTOON(ctx, req, result)
 }
 
 // ---------------------------------------------------------------------------

@@ -83,6 +83,10 @@ type prReviewContext struct {
 	Guards         []analysis.GuardViolation `json:"guards,omitempty"`
 	Simulation     *prReviewSimulation       `json:"simulation,omitempty"`
 	ConfigAudit    *audit.Report             `json:"config_audit,omitempty"`
+	// ImpactTruncated marks risk tiers read from an impact walk that stopped
+	// at its time budget: a lower bound, or UNKNOWN for a file the per-file
+	// budget did not reach.
+	ImpactTruncated bool `json:"impact_truncated,omitempty"`
 }
 
 // diffContextSymbol is the graph-enriched view of one changed symbol: its
@@ -238,8 +242,12 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 	}
 
 	// --- composite impact (verdict input; also exposed) ---
+	budget := newDetectBudget(ctx)
 	if len(ids) > 0 {
-		imp := diffImpactContext(ctx, s.readerFor(ctx), ids, communities, processes)
+		impactCtx, cancelImpact := budget.phaseContext(ctx, detectImpactCap, detectImpactShare)
+		imp := detectImpactFn(impactCtx, s.readerFor(ctx), ids, communities, processes)
+		cancelImpact()
+		out.ImpactTruncated = imp.Truncated
 		out.Impact = &prReviewImpact{
 			Risk:          string(imp.Risk),
 			TotalAffected: imp.TotalAffected,
@@ -250,7 +258,9 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 
 	// --- section: diff_context ---
 	if wantDiffCtx {
-		out.DiffContext = s.buildDiffContextSection(ctx, diff, communities, processes)
+		var cut bool
+		out.DiffContext, cut = s.buildDiffContextSection(ctx, budget, diff, communities, processes)
+		out.ImpactTruncated = out.ImpactTruncated || cut
 		out.Gates = append(out.Gates, reviewGate{
 			Name: "diff_context", Status: prReviewPass,
 			Detail: detailf("%d changed symbol(s) across %d file(s)", len(out.DiffContext), len(diff.ChangedFiles)),
@@ -349,8 +359,10 @@ func (s *Server) prReviewDiffFromIDs(ctx context.Context, idsArg string) *analys
 // buildDiffContextSection builds the graph-enriched changed-symbol context —
 // the same per-symbol enrichment diff_context surfaces (signature, depth-1
 // callers/callees, community, processes) plus the per-file blast-radius risk
-// tier, capped to keep the section bounded.
-func (s *Server) buildDiffContextSection(ctx context.Context, diff *analysis.DiffResult, communities *analysis.CommunityResult, processes *analysis.ProcessResult) []diffContextSymbol {
+// tier, capped to keep the section bounded. The per-file walks share one
+// impact budget; impactTruncated reports a tier read from a walk the budget
+// cut, or a file it did not reach (risk UNKNOWN).
+func (s *Server) buildDiffContextSection(ctx context.Context, budget *detectBudget, diff *analysis.DiffResult, communities *analysis.CommunityResult, processes *analysis.ProcessResult) (syms []diffContextSymbol, impactTruncated bool) {
 	const cap = 50
 	engine := s.engineFor(ctx)
 	reader := s.readerFor(ctx)
@@ -359,7 +371,7 @@ func (s *Server) buildDiffContextSection(ctx context.Context, diff *analysis.Dif
 	fileIDs := map[string][]string{}
 	for _, cs := range diff.ChangedSymbols {
 		if ctx.Err() != nil {
-			return nil
+			return nil, false
 		}
 		if cs.ID == "" {
 			continue
@@ -370,19 +382,21 @@ func (s *Server) buildDiffContextSection(ctx context.Context, diff *analysis.Dif
 		}
 		fileIDs[node.FilePath] = append(fileIDs[node.FilePath], cs.ID)
 	}
+	impactCtx, cancelImpact := budget.phaseContext(ctx, detectImpactCap, detectImpactShare)
+	defer cancelImpact()
 	fileRisk := map[string]string{}
 	for fp, fids := range fileIDs {
 		if ctx.Err() != nil {
-			return nil
+			return nil, false
 		}
-		imp := diffImpactContext(ctx, reader, fids, communities, processes)
-		fileRisk[fp] = string(imp.Risk)
+		risk, cut := diffImpactBudgetedRisk(impactCtx, ctx, reader, fids, communities, processes)
+		fileRisk[fp] = risk
+		impactTruncated = impactTruncated || cut
 	}
 
-	var syms []diffContextSymbol
 	for _, cs := range diff.ChangedSymbols {
 		if ctx.Err() != nil {
-			return nil
+			return nil, false
 		}
 		if len(syms) >= cap {
 			break
@@ -424,7 +438,7 @@ func (s *Server) buildDiffContextSection(ctx context.Context, diff *analysis.Dif
 		}
 		syms = append(syms, info)
 	}
-	return syms
+	return syms, impactTruncated
 }
 
 // buildConfigAuditSection runs the agent-config drift audit over the repo's
