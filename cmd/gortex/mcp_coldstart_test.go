@@ -480,8 +480,9 @@ func (m *autostartRetryMCP) initialize(t *testing.T) {
 }
 
 // callUntilServed sends a tools/call until a daemon answers it, and returns
-// the name of the daemon that did. Notifications are skipped and -32098
-// replies retried.
+// the name of the daemon that did. Notifications are skipped, and -32098
+// and -32097 replies retried: a call sent as the daemon crashes is in flight
+// when the connection drops, and a new instance answers it -32097.
 func (m *autostartRetryMCP) callUntilServed(t *testing.T, firstID int) string {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -503,8 +504,8 @@ func (m *autostartRetryMCP) callUntilServed(t *testing.T, firstID int) string {
 				}
 				return texts[0]
 			}
-			if decoded.Error.Code != proxyDaemonUnavailableCode {
-				t.Fatalf("tools/call = %s, want a result or -32098", frame)
+			if decoded.Error.Code != proxyDaemonUnavailableCode && decoded.Error.Code != proxySessionResetCode {
+				t.Fatalf("tools/call = %s, want a result, -32098 or -32097", frame)
 			}
 			break
 		}
