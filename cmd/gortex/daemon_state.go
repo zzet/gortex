@@ -564,6 +564,20 @@ func warmupDaemonState(state *daemonState, logger *zap.Logger, markReady func())
 
 // Production supplies its daemon-owned context and watcher handoff. The
 // background wrapper above remains useful to isolated startup fixtures.
+// closeStartupTypeScriptServers stops the router's idle TypeScript language
+// servers at workspaces, the checkouts whose resolver helper looks its server
+// up through the router. A server a caller still has pinned keeps running, and
+// a later resolution starts a new one on demand. Helper-owned pools (a pool
+// size above one) are not router providers and keep their own lifetime.
+func closeStartupTypeScriptServers(router *lsp.Router, workspaces []string) {
+	if router == nil {
+		return
+	}
+	for _, workspace := range workspaces {
+		router.CloseCheckoutWorkspace("typescript", workspace)
+	}
+}
+
 func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *zap.Logger, markReady func(), startWatcher func(context.Context, *indexer.MultiWatcher) error) (*indexer.MultiWatcher, *warmupTimings) {
 	timings := &warmupTimings{}
 	if state == nil {
@@ -714,6 +728,9 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	// resolver asks for a supported edge resolution. Time helper construction
 	// separately so repository discovery is visible even when no server starts.
 	finishHelpers := startWarmupStep(logger, "resolver_helper_registration", zap.Int("repos", len(repos)))
+	// The checkouts whose resolver helper is router-backed TypeScript: the
+	// language servers the startup resolve starts there are closed after it.
+	var startupTypeScriptWorkspaces []string
 	if state.resolverLSPRegistry != nil && state.lspRouter != nil {
 		poolSize := lsp.ResolverPoolSizeFromEnv(1)
 		registered, skipped, tsRepos, pythonRepos := 0, 0, 0, 0
@@ -742,6 +759,9 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				switch spec {
 				case "typescript-language-server", "tsgo":
 					tsRepos++
+					if poolSize <= 1 {
+						startupTypeScriptWorkspaces = append(startupTypeScriptWorkspaces, absRoot)
+					}
 				case "pyright", "pyrefly", "ty":
 					pythonRepos++
 				}
@@ -1174,6 +1194,10 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			"elapsed_ms": time.Since(phaseStart).Milliseconds(),
 		})
 	}
+
+	// The startup resolve is done with its TypeScript language servers; free
+	// them before enrichment instead of after the idle reaper's timeout.
+	closeStartupTypeScriptServers(state.lspRouter, startupTypeScriptWorkspaces)
 
 	// The resolve phase is over: parked enrichment applies may now take the
 	// ResolveMutex without contending the warmup resolver.
