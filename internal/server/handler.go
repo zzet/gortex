@@ -1048,29 +1048,6 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// This endpoint materializes every selected node and edge and buffers one
-	// JSON document, which on a large store is a multi-GB allocation that
-	// stalls the daemon. One size guard applies to every request, scoped or
-	// not: the store's maintained counters size it before any read (the
-	// whole-store counters are O(1); the scoped sum reads one counter row per
-	// repository), and over the limit the answer is a 413.
-	if allowedPrefixes == nil {
-		if nodes, edges := h.graph.NodeCount(), h.graph.EdgeCount(); nodes > graphDumpNodeLimit || edges > graphDumpEdgeLimit {
-			graphDumpTooLarge(w, nodes, edges)
-			return
-		}
-	} else {
-		estimates := h.graph.AllRepoMemoryEstimates()
-		var nodes, edges int
-		for prefix := range allowedPrefixes {
-			nodes += estimates[prefix].NodeCount
-			edges += estimates[prefix].EdgeCount
-		}
-		if nodes > graphDumpNodeLimit || edges > graphDumpEdgeLimit {
-			graphDumpTooLarge(w, nodes, edges)
-			return
-		}
-	}
 	// One dump at a time: two concurrent exports can jointly exceed the
 	// daemon's memory budget even when each is under the limit.
 	select {
@@ -1093,6 +1070,32 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 	read := h.beginBaseRead(r, singleRepoPrefix(allowedPrefixes),
 		graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
 	defer read.release()
+
+	// This endpoint materializes every selected node and edge and buffers one
+	// JSON document, which on a large store is a multi-GB allocation that
+	// stalls the daemon. One size guard applies to every request, scoped or
+	// not, and over the limit the answer is a 413. The store's row counters
+	// size it (the scoped sum reads one counter row per repository). It runs
+	// under the pin because, until the counters are ready, the whole-store
+	// counts fall back to a count over the generation. A refused dump loads
+	// no nodes or edges.
+	if allowedPrefixes == nil {
+		if nodes, edges := h.graph.NodeCount(), h.graph.EdgeCount(); nodes > graphDumpNodeLimit || edges > graphDumpEdgeLimit {
+			graphDumpTooLarge(w, nodes, edges)
+			return
+		}
+	} else {
+		estimates := h.graph.AllRepoMemoryEstimates()
+		var nodes, edges int
+		for prefix := range allowedPrefixes {
+			nodes += estimates[prefix].NodeCount
+			edges += estimates[prefix].EdgeCount
+		}
+		if nodes > graphDumpNodeLimit || edges > graphDumpEdgeLimit {
+			graphDumpTooLarge(w, nodes, edges)
+			return
+		}
+	}
 
 	if exporter, ok := h.graph.(graphExportReader); ok && allowedPrefixes != nil {
 		h.writeScopedGraphExport(w, r, exporter, allowedPrefixes, read)

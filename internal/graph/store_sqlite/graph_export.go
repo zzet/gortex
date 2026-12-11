@@ -59,7 +59,7 @@ func (s *Store) ReadScopedGraphExport(ctx context.Context, repos []string, node 
 	if err != nil || !more {
 		return err
 	}
-	if err := readGraphExportEdges(ctx, tx, reposJSON, s.viewGen, edge); err != nil {
+	if err := s.readGraphExportEdges(ctx, tx, reposJSON, edge); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -83,8 +83,11 @@ func readGraphExportNodes(ctx context.Context, tx *sql.Tx, reposJSON string, gen
 	return true, rows.Err()
 }
 
-func readGraphExportEdges(ctx context.Context, tx *sql.Tx, reposJSON string, gen int64, visit func(*graph.Edge) bool) error {
-	rows, err := tx.QueryContext(ctx, graphExportEdgesSQL, reposJSON, gen)
+// readGraphExportEdges applies the structural read filter every other edge
+// read applies, so a scoped dump never returns a legacy row the unscoped dump
+// hides.
+func (s *Store) readGraphExportEdges(ctx context.Context, tx *sql.Tx, reposJSON string, visit func(*graph.Edge) bool) error {
+	rows, err := tx.QueryContext(ctx, graphExportEdgesSQL, reposJSON, s.viewGen)
 	if err != nil {
 		return err
 	}
@@ -98,6 +101,10 @@ func readGraphExportEdges(ctx context.Context, tx *sql.Tx, reposJSON string, gen
 			return err
 		}
 		e.Confidence, e.ConfidenceLabel, e.Origin, e.Tier = confidence.Float64, label.String, origin.String, tier.String
+		if graph.StructuralEdgeTargetInvalid(e.Kind, e.To) {
+			s.noteStructuralReadDrop(graph.StructuralPathSQLiteLightRead, e)
+			continue
+		}
 		if !visit(e) {
 			return rows.Err()
 		}

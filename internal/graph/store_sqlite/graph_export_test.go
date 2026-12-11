@@ -67,6 +67,30 @@ func TestReadScopedGraphExportStopsWhenAVisitorDeclines(t *testing.T) {
 	require.Zero(t, edges, "a declined node side must not read edges")
 }
 
+// Structurally invalid rows written before the write-side filter existed are
+// dropped from the export exactly as the other edge reads drop them, so a
+// scoped dump never returns an edge the unscoped dump hides.
+func TestReadScopedGraphExportDropsStructurallyInvalidEdges(t *testing.T) {
+	s := openScopedProjectionTestStore(t)
+	const target = "a::f#param:p"
+	s.AddNode(&graph.Node{ID: "a::T", Kind: graph.KindType, RepoPrefix: "a"})
+	s.AddNode(&graph.Node{ID: target, Kind: graph.KindVariable, RepoPrefix: "a"})
+	for i, kind := range []graph.EdgeKind{graph.EdgeImplements, graph.EdgeCalls} {
+		_, err := s.writerDB.Exec(`INSERT INTO edges(view_gen, from_id, to_id, kind, file_path, line) VALUES (?, ?, ?, ?, ?, ?)`,
+			s.viewGen, "a::T", target, string(kind), "a/t.go", i+1)
+		require.NoError(t, err)
+	}
+	for _, e := range s.AllEdges() {
+		require.False(t, graph.StructuralEdgeTargetInvalid(e.Kind, e.To), "fixture: the unscoped read kept %s>%s (%s)", e.From, e.To, e.Kind)
+	}
+
+	var kinds []graph.EdgeKind
+	require.NoError(t, s.ReadScopedGraphExport(t.Context(), []string{"a"},
+		func(*graph.Node) bool { return true },
+		func(e *graph.Edge) bool { kinds = append(kinds, e.Kind); return true }))
+	require.Equal(t, []graph.EdgeKind{graph.EdgeCalls}, kinds)
+}
+
 // The repository list is one bound JSON value, so a project scope larger than
 // SQLite's parameter limits needs no special case.
 func TestReadScopedGraphExportTakesManyRepositories(t *testing.T) {

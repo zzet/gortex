@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"sort"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -59,20 +60,40 @@ func TestGraphDumpRunsOneAtATime(t *testing.T) {
 	require.Equal(t, http.StatusOK, getGraph(t, h, "/v1/graph").Code)
 }
 
-// A refused dump never pins the base corpus: the guard and the busy check run
-// before any store read.
-func TestRefusedGraphDumpsNeverTakeTheBaseCorpus(t *testing.T) {
+// materializeCountingStore counts the calls that load the whole corpus, on
+// top of witnessStore's pinned-or-not record of every read.
+type materializeCountingStore struct {
+	*witnessStore
+	materialized atomic.Int32
+}
+
+func (s *materializeCountingStore) AllNodes() []*graph.Node {
+	s.materialized.Add(1)
+	return s.witnessStore.AllNodes()
+}
+
+func (s *materializeCountingStore) AllEdges() []*graph.Edge {
+	s.materialized.Add(1)
+	return s.witnessStore.AllEdges()
+}
+
+// A refused dump releases the pin and materializes nothing. The busy check
+// runs before the pin and reads nothing. The size check runs under the pin,
+// because the store's counters can fall back to a count over the generation,
+// so every read it makes is pinned and none of them loads the corpus.
+func TestRefusedGraphDumpsReleaseThePinAndMaterializeNothing(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		setup func(t *testing.T, h *Handler)
-		want  int
+		name      string
+		setup     func(t *testing.T, h *Handler)
+		want      int
+		readsNone bool
 	}{
-		{"too large", func(t *testing.T, _ *Handler) { withGraphDumpLimits(t, 1, 1) }, http.StatusRequestEntityTooLarge},
-		{"busy", func(_ *testing.T, h *Handler) { h.graphDumpSlot <- struct{}{} }, http.StatusServiceUnavailable},
+		{"too large", func(t *testing.T, _ *Handler) { withGraphDumpLimits(t, 1, 1) }, http.StatusRequestEntityTooLarge, false},
+		{"busy", func(_ *testing.T, h *Handler) { h.graphDumpSlot <- struct{}{} }, http.StatusServiceUnavailable, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			leases := graphview.NewLeaseManager()
-			store := &witnessStore{Store: seededGraph(t), leases: leases}
+			store := &materializeCountingStore{witnessStore: &witnessStore{Store: seededGraph(t), leases: leases}}
 			h := viewBindingHandler(t, store, leases)
 			tc.setup(t, h)
 			for _, target := range []string{"/v1/graph", "/v1/graph?repo=repo"} {
@@ -80,8 +101,13 @@ func TestRefusedGraphDumpsNeverTakeTheBaseCorpus(t *testing.T) {
 				require.Equal(t, tc.want, rec.Code, target)
 			}
 			require.False(t, leases.InUse(graphview.BaseCorpusGeneration), "a refused dump leaked the base-corpus pin")
-			for _, pinned := range store.observations() {
-				require.Fail(t, "a refused dump read the store", "pinned=%v", pinned)
+			require.Zero(t, store.materialized.Load(), "a refused dump loaded the corpus")
+			observations := store.observations()
+			if tc.readsNone {
+				require.Empty(t, observations, "a busy refusal read the store")
+			}
+			for i, pinned := range observations {
+				require.True(t, pinned, "store read %d ran without the base-corpus pin", i)
 			}
 		})
 	}
