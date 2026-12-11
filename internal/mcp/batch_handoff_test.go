@@ -97,6 +97,23 @@ func TestBatchHandoffOnlyForOriginalWorktreeCommit(t *testing.T) {
 	absent(ordinary)
 }
 
+func TestBatchEvidenceMissingReplacementsPreservesCommittedFiles(t *testing.T) {
+	slot := &batchHandoffSlot{files: map[string]*batchHandoffFile{
+		"b": {Replacements: []batchReplacement{{EditIndex: 1, Offset: 3, InsertedBytes: 2}}},
+	}}
+	receipt := batchTransactionReceipt{TransactionID: "committed-batch", DiskStatus: "committed", Files: []batchTransactionFile{
+		{Path: "a", BeforeSHA256: testSHA256("old"), AfterSHA256: testSHA256("new")},
+		{Path: "b", BeforeSHA256: testSHA256("old"), AfterSHA256: testSHA256("old++")},
+	}}
+	captureBatchHandoff(slot, receipt, map[string]*batchFileBuffer{"a": {}, "b": {}})
+	result := slot.attach(mcplib.NewToolResultText("disk=committed"))
+	h := result.Meta.AdditionalFields[batchHandoffMeta].(*batchHandoff)
+	require.Equal(t, "committed", h.DiskStatus)
+	require.Len(t, h.Files, 2)
+	require.Equal(t, batchHandoffFile{Path: "a", Pre: testSHA256("old"), Post: testSHA256("new"), Reason: "missing_replacements"}, h.Files[0])
+	require.Equal(t, []batchReplacement{{EditIndex: 1, Offset: 3, InsertedBytes: 2}}, h.Files[1].Replacements)
+}
+
 func TestBatchEvidenceUnsetNoAllocations(t *testing.T) {
 	req := mcplib.CallToolRequest{}
 	req.Params.Arguments = map[string]any{"edits": []batchEditItem{atomicFileEdit("f", "old", "new")}}
@@ -118,7 +135,7 @@ func TestBatchEvidenceCRLFExecutionOrder(t *testing.T) {
 	srv, dir := setupTestServer(t)
 	file := writeCRLFGoFixture(t, srv, dir)
 	before := readAtomicBatchFixture(t, file)
-	// The symbol edit runs first. Both occurrences then expand by two bytes;
+	// The symbol edit runs first. All three occurrences then expand by two bytes;
 	// the last item replaces a fragment created by the symbol edit.
 	edits := []batchEditItem{
 		{Op: "edit_file", Path: file, OldString: "_ = ", NewString: "_   = ", ReplaceAll: true},
@@ -163,7 +180,6 @@ func replacementIndices(changes []batchReplacement) []int {
 
 func TestBatchEvidenceExactLimitAndUTF8Insertions(t *testing.T) {
 	srv := newAtomicBatchTestServer(t, mutationTestWatcher{})
-	t.Cleanup(srv.DrainBackground)
 	dir := t.TempDir()
 	file := writeAtomicBatchFixture(t, dir, "unicode.txt", strings.Repeat("π", batchReplacementLimit-1))
 	res := callBatchEdit(t, srv, map[string]any{"commit_evidence": "v1", "compact": true, "edits": []any{
@@ -183,7 +199,6 @@ func TestBatchEvidenceExactLimitAndUTF8Insertions(t *testing.T) {
 
 func TestBatchEvidenceExplicitOmissions(t *testing.T) {
 	srv := newAtomicBatchTestServer(t, mutationTestWatcher{})
-	t.Cleanup(srv.DrainBackground)
 	dir := t.TempDir()
 	mixed := writeAtomicBatchFixture(t, dir, "a.txt", "abc\r\ndef\r\n")
 	moved := writeAtomicBatchFixture(t, dir, "b.txt", "move")

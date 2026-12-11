@@ -549,8 +549,9 @@ worktrees, `checkout_id`, `checkout_incarnation` and `checkout_root` across its
   before digest before attributing anything.
 - A file that cannot be replayed gets a `reason` instead of partial replacements:
   `eol_normalized`, `whole_file` (including both sides of a move), `non_regular_file`,
-  or `replacement_limit` (1,024 occurrences per batch). Skip these files unless
-  you already have both verified images.
+  `replacement_limit` (1,024 occurrences per batch), or `missing_replacements`
+  (the write committed but no replacement record was available). Skip these
+  files unless you already have both verified images.
 
 Query the original checkout with `change` operation `receipt` and
 `options.transaction_id`, or ask for batch status without edits. Neither lookup

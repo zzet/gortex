@@ -120,8 +120,11 @@ func captureBatchHandoff(slot *batchHandoffSlot, r batchTransactionReceipt, buff
 		case buffers[f.Path].fileMode.Type() != 0:
 			file.Reason = "non_regular_file"
 		default:
-			entry := slot.files[f.Path]
-			file.Replacements, file.Reason = entry.Replacements, entry.Reason
+			if entry := slot.files[f.Path]; entry != nil {
+				file.Replacements, file.Reason = entry.Replacements, entry.Reason
+			} else {
+				file.Reason = "missing_replacements"
+			}
 		}
 		h.Files = append(h.Files, file)
 	}
