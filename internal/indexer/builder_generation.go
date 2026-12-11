@@ -792,8 +792,17 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 			physicalErr = closeErr
 		}()
 		passClock := newPhaseClock(&report.PassSteps)
-		if err := window.openSettling(ctx); err != nil {
-			return err
+		// A layer with no file to index and no recovered payload writes no
+		// node or edge rows, only masks and metadata, so it has no use for
+		// the bulk window's cache shape. Opening one
+		// would still take the store's pinned writer and checkpoint lease,
+		// and wait out (or fail on) another build's open or a running
+		// checkpoint. A prepared build learns its plan inside prepare, so it
+		// keeps the window.
+		if prepare != nil || adopted || len(plan.indexed) > 0 {
+			if err := window.openSettling(ctx); err != nil {
+				return err
+			}
 		}
 		passClock.lap("window_open")
 		if prepare != nil {
