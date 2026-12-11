@@ -20,6 +20,7 @@ type deferredLanguageProvider struct {
 	fail     bool
 	partial  bool
 	calls    int
+	hook     func()
 }
 
 func (p *deferredLanguageProvider) Name() string        { return "language-" + p.language }
@@ -31,6 +32,9 @@ func (p *deferredLanguageProvider) Enrich(g graph.Store, root string) (*semantic
 }
 func (p *deferredLanguageProvider) EnrichFile(graph.Store, string, string) (*semantic.EnrichResult, error) {
 	p.calls++
+	if p.hook != nil {
+		p.hook()
+	}
 	if p.fail {
 		return nil, fmt.Errorf("%s provider failed", p.language)
 	}
@@ -111,4 +115,63 @@ func TestDeferredPasses_LostAdmissionReportsEnrichErr(t *testing.T) {
 	require.Error(t, result.EnrichErr)
 	require.True(t, idx.pendingEnrich.Load())
 	require.Len(t, pendingLedger(t, idx), 2)
+}
+
+// TestDeferredFileFrontier_PartialDischargeDeclinesNewerGeneration: when a
+// watcher queues work during a pass that only partly completed, the pass must
+// discharge nothing — the newer generation owns every marker, including the
+// completed language's file it re-queued.
+func TestDeferredFileFrontier_PartialDischargeDeclinesNewerGeneration(t *testing.T) {
+	goProvider := &deferredLanguageProvider{language: "go", fail: true}
+	tsProvider := &deferredLanguageProvider{language: "typescript"}
+	idx, mi, goPath, tsPath := deferredLanguageFixture(t, goProvider, tsProvider)
+	tsProvider.hook = func() { idx.markPendingEnrichFiles([]string{tsPath}) }
+
+	result := mi.RunDeferredPassesAllResult(context.Background())
+
+	require.Error(t, result.EnrichErr)
+	require.Equal(t, 1, tsProvider.calls)
+	require.ElementsMatch(t, []string{goPath, tsPath}, pendingLedger(t, idx),
+		"a newer generation keeps every durable marker")
+	files, full, _ := idx.deferredEnrichScope()
+	require.False(t, full)
+	require.ElementsMatch(t, []string{goPath, tsPath}, files, "a newer generation keeps its queued files")
+	require.True(t, idx.pendingEnrich.Load())
+}
+
+// TestDeferredPasses_SupersededTailReportsOnlyOutstandingEnrichment: an attempt
+// that loses ownership before its contract tail (a re-index replaced it) is an
+// enrichment error only while the repo still has enrichment pending. If the
+// pool pass already completed it, warmup must not report enrichment_partial.
+func TestDeferredPasses_SupersededTailReportsOnlyOutstandingEnrichment(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		goFails bool
+	}{
+		{name: "still pending", goFails: true},
+		{name: "already enriched", goFails: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx, mi, _, _ := deferredLanguageFixture(t,
+				&deferredLanguageProvider{language: "go", fail: tc.goFails},
+				&deferredLanguageProvider{language: "typescript"})
+
+			run := mi.BeginDeferredPasses(context.Background(), nil)
+			run.Wait()
+			// A re-index supersedes the attempt between the pool and the tail.
+			require.NoError(t, idx.coordinateRepositoryMutation(context.Background(), OutputEntryDeferredPasses, func() error {
+				idx.deferredAttempt = nil
+				return nil
+			}))
+			result := run.FinishTailResult()
+
+			require.False(t, result.CrossRepoComplete)
+			if tc.goFails {
+				require.ErrorContains(t, result.EnrichErr, "before completion")
+				return
+			}
+			require.False(t, idx.pendingEnrich.Load())
+			require.NoError(t, result.EnrichErr, "a completed pass is not partial because its tail was superseded")
+		})
+	}
 }

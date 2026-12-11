@@ -865,7 +865,9 @@ func (mi *MultiIndexer) beginDeferredPasses(ctx context.Context, applyGate <-cha
 		}
 		if !owned {
 			run.attemptAborted = true
-			if attempt.enrich {
+			// A re-index that superseded the attempt may have enriched the
+			// repo itself; only enrichment still pending is outstanding.
+			if attempt.enrich && attempt.indexer.pendingEnrich.Load() {
 				run.enrichErr = errors.Join(run.enrichErr,
 					deferredEnrichAbortErr(attempt.indexer.repoPrefix, "attempt lost repository ownership before enrichment", err))
 			}
@@ -952,7 +954,10 @@ func (r *DeferredPassesRun) finishOwnedContractTails() {
 		}
 		if !owned {
 			r.attemptAborted = true
-			if attempt.enrich {
+			// The pool pass, or the re-index that superseded the attempt, may
+			// already have completed the enrichment; report only what is
+			// still pending.
+			if attempt.enrich && attempt.indexer.pendingEnrich.Load() {
 				r.enrichErr = errors.Join(r.enrichErr,
 					deferredEnrichAbortErr(attempt.indexer.repoPrefix, "attempt lost repository ownership before completion", err))
 			}
