@@ -397,6 +397,8 @@ type warmupTimings struct {
 	err               error
 	resolveErr        error // failed startup resolve: still queryable, but warmup_incomplete until a catch-up succeeds
 	masterFailed      bool  // the pre-enrichment (master) resolve failed: only a master + cross-repo rerun clears it
+	coldPending       bool  // a failed resolve or seed skipped cold completion: the catch-up retry completes it
+	seedFailed        bool  // the Go module seed failed: the catch-up reruns it before cold completion
 	enrichErr         error // failed or partial semantic enrichment: reported as detail on enrichment_complete
 	prelude           time.Duration
 	prepareResolve    time.Duration
@@ -1471,25 +1473,26 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 
 	// Seed module-derived edges before releasing base copies so committed
 	// bases include them. This runs after readiness and before watcher startup.
+	// Only a failed resolve or seed defers cold completion to the catch-up
+	// retry; a failed bulk finalize or topology batch keeps it pending.
+	batchCompleted := coldCompletionOK
 	finishModuleSeed := startWarmupStep(logger, "go_module_seed")
 	if err := state.multiIndexer.SeedGoModuleDeps(ctx); err != nil {
 		logger.Warn("daemon: seed Go module retries", zap.Error(err))
 		if retryErr := retryWarmupBindingWrite(ctx, err, func() error { return state.multiIndexer.SeedGoModuleDeps(ctx) }); retryErr != nil {
 			coldCompletionOK = false
+			timings.seedFailed = true
 			logger.Warn("daemon: seed Go module retries remain incomplete", zap.Error(retryErr))
 		}
 	}
 	finishModuleSeed()
 	if coldCompletionOK && resolveOK && ctx.Err() == nil {
-		outcomes, err := state.multiIndexer.CompleteColdIndexesWithResults(ctx)
-		if err != nil {
+		if err := completeColdIndexes(ctx, state); err != nil {
 			logger.Error("daemon: cold completion remains pending", zap.Error(err))
 		}
-		for _, outcome := range outcomes {
-			if outcome.Completed {
-				state.basePublisher.Schedule(outcome.RepoPrefix)
-			}
-		}
+	} else if batchCompleted && ctx.Err() == nil && len(state.multiIndexer.PendingColdIndexes()) > 0 {
+		timings.coldPending = true
+		logger.Warn("daemon: cold completion deferred to the catch-up retry", zap.Strings("repos", state.multiIndexer.PendingColdIndexes()))
 	}
 	if ctx.Err() != nil {
 		return nil, timings

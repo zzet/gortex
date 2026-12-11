@@ -911,7 +911,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			migrationStep()
 		}
 		compactionScheduled = scheduleDaemonCompactionWithGate(compactionTask, warmupTask, compactionGate, state, logger)
-		if warmup != nil && warmup.resolveErr != nil {
+		if warmup.needsCatchup() {
 			catchupTask.start(func(ctx context.Context) {
 				retryWarmupCatchup(ctx, state, controller, logger, warmup, start, warmupCatchupRetryDelays)
 			})

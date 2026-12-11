@@ -25,6 +25,7 @@ import (
 type warmupBindingRefusalStore struct {
 	*store_sqlite.Store
 	mu      sync.Mutex
+	refuse  int // call-binding batches to refuse before applying
 	refused int
 }
 
@@ -38,7 +39,7 @@ func (s *warmupBindingRefusalStore) ReindexEdgesTryApplied(batch []graph.EdgeRei
 	s.mu.Lock()
 	refuse := false
 	for _, change := range batch {
-		if change.Edge != nil && change.Edge.Kind == graph.EdgeCalls && s.refused == 0 {
+		if change.Edge != nil && change.Edge.Kind == graph.EdgeCalls && s.refused < s.refuse {
 			s.refused++
 			refuse = true
 			break
@@ -51,7 +52,21 @@ func (s *warmupBindingRefusalStore) ReindexEdgesTryApplied(batch []graph.EdgeRei
 	return s.Store.ReindexEdgesTryApplied(batch, wait)
 }
 
-func TestDaemonColdTransientBindingRefusalPublishesRepairedGraph(t *testing.T) {
+type coldBindingRefusalFixture struct {
+	disk    *store_sqlite.Store
+	store   *warmupBindingRefusalStore
+	state   *daemonState
+	logger  *zap.Logger
+	logs    *observer.ObservedLogs
+	mi      *indexer.MultiIndexer
+	warmup  *warmupTimings
+	refused int
+}
+
+// runColdBindingRefusalWarmup runs a direct cold warmup of one Go repository
+// whose first refuse call-binding batches are refused.
+func runColdBindingRefusalWarmup(t *testing.T, refuse int) *coldBindingRefusalFixture {
+	t.Helper()
 	base := startupPublicationEnv(t)
 	t.Setenv("GORTEX_SHADOW_MAX_FILES", "0")
 	root := filepath.Join(base, "repo")
@@ -60,7 +75,7 @@ func TestDaemonColdTransientBindingRefusalPublishesRepairedGraph(t *testing.T) {
 	disk, err := store_sqlite.Open(filepath.Join(base, "graph.sqlite"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, disk.Close()) })
-	store := &warmupBindingRefusalStore{Store: disk}
+	store := &warmupBindingRefusalStore{Store: disk, refuse: refuse}
 	cm, err := config.NewConfigManager(filepath.Join(base, "config.yaml"))
 	require.NoError(t, err)
 	require.NoError(t, cm.Global().AddRepo(config.RepoEntry{Name: "tracked", Path: root}))
@@ -74,27 +89,57 @@ func TestDaemonColdTransientBindingRefusalPublishesRepairedGraph(t *testing.T) {
 	state := &daemonState{graph: store, indexer: idx, multiIndexer: mi, configManager: cm}
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	mw, _ := warmupDaemonStateContext(ctx, state, logger, func() {}, func(context.Context, *indexer.MultiWatcher) error { return nil })
+	mw, warmup := warmupDaemonStateContext(ctx, state, logger, func() {}, func(context.Context, *indexer.MultiWatcher) error { return nil })
 	if mw != nil {
-		defer func() { require.NoError(t, mw.Stop()) }()
+		t.Cleanup(func() { require.NoError(t, mw.Stop()) })
 	}
 	require.NoError(t, ctx.Err())
 	store.mu.Lock()
 	refused := store.refused
 	store.mu.Unlock()
-	require.Equal(t, 1, refused, "fixture must refuse one actual binding batch")
-	_, found, err := disk.GetRepoIndexState("tracked")
+	return &coldBindingRefusalFixture{disk: disk, store: store, state: state, logger: logger, logs: logs, mi: mi, warmup: warmup, refused: refused}
+}
+
+func (f *coldBindingRefusalFixture) requirePublishedRepairedGraph(t *testing.T) {
+	t.Helper()
+	_, found, err := f.disk.GetRepoIndexState("tracked")
 	require.NoError(t, err)
-	require.True(t, found, "transient refusal must not strand the cold index until restart")
-	require.Empty(t, mi.PendingColdIndexes())
+	require.True(t, found, "a refused binding must not strand the cold index until restart")
+	require.Empty(t, f.mi.PendingColdIndexes())
 	bound := false
-	for _, edge := range disk.GetOutEdges("tracked/main.go::A") {
+	for _, edge := range f.disk.GetOutEdges("tracked/main.go::A") {
 		if edge.Kind == graph.EdgeCalls && edge.To == "tracked/main.go::B" {
 			bound = true
 		}
 	}
 	require.True(t, bound, "publication requires repaired binding, not merely a nil retry error")
-	require.NotEmpty(t, logs.FilterMessage("daemon: warmup resolve failed").All(), "retain original refusal evidence")
+}
+
+func TestDaemonColdTransientBindingRefusalPublishesRepairedGraph(t *testing.T) {
+	f := runColdBindingRefusalWarmup(t, 1)
+	require.Equal(t, 1, f.refused, "fixture must refuse one actual binding batch")
+	f.requirePublishedRepairedGraph(t)
+	require.False(t, f.warmup.needsCatchup(), "the inline retry repaired it")
+	require.NotEmpty(t, f.logs.FilterMessage("daemon: warmup resolve failed").All(), "retain original refusal evidence")
+}
+
+// A refusal that outlasts the warmup's inline retry leaves the cold index
+// pending, but the catch-up retry completes and publishes it once the
+// resolve succeeds, without a restart.
+func TestDaemonColdRepeatedBindingRefusalPublishesAfterCatchup(t *testing.T) {
+	f := runColdBindingRefusalWarmup(t, 2)
+	require.Equal(t, 2, f.refused, "fixture must refuse the binding batch and its inline retry")
+	require.NotEmpty(t, f.mi.PendingColdIndexes(), "the failed resolve must hold cold completion")
+	require.True(t, f.warmup.coldPending)
+	require.True(t, f.warmup.needsCatchup())
+
+	controller := &realController{graph: f.store}
+	controller.MarkReady(time.Millisecond)
+	retryWarmupCatchup(t.Context(), f.state, controller, f.logger, f.warmup, time.Now(), []time.Duration{0})
+
+	f.requirePublishedRepairedGraph(t)
+	require.True(t, controller.IsEnriched())
+	require.Len(t, f.logs.FilterMessage("daemon: cold completion published by the catch-up retry").All(), 1)
 }
 
 func TestWarmupBindingRetrySafety(t *testing.T) {
