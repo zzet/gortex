@@ -721,5 +721,8 @@ func prReviewContextPayload(out prReviewContext) map[string]any {
 	if out.ConfigAudit != nil {
 		m["config_audit"] = out.ConfigAudit
 	}
+	if out.ImpactTruncated {
+		m["impact_truncated"] = true
+	}
 	return m
 }
