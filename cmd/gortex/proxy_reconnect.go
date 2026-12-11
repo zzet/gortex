@@ -17,6 +17,10 @@ import (
 // relay and the dialer read them through proxyTimings, so tests pass their own
 // values instead of changing package state.
 const (
+	// proxyStartupHold is how long a host frame that arrives before the
+	// first connect attempt resolves waits for it. A frame still held then
+	// is answered as if the daemon were unavailable.
+	proxyStartupHold = 500 * time.Millisecond
 	// proxyReplayHold is how long an in-flight replayable read waits for the
 	// next handoff after the daemon connection drops. It also bounds the
 	// protocol restore on a new connection.
@@ -40,7 +44,12 @@ const (
 	proxyDropLogInterval = 60 * time.Second
 )
 
+// proxyStartupQueueMax bounds the frames held during the startup hold. A
+// frame beyond it ends the hold early, so order is kept.
+const proxyStartupQueueMax = 256
+
 type proxyTimings struct {
+	startupHold     time.Duration
 	replayHold      time.Duration
 	writeDeadline   time.Duration
 	backoffMin      time.Duration
@@ -52,6 +61,7 @@ type proxyTimings struct {
 
 func defaultProxyTimings() proxyTimings {
 	return proxyTimings{
+		startupHold:     proxyStartupHold,
 		replayHold:      proxyReplayHold,
 		writeDeadline:   proxyWriteDeadline,
 		backoffMin:      proxyBackoffMin,

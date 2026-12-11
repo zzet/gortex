@@ -674,12 +674,22 @@ type testRelayHarness struct {
 // dial function and timings, and stops it when the test ends.
 func startTestRelay(t *testing.T, initial *daemon.Client, dial func(daemon.Handshake) (*daemon.Client, error), timings proxyTimings) *testRelayHarness {
 	t.Helper()
+	return startTestRelayWith(t, initial, dial, timings, nil)
+}
+
+// startTestRelayWith is startTestRelay with a hook that adjusts the relay
+// configuration before the relay starts.
+func startTestRelayWith(t *testing.T, initial *daemon.Client, dial func(daemon.Handshake) (*daemon.Client, error), timings proxyTimings, configure func(*proxyRelayConfig)) *testRelayHarness {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
 	h := &testRelayHarness{stdin: stdinW, stdout: testFrameChannel(stdoutR), stderr: &lockedBuffer{}}
 	cfg := testRelayConfig(initial, stdinR, stdoutW, h.stderr, dial)
 	cfg.timings = timings
+	if configure != nil {
+		configure(&cfg)
+	}
 	done := make(chan error, 1)
 	go func() { done <- relayProxySessionWithConfig(ctx, cfg) }()
 	t.Cleanup(func() {

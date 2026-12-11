@@ -74,6 +74,9 @@ type proxyRelayConfig struct {
 	clientCWD clientCWDProbe
 	dial      func(daemon.Handshake) (*daemon.Client, error)
 	timings   proxyTimings
+	// coldStart builds the catalogue that answers metadata requests while no
+	// daemon is connected. Nil answers them with -32098 like any request.
+	coldStart func() *gortexmcp.ColdStartCatalog
 }
 
 // proxyRelayState is owned by the relay goroutine. It never dials and never
@@ -90,6 +93,21 @@ type proxyRelayState struct {
 	clientCWD clientCWDProbe
 	timings   proxyTimings
 	dialer    *proxyDialer
+
+	// coldStart builds catalog, the cold-start catalogue, on first use.
+	coldStart func() *gortexmcp.ColdStartCatalog
+	catalog   *gortexmcp.ColdStartCatalog
+	// coldAnswered is set once the host has a list or handshake answer from
+	// the catalogue, so the first connect tells it to read the list again.
+	coldAnswered bool
+
+	// holding is set from a cold start until the first connect attempt
+	// resolves or the oldest held frame has waited the startup hold. Host
+	// frames are queued in arrival order meanwhile, so a daemon that is
+	// about to answer gets the real initialize.
+	holding   bool
+	held      [][]byte
+	holdTimer *time.Timer
 
 	client *daemon.Client
 	// connGen identifies the current connection; daemon events carry the
@@ -177,6 +195,7 @@ func relayProxySessionWithClientCWD(
 		clientCWD: clientCWD,
 		dial:      dialDaemon,
 		timings:   defaultProxyTimings(),
+		coldStart: proxyColdStartCatalog(h),
 	})
 }
 
@@ -203,6 +222,7 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) erro
 		clientCWD:     cfg.clientCWD,
 		timings:       cfg.timings,
 		dialer:        newProxyDialer(cfg.handshake, dial, cfg.timings),
+		coldStart:     cfg.coldStart,
 		events:        make(chan proxyDaemonEvent, 16),
 		pending:       make(map[string]*proxyPendingRequest),
 		sessionWrites: make(map[string]bool),
@@ -216,6 +236,7 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) erro
 		state.install(cfg.initial)
 		state.daemonInstance = cfg.initial.Ack.DaemonInstance
 	} else {
+		state.holding = state.timings.startupHold > 0
 		state.requestConnect()
 	}
 
@@ -232,6 +253,12 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) erro
 				}
 				return event.err
 			}
+			if state.holding {
+				if err := state.hold(event.frame); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := state.handleHostFrame(event.frame); err != nil {
 				return err
 			}
@@ -243,6 +270,19 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) erro
 
 		case result := <-state.dialer.results:
 			if err := state.handleDialResult(result); err != nil {
+				return err
+			}
+			if state.holding {
+				// The first attempt resolved: forward the held frames to
+				// the daemon, or answer them as unavailable.
+				if err := state.releaseHold(); err != nil {
+					return err
+				}
+			}
+
+		case <-timerChan(state.holdTimer):
+			state.holdTimer = nil
+			if err := state.releaseHold(); err != nil {
 				return err
 			}
 
@@ -282,6 +322,46 @@ func (s *proxyRelayState) stopTimers() {
 		s.resetTimer.Stop()
 		s.resetTimer = nil
 	}
+	if s.holdTimer != nil {
+		s.holdTimer.Stop()
+		s.holdTimer = nil
+	}
+}
+
+// hold queues a host frame during the startup hold. The hold for every
+// frame ends when the oldest has waited startupHold; a full queue ends it
+// at once.
+func (s *proxyRelayState) hold(frame []byte) error {
+	if len(s.held) >= proxyStartupQueueMax {
+		if err := s.releaseHold(); err != nil {
+			return err
+		}
+		return s.handleHostFrame(frame)
+	}
+	s.held = append(s.held, frame)
+	if s.holdTimer == nil {
+		s.holdTimer = time.NewTimer(s.timings.startupHold)
+	}
+	return nil
+}
+
+// releaseHold ends the startup hold and handles the held frames in arrival
+// order: forwarded when a daemon is connected, otherwise answered as
+// unavailable (metadata requests from the cold-start catalogue).
+func (s *proxyRelayState) releaseHold() error {
+	s.holding = false
+	if s.holdTimer != nil {
+		s.holdTimer.Stop()
+		s.holdTimer = nil
+	}
+	held := s.held
+	s.held = nil
+	for _, frame := range held {
+		if err := s.handleHostFrame(frame); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *proxyRelayState) handleHostFrame(frame []byte) error {
@@ -329,14 +409,43 @@ func (s *proxyRelayState) answerDisconnected(frame []byte, pending *proxyPending
 		s.logDropped(frame)
 		return nil
 	}
-	if peekFrameMethod(frame) == "ping" {
+	method := peekFrameMethod(frame)
+	if method == "ping" {
 		return s.writeHost(append(jsonRPCResult(pending.id, map[string]any{}), '\n'))
 	}
 	if s.mismatch != nil {
 		return s.writeMismatch(pending.id, false)
 	}
+	if answered, err := s.answerCold(frame, method); answered || err != nil {
+		return err
+	}
 	s.kickDialer()
 	return s.writeUnavailable(pending.id, s.outageCause(), true, false)
+}
+
+// answerCold answers a metadata request from the cold-start catalogue.
+// answered is false when there is no catalogue or it does not answer the
+// method.
+func (s *proxyRelayState) answerCold(frame []byte, method string) (answered bool, err error) {
+	if s.coldStart == nil || !gortexmcp.ColdStartMethod(method) {
+		return false, nil
+	}
+	if s.catalog == nil {
+		s.catalog = s.coldStart()
+	}
+	reply, ok := s.catalog.Answer(frame)
+	if !ok {
+		return false, nil
+	}
+	switch method {
+	case "initialize", "server/discover", "tools/list":
+		s.coldAnswered = true
+	}
+	reply = append(reply, '\n')
+	if s.surface != nil && s.surface.Active() {
+		reply = filterToolsListFrame(reply, s.surface)
+	}
+	return true, s.writeHost(reply)
 }
 
 func (s *proxyRelayState) logDropped(frame []byte) {
@@ -450,7 +559,9 @@ func (s *proxyRelayState) handoff(result proxyDialResult) error {
 		return s.replayParked()
 	}
 	if firstConnect {
-		if !s.modernSession() {
+		// A host that read the cold-start list or handshake reads the
+		// daemon's list again.
+		if s.coldAnswered && !s.modernSession() {
 			if err := s.writeHost([]byte(proxyToolsListChangedFrame)); err != nil {
 				return err
 			}

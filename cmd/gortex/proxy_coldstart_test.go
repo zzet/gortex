@@ -1,0 +1,197 @@
+package main
+
+import (
+	"encoding/json"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/zzet/gortex/internal/daemon"
+	gortexmcp "github.com/zzet/gortex/internal/mcp"
+)
+
+// withTestColdStart gives a test relay the cold-start catalogue of a session
+// with no forwarded tool preference under the shipped tool policy.
+func withTestColdStart(cfg *proxyRelayConfig) {
+	cfg.coldStart = func() *gortexmcp.ColdStartCatalog {
+		return gortexmcp.NewColdStartCatalog("", "", gortexmcp.ToolPolicyConfig{Preset: "core", Mode: "defer", ProvenanceKnown: true})
+	}
+}
+
+// gatedTestDial is a dialer whose attempts block until the test ends. entered
+// closes when the first attempt starts; returned reports whether any attempt
+// has returned.
+type gatedTestDial struct {
+	entered  chan struct{}
+	once     sync.Once
+	release  chan struct{}
+	returned atomic.Bool
+}
+
+func newGatedTestDial(t *testing.T) *gatedTestDial {
+	t.Helper()
+	g := &gatedTestDial{entered: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() { close(g.release) })
+	return g
+}
+
+func (g *gatedTestDial) dial(daemon.Handshake) (*daemon.Client, error) {
+	g.once.Do(func() { close(g.entered) })
+	<-g.release
+	g.returned.Store(true)
+	return nil, daemon.ErrDaemonUnavailable
+}
+
+func (g *gatedTestDial) waitEntered(t *testing.T) {
+	t.Helper()
+	select {
+	case <-g.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the dialer never started a dial attempt")
+	}
+}
+
+// testResultObject returns the result object of a response to id.
+func testResultObject(t *testing.T, frame []byte, id string) map[string]json.RawMessage {
+	t.Helper()
+	requireTestResult(t, frame, id)
+	var envelope struct {
+		Result map[string]json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(frame, &envelope); err != nil || envelope.Result == nil {
+		t.Fatalf("frame = %s, want a result object (%v)", frame, err)
+	}
+	return envelope.Result
+}
+
+// With no daemon, the handshake and the tool list are answered from the
+// cold-start catalogue while the only dial attempt is still blocked, so the
+// one-second budget holds whatever the dial does; two seconds is only a
+// backstop. A tools/call is never answered from the catalogue: it gets the
+// retryable -32098.
+func TestRelayWithoutDaemonServesColdStartWithin1s(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "")
+	t.Setenv("GORTEX_TOOLS_MODE", "")
+	gate := newGatedTestDial(t)
+	timings := testProxyTimings()
+	timings.startupHold = 10 * time.Millisecond
+	relay := startTestRelayWith(t, nil, gate.dial, timings, withTestColdStart)
+	gate.waitEntered(t)
+
+	relay.send(t, testInitializeFrame)
+	result := testResultObject(t, relay.next(t), "1")
+	var serverInfo struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(result["serverInfo"], &serverInfo); err != nil || serverInfo.Name != "gortex" {
+		t.Fatalf("serverInfo = %s, want gortex", result["serverInfo"])
+	}
+	var instructions string
+	if err := json.Unmarshal(result["instructions"], &instructions); err != nil ||
+		!strings.HasSuffix(instructions, gortexmcp.ColdStartInstructionsSuffix) {
+		t.Fatalf("instructions = %s, want the cold-start suffix", result["instructions"])
+	}
+	if len(result["capabilities"]) == 0 {
+		t.Fatalf("cold initialize has no capabilities: %v", result)
+	}
+
+	relay.send(t, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	relay.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
+	list := testResultObject(t, relay.next(t), "2")
+	var tools []struct {
+		Name        string          `json:"name"`
+		InputSchema json.RawMessage `json:"inputSchema"`
+	}
+	if err := json.Unmarshal(list["tools"], &tools); err != nil || len(tools) == 0 {
+		t.Fatalf("cold tools/list = %s, want tools (%v)", list["tools"], err)
+	}
+	for _, tool := range tools {
+		if len(tool.InputSchema) == 0 {
+			t.Fatalf("cold tool %q has no input schema", tool.Name)
+		}
+	}
+
+	relay.send(t, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search","arguments":{"operation":"symbols","query":"x"}}}`)
+	data := requireTestError(t, relay.next(t), "3", proxyDaemonUnavailableCode)
+	if data["retryable"] != true {
+		t.Fatalf("cold tools/call data = %v, want retryable", data)
+	}
+	if gate.returned.Load() {
+		t.Fatal("the answers came after the dial attempt returned; they must not wait for dialing")
+	}
+}
+
+// Frames that arrive before the first connect attempt resolves are held in
+// arrival order. When the daemon answers in time it receives them as sent,
+// so the host gets the daemon's own initialize result, not a cold one, and
+// no tools/list_changed (it never saw a cold list).
+func TestRelayStartupHoldIsFIFOAndForwardsRealInitialize(t *testing.T) {
+	client, fake := newTestProxyDaemon(t, "daemon-a")
+	release := make(chan struct{})
+	var once sync.Once
+	dial := func(daemon.Handshake) (*daemon.Client, error) {
+		<-release
+		var out *daemon.Client
+		once.Do(func() { out = client })
+		if out == nil {
+			return nil, daemon.ErrDaemonUnavailable
+		}
+		return out, nil
+	}
+	timings := testProxyTimings()
+	// Long enough that only a test failure lets it expire.
+	timings.startupHold = time.Minute
+	relay := startTestRelayWith(t, nil, dial, timings, withTestColdStart)
+
+	relay.send(t, testInitializeFrame)
+	relay.send(t, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	relay.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
+	close(release)
+
+	initialize := fake.next(t)
+	if !testFrameHasID(initialize, "1") || peekFrameMethod(initialize) != "initialize" {
+		t.Fatalf("first frame at the daemon = %s, want the host's initialize", initialize)
+	}
+	if got := fake.next(t); peekFrameMethod(got) != "notifications/initialized" {
+		t.Fatalf("second frame at the daemon = %s, want notifications/initialized", got)
+	}
+	list := fake.next(t)
+	if !testFrameHasID(list, "2") || peekFrameMethod(list) != "tools/list" {
+		t.Fatalf("third frame at the daemon = %s, want tools/list", list)
+	}
+
+	fake.reply(t, initialize, `{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"gortex","version":"daemon"}}`)
+	result := testResultObject(t, relay.next(t), "1")
+	if !strings.Contains(string(result["serverInfo"]), `"daemon"`) {
+		t.Fatalf("initialize result = %v, want the daemon's own", result)
+	}
+	fake.reply(t, list, `{"tools":[]}`)
+	requireTestResult(t, relay.next(t), "2")
+}
+
+// When the hold ends before any daemon answers, the held frames are
+// answered in arrival order, each as the disconnected relay answers it.
+func TestRelayStartupHoldExpiryAnswersInOrder(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "")
+	t.Setenv("GORTEX_TOOLS_MODE", "")
+	gate := newGatedTestDial(t)
+	timings := testProxyTimings()
+	timings.startupHold = 50 * time.Millisecond
+	relay := startTestRelayWith(t, nil, gate.dial, timings, withTestColdStart)
+	gate.waitEntered(t)
+
+	relay.send(t, testInitializeFrame)
+	relay.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":{"operation":"symbols","query":"x"}}}`)
+	relay.send(t, `{"jsonrpc":"2.0","id":3,"method":"ping"}`)
+	relay.send(t, `{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}}`)
+
+	testResultObject(t, relay.next(t), "1")
+	requireTestError(t, relay.next(t), "2", proxyDaemonUnavailableCode)
+	requireTestResult(t, relay.next(t), "3")
+	testResultObject(t, relay.next(t), "4")
+	if gate.returned.Load() {
+		t.Fatal("the held frames were answered only after the dial attempt returned")
+	}
+}
