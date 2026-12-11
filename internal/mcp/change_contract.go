@@ -118,6 +118,7 @@ type changeEnvelope struct {
 	StopCondition       string                  `json:"stop_condition,omitempty"`
 	EditStrategy        *editStrategy           `json:"edit_strategy,omitempty"`
 	InferredCandidates  []inferredTestCandidate `json:"inferred_candidates,omitempty"`
+	InferredRunCommands []string                `json:"inferred_run_commands,omitempty"`
 	APISurface          []apiSurfaceEntry       `json:"api_surface,omitempty"`
 }
 
@@ -861,30 +862,9 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 		}
 	}
 
-	linkedFiles := 0
-	if p.impact != nil {
-		linkedFiles = len(p.impact.TestFiles)
-	}
-	var candidates []inferredTestCandidate
-	var commands []string
-	if linkedFiles == 0 {
-		var inference rustTestInference
-		files := make(map[string]map[string]bool)
-		for _, n := range p.nodes {
-			if n != nil && n.Language == "rust" {
-				s.collectSymbolTests(ctx, n, 3, files, &inference)
-			}
-		}
-		linkedFiles = len(files)
-		candidates, commands = s.rustTestCandidates(ctx, &inference)
-	}
+	inference := contractRustInference(p)
+	candidates, commands := s.rustTestCandidates(ctx, &inference)
 	verCmd, verificationErr := buildVerificationCommand(p)
-	if verificationErr == nil && len(commands) != 0 {
-		if verCmd != "" {
-			commands = append([]string{verCmd}, commands...)
-		}
-		verCmd = strings.Join(commands, " && ")
-	}
 	if verificationErr != nil {
 		reasons = append(reasons, changeReason{
 			Family:     "verification",
@@ -909,8 +889,9 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 		Risk:                risk,
 		VerificationCommand: verCmd,
 		StopCondition:       stopCondition,
-		EditStrategy:        s.buildEditStrategy(ctx, p, linkedFiles),
+		EditStrategy:        s.buildEditStrategy(ctx, p),
 		InferredCandidates:  candidates,
+		InferredRunCommands: commands,
 		APISurface:          apiSurface,
 	}
 	if p.impact != nil {

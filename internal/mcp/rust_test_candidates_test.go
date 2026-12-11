@@ -12,16 +12,19 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 func TestRustCommandTestCandidates(t *testing.T) {
 	const crate = "crates/nu-command/"
 	const helper = crate + "src/filters/uniq.rs::uniq"
 	const tests = crate + "tests/commands/"
-	const run = "cargo test -p nu-command --test tests -- commands::uniq"
 	const entry = "mod commands;\nuse nu_test_support::harness::main;\n"
 	const prelude = "use nu_test_support::prelude::*;\n#[test]\nfn checks_command() {\n"
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "working copy")
+	manifest, ok := textsafe.ShellQuote(filepath.Join(dir, crate, "Cargo.toml"))
+	require.True(t, ok)
+	run := "cargo test --manifest-path " + manifest + " -p nu-command --test tests -- commands::uniq"
 	write := func(file, data string) {
 		t.Helper()
 		file = filepath.Join(dir, filepath.FromSlash(file))
@@ -31,12 +34,16 @@ func TestRustCommandTestCandidates(t *testing.T) {
 	write("Cargo.toml", "[workspace]\nmembers = ['crates/*']\n")
 	write(crate+"Cargo.toml", "[package]\nname='nu-command'\nautotests=false\n[[test]]\nname='tests'\npath='tests/main.rs'\nharness=false\n")
 	write(crate+"tests/main.rs", entry)
-	write(tests+"mod.rs", "mod uniq;\nmod uniq_by;\n")
+	write(tests+"mod.rs", "mod unrelated;\nmod uniq;\nmod uniq_by;\n")
+	write(tests+"unrelated/mod.rs", "mod other;")
+	write(tests+"unrelated/other.rs", prelude+`test().run("[] | uniq"); }`)
 	write(tests+"uniq.rs", prelude+`test().run("[1 1] | uniq"); }`)
 	write(tests+"uniq_by.rs", prelude+`let code = r#"[{a: 1} {b: 2}] | uniq-by a"#; test().run(code); }`)
 	write("crates/other/tests/commands/uniq.rs", prelude+`test().run("[1 1] | uniq"); }`)
 	s := newReadGuardServer(t, dir)
 	s.graph.AddNode(&graph.Node{ID: helper, Kind: graph.KindFunction, Name: "uniq", FilePath: crate + "src/filters/uniq.rs", Language: "rust", StartLine: 7, EndLine: 85})
+	const trait = "crates/nu-protocol/src/engine/command.rs::Command.run"
+	s.graph.AddNode(&graph.Node{ID: trait, Name: "run", Kind: graph.KindMethod, Language: "rust", Meta: map[string]any{"receiver": "Command", "trait_decl": "true"}})
 	callerIDs := map[string]string{}
 	for _, tc := range []struct{ file, typ, command string }{{"uniq", "Uniq", "uniq"}, {"uniq_by", "UniqBy", "uniq-by"}} {
 		file := crate + "src/filters/" + tc.file + ".rs"
@@ -45,11 +52,17 @@ func TestRustCommandTestCandidates(t *testing.T) {
 		callerIDs[tc.file] = id
 		s.graph.AddNode(&graph.Node{ID: id, Kind: graph.KindMethod, Name: "run", FilePath: file, Language: "rust", StartLine: 4, Meta: map[string]any{"receiver": tc.typ}})
 		s.graph.AddEdge(&graph.Edge{From: id, To: helper, Kind: graph.EdgeCalls, Confidence: 1})
+		target := trait
+		if tc.file == "uniq_by" {
+			target = "unresolved::Command.run"
+		}
+		s.graph.AddEdge(&graph.Edge{From: id, To: target, Kind: graph.EdgeOverrides})
 	}
 	type targets struct {
 		Candidates   []inferredTestCandidate `json:"inferred_candidates"`
 		Targets      []struct{ File string } `json:"test_targets"`
 		Commands     []string                `json:"run_commands"`
+		Suggestions  []string                `json:"inferred_run_commands"`
 		Count        int                     `json:"total_files"`
 		WithoutLinks []string                `json:"uncovered"`
 		Note         string                  `json:"coverage_note"`
@@ -60,7 +73,12 @@ func TestRustCommandTestCandidates(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(testTargetsText(t, s, map[string]any{"ids": helper, "format": "json"})), &result))
 		return result
 	}
+	var firstReads []string
+	reviewDiskReadHook = func(file string, _ []byte) { firstReads = append(firstReads, file) }
+	t.Cleanup(func() { reviewDiskReadHook = nil })
 	got := get()
+	reviewDiskReadHook = nil
+	require.NotContains(t, firstReads, tests+"unrelated/mod.rs")
 	require.Len(t, got.Candidates, 2)
 	for i, tc := range []struct{ file, command string }{{"uniq", "uniq"}, {"uniq_by", "uniq-by"}} {
 		c := got.Candidates[i]
@@ -73,11 +91,13 @@ func TestRustCommandTestCandidates(t *testing.T) {
 	require.Equal(t, []string{helper}, got.WithoutLinks)
 	require.Contains(t, got.Note, "0/1")
 	require.Contains(t, got.Note, noStaticTests)
-	require.Equal(t, []string{run}, got.Commands)
+	require.Empty(t, got.Commands)
+	require.Equal(t, []string{run}, got.Suggestions)
 	require.Empty(t, s.engine.GetTesters(helper))
 	compact := testTargetsText(t, s, map[string]any{"ids": helper, "compact": true})
 	require.True(t, strings.HasPrefix(compact, noStaticTests+"\n"))
-	require.Equal(t, 1, strings.Count(compact, "run: "+run))
+	require.Equal(t, 1, strings.Count(compact, "inferred run: "+run))
+	require.NotContains(t, compact, "\nrun: ")
 	for _, c := range got.Candidates {
 		require.Contains(t, compact, "inferred: "+c.File)
 		require.Contains(t, compact, c.SuggestingSymbol)
@@ -91,16 +111,27 @@ func TestRustCommandTestCandidates(t *testing.T) {
 	var contract changeEnvelope
 	require.NoError(t, json.Unmarshal([]byte(result.Content[0].(mcp.TextContent).Text), &contract))
 	require.Equal(t, got.Candidates, contract.InferredCandidates)
-	require.Equal(t, run, contract.VerificationCommand)
+	require.Equal(t, got.Suggestions, contract.InferredRunCommands)
+	require.Empty(t, contract.VerificationCommand)
+	require.NotContains(t, contract.StopCondition, "cargo test")
 	require.NotNil(t, contract.EditStrategy)
 	require.Contains(t, contract.EditStrategy.Safety, noStaticTests)
 	require.NotContains(t, strings.Join(contract.EditStrategy.Safety, " "), "add one")
+
+	// An edited caller is a seed, so it won't be in the first impact tier.
+	req.Params.Arguments = map[string]any{"source": "symbols", "symbols": helper + "," + callerIDs["uniq"], "format": "json"}
+	both, err := s.handleChangeContract(t.Context(), req)
+	require.NoError(t, err)
+	var changedCaller changeEnvelope
+	require.NoError(t, json.Unmarshal([]byte(readText(t, both)), &changedCaller))
+	require.Equal(t, got.Candidates, changedCaller.InferredCandidates)
 
 	// A custom test runner need not accept libtest substring filters.
 	write(crate+"tests/main.rs", "mod commands;\nfn main() {}\n")
 	got = get()
 	require.Len(t, got.Candidates, 2)
 	require.Empty(t, got.Commands)
+	require.Nil(t, got.Suggestions)
 	write(crate+"tests/main.rs", entry)
 	// Whole command heads only. Neither quoted text, shell/Rust comments,
 	// another command argument nor an unused local literal is an invocation.
@@ -112,6 +143,7 @@ func TestRustCommandTestCandidates(t *testing.T) {
 	got = get()
 	require.Empty(t, got.Candidates)
 	require.Empty(t, got.Commands)
+	require.Nil(t, got.Suggestions)
 	require.Zero(t, got.Count)
 	require.Contains(t, got.Note, noStaticTests)
 
@@ -127,4 +159,146 @@ func TestRustCommandTestCandidates(t *testing.T) {
 	require.Empty(t, got.WithoutLinks)
 	require.Empty(t, got.Candidates)
 	require.Empty(t, got.Commands)
+	require.Empty(t, got.Suggestions)
+	req.Params.Arguments = map[string]any{"symbols": helper, "format": "json"}
+	res, err := s.handleChangeContract(t.Context(), req)
+	require.NoError(t, err)
+	var linkedContract changeEnvelope
+	require.NoError(t, json.Unmarshal([]byte(readText(t, res)), &linkedContract))
+	require.Equal(t, []any{linked}, linkedContract.Blast["test_files"])
+	require.NotNil(t, linkedContract.EditStrategy)
+	require.Contains(t, linkedContract.EditStrategy.Safety, "1 test file(s) statically linked to the changed set")
+	require.Empty(t, linkedContract.InferredCandidates)
+}
+
+func TestRustInferenceRejectsNonCommandsBeforeReading(t *testing.T) {
+	dir := t.TempDir()
+	s := newReadGuardServer(t, dir)
+	const helper = "helper.rs::work"
+	s.graph.AddNode(&graph.Node{ID: helper, Kind: graph.KindFunction, Name: "work", FilePath: "helper.rs", Language: "rust"})
+	for _, tc := range []struct {
+		typ, impl, override string
+		edge                graph.EdgeKind
+	}{
+		{"Task", "impl Task", "", graph.EdgeCalls},
+		{"Worker", "impl OtherCommand for Worker", "unresolved::OtherCommand.run", graph.EdgeCalls},
+		{"Callback", "impl Command for Callback", "unresolved::Command.run", graph.EdgeReferences},
+	} {
+		file := tc.typ + ".rs"
+		id := file + "::" + tc.typ + ".run"
+		require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte(tc.impl+" { fn run(&self) { work(); } }"), 0644))
+		s.graph.AddNode(&graph.Node{ID: id, Kind: graph.KindMethod, Name: "run", Language: "rust", FilePath: file, StartLine: 1})
+		s.graph.AddEdge(&graph.Edge{From: id, To: helper, Kind: tc.edge, Confidence: 1})
+		if tc.override != "" {
+			s.graph.AddEdge(&graph.Edge{From: id, To: tc.override, Kind: graph.EdgeOverrides})
+		}
+	}
+	var reads []string
+	reviewDiskReadHook = func(file string, _ []byte) { reads = append(reads, file) }
+	defer func() { reviewDiskReadHook = nil }()
+	out := testTargetsText(t, s, map[string]any{"ids": helper, "format": "json"})
+	require.NotContains(t, out, "inferred_candidates")
+	require.NotContains(t, out, "inferred_run_commands")
+	request := mcp.CallToolRequest{}
+	request.Params.Arguments = map[string]any{"symbols": helper, "format": "json"}
+	res, err := s.handleChangeContract(t.Context(), request)
+	require.NoError(t, err)
+	require.False(t, res.IsError)
+	require.NotContains(t, readText(t, res), "inferred_candidates")
+	require.Empty(t, reads)
+}
+
+func TestRustInferenceLimits(t *testing.T) {
+	dir := t.TempDir()
+	s := newReadGuardServer(t, dir)
+	const helper = "src.rs::helper"
+	s.graph.AddNode(&graph.Node{ID: helper, Kind: graph.KindFunction, Name: "helper", Language: "rust", FilePath: "src.rs"})
+	ids := []string{helper}
+	for i := 0; i < 300; i++ {
+		file := fmt.Sprintf("task_%03d.rs", i)
+		id := file + "::Task.run"
+		ids = append(ids, id)
+		s.graph.AddNode(&graph.Node{ID: id, Kind: graph.KindMethod, Name: "run", Language: "rust", FilePath: file, StartLine: 1})
+		s.graph.AddEdge(&graph.Edge{From: id, To: helper, Kind: graph.EdgeCalls, Confidence: 1})
+		s.graph.AddEdge(&graph.Edge{From: id, To: "unresolved::Command.run", Kind: graph.EdgeOverrides})
+		if i < maxRustTestSeeds+1 {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte("impl Command for Task { fn run(&self) { helper(); } }"), 0644))
+		}
+	}
+	var reads int
+	reviewDiskReadHook = func(string, []byte) { reads++ }
+	defer func() { reviewDiskReadHook = nil }()
+	req := mcp.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"symbols": strings.Join(ids, ","), "format": "json"}
+	res, err := s.handleChangeContract(t.Context(), req)
+	require.NoError(t, err)
+	require.False(t, res.IsError)
+	require.Equal(t, maxRustCommandCallers, reads)
+	require.NotContains(t, readText(t, res), "inferred_candidates")
+}
+
+func TestRustTestReadLimit(t *testing.T) {
+	dir := t.TempDir()
+	disk, err := openReviewDiskConfine(dir, nil)
+	require.NoError(t, err)
+	defer disk.Close()
+	search := rustTestSearch{ctx: t.Context(), disk: disk}
+	var reads []string
+	reviewDiskReadHook = func(file string, _ []byte) { reads = append(reads, file) }
+	defer func() { reviewDiskReadHook = nil }()
+	buf := make([]byte, maxRustTestFileSize+1)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "small.rs"), buf[:maxRustTestFileSize], 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "large.rs"), buf, 0644))
+	small, err := search.read("small.rs")
+	require.NoError(t, err)
+	require.Len(t, small, maxRustTestFileSize)
+	_, err = search.read("large.rs")
+	require.ErrorIs(t, err, errOversized)
+	require.Equal(t, []string{"small.rs"}, reads)
+	large, err := disk.readRegularBoundedWithinRoot("large.rs")
+	require.NoError(t, err)
+	require.Len(t, large, len(buf))
+}
+
+func TestRustInferenceSeparateCheckouts(t *testing.T) {
+	s, g := setupContractMultiRepoServer(t, "alpha", "beta")
+	var ids, want []string
+	for _, repo := range []string{"alpha", "beta"} {
+		dir := s.repoRootFor(repo)
+		require.NotEmpty(t, dir)
+		for file, src := range map[string]string{
+			"Cargo.toml":    "[package]\nname='nu-command'\n[[test]]\nname='suite'\npath='tests/main.rs'\n",
+			"src/lib.rs":    "impl Command for Uniq { fn name(&self) -> &str { \"uniq\" } fn run(&self) { uniq(); } }",
+			"tests/main.rs": "mod uniq;",
+			"tests/uniq.rs": "use nu_test_support::prelude::*; #[test] fn check() { test().run(\"[] | uniq\"); }",
+		} {
+			abs := filepath.Join(dir, file)
+			require.NoError(t, os.MkdirAll(filepath.Dir(abs), 0755))
+			require.NoError(t, os.WriteFile(abs, []byte(src), 0644))
+		}
+		file := repo + "/src/lib.rs"
+		id, caller := file+"::uniq", file+"::Uniq.run"
+		ids = append(ids, id)
+		g.AddNode(&graph.Node{ID: id, Kind: graph.KindFunction, Name: "uniq", Language: "rust", FilePath: file, RepoPrefix: repo})
+		g.AddNode(&graph.Node{ID: caller, Kind: graph.KindMethod, Name: "run", Language: "rust", FilePath: file, RepoPrefix: repo, StartLine: 1})
+		g.AddEdge(&graph.Edge{From: caller, To: id, Kind: graph.EdgeCalls, Confidence: 1})
+		g.AddEdge(&graph.Edge{From: caller, To: repo + "::unresolved::Command.run", Kind: graph.EdgeOverrides})
+		manifest, ok := textsafe.ShellQuote(filepath.Join(dir, "Cargo.toml"))
+		require.True(t, ok)
+		want = append(want, "cargo test --manifest-path "+manifest+" -p nu-command --test suite -- uniq")
+	}
+	const goTest = "alpha/service_test.go"
+	g.AddNode(&graph.Node{ID: goTest + "::TestService", FilePath: goTest, Kind: graph.KindFunction, Name: "TestService", RepoPrefix: "alpha", Language: "go"})
+	ids = append(ids, goTest+"::TestService")
+	out := testTargetsText(t, s, map[string]any{"ids": strings.Join(ids, ","), "format": "json"})
+	var got struct {
+		Static   []string `json:"run_commands"`
+		Inferred []string `json:"inferred_run_commands"`
+		Total    int      `json:"total_files"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &got))
+	require.Equal(t, 1, got.Total)
+	require.Len(t, got.Static, 1)
+	require.True(t, strings.HasPrefix(got.Static[0], "go test ") || strings.HasPrefix(got.Static[0], "go -C "))
+	require.ElementsMatch(t, want, got.Inferred)
 }

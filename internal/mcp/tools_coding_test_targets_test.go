@@ -166,6 +166,10 @@ func TestGetTestTargets_JSONShapeUnchanged(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &payload); err != nil {
 		t.Fatalf("non-compact output must stay JSON: %v\n%s", err, out)
 	}
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(out), &fields))
+	require.NotContains(t, fields, "inferred_candidates")
+	require.NotContains(t, fields, "inferred_run_commands")
 	require.Len(t, payload.TestTargets, 2)
 	// Sorting applies to the JSON path too — it was nondeterministic before.
 	require.Equal(t, "pkg/a_test.go", payload.TestTargets[0].File)

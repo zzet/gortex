@@ -1610,8 +1610,6 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 		}
 	}
 
-	runCommands = append(runCommands, inferredCommands...)
-
 	// Keep the legacy uncovered field scoped to missing static links.
 	var uncovered []string
 	for _, id := range ids {
@@ -1642,6 +1640,9 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 		for _, c := range runCommands {
 			fmt.Fprintf(&b, "run: %s\n", c)
 		}
+		for _, c := range inferredCommands {
+			fmt.Fprintf(&b, "inferred run: %s\n", c)
+		}
 		if len(uncovered) > 0 {
 			fmt.Fprintf(&b, "without static links: %s\n", compactField(strings.Join(uncovered, " ")))
 		}
@@ -1652,14 +1653,20 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 	if len(targets) == 0 {
 		note += "; " + noStaticTests
 	}
-	return s.respondJSONOrTOON(ctx, req, map[string]any{
-		"inferred_candidates": candidates,
-		"test_targets":        targets,
-		"run_commands":        runCommands,
-		"total_files":         len(targets),
-		"uncovered":           uncovered,
-		"coverage_note":       note,
-	})
+	result := map[string]any{
+		"test_targets":  targets,
+		"run_commands":  runCommands,
+		"total_files":   len(targets),
+		"uncovered":     uncovered,
+		"coverage_note": note,
+	}
+	if len(candidates) != 0 {
+		result["inferred_candidates"] = candidates
+	}
+	if len(inferredCommands) != 0 {
+		result["inferred_run_commands"] = inferredCommands
+	}
+	return s.respondJSONOrTOON(ctx, req, result)
 }
 
 // elideSourceForPattern keeps the first head + last tail of a source

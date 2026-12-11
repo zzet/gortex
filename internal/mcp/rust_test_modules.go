@@ -26,26 +26,27 @@ type cargoTestManifest struct {
 		Harness          *bool
 		RequiredFeatures []string `toml:"required-features"`
 	}
-	Workspace struct{ Members, Exclude []string }
 }
 
+const (
+	maxRustTestReads    = 96
+	maxRustTestFileSize = 256 << 10
+)
+
 type rustTestSearch struct {
-	ctx       context.Context
-	disk      *reviewDiskConfine
-	reads     int
-	manifests map[string]*cargoTestManifest
+	ctx         context.Context
+	disk        *reviewDiskConfine
+	reads       int
+	directories int
+	manifests   map[string]*cargoTestManifest
 }
 
 func (s *rustTestSearch) read(file string) ([]byte, error) {
-	if s.ctx.Err() != nil || s.reads >= 96 {
+	if s.ctx.Err() != nil || s.reads >= maxRustTestReads {
 		return nil, fs.ErrInvalid
 	}
 	s.reads++
-	data, err := s.disk.readRegularBoundedWithinRoot(file)
-	if len(data) > 256<<10 {
-		return nil, errOversized
-	}
-	return data, err
+	return s.disk.readRegularWithinLimit(file, maxRustTestFileSize)
 }
 
 // Cache successful manifests and missing files; a malformed or inaccessible
@@ -78,30 +79,11 @@ func (s *rustTestSearch) packageDir(file string) (string, bool) {
 	}
 }
 
-func (s *rustTestSearch) workspaceMember(dir string) bool {
-	if dir == "." {
-		return true
-	}
-	workspace, _ := s.manifest(".")
-	if workspace == nil {
-		return false
-	}
-	matches := func(patterns []string) bool {
-		for _, pattern := range patterns {
-			if ok, _ := path.Match(pattern, dir); ok {
-				return true
-			}
-		}
-		return false
-	}
-	return matches(workspace.Workspace.Members) && !matches(workspace.Workspace.Exclude)
-}
-
 type nuCommandCaller struct{ command, caller string }
 
 type rustTestBinary struct {
-	pkg, target string
-	runnable    bool
+	manifest, pkg, target string
+	runnable              bool
 }
 
 func (s *rustTestSearch) modules(dir string, names map[string][]nuCommandCaller, emit func(string, string, rustTestBinary, nuCommandCaller)) {
@@ -118,15 +100,54 @@ func (s *rustTestSearch) modules(dir string, names map[string][]nuCommandCaller,
 			continue
 		}
 		file = path.Join(dir, file)
-		bin := rustTestBinary{pkg: manifest.Package.Name, target: t.Name, runnable: s.workspaceMember(dir) && len(t.RequiredFeatures) == 0}
+		bin := rustTestBinary{
+			manifest: filepath.Join(s.disk.root.Name(), filepath.FromSlash(dir), "Cargo.toml"),
+			pkg:      manifest.Package.Name, target: t.Name, runnable: len(t.RequiredFeatures) == 0,
+		}
 		custom := t.Harness != nil && !*t.Harness
 		s.walkModules(file, path.Dir(file), "", names, bin, custom, emit)
 	}
 }
 
-// Descend only declared, unconditional external modules. Directory entries
-// let us skip every unrelated leaf without reading or parsing its source.
+// A directory with neither a matching leaf nor a subdirectory cannot lead to
+// a command module. Check names before opening and parsing its module file.
+func (s *rustTestSearch) moduleEntries(dir string, names map[string][]nuCommandCaller) map[string]fs.DirEntry {
+	if s.directories >= maxRustTestReads {
+		return nil
+	}
+	s.directories++
+	d, err := s.disk.root.Open(filepath.FromSlash(dir))
+	if err != nil {
+		return nil
+	}
+	entries, err := d.ReadDir(513)
+	d.Close()
+	if (err != nil && err != io.EOF) || len(entries) > 512 {
+		return nil
+	}
+	for _, e := range entries {
+		name, rs := strings.CutSuffix(e.Name(), ".rs")
+		if e.IsDir() || (rs && len(names[name]) != 0) {
+			files := make(map[string]fs.DirEntry, len(entries))
+			for _, entry := range entries {
+				files[entry.Name()] = entry
+			}
+			return files
+		}
+	}
+	return nil
+}
+
+// Descend only declared, unconditional external modules.
 func (s *rustTestSearch) walkModules(file, dir, module string, names map[string][]nuCommandCaller, bin rustTestBinary, custom bool, emit func(string, string, rustTestBinary, nuCommandCaller)) {
+	if s.ctx.Err() != nil || s.reads >= maxRustTestReads {
+		return
+	}
+	leaf := module[strings.LastIndex(module, ":")+1:]
+	files := s.moduleEntries(dir, names)
+	if len(names[leaf]) == 0 && len(files) == 0 {
+		return
+	}
 	src, err := s.read(file)
 	if err != nil {
 		return
@@ -143,28 +164,13 @@ func (s *rustTestSearch) walkModules(file, dir, module string, names map[string]
 	if module == "" && custom {
 		bin.runnable = bin.runnable && rustUses(root, src, "nu_test_support::harness::main")
 	}
-	if leaf := module[strings.LastIndex(module, ":")+1:]; module != "" {
-		for _, evidence := range names[leaf] {
-			if rustHarnessInvokes(root, src, evidence.command) {
-				emit(file, module, bin, evidence)
-			}
+	for _, evidence := range names[leaf] {
+		if rustHarnessInvokes(root, src, evidence.command) {
+			emit(file, module, bin, evidence)
 		}
 	}
-	if s.ctx.Err() != nil || s.reads >= 96 {
+	if len(files) == 0 {
 		return
-	}
-	d, err := s.disk.root.Open(filepath.FromSlash(dir))
-	if err != nil {
-		return
-	}
-	entries, err := d.ReadDir(513)
-	d.Close()
-	if (err != nil && err != io.EOF) || len(entries) > 512 {
-		return
-	}
-	files := make(map[string]fs.DirEntry, len(entries))
-	for _, e := range entries {
-		files[e.Name()] = e
 	}
 	for n := range root.NamedChildren() {
 		if n.Type() != "mod_item" || n.ChildByFieldName("body") != nil {
