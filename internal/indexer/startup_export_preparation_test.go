@@ -31,6 +31,11 @@ type coldExportProvider struct {
 	// on entered, so a test can cancel a startup pass mid-compile.
 	blockPrepare bool
 	entered      chan struct{}
+	// entries counts every preparation that began; liveEntries those that
+	// began on a context not yet done.
+	entries, liveEntries int
+	// enriches counts whole-repository passes.
+	enriches int
 }
 
 func (p *coldExportProvider) Name() string        { return "cold-export" }
@@ -38,7 +43,10 @@ func (p *coldExportProvider) Languages() []string { return []string{"go"} }
 func (p *coldExportProvider) Available() bool     { return true }
 func (p *coldExportProvider) Close() error        { return nil }
 func (p *coldExportProvider) Enrich(graph.Store, string) (*semantic.EnrichResult, error) {
-	return nil, nil
+	p.mu.Lock()
+	p.enriches++
+	p.mu.Unlock()
+	return &semantic.EnrichResult{Provider: p.Name(), Language: "go"}, nil
 }
 func (p *coldExportProvider) EnrichFile(graph.Store, string, string) (*semantic.EnrichResult, error) {
 	return nil, nil
@@ -47,6 +55,10 @@ func (p *coldExportProvider) EnrichFile(graph.Store, string, string) (*semantic.
 func (p *coldExportProvider) PrepareFileExportsContext(ctx context.Context, _, _ string, _ []string) error {
 	p.mu.Lock()
 	block := p.blockPrepare
+	p.entries++
+	if ctx.Err() == nil {
+		p.liveEntries++
+	}
 	p.mu.Unlock()
 	if block {
 		close(p.entered)
@@ -198,7 +210,7 @@ func TestStartupDeferredEnrichStopsOnWarmupCancel(t *testing.T) {
 // the fence's context as well as the warmup's.
 func TestStartupDeferredEnrichExportPreparationStopsOnWithdraw(t *testing.T) {
 	provider := &coldExportProvider{blockPrepare: true, entered: make(chan struct{})}
-	idx, _ := newColdExportIndexer(t, provider)
+	idx, manager := newColdExportIndexer(t, provider)
 
 	passErr := make(chan error, 1)
 	go func() { passErr <- idx.runDeferredEnrichErr(t.Context(), true) }()
@@ -215,6 +227,79 @@ func TestStartupDeferredEnrichExportPreparationStopsOnWithdraw(t *testing.T) {
 		t.Fatal("export preparation kept running after the repository's enrichment was withdrawn")
 	}
 	assert.Zero(t, provider.binds, "a withdrawn preparation does not bind")
+	assert.True(t, idx.pendingEnrich.Load(), "the withdrawn pass leaves its pending marker set")
+
+	provider.mu.Lock()
+	provider.blockPrepare = false
+	provider.mu.Unlock()
+	again, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	_, err := manager.EnrichStartupFilesContext(again, idx.graph, "r", idx.rootPath, "go", []string{"r/main.go"})
+	require.NoError(t, err, "the withdrawn pass released the export slot")
+	assert.Equal(t, 1, provider.prepares)
+}
+
+// Given a daemon stop that cancelled the warmup before its deferred pool ran,
+// when the pool reaches its repositories, then none of them starts a pass:
+// nothing prepares exports, binds or enriches a whole repository (a pass only
+// the fence bounds), every pending marker stays set, and the pool reports the
+// cancellation.
+func TestStartupDeferredEnrichPoolStartsNothingAfterWarmupCancel(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	repos := func() ([]*coldExportProvider, []*Indexer) {
+		var providers []*coldExportProvider
+		var indexers []*Indexer
+		for i := range 6 {
+			provider := &coldExportProvider{}
+			idx, _ := newColdExportIndexer(t, provider)
+			if i%2 == 1 {
+				idx.markPendingEnrichFull()
+			}
+			providers = append(providers, provider)
+			indexers = append(indexers, idx)
+		}
+		return providers, indexers
+	}
+
+	// With a live warmup, the full-scope repositories do enrich.
+	live, liveIndexers := repos()
+	require.NoError(t, newEmptyMultiIndexer(t, liveIndexers[0].graph).runDeferredEnrichPoolErr(t.Context(), liveIndexers))
+	for i, provider := range live {
+		require.Equal(t, i%2, provider.enriches, "repository %d whole-repository passes with a live warmup", i)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	providers, indexers := repos()
+	err := newEmptyMultiIndexer(t, indexers[0].graph).runDeferredEnrichPoolErr(ctx, indexers)
+
+	require.ErrorIs(t, err, context.Canceled)
+	for i, provider := range providers {
+		assert.Zero(t, provider.entries, "repository %d started a pass after the warmup was cancelled", i)
+		assert.Zero(t, provider.binds, "repository %d bound after the warmup was cancelled", i)
+		assert.Zero(t, provider.enriches, "repository %d enriched after the warmup was cancelled", i)
+		assert.True(t, indexers[i].pendingEnrich.Load(), "repository %d lost its pending marker", i)
+	}
+}
+
+// Given a startup pass called with a warmup context that is already
+// cancelled, then its export preparation never sees a live context: the
+// startup context is cancelled before the pass starts, not later by the
+// goroutine that context.AfterFunc spawns for a done context.
+func TestStartupDeferredEnrichPassStartsCancelledWhenWarmupAlreadyCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for i := range 50 {
+		provider := &coldExportProvider{}
+		idx, _ := newColdExportIndexer(t, provider)
+
+		err := idx.runDeferredEnrichErr(ctx, true)
+
+		require.ErrorIs(t, err, context.Canceled, "pass %d", i)
+		require.Zero(t, provider.liveEntries, "pass %d prepared exports on a live context", i)
+		require.Zero(t, provider.binds, "pass %d bound", i)
+		require.True(t, idx.pendingEnrich.Load(), "pass %d lost its pending marker", i)
+	}
 }
 
 // The watcher's deferred pass keeps the plain file entry point: its build
