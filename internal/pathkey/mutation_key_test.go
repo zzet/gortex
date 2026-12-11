@@ -65,3 +65,73 @@ func TestMutationKeyJoinsAliasSpellings(t *testing.T) {
 		}
 	})
 }
+
+func TestMutationKeyBatchRejectsRetargetedParent(t *testing.T) {
+	base := t.TempDir()
+	first := filepath.Join(base, "first")
+	second := filepath.Join(base, "second")
+	for _, dir := range []string{first, second} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(first, alias); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	var batch MutationKeyBatch
+	for _, file := range []string{"a.go", "b.go", "c.go"} {
+		if key, want := batch.Key(filepath.Join(alias, file)), MutationKey(filepath.Join(first, file)); key != want {
+			t.Fatalf("key for %s through alias = %q, want %q", file, key, want)
+		}
+	}
+	if !batch.Validate() {
+		t.Fatal("an unchanged alias must validate")
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(second, alias); err != nil {
+		t.Fatal(err)
+	}
+	if batch.Validate() {
+		t.Fatal("keys selected under the old parent must not validate after it moves")
+	}
+	var fresh MutationKeyBatch
+	for _, file := range []string{"a.go", "b.go", "c.go"} {
+		if key, want := fresh.Key(filepath.Join(alias, file)), MutationKey(filepath.Join(second, file)); key != want {
+			t.Fatalf("key for %s through retargeted alias = %q, want %q", file, key, want)
+		}
+	}
+	if !fresh.Validate() {
+		t.Fatal("a new batch must accept the new stable parent")
+	}
+}
+
+func TestMutationKeyAndRootPreservesCanonicalIdentity(t *testing.T) {
+	root := NormalizeVolume(t.TempDir())
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(root, "nested")
+	if err := os.Mkdir(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(root, "offline")
+	for _, tc := range []struct{ name, path, root, wantRoot string }{
+		{"absolute path normalization", filepath.Join(root, "future.go. "), root, filepath.Clean(realRoot)},
+		{"different parent", filepath.Join(nested, "future.go"), root, ""},
+		{"missing parent", filepath.Join(missing, "future.go"), missing, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, gotRoot := MutationKeyAndRoot(tc.path, tc.root)
+			if want := MutationKey(tc.path); key != want {
+				t.Errorf("source key = %q, mutation key = %q", key, want)
+			}
+			if gotRoot != tc.wantRoot {
+				t.Errorf("shared root = %q, want %q", gotRoot, tc.wantRoot)
+			}
+		})
+	}
+}

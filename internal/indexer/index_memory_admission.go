@@ -77,7 +77,8 @@ func newIndexMemoryAdmissionBudget(capacity int64) *indexMemoryAdmissionBudget {
 
 // indexMemoryAdmissionBytes returns the process-wide active indexing budget.
 // Zero explicitly disables the envelope. Invalid or negative overrides retain
-// the balanced default.
+// the balanced default. An explicit override is honored verbatim; the default
+// is clamped to the cgroup ceiling below.
 func indexMemoryAdmissionBytes() int64 {
 	if raw := os.Getenv("GORTEX_INDEX_MEMORY_BUDGET_BYTES"); raw != "" {
 		value, err := strconv.ParseInt(raw, 10, 64)
@@ -85,7 +86,22 @@ func indexMemoryAdmissionBytes() int64 {
 			return value
 		}
 	}
-	return defaultIndexMemoryAdmissionBytes
+	return clampIndexMemoryAdmissionToCgroup(defaultIndexMemoryAdmissionBytes, int64(cgroupMemoryLimit()))
+}
+
+// clampIndexMemoryAdmissionToCgroup keeps the default envelope within the
+// memory the process can actually use. A cgroup ceiling is a hard bound, and
+// the daemon's resident graph, SQLite page caches and WAL mapping are not
+// charged to this envelope, so admitting up to half of the ceiling is already
+// optimistic. An unknown limit (0) leaves the budget untouched.
+func clampIndexMemoryAdmissionToCgroup(budget, cgroupLimit int64) int64 {
+	if budget <= 0 || cgroupLimit <= 0 {
+		return budget
+	}
+	if half := cgroupLimit / 2; half < budget {
+		return half
+	}
+	return budget
 }
 
 func indexMemoryAdmissionWeight(fileCount int, inputBytes int64) int64 {

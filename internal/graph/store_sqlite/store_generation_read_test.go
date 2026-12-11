@@ -755,6 +755,9 @@ func generationReadProbes() []genProbe {
 		{name: "FindNodesByNamesExcludingKinds", run: func(t *testing.T, s *Store) []string {
 			return nodeSliceMapTokens(s.FindNodesByNamesExcludingKinds(genReadProbeNames(), []graph.NodeKind{graph.KindParam, graph.KindLocal}))
 		}},
+		{name: "FindNodesByNamesInRepoLanguagesExcludingKinds", run: func(t *testing.T, s *Store) []string {
+			return nodeSliceMapTokens(s.FindNodesByNamesInRepoLanguagesExcludingKinds(genReadProbeNames(), genReadRepo, []string{"go"}, []graph.NodeKind{graph.KindParam, graph.KindLocal}))
+		}},
 		{name: "FindFileNodesBounded", run: func(t *testing.T, s *Store) []string {
 			got, err := s.FindFileNodesBounded(context.Background(), genReadFileA, graph.LocalizationNodeScope{}, 32)
 			if err != nil {
@@ -2399,6 +2402,7 @@ func generationCapabilityChecklist() []capabilityCase {
 		{iface: (*graph.RepoFilePathReader)(nil), probe: "RepoProjections"},
 		{iface: (*graph.RepoLanguageCountReader)(nil), probe: "RepoProjections"},
 		{iface: (*graph.RepoLanguageFileCountReader)(nil), probe: "RepoProjections"},
+		{iface: (*graph.RepoLanguageNamesExcludingKindsFinder)(nil), probe: "FindNodesByNamesInRepoLanguagesExcludingKinds"},
 		{iface: (*graph.RepoLanguageNodeSummaryReader)(nil), probe: "GetRepoNodeSummariesByLanguage"},
 		{iface: (*graph.RepoLanguageSymbolCounter)(nil), probe: "CountRepoLanguageSymbols"},
 		{iface: (*graph.RepoLightNodeReader)(nil), probe: "RepoNodesLight"},

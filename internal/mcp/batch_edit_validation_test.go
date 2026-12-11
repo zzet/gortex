@@ -164,6 +164,7 @@ func TestFacadeEditBatchRejectsNestedFileSelector(t *testing.T) {
 	req := mcpgo.CallToolRequest{}
 	req.Params.Arguments = map[string]any{
 		"operation": "batch",
+		"options":   map[string]any{"transaction_id": "invalid-nested-target"},
 		"changes": []any{map[string]any{
 			"target":     map[string]any{"file": path},
 			"old_string": "before", "new_string": "after",

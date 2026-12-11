@@ -1,9 +1,12 @@
 package store_sqlite
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"sort"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -119,9 +122,28 @@ func (s *Store) FindNodesByResolverNameScopes(scopes []graph.ResolverNameScope) 
 		return nil, nil
 	}
 	payloadScopes := make([]resolverNameScopePayload, 0, len(scopes))
+	out := make([]map[string][]*graph.Node, len(scopes))
 	for i, scope := range scopes {
 		names := uniqueNonEmptyStrings(scope.Names)
 		if len(names) == 0 {
+			continue
+		}
+		if len(scope.ExcludeKinds) > 0 && !scope.AllRepos {
+			// A repository scope that leaves kinds out is matched on the
+			// name index first, then ordered as the correlated query orders
+			// its rows. Its error is returned like the correlated query's:
+			// the public form's fallback read would turn a failure into
+			// misses the resolver caches as authoritative.
+			hits, err := s.findNodesByNamesInRepoLanguagesExcludingKinds(context.Background(), names, scope.RepoPrefix, uniqueStrings(scope.Languages), scope.ExcludeKinds)
+			if err != nil {
+				return nil, fmt.Errorf("resolver name scope %d: %w", i, err)
+			}
+			for _, nodes := range hits {
+				sortResolverScopeNodes(nodes, len(scope.Languages) > 0)
+			}
+			if len(hits) > 0 {
+				out[i] = hits
+			}
 			continue
 		}
 		payloadScopes = append(payloadScopes, resolverNameScopePayload{
@@ -132,7 +154,6 @@ func (s *Store) FindNodesByResolverNameScopes(scopes []graph.ResolverNameScope) 
 			Names:      names,
 		})
 	}
-	out := make([]map[string][]*graph.Node, len(scopes))
 	if len(payloadScopes) == 0 {
 		return out, nil
 	}
@@ -153,7 +174,7 @@ func (s *Store) FindNodesByResolverNameScopes(scopes []graph.ResolverNameScope) 
 		if scopeID < 0 || scopeID >= len(out) {
 			return nil, fmt.Errorf("sqlite resolver name scopes invalid scope id %d", scopeID)
 		}
-		if node == nil {
+		if node == nil || slices.Contains(scopes[scopeID].ExcludeKinds, node.Kind) {
 			continue
 		}
 		if out[scopeID] == nil {
@@ -293,3 +314,15 @@ var repoLanguageNamesSeekSQL = `SELECT ` + qualifiedNodeColumns("n", lookupNodeC
   CROSS JOIN nodes AS n
  WHERE n.repo_prefix = ? AND n.language = l.value AND n.name = w.value
    AND n.name <> '' AND +n.view_gen = ?`
+
+// sortResolverScopeNodes orders one repository scope's rows of a name as
+// resolverNameScopeQuery does: by language when the scope names languages,
+// then by id.
+func sortResolverScopeNodes(nodes []*graph.Node, byLanguage bool) {
+	sort.SliceStable(nodes, func(i, j int) bool {
+		if byLanguage && nodes[i].Language != nodes[j].Language {
+			return nodes[i].Language < nodes[j].Language
+		}
+		return nodes[i].ID < nodes[j].ID
+	})
+}
