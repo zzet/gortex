@@ -394,16 +394,18 @@ func (s *proxyRelayState) handleHostFrame(frame []byte) error {
 		}
 	}
 	frame = stampClientCWD(frame, liveClientCWD(s.clientCWD))
-	s.noteProtocolFrame(frame)
-	s.noteListenCancel(frame)
-	if bytes.Contains(frame, proxyListenMethod) && peekFrameMethod(frame) == "subscriptions/listen" {
-		if handled, err := s.openListen(frame); handled || err != nil {
+	// The one parse of this frame on the relay; everything below reads it.
+	parsed := parseProxyHostFrame(frame)
+	s.noteProtocolFrame(frame, parsed)
+	s.noteListenCancel(parsed)
+	if parsed.method == "subscriptions/listen" {
+		if handled, err := s.openListen(frame, parsed); handled || err != nil {
 			return err
 		}
 	}
-	pending, hasID := pendingRequest(frame)
+	pending, hasID := parsed.pending(frame)
 	if s.client == nil {
-		return s.answerDisconnected(frame, pending, hasID)
+		return s.answerDisconnected(frame, parsed.method, pending, hasID)
 	}
 	if hasID && len(s.fenceLost) > 0 && pending.tool != "" && daemon.IsMutating(pending.tool) {
 		lost := s.fenceLost
@@ -433,12 +435,11 @@ func (s *proxyRelayState) handleHostFrame(frame []byte) error {
 // answerDisconnected answers a host frame that arrived with no daemon
 // connection. Requests are answered at once and wake the dialer;
 // notifications and replies to daemon requests are dropped.
-func (s *proxyRelayState) answerDisconnected(frame []byte, pending *proxyPendingRequest, hasID bool) error {
+func (s *proxyRelayState) answerDisconnected(frame []byte, method string, pending *proxyPendingRequest, hasID bool) error {
 	if !hasID {
-		s.logDropped(frame)
+		s.logDropped(method)
 		return nil
 	}
-	method := peekFrameMethod(frame)
 	if method == "ping" {
 		return s.writeHost(append(jsonRPCResult(pending.id, map[string]any{}), '\n'))
 	}
@@ -477,11 +478,11 @@ func (s *proxyRelayState) answerCold(frame []byte, method string) (answered bool
 	return true, s.writeHost(reply)
 }
 
-func (s *proxyRelayState) logDropped(frame []byte) {
+func (s *proxyRelayState) logDropped(method string) {
 	if s.stderr == nil {
 		return
 	}
-	kind := peekFrameMethod(frame)
+	kind := method
 	if kind == "" {
 		kind = "reply"
 	}
@@ -514,7 +515,7 @@ func (s *proxyRelayState) handleDaemonEvent(event proxyDaemonEvent) error {
 			// The daemon closed or rejected the listen: the stream ends.
 			s.clearListen()
 		}
-	} else if s.listen != nil {
+	} else if s.listen != nil && bytes.Contains(event.frame, proxyListenAckMethod) {
 		if key, isAck := proxyListenAckKey(event.frame); isAck && key == s.listenKey {
 			s.listenAcked = true
 			s.listenFilter = proxyFrameSubscriptionFilter(event.frame)
@@ -533,12 +534,16 @@ func (s *proxyRelayState) completeRequest(pending *proxyPendingRequest, response
 	if pending.tool == "" {
 		return response
 	}
-	if proxyToolCallSucceeded(response) {
-		switch {
-		case pending.planningToggle:
+	// Only calls that change what a restart loses need their outcome; other
+	// results, the bulk of traffic and the largest frames, are not parsed.
+	switch {
+	case pending.planningToggle:
+		if proxyToolCallSucceeded(response) {
 			s.planning = append([]byte(nil), pending.frame...)
 			s.stateGen++
-		case proxySessionStateTool(pending.tool):
+		}
+	case proxySessionStateTool(pending.tool):
+		if proxyToolCallSucceeded(response) {
 			s.sessionWrites[pending.tool] = true
 		}
 	}
@@ -890,11 +895,11 @@ func (s *proxyRelayState) flushReset() error {
 	return s.writeResetNotifications(previous, s.daemonInstance)
 }
 
-func (s *proxyRelayState) noteProtocolFrame(frame []byte) {
-	if !s.modern && proxyModernFrame(frame) {
+func (s *proxyRelayState) noteProtocolFrame(frame []byte, parsed proxyHostFrame) {
+	if !s.modern && parsed.protocolVersion != "" && mcpgo.IsModernProtocol(parsed.protocolVersion) {
 		s.modern = true
 	}
-	switch peekFrameMethod(frame) {
+	switch parsed.method {
 	case "initialize", "server/discover":
 		s.initialize = append([]byte(nil), frame...)
 	case "notifications/initialized":
@@ -973,11 +978,11 @@ func (s *proxyRelayState) writeSessionReset(id json.RawMessage, lost []string) e
 // the dialer opens it on the daemon at the next connect. In the mismatch
 // sub-state it is answered with the mismatch error. handled is false for a
 // listen without a usable id, which takes the ordinary request path.
-func (s *proxyRelayState) openListen(frame []byte) (handled bool, err error) {
-	id, key, ok := proxyRequestID(frame)
-	if !ok {
+func (s *proxyRelayState) openListen(frame []byte, parsed proxyHostFrame) (handled bool, err error) {
+	if !parsed.idOK {
 		return false, nil
 	}
+	id, key := parsed.id, parsed.idKey
 	s.modern = true
 	if s.client == nil && s.mismatch != nil {
 		return true, s.writeMismatch(id, false)
@@ -1012,19 +1017,11 @@ func (s *proxyRelayState) openListen(frame []byte) (handled bool, err error) {
 
 // noteListenCancel clears the open listen when the host cancels it, with or
 // without a daemon, so a cancelled stream is never re-opened.
-func (s *proxyRelayState) noteListenCancel(frame []byte) {
-	if s.listen == nil || peekFrameMethod(frame) != "notifications/cancelled" {
+func (s *proxyRelayState) noteListenCancel(parsed proxyHostFrame) {
+	if s.listen == nil || parsed.method != "notifications/cancelled" {
 		return
 	}
-	var envelope struct {
-		Params struct {
-			RequestID json.RawMessage `json:"requestId"`
-		} `json:"params"`
-	}
-	if json.Unmarshal(frame, &envelope) != nil {
-		return
-	}
-	if key, ok := canonicalJSONRPCID(envelope.Params.RequestID); ok && key == s.listenKey {
+	if key, ok := canonicalJSONRPCID(parsed.cancelRequestID); ok && key == s.listenKey {
 		s.clearListen()
 	}
 }
@@ -1339,36 +1336,6 @@ func appendProxyResetNote(response []byte, note string) ([]byte, bool) {
 	return append(out, '\n'), true
 }
 
-// proxyToolCallInfo returns the tool name of a tools/call frame and whether
-// the call switches planning mode (set_planning_mode, or the session facade's
-// planning_mode operation).
-func proxyToolCallInfo(frame []byte) (tool string, planningToggle bool) {
-	var envelope struct {
-		Method string `json:"method"`
-		Params struct {
-			Name      string          `json:"name"`
-			Arguments json.RawMessage `json:"arguments"`
-		} `json:"params"`
-	}
-	if json.Unmarshal(frame, &envelope) != nil || envelope.Method != "tools/call" {
-		return "", false
-	}
-	tool = envelope.Params.Name
-	switch tool {
-	case "set_planning_mode":
-		return tool, true
-	case "session":
-		var args struct {
-			Operation string `json:"operation"`
-		}
-		if json.Unmarshal(envelope.Params.Arguments, &args) == nil &&
-			strings.EqualFold(strings.TrimSpace(args.Operation), "planning_mode") {
-			return tool, true
-		}
-	}
-	return tool, false
-}
-
 // proxyRequestID returns a request's id and the id's canonical key.
 func proxyRequestID(frame []byte) (json.RawMessage, string, bool) {
 	var envelope struct {
@@ -1440,55 +1407,124 @@ func proxyFilterNarrower(established, previous mcpgo.SubscriptionFilter) bool {
 	return false
 }
 
-// proxyListenMethod lets the relay skip parsing a frame that cannot be a
-// subscriptions/listen request.
-var proxyListenMethod = []byte("subscriptions/listen")
+// proxyListenAckMethod lets the relay skip parsing a daemon frame that
+// cannot be a listen acknowledgement.
+var proxyListenAckMethod = []byte("notifications/subscriptions/acknowledged")
 
-// proxyProtocolVersionKey is the _meta key a 2026-07-28 request names its
-// protocol version under.
-var proxyProtocolVersionKey = []byte(mcpgo.MetaKeyProtocolVersion)
+// proxyHostEnvelope holds every field the relay reads from a host frame, so
+// a frame is parsed once. Its _meta field tag must equal
+// mcpgo.MetaKeyProtocolVersion (TestProxyHostEnvelopeProtocolVersionTag).
+type proxyHostEnvelope struct {
+	Method string          `json:"method"`
+	ID     json.RawMessage `json:"id"`
+	Params struct {
+		Name      string `json:"name"`
+		Arguments struct {
+			Operation string `json:"operation"`
+		} `json:"arguments"`
+		Meta struct {
+			ProtocolVersion string `json:"io.modelcontextprotocol/protocolVersion"`
+		} `json:"_meta"`
+		// RequestID is the id a notifications/cancelled names.
+		RequestID json.RawMessage `json:"requestId"`
+	} `json:"params"`
+}
 
-// proxyModernFrame reports whether a host request names a 2026-07-28
-// protocol version in its _meta. A byte search keeps the check off the parse
-// path of every other frame.
-func proxyModernFrame(frame []byte) bool {
-	if !bytes.Contains(frame, proxyProtocolVersionKey) {
+// proxyHostFrame is the parsed form of one host frame.
+type proxyHostFrame struct {
+	method string
+	// id and idKey are the request id and its canonical key; idOK is false
+	// when the frame has no usable id.
+	id    json.RawMessage
+	idKey string
+	idOK  bool
+	// tool and operation are set for tools/call.
+	tool      string
+	operation string
+	// protocolVersion is the 2026-07-28 _meta protocol version, if named.
+	protocolVersion string
+	cancelRequestID json.RawMessage
+}
+
+// parseProxyHostFrame parses a host frame once. A field of an unexpected JSON
+// type is left empty and the rest of the frame still counts, as before this
+// parse was shared; a frame that is not JSON yields the zero value.
+func parseProxyHostFrame(frame []byte) proxyHostFrame {
+	var envelope proxyHostEnvelope
+	if err := json.Unmarshal(frame, &envelope); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if !errors.As(err, &typeErr) {
+			return proxyHostFrame{}
+		}
+	}
+	parsed := proxyHostFrame{
+		method:          envelope.Method,
+		protocolVersion: envelope.Params.Meta.ProtocolVersion,
+		cancelRequestID: envelope.Params.RequestID,
+	}
+	if !missingJSONRPCID(envelope.ID) {
+		if key, ok := canonicalJSONRPCID(envelope.ID); ok {
+			parsed.id, parsed.idKey, parsed.idOK = envelope.ID, key, true
+		}
+	}
+	if envelope.Method == "tools/call" {
+		parsed.tool = envelope.Params.Name
+		parsed.operation = envelope.Params.Arguments.Operation
+	}
+	return parsed
+}
+
+// pending returns the request to track for a reply, or false for a
+// notification, a reply to a daemon request, or a frame without a usable id.
+func (p proxyHostFrame) pending(frame []byte) (*proxyPendingRequest, bool) {
+	if p.method == "" || !p.idOK {
+		return nil, false
+	}
+	return &proxyPendingRequest{
+		id:             p.id,
+		key:            p.idKey,
+		frame:          append([]byte(nil), frame...),
+		idempotent:     p.retryable(),
+		tool:           p.tool,
+		planningToggle: p.planningToggle(),
+	}, true
+}
+
+// planningToggle reports whether the frame is a tools/call that switches
+// planning mode: set_planning_mode, or the session facade's planning_mode
+// operation.
+func (p proxyHostFrame) planningToggle() bool {
+	switch p.tool {
+	case "set_planning_mode":
+		return true
+	case "session":
+		return strings.EqualFold(strings.TrimSpace(p.operation), "planning_mode")
+	}
+	return false
+}
+
+// retryable reports whether a reconnect may re-send the request.
+func (p proxyHostFrame) retryable() bool {
+	// The daemon can deduplicate a replay only when it admitted the exact raw ID
+	// to its bounded response cache. Keep proxy replay admission identical.
+	if len(bytes.TrimSpace(p.id)) > daemon.MCPResponseCacheMaxIDBytes {
 		return false
 	}
-	var envelope struct {
-		Params struct {
-			Meta map[string]json.RawMessage `json:"_meta"`
-		} `json:"params"`
+	switch p.method {
+	case "initialize", "server/discover", "ping", "tools/list", "resources/list", "resources/templates/list", "prompts/list":
+		return true
+	case "tools/call":
+		return proxyReplayableTools[p.tool]
 	}
-	if json.Unmarshal(frame, &envelope) != nil {
-		return false
-	}
-	var version string
-	raw, has := envelope.Params.Meta[mcpgo.MetaKeyProtocolVersion]
-	return has && json.Unmarshal(raw, &version) == nil && mcpgo.IsModernProtocol(version)
+	return false
 }
 
 func pendingRequest(frame []byte) (*proxyPendingRequest, bool) {
-	var envelope struct {
-		Method string          `json:"method"`
-		ID     json.RawMessage `json:"id"`
-	}
-	if json.Unmarshal(frame, &envelope) != nil || envelope.Method == "" || missingJSONRPCID(envelope.ID) {
-		return nil, false
-	}
-	key, ok := canonicalJSONRPCID(envelope.ID)
-	if !ok {
-		return nil, false
-	}
-	tool, planningToggle := proxyToolCallInfo(frame)
-	return &proxyPendingRequest{
-		id:             append(json.RawMessage(nil), envelope.ID...),
-		key:            key,
-		frame:          append([]byte(nil), frame...),
-		idempotent:     retryableProxyRequest(frame),
-		tool:           tool,
-		planningToggle: planningToggle,
-	}, true
+	return parseProxyHostFrame(frame).pending(frame)
+}
+
+func retryableProxyRequest(frame []byte) bool {
+	return parseProxyHostFrame(frame).retryable()
 }
 
 func responseIDKey(frame []byte) (string, bool) {
@@ -1544,34 +1580,6 @@ func canonicalJSONRPCID(id json.RawMessage) (string, bool) {
 		return "", false
 	}
 	return "n:" + number.String(), true
-}
-
-func retryableProxyRequest(frame []byte) bool {
-	var envelope struct {
-		ID     json.RawMessage `json:"id"`
-		Method string          `json:"method"`
-		Params struct {
-			Name      string `json:"name"`
-			Arguments struct {
-				Operation string `json:"operation"`
-			} `json:"arguments"`
-		} `json:"params"`
-	}
-	if json.Unmarshal(frame, &envelope) != nil {
-		return false
-	}
-	// The daemon can deduplicate a replay only when it admitted the exact raw ID
-	// to its bounded response cache. Keep proxy replay admission identical.
-	if len(bytes.TrimSpace(envelope.ID)) > daemon.MCPResponseCacheMaxIDBytes {
-		return false
-	}
-	switch envelope.Method {
-	case "initialize", "server/discover", "ping", "tools/list", "resources/list", "resources/templates/list", "prompts/list":
-		return true
-	case "tools/call":
-		return proxyReplayableTools[envelope.Params.Name]
-	}
-	return false
 }
 
 // proxyReplayableTools are the tools a reconnect may re-send while a call is
