@@ -85,8 +85,8 @@ func (idx *Indexer) publishFullIndexState(ctx context.Context, diskTarget graph.
 	if err := publishRepoIndexStateRetrying(ctx, ws, st, deferred); err != nil {
 		return fmt.Errorf("indexer: publish index state for %s: %w", idx.repoPrefix, err)
 	}
-	// TODO(killpoint): the crash-recovery test seam's "published" phase goes
-	// here, once that package lands: after the publish commits, before the
+	// TODO(killpoint): killpoint.Reached("published") goes here once the
+	// crash-recovery test seam lands: after the publish commits, before the
 	// post-publication steps listed in work_outstanding.go run.
 	return nil
 }

@@ -3586,8 +3586,8 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	if _, _, err := evictRepoCurrentGeneration(mi.graph, repoPrefix); err != nil {
 		return nil, err
 	}
-	// TODO(killpoint): the crash-recovery test seam's "indexrepo_evicted"
-	// phase goes here, once that package lands.
+	// TODO(killpoint): killpoint.Reached("indexrepo_evicted") goes here once
+	// the crash-recovery test seam lands.
 	inStructuralReplaceWindow("repository", []string{repoPrefix})
 	indexCtx := context.Background()
 	if reporter != nil {
