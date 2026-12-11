@@ -50,6 +50,10 @@ type sessionState struct {
 	// git, and a write that never landed leaves its file clean, so the
 	// stale entry cannot match anything.
 	WrittenPaths []string `json:"written_paths,omitempty"`
+	// SubagentPaths names the WrittenPaths entries a subagent wrote; the value
+	// is true when the main agent wrote the path too. A subagent shares its
+	// parent's session_id, so WrittenPaths alone cannot tell the two apart.
+	SubagentPaths map[string]bool `json:"subagent_paths,omitempty"`
 	// WrittenPathsTruncated records that WrittenPaths hit its cap and
 	// stopped accepting new entries, so a briefing can admit that some of
 	// this session's own edits may be missing from the attributed set.
@@ -137,6 +141,25 @@ func sessionStatePath(sessionID string) string {
 		return ""
 	}
 	return filepath.Join(dir, safe+".json")
+}
+
+// creditWrite records which agent wrote path. known says the session had
+// already recorded the path; changed is false when there is nothing to save.
+func (st *sessionState) creditWrite(path string, subagent, known bool) (changed bool) {
+	mainToo, seen := st.SubagentPaths[path]
+	switch {
+	case subagent && !seen:
+		if st.SubagentPaths == nil {
+			st.SubagentPaths = make(map[string]bool)
+		}
+		// Recorded but not by a subagent: the main agent wrote it first.
+		st.SubagentPaths[path] = known
+	case !subagent && seen && !mainToo:
+		st.SubagentPaths[path] = true
+	default:
+		return false
+	}
+	return true
 }
 
 // loadSessionState reads the per-session record. Best-effort: an empty

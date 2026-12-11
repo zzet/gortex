@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -172,25 +173,30 @@ func recordSessionWriteTargets(input HookInput) {
 	for _, p := range st.WrittenPaths {
 		existing[p] = true
 	}
+	// Hosts set agent_id only inside a subagent (or an in-process teammate).
+	subagent := strings.TrimSpace(input.AgentID) != ""
 	changed := false
 	for _, t := range targets {
-		if existing[t] {
-			continue
-		}
-		if len(st.WrittenPaths) >= sessionWrittenPathsCap {
-			// Stop appending rather than evicting the oldest: an early-turn
-			// edit is precisely the one most likely to still be dirty.
-			if !st.WrittenPathsTruncated {
-				st.WrittenPathsTruncated = true
-				changed = true
+		known := existing[t]
+		if !known {
+			if len(st.WrittenPaths) >= sessionWrittenPathsCap {
+				// Stop appending rather than evicting the oldest: an early-turn
+				// edit is precisely the one most likely to still be dirty.
+				if !st.WrittenPathsTruncated {
+					st.WrittenPathsTruncated = true
+					changed = true
+				}
+				continue
 			}
-			break
+			st.WrittenPaths = append(st.WrittenPaths, t)
+			existing[t] = true
+			changed = true
 		}
-		st.WrittenPaths = append(st.WrittenPaths, t)
-		existing[t] = true
-		changed = true
+		if st.creditWrite(t, subagent, known) {
+			changed = true
+		}
 	}
-	// Avoid rewriting the file when a session re-edits the same path.
+	// Avoid rewriting the file when an agent re-edits the same path.
 	if !changed {
 		return
 	}
@@ -314,8 +320,24 @@ type attribution struct {
 	Attributed   bool
 	OwnedSymbols []changedSymbol
 	OwnedFiles   []string
-	Unattributed []string
-	Capped       bool
+	// SubagentFiles and SharedFiles are the OwnedFiles the main agent did not
+	// write alone: written by subagents only, and by both.
+	SubagentFiles []string
+	SharedFiles   []string
+	Unattributed  []string
+	Capped        bool
+}
+
+// mainFiles returns the OwnedFiles only the main agent wrote.
+func (a attribution) mainFiles() []string {
+	return slices.DeleteFunc(slices.Clone(a.OwnedFiles), func(f string) bool {
+		return slices.Contains(a.SubagentFiles, f) || slices.Contains(a.SharedFiles, f)
+	})
+}
+
+// delegated reports whether a subagent wrote any of the session's files.
+func (a attribution) delegated() bool {
+	return len(a.SubagentFiles)+len(a.SharedFiles) > 0
 }
 
 // attributeChanges partitions a change set into this session's work and
@@ -347,6 +369,18 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 	}
 
 	owned := make(map[string]bool, len(st.WrittenPaths))
+	// The agents may spell one file differently, so collect them per dirty file.
+	byMain, bySubagent := make(map[string]bool), make(map[string]bool)
+	own := func(key, raw string) {
+		owned[key] = true
+		mainToo, subagent := st.SubagentPaths[raw]
+		if subagent {
+			bySubagent[key] = true
+		}
+		if !subagent || mainToo {
+			byMain[key] = true
+		}
+	}
 	for _, raw := range st.WrittenPaths {
 		rel := repoRelativeForOwnership(raw, repoRoot)
 		if rel == "" {
@@ -358,24 +392,32 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 		// dirty set, so a false hit can only misattribute within the diffed
 		// repo, never across repos.
 		if _, ok := dirty[rel]; ok {
-			owned[rel] = true
+			own(rel, raw)
 		}
 		if repoPrefix != "" && strings.HasPrefix(rel, repoPrefix+"/") {
 			if stripped := strings.TrimPrefix(rel, repoPrefix+"/"); dirty[stripped] != "" {
-				owned[stripped] = true
+				own(stripped, raw)
 			}
 		}
 	}
 
 	result := attribution{Attributed: true, Capped: st.WrittenPathsTruncated}
 	for key, original := range dirty {
-		if owned[key] {
-			result.OwnedFiles = append(result.OwnedFiles, original)
-		} else {
+		if !owned[key] {
 			result.Unattributed = append(result.Unattributed, original)
+			continue
+		}
+		result.OwnedFiles = append(result.OwnedFiles, original)
+		switch {
+		case bySubagent[key] && byMain[key]:
+			result.SharedFiles = append(result.SharedFiles, original)
+		case bySubagent[key]:
+			result.SubagentFiles = append(result.SubagentFiles, original)
 		}
 	}
 	sort.Strings(result.OwnedFiles)
+	sort.Strings(result.SubagentFiles)
+	sort.Strings(result.SharedFiles)
 	sort.Strings(result.Unattributed)
 
 	for _, cs := range changes.ChangedSymbols {
