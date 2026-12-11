@@ -1217,10 +1217,10 @@ or request-plan change. Control and diagnostic calls (status, gauges, catalog
 probes) and the `smoke` and paired commands are not covered.
 
 The bodies file holds tool arguments and results, which can include source
-code and private paths. It is created with mode 0600, is refused rather than
-overwritten if it already exists, stays on the measuring host, and must never
-be attached to an issue or committed. Example, the empty successful
-`search_symbols` answers with the arguments to replay them:
+code and private paths. It is created owner-only (mode 0600 on POSIX), is
+refused rather than overwritten if it already exists, stays on the measuring
+host, and must never be attached to an issue or committed. Example, the empty
+successful `search_symbols` answers with the arguments to replay them:
 
 ```sh
 jq -c 'select(.tool == "search.symbols" and .outcome == "success" and .status == "exact")

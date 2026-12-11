@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -171,7 +172,11 @@ func TestRetainedResponseBodiesThroughCallTool(t *testing.T) {
 	info, err := os.Stat(path)
 	require.NoError(t, err)
 	require.Equal(t, info.Size(), config.WrittenBytes)
-	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		// Windows reports only the read-only bit, so mode 0600 reads back as
+		// 0666 there; the owner-only mode is a POSIX guarantee.
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	}
 
 	requireRecordMatchesAttempt(t, records[0], success, searchArgs)
 	require.Equal(t, responseBodyExact, records[0].Status)
