@@ -45,7 +45,9 @@ type proxyRelayState struct {
 	// tools/call (see stampClientCWD). Nil disables stamping.
 	clientCWD clientCWDProbe
 
-	client         *daemon.Client
+	client *daemon.Client
+	// connCancel stops the reader of the current daemon connection.
+	connCancel     context.CancelFunc
 	responses      <-chan proxyFrameEvent
 	pending        map[string]*proxyPendingRequest
 	daemonInstance string
@@ -197,7 +199,9 @@ func (s *proxyRelayState) attach(client *daemon.Client) {
 		s.responses = nil
 		return
 	}
-	s.responses = streamProxyFrames(s.ctx, client.Conn)
+	connCtx, cancel := context.WithCancel(s.ctx)
+	s.connCancel = cancel
+	s.responses = streamDaemonFrames(connCtx, client)
 }
 
 func (s *proxyRelayState) connect() (bool, error) {
@@ -234,6 +238,10 @@ func (s *proxyRelayState) connect() (bool, error) {
 }
 
 func (s *proxyRelayState) closeClient() {
+	if s.connCancel != nil {
+		s.connCancel()
+		s.connCancel = nil
+	}
 	if s.client != nil {
 		_ = s.client.Close()
 	}
@@ -626,6 +634,32 @@ func streamProxyFrames(ctx context.Context, src io.Reader) <-chan proxyFrameEven
 					case <-ctx.Done():
 					}
 				}
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// streamDaemonFrames reads daemon frames through the Client's own buffered
+// reader. The handshake and the protocol restore read through that reader
+// too, so a frame the daemon sent in the same socket write as the handshake
+// ack or the restore response is already buffered there; reading the raw
+// connection instead would lose it. ctx belongs to this connection: closing
+// the connection cancels it, so the reader never outlives its connection's
+// events.
+func streamDaemonFrames(ctx context.Context, client *daemon.Client) <-chan proxyFrameEvent {
+	out := make(chan proxyFrameEvent, 16)
+	go func() {
+		defer close(out)
+		for {
+			frame, err := client.ReadMCPFrame()
+			select {
+			case out <- proxyFrameEvent{frame: frame, err: err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
 				return
 			}
 		}
