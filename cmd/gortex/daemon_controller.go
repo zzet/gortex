@@ -943,6 +943,7 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 		WarmupIncomplete:       c.warmupIncomplete.Load(),
 		WarmupIncompleteReason: loadString(&c.incompleteReason),
 		EnrichmentPartial:      loadString(&c.enrichmentPartial),
+		SearchableSeconds:      c.maintenance.SearchableSeconds(),
 	}
 	if policy, ok := c.graph.(interface{ CloseCheckpointPolicy() string }); ok {
 		resp.CloseCheckpointPolicy = policy.CloseCheckpointPolicy()
@@ -983,6 +984,7 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 		// whose lock topology mutations hold.
 		if rec, ok := c.multiIndexer.RepoLoadFor(path); ok {
 			repo.State = publicRepoState(rec.State)
+			repo.Stage = c.repoStage(rec)
 			repo.StateReason = rec.Reason
 			if rec.ErrorCode == daemon.ErrPrefixCollision {
 				repo.State = daemon.RepoStatePrefixCollision
@@ -1242,6 +1244,7 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 		topology := c.multiIndexer.ReachTopology()
 		resp.ReachTopology = &topology
 	}
+	c.applyReadinessStage(&resp)
 	if g != nil {
 		applyIndexFailureStatus(&resp, func(prefix string) (int, int, error) {
 			failures, err := indexer.LoadFileIndexFailuresWithError(g, prefix)

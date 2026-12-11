@@ -321,6 +321,16 @@ any indexing starts and names the `gortex track <path>` command an operator
 can run instead; see
 [Roots that cannot be tracked](multi-repo.md#roots-that-cannot-be-tracked).
 
+### Searchable stage
+
+On a cold start the daemon commits every symbol row, the name indexes and the search index at the end of the bulk load, well before references are resolved. From that point until `ready`, a registered repository is **searchable**:
+
+- Tools that read only symbols, files or source (`search_symbols`, `find_files`, `read_file`, `get_symbol_source`, and the other node tools) answer in full, with no `warming` block, and carry `readiness:"searchable"`. `search_symbols` returns the complete result set, but its ranking leaves out graph signals until references resolve, so the order can differ from the order after `ready`.
+- Tools that answer partly from relations (`get_file_summary`, `get_editing_context`, `batch_symbols`, `graph_stats`) keep the `warming` block and add `complete:false` and `pending`, which names the sections that are still partial.
+- Tools that follow calls or references (`find_usages`, `get_callers`, impact and analysis tools) return `resolving` (`retriable:true`, with `phase` and `percent`). Retry in the same session once the daemon is ready; no reconnect is needed.
+
+The stage is never entered when the bulk load's finalize failed or the query indexes are being repaired, and it ends at `ready`, at `warmup_incomplete`, or when warmup stops short. `workspace_readiness` payloads carry `searchable:true` and `searchable_seconds` until `ready`. The control-socket probe and status replies and `index_health` report `searchable_seconds`, and the daemon logs `daemon: graph searchable` with `searchable_s`. Each repository in the probe and in status also carries an additive `stage` beside its `state`: `registered`, then `searchable`, then `resolved`. `state` keeps its values, so `ready` still means registered.
+
 ## Request lifetime (why a call can never hang)
 
 Every tool call and resource read is bounded, on every transport. A request that

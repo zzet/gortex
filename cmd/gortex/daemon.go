@@ -820,6 +820,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 				"warmup_seconds": int64(elapsed.Seconds()),
 				"warmup_ms":      elapsed.Milliseconds(),
 			})
+			announceRepoStages(state)
 			if ctx.Err() != nil {
 				return
 			}
@@ -827,9 +828,12 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 				deferredRetirements.MarkReady()
 			}
 		})
-		mw, warmup := warmupDaemonStateContext(ctx, state, logger, markReady, controller.startAndAttachWatcher)
+		mw, warmup := warmupDaemonStateContext(withWarmupClock(ctx, start), state, logger, markReady, controller.startAndAttachWatcher)
 		if !warmup.canFinalize(ctx) {
 			if warmup != nil && warmup.err != nil {
+				// No later phase will end the searchable stage, so close it
+				// here rather than answer resolving until a restart.
+				state.mcpServer.EndSearchableStage()
 				logger.Error("daemon: warmup incomplete; enrichment and view admission remain closed", zap.Error(warmup.err))
 			}
 			return

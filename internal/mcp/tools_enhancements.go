@@ -3298,6 +3298,7 @@ func (s *Server) handleIndexHealth(ctx context.Context, req mcp.CallToolRequest)
 		// only copy there is, and stamping both is what keeps a caller from
 		// reading two different answers to "which corpus is this".
 		result = withIndexHealthCorpusScope(ctx, s.refreshIndexHealthFileFailures(ctx, result))
+		result = s.withSearchableSeconds(result)
 	}
 
 	if isCompact(req) {

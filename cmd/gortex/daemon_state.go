@@ -390,6 +390,9 @@ type warmupTimings struct {
 	globalResolve     time.Duration
 	endBatch          time.Duration
 	analysis          time.Duration
+	// searchable is the warmup clock at the searchable commit; zero when the
+	// stage was not committed.
+	searchable time.Duration
 	// reposChanged is the number of tracked repos whose reindex actually did
 	// work this warmup (cold track, or a reconcile with stale/deleted files).
 	reposChanged int
@@ -876,6 +879,9 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				zap.Duration("elapsed", elapsed))
 		}
 	}
+	// searchableCommit stays true only when the batch returned cleanly and,
+	// if a coordinated bulk load ran, its finalize rebuilt the indexes.
+	searchableCommit := true
 	if err := state.multiIndexer.RunRepositoryTopologyBatch(ctx, func(batchCtx context.Context) error {
 		coordinatedBulk, _ := state.graph.(graph.CoordinatedBulkLoader)
 		coordinatedBulkActive := coordinatedBulk != nil && coordinatedBulk.BeginCoordinatedBulkLoad()
@@ -949,6 +955,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 
 		if coordinatedBulkActive {
 			if finalizeErr != nil {
+				searchableCommit = false
 				logger.Error("daemon: coordinated cold bulk-load finalize failed", zap.Error(finalizeErr))
 			} else {
 				logger.Info("daemon: coordinated cold bulk-load complete",
@@ -958,6 +965,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		}
 		return batchCtx.Err()
 	}); err != nil {
+		searchableCommit = false
 		if ctx.Err() != nil {
 			logger.Info("daemon: warmup canceled", zap.String("phase", "parallel_parse"), zap.Error(ctx.Err()))
 		} else {
@@ -988,6 +996,15 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		zap.Duration("elapsed", time.Since(phaseStart)))
 	if ctx.Err() != nil {
 		return nil, timings
+	}
+	// The searchable commit point: node rows, their indexes and the search
+	// index are committed, references are not resolved yet. See
+	// daemon_searchable.go.
+	if searchableCommit {
+		elapsed := warmupClockElapsed(ctx, phaseStart)
+		if markWarmupSearchable(ctx, state, logger, elapsed) {
+			timings.searchable = elapsed
+		}
 	}
 	parseStats := progress.Stats(string(progress.PhaseParse), phaseStart, len(repos), len(repos))
 	publishReadinessPhase(state, "parallel_parse_done", false, map[string]any{
@@ -1584,6 +1601,7 @@ func logWarmupSummary(logger *zap.Logger, warmup *warmupTimings, queryable, tota
 		zap.Float64("global_resolve_s", warmup.globalResolve.Seconds()),
 		zap.Float64("end_batch_s", warmup.endBatch.Seconds()),
 		zap.Float64("analysis_s", warmup.analysis.Seconds()),
+		zap.Float64("searchable_s", warmup.searchable.Seconds()),
 		zap.Float64("queryable_s", queryable.Seconds()),
 		zap.Int("repos_changed", warmup.reposChanged),
 		zap.Int("files_reindexed", warmup.filesReindexed),

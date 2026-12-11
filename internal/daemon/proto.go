@@ -327,6 +327,10 @@ type ProbeResponse struct {
 	// deciding whether to trust a graph answer wants Ready.
 	Ready    bool `json:"ready"`
 	Enriched bool `json:"enriched"`
+	// SearchableSeconds is when, in seconds after warmup started, symbol
+	// rows and the search index became complete, ahead of Ready. Omitted
+	// before that point and by a daemon that predates the field.
+	SearchableSeconds float64 `json:"searchable_seconds,omitempty"`
 	// WarmupIncomplete reports a warmup whose startup resolve failed: Ready,
 	// but references may be incomplete until a retry of the failed catch-up
 	// succeeds (Enriched then follows). WarmupIncompleteReason is the short
@@ -359,6 +363,10 @@ type ProbeRepo struct {
 	// Empty for an entry warmup never loads (a repo listed only under a
 	// project) and from a daemon that predates the field.
 	State string `json:"state,omitempty"`
+	// Stage refines a ready repo's State: one of RepoStageRegistered,
+	// RepoStageSearchable or RepoStageResolved. Empty for every other State
+	// and from a daemon that predates the field.
+	Stage string `json:"stage,omitempty"`
 	// StateReason explains a failed or missing repo.
 	StateReason string `json:"state_reason,omitempty"`
 	ErrorCode   string `json:"error_code,omitempty"`
@@ -383,6 +391,19 @@ const (
 	// RepoStatePrefixCollision is a configured root whose prefix belongs to
 	// another root. It cannot gain admission by waiting for warmup.
 	RepoStatePrefixCollision = "prefix_collision"
+)
+
+// Stages of a ready repo, reported beside its State. They are additive:
+// State keeps its values, and ready still means registered.
+const (
+	// RepoStageRegistered: registered; its symbols may still be landing.
+	RepoStageRegistered = "registered"
+	// RepoStageSearchable: its symbol rows and search index are complete.
+	// Symbol, file and source reads answer in full; tools that follow calls
+	// or references answer resolving until the repo is resolved.
+	RepoStageSearchable = "searchable"
+	// RepoStageResolved: references are resolved; every graph tool answers.
+	RepoStageResolved = "resolved"
 )
 
 // StatusResponse is the payload returned under Result on a successful
@@ -452,6 +473,10 @@ type StatusResponse struct {
 	// EnrichmentComplete. The socket is reachable even when Ready=false.
 	Ready         bool  `json:"ready"`
 	WarmupSeconds int64 `json:"warmup_seconds"`
+	// SearchableSeconds is when, in seconds after warmup started, symbol
+	// rows and the search index became complete, ahead of Ready. Omitted
+	// before that point.
+	SearchableSeconds float64 `json:"searchable_seconds,omitempty"`
 
 	// EnrichmentComplete is false while semantic enrichment and the
 	// graph-wide derivation passes are still running in the background.
@@ -1434,6 +1459,10 @@ type TrackedRepoStatus struct {
 	ErrorCode  string `json:"error_code,omitempty"`
 	OwnerPath  string `json:"owner_path,omitempty"`
 	OwnerState string `json:"owner_state,omitempty"`
+	// Stage is set for a registered repo: one of RepoStageRegistered,
+	// RepoStageSearchable or RepoStageResolved. Empty for a loading,
+	// unloaded or missing row and from a daemon that predates the field.
+	Stage string `json:"stage,omitempty"`
 	// File indexing health includes unresolved failures and ledger read errors.
 	IndexHealthError string `json:"index_health_error,omitempty"`
 	FailedFiles      int    `json:"failed_files,omitempty"`
