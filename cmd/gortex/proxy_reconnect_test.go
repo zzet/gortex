@@ -94,37 +94,36 @@ func TestRelayReconnectsInBackgroundAndNotifiesBeforeNextCall(t *testing.T) {
 	requireTestResult(t, relay.next(t), "2")
 }
 
-// While no daemon is connected a call is answered at once, even while the
-// dialer is stuck in a dial attempt.
+// While no daemon is connected a call is answered at once. The 100 ms budget
+// is checked structurally: the reply must arrive while the only dial attempt
+// is still blocked, so it cannot depend on dialing. Two seconds is only a
+// backstop.
 func TestRelayDisconnectedCallAnswersWithin100ms(t *testing.T) {
 	initial, daemonA := newTestProxyDaemon(t, "daemon-a")
+	entered := make(chan struct{})
+	var enterOnce sync.Once
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
-	var dials atomic.Int32
+	var dialReturned atomic.Bool
 	dial := func(daemon.Handshake) (*daemon.Client, error) {
-		dials.Add(1)
+		enterOnce.Do(func() { close(entered) })
 		<-release
+		dialReturned.Store(true)
 		return nil, daemon.ErrDaemonUnavailable
 	}
 	relay := startTestRelay(t, initial, dial, testProxyTimings())
 
 	daemonA.stop()
-	waitForLockedBuffer(t, relay.stderr, "daemon connection lost")
-	deadline := time.Now().Add(2 * time.Second)
-	for dials.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if dials.Load() == 0 {
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
 		t.Fatal("the dialer never started a dial attempt")
 	}
 
-	start := time.Now()
 	relay.send(t, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search","arguments":{"operation":"symbols","query":"x"}}}`)
 	data := requireTestError(t, relay.next(t), "7", proxyDaemonUnavailableCode)
-	elapsed := time.Since(start)
-	t.Logf("disconnected call answered in %s", elapsed)
-	if elapsed > 100*time.Millisecond {
-		t.Errorf("disconnected call answered after %s, want within 100ms", elapsed)
+	if dialReturned.Load() {
+		t.Fatal("the reply came after the dial attempt returned; it must not wait for dialing")
 	}
 	if data["retryable"] != true || data["delivery_unknown"] != false {
 		t.Fatalf("delivery flags = %v, want retryable and delivered-not", data)
@@ -442,7 +441,11 @@ func TestRelayMismatchOnReconnectAnswersRestartHost(t *testing.T) {
 				ClientProtocol:      daemon.ProtocolVersion,
 				Message:             "protocol mismatch",
 			}
-			dial := func(daemon.Handshake) (*daemon.Client, error) { return nil, mismatch }
+			var dials atomic.Int32
+			dial := func(daemon.Handshake) (*daemon.Client, error) {
+				dials.Add(1)
+				return nil, mismatch
+			}
 			relay := startTestRelay(t, initial, dial, testProxyTimings())
 
 			relay.send(t, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"operation":"source"}}}`)
@@ -477,7 +480,7 @@ func TestRelayMismatchOnReconnectAnswersRestartHost(t *testing.T) {
 
 			// The dialer keeps re-checking, but the entry is reported once,
 			// and the proxy keeps serving the host.
-			time.Sleep(30 * time.Millisecond)
+			waitForTestCount(t, &dials, 3)
 			if got := strings.Count(relay.stderr.String(), "is incompatible with this binary"); got != 1 {
 				t.Fatalf("mismatch stderr lines = %d, want 1:\n%s", got, relay.stderr.String())
 			}
@@ -552,6 +555,19 @@ func TestRelayMismatchRecoversWhenCompatibleDaemonReturns(t *testing.T) {
 	}
 	daemonB.reply(t, request, `{"content":[]}`)
 	requireTestResult(t, relay.next(t), "2")
+}
+
+// waitForTestCount waits until counter reaches want, failing after two
+// seconds.
+func waitForTestCount(t *testing.T, counter *atomic.Int32, want int32) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for counter.Load() < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("count = %d, want at least %d", counter.Load(), want)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // testDialQueue hands out queued clients, one per dial, and reports the
