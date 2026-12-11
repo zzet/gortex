@@ -282,6 +282,11 @@ func (s *Server) refreshIndexHealthFileFailures(ctx context.Context, baseline ma
 	if lanes := s.indexHealthRepositoryLanes(); lanes != nil {
 		result["repository_lanes"] = lanes
 	}
+	if work := s.indexHealthWorkOutstanding(); len(work) > 0 {
+		result["work_outstanding"] = work
+	} else {
+		delete(result, "work_outstanding")
+	}
 	failures, readErr := s.readIndexFileFailures(ctx, ResolvedScope{})
 	totalDetected, _ := baseline["total_detected"].(int)
 	fileNodes, _ := baseline["file_node_count"].(int)

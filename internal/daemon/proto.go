@@ -548,6 +548,12 @@ type StatusResponse struct {
 	// after its lane, and what is known of the store's repository coupling:
 	// while it is not ready, each repository mutation holds the whole graph.
 	ReachTopology *reach.TopologyStatus `json:"reach_topology,omitempty"`
+	// WorkOutstanding lists durable work-outstanding records: a tracked
+	// repository whose re-track or first index was cut short, or whose
+	// deferred passes have not run, and the workspace passes a startup still
+	// owes. Read from the store's in-memory mirror on every call. Empty when
+	// nothing is outstanding.
+	WorkOutstanding []WorkOutstandingStatus `json:"work_outstanding,omitempty"`
 
 	// BinaryStale is true when the file at the daemon's os.Executable()
 	// path no longer matches the image the daemon is running (size or

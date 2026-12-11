@@ -63,7 +63,7 @@ func (a warmupRepoAccounting) load(ctx context.Context, state *daemonState, entr
 			a.changed.Add(1)
 			a.unknown.Store(true)
 			a.frontier.invalidate()
-		case res != nil && (res.StaleFileCount > 0 || res.DeletedFileCount > 0 || len(res.FailedFiles) > 0 || res.FullRetrack || len(res.RearmedDeferredPasses) > 0):
+		case reconcileResultChanged(res):
 			a.changed.Add(1)
 			a.files.Add(int64(reconcileFileCount(res)))
 			a.frontier.record(res)
@@ -89,6 +89,12 @@ func (a warmupRepoAccounting) load(ctx context.Context, state *daemonState, entr
 			}
 			indexed = warmupRepoPrefix(state, entry, prefix)
 		}
+	} else if errors.Is(err, indexer.ErrAutomaticRecoveryStopped) {
+		// Refused before indexing anything: earlier attempts at this cold
+		// track were cut short up to the recovery bound. Nothing changed, so
+		// nothing is counted; the repository stays unloaded with the reason
+		// until an explicit index request runs it.
+		logger.Warn("daemon: startup track skipped", zap.String("path", entry.Path), zap.Error(err))
 	} else {
 		// A non-collision cold result retains the previous accounting: it
 		// performed a full index or failed with potentially partial work.
@@ -112,6 +118,14 @@ func (a warmupRepoAccounting) load(ctx context.Context, state *daemonState, entr
 		state.basePublisher.Schedule(indexed)
 	}
 	return pathFn, err
+}
+
+// reconcileResultChanged reports whether a warm reconcile left work for the
+// workspace passes: files re-indexed or deleted, failures, a whole-repository
+// re-track, or deferred passes an interrupted start still owed.
+func reconcileResultChanged(res *indexer.IndexResult) bool {
+	return res != nil && (res.StaleFileCount > 0 || res.DeletedFileCount > 0 || len(res.FailedFiles) > 0 ||
+		res.FullRetrack || len(res.RearmedDeferredPasses) > 0)
 }
 
 // warmupLoadRepo is the per-repository warmup load. A package variable only so

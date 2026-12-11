@@ -1,6 +1,10 @@
 package graph
 
-import "sort"
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
 
 // RepoWorkKind names one kind of durable "work outstanding" record a store
 // keeps per repository. A record says the repository's graph is not yet what
@@ -33,6 +37,11 @@ const (
 	// mtimes as it goes, so a restart resumes it rather than starting over.
 	RetrackPhaseFirstIndex = "first_index"
 )
+
+// GlobalPassesPhaseWorkspace marks a RepoWorkGlobalPasses record whose
+// passes must cover the whole workspace: the warmup that wrote it could not
+// name the changed repositories. Its Passes is then empty.
+const GlobalPassesPhaseWorkspace = "workspace"
 
 // Passes a RepoWorkDeferredPasses record can name.
 const (
@@ -73,6 +82,35 @@ func (w RepoWork) HasPass(pass string) bool {
 // RecoveryExhausted reports whether automatic recovery from this record has
 // stopped.
 func (w RepoWork) RecoveryExhausted() bool { return w.Attempts >= RepoWorkRecoveryLimit }
+
+// Summary is the one-line status text for the record, as daemon status,
+// index_health and `gortex repos` show it.
+func (w RepoWork) Summary() string {
+	if w.RecoveryExhausted() {
+		if w.Kind == RepoWorkGlobalPasses {
+			return fmt.Sprintf("workspace passes stopped after %d interrupted attempts; they run again with the next startup that changes a repository", w.Attempts)
+		}
+		return fmt.Sprintf("automatic recovery stopped after %d interrupted attempts; run index_repository", w.Attempts)
+	}
+	switch w.Kind {
+	case RepoWorkRetrack:
+		if w.Phase == RetrackPhaseFirstIndex {
+			return "recovering: interrupted first index"
+		}
+		return "recovering: interrupted re-track"
+	case RepoWorkDeferredPasses:
+		return "deferred passes pending: [" + strings.Join(w.Passes, ", ") + "]"
+	case RepoWorkGlobalPasses:
+		if w.Phase == GlobalPassesPhaseWorkspace || len(w.Passes) == 0 {
+			return "workspace passes pending for the whole workspace"
+		}
+		if len(w.Passes) == 1 {
+			return "workspace passes pending for 1 repository"
+		}
+		return fmt.Sprintf("workspace passes pending for %d repositories", len(w.Passes))
+	}
+	return "work outstanding: " + string(w.Kind)
+}
 
 // FindRepoWork returns the record of kind among rows.
 func FindRepoWork(rows []RepoWork, kind RepoWorkKind) (RepoWork, bool) {

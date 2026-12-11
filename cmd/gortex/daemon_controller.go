@@ -1236,6 +1236,7 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	}
 	resp.WarmupIncompleteReason = loadString(&c.incompleteReason)
 	resp.EnrichmentPartial = loadString(&c.enrichmentPartial)
+	resp.WorkOutstanding = daemon.WorkOutstandingFor(g, trackedPrefixFilter(tracked))
 	if c.multiIndexer != nil {
 		resp.RepositoryLanes = c.multiIndexer.RepositoryLanes()
 		topology := c.multiIndexer.ReachTopology()

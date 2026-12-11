@@ -1980,6 +1980,9 @@ func renderDaemonHeader(w io.Writer, st daemon.StatusResponse) {
 	default:
 		t.AppendRow(table.Row{"state", "warming up (socket reachable, resolving references)"})
 	}
+	for _, line := range workOutstandingLines(st.WorkOutstanding) {
+		t.AppendRow(table.Row{"recovery", line})
+	}
 	if !st.Ready && st.IndexHealthError != "" {
 		t.AppendRow(table.Row{"index", "degraded — index health unavailable"})
 	} else if !st.Ready && st.IndexDegraded {
