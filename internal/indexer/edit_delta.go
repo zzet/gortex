@@ -528,7 +528,11 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 			if !published {
 				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), generationAbandonTimeout)
 				defer cancel()
-				b.abandon(cleanupCtx, generationID)
+				cause := physicalErr
+				if cause == nil {
+					cause = fmt.Errorf("indexer: payload generation %d exited before publication", generationID)
+				}
+				b.abandon(cleanupCtx, generationID, generationFailureReason(ctx, cause, "working-tree build abandoned before publication"))
 			}
 		}()
 		var cloneProjection *cloneFollowupProjection
@@ -1167,6 +1171,9 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		out.InertRestated = len(inert) - len(skipped)
 	}
 	idx.inertReparsed = nil
+	// With the inert files' rows back, the stdlib stubs the pass's edits left
+	// unreferenced are known (retireUnreferencedStdlibStubs waits for this).
+	idx.retireUnreferencedStdlibStubs()
 
 	fixed := make(map[string]struct{}, len(out.Paths))
 	for _, rel := range out.Paths {

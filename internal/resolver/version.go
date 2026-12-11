@@ -62,7 +62,17 @@ import (
 // constructor receivers are encoded in unresolved To so same-line sites survive.
 // Rust factory chains bind only to a qualified, in-crate owner.
 // Rust Arc trait-object calls require evidence that wrapper methods cannot win.
-const ResolutionSemanticsVersion = 15
+// Scoped Rust enum variant and payload references bind only with local owner evidence.
+// Rust assertion fields resolve through proven type paths and file-root imports.
+// Standard Arc assertions resolve only when the inner method has no competing wrapper dispatch.
+// An LSP bind sheds a heuristic resolution tag that no longer describes its
+// target and recomputes the confidence label. Fn-pointer field copies and
+// Temporal const aliases resolve to convergence; Temporal aliases follow the
+// literal ambiguity rule. A Go field read or write whose only evidence is a
+// same-directory match among two or more same-named fields stays unresolved.
+// Working-tree layers withdraw a stdlib stub (and its emptied module) whose last
+// reference the layer replaces, so stored layers carrying it must rebuild.
+const ResolutionSemanticsVersion = 20
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

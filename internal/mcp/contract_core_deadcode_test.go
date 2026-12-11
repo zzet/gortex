@@ -139,3 +139,22 @@ func TestContractCoreExactWorkspaceDeadCodeKeepsMasksAndFallback(t *testing.T) {
 		require.NoError(t, contractCoreReadError(ctx))
 	}
 }
+
+// Given a composed reader without the filtered candidate query, and a
+// function whose only incoming edge is its own local's member_of, when
+// dead-code candidates are read, then the function is a candidate.
+func TestContractCoreFallbackDeadCodeIgnoresOwnBindings(t *testing.T) {
+	store := openContractCoreCapStore(t)
+	store.AddBatch([]*graph.Node{
+		{ID: "a/own.go::lonely", Name: "lonely", Kind: graph.KindFunction, RepoPrefix: "a", FilePath: "a/own.go", Language: "go"},
+		{ID: "a/own.go::lonely#local:x@+1", Name: "x", Kind: graph.KindLocal, RepoPrefix: "a", FilePath: "a/own.go", Language: "go"},
+	}, []*graph.Edge{{From: "a/own.go::lonely#local:x@+1", To: "a/own.go::lonely", Kind: graph.EdgeMemberOf}})
+	ctx := withContractCoreReadErrors(t.Context())
+	fallback := newContractCoreEdges(legacyOutlineReader{store}, ctx, nil).(graph.ScopedDeadCodeReader)
+	var ids []string
+	for _, n := range fallback.DeadCodeCandidatesInRepos([]graph.NodeKind{graph.KindFunction}, nil, []string{"a"}) {
+		ids = append(ids, n.ID)
+	}
+	require.Contains(t, ids, "a/own.go::lonely")
+	require.NoError(t, contractCoreReadError(ctx))
+}

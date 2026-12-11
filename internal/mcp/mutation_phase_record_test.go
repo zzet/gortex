@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/indexer"
 )
 
@@ -60,6 +61,7 @@ func commitTimingFixture(t *testing.T, s *Server, ctx context.Context, path, con
 
 func TestCanonicalCommitImmediateSuccessKeepsPublication(t *testing.T) {
 	s := newMutationServer()
+	s.editAckMode = config.EditAckFull
 	w := &canonicalPublicationWatcher{}
 	s.watcher = w
 	ctx := canonicalTimingContext()
@@ -86,6 +88,7 @@ func TestCanonicalCommitImmediateSuccessKeepsPublication(t *testing.T) {
 
 func TestCanonicalCommitsKeepPerFileAndVersionTiming(t *testing.T) {
 	s := newMutationServer()
+	s.editAckMode = config.EditAckFull
 	w := &canonicalPublicationWatcher{}
 	s.watcher = w
 	ctx := canonicalTimingContext()

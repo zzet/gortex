@@ -102,11 +102,13 @@ const (
 
 // Keep id before projection columns: the prior WITHOUT ROWID name index
 // carried id as its implicit suffix, defining same-name enumeration order.
-const nodesByNameIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_by_name ON nodes(name, view_gen, id, repo_prefix, kind, file_path)`
+// workspace_id and project_id let a workspace- or project-scoped exact-name
+// ID step test ownership on the index instead of reading each table row.
+const nodesByNameIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_by_name ON nodes(name, view_gen, id, repo_prefix, kind, file_path, workspace_id, project_id)`
 
-// nodesByNameIndexColumns is nodesByNameIndexDDL's key, which the v38 step
-// compares against the installed index.
-var nodesByNameIndexColumns = []string{"name", "view_gen", "id", "repo_prefix", "kind", "file_path"}
+// nodesByNameIndexColumns is nodesByNameIndexDDL's key, which the v38 and
+// v46 steps compare against the installed index.
+var nodesByNameIndexColumns = []string{"name", "view_gen", "id", "repo_prefix", "kind", "file_path", "workspace_id", "project_id"}
 
 const nodesStatsHistogramIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_stats_histogram ON nodes(view_gen, kind, language)`
 
@@ -1504,7 +1506,7 @@ func (s *Store) checkpointBulkWAL() error {
 // retains its existing unlimited individual checkpoint and retry policy.
 func (s *Store) checkpointBulkWALContext(ctx context.Context) error {
 	started := time.Now()
-	result, err := s.checkpointWALWithContextResult(ctx)
+	result, err := s.checkpointBulkWALResult(ctx)
 	s.emitBulkFinalizeEvent(bulkFinalizeEvent{
 		Stage: "checkpoint", Name: "wal_truncate", Elapsed: time.Since(started),
 		Busy: result.Busy, WALFrames: result.WALFrames,
@@ -1520,6 +1522,28 @@ func (s *Store) checkpointBulkWALContext(ctx context.Context) error {
 		return fmt.Errorf("store_sqlite: bulk checkpoint: %w", err)
 	}
 	return nil
+}
+
+// checkpointBulkWALResult waits for any background checkpoint pass to finish
+// before the TRUNCATE (reserveForegroundCheckpoint), so the durability
+// boundary never fails on a WAL lock the store itself holds. It runs after
+// the bulk pin is released and reserves before writeMu, whose admission it
+// passes without parking on the WAL bound.
+func (s *Store) checkpointBulkWALResult(ctx context.Context) (walCheckpointResult, error) {
+	if err := s.reserveForegroundCheckpoint(ctx); err != nil {
+		return walCheckpointResult{}, err
+	}
+	defer s.releaseForegroundCheckpoint()
+	return s.checkpointWALWithContextResult(context.WithValue(ctx, durabilityCheckpointKey{}, true))
+}
+
+// durabilityCheckpointKey marks the reserved durability TRUNCATE's context so
+// its writer admission skips the WAL bound park (admitWALBound).
+type durabilityCheckpointKey struct{}
+
+func durabilityCheckpointContext(ctx context.Context) bool {
+	marked, _ := ctx.Value(durabilityCheckpointKey{}).(bool)
+	return marked
 }
 
 // checkpointBulkWALPassiveLocked is a best-effort repository boundary while

@@ -225,7 +225,7 @@ func (s *Server) awaitContractCohort(ctx, waitCtx context.Context, status *contr
 			return nil, contractWaitRefusal(ctx.Err(), retry)
 		}
 		if status.allowServed && runtime.AcquireLastPublishedCohort != nil {
-			binding, proof, openErr := s.openContractPredecessorBinding(ctx, selected, checkout, repos, actor)
+			binding, proof, openErr := s.openServedPredecessorBinding(ctx, selected, checkout, repos, actor, arrivalSeq)
 			if openErr == nil {
 				status.state, status.reason, status.fresh = graphview.StateBuilding, "contract_analysis_pending", false
 				status.receiptsUnknown = binding.recovered

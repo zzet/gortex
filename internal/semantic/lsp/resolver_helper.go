@@ -28,17 +28,18 @@ import (
 //
 //   - Router-backed (NewLazyResolverHelper). The helper owns NO
 //     provider. Every Definition call re-runs the lookup closure
-//     (Router.ForSpecWorkspace) to acquire the provider for that one
-//     call. On a router cache hit that lookup is a map read which also
-//     refreshes the router's lastUsed, so a provider under active
-//     resolve traffic is never reaped mid-pass; when the router has
-//     already reaped or LRU-evicted it, the lookup spawns a fresh,
-//     router-TRACKED replacement. Caching the pointer across calls
-//     (what this helper used to do) let the router drop the provider
-//     from its map while the helper kept the only reference: the next
-//     EnsureClient saw a dead client and re-spawned the LSP subprocess
-//     behind the router's back, leaking a process tree that nothing
-//     could ever reap for the life of the daemon.
+//     (Router.AcquireSpecWorkspace) to acquire the provider for that
+//     one call, pinned so eviction cannot close it mid-call, and
+//     releases the pin when the call ends. On a router cache hit that
+//     lookup is a map read which also refreshes the router's lastUsed;
+//     when the router has already reaped or LRU-evicted it, the
+//     lookup spawns a fresh, router-TRACKED replacement. Caching the
+//     pointer across calls (what this helper used to do) let the
+//     router drop the provider from its map while the helper kept the
+//     only reference: the next EnsureClient saw a dead client and
+//     re-spawned the LSP subprocess behind the router's back, leaking
+//     a process tree that nothing could ever reap for the life of the
+//     daemon.
 //   - Helper-owned (NewPooledResolverHelper with poolSize > 1, and
 //     NewResolverHelper with a concrete provider). The helper spawns
 //     and owns its providers and borrows one per call from a pool
@@ -75,6 +76,11 @@ type ResolverHelper struct {
 	// no-op. See the type comment for why the two modes must differ.
 	routerBacked bool
 
+	// lookup acquires the router's provider for one Definition call
+	// in router-backed mode, with the release that ends the call's
+	// pin. Nil in owned-pool and eager modes.
+	lookup func() (*Provider, func(), error)
+
 	// mu serialises Definition in router-backed mode, where every call
 	// runs against the single router-cached provider for this (spec,
 	// workspace) pair. Unused in owned-pool mode — the pool channel
@@ -103,13 +109,11 @@ type ResolverHelper struct {
 	// (which may have providers in flight).
 	providers []*Provider
 
-	// spawnFn produces the *Provider a call runs against. Owned-pool
-	// mode requires a FRESH, fully-initialised provider per call and
-	// invokes it poolSize times at pool construction. Router-backed
-	// mode invokes it once per Definition call — a router cache hit is
-	// a cheap map read, and going through it every time is precisely
-	// what keeps the router's idle/LRU accounting honest.
-	// At most one of spawnFn and provider is set at construction.
+	// spawnFn produces the owned pool's providers. It must return a
+	// FRESH, fully-initialised provider per call and is invoked
+	// poolSize times at pool construction. Router-backed mode uses
+	// lookup instead. At most one of spawnFn and provider is set at
+	// construction.
 	spawnFn func() (*Provider, error)
 
 	// provider is the pre-supplied provider in eager-construction
@@ -195,9 +199,11 @@ func NewResolverHelper(provider *Provider, workspaceRoot string, timeout time.Du
 }
 
 // NewLazyResolverHelper builds the router-backed helper: pass a
-// closure that calls Router.ForSpecWorkspace (or equivalent) and the
-// helper will run it on EVERY Definition call rather than caching the
-// resulting *Provider.
+// closure that calls Router.AcquireSpecWorkspace (or equivalent) and
+// the helper will run it on EVERY Definition call rather than caching
+// the resulting *Provider. The helper calls the returned release (nil
+// is allowed) when the call ends, so the router cannot evict the
+// provider while a call is using it.
 //
 // Per-call lookup is the contract, not an inefficiency. The router
 // owns provider lifetime — idle reaping and LRU eviction both Close
@@ -218,9 +224,10 @@ func NewResolverHelper(provider *Provider, workspaceRoot string, timeout time.Du
 // extensions narrows the set of file extensions the helper claims
 // without consulting the router at all. Pass nil to use the default
 // TS-family set.
-func NewLazyResolverHelper(lookup func() (*Provider, error), workspaceRoot string, extensions []string, timeout time.Duration, logger *zap.Logger) *ResolverHelper {
-	h := NewPooledResolverHelper(lookup, workspaceRoot, extensions, timeout, 1, logger)
+func NewLazyResolverHelper(lookup func() (*Provider, func(), error), workspaceRoot string, extensions []string, timeout time.Duration, logger *zap.Logger) *ResolverHelper {
+	h := NewPooledResolverHelper(nil, workspaceRoot, extensions, timeout, 1, logger)
 	h.routerBacked = true
+	h.lookup = lookup
 	return h
 }
 
@@ -363,8 +370,9 @@ func (h *ResolverHelper) borrow() (*Provider, func()) {
 //     resolve pass is never reaped) and what guarantees a provider the
 //     router already reaped is replaced by a new router-tracked one
 //     instead of being resurrected in place behind the router's back.
-//     The lock is held until release so a provider shared with every
-//     other caller of ForSpecWorkspace still sees serialised stdio.
+//     The lock and the router pin are held until release, so a
+//     provider shared with every other router caller still sees
+//     serialised stdio and is never evicted mid-call.
 //   - Owned pool: spawn the pool once, then borrow a provider from the
 //     channel for the duration of the call.
 //
@@ -374,14 +382,22 @@ func (h *ResolverHelper) borrow() (*Provider, func()) {
 func (h *ResolverHelper) acquire(relPath string) (*Provider, func(), bool) {
 	if h.routerBacked {
 		h.mu.Lock()
-		p, err := h.spawnFn()
+		p, unpin, err := h.lookup()
 		if err != nil || p == nil {
+			if unpin != nil {
+				unpin()
+			}
 			h.mu.Unlock()
 			h.logger.Debug("resolve-time LSP: provider lookup failed",
 				zap.String("path", relPath), zap.Error(err))
 			return nil, nil, false
 		}
-		return p, func() { h.mu.Unlock() }, true
+		return p, func() {
+			if unpin != nil {
+				unpin()
+			}
+			h.mu.Unlock()
+		}, true
 	}
 
 	if err := h.ensurePool(); err != nil {
@@ -410,7 +426,7 @@ func (h *ResolverHelper) SupportsPath(relPath string) bool {
 	if h == nil || relPath == "" {
 		return false
 	}
-	if h.provider == nil && h.spawnFn == nil {
+	if h.provider == nil && h.spawnFn == nil && h.lookup == nil {
 		return false
 	}
 	ext := strings.ToLower(filepath.Ext(relPath))

@@ -1213,19 +1213,7 @@ func (s *Store) SearchSymbolBundlesPathScopedContext(ctx context.Context, query 
 }
 
 func symbolPathAllowed(filePath, repo string, paths []string) bool {
-	if len(paths) == 0 {
-		return true
-	}
-	rel := strings.ReplaceAll(filePath, "\\", "/")
-	if repo != "" {
-		rel = strings.TrimPrefix(rel, repo+"/")
-	}
-	for _, path := range paths {
-		if rel == path || strings.HasPrefix(rel, path+"/") {
-			return true
-		}
-	}
-	return false
+	return len(paths) == 0 || graph.RepoRelativePathUnder(filePath, repo, paths)
 }
 
 func symbolPathPredicate(paths []string) (string, []any) {

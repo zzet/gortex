@@ -1445,16 +1445,30 @@ func (c *ContractAnalysisCoordinator) supersededLocked(a *contractActor, want co
 	return false
 }
 
+// answerCurrentKeyLocked credits a successful result to a newer request
+// for the same inputs. The caller releases the unused source after unlocking.
+func (c *ContractAnalysisCoordinator) answerCurrentKeyLocked(a *contractActor, want contractActorWant) (uint64, *ContractCaptureSource) {
+	if a.want.seq > want.seq && a.want.key == want.key {
+		source := a.want.source
+		a.want.source = nil
+		return a.want.seq, source
+	}
+	return want.seq, nil
+}
+
 // endNoop resolves an actor whose wanted inputs were published already.
 func (c *ContractAnalysisCoordinator) endNoop(a *contractActor, want contractActorWant) {
 	c.mu.Lock()
+	answered, dropped := c.answerCurrentKeyLocked(a, want)
+	defer dropped.Release()
 	defer c.mu.Unlock()
 	if a.running.seq == want.seq {
 		a.running.contractActorKeySeq = contractActorKeySeq{}
 		a.running.cancel = nil
 	}
-	a.lastPublished = contractActorKeySeq{want.key, want.seq}
-	a.resolveLocked(want.seq, ContractActorNoop)
+	want.seq = answered
+	a.lastPublished = contractActorKeySeq{want.key, answered}
+	a.resolveLocked(answered, ContractActorNoop)
 	if c.supersededLocked(a, want) {
 		return
 	}
@@ -1755,7 +1769,9 @@ func (c *ContractAnalysisCoordinator) runActor(a *contractActor, want contractAc
 			return err
 		}
 		c.mu.Lock()
-		newer := a.want.seq > want.seq
+		// A newer request at the job's own key wants exactly this job's
+		// output; only a different wanted key supersedes it.
+		moved := a.want.seq > want.seq && a.want.key != want.key
 		changed := false
 		for _, repo := range a.repos {
 			changed = changed || c.acceptedEpoch[repo] != checkedAccepted[repo]
@@ -1768,7 +1784,7 @@ func (c *ContractAnalysisCoordinator) runActor(a *contractActor, want contractAc
 			}
 		}
 		c.mu.Unlock()
-		if newer {
+		if moved {
 			return errContractJobKeyMoved
 		}
 		// A cheap relevant-repo notification triggers one full input fence.
@@ -1944,7 +1960,6 @@ func (c *ContractAnalysisCoordinator) endJob(a *contractActor, want contractActo
 	var owned *ContractPublishedCohort
 	if outcome == viewmetrics.ContractJobPublished && len(publication) > 0 && contractPublishedCohortComplete(publication[0]) {
 		owned = cloneContractPublishedCohort(publication[0])
-		owned.Seq = want.seq
 	}
 	if owned != nil && c.options.Store != nil {
 		// Persist the cohort so a restarted daemon can serve it without this
@@ -1966,6 +1981,8 @@ func (c *ContractAnalysisCoordinator) endJob(a *contractActor, want contractActo
 		// write gate, so a publish never waits on edits for discovery metadata.
 		c.options.Store.QueueContractPublishedCohort(cohort)
 	}
+	var dropped *ContractCaptureSource
+	defer func() { dropped.Release() }()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	a.running = struct {
@@ -1980,12 +1997,20 @@ func (c *ContractAnalysisCoordinator) endJob(a *contractActor, want contractActo
 		}
 	}
 	now := c.now()
-	rerun := a.want.seq > want.seq
+	// A newer request at the job's own key asked for exactly the inputs this
+	// job answered, so the job's publication (or its finding that every target
+	// was already attached) answers that request too: it is recorded at the
+	// newer seq, and the actor does not run the same key again.
+	answered := want.seq
+	if outcome == "" || outcome == viewmetrics.ContractJobPublished {
+		answered, dropped = c.answerCurrentKeyLocked(a, want)
+	}
+	rerun := a.want.seq > answered
 	switch outcome {
 	case "":
 		// Every target was attached when the job looked: no job ran.
-		a.lastPublished = contractActorKeySeq{want.key, want.seq}
-		a.resolveLocked(want.seq, ContractActorNoop)
+		a.lastPublished = contractActorKeySeq{want.key, answered}
+		a.resolveLocked(answered, ContractActorNoop)
 		c.setStateLocked(a, contractActorIdle)
 	case viewmetrics.ContractJobFillContinued:
 		a.fillNeedsCheckpoint = true
@@ -1996,9 +2021,10 @@ func (c *ContractAnalysisCoordinator) endJob(a *contractActor, want contractActo
 		a.fillNeedsCheckpoint = false
 		a.fillCheckpoint = ContractFillCheckpointNone
 		if owned != nil {
+			owned.Seq = answered
 			a.lastCohort = owned
 		}
-		a.lastPublished = contractActorKeySeq{want.key, want.seq}
+		a.lastPublished = contractActorKeySeq{want.key, answered}
 		a.failures, a.requeues, a.backoff, a.panicked, a.failedKey = 0, 0, 0, false, ""
 		a.stalled.cycles, a.stalled.reason = 0, ""
 		c.setStateLocked(a, contractActorIdle)

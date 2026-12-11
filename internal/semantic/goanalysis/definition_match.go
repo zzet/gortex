@@ -27,6 +27,10 @@ const (
 	goDefinitionType
 	goDefinitionInterface
 	goDefinitionGenericParam
+	// goDefinitionUnmapped marks a function literal's parameter, named
+	// result or local. The extractor gives a literal's bindings no node, so
+	// they map to nothing.
+	goDefinitionUnmapped
 )
 
 // goDefinitionContext records syntax facts that go/types.Object does not
@@ -152,10 +156,21 @@ func markGoLocalDefinitions(body *ast.BlockStmt, owner string, contexts map[*ast
 			// A closure has its own parameters/results and lexical body. Its
 			// graph owner is line-based rather than a source identifier, so do
 			// not borrow the outer callable identity for owner matching.
-			markGoFieldListDefinitions(node.Type.TypeParams, goDefinitionGenericParam, "", contexts)
-			markGoFieldListDefinitions(node.Type.Params, goDefinitionParam, "", contexts)
-			markGoFieldListDefinitions(node.Type.Results, goDefinitionResult, "", contexts)
-			markGoLocalDefinitions(node.Body, "", contexts)
+			// A literal's parameters, named results and locals have no node.
+			// Matched as ordinary bindings with no owner, they would take
+			// the enclosing function's same-name node a line or two away, a
+			// different variable, so they stay unmapped.
+			literal := make(map[*ast.Ident]goDefinitionContext)
+			markGoFieldListDefinitions(node.Type.TypeParams, goDefinitionGenericParam, "", literal)
+			markGoFieldListDefinitions(node.Type.Params, goDefinitionUnmapped, "", literal)
+			markGoFieldListDefinitions(node.Type.Results, goDefinitionUnmapped, "", literal)
+			markGoLocalDefinitions(node.Body, "", literal)
+			for ident, context := range literal {
+				if context.role == goDefinitionLocal {
+					context.role = goDefinitionUnmapped
+				}
+				contexts[ident] = context
+			}
 			return false
 		case *ast.AssignStmt:
 			if node.Tok == token.DEFINE {
@@ -177,7 +192,9 @@ func markGoLocalDefinitions(body *ast.BlockStmt, owner string, contexts map[*ast
 			if decl, ok := node.Decl.(*ast.GenDecl); ok {
 				markGoGenDeclDefinitions(decl, false, owner, contexts)
 			}
-			return false
+			// Walk on: a function literal in `var g = func() {...}` is a
+			// literal like any other.
+			return true
 		}
 		return true
 	})
@@ -331,7 +348,10 @@ func goDefinitionKindRanks(obj types.Object, context goDefinitionContext) map[gr
 			ranks[graph.KindFunction] = 0
 		}
 	case *types.Const:
+		// A const in an iota block is a KindEnumMember node. It is
+		// compatible, but a plain constant node ranks first.
 		ranks[graph.KindConstant] = 0
+		ranks[graph.KindEnumMember] = 1
 	case *types.TypeName:
 		if context.role == goDefinitionGenericParam {
 			ranks[graph.KindGenericParam] = 0
@@ -355,16 +375,19 @@ func goDefinitionKindRanks(obj types.Object, context goDefinitionContext) map[gr
 		switch context.role {
 		case goDefinitionField:
 			ranks[graph.KindField] = 0
-		case goDefinitionParam:
+		case goDefinitionParam, goDefinitionReceiver, goDefinitionResult:
+			// A named receiver or result is a KindParam node of its
+			// function (Meta receiver=true or result=true), matched by owner
+			// like any parameter.
 			ranks[graph.KindParam] = 0
 		case goDefinitionLocal:
 			ranks[graph.KindLocal] = 0
 		case goDefinitionPackageVar:
 			ranks[graph.KindVariable] = 0
-		case goDefinitionReceiver, goDefinitionResult:
-			// Receivers and named results currently have no dedicated graph
-			// definition nodes. Mapping either to a nearby param/local would
-			// fabricate identity, so leave them unmapped.
+		case goDefinitionUnmapped:
+			// A function literal's bindings have no graph definition node.
+			// Mapping one to a nearby param/local would fabricate identity,
+			// so leave it unmapped.
 			return ranks
 		default:
 			switch {
@@ -397,7 +420,7 @@ func goDefinitionExpectedOwner(obj types.Object, context goDefinitionContext) st
 		}
 	case *types.Var:
 		switch context.role {
-		case goDefinitionField, goDefinitionParam, goDefinitionLocal:
+		case goDefinitionField, goDefinitionParam, goDefinitionReceiver, goDefinitionResult, goDefinitionLocal:
 			return context.owner
 		}
 	case *types.TypeName:

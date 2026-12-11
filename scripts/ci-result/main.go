@@ -33,6 +33,11 @@ func checkCIResult(needs map[string]ciNeed, event string) error {
 	if event != "pull_request" && macOS != "true" {
 		return fmt.Errorf("macOS test partitions must run for %s", event)
 	}
+	// Nightly and manual runs are the deep tier: the work a plain push leaves
+	// out runs only there, so a plan that is not deep must not pass for them.
+	if (event == "schedule" || event == "workflow_dispatch") && (mode != "full" || outputs["deep"] != "true") {
+		return fmt.Errorf("the deep tier must run for %s", event)
+	}
 	if hasTests == "false" && (mode != "affected" || outputs["empty_ok"] != "true") {
 		return fmt.Errorf("empty test selection was not explicitly validated")
 	}

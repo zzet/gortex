@@ -35,6 +35,69 @@ const defaultStreamingChunkSize = 5000
 // staging thousands of fixture files.
 var mtimeStreamPersistEvery = 500
 
+// shadowSkipCause names why a full pass did not take the in-memory shadow,
+// for the route-decision log lines. Each value is one gate.
+type shadowSkipCause string
+
+const (
+	shadowSkipNone              shadowSkipCause = "none"
+	shadowSkipNoBulkLoader      shadowSkipCause = "no_bulk_loader"
+	shadowSkipNotFirstIndex     shadowSkipCause = "not_first_index"
+	shadowSkipOverFileCount     shadowSkipCause = "over_file_count"
+	shadowSkipOverByteBudget    shadowSkipCause = "over_byte_budget"
+	shadowSkipDerivedGeneration shadowSkipCause = "derived_generation_unfiltered"
+	shadowSkipSlotWaitExpired   shadowSkipCause = "shadow_slot_wait_expired"
+	shadowSkipBudgetRefused     shadowSkipCause = "shadow_budget_refused"
+)
+
+// shadowGates is what each local shadow gate saw for one full pass. The
+// eligibility decision and the skip cause both read it, so the two cannot
+// disagree.
+type shadowGates struct {
+	bulkLoader        bool
+	firstIndex        bool
+	belowFileCount    bool
+	belowByteBudget   bool
+	derivedGeneration bool
+	passCorpusFilter  bool
+}
+
+// localRefusal is the first gate that refuses, in the order IndexCtx states
+// them, or shadowSkipNone when the pass may queue for a shadow slot. A derived
+// generation is refused only without a pass-corpus filter (see IndexCtx).
+func (g shadowGates) localRefusal() shadowSkipCause {
+	switch {
+	case !g.bulkLoader:
+		return shadowSkipNoBulkLoader
+	case !g.firstIndex:
+		return shadowSkipNotFirstIndex
+	case !g.belowFileCount:
+		return shadowSkipOverFileCount
+	case !g.belowByteBudget:
+		return shadowSkipOverByteBudget
+	case g.derivedGeneration && !g.passCorpusFilter:
+		return shadowSkipDerivedGeneration
+	}
+	return shadowSkipNone
+}
+
+func (g shadowGates) locallyEligible() bool { return g.localRefusal() == shadowSkipNone }
+
+// skipCause is why the pass ran without the shadow, given whether it got a
+// slot and whether a bounded wait for one expired; shadowSkipNone when taken.
+func (g shadowGates) skipCause(taken, slotWaitExpired bool) shadowSkipCause {
+	if cause := g.localRefusal(); cause != shadowSkipNone {
+		return cause
+	}
+	switch {
+	case taken:
+		return shadowSkipNone
+	case slotWaitExpired:
+		return shadowSkipSlotWaitExpired
+	}
+	return shadowSkipBudgetRefused
+}
+
 // shadowMaxFileCount returns the active file-count ceiling for the
 // IndexCtx in-memory shadow swap. GORTEX_SHADOW_MAX_FILES overrides
 // the default; setting it to 0 disables the shadow entirely (always

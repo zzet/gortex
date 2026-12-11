@@ -223,6 +223,11 @@ type deferredPassAttempt struct {
 type Indexer struct {
 	pendingColdManifests *coldManifestCensus
 	deferredAttempt      *deferredPassAttempt
+	// structuralReplace marks a file re-index between its restub and its
+	// re-add, repositoryReindex a whole-repository rebuild
+	// (structural_replace_gate.go).
+	structuralReplace structuralReplaceGate
+	repositoryReindex repositoryReindexGate
 
 	graph graph.Store
 	// primaryWatcherWriteIntent is captured from the original durable store at
@@ -615,6 +620,12 @@ type Indexer struct {
 	// FinishTailResult.
 	deferredApplyGate <-chan struct{}
 
+	// enrichFence lets a repository teardown withdraw this indexer's deferred
+	// semantic enrichment, which runs outside the repository lane. See
+	// withdrawDeferredEnrichment.
+	enrichFenceMu sync.Mutex
+	enrichFence   *semantic.ApplyFence
+
 	// deferredEnrichFiles holds a deduplicated, repo-scoped Go frontier for
 	// one deferred batch. Providers receive the whole set at once, so multiple
 	// edits become one compiler load rather than N loads or a ./... fallback.
@@ -686,6 +697,10 @@ type Indexer struct {
 	// delta forces its change set: the delta restates their prior rows
 	// (graph.DeltaWriter.RestateBelowRows), as the primary path keeps them.
 	inertReparsed map[string]struct{}
+	// stdlibStubs holds the stdlib stubs an incremental mutation's evicted
+	// files referenced, until its resolution has run and the ones left
+	// unreferenced are retired (stdlib_stub_retire.go).
+	stdlibStubs stdlibStubCandidates
 	// versionRaceTearsBuild is set by the per-file delta of a sample-pinned
 	// working-tree build: a file saved after its read is newer than the
 	// build's sample, which the prepublish fence can never confirm, so the
@@ -1448,8 +1463,22 @@ func (idx *Indexer) runDeferredGoMod() {
 // repo-scoped binding strings; tstypes is stateless; and providers serialize
 // graph mutations on the backend resolve mutex.
 func (idx *Indexer) runDeferredEnrich() {
+	_ = idx.runDeferredEnrichErr(context.Background(), false)
+}
+
+// runDeferredEnrichErr is runDeferredEnrich reporting whether the required
+// pass failed or stopped partial. Such a pass leaves its pending marker set for
+// a later retry, and the error lets the daemon warmup say it did not complete
+// instead of reporting enrichment done. Skipped (unchanged) repos return nil.
+//
+// startup selects the daemon-startup form of a file-frontier pass: a provider
+// that can prepare its compiled exports does so first, under its own deadline,
+// so a cold build cache does not use up the binding pass's semantic timeout.
+// ctx bounds that startup pass (the daemon cancels it on shutdown); a
+// cancelled pass fails and keeps its pending marker like any other failure.
+func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err error) {
 	if idx.semanticMgr == nil || !idx.semanticMgr.Enabled() || !idx.semanticMgr.HasProviders() {
-		return
+		return nil
 	}
 	// Gate the pass to repos that actually changed. The daemon warmup collects
 	// every indexer and enriches them all, but an unchanged repo's persisted
@@ -1462,11 +1491,41 @@ func (idx *Indexer) runDeferredEnrich() {
 			idx.logger.Info("deferred enrichment skipped",
 				zap.String("repo", idx.repoPrefix),
 				zap.String("reason", "unchanged"))
-			return
+			return nil
 		}
 		idx.logger.Info("deferred enrichment forced despite no pending changes",
 			zap.String("repo", idx.repoPrefix))
 	}
+	// The pass runs outside the repository lane, so a teardown withdraws it
+	// through this fence instead of waiting for it: compute stops at its next
+	// cancellation check and every later write, including the bookkeeping
+	// below, is refused. A withdrawn repository has nothing left to report.
+	// A superseded fence is one whose teardown did not commit, seen by an
+	// indexer a re-index replaced: the repository is still tracked, so the
+	// skipped pass is an error and its pending marker stays set.
+	fence := idx.deferredEnrichFence()
+	if fence.Withdrawn() {
+		if fence.Superseded() {
+			return fmt.Errorf("%s: deferred enrichment: %w", idx.repoPrefix, semantic.ErrApplyWithdrawn)
+		}
+		idx.logger.Info("deferred enrichment skipped",
+			zap.String("repo", idx.repoPrefix),
+			zap.String("reason", "repository withdrawn"))
+		return nil
+	}
+	defer func() {
+		// Only a teardown that still holds the fence removes the repository.
+		// One whose purge did not commit superseded it with a fresh fence: the
+		// repository is still tracked and this pass did not finish, so its
+		// error stands and its pending marker stays set. The mark is on the
+		// fence, so it also reaches a pass of an indexer a re-index replaced.
+		if err != nil && fence.Withdrawn() && !fence.Superseded() {
+			idx.logger.Info("deferred enrichment withdrawn",
+				zap.String("repo", idx.repoPrefix), zap.Error(err))
+			err = nil
+		}
+	}()
+	enrichCtx := fence.Context()
 	pendingFiles, fullScope, pendingGeneration := idx.deferredEnrichScope()
 	if forced {
 		pendingFiles = nil
@@ -1491,18 +1550,41 @@ func (idx *Indexer) runDeferredEnrich() {
 			languages = append(languages, language)
 		}
 		sort.Strings(languages)
+		// The startup form runs under both bounds: the fence's context, whose
+		// value admits the pass's writes and whose withdrawal stops it, and
+		// the caller's, which the daemon cancels on shutdown.
+		startupCtx := enrichCtx
+		if startup && ctx != nil {
+			var cancel context.CancelFunc
+			startupCtx, cancel = context.WithCancel(enrichCtx)
+			defer cancel()
+			stop := context.AfterFunc(ctx, cancel)
+			defer stop()
+			// AfterFunc on a context that is already done runs cancel in a
+			// new goroutine, so the pass could start before it lands.
+			if ctx.Err() != nil {
+				cancel()
+			}
+		}
 		for _, language := range languages {
 			files := byLanguage[language]
-			result, err := idx.semanticMgr.EnrichFiles(
-				idx.graph, idx.repoPrefix, idx.rootPath, language, files,
-			)
+			var result *semantic.EnrichResult
+			var err error
+			if startup {
+				result, err = idx.semanticMgr.EnrichStartupFilesContext(startupCtx,
+					idx.graph, idx.repoPrefix, idx.rootPath, language, files)
+			} else {
+				result, err = idx.semanticMgr.EnrichFilesWithin(
+					enrichCtx, idx.graph, idx.repoPrefix, idx.rootPath, language, files,
+				)
+			}
 			if err != nil {
 				idx.logger.Warn("file-scoped deferred semantic enrichment failed",
 					zap.String("repo", idx.repoPrefix),
 					zap.String("language", language),
 					zap.Int("files", len(files)),
 					zap.Error(err))
-				return
+				return fmt.Errorf("%s: %s enrichment of %d files: %w", idx.repoPrefix, language, len(files), err)
 			}
 			if result != nil {
 				idx.logger.Info("semantic enrichment result",
@@ -1515,23 +1597,25 @@ func (idx *Indexer) runDeferredEnrich() {
 					zap.Float64("coverage", result.CoveragePercent),
 				)
 				if result.Partial {
-					return
+					return fmt.Errorf("%s: %s enrichment of %d files stopped partial", idx.repoPrefix, language, len(files))
 				}
 			}
 		}
 		// A file frontier proves only that the affected language/file batches
 		// were refreshed. It must never publish the whole-repository completion
 		// marker: files and packages outside this exact frontier did not run.
-		if idx.clearPendingEnrich(pendingGeneration) {
-			// The whole dispatched frontier is discharged, not just the paths a
-			// provider claimed: a file whose language no provider covers still
-			// had its deferred pass run, and leaving it marked would re-arm it
-			// on every restart forever. A newer generation (the watcher queued
-			// work mid-pass) keeps its own markers — clearPendingEnrich already
-			// declined, so this does not run.
-			idx.dischargePendingEnrichFrontier(pendingFiles)
-		}
-		return
+		semantic.AdmitApply(enrichCtx, func() {
+			if idx.clearPendingEnrich(pendingGeneration) {
+				// The whole dispatched frontier is discharged, not just the paths a
+				// provider claimed: a file whose language no provider covers still
+				// had its deferred pass run, and leaving it marked would re-arm it
+				// on every restart forever. A newer generation (the watcher queued
+				// work mid-pass) keeps its own markers — clearPendingEnrich already
+				// declined, so this does not run.
+				idx.dischargePendingEnrichFrontier(pendingFiles)
+			}
+		})
+		return nil
 	}
 	// A re-parse this run evicted the persisted hover edges of the re-parsed
 	// files, so force the pass past the completion-marker gate — an unchanged
@@ -1565,11 +1649,12 @@ func (idx *Indexer) runDeferredEnrich() {
 		},
 		MinLanguageNodes: semantic.EnrichmentAdmissionFloor(),
 		ApplyGate:        idx.deferredApplyGate,
+		Context:          enrichCtx,
 	}
 	results, partialRepos, err := idx.semanticMgr.EnrichAll(idx.graph, roots, opts)
 	if err != nil {
 		idx.logger.Warn("semantic enrichment failed", zap.Error(err))
-		return
+		return fmt.Errorf("%s: enrichment: %w", idx.repoPrefix, err)
 	}
 	for _, r := range results {
 		idx.logger.Info("semantic enrichment result",
@@ -1586,20 +1671,29 @@ func (idx *Indexer) runDeferredEnrich() {
 	// finished non-partial. A partial / abandoned / failed pass leaves it set
 	// so a later deferred pass (or the next restart, once the repo changes
 	// again) retries the enrichment rather than trusting an incomplete graph.
-	if !partialRepos[idx.repoPrefix] && idx.clearPendingEnrich(pendingGeneration) {
-		// A whole-repo pass covers every file, so it discharges the durable
-		// per-file ledger outright. This is the only place a non-git or dirty
-		// repo can ever retire those markers — RecordRepoEnrichmentComplete
-		// below no-ops for it — and it is what keeps find_usages from riding a
-		// re-verification-pending flag on files whose enrichment did complete.
-		idx.dischargePendingEnrichFrontier(idx.pendingEnrichFrontier())
-		// Persist a whole-repo completion marker at this HEAD so the next warm
-		// restart can tell, with one lookup, that this repo's enrichment finished
-		// and MaybeSeedPendingEnrich need not resume it. A partial / abandoned
-		// pass takes the other branch and writes no marker, so the absent marker
-		// re-arms the pass on the next start. No-op on a dirty tree / empty sha.
-		idx.semanticMgr.RecordRepoEnrichmentComplete(idx.graph, idx.repoPrefix, sha, dirty)
+	if !partialRepos[idx.repoPrefix] {
+		semantic.AdmitApply(enrichCtx, func() {
+			if !idx.clearPendingEnrich(pendingGeneration) {
+				return
+			}
+			// A whole-repo pass covers every file, so it discharges the durable
+			// per-file ledger outright. This is the only place a non-git or dirty
+			// repo can ever retire those markers — RecordRepoEnrichmentComplete
+			// below no-ops for it — and it is what keeps find_usages from riding a
+			// re-verification-pending flag on files whose enrichment did complete.
+			idx.dischargePendingEnrichFrontier(idx.pendingEnrichFrontier())
+			// Persist a whole-repo completion marker at this HEAD so the next warm
+			// restart can tell, with one lookup, that this repo's enrichment finished
+			// and MaybeSeedPendingEnrich need not resume it. A partial / abandoned
+			// pass takes the other branch and writes no marker, so the absent marker
+			// re-arms the pass on the next start. No-op on a dirty tree / empty sha.
+			idx.semanticMgr.RecordRepoEnrichmentComplete(idx.graph, idx.repoPrefix, sha, dirty)
+		})
 	}
+	if partialRepos[idx.repoPrefix] {
+		return fmt.Errorf("%s: enrichment stopped partial", idx.repoPrefix)
+	}
+	return nil
 }
 
 // MaybeSeedPendingEnrich re-arms the deferred-enrichment gate for a repo whose
@@ -3385,8 +3479,15 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	// (beginBulkLoadLocked / coldGraphStoreEmpty), so a derived generation
 	// over a populated base corpus leaves it a no-op and every row still
 	// lands through the ordinary generation-scoped writer.
-	shadowLocallyEligible := blOK && firstIndex && belowShadowMax && belowShadowBytes &&
-		(!derivedGenerationTarget(idx.graph) || idx.passCorpusFilter != nil)
+	shadowGateState := shadowGates{
+		bulkLoader:        blOK,
+		firstIndex:        firstIndex,
+		belowFileCount:    belowShadowMax,
+		belowByteBudget:   belowShadowBytes,
+		derivedGeneration: derivedGenerationTarget(idx.graph),
+		passCorpusFilter:  idx.passCorpusFilter != nil,
+	}
+	shadowLocallyEligible := shadowGateState.locallyEligible()
 
 	// Acquire a queued shadow slot before the shared repository-memory envelope.
 	// Waiting candidates therefore hold no general memory reservation. Every
@@ -3399,6 +3500,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	admissionWait := shadowAdmissionWaitFor(ctx, idx.passCorpusFilter != nil)
 	shadowAdmissionStarted := time.Now()
 	var shadowLease *shadowAdmissionLease
+	shadowSlotWaitExpired := false
 	if shadowLocallyEligible {
 		// For an ordinary cold index the in-memory route is the only
 		// affordable one, so queueing for a slot is right: the alternative is
@@ -3429,9 +3531,11 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				zap.String("repo", idx.RepoPrefix()),
 				zap.Duration("wait_budget", admissionWait), zap.Error(err))
 			shadowLease = nil
+			shadowSlotWaitExpired = true
 		}
 	}
 	shadowTaken := shadowLease != nil
+	shadowSkip := shadowGateState.skipCause(shadowTaken, shadowSlotWaitExpired)
 	if shadowLease != nil {
 		// Registered before both the memory lease and shadow-drain defer below.
 		// Reverse defer order retains the shadow slot through all parsing, durable
@@ -3463,6 +3567,8 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		zap.Duration("shadow_wait_budget", admissionWait),
 		zap.Bool("shadow_budget_granted", shadowTaken),
 		zap.Bool("shadow_taken", shadowTaken),
+		zap.String("skip_cause", string(shadowSkip)),
+		zap.Bool("derived_generation", shadowGateState.derivedGeneration),
 	)
 
 	// Reserve one process-wide, repository-scale working-set envelope after the
@@ -3672,6 +3778,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// this handle's generation after the replacement parse succeeds and
 			// before its first disk write. Immutable payload generations sharing
 			// the prefix remain queryable through their catalog pointers.
+			// From here until the drain returns the repository's rows are
+			// evicted or partly re-added (structural_replace_gate.go).
+			endReplace := idx.repositoryReindex.begin(idx.RepoPrefix())
+			defer endReplace()
 			if idx.repositoryMutationOwner != nil {
 				restubGoModuleRepoIncoming(diskTarget, idx.RepoPrefix())
 			}
@@ -4006,7 +4116,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				zap.Int64("shadow_weight_bytes", shadowWeight),
 				zap.Int64("shadow_process_budget_bytes", shadowStats.capacity),
 				zap.Int64("shadow_process_used_bytes", shadowStats.used),
-				zap.Bool("shadow_disabled_or_oversized", shadowLocallyEligible && !shadowTaken))
+				zap.Bool("shadow_disabled_or_oversized", shadowLocallyEligible && !shadowTaken),
+				zap.String("skip_cause", string(shadowSkip)),
+				zap.Bool("derived_generation", shadowGateState.derivedGeneration))
 		}
 	}
 
@@ -4759,6 +4871,15 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				idx.graph = streamingDisk
 				return nil, err
 			}
+			// A full streaming index replaces the repository's clone corpus:
+			// clear rows left by a prior index before the first chunk's node
+			// drain writes its pending rows.
+			if chunkStart == 0 {
+				if err := resetShadowCloneCorpus(streamingDisk, idx.RepoPrefix()); err != nil {
+					idx.graph = streamingDisk
+					return nil, fmt.Errorf("indexer: reset streaming clone corpus: %w", err)
+				}
+			}
 			// Flush the chunk to disk through the same explicit caps as the
 			// admitted whole-repository shadow. Node and edge buffers never
 			// overlap, and compact sidecars drain independently afterwards.
@@ -4807,6 +4928,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		// After all chunks, idx.graph points at the disk store so
 		// the resolver and subpasses read/mutate the merged state.
 		idx.graph = streamingDisk
+		if err := markShadowCloneCorpus(streamingDisk, idx.RepoPrefix()); err != nil {
+			return nil, fmt.Errorf("indexer: streaming-flush: %w", err)
+		}
 	} else {
 		if err := parseChunk(files); err != nil {
 			flushStreamedMtimes()
@@ -5531,7 +5655,16 @@ func (idx *Indexer) indexFile(
 	var renamedRequireCallers []string
 	deferredResolverCatchup := markerBatch != nil && markerBatch.deferResolverCatchup
 	var oldFTSNodeIDs []string
+	// From the restub in prepareEviction, through the eviction, to the
+	// AddBatch that re-adds the file, a reader can see it half replaced: its
+	// incoming references parked and then its own rows gone. The gate marks
+	// that window for readers that must not act on it
+	// (structural_replace_gate.go); every exit ends it.
+	endReplace := func() {}
+	defer func() { endReplace() }()
 	prepareEviction := func(result *parser.ExtractionResult) error {
+		endReplace()
+		endReplace = idx.structuralReplace.begin()
 		idx.invalidateGoModuleSourceStamp(relPath)
 		var npmConsumers, batchRenamed []string
 		var err error
@@ -5585,11 +5718,13 @@ func (idx *Indexer) indexFile(
 		// The native symbol backend's Remove is a no-op. Explicitly delete
 		// stale ordinary documents; contract lifetime follows its owners.
 		idx.deleteStaleSymbolFTS(oldFTSNodeIDs, freshNodes)
+		idx.noteStdlibStubCandidates(nil, graphPath, legacyPath)
 		if len(legacyIDs) == 0 {
 			idx.graph.EvictFile(graphPath)
 		} else {
 			idx.evictFileIdentities([]string{graphPath}, legacyIDs, []string{legacyPath})
 		}
+		inStructuralReplaceWindow("indexFile", []string{graphPath})
 	}
 	flushRenamedRequireCallers := func() {
 		if !resolve || deferredResolverCatchup || idx.resolver == nil || len(renamedRequireCallers) == 0 {
@@ -5679,6 +5814,7 @@ func (idx *Indexer) indexFile(
 			}
 			evictExisting(nil)
 			idx.graph.AddBatch([]*graph.Node{n}, nil)
+			endReplace()
 			flushRenamedRequireCallers()
 			if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 				return idx.fileIndexFailureError(absPath)
@@ -5711,6 +5847,7 @@ func (idx *Indexer) indexFile(
 			}
 			evictExisting(nil)
 			idx.graph.AddBatch([]*graph.Node{n}, nil)
+			endReplace()
 			flushRenamedRequireCallers()
 			if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 				return idx.fileIndexFailureError(absPath)
@@ -5907,6 +6044,7 @@ func (idx *Indexer) indexFile(
 		stampReparseLedger(result.Nodes)
 	}
 	idx.graph.AddBatch(result.Nodes, append(result.Edges, legacyCarried...))
+	endReplace()
 	idx.persistFileMeta(relPath, src, result)
 	idx.persistConstValues(result)
 	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges); !delta.empty() {
@@ -6600,7 +6738,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 			batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 		}
 	}
-	markerBatch.recordDropped(graph.ApplyEdgeReindexes(idx.graph, batch))
+	markerBatch.recordDropped(idx.applyParkingReindexes(batch))
 	var renamedCallers []string
 	if len(renamedCallerSet) > 0 {
 		renamedCallers = sortedStringKeys(renamedCallerSet)
@@ -7841,9 +7979,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	// The mtime path uses this set to restage files, while Merkle detects
 	// upgrades through leaf salts. Both modes must stamp the policy after
 	// a successful whole-repository pass for per-file freshness reporting.
-	var extractorStaleLangs map[string]struct{}
+	var extractorStaleLangs, extractorRestateLangs map[string]struct{}
 	if fullRoot {
-		extractorStaleLangs = idx.extractorVersionStaleLangSet()
+		extractorStaleLangs, extractorRestateLangs = idx.extractorVersionStaleLangSets()
 	}
 
 	// Added discovery roots find implementations without acquiring deletion
@@ -8150,6 +8288,24 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		}
 		markerBatch.resolutionFenced = inputs != nil && (bindingWrites || idx.resolutionInputsChanged)
 	}
+	// A bump recorded in extractorRestateVersions re-derives every file of
+	// its language from source, prior resolutions dropped, as the importers
+	// of a deleted file are: an unchanged extraction would otherwise keep the
+	// stored rows, and with them the old semantic output the bump retires.
+	if len(extractorRestateLangs) > 0 {
+		prior := idx.forcedReparse
+		forced := make(map[string]struct{}, len(prior)+len(sourceStaleFiles))
+		for path := range prior {
+			forced[path] = struct{}{}
+		}
+		for _, path := range sourceStaleFiles {
+			if extractorLangStale(extractorRestateLangs, path) {
+				forced[filepath.Clean(path)] = struct{}{}
+			}
+		}
+		idx.forcedReparse = forced
+		defer func() { idx.forcedReparse = prior }()
+	}
 	invalidation, reparsedFiles, failedFiles, versionChangedFiles := idx.reindexIncrementalFilesBatched(
 		sourceStaleFiles, deletedFiles, markerBatch, mode.surfaceFirstVersionChange,
 	)
@@ -8274,6 +8430,19 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	if len(extractorStaleLangs) > 0 && result.mutationErr == nil && result.failuresRetryable {
 		idx.reconcileRepoIndexState(context.Background(), absRoot)
 	}
+	// A restated language re-derives every stale file it holds, so its stamp
+	// must not wait on the repository-wide one above: a discovery failure
+	// keeps that unstamped, and the next full reconcile would restate the
+	// language again, re-queueing every file for enrichment each time. Stamp
+	// it alone once none of its files failed.
+	if len(extractorRestateLangs) > 0 && result.mutationErr == nil && len(versionChangedFiles) == 0 {
+		for lang := range extractorRestateLangs {
+			only := map[string]struct{}{lang: {}}
+			if !slices.ContainsFunc(failedFiles, func(path string) bool { return extractorLangStale(only, path) }) {
+				idx.persistExtractorVersion(lang)
+			}
+		}
+	}
 	idx.warnIfEdgeSanityViolated(result)
 	// Partial work always queues the exact changed/deleted/dependent graph-file
 	// frontier. runDeferredEnrich partitions surviving files by language in one
@@ -8339,6 +8508,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			if len(completion.dropped) == 0 {
 				completion.retryScoped = true
 			}
+		} else {
+			// Resolution ran inline above; the edit's references are final.
+			idx.retireUnreferencedStdlibStubs()
 		}
 	}
 	if idx.deferResolve.Load() {
@@ -10698,6 +10870,13 @@ func (idx *Indexer) extractOneModuleManifestSource(
 	if filepath.Base(relPath) == "composer.json" {
 		if roots := modules.ComposerAutoloadRoots(src); len(roots) > 0 {
 			manifestNode.Meta = map[string]any{"php_autoload_roots": encodeComposerAutoloadRoots(roots)}
+		}
+	}
+	// The TOML extractor stamps the same name on its own node for this file.
+	// This node replaces it, so carry the name the Rust resolver reads.
+	if filepath.Base(relPath) == "Cargo.toml" {
+		if name := modules.CargoLibraryName(src); name != "" {
+			manifestNode.Meta = map[string]any{"cargo_library_name": name}
 		}
 	}
 	allNodes := append([]*graph.Node{manifestNode}, nodes...)

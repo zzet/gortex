@@ -1211,7 +1211,10 @@ func attachMutationCommit(resp map[string]any, record *mutationCommitRecord) {
 // against another fingerprint stored under the same caller-chosen mutation_id,
 // so it does not need to be globally unique — it needs to catch a key reused
 // for a different edit.
-func mutationFingerprint(tool string, parts ...string) string {
+func mutationFingerprint(mutationID, tool string, parts ...string) string {
+	if mutationID == "" {
+		return ""
+	}
 	sum := sha256.Sum256([]byte(tool + "\x00" + strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:16])
 }

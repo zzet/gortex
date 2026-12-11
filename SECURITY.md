@@ -146,7 +146,8 @@ choices, and the risk is yours once made.
 | `gortex track <path>` | Every agent session on the machine can read **and write** that tree by absolute path, in any workspace | Persisted to your global config. Tracking is the act that grants file access — treat it as such |
 | Use the CLI / control channel | Unconfined file writes (`gortex export --out <anywhere>`) and indexing of a root the safety check refuses (`gortex init --force`) | Intentional. The equivalent operations are refused on the agent channel |
 | Give several repos the same `workspace:` slug | A session opened *above* your repos binds to the whole slug — including repos that share it from **elsewhere on disk**, outside the directory you opened | A slug is an explicit grouping you declared, so it is honoured over the narrower "what this folder contains" inference |
-| Set `mcp.allow_embedded: true` | Each MCP client may create a private one-shot server and index a tree when the shared daemon is unavailable | Off by default to avoid duplicate processes and indexes. An explicit `gortex mcp --index <path>` may also create the repo-local notebook there; an inferred root never does |
+| Approve an MCP server entry in a project's MCP host config | That entry runs with whatever command, arguments and environment it specifies | Gortex cannot constrain a process the host launches on the config's say; review such entries as you would a script in the repository |
+| Set `mcp.allow_embedded: true` | Each MCP client may create a private one-shot server and index a tree when the shared daemon is unavailable | Off by default to avoid duplicate processes and indexes. Read only from a user config outside every repository. An explicit `gortex mcp --index <path>` may also create the repo-local notebook there; an inferred root never does |
 | `--http-addr` (even `127.0.0.1`) | **Every local process, and any page your browser loads**, can reach the MCP surface | The unix socket's permissions do not cover a TCP port. Prefer the socket |
 | Omit `--http-auth-token` on a loopback bind | Unauthenticated access to that port | Permitted by design; a non-loopback bind refuses to start without a token. Without a token the listener answers only to local `Host` names (`localhost`, `127.0.0.1`, `[::1]`, `host.docker.internal`, `gateway.docker.internal`, or none), which refuses DNS-rebinding pages. Residual: where the Docker names are not pinned in the hosts file, an attacker controlling DNS on your network could rebind one of them; such a page reaches GET routes only (tool calls and POSTs stay refused). Set a token to close it |
 | `--http-allowed-host <name>` (daemon, `mcp --server`, `eval-server`; daemon alias `--conversation-host`) | A token-less listener also answers to that Host name, on every route | Empty by default |
@@ -365,10 +366,21 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
 
 ### Network access
 
-- **No telemetry.** Gortex sends no usage data, analytics, or crash reports, and
-  performs no update or "phone-home" checks. With no LLM provider, federation, or
-  forge tooling configured, Gortex makes **no outbound network requests.**
+- **Telemetry is opt-in.** Gortex's anonymous rollup and the optional ONNX
+  Runtime backend's usage telemetry are off by default. Gortex performs no update
+  checks. With none of the outbound features below enabled, Gortex makes
+  **no outbound network requests.**
 - Outbound network access happens only through these **opt-in** features:
+  - **Anonymous usage rollup**: requires consent and a configured
+    `GORTEX_TELEMETRY_ENDPOINT`; no endpoint is built in. See
+    [Telemetry & privacy](docs/telemetry.md).
+  - **ONNX Runtime telemetry** (`embeddings_onnx` backend only): requires
+    `GORTEX_ONNX_TELEMETRY=1` in the daemon's environment. An asserted
+    `DO_NOT_TRACK` still forces it off, and an inherited
+    `ORT_DISABLE_TELEMETRY=1` still wins. Runtime may send a hashed device ID,
+    process launch path, CPU/OS information, and model names to Microsoft.
+    `GORTEX_TELEMETRY=0` and `gortex telemetry off` do not control it; see
+    [ONNX Runtime telemetry](docs/telemetry.md#onnx-runtime-telemetry).
   - **LLM providers** (`llm.provider`): the `ask` agent and `search_symbols`
     assist modes can call an LLM. The default provider is `local` (in-process,
     no network). When configured for a hosted provider (Anthropic, OpenAI, Azure
@@ -532,22 +544,44 @@ The defaults keep that off:
   proc-macro expansion and check-on-save off; jdtls without Maven / Gradle
   import or autobuild; phpactor without including the project's Composer
   autoloader. Settings a server pulls back from Gortex later carry the same
-  values.
+  values. Note that even with build scripts and proc macros off,
+  `rust-analyzer` still runs `cargo metadata`, which can fetch git and registry
+  dependencies named in a `Cargo.toml` — network access from the daemon outside
+  an agent's sandbox (set `GORTEX_LSP_DISABLE=rust-analyzer` in the daemon's
+  environment to turn `rust-analyzer` off for every repository if that network
+  access is unwanted).
 - Servers that run no project code (gopls, clangd without `--query-driver`,
   pyright, tsgo, …) are unaffected. pyright runs a Python interpreter to read
   its search paths: the one on the daemon's `PATH`, not one a repository
   names.
 
 **Turning them on** is your decision and is read only from places an agent
-session cannot write: your user config (`~/.gortex/config.yaml`,
-`lsp.build_trust`, globally or for a list of project roots and servers) or the
-daemon's environment (`GORTEX_LSP_<SERVER>_TRUST_BUILD` per server, or
-`GORTEX_LSP_TRUST_BUILD` for all). `gortex init` asks when such a server is
-installed (`--lsp-build-trust off|project|global` without the wizard), and
-`gortex config lsp-build-trust` changes it later. A repository's own
-`.gortex.yaml` cannot turn them on, and agent sessions cannot write your
-Gortex config directory. The per-server files and variables are listed in
+session cannot write: your user config (`~/.gortex/config.yaml`, or
+`$XDG_CONFIG_HOME/gortex/config.yaml`, `lsp.build_trust`, globally or for a
+list of project roots and servers) or the daemon's environment
+(`GORTEX_LSP_<SERVER>_TRUST_BUILD` per server, or `GORTEX_LSP_TRUST_BUILD` for
+all). `gortex init` asks when such a server is installed (`--lsp-build-trust
+off|project|global` without the wizard), and `gortex config lsp-build-trust`
+changes it later (`status` prints the user config file it reads). Neither a
+repository's own `.gortex.yaml` nor a server config file passed via `--config`
+grants trust, and agent sessions cannot write your Gortex config directory.
+Deleting the user config resets build trust: a running daemon writes its
+tracked repositories back to it, but not `lsp.build_trust`. The
+per-server files and variables are listed in
 [docs/lsp.md](docs/lsp.md#servers-that-run-the-projects-build).
+
+The trust variables (`GORTEX_LSP_<SERVER>_TRUST_BUILD`,
+`GORTEX_LSP_TRUST_BUILD`, `GORTEX_ALLOW_LOCAL_BUILD_SERVERS`) are read from
+the environment of a daemon you start yourself (`gortex daemon start`, or the
+installed service). Variables set by an MCP client's configuration are not
+used by an embedded `gortex mcp`, which ignores them and logs one warning
+naming them, or by a daemon Gortex starts automatically, which is started
+without them. A Gortex config located inside a repository — a served or
+tracked repository, or the working directory, whether reached through
+`XDG_CONFIG_HOME`, `HOME` or a symbolic link — is not used for build trust or
+for `mcp.allow_embedded`, and `gortex config lsp-build-trust status` says it
+is not used. A working directory that is your home directory or one of its
+parents does not count as such a location.
 
 **Once on, a second check applies:** a server with build files is not started,
 and no file is opened in it, while one of those files in the opened file's
@@ -581,7 +615,8 @@ config (`buildServer.json`, or any file in `.bsp/`) names, so even when it is
 on Gortex does not start it beside such a config at a workspace root, and does
 not open a Swift file under a directory that has one, committed or not, unless
 `GORTEX_ALLOW_LOCAL_BUILD_SERVERS=1` is set in the daemon's environment
-(environment only; no config file can set it). See [docs/lsp.md](docs/lsp.md).
+(the daemon's environment only; no config file can set it, and an embedded
+`gortex mcp` ignores it). See [docs/lsp.md](docs/lsp.md).
 
 Agent sessions cannot write the files that choose what these servers run,
 whatever their contents and at any depth: build server configs,

@@ -147,7 +147,7 @@ Once installed, three things happen without you lifting a finger:
 - **PreToolUse on `Read` / `Grep` / `Glob`** — Gortex suggests the right graph tool instead and, for indexed source files, blocks whole-file reads.
 - **PreToolUse on `Task`** — spawned subagents get a task-scoped briefing with `smart_context` results + a tool-swap table, so they don't inherit the bad habit of reaching for `Read`.
 - **SessionStart** — at session start, and again right after Claude Code compacts the conversation (`source="compact"`), Gortex injects an orientation snapshot so the agent survives compaction without re-exploring. Claude Code discards PreCompact output, which is why the snapshot rides on SessionStart.
-- **Stop** — after the agent finishes a turn, Gortex runs `detect_changes` → `get_test_targets`, `check_guards`, `analyze dead_code`, `contracts check` and feeds the results back so the agent self-corrects before handoff. The diagnostics are scoped to the symbols *this session* edited: PreToolUse records each write target, and the Stop hook partitions the working-tree diff against that set, so a sibling session editing the same checkout does not turn up as your work. Files it cannot attribute are listed separately rather than dropped, and when the session cannot be identified at all the briefing reports the whole tree and labels itself as such.
+- **Stop** — after the agent finishes a turn, Gortex runs `detect_changes` → `get_test_targets`, `check_guards`, `analyze dead_code`, `contracts check` and feeds the results back as information, with no reply asked for. A session gets the report only when its edits or the findings changed since the last one, and repo-wide contract findings are shown once until they change; `GORTEX_HOOK_STOP_DIAGNOSTICS=off` turns the report off while the other hooks keep working. The diagnostics are scoped to the symbols *this session* edited: PreToolUse records each write target, and the Stop hook partitions the working-tree diff against that set, so a sibling session editing the same checkout does not turn up as your work. Files it cannot attribute are listed separately rather than dropped, and when the session cannot be identified at all the briefing reports the whole tree and labels itself as such.
 
 All four degrade silently when the bridge is unreachable — they never block your normal flow.
 
@@ -248,6 +248,13 @@ repo's own `.gortex.yaml`, so an edit to a repo's `exclude:`, `include:`,
 `guards:` or workspace slugs applies without restarting the daemon. The
 refreshed exclude list is pushed into each repo's live indexer, so the next
 walk — full or incremental — honours it.
+
+The CLI and the daemon can both write the global config. Each save takes a
+lock file next to it (`config.yaml.lock`) and merges in what another process
+wrote since this one read the file, so neither drops the other's settings. A
+running daemon picks up `lsp.build_trust` changes on its own; tracked repos and
+excludes apply on `reload`; daemon startup settings such as `daemon.http_addr`
+apply on restart.
 
 ### Auto-start at login (optional)
 

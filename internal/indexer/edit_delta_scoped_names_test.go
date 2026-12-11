@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -186,5 +187,88 @@ func TestEditDeltaScopedNameReadsAreKeptPerStack(t *testing.T) {
 	hits, misses2 := cache.StackNameStats()
 	if hits == 0 || misses2 != misses {
 		t.Fatalf("the second delta read the names again: %d hits, %d misses after %d", hits, misses2, misses)
+	}
+}
+
+// A scope that excludes kinds answers, through the stack and its per-stack
+// cache alike, the scope's full answer without those kinds, in the same
+// order; the cache keeps the two apart, so a full read after an excluding one
+// still has every kind.
+func TestEditDeltaScopedNameReadsExcludeKinds(t *testing.T) {
+	f := newCoordinatorFixtureWithTree(t, sharedRowsTree())
+	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	coordinatorReconcile(t, c)
+	if err := os.WriteFile(filepath.Join(f.worktree, "a", "added.go"), []byte("package a\n\nfunc Added(xs []int) int { return len(xs) }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out := coordinatorReconcile(t, c); !out.DirtyBuilt {
+		t.Fatal("the edit built nothing")
+	}
+	view := chainMaterialize(t, f)
+	defer view.Close()
+	exclude := []graph.NodeKind{graph.KindParam, graph.KindLocal, graph.KindField, graph.KindImport}
+	names := []string{"A", "Added", "B", "Size", "xs", "errors", "Missing"}
+	full := []graph.ResolverNameScope{
+		{RepoPrefix: builderRepoPrefix, Languages: []string{"go"}, Names: names},
+		{RepoPrefix: builderRepoPrefix, Names: names},
+		{AllRepos: true, Languages: []string{"go"}, Names: names},
+	}
+	cut := make([]graph.ResolverNameScope, len(full))
+	for i, scope := range full {
+		scope.ExcludeKinds = exclude
+		cut[i] = scope
+	}
+	render := func(results []map[string][]*graph.Node, drop bool) string {
+		var b strings.Builder
+		for i, hits := range results {
+			for _, name := range names {
+				for _, n := range hits[name] {
+					if drop && slices.Contains(exclude, n.Kind) {
+						continue
+					}
+					fmt.Fprintf(&b, "%d %s %s %s %d\n", i, name, n.ID, n.Kind, n.StartLine)
+				}
+			}
+		}
+		return b.String()
+	}
+	read := func(dw *graph.DeltaWriter, scopes []graph.ResolverNameScope) []map[string][]*graph.Node {
+		results, err := dw.FindNodesByResolverNameScopes(scopes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return results
+	}
+	edit := func(dw *graph.DeltaWriter) {
+		dw.AddBatch([]*graph.Node{
+			{ID: builderRepoPrefix + "/c/fresh.go::Fresh#param:Size", Kind: graph.KindParam, Name: "Size",
+				FilePath: builderRepoPrefix + "/c/fresh.go", Language: "go", RepoPrefix: builderRepoPrefix, StartLine: 3},
+			{ID: builderRepoPrefix + "/c/fresh.go::Fresh#local:A", Kind: graph.KindLocal, Name: "A",
+				FilePath: builderRepoPrefix + "/c/fresh.go", Language: "go", RepoPrefix: builderRepoPrefix, StartLine: 4},
+			{ID: builderRepoPrefix + "/c/fresh.go::Fresh", Kind: graph.KindFunction, Name: "Size",
+				FilePath: builderRepoPrefix + "/c/fresh.go", Language: "go", RepoPrefix: builderRepoPrefix, StartLine: 2},
+		}, nil)
+	}
+	cache := graph.NewBaseProjectionCache()
+	for _, cached := range []bool{false, true} {
+		dw := graph.NewDeltaWriter(view.Reader, nil)
+		if cached {
+			dw.SetBaseProjectionCache(cache)
+		}
+		edit(dw)
+		got := render(read(dw, cut), false)
+		wholeRead := read(dw, full)
+		if want := render(wholeRead, true); got != want {
+			t.Fatalf("cached=%v: excluding read:\n%s\nwant the full read without the kinds:\n%s", cached, got, want)
+		}
+		whole := render(wholeRead, false)
+		for _, needle := range []string{" param ", " local ", "Fresh#param:Size", "Fresh#local:A"} {
+			if !strings.Contains(whole, needle) {
+				t.Fatalf("cached=%v: the full read after an excluding one lacks %q:\n%s", cached, needle, whole)
+			}
+		}
+		if !strings.Contains(got, "0 Size "+builderRepoPrefix+"/c/fresh.go::Fresh function") || strings.Contains(got, " param ") {
+			t.Fatalf("cached=%v: excluding read:\n%s", cached, got)
+		}
 	}
 }
