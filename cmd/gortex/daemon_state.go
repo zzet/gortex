@@ -824,13 +824,14 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		changed: &changedRepos, files: &filesReindexed, unknown: &scopeUnknown,
 		prefixes: &changedPrefixes, frontier: deltaFrontier,
 	}
-	// walRetries holds repositories whose load was refused by the warmup WAL
-	// boundary. The refusal is transient — the reclaim was blocked by the other
-	// parallel loads — so they stay loading and are retried one at a time once
+	// walRetries holds repositories whose load the parallel burst refused for
+	// a transient reason (warmupRetryable): the WAL boundary's reclaim was
+	// blocked by the other loads, or the root's identity observation missed its
+	// deadline behind them. They stay loading and are retried one at a time once
 	// the parallel phase has drained, instead of ending failed until restart.
 	var walRetries warmupWALRetries
 	// runRepoJob loads one repository and ends its load state, unless
-	// deferrable and the WAL boundary refused it: then the repository stays
+	// deferrable and the load was refused for a transient reason: then it stays
 	// loading and is queued on walRetries. The retry (deferrable false)
 	// re-enters the record the first attempt left loading.
 	runRepoJob := func(batchCtx context.Context, entry config.RepoEntry, deferrable bool) {
@@ -864,7 +865,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		priorMtimes := warmupPriorMtimes(state, entry, logger)
 		pathFn, loadErr := warmupLoadRepo(batchCtx, accounting, state, entry, priorMtimes, deferrable, logger)
 		jobErr = loadErr
-		if deferrable && warmupWALRetryable(batchCtx, loadErr) {
+		if deferrable && warmupRetryable(batchCtx, loadErr) {
 			deferred = true
 			walRetries.add(entry, loadErr)
 		}
@@ -913,7 +914,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		close(jobs)
 		wg.Wait()
 		walRetries.run(batchCtx, func(entry config.RepoEntry) {
-			logger.Info("daemon: retrying warmup repository after WAL pressure",
+			logger.Info("daemon: retrying warmup repository after a transient refusal",
 				zap.String("path", entry.Path))
 			runRepoJob(batchCtx, entry, false)
 		}, func(entry config.RepoEntry, reason error) {
