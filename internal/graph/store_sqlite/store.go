@@ -3835,11 +3835,13 @@ func repoMemEstimateFor(nodeCount, edgeCount int) graph.RepoMemoryEstimate {
 // The always-live repo/kind index includes the WITHOUT ROWID primary key.
 // Driving from it groups in repo order and seeks outgoing edges, avoiding a
 // wide node lookup per edge and a temporary GROUP BY tree. Leave the edge
-// index to SQLite: bulk load can drop the generation-first adjacency keys.
+// index unpinned so the prepared statement survives bulk index drops;
+// repoEdgeCountsStmt selects it only while a generation-first adjacency key
+// is present.
 const baseRepoStatsEdgesSQL = `SELECT n.repo_prefix, COUNT(*)
 	FROM nodes n INDEXED BY nodes_by_repo_kind
 	CROSS JOIN edges e ON n.id = e.from_id AND n.view_gen = e.view_gen
-	WHERE n.repo_prefix <> '' AND n.view_gen = ?
+	WHERE n.repo_prefix > '' AND n.view_gen = ?
 	GROUP BY n.repo_prefix`
 
 // A small overlay should not scan all generations of the repo/kind index.
@@ -3850,13 +3852,20 @@ const generationRepoStatsEdgesSQL = `SELECT n.repo_prefix, COUNT(*)
 
 func (s *Store) repoEdgeCountsStmt(ctx context.Context) *sql.Stmt {
 	// The repo-leading scan visits nodes in every generation. Use it only
-	// when there are at least as many base edges as nodes to visit. The
-	// counters choose the plan only; both statements count exact rows.
+	// when base has edges, there are at least as many base edges as nodes
+	// to visit, and a generation-first outgoing edge index exists (without
+	// one, stale stats can turn the join into a nested generation scan).
+	// The counters choose the plan only; both statements count exact rows.
 	if s.viewGen == baseViewGeneration && s.rowCountersReady.Load() {
 		var dense bool
-		err := s.db.QueryRowContext(ctx, `SELECT edges >= (SELECT SUM(nodes) FROM `+rowCountsTable+`)
+		err := s.db.QueryRowContext(ctx, `SELECT edges > 0
+			AND edges >= (SELECT SUM(nodes) FROM `+rowCountsTable+`)
+			AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'edges'
+				AND name IN ('edges_by_from', 'edges_by_from_line', 'edges_by_from_line_kind'))
 			FROM `+rowCountsTable+` WHERE view_gen = ?`, s.viewGen).Scan(&dense)
-		if err == nil && dense {
+		if isNoSuchTableErr(err) {
+			s.rowCountersReady.Store(false)
+		} else if err == nil && dense {
 			return s.stmtRepoStatsEdges
 		}
 	}

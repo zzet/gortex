@@ -18,13 +18,8 @@ func TestRepoStatsExactEdgeCounts(t *testing.T) {
 		('source','target','calls',1,1)`)
 	require.NoError(t, err)
 	require.NoError(t, s.EnsureRowCounters(t.Context()))
-	check := func() {
+	checkCounts := func() {
 		t.Helper()
-		require.Same(t, s.stmtRepoStatsEdges, s.repoEdgeCountsStmt(t.Context()))
-		plan := sqliteExplainPlan(t, s.db, baseRepoStatsEdgesSQL, 0)
-		require.Contains(t, plan, "COVERING INDEX nodes_by_repo_kind")
-		require.Contains(t, plan, "from_id=?")
-		require.NotContains(t, plan, "TEMP B-TREE")
 		stats, err := s.RepoStatsContext(t.Context())
 		require.NoError(t, err)
 		require.Len(t, stats, 2)
@@ -40,16 +35,65 @@ func TestRepoStatsExactEdgeCounts(t *testing.T) {
 		require.Len(t, stats, 1)
 		require.Equal(t, 1, stats["other"].TotalEdges)
 	}
-	check()
-	// Simulate the loss of adjacency indexes during a cold load.
+	checkDensePlan := func() {
+		t.Helper()
+		require.Same(t, s.stmtRepoStatsEdges, s.repoEdgeCountsStmt(t.Context()))
+		plan := sqliteExplainPlan(t, s.db, baseRepoStatsEdgesSQL, 0)
+		require.Contains(t, plan, "SEARCH n USING COVERING INDEX nodes_by_repo_kind (repo_prefix>?)")
+		require.Contains(t, plan, "view_gen=? AND from_id=?")
+		require.NotContains(t, plan, "edges_by_generation")
+		require.NotContains(t, plan, "TEMP B-TREE")
+		checkCounts()
+	}
+	checkDensePlan()
+
+	// Stale stats must not break the dense plan while adjacency indexes exist,
+	// and dropping all generation-first adjacency indexes (cold bulk load) must
+	// fall back to the original query rather than risking a nested generation scan.
+	_, err = s.writerDB.Exec(`ANALYZE edges_by_generation;
+		DELETE FROM sqlite_stat1;
+		INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES
+			('edges', 'edges_by_generation', '1 1 1'),
+			('nodes', 'nodes_by_repo_kind', '3118377 1001 334');
+		ANALYZE sqlite_schema`)
+	require.NoError(t, err)
+	s.recycleStatsReadPools()
+	checkDensePlan()
+
 	_, err = s.writerDB.Exec(`DROP INDEX IF EXISTS edges_by_from;
 		DROP INDEX IF EXISTS edges_by_from_line;
 		DROP INDEX IF EXISTS edges_by_from_line_kind`)
 	require.NoError(t, err)
-	check()
+	require.Same(t, s.stmtAllRepoCountsEdges, s.repoEdgeCountsStmt(t.Context()))
+	fallbackPlan := sqliteExplainPlan(t, s.db, generationRepoStatsEdgesSQL, 0)
+	require.Contains(t, fallbackPlan, "SEARCH e USING INDEX edges_by_generation (view_gen=?)")
+	require.Contains(t, fallbackPlan, "SEARCH n USING PRIMARY KEY (id=? AND view_gen=?)")
+	checkCounts()
+
+	// Restoring an adjacency index re-enables the dense plan; empty edge or
+	// empty-corpus states (including a retained 0/0 counter row after deletes)
+	// must stay on the original query.
+	_, err = s.writerDB.Exec(edgesByFromLineIndexDDL)
+	require.NoError(t, err)
+	checkDensePlan()
+
 	_, err = s.writerDB.Exec(`DELETE FROM edges WHERE view_gen=0`)
 	require.NoError(t, err)
 	require.Same(t, s.stmtAllRepoCountsEdges, s.repoEdgeCountsStmt(t.Context()))
+
+	_, err = s.writerDB.Exec(`DELETE FROM nodes; DELETE FROM edges`)
+	require.NoError(t, err)
+	require.Same(t, s.stmtAllRepoCountsEdges, s.repoEdgeCountsStmt(t.Context()))
+	emptyStats, err := s.RepoStatsContext(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, emptyStats)
+
+	// An externally dropped counter table must clear readiness and fall back.
+	require.True(t, s.RowCountersReady())
+	_, err = s.writerDB.Exec(`DROP TABLE ` + rowCountsTable)
+	require.NoError(t, err)
+	require.Same(t, s.stmtAllRepoCountsEdges, s.repoEdgeCountsStmt(t.Context()))
+	require.False(t, s.RowCountersReady())
 }
 
 func BenchmarkRepoStatsExactEdgeCounts(b *testing.B) {
