@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -278,7 +280,7 @@ func TestLazyKindGenerationIndexIsBuiltAndDroppedByABulkWindow(t *testing.T) {
 	if s.kindGenerationIndexPresent() || inSchema() {
 		t.Fatal("Open built edges_by_kind_generation")
 	}
-	s.buildMissingLazyIndexes(time.Second)
+	s.buildMissingLazyIndexes(&lazyIndexHold{}, time.Now(), time.Second)
 	if !s.kindGenerationIndexPresent() || !s.fileGenerationIndexPresent() {
 		t.Fatal("the builder pass did not build both lazy indexes")
 	}
@@ -296,8 +298,120 @@ func TestLazyKindGenerationIndexIsBuiltAndDroppedByABulkWindow(t *testing.T) {
 	if err := s.FlushBulk(); err != nil {
 		t.Fatalf("flush: %v", err)
 	}
-	s.buildMissingLazyIndexes(time.Second)
+	s.buildMissingLazyIndexes(&lazyIndexHold{}, time.Now(), time.Second)
 	if !s.kindGenerationIndexPresent() || !inSchema() {
 		t.Fatal("the builder did not restore edges_by_kind_generation after the window")
 	}
+}
+
+// The edges_by_kind_generation build waits while its owner holds it and while
+// the -wal file is over the reclaim threshold, logs the hold when it starts and
+// then at most once per lazyIndexHoldLogEvery, runs once the hold ends, and
+// runs anyway once a hold has lasted lazyIndexMaxHold. edges_by_file_generation
+// is never held.
+func TestKindGenerationIndexBuildHold(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off") // this case runs the builder passes itself
+	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "0") // and sets the reclaim threshold itself
+	s, _ := openTempStore(t)
+	writeFileHistoryFixture(t, s)
+	var logs bulkAdmissionLogBuffer
+	prior := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prior) })
+	holdLines := func() int {
+		return strings.Count(logs.text(), "lazy index "+edgesByKindGenerationIndexName+" build held")
+	}
+	setThreshold := func(bytes int64) {
+		s.walReclaim.update(func(st *WALReclaimStats) { st.ThresholdBytes = bytes })
+	}
+	drop := func() {
+		t.Helper()
+		s.writeMu.Lock()
+		_, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + edgesByKindGenerationIndexName)
+		s.writeMu.Unlock()
+		if err != nil {
+			t.Fatalf("drop: %v", err)
+		}
+		s.forgetKindGenerationIndex()
+	}
+	var owner atomic.Bool
+	s.SetLazyIndexBuildHold(owner.Load)
+
+	t.Run("owner_hold", func(t *testing.T) {
+		t.Cleanup(func() { owner.Store(false) })
+		logs.reset()
+		drop()
+		s.writeMu.Lock()
+		s.forgetFileGenerationIndex()
+		_, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + edgesByFileGenerationIndexName)
+		s.writeMu.Unlock()
+		if err != nil {
+			t.Fatalf("drop: %v", err)
+		}
+		owner.Store(true)
+		var hold lazyIndexHold
+		start := time.Now()
+		for _, at := range []time.Duration{0, time.Minute, lazyIndexHoldLogEvery - time.Second} {
+			s.buildMissingLazyIndexes(&hold, start.Add(at), time.Second)
+			if s.kindGenerationIndexPresent() {
+				t.Fatalf("built %s into the hold", at)
+			}
+		}
+		if !s.fileGenerationIndexPresent() {
+			t.Fatal("the hold kept edges_by_file_generation back too")
+		}
+		if n := holdLines(); n != 1 || !strings.Contains(logs.text(), "reason=owner_hold") {
+			t.Fatalf("hold lines=%d, want 1 with reason=owner_hold:\n%s", n, logs.text())
+		}
+		s.buildMissingLazyIndexes(&hold, start.Add(lazyIndexHoldLogEvery), time.Second)
+		if n := holdLines(); n != 2 {
+			t.Fatalf("hold lines=%d after %s, want 2", n, lazyIndexHoldLogEvery)
+		}
+		owner.Store(false)
+		s.buildMissingLazyIndexes(&hold, start.Add(lazyIndexHoldLogEvery+time.Minute), time.Second)
+		if !s.kindGenerationIndexPresent() {
+			t.Fatal("not built once the hold ended")
+		}
+	})
+
+	t.Run("wal_over_the_reclaim_threshold", func(t *testing.T) {
+		logs.reset()
+		drop()
+		if walFileSize(s.dbPath+"-wal") <= 1 {
+			t.Fatal("precondition: the fixture left a -wal file")
+		}
+		setThreshold(1)
+		t.Cleanup(func() { setThreshold(0) })
+		var hold lazyIndexHold
+		s.buildMissingLazyIndexes(&hold, time.Now(), time.Second)
+		if s.kindGenerationIndexPresent() || !strings.Contains(logs.text(), "reason=wal_over_reclaim_threshold") {
+			t.Fatalf("a -wal over the threshold did not hold the build:\n%s", logs.text())
+		}
+		setThreshold(1 << 50)
+		s.buildMissingLazyIndexes(&hold, time.Now(), time.Second)
+		if !s.kindGenerationIndexPresent() {
+			t.Fatal("not built once the -wal was under the threshold")
+		}
+	})
+
+	t.Run("bounded", func(t *testing.T) {
+		logs.reset()
+		drop()
+		owner.Store(true)
+		t.Cleanup(func() { owner.Store(false) })
+		var hold lazyIndexHold
+		start := time.Now()
+		s.buildMissingLazyIndexes(&hold, start, time.Second)
+		s.buildMissingLazyIndexes(&hold, start.Add(lazyIndexMaxHold-time.Second), time.Second)
+		if s.kindGenerationIndexPresent() {
+			t.Fatal("built before the hold reached its bound")
+		}
+		s.buildMissingLazyIndexes(&hold, start.Add(lazyIndexMaxHold), time.Second)
+		if !s.kindGenerationIndexPresent() {
+			t.Fatal("a hold past lazyIndexMaxHold still kept the build back")
+		}
+		if !strings.Contains(logs.text(), "building despite its hold reason=owner_hold") {
+			t.Fatalf("the bounded build was not logged:\n%s", logs.text())
+		}
+	})
 }

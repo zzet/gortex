@@ -201,6 +201,9 @@ type storeCore struct {
 	// (lazy_graph_indexes.go); lazyIndex is their builder's telemetry.
 	fileGenerationIndex atomic.Int32
 	kindGenerationIndex atomic.Int32
+	// lazyIndexBuildHold is the owner's hold on the edges_by_kind_generation
+	// build (SetLazyIndexBuildHold); nil when none is installed.
+	lazyIndexBuildHold atomic.Pointer[func() bool]
 	// walReclaimNudged asks the WAL reclaim loop to attempt at its next poll
 	// regardless of backoff (a residue drain handed it a busy TRUNCATE).
 	walReclaimNudged atomic.Bool

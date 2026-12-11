@@ -60,6 +60,11 @@ var (
 	lazyIndexInitialDelay = 30 * time.Second
 	lazyIndexPollInterval = 60 * time.Second
 	lazyIndexHeartbeat    = 15 * time.Second
+	// lazyIndexMaxHold bounds a hold of the edges_by_kind_generation build
+	// (holdKindGenerationIndexBuild); lazyIndexHoldLogEvery spaces the lines
+	// a hold writes.
+	lazyIndexMaxHold      = 30 * time.Minute
+	lazyIndexHoldLogEvery = 10 * time.Minute
 )
 
 // lazyGraphIndexesEnabled is the kill switch: GORTEX_SQLITE_LAZY_INDEXES=off
@@ -189,6 +194,7 @@ func (s *Store) startLazyIndexBuilder() (join func()) {
 func (s *Store) runLazyIndexBuilder(done chan<- struct{}) {
 	defer close(done)
 	wait := lazyIndexInitialDelay
+	var hold lazyIndexHold
 	for {
 		timer := time.NewTimer(wait)
 		select {
@@ -205,19 +211,103 @@ func (s *Store) runLazyIndexBuilder(done chan<- struct{}) {
 				log.Printf("store_sqlite: row counters deferred error=%q next_attempt_in=%s", err, wait)
 			}
 		}
-		s.buildMissingLazyIndexes(wait)
+		s.buildMissingLazyIndexes(&hold, time.Now(), wait)
 	}
 }
 
 // buildMissingLazyIndexes is one builder pass: each lazy index that is
-// missing is built, one after the other.
-func (s *Store) buildMissingLazyIndexes(wait time.Duration) {
+// missing is built, one after the other; edges_by_kind_generation only when
+// its hold lets it.
+func (s *Store) buildMissingLazyIndexes(hold *lazyIndexHold, now time.Time, wait time.Duration) {
 	if !s.fileGenerationIndexPresent() {
 		s.runLazyIndexBuild(edgesByFileGenerationIndexName, wait, s.buildLazyIndexOnce)
 	}
-	if !s.kindGenerationIndexPresent() {
+	if s.kindGenerationIndexPresent() {
+		*hold = lazyIndexHold{}
+		return
+	}
+	if !s.holdKindGenerationIndexBuild(hold, now) {
 		s.runLazyIndexBuild(edgesByKindGenerationIndexName, wait, s.buildKindGenerationIndexOnce)
 	}
+}
+
+// The build of edges_by_kind_generation waits while it would compete with
+// work the daemon is in the middle of. Its CREATE INDEX reads every edge and
+// writes the whole index through the log while holding the writer, so it is
+// held back:
+//
+//   - while the store's owner asks it to (SetLazyIndexBuildHold: the daemon
+//     holds it until its startup warm-up is done);
+//   - while the -wal file is over the reclaim threshold
+//     (GORTEX_SQLITE_WAL_RECLAIM_MB, 256 MiB by default: the mark retirement
+//     chunks wait at), so the build does not add to a log the reclaim is
+//     trying to shrink. With the reclaim off there is no threshold and no
+//     such hold.
+//
+// A hold is bounded: once one has lasted lazyIndexMaxHold the build runs
+// anyway and says so. A log that never comes down, or an owner that never
+// lets go, so costs the kind reads their (kind, view_gen) plan for that long
+// and no longer; they are correct without it. The hold is logged when it
+// starts and at most once per lazyIndexHoldLogEvery after that.
+// edges_by_file_generation is not held: its build is as before.
+
+// lazyIndexHold is the builder's state of one hold.
+type lazyIndexHold struct {
+	since, logged time.Time
+}
+
+// SetLazyIndexBuildHold installs the owner's hold on the
+// edges_by_kind_generation build: while hold reports true the builder leaves
+// it (up to lazyIndexMaxHold). It must be cheap and must not block. nil
+// removes it.
+func (s *Store) SetLazyIndexBuildHold(hold func() bool) {
+	if s.coreless() {
+		return
+	}
+	if hold == nil {
+		s.lazyIndexBuildHold.Store(nil)
+		return
+	}
+	s.lazyIndexBuildHold.Store(&hold)
+}
+
+// kindGenerationIndexHoldReason is why the build waits now, or "".
+func (s *Store) kindGenerationIndexHoldReason() string {
+	if hold := s.lazyIndexBuildHold.Load(); hold != nil && (*hold)() {
+		return "owner_hold"
+	}
+	threshold, _ := s.walReclaimBounds()
+	if threshold > 0 && s.dbPath != "" {
+		if size := walFileSize(s.dbPath + "-wal"); size > threshold {
+			return fmt.Sprintf("wal_over_reclaim_threshold wal_bytes=%d threshold=%d", size, threshold)
+		}
+	}
+	return ""
+}
+
+// holdKindGenerationIndexBuild reports whether this pass leaves the build.
+func (s *Store) holdKindGenerationIndexBuild(hold *lazyIndexHold, now time.Time) bool {
+	reason := s.kindGenerationIndexHoldReason()
+	if reason == "" {
+		*hold = lazyIndexHold{}
+		return false
+	}
+	if hold.since.IsZero() {
+		hold.since = now
+	}
+	held := now.Sub(hold.since)
+	if held >= lazyIndexMaxHold {
+		log.Printf("store_sqlite: lazy index %s building despite its hold reason=%s held=%s max_hold=%s",
+			edgesByKindGenerationIndexName, reason, held.Round(time.Second), lazyIndexMaxHold)
+		*hold = lazyIndexHold{}
+		return false
+	}
+	if hold.logged.IsZero() || now.Sub(hold.logged) >= lazyIndexHoldLogEvery {
+		hold.logged = now
+		log.Printf("store_sqlite: lazy index %s build held reason=%s held=%s builds_anyway_after=%s",
+			edgesByKindGenerationIndexName, reason, held.Round(time.Second), lazyIndexMaxHold)
+	}
+	return true
 }
 
 // runLazyIndexBuild runs one build, cancelled when the store closes.
