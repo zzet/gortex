@@ -122,6 +122,15 @@ func TestRemovedProjectedSymbolHasSpecificReason(t *testing.T) {
 			require.NotContains(t, resultText(unknown), "removed by pending edit", "absence alone is not evidence of removal")
 			removed := invoke("main.go::helper")
 			require.Contains(t, resultText(removed), "removed by pending edit", "the current parsed projection must explain the known removed declaration")
+			if tool == "get_symbol_source" {
+				requireRemovedSymbolError(t, removed, "main.go::helper")
+				return
+			}
+			// get_symbol keeps its success-shaped guidance, like its plain miss.
+			guidance := extractTextResult(t, removed)
+			require.Equal(t, true, guidance["recoverable"])
+			require.Equal(t, string(ErrCodeSymbolNotFound), guidance["condition"])
+			require.NotContains(t, guidance, "error_code")
 		})
 	}
 }
