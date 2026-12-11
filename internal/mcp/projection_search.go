@@ -450,6 +450,11 @@ func (s *Server) bindPendingSearchSnapshot(ctx context.Context, snapshot *projec
 	var layers []graph.OverlayLayerReader
 	var sources []query.ViewLayerSource
 	var handedOff []*projectionEntry
+	var pathKeys pathkey.MutationKeyBatch
+	mutationKey := pathkey.MutationKey
+	if len(keys) > 2 { // Reuse and revalidation save a resolution only from the third sibling onward.
+		mutationKey = pathKeys.Key
+	}
 	pass.metadata, _ = s.graph.(searchCanonicalMetadataReader)
 	handoff := func(entry *projectionEntry) bool {
 		if (!pass.allowRebind && !pass.rebound) || pass.metadata == nil || entry.tombstone || entry.hash == "" || !checkedSearchCanonicalHandoff(entry) {
@@ -479,7 +484,7 @@ func (s *Server) bindPendingSearchSnapshot(ctx context.Context, snapshot *projec
 		if view.routed() {
 			root = view.viewRoot
 		}
-		if root == "" || pathkey.MutationKey(filepath.Join(root, filepath.FromSlash(rel))) != entry.key {
+		if root == "" || mutationKey(filepath.Join(root, filepath.FromSlash(rel))) != entry.key {
 			continue
 		}
 		if pendingFileProjections.snap.Load().entries[key] != entry {
@@ -538,6 +543,9 @@ func (s *Server) bindPendingSearchSnapshot(ctx context.Context, snapshot *projec
 			backend = entry.names
 		}
 		sources = append(sources, query.ViewLayerSource{Search: backend, Layer: entry.layer})
+	}
+	if !pathKeys.Validate() {
+		return ctx, annotateSearchRefusal(ctx, searchRefusalBindFinal, projectionSuperseded), false
 	}
 	if err := validateRequestProjections(ctx); err != nil {
 		return ctx, annotateSearchRefusal(ctx, searchRefusalBindFinal, err), errors.Is(err, projectionSuperseded) && canRebind(nil)

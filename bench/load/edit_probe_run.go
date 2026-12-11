@@ -165,6 +165,9 @@ type editProbeReport struct {
 	ProjectionBefore   *editProbeProjectionBookend  `json:"projection_before,omitempty"`
 	ProjectionAfter    *editProbeProjectionBookend  `json:"projection_after,omitempty"`
 	Limitations        []string                     `json:"limitations"`
+	// Routed linked-worktree cells only: the summary again per checkout
+	// role (primary, worktree), by each record's route.
+	SummaryByCheckoutRole map[string]*editProbeSummary `json:"summary_by_checkout_role,omitempty"`
 }
 
 // An editor or prober session that re-dialed after it gave up a write. Index
@@ -2036,6 +2039,7 @@ func (r *editProbeRuntime) finish() error {
 	}
 	finishEditProbeMetrics(r.phase)
 	r.phase.EditProbe.Summary = summarizeEditProbe(r.phase.EditProbe.Records, r.plan.Seed)
+	r.phase.EditProbe.SummaryByCheckoutRole = summarizeEditProbeByCheckoutRole(r.plan, r.phase.EditProbe.Records, r.plan.Seed)
 	r.phase.EditProbe.ConsumerOwnership = summarizeEditConsumerOwnership(r.plan, max(1, len(r.editors)), r.phase.EditProbe.Records)
 	if r.plan.sixRepoTopology() {
 		appendEditProbeTopologyWaits(r.phase, r.plan.Seed)

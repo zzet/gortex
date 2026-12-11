@@ -349,7 +349,7 @@ inspection at writer-gate acquisition while an attribution is active.
   must be wholly inside the admitted executor and publication window. Invalid ordering leaves
   it null. The residual contains
   uninstrumented work and waits; it does not classify them. In particular it
-  does not measure the acknowledgement's default reindex wait.
+  does not measure a full-mode acknowledgement's reindex wait.
   When shared RPC laps replace per-file acknowledgement values, this residual
   is unavailable: subtracting them from a different-origin per-file interval
   would be invalid.
