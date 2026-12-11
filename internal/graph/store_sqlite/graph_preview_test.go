@@ -2,9 +2,11 @@ package store_sqlite
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -241,7 +243,7 @@ func TestReadGraphPreviewTopPerRepoHonorsFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(nodes2) != 2 || nodes2["big/m0"] != 0 {
+	if _, hasMethod := nodes2["big/m0"]; len(nodes2) != 2 || hasMethod || nodes2["big/f0"] != 2 || nodes2["small/f1"] != 1 {
 		t.Fatalf("kind filter lost or limit misbound: %v", nodes2)
 	}
 
@@ -253,10 +255,7 @@ func TestReadGraphPreviewTopPerRepoHonorsFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(nodes3) != 1 || nodes3["small/lonely"]+nodes3["small/f1"] == 0 && len(nodes3) == 0 {
-		t.Fatalf("exclusion lost or limit misbound: %v", nodes3)
-	}
-	if _, ok := nodes3["small/f1"]; !ok {
+	if _, ok := nodes3["small/f1"]; len(nodes3) != 1 || !ok || nodes3["small/f1"] != 1 {
 		t.Fatalf("exclusion lost or limit misbound: %v", nodes3)
 	}
 }
@@ -300,7 +299,7 @@ func TestReadGraphPreviewTopRankPlan(t *testing.T) {
 	if _, err := s.db.Exec(`INSERT INTO preview_visible SELECT id FROM nodes WHERE view_gen = 0`+nodeWhere, nodeArgs...); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+graphPreviewRankSQL(true)+` ORDER BY deg DESC`, int64(0))
+	rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+graphPreviewRankSQL(true)+` ORDER BY deg DESC, id ASC`, int64(0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,5 +318,437 @@ func TestReadGraphPreviewTopRankPlan(t *testing.T) {
 	}
 	if strings.Contains(plan, "autoindex_edges") || strings.Contains(plan, "SCAN e\n") {
 		t.Fatalf("rank aggregation does not probe the visible nodes:\n%s", plan)
+	}
+}
+
+func TestReadGraphPreviewTopZeroIdleConnections(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "preview.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	s.AddBatch([]*graph.Node{
+		{ID: "a::A", Name: "A", Kind: graph.KindFunction, RepoPrefix: "a"},
+		{ID: "b::B", Name: "B", Kind: graph.KindFunction, RepoPrefix: "b"},
+	}, []*graph.Edge{{From: "a::A", To: "b::B", Kind: graph.EdgeCalls}})
+
+	for _, scope := range []graph.PreviewScope{{}, {Repos: []string{"a"}}, {NodeKinds: []string{"function"}}} {
+		readPreviewTopScope(t, s, scope, 10, 0)
+		if s.previewRank.db == nil {
+			t.Fatal("expected disk preview ranking pool to be initialized")
+		}
+		st := s.previewRank.db.Stats()
+		if st.Idle != 0 || st.OpenConnections != 0 {
+			t.Fatalf("scope %+v left idle/open preview connections: idle=%d open=%d", scope, st.Idle, st.OpenConnections)
+		}
+	}
+}
+
+func TestReadGraphPreviewTopVacuumGateCoordination(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "preview.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	s.AddBatch([]*graph.Node{
+		{ID: "a::A", Name: "A", Kind: graph.KindFunction, RepoPrefix: "a"},
+		{ID: "b::B", Name: "B", Kind: graph.KindFunction, RepoPrefix: "b"},
+	}, []*graph.Edge{{From: "a::A", To: "b::B", Kind: graph.EdgeCalls}})
+
+	// 1. A held vacuum gate blocks disk-backed preview reads and honors cancellation.
+	vacuumTempDirectoryGate.Lock()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- s.ReadGraphPreviewTop(ctx, graph.PreviewScope{}, false, 10, 0,
+			func(int, int) {}, func(graph.Node, int) {}, func(string, string, int) {})
+	}()
+	deadline := time.After(5 * time.Second)
+	for vacuumTempDirectoryGate.waiting() == 0 {
+		select {
+		case <-deadline:
+			vacuumTempDirectoryGate.Unlock()
+			cancel()
+			t.Fatal("preview build did not wait on held vacuum temp directory gate")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			vacuumTempDirectoryGate.Unlock()
+			t.Fatalf("canceled wait on vacuum gate: err = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		vacuumTempDirectoryGate.Unlock()
+		t.Fatal("preview build ignored cancellation while waiting on vacuum gate")
+	}
+
+	// 2. Releasing the vacuum gate lets a waiting preview build proceed.
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- s.ReadGraphPreviewTop(t.Context(), graph.PreviewScope{Repos: []string{"a"}}, false, 10, 0,
+			func(int, int) {}, func(graph.Node, int) {}, func(string, string, int) {})
+	}()
+	deadline = time.After(5 * time.Second)
+	for vacuumTempDirectoryGate.waiting() == 0 {
+		select {
+		case <-deadline:
+			vacuumTempDirectoryGate.Unlock()
+			t.Fatal("second preview build did not wait on held vacuum gate")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	vacuumTempDirectoryGate.Unlock()
+	select {
+	case err := <-done2:
+		if err != nil {
+			t.Fatalf("preview build after gate unlock failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("preview build did not finish after vacuum gate unlock")
+	}
+
+	// 3. An active disk-backed preview blocks withVacuumConnection until the
+	// preview finishes and closes its physical connection.
+	inPreview, releasePreview := make(chan struct{}), make(chan struct{})
+	previewDone := make(chan error, 1)
+	go func() {
+		signaled := false
+		previewDone <- s.ReadGraphPreviewTop(t.Context(), graph.PreviewScope{}, false, 10, 0,
+			func(int, int) {},
+			func(graph.Node, int) {
+				if !signaled {
+					signaled = true
+					close(inPreview)
+					<-releasePreview
+				}
+			},
+			func(string, string, int) {})
+	}()
+	select {
+	case <-inPreview:
+	case <-time.After(5 * time.Second):
+		close(releasePreview)
+		t.Fatal("preview build did not enter callback")
+	}
+	vacEntered := make(chan struct{})
+	vacDone := make(chan error, 1)
+	go func() {
+		vacDone <- s.withVacuumConnection(t.Context(), func(*sql.Conn) error {
+			close(vacEntered)
+			return nil
+		})
+	}()
+	deadline = time.After(5 * time.Second)
+	for vacuumTempDirectoryGate.waiting() == 0 {
+		select {
+		case <-deadline:
+			close(releasePreview)
+			t.Fatal("vacuum did not wait for active preview build")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	select {
+	case <-vacEntered:
+		close(releasePreview)
+		t.Fatal("vacuum entered while disk-backed preview still held the gate")
+	default:
+	}
+	close(releasePreview)
+	if err := <-previewDone; err != nil {
+		t.Fatalf("preview build failed: %v", err)
+	}
+	if err := <-vacDone; err != nil {
+		t.Fatalf("vacuum after preview release failed: %v", err)
+	}
+
+	// 4. Multiple shared disk-temp readers enter concurrently; a waiting
+	// exclusive writer blocks new readers, and canceling that waiting writer
+	// wakes parked readers instead of losing the wakeup.
+	var gate sqliteTempDirectoryGate
+	if err := gate.RLockContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.RLockContext(t.Context()); err != nil {
+		gate.RUnlock()
+		t.Fatal(err)
+	}
+	wCtx, wCancel := context.WithCancel(t.Context())
+	wDone := make(chan error, 1)
+	go func() { wDone <- gate.LockContext(wCtx) }()
+	deadline = time.After(5 * time.Second)
+	for gate.waiting() < 1 {
+		select {
+		case <-deadline:
+			wCancel()
+			gate.RUnlock()
+			gate.RUnlock()
+			t.Fatal("writer did not park on shared holders")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	rDone := make(chan error, 1)
+	go func() {
+		if err := gate.RLockContext(t.Context()); err != nil {
+			rDone <- err
+			return
+		}
+		gate.RUnlock()
+		rDone <- nil
+	}()
+	deadline = time.After(5 * time.Second)
+	for gate.waiting() < 2 {
+		select {
+		case <-deadline:
+			wCancel()
+			gate.RUnlock()
+			gate.RUnlock()
+			t.Fatal("reader did not park behind waiting writer")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	wCancel()
+	if err := <-wDone; !errors.Is(err, context.Canceled) {
+		gate.RUnlock()
+		gate.RUnlock()
+		t.Fatalf("canceled writer err=%v, want context.Canceled", err)
+	}
+	select {
+	case err := <-rDone:
+		if err != nil {
+			gate.RUnlock()
+			gate.RUnlock()
+			t.Fatalf("reader woken after writer cancel failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		gate.RUnlock()
+		gate.RUnlock()
+		t.Fatal("reader remained stuck after waiting writer canceled")
+	}
+	gate.RUnlock()
+	gate.RUnlock()
+}
+
+func TestReadGraphPreviewTopMemoryURIsAndCloseGuards(t *testing.T) {
+	for _, dsn := range []string{"file::memory:", "file::memory:?cache=shared"} {
+		t.Run(dsn, func(t *testing.T) {
+			s, err := Open(dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			s.AddBatch([]*graph.Node{
+				{ID: "a::A", Name: "A", Kind: graph.KindFunction, RepoPrefix: "a"},
+				{ID: "b::B", Name: "B", Kind: graph.KindFunction, RepoPrefix: "b"},
+			}, []*graph.Edge{{From: "a::A", To: "b::B", Kind: graph.EdgeCalls}})
+			var totalNodes, totalEdges int
+			var ids []string
+			err = s.ReadGraphPreviewTop(t.Context(), graph.PreviewScope{Repos: []string{"a"}}, true, 10, 0,
+				func(n, e int) { totalNodes, totalEdges = n, e },
+				func(n graph.Node, _ int) { ids = append(ids, n.ID) },
+				func(string, string, int) {})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.previewRank.db != nil {
+				t.Fatal("memory URI must reuse s.db instead of opening a second pool")
+			}
+			if totalNodes != 2 || totalEdges != 1 || !slices.Equal(ids, []string{"a::A"}) {
+				t.Fatalf("totals=(%d,%d) ids=%v", totalNodes, totalEdges, ids)
+			}
+		})
+	}
+
+	// Store closing (s.closed set before previewRank.close) must refuse new builds
+	// without opening previewRank.db.
+	s, err := Open(filepath.Join(t.TempDir(), "closing.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	// Pre-canceled context returns context.Canceled without opening previewRank.db.
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	err = s.ReadGraphPreviewTop(canceled, graph.PreviewScope{}, false, 10, 0,
+		func(int, int) {}, func(graph.Node, int) {}, func(string, string, int) {})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled ctx: err=%v, want context.Canceled", err)
+	}
+	if s.previewRank.db != nil {
+		t.Fatal("pre-canceled ctx opened preview ranking pool")
+	}
+
+	s.closed.Store(true)
+	err = s.ReadGraphPreviewTop(t.Context(), graph.PreviewScope{}, false, 10, 0,
+		func(int, int) {}, func(graph.Node, int) {}, func(string, string, int) {})
+	if !errors.Is(err, errPreviewRankClosed) {
+		t.Fatalf("closing store: err=%v, want errPreviewRankClosed", err)
+	}
+	if s.previewRank.db != nil {
+		t.Fatal("closing store opened preview ranking pool")
+	}
+	s.closed.Store(false)
+
+	if !isMemoryPreviewPath("") || !isMemoryPreviewPath(":memory:") ||
+		!isMemoryPreviewPath("file::memory:?cache=shared") ||
+		!isMemoryPreviewPath("file:memdb?mode=memory&cache=shared") ||
+		isMemoryPreviewPath("/tmp/graph.sqlite") ||
+		isMemoryPreviewPath("file:/tmp/graph.sqlite?mode=ro") {
+		t.Fatal("isMemoryPreviewPath classification mismatch")
+	}
+}
+
+func TestReadGraphPreviewTopTransactionalCountsFastAndFallback(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "counts.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	s.AddBatch([]*graph.Node{
+		{ID: "a::A", Name: "A", Kind: graph.KindFunction, RepoPrefix: "a"},
+		{ID: "b::B", Name: "B", Kind: graph.KindFunction, RepoPrefix: "b"},
+		{ID: "c::C", Name: "C", Kind: graph.KindMethod, RepoPrefix: "c"},
+	}, []*graph.Edge{
+		{From: "a::A", To: "b::B", Kind: graph.EdgeCalls},
+		{From: "b::B", To: "c::C", Kind: graph.EdgeCalls},
+	})
+
+	// Fast counter path: prove readPreviewCountsTx reads generation_row_counts
+	// when ready rather than scanning nodes/edges.
+	if err := s.EnsureRowCounters(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !s.rowCountersReady.Load() {
+		t.Fatal("expected row counters ready after EnsureRowCounters")
+	}
+	if _, err := s.writerDB.ExecContext(t.Context(), `UPDATE `+rowCountsTable+` SET nodes = 30, edges = 20 WHERE view_gen = 0`); err != nil {
+		t.Fatal(err)
+	}
+	var gotNodes, gotEdges int
+	err = s.ReadGraphPreviewTop(t.Context(), graph.PreviewScope{Repos: []string{"a"}}, false, 10, 0,
+		func(n, e int) { gotNodes, gotEdges = n, e },
+		func(graph.Node, int) {}, func(string, string, int) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotNodes != 30 || gotEdges != 20 {
+		t.Fatalf("fast counter totals = (%d,%d), want maintained counter values (30,20)", gotNodes, gotEdges)
+	}
+	cn, ce, err := s.ReadGraphPreviewCounts(t.Context())
+	if err != nil || cn != 30 || ce != 20 {
+		t.Fatalf("ReadGraphPreviewCounts fast = (%d,%d,%v), want (30,20,nil)", cn, ce, err)
+	}
+
+	// Fallback exact count path when row counters are unavailable.
+	s.rowCountersReady.Store(false)
+	gotNodes, gotEdges = 0, 0
+	err = s.ReadGraphPreviewTop(t.Context(), graph.PreviewScope{Repos: []string{"a"}}, false, 10, 0,
+		func(n, e int) { gotNodes, gotEdges = n, e },
+		func(graph.Node, int) {}, func(string, string, int) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotNodes != 3 || gotEdges != 2 {
+		t.Fatalf("fallback totals = (%d,%d), want exact counts (3,2)", gotNodes, gotEdges)
+	}
+	cn, ce, err = s.ReadGraphPreviewCounts(t.Context())
+	if err != nil || cn != 3 || ce != 2 {
+		t.Fatalf("ReadGraphPreviewCounts fallback = (%d,%d,%v), want (3,2,nil)", cn, ce, err)
+	}
+
+	// Dropped counter table resets rowCountersReady and falls back cleanly.
+	s.rowCountersReady.Store(true)
+	if _, err := s.writerDB.ExecContext(t.Context(), `DROP TABLE `+rowCountsTable); err != nil {
+		t.Fatal(err)
+	}
+	cn, ce, err = s.ReadGraphPreviewCounts(t.Context())
+	if err != nil || cn != 3 || ce != 2 || s.rowCountersReady.Load() {
+		t.Fatalf("dropped counter table fallback = (%d,%d,%v,ready=%v), want (3,2,nil,false)", cn, ce, err, s.rowCountersReady.Load())
+	}
+
+	// Cancellation mid-callback normalizes to context.Canceled (not sql.ErrTxDone).
+	ctx, cancel := context.WithCancel(t.Context())
+	err = s.ReadGraphPreviewTop(ctx, graph.PreviewScope{}, false, 10, 0,
+		func(int, int) {},
+		func(graph.Node, int) { cancel() },
+		func(string, string, int) {})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-read cancel: err=%v, want context.Canceled", err)
+	}
+}
+
+func TestReadGraphPreviewTopKindOnlyScopeAndDeterministicTies(t *testing.T) {
+	s := openCatalogStore(t)
+	// Insert tied nodes out of id order; every node has degree 2 in a 6-cycle.
+	order := []string{"n5", "n2", "n4", "n0", "n3", "n1"}
+	nodes := make([]*graph.Node, 0, len(order)+1)
+	edges := make([]*graph.Edge, 0, len(order))
+	for i, id := range order {
+		nodes = append(nodes, &graph.Node{ID: id, Name: id, Kind: graph.KindFunction, RepoPrefix: "r"})
+		next := order[(i+1)%len(order)]
+		edges = append(edges, &graph.Edge{From: id, To: next, Kind: graph.EdgeCalls})
+	}
+	nodes = append(nodes, &graph.Node{ID: "m0", Name: "m0", Kind: graph.KindMethod, RepoPrefix: "r"})
+	s.AddBatch(nodes, edges)
+
+	// Ties at maxNodes must resolve deterministically by id ascending.
+	var picked []string
+	err := s.ReadGraphPreviewTop(t.Context(), graph.PreviewScope{}, false, 3, 0,
+		func(int, int) {},
+		func(n graph.Node, d int) {
+			if d != 2 {
+				t.Errorf("node %s degree = %d, want 2", n.ID, d)
+			}
+			picked = append(picked, n.ID)
+		},
+		func(string, string, int) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(picked, []string{"n0", "n1", "n2"}) {
+		t.Fatalf("tied selection = %v, want [n0 n1 n2]", picked)
+	}
+
+	// Kind-only scope with no matching kind returns empty selection + corpus totals.
+	var totalNodes, totalEdges int
+	var gotAny bool
+	err = s.ReadGraphPreviewTop(t.Context(), graph.PreviewScope{NodeKinds: []string{"interface"}}, false, 10, 0,
+		func(n, e int) { totalNodes, totalEdges = n, e },
+		func(graph.Node, int) { gotAny = true },
+		func(string, string, int) { gotAny = true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAny || totalNodes != 7 || totalEdges != 6 {
+		t.Fatalf("missing-kind scope: gotAny=%v totals=(%d,%d), want false (7,6)", gotAny, totalNodes, totalEdges)
+	}
+
+	// Kind-only visible-set population uses covering index nodes_by_kind.
+	nodeWhere, nodeArgs := graphPreviewNodePredicate(graph.PreviewScope{NodeKinds: []string{"method"}})
+	if _, err := s.db.Exec(`CREATE TEMPORARY TABLE preview_visible (id TEXT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = s.db.Exec(`DROP TABLE IF EXISTS preview_visible`) }()
+	rows, err := s.db.Query(`EXPLAIN QUERY PLAN INSERT INTO preview_visible SELECT id FROM nodes WHERE view_gen = ?1`+nodeWhere, append([]any{int64(0)}, nodeArgs...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan string
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan += detail + "\n"
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan, "nodes_by_kind") {
+		t.Fatalf("kind-only preview_visible insert did not use nodes_by_kind:\n%s", plan)
 	}
 }

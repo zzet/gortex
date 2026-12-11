@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"go.uber.org/zap"
@@ -98,7 +100,7 @@ func TestConstellationBoundsAndRanks(t *testing.T) {
 			g.AddEdge(&graph.Edge{From: fmt.Sprintf("n%04d", i), To: fmt.Sprintf("n%04d", (i+j)%1600), Kind: graph.EdgeCalls})
 		}
 	}
-	corpus, err := readGraphPreview(t.Context(), g, graph.PreviewScope{}, false)
+	corpus, err := readGraphPreview(t.Context(), g, graph.PreviewScope{}, false, false)
 	require.NoError(t, err)
 	s := selectConstellation(t.Context(), corpus, nil, nil)
 	require.NoError(t, err)
@@ -119,7 +121,7 @@ func TestConstellationBoundsAndRanks(t *testing.T) {
 	require.Equal(t, s, s2)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = readGraphPreview(ctx, g, graph.PreviewScope{}, false)
+	_, err = readGraphPreview(ctx, g, graph.PreviewScope{}, false, false)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -179,6 +181,78 @@ func TestGraphPreviewExcludeRepo(t *testing.T) {
 			require.ElementsMatch(t, []string{"a::A", "c::C"}, ids)
 			require.Len(t, result.Edges, 1)
 			require.Equal(t, 3, result.TotalNodes, "totals count the corpus before display filters")
+		})
+	}
+}
+
+// Combining repo/project filters with exclude_repo, empty selections, and
+// kind-only filters must behave identically on memory and sqlite backends.
+func TestGraphPreviewFilterParityAcrossBackends(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	cfgYAML := "projects:\n  ab:\n    repos:\n      - path: /repos/a\n      - path: /repos/b\n  empty:\n    repos: []\n"
+	require.NoError(t, os.WriteFile(cfgPath, []byte(cfgYAML), 0o600))
+	cm, err := config.NewConfigManager(cfgPath)
+	require.NoError(t, err)
+
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			var g graph.Store = graph.New()
+			if backend == "sqlite" {
+				s, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, s.Close()) })
+				g = s
+			}
+			g.AddNode(&graph.Node{ID: "a::A", Name: "A", Kind: graph.KindFunction, RepoPrefix: "a"})
+			g.AddNode(&graph.Node{ID: "b::B", Name: "B", Kind: graph.KindMethod, RepoPrefix: "b"})
+			g.AddNode(&graph.Node{ID: "c::C", Name: "C", Kind: graph.KindFunction, RepoPrefix: "c"})
+			g.AddEdge(&graph.Edge{From: "a::A", To: "b::B", Kind: graph.EdgeCalls, CrossRepo: true})
+			g.AddEdge(&graph.Edge{From: "b::B", To: "c::C", Kind: graph.EdgeCalls, CrossRepo: true})
+
+			h := NewHandler(nil, g, "test", zap.NewNop())
+			h.SetConfigManager(cm)
+
+			cases := []struct {
+				name    string
+				query   string
+				wantIDs []string
+			}{
+				{name: "repo_and_exclude", query: "?repo=a&repo=b&exclude_repo=a", wantIDs: []string{"b::B"}},
+				{name: "project_and_exclude", query: "?project=ab&exclude_repo=a", wantIDs: []string{"b::B"}},
+				{name: "repo_excluded_to_empty", query: "?repo=a&exclude_repo=a", wantIDs: nil},
+				{name: "empty_project", query: "?project=empty", wantIDs: nil},
+				{name: "kind_only", query: "?kind=method", wantIDs: []string{"b::B"}},
+				{name: "kind_only_absent", query: "?kind=interface", wantIDs: nil},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					w := constellationRequest(h, tc.query, "")
+					require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+					var cSnap constellationSnapshot
+					require.NoError(t, json.Unmarshal(w.Body.Bytes(), &cSnap))
+					var cIDs []string
+					for _, n := range cSnap.Nodes {
+						cIDs = append(cIDs, n.ID)
+					}
+					require.ElementsMatch(t, tc.wantIDs, cIDs)
+					require.Equal(t, 3, cSnap.TotalNodes)
+					require.Equal(t, 2, cSnap.TotalEdges)
+
+					r3 := httptest.NewRequest(http.MethodGet, "/v1/graph/3d"+tc.query, nil)
+					w3 := httptest.NewRecorder()
+					h.ServeHTTP(w3, r3)
+					require.Equal(t, http.StatusOK, w3.Code, w3.Body.String())
+					var dSnap graph3DSnapshot
+					require.NoError(t, json.Unmarshal(w3.Body.Bytes(), &dSnap))
+					var dIDs []string
+					for _, n := range dSnap.Nodes {
+						dIDs = append(dIDs, n.ID)
+					}
+					require.ElementsMatch(t, tc.wantIDs, dIDs)
+					require.Equal(t, 3, dSnap.TotalNodes)
+					require.Equal(t, 2, dSnap.TotalEdges)
+				})
+			}
 		})
 	}
 }

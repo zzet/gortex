@@ -149,13 +149,22 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 		}
 	}
 	// Exclusions express a wide selection within the wire limits: the corpus
-	// minus the named repositories, still ranked inside that scope.
+	// minus the named repositories, still ranked inside that scope. When an
+	// explicit repo/project selection is also present, subtract exclusions up
+	// front so both SQLite and in-memory backends enforce the identical filter.
 	excludes := make(map[string]struct{})
 	for _, repo := range q["exclude_repo"] {
 		if repo = strings.TrimSpace(repo); repo != "" {
 			excludes[repo] = struct{}{}
 		}
 	}
+	if repos != nil && len(excludes) > 0 {
+		for repo := range excludes {
+			delete(repos, repo)
+		}
+		clear(excludes)
+	}
+	emptyRepoScope := repos != nil && len(repos) == 0
 	scope := graph.PreviewScope{
 		Repos:        slices.Sorted(maps.Keys(repos)),
 		NodeKinds:    slices.Sorted(maps.Keys(kinds)),
@@ -211,7 +220,7 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 	if hasRevision {
 		start = revision.MutationRevision()
 	}
-	corpus, err := readGraphPreview(r.Context(), h.graph, scope, threeD)
+	corpus, err := readGraphPreview(r.Context(), h.graph, scope, emptyRepoScope, threeD)
 	var snapshot any
 	var view **BaseScopedRider
 	if err == nil {
@@ -297,6 +306,10 @@ type graphPreviewTopReader interface {
 	ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScope, includeCalls bool, maxNodes, perRepoLimit int, size func(int, int), node func(graph.Node, int), edge func(string, string, int)) error
 }
 
+type graphPreviewCountsReader interface {
+	ReadGraphPreviewCounts(ctx context.Context) (int, int, error)
+}
+
 type graphPreviewCorpus struct {
 	nodes []graphPreviewNode
 	edges []constellationEdge
@@ -307,12 +320,20 @@ type graphPreviewCorpus struct {
 	totalEdges  int
 }
 
-func readGraphPreview(ctx context.Context, store graph.Store, scope graph.PreviewScope, threeD bool) (graphPreviewCorpus, error) {
+func readGraphPreview(ctx context.Context, store graph.Store, scope graph.PreviewScope, emptyRepoScope, threeD bool) (graphPreviewCorpus, error) {
 	var corpus graphPreviewCorpus
 	ids := make(map[string]int)
 	// Call flags are cheap per row and every consumer uses them: the 3D scene
 	// highlights calls, and the web UI derives its edge kinds from them.
-	if top, ok := store.(graphPreviewTopReader); ok {
+	if emptyRepoScope {
+		if counts, ok := store.(graphPreviewCountsReader); ok {
+			nodes, edges, err := counts.ReadGraphPreviewCounts(ctx)
+			if err != nil {
+				return graphPreviewCorpus{}, err
+			}
+			return graphPreviewCorpus{totalsKnown: true, totalNodes: nodes, totalEdges: edges}, nil
+		}
+	} else if top, ok := store.(graphPreviewTopReader); ok {
 		// The 3D scene ranks per repository so every repo keeps its own
 		// nodes; the constellation ranks scope-wide.
 		perRepo := 0
@@ -321,9 +342,11 @@ func readGraphPreview(ctx context.Context, store graph.Store, scope graph.Previe
 		}
 		err := top.ReadGraphPreviewTop(ctx, scope, true, constellationNodeLimit, perRepo, func(nodes, edges int) {
 			corpus.totalsKnown, corpus.totalNodes, corpus.totalEdges = true, nodes, edges
-			corpus.nodes = make([]graphPreviewNode, 0, min(nodes, constellationNodeLimit))
-			corpus.edges = make([]constellationEdge, 0, min(edges, constellationEdgeLimit))
-			ids = make(map[string]int, min(nodes, constellationNodeLimit))
+			nodeCap := max(0, min(nodes, constellationNodeLimit))
+			edgeCap := max(0, min(edges, constellationEdgeLimit))
+			corpus.nodes = make([]graphPreviewNode, 0, nodeCap)
+			corpus.edges = make([]constellationEdge, 0, edgeCap)
+			ids = make(map[string]int, nodeCap)
 		}, func(n graph.Node, degree int) {
 			ids[n.ID] = len(corpus.nodes)
 			corpus.nodes = append(corpus.nodes, graphPreviewNode{ID: n.ID, Name: n.Name, Kind: n.Kind, File: n.FilePath, Line: n.StartLine, Repo: n.RepoPrefix, Degree: degree})

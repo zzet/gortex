@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -69,53 +70,147 @@ func graphPreviewNodePredicate(scope graph.PreviewScope) (string, []any) {
 	return b.String(), args
 }
 
+// readPreviewCountsTx reads corpus node and edge totals within tx under ctx:
+// the maintained row counters when ready, falling back to indexed exact counts
+// in the same transaction snapshot.
+func (s *Store) readPreviewCountsTx(ctx context.Context, tx *sql.Tx) (nodes, edges int, err error) {
+	if s.rowCountersReady.Load() {
+		err = tx.QueryRowContext(ctx, `SELECT nodes, edges FROM `+rowCountsTable+` WHERE view_gen = ?`, s.viewGen).Scan(&nodes, &edges)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, 0, ctxErr
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, 0, nil
+		}
+		if err == nil {
+			return nodes, edges, nil
+		}
+		if !isNoSuchTableErr(err) {
+			return 0, 0, err
+		}
+		s.rowCountersReady.Store(false)
+	}
+	nodeSQL := `SELECT COUNT(*) FROM nodes WHERE view_gen = ?`
+	edgeSQL := `SELECT COUNT(*) FROM edges WHERE view_gen = ?`
+	if s.viewGen > baseViewGeneration {
+		nodeSQL = generationNodeCountSQL
+		edgeSQL = generationEdgeCountSQL
+	}
+	if err := tx.QueryRowContext(ctx, nodeSQL, s.viewGen).Scan(&nodes); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, 0, ctxErr
+		}
+		return 0, 0, err
+	}
+	if err := tx.QueryRowContext(ctx, edgeSQL, s.viewGen).Scan(&edges); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, 0, ctxErr
+		}
+		return 0, 0, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, 0, ctxErr
+	}
+	return nodes, edges, nil
+}
+
+// ReadGraphPreviewCounts returns the corpus node and edge totals under ctx
+// without scanning or ranking the graph.
+func (s *Store) ReadGraphPreviewCounts(ctx context.Context) (int, int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	if s.coreless() || s.closed.Load() {
+		return 0, 0, errPreviewRankClosed
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, 0, ctxErr
+		}
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return s.readPreviewCountsTx(ctx, tx)
+}
+
 // ReadGraphPreviewTop builds a bounded preview of the scope: rank its nodes by
 // edge degree in SQL (temp store, no Go-side corpus), hydrate the best ranked
 // nodes until maxNodes pass the kind filter, then read only the edges between
 // them. Memory stays proportional to maxNodes, not the corpus. perRepoLimit > 0
 // switches the selection to the top perRepoLimit nodes of EACH repository (the
 // 3D scene's per-repo groups), still capped at maxNodes overall. size receives
-// the corpus node and edge totals from the store's maintained counters.
+// the corpus node and edge totals from the same snapshot (maintained counters
+// when ready, falling back to exact counts).
 func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScope, includeCalls bool, maxNodes, perRepoLimit int, size func(int, int), node func(graph.Node, int), edge func(string, string, int)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if maxNodes <= 0 {
 		maxNodes = 1
-	}
-	// The degree ranking groups and sorts the corpus's endpoints in SQLite's
-	// temp store. On a large store that scratch is corpus-sized, so it runs on
-	// the store's dedicated ranking connection, whose temp store is on disk:
-	// the shared reader pool keeps its in-memory temp store for hot paths, and
-	// a preview build cannot hold gigabytes of RAM.
-	db, err := s.previewRankDB()
-	if err != nil {
-		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// The in-memory store has only one connection. Fetch the maintained
-	// corpus counters before the ranking transaction takes that connection.
-	size(s.NodeCount(), s.EdgeCount())
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	previewErr := func(err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return err
+	}
+	// The degree ranking groups and sorts the corpus's endpoints in SQLite's
+	// temp store. On a large store that scratch is corpus-sized, so it runs on
+	// the store's dedicated ranking pool, whose temp store is on disk: the
+	// shared reader pool keeps its in-memory temp store for hot paths, and a
+	// preview build cannot hold gigabytes of RAM.
+	db, diskTemp, err := s.previewRankDB()
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
-	nodeWhere, nodeArgs := graphPreviewNodePredicate(scope)
-	// A repo filter's visible-node set feeds both ranking legs; build it once as
-	// a keyed temp table on the ranking connection (disk-backed temp store) so
-	// one index serves both probes instead of a fresh ephemeral index per leg.
-	visibleRef := ``
-	if len(scope.Repos) > 0 || len(scope.ExcludeRepos) > 0 {
-		if _, err := tx.ExecContext(ctx, `CREATE TEMPORARY TABLE preview_visible (id TEXT PRIMARY KEY)`); err != nil {
+	// Coordinate disk-backed temp usage with VACUUM's process-global
+	// temp_store_directory mutation. The shared hold stays held until conn.Close
+	// joins any rollback and closes the physical SQLite connection.
+	if diskTemp {
+		if err := vacuumTempDirectoryGate.RLockContext(ctx); err != nil {
 			return err
 		}
+		defer vacuumTempDirectoryGate.RUnlock()
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return previewErr(err)
+	}
+	defer func() { _ = conn.Close() }()
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return previewErr(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	totalNodes, totalEdges, err := s.readPreviewCountsTx(ctx, tx)
+	if err != nil {
+		return previewErr(err)
+	}
+	size(totalNodes, totalEdges)
+	nodeWhere, nodeArgs := graphPreviewNodePredicate(scope)
+	// A scoped filter's visible-node set feeds both ranking legs; build it once
+	// as a keyed temp table on the ranking connection (disk-backed temp store)
+	// so one index serves both probes instead of a fresh ephemeral index per
+	// leg, and kind-only filters avoid scanning every ranked edge endpoint.
+	visibleRef := ``
+	if len(scope.Repos) > 0 || len(scope.ExcludeRepos) > 0 || len(scope.NodeKinds) > 0 {
+		if _, err := tx.ExecContext(ctx, `CREATE TEMPORARY TABLE preview_visible (id TEXT PRIMARY KEY)`); err != nil {
+			return previewErr(err)
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO preview_visible SELECT id FROM nodes WHERE view_gen = ?1`+nodeWhere, append([]any{s.viewGen}, nodeArgs...)...); err != nil {
-			return err
+			return previewErr(err)
 		}
 		visibleRef = `preview_visible`
 	}
 	rankBody := graphPreviewRankSQL(visibleRef != ``)
-	rankSQL := rankBody + ` ORDER BY deg DESC`
+	rankSQL := rankBody + ` ORDER BY deg DESC, id ASC`
 	// The visible set rides the temp table, so the legs bind no node args.
 	rankArgs := []any{s.viewGen}
 
@@ -135,7 +230,7 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 		SELECT id, kind, name, file_path, start_line, repo_prefix, deg FROM visible WHERE rn <= ? ORDER BY repo_prefix, rn`,
 			append(append(rankArgs, nodeArgs...), perRepoLimit)...)
 		if err != nil {
-			return err
+			return previewErr(err)
 		}
 		err = func() error {
 			defer rows.Close()
@@ -154,17 +249,23 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 			return rows.Err()
 		}()
 		if err != nil {
-			return err
+			return previewErr(err)
 		}
 	} else {
 		rankRows, err := tx.QueryContext(ctx, rankSQL, rankArgs...)
 		if err != nil {
-			return err
+			return previewErr(err)
 		}
-		hydrate := `SELECT id, kind, name, file_path, start_line, repo_prefix FROM nodes WHERE view_gen = ?1 AND id = ?` + nodeWhere
-		hydrateArgs := func(id string) []any { return append([]any{s.viewGen, id}, nodeArgs...) }
 		err = func() error {
 			defer rankRows.Close()
+			hydrateStmt, err := tx.PrepareContext(ctx, `SELECT id, kind, name, file_path, start_line, repo_prefix FROM nodes WHERE view_gen = ?1 AND id = ?`+nodeWhere)
+			if err != nil {
+				return err
+			}
+			defer hydrateStmt.Close()
+			hydrateArgs := make([]any, 2+len(nodeArgs))
+			hydrateArgs[0] = s.viewGen
+			copy(hydrateArgs[2:], nodeArgs)
 			for rankRows.Next() && len(selected) < maxNodes {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -174,8 +275,9 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 				if err := rankRows.Scan(&id, &degree); err != nil {
 					return err
 				}
+				hydrateArgs[1] = id
 				var n graph.Node
-				err := tx.QueryRowContext(ctx, hydrate, hydrateArgs(id)...).Scan(&n.ID, &n.Kind, &n.Name, &n.FilePath, &n.StartLine, &n.RepoPrefix)
+				err := hydrateStmt.QueryRowContext(ctx, hydrateArgs...).Scan(&n.ID, &n.Kind, &n.Name, &n.FilePath, &n.StartLine, &n.RepoPrefix)
 				if err == sql.ErrNoRows {
 					continue // a kind the scope excludes, or an endpoint without a node row
 				}
@@ -188,7 +290,7 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 			return rankRows.Err()
 		}()
 		if err != nil {
-			return err
+			return previewErr(err)
 		}
 		// Degree-zero nodes appear in no ranking row. Fill the remaining budget
 		// in id order so small corpora stay complete; on a large corpus the
@@ -196,11 +298,14 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 		if len(selected) < maxNodes {
 			fillRows, err := tx.QueryContext(ctx, `SELECT id, kind, name, file_path, start_line, repo_prefix FROM nodes WHERE view_gen = ?1`+nodeWhere+` ORDER BY id`, append([]any{s.viewGen}, nodeArgs...)...)
 			if err != nil {
-				return err
+				return previewErr(err)
 			}
 			err = func() error {
 				defer fillRows.Close()
 				for fillRows.Next() && len(selected) < maxNodes {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					var n graph.Node
 					if err := fillRows.Scan(&n.ID, &n.Kind, &n.Name, &n.FilePath, &n.StartLine, &n.RepoPrefix); err != nil {
 						return err
@@ -214,7 +319,7 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 				return fillRows.Err()
 			}()
 			if err != nil {
-				return err
+				return previewErr(err)
 			}
 		}
 	}
@@ -253,13 +358,16 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 				rows, err := tx.QueryContext(ctx, `SELECT e.from_id, e.to_id, `+flagExpr+` FROM edges e
 					WHERE e.view_gen = ?1 AND e.from_id IN (?`+strings.Repeat(",?", len(part)-1)+`) AND e.to_id IN (?`+toMarks+`)`+crossFirst, args...)
 				if err != nil {
-					return err
+					return previewErr(err)
 				}
 				var from, to string
 				var flags int
 				scanErr := func() error {
 					defer rows.Close()
 					for rows.Next() {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
 						if err := rows.Scan(&from, &to, &flags); err != nil {
 							return err
 						}
@@ -272,19 +380,25 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 					return rows.Err()
 				}()
 				if scanErr != nil {
-					return scanErr
+					return previewErr(scanErr)
 				}
 			}
 		}
 	}
-	// Drop the visible-set table BEFORE the commit: the ranking connection is
-	// long-lived, and a drop deferred past tx.Commit fails with ErrTxDone and
-	// leaves the table for the next scoped build to collide with. A failed
-	// build rolls back, which undoes the CREATE.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Drop the visible-set table BEFORE the commit: single-connection/in-memory
+	// stores reuse the connection across calls, and a drop deferred past
+	// tx.Commit fails with ErrTxDone and leaves the table for the next scoped
+	// build to collide with. A failed build rolls back, which undoes the CREATE.
 	if visibleRef != `` {
 		if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS preview_visible`); err != nil {
-			return err
+			return previewErr(err)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return previewErr(err)
+	}
+	return nil
 }
