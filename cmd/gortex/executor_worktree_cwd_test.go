@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -405,5 +406,33 @@ func TestResolveExecutor_BusyCoverageProbeKeepsAskingTheDaemon(t *testing.T) {
 	defer exec.Close()
 	if hs := stub.seenMCPHandshake(); hs.CWD != worktree {
 		t.Fatalf("the call must carry the worktree cwd, daemon saw %q want %q", hs.CWD, worktree)
+	}
+}
+
+// TestWorktreeCWDErrNeverSaysYet pins the hint for a worktree whose family is
+// tracked but serves it no view. The CLI cannot tell a view still being built
+// from one that never will be (a family primary served under another prefix),
+// so the hint must not promise one: it names the diagnostic, keeps the
+// family's reconcile, and never steers toward a destructive repair.
+func TestWorktreeCWDErrNeverSaysYet(t *testing.T) {
+	dir := t.TempDir()
+	mainRepo, worktree := fakeLinkedWorktree(t, dir)
+
+	err := worktreeCWDErr(worktree, worktreeFamily{mainRepo: mainRepo}, mainRepo)
+	if err == nil {
+		t.Fatal("an unserved worktree must produce an error")
+	}
+	msg := err.Error()
+	if regexp.MustCompile(`\byet\b`).MatchString(msg) {
+		t.Fatalf("the hint must not promise a view that may never come: %q", msg)
+	}
+	if regexp.MustCompile(`(?i)\bforget\b`).MatchString(msg) {
+		t.Fatalf("the hint must never suggest a forget: %q", msg)
+	}
+	if !strings.Contains(msg, "gortex repos explain-view "+worktree) {
+		t.Fatalf("the hint must name the diagnostic for the worktree: %q", msg)
+	}
+	if !strings.Contains(msg, "gortex repos reconcile "+mainRepo) {
+		t.Fatalf("the hint must keep the family's reconcile: %q", msg)
 	}
 }
