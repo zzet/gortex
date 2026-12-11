@@ -10,6 +10,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestBatchEvidenceVersionNegotiation(t *testing.T) {
+	s, _ := setupTestServer(t)
+	spec, ok := s.facades.operation("edit", "batch")
+	require.True(t, ok)
+	exact := facadeSchemaMapForTest(t, s.facadeCapability(spec, true)["input_schema"])
+	for _, schema := range []map[string]any{
+		facadeSchemaMapForTest(t, facadeToolDefinition("edit").InputSchema),
+		exact,
+	} {
+		property := schema["properties"].(map[string]any)["commit_evidence"].(map[string]any)
+		require.Equal(t, []any{"v1"}, property["enum"])
+	}
+	req := mcplib.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"commit_evidence": "v2"}
+	result, err := s.handleAtomicBatchEdit(context.Background(), req)
+	require.NoError(t, err)
+	require.True(t, result.IsError)
+	require.Contains(t, viewResultText(t, result), "unsupported commit_evidence")
+}
+
 func TestBatchHandoffOnlyForOriginalWorktreeCommit(t *testing.T) {
 	f := newWorktreeBatchFixture(t)
 	changes := worktreeBatchChanges("New")
@@ -25,7 +45,7 @@ func TestBatchHandoffOnlyForOriginalWorktreeCommit(t *testing.T) {
 		req := mcplib.CallToolRequest{}
 		req.Params.Name, req.Params.Arguments = "edit", args
 		if optIn {
-			req.Params.Meta = mcplib.NewMetaFromMap(map[string]any{batchHandoffMeta: true})
+			args["commit_evidence"] = "v1"
 		}
 		result, err := f.srv.mcpServer.GetTool("edit").Handler(WithSessionCWD(context.Background(), f.primary), req)
 		require.NoError(t, err)
@@ -44,6 +64,7 @@ func TestBatchHandoffOnlyForOriginalWorktreeCommit(t *testing.T) {
 	require.NotNil(t, result.Meta)
 	h, ok := result.Meta.AdditionalFields[batchHandoffMeta].(*batchHandoff)
 	require.True(t, ok)
+	require.Equal(t, "v1", h.Version)
 	require.Equal(t, f.checkoutID, h.CheckoutID)
 	require.Equal(t, f.worktree, h.Root)
 	require.Equal(t, "committed", h.DiskStatus)
@@ -75,7 +96,7 @@ func TestBatchHandoffOnlyForOriginalWorktreeCommit(t *testing.T) {
 }
 
 func TestBatchHandoffLifecycleAndLimits(t *testing.T) {
-	ctx, slot := requestBatchHandoff(context.Background(), mcplib.CallToolRequest{Params: mcplib.CallToolParams{Meta: mcplib.NewMetaFromMap(map[string]any{batchHandoffMeta: true})}})
+	ctx, slot := requestBatchHandoff(context.Background(), mcplib.CallToolRequest{Params: mcplib.CallToolParams{Arguments: map[string]any{"commit_evidence": "v1"}}})
 	r := batchTransactionReceipt{DiskStatus: "committed", Files: []batchTransactionFile{
 		{Path: "created", BeforeAbsent: true, AfterSHA256: digestBatchBytes(nil)},
 		{Path: "deleted", BeforeSHA256: digestBatchBytes(nil), AfterAbsent: true},

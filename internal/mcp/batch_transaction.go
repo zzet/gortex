@@ -1819,6 +1819,9 @@ func (s *Server) finishBatchTransaction(state *batchTransactionState, receipt ba
 
 func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
+	if v, present := args["commit_evidence"]; present && v != batchHandoffVersion {
+		return NewStructuredErrorResult(StructuredError{ErrorCode: ErrCodeInvalidArgument, Message: "unsupported commit_evidence version", Data: map[string]any{"field": "commit_evidence", "accepted_values": []string{batchHandoffVersion}}}), nil
+	}
 	transactionID := batchRequestID(args)
 	if batchStatusRequest(args) {
 		s.noteAcknowledgementParser(ctx, "not_applicable_text_splice")

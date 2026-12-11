@@ -8,8 +8,13 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
-const batchHandoffMeta = "oh-my-pi.dev/committed-file-changes"
+const batchHandoffMeta = "io.github.zzet.gortex/commit-evidence"
+const batchHandoffVersion = "v1"
 const batchHandoffImageLimit = 4 << 20
+
+func batchEvidenceOption() mcp.ToolOption {
+	return mcp.WithString("commit_evidence", mcp.Enum(batchHandoffVersion), mcp.Description("Batch only: request private, original-commit file evidence in result metadata."))
+}
 
 type batchHandoffFile struct {
 	Path   string  `json:"path"`
@@ -19,6 +24,7 @@ type batchHandoffFile struct {
 }
 
 type batchHandoff struct {
+	Version     string             `json:"version"`
 	CheckoutID  string             `json:"checkout_id,omitempty"`
 	Root        string             `json:"checkout_root,omitempty"`
 	Transaction string             `json:"transaction_id"`
@@ -33,7 +39,7 @@ type batchHandoffSlot struct{ data *batchHandoff }
 type batchHandoffKey struct{}
 
 func requestBatchHandoff(ctx context.Context, req mcp.CallToolRequest) (context.Context, *batchHandoffSlot) {
-	if req.Params.Meta == nil || req.Params.Meta.AdditionalFields[batchHandoffMeta] != true {
+	if req.GetArguments()["commit_evidence"] != batchHandoffVersion {
 		return ctx, nil
 	}
 	slot := new(batchHandoffSlot)
@@ -45,7 +51,7 @@ func captureBatchHandoff(ctx context.Context, r batchTransactionReceipt, buffers
 	if slot == nil {
 		return
 	}
-	h := &batchHandoff{CheckoutID: r.CheckoutID, Root: r.CheckoutRoot, Transaction: r.TransactionID, DiskStatus: r.DiskStatus, Files: make([]batchHandoffFile, 0, len(r.Files))}
+	h := &batchHandoff{Version: batchHandoffVersion, CheckoutID: r.CheckoutID, Root: r.CheckoutRoot, Transaction: r.TransactionID, DiskStatus: r.DiskStatus, Files: make([]batchHandoffFile, 0, len(r.Files))}
 	remaining := 2 * batchHandoffImageLimit
 	for _, f := range r.Files {
 		b := buffers[f.Path]

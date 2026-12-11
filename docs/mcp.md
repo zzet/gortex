@@ -527,10 +527,12 @@ the durable transaction. The server allocates one if omitted and includes it in
 the success or `batch_transaction={...}` deadline response. Supply the ID
 before sending the edit if you need to recover from losing the entire reply.
 
-Local selective-commit clients can opt in to a private handoff with
-`params._meta["oh-my-pi.dev/committed-file-changes"] = true`. Only the call
-that actually commits receives this result metadata, even if graph publication
-is pending. It names the transaction, disk status, linked checkout (if any),
+Clients such as IDEs and selective-commit harnesses can request an exact edit
+interval by setting the **tool argument** `commit_evidence: "v1"` on `edit.batch`
+or `batch_edit`. Check the tool’s advertised enum before opting in. Only the
+original committing call receives `result._meta["io.github.zzet.gortex/commit-evidence"]`
+with `version: "v1"`, even while graph publication is pending.
+It names the transaction, disk status, linked checkout (if any),
 and each changed file’s absolute path, original UTF-8 text (`before`, null for
 a creation), and before/after SHA-256 (empty for absence). Verify the original
 and the current disk bytes before recording the edit. Symlinks, non-text and

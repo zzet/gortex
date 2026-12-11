@@ -165,7 +165,7 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 			// keeps expected_sha256 and replace_all discoverable without a
 			// capabilities round trip.
 			mcpgo.WithArray("changes", mcpgo.Description("Batch items by op: edit_file{path,old_string,new_string,replace_all?}, edit_symbol{id,old_source,new_source}. move_file{source,destination,expected_sha256?} and delete_file{path,expected_sha256?} act on whole files."), mcpgo.Items(map[string]any{"type": "object", "additionalProperties": true})),
-			mcpgo.WithBoolean("dry_run"), options, output,
+			mcpgo.WithBoolean("dry_run"), batchEvidenceOption(), options, output,
 		}
 	case "refactor":
 		opts = []mcpgo.ToolOption{
