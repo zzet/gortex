@@ -32,6 +32,9 @@ type startupOptions struct {
 	SeedStore     string
 	NoCheckout    bool
 	ScopeEvidence bool
+	// scopeDeadline replaces startupScopeDeadline when set. It has no flag:
+	// tests widen it so a loaded host cannot cut the captures short.
+	scopeDeadline time.Duration
 }
 
 func bindStartupFlags(f *flag.FlagSet, o *startupOptions) {
@@ -202,7 +205,7 @@ func runStartupBoot(ctx context.Context, o runOptions, p *privateRun, probe *sta
 	var scope *startupScopeObserver
 	scopeReady := false
 	if o.Startup.ScopeEvidence {
-		scope = startStartupScopeObserver(ctx, p, probe, timing.Started)
+		scope = startStartupScopeObserver(ctx, p, probe, timing.Started, o.Startup.scopeDeadline)
 		timing.ScopeEvidence = &scope.evidence
 		defer scope.close()
 	}
