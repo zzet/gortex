@@ -106,6 +106,29 @@ func (b *detectBudget) bound(deadline time.Time) time.Time {
 	return deadline
 }
 
+// fork returns a budget with the same soft deadline and no timings, for a
+// computation shared by several callers.
+func (b *detectBudget) fork() *detectBudget {
+	return &detectBudget{soft: b.soft, timings: make(map[string]time.Duration, len(detectPhases)), lastEnd: time.Now()}
+}
+
+// absorb adds another budget's phase timings and budget hits to b.
+func (b *detectBudget) absorb(other *detectBudget) {
+	other.mu.Lock()
+	timings := make(map[string]time.Duration, len(other.timings))
+	for phase, d := range other.timings {
+		timings[phase] = d
+	}
+	hits := append([]string(nil), other.hits...)
+	other.mu.Unlock()
+	for phase, d := range timings {
+		b.add(phase, d)
+	}
+	for _, phase := range hits {
+		b.hit(phase)
+	}
+}
+
 // record adds a phase's elapsed time.
 func (b *detectBudget) record(phase string, started time.Time) {
 	b.add(phase, time.Since(started))

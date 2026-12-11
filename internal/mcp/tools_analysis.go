@@ -456,15 +456,33 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		}
 		diff = files
 	}
-	var unjoined []string
+	comp := &detectComputation{diff: diff}
+	var coalesced bool
+	var coalescedAge time.Duration
 	if reader != nil {
-		joined, rest, err := s.detectLower(ctx, budget, reader, repoPrefix, diff)
+		// The symbol join and impact walk are shared with identical calls
+		// already running (detect_singleflight.go).
+		key, shareable := s.detectFlightKeyFor(ctx, checkoutScoped, repoRoot, repoPrefix, scope, baseRef, freshness.requireFresh, diff)
+		var err error
+		comp, coalesced, coalescedAge, err = s.detectComputeShared(ctx, budget, key, shareable, detectComputeInput{
+			reader: reader, repoPrefix: repoPrefix, diff: diff,
+			canonical: !checkoutScoped, keys: keys, deadline: deadline, freshness: freshness,
+		})
 		if err != nil {
 			return detectDiffError(err, repoRoot), nil
 		}
-		diff, unjoined = joined, rest
+		diff = comp.diff
 	}
+	unjoined := comp.unjoined
 	loweringTruncated := len(unjoined) > 0
+	// Only a call that joined another's computation says so; the caller that
+	// started it answers exactly as an unshared call does.
+	markCoalesced := func(result map[string]any) {
+		if coalesced {
+			result["coalesced"] = true
+			result["coalesced_age_ms"] = coalescedAge.Milliseconds()
+		}
+	}
 
 	changedFiles := diff.ChangedFiles
 	if changedFiles == nil {
@@ -532,8 +550,12 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 			result["risk"] = "UNKNOWN"
 			result["complete"] = false
 			result["summary"] = fmt.Sprintf("%d changed file(s); symbol mapping stopped at its time budget before any symbol was joined — see unjoined_files", len(changedFiles))
+			if comp.waitCut {
+				result["summary"] = fmt.Sprintf("%d changed file(s); this call joined an identical detect still running, which did not finish before this call's deadline — see unjoined_files", len(changedFiles))
+			}
 			markLowering(result)
 		}
+		markCoalesced(result)
 		return respond(result)
 	}
 
@@ -543,21 +565,24 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		symbolIDs[i] = cs.ID
 	}
 	if !checkoutScoped {
-		// The walk reads the changed symbols' callers, and an edit outside
-		// the diff (a staged or compare scope leaves the working tree out)
-		// can be changing those. They share what is left of the budget.
-		label = label.merge(s.awaitRelationFreshness(ctx, symbolIDs, keys, deadline))
+		// The walk waited for edits that can change the changed symbols'
+		// callers (detectCompute). A call that joined another's walk also
+		// labels what is lagging now, in its own scope.
+		label = label.merge(comp.walkLabel)
+		if coalesced {
+			label = label.merge(s.freshnessFor(ctx, "relations", symbolIDs, keys))
+		}
 		if freshness.requireFresh && label.state != "" {
 			return label.requireFreshError(), nil
 		}
 	}
-
-	walkCtx, waits := withImpactCoordinationWaits(impactWalkContext(ctx, freshness))
-	impact, enrichment, err := s.analyzeDiffImpactBudget(walkCtx, budget, symbolIDs)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+	impact, enrichment := comp.impact, comp.enrichment
+	if impact == nil {
+		// Only a require_fresh walk stops before impact, and the label check
+		// above has refused it; keep the refusal if that ever changes.
+		return label.requireFreshError(), nil
 	}
-	if !checkoutScoped && waits.cutShort() && ctx.Err() == nil {
+	if !checkoutScoped && comp.cutShort && ctx.Err() == nil {
 		label = label.publicationPending()
 		if freshness.requireFresh {
 			return label.requireFreshError(), nil
@@ -594,6 +619,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		detectResult["boundaries"] = impact.Boundaries[:min(detectMaxBoundaries, len(impact.Boundaries))]
 	}
 	markLowering(detectResult)
+	markCoalesced(detectResult)
 	applyImpactDepthPaging(detectResult, impact.ByDepth,
 		req.GetBool("summary_only", false),
 		req.GetInt("offset", 0),
@@ -648,7 +674,10 @@ func (s *Server) logDetect(repo, scope string, result map[string]any, hits []str
 		zap.Any("risk", result["risk"]),
 		zap.Any("counts", result["counts"]),
 		zap.Strings("budget_hits", hits),
-		zap.Any("timings_ms", timings))
+		zap.Any("timings_ms", timings),
+		zap.Any("coalesced", result["coalesced"]),
+		zap.Int64("flights_started", s.detectFlights.started.Load()),
+		zap.Int64("calls_coalesced", s.detectFlights.coalesced.Load()))
 }
 
 // tryImpactAnalysisSnapshots reads optional cached enrichments without waiting
