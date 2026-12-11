@@ -29,8 +29,10 @@ const (
 const coldStartSessionID = "gortex-cold-start"
 
 // ColdStartInstructionsSuffix is appended to the instructions the stdio proxy
-// serves while the daemon is unavailable.
-const ColdStartInstructionsSuffix = "The Gortex daemon is unavailable or starting; the tool list refreshes on notifications/tools/list_changed once it connects."
+// serves while the daemon is unavailable. An initialize-era host keeps these
+// instructions for the whole session, so the line must stay true once the
+// daemon connects.
+const ColdStartInstructionsSuffix = "Gortex started without its daemon. A tool call that fails with -32098 means the daemon is starting or unavailable; retry it, and re-read the tool list on notifications/tools/list_changed."
 
 // ColdStartCatalog answers the metadata requests of one MCP client session
 // while no daemon is connected: initialize, server/discover, tools/list,

@@ -55,7 +55,7 @@ Once `gortex mcp` is relaying to the daemon, it keeps the MCP host's stdio conne
 | Request | Answer |
 |---|---|
 | `ping` | `{}` |
-| `initialize`, `server/discover`, `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list` | Answered by the proxy from a catalogue built the way the daemon builds its own, with real schemas: the session's surface from `GORTEX_TOOLS` / `--tools`, over the global config's `mcp.tools` and `GORTEX_MCP_TOOLS_*`. The instructions end with a line saying the daemon is unavailable or starting. Results of 2026-07-28 requests carry `ttlMs: 0`. |
+| `initialize`, `server/discover`, `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list` | Answered by the proxy from a catalogue built the way the daemon builds its own, with real schemas: the session's surface from `GORTEX_TOOLS` / `--tools`, over the global config's `mcp.tools` and `GORTEX_MCP_TOOLS_*`. The instructions end with a line saying the session started without the daemon, that `-32098` means it is starting or unavailable, and to re-read the list on `notifications/tools/list_changed`. Results of 2026-07-28 requests carry `ttlMs: 0`. |
 | `subscriptions/listen` | Acknowledged by the proxy, see [2026-07-28 sessions](#2026-07-28-sessions). |
 | `tools/call` and any other request | `-32098` at once, `retryable: true`. The request also triggers an immediate reconnect attempt, at most one per 250 ms. |
 | Notifications, and replies to daemon requests | Dropped. Stderr gets one line per kind per minute. |

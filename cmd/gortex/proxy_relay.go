@@ -774,7 +774,11 @@ func (s *proxyRelayState) handoff(result proxyDialResult) error {
 	s.install(result.client)
 	s.daemonInstance = result.client.Ack.DaemonInstance
 	logProxyConnection(s.stderr, result.client, !firstConnect)
+	modern := s.modernSession()
 	for _, frame := range result.prelude {
+		if modern && proxyUnsolicitedNotification(frame) {
+			continue
+		}
 		if err := s.writeHost(frame); err != nil {
 			return err
 		}
@@ -1645,6 +1649,29 @@ func proxyFrameSubscriptionFilter(frame []byte) mcpgo.SubscriptionFilter {
 	}
 	_ = json.Unmarshal(frame, &envelope)
 	return envelope.Params.Notifications
+}
+
+// proxyUnsolicitedNotification reports whether a daemon frame is a change
+// notification without a subscription id. During a restore the daemon does
+// not know yet that the session is on 2026-07-28 and broadcasts such
+// notifications; a 2026-07-28 host never opted in to them.
+func proxyUnsolicitedNotification(frame []byte) bool {
+	var envelope struct {
+		Method string `json:"method"`
+		Params struct {
+			Meta map[string]json.RawMessage `json:"_meta"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(frame, &envelope) != nil {
+		return false
+	}
+	switch envelope.Method {
+	case "notifications/tools/list_changed", "notifications/prompts/list_changed",
+		"notifications/resources/list_changed", "notifications/resources/updated":
+		_, tagged := envelope.Params.Meta[mcpgo.MetaKeySubscriptionID]
+		return !tagged
+	}
+	return false
 }
 
 // proxyFilterNarrower reports whether established lacks a notification type

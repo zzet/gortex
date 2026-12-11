@@ -414,6 +414,10 @@ func TestRelayModernSessionGetsNoUnsolicitedNotifications(t *testing.T) {
 	if !jsonFrameMethod(restore, "server/discover") || testFrameHasID(restore, "1") {
 		t.Fatalf("restore frame = %s, want server/discover under a restore id", restore)
 	}
+	// A broadcast during the restore, before the daemon knows the session
+	// is on 2026-07-28, carries no subscription id and must not reach the
+	// host.
+	daemonB.send(t, `{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`)
 	daemonB.reply(t, restore, `{"supportedVersions":["2026-07-28"]}`)
 	waitForLockedBuffer(t, relay.stderr, "reconnected to daemon")
 
