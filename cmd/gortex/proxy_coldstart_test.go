@@ -13,11 +13,12 @@ import (
 )
 
 // withTestColdStart gives a test relay the cold-start catalogue of a session
-// with no forwarded tool preference under the shipped tool policy.
+// with no forwarded tool preference under the shipped tool policy. The
+// catalogue is built before the relay starts, so the two-second backstops
+// measure the relay, not the build.
 func withTestColdStart(cfg *proxyRelayConfig) {
-	cfg.coldStart = func() *gortexmcp.ColdStartCatalog {
-		return gortexmcp.NewColdStartCatalog("", "", gortexmcp.ToolPolicyConfig{Preset: "core", Mode: "defer", ProvenanceKnown: true})
-	}
+	catalog := gortexmcp.NewColdStartCatalog("", "", gortexmcp.ToolPolicyConfig{Preset: "core", Mode: "defer", ProvenanceKnown: true})
+	cfg.coldStart = func() *gortexmcp.ColdStartCatalog { return catalog }
 }
 
 // gatedTestDial is a dialer whose attempts block until the test ends. entered
@@ -193,5 +194,65 @@ func TestRelayStartupHoldExpiryAnswersInOrder(t *testing.T) {
 	testResultObject(t, relay.next(t), "4")
 	if gate.returned.Load() {
 		t.Fatal("the held frames were answered only after the dial attempt returned")
+	}
+}
+
+// A panic in the cold-start catalogue costs the host its cold answers, not
+// its MCP connection: metadata requests get the retryable -32098, stderr
+// says why, and the relay keeps answering.
+func TestRelayColdCatalogPanicFallsBackToUnavailable(t *testing.T) {
+	gate := newGatedTestDial(t)
+	relay := startTestRelayWith(t, nil, gate.dial, testProxyTimings(), func(cfg *proxyRelayConfig) {
+		cfg.coldStart = func() *gortexmcp.ColdStartCatalog { panic("broken hook") }
+	})
+
+	relay.send(t, testInitializeFrame)
+	data := requireTestError(t, relay.next(t), "1", proxyDaemonUnavailableCode)
+	if data["retryable"] != true {
+		t.Fatalf("data = %v, want retryable", data)
+	}
+	waitForLockedBuffer(t, relay.stderr, "cold-start catalogue build failed (panic: broken hook)")
+
+	relay.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
+	requireTestError(t, relay.next(t), "2", proxyDaemonUnavailableCode)
+	relay.send(t, `{"jsonrpc":"2.0","id":3,"method":"ping"}`)
+	requireTestResult(t, relay.next(t), "3")
+}
+
+// The cold-start catalogue is built off the relay goroutine. While it
+// builds, the relay keeps taking daemon connections: a daemon that arrives
+// first receives the held initialize as the host sent it, and the host gets
+// the daemon's own answer.
+func TestRelayDaemonArrivingDuringCatalogBuildGetsHeldFrames(t *testing.T) {
+	client, fake := newTestProxyDaemon(t, "daemon-a")
+	queue := &testDialQueue{}
+	building := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	var buildOnce sync.Once
+	relay := startTestRelayWith(t, nil, queue.dial, testProxyTimings(), func(cfg *proxyRelayConfig) {
+		cfg.coldStart = func() *gortexmcp.ColdStartCatalog {
+			buildOnce.Do(func() { close(building) })
+			<-release
+			return nil
+		}
+	})
+
+	relay.send(t, testInitializeFrame)
+	select {
+	case <-building:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the initialize did not start the catalogue build")
+	}
+	queue.push(client)
+
+	initialize := fake.next(t)
+	if !testFrameHasID(initialize, "1") || peekFrameMethod(initialize) != "initialize" {
+		t.Fatalf("first frame at the daemon = %s, want the host's initialize", initialize)
+	}
+	fake.reply(t, initialize, `{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"gortex","version":"daemon"}}`)
+	result := testResultObject(t, relay.next(t), "1")
+	if !strings.Contains(string(result["serverInfo"]), `"daemon"`) {
+		t.Fatalf("initialize result = %v, want the daemon's own", result)
 	}
 }

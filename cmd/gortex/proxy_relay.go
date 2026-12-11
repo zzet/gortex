@@ -101,20 +101,33 @@ type proxyRelayState struct {
 	timings   proxyTimings
 	dialer    *proxyDialer
 
-	// coldStart builds catalog, the cold-start catalogue, on first use.
-	coldStart func() *gortexmcp.ColdStartCatalog
-	catalog   *gortexmcp.ColdStartCatalog
+	// coldStart builds catalog, the cold-start catalogue. The build runs
+	// off the relay goroutine, started by the first metadata request that
+	// arrives with no daemon; catalogReady delivers it. catalogFailed is set
+	// when the build or an answer panicked: metadata requests then get
+	// -32098 like any other request.
+	coldStart       func() *gortexmcp.ColdStartCatalog
+	catalog         *gortexmcp.ColdStartCatalog
+	catalogBuilding bool
+	catalogReady    chan proxyCatalogBuild
+	catalogFailed   bool
+	// catalogWait is set while host frames wait in held for the build.
+	// catalogSkip is set when a full queue ended the wait: until the build
+	// lands, metadata requests are answered without the catalogue.
+	catalogWait bool
+	catalogSkip bool
 	// coldAnswered is set once the host has a list or handshake answer from
 	// the catalogue, so the first connect tells it to read the list again.
 	coldAnswered bool
 
-	// holding is set from a cold start until the first connect attempt
-	// resolves or the oldest held frame has waited the startup hold. Host
-	// frames are queued in arrival order meanwhile, so a daemon that is
-	// about to answer gets the real initialize.
-	holding   bool
-	held      [][]byte
-	holdTimer *time.Timer
+	// startupHolding is set from a cold start until the first connect
+	// attempt resolves or the oldest held frame has waited the startup
+	// hold. Host frames are queued in held in arrival order while it or
+	// catalogWait is set (see holding), so a daemon that is about to answer
+	// gets the real initialize.
+	startupHolding bool
+	held           [][]byte
+	holdTimer      *time.Timer
 
 	client *daemon.Client
 	// connGen identifies the current connection; daemon events carry the
@@ -252,6 +265,7 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) erro
 		dialer:        newProxyDialer(cfg.handshake, dial, cfg.timings),
 		coldStart:     cfg.coldStart,
 		events:        make(chan proxyDaemonEvent, 16),
+		catalogReady:  make(chan proxyCatalogBuild, 1),
 		pending:       make(map[string]*proxyPendingRequest),
 		sessionWrites: make(map[string]bool),
 		dropLogged:    make(map[string]time.Time),
@@ -264,7 +278,7 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) erro
 		state.install(cfg.initial)
 		state.daemonInstance = cfg.initial.Ack.DaemonInstance
 	} else {
-		state.holding = state.timings.startupHold > 0
+		state.startupHolding = state.timings.startupHold > 0
 		state.requestConnect()
 	}
 
@@ -281,7 +295,7 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) erro
 				}
 				return event.err
 			}
-			if state.holding {
+			if state.holding() {
 				if err := state.hold(event.frame); err != nil {
 					return err
 				}
@@ -300,17 +314,26 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) erro
 			if err := state.handleDialResult(result); err != nil {
 				return err
 			}
-			if state.holding {
-				// The first attempt resolved: forward the held frames to
-				// the daemon, or answer them as unavailable.
-				if err := state.releaseHold(); err != nil {
-					return err
-				}
+			// The first attempt resolved, and a connected daemon answers
+			// metadata itself: forward the held frames to the daemon, or
+			// answer them as unavailable.
+			state.startupHolding = false
+			if state.client != nil {
+				state.catalogWait = false
+			}
+			if err := state.settleHold(); err != nil {
+				return err
+			}
+
+		case build := <-state.catalogReady:
+			if err := state.finishCatalog(build); err != nil {
+				return err
 			}
 
 		case <-timerChan(state.holdTimer):
 			state.holdTimer = nil
-			if err := state.releaseHold(); err != nil {
+			state.startupHolding = false
+			if err := state.settleHold(); err != nil {
 				return err
 			}
 
@@ -356,35 +379,59 @@ func (s *proxyRelayState) stopTimers() {
 	}
 }
 
-// hold queues a host frame during the startup hold. The hold for every
-// frame ends when the oldest has waited startupHold; a full queue ends it
-// at once.
+// holding reports whether host frames are queued instead of handled: during
+// the startup hold, or while a metadata request waits for the cold-start
+// catalogue.
+func (s *proxyRelayState) holding() bool {
+	return s.startupHolding || s.catalogWait
+}
+
+// hold queues a host frame. The startup hold for every frame ends when the
+// oldest has waited startupHold; the catalogue wait ends when the build
+// lands. A full queue ends both at once.
 func (s *proxyRelayState) hold(frame []byte) error {
 	if len(s.held) >= proxyStartupQueueMax {
+		s.startupHolding = false
+		if s.catalogWait {
+			s.catalogWait = false
+			s.catalogSkip = true
+		}
 		if err := s.releaseHold(); err != nil {
 			return err
 		}
 		return s.handleHostFrame(frame)
 	}
 	s.held = append(s.held, frame)
-	if s.holdTimer == nil {
+	if s.startupHolding && s.holdTimer == nil {
 		s.holdTimer = time.NewTimer(s.timings.startupHold)
 	}
 	return nil
 }
 
-// releaseHold ends the startup hold and handles the held frames in arrival
-// order: forwarded when a daemon is connected, otherwise answered as
-// unavailable (metadata requests from the cold-start catalogue).
+// settleHold handles the held frames once nothing holds them any more.
+func (s *proxyRelayState) settleHold() error {
+	if s.holding() || len(s.held) == 0 {
+		return nil
+	}
+	return s.releaseHold()
+}
+
+// releaseHold handles the held frames in arrival order: forwarded when a
+// daemon is connected, otherwise answered as unavailable (metadata requests
+// from the cold-start catalogue). A frame that starts a wait for the
+// catalogue is queued again, and every frame after it with it.
 func (s *proxyRelayState) releaseHold() error {
-	s.holding = false
 	if s.holdTimer != nil {
 		s.holdTimer.Stop()
 		s.holdTimer = nil
 	}
 	held := s.held
 	s.held = nil
-	for _, frame := range held {
+	for i, frame := range held {
+		if s.holding() {
+			s.held = append(s.held, held[i:]...)
+			return nil
+		}
 		if err := s.handleHostFrame(frame); err != nil {
 			return err
 		}
@@ -398,9 +445,16 @@ func (s *proxyRelayState) handleHostFrame(frame []byte) error {
 			return s.writeHost(reply)
 		}
 	}
+	original := frame
 	frame = stampClientCWD(frame, liveClientCWD(s.clientCWD))
 	// The one parse of this frame on the relay; everything below reads it.
 	parsed := parseProxyHostFrame(frame)
+	if s.waitForCatalog(parsed) {
+		// Held before anything is recorded, so handling it later counts
+		// it once.
+		s.held = append(s.held, original)
+		return nil
+	}
 	s.noteProtocolFrame(frame, parsed)
 	s.noteListenCancel(parsed)
 	if parsed.method == "subscriptions/listen" {
@@ -458,17 +512,106 @@ func (s *proxyRelayState) answerDisconnected(frame []byte, method string, pendin
 	return s.writeUnavailable(pending.id, s.outageCause(), true, false)
 }
 
+// waitForCatalog reports whether a host request must wait for the
+// cold-start catalogue: it is a metadata request, no daemon is connected,
+// and the catalogue is not built yet. It starts the build and the wait.
+func (s *proxyRelayState) waitForCatalog(parsed proxyHostFrame) bool {
+	if s.client != nil || s.mismatch != nil || s.coldStart == nil || s.catalog != nil ||
+		s.catalogFailed || s.catalogSkip || !parsed.idOK || !gortexmcp.ColdStartMethod(parsed.method) {
+		return false
+	}
+	s.startCatalogBuild()
+	s.catalogWait = true
+	return true
+}
+
+// proxyCatalogBuild is the outcome of one cold-start catalogue build.
+type proxyCatalogBuild struct {
+	catalog *gortexmcp.ColdStartCatalog
+	err     error
+	took    time.Duration
+}
+
+// startCatalogBuild builds the cold-start catalogue on its own goroutine, so
+// host frames, daemon frames and the dialer's handover keep moving while it
+// registers every tool.
+func (s *proxyRelayState) startCatalogBuild() {
+	if s.catalogBuilding {
+		return
+	}
+	s.catalogBuilding = true
+	build, ready := s.coldStart, s.catalogReady
+	go func() { ready <- buildProxyColdCatalog(build) }()
+}
+
+// buildProxyColdCatalog runs build and turns a panic into an error, so a
+// broken catalogue costs the host its cold answers, not its MCP connection.
+func buildProxyColdCatalog(build func() *gortexmcp.ColdStartCatalog) (result proxyCatalogBuild) {
+	started := time.Now()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			result = proxyCatalogBuild{err: fmt.Errorf("panic: %v", recovered)}
+		}
+		result.took = time.Since(started)
+	}()
+	result.catalog = build()
+	if result.catalog == nil {
+		result.err = errors.New("the build returned no catalogue")
+	}
+	return result
+}
+
+// finishCatalog takes the finished build and handles the frames that waited
+// for it.
+func (s *proxyRelayState) finishCatalog(build proxyCatalogBuild) error {
+	s.catalogBuilding = false
+	s.catalogWait = false
+	s.catalogSkip = false
+	if build.err != nil {
+		s.failCatalog("build", build.err)
+	} else {
+		s.catalog = build.catalog
+		if s.stderr != nil {
+			fmt.Fprintf(s.stderr, "[gortex mcp] daemon unavailable; cold-start catalogue built in %s\n", build.took.Round(time.Millisecond))
+		}
+	}
+	return s.settleHold()
+}
+
+// failCatalog retires the cold-start catalogue for the rest of the process:
+// a panic in it is not transient. Metadata requests then get -32098.
+func (s *proxyRelayState) failCatalog(stage string, cause error) {
+	s.catalog = nil
+	s.catalogFailed = true
+	if s.stderr != nil {
+		fmt.Fprintf(s.stderr, "[gortex mcp] cold-start catalogue %s failed (%v); metadata requests get -32098 until the daemon connects\n", stage, cause)
+	}
+}
+
+// answerProxyColdCatalog asks the catalogue for a reply and turns a panic
+// into an error.
+func answerProxyColdCatalog(catalog *gortexmcp.ColdStartCatalog, frame []byte) (reply []byte, ok bool, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			reply, ok, err = nil, false, fmt.Errorf("panic: %v", recovered)
+		}
+	}()
+	reply, ok = catalog.Answer(frame)
+	return reply, ok, nil
+}
+
 // answerCold answers a metadata request from the cold-start catalogue.
-// answered is false when there is no catalogue or it does not answer the
-// method.
+// answered is false when there is no catalogue, it does not answer the
+// method, or it failed.
 func (s *proxyRelayState) answerCold(frame []byte, method string) (answered bool, err error) {
-	if s.coldStart == nil || !gortexmcp.ColdStartMethod(method) {
+	if s.catalog == nil || !gortexmcp.ColdStartMethod(method) {
 		return false, nil
 	}
-	if s.catalog == nil {
-		s.catalog = s.coldStart()
+	reply, ok, answerErr := answerProxyColdCatalog(s.catalog, frame)
+	if answerErr != nil {
+		s.failCatalog("answer", answerErr)
+		return false, nil
 	}
-	reply, ok := s.catalog.Answer(frame)
 	if !ok {
 		return false, nil
 	}
