@@ -200,6 +200,9 @@ func readbackReferenceCorrect(endpoint string, raw json.RawMessage, image readba
 		if _, ok := editProbeExactNotFound(raw, readbackReferenceID(image, target)); ok {
 			return true
 		}
+		if _, ok := editProbeTypedRemoval(raw, readbackReferenceID(image, target)); ok {
+			return true
+		}
 		b, isError, ok := readbackReferenceBody(raw)
 		if !ok || !isError && endpoint == "source" {
 			return false
