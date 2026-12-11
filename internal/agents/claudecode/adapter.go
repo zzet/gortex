@@ -165,7 +165,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 
 	// 3. Hooks in .claude/settings.local.json — merge with healing.
 	if env.InstallHooks {
-		hookAction, err := InstallHookWithMode(w, filepath.Join(env.Root, ".claude", "settings.local.json"), env.HookMode, opts)
+		hookAction, err := InstallProjectHook(w, env.Root, env.Home, env.HookMode, opts)
 		if err != nil {
 			logWarn(w, "could not install hook: %v", err)
 		}
@@ -268,6 +268,17 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 		// new user-level one. Drop them.
 		if _, err := removeGlobalHooks(w, userSettingsLocalPath(env.Home), opts); err != nil {
 			logWarn(w, "could not remove legacy hooks from settings.local.json: %v", err)
+		}
+
+		// The reverse order of #2154: a project that already carries a Stop
+		// hook will now run both. Report it as a result warning (the install
+		// CLI hides adapter chatter behind its progress UI) rather than edit a
+		// project file from a machine-wide install. Checked after the legacy
+		// cleanup so a stale $HOME settings.local.json does not trigger it.
+		if env.Root != "" {
+			if dup := stopHookElsewhere(userSettingsPath(env.Home), projectSettingsPaths(env.Root)); dup != "" {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("a Gortex Stop hook is also installed in %s; Claude Code will run both and report diagnostics twice — remove the Stop entry from that file.", dup))
+			}
 		}
 	}
 
