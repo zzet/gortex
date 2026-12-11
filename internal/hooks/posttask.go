@@ -36,11 +36,12 @@ type PostTaskInput struct {
 
 // runPostTask handles a Stop hook invocation with the raw stdin bytes.
 // It runs diagnostics on any changed symbols (dead-code, test targets,
-// guards, contract violations) and injects the findings as
-// additionalContext so the agent self-corrects before handing off.
+// guards, contract violations) and injects the findings as informational
+// additionalContext.
 //
 // Degrades silently when: the bridge is unreachable, there are no
-// changes, or stop_hook_active is true.
+// changes, the session was already given the same report,
+// GORTEX_HOOK_STOP_DIAGNOSTICS=off, or stop_hook_active is true.
 func runPostTask(data []byte, port int) {
 	runPostTaskWith(data, port, claudeStopBriefing)
 }
@@ -109,10 +110,22 @@ func postTaskFindings(input PostTaskInput, port int) (claimCheck, briefing strin
 	if claimCheck = localizationClaimCheck(input); claimCheck != "" {
 		return claimCheck, ""
 	}
-	return "", buildPostTaskBriefing(port, sessionScope{
+	return "", stopBriefing(port, sessionScope{
 		SessionID: input.SessionID,
 		CWD:       firstNonEmpty(input.CWD, loadHookCWD()),
 	})
+}
+
+// stopBriefing is the end-of-turn diagnostics briefing every host shares. It
+// is empty when the user opted out, when there is nothing to report, and when
+// the session was already given this exact report: Stop fires after every
+// turn, and an unchanged report repeated each time is noise the agent tends
+// to answer, which costs a turn per stop.
+func stopBriefing(port int, scope sessionScope) string {
+	if stopDiagnosticsDisabled() {
+		return ""
+	}
+	return gateStopReport(scope.SessionID, buildPostTaskReport(port, scope))
 }
 
 // changedSymbol is one entry of detect_changes' changed_symbols list.
@@ -223,7 +236,7 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 	}
 	var sb strings.Builder
 	sb.WriteString(heading + "\n\n")
-	sb.WriteString(line + " —" + why + " symbol-level diagnostics are skipped; run detect_changes again before handoff.\n")
+	sb.WriteString(line + " —" + why + " symbol-level diagnostics are skipped until the graph catches up; detect_changes reports them then.\n")
 	if len(files) > 0 {
 		sb.WriteString("\nChanged files:\n")
 		const show = 10
@@ -318,8 +331,28 @@ func renderUnattributedFiles(files []string, capped bool) string {
 	return out + "\n"
 }
 
-// buildPostTaskBriefing runs diagnostics on the changes this session made and
-// returns a compact markdown summary. Returns empty string when there's
+// stopReport is a Stop briefing split where the repeat gate needs it: the
+// session-scoped body, the repo-wide contract section (which repeats across
+// unrelated turns, so it is shown once until it changes) and the closing note.
+// All three are empty when there is nothing to report.
+type stopReport struct {
+	Body      string
+	Contracts string
+	Footer    string
+}
+
+// text assembles the full briefing.
+func (r stopReport) text() string {
+	return r.Body + r.Contracts + r.Footer
+}
+
+// riskNote qualifies the risk tier: detect_changes and explain_change_impact
+// grade it from caller fan-in of the touched symbols, so a widely used file
+// reads CRITICAL with nothing wrong in it.
+const riskNote = " (from caller fan-in, not a finding)"
+
+// buildPostTaskReport runs diagnostics on the changes this session made and
+// returns them as a compact markdown report. The report is empty when there's
 // nothing to report or the bridge is unreachable.
 //
 // detect_changes answers about the whole working tree, so on a shared checkout
@@ -328,19 +361,22 @@ func renderUnattributedFiles(files []string, capped bool) string {
 // diagnostics below run over this session's symbols only, and the remainder is
 // named rather than dropped. When the session cannot be identified at all the
 // briefing falls back to the whole tree and labels itself as such.
-func buildPostTaskBriefing(port int, scope sessionScope) string {
+//
+// The wording is informational on purpose: the report lands after the agent
+// has finished its turn, and an imperative there reads as a new instruction.
+func buildPostTaskReport(port int, scope sessionScope) stopReport {
 	changes, answered := detectChangeSet(port)
 	if answered && changes == nil {
-		return ""
+		return stopReport{}
 	}
 	if briefing, lagging := laggingChangesBriefing("## Gortex Working-Tree Diagnostics", scope, changes); lagging {
-		return briefing
+		return stopReport{Body: briefing}
 	}
 
 	if len(changes.ChangedSymbols) == 0 {
 		// No indexed symbols touched — skip silently. The agent doesn't need
 		// a post-task briefing when nothing meaningful changed in the graph.
-		return ""
+		return stopReport{}
 	}
 
 	attr := attributeChanges(scope, changes)
@@ -351,7 +387,7 @@ func buildPostTaskBriefing(port int, scope sessionScope) string {
 			// Every dirty file belongs to somebody else. Say nothing: Stop
 			// fires at the end of every turn, so a session reading code beside
 			// an editing sibling would otherwise get the same notice each time.
-			return ""
+			return stopReport{}
 		}
 		symbols = attr.OwnedSymbols
 		risk = ownedRisk(port, changedSymbolIDs(symbols), changes.Risk,
@@ -365,21 +401,21 @@ func buildPostTaskBriefing(port int, scope sessionScope) string {
 	if attr.Attributed {
 		// Only now is "post-task" a true description of the content.
 		sb.WriteString("## Gortex Post-Task Diagnostics\n\n")
-		fmt.Fprintf(&sb, "**Your edits this session:** %d symbol(s) across %d file(s) in %s — risk `%s`.\n\n",
-			len(symbols), len(attr.OwnedFiles), briefingScope(changes.Repo, changes.RepoRoot), risk)
+		fmt.Fprintf(&sb, "**Your edits this session:** %d symbol(s) across %d file(s) in %s — risk `%s`%s.\n\n",
+			len(symbols), len(attr.OwnedFiles), briefingScope(changes.Repo, changes.RepoRoot), risk, riskNote)
 		sb.WriteString(renderUnattributedFiles(attr.Unattributed, attr.Capped))
 	} else {
 		sb.WriteString("## Gortex Working-Tree Diagnostics\n\n")
-		fmt.Fprintf(&sb, "**Measured:** %d symbol(s) across %d file(s) with %s in %s — aggregate risk `%s`.\n\n",
+		fmt.Fprintf(&sb, "**Measured:** %d symbol(s) across %d file(s) with %s in %s — aggregate risk `%s`%s.\n\n",
 			len(symbols), len(changes.ChangedFiles), postTaskScopePhrase,
-			briefingScope(changes.Repo, changes.RepoRoot), risk)
+			briefingScope(changes.Repo, changes.RepoRoot), risk, riskNote)
 		sb.WriteString("**Scope:** whole working tree. Gortex does not attribute these changes to a session — " +
 			"this is a diff of everything uncommitted, not a record of your work. Anything left by another agent, " +
 			"a parallel session on this same checkout, or an earlier turn is included below. " +
 			"Untracked (never `git add`ed) files are invisible to this check entirely.\n\n")
 	}
 
-	// Test targets — what to run.
+	// Test targets — what covers the changed symbols.
 	if tests := renderTestTargets(port, idsCSV); tests != "" {
 		sb.WriteString("### Tests Covering These Symbols\n\n")
 		sb.WriteString(tests)
@@ -418,27 +454,29 @@ func buildPostTaskBriefing(port int, scope sessionScope) string {
 		sb.WriteString(flags)
 		sb.WriteString("\n")
 	}
+	report := stopReport{Body: sb.String()}
 
 	// Contract mismatches. `contracts check` has no id filter, so this
 	// section stays repo-wide even when everything above is session-scoped —
 	// label it rather than drop a real signal or imply it is yours.
 	if contracts := renderContractMismatches(port); contracts != "" {
+		heading := "### API Contract Issues\n\n"
 		if attr.Attributed {
-			sb.WriteString("### API Contract Issues (repo-wide, not attributed to this session)\n\n")
-		} else {
-			sb.WriteString("### API Contract Issues\n\n")
+			heading = "### API Contract Issues (repo-wide, not attributed to this session)\n\n"
 		}
-		sb.WriteString(contracts)
-		sb.WriteString("\n")
+		report.Contracts = heading + contracts + "\n"
 	}
 
 	if attr.Attributed {
-		sb.WriteString("_Run the tests above and resolve any flagged item in your own changes before handoff._\n")
+		report.Footer = "_For information: these are the tests and checks Gortex links to your uncommitted edits. " +
+			"No reply is needed, and if these tests already passed there is nothing to do. This report repeats only " +
+			"when your edits or its findings change._\n"
 	} else {
-		sb.WriteString("_Cross-check each finding against the edits you actually made this turn: act on the ones " +
-			"that match, ignore the rest. Do not investigate or \"fix\" changes you did not make._\n")
+		report.Footer = "_For information: this covers the whole working tree, so some entries may not be your " +
+			"edits. Only the ones that match changes you made this session concern you; leave changes you did not " +
+			"make alone. No reply is needed. This report repeats only when the tree or its findings change._\n"
 	}
-	return sb.String()
+	return report
 }
 
 // buildMutationBriefing is the focused PostToolUse pipeline for mutations that

@@ -54,17 +54,24 @@ type startupScopeObserver struct {
 	evidence startupScopeEvidence
 	probe    *startupProbe
 	cwd      probeCWD
-	ctx      context.Context
-	cancel   context.CancelFunc
-	workers  sync.WaitGroup
+	// ctx carries the evidence calls. Each one is bounded by its own
+	// deadline, so close never needs to cancel it to make them return.
+	ctx    context.Context
+	cancel context.CancelFunc
+	// The wait for the serving marker is the only open-ended step.
+	serving     context.Context
+	stopServing context.CancelFunc
+	workers     sync.WaitGroup
 }
 
 func startStartupScopeObserver(ctx context.Context, p *privateRun, probe *startupProbe, started time.Time) *startupScopeObserver {
 	ctx, cancel := context.WithCancel(ctx)
+	serving, stopServing := context.WithCancel(ctx)
 	primary := p.Repos[0]
 	_, symbol, _ := strings.Cut(primary.Corpus.Symbol, "::")
 	s := &startupScopeObserver{
-		ctx: ctx, cancel: cancel, probe: probe, cwd: probeCWD{Role: "primary", Dir: primary.Path, File: primary.File},
+		ctx: ctx, cancel: cancel, serving: serving, stopServing: stopServing,
+		probe: probe, cwd: probeCWD{Role: "primary", Dir: primary.Path, File: primary.File},
 		evidence: startupScopeEvidence{Root: primary.Path, Socket: p.Socket, PID: p.process.Process.Pid,
 			Stderr: filepath.Base(p.stderr.Name()), File: primary.File, Pattern: regexp.QuoteMeta(symbol)},
 	}
@@ -75,13 +82,20 @@ func startStartupScopeObserver(ctx context.Context, p *privateRun, probe *startu
 	return s
 }
 
+// close runs when the boot ends, a fixed window after readiness. A Grep issued
+// at readiness can still be running then (#2136). Canceling it would kill the
+// hook and lose the readiness side of the evidence, so close stops only the
+// open-ended serving wait and lets every bounded call return its answer: the
+// Grep hooks within startupCallTimeout, the MCP captures within
+// startupScopeDeadline.
 func (s *startupScopeObserver) close() {
-	s.cancel()
+	s.stopServing()
 	s.workers.Wait()
+	s.cancel()
 }
 
 func (s *startupScopeObserver) observeServing(stderr *os.File, started time.Time) {
-	raw, at, err := awaitStartupServing(s.ctx, stderr, s.evidence.Socket, started)
+	raw, at, err := awaitStartupServing(s.serving, stderr, s.evidence.Socket, started)
 	if err != nil {
 		s.evidence.ServingError = err.Error()
 		return
