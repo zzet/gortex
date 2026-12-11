@@ -772,6 +772,7 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 				MaxCachedGenerations: conf.Views.MaxCachedGenerations,
 				MaxBytesPerGraph:     conf.Views.MaxBytesPerGraph,
 			},
+			SupersededChainRetention: conf.Views.SupersededChainRetention,
 			// Idle worktrees park their build loop, then release their
 			// layers.
 			Idle: indexer.IdleCheckoutConfig{

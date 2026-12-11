@@ -108,6 +108,10 @@ type CheckoutLifecycleConfig struct {
 	// RefViews bounds how much ref-view payload the store keeps. A zero value
 	// takes the shipped defaults.
 	RefViews RefViewRetention
+	// SupersededChainRetention is how many replaced dedicated base chains per
+	// graph survive the retirement sweep. Zero takes the shipped window, a
+	// negative value keeps none, a positive one is the window.
+	SupersededChainRetention int
 	// LazyWorktrees keeps a linked worktree discovered at runtime dormant until
 	// it is selected, the same way the startup inventory is always deferred.
 	// The GORTEX_WORKTREE_LAZY_ACTIVATION env var overrides it either way.
@@ -519,26 +523,27 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 	}
 	transitionCtx, cancelTransitions := context.WithCancel(context.Background())
 	l := &CheckoutLifecycle{
-		analysis:               newLifecycleAnalysisLane(),
-		mi:                     cfg.MultiIndexer,
-		cfgMgr:                 cfg.ConfigManager,
-		logger:                 logger,
-		now:                    now,
-		buildingRecoveryCutoff: now().Unix(),
-		idleCfg:                cfg.Idle,
-		leases:                 cfg.ViewLeases,
-		coordinators:           map[string]*CheckoutCoordinator{},
-		coordinatorHeads:       map[string]checkoutHeadIdentity{},
-		coordinatorActivating:  map[string]struct{}{},
-		initialInventoryTaken:  map[string]bool{},
-		started:                map[string][]*CheckoutCoordinator{},
-		owed:                   map[int64]struct{}{},
-		familyRetries:          map[string]familyRetry{},
-		refViewRetention:       cfg.RefViews.withDefaults(),
-		indexBarrier:           cfg.indexBarrier,
-		transitionCtx:          transitionCtx,
-		cancelTransitions:      cancelTransitions,
-		transitionRuns:         map[string]*modeTransitionRun{},
+		analysis:                 newLifecycleAnalysisLane(),
+		mi:                       cfg.MultiIndexer,
+		cfgMgr:                   cfg.ConfigManager,
+		logger:                   logger,
+		now:                      now,
+		buildingRecoveryCutoff:   now().Unix(),
+		idleCfg:                  cfg.Idle,
+		leases:                   cfg.ViewLeases,
+		coordinators:             map[string]*CheckoutCoordinator{},
+		coordinatorHeads:         map[string]checkoutHeadIdentity{},
+		coordinatorActivating:    map[string]struct{}{},
+		initialInventoryTaken:    map[string]bool{},
+		started:                  map[string][]*CheckoutCoordinator{},
+		owed:                     map[int64]struct{}{},
+		familyRetries:            map[string]familyRetry{},
+		refViewRetention:         cfg.RefViews.withDefaults(),
+		supersededChainRetention: cfg.SupersededChainRetention,
+		indexBarrier:             cfg.indexBarrier,
+		transitionCtx:            transitionCtx,
+		cancelTransitions:        cancelTransitions,
+		transitionRuns:           map[string]*modeTransitionRun{},
 	}
 	// The env override wins over the config-file setting either way, so a
 	// worktree-heavy tree can opt every discovered worktree into dormancy — or
