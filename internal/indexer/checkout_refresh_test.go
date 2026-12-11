@@ -247,6 +247,21 @@ type checkoutRefreshTestCommittedError struct{ checkoutRefreshTestCodedError }
 
 func (checkoutRefreshTestCommittedError) Committed() bool { return true }
 
+func TestCheckoutRefreshRearmsPendingTicketAfterWALRefusal(t *testing.T) {
+	// The demand wake has been consumed and periodic polling is off.
+	c := &CheckoutCoordinator{lifetime: t.Context(), signal: make(chan struct{}, 1), refreshHighWater: 1, refreshWaiters: map[uint64]*checkoutRefreshRequest{1: {ticket: &CheckoutRefreshTicket{}, done: make(chan MutationResult, 1)}}}
+	err := fmt.Errorf("%w: %w", store_sqlite.ErrWarmupWALPressure, context.DeadlineExceeded)
+	c.completeCheckoutRefreshTickets(t.Context(), 1, CheckoutCycle{Err: err})
+	if c.checkoutRefreshHighWater() != 1 || checkoutCycleFailureClass(err) != "wal_pressure" {
+		t.Fatal("pressure must retain the ticket and its own cause")
+	}
+	select {
+	case <-c.signal:
+	default:
+		t.Fatal("no quiet-window wake to finish the pending edit")
+	}
+}
+
 func TestCheckoutRefreshDoesNotRetryPermanentSQLiteFailures(t *testing.T) {
 	if retryableCheckoutRefreshError(fmt.Errorf("committed: %w", checkoutRefreshTestCommittedError{checkoutRefreshTestCodedError(5)})) {
 		t.Fatal("committed storage error was retried")

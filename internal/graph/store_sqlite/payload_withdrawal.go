@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -39,62 +41,93 @@ func (w *PayloadWithdrawal) done() bool {
 	return len(w.Files)+len(w.NodeIDs)+len(w.Edges)+len(w.AddNodes)+len(w.AddEdges) == 0
 }
 
+// WithdrawalSession spans every separation phase of one private build.
+// Like its cursors it is single-writer. The builder settles the producer
+// with the rest of its declarations, after all phases and masks succeed.
+type WithdrawalSession struct {
+	*Store
+	producer  string
+	marked    bool
+	remaining time.Duration
+	// AfterCommit runs outside the gate, after the cursor advances.
+	AfterCommit func(*Store) error
+}
+
+const withdrawalWaitBudget = 500 * time.Millisecond
+
+type checkoutWithdrawalKey struct{}
+
+// WithCheckoutWithdrawalLane marks a refresh that owns the interactive lane
+// through separation. A producer blocked on WAL headroom cannot itself be
+// the edit that prevents the reclaim from giving it that headroom.
+func WithCheckoutWithdrawalLane(ctx context.Context) context.Context {
+	return context.WithValue(ctx, checkoutWithdrawalKey{}, true)
+}
+
+const withdrawalReason = "private context withdrawal"
+
+// NewWithdrawalSession binds the build's existing syntax producer. Its
+// building row doubles as a durable publication fence, not a resume cursor.
+func (s *Store) NewWithdrawalSession(producer string) *WithdrawalSession {
+	return &WithdrawalSession{Store: s, producer: producer, remaining: withdrawalWaitBudget}
+}
+
+// Both waits happen without a transaction or write gate. Spend a single
+// allowance across all slices, not a new timeout for each path or phase.
+func (d *WithdrawalSession) admit(ctx context.Context) error {
+	started := time.Now()
+	if d.CompetingWriteWanted() {
+		yieldToEditWritersWhile(ctx, d.CompetingWriteWanted, d.remaining)
+	}
+	wait := max(0, d.remaining-time.Since(started))
+	err := d.awaitWarmupWAL(ctx, wait)
+	d.remaining = max(0, d.remaining-time.Since(started))
+	return err
+}
+
 // WithdrawPayload drains committed slices. On interruption the caller can
 // resume with the same cursor while it still owns the building generation.
 // It must never recompute the frontier from a partially withdrawn graph.
-func (s *Store) WithdrawPayload(ctx context.Context, w *PayloadWithdrawal) error {
+func (d *WithdrawalSession) WithdrawPayload(ctx context.Context, w *PayloadWithdrawal) error {
+	// Keep a source's index pages together across the bounded commits.
+	// The snapshot is in insertion order, which can alternate sources on
+	// every edge. Reorder only the private deletion list, never the graph.
+	if w.owner == nil && len(w.Edges) > withdrawalBudget {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		slices.SortFunc(w.Edges, func(a, b *graph.Edge) int {
+			if a.From != b.From {
+				return strings.Compare(a.From, b.From)
+			}
+			return strings.Compare(a.To, b.To)
+		})
+	}
 	for !w.done() {
-		if err := s.withdrawPayloadSlice(ctx, w, withdrawalBudget); err != nil {
-			return fmt.Errorf("withdraw generation %d: %w", s.viewGen, err)
+		if err := d.withdrawPayloadSlice(ctx, w, withdrawalBudget); err != nil {
+			return fmt.Errorf("withdraw generation %d: %w", d.viewGen, err)
 		}
 	}
 	return ctx.Err()
 }
 
-func (s *Store) withdrawPayloadSlice(ctx context.Context, w *PayloadWithdrawal, budget int) error {
-	if !s.managedPayloadGeneration || (w.owner != nil && w.owner != s) {
+func (d *WithdrawalSession) withdrawPayloadSlice(ctx context.Context, w *PayloadWithdrawal, budget int) error {
+	s := d.Store
+	if !s.managedPayloadGeneration || d.producer == "" || (w.owner != nil && w.owner != s) {
 		return fmt.Errorf("%w: withdrawal requires its managed building generation", ErrCatalogInvalidValue)
 	}
-	if err := ctx.Err(); err != nil {
+	if err := d.admit(ctx); err != nil {
 		return err
-	}
-	// The generation bulk window holds a checkpoint lease. Below the ceiling
-	// the reclaim cannot override it, so do not park at the earlier warmup mark.
-	if _, ceiling := s.walReclaimBounds(); ceiling > 0 && s.dbPath != "" {
-		ready := func() bool {
-			size := s.walReclaimPolicyBytes(s.dbPath + "-wal")
-			if size < ceiling {
-				return true
-			}
-			// The ordinary lease override itself yields to an interactive
-			// build. Waiting for it while owning BOTH the lease and that lane
-			// would stall the build until timeout. Only the hard-cap attempt
-			// can override both. Recheck on each wake; never bypass the gate.
-			if !s.cycleYieldEnabled() || !s.buildLaneBusy() {
-				return false
-			}
-			c := &s.backgroundCheckpoint
-			c.mu.Lock()
-			ownsLease := c.boundGeneration == s.viewGen
-			c.mu.Unlock()
-			if !ownsLease {
-				return false
-			}
-			s.walReclaim.mu.Lock()
-			mark := s.walReclaim.bulkEditMark
-			s.walReclaim.mu.Unlock()
-			return size < mark
-		}
-		if err := s.waitForWALReclaim(ctx, retirementWALWaitMax, ready); err != nil {
-			return fmt.Errorf("waiting for WAL reclaim: %w", err)
-		}
 	}
 	next := *w
 	next.owner = s
-	if len(w.Edges)+len(w.NodeIDs)+len(w.Files) > 0 {
-		if err := s.withdrawRows(ctx, &next, budget); err != nil {
+	// Even an add-only provider phase needs a durable fence before its first
+	// AddBatch. Normally the first delete installs it in the same commit.
+	if !d.marked || len(w.Edges)+len(w.NodeIDs)+len(w.Files) > 0 {
+		if err := d.withdrawRows(ctx, &next, budget); err != nil {
 			return err
 		}
+		d.marked = true
 	} else {
 		n := min(len(w.AddNodes), budget/withdrawalNodeCost)
 		e := min(len(w.AddEdges), budget-n*withdrawalNodeCost)
@@ -104,10 +137,14 @@ func (s *Store) withdrawPayloadSlice(ctx context.Context, w *PayloadWithdrawal, 
 		next.AddNodes, next.AddEdges = w.AddNodes[n:], w.AddEdges[e:]
 	}
 	*w = next
+	if d.AfterCommit != nil {
+		return d.AfterCommit(s)
+	}
 	return nil
 }
 
-func (s *Store) withdrawRows(ctx context.Context, next *PayloadWithdrawal, budget int) error {
+func (d *WithdrawalSession) withdrawRows(ctx context.Context, next *PayloadWithdrawal, budget int) error {
+	s := d.Store
 	if err := s.writeMu.LockContext(ctx); err != nil {
 		return err
 	}
@@ -120,6 +157,13 @@ func (s *Store) withdrawRows(ctx context.Context, next *PayloadWithdrawal, budge
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if !d.marked {
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO generation_producer_completeness
+ (view_gen,producer,state,reason) VALUES (?,?,?,?)`, s.viewGen, d.producer, string(ProducerStateBuilding), withdrawalReason); err != nil {
+			return err
+		}
+		budget--
+	}
 	changed := false
 	for len(next.Edges) > 0 && budget > 0 {
 		n := min(len(next.Edges), budget, exactEdgeRemoveChunkSize)
@@ -182,6 +226,9 @@ func (s *Store) withdrawRows(ctx context.Context, next *PayloadWithdrawal, budge
 	}
 	if err := s.commitConstantInput(tx, constants); err != nil {
 		return err
+	}
+	if !d.marked {
+		s.constantInputCounter(s.viewGen).Add(1)
 	}
 	if invalidate {
 		s.analysisGenerationPresent = s.analysisLatchRemaining

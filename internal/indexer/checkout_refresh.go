@@ -530,6 +530,13 @@ func (c *CheckoutCoordinator) completeCheckoutRefreshTickets(ctx context.Context
 		return
 	}
 	if out.Err != nil {
+		if len(owed) > 0 && errors.Is(out.Err, store_sqlite.ErrWarmupWALPressure) {
+			// This attempt consumed the ticket's demand wake. No file change
+			// or periodic poll is guaranteed to wake it again. Leave the ticket
+			// pending and retry through the quiet window, not a tight demand loop.
+			c.signalWindow("checkout refresh waiting for WAL headroom", false)
+			return
+		}
 		if retryableCheckoutRefreshError(out.Err) && c.lifetimeContext().Err() == nil {
 			return
 		}

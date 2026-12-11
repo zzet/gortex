@@ -106,7 +106,7 @@ func pruneRedundantPathless(ctx context.Context, corpus contextCorpus, base Laye
 	if len(pruned) == 0 {
 		return 0, 0, nil, nil
 	}
-	if handle, ok := corpus.(*store_sqlite.Store); ok {
+	if handle, ok := corpus.(*store_sqlite.WithdrawalSession); ok {
 		// A recorded edge would be restored; leave it in place. Only the
 		// unpathed outgoing rows proven identical below are redundant.
 		var remove []*graph.Edge

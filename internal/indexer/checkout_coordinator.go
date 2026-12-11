@@ -1687,6 +1687,9 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) {
 		c.reportCheckoutCycle(ctx, through, out)
 		return
 	}
+	if priority == ViewBuildInteractive {
+		ctx = store_sqlite.WithCheckoutWithdrawalLane(ctx)
+	}
 	out := c.reconcile(ctx)
 	if errors.Is(out.Err, ErrFamilyNotAdmitted) {
 		// A detached import's re-queue found readiness revoked: a deferral the

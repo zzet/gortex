@@ -38,6 +38,7 @@ func TestPayloadWithdrawalCommittedFrontiers(t *testing.T) {
 	require.NoError(t, err)
 	const budget = 8
 	w, keep := withdrawalFixture(t, h, 25)
+	d := h.NewWithdrawalSession("graph.syntax")
 	var values []graph.ConstantValueRow
 	var bindings []graph.SemanticBindingType
 	for i := 1; i <= 21; i++ {
@@ -47,14 +48,15 @@ func TestPayloadWithdrawalCommittedFrontiers(t *testing.T) {
 	require.NoError(t, h.BulkSetConstantValues(payloadRepo, values))
 	require.NoError(t, h.ReplaceSemanticBindingTypes(payloadRepo, bindings))
 	w.AddEdges = []*graph.Edge{{From: payloadKept, To: payloadAdded, Kind: graph.EdgeCalls, FilePath: payloadKeptFile, Line: 100}}
-	require.ErrorIs(t, s.WithdrawPayload(ctx, &w), ErrCatalogInvalidValue)
-	require.ErrorIs(t, s.AtGeneration(id).WithdrawPayload(ctx, &w), ErrCatalogInvalidValue)
+	require.ErrorIs(t, s.NewWithdrawalSession("graph.syntax").WithdrawPayload(ctx, &w), ErrCatalogInvalidValue)
+	require.ErrorIs(t, s.AtGeneration(id).NewWithdrawalSession("graph.syntax").WithdrawPayload(ctx, &w), ErrCatalogInvalidValue)
 	// Abort after the edge DELETE but before the node DELETE can commit.
 	_, err = s.writerDB.Exec(`CREATE TRIGGER stop_withdraw BEFORE DELETE ON nodes BEGIN SELECT RAISE(ABORT,'stop withdrawal'); END`)
 	require.NoError(t, err)
 	before := w
-	require.ErrorContains(t, h.withdrawPayloadSlice(ctx, &w, 32), "stop withdrawal")
+	require.ErrorContains(t, d.withdrawPayloadSlice(ctx, &w, 32), "stop withdrawal")
 	require.Equal(t, before, w)
+	require.Zero(t, countAtGeneration(t, s, "generation_producer_completeness", id))
 	require.Len(t, h.GetOutEdges(payloadRemoved), 25)
 	_, err = s.writerDB.Exec(`DROP TRIGGER stop_withdraw`)
 	require.NoError(t, err)
@@ -73,7 +75,7 @@ func TestPayloadWithdrawalCommittedFrontiers(t *testing.T) {
 		beforeMark := s.WALWriteMark()
 		var a WriterAttribution
 		a.BindStore(s)
-		AttributeWriterWrites(&a, func() { err = h.withdrawPayloadSlice(ctx, &w, budget) })
+		AttributeWriterWrites(&a, func() { err = d.withdrawPayloadSlice(ctx, &w, budget) })
 		require.NoError(t, err)
 		snapshot := a.Snapshot()
 		if snapshot.Available {
@@ -97,7 +99,7 @@ func TestPayloadWithdrawalCommittedFrontiers(t *testing.T) {
 			saved := w
 			stopped, cancel := context.WithCancel(ctx)
 			cancel()
-			require.ErrorIs(t, h.WithdrawPayload(stopped, &w), context.Canceled)
+			require.ErrorIs(t, d.WithdrawPayload(stopped, &w), context.Canceled)
 			require.Equal(t, saved, w)
 		}
 	}
@@ -127,6 +129,7 @@ func TestPayloadWithdrawalPressureAndAbandon(t *testing.T) {
 			id, h, err := s.BeginPayloadGeneration(ctx, payloadRequest())
 			require.NoError(t, err)
 			w, _ := withdrawalFixture(t, h, fan)
+			dSession := h.NewWithdrawalSession("graph.syntax")
 			_, err = s.checkpointWALOnce(ctx, "TRUNCATE")
 			require.NoError(t, err)
 			pin, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -138,7 +141,7 @@ func TestPayloadWithdrawalPressureAndAbandon(t *testing.T) {
 			const ceiling = 4096
 			s.walReclaim.update(func(st *WALReclaimStats) { st.CeilingBytes = ceiling })
 			before := s.WALWriteMark()
-			require.NoError(t, h.withdrawPayloadSlice(ctx, &w, 1))
+			require.NoError(t, dSession.withdrawPayloadSlice(ctx, &w, 2))
 			d := WALWrittenBetween(before, s.WALWriteMark())
 			require.True(t, d.Valid)
 			require.Greater(t, d.Bytes, int64(ceiling))
@@ -149,7 +152,7 @@ func TestPayloadWithdrawalPressureAndAbandon(t *testing.T) {
 			blocked, stop := context.WithCancel(ctx)
 			defer stop()
 			done := make(chan error, 1)
-			go func() { done <- h.withdrawPayloadSlice(blocked, &w, 4) }()
+			go func() { done <- dSession.withdrawPayloadSlice(blocked, &w, 4) }()
 			require.Eventually(t, func() bool { return s.walReclaimRequestedAt.Load() != 0 }, time.Second, time.Millisecond)
 			require.NoError(t, s.AddBatchCheckedContext(ctx, []*graph.Node{{ID: payloadKept, Kind: graph.KindFunction, Name: "foreground"}}, nil))
 			stop()
@@ -161,11 +164,11 @@ func TestPayloadWithdrawalPressureAndAbandon(t *testing.T) {
 			_, err = s.checkpointWALOnce(ctx, "TRUNCATE")
 			require.NoError(t, err)
 			require.Zero(t, s.WALWriteMark().MxFrame)
-			require.NoError(t, h.withdrawPayloadSlice(ctx, &w, 4))
+			require.NoError(t, dSession.withdrawPayloadSlice(ctx, &w, 4))
 			require.NoError(t, s.Catalog().FailViewGeneration(ctx, id, "cancelled", ViewGenerationBuilding))
 			_, err = s.checkpointWALOnce(ctx, "TRUNCATE")
 			require.NoError(t, err)
-			require.ErrorIs(t, h.WithdrawPayload(ctx, &w), ErrPayloadGenerationSealed)
+			require.ErrorIs(t, dSession.WithdrawPayload(ctx, &w), ErrPayloadGenerationSealed)
 			route, ok, err := s.Catalog().GetCheckoutRoute(ctx, payloadCheckoutID)
 			require.NoError(t, err)
 			require.True(t, ok)
@@ -180,8 +183,7 @@ func TestPayloadWithdrawalInteractiveBulkAdmission(t *testing.T) {
 	t.Setenv("GORTEX_SQLITE_WAL_CHECKPOINT_CYCLE_DEFER_MS", "100")
 	s := openPayloadStore(t)
 	stopStoreBackgroundReaders(s)
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	id, h, err := s.BeginPayloadGeneration(ctx, payloadRequest())
 	require.NoError(t, err)
 	opened, err := h.BeginGenerationBulkLoad(id)
@@ -189,18 +191,69 @@ func TestPayloadWithdrawalInteractiveBulkAdmission(t *testing.T) {
 	require.True(t, opened)
 	defer func() { s.SetBuildLaneBusy(nil); require.NoError(t, h.EndGenerationBulkLoadFor(id)) }()
 	w, keep := withdrawalFixture(t, h, 25)
+	d := h.NewWithdrawalSession("graph.syntax")
 	s.SetBuildLaneBusy(func() bool { return true })
-	s.walReclaim.update(func(st *WALReclaimStats) { st.CeilingBytes = 4096; s.walReclaim.bulkEditMark = 1 << 30 })
-	require.Greater(t, s.walReclaimPolicyBytes(s.dbPath+"-wal"), int64(4096))
-	require.NoError(t, h.withdrawPayloadSlice(ctx, &w, 8))
-	require.Len(t, h.GetOutEdges(payloadRemoved), 17)
+	// The live mark alone is crossed. Neither the physical allocation limit
+	// nor the old bulk ceiling/hard cap could refuse this slice.
+	const ceiling = 1 << 30
+	s.walReclaim.update(func(st *WALReclaimStats) { st.ThresholdBytes = 4096; st.CeilingBytes = ceiling })
+	require.GreaterOrEqual(t, s.retirementLogBytes(), int64(4096))
+	require.Less(t, walFileSize(s.dbPath+"-wal"), int64(ceiling/2))
+	ticket := s.AnnounceCheckoutRefresh()
+	defer ticket()
+	done := make(chan error, 1)
+	go func() { done <- d.withdrawPayloadSlice(WithCheckoutWithdrawalLane(ctx), &w, 8) }()
+	require.Eventually(t, func() bool { return s.warmupWALWaiters.Load() > 0 && !s.buildLaneBusy() }, time.Second, time.Millisecond, "a blocked checkout must not veto its own checkpoint")
+	release := s.AnnounceWrite()
+	require.True(t, s.buildLaneBusy(), "a different writer still wins")
+	release()
+	err = <-done
+	require.True(t, s.buildLaneBusy(), "the lane exception leaked beyond the wait")
+	require.ErrorIs(t, err, ErrWarmupWALPressure)
+	require.NoError(t, ctx.Err())
+	require.Len(t, h.GetOutEdges(payloadRemoved), 25)
 	require.Len(t, h.GetInEdges(payloadRemoved), len(keep))
-	// The hard cap still stops the next transaction with both gates held.
-	s.walReclaim.update(func(*WALReclaimStats) { s.walReclaim.bulkEditMark = 4096 })
-	deadline, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+	require.Zero(t, countAtGeneration(t, s, "generation_producer_completeness", id))
+}
+
+func TestPayloadWithdrawalSharesWaitAcrossPhases(t *testing.T) {
+	s := openPayloadStore(t)
+	stopStoreBackgroundReaders(s)
+	ctx := t.Context()
+	_, h, err := s.BeginPayloadGeneration(ctx, payloadRequest())
+	require.NoError(t, err)
+	w, _ := withdrawalFixture(t, h, 16)
+	d := h.NewWithdrawalSession("graph.syntax")
+	// Hold a real writer announcement until the caller cancels. No slice
+	// may commit while it is standing down, even with no writer on the gate.
+	release := s.AnnounceWrite()
+	defer release()
+	short, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	err = d.withdrawPayloadSlice(short, &w, 8)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotErrorIs(t, err, ErrWarmupWALPressure)
+	require.Len(t, h.GetOutEdges(payloadRemoved), 16)
+	release()
+	// The checkout waiting for this publication must not block itself.
+	ticket := s.AnnounceCheckoutRefresh()
+	defer ticket()
+	own, stop := context.WithTimeout(ctx, 150*time.Millisecond)
 	defer stop()
-	require.ErrorIs(t, h.withdrawPayloadSlice(deadline, &w, 8), context.DeadlineExceeded)
-	require.Len(t, h.GetOutEdges(payloadRemoved), 17)
+	require.NoError(t, d.withdrawPayloadSlice(own, &w, 8))
+	require.Len(t, h.GetOutEdges(payloadRemoved), 9)
+	// A pinned WAL allocation can refuse a later phase even when the live
+	// log is below its mark. Exhaust a short allowance and try a fresh cursor.
+	s.walReclaim.update(func(st *WALReclaimStats) { st.ThresholdBytes = 1 << 30; st.CeilingBytes = 2*s.retirementLogBytes() - 1 })
+	d.remaining = 10 * time.Millisecond
+	err = d.WithdrawPayload(ctx, &w)
+	require.ErrorIs(t, err, ErrWarmupWALPressure)
+	require.Zero(t, d.remaining)
+	next := PayloadWithdrawal{AddEdges: []*graph.Edge{{From: payloadKept, To: payloadAdded, Kind: graph.EdgeCalls, FilePath: payloadKeptFile}}}
+	err = d.WithdrawPayload(ctx, &next)
+	require.ErrorIs(t, err, ErrWarmupWALPressure)
+	require.Empty(t, h.GetInEdges(payloadAdded))
+	require.Zero(t, s.warmupWALWaiters.Load())
 }
 
 // BenchmarkPayloadWithdrawal times the ready-to-publish tail over the same
@@ -222,8 +275,9 @@ func BenchmarkPayloadWithdrawal(b *testing.B) {
 					id, h, err := s.BeginPayloadGeneration(b.Context(), req)
 					require.NoError(b, err)
 					w, keep := withdrawalFixture(b, h, fan)
+					d := h.NewWithdrawalSession("graph.syntax")
 					require.NoError(b, h.SetFileMasks([]FileMask{{RepoPrefix: payloadRepo, FilePath: payloadRemovedFile, Mode: OwnershipContext}, {RepoPrefix: payloadRepo, FilePath: payloadKeptFile, Mode: OwnershipReplace}}))
-					require.NoError(b, h.SetProducerState(ProducerCompleteness{Producer: "extractor", State: ProducerStateComplete}))
+
 					_, err = s.checkpointWALOnce(b.Context(), "TRUNCATE")
 					require.NoError(b, err)
 					start := writeTransactionsBegun.Load()
@@ -243,7 +297,7 @@ func BenchmarkPayloadWithdrawal(b *testing.B) {
 					b.StartTimer()
 					if sliced {
 						for !w.done() {
-							measure(func() { err = h.withdrawPayloadSlice(b.Context(), &w, withdrawalBudget) })
+							measure(func() { err = d.withdrawPayloadSlice(b.Context(), &w, withdrawalBudget) })
 							require.NoError(b, err)
 						}
 					} else {
@@ -257,6 +311,7 @@ func BenchmarkPayloadWithdrawal(b *testing.B) {
 						measure(func() { require.NoError(b, h.DeleteCloneShingles(w.NodeIDs)) })
 					}
 					commits += int64(writeTransactionsBegun.Load() - start)
+					require.NoError(b, h.SetProducerState(ProducerCompleteness{Producer: "graph.syntax", State: ProducerStateComplete}))
 					require.NoError(b, s.PublishPayloadGeneration(b.Context(), id, 1))
 					b.StopTimer()
 					require.Len(b, h.GetInEdges(payloadRemoved), fan)

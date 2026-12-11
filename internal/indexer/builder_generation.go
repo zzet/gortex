@@ -621,6 +621,8 @@ type SparseGenerationBuilder struct {
 	// claimed base copy that yielded, in place of claimedBaseCopyRetryBackoff.
 	// Production never sets it.
 	copyRetryBackoff []time.Duration
+	// Tests may observe a committed withdrawal with the writer released.
+	withdrawalCommitted func(*store_sqlite.Store) error
 
 	// EditCycleActive, when set, reports that an edit cycle holds the build
 	// lane: the stack pre-warm stands down while it does
@@ -673,7 +675,7 @@ func (b *SparseGenerationBuilder) Build(ctx context.Context, req BuildRequest) (
 // shared by sparse and initial full plans. Claimed full builds join an already
 // reserved candidate through the preparation-aware runner below.
 func (b *SparseGenerationBuilder) buildPlannedGeneration(ctx context.Context, req BuildRequest, plan buildPlan, report BuildReport, started time.Time) (int64, BuildReport, error) {
-	generationID, handle, adopted, err := b.Store.BeginPayloadGenerationWithStatus(ctx, store_sqlite.PayloadGenerationRequest{
+	reservation := store_sqlite.PayloadGenerationRequest{
 		OwnerKind: req.Identity.OwnerKind, GraphID: req.Identity.GraphID,
 		LayerID: req.Identity.LayerID, CheckoutID: req.Identity.CheckoutID,
 		GenerationKind: req.Identity.GenerationKind, BaseGenerationID: req.Identity.BaseGenerationID,
@@ -682,11 +684,19 @@ func (b *SparseGenerationBuilder) buildPlannedGeneration(ctx context.Context, re
 		ExtractorVersions: req.Identity.ExtractorVersions, ResolverVersion: req.Identity.ResolverVersion,
 		DependencyRevision: req.Identity.DependencyRevision,
 		CreatedAt:          req.Identity.CreatedAt,
-	})
-	if err != nil {
-		return 0, BuildReport{}, fmt.Errorf("indexer: begin payload generation: %w", err)
 	}
-	return b.buildReservedGeneration(ctx, req, plan, report, started, generationID, handle, adopted)
+	for attempt := 0; ; attempt++ {
+		generationID, handle, adopted, err := b.Store.BeginPayloadGenerationWithStatus(ctx, reservation)
+		if err != nil {
+			return 0, BuildReport{}, fmt.Errorf("indexer: begin payload generation: %w", err)
+		}
+		id, result, err := b.buildReservedGeneration(ctx, req, plan, report, started, generationID, handle, adopted)
+		// The old reservation is failed and cannot be selected again. Retry
+		// once, through normal identity and leader admission, not in place.
+		if attempt != 0 || !errors.Is(err, store_sqlite.ErrInterruptedWithdrawal) {
+			return id, result, err
+		}
+	}
 }
 
 // buildReservedGeneration runs one already-allocated candidate. The dedicated
@@ -714,6 +724,11 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 	report.GenerationID = generationID
 	flight, leader, ready, err := b.Store.JoinPayloadBuildFlight(ctx, generationID, adopted)
 	if err != nil {
+		if failed != nil && errors.Is(err, store_sqlite.ErrInterruptedWithdrawal) {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), generationAbandonTimeout)
+			defer cancel()
+			err = errors.Join(err, failed(cleanupCtx, err))
+		}
 		report.Coalesced = adopted
 		report.Duration = time.Since(started)
 		return generationID, report, fmt.Errorf("indexer: join payload build flight %d: %w", generationID, err)
@@ -1805,7 +1820,7 @@ func (b *SparseGenerationBuilder) withholdContextPayload(
 	}
 
 	var nodes, edges, kept int
-	handle, onDisk := corpus.(*store_sqlite.Store)
+	handle, onDisk := corpus.(*store_sqlite.WithdrawalSession)
 	if onDisk {
 		ids, remove, surviving, err := carried.withdrawalKeys(ctx, carriedNodes, withheld, len(contractPaths) > 0)
 		if err != nil {
@@ -1953,7 +1968,7 @@ func carrySemanticIntoRetained(
 		row := *below
 		edges = append(edges, &row)
 	}
-	if handle, ok := corpus.(*store_sqlite.Store); ok {
+	if handle, ok := corpus.(*store_sqlite.WithdrawalSession); ok {
 		return handle.WithdrawPayload(ctx, &store_sqlite.PayloadWithdrawal{Edges: replaced, AddNodes: nodes, AddEdges: edges})
 	}
 	if len(replaced) > 0 {
@@ -2011,6 +2026,13 @@ func (b *SparseGenerationBuilder) separateAndPrune(
 	corpus contextCorpus,
 	rederived map[string]struct{},
 ) (contextSeparation, error) {
+	if handle, ok := corpus.(*store_sqlite.Store); ok {
+		// A single session covers file, provider and both pathless phases.
+		// declareProducers settles the syntax row only after masks succeed.
+		run := handle.NewWithdrawalSession(string(graphview.CapSyntaxGraph))
+		run.AfterCommit = b.withdrawalCommitted
+		corpus = run
+	}
 	separation, err := b.withholdContextPayload(ctx, req, plan, corpus, rederived)
 	if err != nil {
 		return contextSeparation{}, err
@@ -2019,7 +2041,7 @@ func (b *SparseGenerationBuilder) separateAndPrune(
 	if err != nil {
 		return contextSeparation{}, err
 	}
-	if _, onDisk := corpus.(*store_sqlite.Store); !onDisk {
+	if _, onDisk := corpus.(*store_sqlite.WithdrawalSession); !onDisk {
 		if err := purgeIdentitySidecars(corpus, pruned); err != nil {
 			return contextSeparation{}, err
 		}
@@ -2755,7 +2777,7 @@ func pruneUnanchoredPathless(
 		return 0, 0, nil, nil
 	}
 	sort.Strings(pruned)
-	if handle, ok := corpus.(*store_sqlite.Store); ok {
+	if handle, ok := corpus.(*store_sqlite.WithdrawalSession); ok {
 		for id := range reached {
 			delete(pathless, id)
 		}

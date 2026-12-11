@@ -367,7 +367,6 @@ type walReclaimState struct {
 	peakObserved  atomic.Bool
 	mu            sync.Mutex
 	stats         WALReclaimStats
-	bulkEditMark  int64 // protected by mu; reclaim can override both the generation lease and an edit lane
 	// cycle is the build-lane yield shared by the reclaim and the PASSIVE
 	// loop (checkpoint_cycle_yield.go).
 	cycle checkpointCycleYield
@@ -1864,7 +1863,6 @@ func (s *Store) startWALReclaimLoop(walPath string) (join func()) {
 	s.walReclaim.update(func(st *WALReclaimStats) {
 		st.ThresholdBytes = cfg.thresholdBytes
 		st.CeilingBytes = cfg.ceilingBytes
-		s.walReclaim.bulkEditMark = walReclaimLastResortBytes(cfg)
 	})
 	done := make(chan struct{})
 	wake := make(chan struct{}, 1)
