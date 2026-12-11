@@ -54,6 +54,11 @@ type proxyPendingRequest struct {
 	replayed               bool
 	// tool is the tool name of a tools/call request, "" for other methods.
 	tool string
+	// effectTool is the tool whose effect the call has: for a facade call,
+	// the legacy tool its operation runs, resolved through the facade
+	// table; otherwise tool itself. The write fence and the session-state
+	// record classify by it and name it.
+	effectTool string
 	// planningToggle marks a tools/call that switches planning mode.
 	planningToggle bool
 	// resetNote asks for the daemon-restart note to be added to the result.
@@ -407,7 +412,7 @@ func (s *proxyRelayState) handleHostFrame(frame []byte) error {
 	if s.client == nil {
 		return s.answerDisconnected(frame, parsed.method, pending, hasID)
 	}
-	if hasID && len(s.fenceLost) > 0 && pending.tool != "" && daemon.IsMutating(pending.tool) {
+	if hasID && len(s.fenceLost) > 0 && pending.tool != "" && daemon.IsMutating(pending.effectTool) {
 		lost := s.fenceLost
 		s.fenceLost = nil
 		return s.writeSessionReset(pending.id, lost)
@@ -542,9 +547,9 @@ func (s *proxyRelayState) completeRequest(pending *proxyPendingRequest, response
 			s.planning = append([]byte(nil), pending.frame...)
 			s.stateGen++
 		}
-	case proxySessionStateTool(pending.tool):
+	case proxySessionStateTool(pending.effectTool):
 		if proxyToolCallSucceeded(response) {
-			s.sessionWrites[pending.tool] = true
+			s.sessionWrites[pending.effectTool] = true
 		}
 	}
 	if pending.resetNote {
@@ -1280,9 +1285,12 @@ func proxyMismatchRemedy(action string) string {
 }
 
 // proxySessionStateTool reports whether a successful call to the tool leaves
-// daemon-held session state that a new daemon instance cannot get back. The
-// daemon's effect registry decides. The proxy replays planning mode itself,
-// and the host re-derives tools_search promotions and subscriptions from the
+// daemon-held session state that a new daemon instance cannot get back. name
+// is the call's effect tool, so a facade call is judged by the legacy tool
+// its operation runs (session with operation subscribe is
+// subscribe_diagnostics, overlay with push is overlay_push). The daemon's
+// effect registry decides. The proxy replays planning mode itself, and the
+// host re-derives tools_search promotions and subscriptions from the
 // tools/list_changed it is sent, so those are not counted.
 func proxySessionStateTool(name string) bool {
 	if !daemon.HasEffect(name, daemon.EffectSessionWrite) {
@@ -1480,27 +1488,26 @@ func (p proxyHostFrame) pending(frame []byte) (*proxyPendingRequest, bool) {
 	if p.method == "" || !p.idOK {
 		return nil, false
 	}
+	effectTool := p.effectTool()
 	return &proxyPendingRequest{
 		id:             p.id,
 		key:            p.idKey,
 		frame:          append([]byte(nil), frame...),
 		idempotent:     p.retryable(),
 		tool:           p.tool,
-		planningToggle: p.planningToggle(),
+		effectTool:     effectTool,
+		planningToggle: effectTool == "set_planning_mode",
 	}, true
 }
 
-// planningToggle reports whether the frame is a tools/call that switches
-// planning mode: set_planning_mode, or the session facade's planning_mode
-// operation.
-func (p proxyHostFrame) planningToggle() bool {
-	switch p.tool {
-	case "set_planning_mode":
-		return true
-	case "session":
-		return strings.EqualFold(strings.TrimSpace(p.operation), "planning_mode")
+// effectTool returns the tool whose effect a tools/call has. A facade call
+// with an effect is resolved through the facade table to the legacy tool its
+// operation runs; read-only tools and other names are their own effect tool.
+func (p proxyHostFrame) effectTool() string {
+	if p.tool == "" || !daemon.IsEffectful(p.tool) {
+		return p.tool
 	}
-	return false
+	return gortexmcp.LegacyToolForFacadeOperation(p.tool, p.operation)
 }
 
 // retryable reports whether a reconnect may re-send the request.

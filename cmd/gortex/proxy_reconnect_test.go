@@ -244,9 +244,19 @@ func TestRelayResetFencesFirstMutationAfterUnrestorableState(t *testing.T) {
 	queue := &testDialQueue{}
 	relay := startTestRelay(t, initial, queue.dial, testProxyTimings())
 
-	relay.send(t, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"overlay","arguments":{"operation":"push"}}}`)
-	daemonA.reply(t, daemonA.next(t), `{"content":[]}`)
-	requireTestResult(t, relay.next(t), "1")
+	// Facade calls are classified by the operation they run: a
+	// subscription and an edit leave nothing a restart loses; an overlay
+	// push does, and is named as overlay_push.
+	for i, call := range []string{
+		`{"name":"session","arguments":{"operation":"subscribe","channel":"daemon_health"}}`,
+		`{"name":"edit","arguments":{"operation":"file"}}`,
+		`{"name":"overlay","arguments":{"operation":"push"}}`,
+	} {
+		id := strconv.Itoa(i + 1)
+		relay.send(t, `{"jsonrpc":"2.0","id":`+id+`,"method":"tools/call","params":`+call+`}`)
+		daemonA.reply(t, daemonA.next(t), `{"content":[]}`)
+		requireTestResult(t, relay.next(t), id)
+	}
 
 	queue.push(restarted)
 	daemonA.stop()
@@ -258,31 +268,31 @@ func TestRelayResetFencesFirstMutationAfterUnrestorableState(t *testing.T) {
 	}
 
 	const edit = `{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"edit","arguments":{"operation":"file"}}}`
-	relay.send(t, strings.Replace(edit, "%s", "2", 1))
-	data := requireTestError(t, relay.next(t), "2", proxySessionResetCode)
+	relay.send(t, strings.Replace(edit, "%s", "4", 1))
+	data := requireTestError(t, relay.next(t), "4", proxySessionResetCode)
 	if data["session_reset"] != true || data["retryable"] != true {
 		t.Fatalf("fence data = %v, want session_reset and retryable", data)
 	}
-	if lost, _ := data["lost"].([]any); len(lost) != 1 || lost[0] != "overlay" {
-		t.Fatalf("fence lost = %v, want [overlay]", data["lost"])
+	if lost, _ := data["lost"].([]any); len(lost) != 1 || lost[0] != "overlay_push" {
+		t.Fatalf("fence lost = %v, want [overlay_push]", data["lost"])
 	}
 	daemonB.expectNothing(t, 50*time.Millisecond)
 
-	relay.send(t, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read","arguments":{"operation":"source"}}}`)
+	relay.send(t, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read","arguments":{"operation":"source"}}}`)
 	read := daemonB.next(t)
-	if !testFrameHasID(read, "3") {
+	if !testFrameHasID(read, "5") {
 		t.Fatalf("read after the fence was not forwarded: %s", read)
 	}
 	daemonB.reply(t, read, `{"content":[]}`)
-	requireTestResult(t, relay.next(t), "3")
+	requireTestResult(t, relay.next(t), "5")
 
-	relay.send(t, strings.Replace(edit, "%s", "4", 1))
+	relay.send(t, strings.Replace(edit, "%s", "6", 1))
 	retry := daemonB.next(t)
-	if !testFrameHasID(retry, "4") {
+	if !testFrameHasID(retry, "6") {
 		t.Fatalf("write retry was not forwarded: %s", retry)
 	}
 	daemonB.reply(t, retry, `{"content":[]}`)
-	requireTestResult(t, relay.next(t), "4")
+	requireTestResult(t, relay.next(t), "6")
 }
 
 // The first tools/call result after a restart carries a note the model can

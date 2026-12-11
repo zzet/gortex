@@ -218,6 +218,49 @@ func isFacadeToolName(name string) bool {
 	return false
 }
 
+// staticFacadeRegistry is the facade migration table alone, for callers with
+// no server, such as the stdio proxy. It knows every operation, whether or not
+// a given server has its handler.
+var staticFacadeRegistry = sync.OnceValue(newFacadeRegistry)
+
+// LegacyToolForFacadeOperation returns the legacy tool that a call to the
+// facade name with the named operation runs. It resolves the operation the
+// way dispatch does (normalized, aliased, defaulted, and session's subscribe
+// and unsubscribe), through the migration table, with no server, so a client
+// of the daemon can classify a facade call by the effect of what it runs. A
+// name that is not a facade, or an operation the table does not know, comes
+// back as name.
+//
+// Other arguments are not consulted. They only infer an operation for the
+// read and edit facades when none is named, and the operations of each of
+// those share one effect class (TestFacadeEffectBoundaryParity).
+func LegacyToolForFacadeOperation(name, operation string) string {
+	if !isFacadeToolName(name) {
+		return name
+	}
+	var args map[string]any
+	if operation != "" {
+		args = map[string]any{"operation": operation}
+	}
+	resolved := facadeCallOperation(name, args)
+	if name == "session" {
+		switch resolved {
+		case "subscribe":
+			return "subscribe_diagnostics"
+		case "unsubscribe":
+			return "unsubscribe_diagnostics"
+		}
+		if strings.HasPrefix(resolved, "subscribe_") || strings.HasPrefix(resolved, "unsubscribe_") {
+			// Dispatch refuses the per-channel spellings.
+			return name
+		}
+	}
+	if spec, ok := staticFacadeRegistry().operation(name, resolved); ok && spec.Legacy != "" {
+		return spec.Legacy
+	}
+	return name
+}
+
 func isDedicatedFacadeTool(name string) bool {
 	// These four names pre-date facade-v1 and retain their legacy behavior
 	// outside a facade session. Every other facade name is new and hidden from
