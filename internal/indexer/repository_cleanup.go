@@ -125,6 +125,10 @@ type repositoryCleanupPayload interface {
 	RetirePayloadGeneration(context.Context, int64, func(int64) bool) error
 }
 
+type repositoryCleanupBaseDrainer interface {
+	DrainUnreferencedBaseRepoRowsContext(context.Context, string) error
+}
+
 type repositoryCleanupState struct {
 	mu            sync.Mutex
 	graphID       string
@@ -373,6 +377,11 @@ func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID 
 				return fmt.Errorf("%w: graph %s generation %d retirement yielded on its sweep budget: %v",
 					ErrRepositoryCleanupPending, graphID, id, err)
 			}
+			return err
+		}
+	}
+	if drainer, ok := l.mi.graph.(repositoryCleanupBaseDrainer); ok {
+		if err := drainer.DrainUnreferencedBaseRepoRowsContext(ctx, state.identity.RepoPrefix); err != nil {
 			return err
 		}
 	}
