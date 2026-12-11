@@ -31,7 +31,9 @@ type RetirementBacklog struct {
 	// Parked is how many owed generations wait for a reference to go.
 	Parked int `json:"parked"`
 	// BytesEstimate is the stored payload size the owed generations recorded
-	// at publication (a generation that never published counts zero).
+	// at publication. A generation that never published recorded none; it is
+	// estimated from its node and edge counters instead (at least one byte
+	// each), and counts zero only while the counters are not seeded.
 	BytesEstimate int64 `json:"bytes_estimate"`
 	// DebtAgeSeconds is how long eligible debt has been waiting without the
 	// backlog emptying (0 when none is).
@@ -56,12 +58,18 @@ func (l *CheckoutLifecycle) RetirementBacklog(ctx context.Context) (RetirementBa
 	if err != nil {
 		return RetirementBacklog{}, err
 	}
-	return l.retirementBacklogFrom(rows, time.Now()), nil
+	return l.retirementBacklogFromContext(ctx, rows, time.Now()), nil
 }
 
 // retirementBacklogFrom computes the backlog against a catalog listing the
 // caller already holds.
 func (l *CheckoutLifecycle) retirementBacklogFrom(rows []store_sqlite.ViewGeneration, now time.Time) RetirementBacklog {
+	return l.retirementBacklogFromContext(context.Background(), rows, now)
+}
+
+// retirementBacklogFromContext is retirementBacklogFrom with the context the
+// unpublished generations' counter read runs under.
+func (l *CheckoutLifecycle) retirementBacklogFromContext(ctx context.Context, rows []store_sqlite.ViewGeneration, now time.Time) RetirementBacklog {
 	var out RetirementBacklog
 	if l == nil {
 		return out
@@ -71,19 +79,54 @@ func (l *CheckoutLifecycle) retirementBacklogFrom(rows []store_sqlite.ViewGenera
 	owed := l.owedRetirementSet()
 	out.Generations = len(owed)
 	out.Parked = l.pruneRetirementParked(owed)
+	var unpublished []int64
 	for _, row := range rows {
 		if row.State == store_sqlite.ViewGenerationRetiring {
 			out.Retiring++
 		}
 		if _, ok := owed[row.GenerationID]; ok {
 			out.BytesEstimate += row.StorageBytes
+			if row.StorageBytes == 0 && row.PublishedAt == 0 {
+				unpublished = append(unpublished, row.GenerationID)
+			}
 		}
 	}
+	out.BytesEstimate += l.unpublishedBytesEstimate(ctx, unpublished)
 	if since := l.deferredRetirementEligibleSince.Load(); since != 0 {
 		out.DebtAgeSeconds = now.Sub(time.Unix(0, since)).Seconds()
 	}
 	out.LastRemovedAt = l.deferredRetirementLastRemoved.Load()
 	return out
+}
+
+// unpublishedBytesPerRow is what one node or edge row of a generation that
+// never published is taken to occupy. Such a generation recorded no storage
+// size, and measuring one would cost a scan of its payload on a status poll;
+// its trigger-maintained row counters are one keyed read.
+const unpublishedBytesPerRow = 1 << 10
+
+// unpublishedBytesEstimate estimates the payload of generations that never
+// published from their node and edge counters: rows × unpublishedBytesPerRow,
+// and at least one byte for each, so a backlog holding unpublished payload
+// never reads as empty. Masks, files and search rows are not counted, which is
+// what the floor stands for. It is 0 while the counters are not seeded, or
+// when the read fails.
+func (l *CheckoutLifecycle) unpublishedBytesEstimate(ctx context.Context, generationIDs []int64) int64 {
+	if l == nil || l.store == nil || len(generationIDs) == 0 {
+		return 0
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	counts, seeded, err := l.store.GenerationRowCounts(ctx, generationIDs)
+	if err != nil || !seeded {
+		return 0
+	}
+	var total int64
+	for _, id := range generationIDs {
+		total += max(counts[id]*unpublishedBytesPerRow, 1)
+	}
+	return total
 }
 
 // noteRetirementWALPause counts a pass or burst the WAL pause held back, and

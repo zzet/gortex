@@ -3941,7 +3941,7 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 			// The provider has drained and the builder abandoned its private
 			// payload. Demand is not movement: retry the same ticket with
 			// truthful debt, through the unchanged sample/publication fences.
-			c.deferFailedGeneration(ctx, generationID)
+			c.disposeUnpublished(ctx, generationID, report.Coalesced, "failed working-tree build")
 			c.noteContractDemandDeferral()
 			if len(req.followupPaths) > 0 {
 				return dirtyLayerBuild{Work: work, contractDemandDeferred: true}, err
@@ -3952,10 +3952,11 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 			continue
 		}
 		if !errors.Is(err, ErrDirtySnapshotChanged) || errors.Is(err, errImportPreparationChanged) {
-			// A build that died part way left its generation failed; it is
-			// owed a retirement like a torn attempt, so a canceled compaction
-			// or a failed edit leaks no payload.
-			c.deferFailedGeneration(ctx, generationID)
+			// A build that died part way left its generation failed: deleted
+			// now when it holds nothing, owed a retirement like a torn attempt
+			// otherwise, so a canceled compaction or a failed edit leaks no
+			// payload (checkout_scratch_generation.go).
+			c.disposeUnpublished(ctx, generationID, report.Coalesced, "failed working-tree build")
 			return dirtyLayerBuild{Work: work}, err
 		}
 		// The refused attempt is a whole payload for a state the checkout has
@@ -3965,7 +3966,7 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 		// daemon. The retirement runs off the cycle, from the backlog.
 		var torn *DirtySnapshotChangedError
 		if errors.As(err, &torn) {
-			c.deferRetire(torn.GenerationID, "torn working-tree build")
+			c.disposeUnpublished(ctx, torn.GenerationID, report.Coalesced, "torn working-tree build")
 		}
 		// The tree moved under the build (a contract-input correction is not a
 		// move): the checkout's edits defer their enrichment until it settles
@@ -3977,7 +3978,7 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 		// or a contract-input correction abandoned its generation to failed
 		// before the fence; it is owed the same retirement as a torn one.
 		if errors.Is(err, errContractInputsChanged) || errors.Is(err, errFileVersionChanged) {
-			c.deferFailedGeneration(ctx, generationID)
+			c.disposeUnpublished(ctx, generationID, report.Coalesced, "failed working-tree build")
 		}
 		if errors.Is(err, errContractInputsChanged) && attempt+1 < 2 {
 			// A source correction invalidated construction-time layer masks.
