@@ -652,6 +652,11 @@ const (
 	ViewWorktree = "worktree"
 	ViewRef      = "ref"
 	ViewUnrouted = "unrouted"
+	// ViewWorktreePending is a linked worktree read answered while a checkout
+	// mutation holds the route pending: the working tree it withdrew, with the
+	// session's acknowledged edits projected on top. It is a RequestServedTotal
+	// value only; materialization still counts it as a worktree view.
+	ViewWorktreePending = "worktree_pending"
 )
 
 // Plain success/failure, for series whose only question is whether the step
@@ -872,7 +877,7 @@ var catalog = map[string]spec{
 	}},
 
 	RequestServedTotal: {kind: kindCounter, labels: []labelSpec{
-		{name: LabelKind, values: []string{ViewBase, ViewWorktree, ViewRef}},
+		{name: LabelKind, values: []string{ViewBase, ViewWorktree, ViewRef, ViewWorktreePending}},
 	}},
 	RequestFallbackTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelReason, values: ViewErrorCodes},
