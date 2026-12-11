@@ -326,9 +326,8 @@ func (mi *MultiIndexer) ReposInWorkspace(workspaceID string) map[string]bool {
 	return out
 }
 
-// RepoWorkspaceGroups splits repos by effective workspace slug, the rule
-// ReposInWorkspace uses. Each group is sorted and deduplicated, and groups
-// are ordered by their first repo.
+// RepoWorkspaceGroups splits contract analysis by configured workspace.
+// Unconfigured repos share one default group. Session scope is unchanged.
 func (mi *MultiIndexer) RepoWorkspaceGroups(repos []string) [][]string {
 	if len(repos) == 0 {
 		return nil
@@ -341,7 +340,10 @@ func (mi *MultiIndexer) RepoWorkspaceGroups(repos []string) [][]string {
 	mi.mu.RLock()
 	defer mi.mu.RUnlock()
 	for _, repo := range sorted {
-		ws := mi.effectiveWorkspaceLocked(repo)
+		var ws string
+		if idx := mi.indexers[repo]; idx != nil {
+			ws = idx.contractWorkspace
+		}
 		at, ok := index[ws]
 		if !ok {
 			at = len(groups)
@@ -409,7 +411,7 @@ func (mi *MultiIndexer) backfillWorkspaceSlugsWithImpact() (nodesStamped, contra
 	// Operator overrides (global-config entries) and the one-owner-per-name
 	// rule for repo-local names are applied together, once for all repos.
 	for prefix, sp := range mi.liveRepoSlugs() {
-		bySlug[prefix] = slugs(sp)
+		bySlug[prefix] = slugs{ws: sp.ws, proj: sp.proj}
 	}
 	// Stored names that no longer match the grant (a restart after a name
 	// changed) are re-stamped in the background.

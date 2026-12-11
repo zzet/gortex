@@ -406,6 +406,8 @@ type Indexer struct {
 	// contractRepoWorkspaces names each cohort repo's workspace slug in an
 	// analysis job, whose handler declaration rows carry none.
 	contractRepoWorkspaces   map[string]string
+	contractWorkspace        string
+	contractWorkspaceSet     bool
 	contractProviderValue    func(contracts.Contract, []*graph.Node) (map[string]any, bool)
 	contractProviderObserved func(contracts.Contract, []*graph.Node, map[string]any)
 	contractBindingValue     func(*graph.Node, string) (contracts.Binding, bool)
@@ -8755,10 +8757,21 @@ func (idx *Indexer) upgradeContractBareTypeRefs(reg *contracts.Registry) {
 }
 
 // contractTypeInWorkspace reports whether a type defined in another repo
-// may stand for this indexer's contracts: only within their effective
-// workspace (the configured slug, else the repo prefix), the boundary the
-// matcher pairs within.
+// may stand for this indexer's contracts: a configured workspace or the
+// shared default. Session and graph workspace slugs stay unchanged.
 func (idx *Indexer) contractTypeInWorkspace(node *graph.Node) bool {
+	if node.RepoPrefix == idx.repoPrefix {
+		return true
+	}
+	if idx.contractWorkspaceSet {
+		ws, known := idx.contractRepoWorkspaces[node.RepoPrefix]
+		if idx.repositoryMutationOwner != nil {
+			if live, ok := idx.repositoryMutationOwner.contractWorkspaces.Load(node.RepoPrefix); ok {
+				ws, known = live.(string), true
+			}
+		}
+		return known && ws == idx.contractWorkspace
+	}
 	want := idx.workspaceID
 	if want == "" {
 		want = idx.repoPrefix

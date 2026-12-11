@@ -1521,6 +1521,12 @@ func (c *contractConvergence) indexers(evidence *contractFollowupEvidence, read 
 			workspaces[file.RepoPrefix] = file.WorkspaceID
 		}
 	}
+	for repo, ws := range c.snap.RepoContractWorkspaces {
+		workspaces[repo] = ws
+	}
+	configureContractWorkspace := func(idx *Indexer) {
+		idx.contractWorkspace, idx.contractWorkspaceSet = c.snap.RepoContractWorkspaces[idx.repoPrefix]
+	}
 	add := func(repo, workspace, project string) {
 		cfg := c.req.Config
 		if override, ok := c.req.RepoConfigs[repo]; ok {
@@ -1528,6 +1534,7 @@ func (c *contractConvergence) indexers(evidence *contractFollowupEvidence, read 
 		}
 		root := filepath.Join(string(filepath.Separator), "contract-followup", repo)
 		idx := &Indexer{contractHandlerCandidates: evidence.contractHandlerDeclarations, contractRepoWorkspaces: workspaces, contractProviderValue: c.ownedProviderSchema, contractProviderObserved: c.rememberProviderSchema, contractBindingValue: c.ownedBodyBinding, contractBindingObserved: c.rememberBodyBinding, graph: evidence, rootPath: root, repoPrefix: repo, workspaceID: workspace, projectID: project, config: cfg, logger: c.logger, registry: c.req.Registry}
+		configureContractWorkspace(idx)
 		opts := c.snap.RepoExtractionOptions[repo]
 		idx.extractionOptions.Store(&opts)
 		idx.contractAnalysisOnly = true
@@ -1553,6 +1560,7 @@ func (c *contractConvergence) indexers(evidence *contractFollowupEvidence, read 
 	if out[c.snap.Key.RepoPrefix] == nil {
 		cfg := c.req.Config
 		idx := &Indexer{contractHandlerCandidates: evidence.contractHandlerDeclarations, contractRepoWorkspaces: workspaces, contractProviderValue: c.ownedProviderSchema, contractProviderObserved: c.rememberProviderSchema, contractBindingValue: c.ownedBodyBinding, contractBindingObserved: c.rememberBodyBinding, graph: evidence, rootPath: "/contract-followup", repoPrefix: c.snap.Key.RepoPrefix, workspaceID: c.req.WorkspaceID, projectID: c.req.ProjectID, config: cfg, logger: c.logger, registry: c.req.Registry}
+		configureContractWorkspace(idx)
 		opts := c.snap.RepoExtractionOptions[c.snap.Key.RepoPrefix]
 		idx.extractionOptions.Store(&opts)
 		idx.contractAnalysisOnly = true

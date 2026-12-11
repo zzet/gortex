@@ -130,9 +130,9 @@ func TestContractSchedulerRegistryEvictsSplitsWhole(t *testing.T) {
 	require.Len(t, c.actors, contractSchedulerMaxActors-len(groups)+1)
 }
 
-// An idle actor a request still has interest in keeps its custody, and its
-// last published cohort, however full the registry is.
-func TestContractSchedulerRegistryNeverEvictsAnInterestedActor(t *testing.T) {
+// Standalone actors retain the original idle LRU policy, even if their
+// interest has not expired.
+func TestContractSchedulerRegistryEvictsAnInterestedIdleStandaloneActor(t *testing.T) {
 	ring := &contractRing{repo: "r", wake: make(chan struct{}, 1)}
 	c := &ContractAnalysisCoordinator{actors: make(map[ContractActor]*contractActor), rings: map[string]*contractRing{"r": ring}}
 	now := time.Now()
@@ -143,16 +143,10 @@ func TestContractSchedulerRegistryNeverEvictsAnInterestedActor(t *testing.T) {
 		a.lastCohort = &ContractPublishedCohort{}
 	}
 	newID := NewContractActor("new", []string{"r"})
-	require.Nil(t, c.registerLocked(newID, "", now), "no interested actor is evicted")
+	require.NotNil(t, c.registerLocked(newID, "", now))
 	require.Len(t, c.actors, contractSchedulerMaxActors)
-	for id, a := range c.actors {
-		require.NotNil(t, a.lastCohort, id)
-	}
-	expired := NewContractActor("checkout-3", []string{"r"})
-	c.actors[expired].interestUntil = now.Add(-time.Second)
-	c.registerLocked(NewContractActor("later", []string{"r"}), "", now)
-	require.NotContains(t, c.actors, expired, "an actor whose interest ran out is evicted")
-	require.Len(t, c.actors, contractSchedulerMaxActors)
+	require.NotContains(t, c.actors, NewContractActor("checkout-0", []string{"r"}))
+	require.NotNil(t, c.actors[NewContractActor("checkout-1", []string{"r"})].lastCohort)
 }
 
 // Workspace groups are separate actors: newer inputs of one supersede only

@@ -277,6 +277,9 @@ func (mi *MultiIndexer) contractTypeVisibleLocked(node *graph.Node, repo string)
 	if repo == "" || node.RepoPrefix == repo || strings.HasPrefix(node.ID, repo+"/") {
 		return true
 	}
+	if idx := mi.indexers[repo]; idx != nil && idx.contractWorkspaceSet {
+		return idx.contractTypeInWorkspace(node)
+	}
 	ws := node.WorkspaceID
 	if ws == "" {
 		ws = mi.effectiveWorkspaceLocked(node.RepoPrefix)
