@@ -90,6 +90,10 @@ type Handler struct {
 	// dispatch (see SetToolPromoter). Nil leaves deferred tools unreachable
 	// until something else promotes them.
 	promoteTool func(ctx context.Context, name string) bool
+
+	// healthSource reports why the daemon is not fully healthy (see
+	// SetHealthSource). Nil reports "ok", as before.
+	healthSource func() daemon.HealthSnapshot
 }
 
 // NewHandler creates an HTTP handler that dispatches to MCP tools.
@@ -537,6 +541,10 @@ type HealthResponse struct {
 	ReadOnly       bool                         `json:"read_only"`
 	Capabilities   []string                     `json:"capabilities,omitempty"`
 	GraphIntegrity *daemon.GraphIntegrityStatus `json:"graph_integrity,omitempty"`
+	// Reasons explain a "degraded" status: a configured repository that
+	// failed to load, low disk on the store's volume, and so on. Absent when
+	// the status is "ok".
+	Reasons []daemon.HealthReason `json:"reasons,omitempty"`
 	// View is the base-scoped rider, present when the caller named a view
 	// this endpoint cannot serve, or when the corpus moved under the read.
 	View *BaseScopedRider `json:"view,omitempty"`
@@ -565,6 +573,16 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Capabilities:   h.advertisedCapabilities(),
 		GraphIntegrity: daemon.GraphIntegrityStatusFor(h.graph),
 	}
+	// A degraded daemon still answers 200: federation peers treat any other
+	// status as an unreachable remote, and a daemon that is short of disk or
+	// failed one repository still serves the others. The source is
+	// query-free, like the counters above.
+	if h.healthSource != nil {
+		if snap := h.healthSource(); len(snap.Reasons) > 0 {
+			resp.Status = daemon.HealthStatusDegraded
+			resp.Reasons = snap.Reasons
+		}
+	}
 	resp.View = read.close()
 	WriteJSON(w, http.StatusOK, resp)
 }
@@ -589,6 +607,11 @@ func (h *Handler) SetReadOnly(ro bool) { h.readOnly = ro }
 
 // SetCapabilities overrides the advertised federation capability set.
 func (h *Handler) SetCapabilities(caps []string) { h.capabilities = caps }
+
+// SetHealthSource wires the daemon's health reasons into /v1/health. The
+// source must be cheap and query-free: health is polled. Nil (or never
+// calling it) reports "ok".
+func (h *Handler) SetHealthSource(source func() daemon.HealthSnapshot) { h.healthSource = source }
 
 // SetStartTimeForTest overrides the instant /v1/health reports uptime
 // from. It exists so a test in a package that embeds this handler (see
