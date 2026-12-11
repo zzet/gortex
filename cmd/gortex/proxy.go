@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -53,20 +54,21 @@ func jsonRPCResult(id json.RawMessage, result any) []byte {
 	return body
 }
 
-// runProxy relays MCP JSON-RPC traffic between stdio (the MCP client) and
-// the daemon's Unix socket. Exactly what `gortex mcp` does when it
-// detects a running daemon and isn't forced to embedded mode.
-//
-// Returns (true, nil) when the proxy ran and finished cleanly. Returns
-// (false, nil) when the daemon isn't reachable — the caller applies its
-// configured embedded-mode policy. Any other error is a real problem.
-func runProxy(ctx context.Context, surface *gortexmcp.ToolSurface) (ran bool, err error) {
-	cwd, wdErr := resolveLaunchCWD()
-	if wdErr != nil {
-		return false, fmt.Errorf("cwd: %w", wdErr)
+// proxyStdio returns the MCP host's stdio streams: stdin, stdout and stderr.
+// A package var so runMCP tests can drive a session without the process's own
+// streams.
+var proxyStdio = func() (io.Reader, io.Writer, io.Writer) { return os.Stdin, os.Stdout, os.Stderr }
+
+// newProxyHandshake is the handshake every proxy connection sends: the launch
+// directory, the guessed client, this process, a fresh logical session and the
+// session's tool preference.
+func newProxyHandshake() (daemon.Handshake, error) {
+	cwd, err := resolveLaunchCWD()
+	if err != nil {
+		return daemon.Handshake{}, fmt.Errorf("cwd: %w", err)
 	}
 	toolSpec, toolMode := clientToolPreference()
-	h := daemon.Handshake{
+	return daemon.Handshake{
 		Mode:             daemon.ModeMCP,
 		CWD:              cwd,
 		ClientName:       detectClientName(),
@@ -74,6 +76,36 @@ func runProxy(ctx context.Context, surface *gortexmcp.ToolSurface) (ran bool, er
 		LogicalSessionID: newProxyLogicalSessionID(),
 		Tools:            toolSpec,
 		ToolsMode:        toolMode,
+	}, nil
+}
+
+// watchProxyParent starts the orphan watch for a proxy session and returns the
+// channel it signals on, and the func that stops it.
+func watchProxyParent(ctx context.Context, stderr io.Writer) (<-chan struct{}, context.CancelFunc) {
+	orphanCh := make(chan struct{}, 1)
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	go orphanWatch(watchCtx, orphanPollInterval, os.Getppid, func() {
+		fmt.Fprintln(stderr, "[gortex mcp] parent process exited; closing proxy")
+		select {
+		case orphanCh <- struct{}{}:
+		default:
+		}
+	})
+	return orphanCh, cancelWatch
+}
+
+// runProxy relays MCP JSON-RPC traffic between stdio (the MCP client) and
+// the daemon's Unix socket, after dialing the daemon first. It serves the
+// embedded-mode path, where a daemon that cannot be dialed falls back to the
+// in-process server; every other launch uses runColdProxy.
+//
+// Returns (true, nil) when the proxy ran and finished cleanly. Returns
+// (false, nil) when the daemon isn't reachable — the caller applies its
+// configured embedded-mode policy. Any other error is a real problem.
+func runProxy(ctx context.Context, surface *gortexmcp.ToolSurface) (ran bool, err error) {
+	h, err := newProxyHandshake()
+	if err != nil {
+		return false, err
 	}
 	client, recoverable, err := dialDaemonWithRetry(ctx, h)
 	if errors.Is(err, daemon.ErrProtocolVersionMismatch) {
@@ -87,29 +119,60 @@ func runProxy(ctx context.Context, surface *gortexmcp.ToolSurface) (ran bool, er
 		return false, nil
 	}
 
-	logProxyConnection(os.Stderr, client, false)
+	stdin, stdout, stderr := proxyStdio()
+	logProxyConnection(stderr, client, false)
 	if warn := daemonSkewWarning(client.Ack.DaemonVersion, canonicalVersion()); warn != "" {
-		fmt.Fprintln(os.Stderr, "[gortex mcp] "+warn)
+		fmt.Fprintln(stderr, "[gortex mcp] "+warn)
 	}
-	if surface != nil && surface.Active() {
-		fmt.Fprintf(os.Stderr, "[gortex mcp] tool surface restricted (preset %q)\n", surface.Preset())
-	}
+	logProxyToolSurface(stderr, surface)
 
-	orphanCh := make(chan struct{}, 1)
-	watchCtx, cancelWatch := context.WithCancel(ctx)
+	orphanCh, cancelWatch := watchProxyParent(ctx, stderr)
 	defer cancelWatch()
-	go orphanWatch(watchCtx, orphanPollInterval, os.Getppid, func() {
-		fmt.Fprintln(os.Stderr, "[gortex mcp] parent process exited; closing proxy")
-		select {
-		case orphanCh <- struct{}{}:
-		default:
-		}
-	})
 
-	if err := relayProxySessionWithClientCWD(ctx, h, client, os.Stdin, os.Stdout, os.Stderr, surface, orphanCh, parentProcessCWD); err != nil {
+	if err := relayProxySessionWithClientCWD(ctx, h, client, stdin, stdout, stderr, surface, orphanCh, parentProcessCWD); err != nil {
 		return true, fmt.Errorf("proxy relay: %w", err)
 	}
 	return true, nil
+}
+
+// runColdProxy relays the MCP session without waiting for a daemon: the relay
+// reads stdin at once and answers the host itself until a daemon connects.
+// ensure, the daemon check that may start or replace the daemon, runs in the
+// background, and the first connect attempt waits for it. The session ends
+// only on stdin EOF, orphan detection, context cancellation or a stdout write
+// error.
+func runColdProxy(ctx context.Context, surface *gortexmcp.ToolSurface, ensure func() proxyEnsureOutcome) error {
+	h, err := newProxyHandshake()
+	if err != nil {
+		return err
+	}
+	stdin, stdout, stderr := proxyStdio()
+	logProxyToolSurface(stderr, surface)
+	orphanCh, cancelWatch := watchProxyParent(ctx, stderr)
+	defer cancelWatch()
+	err = relayProxySessionWithConfig(ctx, proxyRelayConfig{
+		handshake: h,
+		stdin:     stdin,
+		stdout:    stdout,
+		stderr:    stderr,
+		surface:   surface,
+		orphan:    orphanCh,
+		clientCWD: parentProcessCWD,
+		dial:      dialDaemon,
+		timings:   defaultProxyTimings(),
+		coldStart: proxyColdStartCatalog(h),
+		ensure:    ensure,
+	})
+	if err != nil {
+		return fmt.Errorf("proxy relay: %w", err)
+	}
+	return nil
+}
+
+func logProxyToolSurface(stderr io.Writer, surface *gortexmcp.ToolSurface) {
+	if surface != nil && surface.Active() {
+		fmt.Fprintf(stderr, "[gortex mcp] tool surface restricted (preset %q)\n", surface.Preset())
+	}
 }
 
 // daemonSkewWarning returns a one-line stderr warning when the daemon

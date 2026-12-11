@@ -87,7 +87,7 @@ func init() {
 	// Hidden rather than removed: an editor config that still passes the flag
 	// must keep starting, but nothing should learn it from --help.
 	_ = mcpCmd.Flags().MarkHidden("no-cache")
-	mcpCmd.Flags().BoolVar(&mcpForceProxy, "proxy", false, "require a running daemon and proxy through it (error if unavailable)")
+	mcpCmd.Flags().BoolVar(&mcpForceProxy, "proxy", false, "never use the embedded server, even when mcp.allow_embedded permits it; serve through the daemon, answering the host until one connects")
 	mcpCmd.Flags().StringVar(&mcpTools, "tools", "", "restrict the published MCP tool surface to a preset: core (default)|full|readonly|edit|nav (optionally with ,+tool / ,-tool deltas). GORTEX_TOOLS overrides this")
 	mcpCmd.Flags().StringVar(&mcpToolsMode, "tools-mode", "", "how a --tools preset hides tools: hide (remove from tools/list + block calls) or defer (keep reachable via tools_search). Default hide")
 	rootCmd.AddCommand(mcpCmd)
@@ -345,14 +345,65 @@ func runMCP(cmd *cobra.Command, args []string) error {
 	if availabilityErr != nil && !daemon.ShouldFallBackToEmbedded(availabilityErr) && !errors.Is(availabilityErr, daemon.ErrProtocolVersionMismatch) {
 		return fmt.Errorf("check gortex daemon availability: %w", availabilityErr)
 	}
+	ctx := commandContext(cmd)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	autostart := daemon.ParseAutostart()
 
-	// Daemon-first: ensure a daemon is up (auto-starting it under a
-	// single-flight lock when GORTEX_AUTOSTART allows), then relay stdio
-	// over its socket. The old stdin-TTY heuristic is gone — behavior is
-	// identical from a terminal or a pipe given the same daemon state. The
-	// legacy --no-daemon flag is an inert no-op (warned above); embedded mode
-	// is available only through the machine-global opt-in checked below.
-	decision, observedMismatch, startupErr := ensureDaemonReadyWithError(daemon.ParseAutostart())
+	// Daemon-first. With the machine-global embedded opt-in (and no --proxy)
+	// the daemon is settled before stdio is read, because an unavailable
+	// daemon selects the in-process server. Every other launch relays at
+	// once: the host's initialize must not wait for a daemon start, a
+	// stale-daemon handoff or a schema migration, so the daemon check runs in
+	// the background and the relay answers the host itself until a daemon
+	// connects. The legacy --no-daemon flag is an inert no-op (warned above).
+	if !mcpForceProxy && embeddedMCPPermitted(config.DefaultGlobalConfigPath(), mcpIndex) {
+		return runMCPWithEmbeddedFallback(cmd, availabilityErr, autostart)
+	}
+	return runColdProxy(ctx, proxyToolSurface(), mcpStartupEnsure(availabilityErr, autostart))
+}
+
+// embeddedMCPPermitted reports whether the machine-global config enables the
+// embedded fallback for a server over index.
+func embeddedMCPPermitted(configPath, index string) bool {
+	_, err := loadEmbeddedMCPGlobalConfig(configPath, index)
+	return err == nil
+}
+
+// mcpStartupEnsure returns the background daemon check of a relay that starts
+// without a daemon: the same ensure an embedded-permitted launch runs before
+// it reads stdin, including the stale-daemon handoff. An incompatible daemon,
+// seen by the availability probe or by the check, puts the relay in its
+// mismatch state rather than ending the process: the host has already been
+// told the server is up.
+func mcpStartupEnsure(availabilityErr error, autostart bool) func() proxyEnsureOutcome {
+	return func() proxyEnsureOutcome {
+		decision, observed, err := ensureDaemonReadyWithError(autostart)
+		var outcome proxyEnsureOutcome
+		switch {
+		case observed.mismatch():
+			outcome.mismatch = &observed
+		case errors.Is(err, daemon.ErrProtocolVersionMismatch):
+			identity := daemonIdentityFromMismatch(err)
+			outcome.mismatch = &identity
+		case errors.Is(availabilityErr, daemon.ErrProtocolVersionMismatch):
+			identity := daemonIdentityFromMismatch(availabilityErr)
+			outcome.mismatch = &identity
+		}
+		if outcome.mismatch == nil && decision == daemonUnavailable && (!autostart || stopIntentActive()) {
+			outcome.startNeeded = true
+		}
+		return outcome
+	}
+}
+
+// runMCPWithEmbeddedFallback is the launch of a machine that opted into the
+// embedded server: ensure a daemon is up (auto-starting it under a
+// single-flight lock when GORTEX_AUTOSTART allows), relay over its socket,
+// and fall back to the in-process server only when no daemon is reachable.
+func runMCPWithEmbeddedFallback(cmd *cobra.Command, availabilityErr error, autostart bool) error {
+	decision, observedMismatch, startupErr := ensureDaemonReadyWithError(autostart)
 	if startupErr != nil {
 		return startupErr
 	}
@@ -391,10 +442,9 @@ func runMCP(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	if ctx := cmd.Context(); ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	ctx := commandContext(cmd)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	// A mismatch observed earlier in this invocation is not erased if the
 	// daemon vanishes between ensure and the proxy dial. Handoff/proxy failure
@@ -405,16 +455,28 @@ func runMCP(cmd *cobra.Command, args []string) error {
 	if observedMismatch.mismatch() {
 		return daemonMismatchError(observedMismatch)
 	}
-	if mcpForceProxy {
-		return fmt.Errorf("gortex daemon is unavailable and --proxy requires it; start the daemon with `%s`", daemonStartCommand())
-	}
 
 	logger := newLogger()
 	defer func() { _ = logger.Sync() }()
-	start, err := prepareEmbeddedMCP(commandContext(cmd), config.DefaultGlobalConfigPath(), mcpIndex, logger, os.Stderr)
+	start, err := prepareEmbeddedMCP(ctx, config.DefaultGlobalConfigPath(), mcpIndex, logger, os.Stderr)
 	if err != nil {
-		return err
+		// The opt-in does not cover this launch (its config lies inside the
+		// tree it would serve). Relay without a daemon instead of exiting, so
+		// the host keeps a server that picks up a daemon once one starts.
+		fmt.Fprintf(os.Stderr, "[gortex] %v\n", err)
+		return runColdProxy(ctx, proxyToolSurface(), mcpStartupEnsure(availabilityErr, autostart))
 	}
+	return runEmbeddedMCP(cmd, logger, start)
+}
+
+// runEmbeddedMCP serves the in-process MCP server. A package var so startup
+// tests can see the embedded fallback chosen without building a server stack.
+var runEmbeddedMCP = serveEmbeddedMCP
+
+// serveEmbeddedMCP is the embedded server: it indexes the planned tree into a
+// private temporary store and serves MCP over this process's stdio until
+// stdin closes or a shutdown signal arrives.
+func serveEmbeddedMCP(cmd *cobra.Command, logger *zap.Logger, start embeddedMCPStart) error {
 	plan, launchCWD := start.plan, start.launchCWD
 	mcpIndex = plan.Index
 	switch {

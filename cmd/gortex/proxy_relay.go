@@ -93,6 +93,11 @@ type proxyRelayConfig struct {
 	// coldStart builds the catalogue that answers metadata requests while no
 	// daemon is connected. Nil answers them with -32098 like any request.
 	coldStart func() *gortexmcp.ColdStartCatalog
+	// ensure is the daemon check of a session that starts without a client:
+	// it may start the daemon or replace an older one, and can take as long
+	// as a daemon start. It runs off the relay goroutine, and the first
+	// connect attempt waits for it. Nil connects at once.
+	ensure func() proxyEnsureOutcome
 }
 
 // proxyRelayState is owned by the relay goroutine. It never dials and never
@@ -158,8 +163,17 @@ type proxyRelayState struct {
 	lastKick time.Time
 	// mismatch is set while the reachable daemon speaks an incompatible
 	// protocol. Requests are then answered with the non-retryable form of
-	// -32098 that names the action that fixes it.
+	// -32098 that names the action that fixes it. It ends only when a
+	// compatible daemon connects.
 	mismatch *daemonIdentity
+	// ensurePending is set while the startup daemon check runs; ensureDone
+	// delivers its outcome. No connect attempt is made before it.
+	ensurePending bool
+	ensureDone    chan proxyEnsureOutcome
+	// startNeeded is set when the startup check found no daemon and none
+	// will be started for this session, because autostart is off or the
+	// user stopped the daemon: -32098 then tells the host to start it.
+	startNeeded bool
 
 	pending        map[string]*proxyPendingRequest
 	pendingSeq     uint64
@@ -301,7 +315,14 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) erro
 		state.daemonInstance = cfg.initial.Ack.DaemonInstance
 	} else {
 		state.startupHolding = state.timings.startupHold > 0
-		state.requestConnect()
+		if cfg.ensure != nil {
+			done := make(chan proxyEnsureOutcome, 1)
+			state.ensurePending = true
+			state.ensureDone = done
+			go func() { done <- cfg.ensure() }()
+		} else {
+			state.requestConnect()
+		}
 	}
 
 	inbound := streamProxyFrames(relayCtx, cfg.stdin)
@@ -344,6 +365,12 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) erro
 				state.catalogWait = false
 			}
 			if err := state.settleHold(); err != nil {
+				return err
+			}
+
+		case outcome := <-state.ensureDone:
+			state.ensureDone = nil
+			if err := state.applyEnsure(outcome); err != nil {
 				return err
 			}
 
@@ -768,8 +795,9 @@ func (s *proxyRelayState) handleDialResult(result proxyDialResult) error {
 		if errors.Is(result.err, daemon.ErrProtocolVersionMismatch) {
 			return s.enterMismatch(daemonIdentityFromMismatch(result.err))
 		}
-		// The incompatible daemon is gone; describe the outage normally.
-		s.mismatch = nil
+		// A mismatch stays until a compatible daemon connects: when the
+		// incompatible daemon merely went away, the action it names still
+		// brings up a daemon this binary can use.
 		return nil
 	}
 	// Every restored client gets exactly one verdict; the dialer waits for
@@ -804,6 +832,11 @@ func (s *proxyRelayState) handoff(result proxyDialResult) error {
 	s.install(result.client)
 	s.daemonInstance = result.client.Ack.DaemonInstance
 	logProxyConnection(s.stderr, result.client, !firstConnect)
+	if firstConnect && s.stderr != nil {
+		if warn := daemonSkewWarning(result.client.Ack.DaemonVersion, canonicalVersion()); warn != "" {
+			fmt.Fprintln(s.stderr, "[gortex mcp] "+warn)
+		}
+	}
 	modern := s.modernSession()
 	for _, frame := range result.prelude {
 		if modern && proxyUnsolicitedNotification(frame) {
@@ -850,6 +883,7 @@ func (s *proxyRelayState) install(client *daemon.Client) {
 	s.everConnected = true
 	s.lastErr = nil
 	s.mismatch = nil
+	s.startNeeded = false
 	connCtx, cancel := context.WithCancel(s.ctx)
 	s.connCancel = cancel
 	go readProxyDaemonFrames(connCtx, client, s.connGen, s.events)
@@ -867,8 +901,12 @@ func (s *proxyRelayState) closeClient() {
 }
 
 // requestConnect asks the dialer for a connection restored from the current
-// protocol state, replacing any request it has not picked up yet.
+// protocol state, replacing any request it has not picked up yet. While the
+// startup daemon check runs it does nothing: applyEnsure asks once it is done.
 func (s *proxyRelayState) requestConnect() {
+	if s.ensurePending {
+		return
+	}
 	snapshot := proxyRestoreSnapshot{
 		stateGen:         s.stateGen,
 		initialize:       s.initialize,
@@ -1436,6 +1474,8 @@ func (s *proxyRelayState) outageCause() error {
 // (unreachable).
 func (s *proxyRelayState) daemonState() string {
 	switch {
+	case s.startNeeded:
+		return "stopped"
 	case s.lastErr == nil:
 		return "starting"
 	case errors.Is(s.lastErr, daemon.ErrDaemonUnavailable), proxyPeerClosed(s.lastErr):
@@ -1463,6 +1503,10 @@ func (s *proxyRelayState) writeUnavailable(id json.RawMessage, cause error, retr
 		"retryable":        retryable,
 		"delivery_unknown": deliveryUnknown,
 		"daemon_state":     s.daemonState(),
+	}
+	if s.startNeeded {
+		message += " No daemon will start by itself; start it with `" + daemonStartCommand() + "`."
+		data["required_action"] = "start_daemon"
 	}
 	if cause != nil {
 		data["cause"] = cause.Error()
@@ -1512,6 +1556,27 @@ func (s *proxyRelayState) enterMismatch(identity daemonIdentity) error {
 			return err
 		}
 	}
+	return nil
+}
+
+// applyEnsure takes the outcome of the startup daemon check: an incompatible
+// daemon enters the mismatch sub-state at once, and the first connect attempt
+// starts now.
+func (s *proxyRelayState) applyEnsure(outcome proxyEnsureOutcome) error {
+	s.ensurePending = false
+	s.startNeeded = outcome.startNeeded
+	if outcome.mismatch != nil {
+		if err := s.enterMismatch(*outcome.mismatch); err != nil {
+			return err
+		}
+		// The check already resolved the first attempt: held frames get the
+		// mismatch answer now.
+		s.startupHolding = false
+		if err := s.settleHold(); err != nil {
+			return err
+		}
+	}
+	s.requestConnect()
 	return nil
 }
 

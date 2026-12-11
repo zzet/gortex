@@ -86,6 +86,16 @@ func nextProxyBackoff(current time.Duration, timings proxyTimings) time.Duration
 	return next
 }
 
+// proxyEnsureOutcome is what the startup daemon check found, for a session
+// that starts relaying before any daemon is connected.
+type proxyEnsureOutcome struct {
+	// mismatch is the incompatible daemon the check found, if any.
+	mismatch *daemonIdentity
+	// startNeeded is set when no daemon runs and none will be started for
+	// this session: autostart is off, or the user stopped the daemon.
+	startNeeded bool
+}
+
 // proxyRestoreSnapshot is the host protocol state a new daemon instance must
 // be given before the relay may use the connection.
 type proxyRestoreSnapshot struct {
