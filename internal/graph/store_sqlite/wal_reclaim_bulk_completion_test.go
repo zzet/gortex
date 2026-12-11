@@ -16,7 +16,7 @@ import (
 // Admission, reader turnover and cancellation run through the real checkpoint
 // lease policy; setting a result flag alone would not prove the bulk boundary.
 func TestWALBulkCompletionAdmissionAndReaderTurnover(t *testing.T) {
-	for _, kind := range []string{"below_ceiling", "busy_lane", "reader_turnover", "lane_cancellation"} {
+	for _, kind := range []string{"below_ceiling", "reader_turnover", "lane_cancellation"} {
 		t.Run(kind, func(t *testing.T) {
 			s, db := finalBackfillFixture(t)
 			engaged, err := s.BeginGenerationBulkLoad(77)
@@ -44,14 +44,13 @@ func TestWALBulkCompletionAdmissionAndReaderTurnover(t *testing.T) {
 			require.Positive(t, size)
 			cfg := walReclaimConfig{thresholdBytes: size, ceilingBytes: size / 2, readerWait: time.Second, truncateBudget: walReclaimTruncateBudget}
 			var busy atomic.Bool
-			if kind == "busy_lane" || kind == "lane_cancellation" {
-				busy.Store(kind == "busy_lane")
+			if kind == "lane_cancellation" {
 				s.SetBuildLaneBusy(busy.Load)
 			}
 			if kind == "below_ceiling" {
 				cfg.ceilingBytes = size + 1
 			}
-			if kind == "below_ceiling" || kind == "busy_lane" {
+			if kind == "below_ceiling" {
 				res := s.reclaimWALAttempt(cfg, db, s.dbPath+"-wal")
 				require.Equal(t, walReclaimSkipped, res.outcome)
 				require.False(t, res.bulkCompletion)
@@ -132,6 +131,53 @@ func TestWALBulkCompletionAdmissionAndReaderTurnover(t *testing.T) {
 			_ = reader.Rollback()
 			require.NoError(t, s.db.QueryRow(`SELECT payload FROM wal_churn WHERE id = 1`).Scan(&payload))
 			require.Equal(t, "bulk-after-reader", payload)
+		})
+	}
+}
+
+func TestWALBulkPressureWhileBuildLaneBusy(t *testing.T) {
+	for _, scenario := range []string{"at_ceiling", "below_ceiling", "interactive_read"} {
+		t.Run(scenario, func(t *testing.T) {
+			s, ckpt := finalBackfillFixture(t)
+			engaged, err := s.BeginGenerationBulkLoad(77)
+			require.NoError(t, err)
+			require.True(t, engaged)
+			defer func() { require.NoError(t, s.EndGenerationBulkLoadFor(77)) }()
+			require.NoError(t, f2WritePayload(t.Context(), s, "in bulk window"))
+			s.SetBuildLaneBusy(func() bool { return true })
+			path := s.dbPath + "-wal"
+			size := s.walReclaimPolicyBytes(path)
+			require.Positive(t, size)
+			cfg := walReclaimConfig{thresholdBytes: 1, ceilingBytes: size}
+			if scenario == "below_ceiling" {
+				cfg.ceilingBytes++
+			}
+			if scenario == "interactive_read" {
+				defer s.AnnounceInteractiveRead()()
+			}
+
+			res := s.reclaimWALAttempt(cfg, ckpt, path)
+			require.Zero(t, s.WALReclaimStats().LastResortRuns)
+			require.Zero(t, s.WALReclaimStats().CycleCeilingRuns, "must not use the hard cap")
+			switch scenario {
+			case "below_ceiling":
+				require.Equal(t, "checkpoint_lease", res.reason)
+				require.False(t, res.leaseOverride)
+			case "interactive_read":
+				require.True(t, res.deferredInteractiveRead, res.reason)
+				require.Zero(t, res.writerHold)
+				require.False(t, walLogIsReset(s.dbPath, path))
+			case "at_ceiling":
+				require.Equal(t, walReclaimReset, res.outcome, res.reason)
+				require.EqualValues(t, 1, s.WALCopyStats().PressureLaneResets)
+				require.True(t, res.leaseOverride)
+				require.False(t, res.bulkCompletion, "must not borrow the bulk completion hold")
+				require.True(t, walLogIsReset(s.dbPath, path))
+				require.NoError(t, f2WritePayload(t.Context(), s, "after reclaim"))
+				var payload string
+				require.NoError(t, s.db.QueryRow(`SELECT payload FROM wal_churn WHERE id = 1`).Scan(&payload))
+				require.Equal(t, "after reclaim", payload)
+			}
 		})
 	}
 }
