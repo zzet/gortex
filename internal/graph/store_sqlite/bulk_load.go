@@ -102,11 +102,13 @@ const (
 
 // Keep id before projection columns: the prior WITHOUT ROWID name index
 // carried id as its implicit suffix, defining same-name enumeration order.
-const nodesByNameIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_by_name ON nodes(name, view_gen, id, repo_prefix, kind, file_path)`
+// workspace_id and project_id let a workspace- or project-scoped exact-name
+// ID step test ownership on the index instead of reading each table row.
+const nodesByNameIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_by_name ON nodes(name, view_gen, id, repo_prefix, kind, file_path, workspace_id, project_id)`
 
-// nodesByNameIndexColumns is nodesByNameIndexDDL's key, which the v38 step
-// compares against the installed index.
-var nodesByNameIndexColumns = []string{"name", "view_gen", "id", "repo_prefix", "kind", "file_path"}
+// nodesByNameIndexColumns is nodesByNameIndexDDL's key, which the v38 and
+// v46 steps compare against the installed index.
+var nodesByNameIndexColumns = []string{"name", "view_gen", "id", "repo_prefix", "kind", "file_path", "workspace_id", "project_id"}
 
 const nodesStatsHistogramIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_stats_histogram ON nodes(view_gen, kind, language)`
 
