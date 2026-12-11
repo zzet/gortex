@@ -242,8 +242,11 @@ func selectedProjectionReadPath(ctx context.Context, root, prefix, abs string) (
 	if !ok {
 		return "", "", "", errors.New("file is outside the selected checkout")
 	}
-	key := pathkey.MutationKey(abs)
-	if !pathguard.WithinRoot(key, pathkey.IdentityKey(pathguard.ResolveRoot(root))) {
+	key, realRoot := pathkey.MutationKeyAndRoot(abs, root)
+	if realRoot == "" {
+		realRoot = pathguard.ResolveRoot(root)
+	}
+	if !pathguard.WithinRoot(key, pathkey.IdentityKey(realRoot)) {
 		return "", "", "", errors.New("file parent is outside the selected checkout")
 	}
 	return root, rel, key, nil

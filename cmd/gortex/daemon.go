@@ -1137,6 +1137,27 @@ func detachedDaemonArgs(changed, accepted *pflag.FlagSet) []string {
 	return out
 }
 
+// detachedDaemonCommand builds the command that starts a detached daemon:
+// exe with args and this process's environment, adjusted for the child. The
+// child re-parses the forwarded flags itself, so nothing has to travel by env
+// except the child marker and SQLite's process-start temp directory, resolved
+// with the stack's own store-path rules. Inherited GORTEX_* overrides keep the
+// precedence they have on a foreground start rather than being re-injected
+// from a flag here — except that an automatic start drops the build trust
+// variables, warning on warn when it does (autostartDaemonEnv).
+func detachedDaemonCommand(exe string, args []string, automatic bool, warn io.Writer) (*exec.Cmd, error) {
+	env, err := detachedDaemonEnv(os.Environ(), daemonBackendPath)
+	if err != nil {
+		return nil, err
+	}
+	if automatic {
+		env = autostartDaemonEnv(env, warn)
+	}
+	child := exec.Command(exe, args...)
+	child.Env = env
+	return child, nil
+}
+
 // spawnDetachedDaemon re-invokes the binary with GORTEX_DAEMON_CHILD=1
 // set, the log redirected to the daemon log file, and the child
 // parented to init. Parent exits as soon as the child has the socket up.
@@ -1148,6 +1169,17 @@ func detachedDaemonArgs(changed, accepted *pflag.FlagSet) []string {
 // historical one-line "[gortex daemon] detached (pid X, log: Y)" message so
 // existing parsers don't break.
 func spawnDetachedDaemon(childArgs []string) error {
+	return spawnDetachedDaemonFn(childArgs, false)
+}
+
+// spawnDetachedDaemonFn is spawnDetachedDaemonFor; swappable in tests, which
+// check which spawns are marked automatic.
+var spawnDetachedDaemonFn = spawnDetachedDaemonFor
+
+// spawnDetachedDaemonFor is spawnDetachedDaemon; automatic marks a daemon
+// Gortex starts on its own (autostart), whose environment loses the build
+// trust variables (autostartDaemonEnv).
+func spawnDetachedDaemonFor(childArgs []string, automatic bool) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("resolve executable: %w", err)
@@ -1160,13 +1192,7 @@ func spawnDetachedDaemon(childArgs []string) error {
 	if err != nil {
 		return fmt.Errorf("open log file: %w", err)
 	}
-	child := exec.Command(exe, append([]string{"daemon", "start"}, childArgs...)...)
-	// The child re-parses the forwarded flags itself, so nothing has to
-	// travel by env except the child marker and SQLite's process-start temp
-	// directory. Resolve that with the stack's own store-path rules.
-	// Inherited GORTEX_* overrides keep the precedence they have on a
-	// foreground start rather than being re-injected from a flag here.
-	child.Env, err = detachedDaemonEnv(os.Environ(), daemonBackendPath)
+	child, err := detachedDaemonCommand(exe, append([]string{"daemon", "start"}, childArgs...), automatic, os.Stderr)
 	if err != nil {
 		_ = logFile.Close()
 		return err
