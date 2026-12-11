@@ -59,10 +59,14 @@ type doctorAgentRuntime struct {
 // doctorAgentInstall is the shape both adapters' Inspect calls lower into, so
 // the renderer does not branch per agent.
 type doctorAgentInstall struct {
-	ConfigPath    string         `json:"config_path"`
-	ConfigPresent bool           `json:"config_present"`
-	MCPServer     bool           `json:"mcp_server"`
-	Hooks         map[string]int `json:"hooks"`
+	ConfigPath    string `json:"config_path"`
+	ConfigPresent bool   `json:"config_present"`
+	MCPServer     bool   `json:"mcp_server"`
+	// MCPStanza is whether the agent's gortex MCP entry is what this binary
+	// installs (current, stale, stale_command_missing, missing or foreign),
+	// for the agents whose entry doctor can check.
+	MCPStanza string         `json:"mcp_stanza,omitempty"`
+	Hooks     map[string]int `json:"hooks"`
 	// HookSources is the per-file breakdown behind Hooks. An agent that reads
 	// hooks from more than one file needs it: the merged count alone cannot
 	// say which file a hook came from, nor that two of them declare the same
@@ -158,12 +162,12 @@ func doctorAgentProbes(home string) []agentProbe {
 	return []agentProbe{
 		{agent: codex.Name, run: func(since time.Time, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
 			state := codex.Inspect(home)
-			return buildAgentRuntime(agentRuntimeInput{
+			report := buildAgentRuntime(agentRuntimeInput{
 				agent:      codex.Name,
 				hookEvents: codex.HookEvents,
 				install: doctorAgentInstall{
 					ConfigPath: state.ConfigPath, ConfigPresent: state.ConfigPresent,
-					MCPServer: state.MCPServer, Hooks: state.Hooks,
+					MCPServer: state.MCPServer, MCPStanza: state.MCPStanza, Hooks: state.Hooks,
 					HookSources: codexHookSources(state), HooksDisabled: state.HooksDisabled,
 					InstructionsPath: state.InstructionsPath, InstructionsWired: state.InstructionsWired,
 					ShadowedBy: state.ShadowedBy,
@@ -175,6 +179,10 @@ func doctorAgentProbes(home string) []agentProbe {
 				hooksDisabledRemedy: codex.HooksDisabledRemedy,
 				adoption:            doctor.ScanCodexSessions(doctor.CodexHome(), since, 10),
 			}, activity, now)
+			if finding, ok := codexMCPStanzaFinding(state.MCPStanza); ok {
+				report.Findings = append(report.Findings, finding)
+			}
+			return report
 		}},
 		{agent: hooks.AgentClaudeCode, run: func(since time.Time, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
 			state := claudecode.Inspect(home)
@@ -280,6 +288,32 @@ func doctorAgentProbes(home string) []agentProbe {
 			}, activity, now)
 		}},
 	}
+}
+
+// codexMCPStanzaFinding turns a Codex MCP entry that is not what this binary
+// installs into a finding. A missing entry is already reported by the
+// "mcp server registered" line.
+func codexMCPStanzaFinding(stanza string) (doctor.Finding, bool) {
+	switch stanza {
+	case codex.MCPStanzaStale:
+		return doctor.Finding{
+			Severity: doctor.SeverityWarn,
+			Summary:  "the gortex entry in ~/.codex/config.toml differs from what this binary installs",
+			Remedy:   codex.MCPStanzaRemedy,
+		}, true
+	case codex.MCPStanzaStaleCommandMissing:
+		return doctor.Finding{
+			Severity: doctor.SeverityBlocker,
+			Summary:  "the gortex entry in ~/.codex/config.toml runs a command that no longer exists, so Codex cannot start the server",
+			Remedy:   codex.MCPStanzaRemedy,
+		}, true
+	case codex.MCPStanzaForeign:
+		return doctor.Finding{
+			Severity: doctor.SeverityInfo,
+			Summary:  "the gortex entry in ~/.codex/config.toml was not written by Gortex; it is left as it is",
+		}, true
+	}
+	return doctor.Finding{}, false
 }
 
 // codexHookSources lowers the adapter's per-file hook breakdown into the
@@ -478,6 +512,9 @@ func printAgentRuntime(w io.Writer, a doctorAgentRuntime, summary hooks.Effectiv
 	fmt.Fprintf(w, "\n  %s — install\n", a.Agent)
 	if a.Install.ConfigPresent {
 		fmt.Fprintf(w, "    %s mcp server registered\n", mark(a.Install.MCPServer))
+		if a.Install.MCPServer && a.Install.MCPStanza != "" && a.Install.MCPStanza != codex.MCPStanzaCurrent {
+			fmt.Fprintf(w, "    %s mcp server entry %s\n", glyphWarn, a.Install.MCPStanza)
+		}
 	} else {
 		fmt.Fprintf(w, "    %s %s missing\n", glyphAbsent, a.Install.ConfigPath)
 	}
