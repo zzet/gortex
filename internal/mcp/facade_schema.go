@@ -267,8 +267,7 @@ func facadePublicCapabilitySchema(
 		schema["required"] = sortedFacadeSetKeys(requiredTop)
 	}
 	if spec.Facade == "edit" && spec.Operation == "batch" {
-		// Executing a batch takes changes. A status lookup takes a transaction
-		// ID, which callers may also provide when executing an idempotent batch.
+		// Execution and preview need changes. Read-only status needs an ID.
 		execute := map[string]any{"type": "object", "properties": map[string]any{"status_only": map[string]any{"const": false}}}
 		// Spell out the whitespace set used by strings.TrimSpace. The meaning of
 		// \S varies among the regular expression engines that validate schemas.

@@ -13,6 +13,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/parser"
 	"go.uber.org/zap"
 )
@@ -297,6 +298,74 @@ func TestRepositoryMutationExclusiveReturnsStoragePanicAndReleasesLane(t *testin
 	}
 	if err := coordinator.runExclusive(context.Background(), func() error { return nil }); err != nil {
 		t.Fatalf("lane remained unavailable after storage panic: %v", err)
+	}
+}
+
+func TestRepositoryMutationStoragePanicReleasesSourceGate(t *testing.T) {
+	store := builderOpenStore(t, "output-receipt-panic")
+	leases := graphview.NewLeaseManager()
+	owner := graphview.RepositoryOwner{
+		GraphID:     "graph-repo",
+		CheckoutID:  "checkout-repo",
+		Incarnation: "inc-1",
+		RepoPrefix:  "repo",
+	}
+	if err := leases.RegisterRepositoryOwner(owner); err != nil {
+		t.Fatal(err)
+	}
+	authority := NewOutputGenerationAuthority(leases)
+	target := legacyOutputTargetFor(outputStoreIdentity(store), owner.RepoPrefix, t.TempDir(), "")
+	coordinator := newRepositoryMutationCoordinator(nil)
+	nodes := []*graph.Node{{ID: "repo::Repaired", Name: "Repaired", Kind: graph.KindFunction, RepoPrefix: "repo", FilePath: "repo/main.go"}}
+
+	full := sqliteFullError(t)
+	var repair *OutputMutationReceipt
+	defer func() { repair.Abandon() }() // Clean up even if the regression strands the lease.
+	err := func() error {
+		defer store.SetBatchWriteHookForTest(func(_, _ int) error { return full })()
+		return coordinator.runExclusiveFor(t.Context(), OutputEntryContractRepair, func() error {
+			var err error
+			repair, err = authority.Begin(t.Context(), OutputEntryContractRepair, target)
+			if err != nil {
+				return err
+			}
+			return runUnderOutputReceipt(repair, func() error {
+				store.AddBatch(nodes, nil) // The legacy write path panics with the storage error.
+				return nil
+			})
+		})
+	}()
+	var storageErr *store_sqlite.StorageError
+	if !errors.As(err, &storageErr) || !errors.Is(err, full) {
+		t.Fatalf("repair returned %v, want the recovered SQLite-full error", err)
+	}
+	pin := leases.AcquireBaseCorpus(owner.RepoPrefix)
+	err = pin.ValidateAcceptedCurrent()
+	pin.Release()
+	if !errors.Is(err, graphview.ErrBaseCorpusUnwitnessed) {
+		t.Fatalf("failed repair must not certify its partial writes: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	err = coordinator.runExclusiveFor(ctx, OutputEntryRepositoryReconcileLane, func() error {
+		reconcile, err := authority.Begin(ctx, OutputEntryRepositoryReconcileLane, target)
+		if err != nil {
+			return err
+		}
+		return runUnderOutputReceipt(reconcile, func() error { return store.AddBatchChecked(nodes, nil) })
+	})
+	if err != nil {
+		t.Fatalf("reconcile after failed repair could not write: %v", err)
+	}
+	drain, err := leases.CloseRepositoryAdmission(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-drain.Done():
+	default:
+		t.Fatal("repository owner did not drain after recovery")
 	}
 }
 

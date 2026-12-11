@@ -157,7 +157,8 @@ func callToolPolicy(ctx context.Context, client toolCaller, r request, args map[
 		if err == nil && !retryTyped {
 			// Retain explicit incompleteness without changing the RPC outcome,
 			// original response-arrival latency, deadline, or retry authority.
-			a.ReadMetadataState = observePartialMetadata(r, args, role, data)
+			observed := observeReadMetadata(r, args, role, data)
+			a.ReadMetadataState, a.ReadSummaryEmpty = observed.state, observed.emptySummary
 		}
 		if session, ok := client.(*socketClient); ok {
 			a.CWD = session.cwd

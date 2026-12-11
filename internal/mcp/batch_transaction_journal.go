@@ -82,16 +82,15 @@ func readBatchManifest(transactionID string) (batchTransactionReceipt, bool, err
 }
 
 func existingBatchTransactionAction(state *batchTransactionState) string {
-	receipt := state.snapshot()
-	if receipt.Status == "prepared" {
+	state.mu.RLock()
+	prepared := state.receipt.Status == "prepared"
+	state.mu.RUnlock()
+	if prepared {
 		select {
 		case <-state.done:
 			return "recover"
 		default:
 		}
-	}
-	if receipt.Status == "committed" && receipt.GraphStatus != "fresh" {
-		return "refresh_graph"
 	}
 	return "existing"
 }
@@ -121,6 +120,9 @@ func (s *Server) loadOrCreateBatchTransaction(ctx context.Context, transactionID
 		}
 		if fingerprint != "" && persisted.Fingerprint != fingerprint {
 			return nil, "", fmt.Errorf("transaction_id %q is already bound to a different edit payload", transactionID)
+		}
+		if persisted.Status == "prepared" {
+			persisted.DiskStatus = "unknown"
 		}
 		terminal := persisted.Status != "prepared" && (persisted.Status != "committed" || persisted.GraphStatus != "pending")
 		state := &batchTransactionState{

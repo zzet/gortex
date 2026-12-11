@@ -824,7 +824,8 @@ language, and Swift repositories without such a file, are unaffected.
 
 Set `GORTEX_ALLOW_LOCAL_BUILD_SERVERS=1` (or `true`) in the daemon's
 environment to allow it for repositories you trust. It is read from the
-environment only; no repository or user config file can set it. The check runs
+daemon's environment only; no repository or user config file can set it, and
+an embedded `gortex mcp` ignores it. The check runs
 on every server start, so after setting it restart the daemon; re-index the
 repository if you want the skipped enrichment pass to run at the same commit.
 
@@ -891,10 +892,27 @@ The setting is read only from your user config (`~/.gortex/config.yaml`, or
 repository's `.gortex.yaml` nor a server config file passed via `--config`
 grants trust, and agent sessions cannot write your config directory. Run
 `gortex config lsp-build-trust status` to see which config file is read.
+
+- **The trust variables are read from a daemon you start yourself**
+  (`gortex daemon start`, or the installed service). Variables set by an MCP
+  client's configuration are not used by an embedded `gortex mcp` (enabled by
+  `mcp.allow_embedded`), which ignores `GORTEX_LSP_<SERVER>_TRUST_BUILD`,
+  `GORTEX_LSP_TRUST_BUILD` and `GORTEX_ALLOW_LOCAL_BUILD_SERVERS` and logs one
+  warning naming them, or by a daemon Gortex starts automatically, which is
+  started without them and warns that it was.
+- **A Gortex config inside a repository is not used** for build trust or for
+  `mcp.allow_embedded`. When the user config path (after `XDG_CONFIG_HOME`,
+  `HOME` and symbolic links are resolved) lies inside a served or tracked
+  repository, or inside the working directory, nothing is trusted from it, and
+  `gortex config lsp-build-trust status` says the config is not used. A
+  working directory that is your home directory or one of its parents does not
+  count.
+
 Turning servers on applies the next time Gortex uses them, with no
 restart. Turning them off stops new files reaching them at once; a server
 already running keeps running until the daemon restarts (`gortex daemon
-restart`).
+restart`). Deleting the user config resets build trust: a running daemon
+writes its tracked repositories back to it, but not `lsp.build_trust`.
 
 **The build-file gate (second layer).** Once a server with build files is on,
 it is still not started in a workspace, and no file is opened in it, while one
