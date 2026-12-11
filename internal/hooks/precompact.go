@@ -315,20 +315,11 @@ func cappedText(s string, maxLines, maxBytes int) string {
 // unit tests never set it, so they keep their existing "no bridge" semantics,
 // while a live hook process — which sets hookCWD from the payload — reaches a
 // normally-running daemon that only listens on the socket.
-//
-// A resolving refusal (the daemon is searchable but still resolving
-// references) also returns "", and toolRefusedResolving(name) then reports it,
-// so a caller can stay quiet or say so instead of reporting a dead bridge. The
-// daemon answered, so it is not retried over HTTP.
 func callServerTool(port int, name string, args map[string]any) string {
-	resolvingRefusals.Delete(name)
 	cwd := loadHookCWD()
 	if cwd != "" {
 		if raw := callServerToolDaemonFn(cwd, name, args); raw != "" {
 			return raw
-		}
-		if toolRefusedResolving(name) {
-			return ""
 		}
 	}
 	return callServerToolHTTP(port, name, args)

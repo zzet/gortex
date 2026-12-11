@@ -48,17 +48,41 @@ func stubHookDaemon(t *testing.T, fn func(name string) string) {
 	t.Cleanup(func() {
 		callServerToolDaemonFn = old
 		setHookCWD("")
+		resolvingRefusals.Clear()
 	})
 }
 
 // A resolving refusal is the daemon answering, not a dead bridge: the hook gets
-// "" (so nothing is rendered), records it, and does not retry over HTTP. Any
-// other tool error keeps today's fallback.
-func TestResolvingRefusalIsQuietAndNotRetriedOverHTTP(t *testing.T) {
-	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		hits.Add(1)
-		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+// "" (so nothing is rendered) and the refusal is recorded, whether it came over
+// the daemon socket or the HTTP surface. Any later answer clears the record.
+func TestResolvingRefusalIsRecordedAndQuiet(t *testing.T) {
+	code := toolErrorResolving
+	stubHookDaemon(t, func(name string) string { return daemonToolCallText(name, toolErrorFrame(t, name, code)) })
+
+	if got := callServerTool(0, "smart_context", nil); got != "" {
+		t.Fatalf("a resolving refusal must render nothing, got %q", got)
+	}
+	if !toolRefusedResolving("smart_context") {
+		t.Fatal("the socket refusal must be recorded as resolving")
+	}
+	code = "symbol_not_found"
+	if got := callServerTool(0, "smart_context", nil); got != "" {
+		t.Fatalf("a tool error renders nothing, got %q", got)
+	}
+	if toolRefusedResolving("smart_context") {
+		t.Fatal("a later non-resolving answer clears the record")
+	}
+
+	// The HTTP surface answers a bare CallToolResult.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/v1/tools/")
+		var frame struct {
+			Result json.RawMessage `json:"result"`
+		}
+		if err := json.Unmarshal(toolErrorFrame(t, name, toolErrorResolving), &frame); err != nil {
+			t.Error(err)
+		}
+		_, _ = w.Write(frame.Result)
 	}))
 	t.Cleanup(srv.Close)
 	_, portText, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
@@ -69,41 +93,29 @@ func TestResolvingRefusalIsQuietAndNotRetriedOverHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	code := toolErrorResolving
-	stubHookDaemon(t, func(name string) string { return daemonToolCallText(name, toolErrorFrame(t, name, code)) })
-
-	if got := callServerTool(port, "smart_context", nil); got != "" {
-		t.Fatalf("a resolving refusal must render nothing, got %q", got)
+	if got := callServerToolHTTP(port, "analyze", nil); got != "" {
+		t.Fatalf("a resolving refusal over HTTP must render nothing, got %q", got)
 	}
-	if !toolRefusedResolving("smart_context") {
-		t.Fatal("the refusal must be recorded as resolving")
-	}
-	if n := hits.Load(); n != 0 {
-		t.Fatalf("a resolving refusal must not be retried over HTTP, got %d requests", n)
-	}
-
-	code = "symbol_not_found"
-	if got := callServerTool(port, "smart_context", nil); got != "" {
-		t.Fatalf("a tool error renders nothing, got %q", got)
-	}
-	if toolRefusedResolving("smart_context") {
-		t.Fatal("a later non-resolving answer clears the record")
-	}
-	if n := hits.Load(); n != 1 {
-		t.Fatalf("other tool errors keep the HTTP fallback, got %d requests", n)
+	if !toolRefusedResolving("analyze") {
+		t.Fatal("the HTTP refusal must be recorded as resolving")
 	}
 }
 
 // After an edit in the searchable window, detect_changes answers resolving. The
 // mutation and Stop briefings stay quiet instead of claiming the daemon "did
-// not answer", even when the refusal arrives after the wait deadline.
+// not answer", even when the refusal arrives after the wait deadline. The
+// clock is moved past the wait by the fake daemon itself, so nothing sleeps.
 func TestDetectChangesResolvingIsQuiet(t *testing.T) {
+	base := time.Now()
+	var elapsed atomic.Int64
+	oldClock := detectChangesClock
+	detectChangesClock = func() time.Time { return base.Add(time.Duration(elapsed.Load())) }
+	t.Cleanup(func() { detectChangesClock = oldClock })
 	stubHookDaemon(t, func(name string) string {
 		if name != "detect_changes" {
 			return ""
 		}
-		time.Sleep(detectChangesWait + 20*time.Millisecond)
+		elapsed.Add(int64(detectChangesWait + time.Millisecond))
 		return daemonToolCallText(name, toolErrorFrame(t, name, toolErrorResolving))
 	})
 	changes, answered := detectChangeSet(0)
