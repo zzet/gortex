@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"iter"
 	"path"
 	"strings"
 
@@ -22,9 +23,10 @@ type rustExportAliasKey struct {
 }
 
 type rustAliasEntry struct {
-	source    string
-	file      string
-	ambiguous bool
+	source          string
+	file            string
+	ambiguous       bool
+	libraryEligible bool
 }
 
 type rustTypeAliasIndex struct {
@@ -45,6 +47,10 @@ func newRustTypeAliasIndex(g graph.Store) *rustTypeAliasIndex {
 }
 
 func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) string) *rustTypeAliasIndex {
+	return newRustTypeAliasIndexFromEdges(g, usePath, g.EdgesByKind(graph.EdgeImports))
+}
+
+func newRustTypeAliasIndexFromEdges(g graph.Store, usePath func(*graph.Edge) string, edges iter.Seq[*graph.Edge]) *rustTypeAliasIndex {
 	if g == nil {
 		return nil
 	}
@@ -55,7 +61,7 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 		local:      make(map[rustAliasKey]rustAliasEntry),
 		exported:   make(map[rustExportAliasKey]rustAliasEntry),
 	}
-	for edge := range g.EdgesByKind(graph.EdgeImports) {
+	for edge := range edges {
 		if edge == nil || !strings.HasSuffix(edge.From, ".rs") {
 			continue
 		}
@@ -79,8 +85,9 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 			uses := parseRustUseBindings(source)
 			idx.uses[key] = append(idx.uses[key], uses...)
 			if edge.Meta["rust_use_non_root"] != true {
+				libraryUse := edge.Meta["rust_library_use"]
 				for _, binding := range uses {
-					addRustAlias(idx.rootUses, rustAliasKey{repo: repo, file: edge.From, name: binding.local}, rustAliasEntry{source: binding.source, file: edge.From})
+					addRustAlias(idx.rootUses, rustAliasKey{repo: repo, file: edge.From, name: binding.local}, rustAliasEntry{source: binding.source, file: edge.From, libraryEligible: libraryUse == "local" || libraryUse == "public"})
 				}
 			}
 		}
@@ -115,8 +122,9 @@ func addRustAlias[K comparable](aliases map[K]rustAliasEntry, key K, entry rustA
 	}
 	if current.ambiguous || current.source != entry.source {
 		current.ambiguous = true
-		aliases[key] = current
 	}
+	current.libraryEligible = current.libraryEligible && entry.libraryEligible
+	aliases[key] = current
 }
 
 // resolve follows aliases visible in node's source file, then public re-export

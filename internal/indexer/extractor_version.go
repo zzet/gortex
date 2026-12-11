@@ -42,7 +42,7 @@ var extractorVersions = map[string]int{
 	"c":          generatedParserProjectionPolicyVersion, // generated parser projection covers all strictly detected table sizes
 	"php":        4,                                      // framework edges and attribute args are emitted in a stable order (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept (was: class/interface inheritance now emits typed structural edges))
 	"csharp":     26,                                     // body-less interface members carry "bodyless", so the dead-code report tells them from default implementations (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
-	"rust":       11,                                     // preserve proven standard Arc receivers in Rust assertions (was: trace Rust assertion operands to proven struct fields)
+	"rust":       12,                                     // record fallible Cargo library receiver evidence (was: preserve proven standard Arc receivers)
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      2,                                      // explicitly instantiated generic calls emit call edges
 	"python":     4,                                      // optional env-var consumer reads record has_default and cover os.environ.get / single quotes (was: each name in `from X import a, b` gets its own imports edge, so import lines reach find_usages and rename; decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler)
@@ -70,7 +70,7 @@ var extractorVersions = map[string]int{
 	// credential values redacted at extraction, so stores re-extract them
 	// once on upgrade instead of keeping the old, unredacted signatures.
 	"yaml":       2,
-	"toml":       3, // Cargo library names for integration-test ownership
+	"toml":       4, // Cargo library names and conventional library roots for integration-test ownership
 	"json":       2,
 	"hcl":        2,
 	"properties": 2,

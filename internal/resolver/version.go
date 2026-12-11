@@ -72,7 +72,9 @@ import (
 // same-directory match among two or more same-named fields stays unresolved.
 // Working-tree layers withdraw a stdlib stub (and its emptied module) whose last
 // reference the layer replaces, so stored layers carrying it must rebuild.
-const ResolutionSemanticsVersion = 20
+// Rust integration-test calls can bind to a proven fallible Cargo library
+// receiver without replacing the ordinary binding when proof is absent.
+const ResolutionSemanticsVersion = 21
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

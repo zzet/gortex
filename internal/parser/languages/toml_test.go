@@ -60,3 +60,25 @@ func TestTOMLExtractor_CargoLibraryName(t *testing.T) {
 		require.Equal(t, tc.want, name)
 	}
 }
+
+func TestTOMLExtractor_CargoDefaultLibraryRoot(t *testing.T) {
+	const pkg = "[package]\nname = 'demo-fx'\n"
+	for _, tc := range []struct {
+		name, manifest string
+		want           bool
+	}{
+		{"implicit library", pkg, true},
+		{"implicit path", pkg + "[lib]\nname = 'demo'\n", true},
+		{"explicit default path", pkg + "[lib]\npath = 'src/lib.rs'\n", true},
+		{"custom path", pkg + "[lib]\npath = 'lib.rs'\n", false},
+		{"autolib off", pkg + "autolib = false\n", false},
+		{"workspace only", "[workspace]\n", false},
+		{"invalid manifest", pkg + "[lib]\npath = 42\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := NewTOMLExtractor().Extract("Cargo.toml", []byte(tc.manifest))
+			require.NoError(t, err)
+			require.Equal(t, tc.want, result.Nodes[0].Meta["cargo_default_library_root"] == true)
+		})
+	}
+}
