@@ -1203,9 +1203,12 @@ func hasGraphStoreTables(db *sql.DB) (bool, error) {
 
 // walCheckpointInterval is how often runCheckpointLoop passively drains WAL
 // frames into the main database. PASSIVE never waits for long readers and does
-// not shrink the file; explicit/final checkpoints use TRUNCATE instead.
+// not shrink the file; explicit/final checkpoints use TRUNCATE instead. One
+// minute instead of five: an attempt is a non-blocking TryLock that costs
+// nothing when there is nothing to copy, and a shorter interval narrows the
+// backlog a later reclaim or close has to drain.
 const (
-	walCheckpointInterval = 5 * time.Minute
+	walCheckpointInterval = time.Minute
 	// walCheckpointTimeout bounds explicit maintenance pool acquisition,
 	// contention retry, and SQLite execution. Ordinary Close allows slow
 	// checkpoint I/O to finish before closing the connection pools.
@@ -1214,7 +1217,7 @@ const (
 	// non-blocking TryLock; this context only protects an unexpected writer-pool
 	// wait or a slow driver call.
 	walPassiveCheckpointTimeout = 1 * time.Second
-	// A deferred periodic checkpoint must not disappear for another five-minute
+	// A deferred periodic checkpoint must not disappear for another whole
 	// interval. Retry promptly, then exponentially cap contention traffic so a
 	// long bulk writer or read snapshot cannot create a polling storm.
 	walCheckpointRetryInitial = 1 * time.Second
@@ -1250,7 +1253,7 @@ func sqliteCheckpointDSN(path string) string {
 
 // runCheckpointLoop attempts one non-blocking PASSIVE checkpoint per interval.
 // Transient deferrals retry on a bounded 1s..30s exponential cadence rather
-// than disappearing until the next five-minute tick. One reusable timer and
+// than disappearing until the next tick. One reusable timer and
 // goroutine-local state prevent retry goroutine/timer storms.
 var errGenerationBulkCheckpointCoordination = errors.New("store_sqlite: generation bulk checkpoint coordination")
 
