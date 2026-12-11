@@ -775,6 +775,7 @@ func (c *realController) Reload(ctx context.Context) (json.RawMessage, error) {
 	if err := c.configManager.Reload(); err != nil {
 		return nil, fmt.Errorf("reload config: %w", err)
 	}
+	healDuplicateRepos(c.configManager.Global(), c.logger)
 	if c.lifecycle == nil {
 		return nil, fmt.Errorf("checkout lifecycle not initialized")
 	}

@@ -576,9 +576,11 @@ func (c *CheckoutCoordinator) reparentDirtyChain(
 		return 0, "", fmt.Errorf("%w: the chain was built under another identity", errReparentRefused)
 	}
 	var built []int64
-	abandon := func() {
+	abandon := func(cause error) {
+		reason := generationFailureReason(ctx, cause, "carried-over working-tree generation abandoned before publication")
+		cleanupCtx := context.WithoutCancel(ctx)
 		for _, id := range built {
-			c.abandonCopiedGeneration(ctx, id)
+			c.abandonCopiedGeneration(cleanupCtx, id, reason)
 		}
 	}
 	parent := newCommit
@@ -596,46 +598,52 @@ func (c *CheckoutCoordinator) reparentDirtyChain(
 			DependencyRevision: member.DependencyRevision, CreatedAt: now,
 		})
 		if err != nil {
-			abandon()
-			return 0, "", fmt.Errorf("indexer: begin the carried-over working-tree generation: %w", err)
+			cause := fmt.Errorf("indexer: begin the carried-over working-tree generation: %w", err)
+			abandon(cause)
+			return 0, "", cause
 		}
 		if adopted {
 			// Another writer is building this very identity; it owns it.
-			abandon()
-			return 0, "", fmt.Errorf("%w: generation %d is being built by another writer", errReparentRefused, generationID)
+			cause := fmt.Errorf("%w: generation %d is being built by another writer", errReparentRefused, generationID)
+			abandon(cause)
+			return 0, "", cause
 		}
 		built = append(built, generationID)
 		if _, err := c.store.CopyGenerationPayloadWhole(ctx, member.GenerationID, generationID); err != nil {
-			abandon()
-			return 0, "", fmt.Errorf("indexer: copy working-tree generation %d into %d: %w", member.GenerationID, generationID, err)
+			cause := fmt.Errorf("indexer: copy working-tree generation %d into %d: %w", member.GenerationID, generationID, err)
+			abandon(cause)
+			return 0, "", cause
 		}
 		if err := c.store.PublishPayloadGeneration(ctx, generationID, time.Now().Unix()); err != nil {
-			abandon()
-			return 0, "", fmt.Errorf("indexer: publish carried-over working-tree generation %d: %w", generationID, err)
+			cause := fmt.Errorf("indexer: publish carried-over working-tree generation %d: %w", generationID, err)
+			abandon(cause)
+			return 0, "", cause
 		}
 		parent = generationID
 	}
 	newTop := built[len(built)-1]
 	row, found, err := c.catalog.GetViewGeneration(ctx, newTop)
 	if err != nil || !found {
-		abandon()
 		if err == nil {
 			err = fmt.Errorf("indexer: carried-over generation %d vanished", newTop)
 		}
+		abandon(err)
 		return 0, "", err
 	}
 	return newTop, logicalDirtyKey(row, newCommit), nil
 }
 
 // abandonCopiedGeneration gives up one generation a refused or failed
-// re-parent created: a building one is marked failed, a published one
-// superseded, and either is owed to the background sweep.
-func (c *CheckoutCoordinator) abandonCopiedGeneration(ctx context.Context, generationID int64) {
+// re-parent created: a building one is marked failed with its cause, a
+// published one superseded, and either is owed to the background sweep.
+func (c *CheckoutCoordinator) abandonCopiedGeneration(ctx context.Context, generationID int64, reason string) {
 	if generationID <= 0 {
 		return
 	}
-	err := c.catalog.SetViewGenerationState(ctx, generationID,
-		store_sqlite.ViewGenerationFailed, store_sqlite.ViewGenerationBuilding)
+	if strings.TrimSpace(reason) == "" {
+		reason = "copied working-tree generation abandoned before publication"
+	}
+	err := c.catalog.FailViewGeneration(ctx, generationID, reason, store_sqlite.ViewGenerationBuilding)
 	if err != nil {
 		// Not building any more: it was published.
 		c.supersede(ctx, generationID)

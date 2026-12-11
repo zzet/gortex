@@ -67,6 +67,15 @@ func TestConfigLeafRedactsCredentialForms(t *testing.T) {
 		{"quoted sentence in dotenv", ".env", "SECRET_PHRASE=\"Correct horse battery staple.\"\n", "Correct horse"},
 		{"quoted sentence in *.env", "deploy/prod.env", "SECRET_PHRASE=\"Correct horse battery staple.\"\n", "Correct horse"},
 		{"slack xoxs", "c.yaml", "S: xoxs-1234567890-abcdefghij\n", "xoxs-1234567890"},
+		// A kept unquoted value runs to the end of the line; a pair after it
+		// is still checked.
+		{"pair after a kept flag", "config.json", `{"auth": true , "password": "hunter2Secret9"}` + "\n", "hunter2Secret9"},
+		{"pair after a kept reference", "c.yaml", "creds: {token: ${TOKEN} , password: hunter2Secret9}\n", "hunter2Secret9"},
+		{"pair after a kept value in a credential object", "config.json", `{"password": {"default": ${X} , "value": "hunter2Secret9"}}` + "\n", "hunter2Secret9"},
+		{"flag after a kept flag", "c.yaml", "run: deploy --auth=true --password=hunter2Secret9\n", "hunter2Secret9"},
+		{"flag after a withheld flag", "c.yaml", "run: deploy --token=abcdef123456 --password=hunter2Secret9\n", "hunter2Secret9"},
+		{"pair after several non-credential pairs", "config.json", `{"auth": true , "max_tokens": 1, "max_tokens": 2, "max_tokens": 3, "max_tokens": 4, "password": "hunter2Secret9"}` + "\n", "hunter2Secret9"},
+		{"pair after a code-shaped := value", "c.mk", "token := getToken(r); password := \"hunter2Secret9\"\n", "hunter2Secret9"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -124,6 +133,7 @@ func TestConfigLeafKeepsNonSecrets(t *testing.T) {
 		"secret_key_ref: mysecretname\n",
 		"data:\n  DATABASE_HOST: postgresservice\n  LOG: info\n",
 		"data:\n  config: c2VydmljZTogd2Vi\n",
+		"{\"auth\": true , \"region\": \"us-east-1\"}\n",
 	} {
 		if out, hits := ConfigLeaf("c.yaml", body); hits != 0 || out != body {
 			t.Errorf("non-secret was redacted: %q -> %q", body, out)
