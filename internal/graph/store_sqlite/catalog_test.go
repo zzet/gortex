@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -3351,5 +3352,36 @@ func TestCatalogFailViewGenerationRecordsError(t *testing.T) {
 	row, found, err = catalog.GetViewGeneration(ctx, id)
 	if err != nil || !found || row.Error != "checkout changed during build" {
 		t.Fatalf("row after refused CAS = (found=%t, err=%v, error=%q), want original cause preserved", found, err, row.Error)
+	}
+
+	// Oversized reasons are capped at 1024 bytes on a valid UTF-8 rune boundary.
+	id2, err := catalog.CreateViewGeneration(ctx, ViewGeneration{
+		OwnerKind: "dedicated_graph", GraphID: "graph-1", LayerID: "dirty-wt-2",
+		CheckoutID: "wt", GenerationKind: "dirty",
+		LowerViewFingerprint: "fp-1", TreeOID: "tree-b",
+		ConfigHash: "cfg", ExtractorVersions: "ex", ResolverVersion: "rv",
+		DependencyRevision: "dep", State: ViewGenerationBuilding, CreatedAt: 101,
+	})
+	if err != nil {
+		t.Fatalf("CreateViewGeneration (oversized): %v", err)
+	}
+	wantPrefix := strings.Repeat("a", viewGenerationErrorMaxBytes-1)
+	oversized := wantPrefix + "é" + strings.Repeat("b", 64)
+	if err := catalog.FailViewGeneration(ctx, id2, oversized, ViewGenerationBuilding); err != nil {
+		t.Fatalf("FailViewGeneration (oversized): %v", err)
+	}
+	row2, found, err := catalog.GetViewGeneration(ctx, id2)
+	if err != nil || !found {
+		t.Fatalf("GetViewGeneration(%d): found=%t err=%v", id2, found, err)
+	}
+	if len(row2.Error) > viewGenerationErrorMaxBytes || !utf8.ValidString(row2.Error) || row2.Error != wantPrefix {
+		t.Fatalf("oversized error = len(%d) valid=%t match=%t, want len(%d) valid UTF-8 prefix",
+			len(row2.Error), utf8.ValidString(row2.Error), row2.Error == wantPrefix, len(wantPrefix))
+	}
+	// Multi-byte rune fitting exactly on the 1024-byte boundary is preserved intact.
+	exactFit := strings.Repeat("a", viewGenerationErrorMaxBytes-4) + "😀"
+	if got := trimViewGenerationError(exactFit + "tail"); got != exactFit || !utf8.ValidString(got) {
+		t.Fatalf("trimViewGenerationError(exactFit+tail) = len(%d) valid=%t match=%t, want exact %d-byte fit",
+			len(got), utf8.ValidString(got), got == exactFit, viewGenerationErrorMaxBytes)
 	}
 }
