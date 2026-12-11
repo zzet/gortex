@@ -211,7 +211,7 @@ func readbackReferenceCorrect(endpoint string, raw json.RawMessage, image readba
 		if b["condition"] != "symbol_not_found" || data["id"] != readbackReferenceID(image, target) {
 			return false
 		}
-		if b["message"] == "symbol not found: removed by pending edit" && data["reason"] == "removed by pending edit" {
+		if b["message"] == "symbol not found: "+editProbeRemovedSymbolReason && data["reason"] == editProbeRemovedSymbolReason {
 			return true
 		}
 		expectedGuidance := fmt.Sprintf("no symbol with id %q is in the index — it may be spelled differently, live in an unindexed file, or be a local. Search for it rather than reading by id.", readbackReferenceID(image, target))
