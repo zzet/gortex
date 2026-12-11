@@ -4,10 +4,12 @@ package store_sqlite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -353,11 +355,17 @@ func TestMeasureKindGenerationIndexBuild(t *testing.T) {
 	s.stopMaintenanceLane()
 
 	// Seed totalEdges across 8 generations with realistic kinds and metadata.
-	// Insert via SQLite recursive CTE inside a bulk window so seeding several
-	// million edges takes seconds rather than minutes of per-row CGO calls.
+	// Insert via SQLite recursive CTE so seeding several million edges takes
+	// seconds rather than minutes of per-row CGO calls.
 	seedStart := time.Now()
 	const generations = 8
 	metaJSON := `{"via":"member","receiver_type":"Service","confidence_src":"ast"}`
+	if metaBytes, _ := strconv.Atoi(os.Getenv("GORTEX_MEASURE_KIND_INDEX_META_BYTES")); metaBytes > len(metaJSON) {
+		pad := metaBytes - len(metaJSON) - len(`,"detail":""`)
+		if pad > 0 {
+			metaJSON = metaJSON[:len(metaJSON)-1] + `,"detail":"` + strings.Repeat("x", pad) + `"}`
+		}
+	}
 	if _, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + edgesByKindGenerationIndexName); err != nil {
 		t.Fatal(err)
 	}
@@ -365,8 +373,9 @@ func TestMeasureKindGenerationIndexBuild(t *testing.T) {
 	if _, err := s.writerDB.Exec(`PRAGMA synchronous = OFF`); err != nil {
 		t.Fatal(err)
 	}
-	// Drop non-unique secondary indexes during seed and recreate them before
-	// measuring so the store matches a real populated database.
+	// Drop secondary indexes during seed to keep fixture setup fast; recreate
+	// only edges_by_generation and edges_by_kind before measuring (the other
+	// secondary indexes do not affect CREATE INDEX edges_by_kind_generation).
 	dropIdx := []string{
 		"edges_by_from", "edges_by_from_line", "edges_by_from_line_kind",
 		"edges_by_to", "edges_by_js_module", "edges_by_kind", "edges_by_file",
@@ -451,23 +460,7 @@ FROM cnt`, start, end, metaJSON, generations)
 		}
 	}()
 
-	// Launch a concurrent write shortly after the build acquires writeMu so
-	// we measure how long an interactive edit waits behind CREATE INDEX + ANALYZE.
-	writeDone := make(chan time.Duration, 1)
-	writeErrCh := make(chan error, 1)
-	go func() {
-		for !s.writeMu.held() {
-			time.Sleep(time.Millisecond)
-		}
-		wStart := time.Now()
-		err := s.AddBatchChecked([]*graph.Node{{
-			ID: "repo/edit.go::Edited", Name: "Edited", Kind: graph.KindFunction,
-			FilePath: "repo/edit.go", StartLine: 1, RepoPrefix: "repo",
-		}}, nil)
-		writeDone <- time.Since(wStart)
-		writeErrCh <- err
-	}()
-
+	// Phase 1: measure an uninterrupted build (elapsed, WAL peak, index size).
 	buildStart := time.Now()
 	if err := s.buildKindGenerationIndexOnce(context.Background()); err != nil {
 		close(stopPoll)
@@ -481,13 +474,38 @@ FROM cnt`, start, end, metaJSON, generations)
 	close(stopPoll)
 	<-pollDone
 
-	writeWait := <-writeDone
-	if err := <-writeErrCh; err != nil {
-		t.Fatalf("concurrent write failed: %v", err)
-	}
 	afterUsed, afterFree := pragma("page_count"), pragma("freelist_count")
 	indexBytes := ((afterUsed - beforeUsed) + (beforeFree - afterFree)) * pageSize
-	t.Logf("edges=%d elapsed=%s concurrent_write_wait=%s wal_peak_mib=%.1f index_mib=%.1f",
-		totalEdges, elapsed.Round(time.Millisecond), writeWait.Round(time.Millisecond),
+	dbBytes := beforeUsed * pageSize
+
+	// Phase 2: drop the index, start rebuilding, and measure how long an
+	// arriving interactive write waits before the build yields and rolls back.
+	if _, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + edgesByKindGenerationIndexName); err != nil {
+		t.Fatal(err)
+	}
+	s.forgetKindGenerationIndex()
+	yieldErrCh := make(chan error, 1)
+	go func() {
+		yieldErrCh <- s.buildKindGenerationIndexOnce(context.Background())
+	}()
+	for !s.writeMu.held() {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // let CREATE INDEX get underway before the edit arrives
+	wStart := time.Now()
+	if err := s.AddBatchChecked([]*graph.Node{{
+		ID: "repo/edit.go::Edited", Name: "Edited", Kind: graph.KindFunction,
+		FilePath: "repo/edit.go", StartLine: 1, RepoPrefix: "repo",
+	}}, nil); err != nil {
+		t.Fatalf("concurrent write failed: %v", err)
+	}
+	writeWait := time.Since(wStart)
+	yieldErr := <-yieldErrCh
+	if !errors.Is(yieldErr, errLazyIndexYielded) {
+		t.Fatalf("expected build to yield to arriving write, got: %v", yieldErr)
+	}
+
+	t.Logf("edges=%d meta_bytes=%d db_before_mib=%.1f elapsed=%s yielded_write_wait=%s wal_peak_mib=%.1f index_mib=%.1f",
+		totalEdges, len(metaJSON), float64(dbBytes)/(1<<20), elapsed.Round(time.Millisecond), writeWait.Round(time.Millisecond),
 		float64(walPeak.Load())/(1<<20), float64(indexBytes)/(1<<20))
 }

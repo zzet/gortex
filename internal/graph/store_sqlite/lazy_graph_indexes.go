@@ -2,6 +2,7 @@ package store_sqlite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -48,6 +49,11 @@ const (
 
 // maintenanceLazyIndex is the lane job kind of the lazy index build.
 const maintenanceLazyIndex maintenanceJob = "lazy_index"
+
+// errLazyIndexYielded reports that a cancellable lazy index build
+// (edges_by_kind_generation) rolled back and released the writer because an
+// edit or build arrived while it was running.
+var errLazyIndexYielded = errors.New("lazy index build yielded to interactive work")
 
 // lazyIndexState values for storeCore.fileGenerationIndex.
 const (
@@ -398,10 +404,44 @@ func (s *Store) buildLazyIndex(ctx context.Context, name, ddl string, state *ato
 				}
 			}
 		}()
-		err = s.createLazyIndex(ctx, name, ddl)
+		buildCtx, cancelBuild := context.WithCancelCause(ctx)
+		defer cancelBuild(nil)
+		stopYield, yieldJoined := make(chan struct{}), make(chan struct{})
+		if name == edgesByKindGenerationIndexName {
+			go func() {
+				defer close(yieldJoined)
+				ticker := time.NewTicker(chainFoldYieldPoll)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-stopYield:
+						return
+					case <-buildCtx.Done():
+						return
+					case <-ticker.C:
+						if s.writeWanted() || s.buildLaneBusy() {
+							cancelBuild(errLazyIndexYielded)
+							return
+						}
+					}
+				}
+			}()
+		} else {
+			close(yieldJoined)
+		}
+		err = s.createLazyIndex(buildCtx, name, ddl)
+		close(stopYield)
+		<-yieldJoined
 		close(beat)
+		if yielded := context.Cause(buildCtx); err != nil && errors.Is(yielded, errLazyIndexYielded) {
+			err = yielded
+		}
 		elapsed := time.Since(started)
 		if err != nil {
+			if errors.Is(err, errLazyIndexYielded) {
+				log.Printf("store_sqlite: lazy index %s yielded to interactive work elapsed=%s", name, elapsed)
+				return err
+			}
 			s.lazyIndex.failures.Add(1)
 			s.lazyIndex.lastError.Store(err.Error())
 			log.Printf("store_sqlite: lazy index %s build failed elapsed=%s error=%q", name, elapsed, err)
@@ -437,7 +477,10 @@ func (s *Store) createLazyIndex(ctx context.Context, name, ddl string) error {
 	if _, err := preparePlannerStatsConn(ctx, conn); err != nil {
 		return err
 	}
-	tx, err := conn.BeginTx(ctx, nil)
+	// Own the transaction's lifetime synchronously under writeMu so a
+	// cancellation (yield to an arriving edit) finishes rolling back before
+	// writeMu is released to the waiting writer.
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
 	if err != nil {
 		return err
 	}
@@ -447,6 +490,9 @@ func (s *Store) createLazyIndex(ctx context.Context, name, ddl string) error {
 	}
 	if _, err := tx.ExecContext(ctx, `ANALYZE `+quoteSQLiteIdentifier(name)); err != nil {
 		return fmt.Errorf("analyze %s: %w", name, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -456,4 +457,75 @@ func TestKindGenerationIndexBuildHold(t *testing.T) {
 			t.Fatalf("the bounded build was not logged:\n%s", logs.text())
 		}
 	})
+}
+
+// TestKindGenerationIndexBuildYieldsToArrivingWrite proves that once
+// edges_by_kind_generation starts building, an arriving writer interrupts the
+// CREATE INDEX transaction cleanly, rolls it back under writeMu without
+// counting a failure, lets the edit proceed promptly, and a subsequent idle
+// pass builds the index to completion.
+func TestKindGenerationIndexBuildYieldsToArrivingWrite(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off")
+	s, _ := openTempStore(t)
+	s.stopCheckpointLoop()
+	s.stopMaintenanceLane()
+
+	if _, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + edgesByKindGenerationIndexName); err != nil {
+		t.Fatal(err)
+	}
+	s.forgetKindGenerationIndex()
+	// Seed enough edges so CREATE INDEX stays in flight long enough for the
+	// concurrent write to arrive while writeMu is held.
+	_, err := s.writerDB.Exec(`
+WITH RECURSIVE cnt(i) AS (
+	SELECT 0
+	UNION ALL
+	SELECT i + 1 FROM cnt WHERE i + 1 < 300000
+)
+INSERT INTO edges(from_id, to_id, kind, file_path, line, meta, view_gen)
+SELECT 'f' || i, 't' || (i % 10000), 'CALLS', 'a.go', 1, '{}', i % 4 FROM cnt`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buildErrCh := make(chan error, 1)
+	go func() {
+		buildErrCh <- s.buildKindGenerationIndexOnce(context.Background())
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !s.writeMu.held() {
+		if time.Now().After(deadline) {
+			t.Fatal("buildKindGenerationIndexOnce did not acquire writeMu")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	writeStart := time.Now()
+	if err := s.AddBatchChecked([]*graph.Node{{
+		ID: "repo/edit.go::Yielded", Name: "Yielded", Kind: graph.KindFunction,
+		FilePath: "repo/edit.go", StartLine: 1, RepoPrefix: "repo",
+	}}, nil); err != nil {
+		t.Fatalf("concurrent write failed: %v", err)
+	}
+	writeWait := time.Since(writeStart)
+
+	buildErr := <-buildErrCh
+	if !errors.Is(buildErr, errLazyIndexYielded) {
+		t.Fatalf("buildKindGenerationIndexOnce err = %v, want %v", buildErr, errLazyIndexYielded)
+	}
+	if s.kindGenerationIndexPresent() {
+		t.Fatal("yielded build left edges_by_kind_generation present")
+	}
+	if st := s.LazyIndexStats(); st.Failures != 0 || st.KindGenerationPresent {
+		t.Fatalf("yielded build counted as failure or present: %+v", st)
+	}
+	t.Logf("yielded write wait = %s", writeWait.Round(time.Millisecond))
+
+	// Once writes stop, the next pass completes the build cleanly.
+	if err := s.buildKindGenerationIndexOnce(context.Background()); err != nil {
+		t.Fatalf("follow-up idle build failed: %v", err)
+	}
+	if !s.LazyIndexStats().KindGenerationPresent {
+		t.Fatal("follow-up idle build did not build edges_by_kind_generation")
+	}
 }
