@@ -4035,13 +4035,25 @@ func isStoreClosedErr(err error) bool {
 
 // EdgesByKind uses the kind index for the base corpus and the generation index
 // for derived views, where scanning a tiny layer is cheaper than scanning every
-// edge of the requested kind in generation zero and filtering afterward.
+// edge of the requested kind in generation zero and filtering afterward. Default
+// handles keep a single-statement snapshot; a handle bound through
+// BindAnalysisPages reads page by page (edgeKindPages) so no read snapshot is
+// held across a whole kind.
 func (s *Store) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
+	if s.analysisPaged {
+		return func(yield func(*graph.Edge) bool) {
+			s.yieldEdgesOfKind(kind, false, yield)
+		}
+	}
 	return func(yield func(*graph.Edge) bool) {
 		query := baseEdgesByKindSQL
 		args := []any{string(kind), s.viewGen}
 		if s.viewGen > baseViewGeneration {
-			query = generationEdgesByKindSQL
+			if s.edgeGenerationIndexPresent() {
+				query = generationEdgesByKindSQL
+			} else {
+				query = `SELECT ` + lookupEdgeCols + ` FROM edges WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
+			}
 			args = []any{s.viewGen, string(kind)}
 		}
 		out := s.queryEdgesSQL(query, args...)

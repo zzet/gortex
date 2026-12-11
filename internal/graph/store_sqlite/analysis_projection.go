@@ -198,6 +198,11 @@ func (s *Store) edgesLightSeqPages(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge
 			args = append(args, kindsArgs...)
 			args = append(args, analysisProjectionPageSize)
 			page, scanned, last, err := s.edgesLightPage(ctx, db, query, args...)
+			if isNoSuchIndexErr(err) && indexed {
+				indexed = false
+				query = edgesLightPageSQL(false, len(kindsArgs))
+				page, scanned, last, err = s.edgesLightPage(ctx, db, query, args...)
+			}
 			if err != nil {
 				analysisProjectionReadError(ctx, err)
 				return
