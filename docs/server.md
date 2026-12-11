@@ -32,7 +32,7 @@ gortex mcp --index /path/to/repo --server --port 8765
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/v1/health` | GET | Status, node/edge counts, uptime. Counts come from the store's maintained counters, so a health poll never scans the corpus |
+| `/v1/health` | GET | Status, node/edge counts, uptime. Counts come from the store's maintained counters, so a health poll never scans the corpus. `status` is `ok`, or `degraded` with a `reasons` list (see **Health** below); the endpoint always answers 200 |
 | `/v1/tools` | GET | List all available tools with descriptions |
 | `/v1/tools/{name}` | POST | Invoke any MCP tool with JSON arguments. Accepts `?format=gcx` or top-level `"format"` in the body. Under the `core`/`defer` default surface, aliased `analyze` kinds (`processes`, `communities`, `contracts`, …) are routed through the facade to their legacy handlers without requiring `tools_search` promotion — the dashboard's `/v1/processes`, `/v1/communities`, and `/v1/contracts` endpoints rely on this. Non-aliased kinds dispatch as usual. |
 | `/v1/stats` | GET | Graph statistics by kind and language, plus `server_id` + `started_at` |
@@ -43,6 +43,21 @@ gortex mcp --index /path/to/repo --server --port 8765
 | `/v1/dashboard` | GET | Dashboard bundle: totals, kinds, languages, repositories, recent activity, caveats and processes. The whole-corpus stats (reused for 30 s) and the repository table (5 s) come from shared snapshots, so concurrent and polled requests trigger one collection; `stats.snapshot_age_ms` is the age of the older of the two. Returns 503 when either snapshot cannot be collected for this request |
 
 **Auth & binding.** A localhost `--http-addr` (e.g. `127.0.0.1:7411`) permits local clients without a token. Pass `--http-auth-token <token>` or set `$GORTEX_DAEMON_HTTP_TOKEN` to require `Authorization: Bearer <token>` on every `/mcp` and `/v1/*` request (constant-time compare; CORS preflights bypass auth). A token is recommended even on loopback; non-localhost binds without one are rejected at startup. `/healthz` is exempt from auth so liveness probes work.
+
+**Health.** `/v1/health` and `/healthz` report the same health, and `gortex daemon status` shows it on a `health:` line.
+
+| Reason | When | `/healthz` |
+|--------|------|------------|
+| `repo_failed` | A configured repository's load ended without an index (for example a first index that hit a disk error). `daemon status` lists it as `FAILED` with the reason | 503 once held for 30 s |
+| `disk_low` | Free space on the store's volume is below the larger of 1 GiB and 5% of the volume. It clears only once free space is back above that threshold plus the larger of 512 MiB and 1% | 503 once held for 30 s |
+| `repo_prefix_collision` | A configured repository was skipped because another root owns its prefix | stays 200 |
+| `recovery_stopped` | Automatic recovery of an interrupted index stopped; queries over that repository may be incomplete until it is indexed again | stays 200 |
+
+`/v1/health` answers 200 even when degraded: federation peers treat any other status as an unreachable remote. `/healthz` answers 200 with its usual body until a terminal reason has held for 30 s, then 503 with `{"status":"unavailable","reasons":[{"code":"disk_low"}],…}`. Because `/healthz` needs no token, its 503 body carries reason codes only. Use `/v1/health` or `daemon status` for the repository and the message.
+
+**Supervisors and liveness probes.** A supervisor that restarts the daemon on a failing `/healthz` (a container `HEALTHCHECK` with a restart policy, a Kubernetes liveness probe, a platform health check) restarts it while the disk stays low or a repository keeps failing to load. A restart does not free disk, and it re-runs the index that filled it. Prefer `/healthz` as a readiness or alerting signal, or give the volume the headroom below before relying on it for restarts.
+
+**Disk headroom for a first index.** A cold first index into an empty store needs much more free space than the store it leaves: the write-ahead log grows during the bulk load and is checkpointed away afterwards. In one reported cold index (#1820), a 2.5 GB store peaked at about 19 GB of store plus WAL. A new repository index is refused before it starts, with `track_store_space`, when its forecast (from the size of the source the index would read) plus a 1 GiB reserve exceeds the free space on the store's volume. The forecast is a preflight only: a disk-full error during the index is still reported as itself.
 
 **HTTP sessions are agent sessions.** Every `/mcp` and `/v1/tools` call is confined like an MCP agent, with or without an `X-Gortex-Cwd` header: caller-named paths must resolve inside a tracked repository, Git metadata and agent / editor configuration are not writable, and `track_repository` refuses `force` and non-repository roots. Out-of-repository writes (`gortex export --out`, generated docs) and force-tracking a broad root need the `gortex` CLI, which declares the operator role on its daemon connection. See [SECURITY.md](../SECURITY.md#how-a-session-is-classified).
 
