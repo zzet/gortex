@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+
+	"github.com/zzet/gortex/internal/reconcile"
 )
 
 func TestRepositoryCleanupPendingPreservesDurableWriteFailure(t *testing.T) {
@@ -46,11 +48,11 @@ func TestRepositoryCleanupRetryWaitsForOuterAttemptAndOwnedDrain(t *testing.T) {
 		t.Fatalf("capture completion: finish_nil=%v err=%v", finish == nil, err)
 	}
 	close(state.waitReady)
-	if runtime.actionable() {
+	if runtime.actionable(lifecycle.repositoryCleanupHeldFor) {
 		t.Fatal("drain completion raced outer journal persistence")
 	}
 	finish()
-	if !runtime.actionable() {
+	if !runtime.actionable(lifecycle.repositoryCleanupHeldFor) {
 		t.Fatal("completed outer attempt did not become retryable")
 	}
 	select {
@@ -71,11 +73,44 @@ func TestRepositoryCleanupRetryWaitsForOuterAttemptAndOwnedDrain(t *testing.T) {
 func TestRepositoryCleanupPartialInitializationRemainsRetryable(t *testing.T) {
 	state := &repositoryCleanupState{graphID: "graph", attemptDone: make(chan struct{}), waitReady: make(chan struct{})}
 	runtime := &repositoryCleanupRuntime{states: map[string]*repositoryCleanupState{"graph": state}}
-	if runtime.actionable() {
+	notHeld := (&CheckoutLifecycle{}).repositoryCleanupHeldFor
+	if runtime.actionable(notHeld) {
 		t.Fatal("partial close retried before original journal write")
 	}
 	close(state.attemptDone)
-	if !runtime.actionable() {
+	if !runtime.actionable(notHeld) {
 		t.Fatal("partial close failure has no retry owner")
+	}
+}
+
+// TestRepositoryCleanupHoldOnlyCoversConfigRemovingCauses keeps the startup
+// hold to cleanups that end with the repository unconfigured. A cleanup whose
+// cause keeps the configuration entry (an availability or reconcile teardown)
+// is recorded again as soon as it finishes, so holding it would keep a still
+// configured repository out of the whole warmup.
+//
+// Revert-red: drop the unhold in BeginGraphCleanupAttempt and the kept-config
+// graph stays held.
+func TestRepositoryCleanupHoldOnlyCoversConfigRemovingCauses(t *testing.T) {
+	for _, test := range []struct {
+		cause    string
+		wantHeld bool
+	}{
+		{reconcile.CauseUntrack, true},
+		{reconcile.CauseForget, true},
+		{reconcile.CauseReconcileAvailability, false},
+		{reconcile.CauseReconcileRemoval, false},
+	} {
+		t.Run(test.cause, func(t *testing.T) {
+			state := &repositoryCleanupState{graphID: "graph", initialized: true, attemptDone: make(chan struct{}), waitReady: make(chan struct{})}
+			runtime := &repositoryCleanupRuntime{states: map[string]*repositoryCleanupState{"graph": state}, wake: make(chan struct{}, 1)}
+			lifecycle := &CheckoutLifecycle{repositoryCleanup: runtime, repositoryCleanupHeld: map[string]struct{}{"graph": {}}}
+			if _, err := (cleanupHooks{l: lifecycle}).BeginGraphCleanupAttempt(context.Background(), "graph", test.cause); err != nil {
+				t.Fatalf("begin attempt: %v", err)
+			}
+			if got := lifecycle.repositoryCleanupHeldFor("graph"); got != test.wantHeld {
+				t.Fatalf("cause %q: held=%v, want %v", test.cause, got, test.wantHeld)
+			}
+		})
 	}
 }

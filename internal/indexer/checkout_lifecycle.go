@@ -198,6 +198,13 @@ type CheckoutLifecycle struct {
 	rec                         *reconcile.Reconciler
 	logger                      *zap.Logger
 	now                         func() time.Time
+	// repositoryCleanupHeld names the interrupted untracks (by graph ID)
+	// whose physical cleanup a deferring Seed holds back until
+	// ReleaseHeldRepositoryCleanups; repositoryCleanupReleased records that
+	// the release happened, so a later Seed holds nothing. Both are guarded by
+	// repositoryCleanupMu.
+	repositoryCleanupHeld     map[string]struct{}
+	repositoryCleanupReleased bool
 	// buildingRecoveryCutoff is this lifecycle process's start. A building
 	// generation older than it cannot have been created by this process and is
 	// crash residue unless a process-local payload flight has adopted it.
@@ -4512,6 +4519,13 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 		return seedErr
 	}
 	stageCompleted("restore_repository_admissions", started, nil)
+	// The cleanups just restored are untracks a stop interrupted. Their
+	// payload can be millions of rows; a daemon (which releases the hold
+	// once it is ready) keeps that delete off the startup path.
+	held := 0
+	if l.deferredSeedRetirementsEnabled() {
+		held = l.holdRestoredRepositoryCleanups()
+	}
 
 	// Finish cleanup that committed before a crash before reading config. A
 	// demotion may have flipped modes and journalled graph retirement while its
@@ -4520,10 +4534,10 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 	// A teardown still waiting on a reader is the cleanup runtime's to finish.
 	started = stageStarted("resume_reconciler")
 	if err := l.rec.Resume(ctx); err != nil && !onlyRepositoryCleanupPending(err) {
-		stageCompleted("resume_reconciler", started, err)
+		stageCompleted("resume_reconciler", started, err, zap.Int("held_repository_cleanups", held))
 		errs = append(errs, err)
 	} else {
-		stageCompleted("resume_reconciler", started, nil)
+		stageCompleted("resume_reconciler", started, nil, zap.Int("held_repository_cleanups", held))
 	}
 	// A crash can leave a populated generation in building state before any
 	// cleanup journal exists. Daemons install a post-ready worker before opting
