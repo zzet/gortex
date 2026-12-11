@@ -449,6 +449,5 @@ func (mi *MultiIndexer) withContractBaselineOutput(ctx context.Context, output *
 	if err != nil {
 		return err
 	}
-	defer receipt.Abandon() // Also settles a panic; idempotent after Complete.
 	return runUnderOutputReceipt(receipt, fn)
 }

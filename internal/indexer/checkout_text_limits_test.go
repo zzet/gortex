@@ -132,3 +132,30 @@ func TestNoteTextUseOnlyMovesForward(t *testing.T) {
 	c.noteTextUse(later.Add(-time.Second))
 	assert.Equal(t, later, unixNanoTime(c.textUsedAt.Load()))
 }
+
+// A snapshot a stopped coordinator left for its replacement is one of the
+// searchers the limits count and age, and releasing it revokes the slot.
+func TestCheckoutSearcherLimitsCountParkedSnapshots(t *testing.T) {
+	viewmetrics.Reset()
+	tl := newCapTestLifecycle(t, 4)
+	stale := &checkoutTextRestart{}
+	stale.snapshot.Store(&checkoutTextSnapshot{
+		index:  trigram.Build(t.TempDir(), nil),
+		usedAt: tl.clockNow.Add(-checkoutSearcherIdle - time.Second).UnixNano(),
+	})
+	fresh := &checkoutTextRestart{}
+	fresh.snapshot.Store(&checkoutTextSnapshot{index: trigram.Build(t.TempDir(), nil), usedAt: tl.clockNow.UnixNano()})
+	held := &checkoutTextRestart{actor: &CheckoutCoordinator{checkoutID: "held"}}
+	held.snapshot.Store(&checkoutTextSnapshot{index: trigram.Build(t.TempDir(), nil)})
+	tl.textRestarts = map[string]*checkoutTextRestart{"stale": stale, "fresh": fresh, "held": held}
+	tl.searcherCoordinator(t, "live", time.Minute)
+
+	assert.Equal(t, int64(3), tl.checkoutSearcherCount(), "two parked snapshots and one live index; a slot with an actor is not parked")
+	assert.Equal(t, 1, tl.releaseCheckoutSearchers())
+	_, kept := tl.textRestarts["stale"]
+	assert.False(t, kept, "the stale snapshot's slot is revoked")
+	assert.Contains(t, tl.textRestarts, "fresh")
+	assert.Contains(t, tl.textRestarts, "held")
+	assert.Equal(t, int64(2), tl.checkoutSearcherCount())
+	assert.False(t, tl.releaseParkedText("held"), "a slot whose coordinator is running is not parked")
+}

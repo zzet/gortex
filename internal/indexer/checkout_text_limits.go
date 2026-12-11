@@ -98,7 +98,7 @@ func chooseSearcherReleases(slots []searcherSlot, limit int, idle, protect time.
 // releaseCheckoutSearchers applies both limits once and returns how many
 // indexes it dropped.
 func (l *CheckoutLifecycle) releaseCheckoutSearchers() int {
-	if l == nil || !l.parking.limits.Parking {
+	if l == nil || !l.capState.limits.Parking {
 		return 0
 	}
 	now := l.clock()
@@ -152,33 +152,54 @@ func (l *CheckoutLifecycle) checkoutSearcherCount() int64 {
 }
 
 // releaseTextIfUnusedSince drops the coordinator's index if no search used
-// it after usedAt and no search or patch holds it now. A held textMu means
-// the index is in use, so the release is skipped rather than waited for.
+// it after usedAt and no patch or full build holds it now. A held textMu or a
+// build in flight means the index is in use, so the release is skipped
+// rather than waited for.
 func (c *CheckoutCoordinator) releaseTextIfUnusedSince(usedAt time.Time) bool {
 	if c == nil || !c.textMu.TryLock() {
 		return false
 	}
 	defer c.textMu.Unlock()
-	if c.textIndex == nil || !unixNanoTime(c.textUsedAt.Load()).Equal(usedAt) {
+	if c.textIndex == nil || c.textState.buildDone != nil || !unixNanoTime(c.textUsedAt.Load()).Equal(usedAt) {
 		return false
 	}
 	c.dropTextIndexLocked()
 	return true
 }
 
-// TEXT RESTART SEAMS. Parked coordinators' text snapshots (the restart holder of the
-// checkout text-search item, not yet merged) join the set here: each waiting
-// snapshot is a Parked slot with the UsedAt its coordinator had at stop, and
-// releasing one revokes it under coordMu. Until then there are none.
+// parkedTextSlots lists the text snapshots stopped coordinators left for
+// their replacement (checkout_text_restart.go): restart slots with no actor
+// and a stored snapshot, aged by the search their coordinator last served.
+func (l *CheckoutLifecycle) parkedTextSlots() []searcherSlot {
+	if l == nil {
+		return nil
+	}
+	l.coordMu.Lock()
+	defer l.coordMu.Unlock()
+	var out []searcherSlot
+	for checkoutID, restart := range l.textRestarts {
+		if restart == nil || restart.actor != nil {
+			continue
+		}
+		if snapshot := restart.snapshot.Load(); snapshot != nil {
+			out = append(out, searcherSlot{CheckoutID: checkoutID, UsedAt: unixNanoTime(snapshot.usedAt), Parked: true})
+		}
+	}
+	return out
+}
 
-// parkedTextSlots lists the parked text snapshots. Text restart change: textRestarts entries
-// with no actor and a stored snapshot.
-func (l *CheckoutLifecycle) parkedTextSlots() []searcherSlot { return nil }
-
-// releaseParkedText revokes one parked text snapshot. Text restart change:
-// revokeCheckoutTextRestartLocked under coordMu, when the slot still has no
-// actor.
-func (l *CheckoutLifecycle) releaseParkedText(string) bool { return false }
+// releaseParkedText revokes one parked text snapshot, if it is still waiting
+// for a replacement. The next coordinator then builds from first use.
+func (l *CheckoutLifecycle) releaseParkedText(checkoutID string) bool {
+	l.coordMu.Lock()
+	defer l.coordMu.Unlock()
+	restart := l.textRestarts[checkoutID]
+	if restart == nil || restart.actor != nil || restart.snapshot.Load() == nil {
+		return false
+	}
+	l.revokeCheckoutTextRestartLocked(checkoutID)
+	return true
+}
 
 // unixNanoTime turns a stored unix-nanosecond stamp back into a time, with 0
 // as the zero time.

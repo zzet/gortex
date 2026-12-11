@@ -27,16 +27,16 @@ import (
 // leaves its route row exactly as it was, so reads keep being served from the
 // published layers, and the next use reactivates it.
 //
-// Admission never waits for room and is never refused. The activation that
-// pushes the count over the cap wakes the park loop, which parks a victim
+// The cap is a rule of the park loop (checkout_park.go), beside the idle
+// rule. Admission never waits for room and is never refused: the activation
+// that pushes the count over the cap wakes the loop, which parks a victim
 // while the new coordinator is being built. When nothing is parkable, the
 // daemon runs over the cap until something becomes parkable.
 //
 // Never parked: a checkout that served a call in the last
-// coordinatorParkProtect, one whose coordinator is busy (capBusy, the
-// extension of the park item's parkBusy), and one
-// whose route is not ready. A pending route has nothing left to finish it, so
-// reads would fall back to the base corpus.
+// coordinatorParkProtect, one whose coordinator is busy (parkBusyLocked,
+// which includes capBusy), and one whose route is not ready. A pending route
+// has nothing left to finish it, so reads would fall back to the base corpus.
 
 const (
 	// defaultCoordinatorBytes is one live coordinator's estimated resident
@@ -56,8 +56,10 @@ const (
 	// for the reactivated coordinator's first sample.
 	unparkSearchWait = 5 * time.Second
 	unparkSearchPoll = 25 * time.Millisecond
-	// parkReasonCap is the park reason the cap rule records.
-	parkReasonCap = "cap"
+	// coordinatorCapPassEvery is how often the park loop runs the cap rule
+	// without a wake, so a protected checkout that ages out is parked
+	// without waiting for the next admission.
+	coordinatorCapPassEvery = 15 * time.Second
 	// parkingMemoryReleaseEvery rate-limits the heap release that follows a
 	// pass which parked or released something.
 	parkingMemoryReleaseEvery = 15 * time.Second
@@ -185,41 +187,18 @@ func chooseParkVictims(cands []parkCandidate, need int, protect time.Duration, n
 	return victims, need - len(victims)
 }
 
-// coordinatorParking is the lifecycle's parking state.
-type coordinatorParking struct {
+// coordinatorCapState is the lifecycle's live-coordinator cap state.
+type coordinatorCapState struct {
 	limits CoordinatorLimits
 
 	capOnce  sync.Once
 	resolved coordinatorCap
-
-	// wake stands in for the park loop's one-slot wake (park seam: the park
-	// item's wakeParker). Admission sends on it without blocking; buffered to
-	// one so a burst coalesces.
-	wake chan struct{}
 
 	// overCap is set while the last pass was over the cap with nothing
 	// parkable, so the condition is logged once per episode.
 	overCap atomic.Bool
 	// lastRelease is when a pass last returned heap to the OS.
 	lastRelease atomic.Int64
-
-	// PARK SEAMS. The park primitive, its state and its loop belong to the
-	// checkout park item, which lands before this code merges. Until then
-	// these fields are the only way to reach them, and production leaves
-	// them nil, so nothing is parked. When it lands:
-	//   - delete park, parked, lastUse and wake;
-	//   - capParkCoordinator, capCheckoutParked, capCheckoutLastUse and
-	//     capWakeParker call parkCoordinator(ctx, id, expected, "cap"),
-	//     checkoutParked(id), checkoutLastUse(id) and wakeParker();
-	//   - parkOverCap and releaseCheckoutSearchers join the park loop's rule
-	//     list, and capPass goes;
-	//   - parkBusy (the park item's predicate, checked when a park commits)
-	//     calls capBusy, so the commit and the cap rule agree;
-	//   - the park item already reactivates a checkout used while parking,
-	//     and logs and counts each park with its reason.
-	park    func(ctx context.Context, checkoutID string, expected *CheckoutCoordinator, reason string) bool
-	parked  func(checkoutID string) bool
-	lastUse func(checkoutID string) time.Time
 
 	// routeReady replaces the catalog route read (test seam; nil reads the
 	// catalog).
@@ -230,72 +209,54 @@ type coordinatorParking struct {
 // variable so a test can observe the request without building one.
 var activateParkedCheckout = (*CheckoutLifecycle).ActivateCheckout
 
-// --- PARK SEAMS (see coordinatorParking) --------------------------------------
-
-// capParkCoordinator parks checkoutID's coordinator if expected is still the
-// registered one, keeping its route row unchanged. Park change: parkCoordinator.
-func (l *CheckoutLifecycle) capParkCoordinator(ctx context.Context, checkoutID string, expected *CheckoutCoordinator) bool {
-	if park := l.parking.park; park != nil {
-		return park(ctx, checkoutID, expected, parkReasonCap)
-	}
-	return false
-}
-
-// capCheckoutParked reports whether checkoutID is parked. Park change: checkoutParked.
-func (l *CheckoutLifecycle) capCheckoutParked(checkoutID string) bool {
-	if parked := l.parking.parked; parked != nil {
-		return parked(checkoutID)
-	}
-	return false
-}
-
-// capCheckoutLastUse is checkoutID's last call, in memory. Park change:
-// checkoutLastUse.
-func (l *CheckoutLifecycle) capCheckoutLastUse(checkoutID string) time.Time {
-	if lastUse := l.parking.lastUse; lastUse != nil {
-		return lastUse(checkoutID)
-	}
-	return l.idle.used(checkoutID)
-}
-
-// capWakeParker asks the park loop for a pass. It never blocks. Park change:
-// wakeParker.
-func (l *CheckoutLifecycle) capWakeParker() {
-	if l == nil || !l.parking.limits.Parking {
+// wakeParker asks the park loop for a pass. It never blocks, and does
+// nothing when the loop is not running.
+func (l *CheckoutLifecycle) wakeParker() {
+	if l == nil || !l.capState.limits.Parking {
 		return
 	}
+	l.parker.mu.Lock()
+	wake := l.parker.wake
+	l.parker.mu.Unlock()
 	select {
-	case l.parking.wake <- struct{}{}:
+	case wake <- struct{}{}:
 	default:
 	}
 }
 
-// ---------------------------------------------------------------------------
+// parkLoopEvery is the park loop's tick: the idle scan's cadence, or the cap
+// rule's when the cap is on and that is sooner.
+func (l *CheckoutLifecycle) parkLoopEvery() time.Duration {
+	every := l.idleSettings().scanEvery()
+	if l.capState.limits.Parking && coordinatorCapPassEvery < every {
+		every = coordinatorCapPassEvery
+	}
+	return every
+}
 
 // coordinatorCap resolves the cap once, on first use, which is after the
 // daemon installed its standing memory limit, and publishes it.
 func (l *CheckoutLifecycle) coordinatorCap() coordinatorCap {
-	l.parking.capOnce.Do(func() {
-		l.parking.resolved = resolveCoordinatorCap(l.parking.limits,
+	l.capState.capOnce.Do(func() {
+		l.capState.resolved = resolveCoordinatorCap(l.capState.limits,
 			debug.SetMemoryLimit(-1), platform.HostPhysicalMemoryBytes(), cgroupMemoryLimit())
-		viewmetrics.SetGauge(viewmetrics.CoordinatorCap, int64(l.parking.resolved.Max))
+		viewmetrics.SetGauge(viewmetrics.CoordinatorCap, int64(l.capState.resolved.Max))
 		if l.logger != nil {
 			l.logger.Info("checkout lifecycle: live coordinator cap",
-				zap.Int("cap", l.parking.resolved.Max),
-				zap.Int64("budget_bytes", l.parking.resolved.Budget),
-				zap.String("source", l.parking.resolved.Source))
+				zap.Int("cap", l.capState.resolved.Max),
+				zap.Int64("budget_bytes", l.capState.resolved.Budget),
+				zap.String("source", l.capState.resolved.Source))
 		}
 	})
-	return l.parking.resolved
+	return l.capState.resolved
 }
 
-// capPass runs the cap rule and the searcher rule once. park seam: both join
-// the park loop's rule list and this goes. When the pass freed anything, the
-// heap goes back to the OS if the process is quiet, at most once per
-// parkingMemoryReleaseEvery, so the idle footprint follows what is live
-// without a GC landing on a request.
-func (l *CheckoutLifecycle) capPass(ctx context.Context) {
-	if l == nil || !l.parking.limits.Parking {
+// capRules runs the cap rule and the searcher rule once, as part of a park
+// loop pass. When they freed anything, the heap goes back to the OS if the
+// process is quiet, at most once per parkingMemoryReleaseEvery, so the idle
+// footprint follows what is live without a GC landing on a request.
+func (l *CheckoutLifecycle) capRules(ctx context.Context) {
+	if l == nil || !l.capState.limits.Parking {
 		return
 	}
 	parked := l.parkOverCap(ctx)
@@ -304,12 +265,12 @@ func (l *CheckoutLifecycle) capPass(ctx context.Context) {
 		return
 	}
 	now := time.Now()
-	last := l.parking.lastRelease.Load()
+	last := l.capState.lastRelease.Load()
 	if last != 0 && now.Sub(time.Unix(0, last)) < parkingMemoryReleaseEvery {
 		return
 	}
 	if ran, _ := runtimeactivity.RunIfQuiet(0, debug.FreeOSMemory); ran {
-		l.parking.lastRelease.Store(now.UnixNano())
+		l.capState.lastRelease.Store(now.UnixNano())
 	}
 }
 
@@ -317,7 +278,15 @@ func (l *CheckoutLifecycle) capPass(ctx context.Context) {
 // activated than the cap allows, park the least recently used parkable one.
 // It returns the checkouts it parked.
 func (l *CheckoutLifecycle) parkOverCap(ctx context.Context) []string {
-	if l == nil || !l.parking.limits.Parking {
+	return l.parkOverCapWith(ctx, l.parkCoordinator)
+}
+
+// parkOverCapWith is parkOverCap with the park primitive as a parameter, so
+// the rule's choice is testable on a lifecycle with no catalog.
+func (l *CheckoutLifecycle) parkOverCapWith(
+	ctx context.Context, park func(context.Context, string, *CheckoutCoordinator, string) bool,
+) []string {
+	if l == nil || !l.capState.limits.Parking {
 		return nil
 	}
 	limit := l.coordinatorCap().Max
@@ -339,26 +308,26 @@ func (l *CheckoutLifecycle) parkOverCap(ctx context.Context) []string {
 
 	need := demand - limit
 	if need <= 0 {
-		l.parking.overCap.Store(false)
+		l.capState.overCap.Store(false)
 		return nil
 	}
 	cands := make([]parkCandidate, 0, len(registered))
 	for checkoutID, coordinator := range registered {
 		cands = append(cands, parkCandidate{
 			CheckoutID: checkoutID,
-			LastUse:    l.capCheckoutLastUse(checkoutID),
+			LastUse:    l.checkoutLastUse(checkoutID),
 			Busy:       coordinator.capBusy(),
 		})
 	}
 	victims, short := chooseParkVictims(cands, need, coordinatorParkProtect, now,
 		func(checkoutID string) bool { return l.capRouteReady(ctx, checkoutID) })
 	if short > 0 {
-		if !l.parking.overCap.Swap(true) && l.logger != nil {
+		if !l.capState.overCap.Swap(true) && l.logger != nil {
 			l.logger.Info("checkout lifecycle: over the live coordinator cap with nothing parkable",
 				zap.Int("cap", limit), zap.Int("live", live), zap.Int("demand", demand), zap.Int("short", short))
 		}
 	} else {
-		l.parking.overCap.Store(false)
+		l.capState.overCap.Store(false)
 	}
 	var parked []string
 	for _, victim := range victims {
@@ -368,7 +337,7 @@ func (l *CheckoutLifecycle) parkOverCap(ctx context.Context) []string {
 		// The park re-checks the coordinator under the registry lock, logs
 		// and counts it with its reason, and reactivates a checkout a call
 		// reached while it was parking.
-		if l.capParkCoordinator(ctx, victim.CheckoutID, registered[victim.CheckoutID]) {
+		if park(ctx, victim.CheckoutID, registered[victim.CheckoutID], viewmetrics.ParkReasonCap) {
 			parked = append(parked, victim.CheckoutID)
 		}
 	}
@@ -377,7 +346,7 @@ func (l *CheckoutLifecycle) parkOverCap(ctx context.Context) []string {
 
 // capRouteReady reports whether checkoutID's route serves both slots.
 func (l *CheckoutLifecycle) capRouteReady(ctx context.Context, checkoutID string) bool {
-	if probe := l.parking.routeReady; probe != nil {
+	if probe := l.capState.routeReady; probe != nil {
 		return probe(ctx, checkoutID)
 	}
 	if l.catalog == nil {
@@ -388,10 +357,10 @@ func (l *CheckoutLifecycle) capRouteReady(ctx context.Context, checkoutID string
 }
 
 // capBusy reports why parking this coordinator now would cut work short, or
-// "" when it is idle: the cap's extension of the park item's parkBusy. It
-// takes no lock that is held across work (a cycle or a text build in progress
-// is a lock it cannot take at once) and only the short mu and refreshMu
-// sections otherwise, so parkBusy can call it under coordMu.
+// "" when it is idle. parkBusyLocked includes it, so the cap rule's choice and
+// the park's commit agree. Every coordinator lock it reads under is taken with
+// TryLock, and one it cannot take at once counts as busy, so it never waits
+// and is safe under coordMu.
 func (c *CheckoutCoordinator) capBusy() string {
 	if c == nil {
 		return "gone"
@@ -406,14 +375,22 @@ func (c *CheckoutCoordinator) capBusy() string {
 	if !c.textMu.TryLock() {
 		return "text_build"
 	}
+	building := c.textState.buildDone != nil
 	c.textMu.Unlock()
-	c.mu.Lock()
+	if building {
+		return "text_build"
+	}
+	if !c.mu.TryLock() {
+		return "state_locked"
+	}
 	mutations := c.sourceMutations
 	c.mu.Unlock()
 	if mutations > 0 {
 		return "source_mutation"
 	}
-	c.refreshMu.Lock()
+	if !c.refreshMu.TryLock() {
+		return "refresh_locked"
+	}
 	waiters := len(c.refreshWaiters)
 	c.refreshMu.Unlock()
 	if waiters > 0 {
@@ -439,7 +416,7 @@ func (c *CheckoutCoordinator) capBusy() string {
 // when the checkout is not parked, the lifecycle is closing, or the wait
 // ran out; the search then answers as for a checkout nothing indexes.
 func (l *CheckoutLifecycle) awaitParkedSearchCoordinator(ctx context.Context, checkoutID string) *CheckoutCoordinator {
-	if l == nil || !l.capCheckoutParked(checkoutID) {
+	if l == nil || !l.checkoutParked(checkoutID) {
 		return nil
 	}
 	if !activateParkedCheckout(l, checkoutID, "search of a parked checkout") {

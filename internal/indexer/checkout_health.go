@@ -105,6 +105,9 @@ type ViewsHealth struct {
 // the whole block on an error, which reads as "not available" instead.
 func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error) {
 	metrics := viewmetrics.Read()
+	if l != nil && l.catalog != nil {
+		metrics.Gauges[viewmetrics.CheckoutSearcherParkedBytes] = l.parkedCheckoutTextBytes()
+	}
 	// Counted at read time from atomics, so a 1 s sampler sees the level
 	// the searcher limits act on rather than the last pass's.
 	metrics.Gauges[viewmetrics.CheckoutSearchers] = l.checkoutSearcherCount()

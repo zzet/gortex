@@ -578,6 +578,12 @@ type ViewsConfig struct {
 	// MaxBytesPerGraph caps the total recorded payload size, in bytes, of
 	// one graph's ref-view generations. Zero takes the shipped budget.
 	MaxBytesPerGraph int64 `mapstructure:"max_bytes_per_graph" yaml:"max_bytes_per_graph,omitempty"`
+	// SupersededChainRetention is how many replaced dedicated base chains per
+	// graph survive the retirement sweep, so a revert re-adopts a chain
+	// instead of rebuilding it. Zero takes the shipped window (2); a negative
+	// value keeps none, which lets the store shrink as fast as the payload
+	// can be retired.
+	SupersededChainRetention int `mapstructure:"superseded_chain_retention" yaml:"superseded_chain_retention,omitempty"`
 	// LazyWorktreeActivation keeps a linked worktree discovered while the
 	// daemon is running dormant until a session or query selects it, the same
 	// way the startup inventory is always deferred. Off by default: a `git
@@ -596,6 +602,18 @@ type ViewsConfig struct {
 	// every coordinator and every checkout text index live, as before the cap
 	// existed.
 	CoordinatorParking string `mapstructure:"coordinator_parking" yaml:"coordinator_parking,omitempty"`
+	// IdleCoordinatorMinutes parks a linked worktree's build loop after this
+	// many minutes with no use and no uncommitted edit: the loop and its
+	// watcher stop, while the route, the reuse caches and the language servers
+	// stay, so the next use resumes without a rebuild. Nil takes the shipped
+	// 120; 0 disables parking.
+	IdleCoordinatorMinutes *int `mapstructure:"idle_coordinator_minutes" yaml:"idle_coordinator_minutes,omitempty"`
+	// IdleCheckoutDays releases a linked worktree's layers after this many
+	// days with no use and no uncommitted edit; the next use rebuilds them.
+	// Nil takes the shipped 7; 0 disables the release. The
+	// GORTEX_IDLE_CHECKOUT_MINUTES and GORTEX_IDLE_CHECKOUT_DAYS env vars
+	// override it, in that order.
+	IdleCheckoutDays *int `mapstructure:"idle_checkout_days" yaml:"idle_checkout_days,omitempty"`
 }
 
 // CoordinatorParkingSetting parses CoordinatorParking. Empty, on, true, yes

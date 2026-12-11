@@ -99,6 +99,24 @@ const (
 	// coordinator a transition is driving a rebuild with is running and not
 	// registered; the administrative surfaces count those, this level does not.
 	Coordinators = "views_coordinators"
+	// CheckoutSearcherParkedBytes estimates the index memory held between
+	// coordinators for a checkout whose route survives a stop.
+	CheckoutSearcherParkedBytes = "views_checkout_searcher_parked_bytes"
+	// CoordinatorParksTotal counts coordinators parked: the loop and watcher
+	// stopped while the route, the reuse caches and the language servers stay,
+	// by why the park happened. CheckoutsParked is how many are parked now,
+	// and CheckoutUnparkedTotal how many parked checkouts a use resumed.
+	CoordinatorParksTotal = "views_coordinator_parks_total"
+	CheckoutsParked       = "views_checkouts_parked"
+	CheckoutUnparkedTotal = "views_checkout_unparked_total"
+	// IdleScanRunsTotal counts idle-scan passes that ran, and
+	// IdleScanSamplesTotal the working-tree samples (git status) they took:
+	// a scan over checkouts with nothing to give back takes none.
+	IdleScanRunsTotal    = "views_idle_scan_runs_total"
+	IdleScanSamplesTotal = "views_idle_scan_samples_total"
+	// CheckoutUseWritesTotal counts persisted last-use rows; writes are
+	// coalesced to at most one per checkout per minute.
+	CheckoutUseWritesTotal = "views_checkout_use_writes_total"
 	// CoordinatorCap is the live-coordinator cap the lifecycle resolved from
 	// views.max_live_coordinators or the coordinator memory budget. Read
 	// against Coordinators it is the overshoot: admission never waits for
@@ -228,6 +246,8 @@ const (
 	// tree, and how often a moved working tree made the cached one miss.
 	CheckoutSearcherBuiltTotal       = "views_checkout_searcher_built_total"
 	CheckoutSearcherInvalidatedTotal = "views_checkout_searcher_invalidated_total"
+	// CheckoutSearcherRebuildTotal breaks successful full builds down by reason.
+	CheckoutSearcherRebuildTotal = "views_checkout_searcher_rebuild_total"
 	// CheckoutSearchers is how many per-checkout trigram indexes the process
 	// holds, and CheckoutSearcherReleasesTotal how many were dropped by the
 	// idle limit or the searcher cap, by which one.
@@ -389,6 +409,14 @@ const (
 	ContractRepairPendingHeader = "pending_header"
 	ContractRepairStuckReceipt  = "stuck_receipt"
 	ContractRepairStuckEnvelope = "stuck_envelope"
+)
+
+// Why a coordinator was parked: no use and no uncommitted edit for the idle
+// interval, or the least recently used idle coordinator past the
+// live-coordinator cap.
+const (
+	ParkReasonIdle = "idle"
+	ParkReasonCap  = "cap"
 )
 
 // Linked-checkout contract scheduling policies: start a linked worktree's job
@@ -584,6 +612,15 @@ const (
 const (
 	OwnerCheckout = "checkout"
 	OwnerRefView  = "ref_view"
+)
+
+// Reasons a checkout text searcher was rebuilt and installed.
+const (
+	CheckoutRebuildFirstUse         = "first_use"
+	CheckoutRebuildCommitMoved      = "commit_moved"
+	CheckoutRebuildCommitMovedAlias = "commit_moved_alias"
+	CheckoutRebuildCommitMovedLarge = "commit_moved_large"
+	CheckoutRebuildNoManifest       = "no_manifest"
 )
 
 // Retire refusal reasons. They name what was still holding the generation,
@@ -810,8 +847,17 @@ var catalog = map[string]spec{
 	RepositoryLaneHoldSeconds:      {kind: kindDuration, labels: []labelSpec{laneClassLabel}, histogram: RepositoryLaneHoldBucketsTotal},
 	RepositoryLaneHoldBucketsTotal: {kind: kindCounter, labels: []labelSpec{laneClassLabel, waitBucketLabel}},
 
-	Coordinators:   {kind: kindGauge},
-	CoordinatorCap: {kind: kindGauge},
+	Coordinators:                {kind: kindGauge},
+	CheckoutSearcherParkedBytes: {kind: kindGauge},
+	CoordinatorParksTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelReason, values: []string{ParkReasonIdle, ParkReasonCap}},
+	}},
+	CheckoutsParked:        {kind: kindGauge},
+	CheckoutUnparkedTotal:  {kind: kindCounter},
+	IdleScanRunsTotal:      {kind: kindCounter},
+	IdleScanSamplesTotal:   {kind: kindCounter},
+	CheckoutUseWritesTotal: {kind: kindCounter},
+	CoordinatorCap:         {kind: kindGauge},
 
 	GenerationPublishedTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelOwner, values: []string{OwnerCheckout, OwnerRefView}},
@@ -910,7 +956,13 @@ var catalog = map[string]spec{
 
 	CheckoutSearcherBuiltTotal:       {kind: kindCounter},
 	CheckoutSearcherInvalidatedTotal: {kind: kindCounter},
-	CheckoutSearchers:                {kind: kindGauge},
+	CheckoutSearcherRebuildTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelReason, values: []string{
+			CheckoutRebuildFirstUse, CheckoutRebuildCommitMoved, CheckoutRebuildCommitMovedAlias,
+			CheckoutRebuildCommitMovedLarge, CheckoutRebuildNoManifest,
+		}},
+	}},
+	CheckoutSearchers: {kind: kindGauge},
 	CheckoutSearcherReleasesTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelReason, values: []string{SearcherReleaseIdle, SearcherReleaseCap}},
 	}},
