@@ -122,7 +122,11 @@ func killChildWhenReady(t *testing.T, helper, ready string, env ...string) {
 	cmd := exec.Command(os.Args[0], "-test.run=^"+helper+"$", "-test.count=1")
 	// The helper's own temporary files go under this test's directory: a
 	// killed process removes nothing.
-	cmd.Env = append(append(os.Environ(), "TMPDIR="+t.TempDir(), "GORTEX_PARSER_ISOLATION=0"), env...)
+	tmp := t.TempDir()
+	cmd.Env = append(append(os.Environ(), "TMPDIR="+tmp, "TEMP="+tmp, "TMP="+tmp, "GORTEX_PARSER_ISOLATION=0"), env...)
+	// Backstop: Wait returns this long after the process exits even if a
+	// grandchild still holds its pipes.
+	cmd.WaitDelay = 10 * time.Second
 	stderr, err := cmd.StderrPipe()
 	require.NoError(t, err)
 	var stdout strings.Builder
@@ -157,6 +161,9 @@ func killChildWhenReady(t *testing.T, helper, ready string, env ...string) {
 	select {
 	case _, ok := <-parked:
 		if !ok {
+			// The scanner can stop with the helper still alive (a stderr
+			// line over its buffer): kill it before waiting.
+			_ = cmd.Process.Kill()
 			waitErr := cmd.Wait()
 			exited = true
 			t.Fatalf("helper exited before %q (%v):\nstderr:\n%s\nstdout:\n%s", ready, waitErr, <-transcript, stdout.String())

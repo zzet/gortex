@@ -70,11 +70,15 @@ func TestHelperWarmupKillChild(t *testing.T) {
 func killWarmupAt(t *testing.T, storePath, configPath, phase string) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperWarmupKillChild$", "-test.count=1")
+	tmp := t.TempDir() // a killed process removes nothing it made
 	cmd.Env = append(os.Environ(),
-		"TMPDIR="+t.TempDir(), // a killed process removes nothing it made
+		"TMPDIR="+tmp, "TEMP="+tmp, "TMP="+tmp,
 		warmupKillStoreEnv+"="+storePath,
 		warmupKillConfigEnv+"="+configPath,
 		killpoint.EnvVar+"="+phase)
+	// Backstop: Wait returns this long after the process exits even if a
+	// grandchild still holds its pipes.
+	cmd.WaitDelay = 10 * time.Second
 	stderr, err := cmd.StderrPipe()
 	require.NoError(t, err)
 	var stdout strings.Builder
@@ -109,6 +113,9 @@ func killWarmupAt(t *testing.T, storePath, configPath, phase string) {
 	select {
 	case _, ok := <-parked:
 		if !ok {
+			// The scanner can stop with the helper still alive (a stderr
+			// line over its buffer): kill it before waiting.
+			_ = cmd.Process.Kill()
 			waitErr := cmd.Wait()
 			exited = true
 			t.Fatalf("helper exited before parking at %s (%v):\nstderr:\n%s\nstdout:\n%s", phase, waitErr, <-transcript, stdout.String())
