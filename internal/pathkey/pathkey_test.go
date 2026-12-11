@@ -143,5 +143,3 @@ func TestIsASCII(t *testing.T) {
 		}
 	}
 }
-
-var  _   =   1 // temporary: proves CI rejects bad formatting
