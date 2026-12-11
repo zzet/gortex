@@ -843,6 +843,11 @@ func (b *SparseGenerationBuilder) claimedBaseCopyPlan(
 	case state.ExtractorVersions != extractorVersions && !b.claimedContractCopyPolicy(ctx, state, extractorVersions):
 		return false, none, "generation zero was indexed by different extractor versions"
 	}
+	// A cut-short replacement or a deferred pass that never ran leaves a
+	// freshness row that does not describe generation zero's graph.
+	if len(b.Store.RepoWork(repoPrefix)) > 0 {
+		return false, none, "generation zero has outstanding work"
+	}
 	head, clean, proved := claimedBaseWorkingTreeState(ctx, rootPath)
 	switch {
 	case head == "":

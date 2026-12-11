@@ -246,3 +246,168 @@ func (idx *Indexer) outstandingDeferredPasses() (graph.RepoWork, bool) {
 	}
 	return row, true
 }
+
+// beginMarkerRecovery counts one automatic recovery started from row and
+// returns the function that settles it. Only a kill or a failure leaves the
+// count raised: an attempt that stopped because its context was cancelled (a
+// graceful shutdown) is put back, so ordinary restarts during a long
+// recovery do not use up the bound. A successful recovery publishes, which
+// removes the record and its count with it.
+func beginMarkerRecovery(ws graph.RepoWorkStore, row graph.RepoWork, logger *zap.Logger) func(ctx context.Context, err error) {
+	if ws == nil || row.Kind == "" {
+		return func(context.Context, error) {}
+	}
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	prev := row.Attempts
+	if err := ws.SetRepoWorkAttempts(row.RepoPrefix, row.Kind, prev+1); err != nil {
+		logger.Warn("indexer: record recovery attempt failed",
+			zap.String("repo", row.RepoPrefix), zap.String("kind", string(row.Kind)), zap.Error(err))
+	}
+	return func(ctx context.Context, err error) {
+		if err == nil || ctx == nil || ctx.Err() == nil {
+			return
+		}
+		if restoreErr := ws.SetRepoWorkAttempts(row.RepoPrefix, row.Kind, prev); restoreErr != nil {
+			logger.Warn("indexer: restore recovery attempt count failed",
+				zap.String("repo", row.RepoPrefix), zap.String("kind", string(row.Kind)), zap.Error(restoreErr))
+		}
+	}
+}
+
+// Recovery reasons, as ReconcileRepoCtx logs them beside route=full_retrack.
+const (
+	recoveryReasonRetrackMarker     = "retrack_marker"
+	recoveryReasonMissingIndexState = "missing_index_state"
+	recoveryReasonDeferredContracts = "deferred_contracts"
+)
+
+// markerRoute is what a repository's durable records ask of the restart.
+type markerRoute struct {
+	// fullRetrack forces a whole-repository re-track before ready; reason
+	// says why.
+	fullRetrack bool
+	reason      string
+	// resumeFirstIndex: a direct first index was cut after it recorded some
+	// mtimes. The census route resumes it, but never as a no-op, and its end
+	// publishes like the first index would have.
+	resumeFirstIndex bool
+	// rearm lists deferred passes owed without a re-parse.
+	rearm []string
+	// row is the record the route came from, empty for missing_index_state.
+	row graph.RepoWork
+	// exhausted: automatic recovery from row has stopped.
+	exhausted bool
+}
+
+// counted reports whether the route is a recovery the bound counts.
+func (r markerRoute) counted() bool {
+	return (r.fullRetrack || r.resumeFirstIndex) && r.row.Kind != ""
+}
+
+// markerRouteAtBoot reads this repository's records and freshness row and
+// returns the recovery they ask for. It runs in ReconcileRepoCtx, which only
+// reaches it for a repository with prior mtimes.
+//
+//	re-track record, replace          → full_retrack reason=retrack_marker
+//	re-track record, first_index      → resume through the census route
+//	no record, no freshness row       → full_retrack reason=missing_index_state
+//	deferred record owing contracts   → full_retrack reason=deferred_contracts
+//	deferred record, other passes     → re-arm them, no re-parse
+//
+// A record whose recovery is exhausted forces nothing; it stays for status.
+func (idx *Indexer) markerRouteAtBoot() markerRoute {
+	ws := idx.repoWorkStoreFor(idx.graph)
+	if ws == nil {
+		return markerRoute{}
+	}
+	rows := ws.RepoWork(idx.repoPrefix)
+	if row, ok := graph.FindRepoWork(rows, graph.RepoWorkRetrack); ok {
+		if row.RecoveryExhausted() {
+			return markerRoute{row: row, exhausted: true}
+		}
+		if row.Phase == graph.RetrackPhaseFirstIndex {
+			return markerRoute{resumeFirstIndex: true, row: row}
+		}
+		return markerRoute{fullRetrack: true, reason: recoveryReasonRetrackMarker, row: row}
+	}
+	if reader, ok := idx.graph.(graph.RepoIndexStateReader); ok {
+		if _, found, err := reader.GetRepoIndexState(idx.repoPrefix); err == nil && !found {
+			return markerRoute{fullRetrack: true, reason: recoveryReasonMissingIndexState}
+		}
+	}
+	if row, ok := graph.FindRepoWork(rows, graph.RepoWorkDeferredPasses); ok {
+		if row.HasPass(graph.DeferredPassContracts) {
+			if row.RecoveryExhausted() {
+				return markerRoute{row: row, exhausted: true}
+			}
+			return markerRoute{fullRetrack: true, reason: recoveryReasonDeferredContracts, row: row}
+		}
+		return markerRoute{rearm: row.Passes, row: row}
+	}
+	return markerRoute{}
+}
+
+// logMarkerRoute reports a recovery the records chose, or the stop of one.
+func (idx *Indexer) logMarkerRoute(r markerRoute) {
+	switch {
+	case r.exhausted:
+		idx.logger.Error("indexer: automatic recovery stopped",
+			zap.String("repo", idx.repoPrefix),
+			zap.String("kind", string(r.row.Kind)),
+			zap.Int("attempts", r.row.Attempts),
+			zap.String("action", "run index_repository to rebuild this repository"))
+	case r.fullRetrack, r.resumeFirstIndex:
+		reason := r.reason
+		if r.resumeFirstIndex {
+			reason = "first_index_resume"
+		}
+		idx.logger.Info("indexer: recovering interrupted repository work",
+			zap.String("repo", idx.repoPrefix),
+			zap.String("reason", reason),
+			zap.Int("attempt", r.row.Attempts+1))
+	case len(r.rearm) > 0:
+		idx.logger.Info("indexer: re-arming deferred passes an interrupted start left",
+			zap.String("repo", idx.repoPrefix),
+			zap.Strings("passes", r.rearm))
+	}
+}
+
+// finishFirstIndexResume publishes the end of a first index a restart resumed
+// through the census route. The route wrote the files the cut-short index had
+// not reached; this ends the re-track record and records the passes the first
+// index would have deferred: enrichment, which it never reached, and in batch
+// mode the workspace resolve. The contract pass is not owed again: a first
+// index cut before publication never accepted its contract journal, and the
+// route's own contract refresh covers what it re-parsed.
+//
+// The freshness row the route wrote is republished unchanged when there is
+// one, so its workspace fingerprint survives.
+func (idx *Indexer) finishFirstIndexResume(ctx context.Context, rootAbs string, result *IndexResult, deferResolve bool) ([]string, error) {
+	ws := idx.repoWorkStoreFor(idx.graph)
+	if ws == nil || result == nil {
+		return nil, nil
+	}
+	var passes []string
+	if deferResolve {
+		passes = append(passes, graph.DeferredPassResolve)
+	}
+	if result.FileCount > 0 && idx.semanticEnrichmentConfigured() {
+		passes = append(passes, graph.DeferredPassEnrich)
+	}
+	st := graph.RepoIndexState{}
+	found := false
+	if reader, ok := idx.graph.(graph.RepoIndexStateReader); ok {
+		if existing, ok, err := reader.GetRepoIndexState(idx.repoPrefix); err == nil && ok {
+			st, found = existing, true
+		}
+	}
+	if !found {
+		st = idx.repoIndexStateFor(rootAbs, "", result.NodeCount, result.EdgeCount)
+	}
+	if err := publishRepoIndexStateRetrying(ctx, ws, st, passes); err != nil {
+		return nil, fmt.Errorf("indexer: publish resumed first index for %s: %w", idx.repoPrefix, err)
+	}
+	return graph.NormalizeRepoWorkPasses(passes), nil
+}

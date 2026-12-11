@@ -4600,7 +4600,7 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		// here) because the changed-file set is not enumerated on this path, so
 		// callers must key "did this repo change" off FullRetrack instead.
 		fullRetrack := func() (*IndexResult, error) {
-			r, e := idx.indexCtxRaw(ctx, absPath)
+			r, e := idx.indexCtxRaw(withReplacementIndex(ctx), absPath)
 			if e == nil && r != nil {
 				r.FullRetrack = true
 			}
@@ -4623,7 +4623,26 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			zap.Int("changed_files", len(changed)), zap.Int("deleted_files", len(deleted)),
 			zap.Bool("force_full", forceFull), zap.Bool("census_failed", censusErr != nil))
 		defer applyTiming.abort()
+		// Durable work-outstanding records outrank the census: they exist
+		// precisely because a kill can leave every mtime current over a
+		// repository whose replacement, first index or deferred passes never
+		// finished (work_outstanding.go). A record whose automatic recovery
+		// has stopped forces nothing; it stays for status and the log.
+		marker := idx.markerRouteAtBoot()
+		idx.logMarkerRoute(marker)
+		finishRecovery := func(context.Context, error) {}
+		if marker.counted() {
+			finishRecovery = beginMarkerRecovery(idx.repoWorkStoreFor(idx.graph), marker.row, idx.logger)
+		}
+		recoveryReason := ""
 		switch {
+		case marker.fullRetrack:
+			// Ahead of a failed census too: the preserving full-root
+			// incremental pass re-parses only stale files and cannot refill
+			// rows a cut-short replacement evicted.
+			route = "full_retrack"
+			recoveryReason = marker.reason
+			result, err = fullRetrack()
 		case censusErr != nil:
 			// A partial filesystem census cannot safely authorize replacement:
 			// preserve rows below unreadable paths through the existing
@@ -4633,7 +4652,7 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		case forceFull:
 			route = "full_retrack"
 			result, err = fullRetrack()
-		case churn == 0 && !idx.merkleEnabled() && len(idx.extractorVersionStaleLangSet()) == 0 && idx.censusResolutionCurrent(absPath):
+		case churn == 0 && !marker.resumeFirstIndex && !idx.merkleEnabled() && len(idx.extractorVersionStaleLangSet()) == 0 && idx.censusResolutionCurrent(absPath):
 			route = "census_noop"
 			result, err = idx.cleanCensusResult(ctx, detected, start)
 		case churn == 0:
@@ -4663,11 +4682,26 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			result, receipt, batch, err = idx.incrementalReindexPathsWithReceiptMode(absPath, append(changed, deleted...), incrementalPathMode{detectDeletions: true, forceExplicitFiles: true})
 		}
 		applyTiming.complete(err, zap.String("route", route))
+		finishRecovery(ctx, err)
 		if err != nil {
 			return fmt.Errorf("reconciling %s: %w", absPath, err)
 		}
 		if result == nil {
 			return fmt.Errorf("reconciling %s returned a nil result", absPath)
+		}
+		switch {
+		case marker.resumeFirstIndex && !result.FullRetrack:
+			// The census route resumed a cut-short first index; publish its
+			// end, which the cut-short index never reached.
+			owed, pubErr := idx.finishFirstIndexResume(ctx, absPath, result, batchMode.deferResolve)
+			if pubErr != nil {
+				return fmt.Errorf("reconciling %s: %w", absPath, pubErr)
+			}
+			result.RearmedDeferredPasses = owed
+		case len(marker.rearm) > 0 && !result.FullRetrack:
+			// Deferred passes owed without a re-parse: the batch caller
+			// counts the repository as changed so its passes run again.
+			result.RearmedDeferredPasses = append([]string(nil), marker.rearm...)
 		}
 		publishTiming := mi.startReconcilePhase(mi.logger, prefix, "publish_and_catchup", zap.String("route", route))
 		defer publishTiming.abort()
@@ -4758,14 +4792,22 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 
 		publishTiming.complete(nil)
 		// Total includes nested phase timings: do not sum it with them.
-		mi.logger.Info("daemon: reconciled repo from snapshot",
+		reconciledFields := []zap.Field{
 			zap.String("prefix", prefix),
 			zap.String("route", route),
 			zap.Int("changed", len(changed)),
 			zap.Int("deleted", len(deleted)),
 			zap.Bool("full_retrack", result.FullRetrack),
 			zap.Int("stale_files_reindexed", result.StaleFileCount),
-			zap.Duration("elapsed", time.Since(start)))
+			zap.Duration("elapsed", time.Since(start)),
+		}
+		if recoveryReason != "" {
+			reconciledFields = append(reconciledFields, zap.String("reason", recoveryReason))
+		}
+		if len(result.RearmedDeferredPasses) > 0 {
+			reconciledFields = append(reconciledFields, zap.Strings("rearmed_passes", result.RearmedDeferredPasses))
+		}
+		mi.logger.Info("daemon: reconciled repo from snapshot", reconciledFields...)
 		if len(changed) > 0 || len(deleted) > 0 {
 			mi.logger.Debug("daemon: reconcile changed-file census",
 				zap.String("prefix", prefix),
