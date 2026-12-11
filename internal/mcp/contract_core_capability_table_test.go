@@ -402,6 +402,7 @@ func contractCoreUnprobedCapabilities() []contractCoreCapName {
 		{"RepoNodeIdentitySequencer", capOf[graph.RepoNodeIdentitySequencer]},
 		{"RepoSlugMismatchChecker", capOf[graph.RepoSlugMismatchChecker]},
 		{"RepoNodeKindIDReader", capOf[graph.RepoNodeKindIDReader]},
+		{"RepoWorkStore", capOf[graph.RepoWorkStore]},
 		{"ResolverNameScopeFinder", capOf[graph.ResolverNameScopeFinder]},
 		{"ScopeBindingNodeSequencer", capOf[graph.ScopeBindingNodeSequencer]},
 		{"ScopedCrossRepoCandidates", capOf[graph.ScopedCrossRepoCandidates]},
