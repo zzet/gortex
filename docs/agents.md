@@ -224,7 +224,10 @@ gortex init --hooks-only             # refresh supported agent hooks only
 
 # Observe-only
 gortex doctor                        # config + hook activity + adoption
-gortex doctor --json                 # machine-readable report (always complete)
+gortex doctor --json                 # machine-readable report (always complete);
+                                     # environment.proxy_last_event and
+                                     # proxy_last_abnormal_event come from the
+                                     # `gortex mcp` event log
 gortex doctor --redact               # safe to paste into an issue
 gortex doctor --all                  # include adapters that are not installed
 ```
@@ -428,6 +431,14 @@ to the source file and the hook's position within its event. Review moved hooks
 in `/hooks` after consolidating. `gortex doctor` shows where hooks are declared
 and warns about Gortex events declared in both files. It also reports when
 `[features] hooks = false` disables all hook execution.
+
+`gortex doctor` also checks the `[mcp_servers.gortex]` entry itself, as
+`mcp_stanza` in the agent's `install` object of `--json`: `current` (installing
+from this binary would change nothing), `stale` (an upgrade changed what the
+installer writes), `stale_command_missing` (the command it runs no longer
+exists, so Codex cannot start the server; a blocker), `missing`, or `foreign`
+(an entry Gortex did not write, which is left alone). For `stale` and
+`stale_command_missing` the remedy is `gortex install --agents=codex`.
 
 When hooks are enabled
 (the default), Codex receives user-level hooks. The default posture remains

@@ -31,7 +31,7 @@ Gortex exposes a knowledge-graph query surface over the [Model Context Protocol]
 
 ## Daemon availability and embedded fallback
 
-`gortex mcp` connects to and may auto-start the shared daemon. If no compatible daemon can be reached, it exits by default instead of starting a private in-process server. This prevents multiple MCP clients from silently indexing the same repository in parallel.
+`gortex mcp` connects to and may auto-start the shared daemon. If no compatible daemon can be reached, it does not start a private in-process server by default: it answers the MCP host itself until a daemon connects (see [When the daemon is down or restarts](#when-the-daemon-is-down-or-restarts)). This prevents multiple MCP clients from silently indexing the same repository in parallel.
 
 To retain the legacy standalone behavior, opt in from the user-level config (`~/.gortex/config.yaml`, or `$XDG_CONFIG_HOME/gortex/config.yaml`):
 
@@ -42,13 +42,25 @@ mcp:
 
 Repository-local `.gortex.yaml` files cannot enable this machine-level permission.
 
-With the opt-in, daemon-unavailable launches—including `gortex mcp --index ...`—use a private temporary SQLite store that is removed on exit and rebuild the tree on every launch.
+With the opt-in, daemon-unavailable launches—including `gortex mcp --index ...`—use a private temporary SQLite store that is removed on exit and rebuild the tree on every launch. `gortex mcp --proxy` never uses the embedded server, even with the opt-in. If the embedded server cannot be prepared, `gortex mcp` writes the reason to stderr and answers the host as it does without the opt-in.
 
 The embedded server is an agent session like any other MCP client: its working directory is the launch directory when that lies inside the indexed tree, caller-named paths stay confined to the indexed repository, and out-of-repository writes or `track_repository force` are refused. Use the `gortex` CLI against a running daemon for those.
 
 ## When the daemon is down or restarts
 
-Once `gortex mcp` is relaying to the daemon, it keeps the MCP host's stdio connection open when the daemon exits, restarts, or is replaced by an incompatible version. It reconnects in the background (the first attempt at once, then every 250 ms, doubling to 1 s, with no cutoff) and answers the host itself in the meantime. It exits only when stdin closes, when its parent process is gone (Unix), or when writing to stdout fails. A daemon that stops reading counts as gone once 5 s pass with no part of a frame written; a large frame on a slow but live daemon does not trip it.
+`gortex mcp` keeps the MCP host's stdio connection open whether or not a daemon is up: at startup, and when the daemon exits, restarts, or is replaced by an incompatible version. It connects in the background (the first attempt at once, then every 250 ms, doubling to 1 s, with no cutoff) and answers the host itself in the meantime. It exits only when stdin closes, when its parent process is gone (Unix), or when writing to stdout fails. A daemon that stops reading counts as gone once 5 s pass with no part of a frame written; a large frame on a slow but live daemon does not trip it.
+
+### Startup
+
+Unless the embedded server is allowed, `gortex mcp` reads stdin at once. (With `mcp.allow_embedded`, it still runs the daemon check first, to choose between the daemon and the embedded server.) The daemon check (auto-starting the daemon when `GORTEX_AUTOSTART` allows, or replacing a daemon older than the binary) runs in the background, and the first connect attempt waits for it. Frames the host sends in the first 500 ms, or until that first attempt resolves, are held in order, so a daemon that is about to answer gets the real `initialize`; after that the proxy answers them as described below.
+
+A daemon that is running but older than the binary is reported on stderr once, on the first connect, with the restart command.
+
+When no daemon runs and none will be started for this session (autostart is off, or `gortex daemon stop` left a stop intent), `-32098` says so: `daemon_state` is `stopped`, `required_action` is `start_daemon`, and the message names the start command (`gortex daemon start`, or the service unit's start command when one is configured). When a service unit is configured and autostart is on, the supervisor owns the daemon and no `start_daemon` is given.
+
+### Starting the daemon again
+
+While no daemon is connected, the proxy re-runs the startup daemon check itself: 10 s after a connection is lost, and every 10 s after a check that left it without one. It covers a daemon that crashed and a start that never brought one up. The check never starts a daemon the user stopped, one a service unit owns, or one whose last start failed within the 5 s spawn cooldown, and it is skipped while the reachable daemon is incompatible. A daemon it starts is dialed at once.
 
 ### While no daemon is connected
 
@@ -81,6 +93,7 @@ The catalogue is built off the relay the first time it is needed in an outage an
 | `retryable`, `delivery_unknown` | As in the table above. |
 | `daemon_state` | `starting` (no connect attempt has failed yet), `stopped` (nothing listens on the daemon socket, or the daemon closed the connection), `unreachable` (a daemon is there, but connecting or restoring the session failed), `incompatible` (see below). |
 | `cause` | The error behind the outage, or `version_mismatch`. |
+| `required_action` | `start_daemon` when no daemon will start by itself (see [Startup](#startup)). |
 
 When the reachable daemon speaks an incompatible protocol, waiting does not help, and every request (except `ping`) gets the non-retryable form, with these extra fields:
 
@@ -90,7 +103,7 @@ When the reachable daemon speaks an incompatible protocol, waiting does not help
 | `daemon_version`, `daemon_protocol` | The daemon's release and protocol number (`null` when unknown). |
 | `proxy_version`, `proxy_protocol` | This binary's release and protocol number. |
 
-The message text names the same action. The proxy writes one stderr line when it finds the mismatch, checks again every 30 s, and returns to normal once a compatible daemon answers.
+The message text names the same action. The proxy writes one stderr line when it finds the mismatch, checks again every 30 s, and returns to normal once a compatible daemon answers. The state holds when the incompatible daemon merely goes away: the action it names is still what brings up a daemon this binary can use. A mismatch found at startup is answered the same way; `gortex mcp` no longer exits.
 
 ### `-32097`: session reset
 
@@ -124,6 +137,14 @@ On a **new daemon instance**, the proxy restores the session before it forwards 
 | Anything else a successful call left in the daemon's session (for example overlays, or the active project), as the daemon's tool effect registry classifies it | Lost. Listed in `lost` and in the result note, and fenced. |
 
 A compact-surface call is classified by the legacy tool its operation runs, and `lost` names that tool: `overlay` with operation `push` is listed as `overlay_push`, and an `edit` call leaves no session state.
+
+### Event log
+
+The proxy appends one JSON line per episode to `mcp-proxy-events.jsonl` in the Gortex cache directory (`~/.gortex/cache`, or `$XDG_CACHE_HOME/gortex`): its exit, the loss of a daemon connection, an incompatible daemon, and a daemon start that failed. Each is written once per episode, not once per retry. Before a write would take the file past 1 MiB it is renamed to `mcp-proxy-events.jsonl.1`, replacing an older one, so the log never spans more than two files.
+
+A line carries `at`, `event` (`exit`, `disconnect`, `mismatch`, `ensure_failed`), `cause`, `pid`, `client_name` and `client_version` from the host's `initialize` (at most 64 bytes each), `proxy_version`, `daemon_version`, `daemon_instance` and `generation` (the connection count). `cause` is a fixed word, such as `stdin_eof`, `orphaned`, `eof`, `refused`, `missing_socket`, `write_timeout`, `version_mismatch` or `spawn_failed`, with an errno name appended where there is one, never an error's text. Request and tool arguments, tool names, results, file contents, paths and environment values are never recorded.
+
+`gortex doctor` shows the newest event and the newest abnormal one (anything but the host closing stdin, going away, or cancelling).
 
 ### 2026-07-28 sessions
 
