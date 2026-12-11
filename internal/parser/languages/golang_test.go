@@ -1077,8 +1077,8 @@ func WireOverlay(reg *OverlayManager) {
 	require.NoError(t, err)
 
 	wantByCaller := map[string]string{
-		"scopes.go::RegisterAll":  "Registry",
-		"scopes.go::WireOverlay":  "OverlayManager",
+		"scopes.go::RegisterAll": "Registry",
+		"scopes.go::WireOverlay": "OverlayManager",
 	}
 
 	got := map[string]string{}
