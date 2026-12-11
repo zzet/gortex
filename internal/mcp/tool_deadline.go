@@ -121,7 +121,9 @@ func boundHandler[Req, Res any](
 	panicked func(recovered any) (Res, error),
 ) func(context.Context, Req) (Res, error) {
 	return func(ctx context.Context, req Req) (Res, error) {
-		timeout := s.toolCallTimeout()
+		// A tool call carries its budget class (runBoundToolHandler); long
+		// calls get the long bound, everything else the default one.
+		timeout := toolCallBudgetTimeout(ctx, s.toolCallTimeout())
 		if timeout <= 0 {
 			return h(ctx, req)
 		}
@@ -566,18 +568,40 @@ func (s *Server) runAcknowledgedEdit(ctx context.Context, req mcp.CallToolReques
 	return s.runBoundToolHandler(ctx, req, actual)
 }
 
-func (s *Server) runBoundToolHandler(ctx context.Context, req mcp.CallToolRequest, h mcpserver.ToolHandlerFunc) (*mcp.CallToolResult, error) {
+func (s *Server) runBoundToolHandler(ctx context.Context, req mcp.CallToolRequest, h mcpserver.ToolHandlerFunc) (result *mcp.CallToolResult, err error) {
 	name := req.Params.Name
+	started := time.Now()
+	budget := s.ToolBudget(name, req.GetArguments())
+	ctx = withToolCallBudget(ctx, budget)
 	ctx = s.withMutationPublicationStamps(ctx, name)
 	ctx, batchID, err := s.prepareBatchDeadline(ctx, &req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	// One latency row per call, written here where every outcome is known.
+	var queryLog *queryLogger
+	if s != nil {
+		queryLog = s.queryLog
+	}
+	ctx, call := queryLog.beginToolCall(ctx)
+	if call != nil {
+		limit := toolCallBudgetTimeout(ctx, s.toolCallTimeout())
+		defer func() { queryLog.finishToolCall(s, ctx, req, call, result, err, started, budget, limit) }()
+	}
+	if budget == daemon.MCPToolBudgetLong {
+		// Long calls report progress at least every longCallProgressInterval
+		// so the client's idle timer stays alive and the user sees a status.
+		var stop func()
+		ctx, stop = startCallProgress(ctx, req, s.progressSender())
+		defer stop()
+	}
 	return boundHandler(s, "tool", name, (func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error))(h),
 		func(stuck int64, timeout time.Duration) (*mcp.CallToolResult, error) {
+			call.setOutcome(daemon.MCPToolOutcomeRefused)
 			return mcp.NewToolResultError(busyMessage("tool calls", stuck, timeout)), nil
 		},
 		func(timeout time.Duration, note *mutationCommitNote, retained *requestViewPin) (*mcp.CallToolResult, error) {
+			call.setOutcome(daemon.MCPToolOutcomeTimeout)
 			wait := indexer.PublicationWaitFrom(ctx)
 			requestID := fmt.Sprintf("%d-%d", os.Getpid(), deadlineRequestSequence.Add(1))
 			diagnostic, _ := json.Marshal(struct {

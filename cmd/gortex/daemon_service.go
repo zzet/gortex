@@ -75,7 +75,8 @@ type serviceEnvVar struct{ Key, Value string }
 // same config / data / cache locations as the shell that installed it.
 // It also captures GORTEX_DAEMON_LOGFILE, as the absolute logFile from
 // serviceLogFile, so the daemon's log path matches the stderr path baked
-// into the unit.
+// into the unit, and GORTEX_MCP_LONG_TOOL_TIMEOUT, the daemon-side budget
+// for long tool calls.
 //
 // launchd and systemd --user start the daemon with a near-empty
 // environment — they do NOT inherit the XDG_* variables a user exports
@@ -98,6 +99,11 @@ func xdgServiceEnv(logFile string) []serviceEnvVar {
 	}
 	if os.Getenv("GORTEX_DAEMON_LOGFILE") != "" {
 		out = append(out, serviceEnvVar{Key: "GORTEX_DAEMON_LOGFILE", Value: logFile})
+	}
+	// The long tool-call budget is read by the daemon itself (socket and tool
+	// firewall), so a supervised daemon only honours it when the unit has it.
+	if v := strings.TrimSpace(os.Getenv(daemon.MCPLongToolCallTimeoutEnv)); v != "" {
+		out = append(out, serviceEnvVar{Key: daemon.MCPLongToolCallTimeoutEnv, Value: v})
 	}
 	return out
 }

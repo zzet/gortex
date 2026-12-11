@@ -83,14 +83,22 @@ func (s *Server) handleAnalyzeRetrievalLog(ctx context.Context, req mcp.CallTool
 	var filtered []queryLogRecord
 	var firstTS, lastTS string
 
+	latency := newToolLatencyRollup()
 	for _, r := range records {
-		if toolFilter != "" && r.Tool != toolFilter {
+		if toolFilter != "" && r.Tool != toolFilter && r.CanonicalTool != toolFilter {
 			continue
 		}
 		if since != "" && r.TS < since {
 			continue
 		}
 		if zeroOnly && !r.ZeroResult {
+			continue
+		}
+		latency.add(r)
+		// The retrieval rollup below keeps its historical population: calls
+		// of retrieval tools that ran to an answer. Other tools' rows and
+		// firewall outcomes appear only in the per-tool latency table.
+		if !isRetrievalQueryRecord(r) {
 			continue
 		}
 		filtered = append(filtered, r)
@@ -122,13 +130,13 @@ func (s *Server) handleAnalyzeRetrievalLog(ctx context.Context, req mcp.CallTool
 
 	// Build per-tool rows.
 	type toolRow struct {
-		Tool      string  `json:"tool"`
-		Count     int     `json:"count"`
-		Zero      int     `json:"zero_result"`
-		ZeroRate  float64 `json:"zero_rate"`
-		AvgNodes  float64 `json:"avg_nodes"`
-		P50MS     float64 `json:"p50_ms"`
-		P95MS     float64 `json:"p95_ms"`
+		Tool     string  `json:"tool"`
+		Count    int     `json:"count"`
+		Zero     int     `json:"zero_result"`
+		ZeroRate float64 `json:"zero_rate"`
+		AvgNodes float64 `json:"avg_nodes"`
+		P50MS    float64 `json:"p50_ms"`
+		P95MS    float64 `json:"p95_ms"`
 	}
 	toolRows := make([]toolRow, 0, len(byTool))
 	totalQueries, totalZero := 0, 0
@@ -189,16 +197,17 @@ func (s *Server) handleAnalyzeRetrievalLog(ctx context.Context, req mcp.CallTool
 	}
 
 	out := map[string]any{
-		"enabled":                true,
-		"log_path":               path,
-		"scanned":                scanned,
-		"total":                  totalQueries,
-		"zero_results":           totalZero,
-		"zero_rate":              zeroRate,
-		"first_ts":               firstTS,
-		"last_ts":                lastTS,
-		"by_tool":                toolRows,
-		"zero_result_questions":  zeroRows,
+		"enabled":               true,
+		"log_path":              path,
+		"scanned":               scanned,
+		"total":                 totalQueries,
+		"zero_results":          totalZero,
+		"zero_rate":             zeroRate,
+		"first_ts":              firstTS,
+		"last_ts":               lastTS,
+		"by_tool":               toolRows,
+		"zero_result_questions": zeroRows,
+		"tools":                 latency.rows(),
 	}
 	if !operator {
 		delete(out, "log_path")
@@ -212,6 +221,101 @@ func (s *Server) handleAnalyzeRetrievalLog(ctx context.Context, req mcp.CallTool
 		out["recent"] = filtered[start:]
 	}
 	return s.respondJSONOrTOON(ctx, req, out)
+}
+
+// isRetrievalQueryRecord reports whether a row belongs to the retrieval
+// rollup: a retrieval tool's call that reached an answer (rows written before
+// outcomes existed have none).
+func isRetrievalQueryRecord(r queryLogRecord) bool {
+	if _, retrieval := retrievalToolSpecs[r.Tool]; !retrieval && !facadeRetrievalTools[r.Tool] {
+		return false
+	}
+	switch r.Outcome {
+	case "", "ok", "error":
+		return true
+	}
+	return false
+}
+
+// toolLatencyRow is one tool's latency and outcome summary over every logged
+// call, retrieval or not.
+type toolLatencyRow struct {
+	Tool     string         `json:"tool"`
+	Count    int            `json:"count"`
+	P50MS    float64        `json:"p50_ms"`
+	P95MS    float64        `json:"p95_ms"`
+	MaxMS    float64        `json:"max_ms"`
+	Budget   string         `json:"budget,omitempty"`
+	Outcomes map[string]int `json:"outcomes"`
+}
+
+type toolLatencyRollup struct {
+	byTool map[string]*toolLatencyAgg
+}
+
+type toolLatencyAgg struct {
+	durations []float64
+	budget    string
+	outcomes  map[string]int
+}
+
+func newToolLatencyRollup() *toolLatencyRollup {
+	return &toolLatencyRollup{byTool: map[string]*toolLatencyAgg{}}
+}
+
+// toolLatencyKey names a row by its canonical tool, and an analyze row by its
+// kind, so a facade call and its legacy tool share one row.
+func toolLatencyKey(r queryLogRecord) string {
+	tool := r.Tool
+	if r.CanonicalTool != "" {
+		tool = r.CanonicalTool
+	}
+	if tool == "analyze" && r.Operation != "" {
+		return tool + ":" + r.Operation
+	}
+	return tool
+}
+
+func (l *toolLatencyRollup) add(r queryLogRecord) {
+	key := toolLatencyKey(r)
+	a := l.byTool[key]
+	if a == nil {
+		a = &toolLatencyAgg{outcomes: map[string]int{}}
+		l.byTool[key] = a
+	}
+	a.durations = append(a.durations, r.DurationMS)
+	outcome := r.Outcome
+	if outcome == "" {
+		outcome = "ok"
+		if !r.OK {
+			outcome = "error"
+		}
+	}
+	a.outcomes[outcome]++
+	if r.Budget != "" {
+		a.budget = r.Budget
+	}
+}
+
+func (l *toolLatencyRollup) rows() []toolLatencyRow {
+	rows := make([]toolLatencyRow, 0, len(l.byTool))
+	for name, a := range l.byTool {
+		sort.Float64s(a.durations)
+		row := toolLatencyRow{Tool: name, Count: len(a.durations), Budget: a.budget, Outcomes: a.outcomes}
+		row.P50MS = round4(percentile(a.durations, 0.50))
+		row.P95MS = round4(percentile(a.durations, 0.95))
+		if n := len(a.durations); n > 0 {
+			row.MaxMS = round4(a.durations[n-1])
+		}
+		rows = append(rows, row)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Count != rows[j].Count {
+			return rows[i].Count > rows[j].Count
+		}
+		return rows[i].Tool < rows[j].Tool
+	})
+	return rows
 }
 
 // retrievalLogVisible keeps the query-log records this caller may read. The

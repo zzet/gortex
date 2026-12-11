@@ -12,6 +12,7 @@ import (
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/docs"
+	"github.com/zzet/gortex/internal/progress"
 	"github.com/zzet/gortex/internal/wiki"
 )
 
@@ -98,8 +99,13 @@ func (s *Server) handleGenerateWiki(ctx context.Context, req mcp.CallToolRequest
 	// reaches here: the wiki writes files, so the mutation gate refuses it
 	// before the handler runs.
 	reader := s.readerFor(ctx)
+	// Stage ticks for a long call's progress (a no-op without a token).
+	report := progress.FromContext(ctx)
+	report.Report("wiki: communities", 0, 0)
 	communities := analysis.DetectCommunities(g)
+	report.Report("wiki: processes", 0, 0)
 	processes := analysis.DiscoverProcesses(g)
+	report.Report("wiki: hotspots and cycles", 0, 0)
 	hotspots := analysis.FindHotspots(g, communities, 0)
 	cycles := analysis.DetectCycles(g, communities, "")
 
@@ -113,6 +119,7 @@ func (s *Server) handleGenerateWiki(ctx context.Context, req mcp.CallToolRequest
 	// Optional docs bundle inside the wiki.
 	var docsMarkdown string
 	if !opts.NoDocs {
+		report.Report("wiki: docs", 0, 0)
 		bundle, err := docs.Generate(docs.Deps{Graph: reader, History: s.docsHistoryProvider()}, docs.Options{
 			WorkspaceID: opts.WorkspaceID,
 		})
@@ -133,6 +140,7 @@ func (s *Server) handleGenerateWiki(ctx context.Context, req mcp.CallToolRequest
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	report.Report("wiki: pages", 0, 0)
 	gen := wiki.New(wiki.Inputs{
 		Graph:       reader,
 		Communities: communities,

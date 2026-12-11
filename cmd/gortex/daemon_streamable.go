@@ -153,6 +153,14 @@ func (d transportRoutedDispatcher) DispatchClass(name string, arguments map[stri
 	return class
 }
 
+// ToolBudget keeps the wrapped dispatcher's budget lowering, like DispatchClass.
+func (d transportRoutedDispatcher) ToolBudget(name string, arguments map[string]any) daemon.MCPToolBudget {
+	if classifier, ok := d.MCPDispatcher.(daemon.MCPToolBudgetClassifier); ok {
+		return classifier.ToolBudget(name, arguments)
+	}
+	return daemon.ToolBudget(name, arguments)
+}
+
 // acquire returns the synthetic daemon.Session for a streamable
 // session ID, creating it on demand. Returns nil when sid == "" so
 // the caller can fall back to one-shot semantics.

@@ -12,6 +12,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/progress"
 )
 
 // registerInspectionsTools wires list_inspections + run_inspections.
@@ -210,10 +211,14 @@ func (s *Server) handleRunInspections(ctx context.Context, req mcp.CallToolReque
 	results := []map[string]any{}
 	byInspection := map[string]int{}
 	totalViolations := 0
+	report := progress.FromContext(ctx)
+	ran := 0
 	for _, sp := range all {
 		if !want[sp.ID] {
 			continue
 		}
+		ran++
+		report.Report("inspection: "+sp.ID, ran, len(want))
 		// Each inspection is a whole-scope pass; stop between them once
 		// the call is cancelled or out of budget.
 		if err := ctx.Err(); err != nil {

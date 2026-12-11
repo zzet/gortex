@@ -59,6 +59,15 @@ func newMCPDispatcher(srv *gortexmcp.Server, mi *indexer.MultiIndexer, logger *z
 	}
 	d := &mcpDispatcher{srv: srv, multiIndexer: mi, logger: logger}
 	d.decision = daemon.NewProxyDecision(func() *daemon.Router { return d.router.Load() })
+	if srv != nil {
+		// Calls the daemon ends before a tool handler runs (busy refusals,
+		// lifetimes spent in the queue) join the server's per-tool latency
+		// rows. The newest dispatcher's server owns the process-wide sink.
+		daemon.SetMCPToolOutcomeSink(srv.RecordDaemonToolOutcome)
+		logger.Debug("daemon: mcp tool-call budgets",
+			zap.Duration("default", daemon.DefaultMCPToolCallTimeout),
+			zap.Duration("long", daemon.MCPLongToolCallTimeout()))
+	}
 	return d
 }
 
@@ -82,6 +91,15 @@ func (d *mcpDispatcher) DispatchClass(name string, arguments map[string]any) dae
 		return class
 	}
 	return d.srv.DispatchClass(name, arguments)
+}
+
+// ToolBudget lowers facade calls through the same registry as DispatchClass,
+// so the daemon socket starts a long call's lifetime with the long budget.
+func (d *mcpDispatcher) ToolBudget(name string, arguments map[string]any) daemon.MCPToolBudget {
+	if d.srv == nil {
+		return daemon.ToolBudget(name, arguments)
+	}
+	return d.srv.ToolBudget(name, arguments)
 }
 
 // Dispatch implements daemon.MCPDispatcher. It hands the raw JSON-RPC
