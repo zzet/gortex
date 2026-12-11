@@ -132,6 +132,7 @@ func TestVerifiedSemanticMotionCancelsOnlyAttemptAndPublishesTicket(t *testing.T
 	failed, found := f.generation(p.generation.Load())
 	require.True(t, found)
 	require.Equal(t, store_sqlite.ViewGenerationFailed, failed.State, "the canceled private generation cannot be served or chained")
+	require.Contains(t, failed.Error, "verified movement", "the canceled private generation must record why it was abandoned")
 	require.NotEqual(t, p.generation.Load(), f.route().DirtyGenerationID)
 	row, _ := f.generation(f.route().DirtyGenerationID)
 	require.Equal(t, after.Fingerprint, row.LowerViewFingerprint)
