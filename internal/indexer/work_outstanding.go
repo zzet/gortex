@@ -364,11 +364,11 @@ func (idx *Indexer) outstandingDeferredPasses() (graph.RepoWork, bool) {
 // graceful shutdown) is put back, so ordinary restarts during a long
 // recovery do not use up the bound. So is one refused by a transient write
 // refusal (recoveryErrRetryable): the warmup retries those in the same start,
-// and that retry is the attempt that counts. A recovery's publish carries the count
-// into the deferred-passes record it writes, so a repository that dies in its
-// deferred passes after every recovery still reaches the bound; the record,
-// and its count, go only when the last deferred pass completes or an explicit
-// index starts the bound over.
+// and that retry is the attempt that counts. A recovery's publish carries the
+// count into the deferred-passes record it writes, so a repository that dies
+// in its deferred passes after every recovery still reaches the bound; the
+// record, and its count, go only when the last deferred pass completes or an
+// explicit index starts the bound over.
 func beginMarkerRecovery(ws graph.RepoWorkStore, row graph.RepoWork, logger *zap.Logger) func(ctx context.Context, err error) {
 	if ws == nil || row.Kind == "" {
 		return func(context.Context, error) {}
