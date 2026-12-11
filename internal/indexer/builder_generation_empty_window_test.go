@@ -100,6 +100,51 @@ func TestEmptyLayerBuildDoesNotOpenTheBulkWindow(t *testing.T) {
 	}
 }
 
+// TestDeletionOnlyLayerBuildOpensTheBulkWindow: a layer that only deletes
+// files still writes delete masks and orphaned pathless-stub tombstones
+// proportional to the deletion, so it must keep the generation bulk window.
+func TestDeletionOnlyLayerBuildOpensTheBulkWindow(t *testing.T) {
+	fixture := newEmptyLayerFixture(t)
+	builderGit(t, fixture.repoDir, "rm", "gone.go")
+	builderGit(t, fixture.repoDir, "commit", "-m", "delete gone.go")
+	treeDel := builderGit(t, fixture.repoDir, "rev-parse", "HEAD^{tree}")
+	commitDel := builderGit(t, fixture.repoDir, "rev-parse", "HEAD")
+
+	target, err := source.NewGitTreeSource(context.Background(), fixture.repoDir, treeDel)
+	if err != nil {
+		t.Fatalf("open deletion target tree: %v", err)
+	}
+	t.Cleanup(func() { _ = target.Close() })
+
+	req := fixture.request(t, "deletion-only-layer")
+	req.Identity.TreeOID = treeDel
+	req.Identity.ProvenanceCommitOID = commitDel
+	req.Target = target
+	req.Changes = []LayerPathChange{{Path: "gone.go", Kind: LayerPathDeleted}}
+	prePublishRan := false
+	req.PrePublish = func(_ context.Context, genID int64) error {
+		prePublishRan = true
+		active, open := fixture.store.InGenerationBulkLoad()
+		if !open || active != genID {
+			return fmt.Errorf("deletion-only layer bulk window open=%v active=%d, want open=true active=%d", open, active, genID)
+		}
+		return nil
+	}
+	generationID, report, err := fixture.builder.Build(context.Background(), req)
+	if err != nil {
+		t.Fatalf("build deletion-only layer: %v", err)
+	}
+	if !prePublishRan {
+		t.Fatal("pre-publish hook did not run")
+	}
+	if generationID == 0 || report.GenerationID != generationID {
+		t.Fatalf("generation = %d, report generation = %d", generationID, report.GenerationID)
+	}
+	if len(report.IndexedPaths) != 0 || report.DeletedFiles == 0 {
+		t.Fatalf("fixture is not deletion-only: indexed=%v deleted=%d", report.IndexedPaths, report.DeletedFiles)
+	}
+}
+
 // BenchmarkEmptyLayerBuild times one no-change layer build. "idle" builds
 // on a quiet store. "beside_window_churn" builds while another goroutine
 // keeps opening and closing a generation bulk window on a second generation,

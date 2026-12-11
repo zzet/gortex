@@ -792,14 +792,16 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 			physicalErr = closeErr
 		}()
 		passClock := newPhaseClock(&report.PassSteps)
-		// A layer with no file to index and no recovered payload writes no
-		// node or edge rows, only masks and metadata, so it has no use for
-		// the bulk window's cache shape. Opening one
-		// would still take the store's pinned writer and checkpoint lease,
-		// and wait out (or fail on) another build's open or a running
-		// checkpoint. A prepared build learns its plan inside prepare, so it
-		// keeps the window.
-		if prepare != nil || adopted || len(plan.indexed) > 0 {
+		// A layer with no file to index, no file to delete, and no recovered
+		// payload writes no node, edge, mask, or tombstone rows — only layer
+		// metadata — so it has no use for the bulk window's cache shape.
+		// Opening one would still take the store's pinned writer and
+		// checkpoint lease, and wait out (or fail on) another build's open or
+		// a running checkpoint. Deletion-only layers still write delete masks
+		// and orphaned pathless-stub tombstones proportional to the deletion,
+		// and a prepared build learns its plan inside prepare, so both keep
+		// the window.
+		if prepare != nil || adopted || len(plan.indexed) > 0 || len(plan.deleted) > 0 {
 			if err := window.openSettling(ctx); err != nil {
 				return err
 			}
