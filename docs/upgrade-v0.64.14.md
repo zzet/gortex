@@ -47,3 +47,27 @@ edit:
 
 An explicit `edit.ack: local` or `edit.ack: full` keeps working as before, and
 any other value is still rejected at startup.
+
+## Interrupted re-indexes recover on the next start
+
+The store now records when a whole-repository re-index starts, and the
+passes a startup defers until all repositories are loaded (resolve, the
+contract pass and semantic enrichment). If the daemon is killed before that
+work finishes, the next start sees the record and finishes the work before it
+serves the repository as current. Previously, the change census could
+take a repository that was half re-indexed, or that was missing passes, as
+fresh. See [Warm restarts](architecture.md) for the recovery routes.
+
+The schema step is one-way: an older binary refuses the upgraded store. To
+downgrade, restore a backup taken before the upgrade.
+
+The first start of this version gives a repository a full re-track if an
+older binary was killed while re-indexing it. That interrupted re-index left
+no freshness row, and the new start reads a missing row as an interrupted
+re-index. Nothing needs to be done.
+
+Automatic recovery is limited to three interrupted attempts per repository.
+After that, the daemon stops retrying, logs `automatic recovery stopped`, and
+reports the repository as `recovery stopped` in `gortex daemon status`,
+`gortex repos` and `index_health`. Run `index_repository` on it once the cause
+(for example, memory pressure) is dealt with.
