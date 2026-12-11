@@ -329,7 +329,11 @@ func TestRepoWorkOutstandingStore(t *testing.T) {
 // The read-only side door used by `gortex repos` reports the rows without
 // opening the store, and a store that predates the table reports none.
 func TestReadRepoWorkOutstanding(t *testing.T) {
-	s, path := openWorkStore(t)
+	path := filepath.Join(t.TempDir(), "store.sqlite")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
 	if err := s.BeginRepoWork(graph.RepoWork{RepoPrefix: "repo", Kind: graph.RepoWorkRetrack,
 		Phase: graph.RetrackPhaseReplace}); err != nil {
 		t.Fatalf("BeginRepoWork: %v", err)
@@ -379,7 +383,11 @@ func TestMigrateSchemaAddsRepoWorkOutstanding(t *testing.T) {
 		t.Fatalf("no migration registered at v%d", repoWorkOutstandingSchemaVersion)
 	}
 
-	s, path := openWorkStore(t)
+	path := filepath.Join(t.TempDir(), "store.sqlite")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
 	if err := s.SetRepoIndexState(sampleIndexState("repo")); err != nil {
 		t.Fatalf("seed freshness row: %v", err)
 	}
