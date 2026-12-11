@@ -498,10 +498,12 @@ type WorkspaceStamp struct {
 }
 
 // WorkspaceStamps lists the tracked repos whose name stamps do not match their
-// grant, sorted by repo. It reads only in-memory state: the live indexers'
-// stamps and the reconciler's bookkeeping. It never queries the store, so a
-// health probe can call it freely; stored stamps that differ after a restart
-// are seen once the startup reconcile has flagged the repo. Repos stamped
+// grant, sorted by repo. It reads the live indexers' stamps, the reconciler's
+// bookkeeping and the grants (which, for configured repos that are not live
+// yet, stats their git directory and reads their stat-cached .gortex.yaml).
+// It never queries the store, so a health probe can call it freely; stored
+// stamps that differ after a restart are seen once the startup reconcile has
+// flagged the repo. Repos stamped
 // with empty names are left to the legacy backfill and not listed.
 func (mi *MultiIndexer) WorkspaceStamps() []WorkspaceStamp {
 	if mi == nil || mi.configMgr == nil {

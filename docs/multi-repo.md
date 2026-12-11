@@ -593,12 +593,18 @@ repo on `gortex daemon reload` or a restart: it re-indexes the whole repo
 so every node carries the new workspace and project. Until that finishes,
 lookups scoped to the new workspace miss the repo's files while every
 file, node and edge count is unchanged. `index_health` reports the repo
-under `workspace_stamps` with its state (`pending`: the new names are
-loaded and the re-stamp has not started; `restamping`: the re-index is
-running; `failed`: the re-index gave up, run `reindex_repository` on the
-repo with no `paths` argument). While
-any repo is listed, `index_complete` is `false` and `health_score` is
-lowered by the share of files those repos hold.
+under `workspace_stamps` with its state:
+
+- `pending`: the new names are loaded and the re-stamp has not started;
+- `restamping`: the re-index is running;
+- `failed`: the re-index gave up. Fix the cause shown in the daemon log,
+  then run `gortex daemon reload` (or restart), which re-indexes the repo in
+  full. `reindex_repository` does not help here: it skips unchanged files.
+
+While any repo is listed, `index_complete` is `false` and `health_score` is
+lowered by the share of files those repos hold. `status` stays `ready`,
+`failed` included: every other repository and every unscoped read is still
+served, and the affected repos are named in `workspace_stamps`.
 
 ### Empty indexes
 

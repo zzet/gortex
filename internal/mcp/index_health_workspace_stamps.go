@@ -17,6 +17,11 @@ import (
 //
 // It runs on the live refresh, not the cached baseline: the state is cheap to
 // read and changes as soon as a reload or a re-index finishes.
+//
+// status stays as it is, ready included, even for a failed re-stamp: the
+// index still serves every other repository and every unscoped read, and the
+// affected repos are named here. index_complete and health_score carry the
+// incompleteness.
 func (s *Server) applyIndexHealthWorkspaceStamps(result map[string]any) {
 	if s == nil || s.multiIndexer == nil {
 		return
@@ -64,7 +69,11 @@ func (s *Server) applyIndexHealthWorkspaceStamps(result map[string]any) {
 		msg += " `restamping`: a full re-index of each is re-stamping it now."
 	}
 	if advice[indexer.WorkspaceStampFailed] {
-		msg += " `failed`: the re-stamp re-index failed; run reindex_repository on the repository with no `paths` argument."
+		// Not reindex_repository: in multi-repo mode it is the mtime-skipping
+		// incremental pass, which neither re-stamps unchanged files nor clears
+		// the pending mark. A reload re-runs the full re-stamp of pending repos.
+		msg += " `failed`: the re-stamp re-index failed; fix the cause shown in the daemon log, then run " +
+			"`gortex daemon reload` (or restart), which re-indexes the repository in full."
 	}
 	recommendation, _ := result["recommendation"].(string)
 	result["recommendation"] = strings.TrimSpace(msg + " " + recommendation)
