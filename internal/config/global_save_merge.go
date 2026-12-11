@@ -3,6 +3,8 @@ package config
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -101,6 +103,70 @@ func sameConfigPath(a, b string) bool {
 	return pathkey.SamePathIdentity(normalizePath(a), normalizePath(b))
 }
 
+// buildTrustAfterFileDeleted returns the build trust to write when config.yaml
+// is missing at save time. The deletion counts as removing the lsp.build_trust
+// entries this instance loaded (base), so it is a 3-way merge with an empty
+// file: entries unchanged since the load are dropped, entries added or changed
+// since are kept.
+func buildTrustAfterFileDeleted(base map[string]any, current LSPBuildTrust) (LSPBuildTrust, error) {
+	if len(current.Global) == 0 && len(current.Projects) == 0 {
+		return current, nil
+	}
+	baseTrust := map[string]any{}
+	if lsp, ok := base["lsp"].(map[string]any); ok {
+		if bt, ok := lsp["build_trust"].(map[string]any); ok {
+			baseTrust = bt
+		}
+	}
+	data, err := yaml.Marshal(current)
+	if err != nil {
+		return LSPBuildTrust{}, fmt.Errorf("marshaling lsp build trust: %w", err)
+	}
+	ours, err := unmarshalYAMLMap(data)
+	if err != nil {
+		return LSPBuildTrust{}, fmt.Errorf("decoding lsp build trust: %w", err)
+	}
+	merged := mergeYAMLMaps([]string{"lsp", "build_trust"}, baseTrust, map[string]any{}, ours)
+	data, err = yaml.Marshal(merged)
+	if err != nil {
+		return LSPBuildTrust{}, fmt.Errorf("marshaling lsp build trust: %w", err)
+	}
+	var out LSPBuildTrust
+	if err := yaml.Unmarshal(data, &out); err != nil {
+		return LSPBuildTrust{}, fmt.Errorf("decoding lsp build trust: %w", err)
+	}
+	return out, nil
+}
+
+// newGlobalConfigID returns a fresh config_id for a newly created file.
+func newGlobalConfigID() (string, error) {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generating config id: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// yamlString returns m[key] when it is a string, else "".
+func yamlString(m map[string]any, key string) string {
+	s, _ := m[key].(string)
+	return s
+}
+
+// recreatedFileMergeBase is the merge base for a save into a file deleted and
+// recreated since this instance loaded: only the loaded lsp.build_trust, so
+// the deletion still removes it, while every other setting this instance holds
+// counts as added and is kept next to what the new file has.
+func recreatedFileMergeBase(loaded map[string]any) map[string]any {
+	base := map[string]any{}
+	if lsp, ok := loaded["lsp"].(map[string]any); ok {
+		if bt, ok := lsp["build_trust"]; ok {
+			base["lsp"] = map[string]any{"build_trust": bt}
+		}
+	}
+	return base
+}
+
 func (gc *GlobalConfig) applyMergedFieldsLocked(merged *GlobalConfig) {
 	gc.Edit = merged.Edit
 	gc.Projects = merged.Projects
@@ -115,6 +181,7 @@ func (gc *GlobalConfig) applyMergedFieldsLocked(merged *GlobalConfig) {
 	gc.Review = merged.Review
 	gc.Agents = merged.Agents
 	gc.LSP = merged.LSP
+	gc.ConfigID = merged.ConfigID
 }
 
 // mergeGlobalConfigMaps performs a recursive 3-way merge of base (what this

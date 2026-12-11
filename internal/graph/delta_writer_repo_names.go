@@ -1,6 +1,9 @@
 package graph
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // The resolver's warm lookup asks for its pending references' names by
 // repository and language (FindNodesByResolverNameScopes). A DeltaWriter
@@ -36,7 +39,7 @@ func (dw *DeltaWriter) FindNodesByResolverNameScopes(scopes []ResolverNameScope)
 		var hits map[string][]*Node
 		if scope.AllRepos {
 			if names, ok := s.base.(batchedNamesReader); ok && dw.splitsCache(s) {
-				hits := dw.cachedAllRepoNames(s, names, uniqueNonEmptyNames(scope.Names), scope.Languages)
+				hits := withoutNodeKinds(dw.cachedAllRepoNames(s, names, uniqueNonEmptyNames(scope.Names), scope.Languages), scope.ExcludeKinds)
 				for name := range hits {
 					resolverNameScopeSort(hits[name], scope)
 				}
@@ -51,10 +54,10 @@ func (dw *DeltaWriter) FindNodesByResolverNameScopes(scopes []ResolverNameScope)
 			continue
 		}
 		if dw.splitsCache(s) {
-			hits = dw.cachedRepoNames(s, base, names, scope.RepoPrefix, scope.Languages)
+			hits = dw.cachedRepoNames(s, base, names, scope.RepoPrefix, scope.Languages, scope.ExcludeKinds)
 		} else {
-			hits = dw.composeRepoNames(s, base.FindNodesByNamesInRepoLanguages(names, scope.RepoPrefix, scope.Languages),
-				names, scope.RepoPrefix, scope.Languages)
+			hits = dw.composeRepoNames(s, baseRepoNames(base, names, scope.RepoPrefix, scope.Languages, scope.ExcludeKinds),
+				names, scope.RepoPrefix, scope.Languages, scope.ExcludeKinds)
 		}
 		for name := range hits {
 			resolverNameScopeSort(hits[name], scope)
@@ -75,7 +78,7 @@ func (dw *DeltaWriter) FindNodesByNamesInRepo(names []string, repoPrefix string)
 		return hits
 	}
 	if base, ok := s.base.(RepoNamesNodeFinder); ok {
-		return dw.composeRepoNames(s, base.FindNodesByNamesInRepo(names, repoPrefix), names, repoPrefix, nil)
+		return dw.composeRepoNames(s, base.FindNodesByNamesInRepo(names, repoPrefix), names, repoPrefix, nil, nil)
 	}
 	out := make(map[string][]*Node, len(names))
 	for name, nodes := range dw.FindNodesByNames(names) {
@@ -90,9 +93,10 @@ func (dw *DeltaWriter) FindNodesByNamesInRepo(names []string, repoPrefix string)
 
 // composeRepoNames composes the bottom store's scoped rows (fromBase) with
 // every layer's nodes of names in repoPrefix and, when languages is nonempty,
-// one of languages. The returned nodes are the caller's copies.
-func (dw *DeltaWriter) composeRepoNames(s deltaStack, fromBase map[string][]*Node, names []string, repoPrefix string, languages []string) map[string][]*Node {
-	out := dw.composeRepoNamesRaw(s, fromBase, names, repoPrefix, languages)
+// one of languages, leaving out nodes of the excluded kinds. The returned
+// nodes are the caller's copies.
+func (dw *DeltaWriter) composeRepoNames(s deltaStack, fromBase map[string][]*Node, names []string, repoPrefix string, languages []string, exclude []NodeKind) map[string][]*Node {
+	out := dw.composeRepoNamesRaw(s, fromBase, names, repoPrefix, languages, exclude)
 	for name, nodes := range out {
 		out[name] = cloneDeltaNodes(nodes)
 	}
@@ -101,8 +105,8 @@ func (dw *DeltaWriter) composeRepoNames(s deltaStack, fromBase map[string][]*Nod
 
 // composeRepoNamesRaw is composeRepoNames without the copies: the rows are
 // the readers' own.
-func (dw *DeltaWriter) composeRepoNamesRaw(s deltaStack, fromBase map[string][]*Node, names []string, repoPrefix string, languages []string) map[string][]*Node {
-	inScope := repoNameScope(repoPrefix, languages)
+func (dw *DeltaWriter) composeRepoNamesRaw(s deltaStack, fromBase map[string][]*Node, names []string, repoPrefix string, languages []string, exclude []NodeKind) map[string][]*Node {
+	inScope := repoNameScope(repoPrefix, languages, exclude)
 	out := make(map[string][]*Node, len(names))
 	for name, nodes := range fromBase {
 		for _, n := range nodes {
@@ -189,14 +193,23 @@ func uniqueNonEmptyNames(names []string) []string {
 // kept for kept per stack: the names' rows its immutable layers compose over
 // the bottom store are read once per stack, and the layers above it (the
 // dirty chain's and the delta's own) are applied per read.
-func (dw *DeltaWriter) cachedRepoNames(s deltaStack, base RepoLanguageNameFinder, names []string, repoPrefix string, languages []string) map[string][]*Node {
+func (dw *DeltaWriter) cachedRepoNames(s deltaStack, base RepoLanguageNameFinder, names []string, repoPrefix string, languages []string, exclude []NodeKind) map[string][]*Node {
 	k, _ := dw.cacheSplit(s)
 	below := deltaStack{base: s.base, layers: s.layers[:k]}
 	scopeKey := repoPrefix + "\x00" + strings.Join(append([]string(nil), languages...), ",")
+	if len(exclude) > 0 {
+		// The kept rows of a read that leaves kinds out are fewer: they
+		// never answer a read that keeps them.
+		kinds := make([]string, len(exclude))
+		for i, kind := range exclude {
+			kinds[i] = string(kind)
+		}
+		scopeKey += "\x00-" + strings.Join(kinds, ",")
+	}
 	kept := dw.baseCache.stackNames(scopeKey, names, !dw.speculativeCacheFill, func(missing []string) map[string][]*Node {
-		return dw.composeRepoNamesRaw(below, base.FindNodesByNamesInRepoLanguages(missing, repoPrefix, languages), missing, repoPrefix, languages)
+		return dw.composeRepoNamesRaw(below, baseRepoNames(base, missing, repoPrefix, languages, exclude), missing, repoPrefix, languages, exclude)
 	})
-	inScope := repoNameScope(repoPrefix, languages)
+	inScope := repoNameScope(repoPrefix, languages, exclude)
 	out := make(map[string][]*Node, len(names))
 	for _, name := range names {
 		for _, n := range kept[name] {
@@ -302,7 +315,7 @@ func (dw *DeltaWriter) stackCachedRepoNames(s deltaStack, names []string, repoPr
 	if !ok || !dw.splitsCache(s) {
 		return nil, false
 	}
-	hits := dw.cachedRepoNames(s, base, names, repoPrefix, languages)
+	hits := dw.cachedRepoNames(s, base, names, repoPrefix, languages, nil)
 	if byID {
 		for name := range hits {
 			sortNodesByID(hits[name])
@@ -311,14 +324,25 @@ func (dw *DeltaWriter) stackCachedRepoNames(s deltaStack, names []string, repoPr
 	return hits, true
 }
 
+// baseRepoNames is the bottom store's scoped name read, without the nodes of
+// the excluded kinds; a store that can skip them before reading them does.
+func baseRepoNames(base RepoLanguageNameFinder, names []string, repoPrefix string, languages []string, exclude []NodeKind) map[string][]*Node {
+	if len(exclude) > 0 {
+		if finder, ok := base.(RepoLanguageNamesExcludingKindsFinder); ok {
+			return finder.FindNodesByNamesInRepoLanguagesExcludingKinds(names, repoPrefix, languages, exclude)
+		}
+	}
+	return withoutNodeKinds(base.FindNodesByNamesInRepoLanguages(names, repoPrefix, languages), exclude)
+}
+
 // repoNameScope is composeRepoNames' row predicate.
-func repoNameScope(repoPrefix string, languages []string) func(*Node) bool {
+func repoNameScope(repoPrefix string, languages []string, exclude []NodeKind) func(*Node) bool {
 	wantLanguage := make(map[string]struct{}, len(languages))
 	for _, language := range languages {
 		wantLanguage[language] = struct{}{}
 	}
 	return func(n *Node) bool {
-		if n == nil || n.RepoPrefix != repoPrefix {
+		if n == nil || n.RepoPrefix != repoPrefix || slices.Contains(exclude, n.Kind) {
 			return false
 		}
 		if len(wantLanguage) > 0 {

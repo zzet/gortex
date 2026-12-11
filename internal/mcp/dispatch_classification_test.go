@@ -122,6 +122,8 @@ func TestDispatchClassUsesEffectiveFacadeOperation(t *testing.T) {
 		{"analyze", map[string]any{"kind": "dead_code"}, daemon.MCPDispatchSlow},
 		{"analyze", map[string]any{"kind": "processes"}, daemon.MCPDispatchSlow},
 		{"analyze", map[string]any{"kind": "help"}, daemon.MCPDispatchSlow},
+		{"ask", map[string]any{"question": "how does indexing work?"}, daemon.MCPDispatchSlow},
+		{"ask", map[string]any{"operation": "research", "question": "how does indexing work?"}, daemon.MCPDispatchSlow},
 		{"workspace_admin", map[string]any{"operation": "enrich_churn"}, daemon.MCPDispatchMutating},
 		{"change_contract", map[string]any{"ack": true}, daemon.MCPDispatchMutating},
 		{"change", map[string]any{"operation": "contract", "options": map[string]any{"ack": true}}, daemon.MCPDispatchFast},
