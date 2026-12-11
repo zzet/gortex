@@ -25,6 +25,23 @@ const (
 	// one record keyed by the empty repository prefix; Passes lists the
 	// repository prefixes whose changes they still have to cover.
 	RepoWorkGlobalPasses RepoWorkKind = "global_passes_pending"
+	// RepoWorkRestamp: the repository's workspace or project changed and the
+	// full re-index that re-stamps its nodes with the new names has not
+	// succeeded yet. Written when the re-stamp starts, ended when it
+	// succeeds or when a later check finds the stored names already match.
+	// Phase tells a re-stamp that is queued or running from one whose
+	// retries ran out (RestampPhaseFailed).
+	RepoWorkRestamp RepoWorkKind = "restamp_pending"
+)
+
+// Phases of a RepoWorkRestamp record.
+const (
+	// RestampPhaseRunning: the re-stamp is queued, running or between
+	// retries.
+	RestampPhaseRunning = "running"
+	// RestampPhaseFailed: every retry failed and nothing is running. A
+	// daemon reload or restart starts the re-stamp again.
+	RestampPhaseFailed = "failed"
 )
 
 // Phases of a RepoWorkRetrack record. They decide how a restart recovers.
@@ -80,8 +97,17 @@ func (w RepoWork) HasPass(pass string) bool {
 }
 
 // RecoveryExhausted reports whether automatic recovery from this record has
-// stopped.
-func (w RepoWork) RecoveryExhausted() bool { return w.Attempts >= RepoWorkRecoveryLimit }
+// stopped. A re-stamp record is not bounded by recovery attempts: its
+// failure is RestampFailed.
+func (w RepoWork) RecoveryExhausted() bool {
+	return w.Kind != RepoWorkRestamp && w.Attempts >= RepoWorkRecoveryLimit
+}
+
+// RestampFailed reports whether the record is a re-stamp whose retries ran
+// out.
+func (w RepoWork) RestampFailed() bool {
+	return w.Kind == RepoWorkRestamp && w.Phase == RestampPhaseFailed
+}
 
 // Summary is the one-line status text for the record, as daemon status,
 // index_health and `gortex repos` show it.
@@ -100,6 +126,11 @@ func (w RepoWork) Summary() string {
 		return "recovering: interrupted re-track"
 	case RepoWorkDeferredPasses:
 		return "deferred passes pending: [" + strings.Join(w.Passes, ", ") + "]"
+	case RepoWorkRestamp:
+		if w.RestampFailed() {
+			return "re-stamp after a workspace or project change failed; fix the cause in the daemon log, then run gortex daemon reload or restart the daemon"
+		}
+		return "re-stamping after a workspace or project change"
 	case RepoWorkGlobalPasses:
 		if w.Phase == GlobalPassesPhaseWorkspace || len(w.Passes) == 0 {
 			return "workspace passes pending for the whole workspace"

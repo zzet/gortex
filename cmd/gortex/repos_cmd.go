@@ -117,9 +117,11 @@ type repoStatus struct {
 	// older gortex that did not say" — an absent field is the second.
 	FreshnessScope string `json:"freshness_scope"`
 	// WorkOutstanding lists the daemon's durable work-outstanding records for
-	// this repository: a re-track or first index that was cut short, or
-	// deferred passes that have not run. While one is present the index is
-	// not what IndexedCommit claims, whatever Stale says.
+	// this repository: a re-track or first index that was cut short,
+	// deferred passes that have not run, or a re-stamp after a workspace or
+	// project change that is running or failed (kind restamp_pending, phase
+	// running or failed). While one is present the index is not what
+	// IndexedCommit claims, whatever Stale says.
 	WorkOutstanding []daemon.WorkOutstandingStatus `json:"work_outstanding,omitempty"`
 }
 
@@ -507,18 +509,42 @@ func freshnessCell(e repoStatus, tty bool) string {
 }
 
 // workOutstandingLabel is the freshness label for a repository with
-// outstanding work, and whether its automatic recovery stopped. The most
-// serious record wins: a stopped recovery, then a re-track in progress, then
-// passes still owed.
+// outstanding work, and whether it needs the operator: a stopped recovery or
+// a failed re-stamp. The most serious record wins: a stopped recovery, a
+// failed re-stamp, a re-stamp in progress, a re-track in progress, then
+// passes still owed. A re-stamp outranks a re-track because the re-stamp is
+// itself a re-track and holds that record while it runs.
 func workOutstandingLabel(work []daemon.WorkOutstandingStatus) (string, bool) {
-	label := "passes pending"
+	const (
+		rankPasses = iota
+		rankRecovering
+		rankRestamping
+		rankRestampFailed
+		rankRecoveryStopped
+	)
+	labels := [...]string{
+		rankPasses:          "passes pending",
+		rankRecovering:      "recovering",
+		rankRestamping:      "restamping",
+		rankRestampFailed:   "restamp failed",
+		rankRecoveryStopped: "recovery stopped",
+	}
+	rank := rankPasses
 	for _, w := range work {
+		r := rankPasses
 		switch {
 		case w.RecoveryStopped:
-			return "recovery stopped", true
+			r = rankRecoveryStopped
+		case w.Kind == string(graph.RepoWorkRestamp) && w.Phase == graph.RestampPhaseFailed:
+			r = rankRestampFailed
+		case w.Kind == string(graph.RepoWorkRestamp):
+			r = rankRestamping
 		case w.Kind == string(graph.RepoWorkRetrack):
-			label = "recovering"
+			r = rankRecovering
+		}
+		if r > rank {
+			rank = r
 		}
 	}
-	return label, false
+	return labels[rank], rank >= rankRestampFailed
 }
