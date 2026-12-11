@@ -63,10 +63,17 @@ func (a warmupRepoAccounting) load(ctx context.Context, state *daemonState, entr
 			a.changed.Add(1)
 			a.unknown.Store(true)
 			a.frontier.invalidate()
-		case res != nil && (res.StaleFileCount > 0 || res.DeletedFileCount > 0 || len(res.FailedFiles) > 0 || res.FullRetrack):
+		case res != nil && (res.StaleFileCount > 0 || res.DeletedFileCount > 0 || len(res.FailedFiles) > 0 || res.FullRetrack || len(res.RearmedDeferredPasses) > 0):
 			a.changed.Add(1)
 			a.files.Add(int64(reconcileFileCount(res)))
 			a.frontier.record(res)
+			if len(res.RearmedDeferredPasses) > 0 {
+				// An earlier start was cut before this repository's deferred
+				// passes ran. They are owed for the whole repository, not for
+				// a changed-file frontier, so the workspace passes take their
+				// repository-scoped form, which also clears the owed record.
+				a.frontier.invalidate()
+			}
 			indexed = warmupRepoPrefix(state, entry, res.RepoPrefix)
 			if res.RepoPrefix != "" {
 				a.prefixes.Store(res.RepoPrefix, struct{}{})
