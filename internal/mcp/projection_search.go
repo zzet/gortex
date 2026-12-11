@@ -256,6 +256,12 @@ func checkedPendingSearchCOWSuccessor(ctx context.Context, expected *projectionE
 // Prefix equality alone is insufficient: another daemon or linked checkout
 // can publish the same graph path from a different physical source root.
 func (s *Server) bindPendingSearch(ctx context.Context) (context.Context, error) {
+	return s.bindPendingSearchTimed(ctx, nil)
+}
+
+// bindPendingSearchTimed is bindPendingSearch that also records its budget,
+// refresh and rebind time on the caller's slow-call spans (nil records none).
+func (s *Server) bindPendingSearchTimed(ctx context.Context, spans *searchCallSpans) (context.Context, error) {
 	if requestReadsCommittedTree(ctx) {
 		return ctx, nil
 	}
@@ -272,9 +278,17 @@ func (s *Server) bindPendingSearch(ctx context.Context) (context.Context, error)
 	if len(snapshot.entries) == 0 {
 		return ctx, nil
 	}
-	refreshDeadline := projectedReadDeadline(ctx, time.Now())
+	bindStart := time.Now()
+	refreshDeadline := projectedReadDeadline(ctx, bindStart)
 	if original, ok := ctx.Value(projectedSourceDeadlineKey{}).(time.Time); ok && original.Before(refreshDeadline) {
 		refreshDeadline = original
+	}
+	// The refresh total stays a separate argument, outside the pass struct,
+	// so the caller's stack-held spans never escape with it.
+	var refresh *time.Duration
+	if spans != nil {
+		spans.projectedReadBudget = refreshDeadline.Sub(bindStart)
+		refresh = &spans.bindRefresh
 	}
 	var owned *requestProjectionFacts
 	// Local ACK deliberately exposes the in-flight publication window. Keep
@@ -283,7 +297,7 @@ func (s *Server) bindPendingSearch(ctx context.Context) (context.Context, error)
 	if !s.sourceAckPolicy(ctx).local() {
 		owned = claimPendingSearchRebind(ctx)
 	}
-	selected, err, retry := s.bindPendingSearchSnapshot(ctx, snapshot, pendingSearchBindPass{deadline: refreshDeadline, allowRebind: owned != nil})
+	selected, err, retry := s.bindPendingSearchSnapshot(ctx, snapshot, pendingSearchBindPass{deadline: refreshDeadline, allowRebind: owned != nil}, refresh)
 	if !retry || ctx.Err() != nil || !time.Now().Before(refreshDeadline) {
 		return selected, err
 	}
@@ -296,7 +310,11 @@ func (s *Server) bindPendingSearch(ctx context.Context) (context.Context, error)
 	clear(owned.storeBusyFiles)
 	owned.mu.Unlock()
 	ctx = context.WithValue(ctx, projectedSourceDeadlineKey{}, refreshDeadline)
-	selected, err, _ = s.bindPendingSearchSnapshot(ctx, pendingFileProjections.snap.Load(), pendingSearchBindPass{deadline: refreshDeadline, rebound: true})
+	rebindStart := time.Now()
+	selected, err, _ = s.bindPendingSearchSnapshot(ctx, pendingFileProjections.snap.Load(), pendingSearchBindPass{deadline: refreshDeadline, rebound: true}, refresh)
+	if spans != nil {
+		spans.bindRebind = time.Since(rebindStart)
+	}
 	return selected, err
 }
 
@@ -417,7 +435,8 @@ func searchCanonicalHandoffsCurrent(ctx context.Context, deadline time.Time, rea
 	return true
 }
 
-func (s *Server) bindPendingSearchSnapshot(ctx context.Context, snapshot *projectionSnapshot, pass pendingSearchBindPass) (context.Context, error, bool) {
+// refresh, when non-nil, accumulates the time spent re-projecting suspect files.
+func (s *Server) bindPendingSearchSnapshot(ctx context.Context, snapshot *projectionSnapshot, pass pendingSearchBindPass, refresh *time.Duration) (context.Context, error, bool) {
 	if len(snapshot.entries) == 0 {
 		return ctx, nil, false
 	}
@@ -507,11 +526,15 @@ func (s *Server) bindPendingSearchSnapshot(ctx context.Context, snapshot *projec
 				refreshCtx, cancel = context.WithDeadline(ctx, refreshDeadline)
 				defer cancel() // initialized at most once for the entire selection
 			}
+			refreshStart := time.Now()
 			current, err := s.projectCurrentTrackedFile(refreshCtx, ctx, entry.absPath, entry.graphPath, rel)
 			if errors.Is(err, projectionSuperseded) {
 				if successor := checkedPendingSearchCOWSuccessor(refreshCtx, entry); successor != nil {
 					current, err = successor, nil
 				}
+			}
+			if refresh != nil {
+				*refresh += time.Since(refreshStart)
 			}
 			if err != nil {
 				return ctx, annotateSearchRefreshRefusal(ctx, refreshCtx, current, err), errors.Is(err, projectionSuperseded) && canRebind(entry)

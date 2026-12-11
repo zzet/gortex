@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
@@ -1780,6 +1781,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 }
 
 func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	spans := searchCallSpans{start: time.Now()}
 	if result, err, handled := s.continueSymbolPage(ctx, req); handled {
 		return result, err
 	}
@@ -1795,6 +1797,9 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 		}
 		return s.handleSourceSearchSymbols(ctx, req, view, fq.Text, fq, resolved)
 	}
+	// Armed after the two delegating paths above, so a nested refill or a
+	// declaration fallback logs once, from the search that does the work.
+	defer s.logSlowSearchCall(ctx, &spans)
 	limit := req.GetInt("limit", 20)
 	offset := decodeCursor(req.GetString("cursor", ""))
 
@@ -1805,7 +1810,9 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	if offset == 0 && !isCompact(req) && !s.isGCX(ctx, req) && !s.isTOON(ctx, req) && ctx.Value(symbolPageCallKey{}) == nil {
 		ctx = context.WithValue(ctx, symbolPageOwnerKey{}, sess)
 		cache := s.symbolPages(ctx)
+		began := time.Now()
 		owned, call, live := cache.beginCall(ctx)
+		spans.beginCall = time.Since(began)
 		if !live {
 			return symbolPageError("session ended"), nil
 		}
@@ -1842,11 +1849,14 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	// post-filters, so ranking is preserved while results stay inside
 	// the boundary. With pagination we over-fetch to (offset + limit
 	// + 10) so the post-filter slack still leaves a full page.
+	phase := time.Now()
 	resolved, errResult := s.resolveScope(ctx, scopeReq, IntentLocate)
+	spans.resolveScope = searchLap(&phase)
 	if errResult != nil {
 		return errResult, nil
 	}
-	ctx, err = s.bindPendingSearch(ctx)
+	ctx, err = s.bindPendingSearchTimed(ctx, &spans)
+	spans.bindPendingSearch = searchLap(&phase)
 	if err != nil {
 		if errors.Is(err, projectionSuperseded) {
 			return s.metadataReadError(ctx, req, err), nil
@@ -1854,14 +1864,16 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 		return nil, err
 	}
 	ctx = s.prepareSymbolRequestReader(ctx)
+	spans.prepareReader = searchLap(&phase)
 	if offset == 0 && !isCompact(req) && !s.isGCX(ctx, req) && !s.isTOON(ctx, req) {
 		ctx = context.WithValue(ctx, symbolPageOwnerKey{}, sess)
 		ctx = context.WithValue(ctx, symbolPageCacheKey{}, s.symbolPages(ctx))
-		if identity, identityErr := s.symbolPageIdentity(ctx, req, resolved); identityErr == nil {
-			ctx = context.WithValue(ctx, symbolPageIdentityKey{}, identity)
-		} else {
+		identity, identityErr := s.symbolPageIdentity(ctx, req, resolved)
+		spans.symbolPageIdentity = searchLap(&phase)
+		if identityErr != nil {
 			return nil, identityErr
 		}
+		ctx = context.WithValue(ctx, symbolPageIdentityKey{}, identity)
 	}
 	scopeWS, scopeProj := resolved.WorkspaceID, resolved.ProjectID
 	// Per-phase timing for the search hot path. The struct is populated
@@ -1872,6 +1884,7 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	// debug logging pay zero overhead.
 	timings := &query.SearchTimings{}
 	phaseStart := time.Now()
+	spans.searchStart, spans.timings = phaseStart, timings
 	scope := query.QueryOptions{WorkspaceID: scopeWS, ProjectID: scopeProj, RepoAllow: resolved.RepoAllow, SearchTimings: timings}
 	if offset == 0 && !isCompact(req) && !s.isGCX(ctx, req) && !s.isTOON(ctx, req) {
 		scope.SymbolSearchStats = &query.SymbolSearchStats{}
@@ -2490,6 +2503,7 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	diversifyStart := time.Now()
 	nodes, rerankBreakdown = diversifyByFile(nodes, rerankBreakdown, req.GetInt("max_per_file", defaultMaxPerFile))
 	diversifyMS := time.Since(diversifyStart).Milliseconds()
+	spans.rerankPrepare, spans.rerankSignals, spans.diversifyMS = rerankPrepare, rerankSignals, diversifyMS
 
 	// Slice and decorate the final page before publishing session or
 	// localization state. Context-sensitive fallbacks remain format-gated
@@ -2745,6 +2759,116 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	}
 	publishSearchState()
 	return s.respondScopedJSONOrTOON(ctx, req, resp, resolved)
+}
+
+// slowSearchCallThreshold is the end-to-end duration at which one
+// search_symbols call logs its "search_symbols slow call" line.
+const slowSearchCallThreshold = 50 * time.Millisecond
+
+// searchCallSpans times the phases of one search_symbols call. It lives on
+// the handler's stack and is read once, when the call returns; a call under
+// slowSearchCallThreshold pays a few clock reads and no allocation.
+type searchCallSpans struct {
+	start               time.Time // handler entry
+	beginCall           time.Duration
+	resolveScope        time.Duration
+	bindPendingSearch   time.Duration // whole bind, refresh and rebind included
+	bindRefresh         time.Duration // re-projecting suspect files under the bind budget
+	bindRebind          time.Duration // second bind pass after a checked handoff
+	projectedReadBudget time.Duration // window the bind ran under; 0 with no pending files
+	prepareReader       time.Duration
+	symbolPageIdentity  time.Duration
+	searchStart         time.Time // retrieval, rerank and response assembly start here
+	timings             *query.SearchTimings
+	rerankPrepare       time.Duration
+	rerankSignals       time.Duration
+	diversifyMS         int64
+}
+
+// searchLap returns the time since *phase and restarts it.
+func searchLap(phase *time.Time) time.Duration {
+	now := time.Now()
+	elapsed := now.Sub(*phase)
+	*phase = now
+	return elapsed
+}
+
+func (s *Server) logSlowSearchCall(ctx context.Context, spans *searchCallSpans) {
+	s.reportSearchCall(ctx, spans, time.Now())
+}
+
+// reportSearchCall logs one info line for a call that took at least
+// slowSearchCallThreshold, measured from the earliest instant the daemon saw
+// it: dispatch-slot entry, else middleware receipt, else handler entry.
+func (s *Server) reportSearchCall(ctx context.Context, spans *searchCallSpans, end time.Time) {
+	origin := spans.start
+	received := toolReceivedAt(ctx)
+	if !received.IsZero() && received.Before(origin) {
+		origin = received
+	}
+	dispatch, dispatched := daemon.MCPDispatchTimingForContext(ctx)
+	if dispatched && dispatch.Entered.Before(origin) {
+		origin = dispatch.Entered
+	}
+	total := end.Sub(origin)
+	if total < slowSearchCallThreshold || s.logger == nil {
+		return
+	}
+	var dispatchWait, dispatchToTool, preHandler, freshnessWait, search time.Duration
+	if dispatched {
+		dispatchWait = dispatch.Granted.Sub(dispatch.Entered)
+		if !received.IsZero() {
+			dispatchToTool = received.Sub(dispatch.Granted)
+		}
+	}
+	if !received.IsZero() {
+		preHandler = spans.start.Sub(received)
+	}
+	if view := requestViewFromContext(ctx); view != nil {
+		view.mu.Lock()
+		if view.freshness != nil {
+			freshnessWait = view.freshness.waited
+		}
+		view.mu.Unlock()
+	}
+	if !spans.searchStart.IsZero() {
+		search = end.Sub(spans.searchStart)
+	}
+	var t query.SearchTimings
+	if spans.timings != nil {
+		t = *spans.timings
+	}
+	ms := func(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
+	s.logger.Info("search_symbols slow call",
+		zap.Float64("total_ms", ms(total)),
+		zap.Float64("dispatch_wait_ms", ms(dispatchWait)),
+		zap.Float64("dispatch_to_tool_ms", ms(dispatchToTool)),
+		zap.Float64("pre_handler_ms", ms(preHandler)),
+		zap.Float64("overlay_freshness_wait_ms", ms(freshnessWait)),
+		zap.Float64("handler_ms", ms(end.Sub(spans.start))),
+		zap.Float64("begin_call_ms", ms(spans.beginCall)),
+		zap.Float64("resolve_scope_ms", ms(spans.resolveScope)),
+		zap.Float64("bind_pending_search_ms", ms(spans.bindPendingSearch)),
+		zap.Float64("bind_refresh_ms", ms(spans.bindRefresh)),
+		zap.Float64("bind_rebind_ms", ms(spans.bindRebind)),
+		zap.Float64("projected_read_budget_ms", ms(spans.projectedReadBudget)),
+		zap.Float64("prepare_reader_ms", ms(spans.prepareReader)),
+		zap.Float64("symbol_page_identity_ms", ms(spans.symbolPageIdentity)),
+		zap.Float64("search_ms", ms(search)),
+		zap.Int64("bm25_primary_ms", t.BM25PrimaryMS),
+		zap.Int64("bm25_expansion_ms", t.BM25ExpansionMS),
+		zap.Int64("text_backend_ms", t.TextBackendMS),
+		zap.Int64("get_nodes_ms", t.GetNodesMS),
+		zap.Int64("find_name_ms", t.FindNameMS),
+		zap.Int64("fallback_ms", t.FallbackMS),
+		zap.Int64("embed_ms", t.EmbedMS),
+		zap.Int64("vector_search_ms", t.VectorSearchMS),
+		zap.Int64("bundle_ms", t.BundleMS),
+		zap.Int64("engine_rerank_ms", t.EngineRerankMS),
+		zap.Float64("rerank_prepare_ms", ms(spans.rerankPrepare)),
+		zap.Float64("rerank_signals_ms", ms(spans.rerankSignals)),
+		zap.Int64("diversify_ms", spans.diversifyMS),
+	)
 }
 
 // encodeRerankBreakdown converts a candidate slice into a JSON-ready
