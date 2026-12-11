@@ -396,7 +396,7 @@ func (s *proxyRelayState) handleHostFrame(frame []byte) error {
 	frame = stampClientCWD(frame, liveClientCWD(s.clientCWD))
 	s.noteProtocolFrame(frame)
 	s.noteListenCancel(frame)
-	if peekFrameMethod(frame) == "subscriptions/listen" {
+	if bytes.Contains(frame, proxyListenMethod) && peekFrameMethod(frame) == "subscriptions/listen" {
 		if handled, err := s.openListen(frame); handled || err != nil {
 			return err
 		}
@@ -517,7 +517,7 @@ func (s *proxyRelayState) handleDaemonEvent(event proxyDaemonEvent) error {
 	} else if s.listen != nil {
 		if key, isAck := proxyListenAckKey(event.frame); isAck && key == s.listenKey {
 			s.listenAcked = true
-			s.listenFilter = proxyListenAckFilter(event.frame)
+			s.listenFilter = proxyFrameSubscriptionFilter(event.frame)
 		}
 	}
 	if s.surface != nil && s.surface.Active() {
@@ -1432,6 +1432,10 @@ func proxyFilterNarrower(established, previous mcpgo.SubscriptionFilter) bool {
 	}
 	return false
 }
+
+// proxyListenMethod lets the relay skip parsing a frame that cannot be a
+// subscriptions/listen request.
+var proxyListenMethod = []byte("subscriptions/listen")
 
 // proxyProtocolVersionKey is the _meta key a 2026-07-28 request names its
 // protocol version under.

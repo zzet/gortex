@@ -255,13 +255,11 @@ func (d *proxyDialer) attempt(snapshot proxyRestoreSnapshot) proxyDialResult {
 	}
 	if len(snapshot.listen) > 0 {
 		ack, ended, frames, err := reopenProxyListen(client, snapshot.listen, d.timings.replayHold)
-		result.prelude = append(result.prelude, frames...)
 		if err != nil {
 			_ = client.Close()
-			result.prelude = nil
-			result.err = fmt.Errorf("re-open subscriptions/listen: %w", err)
-			return result
+			return proxyDialResult{stateGen: snapshot.stateGen, err: fmt.Errorf("re-open subscriptions/listen: %w", err)}
 		}
+		result.prelude = append(result.prelude, frames...)
 		result.listenAck, result.listenEnded = ack, ended
 	}
 	result.client = client
