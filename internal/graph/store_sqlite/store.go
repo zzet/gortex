@@ -4054,14 +4054,10 @@ func (s *Store) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
 		}
 	}
 	return func(yield func(*graph.Edge) bool) {
-		var out []*graph.Edge
 		if s.kindGenerationIndexPresent() {
-			var err error
-			out, err = s.queryEdgesSQLChecked(kindGenerationEdgesByKindSQL, string(kind), s.viewGen)
+			out, err := s.queryEdgesSQLChecked(kindGenerationEdgesByKindSQL, string(kind), s.viewGen)
 			if isNoSuchIndexErr(err) {
 				s.forgetKindGenerationIndex()
-				err = nil
-				out = nil
 			} else if err != nil {
 				panicOnFatal(err)
 				return
@@ -4084,7 +4080,7 @@ func (s *Store) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
 			}
 			args = []any{s.viewGen, string(kind)}
 		}
-		out = s.queryEdgesSQL(query, args...)
+		out := s.queryEdgesSQL(query, args...)
 		for _, e := range out {
 			if !yield(e) {
 				return
