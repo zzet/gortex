@@ -46,10 +46,10 @@ func TestRepoLocalSlugClashGivesSecondRepoItsOwnName(t *testing.T) {
 	global := fmt.Sprintf("repos:\n  - path: %q\n    name: repo-a\n  - path: %q\n    name: repo-b\n", a, b)
 	mi := slugClashMI(t, global, map[string]string{"repo-a": a, "repo-b": b}, map[string]string{"repo-a": yaml, "repo-b": yaml})
 	got := mi.liveRepoSlugs()
-	if got["repo-a"] != (slugPair{"shared", "pshared"}) {
+	if got["repo-a"] != (slugPair{ws: "shared", proj: "pshared", workspaceConfigured: true}) {
 		t.Errorf("first configured owner must keep the name: %+v", got["repo-a"])
 	}
-	if got["repo-b"] != (slugPair{"repo-b", "repo-b"}) {
+	if got["repo-b"] != (slugPair{ws: "repo-b", proj: "repo-b"}) {
 		t.Errorf("second claimant must fall back to its default name: %+v", got["repo-b"])
 	}
 	// Same answer however the repos were tracked: only repo-b live, then a joins.
@@ -58,8 +58,8 @@ func TestRepoLocalSlugClashGivesSecondRepoItsOwnName(t *testing.T) {
 		t.Fatal(err)
 	}
 	mi2.configMgr.LoadWorkspaceConfig("repo-a", a)
-	ws, _ := mi2.resolveRepoSlugs(nil, mi2.configMgr.GetRepoConfig("repo-a"), "repo-a", a)
-	wsB, _ := mi2.resolveRepoSlugs(nil, mi2.configMgr.GetRepoConfig("repo-b"), "repo-b", b)
+	ws := mi2.resolveRepoSlugGrant(nil, mi2.configMgr.GetRepoConfig("repo-a"), "repo-a", a).ws
+	wsB := mi2.resolveRepoSlugGrant(nil, mi2.configMgr.GetRepoConfig("repo-b"), "repo-b", b).ws
 	if ws != "shared" || wsB != "repo-b" {
 		t.Errorf("order-dependent result: a=%q b=%q", ws, wsB)
 	}
@@ -168,7 +168,7 @@ func TestSharedRepoLocalNameIsGrandfathered(t *testing.T) {
 		t.Errorf("existing repos must stay paired: %+v", got)
 	}
 	reloaded.LoadWorkspaceConfig("repo-c", c)
-	ws, proj := mi.resolveRepoSlugs(nil, reloaded.GetRepoConfig("repo-c"), "repo-c", c)
+	ws, proj := mi.resolveRepoSlugGrant(nil, reloaded.GetRepoConfig("repo-c"), "repo-c", c).pair()
 	if ws != "repo-c" || proj != "repo-c" {
 		t.Errorf("a repo tracked after the migration must not join: ws=%q proj=%q", ws, proj)
 	}

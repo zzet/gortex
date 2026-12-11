@@ -120,16 +120,14 @@ func TestContractImportDisambiguationStaysWithinTheContractWorkspace(t *testing.
 	require.Empty(t, mi.resolveBareTypeViaImportsPrefetched("a/src/client.ts", "User", srcCache, map[string]map[string]string{}, candidates, visible))
 }
 
-// RepoWorkspaceGroups splits repos by effective workspace with the rule
-// ReposInWorkspace uses: a repo with no slug, or no indexer, is its own.
-func TestRepoWorkspaceGroupsSplitsByEffectiveWorkspace(t *testing.T) {
+func TestRepoWorkspaceGroupsSplitsByConfiguredWorkspace(t *testing.T) {
 	mi := &MultiIndexer{indexers: map[string]*Indexer{
-		"a": {repoPrefix: "a", workspaceID: "wa"},
-		"b": {repoPrefix: "b", workspaceID: "wb"},
-		"c": {repoPrefix: "c", workspaceID: "wa"},
-		"d": {repoPrefix: "d"},
+		"a": {repoPrefix: "a", workspaceID: "wa", contractWorkspace: "wa"},
+		"b": {repoPrefix: "b", workspaceID: "b", contractWorkspace: "b"},
+		"c": {repoPrefix: "c", workspaceID: "wa", contractWorkspace: "wa"},
+		"d": {repoPrefix: "d", workspaceID: "d"},
 	}}
-	want := [][]string{{"a", "c"}, {"b"}, {"d"}, {"e"}}
+	want := [][]string{{"a", "c"}, {"b"}, {"d", "e"}}
 	require.Equal(t, want, mi.RepoWorkspaceGroups([]string{"e", "c", "d", "b", "a", "c"}))
 	require.Equal(t, want, mi.RepoWorkspaceGroups([]string{"a", "b", "c", "d", "e"}), "the order of repos does not matter")
 	require.Equal(t, [][]string{{"a", "c"}}, mi.RepoWorkspaceGroups([]string{"c", "a"}))

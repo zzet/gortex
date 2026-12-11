@@ -35,7 +35,9 @@ func newWorkspaceGroupFixture(t *testing.T, repoWorkspace, bWorkspace string) *c
 			workspace = bWorkspace
 		}
 		root := filepath.Join(f.root, repo)
-		require.NoError(t, os.WriteFile(filepath.Join(root, ".gortex.yaml"), []byte("workspace: "+workspace+"\n"), 0o644))
+		if workspace != "" {
+			require.NoError(t, os.WriteFile(filepath.Join(root, ".gortex.yaml"), []byte("workspace: "+workspace+"\n"), 0o644))
+		}
 		entries = append(entries, config.RepoEntry{Path: root, Name: repo})
 	}
 	path := filepath.Join(t.TempDir(), "config.yaml")
@@ -204,7 +206,16 @@ func TestContractUnscopedRequestSchedulesOneActorPerWorkspace(t *testing.T) {
 
 // T3: repos of one workspace keep today's single actor and key.
 func TestContractSingleWorkspaceRequestKeepsTheSingleActorKey(t *testing.T) {
-	f := newWorkspaceGroupFixture(t, "ws", "ws")
+	for _, workspace := range []string{"", "ws"} {
+		t.Run("workspace="+workspace, func(t *testing.T) {
+			assertContractSingleWorkspaceRequestKeepsTheSingleActorKey(t, workspace)
+		})
+	}
+}
+
+func assertContractSingleWorkspaceRequestKeepsTheSingleActorKey(t *testing.T, workspace string) {
+	t.Helper()
+	f := newWorkspaceGroupFixture(t, workspace, workspace)
 	var schedules groupSchedules
 	schedules.install(t, f, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

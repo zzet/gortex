@@ -713,8 +713,8 @@ func (c *ContractAnalysisCoordinator) Schedule(ctx context.Context, req Contract
 }
 
 // registerLocked adds an actor or refuses if the full registry has no
-// idle, uninterested unit to evict. Queue sharing does not exempt a
-// sibling from taking a registry entry.
+// evictable unit. Queue sharing does not exempt a sibling from taking
+// a registry entry.
 func (c *ContractAnalysisCoordinator) registerLocked(id ContractActor, split string, now time.Time) *contractActor {
 	if len(c.actors) >= contractSchedulerMaxActors && !c.evictIdleUnitLocked(now) {
 		return nil
@@ -747,7 +747,10 @@ func (c *ContractAnalysisCoordinator) evictIdleUnitLocked(now time.Time) bool {
 			units[candidate.unit()] = unit
 		}
 		unit.members = append(unit.members, candidate)
-		unit.busy = unit.busy || candidate.wanted(now)
+		// Standalone actors keep the original LRU rule: recent interest
+		// affects order, but it does not pin an idle registry entry.
+		unit.busy = unit.busy || candidate.hasWork() ||
+			(candidate.split != "" && candidate.interestUntil.After(now))
 		if candidate.lastUsed.After(unit.lastUsed) {
 			unit.lastUsed = candidate.lastUsed
 		}
