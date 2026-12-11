@@ -122,6 +122,10 @@ const (
 	// retirement sweep, by why they became debt: the production side the
 	// retired counter is read against.
 	GenerationRetireOwedTotal = "views_generation_retire_owed_total"
+	// GenerationScratchTotal counts generations a working-tree build never
+	// published, by how they were settled: deleted inline because they held
+	// nothing, or deferred to the retirement sweep. recycled is reserved.
+	GenerationScratchTotal = "views_generation_scratch_total"
 	// RetirementPassesTotal counts deferred retirement worker passes, and
 	// RetirementStandDownTotal the passes and bursts that retired nothing
 	// because foreground work, a chain fold or the WAL held them back, by
@@ -602,6 +606,13 @@ const (
 	OwedDiscovered = "discovered"
 )
 
+// How a generation a working-tree build never published was settled.
+const (
+	ScratchRecycled      = "recycled"
+	ScratchDeletedInline = "deleted_inline"
+	ScratchDeferred      = "deferred"
+)
+
 // What held a deferred retirement pass or burst back. The foreground reasons
 // name the foreground work in flight; the rest are an edit cycle on the
 // build lane, an interactive writer, too little idle since the last
@@ -817,6 +828,9 @@ var catalog = map[string]spec{
 	RetirementRowsDeletedTotal: {kind: kindCounter},
 	GenerationRetireOwedTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelWhy, values: []string{OwedTorn, OwedFailed, OwedReleased, OwedDiscovered}},
+	}},
+	GenerationScratchTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelOutcome, values: []string{ScratchRecycled, ScratchDeletedInline, ScratchDeferred}},
 	}},
 	RetirementPassesTotal: {kind: kindCounter},
 	RetirementStandDownTotal: {kind: kindCounter, labels: []labelSpec{

@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // Generations a working-tree build never published.
@@ -30,8 +31,8 @@ import (
 
 // Outcomes of a generation a build never published.
 const (
-	unpublishedDeletedInline = "deleted_inline"
-	unpublishedDeferred      = "deferred"
+	unpublishedDeletedInline = viewmetrics.ScratchDeletedInline
+	unpublishedDeferred      = viewmetrics.ScratchDeferred
 )
 
 // unpublishedDisposeTimeout bounds the inline delete on a failure path. The
@@ -47,6 +48,7 @@ var unpublishedOutcomes struct {
 
 // noteUnpublishedOutcome counts one settled unpublished generation.
 func noteUnpublishedOutcome(outcome string) {
+	viewmetrics.Count(viewmetrics.GenerationScratchTotal, outcome)
 	switch outcome {
 	case unpublishedDeletedInline:
 		unpublishedOutcomes.deletedInline.Add(1)

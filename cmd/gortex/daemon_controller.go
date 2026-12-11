@@ -2016,12 +2016,13 @@ func viewsRetirementBacklog(backlog *indexer.RetirementBacklog) *daemon.Retireme
 		return nil
 	}
 	return &daemon.RetirementBacklog{
-		Generations:    backlog.Generations,
-		Retiring:       backlog.Retiring,
-		Parked:         backlog.Parked,
-		BytesEstimate:  backlog.BytesEstimate,
-		DebtAgeSeconds: backlog.DebtAgeSeconds,
-		LastRemovedAt:  backlog.LastRemovedAt,
+		Generations:     backlog.Generations,
+		Retiring:        backlog.Retiring,
+		Parked:          backlog.Parked,
+		BytesEstimate:   backlog.BytesEstimate,
+		DebtAgeSeconds:  backlog.DebtAgeSeconds,
+		LastRemovedAt:   backlog.LastRemovedAt,
+		RetainedScratch: backlog.RetainedScratch,
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // reserveDirtyGeneration reserves a generation on layer (c's working-tree
@@ -72,6 +73,11 @@ func TestCancelledBuildsLeaveAtMostOneUnpublishedRow(t *testing.T) {
 	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
 	coordinatorReconcile(t, c)
 
+	const (
+		deletedKey  = viewmetrics.GenerationScratchTotal + "{outcome=" + viewmetrics.ScratchDeletedInline + "}"
+		deferredKey = viewmetrics.GenerationScratchTotal + "{outcome=" + viewmetrics.ScratchDeferred + "}"
+	)
+	before := viewmetrics.Read().Counters
 	var cancelled []int64
 	for i := range 6 {
 		withPayload := i%3 == 2
@@ -91,6 +97,14 @@ func TestCancelledBuildsLeaveAtMostOneUnpublishedRow(t *testing.T) {
 		if coordinatorOwes(c, generationID) != withPayload {
 			t.Fatalf("cancelled build %d (payload %v): owed = %v", generationID, withPayload, !withPayload)
 		}
+	}
+
+	after := viewmetrics.Read().Counters
+	if got := after[deletedKey] - before[deletedKey]; got < 4 {
+		t.Errorf("%s rose by %d, want the 4 empty cancelled builds", deletedKey, got)
+	}
+	if got := after[deferredKey] - before[deferredKey]; got < 2 {
+		t.Errorf("%s rose by %d, want the 2 cancelled builds that wrote payload", deferredKey, got)
 	}
 
 	for range 8 {
@@ -226,8 +240,8 @@ func TestWALRefusedKeptReservationIsTheScratch(t *testing.T) {
 	if !c.retirementInUseContext(ctx, kept) {
 		t.Fatalf("the retained reservation %d is not in use for retirement", kept)
 	}
-	if got := len(l.keptReservationSet()); got != 1 {
-		t.Fatalf("retained reservations = %d, want 1", got)
+	if backlog, err := l.RetirementBacklog(ctx); err != nil || backlog.RetainedScratch != 1 {
+		t.Fatalf("backlog retained_scratch = %d (err %v), want 1", backlog.RetainedScratch, err)
 	}
 
 	// A failure on another layer is owed, not retained.

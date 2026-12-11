@@ -42,11 +42,15 @@ type RetirementBacklog struct {
 	// LastRemovedAt is when the sweep last removed a generation (Unix
 	// seconds, 0 when it has not since the daemon started).
 	LastRemovedAt int64 `json:"last_removed_at"`
+	// RetainedScratch is how many unpublished generations live coordinators
+	// retain for a retry to adopt: at most one each
+	// (checkout_scratch_generation.go).
+	RetainedScratch int `json:"retained_scratch"`
 }
 
 // Empty reports a backlog with nothing in it, which status omits.
 func (b RetirementBacklog) Empty() bool {
-	return b.Generations == 0 && b.Retiring == 0 && b.Parked == 0
+	return b.Generations == 0 && b.Retiring == 0 && b.Parked == 0 && b.RetainedScratch == 0
 }
 
 // RetirementBacklog reads the deferred retirement backlog: in-memory owed
@@ -83,6 +87,7 @@ func (l *CheckoutLifecycle) retirementBacklogFromContext(ctx context.Context, ro
 	// A coordinator's retained build reservation holds payload on disk as
 	// surely as owed debt does (checkout_scratch_generation.go).
 	kept := l.keptReservationSet()
+	out.RetainedScratch = len(kept)
 	var unpublished []int64
 	for _, row := range rows {
 		if row.State == store_sqlite.ViewGenerationRetiring {
