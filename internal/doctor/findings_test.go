@@ -694,6 +694,46 @@ func TestAntigravityStopSilenceIsExpected(t *testing.T) {
 // TestPostToolUseSilenceStillWarnsUnderEnrich is the guard the downgrade
 // must not swallow: under enrich the matcher names the native read-shaped
 // tools, so zero emissions genuinely means the enrichment path broke.
+// TestStopSilenceWithDiagnosticsOffIsExpected: with
+// GORTEX_HOOK_STOP_DIAGNOSTICS=off the Stop hook deliberately injects
+// nothing, so doctor reports it as intentionally quiet instead of
+// warning that it has nothing to say. Without the opt-out the warning
+// stands.
+func TestStopSilenceWithDiagnosticsOffIsExpected(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  string
+		want Severity
+	}{{"diagnostics off", "off", SeverityInfo}, {"diagnostics on", "", SeverityWarn}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GORTEX_HOOK_STOP_DIAGNOSTICS", tc.env)
+			agent := codexAgent()
+			agent.Agent = "claude-code"
+			agent.RequiresTrust = false
+			agent.Configured["Stop"] = 1
+
+			findings := Diagnose(agent, activity(map[string]hooks.EventActivity{
+				"SessionStart":     {Runs: 4, Emitted: 4, DaemonKnown: 4, DaemonUp: 4},
+				"UserPromptSubmit": {Runs: 9, Emitted: 3, DaemonKnown: 9, DaemonUp: 9},
+				"PreToolUse":       {Runs: 9, Emitted: 3, DaemonKnown: 9, DaemonUp: 9},
+				"PostToolUse":      {Runs: 9, Emitted: 1, DaemonKnown: 9, DaemonUp: 9},
+				"Stop":             {Runs: 6, Emitted: 0, DaemonKnown: 6, DaemonUp: 6},
+			}), Adoption{GortexCalls: 20, ShellCalls: 2}, time.Now())
+
+			got := findingWith(t, findings, "Stop ran 6 time(s) and injected context 0 times")
+			if got.Severity != tc.want {
+				t.Errorf("severity=%s want %s", got.Severity, tc.want)
+			}
+			if tc.want == SeverityInfo && !strings.Contains(got.Summary, "GORTEX_HOOK_STOP_DIAGNOSTICS") {
+				t.Errorf("summary should name the opt-out so the reader learns why: %q", got.Summary)
+			}
+			if tc.want == SeverityWarn && !strings.Contains(got.Summary, "nothing to say") {
+				t.Errorf("summary should keep the warning text: %q", got.Summary)
+			}
+		})
+	}
+}
+
 func TestPostToolUseSilenceStillWarnsUnderEnrich(t *testing.T) {
 	agent := codexAgent()
 	agent.Agent = "claude-code"

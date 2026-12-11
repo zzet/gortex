@@ -254,6 +254,15 @@ func Diagnose(agent AgentHooks, summary hooks.EffectivenessSummary, adoption Ado
 					event, stats.Runs)
 				continue
 			}
+			// With GORTEX_HOOK_STOP_DIAGNOSTICS=off the Stop hook runs but
+			// deliberately injects no diagnostics briefing, so zero
+			// emissions is the requested steady state, not a fault.
+			if event == "Stop" && hooks.StopDiagnosticsDisabled() {
+				add(SeverityInfo, "",
+					"%s ran %d time(s) and injected context 0 times — expected: the end-of-turn diagnostics briefing is switched off (GORTEX_HOOK_STOP_DIAGNOSTICS=off).",
+					event, stats.Runs)
+				continue
+			}
 			if isCorrectionOnlyEvent(agent.Agent, event) {
 				add(SeverityInfo, "",
 					"%s ran %d time(s) and injected context 0 times — expected: on this host it only speaks to correct an answer that cites symbols outside its localization evidence.",

@@ -22,9 +22,9 @@ import (
 // localization state reset and the claim check.
 const stopDiagnosticsEnvVar = "GORTEX_HOOK_STOP_DIAGNOSTICS"
 
-// stopDiagnosticsDisabled reports whether the user opted out of the Stop
+// StopDiagnosticsDisabled reports whether the user opted out of the Stop
 // diagnostics briefing with GORTEX_HOOK_STOP_DIAGNOSTICS=off (or 0, false, no).
-func stopDiagnosticsDisabled() bool {
+func StopDiagnosticsDisabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(stopDiagnosticsEnvVar))) {
 	case "off", "0", "false", "no":
 		return true

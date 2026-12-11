@@ -122,7 +122,7 @@ func postTaskFindings(input PostTaskInput, port int) (claimCheck, briefing strin
 // turn, and an unchanged report repeated each time is noise the agent tends
 // to answer, which costs a turn per stop.
 func stopBriefing(port int, scope sessionScope) string {
-	if stopDiagnosticsDisabled() {
+	if StopDiagnosticsDisabled() {
 		return ""
 	}
 	return gateStopReport(scope.SessionID, buildPostTaskReport(port, scope))
