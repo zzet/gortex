@@ -3706,9 +3706,23 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	// covered: the shadow marks symbol FTS pending and later evicts, the
 	// direct and streaming branches write batches straight into the store.
 	// A kill from here until the publish leaves the record for the restart.
-	if err := idx.beginRepoReplacement(ctx, idx.graph); err != nil {
+	markerTarget := idx.graph
+	retrackPredated := idx.retrackRecordHeld(markerTarget)
+	if err := idx.beginRepoReplacement(ctx, markerTarget); err != nil {
 		return nil, err
 	}
+	// The shadow branch changes nothing on disk until its eviction, which
+	// runs only after the parse succeeded. A shadow pass that stops before
+	// then (cancelled, refused admission, failed parse) leaves the old rows
+	// complete, so the record this call wrote is withdrawn. A record that
+	// predated the call stays: an earlier eviction may have emptied the
+	// repository. Registered before the shadow drain, so it runs after it.
+	shadowEvictionBegun := false
+	defer func() {
+		if shadowTaken && retErr != nil && !shadowEvictionBegun && !retrackPredated {
+			idx.abandonRepoReplacement(markerTarget)
+		}
+	}()
 
 	if shadowTaken {
 		// Keep the persisted repository queryable while the replacement graph is
@@ -3840,6 +3854,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// evicted or partly re-added (structural_replace_gate.go).
 			endReplace := idx.repositoryReindex.begin(idx.RepoPrefix())
 			defer endReplace()
+			shadowEvictionBegun = true
 			if idx.repositoryMutationOwner != nil {
 				restubGoModuleRepoIncoming(diskTarget, idx.RepoPrefix())
 			}

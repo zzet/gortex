@@ -17,6 +17,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/progress"
 	"github.com/zzet/gortex/internal/search"
 	"github.com/zzet/gortex/internal/semantic"
 )
@@ -723,4 +724,45 @@ func TestEnrichOwedWithoutProvidersIsDropped(t *testing.T) {
 	result, _ = restartReconcile(t, store, cm, entry, prior)
 	assert.Empty(t, result.RearmedDeferredPasses, "an enrich-only record without providers re-armed the repository")
 	assert.Empty(t, store.RepoWork("repo"))
+}
+
+// A shadow pass changes nothing on disk before its eviction, so one that stops
+// before then must not leave a record that forces a re-track, and counts
+// recovery attempts, for a repository whose rows are intact. A record that
+// predated the pass stays: an earlier eviction may have emptied the
+// repository.
+func TestShadowStopBeforeEvictionWithdrawsItsRecord(t *testing.T) {
+	stopInParse := func(t *testing.T, store *store_sqlite.Store) {
+		t.Helper()
+		begun := false
+		afterRepoWorkBegun = func(string, string) { begun = true }
+		t.Cleanup(func() { afterRepoWorkBegun = nil })
+		evicted := false
+		shadowEvictionBranchHook = func(bool) { evicted = true }
+		t.Cleanup(func() { shadowEvictionBranchHook = nil })
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ctx = progress.WithReporter(ctx, firstIndexCancelReporter{cancel: cancel})
+		idx := newFirstIndexBulkIndexer(t, store, "repo")
+		_, err := idx.IndexCtx(ctx, firstIndexFixtureRepo(t))
+		require.ErrorIs(t, err, context.Canceled)
+		require.True(t, begun, "control: the pass recorded its replacement before it stopped")
+		require.False(t, evicted, "control: the pass stopped before its eviction")
+	}
+
+	t.Run("record_written_by_the_pass", func(t *testing.T) {
+		store, _ := newFirstIndexStore(t)
+		stopInParse(t, store)
+		assert.Empty(t, store.RepoWork("repo"), "a stopped shadow pass left its record")
+	})
+
+	t.Run("record_that_predated_the_pass", func(t *testing.T) {
+		store, _ := newFirstIndexStore(t)
+		require.NoError(t, store.BeginRepoWork(graph.RepoWork{RepoPrefix: "repo", Kind: graph.RepoWorkRetrack,
+			Phase: graph.RetrackPhaseReplace}))
+		stopInParse(t, store)
+		row, ok := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkRetrack)
+		require.True(t, ok, "a record an earlier eviction needs was withdrawn")
+		assert.Equal(t, graph.RetrackPhaseReplace, row.Phase)
+	})
 }

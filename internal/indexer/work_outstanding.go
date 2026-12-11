@@ -126,6 +126,31 @@ func (idx *Indexer) beginRepoReplacement(ctx context.Context, target graph.Store
 	return nil
 }
 
+// retrackRecordHeld reports whether this repository already has a re-track
+// record in target.
+func (idx *Indexer) retrackRecordHeld(target graph.Store) bool {
+	ws := idx.repoWorkStoreFor(target)
+	if ws == nil {
+		return false
+	}
+	_, ok := graph.FindRepoWork(ws.RepoWork(idx.repoPrefix), graph.RepoWorkRetrack)
+	return ok
+}
+
+// abandonRepoReplacement withdraws the re-track record a replacement wrote
+// when it stopped before its first destructive write. A failure to withdraw
+// leaves the record, so the next start re-tracks: the safe side.
+func (idx *Indexer) abandonRepoReplacement(target graph.Store) {
+	ws := idx.repoWorkStoreFor(target)
+	if ws == nil {
+		return
+	}
+	if err := ws.EndRepoWork(idx.repoPrefix, graph.RepoWorkRetrack); err != nil {
+		idx.logger.Warn("indexer: withdraw re-track record failed",
+			zap.String("repo", idx.repoPrefix), zap.Error(err))
+	}
+}
+
 // resetRecoveryAttempts starts the automatic-recovery bound over for this
 // repository. Called when an explicit request (index_repository, or a track
 // the daemon did not start on its own) begins a full index.
