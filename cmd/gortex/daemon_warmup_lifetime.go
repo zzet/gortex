@@ -65,3 +65,12 @@ func stopDaemonWarmup(w *daemonWarmup, controller *realController, logger *zap.L
 	controller.StopWatcher()
 	logger.Info("daemon: shutdown phase complete", zap.String("phase", "watcher_stop"), zap.Duration("elapsed", time.Since(started)))
 }
+
+// joinDaemonTask waits for a canceled background task, logging the shutdown
+// phase. A task that never started returns at once.
+func joinDaemonTask(task *daemonWarmup, phase string, logger *zap.Logger) {
+	started := time.Now()
+	logger.Info("daemon: shutdown phase start", zap.String("phase", phase))
+	task.wait()
+	logger.Info("daemon: shutdown phase complete", zap.String("phase", phase), zap.Duration("elapsed", time.Since(started)))
+}

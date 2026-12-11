@@ -569,6 +569,10 @@ func (s *Server) runAcknowledgedEdit(ctx context.Context, req mcp.CallToolReques
 func (s *Server) runBoundToolHandler(ctx context.Context, req mcp.CallToolRequest, h mcpserver.ToolHandlerFunc) (*mcp.CallToolResult, error) {
 	name := req.Params.Name
 	ctx = s.withMutationPublicationStamps(ctx, name)
+	ctx, batchID, err := s.prepareBatchDeadline(ctx, &req)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 	return boundHandler(s, "tool", name, (func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error))(h),
 		func(stuck int64, timeout time.Duration) (*mcp.CallToolResult, error) {
 			return mcp.NewToolResultError(busyMessage("tool calls", stuck, timeout)), nil
@@ -580,12 +584,50 @@ func (s *Server) runBoundToolHandler(ctx context.Context, req mcp.CallToolReques
 				RequestID string `json:"request_id"`
 				indexer.PublicationWaitSnapshot
 			}{requestID, wait})
-			return mcp.NewToolResultError("request_diagnostic=" + string(diagnostic) + "\n" + abandonedToolMessage(name, timeout, note.verdict(), retained)), nil
+			var message string
+			if batchID != "" {
+				message = abandonedBatchMessage(name, batchID, timeout, retained)
+			} else {
+				message = abandonedToolMessage(name, timeout, note.verdict(), retained)
+			}
+			return mcp.NewToolResultError("request_diagnostic=" + string(diagnostic) + "\n" + message), nil
 		},
 		func(r any) (*mcp.CallToolResult, error) {
 			return mcp.NewToolResultError(fmt.Sprintf("tool %q internal error: %v", name, r)), nil
 		},
 	)(ctx, req)
+}
+
+// Allocate a handle before starting the deadline clock. A request-scoped
+// value crosses facade lowering without changing caller-owned arguments.
+func (s *Server) prepareBatchDeadline(ctx context.Context, req *mcp.CallToolRequest) (context.Context, string, error) {
+	if req.Params.Name != "batch_edit" && req.Params.Name != "edit" {
+		return ctx, "", nil
+	}
+	if legacy, _ := s.legacyToolName(req); legacy != "batch_edit" {
+		return ctx, "", nil
+	}
+	args := s.batchRequestArguments(req)
+	dryRun, _ := args["dry_run"].(bool)
+	if dryRun || batchStatusRequest(args) {
+		return ctx, "", nil
+	}
+	if id := batchExecutionID(ctx, args); id != "" {
+		return ctx, id, nil
+	}
+	id, err := normalizeBatchTransactionID("")
+	if err != nil {
+		return ctx, "", err
+	}
+	return context.WithValue(ctx, generatedBatchIDKey{}, id), id, nil
+}
+
+func abandonedBatchMessage(name, id string, timeout time.Duration, retained *requestViewPin) string {
+	ref, _ := json.Marshal(map[string]string{"transaction_id": id})
+	return fmt.Sprintf("tool %q exceeded its %s deadline; the batch outcome is unknown. "+
+		"Do not submit a new edit: query change.receipt with options.transaction_id in the same view. "+
+		"If replaying, use the same transaction_id and identical changes.%s\nbatch_transaction=%s",
+		name, timeout, retainedLeaseNote(retained), ref)
 }
 
 // addResource registers a resource with the same hang firewall tool calls get.

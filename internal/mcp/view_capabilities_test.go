@@ -285,6 +285,7 @@ func TestBaseScopedEngineAnnotatesOnlyUnderAView(t *testing.T) {
 // as incomplete.
 func TestRefViewRefusesAnLSPRequirement(t *testing.T) {
 	stack := newRefStack(t)
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, "refs/heads/feature")
 	res, err := stack.call(t, "get_diagnostics", refSelector("git_ref", "refs/heads/feature"),
 		map[string]any{"path": "repo/edit.go", requireCompleteArgName: true}, stubLeaf)
 	if err != nil {

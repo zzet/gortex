@@ -29,9 +29,15 @@ type projectedSourceAllowance struct {
 	// A plain require_fresh caller first waits on the original watcher bound.
 	// Its projection window starts only afterward and is shared by rebounds.
 	afterFreshness bool
-	deadlineMu     sync.Mutex
-	deadline       time.Time
-	watchedWait    time.Duration
+	// Every other allowance this middleware creates is fixed at request
+	// entry, before the view is bound; its window restarts once the view is
+	// bound and the freshness wait returned. inherited is the deadline the
+	// request already carried, which still caps the restarted window.
+	restartAfterBind bool
+	inherited        time.Time
+	deadlineMu       sync.Mutex
+	deadline         time.Time
+	watchedWait      time.Duration
 }
 
 // Only these nonpaginated reads have audited replay-safe response work.
@@ -101,10 +107,13 @@ func (s *Server) withProjectedSourceReadBudget(next mcpserver.ToolHandlerFunc) m
 				return next(ctx, req)
 			}
 			deadline := projectedReadDeadline(ctx, time.Now())
-			if prior, ok := ctx.Value(projectedSourceDeadlineKey{}).(time.Time); ok && prior.Before(deadline) {
-				deadline = prior
+			allowance := &projectedSourceAllowance{tool: legacy, symbolMetadata: legacy == "get_symbol" && auditedProjectionReadRetry(legacy, req), restartAfterBind: true}
+			if prior, ok := ctx.Value(projectedSourceDeadlineKey{}).(time.Time); ok {
+				allowance.inherited = prior
+				if prior.Before(deadline) {
+					deadline = prior
+				}
 			}
-			allowance := &projectedSourceAllowance{tool: legacy, symbolMetadata: legacy == "get_symbol" && auditedProjectionReadRetry(legacy, req)}
 			if legacy == "get_file_summary" {
 				allowance.diagnostic = newProjectionPredicateTrace()
 				if allowance.diagnostic != nil {
@@ -118,25 +127,35 @@ func (s *Server) withProjectedSourceReadBudget(next mcpserver.ToolHandlerFunc) m
 	}
 }
 
-// The freshness wait is not charged against a projection window that did not
-// exist yet. Once established, this same absolute ceiling covers both attempts;
-// inherited projection/caller deadlines may shorten it, never extend it.
+// Neither view binding nor the freshness wait is charged against the
+// projection window: it starts once both are done. Once established, this same
+// absolute ceiling covers every attempt; inherited projection/caller deadlines
+// may shorten it, never extend it.
 func projectedReadBudgetAfterFreshness(ctx context.Context) context.Context {
 	allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
-	if allowance == nil || !allowance.afterFreshness {
+	if allowance == nil || !allowance.afterFreshness && !allowance.restartAfterBind {
 		return ctx
 	}
 	allowance.deadlineMu.Lock()
 	defer allowance.deadlineMu.Unlock()
 	if allowance.deadline.IsZero() {
 		deadline := projectedReadDeadline(ctx, time.Now())
-		for _, key := range []any{projectedSourceDeadlineKey{}, freshSymbolDeadlineKey{}} {
-			if prior, ok := ctx.Value(key).(time.Time); ok && prior.Before(deadline) {
-				deadline = prior
-			}
+		caps := []time.Time{allowance.inherited}
+		if !allowance.restartAfterBind {
+			// A restartable allowance's context deadline is its own
+			// entry-time window; only what the request inherited caps it.
+			caps[0], _ = ctx.Value(projectedSourceDeadlineKey{}).(time.Time)
 		}
-		if caller, ok := ctx.Deadline(); ok && caller.Before(deadline) {
-			deadline = caller
+		if fresh, ok := ctx.Value(freshSymbolDeadlineKey{}).(time.Time); ok {
+			caps = append(caps, fresh)
+		}
+		if caller, ok := ctx.Deadline(); ok {
+			caps = append(caps, caller)
+		}
+		for _, limit := range caps {
+			if !limit.IsZero() && limit.Before(deadline) {
+				deadline = limit
+			}
 		}
 		allowance.deadline = deadline
 	}

@@ -160,10 +160,11 @@ func (s *Server) localizationSourceWindowForHit(
 		return nil
 	}
 
-	// Config files hold data, not code: redact every assigned value there.
+	// Config files hold data, not code: give them the same config redaction
+	// the read sinks use, file-format specific forms included.
 	redact := review.RedactSecretsInCode
 	if review.IsConfigLeafPath(absPath) {
-		redact = review.RedactSecrets
+		redact = func(body string) (string, int) { return review.RedactConfigLeafFile(absPath, body) }
 	}
 	redacted, redactions := redact(strings.Join(lines, "\n"))
 	if !utf8.ValidString(redacted) {

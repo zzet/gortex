@@ -598,6 +598,45 @@ func TestAStartupScheduleDoesNotDowngradeAQueuedLiveAdvance(t *testing.T) {
 		"a newer live advance stopped coalescing onto the queued slot")
 }
 
+// TestAQueuedBareOwnerRebuildKeepsItsSlot checks that an ordinary request cannot replace the transfer's fenced rebuild.
+func TestAQueuedBareOwnerRebuildKeepsItsSlot(t *testing.T) {
+	f := newLifecycleFixture(t)
+	defer f.close()
+	installStartupPublisherRuntime(t, f)
+	publisher := startupPublisher(t, f)
+	publisher.worker.Do(func() {}) // nothing drains while the queue is inspected
+
+	const prefix = "transferred"
+	fence := &bareOwnerFence{}
+	publisher.mu.Lock()
+	publisher.enqueueLocked(basePublishRequest{
+		prefix:   prefix,
+		root:     "/target/root",
+		target:   dedicatedBaseTarget{CommitOID: "0123456789abcdef0123456789abcdef01234567"},
+		live:     true,
+		recovery: fence,
+	})
+	publisher.mu.Unlock()
+
+	publisher.enqueueAdvance(basePublishRequest{
+		prefix: prefix,
+		root:   "/observed/root",
+		target: dedicatedBaseTarget{CommitOID: "89abcdef0123456789abcdef0123456789abcdef"},
+	})
+	publisher.Schedule(prefix)
+
+	publisher.mu.Lock()
+	queued := publisher.queued
+	request := publisher.pendingReq[prefix]
+	publisher.mu.Unlock()
+
+	require.Equal(t, 1, queued)
+	require.Same(t, fence, request.recovery,
+		"an ordinary request replaced the transfer's rebuild, which the fenced graph then refuses")
+	require.Equal(t, "/target/root", request.root)
+	require.Equal(t, "0123456789abcdef0123456789abcdef01234567", request.target.CommitOID)
+}
+
 // TestInitialBasePublisherWaitAccountsForWorkThatWillNeverRun states Wait's
 // contract explicitly, because it is the join both cmd wiring tests use.
 //

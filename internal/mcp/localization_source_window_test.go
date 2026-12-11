@@ -151,6 +151,37 @@ func TestLocalizationSourceWindowRedactsSecrets(t *testing.T) {
 	require.Contains(t, window.Content, "redacted")
 }
 
+// TestLocalizationSourceWindowUsesConfigLeafRedaction pins that a config file's
+// window gets the config redaction the read sinks use: dotenv values and netrc
+// password tokens are withheld (or the window is dropped), and a benign config
+// window still renders.
+func TestLocalizationSourceWindowUsesConfigLeafRedaction(t *testing.T) {
+	for _, c := range []struct {
+		rel, content, secret string
+		line                 int
+	}{
+		{".env", "MODE=NEEDLE\nSECRET_PHRASE=\"Correct horse battery staple.\"\n", "Correct horse", 1},
+		{".netrc", "machine api.example.com\n  login NEEDLE\n  password hunter2Secret9\n", "hunter2Secret9", 2},
+	} {
+		t.Run(c.rel, func(t *testing.T) {
+			server, _ := newLocalizationSourceWindowServer(t, c.rel, c.content)
+			window := server.localizationSourceWindowForHit(context.Background(), exploreSourceLiteralHit{
+				nodeID: c.rel, matchPath: c.rel, matchLine: c.line, literal: "NEEDLE",
+			}, c.rel)
+			if window != nil {
+				require.NotContains(t, window.Content, c.secret)
+			}
+		})
+	}
+
+	server, _ := newLocalizationSourceWindowServer(t, "app.env", "LOG_LEVEL=NEEDLE\nPORT=8080\n")
+	window := server.localizationSourceWindowForHit(context.Background(), exploreSourceLiteralHit{
+		nodeID: "app.env", matchPath: "app.env", matchLine: 1, literal: "NEEDLE",
+	}, "app.env")
+	require.NotNil(t, window)
+	require.Contains(t, window.Content, "PORT=8080")
+}
+
 func TestLocalizationSourceWindowOmitsRedactedMatchLiteral(t *testing.T) {
 	const rel = "src/registry.go"
 	const secret = "ghp_123456789012345678901234567890123456"

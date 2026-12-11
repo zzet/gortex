@@ -1,7 +1,9 @@
 package languages
 
 import (
+	"maps"
 	"regexp"
+	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -58,7 +60,8 @@ func emitElixirHEExEdges(modID string, body *sitter.Node, src []byte, filePath s
 		}
 		return false // don't recurse into the sigil body — it's text
 	})
-	for name, line := range seen {
+	for _, name := range slices.Sorted(maps.Keys(seen)) {
+		line := seen[name]
 		result.Edges = append(result.Edges, &graph.Edge{
 			From:     modID,
 			To:       "unresolved::" + name,

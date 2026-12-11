@@ -55,7 +55,10 @@ import (
 // Coordination: the reclaim registers as the background checkpoint attempt,
 // so it is refused while a generation bulk window holds the checkpoint lease
 // and a bulk window opening mid-reclaim cancels it (the lease acquisition
-// waits for it exactly as it waits for the background PASSIVE). It enters the
+// waits for it exactly as it waits for the background PASSIVE). A standalone
+// bulk window's final durability checkpoint instead reserves admission and
+// waits for the reclaim to finish without cancelling it; while reserved, the
+// step-1 copy neither pauses for edits nor waits for budget. It enters the
 // maintenance lane as a whole-file job, so it never interleaves with VACUUM or
 // the TRUNCATE drain. Lock order is the lane's: lane token, then writeMu, then
 // the read gate; every wait is bounded, so no cycle can hold anyone forever.
@@ -1888,6 +1891,7 @@ func (s *Store) runWALReclaimLoop(cfg walReclaimConfig, walPath string, poll tim
 	// pressure cap bounds every wait between attempts there.
 	schedule := newWALReclaimSchedule(walReclaimBackoffInitial, min(walReclaimBackoffMax, walReclaimPressureBackoffMax))
 	var skipLog walReclaimSkipLog
+	var shrinkYieldLog walReclaimSkipLog
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	var wake chan struct{}
@@ -1925,7 +1929,10 @@ func (s *Store) runWALReclaimLoop(cfg walReclaimConfig, walPath string, poll tim
 		if openCheckpoint() != nil {
 			return false
 		}
-		slices, err := s.shrinkWALUntilStopped(cfg, ckptDB)
+		slices, yieldReason, err := s.shrinkWALUntilStoppedWithReason(cfg, ckptDB)
+		if slices == 0 && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errWALShrinkWALRegrown)) {
+			logWALShrinkYield(yieldReason, slices, s.observedWALFileSize(walPath), &shrinkYieldLog, time.Now())
+		}
 		if postReset && errors.Is(err, errWALShrinkWALRegrown) {
 			wakeLoop()
 		} else if slices > 0 && errors.Is(err, context.DeadlineExceeded) {
@@ -1988,6 +1995,11 @@ func (s *Store) runWALReclaimLoop(cfg walReclaimConfig, walPath string, poll tim
 
 // shrinkWALUntilStopped gives the shared loop a bounded, shutdown-aware pass.
 func (s *Store) shrinkWALUntilStopped(cfg walReclaimConfig, ckptDB *sql.DB) (int, error) {
+	slices, _, err := s.shrinkWALUntilStoppedWithReason(cfg, ckptDB)
+	return slices, err
+}
+
+func (s *Store) shrinkWALUntilStoppedWithReason(cfg walReclaimConfig, ckptDB *sql.DB) (int, string, error) {
 	var ctx context.Context
 	var cancel context.CancelFunc
 	if walShrinkPassBudget > 0 {
@@ -1999,7 +2011,7 @@ func (s *Store) shrinkWALUntilStopped(cfg walReclaimConfig, ckptDB *sql.DB) (int
 	if stop := s.stopCheckpoint; stop != nil {
 		select {
 		case <-stop:
-			return 0, context.Canceled
+			return 0, "", context.Canceled
 		default:
 		}
 		finished, joined := make(chan struct{}), make(chan struct{})
@@ -2016,8 +2028,8 @@ func (s *Store) shrinkWALUntilStopped(cfg walReclaimConfig, ckptDB *sql.DB) (int
 			<-joined
 		}()
 	}
-	slices, _, err := s.shrinkWALBounded(ctx, ckptDB, cfg.thresholdBytes)
-	return slices, err
+	slices, _, yieldReason, err := s.shrinkWALBoundedWithReason(ctx, ckptDB, cfg.thresholdBytes)
+	return slices, yieldReason, err
 }
 
 // walReclaimSkipLog rate-limits the skip line: a skip (someone else's bulk
@@ -2078,6 +2090,22 @@ func logWALReclaimOutcome(res walReclaimResult, next time.Duration, skips *walRe
 			log.Printf("store_sqlite: wal reclaim skipped n=%d last_reason=%q wal_bytes=%d", skips.count, skips.reason, res.bytesBefore)
 			skips.count, skips.last = 0, now
 		}
+	}
+}
+
+// logWALShrinkYield rate-limits zero-slice shrink yield lines to at most once
+// a minute so a continuously yielding shrink pass stays visible in the daemon
+// log without flooding it.
+func logWALShrinkYield(reason string, slices int, walBytes int64, yields *walReclaimSkipLog, now time.Time) {
+	if reason == "" {
+		reason = "pass_budget"
+	}
+	yields.count++
+	yields.reason = reason
+	if yields.last.IsZero() || now.Sub(yields.last) >= walReclaimSkipLogInterval {
+		log.Printf("store_sqlite: wal shrink yielded n=%d reason=%q slices=%d wal_bytes=%d",
+			yields.count, yields.reason, slices, walBytes)
+		yields.count, yields.last = 0, now
 	}
 }
 

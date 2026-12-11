@@ -71,10 +71,17 @@ func (s *Server) resolveScopeForRequest(ctx context.Context, req mcp.CallToolReq
 		}
 	}
 
+	var resolved ResolvedScope
+	var err error
 	if sessWS, sessProj, bound := s.sessionScope(ctx); bound {
-		return s.resolveBoundSessionScope(ctx, sessWS, sessProj, workspaceArg, project, repo, ref, scopeArg, scopeRepos, intent, explicitNarrowing)
+		resolved, err = s.resolveBoundSessionScope(ctx, sessWS, sessProj, workspaceArg, project, repo, ref, scopeArg, scopeRepos, intent, explicitNarrowing)
+	} else {
+		resolved, err = s.resolveUnboundScope(ctx, workspaceArg, project, repo, ref, scopeArg, scopeRepos, intent, explicitNarrowing)
 	}
-	return s.resolveUnboundScope(ctx, workspaceArg, project, repo, ref, scopeArg, scopeRepos, intent, explicitNarrowing)
+	if err != nil {
+		return ResolvedScope{}, err
+	}
+	return s.excludeBareOwnerRepos(ctx, resolved), nil
 }
 
 func normalizeToolIntent(intent ToolIntent, toolName string) ToolIntent {

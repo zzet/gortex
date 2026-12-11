@@ -15,6 +15,7 @@ func TestPolicyCLIAndBenchHaveIndependentPartitions(t *testing.T) {
 	}
 	ubuntu := MatrixRow{"ubuntu-24.04", "rest-cli-bench"}
 	darwin := MatrixRow{"macos-latest", "rest-cli-bench"}
+	windows := MatrixRow{"windows-latest", "rest-cli-bench"}
 	full := policy.FullMatrix().Include
 	var cliRows []MatrixRow
 	for _, row := range full {
@@ -22,8 +23,8 @@ func TestPolicyCLIAndBenchHaveIndependentPartitions(t *testing.T) {
 			cliRows = append(cliRows, row)
 		}
 	}
-	if !slices.Equal(cliRows, []MatrixRow{ubuntu, darwin}) {
-		t.Fatalf("full CI must include one CLI and bench job each for Ubuntu and macOS: %v", cliRows)
+	if !slices.Equal(cliRows, []MatrixRow{ubuntu, darwin, windows}) {
+		t.Fatalf("full CI must include one CLI and bench job for every target: %v", cliRows)
 	}
 	if err := CheckLayout(full, policy); err != nil {
 		t.Fatal(err)
@@ -31,9 +32,10 @@ func TestPolicyCLIAndBenchHaveIndependentPartitions(t *testing.T) {
 	for _, bad := range [][]MatrixRow{
 		slices.DeleteFunc(slices.Clone(full), func(row MatrixRow) bool { return row == ubuntu }),
 		slices.DeleteFunc(slices.Clone(full), func(row MatrixRow) bool { return row == darwin }),
+		slices.DeleteFunc(slices.Clone(full), func(row MatrixRow) bool { return row == windows }),
 		append(slices.Clone(full), ubuntu),
 		append(slices.Clone(full), darwin),
-		append(slices.Clone(full), MatrixRow{"windows-latest", ubuntu.Partition}),
+		append(slices.Clone(full), windows),
 	} {
 		if err := CheckLayout(bad, policy); err == nil {
 			t.Fatalf("invalid CLI ownership passed: %v", bad)
@@ -56,16 +58,15 @@ func TestPolicyCLIAndBenchSelectionPreservesPlatformOwnership(t *testing.T) {
 	for _, row := range []struct {
 		name     string
 		packages []string
-		split    []string
-		windows  []string
+		want     []string
 	}{
-		{"CLI only", []string{cli}, []string{"rest-cli-bench"}, []string{"rest"}},
-		{"bench only", []string{bench}, []string{"rest-cli-bench"}, []string{"rest"}},
-		{"CLI and bench", []string{cli, bench}, []string{"rest-cli-bench"}, []string{"rest"}},
-		{"ordinary only", []string{other}, []string{"rest"}, []string{"rest"}},
-		{"mixed", []string{cli, bench, other}, []string{"rest", "rest-cli-bench"}, []string{"rest"}},
+		{"CLI only", []string{cli}, []string{"rest-cli-bench"}},
+		{"bench only", []string{bench}, []string{"rest-cli-bench"}},
+		{"CLI and bench", []string{cli, bench}, []string{"rest-cli-bench"}},
+		{"ordinary only", []string{other}, []string{"rest"}},
+		{"mixed", []string{cli, bench, other}, []string{"rest", "rest-cli-bench"}},
 		// A package merely named like the harness is not under bench/.
-		{"bench lookalike", []string{module + "/internal/bench"}, []string{"rest"}, []string{"rest"}},
+		{"bench lookalike", []string{module + "/internal/bench"}, []string{"rest"}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			selected := map[string][]string{}
@@ -77,12 +78,8 @@ func TestPolicyCLIAndBenchSelectionPreservesPlatformOwnership(t *testing.T) {
 				byTarget[job.OS] = append(byTarget[job.OS], job.Partition)
 			}
 			for _, target := range policy.Targets {
-				want := row.windows
-				if target.Runner == "ubuntu-24.04" || target.Runner == "macos-latest" {
-					want = row.split
-				}
-				if !slices.Equal(byTarget[target.Runner], want) {
-					t.Errorf("%s selected %v, want %v", target.Runner, byTarget[target.Runner], want)
+				if !slices.Equal(byTarget[target.Runner], row.want) {
+					t.Errorf("%s selected %v, want %v", target.Runner, byTarget[target.Runner], row.want)
 				}
 			}
 		})
@@ -103,10 +100,11 @@ func TestRunnerCLISplitRejectsIncompatibleFullSelection(t *testing.T) {
 	}{
 		{"ubuntu-24.04", "linux"},
 		{"macos-latest", "darwin"},
+		{"windows-latest", "windows"},
 	} {
 		for _, partition := range []string{"rest", "rest-cli-bench"} {
 			for _, windows := range []bool{false, true} {
-				if runtime.GOOS == target.goos && !windows {
+				if runtime.GOOS == target.goos && windows == (target.goos == "windows") {
 					continue
 				}
 				report, err := RunPartition(t.Context(), RunOptions{

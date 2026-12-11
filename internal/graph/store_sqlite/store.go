@@ -63,6 +63,12 @@ type backgroundCheckpointCoordination struct {
 	generationLease generationBulkCheckpointLease
 	boundGeneration int64
 	active          *backgroundCheckpointAttempt
+
+	// foregroundGate serializes bulk durability checkpoints. While one holds
+	// it, foregroundReserved refuses new background attempts; the WAL copy
+	// pacer also reads it (without mu) to stop pausing a pass it would delay.
+	foregroundGate     sqliteWriteGate
+	foregroundReserved atomic.Bool
 }
 
 type storeCore struct {
@@ -119,9 +125,10 @@ type storeCore struct {
 	// fence transaction, seal, writer drain) this store ran; a fenced
 	// continuation skips them (RetirePayloadGenerationQuantumFenced).
 	retirementPreambles atomic.Int64
-	// backgroundCheckpoint coordinates the periodic PASSIVE worker with the
-	// generation-scoped bulk owner before either touches the physical writer.
-	// It lives on the shared core so every AtGeneration handle sees one token.
+	// backgroundCheckpoint coordinates the periodic PASSIVE worker and reclaim
+	// with the generation-scoped bulk owner and the final bulk durability
+	// checkpoint before any of them touches the physical writer. It lives on
+	// the shared core so every AtGeneration handle sees one token.
 	backgroundCheckpoint backgroundCheckpointCoordination
 	// The interactive and background readers have separate connection limits.
 	// The writer remains capped at one. Memory stores share one max-one
@@ -606,6 +613,8 @@ type storeCore struct {
 	unresolvedInserts       atomic.Uint64
 	stmtOutEdges            *sql.Stmt
 	stmtInEdges             *sql.Stmt
+	stmtSmallOutEdges       *sql.Stmt
+	stmtSmallInEdges        *sql.Stmt
 	stmtRepoEdges           *sql.Stmt
 	stmtAllEdges            *sql.Stmt
 	stmtGenerationAllEdges  *sql.Stmt
@@ -1194,9 +1203,12 @@ func hasGraphStoreTables(db *sql.DB) (bool, error) {
 
 // walCheckpointInterval is how often runCheckpointLoop passively drains WAL
 // frames into the main database. PASSIVE never waits for long readers and does
-// not shrink the file; explicit/final checkpoints use TRUNCATE instead.
+// not shrink the file; explicit/final checkpoints use TRUNCATE instead. One
+// minute instead of five: an attempt is a non-blocking TryLock that costs
+// nothing when there is nothing to copy, and a shorter interval narrows the
+// backlog a later reclaim or close has to drain.
 const (
-	walCheckpointInterval = 5 * time.Minute
+	walCheckpointInterval = time.Minute
 	// walCheckpointTimeout bounds explicit maintenance pool acquisition,
 	// contention retry, and SQLite execution. Ordinary Close allows slow
 	// checkpoint I/O to finish before closing the connection pools.
@@ -1205,7 +1217,7 @@ const (
 	// non-blocking TryLock; this context only protects an unexpected writer-pool
 	// wait or a slow driver call.
 	walPassiveCheckpointTimeout = 1 * time.Second
-	// A deferred periodic checkpoint must not disappear for another five-minute
+	// A deferred periodic checkpoint must not disappear for another whole
 	// interval. Retry promptly, then exponentially cap contention traffic so a
 	// long bulk writer or read snapshot cannot create a polling storm.
 	walCheckpointRetryInitial = 1 * time.Second
@@ -1241,13 +1253,14 @@ func sqliteCheckpointDSN(path string) string {
 
 // runCheckpointLoop attempts one non-blocking PASSIVE checkpoint per interval.
 // Transient deferrals retry on a bounded 1s..30s exponential cadence rather
-// than disappearing until the next five-minute tick. One reusable timer and
+// than disappearing until the next tick. One reusable timer and
 // goroutine-local state prevent retry goroutine/timer storms.
 var errGenerationBulkCheckpointCoordination = errors.New("store_sqlite: generation bulk checkpoint coordination")
 
 // beginBackgroundCheckpointAttempt registers the one background checkpoint
 // attempt. It is refused (errWALCheckpointDeferredBulk) while a generation
-// bulk window holds the lease or another attempt runs, and — for a yielding
+// bulk window holds the lease, (errWALCheckpointInFlight) while another
+// attempt runs or a bulk durability checkpoint is reserved, and — for a yielding
 // attempt with a build-lane predicate installed — while a mutation cycle holds
 // the lane (errWALCheckpointYieldedToCycle); a yielding attempt is also
 // cancelled with that cause when a cycle takes the lane (see
@@ -1282,9 +1295,10 @@ func (s *Store) beginCheckpointAttempt(policy checkpointCyclePolicy, reclaim boo
 
 	coordination := &s.backgroundCheckpoint
 	coordination.mu.Lock()
-	if (coordination.generationLease != 0 && !overridesLease) || coordination.active != nil {
+	reserved := coordination.foregroundReserved.Load()
+	if reserved || (coordination.generationLease != 0 && !overridesLease) || coordination.active != nil {
 		refusal := errWALCheckpointDeferredBulk
-		if coordination.generationLease == 0 || overridesLease {
+		if reserved || coordination.generationLease == 0 || overridesLease {
 			refusal = errWALCheckpointInFlight
 		}
 		coordination.mu.Unlock()
@@ -1330,6 +1344,44 @@ func (s *Store) finishBackgroundCheckpointAttempt(attempt *backgroundCheckpointA
 		coordination.mu.Unlock()
 		close(attempt.done)
 	})
+}
+
+// reserveForegroundCheckpoint admits one bulk durability checkpoint: it
+// refuses new background attempts, then waits for the active one (if any) to
+// finish without cancelling it. A background PASSIVE or reclaim pass holds the
+// WAL checkpoint lock until it returns, so a TRUNCATE started beside it only
+// sees SQLITE_BUSY; cancelling the pass instead would throw away the backfill
+// it already copied. The reserved flag also makes the copy pacer stop pausing
+// or budgeting that pass, so the wait is the pass's own copy time. It is taken
+// before writeMu, so the attempt can still finish its writer-gated steps.
+// On error the reservation is not held.
+func (s *Store) reserveForegroundCheckpoint(ctx context.Context) error {
+	coordination := &s.backgroundCheckpoint
+	if err := coordination.foregroundGate.LockContext(ctx); err != nil {
+		return err
+	}
+	coordination.mu.Lock()
+	coordination.foregroundReserved.Store(true)
+	attempt := coordination.active
+	coordination.mu.Unlock()
+	if attempt == nil {
+		return nil
+	}
+	select {
+	case <-attempt.done:
+		return nil
+	case <-ctx.Done():
+		s.releaseForegroundCheckpoint()
+		return ctx.Err()
+	}
+}
+
+func (s *Store) releaseForegroundCheckpoint() {
+	coordination := &s.backgroundCheckpoint
+	coordination.mu.Lock()
+	coordination.foregroundReserved.Store(false)
+	coordination.mu.Unlock()
+	coordination.foregroundGate.Unlock()
 }
 
 func (s *Store) runBackgroundCheckpointAttempt(run func(context.Context) (complete, retry bool)) (complete, retry bool) {
@@ -1563,8 +1615,9 @@ type walCheckpointSchedule struct {
 	interval     time.Duration
 	nextPeriodic time.Time
 	// cycle is the build-lane deferral episode (checkpoint_cycle_yield.go).
-	cycle   cycleDeferral
-	passive *walPassiveState // installed only by the real background producer
+	cycle      cycleDeferral
+	stoodAside walReclaimSkipLog
+	passive    *walPassiveState // installed only by the real background producer
 }
 
 func newWALCheckpointSchedule(now time.Time, interval time.Duration, thresholdBytes int64) walCheckpointSchedule {
@@ -1593,10 +1646,11 @@ func (s *walCheckpointSchedule) attemptYielding(now time.Time, walPath string, l
 	if now.Before(s.nextPeriodic) && !s.gate.due(now, walPath) {
 		return false
 	}
-	if lane.reclaimOwns(walPath) {
+	if owned, policyBytes, threshold := lane.reclaimOwner(walPath); owned {
 		if s.passive != nil {
 			s.passive.update(func(st *WALPassiveStats) { st.StoodAsideReclaim++; st.LastOutcome = "stood_aside_reclaim" })
 		}
+		logPassiveReclaimStandAside(&s.stoodAside, now, policyBytes, threshold)
 		// Over the reclaim's threshold the reclaim backfills and resets the
 		// log itself; a long PASSIVE here would only hold the one background
 		// checkpoint slot and refuse it (checkpoint_lease) for the length of
@@ -2078,7 +2132,7 @@ func (s *Store) Close() (closeErr error) {
 		s.stmtAllRepoStateCounts, s.stmtIndexStateTotals,
 		s.stmtStatsByKind, s.stmtStatsByLanguage,
 		s.stmtInsertEdge, s.stmtOutEdges, s.stmtInEdges,
-		s.stmtRepoEdges,
+		s.stmtSmallOutEdges, s.stmtSmallInEdges, s.stmtRepoEdges,
 		s.stmtAllEdges, s.stmtGenerationAllEdges,
 		s.stmtEdgeCount, s.stmtGenerationEdgeCount, s.stmtRemoveEdge,
 		s.stmtUpdateEdgeOrigin, s.stmtUpdateEdgeAttrs, s.stmtSelectEdgeOrigin, s.stmtDeleteEdgeByKey,
@@ -2279,6 +2333,8 @@ func (s *Store) prepare() error {
 		`SELECT `+edgeCols+` FROM edges WHERE from_id = ? AND view_gen = ? ORDER BY line, id`)
 	prep(&s.stmtInEdges,
 		`SELECT `+edgeCols+` FROM edges WHERE to_id = ? AND view_gen = ? ORDER BY kind, id`)
+	prep(&s.stmtSmallOutEdges, edgeLookupBatchSQL("from_id", smallEdgeLookupSize))
+	prep(&s.stmtSmallInEdges, edgeLookupBatchSQL("to_id", smallEdgeLookupSize))
 	prep(&s.stmtRepoEdges,
 		`SELECT `+lookupQualifiedEdgeCols+`
 		   FROM edges e

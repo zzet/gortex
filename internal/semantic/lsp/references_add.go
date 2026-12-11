@@ -119,7 +119,7 @@ func (p *Provider) referencesAddPass(ctx context.Context, g graph.Store, view *l
 	}
 	if len(mutations.adds) > 0 || len(mutations.persists) > 0 {
 		rmu.Lock()
-		mutations.apply(g, nil)
+		mutations.apply(ctx, g, nil)
 		rmu.Unlock()
 	}
 }
