@@ -99,6 +99,8 @@ The message text names the same action. The proxy writes one stderr line when it
 - a read that was in flight when the connection dropped, when a new daemon instance took over: the read did not run there, and the session it ran in is gone;
 - the first mutating `tools/call` after a new daemon instance took over a session whose state could not be carried over (the write fence). `data.lost` then lists that state. The call was not executed; re-orient, then retry it, and the retry is forwarded.
 
+Replies the daemon had already sent when the connection dropped still reach the host: a mutation that finished before the drop gets its real result, not `-32098`. Requests still in flight are answered, and waiting reads replayed, in the order the host sent them.
+
 ### Reads in flight
 
 A request in flight is replayed only if it is a read: `initialize`, `server/discover`, `ping`, the list methods, or a `tools/call` of `capabilities`, `explore`, `search`, `read`, `relations`, `trace`, `workspace` or `recall`. It waits up to 5 s for the next connection. On the same daemon instance it is sent again once; the daemon answers a request it already ran from its response cache. On a new instance it gets `-32097`, and when the wait runs out it gets `-32098` with `delivery_unknown: true`.
@@ -116,10 +118,12 @@ On a **new daemon instance**, the proxy restores the session before it forwards 
 | Session state | After a new daemon instance takes over |
 |---|---|
 | `initialize` / `server/discover` | Restored. |
-| Planning mode | Restored from the last toggle that succeeded. If the new daemon rejects it, planning mode is listed as lost and the write fence is armed. |
+| Planning mode | Restored from the last toggle that succeeded. Nothing is sent when that toggle switched to editing, since a new daemon starts in editing mode. If the new daemon rejects it, planning mode is listed as lost and the write fence is armed. |
 | An open `subscriptions/listen` | Re-opened under the host's own id. |
-| `tools_search` promotions and `subscribe_*` subscriptions | Not restored and not fenced: the host re-reads the list after `tools/list_changed`. |
-| Anything else a successful call left in the daemon's session (for example overlays, or the effects of an editing call), as the daemon's tool effect registry classifies it | Lost. Listed in `lost` and in the result note, and fenced. |
+| `tools_search` promotions and subscriptions (`subscribe_*`, or `session` with operation `subscribe`) | Not restored and not fenced: the host re-reads the list after `tools/list_changed`. |
+| Anything else a successful call left in the daemon's session (for example overlays, or the active project), as the daemon's tool effect registry classifies it | Lost. Listed in `lost` and in the result note, and fenced. |
+
+A compact-surface call is classified by the legacy tool its operation runs, and `lost` names that tool: `overlay` with operation `push` is listed as `overlay_push`, and an `edit` call leaves no session state.
 
 ### 2026-07-28 sessions
 
