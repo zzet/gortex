@@ -51,6 +51,13 @@ const (
 	// within the spawn cooldown.
 	proxyEnsureRetryAfter = 10 * time.Second
 	proxyEnsureRetry      = 10 * time.Second
+	// proxyEnsureStable is how long a daemon that came up after a re-run
+	// must stay connected. One lost sooner doubles the wait before the next
+	// check, up to proxyEnsureRetryMax, so a daemon that starts and then
+	// dies is not started again every 10 s; a connection that lasts longer
+	// resets the wait.
+	proxyEnsureStable   = 30 * time.Second
+	proxyEnsureRetryMax = 5 * time.Minute
 	// proxyEnsureExitWait is how long the proxy, once its host has gone,
 	// waits for a daemon check still running, so a stale-daemon handoff is
 	// not cut off between stopping the old daemon and starting the new one.
@@ -72,6 +79,8 @@ type proxyTimings struct {
 	dropLogInterval time.Duration
 	ensureAfter     time.Duration
 	ensureEvery     time.Duration
+	ensureStable    time.Duration
+	ensureMax       time.Duration
 	ensureExitWait  time.Duration
 }
 
@@ -87,6 +96,8 @@ func defaultProxyTimings() proxyTimings {
 		dropLogInterval: proxyDropLogInterval,
 		ensureAfter:     proxyEnsureRetryAfter,
 		ensureEvery:     proxyEnsureRetry,
+		ensureStable:    proxyEnsureStable,
+		ensureMax:       proxyEnsureRetryMax,
 		ensureExitWait:  proxyEnsureExitWait,
 	}
 }

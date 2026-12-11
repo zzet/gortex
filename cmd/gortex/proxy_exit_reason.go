@@ -45,6 +45,10 @@ const (
 	proxyEventEnsureFailed = "ensure_failed"
 )
 
+// proxyEnsureCauseExitedAfterStart is the ensure_failed cause of a daemon
+// that came up after an autostart re-run and was lost soon after.
+const proxyEnsureCauseExitedAfterStart = "daemon_exited_after_start"
+
 // proxyEvent is one line of the event log.
 type proxyEvent struct {
 	At             time.Time `json:"at"`

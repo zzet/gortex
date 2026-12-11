@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -1010,5 +1011,83 @@ func TestRelayAutostartRetryAfterIncompatibleDaemonExits(t *testing.T) {
 			daemonB.reply(t, request, `{"content":[]}`)
 			requireTestResult(t, relay.next(t), "2")
 		})
+	}
+}
+
+// A daemon that comes up after an autostart re-run and is lost soon after is
+// not started again every ensureEvery: each such loss doubles the wait before
+// the next check, up to ensureMax, and records ensure_failed with its cause
+// and the daemon that was lost.
+func TestRelayAutostartRetryBacksOffDaemonThatDiesAfterStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), proxyEventLogName)
+	initial, daemonA := newTestProxyDaemon(t, "daemon-a")
+	queue := &testDialQueue{}
+	var checks atomic.Int32
+	timings := testProxyTimings()
+	timings.ensureAfter, timings.ensureEvery = time.Millisecond, time.Millisecond
+	timings.ensureStable, timings.ensureMax = time.Hour, 4*time.Millisecond
+	relay := startTestRelayWith(t, initial, queue.dial, timings, func(cfg *proxyRelayConfig) {
+		cfg.events = newProxyEventLog(path)
+		cfg.ensureRetry = func() proxyEnsureOutcome {
+			// The first three checks each start a daemon that exits at once.
+			if n := checks.Add(1); n <= 3 {
+				client, started := newTestProxyDaemon(t, "daemon-"+strconv.Itoa(int(n)))
+				started.stop()
+				queue.push(client)
+			}
+			return proxyEnsureOutcome{}
+		}
+	})
+
+	daemonA.stop()
+	const line = "[gortex mcp] daemon was lost within 1h0m0s of starting; next autostart check in "
+	deadline := time.Now().Add(2 * time.Second)
+	for strings.Count(relay.stderr.String(), line) < 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("want three backed-off checks; stderr:\n%s", relay.stderr.String())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	var waits []string
+	for _, l := range strings.Split(relay.stderr.String(), "\n") {
+		if wait, ok := strings.CutPrefix(l, line); ok {
+			waits = append(waits, wait)
+		}
+	}
+	if strings.Join(waits, " ") != "2ms 4ms 4ms" {
+		t.Fatalf("waits = %v, want the wait doubled from 1ms and capped at 4ms", waits)
+	}
+	var lost []string
+	for _, event := range readTestProxyEvents(t, path) {
+		if event.Event == proxyEventEnsureFailed && event.Cause == proxyEnsureCauseExitedAfterStart {
+			lost = append(lost, event.DaemonInstance)
+		}
+	}
+	if strings.Join(lost, " ") != "daemon-1 daemon-2 daemon-3" {
+		t.Fatalf("ensure_failed events name %v, want each daemon the re-run started; the first connection is not one", lost)
+	}
+}
+
+// The re-run wait from the default timings: each new daemon lost within
+// ensureStable of a re-run doubles it from ensureEvery up to ensureMax; the
+// loss of any other connection leaves it, and a connection that lasted
+// ensureStable resets it.
+func TestProxyEnsureBackoffSchedule(t *testing.T) {
+	s := &proxyRelayState{timings: defaultProxyTimings()}
+	quick := s.timings.ensureStable - time.Second
+	for i, want := range []time.Duration{20 * time.Second, 40 * time.Second, 80 * time.Second, 160 * time.Second, 5 * time.Minute, 5 * time.Minute} {
+		s.connWatched = true
+		s.backOffEnsure(quick)
+		if got := s.ensureWait(s.timings.ensureAfter); got != want {
+			t.Fatalf("wait after quick loss %d = %s, want %s", i+1, got, want)
+		}
+	}
+	s.backOffEnsure(quick)
+	if got := s.ensureWait(s.timings.ensureEvery); got != 5*time.Minute {
+		t.Fatalf("wait after a quick loss no re-run led to = %s, want it unchanged at 5m", got)
+	}
+	s.backOffEnsure(s.timings.ensureStable)
+	if got := s.ensureWait(s.timings.ensureEvery); got != proxyEnsureRetry {
+		t.Fatalf("wait after a lasting connection = %s, want the reset %s", got, proxyEnsureRetry)
 	}
 }

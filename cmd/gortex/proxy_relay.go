@@ -100,7 +100,8 @@ type proxyRelayConfig struct {
 	// connect attempt waits for it. Nil connects at once.
 	ensure func() proxyEnsureOutcome
 	// ensureRetry re-runs the daemon check while no daemon connects, after
-	// timings.ensureAfter and then every timings.ensureEvery. Nil never
+	// timings.ensureAfter and then every timings.ensureEvery, longer after
+	// a daemon it started was soon lost (see backOffEnsure). Nil never
 	// re-runs it.
 	ensureRetry func() proxyEnsureOutcome
 	// events records the session's episodes for doctor. Nil records none.
@@ -196,6 +197,14 @@ type proxyRelayState struct {
 	ensureTimer        *time.Timer
 	ensureRetryDone    chan proxyEnsureOutcome
 	ensureFailedLogged bool
+	// ensureDelay is the backed-off wait before the next check, or zero
+	// (see backOffEnsure). ensureRan is set once a re-run starts in the
+	// current outage. connAt is when the current connection was made, and
+	// connWatched is set when it reached a new daemon after such a re-run.
+	ensureDelay time.Duration
+	ensureRan   bool
+	connAt      time.Time
+	connWatched bool
 
 	pending        map[string]*proxyPendingRequest
 	pendingSeq     uint64
@@ -902,6 +911,8 @@ func (s *proxyRelayState) handoff(result proxyDialResult) error {
 	s.dropCatalog()
 	s.install(result.client)
 	s.daemonInstance = result.client.Ack.DaemonInstance
+	s.connWatched = s.ensureRan && !result.preserved
+	s.ensureRan = false
 	logProxyConnection(s.stderr, result.client, !firstConnect)
 	if firstConnect && s.stderr != nil {
 		if warn := daemonSkewWarning(result.client.Ack.DaemonVersion, canonicalVersion()); warn != "" {
@@ -951,6 +962,7 @@ func (s *proxyRelayState) handoff(result proxyDialResult) error {
 func (s *proxyRelayState) install(client *daemon.Client) {
 	s.connGen++
 	s.client = client
+	s.connAt = time.Now()
 	s.everConnected = true
 	s.lastErr = nil
 	s.mismatch = nil
@@ -1063,6 +1075,7 @@ func (s *proxyRelayState) lose(cause error) error {
 		return err
 	}
 	s.recordEvent(proxyEventDisconnect, proxyEventCause(cause, "read_error"), "")
+	s.backOffEnsure(time.Since(s.connAt))
 	s.closeClient()
 	s.lastErr = cause
 	if s.stderr != nil {
@@ -1093,7 +1106,7 @@ func (s *proxyRelayState) lose(cause error) error {
 	}
 	s.armParkTimer()
 	s.requestConnect()
-	s.armEnsureRetry(s.timings.ensureAfter)
+	s.armEnsureRetry(s.ensureWait(s.timings.ensureAfter))
 	return nil
 }
 
@@ -1738,9 +1751,10 @@ func (s *proxyRelayState) runEnsureRetry() {
 		return
 	}
 	if s.mismatch != nil && (s.mismatchReachable || proxyMismatchAction(*s.mismatch, binaryVersion()) == "restart_mcp_host") {
-		s.armEnsureRetry(s.timings.ensureEvery)
+		s.armEnsureRetry(s.ensureWait(s.timings.ensureEvery))
 		return
 	}
+	s.ensureRan = true
 	done := make(chan proxyEnsureOutcome, 1)
 	s.ensureRetryDone = done
 	s.startEnsure(done, s.ensureRetry)
@@ -1757,7 +1771,36 @@ func (s *proxyRelayState) applyEnsureRetry(outcome proxyEnsureOutcome) {
 	s.applyEnsureOutcome(outcome)
 	s.lastKick = time.Time{}
 	s.kickDialer()
-	s.armEnsureRetry(s.timings.ensureEvery)
+	s.armEnsureRetry(s.ensureWait(s.timings.ensureEvery))
+}
+
+// ensureWait is the wait before the next daemon check: base, or the longer
+// wait backOffEnsure set.
+func (s *proxyRelayState) ensureWait(base time.Duration) time.Duration {
+	return max(base, s.ensureDelay)
+}
+
+// backOffEnsure sets the wait before the next daemon check when a
+// connection that lasted lived is lost. A new daemon reached after a re-run
+// and lost within timings.ensureStable doubles it, up to timings.ensureMax,
+// and records an ensure_failed event, so a daemon that starts and then dies
+// is not started again every ensureEvery. A connection that lasted longer
+// resets it.
+func (s *proxyRelayState) backOffEnsure(lived time.Duration) {
+	watched := s.connWatched
+	s.connWatched = false
+	if lived >= s.timings.ensureStable {
+		s.ensureDelay = 0
+		return
+	}
+	if !watched {
+		return
+	}
+	s.ensureDelay = min(2*s.ensureWait(s.timings.ensureEvery), s.timings.ensureMax)
+	s.recordEvent(proxyEventEnsureFailed, proxyEnsureCauseExitedAfterStart, "")
+	if s.stderr != nil {
+		fmt.Fprintf(s.stderr, "[gortex mcp] daemon was lost within %s of starting; next autostart check in %s\n", s.timings.ensureStable, s.ensureWait(s.timings.ensureAfter))
+	}
 }
 
 // writeMismatch answers a request while the daemon is incompatible: -32098,
