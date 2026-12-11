@@ -25,8 +25,9 @@ const (
 	// next handoff after the daemon connection drops. It also bounds the
 	// protocol restore on a new connection.
 	proxyReplayHold = 5 * time.Second
-	// proxyWriteDeadline bounds every frame written to the daemon socket. A
-	// daemon that stops reading counts as a lost connection once it passes.
+	// proxyWriteDeadline bounds each chunk written to the daemon socket
+	// (see proxyWriteChunk). A daemon that takes nothing for this long
+	// counts as a lost connection.
 	proxyWriteDeadline = 5 * time.Second
 	// proxyBackoffMin and proxyBackoffMax bound the dialer's delay between
 	// attempts. The delay doubles from the minimum to the maximum, and the

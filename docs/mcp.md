@@ -48,7 +48,7 @@ The embedded server is an agent session like any other MCP client: its working d
 
 ## When the daemon is down or restarts
 
-Once `gortex mcp` is relaying to the daemon, it keeps the MCP host's stdio connection open when the daemon exits, restarts, or is replaced by an incompatible version. It reconnects in the background (the first attempt at once, then every 250 ms, doubling to 1 s, with no cutoff) and answers the host itself in the meantime. It exits only when stdin closes, when its parent process is gone (Unix), or when writing to stdout fails. A daemon that stops reading counts as gone once a frame has waited 5 s to be written.
+Once `gortex mcp` is relaying to the daemon, it keeps the MCP host's stdio connection open when the daemon exits, restarts, or is replaced by an incompatible version. It reconnects in the background (the first attempt at once, then every 250 ms, doubling to 1 s, with no cutoff) and answers the host itself in the meantime. It exits only when stdin closes, when its parent process is gone (Unix), or when writing to stdout fails. A daemon that stops reading counts as gone once 5 s pass with no part of a frame written; a large frame on a slow but live daemon does not trip it.
 
 ### While no daemon is connected
 

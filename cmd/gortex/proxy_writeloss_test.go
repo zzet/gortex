@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"fmt"
 	"net"
 	"os"
+	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -83,5 +87,55 @@ func TestRelayWriteSideLossDeliversBufferedReplies(t *testing.T) {
 	data := requireTestError(t, frames[1], "2", proxyDaemonUnavailableCode)
 	if data["retryable"] != true || data["delivery_unknown"] != false {
 		t.Fatalf("second request data = %v, want retryable: none of its bytes left", data)
+	}
+}
+
+// recordingWriteConn records each write deadline set and each write size,
+// and discards the bytes.
+type recordingWriteConn struct {
+	net.Conn
+	mu  sync.Mutex
+	ops []string
+}
+
+func (c *recordingWriteConn) SetWriteDeadline(time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ops = append(c.ops, "deadline")
+	return nil
+}
+
+func (c *recordingWriteConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ops = append(c.ops, fmt.Sprintf("write:%d", len(p)))
+	return len(p), nil
+}
+
+// The write deadline bounds the time without progress: a large frame is
+// written in chunks, each under a fresh deadline, so a slow but live daemon
+// is not dropped in the middle of an edit.
+func TestRelayDaemonWriteRenewsDeadlinePerChunk(t *testing.T) {
+	proxyConn, daemonConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = daemonConn.Close()
+		_ = proxyConn.Close()
+	})
+	conn := &recordingWriteConn{Conn: proxyConn}
+	state := &proxyRelayState{client: &daemon.Client{Conn: conn}, timings: testProxyTimings()}
+	frame := append(bytes.Repeat([]byte("x"), 2*proxyWriteChunk+10), '\n')
+	n, err := state.writeDaemon(frame)
+	if err != nil || n != len(frame) {
+		t.Fatalf("writeDaemon = %d, %v; want %d, nil", n, err, len(frame))
+	}
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	want := []string{
+		"deadline", fmt.Sprintf("write:%d", proxyWriteChunk),
+		"deadline", fmt.Sprintf("write:%d", proxyWriteChunk),
+		"deadline", "write:11",
+	}
+	if !reflect.DeepEqual(conn.ops, want) {
+		t.Fatalf("operations = %v, want %v", conn.ops, want)
 	}
 }

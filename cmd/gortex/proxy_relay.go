@@ -868,17 +868,36 @@ func (s *proxyRelayState) kickDialer() {
 	}
 }
 
-// writeDaemon writes one frame under the per-frame write deadline. A timeout
-// is a lost connection like any other write error.
+// proxyWriteChunk is the most the relay writes to the daemon under one write
+// deadline. The deadline is renewed per chunk, so it bounds the time without
+// progress, not the time a large frame takes on a slow but live daemon.
+const proxyWriteChunk = 64 << 10
+
+// writeDaemon writes one frame in chunks, each under a fresh write deadline.
+// A timeout, meaning no chunk was taken for the whole deadline, is a lost
+// connection like any other write error.
 func (s *proxyRelayState) writeDaemon(frame []byte) (int, error) {
 	conn := s.client.Conn
 	if conn == nil {
 		return 0, io.ErrClosedPipe
 	}
-	if s.timings.writeDeadline > 0 {
-		_ = conn.SetWriteDeadline(time.Now().Add(s.timings.writeDeadline))
+	written := 0
+	for len(frame) > 0 {
+		chunk := frame
+		if len(chunk) > proxyWriteChunk {
+			chunk = chunk[:proxyWriteChunk]
+		}
+		if s.timings.writeDeadline > 0 {
+			_ = conn.SetWriteDeadline(time.Now().Add(s.timings.writeDeadline))
+		}
+		n, err := writeProxyFrame(conn, chunk)
+		written += n
+		frame = frame[n:]
+		if err != nil {
+			return written, err
+		}
 	}
-	return writeProxyFrame(conn, frame)
+	return written, nil
 }
 
 func (s *proxyRelayState) writeHost(frame []byte) error {
