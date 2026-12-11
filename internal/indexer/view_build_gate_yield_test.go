@@ -184,3 +184,62 @@ func TestAWithdrawnOrReleasedYieldDoesNotFire(t *testing.T) {
 	release()
 	finish()
 }
+
+// TestQueuedSelectionDemandPreemptsYieldableBackgroundHolder: demand that
+// reaches a background waiter after it queued promotes it as soon as the gate
+// is told (PromoteDemanded), and the promotion asks the yieldable background
+// holder for the lane. Without it the waiter would be promoted only when the
+// holder released the lane on its own.
+func TestQueuedSelectionDemandPreemptsYieldableBackgroundHolder(t *testing.T) {
+	g := openTestViewBuildGate()
+	release, err := g.Acquire(context.Background(), ViewBuildBackground)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	yield, withdraw := g.NoteYieldable(0)
+	defer withdraw()
+	if yield == nil {
+		t.Fatal("a background holder was not armed for preemption")
+	}
+
+	demand := make(chan struct{}, 1)
+	admitted := make(chan func(), 1)
+	go func() {
+		r, err := g.AcquirePromotable(context.Background(), ViewBuildBackground, demand)
+		if err != nil {
+			t.Errorf("promotable acquire: %v", err)
+			r = func() {}
+		}
+		admitted <- r
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for g.Stats().BackgroundQueued == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the background waiter never queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	demand <- struct{}{}
+	g.PromoteDemanded()
+	if !yieldFired(yield) {
+		t.Fatal("demand for a queued waiter did not ask the yieldable holder for the lane")
+	}
+	if got := g.Stats(); got.InteractiveQueued != 1 || got.BackgroundQueued != 0 {
+		t.Fatalf("queues = interactive %d background %d, want the demanded waiter promoted",
+			got.InteractiveQueued, got.BackgroundQueued)
+	}
+
+	release()
+	select {
+	case r := <-admitted:
+		r()
+	case <-time.After(3 * time.Second):
+		t.Fatal("the promoted waiter was not granted the lane after the holder yielded")
+	}
+	if got := g.Stats(); got.AdmittedInteractive != 1 || got.YieldRequests != 1 {
+		t.Fatalf("stats = admitted interactive %d yield requests %d, want 1 and 1",
+			got.AdmittedInteractive, got.YieldRequests)
+	}
+}

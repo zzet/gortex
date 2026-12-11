@@ -823,9 +823,15 @@ func (c *CheckoutCoordinator) selectionRequests() chan struct{} {
 	return c.selectionDemand
 }
 
-// PrioritizeSelection promotes queued work without cancelling an active build
-// or resetting the quiet window. A repeated request contributes at most one
-// buffered demand token; it does not schedule another reconcile cycle.
+// PrioritizeSelection promotes this checkout's queued work without cancelling
+// its own active build or resetting the quiet window. A repeated request
+// contributes at most one buffered demand token; it does not schedule another
+// reconcile cycle.
+//
+// A cycle of this checkout already queued for the lane is promoted now, not
+// when the lane next changes hands, and a yieldable background build holding
+// the lane is asked to give it up at its next safe point
+// (ViewBuildGate.PromoteDemanded).
 func (c *CheckoutCoordinator) PrioritizeSelection() {
 	if c == nil {
 		return
@@ -838,6 +844,7 @@ func (c *CheckoutCoordinator) PrioritizeSelection() {
 	case c.selectionRequests() <- struct{}{}:
 	default:
 	}
+	c.gate.PromoteDemanded()
 }
 
 // retainedCommitLayer is one commit generation kept for re-routing, keyed by

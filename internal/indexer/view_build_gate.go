@@ -498,6 +498,23 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 	}
 }
 
+// PromoteDemanded applies demand that arrived while its waiter was already
+// queued. A background waiter's demand channel is otherwise read only when the
+// lane changes hands (grantNextLocked), so a selected checkout's queued build
+// would stay in the background queue, and the background build holding the
+// lane would not be asked to yield, until that holder finished on its own.
+// Here a waiter whose demand is ready joins the interactive queue at once, and
+// an armed background holder is asked to yield (NoteYieldable). The demand
+// channels are read under g.mu, as grantNextLocked reads them.
+func (g *ViewBuildGate) PromoteDemanded() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.promoteDemandedLocked()
+	g.mu.Unlock()
+}
+
 func (g *ViewBuildGate) releaseFunc() func() {
 	var once sync.Once
 	return func() { once.Do(g.release) }
