@@ -312,6 +312,9 @@ func TestSteppedFoldCanceledHalfWayIsSweptAndTheNextFoldStartsClean(t *testing.T
 	if len(abandoned) != 1 || abandoned[0].State != store_sqlite.ViewGenerationFailed {
 		t.Fatalf("the canceled fold left %+v, want one failed generation", abandoned)
 	}
+	if !strings.Contains(abandoned[0].Error, "context canceled") {
+		t.Fatalf("the canceled fold recorded error %q, want cancellation cause", abandoned[0].Error)
+	}
 	if f.store.PayloadBuildFlightActive(abandoned[0].GenerationID) {
 		t.Fatal("the canceled fold still owns its target")
 	}
