@@ -222,6 +222,9 @@ type deferredPassAttempt struct {
 	indexer  *Indexer
 	registry *contracts.Registry
 	enrich   bool
+	// contractsDone: the contract pass already ran ahead of enrichment
+	// (finishContractCoreCensus); the tail only releases the attempt.
+	contractsDone bool
 }
 
 // Indexer walks a repository and populates the graph.
@@ -1804,26 +1807,10 @@ func (idx *Indexer) MaybeSeedPendingEnrich() bool {
 // binding types are resolved in one batch from SQLite, with the provider's
 // compact string index as the in-memory-store fallback.
 func (idx *Indexer) runDeferredContracts() {
-	if idx.contractCoreInputs != nil || idx.contractCoreRuntime.Load() != nil {
-		// The asynchronous contract core builds the attachment itself and
-		// resumes it from its own durable journal after a restart, so the
-		// deferred pass is done once the module census and cold manifests
-		// below have finished.
-		owed := idx.pendingContractReg != nil
-		if b := idx.coldManifestsForRegistry(idx.pendingContractReg); b != nil {
-			// Module graph artifacts and source-version receipts are core work,
-			// even when the contract attachment is built asynchronously. The
-			// dependency seed already ran before resolve; no legacy contract
-			// commit is needed to finish this captured manifest's census.
-			idx.extractExternalModulesForCensus(idx.pendingContractReg)
-			b.contractsReady = true
-			idx.finishColdManifests(b)
-		}
+	if idx.usesContractCore() {
+		idx.finishContractCoreCensus()
 		idx.pendingContractReg = nil
 		idx.deferredGoModDone = false
-		if owed {
-			idx.clearDeferredPass(graph.DeferredPassContracts)
-		}
 		return
 	}
 	reg := idx.pendingContractReg
@@ -1841,6 +1828,50 @@ func (idx *Indexer) runDeferredContracts() {
 	idx.pendingContractReg = nil
 	idx.deferredGoModDone = false
 	idx.clearDeferredPass(graph.DeferredPassContracts)
+}
+
+// usesContractCore reports whether the asynchronous contract core, not the
+// legacy commit in runDeferredContracts, builds this repository's contract
+// attachment.
+func (idx *Indexer) usesContractCore() bool {
+	return idx.contractCoreInputs != nil || idx.contractCoreRuntime.Load() != nil
+}
+
+// finishContractCoreCensus is the whole deferred contract pass of a repository
+// whose attachment the asynchronous contract core builds (and resumes from its
+// own durable journal after a restart): the module census and the cold
+// manifests of the pending registry, then the contracts bit. It reads no
+// enrichment output, unlike the legacy commit, whose type resolution reads the
+// binding types enrichment writes. So the batch runs it right after the go.mod
+// contracts, ahead of the enrichment pool, and the bit is not held through
+// enrichment. It leaves pendingContractReg set: the deferred attempt keeps
+// ownership until its tail releases it. It reports whether it ran.
+func (idx *Indexer) finishContractCoreCensus() bool {
+	reg := idx.pendingContractReg
+	if reg == nil || !idx.usesContractCore() {
+		return false
+	}
+	if b := idx.coldManifestsForRegistry(reg); b != nil {
+		// Module graph artifacts and source-version receipts are core work,
+		// even when the contract attachment is built asynchronously. The
+		// dependency seed already ran before resolve; no legacy contract
+		// commit is needed to finish this captured manifest's census.
+		idx.extractExternalModulesForCensus(reg)
+		b.contractsReady = true
+		idx.finishColdManifests(b)
+	}
+	idx.clearDeferredPass(graph.DeferredPassContracts)
+	return true
+}
+
+// releaseFinishedContractAttempt ends a deferred attempt whose contract pass
+// already ran ahead of enrichment: it drops the pending registry and releases
+// the semantic state enrichment leased, as the tail does after a contract
+// pass.
+func (idx *Indexer) releaseFinishedContractAttempt() {
+	defer idx.releaseDeferredSemanticState()
+	idx.pendingContractReg = nil
+	idx.deferredGoModDone = false
 }
 
 // runDeferredContractsAndReleaseSemanticState keeps the provider's compact

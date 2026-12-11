@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/search"
+	"github.com/zzet/gortex/internal/semantic"
 )
 
 // workTestRepo writes a two-function Go repository and the config entry that
@@ -583,4 +585,111 @@ func TestDeferredPassCrashLoopReachesTheBound(t *testing.T) {
 	row, ok := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkDeferredPasses)
 	require.True(t, ok)
 	assert.True(t, row.RecoveryExhausted())
+}
+
+// contractsBitProbe records, each time enrichment runs, whether the
+// repository still owed its contract pass at that moment.
+type contractsBitProbe struct {
+	*spyEnrichProvider
+	store  *store_sqlite.Store
+	prefix string
+	mu     sync.Mutex
+	owed   []bool
+}
+
+func (p *contractsBitProbe) sample() {
+	work, _ := graph.FindRepoWork(p.store.RepoWork(p.prefix), graph.RepoWorkDeferredPasses)
+	p.mu.Lock()
+	p.owed = append(p.owed, work.HasPass(graph.DeferredPassContracts))
+	p.mu.Unlock()
+}
+
+func (p *contractsBitProbe) EnrichRepo(g graph.Store, repoPrefix, root string) (*semantic.EnrichResult, error) {
+	p.sample()
+	return p.spyEnrichProvider.EnrichRepo(g, repoPrefix, root)
+}
+
+func (p *contractsBitProbe) Enrich(g graph.Store, root string) (*semantic.EnrichResult, error) {
+	return p.EnrichRepo(g, "", root)
+}
+
+func (p *contractsBitProbe) EnrichFile(g graph.Store, root, filePath string) (*semantic.EnrichResult, error) {
+	p.sample()
+	return p.spyEnrichProvider.EnrichFile(g, root, filePath)
+}
+
+func (p *contractsBitProbe) samples() []bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]bool(nil), p.owed...)
+}
+
+// With the asynchronous contract core, a repository's deferred contract pass
+// reads no enrichment output, so it runs, and clears its bit, before the
+// enrichment pool starts. A restart during enrichment then owes no re-parse.
+func TestContractCorePassRunsAheadOfEnrichment(t *testing.T) {
+	entry, cm := workTestRepo(t)
+	store := openTestSqlite(t)
+	probe := &contractsBitProbe{spyEnrichProvider: &spyEnrichProvider{}, store: store, prefix: "repo"}
+	mgr := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
+	mgr.RegisterProvider(probe)
+	mi := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+	mi.SetSemanticManager(mgr)
+	mi.SetContractCoreRuntime(ContractCoreRuntimeHooks{})
+	mi.BeginParallelBatch()
+	_, err := mi.TrackRepoCtx(t.Context(), entry)
+	require.NoError(t, err)
+	work, ok := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkDeferredPasses)
+	require.True(t, ok)
+	require.True(t, work.HasPass(graph.DeferredPassContracts), "control: the batch publish owes the contract pass")
+
+	mi.RunDeferredPassesAllResult(t.Context())
+	samples := probe.samples()
+	require.NotEmpty(t, samples, "enrichment did not run")
+	for _, owed := range samples {
+		assert.False(t, owed, "the contracts bit was still set while enrichment ran")
+	}
+	work, _ = graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkDeferredPasses)
+	assert.False(t, work.HasPass(graph.DeferredPassContracts))
+}
+
+// A graceful stop before the deferred passes must not force a re-parse on the
+// next start. With the contract core it drops the contracts bit and keeps the
+// rest; without it (legacy, whose registry lived only in memory) the bit
+// stays.
+func TestGracefulStopSettlesContractCoreBits(t *testing.T) {
+	t.Run("contract_core", func(t *testing.T) {
+		entry, cm := workTestRepo(t)
+		store := openTestSqlite(t)
+		mi := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+		mi.SetContractCoreRuntime(ContractCoreRuntimeHooks{})
+		mi.BeginParallelBatch()
+		_, err := mi.TrackRepoCtx(t.Context(), entry)
+		require.NoError(t, err)
+		prior := mi.GetIndexer("repo").FileMtimes()
+
+		assert.Equal(t, 1, mi.SettleContractBitsOnGracefulStop())
+		work, ok := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkDeferredPasses)
+		require.True(t, ok, "the passes a graceful stop does not settle must stay")
+		assert.False(t, work.HasPass(graph.DeferredPassContracts))
+		assert.True(t, work.HasPass(graph.DeferredPassResolve))
+
+		_, logs := restartReconcile(t, store, cm, entry, prior)
+		route, _ := reconcileRoute(t, logs)
+		assert.NotEqual(t, "full_retrack", route, "a graceful stop forced a re-parse")
+	})
+
+	t.Run("legacy_keeps_the_bit", func(t *testing.T) {
+		entry, cm := workTestRepo(t)
+		store := openTestSqlite(t)
+		mi := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+		mi.BeginParallelBatch()
+		_, err := mi.TrackRepoCtx(t.Context(), entry)
+		require.NoError(t, err)
+
+		assert.Zero(t, mi.SettleContractBitsOnGracefulStop())
+		work, ok := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkDeferredPasses)
+		require.True(t, ok)
+		assert.True(t, work.HasPass(graph.DeferredPassContracts))
+	})
 }

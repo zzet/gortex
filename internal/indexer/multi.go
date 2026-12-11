@@ -849,6 +849,14 @@ func (mi *MultiIndexer) beginDeferredPasses(ctx context.Context, applyGate <-cha
 				return
 			}
 			attempt.indexer.runDeferredGoMod()
+			// A contract-core repository's contract pass reads no enrichment
+			// output: run it now and clear its bit, instead of holding the bit
+			// through the whole enrichment pool. With an apply gate the
+			// caller's resolve has not run yet and the receipt is not open, so
+			// that form keeps the pass in the tail.
+			if applyGate == nil {
+				attempt.contractsDone = attempt.indexer.finishContractCoreCensus()
+			}
 			owned = true
 		})
 		if err != nil {
@@ -925,7 +933,11 @@ func (r *DeferredPassesRun) finishOwnedContractTails() {
 				return
 			}
 			idx := attempt.indexer
-			idx.runDeferredContractsAndReleaseSemanticState()
+			if attempt.contractsDone {
+				idx.releaseFinishedContractAttempt()
+			} else {
+				idx.runDeferredContractsAndReleaseSemanticState()
+			}
 			r.mi.refreshColdCensusMetadata(idx)
 			idx.SetSkipResolveInDeferred(false)
 			idx.deferredApplyGate = nil

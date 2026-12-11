@@ -247,6 +247,53 @@ func (mi *MultiIndexer) clearDeferredPassFor(scope map[string]struct{}, pass str
 	}
 }
 
+// SettleContractBitsOnGracefulStop runs when a startup stops gracefully
+// before its deferred passes finished. It drops the contracts bit of every
+// tracked repository whose contract attachment the asynchronous contract core
+// builds, and returns how many it dropped.
+//
+// A graceful stop must not force a re-parse on the next start, and for these
+// repositories it does not need one: the attachment resumes from the core's
+// own durable journal, and the module census the bit also stands for is
+// redone through the root manifests, whose read receipts the index's
+// post-publication step withdrew until the census certifies them
+// (finishColdManifests before contractsReady). On a graceful stop that step
+// always ran, so the next start sees those manifests as changed and refreshes
+// them on the manifest-only route. A kill can skip it, which is why the bit
+// exists. Legacy repositories (contract core off) keep the bit: their contract
+// registry lived only in memory.
+func (mi *MultiIndexer) SettleContractBitsOnGracefulStop() int {
+	if mi == nil || mi.graph == nil || derivedGenerationTarget(mi.graph) || mi.contractCoreRuntime.Load() == nil {
+		return 0
+	}
+	ws, ok := mi.graph.(graph.RepoWorkStore)
+	if !ok {
+		return 0
+	}
+	mi.mu.RLock()
+	tracked := make(map[string]struct{}, len(mi.indexers))
+	for prefix := range mi.indexers {
+		tracked[prefix] = struct{}{}
+	}
+	mi.mu.RUnlock()
+	settled := 0
+	for _, row := range ws.AllRepoWork() {
+		if row.Kind != graph.RepoWorkDeferredPasses || !row.HasPass(graph.DeferredPassContracts) {
+			continue
+		}
+		if _, in := tracked[row.RepoPrefix]; !in {
+			continue
+		}
+		if err := ws.ClearRepoWorkPasses(row.RepoPrefix, graph.RepoWorkDeferredPasses, graph.DeferredPassContracts); err != nil {
+			mi.logger.Warn("indexer: settle contract pass on graceful stop failed",
+				zap.String("repo", row.RepoPrefix), zap.Error(err))
+			continue
+		}
+		settled++
+	}
+	return settled
+}
+
 // outstandingDeferredPasses returns this repository's deferred-passes record
 // when automatic recovery from it has not stopped.
 func (idx *Indexer) outstandingDeferredPasses() (graph.RepoWork, bool) {

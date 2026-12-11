@@ -598,6 +598,16 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			state.multiIndexer.ResetBatch()
 		}
 	}()
+	defer func() {
+		// Registered ahead of the deferred-pass join below, so it runs after
+		// that join. A graceful stop must not leave a contracts bit that
+		// forces a re-parse on the next start.
+		if ctx.Err() != nil {
+			if n := state.multiIndexer.SettleContractBitsOnGracefulStop(); n > 0 {
+				logger.Info("daemon: graceful stop settled owed contract passes", zap.Int("repos", n))
+			}
+		}
+	}()
 	finishBatch()
 	if ctx.Err() != nil {
 		return nil, timings
