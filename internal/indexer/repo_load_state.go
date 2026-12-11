@@ -75,6 +75,10 @@ type RepoLoad struct {
 	ErrorCode  string `json:"error_code,omitempty"`
 	OwnerPath  string `json:"owner_path,omitempty"`
 	OwnerState string `json:"owner_state,omitempty"`
+	// RetryStopped reports that background retries for this unavailable load
+	// have stopped in this process (after a crash or repeated non-transient
+	// failures), so guidance must not promise another automatic retry.
+	RetryStopped bool `json:"retry_stopped,omitempty"`
 	// Since is when the repository entered State.
 	Since time.Time `json:"since"`
 
@@ -84,10 +88,13 @@ type RepoLoad struct {
 	key          string
 	canonicalKey string
 	// commonDir is the shared git directory resolved off the serving path.
+	// canonicalCommonDir is its symlink-resolved spelling, computed once when
+	// the record is resolved so matchForPath never walks symlinks per frame.
 	// A declaration uses only root/.git as a loading-only candidate until
 	// warmup resolves identity; a request must independently resolve its own
 	// linked-worktree marker before this can produce a pending refusal.
-	commonDir string
+	commonDir          string
+	canonicalCommonDir string
 	// identityPending distinguishes a lexical boot declaration from the
 	// filesystem identity warmup fills in. It grants no graph admission.
 	identityPending bool
@@ -334,6 +341,7 @@ func resolveRepoLoadIdentityWith(rec RepoLoad, canonicalize func(string) (string
 		rec.State, rec.Reason = RepoLoadMissing, "the configured path does not exist"
 		if resolvedRoot := pathkey.CanonicalPath(rec.Root); resolvedRoot != "" {
 			rec.commonDir = filepath.Join(pathkey.NormalizeVolume(resolvedRoot), ".git")
+			rec.canonicalCommonDir = rec.commonDir
 		}
 	} else {
 		st, statErr := os.Stat(canonical)
@@ -345,6 +353,7 @@ func resolveRepoLoadIdentityWith(rec RepoLoad, canonicalize func(string) (string
 			norm := pathkey.NormalizeVolume(canonical)
 			rec.canonicalKey = pathkey.IdentityKey(norm)
 			rec.commonDir = filepath.Join(norm, ".git")
+			rec.canonicalCommonDir = rec.commonDir
 		} else {
 			rec.canonicalKey = pathkey.IdentityKey(pathkey.NormalizeVolume(canonical))
 			info, resolveErr := resolveWorktreeChecked(canonical)
@@ -353,12 +362,14 @@ func resolveRepoLoadIdentityWith(rec RepoLoad, canonicalize func(string) (string
 			}
 			rec.plainRoot = !info.IsWorktree
 			rec.commonDir = ""
+			rec.canonicalCommonDir = ""
 			if info.GitCommonDir != "" {
 				common, commonErr := filepath.EvalSymlinks(info.GitCommonDir)
 				if commonErr != nil {
 					return rec, commonErr
 				}
 				rec.commonDir = pathkey.NormalizeVolume(common)
+				rec.canonicalCommonDir = rec.commonDir
 			}
 		}
 	}
@@ -373,7 +384,7 @@ func (mi *MultiIndexer) publishRepoLoadIdentity(before, resolved RepoLoad) {
 			return records, false
 		}
 		rec := &records[i]
-		rec.canonicalKey, rec.commonDir, rec.identityPending = resolved.canonicalKey, resolved.commonDir, false
+		rec.canonicalKey, rec.commonDir, rec.canonicalCommonDir, rec.identityPending = resolved.canonicalKey, resolved.commonDir, resolved.canonicalCommonDir, false
 		rec.plainRoot = resolved.plainRoot
 		if strings.HasPrefix(rec.Reason, "identity resolution pending: ") {
 			rec.Reason = ""
@@ -484,10 +495,27 @@ func (mi *MultiIndexer) RestartRepoLoad(path string) bool {
 		rec.State, rec.Since = RepoLoadRunning, time.Now()
 		rec.Reason = "retrying after: " + rec.Reason
 		rec.ErrorCode, rec.OwnerPath, rec.OwnerState = "", "", ""
+		rec.RetryStopped = false
 		restarted = true
 		return true
 	})
 	return restarted
+}
+
+// MarkRepoLoadRetryStopped records that the background retry loop will no
+// longer retry path in this process (after a panic or exhausted non-transient
+// retries), so user-facing guidance stops promising another automatic retry.
+func (mi *MultiIndexer) MarkRepoLoadRetryStopped(path string) {
+	if mi == nil || path == "" {
+		return
+	}
+	mi.setRepoLoad(absRepoRoot(path), func(rec *RepoLoad) bool {
+		if !rec.State.Unavailable() || rec.RetryStopped {
+			return false
+		}
+		rec.RetryStopped = true
+		return true
+	})
 }
 
 // RestartableLoadRoot finds the failed or missing record a resolved load entry
@@ -594,10 +622,12 @@ func (mi *MultiIndexer) markRepoRegistered(prefix, root string) {
 		if i, ok := findRepoLoadRecord(records, root); ok {
 			records[i].State, records[i].Reason, records[i].Since = RepoLoadReady, "", now
 			records[i].ErrorCode, records[i].OwnerPath, records[i].OwnerState = "", "", ""
+			records[i].RetryStopped = false
 			if registered.canonicalKey != "" {
 				records[i].canonicalKey = registered.canonicalKey
 			}
 			records[i].commonDir = registered.commonDir
+			records[i].canonicalCommonDir = registered.canonicalCommonDir
 			records[i].identityPending = registered.identityPending
 			records[i].identityToken = registered.identityToken
 			records[i].prefixPinned, records[i].plainRoot = true, registered.plainRoot
@@ -782,8 +812,12 @@ func (snap *repoLoadSnapshot) matchForPath(path string, includeReady bool) (Repo
 		if rec.commonDir == "" {
 			continue
 		}
+		recCanonical := rec.canonicalCommonDir
+		if recCanonical == "" {
+			recCanonical = rec.commonDir
+		}
 		if !pathkey.EqualPaths(rec.commonDir, commonDir) &&
-			!pathkey.EqualPaths(pathkey.CanonicalPath(rec.commonDir), canonicalCommonDir) {
+			!pathkey.EqualPaths(recCanonical, canonicalCommonDir) {
 			continue
 		}
 		if rec.State.Loading() {

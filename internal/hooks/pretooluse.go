@@ -1227,6 +1227,12 @@ func repoLoadingNativeAllowance(repo string) string {
 }
 
 func repoUnavailableNativeAllowance(repo, state string) string {
+	if state == daemon.RepoStatePrefixCollision {
+		if repo == "" {
+			return "[Gortex] This repository has a prefix collision with another tracked repository; graph tools return prefix_collision until its configured name is made unique and the daemon reloads. Native reads are allowed until then.\n"
+		}
+		return fmt.Sprintf("[Gortex] %s has a prefix collision with another tracked repository; graph tools return prefix_collision until its configured name is made unique and the daemon reloads. Native reads are allowed until then.\n", hookLabel(repo))
+	}
 	if repo == "" {
 		return fmt.Sprintf("[Gortex] This repository could not be loaded (%s); graph tools return repo_unavailable. Native reads are allowed until the daemon recovers it.\n", hookLabel(state))
 	}

@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -133,4 +135,100 @@ func TestFailedRepoRetryRecoversPanicAndStopsRetrying(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, indexer.RepoLoadFailed, load.State)
 	assert.Contains(t, load.Reason, "injected load crash")
+	assert.True(t, load.RetryStopped, "crashed load must mark retries stopped so guidance stops promising a retry")
+	assert.NotContains(t, gortexmcp.RepoUnavailableSuggestion(load), "will retry")
+}
+
+// Non-transient failures (e.g. parse/permission errors) stop after
+// maxNonTransientRepoRetries attempts instead of retrying every minute forever,
+// and guidance stops promising another background retry.
+func TestFailedRepoRetryBoundsNonTransientFailures(t *testing.T) {
+	f := newWarmupWALRetryFixture(t, "repo")
+	var mu sync.Mutex
+	calls := 0
+	stubLoads(t, func(ctx context.Context, entry config.RepoEntry, call int, real func(context.Context) (string, error)) (string, error) {
+		mu.Lock()
+		calls = call
+		mu.Unlock()
+		return "track", errors.New("permission denied reading tree")
+	})
+
+	runWarmup(t, context.Background(), f)
+	repoPath := f.repos["repo"]
+	load, ok := f.mi.RepoLoadFor(repoPath)
+	require.True(t, ok)
+	require.Equal(t, indexer.RepoLoadFailed, load.State)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	retryUnavailableReposLoop(ctx, f.state, nil, zap.NewNop(), []time.Duration{time.Millisecond})
+	require.NoError(t, ctx.Err(), "the loop must exit after bounding non-transient failures")
+
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	assert.Equal(t, 1+maxNonTransientRepoRetries, gotCalls, "one warmup attempt plus bounded background retries")
+	load, ok = f.mi.RepoLoadFor(repoPath)
+	require.True(t, ok)
+	assert.Equal(t, indexer.RepoLoadFailed, load.State)
+	assert.True(t, load.RetryStopped)
+	assert.NotContains(t, gortexmcp.RepoUnavailableSuggestion(load), "will retry")
+}
+
+// Untracking a failed or missing repository removes it from configuration, so
+// hasUnavailableRepoLoads stops counting its stale load record and the retry
+// loop exits cleanly.
+func TestFailedRepoRetryStopsAfterUntrackRemovesConfigEntry(t *testing.T) {
+	f := newWarmupWALRetryFixture(t, "repo")
+	repoPath := f.repos["repo"]
+	require.NoError(t, os.RemoveAll(repoPath))
+
+	runWarmup(t, context.Background(), f)
+	load, ok := f.mi.RepoLoadFor(repoPath)
+	require.True(t, ok)
+	require.Equal(t, indexer.RepoLoadMissing, load.State)
+	require.True(t, hasUnavailableRepoLoads(f.state, nil))
+
+	removed, err := f.state.configManager.Global().RemoveRepoAndSaveIfPresent(repoPath)
+	require.NoError(t, err)
+	require.True(t, removed)
+	assert.False(t, hasUnavailableRepoLoads(f.state, nil),
+		"an unconfigured root must not keep the retry loop alive")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	retryUnavailableReposLoop(ctx, f.state, nil, zap.NewNop(), []time.Duration{time.Millisecond})
+	require.NoError(t, ctx.Err())
+}
+
+// A configured path that is missing at startup ends missing, and once the
+// directory exists again the background retry loop loads it to ready.
+func TestFailedRepoRetryRecoversMissingPathOnceRecreated(t *testing.T) {
+	f := newWarmupWALRetryFixture(t, "repo")
+	repoPath := f.repos["repo"]
+	backupPath := repoPath + ".bak"
+	require.NoError(t, os.Rename(repoPath, backupPath))
+
+	runWarmup(t, context.Background(), f)
+	load, ok := f.mi.RepoLoadFor(repoPath)
+	require.True(t, ok)
+	require.Equal(t, indexer.RepoLoadMissing, load.State)
+
+	// Recreate the repository at its configured path and let the retry loop run.
+	require.NoError(t, os.Rename(backupPath, repoPath))
+	ctrl := &realController{
+		graph:         f.g,
+		multiIndexer:  f.mi,
+		configManager: f.state.configManager,
+		logger:        zap.NewNop(),
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	retryUnavailableReposLoop(ctx, f.state, ctrl, zap.NewNop(), []time.Duration{5 * time.Millisecond})
+	require.NoError(t, ctx.Err())
+
+	load, ok = f.mi.RepoLoadFor(repoPath)
+	require.True(t, ok)
+	assert.Equal(t, indexer.RepoLoadReady, load.State, "reason: %s", load.Reason)
+	assert.NotNil(t, f.mi.GetMetadata("repo"))
 }

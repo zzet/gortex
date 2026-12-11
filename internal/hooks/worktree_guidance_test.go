@@ -123,4 +123,8 @@ func TestPrefixCollisionHooksPreserveOwnerGuidance(t *testing.T) {
 			t.Errorf("%s lost collision owner/remedy: %s", name, text)
 		}
 	}
+	allow := repoUnavailableNativeAllowance("src", daemon.RepoStatePrefixCollision)
+	if !strings.Contains(allow, "prefix_collision") || strings.Contains(allow, "daemon recovers it") {
+		t.Errorf("prefix_collision native-read allowance should not promise automatic daemon recovery: %s", allow)
+	}
 }

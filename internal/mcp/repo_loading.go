@@ -73,6 +73,21 @@ func ServerInstructionsUnavailable(repo, reason string) string {
 		repo, reason)
 }
 
+// ServerInstructionsUnavailableStopped is the initialize variant once
+// background retries have stopped for an unavailable repository (after a crash
+// or repeated non-transient failures).
+func ServerInstructionsUnavailableStopped(repo, reason string) string {
+	if strings.TrimSpace(repo) == "" {
+		repo = "this repository"
+	}
+	repo, reason = instructionLabel(repo), instructionLabel(reason)
+	return fmt.Sprintf("Gortex is connected but could not load %s after the restart: %s.\n\n"+
+		"Graph tools return repo_unavailable (not retryable); background retries have stopped for this failure. "+
+		"Native file reads and text search are allowed. "+
+		"Inspect `gortex repos explain-view` or `gortex doctor` for details.",
+		repo, reason)
+}
+
 // RepoLoadingSuggestion is the remedy text a repo_loading refusal carries. It
 // never suggests tracking: the repository is already configured.
 func RepoLoadingSuggestion(repo string) string {
@@ -91,6 +106,9 @@ func RepoUnavailableSuggestion(rec indexer.RepoLoad) string {
 	rec.Root, rec.OwnerPath = instructionLabel(rec.Root), instructionLabel(rec.OwnerPath)
 	if rec.State == indexer.RepoLoadMissing {
 		return fmt.Sprintf("The configured path %s does not exist. Restore it, or remove it with `gortex untrack %s`. Native file reads remain allowed.", rec.Root, arg)
+	}
+	if rec.RetryStopped {
+		return fmt.Sprintf("Gortex could not load %s after the restart (%s). Background retries have stopped for this failure; native file reads remain allowed. Inspect `gortex repos explain-view` or `gortex doctor` for details.", rec.Root, instructionLabel(rec.Reason))
 	}
 	return fmt.Sprintf("Gortex could not load %s after the restart (%s). The daemon will retry loading it in the background; native file reads remain allowed. Inspect `gortex repos explain-view` or `gortex doctor` for details.", rec.Root, instructionLabel(rec.Reason))
 }

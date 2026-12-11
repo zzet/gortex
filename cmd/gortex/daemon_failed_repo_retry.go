@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,19 +14,29 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // unavailableRepoRetryDelays backs off background retries of configured
-// repositories whose startup load ended failed or missing, e.g. on transient
-// WAL pressure. After the last entry the loop repeats at that interval until
-// every such repository loads or the daemon shuts down.
+// repositories whose startup load ended failed or missing, growing up to
+// 10 minutes for transient causes (WAL pressure and missing paths).
 var unavailableRepoRetryDelays = []time.Duration{
 	5 * time.Second,
 	15 * time.Second,
 	30 * time.Second,
 	60 * time.Second,
+	2 * time.Minute,
+	5 * time.Minute,
+	10 * time.Minute,
 }
+
+// maxNonTransientRepoRetries bounds how many background retry attempts a
+// non-transient load failure (parse, resolve, permission, etc.) gets before
+// the loop stops retrying it in this process. Transient failures (WAL pressure
+// and missing paths) keep retrying on the growing backoff schedule above.
+const maxNonTransientRepoRetries = 3
 
 // unavailableRepoLoad is one load the retry loop may run: the resolved entry
 // to load and the configured record it ends.
@@ -40,16 +53,18 @@ func restartableRepoLoads(ctx context.Context, state *daemonState, logger *zap.L
 	if state.configManager == nil || state.configManager.Global() == nil {
 		return nil
 	}
+	// Read pending bare-owner transitions without running recovery: calling
+	// RecoverPublishedBareOwners on every retry tick would duplicate its own
+	// scheduler and resume rebuilds outside its backoff.
 	var protected map[string]bool
 	if state.lifecycle != nil {
-		var err error
-		protected, err = state.lifecycle.RecoverPublishedBareOwners(ctx)
-		if err != nil {
-			if protected == nil {
-				logger.Warn("daemon: retry of unavailable repositories waits for bare-root owner recovery", zap.Error(err))
-				return nil
+		if pending := state.lifecycle.PendingBareOwnerTransitions(); len(pending) > 0 {
+			protected = make(map[string]bool, len(pending))
+			for _, m := range pending {
+				if m.Graph.RepoPrefix != "" {
+					protected[m.Graph.RepoPrefix] = true
+				}
 			}
-			logger.Warn("daemon: bare-root owner recovery pending", zap.Error(err))
 		}
 	}
 	var out []unavailableRepoLoad
@@ -68,27 +83,69 @@ func restartableRepoLoads(ctx context.Context, state *daemonState, logger *zap.L
 	return out
 }
 
-// hasUnavailableRepoLoads reports whether a configured repository outside skip
-// ended its load failed or missing (prefix collisions excepted), so the retry
-// loop still has something to do.
+// configuredRepoRootKeys returns the set of normalized identity keys for roots
+// currently present in the global configuration.
+func configuredRepoRootKeys(state *daemonState) map[string]bool {
+	if state == nil || state.configManager == nil || state.configManager.Global() == nil {
+		return nil
+	}
+	entries := state.configManager.Global().ReposSnapshot()
+	keys := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		p := strings.TrimSpace(entry.Path)
+		if p == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		} else {
+			p = filepath.Clean(p)
+		}
+		keys[pathkey.IdentityKey(pathkey.NormalizeVolume(p))] = true
+	}
+	return keys
+}
+
+// isTransientUnavailableLoad reports whether a failed or missing load may clear
+// on its own (WAL pressure or a missing path that can return) and therefore
+// warrants open-ended retries with growing backoff.
+func isTransientUnavailableLoad(rec indexer.RepoLoad, err error) bool {
+	if rec.State == indexer.RepoLoadMissing {
+		return true
+	}
+	if errors.Is(err, store_sqlite.ErrWarmupWALPressure) {
+		return true
+	}
+	return strings.Contains(rec.Reason, store_sqlite.ErrWarmupWALPressure.Error())
+}
+
+// hasUnavailableRepoLoads reports whether a still-configured repository outside
+// skip ended its load failed or missing (prefix collisions excepted), so the
+// retry loop still has something to do.
 func hasUnavailableRepoLoads(state *daemonState, skip map[string]bool) bool {
 	if state == nil || state.multiIndexer == nil {
 		return false
 	}
+	configured := configuredRepoRootKeys(state)
 	for _, load := range state.multiIndexer.RepoLoads() {
-		if load.State.Unavailable() && load.ErrorCode != "prefix_collision" && !skip[load.Root] {
-			return true
+		if !load.State.Unavailable() || load.ErrorCode == "prefix_collision" || skip[load.Root] {
+			continue
 		}
+		if configured != nil && !configured[pathkey.IdentityKey(load.Root)] {
+			continue
+		}
+		return true
 	}
 	return false
 }
 
 // retryUnavailableReposLoop retries configured repositories whose load ended
-// failed or missing until each one loads, can no longer be retried, or ctx is
-// canceled. Each attempt moves the record back to running and ends it through
-// FinishRepoLoad, as a warmup job does: ready on success, failed or missing
-// with the new reason otherwise. A load that panics ends failed and is not
-// retried again in this process.
+// failed or missing until each one loads, leaves configuration, can no longer
+// be retried, or ctx is canceled. Transient failures (WAL pressure and missing
+// paths) keep retrying on a growing backoff schedule up to 10 minutes; other
+// failures stop after maxNonTransientRepoRetries attempts, and a load that
+// panics stops immediately. Stopped loads are marked via
+// MarkRepoLoadRetryStopped so client guidance no longer promises a retry.
 func retryUnavailableReposLoop(
 	ctx context.Context,
 	state *daemonState,
@@ -102,8 +159,9 @@ func retryUnavailableReposLoop(
 	if len(delays) == 0 {
 		delays = unavailableRepoRetryDelays
 	}
-	crashed := map[string]bool{}
-	for attempt := 0; hasUnavailableRepoLoads(state, crashed); attempt++ {
+	stopped := map[string]bool{}
+	nonTransientFailures := map[string]int{}
+	for attempt := 0; hasUnavailableRepoLoads(state, stopped); attempt++ {
 		timer := time.NewTimer(delays[min(attempt, len(delays)-1)])
 		select {
 		case <-ctx.Done():
@@ -112,7 +170,7 @@ func retryUnavailableReposLoop(
 		case <-timer.C:
 		}
 		recovered := false
-		for _, load := range restartableRepoLoads(ctx, state, logger, crashed) {
+		for _, load := range restartableRepoLoads(ctx, state, logger, stopped) {
 			if ctx.Err() != nil {
 				return
 			}
@@ -121,21 +179,34 @@ func retryUnavailableReposLoop(
 			}
 			panicked, err := retryRepoLoad(ctx, state, load.entry, logger)
 			state.multiIndexer.FinishRepoLoad(load.root, err)
-			if panicked {
-				crashed[load.root] = true
-			}
 			if ctx.Err() != nil {
 				return
 			}
 			rec, _ := state.multiIndexer.RepoLoadFor(load.root)
+			if panicked {
+				stopped[load.root] = true
+				state.multiIndexer.MarkRepoLoadRetryStopped(load.root)
+			} else if !rec.State.Ready() {
+				if isTransientUnavailableLoad(rec, err) {
+					delete(nonTransientFailures, load.root)
+				} else {
+					nonTransientFailures[load.root]++
+					if nonTransientFailures[load.root] >= maxNonTransientRepoRetries {
+						stopped[load.root] = true
+						state.multiIndexer.MarkRepoLoadRetryStopped(load.root)
+					}
+				}
+			}
 			if !rec.State.Ready() {
 				logger.Warn("daemon: background retry of unavailable repository failed",
 					zap.String("path", load.root),
 					zap.String("state", string(rec.State)),
 					zap.String("reason", rec.Reason),
-					zap.Int("attempt", attempt+1))
+					zap.Int("attempt", attempt+1),
+					zap.Bool("retry_stopped", stopped[load.root]))
 				continue
 			}
+			delete(nonTransientFailures, load.root)
 			recovered = true
 			logger.Info("daemon: background retry recovered repository",
 				zap.String("path", load.root),

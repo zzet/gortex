@@ -1762,7 +1762,7 @@ func (s *Server) stateAwareInstructionsWithCheckout(ctx context.Context, cwd, ba
 		if scope.repoPrefix != "" && !s.isTrackedRepoRoot(cwd, scope.repoPrefix) {
 			checkout, err := lookup(ctx, cwd)
 			if checkout.resolved {
-				if checkout.registered && !checkout.routeReady {
+				if checkout.registered && !s.checkoutRouteReady(ctx, checkout.checkoutID) {
 					return ServerInstructionsCheckoutBuilding(cwd) + "\n\n" + s.appendLiveInstructions(base, checkout.cwdScope)
 				}
 				return s.appendLiveInstructions(base, checkout.cwdScope)
@@ -1784,7 +1784,7 @@ func (s *Server) stateAwareInstructionsWithCheckout(ctx context.Context, cwd, ba
 			if checkout, err := lookup(ctx, cwd); err != nil {
 				return CheckoutAdmissionInstructions(cwd, err, base)
 			} else if checkout.resolved {
-				if checkout.registered && !checkout.routeReady {
+				if checkout.registered && !s.checkoutRouteReady(ctx, checkout.checkoutID) {
 					return ServerInstructionsCheckoutBuilding(cwd) + "\n\n" + s.appendLiveInstructions(base, checkout.cwdScope)
 				}
 				return s.appendLiveInstructions(base, checkout.cwdScope)
@@ -1836,6 +1836,9 @@ func (s *Server) instructionsForRepoLoad(cwd, base string, rec indexer.RepoLoad)
 		return ServerInstructionsIdentityPending() + "\n\n" + base
 	}
 	if !rec.State.Loading() {
+		if rec.RetryStopped {
+			return ServerInstructionsUnavailableStopped(rec.Root, rec.Reason)
+		}
 		return ServerInstructionsUnavailable(rec.Root, rec.Reason)
 	}
 	phase, percent := s.WarmupProgress()

@@ -23,7 +23,7 @@ type cwdScope struct {
 type automaticCheckoutScope struct {
 	cwdScope
 	registered bool
-	routeReady bool
+	checkoutID string
 }
 
 type UnsafeCWDAdmissionError struct {
@@ -96,7 +96,10 @@ func (s *Server) scopeForAutomaticCheckoutWithPrefix(ctx context.Context, cwd st
 // scopeForRegisteredCheckout uses the same checkout record for readiness and
 // ownership. Resolving the family prefix may still need a separate lookup.
 func (s *Server) scopeForRegisteredCheckout(ctx context.Context, checkout store_sqlite.Checkout, lookup func(context.Context, store_sqlite.Checkout) (string, error)) (automaticCheckoutScope, error) {
-	scope := automaticCheckoutScope{registered: checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic}
+	scope := automaticCheckoutScope{
+		registered: checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic,
+		checkoutID: checkout.CheckoutID,
+	}
 	if !graphview.ServesAutomaticView(checkout) {
 		return scope, nil
 	}
@@ -107,12 +110,18 @@ func (s *Server) scopeForRegisteredCheckout(ctx context.Context, checkout store_
 	if root, known := s.multiIndexer.RepoRoot(prefix); known {
 		scope.cwdScope = s.trackedScopeForCWD(root)
 	}
-	if scope.registered && s.materializer != nil && s.materializer.Catalog != nil {
-		if route, routed, routeErr := s.materializer.Catalog.GetCheckoutRoute(ctx, checkout.CheckoutID); routeErr == nil && routed && graphview.RouteReady(route) {
-			scope.routeReady = true
-		}
-	}
 	return scope, nil
+}
+
+// checkoutRouteReady reports whether checkoutID currently has a ready route in
+// the catalog. Called only on the initialize-instructions path so per-frame
+// admission probes pay no extra catalog read.
+func (s *Server) checkoutRouteReady(ctx context.Context, checkoutID string) bool {
+	if checkoutID == "" || s == nil || s.materializer == nil || s.materializer.Catalog == nil {
+		return false
+	}
+	route, routed, err := s.materializer.Catalog.GetCheckoutRoute(ctx, checkoutID)
+	return err == nil && routed && graphview.RouteReady(route)
 }
 
 // CheckoutServesCWD reports whether a working directory binds to a registered
