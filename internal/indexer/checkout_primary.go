@@ -27,6 +27,12 @@ const rebuildBudget = 2 * time.Minute
 // serve.
 var ErrPrimaryNotReady = errors.New("indexer: this graph cannot become the family primary")
 
+// setPrimaryDependentsDropped, when set, runs after SetPrimary has dropped the
+// dependents' coordinators and before it moves the primary and rehomes them.
+// It is a test seam: it holds a move inside the window in which a dependent
+// has no coordinator, which no external caller can hit deterministically.
+var setPrimaryDependentsDropped func()
+
 // SetPrimaryPreview is what moving a family's primary base would do.
 type SetPrimaryPreview struct {
 	FamilyID string
@@ -204,6 +210,9 @@ func (l *CheckoutLifecycle) SetPrimary(ctx context.Context, graphID string) (Set
 	// serving exactly what they served and the next sweep starts them again.
 	for _, dependent := range preview.Dependents {
 		l.dropCoordinator(dependent.ID)
+	}
+	if setPrimaryDependentsDropped != nil {
+		setPrimaryDependentsDropped()
 	}
 	// Fence the family for the move: readiness is revoked and no mark is
 	// accepted until the swap has committed or failed, since until then the

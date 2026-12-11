@@ -3,12 +3,14 @@ package indexer
 import (
 	"context"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 )
@@ -152,4 +154,71 @@ func TestSearchDoesNotStartACheckoutWhileShuttingDown(t *testing.T) {
 
 	f.lc.Cancel()
 	searchStopped(t, f, asked, id, searchUnservedClosing)
+}
+
+// SetPrimary drops every dependent's coordinator before it moves the primary
+// and rehomes each dependent at the end. Held in that window, a search on a
+// dependent gives way to the move instead of starting a coordinator over the
+// old primary.
+func TestSetPrimaryFencesSearchWhileItsDependentsAreDropped(t *testing.T) {
+	f := newFamilyFixture(t, "movefence")
+	defer f.close()
+	ctx := context.Background()
+
+	candidate := f.worktreeOf(f.main, "movefence-alt")
+	tracked, err := f.lc.Register(ctx, config.RepoEntry{Path: candidate}, TrackSourceCLI)
+	require.NoError(t, err)
+	require.NoError(t, tracked.CatalogErr)
+	id := f.automatic.CheckoutID
+	f.runCoordinator(id)
+	route, found := f.routeOf(id)
+	require.True(t, found)
+	require.True(t, graphview.RouteReady(route), "the dependent must stay routed while it has no coordinator")
+	asked := recordSearchActivations(t)
+
+	held := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	letGo := func() { releaseOnce.Do(func() { close(release) }) }
+	saved := setPrimaryDependentsDropped
+	setPrimaryDependentsDropped = func() {
+		close(held)
+		<-release
+	}
+	t.Cleanup(func() { setPrimaryDependentsDropped = saved })
+
+	var result SetPrimaryResult
+	var moveErr error
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		result, moveErr = f.lc.SetPrimary(ctx, tracked.GraphID)
+	}()
+	// Runs before f.close, so a failed assertion never leaves the move blocked.
+	defer func() {
+		letGo()
+		<-finished
+	}()
+
+	select {
+	case <-held:
+	case <-finished:
+		require.NoError(t, moveErr)
+		t.Fatal("SetPrimary finished without reaching the window after the drops")
+	case <-time.After(30 * time.Second):
+		t.Fatal("SetPrimary never reached the window after the drops")
+	}
+	require.False(t, f.lc.coordinatorRegistered(id), "the move dropped the dependent's coordinator")
+	searchStopped(t, f.lifecycleFixture, asked, id, searchStopPrimaryMoving)
+
+	letGo()
+	<-finished
+	require.NoError(t, moveErr)
+	assert.Equal(t, []string{id}, result.Rebuilt)
+	assert.Zero(t, *asked, "the move's own rehome is not a search activation")
+	assert.True(t, f.lc.coordinatorRegistered(id), "the rehome installs the dependent's coordinator")
+	f.lc.coordMu.Lock()
+	_, fenced := f.lc.capState.searchFences[id]
+	f.lc.coordMu.Unlock()
+	assert.False(t, fenced, "the fence lifts when the move ends")
 }
