@@ -174,14 +174,16 @@ jobs:
           retention-days: 7
 
   build-native:
-    # build-onnx already builds default Linux; always build the other OSes.
-    # The macOS build runs on every PR, even when the macOS tests do not.
-    if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full'
+    # build-onnx already builds default Linux; this job builds Windows always
+    # and macOS when the plan selects macOS (pushes to main, nightly and
+    # manual runs, and PRs with ci:macos, ci:full or CI_FULL_TESTS), so a
+    # default PR never waits for a macOS runner.
+    needs: plan
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.plan.outputs.macos == 'true' && '["macos-latest", "windows-latest"]' || '["windows-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
