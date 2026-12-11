@@ -194,11 +194,13 @@ waitForReader:
 	require.True(t, complete, "the forced PASSIVE was cancelled by the lane")
 }
 
-// The PASSIVE schedule defers a due attempt for as long as the lane is held,
-// without backoff and without ever forcing one (its CPU would come out of the
-// edit; a lane that never idles is bounded by the reclaim's hard cap instead);
+// The PASSIVE schedule defers a due attempt while the lane is held, without
+// backoff, and forces one only after the lane has kept it off for the bound
+// with no WAL progress: exactly one forced run at the bound, the next one no
+// sooner than a bound later (a forced run starts a new episode). Under the
+// pressure threshold nothing is forced however long the lane is held. Once
 // released, the attempt runs unforced.
-func TestPassiveCheckpointNeverRunsWhileTheLaneIsHeld(t *testing.T) {
+func TestPassiveCheckpointForcedOnlyPastTheStarvationBound(t *testing.T) {
 	s, path := openWALReclaimStore(t)
 	defer func() { _ = s.Close() }()
 	seedWALChurnTable(t, s)
@@ -222,34 +224,53 @@ func TestPassiveCheckpointNeverRunsWhileTheLaneIsHeld(t *testing.T) {
 	checkpointAt := func(at time.Duration) func(bool) (bool, bool) {
 		return func(forced bool) (bool, bool) {
 			calls = append(calls, call{at: at, forced: forced})
-			return false, true // incomplete: stays due
+			return false, true // incomplete, no progress: stays due
 		}
 	}
-	sched := newWALCheckpointSchedule(now, time.Hour, 64) // WAL above threshold: due every poll
+
+	// Under the pressure threshold: due on every periodic tick, never forced.
+	under := newWALCheckpointSchedule(now, time.Second, walFileSize(walPath)+1)
 	for at := time.Duration(0); at < 5*bound; at += time.Second {
-		require.False(t, sched.attemptYielding(now.Add(at), walPath, view, checkpointAt(at)), "a lane deferral must not back off")
+		under.attemptYielding(now.Add(at), walPath, view, checkpointAt(at))
 	}
-	require.Empty(t, calls, "an attempt ran while the lane was held")
+	require.Empty(t, calls, "a PASSIVE was forced with the WAL under its threshold")
+
+	sched := newWALCheckpointSchedule(now, time.Hour, 64) // WAL above threshold: due every poll
+	for at := time.Duration(0); at < 3*bound; at += time.Second {
+		n := len(calls)
+		retry := sched.attemptYielding(now.Add(at), walPath, view, checkpointAt(at))
+		if len(calls) == n {
+			require.False(t, retry, "a lane deferral must not back off")
+		}
+	}
+	require.NotEmpty(t, calls, "the lane kept the PASSIVE off past the bound with no WAL progress")
+	require.Equal(t, call{at: bound, forced: true}, calls[0], "exactly one forced PASSIVE, at the bound and not before")
+	for i := 1; i < len(calls); i++ {
+		require.True(t, calls[i].forced, "only forced attempts run while the lane is held")
+		require.GreaterOrEqual(t, calls[i].at-calls[i-1].at, bound, "forced attempts are at least a bound apart")
+	}
+	require.Len(t, calls, 2)
+
+	st := s.WALReclaimStats()
+	require.EqualValues(t, len(calls), st.CycleForced)
+	require.Positive(t, st.CycleDeferrals)
+	out := logs.String()
+	require.Contains(t, out, "wal checkpoint deferred mode=PASSIVE reason=build_lane_busy")
+	require.Contains(t, out, "wal checkpoint forced mode=PASSIVE reason=cycle_deferral_bound")
 
 	// Released: the due attempt runs, unforced.
 	lane.held.Store(false)
 	sched.attemptYielding(now.Add(6*bound), walPath, view, checkpointAt(6*bound))
-	require.Len(t, calls, 1)
-	require.False(t, calls[0].forced)
-
-	st := s.WALReclaimStats()
-	require.Zero(t, st.CycleForced)
-	require.Positive(t, st.CycleDeferrals)
-	out := logs.String()
-	require.Contains(t, out, "wal checkpoint deferred mode=PASSIVE reason=build_lane_busy")
-	require.NotContains(t, out, "wal checkpoint forced")
+	require.Len(t, calls, 3)
+	require.False(t, calls[2].forced)
 
 	// Without a predicate (or with the yield disabled) nothing defers.
 	s.SetBuildLaneBusy(nil)
 	lane.held.Store(true)
 	plain := newWALCheckpointSchedule(now, time.Hour, 64)
 	plain.attemptYielding(now, walPath, s.cycleLane(), checkpointAt(0))
-	require.Len(t, calls, 2)
+	require.Len(t, calls, 4)
+	require.False(t, calls[3].forced)
 }
 
 // The hard cap is an admission threshold, not a byte-rate bound on writes
