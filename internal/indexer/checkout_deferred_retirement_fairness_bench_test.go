@@ -15,6 +15,14 @@ import (
 // Keep the offered build work fixed. Sample interactive admission and read
 // an unrelated catalog row until both the sparse builds and cleanup finish.
 func BenchmarkRetirementUnderBuildLoad(b *testing.B) {
+	for _, requesters := range []int{1, 8} {
+		b.Run(fmt.Sprintf("interactive=%d", requesters), func(b *testing.B) {
+			benchmarkRetirementUnderBuildLoad(b, requesters)
+		})
+	}
+}
+
+func benchmarkRetirementUnderBuildLoad(b *testing.B, requesters int) {
 	const producers, builds = 3, 4
 	f := newSparseBuildFlightFixture(b)
 	template := payloadRequestForBuild(f.request)
@@ -25,7 +33,7 @@ func BenchmarkRetirementUnderBuildLoad(b *testing.B) {
 	g.Open()
 	l.SetBuildGate(g)
 	l.foregroundWork = func() (string, time.Time) { return "", time.Time{} }
-	var waits []time.Duration
+	samples := make([][]time.Duration, requesters)
 	var drain, wall time.Duration
 	var reads int64
 	b.ReportAllocs()
@@ -69,24 +77,26 @@ func BenchmarkRetirementUnderBuildLoad(b *testing.B) {
 			drain += time.Since(start)
 			return ctx.Err()
 		})
-		observers.Go(func() error {
-			ticker := time.NewTicker(2 * time.Millisecond)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-settled:
-					return nil
-				case <-ticker.C:
-					queued := time.Now()
-					release, err := g.Acquire(ctx, ViewBuildInteractive)
-					if err != nil {
-						return err
+		for requester := range requesters {
+			observers.Go(func() error {
+				ticker := time.NewTicker(2 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-settled:
+						return nil
+					case <-ticker.C:
+						queued := time.Now()
+						release, err := g.Acquire(ctx, ViewBuildInteractive)
+						if err != nil {
+							return err
+						}
+						samples[requester] = append(samples[requester], time.Since(queued))
+						release()
 					}
-					waits = append(waits, time.Since(queued))
-					release()
 				}
-			}
-		})
+			})
+		}
 		observers.Go(func() error {
 			for {
 				select {
@@ -111,6 +121,7 @@ func BenchmarkRetirementUnderBuildLoad(b *testing.B) {
 		}
 		requireGenerationRetired(b, f.store, id)
 	}
+	waits := slices.Concat(samples...)
 	if len(waits) == 0 {
 		b.Fatal("no interactive admission samples")
 	}

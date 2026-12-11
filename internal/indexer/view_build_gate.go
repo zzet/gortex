@@ -616,11 +616,8 @@ func (g *ViewBuildGate) grantNextLocked() {
 		var waiter *viewBuildWaiter
 		interactive := g.eligibleCountLocked(g.interactive)
 		background := g.eligibleCountLocked(g.background)
-		// Only the selected background waiter can spend its age credit,
-		// and only after the interactive burst has had its turn.
 		if background > 0 && (interactive == 0 || g.interactiveBurst >= maxInteractiveBuildBurst) {
-			i := g.nextBackgroundLocked(now)
-			if interactive == 0 || g.backgroundStarvedLocked(g.background[i], now) {
+			if i := g.nextBackgroundLocked(now, interactive > 0); i >= 0 {
 				waiter = g.takeBackgroundEligibleLocked(i)
 			}
 		}
@@ -718,28 +715,37 @@ func (g *ViewBuildGate) firstEligibleLocked(queue []*viewBuildWaiter) int {
 	return 0
 }
 
-func (g *ViewBuildGate) backgroundStarvedLocked(w *viewBuildWaiter, now time.Time) bool {
-	return now.Sub(w.enqueuedAt)+w.backgroundAgeCredit >= g.backgroundStarvation
-}
-
-// nextBackgroundLocked alternates aged retirement and producers when both
-// are queued: at most one intervening background grant in either direction,
-// not a time bound on the current holder. Interactive grants do not reset
-// the alternation. Retirement is family-less, so it cannot bypass warmup.
-func (g *ViewBuildGate) nextBackgroundLocked(now time.Time) int {
+// nextBackgroundLocked selects a background turn, or -1 if an edit must
+// go first. Only the eligible FIFO head can use debt age against edits.
+// Alternate producers and aged retirement among those entitled to the turn.
+func (g *ViewBuildGate) nextBackgroundLocked(now time.Time, interactive bool) int {
+	head := g.firstEligibleLocked(g.background)
+	starved := func(i int) bool {
+		w := g.background[i]
+		wait := now.Sub(w.enqueuedAt)
+		if !interactive || i == head {
+			wait += w.backgroundAgeCredit
+		}
+		return wait >= g.backgroundStarvation
+	}
+	// Later waiters have no more actual wait than the head. If it cannot
+	// interrupt the interactive queue, none of them can.
+	if interactive && !starved(head) {
+		return -1
+	}
+	// Retirement is family-less and cannot run behind a closed latch.
 	if !g.open || g.retirementQueued == 0 || g.retirementQueued == len(g.background) {
-		return g.firstEligibleLocked(g.background)
+		return head
 	}
 	for i, w := range g.background {
-		if g.lastBackgroundRetirement {
-			if !w.retirement {
-				return i
-			}
-		} else if w.retirement && g.backgroundStarvedLocked(w, now) {
+		if w.retirement == g.lastBackgroundRetirement {
+			continue
+		}
+		if (!interactive && !w.retirement) || starved(i) {
 			return i
 		}
 	}
-	return 0
+	return head
 }
 
 // Preserve FIFO among the remaining waiters, including parked families.

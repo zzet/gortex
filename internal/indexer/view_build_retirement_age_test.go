@@ -92,6 +92,61 @@ func TestRetirementAdmissionCarriesAgeAcrossRepeatedTurns(t *testing.T) {
 	})
 }
 
+func TestRetirementAdmissionWithInteractiveBacklog(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		producerLead   time.Duration
+		waitTogether   time.Duration
+		retirementHead bool
+		want           string
+	}{
+		{name: "credit behind fresh producer cannot pass edit", want: "edit"},
+		{name: "credit cannot steal starved producer turn", producerLead: viewBuildBackgroundStarvation, want: "producer"},
+		{name: "own wait qualifies non-head retirement", waitTogether: viewBuildBackgroundStarvation, want: "retirement"},
+		{name: "fresh alternate cannot block credited head", retirementHead: true, want: "retirement"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := NewViewBuildGate()
+				g.Open()
+				queue := func(priority ViewBuildPriority, credit *time.Duration) *retirementAgeAcquisition {
+					a := startRetirementAgeAcquisition(t, g, priority, credit)
+					synctest.Wait()
+					return a
+				}
+				credit := viewBuildBackgroundStarvation
+				var holder, producer, retirement *retirementAgeAcquisition
+				if tc.retirementHead {
+					// Alternation prefers the producer, but it has not waited
+					// long enough to compete with interactive work.
+					holder = queue(ViewBuildBackground, &credit)
+					retirement = queue(ViewBuildBackground, &credit)
+					producer = queue(ViewBuildBackground, nil)
+				} else {
+					holder = queue(ViewBuildBackground, nil)
+					producer = queue(ViewBuildBackground, nil)
+					time.Sleep(tc.producerLead)
+					retirement = queue(ViewBuildBackground, &credit)
+				}
+				time.Sleep(tc.waitTogether)
+				var burst [maxInteractiveBuildBurst]*retirementAgeAcquisition
+				for i := range burst {
+					burst[i] = queue(ViewBuildInteractive, nil)
+				}
+				edit := queue(ViewBuildInteractive, nil)
+				holder.release(t)
+				for _, a := range burst {
+					synctest.Wait()
+					a.release(t)
+				}
+				synctest.Wait()
+				winner := map[string]*retirementAgeAcquisition{"edit": edit, "producer": producer, "retirement": retirement}
+				winner[tc.want].release(t)
+			})
+		})
+	}
+}
+
 func TestRetirementAdmissionAlternatesWithProducersAfterPromotion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := NewViewBuildGate()

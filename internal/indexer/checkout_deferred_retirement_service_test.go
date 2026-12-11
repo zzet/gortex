@@ -398,8 +398,15 @@ func TestAgedRetirementServesFailedLeavesBesideQueuedBuilds(t *testing.T) {
 	// The sweep has to commit before the producer can observe the handoff.
 	core, logs := observer.New(zap.InfoLevel)
 	l.logger = zap.New(core)
-	var rows, chunks int64
 	for turn := 0; turn < 2; turn++ {
+		// Observe the first real quantum, then leave fenced continuations to
+		// the normal runner. Adaptive row counts are not a width signal.
+		var requestedWide bool
+		l.retireQuantum = func(ctx context.Context, id int64, inUse func(int64) bool) (store_sqlite.PayloadRetirementProgress, error) {
+			l.retireQuantum = nil
+			requestedWide = store_sqlite.WideRetirementQuantumRequested(ctx)
+			return f.store.RetirePayloadGenerationQuantum(ctx, id, inUse)
+		}
 		producer := queuePromotionTestAcquisition(t, gate, ViewBuildBackground, nil)
 		waitPromotionTestQueued(t, gate, 1)
 		logs.TakeAll()
@@ -414,13 +421,11 @@ func TestAgedRetirementServesFailedLeavesBesideQueuedBuilds(t *testing.T) {
 		entries := logs.FilterMessage("indexer: deferred retirement committed a bounded burst").All()
 		require.Len(t, entries, 1, "queued producer passed aged eligible work")
 		fields := entries[0].ContextMap()
-		rows += fields["rows_deleted"].(int64)
-		chunks += fields["chunks_committed"].(int64)
 		require.Positive(t, fields["rows_deleted"].(int64)+fields["steps_advanced"].(int64)+fields["retired_generations"].(int64))
 		require.NoError(t, <-done)
+		require.True(t, requestedWide, "a background poll alone forced narrow quanta")
 		requireCatalogGenerationPresent(t, f.store, parent)
 	}
-	require.Greater(t, rows, 16*chunks, "a background poll alone forced narrow quanta")
 	release()
 	DeferredRetirementLoop{Sweep: l.SweepDeferredRetirements, Progress: DeferredRetirementProgress}.Run(ctx)
 	require.NoError(t, ctx.Err())
