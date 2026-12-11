@@ -126,6 +126,13 @@ type proxyDialResult struct {
 // proxyDialer owns dialing and protocol restore, off the relay goroutine. The
 // relay asks for a connection on want, nudges a waiting dialer on kick, and
 // receives restored clients and attempt errors on results.
+//
+// The handover of a restored client is synchronous: after sending one, the
+// dialer waits for the relay's verdict on verdicts before it reads want
+// again. The relay installs the client and tells the dialer to stop
+// (stopDialing), or closes it and tells it to dial again for the newest
+// snapshot (dialAgain). So the dialer never dials while a client is pending or
+// installed, and a snapshot queued twice for one state change costs one dial.
 type proxyDialer struct {
 	handshake daemon.Handshake
 	dial      func(daemon.Handshake) (*daemon.Client, error)
@@ -134,9 +141,10 @@ type proxyDialer struct {
 	// never collide with an id the host chose.
 	idSuffix string
 
-	want    chan proxyRestoreSnapshot
-	kick    chan struct{}
-	results chan proxyDialResult
+	want     chan proxyRestoreSnapshot
+	kick     chan struct{}
+	results  chan proxyDialResult
+	verdicts chan bool
 }
 
 func newProxyDialer(h daemon.Handshake, dial func(daemon.Handshake) (*daemon.Client, error), timings proxyTimings) *proxyDialer {
@@ -148,7 +156,31 @@ func newProxyDialer(h daemon.Handshake, dial func(daemon.Handshake) (*daemon.Cli
 		want:      make(chan proxyRestoreSnapshot, 1),
 		kick:      make(chan struct{}, 1),
 		results:   make(chan proxyDialResult, 1),
+		verdicts:  make(chan bool, 1),
 	}
+}
+
+// stopDialing is the relay's verdict for a restored client it installed, or
+// for one it closed because it is already connected. Snapshots and kicks
+// queued while the client was pending describe the disconnected state, so
+// they are dropped and the dialer goes idle until the relay asks again.
+func (d *proxyDialer) stopDialing() {
+	select {
+	case <-d.want:
+	default:
+	}
+	select {
+	case <-d.kick:
+	default:
+	}
+	d.verdicts <- true
+}
+
+// dialAgain is the relay's verdict for a restored client it closed because
+// the host's protocol state changed. The relay queues the newest snapshot
+// first; the dialer dials for it at once.
+func (d *proxyDialer) dialAgain() {
+	d.verdicts <- false
 }
 
 func (d *proxyDialer) run(ctx context.Context) {
@@ -163,9 +195,10 @@ func (d *proxyDialer) run(ctx context.Context) {
 	}
 }
 
-// connect dials until it hands the relay a restored client or ctx ends. The
+// connect dials until the relay installs a restored client or ctx ends. The
 // first attempt is immediate; failures back off, and a kick or a newer
-// snapshot cuts the wait short.
+// snapshot cuts the wait short. After handing over a client it waits for the
+// relay's verdict before it dials again.
 func (d *proxyDialer) connect(ctx context.Context, snapshot proxyRestoreSnapshot) {
 	var delay time.Duration
 	for {
@@ -193,8 +226,27 @@ func (d *proxyDialer) connect(ctx context.Context, snapshot proxyRestoreSnapshot
 			case d.results <- result:
 			case <-ctx.Done():
 				_ = result.client.Close()
+				return
 			}
-			return
+			// Until the relay decides, a state change only queues a
+			// snapshot; nothing is dialed.
+			select {
+			case installed := <-d.verdicts:
+				if installed {
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+			// The relay closed the client as stale and queued the newest
+			// snapshot when it still wants a connection.
+			select {
+			case snapshot = <-d.want:
+				delay = 0
+				continue
+			default:
+				return
+			}
 		}
 		var wait time.Duration
 		if errors.Is(result.err, daemon.ErrProtocolVersionMismatch) {

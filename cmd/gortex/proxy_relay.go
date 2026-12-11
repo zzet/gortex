@@ -565,16 +565,23 @@ func (s *proxyRelayState) handleDialResult(result proxyDialResult) error {
 		s.mismatch = nil
 		return nil
 	}
+	// Every restored client gets exactly one verdict; the dialer waits for
+	// it before it dials again.
 	if s.client != nil {
 		_ = result.client.Close()
+		s.dialer.stopDialing()
 		return nil
 	}
 	if result.stateGen != s.stateGen {
 		// Restored from protocol state the host has since changed.
 		_ = result.client.Close()
 		s.requestConnect()
+		s.dialer.dialAgain()
 		return nil
 	}
+	// The verdict goes before the handoff: a loss during the handoff asks
+	// for a new connection, and that request must not be dropped as stale.
+	s.dialer.stopDialing()
 	return s.handoff(result)
 }
 
