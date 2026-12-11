@@ -48,8 +48,8 @@ var withdrawnRouteViewSelected func(ctx context.Context, checkoutID string)
 // withLinkedPendingRead marks a tools/call for view selection when it may be
 // served from a withdrawn working tree: an allowlisted read that asks for
 // nothing only a published route can certify. A required exact or fresh
-// view, a wait deadline, a freshness scope, a capability contract or a
-// contract consumer all keep today's selection.
+// view, a wait deadline, a freshness scope, a capability contract or an
+// explicit contract consumer all keep today's selection.
 func (s *Server) withLinkedPendingRead(ctx context.Context, req *mcp.CallToolRequest, tool string, freshness requestFreshness, capabilities capabilityRequest) context.Context {
 	if !linkedPendingReadTools[tool] || req == nil {
 		return ctx
@@ -58,7 +58,10 @@ func (s *Server) withLinkedPendingRead(ctx context.Context, req *mcp.CallToolReq
 		capabilities.requireComplete || len(capabilities.required) > 0 {
 		return ctx
 	}
-	if contractConsumerForRequest(s.contractConsumerRequest(*req), capabilities) != contractConsumerNone {
+	// An optional contract consumer (every search_symbols call) binds its
+	// contract section lazily and labels it itself; only an explicit one
+	// needs the selected graph ancestry, as in resolveSourceRequestView.
+	if contractConsumerForRequest(s.contractConsumerRequest(*req), capabilities) == contractConsumerRequired {
 		return ctx
 	}
 	return context.WithValue(ctx, linkedPendingReadKey{}, tool)
