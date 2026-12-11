@@ -1439,6 +1439,12 @@ type TrackedRepoStatus struct {
 	FailedFiles      int    `json:"failed_files,omitempty"`
 	UnreadableFiles  int    `json:"unreadable_files,omitempty"`
 	IndexDegraded    bool   `json:"index_degraded,omitempty"`
+	// RestampState reports an outstanding workspace/project re-stamp for this
+	// repository: "restamping" while a background re-stamp/re-index is running
+	// or queued for retry, "failed" when re-stamping failed without recovery,
+	// or empty when the repository's workspace/project stamps are current.
+	// Read by `gortex repos` to annotate the FRESHNESS column.
+	RestampState string `json:"restamp_state,omitempty"`
 }
 
 // WorkspaceSummary aggregates per-workspace stats so `gortex daemon

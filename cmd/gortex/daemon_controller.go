@@ -1241,6 +1241,9 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 		resp.RepositoryLanes = c.multiIndexer.RepositoryLanes()
 		topology := c.multiIndexer.ReachTopology()
 		resp.ReachTopology = &topology
+		for i := range resp.TrackedRepos {
+			resp.TrackedRepos[i].RestampState = c.multiIndexer.SlugRestampState(resp.TrackedRepos[i].Prefix)
+		}
 	}
 	if g != nil {
 		applyIndexFailureStatus(&resp, func(prefix string) (int, int, error) {
