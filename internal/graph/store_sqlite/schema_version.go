@@ -35,7 +35,7 @@ import (
 // index changes in a way an old on-disk DB would not already have, and append a
 // matching schemaMigrations entry describing how to bring an older store
 // forward (in place, or by rebuild).
-const currentSchemaVersion = 45
+const currentSchemaVersion = 46
 
 // schemaMigration is one forward step. Exactly one strategy applies:
 //   - rebuild=true: the change introduces structure/data that can only come
@@ -155,6 +155,7 @@ var schemaMigrations = []schemaMigration{
 	{version: 43, name: "cover workspace dead-code candidate seeks", inPlace: coverDeadCodeEligibleWorkspaceIndex, preserveAnalysis: true},
 	{version: 44, name: "seek registered checkout roots", inPlace: createCheckoutRootIndexes, preserveAnalysis: true},
 	{version: 45, name: "fence published bare owner transfers", inPlace: createBareOwnerTransitions, preserveAnalysis: true},
+	{version: 46, name: "persist checkout last use", inPlace: createCheckoutUse, preserveAnalysis: true},
 }
 
 // An existing v42 key must be replaced: IF NOT EXISTS cannot upgrade its shape.
