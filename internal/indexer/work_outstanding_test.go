@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/progress"
+	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/search"
 	"github.com/zzet/gortex/internal/semantic"
 )
@@ -765,4 +767,30 @@ func TestShadowStopBeforeEvictionWithdrawsItsRecord(t *testing.T) {
 		require.True(t, ok, "a record an earlier eviction needs was withdrawn")
 		assert.Equal(t, graph.RetrackPhaseReplace, row.Phase)
 	})
+}
+
+// A transient write refusal is retried by the warmup in the same start; the
+// refused attempt must not use up the bound, or one start under WAL pressure
+// could burn two of the three attempts without any kill.
+func TestTransientRefusalIsNotARecoveryAttempt(t *testing.T) {
+	for name, refusal := range map[string]error{
+		"wal_pressure":    fmt.Errorf("index: %w", store_sqlite.ErrWarmupWALPressure),
+		"reindex_refused": fmt.Errorf("resolve: %w", resolver.ErrReindexWriteRefused),
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := openTestSqlite(t)
+			require.NoError(t, store.BeginRepoWork(graph.RepoWork{RepoPrefix: "repo", Kind: graph.RepoWorkRetrack,
+				Phase: graph.RetrackPhaseReplace}))
+			row, _ := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkRetrack)
+			finish := beginMarkerRecovery(store, row, zap.NewNop())
+			finish(context.Background(), refusal)
+			after, _ := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkRetrack)
+			assert.Zero(t, after.Attempts, "a transient refusal counted as an interrupted recovery")
+
+			finish = beginMarkerRecovery(store, after, zap.NewNop())
+			finish(context.Background(), nil)
+			retried, _ := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkRetrack)
+			assert.Equal(t, 1, retried.Attempts, "the retry in the same start is the one attempt that counts")
+		})
+	}
 }

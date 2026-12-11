@@ -9,6 +9,8 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // Durable work-outstanding records (graph.RepoWorkStore) are what lets a
@@ -330,7 +332,9 @@ func (idx *Indexer) outstandingDeferredPasses() (graph.RepoWork, bool) {
 // returns the function that settles it. Only a kill or a failure leaves the
 // count raised: an attempt that stopped because its context was cancelled (a
 // graceful shutdown) is put back, so ordinary restarts during a long
-// recovery do not use up the bound. A recovery's publish carries the count
+// recovery do not use up the bound. So is one refused by a transient write
+// refusal (recoveryErrRetryable): the warmup retries those in the same start,
+// and that retry is the attempt that counts. A recovery's publish carries the count
 // into the deferred-passes record it writes, so a repository that dies in its
 // deferred passes after every recovery still reaches the bound; the record,
 // and its count, go only when the last deferred pass completes or an explicit
@@ -348,7 +352,11 @@ func beginMarkerRecovery(ws graph.RepoWorkStore, row graph.RepoWork, logger *zap
 			zap.String("repo", row.RepoPrefix), zap.String("kind", string(row.Kind)), zap.Error(err))
 	}
 	return func(ctx context.Context, err error) {
-		if err == nil || ctx == nil || ctx.Err() == nil {
+		if err == nil {
+			return
+		}
+		cancelled := ctx != nil && ctx.Err() != nil
+		if !cancelled && !recoveryErrRetryable(err) {
 			return
 		}
 		if restoreErr := ws.SetRepoWorkAttempts(row.RepoPrefix, row.Kind, prev); restoreErr != nil {
@@ -356,6 +364,14 @@ func beginMarkerRecovery(ws graph.RepoWorkStore, row graph.RepoWork, logger *zap
 				zap.String("repo", row.RepoPrefix), zap.String("kind", string(row.Kind)), zap.Error(restoreErr))
 		}
 	}
+}
+
+// recoveryErrRetryable reports a transient write refusal that says nothing
+// about whether the repository's index can finish: the warmup WAL-pressure
+// refusal, which the warmup retries serially in the same start, and the
+// resolver's refused reindex batch.
+func recoveryErrRetryable(err error) bool {
+	return errors.Is(err, store_sqlite.ErrWarmupWALPressure) || errors.Is(err, resolver.ErrReindexWriteRefused)
 }
 
 // Recovery reasons, as ReconcileRepoCtx logs them beside route=full_retrack.
