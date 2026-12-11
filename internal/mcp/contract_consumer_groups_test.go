@@ -12,10 +12,12 @@ import (
 	"testing"
 	"time"
 
+	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -296,4 +298,113 @@ func TestContractWorkspaceGroupsWaitAsOneRequest(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, result.IsError)
 	require.Equal(t, map[string][]string{"repo": {"repo"}}, targeted.actors())
+}
+
+// Mixed install: two unconfigured repos share one default actor while an
+// explicitly configured workspace (even when its slug equals its repo prefix)
+// runs as its own isolated actor.
+func TestContractMixedUnconfiguredAndConfiguredReposShareDefaultActor(t *testing.T) {
+	f := newContractConsumerFixture(t)
+	isolatedRoot := filepath.Join(f.root, "isolated")
+	require.NoError(t, os.MkdirAll(isolatedRoot, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(isolatedRoot, "handler.go"), []byte("package isolated\nfunc Handle() {}\n"), 0o644))
+	f.store.AddBatch([]*graph.Node{
+		{ID: "isolated/handler.go", Name: "handler.go", Kind: graph.KindFile, FilePath: "isolated/handler.go", RepoPrefix: "isolated"},
+		{ID: "isolated/handler.go::Handle", Name: "Handle", Kind: graph.KindFunction, FilePath: "isolated/handler.go", RepoPrefix: "isolated", WorkspaceID: "isolated", ProjectID: "isolated", StartLine: 2, EndLine: 2},
+	}, nil)
+	isolatedState := graph.ContractInputState{RepoPrefix: "isolated", InputVersion: "boundary-v1", InputFingerprint: "isolated-new", Accepted: true}
+	require.NoError(t, f.store.BeginContractInputMutationContext(t.Context(), nil, isolatedState, nil))
+	require.NoError(t, f.store.AcceptContractInputMutationContext(t.Context(), isolatedState))
+	f.states["isolated"] = isolatedState
+
+	entries := []config.RepoEntry{
+		{Path: filepath.Join(f.root, "repo"), Name: "repo"},
+		{Path: filepath.Join(f.root, "b"), Name: "b"},
+		{Path: isolatedRoot, Name: "isolated", Workspace: "isolated"},
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	global := &config.GlobalConfig{Repos: entries}
+	global.SetConfigPath(cfgPath)
+	require.NoError(t, global.Save())
+	manager, err := config.NewConfigManager(cfgPath)
+	require.NoError(t, err)
+	multi := indexer.NewMultiIndexer(graph.New(), testRegistry(), search.NewNull(), manager, zap.NewNop())
+	registerMCPFixtureRepos(t, multi, manager)
+	f.srv.multiIndexer = multi
+
+	var schedules groupSchedules
+	schedules.install(t, f, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result, err := f.request(ctx, "contracts", map[string]any{"action": "list", "format": "json"}, f.srv.handleContracts)
+	require.NoError(t, err)
+	require.True(t, result.IsError, "nothing was published")
+	require.Equal(t, map[string][]string{
+		"b,repo":   {"b", "repo"},
+		"isolated": {"isolated"},
+	}, schedules.actors())
+	wantSiblings := []indexer.ContractActor{
+		indexer.NewContractActor("", []string{"b", "repo"}),
+		indexer.NewContractActor("", []string{"isolated"}),
+	}
+	for _, req := range schedules.requests {
+		require.ElementsMatch(t, wantSiblings, req.Siblings)
+	}
+}
+
+// A split request preserves a sticky checked read error from a served
+// predecessor across mergeContractGroupBindings and adoptRegistry for both
+// required and optional consumers.
+func TestContractSplitPredecessorPreservesStickyReadError(t *testing.T) {
+	f := newWorkspaceGroupFixture(t, "wa", "wb")
+	publishWorkspaceGroups(t, f, [][]string{{"b"}, {"repo"}}, "-v1", "")
+	moveCompanionInput(t, f, "b-moved")
+
+	injected := graph.ErrContractProjectionUnsupported
+	failOnce := true
+	f.srv.contractRegistries.load = func(ctx context.Context, r graph.Reader, opts contracts.RegistryLoadOptions) (*contracts.Registry, error) {
+		if opts.RepoPrefix == "b" && failOnce {
+			failOnce = false
+			return nil, injected
+		}
+		return contracts.LoadRegistryFromGraphChecked(ctx, r, opts)
+	}
+
+	var schedules groupSchedules
+	schedules.install(t, f, emptyCoordinatorAcquire(t, f))
+
+	// Required split consumer: even when the handler itself does not reload the
+	// registry, wrapToolHandler's binding.validate(ctx) must see the sticky error.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	res, err := f.request(ctx, "contracts", map[string]any{"action": "list", "format": "json"},
+		func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+			binding := contractAnalysisFromContext(ctx)
+			require.NotNil(t, binding)
+			require.ErrorIs(t, binding.readError(), injected)
+			_, loadErr := binding.loadRegistry(ctx)
+			require.ErrorIs(t, loadErr, injected)
+			return mcplib.NewToolResultText(`{"ok":true}`), nil
+		})
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.True(t, res.IsError, "sticky predecessor read error must refuse split required request")
+	require.Contains(t, viewResultText(t, res), injected.Error())
+
+	// Optional split consumer: adoptRegistry must preserve the merged sticky error
+	// on the deferred placeholder even when one group was not preloaded.
+	failOnce = true
+	optRes, err := f.request(t.Context(), "pr_review_context", map[string]any{"ids": "repo/caller.go::InvokeCaller", "sections": "diff_context", "format": "json"},
+		func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+			binding := contractAnalysisFromContext(ctx)
+			require.NotNil(t, binding)
+			require.NoError(t, binding.ensure(ctx))
+			require.ErrorIs(t, binding.readError(), injected)
+			require.ErrorIs(t, binding.validate(ctx), injected)
+			return mcplib.NewToolResultText(`{"ok":true}`), nil
+		})
+	require.NoError(t, err)
+	require.NotNil(t, optRes)
+	require.True(t, optRes.IsError, "sticky predecessor read error must refuse split optional request")
+	require.Contains(t, viewResultText(t, optRes), injected.Error())
 }

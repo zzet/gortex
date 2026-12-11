@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 )
@@ -126,13 +127,21 @@ func (s *Server) awaitContractGroups(ctx, waitCtx context.Context, status *contr
 
 // mergeContractGroupBindings moves each group's views and leases into one
 // binding that remembers each view's group: input agreement holds within a
-// group, never across groups.
+// group, never across groups. Sticky read errors and preloaded registries from
+// served predecessors travel with the merged binding.
 func mergeContractGroupBindings(parts []*contractAnalysisContext, registries *contractRegistryCache) *contractAnalysisContext {
 	merged := &contractAnalysisContext{views: make(map[string]*graphview.ContractAnalysisView), cohortOf: make(map[string]int), registries: registries}
 	var releases []func()
+	var registryErr error
+	allRegistriesDone := false
+	hasParts := false
 	for group, part := range parts {
 		if part == nil {
 			continue
+		}
+		if !hasParts {
+			hasParts = true
+			allRegistriesDone = true
 		}
 		for repo, view := range part.views {
 			merged.views[repo] = view
@@ -142,7 +151,34 @@ func mergeContractGroupBindings(parts []*contractAnalysisContext, registries *co
 			releases = append(releases, part.releaseCohort)
 		}
 		merged.recovered = merged.recovered || part.recovered
+		merged.recordReadError(part.readError())
+		if part.registryErr != nil && registryErr == nil {
+			registryErr = part.registryErr
+		}
+		allRegistriesDone = allRegistriesDone && part.registryDone
 		part.views, part.releaseCohort = nil, nil
+	}
+	if registryErr != nil {
+		merged.once.Do(func() {
+			merged.registryDone = true
+			merged.registryErr = registryErr
+		})
+		merged.recordReadError(registryErr)
+	} else if hasParts && allRegistriesDone {
+		merged.once.Do(func() {
+			merged.registryDone = true
+			merged.registry = contracts.NewRegistry()
+			for _, part := range parts {
+				if part == nil || part.registry == nil {
+					continue
+				}
+				for _, id := range part.registry.AllIDs() {
+					for _, record := range part.registry.ByID(id) {
+						merged.registry.Add(record)
+					}
+				}
+			}
+		})
 	}
 	if len(releases) > 0 {
 		merged.releaseCohort = func() {

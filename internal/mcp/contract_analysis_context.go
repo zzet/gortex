@@ -225,13 +225,13 @@ func (binding *contractAnalysisContext) loadRegistry(ctx context.Context) (*cont
 // been read, the registry load from already ran, with its sticky read error,
 // so the request does not load the registry twice.
 func (binding *contractAnalysisContext) adoptRegistry(from *contractAnalysisContext) {
+	binding.recordReadError(from.readError())
 	if !from.registryDone {
 		return
 	}
 	binding.once.Do(func() {
 		binding.registry, binding.registryErr, binding.registryDone = from.registry, from.registryErr, true
 	})
-	binding.recordReadError(from.readError())
 }
 
 // contractRegistryForContext is the common consumer seam. A routed checkout
