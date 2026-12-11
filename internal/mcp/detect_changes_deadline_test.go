@@ -1,0 +1,118 @@
+package mcp
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+)
+
+// With answer_deadline, detect_changes answers by that time with the tree it
+// diffs even while git is still running, and an answer ready before it is
+// returned whole (#1655).
+func TestDetectChangesAnswersByDeadline(t *testing.T) {
+	stack := newViewStack(t)
+	root := stack.worktreeRoot
+	require.NoError(t, os.MkdirAll(root, 0o755))
+	checkoutMutationGit(t, root, "init")
+	path := filepath.Join(root, "edit.go")
+	require.NoError(t, os.WriteFile(path, []byte("package sample\n\nfunc Before() {}\n"), 0o644))
+	checkoutMutationGit(t, root, "add", ".")
+	checkoutMutationGit(t, root, "commit", "-m", "baseline")
+	require.NoError(t, os.WriteFile(path, []byte("package sample\n\nfunc After() {}\n"), 0o644))
+
+	ctx := WithSessionCWD(WithSessionID(context.Background(), "detect-answer-by"), stack.repoRoot)
+	ctx = withCheckoutControl(ctx, &checkoutControlScope{
+		Checkout:       store_sqlite.Checkout{CheckoutID: viewTestWorktree, RootPath: root},
+		RepoPrefix:     "repo",
+		CheckoutScoped: true,
+	})
+	detect := func(answerBy time.Duration) (map[string]any, time.Duration) {
+		var req mcp.CallToolRequest
+		req.Params.Name = "detect_changes"
+		req.Params.Arguments = map[string]any{
+			"scope": "all", "format": "json",
+			"answer_deadline": time.Now().Add(answerBy).UTC().Format(time.RFC3339Nano),
+		}
+		started := time.Now()
+		result, err := stack.srv.handleDetectChanges(ctx, req)
+		require.NoError(t, err)
+		require.False(t, result.IsError)
+		return lifecycleResultPayload(t, result), time.Since(started)
+	}
+
+	full, _ := detect(10 * time.Second)
+	require.Nil(t, full["files_pending"], "an answer ready before the deadline is returned whole")
+	require.Equal(t, []any{"edit.go"}, full["changed_files"])
+	require.Equal(t, root, full["repo_root"])
+
+	slowGit(t)
+	payload, took := detect(200 * time.Millisecond)
+	require.Less(t, took, 2*time.Second, "the answer waited for git")
+	require.Equal(t, true, payload["files_pending"])
+	require.Equal(t, "pending", payload["graph_status"])
+	require.Equal(t, false, payload["complete"])
+	require.Empty(t, payload["changed_files"])
+	require.Equal(t, full["repo_root"], payload["repo_root"], "the early answer names a different tree than the full one")
+	require.Equal(t, full["repo"], payload["repo"])
+}
+
+// slowGit puts a git that sleeps 3 s ahead of the real one on PATH.
+func slowGit(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the slow git stand-in is a shell script")
+	}
+	realGit, err := exec.LookPath("git")
+	require.NoError(t, err)
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "git"),
+		[]byte("#!/bin/sh\nsleep 3\nexec "+realGit+" \"$@\"\n"), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// The Stop hook's answer_deadline falls after its wait_deadline, so an answer
+// whose relations lag still arrives as the labelled partial, file list
+// included, rather than as files_pending. A real stall on the same primary
+// checkout names the same tree.
+func TestDetectChangesLabelledPartialBeatsAnswerDeadline(t *testing.T) {
+	s, root := newRelationFixture(t)
+	pendingFreshnessReceipt(s, "receipt-answer-by", "",
+		writeUnindexed(t, root, "caller.go", "package p\n\nfunc Caller() {\n\tTarget()\n\tTarget()\n}\n"), 12)
+	started := time.Now()
+	var req mcp.CallToolRequest
+	req.Params.Name = "detect_changes"
+	req.Params.Arguments = map[string]any{
+		"format":          "json",
+		"wait_deadline":   started.Add(150 * time.Millisecond).UTC().Format(time.RFC3339Nano),
+		"answer_deadline": started.Add(250 * time.Millisecond).UTC().Format(time.RFC3339Nano),
+	}
+	result, err := s.handleDetectChanges(context.Background(), req)
+	require.NoError(t, err)
+	payload := lifecycleResultPayload(t, result)
+	require.Nil(t, payload["files_pending"], "the labelled partial lost to answer_deadline: %v", payload)
+	require.Equal(t, "pending", payload["graph_freshness"])
+	require.Equal(t, []any{"caller.go"}, payload["changed_files"], "%v", payload)
+
+	// On a primary checkout too, a stalled call names the tree the full
+	// answer diffed.
+	slowGit(t)
+	req.Params.Arguments = map[string]any{
+		"format":          "json",
+		"answer_deadline": time.Now().Add(200 * time.Millisecond).UTC().Format(time.RFC3339Nano),
+	}
+	result, err = s.handleDetectChanges(context.Background(), req)
+	require.NoError(t, err)
+	stalled := lifecycleResultPayload(t, result)
+	require.Equal(t, true, stalled["files_pending"], "%v", stalled)
+	require.Equal(t, payload["repo_root"], stalled["repo_root"])
+	require.Equal(t, payload["repo"], stalled["repo"])
+}

@@ -333,6 +333,41 @@ func TestPostTaskBriefingBoundedWhenDetectStalls(t *testing.T) {
 	}
 }
 
+// A detect_changes that answers at its deadline before git listed the files
+// (files_pending) names the tree it diffs. Only a session with a write inside
+// that tree is told; one whose writes all lie outside it is not (#1655).
+func TestPostTaskBriefingAttributesFilesPendingAnswer(t *testing.T) {
+	t.Setenv(hookSessionDirEnvVar, t.TempDir())
+	root := t.TempDir()
+	saveSessionState("outside", sessionState{WrittenPaths: []string{filepath.Join(t.TempDir(), "notes.md")}})
+	saveSessionState("inside", sessionState{WrittenPaths: []string{filepath.Join(root, "a.go")}})
+	detect, err := json.Marshal(map[string]any{
+		"changed_files": []string{}, "changed_symbols": []any{}, "risk": "UNKNOWN", "complete": false,
+		"graph_status": "pending", "files_pending": true, "repo_root": root,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []string{"Stop", "PostToolUse"} {
+		for session, report := range map[string]bool{"outside": false, "inside": true} {
+			t.Run(event+"/"+session, func(t *testing.T) {
+				srv := newRecordingFakeServer(map[string]string{"detect_changes": string(detect)})
+				defer srv.Close()
+				briefing := captureBriefingHook(t, event, portFromURL(t, srv.URL), session)
+				if calls := srv.argsFor("detect_changes"); len(calls) != 1 || calls[0]["answer_deadline"] == nil {
+					t.Fatalf("detect_changes not asked to answer by a deadline: %v", calls)
+				}
+				switch {
+				case !report && briefing != "":
+					t.Errorf("briefing warned a session whose writes lie outside the diffed tree:\n%q", briefing)
+				case report && (!strings.Contains(briefing, "before listing the changed files") || !strings.Contains(briefing, "`a.go`")):
+					t.Errorf("briefing did not report the write inside the diffed tree:\n%q", briefing)
+				}
+			})
+		}
+	}
+}
+
 // contractsCompact builds a realistic `contracts check --compact` payload:
 // matched pairs first, orphan counts and rows last.
 func contractsCompact(matchedPairs, orphanProviders int) string {

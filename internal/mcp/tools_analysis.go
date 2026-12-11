@@ -66,6 +66,7 @@ func (s *Server) registerAnalysisTools() {
 			mcp.WithBoolean("summary_only", mcp.Description("Return only by_depth_counts and drop the per-depth row lists — the cheapest blast-radius shape.")),
 			mcp.WithNumber("offset", mcp.Description("Skip this many affected rows (depth order) before returning by_depth — pairs with limit to page a large blast radius.")),
 			mcp.WithNumber("limit", mcp.Description("Max affected rows to return in by_depth (default 100). by_depth_counts always reports the full per-depth totals.")),
+			mcp.WithString("answer_deadline", mcp.Description("Absolute RFC3339 time to answer by. If the full answer is not ready then, detect_changes answers with the repo_root being diffed, graph_status:pending, complete:false and files_pending:true. Set it later than wait_deadline so a labelled partial can still arrive first.")),
 		),
 		s.handleDetectChanges,
 	)
@@ -347,6 +348,9 @@ func detectEmptySymbolSummary(changedFiles int) string {
 }
 
 func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if result, answered := s.detectChangesByDeadline(ctx, req); answered {
+		return result, nil
+	}
 	scope := req.GetString("scope", "unstaged")
 	baseRef := req.GetString("base_ref", "main")
 
