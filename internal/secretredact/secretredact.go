@@ -448,16 +448,41 @@ func redactAssignments(body string, code, env bool, depth int, under bool) (stri
 		}
 		if !quoted {
 			end = start + len(strings.TrimRight(m[start:end], " \t\r"))
-			// A command-line flag (`--token=…`) ends at whitespace.
+			// A command-line flag (`--token=…`) ends at whitespace; the rest
+			// of the line can hold further flags, so it is scanned too.
 			if strings.HasPrefix(key, "-") {
 				if j := strings.IndexAny(m[start:end], " \t"); j >= 0 {
 					end = start + j
+					if depth < maxStructureDepth {
+						rest, n := redactAssignments(m[end:], code, env, depth+1, under)
+						hits += n
+						m = m[:end] + rest
+					} else {
+						hits++
+						m = m[:end+1] + Placeholder
+					}
 				}
 			}
 		}
 		value := m[start:end]
 		if value == "" {
 			return m
+		}
+		// keepRest keeps an unquoted value that is not withheld, but scans it
+		// again: it runs to the end of the line, so it can carry further
+		// pairs (`"auth": true , "password": "…"`). Past the depth bound it
+		// is withheld instead.
+		keepRest := func(under bool) string {
+			if quoted {
+				return m
+			}
+			if depth >= maxStructureDepth {
+				hits++
+				return m[:start] + Placeholder + m[end:]
+			}
+			inner, n := redactAssignments(value, code, env, depth+1, under)
+			hits += n
+			return m[:start] + inner + m[end:]
 		}
 		// An object, or a list of objects, under a credential key may be
 		// structure — a JSON Schema / OpenAPI property definition such as
@@ -491,18 +516,13 @@ func redactAssignments(body string, code, env bool, depth int, under bool) (stri
 			// `key: password` naming a Secret's key) is left as everywhere
 			// else in the redactor.
 			if value == Placeholder || IsNonSecretValue(strings.TrimSpace(value)) {
-				return m
+				return keepRest(true)
 			}
 			hits++
 			return m[:start] + Placeholder + m[end:]
 		}
 		if !KeyIsCredential(key) {
-			if depth < 3 && !quoted {
-				inner, n := redactAssignments(value, code, env, depth+1, false)
-				hits += n
-				return m[:start] + inner + m[end:]
-			}
-			return m
+			return keepRest(false)
 		}
 		// The non-secret check looks at the whole value and, for an
 		// unquoted config value, at its first word (`your-token-here in the
@@ -517,13 +537,13 @@ func redactAssignments(body string, code, env bool, depth int, under bool) (stri
 			keep = sentencePattern.MatchString(strings.TrimSpace(value))
 		}
 		if len([]rune(strings.TrimSpace(value))) < 6 || keep || value == Placeholder {
-			return m
+			return keepRest(false)
 		}
 		// `:=` is a Go / Makefile assignment, so even config text treats a
 		// code-shaped value after it as code; `=` and `:` do so only in code.
 		codeSep := strings.HasSuffix(strings.TrimRight(m[:start], " \t"), ":=")
 		if !quoted && (code || codeSep) && codeValuePattern.MatchString(value) {
-			return m
+			return keepRest(false)
 		}
 		hits++
 		return m[:start] + Placeholder + m[end:]

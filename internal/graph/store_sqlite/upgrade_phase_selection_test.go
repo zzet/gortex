@@ -14,10 +14,10 @@ func TestUpgradePhaseSelectionUsesActualPendingSteps(t *testing.T) {
 		stored int
 		steps  []int
 	}{
-		{"five_pending", 40, []int{41, 43, 45}},
-		{"three_pending", 42, []int{43, 44, 45}},
-		{"two_pending", 43, []int{44, 45}},
-		{"one_pending", 44, []int{45}},
+		{"five_pending", 41, []int{42, 44, 46}},
+		{"three_pending", 43, []int{44, 45, 46}},
+		{"two_pending", 44, []int{45, 46}},
+		{"one_pending", 45, []int{46}},
 		{"current", currentSchemaVersion, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

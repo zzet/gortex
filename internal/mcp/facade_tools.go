@@ -1930,14 +1930,14 @@ func missingFacadeEditField(operation string, args map[string]any, required []st
 			}
 		}
 	case "batch":
-		id, _ := args["transaction_id"].(string)
-		if strings.TrimSpace(id) == "" {
-			if statusOnly, _ := args["status_only"].(bool); statusOnly {
-				return "options.transaction_id"
-			}
-			if args["edits"] == nil {
-				return "changes"
-			}
+		if batchRequestID(args) != "" {
+			break
+		}
+		if status, _ := args["status_only"].(bool); status {
+			return "options.transaction_id"
+		}
+		if args["edits"] == nil {
+			return "changes"
 		}
 	}
 	return ""
