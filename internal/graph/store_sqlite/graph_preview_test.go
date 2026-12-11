@@ -752,3 +752,280 @@ func TestReadGraphPreviewTopKindOnlyScopeAndDeterministicTies(t *testing.T) {
 		t.Fatalf("kind-only preview_visible insert did not use nodes_by_kind:\n%s", plan)
 	}
 }
+
+// A WAL reclaim asking older readers to leave (readGate.advance) must cancel a
+// running preview build parked in its node callback and release the WAL read
+// mark so a TRUNCATE checkpoint can reset the log.
+func TestReadGraphPreviewTopYieldsToWALReclaim(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "0")
+	for _, tc := range []struct {
+		name    string
+		perRepo int
+	}{
+		{name: "constellation", perRepo: 0},
+		{name: "3d", perRepo: 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := Open(filepath.Join(t.TempDir(), "reclaim.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			s.AddBatch([]*graph.Node{
+				{ID: "a::A", Name: "A", Kind: graph.KindFunction, RepoPrefix: "a"},
+				{ID: "b::B", Name: "B", Kind: graph.KindFunction, RepoPrefix: "b"},
+			}, []*graph.Edge{{From: "a::A", To: "b::B", Kind: graph.EdgeCalls}})
+
+			entered, release := make(chan struct{}), make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				signaled := false
+				done <- s.ReadGraphPreviewTop(t.Context(), graph.PreviewScope{}, true, 10, tc.perRepo,
+					func(int, int) {},
+					func(graph.Node, int) {
+						if !signaled {
+							signaled = true
+							close(entered)
+							<-release
+						}
+					},
+					func(string, string, int) {})
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				close(release)
+				t.Fatal("preview build did not enter node callback")
+			}
+			if s.readGate.activeCount() == 0 {
+				close(release)
+				t.Fatal("preview build was not tracked by readGate")
+			}
+			// Simulate WAL reclaim asking older readers to leave.
+			s.readGate.advance()
+			close(release)
+
+			select {
+			case err := <-done:
+				if !errors.Is(err, graph.ErrPreviewPreempted) || !errors.Is(err, context.Canceled) {
+					t.Fatalf("reclaim-canceled build: err=%v, want wrapped graph.ErrPreviewPreempted and context.Canceled", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("preview build did not abort after readGate.advance")
+			}
+			if active := s.readGate.activeCount(); active != 0 {
+				t.Fatalf("readGate activeCount=%d after yield, want 0", active)
+			}
+			if open := s.previewRank.db.Stats().OpenConnections; open != 0 {
+				t.Fatalf("previewRank OpenConnections=%d after yield, want 0", open)
+			}
+			var busy, logFrames, checkpointed int
+			if err := s.writerDB.QueryRowContext(t.Context(), `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+				t.Fatal(err)
+			}
+			if busy != 0 {
+				t.Fatalf("TRUNCATE checkpoint busy=%d after preview yielded, want 0", busy)
+			}
+		})
+	}
+}
+
+// VACUUM acquires vacuumTempDirectoryGate before writeMu, so waiting for a
+// running disk-backed preview build never blocks foreground writers.
+func TestVacuumWaitsForPreviewWithoutBlockingWriters(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "0")
+	s, err := Open(filepath.Join(t.TempDir(), "vac-order.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	s.AddBatch([]*graph.Node{
+		{ID: "a::A", Name: "A", Kind: graph.KindFunction, RepoPrefix: "a"},
+		{ID: "b::B", Name: "B", Kind: graph.KindFunction, RepoPrefix: "b"},
+	}, []*graph.Edge{{From: "a::A", To: "b::B", Kind: graph.EdgeCalls}})
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	previewDone := make(chan error, 1)
+	go func() {
+		signaled := false
+		previewDone <- s.ReadGraphPreviewTop(t.Context(), graph.PreviewScope{}, false, 10, 0,
+			func(int, int) {},
+			func(graph.Node, int) {
+				if !signaled {
+					signaled = true
+					close(entered)
+					<-release
+				}
+			},
+			func(string, string, int) {})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("preview build did not enter node callback")
+	}
+
+	// Start VACUUM while preview holds vacuumTempDirectoryGate shared.
+	vacDone := make(chan error, 1)
+	go func() { vacDone <- s.vacuum(t.Context()) }()
+	deadline := time.After(5 * time.Second)
+	for vacuumTempDirectoryGate.waiting() == 0 {
+		select {
+		case <-deadline:
+			close(release)
+			t.Fatal("vacuum did not queue on vacuumTempDirectoryGate")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	// Foreground write must succeed immediately while VACUUM waits for preview.
+	writeDone := make(chan struct{})
+	go func() {
+		s.AddNode(&graph.Node{ID: "c::C", Name: "C", Kind: graph.KindFunction, RepoPrefix: "c"})
+		close(writeDone)
+	}()
+	select {
+	case <-writeDone:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("foreground writer blocked while VACUUM waited for preview")
+	}
+
+	// A canceled VACUUM waiting on the temp-directory gate returns ErrMaintenanceBusy.
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancelDone := make(chan error, 1)
+	go func() { cancelDone <- s.vacuum(cancelCtx) }()
+	deadline = time.After(5 * time.Second)
+	for vacuumTempDirectoryGate.waiting() < 2 {
+		select {
+		case <-deadline:
+			cancel()
+			close(release)
+			t.Fatal("second vacuum did not queue on vacuumTempDirectoryGate")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case err := <-cancelDone:
+		if !errors.Is(err, ErrMaintenanceBusy) || !errors.Is(err, context.Canceled) {
+			close(release)
+			t.Fatalf("canceled vacuum at temp gate: err=%v, want ErrMaintenanceBusy + context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("canceled vacuum did not return")
+	}
+
+	close(release)
+	if err := <-previewDone; err != nil {
+		t.Fatalf("preview failed: %v", err)
+	}
+	if err := <-vacDone; err != nil {
+		t.Fatalf("vacuum failed after preview released: %v", err)
+	}
+}
+
+// The ranking connection inherits the reader pragmas (cache_size, mmap_size,
+// busy_timeout, foreign_keys) with temp_store swapped from MEMORY to FILE.
+func TestPreviewRankConnectionInheritsReaderPragmas(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "pragmas.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	db, diskTemp, err := s.previewRankDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !diskTemp {
+		t.Fatal("on-disk store must use disk-backed temp store for preview ranking")
+	}
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tempStore, cacheSize, busyTimeout, foreignKeys int
+	var mmapSize int64
+	if err := conn.QueryRowContext(t.Context(), `PRAGMA temp_store`).Scan(&tempStore); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(t.Context(), `PRAGMA cache_size`).Scan(&cacheSize); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(t.Context(), `PRAGMA mmap_size`).Scan(&mmapSize); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(t.Context(), `PRAGMA busy_timeout`).Scan(&busyTimeout); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(t.Context(), `PRAGMA foreign_keys`).Scan(&foreignKeys); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if tempStore != 1 {
+		t.Fatalf("temp_store = %d, want 1 (FILE)", tempStore)
+	}
+	if cacheSize != -32768 {
+		t.Fatalf("cache_size = %d, want -32768", cacheSize)
+	}
+	if mmapSize != sqliteMmapBytes() {
+		t.Fatalf("mmap_size = %d, want %d", mmapSize, sqliteMmapBytes())
+	}
+	if busyTimeout != sqliteBusyTimeoutMillis {
+		t.Fatalf("busy_timeout = %d, want %d", busyTimeout, sqliteBusyTimeoutMillis)
+	}
+	if foreignKeys != 1 {
+		t.Fatalf("foreign_keys = %d, want 1", foreignKeys)
+	}
+	if st := db.Stats(); st.Idle != 0 || st.OpenConnections != 0 {
+		t.Fatalf("closed preview connection left idle=%d open=%d", st.Idle, st.OpenConnections)
+	}
+}
+
+// Pin documented SQLite behavior for dangling edges (edges whose opposite
+// endpoint has no node row): SQLite counts every stored incident edge in node
+// degree and total_edges so ranking stays on covering endpoint indexes, while
+// never selecting the missing target or emitting the dangling edge.
+func TestReadGraphPreviewTopCountsMissingTargetInDegree(t *testing.T) {
+	s := openCatalogStore(t)
+	s.AddBatch([]*graph.Node{
+		{ID: "a::A", Name: "A", Kind: graph.KindFunction, RepoPrefix: "a"},
+		{ID: "a::B", Name: "B", Kind: graph.KindFunction, RepoPrefix: "a"},
+	}, []*graph.Edge{
+		{From: "a::A", To: "a::B", Kind: graph.EdgeCalls},
+		{From: "a::A", To: "unresolved::missing", Kind: graph.EdgeCalls},
+	})
+	var totalNodes, totalEdges int
+	gotNodes := map[string]int{}
+	var gotEdges [][2]string
+	err := s.ReadGraphPreviewTop(t.Context(), graph.PreviewScope{}, true, 10, 0,
+		func(n, e int) { totalNodes, totalEdges = n, e },
+		func(n graph.Node, d int) { gotNodes[n.ID] = d },
+		func(from, to string, _ int) { gotEdges = append(gotEdges, [2]string{from, to}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if totalNodes != 2 || totalEdges != 2 {
+		t.Fatalf("totals = (%d,%d), want (2,2)", totalNodes, totalEdges)
+	}
+	if _, missing := gotNodes["unresolved::missing"]; missing || len(gotNodes) != 2 {
+		t.Fatalf("missing target must not be selected: %v", gotNodes)
+	}
+	if gotNodes["a::A"] != 2 || gotNodes["a::B"] != 1 {
+		t.Fatalf("degrees = %v, want A=2 (includes dangling edge) B=1", gotNodes)
+	}
+	if len(gotEdges) != 1 || gotEdges[0] != [2]string{"a::A", "a::B"} {
+		t.Fatalf("dangling edge must not be emitted: %v", gotEdges)
+	}
+}

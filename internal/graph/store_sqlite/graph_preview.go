@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -114,6 +115,20 @@ func (s *Store) readPreviewCountsTx(ctx context.Context, tx *sql.Tx) (nodes, edg
 	return nodes, edges, nil
 }
 
+// previewYieldError normalizes errors returned from a preview read whose
+// buildCtx may have been canceled either by the caller (parent) or by the
+// store's read gate (WAL reclaim). Caller cancellation wins; store-side
+// cancellation wraps graph.ErrPreviewPreempted alongside buildCtx.Err().
+func previewYieldError(parent, buildCtx context.Context, err error) error {
+	if ctxErr := parent.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if buildErr := buildCtx.Err(); buildErr != nil {
+		return fmt.Errorf("%w: %w", graph.ErrPreviewPreempted, buildErr)
+	}
+	return err
+}
+
 // ReadGraphPreviewCounts returns the corpus node and edge totals under ctx
 // without scanning or ranking the graph.
 func (s *Store) ReadGraphPreviewCounts(ctx context.Context) (int, int, error) {
@@ -126,15 +141,21 @@ func (s *Store) ReadGraphPreviewCounts(ctx context.Context) (int, int, error) {
 	if s.coreless() || s.closed.Load() {
 		return 0, 0, errPreviewRankClosed
 	}
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	buildCtx, doneAudit := s.readGate.ownershipAuditContext(ctx)
+	defer doneAudit()
+	if err := buildCtx.Err(); err != nil {
+		return 0, 0, previewYieldError(ctx, buildCtx, err)
+	}
+	tx, err := s.db.BeginTx(buildCtx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return 0, 0, ctxErr
-		}
-		return 0, 0, err
+		return 0, 0, previewYieldError(ctx, buildCtx, err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	return s.readPreviewCountsTx(ctx, tx)
+	nodes, edges, err := s.readPreviewCountsTx(buildCtx, tx)
+	if err != nil {
+		return 0, 0, previewYieldError(ctx, buildCtx, err)
+	}
+	return nodes, edges, nil
 }
 
 // ReadGraphPreviewTop builds a bounded preview of the scope: rank its nodes by
@@ -145,6 +166,11 @@ func (s *Store) ReadGraphPreviewCounts(ctx context.Context) (int, int, error) {
 // 3D scene's per-repo groups), still capped at maxNodes overall. size receives
 // the corpus node and edge totals from the same snapshot (maintained counters
 // when ready, falling back to exact counts).
+//
+// When a read gate is installed, the build runs under an ownership-audit
+// context so WAL reclaim can cancel a long-running preview rather than letting
+// the log grow unboundedly; store-initiated cancellation returns an error
+// wrapping graph.ErrPreviewPreempted (and context.Canceled) while ctx is live.
 func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScope, includeCalls bool, maxNodes, perRepoLimit int, size func(int, int), node func(graph.Node, int), edge func(string, string, int)) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -153,12 +179,6 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 		maxNodes = 1
 	}
 	if err := ctx.Err(); err != nil {
-		return err
-	}
-	previewErr := func(err error) error {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
 		return err
 	}
 	// The degree ranking groups and sorts the corpus's endpoints in SQLite's
@@ -170,26 +190,34 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 	if err != nil {
 		return err
 	}
+	buildCtx, doneAudit := s.readGate.ownershipAuditContext(ctx)
+	defer doneAudit()
+	previewErr := func(err error) error {
+		return previewYieldError(ctx, buildCtx, err)
+	}
+	if err := buildCtx.Err(); err != nil {
+		return previewErr(err)
+	}
 	// Coordinate disk-backed temp usage with VACUUM's process-global
 	// temp_store_directory mutation. The shared hold stays held until conn.Close
 	// joins any rollback and closes the physical SQLite connection.
 	if diskTemp {
-		if err := vacuumTempDirectoryGate.RLockContext(ctx); err != nil {
-			return err
+		if err := vacuumTempDirectoryGate.RLockContext(buildCtx); err != nil {
+			return previewErr(err)
 		}
 		defer vacuumTempDirectoryGate.RUnlock()
 	}
-	conn, err := db.Conn(ctx)
+	conn, err := db.Conn(buildCtx)
 	if err != nil {
 		return previewErr(err)
 	}
 	defer func() { _ = conn.Close() }()
-	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := conn.BeginTx(buildCtx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return previewErr(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	totalNodes, totalEdges, err := s.readPreviewCountsTx(ctx, tx)
+	totalNodes, totalEdges, err := s.readPreviewCountsTx(buildCtx, tx)
 	if err != nil {
 		return previewErr(err)
 	}
@@ -201,10 +229,10 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 	// leg, and kind-only filters avoid scanning every ranked edge endpoint.
 	visibleRef := ``
 	if len(scope.Repos) > 0 || len(scope.ExcludeRepos) > 0 || len(scope.NodeKinds) > 0 {
-		if _, err := tx.ExecContext(ctx, `CREATE TEMPORARY TABLE preview_visible (id TEXT PRIMARY KEY)`); err != nil {
+		if _, err := tx.ExecContext(buildCtx, `CREATE TEMPORARY TABLE preview_visible (id TEXT PRIMARY KEY)`); err != nil {
 			return previewErr(err)
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO preview_visible SELECT id FROM nodes WHERE view_gen = ?1`+nodeWhere, append([]any{s.viewGen}, nodeArgs...)...); err != nil {
+		if _, err := tx.ExecContext(buildCtx, `INSERT INTO preview_visible SELECT id FROM nodes WHERE view_gen = ?1`+nodeWhere, append([]any{s.viewGen}, nodeArgs...)...); err != nil {
 			return previewErr(err)
 		}
 		visibleRef = `preview_visible`
@@ -221,7 +249,7 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 		// ranks degree-zero rows too, so no fill pass is needed.
 		// Plain ? placeholders number from ?1 onward in occurrence order, so the
 		// per-repo limit binds LAST: the filter's placeholders take ?2, ?3, …
-		rows, err := tx.QueryContext(ctx, `WITH ranked AS (`+rankBody+`), visible AS (
+		rows, err := tx.QueryContext(buildCtx, `WITH ranked AS (`+rankBody+`), visible AS (
 			SELECT n.id, n.kind, n.name, n.file_path, n.start_line, n.repo_prefix, COALESCE(r.deg, 0) AS deg,
 				ROW_NUMBER() OVER (PARTITION BY n.repo_prefix ORDER BY COALESCE(r.deg, 0) DESC, n.id) AS rn
 			FROM nodes n LEFT JOIN ranked r ON r.id = n.id
@@ -235,7 +263,7 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 		err = func() error {
 			defer rows.Close()
 			for rows.Next() && len(selected) < maxNodes {
-				if err := ctx.Err(); err != nil {
+				if err := buildCtx.Err(); err != nil {
 					return err
 				}
 				var n graph.Node
@@ -245,6 +273,9 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 				}
 				selected[n.ID] = degree
 				node(n, degree)
+				if err := buildCtx.Err(); err != nil {
+					return err
+				}
 			}
 			return rows.Err()
 		}()
@@ -252,13 +283,13 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 			return previewErr(err)
 		}
 	} else {
-		rankRows, err := tx.QueryContext(ctx, rankSQL, rankArgs...)
+		rankRows, err := tx.QueryContext(buildCtx, rankSQL, rankArgs...)
 		if err != nil {
 			return previewErr(err)
 		}
 		err = func() error {
 			defer rankRows.Close()
-			hydrateStmt, err := tx.PrepareContext(ctx, `SELECT id, kind, name, file_path, start_line, repo_prefix FROM nodes WHERE view_gen = ?1 AND id = ?`+nodeWhere)
+			hydrateStmt, err := tx.PrepareContext(buildCtx, `SELECT id, kind, name, file_path, start_line, repo_prefix FROM nodes WHERE view_gen = ?1 AND id = ?`+nodeWhere)
 			if err != nil {
 				return err
 			}
@@ -267,7 +298,7 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 			hydrateArgs[0] = s.viewGen
 			copy(hydrateArgs[2:], nodeArgs)
 			for rankRows.Next() && len(selected) < maxNodes {
-				if err := ctx.Err(); err != nil {
+				if err := buildCtx.Err(); err != nil {
 					return err
 				}
 				var id string
@@ -277,7 +308,7 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 				}
 				hydrateArgs[1] = id
 				var n graph.Node
-				err := hydrateStmt.QueryRowContext(ctx, hydrateArgs...).Scan(&n.ID, &n.Kind, &n.Name, &n.FilePath, &n.StartLine, &n.RepoPrefix)
+				err := hydrateStmt.QueryRowContext(buildCtx, hydrateArgs...).Scan(&n.ID, &n.Kind, &n.Name, &n.FilePath, &n.StartLine, &n.RepoPrefix)
 				if err == sql.ErrNoRows {
 					continue // a kind the scope excludes, or an endpoint without a node row
 				}
@@ -286,6 +317,9 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 				}
 				selected[n.ID] = degree
 				node(n, degree)
+				if err := buildCtx.Err(); err != nil {
+					return err
+				}
 			}
 			return rankRows.Err()
 		}()
@@ -296,14 +330,14 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 		// in id order so small corpora stay complete; on a large corpus the
 		// ranked pass already filled it and this never scans.
 		if len(selected) < maxNodes {
-			fillRows, err := tx.QueryContext(ctx, `SELECT id, kind, name, file_path, start_line, repo_prefix FROM nodes WHERE view_gen = ?1`+nodeWhere+` ORDER BY id`, append([]any{s.viewGen}, nodeArgs...)...)
+			fillRows, err := tx.QueryContext(buildCtx, `SELECT id, kind, name, file_path, start_line, repo_prefix FROM nodes WHERE view_gen = ?1`+nodeWhere+` ORDER BY id`, append([]any{s.viewGen}, nodeArgs...)...)
 			if err != nil {
 				return previewErr(err)
 			}
 			err = func() error {
 				defer fillRows.Close()
 				for fillRows.Next() && len(selected) < maxNodes {
-					if err := ctx.Err(); err != nil {
+					if err := buildCtx.Err(); err != nil {
 						return err
 					}
 					var n graph.Node
@@ -315,6 +349,9 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 					}
 					selected[n.ID] = 0
 					node(n, 0)
+					if err := buildCtx.Err(); err != nil {
+						return err
+					}
 				}
 				return fillRows.Err()
 			}()
@@ -345,8 +382,8 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 		const chunk = 500
 		for _, crossFirst := range []string{` AND e.cross_repo != 0`, ` AND e.cross_repo = 0`} {
 			for start := 0; start < len(ids) && accepted < maxSelectionEdges; start += chunk {
-				if err := ctx.Err(); err != nil {
-					return err
+				if err := buildCtx.Err(); err != nil {
+					return previewErr(err)
 				}
 				part := ids[start:min(start+chunk, len(ids))]
 				args := make([]any, 0, len(part)+len(toArgs)+1)
@@ -355,7 +392,7 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 					args = append(args, id)
 				}
 				args = append(args, toArgs...)
-				rows, err := tx.QueryContext(ctx, `SELECT e.from_id, e.to_id, `+flagExpr+` FROM edges e
+				rows, err := tx.QueryContext(buildCtx, `SELECT e.from_id, e.to_id, `+flagExpr+` FROM edges e
 					WHERE e.view_gen = ?1 AND e.from_id IN (?`+strings.Repeat(",?", len(part)-1)+`) AND e.to_id IN (?`+toMarks+`)`+crossFirst, args...)
 				if err != nil {
 					return previewErr(err)
@@ -365,13 +402,16 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 				scanErr := func() error {
 					defer rows.Close()
 					for rows.Next() {
-						if err := ctx.Err(); err != nil {
+						if err := buildCtx.Err(); err != nil {
 							return err
 						}
 						if err := rows.Scan(&from, &to, &flags); err != nil {
 							return err
 						}
 						edge(from, to, flags)
+						if err := buildCtx.Err(); err != nil {
+							return err
+						}
 						accepted++
 						if accepted >= maxSelectionEdges {
 							return nil
@@ -385,15 +425,15 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 			}
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	if err := buildCtx.Err(); err != nil {
+		return previewErr(err)
 	}
 	// Drop the visible-set table BEFORE the commit: single-connection/in-memory
 	// stores reuse the connection across calls, and a drop deferred past
 	// tx.Commit fails with ErrTxDone and leaves the table for the next scoped
 	// build to collide with. A failed build rolls back, which undoes the CREATE.
 	if visibleRef != `` {
-		if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS preview_visible`); err != nil {
+		if _, err := tx.ExecContext(buildCtx, `DROP TABLE IF EXISTS preview_visible`); err != nil {
 			return previewErr(err)
 		}
 	}

@@ -41,6 +41,10 @@ func isMemoryPreviewPath(path string) bool {
 	return slices.Contains(parsed.Query()["mode"], "memory")
 }
 
+func sqlitePreviewRankDSN(path string) string {
+	return strings.Replace(sqliteReaderDSN(path), "temp_store(MEMORY)", "temp_store(FILE)", 1)
+}
+
 // previewRankDB returns the ranking pool and whether it uses disk-backed temp
 // storage. An in-memory or single-pool store has no second connection to the
 // same database, so it ranks on s.db.
@@ -58,9 +62,10 @@ func (s *Store) previewRankDB() (*sql.DB, bool, error) {
 		return nil, false, errPreviewRankClosed
 	}
 	if p.db == nil {
-		// mode=ro keeps the main file read-only while TEMP stays writable;
-		// temp_store(1) is FILE.
-		connector, err := newSQLiteStoreConnector(sqliteDSN(s.dbPath, "mode=ro&"+sqliteBusyPragma+"&_pragma=temp_store(1)"))
+		// Reuse the reader DSN (mode=ro, busy_timeout, cache_size, mmap_size)
+		// with temp_store swapped from MEMORY to FILE so corpus-sized sorts
+		// spill to disk while keeping the shared reader cache and mmap window.
+		connector, err := newSQLiteStoreConnector(sqlitePreviewRankDSN(s.dbPath))
 		if err != nil {
 			return nil, false, err
 		}

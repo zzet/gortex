@@ -179,6 +179,14 @@ func (s *Store) withVacuumConnection(ctx context.Context, run func(*sql.Conn) er
 		return err
 	}
 	defer vacuumTempDirectoryGate.Unlock()
+	return s.withVacuumConnectionLocked(ctx, run)
+}
+
+// withVacuumConnectionLocked runs with vacuumTempDirectoryGate already held
+// exclusively by the caller (used by Store.vacuum, which acquires the
+// temp-directory gate before writeMu so VACUUM waits for disk-temp preview
+// builds without blocking writers).
+func (s *Store) withVacuumConnectionLocked(ctx context.Context, run func(*sql.Conn) error) (result error) {
 
 	// Ask the existing physical database, rather than interpreting a possibly
 	// escaped file: URI or guessing a default path. A memory database has no

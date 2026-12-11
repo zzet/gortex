@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -50,12 +52,18 @@ type constellationNode struct {
 	Y int `json:"y"`
 }
 
-// Edges contain source index, target index and a cross-repository flag (0/1).
+// Edges contain source index, target index and bit flags (bit 0: cross-repository, bit 1: call).
 type constellationEdge [3]int
 
 const (
 	previewCross = 1 << iota
 	previewCall
+)
+
+const (
+	previewRetryAfterSeconds = "5"
+	previewScopeRemedyHint   = "Preview rebuild yielded to store maintenance; scope by repo or kind for faster updates"
+	previewYielded503Message = "Graph preview rebuild yielded to store maintenance; retry shortly or scope by repo or kind"
 )
 
 type constellationSnapshot struct {
@@ -194,11 +202,11 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 	c := &h.graphPreview
 	if entry, ok := c.lookup(key); ok {
 		if current(entry) {
-			writeGraphPreview(w, r, entry, false)
+			writeGraphPreview(w, r, entry, false, "")
 			return
 		}
 		if time.Since(entry.builtAt) < graphPreviewRebuildInterval {
-			writeGraphPreview(w, r, entry, true)
+			writeGraphPreview(w, r, entry, true, "")
 			return
 		}
 	}
@@ -210,8 +218,10 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 		return
 	default:
 		if entry, ok := c.lookup(key); ok {
-			writeGraphPreview(w, r, entry, !current(entry))
+			writeGraphPreview(w, r, entry, !current(entry), "")
 		} else {
+			w.Header().Add("Access-Control-Expose-Headers", "Retry-After")
+			w.Header().Set("Retry-After", previewRetryAfterSeconds)
 			WriteJSONError(w, http.StatusServiceUnavailable, "Graph preview is being prepared; retry shortly")
 		}
 		return
@@ -242,6 +252,16 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 		return
 	}
 	if err != nil {
+		if errors.Is(err, graph.ErrPreviewPreempted) || errors.Is(err, context.Canceled) {
+			if entry, ok := c.lookup(key); ok {
+				writeGraphPreview(w, r, entry, true, previewScopeRemedyHint)
+				return
+			}
+			w.Header().Add("Access-Control-Expose-Headers", "Retry-After")
+			w.Header().Set("Retry-After", previewRetryAfterSeconds)
+			WriteJSONError(w, http.StatusServiceUnavailable, previewYielded503Message)
+			return
+		}
 		h.logger.Warn("graph preview read failed", zap.Error(err))
 		WriteJSONError(w, http.StatusInternalServerError, "Graph preview could not be read")
 		return
@@ -262,7 +282,7 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 	if hasRevision && (!changed || snapshotSafe) {
 		c.remember(entry)
 	}
-	writeGraphPreview(w, r, entry, changed)
+	writeGraphPreview(w, r, entry, changed, "")
 }
 
 // corpusReposExcept is every repository prefix the corpus holds (including the
@@ -277,13 +297,21 @@ func corpusReposExcept(corpus graphPreviewCorpus, excludes map[string]struct{}) 
 	return out
 }
 
-func writeGraphPreview(w http.ResponseWriter, r *http.Request, entry graphPreviewEntry, stale bool) {
+func writeGraphPreview(w http.ResponseWriter, r *http.Request, entry graphPreviewEntry, stale bool, hint string) {
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Add("Access-Control-Expose-Headers", "X-Gortex-Snapshot-Stale")
 	if stale {
+		expose := "X-Gortex-Snapshot-Stale, Age"
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Gortex-Snapshot-Stale", "true")
+		age := max(0, int(time.Since(entry.builtAt)/time.Second))
+		w.Header().Set("Age", strconv.Itoa(age))
+		if hint != "" {
+			w.Header().Set("X-Gortex-Snapshot-Hint", hint)
+			expose += ", X-Gortex-Snapshot-Hint"
+		}
+		w.Header().Add("Access-Control-Expose-Headers", expose)
 	} else {
+		w.Header().Add("Access-Control-Expose-Headers", "X-Gortex-Snapshot-Stale")
 		w.Header().Set("Cache-Control", "private, no-cache")
 		w.Header().Set("ETag", entry.etag)
 		for _, tag := range strings.Split(r.Header.Get("If-None-Match"), ",") {
