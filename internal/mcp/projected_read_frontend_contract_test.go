@@ -8,11 +8,13 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 	"github.com/zeebo/blake3"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
@@ -123,7 +125,8 @@ func TestRemovedProjectedSymbolHasSpecificReason(t *testing.T) {
 			removed := invoke("main.go::helper")
 			require.Contains(t, resultText(removed), "removed by pending edit", "the current parsed projection must explain the known removed declaration")
 			if tool == "get_symbol_source" {
-				requireRemovedSymbolError(t, removed, "main.go::helper")
+				data := requireRemovedSymbolError(t, removed, "main.go::helper")
+				require.Contains(t, data["did_you_mean"], "main.go::Survivor", "a renamed declaration's typed miss must point at the new name, as the plain miss does")
 				return
 			}
 			// get_symbol keeps its success-shaped guidance, like its plain miss.
@@ -133,6 +136,49 @@ func TestRemovedProjectedSymbolHasSpecificReason(t *testing.T) {
 			require.NotContains(t, guidance, "error_code")
 		})
 	}
+}
+
+// slowFileNodesStore answers whole-file node reads only after delay, as a
+// busy store does. Every other read goes straight to the graph.
+type slowFileNodesStore struct {
+	*graph.Graph
+	delay time.Duration
+	reads atomic.Int32
+}
+
+func (s *slowFileNodesStore) LayerContractFileNodesContext(ctx context.Context, repo string, paths []string) (map[string][]*graph.Node, error) {
+	s.reads.Add(1)
+	timer := time.NewTimer(s.delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+	}
+	return s.Graph.LayerContractFileNodesContext(ctx, repo, paths)
+}
+
+// The typed removal must not depend on how fast the store answers the base
+// read that proves the declaration existed. A store slower than any short
+// budget still yields the typed error, never the prose plain miss.
+func TestRemovedProjectedSymbolSourceIsTypedWhenStoreIsSlow(t *testing.T) {
+	selectedProjectionRegistry(t)
+	s, root := setupTestServer(t)
+	s.SetWatcher(mutationTestWatcher{})
+	ack := callTool(t, s, "edit_file", map[string]any{"path": filepath.Join(root, "main.go"), "old_string": "func helper() {}", "new_string": "func Survivor() {}", "format": "json"})
+	require.False(t, ack.IsError, "%s", resultText(ack))
+	base, ok := s.graph.(*graph.Graph)
+	require.True(t, ok)
+	require.NotNil(t, base.GetNode("main.go::helper"), "prove base still contains the actually removed declaration")
+	slow := &slowFileNodesStore{Graph: base, delay: 50 * time.Millisecond}
+	s.graph = slow
+	req := mcplib.CallToolRequest{}
+	req.Params.Name = "get_symbol_source"
+	req.Params.Arguments = map[string]any{"id": "main.go::helper", "format": "json"}
+	result, err := s.wrapToolHandler(s.handleGetSymbolSource)(t.Context(), req)
+	require.NoError(t, err)
+	require.Positive(t, slow.reads.Load(), "the removal proof must read the base through the slow store")
+	requireRemovedSymbolError(t, result, "main.go::helper")
 }
 
 func TestSymbolSourceRetryIsBoundedAndCancellationDoesNotReplay(t *testing.T) {

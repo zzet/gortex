@@ -150,6 +150,10 @@ func TestEditProbeExpectedAbsenceAcceptsOnlyTypedRemoval(t *testing.T) {
 		{"typed_with_freshness", typedRemovalWire(t, typed(func(body, _ map[string]any) {
 			body["freshness"] = map[string]any{"graph_freshness": "pending", "freshness_scope": "file"}
 		})), true},
+		{"typed_with_recovery_hints", typedRemovalWire(t, typed(func(_, data map[string]any) {
+			data["suggested_tools"] = []any{"get_file_summary", "search_symbols"}
+			data["did_you_mean"] = []any{"owned/file.go::New"}
+		})), true},
 		{"older_daemon_guidance", typedRemovalWire(t, map[string]any{"recoverable": true, "condition": "symbol_not_found", "message": "symbol not found: removed by pending edit", "suggested_tools": []any{"get_file_summary", "search_symbols"}, "data": map[string]any{"id": scoped, "reason": "removed by pending edit"}}), false},
 		{"guidance_with_error_code", typedRemovalWire(t, typed(func(body, _ map[string]any) { body["condition"] = "symbol_not_found" })), false},
 		{"foreign_id", typedRemovalWire(t, typed(func(_, data map[string]any) { data["id"] = "foreign/" + logical })), false},
