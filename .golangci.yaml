@@ -66,10 +66,3 @@ linters:
       # os.Remove(All), os.Setenv / os.Unsetenv, and writes to
       # os.Stdout / os.Stderr.
       - std-error-handling
-
-formatters:
-  enable:
-    - gofmt
-  settings:
-    gofmt:
-      simplify: true
