@@ -1310,6 +1310,10 @@ const (
 	// primary files a failed mutation left in flight, under the repository
 	// lane it took itself.
 	OutputEntryContractRepair OutputMutationEntry = "indexer.ContractStuckRepair.repairHeld"
+	// OutputEntryLaneContentionSeam is the test seam's background contender
+	// (LaneContentionEnv). It holds the lane and writes nothing; it is named
+	// so its tenures show under their own kind in the lane status.
+	OutputEntryLaneContentionSeam OutputMutationEntry = "indexer.laneContentionSeam"
 )
 
 // outputMutationEntryKinds is the registry. An entry that is absent here cannot
@@ -1335,6 +1339,7 @@ var outputMutationEntryKinds = map[OutputMutationEntry]OutputGenerationKind{
 	OutputEntryEnrichmentCorpus:        OutputGenerationLegacy,
 	OutputEntryContractBaseline:        OutputGenerationLegacy,
 	OutputEntryContractRepair:          OutputGenerationLegacy,
+	OutputEntryLaneContentionSeam:      OutputGenerationLegacy,
 }
 
 // OutputMutationTarget is the one output generation and owner a mutation
