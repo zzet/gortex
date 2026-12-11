@@ -417,8 +417,13 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 		}
 		if !locked {
 			hint := "the store is already owned by another gortex process"
+			fields := []zap.Field{zap.String("lock_path", storePath+".lock")}
 			if pid, ok := daemon.RunningPID(); ok {
 				hint = fmt.Sprintf("store already owned by daemon pid %d", pid)
+				fields = append(fields, zap.Int("owner_pid", pid))
+			}
+			if logger != nil {
+				logger.Error("daemon: failed to acquire store lock because another daemon holds it", fields...)
 			}
 			return nil, fmt.Errorf("%s — stop it first (`gortex daemon stop`)", hint)
 		}
@@ -767,6 +772,7 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 				MaxCachedGenerations: conf.Views.MaxCachedGenerations,
 				MaxBytesPerGraph:     conf.Views.MaxBytesPerGraph,
 			},
+			SupersededChainRetention: conf.Views.SupersededChainRetention,
 		})
 		if lerr != nil {
 			return nil, fmt.Errorf("build checkout lifecycle: %w", lerr)

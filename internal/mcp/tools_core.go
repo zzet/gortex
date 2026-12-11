@@ -1459,8 +1459,11 @@ func (s *Server) handleIndexRepository(ctx context.Context, req mcp.CallToolRequ
 				"path %q is not a tracked repository; use track_repository to add it",
 				path)), nil
 		}
-		result, err := s.multiIndexer.IndexRepo(prefix)
+		result, err := s.multiIndexer.IndexRepoCtx(s.progressCtx(ctx, req), prefix)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+				return nil, ctxErr
+			}
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		s.startBackgroundAnalysis("index")

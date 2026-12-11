@@ -12,6 +12,7 @@ import (
 	"unsafe"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
@@ -109,10 +110,12 @@ type pendingSymbolCaptureKey struct{}
 // context. It certifies only the immutable pending layers selected by that
 // call; canonical, route, cursor and cancellation gates remain independent.
 type pendingSymbolCapture struct {
-	mu       sync.RWMutex
-	facts    *requestProjectionFacts
-	entries  map[string]*projectionEntry
-	disabled bool
+	mu           sync.RWMutex
+	facts        *requestProjectionFacts
+	entries      map[string]*projectionEntry
+	bindingFacts *requestProjectionFacts
+	rebindUsed   bool
+	disabled     bool
 }
 
 func withPendingSymbolCapture(ctx context.Context, tool string) context.Context {
@@ -120,6 +123,41 @@ func withPendingSymbolCapture(ctx context.Context, tool string) context.Context 
 		return ctx
 	}
 	return context.WithValue(ctx, pendingSymbolCaptureKey{}, &pendingSymbolCapture{})
+}
+
+// Mark a container only when it is created under this registered search.
+// Freshness capture can allocate it before the facade reaches the search leaf.
+func notePendingSearchBindingFacts(ctx context.Context, facts *requestProjectionFacts) {
+	if capture, _ := ctx.Value(pendingSymbolCaptureKey{}).(*pendingSymbolCapture); capture != nil {
+		capture.mu.Lock()
+		if capture.bindingFacts == nil {
+			capture.bindingFacts = facts
+		}
+		capture.mu.Unlock()
+	}
+}
+
+func claimPendingSearchRebind(ctx context.Context) *requestProjectionFacts {
+	capture, _ := ctx.Value(pendingSymbolCaptureKey{}).(*pendingSymbolCapture)
+	facts, _ := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts)
+	view := requestViewFromContext(ctx)
+	// A pinned checkout or editor overlay cannot borrow a new canonical
+	// publication by retrying inside the existing selected view.
+	if capture == nil || facts == nil || view.routed() || view.readsOwnCheckout() || OverlayViewFromContext(ctx) != nil {
+		return nil
+	}
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
+	if capture.bindingFacts != facts || capture.rebindUsed || capture.entries != nil || capture.disabled {
+		return nil
+	}
+	facts.mu.RLock()
+	defer facts.mu.RUnlock()
+	if len(facts.entries)+len(facts.deferredFiles)+len(facts.storeBusyFiles) != 0 {
+		return nil
+	}
+	capture.rebindUsed = true
+	return facts
 }
 
 func sealPendingSymbolCapture(ctx context.Context) {
@@ -214,7 +252,7 @@ func checkedPendingSearchCOWSuccessor(ctx context.Context, expected *projectionE
 	return current
 }
 
-// Bind one registry snapshot only after the request has selected its view.
+// Seal one registry snapshot only after the request has selected its view.
 // Prefix equality alone is insufficient: another daemon or linked checkout
 // can publish the same graph path from a different physical source root.
 func (s *Server) bindPendingSearch(ctx context.Context) (context.Context, error) {
@@ -238,6 +276,152 @@ func (s *Server) bindPendingSearch(ctx context.Context) (context.Context, error)
 	if original, ok := ctx.Value(projectedSourceDeadlineKey{}).(time.Time); ok && original.Before(refreshDeadline) {
 		refreshDeadline = original
 	}
+	var owned *requestProjectionFacts
+	// Local ACK deliberately exposes the in-flight publication window. Keep
+	// its search path single-pass rather than competing with the publisher
+	// for another round of metadata and projection checks.
+	if !s.sourceAckPolicy(ctx).local() {
+		owned = claimPendingSearchRebind(ctx)
+	}
+	selected, err, retry := s.bindPendingSearchSnapshot(ctx, snapshot, pendingSearchBindPass{deadline: refreshDeadline, allowRebind: owned != nil})
+	if !retry || ctx.Err() != nil || !time.Now().Before(refreshDeadline) {
+		return selected, err
+	}
+	// Only the registered search's initially empty facts were retained by
+	// this failed bind. Nothing has been sealed, ranked or sent. Discard its
+	// tentative facts before selecting the current owners under the same budget.
+	owned.mu.Lock()
+	clear(owned.entries)
+	clear(owned.deferredFiles)
+	clear(owned.storeBusyFiles)
+	owned.mu.Unlock()
+	ctx = context.WithValue(ctx, projectedSourceDeadlineKey{}, refreshDeadline)
+	selected, err, _ = s.bindPendingSearchSnapshot(ctx, pendingFileProjections.snap.Load(), pendingSearchBindPass{deadline: refreshDeadline, rebound: true})
+	return selected, err
+}
+
+type pendingSearchBindPass struct {
+	deadline    time.Time
+	metadata    searchCanonicalMetadataReader
+	allowRebind bool
+	rebound     bool
+}
+
+func (p pendingSearchBindPass) canRebind(ctx context.Context, unretained *projectionEntry) bool {
+	if !p.allowRebind || p.metadata == nil || ctx.Err() != nil || !time.Now().Before(p.deadline) {
+		return false
+	}
+	var retired []*projectionEntry
+	if unretained != nil {
+		if !checkedSearchCanonicalHandoff(unretained) {
+			return false
+		}
+		retired = append(retired, unretained)
+	}
+	// Previously borrowed files must either remain live or have their own
+	// checked equivalent transition. Any retired ones also need to agree
+	// with this search's canonical store, not merely a different reader.
+	if (unretained == nil || validateRequestProjections(ctx) != nil) && !checkedProjectionChange(ctx) {
+		return false
+	}
+	facts := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts)
+	facts.mu.RLock()
+	for _, entry := range facts.entries {
+		if entry != unretained && entry.checkedRetired.Load() {
+			retired = append(retired, entry)
+		}
+	}
+	facts.mu.RUnlock()
+	return len(retired) != 0 && searchCanonicalHandoffsCurrent(ctx, p.deadline, p.metadata, retired)
+}
+
+// A disappearing pointer alone is not proof. Another owner or a suspect
+// entry still refuses; the selected live canonical store must also agree
+// before an unretained projection can be omitted from this search.
+func checkedSearchCanonicalHandoff(entry *projectionEntry) bool {
+	if !entry.checkedRetired.Load() {
+		return false
+	}
+	pendingFileProjections.mu.Lock()
+	defer pendingFileProjections.mu.Unlock()
+	return pendingFileProjections.snap.Load().entries[entry.key] == nil && !entry.suspect.Load()
+}
+
+type searchCanonicalMetadataReader interface {
+	graph.Reader
+	FileMetasByPathsContext(context.Context, string, []string) (map[string]graph.FileMetaRow, error)
+}
+
+func searchCanonicalHandoffsCurrent(ctx context.Context, deadline time.Time, reader searchCanonicalMetadataReader, entries []*projectionEntry) bool {
+	if len(entries) == 0 {
+		return true
+	}
+	// Retirement can also have been proved through a selected checkout. A
+	// live canonical search checks its own store before dropping any mask.
+	proofCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	byRepo := make(map[string][]*projectionEntry)
+	for _, entry := range entries {
+		if entry.tombstone || entry.hash == "" {
+			return false
+		}
+		byRepo[entry.repoPrefix] = append(byRepo[entry.repoPrefix], entry)
+	}
+	paths := make([]string, 0, len(entries))
+	for repo, group := range byRepo {
+		paths = paths[:0]
+		for _, entry := range group {
+			paths = append(paths, entry.graphPath)
+		}
+		matchesHashes := func() bool {
+			rows, err := reader.FileMetasByPathsContext(proofCtx, repo, paths)
+			if err != nil {
+				return false
+			}
+			for _, entry := range group {
+				if row, ok := rows[entry.graphPath]; !ok || row.ContentHash != entry.hash {
+					return false
+				}
+			}
+			return true
+		}
+		if !matchesHashes() {
+			return false
+		}
+		// Matching bytes do not prove this store accepted the same symbols.
+		// Require the same hash/node/hash evidence as checked retirement.
+		nodes, err := graph.ContractFileNodesContext(proofCtx, reader, repo, paths)
+		if err != nil {
+			return false
+		}
+		for _, entry := range group {
+			if len(indexer.DiffProjectedNodes(entry.layer.FileNodes(entry.graphPath), nodes[entry.graphPath])) != 0 {
+				return false
+			}
+		}
+		if !matchesHashes() {
+			return false
+		}
+	}
+	if proofCtx.Err() != nil {
+		return false
+	}
+	pendingFileProjections.mu.Lock()
+	defer pendingFileProjections.mu.Unlock()
+	current := pendingFileProjections.snap.Load()
+	for _, entry := range entries {
+		if current.entries[entry.key] != nil || entry.suspect.Load() {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) bindPendingSearchSnapshot(ctx context.Context, snapshot *projectionSnapshot, pass pendingSearchBindPass) (context.Context, error, bool) {
+	if len(snapshot.entries) == 0 {
+		return ctx, nil, false
+	}
+	refreshDeadline := pass.deadline
 	var refreshCtx context.Context
 	// Initial binding has not borrowed this key yet. A checked reader can
 	// replace its pointer at either ownership check below without changing
@@ -265,9 +449,31 @@ func (s *Server) bindPendingSearch(ctx context.Context) (context.Context, error)
 	view := requestViewFromContext(ctx)
 	var layers []graph.OverlayLayerReader
 	var sources []query.ViewLayerSource
+	var handedOff []*projectionEntry
+	var pathKeys pathkey.MutationKeyBatch
+	mutationKey := pathkey.MutationKey
+	if len(keys) > 2 { // Reuse and revalidation save a resolution only from the third sibling onward.
+		mutationKey = pathKeys.Key
+	}
+	pass.metadata, _ = s.graph.(searchCanonicalMetadataReader)
+	handoff := func(entry *projectionEntry) bool {
+		if (!pass.allowRebind && !pass.rebound) || pass.metadata == nil || entry.tombstone || entry.hash == "" || !checkedSearchCanonicalHandoff(entry) {
+			return false
+		}
+		// The key has not entered the request's retained facts. Canonical
+		// lookup will see the checked replacement without an overlay mask.
+		handedOff = append(handedOff, entry)
+		return true
+	}
+	canRebind := func(entry *projectionEntry) bool {
+		return pass.canRebind(ctx, entry) && searchCanonicalHandoffsCurrent(ctx, refreshDeadline, pass.metadata, handedOff)
+	}
 	for _, key := range keys {
 		if err := ctx.Err(); err != nil {
-			return ctx, err
+			return ctx, err, false
+		}
+		if pass.rebound && !time.Now().Before(refreshDeadline) {
+			return ctx, annotateSearchRefusal(ctx, searchRefusalBindSnapshot, projectionSuperseded), false
 		}
 		entry := snapshot.entries[key]
 		idx, rel := s.indexerForRel(entry.graphPath)
@@ -278,14 +484,17 @@ func (s *Server) bindPendingSearch(ctx context.Context) (context.Context, error)
 		if view.routed() {
 			root = view.viewRoot
 		}
-		if root == "" || pathkey.MutationKey(filepath.Join(root, filepath.FromSlash(rel))) != entry.key {
+		if root == "" || mutationKey(filepath.Join(root, filepath.FromSlash(rel))) != entry.key {
 			continue
 		}
 		if pendingFileProjections.snap.Load().entries[key] != entry {
+			if handoff(entry) {
+				continue
+			}
 			if current := checkedSuccessor(entry); current != nil {
 				entry = current
 			} else {
-				return ctx, annotateSearchRefusal(ctx, searchRefusalBindSnapshot, projectionSuperseded)
+				return ctx, annotateSearchRefusal(ctx, searchRefusalBindSnapshot, projectionSuperseded), canRebind(entry)
 			}
 		}
 		if entry.suspect.Load() {
@@ -305,7 +514,7 @@ func (s *Server) bindPendingSearch(ctx context.Context) (context.Context, error)
 				}
 			}
 			if err != nil {
-				return ctx, annotateSearchRefreshRefusal(ctx, refreshCtx, current, err)
+				return ctx, annotateSearchRefreshRefusal(ctx, refreshCtx, current, err), errors.Is(err, projectionSuperseded) && canRebind(entry)
 			}
 			if current == nil {
 				continue // the existing helper checked actual canonical content
@@ -314,6 +523,9 @@ func (s *Server) bindPendingSearch(ctx context.Context) (context.Context, error)
 		}
 		borrowed, err := retainRequestProjection(ctx, entry)
 		if errors.Is(err, projectionSuperseded) {
+			if handoff(entry) {
+				continue
+			}
 			if current := checkedSuccessor(entry); current != nil {
 				borrowed, err = retainRequestProjection(ctx, current)
 				if err == nil {
@@ -322,7 +534,7 @@ func (s *Server) bindPendingSearch(ctx context.Context) (context.Context, error)
 			}
 		}
 		if err != nil {
-			return ctx, annotateSearchRefusal(ctx, searchRefusalBindRetain, err)
+			return ctx, annotateSearchRefusal(ctx, searchRefusalBindRetain, err), errors.Is(err, projectionSuperseded) && canRebind(entry)
 		}
 		ctx = borrowed
 		layers = append(layers, entry.layer)
@@ -332,11 +544,17 @@ func (s *Server) bindPendingSearch(ctx context.Context) (context.Context, error)
 		}
 		sources = append(sources, query.ViewLayerSource{Search: backend, Layer: entry.layer})
 	}
+	if !pathKeys.Validate() {
+		return ctx, annotateSearchRefusal(ctx, searchRefusalBindFinal, projectionSuperseded), false
+	}
 	if err := validateRequestProjections(ctx); err != nil {
-		return ctx, annotateSearchRefusal(ctx, searchRefusalBindFinal, err)
+		return ctx, annotateSearchRefusal(ctx, searchRefusalBindFinal, err), errors.Is(err, projectionSuperseded) && canRebind(nil)
+	}
+	if !searchCanonicalHandoffsCurrent(ctx, refreshDeadline, pass.metadata, handedOff) || (pass.rebound && !time.Now().Before(refreshDeadline)) {
+		return ctx, annotateSearchRefusal(ctx, searchRefusalBindFinal, projectionSuperseded), false
 	}
 	if len(layers) == 0 {
-		return ctx, nil
+		return ctx, nil, false
 	}
 	layers = append(layers, requestProjectionLayers(ctx)...)
 	candidates := append([]query.ViewLayerSource(nil), view.candidateLayers()...)
@@ -347,5 +565,5 @@ func (s *Server) bindPendingSearch(ctx context.Context) (context.Context, error)
 		ctx = WithOverlayView(ctx, graph.NewOverlaidViewWithLayer(s.requestBaseReader(ctx), editor.LayerReader()))
 	}
 	sealPendingSymbolCapture(ctx)
-	return ctx, nil
+	return ctx, nil, false
 }

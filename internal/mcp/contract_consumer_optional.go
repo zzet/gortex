@@ -69,6 +69,7 @@ func (s *Server) bindOptionalContractConsumer(ctx context.Context, req mcp.CallT
 		binding.views, binding.releaseCohort, binding.cohortOf = opened.views, opened.releaseCohort, opened.cohortOf
 		binding.served = status.allowServed
 		binding.recovered = opened.recovered
+		binding.adoptRegistry(opened)
 		status.receiptsUnknown = opened.recovered
 		opened.views, opened.releaseCohort = nil, nil
 	}
@@ -144,7 +145,7 @@ func (s *Server) optionalContractCohort(ctx context.Context, status *contractCon
 		return nil, false, openErr, err
 	}
 	if status.allowServed && s.contractAnalysisRuntime.AcquireLastPublishedCohort != nil {
-		previous, _, previousErr := s.openContractPredecessorBinding(ctx, selected, checkout, repos, actor)
+		previous, _, previousErr := s.openServedPredecessorBinding(ctx, selected, checkout, repos, actor, 0)
 		if previousErr == nil {
 			return previous, false, nil, nil
 		}

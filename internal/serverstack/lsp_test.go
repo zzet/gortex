@@ -1,14 +1,24 @@
 package serverstack
 
 import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/lspuri"
 	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/semantic/lsp"
 )
@@ -40,6 +50,40 @@ func TestPreferredSpecName(t *testing.T) {
 	if got := preferredSpecName(availableSet(), ".unknown_ext"); got != "" {
 		t.Errorf("unknown extension: got %q, want empty", got)
 	}
+}
+
+// TestResolverLSPHelperForRepoSkipsRefusedPythonServer pins the Python
+// resolve-time helper's choice: an installed pyrefly that the build trust
+// gate refuses, or that GORTEX_LSP_DISABLE leaves out, gives the repo to ty.
+func TestResolverLSPHelperForRepoSkipsRefusedPythonServer(t *testing.T) {
+	bin := t.TempDir()
+	for _, name := range []string{"pyrefly", "ty"} {
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte{}, 0o755))
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv(lsp.PyreflyTrustBuildEnv, "")
+	t.Setenv(lsp.TrustAllBuildsEnv, "")
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "pyproject.toml"), []byte("[project]\n"), 0o600))
+
+	specsFor := func(disabled map[string]bool) []string {
+		t.Helper()
+		router := lsp.NewRouter(root, nil)
+		t.Cleanup(func() { require.NoError(t, router.Close()) })
+		router.RegisterAvailable(disabled)
+		_, specs := BuildResolverLSPHelperForRepo(router, root, 1, nil)
+		require.Empty(t, router.Stats(), "building the helper must not start a server")
+		return specs
+	}
+
+	assert.Equal(t, []string{"ty"}, specsFor(nil), "untrusted pyrefly falls through to ty")
+	t.Setenv(lsp.PyreflyTrustBuildEnv, "1")
+	assert.Equal(t, []string{"pyrefly"}, specsFor(nil), "trusted pyrefly keeps outranking ty")
+	assert.Equal(t, []string{"ty"}, specsFor(map[string]bool{"pyrefly": true}), "a disabled pyrefly is skipped")
 }
 
 type pythonOnlyLSPHelper struct{}
@@ -217,4 +261,112 @@ func TestCSharpResolverHelperOptIn(t *testing.T) {
 			t.Fatalf("%q should disable the resolve-time C# helper", v)
 		}
 	}
+}
+
+// The router-backed resolver helper must hold its language server for the
+// whole Definition call: a checkout eviction that lands mid-call used to close
+// the server under the resolver, so the call came back empty.
+func TestResolverLSPHelperKeepsItsServerAcrossAnEviction(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "main.ts"), []byte("target();\n"), 0o600))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	entered, resumeCh := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(resumeCh) })
+	var conn net.Conn
+	accepted, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		c, err := ln.Accept()
+		conn = c
+		close(accepted)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		reader := bufio.NewReader(c)
+		for {
+			size := 0
+			for {
+				line, err := reader.ReadString('\n')
+				if err != nil {
+					return
+				}
+				if line == "\r\n" {
+					break
+				}
+				if v, ok := strings.CutPrefix(line, "Content-Length:"); ok {
+					size, _ = strconv.Atoi(strings.TrimSpace(v))
+				}
+			}
+			body := make([]byte, size)
+			if _, err := io.ReadFull(reader, body); err != nil {
+				return
+			}
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if json.Unmarshal(body, &req) != nil {
+				return
+			}
+			if len(req.ID) == 0 {
+				continue
+			}
+			var result any
+			switch req.Method {
+			case "initialize":
+				result = map[string]any{"capabilities": map[string]any{"definitionProvider": true}}
+			case "textDocument/definition":
+				close(entered)
+				<-resumeCh
+				result = []lsp.Location{{URI: lspuri.PathToURI(filepath.Join(root, "main.ts"))}}
+			}
+			reply, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+			if _, err := fmt.Fprintf(c, "Content-Length: %d\r\n\r\n%s", len(reply), reply); err != nil {
+				return
+			}
+		}
+	}()
+	router := lsp.NewRouter(root, zap.NewNop())
+	t.Cleanup(func() {
+		resume()
+		_ = router.Close()
+		_ = ln.Close()
+		<-accepted
+		if conn != nil {
+			_ = conn.Close()
+		}
+		<-done
+	})
+	spec := &lsp.ServerSpec{
+		Name: "definition-pin-fixture", Languages: []string{"typescript"}, Extensions: []string{".ts"},
+		Connect: &lsp.ConnectSpec{Network: "tcp", Address: ln.Addr().String()},
+	}
+	router.RegisterSpec(spec)
+	helper := BuildResolverLSPHelper(router, spec, root, 1, zap.NewNop())
+
+	type answer struct {
+		path string
+		ok   bool
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		path, _, ok := helper.Definition("main.ts", 1, "target")
+		answered <- answer{path, ok}
+	}()
+	select {
+	case <-entered:
+	case <-t.Context().Done():
+		t.Fatal("Definition never reached the language server")
+	}
+	stats := router.Stats()
+	require.Len(t, stats, 1)
+	assert.Equal(t, 1, stats[0].InUse, "in-flight Definition must pin its server")
+	assert.Zero(t, router.CloseCheckoutWorkspace("typescript", root), "eviction must skip an in-use server")
+	resume()
+	got := <-answered
+	require.True(t, got.ok, "Definition failed after the eviction")
+	require.Equal(t, "main.ts", got.path)
+	require.Zero(t, router.Stats()[0].InUse, "finished Definition must release its pin")
 }

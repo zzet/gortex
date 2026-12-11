@@ -1492,7 +1492,7 @@ func (e *TypeScriptExtractor) emitMethod(m parser.QueryResult, filePath string, 
 	// Each decorator also produces an EdgeAnnotated → annotation node so
 	// agents can query "find all @<X>" without re-deriving the dispatch
 	// rules every time.
-	for sib := def.Node.PrevSibling(); sib != nil && sib.Type() == "decorator"; sib = sib.PrevSibling() {
+	for _, sib := range tsPrecedingDecorators(def.Node) {
 		emitDispatchFromDecorator(sib, src, methodID, filePath, result)
 		emitTSAnnotationEdges([]*sitter.Node{sib}, methodID, filePath, src, result, annotationSeen)
 	}
@@ -1611,7 +1611,7 @@ func (e *TypeScriptExtractor) emitClassProperty(m parser.QueryResult, filePath s
 	// grammar version: as previous siblings in the class body, or as
 	// direct children of the public_field_definition node. Try both
 	// locations.
-	for sib := def.Node.PrevSibling(); sib != nil && sib.Type() == "decorator"; sib = sib.PrevSibling() {
+	for _, sib := range tsPrecedingDecorators(def.Node) {
 		emitTSAnnotationEdges([]*sitter.Node{sib}, id, filePath, src, result, annotationSeen)
 	}
 	for i, _nc := 0, int(def.Node.ChildCount()); i < _nc; i++ {
@@ -2017,6 +2017,24 @@ func tsDecoratorNameAndArgs(dec *sitter.Node, src []byte) (string, string) {
 		}
 	}
 	return "", ""
+}
+
+// tsPrecedingDecorators returns the decorators that precede a class member
+// as siblings in the class body, nearest first. Comments between them and
+// the member (`@Get(':id')`, `// note`, `findOne() {}`) are skipped; any
+// other sibling ends the run.
+func tsPrecedingDecorators(member *sitter.Node) []*sitter.Node {
+	var decs []*sitter.Node
+	for sib := member.PrevSibling(); sib != nil; sib = sib.PrevSibling() {
+		switch sib.Type() {
+		case "decorator":
+			decs = append(decs, sib)
+		case "comment":
+		default:
+			return decs
+		}
+	}
+	return decs
 }
 
 // emitTSAnnotationEdges walks a slice of decorator AST nodes and emits

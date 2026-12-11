@@ -180,9 +180,12 @@ func (j *job) execute(binary, dir string, names []string, slot int, tag string) 
 	return r, parseResults(r.output), err
 }
 
+// retryBatch is a batch that failed without a hard failure. failed names the
+// tests that account for the whole failure; it is empty when the failure
+// cannot be attributed to named tests, and then the whole batch reruns.
 type retryBatch struct {
-	names      []string
-	tag, first string
+	names, failed []string
+	tag, first    string
 }
 
 func completeResults(names []string, results map[string]testResult) bool {
@@ -200,6 +203,27 @@ func anyFailed(results map[string]testResult) bool {
 		}
 	}
 	return false
+}
+
+// clean reports whether a run passed every named test without a hard failure.
+func clean(r processResult, names []string, results map[string]testResult) bool {
+	return r.code == 0 && completeResults(names, results) && !anyFailed(results) && !hardFailure(r.output)
+}
+
+// attributedFailures names the failed tests when they account for the whole
+// failure: every test reported a result and at least one of them failed.
+func attributedFailures(names []string, results map[string]testResult) []string {
+	if !completeResults(names, results) {
+		return nil
+	}
+	failed := []string{}
+	for _, name := range names {
+		if results[name].status == "FAIL" {
+			failed = append(failed, name)
+		}
+	}
+	slices.Sort(failed)
+	return failed
 }
 func (j *job) batchFailure(label, tag string, names []string, results map[string]testResult, r processResult) {
 	missing, failed := 0, 0
@@ -226,25 +250,56 @@ func (j *job) runBatch(label, binary, dir string, names []string, slot int, tag 
 	}
 	j.record(label, results)
 	j.printf("%s [%s] %d tests, exit %d, %.0fs\n", label, tag, len(names), r.code, time.Since(started).Seconds())
-	if r.code == 0 && completeResults(names, results) && !anyFailed(results) && !hardFailure(r.output) {
+	if clean(r, names, results) {
 		return nil, nil
 	}
 	if r.code == 0 || hardFailure(r.output) {
 		j.batchFailure(label, tag, names, results, r)
 		return nil, nil
 	}
-	return &retryBatch{names, tag, r.output}, nil
+	return &retryBatch{names, attributedFailures(names, results), tag, r.output}, nil
 }
+
+// maxSoloReruns caps how many failed tests of one batch rerun one by one.
+const maxSoloReruns = 5
+
+// rerunBatches retries each failed batch once, serially, after the worker
+// pool has drained. When named tests account for the failure, each of them
+// reruns alone; a test that passes alone is reported as flaky with the first
+// attempt's output. Otherwise the whole batch reruns alone.
 func (j *job) rerunBatches(label, binary, dir string, retries []*retryBatch) error {
 	for _, retry := range retries {
 		if retry == nil {
+			continue
+		}
+		// Many failures in one batch point at a broken change, not flakes:
+		// per-test reruns would only add process startups, so the whole
+		// batch reruns once instead.
+		if len(retry.failed) > 0 && len(retry.failed) <= maxSoloReruns {
+			passed := []string{}
+			for i, name := range retry.failed {
+				tag := fmt.Sprintf("%s-rerun-%d", retry.tag, i)
+				names := []string{name}
+				r, results, err := j.execute(binary, dir, names, 0, tag)
+				if err != nil {
+					return err
+				}
+				if clean(r, names, results) {
+					passed = append(passed, name)
+				} else {
+					j.batchFailure(label, tag, names, results, r)
+				}
+			}
+			if len(passed) > 0 {
+				j.markFlaky(label+" "+strings.Join(passed, " "), retry.first)
+			}
 			continue
 		}
 		r, results, err := j.execute(binary, dir, retry.names, 0, retry.tag+"-rerun")
 		if err != nil {
 			return err
 		}
-		if r.code == 0 && completeResults(retry.names, results) && !anyFailed(results) && !hardFailure(r.output) {
+		if clean(r, retry.names, results) {
 			failed := []string{}
 			for name, result := range parseResults(retry.first) {
 				if result.status == "FAIL" {
@@ -312,16 +367,35 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 		}
 		names = filtered
 	}
-	batches, err := planBatches(names, part.Shard, part.Count, 8*j.workers)
+	weights, err := weightsFor(group)
+	if err != nil {
+		return err
+	}
+	batches, err := planBatches(names, part.Shard, part.Count, 8*j.workers, weights)
 	if err != nil {
 		return err
 	}
 	label := fmt.Sprintf("%s%s:%d/%d", group, suffix, part.Shard+1, part.Count)
-	total := 0
+	total, measured, unknown := 0, int64(0), 0
 	for _, batch := range batches {
 		total += len(batch)
+		for _, name := range batch {
+			measured += weights.of(name)
+			if _, ok := weights.ms[name]; !ok {
+				unknown++
+			}
+		}
 	}
-	j.printf("%s: %s runs %d tests in %d batches on %d workers (built in %.0fs)\n", label, pkg, total, len(batches), j.workers, time.Since(started).Seconds())
+	planned := ""
+	if weights.ms != nil {
+		planned = fmt.Sprintf(" (%.0fs by the duration table", float64(measured)/1000)
+		if unknown > 0 {
+			// A stale table weighs new tests at the default; say how many.
+			planned += fmt.Sprintf("; %d tests not in it", unknown)
+		}
+		planned += ")"
+	}
+	j.printf("%s: %s runs %d tests%s in %d batches on %d workers (built in %.0fs)\n", label, pkg, total, planned, len(batches), j.workers, time.Since(started).Seconds())
 	retries := make([]*retryBatch, len(batches))
 	errs := make([]error, len(batches))
 	indices := make(chan int)
@@ -554,14 +628,14 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 	if opts.Partition == darwinRacePartition && (runtime.GOOS != "darwin" || opts.Windows) {
 		return report, fmt.Errorf("indexer-race requires native macOS")
 	}
-	splitGOOS := policy.restCLIBenchGOOS(opts.Target)
+	splitGOOS := policy.targetGOOS(opts.Target)
 	split := opts.SelectionFile != "" && splitGOOS != ""
 	if split && (opts.Partition == "rest" || opts.Partition == restCLIBenchPartition) &&
-		(runtime.GOOS != splitGOOS || opts.Windows) {
+		(runtime.GOOS != splitGOOS || opts.Windows != (splitGOOS == "windows")) {
 		return report, fmt.Errorf("selected %s rest job requires native %s", opts.Target, splitGOOS)
 	}
 	if opts.Partition == restCLIBenchPartition && !split {
-		return report, fmt.Errorf("%s requires a native Linux or macOS selection", restCLIBenchPartition)
+		return report, fmt.Errorf("%s requires a selection for a known target", restCLIBenchPartition)
 	}
 	planner := NewPlanner(opts.Root)
 	planner.Env = baseEnv(opts.Env)
@@ -586,6 +660,10 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 		}
 	}
 	var selected set
+	// Under a selection, a full plan that is not deep (a plain push to main)
+	// skips the bench harness packages, and the Linux rest job skips the
+	// packages the plan job has already tested.
+	filter := restFilter{module: module}
 	if opts.SelectionFile != "" {
 		path := opts.SelectionFile
 		if !filepath.IsAbs(path) {
@@ -609,6 +687,8 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 		if manifest.Mode == "affected" {
 			selected = newSet(names)
 		}
+		filter.skipBench = manifest.Mode == "full" && !manifest.Deep
+		filter.skipPlanJob = policy.targetGOOS(opts.Target) == "linux" && !manifest.Deep
 	} else if opts.Target != "" {
 		return report, fmt.Errorf("a selection target requires --selection")
 	}
@@ -634,27 +714,16 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 	j.printf("partition %s: race=%t workers=%d scratch=%s\n", opts.Partition, opts.Race, opts.Workers, j.scratch)
 	for _, part := range parts {
 		if part.Group == "rest" {
-			rest := []string{}
-			for _, pkg := range packages {
-				if split && restCLIBenchOwns(module, pkg) {
-					continue
-				}
-				if !slices.ContainsFunc([]string{"indexer", "mcp", "store"}, func(group string) bool { return large[group] == pkg }) && (selected == nil || selected.has(pkg)) {
-					rest = append(rest, pkg)
-				}
-			}
+			rest := filter.restPackages(packages, large, selected, split)
+			j.printSkipped(filter, packages, selected, func(pkg string) bool { return !split || !restCLIBenchOwns(module, pkg) })
 			if len(rest) > 0 {
 				if err := j.runRest(rest); err != nil {
 					return report, err
 				}
 			}
 		} else if part.Group == restCLIBenchPartition {
-			owned := []string{}
-			for _, pkg := range packages {
-				if restCLIBenchOwns(module, pkg) && (selected == nil || selected.has(pkg)) {
-					owned = append(owned, pkg)
-				}
-			}
+			owned := filter.cliBenchPackages(packages, selected)
+			j.printSkipped(filter, packages, selected, func(pkg string) bool { return restCLIBenchOwns(module, pkg) })
 			if len(owned) == 0 {
 				return report, fmt.Errorf("selected job has none of its CLI or bench packages")
 			}
@@ -686,4 +755,55 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 		}
 	}
 	return report, nil
+}
+
+// restFilter decides which packages the rest and CLI-and-bench jobs run.
+type restFilter struct {
+	module      string
+	skipBench   bool // a full plan that is not deep: bench harness tests run in deep runs
+	skipPlanJob bool // a non-deep Linux run: the plan job already ran these packages; deep runs keep them for race and coverage
+}
+
+func (f restFilter) skips(pkg string) bool {
+	return f.skipBench && benchHarnessPackage(f.module, pkg) || f.skipPlanJob && planJobPackage(f.module, pkg)
+}
+
+// restPackages lists the rest group's packages: every package outside the
+// large groups (and outside the CLI-and-bench job where it is split off).
+func (f restFilter) restPackages(packages []string, large map[string]string, selected set, split bool) []string {
+	rest := []string{}
+	for _, pkg := range packages {
+		if split && restCLIBenchOwns(f.module, pkg) || f.skips(pkg) {
+			continue
+		}
+		if !slices.ContainsFunc([]string{"indexer", "mcp", "store"}, func(group string) bool { return large[group] == pkg }) && (selected == nil || selected.has(pkg)) {
+			rest = append(rest, pkg)
+		}
+	}
+	return rest
+}
+
+// cliBenchPackages lists the CLI-and-bench job's packages.
+func (f restFilter) cliBenchPackages(packages []string, selected set) []string {
+	owned := []string{}
+	for _, pkg := range packages {
+		if restCLIBenchOwns(f.module, pkg) && !f.skips(pkg) && (selected == nil || selected.has(pkg)) {
+			owned = append(owned, pkg)
+		}
+	}
+	return owned
+}
+
+// printSkipped names the packages a filter leaves out, so a job log shows
+// what ran elsewhere.
+func (j *job) printSkipped(f restFilter, packages []string, selected set, owns func(string) bool) {
+	var skipped []string
+	for _, pkg := range packages {
+		if owns(pkg) && f.skips(pkg) && (selected == nil || selected.has(pkg)) {
+			skipped = append(skipped, pkg)
+		}
+	}
+	if len(skipped) > 0 {
+		j.printf("skipped here (bench harness: deep runs only; plan-job packages: tested in the plan job): %s\n", strings.Join(skipped, " "))
+	}
 }

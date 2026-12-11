@@ -463,3 +463,70 @@ func TestProvider_RegisterCapability_UnknownMethodStillRecorded(t *testing.T) {
 
 	waitForSupports(t, p, unknown, true, registerCapWait)
 }
+
+// TestStaticServerSupports_PythonServers pins the initialize-time gate for
+// the Python servers' real capability shapes. ty (1.3.0) advertises call and
+// type hierarchy plus implementation; pyright (1.1.414) omits type hierarchy
+// and implementation. The sweep must ask only what each server advertised.
+func TestStaticServerSupports_PythonServers(t *testing.T) {
+	gated := []string{
+		"textDocument/hover", "textDocument/definition", "textDocument/references",
+		"textDocument/implementation", "textDocument/prepareCallHierarchy",
+		"callHierarchy/incomingCalls", "textDocument/prepareTypeHierarchy",
+		"typeHierarchy/supertypes", "textDocument/didOpen",
+	}
+	cases := []struct {
+		name    string
+		initRes string
+		absent  map[string]bool
+	}{
+		{
+			name: "ty",
+			initRes: `{"capabilities":{"callHierarchyProvider":true,"definitionProvider":true,` +
+				`"documentSymbolProvider":true,"hoverProvider":true,"implementationProvider":true,` +
+				`"positionEncoding":"utf-16","referencesProvider":true,"renameProvider":{"prepareProvider":true},` +
+				`"textDocumentSync":{"change":2,"openClose":true,"save":{"includeText":false}},` +
+				`"typeHierarchyProvider":true,"workspaceSymbolProvider":true},` +
+				`"serverInfo":{"name":"ty","version":"1.3.0"}}`,
+		},
+		{
+			name: "pyright",
+			initRes: `{"capabilities":{"callHierarchyProvider":true,` +
+				`"definitionProvider":{"workDoneProgress":true},"hoverProvider":{"workDoneProgress":true},` +
+				`"referencesProvider":{"workDoneProgress":true},"textDocumentSync":2}}`,
+			absent: map[string]bool{
+				"textDocument/implementation":       true,
+				"textDocument/prepareTypeHierarchy": true,
+				"typeHierarchy/supertypes":          true,
+			},
+		},
+		{
+			// LSP lets a server answer `false` for a boolean-or-options
+			// capability; that means "not supported", not "advertised".
+			name: "explicit false",
+			initRes: `{"capabilities":{"hoverProvider":true,"definitionProvider":true,` +
+				`"referencesProvider":true,"textDocumentSync":1,"callHierarchyProvider":false,` +
+				`"typeHierarchyProvider":false,"implementationProvider":false}}`,
+			absent: map[string]bool{
+				"textDocument/implementation":       true,
+				"textDocument/prepareCallHierarchy": true,
+				"callHierarchy/incomingCalls":       true,
+				"textDocument/prepareTypeHierarchy": true,
+				"typeHierarchy/supertypes":          true,
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var res InitializeResult
+			require.NoError(t, json.Unmarshal([]byte(tc.initRes), &res))
+			p := NewProvider("fake-lsp", nil, []string{"python"}, false, 0, zap.NewNop())
+			p.capsMu.Lock()
+			p.caps = res.Capabilities
+			p.capsMu.Unlock()
+			for _, m := range gated {
+				assert.Equal(t, !tc.absent[m], p.Supports(m), "Supports(%s)", m)
+			}
+		})
+	}
+}

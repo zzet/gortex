@@ -225,6 +225,7 @@ func parkExactCall(e *graph.Edge) bool {
 	if local == "" {
 		return false
 	}
+	graph.RecordParkedPrevTo(e)
 	e.CrossRepo = false
 	delete(e.Meta, "resolution")
 	e.Origin, e.Tier, e.ConfidenceLabel, e.Confidence = "", "", "", 0
@@ -592,7 +593,7 @@ func (idx *Indexer) parkModuleDependents(deltas []jsModuleDelta, priorForwarders
 			}
 		}
 	}
-	batch.recordDropped(graph.ApplyEdgeReindexes(idx.graph, moves))
+	batch.recordDropped(idx.applyParkingReindexes(moves))
 	return appendUniqueSorted(nil, callers...)
 }
 

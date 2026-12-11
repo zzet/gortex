@@ -31,8 +31,9 @@ type ConfigManager struct {
 	// `.gitignore` file. Populated by LoadWorkspaceConfig regardless of
 	// whether `.gortex.yaml` exists, so a repo without workspace config
 	// still gets gitignore-respecting behaviour.
-	workspacePaths map[string]string
-	mu             sync.RWMutex
+	mappedWorktrees sync.Map // resolved working tree -> configured bare root
+	workspacePaths  map[string]string
+	mu              sync.RWMutex
 	// revision is a monotonically increasing epoch for immutable views built
 	// from global and per-repo config. Readers can cache those views and pay
 	// only an atomic load until configuration state actually changes.
@@ -838,6 +839,16 @@ func (cm *ConfigManager) effectiveExcludeForRoot(repoPrefix, root string) []stri
 	return cm.effectiveExclude(repoPrefix, gc, ws, repoPath, root, nil)
 }
 
+// SetMappedWorktree keeps the configured entry's exclude list when Git supplies a different source root.
+func (cm *ConfigManager) SetMappedWorktree(configuredRoot, previous, current string) {
+	if previous != "" && previous != current {
+		cm.mappedWorktrees.CompareAndDelete(filepath.Clean(previous), configuredRoot)
+	}
+	if current != "" {
+		cm.mappedWorktrees.Store(filepath.Clean(current), configuredRoot)
+	}
+}
+
 func (cm *ConfigManager) effectiveExclude(repoPrefix string, gc *GlobalConfig, ws *Config, repoPath, root string, lookup RepoPathLookup) []string {
 	respect := shouldRespectGitignore(ws)
 	var chain []gitignoreLayer
@@ -848,8 +859,13 @@ func (cm *ConfigManager) effectiveExclude(repoPrefix string, gc *GlobalConfig, w
 			chain = cm.excludeCache.chain(repoPath)
 		}
 	}
+	mappedRoot, _ := cm.mappedWorktrees.Load(repoPath)
+	cacheRoot := repoPath
+	if mappedRoot != nil {
+		cacheRoot += "\x00" + mappedRoot.(string)
+	}
 	if root == "" && lookup == nil {
-		if m, ok := cm.excludeCache.lookupMerged(repoPrefix, gc, ws, repoPath, respect, chain); ok {
+		if m, ok := cm.excludeCache.lookupMerged(repoPrefix, gc, ws, cacheRoot, respect, chain); ok {
 			return m
 		}
 	}
@@ -883,6 +899,11 @@ func (cm *ConfigManager) effectiveExclude(repoPrefix string, gc *GlobalConfig, w
 		} else {
 			entry = gc.FindRepoByPrefix(repoPrefix)
 		}
+		if entry == nil && mappedRoot != nil {
+			if mapped := cm.repoPathLookup(gc)(mappedRoot.(string)); mapped != nil && ResolvePrefix(*mapped) == repoPrefix {
+				entry = mapped
+			}
+		}
 		if entry != nil {
 			out = append(out, entry.Exclude...)
 		}
@@ -902,7 +923,7 @@ func (cm *ConfigManager) effectiveExclude(repoPrefix string, gc *GlobalConfig, w
 	// array the cache hands to every reader.
 	out = out[:len(out):len(out)]
 	if root == "" && lookup == nil {
-		cm.excludeCache.storeMerged(repoPrefix, gc, ws, repoPath, respect, chain, out)
+		cm.excludeCache.storeMerged(repoPrefix, gc, ws, cacheRoot, respect, chain, out)
 	}
 	return out
 }

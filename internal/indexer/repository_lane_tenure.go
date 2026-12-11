@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/zzet/gortex/internal/reach"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // repositoryLaneUndeclared is the kind reported for a lane tenant that named
@@ -59,19 +60,33 @@ func (c *repositoryMutationCoordinator) noteLaneWait(batch, lane int) {
 	c.mu.Unlock()
 }
 
-// beginLaneTenureLocked records holder as the lane's tenant from now on, the
-// caller having just taken the lane token. waited says the caller was counted
-// as waiting for the lane. c.mu is held.
-func (c *repositoryMutationCoordinator) beginLaneTenureLocked(holder OutputMutationEntry, waited bool) {
-	if waited {
-		c.laneTelemetry.laneWaiting--
+// repositoryLaneClass is the metric class of a lane tenant. The point patch
+// is the entry every primary edit takes, so it is the interactive class;
+// every other tenant is background. The lane cannot yet tell an edit's point
+// patch from one an external file event raised, so both count as interactive.
+func repositoryLaneClass(holder OutputMutationEntry) string {
+	if holder == OutputEntryWatcherPatchGraph {
+		return viewmetrics.LaneClassInteractive
 	}
-	c.laneTelemetry.tenant = repositoryLaneTenure{holder: holder, since: time.Now()}
+	return viewmetrics.LaneClassBackground
 }
 
-func (c *repositoryMutationCoordinator) beginLaneTenure(holder OutputMutationEntry, waited bool) {
+// beginLaneTenureLocked records holder as the lane's tenant from now on, the
+// caller having just taken the lane token. waitingSince is when the caller
+// was counted as waiting for the lane, zero for a caller that never waited;
+// its wait is observed by class. c.mu is held.
+func (c *repositoryMutationCoordinator) beginLaneTenureLocked(holder OutputMutationEntry, waitingSince time.Time) {
+	now := time.Now()
+	if !waitingSince.IsZero() {
+		c.laneTelemetry.laneWaiting--
+		viewmetrics.Observe(viewmetrics.RepositoryLaneWaitSeconds, now.Sub(waitingSince), repositoryLaneClass(holder))
+	}
+	c.laneTelemetry.tenant = repositoryLaneTenure{holder: holder, since: now}
+}
+
+func (c *repositoryMutationCoordinator) beginLaneTenure(holder OutputMutationEntry, waitingSince time.Time) {
 	c.mu.Lock()
-	c.beginLaneTenureLocked(holder, waited)
+	c.beginLaneTenureLocked(holder, waitingSince)
 	c.mu.Unlock()
 }
 
@@ -87,6 +102,7 @@ func (c *repositoryMutationCoordinator) endLaneTenure() {
 	tenure := lt.tenant
 	tenure.held = time.Since(tenure.since)
 	lt.tenant, lt.last = repositoryLaneTenure{}, tenure
+	viewmetrics.Observe(viewmetrics.RepositoryLaneHoldSeconds, tenure.held, repositoryLaneClass(tenure.holder))
 	if lt.tenuresByKind == nil {
 		lt.tenuresByKind = make(map[OutputMutationEntry]*repositoryLaneKindTotals)
 	}

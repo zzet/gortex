@@ -389,6 +389,9 @@
                       "read_metadata_state": {
                         "type": "string"
                       },
+                      "read_summary_empty": {
+                        "type": "boolean"
+                      },
                       "redial_ns": {
                         "type": "integer"
                       },
@@ -6720,6 +6723,769 @@
                               "type": "null"
                             }
                           ]
+                        },
+                        "summary_by_checkout_role": {
+                          "additionalProperties": {
+                            "anyOf": [
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "accounting_states": {
+                                    "additionalProperties": {
+                                      "type": "integer"
+                                    },
+                                    "type": [
+                                      "object",
+                                      "null"
+                                    ]
+                                  },
+                                  "accounting_unavailable": {
+                                    "additionalProperties": {
+                                      "type": "integer"
+                                    },
+                                    "type": [
+                                      "object",
+                                      "null"
+                                    ]
+                                  },
+                                  "busy_refusals": {
+                                    "additionalProperties": {
+                                      "type": "integer"
+                                    },
+                                    "type": [
+                                      "object",
+                                      "null"
+                                    ]
+                                  },
+                                  "deadline_reasons": {
+                                    "additionalProperties": {
+                                      "type": "integer"
+                                    },
+                                    "type": [
+                                      "object",
+                                      "null"
+                                    ]
+                                  },
+                                  "measures": {
+                                    "additionalProperties": {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "bootstrap_resamples": {
+                                          "type": "integer"
+                                        },
+                                        "censored": {
+                                          "type": "integer"
+                                        },
+                                        "count": {
+                                          "type": "integer"
+                                        },
+                                        "max": {
+                                          "additionalProperties": false,
+                                          "properties": {
+                                            "reason": {
+                                              "type": "string"
+                                            },
+                                            "unit": {
+                                              "type": "string"
+                                            },
+                                            "value": {
+                                              "anyOf": [
+                                                {
+                                                  "type": "number"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ]
+                                            }
+                                          },
+                                          "required": [
+                                            "value",
+                                            "unit",
+                                            "reason"
+                                          ],
+                                          "type": "object"
+                                        },
+                                        "not_applicable": {
+                                          "type": "integer"
+                                        },
+                                        "p50": {
+                                          "additionalProperties": false,
+                                          "properties": {
+                                            "reason": {
+                                              "type": "string"
+                                            },
+                                            "unit": {
+                                              "type": "string"
+                                            },
+                                            "value": {
+                                              "anyOf": [
+                                                {
+                                                  "type": "number"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ]
+                                            }
+                                          },
+                                          "required": [
+                                            "value",
+                                            "unit",
+                                            "reason"
+                                          ],
+                                          "type": "object"
+                                        },
+                                        "p50_ci95": {
+                                          "additionalProperties": false,
+                                          "properties": {
+                                            "high": {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "reason": {
+                                                  "type": "string"
+                                                },
+                                                "unit": {
+                                                  "type": "string"
+                                                },
+                                                "value": {
+                                                  "anyOf": [
+                                                    {
+                                                      "type": "number"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                }
+                                              },
+                                              "required": [
+                                                "value",
+                                                "unit",
+                                                "reason"
+                                              ],
+                                              "type": "object"
+                                            },
+                                            "low": {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "reason": {
+                                                  "type": "string"
+                                                },
+                                                "unit": {
+                                                  "type": "string"
+                                                },
+                                                "value": {
+                                                  "anyOf": [
+                                                    {
+                                                      "type": "number"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                }
+                                              },
+                                              "required": [
+                                                "value",
+                                                "unit",
+                                                "reason"
+                                              ],
+                                              "type": "object"
+                                            }
+                                          },
+                                          "required": [
+                                            "low",
+                                            "high"
+                                          ],
+                                          "type": "object"
+                                        },
+                                        "p95": {
+                                          "additionalProperties": false,
+                                          "properties": {
+                                            "reason": {
+                                              "type": "string"
+                                            },
+                                            "unit": {
+                                              "type": "string"
+                                            },
+                                            "value": {
+                                              "anyOf": [
+                                                {
+                                                  "type": "number"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ]
+                                            }
+                                          },
+                                          "required": [
+                                            "value",
+                                            "unit",
+                                            "reason"
+                                          ],
+                                          "type": "object"
+                                        },
+                                        "p95_ci95": {
+                                          "additionalProperties": false,
+                                          "properties": {
+                                            "high": {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "reason": {
+                                                  "type": "string"
+                                                },
+                                                "unit": {
+                                                  "type": "string"
+                                                },
+                                                "value": {
+                                                  "anyOf": [
+                                                    {
+                                                      "type": "number"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                }
+                                              },
+                                              "required": [
+                                                "value",
+                                                "unit",
+                                                "reason"
+                                              ],
+                                              "type": "object"
+                                            },
+                                            "low": {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "reason": {
+                                                  "type": "string"
+                                                },
+                                                "unit": {
+                                                  "type": "string"
+                                                },
+                                                "value": {
+                                                  "anyOf": [
+                                                    {
+                                                      "type": "number"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                }
+                                              },
+                                              "required": [
+                                                "value",
+                                                "unit",
+                                                "reason"
+                                              ],
+                                              "type": "object"
+                                            }
+                                          },
+                                          "required": [
+                                            "low",
+                                            "high"
+                                          ],
+                                          "type": "object"
+                                        },
+                                        "p99": {
+                                          "additionalProperties": false,
+                                          "properties": {
+                                            "reason": {
+                                              "type": "string"
+                                            },
+                                            "unit": {
+                                              "type": "string"
+                                            },
+                                            "value": {
+                                              "anyOf": [
+                                                {
+                                                  "type": "number"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ]
+                                            }
+                                          },
+                                          "required": [
+                                            "value",
+                                            "unit",
+                                            "reason"
+                                          ],
+                                          "type": "object"
+                                        },
+                                        "p99_ci95": {
+                                          "additionalProperties": false,
+                                          "properties": {
+                                            "high": {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "reason": {
+                                                  "type": "string"
+                                                },
+                                                "unit": {
+                                                  "type": "string"
+                                                },
+                                                "value": {
+                                                  "anyOf": [
+                                                    {
+                                                      "type": "number"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                }
+                                              },
+                                              "required": [
+                                                "value",
+                                                "unit",
+                                                "reason"
+                                              ],
+                                              "type": "object"
+                                            },
+                                            "low": {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "reason": {
+                                                  "type": "string"
+                                                },
+                                                "unit": {
+                                                  "type": "string"
+                                                },
+                                                "value": {
+                                                  "anyOf": [
+                                                    {
+                                                      "type": "number"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                }
+                                              },
+                                              "required": [
+                                                "value",
+                                                "unit",
+                                                "reason"
+                                              ],
+                                              "type": "object"
+                                            }
+                                          },
+                                          "required": [
+                                            "low",
+                                            "high"
+                                          ],
+                                          "type": "object"
+                                        }
+                                      },
+                                      "required": [
+                                        "count",
+                                        "censored",
+                                        "not_applicable",
+                                        "p50",
+                                        "p95",
+                                        "p99",
+                                        "max",
+                                        "p50_ci95",
+                                        "p95_ci95",
+                                        "p99_ci95",
+                                        "bootstrap_resamples"
+                                      ],
+                                      "type": "object"
+                                    },
+                                    "type": [
+                                      "object",
+                                      "null"
+                                    ]
+                                  },
+                                  "offered": {
+                                    "type": "integer"
+                                  },
+                                  "outcomes": {
+                                    "additionalProperties": {
+                                      "type": "integer"
+                                    },
+                                    "type": [
+                                      "object",
+                                      "null"
+                                    ]
+                                  },
+                                  "readback_pending": {
+                                    "additionalProperties": {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "count": {
+                                          "type": "integer"
+                                        },
+                                        "first_exact_ms": {
+                                          "additionalProperties": false,
+                                          "properties": {
+                                            "bootstrap_resamples": {
+                                              "type": "integer"
+                                            },
+                                            "censored": {
+                                              "type": "integer"
+                                            },
+                                            "count": {
+                                              "type": "integer"
+                                            },
+                                            "max": {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "reason": {
+                                                  "type": "string"
+                                                },
+                                                "unit": {
+                                                  "type": "string"
+                                                },
+                                                "value": {
+                                                  "anyOf": [
+                                                    {
+                                                      "type": "number"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                }
+                                              },
+                                              "required": [
+                                                "value",
+                                                "unit",
+                                                "reason"
+                                              ],
+                                              "type": "object"
+                                            },
+                                            "not_applicable": {
+                                              "type": "integer"
+                                            },
+                                            "p50": {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "reason": {
+                                                  "type": "string"
+                                                },
+                                                "unit": {
+                                                  "type": "string"
+                                                },
+                                                "value": {
+                                                  "anyOf": [
+                                                    {
+                                                      "type": "number"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                }
+                                              },
+                                              "required": [
+                                                "value",
+                                                "unit",
+                                                "reason"
+                                              ],
+                                              "type": "object"
+                                            },
+                                            "p50_ci95": {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "high": {
+                                                  "additionalProperties": false,
+                                                  "properties": {
+                                                    "reason": {
+                                                      "type": "string"
+                                                    },
+                                                    "unit": {
+                                                      "type": "string"
+                                                    },
+                                                    "value": {
+                                                      "anyOf": [
+                                                        {
+                                                          "type": "number"
+                                                        },
+                                                        {
+                                                          "type": "null"
+                                                        }
+                                                      ]
+                                                    }
+                                                  },
+                                                  "required": [
+                                                    "value",
+                                                    "unit",
+                                                    "reason"
+                                                  ],
+                                                  "type": "object"
+                                                },
+                                                "low": {
+                                                  "additionalProperties": false,
+                                                  "properties": {
+                                                    "reason": {
+                                                      "type": "string"
+                                                    },
+                                                    "unit": {
+                                                      "type": "string"
+                                                    },
+                                                    "value": {
+                                                      "anyOf": [
+                                                        {
+                                                          "type": "number"
+                                                        },
+                                                        {
+                                                          "type": "null"
+                                                        }
+                                                      ]
+                                                    }
+                                                  },
+                                                  "required": [
+                                                    "value",
+                                                    "unit",
+                                                    "reason"
+                                                  ],
+                                                  "type": "object"
+                                                }
+                                              },
+                                              "required": [
+                                                "low",
+                                                "high"
+                                              ],
+                                              "type": "object"
+                                            },
+                                            "p95": {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "reason": {
+                                                  "type": "string"
+                                                },
+                                                "unit": {
+                                                  "type": "string"
+                                                },
+                                                "value": {
+                                                  "anyOf": [
+                                                    {
+                                                      "type": "number"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                }
+                                              },
+                                              "required": [
+                                                "value",
+                                                "unit",
+                                                "reason"
+                                              ],
+                                              "type": "object"
+                                            },
+                                            "p95_ci95": {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "high": {
+                                                  "additionalProperties": false,
+                                                  "properties": {
+                                                    "reason": {
+                                                      "type": "string"
+                                                    },
+                                                    "unit": {
+                                                      "type": "string"
+                                                    },
+                                                    "value": {
+                                                      "anyOf": [
+                                                        {
+                                                          "type": "number"
+                                                        },
+                                                        {
+                                                          "type": "null"
+                                                        }
+                                                      ]
+                                                    }
+                                                  },
+                                                  "required": [
+                                                    "value",
+                                                    "unit",
+                                                    "reason"
+                                                  ],
+                                                  "type": "object"
+                                                },
+                                                "low": {
+                                                  "additionalProperties": false,
+                                                  "properties": {
+                                                    "reason": {
+                                                      "type": "string"
+                                                    },
+                                                    "unit": {
+                                                      "type": "string"
+                                                    },
+                                                    "value": {
+                                                      "anyOf": [
+                                                        {
+                                                          "type": "number"
+                                                        },
+                                                        {
+                                                          "type": "null"
+                                                        }
+                                                      ]
+                                                    }
+                                                  },
+                                                  "required": [
+                                                    "value",
+                                                    "unit",
+                                                    "reason"
+                                                  ],
+                                                  "type": "object"
+                                                }
+                                              },
+                                              "required": [
+                                                "low",
+                                                "high"
+                                              ],
+                                              "type": "object"
+                                            },
+                                            "p99": {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "reason": {
+                                                  "type": "string"
+                                                },
+                                                "unit": {
+                                                  "type": "string"
+                                                },
+                                                "value": {
+                                                  "anyOf": [
+                                                    {
+                                                      "type": "number"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                }
+                                              },
+                                              "required": [
+                                                "value",
+                                                "unit",
+                                                "reason"
+                                              ],
+                                              "type": "object"
+                                            },
+                                            "p99_ci95": {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "high": {
+                                                  "additionalProperties": false,
+                                                  "properties": {
+                                                    "reason": {
+                                                      "type": "string"
+                                                    },
+                                                    "unit": {
+                                                      "type": "string"
+                                                    },
+                                                    "value": {
+                                                      "anyOf": [
+                                                        {
+                                                          "type": "number"
+                                                        },
+                                                        {
+                                                          "type": "null"
+                                                        }
+                                                      ]
+                                                    }
+                                                  },
+                                                  "required": [
+                                                    "value",
+                                                    "unit",
+                                                    "reason"
+                                                  ],
+                                                  "type": "object"
+                                                },
+                                                "low": {
+                                                  "additionalProperties": false,
+                                                  "properties": {
+                                                    "reason": {
+                                                      "type": "string"
+                                                    },
+                                                    "unit": {
+                                                      "type": "string"
+                                                    },
+                                                    "value": {
+                                                      "anyOf": [
+                                                        {
+                                                          "type": "number"
+                                                        },
+                                                        {
+                                                          "type": "null"
+                                                        }
+                                                      ]
+                                                    }
+                                                  },
+                                                  "required": [
+                                                    "value",
+                                                    "unit",
+                                                    "reason"
+                                                  ],
+                                                  "type": "object"
+                                                }
+                                              },
+                                              "required": [
+                                                "low",
+                                                "high"
+                                              ],
+                                              "type": "object"
+                                            }
+                                          },
+                                          "required": [
+                                            "count",
+                                            "censored",
+                                            "not_applicable",
+                                            "p50",
+                                            "p95",
+                                            "p99",
+                                            "max",
+                                            "p50_ci95",
+                                            "p95_ci95",
+                                            "p99_ci95",
+                                            "bootstrap_resamples"
+                                          ],
+                                          "type": "object"
+                                        },
+                                        "rereads": {
+                                          "type": "integer"
+                                        }
+                                      },
+                                      "required": [
+                                        "count",
+                                        "rereads",
+                                        "first_exact_ms"
+                                      ],
+                                      "type": "object"
+                                    },
+                                    "type": [
+                                      "object",
+                                      "null"
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "offered",
+                                  "outcomes",
+                                  "measures"
+                                ],
+                                "type": "object"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "type": [
+                            "object",
+                            "null"
+                          ]
                         }
                       },
                       "required": [
@@ -6906,6 +7672,16 @@
                     "properties": {
                       "busy_refusals": {
                         "type": "integer"
+                      },
+                      "empty_summaries": {
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       },
                       "errors": {
                         "additionalProperties": {
@@ -7126,6 +7902,16 @@
                       "busy_refusals": {
                         "type": "integer"
                       },
+                      "empty_summaries": {
+                        "anyOf": [
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "errors": {
                         "additionalProperties": {
                           "type": "integer"
@@ -7325,6 +8111,234 @@
                       "product_expired"
                     ],
                     "type": "object"
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "tools_by_checkout_role": {
+                  "additionalProperties": {
+                    "additionalProperties": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "busy_refusals": {
+                          "type": "integer"
+                        },
+                        "empty_summaries": {
+                          "anyOf": [
+                            {
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "errors": {
+                          "additionalProperties": {
+                            "type": "integer"
+                          },
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        },
+                        "expected_refusals": {
+                          "type": "integer"
+                        },
+                        "harness_incomplete": {
+                          "type": "integer"
+                        },
+                        "latency_ms": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "count": {
+                              "type": "integer"
+                            },
+                            "max": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "reason": {
+                                  "type": "string"
+                                },
+                                "unit": {
+                                  "type": "string"
+                                },
+                                "value": {
+                                  "anyOf": [
+                                    {
+                                      "type": "number"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "value",
+                                "unit",
+                                "reason"
+                              ],
+                              "type": "object"
+                            },
+                            "p50": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "reason": {
+                                  "type": "string"
+                                },
+                                "unit": {
+                                  "type": "string"
+                                },
+                                "value": {
+                                  "anyOf": [
+                                    {
+                                      "type": "number"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "value",
+                                "unit",
+                                "reason"
+                              ],
+                              "type": "object"
+                            },
+                            "p95": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "reason": {
+                                  "type": "string"
+                                },
+                                "unit": {
+                                  "type": "string"
+                                },
+                                "value": {
+                                  "anyOf": [
+                                    {
+                                      "type": "number"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "value",
+                                "unit",
+                                "reason"
+                              ],
+                              "type": "object"
+                            },
+                            "p99": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "reason": {
+                                  "type": "string"
+                                },
+                                "unit": {
+                                  "type": "string"
+                                },
+                                "value": {
+                                  "anyOf": [
+                                    {
+                                      "type": "number"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "value",
+                                "unit",
+                                "reason"
+                              ],
+                              "type": "object"
+                            }
+                          },
+                          "required": [
+                            "count",
+                            "p50",
+                            "p95",
+                            "p99",
+                            "max"
+                          ],
+                          "type": "object"
+                        },
+                        "partial_pending": {
+                          "anyOf": [
+                            {
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "phase_censored": {
+                          "type": "integer"
+                        },
+                        "product_expired": {
+                          "type": "integer"
+                        },
+                        "retryable_refusals": {
+                          "type": "integer"
+                        },
+                        "successes": {
+                          "type": "integer"
+                        },
+                        "successful_calls_per_second": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "reason": {
+                              "type": "string"
+                            },
+                            "unit": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "anyOf": [
+                                {
+                                  "type": "number"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "value",
+                            "unit",
+                            "reason"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "latency_ms",
+                        "successful_calls_per_second",
+                        "successes",
+                        "busy_refusals",
+                        "errors",
+                        "phase_censored",
+                        "product_expired"
+                      ],
+                      "type": "object"
+                    },
+                    "type": [
+                      "object",
+                      "null"
+                    ]
                   },
                   "type": [
                     "object",

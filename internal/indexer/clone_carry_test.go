@@ -7,6 +7,9 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 )
@@ -124,4 +127,69 @@ func TestSimilarityRowCarriesTheDeferralTokenOnlyForChangedBodies(t *testing.T) 
 	if got := similarityReason(t, report); got != graphview.ReasonDeferredToFollowup {
 		t.Fatalf("similarity reason %q with changed bodies %v, want the deferral token", got, report.ChangedBodyFiles)
 	}
+}
+
+// Deleting a file and re-adding it unchanged must leave its clone corpus rows
+// and node signatures equal to a clean cold build, and a later unrelated save
+// must keep them that way.
+func TestCloneCarryIncrementalReadd(t *testing.T) {
+	t.Setenv("GORTEX_SHADOW_MAX_FILES", "0")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.go")
+	other := filepath.Join(dir, "other.go")
+	writeFile(t, path, cloneRepoSource)
+	writeFile(t, other, "package main\nfunc Other() {}\n")
+	store := newFTSStore(t)
+	_, err := newTestIndexer(store).Index(dir)
+	require.NoError(t, err)
+	require.Len(t, similarToEdges(store), 2)
+	cold := cloneCarryCorpus(t, store)
+	require.Len(t, cold, 3)
+	for _, row := range cold {
+		require.True(t, row.Finalized)
+		require.NotEmpty(t, row.Signature)
+		require.Positive(t, row.TokenCount)
+	}
+
+	// Fresh incremental indexers delete, then re-add, the unchanged file.
+	require.NoError(t, os.Remove(path))
+	result, err := newTestIndexer(store).IncrementalReindexPaths(dir, nil)
+	require.NoError(t, err)
+	require.Empty(t, result.FailedFiles)
+	require.Equal(t, 1, result.DeletedFileCount)
+	require.Nil(t, store.GetNode("main.go::processItems"))
+	writeFile(t, path, cloneRepoSource)
+	result, err = newTestIndexer(store).IncrementalReindexPaths(dir, nil)
+	require.NoError(t, err)
+	require.Empty(t, result.FailedFiles)
+
+	requireCorpus := func() {
+		t.Helper()
+		require.Equal(t, cold, cloneCarryCorpus(t, store))
+		for _, row := range cold {
+			node := store.GetNode(row.NodeID)
+			require.NotNil(t, node)
+			require.Equal(t, row.Signature, node.Meta[cloneSigMetaKey], row.NodeID)
+		}
+	}
+	clean := newFTSStore(t)
+	_, err = newTestIndexer(clean).Index(dir)
+	require.NoError(t, err)
+	require.Equal(t, cold, cloneCarryCorpus(t, clean))
+	requireCorpus()
+
+	// A later save of an unrelated file keeps every restored row and signature.
+	bumpMtime(t, other, "package main\nfunc Other() { println(1) }\n")
+	result, err = newTestIndexer(store).IncrementalReindexPaths(dir, nil)
+	require.NoError(t, err)
+	require.Empty(t, result.FailedFiles)
+	requireCorpus()
+}
+
+func cloneCarryCorpus(t *testing.T, store graph.Store) []graph.CloneCorpusRow {
+	t.Helper()
+	rows, err := store.(graph.CloneCorpusPager).CloneCorpusPage("", "", 10)
+	require.NoError(t, err)
+	require.Less(t, len(rows), 10, "fixture must fit in one corpus page")
+	return rows
 }

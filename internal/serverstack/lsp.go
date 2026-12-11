@@ -214,8 +214,8 @@ func csharpResolverHelperEnabled() bool {
 func BuildResolverLSPHelper(router *lsp.Router, spec *lsp.ServerSpec, absRoot string, poolSize int, logger *zap.Logger) *lsp.ResolverHelper {
 	if poolSize <= 1 {
 		return lsp.NewLazyResolverHelper(
-			func() (*lsp.Provider, error) {
-				return router.ForSpecWorkspace(spec, absRoot)
+			func() (*lsp.Provider, func(), error) {
+				return router.AcquireSpecWorkspace(spec, absRoot)
 			},
 			absRoot,
 			spec.Extensions,
@@ -266,7 +266,11 @@ func BuildResolverLSPHelperForRepo(router *lsp.Router, absRoot string, poolSize 
 	}
 
 	add(tsSpec, router.SpecAvailable(tsSpec))
-	add(preferredSpecName(router.Available, ".py"), RepoLikelyHasPythonIntent(absRoot))
+	// Python skips a server left out by GORTEX_LSP_DISABLE, or one the build
+	// trust gate would refuse in this repository, for the next one.
+	if py := router.SpecForExtensionWorkspace(".py", absRoot); py != nil {
+		add(py.Name, router.SpecAvailable(py.Name) && RepoLikelyHasPythonIntent(absRoot))
+	}
 	// C# is opt-in (CSharpResolverEnv): the Roslyn workspace load behind the
 	// helper is far heavier than the TS/Python servers'.
 	add(preferredSpecName(router.Available, ".cs"),
@@ -278,7 +282,7 @@ func BuildResolverLSPHelperForRepo(router *lsp.Router, absRoot string, poolSize 
 // preferredSpecName returns the name of the highest-priority registered
 // spec covering ext that the given availability check reports live, so
 // resolve-time helpers agree with the registry's routing preference
-// (tsgo over typescript-language-server, pyright over pyrefly). Falls
+// (tsgo over typescript-language-server). Falls
 // back to the priority winner when none is available — the caller
 // re-checks availability and skips registration anyway.
 func preferredSpecName(available func(*lsp.ServerSpec) bool, ext string) string {

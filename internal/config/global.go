@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -140,8 +141,23 @@ type GlobalConfig struct {
 	// write a repository.
 	LSP GlobalLSPConfig `mapstructure:"lsp" yaml:"lsp,omitempty"`
 
+	// ConfigID identifies one copy of the file. A save that creates the file
+	// writes a new one and every other save keeps it, so a long-lived instance
+	// can tell a file deleted and recreated since it loaded from one another
+	// process edited. Not meant to be edited by hand.
+	ConfigID string `mapstructure:"config_id" yaml:"config_id,omitempty"`
+
 	// configPath stores the file path used for Save(). Set by LoadGlobal or SetConfigPath.
 	configPath string `yaml:"-"`
+	// loadedPath and loadedYAML record the canonical YAML view of this
+	// GlobalConfig at LoadGlobal (or its most recent successful Save), enabling
+	// Save() to 3-way merge against concurrent cross-process edits.
+	loadedPath string         `yaml:"-"`
+	loadedYAML map[string]any `yaml:"-"`
+	// buildTrustSet records an explicit lsp.build_trust change made through
+	// SetLSPBuildTrust since the last successful Save. Only such a change is
+	// written when config.yaml is missing at save time; see Save.
+	buildTrustSet bool
 	// repoRevision invalidates ConfigManager's root lookup after list edits.
 	repoRevision uint64
 	// view is the published, immutable copy of Repos, Projects and
@@ -402,6 +418,7 @@ var knownGlobalTopLevelKeys = map[string]bool{
 	"projects": true, "repos": true, "active_project": true,
 	"exclude": true, "llm": true, "embedding": true, "mcp": true,
 	"daemon": true, "review": true, "semantic": true, "lsp": true,
+	"config_id": true,
 }
 
 // UnknownGlobalKeys returns the top-level keys present in the global config file
@@ -544,6 +561,8 @@ func LoadGlobal(configPath ...string) (*GlobalConfig, error) {
 	if err != nil {
 		if os.IsNotExist(err) {
 			// Absent GlobalConfig is not an error — return empty struct.
+			gc.loadedPath = path
+			gc.loadedYAML = map[string]any{}
 			globalConfigMu.Lock()
 			gc.publishRepoViewLocked()
 			globalConfigMu.Unlock()
@@ -560,19 +579,34 @@ func LoadGlobal(configPath ...string) (*GlobalConfig, error) {
 		return nil, err
 	}
 	gc.configPath = path
+	if _, canonMap, cerr := marshalGlobalConfigToMap(gc); cerr == nil {
+		gc.loadedPath = path
+		gc.loadedYAML = canonMap
+	}
 	globalConfigMu.Lock()
 	gc.publishRepoViewLocked()
 	globalConfigMu.Unlock()
 	return gc, nil
 }
 
-// SetConfigPath overrides the file path used by Save().
+// SetConfigPath overrides the file path used by Save(). It takes the save
+// lock, so a save running on another goroutine sees either path, never a
+// torn write.
 func (gc *GlobalConfig) SetConfigPath(path string) {
+	globalConfigMu.Lock()
+	defer globalConfigMu.Unlock()
 	gc.configPath = path
 }
 
 // ConfigPath returns the file path used by Save().
 func (gc *GlobalConfig) ConfigPath() string {
+	globalConfigMu.Lock()
+	defer globalConfigMu.Unlock()
+	return gc.configPathLocked()
+}
+
+// configPathLocked is ConfigPath for callers holding globalConfigMu.
+func (gc *GlobalConfig) configPathLocked() string {
 	if gc.configPath == "" {
 		return DefaultGlobalConfigPath()
 	}
@@ -580,7 +614,29 @@ func (gc *GlobalConfig) ConfigPath() string {
 }
 
 // Save writes the GlobalConfig to disk, creating the directory if needed.
-// Uses a file-level mutex to prevent concurrent writes.
+//
+// Saves are serialised both in-process (globalConfigMu) and across processes
+// via a sidecar lock file (config.yaml.lock). Under the lock, Save re-reads
+// the current on-disk file and performs a 3-way merge against the snapshot
+// captured at LoadGlobal (or this instance's previous Save) before atomically
+// replacing config.yaml, so concurrent CLI/daemon writes never drop keys or
+// entries written by another process.
+//
+// A config.yaml missing at save time was deleted by the user, which resets
+// build trust: the save writes the repo roster and the other settings back,
+// but not the lsp.build_trust entries this instance loaded from the file (it
+// drops them in memory too). Entries it added or changed since are kept, and
+// a change made through SetLSPBuildTrust (an explicit user command) since the
+// last save is written in full. A file recreated by another process since
+// this instance loaded (its config_id differs) is merged the same way: the
+// roster and other settings merge as if nothing had been loaded, so they are
+// kept alongside the new file's, while lsp.build_trust still merges against
+// the loaded trust, which the deletion removed.
+//
+// Reload note: lsp.build_trust is re-read live from config.yaml by the daemon;
+// tracked-repo and exclude changes are applied on `gortex daemon reload`;
+// process-startup policy such as daemon.http_addr or daemon.memory_limit takes
+// effect on daemon restart.
 func (gc *GlobalConfig) Save() error {
 	globalConfigMu.Lock()
 	defer globalConfigMu.Unlock()
@@ -591,19 +647,103 @@ func (gc *GlobalConfig) Save() error {
 	return saveGlobalConfigLocked(gc)
 }
 
-func saveGlobalConfigLocked(gc *GlobalConfig) error {
-	path := gc.ConfigPath()
+func saveGlobalConfigLocked(gc *GlobalConfig) (retErr error) {
+	path := gc.configPathLocked()
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("creating config directory %s: %w", dir, err)
 	}
-	data, err := yaml.Marshal(gc)
+
+	unlock, err := lockGlobalConfigFile(path)
 	if err != nil {
-		return fmt.Errorf("marshaling global config: %w", err)
+		return err
 	}
-	if err := globalConfigWriteFile(path, data, 0600); err != nil {
+	defer unlock()
+
+	diskBytes, hasDisk, err := readRegularConfigFileIfPresent(path)
+	if err != nil {
+		return fmt.Errorf("reading global config %s before save: %w", path, err)
+	}
+	baseMap := map[string]any{}
+	if gc.loadedPath != "" && sameConfigPath(gc.loadedPath, path) && gc.loadedYAML != nil {
+		baseMap = gc.loadedYAML
+	}
+	var diskMap map[string]any
+	if hasDisk {
+		diskMap, err = unmarshalYAMLMap(diskBytes)
+		if err != nil {
+			return fmt.Errorf("parsing existing global config %s before save: %w", path, err)
+		}
+	}
+
+	keptTrust, keptID := gc.LSP.BuildTrust, gc.ConfigID
+	defer func() {
+		if retErr != nil {
+			gc.LSP.BuildTrust, gc.ConfigID = keptTrust, keptID
+		}
+	}()
+	switch {
+	case !hasDisk:
+		// This save creates the file. If it was deleted, the build trust it
+		// held is not written back.
+		gc.ConfigID, err = newGlobalConfigID()
+		if err != nil {
+			return err
+		}
+		if !gc.buildTrustSet {
+			if gc.LSP.BuildTrust, err = buildTrustAfterFileDeleted(baseMap, keptTrust); err != nil {
+				return err
+			}
+		}
+	case yamlString(diskMap, "config_id") != yamlString(baseMap, "config_id"):
+		// Deleted and recreated since this instance loaded it: nothing loaded
+		// is in the new file, so only the loaded build trust stays in the base.
+		gc.ConfigID = yamlString(diskMap, "config_id")
+		baseMap = recreatedFileMergeBase(baseMap)
+	}
+
+	oursBytes, oursMap, err := marshalGlobalConfigToMap(gc)
+	if err != nil {
+		return err
+	}
+
+	writeBytes := oursBytes
+	mergedFromDisk := false
+
+	if hasDisk {
+		if !reflect.DeepEqual(diskMap, baseMap) {
+			mergedMap := mergeGlobalConfigMaps(baseMap, diskMap, oursMap)
+			mergedBytes, err := yaml.Marshal(mergedMap)
+			if err != nil {
+				return fmt.Errorf("marshaling merged global config: %w", err)
+			}
+			writeBytes = mergedBytes
+			mergedFromDisk = true
+		}
+	}
+
+	if err := globalConfigWriteFile(path, writeBytes, 0600); err != nil {
 		return fmt.Errorf("writing global config to %s: %w", path, err)
 	}
+	gc.buildTrustSet = false
+
+	if mergedFromDisk {
+		var refreshed GlobalConfig
+		if err := yaml.Unmarshal(writeBytes, &refreshed); err == nil {
+			gc.applyMergedFieldsLocked(&refreshed)
+			// A new revision makes lookups cached from the pre-merge view
+			// rebuild; callers hold globalConfigMu.
+			gc.repoRevision++
+			gc.publishRepoViewLocked()
+			if _, canonMap, cerr := marshalGlobalConfigToMap(gc); cerr == nil {
+				gc.loadedPath = path
+				gc.loadedYAML = canonMap
+				return nil
+			}
+		}
+	}
+	gc.loadedPath = path
+	gc.loadedYAML = oursMap
 	return nil
 }
 

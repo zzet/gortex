@@ -121,6 +121,21 @@ func reconcilePrimaryContractBaseline(ctx context.Context, options ContractFollo
 	}()
 	// The census and the pending marker share one lane interval, so no core
 	// write of this repository lands between the inventory and the marker.
+	//
+	// The baseline takes its lanes without batch admission, unlike other
+	// janitors. It cannot deadlock against a gate holder (a topology batch, or
+	// the startup resolve retry), because it holds no part of the gate and
+	// never waits on it. Under the lane it takes the output receipt's source
+	// witness and SQLite, as every lane holder does after its lane, plus mi.mu's
+	// read side briefly and a non-blocking generation-zero lease; nothing that
+	// holds mi.mu waits for a lane.
+	// So it can only delay a gate holder's step on this repository's lane,
+	// never wait in a cycle with it. Running between such a holder's steps is
+	// also harmless: it writes only the generation contract receipt,
+	// input-state and baseline tables, never nodes or edges, and each write
+	// rechecks the pending input state and the prior rows first. Taking the
+	// gate's read side would hold it across the census. A queued writer would
+	// then stop every later reader, which means every edit in the workspace.
 	err := options.MultiIndexer.withRepositoryMutationLanesFor(ctx, OutputEntryContractBaseline, []string{repo}, func() error {
 		return options.MultiIndexer.withContractBaselineOutput(ctx, options.Store, repo, OutputEntryContractBaseline, func() error {
 			var err error
@@ -434,6 +449,5 @@ func (mi *MultiIndexer) withContractBaselineOutput(ctx context.Context, output *
 	if err != nil {
 		return err
 	}
-	defer receipt.Abandon() // Also settles a panic; idempotent after Complete.
 	return runUnderOutputReceipt(receipt, fn)
 }

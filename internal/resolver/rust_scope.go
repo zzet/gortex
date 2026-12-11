@@ -76,7 +76,8 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 	// Module-path `use crate::…`/`self::…`/`super::…` → module-file binding.
 	// Independent of the call-edge resolution below, so it runs even when the
 	// graph has no unresolved Rust call edges.
-	bound := resolveRustModuleImports(g)
+	bound := resolveRustModuleImports(g) + resolveRustAssertedFields(g, cands)
+	bound += resolveRustAssertedArc(g, cands)
 
 	var snap *frameworkNodeSnapshot
 	if cands != nil {
@@ -91,6 +92,7 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 	// Trait-impl override edges bind independently of unresolved call edges,
 	// so resolve them before the call-edge early-out below.
 	resolved := resolveRustTraitOverrides(g, idx)
+	resolved += resolveRustVariantReferences(g, cands)
 	var reindexBatch []graph.EdgeReindex
 
 	// Collect candidate edges (still-unresolved Rust EdgeCalls) plus the

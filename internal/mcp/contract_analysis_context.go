@@ -22,6 +22,7 @@ type contractAnalysisContext struct {
 	once          sync.Once
 	registry      *contracts.Registry
 	registryErr   error
+	registryDone  bool // once ran the load; adoptRegistry hands it on
 	mu            sync.Mutex
 	readErr       error
 	graphOnce     sync.Once
@@ -172,6 +173,7 @@ func (binding *contractAnalysisContext) loadRegistry(ctx context.Context) (*cont
 		return nil, err
 	}
 	binding.once.Do(func() {
+		binding.registryDone = true
 		binding.registry = contracts.NewRegistry()
 		if len(binding.views) == 0 {
 			binding.registryErr = graphview.NewViewError(graphview.CodeRequiredCapabilityIncomplete, "selected contract analysis is unavailable")
@@ -217,6 +219,19 @@ func (binding *contractAnalysisContext) loadRegistry(ctx context.Context) (*cont
 		return nil, err
 	}
 	return binding.registry, nil
+}
+
+// adoptRegistry gives binding, a deferred placeholder whose registry has not
+// been read, the registry load from already ran, with its sticky read error,
+// so the request does not load the registry twice.
+func (binding *contractAnalysisContext) adoptRegistry(from *contractAnalysisContext) {
+	if !from.registryDone {
+		return
+	}
+	binding.once.Do(func() {
+		binding.registry, binding.registryErr, binding.registryDone = from.registry, from.registryErr, true
+	})
+	binding.recordReadError(from.readError())
 }
 
 // contractRegistryForContext is the common consumer seam. A routed checkout

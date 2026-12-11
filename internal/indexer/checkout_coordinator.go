@@ -2989,6 +2989,10 @@ func (c *CheckoutCoordinator) validatedPinnedCommitBaseFor(
 	if commitRow.BaseGenerationID == c.releaseRequestedBasePin() {
 		return out, false, nil
 	}
+	// A COMMIT layer is newer than its base, so this also refuses the former owner's base.
+	if stale, err := c.catalog.PredatesBareOwnerTransfer(ctx, commitRow); err != nil || stale {
+		return out, false, err
+	}
 	probe := c.commitIdentity(base, commitRow.TreeOID)
 	probe.BaseGenerationID = commitRow.BaseGenerationID
 	probe.LowerViewFingerprint = commitRow.LowerViewFingerprint
