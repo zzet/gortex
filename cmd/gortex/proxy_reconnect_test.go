@@ -891,3 +891,41 @@ func TestRelayParkedNullIDReadGetsSessionResetWithNullID(t *testing.T) {
 		t.Fatalf("data = %v, want session_reset", data)
 	}
 }
+
+// A planning-mode toggle in flight when the connection drops is answered
+// delivery unknown, so the daemon's mode is not known. It is never replayed;
+// after a new instance takes over, planning mode is reported lost and the
+// first write is fenced.
+func TestRelayInFlightPlanningToggleMarksPlanningUnknown(t *testing.T) {
+	initial, daemonA := newTestProxyDaemon(t, "daemon-a")
+	restarted, daemonB := newTestProxyDaemon(t, "daemon-b")
+	queue := &testDialQueue{}
+	relay := startTestRelay(t, initial, queue.dial, testProxyTimings())
+
+	relay.send(t, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"set_planning_mode","arguments":{"mode":"planning"}}}`)
+	if got := daemonA.next(t); !testFrameHasID(got, "1") {
+		t.Fatalf("the toggle was not forwarded: %s", got)
+	}
+	queue.push(restarted)
+	daemonA.stop()
+
+	data := requireTestError(t, relay.next(t), "1", proxyDaemonUnavailableCode)
+	if data["delivery_unknown"] != true {
+		t.Fatalf("toggle data = %v, want delivery_unknown", data)
+	}
+	if got := relay.next(t); !jsonFrameMethod(got, "notifications/message") {
+		t.Fatalf("expected the reset message, got %s", got)
+	}
+	if got := relay.next(t); !jsonFrameMethod(got, "notifications/tools/list_changed") {
+		t.Fatalf("expected tools/list_changed, got %s", got)
+	}
+
+	relay.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"edit","arguments":{"operation":"file"}}}`)
+	fence := requireTestError(t, relay.next(t), "2", proxySessionResetCode)
+	if lost, _ := fence["lost"].([]any); len(lost) != 1 || lost[0] != proxyPlanningModeLost {
+		t.Fatalf("fence lost = %v, want [%s]", fence["lost"], proxyPlanningModeLost)
+	}
+	// Nothing reached the new instance: the toggle was not replayed and the
+	// fenced write was not forwarded.
+	daemonB.expectNothing(t, 50*time.Millisecond)
+}

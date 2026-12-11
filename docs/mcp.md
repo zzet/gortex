@@ -118,7 +118,7 @@ On a **new daemon instance**, the proxy restores the session before it forwards 
 | Session state | After a new daemon instance takes over |
 |---|---|
 | `initialize` / `server/discover` | Restored. |
-| Planning mode | Restored from the last toggle that succeeded. Nothing is sent when that toggle switched to editing, since a new daemon starts in editing mode. If the new daemon rejects it, planning mode is listed as lost and the write fence is armed. |
+| Planning mode | Restored from the last toggle that succeeded. Nothing is sent when that toggle switched to editing, since a new daemon starts in editing mode. If the new daemon rejects it, or a toggle was in flight when the connection dropped (so the mode is unknown), planning mode is listed as lost and the write fence is armed; an unknown mode is never replayed. |
 | An open `subscriptions/listen` | Re-opened under the host's own id. |
 | `tools_search` promotions and subscriptions (`subscribe_*`, or `session` with operation `subscribe`) | Not restored and not fenced: the host re-reads the list after `tools/list_changed`. |
 | Anything else a successful call left in the daemon's session (for example overlays, or the active project), as the daemon's tool effect registry classifies it | Lost. Listed in `lost` and in the result note, and fenced. |

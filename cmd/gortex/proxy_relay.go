@@ -169,6 +169,12 @@ type proxyRelayState struct {
 	initialize  []byte
 	initialized []byte
 	planning    []byte
+	// planningUnknown is set when a planning-mode toggle was in flight as
+	// the connection dropped and was answered delivery unknown: the
+	// daemon's mode is not known. Nothing is replayed; after a new daemon
+	// instance takes over, planning mode is reported lost and the write
+	// fence is armed. A later successful toggle clears it.
+	planningUnknown bool
 
 	// modern is set once the host speaks MCP 2026-07-28: it sent
 	// server/discover or subscriptions/listen, or a request whose _meta
@@ -712,6 +718,7 @@ func (s *proxyRelayState) completeRequest(pending *proxyPendingRequest, response
 	switch {
 	case pending.planningToggle:
 		if proxyToolCallSucceeded(response) {
+			s.planningUnknown = false
 			if proxyPlanningToggleEditing(pending.frame) {
 				// A new daemon instance starts in editing mode: there is
 				// nothing to replay and nothing a restart can lose.
@@ -940,6 +947,13 @@ func (s *proxyRelayState) lose(cause error) error {
 		deliveryUnknown := !pending.definitelyNotDelivered
 		delete(s.pending, pending.key)
 		s.rearmNote(pending)
+		if pending.planningToggle && deliveryUnknown {
+			// The toggle may or may not have run: never replay a mode the
+			// host was not told it got, and fail safe after a restart.
+			s.planning = nil
+			s.planningUnknown = true
+			s.stateGen++
+		}
 		if err := s.writeUnavailable(pending.id, cause, retryable, deliveryUnknown); err != nil {
 			return err
 		}
@@ -1079,9 +1093,12 @@ func (s *proxyRelayState) beginReset(planningRestored bool) {
 	for name := range s.sessionWrites {
 		lostSet[name] = true
 	}
-	if len(s.planning) > 0 && !planningRestored {
+	if (len(s.planning) > 0 && !planningRestored) || s.planningUnknown {
 		lostSet[proxyPlanningModeLost] = true
 	}
+	// The new instance starts in editing mode; the fence covers the gap
+	// until the host sets the mode again.
+	s.planningUnknown = false
 	lost := make([]string, 0, len(lostSet))
 	for name := range lostSet {
 		lost = append(lost, name)
