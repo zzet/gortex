@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -38,12 +39,22 @@ import (
 
 // afterRepoWorkBegun is a test observation point: it runs after the re-track
 // record is durable, before the first destructive write. Production leaves it
-// nil.
-var afterRepoWorkBegun func(prefix, phase string)
+// unset. Atomic, so a stray indexing goroutine from another test never races
+// the test that sets it.
+var afterRepoWorkBegun atomic.Pointer[func(prefix, phase string)]
 
-// publishRetryBackoff is the wait before each retry of a refused publish.
-// Tests shorten it.
-var publishRetryBackoff = []time.Duration{50 * time.Millisecond, 200 * time.Millisecond, 500 * time.Millisecond}
+// defaultPublishRetryBackoff is the wait before each retry of a refused
+// publish; publishRetryBackoff holds a test override.
+var defaultPublishRetryBackoff = []time.Duration{50 * time.Millisecond, 200 * time.Millisecond, 500 * time.Millisecond}
+
+var publishRetryBackoff atomic.Pointer[[]time.Duration]
+
+func publishRetryWaits() []time.Duration {
+	if waits := publishRetryBackoff.Load(); waits != nil {
+		return *waits
+	}
+	return defaultPublishRetryBackoff
+}
 
 // repoWorkStoreFor returns the work-outstanding capability of target when the
 // records apply: a durable store, pinned to generation zero, written for a
@@ -122,8 +133,8 @@ func (idx *Indexer) beginRepoReplacement(ctx context.Context, target graph.Store
 	}); err != nil {
 		return fmt.Errorf("indexer: record re-track start for %s: %w", idx.repoPrefix, err)
 	}
-	if hook := afterRepoWorkBegun; hook != nil {
-		hook(idx.repoPrefix, phase)
+	if hook := afterRepoWorkBegun.Load(); hook != nil {
+		(*hook)(idx.repoPrefix, phase)
 	}
 	return nil
 }
@@ -201,7 +212,7 @@ func publishRepoIndexStateRetrying(ctx context.Context, p repoIndexPublisher, st
 		ctx = context.Background()
 	}
 	err := p.PublishRepoIndexState(st, deferred)
-	for _, wait := range publishRetryBackoff {
+	for _, wait := range publishRetryWaits() {
 		if err == nil {
 			return nil
 		}
@@ -241,16 +252,19 @@ func (idx *Indexer) clearDeferredPass(pass string) {
 	}
 }
 
-// clearDeferredPassFor clears pass for every repository in scope, or for
-// every repository owing it when scope is empty (a whole-graph pass).
-func (mi *MultiIndexer) clearDeferredPassFor(scope map[string]struct{}, pass string) {
+// deferredPassOwners lists the repositories in scope (every repository when
+// scope is empty, a whole-graph pass) whose deferred-passes record owes pass.
+// A pass snapshots it before it starts, so a record published while it runs
+// keeps its bit.
+func (mi *MultiIndexer) deferredPassOwners(scope map[string]struct{}, pass string) []string {
 	if mi == nil || mi.graph == nil || derivedGenerationTarget(mi.graph) {
-		return
+		return nil
 	}
 	ws, ok := mi.graph.(graph.RepoWorkStore)
 	if !ok {
-		return
+		return nil
 	}
+	var owners []string
 	for _, row := range ws.AllRepoWork() {
 		if row.Kind != graph.RepoWorkDeferredPasses || !row.HasPass(pass) {
 			continue
@@ -260,9 +274,25 @@ func (mi *MultiIndexer) clearDeferredPassFor(scope map[string]struct{}, pass str
 				continue
 			}
 		}
-		if err := ws.ClearRepoWorkPasses(row.RepoPrefix, graph.RepoWorkDeferredPasses, pass); err != nil {
+		owners = append(owners, row.RepoPrefix)
+	}
+	return owners
+}
+
+// clearDeferredPassFor clears pass for the repositories deferredPassOwners
+// listed before the pass ran.
+func (mi *MultiIndexer) clearDeferredPassFor(owners []string, pass string) {
+	if len(owners) == 0 {
+		return
+	}
+	ws, ok := mi.graph.(graph.RepoWorkStore)
+	if !ok {
+		return
+	}
+	for _, prefix := range owners {
+		if err := ws.ClearRepoWorkPasses(prefix, graph.RepoWorkDeferredPasses, pass); err != nil {
 			mi.logger.Warn("indexer: clear deferred pass record failed",
-				zap.String("repo", row.RepoPrefix), zap.String("pass", pass), zap.Error(err))
+				zap.String("repo", prefix), zap.String("pass", pass), zap.Error(err))
 		}
 	}
 }
@@ -507,6 +537,12 @@ func (idx *Indexer) logMarkerRoute(r markerRoute) {
 //
 // The freshness row the route wrote is republished unchanged when there is
 // one, so its workspace fingerprint survives.
+//
+// A shadow first index can land here too: its post-publication defers write
+// the mtimes (finishColdIndexCensus) before the publish defer runs, so a kill
+// between the two leaves mtimes with a first_index record. Its contract
+// registry is lost with the process, the same accepted gap as a direct first
+// index cut after its contract journal was staged.
 func (idx *Indexer) finishFirstIndexResume(ctx context.Context, rootAbs string, result *IndexResult, deferResolve bool) ([]string, error) {
 	ws := idx.repoWorkStoreFor(idx.graph)
 	if ws == nil || result == nil {
@@ -586,7 +622,7 @@ func (idx *Indexer) trackRecoveryStart(ctx context.Context) (func(context.Contex
 	}
 	if row.RecoveryExhausted() {
 		idx.logMarkerRoute(markerRoute{row: row, exhausted: true})
-		return noop, fmt.Errorf("%w for %s after %d interrupted attempts; run index_repository",
+		return noop, fmt.Errorf("%w for %s after %d unfinished attempts; run index_repository",
 			ErrAutomaticRecoveryStopped, idx.repoPrefix, row.Attempts)
 	}
 	idx.logger.Info("indexer: recovering interrupted repository work",

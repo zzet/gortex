@@ -53,12 +53,11 @@ func TestWorkOutstandingPublish(t *testing.T) {
 		_, cm := workTestRepo(t)
 		store := openTestSqlite(t)
 		var begun []string
-		afterRepoWorkBegun = func(prefix, phase string) {
+		setAfterRepoWorkBegun(t, func(prefix, phase string) {
 			_, present := graph.FindRepoWork(store.RepoWork(prefix), graph.RepoWorkRetrack)
 			assert.True(t, present, "the marker hook ran before the row was durable")
 			begun = append(begun, prefix+":"+phase)
-		}
-		t.Cleanup(func() { afterRepoWorkBegun = nil })
+		})
 		workTestSeed(t, store, cm)
 		assert.Equal(t, []string{"repo:" + graph.RetrackPhaseFirstIndex}, begun,
 			"a first track must mark the repository once, as a first index, before it writes")
@@ -98,9 +97,9 @@ func TestWorkOutstandingPublish(t *testing.T) {
 	})
 
 	t.Run("publish_retries_then_returns", func(t *testing.T) {
-		saved := publishRetryBackoff
-		publishRetryBackoff = []time.Duration{0, 0, 0}
-		t.Cleanup(func() { publishRetryBackoff = saved })
+		noWaits := []time.Duration{0, 0, 0}
+		publishRetryBackoff.Store(&noWaits)
+		t.Cleanup(func() { publishRetryBackoff.Store(nil) })
 		st := graph.RepoIndexState{RepoPrefix: "repo"}
 
 		once := &flakyPublisher{failures: 1}
@@ -110,7 +109,7 @@ func TestWorkOutstandingPublish(t *testing.T) {
 		always := &flakyPublisher{failures: 1 << 20}
 		err := publishRepoIndexStateRetrying(context.Background(), always, st, nil)
 		require.Error(t, err, "a publish that never lands must fail the index, not leave a silent re-track")
-		assert.Equal(t, 1+len(publishRetryBackoff), always.calls)
+		assert.Equal(t, 1+len(noWaits), always.calls)
 
 		cancelled, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -141,12 +140,12 @@ func TestRetrackMarkerRoutesFullRetrack(t *testing.T) {
 	entry, cm := workTestRepo(t)
 	store := openTestSqlite(t)
 	prior := workTestSeed(t, store, cm)
-	control, _, err := store.GetRepoIndexState("repo")
-	require.NoError(t, err)
+	controlNodes := store.RepoMemoryEstimate("repo").NodeCount
+	require.NotZero(t, controlNodes)
 
 	require.NoError(t, store.BeginRepoWork(graph.RepoWork{RepoPrefix: "repo", Kind: graph.RepoWorkRetrack,
 		Phase: graph.RetrackPhaseReplace, StartedAt: time.Now().Unix()}))
-	_, _, err = evictRepoCurrentGeneration(store, "repo")
+	_, _, err := evictRepoCurrentGeneration(store, "repo")
 	require.NoError(t, err)
 	require.Zero(t, store.RepoMemoryEstimate("repo").NodeCount, "the simulated kill left rows behind")
 
@@ -155,7 +154,7 @@ func TestRetrackMarkerRoutesFullRetrack(t *testing.T) {
 	assert.Equal(t, "full_retrack", route)
 	assert.Equal(t, "retrack_marker", reason)
 	assert.True(t, result.FullRetrack)
-	assert.Equal(t, control.NodeCount, store.RepoMemoryEstimate("repo").NodeCount, "recovery did not restore the repository")
+	assert.Equal(t, controlNodes, store.RepoMemoryEstimate("repo").NodeCount, "recovery did not restore the repository")
 	assert.Empty(t, store.RepoWork("repo"), "a completed recovery left its marker")
 }
 
@@ -586,8 +585,7 @@ func TestShadowStopBeforeEvictionWithdrawsItsRecord(t *testing.T) {
 	stopInParse := func(t *testing.T, store *store_sqlite.Store) {
 		t.Helper()
 		begun := false
-		afterRepoWorkBegun = func(string, string) { begun = true }
-		t.Cleanup(func() { afterRepoWorkBegun = nil })
+		setAfterRepoWorkBegun(t, func(string, string) { begun = true })
 		evicted := false
 		shadowEvictionBranchHook = func(bool) { evicted = true }
 		t.Cleanup(func() { shadowEvictionBranchHook = nil })
@@ -691,4 +689,12 @@ func TestFirstIndexResumeRoute(t *testing.T) {
 			}
 		})
 	}
+}
+
+// setAfterRepoWorkBegun installs the re-track-record observation hook for one
+// test.
+func setAfterRepoWorkBegun(t *testing.T, hook func(prefix, phase string)) {
+	t.Helper()
+	afterRepoWorkBegun.Store(&hook)
+	t.Cleanup(func() { afterRepoWorkBegun.Store(nil) })
 }

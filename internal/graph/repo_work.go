@@ -88,9 +88,9 @@ func (w RepoWork) RecoveryExhausted() bool { return w.Attempts >= RepoWorkRecove
 func (w RepoWork) Summary() string {
 	if w.RecoveryExhausted() {
 		if w.Kind == RepoWorkGlobalPasses {
-			return fmt.Sprintf("workspace passes stopped after %d interrupted attempts; they run again with the next startup that changes a repository", w.Attempts)
+			return fmt.Sprintf("workspace passes stopped after %d unfinished attempts; the next startup that changes a repository runs them for the repositories it changed", w.Attempts)
 		}
-		return fmt.Sprintf("automatic recovery stopped after %d interrupted attempts; run index_repository", w.Attempts)
+		return fmt.Sprintf("automatic recovery stopped after %d unfinished attempts; queries may be incomplete until index_repository runs", w.Attempts)
 	}
 	switch w.Kind {
 	case RepoWorkRetrack:

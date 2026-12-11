@@ -2296,6 +2296,9 @@ const (
 
 func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[string]struct{}, onComputeDone func(), admission goModAdmission) error {
 	pending := mi.warmResolutionPasses(scope)
+	// Snapshot who owes the resolve before it starts: a repository that
+	// publishes an owed resolve while this one runs was not covered by it.
+	owing := mi.deferredPassOwners(scope, graph.DeferredPassResolve)
 	mi.runDeferredGoModAll(admission)
 	if err := mi.runMasterResolveHookedContext(ctx, scope, true, onComputeDone); err != nil {
 		return err
@@ -2320,7 +2323,7 @@ func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[strin
 	// The resolve a batch index deferred has now run for every repository
 	// in scope (all of them for a whole-graph scope). The exact-frontier
 	// form below resolves only changed files and clears nothing.
-	mi.clearDeferredPassFor(scope, graph.DeferredPassResolve)
+	mi.clearDeferredPassFor(owing, graph.DeferredPassResolve)
 	return nil
 }
 

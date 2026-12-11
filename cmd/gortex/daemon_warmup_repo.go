@@ -49,6 +49,12 @@ func (a warmupRepoAccounting) load(ctx context.Context, state *daemonState, entr
 	indexed := ""
 	if priorMtimes != nil {
 		switch {
+		case errors.Is(err, indexer.ErrAutomaticRecoveryStopped):
+			// A reconcile that fell back to a cold track (prior mtimes present
+			// but empty) refused past the recovery bound before indexing
+			// anything. Nothing changed, so nothing is counted, as on the cold
+			// branch below.
+			logger.Warn("daemon: startup track skipped", zap.String("path", entry.Path), zap.Error(err))
 		case err != nil:
 			if deferrable && warmupWALRetryable(ctx, err) {
 				logger.Info("daemon: startup reconcile refused by WAL pressure; deferred to serial retry",
