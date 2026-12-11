@@ -191,15 +191,88 @@ func countHunkLines(hunk string) (added, removed int) {
 	return added, removed
 }
 
+// GoPackageLocator places a Go file, named by its graph path, on disk: the
+// directory of the module that holds it, and the file's package directory
+// relative to that module, slash-separated ("." at the module root). ok is
+// false when the file has no such location, e.g. in a view with no working
+// copy.
+type GoPackageLocator func(graphPath string) (moduleDir, pkgDir string, ok bool)
+
+// GoPackage is one package directory, relative to the module at ModuleDir.
+type GoPackage struct {
+	ModuleDir string
+	Dir       string
+}
+
+// LocateGoPackages places every file with locate. ok is false when there is no
+// locator, no file, or any file has no location.
+func LocateGoPackages(graphPaths []string, locate GoPackageLocator) ([]GoPackage, bool) {
+	if locate == nil || len(graphPaths) == 0 {
+		return nil, false
+	}
+	pkgs := make([]GoPackage, 0, len(graphPaths))
+	for _, f := range graphPaths {
+		moduleDir, pkgDir, ok := locate(f)
+		if !ok {
+			return nil, false
+		}
+		pkgs = append(pkgs, GoPackage{ModuleDir: moduleDir, Dir: pkgDir})
+	}
+	return pkgs, true
+}
+
+// GoModuleCommand runs `go <sub>` over pkgs once per module, from the module's
+// own directory, so the command works whatever the caller's cwd and wherever
+// go.mod sits: `go -C /m test ./a ./b && go -C /n test .`. recursive adds
+// `/...` to every package. ok is false when a path cannot be quoted.
+func GoModuleCommand(sub string, pkgs []GoPackage, recursive bool) (string, bool) {
+	byModule := map[string]map[string]bool{}
+	for _, p := range pkgs {
+		pattern := "."
+		if p.Dir != "" && p.Dir != "." {
+			pattern = "./" + p.Dir
+		}
+		if recursive {
+			pattern += "/..."
+		}
+		if byModule[p.ModuleDir] == nil {
+			byModule[p.ModuleDir] = map[string]bool{}
+		}
+		byModule[p.ModuleDir][pattern] = true
+	}
+	modules := make([]string, 0, len(byModule))
+	for m := range byModule {
+		modules = append(modules, m)
+	}
+	sort.Strings(modules)
+	runs := make([]string, 0, len(modules))
+	for _, m := range modules {
+		patterns := make([]string, 0, len(byModule[m]))
+		for p := range byModule[m] {
+			patterns = append(patterns, p)
+		}
+		sort.Strings(patterns)
+		dir, dirOK := textsafe.ShellQuote(m)
+		words, wordsOK := textsafe.ShellWords(patterns...)
+		if !dirOK || !wordsOK {
+			return "", false
+		}
+		runs = append(runs, "go -C "+dir+" "+sub+" "+words)
+	}
+	return strings.Join(runs, " && "), len(runs) > 0
+}
+
 // VerificationCommand derives the single concrete command a reviewer runs to
 // verify the change from the impacted test targets. The targets are the test
 // file paths the get-test-targets walk produced; the command runs every
-// distinct package directory they live in. Falls back to a whole-tree test run
-// when no specific target is known so the command is always runnable.
-func VerificationCommand(testTargets []string, lang string) string {
+// distinct package directory they live in. With a locator that places every
+// Go target, it runs from each target's module; otherwise the packages are
+// relative to the repository root. Falls back to a whole-tree test run when
+// no specific target is known so the command is always runnable.
+func VerificationCommand(testTargets []string, lang string, locate GoPackageLocator) string {
 	switch detectLang(lang, testTargets) {
 	case "go":
-		return goVerificationCommand(testTargets)
+		return goVerificationCommand(testTargets, locate)
 	case "python":
 		if len(testTargets) == 0 {
 			return "pytest"
@@ -224,14 +297,19 @@ func VerificationCommand(testTargets []string, lang string) string {
 	default:
 		// Unknown toolchain: best-effort Go run over the targets (or the whole
 		// module when none is known) so the command is always runnable.
-		return goVerificationCommand(testTargets)
+		return goVerificationCommand(testTargets, locate)
 	}
 }
 
 // goVerificationCommand turns a set of Go test files into a `go test` over the
 // distinct package directories they live in, e.g. `go test ./internal/svc/...`.
 // With no targets it runs the whole module.
-func goVerificationCommand(testTargets []string) string {
+func goVerificationCommand(testTargets []string, locate GoPackageLocator) string {
+	if pkgs, ok := LocateGoPackages(testTargets, locate); ok {
+		if cmd, ok := GoModuleCommand("test", pkgs, true); ok {
+			return cmd
+		}
+	}
 	dirs := map[string]bool{}
 	for _, t := range testTargets {
 		t = cleanPath(t)
