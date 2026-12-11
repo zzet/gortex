@@ -214,7 +214,6 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 		// without a capabilities round-trip or a rejected probe.
 		targetSchema["minProperties"] = 1
 		targetSchema["maxProperties"] = 1
-		targetSchema["description"] = "Choose one selector."
 		if name == "read" {
 			targetSchema["description"] = "Choose exactly one selector: symbol for one source symbol, symbols for a batch, or file for file content."
 		}
