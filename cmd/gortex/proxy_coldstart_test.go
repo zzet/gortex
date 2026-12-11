@@ -12,13 +12,36 @@ import (
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
 )
 
+// testColdStartPolicy is the shipped tool policy the test catalogues use.
+var testColdStartPolicy = gortexmcp.ToolPolicyConfig{Preset: "core", Mode: "defer", ProvenanceKnown: true}
+
 // withTestColdStart gives a test relay the cold-start catalogue of a session
-// with no forwarded tool preference under the shipped tool policy. The
+// with no forwarded tool preference under the shipped tool policy. The first
 // catalogue is built before the relay starts, so the two-second backstops
-// measure the relay, not the build.
+// measure the relay, not the build. The relay drops a catalogue at every
+// handoff, so a later outage gets a new one.
 func withTestColdStart(cfg *proxyRelayConfig) {
-	catalog := gortexmcp.NewColdStartCatalog("", "", gortexmcp.ToolPolicyConfig{Preset: "core", Mode: "defer", ProvenanceKnown: true})
-	cfg.coldStart = func() *gortexmcp.ColdStartCatalog { return catalog }
+	first := gortexmcp.NewColdStartCatalog("", "", testColdStartPolicy)
+	var used atomic.Bool
+	cfg.coldStart = func() *gortexmcp.ColdStartCatalog {
+		if used.CompareAndSwap(false, true) {
+			return first
+		}
+		return gortexmcp.NewColdStartCatalog("", "", testColdStartPolicy)
+	}
+}
+
+// waitForStderrCount waits until want occurs at least count times on the
+// relay's stderr, failing after two seconds.
+func waitForStderrCount(t *testing.T, b *lockedBuffer, want string, count int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for strings.Count(b.String(), want) < count {
+		if time.Now().After(deadline) {
+			t.Fatalf("stderr has %q %d times, want %d:\n%s", want, strings.Count(b.String(), want), count, b.String())
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // gatedTestDial is a dialer whose attempts block until the test ends. entered
@@ -281,5 +304,47 @@ func TestRelaySameInstanceReconnectAfterColdListSendsListChanged(t *testing.T) {
 	relay.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"operation":"source"}}}`)
 	if got := daemonB.next(t); !testFrameHasID(got, "2") {
 		t.Fatalf("first frame on the kept session = %s, want the next call with nothing restored", got)
+	}
+}
+
+// The relay drops the cold-start catalogue when a daemon connects, so a
+// long-lived proxy holds none while connected; the next outage builds a new
+// one when a metadata request needs it.
+func TestRelayDropsColdCatalogAtHandoff(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "")
+	t.Setenv("GORTEX_TOOLS_MODE", "")
+	catalogs := []*gortexmcp.ColdStartCatalog{
+		gortexmcp.NewColdStartCatalog("", "", testColdStartPolicy),
+		gortexmcp.NewColdStartCatalog("", "", testColdStartPolicy),
+	}
+	var builds atomic.Int32
+	initial, daemonA := newTestProxyDaemon(t, testDaemonInstance)
+	second, daemonB := newTestProxyDaemon(t, testDaemonInstance)
+	queue := &testDialQueue{}
+	relay := startTestRelayWith(t, initial, queue.dial, testProxyTimings(), func(cfg *proxyRelayConfig) {
+		cfg.coldStart = func() *gortexmcp.ColdStartCatalog {
+			n := int(builds.Add(1))
+			if n > len(catalogs) {
+				return nil
+			}
+			return catalogs[n-1]
+		}
+	})
+
+	daemonA.stop()
+	waitForStderrCount(t, relay.stderr, "daemon connection lost", 1)
+	relay.send(t, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+	testResultObject(t, relay.next(t), "1")
+	queue.push(second)
+	if got := relay.next(t); !jsonFrameMethod(got, "notifications/tools/list_changed") {
+		t.Fatalf("first host frame after the reconnect = %s, want tools/list_changed", got)
+	}
+
+	daemonB.stop()
+	waitForStderrCount(t, relay.stderr, "daemon connection lost", 2)
+	relay.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
+	testResultObject(t, relay.next(t), "2")
+	if got := builds.Load(); got != 2 {
+		t.Fatalf("catalogue builds = %d, want 2: the first was dropped at the handoff", got)
 	}
 }

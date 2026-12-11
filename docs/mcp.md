@@ -62,7 +62,7 @@ Once `gortex mcp` is relaying to the daemon, it keeps the MCP host's stdio conne
 
 The proxy cannot see a platform `.gortex.yaml` or the daemon's own `--tools`, so a cold list can differ from the daemon's. The host is told to read the list again once a daemon is connected, whether it is the same instance or a new one.
 
-The catalogue is built off the relay the first time it is needed. Until it is ready, that request and every frame after it wait in arrival order; a daemon that connects first answers them itself. If the build fails, stderr says why and these requests get `-32098` like any other.
+The catalogue is built off the relay the first time it is needed in an outage and dropped when a daemon connects, so a connected proxy holds none. Until it is ready, that request and every frame after it wait in arrival order; a daemon that connects first answers them itself. If the build fails, stderr says why and these requests get `-32098` like any other.
 
 ### `-32098`: daemon unavailable
 

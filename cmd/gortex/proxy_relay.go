@@ -112,7 +112,9 @@ type proxyRelayState struct {
 
 	// coldStart builds catalog, the cold-start catalogue. The build runs
 	// off the relay goroutine, started by the first metadata request that
-	// arrives with no daemon; catalogReady delivers it. catalogFailed is set
+	// arrives with no daemon; catalogReady delivers it. The catalogue is
+	// dropped at every handoff and rebuilt on the next outage, so a
+	// long-lived proxy holds none while connected. catalogFailed is set
 	// when the build or an answer panicked: metadata requests then get
 	// -32098 like any other request.
 	coldStart       func() *gortexmcp.ColdStartCatalog
@@ -591,22 +593,36 @@ func (s *proxyRelayState) finishCatalog(build proxyCatalogBuild) error {
 	s.catalogSkip = false
 	if build.err != nil {
 		s.failCatalog("build", build.err)
-	} else {
-		s.catalog = build.catalog
-		if s.stderr != nil {
-			fmt.Fprintf(s.stderr, "[gortex mcp] daemon unavailable; cold-start catalogue built in %s\n", build.took.Round(time.Millisecond))
-		}
+		return s.settleHold()
 	}
+	if s.stderr != nil {
+		fmt.Fprintf(s.stderr, "[gortex mcp] daemon unavailable; cold-start catalogue built in %s\n", build.took.Round(time.Millisecond))
+	}
+	if s.client != nil {
+		// A daemon connected while it built: it answers metadata itself.
+		build.catalog.Close()
+		return s.settleHold()
+	}
+	s.catalog = build.catalog
 	return s.settleHold()
 }
 
 // failCatalog retires the cold-start catalogue for the rest of the process:
 // a panic in it is not transient. Metadata requests then get -32098.
 func (s *proxyRelayState) failCatalog(stage string, cause error) {
-	s.catalog = nil
+	s.dropCatalog()
 	s.catalogFailed = true
 	if s.stderr != nil {
 		fmt.Fprintf(s.stderr, "[gortex mcp] cold-start catalogue %s failed (%v); metadata requests get -32098 until the daemon connects\n", stage, cause)
+	}
+}
+
+// dropCatalog releases the cold-start catalogue. The next metadata request
+// with no daemon builds a new one.
+func (s *proxyRelayState) dropCatalog() {
+	if s.catalog != nil {
+		s.catalog.Close()
+		s.catalog = nil
 	}
 }
 
@@ -784,6 +800,7 @@ func (s *proxyRelayState) handoff(result proxyDialResult) error {
 	firstConnect := !s.everConnected
 	coldAnswered := s.coldAnswered
 	s.coldAnswered = false
+	s.dropCatalog()
 	s.install(result.client)
 	s.daemonInstance = result.client.Ack.DaemonInstance
 	logProxyConnection(s.stderr, result.client, !firstConnect)

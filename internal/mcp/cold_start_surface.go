@@ -71,6 +71,15 @@ var coldStartMethods = map[string]bool{
 	"prompts/list":             true,
 }
 
+// Close stops the catalogue's session and its notification pump, so a
+// dropped catalogue can be collected. The catalogue must not be used after.
+func (c *ColdStartCatalog) Close() {
+	if c == nil || c.srv == nil {
+		return
+	}
+	c.srv.DisconnectSession(coldStartSessionID)
+}
+
 // ColdStartMethod reports whether a ColdStartCatalog answers method.
 func ColdStartMethod(method string) bool { return coldStartMethods[method] }
 
