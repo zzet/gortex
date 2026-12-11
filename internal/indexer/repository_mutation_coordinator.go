@@ -2309,17 +2309,17 @@ func (idx *Indexer) withOutputGenerationSource(
 // Complete; that residual case is the reporting half, and its caller gets the
 // refusal so the work is retried rather than reported as fulfilled.
 func runUnderOutputReceipt(receipt *OutputMutationReceipt, fn func() error) error {
+	// Release the source gate even when the caller recovers a storage panic.
+	// Abandon is a no-op after Complete settles the receipt.
+	defer receipt.Abandon()
 	if fn == nil {
-		receipt.Abandon()
 		return nil
 	}
 	if receipt.Superseded() {
-		receipt.Abandon()
 		return fmt.Errorf("%w: entry %q owner %q generation %d was taken over before its payload started",
 			ErrOutputMutationReceiptSuperseded, receipt.Entry(), receipt.Target().OwnerKey, receipt.Target().Generation)
 	}
 	if err := fn(); err != nil {
-		receipt.Abandon()
 		return err
 	}
 	return receipt.Complete()
