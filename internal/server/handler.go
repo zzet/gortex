@@ -53,6 +53,7 @@ type Handler struct {
 	mcpServer     *mcpserver.MCPServer
 	graph         graph.Store
 	repoSnapshot  repoSnapshotCache
+	statsSnapshot statsSnapshotCache
 	graphDumpSlot chan struct{}
 	graphPreview  graphPreviewCache
 	version       string
@@ -550,12 +551,15 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// length of the response.
 	read := h.beginBaseRead(r, "", graphview.CapSyntaxGraph)
 	defer read.release()
-	stats := h.graph.Stats()
+	// Health reports only the totals. Stats() also builds per-kind and
+	// per-language histograms with a scan of the corpus, which turns every
+	// health poll into a full read on a large store; the counters are O(1).
+	nodes, edges := h.graph.NodeCount(), h.graph.EdgeCount()
 	resp := HealthResponse{
 		Status:         "ok",
-		Indexed:        stats.TotalNodes > 0,
-		Nodes:          stats.TotalNodes,
-		Edges:          stats.TotalEdges,
+		Indexed:        nodes > 0,
+		Nodes:          nodes,
+		Edges:          edges,
 		Version:        h.version,
 		UptimeSeconds:  time.Since(h.startTime).Seconds(),
 		SchemaVersion:  SchemaVersion,
