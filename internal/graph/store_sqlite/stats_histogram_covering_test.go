@@ -23,6 +23,11 @@ func TestRepoStatsHistogramUpgradeAndFallback(t *testing.T) {
 		CREATE INDEX nodes_stats_histogram ON nodes(view_gen,kind,language);
 		PRAGMA user_version=47`)
 	require.NoError(t, err)
+	// Check before Open's planner repair can mask a missing ANALYZE.
+	require.NoError(t, applyInPlaceMigrations(s.writerDB, pendingBetween(47, 48, schemaMigrations)))
+	var stat string
+	require.NoError(t, s.writerDB.QueryRow(`SELECT stat FROM sqlite_stat1 WHERE idx='nodes_stats_histogram'`).Scan(&stat))
+	require.NotEmpty(t, stat)
 	require.NoError(t, s.Close())
 	s, err = Open(path)
 	require.NoError(t, err)
@@ -48,6 +53,19 @@ func TestRepoStatsHistogramUpgradeAndFallback(t *testing.T) {
 	_, err = s.writerDB.Exec("DROP INDEX nodes_stats_histogram")
 	require.NoError(t, err)
 	check()
+}
+
+func TestRepoStatsHistogramEmptyUpgrade(t *testing.T) {
+	s := openCatalogStore(t)
+	_, err := s.writerDB.Exec(`DROP INDEX nodes_stats_histogram;
+		CREATE INDEX nodes_stats_histogram ON nodes(view_gen,kind,language);
+		ANALYZE sqlite_schema;
+		PRAGMA user_version=47`)
+	require.NoError(t, err)
+	require.NoError(t, applyInPlaceMigrations(s.writerDB, pendingBetween(47, 48, schemaMigrations)))
+	var rows int
+	require.NoError(t, s.writerDB.QueryRow(`SELECT COUNT(*) FROM sqlite_stat1 WHERE idx='nodes_stats_histogram'`).Scan(&rows))
+	require.Zero(t, rows)
 }
 
 func TestStatsHistogramCoveringPlan(t *testing.T) {

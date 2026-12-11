@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"slices"
 	"strings"
@@ -211,6 +212,7 @@ func widenStatsHistogramIndex(tx *sql.Tx) error {
 	if err != nil || covered {
 		return err
 	}
+	log.Print("store_sqlite: rebuilding nodes_stats_histogram for v48; this can take tens of seconds on large stores")
 	if _, err := tx.Exec("DROP INDEX IF EXISTS nodes_stats_histogram"); err != nil {
 		return err
 	}
