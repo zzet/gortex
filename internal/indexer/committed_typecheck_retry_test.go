@@ -32,39 +32,59 @@ func (p *preemptOnceCommittedProvider) EnrichRepoContext(ctx context.Context, g 
 		if !ok || scope.Preempt == nil {
 			return nil, fmt.Errorf("missing preempt scope")
 		}
+		// Leave one result in the private projection before an edit takes the slot.
+		writer, ok := g.(graph.SemanticBindingTypeWriter)
+		if !ok {
+			return nil, fmt.Errorf("missing binding writer")
+		}
+		if err := writer.ReplaceSemanticBindingTypes(builderRepoPrefix, []graph.SemanticBindingType{{Site: admissionBindingSite(), TypeName: "Second"}}); err != nil {
+			return nil, err
+		}
 		scope.Preempt()
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
 	return &semantic.EnrichResult{Provider: p.Name(), Language: "go"}, nil
 }
-func TestCommittedTypecheckRetryClearsEarlierOutcome(t *testing.T) {
-	builderIsolateGit(t)
-	t.Setenv("GORTEX_SHADOW_MAX_FILES", "10000")
-	t.Setenv("GORTEX_ENRICH_MIN_NODES", "1")
-	repo := builderTempDir(t, "retry-review")
-	builderGit(t, repo, "init", "--initial-branch=main")
-	builderWriteTree(t, repo, map[string]string{"go.mod": "module example.com/retryreview\n\ngo 1.22\n", "core.go": "package fixture\nfunc Pivot() int { return 1 }\n"})
-	builderGit(t, repo, "add", "-A")
-	builderGit(t, repo, "commit", "-m", "base")
-	base := builderGit(t, repo, "rev-parse", "HEAD^{tree}")
-	store := builderOpenStore(t, "retry-review")
-	builderIndex(t, store, repo)
-	builderWriteFile(t, repo, "core.go", "package fixture\nfunc Pivot() int { return 2 }\n")
-	builderGit(t, repo, "add", "-A")
-	builderGit(t, repo, "commit", "-m", "target")
-	target := builderGit(t, repo, "rev-parse", "HEAD^{tree}")
-	provider := &preemptOnceCommittedProvider{}
-	manager := semantic.NewManager(semantic.Config{Enabled: true, Providers: []semantic.ProviderConfig{{Name: provider.Name(), Languages: []string{"go"}, Priority: 1, Enabled: true}}}, zap.NewNop())
-	defer manager.Close()
-	manager.RegisterProvider(provider)
-	b := builderNewBuilder(store)
-	b.Semantic = manager
-	_, report, e := b.BuildCommitLayer(context.Background(), CommitLayerRequest{Identity: GenerationIdentity{OwnerKind: "dedicated_graph", GraphID: "graph-fixture", LayerID: "retry-target", CheckoutID: "retry-checkout"}, Base: store, RepoDir: repo, RootPath: repo, BaseTreeOID: base, TargetTreeOID: target, RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix})
-	require.NoError(t, e)
-	require.Equal(t, 2, provider.calls)
-	require.True(t, report.CommittedTypecheck.Ran)
-	require.False(t, report.CommittedTypecheck.Preempted)
-	require.Empty(t, report.CommittedTypecheck.Reason)
-	t.Logf("calls=%d final-outcome=%+v", provider.calls, report.CommittedTypecheck)
+
+func TestCommittedTypecheckPreemptionKeepsPartialBindingsWithoutRetry(t *testing.T) {
+	b, req := committedAdmissionFixture(t, 12, false)
+	build := func(layer string) BuildReport {
+		provider := &preemptOnceCommittedProvider{}
+		manager := semantic.NewManager(semantic.Config{Enabled: true, Providers: []semantic.ProviderConfig{{Name: provider.Name(), Languages: provider.Languages(), Priority: 1, Enabled: true}}}, zap.NewNop())
+		defer manager.Close()
+		manager.RegisterProvider(provider)
+		b.Semantic = manager
+		r := buildAdmissionLayer(t, b, req, layer)
+		require.Equal(t, 1, provider.calls)
+		require.True(t, r.CommittedTypecheck.Preempted)
+		require.False(t, r.CommittedTypecheck.Starved)
+		site := admissionBindingSite()
+		rows, err := builderComposed(t, b.Store, r.GenerationID).(graph.SemanticBindingTypeReader).SemanticBindingTypes([]graph.SemanticBindingSite{site})
+		require.NoError(t, err)
+		require.Equal(t, "Second", rows[site], "a preempted compiler may already have written bindings")
+		return r
+	}
+	shadow := build("preempted-shadow")
+	t.Setenv("GORTEX_SHADOW_MAX_FILES", "0")
+	direct := build("preempted-direct")
+	checkIncompleteAdmission(t, b, shadow, direct, semantic.ErrCommittedPassPreempted.Error())
+}
+
+func TestCommittedTypecheckDisabledIsNotStarvation(t *testing.T) {
+	b, req := committedAdmissionFixture(t, 4, true)
+	release := holdCommittedSlots(t, b)
+	denied := buildAdmissionLayer(t, b, req, "no-slot")
+	release()
+	require.True(t, denied.CommittedTypecheck.Starved)
+	require.False(t, denied.CommittedTypecheck.Disabled)
+
+	b.Semantic = semantic.NewManager(semantic.Config{Enabled: false}, zap.NewNop())
+	defer b.Semantic.Close()
+	shadow := buildAdmissionLayer(t, b, req, "disabled-shadow")
+	require.True(t, shadow.CommittedTypecheck.Disabled)
+	require.False(t, shadow.CommittedTypecheck.Starved)
+	t.Setenv("GORTEX_SHADOW_MAX_FILES", "0")
+	direct := buildAdmissionLayer(t, b, req, "disabled-direct")
+	checkIncompleteAdmission(t, b, shadow, direct, "switched off")
 }
