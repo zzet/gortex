@@ -54,7 +54,7 @@ func TestDetectChangesAnswersByDeadline(t *testing.T) {
 	require.Equal(t, []any{"edit.go"}, full["changed_files"])
 	require.Equal(t, root, full["repo_root"])
 
-	slowGit(t)
+	blockedGit(t)
 	payload, took := detect(200 * time.Millisecond)
 	require.Less(t, took, 2*time.Second, "the answer waited for git")
 	require.Equal(t, true, payload["files_pending"])
@@ -65,24 +65,28 @@ func TestDetectChangesAnswersByDeadline(t *testing.T) {
 	require.Equal(t, full["repo"], payload["repo"])
 }
 
-// slowGit puts a git that sleeps 3 s ahead of the real one on PATH.
-func slowGit(t *testing.T) {
+// blockedGit puts a git ahead of the real one on PATH that waits until the
+// test ends, so an answer_deadline always fires before git returns.
+func blockedGit(t *testing.T) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
-		t.Skip("the slow git stand-in is a shell script")
+		t.Skip("the blocked git stand-in is a shell script")
 	}
 	realGit, err := exec.LookPath("git")
 	require.NoError(t, err)
 	bin := t.TempDir()
+	release := filepath.Join(bin, "release")
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "git"),
-		[]byte("#!/bin/sh\nsleep 3\nexec "+realGit+" \"$@\"\n"), 0o755))
+		[]byte("#!/bin/sh\nwhile [ ! -e '"+release+"' ]; do sleep 0.05; done\nexec '"+realGit+"' \"$@\"\n"), 0o755))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0o644) })
 }
 
-// The Stop hook's answer_deadline falls after its wait_deadline, so an answer
-// whose relations lag still arrives as the labelled partial, file list
-// included, rather than as files_pending. A real stall on the same primary
-// checkout names the same tree.
+// An answer_deadline later than wait_deadline lets an answer whose relations
+// lag arrive as the labelled partial, file list included, rather than as
+// files_pending. (The Stop hook's own ordering of the two is pinned in
+// internal/hooks.) A real stall on the same primary checkout names the same
+// tree.
 func TestDetectChangesLabelledPartialBeatsAnswerDeadline(t *testing.T) {
 	s, root := newRelationFixture(t)
 	pendingFreshnessReceipt(s, "receipt-answer-by", "",
@@ -93,7 +97,7 @@ func TestDetectChangesLabelledPartialBeatsAnswerDeadline(t *testing.T) {
 	req.Params.Arguments = map[string]any{
 		"format":          "json",
 		"wait_deadline":   started.Add(150 * time.Millisecond).UTC().Format(time.RFC3339Nano),
-		"answer_deadline": started.Add(250 * time.Millisecond).UTC().Format(time.RFC3339Nano),
+		"answer_deadline": started.Add(5 * time.Second).UTC().Format(time.RFC3339Nano),
 	}
 	result, err := s.handleDetectChanges(context.Background(), req)
 	require.NoError(t, err)
@@ -104,7 +108,7 @@ func TestDetectChangesLabelledPartialBeatsAnswerDeadline(t *testing.T) {
 
 	// On a primary checkout too, a stalled call names the tree the full
 	// answer diffed.
-	slowGit(t)
+	blockedGit(t)
 	req.Params.Arguments = map[string]any{
 		"format":          "json",
 		"answer_deadline": time.Now().Add(200 * time.Millisecond).UTC().Format(time.RFC3339Nano),

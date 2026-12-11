@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -75,13 +77,17 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 	runCtx, cancel := context.WithCancel(context.WithValue(ctx, detectByDeadlineRunKey{}, true))
 	defer cancel()
 	// A full run this answer leaves behind joins the request's view and
-	// repository holds, as any abandoned handler does, and releases them when
-	// it actually exits. The join happens only once the run is abandoned, so
-	// an answer that arrives in time is not counted as one.
+	// repository holds and keeps its dispatch slot counted, as the deadline
+	// firewall does for a handler it stops waiting for, and releases both when
+	// it actually exits. The joins happen only once the run is abandoned, so an
+	// answer that arrives in time is not counted as one. The run is cancelled,
+	// not abandoned to a stall, so abandonedToolCalls is left alone: a burst of
+	// short hook deadlines must not push the server into refusing other calls.
 	var (
-		mu     sync.Mutex
-		exited bool
-		pin    *requestViewPin
+		mu              sync.Mutex
+		exited          bool
+		pin             *requestViewPin
+		releaseDispatch func()
 	)
 	done := make(chan *mcp.CallToolResult, 1)
 	go func() {
@@ -90,9 +96,16 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 			exited = true
 			mu.Unlock()
 			pin.release()
+			if releaseDispatch != nil {
+				releaseDispatch()
+			}
 		}()
 		defer func() {
 			if r := recover(); r != nil {
+				if s.logger != nil {
+					s.logger.Error("detect_changes: answer_deadline run panic recovered",
+						zap.Any("panic", r), zap.Stack("stack"))
+				}
 				done <- mcp.NewToolResultError(fmt.Sprintf("detect_changes: %v", r))
 			}
 		}()
@@ -112,6 +125,7 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 	mu.Lock()
 	if !exited {
 		pin = handoffRequestView(ctx, viewmetrics.HandoffAbandonedHandler)
+		releaseDispatch = daemon.RetainMCPDispatchCompletion(ctx)
 	}
 	mu.Unlock()
 	pending := map[string]any{

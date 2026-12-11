@@ -745,3 +745,12 @@ func runFromBytes(t *testing.T, data []byte, port int) {
 	t.Helper()
 	withStdin(t, data, func() { Run(port, ModeDeny) })
 }
+
+// The briefing's answer_deadline must fall after its wait_deadline, so a
+// labelled partial still beats files_pending, and before the round-trip
+// budget, so the early answer arrives before the hook gives up.
+func TestDetectChangesDeadlineOrdering(t *testing.T) {
+	if detectChangesWait >= detectChangesAnswerBy || detectChangesAnswerBy >= detectChangesBudget {
+		t.Fatalf("want wait %v < answer_by %v < budget %v", detectChangesWait, detectChangesAnswerBy, detectChangesBudget)
+	}
+}
