@@ -98,6 +98,10 @@ type proxyRelayConfig struct {
 	// as a daemon start. It runs off the relay goroutine, and the first
 	// connect attempt waits for it. Nil connects at once.
 	ensure func() proxyEnsureOutcome
+	// ensureRetry re-runs the daemon check while no daemon connects, after
+	// timings.ensureAfter and then every timings.ensureEvery. Nil never
+	// re-runs it.
+	ensureRetry func() proxyEnsureOutcome
 	// events records the session's episodes for doctor. Nil records none.
 	events *proxyEventLog
 }
@@ -176,6 +180,13 @@ type proxyRelayState struct {
 	// will be started for this session, because autostart is off or the
 	// user stopped the daemon: -32098 then tells the host to start it.
 	startNeeded bool
+	// ensureRetry, ensureTimer and ensureRetryDone run the daemon check
+	// again while no daemon connects; spawnFailedLogged keeps a failed
+	// start to one event per outage.
+	ensureRetry       func() proxyEnsureOutcome
+	ensureTimer       *time.Timer
+	ensureRetryDone   chan proxyEnsureOutcome
+	spawnFailedLogged bool
 
 	pending        map[string]*proxyPendingRequest
 	pendingSeq     uint64
@@ -328,6 +339,7 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) (err
 		sessionWrites: make(map[string]bool),
 		dropLogged:    make(map[string]time.Time),
 		eventLog:      cfg.events,
+		ensureRetry:   cfg.ensureRetry,
 	}
 	go state.dialer.run(relayCtx)
 	defer state.stopTimers()
@@ -408,6 +420,16 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) (err
 				return err
 			}
 
+		case <-timerChan(state.ensureTimer):
+			state.ensureTimer = nil
+			state.runEnsureRetry()
+
+		case outcome := <-state.ensureRetryDone:
+			state.ensureRetryDone = nil
+			if err := state.applyEnsureRetry(outcome); err != nil {
+				return err
+			}
+
 		case build := <-state.catalogReady:
 			if err := state.finishCatalog(build); err != nil {
 				return err
@@ -461,6 +483,10 @@ func (s *proxyRelayState) stopTimers() {
 	if s.holdTimer != nil {
 		s.holdTimer.Stop()
 		s.holdTimer = nil
+	}
+	if s.ensureTimer != nil {
+		s.ensureTimer.Stop()
+		s.ensureTimer = nil
 	}
 }
 
@@ -920,6 +946,11 @@ func (s *proxyRelayState) install(client *daemon.Client) {
 	s.lastErr = nil
 	s.mismatch = nil
 	s.startNeeded = false
+	s.spawnFailedLogged = false
+	if s.ensureTimer != nil {
+		s.ensureTimer.Stop()
+		s.ensureTimer = nil
+	}
 	connCtx, cancel := context.WithCancel(s.ctx)
 	s.connCancel = cancel
 	go readProxyDaemonFrames(connCtx, client, s.connGen, s.events)
@@ -1052,6 +1083,7 @@ func (s *proxyRelayState) lose(cause error) error {
 	}
 	s.armParkTimer()
 	s.requestConnect()
+	s.armEnsureRetry(s.timings.ensureAfter)
 	return nil
 }
 
@@ -1627,9 +1659,8 @@ func (s *proxyRelayState) recordEvent(kind, cause, daemonVersion string) {
 func (s *proxyRelayState) applyEnsure(outcome proxyEnsureOutcome) error {
 	s.ensurePending = false
 	s.startNeeded = outcome.startNeeded
-	if outcome.spawnFailed {
-		s.recordEvent(proxyEventEnsureFailed, "spawn_failed", "")
-	}
+	s.noteSpawnFailed(outcome)
+	s.armEnsureRetry(s.timings.ensureEvery)
 	if outcome.mismatch != nil {
 		if err := s.enterMismatch(*outcome.mismatch); err != nil {
 			return err
@@ -1642,6 +1673,63 @@ func (s *proxyRelayState) applyEnsure(outcome proxyEnsureOutcome) error {
 		}
 	}
 	s.requestConnect()
+	return nil
+}
+
+// noteSpawnFailed records a check that was allowed to start a daemon and
+// did not, once per outage.
+func (s *proxyRelayState) noteSpawnFailed(outcome proxyEnsureOutcome) {
+	if outcome.spawnFailed && !s.spawnFailedLogged {
+		s.spawnFailedLogged = true
+		s.recordEvent(proxyEventEnsureFailed, "spawn_failed", "")
+	}
+}
+
+// armEnsureRetry schedules the next daemon check, after wait, when the
+// session re-runs it and none is scheduled or running.
+func (s *proxyRelayState) armEnsureRetry(wait time.Duration) {
+	if s.ensureRetry == nil || s.ensureTimer != nil || s.ensureRetryDone != nil {
+		return
+	}
+	s.ensureTimer = time.NewTimer(wait)
+}
+
+// runEnsureRetry runs the daemon check off the relay loop while no daemon
+// is connected. It is skipped while the reachable daemon is incompatible:
+// the action the host was given brings up one this binary can use, and the
+// check must not replace a daemon another host may be relying on.
+func (s *proxyRelayState) runEnsureRetry() {
+	if s.client != nil || s.ensurePending {
+		return
+	}
+	if s.mismatch != nil {
+		s.armEnsureRetry(s.timings.ensureEvery)
+		return
+	}
+	done := make(chan proxyEnsureOutcome, 1)
+	s.ensureRetryDone = done
+	check := s.ensureRetry
+	go func() { done <- check() }()
+}
+
+// applyEnsureRetry takes the outcome of a re-run daemon check. A daemon
+// that connected meanwhile makes it moot. Otherwise it updates whether the
+// host must start the daemon, cuts the dialer's backoff short so a daemon
+// the check just started is picked up at once, and schedules the next check.
+func (s *proxyRelayState) applyEnsureRetry(outcome proxyEnsureOutcome) error {
+	if s.client != nil {
+		return nil
+	}
+	s.startNeeded = outcome.startNeeded
+	s.noteSpawnFailed(outcome)
+	if outcome.mismatch != nil {
+		if err := s.enterMismatch(*outcome.mismatch); err != nil {
+			return err
+		}
+	}
+	s.lastKick = time.Time{}
+	s.kickDialer()
+	s.armEnsureRetry(s.timings.ensureEvery)
 	return nil
 }
 

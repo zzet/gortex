@@ -43,6 +43,14 @@ const (
 	// proxyDropLogInterval limits the stderr line for host notifications
 	// dropped while the daemon is unavailable to one per kind per interval.
 	proxyDropLogInterval = 60 * time.Second
+	// proxyEnsureRetryAfter is how long a lost daemon connection stays lost
+	// before the proxy runs the autostart check itself, so a daemon that
+	// crashed is started again; proxyEnsureRetry is how often it re-runs the
+	// check while no daemon connects. The check never starts a daemon the
+	// user stopped, one a service unit owns, or one whose last start failed
+	// within the spawn cooldown.
+	proxyEnsureRetryAfter = 10 * time.Second
+	proxyEnsureRetry      = 10 * time.Second
 )
 
 // proxyStartupQueueMax bounds the frames held during the startup hold. A
@@ -58,6 +66,8 @@ type proxyTimings struct {
 	mismatchRetry   time.Duration
 	resetCoalesce   time.Duration
 	dropLogInterval time.Duration
+	ensureAfter     time.Duration
+	ensureEvery     time.Duration
 }
 
 func defaultProxyTimings() proxyTimings {
@@ -70,8 +80,14 @@ func defaultProxyTimings() proxyTimings {
 		mismatchRetry:   proxyMismatchRetry,
 		resetCoalesce:   proxyResetCoalesce,
 		dropLogInterval: proxyDropLogInterval,
+		ensureAfter:     proxyEnsureRetryAfter,
+		ensureEvery:     proxyEnsureRetry,
 	}
 }
+
+// proxySessionTimings are the timings of a `gortex mcp` session; tests
+// shorten them.
+var proxySessionTimings = defaultProxyTimings
 
 // nextProxyBackoff returns the delay after a failed attempt that followed a
 // delay of current: the minimum first, then doubling up to the maximum.

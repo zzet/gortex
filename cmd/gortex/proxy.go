@@ -130,6 +130,8 @@ func runProxy(ctx context.Context, surface *gortexmcp.ToolSurface) (ran bool, er
 	defer cancelWatch()
 
 	cfg := proxyRelayConfigFor(h, client, stdin, stdout, stderr, surface, orphanCh, parentProcessCWD)
+	cfg.timings = proxySessionTimings()
+	cfg.ensureRetry = mcpAutostartRetry
 	cfg.events = newProxyEventLog(defaultProxyEventLogPath())
 	if err := relayProxySessionWithConfig(ctx, cfg); err != nil {
 		return true, fmt.Errorf("proxy relay: %w", err)
@@ -153,18 +155,19 @@ func runColdProxy(ctx context.Context, surface *gortexmcp.ToolSurface, ensure fu
 	orphanCh, cancelWatch := watchProxyParent(ctx, stderr)
 	defer cancelWatch()
 	err = relayProxySessionWithConfig(ctx, proxyRelayConfig{
-		handshake: h,
-		stdin:     stdin,
-		stdout:    stdout,
-		stderr:    stderr,
-		surface:   surface,
-		orphan:    orphanCh,
-		clientCWD: parentProcessCWD,
-		dial:      dialDaemon,
-		timings:   defaultProxyTimings(),
-		coldStart: proxyColdStartCatalog(h),
-		ensure:    ensure,
-		events:    newProxyEventLog(defaultProxyEventLogPath()),
+		handshake:   h,
+		stdin:       stdin,
+		stdout:      stdout,
+		stderr:      stderr,
+		surface:     surface,
+		orphan:      orphanCh,
+		clientCWD:   parentProcessCWD,
+		dial:        dialDaemon,
+		timings:     proxySessionTimings(),
+		coldStart:   proxyColdStartCatalog(h),
+		ensure:      ensure,
+		ensureRetry: mcpAutostartRetry,
+		events:      newProxyEventLog(defaultProxyEventLogPath()),
 	})
 	if err != nil {
 		return fmt.Errorf("proxy relay: %w", err)

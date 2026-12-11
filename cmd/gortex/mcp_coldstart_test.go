@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -376,5 +377,224 @@ func requireTestMCPMismatchRelay(t *testing.T, wantAction string, wantInMessage 
 	}
 	if err := session.close(t); err != nil {
 		t.Fatalf("runMCP after stdin EOF = %v, want nil", err)
+	}
+}
+
+// autostartRetryMCP is a runMCP session with autostart on, short retry
+// timings and a fake daemon: isDaemonRunning reports alive, and each dial
+// while alive connects a new piped daemon that answers every request with
+// its own name.
+type autostartRetryMCP struct {
+	session *testMCPSession
+	alive   atomic.Bool
+	spawns  atomic.Int32
+	checks  atomic.Int32
+	dials   atomic.Int32
+	daemons chan *testProxyDaemon
+}
+
+func startAutostartRetryMCP(t *testing.T, alive bool, spawn func(*autostartRetryMCP) error) *autostartRetryMCP {
+	t.Helper()
+	testenv.Sandbox(t)
+	stubUnavailableMCPDaemon(t)
+	isolateSpawnLock(t)
+	t.Cleanup(restoreSeams)
+	t.Setenv("GORTEX_AUTOSTART", "1")
+	withFastDialRetry(t, time.Second)
+	stubEmbeddedMCP(t)
+	oldTimings, oldRetry := proxySessionTimings, mcpAutostartRetry
+	t.Cleanup(func() { proxySessionTimings, mcpAutostartRetry = oldTimings, oldRetry })
+
+	m := &autostartRetryMCP{daemons: make(chan *testProxyDaemon, 8)}
+	m.alive.Store(alive)
+	proxySessionTimings = func() proxyTimings {
+		timings := defaultProxyTimings()
+		timings.backoffMin, timings.backoffMax = time.Millisecond, 5*time.Millisecond
+		timings.ensureAfter, timings.ensureEvery = 20*time.Millisecond, 20*time.Millisecond
+		return timings
+	}
+	mcpAutostartRetry = func() proxyEnsureOutcome {
+		outcome := oldRetry()
+		m.checks.Add(1)
+		return outcome
+	}
+	binaryVersion = func() string { return "v0.64.14" }
+	isDaemonRunning = func() bool { return m.alive.Load() }
+	runningDaemonInfo = func() daemonIdentity {
+		return daemonIdentity{version: "v0.64.14", protocol: daemon.ProtocolVersion, protocolKnown: true}
+	}
+	serviceActive = func() bool { return false }
+	serviceConfigured = func() bool { return false }
+	stopIntentActive = func() bool { return false }
+	spawnDaemon = func() error {
+		m.spawns.Add(1)
+		return spawn(m)
+	}
+	dialDaemon = func(daemon.Handshake) (*daemon.Client, error) {
+		if !m.alive.Load() {
+			return nil, daemon.ErrDaemonUnavailable
+		}
+		name := fmt.Sprintf("daemon-%d", m.dials.Add(1))
+		client, fake := newTestProxyDaemon(t, name)
+		go answerAsTestDaemon(fake, name)
+		m.daemons <- fake
+		return client, nil
+	}
+	m.session = startTestMCP(t)
+	return m
+}
+
+// answerAsTestDaemon answers every request the proxy sends with a result
+// naming the daemon, until the connection closes.
+func answerAsTestDaemon(d *testProxyDaemon, name string) {
+	for frame := range d.frames {
+		var envelope struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if json.Unmarshal(frame, &envelope) != nil || len(envelope.ID) == 0 || envelope.Method == "" {
+			continue
+		}
+		result := `{"content":[{"type":"text","text":"` + name + `"}]}`
+		if envelope.Method == "initialize" {
+			result = `{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"` + name + `"}}`
+		}
+		reply := `{"jsonrpc":"2.0","id":` + string(envelope.ID) + `,"result":` + result + "}\n"
+		if _, err := d.conn.Write([]byte(reply)); err != nil {
+			return
+		}
+	}
+}
+
+// initialize opens the host session, whichever answers it.
+func (m *autostartRetryMCP) initialize(t *testing.T) {
+	t.Helper()
+	m.session.send(t, testMCPInitialize)
+	for {
+		frame := m.session.next(t, testMCPColdWait)
+		if testFrameHasID(frame, "1") {
+			requireTestResult(t, frame, "1")
+			return
+		}
+	}
+}
+
+// callUntilServed sends a tools/call until a daemon answers it, and returns
+// the name of the daemon that did. Notifications are skipped and -32098
+// replies retried.
+func (m *autostartRetryMCP) callUntilServed(t *testing.T, firstID int) string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for id := firstID; time.Now().Before(deadline); id++ {
+		want := fmt.Sprint(id)
+		m.session.send(t, `{"jsonrpc":"2.0","id":`+want+`,"method":"tools/call","params":{"name":"search","arguments":{"query":"x"}}}`)
+		for {
+			frame := m.session.next(t, testMCPColdWait)
+			if !testFrameHasID(frame, want) {
+				continue
+			}
+			decoded := decodeTestFrame(t, frame)
+			if decoded.Error == nil {
+				// The first result after a restart also carries the reset
+				// note; the daemon's own text comes first.
+				texts := testResultTexts(t, frame)
+				if len(texts) == 0 {
+					t.Fatalf("result = %s, want a text naming the daemon", frame)
+				}
+				return texts[0]
+			}
+			if decoded.Error.Code != proxyDaemonUnavailableCode {
+				t.Fatalf("tools/call = %s, want a result or -32098", frame)
+			}
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("no daemon served a call within 5s (spawns %d, checks %d); stderr:\n%s", m.spawns.Load(), m.checks.Load(), m.session.stderr.String())
+	return ""
+}
+
+// The proxy starts the daemon again itself, under the same autostart check
+// as at startup: after a start that never brought a daemon up, and after
+// the daemon it was connected to crashed.
+func TestRunMCPRetriesAutostartAfterFailedStartOrCrash(t *testing.T) {
+	t.Run("first start never came up", func(t *testing.T) {
+		m := startAutostartRetryMCP(t, false, func(m *autostartRetryMCP) error {
+			if m.spawns.Load() > 1 {
+				m.alive.Store(true)
+			}
+			return nil
+		})
+		m.initialize(t)
+		if got := m.callUntilServed(t, 2); got != "daemon-1" {
+			t.Fatalf("served by %q, want the daemon the retry started", got)
+		}
+		if got := m.spawns.Load(); got != 2 {
+			t.Fatalf("spawns = %d, want the startup spawn and one retry", got)
+		}
+	})
+
+	t.Run("daemon crashed", func(t *testing.T) {
+		m := startAutostartRetryMCP(t, true, func(m *autostartRetryMCP) error {
+			m.alive.Store(true)
+			return nil
+		})
+		m.initialize(t)
+		if got := m.callUntilServed(t, 2); got != "daemon-1" {
+			t.Fatalf("served by %q before the crash, want daemon-1", got)
+		}
+		m.alive.Store(false)
+		(<-m.daemons).stop()
+		if got := m.callUntilServed(t, 100); got != "daemon-2" {
+			t.Fatalf("served by %q after the crash, want the daemon the retry started", got)
+		}
+		if got := m.spawns.Load(); got != 1 {
+			t.Fatalf("spawns = %d, want one, by the retry", got)
+		}
+	})
+}
+
+// The retry never starts a daemon the user stopped, one a service unit owns,
+// or one whose start failed within the spawn cooldown; with a stop intent
+// the host is told to start the daemon.
+func TestRunMCPAutostartRetryHonoursStopIntentServiceUnitAndCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		before      func()
+		startNeeded bool
+	}{
+		{name: "stop intent", before: func() { stopIntentActive = func() bool { return true } }, startNeeded: true},
+		{name: "service unit", before: func() { serviceConfigured = func() bool { return true } }},
+		{name: "spawn cooldown", before: stampSpawnFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := startAutostartRetryMCP(t, true, func(*autostartRetryMCP) error {
+				return errors.New("the retry must not spawn here")
+			})
+			m.initialize(t)
+			if got := m.callUntilServed(t, 2); got != "daemon-1" {
+				t.Fatalf("served by %q, want daemon-1", got)
+			}
+			tc.before()
+			m.alive.Store(false)
+			(<-m.daemons).stop()
+			checks := m.checks.Load()
+			waitForTestCount(t, &m.checks, checks+3)
+			if got := m.spawns.Load(); got != 0 {
+				t.Fatalf("spawns = %d after %d retries, want none", got, m.checks.Load()-checks)
+			}
+			m.session.send(t, `{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"search","arguments":{"query":"x"}}}`)
+			var data map[string]any
+			for {
+				frame := m.session.next(t, testMCPColdWait)
+				if testFrameHasID(frame, "50") {
+					data = requireTestError(t, frame, "50", proxyDaemonUnavailableCode)
+					break
+				}
+			}
+			if gotStart := data["required_action"] == "start_daemon"; gotStart != tc.startNeeded {
+				t.Fatalf("required_action = %v, want start_daemon only with a stop intent", data["required_action"])
+			}
+		})
 	}
 }

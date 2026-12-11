@@ -403,6 +403,15 @@ func mcpStartupEnsure(availabilityErr error, autostart bool) func() proxyEnsureO
 	}
 }
 
+// mcpAutostartRetry is the daemon check a relay re-runs while no daemon
+// connects: the startup check under the current autostart setting, so a
+// daemon that crashed or failed its first start is started again, except
+// where ensureDaemonReadyWithError refuses (a stop intent, a service unit,
+// the spawn cooldown).
+var mcpAutostartRetry = func() proxyEnsureOutcome {
+	return mcpStartupEnsure(nil, daemon.ParseAutostart())()
+}
+
 // runMCPWithEmbeddedFallback is the launch of a machine that opted into the
 // embedded server: ensure a daemon is up (auto-starting it under a
 // single-flight lock when GORTEX_AUTOSTART allows), relay over its socket,
