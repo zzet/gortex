@@ -250,6 +250,9 @@ func ensureDaemonReadyWithCause(autostart bool) (daemonDecision, daemonIdentity,
 		identity := runningDaemonInfo()
 		if autostart && identity.olderThan(binaryVersion()) {
 			decision, observedMismatch, err := replaceStaleDaemon(identity)
+			if errors.Is(err, errHandoffStopIntent) {
+				return daemonUnavailable, daemonIdentity{}, ensureCauseStopIntent, nil
+			}
 			cause := ""
 			if err != nil || decision == daemonUnavailable {
 				cause = ensureCauseHandoffFailed
@@ -329,6 +332,10 @@ func ensureDaemonReadyWithCause(autostart bool) (daemonDecision, daemonIdentity,
 	return daemonAutostarted, daemonIdentity{}, "", nil
 }
 
+// errHandoffStopIntent ends a stale-daemon handoff that finds the stop
+// intent: the daemon it would replace is one the user is stopping.
+var errHandoffStopIntent = errors.New("daemon stop requested")
+
 // replaceStaleDaemon swaps a live daemon that is older than this binary for
 // one started from it. Upgrades used to do this from the Homebrew cask's
 // postflight hook; doing it here covers every install channel and runs
@@ -359,6 +366,11 @@ func replaceStaleDaemon(observed daemonIdentity) (daemonDecision, daemonIdentity
 	}
 	defer func() { _ = lock.Unlock() }()
 
+	// `gortex daemon stop` records its intent before the daemon shuts down,
+	// so a daemon that still answers may be one the user is stopping.
+	if stopIntentActive() {
+		return daemonUnavailable, daemonIdentity{}, errHandoffStopIntent
+	}
 	identity := runningDaemonInfo()
 	if identity.mismatch() {
 		observedMismatch = identity
@@ -434,6 +446,9 @@ func replaceStaleDaemon(observed daemonIdentity) (daemonDecision, daemonIdentity
 			return daemonReady, observedMismatch, daemonMismatchError(current)
 		}
 		return daemonUnavailable, observedMismatch, daemonHandoffError(identity, "recheck daemon after close", current.err)
+	}
+	if stopIntentActive() {
+		return daemonUnavailable, daemonIdentity{}, errHandoffStopIntent
 	}
 	if err := spawnDaemon(); err != nil {
 		stampSpawnFailure()

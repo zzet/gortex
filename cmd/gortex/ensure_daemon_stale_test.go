@@ -144,6 +144,44 @@ func TestEnsureDaemon_StaleStopFailureKeepsOldDaemon(t *testing.T) {
 	}
 }
 
+// `gortex daemon stop` records its intent before the daemon shuts down, so an
+// older daemon can still answer while the user stops it. The handoff then
+// neither stops it nor starts a replacement, whether the intent is there when
+// the spawn lock is taken or arrives while the old daemon stops, and reports
+// the stop intent.
+func TestEnsureDaemon_StaleHandoffHonoursStopIntent(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		duringStop bool
+		wantStops  int32
+	}{
+		{name: "intent recorded before the handoff"},
+		{name: "intent recorded while the old daemon stops", duringStop: true, wantStops: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := installStaleDaemonFixture(t, "v0.70.0", "v0.71.0")
+			var stopped atomic.Bool
+			stopped.Store(!tc.duringStop)
+			stopIntentActive = stopped.Load
+			stopStaleDaemon = func(daemonIdentity) error {
+				f.stops.Add(1)
+				stopped.Store(true)
+				f.mu.Lock()
+				f.alive = false
+				f.mu.Unlock()
+				return nil
+			}
+			decision, _, cause, err := ensureDaemonReadyWithCause(true)
+			if err != nil || decision != daemonUnavailable || cause != ensureCauseStopIntent {
+				t.Fatalf("got decision=%d cause=%q err=%v, want daemonUnavailable with cause %q", decision, cause, err, ensureCauseStopIntent)
+			}
+			if f.stops.Load() != tc.wantStops || f.spawns.Load() != 0 {
+				t.Fatalf("got stops=%d spawns=%d, want stops=%d and no spawn", f.stops.Load(), f.spawns.Load(), tc.wantStops)
+			}
+		})
+	}
+}
+
 func TestEnsureDaemon_StaleSupervisedDaemonRestartsThroughSupervisor(t *testing.T) {
 	f := installStaleDaemonFixture(t, "v0.70.0", "v0.71.0")
 	serviceActive = func() bool { return true }
