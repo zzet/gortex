@@ -15,6 +15,7 @@ import (
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/runtimeactivity"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -275,11 +276,11 @@ func (s *Server) trackMutationTicket(ticket *indexer.MutationTicket) *mutationRe
 	if s.multiIndexer != nil {
 		repo = s.multiIndexer.RepoForFile(ticket.Path)
 	}
-	return s.trackScopedMutationTicket(ticket, repo, "", "", nil, s.canonicalProjectionRetirement(ticket.Path))
+	return s.trackScopedMutationTicket(ticket, repo, "", "", true, nil, s.canonicalProjectionRetirement(ticket.Path))
 }
 
 func (s *Server) trackCheckoutRefreshTicket(ticket *indexer.CheckoutRefreshTicket) *mutationReceipt {
-	return s.trackScopedMutationTicket(ticket.Ticket, ticket.RepoPrefix, ticket.CheckoutID, ticket.Incarnation, nil)
+	return s.trackScopedMutationTicket(ticket.Ticket, ticket.RepoPrefix, ticket.CheckoutID, ticket.Incarnation, true, nil)
 }
 
 // trackCheckoutRecoveryTicket lets verified whole-checkout recovery retire
@@ -293,10 +294,15 @@ func (s *Server) trackCheckoutRecoveryTicket(ticket *indexer.CheckoutRefreshTick
 			captured[id] = struct{}{}
 		}
 	}
-	return s.trackScopedMutationTicket(ticket.Ticket, ticket.RepoPrefix, ticket.CheckoutID, ticket.Incarnation, captured)
+	return s.trackScopedMutationTicket(ticket.Ticket, ticket.RepoPrefix, ticket.CheckoutID, ticket.Incarnation, false, captured)
 }
 
-func (s *Server) trackScopedMutationTicket(ticket *indexer.MutationTicket, repo, checkoutID, incarnation string, recoveryCandidates map[string]struct{}, retirements ...*sourceProjectionRetirement) *mutationReceipt {
+// trackScopedMutationTicket records a receipt for ticket. edit marks an MCP
+// edit's receipt: from here to its terminal consumer it counts as
+// interactive pressure, so background producers back off while the edit's
+// publication is still pending, even after the edit call itself returned.
+// Whole-checkout recovery is background and passes false.
+func (s *Server) trackScopedMutationTicket(ticket *indexer.MutationTicket, repo, checkoutID, incarnation string, edit bool, recoveryCandidates map[string]struct{}, retirements ...*sourceProjectionRetirement) *mutationReceipt {
 	receipt := &mutationReceipt{
 		ticket:              ticket,
 		id:                  fmt.Sprintf("mutation-%d", mutationReceiptSequence.Add(1)),
@@ -317,6 +323,9 @@ func (s *Server) trackScopedMutationTicket(ticket *indexer.MutationTicket, repo,
 	}
 	if publication != nil {
 		indexer.DefaultPublicationPhases().Rekey(publication.Key(), receipt.id)
+	}
+	if edit {
+		runtimeactivity.BeginEditReceipt()
 	}
 	s.mutationReceipts.Store(receipt.id, receipt)
 	go func() {
@@ -352,6 +361,9 @@ func (s *Server) trackScopedMutationTicket(ticket *indexer.MutationTicket, repo,
 			retention = mutationCommitRetention
 		}
 		s.scheduleMutationReceiptExpiry(receipt, retention)
+		if edit {
+			runtimeactivity.EndEditReceipt()
+		}
 		close(receipt.done)
 		// Read-only content verification is outside ACK completion and the
 		// repository lane. Canonical backend ownership needs no departed view pin.

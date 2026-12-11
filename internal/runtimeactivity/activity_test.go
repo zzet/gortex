@@ -122,3 +122,63 @@ func TestTrackerKindEpochCountsTransitionsOfItsKind(t *testing.T) {
 		t.Fatalf("zero-value tracker epoch after Begin = %d, want 1", got)
 	}
 }
+
+// The interactive pressure decision: busy past two live dispatch grants or
+// while any edit receipt is pending; its sequence moves on every transition;
+// an exclusion leaves a consumer's own waiting callers out; and the rise
+// channel closes at the next rise, or is already closed while busy.
+func TestTrackerInteractivePressure(t *testing.T) {
+	tracker := NewTracker()
+	expect := func(label string, want bool, wantSeq uint64) {
+		t.Helper()
+		busy, seq := tracker.InteractivePressure()
+		if busy != want || seq != wantSeq {
+			t.Fatalf("%s: pressure = (%v, %d), want (%v, %d)", label, busy, seq, want, wantSeq)
+		}
+	}
+	expect("idle", false, 0)
+	rise := tracker.InteractivePressureRise()
+	tracker.BeginDispatch()
+	tracker.BeginDispatch()
+	expect("two grants", false, 0)
+	select {
+	case <-rise:
+		t.Fatal("the rise channel closed without a rise")
+	default:
+	}
+	tracker.BeginDispatch()
+	expect("three grants", true, 1)
+	select {
+	case <-rise:
+	default:
+		t.Fatal("the rise channel did not close at the rise")
+	}
+	select {
+	case <-tracker.InteractivePressureRise():
+	default:
+		t.Fatal("the rise channel of a busy tracker is not closed")
+	}
+	if busy, seq := tracker.InteractivePressureExcluding(1); busy || seq != 1 {
+		t.Fatalf("excluding one waiting caller = (%v, %d), want (false, 1)", busy, seq)
+	}
+	tracker.EndDispatch()
+	expect("back to two grants", false, 2)
+
+	tracker.BeginEditReceipt()
+	expect("a pending edit receipt", true, 3)
+	if busy, _ := tracker.InteractivePressureExcluding(2); !busy {
+		t.Fatal("an exclusion of grants hid a pending edit receipt")
+	}
+	tracker.BeginEditReceipt()
+	tracker.EndEditReceipt()
+	expect("one receipt still pending", true, 3)
+	tracker.EndEditReceipt()
+	expect("every receipt settled", false, 4)
+
+	tracker.EndDispatch()
+	tracker.EndDispatch()
+	tracker.EndDispatch() // an unbalanced end cannot drive the count negative
+	tracker.BeginDispatch()
+	tracker.BeginDispatch()
+	expect("an underflow repaired to zero", false, 4)
+}
