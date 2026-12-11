@@ -49,6 +49,32 @@ Flags:
 - `-out PATH` — primary output (default stdout)
 - `-csv PATH` / `-json PATH` — companion outputs
 - `-format markdown|csv|json` — primary format
+- `-detect` — add the change.detect lanes (below)
+- `-dirty-fixture` — index a scratch linked worktree of `-repo` with 10
+  modified files (4 hunks each) and 1 deleted file instead of the corpus
+  itself; implies `-detect`. The worktree is removed on exit.
+- `-writers N` — N concurrent `edit_file` writers, each on its own fixture
+  file, while the detect lanes run; needs `-dirty-fixture`
+
+### change.detect lanes
+
+`detect_full`, `detect_summary` (`summary_only`), `detect_compact`,
+`detect_compare` (`scope:compare base_ref:HEAD~1 limit:5`) and
+`pr_context_diff_verify` (`pr_review_context base:HEAD~1
+sections:diff_context,verify`). The compare lanes skip on a corpus without a
+parent commit. Each lane reports how many of its calls came back as the
+deadline wrapper's abandonment (deadline from `GORTEX_MCP_TOOL_TIMEOUT`), the
+peak number of abandoned handlers still running, and per-phase percentiles
+when the detect response carries `timings_ms`. With `-writers`, the writers'
+own latencies are one extra row.
+
+```sh
+go run ./bench/daemon-latency -tools detect_full,detect_summary,detect_compact,detect_compare,pr_context_diff_verify \
+  -dirty-fixture -writers 2 -iter 20
+```
+
+The CSV output keeps its columns; the detect fields are in the markdown
+section and the JSON rows.
 
 Or via the CLI surface:
 
