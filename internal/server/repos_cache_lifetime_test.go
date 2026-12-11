@@ -178,7 +178,7 @@ func TestReposWorkerLifetimeReplacement(t *testing.T) {
 				t.Fatal("finished flights leaked generation")
 			}
 			h.repoSnapshot.mu.Lock()
-			rows, collected := h.repoSnapshot.rows, h.repoSnapshot.collected
+			rows, collected := h.repoSnapshot.value, h.repoSnapshot.collected
 			h.repoSnapshot.mu.Unlock()
 			if collected.IsZero() || len(rows) != 1 || rows[0].ID != "fresh" {
 				t.Fatalf("replacement cache overwritten: rows=%v collected=%v", rows, collected)
