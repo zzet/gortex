@@ -864,3 +864,30 @@ func TestRelayEditingToggleIsNotReplayed(t *testing.T) {
 		t.Fatalf("restart note = %q, want neither lost nor restored state", texts)
 	}
 }
+
+// A read with a null id that was in flight when a new daemon instance took
+// over is answered -32097 with the null id echoed, as the host sent it.
+func TestRelayParkedNullIDReadGetsSessionResetWithNullID(t *testing.T) {
+	initial, daemonA := newTestProxyDaemon(t, "daemon-a")
+	restarted, _ := newTestProxyDaemon(t, "daemon-b")
+	queue := &testDialQueue{}
+	relay := startTestRelay(t, initial, queue.dial, testProxyTimings())
+
+	relay.send(t, `{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"read","arguments":{"operation":"source"}}}`)
+	if got := daemonA.next(t); !testFrameHasID(got, "null") {
+		t.Fatalf("the read was not forwarded: %s", got)
+	}
+	queue.push(restarted)
+	daemonA.stop()
+
+	if got := relay.next(t); !jsonFrameMethod(got, "notifications/message") {
+		t.Fatalf("expected the reset message, got %s", got)
+	}
+	if got := relay.next(t); !jsonFrameMethod(got, "notifications/tools/list_changed") {
+		t.Fatalf("expected tools/list_changed, got %s", got)
+	}
+	data := requireTestError(t, relay.next(t), "null", proxySessionResetCode)
+	if data["session_reset"] != true {
+		t.Fatalf("data = %v, want session_reset", data)
+	}
+}

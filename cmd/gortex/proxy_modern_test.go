@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -192,7 +194,7 @@ func TestRelayReopensListenWithHostIDAfterRestart(t *testing.T) {
 			relay.send(t, `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{`+testModernMeta+`}}`)
 			daemonA.reply(t, daemonA.next(t), `{"supportedVersions":["2026-07-28"],"capabilities":{}}`)
 			requireTestResult(t, relay.next(t), "1")
-			relay.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_planning_mode","arguments":{"enabled":true},`+testModernMeta+`}}`)
+			relay.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_planning_mode","arguments":{"mode":"planning"},`+testModernMeta+`}}`)
 			daemonA.reply(t, daemonA.next(t), `{"content":[]}`)
 			requireTestResult(t, relay.next(t), "2")
 			relay.send(t, testListenFrame(`"L"`, filter))
@@ -242,7 +244,24 @@ func TestRelayCancelledListenIsNotReopened(t *testing.T) {
 	initial, daemonA := newTestProxyDaemon(t, "daemon-a")
 	restarted, daemonB := newTestProxyDaemon(t, "daemon-b")
 	queue := &testDialQueue{}
-	relay := startTestRelay(t, initial, queue.dial, testProxyTimings())
+	// The first dial after the loss carries the snapshot with the listen.
+	// It is held until the cancellation is handled and then fails, so every
+	// later dial carries the snapshot without it.
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	t.Cleanup(release)
+	var dials atomic.Int32
+	dial := func(h daemon.Handshake) (*daemon.Client, error) {
+		if dials.Add(1) == 1 {
+			close(firstEntered)
+			<-releaseFirst
+			return nil, daemon.ErrDaemonUnavailable
+		}
+		return queue.dial(h)
+	}
+	relay := startTestRelay(t, initial, dial, testProxyTimings())
 
 	relay.send(t, testListenFrame("5", `{"toolsListChanged":true}`))
 	daemonA.next(t)
@@ -250,11 +269,16 @@ func TestRelayCancelledListenIsNotReopened(t *testing.T) {
 	relay.next(t)
 
 	daemonA.stop()
-	waitForLockedBuffer(t, relay.stderr, "daemon connection lost")
+	select {
+	case <-firstEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the dialer never started a dial attempt")
+	}
 	relay.send(t, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}}`)
 	// The relay has handled the cancellation once it reports dropping it.
 	waitForLockedBuffer(t, relay.stderr, `dropped host "notifications/cancelled"`)
 	queue.push(restarted)
+	release()
 	waitForLockedBuffer(t, relay.stderr, "reconnected to daemon")
 
 	relay.send(t, `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"read","arguments":{"operation":"source"},`+testModernMeta+`}}`)
