@@ -33,6 +33,24 @@ func (s *Server) acquireBareOwnerReadScope(ctx context.Context) (*graphview.Repo
 	return lease, fences, nil
 }
 
+// AdmitDirectRead gives a direct REST store read the admission a tool call
+// takes: the serving repository lifetime, held until release runs, and the
+// reason for each repository whose bare-root owner transfer is pending.
+func (s *Server) AdmitDirectRead(ctx context.Context) (func(), map[string]error, error) {
+	scope, fences, err := s.acquireBareOwnerReadScope(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	var pending map[string]error
+	if len(fences) > 0 {
+		pending = make(map[string]error, len(fences))
+		for _, fence := range fences {
+			pending[fence.Graph.RepoPrefix] = bareOwnerPending(fence)
+		}
+	}
+	return scope.Release, pending, nil
+}
+
 func bareOwnerPending(record store_sqlite.BareOwnerTransition) error {
 	code := graphview.CodeViewBuilding
 	if record.OperatorRequired {
