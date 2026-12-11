@@ -223,8 +223,12 @@ type checkoutObservationJob struct {
 	found         bool
 	err           error
 
-	key       string // its observationJobs key
-	started   time.Time
+	key     string // its observationJobs key
+	started time.Time
+	// overdueAt is when the Git work running now passes its attempt limit,
+	// zero while no attempt runs. Git that ignores cancellation keeps an
+	// attempt running past it; the entry then drains like a cancelled one.
+	overdueAt atomic.Int64
 	lastTouch atomic.Int64 // unix nanoseconds of the last request that used it
 	spawns    atomic.Int64 // Git processes this entry started
 	status    atomic.Pointer[checkoutObservationStatus]
@@ -233,6 +237,26 @@ type checkoutObservationJob struct {
 }
 
 func (job *checkoutObservationJob) touch() { job.lastTouch.Store(time.Now().UnixNano()) }
+
+// startAttempt bounds the Git work starting now by limit and returns its
+// context; endAttempt marks it finished.
+func (job *checkoutObservationJob) startAttempt(limit time.Duration) (context.Context, context.CancelFunc) {
+	job.overdueAt.Store(time.Now().Add(limit).UnixNano())
+	return context.WithTimeout(job.ctx, limit)
+}
+
+func (job *checkoutObservationJob) endAttempt() { job.overdueAt.Store(0) }
+
+// draining reports an entry that no new request may join: cancelled, or
+// still running Git past its attempt limit. Either way its worker may not
+// have exited, so it keeps counting against capacity until it does.
+func (job *checkoutObservationJob) draining() bool {
+	if job.ctx.Err() != nil {
+		return true
+	}
+	at := job.overdueAt.Load()
+	return at != 0 && time.Now().UnixNano() > at
+}
 
 func (job *checkoutObservationJob) idleFor() time.Duration {
 	return time.Since(time.Unix(0, job.lastTouch.Load()))
@@ -470,7 +494,7 @@ func (l *CheckoutLifecycle) checkoutObservation(key string, target checkoutObser
 		return nil, ErrCheckoutRefreshStopped
 	}
 	if job := l.observationJobs[key]; job != nil {
-		if job.ctx.Err() == nil {
+		if !job.draining() {
 			job.touch()
 			if !channelClosed(job.done) {
 				viewmetrics.Count(viewmetrics.CheckoutObservationResumesTotal)
@@ -492,7 +516,7 @@ func (l *CheckoutLifecycle) checkoutObservation(key string, target checkoutObser
 			}
 			continue
 		}
-		expired := job.ctx.Err() != nil
+		expired := job.draining()
 		if expired {
 			stuck++
 		}
@@ -649,9 +673,10 @@ func (l *CheckoutLifecycle) runCheckoutObservationStages(key string, job *checko
 	var attemptCancel context.CancelFunc
 	for {
 		attempt++
-		attemptCtx, attemptCancel = context.WithTimeout(job.ctx, l.observationAttemptTimeout())
+		attemptCtx, attemptCancel = job.startAttempt(l.observationAttemptTimeout())
 		job.setStatus(cp.stage, attempt, 0, "")
 		proof, err := l.proveCheckoutObservation(attemptCtx, key, &cp)
+		job.endAttempt()
 		flush()
 		if err == nil {
 			job.proof = proof
@@ -696,7 +721,7 @@ func (l *CheckoutLifecycle) runCheckoutObservationStages(key string, job *checko
 			attempt++
 		}
 		job.setStatus(observationStageAuthorized, attempt, 0, "")
-		ctx, cancel := context.WithTimeout(job.ctx, l.observationAttemptTimeout())
+		ctx, cancel := job.startAttempt(l.observationAttemptTimeout())
 		proof := job.proof
 		var err error
 		if !sameAttempt {
@@ -710,6 +735,7 @@ func (l *CheckoutLifecycle) runCheckoutObservationStages(key string, job *checko
 			}
 		}
 		cancel()
+		job.endAttempt()
 		flush()
 		sameAttempt = false
 		if err == nil {

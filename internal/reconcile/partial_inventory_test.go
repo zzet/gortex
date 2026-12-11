@@ -160,9 +160,11 @@ func TestObserveCheckoutPairsListedCommitWithItsTree(t *testing.T) {
 	for i := range runs {
 		root := filepath.Join(dir, "wt", fmt.Sprintf("wt-%03d", i))
 		run(primary, "worktree", "add", "-q", "-b", filepath.Base(root), root)
-		marker, ok := gitstate.ResolveFamilyDirsFromMarker(root)
-		if !ok {
-			t.Fatalf("run %d: marker unreadable", i)
+		// ResolveFamilyMarker, not the marker reader alone: Windows always
+		// resolves through Git.
+		marker, err := gitstate.ResolveFamilyMarker(t.Context(), root)
+		if err != nil {
+			t.Fatalf("run %d: resolve checkout: %v", i, err)
 		}
 		inv, err := gitstate.InventorySelected(t.Context(), marker, root)
 		if err != nil {
