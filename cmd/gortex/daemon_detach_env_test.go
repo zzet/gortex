@@ -55,3 +55,19 @@ func TestAutostartDaemonEnvDropsKillPoint(t *testing.T) {
 	require.Equal(t, []string{"PATH=/bin", "HOME=/h"}, got)
 	require.Empty(t, warn.String())
 }
+
+// A daemon the user starts detached keeps the crash-test variable on purpose,
+// but says so on the terminal, so an exported variable never arms a daemon
+// silently through `daemon start --detach`, `daemon restart` or an upgrade.
+func TestDetachedStartWarnsWhenKillPointIsForwarded(t *testing.T) {
+	var warn bytes.Buffer
+	warnKillPointForwarded([]string{"PATH=/bin", killpoint.EnvVar + "=published"}, &warn)
+	require.Contains(t, warn.String(), killpoint.EnvVar+"=published")
+	require.Equal(t, 1, strings.Count(warn.String(), "\n"), "one line")
+
+	warn.Reset()
+	warnKillPointForwarded([]string{"PATH=/bin", killpoint.EnvVar + "=  "}, &warn)
+	require.Empty(t, warn.String(), "a blank value does not arm, so it is not reported")
+
+	warnKillPointForwarded([]string{"PATH=/bin"}, nil) // no writer: no panic
+}

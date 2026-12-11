@@ -1152,6 +1152,8 @@ func detachedDaemonCommand(exe string, args []string, automatic bool, warn io.Wr
 	}
 	if automatic {
 		env = autostartDaemonEnv(env, warn)
+	} else {
+		warnKillPointForwarded(env, warn)
 	}
 	child := exec.Command(exe, args...)
 	child.Env = env
