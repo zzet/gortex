@@ -109,7 +109,7 @@ func (s *retirementStallStore) whileReaderHeld(bounded bool, read func() error) 
 		defer close(finished)
 		leaseCtx, cancel := context.WithTimeout(context.Background(), 2*retirementStall)
 		defer cancel()
-		holder = s.Store.WithFileEditingContextReader(leaseCtx, func(context.Context, graph.FileEditingContextRows) error {
+		holder = s.WithFileEditingContextReader(leaseCtx, func(context.Context, graph.FileEditingContextRows) error {
 			close(held)
 			select {
 			case <-done:
@@ -122,7 +122,7 @@ func (s *retirementStallStore) whileReaderHeld(bounded bool, read func() error) 
 	case <-held:
 	case <-finished:
 	}
-	before := s.Store.ReaderWaitMark()
+	before := s.ReaderWaitMark()
 	err := read()
 	waits := s.Store.ReaderWaitMark().PoolWaits - before.PoolWaits
 	close(done)

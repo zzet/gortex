@@ -99,7 +99,7 @@ func (s *Server) retireCaughtUpProjection(proofCtx, ctx context.Context, root st
 	}
 	// The catch-up is optional, so its reads stop where the read's allowance
 	// does. A store that cannot bound them keeps the unbounded reads.
-	var store projectionStore = backend
+	store := backend
 	if bounded, ok := s.graph.(contextProjectionReader); ok {
 		store = &contextProjectionStore{ctx: proofCtx, reader: bounded}
 	}
