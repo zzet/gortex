@@ -10,6 +10,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -178,15 +179,23 @@ type proxyRelayState struct {
 	ensureDone    chan proxyEnsureOutcome
 	// startNeeded is set when the startup check found no daemon and none
 	// will be started for this session, because autostart is off or the
-	// user stopped the daemon: -32098 then tells the host to start it.
-	startNeeded bool
+	// user stopped the daemon: -32098 then tells the host to start it, with
+	// startCommand.
+	startNeeded  bool
+	startCommand string
+	// mismatchReachable is set while the last connect attempt reached the
+	// incompatible daemon; a later attempt that finds no daemon clears it.
+	mismatchReachable bool
+	// ensureJobs counts the daemon checks still running, which the relay
+	// waits for, up to timings.ensureExitWait, before it returns.
+	ensureJobs sync.WaitGroup
 	// ensureRetry, ensureTimer and ensureRetryDone run the daemon check
-	// again while no daemon connects; spawnFailedLogged keeps a failed
+	// again while no daemon connects; ensureFailedLogged keeps a failed
 	// start to one event per outage.
-	ensureRetry       func() proxyEnsureOutcome
-	ensureTimer       *time.Timer
-	ensureRetryDone   chan proxyEnsureOutcome
-	spawnFailedLogged bool
+	ensureRetry        func() proxyEnsureOutcome
+	ensureTimer        *time.Timer
+	ensureRetryDone    chan proxyEnsureOutcome
+	ensureFailedLogged bool
 
 	pending        map[string]*proxyPendingRequest
 	pendingSeq     uint64
@@ -342,6 +351,7 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) (err
 		ensureRetry:   cfg.ensureRetry,
 	}
 	go state.dialer.run(relayCtx)
+	defer state.joinEnsure()
 	defer state.stopTimers()
 	defer state.closeClient()
 	defer func() {
@@ -362,7 +372,7 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) (err
 			done := make(chan proxyEnsureOutcome, 1)
 			state.ensurePending = true
 			state.ensureDone = done
-			go func() { done <- cfg.ensure() }()
+			state.startEnsure(done, cfg.ensure)
 		} else {
 			state.requestConnect()
 		}
@@ -416,9 +426,7 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) (err
 
 		case outcome := <-state.ensureDone:
 			state.ensureDone = nil
-			if err := state.applyEnsure(outcome); err != nil {
-				return err
-			}
+			state.applyEnsure(outcome)
 
 		case <-timerChan(state.ensureTimer):
 			state.ensureTimer = nil
@@ -426,9 +434,7 @@ func relayProxySessionWithConfig(ctx context.Context, cfg proxyRelayConfig) (err
 
 		case outcome := <-state.ensureRetryDone:
 			state.ensureRetryDone = nil
-			if err := state.applyEnsureRetry(outcome); err != nil {
-				return err
-			}
+			state.applyEnsureRetry(outcome)
 
 		case build := <-state.catalogReady:
 			if err := state.finishCatalog(build); err != nil {
@@ -855,11 +861,14 @@ func (s *proxyRelayState) handleDialResult(result proxyDialResult) error {
 		}
 		s.lastErr = result.err
 		if errors.Is(result.err, daemon.ErrProtocolVersionMismatch) {
+			s.mismatchReachable = true
 			return s.enterMismatch(daemonIdentityFromMismatch(result.err))
 		}
 		// A mismatch stays until a compatible daemon connects: when the
 		// incompatible daemon merely went away, the action it names still
-		// brings up a daemon this binary can use.
+		// brings up a daemon this binary can use. The autostart re-run may
+		// now start one (runEnsureRetry).
+		s.mismatchReachable = false
 		return nil
 	}
 	// Every restored client gets exactly one verdict; the dialer waits for
@@ -946,7 +955,8 @@ func (s *proxyRelayState) install(client *daemon.Client) {
 	s.lastErr = nil
 	s.mismatch = nil
 	s.startNeeded = false
-	s.spawnFailedLogged = false
+	s.mismatchReachable = false
+	s.ensureFailedLogged = false
 	if s.ensureTimer != nil {
 		s.ensureTimer.Stop()
 		s.ensureTimer = nil
@@ -1574,7 +1584,11 @@ func (s *proxyRelayState) writeUnavailable(id json.RawMessage, cause error, retr
 		"daemon_state":     s.daemonState(),
 	}
 	if s.startNeeded {
-		message += " No daemon will start by itself; start it with `" + daemonStartCommand() + "`."
+		command := s.startCommand
+		if command == "" {
+			command = "gortex daemon start"
+		}
+		message += " No daemon will start by itself; start it with `" + command + "`."
 		data["required_action"] = "start_daemon"
 	}
 	if cause != nil {
@@ -1653,84 +1667,97 @@ func (s *proxyRelayState) recordEvent(kind, cause, daemonVersion string) {
 	s.eventLog.record(event)
 }
 
-// applyEnsure takes the outcome of the startup daemon check: an incompatible
-// daemon enters the mismatch sub-state at once, and the first connect attempt
-// starts now.
-func (s *proxyRelayState) applyEnsure(outcome proxyEnsureOutcome) error {
+// applyEnsure takes the outcome of the startup daemon check, and the first
+// connect attempt starts now. That attempt, not the check, decides whether
+// the daemon is incompatible.
+func (s *proxyRelayState) applyEnsure(outcome proxyEnsureOutcome) {
 	s.ensurePending = false
-	s.startNeeded = outcome.startNeeded
-	s.noteSpawnFailed(outcome)
+	s.applyEnsureOutcome(outcome)
 	s.armEnsureRetry(s.timings.ensureEvery)
-	if outcome.mismatch != nil {
-		if err := s.enterMismatch(*outcome.mismatch); err != nil {
-			return err
-		}
-		// The check already resolved the first attempt: held frames get the
-		// mismatch answer now.
-		s.startupHolding = false
-		if err := s.settleHold(); err != nil {
-			return err
-		}
-	}
 	s.requestConnect()
-	return nil
 }
 
-// noteSpawnFailed records a check that was allowed to start a daemon and
-// did not, once per outage.
-func (s *proxyRelayState) noteSpawnFailed(outcome proxyEnsureOutcome) {
-	if outcome.spawnFailed && !s.spawnFailedLogged {
-		s.spawnFailedLogged = true
-		s.recordEvent(proxyEventEnsureFailed, "spawn_failed", "")
+// applyEnsureOutcome records whether the host must start the daemon, and a
+// failed start once per outage.
+func (s *proxyRelayState) applyEnsureOutcome(outcome proxyEnsureOutcome) {
+	s.startNeeded = outcome.startNeeded
+	s.startCommand = outcome.startCommand
+	if outcome.failure != "" && !s.ensureFailedLogged {
+		s.ensureFailedLogged = true
+		s.recordEvent(proxyEventEnsureFailed, outcome.failure, "")
+	}
+}
+
+// startEnsure runs a daemon check off the relay loop and delivers its
+// outcome on done, which must have room for it.
+func (s *proxyRelayState) startEnsure(done chan<- proxyEnsureOutcome, check func() proxyEnsureOutcome) {
+	s.ensureJobs.Add(1)
+	go func() {
+		defer s.ensureJobs.Done()
+		done <- check()
+	}()
+}
+
+// joinEnsure waits, up to timings.ensureExitWait, for the daemon checks
+// still running. A check can be in the middle of a stale-daemon handoff;
+// leaving then could stop the old daemon without starting the new one.
+func (s *proxyRelayState) joinEnsure() {
+	if s.timings.ensureExitWait <= 0 {
+		return
+	}
+	joined := make(chan struct{})
+	go func() {
+		s.ensureJobs.Wait()
+		close(joined)
+	}()
+	timer := time.NewTimer(s.timings.ensureExitWait)
+	defer timer.Stop()
+	select {
+	case <-joined:
+	case <-timer.C:
 	}
 }
 
 // armEnsureRetry schedules the next daemon check, after wait, when the
 // session re-runs it and none is scheduled or running.
 func (s *proxyRelayState) armEnsureRetry(wait time.Duration) {
-	if s.ensureRetry == nil || s.ensureTimer != nil || s.ensureRetryDone != nil {
+	if s.ensureRetry == nil || wait <= 0 || s.ensureTimer != nil || s.ensureRetryDone != nil {
 		return
 	}
 	s.ensureTimer = time.NewTimer(wait)
 }
 
 // runEnsureRetry runs the daemon check off the relay loop while no daemon
-// is connected. It is skipped while the reachable daemon is incompatible:
-// the action the host was given brings up one this binary can use, and the
-// check must not replace a daemon another host may be relying on.
+// is connected. In the mismatch state it is skipped while the incompatible
+// daemon is still reachable, since the check must not replace a daemon
+// another host may be relying on, and when that daemon is newer, since only
+// a newer MCP host helps then. Once an older incompatible daemon is gone the
+// check runs, and starts this binary's daemon where autostart allows.
 func (s *proxyRelayState) runEnsureRetry() {
 	if s.client != nil || s.ensurePending {
 		return
 	}
-	if s.mismatch != nil {
+	if s.mismatch != nil && (s.mismatchReachable || proxyMismatchAction(*s.mismatch, binaryVersion()) == "restart_mcp_host") {
 		s.armEnsureRetry(s.timings.ensureEvery)
 		return
 	}
 	done := make(chan proxyEnsureOutcome, 1)
 	s.ensureRetryDone = done
-	check := s.ensureRetry
-	go func() { done <- check() }()
+	s.startEnsure(done, s.ensureRetry)
 }
 
 // applyEnsureRetry takes the outcome of a re-run daemon check. A daemon
 // that connected meanwhile makes it moot. Otherwise it updates whether the
 // host must start the daemon, cuts the dialer's backoff short so a daemon
 // the check just started is picked up at once, and schedules the next check.
-func (s *proxyRelayState) applyEnsureRetry(outcome proxyEnsureOutcome) error {
+func (s *proxyRelayState) applyEnsureRetry(outcome proxyEnsureOutcome) {
 	if s.client != nil {
-		return nil
+		return
 	}
-	s.startNeeded = outcome.startNeeded
-	s.noteSpawnFailed(outcome)
-	if outcome.mismatch != nil {
-		if err := s.enterMismatch(*outcome.mismatch); err != nil {
-			return err
-		}
-	}
+	s.applyEnsureOutcome(outcome)
 	s.lastKick = time.Time{}
 	s.kickDialer()
 	s.armEnsureRetry(s.timings.ensureEvery)
-	return nil
 }
 
 // writeMismatch answers a request while the daemon is incompatible: -32098,

@@ -51,6 +51,10 @@ const (
 	// within the spawn cooldown.
 	proxyEnsureRetryAfter = 10 * time.Second
 	proxyEnsureRetry      = 10 * time.Second
+	// proxyEnsureExitWait is how long the proxy, once its host has gone,
+	// waits for a daemon check still running, so a stale-daemon handoff is
+	// not cut off between stopping the old daemon and starting the new one.
+	proxyEnsureExitWait = 10 * time.Second
 )
 
 // proxyStartupQueueMax bounds the frames held during the startup hold. A
@@ -68,6 +72,7 @@ type proxyTimings struct {
 	dropLogInterval time.Duration
 	ensureAfter     time.Duration
 	ensureEvery     time.Duration
+	ensureExitWait  time.Duration
 }
 
 func defaultProxyTimings() proxyTimings {
@@ -82,6 +87,7 @@ func defaultProxyTimings() proxyTimings {
 		dropLogInterval: proxyDropLogInterval,
 		ensureAfter:     proxyEnsureRetryAfter,
 		ensureEvery:     proxyEnsureRetry,
+		ensureExitWait:  proxyEnsureExitWait,
 	}
 }
 
@@ -102,16 +108,18 @@ func nextProxyBackoff(current time.Duration, timings proxyTimings) time.Duration
 	return next
 }
 
-// proxyEnsureOutcome is what the startup daemon check found, for a session
-// that starts relaying before any daemon is connected.
+// proxyEnsureOutcome is what the daemon check found, for a session that
+// relays while no daemon is connected. Whether a daemon is incompatible is
+// left to the connect attempt that follows.
 type proxyEnsureOutcome struct {
-	// mismatch is the incompatible daemon the check found, if any.
-	mismatch *daemonIdentity
 	// startNeeded is set when no daemon runs and none will be started for
 	// this session: autostart is off, or the user stopped the daemon.
-	startNeeded bool
-	// spawnFailed is set when autostart was allowed but no daemon came up.
-	spawnFailed bool
+	// startCommand is then the command that starts it.
+	startNeeded  bool
+	startCommand string
+	// failure names why a start the check tried left no daemon (an
+	// ensureCause constant), or is empty.
+	failure string
 }
 
 // proxyRestoreSnapshot is the host protocol state a new daemon instance must

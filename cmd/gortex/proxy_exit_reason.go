@@ -91,8 +91,9 @@ func newProxyEventLog(path string) *proxyEventLog {
 }
 
 // record appends one event. Before a write that would take the file past
-// the cap, the file is rotated to <path>.1. Two proxies rotating at once can
-// lose a line; nothing worse.
+// the cap, the file is rotated to <path>.1. The lock is per process: two
+// proxies rotating at once can lose a line, or the older rotated file when
+// both renames land; the log is a diagnostic, never a record of work.
 func (l *proxyEventLog) record(event proxyEvent) {
 	if l == nil || l.path == "" {
 		return

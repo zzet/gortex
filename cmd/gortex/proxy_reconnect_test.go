@@ -929,3 +929,86 @@ func TestRelayInFlightPlanningToggleMarksPlanningUnknown(t *testing.T) {
 	// fenced write was not forwarded.
 	daemonB.expectNothing(t, 50*time.Millisecond)
 }
+
+// The autostart re-run waits out a mismatch only while it can help nothing:
+// while the incompatible daemon is still reachable, or when the fix is a
+// newer MCP host. Once an older daemon has exited, the re-run starts this
+// binary's daemon and the session is restored to it.
+func TestRelayAutostartRetryAfterIncompatibleDaemonExits(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		protocol    int
+		daemonExits bool
+		wantRetry   bool
+	}{
+		{name: "older daemon exits", protocol: daemon.ProtocolVersion - 1, daemonExits: true, wantRetry: true},
+		{name: "older daemon still reachable", protocol: daemon.ProtocolVersion - 1},
+		{name: "newer daemon exits", protocol: daemon.ProtocolVersion + 1, daemonExits: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initial, daemonA := newTestProxyDaemon(t, "daemon-a")
+			restarted, daemonB := newTestProxyDaemon(t, "daemon-b")
+			queue := &testDialQueue{}
+			mismatch := &daemon.ProtocolMismatchError{
+				DaemonVersion:       "v0.1.0",
+				DaemonProtocol:      tc.protocol,
+				DaemonProtocolKnown: true,
+				ClientProtocol:      daemon.ProtocolVersion,
+				Message:             "protocol mismatch",
+			}
+			var gone, started atomic.Bool
+			var dials, retries atomic.Int32
+			dial := func(h daemon.Handshake) (*daemon.Client, error) {
+				dials.Add(1)
+				switch {
+				case started.Load():
+					return queue.dial(h)
+				case gone.Load():
+					return nil, daemon.ErrDaemonUnavailable
+				}
+				return nil, mismatch
+			}
+			timings := testProxyTimings()
+			timings.ensureAfter, timings.ensureEvery = 2*time.Millisecond, 2*time.Millisecond
+			relay := startTestRelayWith(t, initial, dial, timings, func(cfg *proxyRelayConfig) {
+				cfg.ensureRetry = func() proxyEnsureOutcome {
+					retries.Add(1)
+					if gone.Load() && !started.Load() {
+						queue.push(restarted)
+						started.Store(true)
+					}
+					return proxyEnsureOutcome{}
+				}
+			})
+
+			daemonA.stop()
+			waitForLockedBuffer(t, relay.stderr, "is incompatible with this binary")
+			if tc.daemonExits {
+				gone.Store(true)
+			}
+			if !tc.wantRetry {
+				// Let the dialer see the current state before counting.
+				waitForTestCount(t, &dials, dials.Load()+2)
+				before := retries.Load()
+				waitForTestCount(t, &dials, dials.Load()+5)
+				if got := retries.Load(); got != before {
+					t.Fatalf("the re-run ran %d times during the mismatch, want none", got-before)
+				}
+				return
+			}
+			if got := relay.next(t); !jsonFrameMethod(got, "notifications/message") {
+				t.Fatalf("expected the reset message once this binary's daemon connected, got %s", got)
+			}
+			if got := relay.next(t); !jsonFrameMethod(got, "notifications/tools/list_changed") {
+				t.Fatalf("expected tools/list_changed, got %s", got)
+			}
+			relay.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"operation":"source"}}}`)
+			request := daemonB.next(t)
+			if !testFrameHasID(request, "2") {
+				t.Fatalf("call after the re-run was not forwarded: %s", request)
+			}
+			daemonB.reply(t, request, `{"content":[]}`)
+			requireTestResult(t, relay.next(t), "2")
+		})
+	}
+}

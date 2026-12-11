@@ -248,7 +248,11 @@ func TestRunMCPHandoffDoesNotBlockInitialize(t *testing.T) {
 		alive.Store(false)
 		return nil
 	}
-	spawnDaemon = func() error { return errors.New("no daemon is spawned in this test") }
+	var spawns atomic.Int32
+	spawnDaemon = func() error {
+		spawns.Add(1)
+		return errors.New("no daemon is spawned in this test")
+	}
 	var dials atomic.Int32
 	dialDaemon = func(daemon.Handshake) (*daemon.Client, error) {
 		dials.Add(1)
@@ -273,10 +277,27 @@ func TestRunMCPHandoffDoesNotBlockInitialize(t *testing.T) {
 	if got := dials.Load(); got != 0 {
 		t.Fatalf("the dialer made %d attempts before the handoff returned", got)
 	}
+	// The host closes stdin mid-handoff, after the old daemon was told to
+	// stop and before a replacement was started. runMCP must finish the
+	// handoff before it returns, or no daemon would be left.
+	closed := make(chan error, 1)
+	go func() { closed <- session.close(t) }()
+	select {
+	case err := <-closed:
+		t.Fatalf("runMCP returned (%v) while the handoff was still stopping the old daemon", err)
+	case <-time.After(200 * time.Millisecond):
+	}
 	release()
-	waitForTestCount(t, &dials, 1)
-	if err := session.close(t); err != nil {
-		t.Fatalf("runMCP after stdin EOF = %v, want nil", err)
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("runMCP after stdin EOF = %v, want nil", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("runMCP did not return after the handoff finished")
+	}
+	if spawns.Load() == 0 {
+		t.Fatal("runMCP returned before the handoff started the replacement")
 	}
 }
 

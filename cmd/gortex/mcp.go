@@ -361,7 +361,7 @@ func runMCP(cmd *cobra.Command, args []string) error {
 	if !mcpForceProxy && embeddedMCPPermitted(config.DefaultGlobalConfigPath(), mcpIndex) {
 		return runMCPWithEmbeddedFallback(cmd, availabilityErr, autostart)
 	}
-	return runColdProxy(ctx, proxyToolSurface(), mcpStartupEnsure(availabilityErr, autostart))
+	return runColdProxy(ctx, proxyToolSurface(), mcpStartupEnsure(autostart))
 }
 
 // embeddedMCPPermitted reports whether the machine-global config enables the
@@ -373,31 +373,21 @@ func embeddedMCPPermitted(configPath, index string) bool {
 
 // mcpStartupEnsure returns the background daemon check of a relay that starts
 // without a daemon: the same ensure an embedded-permitted launch runs before
-// it reads stdin, including the stale-daemon handoff. An incompatible daemon,
-// seen by the availability probe or by the check, puts the relay in its
-// mismatch state rather than ending the process: the host has already been
-// told the server is up.
-func mcpStartupEnsure(availabilityErr error, autostart bool) func() proxyEnsureOutcome {
+// it reads stdin, including the stale-daemon handoff. It does not decide
+// whether the daemon is incompatible. The identities ensure reports include
+// the old daemon of a handoff that succeeded, and a probe taken before ensure
+// can describe a daemon that is gone, so the connect attempt that follows is
+// what finds a daemon this binary cannot use.
+func mcpStartupEnsure(autostart bool) func() proxyEnsureOutcome {
 	return func() proxyEnsureOutcome {
-		decision, observed, err := ensureDaemonReadyWithError(autostart)
+		_, _, cause, _ := ensureDaemonReadyWithCause(autostart)
 		var outcome proxyEnsureOutcome
-		switch {
-		case observed.mismatch():
-			outcome.mismatch = &observed
-		case errors.Is(err, daemon.ErrProtocolVersionMismatch):
-			identity := daemonIdentityFromMismatch(err)
-			outcome.mismatch = &identity
-		case errors.Is(availabilityErr, daemon.ErrProtocolVersionMismatch):
-			identity := daemonIdentityFromMismatch(availabilityErr)
-			outcome.mismatch = &identity
-		}
-		if outcome.mismatch == nil && decision == daemonUnavailable {
-			switch {
-			case !autostart || stopIntentActive():
-				outcome.startNeeded = true
-			case !serviceConfigured():
-				outcome.spawnFailed = true
-			}
+		switch cause {
+		case ensureCauseAutostartOff, ensureCauseStopIntent:
+			outcome.startNeeded = true
+			outcome.startCommand = daemonStartCommand()
+		case ensureCauseLockTimeout, ensureCauseSpawnCooldown, ensureCauseSpawnFailed, ensureCauseHandoffFailed:
+			outcome.failure = cause
 		}
 		return outcome
 	}
@@ -409,7 +399,7 @@ func mcpStartupEnsure(availabilityErr error, autostart bool) func() proxyEnsureO
 // where ensureDaemonReadyWithError refuses (a stop intent, a service unit,
 // the spawn cooldown).
 var mcpAutostartRetry = func() proxyEnsureOutcome {
-	return mcpStartupEnsure(nil, daemon.ParseAutostart())()
+	return mcpStartupEnsure(daemon.ParseAutostart())()
 }
 
 // runMCPWithEmbeddedFallback is the launch of a machine that opted into the
@@ -478,7 +468,7 @@ func runMCPWithEmbeddedFallback(cmd *cobra.Command, availabilityErr error, autos
 		// tree it would serve). Relay without a daemon instead of exiting, so
 		// the host keeps a server that picks up a daemon once one starts.
 		fmt.Fprintf(os.Stderr, "[gortex] %v\n", err)
-		return runColdProxy(ctx, proxyToolSurface(), mcpStartupEnsure(availabilityErr, autostart))
+		return runColdProxy(ctx, proxyToolSurface(), mcpStartupEnsure(autostart))
 	}
 	return runEmbeddedMCP(cmd, logger, start)
 }
