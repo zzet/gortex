@@ -1596,11 +1596,11 @@ func (s *Server) refreshBatchGraphReleasing(ctx context.Context, state *batchTra
 	// Cancellation of the source request cannot abandon a committed batch.
 	// One budget covers admission and any passive full-ACK wait.
 	now := time.Now()
-	deadline := now.Add(s.mutationWaitDuration())
+	var deadline time.Time
 	if freshness := s.sourceAckPolicy(ctx).freshness; freshness.requireFresh {
-		if requested := freshness.effectiveDeadline(now, ctx); requested.Before(deadline) {
-			deadline = requested
-		}
+		deadline = freshness.effectiveDeadline(now, ctx)
+	} else {
+		deadline = now.Add(s.mutationWaitDuration())
 	}
 	ackCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 	defer cancel()
