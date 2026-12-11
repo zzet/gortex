@@ -1254,3 +1254,24 @@ func TestGoExtractor_GroupedTypeSpecLines(t *testing.T) {
 	}
 	assert.Equal(t, "Req is a request.", nodeByName(result.Nodes, "Req").Meta["doc"])
 }
+
+// A grouped type takes the doc above its own spec, else the group's, as
+// go/doc does; a single-spec group keeps the group doc.
+func TestGoExtractor_GroupedTypeDoc(t *testing.T) {
+	src := []byte("package api\n\n" +
+		"// Group doc.\ntype (\n" +
+		"\tPlain string\n" +
+		"\t// Own doc.\n\tOwn string\n" +
+		"\tAl = Plain\n" +
+		")\n\n" +
+		"// Solo group doc.\ntype (\n\tSolo int\n)\n")
+	result, err := NewGoExtractor().Extract("api/x.go", src)
+	require.NoError(t, err)
+	for name, want := range map[string]string{
+		"Plain": "Group doc.", "Own": "Own doc.", "Al": "Group doc.", "Solo": "Solo group doc.",
+	} {
+		n := nodeByName(result.Nodes, name)
+		require.NotNil(t, n, name)
+		assert.Equal(t, want, n.Meta["doc"], name)
+	}
+}
