@@ -144,3 +144,26 @@ func TestTrackUntrackRepositoryDrivesTheCheckoutLifecycle(t *testing.T) {
 	_, err = os.Stat(repo)
 	require.NoError(t, err, "untracking never touches the working tree")
 }
+
+func TestTrackRepositoryRetriesConfigWriteFailure(t *testing.T) {
+	srv, _, _, dir := newCatalogMCPServer(t)
+	repo := filepath.Join(dir, "tracked-repo")
+	gitInitWorktreeRepo(t, repo)
+	configPath := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.Remove(configPath))
+	require.NoError(t, os.Mkdir(configPath, 0o755))
+	req := mcplib.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"path": repo}
+	res, err := srv.handleTrackRepository(t.Context(), req)
+	require.NoError(t, err)
+	require.True(t, res.IsError)
+	require.Contains(t, extractTextFromContent(t, res.Content), "global config")
+
+	require.NoError(t, os.Remove(configPath))
+	res, err = srv.handleTrackRepository(t.Context(), req)
+	require.NoError(t, err)
+	require.False(t, res.IsError, "retry failed: %+v", res.Content)
+	saved, err := config.LoadGlobal(configPath)
+	require.NoError(t, err)
+	require.NotNil(t, saved.FindRepoByPath(repo))
+}

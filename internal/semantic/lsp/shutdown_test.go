@@ -56,11 +56,23 @@ func runShutdownHelper(t *testing.T, mode string) {
 		var req struct {
 			ID     int64  `json:"id"`
 			Method string `json:"method"`
+			Params struct {
+				InitializationOptions json.RawMessage `json:"initializationOptions"`
+			} `json:"params"`
 		}
 		if err := json.Unmarshal(body, &req); err != nil {
 			os.Exit(2)
 		}
 		_, _ = fmt.Fprintln(transcript, req.Method)
+		if out := os.Getenv(helperInitOptionsEnv); out != "" && req.Method == "initialize" {
+			opts := req.Params.InitializationOptions
+			if len(opts) == 0 {
+				opts = json.RawMessage(`null`)
+			}
+			if err := appendLine(out, string(opts)); err != nil {
+				os.Exit(2)
+			}
+		}
 		// The transcript is an unbuffered write, read only after the exact
 		// child's Wait. Disk durability is not part of LSP cooperation and must
 		// not hold its exit behind an unrelated filesystem sync.

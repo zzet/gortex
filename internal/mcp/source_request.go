@@ -10,6 +10,7 @@ import (
 	"unicode"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
@@ -37,6 +38,8 @@ func (s *Server) resolveSourceRequestView(ctx context.Context, selector graphvie
 	scope := ""
 	fq := fieldQuery{}
 	switch name {
+	case "get_symbol_source":
+		return s.resolvePendingLinkedSymbolSource(ctx, selector, req, freshness, capabilities), nil
 	case "read_file":
 		if req.GetString("keep", "") != "" || installedSkillPath(req.GetString("path", "")) {
 			return nil, nil
@@ -228,17 +231,24 @@ func (s *Server) sourceOverlayFile(ctx context.Context, absPath string) (content
 	if sourceRequestView(ctx) == nil {
 		return
 	}
-	snapshot, ok := overlayRequestSnapshotFromContext(ctx)
-	if !ok || snapshot == nil || !snapshot.canonical {
-		return
-	}
-	for _, file := range snapshot.files {
-		resolved, err := s.resolveOverlayRequestAbsPath(ctx, file.Path)
-		if err == nil && filepath.Clean(resolved) == filepath.Clean(absPath) {
-			return file.Content, true, file.Deleted, file.BaseSHA
-		}
+	if file := s.requestOverlayFile(ctx, absPath); file != nil {
+		return file.Content, true, file.Deleted, file.BaseSHA
 	}
 	return
+}
+
+func (s *Server) requestOverlayFile(ctx context.Context, absPath string) *daemon.OverlayFile {
+	snapshot, ok := overlayRequestSnapshotFromContext(ctx)
+	if !ok || snapshot == nil || !snapshot.canonical {
+		return nil
+	}
+	for i, file := range snapshot.files {
+		resolved, err := s.resolveOverlayRequestAbsPath(ctx, file.Path)
+		if err == nil && filepath.Clean(resolved) == filepath.Clean(absPath) {
+			return &snapshot.files[i]
+		}
+	}
+	return nil
 }
 
 // Broad source queries that exceed the scanner's resource budget retain the
@@ -254,6 +264,9 @@ func (s *Server) fallbackSourceSearch(ctx context.Context, req mcp.CallToolReque
 	view, err := s.resolveRequestView(ctx, selector, requestViewPolicy{freshness: freshness})
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
+	}
+	if view != nil {
+		view.selectedAutomatically = source.selectedAutomatically
 	}
 	source.sourceFallback = view
 	ctx = withRequestView(ctx, view)

@@ -39,6 +39,7 @@ const (
 	codexGortexNonPrefixedToolNamespace = "gortex"
 	codexMCPStartupTimeoutSeconds       = 90
 	codexDirectToolNamespacesMinMinor   = 142
+	codexRuntimeDirEnv                  = "XDG_RUNTIME_DIR"
 )
 
 const codexSessionStartMatcher = "startup|resume|clear|compact"
@@ -336,10 +337,9 @@ func codexHasDirectToolNamespaces(root map[string]any) bool {
 
 // upsertCodexMCPServer registers Gortex and gives its first-start daemon path
 // enough time to publish the initial snapshot: Codex's default MCP startup
-// timeout can expire before that path's 60-second wait. Existing
-// Gortex-authored launch, environment, approval, and tool-timeout settings are
-// preserved; only the startup timeout is managed, plus the one-time removal of
-// the `required` flag earlier releases wrote (see pruneManagedCodexRequired).
+// timeout can expire before that path's 60-second wait. Its env_vars allowlist
+// forwards XDG_RUNTIME_DIR so the Linux proxy can find the daemon socket in
+// the same runtime directory as the daemon.
 //
 // The command is pinned to an absolute path rather than the bare name, because
 // Codex launches this process itself and its PATH is not the PATH `gortex init`
@@ -352,6 +352,7 @@ func upsertCodexMCPServer(root map[string]any, opts agents.ApplyOpts) bool {
 	desired := map[string]any{
 		"command":             agents.ResolveGortexLaunchBinary(),
 		"args":                []string{"mcp"},
+		"env_vars":            []string{codexRuntimeDirEnv},
 		"startup_timeout_sec": codexMCPStartupTimeoutSeconds,
 	}
 	existing, exists := servers["gortex"]
@@ -377,6 +378,9 @@ func upsertCodexMCPServer(root map[string]any, opts agents.ApplyOpts) bool {
 	if pinCodexBareGortexCommand(entry) {
 		changed = true
 	}
+	if ensureCodexRuntimeDirForwarding(entry) {
+		changed = true
+	}
 	if !codexStartupTimeoutAtLeast(entry["startup_timeout_sec"], codexMCPStartupTimeoutSeconds) {
 		entry["startup_timeout_sec"] = codexMCPStartupTimeoutSeconds
 		changed = true
@@ -386,6 +390,29 @@ func upsertCodexMCPServer(root map[string]any, opts agents.ApplyOpts) bool {
 		root["mcp_servers"] = servers
 	}
 	return changed
+}
+
+func ensureCodexRuntimeDirForwarding(entry map[string]any) bool {
+	configured := entry["env_vars"]
+	names, ok := configured.([]any)
+	if configured != nil && !ok {
+		return false
+	}
+	// Codex also accepts inline tables with explicit environment sources.
+	for _, value := range names {
+		switch item := value.(type) {
+		case string:
+			if item == codexRuntimeDirEnv {
+				return false
+			}
+		case map[string]any:
+			if item["name"] == codexRuntimeDirEnv {
+				return false
+			}
+		}
+	}
+	entry["env_vars"] = append(names, codexRuntimeDirEnv)
+	return true
 }
 
 // pruneManagedCodexRequired removes the `required = true` flag that gortex

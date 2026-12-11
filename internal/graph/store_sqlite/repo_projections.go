@@ -162,9 +162,18 @@ func (s *Store) RepoLanguageCountsContext(ctx context.Context, repoPrefixes []st
 // Both filters are json_each CTEs, so changed-repo inference costs one indexed
 // SQLite query instead of one node scan per repository.
 func (s *Store) RepoNodeIDsByKinds(repoPrefixes []string, kinds []graph.NodeKind) []string {
+	out, err := s.RepoNodeIDsByKindsContext(context.Background(), repoPrefixes, kinds)
+	if err != nil {
+		panicOnFatal(err)
+	}
+	return out
+}
+
+// RepoNodeIDsByKindsContext reports read errors to callers that require a complete projection.
+func (s *Store) RepoNodeIDsByKindsContext(ctx context.Context, repoPrefixes []string, kinds []graph.NodeKind) ([]string, error) {
 	reposJSON, ok := projectionJSON(repoPrefixes)
 	if !ok || len(kinds) == 0 {
-		return nil
+		return nil, nil
 	}
 	kindValues := make([]string, 0, len(kinds))
 	for _, kind := range kinds {
@@ -172,12 +181,11 @@ func (s *Store) RepoNodeIDsByKinds(repoPrefixes []string, kinds []graph.NodeKind
 	}
 	kindsJSON, ok := projectionJSON(kindValues)
 	if !ok {
-		return nil
+		return nil, nil
 	}
-	rows, err := s.db.Query(repoNodeIDsByKindsQuery(), reposJSON, kindsJSON, s.viewGen)
+	rows, err := s.db.QueryContext(ctx, repoNodeIDsByKindsQuery(), reposJSON, kindsJSON, s.viewGen)
 	if err != nil {
-		panicOnFatal(err)
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -185,18 +193,15 @@ func (s *Store) RepoNodeIDsByKinds(repoPrefixes []string, kinds []graph.NodeKind
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			panicOnFatal(err)
-			return out
+			return out, err
 		}
 		out = append(out, id)
 	}
-	if err := rows.Err(); err != nil {
-		panicOnFatal(err)
-	}
+	err = rows.Err()
 	// The former ORDER BY n.id forced a temp B-tree over every matched row;
 	// the ID contract is kept with a Go-side sort instead.
 	sort.Strings(out)
-	return out
+	return out, err
 }
 
 // repoNodeIDsByKindsQuery and repoEdgesByKindsQuery are pure string builders
@@ -230,6 +235,15 @@ CROSS JOIN nodes AS n INDEXED BY nodes_by_repo_kind
 // Language and extension predicates are evaluated by SQLite, so callers never
 // materialize a workspace-wide KindFile snapshot merely to filter it in Go.
 func (s *Store) RepoFilePaths(repoPrefix, workspaceID string, languages, extensions []string) []string {
+	out, err := s.RepoFilePathsContext(context.Background(), repoPrefix, workspaceID, languages, extensions)
+	if err != nil {
+		panicOnFatal(err)
+	}
+	return out
+}
+
+// RepoFilePathsContext reports read errors to callers that require a complete projection.
+func (s *Store) RepoFilePathsContext(ctx context.Context, repoPrefix, workspaceID string, languages, extensions []string) ([]string, error) {
 	const pathExpr = `COALESCE(NULLIF(n.file_path, ''), n.id)`
 	var query strings.Builder
 	query.WriteString(`SELECT DISTINCT ` + pathExpr + ` FROM nodes AS n WHERE n.repo_prefix = ? AND n.kind = 'file'`)
@@ -254,25 +268,23 @@ func (s *Store) RepoFilePaths(repoPrefix, workspaceID string, languages, extensi
 	args = append(args, s.viewGen)
 	query.WriteString(` ORDER BY ` + pathExpr)
 
-	rows, err := s.db.Query(query.String(), args...)
+	rows, err := s.db.QueryContext(ctx, query.String(), args...)
 	if err != nil {
-		panicOnFatal(err)
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 	var out []string
 	for rows.Next() {
 		var path string
 		if err := rows.Scan(&path); err != nil {
-			panicOnFatal(err)
-			return out
+			return out, err
 		}
 		out = append(out, path)
 	}
 	if err := rows.Err(); err != nil {
-		panicOnFatal(err)
+		return out, err
 	}
-	return out
+	return out, nil
 }
 
 func normalizeProjectionExtensions(extensions []string) []string {

@@ -89,6 +89,59 @@ func TestIndexHealth_SurfacesSemanticEnrichmentState(t *testing.T) {
 		"partial enrichment must surface a recommendation, got: %q", rec)
 }
 
+// enrichmentRecommendation runs one fake pass with result and returns the
+// index_health recommendation and the pass's reported bound reason.
+func enrichmentRecommendation(t *testing.T, result *semantic.EnrichResult) (string, string) {
+	t.Helper()
+	srv, _ := setupTestServer(t)
+	mgr := semantic.NewManager(semantic.Config{
+		Enabled: true,
+		Providers: []semantic.ProviderConfig{
+			{Name: "lsp-fake", Languages: []string{"go"}, Priority: 1, Enabled: true},
+		},
+	}, zap.NewNop())
+	mgr.RegisterProvider(&fakeSemProvider{name: "lsp-fake", result: result})
+	_, _, err := mgr.EnrichAll(srv.graph, map[string]string{"repo-a": t.TempDir()}, semantic.EnrichOptions{})
+	require.NoError(t, err)
+	srv.SetSemanticManager(mgr)
+
+	payload := srv.buildIndexHealthPayload()
+	require.NotNil(t, payload)
+	statuses, ok := payload["semantic_enrichment"].([]semantic.EnrichmentStatus)
+	require.True(t, ok)
+	require.Len(t, statuses, 1)
+	assert.Equal(t, semantic.EnrichStatePartial, statuses[0].State)
+	okFlag, _ := payload["semantic_enrichment_ok"].(bool)
+	assert.False(t, okFlag)
+	rec, _ := payload["recommendation"].(string)
+	return rec, statuses[0].BoundReason
+}
+
+// TestIndexHealth_ContentModifiedPartialAdvice verifies a pass that is
+// partial only because its server kept answering ContentModified reports
+// bound_reason content_modified and is not told to raise the deadline,
+// while a pass cut by its deadline still is.
+func TestIndexHealth_ContentModifiedPartialAdvice(t *testing.T) {
+	rec, bound := enrichmentRecommendation(t, &semantic.EnrichResult{
+		Provider: "lsp-fake", Language: "go", EdgesConfirmed: 4, Partial: true,
+		AbortReason: "3 LSP request(s) still answered ContentModified after retries; the edges behind them are unconfirmed",
+		BoundReason: semantic.EnrichBoundContentModified,
+	})
+	assert.Equal(t, semantic.EnrichBoundContentModified, bound)
+	assert.Contains(t, rec, "Semantic enrichment")
+	assert.Contains(t, rec, "ContentModified")
+	assert.Contains(t, rec, "reindex_repository")
+	assert.Contains(t, rec, "does not help", "the advice must say a longer deadline is no fix, got: %q", rec)
+	assert.NotContains(t, rec, "raise GORTEX_LSP_ENRICH_TIMEOUT")
+
+	rec, bound = enrichmentRecommendation(t, &semantic.EnrichResult{
+		Provider: "lsp-fake", Language: "go", EdgesConfirmed: 4, Partial: true,
+		AbortReason: "context deadline exceeded",
+	})
+	assert.Equal(t, semantic.EnrichBoundBudget, bound)
+	assert.Contains(t, rec, "raise GORTEX_LSP_ENRICH_TIMEOUT")
+}
+
 // TestIndexHealth_SemanticEnrichmentCompletedIsGreen verifies a fully
 // completed pass reports ok=true and adds no enrichment recommendation.
 func TestIndexHealth_SemanticEnrichmentCompletedIsGreen(t *testing.T) {
@@ -164,6 +217,44 @@ func TestIndexHealth_SurfacesDegradedEnrichment(t *testing.T) {
 	assert.True(t, strings.Contains(rec, "degraded") && strings.Contains(rec, "compile_commands.json"),
 		"a degraded pass must recommend generating a compile database, got: %q", rec)
 	assert.Contains(t, rec, "lsp-clangd in repo-a", "the recommendation should name the repo/provider")
+}
+
+// A go-types pass with packages that failed to load still landed edges: a
+// partial success that keeps semantic_enrichment_ok, reported with its own
+// reason and not the clangd compilation-database remediation.
+func TestIndexHealth_ReducedGoTypesReportsItsOwnReason(t *testing.T) {
+	srv, _ := setupTestServer(t)
+
+	mgr := semantic.NewManager(semantic.Config{
+		Enabled: true,
+		Providers: []semantic.ProviderConfig{
+			{Name: "go-types", Languages: []string{"go"}, Priority: 1, Enabled: true},
+		},
+	}, zap.NewNop())
+	mgr.RegisterProvider(&fakeSemProvider{
+		name: "go-types",
+		result: &semantic.EnrichResult{
+			Provider:       "go-types",
+			Language:       "go",
+			EdgesConfirmed: 3,
+			Degraded:       true,
+			DegradedReason: "go/packages: 1 of 2 packages failed to load (example.com/broken/a): a/a.go:3:8: could not import example.com/missing/pkg; compiler links in their files may be missing",
+		},
+	})
+	_, _, err := mgr.EnrichAll(srv.graph, map[string]string{"repo-a": t.TempDir()}, semantic.EnrichOptions{})
+	require.NoError(t, err)
+	srv.SetSemanticManager(mgr)
+
+	payload := srv.buildIndexHealthPayload()
+	require.NotNil(t, payload)
+	okFlag, ok := payload["semantic_enrichment_ok"].(bool)
+	require.True(t, ok)
+	assert.True(t, okFlag, "a degraded pass that landed edges is a partial success")
+
+	rec, _ := payload["recommendation"].(string)
+	assert.Contains(t, rec, "go-types in repo-a: go/packages: 1 of 2 packages failed to load", "the provider's own reason must be surfaced, got: %q", rec)
+	assert.NotContains(t, rec, "compile_commands.json", "a Go pass must not be handed a C/C++ compilation-database remediation")
+	assert.NotContains(t, rec, "compilation database")
 }
 
 // A degraded pass that landed NOTHING is not a partial success: for that
@@ -244,4 +335,49 @@ func TestIndexHealth_InertDegradedForAbsentLanguageStaysOK(t *testing.T) {
 	rec, _ := payload["recommendation"].(string)
 	assert.NotContains(t, rec, "produced nothing",
 		"an absent language must not raise the inert-enrichment alarm, got: %q", rec)
+	assert.NotContains(t, rec, "still landed edges", "a pass that landed nothing must not be reported as landing edges")
+	assert.NotContains(t, rec, "compile_commands.json", "a pass that landed nothing has no reduced mode to remedy")
+}
+
+// A language server that answered none of the pass's requests landed nothing,
+// even when the status counts symbols as covered: SymbolsCovered is
+// pre-seeded with symbols an earlier pass already stamped. It must lower
+// semantic_enrichment_ok and surface the provider's own reason, not be read as
+// a reduced pass handed the compilation-database remediation.
+func TestIndexHealth_UnresponsiveEnrichmentIsNotOK(t *testing.T) {
+	srv, _ := setupTestServer(t) // indexes a main.go, so the graph has Go nodes
+
+	mgr := semantic.NewManager(semantic.Config{
+		Enabled: true,
+		Providers: []semantic.ProviderConfig{
+			{Name: "lsp-gopls", Languages: []string{"go"}, Priority: 1, Enabled: true},
+		},
+	}, zap.NewNop())
+	mgr.RegisterProvider(&fakeSemProvider{
+		name: "lsp-gopls",
+		result: &semantic.EnrichResult{
+			Provider:       "lsp-gopls",
+			Language:       "go",
+			SymbolsTotal:   10,
+			SymbolsCovered: 4,
+			Degraded:       true,
+			Unresponsive:   true,
+			DegradedReason: "language server answered none of the 2 requests sent for this workspace (every one timed out or failed)",
+		},
+	})
+	_, _, err := mgr.EnrichAll(srv.graph, map[string]string{"repo-a": t.TempDir()}, semantic.EnrichOptions{})
+	require.NoError(t, err)
+	srv.SetSemanticManager(mgr)
+
+	payload := srv.buildIndexHealthPayload()
+	require.NotNil(t, payload)
+
+	okFlag, ok := payload["semantic_enrichment_ok"].(bool)
+	require.True(t, ok)
+	assert.False(t, okFlag, "a pass the server never answered must not report as ok")
+
+	rec, _ := payload["recommendation"].(string)
+	assert.Contains(t, rec, "produced nothing for lsp-gopls in repo-a")
+	assert.Contains(t, rec, "answered none of the 2 requests")
+	assert.NotContains(t, rec, "compile_commands.json")
 }

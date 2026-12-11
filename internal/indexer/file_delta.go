@@ -170,19 +170,26 @@ func (idx *Indexer) prepareFileDeltaWithPointAdmissionObserved(filePath string, 
 	}
 	src = idx.transforms.run(relPath, src)
 
-	var pool *crashpool.Pool
-	var quarantine *crashpool.Quarantine
-	if idx.crashIsolationEnabled() {
-		pool, quarantine = idx.sharedParsePool()
-	}
+	isolated := idx.crashIsolationEnabled()
 	started = time.Now()
-	result, skipped, err = idx.extractFileWithRawLease(
-		parseLease, pool, quarantine, absPath, relPath, lang, ext, src,
-	)
-	probe.extract = time.Since(started)
-	if quarantine != nil && quarantine.Len() > 0 {
-		_ = quarantine.Save()
+	// A write tool's projection of these exact bytes has already run the
+	// extraction and coverage pass below; take it instead of parsing again.
+	result = idx.takeProjectedExtraction(absPath, relPath, lang, ext, isolated, src)
+	projected := result != nil
+	if !projected {
+		var pool *crashpool.Pool
+		var quarantine *crashpool.Quarantine
+		if isolated {
+			pool, quarantine = idx.sharedParsePool()
+		}
+		result, skipped, err = idx.extractFileWithRawLease(
+			parseLease, pool, quarantine, absPath, relPath, lang, ext, src,
+		)
+		if quarantine != nil && quarantine.Len() > 0 {
+			_ = quarantine.Save()
+		}
 	}
+	probe.extract = time.Since(started)
 	// Ownership of the result's tree-sitter tree, source bytes, and shared
 	// admission lease passes to idx.prepared only on the success path below.
 	// The defer releases all three resources on every rejected probe.
@@ -190,7 +197,7 @@ func (idx *Indexer) prepareFileDeltaWithPointAdmissionObserved(filePath string, 
 		return probe, false, false
 	}
 
-	if !extractionDispositionFor(result).omitSecondarySourceScans() {
+	if !projected && !extractionDispositionFor(result).omitSecondarySourceScans() {
 		started = time.Now()
 		idx.applyCoverageDomains(relPath, lang, src, result)
 		probe.coverage = time.Since(started)
@@ -416,37 +423,61 @@ func semanticFingerprintCoversDerived(meta map[string]any, keepPresentation bool
 
 type fingerprintDigest [sha256.Size]byte
 
-func writeFingerprintUint(h hash.Hash, value uint64) {
-	var scratch [binary.MaxVarintLen64]byte
-	n := binary.PutUvarint(scratch[:], value)
-	_, _ = h.Write(scratch[:n])
+// A SHA-256 writer accepts byte slices through an interface. Reuse scratch
+// for the serialized fields so neither varints nor string conversions need
+// a new escaping buffer on every write.
+type fingerprintHasher struct {
+	hash.Hash
+	scratch [256]byte
 }
 
-func writeFingerprintInt(h hash.Hash, value int) {
-	var scratch [binary.MaxVarintLen64]byte
-	n := binary.PutVarint(scratch[:], int64(value))
-	_, _ = h.Write(scratch[:n])
+func newFingerprintHasher() *fingerprintHasher {
+	return &fingerprintHasher{Hash: sha256.New()}
 }
 
-func writeFingerprintBytes(h hash.Hash, value []byte) {
+func writeFingerprintUint(h *fingerprintHasher, value uint64) {
+	n := binary.PutUvarint(h.scratch[:], value)
+	_, _ = h.Write(h.scratch[:n])
+}
+
+func writeFingerprintInt(h *fingerprintHasher, value int) {
+	n := binary.PutVarint(h.scratch[:], int64(value))
+	_, _ = h.Write(h.scratch[:n])
+}
+
+func writeFingerprintBytes(h *fingerprintHasher, value []byte) {
 	writeFingerprintUint(h, uint64(len(value)))
 	_, _ = h.Write(value)
 }
 
-func writeFingerprintString(h hash.Hash, value string) {
+func writeFingerprintString(h *fingerprintHasher, value string) {
 	writeFingerprintUint(h, uint64(len(value)))
-	_, _ = h.Write([]byte(value))
+	for len(value) > 0 {
+		n := copy(h.scratch[:], value)
+		_, _ = h.Write(h.scratch[:n])
+		value = value[n:]
+	}
 }
 
-func writeFingerprintBool(h hash.Hash, value bool) {
+func (h *fingerprintHasher) writeByte(value byte) {
+	h.scratch[0] = value
+	_, _ = h.Write(h.scratch[:1])
+}
+
+func writeFingerprintBool(h *fingerprintHasher, value bool) {
 	if value {
-		_, _ = h.Write([]byte{1})
+		h.writeByte(1)
 		return
 	}
-	_, _ = h.Write([]byte{0})
+	h.writeByte(0)
 }
 
-func writeFingerprintMeta(h hash.Hash, meta map[string]any, mode fingerprintMode, keepPresentation bool) bool {
+func (h *fingerprintHasher) digest() (out fingerprintDigest) {
+	copy(out[:], h.Sum(h.scratch[:0]))
+	return out
+}
+
+func writeFingerprintMeta(h *fingerprintHasher, meta map[string]any, mode fingerprintMode, keepPresentation bool) bool {
 	keys := fingerprintMetaKeys(meta, mode, keepPresentation)
 	writeFingerprintUint(h, uint64(len(keys)))
 	for _, key := range keys {
@@ -460,9 +491,9 @@ func writeFingerprintMeta(h hash.Hash, meta map[string]any, mode fingerprintMode
 	return true
 }
 
-func nodeFingerprintDigest(h hash.Hash, node *graph.Node, mode fingerprintMode) (fingerprintDigest, bool) {
+func nodeFingerprintDigest(h *fingerprintHasher, node *graph.Node, mode fingerprintMode) (fingerprintDigest, bool) {
 	h.Reset()
-	_, _ = h.Write([]byte{'N'})
+	h.writeByte('N')
 	writeFingerprintString(h, node.ID)
 	writeFingerprintString(h, string(node.Kind))
 	writeFingerprintString(h, node.Name)
@@ -494,17 +525,15 @@ func nodeFingerprintDigest(h hash.Hash, node *graph.Node, mode fingerprintMode) 
 		return fingerprintDigest{}, false
 	}
 	writeFingerprintBytes(h, fetchedAt)
-	var digest fingerprintDigest
-	h.Sum(digest[:0])
-	return digest, true
+	return h.digest(), true
 }
 
-func edgeFingerprintDigest(h hash.Hash, edge *graph.Edge, mode fingerprintMode) (fingerprintDigest, bool) {
+func edgeFingerprintDigest(h *fingerprintHasher, edge *graph.Edge, mode fingerprintMode) (fingerprintDigest, bool) {
 	if math.IsNaN(edge.Confidence) || math.IsInf(edge.Confidence, 0) {
 		return fingerprintDigest{}, false
 	}
 	h.Reset()
-	_, _ = h.Write([]byte{'E'})
+	h.writeByte('E')
 	writeFingerprintString(h, edge.From)
 	writeFingerprintString(h, edge.To)
 	writeFingerprintString(h, string(edge.Kind))
@@ -523,9 +552,7 @@ func edgeFingerprintDigest(h hash.Hash, edge *graph.Edge, mode fingerprintMode) 
 	if !writeFingerprintMeta(h, edge.Meta, mode, false) {
 		return fingerprintDigest{}, false
 	}
-	var digest fingerprintDigest
-	h.Sum(digest[:0])
-	return digest, true
+	return h.digest(), true
 }
 
 func stableFingerprintDigests(rows []fingerprintDigest) string {
@@ -543,37 +570,37 @@ func extractionFingerprints(result *parser.ExtractionResult) (fileDeltaFingerpri
 	if result == nil {
 		return fileDeltaFingerprints{}, derivedFingerprints{}, false
 	}
-	rawNodeIDs := make(map[string]struct{}, len(result.Nodes))
+	var rawNodeIDs, artifactIDs map[string]struct{}
 	rawFilePath := ""
 	fileAnchors := 0
 	for _, node := range result.Nodes {
-		if node != nil {
-			rawNodeIDs[node.ID] = struct{}{}
-			if node.Kind == graph.KindFile {
-				rawFilePath = node.FilePath
-				fileAnchors++
-			}
-		}
-	}
-	var artifactIDs map[string]struct{}
-	for _, node := range result.Nodes {
-		if node == nil || !isArtifactNodeKind(node.Kind) {
+		if node == nil {
 			continue
 		}
-		if artifactIDs == nil {
-			artifactIDs = make(map[string]struct{})
+		if node.Kind == graph.KindFile {
+			rawFilePath = node.FilePath
+			fileAnchors++
 		}
-		artifactIDs[node.ID] = struct{}{}
+		if isArtifactNodeKind(node.Kind) {
+			if artifactIDs == nil {
+				artifactIDs = make(map[string]struct{})
+			}
+			artifactIDs[node.ID] = struct{}{}
+		}
 	}
 
 	capacity := len(result.Nodes) + len(result.Edges)
 	metadataRows := make([]fingerprintDigest, 0, capacity)
 	semanticRows := make([]fingerprintDigest, 0, capacity)
-	coreRows := make([]fingerprintDigest, 0, capacity)
+	// Core and semantic rows differ only if some rows belong to artifacts.
+	var coreRows []fingerprintDigest
+	if artifactIDs != nil {
+		coreRows = make([]fingerprintDigest, 0, capacity)
+	}
 	var declarations, imports, runtimeRows, artifacts, hierarchy []fingerprintDigest
-	h := sha256.New()
+	h := newFingerprintHasher()
 	rawEdgesSupported := fileAnchors == 1 && rawFilePath != ""
-	rawEdges := sha256.New()
+	rawEdges := newFingerprintHasher()
 	writeFingerprintString(rawEdges, "raw-edge-vector-v1")
 	writeFingerprintUint(rawEdges, uint64(len(result.Edges)))
 	for _, node := range result.Nodes {
@@ -588,8 +615,8 @@ func extractionFingerprints(result *parser.ExtractionResult) (fileDeltaFingerpri
 		if !ok {
 			return fileDeltaFingerprints{}, derivedFingerprints{}, false
 		}
-		artifact := false
-		if _, artifact = artifactIDs[node.ID]; !artifact {
+		_, artifact := artifactIDs[node.ID]
+		if artifactIDs != nil && !artifact {
 			coreRows = append(coreRows, semantic)
 		}
 		derived := semantic
@@ -625,7 +652,16 @@ func extractionFingerprints(result *parser.ExtractionResult) (fileDeltaFingerpri
 		if edge.FilePath != "" && edge.FilePath != rawFilePath {
 			rawEdgesSupported = false
 		}
-		if edge.FilePath == "" {
+		if rawEdgesSupported && edge.FilePath == "" {
+			// Only pathless edges need the source-node ownership index.
+			if rawNodeIDs == nil {
+				rawNodeIDs = make(map[string]struct{}, len(result.Nodes))
+				for _, node := range result.Nodes {
+					if node != nil {
+						rawNodeIDs[node.ID] = struct{}{}
+					}
+				}
+			}
 			if _, owned := rawNodeIDs[edge.From]; !owned {
 				rawEdgesSupported = false
 			}
@@ -645,7 +681,8 @@ func extractionFingerprints(result *parser.ExtractionResult) (fileDeltaFingerpri
 		// Preserve raw extraction order and every Edge field, including the
 		// response-only fields omitted by the established metadata digest.
 		// Conflicting duplicate storage keys can have order-dependent winners.
-		_, _ = rawEdges.Write(metadata[:])
+		copy(rawEdges.scratch[:], metadata[:])
+		_, _ = rawEdges.Write(rawEdges.scratch[:len(metadata)])
 		writeFingerprintString(rawEdges, edge.Context)
 		writeFingerprintString(rawEdges, edge.ReturnUsage)
 		writeFingerprintString(rawEdges, edge.Via)
@@ -656,7 +693,7 @@ func extractionFingerprints(result *parser.ExtractionResult) (fileDeltaFingerpri
 		}
 		_, fromArtifact := artifactIDs[edge.From]
 		_, toArtifact := artifactIDs[edge.To]
-		if !fromArtifact && !toArtifact {
+		if artifactIDs != nil && !fromArtifact && !toArtifact {
 			coreRows = append(coreRows, semantic)
 		}
 		derived := semantic
@@ -686,11 +723,16 @@ func extractionFingerprints(result *parser.ExtractionResult) (fileDeltaFingerpri
 	if rawEdgesSupported {
 		rawProof = "v1:" + hex.EncodeToString(rawEdges.Sum(nil))
 	}
+	semantic := stableFingerprintDigests(semanticRows)
+	core := semantic
+	if artifactIDs != nil {
+		core = stableFingerprintDigests(coreRows)
+	}
 	return fileDeltaFingerprints{
 		rawEdges: rawProof,
 		metadata: stableFingerprintDigests(metadataRows),
-		semantic: stableFingerprintDigests(semanticRows),
-		core:     stableFingerprintDigests(coreRows),
+		semantic: semantic,
+		core:     core,
 	}, derivedFingerprints{
 		declarations: stableFingerprintDigests(declarations),
 		imports:      stableFingerprintDigests(imports),
@@ -930,6 +972,12 @@ func pairMetadataEdgeRefreshes(graphPath string, priorByID map[string]*graph.Nod
 }
 
 func metadataEdgeRefreshes(g graph.Store, graphPath string, priorNodes, freshNodes []*graph.Node, freshEdges []*graph.Edge) ([]graph.EdgeReindex, bool) {
+	return metadataEdgeRefreshesWithNuxt(g, graphPath, priorNodes, freshNodes, freshEdges, nil)
+}
+
+// metadataEdgeRefreshesWithNuxt is metadataEdgeRefreshes with the indexer's
+// Nuxt auto-import predicate for the scoped JS/TS reuse pruning.
+func metadataEdgeRefreshesWithNuxt(g graph.Store, graphPath string, priorNodes, freshNodes []*graph.Node, freshEdges []*graph.Edge, hasNuxtBinding func(caller, name string) bool) ([]graph.EdgeReindex, bool) {
 	if len(freshNodes) == 0 {
 		return nil, false
 	}
@@ -960,6 +1008,7 @@ func metadataEdgeRefreshes(g graph.Store, graphPath string, priorNodes, freshNod
 		// refuse. Bail to the structural path, which re-resolves.
 		return nil, false
 	}
+	pruneJSReuseForStage(graphPath, reuse, priorNodes, freshNodes, freshEdges, hasNuxtBinding)
 	applyResolvedOutEdges(g, freshEdges, reuse, newIDs)
 
 	for _, edge := range freshEdges {
@@ -1025,7 +1074,7 @@ func (idx *Indexer) applyPreparedMetadataRefresh(filePath string, priorNodes []*
 	var edgeUpdates []graph.EdgeReindex
 	if !preserveRawEdges {
 		var ok bool
-		edgeUpdates, ok = metadataEdgeRefreshes(idx.graph, graphPath, priorNodes, result.Nodes, result.Edges)
+		edgeUpdates, ok = metadataEdgeRefreshesWithNuxt(idx.graph, graphPath, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
 		if !ok {
 			return nil, false, false
 		}

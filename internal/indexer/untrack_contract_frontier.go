@@ -7,14 +7,30 @@ import "github.com/zzet/gortex/internal/graph"
 // bridge edges may be owned by a surviving repository, so the removed contract
 // IDs alone are not enough; include every bridge that points at them.
 func (mi *MultiIndexer) contractInvalidationPlanForRepo(idx *Indexer) DerivedInvalidationPlan {
+	plan, _ := contractUntrackFrontier(idx, func(ids []string) ([]string, error) {
+		incoming := mi.graph.GetInEdgesByNodeIDs(ids)
+		var bridges []string
+		for _, edges := range incoming {
+			for _, edge := range edges {
+				if edge != nil && edge.Kind == graph.EdgeBridges && edge.From != "" {
+					bridges = append(bridges, edge.From)
+				}
+			}
+		}
+		return bridges, nil
+	})
+	return plan
+}
+
+func contractUntrackFrontier(idx *Indexer, readBridges func([]string) ([]string, error)) (DerivedInvalidationPlan, error) {
 	var plan DerivedInvalidationPlan
 	if idx == nil {
-		return plan
+		return plan, nil
 	}
 
 	registry := idx.ContractRegistry()
 	if registry == nil {
-		return plan
+		return plan, nil
 	}
 
 	contractIDs := make(map[string]struct{})
@@ -33,18 +49,17 @@ func (mi *MultiIndexer) contractInvalidationPlanForRepo(idx *Indexer) DerivedInv
 		contractIDs[contract.ID] = struct{}{}
 	}
 	if len(contractIDs) == 0 {
-		return plan
+		return plan, nil
 	}
 
-	incoming := mi.graph.GetInEdgesByNodeIDs(sortedStringKeys(contractIDs))
+	bridges, err := readBridges(sortedStringKeys(contractIDs))
+	if err != nil {
+		return DerivedInvalidationPlan{}, err
+	}
 	bridgeIDs := make(map[string]struct{})
-	for _, edges := range incoming {
-		for _, edge := range edges {
-			if edge != nil && edge.Kind == graph.EdgeBridges && edge.From != "" {
-				bridgeIDs[edge.From] = struct{}{}
-			}
-		}
+	for _, bridge := range bridges {
+		bridgeIDs[bridge] = struct{}{}
 	}
 	plan.ContractBridgeNodeIDs = sortedStringKeys(bridgeIDs)
-	return plan
+	return plan, nil
 }

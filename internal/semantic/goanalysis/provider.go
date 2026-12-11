@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"go.uber.org/zap"
 	"golang.org/x/tools/go/packages"
@@ -267,6 +268,12 @@ func (c *committedHolders) preemptAll() int {
 	return len(preempts)
 }
 
+// committedPass reports whether ctx belongs to a committed-tree checkout pass.
+func committedPass(ctx context.Context) bool {
+	scope, ok := semantic.CheckoutCompilerScopeFrom(ctx)
+	return ok && scope.Committed
+}
+
 // committedPreempt returns the preemption of a committed-tree pass, nil for
 // every other load.
 func committedPreempt(ctx context.Context) func() {
@@ -296,6 +303,19 @@ func committedOverlay(ctx context.Context) map[string][]byte {
 // user's GOFLAGS (environment or `go env -w`) is left untouched.
 func noVCSStamping(flags []string) []string {
 	return append(append([]string(nil), flags...), "-buildvcs=false")
+}
+
+// compilerLoadBuildFlags returns the go command flags for loadCompilerProgram:
+// always -trimpath (so plain, bypass, committed, file-scoped, and cold loads
+// share GOCACHE artifacts with runListing and across linked worktrees) plus
+// -buildvcs=false, and a bounded -p=<n> on background committed-tree passes.
+func compilerLoadBuildFlags(ctx context.Context) []string {
+	var flags []string
+	if committedPass(ctx) {
+		flags = append(flags, "-p="+strconv.Itoa(backgroundBuildParallelism()))
+	}
+	flags = append(flags, "-trimpath")
+	return noVCSStamping(flags)
 }
 
 // committedEnv is the environment of a committed-tree pass's go command, nil
@@ -470,6 +490,11 @@ func (s *resolveLockSlices) with(ctx context.Context, fn func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	release, ok := semantic.BeginApply(ctx)
+	if !ok {
+		return semantic.ErrApplyWithdrawn
+	}
+	defer release()
 	return fn()
 }
 
@@ -755,6 +780,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	var (
 		pkgs                       []*packages.Package
 		fset                       *token.FileSet
+		passPaths                  *graphPaths
 		externals                  *externalsAttribution
 		objToNode                  map[types.Object]string
 		repoNodes                  []*graph.Node
@@ -805,6 +831,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			clearGoPackageCompilerRoots(pkgs)
 			pkgs = nil
 			fset = nil
+			passPaths = nil
 			if externals != nil {
 				externals.releaseCompilerReferences()
 				externals.moduleByPath = nil
@@ -858,9 +885,11 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// goes silent between the manager's "starting" line and the result.
 	loadStart := time.Now()
 	loadUsage := readProcessUsage()
-	patterns := []string{"./..."}
+	var patterns []string
 	var parseFile func(*token.FileSet, string, []byte) (*ast.File, error)
-	if useHandleRoots {
+	if !useHandleRoots {
+		patterns = wholeModulePatterns(ctx, loadDir)
+	} else {
 		patterns = roots.patterns
 		if checkoutScope.StripSiblingBodies {
 			parseFile = stripSiblingBodiesParser(roots.handleAbs)
@@ -927,7 +956,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			useHandleRoots = false
 			compiler.Scope = semantic.CompilerScopeFull
 			compiler.ScopeReason = semantic.CompilerScopeReasonScopedThenFull
-			program, err = p.loadCompilerProgram(ctx, loadDir, nil, "./...")
+			program, err = p.loadCompilerProgram(ctx, loadDir, nil, wholeModulePatterns(ctx, loadDir)...)
 			compiler.Loads++
 			if err == nil && !goTypesNeedDepsClosure() {
 				depIndexStart := time.Now()
@@ -1047,7 +1076,8 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// Project compiler state to compact strings before any graph work. SQLite
 	// replaces the repo atomically; the provider mirrors it in a small indexed
 	// map for the in-memory backend and compatibility lookup path.
-	bindings := buildSemanticBindingTypes(pkgs, fset, absRoot, repoPrefix)
+	passPaths = newGraphPathsForPackages(absRoot, repoPrefix, pkgs, closure, fset)
+	bindings := buildSemanticBindingTypesWithPaths(pkgs, fset, passPaths)
 	if checkoutPass {
 		// A generation handle's binding rows describe the files it carries.
 		// Every other file's rows compose from the layers beneath, keyed by
@@ -1084,6 +1114,14 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		Provider: p.Name(),
 		Language: "go",
 		Compiler: compiler,
+	}
+	// Hard load errors leave those packages' files without compiler links;
+	// the edges of the packages that loaded still land below. pkgs holds only
+	// packages with type information, so a package that failed too early to
+	// have any is counted in neither number; test variants of a package count
+	// once.
+	if loadErrs.hard > 0 {
+		result.Degraded, result.DegradedReason = true, loadErrs.degradedReason(absRoot, loadDir, filepath.Separator)
 	}
 
 	// Keep compiler/heavy admission for the complete lifetime of pkgs, but hold
@@ -1142,7 +1180,6 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 
 	// Phase 1: Map definitions.
 	defsStart := time.Now()
-	passPaths := newGraphPaths(absRoot, repoPrefix)
 	for _, pkg := range pkgs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1155,14 +1192,13 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		// a checkout pass's root package parses hundreds of sibling files
 		// for their declarations alone, and their syntax contexts and
 		// definitions were walked for nothing.
-		definitionContexts := buildGoDefinitionContexts(graphVisibleSyntax(pkg.Syntax, fset, absRoot, repoPrefix, nodesByFile))
+		definitionContexts := buildGoDefinitionContexts(graphVisibleSyntaxWithPaths(pkg.Syntax, fset, passPaths, nodesByFile))
 		for ident, obj := range pkg.TypesInfo.Defs {
 			if obj == nil || ident.Pos() == token.NoPos {
 				continue
 			}
 
-			pos := fset.Position(ident.Pos())
-			graphPath := passPaths.of(pos.Filename)
+			pos, graphPath := passPaths.ofPos(fset, ident.Pos())
 			if graphPath == "" {
 				continue
 			}
@@ -1206,14 +1242,15 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// Once Uses are detached below, packages.Package can release every AST/type
 	// field instead of pinning the compiler heap for the full SQLite apply.
 	stampPlanStart := time.Now()
-	stamps, err := buildGoNodeStamps(ctx, pkgs, fset, absRoot, repoPrefix, nodesByFile)
+	stamps, err := buildGoNodeStampsWithPaths(ctx, pkgs, fset, passPaths, nodesByFile)
 	if err != nil {
 		return nil, err
 	}
 	stampPlanDur := time.Since(stampPlanStart)
 	implementsPlanStart := time.Now()
 	interfaceIDs := implementationInterfaceIDs(objToNode, nodesByID)
-	missingPairs := missingImplementationPairs(objToNode, nodesByID)
+	missingPairs, confirmOnlyPairs := verifiedImplementationPairs(objToNode, nodesByID)
+	verifiedPairs := implementationPairSet(missingPairs, confirmOnlyPairs)
 	implementsPlanDur := time.Since(implementsPlanStart)
 
 	// A checkout pass's handle carries only the files its generation
@@ -1225,16 +1262,24 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// The reader is the layer below, not the handle, so no handle lock slice
 	// is taken for it; coverage stays the handle's own.
 	if checkoutPass && checkoutScope.Declarations != nil {
-		mapCheckoutContextDeclarations(pkgs, fset, passPaths, handleFiles, objToNode, checkoutScope.Declarations)
+		var nested nestedBuildModules
+		if useHandleRoots {
+			// A whole-module load holds the replace targets as roots.
+			nested = findNestedBuildModules(loadDir, nil, nil)
+		}
+		mapCheckoutContextDeclarations(pkgs, closure, fset, passPaths, handleFiles, objToNode, checkoutScope.Declarations, nested)
 	}
 
 	refsStart := time.Now()
-	externals = newExternalsAttribution(g, pkgs, p.Name(), repoPrefix, depIndex, fset)
+	externals = newExternalsAttribution(g, pkgs, p.Name(), repoPrefix, absRoot, depIndex, fset)
 	// Prefetch only the externals a projected use can name: resolveGoUse
 	// drops a use outside a function of a file the projection indexes
 	// before it asks the externals attribution for anything.
 	externalNodeIDs := externals.existingNodeIDs(pkgs, objToNode, func(ident *ast.Ident) bool {
-		graphPath := passPaths.of(fset.Position(ident.Pos()).Filename)
+		if ident == nil || !ident.Pos().IsValid() {
+			return false
+		}
+		_, graphPath := passPaths.ofPos(fset, ident.Pos())
 		return graphPath != "" && funcIndexByFile[graphPath] != nil
 	})
 	if err := resolveSlices.with(ctx, func() error {
@@ -1249,8 +1294,8 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// external string identities only. Clearing each packages.Package afterwards
 	// breaks AST/types/import closures while preserving Name/PkgPath/Module for
 	// the externals metadata map.
-	usePlan, useStats, err := projectGoUsesAndReleaseCompilerStateWithStats(
-		ctx, pkgs, fset, absRoot, repoPrefix, funcIndexByFile, objToNode, externals,
+	usePlan, useStats, err := projectGoUsesAndReleaseCompilerStateWithPaths(
+		ctx, pkgs, fset, passPaths, funcIndexByFile, objToNode, externals,
 	)
 	if err != nil {
 		return nil, err
@@ -1276,10 +1321,16 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	}
 
 	// Binding rows are a compact compiler projection. Their repository-scoped
-	// replacement is atomic and serialized by the store's own write gate.
+	// replacement is atomic and serialized by the store's own write gate. It
+	// runs inside the pass's apply fence: a repository withdrawn for removal
+	// must not get its rows back after the purge.
 	if writer, ok := g.(graph.SemanticBindingTypeWriter); ok {
-		if err := writer.ReplaceSemanticBindingTypes(repoPrefix, bindings); err != nil {
-			return nil, fmt.Errorf("persist semantic binding types: %w", err)
+		var bindErr error
+		if !semantic.AdmitApply(ctx, func() { bindErr = writer.ReplaceSemanticBindingTypes(repoPrefix, bindings) }) {
+			return nil, semantic.ErrApplyWithdrawn
+		}
+		if bindErr != nil {
+			return nil, fmt.Errorf("persist semantic binding types: %w", bindErr)
 		}
 	}
 	// A cancellation after the atomic SQLite replace may leave these compact,
@@ -1349,6 +1400,8 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 				zap.Duration("elapsed", time.Since(applyStart)))
 		}
 
+		// One site record per package: a pair's uses can span chunks.
+		useSites := newGoUseSites(resolvedUses)
 		const goUseApplyChunkSize = 512
 		for chunkStart := 0; chunkStart < len(resolvedUses); chunkStart += goUseApplyChunkSize {
 			if err := ctx.Err(); err != nil {
@@ -1401,7 +1454,11 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 						zap.Duration("elapsed", lookupElapsed))
 				}
 				externals.edgeCandidates = &candidates
-				defer func() { externals.edgeCandidates = nil }()
+				useSites.bind(&candidates)
+				defer func() {
+					externals.edgeCandidates = nil
+					useSites.bind(nil)
+				}()
 
 				var confirmedEdges []*graph.Edge
 				var newEdges []*graph.Edge
@@ -1409,11 +1466,12 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 					// External: claim a resolver-stub edge if one exists, else add
 					// a fresh edge. Internal: confirm or add as before.
 					if use.external != nil {
-						if upgraded := externals.claimAndUpgradeProjectedStub(use.callerID, use.external, use.targetNodeID, use.line); upgraded != nil {
+						if upgraded := externals.claimAndUpgradeProjectedStub(use.external, use.site(), useSites); upgraded != nil {
+							useSites.added(upgraded)
 							result.EdgesConfirmed++
 							continue
 						}
-						existing := candidates.EndpointKind(use.callerID, use.targetNodeID, use.kind)
+						existing := useSites.pick(use.site(), use.bucket())
 						if existing != nil {
 							if existing.Confidence < 1.0 {
 								semantic.ConfirmEdge(existing, p.Name())
@@ -1426,13 +1484,14 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 							edge := semantic.NewSemanticEdge(use.callerID, use.targetNodeID, use.kind,
 								use.graphPath, use.line, p.Name())
 							candidates.Add(edge)
+							useSites.added(edge)
 							newEdges = append(newEdges, edge)
 							result.EdgesAdded++
 						}
 						continue
 					}
 
-					existing := candidates.EndpointKind(use.callerID, use.targetNodeID, use.kind)
+					existing := useSites.pick(use.site(), use.bucket())
 					if existing != nil {
 						if existing.Confidence < 1.0 {
 							semantic.ConfirmEdge(existing, p.Name())
@@ -1444,6 +1503,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 							edge := semantic.NewSemanticEdge(use.callerID, use.targetNodeID, use.kind,
 								use.graphPath, use.line, p.Name())
 							candidates.Add(edge)
+							useSites.added(edge)
 							newEdges = append(newEdges, edge)
 							result.EdgesAdded++
 						}
@@ -1496,7 +1556,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		chunk := interfaceIDs[start:end]
 		var implementsConfirmed int
 		if err := resolveSlices.with(ctx, func() error {
-			implementsConfirmed = p.enrichImplementsByIDs(g, chunk)
+			implementsConfirmed = p.enrichImplementsByIDs(g, chunk, verifiedPairs)
 			return nil
 		}); err != nil {
 			return nil, err
@@ -1588,49 +1648,26 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 	}
 	defer release()
 
-	absRoot, err := filepath.Abs(repoRoot)
+	absRoot, requestedFiles, absFiles, fileLoadDir, err := partialLoadFiles(repoPrefix, repoRoot, filePaths)
 	if err != nil {
-		return nil, fmt.Errorf("absolute path: %w", err)
+		return nil, err
 	}
-
-	prefix := normalizeRelPath(repoPrefix)
-	seen := make(map[string]struct{}, len(filePaths))
-	requestedFiles := make([]string, 0, len(filePaths))
-	for _, filePath := range filePaths {
-		graphPath := normalizeRelPath(filePath)
-		if graphPath == "" {
-			continue
-		}
-		if _, ok := seen[graphPath]; ok {
-			continue
-		}
-		seen[graphPath] = struct{}{}
-		requestedFiles = append(requestedFiles, graphPath)
-	}
-	sort.Strings(requestedFiles)
 	if len(requestedFiles) == 0 {
 		return &semantic.EnrichResult{Provider: p.Name(), Language: "go"}, nil
 	}
-
-	patterns := make([]string, 0, len(requestedFiles))
-	for _, graphPath := range requestedFiles {
-		relPath := graphPath
-		if prefix != "" {
-			relPath = strings.TrimPrefix(relPath, prefix+"/")
+	var (
+		pkgs []*packages.Package
+		fset = token.NewFileSet()
+	)
+	if patterns := partialLoadPatterns(ctx, fileLoadDir, absFiles, p.includeTest); len(patterns) > 0 {
+		pkgs, fset, err = p.loadPackagesContext(ctx, fileLoadDir, patterns...)
+		if err != nil {
+			return nil, fmt.Errorf("load packages for %d files: %w", len(requestedFiles), err)
 		}
-		patterns = append(patterns, "file="+filepath.Join(absRoot, filepath.FromSlash(relPath)))
-	}
-	// The file= patterns are absolute, but Dir still selects the module whose
-	// build list resolves them: a repository whose module lives in a
-	// subdirectory resolves nothing from the root. absRoot remains the
-	// relativization base for graph paths.
-	fileLoadDir, _ := goLoadDir(absRoot)
-	pkgs, fset, err := p.loadPackagesContext(ctx, fileLoadDir, patterns...)
-	if err != nil {
-		return nil, fmt.Errorf("load packages for %d files: %w", len(requestedFiles), err)
 	}
 
-	rows := buildSemanticBindingTypes(pkgs, fset, absRoot, repoPrefix)
+	filePathsMemo := newGraphPathsForPackages(absRoot, repoPrefix, pkgs, nil, fset)
+	rows := buildSemanticBindingTypesWithPaths(pkgs, fset, filePathsMemo)
 	loadedSet := make(map[string]struct{}, len(requestedFiles))
 	for _, filePath := range requestedFiles {
 		loadedSet[filePath] = struct{}{}
@@ -1646,7 +1683,7 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 			if syntax == nil {
 				continue
 			}
-			relPath := relativePath(fset.Position(syntax.Pos()).Filename, absRoot)
+			_, relPath := filePathsMemo.relOfPos(fset, syntax.Pos())
 			if relPath == "" {
 				continue
 			}
@@ -1668,8 +1705,12 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 	rows = filtered
 	_, persistentBindings := g.(graph.SemanticBindingTypeStore)
 	if writer, ok := g.(graph.SemanticBindingTypeWriter); ok {
-		if err := writer.ReplaceSemanticBindingTypesForFiles(repoPrefix, loadedFiles, rows); err != nil {
-			return nil, fmt.Errorf("persist semantic binding types for %d files: %w", len(loadedFiles), err)
+		var bindErr error
+		if !semantic.AdmitApply(ctx, func() { bindErr = writer.ReplaceSemanticBindingTypesForFiles(repoPrefix, loadedFiles, rows) }) {
+			return nil, semantic.ErrApplyWithdrawn
+		}
+		if bindErr != nil {
+			return nil, fmt.Errorf("persist semantic binding types for %d files: %w", len(loadedFiles), bindErr)
 		}
 	}
 	if !persistentBindings {
@@ -1680,6 +1721,111 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 		Language:   "go",
 		DurationMs: time.Since(start).Milliseconds(),
 	}, nil
+}
+
+// partialLoadFiles normalizes a partial load's graph paths: it returns the
+// repository's absolute root, the deduplicated sorted graph paths, their
+// absolute files, and the directory the load runs from. The partial binding
+// pass and its startup export preparation share it so both load the same
+// packages.
+func partialLoadFiles(repoPrefix, repoRoot string, filePaths []string) (absRoot string, requestedFiles, absFiles []string, loadDir string, err error) {
+	absRoot, err = filepath.Abs(repoRoot)
+	if err != nil {
+		return "", nil, nil, "", fmt.Errorf("absolute path: %w", err)
+	}
+
+	prefix := normalizeRelPath(repoPrefix)
+	seen := make(map[string]struct{}, len(filePaths))
+	requestedFiles = make([]string, 0, len(filePaths))
+	for _, filePath := range filePaths {
+		graphPath := normalizeRelPath(filePath)
+		if graphPath == "" {
+			continue
+		}
+		if _, ok := seen[graphPath]; ok {
+			continue
+		}
+		seen[graphPath] = struct{}{}
+		requestedFiles = append(requestedFiles, graphPath)
+	}
+	sort.Strings(requestedFiles)
+	if len(requestedFiles) == 0 {
+		return absRoot, requestedFiles, nil, "", nil
+	}
+
+	absFiles = make([]string, 0, len(requestedFiles))
+	for _, graphPath := range requestedFiles {
+		relPath := graphPath
+		if prefix != "" {
+			relPath = strings.TrimPrefix(relPath, prefix+"/")
+		}
+		absFiles = append(absFiles, filepath.Join(absRoot, filepath.FromSlash(relPath)))
+	}
+	// The patterns are absolute, but Dir still selects the module whose
+	// build list resolves them: a repository whose module lives in a
+	// subdirectory resolves nothing from the root. absRoot remains the
+	// relativization base for graph paths.
+	loadDir, _ = goLoadDir(absRoot)
+	return absRoot, requestedFiles, absFiles, loadDir, nil
+}
+
+// partialLoadPatterns returns the go/packages patterns of a partial load of
+// the absolute files from loadDir. Inside a module a file names its
+// directory, so the load follows the default build the full "./..." pass
+// uses: a file build constraints exclude is not loaded, nor a directory of a
+// module outside the build, and several files of one package cost one
+// listing. A file= pattern would instead hand a file the default build
+// excludes to the driver's ad-hoc command-line-arguments package, which
+// type-checks it with its build tags ignored, merged with every other such
+// file. Test files are skipped when tests are not loaded. A file of a
+// nested module the build includes loads as the full pass loads it
+// (nestedBuildModules); the manifests are read only when a file sits under a
+// nested go.mod. Without a module manifest at loadDir, and for a file outside
+// it, the file= pattern stays.
+func partialLoadPatterns(ctx context.Context, loadDir string, absFiles []string, includeTest bool) []string {
+	moduleLoad := hasGoManifest(loadDir)
+	patterns := make([]string, 0, len(absFiles))
+	seenDirs := make(map[string]bool, len(absFiles))
+	var nested nestedBuildModules
+	for _, file := range absFiles {
+		if !moduleLoad || relativePath(file, loadDir) == "" {
+			patterns = append(patterns, "file="+file)
+			continue
+		}
+		if !includeTest && strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		dir := filepath.Dir(file)
+		if seenDirs[dir] {
+			continue
+		}
+		seenDirs[dir] = true
+		pattern := dir
+		if underNestedGoMod(loadDir, dir) {
+			if nested == nil {
+				nested = findNestedBuildModules(loadDir, committedOverlay(ctx), committedEnv(ctx))
+			}
+			// A go.work member's directory resolves as it is; a replace
+			// target's package needs its import path. A directory of a
+			// module outside the build resolves neither and loads nothing.
+			if module := nested.moduleOf(dir); module != "" && !strings.HasPrefix(nested[module], "./") {
+				pattern = nested.patternFor(module, dir)
+			}
+		}
+		patterns = append(patterns, pattern)
+	}
+	return patterns
+}
+
+// underNestedGoMod reports whether the absolute directory dir lies in a
+// directory below loadDir that holds a go.mod.
+func underNestedGoMod(loadDir, dir string) bool {
+	for d := filepath.Clean(dir); d != loadDir && relativePath(d, loadDir) != ""; d = filepath.Dir(d) {
+		if fileExists(filepath.Join(d, "go.mod")) {
+			return true
+		}
+	}
+	return false
 }
 
 // LookupTypeAtLine returns the resolved type name of the first
@@ -1730,6 +1876,14 @@ func envPositiveInt(key string, def int) int {
 }
 
 func buildSemanticBindingTypes(pkgs []*packages.Package, fset *token.FileSet, absRoot, repoPrefix string) []graph.SemanticBindingType {
+	return buildSemanticBindingTypesWithPaths(pkgs, fset, newGraphPathsForPackages(absRoot, repoPrefix, pkgs, nil, fset))
+}
+
+func buildSemanticBindingTypesWithPaths(pkgs []*packages.Package, fset *token.FileSet, paths *graphPaths) []graph.SemanticBindingType {
+	if paths == nil {
+		return nil
+	}
+	repoPrefix := paths.repoPrefix
 	bySite := make(map[graph.SemanticBindingSite]string)
 	add := func(site graph.SemanticBindingSite, typeName string) {
 		if typeName == "" {
@@ -1748,12 +1902,10 @@ func buildSemanticBindingTypes(pkgs []*packages.Package, fset *token.FileSet, ab
 			if file == nil {
 				continue
 			}
-			pos := fset.Position(file.Pos())
-			relPath := relativePath(pos.Filename, absRoot)
-			if relPath == "" {
+			_, graphPath := paths.ofPos(fset, file.Pos())
+			if graphPath == "" {
 				continue
 			}
-			graphPath := scopedGraphPath(repoPrefix, relPath)
 			ast.Inspect(file, func(node ast.Node) bool {
 				switch decl := node.(type) {
 				case *ast.AssignStmt:
@@ -2054,7 +2206,7 @@ func (p *Provider) loadDepModuleIndex(ctx context.Context, dir string) (map[stri
 	if load == nil {
 		load = packages.Load
 	}
-	roots, err := load(cfg, "./...")
+	roots, err := load(cfg, wholeModulePatterns(ctx, dir)...)
 	if err != nil {
 		return nil, err
 	}
@@ -2118,7 +2270,7 @@ func (p *Provider) loadCompilerProgram(ctx context.Context, dir string, parseFil
 	// A compiler load is interactive work: a background warm-up listing
 	// yields to it. A committed tree's load is background work itself: it
 	// neither preempts nor holds back the working copy's warm-up.
-	if committedPreempt(ctx) == nil {
+	if !committedPass(ctx) {
 		defer p.beginCompilerLoad(dir)()
 	}
 	mode := packages.NeedName |
@@ -2150,7 +2302,7 @@ func (p *Provider) loadCompilerProgram(ctx context.Context, dir string, parseFil
 		ParseFile:  parseFile,
 		Overlay:    committedOverlay(ctx),
 		Env:        committedEnv(ctx),
-		BuildFlags: noVCSStamping(nil),
+		BuildFlags: compilerLoadBuildFlags(ctx),
 	}
 
 	load := p.packagesLoad
@@ -2222,6 +2374,20 @@ func buildGoNodeStamps(
 	absRoot, repoPrefix string,
 	nodesByFile map[string][]*graph.Node,
 ) (map[string]goNodeStamp, error) {
+	return buildGoNodeStampsWithPaths(ctx, pkgs, fset, newGraphPathsForPackages(absRoot, repoPrefix, pkgs, nil, fset), nodesByFile)
+}
+
+func buildGoNodeStampsWithPaths(
+	ctx context.Context,
+	pkgs []*packages.Package,
+	fset *token.FileSet,
+	paths *graphPaths,
+	nodesByFile map[string][]*graph.Node,
+) (map[string]goNodeStamp, error) {
+	if paths == nil {
+		return map[string]goNodeStamp{}, nil
+	}
+	repoPrefix := paths.repoPrefix
 	type defEntry struct {
 		line int
 		obj  types.Object
@@ -2239,8 +2405,7 @@ func buildGoNodeStamps(
 			if obj == nil || ident.Pos() == token.NoPos || ident.Name == "" || ident.Name == "_" {
 				continue
 			}
-			pos := fset.Position(ident.Pos())
-			rel := relativePath(pos.Filename, absRoot)
+			pos, rel := paths.relOfPos(fset, ident.Pos())
 			if rel == "" {
 				continue
 			}
@@ -2481,9 +2646,22 @@ func projectGoUsesAndReleaseCompilerStateWithStats(
 	objToNode map[types.Object]string,
 	externals *externalsAttribution,
 ) (*goUsePlan, goUseProjectionStats, error) {
+	return projectGoUsesAndReleaseCompilerStateWithPaths(
+		ctx, pkgs, fset, newGraphPathsForPackages(absRoot, repoPrefix, pkgs, nil, fset), funcIndex, objToNode, externals,
+	)
+}
+
+func projectGoUsesAndReleaseCompilerStateWithPaths(
+	ctx context.Context,
+	pkgs []*packages.Package,
+	fset *token.FileSet,
+	paths *graphPaths,
+	funcIndex map[string]*fileFuncIndex,
+	objToNode map[types.Object]string,
+	externals *externalsAttribution,
+) (*goUsePlan, goUseProjectionStats, error) {
 	plan := newGoUsePlan(len(pkgs))
 	var stats goUseProjectionStats
-	paths := newGraphPaths(absRoot, repoPrefix)
 	for pkgIndex, pkg := range pkgs {
 		if err := ctx.Err(); err != nil {
 			return nil, stats, err
@@ -2494,7 +2672,7 @@ func projectGoUsesAndReleaseCompilerStateWithStats(
 			continue
 		}
 		uses := len(pkg.TypesInfo.Uses)
-		if !packageMayContainGraphVisibleGoCaller(pkg, fset, absRoot, repoPrefix, funcIndex) {
+		if !packageMayContainGraphVisibleGoCallerWithPaths(pkg, fset, paths, funcIndex) {
 			stats.packagesSkipped++
 			stats.identsSkipped += uses
 			plan.setPackage(pkgIndex, nil)
@@ -2524,6 +2702,10 @@ func projectGoUsesAndReleaseCompilerStateWithStats(
 // conservatively any file carrying a line directive (its identifiers may
 // report positions in another file).
 func graphVisibleSyntax(files []*ast.File, fset *token.FileSet, absRoot, repoPrefix string, nodesByFile map[string][]*graph.Node) []*ast.File {
+	return graphVisibleSyntaxWithPaths(files, fset, newGraphPaths(absRoot, repoPrefix), nodesByFile)
+}
+
+func graphVisibleSyntaxWithPaths(files []*ast.File, fset *token.FileSet, paths *graphPaths, nodesByFile map[string][]*graph.Node) []*ast.File {
 	out := make([]*ast.File, 0, len(files))
 	for _, file := range files {
 		if file == nil {
@@ -2533,8 +2715,8 @@ func graphVisibleSyntax(files []*ast.File, fset *token.FileSet, absRoot, repoPre
 			out = append(out, file)
 			continue
 		}
-		relPath := relativePath(fset.Position(file.Pos()).Filename, absRoot)
-		if relPath != "" && len(nodesByFile[scopedGraphPath(repoPrefix, relPath)]) > 0 {
+		_, graphPath := paths.ofPos(fset, file.Pos())
+		if graphPath != "" && len(nodesByFile[graphPath]) > 0 {
 			out = append(out, file)
 		}
 	}
@@ -2555,11 +2737,11 @@ func fileHasLineDirective(file *ast.File) bool {
 }
 
 // sortResolvedGoUses puts a package's uses in source order. TypesInfo.Uses
-// is a map, and the apply keeps the first use of a caller/target/kind as the
-// edge (later uses of the same pair confirm it): without an order, which
-// line a new edge carries, and which resolver stub an external use claims,
-// changed from one pass to the next over identical source. The earliest use
-// wins now, in every pass and in a whole index alike.
+// is a map, and the apply writes or confirms one edge per use line of a
+// caller/target/kind (goUseSites.pick): without an order, which resolver
+// stub an external use claims, and which edge at no use's line a use
+// confirms, changed from one pass to the next over identical source. The
+// earlier use claims first now, in every pass and in a whole index alike.
 func sortResolvedGoUses(uses []resolvedGoUse) {
 	sort.Slice(uses, func(i, j int) bool {
 		a, b := uses[i], uses[j]
@@ -2579,6 +2761,164 @@ func sortResolvedGoUses(uses []resolvedGoUse) {
 	})
 }
 
+// goUseSite is an edge's identity: caller, target, kind, file and line.
+type goUseSite struct {
+	from, to string
+	kind     graph.EdgeKind
+	file     string
+	line     int
+}
+
+func (u resolvedGoUse) site() goUseSite {
+	return goUseSite{from: u.callerID, to: u.targetNodeID, kind: u.kind, file: u.graphPath, line: u.line}
+}
+
+// goUseSites records, for one package's apply, which edge each use took. An
+// edge is keyed by its site rather than its pointer: each apply chunk reads
+// its candidates again, and SQLite hands out new pointers.
+type goUseSites struct {
+	// taken holds the site of every use, and of every edge a use took
+	// from another line, so no use takes the edge at another use's line.
+	taken map[goUseSite]struct{}
+	// took maps a use site to the site of the edge it took from another
+	// line, so a second use at the same site (B(B(1))) takes it again
+	// instead of adding an edge of its own.
+	took map[goUseSite]goUseSite
+	// candidates are the bound chunk's; buckets indexes them once per
+	// caller, target and kind on first read, so a pick is a map lookup
+	// plus a cursor step rather than a scan of the whole bucket.
+	candidates *graph.EdgeCandidateSet
+	buckets    map[goUseBucketKey]*goUseBucket
+}
+
+// goUseBucketKey names the edges of one caller, target and kind.
+type goUseBucketKey struct {
+	from, to string
+	kind     graph.EdgeKind
+}
+
+func (u resolvedGoUse) bucket() goUseBucketKey {
+	return goUseBucketKey{from: u.callerID, to: u.targetNodeID, kind: u.kind}
+}
+
+type goUseLine struct {
+	file string
+	line int
+}
+
+// goUseBucket is one bucket's edges by file and line, and sorted by file and
+// line (bucket order within a line). An upgrade moves a stub edge to the
+// use's target, so an edge can stay listed after it left; holds checks it.
+// next maps the target a pick judges sites with to the first sorted edge it
+// may still take: every edge before it was taken or left the bucket, and
+// neither is undone.
+type goUseBucket struct {
+	key    goUseBucketKey
+	byLine map[goUseLine][]*graph.Edge
+	sorted []*graph.Edge
+	next   map[string]int
+}
+
+func (b *goUseBucket) holds(edge *graph.Edge) bool {
+	return edge.From == b.key.from && edge.To == b.key.to && edge.Kind == b.key.kind
+}
+
+func newGoUseSites(uses []resolvedGoUse) *goUseSites {
+	sites := &goUseSites{taken: make(map[goUseSite]struct{}, len(uses)), took: make(map[goUseSite]goUseSite)}
+	for _, use := range uses {
+		sites.taken[use.site()] = struct{}{}
+	}
+	return sites
+}
+
+// bind starts an apply chunk over its candidates (nil releases them).
+func (s *goUseSites) bind(candidates *graph.EdgeCandidateSet) {
+	s.candidates, s.buckets = candidates, nil
+}
+
+// added records an edge just added to (or moved into) the bound candidates'
+// bucket at its line. It stands at its use's site, which is taken, so it
+// joins only the line index a later use at that site reads.
+func (s *goUseSites) added(edge *graph.Edge) {
+	if b := s.buckets[goUseBucketKey{from: edge.From, to: edge.To, kind: edge.Kind}]; b != nil {
+		at := goUseLine{file: edge.FilePath, line: edge.Line}
+		b.byLine[at] = append(b.byLine[at], edge)
+	}
+}
+
+func (s *goUseSites) bucket(key goUseBucketKey) *goUseBucket {
+	if b := s.buckets[key]; b != nil {
+		return b
+	}
+	var edges []*graph.Edge
+	if s.candidates != nil {
+		edges = s.candidates.EndpointKindEdges(key.from, key.to, key.kind)
+	}
+	b := &goUseBucket{key: key, byLine: make(map[goUseLine][]*graph.Edge, len(edges)), sorted: edges}
+	for _, edge := range edges {
+		at := goUseLine{file: edge.FilePath, line: edge.Line}
+		b.byLine[at] = append(b.byLine[at], edge)
+	}
+	sort.SliceStable(b.sorted, func(i, j int) bool {
+		x, y := b.sorted[i], b.sorted[j]
+		if x.FilePath != y.FilePath {
+			return x.FilePath < y.FilePath
+		}
+		return x.Line < y.Line
+	})
+	if s.buckets == nil {
+		s.buckets = make(map[goUseBucketKey]*goUseBucket)
+	}
+	s.buckets[key] = b
+	return b
+}
+
+// pick returns the edge of the bucket key the use at site takes: the one at
+// the use's own file and line; else the one an earlier use at this site
+// took; else the first by file and line that stands at no use's site and
+// that no other use took, which it takes now. An edge's site counts with the
+// use's target, so a resolver stub the use would upgrade is judged where it
+// will stand. nil means the use takes none.
+//
+// One edge per use line follows the AST extractors, whose edges are keyed by
+// file and line too: a caller using a target on three lines keeps three
+// edges, each confirmed in place.
+func (s *goUseSites) pick(site goUseSite, key goUseBucketKey) *graph.Edge {
+	b := s.bucket(key)
+	siteOf := func(edge *graph.Edge) goUseSite {
+		return goUseSite{from: edge.From, to: site.to, kind: edge.Kind, file: edge.FilePath, line: edge.Line}
+	}
+	for _, edge := range b.byLine[goUseLine{file: site.file, line: site.line}] {
+		if b.holds(edge) {
+			return edge
+		}
+	}
+	if took, ok := s.took[site]; ok {
+		for _, edge := range b.byLine[goUseLine{file: took.file, line: took.line}] {
+			if b.holds(edge) && siteOf(edge) == took {
+				return edge
+			}
+		}
+	}
+	if b.next == nil {
+		b.next = make(map[string]int)
+	}
+	for i := b.next[site.to]; i < len(b.sorted); i++ {
+		edge := b.sorted[i]
+		b.next[site.to] = i + 1
+		if !b.holds(edge) {
+			continue
+		}
+		if _, taken := s.taken[siteOf(edge)]; taken {
+			continue
+		}
+		s.taken[siteOf(edge)] = struct{}{}
+		s.took[site] = siteOf(edge)
+		return edge
+	}
+	return nil
+}
+
 // packageMayContainGraphVisibleGoCaller retains packages with a graph-visible
 // caller and conservatively retains //line or /*line-directed syntax.
 // resolveGoUse maps each identifier's final position, which can differ from
@@ -2588,6 +2928,15 @@ func packageMayContainGraphVisibleGoCaller(
 	pkg *packages.Package,
 	fset *token.FileSet,
 	absRoot, repoPrefix string,
+	funcIndex map[string]*fileFuncIndex,
+) bool {
+	return packageMayContainGraphVisibleGoCallerWithPaths(pkg, fset, newGraphPaths(absRoot, repoPrefix), funcIndex)
+}
+
+func packageMayContainGraphVisibleGoCallerWithPaths(
+	pkg *packages.Package,
+	fset *token.FileSet,
+	paths *graphPaths,
 	funcIndex map[string]*fileFuncIndex,
 ) bool {
 	if len(pkg.Syntax) == 0 {
@@ -2604,12 +2953,8 @@ func packageMayContainGraphVisibleGoCaller(
 				}
 			}
 		}
-		pos := fset.Position(file.Pos())
-		relPath := relativePath(pos.Filename, absRoot)
-		if relPath == "" {
-			continue
-		}
-		if funcIndex[scopedGraphPath(repoPrefix, relPath)] != nil {
+		_, graphPath := paths.ofPos(fset, file.Pos())
+		if graphPath != "" && funcIndex[graphPath] != nil {
 			return true
 		}
 	}
@@ -2645,8 +2990,7 @@ func resolveGoUseWithPaths(
 	if ident == nil || obj == nil || ident.Pos() == token.NoPos {
 		return resolvedGoUse{}, false
 	}
-	pos := fset.Position(ident.Pos())
-	graphPath := paths.of(pos.Filename)
+	pos, graphPath := paths.ofPos(fset, ident.Pos())
 	if graphPath == "" {
 		return resolvedGoUse{}, false
 	}
@@ -2721,35 +3065,28 @@ func implementationInterfaceIDs(objToNode map[types.Object]string, nodesByID map
 	return interfaceIDs
 }
 
-func (p *Provider) enrichImplementsByIDs(g graph.Store, interfaceIDs []string) int {
-	if len(interfaceIDs) == 0 {
+// enrichImplementsByIDs confirms the heuristic implements edges into the
+// loaded interfaces whose (concrete, interface) pair go/types verified. Any
+// other heuristic edge keeps its tier: a source this load did not type-check,
+// or one whose method set does not satisfy the interface, is not confirmed.
+func (p *Provider) enrichImplementsByIDs(g graph.Store, interfaceIDs []string, verified map[implementationPair]struct{}) int {
+	if len(interfaceIDs) == 0 || len(verified) == 0 {
 		return 0
 	}
 	// Fetch inbound edges for every loaded interface in one predicate-shaped
-	// batch. This preserves cross-repo concrete sources without scanning the
-	// graph-wide EdgeImplements set once per repository.
+	// batch instead of scanning the graph-wide EdgeImplements set once per
+	// repository.
 	inbound := g.GetInEdgesByNodeIDs(interfaceIDs)
 
-	var pending []*graph.Edge
-	fromIDs := make(map[string]struct{})
+	var confirmedEdges []*graph.Edge
 	for _, interfaceID := range interfaceIDs {
 		for _, edge := range inbound[interfaceID] {
 			if edge == nil || edge.Kind != graph.EdgeImplements || edge.Confidence >= 1.0 {
 				continue
 			}
-			pending = append(pending, edge)
-			fromIDs[edge.From] = struct{}{}
-		}
-	}
-	ids := make([]string, 0, len(fromIDs))
-	for id := range fromIDs {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	fromNodes := g.GetNodesByIDs(ids)
-	confirmedEdges := make([]*graph.Edge, 0, len(pending))
-	for _, edge := range pending {
-		if fromNode := fromNodes[edge.From]; fromNode != nil && fromNode.Language == "go" {
+			if _, ok := verified[implementationPair{from: edge.From, to: edge.To}]; !ok {
+				continue
+			}
 			semantic.ConfirmEdge(edge, p.Name())
 			confirmedEdges = append(confirmedEdges, edge)
 		}
@@ -2760,7 +3097,19 @@ func (p *Provider) enrichImplementsByIDs(g graph.Store, interfaceIDs []string) i
 }
 
 func (p *Provider) enrichImplements(g graph.Store, objToNode map[types.Object]string, nodesByID map[string]*graph.Node) int {
-	return p.enrichImplementsByIDs(g, implementationInterfaceIDs(objToNode, nodesByID))
+	return p.enrichImplementsByIDs(g, implementationInterfaceIDs(objToNode, nodesByID),
+		implementationPairSet(verifiedImplementationPairs(objToNode, nodesByID)))
+}
+
+// implementationPairSet indexes the go/types-verified implementation pairs.
+func implementationPairSet(lists ...[]implementationPair) map[implementationPair]struct{} {
+	set := make(map[implementationPair]struct{})
+	for _, pairs := range lists {
+		for _, pair := range pairs {
+			set[pair] = struct{}{}
+		}
+	}
+	return set
 }
 
 func implementationMethodNames(typ, pointer types.Type) map[string]struct{} {
@@ -2781,28 +3130,47 @@ type implementationPair struct {
 }
 
 func missingImplementationPairs(objToNode map[types.Object]string, nodesByID map[string]*graph.Node) []implementationPair {
-	// Collect interfaces and concrete types. Concrete method names form a cheap,
-	// lossless prefilter: exact go/types checks still decide every edge.
+	pairs, _ := verifiedImplementationPairs(objToNode, nodesByID)
+	return pairs
+}
+
+// verifiedImplementationPairs returns the (type, interface) pairs go/types
+// verifies directly, and separately the pairs that may only confirm an
+// existing heuristic edge: an interface whose method set covers another's
+// (one that embeds it), and a match against a generic interface found by
+// instantiating it with type arguments the source supplies
+// (implementsInterface). Only the first list adds missing edges: a
+// method-set superset between two interfaces is not a declared relation,
+// and an instantiation match would link every type with a matching method
+// to a single-method generic interface.
+func verifiedImplementationPairs(objToNode map[types.Object]string, nodesByID map[string]*graph.Node) (pairs, confirmOnly []implementationPair) {
+	// Collect interfaces and the types to check against them. Method names
+	// form a cheap, lossless prefilter: exact go/types checks still decide
+	// every edge.
 	type ifaceEntry struct {
 		nodeID string
+		named  *types.Named // nil for an alias of an unnamed interface
 		iface  *types.Interface
 	}
-	type concreteEntry struct {
+	type sourceEntry struct {
 		nodeID      string
 		typ         types.Type
 		pointer     types.Type
 		methodNames map[string]struct{}
+		isInterface bool
 	}
 
 	var ifaces []ifaceEntry
-	var concretes []concreteEntry
+	var sources []sourceEntry
 
 	for obj, nodeID := range objToNode {
 		tn, ok := obj.(*types.TypeName)
 		if !ok {
 			continue
 		}
-		if iface, ok := tn.Type().Underlying().(*types.Interface); ok {
+		typ := tn.Type()
+		pointer := types.NewPointer(typ)
+		if iface, ok := typ.Underlying().(*types.Interface); ok {
 			// Kind gate — see implementsInterfaceNode: an interface object
 			// mis-mapped onto a non-interface node (a signature-line param)
 			// must never enter this list, or an empty interface fans out an
@@ -2810,38 +3178,38 @@ func missingImplementationPairs(objToNode map[types.Object]string, nodesByID map
 			if !implementsInterfaceNode(nodesByID, nodeID) {
 				continue
 			}
-			ifaces = append(ifaces, ifaceEntry{nodeID: nodeID, iface: iface.Complete()})
-		} else {
-			if !implementsConcreteNode(nodesByID, nodeID) {
-				continue
-			}
-			typ := tn.Type()
-			pointer := types.NewPointer(typ)
-			concretes = append(concretes, concreteEntry{
-				nodeID:      nodeID,
-				typ:         typ,
-				pointer:     pointer,
-				methodNames: implementationMethodNames(typ, pointer),
-			})
+			named, _ := types.Unalias(typ).(*types.Named)
+			ifaces = append(ifaces, ifaceEntry{nodeID: nodeID, named: named, iface: iface.Complete()})
+			sources = append(sources, sourceEntry{nodeID: nodeID, typ: typ, pointer: pointer,
+				methodNames: implementationMethodNames(typ, pointer), isInterface: true})
+			continue
 		}
+		if !implementsConcreteNode(nodesByID, nodeID) {
+			continue
+		}
+		sources = append(sources, sourceEntry{
+			nodeID:      nodeID,
+			typ:         typ,
+			pointer:     pointer,
+			methodNames: implementationMethodNames(typ, pointer),
+		})
 	}
 
-	// Index each method name to the concrete types that expose it on T or *T.
-	// For every interface, seed exact checks from its rarest required method.
-	// Empty interfaces still require checking every concrete type.
+	// Index each method name to the sources that expose it on T or *T. For
+	// every interface, seed exact checks from its rarest required method.
+	// Empty interfaces still require checking every source.
 	byMethod := make(map[string][]int)
-	allConcreteIndexes := make([]int, len(concretes))
-	for concreteIndex, concrete := range concretes {
-		allConcreteIndexes[concreteIndex] = concreteIndex
-		for methodName := range concrete.methodNames {
-			byMethod[methodName] = append(byMethod[methodName], concreteIndex)
+	allSourceIndexes := make([]int, len(sources))
+	for sourceIndex, source := range sources {
+		allSourceIndexes[sourceIndex] = sourceIndex
+		for methodName := range source.methodNames {
+			byMethod[methodName] = append(byMethod[methodName], sourceIndex)
 		}
 	}
 
-	var pairs []implementationPair
 	for _, ifaceEntry := range ifaces {
 		requiredNames := make([]string, 0, ifaceEntry.iface.NumMethods())
-		candidateIndexes := allConcreteIndexes
+		candidateIndexes := allSourceIndexes
 		for methodIndex := 0; methodIndex < ifaceEntry.iface.NumMethods(); methodIndex++ {
 			methodName := ifaceEntry.iface.Method(methodIndex).Name()
 			requiredNames = append(requiredNames, methodName)
@@ -2850,19 +3218,19 @@ func missingImplementationPairs(objToNode map[types.Object]string, nodesByID map
 				candidateIndexes = nil
 				break
 			}
-			if len(candidateIndexes) == len(allConcreteIndexes) || len(methodCandidates) < len(candidateIndexes) {
+			if len(candidateIndexes) == len(allSourceIndexes) || len(methodCandidates) < len(candidateIndexes) {
 				candidateIndexes = methodCandidates
 			}
 		}
 
-		for _, concreteIndex := range candidateIndexes {
-			concrete := concretes[concreteIndex]
-			if concrete.nodeID == ifaceEntry.nodeID {
+		for _, sourceIndex := range candidateIndexes {
+			source := sources[sourceIndex]
+			if source.nodeID == ifaceEntry.nodeID {
 				continue
 			}
 			containsAllMethodNames := true
 			for _, methodName := range requiredNames {
-				if _, ok := concrete.methodNames[methodName]; !ok {
+				if _, ok := source.methodNames[methodName]; !ok {
 					containsAllMethodNames = false
 					break
 				}
@@ -2870,12 +3238,107 @@ func missingImplementationPairs(objToNode map[types.Object]string, nodesByID map
 			if !containsAllMethodNames {
 				continue
 			}
-			if types.Implements(concrete.typ, ifaceEntry.iface) || types.Implements(concrete.pointer, ifaceEntry.iface) {
-				pairs = append(pairs, implementationPair{from: concrete.nodeID, to: ifaceEntry.nodeID})
+			ok, instantiated := implementsInterface(source.typ, source.pointer, ifaceEntry.named, ifaceEntry.iface, requiredNames)
+			if !ok {
+				continue
+			}
+			pair := implementationPair{from: source.nodeID, to: ifaceEntry.nodeID}
+			if source.isInterface || instantiated {
+				confirmOnly = append(confirmOnly, pair)
+			} else {
+				pairs = append(pairs, pair)
 			}
 		}
 	}
-	return pairs
+	return pairs, confirmOnly
+}
+
+// maxInterfaceTypeArgCandidates bounds the type arguments implementsInterface
+// tries per type parameter of a generic interface.
+const maxInterfaceTypeArgCandidates = 8
+
+// implementsInterface reports whether typ or pointer implements iface. For a
+// generic interface (named carries type parameters) it also tries the
+// instantiations whose type arguments are typ's own type parameters, in
+// order (Box[T] against Getter[T]), or, for an interface with one or two
+// type parameters, the types in the signatures of typ's methods that the
+// interface names (IntBox's Get() int against Getter[int]). Each candidate is
+// decided by types.Implements, so a match is always a real implementation.
+// instantiated reports a match found only through an instantiation.
+func implementsInterface(typ, pointer types.Type, named *types.Named, iface *types.Interface, methodNames []string) (ok, instantiated bool) {
+	if types.Implements(typ, iface) || types.Implements(pointer, iface) {
+		return true, false
+	}
+	if named == nil || named.TypeParams().Len() == 0 {
+		return false, false
+	}
+	arity := named.TypeParams().Len()
+	try := func(args []types.Type) bool {
+		inst, err := types.Instantiate(nil, named, args, true)
+		if err != nil {
+			return false
+		}
+		instIface, ok := inst.Underlying().(*types.Interface)
+		return ok && (types.Implements(typ, instIface) || types.Implements(pointer, instIface))
+	}
+	if own, ok := types.Unalias(typ).(*types.Named); ok && own.TypeParams().Len() == arity {
+		args := make([]types.Type, arity)
+		for i := range arity {
+			args[i] = own.TypeParams().At(i)
+		}
+		if try(args) {
+			return true, true
+		}
+	}
+	if arity > 2 {
+		return false, false
+	}
+	var candidates []types.Type
+	add := func(t types.Type) {
+		if len(candidates) >= maxInterfaceTypeArgCandidates {
+			return
+		}
+		for _, c := range candidates {
+			if types.Identical(c, t) {
+				return
+			}
+		}
+		candidates = append(candidates, t)
+	}
+	methodSet := types.NewMethodSet(pointer)
+	for _, name := range methodNames {
+		for i := 0; i < methodSet.Len(); i++ {
+			fn, ok := methodSet.At(i).Obj().(*types.Func)
+			if !ok || fn.Name() != name {
+				continue
+			}
+			sig, ok := fn.Type().(*types.Signature)
+			if !ok {
+				continue
+			}
+			for _, tuple := range []*types.Tuple{sig.Params(), sig.Results()} {
+				for j := 0; j < tuple.Len(); j++ {
+					add(tuple.At(j).Type())
+				}
+			}
+		}
+	}
+	if arity == 1 {
+		for _, c := range candidates {
+			if try([]types.Type{c}) {
+				return true, true
+			}
+		}
+		return false, false
+	}
+	for _, a := range candidates {
+		for _, b := range candidates {
+			if try([]types.Type{a, b}) {
+				return true, true
+			}
+		}
+	}
+	return false, false
 }
 
 func (p *Provider) addMissingImplementationPairs(g graph.Store, pairs []implementationPair, nodesByID map[string]*graph.Node) int {
@@ -2971,6 +3434,13 @@ func relativePath(absPath, repoRoot string) string {
 	return filepath.ToSlash(rel)
 }
 
+type cgoSourceFile struct {
+	staleFilename string
+	relPath       string
+	graphPath     string
+	absPath       string
+}
+
 // graphPaths memoizes the graph path of a compiler file name for one pass.
 // Every definition and use of a package names one of a few hundred files;
 // deriving the path per identifier (filepath.Rel plus the prefix join)
@@ -2978,10 +3448,111 @@ func relativePath(absPath, repoRoot string) string {
 type graphPaths struct {
 	absRoot, repoPrefix string
 	byFile              map[string]string
+	cgoFiles            map[*token.File]cgoSourceFile
 }
 
 func newGraphPaths(absRoot, repoPrefix string) *graphPaths {
 	return &graphPaths{absRoot: absRoot, repoPrefix: repoPrefix, byFile: make(map[string]string)}
+}
+
+// newGraphPathsForPackages constructs a pass path memo that also remaps
+// cmd/cgo's cached //line directives back to the active checkout's listed
+// GoFiles when a GOCACHE entry was originally generated in another checkout
+// under -trimpath. Pure-Go passes leave cgoFiles nil with zero per-lookup overhead.
+func newGraphPathsForPackages(
+	absRoot, repoPrefix string,
+	pkgs []*packages.Package,
+	closure map[string]*packages.Package,
+	fset *token.FileSet,
+) *graphPaths {
+	p := newGraphPaths(absRoot, repoPrefix)
+	compiledToGoByBase := make(map[string]map[string]string)
+	seen := make(map[*packages.Package]bool)
+	var visit func(*packages.Package)
+	visit = func(pkg *packages.Package) {
+		if pkg == nil {
+			return
+		}
+		if cur := closure[pkg.PkgPath]; cur != nil {
+			pkg = cur
+		}
+		if seen[pkg] {
+			return
+		}
+		seen[pkg] = true
+		for _, dep := range pkg.Imports {
+			visit(dep)
+		}
+		if pkg.Dir == "" || relativePath(pkg.Dir, absRoot) == "" || sameFiles(pkg.CompiledGoFiles, pkg.GoFiles) {
+			return
+		}
+		pkgDir := filepath.Clean(pkg.Dir)
+		goFileSet := make(map[string]struct{}, len(pkg.GoFiles))
+		goByBase := make(map[string]string, len(pkg.GoFiles))
+		for _, f := range pkg.GoFiles {
+			clean := filepath.Clean(f)
+			goFileSet[clean] = struct{}{}
+			if !filepath.IsAbs(f) || filepath.Clean(filepath.Dir(f)) != pkgDir {
+				continue
+			}
+			if relativePath(f, absRoot) == "" {
+				continue
+			}
+			goByBase[filepath.Base(f)] = f
+		}
+		if len(goByBase) == 0 {
+			return
+		}
+		for _, cf := range pkg.CompiledGoFiles {
+			clean := filepath.Clean(cf)
+			if _, isSource := goFileSet[clean]; isSource {
+				continue
+			}
+			compiledToGoByBase[clean] = goByBase
+		}
+	}
+	for _, pkg := range pkgs {
+		visit(pkg)
+	}
+	for _, pkg := range closure {
+		visit(pkg)
+	}
+	if len(compiledToGoByBase) == 0 || fset == nil {
+		return p
+	}
+	cgoFiles := make(map[*token.File]cgoSourceFile)
+	fset.Iterate(func(tf *token.File) bool {
+		if tf == nil || tf.LineCount() < 4 {
+			return true
+		}
+		goByBase, ok := compiledToGoByBase[filepath.Clean(tf.Name())]
+		if !ok {
+			return true
+		}
+		hdr := tf.Position(tf.LineStart(4))
+		if hdr.Filename == "" || hdr.Filename == tf.Name() {
+			return true
+		}
+		realAbs, ok := goByBase[filepath.Base(filepath.FromSlash(hdr.Filename))]
+		if !ok {
+			return true
+		}
+		rel := relativePath(realAbs, absRoot)
+		if rel == "" {
+			return true
+		}
+		cgoFiles[tf] = cgoSourceFile{
+			staleFilename: hdr.Filename,
+			relPath:       rel,
+			graphPath:     scopedGraphPath(repoPrefix, rel),
+			absPath:       realAbs,
+		}
+		return true
+	})
+	if len(cgoFiles) > 0 {
+		p.cgoFiles = cgoFiles
+	}
+	return p
 }
 
 // of returns scopedGraphPath(repoPrefix, relativePath(filename, absRoot)),
@@ -2996,6 +3567,42 @@ func (p *graphPaths) of(filename string) string {
 	}
 	p.byFile[filename] = graphPath
 	return graphPath
+}
+
+// ofPos resolves pos in fset and returns its (possibly CGO-remapped)
+// token.Position along with its scoped graph path.
+func (p *graphPaths) ofPos(fset *token.FileSet, pos token.Pos) (token.Position, string) {
+	if p == nil || fset == nil || !pos.IsValid() {
+		return token.Position{}, ""
+	}
+	position := fset.Position(pos)
+	if len(p.cgoFiles) > 0 {
+		if tf := fset.File(pos); tf != nil {
+			if entry, ok := p.cgoFiles[tf]; ok && position.Filename == entry.staleFilename {
+				position.Filename = entry.absPath
+				return position, entry.graphPath
+			}
+		}
+	}
+	return position, p.of(position.Filename)
+}
+
+// relOfPos resolves pos in fset and returns its (possibly CGO-remapped)
+// token.Position along with its repo-relative path.
+func (p *graphPaths) relOfPos(fset *token.FileSet, pos token.Pos) (token.Position, string) {
+	if p == nil || fset == nil || !pos.IsValid() {
+		return token.Position{}, ""
+	}
+	position := fset.Position(pos)
+	if len(p.cgoFiles) > 0 {
+		if tf := fset.File(pos); tf != nil {
+			if entry, ok := p.cgoFiles[tf]; ok && position.Filename == entry.staleFilename {
+				position.Filename = entry.absPath
+				return position, entry.relPath
+			}
+		}
+	}
+	return position, relativePath(position.Filename, p.absRoot)
 }
 
 // scopedGraphPath converts a repository-relative source path into the path
@@ -3020,24 +3627,48 @@ type loadErrorSummary struct {
 	hard   int
 	kinds  map[string]int
 	sample []string
+	// packages counts distinct package paths, so test variants count once;
+	// failed holds the distinct paths with a hard error, sorted, and first
+	// each one's first hard error as one line.
+	packages int
+	failed   []string
+	first    map[string]loadErrorLine
 }
 
-const loadErrorSampleSize = 5
+// loadErrorLine is one error as a single line. loadRelative marks a line that
+// starts with a position relative to the go list working directory.
+type loadErrorLine struct {
+	text         string
+	loadRelative bool
+}
+
+const (
+	loadErrorSampleSize = 5
+	loadErrorLineBytes  = 200
+)
 
 func classifyLoadErrors(pkgs []*packages.Package) loadErrorSummary {
-	out := loadErrorSummary{kinds: map[string]int{}}
+	out := loadErrorSummary{kinds: map[string]int{}, first: map[string]loadErrorLine{}}
 	var softSample []string
+	paths := map[string]bool{}
 	for _, pkg := range pkgs {
 		if pkg == nil {
 			continue
 		}
+		paths[pkg.PkgPath] = true
 		soft := make(map[string]int, len(pkg.TypeErrors))
+		softLines := make(map[string]bool, len(pkg.TypeErrors))
 		for _, terr := range pkg.TypeErrors {
 			if terr.Soft && terr.Fset != nil {
-				soft[terr.Fset.Position(terr.Pos).String()+"\x00"+terr.Msg]++
+				pos := terr.Fset.Position(terr.Pos)
+				soft[pos.String()+"\x00"+terr.Msg]++
+				softLines[fmt.Sprintf("%s:%d:%d: %s", filepath.Base(pos.Filename), pos.Line, pos.Column, terr.Msg)] = true
 			}
 		}
 		for _, e := range pkg.Errors {
+			if e.Kind == packages.ListError && listEchoesSoft(e.Msg, softLines) {
+				continue
+			}
 			if key := e.Pos + "\x00" + e.Msg; e.Kind == packages.TypeError && soft[key] > 0 {
 				soft[key]--
 				out.soft++
@@ -3051,12 +3682,95 @@ func classifyLoadErrors(pkgs []*packages.Package) loadErrorSummary {
 			if len(out.sample) < loadErrorSampleSize {
 				out.sample = append(out.sample, e.Pos+": "+e.Msg)
 			}
+			if _, ok := out.first[pkg.PkgPath]; !ok {
+				out.first[pkg.PkgPath] = firstLoadErrorLine(e, softLines)
+				out.failed = append(out.failed, pkg.PkgPath)
+			}
 		}
 	}
+	out.packages = len(paths)
+	sort.Strings(out.failed)
 	if out.hard == 0 {
 		out.sample = softSample
 	}
 	return out
+}
+
+// listEchoesSoft reports a list error that only repeats the package's soft
+// type errors: go list's compile output ("# <package>", then one
+// "<file>:<line>:<col>: <message>" line per error), each line naming a soft
+// type error's file, position and message.
+func listEchoesSoft(msg string, softLines map[string]bool) bool {
+	header, body, ok := strings.Cut(msg, "\n")
+	if !ok || !strings.HasPrefix(header, "# ") {
+		return false
+	}
+	for line := range strings.Lines(body) {
+		if !softEchoLine(line, softLines) {
+			return false
+		}
+	}
+	return true
+}
+
+func softEchoLine(line string, softLines map[string]bool) bool {
+	path, rest, ok := strings.Cut(strings.TrimSpace(line), ".go:")
+	return ok && softLines[filepath.Base(path)+".go:"+rest]
+}
+
+// firstLoadErrorLine is e as one line: for go list's compile output ("# " and
+// the compiler's lines) its first line that is not a soft type error's echo,
+// otherwise the first line of the message, after the position unless that is
+// empty or "-".
+func firstLoadErrorLine(e packages.Error, softLines map[string]bool) loadErrorLine {
+	if header, body, ok := strings.Cut(e.Msg, "\n"); ok && e.Kind == packages.ListError && strings.HasPrefix(header, "# ") {
+		for line := range strings.Lines(body) {
+			if !softEchoLine(line, softLines) {
+				return loadErrorLine{text: strings.TrimSpace(line), loadRelative: true}
+			}
+		}
+	}
+	text, _, _ := strings.Cut(e.Msg, "\n")
+	text = strings.TrimSpace(text)
+	if e.Pos == "" || e.Pos == "-" {
+		return loadErrorLine{text: text}
+	}
+	return loadErrorLine{text: e.Pos + ": " + text, loadRelative: e.Kind == packages.ListError && !filepath.IsAbs(e.Pos)}
+}
+
+// degradedReason is the EnrichResult reason for a load with hard errors: the
+// failed and loaded package counts, the first failed paths, and the first
+// listed package's first error. That line, root and loadDir use sep (the
+// caller passes filepath.Separator) and are read in slash form, so the
+// reason reads the same on every OS. In the line a go list position
+// relative to loadDir becomes relative to root, and root's own prefix is
+// removed wherever it appears; the line is cut at loadErrorLineBytes.
+func (s loadErrorSummary) degradedReason(root, loadDir string, sep rune) string {
+	paths, more := s.failed, ""
+	if len(paths) > loadErrorSampleSize {
+		paths, more = paths[:loadErrorSampleSize], ", ..."
+	}
+	slash := func(p string) string { return strings.ReplaceAll(p, string(sep), "/") }
+	root = slash(root)
+	first := s.first[s.failed[0]]
+	text := slash(first.text)
+	if first.loadRelative {
+		text = strings.TrimPrefix(text, "./")
+		// loadDir is root or a module directory below it (goLoadDir).
+		if rel, ok := strings.CutPrefix(slash(loadDir), root+"/"); ok {
+			text = rel + "/" + text
+		}
+	}
+	text = strings.ReplaceAll(text, root+"/", "")
+	if len(text) > loadErrorLineBytes {
+		cut := loadErrorLineBytes
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		text = text[:cut]
+	}
+	return fmt.Sprintf("go/packages: %d of %d packages failed to load (%s%s): %s; compiler links in their files may be missing",
+		len(s.failed), s.packages, strings.Join(paths, ", "), more, text)
 }
 
 func loadErrorKind(kind packages.ErrorKind) string {

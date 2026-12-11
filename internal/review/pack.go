@@ -2,6 +2,7 @@ package review
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -65,9 +66,10 @@ type ReviewPack struct {
 // entry was dropped.
 func BuildReviewPack(g graph.Reader, view *ChangeView, diff *analysis.DiffResult, impact *analysis.ImpactResult, tokenBudget int) *ReviewPack {
 	pack := &ReviewPack{Budget: tokenBudget}
+	lineCache := map[string][]string{}
 
-	changed := buildChangedEntries(g, view, diff)
-	callers, outline := buildImpactEntries(g, view, impact, changedIDSet(diff))
+	changed := buildChangedEntries(g, view, diff, lineCache)
+	callers, outline := buildImpactEntries(g, view, impact, changedIDSet(diff), lineCache)
 
 	if tokenBudget <= 0 {
 		pack.Changed = changed
@@ -129,7 +131,7 @@ func changedIDSet(diff *analysis.DiffResult) map[string]bool {
 
 // buildChangedEntries renders each changed symbol as its diff-hunk text (tier 1).
 // Entries are sorted by id for a deterministic pack.
-func buildChangedEntries(g graph.Reader, view *ChangeView, diff *analysis.DiffResult) []PackEntry {
+func buildChangedEntries(g graph.Reader, view *ChangeView, diff *analysis.DiffResult, lineCache map[string][]string) []PackEntry {
 	if diff == nil {
 		return nil
 	}
@@ -140,7 +142,7 @@ func buildChangedEntries(g graph.Reader, view *ChangeView, diff *analysis.DiffRe
 			File: cleanPath(cs.FilePath),
 			Line: cs.Line,
 			Tier: TierChanged,
-			Diff: symbolHunk(g, view, cs),
+			Diff: symbolHunkCached(g, view, cs, lineCache),
 		})
 	}
 	sortEntries(entries)
@@ -151,7 +153,7 @@ func buildChangedEntries(g graph.Reader, view *ChangeView, diff *analysis.DiffRe
 // full source) and tier 3 (the deeper neighbourhood, outline-only). A symbol
 // that is itself a changed symbol is skipped from both tiers. Each tier is
 // sorted by id for a deterministic pack.
-func buildImpactEntries(g graph.Reader, view *ChangeView, impact *analysis.ImpactResult, changed map[string]bool) (callers, outline []PackEntry) {
+func buildImpactEntries(g graph.Reader, view *ChangeView, impact *analysis.ImpactResult, changed map[string]bool, lineCache map[string][]string) (callers, outline []PackEntry) {
 	if impact == nil {
 		return nil, nil
 	}
@@ -163,12 +165,24 @@ func buildImpactEntries(g graph.Reader, view *ChangeView, impact *analysis.Impac
 			continue
 		}
 		seen[e.ID] = true
+		if e.Kind == string(graph.KindFile) {
+			// A module-level caller is a whole file: its span is the file, so
+			// "full source" would spend the budget on the entire module.
+			outline = append(outline, PackEntry{
+				ID:        e.ID,
+				File:      cleanPath(e.FilePath),
+				Line:      e.Line,
+				Tier:      TierOutline,
+				Signature: signatureOf(g, e.ID, e.Name),
+			})
+			continue
+		}
 		callers = append(callers, PackEntry{
 			ID:     e.ID,
 			File:   cleanPath(e.FilePath),
 			Line:   e.Line,
 			Tier:   TierCaller,
-			Source: fullSource(g, view, e.ID),
+			Source: fullSourceCached(g, view, e.ID, lineCache),
 		})
 	}
 
@@ -214,31 +228,53 @@ func SymbolHunk(g graph.Reader, view *ChangeView, sym analysis.ChangedSymbol) st
 // [StartLine,EndLine], as a +/- block. When the view carries no lines for the
 // symbol's range it falls back to a unified diff of the symbol's old/new source.
 func symbolHunk(g graph.Reader, view *ChangeView, sym analysis.ChangedSymbol) string {
-	file := cleanPath(sym.FilePath)
-	start, end := symbolSpan(g, sym)
+	return symbolHunkCached(g, view, sym, nil)
+}
+
+func symbolHunkCached(g graph.Reader, view *ChangeView, sym analysis.ChangedSymbol, lineCache map[string][]string) string {
+	repoPrefix := ""
+	if view != nil {
+		repoPrefix = view.RepoPrefix
+	}
+	file := cleanPath(analysis.RepoRelPath(repoPrefix, sym.FilePath, analysis.GraphKeyedPath))
+	oldStart, oldEnd := symbolSpan(g, sym)
+
+	newStart, newEnd, hasNewSpan := oldStart, oldEnd, true
+	var oldToNewSort func(int) int
+	if view != nil && view.LineMaps != nil {
+		if lm := view.LineMaps[file]; lm != nil {
+			oldToNewSort = lm.OldToNewSortLine
+			if oldStart > 0 {
+				newStart, newEnd, hasNewSpan = lm.MapSpan(oldStart, oldEnd)
+			}
+		}
+	}
 
 	if view != nil {
 		if fc := view.ByFile[file]; fc != nil {
-			if hunk := renderSpanHunk(fc, start, end); hunk != "" {
+			if hunk := renderSpanHunk(fc, oldStart, oldEnd, newStart, newEnd, hasNewSpan, oldToNewSort); hunk != "" {
 				return hunk
 			}
 		}
 	}
 
+	if !hasNewSpan {
+		return ""
+	}
 	// Fallback: a unified diff of the symbol's old/new source. With no recorded
 	// old text, treat the post-change source as a pure addition so the entry
 	// still carries the change as +/- text.
-	newSrc := symbolSource(g, view, sym.ID, start, end)
+	newSrc := symbolSourceCached(g, view, sym.ID, oldStart, oldEnd, lineCache)
 	if newSrc == "" {
 		return ""
 	}
 	return symbolUnifiedDiff(file, "", newSrc)
 }
 
-// renderSpanHunk emits a +/- block from a FileChange limited to the lines whose
-// new-side number falls inside [start,end]. Old-side (removed) lines that fall in
-// the same range are emitted as `-` lines. Returns "" when no line falls in range.
-func renderSpanHunk(fc *FileChange, start, end int) string {
+// renderSpanHunk emits a +/- block from a FileChange limited to the new-side
+// lines inside [newStart,newEnd] (only when hasNewSpan is true) and old-side
+// removed lines inside [oldStart,oldEnd]. Returns "" when no line falls in range.
+func renderSpanHunk(fc *FileChange, oldStart, oldEnd, newStart, newEnd int, hasNewSpan bool, oldToNewSort func(int) int) string {
 	if fc == nil {
 		return ""
 	}
@@ -249,21 +285,27 @@ func renderSpanHunk(fc *FileChange, start, end int) string {
 		order int
 	}
 	var rows []spanLine
-	for _, dl := range fc.Lines {
-		if !inSpan(dl.NewLine, start, end) {
-			continue
+	if hasNewSpan {
+		for _, dl := range fc.Lines {
+			if !inSpan(dl.NewLine, newStart, newEnd) {
+				continue
+			}
+			mark := byte(' ')
+			if dl.Added {
+				mark = '+'
+			}
+			rows = append(rows, spanLine{line: dl.NewLine, text: dl.Text, mark: mark, order: 0})
 		}
-		mark := byte(' ')
-		if dl.Added {
-			mark = '+'
-		}
-		rows = append(rows, spanLine{line: dl.NewLine, text: dl.Text, mark: mark, order: 0})
 	}
 	for _, dl := range fc.OldLines {
-		if !inSpan(dl.NewLine, start, end) {
+		if !inSpan(dl.NewLine, oldStart, oldEnd) {
 			continue
 		}
-		rows = append(rows, spanLine{line: dl.NewLine, text: dl.Text, mark: '-', order: 1})
+		sortLine := dl.NewLine
+		if oldToNewSort != nil {
+			sortLine = oldToNewSort(dl.NewLine)
+		}
+		rows = append(rows, spanLine{line: sortLine, text: dl.Text, mark: '-', order: 1})
 	}
 	if len(rows) == 0 {
 		return ""
@@ -317,9 +359,9 @@ func symbolSpan(g graph.Reader, sym analysis.ChangedSymbol) (int, int) {
 	return 0, 0
 }
 
-// fullSource renders a caller's complete source (tier 2). It reads the node's
-// [StartLine,EndLine] span from disk under the ChangeView's RepoRoot.
-func fullSource(g graph.Reader, view *ChangeView, id string) string {
+// fullSourceCached renders a caller's complete source (tier 2). It reads the
+// node's [StartLine,EndLine] span from the ChangeView using lineCache.
+func fullSourceCached(g graph.Reader, view *ChangeView, id string, lineCache map[string][]string) string {
 	if g == nil {
 		return ""
 	}
@@ -327,29 +369,65 @@ func fullSource(g graph.Reader, view *ChangeView, id string) string {
 	if n == nil {
 		return ""
 	}
-	return symbolSource(g, view, id, n.StartLine, n.EndLine)
+	return symbolSourceCached(g, view, id, n.StartLine, n.EndLine, lineCache)
 }
 
-// symbolSource reads the [start,end] source span for a symbol from disk under the
-// ChangeView's RepoRoot. Returns "" when the range or repo root is unknown or the
-// file can't be read (the synthetic-graph path with no on-disk file).
+// symbolSource reads the [start,end] source span for a symbol from the
+// ChangeView (in-memory Sources, confined ReadFile, or RepoRoot).
 func symbolSource(g graph.Reader, view *ChangeView, id string, start, end int) string {
-	if view == nil || view.RepoRoot == "" || start <= 0 {
+	return symbolSourceCached(g, view, id, start, end, nil)
+}
+
+func symbolSourceCached(g graph.Reader, view *ChangeView, id string, start, end int, lineCache map[string][]string) string {
+	if view == nil || (view.RepoRoot == "" && view.ReadFile == nil && len(view.Sources) == 0) || start <= 0 {
 		return ""
 	}
 	n := nodeForID(g, id)
 	if n == nil {
 		return ""
 	}
+	// Cross-repo guard: never read a caller/symbol from another repository into
+	// this repo's ChangeView.
+	if view.RepoPrefix != "" {
+		if n.RepoPrefix != "" {
+			if n.RepoPrefix != view.RepoPrefix {
+				return ""
+			}
+		} else if !strings.HasPrefix(filepath.ToSlash(n.FilePath), view.RepoPrefix+"/") {
+			return ""
+		}
+	}
 	if end < start {
 		end = start
 	}
-	data, ok := view.readFile(cleanPath(n.FilePath))
-	if !ok {
-		return ""
+	file := cleanPath(analysis.RepoRelPath(view.RepoPrefix, n.FilePath, analysis.GraphKeyedPath))
+	if view.LineMaps != nil {
+		if lm := view.LineMaps[file]; lm != nil {
+			ns, ne, ok := lm.MapSpan(start, end)
+			if !ok {
+				return ""
+			}
+			start, end = ns, ne
+		}
 	}
-	lines := strings.Split(string(data), "\n")
-	if start > len(lines) {
+	var lines []string
+	if lineCache != nil {
+		if cached, ok := lineCache[file]; ok {
+			lines = cached
+		} else {
+			if data, ok := view.readFile(file); ok {
+				lines = strings.Split(string(data), "\n")
+			}
+			lineCache[file] = lines
+		}
+	} else {
+		data, ok := view.readFile(file)
+		if !ok {
+			return ""
+		}
+		lines = strings.Split(string(data), "\n")
+	}
+	if len(lines) == 0 || start > len(lines) {
 		return ""
 	}
 	if end > len(lines) {

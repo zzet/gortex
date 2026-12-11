@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -450,4 +451,133 @@ func TestPHPExtractor_TraitsEnumsConstsProps(t *testing.T) {
 	}
 	assert.True(t, sawTraitUse, "class should compose the trait via an extends edge")
 	assert.True(t, sawReturnEdge, "non-builtin return type should emit a return edge")
+}
+
+// edgeSequence renders edges in emission order, meta included (fmt prints
+// map keys sorted), so two extractions compare as sequences.
+func edgeSequence(edges []*graph.Edge) []string {
+	out := make([]string, 0, len(edges))
+	for _, e := range edges {
+		out = append(out, fmt.Sprintf("%s|%s|%s|%d|%v", e.Kind, e.From, e.To, e.Line, e.Meta))
+	}
+	return out
+}
+
+// extractRepeatedly extracts src 32 times and requires one edge sequence;
+// it returns that sequence's edges of kind.
+func extractRepeatedly(t *testing.T, extract func() ([]*graph.Edge, error), kind graph.EdgeKind) []*graph.Edge {
+	t.Helper()
+	var first []string
+	var edges []*graph.Edge
+	for range 32 {
+		got, err := extract()
+		require.NoError(t, err)
+		if first == nil {
+			first, edges = edgeSequence(got), got
+			continue
+		}
+		require.Equal(t, first, edgeSequence(got), "the same source must give the same edge sequence")
+	}
+	return edgesOfKind(edges, kind)
+}
+
+func phpExtractEdges(path, src string) func() ([]*graph.Edge, error) {
+	return func() ([]*graph.Edge, error) {
+		res, err := NewPHPExtractor().Extract(path, []byte(src))
+		if err != nil {
+			return nil, err
+		}
+		return res.Edges, nil
+	}
+}
+
+func edgeFroms(edges []*graph.Edge) []string {
+	out := make([]string, 0, len(edges))
+	for _, e := range edges {
+		out = append(out, e.From)
+	}
+	return out
+}
+
+// Given a Symfony class with three attributed listener methods, when it is
+// extracted 32 times, then the EdgeConsumes sequence is the same every time,
+// in method name order.
+func TestPHPExtractor_SymfonyListenerEdgesInStableOrder(t *testing.T) {
+	src := `<?php
+class Listeners {
+    #[AsEventListener(event: Zed::class)]
+    public function onZed() {}
+    #[AsEventListener(event: Alpha::class)]
+    public function onAlpha() {}
+    #[AsEventListener(event: Mid::class)]
+    public function onMid() {}
+}
+`
+	consumes := extractRepeatedly(t, phpExtractEdges("l.php", src), graph.EdgeConsumes)
+	require.Equal(t, []string{"l.php::Listeners.onAlpha", "l.php::Listeners.onMid", "l.php::Listeners.onZed"}, edgeFroms(consumes))
+}
+
+// Given a Laravel controller whose constructor binds middleware with
+// ->only([...]) over three actions, when it is extracted 32 times, then the
+// middleware edges come in the same order every time, in action name order.
+func TestPHPExtractor_LaravelMiddlewareEdgesInStableOrder(t *testing.T) {
+	src := `<?php
+class UserController {
+    public function __construct() {
+        $this->middleware(AuthMiddleware::class)->only(['show', 'index', 'destroy']);
+    }
+    public function show() {}
+    public function index() {}
+    public function destroy() {}
+    public function update() {}
+}
+`
+	var middleware []*graph.Edge
+	for _, e := range extractRepeatedly(t, phpExtractEdges("c.php", src), graph.EdgeCalls) {
+		if e.Meta["laravel_middleware"] == "AuthMiddleware" {
+			middleware = append(middleware, e)
+		}
+	}
+	require.Equal(t, []string{"c.php::UserController.destroy", "c.php::UserController.index", "c.php::UserController.show"}, edgeFroms(middleware))
+}
+
+// Given #[Route('/users', name: 'users_list', host: 'api')], when it is
+// extracted 32 times, then the annotation's args are the positional value
+// first, then the named ones in name order, every time.
+func TestPHPExtractor_AttributeArgsInStableOrder(t *testing.T) {
+	src := `<?php
+class UserController {
+    #[Route('/users', name: 'users_list', host: 'api')]
+    public function list() {}
+}
+`
+	annotated := extractRepeatedly(t, phpExtractEdges("r.php", src), graph.EdgeAnnotated)
+	require.Len(t, annotated, 1)
+	require.Equal(t, "/users, host=api, name=users_list", annotated[0].Meta["args"])
+}
+
+// Given an attribute with one argument and a class with one listener method,
+// when they are extracted, then the output is exactly what it was before
+// the order fix.
+func TestPHPExtractor_SingleArgAndSingleListenerUnchanged(t *testing.T) {
+	src := `<?php
+class One {
+    #[Route('/one')]
+    #[AsEventListener(event: Only::class)]
+    public function onOnly() {}
+}
+`
+	edges, err := phpExtractEdges("o.php", src)()
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"defines|o.php|o.php::One|2|map[]",
+		"annotated|o.php::One.onOnly|annotation::php::Route|3|map[args:/one]",
+		"annotated|o.php::One.onOnly|annotation::php::AsEventListener|4|map[args:event=Only]",
+		"defines|o.php|o.php::One.onOnly|3|map[]",
+		"member_of|o.php::One.onOnly|o.php::One|3|map[]",
+		"consumes|o.php::One.onOnly|unresolved::Only|4|map[dispatch_attribute:AsEventListener symfony_event:Only]",
+		"references|o.php::One.onOnly|unresolved::Route|3|map[ref_context:static_access]",
+		"references|o.php::One.onOnly|unresolved::AsEventListener|4|map[ref_context:static_access]",
+		"references|o.php::One.onOnly|unresolved::Only|4|map[ref_context:static_access]",
+	}, edgeSequence(edges))
 }

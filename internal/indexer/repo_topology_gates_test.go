@@ -99,9 +99,13 @@ func holdRepoPatch(t *testing.T, mi *MultiIndexer, door repoPatchDoor, tail, pre
 	}
 	switch tail {
 	case "resolve":
-		idx.incrementalResolveFilesHook = func(frontier []string) {
+		idx.incrementalResolveFilesHook = func(frontier []string) []string {
 			park()
-			mi.runMasterResolveFilesWithEvidence(frontier, false, idx.resolver)
+			stats := mi.runMasterResolveFilesWithEvidence(frontier, false, idx.resolver)
+			if stats == nil {
+				return nil
+			}
+			return stats.DroppedFiles
 		}
 	case "derived":
 		idx.incrementalCatchupHook = func(kind string, _ []string) {
@@ -295,6 +299,9 @@ func TestForeignRepoEditKeepsReachRecordsHot(t *testing.T) {
 
 	_, _, _, hit, _ := reach.LookupCached(g, "app/main.go::Run")
 	require.False(t, hit, "control: the edited repository's records must be retired")
+	// No record is served while the patch's frontier is read; once it lands
+	// and found no edge into lib, lib's record is served again.
+	require.True(t, reach.AwaitFrontierReads(t.Context()))
 	d1, _, _, hit, _ := reach.LookupCached(g, "lib/lib.go::Hello")
 	require.True(t, hit, "an edit in app retired the records of lib")
 	require.Equal(t, []string{"lib/lib.go::Local"}, reachIDs(d1))
@@ -313,13 +320,17 @@ func TestRepoPatchBindingAReferenceRetiresTheOtherRepo(t *testing.T) {
 
 	app := mi.GetIndexer("app")
 	resolved := false
-	app.incrementalResolveFilesHook = func(frontier []string) {
-		mi.runMasterResolveFilesWithEvidence(frontier, false, app.resolver)
+	app.incrementalResolveFilesHook = func(frontier []string) []string {
+		stats := mi.runMasterResolveFilesObserved(frontier, false, app.resolver, nil)
 		g.AddBatch(nil, []*graph.Edge{{
 			From: "app/main.go::Extra", To: "lib/lib.go::Hello", Kind: graph.EdgeReferences,
 			FilePath: "app/main.go", Line: 4,
 		}})
 		resolved = true
+		if stats == nil {
+			return nil
+		}
+		return stats.DroppedFiles
 	}
 	main := filepath.Join(roots["app"], "main.go")
 	writeFile(t, main, "package app\nfunc Run() {}\nfunc Start() { Run() }\nfunc Extra() { Run() }\n")

@@ -79,7 +79,10 @@ var toolDispatchClasses = map[string]MCPDispatchClass{
 	"workspace_admin":          MCPDispatchMutating,
 	"write_file":               MCPDispatchMutating,
 
-	"analyze":                    MCPDispatchSlow,
+	"analyze": MCPDispatchSlow,
+	// ask runs a multi-step LLM agent loop (up to 16 model calls), so it
+	// shares the slow lane rather than holding a fast slot for minutes.
+	"ask":                        MCPDispatchSlow,
 	"audit_agent_config":         MCPDispatchSlow,
 	"audit_health":               MCPDispatchSlow,
 	"contracts":                  MCPDispatchSlow,
@@ -106,7 +109,6 @@ var toolDispatchClasses = map[string]MCPDispatchClass{
 
 	"agent_registry":                  MCPDispatchFast,
 	"api_impact":                      MCPDispatchFast,
-	"ask":                             MCPDispatchFast,
 	"batch_symbols":                   MCPDispatchFast,
 	"capabilities":                    MCPDispatchFast,
 	"change":                          MCPDispatchFast,

@@ -12,18 +12,17 @@ import (
 	sqlite "modernc.org/sqlite"
 )
 
-// Keep the old length() implementation local to the fixture's driver. A
-// process-global function override would silently change every other test.
-type legacyNameLengthConnector struct {
+// Each fixture installs its SQL functions without changing the process-wide driver.
+type fixtureSQLiteConnector struct {
 	driver *sqlite.Driver
 	path   string
 }
 
-func (c legacyNameLengthConnector) Connect(context.Context) (driver.Conn, error) {
+func (c fixtureSQLiteConnector) Connect(context.Context) (driver.Conn, error) {
 	return c.driver.Open(c.path)
 }
 
-func (c legacyNameLengthConnector) Driver() driver.Driver { return c.driver }
+func (c fixtureSQLiteConnector) Driver() driver.Driver { return c.driver }
 
 func TestNameCandidateSQLite354UpgradeRepairsPersistedLengthKeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sqlite353.sqlite")
@@ -50,7 +49,7 @@ func TestNameCandidateSQLite354UpgradeRepairsPersistedLengthKeys(t *testing.T) {
 			return n, nil
 		},
 	}))
-	legacy := sql.OpenDB(legacyNameLengthConnector{driver: d, path: path})
+	legacy := sql.OpenDB(fixtureSQLiteConnector{driver: d, path: path})
 	t.Cleanup(func() { _ = legacy.Close() })
 	_, err = legacy.Exec(`UPDATE nodes SET name=CAST(? AS TEXT) WHERE id='repo/f.go::raw'`, []byte{0x80, 0x80})
 	require.NoError(t, err)

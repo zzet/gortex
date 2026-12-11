@@ -159,6 +159,14 @@ func (s *Server) prepareContractConsumer(ctx context.Context, req mcp.CallToolRe
 		return ctx, nil
 	}
 	status.consulted = true
+	view := requestViewFromContext(ctx)
+	if view != nil && view.checkoutRouteBuilding {
+		return ctx, NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrorCode(graphview.CodeViewBuilding),
+			Message:   fmt.Sprintf("checkout %q is still building; retry after publication", view.rider.CheckoutID),
+			Retriable: true,
+		})
+	}
 	if s.materializer == nil {
 		return ctx, mcp.NewToolResultError(graphview.NewViewError(graphview.CodeCapabilityUnavailable, "selected contract analysis is unsupported").Error())
 	}
@@ -185,7 +193,6 @@ func (s *Server) prepareContractConsumer(ctx context.Context, req mcp.CallToolRe
 	}
 	targets := contractListTargetRepos(lowered, repos)
 	status.targetRepos = targets
-	view := requestViewFromContext(ctx)
 	var selected *graphview.RepoView
 	checkout := ""
 	if view != nil {
@@ -202,7 +209,7 @@ func (s *Server) prepareContractConsumer(ctx context.Context, req mcp.CallToolRe
 			return ctx, contractWaitRefusal(ctx.Err(), retry)
 		}
 		if status.allowServed && runtime.AcquireLastPublishedCohort != nil {
-			binding, proof, openErr := s.openContractPredecessorBinding(ctx, selected, checkout, repos, actor)
+			binding, proof, openErr := s.openServedPredecessorBinding(ctx, selected, checkout, repos, actor, arrivalSeq)
 			if openErr == nil {
 				status.state, status.reason, status.fresh = graphview.StateBuilding, "contract_analysis_pending", false
 				status.receiptsUnknown = binding.recovered

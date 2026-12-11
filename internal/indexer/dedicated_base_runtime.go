@@ -372,7 +372,7 @@ func (p *dedicatedBasePublisher) ensureObserved(ctx context.Context, observe fun
 		if leases == nil && (active.BaseGenerationID != 0 || active.LayerID != "" || active.LowerViewFingerprint != "") {
 			return out, fmt.Errorf("%w: initial runtime cannot consume active ancestry", store_sqlite.ErrDedicatedBaseCandidate)
 		}
-		if activeIdentity != identity {
+		if activeIdentity != identity && !bareOwnerRecovery(ctx, p.authority.RepoPrefix) {
 			parentID, err = dedicatedBaseParentForAdvance(ctx, catalog, p.authority, active, identity)
 			if err != nil {
 				return out, err
@@ -482,10 +482,12 @@ func recordDedicatedBaseAdoption(out dedicatedBaseResult) {
 	}
 	viewmetrics.Count(viewmetrics.DedicatedBasePublishTotal, shape)
 	if out.Report.ClosureTruncated {
-		// A knowingly incomplete committed generation: the affected-by closure
-		// hit its cap, so dependents past the cut still read the layer below.
-		// It rides here rather than in a log line alone because the count is
-		// the only way to see it happening across a sustained workload.
+		// A knowingly incomplete committed generation: the affected closure
+		// hit its dependent or declared cap (a closure cut, dependent or
+		// declared — dependents past the cut keep stale payload from below,
+		// and unread declared files may leave references unresolved). It rides
+		// here rather than in a log line alone because the count is the only
+		// way to see it happening across a sustained workload.
 		viewmetrics.Count(viewmetrics.DedicatedBaseClosureTruncatedTotal)
 	}
 }

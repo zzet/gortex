@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,13 +12,19 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/testenv"
 	"go.uber.org/zap"
 )
 
-// These are production loops over fifty distinct real Git checkouts/catalog
-// identities. Git construction and start-time index healing are excluded from
-// the close budget; no timer or fake done channel stands in for a live actor.
-func TestCheckoutLifecycleCloseJoinsFiftyLiveCoordinatorsWithinBudget(t *testing.T) {
+// These are production loops over distinct real Git checkouts/catalog
+// identities: ten by default, fifty on a deep run. Git construction and
+// start-time index healing are excluded from the close budget; no timer or
+// fake done channel stands in for a live actor.
+func TestCheckoutLifecycleCloseJoinsManyLiveCoordinatorsWithinBudget(t *testing.T) {
+	live := 10
+	if testenv.Deep(t) {
+		live = 50
+	}
 	f := newCoordinatorFixture(t)
 	original, found, err := f.catalog.GetCheckout(t.Context(), f.checkoutID)
 	require.NoError(t, err)
@@ -27,8 +34,8 @@ func TestCheckoutLifecycleCloseJoinsFiftyLiveCoordinatorsWithinBudget(t *testing
 		started: make(map[string][]*CheckoutCoordinator),
 	}
 	t.Cleanup(func() { require.NoError(t, l.Close()) })
-	actors := make([]*CheckoutCoordinator, 0, 50)
-	for i := range 50 {
+	actors := make([]*CheckoutCoordinator, 0, live)
+	for i := range live {
 		fixture := *f
 		if i > 0 {
 			name := fmt.Sprintf("shutdown-%02d", i)
@@ -50,7 +57,7 @@ func TestCheckoutLifecycleCloseJoinsFiftyLiveCoordinatorsWithinBudget(t *testing
 			l.coordinators[fixture.checkoutID] = actor
 		}
 	}
-	require.Equal(t, 50, l.LiveCoordinators(""))
+	require.Equal(t, live, l.LiveCoordinators(""))
 	started := time.Now()
 	done := make(chan error, 1)
 	go func() { done <- l.Close() }()
@@ -58,9 +65,9 @@ func TestCheckoutLifecycleCloseJoinsFiftyLiveCoordinatorsWithinBudget(t *testing
 	case err := <-done:
 		require.NoError(t, err)
 	case <-time.After(3 * time.Second):
-		t.Fatal("fifty live coordinator loops did not join within three seconds")
+		t.Fatalf("%d live coordinator loops did not join within three seconds", live)
 	}
-	t.Logf("joined fifty live coordinator loops in %s (construction excluded)", time.Since(started))
+	t.Logf("joined %d live coordinator loops in %s (construction excluded)", live, time.Since(started))
 	for _, actor := range actors {
 		require.False(t, actor.Running(), actor.checkoutID)
 		if actor.admitSourceMutation() {
@@ -130,6 +137,56 @@ func TestCheckoutLifecycleCancelsAllBeforeBlockedAnalysisJoin(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("released analysis pass did not join")
 	}
+}
+
+// TestCheckoutLifecycleCloseJoinsRunningAnalysisPass pins that Close joins an
+// analysis pass already in flight, not only a lane still in its quiet
+// interval (which Cancel alone stops). No coordinators are involved, so
+// nothing else in Close can keep it busy while the pass runs.
+func TestCheckoutLifecycleCloseJoinsRunningAnalysisPass(t *testing.T) {
+	shortAnalysisQuiet(t)
+	n := &shutdownBlockedAnalysis{entered: make(chan struct{}), release: make(chan struct{})}
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(n.release) }) }
+	l := &CheckoutLifecycle{logger: zap.NewNop(), analysis: newLifecycleAnalysisLane(), notifier: n}
+	t.Cleanup(func() { unblock(); require.NoError(t, l.Close()) })
+	l.requestAnalysis(analysisRequest{unconditional: true})
+	select {
+	case <-n.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("analysis worker did not enter its controlled pass")
+	}
+	done := make(chan error, 1)
+	go func() { done <- l.Close() }()
+	select {
+	case err := <-done:
+		t.Fatalf("Close returned while the analysis pass was still running: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return after the analysis pass was released")
+	}
+	select {
+	case <-l.analysis.done:
+	default:
+		t.Fatal("analysis lane worker outlived Close")
+	}
+	// Other tests in the package run in parallel, so only this lifecycle's
+	// worker counts: the stack shows the method receiver's address.
+	worker := fmt.Sprintf("(*CheckoutLifecycle).runAnalysisLane(%p", l)
+	buf := make([]byte, 1<<20)
+	for {
+		if m := runtime.Stack(buf, true); m < len(buf) {
+			buf = buf[:m]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	require.NotContains(t, string(buf), worker, "a runAnalysisLane goroutine survived Close")
 }
 
 func TestCheckoutLifecycleCancelsLateAdmittedActorAndJoinsItsSource(t *testing.T) {

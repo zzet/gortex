@@ -652,7 +652,7 @@ func TestVerifyEdgeIdentities_CatchesDivergentOrigin(t *testing.T) {
 	sTo := g.shardFor("p/b.go::B")
 	sTo.mu.Lock()
 	divergent := &Edge{From: "p/a.go::A", To: "p/b.go::B", Kind: EdgeCalls, FilePath: "p/a.go", Line: 7, Origin: OriginLSPResolved}
-	addEdgeToBucket(sTo.inEdges, sTo.inEdgeKeys, sTo.inEdgeIdx, "p/b.go::B", divergent)
+	addEdgeToBucket(sTo.inEdges, sTo.inEdgeKeys, sTo.inEdgeIdx, "p/b.go::B", divergent, smallIncomingEdgeBucket)
 	sTo.mu.Unlock()
 
 	err := g.VerifyEdgeIdentities()

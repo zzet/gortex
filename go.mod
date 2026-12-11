@@ -216,16 +216,16 @@ require (
 	github.com/alexaandru/go-sitter-forest/ziggy v1.9.1
 	github.com/alexaandru/go-sitter-forest/ziggy_schema v1.9.1
 	github.com/blevesearch/go-porterstemmer v1.0.3
-	github.com/charmbracelet/bubbles v1.0.0
-	github.com/charmbracelet/bubbletea v1.3.10
-	github.com/charmbracelet/lipgloss v1.1.0
+	github.com/charmbracelet/bubbles v1.0.1
+	github.com/charmbracelet/bubbletea v1.3.11
+	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/charmbracelet/x/ansi v0.12.0
 	github.com/coder/hnsw v0.6.1
-	github.com/davalillo/tree-sitter-mql5 v0.2.0
+	github.com/davalillo/tree-sitter-mql5 v0.2.1
 	github.com/fwcd/tree-sitter-kotlin v0.0.0-20260411204054-55622a49bd59
 	github.com/go-viper/mapstructure/v2 v2.5.0
 	github.com/gofrs/flock v0.13.2
-	github.com/gomlx/go-huggingface v0.4.41
+	github.com/gomlx/go-huggingface v0.4.44
 	github.com/google/go-github/v88 v88.0.0
 	github.com/google/renameio v1.0.1
 	github.com/google/uuid v1.6.0
@@ -238,7 +238,7 @@ require (
 	github.com/gortexhq/tree-sitter-sql v0.1.0
 	github.com/gortexhq/tree-sitter-swift v0.1.1-0.20260424235305-8dde3a3327dd
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/jedib0t/go-pretty/v6 v6.9.3
+	github.com/jedib0t/go-pretty/v6 v6.9.4
 	github.com/knights-analytics/hugot v0.9.0
 	github.com/ledongthuc/pdf v0.0.0-20250511090121-5959a4027728
 	github.com/mark3labs/mcp-go v1.7.0
@@ -287,8 +287,8 @@ require (
 	golang.org/x/tools v0.53.0
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1
 	gopkg.in/yaml.v3 v3.0.1
-	modernc.org/libc v1.81.0
-	modernc.org/sqlite v1.63.0
+	modernc.org/libc v1.80.1
+	modernc.org/sqlite v1.64.0
 	pgregory.net/rapid v1.3.0
 )
 
@@ -307,11 +307,11 @@ require (
 	github.com/erikgeiser/coninput v0.0.0-20211004153227-1c3628e74d0f // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
-	github.com/gomlx/compute v0.1.34 // indirect
-	github.com/gomlx/compute-onnx v0.1.34 // indirect
+	github.com/gomlx/compute v0.1.37 // indirect
+	github.com/gomlx/compute-onnx v0.1.38 // indirect
 	github.com/gomlx/exceptions v0.0.3 // indirect
-	github.com/gomlx/go-xla v0.4.34 // indirect
-	github.com/gomlx/gomlx v0.28.40 // indirect
+	github.com/gomlx/go-xla v0.4.37 // indirect
+	github.com/gomlx/gomlx v0.28.43 // indirect
 	github.com/gomlx/onnx-gomlx v0.5.36 // indirect
 	github.com/google/go-querystring v1.2.0 // indirect
 	github.com/google/jsonschema-go v0.4.3 // indirect

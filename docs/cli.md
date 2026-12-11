@@ -17,12 +17,13 @@ gortex context [flags]       Generate portable context briefing for a task
 gortex savings [flags]       Token-savings dashboard (Today / Last 7 days / All time + USD avoided)
 gortex status [flags]        Show index status (per-repo and per-project in multi-repo mode)
 gortex repos [--json]        List every tracked repo with git head-commit SHA, last-indexed time, and a freshness flag (MISSING when the path is gone)
-gortex repos <sub>           families / explain-view / forget / reconcile / set-primary — worktree and checkout administration
+gortex repos <sub>           families / explain-view / forget / reconcile / set-primary — worktree and checkout administration (see worktrees.md)
 gortex track <path>          Add a repository to the tracked workspace
 gortex untrack <path>        Remove a repository from the tracked workspace
 gortex workspace <sub>       list [--json] / set / set-all — manage workspace + project slugs across tracked repos
 gortex workspace deps <sub>  list / add / mode / remove — edit a repo's `cross_workspace_deps` on its entry in `~/.gortex/config.yaml` (operator-only; a block in the repo's own `.gortex.yaml` is ignored). Offline: it edits the file, then `gortex daemon reload`
 gortex config exclude ...    add / list / remove entries in the effective ignore list
+gortex config lsp-build-trust [off|project|global|status] [path]   turn language servers that run project build code on or off (user config only)
 gortex query <sub>           Query the knowledge graph from the CLI
 gortex prs [number]          List open PRs with a one-shot review-state classification, or deep-dive one PR's blast radius (gortex prs bundle <n> writes a reviewer graph bundle)
 gortex review [path]         Review a changeset and print line-anchored inline comments + a BLOCK/REVIEW/APPROVE verdict (--diff, --base, --audience, --post)
@@ -31,7 +32,7 @@ gortex docs [path]           Generate a "living docs" bundle (recent changes + o
 gortex export [path]         Export the graph to Cypher, GraphML, or Mermaid (--format mermaid --scope all)
 gortex githook <sub>         install / uninstall / status — manage post-commit, post-merge, and post-checkout hooks
 gortex clean                 Remove Gortex files from a project
-gortex telemetry <sub>       on / off / status — control anonymous, opt-in usage telemetry (off by default; honours DO_NOT_TRACK)
+gortex telemetry <sub>       on / off / status — control anonymous, opt-in usage telemetry (off by default; honours DO_NOT_TRACK). ONNX Runtime is separate: GORTEX_ONNX_TELEMETRY=1 in the daemon environment permits it; DO_NOT_TRACK still forces it off
 gortex guide [topic]         Print the reference guide (providers, capabilities, tokens, analyze, search_ast, resources, workflow) — same content as the gortex://guide resource
 gortex version               Print version
 ```
@@ -42,6 +43,8 @@ gortex version               Print version
 gortex install                      # interactive-free: MCP + skills + slash commands + sub-agents at ~/.claude/
 gortex install --start --track      # also spawn the daemon and track the current directory
 gortex install --no-hooks           # skip user-level hook installation
+gortex install --hook-mode enrich   # hook posture: deny (default) | enrich | consult-unlock | nudge
+export GORTEX_HOOK_MODE=enrich      # posture for the Claude Code plugin's hooks (set it where Claude Code starts)
 
 # Daemon lifecycle (also spawned by `gortex install --start`):
 gortex daemon start --detach        # spawn in background
@@ -168,6 +171,8 @@ gortex init --hooks-only                # (re)install repo-local hooks only, ski
 gortex init --no-hooks                  # full init but skip hook installation
 gortex init --dry-run-intake --json     # inspect admitted/skipped corpus buckets; no parsing/storage/writes,
                                         # no raw paths or file contents in the report
+gortex init --lsp-build-trust project   # turn build-running language servers on for this repository
+                                        # (off | project | global; unset leaves your setting unchanged)
 
 # Standalone mode requires `mcp.allow_embedded: true` in the user-level config.
 # `--no-daemon` is deprecated and does not bypass the opt-in.
@@ -198,13 +203,77 @@ single worktree can stand in — for example after a `git checkout <sha>` in
 the prefix's existing index and retries on its next pass. A bare entry whose
 HEAD worktree is also configured on its own is skipped in favour of that entry.
 
+If the bare root already owns a published graph, startup or reload verifies the
+Git family and the checkout on its HEAD branch before moving publication
+authority. The graph keeps its ID and prefix. Requests for that graph stay
+pending while Gortex rebuilds the working index and publishes a new committed
+base. A feature checkout must also publish its own current relationship view.
+An independent owner, a detached checkout or an ambiguous mapping cannot
+authorize this transfer. If the recorded mapping changes during recovery,
+restore the original checkout and configuration before retrying.
+
 Every index walk skips worktrees of the same repository nested under the root
 it indexes; checkouts of other repositories and submodules are walked as before.
+
+Language servers that run the project's own build code (sourcekit-lsp, the C#
+servers, kotlin-language-server, ruby-lsp / solargraph, zls, ocamllsp,
+lua-language-server, haskell-language-server, elixir-ls, pyrefly) are off by
+default: any agent with access to Gortex could make them run code as you. When
+any is installed, the `gortex init` wizard has a screen that lists them and
+asks whether to keep them off (the default), turn them on for this project, or
+turn them on for every project; `--lsp-build-trust off|project|global` does the
+same without the wizard. The choice is written to your user config
+(`~/.gortex/config.yaml`, `lsp.build_trust`), never to the repository. Change
+it later with `gortex config lsp-build-trust off|project|global [path]`, or
+check it with `gortex config lsp-build-trust status [path]`. `project` also
+clears the global setting and `off` also removes a parent project entry that
+covered the path, so the result is exactly the mode asked for; each change
+prints the setting now in effect and warns about trust variables set in the
+environment. Turning servers on needs no restart; after turning them off, a
+server already running keeps running until `gortex daemon restart`. See
+[lsp.md](lsp.md#servers-that-run-the-projects-build).
 
 `gortex init` builds its index in a temporary store that it removes on exit,
 including on the first Ctrl-C or SIGTERM while the store is in use (send it
 again to exit at once). Stores left behind by a killed run on the same host are
 removed by the next `gortex init`.
+
+### Read selected files outside a repository
+
+To make a particular file available to a repository, run
+`gortex file-grant /absolute/path/to/notes.md`. The command prints a YAML list
+item with the original path, resolved target, and physical file identity. Place
+that item under `file_grants` on the owning repository in your **user-level**
+Gortex configuration, then run `gortex daemon reload`. With named projects,
+only grants on the active project’s repository entries participate. A repository checkout
+cannot configure its own external grants.
+
+The owning repository's scoped `search.files` catalog includes the original
+filename. `search.text` searches current verified file content, including
+literal and regular-expression queries, subject to the normal redaction and
+size limits. When search verifies the checkout from disk, its file and byte limits
+cover both the checkout and the grants. On an indexed search, unpublished
+files and grants share those limits. If a grant exceeds either budget, the search returns an
+error. Repeated grants for one path produce one result per matching line.
+Files already in the selected repository use their usual editor overlays.
+An external alias to one of those files also shows unsaved edits in the
+current session. Search reports an error if it cannot verify an in-scope grant.
+A search that verifies the checkout from disk reports that evidence in
+`source_evidence` and reports grants separately in `grant_evidence`, because each
+grant is verified on its own rather than in the checkout snapshot.
+`read.file` accepts the exact original absolute path. These
+entries are assembled at query time. Symbols, embeddings, and historical Git
+views do not include them. An explicit worktree or base view also keeps its
+own file set. The multi-repository daemon requires a workspace-bound session.
+
+A grant adds no filesystem roots and confers no write access. An adjacent file
+or another spelling of the same target needs its own grant. To revoke the
+grant, remove the list item and reload the configuration. New reads and
+searches use the reloaded configuration. Edits made in place remain visible.
+After a rename, replacement (including an editor's atomic save), or symlink
+retarget, inspect the file again and replace the YAML entry. Identity checks
+require creation-time and file ID metadata on macOS, Linux, or Windows.
+Filesystems without the required metadata cannot grant a file.
 
 ## Worktrees and checkouts
 

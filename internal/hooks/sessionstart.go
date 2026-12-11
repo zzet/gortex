@@ -175,8 +175,11 @@ func sessionStartStatusFromProbe(probe daemon.ProbeResponse) *daemon.StatusRespo
 		Sessions:           probe.Sessions,
 		Ready:              probe.Ready,
 		EnrichmentComplete: probe.Enriched,
+		WarmupIncomplete:   probe.WarmupIncomplete,
 		CountsUnknown:      true,
 	}
+	status.WarmupIncompleteReason = probe.WarmupIncompleteReason
+	status.EnrichmentPartial = probe.EnrichmentPartial
 	for _, r := range probe.TrackedRepos {
 		status.TrackedRepos = append(status.TrackedRepos, daemon.TrackedRepoStatus{
 			Path:       r.Path,
@@ -356,8 +359,17 @@ func renderDaemonReadiness(s *daemon.StatusResponse) string {
 
 	var sb strings.Builder
 	switch {
+	case s.Ready && s.EnrichmentComplete && s.EnrichmentPartial != "":
+		fmt.Fprintf(&sb, "✓ Gortex daemon ready (v%s, uptime %s); %s. ", daemonVersionLabel(s.Version), formatDuration(s.UptimeSeconds), s.EnrichmentPartial)
 	case s.Ready && s.EnrichmentComplete:
 		fmt.Fprintf(&sb, "✓ Gortex daemon ready (v%s, uptime %s). ", daemonVersionLabel(s.Version), formatDuration(s.UptimeSeconds))
+	case s.Ready && s.WarmupIncomplete:
+		reason := s.WarmupIncompleteReason
+		if reason == "" {
+			reason = "startup reference resolution failed; references may be incomplete"
+		}
+		fmt.Fprintf(&sb, "✓ Gortex daemon ready — queryable (v%s, uptime %s); warmup incomplete: %s (see the daemon log). ",
+			daemonVersionLabel(s.Version), formatDuration(s.UptimeSeconds), reason)
 	case s.Ready:
 		fmt.Fprintf(&sb, "✓ Gortex daemon ready — references queryable (v%s, uptime %s); semantic enrichment still running. ",
 			daemonVersionLabel(s.Version), formatDuration(s.UptimeSeconds))

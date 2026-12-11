@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	mcpgo "github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
@@ -60,10 +62,18 @@ func (s *readBuiltRetirementStore) validateProjectionRetirement() error {
 type readBuiltRetirementWatcher struct {
 	*indexer.Watcher
 	relations *relationGenerationWitness
+	catchUp   <-chan indexer.MutationResult
 }
 
 func (w *readBuiltRetirementWatcher) TierPaths() map[string]indexer.MutationTierState {
 	return w.relations.observe(w.Watcher.TierPaths())
+}
+
+func (w *readBuiltRetirementWatcher) EnqueueToolMutation(ctx context.Context, path string) (*indexer.MutationTicket, error) {
+	if w.catchUp != nil {
+		return (mutationTestWatcher{done: w.catchUp}).EnqueueToolMutation(ctx, path)
+	}
+	return w.Watcher.EnqueueToolMutation(ctx, path)
 }
 
 const (
@@ -147,7 +157,7 @@ func TestReadBuiltProjectionClearsAfterPublication(t *testing.T) {
 	}
 	for _, row := range cases {
 		t.Run(row.name, func(t *testing.T) {
-			f := newReadBuiltRetirementFixture(t, readBuiltHead+readBuiltOld+"\n")
+			f := newReadBuiltRetirementFixture(t, readBuiltHead+readBuiltOld+"\n", nil)
 			before := f.read(t, 2, "get_file_summary")
 			require.Empty(t, before.refusal)
 			require.Equal(t, "old", before.layout)
@@ -199,6 +209,97 @@ func TestReadBuiltProjectionClearsAfterPublication(t *testing.T) {
 	}
 }
 
+func TestReadBuiltTombstoneClearsAfterFailedCatchUp(t *testing.T) {
+	const (
+		path = "main.go"
+		id   = path + "::Changed"
+	)
+	catchUp := make(chan indexer.MutationResult)
+	defer close(catchUp)
+	f := newReadBuiltRetirementFixture(t, readBuiltHead+readBuiltOld+"\n", catchUp)
+
+	read := func(callID int) *mcpgo.CallToolResult {
+		t.Helper()
+		result, err := externalVersionRegisteredCall(f.s, f.ctx, callID, "get_symbol_source", map[string]any{
+			"id": id, "format": "text", "context_lines": 0,
+		})
+		require.NoError(t, err)
+		return result
+	}
+	requireProjectedMiss := func(result *mcpgo.CallToolResult) {
+		t.Helper()
+		body := resultText(result)
+		require.True(t, result.IsError, body)
+		require.Contains(t, body, "symbol not found")
+		require.NotContains(t, body, readBuiltOld)
+		facts := metaFreshness(t, result)
+		require.Equal(t, "projected", facts["file_view"], body)
+		require.Equal(t, true, facts["readback_exact"], body)
+	}
+	fileMeta := func() bool {
+		t.Helper()
+		rows, err := f.store.FileMetasByPaths(f.s.indexer.RepoPrefix(), []string{path})
+		require.NoError(t, err)
+		_, present := rows[path]
+		return present
+	}
+
+	before := read(2)
+	require.False(t, before.IsError, resultText(before))
+	require.Contains(t, resultText(before), readBuiltOld)
+	require.True(t, fileMeta())
+	require.NoError(t, os.Remove(f.path))
+
+	requireProjectedMiss(read(3))
+	entry := pendingFileProjections.snap.Load().entries[f.key]
+	require.NotNil(t, entry)
+	require.True(t, entry.tombstone)
+	require.Zero(t, entry.commitSeq, "an external delete has no MCP edit receipt")
+	select {
+	case catchUp <- indexer.MutationResult{RequestedGeneration: 1, Err: context.Canceled}:
+	case <-f.ctx.Done():
+		t.Fatal("the read did not consume a catch-up ticket result")
+	}
+
+	require.Zero(t, f.watcher.TierState(f.path).Generation)
+	require.True(t, fileMeta(), "the graph still owns the file before publication")
+	requireProjectedMiss(read(4))
+	require.Same(t, entry, pendingFileProjections.snap.Load().entries[f.key])
+
+	f.store.holdEviction.Store(true)
+	// Deliver an independent notification using the real watcher. It resolves
+	// the now-missing path to a deletion and publishes into the same SQLite graph.
+	deleteTicket, err := f.watcher.Watcher.EnqueueToolMutation(f.ctx, f.path)
+	require.NoError(t, err)
+	require.NotNil(t, deleteTicket)
+	f.awaitPause(t)
+	require.Equal(t, deleteTicket.Generation, f.watcher.TierState(f.path).Generation)
+	require.Positive(t, deleteTicket.Generation)
+	require.Same(t, entry, pendingFileProjections.snap.Load().entries[f.key])
+	f.store.releaseOnceFunc()
+	select {
+	case result, open := <-deleteTicket.Done:
+		require.True(t, open)
+		require.NoError(t, result.Err)
+		require.True(t, result.Reindexed)
+		require.Equal(t, deleteTicket.Generation, result.AppliedGeneration)
+	case <-f.ctx.Done():
+		t.Fatal("the real delete publication did not complete")
+	}
+	f.awaitNoGeneration(t)
+	require.False(t, fileMeta(), "the delete must remove the durable file row")
+	require.Nil(t, f.store.GetNode(id), "the delete must remove the original symbol")
+
+	after := read(5)
+	body := resultText(after)
+	require.True(t, after.IsError, body)
+	require.Contains(t, body, "symbol not found")
+	require.NotContains(t, body, readBuiltOld)
+	assert.Equal(t, "symbol not found: "+id, body)
+	assert.NotContains(t, metaFreshness(t, after), "file_view")
+	assert.Nil(t, pendingFileProjections.snap.Load().entries[f.key], "durable deletion must retire the failed read-built tombstone")
+}
+
 type readBuiltRetirementFixture struct {
 	s       *Server
 	store   *readBuiltRetirementStore
@@ -208,7 +309,7 @@ type readBuiltRetirementFixture struct {
 	key     string
 }
 
-func newReadBuiltRetirementFixture(t *testing.T, content string) *readBuiltRetirementFixture {
+func newReadBuiltRetirementFixture(t *testing.T, content string, catchUp <-chan indexer.MutationResult) *readBuiltRetirementFixture {
 	t.Helper()
 	selectedProjectionRegistry(t)
 	t.Setenv("GORTEX_QUERY_LOG", filepath.Join(t.TempDir(), "query-log.jsonl"))
@@ -230,11 +331,21 @@ func newReadBuiltRetirementFixture(t *testing.T, content string) *readBuiltRetir
 	s := NewServer(query.NewEngine(store), store, idx, nil, logger, nil)
 	t.Cleanup(func() { s.DrainBackground(); s.queryLog.Close() })
 	s.editAckMode = config.EditAckLocal
-	native, err := indexer.NewWatcher(idx, config.WatchConfig{Enabled: true, DebounceMs: 5}, logger)
+	watchRoot := root
+	if catchUp != nil {
+		// Neither native events nor adaptive polling may publish the deleted
+		// file ahead of the independent, explicitly admitted watcher ticket.
+		watchRoot = t.TempDir()
+		t.Setenv("GORTEX_FORCE_FSNOTIFY", "1")
+	}
+	native, err := indexer.NewWatcher(idx, config.WatchConfig{Enabled: catchUp == nil, DebounceMs: 5}, logger)
 	require.NoError(t, err)
-	require.NoError(t, native.Start([]string{root}))
+	require.NoError(t, native.Start([]string{watchRoot}))
 	t.Cleanup(func() { store.releaseOnceFunc(); require.NoError(t, native.Stop()) })
-	watcher := &readBuiltRetirementWatcher{Watcher: native, relations: newRelationGenerationWitness(path)}
+	if catchUp != nil {
+		require.Empty(t, native.DegradedReason(), "failed-ticket fixture requires native startup without fallback polling")
+	}
+	watcher := &readBuiltRetirementWatcher{Watcher: native, relations: newRelationGenerationWitness(path), catchUp: catchUp}
 	s.SetWatcher(watcher)
 
 	const session = "read-built-retirement"

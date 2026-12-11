@@ -189,21 +189,7 @@ type chainOverlayRun struct {
 
 // resetChainOverlayCaches empties every per-stack cache a delta keeps.
 func resetChainOverlayCaches() {
-	editDeltaBaseCaches.Lock()
-	editDeltaBaseCaches.keys, editDeltaBaseCaches.caches = nil, nil
-	editDeltaBaseCaches.Unlock()
-	editDeltaBelowRows.Lock()
-	editDeltaBelowRows.keys, editDeltaBelowRows.byKey = nil, nil
-	editDeltaBelowRows.Unlock()
-	resetEditDeltaPriorViews()
-	resetEditDeltaProvides()
-	resetEditDeltaDeps()
-	resetEditDeltaParamIndexes()
-	resetEditDeltaGoInventories()
-	resetEditDeltaGoOwnershipLookups()
-	resetEditDeltaPriorFingerprints()
-	resetEditDeltaContractCache()
-	resetEditDeltaChainLayers()
+	resetAllEditDeltaStackCaches()
 }
 
 // newChainOverlayRun routes the commit, then publishes one chained
@@ -753,7 +739,20 @@ func (r *chainOverlayRun) checkReads(t *testing.T, label string, d chainOverlayD
 		for _, row := range scanProvidesRows(p.plain) {
 			want[row.repo] = append(want[row.repo], row.edge)
 		}
-		chainOverlaySame(t, "provides", render(o.rows()), render(want))
+		// Over a chain the rows come from edge scans: no adjacency read
+		// for the chain's paths.
+		cache := editDeltaBaseCache(p.key)
+		adjacency := func() int {
+			bh, bm := cache.StackBaseAdjacencyStats()
+			lh, lm := cache.StackLayerAdjacencyStats()
+			return bh + bm + lh + lm
+		}
+		before := adjacency()
+		got := o.rows()
+		if reads := adjacency() - before; d.depth > 0 && reads != 0 {
+			t.Errorf("provides over a chain of depth %d requested %d adjacency reads, want 0", d.depth, reads)
+		}
+		chainOverlaySame(t, "provides", render(got), render(want))
 	})
 	t.Run(label+"/param_index", func(t *testing.T) {
 		changed := []string{builderRepoPrefix + "/app/caller.go"}
@@ -884,9 +883,7 @@ func TestChainLayerRowsBound(t *testing.T) {
 	chain := deepest.base.chainGenerations()
 	// Room for two layers: a read over the whole chain keeps the last two.
 	keeper := graph.NewChainLayerRows(2, 1_000_000)
-	editDeltaChainLayers.Lock()
-	editDeltaChainLayers.byStore = map[any]*graph.ChainLayerRows{r.f.store: keeper}
-	editDeltaChainLayers.Unlock()
+	setEditDeltaChainLayerRowsForTest(r.f.store, keeper)
 	p := r.pair(deepest)
 	p.cached.GetInEdgesByNodeIDs(chainOverlayKeys(r.ids))
 	if layers, _, _, _ := keeper.Stats(); layers != 2 {
@@ -894,9 +891,7 @@ func TestChainLayerRowsBound(t *testing.T) {
 	}
 	// A rows bound below one layer's size keeps none, and reads still match.
 	small := graph.NewChainLayerRows(64, 1)
-	editDeltaChainLayers.Lock()
-	editDeltaChainLayers.byStore = map[any]*graph.ChainLayerRows{r.f.store: small}
-	editDeltaChainLayers.Unlock()
+	setEditDeltaChainLayerRowsForTest(r.f.store, small)
 	p = r.pair(deepest)
 	chainOverlaySame(t, "unkept layers", renderChainEdgeMap(p.cached.GetInEdgesByNodeIDs(chainOverlayKeys(r.ids))),
 		renderChainEdgeMap(p.plain.GetInEdgesByNodeIDs(chainOverlayKeys(r.ids))))

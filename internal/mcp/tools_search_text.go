@@ -42,12 +42,16 @@ type fileRedaction struct {
 
 // computeFileRedaction compares a file's content with its redaction.
 func (s *Server) computeFileRedaction(language, path string, raw []byte) fileRedaction {
+	source := string(raw)
+	return compareFileRedaction(source, s.redactForRead(language, path, source))
+}
+
+func compareFileRedaction(source, red string) fileRedaction {
 	fr := fileRedaction{ok: true}
-	red := s.redactForRead(language, path, string(raw))
-	if red == string(raw) {
+	if red == source {
 		return fr
 	}
-	before, after := strings.Split(string(raw), "\n"), strings.Split(red, "\n")
+	before, after := strings.Split(source, "\n"), strings.Split(red, "\n")
 	if len(before) != len(after) {
 		fr.all = true
 		return fr
@@ -125,17 +129,26 @@ func (s *Server) redactTextMatches(ctx context.Context, matches []trigram.Match,
 				redacted, text = true, line
 			}
 		}
-		if redacted {
-			masked := strings.ReplaceAll(text, secretredact.Placeholder, "\x00")
-			if regexpMode || text == "" || !literal(masked, query) {
-				dropped++
-				continue
-			}
+		if redacted && !redactedLineSupportsQuery(text, query, regexpMode, literal) {
+			dropped++
+			continue
 		}
 		m.Text = text
 		kept = append(kept, m)
 	}
 	return kept, dropped
+}
+
+func redactedLineSupportsQuery(text, query string, regexpMode bool, literal func(string, string) bool) bool {
+	if regexpMode || text == "" {
+		return false
+	}
+	for part := range strings.SplitSeq(text, secretredact.Placeholder) {
+		if literal(part, query) {
+			return true
+		}
+	}
+	return false
 }
 
 // searchRedactedTextMatches runs search with the requested limit, filters the
@@ -213,8 +226,12 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	pendingFiles, pendingErr := s.pendingTextFiles(ctx, resolved, pathFilter)
 	if pendingErr != nil {
+		if typed := s.typedProjectionReadRefusal(ctx, req, pendingErr); typed != nil {
+			return typed, nil
+		}
 		return mcp.NewToolResultError("search_text: " + pendingErr.Error()), nil
 	}
+	var usage sourceTextUsage
 	var pendingMatches []enrichedTextMatch
 	var excluded map[string]map[string]struct{}
 	if len(pendingFiles) > 0 {
@@ -225,8 +242,11 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 				return mcp.NewToolResultError("search_text: invalid regexp: " + pendingErr.Error()), nil
 			}
 		}
-		pendingMatches, excluded, pendingErr = s.scanPendingTextFiles(ctx, pendingFiles, query, expression, limit)
+		pendingMatches, excluded, pendingErr = s.scanPendingTextFiles(ctx, pendingFiles, query, expression, limit, &usage)
 		if pendingErr != nil {
+			if typed := s.typedProjectionReadRefusal(ctx, req, pendingErr); typed != nil {
+				return typed, nil
+			}
 			return mcp.NewToolResultError("search_text: " + pendingErr.Error()), nil
 		}
 	}
@@ -331,7 +351,13 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	matches = limitTextMatches(matches, limit)
 
 	enriched, fileIndexes := s.enrichTextMatchesContext(ctx, matches, queryOptionsForResolvedScope(resolved))
-	if len(pendingFiles) > 0 {
+	grantMatches, grantErr := s.grantTextMatches(ctx, req, resolved, pathFilter, query, useRegexp, limit, &usage)
+	if grantErr != nil {
+		return mcp.NewToolResultError("search_text: " + grantErr.Error()), nil
+	}
+	rawMatches += len(grantMatches)
+	if len(grantMatches) > 0 || len(pendingFiles) > 0 {
+		enriched = append(enriched, grantMatches...)
 		// Current-byte rows carry no stale canonical enclosing-symbol label.
 		enriched = append(enriched, pendingMatches...)
 		sort.SliceStable(enriched, func(i, j int) bool {

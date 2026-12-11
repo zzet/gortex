@@ -152,8 +152,11 @@ type mutationCommitRecord struct {
 	dirtyGeneration     uint64 // a checkout's routed generation; appliedGeneration stays in the ticket's domain
 	checkoutID          string
 	checkoutIncarnation string
+	checkoutSessionID   string // immutable; only bound checkout reads use it
 	errText             string
 	graphReason         string
+
+	coalescedByOwnedPublication bool
 
 	startedAt   time.Time
 	committedAt time.Time
@@ -217,6 +220,8 @@ type mutationCommitSnapshot struct {
 	CheckoutIncarnation string `json:"checkout_incarnation,omitempty"`
 	publicationReceipt  string
 	readRepair          *mutationReadRepairObservation
+
+	coalescedByOwnedPublication bool
 }
 
 func (r *mutationCommitRecord) snapshot() mutationCommitSnapshot {
@@ -247,6 +252,8 @@ func (r *mutationCommitRecord) snapshot() mutationCommitSnapshot {
 		DirtyGenerationID:   r.dirtyGeneration,
 		CheckoutID:          r.checkoutID,
 		CheckoutIncarnation: r.checkoutIncarnation,
+
+		coalescedByOwnedPublication: r.coalescedByOwnedPublication,
 	}
 	if r.readRepair != nil {
 		observation := *r.readRepair
@@ -408,6 +415,7 @@ func (r *mutationCommitRecord) recordGraphForReceipt(expectedReceipt string, out
 	r.reindexReceipt = outcome.Receipt
 	r.reindexGeneration = outcome.Generation
 	r.appliedGeneration, r.dirtyGeneration = outcome.AppliedGeneration, 0
+	r.coalescedByOwnedPublication = r.publicationReceipt != "" && outcome.coalescedByOwnedPublication
 	if outcome.checkoutScoped {
 		// A checkout's result names the dirty generation it routed, while
 		// reindex_generation is its ticket's admission sequence. The
@@ -669,8 +677,12 @@ func (l *mutationCommitLedger) recentForPath(relPath string) (*mutationCommitRec
 // publishedProjection reports whether entry is exactly the projection that a
 // recorded physical tool commit published at its own disk-commit sequence.
 func (l *mutationCommitLedger) publishedProjection(entry *projectionEntry) bool {
+	return l.physicalProjectionRecord(entry) != nil
+}
+
+func (l *mutationCommitLedger) physicalProjectionRecord(entry *projectionEntry) *mutationCommitRecord {
 	if entry == nil || entry.commitSeq == 0 {
-		return false
+		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -682,6 +694,32 @@ func (l *mutationCommitLedger) publishedProjection(entry *projectionEntry) bool 
 		record.mu.RLock()
 		match := record.commitSeq == entry.commitSeq && record.disk == mutationDiskCommitted &&
 			record.fileProjection.Value() == entry
+		record.mu.RUnlock()
+		if match {
+			return record
+		}
+	}
+	return nil
+}
+
+// publishedLinkedSymbolProjection binds the live projection to a committed edit
+// in the requesting session's exact checkout incarnation.
+func (l *mutationCommitLedger) publishedLinkedSymbolProjection(entry *projectionEntry, sessionID, checkoutID, incarnation string) bool {
+	if entry.commitSeq == 0 || entry.contentSHA256 == "" || sessionID == "" || incarnation == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := len(l.ordered) - 1; i >= 0; i-- {
+		record := l.ordered[i]
+		if !record.isPhysicalCommit() || record.checkoutSessionID != sessionID {
+			continue
+		}
+		record.mu.RLock()
+		match := record.commitSeq == entry.commitSeq && record.disk == mutationDiskCommitted &&
+			record.checkoutID == checkoutID && record.checkoutIncarnation == incarnation &&
+			record.contentSHA256 == entry.contentSHA256 && record.fileProjection.Value() == entry &&
+			record.readbackExact && record.graph == mutationGraphPending && record.reindexReceipt != ""
 		record.mu.RUnlock()
 		if match {
 			return true
@@ -836,6 +874,7 @@ func (s *Server) beginMutationCommit(ctx context.Context, tool, mutationID, fing
 	if state := checkoutMutationFromContext(ctx); state != nil {
 		record.checkoutID = state.checkoutID
 		record.checkoutIncarnation = state.incarnation
+		record.checkoutSessionID = SessionIDFromContext(ctx)
 	}
 	s.pendingSourceFiles.register(record)
 	s.mutationCommits.put(record)
@@ -1172,7 +1211,10 @@ func attachMutationCommit(resp map[string]any, record *mutationCommitRecord) {
 // against another fingerprint stored under the same caller-chosen mutation_id,
 // so it does not need to be globally unique — it needs to catch a key reused
 // for a different edit.
-func mutationFingerprint(tool string, parts ...string) string {
+func mutationFingerprint(mutationID, tool string, parts ...string) string {
+	if mutationID == "" {
+		return ""
+	}
 	sum := sha256.Sum256([]byte(tool + "\x00" + strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:16])
 }

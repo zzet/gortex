@@ -331,18 +331,7 @@ func updateSQLiteUnresolvedTargetsTxLimited(
 		}
 		args = append(args, viewGen)
 
-		query := `WITH patch(old_from_id, old_to_id, kind, file_path, line, new_to_id) AS (VALUES ` +
-			multiValues(rowCount, unresolvedTargetUpdateParamsPerRow) + `)
-		UPDATE OR IGNORE edges AS e
-		SET to_id = p.new_to_id
-		FROM patch AS p
-		WHERE e.from_id = p.old_from_id
-			AND e.to_id = p.old_to_id
-			AND e.kind = p.kind
-			AND e.file_path = p.file_path
-			AND e.line = p.line
-			AND e.view_gen = ?`
-		result, execErr := countEdgeWrite(tx.Exec(query, args...))
+		result, execErr := countEdgeWrite(applyEdgeUpdateMatches(tx, unresolvedTargetMatchSQL(rowCount), args, unresolvedTargetApplySQL))
 		if tooManySQLVariables(execErr) && rowCount > 1 {
 			rowLimit = lowerBatchVariableLimit(variableLimit, unresolvedTargetUpdateParamsPerRow, rowCount)
 			pos = chunkStart
@@ -377,3 +366,28 @@ func updateSQLiteUnresolvedTargetsTxLimited(
 
 var _ graph.UnresolvedEdgeIdentityBatchScanner = (*Store)(nil)
 var _ graph.UnresolvedEdgeTargetBatchReindexer = (*Store)(nil)
+
+// unresolvedTargetMatchSQL stages the retargets of rowCount edges by exact old
+// identity (edge_update_matches.go). It binds the patch rows (old_from_id,
+// old_to_id, kind, file_path, line, new_to_id) and one trailing generation.
+// The former UPDATE OR IGNORE ... FROM patch was reordered under tiny stale
+// sqlite_stat1 into a scan of the identity index of every generation. Old
+// identities are unique per chunk (sqliteUnresolvedTargetMutations).
+func unresolvedTargetMatchSQL(rowCount int) string {
+	return `WITH patch(old_from_id, old_to_id, kind, file_path, line, new_to_id) AS (VALUES ` +
+		multiValues(rowCount, unresolvedTargetUpdateParamsPerRow) + `)
+	INSERT INTO temp.edge_update_matches(edge_id, to_id)
+	SELECT e.id, p.new_to_id
+	FROM patch AS p
+	CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1
+	  ON e.from_id = p.old_from_id
+	 AND e.to_id = p.old_to_id
+	 AND e.kind = p.kind
+	 AND e.file_path = p.file_path
+	 AND e.line = p.line
+	 AND e.view_gen = ?`
+}
+
+// unresolvedTargetApplySQL retargets the staged edges. A retarget onto an
+// identity that already exists is ignored and repaired by the caller.
+var unresolvedTargetApplySQL = edgeUpdateMatchApplySQL("UPDATE OR IGNORE", "to_id")

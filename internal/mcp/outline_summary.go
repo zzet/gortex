@@ -107,7 +107,8 @@ func (s *Server) warmOutlineSummaries(parent context.Context) outlineSummaryWarm
 		if !ok || key.revision != first.revision || key.analysisRevision != first.analysisRevision || key.epoch != first.epoch || key.scopeEpoch != first.scopeEpoch {
 			break
 		}
-		counts, supported, err := scopedOutlineCountsFor(graph.BindReadContext(reader, ctx), scope)
+		aggregateCtx := graph.WithBackgroundReadPool(ctx)
+		counts, supported, err := scopedOutlineCountsFor(graph.BindReadContext(reader, aggregateCtx), scope)
 		if err != nil || !supported {
 			break
 		}

@@ -40,6 +40,9 @@ func (cr *CrossRepoResolver) resolveGoExtern(e *graph.Edge, spec string, stats *
 		stats.Unresolved++
 		return demotedGoFile
 	}
+	if e.Meta != nil {
+		e.Meta = maps.Clone(e.Meta)
+	}
 	bindGoModuleEdge(e, match, cr.callerRepoPrefix(e), cr.goModules[cr.callerRepoPrefix(e)], cr.goModuleReplacements)
 	stats.Resolved++
 	if e.CrossRepo {

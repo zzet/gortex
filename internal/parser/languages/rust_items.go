@@ -65,6 +65,9 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 	// from an inline module because the resolver has to go find it.
 	if def.ChildByFieldName("body") == nil {
 		meta["declaration_only"] = true
+		if rustUsesDefaultModuleFile(def, src) {
+			meta["rust_default_module_file"] = true
+		}
 	}
 	if path := rustEnclosingModulePath(def, src); path != "" {
 		meta["scope_mod"] = path
@@ -338,6 +341,36 @@ func emitRustImplBlock(def *sitter.Node, filePath string, src []byte, result *pa
 		}
 	}
 	emitRustAnnotationEdges(rustCollectAttributes(def), typeID, filePath, src, result, annotationSeen)
+}
+
+// A blanket impl can inherit every method from its trait, leaving no method
+// nodes or owner node. Retain its receiver alongside generic wrappers on the
+// file, without emitting dangling implements edges.
+func rustRecordTraitImplReceiver(file *graph.Node, impl *sitter.Node, src []byte) {
+	trait, typ := impl.ChildByFieldName("trait"), impl.ChildByFieldName("type")
+	if trait == nil || typ == nil {
+		return
+	}
+	name := rustTraitPathBaseName(trait.Content(src))
+	owner := rustImplReceiverName(typ.Content(src))
+	receiver, _, wrapped := strings.Cut(owner, "<")
+	if !wrapped {
+		receiver = ""
+		for _, param := range rustTypeParams(impl, src) {
+			if param["name"] == owner {
+				receiver = "*"
+				break
+			}
+		}
+	}
+	if name == "" || receiver == "" {
+		return
+	}
+	if file.Meta == nil {
+		file.Meta = map[string]any{}
+	}
+	prev, _ := file.Meta["rust_trait_impl_receivers"].(string)
+	file.Meta["rust_trait_impl_receivers"] = prev + name + " " + strings.Join(strings.Fields(receiver), "") + "\n"
 }
 
 // dropRustImplEdgesWithoutSource removes the impl-block edges whose

@@ -32,7 +32,7 @@ func (s *Store) observedNodeKindsBatch(ctx context.Context, ids []string, observ
 	driverTiming := nodeKindDriverTiming{}
 	queryCtx := context.WithValue(ctx, nodeKindGateTimingKey{}, &driverTiming)
 	queryStart := time.Now()
-	rows, err := s.db.QueryContext(queryCtx, query, append(toAnyArgs(ids), s.viewGen)...)
+	rows, err := s.readPool().QueryContext(queryCtx, query, append(toAnyArgs(ids), s.viewGen)...)
 	timing.QueryStart = time.Since(queryStart)
 	timing.PreDriver = timing.QueryStart
 	if !driverTiming.firstEntry.IsZero() {

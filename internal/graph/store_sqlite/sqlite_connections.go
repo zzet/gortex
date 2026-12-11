@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -100,6 +101,38 @@ func sqliteWriterDSN(path string) string {
 	return sqliteDSN(path, params)
 }
 
+// stampNewStoreAutoVacuum gives a brand-new file-backed store
+// auto_vacuum=INCREMENTAL, so PRAGMA incremental_vacuum can later return its
+// freelist to the filesystem in bounded slices (store_incremental_vacuum.go).
+//
+// It runs once, before the writer pool opens, and only when the file does not
+// exist yet or is empty: page 1 fixes the mode, and switching to WAL writes
+// page 1, so the pragma has to come first on a connection of its own. It is
+// deliberately not a writer DSN pragma: PRAGMA auto_vacuum=INCREMENTAL opens a
+// write transaction on every connection that runs it and rewrites page 1 on a
+// store already in that mode, so every writer connection would append a WAL
+// frame. An existing auto_vacuum=NONE store is left alone and upgrades at its
+// next VACUUM (Store.vacuum). URI and in-memory opens keep SQLite's default.
+func stampNewStoreAutoVacuum(path string) error {
+	if isMemoryPath(path) || strings.HasPrefix(path, "file:") {
+		return nil
+	}
+	if info, err := os.Stat(path); err != nil {
+		if !os.IsNotExist(err) {
+			return nil // let the ordinary open report it
+		}
+	} else if info.Size() > 0 {
+		return nil
+	}
+	db, err := openSQLiteStoreDB(sqliteDSN(path, sqliteBusyPragma+"&_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)"))
+	if err != nil {
+		return err
+	}
+	db.SetMaxOpenConns(1)
+	// The connector applies both pragmas as the connection opens.
+	return errors.Join(db.Ping(), db.Close())
+}
+
 type sqliteWALFileState struct {
 	size         int64
 	modTimeNanos int64
@@ -147,6 +180,36 @@ func sqliteWALFallbackPath(path string) string {
 	return candidate
 }
 
+// MainDatabasePath returns the file backing SQLite's main database. A memory
+// database has an empty filename. The driver's filename also resolves URI
+// opens, for which the raw argument returned by Path may be unusable.
+func (s *Store) MainDatabasePath(ctx context.Context) (string, error) {
+	if s.coreless() {
+		return "", sql.ErrConnDone
+	}
+	ctx, cancel := context.WithTimeout(ctx, walPassiveCheckpointTimeout)
+	defer cancel()
+	return sqliteMainDatabasePath(ctx, s.db)
+}
+
+func sqliteMainDatabasePath(ctx context.Context, db *sql.DB) (string, error) {
+	rows, err := db.QueryContext(ctx, `PRAGMA database_list`)
+	if err != nil {
+		return "", err
+	}
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err != nil {
+			return "", errors.Join(err, rows.Close())
+		}
+		if name == "main" {
+			return file, errors.Join(rows.Err(), rows.Close())
+		}
+	}
+	return "", errors.Join(sql.ErrNoRows, rows.Err(), rows.Close())
+}
+
 // sqliteWALPressureTarget resolves the real main-database filename (including
 // URI opens) and converts a frame count into the exact WAL byte boundary for
 // the database's actual page size. Both PRAGMA probes share one bounded startup
@@ -160,23 +223,8 @@ func sqliteWALPressureTarget(db *sql.DB, fallbackPath string, pages int) (string
 	if db != nil {
 		ctx, cancel = context.WithTimeout(context.Background(), walPassiveCheckpointTimeout)
 		defer cancel()
-		rows, err := db.QueryContext(ctx, `PRAGMA database_list`)
-		if err == nil {
-			mainFile := ""
-			for rows.Next() {
-				var seq int
-				var name, file string
-				if err := rows.Scan(&seq, &name, &file); err == nil && name == "main" && file != "" {
-					mainFile = file
-					break
-				}
-			}
-			// A failed iteration keeps the fallback path rather than trusting a
-			// partially read database list.
-			if rows.Err() == nil && mainFile != "" {
-				path = mainFile
-			}
-			_ = rows.Close()
+		if mainFile, err := sqliteMainDatabasePath(ctx, db); err == nil && mainFile != "" {
+			path = mainFile
 		}
 	}
 	// SQLite's Windows VFS may preserve a drive path's 8.3 spelling in
@@ -252,7 +300,7 @@ func configureWriterPool(db *sql.DB) {
 // physical connection is wrapped so the start of each read passes through it
 // (see sqliteReadGate); the WAL reclaim closes that gate for a bounded moment
 // so a TRUNCATE checkpoint can reset a log no pool reader is holding.
-func openSQLiteReadPool(path string, gate *sqliteReadGate) (*sql.DB, error) {
+func openSQLiteReadPool(path string, gate *sqliteReadGate, maxOpen int) (*sql.DB, error) {
 	connector, err := newSQLiteStoreConnector(sqliteReaderDSN(path))
 	if err != nil {
 		return nil, err
@@ -261,24 +309,23 @@ func openSQLiteReadPool(path string, gate *sqliteReadGate) (*sql.DB, error) {
 		connector = gatedConnector{inner: connector, gate: gate}
 	}
 	db := sql.OpenDB(connector)
-	configureConnectionPool(db)
-	// Force one physical connection now. This catches an invalid/per-connection
-	// pragma while Open can still close both handles without leaking one.
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxOpen)
+	db.SetConnMaxIdleTime(sqliteReaderMaxIdleTime)
+	// Force one physical connection now to catch per-connection pragma errors
+	// before the store publishes the pool to any callers.
 	if err := db.Ping(); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
 	return db, nil
 }
 
-func closeSQLitePools(readDB, writerDB *sql.DB) error {
-	switch {
-	case readDB == nil && writerDB == nil:
-		return nil
-	case readDB == nil:
-		return writerDB.Close()
-	case writerDB == nil || readDB == writerDB:
-		return readDB.Close()
-	default:
-		return errors.Join(readDB.Close(), writerDB.Close())
+func closeSQLitePools(pools ...*sql.DB) error {
+	var err error
+	for i, pool := range pools {
+		if pool != nil && !slices.Contains(pools[:i], pool) {
+			err = errors.Join(err, pool.Close())
+		}
 	}
+	return err
 }

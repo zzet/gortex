@@ -523,21 +523,52 @@ func (l *GenerationLayer) RemovedIDsForName(name string) []string {
 // carries none. Misses are memoized too: an ID the composition probes
 // repeatedly costs one query whether or not the generation has it.
 func (l *GenerationLayer) NodeByID(id string) *graph.Node {
+	node, _ := l.nodeByIDRead(context.Background(), id, false)
+	return node
+}
+
+// NodeByIDContext uses the same generation, cache, and visibility mask with
+// a request-aware SQLite read. Failed reads never become cached misses.
+func (l *GenerationLayer) NodeByIDContext(ctx context.Context, id string) (*graph.Node, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return l.nodeByIDRead(ctx, id, true)
+}
+
+func (l *GenerationLayer) nodeByIDRead(ctx context.Context, id string, contextual bool) (*graph.Node, error) {
 	if id == "" {
-		return nil
+		return nil, nil
 	}
 	if rows := l.preloadedRows(); rows != nil {
-		return l.rowsNode(rows, id)
+		return l.rowsNode(rows, id), nil
 	}
 	l.mu.Lock()
 	cached, ok := l.nodeByID[id]
 	l.mu.Unlock()
 	if ok {
-		return cached
+		return cached, nil
 	}
 	var node *graph.Node
 	if !l.noNodeRows() {
-		node = l.handle.GetNode(id)
+		if !contextual {
+			node = l.handle.GetNode(id)
+		} else {
+			var err error
+			node, err = l.handle.GetNodeContext(ctx, id)
+			if err != nil {
+				if graph.IsSymbolSearchRead(ctx) {
+					err = l.handle.ClassifySymbolSearchReadError(ctx, err)
+				}
+				return nil, err
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if !l.servesNode(node) {
 		node = nil
@@ -545,7 +576,7 @@ func (l *GenerationLayer) NodeByID(id string) *graph.Node {
 	l.mu.Lock()
 	l.nodeByID[id] = node
 	l.mu.Unlock()
-	return node
+	return node, nil
 }
 
 // NodeByQualName returns the generation's node for a qualified name.

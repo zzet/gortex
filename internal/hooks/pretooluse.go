@@ -33,8 +33,9 @@ type HookInput struct {
 	// the parent agent sharing the same Claude session.
 	AgentID string `json:"agent_id"`
 	// PermissionMode is the host's active permission posture
-	// ("default" / "acceptEdits" / "plan" / "bypassPermissions" / "auto").
-	// Drives the auto-approve branch for Gortex's own MCP tools.
+	// ("default" / "acceptEdits" / "plan" / "bypassPermissions" / "auto" / "dontAsk").
+	// Drives the auto-approve branch for Gortex's own MCP tools and
+	// updatedInput rewrite normalization.
 	PermissionMode string `json:"permission_mode"`
 }
 
@@ -385,9 +386,12 @@ func normalizePreToolUseOutput(host preToolUseHost, permissionMode string, outpu
 
 	switch normalized.PermissionDecision {
 	case "":
-		if host == preToolUseCodex || isPermissivePermissionMode(permissionMode) {
+		switch {
+		case host == preToolUseCodex || isPermissivePermissionMode(permissionMode):
 			normalized.PermissionDecision = "allow"
-		} else {
+		case host == preToolUseClaude && strings.TrimSpace(permissionMode) == "dontAsk":
+			// Claude evaluates its configured permissions on the rewritten input.
+		default:
 			normalized.PermissionDecision = "ask"
 		}
 	case "allow":
@@ -449,10 +453,12 @@ func consultUnlockReason(reason string) string {
 //
 // Implemented as an allowlist — only "acceptEdits", "auto", and
 // "bypassPermissions" return true. Everything else (including "default",
-// "plan", and the empty string) returns false, so an unknown future
-// permission mode is never auto-approved by default. bypassPermissions
-// must be on the list: a rewrite carrying updatedInput (the terminal-auth
-// token) otherwise falls back to "ask", which print-mode runs reject (#841).
+// "plan", "dontAsk", and the empty string) returns false, so an unknown
+// future permission mode — or a deny-by-default mode whose allow list the
+// user manages explicitly — is never auto-approved by default.
+// bypassPermissions must be on the list: a rewrite carrying updatedInput
+// (the terminal-auth token) otherwise falls back to "ask", which print-mode
+// runs reject (#841).
 func isPermissivePermissionMode(mode string) bool {
 	switch strings.TrimSpace(mode) {
 	case "acceptEdits", "auto", "bypassPermissions":
@@ -1461,6 +1467,10 @@ func enrichBashWithProbe(toolInput map[string]any, cwd string, probe fileScopePr
 	return enrichBashCommand(cmd, cwd, probe, 0, time.Time{})
 }
 
+// maxBashCommand bounds shell scanning before the inline-Python budgets
+// apply. Larger commands get no opinion, like oversized inline scripts.
+const maxBashCommand = 256 << 10
+
 // enrichBashCommand answers one command at the given nesting depth: 0 for
 // the command the agent typed, 1 for a command it runs as text (`bash -c`,
 // a Python os.system), whose own nested commands are not examined.
@@ -1469,23 +1479,26 @@ func enrichBashWithProbe(toolInput map[string]any, cwd string, probe fileScopePr
 // their analysis and probes share nothing with what follows. Only a
 // command they do not deny is looked at again for what they cannot see —
 // os.open, scripts behind a wrapper, nested commands — in a second
-// analysis with its own budget, starting when it begins. A zero deadline
+// analysis with its own budget, starting after command scanning. A zero deadline
 // gives each part its own; a nested command gets the deadline of the
 // command it is nested in.
 func enrichBashCommand(cmd, cwd string, probe fileScopeProbe, depth int, deadline time.Time) enrichResult {
+	if len(cmd) > maxBashCommand {
+		return enrichResult{}
+	}
 	r := enrichBashShapes(cmd, cwd, probe, deadline)
 	if r.deny {
 		return r
-	}
-	if deadline.IsZero() {
-		deadline = time.Now().Add(inlineScriptTime)
 	}
 	pyScripts, shells := inlineScriptsAt(cmd, true)
 	if len(pyScripts) == 0 && len(shells) == 0 {
 		return r
 	}
-	scripts := analyzeInlineScripts(pyScripts, deadline, true)
 	dirs := newCommandDirs(cmd)
+	if deadline.IsZero() {
+		deadline = time.Now().Add(inlineScriptTime)
+	}
+	scripts := analyzeInlineScripts(pyScripts, deadline, true)
 	var nested []nestedCommand
 	if depth == 0 {
 		nested = nestedCommands(shells, scripts, dirs, cwd)

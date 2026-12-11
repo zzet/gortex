@@ -6,11 +6,21 @@ import "strings"
 // It makes no assertion about who executed indexing, coalescing or supersession.
 const FunctionalUnavailableOutcome = "qualified_functional_unavailable_timings"
 
+// NonIndependentPublication preserves the producer's exact later-generation
+// disposition and the committed disk status read from the same receipt.
+type NonIndependentPublication struct {
+	Reason        string `json:"reason"`
+	Requested     uint64 `json:"requested_generation"`
+	Applied       uint64 `json:"applied_generation"`
+	DiskCommitted bool   `json:"disk_committed_observed"`
+}
+
 type FunctionalUnavailable struct {
-	Status                 Status `json:"status"`
-	PhysicalEvidenceAbsent bool   `json:"physical_evidence_absent_observed"`
-	ReadAssistedAbsent     bool   `json:"read_assisted_absent_observed"`
-	AccountingError        string `json:"original_accounting_error"`
+	NonIndependent         *NonIndependentPublication `json:"non_independent_publication,omitempty"`
+	Status                 Status                     `json:"status"`
+	PhysicalEvidenceAbsent bool                       `json:"physical_evidence_absent_observed"`
+	ReadAssistedAbsent     bool                       `json:"read_assisted_absent_observed"`
+	AccountingError        string                     `json:"original_accounting_error"`
 }
 
 func (p *FunctionalUnavailable) Matches(receipt, mutationID, rpcID string, requested, applied uint64) bool {
@@ -19,14 +29,14 @@ func (p *FunctionalUnavailable) Matches(receipt, mutationID, rpcID string, reque
 	}
 	s := p.Status
 	missingWinner := applied > requested
-	// A later applied generation is not a claim that an independent winner
-	// was observed. Only the original immutable returned/no-witness refusal
-	// can certify functional results while that indexing owner stays unknown.
-	if missingWinner && (s.Refusal != "serving_attempt_binding_mismatch" || s.BindingPredicate != "direct_physical_window_missing" || s.BackgroundStage != "returned" || s.AcceptedStage != "no_accepted_witness") {
-		return false
+	legacyUnavailable := s.Refusal == "serving_attempt_binding_mismatch" && s.BindingPredicate == "direct_physical_window_missing" &&
+		s.BackgroundStage == "returned" && s.AcceptedStage == "no_accepted_witness"
+	preexisting := s.Refusal == "preexisting_path_work" && s.BindingPredicate == "" && s.BackgroundStage == "" && s.AcceptedStage == ""
+	unavailable := legacyUnavailable || !missingWinner && preexisting
+	if n := p.NonIndependent; n != nil {
+		unavailable = missingWinner && preexisting && n.Reason == "non_independent_publication" &&
+			n.Requested == requested && n.Applied == applied && n.DiskCommitted
 	}
-	unavailable := s.Refusal == "serving_attempt_binding_mismatch" && s.BindingPredicate == "direct_physical_window_missing" && s.BackgroundStage == "returned" && s.AcceptedStage == "no_accepted_witness" ||
-		s.Refusal == "preexisting_path_work" && s.BindingPredicate == "" && s.BackgroundStage == "" && s.AcceptedStage == ""
 	return s.Receipt == receipt && s.MutationID == mutationID && s.RPCID == rpcID && s.Requested == requested && s.Applied == applied &&
 		s.Key != "" && s.Ticket == requested && s.Source == "mcp_edit" && s.Clock == "monotonic" && s.Terminal &&
 		s.PUnavailable && s.BUnavailable && s.CoalescedAbsent && p.PhysicalEvidenceAbsent && p.ReadAssistedAbsent && unavailable &&

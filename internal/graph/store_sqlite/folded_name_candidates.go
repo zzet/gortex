@@ -13,6 +13,18 @@ import (
 // predicate before the horizon. Compact selection and bounded hydration use
 // the same physical read transaction; no cache token certifies exhaustion.
 func (s *Store) FindFoldedNameCandidatesContext(ctx context.Context, needle string, limit int, filter graph.NameSearchFilter) ([]*graph.Node, bool, error) {
+	nodes, more, err := s.findFoldedNameCandidatesContext(ctx, needle, limit, filter)
+	if err != nil && graph.IsSymbolSearchRead(ctx) {
+		if classified := s.symbolSearchReadError(ctx, err); classified != nil {
+			return nil, false, classified
+		}
+		// This snapshot capability cannot certify absence after teardown.
+		return nil, false, err
+	}
+	return nodes, more, err
+}
+
+func (s *Store) findFoldedNameCandidatesContext(ctx context.Context, needle string, limit int, filter graph.NameSearchFilter) ([]*graph.Node, bool, error) {
 	ctx = liveNameContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, false, err

@@ -118,7 +118,7 @@ func outlineViaPredicate(via string) (string, []any) {
 	// escaped JSON strings retain the same visibility as fully decoded edges.
 	return ` AND CASE WHEN e.meta IS NOT NULL
 		AND (substr(e.meta, 1, 2) <> ? OR instr(e.meta, ?) > 0)
-		THEN gortex_outline_via_is(CAST(e.meta AS BLOB), CAST(? AS BLOB)) ELSE 0 END = 0`,
+		THEN gortex_outline_via_is(e.meta, ?) ELSE 0 END = 0`,
 		[]any{[]byte{metaFlatMagic0, metaFlatVersion}, []byte(via), via}
 }
 
@@ -162,7 +162,7 @@ func (s *Store) ScopedOutlineCounts(scope graph.NodeScope) (graph.OutlineCounts,
 
 func (s *Store) ScopedOutlineCountsFiltered(scope graph.NodeScope, filter graph.OutlineEdgeFilter) (graph.OutlineCounts, error) {
 	ctx := s.readContext()
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.readPool().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return graph.OutlineCounts{}, err
 	}

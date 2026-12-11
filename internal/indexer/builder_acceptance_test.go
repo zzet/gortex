@@ -1131,15 +1131,24 @@ func TestSparseGenerationReportsATruncatedClosure(t *testing.T) {
 	builderIsolateGit(t)
 	repoDir := builderTempDir(t, "repo")
 	builderGit(t, repoDir, "init", "--initial-branch=main")
-	builderWriteTree(t, repoDir, builderTreeA())
+	// Add a second caller of Compute alongside caller.go so the dependent class
+	// has two candidates and truncates at the dependent cap of 1 while the
+	// declared class keeps its own budget for helper.go.
+	const secondCaller = "package fixture\n\nfunc RunAgain() {\n\tCompute(Options{})\n}\n"
+	treeASrc := builderTreeA()
+	treeASrc["caller2.go"] = secondCaller
+	treeBSrc := builderTreeB()
+	treeBSrc["caller2.go"] = secondCaller
+
+	builderWriteTree(t, repoDir, treeASrc)
 	builderGit(t, repoDir, "add", "-A")
 	builderGit(t, repoDir, "commit", "-m", "A")
 	treeA := builderGit(t, repoDir, "rev-parse", "HEAD^{tree}")
 
 	dirA := builderTempDir(t, "checkout-a")
-	builderWriteTree(t, dirA, builderTreeA())
+	builderWriteTree(t, dirA, treeASrc)
 
-	builderWriteTree(t, repoDir, builderTreeB())
+	builderWriteTree(t, repoDir, treeBSrc)
 	builderGit(t, repoDir, "add", "-A")
 	builderGit(t, repoDir, "commit", "-m", "B")
 	treeB := builderGit(t, repoDir, "rev-parse", "HEAD^{tree}")
@@ -1148,8 +1157,8 @@ func TestSparseGenerationReportsATruncatedClosure(t *testing.T) {
 	builderIndex(t, store, dirA)
 
 	builder := builderNewBuilder(store)
-	// core.go's change reaches two files — its dependent and its dependency —
-	// so a cap of one has to cut the closure.
+	// core.go's change reaches two dependents (caller.go and caller2.go), so a
+	// dependent cap of one has to cut the dependent class.
 	builder.Config.AffectedByReresolveMax = 1
 
 	generationID, report, err := builder.BuildCommitLayer(context.Background(), CommitLayerRequest{
@@ -1169,11 +1178,13 @@ func TestSparseGenerationReportsATruncatedClosure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildCommitLayer: %v", err)
 	}
-	if !report.ClosureTruncated {
-		t.Fatalf("closure %v was not reported truncated at cap %d", report.ClosurePaths, report.ClosureCap)
+	if !report.ClosureTruncated || !report.ClosureDependentsTruncated {
+		t.Fatalf("closure %v was not reported dependent-truncated at cap %d (dep=%v decl=%v)",
+			report.ClosurePaths, report.ClosureCap, report.ClosureDependentsTruncated, report.ClosureDeclaredTruncated)
 	}
-	if report.ClosureCap != 1 || report.ClosureFiles != 1 {
-		t.Fatalf("closure cap %d kept %d files, want 1 and 1", report.ClosureCap, report.ClosureFiles)
+	if report.ClosureCap != 1 || len(report.ClosureDependentPaths) != 1 {
+		t.Fatalf("closure dependent cap %d kept %d dependents (%v), want 1 and 1",
+			report.ClosureCap, len(report.ClosureDependentPaths), report.ClosureDependentPaths)
 	}
 
 	states, err := store.AtGeneration(generationID).ProducerStates()

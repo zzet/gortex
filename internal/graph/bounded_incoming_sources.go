@@ -66,7 +66,11 @@ func (v *OverlaidView) GetNodesByIDsContext(ctx context.Context, ids []string) (
 		}
 		seen[id] = struct{}{}
 		if v.layer != nil && (v.nodeBelongsToOverlay(id) || v.layer.OwnsNodeIdentity(id)) {
-			if node := v.layer.NodeByID(id); node != nil {
+			node, err := selectedLayerNodeByID(ctx, v.layer, id)
+			if err != nil {
+				return nil, err
+			}
+			if node != nil {
 				out[id] = node
 			}
 			continue
@@ -97,6 +101,18 @@ func (v *OverlaidView) GetNodesByIDsContext(ctx context.Context, ids []string) (
 		}
 	}
 	return out, nil
+}
+
+// Stored overlays may serve IDs from SQLite rather than from in-memory rows.
+func selectedLayerNodeByID(ctx context.Context, layer OverlayLayerReader, id string) (*Node, error) {
+	if IsSymbolSearchRead(ctx) {
+		if checked, ok := layer.(interface {
+			NodeByIDContext(context.Context, string) (*Node, error)
+		}); ok {
+			return checked.NodeByIDContext(ctx, id)
+		}
+	}
+	return layer.NodeByID(id), nil
 }
 
 func boundedIncomingTargetIDs(ids []string) []string {

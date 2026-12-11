@@ -11,15 +11,28 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/sqliteconn"
 	sqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
+
+// unwrapDriverConn follows Unwrap to the driver's own connection, as the
+// driver does, without naming any wrapper type.
+func unwrapDriverConn(dc any) driver.Conn {
+	for {
+		wrapper, ok := dc.(interface{ Unwrap() driver.Conn })
+		if !ok {
+			return dc.(driver.Conn)
+		}
+		dc = wrapper.Unwrap()
+	}
+}
 
 func requireNoCloseCheckpoint(t *testing.T, conn *sql.Conn) {
 	t.Helper()
+	// The driver's own helpers reach a wrapped connection through Unwrap.
+	_, err := sqlite.Limit(conn, sqlite3.SQLITE_LIMIT_COLUMN, -1)
+	require.NoError(t, err)
 	require.NoError(t, conn.Raw(func(dc any) error {
-		if gated, ok := dc.(*gatedConn); ok {
-			dc = gated.inner
-		}
-		value, err := sqliteconn.NoCloseCheckpointMode(dc.(driver.Conn), -1)
+		value, err := sqliteconn.NoCloseCheckpointMode(unwrapDriverConn(dc), -1)
 		if err != nil {
 			return err
 		}
@@ -37,7 +50,7 @@ func TestSQLiteNoCloseCheckpointCoversPhysicalPoolsAndReplacements(t *testing.T)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	s.stopCheckpointLoop()
-	nilGate, err := openSQLiteReadPool(path, nil)
+	nilGate, err := openSQLiteReadPool(path, nil, sqliteBackgroundMaxOpenConns)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, nilGate.Close()) })
 	passive, err := openSQLiteStoreDB(sqliteCheckpointDSN(path))
@@ -50,10 +63,10 @@ func TestSQLiteNoCloseCheckpointCoversPhysicalPoolsAndReplacements(t *testing.T)
 	inner, err := sqlite.NewConnector(sqliteWriterDSN(path))
 	require.NoError(t, err)
 	require.Same(t, inner.Driver(), s.writerDB.Driver())
-	for name, db := range map[string]*sql.DB{"writer": s.writerDB, "readers": s.db, "nil-gate-readers": nilGate, "passive": passive, "reclaim": reclaim} {
+	for name, db := range map[string]*sql.DB{"writer": s.writerDB, "readers": s.db, "background-readers": s.backgroundDB, "nil-gate-readers": nilGate, "passive": passive, "reclaim": reclaim} {
 		t.Run(name, func(t *testing.T) {
 			count := 1
-			if name == "readers" || name == "nil-gate-readers" {
+			if name == "readers" || name == "background-readers" || name == "nil-gate-readers" {
 				count = db.Stats().MaxOpenConnections
 			}
 			var conns []*sql.Conn
@@ -74,10 +87,7 @@ func TestSQLiteNoCloseCheckpointCoversPhysicalPoolsAndReplacements(t *testing.T)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = conn.Close() })
 			require.NoError(t, conn.Raw(func(dc any) error {
-				if gated, ok := dc.(*gatedConn); ok {
-					dc = gated.inner
-				}
-				value, err := sqliteconn.NoCloseCheckpointMode(dc.(driver.Conn), 0)
+				value, err := sqliteconn.NoCloseCheckpointMode(unwrapDriverConn(dc), 0)
 				require.Equal(t, int32(0), value)
 				return err
 			}))

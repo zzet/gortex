@@ -114,6 +114,7 @@ type projectionEntry struct {
 	buildTime     time.Duration
 	size          int64
 	tombstone     bool
+	readDelete    *canonicalReadDelete
 	// suspect is set by a watcher event for the path; the next lookup
 	// re-reads the file before serving the entry.
 	suspect                 atomic.Bool
@@ -609,7 +610,7 @@ func (p *pendingProjections) retireSelected(store projectionStore, selected map[
 		revisions[e] = e.sourceEvents
 	}
 	p.mu.Unlock() // metadata/node/layer reads stay outside the registry lock
-	retired := p.dropCheckedRetired(p.caughtUp(store, byRepo, revisions), revisions)
+	retired := p.dropCheckedRetired(p.caughtUp(store, byRepo, revisions), revisions, false)
 	p.retired.Add(int64(retired))
 	return retired
 }
@@ -648,25 +649,33 @@ func (p *pendingProjections) caughtUp(store projectionStore, byRepo map[string][
 // selected, and reports whether that entry left the registry because the
 // store holds its bytes, so the read can answer from the store instead. A
 // newer owner, a held acknowledgement, bytes the store does not hold, or a
-// read-built entry whose catch-up has not completed keep the entry, and the
-// read serves it as before.
-func (p *pendingProjections) retireCaughtUp(store projectionStore, entry *projectionEntry) bool {
+// read-built entry without a completion keep the entry. A canonical deletion
+// can independently prove its publication even when its read's ticket failed.
+func (p *pendingProjections) retireCaughtUp(store projectionStore, entry *projectionEntry, proveReadDelete func() bool) bool {
 	p.mu.Lock()
 	current, revision, published := p.snap.Load().entries[entry.key], entry.sourceEvents, entry.catchUpPublished
 	p.mu.Unlock()
-	if entry.commitSeq == 0 && !published {
-		return false // a read-built entry waits for the catch-up its read admitted
+	needsDeleteProof := entry.commitSeq == 0 && !published
+	if needsDeleteProof && proveReadDelete == nil {
+		return false
 	}
 	if current != entry {
 		// A receipt or a concurrent read may already have retired it.
 		return current == nil && entry.checkedRetired.Load()
 	}
 	revisions := map[*projectionEntry]uint64{entry: revision}
+	if needsDeleteProof {
+		if !proveReadDelete() {
+			return false
+		}
+		p.retired.Add(int64(p.dropCheckedRetired([]*projectionEntry{entry}, revisions, true)))
+		return p.snap.Load().entries[entry.key] == nil
+	}
 	caughtUp := p.caughtUp(store, map[string][]*projectionEntry{entry.repoPrefix: {entry}}, revisions)
 	if len(caughtUp) == 0 {
 		return false
 	}
-	p.retired.Add(int64(p.dropCheckedRetired(caughtUp, revisions)))
+	p.retired.Add(int64(p.dropCheckedRetired(caughtUp, revisions, false)))
 	return p.snap.Load().entries[entry.key] == nil
 }
 
@@ -697,7 +706,7 @@ func (p *pendingProjections) holdsUnpublished(store projectionStore, e *projecti
 	return true
 }
 
-func (p *pendingProjections) dropCheckedRetired(entries []*projectionEntry, revisions map[*projectionEntry]uint64) int {
+func (p *pendingProjections) dropCheckedRetired(entries []*projectionEntry, revisions map[*projectionEntry]uint64, requireCurrentRevision bool) int {
 	if len(entries) == 0 {
 		return 0
 	}
@@ -711,6 +720,9 @@ func (p *pendingProjections) dropCheckedRetired(entries []*projectionEntry, revi
 		}
 		revision, observed := revisions[entry]
 		checked := observed && entry.sourceEvents == revision && !entry.suspect.Load()
+		if requireCurrentRevision && !checked {
+			continue
+		}
 		// Invalidated proof cannot bypass the active handler's hold or
 		// authorize a deferred checked retirement.
 		if entry.acknowledgementPending {

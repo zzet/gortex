@@ -17,6 +17,9 @@ const inferenceMutationBatchSize = 512
 type implementationInterface struct {
 	id      string
 	methods []string
+	// language is the interface node's language, which decides the types it
+	// can be matched against (methodSetGuessAllowed).
+	language string
 }
 
 type implementationType struct {
@@ -155,15 +158,23 @@ func interfaceMethodNames(meta map[string]any) []string {
 // wrong "overrides" links.
 //
 // The list is limited to languages whose extractor emits the declared edge, so
-// turning the guess off loses nothing that was right. Java, Kotlin, Swift,
-// Dart, Scala and Objective-C also require a declaration, but their extractors
-// record it only as a reference, so the guess is still their only "implements"
-// source and stays on until they emit the edge. Go, where a type satisfies any
-// interface whose methods it has, keeps the guess, as do TypeScript and Python,
-// whose interfaces and protocols are matched by shape.
+// turning the guess off loses nothing that was right. Razor is listed because
+// its @code blocks are C#, extracted by the C# extractor and only relabelled.
+// Kotlin, Dart and Objective-C emit the declared edge from a class's supertype
+// list, `implements` clause and adopted-protocol list; their extractors do not
+// record an interface's method names, so the guess never found anything there.
+// Java, Swift and Scala also require a declaration, but their extractors record
+// it only as a reference, so the guess is still their only "implements" source
+// and stays on until they emit the edge. Go, where a type satisfies any
+// interface whose methods it has, keeps the guess, as does TypeScript, whose
+// interfaces are matched by shape.
 var declaredImplementationLanguages = map[string]bool{
 	"csharp": true,
+	"dart":   true,
+	"kotlin": true,
+	"objc":   true,
 	"php":    true,
+	"razor":  true,
 	"rust":   true,
 	"vbnet":  true,
 }
@@ -172,6 +183,57 @@ var declaredImplementationLanguages = map[string]bool{
 // takes part in the method-set guess.
 func implementsByMethodSet(node *graph.Node) bool {
 	return node != nil && !declaredImplementationLanguages[node.Language]
+}
+
+// runtimeFamilies groups the languages whose types can implement one another's
+// interfaces because they compile to one runtime: the JVM languages, Swift and
+// Objective-C, and TypeScript and JavaScript, including the scripts embedded
+// in Vue, Svelte and Astro files, whose nodes carry the host file's language.
+// A language not listed is a family of its own.
+var runtimeFamilies = map[string]string{
+	"java":       "jvm",
+	"kotlin":     "jvm",
+	"scala":      "jvm",
+	"groovy":     "jvm",
+	"clojure":    "jvm",
+	"swift":      "apple",
+	"objc":       "apple",
+	"typescript": "js",
+	"javascript": "js",
+	"vue":        "js",
+	"svelte":     "js",
+	"astro":      "js",
+}
+
+// interfaceDefinitionLanguages declare interfaces that are implemented in
+// other languages by design: a Protocol Buffers service is implemented by a
+// server written in Go, Java, Python and so on.
+var interfaceDefinitionLanguages = map[string]bool{
+	"protobuf": true,
+}
+
+func runtimeFamily(language string) string {
+	if family, ok := runtimeFamilies[language]; ok {
+		return family
+	}
+	return language
+}
+
+// methodSetGuessAllowed reports whether the method-set guess may link a type
+// of typeLanguage to an interface of ifaceLanguage: the two share a runtime,
+// or the interface comes from an interface definition language. Without this,
+// a type would be linked to any interface in the repository whose method names
+// it happens to have, such as a Python class to a TypeScript interface.
+func methodSetGuessAllowed(typeLanguage, ifaceLanguage string) bool {
+	return interfaceDefinitionLanguages[ifaceLanguage] ||
+		runtimeFamily(typeLanguage) == runtimeFamily(ifaceLanguage)
+}
+
+// methodSetGuessPairAllowed applies both rules to a stored type and interface:
+// each takes part in the guess, and the pair is allowed across languages.
+func methodSetGuessPairAllowed(typeNode, ifaceNode *graph.Node) bool {
+	return implementsByMethodSet(typeNode) && implementsByMethodSet(ifaceNode) &&
+		methodSetGuessAllowed(typeNode.Language, ifaceNode.Language)
 }
 
 func collectImplementationInterfaces(store graph.Store, repos []string) map[string][]implementationInterface {
@@ -185,7 +247,7 @@ func collectImplementationInterfaces(store graph.Store, repos []string) map[stri
 			continue
 		}
 		byRepo[node.RepoPrefix] = append(byRepo[node.RepoPrefix], implementationInterface{
-			id: node.ID, methods: methods,
+			id: node.ID, methods: methods, language: node.Language,
 		})
 	}
 	for repo := range byRepo {
@@ -331,7 +393,7 @@ func visitImplementationMatches(
 			sort.Strings(methodNames)
 			for _, method := range methodNames {
 				for _, iface := range postings[method] {
-					if iface.id == typeID {
+					if iface.id == typeID || !methodSetGuessAllowed(typeInfo.node.Language, iface.language) {
 						continue
 					}
 					if scopeTypes != nil && !scopeTypes[typeID] && !scopeIfaces[iface.id] {

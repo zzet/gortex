@@ -57,3 +57,52 @@ func (c *steppingClock) now() time.Time {
 	}
 	return c.at
 }
+
+type nodeIDCountingStore struct {
+	*scopeFinderCountingStore
+	onGetNodesByIDs func()
+}
+
+func (s *nodeIDCountingStore) GetNodesByIDs(ids []string) map[string]*graph.Node {
+	out := s.scopeFinderCountingStore.GetNodesByIDs(ids)
+	if s.onGetNodesByIDs != nil {
+		s.onGetNodesByIDs()
+	}
+	return out
+}
+
+func TestWarmPendingNamesWhileStopsOnPredicate(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "repo/b.go::F", Kind: graph.KindFunction, Name: "F", FilePath: "repo/b.go", RepoPrefix: "repo", Language: "go"})
+	var pending []*graph.Edge
+	for i := 0; i < 3*warmPendingNamesBatch; i++ {
+		name := fmt.Sprintf("N%d", i)
+		g.AddNode(&graph.Node{ID: "repo/a.go::" + name, Kind: graph.KindFunction, Name: name, FilePath: "repo/a.go", RepoPrefix: "repo", Language: "go"})
+		pending = append(pending, &graph.Edge{From: "repo/b.go::F", To: graph.UnresolvedMarker + name, Kind: graph.EdgeCalls, FilePath: "repo/b.go"})
+	}
+
+	// 1. Stop immediately at entry.
+	atEntry := &scopeFinderCountingStore{Graph: g}
+	complete, err := WarmPendingNamesWhile(atEntry, pending, time.Time{}, func() bool { return true })
+	if err != nil || complete || atEntry.scoped != 0 {
+		t.Fatalf("stop at entry: complete=%t err=%v reads=%d", complete, err, atEntry.scoped)
+	}
+
+	// 2. Stop immediately after GetNodesByIDs (before batch 0).
+	stoppedAfterNodes := false
+	afterNodes := &nodeIDCountingStore{
+		scopeFinderCountingStore: &scopeFinderCountingStore{Graph: g},
+		onGetNodesByIDs:          func() { stoppedAfterNodes = true },
+	}
+	complete, err = WarmPendingNamesWhile(afterNodes, pending, time.Time{}, func() bool { return stoppedAfterNodes })
+	if err != nil || complete || afterNodes.scoped != 0 {
+		t.Fatalf("stop after GetNodesByIDs: complete=%t err=%v reads=%d", complete, err, afterNodes.scoped)
+	}
+
+	// 3. Stop between 64-target batches.
+	betweenBatches := &scopeFinderCountingStore{Graph: g}
+	complete, err = WarmPendingNamesWhile(betweenBatches, pending, time.Time{}, func() bool { return betweenBatches.scoped >= 1 })
+	if err != nil || complete || betweenBatches.scoped != 1 {
+		t.Fatalf("stop between batches: complete=%t err=%v reads=%d, want 1", complete, err, betweenBatches.scoped)
+	}
+}

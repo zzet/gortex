@@ -39,17 +39,22 @@ import (
 // types, constants and variables, methods and fields), and those are the
 // kinds the context-free ranks already classify.
 //
-// Only objects of the main module's own packages are mapped: a whole-module
-// load does not map vendored or other modules' declarations either (they go
-// through the externals attribution). Objects on the handle's own files, or
-// already mapped, are left alone.
+// Only objects of the main module's own packages and of the in-repo replace
+// targets the build includes (nested) are mapped: a whole-module load loads
+// those as roots and maps them, but does not map vendored or other modules'
+// declarations either (they go through the externals attribution). On a
+// handle-rooted load a replace target's package is a dependency; mapping it
+// keeps the edge the whole-module load writes. Objects on the handle's own
+// files, or already mapped, are left alone.
 func mapCheckoutContextDeclarations(
 	pkgs []*packages.Package,
+	closure map[string]*packages.Package,
 	fset *token.FileSet,
 	paths *graphPaths,
 	handleFiles map[string]struct{},
 	objToNode map[types.Object]string,
 	reader semantic.CheckoutDeclarationReader,
+	nested nestedBuildModules,
 ) int {
 	if reader == nil || fset == nil {
 		return 0
@@ -65,6 +70,9 @@ func mapCheckoutContextDeclarations(
 	}
 	if modulePath == "" {
 		return 0
+	}
+	owned := func(importPath string) bool {
+		return mainModulePackage(importPath, modulePath) || nested.ownsPackage(importPath)
 	}
 	type pendingDeclaration struct {
 		obj types.Object
@@ -98,14 +106,13 @@ func mapCheckoutContextDeclarations(
 			if _, mapped := objToNode[obj]; mapped {
 				continue
 			}
-			if !mainModulePackage(obj.Pkg().Path(), modulePath) || !contextDeclarationKind(obj) {
+			if !owned(obj.Pkg().Path()) || !contextDeclarationKind(obj) {
 				continue
 			}
-			pos := fset.Position(obj.Pos())
-			relPath := relativePath(pos.Filename, paths.absRoot)
+			pos, relPath := paths.relOfPos(fset, obj.Pos())
 			if relPath == "" && !filepath.IsAbs(pos.Filename) {
 				if trimmedFiles == nil {
-					trimmedFiles = checkoutTrimmedDeclarationFiles(pkgs, paths.absRoot, modulePath)
+					trimmedFiles = checkoutTrimmedDeclarationFilesWithClosure(pkgs, closure, paths.absRoot, owned)
 				}
 				relPath = trimmedFiles[filepath.ToSlash(pos.Filename)]
 			}
@@ -158,18 +165,32 @@ func mapCheckoutContextDeclarations(
 // A local replacement can qualify; an outside replacement, unknown //line
 // target or generated file cannot acquire a checkout path by its basename.
 func checkoutTrimmedDeclarationFiles(pkgs []*packages.Package, absRoot, modulePath string) map[string]string {
+	return checkoutTrimmedDeclarationFilesWithClosure(pkgs, nil, absRoot, func(importPath string) bool {
+		return mainModulePackage(importPath, modulePath)
+	})
+}
+
+// checkoutTrimmedDeclarationFilesWithClosure is checkoutTrimmedDeclarationFiles
+// over the packages owned reports, visiting the retained closure too.
+func checkoutTrimmedDeclarationFilesWithClosure(pkgs []*packages.Package, closure map[string]*packages.Package, absRoot string, owned func(importPath string) bool) map[string]string {
 	files := make(map[string]string)
 	seen := make(map[*packages.Package]bool)
 	var visit func(*packages.Package)
 	visit = func(pkg *packages.Package) {
-		if pkg == nil || seen[pkg] {
+		if pkg == nil {
+			return
+		}
+		if cur := closure[pkg.PkgPath]; cur != nil {
+			pkg = cur
+		}
+		if seen[pkg] {
 			return
 		}
 		seen[pkg] = true
 		for _, dependency := range pkg.Imports {
 			visit(dependency)
 		}
-		if pkg.Dir == "" || !mainModulePackage(pkg.PkgPath, modulePath) {
+		if pkg.Dir == "" || !owned(pkg.PkgPath) {
 			return
 		}
 		prefix := pkg.PkgPath
@@ -195,6 +216,9 @@ func checkoutTrimmedDeclarationFiles(pkgs []*packages.Package, absRoot, modulePa
 	for _, pkg := range pkgs {
 		visit(pkg)
 	}
+	for _, pkg := range closure {
+		visit(pkg)
+	}
 	return files
 }
 
@@ -204,7 +228,7 @@ func handleFileUse(ident *ast.Ident, fset *token.FileSet, paths *graphPaths, han
 	if ident == nil || !ident.Pos().IsValid() {
 		return false
 	}
-	graphPath := paths.of(fset.Position(ident.Pos()).Filename)
+	_, graphPath := paths.ofPos(fset, ident.Pos())
 	if graphPath == "" {
 		return false
 	}

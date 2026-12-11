@@ -85,6 +85,19 @@ and native paired edit scenarios). This adds no hidden reader population.
 `--agents 4 --edit-agents 4` is the separate four-pure-reader/four-editor tail
 workload. The counts remain explicit in the report and workload hash.
 
+A workload `get_file_summary` success whose node list is present and empty (or
+null), as a busy store can answer under heavy write load, is marked
+`read_summary_empty` on its attempt. The `read.summary` tool row counts them in
+`empty_summaries`: zero when summaries were read and none was empty, absent for
+other tools and older reports. The mark never changes the RPC outcome or retries.
+
+Worktree cells (`worktrees`, and `edit-and-probe` with `--worktrees`) also split
+their latency by checkout role. `tools_by_checkout_role.primary` and
+`.worktree` repeat the workload tool rows for attempts whose session CWD is the
+primary checkout or a linked worktree. A routed linked-worktree edit-and-probe
+report adds `summary_by_checkout_role` with the same two keys: the edit summary
+for the primary route's records and for the linked routes' records.
+
 The PR smoke entry uses a versioned offered-window/drain profile. Read drains
 retain version 1. Explicit edit drains (`--pr-smoke-drain-version 2`, with
 `--pr-smoke-drain 2m`) offer work for 20 seconds, then stop new logical edits and
@@ -1032,6 +1045,68 @@ counts, `startup_restart_ready_to_first_ok_p95_ms`,
 Restart figures are unavailable unless every restart produced them, and
 `delta` compares two startup reports like any other.
 
+## Worktree admission during startup
+
+`go run ./bench/load startup-admission` is a separate command, not a
+`--scenario`. `--scenario startup` above watches what agents see while a whole
+daemon starts. This command asks a narrower question: does a new linked
+worktree of a family whose base is already published get exact answers while
+an unrelated, larger family is still warming up?
+
+Each trial builds two synthetic families in a fresh temporary directory under
+`--scratch`: a small family A and a large family B. It boots a private daemon
+and records t0, the later of boot start and A's own base becoming servable. The
+trial measures t0 to the first exact answer for A's worktree. That answer must
+be a search response bound to the worktree's catalog checkout ID that also
+contains the fixture marker. It must arrive before B's base publishes and
+before the global build gate opens. Right after it, the trial checks that B is
+still unpublished and the gate still closed. After the gate opens, a fresh
+worktree is discovered as the settled control.
+
+Two modes cover how A's base comes to exist:
+
+- `--prepare` (the default): an unmeasured preparation boot publishes A's base
+  from a separate checkout and must shut down cleanly. The measured boot then
+  discovers the worktree fresh, and t0 is boot start.
+- `--prepare=false`: A's base is published during the measured boot, and t0 is
+  its adoption, read from the catalog.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--binary` | required | Daemon binary under test |
+| `--scratch` | required | Artifact root, outside every fixture source |
+| `--repeats` | 10 | Isolated trials |
+| `--a-files` / `--b-files` | 24 / 6000 | Family A and family B corpus sizes |
+| `--functions` / `--calls` | 6 / 3 | Functions per file, callee edges per function |
+| `--timeout` | 600s | Wall-clock bound per trial |
+| `--hold-min` | 60s | Minimum time B must keep holding startup past t0 |
+| `--budget` | 10s | Maximum t0 to first exact answer |
+| `--prepare` | true | Publish A's base in a preparation boot |
+| `--keep-state` | false | Keep each trial's directory, including the fixtures |
+
+To reproduce the 9,000-file during-startup measurement, run from the repo root
+with the daemon binary to test at `./gortex`:
+
+```sh
+go run ./bench/load startup-admission --binary "$PWD/gortex" \
+  --scratch "$PWD/.scratch/admission-during" --repeats 10 \
+  --a-files 24 --b-files 9000 --prepare=false \
+  --timeout 600s --hold-min 60s --budget 10s
+```
+
+For the prepared measurement, use `--prepare=true`. For the baseline, change
+`--binary`. Use a separate scratch root for each run. The 600s timeout covers
+fixture creation and waiting for the gate to open; the first exact answer
+still has a 10s budget from t0.
+
+The JSON report goes to stdout, with one line per trial on stderr. Each trial
+records `t0_to_first_exact_ms`, `t0_to_b_base_ready_ms`, `t0_to_gate_open_ms`,
+`boot_to_gate_open_ms` (to compare warmup length between binaries regardless of
+t0) and `settled_control_exact_ms`. Its `outcome` is `ready` or the first
+failure found: `error`, `no_own_base`, `no_exact`, `over_budget`,
+`no_gate_open`, `no_hold_witness`, `not_during_hold`, `hold_too_short` or
+`no_settled_control`. Any trial that is not `ready` fails the command.
+
 ## Measurements and artifacts
 
 One JSON file contains per-operation successful p50/p95/p99/max, successful
@@ -1248,7 +1323,8 @@ than printing an unqualified verdict. It lists every comparable timing metric
 more than 15% slower, without introducing budgets or CI pass/fail lanes.
 
 `--cpu-profile 60s` records an owned loopback pprof capture during an eligible
-8-reader or primary-plus-4-linked-worktree phase (duration must fit the phase).
+8-reader, or primary-plus-4 or primary-plus-8-linked-worktree, phase (duration
+must fit the phase).
 Inspect artifacts with `go tool pprof -top -nodecount=30 profile.cpu.pprof` and
 retain the exact run JSON alongside them. Real reference/floor baselines,
 repeatability, throughput scaling, and CPU-cause attribution require measured

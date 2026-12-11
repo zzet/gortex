@@ -266,7 +266,7 @@ func (e *OrgModeExtractor) extractLink(
 		return
 	}
 
-	// Strip the optional "file:" prefix that Org uses for explicit file links.
+	explicitFile := strings.HasPrefix(target, "file:")
 	target = strings.TrimPrefix(target, "file:")
 
 	// Skip non-file schemes and pure anchors.
@@ -284,15 +284,11 @@ func (e *OrgModeExtractor) extractLink(
 		}
 	}
 
-	if target == "" || seen[target] {
+	if target == "" {
 		return
 	}
-	seen[target] = true
-
-	result.Edges = append(result.Edges, &graph.Edge{
-		From: fileID, To: "unresolved::import::" + target,
-		Kind: graph.EdgeImports, FilePath: filePath, Line: startLine(node),
-	})
+	relativeFile := explicitFile && !strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "~/")
+	emitMarkdownLink(fileID, filePath, target, startLine(node), relativeFile, seen, result)
 }
 
 var _ parser.Extractor = (*OrgModeExtractor)(nil)

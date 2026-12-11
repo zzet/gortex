@@ -19,6 +19,7 @@ import (
 
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -55,6 +56,7 @@ const maxAbandonedToolCalls = 64
 // running detached. Process-wide: the limit is about total leaked work, and a
 // wedged store affects every session at once.
 var abandonedToolCalls atomic.Int64
+var deadlineRequestSequence atomic.Uint64
 
 // AbandonedToolCalls reports how many tool handlers outran their deadline and
 // are still running. Non-zero means some subsystem is blocking — it is the
@@ -581,12 +583,19 @@ func (s *Server) runAcknowledgedEdit(ctx context.Context, req mcp.CallToolReques
 
 func (s *Server) runBoundToolHandler(ctx context.Context, req mcp.CallToolRequest, h mcpserver.ToolHandlerFunc) (*mcp.CallToolResult, error) {
 	name := req.Params.Name
+	ctx = s.withMutationPublicationStamps(ctx, name)
 	return boundHandler(s, "tool", name, (func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error))(h),
 		func(stuck int64, timeout time.Duration) (*mcp.CallToolResult, error) {
 			return mcp.NewToolResultError(busyMessage("tool calls", stuck, timeout)), nil
 		},
 		func(timeout time.Duration, note *mutationCommitNote, retained *requestViewPin) (*mcp.CallToolResult, error) {
-			return mcp.NewToolResultError(abandonedToolMessage(name, timeout, note.verdict(), retained)), nil
+			wait := indexer.PublicationWaitFrom(ctx)
+			requestID := fmt.Sprintf("%d-%d", os.Getpid(), deadlineRequestSequence.Add(1))
+			diagnostic, _ := json.Marshal(struct {
+				RequestID string `json:"request_id"`
+				indexer.PublicationWaitSnapshot
+			}{requestID, wait})
+			return mcp.NewToolResultError("request_diagnostic=" + string(diagnostic) + "\n" + abandonedToolMessage(name, timeout, note.verdict(), retained)), nil
 		},
 		func(r any) (*mcp.CallToolResult, error) {
 			return mcp.NewToolResultError(fmt.Sprintf("tool %q internal error: %v", name, r)), nil

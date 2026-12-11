@@ -179,8 +179,12 @@ func daemonFreshnessDefaultRuntimeCase(t *testing.T, baselineOnly bool, pendingC
 	// source witness is a different state and is not credited by this test.
 	baselineCtx, baselineCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer baselineCancel()
+	// The default local acknowledgement returns before relations publish, so
+	// the baseline asks for them on the edit itself, as an agent would.
 	edit := daemonFreshnessCall(t, s, baselineCtx, 10, "write_file", map[string]any{
 		"path": filepath.Join(root, "target.go"), "content": "package p\nfunc Target() int { return 2 }\n", "format": "json",
+		"require_fresh": true, "freshness_scope": "relations",
+		"wait_deadline": time.Now().Add(4 * time.Second).Format(time.RFC3339Nano),
 	})
 	receipt, ok := edit["mutation_receipt"].(string)
 	require.True(t, ok)

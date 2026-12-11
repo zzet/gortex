@@ -1,6 +1,8 @@
 package indexer
 
 import (
+	"encoding/binary"
+	"maps"
 	"sort"
 	"strings"
 
@@ -22,17 +24,37 @@ import (
 // captured resolution is pre-pointed at that target before it enters the
 // graph, so the resolver skips it and only touches genuinely-new edges.
 //
-// Correctness is conservative by construction: a shape that resolved to two
-// different targets (the key cannot tell them apart) is dropped and re-resolved
-// from scratch, and a captured target that no longer exists is ignored. The
+// Correctness is conservative by construction: a shape whose resolved edges
+// differ in target or provenance (the key cannot tell them apart: one call
+// site confirmed by a semantic pass and another left at its heuristic tier
+// share it) is dropped and re-resolved from scratch (reuseBindDiffers), and a
+// captured target that no longer exists is ignored. The
 // reuse therefore can only ever reproduce a prior resolution or fall back to
 // the full resolver — never invent a wrong target.
 
+// jsReuseScope separates bare JS/TS calls whose binding the resolver derives
+// from scope evidence the plain key does not encode. Each scoped key holds
+// only calls that resolve the same way again while that evidence is
+// unchanged; the plain key keeps everything else.
+type jsReuseScope uint8
+
+const (
+	jsScopeNone jsReuseScope = iota
+	// jsScopeExact: a bare call bound through an import or a Nuxt
+	// auto-import (JSBindingNameMeta), keyed by the caller's spelling.
+	jsScopeExact
+	// jsScopeModuleShadow: a bare call a same-file top-level declaration
+	// shadows (JSAmbientShadowMeta == JSShadowModule).
+	jsScopeModuleShadow
+)
+
 type reuseKey struct {
-	from string
-	kind graph.EdgeKind
-	recv string // receiver type for method calls; "" otherwise
-	name string // referenced identifier
+	from      string
+	kind      graph.EdgeKind
+	recv      string // receiver type for method calls; "" otherwise
+	qualifier string
+	name      string // referenced identifier (the caller's spelling for jsScopeExact)
+	jsScope   jsReuseScope
 }
 
 type reuseVal struct {
@@ -54,6 +76,11 @@ type reuseVal struct {
 	// per-file delta's change set keeps the provenance (pruneBuiltinReuse);
 	// every other caller strips it and keeps the markers.
 	semanticMeta map[string]any
+	// jsBindingName / jsBindingModule restore an exact JS/TS bind's binding
+	// evidence (JSBindingNameMeta, JSBindingModuleMeta), which the reverse
+	// module index and later export deltas read.
+	jsBindingName   string
+	jsBindingModule string
 }
 
 // reuseResolutionTag reads the provenance tag a reuse must carry —
@@ -67,6 +94,216 @@ func reuseResolutionTag(e *graph.Edge) string {
 		return res
 	}
 	return ""
+}
+
+// exactReuseResolution is the resolution tag an exact JS/TS bind carries, and
+// whether a reuse can restore it: import and Nuxt evidence, or none at all
+// (a semantic rebind). Any other tag is left to the fresh resolve.
+func exactReuseResolution(e *graph.Edge) (string, bool) {
+	res, _ := e.Meta["resolution"].(string)
+	switch res {
+	case "", "import_binding", "nuxt_auto_import":
+		return res, true
+	}
+	return "", false
+}
+
+// applyReuseJSBindingMeta restores an exact bind's binding evidence.
+func applyReuseJSBindingMeta(e *graph.Edge, v *reuseVal) {
+	if v == nil || v.jsBindingName == "" {
+		return
+	}
+	if e.Meta == nil {
+		e.Meta = map[string]any{}
+	}
+	e.Meta[graph.JSBindingNameMeta] = v.jsBindingName
+	if v.jsBindingModule != "" {
+		e.Meta[graph.JSBindingModuleMeta] = v.jsBindingModule
+	}
+}
+
+// poisonReuse marks key ambiguous; lookups then stop at it.
+func poisonReuse(reuse map[reuseKey]*reuseVal, key reuseKey) {
+	reuse[key] = nil
+}
+
+// poisonJSScopes poisons both scoped keys of a bare name.
+func poisonJSScopes(reuse map[reuseKey]*reuseVal, from string, kind graph.EdgeKind, name string) {
+	if name == "" {
+		return
+	}
+	poisonReuse(reuse, reuseKey{from: from, kind: kind, name: name, jsScope: jsScopeExact})
+	poisonReuse(reuse, reuseKey{from: from, kind: kind, name: name, jsScope: jsScopeModuleShadow})
+}
+
+// jsOtherShadow reports a lexical binding or a non-module ambient shadow:
+// scope evidence no reuse key encodes.
+func jsOtherShadow(e *graph.Edge) bool {
+	if e.Meta[graph.JSLexicalBindingMeta] != nil {
+		return true
+	}
+	ambient := e.Meta[graph.JSAmbientShadowMeta]
+	return ambient != nil && ambient != graph.JSShadowModule
+}
+
+// poisonUnresolvedJSReuseEdge records a still-pending bare JS/TS call: its
+// scoped key must stop the lookup, or a fresh pending call of the same
+// spelling would fall through to a same-named member call's target.
+func poisonUnresolvedJSReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge) {
+	if e == nil || e.Kind != graph.EdgeCalls || e.Meta == nil {
+		return
+	}
+	if e.Meta["via"] == nil {
+		if local, _ := e.Meta[graph.JSBindingNameMeta].(string); local != "" {
+			poisonReuse(reuse, reuseKey{from: e.From, kind: e.Kind, name: local, jsScope: jsScopeExact})
+		}
+	}
+	name := graph.UnresolvedName(e.To)
+	if jsOtherShadow(e) {
+		poisonJSScopes(reuse, e.From, e.Kind, name)
+		poisonJSScopes(reuse, e.From, e.Kind, stringMeta(e.Meta, graph.JSLexicalRequireLocalMeta))
+		return
+	}
+	if e.Meta[graph.JSAmbientShadowMeta] == graph.JSShadowModule && name != "" {
+		poisonReuse(reuse, reuseKey{from: e.From, kind: e.Kind, name: name, jsScope: jsScopeModuleShadow})
+	}
+}
+
+// recordReuseEdge records one resolved out-edge under its reuse keys.
+// includeSemanticMeta keeps the bind's confirmation provenance; only a
+// caller that later strips or prunes it per stage passes true.
+func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.Node, includeSemanticMeta bool) {
+	var semMeta map[string]any
+	if includeSemanticMeta {
+		semMeta = reuseSemanticMeta(e)
+	}
+	k := reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), qualifier: edgeBindingQualifier(e).reuseKey(), name: target.Name}
+	if !reusableResolvedEdge(e) {
+		poisonReuse(reuse, k) // a bound call shares the key -> never reuse
+	} else if cur, seen := reuse[k]; seen {
+		if cur != nil && reuseBindDiffers(cur, e, semMeta) {
+			poisonReuse(reuse, k) // ambiguous -> never reuse
+		}
+	} else {
+		reuse[k] = &reuseVal{
+			to: e.To, confidence: e.Confidence, confLabel: e.ConfidenceLabel,
+			origin: e.Origin, tier: e.Tier, resolution: reuseResolutionTag(e), semanticMeta: semMeta,
+		}
+	}
+	if e.Kind != graph.EdgeCalls || e.Meta == nil {
+		return
+	}
+	if jsOtherShadow(e) {
+		poisonJSScopes(reuse, e.From, e.Kind, target.Name)
+		poisonJSScopes(reuse, e.From, e.Kind, stringMeta(e.Meta, graph.JSLexicalRequireLocalMeta))
+		return
+	}
+	if e.Meta["via"] != nil {
+		// A framework-routed call (store-factory) keeps its binding name
+		// but not its binding: it never claims a scoped key.
+		return
+	}
+	if local, _ := e.Meta[graph.JSBindingNameMeta].(string); local != "" {
+		ek := reuseKey{from: e.From, kind: e.Kind, name: local, jsScope: jsScopeExact}
+		module := stringMeta(e.Meta, graph.JSBindingModuleMeta)
+		res, restorable := exactReuseResolution(e)
+		if e.CrossRepo || e.Meta[graph.JSAmbientShadowMeta] != nil || !restorable {
+			poisonReuse(reuse, ek)
+			return
+		}
+		if cur, seen := reuse[ek]; seen {
+			if cur != nil && (reuseBindDiffers(cur, e, semMeta) || cur.jsBindingModule != module || cur.resolution != res) {
+				poisonReuse(reuse, ek)
+			}
+			return
+		}
+		reuse[ek] = &reuseVal{
+			to: e.To, confidence: e.Confidence, confLabel: e.ConfidenceLabel,
+			origin: e.Origin, tier: e.Tier, resolution: res, semanticMeta: semMeta,
+			jsBindingName: local, jsBindingModule: module,
+		}
+		return
+	}
+	if e.Meta[graph.JSAmbientShadowMeta] != graph.JSShadowModule {
+		return
+	}
+	// Only the resolver's file-local function/method tier is reproduced: it
+	// outranks every cross-file tier and stamps nothing else. A const/let
+	// value callee keeps its value_callee resolution and precedence.
+	mk := reuseKey{from: e.From, kind: e.Kind, name: target.Name, jsScope: jsScopeModuleShadow}
+	res, _ := e.Meta["resolution"].(string)
+	if e.CrossRepo || edgeReceiverType(e) != "" || target.FilePath != e.FilePath || graph.IsReExportNode(target) ||
+		(target.Kind != graph.KindFunction && target.Kind != graph.KindMethod) || res != "" {
+		poisonReuse(reuse, mk)
+		return
+	}
+	if cur, seen := reuse[mk]; seen {
+		if cur != nil && reuseBindDiffers(cur, e, semMeta) {
+			poisonReuse(reuse, mk)
+		}
+		return
+	}
+	reuse[mk] = &reuseVal{
+		to: e.To, confidence: e.Confidence, confLabel: e.ConfidenceLabel,
+		origin: e.Origin, tier: e.Tier, semanticMeta: semMeta,
+	}
+}
+
+// reuseBindDiffers reports an edge whose bind a key's captured value cannot
+// stand for: another target, or the same target with other provenance
+// (confidence, label, origin, tier or the captured confirmation meta). The
+// key carries no line, so one call site confirmed by a semantic pass and
+// another left at its heuristic tier share it; reusing either bind for both
+// would move the confirmation from one site to the other.
+func reuseBindDiffers(cur *reuseVal, e *graph.Edge, semMeta map[string]any) bool {
+	return cur.to != e.To || cur.confidence != e.Confidence || cur.confLabel != e.ConfidenceLabel ||
+		cur.origin != e.Origin || cur.tier != e.Tier || !maps.Equal(cur.semanticMeta, semMeta)
+}
+
+// lookupReuseVal finds the captured resolution a freshly extracted pending
+// edge may take, or nil. A bare JS/TS call consults its scoped key first; a
+// poisoned scoped key ends the lookup rather than falling through to the
+// plain key a same-named member call shares.
+func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
+	if e == nil || !graph.IsUnresolvedTarget(e.To) || e.Meta[graph.JSLexicalBindingMeta] != nil {
+		return nil
+	}
+	ambient := e.Meta[graph.JSAmbientShadowMeta]
+	if ambient != nil && ambient != graph.JSShadowModule {
+		return nil
+	}
+	raw := graph.UnresolvedName(e.To)
+	recv := edgeReceiverType(e)
+	isBareCall := e.Kind == graph.EdgeCalls && recv == "" && (e.Meta == nil || e.Meta["via"] == nil) &&
+		raw != "" && !strings.Contains(raw, ".") && !strings.Contains(raw, "::")
+	if ambient == graph.JSShadowModule {
+		if !isBareCall {
+			return nil
+		}
+		return reuse[reuseKey{from: e.From, kind: e.Kind, name: raw, jsScope: jsScopeModuleShadow}]
+	}
+	if isBareCall {
+		if v, ok := reuse[reuseKey{from: e.From, kind: e.Kind, name: raw, jsScope: jsScopeExact}]; ok {
+			return v
+		}
+	}
+	name := reuseIdentifier(raw)
+	if name == "" {
+		return nil
+	}
+	return reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
+}
+
+// applyReuseVal points a pending edge at a captured resolution.
+func applyReuseVal(e *graph.Edge, v *reuseVal) {
+	e.To = v.to
+	e.Confidence = v.confidence
+	e.ConfidenceLabel = v.confLabel
+	e.Origin = v.origin
+	e.Tier = v.tier
+	applyReuseResolutionTag(e, v.resolution)
+	applyReuseSemanticMeta(e, v.semanticMeta)
+	applyReuseJSBindingMeta(e, v)
 }
 
 // applyReuseResolutionTag re-stamps a reused edge with its captured tag.
@@ -113,7 +350,7 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 			continue
 		}
 		for _, e := range byNode[n.ID] {
-			if reusableResolvedEdge(e) {
+			if reuseKeyClaimant(e) {
 				targetIDSet[e.To] = struct{}{}
 			}
 		}
@@ -137,30 +374,19 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 			if graph.IsUnresolvedTarget(e.To) {
 				prior := *e
 				priorUnresolved = append(priorUnresolved, &prior)
+				poisonUnresolvedJSReuseEdge(reuse, e)
 				continue
 			}
-			if !reusableResolvedEdge(e) {
+			if !reuseKeyClaimant(e) {
 				continue
 			}
 			tgt := targets[e.To]
 			if tgt == nil || tgt.Name == "" {
 				continue
 			}
-			k := reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), name: tgt.Name}
-			if cur, seen := reuse[k]; seen {
-				if cur != nil && cur.to != e.To {
-					reuse[k] = nil // ambiguous -> never reuse
-				}
-				continue
-			}
-			reuse[k] = &reuseVal{
-				to:         e.To,
-				confidence: e.Confidence,
-				confLabel:  e.ConfidenceLabel,
-				origin:     e.Origin,
-				tier:       e.Tier,
-				resolution: reuseResolutionTag(e),
-			}
+			// Neither indexFile nor the metadata refresh strips confirmation
+			// provenance, so it is not captured here.
+			recordReuseEdge(reuse, e, tgt, false)
 		}
 	}
 	return reuse, priorUnresolved, vis
@@ -187,19 +413,18 @@ func applyResolvedOutEdges(g graph.Store, edges []*graph.Edge, idx map[reuseKey]
 	// Determine the small set of captured targets actually referenced by this
 	// extraction, then check their existence once. Same-file targets are about
 	// to be re-added and deliberately do not need a store lookup.
+	type match struct {
+		edge *graph.Edge
+		val  *reuseVal
+	}
+	var matches []match
 	targetIDSet := make(map[string]struct{})
 	for _, e := range edges {
-		if e == nil || !graph.IsUnresolvedTarget(e.To) || e.Meta[graph.JSLexicalBindingMeta] != nil {
-			continue
-		}
-		name := reuseIdentifier(graph.UnresolvedName(e.To))
-		if name == "" {
-			continue
-		}
-		v := idx[reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), name: name}]
+		v := lookupReuseVal(idx, e)
 		if v == nil {
-			continue
+			continue // miss, poisoned key, or a target a global pass owns
 		}
+		matches = append(matches, match{edge: e, val: v})
 		if _, reAdded := newIDs[v.to]; !reAdded {
 			targetIDSet[v.to] = struct{}{}
 		}
@@ -213,32 +438,15 @@ func applyResolvedOutEdges(g graph.Store, edges []*graph.Edge, idx map[reuseKey]
 		existingTargets = graph.LookupExistingNodeIDs(g, targetIDs)
 	}
 	reused := 0
-	for _, e := range edges {
-		if e == nil || !graph.IsUnresolvedTarget(e.To) || e.Meta[graph.JSLexicalBindingMeta] != nil {
-			continue
-		}
-		name := reuseIdentifier(graph.UnresolvedName(e.To))
-		if name == "" {
-			continue // import/pyrel/grpc targets are owned by global passes
-		}
-		k := reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), name: name}
-		v := idx[k]
-		if v == nil {
-			continue // miss, or poisoned ambiguous key
-		}
-		if _, exists := existingTargets[v.to]; !exists {
-			if _, reAdded := newIDs[v.to]; !reAdded {
+	for _, m := range matches {
+		if _, exists := existingTargets[m.val.to]; !exists {
+			if _, reAdded := newIDs[m.val.to]; !reAdded {
 				continue // captured target genuinely deleted since the snapshot
 			}
 			// Same-file target: evicted above, re-added by AddBatch below under
 			// an identical ID — reuse its prior resolution and provenance tier.
 		}
-		e.To = v.to
-		e.Confidence = v.confidence
-		e.ConfidenceLabel = v.confLabel
-		e.Origin = v.origin
-		e.Tier = v.tier
-		applyReuseResolutionTag(e, v.resolution)
+		applyReuseVal(m.edge, m.val)
 		reused++
 	}
 	return reused
@@ -314,7 +522,7 @@ func csharpVisibilityStampForNodes(nodes []*graph.Node) csharpVisibilityStamp {
 // `global using static` until its file is next edited or the store is
 // rebuilt. The edges keep their receiver stamps and the tag, which
 // routes them straight back through their rule.
-func (idx *Indexer) restubCSharpExtensionBinds(files []string) int {
+func (idx *Indexer) restubCSharpExtensionBinds(files []string) []string {
 	var batch []graph.EdgeReindex
 	for _, f := range files {
 		nodes := idx.graph.GetFileNodes(f)
@@ -364,10 +572,7 @@ func (idx *Indexer) restubCSharpExtensionBinds(files []string) int {
 			batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 		}
 	}
-	if len(batch) > 0 {
-		idx.graph.ReindexEdges(batch)
-	}
-	return len(batch)
+	return idx.applyParkingReindexes(batch)
 }
 
 // reresolveCSharpGlobalUsingDependents re-resolves the files a
@@ -376,7 +581,7 @@ func (idx *Indexer) restubCSharpExtensionBinds(files []string) int {
 // without touching the files themselves — nothing else re-prices their
 // extension binds. Rare by nature (a Usings.cs edit), so the unit-wide
 // re-resolve is the correctness cost, not a hot path.
-func (idx *Indexer) reresolveCSharpGlobalUsingDependents(changed []string, exclude map[string]struct{}) {
+func (idx *Indexer) reresolveCSharpGlobalUsingDependents(changed []string, exclude map[string]struct{}, batch *reparsePendingEnrichmentBatch) {
 	if len(changed) == 0 {
 		return
 	}
@@ -396,7 +601,7 @@ func (idx *Indexer) reresolveCSharpGlobalUsingDependents(changed []string, exclu
 		deps = append(deps, dep)
 	}
 	sort.Strings(deps)
-	idx.restubCSharpExtensionBinds(deps)
+	batch.recordDropped(idx.restubCSharpExtensionBinds(deps))
 	// The changed files ride along so the resolve entry reconciles THEIR
 	// stamps before the dependents re-narrow. On a non-deferred save
 	// their pending edges were already resolved and they hit the
@@ -409,19 +614,39 @@ func (idx *Indexer) reresolveCSharpGlobalUsingDependents(changed []string, exclu
 		}
 	}
 	idx.observeIncrementalCatchup("resolve", resolveList)
-	idx.resolver.ResolveFilesAndIncoming(resolveList)
+	batch.recordResolveStats(idx.resolver.ResolveFilesAndIncoming(resolveList))
 }
 
+// reuseKeyClaimant reports a resolved edge whose target name claims its reuse
+// key, reusable or not. reuseKey cannot tell a bare call bound through an
+// import or a lexical scope from a same-named member call, so a bound edge that
+// is not itself reusable must still make its key ambiguous; otherwise the one
+// remaining candidate is copied onto the bound call.
+func reuseKeyClaimant(e *graph.Edge) bool {
+	return e != nil && e.To != "" && !graph.IsUnresolvedTarget(e.To) && !strings.HasPrefix(e.To, "external::")
+}
+
+// reusableResolvedEdge reports a bind the plain reuse key may carry. An exact
+// JS/TS bind or a scope-shadowed call is not: the plain key names the
+// implementation, not the caller's binding or scope, so it only poisons the
+// plain key. recordReuseEdge captures the exact and module-shadow binds under
+// their own scoped keys (jsScopeExact, jsScopeModuleShadow) instead.
 func reusableResolvedEdge(e *graph.Edge) bool {
 	if e == nil || e.To == "" {
 		return false
 	}
+	if _, exact := e.Meta[graph.JSBindingNameMeta]; exact {
+		return false // the reuse key names the implementation, not the caller's binding
+	}
+	if e.Meta[graph.JSBindingModuleMeta] != nil {
+		return false // recompute an import's reverse module key along with its target
+	}
 	if graph.IsUnresolvedTarget(e.To) || strings.HasPrefix(e.To, "external::") {
 		return false
 	}
-	// Lexical shadows and local require() bindings depend on enclosing-scope
-	// declarations that reuseKey does not encode; always re-resolve them.
-	if e.Meta[graph.JSLexicalBindingMeta] != nil {
+	// Lexical shadows, module shadows, and local require() bindings depend on
+	// enclosing-scope declarations that reuseKey does not encode; always re-resolve them.
+	if e.Meta[graph.JSLexicalBindingMeta] != nil || e.Meta[graph.JSAmbientShadowMeta] != nil {
 		return false
 	}
 	return true
@@ -450,6 +675,39 @@ func edgeReceiverType(e *graph.Edge) string {
 	return ""
 }
 
+// bindingQualifier is extractor evidence that survives resolution even after
+// an unresolved target has been replaced by a symbol ID.
+type bindingQualifier struct {
+	factory, rustPath, rustReceiver, rustReceiverExpr string
+	rustParentGlob                                    bool
+}
+
+func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
+	return bindingQualifier{
+		factory:          stringMeta(e.Meta, "receiver_expr"),
+		rustPath:         stringMeta(e.Meta, "rust_path"),
+		rustReceiver:     stringMeta(e.Meta, "rust_recv"),
+		rustReceiverExpr: stringMeta(e.Meta, "rust_recv_expr"),
+		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
+	}
+}
+
+// reuseKey keeps the ordinary map key small enough to store inline. Most
+// edges have no qualifier. For the others, each field's length preserves
+// both its boundary and any separator bytes in the original evidence.
+func (q bindingQualifier) reuseKey() string {
+	if q == (bindingQualifier{}) {
+		return ""
+	}
+	var scratch [96]byte
+	key := scratch[:0]
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr} {
+		key = binary.AppendUvarint(key, uint64(len(field)))
+		key = append(key, field...)
+	}
+	return string(key)
+}
+
 // reuseIdentifier mirrors resolver.identifierFromTarget for the reuse key:
 // it extracts the bare referenced name and returns "" for targets a dedicated
 // global pass owns (import/pyrel/grpc), so those are never reused here.
@@ -465,7 +723,8 @@ func reuseIdentifier(target string) string {
 		return ""
 	case strings.HasPrefix(target, "import::"),
 		strings.HasPrefix(target, "pyrel::"),
-		strings.HasPrefix(target, "grpc::"):
+		strings.HasPrefix(target, "grpc::"),
+		strings.HasPrefix(target, "rust_self_field/"):
 		return ""
 	}
 	return target
