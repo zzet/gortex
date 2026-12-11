@@ -3943,7 +3943,6 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// SQLite consumes it. Each destructive batch is locally key-ordered
 			// and released before the next batch.
 			const (
-				persistChunkRows     = 8192
 				persistChunkBytes    = 16 << 20
 				persistFTSChunkRows  = 2048
 				persistFTSChunkBytes = 4 << 20
