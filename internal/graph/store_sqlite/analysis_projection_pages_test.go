@@ -451,7 +451,11 @@ func TestDurableAnalysisEdgePagesUseExplicitReaderPool(t *testing.T) {
 	}
 }
 
-func TestDefaultAnalysisProjectionKeepsSingleStatementSnapshot(t *testing.T) {
+// The default node projection is still one statement whose cursor stays open
+// across yields; the default edge projection pages by kind and closes each
+// page's cursor before yielding (edgeKindPages), so the caller holds no read
+// connection while it works on an edge.
+func TestDefaultNodesLightSeqKeepsSnapshotAndEdgesLightSeqReleasesConnection(t *testing.T) {
 	s, _ := openTempStore(t)
 	stopStoreBackgroundReaders(s)
 	writeDeadCodeFixture(t, s, []int64{0}, 90)
@@ -460,7 +464,7 @@ func TestDefaultAnalysisProjectionKeepsSingleStatementSnapshot(t *testing.T) {
 		break
 	}
 	for range s.EdgesLightSeq(graph.EdgeImports) {
-		require.Equal(t, 1, s.db.Stats().InUse)
+		require.Equal(t, 0, s.db.Stats().InUse)
 		break
 	}
 }

@@ -1,6 +1,11 @@
 package store_sqlite
 
-import "github.com/zzet/gortex/internal/graph"
+import (
+	"cmp"
+	"slices"
+
+	"github.com/zzet/gortex/internal/graph"
+)
 
 // Compile-time assertion: *Store serves the meta-less kind-scoped edge scan.
 var _ graph.LightEdgeScanner = (*Store)(nil)
@@ -15,20 +20,40 @@ const edgeColsLight = `from_id, to_id, kind, file_path, line, confidence, confid
 
 // AllEdgesLight implements graph.LightEdgeScanner: a kind-scoped edge scan that
 // never decodes the meta blob. An empty kinds list scans every edge; supplying
-// only empty-string kinds matches nothing (parity with the aggregators). The
-// edges_by_kind index serves the IN filter. Meta is left nil; only the promoted
-// fields (origin/tier/confidence/confidence_label/cross_repo/line) are hydrated.
+// only empty-string kinds matches nothing (parity with the aggregators). Kinds
+// are read page by page (edgeKindPages) and returned in edge id order. Meta is
+// left nil; only the promoted fields (origin/tier/confidence/confidence_label/
+// cross_repo/line) are hydrated.
 func (s *Store) AllEdgesLight(kinds ...graph.EdgeKind) []*graph.Edge {
-	_, args := aggDedupeEdgeKinds(kinds)
-	if len(args) == 0 {
+	uniq, _ := aggDedupeEdgeKinds(kinds)
+	if len(uniq) == 0 {
 		if len(kinds) > 0 {
 			return nil // caller passed only empty kinds — nothing matches
 		}
 		return s.queryEdgesLightSQL(`SELECT `+edgeColsLight+` FROM edges WHERE view_gen = ? ORDER BY id`, s.viewGen)
 	}
-	q := `SELECT ` + edgeColsLight + ` FROM edges WHERE kind IN (` +
-		inPlaceholders(len(args)) + `) AND view_gen = ? ORDER BY id`
-	return s.queryEdgesLightSQL(q, append(args, s.viewGen)...)
+	type idEdge struct {
+		id   int64
+		edge *graph.Edge
+	}
+	var rows []idEdge
+	for _, kind := range uniq {
+		pageEdgesOfKind(s, kind, false, edgeColsLight, func(row *analysisEdgePageScanner) (idEdge, bool, error) {
+			edge, err := s.scanEdgeLight(row)
+			return idEdge{id: row.id, edge: edge}, edge != nil, err
+		}, func(row idEdge) bool {
+			rows = append(rows, row)
+			return true
+		})
+	}
+	if len(uniq) > 1 {
+		slices.SortFunc(rows, func(a, b idEdge) int { return cmp.Compare(a.id, b.id) })
+	}
+	out := make([]*graph.Edge, len(rows))
+	for i, row := range rows {
+		out[i] = row.edge
+	}
+	return out
 }
 
 // queryEdgesLightSQL is the meta-less sibling of queryEdgesSQL: it materialises

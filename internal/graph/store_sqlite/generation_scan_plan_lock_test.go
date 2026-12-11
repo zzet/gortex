@@ -14,9 +14,9 @@ import (
 // Plan locks for four reads that each turned into a scan of every edge of the
 // generation on a real store once sqlite_stat1 held some rows:
 //
-//   - baseEdgesByKindSQL (EdgesByKind on the base generation) drove from the
-//     view_gen prefix of edges_by_generation / edges_by_to instead of
-//     edges_by_kind;
+//   - EdgesByKind on the base generation drove from the view_gen prefix of
+//     edges_by_generation / edges_by_to instead of edges_by_kind (its pages,
+//     edgeKindPageSQL, now name the index);
 //   - edgeGenerationHighWaterSQL (the MAX(id) that freezes every scoped edge
 //     projection and the capability scan) was answered by a covering scan of
 //     edges_by_to;
@@ -107,9 +107,10 @@ func TestGenerationScanPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 			withReceiverPlanLockWriter(t, s, func(ctx context.Context, conn *sql.Conn) {
 				regime.apply(t, ctx, conn)
 
-				byKind := explainOnConn(t, ctx, conn, baseEdgesByKindSQL, string(graph.EdgeProvides), baseViewGeneration)
-				assertPlanShape(t, "edges_by_kind", byKind, "USING INDEX edges_by_kind (kind=?)", nil,
-					[]string{"edges_by_generation", "edges_by_to", "SCAN edges"})
+				byKind := explainOnConn(t, ctx, conn, edgeKindPageSQL(lookupEdgeCols, edgesByKindIndexName, false),
+					baseViewGeneration, string(graph.EdgeProvides), int64(0), int64(1<<40), analysisProjectionPageSize)
+				assertPlanShape(t, "edges_by_kind", byKind, "USING INDEX edges_by_kind (kind=? AND rowid>? AND rowid<?)", nil,
+					[]string{"edges_by_generation", "edges_by_to", "SCAN edges", "TEMP B-TREE"})
 
 				// A dense kind of the fixture and a kind it has no rows of.
 				for _, kind := range []graph.EdgeKind{graph.EdgeCalls, graph.EdgeExtends} {

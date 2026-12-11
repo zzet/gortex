@@ -15,10 +15,6 @@ import (
 // rows of one kind, filtered to the generation.
 func (s *Store) EdgesByKindKindFirst(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
 	return func(yield func(*graph.Edge) bool) {
-		for _, e := range s.queryEdgesSQL(baseEdgesByKindSQL, string(kind), s.viewGen) {
-			if !yield(e) {
-				return
-			}
-		}
+		s.yieldEdgesOfKind(kind, true, yield)
 	}
 }
