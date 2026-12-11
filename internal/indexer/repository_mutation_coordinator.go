@@ -1089,19 +1089,10 @@ func (idx *Indexer) coordinateRepositoryMutationSource(ctx context.Context, entr
 	return idx.coordinateRepositoryMutationPreparedSource(ctx, entry, nil, fn)
 }
 
-// Only the typed built-in point preparer can execute before the raw source
-// gate. It owns read/extract resources, never the mutating executor. All normal
-// normalization, journal, failure persistence and payload work stays below Begin.
+// Only the built-in point preparer runs extraction before the raw source
+// gate. All normalization, journaling and payload writes stay below Begin.
 func (idx *Indexer) coordinateRepositoryMutationPreparedSource(ctx context.Context, entry OutputMutationEntry, preparation *watcherPointPreparation, fn func(func(*OutputSourceContent)) error) error {
-	// External primary watcher patches carry no checkout refresh ticket. Keep
-	// their upcoming writes visible through lane admission and the read/resolve
-	// gaps between transactions, so background work cannot mistake them for an
-	// idle store. Cold indexing and other mutation entries retain their policy.
-	if entry == OutputEntryWatcherPatchGraph && fn != nil && idx.primaryWatcherWriteIntent != nil {
-		release := idx.primaryWatcherWriteIntent()
-		defer release()
-	}
-	return idx.repositoryMutations().runExclusiveFor(ctx, entry, func() error {
+	return idx.withRepositoryMutationLane(ctx, entry, fn != nil, func() error {
 		if entry == OutputEntryWatcherPatchGraph && preparation != nil && fn != nil {
 			defer preparation.release()
 			preparation.prepare(ctx)
@@ -1111,6 +1102,33 @@ func (idx *Indexer) coordinateRepositoryMutationPreparedSource(ctx context.Conte
 		}
 		return idx.withOutputGenerationSource(ctx, entry, fn)
 	})
+}
+
+// A cohort may decline before Begin. Keep the queue open until the lane is
+// acquired, but leave declined points to the ordinary point mutation door.
+func (idx *Indexer) coordinateToolPublicationCohort(ctx context.Context, preparation *toolPublicationPreparation, fn func() error) error {
+	return idx.withRepositoryMutationLane(ctx, OutputEntryWatcherPatchGraph, true, func() error {
+		eligible, err := preparation.prepare()
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil || !eligible {
+			return err
+		}
+		return idx.withOutputGeneration(ctx, OutputEntryWatcherPatchGraph, fn)
+	})
+}
+
+func (idx *Indexer) withRepositoryMutationLane(ctx context.Context, entry OutputMutationEntry, hasMutation bool, fn func() error) error {
+	// External primary watcher patches carry no checkout refresh ticket. Keep
+	// their upcoming writes visible through lane admission and the read/resolve
+	// gaps between transactions, so background work cannot mistake them for an
+	// idle store. Cold indexing and other mutation entries retain their policy.
+	if entry == OutputEntryWatcherPatchGraph && hasMutation && idx.primaryWatcherWriteIntent != nil {
+		release := idx.primaryWatcherWriteIntent()
+		defer release()
+	}
+	return idx.repositoryMutations().runExclusiveFor(ctx, entry, fn)
 }
 
 // ---------------------------------------------------------------------------

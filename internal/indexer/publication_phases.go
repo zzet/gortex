@@ -69,6 +69,9 @@ const (
 	// PublicationTicketEnqueued is the refresh ticket entering the checkout
 	// coordinator's queue.
 	PublicationTicketEnqueued PublicationPhase = "ticket_enqueued"
+	// PublicationToolCohortQueued records waiting to be considered for a shared
+	// executor. A later point fallback retains this mark; it proves no work ran.
+	PublicationToolCohortQueued PublicationPhase = "tool_cohort_queued"
 	// PublicationCycleStarted is the coordinator starting the cycle that will
 	// serve the ticket (the quiet window has closed), or the accepted canonical
 	// point attempt becoming runnable. It is not a pure debounce duration.

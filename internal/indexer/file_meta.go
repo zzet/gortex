@@ -250,6 +250,7 @@ func (b *reparsePendingEnrichmentBatch) recordCatchupErr(err error) {
 type reparsePendingEnrichmentBatch struct {
 	pointPublicationTarget    string
 	pointPublicationCommitted bool
+	watcherFileChanges        map[string]watcherFileChange
 
 	pointPreparation   *watcherPointPreparation
 	publication        *PublicationStamps // optional local canonical attempt; never a live record

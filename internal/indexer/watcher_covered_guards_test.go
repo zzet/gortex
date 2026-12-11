@@ -168,7 +168,7 @@ func TestNativeAdmissionRechecksToolOwnership(t *testing.T) {
 			if storm {
 				watcher.recordInStormEvent(path, ChangeModified, true)
 			} else {
-				require.Nil(t, watcher.scheduleMutationEnteredEvent(path, ChangeModified, nil, time.Time{}, false, true))
+				require.Nil(t, watcher.scheduleMutationEnteredEvent(path, ChangeModified, nil, time.Time{}, pointMutationNative))
 			}
 			watcher.drainHeldNative(path) // an outstanding tool keeps the hold
 			watcher.mu.Lock()

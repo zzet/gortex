@@ -354,16 +354,16 @@ func TestWatcherPointRetryRefusedResolutionActuallyReresolves(t *testing.T) {
 				executorRan = true
 			}
 		}
-		w.runPointMutationObserved(callerPath, ChangeModified, 0, 0, nil)
+		w.runPointMutationObserved(callerPath, ChangeModified, 0, 0, nil, nil)
 		assert.False(t, executorRan, "retryAttempt == 0 must short-circuit at the duplicate gate")
 
-		w.runPointMutationObserved(callerPath, ChangeModified, 0, 1, nil)
+		w.runPointMutationObserved(callerPath, ChangeModified, 0, 1, nil, nil)
 		assert.True(t, executorRan, "retryAttempt > 0 must bypass the duplicate gate without pendingResolutionRetry")
 		idx.incrementalCatchupHook = nil
 
 		// Updating tsconfig.json behind the scenes also invalidates fileMtimeMatches and rebinds on retry.
 		writeFileMk(t, configPath, `{"compilerOptions":{"paths":{"~/*":["new/*"]}}}`)
-		w.runPointMutationObserved(callerPath, ChangeModified, 0, 1, nil)
+		w.runPointMutationObserved(callerPath, ChangeModified, 0, 1, nil, nil)
 		assert.Equal(t, "new/auth.ts::useRedirect", callTargetForName(t, store, "pages/index.ts", "run"))
 		digest, err := store.TSAliasDigest(idx.repoPrefix)
 		require.NoError(t, err)
