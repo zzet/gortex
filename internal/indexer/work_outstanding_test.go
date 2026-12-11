@@ -693,3 +693,29 @@ func TestGracefulStopSettlesContractCoreBits(t *testing.T) {
 		assert.True(t, work.HasPass(graph.DeferredPassContracts))
 	})
 }
+
+// Providers switched off after a kill left enrichment owed: nothing would
+// ever run or clear that pass, so the restart drops it instead of re-arming
+// it, and counting the repository as changed, on every start.
+func TestEnrichOwedWithoutProvidersIsDropped(t *testing.T) {
+	entry, cm := workTestRepo(t)
+	store := openTestSqlite(t)
+	prior := workTestSeed(t, store, cm)
+	require.NoError(t, store.BeginRepoWork(graph.RepoWork{RepoPrefix: "repo", Kind: graph.RepoWorkDeferredPasses,
+		Passes: []string{graph.DeferredPassEnrich, graph.DeferredPassResolve}}))
+
+	result, logs := restartReconcile(t, store, cm, entry, prior)
+	route, _ := reconcileRoute(t, logs)
+	assert.Equal(t, "census_noop", route)
+	assert.Equal(t, []string{graph.DeferredPassResolve}, result.RearmedDeferredPasses)
+	work, ok := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkDeferredPasses)
+	require.True(t, ok)
+	assert.Equal(t, []string{graph.DeferredPassResolve}, work.Passes)
+
+	require.NoError(t, store.ClearRepoWorkPasses("repo", graph.RepoWorkDeferredPasses, graph.DeferredPassResolve))
+	require.NoError(t, store.BeginRepoWork(graph.RepoWork{RepoPrefix: "repo", Kind: graph.RepoWorkDeferredPasses,
+		Passes: []string{graph.DeferredPassEnrich}}))
+	result, _ = restartReconcile(t, store, cm, entry, prior)
+	assert.Empty(t, result.RearmedDeferredPasses, "an enrich-only record without providers re-armed the repository")
+	assert.Empty(t, store.RepoWork("repo"))
+}

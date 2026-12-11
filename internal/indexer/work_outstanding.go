@@ -140,13 +140,6 @@ func (idx *Indexer) resetRecoveryAttempts(target graph.Store) {
 	}
 }
 
-// semanticEnrichmentConfigured reports whether a deferred enrichment pass
-// would do anything for this repository. An enrich bit for a repository
-// without providers would never be cleared.
-func (idx *Indexer) semanticEnrichmentConfigured() bool {
-	return idx.semanticMgr != nil && idx.semanticMgr.Enabled() && idx.semanticMgr.HasProviders()
-}
-
 // deferredPassesForPublish names the passes a batch (warmup) full index
 // leaves for later: the resolve the multi-repository driver runs once for all
 // repositories, the contract pass of the registry held in memory, and the
@@ -160,7 +153,7 @@ func (idx *Indexer) deferredPassesForPublish(filesIndexed bool) []string {
 	if idx.pendingContractReg != nil {
 		passes = append(passes, graph.DeferredPassContracts)
 	}
-	if filesIndexed && idx.semanticEnrichmentConfigured() {
+	if filesIndexed && idx.semanticProvidersPresent() {
 		passes = append(passes, graph.DeferredPassEnrich)
 	}
 	return passes
@@ -402,6 +395,20 @@ func (idx *Indexer) markerRouteAtBoot() markerRoute {
 		}
 	}
 	if row, ok := graph.FindRepoWork(rows, graph.RepoWorkDeferredPasses); ok {
+		if row.HasPass(graph.DeferredPassEnrich) && !idx.semanticProvidersPresent() {
+			// Providers were switched off after the record was written.
+			// Nothing would ever run, or clear, that pass, and re-arming it
+			// would count the repository as changed on every start.
+			if err := ws.ClearRepoWorkPasses(idx.repoPrefix, graph.RepoWorkDeferredPasses, graph.DeferredPassEnrich); err != nil {
+				idx.logger.Warn("indexer: drop enrichment owed without providers failed",
+					zap.String("repo", idx.repoPrefix), zap.Error(err))
+			} else {
+				row.Passes = withoutPass(row.Passes, graph.DeferredPassEnrich)
+				if len(row.Passes) == 0 {
+					return markerRoute{}
+				}
+			}
+		}
 		if row.HasPass(graph.DeferredPassContracts) {
 			if row.RecoveryExhausted() {
 				return markerRoute{row: row, exhausted: true}
@@ -411,6 +418,17 @@ func (idx *Indexer) markerRouteAtBoot() markerRoute {
 		return markerRoute{rearm: row.Passes, row: row}
 	}
 	return markerRoute{}
+}
+
+// withoutPass returns passes without pass, in a new slice.
+func withoutPass(passes []string, pass string) []string {
+	out := make([]string, 0, len(passes))
+	for _, p := range passes {
+		if p != pass {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // logMarkerRoute reports a recovery the records chose, or the stop of one.
@@ -457,7 +475,7 @@ func (idx *Indexer) finishFirstIndexResume(ctx context.Context, rootAbs string, 
 	if deferResolve {
 		passes = append(passes, graph.DeferredPassResolve)
 	}
-	if result.FileCount > 0 && idx.semanticEnrichmentConfigured() {
+	if result.FileCount > 0 && idx.semanticProvidersPresent() {
 		passes = append(passes, graph.DeferredPassEnrich)
 	}
 	st := graph.RepoIndexState{}
