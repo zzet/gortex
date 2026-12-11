@@ -515,11 +515,13 @@ func (s *Store) beginBulkLoadLocked() (outcome, reason string) {
 	for _, idx := range bulkDroppableIndexes {
 		_, _ = conn.ExecContext(ctx, "DROP INDEX IF EXISTS "+idx.name)
 	}
-	// The lazily built file-generation index goes too (the builder restores
-	// it once the window closes); clear the presence cache first so no new
-	// reader pins it.
+	// The lazily built generation indexes go too (the builder restores
+	// them once the window closes); clear the presence caches first so no
+	// new reader pins them.
 	s.forgetFileGenerationIndex()
 	_, _ = conn.ExecContext(ctx, "DROP INDEX IF EXISTS "+edgesByFileGenerationIndexName)
+	s.forgetKindGenerationIndex()
+	_, _ = conn.ExecContext(ctx, "DROP INDEX IF EXISTS "+edgesByKindGenerationIndexName)
 
 	s.bulkConn = conn
 	s.syncBulkWindowLocked()

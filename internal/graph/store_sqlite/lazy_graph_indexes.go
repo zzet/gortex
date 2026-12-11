@@ -33,6 +33,19 @@ const (
 	edgesByFileGenerationIndexPresenceSQL = `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?)`
 )
 
+// edges_by_kind_generation serves the by-kind reads of one generation
+// (edge_kind_pages.go). edges_by_kind (kind) carries no generation, so on a
+// store that keeps many generations a kind read of one generation walks that
+// kind's rows of every generation and filters them; (kind, view_gen) seeks
+// the generation's rows of the kind directly, still in edge id order. It is
+// lazy, optional and version-neutral like edges_by_file_generation, built by
+// the same builder and dropped by a cold bulk window the same way; until it
+// exists the readers keep their edges_by_kind / edges_by_generation plans.
+const (
+	edgesByKindGenerationIndexName = "edges_by_kind_generation"
+	edgesByKindGenerationIndexDDL  = `CREATE INDEX IF NOT EXISTS edges_by_kind_generation ON edges(kind, view_gen)`
+)
+
 // maintenanceLazyIndex is the lane job kind of the lazy index build.
 const maintenanceLazyIndex maintenanceJob = "lazy_index"
 
@@ -60,39 +73,47 @@ func lazyGraphIndexesEnabled() bool {
 }
 
 // fileGenerationIndexPresent reports whether edges_by_file_generation exists.
-// Presence is cached once seen (only a cold bulk window drops the index, and
-// it clears the cache first); absence is re-probed per call (one catalog
-// lookup) so readers switch to the index as soon as the builder commits it.
 func (s *Store) fileGenerationIndexPresent() bool {
+	return s.lazyIndexPresent(edgesByFileGenerationIndexName, &s.fileGenerationIndex)
+}
+
+// kindGenerationIndexPresent reports whether edges_by_kind_generation exists.
+func (s *Store) kindGenerationIndexPresent() bool {
+	return s.lazyIndexPresent(edgesByKindGenerationIndexName, &s.kindGenerationIndex)
+}
+
+// lazyIndexPresent reports whether the lazy index name exists. Presence is
+// cached in state once seen (only a cold bulk window drops the index, and it
+// clears the cache first); absence is re-probed per call (one catalog lookup)
+// so readers switch to the index as soon as the builder commits it.
+func (s *Store) lazyIndexPresent(name string, state *atomic.Int32) bool {
 	if s.coreless() {
 		return false
 	}
-	if s.fileGenerationIndex.Load() == lazyIndexPresent {
+	if state.Load() == lazyIndexPresent {
 		return true
 	}
 	var present bool
-	if err := s.db.QueryRow(edgesByFileGenerationIndexPresenceSQL,
-		edgesByFileGenerationIndexName).Scan(&present); err != nil || !present {
+	if err := s.db.QueryRow(edgesByFileGenerationIndexPresenceSQL, name).Scan(&present); err != nil || !present {
 		return false
 	}
-	s.fileGenerationIndex.Store(lazyIndexPresent)
+	state.Store(lazyIndexPresent)
 	return true
 }
 
 // The builder already owns writeMu. Its metadata probe must use the writer
 // pool too: long readers can occupy every s.db connection and otherwise keep
 // the application's writer parked before any index work starts.
-func (s *Store) fileGenerationIndexPresentLocked(ctx context.Context) (bool, error) {
-	if s.fileGenerationIndex.Load() == lazyIndexPresent {
+func (s *Store) lazyIndexPresentLocked(ctx context.Context, name string, state *atomic.Int32) (bool, error) {
+	if state.Load() == lazyIndexPresent {
 		return true, nil
 	}
 	var present bool
-	if err := s.writerDB.QueryRowContext(ctx, edgesByFileGenerationIndexPresenceSQL,
-		edgesByFileGenerationIndexName).Scan(&present); err != nil {
-		return false, fmt.Errorf("probe lazy index %s: %w", edgesByFileGenerationIndexName, err)
+	if err := s.writerDB.QueryRowContext(ctx, edgesByFileGenerationIndexPresenceSQL, name).Scan(&present); err != nil {
+		return false, fmt.Errorf("probe lazy index %s: %w", name, err)
 	}
 	if present {
-		s.fileGenerationIndex.Store(lazyIndexPresent)
+		state.Store(lazyIndexPresent)
 	}
 	return present, nil
 }
@@ -102,6 +123,14 @@ func (s *Store) fileGenerationIndexPresentLocked(ctx context.Context) (bool, err
 func (s *Store) forgetFileGenerationIndex() {
 	if !s.coreless() {
 		s.fileGenerationIndex.Store(lazyIndexUnknown)
+	}
+}
+
+// forgetKindGenerationIndex is forgetFileGenerationIndex for
+// edges_by_kind_generation.
+func (s *Store) forgetKindGenerationIndex() {
+	if !s.coreless() {
+		s.kindGenerationIndex.Store(lazyIndexUnknown)
 	}
 }
 
@@ -128,7 +157,7 @@ type lazyIndexCounters struct {
 }
 
 // LazyIndexStats reports whether edges_by_file_generation is present and what
-// the builder did.
+// the builder did (its counters cover every lazy index it builds).
 func (s *Store) LazyIndexStats() LazyIndexStats {
 	if s.coreless() {
 		return LazyIndexStats{}
@@ -176,33 +205,56 @@ func (s *Store) runLazyIndexBuilder(done chan<- struct{}) {
 				log.Printf("store_sqlite: row counters deferred error=%q next_attempt_in=%s", err, wait)
 			}
 		}
-		if s.fileGenerationIndexPresent() {
-			continue
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		stop := make(chan struct{})
-		go func() {
-			select {
-			case <-s.stopCheckpoint:
-				cancel()
-			case <-stop:
-			}
-		}()
-		err := s.buildLazyIndexOnce(ctx)
-		close(stop)
-		cancel()
-		if err != nil {
-			log.Printf("store_sqlite: lazy index %s deferred error=%q next_attempt_in=%s", edgesByFileGenerationIndexName, err, wait)
-		}
+		s.buildMissingLazyIndexes(wait)
 	}
 }
 
-// buildLazyIndexOnce builds edges_by_file_generation once, on the maintenance
+// buildMissingLazyIndexes is one builder pass: each lazy index that is
+// missing is built, one after the other.
+func (s *Store) buildMissingLazyIndexes(wait time.Duration) {
+	if !s.fileGenerationIndexPresent() {
+		s.runLazyIndexBuild(edgesByFileGenerationIndexName, wait, s.buildLazyIndexOnce)
+	}
+	if !s.kindGenerationIndexPresent() {
+		s.runLazyIndexBuild(edgesByKindGenerationIndexName, wait, s.buildKindGenerationIndexOnce)
+	}
+}
+
+// runLazyIndexBuild runs one build, cancelled when the store closes.
+func (s *Store) runLazyIndexBuild(name string, wait time.Duration, build func(context.Context) error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := make(chan struct{})
+	go func() {
+		select {
+		case <-s.stopCheckpoint:
+			cancel()
+		case <-stop:
+		}
+	}()
+	err := build(ctx)
+	close(stop)
+	cancel()
+	if err != nil {
+		log.Printf("store_sqlite: lazy index %s deferred error=%q next_attempt_in=%s", name, err, wait)
+	}
+}
+
+// buildLazyIndexOnce builds edges_by_file_generation once.
+func (s *Store) buildLazyIndexOnce(ctx context.Context) error {
+	return s.buildLazyIndex(ctx, edgesByFileGenerationIndexName, edgesByFileGenerationIndexDDL, &s.fileGenerationIndex)
+}
+
+// buildKindGenerationIndexOnce builds edges_by_kind_generation once.
+func (s *Store) buildKindGenerationIndexOnce(ctx context.Context) error {
+	return s.buildLazyIndex(ctx, edgesByKindGenerationIndexName, edgesByKindGenerationIndexDDL, &s.kindGenerationIndex)
+}
+
+// buildLazyIndex builds one lazy index once, on the maintenance
 // lane (after the in-flight publishes and builds, so an interactive build is
 // not stalled behind it mid-write), holding the application writer. It skips
 // while a bulk window is open. The CREATE INDEX holds SQLite's write lock for
 // its whole duration; that is the one-time cost, logged with a heartbeat.
-func (s *Store) buildLazyIndexOnce(ctx context.Context) error {
+func (s *Store) buildLazyIndex(ctx context.Context, name, ddl string, state *atomic.Int32) error {
 	err := s.runMaintenance(ctx, maintenanceLazyIndex, true, func(ctx context.Context) error {
 		if err := s.writeMu.LockContext(ctx); err != nil {
 			return err
@@ -211,7 +263,7 @@ func (s *Store) buildLazyIndexOnce(ctx context.Context) error {
 		if s.bulkConn != nil {
 			return fmt.Errorf("bulk window open")
 		}
-		present, err := s.fileGenerationIndexPresentLocked(ctx)
+		present, err := s.lazyIndexPresentLocked(ctx, name, state)
 		if err != nil {
 			return err
 		}
@@ -219,7 +271,7 @@ func (s *Store) buildLazyIndexOnce(ctx context.Context) error {
 			return nil
 		}
 		started := time.Now()
-		log.Printf("store_sqlite: lazy index %s build started", edgesByFileGenerationIndexName)
+		log.Printf("store_sqlite: lazy index %s build started", name)
 		beat := make(chan struct{})
 		go func() {
 			ticker := time.NewTicker(lazyIndexHeartbeat)
@@ -229,27 +281,59 @@ func (s *Store) buildLazyIndexOnce(ctx context.Context) error {
 				case <-beat:
 					return
 				case <-ticker.C:
-					log.Printf("store_sqlite: lazy index %s building elapsed=%s", edgesByFileGenerationIndexName, time.Since(started).Round(time.Second))
+					log.Printf("store_sqlite: lazy index %s building elapsed=%s", name, time.Since(started).Round(time.Second))
 				}
 			}
 		}()
-		_, err = s.writerDB.ExecContext(ctx, edgesByFileGenerationIndexDDL)
+		err = s.createLazyIndex(ctx, name, ddl)
 		close(beat)
 		elapsed := time.Since(started)
 		if err != nil {
 			s.lazyIndex.failures.Add(1)
 			s.lazyIndex.lastError.Store(err.Error())
-			log.Printf("store_sqlite: lazy index %s build failed elapsed=%s error=%q", edgesByFileGenerationIndexName, elapsed, err)
+			log.Printf("store_sqlite: lazy index %s build failed elapsed=%s error=%q", name, elapsed, err)
 			return err
 		}
 		s.lazyIndex.builds.Add(1)
 		s.lazyIndex.lastBuildNanos.Store(int64(elapsed))
-		s.fileGenerationIndex.Store(lazyIndexPresent)
-		log.Printf("store_sqlite: lazy index %s built elapsed=%s", edgesByFileGenerationIndexName, elapsed)
+		state.Store(lazyIndexPresent)
+		log.Printf("store_sqlite: lazy index %s built elapsed=%s", name, elapsed)
 		return nil
 	})
 	if err != nil {
 		s.lazyIndex.deferrals.Add(1)
 	}
 	return err
+}
+
+// createLazyIndex runs ddl. A planner index (plannerStatsIndexProbes) gets its
+// sqlite_stat1 row in the same transaction: without one the default cost
+// model can prefer it to a more selective index that has no row either
+// (edges_by_kind_generation over edges_by_file for a read by file and kind),
+// and a connection that loads the new schema loads the row with it.
+func (s *Store) createLazyIndex(ctx context.Context, name, ddl string) error {
+	if _, planner := plannerStatsIndexProbes[name]; !planner {
+		_, err := s.writerDB.ExecContext(ctx, ddl)
+		return err
+	}
+	conn, err := s.writerDB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := preparePlannerStatsConn(ctx, conn); err != nil {
+		return err
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `ANALYZE `+quoteSQLiteIdentifier(name)); err != nil {
+		return fmt.Errorf("analyze %s: %w", name, err)
+	}
+	return tx.Commit()
 }

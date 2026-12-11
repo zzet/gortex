@@ -261,3 +261,43 @@ func TestFileGenerationIndexIsVersionNeutral(t *testing.T) {
 		t.Fatal("the store serves different rows with the index than without it")
 	}
 }
+
+// The builder builds edges_by_kind_generation beside edges_by_file_generation,
+// and a cold bulk window drops it and clears its cached presence (so no reader
+// names it inside the window) until the builder restores it.
+func TestLazyKindGenerationIndexIsBuiltAndDroppedByABulkWindow(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off") // this case runs the builder pass itself
+	s, _ := openTempStore(t)
+	inSchema := func() bool {
+		var present bool
+		if err := s.db.QueryRow(edgesByFileGenerationIndexPresenceSQL, edgesByKindGenerationIndexName).Scan(&present); err != nil { // the window holds the writer
+			t.Fatalf("probe: %v", err)
+		}
+		return present
+	}
+	if s.kindGenerationIndexPresent() || inSchema() {
+		t.Fatal("Open built edges_by_kind_generation")
+	}
+	s.buildMissingLazyIndexes(time.Second)
+	if !s.kindGenerationIndexPresent() || !s.fileGenerationIndexPresent() {
+		t.Fatal("the builder pass did not build both lazy indexes")
+	}
+
+	s.BeginBulkLoad()
+	if s.kindGenerationIndex.Load() != lazyIndexUnknown {
+		t.Fatal("the bulk window kept the cached presence")
+	}
+	if inSchema() {
+		t.Fatal("the bulk window kept edges_by_kind_generation")
+	}
+	if err := s.buildKindGenerationIndexOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "bulk window open") {
+		t.Fatalf("a build inside the bulk window = %v, want it deferred", err)
+	}
+	if err := s.FlushBulk(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	s.buildMissingLazyIndexes(time.Second)
+	if !s.kindGenerationIndexPresent() || !inSchema() {
+		t.Fatal("the builder did not restore edges_by_kind_generation after the window")
+	}
+}
