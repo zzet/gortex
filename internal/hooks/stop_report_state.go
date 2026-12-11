@@ -78,8 +78,8 @@ func stopReportPath(sessionID string) string {
 //     repo-wide contract findings are shown once until they change;
 //   - the whole report otherwise.
 //
-// An empty report clears the record, so the same change made again after a
-// commit is reported again. A session without an ID, or any state I/O
+// An empty report clears the record without taking the lock, so the same
+// change made again after a commit is reported again. A session without an ID, or any state I/O
 // failure, gets the whole report: the gate may only ever remove a repeat.
 func gateStopReport(sessionID string, report stopReport) string {
 	path := stopReportPath(sessionID)
@@ -87,12 +87,11 @@ func gateStopReport(sessionID string, report stopReport) string {
 		return report.text()
 	}
 	if report.Body == "" {
-		if _, err := os.Stat(path); err == nil {
-			if release, ok := lockStopReportDir(filepath.Dir(path)); ok {
-				_ = os.Remove(path)
-				release()
-			}
-		}
+		// No lock: a remove racing a concurrent write can only make the next
+		// report emit again, which is the direction the gate must fail in.
+		// Waiting on the lock and giving up would keep the old record, and a
+		// later identical report would then be suppressed — lost.
+		_ = os.Remove(path)
 		return ""
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

@@ -325,7 +325,9 @@ Repo-wide contract findings are shown once until they change. Two Stop
 entries for one session (user and project settings) emit one report. To turn
 the briefing off, set `GORTEX_HOOK_STOP_DIAGNOSTICS=off` (in the `env` block
 of the agent's settings file, or the shell the agent runs in). The Stop hook
-keeps resetting per-turn state and every other hook keeps working.
+keeps resetting per-turn state and every other hook keeps working. With the
+briefing off, `gortex doctor` may report the Stop hook as firing with nothing
+to say; that is expected.
 
 > **Daemon outage = per-call enforcement stands down.** Every per-call
 > surface (PreToolUse denies and graph advisories, PostToolUse follow-ups,

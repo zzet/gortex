@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/gofrs/flock"
+
 	"github.com/zzet/gortex/internal/daemon"
 )
 
@@ -371,5 +373,38 @@ func TestStopBriefingWithoutSessionIDAlwaysEmits(t *testing.T) {
 		if got := stopHook(t, srv.port(t), "", cwd); got == "" {
 			t.Fatalf("Stop %d without a session ID was silenced", i+1)
 		}
+	}
+}
+
+// Clearing the record after a clean tree must not depend on the gate's lock:
+// a clear that gave up on a held lock kept the old record, and the same edit
+// made again was then suppressed as a repeat.
+func TestStopBriefingClearIgnoresAHeldLock(t *testing.T) {
+	withSessionDir(t)
+	srv := newScriptedFakeServer(t, func(tool string, call int) string {
+		if tool != "detect_changes" {
+			return ""
+		}
+		if call == 1 {
+			return stopNoChanges
+		}
+		return stopFooChanges
+	})
+	cwd := t.TempDir()
+	if first := stopHook(t, srv.port(t), "held-a", cwd); first == "" {
+		t.Fatal("first Stop must report")
+	}
+	lock := flock.New(filepath.Join(filepath.Dir(stopReportPath("held-a")), stopReportLockName))
+	locked, err := lock.TryLock()
+	if err != nil || !locked {
+		t.Fatalf("take the gate's lock: locked=%v err=%v", locked, err)
+	}
+	clean := stopHook(t, srv.port(t), "held-a", cwd)
+	_ = lock.Close()
+	if clean != "" {
+		t.Fatalf("a clean tree must be silent:\n%s", clean)
+	}
+	if again := stopHook(t, srv.port(t), "held-a", cwd); again == "" {
+		t.Fatal("the same edit after a clean tree was suppressed because the clear could not take the lock")
 	}
 }
