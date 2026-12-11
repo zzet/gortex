@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -90,6 +91,19 @@ type parsedSignature struct {
 	Params   []string
 	Returns  []string
 	typeKeys []string // Rust grammar tokens, independent of display spelling
+	variadic bool     // Rust C variadics accept additional arguments after Params
+}
+
+func (s *parsedSignature) sameArity(other *parsedSignature) bool {
+	return len(s.Params) == len(other.Params) && s.variadic == other.variadic
+}
+
+func (s *parsedSignature) arity() string {
+	n := strconv.Itoa(len(s.Params))
+	if s.variadic {
+		return "at least " + n
+	}
+	return n
 }
 
 func (s *parsedSignature) sameParam(i int, other *parsedSignature) bool {
@@ -139,14 +153,14 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 				continue
 			}
 
-			if len(oldSig.Params) != len(newSig.Params) {
+			if !oldSig.sameArity(&newSig) {
 				result.Violations = append(result.Violations, ContractViolation{
 					SymbolID:    callerNode.ID,
 					Name:        callerNode.Name,
 					FilePath:    callerNode.FilePath,
 					Line:        callerNode.StartLine,
 					Kind:        "caller_mismatch",
-					Description: fmt.Sprintf("parameter count changed from %d to %d in %s", len(oldSig.Params), len(newSig.Params), change.SymbolID),
+					Description: fmt.Sprintf("parameter count changed from %s to %s in %s", oldSig.arity(), newSig.arity(), change.SymbolID),
 					RepoPrefix:  callerNode.RepoPrefix,
 				})
 			} else {
@@ -225,11 +239,12 @@ func (r *VerifyResult) contractSignature(node *graph.Node, sig, side string) (pa
 	if node.Language != "rust" {
 		return parseSignature(sig), true
 	}
-	shape, ok := rustparams.Parse(sig)
+	foreign, _ := node.Meta["external"].(bool)
+	shape, ok := rustparams.Parse(sig, foreign)
 	if !ok {
 		r.Errors = append(r.Errors, fmt.Sprintf("%s: %s Rust signature arity unknown", node.ID, side))
 	}
-	return parsedSignature{Params: shape.Types, typeKeys: shape.Keys}, ok
+	return parsedSignature{Params: shape.Types, typeKeys: shape.Keys, variadic: shape.Variadic}, ok
 }
 
 // checkInterfaceViolations checks if the changed symbol is a method that belongs to
@@ -284,14 +299,14 @@ func checkInterfaceViolations(g graph.Reader, engine *query.Engine, node *graph.
 						continue
 					}
 
-					if len(implSig.Params) != len(newSig.Params) {
+					if !implSig.sameArity(newSig) {
 						result.Violations = append(result.Violations, ContractViolation{
 							SymbolID:    method.ID,
 							Name:        method.Name,
 							FilePath:    method.FilePath,
 							Line:        method.StartLine,
 							Kind:        "interface_violation",
-							Description: fmt.Sprintf("implementor %s has %d params but interface method now requires %d", implNode.Name, len(implSig.Params), len(newSig.Params)),
+							Description: fmt.Sprintf("implementor %s has %s params but interface method now requires %s", implNode.Name, implSig.arity(), newSig.arity()),
 						})
 					} else {
 						for i := range implSig.Params {

@@ -479,6 +479,69 @@ func TestVerifyChanges_RustUniq(t *testing.T) {
 	require.ElementsMatch(t, callers, flagged)
 }
 
+// Use extracted metadata on the stored side, including the signature echo
+// that pr_review_context verifies without a user-supplied proposal.
+func TestVerifyChanges_RustIndexedSignatureComments(t *testing.T) {
+	const source = `fn f<T: // generic bound
+    Clone>(a: u8, // first argument
+    b: (T, [u8; r#"//  /*literal*/"#.len()])) -> Result< // return type
+    T, ()> where T: Send // where bound
+    + Sync { todo!() }`
+	g, id := indexedRustCallee(t, source, "f")
+	stored := g.GetNode(id).Meta["signature"].(string)
+	require.Contains(t, stored, "T: Send + Sync")
+	engine := query.NewEngine(g)
+	for _, sig := range []string{stored, source} {
+		r := VerifyChanges(g, engine, []SignatureChange{{SymbolID: id, NewSignature: sig}})
+		require.Empty(t, r.Errors)
+		require.True(t, r.Clean, "%+v", r.Violations)
+		require.Equal(t, 1, r.CheckedCallers)
+	}
+	r := VerifyChanges(g, engine, []SignatureChange{{SymbolID: id, NewSignature: "fn f(a: u8)"}})
+	require.Len(t, r.Violations, 1)
+	require.Contains(t, r.Violations[0].Description, "parameter count changed from 2 to 1")
+}
+
+func indexedRustCallee(t *testing.T, src, name string) (*graph.Graph, string) {
+	t.Helper()
+	const file = "lib.rs"
+	extracted, err := languages.NewRustExtractor().Extract(file, []byte(src))
+	require.NoError(t, err)
+	g := graph.New()
+	for _, n := range extracted.Nodes {
+		g.AddNode(n)
+	}
+	id := file + "::" + name
+	require.NotNil(t, g.GetNode(id))
+	g.AddNode(&graph.Node{ID: "caller", Kind: graph.KindFunction})
+	g.AddEdge(&graph.Edge{From: "caller", To: id, Kind: graph.EdgeCalls})
+	return g, id
+}
+
+func TestVerifyChanges_RustForeignVariadic(t *testing.T) {
+	const foreign = `extern "C" { fn log(fmt: *const u8, ...); fn all(...); }`
+	for _, tc := range []struct{ name, callee, proposal, mismatch string }{
+		{"unchanged", "log", `extern "C" fn log(fmt: *const u8, ...)`, ""},
+		{"zero fixed arguments", "all", `extern "C" fn all(...)`, ""},
+		{"ellipsis removed", "log", "fn log(fmt: *const u8)", "parameter count changed from at least 1 to 1"},
+		{"fixed prefix added", "log", "fn log(level: i32, fmt: *const u8, ...)", "parameter count changed from at least 1 to at least 2"},
+		{"fixed type changed", "log", "fn log(fmt: *mut u8, ...)", "parameter 1 type changed from *const u8 to *mut u8"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, id := indexedRustCallee(t, foreign, tc.callee)
+			r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: id, NewSignature: tc.proposal}})
+			require.Empty(t, r.Errors)
+			require.Equal(t, 1, r.CheckedCallers)
+			require.Equal(t, tc.mismatch == "", r.Clean)
+			if tc.mismatch != "" {
+				require.Len(t, r.Violations, 1)
+				require.Equal(t, "caller_mismatch", r.Violations[0].Kind)
+				require.Contains(t, r.Violations[0].Description, tc.mismatch)
+			}
+		})
+	}
+}
+
 func TestVerifyChanges_RustMethod(t *testing.T) {
 	const method = "lib.rs::A.run"
 	const impl = "lib.rs::B.run"

@@ -25,13 +25,15 @@ func Binding(decl *sitter.Node) (pattern, typ *sitter.Node) {
 // Shape retains the spelling of each explicit type for diagnostics, and its
 // grammar tokens for comparisons that ignore formatting and comments.
 type Shape struct {
-	Types []string
-	Keys  []string
+	Types    []string
+	Keys     []string
+	Variadic bool // Types contains only the fixed prefix
 }
 
 // Parse returns ordered explicit parameter types, or false when the signature
-// does not describe one complete, fixed-arity Rust function declaration.
-func Parse(signature string) (Shape, bool) {
+// does not describe one complete Rust function declaration. foreign identifies
+// declarations whose enclosing extern block is not part of the stored text.
+func Parse(signature string, foreign bool) (Shape, bool) {
 	sig := strings.TrimSpace(signature)
 	if sig == "" {
 		return Shape{}, false
@@ -78,11 +80,20 @@ func Parse(signature string) (Shape, bool) {
 	var shape Shape
 	for i := 0; i < int(params.ChildCount()); i++ {
 		decl := params.Child(i)
-		switch decl.Type() {
-		case "(", ")", ",", "self_parameter", "attribute_item", "line_comment", "block_comment":
+		kind := decl.Type()
+		switch kind {
+		case "(", ")", ",", "line_comment", "block_comment":
+			continue
+		}
+		if shape.Variadic {
+			return Shape{}, false // ... must be the final argument
+		}
+		switch kind {
+		case "self_parameter", "attribute_item":
 			continue
 		case "variadic_parameter":
-			return Shape{}, false // no fixed call arity (also the old fn name(...) placeholder)
+			shape.Variadic = true
+			continue
 		case "parameter":
 			_, typ := Binding(decl)
 			if typ == nil {
@@ -100,6 +111,11 @@ func Parse(signature string) (Shape, bool) {
 		}
 		shape.Types = append(shape.Types, text)
 		shape.Keys = append(shape.Keys, key)
+	}
+	// Older indexes used this exact spelling as a placeholder, regardless
+	// of the real arity. A foreign declaration supplies independent evidence.
+	if shape.Variadic && len(shape.Types) == 0 && !foreign && sig == "fn "+fn.ChildByFieldName("name").Content(src)+"(...)" {
+		return Shape{}, false
 	}
 	return shape, true
 }

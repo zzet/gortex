@@ -9,7 +9,7 @@ import (
 func TestTypeTokens(t *testing.T) {
 	parse := func(typ string) string {
 		t.Helper()
-		shape, ok := Parse("fn f(x: " + typ + ")")
+		shape, ok := Parse("fn f(x: "+typ+")", false)
 		require.True(t, ok)
 		require.Equal(t, []string{typ}, shape.Types)
 		return shape.Keys[0]
@@ -32,14 +32,14 @@ func TestParse(t *testing.T) {
 		{"fn run(self: Box<Self>, /* next */ input: PipelineData);", []string{"PipelineData"}},
 	} {
 		t.Run(tc.sig, func(t *testing.T) {
-			got, ok := Parse(tc.sig)
+			got, ok := Parse(tc.sig, false)
 			require.True(t, ok)
 			require.Equal(t, tc.types, got.Types)
 		})
 	}
-	for _, sig := range []string{"", "fn f(", "fn f(x: )", "fn f(x: T) ->", "fn f() {} fn g()", "fn f(); let x = 1;", "fn f(...)"} {
+	for _, sig := range []string{"", "fn f(", "fn f(x: )", "fn f(x: T) ->", "fn f() {} fn g()", "fn f(); let x = 1;", "fn f(...)", "extern fn bad(..., x: i32)", "extern fn bad(..., ...)"} {
 		t.Run(sig, func(t *testing.T) {
-			_, ok := Parse(sig)
+			_, ok := Parse(sig, false)
 			require.False(t, ok)
 		})
 	}
