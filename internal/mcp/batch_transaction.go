@@ -1277,6 +1277,7 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 			session.recordSymbol(plan.edit.SymbolID)
 		}
 	}
+	captureBatchHandoff(ctx, receipt, buffers)
 	s.refreshBatchGraphReleasing(ctx, state, release)
 	return state.snapshot(), nil
 }
@@ -1888,6 +1889,7 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 		})
 	}
 
+	ctx, handoff := requestBatchHandoff(ctx, req)
 	receipt, err := s.runBatchTransaction(ctx, edits, batchExecutionID(ctx, args))
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -1904,7 +1906,8 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 			fmt.Fprintf(&out, "%s %s %s\n", result.Op, target, result.Status)
 		}
 		out.WriteString(response.referenceLine())
-		return mcp.NewToolResultText(out.String()), nil
+		return handoff.attach(mcp.NewToolResultText(out.String())), nil
 	}
-	return s.respondJSONOrTOON(ctx, req, response)
+	result, err := s.respondJSONOrTOON(ctx, req, response)
+	return handoff.attach(result), err
 }

@@ -527,6 +527,17 @@ the durable transaction. The server allocates one if omitted and includes it in
 the success or `batch_transaction={...}` deadline response. Supply the ID
 before sending the edit if you need to recover from losing the entire reply.
 
+Local selective-commit clients can opt in to a private handoff with
+`params._meta["oh-my-pi.dev/committed-file-changes"] = true`. Only the call
+that actually commits receives this result metadata, even if graph publication
+is pending. It names the transaction, disk status, linked checkout (if any),
+and each changed file’s absolute path, original UTF-8 text (`before`, null for
+a creation), and before/after SHA-256 (empty for absence). Verify the original
+and the current disk bytes before recording the edit. Symlinks, non-text and
+oversized images (4 MiB each, 8 MiB total original text) are counted in
+`omitted`. Keep preimages out of tool displays and transcripts. Ordinary
+receipts, previews, failures, recovery, status and retries carry no preimages.
+
 Query the original checkout with `change` operation `receipt` and
 `options.transaction_id`, or ask for batch status without edits. Neither lookup
 writes files or admits publication. If the journal was interrupted or
