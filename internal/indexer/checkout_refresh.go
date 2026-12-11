@@ -22,10 +22,12 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
-const (
-	maxCheckoutRefreshTickets     = 1024
-	checkoutRefreshCaptureTimeout = 5 * time.Second
-)
+const maxCheckoutRefreshTickets = 1024
+
+// checkoutRefreshCaptureTimeout bounds a refresh ticket's admission: identity
+// checks, and the working-copy sample an explicit refresh is captured against.
+// A variable only so tests can shorten it.
+var checkoutRefreshCaptureTimeout = 5 * time.Second
 
 var (
 	ErrCheckoutRefreshQueueFull  = errors.New("indexer: checkout refresh ticket queue is full; retry recovery")
