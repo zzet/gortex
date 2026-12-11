@@ -111,6 +111,7 @@ func postTaskFindings(input PostTaskInput, port int) (claimCheck, briefing strin
 	}
 	return "", buildPostTaskBriefing(port, sessionScope{
 		SessionID: input.SessionID,
+		AgentID:   input.AgentID,
 		CWD:       firstNonEmpty(input.CWD, loadHookCWD()),
 	})
 }
@@ -204,9 +205,13 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 	line := fmt.Sprintf("relations: pending (detect_changes did not answer within %v)", detectChangesBudget)
 	why := ""
 	var files []string
+	var subagents []subagentAttribution
 	if changes == nil {
-		if scope.SessionID != "" && len(loadSessionState(scope.SessionID).WrittenPaths) == 0 {
-			return "", true
+		if scope.SessionID != "" {
+			st := loadSessionState(scope.SessionID)
+			if len(st.WrittenPaths) == 0 && len(st.SubagentWrittenPaths) == 0 {
+				return "", true
+			}
 		}
 	} else {
 		if line = changes.relationsLine(); line == "" {
@@ -215,10 +220,11 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 		why = " the graph is still publishing edits, so"
 		files = changes.ChangedFiles
 		if attr := attributeChanges(scope, changes); attr.Attributed {
-			if len(attr.OwnedFiles) == 0 {
+			if len(attr.OwnedFiles) == 0 && len(attr.SubagentFiles) == 0 {
 				return "", true
 			}
 			files = attr.OwnedFiles
+			subagents = attr.Subagents
 		}
 	}
 	var sb strings.Builder
@@ -234,6 +240,10 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 			}
 			fmt.Fprintf(&sb, "- `%s`\n", hookLabel(f))
 		}
+	}
+	if len(subagents) > 0 {
+		sb.WriteString("\n")
+		sb.WriteString(renderSubagentEdits(subagents))
 	}
 	return sb.String(), true
 }
@@ -294,12 +304,9 @@ func ownedRisk(port int, ownedIDs []string, treeRisk string, ownsAll bool) strin
 	return impact.Risk
 }
 
-// renderUnattributedFiles names the dirty files this session did not write, so
-// an attribution miss degrades to a mention rather than a disappearance.
-func renderUnattributedFiles(files []string, capped bool) string {
-	if len(files) == 0 {
-		return ""
-	}
+// renderAttributedFileList formats a bounded inline backtick-quoted list of
+// paths for attribution lines.
+func renderAttributedFileList(files []string) string {
 	const show = 5
 	shown := files
 	suffix := ""
@@ -311,7 +318,33 @@ func renderUnattributedFiles(files []string, capped bool) string {
 	for i, f := range shown {
 		quoted[i] = "`" + hookLabel(f) + "`"
 	}
-	out := "_Also dirty, not attributed to this session:_ " + strings.Join(quoted, ", ") + suffix + "\n"
+	return strings.Join(quoted, ", ") + suffix
+}
+
+// renderSubagentEdits lists dirty files edited by subagents spawned under this
+// parent session so the main agent sees which edits came from a subagent rather
+// than mistaking them for its own direct edits or an unrelated sibling session.
+func renderSubagentEdits(subagents []subagentAttribution) string {
+	if len(subagents) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("**Subagent edits in this session:**\n")
+	for _, sub := range subagents {
+		fmt.Fprintf(&sb, "- subagent `%s`: %s (%d symbol(s))\n",
+			hookLabel(sub.AgentID), renderAttributedFileList(sub.Files), len(sub.Symbols))
+	}
+	sb.WriteString("\n")
+	return sb.String()
+}
+
+// renderUnattributedFiles names the dirty files this session did not write, so
+// an attribution miss degrades to a mention rather than a disappearance.
+func renderUnattributedFiles(files []string, capped bool) string {
+	if len(files) == 0 {
+		return ""
+	}
+	out := "_Also dirty, not attributed to this session:_ " + renderAttributedFileList(files) + "\n"
 	if capped {
 		out += "_This session's tracked-edit set hit its cap, so some of your own edits may be listed above._\n"
 	}
@@ -347,15 +380,18 @@ func buildPostTaskBriefing(port int, scope sessionScope) string {
 	symbols := changes.ChangedSymbols
 	risk := changes.Risk
 	if attr.Attributed {
-		if len(attr.OwnedSymbols) == 0 {
+		sessionSymbols := make([]changedSymbol, 0, len(attr.OwnedSymbols)+len(attr.SubagentSymbols))
+		sessionSymbols = append(sessionSymbols, attr.OwnedSymbols...)
+		sessionSymbols = append(sessionSymbols, attr.SubagentSymbols...)
+		if len(sessionSymbols) == 0 {
 			// Every dirty file belongs to somebody else. Say nothing: Stop
 			// fires at the end of every turn, so a session reading code beside
 			// an editing sibling would otherwise get the same notice each time.
 			return ""
 		}
-		symbols = attr.OwnedSymbols
+		symbols = sessionSymbols
 		risk = ownedRisk(port, changedSymbolIDs(symbols), changes.Risk,
-			len(attr.OwnedSymbols) == len(changes.ChangedSymbols))
+			len(symbols) == len(changes.ChangedSymbols))
 	}
 
 	ids := changedSymbolIDs(symbols)
@@ -365,8 +401,18 @@ func buildPostTaskBriefing(port int, scope sessionScope) string {
 	if attr.Attributed {
 		// Only now is "post-task" a true description of the content.
 		sb.WriteString("## Gortex Post-Task Diagnostics\n\n")
-		fmt.Fprintf(&sb, "**Your edits this session:** %d symbol(s) across %d file(s) in %s — risk `%s`.\n\n",
-			len(symbols), len(attr.OwnedFiles), briefingScope(changes.Repo, changes.RepoRoot), risk)
+		if len(attr.Subagents) > 0 {
+			fmt.Fprintf(&sb, "**Your edits this session:** %d symbol(s) across %d file(s) in %s (plus %d symbol(s) across %d file(s) from subagents) — risk `%s`.\n\n",
+				len(attr.OwnedSymbols), len(attr.OwnedFiles), briefingScope(changes.Repo, changes.RepoRoot),
+				len(attr.SubagentSymbols), len(attr.SubagentFiles), risk)
+			if len(attr.OwnedFiles) > 0 {
+				fmt.Fprintf(&sb, "**Main-agent edits:** %s\n\n", renderAttributedFileList(attr.OwnedFiles))
+			}
+			sb.WriteString(renderSubagentEdits(attr.Subagents))
+		} else {
+			fmt.Fprintf(&sb, "**Your edits this session:** %d symbol(s) across %d file(s) in %s — risk `%s`.\n\n",
+				len(symbols), len(attr.OwnedFiles), briefingScope(changes.Repo, changes.RepoRoot), risk)
+		}
 		sb.WriteString(renderUnattributedFiles(attr.Unattributed, attr.Capped))
 	} else {
 		sb.WriteString("## Gortex Working-Tree Diagnostics\n\n")
@@ -467,12 +513,15 @@ func buildMutationBriefing(port int, scope sessionScope) string {
 	symbols := changes.ChangedSymbols
 	risk := changes.Risk
 	if attr.Attributed {
-		if len(attr.OwnedSymbols) == 0 {
+		sessionSymbols := make([]changedSymbol, 0, len(attr.OwnedSymbols)+len(attr.SubagentSymbols))
+		sessionSymbols = append(sessionSymbols, attr.OwnedSymbols...)
+		sessionSymbols = append(sessionSymbols, attr.SubagentSymbols...)
+		if len(sessionSymbols) == 0 {
 			return ""
 		}
-		symbols = attr.OwnedSymbols
+		symbols = sessionSymbols
 		risk = ownedRisk(port, changedSymbolIDs(symbols), changes.Risk,
-			len(attr.OwnedSymbols) == len(changes.ChangedSymbols))
+			len(symbols) == len(changes.ChangedSymbols))
 	}
 
 	ids := changedSymbolIDs(symbols)
@@ -484,10 +533,17 @@ func buildMutationBriefing(port int, scope sessionScope) string {
 	var out strings.Builder
 	out.WriteString("## Gortex mutation follow-up\n\n")
 	if attr.Attributed {
+		totalFiles := len(attr.OwnedFiles) + len(attr.SubagentFiles)
 		fmt.Fprintf(&out, "After this mutation, your session's uncommitted work is %d symbol(s) across %d file(s) "+
 			"in %s; risk `%s`. The set spans everything you have edited this session, not only the patch just "+
 			"applied.\n\n",
-			len(ids), len(attr.OwnedFiles), briefingScope(changes.Repo, changes.RepoRoot), risk)
+			len(ids), totalFiles, briefingScope(changes.Repo, changes.RepoRoot), risk)
+		if len(attr.Subagents) > 0 {
+			if len(attr.OwnedFiles) > 0 {
+				fmt.Fprintf(&out, "**Main-agent edits:** %s\n\n", renderAttributedFileList(attr.OwnedFiles))
+			}
+			out.WriteString(renderSubagentEdits(attr.Subagents))
+		}
 		out.WriteString(renderUnattributedFiles(attr.Unattributed, attr.Capped))
 	} else {
 		fmt.Fprintf(&out, "Working-tree scan after this mutation: %d symbol(s) across %d file(s) with %s in %s; "+

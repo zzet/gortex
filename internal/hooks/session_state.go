@@ -50,6 +50,13 @@ type sessionState struct {
 	// git, and a write that never landed leaves its file clean, so the
 	// stale entry cannot match anything.
 	WrittenPaths []string `json:"written_paths,omitempty"`
+	// SubagentWrittenPaths records write targets made by subagents that ran
+	// under this parent session, keyed by agent_id. Kept separate from
+	// WrittenPaths so the Stop-hook diagnostics report attributes main-agent
+	// edits and subagent edits distinctly while crediting both to the parent
+	// session. Persists across SubagentStop so the parent turn's Stop hook
+	// can still report what its subagents changed.
+	SubagentWrittenPaths map[string][]string `json:"subagent_written_paths,omitempty"`
 	// WrittenPathsTruncated records that WrittenPaths hit its cap and
 	// stopped accepting new entries, so a briefing can admit that some of
 	// this session's own edits may be missing from the attributed set.
