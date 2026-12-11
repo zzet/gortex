@@ -3188,28 +3188,50 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		fileMap[fp] = append(fileMap[fp], sym)
 	}
 
-	// Compute per-file risk
+	// Compute per-file risk under one shared call-level impact budget so total
+	// impact time stays bounded instead of renewing 3 s per changed file.
+	filePaths := make([]string, 0, len(fileMap))
+	for fp := range fileMap {
+		filePaths = append(filePaths, fp)
+	}
+	sort.Strings(filePaths)
+
+	impactCtx, cancelImpact := withDiffImpactBudget(ctx)
+	defer cancelImpact()
+
 	var groups []diffFileGroup
-	for fp, syms := range fileMap {
+	complete := true
+	for _, fp := range filePaths {
 		if err := ctx.Err(); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		// Compute risk based on blast radius of symbols in this file
-		symbolIDs := make([]string, len(syms))
-		for i, sym := range syms {
-			symbolIDs[i] = sym.ID
+		syms := fileMap[fp]
+		risk := riskUnknown
+		if impactCtx.Err() != nil {
+			complete = false
+		} else {
+			// Compute risk based on blast radius of symbols in this file
+			symbolIDs := make([]string, len(syms))
+			for i, sym := range syms {
+				symbolIDs[i] = sym.ID
+			}
+			impact, scored := diffImpactWithinBudget(impactCtx, reader, symbolIDs, communities, processes)
+			if !scored {
+				complete = false
+			} else {
+				risk = string(impact.Risk)
+			}
 		}
-		impact := diffImpactContext(ctx, reader, symbolIDs, communities, processes)
 
 		groups = append(groups, diffFileGroup{
 			FilePath: fp,
-			Risk:     string(impact.Risk),
+			Risk:     risk,
 			Symbols:  syms,
 		})
 	}
 
-	// Sort by risk (CRITICAL > HIGH > MEDIUM > LOW)
-	riskOrder := map[string]int{"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+	// Sort by risk (CRITICAL > HIGH > MEDIUM > LOW > UNKNOWN)
+	riskOrder := map[string]int{"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, riskUnknown: 4}
 	sort.Slice(groups, func(i, j int) bool {
 		ri := riskOrder[groups[i].Risk]
 		rj := riskOrder[groups[j].Risk]
@@ -3258,6 +3280,9 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		if truncated {
 			fmt.Fprintf(&b, "... truncated (%d total symbols)\n", totalSymbols)
 		}
+		if !complete {
+			b.WriteString("incomplete: impact budget exhausted; unscored files marked UNKNOWN\n")
+		}
 		return mcp.NewToolResultText(b.String()), nil
 	}
 
@@ -3266,6 +3291,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		"total_symbols": totalSymbols,
 		"total_files":   len(groups),
 		"truncated":     truncated,
+		"complete":      complete,
 	})
 }
 

@@ -77,9 +77,76 @@ func (s *Server) analysisMembershipsForNodes(ctx context.Context, nodeIDs []stri
 	return communities, processes, nil
 }
 
-// Keep the legacy traversal's three-second budget, inside the request lifetime.
+const (
+	// defaultDiffImpactBudget caps total impact-walk time for one diff-based
+	// review or detect call so per-file walks cannot multiply past one budget.
+	defaultDiffImpactBudget = 3 * time.Second
+	// diffImpactSerializeReserve leaves headroom before a caller's request
+	// deadline so callers, memberships, and response serialization finish
+	// before the outer MCP tool deadline expires.
+	diffImpactSerializeReserve = 500 * time.Millisecond
+	// riskUnknown labels files or changesets whose impact walk did not finish
+	// within the shared impact budget — never downgrade them to LOW.
+	riskUnknown = "UNKNOWN"
+)
+
+// diffImpactMaxBudget is the per-call cap for shared impact walks. Kept as a
+// package var so tests can exercise budget exhaustion without sleeping 3 s.
+var diffImpactMaxBudget = defaultDiffImpactBudget
+
+// diffImpactPhaseBudget derives one shared impact-walk budget from the request
+// deadline minus a serialization reserve, capped at maxBudget. When ctx has no
+// deadline, maxBudget is returned unchanged.
+func diffImpactPhaseBudget(ctx context.Context, maxBudget time.Duration) time.Duration {
+	if maxBudget <= 0 {
+		return 0
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return maxBudget
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return 0
+	}
+	reserve := min(diffImpactSerializeReserve, remaining/4)
+	budget := remaining - reserve
+	if budget <= 0 {
+		return 0
+	}
+	return min(budget, maxBudget)
+}
+
+// withDiffImpactBudget derives one deadline-bounded context shared across all
+// impact walks in a single tool call.
+func withDiffImpactBudget(ctx context.Context) (context.Context, context.CancelFunc) {
+	budget := diffImpactPhaseBudget(ctx, diffImpactMaxBudget)
+	if budget <= 0 {
+		walkCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		return walkCtx, cancel
+	}
+	return context.WithTimeout(ctx, budget)
+}
+
+// diffImpactWithinBudget runs one impact walk under an already-derived shared
+// call budget. Returns scored=false without starting a walk once the budget has
+// expired, or when the budget expires before the walk finishes.
+func diffImpactWithinBudget(walkCtx context.Context, reader graph.Reader, ids []string, communities *analysis.CommunityResult, processes *analysis.ProcessResult) (*analysis.ImpactResult, bool) {
+	if walkCtx.Err() != nil {
+		return nil, false
+	}
+	imp := analysis.AnalyzeImpactContext(walkCtx, reader, ids, communities, processes)
+	if walkCtx.Err() != nil {
+		return imp, false
+	}
+	return imp, true
+}
+
+// Keep the legacy traversal's three-second cap, derived from the request
+// deadline minus a serialization reserve.
 func diffImpactContext(ctx context.Context, reader graph.Reader, ids []string, communities *analysis.CommunityResult, processes *analysis.ProcessResult) *analysis.ImpactResult {
-	walkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	walkCtx, cancel := withDiffImpactBudget(ctx)
 	defer cancel()
 	return analysis.AnalyzeImpactContext(walkCtx, reader, ids, communities, processes)
 }
