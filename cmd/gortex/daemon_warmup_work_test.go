@@ -2,17 +2,22 @@ package main
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
 )
 
 func openWarmupWorkStore(t *testing.T) *store_sqlite.Store {
@@ -154,4 +159,62 @@ func TestWorkOutstandingStatusSurfaces(t *testing.T) {
 	assert.True(t, stopped)
 	assert.Equal(t, "recovery stopped", freshnessCell(repoStatus{Indexed: true,
 		WorkOutstanding: daemon.WorkOutstandingFromRows(store.RepoWork("a"), nil)}, false))
+}
+
+// warmupWorkBoot runs one startup over store: a fresh multi-indexer, as after
+// a restart, and the production warmup.
+func warmupWorkBoot(t *testing.T, store *store_sqlite.Store, cm *config.ConfigManager) *observer.ObservedLogs {
+	t.Helper()
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	core, logs := observer.New(zap.InfoLevel)
+	logger := zap.New(core)
+	idx := indexer.New(store, reg, config.Default().Index, logger)
+	mi := indexer.NewMultiIndexer(store, reg, idx.Search(), cm, logger)
+	state := &daemonState{graph: store, indexer: idx, multiIndexer: mi, configManager: cm}
+	_, _ = warmupDaemonState(state, logger, func() {})
+	require.NoError(t, mi.Close(context.Background()))
+	idx.Close()
+	return logs
+}
+
+// The startup that follows an interrupted one runs what the records say is
+// owed: a repository re-armed with its resolve is resolved and its bit
+// cleared, and a workspace record left behind joins the changed set and is
+// ended once the workspace passes finish.
+func TestWarmupRunsOwedPassesAndEndsTheRecords(t *testing.T) {
+	t.Setenv("GORTEX_PARSER_ISOLATION", "0")
+	root := t.TempDir()
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(root, "cache"))
+	repo := filepath.Join(root, "repo")
+	require.NoError(t, os.Mkdir(repo, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "main.go"),
+		[]byte("package main\nfunc Main() { helper() }\nfunc helper() {}\n"), 0o600))
+	store, err := store_sqlite.Open(filepath.Join(root, "store.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	cm, err := config.NewConfigManager(filepath.Join(root, "config.yaml"))
+	require.NoError(t, err)
+	require.NoError(t, cm.Global().AddRepo(config.RepoEntry{Path: repo}))
+
+	warmupWorkBoot(t, store, cm)
+	require.Empty(t, store.AllRepoWork(), "control: a completed startup owes nothing")
+
+	// What a startup killed after its loads, before resolve, leaves.
+	require.NoError(t, store.BeginRepoWork(graph.RepoWork{RepoPrefix: "repo", Kind: graph.RepoWorkDeferredPasses,
+		Passes: []string{graph.DeferredPassResolve}}))
+	require.NoError(t, store.BeginRepoWork(graph.RepoWork{Kind: graph.RepoWorkGlobalPasses,
+		Passes: []string{"repo"}}))
+
+	logs := warmupWorkBoot(t, store, cm)
+	assert.NotEmpty(t, logs.FilterMessage("daemon: resuming workspace passes an interrupted startup left").All())
+	reconciled := logs.FilterMessage("daemon: reconciled repo from snapshot").All()
+	require.Len(t, reconciled, 1)
+	assert.NotEqual(t, "full_retrack", reconciled[0].ContextMap()["route"], "a resolve owed needs no re-parse")
+	assert.Empty(t, store.RepoWork("repo"), "the re-armed resolve did not run or did not clear its bit")
+	_, found := globalWorkRow(t, store)
+	assert.False(t, found, "the resumed workspace record was not ended")
 }

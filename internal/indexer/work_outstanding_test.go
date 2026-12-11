@@ -794,3 +794,63 @@ func TestTransientRefusalIsNotARecoveryAttempt(t *testing.T) {
 		})
 	}
 }
+
+// dropIndexStateRow deletes the freshness row behind the store's back, as a
+// first index cut before its publish leaves it.
+func dropIndexStateRow(t *testing.T, store *store_sqlite.Store, prefix string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", store.Path()+"?_pragma=busy_timeout(5000)")
+	require.NoError(t, err)
+	_, err = db.Exec(`DELETE FROM repo_index_state WHERE repo_prefix = ?`, prefix)
+	require.NoError(t, db.Close())
+	require.NoError(t, err)
+}
+
+// A direct first index cut after it recorded some mtimes comes back through
+// the census route with a first_index record. That route must never be a
+// no-op, and its end publishes what the cut-short index never did: the
+// freshness row, the end of the record, and in batch mode the resolve owed.
+func TestFirstIndexResumeRoute(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		name := "direct"
+		if batch {
+			name = "batch"
+		}
+		t.Run(name, func(t *testing.T) {
+			entry, cm := workTestRepo(t)
+			store := openTestSqlite(t)
+			prior := workTestSeed(t, store, cm)
+			dropIndexStateRow(t, store, "repo")
+			require.NoError(t, store.BeginRepoWork(graph.RepoWork{RepoPrefix: "repo", Kind: graph.RepoWorkRetrack,
+				Phase: graph.RetrackPhaseFirstIndex}))
+
+			core, logs := observer.New(zap.InfoLevel)
+			mi := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), cm, zap.New(core))
+			if batch {
+				mi.BeginParallelBatch()
+			}
+			result, err := mi.ReconcileRepoCtx(t.Context(), entry, prior)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			route, _ := reconcileRoute(t, logs)
+			assert.NotEqual(t, "census_noop", route, "a resumed first index was served as a no-op")
+			assert.False(t, result.FullRetrack)
+
+			_, found, err := store.GetRepoIndexState("repo")
+			require.NoError(t, err)
+			assert.True(t, found, "the resume did not publish a freshness row")
+			_, retrack := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkRetrack)
+			assert.False(t, retrack, "the resume did not end the first-index record")
+			work, owes := graph.FindRepoWork(store.RepoWork("repo"), graph.RepoWorkDeferredPasses)
+			if batch {
+				require.True(t, owes, "a batch resume owes the workspace resolve")
+				assert.Equal(t, []string{graph.DeferredPassResolve}, work.Passes,
+					"no providers, so no enrichment; the contract pass is not owed again")
+				assert.Equal(t, []string{graph.DeferredPassResolve}, result.RearmedDeferredPasses)
+			} else {
+				assert.False(t, owes, "a direct resume runs its passes inline and owes none")
+				assert.Empty(t, result.RearmedDeferredPasses)
+			}
+		})
+	}
+}
