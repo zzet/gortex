@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,11 +32,16 @@ type interruptedUntrackFixture struct {
 }
 
 // newInterruptedUntrackFixture gives the untracked repository one published
-// payload generation of rows nodes and rows edges. The untrack is held pending
-// by a pinned reader, the cleanup runtime is stopped as a daemon stop stops
-// it, and only then does the reader let go — so the restart finds the journal
-// and the whole payload still in place.
+// payload generation of rows nodes and rows edges, plus baseRows nodes and
+// baseRows edges in the base corpus. The untrack is held pending by a pinned
+// reader, the cleanup runtime is stopped as a daemon stop stops it, and only
+// then does the reader let go — so the restart finds the journal, the base
+// rows, and the whole payload still in place.
 func newInterruptedUntrackFixture(t *testing.T, rows int) *interruptedUntrackFixture {
+	return newInterruptedUntrackFixtureWithBase(t, rows, 0)
+}
+
+func newInterruptedUntrackFixtureWithBase(t *testing.T, payloadRows, baseRows int) *interruptedUntrackFixture {
 	t.Helper()
 	f := newLifecycleFixture(t)
 	t.Cleanup(func() { f.close() })
@@ -51,21 +58,34 @@ func newInterruptedUntrackFixture(t *testing.T, rows int) *interruptedUntrackFix
 	goneBase, healthyBase := sentinelNode(gone.Prefix, "GoneBase"), sentinelNode(healthy.Prefix, "HealthyBase")
 	f.store.AddBatch([]*graph.Node{goneBase, healthyBase}, nil)
 
+	const batch = 5000
+	for start := 0; start < baseRows; start += batch {
+		end := min(start+batch, baseRows)
+		nodes := make([]*graph.Node, 0, end-start)
+		edges := make([]*graph.Edge, 0, end-start)
+		for i := start; i < end; i++ {
+			node := sentinelNode(gone.Prefix, fmt.Sprintf("BaseRow%d", i))
+			nodes = append(nodes, node)
+			next := sentinelNode(gone.Prefix, fmt.Sprintf("BaseRow%d", (i+1)%baseRows))
+			edges = append(edges, &graph.Edge{From: node.ID, To: next.ID, Kind: graph.EdgeCalls, FilePath: node.FilePath, Line: 1})
+		}
+		require.NoError(t, f.store.AddBatchChecked(nodes, edges))
+	}
+
 	generation, handle, err := f.store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{
 		OwnerKind: "dedicated_graph", GraphID: gone.GraphID, CheckoutID: gone.CheckoutID,
 		LayerID: "held-payload", GenerationKind: "dedicated", TreeOID: "tree", ConfigHash: "config",
 		ExtractorVersions: `{"go":"1"}`, ResolverVersion: "resolver", CreatedAt: 1,
 	})
 	require.NoError(t, err)
-	const batch = 5000
-	for start := 0; start < rows; start += batch {
-		end := min(start+batch, rows)
+	for start := 0; start < payloadRows; start += batch {
+		end := min(start+batch, payloadRows)
 		nodes := make([]*graph.Node, 0, end-start)
 		edges := make([]*graph.Edge, 0, end-start)
 		for i := start; i < end; i++ {
 			node := sentinelNode(gone.Prefix, fmt.Sprintf("Payload%d", i))
 			nodes = append(nodes, node)
-			next := sentinelNode(gone.Prefix, fmt.Sprintf("Payload%d", (i+1)%rows))
+			next := sentinelNode(gone.Prefix, fmt.Sprintf("Payload%d", (i+1)%payloadRows))
 			edges = append(edges, &graph.Edge{From: node.ID, To: next.ID, Kind: graph.EdgeCalls, FilePath: node.FilePath, Line: 1})
 		}
 		require.NoError(t, handle.AddBatchChecked(nodes, edges))
@@ -132,8 +152,9 @@ func (f *interruptedUntrackFixture) requireFinished() {
 			break
 		}
 		if time.Now().After(deadline) {
-			f.t.Fatalf("the interrupted untrack never finished: graph=%v config=%v journal=%+v",
-				graphPresent, f.configLists(f.goneRoot), f.journal())
+			resumeErr := f.lc.rec.Resume(ctx)
+			f.t.Fatalf("the interrupted untrack never finished: graph=%v config=%v resumeErr=%v journal=%+v",
+				graphPresent, f.configLists(f.goneRoot), resumeErr, f.journal())
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -222,6 +243,8 @@ func TestDeferringSeedHoldsAnInterruptedUntrackUntilReleased(t *testing.T) {
 
 	f.lc.ReleaseHeldRepositoryCleanups()
 	f.requireFinished()
+	_, hasLoad := f.mi.RepoLoadFor(f.goneRoot)
+	require.False(t, hasLoad, "the finished untrack left a load record for the untracked root")
 }
 
 // TestSeedWithoutDeferralStillFinishesAnInterruptedUntrack keeps the hold to
@@ -234,17 +257,23 @@ func TestSeedWithoutDeferralStillFinishesAnInterruptedUntrack(t *testing.T) {
 }
 
 // TestMeasureInterruptedUntrackStartup times a restart over an interrupted
-// untrack with a large payload: how long Seed takes, and how long until a
-// write to the healthy repository, issued as soon as Seed returns, completes.
+// untrack with a large payload and base corpus: how long Seed takes, how long
+// until a write to the healthy repository issued right after Seed completes,
+// and the latency of healthy-repository writes issued while the post-ready
+// delete runs (both payload retirement and base-row purge).
 // It only runs when GORTEX_MEASURE_HELD_UNTRACK_ROWS names the payload size.
 func TestMeasureInterruptedUntrackStartup(t *testing.T) {
 	rows, _ := strconv.Atoi(os.Getenv("GORTEX_MEASURE_HELD_UNTRACK_ROWS"))
 	if rows <= 0 {
 		t.Skip("set GORTEX_MEASURE_HELD_UNTRACK_ROWS to the payload size to measure")
 	}
+	baseRows, _ := strconv.Atoi(os.Getenv("GORTEX_MEASURE_HELD_UNTRACK_BASE_ROWS"))
+	if baseRows <= 0 {
+		baseRows = rows
+	}
 	built := time.Now()
-	f := newInterruptedUntrackFixture(t, rows)
-	t.Logf("fixture: %d payload nodes and edges built in %s", rows, time.Since(built).Round(time.Millisecond))
+	f := newInterruptedUntrackFixtureWithBase(t, rows, baseRows)
+	t.Logf("fixture: %d payload + %d base nodes/edges built in %s", rows, baseRows, time.Since(built).Round(time.Millisecond))
 	ctx := context.Background()
 
 	f.lc.EnableDeferredSeedRetirements()
@@ -257,6 +286,39 @@ func TestMeasureInterruptedUntrackStartup(t *testing.T) {
 	require.NotNil(t, f.store.GetNode(write.ID))
 	healthy := time.Since(started)
 
+	// Issue a bounded series of writes to the healthy repository while the
+	// deferred delete runs (spanning both payload retirement and the base-row
+	// purge) so we measure how much the delete stalls the edit path without
+	// starving PurgeRepoWithRestubsContext's payload-input witness forever.
+	stopWrites := make(chan struct{})
+	var writeMu sync.Mutex
+	var writeDurs []time.Duration
+	var writeErr error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for i := 0; i < 10; i++ {
+			select {
+			case <-stopWrites:
+				return
+			case <-ticker.C:
+			}
+			wStart := time.Now()
+			node := sentinelNode(f.healthyPrefix, fmt.Sprintf("DuringDelete%d", i))
+			err := f.store.AddBatchChecked([]*graph.Node{node}, nil)
+			dur := time.Since(wStart)
+			writeMu.Lock()
+			if err != nil && writeErr == nil {
+				writeErr = err
+			}
+			writeDurs = append(writeDurs, dur)
+			writeMu.Unlock()
+		}
+	}()
+
 	// The release exists only with the hold; the same measurement then runs
 	// against a tree without it.
 	if releaser, ok := any(f.lc).(interface{ ReleaseHeldRepositoryCleanups() }); ok {
@@ -264,6 +326,17 @@ func TestMeasureInterruptedUntrackStartup(t *testing.T) {
 	}
 	f.requireFinished()
 	finished := time.Since(started)
-	t.Logf("rows=%d seed=%s healthy_write_after_seed=%s untrack_finished=%s",
-		rows, seeded.Round(time.Millisecond), healthy.Round(time.Millisecond), finished.Round(time.Millisecond))
+	close(stopWrites)
+	wg.Wait()
+	require.NoError(t, writeErr)
+
+	slices.Sort(writeDurs)
+	var p50, maxDur time.Duration
+	if len(writeDurs) > 0 {
+		p50 = writeDurs[len(writeDurs)/2]
+		maxDur = writeDurs[len(writeDurs)-1]
+	}
+	t.Logf("payload_rows=%d base_rows=%d seed=%s healthy_write_after_seed=%s untrack_finished=%s concurrent_writes=%d write_p50=%s write_max=%s",
+		rows, baseRows, seeded.Round(time.Millisecond), healthy.Round(time.Millisecond), finished.Round(time.Millisecond),
+		len(writeDurs), p50.Round(time.Microsecond), maxDur.Round(time.Microsecond))
 }

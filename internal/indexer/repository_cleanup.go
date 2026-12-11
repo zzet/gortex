@@ -286,12 +286,14 @@ func (h cleanupHooks) BeginGraphCleanupAttempt(ctx context.Context, graphID stri
 	if len(causes) > 0 && (state.cause == "" || reconcile.ConfigRemovalAllowed(causes[0])) {
 		state.cause = causes[0]
 	}
-	keepsConfig := !reconcile.ConfigRemovalAllowed(state.cause)
+	// Keep the hold to cleanups that remove a tracked repository without a
+	// mode transition. A cleanup whose cause keeps the configuration entry is
+	// recorded again only once it finishes, and a demotion runs its own config
+	// step from resumeModeTransitions through evictRepoChecked on the same
+	// prefix lane during Seed; leave both out of the hold.
+	unhold := !reconcile.ConfigRemovalAllowed(state.cause) || state.cause == reconcile.CauseDemotion
 	state.mu.Unlock()
-	if keepsConfig {
-		// Its repository stays configured, and is recorded again only once
-		// the cleanup finishes; holding it would keep the repository out of
-		// this warmup.
+	if unhold {
 		h.l.unholdRepositoryCleanup(graphID)
 	}
 	return func() {
@@ -377,6 +379,12 @@ func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID 
 	_ = l.detachWatcherContext(ctx, state.identity.RepoPrefix)
 	finalize := l.repositoryConfigFinalizer(state.identity.RootPath, state.cause)
 	_, _, err = l.mi.purgeRepoForCleanup(ctx, state.identity.RepoPrefix, finalize)
+	if state.identity.RootPath != "" {
+		// A held startup cleanup was never registered in this process, so
+		// purgeRepoForCleanup sees nil metadata and skips forgetRepoLoad.
+		// Drop any lingering load record for its root here as a second guard.
+		l.mi.forgetRepoLoad(state.identity.RootPath)
+	}
 	if l.mi.GetMetadata(state.identity.RepoPrefix) == nil {
 		l.notifyTrackedSetChanged()
 	}

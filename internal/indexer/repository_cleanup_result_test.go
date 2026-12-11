@@ -84,13 +84,14 @@ func TestRepositoryCleanupPartialInitializationRemainsRetryable(t *testing.T) {
 }
 
 // TestRepositoryCleanupHoldOnlyCoversConfigRemovingCauses keeps the startup
-// hold to cleanups that end with the repository unconfigured. A cleanup whose
-// cause keeps the configuration entry (an availability or reconcile teardown)
-// is recorded again as soon as it finishes, so holding it would keep a still
-// configured repository out of the whole warmup.
+// hold to untracks, forgets and reload removals. A cleanup whose cause keeps
+// the configuration entry (an availability or reconcile teardown) is recorded
+// again as soon as it finishes, and a demotion runs its own config step from
+// resumeModeTransitions through evictRepoChecked during Seed; both are left
+// out of the hold.
 //
 // Revert-red: drop the unhold in BeginGraphCleanupAttempt and the kept-config
-// graph stays held.
+// or demotion graph stays held.
 func TestRepositoryCleanupHoldOnlyCoversConfigRemovingCauses(t *testing.T) {
 	for _, test := range []struct {
 		cause    string
@@ -98,6 +99,8 @@ func TestRepositoryCleanupHoldOnlyCoversConfigRemovingCauses(t *testing.T) {
 	}{
 		{reconcile.CauseUntrack, true},
 		{reconcile.CauseForget, true},
+		{reconcile.CauseReloadRemoved, true},
+		{reconcile.CauseDemotion, false},
 		{reconcile.CauseReconcileAvailability, false},
 		{reconcile.CauseReconcileRemoval, false},
 	} {
