@@ -105,9 +105,12 @@ func runPublishScript(t *testing.T, step publishStep, values map[string]string) 
 	return read(output), read(summary), err
 }
 
+// A call from release.yml runs under the caller's event, the tag push, and
+// passes the tag as the ref input just as a manual dispatch does. Only the
+// release event reads the ref from the event.
 func TestPublishPluginResolveRef(t *testing.T) {
 	resolve := findPublishStep(t, "Resolve gortex ref")
-	for _, event := range []string{"workflow_dispatch", "release"} {
+	for _, event := range []string{"workflow_dispatch", "push", "release"} {
 		t.Run(event, func(t *testing.T) {
 			for _, tc := range []struct {
 				name string
@@ -143,7 +146,7 @@ func TestPublishPluginResolveRef(t *testing.T) {
 						"DISPATCH_REF":      "unused$(>injected)",
 						"GITHUB_REF_NAME":   "unused$(>injected)",
 					}
-					if event == "workflow_dispatch" {
+					if event != "release" {
 						values["DISPATCH_REF"] = tc.ref
 					} else {
 						values["GITHUB_REF_NAME"] = tc.ref
@@ -176,4 +179,60 @@ func TestPublishPluginSummaryTreatsValuesAsData(t *testing.T) {
 			require.Equal(t, "### Publish summary\n\n- Source ref: `"+value+"`\n- Target repo: `"+value+"`\n- Content changed: `"+value+"`\n", result)
 		})
 	}
+}
+
+// release.yml starts the publish as a reusable-workflow call, which needs no
+// actions: write token, rather than dispatching it. The publish workflow keeps
+// its manual and release-event triggers.
+func TestReleaseCallsPublishPluginAsReusableWorkflow(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "release.yml"))
+	require.NoError(t, err)
+	var release struct {
+		Jobs map[string]struct {
+			Needs       yaml.Node         `yaml:"needs"`
+			Uses        string            `yaml:"uses"`
+			With        map[string]string `yaml:"with"`
+			Secrets     yaml.Node         `yaml:"secrets"`
+			Permissions map[string]string `yaml:"permissions"`
+		} `yaml:"jobs"`
+	}
+	require.NoError(t, yaml.Unmarshal(data, &release))
+	job, ok := release.Jobs["publish-claude-plugin"]
+	require.True(t, ok, "release.yml has no publish-claude-plugin job")
+	require.Equal(t, "release", job.Needs.Value)
+	require.Equal(t, "./.github/workflows/publish-claude-plugin.yml", job.Uses)
+	require.Equal(t, map[string]string{"ref": "${{ github.ref_name }}"}, job.With)
+	var secrets map[string]string
+	require.NoError(t, job.Secrets.Decode(&secrets), "pass secrets explicitly, not inherit")
+	require.Equal(t, map[string]string{"CLAUDE_PLUGIN_TOKEN": "${{ secrets.CLAUDE_PLUGIN_TOKEN }}"}, secrets)
+	require.Equal(t, map[string]string{"contents": "read"}, job.Permissions)
+	for name, other := range release.Jobs {
+		require.NotEqual(t, "write", other.Permissions["actions"], "%s asks for actions: write", name)
+	}
+
+	data, err = os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "publish-claude-plugin.yml"))
+	require.NoError(t, err)
+	var publish struct {
+		On struct {
+			Release  yaml.Node `yaml:"release"`
+			Dispatch struct {
+				Inputs map[string]struct {
+					Required bool `yaml:"required"`
+				} `yaml:"inputs"`
+			} `yaml:"workflow_dispatch"`
+			Call struct {
+				Inputs map[string]struct {
+					Required bool   `yaml:"required"`
+					Type     string `yaml:"type"`
+				} `yaml:"inputs"`
+				Secrets map[string]yaml.Node `yaml:"secrets"`
+			} `yaml:"workflow_call"`
+		} `yaml:"on"`
+	}
+	require.NoError(t, yaml.Unmarshal(data, &publish))
+	require.NotZero(t, publish.On.Release.Kind, "the release: published trigger is gone")
+	require.True(t, publish.On.Dispatch.Inputs["ref"].Required, "manual dispatch lost its ref input")
+	require.True(t, publish.On.Call.Inputs["ref"].Required, "workflow_call needs a required ref input")
+	require.Equal(t, "string", publish.On.Call.Inputs["ref"].Type)
+	require.Contains(t, publish.On.Call.Secrets, "CLAUDE_PLUGIN_TOKEN")
 }

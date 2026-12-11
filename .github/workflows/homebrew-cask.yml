@@ -29,6 +29,9 @@ on:
       - "scripts/render-cask.sh"
       - "scripts/validate-cask.sh"
 
+permissions:
+  contents: read
+
 jobs:
   validate:
     runs-on: macos-15

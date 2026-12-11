@@ -18,6 +18,9 @@ on:
       - "cmd/gortex/init*.go"
       - "internal/agents/**"
 
+permissions:
+  contents: read
+
 jobs:
   dry-run:
     runs-on: ubuntu-latest

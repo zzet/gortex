@@ -1,10 +1,10 @@
 # publish-claude-plugin syncs the generated marketplace bundle from
 # this repo to gortexhq/claude-plugin on every gortex release.
 #
-# release.yml dispatches it after each release: releases are created
-# with GITHUB_TOKEN, which does not fire the `release: published`
-# trigger below. That trigger only covers releases published without
-# GITHUB_TOKEN, such as by hand.
+# release.yml calls it as a reusable workflow after each release,
+# passing the tag as `ref`: releases are created with GITHUB_TOKEN, which
+# does not fire the `release: published` trigger below. That trigger only
+# covers releases published without GITHUB_TOKEN, such as by hand.
 #
 # How it works:
 #   1. Checkout gortex at the released tag
@@ -40,6 +40,15 @@ on:
         description: "Trusted Gortex tag or branch to publish (letters, digits, _, ., /, +, -)."
         required: true
         type: string
+  workflow_call:
+    inputs:
+      ref:
+        description: "Gortex release tag to publish."
+        required: true
+        type: string
+    secrets:
+      CLAUDE_PLUGIN_TOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -65,8 +74,11 @@ jobs:
         id: resolve
         env:
           DISPATCH_REF: ${{ inputs.ref }}
+        # Only the release event takes the ref from the event itself. A
+        # manual dispatch and a call from release.yml (whose event is the
+        # tag push) both pass it as the `ref` input.
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+          if [ "$GITHUB_EVENT_NAME" != "release" ]; then
             REF="$DISPATCH_REF"
           else
             REF="$GITHUB_REF_NAME"
