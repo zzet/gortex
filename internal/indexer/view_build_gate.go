@@ -297,11 +297,15 @@ func (g *ViewBuildGate) Acquire(ctx context.Context, priority ViewBuildPriority)
 }
 
 // AcquirePromotable is Acquire with a coalesced demand signal. A signal promotes
-// a queued background waiter to the interactive tail; it never preempts an
-// active build. If the interactive queue is full, the waiter retains its
-// background place and promotion is retried as capacity becomes available.
-// Demand is consumed under the gate mutex before admission decisions; queue
-// statistics may still classify it as background until that scheduling point.
+// a queued background waiter to the interactive tail and, once consumed by
+// PromoteDemanded or the next scheduling point, asks an armed yieldable
+// background holder to yield (NoteYieldable); it never interrupts a holder that
+// has not armed a yield or has withdrawn it. If the interactive queue is full,
+// the waiter retains its background place and promotion is retried as capacity
+// becomes available.
+// Demand is consumed under the gate mutex when PromoteDemanded runs or before
+// admission decisions; without PromoteDemanded, queue statistics may still
+// classify it as background until that scheduling point.
 // The caller owns demand; a buffered channel of capacity one coalesces signals.
 func (g *ViewBuildGate) AcquirePromotable(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}) (func(), error) {
 	return g.AcquireRanked(ctx, priority, demand, nil)
@@ -511,7 +515,7 @@ func (g *ViewBuildGate) PromoteDemanded() {
 		return
 	}
 	g.mu.Lock()
-	g.promoteDemandedLocked()
+	g.grantNextLocked()
 	g.mu.Unlock()
 }
 

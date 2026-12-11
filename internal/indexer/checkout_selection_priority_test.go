@@ -115,8 +115,9 @@ func TestCheckoutSelectionPromotesExistingQueuedCoordinator(t *testing.T) {
 			if len(selected.signal) != 0 {
 				t.Fatal("selection reset the coordinator debounce signal")
 			}
-			// Gate promotion is applied atomically when deciding the next grant;
-			// transient queue counters need not change before this release.
+			// ActivateCheckout calls PromoteDemanded, moving the selected cycle
+			// into the interactive queue immediately before release.
+			awaitCheckoutSelectionQueues(t, gate, 1, 1)
 			release()
 			awaitCheckoutSelectionName(t, entered, "selected")
 
