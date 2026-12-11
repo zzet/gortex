@@ -194,6 +194,7 @@ func TestReleaseCallsPublishPluginAsReusableWorkflow(t *testing.T) {
 			With        map[string]string `yaml:"with"`
 			Secrets     yaml.Node         `yaml:"secrets"`
 			Permissions map[string]string `yaml:"permissions"`
+			Concurrency yaml.Node         `yaml:"concurrency"`
 		} `yaml:"jobs"`
 	}
 	require.NoError(t, yaml.Unmarshal(data, &release))
@@ -206,6 +207,7 @@ func TestReleaseCallsPublishPluginAsReusableWorkflow(t *testing.T) {
 	require.NoError(t, job.Secrets.Decode(&secrets), "pass secrets explicitly, not inherit")
 	require.Equal(t, map[string]string{"CLAUDE_PLUGIN_TOKEN": "${{ secrets.CLAUDE_PLUGIN_TOKEN }}"}, secrets)
 	require.Equal(t, map[string]string{"contents": "read"}, job.Permissions)
+	require.Zero(t, job.Concurrency.Kind, "a caller sharing the publish group would cancel or block its own call")
 	for name, other := range release.Jobs {
 		require.NotEqual(t, "write", other.Permissions["actions"], "%s asks for actions: write", name)
 	}
@@ -228,6 +230,13 @@ func TestReleaseCallsPublishPluginAsReusableWorkflow(t *testing.T) {
 				Secrets map[string]yaml.Node `yaml:"secrets"`
 			} `yaml:"workflow_call"`
 		} `yaml:"on"`
+		Concurrency yaml.Node `yaml:"concurrency"`
+		Jobs        map[string]struct {
+			Concurrency struct {
+				Group  string `yaml:"group"`
+				Cancel bool   `yaml:"cancel-in-progress"`
+			} `yaml:"concurrency"`
+		} `yaml:"jobs"`
 	}
 	require.NoError(t, yaml.Unmarshal(data, &publish))
 	require.NotZero(t, publish.On.Release.Kind, "the release: published trigger is gone")
@@ -235,4 +244,9 @@ func TestReleaseCallsPublishPluginAsReusableWorkflow(t *testing.T) {
 	require.True(t, publish.On.Call.Inputs["ref"].Required, "workflow_call needs a required ref input")
 	require.Equal(t, "string", publish.On.Call.Inputs["ref"].Type)
 	require.Contains(t, publish.On.Call.Secrets, "CLAUDE_PLUGIN_TOKEN")
+	// Publishes serialise on the job, the documented concurrency form inside
+	// a called workflow, so manual, release-event and called runs share it.
+	require.Zero(t, publish.Concurrency.Kind, "keep the publish group on the job")
+	require.Equal(t, "publish-claude-plugin", publish.Jobs["publish"].Concurrency.Group)
+	require.False(t, publish.Jobs["publish"].Concurrency.Cancel)
 }

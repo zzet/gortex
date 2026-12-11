@@ -53,15 +53,19 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  # Serialise publishes; two concurrent runs against the same target
-  # repo would race on the push.
-  group: publish-claude-plugin
-  cancel-in-progress: false
-
 jobs:
   publish:
     runs-on: ubuntu-latest
+
+    # Serialise publishes; two concurrent runs against the same target
+    # repo would race on the push. The group sits on the job, not the
+    # workflow, so it also applies when release.yml calls this workflow:
+    # job-level concurrency is the documented form inside a called
+    # workflow. The caller job must never use the same group, or the call
+    # cancels or blocks itself.
+    concurrency:
+      group: publish-claude-plugin
+      cancel-in-progress: false
 
     env:
       PLUGIN_REPO: gortexhq/claude-plugin
