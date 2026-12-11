@@ -18,11 +18,16 @@ import "github.com/zzet/gortex/internal/graph"
 // with view_gen kept out of index selection ("+view_gen": with view_gen
 // usable the planner can seek the generation's prefix of edges_by_generation
 // or edges_by_to and read every edge of the generation to find one kind); a
-// derived generation reads its own rows through edges_by_generation. Either index can be missing
-// (edges_by_kind is dropped inside a cold bulk window, edges_by_generation is
-// optional), and INDEXED BY a missing index fails the statement, so a missing
-// index is never named: the read is left to the planner, and a page that
-// finds its index dropped since the probe is read again unhinted.
+// derived generation reads its own rows through edges_by_generation. Once the
+// lazy edges_by_kind_generation exists every read seeks (kind, view_gen)
+// instead: only the generation's rows of the kind, already in id order. Any of
+// the three can be missing (edges_by_kind and edges_by_kind_generation are
+// dropped inside a cold bulk window, edges_by_generation is optional, and the
+// lazy index may not be built yet), and INDEXED BY a missing index fails the
+// statement, so a missing index is never named. A page that finds
+// edges_by_kind_generation dropped since the probe forgets it and takes the
+// plan the call would have had without it; one that finds that index dropped
+// too is read again unhinted.
 type edgeKindPages struct {
 	s               *Store
 	generationFirst bool
@@ -35,11 +40,10 @@ type edgeKindPages struct {
 func (s *Store) newEdgeKindPages(kindFirst bool) (edgeKindPages, bool) {
 	p := edgeKindPages{s: s, generationFirst: !kindFirst && s.viewGen > baseViewGeneration}
 	generationIndexed := s.edgeGenerationIndexPresent()
-	switch {
-	case p.generationFirst && generationIndexed:
-		p.hint = edgesByGenerationIndexName
-	case !p.generationFirst && s.edgeKindIndexPresent():
-		p.hint = edgesByKindIndexName
+	if s.kindGenerationIndexPresent() {
+		p.hint = edgesByKindGenerationIndexName
+	} else {
+		p.hint = p.fallbackHint(generationIndexed)
 	}
 	err := s.db.QueryRow(edgeGenerationHighWaterSQL(generationIndexed), s.viewGen).Scan(&p.high)
 	if isNoSuchIndexErr(err) {
@@ -52,12 +56,27 @@ func (s *Store) newEdgeKindPages(kindFirst bool) (edgeKindPages, bool) {
 	return p, p.high > 0
 }
 
+// fallbackHint is the index a read names without edges_by_kind_generation,
+// or "" when that index is missing too.
+func (p *edgeKindPages) fallbackHint(generationIndexed bool) string {
+	switch {
+	case p.generationFirst && generationIndexed:
+		return edgesByGenerationIndexName
+	case !p.generationFirst && p.s.edgeKindIndexPresent():
+		return edgesByKindIndexName
+	}
+	return ""
+}
+
 // edgeKindPageSQL is one page of one kind: the rows with id in (?, ?] in id
 // order. Its parameters are the generation, the kind, the bounds and the
 // limit, in that order, whatever the access path.
 func edgeKindPageSQL(cols, hint string, generationFirst bool) string {
 	generation := `+view_gen = ?`
-	if generationFirst {
+	switch {
+	case hint == edgesByKindGenerationIndexName:
+		generation = `view_gen = ?`
+	case generationFirst:
 		generation = `view_gen > 0 AND view_gen = ?`
 	}
 	source := `edges`
@@ -73,6 +92,11 @@ func edgeKindPageSQL(cols, hint string, generationFirst bool) string {
 func (p *edgeKindPages) page(kind graph.EdgeKind, cols string, after int64, scan func(*analysisEdgePageScanner) error) (int64, int, error) {
 	args := []any{p.s.viewGen, string(kind), after, p.high, analysisProjectionPageSize}
 	rows, err := p.s.db.Query(edgeKindPageSQL(cols, p.hint, p.generationFirst), args...)
+	if isNoSuchIndexErr(err) && p.hint == edgesByKindGenerationIndexName {
+		p.s.forgetKindGenerationIndex()
+		p.hint = p.fallbackHint(p.s.edgeGenerationIndexPresent())
+		rows, err = p.s.db.Query(edgeKindPageSQL(cols, p.hint, p.generationFirst), args...)
+	}
 	if isNoSuchIndexErr(err) && p.hint != "" {
 		p.hint = ""
 		rows, err = p.s.db.Query(edgeKindPageSQL(cols, p.hint, p.generationFirst), args...)

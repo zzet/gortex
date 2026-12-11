@@ -232,6 +232,56 @@ func TestEdgeKindPageRereadsUnhintedWhenItsIndexIsGone(t *testing.T) {
 	}
 }
 
+// edges_by_kind_generation dropped under a reader that has its presence
+// cached (dropped before the call without the cache cleared, or between two
+// pages): the page that finds it gone forgets it and is read through the
+// plan the call has without it, with the same rows.
+func TestEdgeKindReadersFallBackWhenTheKindGenerationIndexIsGone(t *testing.T) {
+	s := edgeKindPagesFixture(t)
+	for _, when := range []string{"before_the_call", "between_pages"} {
+		for _, h := range []*Store{
+			s, s.AtGeneration(edgeKindPagesDerived),
+			s.BindAnalysisPages().(*Store), s.AtGeneration(edgeKindPagesDerived).BindAnalysisPages().(*Store),
+		} {
+			for _, reader := range edgeKindReaders() {
+				mode := "default"
+				if h.analysisPaged {
+					mode = "paged"
+				}
+				if when == "between_pages" && (!h.analysisPaged || reader.name == "EdgesLightSeq") {
+					continue
+				}
+				t.Run(fmt.Sprintf("%s/%s/gen%d/%s", when, mode, h.viewGen, reader.name), func(t *testing.T) {
+					_, err := s.writerDB.Exec(edgesByKindGenerationIndexDDL)
+					require.NoError(t, err)
+					require.True(t, s.kindGenerationIndexPresent())
+					drop := func() {
+						_, err := s.writerDB.Exec(`DROP INDEX ` + edgesByKindGenerationIndexName)
+						require.NoError(t, err)
+					}
+					if when == "before_the_call" {
+						drop()
+					}
+					var got []string
+					require.NotPanics(t, func() {
+						reader.read(h, func(from string) {
+							if when == "between_pages" && len(got) == 0 && reader.name != "AllEdgesLight" {
+								drop()
+							}
+							got = append(got, from)
+						})
+					})
+					require.Equal(t, edgeKindPagesWant(h), got)
+					if (when == "before_the_call" && !(h.analysisPaged && reader.name == "EdgesLightSeq")) || (when == "between_pages" && reader.name != "AllEdgesLight") {
+						require.Equal(t, lazyIndexUnknown, s.kindGenerationIndex.Load(), "the reader did not forget the dropped index")
+					}
+					s.forgetKindGenerationIndex()
+				})
+			}
+		}
+	}
+}
+
 // An edge rewritten by delete and insert after it was yielded comes back with
 // a larger id; on a BindAnalysisPages handle the call's high-water mark keeps
 // it from being yielded twice.
@@ -271,8 +321,10 @@ func TestEdgeKindReadersYieldARewrittenEdgeOnce(t *testing.T) {
 // state, reads the kind through edges_by_kind on the base generation and the
 // generation's own rows through edges_by_generation on a derived generation
 // (EdgesByKindKindFirst and the census read kind first there too), in id
-// order without a sort. With the index gone the read falls back to the planner
-// and still never sorts or scans the table.
+// order without a sort. Once edges_by_kind_generation exists every reader on
+// every generation seeks (kind, view_gen) through it instead. With the index
+// gone the read falls back to the planner and still never sorts or scans the
+// table.
 func TestEdgeKindReaderPlansLocked(t *testing.T) {
 	s := edgeKindPagesFixture(t)
 	_, _, _ = keyListGraph(t, s, 200)
@@ -290,34 +342,46 @@ func TestEdgeKindReaderPlansLocked(t *testing.T) {
 		reader.read(h, func(string) {})
 		return slices.Compact(qs)
 	}
-	for _, state := range keyListStatsStates(func(t *testing.T, s *Store) {
-		_, err := s.writerDB.Exec("ANALYZE")
-		require.NoError(t, err)
-	}) {
-		t.Run(state.name, func(t *testing.T) {
-			state.apply(t, s)
-			for _, h := range []*Store{s.BindAnalysisPages().(*Store), s.AtGeneration(edgeKindPagesDerived).BindAnalysisPages().(*Store)} {
-				for _, reader := range edgeKindReaders() {
-					if reader.name == "EdgesLightSeq" {
-						// BindAnalysisPages routes EdgesLightSeq through edgesLightSeqPages
-						// (covered by analysis_projection_pages_test.go).
-						continue
-					}
-					want := "USING INDEX edges_by_kind (kind=? AND rowid>? AND rowid<?)"
-					if h.viewGen != baseViewGeneration && reader.name != "EdgesByKindKindFirst" && reader.name != "FrameworkCensusEdgesSeq" {
-						want = "USING INDEX edges_by_generation (view_gen=? AND id>? AND id<?)"
-					}
-					used := statements(h, reader)
-					require.NotEmpty(t, used, "%s gen%d issued no page statement", reader.name, h.viewGen)
-					for _, q := range used {
-						plan := planOfUnbound(t, s, q)
-						require.Contains(t, plan, want, "%s gen%d: %s", reader.name, h.viewGen, plan)
-						require.NotContains(t, plan, "TEMP B-TREE", "%s gen%d: %s", reader.name, h.viewGen, plan)
+	for _, kindGeneration := range []bool{false, true} {
+		if kindGeneration {
+			_, err := s.writerDB.Exec(edgesByKindGenerationIndexDDL)
+			require.NoError(t, err)
+		}
+		for _, state := range keyListStatsStates(func(t *testing.T, s *Store) {
+			_, err := s.writerDB.Exec("ANALYZE")
+			require.NoError(t, err)
+		}) {
+			t.Run(fmt.Sprintf("kind_generation_index=%v/%s", kindGeneration, state.name), func(t *testing.T) {
+				state.apply(t, s)
+				for _, h := range []*Store{s.BindAnalysisPages().(*Store), s.AtGeneration(edgeKindPagesDerived).BindAnalysisPages().(*Store)} {
+					for _, reader := range edgeKindReaders() {
+						if reader.name == "EdgesLightSeq" {
+							// BindAnalysisPages routes EdgesLightSeq through edgesLightSeqPages
+							// (covered by analysis_projection_pages_test.go).
+							continue
+						}
+						want := "USING INDEX edges_by_kind (kind=? AND rowid>? AND rowid<?)"
+						switch {
+						case kindGeneration:
+							want = "USING INDEX edges_by_kind_generation (kind=? AND view_gen=? AND rowid>? AND rowid<?)"
+						case h.viewGen != baseViewGeneration && reader.name != "EdgesByKindKindFirst" && reader.name != "FrameworkCensusEdgesSeq":
+							want = "USING INDEX edges_by_generation (view_gen=? AND id>? AND id<?)"
+						}
+						used := statements(h, reader)
+						require.NotEmpty(t, used, "%s gen%d issued no page statement", reader.name, h.viewGen)
+						for _, q := range used {
+							plan := planOfUnbound(t, s, q)
+							require.Contains(t, plan, want, "%s gen%d: %s", reader.name, h.viewGen, plan)
+							require.NotContains(t, plan, "TEMP B-TREE", "%s gen%d: %s", reader.name, h.viewGen, plan)
+						}
 					}
 				}
-			}
-		})
+			})
+		}
 	}
+	_, err := s.writerDB.Exec(`DROP INDEX ` + edgesByKindGenerationIndexName)
+	require.NoError(t, err)
+	s.forgetKindGenerationIndex()
 	for _, c := range []struct {
 		index, want     string
 		generationFirst bool
@@ -325,7 +389,7 @@ func TestEdgeKindReaderPlansLocked(t *testing.T) {
 		{edgesByKindIndexName, "USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)", false},
 		{edgesByGenerationIndexName, "", true},
 	} {
-		_, err := s.writerDB.Exec(`DROP INDEX ` + c.index)
+		_, err = s.writerDB.Exec(`DROP INDEX ` + c.index)
 		require.NoError(t, err)
 		recycleStatsReadPool(s.db, s.writerDB)
 		plan := planOfUnbound(t, s, edgeKindPageSQL(edgeColsLight, "", c.generationFirst))

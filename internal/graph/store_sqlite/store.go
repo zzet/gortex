@@ -196,9 +196,14 @@ type storeCore struct {
 	// map[string]int. See PublishedRepoLanguageCounts.
 	publishedLanguageCounts sync.Map
 
-	// fileGenerationIndex caches edges_by_file_generation's presence
-	// (lazy_graph_indexes.go); lazyIndex is its builder's telemetry.
+	// fileGenerationIndex and kindGenerationIndex cache the presence of
+	// edges_by_file_generation and edges_by_kind_generation
+	// (lazy_graph_indexes.go); lazyIndex is their builder's telemetry.
 	fileGenerationIndex atomic.Int32
+	kindGenerationIndex atomic.Int32
+	// lazyIndexBuildHold is the owner's hold on the edges_by_kind_generation
+	// build (SetLazyIndexBuildHold); nil when none is installed.
+	lazyIndexBuildHold atomic.Pointer[func() bool]
 	// walReclaimNudged asks the WAL reclaim loop to attempt at its next poll
 	// regardless of backoff (a residue drain handed it a busy TRUNCATE).
 	walReclaimNudged atomic.Bool
@@ -2178,6 +2183,9 @@ WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
 	// as provides on a large store, and no faster for a common one.
 	baseEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
 FROM edges WHERE kind = ? AND +view_gen = ?`
+	kindGenerationEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
+FROM edges INDEXED BY ` + edgesByKindGenerationIndexName + `
+WHERE kind = ? AND view_gen = ?`
 	generationEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
 FROM edges INDEXED BY edges_by_generation
 WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
@@ -4046,6 +4054,26 @@ func (s *Store) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
 		}
 	}
 	return func(yield func(*graph.Edge) bool) {
+		var out []*graph.Edge
+		if s.kindGenerationIndexPresent() {
+			var err error
+			out, err = s.queryEdgesSQLChecked(kindGenerationEdgesByKindSQL, string(kind), s.viewGen)
+			if isNoSuchIndexErr(err) {
+				s.forgetKindGenerationIndex()
+				err = nil
+				out = nil
+			} else if err != nil {
+				panicOnFatal(err)
+				return
+			} else {
+				for _, e := range out {
+					if !yield(e) {
+						return
+					}
+				}
+				return
+			}
+		}
 		query := baseEdgesByKindSQL
 		args := []any{string(kind), s.viewGen}
 		if s.viewGen > baseViewGeneration {
@@ -4056,7 +4084,7 @@ func (s *Store) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
 			}
 			args = []any{s.viewGen, string(kind)}
 		}
-		out := s.queryEdgesSQL(query, args...)
+		out = s.queryEdgesSQL(query, args...)
 		for _, e := range out {
 			if !yield(e) {
 				return
@@ -4134,12 +4162,20 @@ func (s *Store) EdgesWithUnresolvedTarget() iter.Seq[*graph.Edge] {
 // does — skipping it hands back a result that is short by exactly the rows
 // that were corrupt, which is the one failure a caller cannot detect.
 func (s *Store) queryEdgesSQL(q string, args ...any) []*graph.Edge {
-	rows, err := s.db.Query(q, args...)
+	out, err := s.queryEdgesSQLChecked(q, args...)
 	if err != nil {
 		panicOnFatal(err)
-		return nil
+		return out
 	}
-	return s.scanEdgeRows(rows)
+	return out
+}
+
+func (s *Store) queryEdgesSQLChecked(q string, args ...any) ([]*graph.Edge, error) {
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	return s.scanEdgeRowsContext(rows)
 }
 
 // scanEdgeRows is queryEdgesSQL's scan over already-open rows; it closes them.
