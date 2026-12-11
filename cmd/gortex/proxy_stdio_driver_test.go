@@ -369,3 +369,44 @@ func TestProxyStdioStoppedDaemonThenDelayedListen(t *testing.T) {
 		t.Fatalf("gortex mcp exit after stdin closed = %v, want success", err)
 	}
 }
+
+// A 2026-07-28 session across a daemon restart: the new daemon gets the
+// host's server/discover and its listen under the host's own id; the host's
+// stream continues with tools/list_changed tagged with its subscription id
+// and no notifications/message, and the next read succeeds.
+func TestProxyStdioModernSessionSurvivesDaemonRestart(t *testing.T) {
+	socket := proxyStdioSocket(t)
+	first := startProxyStdioDaemon(t, socket)
+	driver := startProxyStdioDriver(t, socket)
+	first.waitSession(t)
+
+	driver.send(t, `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{`+testModernMeta+`}}`)
+	requireTestResult(t, driver.next(t, proxyStdioDriverWait), "1")
+	driver.send(t, testListenFrame(`"L"`, `{"toolsListChanged":true}`))
+	ack := driver.next(t, proxyStdioDriverWait)
+	if peekFrameMethod(ack) != "notifications/subscriptions/acknowledged" || testSubscriptionID(t, ack) != `"L"` {
+		t.Fatalf("listen answer = %s, want the acknowledgement tagged L", ack)
+	}
+	read := func(id string) string {
+		return `{"jsonrpc":"2.0","id":` + id + `,"method":"tools/call","params":{"name":"read","arguments":{"operation":"source"},` + testModernMeta + `}}`
+	}
+	driver.send(t, read("2"))
+	requireTestResult(t, driver.next(t, proxyStdioDriverWait), "2")
+
+	first.stop(t)
+	restarted := time.Now()
+	second := startProxyStdioDaemon(t, socket)
+	changed := driver.next(t, proxyStdioDriverWait)
+	if peekFrameMethod(changed) != "notifications/tools/list_changed" || testSubscriptionID(t, changed) != `"L"` {
+		t.Fatalf("first frame after the restart = %s, want tools/list_changed tagged L", changed)
+	}
+	t.Logf("restart reported to the host %s after the new daemon listened", time.Since(restarted))
+	driver.send(t, read("3"))
+	// The result is the next frame: no notifications/message came first.
+	requireTestResult(t, driver.next(t, proxyStdioDriverWait), "3")
+	requireProxyStdioMethodsBefore(t, second.dispatcher.snapshot(), []string{"server/discover", "subscriptions/listen"}, "tools/call")
+	driver.requireAlive(t)
+	if err := driver.close(t); err != nil {
+		t.Fatalf("gortex mcp exit after stdin closed = %v, want success", err)
+	}
+}
