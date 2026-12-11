@@ -53,8 +53,9 @@ const (
 	stopReportLockName = ".stop-report.lock"
 	// stopReportLockWait bounds the wait for that lock. The gate fails open:
 	// past the wait, the report is emitted rather than lost.
-	stopReportLockWait  = 100 * time.Millisecond
-	stopReportLockDelay = 2 * time.Millisecond
+	stopReportLockWait = 100 * time.Millisecond
+	// stateLockDelay is how often a wait for a state lock tries it again.
+	stateLockDelay = 2 * time.Millisecond
 )
 
 // stopReportPath returns the gate's state file for a session, or "" when the
@@ -137,10 +138,16 @@ func linesKey(text string) string {
 // lockStopReportDir takes the gate's cross-process lock for dir within
 // stopReportLockWait and returns its release; ok is false when it could not.
 func lockStopReportDir(dir string) (release func(), ok bool) {
-	lock := flock.New(filepath.Join(dir, stopReportLockName))
-	ctx, cancel := context.WithTimeout(context.Background(), stopReportLockWait)
+	return lockStateFile(filepath.Join(dir, stopReportLockName), stopReportLockWait)
+}
+
+// lockStateFile takes the cross-process lock at path within wait and returns
+// its release; ok is false when it could not.
+func lockStateFile(path string, wait time.Duration) (release func(), ok bool) {
+	lock := flock.New(path)
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
-	locked, err := lock.TryLockContext(ctx, stopReportLockDelay)
+	locked, err := lock.TryLockContext(ctx, stateLockDelay)
 	if err != nil || !locked {
 		_ = lock.Close()
 		return nil, false

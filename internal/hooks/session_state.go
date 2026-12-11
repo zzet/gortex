@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/platform"
 )
 
@@ -75,7 +76,14 @@ const (
 	// mirroring the localization store's constants.
 	sessionStateTTL     = 24 * time.Hour
 	sessionStateHardCap = 128
+	// sessionStateLockName serializes updateSessionState across processes. It
+	// is not a .json file, so trimStateDir never prunes it.
+	sessionStateLockName = ".session-state.lock"
 )
+
+// sessionStateLockWait bounds the wait for that lock, which every write tool
+// call may take. A variable so a test can outwait a slow machine.
+var sessionStateLockWait = 100 * time.Millisecond
 
 // hookSessionDirEnvVar lets tests redirect the per-session state
 // directory, parallel to GORTEX_HOOK_LOG for telemetry.
@@ -181,15 +189,35 @@ func loadSessionState(sessionID string) sessionState {
 	return st
 }
 
-// saveSessionState writes the per-session record. Best-effort, mirroring
-// telemetry.go: every error is swallowed so a read-only cache dir or a
-// full disk can never stop a tool call from proceeding.
-func saveSessionState(sessionID string, st sessionState) {
+// updateSessionState loads a session's record, applies update and saves the
+// result when update reports a change. Parallel subagents share their parent's
+// session_id and each runs its hooks in its own process, so the steps run under
+// a lock: without it the last save would drop the others' changes. The lock
+// fails open: past the wait, the update is saved rather than lost.
+func updateSessionState(sessionID string, update func(st *sessionState) (changed bool)) {
 	path := sessionStatePath(sessionID)
 	if path == "" {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if os.MkdirAll(dir, 0o755) == nil {
+		if release, ok := lockStateFile(filepath.Join(dir, sessionStateLockName), sessionStateLockWait); ok {
+			defer release()
+		}
+	}
+	st := loadSessionState(sessionID)
+	if update(&st) {
+		saveSessionState(sessionID, st)
+	}
+}
+
+// saveSessionState writes the per-session record, atomically so that no hook
+// reads it half-written. Best-effort, mirroring telemetry.go: every error is
+// swallowed so a read-only cache dir or a full disk can never stop a tool call
+// from proceeding.
+func saveSessionState(sessionID string, st sessionState) {
+	path := sessionStatePath(sessionID)
+	if path == "" {
 		return
 	}
 	st.UpdatedUnixNano = time.Now().UnixNano()
@@ -197,7 +225,7 @@ func saveSessionState(sessionID string, st sessionState) {
 	if err != nil {
 		return
 	}
-	if os.WriteFile(path, data, 0o644) != nil {
+	if agents.AtomicWriteFile(path, data, 0o644) != nil {
 		return
 	}
 	// Until write-target capture shipped, nothing called this in the default

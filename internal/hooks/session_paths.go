@@ -168,14 +168,21 @@ func recordSessionWriteTargets(input HookInput) {
 		return
 	}
 
-	st := loadSessionState(input.SessionID)
+	// Hosts set agent_id only inside a subagent (or an in-process teammate).
+	subagent := strings.TrimSpace(input.AgentID) != ""
+	updateSessionState(input.SessionID, func(st *sessionState) bool {
+		// Unchanged when an agent re-edits the same path: nothing to rewrite.
+		return st.recordWrites(targets, subagent)
+	})
+}
+
+// recordWrites adds one tool call's write targets to the session's attribution
+// set and reports whether that changed anything.
+func (st *sessionState) recordWrites(targets []string, subagent bool) (changed bool) {
 	existing := make(map[string]bool, len(st.WrittenPaths))
 	for _, p := range st.WrittenPaths {
 		existing[p] = true
 	}
-	// Hosts set agent_id only inside a subagent (or an in-process teammate).
-	subagent := strings.TrimSpace(input.AgentID) != ""
-	changed := false
 	for _, t := range targets {
 		known := existing[t]
 		if !known {
@@ -196,11 +203,7 @@ func recordSessionWriteTargets(input HookInput) {
 			changed = true
 		}
 	}
-	// Avoid rewriting the file when an agent re-edits the same path.
-	if !changed {
-		return
-	}
-	saveSessionState(input.SessionID, st)
+	return changed
 }
 
 // trackedRepoForPath returns the tracked repo containing abs, preferring the

@@ -356,13 +356,17 @@ func renderFileWriters(attr attribution) string {
 
 // renderUnattributedFiles names the dirty files this session did not write, so
 // an attribution miss degrades to a mention rather than a disappearance.
-func renderUnattributedFiles(files []string, capped bool) string {
-	if len(files) == 0 {
+func renderUnattributedFiles(attr attribution) string {
+	if len(attr.Unattributed) == 0 {
 		return ""
 	}
-	out := "_Also dirty, not attributed to this session:_ " + quotedFiles(files) + "\n"
-	if capped {
-		out += "_This session's tracked-edit set hit its cap, so some of your own edits may be listed above._\n"
+	out := "_Also dirty, not attributed to this session:_ " + quotedFiles(attr.Unattributed) + "\n"
+	if attr.Capped {
+		whose := "your own"
+		if attr.delegated() {
+			whose = "this session's"
+		}
+		out += "_This session's tracked-edit set hit its cap, so some of " + whose + " edits may be listed above._\n"
 	}
 	return out + "\n"
 }
@@ -448,7 +452,7 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 		fmt.Fprintf(&sb, "**%s:** %d symbol(s) across %d file(s) in %s — risk `%s`%s.\n\n",
 			heading, len(symbols), len(attr.OwnedFiles), briefingScope(changes.Repo, changes.RepoRoot), risk, riskNote)
 		sb.WriteString(renderFileWriters(attr))
-		sb.WriteString(renderUnattributedFiles(attr.Unattributed, attr.Capped))
+		sb.WriteString(renderUnattributedFiles(attr))
 	} else {
 		sb.WriteString("## Gortex Working-Tree Diagnostics\n\n")
 		fmt.Fprintf(&sb, "**Measured:** %d symbol(s) across %d file(s) with %s in %s — aggregate risk `%s`%s.\n\n",
@@ -571,7 +575,7 @@ func buildMutationBriefing(port int, scope sessionScope) string {
 			"in %s; risk `%s`. The set spans everything you have edited this session, not only the patch just "+
 			"applied.\n\n",
 			len(ids), len(attr.OwnedFiles), briefingScope(changes.Repo, changes.RepoRoot), risk)
-		out.WriteString(renderUnattributedFiles(attr.Unattributed, attr.Capped))
+		out.WriteString(renderUnattributedFiles(attr))
 	} else {
 		fmt.Fprintf(&out, "Working-tree scan after this mutation: %d symbol(s) across %d file(s) with %s in %s; "+
 			"aggregate risk `%s`. The scan covers every uncommitted change in the tree, not only the patch just "+

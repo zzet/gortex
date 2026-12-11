@@ -1,10 +1,14 @@
 package hooks
 
 import (
+	"maps"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // agentWrite is one write tool call. subagent is empty for the main agent,
@@ -186,5 +190,83 @@ func TestRecordSessionWriteTargets_CreditsAgentsAtTheCap(t *testing.T) {
 	mainToo, ok := st.SubagentPaths["f0.go"]
 	if !ok || !mainToo || len(st.SubagentPaths) != 1 {
 		t.Errorf("SubagentPaths = %v, want f0.go credited to both agents", st.SubagentPaths)
+	}
+}
+
+// withSessionStateLockWait sets how long a hook waits for the session lock.
+func withSessionStateLockWait(t *testing.T, wait time.Duration) {
+	t.Helper()
+	previous := sessionStateLockWait
+	sessionStateLockWait = wait
+	t.Cleanup(func() { sessionStateLockWait = previous })
+}
+
+// Parallel subagents record into their parent's session at the same time, each
+// from its own hook process. No write may be lost or credited to another agent.
+func TestRecordSessionWriteTargets_KeepsConcurrentAgentsWrites(t *testing.T) {
+	withSessionDir(t)
+	withSessionStateLockWait(t, 30*time.Second)
+	const agents = 16
+	var (
+		wg      sync.WaitGroup
+		start   = make(chan struct{})
+		want    = []string{"shared.go"}
+		wantSub = map[string]bool{"shared.go": true}
+	)
+	for i := range agents {
+		path, agentID := "f"+strconv.Itoa(i)+".go", ""
+		want = append(want, path)
+		if i%2 == 1 {
+			agentID = "sub-" + strconv.Itoa(i)
+			wantSub[path] = false
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for _, file := range []string{path, "shared.go"} {
+				recordSessionWriteTargets(HookInput{SessionID: "s", AgentID: agentID, ToolName: "Edit",
+					ToolInput: map[string]any{"file_path": file}})
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	st := loadSessionState("s")
+	slices.Sort(want)
+	slices.Sort(st.WrittenPaths)
+	if !slices.Equal(st.WrittenPaths, want) {
+		t.Errorf("WrittenPaths = %v, want %v", st.WrittenPaths, want)
+	}
+	if !maps.Equal(st.SubagentPaths, wantSub) {
+		t.Errorf("SubagentPaths = %v, want %v", st.SubagentPaths, wantSub)
+	}
+}
+
+// A lock nobody releases must not cost a write its record.
+func TestRecordSessionWriteTargets_SavesWhenTheLockIsHeld(t *testing.T) {
+	dir := withSessionDir(t)
+	withSessionStateLockWait(t, 10*time.Millisecond)
+	release, ok := lockStateFile(filepath.Join(dir, sessionStateLockName), time.Second)
+	if !ok {
+		t.Fatal("could not take the session lock")
+	}
+	defer release()
+	recordSessionWriteTargets(HookInput{SessionID: "s", ToolName: "Edit", ToolInput: map[string]any{"file_path": "a.go"}})
+	if got := loadSessionState("s").WrittenPaths; !slices.Equal(got, []string{"a.go"}) {
+		t.Errorf("WrittenPaths = %v, want [a.go]", got)
+	}
+}
+
+// Past the cap the unattributed files may be a subagent's, not only yours.
+func TestRenderUnattributedFiles_NamesWhoseEditsTheCapDropped(t *testing.T) {
+	attr := attribution{Unattributed: []string{"a.go"}, Capped: true}
+	if got := renderUnattributedFiles(attr); !strings.Contains(got, "some of your own edits may be listed above") {
+		t.Errorf("without subagents:\n%s", got)
+	}
+	attr.OwnedFiles, attr.SubagentFiles = []string{"b.go"}, []string{"b.go"}
+	if got := renderUnattributedFiles(attr); !strings.Contains(got, "some of this session's edits may be listed above") {
+		t.Errorf("with subagents:\n%s", got)
 	}
 }
