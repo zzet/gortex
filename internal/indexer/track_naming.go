@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/zzet/gortex/internal/config"
@@ -52,12 +53,27 @@ func readTrackNaming(ctx context.Context, root string) trackNamingFacts {
 		return facts
 	}
 	facts.workspace, facts.parseErr = config.ParseWorkspaceFile(filepath.Join(root, ".gortex.yaml"))
+	if hook := trackNamingHook.Load(); hook != nil {
+		(*hook)(ctx, root)
+	}
 	// Non-git directories retain basename naming, as ordinary track does.
 	facts.inventory, _ = gitstate.Inventory(ctx, root)
 	if facts.inventory != nil {
 		facts.record = recordForRoot(facts.inventory, root)
 	}
 	return facts
+}
+
+var trackNamingHook atomic.Pointer[func(ctx context.Context, root string)]
+
+// SetTrackNamingHookForTest installs a hook that runs in naming discovery just
+// before its worktree-family Git inventory, with the discovery's context and
+// the root being named, and returns a function that restores the previous
+// hook. Tests use it to make the inventory slow on a fast machine; production
+// never installs one.
+func SetTrackNamingHookForTest(hook func(ctx context.Context, root string)) (restore func()) {
+	previous := trackNamingHook.Swap(&hook)
+	return func() { trackNamingHook.Store(previous) }
 }
 
 func (a *prefixStatAllowance) naming(ctx context.Context, root string) (trackNamingFacts, error) {
