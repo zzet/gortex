@@ -189,16 +189,58 @@ func (l *CheckoutLifecycle) requestCheckoutRefresh(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	callerCtx := ctx
 	ctx, c, checkout, rootInfo, cancel, err := l.checkoutRefreshTarget(ctx, checkoutID, expectedRoot)
 	if err != nil {
 		return nil, err
 	}
 	defer cancel()
+	started := time.Now()
 	request, err := c.captureCheckoutRefreshFrom(ctx, checkout, rootInfo, "", sample)
 	if err != nil {
+		if sample == nil && checkoutRefreshCaptureExpired(callerCtx, ctx, c) {
+			return c.admitAfterSlowCapture(callerCtx, checkout, rootInfo, time.Since(started), err)
+		}
 		return nil, err
 	}
 	return c.enqueueCheckoutRefresh(request, false)
+}
+
+// checkoutRefreshCaptureExpired reports whether a refresh capture failed only
+// because its own admission budget ran out: the bounded capture context hit
+// its deadline while the caller and the coordinator are both still live.
+func checkoutRefreshCaptureExpired(callerCtx, captureCtx context.Context, c *CheckoutCoordinator) bool {
+	return errors.Is(captureCtx.Err(), context.DeadlineExceeded) &&
+		callerCtx.Err() == nil && c.lifetimeContext().Err() == nil
+}
+
+// admitAfterSlowCapture answers an explicit refresh whose working-copy sample
+// outlived checkoutRefreshCaptureTimeout. A large dirty tree can take longer
+// than that to fingerprint, and an error there leaves the caller with no
+// receipt and no way to tell a slow tree from a stalled coordinator. Instead
+// the ticket is admitted bound at completion (as RequestBoundCheckoutRefresh
+// admits one): the coordinator's own cycle, which has no capture budget,
+// samples the tree and completes the ticket with the first publication whose
+// sample began after admission. The identity checks get a fresh budget of
+// their own; the caller's cancellation still ends them.
+func (c *CheckoutCoordinator) admitAfterSlowCapture(
+	callerCtx context.Context, checkout store_sqlite.Checkout, rootInfo os.FileInfo, took time.Duration, captureErr error,
+) (*CheckoutRefreshTicket, error) {
+	ctx, cancel := context.WithTimeout(callerCtx, checkoutRefreshCaptureTimeout)
+	defer cancel()
+	ctx, cancelLifetime := checkoutMutationContext(ctx, c.lifetimeContext())
+	defer cancelLifetime()
+	request, err := c.captureBoundCheckoutRefresh(ctx, checkout, rootInfo)
+	if err != nil {
+		return nil, fmt.Errorf("%w (after the working-copy sample exceeded %s: %w)", err, checkoutRefreshCaptureTimeout, captureErr)
+	}
+	ticket, err := c.enqueueCheckoutRefresh(request, false)
+	if err == nil && c.logger != nil {
+		c.logger.Info("checkout refresh: working-copy sample exceeded the capture budget; ticket admitted for the next publication",
+			zap.String("checkout", c.checkoutID), zap.Duration("sample_elapsed", took),
+			zap.Duration("capture_budget", checkoutRefreshCaptureTimeout), zap.Uint64("ticket", ticket.Ticket.Generation))
+	}
+	return ticket, err
 }
 
 // checkoutRefreshTarget resolves and validates the live coordinator an
