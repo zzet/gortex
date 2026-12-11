@@ -29,8 +29,9 @@ func TestAtomicBatchLifecycleRecoveryRollsBackPartialMove(t *testing.T) {
 	results := []batchEditResult{{
 		Op: "move_file", FilePath: "source.txt", DestinationPath: "destination.txt", Status: "validated",
 	}}
+	edits := []batchEditItem{{Op: "move_file", SourcePath: source, DestinationPath: destination}}
 	receipt := batchTransactionReceipt{
-		Version: batchTransactionVersion, TransactionID: "recover-partial-move", Fingerprint: "recovery-fixture",
+		Version: batchTransactionVersion, TransactionID: "recover-partial-move", Fingerprint: batchEditFingerprint(edits),
 		Status: "preparing", DiskStatus: "unchanged", GraphStatus: "not_started",
 		Results: results, Summary: batchSummary(results),
 	}
@@ -42,7 +43,7 @@ func TestAtomicBatchLifecycleRecoveryRollsBackPartialMove(t *testing.T) {
 	}
 
 	restarted := &Server{watcher: mutationTestWatcher{}, session: newSessionState()}
-	recovered, err := restarted.batchTransactionStatus(context.Background(), "recover-partial-move")
+	recovered, err := restarted.runBatchTransaction(context.Background(), edits, "recover-partial-move")
 	if err != nil {
 		t.Fatal(err)
 	}
