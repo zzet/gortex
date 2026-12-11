@@ -104,8 +104,8 @@ func literalizePattern(pattern string) string {
 // bytes of s it consumed, and whether s opens a usable one at all.
 //
 // Two shapes need rewriting for the regexp engine: git's negation marker
-// is "!" where regexp wants "^" (plus an explicit "/", which a negated
-// class must still not match), and a "*" or "$" inside the brackets is
+// is "!" where regexp wants "^" (plus an explicit separator, which a
+// negated class must still not match), and a "*" or "$" inside the brackets is
 // literal text that go-gitignore's later substitution passes would
 // otherwise rewrite (its "*" expansion, and its "#$~" sentinel). Anything
 // that still fails to compile is reported as "not a bracket expression"
@@ -133,10 +133,19 @@ func scanBracketExpr(s string) (string, int, bool) {
 		case ']':
 			inner := escapeInBracketExpr(s[1:j])
 			if negated {
+				// POSIX classes ("[:alpha:]") are not supported; leave
+				// them to the literal-text fallback as before.
+				if strings.Contains(inner, "[:") {
+					return "", 0, false
+				}
 				// A negated class still never matches the path
 				// separator in git, so keep "/" out of it explicitly:
 				// "[^x]" alone would let "foo[!x]bar" match "foo/bar".
-				inner = "^" + inner[1:] + "/"
+				// The separator is spelled \x2f because go-gitignore
+				// anchors any pattern holding a literal "/" followed by
+				// "*." to the root, and a trailing "-" is escaped so it
+				// cannot turn into a range ending at the separator.
+				inner = "^" + escapeTrailingDash(inner[1:]) + `\x2f`
 			}
 			out := "[" + inner + "]"
 			if _, err := regexp.Compile(out); err != nil {
@@ -147,6 +156,22 @@ func scanBracketExpr(s string) (string, int, bool) {
 		j++
 	}
 	return "", 0, false
+}
+
+// escapeTrailingDash escapes a final unescaped "-" in the members of a
+// bracket expression, so appending another member keeps it literal.
+func escapeTrailingDash(members string) string {
+	if !strings.HasSuffix(members, "-") {
+		return members
+	}
+	backslashes := 0
+	for i := len(members) - 2; i >= 0 && members[i] == '\\'; i-- {
+		backslashes++
+	}
+	if backslashes%2 == 1 {
+		return members // already escaped
+	}
+	return members[:len(members)-1] + `\-`
 }
 
 // escapeInBracketExpr escapes the two characters that are literal inside

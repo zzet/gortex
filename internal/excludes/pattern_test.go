@@ -119,6 +119,15 @@ func TestMatcher_BracketExpressions(t *testing.T) {
 		// A negated class is still a wildcard, so it never matches "/".
 		{"foo[!x]bar", []string{"fooabar", "sub/foo-bar"}, []string{"foo/bar", "fooxbar"}},
 		{"a[^.]b", []string{"a-b"}, []string{"a/b", "a.b"}},
+		// Excluding the separator must not anchor slash-free patterns to
+		// the root, nor turn a trailing "-" into a range.
+		{"[!_]*.go", []string{"a.go", "pkg/a.go"}, []string{"pkg/_a.go", "_a.go"}},
+		{"[!a-z]*.log", []string{"logs/Build.log"}, []string{"logs/build.log"}},
+		{"[!.]*.bak", []string{"x/y.bak"}, []string{"x/.y.bak"}},
+		{"[!a-]x", []string{"bx", "sub/bx"}, []string{"ax", "-x", "/x"}},
+		{"[!-a]x", []string{"bx"}, []string{"ax", "-x"}},
+		{"[!0-9-]x", []string{"bx"}, []string{"5x", "-x"}},
+		{"[!]a]x", []string{"bx"}, []string{"ax", "]x"}},
 		// A "*" inside brackets is literal text on both sides.
 		{"x[*?]y", []string{"x*y", "x?y"}, []string{"xay", "xy"}},
 		// pandas' Emacs lock pattern.
@@ -183,8 +192,11 @@ func TestLiteralizePattern(t *testing.T) {
 		{"!keep$", `!keep\$`},
 		{"a|b", `a\|b`},
 		{"?", "[^/]"},
-		{"[!a-z]", "[^a-z/]"},
-		{"[^*]", `[^\*/]`},
+		{"[!a-z]", `[^a-z\x2f]`},
+		{"[^*]", `[^\*\x2f]`},
+		{"[!a-]", `[^a\-\x2f]`},
+		{`[!a\-]`, `[^a\-\x2f]`},
+		{"[![:alpha:]]", `\[![:alpha:]\]`}, // POSIX classes stay literal text
 		{"[abc]", "[abc]"},
 		{"lib[", `lib\[`},
 		{`\*`, `\*`},
