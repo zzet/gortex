@@ -23,6 +23,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/intern"
+	"github.com/zzet/gortex/internal/killpoint"
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/platform"
@@ -1191,6 +1192,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		resolveTimer := newWarmupResolveTimer(logger)
 		timedReady := resolveTimer.ready(markReady)
 		var resolveErr error
+		killpoint.Reached("warmup_resolve")
 		if exactWarmDelta {
 			resolveErr = state.multiIndexer.RunPreEnrichResolveFiles(ctx, deltaFiles, timedReady)
 		} else {
@@ -1236,6 +1238,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	if markReady != nil && resolveOK {
 		markReady()
 	}
+	killpoint.Reached("deferred_passes")
 
 	// Drain deferred per-repo passes (semantic enrich / contract
 	// extract+commit). These finish after ready: enrichment is a precision

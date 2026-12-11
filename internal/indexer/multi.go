@@ -26,6 +26,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer/source"
+	"github.com/zzet/gortex/internal/killpoint"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/progress"
@@ -3614,8 +3615,7 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	if _, _, err := evictRepoCurrentGeneration(mi.graph, repoPrefix); err != nil {
 		return nil, err
 	}
-	// TODO(killpoint): killpoint.Reached("indexrepo_evicted") goes here once
-	// the crash-recovery test seam lands.
+	killpoint.Reached("indexrepo_evicted")
 	inStructuralReplaceWindow("repository", []string{repoPrefix})
 	indexCtx := context.Background()
 	if reporter != nil {

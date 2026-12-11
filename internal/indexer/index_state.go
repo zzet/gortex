@@ -10,6 +10,7 @@ import (
 
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/killpoint"
 )
 
 // indexStateTarget names the store the per-repo counters are written to.
@@ -85,9 +86,9 @@ func (idx *Indexer) publishFullIndexState(ctx context.Context, diskTarget graph.
 	if err := publishRepoIndexStateRetrying(ctx, ws, st, deferred); err != nil {
 		return fmt.Errorf("indexer: publish index state for %s: %w", idx.repoPrefix, err)
 	}
-	// TODO(killpoint): killpoint.Reached("published") goes here once the
-	// crash-recovery test seam lands: after the publish commits, before the
-	// post-publication steps listed in work_outstanding.go run.
+	// After the publish commits, before the post-publication steps listed in
+	// work_outstanding.go run.
+	killpoint.Reached("published")
 	return nil
 }
 

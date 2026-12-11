@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"sync/atomic"
 	"time"
+
+	"github.com/zzet/gortex/internal/killpoint"
 )
 
 const shadowEvictBatchRows = 256
@@ -216,6 +218,7 @@ func (s *Store) EvictRepoForShadowReplacement(ctx context.Context, repo string) 
 		cursor = nextCursor
 		nodesRemoved += nodeStep
 		edgesRemoved += edgeStep
+		killpoint.Reached("eviction")
 		if pageRows < shadowEvictBatchRows {
 			if position >= len(ids) {
 				break

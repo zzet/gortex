@@ -26,6 +26,7 @@ import (
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/killpoint"
 	"github.com/zzet/gortex/internal/llm/conversationlog"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/profiles"
@@ -277,6 +278,10 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	if configErr != nil {
 		logger.Warn("daemon: could not read log policy — using defaults", zap.Error(configErr))
 	}
+	// Test seam for crash-recovery tests: armed only when GORTEX_TEST_KILL_AT
+	// was in this process's start environment, logged at Error level when it
+	// is, and shown in daemon status as kill_at_armed.
+	killpoint.ArmFromEnv(logger)
 	refreshInstructionProfilesOnStart(profiles.DefaultDir(), canonicalVersion(), logger, gc != nil && gc.Agents.AutoRefreshEnabled())
 	refreshAgentFilesOnStart(logger)
 	startupReporter := newDaemonStartupReporter(logger)
@@ -1976,6 +1981,13 @@ func renderDaemonHeader(w io.Writer, st daemon.StatusResponse) {
 	}
 	if st.BinaryChecked && st.BinaryStale {
 		t.AppendRow(table.Row{"binary", "stale — on-disk image newer than running image; run 'gortex daemon restart'"})
+	}
+	// An armed crash-recovery test seam stops the daemon's work at that
+	// phase; outside a test that is an accident worth a loud row.
+	if st.KillAtArmed != "" {
+		t.AppendRow(table.Row{"kill_at", fmt.Sprintf(
+			"armed at phase %q — test seam for crash-recovery tests; unset %s and run 'gortex daemon restart'",
+			st.KillAtArmed, killpoint.EnvVar)})
 	}
 	t.AppendRow(table.Row{"socket", st.SocketPath})
 	t.AppendRow(table.Row{"uptime", formatDuration(time.Duration(st.UptimeSeconds) * time.Second)})
