@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -40,6 +41,35 @@ func readPreviewTopScope(t *testing.T, s *Store, scope graph.PreviewScope, maxNo
 		t.Fatal(err)
 	}
 	return nodes, edges
+}
+
+// A transaction on :memory: owns the only connection. A nested pool read
+// for corpus totals would wait until the transaction's context expires.
+func TestReadGraphPreviewTopSingleConnection(t *testing.T) {
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	s.AddBatch([]*graph.Node{
+		{ID: "a::A", Name: "A", Kind: graph.KindFunction, RepoPrefix: "a"},
+		{ID: "b::B", Name: "B", Kind: graph.KindFunction, RepoPrefix: "b"},
+	}, []*graph.Edge{{From: "a::A", To: "b::B", Kind: graph.EdgeCalls}})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var nodes, edges int
+	var ids []string
+	err = s.ReadGraphPreviewTop(ctx, graph.PreviewScope{Repos: []string{"a"}}, true, 10, 0,
+		func(n, e int) { nodes, edges = n, e },
+		func(n graph.Node, _ int) { ids = append(ids, n.ID) },
+		func(string, string, int) { t.Error("unexpected edge outside scope") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nodes != 2 || edges != 1 || len(ids) != 1 || ids[0] != "a::A" {
+		t.Fatalf("totals (%d, %d), selection %v; want (2, 1) and [a::A]", nodes, edges, ids)
+	}
 }
 
 func TestReadGraphPreviewTopUnscopedExcludesFiles(t *testing.T) {

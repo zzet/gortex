@@ -89,6 +89,12 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// The in-memory store has only one connection. Fetch the maintained
+	// corpus counters before the ranking transaction takes that connection.
+	size(s.NodeCount(), s.EdgeCount())
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
@@ -112,10 +118,6 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 	rankSQL := rankBody + ` ORDER BY deg DESC`
 	// The visible set rides the temp table, so the legs bind no node args.
 	rankArgs := []any{s.viewGen}
-
-	// Corpus totals come from the maintained counters: counting the scope or
-	// the edges here would be the full scan the ranked build exists to avoid.
-	size(s.NodeCount(), s.EdgeCount())
 
 	selected := make(map[string]int, maxNodes) // id -> degree
 	if perRepoLimit > 0 {
