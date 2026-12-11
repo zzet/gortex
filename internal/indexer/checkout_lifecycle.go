@@ -2511,6 +2511,14 @@ func worktreeLazyActivationEnv() (value, ok bool) {
 // runs. It reports true when a coordinator is already live or an activation was
 // started, false when the lifecycle is closing or the id is empty.
 func (l *CheckoutLifecycle) ActivateCheckout(checkoutID, reason string) bool {
+	return l.activateCheckoutUnless(checkoutID, reason, nil)
+}
+
+// activateCheckoutUnless is ActivateCheckout with a refusal that is read under
+// coordMu in the critical section that admits the activation, so a stop that
+// fences the checkout under the same lock is never raced by the start it
+// refuses. A refused activation reports false. nil refuses nothing.
+func (l *CheckoutLifecycle) activateCheckoutUnless(checkoutID, reason string, refuseLocked func() bool) bool {
 	if l == nil || checkoutID == "" {
 		return false
 	}
@@ -2527,7 +2535,7 @@ func (l *CheckoutLifecycle) ActivateCheckout(checkoutID, reason string) bool {
 	// that build once on install. Return semantics are unchanged: true means the
 	// coordinator is live or being brought up, false means the lifecycle is
 	// closing or the id is empty (nudgeCheckout's fallback relies on false).
-	started, already := l.beginCheckoutActivation(checkoutID)
+	started, already := l.beginCheckoutActivationUnless(checkoutID, refuseLocked)
 	if already {
 		l.prioritizeCheckout(checkoutID)
 		return true
@@ -2571,9 +2579,15 @@ func (l *CheckoutLifecycle) prioritizeCheckout(checkoutID string) {
 // happens under coordMu so Close, which sets coordinatorClosing under the same
 // lock before it waits, can never miss an activation it has to join.
 func (l *CheckoutLifecycle) beginCheckoutActivation(checkoutID string) (started, already bool) {
+	return l.beginCheckoutActivationUnless(checkoutID, nil)
+}
+
+// beginCheckoutActivationUnless is beginCheckoutActivation that also returns
+// (false, false) when refuseLocked, read under coordMu, refuses.
+func (l *CheckoutLifecycle) beginCheckoutActivationUnless(checkoutID string, refuseLocked func() bool) (started, already bool) {
 	l.coordMu.Lock()
 	defer l.coordMu.Unlock()
-	if l.coordinatorClosing {
+	if l.coordinatorClosing || (refuseLocked != nil && refuseLocked()) {
 		return false, false
 	}
 	// A park in progress activates the checkout once it has finished.

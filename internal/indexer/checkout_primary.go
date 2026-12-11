@@ -190,6 +190,14 @@ func (l *CheckoutLifecycle) SetPrimary(ctx context.Context, graphID string) (Set
 		return out, nil
 	}
 	defer l.beginBatch()()
+	// A text search must not start a dependent's coordinator while the move is
+	// in flight: the drops below are deliberate, and the rehome at the end
+	// installs each dependent's coordinator over the new primary.
+	dependents := make([]string, 0, len(preview.Dependents))
+	for _, dependent := range preview.Dependents {
+		dependents = append(dependents, dependent.ID)
+	}
+	defer l.fenceSearchActivation(dependents, searchStopPrimaryMoving)()
 
 	// A move that then fails the compare-and-set leaves every dependent
 	// coordinator-less with its route untouched, so the automatic views keep
