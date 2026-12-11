@@ -113,6 +113,85 @@ func TestEditProbeExpectedAbsenceRequiresPriorPresenceAndPostEditWire(t *testing
 	}
 }
 
+// typedRemovalWire is the product's typed not-found for a source read of a
+// declaration that a pending edit removed.
+func typedRemovalWire(t *testing.T, body map[string]any) json.RawMessage {
+	t.Helper()
+	text, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return absentSourceWire(string(text))
+}
+
+// The delete oracle accepts the typed removal and nothing looser. The
+// recoverable-guidance shape older daemons send (no error_code, no id in the
+// message) stays incorrect here by design, so a delete cell against such a
+// daemon scores red.
+func TestEditProbeExpectedAbsenceAcceptsOnlyTypedRemoval(t *testing.T) {
+	const logical = "file.go::Old"
+	const scoped = "owned/" + logical
+	typed := func(mutate func(body, data map[string]any)) map[string]any {
+		data := map[string]any{"id": scoped, "reason": "removed by pending edit"}
+		body := map[string]any{"error_code": "symbol_not_found", "message": "symbol not found: " + scoped, "data": data}
+		if mutate != nil {
+			mutate(body, data)
+		}
+		return body
+	}
+	typedText, _ := json.Marshal(typed(nil))
+	now := time.Now()
+	for _, test := range []struct {
+		name string
+		raw  json.RawMessage
+		want bool
+	}{
+		{"typed", typedRemovalWire(t, typed(nil)), true},
+		{"typed_with_freshness", typedRemovalWire(t, typed(func(body, _ map[string]any) {
+			body["freshness"] = map[string]any{"graph_freshness": "pending", "freshness_scope": "file"}
+		})), true},
+		{"older_daemon_guidance", typedRemovalWire(t, map[string]any{"recoverable": true, "condition": "symbol_not_found", "message": "symbol not found: removed by pending edit", "suggested_tools": []any{"get_file_summary", "search_symbols"}, "data": map[string]any{"id": scoped, "reason": "removed by pending edit"}}), false},
+		{"guidance_with_error_code", typedRemovalWire(t, typed(func(body, _ map[string]any) { body["condition"] = "symbol_not_found" })), false},
+		{"foreign_id", typedRemovalWire(t, typed(func(_, data map[string]any) { data["id"] = "foreign/" + logical })), false},
+		{"prefix_id", typedRemovalWire(t, typed(func(_, data map[string]any) { data["id"] = scoped + "Extra" })), false},
+		{"message_without_id", typedRemovalWire(t, typed(func(body, _ map[string]any) { body["message"] = "symbol not found: removed by pending edit" })), false},
+		{"message_foreign_id", typedRemovalWire(t, typed(func(body, _ map[string]any) { body["message"] = "symbol not found: foreign/" + logical })), false},
+		{"other_reason", typedRemovalWire(t, typed(func(_, data map[string]any) { data["reason"] = "renamed" })), false},
+		{"no_reason", typedRemovalWire(t, typed(func(_, data map[string]any) { delete(data, "reason") })), false},
+		{"no_data", typedRemovalWire(t, typed(func(body, _ map[string]any) { delete(body, "data") })), false},
+		{"other_code", typedRemovalWire(t, typed(func(body, _ map[string]any) { body["error_code"] = "file_view_pending" })), false},
+		{"retriable", typedRemovalWire(t, typed(func(body, _ map[string]any) { body["retriable"] = true })), false},
+		{"tier_line_then_typed", absentSourceWire("file: projected (readback exact)\n" + string(typedText)), false},
+		{"not_error", json.RawMessage(`{"isError":false,"content":[{"type":"text","text":` + strconvQuoteJSON(t, string(typedText)) + `}]}`), false},
+		{"two_blocks", json.RawMessage(`{"isError":true,"content":[{"type":"text","text":` + strconvQuoteJSON(t, string(typedText)) + `},{"type":"text","text":"more"}]}`), false},
+		{"structured_content", json.RawMessage(`{"isError":true,"structuredContent":{"error":"not found"},"content":[{"type":"text","text":` + strconvQuoteJSON(t, string(typedText)) + `}]}`), false},
+		{"malformed_body", absentSourceWire(`{"error_code":"symbol_not_found"`), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			state := &editProbeState{absenceBefore: map[string]bool{logical: true}, editWrite: now}
+			caller := &editProbeCaller{runtime: &editProbeRuntime{p: &privateRun{Repos: []privateRepo{{Prefix: "owned"}}}}, state: state, role: "readback", request: request{Tool: "read", Operation: "source", ExpectedAbsentSymbol: logical, Arguments: map[string]any{"target": map[string]any{"symbol": logical}}}}
+			identity := wireCallIdentity{WriteStarted: now.Add(time.Millisecond), Finished: now.Add(2 * time.Millisecond)}
+			err := caller.expectedAbsence(test.raw, identity)
+			var absent *editProbeExpectedAbsence
+			if got := errors.As(err, &absent); got != test.want {
+				t.Fatalf("expected absence=%v want=%v err=%v", got, test.want, err)
+			}
+			if test.want && absent.symbol != scoped {
+				t.Fatalf("absence symbol=%q", absent.symbol)
+			}
+		})
+	}
+}
+
+func strconvQuoteJSON(t *testing.T, text string) string {
+	t.Helper()
+	quoted, err := json.Marshal(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(quoted)
+}
+
 func TestEditProbeExpectedRefusalIsNotAnOrdinarySuccess(t *testing.T) {
 	metrics := summarize([]Attempt{{Tool: "read.source", Role: "probe", Outcome: "expected_refusal", ExpectedOutcome: "symbol_absent", LogicalMS: 12}}, 1, "probe")["read.source"]
 	if metrics.ExpectedRefusals != 1 || metrics.Successes != 0 || len(metrics.Errors) != 0 {
