@@ -278,7 +278,16 @@ func testRegisteredFullAckSummaryStoreDeadline(t *testing.T, scenario string) {
 		require.False(t, result.IsError, resultText(result))
 		first = extractTextResult(t, result)
 	} else {
-		first = read(5, "summary", fileTarget)
+		// The request's own allowance must still be open when it reaches the
+		// held store scope, however long canonical selection takes on a
+		// loaded host. Widen the per-pass allowance through the package test
+		// override; the store scope keeps its own 30ms cap, so the store
+		// deadline below still decides the reply.
+		budget = canonicalLifecycleFixtureBudget
+		ctx := context.WithValue(base, projectedReadBudgetKey{}, budget)
+		result := snapshotRegisteredCall(t, s, ctx, 5, "read", map[string]any{"operation": "summary", "target": fileTarget, "output": output})
+		require.False(t, result.IsError, resultText(result))
+		first = extractTextResult(t, result)
 	}
 	if scenario == "second_editor_commit" {
 		require.ErrorIs(t, holdErr, context.DeadlineExceeded)

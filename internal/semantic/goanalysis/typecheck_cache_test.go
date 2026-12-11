@@ -1,10 +1,12 @@
 package goanalysis
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -223,6 +225,13 @@ func Wrap(n int) Boxed {
 // again but still runs no go list.
 func TestTypecheckCacheBudgetEvictsState(t *testing.T) {
 	root := typecheckCacheFixture(t)
+	// recordManifest marks a package stale, and the next pass relists it,
+	// when a file is stamped at or after the listing start. The fixture is
+	// written just before the first listing, and where the wall clock is
+	// coarser than file stamps (Windows) a fresh file can carry a stamp at
+	// or after that start. Stamp the fixture before the first listing so
+	// the second pass's closure hit does not depend on the clock.
+	backdateFixtureTree(t, root, time.Now().Add(-time.Minute))
 	cached := newTestProvider(t)
 	scope := cachedScope
 	scope.TypecheckCacheBytes = 1
@@ -235,6 +244,17 @@ func TestTypecheckCacheBudgetEvictsState(t *testing.T) {
 	require.Equal(t, int64(0), c.StateBytes)
 	require.Equal(t, 1, c.ClosureHits, "the closure metadata survives eviction")
 	require.Greater(t, c.ExportReads, 0, "evicted types are read again")
+}
+
+// backdateFixtureTree sets every regular file under root to stamp.
+func backdateFixtureTree(t *testing.T, root string, stamp time.Time) {
+	t.Helper()
+	require.NoError(t, filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || !entry.Type().IsRegular() {
+			return err
+		}
+		return os.Chtimes(path, stamp, stamp)
+	}))
 }
 
 // TestTypecheckCacheBypassesDependencyBetweenRoots: a dependency of one root
