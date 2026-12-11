@@ -600,12 +600,25 @@ func retryableProxyRequest(frame []byte) bool {
 	case "initialize", "server/discover", "ping", "tools/list", "resources/list", "resources/templates/list", "prompts/list":
 		return true
 	case "tools/call":
-		switch envelope.Params.Name {
-		case "capabilities", "explore", "search", "read", "relations", "trace", "analyze", "workspace", "recall":
-			return true
-		}
+		return proxyReplayableTools[envelope.Params.Name]
 	}
 	return false
+}
+
+// proxyReplayableTools are the tools a reconnect may re-send while a call is
+// in flight. Each must be read-only in the daemon's effect registry
+// (TestReplayableToolsAreReadOnlyInEffectRegistry). analyze is left out: the
+// registry exempts the legacy tool by name, but some of its kinds run durable
+// graph enrichers.
+var proxyReplayableTools = map[string]bool{
+	"capabilities": true,
+	"explore":      true,
+	"search":       true,
+	"read":         true,
+	"relations":    true,
+	"trace":        true,
+	"workspace":    true,
+	"recall":       true,
 }
 
 func streamProxyFrames(ctx context.Context, src io.Reader) <-chan proxyFrameEvent {

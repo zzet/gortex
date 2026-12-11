@@ -24,4 +24,12 @@ func TestReplayableToolsAreReadOnlyInEffectRegistry(t *testing.T) {
 	if retryableProxyRequest(call("analyze")) {
 		t.Error("analyze is replayed after a reconnect, but its legacy form runs durable graph enrichers")
 	}
+	for name := range proxyReplayableTools {
+		if effect := daemon.EffectOf(name); effect != daemon.EffectNone {
+			t.Errorf("replayable tool %q has effects %08b in the daemon registry", name, effect)
+		}
+		if !retryableProxyRequest(call(name)) {
+			t.Errorf("tool %q is listed as replayable but a call to it is not replayed", name)
+		}
+	}
 }
