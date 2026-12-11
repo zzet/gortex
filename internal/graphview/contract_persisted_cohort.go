@@ -2,6 +2,7 @@ package graphview
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -186,6 +187,9 @@ func (m *Materializer) OpenPersistedContractCohort(ctx context.Context, selected
 	for _, target := range cohort.Targets {
 		header, w, readErr := m.Store.ContractAttachmentProofContext(ctx, target.Key)
 		if readErr != nil {
+			if errors.Is(readErr, graph.ErrContractPredecessorRetired) {
+				prune()
+			}
 			return views, readErr
 		}
 		if header == nil {
@@ -205,6 +209,9 @@ func (m *Materializer) OpenPersistedContractCohort(ctx context.Context, selected
 		if openErr != nil {
 			header, _, recheckErr := m.Store.ContractAttachmentProofContext(ctx, target.Key)
 			if recheckErr != nil {
+				if errors.Is(recheckErr, graph.ErrContractPredecessorRetired) {
+					prune()
+				}
 				return views, recheckErr
 			}
 			if header == nil {

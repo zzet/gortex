@@ -47,7 +47,8 @@ func (s *Server) openContractPredecessorBinding(ctx context.Context, selected *g
 		// current states still name it. The legacy one-moved physical recovery
 		// stays as the final fallback; its error preserves prior diagnostics.
 		views, openErr := s.materializer.OpenPersistedContractCohort(ctx, selected, checkout, repos)
-		if openErr == nil {
+		err = openErr
+		if err == nil {
 			binding = &contractAnalysisContext{views: views, served: true, recovered: true, registries: &s.contractRegistries}
 			if err = binding.validate(ctx); err != nil {
 				binding.close()
@@ -55,7 +56,9 @@ func (s *Server) openContractPredecessorBinding(ctx context.Context, selected *g
 			}
 			proof = nil
 		}
-		if binding == nil {
+		// A proven retirement is final. The one-move fallback cannot
+		// recover it and would mask the retirement diagnostic.
+		if binding == nil && !errors.Is(err, graph.ErrContractPredecessorRetired) {
 			views, openErr := s.materializer.OpenPreviousContractCohort(ctx, selected, checkout, repos)
 			err = openErr
 			if err == nil {

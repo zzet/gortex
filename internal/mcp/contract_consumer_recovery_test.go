@@ -322,6 +322,30 @@ func TestContractRecoveryExactTwinsAndKnownInvalidMetadataNeverFallThrough(t *te
 	}
 }
 
+func TestContractRecoveryPersistedRetirementRefusesAndPrunes(t *testing.T) {
+	f := newContractConsumerFixture(t)
+	f.publish(t, nil, "", "/old")
+	proof := persistConsumerCohort(t, f)
+	moveConsumerInput(t, f, "repo-new")
+	moveCompanionInput(t, f, "b-new")
+	absentRecoveryRuntime(t, f)
+	ctx := t.Context()
+	require.NoError(t, f.store.Catalog().SetViewGenerationState(ctx, proof.Targets[1].PayloadGeneration, store_sqlite.ViewGenerationRetiring, store_sqlite.ViewGenerationReady))
+	repos := []string{"b", "repo"}
+	before := viewmetrics.Read().Counters[viewmetrics.ContractAnalysisPredecessorRetiredTotal]
+	binding, _, err := f.srv.openContractPredecessorBinding(ctx, nil, "", repos, indexer.NewContractActor("", repos))
+	require.ErrorIs(t, err, graph.ErrContractPredecessorRetired)
+	require.Nil(t, binding)
+	require.Equal(t, before+1, viewmetrics.Read().Counters[viewmetrics.ContractAnalysisPredecessorRetiredTotal])
+	for _, target := range proof.Targets {
+		require.False(t, f.srv.materializer.Leases.InUse(target.PayloadGeneration))
+	}
+	require.NoError(t, f.store.FlushContractPublishedCohorts(ctx))
+	row, err := f.store.LatestContractPublishedCohortContext(ctx, graph.ContractCohortPersistKey("", repos))
+	require.NoError(t, err)
+	require.Nil(t, row)
+}
+
 func TestContractRecoveryRetirementRefusesAndCountsOnce(t *testing.T) {
 	f := newContractConsumerFixture(t)
 	f.publish(t, nil, "", "/old")
