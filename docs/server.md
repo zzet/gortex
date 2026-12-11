@@ -32,13 +32,15 @@ gortex mcp --index /path/to/repo --server --port 8765
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/v1/health` | GET | Status, node/edge counts, uptime |
+| `/v1/health` | GET | Status, node/edge counts, uptime. Counts come from the store's maintained counters, so a health poll never scans the corpus |
 | `/v1/tools` | GET | List all available tools with descriptions |
 | `/v1/tools/{name}` | POST | Invoke any MCP tool with JSON arguments. Accepts `?format=gcx` or top-level `"format"` in the body. Under the `core`/`defer` default surface, aliased `analyze` kinds (`processes`, `communities`, `contracts`, …) are routed through the facade to their legacy handlers without requiring `tools_search` promotion — the dashboard's `/v1/processes`, `/v1/communities`, and `/v1/contracts` endpoints rely on this. Non-aliased kinds dispatch as usual. |
 | `/v1/stats` | GET | Graph statistics by kind and language, plus `server_id` + `started_at` |
 | `/v1/graph` | GET | Full brief-graph dump (nodes + edges + stats); accepts `?project=` and/or `?repo=` for scoping |
 | `/v1/graph/constellation` | GET | Bounded graph preview with precomputed positions and indexed edges |
 | `/v1/events` | GET | SSE stream of graph-change events (the daemon watches tracked repos by default) |
+| `/v1/repos` | GET | Per-repository node, edge and kind counts. Served from a shared snapshot reused for 5 s; `snapshot_age_ms` reports its age (0 when collected for this request). Returns 503 when the collection cannot complete for this request |
+| `/v1/dashboard` | GET | Dashboard bundle: totals, kinds, languages, repositories, recent activity, caveats and processes. The whole-corpus stats (reused for 30 s) and the repository table (5 s) come from shared snapshots, so concurrent and polled requests trigger one collection; `stats.snapshot_age_ms` is the age of the older of the two. Returns 503 when either snapshot cannot be collected for this request |
 
 **Auth & binding.** A localhost `--http-addr` (e.g. `127.0.0.1:7411`) permits local clients without a token. Pass `--http-auth-token <token>` or set `$GORTEX_DAEMON_HTTP_TOKEN` to require `Authorization: Bearer <token>` on every `/mcp` and `/v1/*` request (constant-time compare; CORS preflights bypass auth). A token is recommended even on loopback; non-localhost binds without one are rejected at startup. `/healthz` is exempt from auth so liveness probes work.
 

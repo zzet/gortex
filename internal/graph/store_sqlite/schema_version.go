@@ -40,7 +40,7 @@ const currentSchemaVersion = repoWorkOutstandingSchemaVersion
 // repoWorkOutstandingSchemaVersion is the step that adds repo_work_outstanding.
 // The step and currentSchemaVersion both name it, so placing the step after a
 // migration that lands first is a change to this one line.
-const repoWorkOutstandingSchemaVersion = 47
+const repoWorkOutstandingSchemaVersion = 48
 
 // schemaMigration is one forward step. Exactly one strategy applies:
 //   - rebuild=true: the change introduces structure/data that can only come
@@ -161,7 +161,18 @@ var schemaMigrations = []schemaMigration{
 	{version: 44, name: "seek registered checkout roots", inPlace: createCheckoutRootIndexes, preserveAnalysis: true},
 	{version: 45, name: "fence published bare owner transfers", inPlace: createBareOwnerTransitions, preserveAnalysis: true},
 	{version: 46, name: "cover scoped exact-name reads", inPlace: coverNodeDeclarationIndex, preserveAnalysis: true},
+	{version: 47, name: "name builtin stub languages as the parsers do", inPlace: renameBuiltinStubLanguages, preserveAnalysis: true},
 	{version: repoWorkOutstandingSchemaVersion, name: "record outstanding repository work", inPlace: createRepoWorkOutstanding, preserveAnalysis: true},
+}
+
+// renameBuiltinStubLanguages gives stored builtin stubs the language names
+// graph.BuiltinStubNodes now writes. Stub rows are inserted with ON CONFLICT
+// DO NOTHING, so a warm store would otherwise keep the short family codes.
+func renameBuiltinStubLanguages(tx *sql.Tx) error {
+	_, err := tx.Exec(`UPDATE nodes SET language = CASE language
+		WHEN 'py' THEN 'python' WHEN 'js' THEN 'javascript' WHEN 'ts' THEN 'typescript' END
+		WHERE kind = 'builtin' AND language IN ('py', 'js', 'ts')`)
+	return err
 }
 
 // An existing v42 key must be replaced: IF NOT EXISTS cannot upgrade its shape.

@@ -1108,3 +1108,58 @@ func TestSchemaMigrationRegistryIsContiguous(t *testing.T) {
 		t.Fatalf("last migration is version %d, current schema version is %d", last, currentSchemaVersion)
 	}
 }
+
+func TestOpenV46RenamesBuiltinStubLanguagesInPlace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.sqlite")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("first open: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	withRawDB(t, path, func(db *sql.DB) {
+		for _, row := range [][3]string{
+			{"app::builtin::py::dict::items", "builtin", "py"},
+			{"web::builtin::js::array::push", "builtin", "js"},
+			{"web::builtin::ts::string::split", "builtin", "ts"},
+			{"svc::builtin::go::len", "builtin", "go"},
+			{"app/main.py::py", "function", "py"},
+		} {
+			if _, err := db.Exec(`INSERT INTO nodes (id, kind, name, file_path, language) VALUES (?, ?, ?, '', ?)`,
+				row[0], row[1], row[0], row[2]); err != nil {
+				t.Fatalf("seed %q: %v", row[0], err)
+			}
+		}
+		if _, err := db.Exec(`PRAGMA user_version = 46`); err != nil {
+			t.Fatalf("reset user_version: %v", err)
+		}
+	})
+
+	s, err = Open(path)
+	if err != nil {
+		t.Fatalf("open v46 store: %v", err)
+	}
+	defer s.Close()
+
+	want := map[string]string{
+		"app::builtin::py::dict::items":   "python",
+		"web::builtin::js::array::push":   "javascript",
+		"web::builtin::ts::string::split": "typescript",
+		"svc::builtin::go::len":           "go",
+		"app/main.py::py":                 "py", // not a builtin: left alone
+	}
+	for id, wantLanguage := range want {
+		var got string
+		if err := s.db.QueryRow(`SELECT language FROM nodes WHERE id = ?`, id).Scan(&got); err != nil {
+			t.Fatalf("read %q: %v", id, err)
+		}
+		if got != wantLanguage {
+			t.Errorf("language for %q = %q, want %q", id, got, wantLanguage)
+		}
+	}
+	if v, err := readUserVersion(s.db); err != nil || v != currentSchemaVersion {
+		t.Fatalf("user_version = %d (err %v), want %d", v, err, currentSchemaVersion)
+	}
+}
