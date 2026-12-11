@@ -772,6 +772,13 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 				MaxCachedGenerations: conf.Views.MaxCachedGenerations,
 				MaxBytesPerGraph:     conf.Views.MaxBytesPerGraph,
 			},
+			// Idle worktrees park their build loop, then release their
+			// layers.
+			Idle: indexer.IdleCheckoutConfig{
+				Enabled:            true,
+				CoordinatorMinutes: conf.Views.IdleCoordinatorMinutes,
+				CheckoutDays:       conf.Views.IdleCheckoutDays,
+			},
 		})
 		if lerr != nil {
 			return nil, fmt.Errorf("build checkout lifecycle: %w", lerr)

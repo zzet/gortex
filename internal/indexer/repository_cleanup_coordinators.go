@@ -13,6 +13,7 @@ func (l *CheckoutLifecycle) closeRepositoryCoordinators(prefix string) {
 			l.revokeCheckoutTextRestartLocked(id)
 		}
 	}
+	parked := l.detachParkedForPrefixLocked(prefix)
 	actors := make(map[*CheckoutCoordinator]struct{})
 	for _, started := range l.started {
 		for _, actor := range started {
@@ -34,6 +35,9 @@ func (l *CheckoutLifecycle) closeRepositoryCoordinators(prefix string) {
 		_ = actor.Close()
 		l.oweRetirement(actor.DrainRetirements()...)
 		l.stopCheckoutWorkspaces(actor.root)
+	}
+	for _, record := range parked {
+		l.drainParkedCheckout(record)
 	}
 	l.coordMu.Lock()
 	for checkoutID, actor := range l.coordinators {

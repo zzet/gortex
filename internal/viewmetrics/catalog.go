@@ -102,6 +102,21 @@ const (
 	// CheckoutSearcherParkedBytes estimates the index memory held between
 	// coordinators for a checkout whose route survives a stop.
 	CheckoutSearcherParkedBytes = "views_checkout_searcher_parked_bytes"
+	// CoordinatorParksTotal counts coordinators parked: the loop and watcher
+	// stopped while the route, the reuse caches and the language servers stay,
+	// by why the park happened. CheckoutsParked is how many are parked now,
+	// and CheckoutUnparkedTotal how many parked checkouts a use resumed.
+	CoordinatorParksTotal = "views_coordinator_parks_total"
+	CheckoutsParked       = "views_checkouts_parked"
+	CheckoutUnparkedTotal = "views_checkout_unparked_total"
+	// IdleScanRunsTotal counts idle-scan passes that ran, and
+	// IdleScanSamplesTotal the working-tree samples (git status) they took:
+	// a scan over checkouts with nothing to give back takes none.
+	IdleScanRunsTotal    = "views_idle_scan_runs_total"
+	IdleScanSamplesTotal = "views_idle_scan_samples_total"
+	// CheckoutUseWritesTotal counts persisted last-use rows; writes are
+	// coalesced to at most one per checkout per minute.
+	CheckoutUseWritesTotal = "views_checkout_use_writes_total"
 
 	// GenerationPublishedTotal, GenerationSupersededTotal and
 	// GenerationRetiredTotal are the payload generation lifecycle, by who
@@ -385,6 +400,10 @@ const (
 	ContractRepairStuckReceipt  = "stuck_receipt"
 	ContractRepairStuckEnvelope = "stuck_envelope"
 )
+
+// Why a coordinator was parked: no use and no uncommitted edit for the idle
+// interval.
+const ParkReasonIdle = "idle"
 
 // Linked-checkout contract scheduling policies: start a linked worktree's job
 // only once the daemon is idle, at most one at a time and spaced, or at once.
@@ -809,6 +828,14 @@ var catalog = map[string]spec{
 
 	Coordinators:                {kind: kindGauge},
 	CheckoutSearcherParkedBytes: {kind: kindGauge},
+	CoordinatorParksTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelReason, values: []string{ParkReasonIdle}},
+	}},
+	CheckoutsParked:        {kind: kindGauge},
+	CheckoutUnparkedTotal:  {kind: kindCounter},
+	IdleScanRunsTotal:      {kind: kindCounter},
+	IdleScanSamplesTotal:   {kind: kindCounter},
+	CheckoutUseWritesTotal: {kind: kindCounter},
 
 	GenerationPublishedTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelOwner, values: []string{OwnerCheckout, OwnerRefView}},

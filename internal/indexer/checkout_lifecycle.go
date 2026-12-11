@@ -118,6 +118,10 @@ type CheckoutLifecycleConfig struct {
 	// poll. The daemon's stack turns it on; GORTEX_CHECKOUT_WATCH=off turns it
 	// off again.
 	WatchCheckouts bool
+	// Idle configures parking and releasing idle checkouts
+	// (checkout_idle_release.go, checkout_park.go). The zero value runs no
+	// park loop; the daemon's stack enables it.
+	Idle IdleCheckoutConfig
 
 	// indexBarrier is a test seam: it runs inside a promotion, between the
 	// sample the new corpus has to describe and the index that builds it,
@@ -200,6 +204,15 @@ type CheckoutLifecycle struct {
 	buildingRecoveryCutoff int64
 	// idle records checkout use for the idle release (checkout_idle_release.go).
 	idle idleCheckoutState
+	// idleCfg is the idle work's configuration; parker is the loop that runs
+	// it (checkout_park.go).
+	idleCfg IdleCheckoutConfig
+	parker  parkLoop
+	// idleSample samples a checkout with no coordinator for the idle scan;
+	// a test seam, nil in production. idleScanBudget bounds one scan pass;
+	// zero takes idleScanBudget.
+	idleSample     func(context.Context, store_sqlite.Checkout) (gitstate.DirtySnapshot, error)
+	idleScanBudget time.Duration
 	// retainedSweep tracks the throttling state for evictRetainedCoordinatorLayers
 	// (checkout_retained_budget.go).
 	retainedSweep retainedLayerSweepState
@@ -248,6 +261,14 @@ type CheckoutLifecycle struct {
 	coordinators     map[string]*CheckoutCoordinator
 	coordinatorHeads map[string]checkoutHeadIdentity
 	textRestarts     map[string]*checkoutTextRestart
+	// parked and parking are the park primitive's registry (checkout_park.go),
+	// under coordMu with the coordinators they exclude. parkWG joins parks
+	// still closing their coordinator; parkBarrier is a test seam between that
+	// close and the parked record's install.
+	parked      map[string]*parkedCheckout
+	parking     map[string]*parkingCheckout
+	parkWG      sync.WaitGroup
+	parkBarrier func()
 	// coordinatorActivating names the checkouts an on-demand activation is
 	// building a coordinator for right now, so a burst of selections spawns
 	// exactly one build. coordinatorClosing rejects new activations once Close
@@ -394,7 +415,8 @@ type CheckoutLifecycle struct {
 	// first pass is startup inventory and stays dormant until a session or
 	// query selects it; one minted in a later pass is a runtime addition,
 	// admitted eagerly unless cfgLazyWorktrees. In-memory, so a restart
-	// re-defers the inventory — a routed worktree resumes through its route.
+	// re-defers the inventory — a routed worktree is served from its route
+	// after a restart, with no coordinator until it is selected.
 	initialInventoryTaken map[string]bool
 	// cfgLazyWorktrees keeps runtime-discovered worktrees dormant as well, for
 	// worktree-heavy trees that never want an unselected view built. Off by
@@ -503,6 +525,7 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 		logger:                 logger,
 		now:                    now,
 		buildingRecoveryCutoff: now().Unix(),
+		idleCfg:                cfg.Idle,
 		leases:                 cfg.ViewLeases,
 		coordinators:           map[string]*CheckoutCoordinator{},
 		coordinatorHeads:       map[string]checkoutHeadIdentity{},
@@ -567,6 +590,10 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 	// adopts against the same store, and a lifecycle that never publishes
 	// anything itself still serves the dependents a sibling's publication moves.
 	l.baseAdoptionRelease = l.catalog.ObserveDedicatedBaseAdoptions(l.dedicatedBaseAdopted)
+	if cfg.Idle.Enabled {
+		l.logIdleSettings()
+		l.startParkLoop()
+	}
 	return l, nil
 }
 
@@ -672,8 +699,9 @@ func (l *CheckoutLifecycle) PropagateBaseAdvance(
 
 // NoteCheckoutUse tells a live coordinator that a request is reading its
 // checkout, so a base advance left pending for the next use is applied now.
-// It never starts a coordinator (ActivateCheckout does) and costs nothing when
-// nothing is pending.
+// It starts a coordinator only for a parked checkout, which a use resumes
+// (checkout_park.go); otherwise ActivateCheckout does, and this costs nothing
+// when nothing is pending.
 func (l *CheckoutLifecycle) NoteCheckoutUse(checkoutID, reason string) {
 	if l == nil || checkoutID == "" {
 		return
@@ -681,7 +709,15 @@ func (l *CheckoutLifecycle) NoteCheckoutUse(checkoutID, reason string) {
 	l.idle.noteUse(checkoutID, l.clock())
 	l.coordMu.Lock()
 	coordinator := l.coordinators[checkoutID]
+	_, parked := l.parked[checkoutID]
+	if parking := l.parking[checkoutID]; parking != nil {
+		parking.used = true
+	}
 	l.coordMu.Unlock()
+	if parked {
+		l.ActivateCheckout(checkoutID, "parked checkout used")
+		return
+	}
 	coordinator.wantRebase(reason, true)
 }
 
@@ -2525,6 +2561,11 @@ func (l *CheckoutLifecycle) beginCheckoutActivation(checkoutID string) (started,
 	if l.coordinatorClosing {
 		return false, false
 	}
+	// A park in progress activates the checkout once it has finished.
+	if parking := l.parking[checkoutID]; parking != nil {
+		parking.used = true
+		return false, true
+	}
 	if _, running := l.coordinators[checkoutID]; running {
 		return false, true
 	}
@@ -2884,6 +2925,9 @@ func (l *CheckoutLifecycle) buildCoordinator(
 		PrewarmDeferred: l.prewarmDeferral.defers,
 	}
 	builder = l.installContractCoreBuilder(builder)
+	// A parked checkout's caches seed its next coordinator before its loop
+	// starts, so an unchanged tree builds nothing.
+	parked := l.claimParkedCheckout(checkout)
 	coordinator, err := NewCheckoutCoordinator(CheckoutCoordinatorConfig{
 		GitWork:          &l.gitWork,
 		PrewarmRoute:     l.routePrewarm.call,
@@ -2917,9 +2961,14 @@ func (l *CheckoutLifecycle) buildCoordinator(
 		// same event storms, and a checkout whose watch configuration says how
 		// long to wait means it for its views too.
 		Debounce: time.Duration(watch.DebounceMs) * time.Millisecond,
+		parked:   parked,
 	})
 	if err != nil {
+		l.oweRetirement(parked.generations()...)
 		return nil, err
+	}
+	if parked != nil {
+		viewmetrics.Count(viewmetrics.CheckoutUnparkedTotal)
 	}
 	if owners := ownerRead.Owners(); len(owners) == 1 {
 		if family, found, err := l.catalog.GetRepositoryFamily(ctx, checkout.FamilyID); err == nil && found {
@@ -3442,6 +3491,8 @@ func (l *CheckoutLifecycle) stopCheckoutCoordinator(checkoutID, incarnation stri
 	if slot := l.textRestarts[checkoutID]; retainText && coordinator != nil && slot != nil && slot.actor == coordinator {
 		restart = slot
 	}
+	// Any stop also gives back a parked record (checkout_park.go).
+	parked := l.detachParkedLocked(checkoutID, incarnation)
 	delete(l.coordinators, checkoutID)
 	delete(l.coordinatorHeads, checkoutID)
 	// Under coordMu for the same reason as the install side: the level and
@@ -3464,6 +3515,7 @@ func (l *CheckoutLifecycle) stopCheckoutCoordinator(checkoutID, incarnation stri
 		l.oweRetirement(coordinator.DrainRetirements()...)
 		l.stopCheckoutWorkspaces(coordinator.root)
 	}
+	l.drainParkedCheckout(parked)
 	return true
 }
 
@@ -3588,6 +3640,7 @@ func (l *CheckoutLifecycle) Cancel() {
 		return
 	}
 	l.cancelOnce.Do(func() {
+		l.stopParkLoop()
 		if l.baseAdoptionRelease != nil {
 			l.baseAdoptionRelease()
 		}
@@ -3617,6 +3670,10 @@ func (l *CheckoutLifecycle) Cancel() {
 		for id := range l.textRestarts {
 			l.revokeCheckoutTextRestartLocked(id)
 		}
+		// Parked records are memory: shutdown discards them as it discards
+		// live coordinators' caches.
+		l.parked = nil
+		viewmetrics.SetGauge(viewmetrics.CheckoutsParked, 0)
 		actors := make(map[*CheckoutCoordinator]struct{})
 		for _, actor := range l.coordinators {
 			actors[actor] = struct{}{}
@@ -3640,6 +3697,16 @@ func (l *CheckoutLifecycle) Close() error {
 		return nil
 	}
 	l.Cancel()
+	l.joinParkLoop()
+	l.parkWG.Wait()
+	// The last minute of use reaches the store before it closes.
+	if l.catalog != nil {
+		flushCtx, cancelFlush := context.WithTimeout(context.Background(), idleCheckoutFinalFlush)
+		if err := l.flushCheckoutUse(flushCtx); err != nil && l.logger != nil {
+			l.logger.Debug("checkout lifecycle: final last-use flush failed", zap.Error(err))
+		}
+		cancelFlush()
+	}
 	l.closeAnalysisLane()
 	readersDrained := l.stopRepositoryAdmissions()
 	publishersDrained := l.stopRepositoryPublishers()
