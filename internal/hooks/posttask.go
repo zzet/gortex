@@ -180,6 +180,12 @@ func detectChangeSet(port int) (changes *changeSet, answered bool) {
 		"wait_deadline": started.Add(detectChangesWait).UTC().Format(time.RFC3339Nano),
 	}, detectChangesBudget)
 	if raw == "" {
+		if toolRefusedResolving("detect_changes") {
+			// The daemon answered: symbols are searchable but references
+			// are still resolving after a restart, so there is no change
+			// set to brief yet. Quiet, never "did not answer".
+			return nil, true
+		}
 		// The daemon refuses a wait_deadline that passed before it took
 		// the call up: a busy daemon, not an unreachable one.
 		return nil, answered && time.Since(started) < detectChangesWait

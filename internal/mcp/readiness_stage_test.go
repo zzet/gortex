@@ -27,7 +27,7 @@ func searchableStageServer(t *testing.T, srv *Server) *Server {
 	return srv
 }
 
-func callWrapped(t *testing.T, srv *Server, name string, args map[string]any) *mcplib.CallToolResult {
+func callRegisteredWrapped(t *testing.T, srv *Server, name string, args map[string]any) *mcplib.CallToolResult {
 	t.Helper()
 	tool := srv.MCPServer().GetTool(name)
 	require.NotNilf(t, tool, "tool %q must be registered", name)
@@ -75,7 +75,7 @@ func TestMCPGatingInSearchableStage(t *testing.T) {
 
 	// Before the commit every graph tool keeps the partial-results envelope.
 	for _, call := range nodeCalls {
-		obj := resultObject(t, callWrapped(t, srv, call.name, call.args))
+		obj := resultObject(t, callRegisteredWrapped(t, srv, call.name, call.args))
 		assert.Contains(t, obj, "warming", "%s before the searchable commit", call.name)
 		assert.NotContains(t, obj, "readiness", "%s before the searchable commit", call.name)
 	}
@@ -110,17 +110,17 @@ func TestMCPGatingInSearchableStage(t *testing.T) {
 	searchableStageServer(t, srv)
 
 	for _, call := range nodeCalls {
-		res := callWrapped(t, srv, call.name, call.args)
+		res := callRegisteredWrapped(t, srv, call.name, call.args)
 		require.False(t, res.IsError, "%s in the searchable stage: %s", call.name, toolResultText(res))
 		obj := resultObject(t, res)
 		assert.NotContains(t, obj, "warming", "%s answers complete in the searchable stage", call.name)
 		assert.Equal(t, "searchable", obj["readiness"], "%s", call.name)
 	}
-	assert.Contains(t, toolResultText(callWrapped(t, srv, "search_symbols", nodeCalls[0].args)), "Main",
+	assert.Contains(t, toolResultText(callRegisteredWrapped(t, srv, "search_symbols", nodeCalls[0].args)), "Main",
 		"search_symbols answers a non-empty result set in the searchable stage")
 
 	for _, name := range []string{"find_usages", "get_callers"} {
-		res := callWrapped(t, srv, name, map[string]any{"id": "main.go::Main", "format": "json"})
+		res := callRegisteredWrapped(t, srv, name, map[string]any{"id": "main.go::Main", "format": "json"})
 		require.True(t, res.IsError, "%s must be refused in the searchable stage: %s", name, toolResultText(res))
 		assert.Equal(t, string(ErrCodeResolving), resultErrorCode(res))
 		obj := resultObject(t, res)
@@ -130,7 +130,7 @@ func TestMCPGatingInSearchableStage(t *testing.T) {
 		assert.Equal(t, "searchable", data["readiness"])
 	}
 
-	summary := resultObject(t, callWrapped(t, srv, "get_file_summary", map[string]any{"path": "main.go", "format": "json"}))
+	summary := resultObject(t, callRegisteredWrapped(t, srv, "get_file_summary", map[string]any{"path": "main.go", "format": "json"}))
 	assert.Equal(t, false, summary["complete"], "get_file_summary is mixed: complete:false while searchable")
 	assert.ElementsMatch(t, []any{"edges", "dependents"}, summary["pending"])
 	assert.Contains(t, summary, "warming", "a mixed answer keeps the partial-results envelope")
@@ -140,10 +140,10 @@ func TestMCPGatingInSearchableStage(t *testing.T) {
 	wg.Wait()
 
 	assert.Equal(t, ReadinessReady, srv.AdmissionStage())
-	res := callWrapped(t, srv, "find_usages", map[string]any{"id": "main.go::Main", "format": "json"})
+	res := callRegisteredWrapped(t, srv, "find_usages", map[string]any{"id": "main.go::Main", "format": "json"})
 	assert.Empty(t, resultErrorCode(res), "find_usages answers once ready: %s", toolResultText(res))
 	for _, call := range nodeCalls {
-		obj := resultObject(t, callWrapped(t, srv, call.name, call.args))
+		obj := resultObject(t, callRegisteredWrapped(t, srv, call.name, call.args))
 		assert.NotContains(t, obj, "warming", "%s once ready", call.name)
 		assert.NotContains(t, obj, "readiness", "%s once ready: no stage marker", call.name)
 	}
