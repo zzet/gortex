@@ -518,6 +518,19 @@ func indexedRustCallee(t *testing.T, src, name string) (*graph.Graph, string) {
 	return g, id
 }
 
+func TestVerifyChanges_RustMultilineMacroType(t *testing.T) {
+	for _, arg := range []string{"b", `"b"`} {
+		t.Run(arg, func(t *testing.T) {
+			sig := "fn f(x: m!(a,\n    " + arg + "))"
+			g, id := indexedRustCallee(t, sig+" {}", "f")
+			r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: id, NewSignature: sig}})
+			require.Empty(t, r.Errors)
+			require.Equal(t, 1, r.CheckedCallers)
+			require.True(t, r.Clean, "%+v", r.Violations)
+		})
+	}
+}
+
 func TestVerifyChanges_RustForeignVariadic(t *testing.T) {
 	const foreign = `extern "C" { fn log(fmt: *const u8, ...); fn all(...); }`
 	for _, tc := range []struct{ name, callee, proposal, mismatch string }{

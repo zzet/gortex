@@ -719,8 +719,8 @@ func childOfTypeRust(n *sitter.Node, t string) *sitter.Node {
 // flattening first would let a line comment swallow the rest of the declaration.
 func writeRustSignaturePart(b *strings.Builder, part *sitter.Node, src []byte) {
 	text := src[part.StartByte():part.EndByte()]
-	if !bytes.ContainsAny(text, `/"'`) {
-		// No comment or literal to distinguish; avoid a tree walk.
+	if !bytes.ContainsAny(text, `/"'!`) {
+		// No comment, literal or macro invocation to distinguish; avoid a tree walk.
 		first := true
 		for field := range bytes.FieldsSeq(text) {
 			if !first {
@@ -738,7 +738,7 @@ func writeRustSignaturePart(b *strings.Builder, part *sitter.Node, src []byte) {
 		case "line_comment", "block_comment":
 			return
 		case "string_literal", "raw_string_literal", "char_literal", "token_tree":
-			// Keep literal contents and macro token spacing verbatim.
+			// Keep literal contents and macro inputs verbatim, as in rustparams type comparisons.
 		default:
 			if count := int(n.ChildCount()); count > 0 {
 				for i := 0; i < count; i++ {
