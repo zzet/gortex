@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -28,6 +29,9 @@ const (
 	// dialer never gives up.
 	proxyBackoffMin = 250 * time.Millisecond
 	proxyBackoffMax = time.Second
+	// proxyMismatchRetry is how often the dialer re-checks a daemon that
+	// speaks an incompatible protocol.
+	proxyMismatchRetry = 30 * time.Second
 	// proxyResetCoalesce is the shortest gap between two sets of restart
 	// notifications. A trailing set always follows the last restart.
 	proxyResetCoalesce = 2 * time.Second
@@ -41,6 +45,7 @@ type proxyTimings struct {
 	writeDeadline   time.Duration
 	backoffMin      time.Duration
 	backoffMax      time.Duration
+	mismatchRetry   time.Duration
 	resetCoalesce   time.Duration
 	dropLogInterval time.Duration
 }
@@ -51,6 +56,7 @@ func defaultProxyTimings() proxyTimings {
 		writeDeadline:   proxyWriteDeadline,
 		backoffMin:      proxyBackoffMin,
 		backoffMax:      proxyBackoffMax,
+		mismatchRetry:   proxyMismatchRetry,
 		resetCoalesce:   proxyResetCoalesce,
 		dropLogInterval: proxyDropLogInterval,
 	}
@@ -171,14 +177,28 @@ func (d *proxyDialer) connect(ctx context.Context, snapshot proxyRestoreSnapshot
 			}
 			return
 		}
-		// Report the failure without waiting: the relay only uses the latest
-		// error to describe the outage.
-		select {
-		case d.results <- result:
-		default:
+		var wait time.Duration
+		if errors.Is(result.err, daemon.ErrProtocolVersionMismatch) {
+			// An incompatible daemon does not go away by itself: the relay
+			// must learn of it, and the next check waits the mismatch retry.
+			select {
+			case d.results <- result:
+			case <-ctx.Done():
+				return
+			}
+			delay = 0
+			wait = d.timings.mismatchRetry
+		} else {
+			// Report the failure without waiting: the relay only uses the
+			// latest error to describe the outage.
+			select {
+			case d.results <- result:
+			default:
+			}
+			delay = nextProxyBackoff(delay, d.timings)
+			wait = delay
 		}
-		delay = nextProxyBackoff(delay, d.timings)
-		timer := time.NewTimer(delay)
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

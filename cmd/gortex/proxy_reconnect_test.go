@@ -417,6 +417,143 @@ func TestRelayModernSessionGetsNoUnsolicitedNotifications(t *testing.T) {
 	}
 }
 
+// A daemon that speaks an incompatible protocol after a restart is not an
+// outage: waiting does not fix it. Requests get the non-retryable -32098 with
+// the action that does, decided by the protocol number first, and the proxy
+// stays up.
+func TestRelayMismatchOnReconnectAnswersRestartHost(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		daemonProtocol int
+		daemonVersion  string
+		wantAction     string
+	}{
+		// A newer protocol wins over an older release number.
+		{name: "newer protocol", daemonProtocol: daemon.ProtocolVersion + 1, daemonVersion: "v0.0.1", wantAction: "restart_mcp_host"},
+		// An older protocol wins over a newer release number.
+		{name: "older protocol", daemonProtocol: daemon.ProtocolVersion - 1, daemonVersion: "v99.0.0", wantAction: "restart_daemon"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initial, daemonA := newTestProxyDaemon(t, "daemon-a")
+			mismatch := &daemon.ProtocolMismatchError{
+				DaemonVersion:       tc.daemonVersion,
+				DaemonProtocol:      tc.daemonProtocol,
+				DaemonProtocolKnown: true,
+				ClientProtocol:      daemon.ProtocolVersion,
+				Message:             "protocol mismatch",
+			}
+			dial := func(daemon.Handshake) (*daemon.Client, error) { return nil, mismatch }
+			relay := startTestRelay(t, initial, dial, testProxyTimings())
+
+			relay.send(t, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"operation":"source"}}}`)
+			daemonA.next(t)
+			daemonA.stop()
+			// The parked read is answered as soon as the mismatch is known.
+			parked := requireTestError(t, relay.next(t), "1", proxyDaemonUnavailableCode)
+			if parked["cause"] != "version_mismatch" || parked["delivery_unknown"] != true {
+				t.Fatalf("parked read answer = %v, want version_mismatch with delivery unknown", parked)
+			}
+
+			relay.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search"}}`)
+			data := requireTestError(t, relay.next(t), "2", proxyDaemonUnavailableCode)
+			want := map[string]any{
+				"retryable":        false,
+				"delivery_unknown": false,
+				"cause":            "version_mismatch",
+				"daemon_state":     "incompatible",
+				"required_action":  tc.wantAction,
+				"daemon_version":   tc.daemonVersion,
+				"daemon_protocol":  float64(tc.daemonProtocol),
+				"proxy_protocol":   float64(daemon.ProtocolVersion),
+			}
+			for key, value := range want {
+				if data[key] != value {
+					t.Errorf("data[%q] = %v, want %v (data %v)", key, data[key], value, data)
+				}
+			}
+			if version, _ := data["proxy_version"].(string); version == "" {
+				t.Errorf("missing proxy_version in %v", data)
+			}
+
+			// The dialer keeps re-checking, but the entry is reported once,
+			// and the proxy keeps serving the host.
+			time.Sleep(30 * time.Millisecond)
+			if got := strings.Count(relay.stderr.String(), "is incompatible with this binary"); got != 1 {
+				t.Fatalf("mismatch stderr lines = %d, want 1:\n%s", got, relay.stderr.String())
+			}
+			relay.send(t, `{"jsonrpc":"2.0","id":3,"method":"ping"}`)
+			requireTestResult(t, relay.next(t), "3")
+		})
+	}
+}
+
+func TestProxyMismatchActionUsesReleaseOnlyWhenProtocolIsEqualOrUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		identity daemonIdentity
+		want     string
+	}{
+		{name: "same protocol newer release", identity: daemonIdentity{version: "v0.65.0", protocol: daemon.ProtocolVersion, protocolKnown: true}, want: "restart_mcp_host"},
+		{name: "same protocol older release", identity: daemonIdentity{version: "v0.63.0", protocol: daemon.ProtocolVersion, protocolKnown: true}, want: "restart_daemon"},
+		{name: "unknown protocol newer release", identity: daemonIdentity{version: "v0.65.0"}, want: "restart_mcp_host"},
+		{name: "unknown protocol dev build", identity: daemonIdentity{version: "v0.0.0-dev"}, want: "restart_daemon"},
+		{name: "newer protocol older release", identity: daemonIdentity{version: "v0.63.0", protocol: daemon.ProtocolVersion + 1, protocolKnown: true}, want: "restart_mcp_host"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := proxyMismatchAction(tc.identity, "v0.64.12"); got != tc.want {
+				t.Fatalf("proxyMismatchAction = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Once a compatible daemon is reachable again, the mismatch sub-state ends
+// with a normal restore.
+func TestRelayMismatchRecoversWhenCompatibleDaemonReturns(t *testing.T) {
+	initial, daemonA := newTestProxyDaemon(t, "daemon-a")
+	restarted, daemonB := newTestProxyDaemon(t, "daemon-b")
+	queue := &testDialQueue{}
+	var compatible atomic.Bool
+	mismatch := &daemon.ProtocolMismatchError{
+		DaemonVersion:       "v99.0.0",
+		DaemonProtocol:      daemon.ProtocolVersion + 1,
+		DaemonProtocolKnown: true,
+		ClientProtocol:      daemon.ProtocolVersion,
+		Message:             "protocol mismatch",
+	}
+	dial := func(h daemon.Handshake) (*daemon.Client, error) {
+		if compatible.Load() {
+			return queue.dial(h)
+		}
+		return nil, mismatch
+	}
+	relay := startTestRelay(t, initial, dial, testProxyTimings())
+
+	daemonA.stop()
+	waitForLockedBuffer(t, relay.stderr, "is incompatible with this binary")
+	relay.send(t, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search"}}`)
+	data := requireTestError(t, relay.next(t), "1", proxyDaemonUnavailableCode)
+	if data["daemon_state"] != "incompatible" {
+		t.Fatalf("daemon_state = %v, want incompatible", data["daemon_state"])
+	}
+
+	queue.push(restarted)
+	compatible.Store(true)
+	if got := relay.next(t); !jsonFrameMethod(got, "notifications/message") {
+		t.Fatalf("expected the reset message after recovery, got %s", got)
+	}
+	if got := relay.next(t); !jsonFrameMethod(got, "notifications/tools/list_changed") {
+		t.Fatalf("expected tools/list_changed after recovery, got %s", got)
+	}
+	relay.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"operation":"source"}}}`)
+	request := daemonB.next(t)
+	if !testFrameHasID(request, "2") {
+		t.Fatalf("read after recovery was not forwarded: %s", request)
+	}
+	daemonB.reply(t, request, `{"content":[]}`)
+	requireTestResult(t, relay.next(t), "2")
+}
+
 // testDialQueue hands out queued clients, one per dial, and reports the
 // daemon unavailable when the queue is empty.
 type testDialQueue struct {

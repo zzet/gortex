@@ -14,6 +14,7 @@ import (
 
 	"github.com/zzet/gortex/internal/daemon"
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
+	semver "github.com/zzet/gortex/internal/version"
 )
 
 const (
@@ -102,6 +103,10 @@ type proxyRelayState struct {
 	// lastErr is the latest connection loss or failed attempt, used to
 	// describe the outage in -32098 replies.
 	lastErr error
+	// mismatch is set while the reachable daemon speaks an incompatible
+	// protocol. Requests are then answered with the non-retryable form of
+	// -32098 that names the action that fixes it.
+	mismatch *daemonIdentity
 
 	pending        map[string]*proxyPendingRequest
 	daemonInstance string
@@ -324,6 +329,9 @@ func (s *proxyRelayState) answerDisconnected(frame []byte, pending *proxyPending
 	if peekFrameMethod(frame) == "ping" {
 		return s.writeHost(append(jsonRPCResult(pending.id, map[string]any{}), '\n'))
 	}
+	if s.mismatch != nil {
+		return s.writeMismatch(pending.id, false)
+	}
 	s.kickDialer()
 	return s.writeUnavailable(pending.id, s.outageCause(), true, false)
 }
@@ -397,9 +405,15 @@ func (s *proxyRelayState) completeRequest(pending *proxyPendingRequest, response
 
 func (s *proxyRelayState) handleDialResult(result proxyDialResult) error {
 	if result.client == nil {
-		if result.err != nil && s.client == nil {
-			s.lastErr = result.err
+		if result.err == nil || s.client != nil {
+			return nil
 		}
+		s.lastErr = result.err
+		if errors.Is(result.err, daemon.ErrProtocolVersionMismatch) {
+			return s.enterMismatch(daemonIdentityFromMismatch(result.err))
+		}
+		// The incompatible daemon is gone; describe the outage normally.
+		s.mismatch = nil
 		return nil
 	}
 	if s.client != nil {
@@ -452,6 +466,7 @@ func (s *proxyRelayState) install(client *daemon.Client) {
 	s.client = client
 	s.everConnected = true
 	s.lastErr = nil
+	s.mismatch = nil
 	connCtx, cancel := context.WithCancel(s.ctx)
 	s.connCancel = cancel
 	go readProxyDaemonFrames(connCtx, client, s.connGen, s.events)
@@ -835,6 +850,102 @@ func (s *proxyRelayState) writeUnavailable(id json.RawMessage, cause error, retr
 		return err
 	}
 	return s.writeHost(append(reply, '\n'))
+}
+
+// enterMismatch switches to the mismatch sub-state: one stderr line on entry,
+// and parked reads are answered now rather than when the hold expires, since
+// waiting cannot help them.
+func (s *proxyRelayState) enterMismatch(identity daemonIdentity) error {
+	entering := s.mismatch == nil
+	s.mismatch = &identity
+	if !entering {
+		return nil
+	}
+	if s.stderr != nil {
+		fmt.Fprintf(s.stderr, "[gortex mcp] daemon %s (protocol %s) is incompatible with this binary %s (protocol %d); %s\n",
+			daemonVersionLabel(identity.version), identity.protocolLabel(), daemonVersionLabel(binaryVersion()),
+			daemon.ProtocolVersion, proxyMismatchRemedy(proxyMismatchAction(identity, binaryVersion())))
+	}
+	for _, pending := range s.parked() {
+		delete(s.pending, pending.key)
+		s.rearmNote(pending)
+		if err := s.writeMismatch(pending.id, true); err != nil {
+			return err
+		}
+	}
+	s.armParkTimer()
+	return nil
+}
+
+// writeMismatch answers a request while the daemon is incompatible: -32098,
+// not retryable, with the versions on both sides and the action that fixes
+// it.
+func (s *proxyRelayState) writeMismatch(id json.RawMessage, deliveryUnknown bool) error {
+	identity := *s.mismatch
+	local := binaryVersion()
+	action := proxyMismatchAction(identity, local)
+	var daemonProtocol any
+	if identity.protocolKnown {
+		daemonProtocol = identity.protocol
+	}
+	data := map[string]any{
+		"retryable":        false,
+		"delivery_unknown": deliveryUnknown,
+		"cause":            "version_mismatch",
+		"daemon_state":     "incompatible",
+		"required_action":  action,
+		"daemon_version":   daemonVersionLabel(identity.version),
+		"daemon_protocol":  daemonProtocol,
+		"proxy_version":    daemonVersionLabel(local),
+		"proxy_protocol":   daemon.ProtocolVersion,
+	}
+	message := fmt.Sprintf("Gortex daemon %s (protocol %s) is incompatible with this MCP server %s (protocol %d); %s.",
+		daemonVersionLabel(identity.version), identity.protocolLabel(), daemonVersionLabel(local),
+		daemon.ProtocolVersion, proxyMismatchRemedy(action))
+	reply, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"error": map[string]any{
+			"code":    proxyDaemonUnavailableCode,
+			"message": message,
+			"data":    data,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return s.writeHost(append(reply, '\n'))
+}
+
+// proxyMismatchAction decides which side of a mismatch must change. The
+// protocol number decides first; the release decides only when the protocol
+// is unknown or equal. A newer daemon means this proxy is the stale side, so
+// the host must restart it from the upgraded binary; otherwise the daemon
+// must be restarted.
+func proxyMismatchAction(identity daemonIdentity, local string) string {
+	if identity.protocolKnown && identity.protocol != daemon.ProtocolVersion {
+		if identity.protocol > daemon.ProtocolVersion {
+			return "restart_mcp_host"
+		}
+		return "restart_daemon"
+	}
+	if identity.version == "" || identity.version == "v0.0.0-dev" || local == "" || local == "v0.0.0-dev" {
+		// A development build has no release order.
+		return "restart_daemon"
+	}
+	if daemonRelease, err := semver.Parse(identity.version); err == nil {
+		if localRelease, err := semver.Parse(local); err == nil && semver.Compare(daemonRelease, localRelease) > 0 {
+			return "restart_mcp_host"
+		}
+	}
+	return "restart_daemon"
+}
+
+func proxyMismatchRemedy(action string) string {
+	if action == "restart_mcp_host" {
+		return "restart the MCP host so it starts the upgraded gortex binary"
+	}
+	return "run `gortex daemon restart`"
 }
 
 // proxySessionStateTool reports whether a successful call to the tool leaves

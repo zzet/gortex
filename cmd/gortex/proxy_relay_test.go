@@ -624,6 +624,7 @@ func testProxyTimings() proxyTimings {
 		writeDeadline:   time.Second,
 		backoffMin:      time.Millisecond,
 		backoffMax:      5 * time.Millisecond,
+		mismatchRetry:   5 * time.Millisecond,
 		resetCoalesce:   0,
 		dropLogInterval: time.Minute,
 	}
