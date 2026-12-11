@@ -104,7 +104,8 @@ func literalizePattern(pattern string) string {
 // bytes of s it consumed, and whether s opens a usable one at all.
 //
 // Two shapes need rewriting for the regexp engine: git's negation marker
-// is "!" where regexp wants "^", and a "*" or "$" inside the brackets is
+// is "!" where regexp wants "^" (plus an explicit "/", which a negated
+// class must still not match), and a "*" or "$" inside the brackets is
 // literal text that go-gitignore's later substitution passes would
 // otherwise rewrite (its "*" expansion, and its "#$~" sentinel). Anything
 // that still fails to compile is reported as "not a bracket expression"
@@ -130,11 +131,14 @@ func scanBracketExpr(s string) (string, int, bool) {
 			// that only closes past one was never a bracket expression.
 			return "", 0, false
 		case ']':
-			inner := s[1:j]
+			inner := escapeInBracketExpr(s[1:j])
 			if negated {
-				inner = "^" + inner[1:]
+				// A negated class still never matches the path
+				// separator in git, so keep "/" out of it explicitly:
+				// "[^x]" alone would let "foo[!x]bar" match "foo/bar".
+				inner = "^" + inner[1:] + "/"
 			}
-			out := "[" + escapeInBracketExpr(inner) + "]"
+			out := "[" + inner + "]"
 			if _, err := regexp.Compile(out); err != nil {
 				return "", 0, false
 			}

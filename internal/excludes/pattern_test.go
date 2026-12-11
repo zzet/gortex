@@ -116,6 +116,9 @@ func TestMatcher_BracketExpressions(t *testing.T) {
 		// git spells class negation with "!"; the regexp engine wants "^".
 		{"[!a-z]*", []string{"Build", "9lives"}, []string{"alpha", "zeta"}},
 		{"[^a-z]*", []string{"Build"}, []string{"alpha"}},
+		// A negated class is still a wildcard, so it never matches "/".
+		{"foo[!x]bar", []string{"fooabar", "sub/foo-bar"}, []string{"foo/bar", "fooxbar"}},
+		{"a[^.]b", []string{"a-b"}, []string{"a/b", "a.b"}},
 		// A "*" inside brackets is literal text on both sides.
 		{"x[*?]y", []string{"x*y", "x?y"}, []string{"xay", "xy"}},
 		// pandas' Emacs lock pattern.
@@ -180,7 +183,8 @@ func TestLiteralizePattern(t *testing.T) {
 		{"!keep$", `!keep\$`},
 		{"a|b", `a\|b`},
 		{"?", "[^/]"},
-		{"[!a-z]", "[^a-z]"},
+		{"[!a-z]", "[^a-z/]"},
+		{"[^*]", `[^\*/]`},
 		{"[abc]", "[abc]"},
 		{"lib[", `lib\[`},
 		{`\*`, `\*`},
