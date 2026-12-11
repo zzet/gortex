@@ -188,6 +188,8 @@ func TestColdTrackKillRearmsDeferredPasses(t *testing.T) {
 // Each deferred pass clears its own bit when it completes, and only that
 // bit; a restart in between sees exactly the passes still owed.
 func TestDeferredPassesClearOnePassAtATime(t *testing.T) {
+	// The one-function fixture is below the enrichment admission floor.
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
 	repo := t.TempDir() // not a git repository: only the row can re-arm enrichment
 	writeFile(t, filepath.Join(repo, "main.go"), "package main\n\nfunc main() { helper() }\n\nfunc helper() {}\n")
 	store := openTestSqlite(t)
@@ -238,6 +240,8 @@ func TestDeferredPassesClearOnePassAtATime(t *testing.T) {
 
 // A partial enrichment keeps its bit, as it keeps today's pending marker.
 func TestDeferredEnrichPartialKeepsItsBit(t *testing.T) {
+	// The one-function fixture is below the enrichment admission floor.
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
 	repo := t.TempDir()
 	writeFile(t, filepath.Join(repo, "main.go"), "package main\n\nfunc main() {}\n")
 	store := openTestSqlite(t)
@@ -484,6 +488,8 @@ func (p *contractsBitProbe) samples() []bool {
 // reads no enrichment output, so it runs, and clears its bit, before the
 // enrichment pool starts. A restart during enrichment then owes no re-parse.
 func TestContractCorePassRunsAheadOfEnrichment(t *testing.T) {
+	// The one-function fixture is below the enrichment admission floor.
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
 	entry, cm := workTestRepo(t)
 	store := openTestSqlite(t)
 	probe := &contractsBitProbe{spyEnrichProvider: &spyEnrichProvider{}, store: store, prefix: "repo"}
