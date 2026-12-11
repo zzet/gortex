@@ -3,7 +3,6 @@ package indexer
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -40,21 +39,9 @@ const (
 // from it; past the bound the generation is owed to the sweep instead.
 const unpublishedDisposeTimeout = 2 * time.Second
 
-// unpublishedOutcomes counts disposeUnpublished's outcomes since start.
-var unpublishedOutcomes struct {
-	deletedInline atomic.Int64
-	deferred      atomic.Int64
-}
-
 // noteUnpublishedOutcome counts one settled unpublished generation.
 func noteUnpublishedOutcome(outcome string) {
 	viewmetrics.Count(viewmetrics.GenerationScratchTotal, outcome)
-	switch outcome {
-	case unpublishedDeletedInline:
-		unpublishedOutcomes.deletedInline.Add(1)
-	case unpublishedDeferred:
-		unpublishedOutcomes.deferred.Add(1)
-	}
 }
 
 // disposeUnpublished settles a generation a build of this coordinator failed
