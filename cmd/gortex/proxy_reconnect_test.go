@@ -128,8 +128,10 @@ func TestRelayDisconnectedCallAnswersWithin100ms(t *testing.T) {
 	if data["retryable"] != true || data["delivery_unknown"] != false {
 		t.Fatalf("delivery flags = %v, want retryable and delivered-not", data)
 	}
-	if state, _ := data["daemon_state"].(string); state == "" {
-		t.Fatalf("missing daemon_state in %v", data)
+	// The daemon closed the connection and no dial has failed since: it
+	// stopped, it is not unreachable.
+	if state, _ := data["daemon_state"].(string); state != "stopped" {
+		t.Fatalf("daemon_state = %q in %v, want stopped", state, data)
 	}
 }
 
@@ -779,4 +781,32 @@ func testResultTexts(t *testing.T, frame []byte) []string {
 		texts = append(texts, item.Text)
 	}
 	return texts
+}
+
+// A host retrying in a loop while the daemon is gone cuts the dialer's
+// backoff short at most once per minimum backoff, not once per request. The
+// final check can only pass early, never fail by timing.
+func TestRelayDisconnectedRequestsKickTheDialerOncePerBackoff(t *testing.T) {
+	var dials atomic.Int32
+	dial := func(daemon.Handshake) (*daemon.Client, error) {
+		dials.Add(1)
+		return nil, daemon.ErrDaemonUnavailable
+	}
+	timings := testProxyTimings()
+	timings.backoffMin, timings.backoffMax = time.Minute, time.Minute
+	initial, daemonA := newTestProxyDaemon(t, "daemon-a")
+	relay := startTestRelay(t, initial, dial, timings)
+
+	daemonA.stop()
+	waitForTestCount(t, &dials, 1)
+	for i := 1; i <= 5; i++ {
+		id := strconv.Itoa(i)
+		relay.send(t, `{"jsonrpc":"2.0","id":`+id+`,"method":"tools/call","params":{"name":"search","arguments":{"operation":"symbols","query":"x"}}}`)
+		requireTestError(t, relay.next(t), id, proxyDaemonUnavailableCode)
+	}
+	waitForTestCount(t, &dials, 2)
+	time.Sleep(50 * time.Millisecond)
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("dials = %d, want 2: the first attempt and one kick", got)
+	}
 }

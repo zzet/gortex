@@ -57,7 +57,7 @@ Once `gortex mcp` is relaying to the daemon, it keeps the MCP host's stdio conne
 | `ping` | `{}` |
 | `initialize`, `server/discover`, `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list` | Answered by the proxy from a catalogue built the way the daemon builds its own, with real schemas: the session's surface from `GORTEX_TOOLS` / `--tools`, over the global config's `mcp.tools` and `GORTEX_MCP_TOOLS_*`. The instructions end with a line saying the daemon is unavailable or starting. Results of 2026-07-28 requests carry `ttlMs: 0`. |
 | `subscriptions/listen` | Acknowledged by the proxy, see [2026-07-28 sessions](#2026-07-28-sessions). |
-| `tools/call` and any other request | `-32098` at once, `retryable: true`. The request also triggers an immediate reconnect attempt. |
+| `tools/call` and any other request | `-32098` at once, `retryable: true`. The request also triggers an immediate reconnect attempt, at most one per 250 ms. |
 | Notifications, and replies to daemon requests | Dropped. Stderr gets one line per kind per minute. |
 
 The proxy cannot see a platform `.gortex.yaml` or the daemon's own `--tools`, so a cold list can differ from the daemon's. The host is told to read the list again once a daemon is connected, whether it is the same instance or a new one.
@@ -79,7 +79,7 @@ The catalogue is built off the relay the first time it is needed. Until it is re
 | Field | Meaning |
 |---|---|
 | `retryable`, `delivery_unknown` | As in the table above. |
-| `daemon_state` | `starting` (no connect attempt has failed yet), `stopped` (nothing listens on the daemon socket), `unreachable` (a daemon is there, but connecting or restoring the session failed), `incompatible` (see below). |
+| `daemon_state` | `starting` (no connect attempt has failed yet), `stopped` (nothing listens on the daemon socket, or the daemon closed the connection), `unreachable` (a daemon is there, but connecting or restoring the session failed), `incompatible` (see below). |
 | `cause` | The error behind the outage, or `version_mismatch`. |
 
 When the reachable daemon speaks an incompatible protocol, waiting does not help, and every request (except `ping`) gets the non-retryable form, with these extra fields:

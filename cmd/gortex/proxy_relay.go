@@ -10,6 +10,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
@@ -150,6 +151,9 @@ type proxyRelayState struct {
 	// lastErr is the latest connection loss or failed attempt, used to
 	// describe the outage in -32098 replies.
 	lastErr error
+	// lastKick is when a disconnected request last cut the dialer's backoff
+	// short.
+	lastKick time.Time
 	// mismatch is set while the reachable daemon speaks an incompatible
 	// protocol. Requests are then answered with the non-retryable form of
 	// -32098 that names the action that fixes it.
@@ -849,7 +853,15 @@ func (s *proxyRelayState) requestConnect() {
 	}
 }
 
+// kickDialer cuts the dialer's backoff short, at most once per minimum
+// backoff, so a host retrying in a loop does not turn every request into a
+// dial (each one a full handshake timeout against a wedged daemon).
 func (s *proxyRelayState) kickDialer() {
+	now := time.Now()
+	if !s.lastKick.IsZero() && now.Sub(s.lastKick) < s.timings.backoffMin {
+		return
+	}
+	s.lastKick = now
 	select {
 	case s.dialer.kick <- struct{}{}:
 	default:
@@ -1350,17 +1362,25 @@ func (s *proxyRelayState) outageCause() error {
 }
 
 // daemonState classifies the outage for -32098 replies: no attempt has
-// failed yet (starting), nothing listens on the socket (stopped), or the
-// daemon is there but not usable (unreachable).
+// failed yet (starting), nothing listens on the socket or the daemon closed
+// the connection (stopped), or the daemon is there but not usable
+// (unreachable).
 func (s *proxyRelayState) daemonState() string {
 	switch {
 	case s.lastErr == nil:
 		return "starting"
-	case errors.Is(s.lastErr, daemon.ErrDaemonUnavailable):
+	case errors.Is(s.lastErr, daemon.ErrDaemonUnavailable), proxyPeerClosed(s.lastErr):
 		return "stopped"
 	default:
 		return "unreachable"
 	}
+}
+
+// proxyPeerClosed reports whether a connection error means the daemon closed
+// its end, as a daemon that exits does.
+func proxyPeerClosed(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }
 
 func (s *proxyRelayState) writeUnavailable(id json.RawMessage, cause error, retryable, deliveryUnknown bool) error {
