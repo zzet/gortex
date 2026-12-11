@@ -34,9 +34,23 @@ func (s *Store) AllEdgesLight(kinds ...graph.EdgeKind) []*graph.Edge {
 		return s.queryEdgesLightSQL(`SELECT `+edgeColsLight+` FROM edges WHERE view_gen = ? ORDER BY id`, s.viewGen)
 	}
 	if !s.analysisPaged {
+		params := append(args, s.viewGen)
+		if s.kindGenerationIndexPresent() {
+			q := `SELECT ` + edgeColsLight + ` FROM edges INDEXED BY ` + edgesByKindGenerationIndexName +
+				` WHERE kind IN (` + inPlaceholders(len(args)) + `) AND view_gen = ? ORDER BY id`
+			out, err := s.queryEdgesLightSQLChecked(q, params...)
+			if isNoSuchIndexErr(err) {
+				s.forgetKindGenerationIndex()
+			} else if err != nil {
+				panicOnFatal(err)
+				return out
+			} else {
+				return out
+			}
+		}
 		q := `SELECT ` + edgeColsLight + ` FROM edges WHERE kind IN (` +
 			inPlaceholders(len(args)) + `) AND view_gen = ? ORDER BY id`
-		return s.queryEdgesLightSQL(q, append(args, s.viewGen)...)
+		return s.queryEdgesLightSQL(q, params...)
 	}
 	type idEdge struct {
 		id   int64
@@ -70,18 +84,25 @@ func (s *Store) AllEdgesLight(kinds ...graph.EdgeKind) []*graph.Edge {
 // including a row whose promoted scalars will not scan — is raised rather than
 // returned as a silently truncated slice.
 func (s *Store) queryEdgesLightSQL(q string, args ...any) []*graph.Edge {
-	rows, err := s.db.Query(q, args...)
+	out, err := s.queryEdgesLightSQLChecked(q, args...)
 	if err != nil {
 		panicOnFatal(err)
-		return nil
+		return out
+	}
+	return out
+}
+
+func (s *Store) queryEdgesLightSQLChecked(q string, args ...any) ([]*graph.Edge, error) {
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 	var out []*graph.Edge
 	for rows.Next() {
 		e, err := s.scanEdgeLight(rows)
 		if err != nil {
-			panicOnFatal(err)
-			return out
+			return out, err
 		}
 		if e == nil {
 			continue
@@ -89,7 +110,7 @@ func (s *Store) queryEdgesLightSQL(q string, args ...any) []*graph.Edge {
 		out = append(out, e)
 	}
 	if err := rows.Err(); err != nil {
-		panicOnFatal(err)
+		return out, err
 	}
-	return out
+	return out, nil
 }

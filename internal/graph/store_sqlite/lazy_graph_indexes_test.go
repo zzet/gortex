@@ -374,7 +374,7 @@ func TestKindGenerationIndexBuildHold(t *testing.T) {
 		}
 	})
 
-	t.Run("wal_over_the_reclaim_threshold", func(t *testing.T) {
+	t.Run("wal_over_the_reclaim_threshold_keeps_waiting", func(t *testing.T) {
 		logs.reset()
 		drop()
 		if walFileSize(s.dbPath+"-wal") <= 1 {
@@ -383,18 +383,60 @@ func TestKindGenerationIndexBuildHold(t *testing.T) {
 		setThreshold(1)
 		t.Cleanup(func() { setThreshold(0) })
 		var hold lazyIndexHold
-		s.buildMissingLazyIndexes(&hold, time.Now(), time.Second)
+		start := time.Now()
+		s.buildMissingLazyIndexes(&hold, start, time.Second)
 		if s.kindGenerationIndexPresent() || !strings.Contains(logs.text(), "reason=wal_over_reclaim_threshold") {
 			t.Fatalf("a -wal over the threshold did not hold the build:\n%s", logs.text())
 		}
+		// Even past lazyIndexMaxHold, a WAL hold keeps waiting rather than
+		// forcing a CREATE INDEX onto an oversized WAL.
+		s.buildMissingLazyIndexes(&hold, start.Add(2*lazyIndexMaxHold), time.Second)
+		if s.kindGenerationIndexPresent() {
+			t.Fatal("WAL hold forced the build past lazyIndexMaxHold")
+		}
 		setThreshold(1 << 50)
-		s.buildMissingLazyIndexes(&hold, time.Now(), time.Second)
+		s.buildMissingLazyIndexes(&hold, start.Add(2*lazyIndexMaxHold+time.Minute), time.Second)
 		if !s.kindGenerationIndexPresent() {
 			t.Fatal("not built once the -wal was under the threshold")
 		}
+		if !s.LazyIndexStats().KindGenerationPresent {
+			t.Fatal("LazyIndexStats().KindGenerationPresent did not report true after build")
+		}
 	})
 
-	t.Run("bounded", func(t *testing.T) {
+	t.Run("build_lane_busy_and_writer_wanted_hold", func(t *testing.T) {
+		logs.reset()
+		drop()
+		var laneBusy atomic.Bool
+		s.SetBuildLaneBusy(laneBusy.Load)
+		t.Cleanup(func() { s.SetBuildLaneBusy(nil) })
+
+		laneBusy.Store(true)
+		var hold lazyIndexHold
+		start := time.Now()
+		s.buildMissingLazyIndexes(&hold, start, time.Second)
+		s.buildMissingLazyIndexes(&hold, start.Add(2*lazyIndexMaxHold), time.Second)
+		if s.kindGenerationIndexPresent() || !strings.Contains(logs.text(), "reason=build_lane_busy") {
+			t.Fatalf("build_lane_busy did not hold the build:\n%s", logs.text())
+		}
+		laneBusy.Store(false)
+
+		logs.reset()
+		endWrite := s.AnnounceWrite()
+		s.buildMissingLazyIndexes(&hold, start.Add(2*lazyIndexMaxHold+lazyIndexHoldLogEvery), time.Second)
+		if s.kindGenerationIndexPresent() || !strings.Contains(logs.text(), "reason=writer_wanted") {
+			endWrite()
+			t.Fatalf("writer_wanted did not hold the build:\n%s", logs.text())
+		}
+		endWrite()
+
+		s.buildMissingLazyIndexes(&hold, start.Add(2*lazyIndexMaxHold+2*time.Minute), time.Second)
+		if !s.kindGenerationIndexPresent() {
+			t.Fatal("not built once interactive work ended")
+		}
+	})
+
+	t.Run("bounded_owner_hold", func(t *testing.T) {
 		logs.reset()
 		drop()
 		owner.Store(true)

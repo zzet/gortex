@@ -3,8 +3,12 @@
 package store_sqlite
 
 import (
+	"context"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -328,4 +332,162 @@ func BenchmarkKindGenerationIndex(b *testing.B) {
 			})
 		}
 	}
+}
+
+// TestMeasureKindGenerationIndexBuild times the first lazy build of
+// edges_by_kind_generation on a multi-million-edge store (elapsed time, how
+// long a concurrent write waits behind it, peak -wal size, and index size).
+// Set GORTEX_MEASURE_KIND_INDEX_EDGES (e.g. 3000000) to run.
+func TestMeasureKindGenerationIndexBuild(t *testing.T) {
+	totalEdges, _ := strconv.Atoi(os.Getenv("GORTEX_MEASURE_KIND_INDEX_EDGES"))
+	if totalEdges <= 0 {
+		t.Skip("set GORTEX_MEASURE_KIND_INDEX_EDGES to the edge count to measure")
+	}
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off")
+	s, err := Open(filepath.Join(t.TempDir(), "measure_kind_index.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	s.stopCheckpointLoop()
+	s.stopMaintenanceLane()
+
+	// Seed totalEdges across 8 generations with realistic kinds and metadata.
+	// Insert via SQLite recursive CTE inside a bulk window so seeding several
+	// million edges takes seconds rather than minutes of per-row CGO calls.
+	seedStart := time.Now()
+	const generations = 8
+	metaJSON := `{"via":"member","receiver_type":"Service","confidence_src":"ast"}`
+	if _, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + edgesByKindGenerationIndexName); err != nil {
+		t.Fatal(err)
+	}
+	s.forgetKindGenerationIndex()
+	if _, err := s.writerDB.Exec(`PRAGMA synchronous = OFF`); err != nil {
+		t.Fatal(err)
+	}
+	// Drop non-unique secondary indexes during seed and recreate them before
+	// measuring so the store matches a real populated database.
+	dropIdx := []string{
+		"edges_by_from", "edges_by_from_line", "edges_by_from_line_kind",
+		"edges_by_to", "edges_by_js_module", "edges_by_kind", "edges_by_file",
+		"edges_by_generation", "edges_by_file_generation",
+	}
+	for _, idx := range dropIdx {
+		if _, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + idx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const seedBatch = 500_000
+	for start := 0; start < totalEdges; start += seedBatch {
+		end := min(start+seedBatch, totalEdges)
+		_, err := s.writerDB.Exec(`
+WITH RECURSIVE cnt(i) AS (
+	SELECT ?
+	UNION ALL
+	SELECT i + 1 FROM cnt WHERE i + 1 < ?
+)
+INSERT INTO edges(from_id, to_id, kind, file_path, line, meta, view_gen)
+SELECT
+	'repo/pkg/f' || (i % 2000) || '.go::fn' || i,
+	'repo/pkg/t' || ((i * 7) % 2000) || '.go::sym' || (i % 50000),
+	CASE i % 5
+		WHEN 0 THEN 'CALLS'
+		WHEN 1 THEN 'REFERENCES'
+		WHEN 2 THEN 'IMPORTS'
+		WHEN 3 THEN 'MEMBER_OF'
+		ELSE 'IMPLEMENTS'
+	END,
+	'repo/pkg/f' || (i % 2000) || '.go',
+	(i % 500) + 1,
+	?,
+	i % ?
+FROM cnt`, start, end, metaJSON, generations)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.writerDB.Exec(edgesByGenerationIndexDDL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.writerDB.Exec(`CREATE INDEX IF NOT EXISTS edges_by_kind ON edges(kind)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.writerDB.Exec(`PRAGMA synchronous = NORMAL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.writerDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("fixture: %d edges across %d generations seeded in %s", totalEdges, generations, time.Since(seedStart).Round(time.Millisecond))
+
+	pragma := func(name string) int64 {
+		var v int64
+		if err := s.writerDB.QueryRow(`PRAGMA ` + name).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	pageSize := pragma("page_size")
+	beforeUsed, beforeFree := pragma("page_count"), pragma("freelist_count")
+	walPath := s.dbPath + "-wal"
+	var walPeak atomic.Int64
+	walPeak.Store(walFileSize(walPath))
+
+	stopPoll := make(chan struct{})
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if sz := walFileSize(walPath); sz > walPeak.Load() {
+				walPeak.Store(sz)
+			}
+			select {
+			case <-stopPoll:
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+
+	// Launch a concurrent write shortly after the build acquires writeMu so
+	// we measure how long an interactive edit waits behind CREATE INDEX + ANALYZE.
+	writeDone := make(chan time.Duration, 1)
+	writeErrCh := make(chan error, 1)
+	go func() {
+		for !s.writeMu.held() {
+			time.Sleep(time.Millisecond)
+		}
+		wStart := time.Now()
+		err := s.AddBatchChecked([]*graph.Node{{
+			ID: "repo/edit.go::Edited", Name: "Edited", Kind: graph.KindFunction,
+			FilePath: "repo/edit.go", StartLine: 1, RepoPrefix: "repo",
+		}}, nil)
+		writeDone <- time.Since(wStart)
+		writeErrCh <- err
+	}()
+
+	buildStart := time.Now()
+	if err := s.buildKindGenerationIndexOnce(context.Background()); err != nil {
+		close(stopPoll)
+		<-pollDone
+		t.Fatalf("buildKindGenerationIndexOnce: %v", err)
+	}
+	elapsed := time.Since(buildStart)
+	if sz := walFileSize(walPath); sz > walPeak.Load() {
+		walPeak.Store(sz)
+	}
+	close(stopPoll)
+	<-pollDone
+
+	writeWait := <-writeDone
+	if err := <-writeErrCh; err != nil {
+		t.Fatalf("concurrent write failed: %v", err)
+	}
+	afterUsed, afterFree := pragma("page_count"), pragma("freelist_count")
+	indexBytes := ((afterUsed - beforeUsed) + (beforeFree - afterFree)) * pageSize
+	t.Logf("edges=%d elapsed=%s concurrent_write_wait=%s wal_peak_mib=%.1f index_mib=%.1f",
+		totalEdges, elapsed.Round(time.Millisecond), writeWait.Round(time.Millisecond),
+		float64(walPeak.Load())/(1<<20), float64(indexBytes)/(1<<20))
 }

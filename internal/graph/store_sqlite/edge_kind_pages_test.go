@@ -239,9 +239,19 @@ func TestEdgeKindPageRereadsUnhintedWhenItsIndexIsGone(t *testing.T) {
 func TestEdgeKindReadersFallBackWhenTheKindGenerationIndexIsGone(t *testing.T) {
 	s := edgeKindPagesFixture(t)
 	for _, when := range []string{"before_the_call", "between_pages"} {
-		for _, h := range []*Store{s, s.AtGeneration(edgeKindPagesDerived)} {
+		for _, h := range []*Store{
+			s, s.AtGeneration(edgeKindPagesDerived),
+			s.BindAnalysisPages().(*Store), s.AtGeneration(edgeKindPagesDerived).BindAnalysisPages().(*Store),
+		} {
 			for _, reader := range edgeKindReaders() {
-				t.Run(fmt.Sprintf("%s/gen%d/%s", when, h.viewGen, reader.name), func(t *testing.T) {
+				mode := "default"
+				if h.analysisPaged {
+					mode = "paged"
+				}
+				if when == "between_pages" && (!h.analysisPaged || reader.name == "EdgesLightSeq") {
+					continue
+				}
+				t.Run(fmt.Sprintf("%s/%s/gen%d/%s", when, mode, h.viewGen, reader.name), func(t *testing.T) {
 					_, err := s.writerDB.Exec(edgesByKindGenerationIndexDDL)
 					require.NoError(t, err)
 					require.True(t, s.kindGenerationIndexPresent())
@@ -262,7 +272,7 @@ func TestEdgeKindReadersFallBackWhenTheKindGenerationIndexIsGone(t *testing.T) {
 						})
 					})
 					require.Equal(t, edgeKindPagesWant(h), got)
-					if when == "before_the_call" || reader.name != "AllEdgesLight" {
+					if (when == "before_the_call" && !(h.analysisPaged && reader.name == "EdgesLightSeq")) || (when == "between_pages" && reader.name != "AllEdgesLight") {
 						require.Equal(t, lazyIndexUnknown, s.kindGenerationIndex.Load(), "the reader did not forget the dropped index")
 					}
 					s.forgetKindGenerationIndex()

@@ -89,17 +89,28 @@ func (s *Store) scanFrameworkCensusKind(
 			return out, true, decodeFrameworkCensusMeta(kind, meta, &out)
 		}, yield)
 	}
-	source := `edges`
-	hinted := s.edgeKindIndexPresent()
-	if hinted {
-		source += ` INDEXED BY ` + edgesByKindIndexName
+	buildQuery := func(src, genPred string) string {
+		return `SELECT ` + cols + ` FROM ` + src + ` WHERE kind = ? AND ` + genPred + ` = ? ORDER BY id`
 	}
-	buildQuery := func(src string) string {
-		return `SELECT ` + cols + ` FROM ` + src + ` WHERE kind = ? AND +view_gen = ? ORDER BY id`
+	var rows *sql.Rows
+	var err error
+	if s.kindGenerationIndexPresent() {
+		rows, err = s.db.Query(buildQuery(`edges INDEXED BY `+edgesByKindGenerationIndexName, `view_gen`), string(kind), s.viewGen)
+		if isNoSuchIndexErr(err) {
+			s.forgetKindGenerationIndex()
+			rows, err = nil, nil
+		}
 	}
-	rows, err := s.db.Query(buildQuery(source), string(kind), s.viewGen)
-	if isNoSuchIndexErr(err) && hinted {
-		rows, err = s.db.Query(buildQuery(`edges`), string(kind), s.viewGen)
+	if rows == nil && err == nil {
+		source := `edges`
+		hinted := s.edgeKindIndexPresent()
+		if hinted {
+			source += ` INDEXED BY ` + edgesByKindIndexName
+		}
+		rows, err = s.db.Query(buildQuery(source, `+view_gen`), string(kind), s.viewGen)
+		if isNoSuchIndexErr(err) && hinted {
+			rows, err = s.db.Query(buildQuery(`edges`, `+view_gen`), string(kind), s.viewGen)
+		}
 	}
 	if err != nil {
 		panicOnFatal(err)

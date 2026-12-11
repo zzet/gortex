@@ -20,6 +20,22 @@ func (s *Store) EdgesByKindKindFirst(kind graph.EdgeKind) iter.Seq[*graph.Edge] 
 		}
 	}
 	return func(yield func(*graph.Edge) bool) {
+		if s.kindGenerationIndexPresent() {
+			out, err := s.queryEdgesSQLChecked(kindGenerationEdgesByKindSQL, string(kind), s.viewGen)
+			if isNoSuchIndexErr(err) {
+				s.forgetKindGenerationIndex()
+			} else if err != nil {
+				panicOnFatal(err)
+				return
+			} else {
+				for _, e := range out {
+					if !yield(e) {
+						return
+					}
+				}
+				return
+			}
+		}
 		out := s.queryEdgesSQL(baseEdgesByKindSQL, string(kind), s.viewGen)
 		for _, e := range out {
 			if !yield(e) {

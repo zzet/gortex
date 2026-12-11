@@ -147,12 +147,13 @@ func isNoSuchIndexErr(err error) bool {
 
 // LazyIndexStats is the lazy builder's telemetry.
 type LazyIndexStats struct {
-	Present   bool
-	Builds    int64
-	Deferrals int64
-	Failures  int64
-	LastBuild time.Duration
-	LastError string
+	Present               bool
+	KindGenerationPresent bool
+	Builds                int64
+	Deferrals             int64
+	Failures              int64
+	LastBuild             time.Duration
+	LastError             string
 }
 
 type lazyIndexCounters struct {
@@ -161,18 +162,20 @@ type lazyIndexCounters struct {
 	lastError                   atomic.Value // string
 }
 
-// LazyIndexStats reports whether edges_by_file_generation is present and what
-// the builder did (its counters cover every lazy index it builds).
+// LazyIndexStats reports whether edges_by_file_generation and
+// edges_by_kind_generation are present and what the builder did (its counters
+// cover every lazy index it builds).
 func (s *Store) LazyIndexStats() LazyIndexStats {
 	if s.coreless() {
 		return LazyIndexStats{}
 	}
 	st := LazyIndexStats{
-		Present:   s.fileGenerationIndexPresent(),
-		Builds:    s.lazyIndex.builds.Load(),
-		Deferrals: s.lazyIndex.deferrals.Load(),
-		Failures:  s.lazyIndex.failures.Load(),
-		LastBuild: time.Duration(s.lazyIndex.lastBuildNanos.Load()),
+		Present:               s.fileGenerationIndexPresent(),
+		KindGenerationPresent: s.kindGenerationIndexPresent(),
+		Builds:                s.lazyIndex.builds.Load(),
+		Deferrals:             s.lazyIndex.deferrals.Load(),
+		Failures:              s.lazyIndex.failures.Load(),
+		LastBuild:             time.Duration(s.lazyIndex.lastBuildNanos.Load()),
 	}
 	if msg, ok := s.lazyIndex.lastError.Load().(string); ok {
 		st.LastError = msg
@@ -271,23 +274,35 @@ func (s *Store) SetLazyIndexBuildHold(hold func() bool) {
 	s.lazyIndexBuildHold.Store(&hold)
 }
 
-// kindGenerationIndexHoldReason is why the build waits now, or "".
-func (s *Store) kindGenerationIndexHoldReason() string {
-	if hold := s.lazyIndexBuildHold.Load(); hold != nil && (*hold)() {
-		return "owner_hold"
+// kindGenerationIndexHoldReason returns why the build waits now, whether
+// lazyIndexMaxHold bounds that hold, or ("", false) when clear.
+// Interactive demand (writeWanted / buildLaneBusy) and WAL pressure keep
+// waiting indefinitely: readers remain correct without the index, whereas
+// forcing CREATE INDEX during an edit/build or while WAL reclaim is behind
+// stalls edits or piles the whole index onto an already oversized WAL. Only
+// the owner hold (warm-up) is bounded by lazyIndexMaxHold.
+func (s *Store) kindGenerationIndexHoldReason() (reason string, bounded bool) {
+	if s.writeWanted() {
+		return "writer_wanted", false
+	}
+	if s.buildLaneBusy() {
+		return "build_lane_busy", false
 	}
 	threshold, _ := s.walReclaimBounds()
 	if threshold > 0 && s.dbPath != "" {
 		if size := walFileSize(s.dbPath + "-wal"); size > threshold {
-			return fmt.Sprintf("wal_over_reclaim_threshold wal_bytes=%d threshold=%d", size, threshold)
+			return fmt.Sprintf("wal_over_reclaim_threshold wal_bytes=%d threshold=%d", size, threshold), false
 		}
 	}
-	return ""
+	if hold := s.lazyIndexBuildHold.Load(); hold != nil && (*hold)() {
+		return "owner_hold", true
+	}
+	return "", false
 }
 
 // holdKindGenerationIndexBuild reports whether this pass leaves the build.
 func (s *Store) holdKindGenerationIndexBuild(hold *lazyIndexHold, now time.Time) bool {
-	reason := s.kindGenerationIndexHoldReason()
+	reason, bounded := s.kindGenerationIndexHoldReason()
 	if reason == "" {
 		*hold = lazyIndexHold{}
 		return false
@@ -296,7 +311,7 @@ func (s *Store) holdKindGenerationIndexBuild(hold *lazyIndexHold, now time.Time)
 		hold.since = now
 	}
 	held := now.Sub(hold.since)
-	if held >= lazyIndexMaxHold {
+	if bounded && held >= lazyIndexMaxHold {
 		log.Printf("store_sqlite: lazy index %s building despite its hold reason=%s held=%s max_hold=%s",
 			edgesByKindGenerationIndexName, reason, held.Round(time.Second), lazyIndexMaxHold)
 		*hold = lazyIndexHold{}
@@ -304,8 +319,13 @@ func (s *Store) holdKindGenerationIndexBuild(hold *lazyIndexHold, now time.Time)
 	}
 	if hold.logged.IsZero() || now.Sub(hold.logged) >= lazyIndexHoldLogEvery {
 		hold.logged = now
-		log.Printf("store_sqlite: lazy index %s build held reason=%s held=%s builds_anyway_after=%s",
-			edgesByKindGenerationIndexName, reason, held.Round(time.Second), lazyIndexMaxHold)
+		if bounded {
+			log.Printf("store_sqlite: lazy index %s build held reason=%s held=%s builds_anyway_after=%s",
+				edgesByKindGenerationIndexName, reason, held.Round(time.Second), lazyIndexMaxHold)
+		} else {
+			log.Printf("store_sqlite: lazy index %s build held reason=%s held=%s",
+				edgesByKindGenerationIndexName, reason, held.Round(time.Second))
+		}
 	}
 	return true
 }
@@ -352,6 +372,9 @@ func (s *Store) buildLazyIndex(ctx context.Context, name, ddl string, state *ato
 		defer s.writeMu.Unlock()
 		if s.bulkConn != nil {
 			return fmt.Errorf("bulk window open")
+		}
+		if name == edgesByKindGenerationIndexName && (s.writeWanted() || s.buildLaneBusy()) {
+			return fmt.Errorf("interactive demand active")
 		}
 		present, err := s.lazyIndexPresentLocked(ctx, name, state)
 		if err != nil {
