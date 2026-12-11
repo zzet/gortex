@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -162,13 +163,25 @@ func warmupWALRetryable(batchCtx context.Context, err error) bool {
 // the parallel phase: WAL pressure, or a root whose identity could not be
 // established within its deadline. Identity observation runs Git and stats
 // that every parallel load shares (the process-wide Git limiter, two stat slots
-// per indexer), so a large worktree family can miss the deadline in the burst
-// and make it once it runs alone. The refusal comes before anything is
-// published for the root, so the retry starts from a clean state.
+// per indexer), so a large worktree family can miss the deadline in the burst.
+// The retry runs alone and with warmupRetryIdentityBudget, since such a family
+// can miss the default deadline even alone. The refusal comes before anything
+// is published for the root, so the retry starts from a clean state.
 func warmupRetryable(batchCtx context.Context, err error) bool {
 	return warmupWALRetryable(batchCtx, err) ||
 		(err != nil && batchCtx.Err() == nil && errors.Is(err, indexer.ErrRepoIdentityPending))
 }
+
+// warmupRetryIdentityBudget bounds root identity observation in the serial
+// warmup retry, in place of the default two seconds that every other track
+// keeps as its guard against a physically stuck stat. Naming a configured
+// bare root inventories its whole worktree family, one Git process per linked
+// worktree, and for a few dozen worktrees on macOS that alone can take more
+// than two seconds with nothing else running. The retry loads one repository
+// at a time after the parallel phase, so waiting longer delays no other load;
+// ten seconds covers such a family with margin and still ends a stuck root's
+// retry, and so the warmup, within a bounded time.
+const warmupRetryIdentityBudget = 10 * time.Second
 
 // warmupWALRetries collects repositories to retry after the parallel phase,
 // each with the refusal that deferred it.

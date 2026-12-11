@@ -87,7 +87,7 @@ func (a *prefixStatAllowance) canonical(ctx context.Context, root string) (track
 // The two fixed discovery operations share the existing identity allowance.
 // Canonical membership lookup must not parse workspace configuration or run git.
 func (a *prefixStatAllowance) observeNaming(ctx context.Context, root string, read func(context.Context, string) trackNamingFacts) (trackNamingFacts, error) {
-	ctx, cancelBudget := context.WithTimeout(ctx, prefixOwnershipTimeout)
+	ctx, cancelBudget := context.WithTimeout(ctx, identityBudget(ctx))
 	defer cancelBudget()
 	if err := a.acquire(ctx); err != nil {
 		return trackNamingFacts{}, err
