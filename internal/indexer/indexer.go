@@ -32,6 +32,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/intern"
+	"github.com/zzet/gortex/internal/killpoint"
 	"github.com/zzet/gortex/internal/licenses"
 	"github.com/zzet/gortex/internal/modules"
 	"github.com/zzet/gortex/internal/parser"
@@ -3899,6 +3900,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					break
 				}
 				sampleDrainWAL()
+				killpoint.Reached("node_loop")
 				if retErr != nil && drainChecksCancellation(ctx) && ctx.Err() != nil {
 					break
 				}
@@ -3968,6 +3970,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					break
 				}
 				sampleDrainWAL()
+				killpoint.Reached("edge_loop")
 				edgeRows := len(edges)
 				drainPressure.afterEdgeBatch(edgeRows)
 			}
@@ -4058,6 +4061,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				); serr != nil {
 					retErr = fmt.Errorf("indexer: persist compact shadow sidecars: %w", serr)
 				}
+			}
+			if retErr == nil {
+				killpoint.Reached("fts")
 			}
 			if hasFTS {
 				if retErr == nil && ftsReady {
