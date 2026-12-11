@@ -1497,8 +1497,14 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err
 	// through this fence instead of waiting for it: compute stops at its next
 	// cancellation check and every later write, including the bookkeeping
 	// below, is refused. A withdrawn repository has nothing left to report.
+	// A superseded fence is one whose teardown did not commit, seen by an
+	// indexer a re-index replaced: the repository is still tracked, so the
+	// skipped pass is an error and its pending marker stays set.
 	fence := idx.deferredEnrichFence()
 	if fence.Withdrawn() {
+		if fence.Superseded() {
+			return fmt.Errorf("%s: deferred enrichment: %w", idx.repoPrefix, semantic.ErrApplyWithdrawn)
+		}
 		idx.logger.Info("deferred enrichment skipped",
 			zap.String("repo", idx.repoPrefix),
 			zap.String("reason", "repository withdrawn"))
@@ -1506,10 +1512,11 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err
 	}
 	defer func() {
 		// Only a teardown that still holds the fence removes the repository.
-		// One whose purge did not commit reopened it with a fresh fence: the
+		// One whose purge did not commit superseded it with a fresh fence: the
 		// repository is still tracked and this pass did not finish, so its
-		// error stands and its pending marker stays set.
-		if err != nil && fence.Withdrawn() && idx.deferredEnrichFence() == fence {
+		// error stands and its pending marker stays set. The mark is on the
+		// fence, so it also reaches a pass of an indexer a re-index replaced.
+		if err != nil && fence.Withdrawn() && !fence.Superseded() {
 			idx.logger.Info("deferred enrichment withdrawn",
 				zap.String("repo", idx.repoPrefix), zap.Error(err))
 			err = nil
@@ -1550,6 +1557,11 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err
 			defer cancel()
 			stop := context.AfterFunc(ctx, cancel)
 			defer stop()
+			// AfterFunc on a context that is already done runs cancel in a
+			// new goroutine, so the pass could start before it lands.
+			if ctx.Err() != nil {
+				cancel()
+			}
 		}
 		for _, language := range languages {
 			files := byLanguage[language]

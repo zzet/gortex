@@ -323,8 +323,18 @@ path state is `{exists, kind, git, ignored}` plus `sha256` on a regular-file
 source. A lifecycle precondition or the aliasing rule reports `status:
 "conflict: …"` and an argument failure reports `status: "failed: …"`, with the
 top-level `conflicts` counting both; content edits are not checked against disk
-until the locked commit. `transaction_id` makes the applying call idempotent
-under a lost response; under `dry_run` it is inert.
+until the locked commit. The optional `options.transaction_id` is inert under
+`dry_run`. Applying calls return a server-generated ID when it is omitted,
+including in the `batch_transaction={...}` block of a deadline response. Supply
+your own ID before sending the edit if you need to recover when no reply arrives.
+
+Query it with `change(operation:"receipt", options:{transaction_id: …})` in
+the same view, or with a status-only batch call. Both lookups are read-only.
+If the journal was interrupted or `graph_status` is `untracked`, replay
+identical changes under the same ID to recover it without reapplying the edits.
+`pending` means publication still has an owner; `failed` records the original
+terminal failure. To repair the graph after a failure, use
+`workspace_admin(operation:"reindex")` rather than resubmitting the edit.
 
 Preview a semantic refactor:
 
