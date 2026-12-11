@@ -1615,8 +1615,9 @@ type walCheckpointSchedule struct {
 	interval     time.Duration
 	nextPeriodic time.Time
 	// cycle is the build-lane deferral episode (checkpoint_cycle_yield.go).
-	cycle   cycleDeferral
-	passive *walPassiveState // installed only by the real background producer
+	cycle      cycleDeferral
+	stoodAside walReclaimSkipLog
+	passive    *walPassiveState // installed only by the real background producer
 }
 
 func newWALCheckpointSchedule(now time.Time, interval time.Duration, thresholdBytes int64) walCheckpointSchedule {
@@ -1645,10 +1646,11 @@ func (s *walCheckpointSchedule) attemptYielding(now time.Time, walPath string, l
 	if now.Before(s.nextPeriodic) && !s.gate.due(now, walPath) {
 		return false
 	}
-	if lane.reclaimOwns(walPath) {
+	if owned, policyBytes, threshold := lane.reclaimOwner(walPath); owned {
 		if s.passive != nil {
 			s.passive.update(func(st *WALPassiveStats) { st.StoodAsideReclaim++; st.LastOutcome = "stood_aside_reclaim" })
 		}
+		logPassiveReclaimStandAside(&s.stoodAside, now, policyBytes, threshold)
 		// Over the reclaim's threshold the reclaim backfills and resets the
 		// log itself; a long PASSIVE here would only hold the one background
 		// checkpoint slot and refuse it (checkpoint_lease) for the length of
