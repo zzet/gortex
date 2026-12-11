@@ -226,17 +226,30 @@ func (s *Store) runLazyIndexBuilder(done chan<- struct{}) {
 
 // buildMissingLazyIndexes is one builder pass: each lazy index that is
 // missing is built, one after the other; edges_by_kind_generation only when
-// its hold lets it.
+// its hold and post-yield backoff let it.
 func (s *Store) buildMissingLazyIndexes(hold *lazyIndexHold, now time.Time, wait time.Duration) {
+	s.buildMissingLazyIndexesWith(hold, now, wait, s.buildKindGenerationIndexOnce)
+}
+
+func (s *Store) buildMissingLazyIndexesWith(hold *lazyIndexHold, now time.Time, wait time.Duration, buildKind func(context.Context) error) {
 	if !s.fileGenerationIndexPresent() {
-		s.runLazyIndexBuild(edgesByFileGenerationIndexName, wait, s.buildLazyIndexOnce)
+		_ = s.runLazyIndexBuild(edgesByFileGenerationIndexName, wait, s.buildLazyIndexOnce)
 	}
 	if s.kindGenerationIndexPresent() {
 		*hold = lazyIndexHold{}
 		return
 	}
+	if !hold.yieldUntil.IsZero() && now.Before(hold.yieldUntil) {
+		return
+	}
 	if !s.holdKindGenerationIndexBuild(hold, now) {
-		s.runLazyIndexBuild(edgesByKindGenerationIndexName, wait, s.buildKindGenerationIndexOnce)
+		err := s.runLazyIndexBuild(edgesByKindGenerationIndexName, wait, buildKind)
+		if err == nil {
+			*hold = lazyIndexHold{}
+		} else if errors.Is(err, errLazyIndexYielded) {
+			next := hold.recordYield(now)
+			log.Printf("store_sqlite: lazy index %s yield backoff next_attempt_in=%s", edgesByKindGenerationIndexName, next)
+		}
 	}
 }
 
@@ -260,9 +273,35 @@ func (s *Store) buildMissingLazyIndexes(hold *lazyIndexHold, now time.Time, wait
 // starts and at most once per lazyIndexHoldLogEvery after that.
 // edges_by_file_generation is not held: its build is as before.
 
-// lazyIndexHold is the builder's state of one hold.
+// Post-yield backoff bounds for edges_by_kind_generation. On a busy large
+// store, retrying every 60 s poll after a yield would repeatedly scan and sort
+// edges only to discard the work on the next edit; doubling up to 30 minutes
+// lets the store settle before trying again, and resets on a completed build.
+const (
+	lazyIndexYieldInitialBackoff = 2 * time.Minute
+	lazyIndexYieldMaxBackoff     = 30 * time.Minute
+)
+
+// lazyIndexHold is the builder's state of one hold and its post-yield backoff.
 type lazyIndexHold struct {
 	since, logged time.Time
+	yieldBackoff  time.Duration
+	yieldUntil    time.Time
+}
+
+func (h *lazyIndexHold) clearHold() {
+	h.since = time.Time{}
+	h.logged = time.Time{}
+}
+
+func (h *lazyIndexHold) recordYield(now time.Time) time.Duration {
+	if h.yieldBackoff <= 0 {
+		h.yieldBackoff = lazyIndexYieldInitialBackoff
+	} else {
+		h.yieldBackoff = min(h.yieldBackoff*2, lazyIndexYieldMaxBackoff)
+	}
+	h.yieldUntil = now.Add(h.yieldBackoff)
+	return h.yieldBackoff
 }
 
 // SetLazyIndexBuildHold installs the owner's hold on the
@@ -310,7 +349,7 @@ func (s *Store) kindGenerationIndexHoldReason() (reason string, bounded bool) {
 func (s *Store) holdKindGenerationIndexBuild(hold *lazyIndexHold, now time.Time) bool {
 	reason, bounded := s.kindGenerationIndexHoldReason()
 	if reason == "" {
-		*hold = lazyIndexHold{}
+		hold.clearHold()
 		return false
 	}
 	if hold.since.IsZero() {
@@ -320,7 +359,7 @@ func (s *Store) holdKindGenerationIndexBuild(hold *lazyIndexHold, now time.Time)
 	if bounded && held >= lazyIndexMaxHold {
 		log.Printf("store_sqlite: lazy index %s building despite its hold reason=%s held=%s max_hold=%s",
 			edgesByKindGenerationIndexName, reason, held.Round(time.Second), lazyIndexMaxHold)
-		*hold = lazyIndexHold{}
+		hold.clearHold()
 		return false
 	}
 	if hold.logged.IsZero() || now.Sub(hold.logged) >= lazyIndexHoldLogEvery {
@@ -337,7 +376,7 @@ func (s *Store) holdKindGenerationIndexBuild(hold *lazyIndexHold, now time.Time)
 }
 
 // runLazyIndexBuild runs one build, cancelled when the store closes.
-func (s *Store) runLazyIndexBuild(name string, wait time.Duration, build func(context.Context) error) {
+func (s *Store) runLazyIndexBuild(name string, wait time.Duration, build func(context.Context) error) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	stop := make(chan struct{})
 	go func() {
@@ -350,9 +389,10 @@ func (s *Store) runLazyIndexBuild(name string, wait time.Duration, build func(co
 	err := build(ctx)
 	close(stop)
 	cancel()
-	if err != nil {
+	if err != nil && !errors.Is(err, errLazyIndexYielded) {
 		log.Printf("store_sqlite: lazy index %s deferred error=%q next_attempt_in=%s", name, err, wait)
 	}
+	return err
 }
 
 // buildLazyIndexOnce builds edges_by_file_generation once.
@@ -380,7 +420,7 @@ func (s *Store) buildLazyIndex(ctx context.Context, name, ddl string, state *ato
 			return fmt.Errorf("bulk window open")
 		}
 		if name == edgesByKindGenerationIndexName && (s.writeWanted() || s.buildLaneBusy()) {
-			return fmt.Errorf("interactive demand active")
+			return fmt.Errorf("%w: interactive demand active", errLazyIndexYielded)
 		}
 		present, err := s.lazyIndexPresentLocked(ctx, name, state)
 		if err != nil {

@@ -529,3 +529,73 @@ SELECT 'f' || i, 't' || (i % 10000), 'CALLS', 'a.go', 1, '{}', i % 4 FROM cnt`)
 		t.Fatal("follow-up idle build did not build edges_by_kind_generation")
 	}
 }
+
+func TestKindGenerationIndexYieldBackoff(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off")
+	s, _ := openTempStore(t)
+	s.stopCheckpointLoop()
+	s.stopMaintenanceLane()
+
+	if _, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + edgesByKindGenerationIndexName); err != nil {
+		t.Fatal(err)
+	}
+	s.forgetKindGenerationIndex()
+
+	var attempts int
+	var nextErr error
+	buildStub := func(context.Context) error {
+		attempts++
+		return nextErr
+	}
+
+	var hold lazyIndexHold
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	// First yield backs off for lazyIndexYieldInitialBackoff (2m).
+	nextErr = errLazyIndexYielded
+	s.buildMissingLazyIndexesWith(&hold, now, lazyIndexPollInterval, buildStub)
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1", attempts)
+	}
+	s.buildMissingLazyIndexesWith(&hold, now.Add(lazyIndexYieldInitialBackoff-time.Second), lazyIndexPollInterval, buildStub)
+	if attempts != 1 {
+		t.Fatalf("rebuilt before backoff elapsed: attempts = %d", attempts)
+	}
+
+	// Second yield doubles to 4m, then 8m, 16m, capped at 30m.
+	now = now.Add(lazyIndexYieldInitialBackoff)
+	wantBackoffs := []time.Duration{
+		4 * time.Minute,
+		8 * time.Minute,
+		16 * time.Minute,
+		lazyIndexYieldMaxBackoff,
+		lazyIndexYieldMaxBackoff,
+	}
+	for i, want := range wantBackoffs {
+		prev := attempts
+		s.buildMissingLazyIndexesWith(&hold, now, lazyIndexPollInterval, buildStub)
+		if attempts != prev+1 {
+			t.Fatalf("step %d: expected attempt at backoff boundary", i)
+		}
+		if hold.yieldBackoff != want {
+			t.Fatalf("step %d: yieldBackoff = %s, want %s", i, hold.yieldBackoff, want)
+		}
+		s.buildMissingLazyIndexesWith(&hold, now.Add(want-time.Second), lazyIndexPollInterval, buildStub)
+		if attempts != prev+1 {
+			t.Fatalf("step %d: attempted before %s elapsed", i, want)
+		}
+		now = now.Add(want)
+	}
+
+	// A completed build resets the backoff so a future yield starts at 2m again.
+	nextErr = nil
+	s.buildMissingLazyIndexesWith(&hold, now, lazyIndexPollInterval, buildStub)
+	if hold.yieldBackoff != 0 || !hold.yieldUntil.IsZero() {
+		t.Fatalf("backoff not reset after success: %+v", hold)
+	}
+	nextErr = errLazyIndexYielded
+	s.buildMissingLazyIndexesWith(&hold, now.Add(time.Minute), lazyIndexPollInterval, buildStub)
+	if hold.yieldBackoff != lazyIndexYieldInitialBackoff {
+		t.Fatalf("after reset, yieldBackoff = %s, want %s", hold.yieldBackoff, lazyIndexYieldInitialBackoff)
+	}
+}
