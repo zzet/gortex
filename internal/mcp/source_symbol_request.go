@@ -8,7 +8,6 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
@@ -54,7 +53,7 @@ func (s *Server) resolvePendingLinkedSymbolSource(ctx context.Context, selector 
 		return nil
 	}
 	route := control.Route
-	if route == nil || route.State != store_sqlite.RoutePending || route.CommitGenerationID == 0 || route.DirtyGenerationID != 0 {
+	if route == nil || !linkedPendingRoute(*route) {
 		return nil
 	}
 	checkout := control.Checkout

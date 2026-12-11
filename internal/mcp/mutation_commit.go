@@ -716,16 +716,59 @@ func (l *mutationCommitLedger) publishedLinkedSymbolProjection(entry *projection
 			continue
 		}
 		record.mu.RLock()
-		match := record.commitSeq == entry.commitSeq && record.disk == mutationDiskCommitted &&
-			record.checkoutID == checkoutID && record.checkoutIncarnation == incarnation &&
-			record.contentSHA256 == entry.contentSHA256 && record.fileProjection.Value() == entry &&
-			record.readbackExact && record.graph == mutationGraphPending && record.reindexReceipt != ""
+		match := record.publishedLinkedProjectionLocked(entry, checkoutID, incarnation)
 		record.mu.RUnlock()
 		if match {
 			return true
 		}
 	}
 	return false
+}
+
+// liveLinkedProjections lists the projections this session's committed edits
+// published in the exact checkout incarnation that are still the live owners
+// of their files. A linked read is admitted to the withdrawn working tree only
+// while at least one exists; the same record test as the symbol-source fast
+// path decides each one.
+func (l *mutationCommitLedger) liveLinkedProjections(sessionID, checkoutID, incarnation string) []*projectionEntry {
+	if sessionID == "" || checkoutID == "" || incarnation == "" {
+		return nil
+	}
+	var published []*projectionEntry
+	l.mu.Lock()
+	for i := len(l.ordered) - 1; i >= 0; i-- {
+		record := l.ordered[i]
+		if !record.isPhysicalCommit() || record.checkoutSessionID != sessionID {
+			continue
+		}
+		record.mu.RLock()
+		entry := record.fileProjection.Value()
+		if record.publishedLinkedProjectionLocked(entry, checkoutID, incarnation) {
+			published = append(published, entry)
+		}
+		record.mu.RUnlock()
+	}
+	l.mu.Unlock()
+	// Liveness reads the registry and stats the file; keep it outside the
+	// ledger lock, as the symbol-source path does.
+	live := published[:0]
+	for _, entry := range published {
+		if liveProjectionForAcknowledgement(entry) {
+			live = append(live, entry)
+		}
+	}
+	return live
+}
+
+// publishedLinkedProjectionLocked reports whether entry is the projection this
+// record's committed edit published in the given checkout incarnation, with an
+// exact read-back and its graph still pending. The caller holds r.mu.
+func (r *mutationCommitRecord) publishedLinkedProjectionLocked(entry *projectionEntry, checkoutID, incarnation string) bool {
+	return entry != nil && entry.commitSeq != 0 && entry.contentSHA256 != "" && incarnation != "" &&
+		r.commitSeq == entry.commitSeq && r.disk == mutationDiskCommitted &&
+		r.checkoutID == checkoutID && r.checkoutIncarnation == incarnation &&
+		r.contentSHA256 == entry.contentSHA256 && r.fileProjection.Value() == entry &&
+		r.readbackExact && r.graph == mutationGraphPending && r.reindexReceipt != ""
 }
 
 // publishedVersion reports whether entry is the projection a recorded physical

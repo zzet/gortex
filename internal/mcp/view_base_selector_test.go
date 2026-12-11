@@ -816,13 +816,18 @@ func TestRequestViewKindReadsTheProducersLabel(t *testing.T) {
 			&requestView{kind: viewmetrics.ViewWorktree, reader: narrowed, viewRoot: "/tmp/wt"},
 			viewmetrics.ViewWorktree,
 		},
+		{
+			"linked worktree read over a withdrawn working tree",
+			&requestView{kind: requestViewKindWorktreePending, reader: narrowed, viewRoot: "/tmp/wt"},
+			viewmetrics.ViewWorktreePending,
+		},
 		{"unlabelled committed tree", &requestView{reader: narrowed, files: &refViewFiles{}}, viewmetrics.ViewRef},
 		{"unlabelled routed view", &requestView{reader: narrowed}, viewmetrics.ViewWorktree},
 		{"unlabelled readerless view", &requestView{}, viewmetrics.ViewBase},
 		// An off-vocabulary label must never reach the counter. viewmetrics
-		// declares {base, worktree, ref} for RequestServedTotal and accepts
-		// whatever string it is handed, so a typo at a producer would ship a
-		// series nobody declared. It is classified by the inference instead,
+		// declares {base, worktree, ref, worktree_pending} for
+		// RequestServedTotal and accepts whatever string it is handed, so a
+		// typo at a producer would ship a series nobody declared. It is classified by the inference instead,
 		// which is the same answer that producer got before it was labelled.
 		{"off-vocabulary label on a readerless view", &requestView{kind: "checkout"}, viewmetrics.ViewBase},
 		{
