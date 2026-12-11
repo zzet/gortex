@@ -515,7 +515,9 @@ func decorateResultWithFreshness(res *mcp.CallToolResult, rider map[string]any) 
 		for key, value := range rider {
 			existing[key] = value
 		}
+		reconcileFreshClaim(existing)
 	} else {
+		reconcileFreshClaim(rider)
 		asObj["freshness"] = rider
 	}
 	body, err := json.Marshal(asObj)
@@ -535,6 +537,7 @@ func mergeFreshnessResultMeta(res *mcp.CallToolResult, fields map[string]any) *m
 			fields = combined
 		}
 	}
+	reconcileFreshClaim(fields)
 	return mergeResultMeta(res, map[string]any{"freshness": fields})
 }
 

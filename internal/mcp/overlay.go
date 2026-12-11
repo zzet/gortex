@@ -94,7 +94,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 	// of this function) so it bounds the whole middleware chain, not just the
 	// leaf handler — the overlay build, the freshness sweep, and the response
 	// capture below all touch the graph and can block on the same locks.
-	return s.boundToolHandler(s.retryFreshSymbolSearch(s.retryProjectedSymbolSource(func(ctx context.Context, req mcp.CallToolRequest) (res *mcp.CallToolResult, retErr error) {
+	return s.boundToolHandler(s.retryFreshSymbolSearch(s.retryProjectedSymbolSource(retryFreshReadReplaced(func(ctx context.Context, req mcp.CallToolRequest) (res *mcp.CallToolResult, retErr error) {
 		ctx = s.withGuardRepoRoots(ctx)
 		if refusal := hookAnalyzeRefusal(ctx, req); refusal != nil {
 			return refusal, nil
@@ -418,7 +418,32 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		}
 		ctx = s.captureToolFreshness(ctx)
 		ctx, req = s.reserveToolFreshnessBudget(ctx, req.Params.Name, req)
+		// A fresh relation read reads only while no indexed file is half
+		// replaced, and is voided if a replacement began or ended during it
+		// (fresh_read_replace_guard.go).
+		var replaceGuard *reindexSnapshot
+		if freshReadReplaceGuarded(ctx, legacyName, req, freshness) {
+			snapshot, pending, waitErr := s.awaitQuietReplace(ctx, freshness.effectiveDeadline(time.Now(), ctx))
+			if waitErr != nil {
+				return nil, waitErr
+			}
+			if pending != nil {
+				return pending, nil
+			}
+			replaceGuard = snapshot
+			if probe := freshReadReplaceProbe; probe != nil && replaceGuard != nil {
+				probe()
+			}
+		}
 		res, hErr := s.invokeAcknowledgedLeaf(ctx, req, h)
+		if replaceGuard != nil && hErr == nil && !replaceGuard.unchanged() {
+			// Audited reads replay through their own allowance, which also
+			// discards the voided attempt's accepted projections.
+			if _, allowed := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance); auditedProjectionRead && allowed {
+				return nil, errProjectedSourceMoved
+			}
+			return nil, errFreshReadReplaced
+		}
 		if hErr == nil && res != nil && !res.IsError && lateExactnessRefusalIsSafe(req.Params.Name) {
 			if err := contractCoreReadError(ctx); err != nil {
 				res = s.metadataReadError(ctx, req, err)
@@ -576,7 +601,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			}
 		}
 		return res, hErr
-	})))
+	}))))
 }
 
 // refuseWithdrawnExactness is require_exact's post-handler half: it refuses an
