@@ -92,6 +92,59 @@ func TestRetirementAdmissionCarriesAgeAcrossRepeatedTurns(t *testing.T) {
 	})
 }
 
+func TestRetirementAdmissionAlternatesWithProducersAfterPromotion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewViewBuildGate()
+		release := holdPromotionTestGate(t, g)
+		queue := func(priority ViewBuildPriority, credit *time.Duration) *retirementAgeAcquisition {
+			a := startRetirementAgeAcquisition(t, g, priority, credit)
+			synctest.Wait()
+			return a
+		}
+		first := queue(ViewBuildBackground, nil)
+		second := queue(ViewBuildBackground, nil)
+		credit := time.Duration(0)
+		debt := queue(ViewBuildBackground, &credit)
+		demand := make(chan struct{}, 1)
+		promoted := queuePromotionTestAcquisition(t, g, ViewBuildBackground, demand)
+		synctest.Wait()
+		time.Sleep(viewBuildBackgroundStarvation) // debt ages while queued
+		demand <- struct{}{}
+		release()
+		synctest.Wait()
+		promoted.admitted(t)()
+		synctest.Wait()
+
+		// Even a second aged offer cannot take two consecutive background
+		// turns. An intervening interactive grant must not reset that rule.
+		credit = viewBuildBackgroundStarvation
+		next := queue(ViewBuildBackground, &credit)
+		edit := queue(ViewBuildInteractive, nil)
+		for _, a := range []*retirementAgeAcquisition{debt, edit, first, next, second} {
+			a.release(t)
+			synctest.Wait()
+		}
+		assertPromotionTestDrained(t, g)
+	})
+}
+
+func TestRetirementAdmissionYoungDebtKeepsFIFO(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewViewBuildGate()
+		release := holdPromotionTestGate(t, g)
+		build := startRetirementAgeAcquisition(t, g, ViewBuildBackground, nil)
+		synctest.Wait()
+		credit := viewBuildBackgroundStarvation - time.Nanosecond
+		debt := startRetirementAgeAcquisition(t, g, ViewBuildBackground, &credit)
+		synctest.Wait()
+		release()
+		synctest.Wait()
+		build.release(t)
+		synctest.Wait()
+		debt.release(t)
+	})
+}
+
 func TestRetirementAdmissionClampAndOrdinaryBackground(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		for _, credit := range []time.Duration{-time.Hour, 0, time.Second, time.Hour} {

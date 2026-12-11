@@ -300,6 +300,22 @@ func TestAgedRetirementRefusalsDoNotInventProgressOrRefreshDebtAge(t *testing.T)
 	}
 }
 
+func TestRetirementEmptyCommitBeforeCatalogRefusalDoesNotBuyARetry(t *testing.T) {
+	l, gate, id := agedRetirementFixture(t)
+	l.owed[id] = struct{}{}
+	l.retireQuantum = func(context.Context, int64, func(int64) bool) (store_sqlite.PayloadRetirementProgress, error) {
+		return store_sqlite.PayloadRetirementProgress{ChunksCommitted: 1},
+			&store_sqlite.GenerationReferencedError{GenerationID: id, Refs: store_sqlite.ViewGenerationReferences{Based: true}}
+	}
+	before := DeferredRetirementProgress()
+	_, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{id}, nil, nil)
+	require.NoError(t, err)
+	require.False(t, pending)
+	require.Equal(t, before, DeferredRetirementProgress())
+	require.Zero(t, l.deferredRetirementProgress.Load())
+	require.True(t, l.retirementParkedNow(id, time.Now()))
+}
+
 func TestEligibleRetirementAgeSurvivesPartialDiscoveryAndSmallProgress(t *testing.T) {
 	l := &CheckoutLifecycle{}
 	now := time.Now()
@@ -355,6 +371,82 @@ func TestAgedRetirementDrainsLeavesBeforeReferencedParents(t *testing.T) {
 	requireGenerationRetired(t, f.store, child)
 	requireGenerationRetired(t, f.store, parent)
 	requireCatalogGenerationPresent(t, f.store, live)
+}
+
+func TestAgedRetirementServesFailedLeavesBesideQueuedBuilds(t *testing.T) {
+	f := newDedicatedChainFixture(t)
+	parent := f.base(store_sqlite.ViewGenerationSuperseded, 0)
+	live := f.base(store_sqlite.ViewGenerationReady, parent)
+	f.activate(live)
+	req := f.request
+	req.BaseGenerationID = parent
+	first := seedRetirementPayload(t, f.store, req, "failed-first", 512, 0)
+	second := seedRetirementPayload(t, f.store, req, "failed-second", 512, 0)
+	l := f.lifecycle(-1)
+	l.owed[parent] = struct{}{}
+	l.deferredRetirementEligibleSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
+	l.foregroundWork = func() (string, time.Time) { return "", time.Time{} }
+	l.retirementBurst = time.Second // test grant order, not SQLite speed
+	gate := NewViewBuildGate()
+	l.SetBuildGate(gate)
+	release := holdPromotionTestGate(t, gate)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	var wg sync.WaitGroup
+	defer func() { cancel(); release(); wg.Wait() }()
+
+	// Each producer queues first and holds its grant until the next round.
+	// The sweep has to commit before the producer can observe the handoff.
+	core, logs := observer.New(zap.InfoLevel)
+	l.logger = zap.New(core)
+	var rows, chunks int64
+	for turn := 0; turn < 2; turn++ {
+		producer := queuePromotionTestAcquisition(t, gate, ViewBuildBackground, nil)
+		waitPromotionTestQueued(t, gate, 1)
+		logs.TakeAll()
+		done := make(chan error, 1)
+		wg.Go(func() {
+			_, _, err := l.SweepDeferredRetirements(ctx)
+			done <- err
+		})
+		waitPromotionTestQueued(t, gate, 2)
+		release()
+		release = producer.admitted(t)
+		entries := logs.FilterMessage("indexer: deferred retirement committed a bounded burst").All()
+		require.Len(t, entries, 1, "queued producer passed aged eligible work")
+		fields := entries[0].ContextMap()
+		rows += fields["rows_deleted"].(int64)
+		chunks += fields["chunks_committed"].(int64)
+		require.Positive(t, fields["rows_deleted"].(int64)+fields["steps_advanced"].(int64)+fields["retired_generations"].(int64))
+		require.NoError(t, <-done)
+		requireCatalogGenerationPresent(t, f.store, parent)
+	}
+	require.Greater(t, rows, 16*chunks, "a background poll alone forced narrow quanta")
+	release()
+	DeferredRetirementLoop{Sweep: l.SweepDeferredRetirements, Progress: DeferredRetirementProgress}.Run(ctx)
+	require.NoError(t, ctx.Err())
+	requireGenerationRetired(t, f.store, first)
+	requireGenerationRetired(t, f.store, second)
+	require.True(t, l.retirementParkedNow(parent, time.Now()))
+	requireCatalogGenerationPresent(t, f.store, parent)
+
+	// Parked-only debt must not reserve a turn. Removing the last child
+	// wakes the same lifecycle and makes the parent eligible again.
+	before := gate.Stats().AdmittedBackground
+	_, pending, err := l.SweepDeferredRetirements(ctx)
+	require.NoError(t, err)
+	require.False(t, pending)
+	require.Equal(t, before, gate.Stats().AdmittedBackground)
+	f.activate(f.base(store_sqlite.ViewGenerationReady, 0))
+	wake := DeferredRetirementWake()
+	require.NoError(t, f.store.RetirePayloadGeneration(ctx, live, nil))
+	select {
+	case <-wake:
+	default:
+		t.Fatal("last child removal did not wake retirement")
+	}
+	DeferredRetirementLoop{Sweep: l.SweepDeferredRetirements, Progress: DeferredRetirementProgress}.Run(ctx)
+	require.NoError(t, ctx.Err())
+	requireGenerationRetired(t, f.store, parent)
 }
 
 func TestAgedRetirementUsesOneDeadlineAcrossAllQuanta(t *testing.T) {
