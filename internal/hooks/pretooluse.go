@@ -349,11 +349,17 @@ func markGraphConsulted(sessionID string) {
 	if sessionID == "" {
 		return
 	}
-	st := loadSessionState(sessionID)
-	if !st.GraphConsulted {
-		st.GraphConsulted = true
-		saveSessionState(sessionID, st)
+	// The marker is never cleared, so once it is set no lock is needed.
+	if loadSessionState(sessionID).GraphConsulted {
+		return
 	}
+	updateSessionState(sessionID, func(st *sessionState) bool {
+		if st.GraphConsulted {
+			return false
+		}
+		st.GraphConsulted = true
+		return true
+	})
 }
 
 type preToolUseHost uint8
@@ -486,24 +492,12 @@ func adaptiveNudge(input HookInput, isGortexMCP bool, result enrichResult) enric
 	// symbolic enough — reset the streak and let it proceed. Any
 	// advisory context still rides along.
 	if isGortexMCP || !result.deny {
-		st := loadSessionState(input.SessionID)
-		if st.NonSymbolicStreak != 0 {
-			st.NonSymbolicStreak = 0
-			saveSessionState(input.SessionID, st)
-		}
+		resetNonSymbolicStreak(input.SessionID)
 		return enrichResult{context: result.context}
 	}
 
 	// Non-symbolic fallback call: extend the streak.
-	st := loadSessionState(input.SessionID)
-	st.NonSymbolicStreak++
-
-	if st.NonSymbolicStreak >= nudgeThreshold {
-		// Fire the reminder once, then reset so the next identical
-		// call is allowed through — the nudge is per-burst, not
-		// per-call.
-		st.NonSymbolicStreak = 0
-		saveSessionState(input.SessionID, st)
+	if extendNonSymbolicStreak(input.SessionID) {
 		logHookDecision(input.ToolName, "", DecisionNudged, 0, 0)
 		return enrichResult{
 			deny:   true,
@@ -511,10 +505,43 @@ func adaptiveNudge(input HookInput, isGortexMCP bool, result enrichResult) enric
 		}
 	}
 
-	// Below threshold — record the streak and let the call through
+	// Below threshold — the streak is recorded; let the call through
 	// with whatever advisory context enrich produced.
-	saveSessionState(input.SessionID, st)
 	return enrichResult{context: result.context}
+}
+
+// resetNonSymbolicStreak clears the session's non-symbolic streak, saving only
+// when it was set. A streak already at zero needs no lock, which keeps the
+// common symbolic call to one read.
+func resetNonSymbolicStreak(sessionID string) {
+	if loadSessionState(sessionID).NonSymbolicStreak == 0 {
+		return
+	}
+	updateSessionState(sessionID, func(st *sessionState) bool {
+		if st.NonSymbolicStreak == 0 {
+			return false
+		}
+		st.NonSymbolicStreak = 0
+		return true
+	})
+}
+
+// extendNonSymbolicStreak counts one more non-symbolic fallback call and
+// reports whether the streak reached nudgeThreshold. At the threshold it
+// resets the streak, so the reminder fires once and the next identical call
+// is allowed through: the nudge is per-burst, not per-call. The count and the
+// decision share one locked update, so concurrent hook processes neither lose
+// a call nor both fire on the same burst.
+func extendNonSymbolicStreak(sessionID string) (nudge bool) {
+	updateSessionState(sessionID, func(st *sessionState) bool {
+		st.NonSymbolicStreak++
+		if st.NonSymbolicStreak >= nudgeThreshold {
+			st.NonSymbolicStreak = 0
+			nudge = true
+		}
+		return true
+	})
+	return nudge
 }
 
 // nudgeReason builds the soft-deny message shown when the adaptive
