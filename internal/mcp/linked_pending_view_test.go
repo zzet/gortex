@@ -205,6 +205,48 @@ func TestLinkedPendingGraphReadsServeProjection(t *testing.T) {
 	require.Zero(t, servedDelta(before, after, viewmetrics.ViewWorktreePending))
 }
 
+// Agents read each other's edits: a session that did not make the edit, reading
+// in the same checkout incarnation, is admitted too. Its answer is the edited
+// file projected from disk bytes, exact, and counted as a pending-worktree read.
+func TestLinkedPendingReadAdmitsAnotherSessionsRead(t *testing.T) {
+	linkedPendingEnv(t)
+	f, blocker := newBlockedLifecycleFixture(t)
+	edit := startBlockedLinkedEdit(t, f, blocker, "linked-pending-editor")
+	reader := WithSessionCWD(guardE2ESession(t, f.srv, "linked-pending-reader"), f.worktree)
+	reader, cancel := context.WithTimeout(reader, 30*time.Second)
+	defer cancel()
+
+	editedKey := pathkey.MutationKey(filepath.Join(f.worktree, "edit.go"))
+	id := 10
+	for _, tool := range []string{"get_file_summary", "get_editing_context"} {
+		args := map[string]any{"path": linkedPendingPath, "format": "json"}
+		before := viewmetrics.Read()
+		facts := &requestProjectionFacts{entries: make(map[string]*projectionEntry)}
+		res := guardE2ECall(t, f.srv, context.WithValue(reader, requestProjectionFactsKey{}, facts), id, tool, args)
+		after := viewmetrics.Read()
+		id++
+		text := viewResultText(t, res)
+		require.False(t, res.IsError, "%s: %s", tool, text)
+		requireWithdrawnTreeAnswer(t, f, tool, res)
+		require.Contains(t, text, "LifecycleBlocked", "%s from another session did not see the acknowledged edit", tool)
+		require.NotContains(t, text, "edit.go::New", "%s answered from the withdrawn layer's copy of the edited file", tool)
+		require.NotContains(t, text, "edit.go::Old", "%s answered from the primary checkout", tool)
+		require.Equal(t, int64(1), servedDelta(before, after, viewmetrics.ViewWorktreePending), "%s", tool)
+		require.Zero(t, fallbackDelta(before, after, graphview.CodeViewBuilding), "%s", tool)
+		facts.mu.RLock()
+		entry := facts.entries[editedKey]
+		facts.mu.RUnlock()
+		require.NotNil(t, entry, "%s read without binding the edited file's projection", tool)
+	}
+
+	stillPending, found, err := f.store.Catalog().GetCheckoutRoute(edit.ctx, f.checkoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, edit.pending, stillPending, "the reads must leave the withdrawn route alone")
+	blocker.unblock()
+	f.awaitMutation(t, f.worktree, edit.written)
+}
+
 // The withdrawn working tree carries every other uncommitted change of the
 // checkout. A stack of the commit generation alone, or the primary's corpus,
 // would lose the file the edit never touched.

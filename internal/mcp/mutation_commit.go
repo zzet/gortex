@@ -725,20 +725,20 @@ func (l *mutationCommitLedger) publishedLinkedSymbolProjection(entry *projection
 	return false
 }
 
-// liveLinkedProjections lists the projections this session's committed edits
-// published in the exact checkout incarnation that are still the live owners
-// of their files. A linked read is admitted to the withdrawn working tree only
-// while at least one exists; the same record test as the symbol-source fast
-// path decides each one.
-func (l *mutationCommitLedger) liveLinkedProjections(sessionID, checkoutID, incarnation string) []*projectionEntry {
-	if sessionID == "" || checkoutID == "" || incarnation == "" {
+// liveLinkedProjections lists the projections that committed edits published
+// in the exact checkout incarnation, whichever session made them, and that are
+// still the live owners of their files. A linked read is admitted to the
+// withdrawn working tree only while at least one exists; the same record test
+// as the symbol-source fast path decides each one.
+func (l *mutationCommitLedger) liveLinkedProjections(checkoutID, incarnation string) []*projectionEntry {
+	if checkoutID == "" || incarnation == "" {
 		return nil
 	}
 	var published []*projectionEntry
 	l.mu.Lock()
 	for i := len(l.ordered) - 1; i >= 0; i-- {
 		record := l.ordered[i]
-		if !record.isPhysicalCommit() || record.checkoutSessionID != sessionID {
+		if !record.isPhysicalCommit() {
 			continue
 		}
 		record.mu.RLock()

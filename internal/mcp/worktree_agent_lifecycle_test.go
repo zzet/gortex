@@ -406,9 +406,10 @@ func TestLinkedPendingSymbolSourceRequiresCommittedOwner(t *testing.T) {
 		require.Equal(t, false, rider["exact"])
 		require.Equal(t, graphview.CodeViewBuilding, rider["fallback_reason"])
 	}
-	// A graph read is admitted to the withdrawn working tree only for the
-	// session holding the edit's live projection, so the same two readers
-	// keep the labelled base fallback for it too.
+	// A graph read is admitted to the withdrawn working tree for any session
+	// in the checkout while a committed edit's projection is live there, so
+	// the other reader's summary is exact; its symbol source keeps the fast
+	// path's owner rule and the labelled fallback.
 	summaryArgs := map[string]any{"path": path, "format": "json"}
 	assertSummaryFallback := func(res *mcplib.CallToolResult) {
 		t.Helper()
@@ -423,12 +424,19 @@ func TestLinkedPendingSymbolSourceRequiresCommittedOwner(t *testing.T) {
 	other, cancelOther := context.WithTimeout(other, 30*time.Second)
 	defer cancelOther()
 	assertFallback(guardE2ECall(t, f.srv, other, 3, "get_symbol_source", args))
-	assertSummaryFallback(guardE2ECall(t, f.srv, other, 5, "get_file_summary", summaryArgs))
+	admitted := guardE2ECall(t, f.srv, other, 5, "get_file_summary", summaryArgs)
+	requireWithdrawnTreeAnswer(t, f, "get_file_summary", admitted)
+	require.Contains(t, viewResultText(t, admitted), "LifecycleBlocked")
 
-	pendingFileProjections.drop(owner)
-	require.Nil(t, liveEntry(pendingFileProjections, filepath.Join(f.worktree, "edit.go")))
+	// With no committed edit's projection live in the checkout, every
+	// session, the editor included, keeps the labelled fallback.
+	edited := filepath.Join(f.worktree, "edit.go")
+	for entry := liveEntry(pendingFileProjections, edited); entry != nil; entry = liveEntry(pendingFileProjections, edited) {
+		pendingFileProjections.drop(entry)
+	}
 	assertFallback(guardE2ECall(t, f.srv, ctx, 4, "get_symbol_source", args))
 	assertSummaryFallback(guardE2ECall(t, f.srv, ctx, 6, "get_file_summary", summaryArgs))
+	assertSummaryFallback(guardE2ECall(t, f.srv, other, 7, "get_file_summary", summaryArgs))
 	stillPending, found, err := catalog.GetCheckoutRoute(ctx, f.checkoutID)
 	require.NoError(t, err)
 	require.True(t, found)

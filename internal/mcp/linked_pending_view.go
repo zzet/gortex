@@ -15,8 +15,8 @@ import (
 // falls back to the primary checkout's corpus and cannot see the edit it just
 // acknowledged. The withdrawn layer is still the last working tree the route
 // published, so a read can compose it over the commit generation and layer
-// the session's own projections on top, which is what the route will publish
-// next.
+// the acknowledged edits' projections on top, which is what the route will
+// publish next.
 
 // linkedPendingReadTools are the reads admitted to the withdrawn working tree,
 // by legacy tool name. Each handler binds pending projections before it reads
@@ -82,13 +82,15 @@ func linkedPendingRoute(route store_sqlite.CheckoutRoute) bool {
 // withdrawnRouteView serves a cwd-bound read of a linked worktree whose route
 // a checkout mutation withdrew. It composes the withdrawn working tree over the
 // commit generation and returns it as an exact worktree view, so the read's
-// projection binding layers the session's acknowledged edits on top.
+// projection binding layers the acknowledged edits on top.
 //
 // A nil view leaves the caller's fallback in place. Admission needs all of:
 // the route in the mutation's window, the coordinator's record of that exact
 // withdrawal in this checkout incarnation, an allowlisted read with no
-// request-level gate, and a live projection that this session's committed
-// edit published in the checkout. Other sessions keep the fallback.
+// request-level gate, and a live projection that a committed edit published in
+// the checkout. The reading session need not be the one that edited: agents
+// read each other's edits, and the handler projects every file it reads from
+// current disk bytes whoever wrote them, so the answer is exact either way.
 //
 // routeMoved reports that the stack could not be pinned because the route is
 // ready again; the caller may then select the published route instead.
@@ -107,15 +109,14 @@ func (s *Server) withdrawnRouteView(
 	if !linkedPendingReadTools[linkedPendingReadTool(ctx)] || s.requestIsMutationFromContext(ctx) {
 		return nil, false
 	}
-	sessionID := SessionIDFromContext(ctx)
-	if sessionID == "" || checkout.Incarnation == "" {
+	if SessionIDFromContext(ctx) == "" || checkout.Incarnation == "" {
 		return nil, false
 	}
 	withdrawn, found := s.lifecycle.WithdrawnWorkingTree(checkout.CheckoutID)
 	if !found || withdrawn.Route != route || withdrawn.Incarnation != checkout.Incarnation {
 		return nil, false
 	}
-	if len(s.mutationCommits.liveLinkedProjections(sessionID, checkout.CheckoutID, checkout.Incarnation)) == 0 {
+	if len(s.mutationCommits.liveLinkedProjections(checkout.CheckoutID, checkout.Incarnation)) == 0 {
 		return nil, false
 	}
 	materialized, err := s.materializer.MaterializeWithdrawnCheckout(ctx, checkout.CheckoutID, route, withdrawn.DirtyGenerationID)
@@ -130,7 +131,7 @@ func (s *Server) withdrawnRouteView(
 	if hook := withdrawnRouteViewSelected; hook != nil {
 		hook(ctx, checkout.CheckoutID)
 	}
-	// The stack is the last state the route published, with this session's
+	// The stack is the last state the route published, with the
 	// acknowledged edits projected over it by the handler: the same regime an
 	// active route serves while it rebuilds after an external change, and
 	// that answer is exact too.

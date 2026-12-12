@@ -1275,8 +1275,8 @@ func (s *Server) viewForSessionCWD(ctx context.Context) (*requestView, error) {
 			return nil, graphview.NewViewError(graphview.CodeViewBuilding,
 				fmt.Sprintf("checkout %q is not fully routed yet", checkout.CheckoutID))
 		}
-		// A checkout mutation's own window: this session's acknowledged edits
-		// read over the working tree the mutation withdrew.
+		// A checkout mutation's window: reads in the checkout see its
+		// acknowledged edits over the working tree the mutation withdrew.
 		pending, routeMoved := s.withdrawnRouteView(ctx, requested, checkout, route)
 		if pending != nil {
 			return pending, nil
