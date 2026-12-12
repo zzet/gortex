@@ -261,6 +261,47 @@ func TestBulkCheckpointTimeoutPolicy(t *testing.T) {
 	}
 }
 
+// The lazy edges_by_kind_generation (kind, view_gen) is built with its
+// statistics row. Without one a read by file and kind, refreshed statistics
+// everywhere else, takes it over edges_by_file and walks every edge of the
+// kind in the generation.
+func TestLazyKindGenerationIndexKeepsFileEdgeReadsOnTheFileIndex(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off") // this case builds the index itself
+	store := openPlannerStatsTestStore(t)
+	_, err := store.writerDB.Exec(`
+WITH digits(d) AS (VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9)),
+seq(x) AS (
+    SELECT a.d*1000 + b.d*100 + c.d*10 + d.d + 1
+    FROM digits AS a, digits AS b, digits AS c, digits AS d
+    LIMIT 5000
+)
+INSERT INTO edges(from_id, to_id, kind, file_path, line)
+SELECT 'hub', printf('node-%05d', x), 'calls', printf('file-%05d.go', x / 10), x
+FROM seq`)
+	if err != nil {
+		t.Fatalf("populate edge planner fixture: %v", err)
+	}
+	store.writeMu.Lock()
+	err = store.refreshPlannerStatsLocked(t.Context())
+	store.writeMu.Unlock()
+	if err != nil {
+		t.Fatalf("refresh planner stats: %v", err)
+	}
+	if err := store.buildKindGenerationIndexOnce(t.Context()); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	var stat string
+	if err := store.db.QueryRow(`SELECT stat FROM sqlite_stat1 WHERE idx = ?`, edgesByKindGenerationIndexName).Scan(&stat); err != nil {
+		t.Fatalf("no statistics row for %s: %v", edgesByKindGenerationIndexName, err)
+	}
+	plan := explainPlannerQueryPlan(t, store.db,
+		`SELECT from_id FROM edges WHERE file_path = ? AND kind = ? AND view_gen = ?`,
+		"file-00042.go", "calls", baseViewGeneration)
+	if !strings.Contains(plan, "edges_by_file") || strings.Contains(plan, edgesByKindGenerationIndexName) {
+		t.Fatalf("file-edge query left edges_by_file once %s exists (stat %q):\n%s", edgesByKindGenerationIndexName, stat, plan)
+	}
+}
+
 func explainPlannerQueryPlan(t *testing.T, db *sql.DB, query string, args ...any) string {
 	t.Helper()
 	rows, err := db.QueryContext(t.Context(), `EXPLAIN QUERY PLAN `+query, args...)

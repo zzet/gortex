@@ -37,7 +37,7 @@ func TestEditConsumerCompactCensusAndScope(t *testing.T) {
 		"clean_contradiction":                  {"change.verify", strings.Replace(verify, "false", "true", 1), false},
 		"omitted_violation":                    {"change.verify", strings.SplitAfter(verify, "\n")[0], false},
 		"malformed_quote":                      {"change.verify", strings.Replace(verify, "\"Caller\"", "Caller", 1), false},
-		"tool_error":                           {"change.verify", "verify_v1\ttrue\t0\t0\t0\t1\nerror\t\"unavailable symbol\"\n", false},
+		"tool_error":                           {"change.verify", "verify_v1\tfalse\t0\t0\t0\t1\nerror\t\"unavailable symbol\"\n", false},
 		"malformed_return_usage":               {"change.verify", verify + "return_usage\t\"id\"\t1\t0\t\"bound\"\n", false},
 		"duplicate_identity_across_partitions": {"analyze.dead_code", "dead_code_v1\t1\t1\tfalse\ndead\t\"function\"\t\"main.go::helper\"\t\"helper\"\t\"main.go\"\t3\npending_unknown\t\"function\"\t\"main.go::helper\"\t\"helper\"\t\"main.go\"\t3\n", false},
 		"rename_missing_status":                {"refactor.rename", "rename_v1\t\"a\"\t\"b\"\ttrue\t0\n", false},
