@@ -86,6 +86,7 @@ type Attempt struct {
 	ReadMetadataState string                     `json:"read_metadata_state,omitempty"` // partial_pending only; absent is UNOBSERVED
 	ReadSummaryEmpty  bool                       `json:"read_summary_empty,omitempty"`  // get_file_summary answered with an empty node list
 	FailureRPC        *readSourceFailureEvidence `json:"failure_rpc,omitempty"`
+	ResponseBodySeq   int64                      `json:"response_body_seq,omitempty"` // line in the retained bodies file; absent when not retained
 	NightlySeed       string                     `json:"nightly_workload_seed,omitempty"`
 	NightlyDelayNS    int64                      `json:"nightly_delay_ns,omitempty"`
 	CWD               string                     `json:"cwd,omitempty"`
@@ -181,6 +182,7 @@ type Phase struct {
 
 type Report struct {
 	FailureCapture *readSourceFailureConfig `json:"read_source_failure_capture,omitempty"`
+	ResponseBodies *responseBodyConfig      `json:"response_body_capture,omitempty"`
 	NightlySeed    string                   `json:"nightly_workload_seed,omitempty"`
 	SchemaVersion  int                      `json:"schema_version"`
 	RunID          string                   `json:"run_id"`
