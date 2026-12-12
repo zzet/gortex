@@ -22,6 +22,9 @@ type pendingSourceRegistry struct {
 	// while another version of that key is registered, so it is bounded by
 	// the registry.
 	freshCommits map[pendingSourceKey]uint64
+	// Live committed reconciles by physical path. Watcher tier reads consult
+	// only this active subset, never the whole retained receipt history.
+	canonicalReconciles sync.Map
 }
 
 type pendingSourceKey struct {
@@ -79,7 +82,8 @@ func (p *pendingSourceRegistry) paths(checkoutID, incarnation string) []string {
 			}
 		}
 		if recovered || snap.DiskStatus == mutationDiskNotApplied || snap.DiskStatus == mutationDiskFailed ||
-			(snap.CheckoutID == "" && snap.GraphRecorded && snap.GraphStatus == mutationGraphFailed) ||
+			(snap.CheckoutID == "" && snap.GraphRecorded && (snap.GraphStatus == mutationGraphFailed ||
+				(snap.GraphStatus == mutationGraphStale && settledCommittedReconcileWithoutPublication(snap.Reason)))) ||
 			(snap.DiskStatus == mutationDiskCommitted && snap.GraphStatus == mutationGraphFresh) {
 			delete(p.versions, id)
 			continue
@@ -140,6 +144,10 @@ func (s *Server) refreshPendingSourceRecord(record *mutationCommitRecord) {
 }
 
 func (s *Server) applyPendingSourceReceipt(record *mutationCommitRecord, snap mutationCommitSnapshot, receipt *mutationReceipt) {
+	if receipt.reconcileCommitSeq != 0 && (receipt.id != snap.ReindexReceipt || receipt.reconcileCommitSeq != snap.CommitSeq ||
+		receipt.reconcileBlob != snap.NewSHA || receipt.path != record.absPath || snap.CheckoutID != "") {
+		return
+	}
 	receipt.mu.RLock()
 	recovered := receipt.barrierRecoveredGeneration > 0 && receipt.checkoutID == snap.CheckoutID && receipt.checkoutIncarnation == snap.CheckoutIncarnation
 	receipt.mu.RUnlock()
@@ -164,7 +172,8 @@ func (s *Server) retireSettledPendingSource(record *mutationCommitRecord) {
 	}
 	record.mu.RLock()
 	retire := record.disk == mutationDiskNotApplied || record.disk == mutationDiskFailed ||
-		(record.graphRecorded && (record.graph == mutationGraphFresh || (record.checkoutID == "" && record.graph == mutationGraphFailed)))
+		(record.graphRecorded && (record.graph == mutationGraphFresh || (record.checkoutID == "" &&
+			(record.graph == mutationGraphFailed || (record.graph == mutationGraphStale && settledCommittedReconcileWithoutPublication(record.graphReason))))))
 	record.mu.RUnlock()
 	if retire {
 		// Reuse the commit-order watermark rules when retiring a fresh commit;
