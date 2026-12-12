@@ -73,6 +73,7 @@ type reviewGate struct {
 // auditable.
 type prReviewContext struct {
 	Verdict        string                    `json:"verdict"`
+	Complete       bool                      `json:"complete"`
 	Gates          []reviewGate              `json:"gates"`
 	ChangedFiles   []string                  `json:"changed_files"`
 	ChangedSymbols int                       `json:"changed_symbols"`
@@ -201,6 +202,7 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 	}
 
 	out := prReviewContext{
+		Complete:       true,
 		ChangedFiles:   diff.ChangedFiles,
 		ChangedSymbols: len(diff.ChangedSymbols),
 	}
@@ -237,23 +239,51 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
+	// Share one call-level impact budget across the composite impact walk and
+	// every per-file walk in diff_context instead of renewing 3 s per file.
+	impactCtx, cancelImpact := withDiffImpactBudget(ctx, s.diffImpactBudgetCap())
+	defer cancelImpact()
+
 	// --- composite impact (verdict input; also exposed) ---
 	if len(ids) > 0 {
-		imp := diffImpactContext(ctx, s.readerFor(ctx), ids, communities, processes)
-		out.Impact = &prReviewImpact{
-			Risk:          string(imp.Risk),
-			TotalAffected: imp.TotalAffected,
-			Summary:       imp.Summary,
+		imp, complete := diffImpactWithinBudget(impactCtx, s.readerFor(ctx), ids, communities, processes)
+		if !complete {
+			out.Complete = false
 		}
-		out.Gates = append(out.Gates, prReviewImpactGate(imp.Risk))
+		if imp == nil {
+			out.Impact = &prReviewImpact{
+				Risk:          riskUnknown,
+				TotalAffected: 0,
+				Summary:       "impact budget exhausted; blast radius not scored",
+			}
+			out.Gates = append(out.Gates, prReviewImpactGate(analysis.RiskLevel(riskUnknown)))
+		} else {
+			out.Impact = &prReviewImpact{
+				Risk:          string(imp.Risk),
+				TotalAffected: imp.TotalAffected,
+				Summary:       imp.Summary,
+			}
+			out.Gates = append(out.Gates, prReviewImpactGate(imp.Risk))
+		}
 	}
 
 	// --- section: diff_context ---
 	if wantDiffCtx {
-		out.DiffContext = s.buildDiffContextSection(ctx, diff, communities, processes)
+		dcSyms, dcComplete, dcHasUnknown := s.buildDiffContextSection(ctx, impactCtx, diff, communities, processes)
+		out.DiffContext = dcSyms
+		dcStatus := prReviewPass
+		dcDetail := detailf("%d changed symbol(s) across %d file(s)", len(out.DiffContext), len(diff.ChangedFiles))
+		if !dcComplete {
+			out.Complete = false
+		}
+		if dcHasUnknown {
+			dcStatus = prReviewWarn
+			dcDetail += " (incomplete: impact budget exhausted; unscored files marked UNKNOWN)"
+		} else if !dcComplete {
+			dcDetail += " (incomplete: impact walk truncated; partial risks are lower bounds)"
+		}
 		out.Gates = append(out.Gates, reviewGate{
-			Name: "diff_context", Status: prReviewPass,
-			Detail: detailf("%d changed symbol(s) across %d file(s)", len(out.DiffContext), len(diff.ChangedFiles)),
+			Name: "diff_context", Status: dcStatus, Detail: dcDetail,
 		})
 	}
 
@@ -350,7 +380,7 @@ func (s *Server) prReviewDiffFromIDs(ctx context.Context, idsArg string) *analys
 // the same per-symbol enrichment diff_context surfaces (signature, depth-1
 // callers/callees, community, processes) plus the per-file blast-radius risk
 // tier, capped to keep the section bounded.
-func (s *Server) buildDiffContextSection(ctx context.Context, diff *analysis.DiffResult, communities *analysis.CommunityResult, processes *analysis.ProcessResult) []diffContextSymbol {
+func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, diff *analysis.DiffResult, communities *analysis.CommunityResult, processes *analysis.ProcessResult) ([]diffContextSymbol, bool, bool) {
 	const cap = 50
 	engine := s.engineFor(ctx)
 	reader := s.readerFor(ctx)
@@ -359,7 +389,7 @@ func (s *Server) buildDiffContextSection(ctx context.Context, diff *analysis.Dif
 	fileIDs := map[string][]string{}
 	for _, cs := range diff.ChangedSymbols {
 		if ctx.Err() != nil {
-			return nil
+			return nil, false, false
 		}
 		if cs.ID == "" {
 			continue
@@ -370,19 +400,35 @@ func (s *Server) buildDiffContextSection(ctx context.Context, diff *analysis.Dif
 		}
 		fileIDs[node.FilePath] = append(fileIDs[node.FilePath], cs.ID)
 	}
-	fileRisk := map[string]string{}
-	for fp, fids := range fileIDs {
+	filePaths := make([]string, 0, len(fileIDs))
+	for fp := range fileIDs {
+		filePaths = append(filePaths, fp)
+	}
+	sort.Strings(filePaths)
+
+	fileRisk := make(map[string]string, len(filePaths))
+	complete := true
+	hasUnknown := false
+	for _, fp := range filePaths {
 		if ctx.Err() != nil {
-			return nil
+			return nil, false, hasUnknown
 		}
-		imp := diffImpactContext(ctx, reader, fids, communities, processes)
+		imp, walkComplete := diffImpactWithinBudget(impactCtx, reader, fileIDs[fp], communities, processes)
+		if !walkComplete {
+			complete = false
+		}
+		if imp == nil {
+			fileRisk[fp] = riskUnknown
+			hasUnknown = true
+			continue
+		}
 		fileRisk[fp] = string(imp.Risk)
 	}
 
 	var syms []diffContextSymbol
 	for _, cs := range diff.ChangedSymbols {
 		if ctx.Err() != nil {
-			return nil
+			return nil, false, hasUnknown
 		}
 		if len(syms) >= cap {
 			break
@@ -424,7 +470,7 @@ func (s *Server) buildDiffContextSection(ctx context.Context, diff *analysis.Dif
 		}
 		syms = append(syms, info)
 	}
-	return syms
+	return syms, complete, hasUnknown
 }
 
 // buildConfigAuditSection runs the agent-config drift audit over the repo's
@@ -589,13 +635,13 @@ func prReviewSectionSet(arg string) func(string) bool {
 }
 
 // prReviewImpactGate maps the composite blast-radius risk to a gate status:
-// CRITICAL → BLOCK, HIGH → WARN, else PASS.
+// CRITICAL → BLOCK, HIGH / UNKNOWN → WARN, else PASS.
 func prReviewImpactGate(risk analysis.RiskLevel) reviewGate {
 	g := reviewGate{Name: "impact", Status: prReviewPass, Detail: "blast radius " + string(risk)}
 	switch risk {
 	case analysis.RiskCritical:
 		g.Status = prReviewBlock
-	case analysis.RiskHigh:
+	case analysis.RiskHigh, analysis.RiskLevel(riskUnknown):
 		g.Status = prReviewWarn
 	}
 	return g
@@ -682,6 +728,7 @@ func worstVerdict(gates []reviewGate) string {
 func prReviewContextPayload(out prReviewContext) map[string]any {
 	m := map[string]any{
 		"verdict":         out.Verdict,
+		"complete":        out.Complete,
 		"gates":           out.Gates,
 		"changed_files":   out.ChangedFiles,
 		"changed_symbols": out.ChangedSymbols,
