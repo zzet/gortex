@@ -14,7 +14,7 @@ import (
 
 // seedRetirementPayload leaves one failed generation carrying nodes rows and
 // the payload size its publication would have recorded.
-func seedRetirementPayload(t *testing.T, store *store_sqlite.Store, template store_sqlite.PayloadGenerationRequest, layer string, nodes int, bytes int64) int64 {
+func seedRetirementPayload(t testing.TB, store *store_sqlite.Store, template store_sqlite.PayloadGenerationRequest, layer string, nodes int, bytes int64) int64 {
 	t.Helper()
 	ctx := context.Background()
 	request := template

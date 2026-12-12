@@ -48,7 +48,9 @@ func WithWideRetirementQuantum(ctx context.Context) context.Context {
 	return context.WithValue(ctx, payloadWideQuantumKey{}, true)
 }
 
-func wideRetirementQuantum(ctx context.Context) bool {
+// WideRetirementQuantumRequested reports the caller's requested width.
+// A waiting writer can still narrow or interrupt the transaction.
+func WideRetirementQuantumRequested(ctx context.Context) bool {
 	wide, _ := ctx.Value(payloadWideQuantumKey{}).(bool)
 	return wide
 }
@@ -101,7 +103,7 @@ func (s *Store) sweepPayloadQuantumTransaction(ctx context.Context, generationID
 			err = ErrPayloadRetirementWriteWanted
 		}
 	}()
-	wide := wideRetirementQuantum(ctx) && s.writeMu.waiting() == 0
+	wide := WideRetirementQuantumRequested(ctx) && s.writeMu.waiting() == 0
 	batch := payloadSweepMinBatch
 	if wide {
 		batch = s.wideRetirementBatch()
