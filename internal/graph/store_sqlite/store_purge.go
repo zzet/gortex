@@ -66,6 +66,9 @@ var purgeSidecarTables = []string{
 	"symbol_fts_rowid",
 	"content_fts",
 	"content_fts_rowid",
+	// Work-outstanding records die with their repository; the workspace
+	// record's empty prefix is never purged (see the INVARIANT above).
+	"repo_work_outstanding",
 }
 
 // PurgeRepo deletes EVERY row a repo owns — nodes, edges, every
@@ -181,6 +184,7 @@ func (s *Store) noteRepositoryPurgeCommitLocked(prefix string, graphChanged, cha
 	s.firstIndexDrainsMu.Lock()
 	delete(s.firstIndexDrains, prefix)
 	s.firstIndexDrainsMu.Unlock()
+	s.repoWorkDeletePrefix(prefix)
 	s.finishAnalysisMutationLocked(graphChanged)
 	if changed {
 		s.payloadInputAdminRevision.Add(1)
@@ -208,6 +212,7 @@ var orphanScanTables = []string{
 	"semantic_binding_types",
 	"clone_corpus_state",
 	"vectors",
+	"repo_work_outstanding",
 }
 
 // OrphanRepoPrefixes returns every repo_prefix present in the store but
@@ -398,9 +403,24 @@ func (s *Store) RekeyRepoPrefix(oldPrefix, newPrefix string) error {
 	if n, rowsErr := res.RowsAffected(); rowsErr == nil && n > 0 {
 		changed = true
 	}
+	// Work-outstanding records are dropped, not moved, and explicitly for the
+	// same reason as vectors: the shared lists above also serve the v6→v7
+	// migration, which runs before this table exists. The re-mint re-index
+	// has already rebuilt the repository under the new prefix, so a moved
+	// re-track record would only force a pointless second re-track. Not a
+	// payload change, so it does not set changed. The empty prefix keys the
+	// workspace record, which belongs to no repository and stays.
+	if oldPrefix != "" {
+		if _, err := tx.Exec(`DELETE FROM repo_work_outstanding WHERE repo_prefix = ?`, oldPrefix); err != nil {
+			return fmt.Errorf("store_sqlite: RekeyRepoPrefix drop work-outstanding records: %w", err)
+		}
+	}
 
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+	if oldPrefix != "" {
+		s.repoWorkDeletePrefix(oldPrefix)
 	}
 	s.firstIndexDrainsMu.Lock()
 	if observation, ok := s.firstIndexDrains[oldPrefix]; ok {

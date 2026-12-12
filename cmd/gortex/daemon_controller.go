@@ -24,6 +24,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/killpoint"
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/reconcile"
@@ -637,7 +638,10 @@ func (c *realController) Untrack(ctx context.Context, p daemon.UntrackParams) (j
 	}
 
 	status := "untracked"
-	if result.Demoted {
+	switch {
+	case result.Pending:
+		status = "untracking"
+	case result.Demoted:
 		status = "demoted"
 	}
 	payload := map[string]any{
@@ -646,6 +650,9 @@ func (c *realController) Untrack(ctx context.Context, p daemon.UntrackParams) (j
 		"prefix":        result.Prefix,
 		"nodes_removed": result.NodesRemoved,
 		"edges_removed": result.EdgesRemoved,
+	}
+	if result.Pending {
+		payload["pending"] = true
 	}
 	if len(result.Revoked) > 0 {
 		payload["revoked_intents"] = result.Revoked
@@ -1217,6 +1224,7 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 		GraphIntegrity:     daemon.GraphIntegrityStatusFor(g),
 		Runtime:            runtimeStats,
 		PProfAddr:          daemonPProfAddr(),
+		KillAtArmed:        killpoint.Armed(),
 		Ready:              ready,
 		WarmupSeconds:      c.warmupSeconds.Load(),
 		EnrichmentComplete: enriched,
@@ -1237,6 +1245,7 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	}
 	resp.WarmupIncompleteReason = loadString(&c.incompleteReason)
 	resp.EnrichmentPartial = loadString(&c.enrichmentPartial)
+	resp.WorkOutstanding = daemon.WorkOutstandingFor(g, trackedPrefixFilter(tracked))
 	if c.multiIndexer != nil {
 		resp.RepositoryLanes = c.multiIndexer.RepositoryLanes()
 		topology := c.multiIndexer.ReachTopology()
