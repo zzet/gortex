@@ -191,13 +191,18 @@ func (s *linkedMutationSessionFixture) editRecovers(t *testing.T, oldText, newTe
 }
 
 // requireTypedRecoverableRefusal accepts a still-building view (retryable by
-// its code) or a read-only refusal that wrote nothing and names a retry.
+// its code), a read-only refusal at admission, or a write the pre-commit
+// sample cancelled (disk_status=not_applied), as long as it wrote nothing and
+// names a retry.
 func requireTypedRecoverableRefusal(t *testing.T, refusal string) {
 	t.Helper()
 	switch {
 	case strings.Contains(refusal, graphview.CodeViewBuilding):
 	case strings.Contains(refusal, graphview.CodeViewReadOnly):
 		require.Contains(t, refusal, "no files were changed", "the refusal does not say whether it wrote: %s", refusal)
+		require.Contains(t, strings.ToLower(refusal), "retry", "the refusal names no recovery: %s", refusal)
+	case strings.Contains(refusal, "disk_status=not_applied"):
+		require.Contains(t, refusal, "nothing was written", "the refusal does not say whether it wrote: %s", refusal)
 		require.Contains(t, strings.ToLower(refusal), "retry", "the refusal names no recovery: %s", refusal)
 	default:
 		t.Fatalf("the edit was refused without a typed view error: %s", refusal)
