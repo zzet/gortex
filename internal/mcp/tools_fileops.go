@@ -1195,6 +1195,7 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 	if info, err := os.Stat(absPath); err == nil {
 		perm = info.Mode().Perm()
 	}
+	fallback := s.captureCommittedSourceReconcile(ctx, absPath)
 	commit, writeErr := s.commitFileMutation(ctx, "edit_file", mutationID, fingerprint, relPath, absPath, newContentBytes, perm, sourceMutationOperation{kind: sourceWrite, projection: prepared})
 	defer commit.finishResponseWait()
 	if writeErr != nil {
@@ -1210,10 +1211,13 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 	sess := s.sessionFor(ctx)
 	sess.recordModified(relPath)
 
-	admission := s.admitSourceMutations(ctx, absPath)
+	fallback.commit = commit
+	admission := s.admitSourceMutationsWithReconcile(ctx, absPath, fallback)
 	releaseMutation()
 	reindexOutcome := s.awaitSourceMutations(ctx, admission)
-	commit.recordGraph(reindexOutcome)
+	if admission.receipt == nil || admission.receipt.reconcileCommitSeq == 0 {
+		commit.recordGraph(reindexOutcome)
+	}
 
 	resp := map[string]any{
 		"path":          relPath,

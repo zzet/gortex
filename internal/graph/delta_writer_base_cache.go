@@ -826,10 +826,12 @@ func (c *BaseProjectionCache) StackNodeStats() (hits, misses int) {
 	return c.stackNodeHit, c.stackNodeMis
 }
 
-// stackNames answers names in one repository/language scope as the layers
-// below a delta compose them, loading the missing names in one call. An
-// absent name is kept as known-absent.
-func (c *BaseProjectionCache) stackNames(scopeKey string, names []string, allowEvict bool, load func([]string) map[string][]*Node) map[string][]*Node {
+// stackNamesChecked answers names in one repository/language scope as the
+// layers below a delta compose them, loading the missing names in one call.
+// An absent name is kept as known-absent, so a load that fails keeps nothing:
+// its error is returned with the names answered so far, and the next read
+// loads them again.
+func (c *BaseProjectionCache) stackNamesChecked(scopeKey string, names []string, allowEvict bool, load func([]string) (map[string][]*Node, error)) (map[string][]*Node, error) {
 	out := make(map[string][]*Node, len(names))
 	seen := make(map[string]struct{}, len(names))
 	var missing []string
@@ -862,9 +864,12 @@ func (c *BaseProjectionCache) stackNames(scopeKey string, names []string, allowE
 		c.mu.Unlock()
 	}
 	if len(missing) == 0 {
-		return out
+		return out, nil
 	}
-	loaded := load(missing)
+	loaded, err := load(missing)
+	if err != nil {
+		return out, err
+	}
 	vals := make([][]*Node, len(missing))
 	for i, name := range missing {
 		rows := loaded[name]
@@ -872,7 +877,7 @@ func (c *BaseProjectionCache) stackNames(scopeKey string, names []string, allowE
 		out[name] = rows
 	}
 	if c.detachedAtomic.Load() || c.maxBytes <= 0 {
-		return out
+		return out, nil
 	}
 	keys := make([]string, len(missing))
 	costs := make([]int64, len(missing))
@@ -898,7 +903,7 @@ func (c *BaseProjectionCache) stackNames(scopeKey string, names []string, allowE
 	c.mu.Lock()
 	if c.detached || c.maxBytes <= 0 {
 		c.mu.Unlock()
-		return out
+		return out, nil
 	}
 	batch := c.beginAdmitBatchLocked(allowEvict)
 	for i := range missing {
@@ -919,7 +924,7 @@ func (c *BaseProjectionCache) stackNames(scopeKey string, names []string, allowE
 		c.linkLRULocked(elem, false, &batch)
 	}
 	c.mu.Unlock()
-	return out
+	return out, nil
 }
 
 // StackNameStats reports the stack-level name hits and misses.
