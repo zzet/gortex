@@ -899,7 +899,7 @@ func (r *ContractStuckRepair) repairHeader(ctx context.Context, state *contractR
 	options.Context = ctx
 	options.rebuildBaseline = state.rebuildBaseline
 	firstWrite := true
-	err := reconcilePrimaryContractBaselineWithAdmission(ctx, options, repo, func(write func() error) error {
+	err := reconcilePrimaryContractBaselineWithAdmission(ctx, options, repo, func(write func(OutputMutationEntry) error) error {
 		release, err := waitContractHeaderRepairLane(ctx, header.lane)
 		if err != nil {
 			return err
@@ -922,7 +922,7 @@ func (r *ContractStuckRepair) repairHeader(ctx context.Context, state *contractR
 			}
 			firstWrite = false
 		}
-		return write()
+		return write(OutputEntryContractBaseline)
 	}, func() {
 		// The publication epoch follows the accepted write before another owner
 		// may advance the same repository's inputs.
