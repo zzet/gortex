@@ -58,6 +58,8 @@ func enrichTask(toolInput map[string]any, port int) enrichResult {
 		sb.WriteString("### Relevant Symbols (from `explore`)\n\n")
 		sb.WriteString(ctx)
 		sb.WriteString("\n")
+	} else if toolRefusedResolving("smart_context") {
+		sb.WriteString(stillResolvingNote)
 	}
 
 	if churn := renderSymbolHistory(port); churn != "" {
@@ -74,6 +76,12 @@ func enrichTask(toolInput map[string]any, port int) enrichResult {
 
 	return enrichResult{context: sb.String()}
 }
+
+// stillResolvingNote replaces the task context while the daemon is searchable
+// but still resolving references after a restart: the tools that follow calls
+// answer resolving (retryable) until it is ready, and the reads answer now.
+const stillResolvingNote = "_Gortex is still resolving references after a restart: `explore`, `relations`, `trace` and `change` " +
+	"answer `resolving` (retryable) until it is ready. `search` and `read` answer in full now._\n\n"
 
 // gortexToolGuidance is the condensed tool-swap reference injected into every
 // subagent briefing. Kept short (~14 lines) so the token overhead per Task

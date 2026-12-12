@@ -380,6 +380,9 @@ func callServerToolHTTP(port int, name string, args map[string]any) string {
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
 		return ""
 	}
+	if parsed.IsError && len(parsed.Content) > 0 {
+		noteToolOutcome(name, structuredToolErrorCode(parsed.Content[0].Text))
+	}
 	if parsed.IsError || len(parsed.Content) == 0 {
 		return ""
 	}

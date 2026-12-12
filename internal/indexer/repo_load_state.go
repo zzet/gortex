@@ -76,6 +76,10 @@ type RepoLoad struct {
 	OwnerState string `json:"owner_state,omitempty"`
 	// Since is when the repository entered State.
 	Since time.Time `json:"since"`
+	// searchableSince is when warmup committed this registered repository's
+	// symbol rows and search index (MarkReposSearchable). Zero before that,
+	// and for a repository registered after the mark. State is unaffected.
+	searchableSince time.Time
 
 	// key and canonicalKey are the lexical and symlink-resolved identity keys
 	// of Root, computed once when the record is created so a snapshot rebuild
@@ -97,6 +101,10 @@ type RepoLoad struct {
 	plainRoot     bool
 	forceInstance bool
 }
+
+// SearchableSince reports when warmup committed this repository's symbol rows
+// and search index; zero when it has not.
+func (r RepoLoad) SearchableSince() time.Time { return r.searchableSince }
 
 // Label names the repository in user-facing text: its prefix, or its root
 // when no prefix is known.
@@ -561,6 +569,29 @@ func (mi *MultiIndexer) markRepoRegistered(prefix, root string) {
 			fn(announced)
 		}
 	}()
+}
+
+// MarkReposSearchable stamps every registered repository that is not stamped
+// yet as searchable at now and returns the records it stamped. Warmup calls it
+// once, after the cold bulk load committed the node rows, their indexes and the
+// search index. It changes no State, so admission, routing and the hooks that
+// read ready are unaffected; and it fires no registration listener, because
+// nothing registered.
+func (mi *MultiIndexer) MarkReposSearchable(now time.Time) []RepoLoad {
+	if mi == nil {
+		return nil
+	}
+	var marked []RepoLoad
+	mi.repoLoads.update(func(records []RepoLoad) ([]RepoLoad, bool) {
+		for i := range records {
+			if records[i].State.Ready() && records[i].searchableSince.IsZero() {
+				records[i].searchableSince = now
+				marked = append(marked, records[i])
+			}
+		}
+		return records, len(marked) > 0
+	})
+	return marked
 }
 
 // forgetRepoLoad drops root's record once the repository leaves the registry

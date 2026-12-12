@@ -3,6 +3,7 @@ package main
 import (
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/indexer"
+	gortexmcp "github.com/zzet/gortex/internal/mcp"
 )
 
 // listenConfiguredDaemon publishes lexical configured roots before opening
@@ -69,6 +70,41 @@ func publicRepoState(state indexer.RepoLoadState) string {
 		return daemon.RepoStateFailed
 	}
 	return ""
+}
+
+// publicRepoStage is the wire stage reported beside a ready repository's
+// state: registered, searchable or resolved (see Server.RepoStage). ready is
+// the daemon-wide resolved flag. Empty for any state but ready, so a loading,
+// failed or missing repository carries no stage.
+func publicRepoStage(rec indexer.RepoLoad, ready bool, srv *gortexmcp.Server) string {
+	return srv.RepoStage(rec, ready)
+}
+
+// repoStage is publicRepoStage against this daemon's ready flag and server.
+// Lock-free: the probe calls it under its no-mutex, no-store contract.
+func (c *realController) repoStage(rec indexer.RepoLoad) string {
+	return publicRepoStage(rec, c.ready.Load(), c.maintenance)
+}
+
+// applyReadinessStage fills a status reply's searchable_seconds and the stage
+// of every registered row. A registered row with no load record (a repository
+// tracked outside warmup's declarations) is still registered.
+func (c *realController) applyReadinessStage(resp *daemon.StatusResponse) {
+	if resp == nil {
+		return
+	}
+	resp.SearchableSeconds = c.maintenance.SearchableSeconds()
+	for i := range resp.TrackedRepos {
+		row := &resp.TrackedRepos[i]
+		if row.Loading || row.Unloaded || row.Missing {
+			continue
+		}
+		rec, ok := c.multiIndexer.RepoLoadFor(row.Path)
+		if !ok {
+			rec = indexer.RepoLoad{State: indexer.RepoLoadReady}
+		}
+		row.Stage = c.repoStage(rec)
+	}
 }
 
 // pendingRepoLoadForPath reads one snapshot: ownership and unresolved identity

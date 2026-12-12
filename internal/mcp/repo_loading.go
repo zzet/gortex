@@ -167,6 +167,10 @@ func (s *Server) PublishRepoReadiness(rec indexer.RepoLoad) {
 	payload["repo"] = rec.Prefix
 	payload["repo_path"] = rec.Root
 	payload["state"] = string(rec.State)
+	delete(payload, "stage")
+	if stage := s.repoStageForEvent(rec); stage != "" {
+		payload["stage"] = stage
+	}
 	delete(payload, "repo_state_since")
 	if !rec.Since.IsZero() {
 		payload["repo_state_since"] = rec.Since.UTC().Format(time.RFC3339Nano)

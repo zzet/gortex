@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -38,6 +39,13 @@ type readinessBroadcaster struct {
 	subscribers map[string]bool // session ID → subscribed
 	state       map[string]any  // last published payload (nil until first publish)
 	lastHash    string
+
+	// searchableNanos is the searchable stage's commit, in nanoseconds after
+	// warmup started; zero until MarkSearchable. searchableEnded closes the
+	// stage for good. Both live here, not in state, because every publish
+	// replaces state (readiness_stage.go).
+	searchableNanos atomic.Int64
+	searchableEnded atomic.Bool
 }
 
 func newReadinessBroadcaster(srv specificNotificationSender, logger *zap.Logger) *readinessBroadcaster {
@@ -242,6 +250,7 @@ func (s *Server) PublishReadiness(phase string, ready bool, extra map[string]any
 	}
 	payload["phase"] = phase
 	payload["ready"] = ready
+	s.readinessBroadcaster.stampSearchable(payload, ready)
 	if phase == readinessPhaseWatchDegraded {
 		s.readinessBroadcaster.publishOver(func(prior map[string]any) map[string]any {
 			return watchDegradedOverWarmup(prior, payload)
