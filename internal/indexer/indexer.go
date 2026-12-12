@@ -8167,7 +8167,10 @@ func (idx *Indexer) incrementalReindexPathsMode(
 					// A build that proves its reads records the absence: the
 					// path's rows leave the payload on it.
 					idx.contentProof.recordRead(absPath, nil, statErr)
-					if discovery.requested && mode.forceExplicitFiles && idx.incrementalPathOwned(absPath) {
+					// An explicitly missing file may own graph rows without an mtime
+					// (e.g. a document with no source parser). Only probe that path;
+					// directory discovery must not consume watcher deletions.
+					if discovery.requested && mode.detectDeletions && !idx.IsTracked(idx.relKey(absPath)) && idx.incrementalPathOwned(absPath) {
 						forcedDeletedFiles = append(forcedDeletedFiles, idx.relKey(absPath))
 					} else if !discovery.requested && !relPathInScope(idx.relKey(absPath), scopeRels) && idx.incrementalPathOwned(absPath) {
 						// The old rows still exist. Only an owning deletion request can certify them gone.
@@ -8298,8 +8301,8 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		// Deletion detection is deliberately opt-in. General scoped
 		// reconciles need it, while directory-create discovery must never
 		// consume a concurrent delete before the watcher can notify clients.
-		// Forced exact watcher paths additionally consult graph/file-meta
-		// ownership so a missing in-memory mtime cannot hide a real deletion.
+		// Explicitly missing paths also consult graph/file-meta ownership
+		// so a missing in-memory mtime cannot hide a real deletion.
 		candidateSet := make(map[string]struct{}, len(forcedDeletedFiles)+4)
 		for _, relPath := range forcedDeletedFiles {
 			candidateSet[relPath] = struct{}{}

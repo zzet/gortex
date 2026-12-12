@@ -13,11 +13,63 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
 )
+
+func TestNoTicketDeleteReconcilesOnlyOwnedPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rel     string
+		ignored bool
+	}{
+		{name: "tracked", rel: "main.go"},
+		{name: "ignored", rel: "dist/ignored.go", ignored: true},
+		{name: "graph_only", rel: "guide.unparsedasset"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, roots := newAnalyzeServer(t, false, analyzeRepoSpec{name: "repo", workspace: "ws", body: structuralBody("tracked")})
+			t.Cleanup(func() { require.NoError(t, s.multiIndexer.Close(context.Background())) })
+			t.Cleanup(s.DrainBackground)
+			path := filepath.Join(roots["repo"], tc.rel)
+			key := "repo/" + tc.rel
+			if tc.rel != "main.go" {
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+				require.NoError(t, os.WriteFile(path, []byte("document"), 0o600))
+				if !tc.ignored {
+					_, known := testRegistry().DetectLanguage(path)
+					require.False(t, known)
+				}
+				// No parser or mtime entry: graph ownership alone must suffice.
+				s.graph.AddNode(&graph.Node{ID: key + "::section", Kind: graph.KindDoc, Name: "section", FilePath: key, RepoPrefix: "repo"})
+				require.False(t, s.multiIndexer.GetIndexer("repo").IsTracked(tc.rel))
+			}
+			require.NotEmpty(t, s.graph.GetFileNodes(key))
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ctx, unlock, err := acquireMutationPath(ctx, path)
+			require.NoError(t, err)
+			defer unlock()
+			require.NoError(t, os.Remove(path))
+			admission := s.admitSourceMutations(ctx, path)
+			unlock()
+			outcome := s.awaitSourceMutations(ctx, admission)
+			require.NoError(t, outcome.Err)
+			require.NoError(t, ctx.Err())
+			if tc.ignored {
+				require.Equal(t, "path_not_tracked", outcome.graphReason)
+				require.False(t, outcome.Reindexed)
+				require.NotEmpty(t, s.graph.GetFileNodes(key), "ignored path did not trigger an eviction")
+				return
+			}
+			require.True(t, outcome.Reindexed)
+			require.Empty(t, s.graph.GetFileNodes(key))
+		})
+	}
+}
 
 // An edit to a path the tracked repository excludes gets no watcher ticket.
 // It must not reconcile the parent repository (which never indexes the path)
