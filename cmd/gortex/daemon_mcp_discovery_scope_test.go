@@ -69,8 +69,22 @@ func TestDispatcher_PendingDiscoveryStaysInItsWorktree(t *testing.T) {
 	selectedEntered := make(chan struct{})
 	var selectedOnce sync.Once
 	t.Cleanup(func() { close(release) })
+	// Discovery is one entry per checkout root, so showing the family's bound
+	// takes more hung worktrees than the bound; hung-<n> are those.
+	hungRoots := make([]string, 9)
+	for i := range hungRoots {
+		hungRoots[i] = filepath.Join(base, fmt.Sprintf("hung-%d", i))
+	}
+	hung := func(root string) bool {
+		for _, h := range hungRoots {
+			if pathkey.EqualPaths(root, h) {
+				return true
+			}
+		}
+		return pathkey.HasPathPrefix(root, stuck) || pathkey.HasPathPrefix(root, nested)
+	}
 	reconcile.WithHEADSampler(func(ctx context.Context, root string) (gitstate.HEADState, error) {
-		if root = pathkey.CanonicalExistingRoot(root); pathkey.HasPathPrefix(root, stuck) || pathkey.HasPathPrefix(root, nested) {
+		if root = pathkey.CanonicalExistingRoot(root); hung(root) {
 			if pathkey.EqualPaths(root, stuck) {
 				selectedOnce.Do(func() { close(selectedEntered) })
 			}
@@ -97,6 +111,9 @@ func TestDispatcher_PendingDiscoveryStaysInItsWorktree(t *testing.T) {
 	guidanceGit(t, primary, "worktree", "add", "-q", "-b", "stuck", stuck)
 	guidanceGit(t, primary, "worktree", "add", "-q", "-b", "nested", nested)
 	guidanceGit(t, other, "worktree", "add", "-q", "-b", "late", late)
+	for i, root := range hungRoots {
+		guidanceGit(t, primary, "worktree", "add", "-q", "-b", fmt.Sprintf("hung-%d", i), root)
+	}
 	const initializeFrame = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`
 	const searchFrame = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":{"query":"Value"}}}`
 	searchFrom := func(id, cwd string) map[string]any {
@@ -130,19 +147,29 @@ func TestDispatcher_PendingDiscoveryStaysInItsWorktree(t *testing.T) {
 		require.NoError(t, ctx.Err())
 	}
 selectedWorkerObserved:
+	hungSessions := make([]*daemon.Session, len(hungRoots))
+	for i, root := range hungRoots {
+		hungSessions[i] = &daemon.Session{ID: fmt.Sprintf("hung-%d", i), CWD: root}
+	}
 	stuckReplies := make([][]byte, len(stuckSessions))
 	stuckErrs := make([]error, len(stuckSessions))
+	hungReplies := make([][]byte, len(hungSessions))
+	hungErrs := make([]error, len(hungSessions))
 	for range 2 {
 		var wg sync.WaitGroup
 		for i, sess := range stuckSessions {
 			wg.Go(func() { stuckReplies[i], stuckErrs[i] = d.Dispatch(context.Background(), sess, []byte(searchFrame)) })
 		}
+		for i, sess := range hungSessions {
+			wg.Go(func() { hungReplies[i], hungErrs[i] = d.Dispatch(context.Background(), sess, []byte(searchFrame)) })
+		}
 		wg.Wait()
 	}
 
-	// The checks below run once the hung discovery is past its work deadline
-	// and still running: a session waiting on it is then refused as draining.
-	drainBy := time.Now().Add(6 * time.Second)
+	// The checks below run once the hung discovery is past its attempt limit
+	// (30 s) and still running: a session waiting on it is then refused as
+	// draining.
+	drainBy := time.Now().Add(45 * time.Second)
 	for {
 		data := errorData(t, dispatchJSON(t, d, selectedSession, searchFrame))
 		if data["reason"] == "draining" {
@@ -208,7 +235,6 @@ selectedWorkerObserved:
 	require.Contains(t, text, "view_building")
 	require.Contains(t, text, nested, "the refusal names the pending nested worktree")
 
-	familyCapacity := 0
 	for i, raw := range stuckReplies {
 		require.NoError(t, stuckErrs[i])
 		var parsed map[string]any
@@ -218,6 +244,19 @@ selectedWorkerObserved:
 		require.Equal(t, true, data["retryable"], "%v", parsed)
 		path, _ := data["path"].(string)
 		require.True(t, pathkey.EqualPaths(stuck, path), "the refusal names the pending checkout root, not the session directory: %v", parsed)
+		require.Equal(t, families["primary"], data["family"], "%v", parsed)
+		require.Equal(t, "in_progress", data["reason"], "sessions in one worktree join its one discovery: %v", parsed)
+	}
+	familyCapacity := 0
+	for i, raw := range hungReplies {
+		require.NoError(t, hungErrs[i])
+		var parsed map[string]any
+		require.NoError(t, json.Unmarshal(raw, &parsed))
+		data := errorData(t, parsed)
+		require.Equal(t, "view_building", data["error_code"], "%v", parsed)
+		require.Equal(t, true, data["retryable"], "%v", parsed)
+		path, _ := data["path"].(string)
+		require.True(t, pathkey.EqualPaths(hungRoots[i], path), "the refusal names its own checkout root: %v", parsed)
 		require.Equal(t, families["primary"], data["family"], "%v", parsed)
 		require.Contains(t, []any{"in_progress", "family_capacity"}, data["reason"], "%v", parsed)
 		if data["reason"] == "family_capacity" {

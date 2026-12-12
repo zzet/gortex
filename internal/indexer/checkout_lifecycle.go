@@ -219,6 +219,8 @@ type CheckoutLifecycle struct {
 	// observationWorkTimeout is a test-only seam for a discovery's work budget;
 	// zero means checkoutObservationWorkTimeout. Set before any jobs.
 	observationWorkTimeout time.Duration
+	// observation holds the rest of the discovery state (checkout_observe.go).
+	observation checkoutObservationRegistry
 
 	// retryMu owns one deadline timer per family. Filesystem events start the
 	// grace; these timers guarantee its expiry is reconciled even when Git is
@@ -1057,6 +1059,8 @@ func (l *CheckoutLifecycle) upsertFamily(ctx context.Context, familyID, commonDi
 		family.PrimaryEpoch = existing.PrimaryEpoch
 		family.DisplayRemote = existing.DisplayRemote
 	}
+	// A remembered "unknown family" must not outlive the family's row.
+	defer l.invalidateCheckoutObservationVerdicts()
 	return l.catalog.UpsertRepositoryFamily(ctx, family)
 }
 
@@ -1413,6 +1417,8 @@ func (l *CheckoutLifecycle) Untrack(ctx context.Context, pathOrPrefix string) (U
 // replaced — so the confirm refuses rather than demoting or forgetting an
 // identity nobody was asked about. Nothing has been revoked at that point.
 func (l *CheckoutLifecycle) ApplyUntrack(ctx context.Context, preview UntrackPreview) (UntrackResult, error) {
+	// Untracking changes what discovery may answer for its paths.
+	defer l.invalidateCheckoutObservationVerdicts()
 	return l.applyUntrack(ctx, preview, true)
 }
 

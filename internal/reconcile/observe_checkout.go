@@ -14,7 +14,9 @@ import (
 // clocks or runs a teardown saga. First-request discovery must not turn into
 // administrative cleanup or a full-family indexing pass.
 // sampled may carry the caller's just-read inventory; it is validated against
-// the catalog exactly like an inventory read here, and never retained. This
+// the catalog exactly like an inventory read here, and never retained. A
+// partial inventory (gitstate.InventorySelected) is accepted only for its own
+// selected record, and its HEAD is paired from the listing. This
 // avoids a second whole-family Git probe in the first-request admission path.
 func (r *Reconciler) ObserveCheckout(ctx context.Context, familyID, root string, sampled ...*gitstate.FamilyInventory) (CheckoutReport, error) {
 	return r.ObserveCheckoutWithAdmission(ctx, familyID, root, nil, sampled...)
@@ -43,11 +45,22 @@ func (r *Reconciler) ObserveCheckoutWithAdmission(ctx context.Context, familyID,
 		return CheckoutReport{}, err
 	}
 	var selected *gitstate.WorktreeRecord
+	if inv.Partial {
+		// A partial inventory describes its selected record only. It may
+		// stand for that checkout, never for another one.
+		record, ok := inv.SelectedRecord()
+		if !ok || !pathkey.EqualPaths(pathkey.CanonicalExistingRoot(record.Path), pathkey.CanonicalExistingRoot(root)) {
+			return CheckoutReport{}, fmt.Errorf("observe checkout %s: %w", root, gitstate.ErrPartialInventory)
+		}
+		selected = record
+	}
 	for i := range inv.Records {
+		if selected != nil {
+			break
+		}
 		record := &inv.Records[i]
 		if pathkey.EqualPaths(pathkey.CanonicalExistingRoot(record.Path), pathkey.CanonicalExistingRoot(root)) {
 			selected = record
-			break
 		}
 	}
 	if selected == nil || selected.Bare {
