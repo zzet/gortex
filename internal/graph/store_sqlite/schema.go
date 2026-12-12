@@ -984,7 +984,8 @@ func createGraphCoreIndexes(db schemaColumnDB) error {
 var schemaSQL = graphSchemaSQL + sidecarSchemaSQL + generationMaskSchemaSQL +
 	generationInputManifestSchemaSQL +
 	analysisGenerationSchemaSQL + checkoutCatalogSchemaSQL + "\n" +
-	dedicatedBasePublicationsSchemaSQL + ";\n" + bareOwnerTransitionsSchemaSQL
+	dedicatedBasePublicationsSchemaSQL + ";\n" + bareOwnerTransitionsSchemaSQL +
+	repoWorkOutstandingSchemaSQL + ";\n"
 
 // graphSchemaSQL is the node/edge core plus the two FTS5 virtual tables — the
 // part of the schema that is not a generation-keyed payload sidecar.
