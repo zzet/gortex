@@ -439,13 +439,13 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			}
 		}
 		res, hErr := s.invokeAcknowledgedLeaf(ctx, req, h)
-		// A refusal carries no answer to tear, so it stands.
-		if replaceGuard != nil && hErr == nil && (res == nil || !res.IsError) && replaceGuard.overlapped(s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles)) {
-			// Audited reads replay through their own allowance, which also
-			// discards the voided attempt's accepted projections.
-			if _, allowed := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance); auditedProjectionRead && allowed {
-				return nil, errProjectedSourceMoved
-			}
+		// A refusal carries no answer to tear, so it stands. Audited reads
+		// with a projection allowance are checked later, once their own
+		// ownership checks have passed (below).
+		_, replaceAllowance := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
+		replaceAudited := auditedProjectionRead && replaceAllowance
+		if replaceGuard != nil && !replaceAudited && hErr == nil && (res == nil || !res.IsError) &&
+			replaceGuard.overlapped(s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles)) {
 			return nil, errFreshReadReplaced
 		}
 		if hErr == nil && res != nil && !res.IsError && lateExactnessRefusalIsSafe(req.Params.Name) {
@@ -577,6 +577,12 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 					return nil, errProjectedSourceMoved
 				}
 				res = s.metadataReadError(ctx, req, annotateProjectionReadRefusal(projectionReadFinal, projectionOwnerLive, err))
+			} else if replaceGuard != nil && replaceAudited &&
+				replaceGuard.overlapped(s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles)) {
+				// The answer passed every ownership check but a replace window
+				// overlapped it: replay through the allowance, which also
+				// discards this attempt's accepted projections.
+				return nil, errProjectedSourceMoved
 			} else {
 				res, hErr = s.commitFreshSymbolPage(ctx, res, req.Params.Name, view)
 			}
