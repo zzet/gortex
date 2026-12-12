@@ -546,3 +546,35 @@ func TestDoctorRuntimeOhMyPiHooksDisabledRemedies(t *testing.T) {
 		t.Fatal("oh-my-pi not reported")
 	})
 }
+
+// A Codex MCP entry whose command an upgrade removed cannot start the server.
+// Doctor names the entry's state in the report, raises a blocker with the
+// reinstall remedy, and shows it in the install section.
+func TestDoctorReportsCodexMCPStanzaStatus(t *testing.T) {
+	home := t.TempDir()
+	testenv.SandboxAt(t, home)
+	config := filepath.Join(home, ".codex", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(config), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.ToSlash(filepath.Join(t.TempDir(), "removed", "gortex"))
+	body := "[mcp_servers.gortex]\ncommand = \"" + gone + "\"\nargs = [\"mcp\"]\n"
+	if err := os.WriteFile(config, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got := codexRuntime(t, collectRuntime(home, 7))
+
+	if got.Install.MCPStanza != codex.MCPStanzaStaleCommandMissing {
+		t.Fatalf("mcp_stanza = %q, want %q", got.Install.MCPStanza, codex.MCPStanzaStaleCommandMissing)
+	}
+	found := doctorFinding(t, got, "no longer exists")
+	if found.Severity != doctor.SeverityBlocker || !strings.Contains(found.Remedy, "gortex install --agents=codex") {
+		t.Fatalf("finding = %+v, want a blocker with the reinstall remedy", found)
+	}
+	var buf bytes.Buffer
+	printAgentRuntime(&buf, got, hooks.EffectivenessSummary{})
+	if !strings.Contains(buf.String(), "mcp server entry stale_command_missing") {
+		t.Fatalf("install section does not show the entry's state:\n%s", buf.String())
+	}
+}

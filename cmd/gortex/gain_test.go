@@ -343,8 +343,8 @@ func TestLoadHistory_CloseDoesNotDropTheWritersWindow(t *testing.T) {
 
 // --- the one-shot stdio server flushes on every exit path -----------------
 
-// installOneshotSavingsFlush is the seam; runMCP is the production entry
-// point that has to reach it. Parsing the source is the only way to assert
+// installOneshotSavingsFlush is the seam; serveEmbeddedMCP, the embedded
+// server runMCP starts, is the production entry point that has to reach it. Parsing the source is the only way to assert
 // the wiring without standing up a full stdio server: the call must be
 // DEFERRED (so it runs on the errCh return, the SIGINT/SIGTERM return and
 // every error return in between) and it must be registered after the stack's
@@ -360,12 +360,12 @@ func TestRunMCPDefersTheOneshotSavingsFlush(t *testing.T) {
 	}
 	var fn *ast.FuncDecl
 	for _, d := range file.Decls {
-		if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == "runMCP" && fd.Recv == nil {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == "serveEmbeddedMCP" && fd.Recv == nil {
 			fn = fd
 		}
 	}
 	if fn == nil {
-		t.Fatal("runMCP not found in mcp.go")
+		t.Fatal("serveEmbeddedMCP not found in mcp.go")
 	}
 
 	closeAt, flushAt := -1, -1
@@ -388,10 +388,10 @@ func TestRunMCPDefersTheOneshotSavingsFlush(t *testing.T) {
 		return true
 	})
 	if flushAt < 0 {
-		t.Fatal("runMCP must defer installOneshotSavingsFlush(srv)() so every exit path commits the savings window")
+		t.Fatal("serveEmbeddedMCP must defer installOneshotSavingsFlush(srv)() so every exit path commits the savings window")
 	}
 	if closeAt < 0 {
-		t.Fatal("runMCP no longer defers ss.Close(); the ordering assertion below is meaningless")
+		t.Fatal("serveEmbeddedMCP no longer defers ss.Close(); the ordering assertion below is meaningless")
 	}
 	if flushAt < closeAt {
 		t.Errorf("the savings flush is deferred at line %d, before `defer ss.Close()` at line %d: "+

@@ -334,18 +334,26 @@ func (s *Server) registerPlanningModeTool() {
 	), s.handleSetPlanningMode)
 }
 
+// ParsePlanningMode reads the mode argument of set_planning_mode: planning is
+// true for planning mode and false for editing mode; known is false for any
+// other value, which the tool rejects.
+func ParsePlanningMode(raw string) (planning, known bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "planning", "plan", "read-only", "readonly":
+		return true, true
+	case "editing", "edit", "write":
+		return false, true
+	}
+	return false, false
+}
+
 func (s *Server) handleSetPlanningMode(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	raw, err := req.RequireString("mode")
 	if err != nil {
 		return mcp.NewToolResultError("mode is required (\"planning\" or \"editing\")"), nil
 	}
-	var planning bool
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "planning", "plan", "read-only", "readonly":
-		planning = true
-	case "editing", "edit", "write":
-		planning = false
-	default:
+	planning, known := ParsePlanningMode(raw)
+	if !known {
 		return NewStructuredErrorResult(StructuredError{
 			ErrorCode: ErrCodeInvalidArgument,
 			Message:   fmt.Sprintf("unknown mode %q — want \"planning\" or \"editing\"", raw),
