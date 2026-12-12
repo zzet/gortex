@@ -56,12 +56,15 @@ func notifyBaseDrainChunk(prefix, phase string, count int) {
 // Preservation invariants (checked inside each transaction under writeMu):
 //   - Phase 1 deletes only outgoing base edges (from_id in prefix). Cross-repo
 //     restub planning never reads a departing repository's outgoing edges.
-//   - Phase 2 deletes only base nodes with ZERO incoming base edges (checked
-//     via edges_by_to under writeMu) while preserving one kind='file' sentinel
-//     per (language, extension) pair so RepoFilePathsContext answers remain
-//     non-empty for Go and npm restub planning. Any node targeted by an
-//     existing or late-arriving cross-repo edge is preserved untouched for the
-//     final atomic PurgeRepoWithRestubsContext cut.
+//   - Phase 2 deletes only base nodes with ZERO incoming edges in ANY
+//     generation (checked via edges_by_to for every generation present in edges
+//     under writeMu) and ZERO non-base outgoing edges, while preserving one
+//     kind='file' sentinel per (language, extension) pair so
+//     RepoFilePathsContext answers remain non-empty for Go and npm restub
+//     planning. Any node targeted by an existing, cross-generation, or
+//     late-arriving edge is preserved untouched for the final atomic
+//     PurgeRepoWithRestubsContext cut so purgeRepoEdgesTxContext never misses
+//     edges in other generations pointing at a drained node.
 //
 // Because no restub or incoming cross-repo edge is touched here, cancellation
 // or failure mid-drain leaves every surviving consumer reference intact and
@@ -290,7 +293,7 @@ func (s *Store) drainBaseRepoUnreferencedNodesStep(
 	if len(candidates) == 0 {
 		return nextAfter, 0, done, nil
 	}
-	referenced, err := baseNodesWithIncomingEdgesTx(ctx, owner.tx, candidates)
+	referenced, err := baseNodesReferencedByEdgesTx(ctx, owner.tx, candidates)
 	if err != nil {
 		return afterID, 0, false, err
 	}
@@ -372,28 +375,113 @@ func baseRepoNodeMetaAfterTx(ctx context.Context, tx *sql.Tx, prefix, afterID st
 	return out, rows.Err()
 }
 
-func baseNodesWithIncomingEdgesTx(ctx context.Context, tx *sql.Tx, ids []string) (map[string]struct{}, error) {
-	placeholders, args := sqlInList(ids)
-	rows, err := tx.QueryContext(ctx,
-		`SELECT DISTINCT to_id FROM edges WHERE view_gen = 0 AND to_id IN (`+placeholders+`)`,
-		args...,
-	)
+// distinctEdgeGenerationsTx returns every view_gen that currently holds at
+// least one row in edges via a covering skip-scan on edges_by_generation /
+// edges_by_to (one B-tree seek per distinct generation).
+func distinctEdgeGenerationsTx(ctx context.Context, tx *sql.Tx) ([]int64, error) {
+	rows, err := tx.QueryContext(ctx, `
+		WITH RECURSIVE gens(g) AS (
+			SELECT MIN(view_gen) FROM edges
+			UNION ALL
+			SELECT (SELECT MIN(view_gen) FROM edges WHERE view_gen > g)
+			FROM gens WHERE g IS NOT NULL
+		)
+		SELECT g FROM gens WHERE g IS NOT NULL`)
 	if err != nil {
-		return nil, fmt.Errorf("store_sqlite: check incoming edges for base drain: %w", err)
+		return nil, fmt.Errorf("store_sqlite: list edge generations for base drain: %w", err)
 	}
 	defer rows.Close()
-	var referenced map[string]struct{}
+	var gens []int64
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var g int64
+		if err := rows.Scan(&g); err != nil {
 			return nil, err
 		}
+		gens = append(gens, g)
+	}
+	return gens, rows.Err()
+}
+
+// baseNodesReferencedByEdgesTx returns every id in ids that is targeted by an
+// incoming edge in any generation or is the source of a non-base edge.
+// Keeping those nodes ensures the final PurgeRepoWithRestubsContext sees their
+// IDs in repoNodeIDsTxContext and removes every cross-generation edge cleanly.
+func baseNodesReferencedByEdgesTx(ctx context.Context, tx *sql.Tx, ids []string) (map[string]struct{}, error) {
+	gens, err := distinctEdgeGenerationsTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	if len(gens) == 0 {
+		return nil, nil
+	}
+	placeholders, idArgs := sqlInList(ids)
+	var referenced map[string]struct{}
+	addRef := func(id string) {
 		if referenced == nil {
 			referenced = make(map[string]struct{})
 		}
 		referenced[id] = struct{}{}
 	}
-	return referenced, rows.Err()
+
+	// Check incoming edges in every generation present in edges using
+	// edges_by_to(view_gen, to_id, kind).
+	inArgs := make([]any, 1+len(idArgs))
+	copy(inArgs[1:], idArgs)
+	inQuery := `SELECT DISTINCT to_id FROM edges WHERE view_gen = ? AND to_id IN (` + placeholders + `)`
+	hasNonBase := false
+	for _, g := range gens {
+		if g != baseViewGeneration {
+			hasNonBase = true
+		}
+		inArgs[0] = g
+		rows, err := tx.QueryContext(ctx, inQuery, inArgs...)
+		if err != nil {
+			return nil, fmt.Errorf("store_sqlite: check incoming edges for base drain (gen %d): %w", g, err)
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			addRef(id)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+
+	// Preserve any node still referenced as an edge source in a non-base
+	// generation (covered by UNIQUE(from_id, ..., view_gen)).
+	if hasNonBase {
+		rows, err := tx.QueryContext(ctx,
+			`SELECT DISTINCT from_id FROM edges WHERE view_gen != 0 AND from_id IN (`+placeholders+`)`,
+			idArgs...,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("store_sqlite: check non-base outgoing edges for base drain: %w", err)
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			addRef(id)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return referenced, nil
 }
 
 func sqlInList(ids []string) (string, []any) {

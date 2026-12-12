@@ -4,14 +4,19 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/reconcile"
 )
 
 func TestUntrackRepositoryPayloadKeepsInboundAndAnalysisOnDeleteAbort(t *testing.T) {
@@ -135,20 +140,37 @@ func activateUntrackStorageAnalysis(t *testing.T, store *store_sqlite.Store, nod
 	return id, revision
 }
 
-// TestDrainCancelBeforeUntrackFinalizesParkedGoCalls verifies that cancelling
-// the yielding base drain mid-way leaves surviving Go module references intact
-// so the subsequent retry runs the atomic restub + purge cut and finalizes the
-// parked Go calls into external-call targets rather than leaving them parked.
+// TestDrainCancelBeforeUntrackFinalizesParkedGoCalls drives an untrack with
+// >900 base rows through CheckoutLifecycle and releaseRepositoryGraph, cancels
+// the yielding base drain mid-way, and verifies that surviving Go module
+// references stay intact and a restart finishes the purge and finalizes the
+// parked Go call into an external-call target.
 func TestDrainCancelBeforeUntrackFinalizesParkedGoCalls(t *testing.T) {
-	mi, g, repos := goModuleLifecycleFixture(t, "sqlite")
-	store := g.(*store_sqlite.Store)
-	for _, entry := range repos[:2] {
-		_, err := mi.TrackRepoCtx(t.Context(), entry)
-		require.NoError(t, err)
-	}
-	require.Equal(t, "b/lib.go::Hello", goModuleLifecycleCall(t, store).To)
+	f := newLifecycleFixture(t)
+	t.Cleanup(func() { f.close() })
+	ctx := context.Background()
 
-	// Populate enough unreferenced base rows in "b" to trigger the multi-chunk drain.
+	aRoot := f.gitRepo("a")
+	bRoot := f.gitRepo("b")
+	writeFile(t, filepath.Join(aRoot, "go.mod"), "module example.org/caller\n")
+	writeFile(t, filepath.Join(aRoot, "main.go"), "package caller\nimport library \"example.org/library\"\nfunc Caller() { library.Hello() }\n")
+	writeFile(t, filepath.Join(bRoot, "go.mod"), "module example.org/library\n")
+	writeFile(t, filepath.Join(bRoot, "lib.go"), "package library\nfunc Hello() {}\n")
+
+	aEntry := config.RepoEntry{Path: aRoot, Name: "a", Workspace: "shared"}
+	bEntry := config.RepoEntry{Path: bRoot, Name: "b", Workspace: "shared"}
+	_, err := f.lc.Register(ctx, aEntry, TrackSourceCLI)
+	require.NoError(t, err)
+	bReg, err := f.lc.Register(ctx, bEntry, TrackSourceCLI)
+	require.NoError(t, err)
+	_, err = f.mi.TrackRepoCtx(ctx, aEntry)
+	require.NoError(t, err)
+	_, err = f.mi.TrackRepoCtx(ctx, bEntry)
+	require.NoError(t, err)
+	require.Equal(t, "b/lib.go::Hello", goModuleLifecycleCall(t, f.store).To)
+
+	// Populate enough unreferenced base rows in "b" to trigger the multi-chunk
+	// drain inside releaseRepositoryGraph.
 	const extraNodes = 1500
 	nodes := make([]*graph.Node, 0, extraNodes)
 	edges := make([]*graph.Edge, 0, extraNodes)
@@ -172,37 +194,195 @@ func TestDrainCancelBeforeUntrackFinalizesParkedGoCalls(t *testing.T) {
 			})
 		}
 	}
-	require.NoError(t, store.AddBatchChecked(nodes, edges))
+	require.NoError(t, f.store.AddBatchChecked(nodes, edges))
 
-	cancelCtx, cancel := context.WithCancel(t.Context())
+	// Hold the initial untrack pending with a pinned reader, stop the cleanup
+	// runtime, release the reader, and restart so the cleanup journal drives
+	// releaseRepositoryGraph on resume with a cancellable context.
+	pin := f.lc.ViewLeases().AcquireBaseCorpus("b")
+	require.True(t, pin.OwnerPinned())
+	out, err := f.lc.Untrack(ctx, bRoot)
+	if err != nil {
+		require.ErrorIs(t, err, ErrRepositoryCleanupPending)
+	}
+	require.True(t, out.Pending)
+	f.lc.StopRepositoryCleanupForTest()
+	pin.Release()
+	f.restart()
+
+	// Seed with deferral enabled so the cleanup state initializes and its
+	// producers drain cleanly, then release the hold without waking the
+	// background retry timer so our controlled Resume call exercises
+	// releaseRepositoryGraph directly.
+	f.lc.EnableDeferredSeedRetirements()
+	require.NoError(t, f.lc.Seed(ctx))
+	f.lc.repositoryCleanupMu.Lock()
+	rt := f.lc.repositoryCleanup
+	f.lc.repositoryCleanupMu.Unlock()
+	require.NotNil(t, rt)
+	rt.mu.Lock()
+	st := rt.states[bReg.GraphID]
+	rt.mu.Unlock()
+	require.NotNil(t, st)
+	select {
+	case <-st.waitReady:
+	case <-time.After(10 * time.Second):
+		t.Fatal("cleanup producers never drained")
+	}
+
+	cancelCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	var drainChunks atomic.Int32
 	restore := store_sqlite.SetBaseDrainChunkHookForTest(func(prefix, phase string, count int) {
-		if prefix == "b" && phase == "unreferenced_nodes" {
-			cancel()
+		if prefix == "b" {
+			drainChunks.Add(1)
+			if phase == "unreferenced_nodes" {
+				cancel()
+			}
 		}
 	})
 	t.Cleanup(restore)
 
-	err := store.DrainUnreferencedBaseRepoRowsContext(cancelCtx, "b")
+	// Unhold the graph without waking the background retry timer so this
+	// controlled Resume call exercises releaseRepositoryGraph directly.
+	f.lc.unholdRepositoryCleanup(bReg.GraphID)
+	err = f.lc.rec.Resume(cancelCtx)
 	require.ErrorIs(t, err, context.Canceled)
 	restore()
+	require.GreaterOrEqual(t, drainChunks.Load(), int32(2),
+		"releaseRepositoryGraph must invoke the yielding base drain for >900 base rows")
 
 	// Partial drain shrank "b" without touching the consumer's Go call edge or
 	// the target node "b/lib.go::Hello".
-	remaining := store.GetRepoNodes("b")
+	remaining := f.store.GetRepoNodes("b")
 	require.NotEmpty(t, remaining)
 	require.Less(t, len(remaining), extraNodes)
-	require.NotNil(t, store.GetNode("b/lib.go::Hello"))
-	require.Equal(t, "b/lib.go::Hello", goModuleLifecycleCall(t, store).To,
+	require.NotNil(t, f.store.GetNode("b/lib.go::Hello"))
+	require.Equal(t, "b/lib.go::Hello", goModuleLifecycleCall(t, f.store).To,
 		"canceling mid-drain must not alter or park consumer Go calls")
 
-	// Retry drains the remaining unreferenced rows and runs the atomic untrack
-	// cut, finalizing the parked Go call to external-call::dep::...
-	require.NoError(t, store.DrainUnreferencedBaseRepoRowsContext(t.Context(), "b"))
-	_, _, err = mi.UntrackRepoChecked(t.Context(), "b")
+	// Stop and restart like a daemon crash: the untrack journal entry cannot
+	// be refused. Enable deferred seed retirements and warm-load the surviving
+	// consumer "a" (just as daemon warmup does) before releasing the hold so
+	// finalizeParkedGoCalls resolves "a"'s parked call with "a"'s metadata.
+	f.lc.StopRepositoryCleanupForTest()
+	f.restart()
+	f.lc.EnableDeferredSeedRetirements()
+	require.NoError(t, f.lc.Seed(ctx))
+	_, err = f.mi.ReconcileRepoCtx(ctx, aEntry, f.store.LoadFileMtimes("a"))
 	require.NoError(t, err)
-	assert.Empty(t, store.GetRepoNodes("b"))
-	assert.Equal(t, "external-call::dep::example.org/library", goModuleLifecycleCall(t, store).To,
+	f.lc.ReleaseHeldRepositoryCleanups()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		_, graphPresent, gErr := f.catalog.GetDedicatedGraph(ctx, bReg.GraphID)
+		require.NoError(t, gErr)
+		entries, jErr := f.catalog.ListCleanupEntries(ctx)
+		require.NoError(t, jErr)
+		if !graphPresent && len(entries) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("interrupted untrack did not finish after drain cancel: graph=%v entries=%+v", graphPresent, entries)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	assert.Empty(t, f.store.GetRepoNodes("b"))
+	assert.Equal(t, "external-call::dep::example.org/library", goModuleLifecycleCall(t, f.store).To,
 		"parked Go call must be finalized on retry, not left unresolved")
-	assert.Empty(t, revisionCallTargets(store, "a/main.go::Caller", graph.EdgeCrossRepoCalls))
+	assert.Empty(t, revisionCallTargets(f.store, "a/main.go::Caller", graph.EdgeCrossRepoCalls))
+}
+
+// TestAutomaticCleanupSkipsBaseDrainWhenConfigKept verifies that an automatic
+// cleanup whose cause keeps the repository's configuration (reconcile_removal /
+// reconcile_availability) does not pre-drain base rows before the atomic purge.
+// If that cleanup is interrupted before the purge commits and later refused on
+// restart, all base nodes, outgoing edges, and file_mtimes remain whole.
+func TestAutomaticCleanupSkipsBaseDrainWhenConfigKept(t *testing.T) {
+	f := newLifecycleFixture(t)
+	t.Cleanup(func() { f.close() })
+	ctx := context.Background()
+
+	root := f.gitRepo("auto-kept")
+	reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root, Name: "auto-kept"}, TrackSourceCLI)
+	require.NoError(t, err)
+	require.NoError(t, reg.CatalogErr)
+
+	const extraNodes = 1500
+	nodes := make([]*graph.Node, 0, extraNodes)
+	edges := make([]*graph.Edge, 0, extraNodes-1)
+	for i := 0; i < extraNodes; i++ {
+		id := fmt.Sprintf("auto-kept/pkg_%04d.go::Fn%04d", i/20, i)
+		nodes = append(nodes, &graph.Node{
+			ID:         id,
+			Name:       fmt.Sprintf("Fn%04d", i),
+			RepoPrefix: "auto-kept",
+			FilePath:   fmt.Sprintf("auto-kept/pkg_%04d.go", i/20),
+			Language:   "go",
+			Kind:       graph.KindFunction,
+		})
+		if i > 0 {
+			edges = append(edges, &graph.Edge{
+				From:     nodes[i-1].ID,
+				To:       id,
+				Kind:     graph.EdgeCalls,
+				FilePath: nodes[i-1].FilePath,
+				Line:     10 + i,
+			})
+		}
+	}
+	require.NoError(t, f.store.AddBatchChecked(nodes, edges))
+	require.NoError(t, f.store.BulkSetFileMtimes("auto-kept", map[string]int64{"pkg_0000.go": 42}))
+	nodesBefore := len(f.store.GetRepoNodes("auto-kept"))
+	require.GreaterOrEqual(t, nodesBefore, extraNodes)
+	mtimesBefore := f.store.LoadFileMtimes("auto-kept")
+	require.Equal(t, int64(42), mtimesBefore["pkg_0000.go"])
+
+	finish, err := (cleanupHooks{l: f.lc}).BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+	require.NoError(t, err)
+	defer finish()
+
+	f.lc.repositoryCleanupMu.Lock()
+	rt := f.lc.repositoryCleanup
+	f.lc.repositoryCleanupMu.Unlock()
+	require.NotNil(t, rt)
+	rt.mu.Lock()
+	st := rt.states[reg.GraphID]
+	rt.mu.Unlock()
+	require.NotNil(t, st)
+	select {
+	case <-st.waitReady:
+	case <-time.After(10 * time.Second):
+		t.Fatal("cleanup producers never drained")
+	}
+
+	// Refuse the final atomic node delete to simulate an interruption before
+	// PurgeRepoWithRestubsContext commits. Because the drain must be skipped
+	// for reconcile_removal, no base nodes or outgoing edges may be missing.
+	db, err := sql.Open("sqlite", f.store.Path())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	_, err = db.ExecContext(ctx, `CREATE TRIGGER test_auto_cleanup_abort
+		BEFORE DELETE ON nodes WHEN OLD.repo_prefix = 'auto-kept'
+		BEGIN SELECT RAISE(ABORT, 'simulated interruption before atomic purge'); END`)
+	require.NoError(t, err)
+
+	var drainChunks atomic.Int32
+	restore := store_sqlite.SetBaseDrainChunkHookForTest(func(prefix, phase string, count int) {
+		if prefix == "auto-kept" {
+			drainChunks.Add(1)
+		}
+	})
+	t.Cleanup(restore)
+
+	err = f.lc.releaseRepositoryGraph(ctx, reg.GraphID)
+	require.ErrorContains(t, err, "simulated interruption before atomic purge")
+	restore()
+
+	require.Zero(t, drainChunks.Load(),
+		"automatic cleanup that keeps configuration must not pre-drain base rows")
+	require.Equal(t, nodesBefore, len(f.store.GetRepoNodes("auto-kept")),
+		"all base nodes must remain intact when atomic purge rolls back")
+	require.Len(t, f.store.GetOutEdges(nodes[0].ID), 1,
+		"outgoing base edges must remain intact when drain is skipped")
+	require.Equal(t, mtimesBefore, f.store.LoadFileMtimes("auto-kept"))
 }

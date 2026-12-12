@@ -380,9 +380,16 @@ func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID 
 			return err
 		}
 	}
-	if drainer, ok := l.mi.graph.(repositoryCleanupBaseDrainer); ok {
-		if err := drainer.DrainUnreferencedBaseRepoRowsContext(ctx, state.identity.RepoPrefix); err != nil {
-			return err
+	// Pre-drain unreferenced base rows only for causes whose only continuation
+	// is completing the purge (ConfigRemovalAllowed). Automatic cleanups that
+	// keep configuration (reconcile_removal, reconcile_availability) can be
+	// refused on restart by refuseAutomaticCleanup if the checkout is retained,
+	// so their base rows must remain whole until the single atomic purge cut.
+	if reconcile.ConfigRemovalAllowed(state.cause) {
+		if drainer, ok := l.mi.graph.(repositoryCleanupBaseDrainer); ok {
+			if err := drainer.DrainUnreferencedBaseRepoRowsContext(ctx, state.identity.RepoPrefix); err != nil {
+				return err
+			}
 		}
 	}
 	_ = l.detachWatcherContext(ctx, state.identity.RepoPrefix)
