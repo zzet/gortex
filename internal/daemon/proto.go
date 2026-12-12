@@ -425,6 +425,9 @@ type StatusResponse struct {
 	// rendering an unasked zero as a real one is the same class of mistake as
 	// reading a timed-out status as "nothing is tracked".
 	CountsUnknown bool `json:"counts_unknown,omitempty"`
+	// Health is the daemon's health as /v1/health and /healthz report it:
+	// ok or degraded, with the reasons. Nil from a daemon that predates it.
+	Health *HealthSnapshot `json:"health,omitempty"`
 	// AggregateBusy marks a response whose repo table, workspace rollup and
 	// search attribution did not come from this pass: the controller mutex
 	// was held by a long-running track / reload / enrichment for the whole
@@ -1434,6 +1437,10 @@ type TrackedRepoStatus struct {
 	ErrorCode  string `json:"error_code,omitempty"`
 	OwnerPath  string `json:"owner_path,omitempty"`
 	OwnerState string `json:"owner_state,omitempty"`
+	// State is RepoStateFailed for an unloaded repository whose load ended
+	// without registering it, with StateReason saying why. Empty otherwise.
+	State       string `json:"state,omitempty"`
+	StateReason string `json:"state_reason,omitempty"`
 	// File indexing health includes unresolved failures and ledger read errors.
 	IndexHealthError string `json:"index_health_error,omitempty"`
 	FailedFiles      int    `json:"failed_files,omitempty"`

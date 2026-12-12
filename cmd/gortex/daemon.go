@@ -396,6 +396,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		lifecycle:     state.lifecycle,
 		buildGate:     viewBuilds,
 		logger:        logger,
+		health:        newHealthMonitor(state.graph, state.multiIndexer, logger),
 	}
 	if state.mcpServer != nil {
 		srv := state.mcpServer
@@ -660,6 +661,9 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// manager, and federation router — so this is pure composition.
 		v1 := server.NewHandler(state.mcpServer.MCPServer(), state.graph, version, logger)
 		v1.SetToolPromoter(state.mcpServer.EnsureToolPromotedForSession)
+		// One health source for /v1/health, /healthz and daemon status.
+		v1.SetHealthSource(controller.healthSnapshot)
+		streamH.SetHealthSource(controller.healthSnapshot)
 
 		if state.configManager != nil {
 			v1.SetConfigManager(state.configManager)
@@ -1874,6 +1878,7 @@ func renderDaemonStatusTo(w io.Writer, st daemon.StatusResponse, format string) 
 		return renderDaemonStatusJSON(w, st)
 	}
 	renderDaemonHeader(w, st)
+	renderDaemonHealth(w, st)
 	renderDaemonWorkspaces(w, st)
 	renderDaemonRepos(w, st)
 	renderDaemonViews(w, st)
@@ -2303,6 +2308,7 @@ func renderDaemonRepos(w io.Writer, st daemon.StatusResponse) {
 	renderMissingRepoWarning(w, rows)
 	renderEmptyIndexWarning(w, rows)
 	renderIndexFailureWarning(w, rows)
+	renderRepoLoadFailureWarning(w, rows)
 }
 
 // repoStateLabel names a tracked repo's inventory state for the status
@@ -2313,6 +2319,8 @@ func repoStateLabel(r daemon.TrackedRepoStatus) string {
 	switch {
 	case r.Missing:
 		return "MISSING"
+	case r.State == daemon.RepoStateFailed:
+		return "FAILED"
 	case r.Loading:
 		return "loading"
 	case r.Unloaded:

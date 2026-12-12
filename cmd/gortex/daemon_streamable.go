@@ -306,11 +306,11 @@ func buildDaemonStreamableHandler(disp daemon.MCPDispatcher, reg *daemon.Session
 	// Health probe so operators (and `gortex daemon http-status`
 	// scripts) can verify the listener is up without dispatching an
 	// MCP frame.
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ok","transport":"streamable-http","spec":"mcp-2026-03-26"}`))
-	})
+	// It answers 503 once a terminal health reason has held for the dwell
+	// (see healthzState); until the daemon wires its health source, and
+	// whenever it is healthy, it answers 200 with the same body as always.
+	healthz := &healthzState{}
+	mux.HandleFunc("GET /healthz", healthz.serve)
 	// Always wrap: the middleware resolves the token per request, so a
 	// request with no configured token is served unauthenticated and the
 	// token can be rotated (added/changed/removed) without a restart.
@@ -336,6 +336,7 @@ func buildDaemonStreamableHandler(disp daemon.MCPDispatcher, reg *daemon.Session
 	return &daemonHTTPSurface{
 		Handler:    handler,
 		baseLeases: baseCorpusLeasesFor(disp),
+		healthz:    healthz,
 	}
 }
 
@@ -363,6 +364,15 @@ func sessionCWDLookup(store streamable.SessionStore) func(string) string {
 type daemonHTTPSurface struct {
 	http.Handler
 	baseLeases server.BaseCorpusLeases
+	// healthz is the health source /healthz reads; SetHealthSource sets it.
+	healthz *healthzState
+}
+
+// SetHealthSource wires the daemon's health into /healthz.
+func (s *daemonHTTPSurface) SetHealthSource(source func() daemon.HealthSnapshot) {
+	if s != nil {
+		s.healthz.set(source)
+	}
 }
 
 // baseCorpusLeasesFor lifts the lease manager off the dispatcher's in-process
