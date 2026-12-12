@@ -200,10 +200,16 @@ func TestMigrationWindowMCPProxyHelper(t *testing.T) {
 // proves renewal from a fresh PID-bound startup record, not the reporter's
 // two-second periodic heartbeat. Historical schema-v21 workload acceptance is
 // separate; this fixture deliberately replays the idempotent v40 step.
-func TestMCPWaitsThroughMigrationWindow(t *testing.T) { testMCPStartupWindow(t, false) }
-func TestMCPWaitsThroughServingHandoff(t *testing.T)  { testMCPStartupWindow(t, true) }
+func TestMCPWaitsThroughMigrationWindow(t *testing.T) { testMCPStartupWindow(t, false, true) }
+func TestMCPWaitsThroughServingHandoff(t *testing.T)  { testMCPStartupWindow(t, true, true) }
 
-func testMCPStartupWindow(t *testing.T, holdServing bool) {
+// Without the embedded opt-in the same window must not hold the host: the
+// startup wait runs off stdin, the proxy answers initialize from its
+// catalogue while the real migration holds the spawn lock, and the session
+// is relayed to the daemon once it serves.
+func TestMCPColdStartDuringMigrationWindow(t *testing.T) { testMCPStartupWindow(t, false, false) }
+
+func testMCPStartupWindow(t *testing.T, holdServing, embedded bool) {
 	base := testenv.ShortTempDir(t)
 	// Keep this migration regression's config and actual child CWD under the
 	// same physical spelling. Alias admission is a separate unresolved case;
@@ -224,7 +230,11 @@ func testMCPStartupWindow(t *testing.T, holdServing bool) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(globalPath), 0o700))
 	// Opting into the fallback makes a premature embedded selection visible;
 	// it must not replace the configured daemon during an active migration.
-	require.NoError(t, os.WriteFile(globalPath, []byte(fmt.Sprintf("repos:\n  - path: %q\n    name: migrating\nmcp:\n  allow_embedded: true\n", root)), 0o600))
+	globalConfig := fmt.Sprintf("repos:\n  - path: %q\n    name: migrating\n", root)
+	if embedded {
+		globalConfig += "mcp:\n  allow_embedded: true\n"
+	}
+	require.NoError(t, os.WriteFile(globalPath, []byte(globalConfig), 0o600))
 	oldConfig, oldPath, oldBackend := cfgFile, daemonBackendPath, daemonBackend
 	t.Cleanup(func() { cfgFile, daemonBackendPath, daemonBackend = oldConfig, oldPath, oldBackend })
 	cfgFile, daemonBackendPath, daemonBackend = filepath.Join(base, "repo.yaml"), filepath.Join(base, "store.sqlite"), "sqlite"
@@ -351,6 +361,19 @@ func testMCPStartupWindow(t *testing.T, holdServing bool) {
 	require.True(t, first.LockContended)
 	require.Equal(t, os.Getpid(), first.State.PID)
 	require.Equal(t, daemon.StartupMigrating, first.State.StartupPhase)
+	if !embedded {
+		// The host is answered while the startup wait still holds.
+		select {
+		case frame := <-frames:
+			require.NoError(t, frame.err)
+			requireTestColdInitialize(t, frame.frame)
+		case childErr := <-exited:
+			reaped = true
+			t.Fatalf("MCP exited during migration: %v", childErr)
+		case <-ctx.Done():
+			t.Fatal("no cold initialize while the migration held the spawn lock")
+		}
+	}
 	// Time the hold only after an independent subprocess has witnessed both
 	// the actual failed flock and the actual active migration heartbeat.
 	select {
@@ -445,11 +468,17 @@ func testMCPStartupWindow(t *testing.T, holdServing bool) {
 			return nil
 		}
 	}
-	var initialized struct {
-		Result struct{ Instructions string } `json:"result"`
+	if embedded {
+		var initialized struct {
+			Result struct{ Instructions string } `json:"result"`
+		}
+		require.NoError(t, json.Unmarshal(readReply(), &initialized))
+		assert.Contains(t, initialized.Result.Instructions, gortexmcp.ServerInstructionsLoading("migrating", "starting", 0))
+	} else {
+		// The host read the cold catalogue, so it is told to read the
+		// daemon's list once the daemon is connected.
+		require.True(t, jsonFrameMethod(readReply(), "notifications/tools/list_changed"))
 	}
-	require.NoError(t, json.Unmarshal(readReply(), &initialized))
-	assert.Contains(t, initialized.Result.Instructions, gortexmcp.ServerInstructionsLoading("migrating", "starting", 0))
 	_, err = fmt.Fprintln(stdin, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_symbols","arguments":{"query":"MigrationProbe"}}}`)
 	require.NoError(t, err)
 	reply := readReply()
