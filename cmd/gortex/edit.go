@@ -400,7 +400,7 @@ var (
 
 var editTestsCmd = &cobra.Command{
 	Use:   "tests",
-	Short: "Find the test files & functions that exercise changed symbols",
+	Short: "Find statically linked tests and inferred candidates for changed symbols",
 	RunE: func(cmd *cobra.Command, _ []string) error {
 		if editTestsIDs == "" {
 			return fmt.Errorf("--ids is required (comma-separated symbol IDs)")
@@ -590,7 +590,7 @@ func init() {
 	// tests
 	editTestsCmd.Flags().StringVar(&editTestsIDs, "ids", "", "comma-separated changed symbol IDs")
 	editTestsCmd.Flags().IntVar(&editTestsDepth, "depth", 3, "caller traversal depth")
-	editTestsCmd.Flags().BoolVar(&editTestsCompact, "compact", false, "one-line-per-test-file text output")
+	editTestsCmd.Flags().BoolVar(&editTestsCompact, "compact", false, "list static tests, inferred candidates, their commands and symbols without static links as text")
 
 	// contract
 	editContractCmd.Flags().StringVar(&editContractSource, "source", "", "change source: auto|diff|edit|symbols|ranges")

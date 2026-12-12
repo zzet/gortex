@@ -107,17 +107,19 @@ type editStrategy struct {
 // changeEnvelope is the packaged verdict — the output contract of the whole
 // pipeline.
 type changeEnvelope struct {
-	Verdict             changeVerdict      `json:"verdict"`
-	Source              string             `json:"source"`
-	Classification      string             `json:"classification"`
-	ChangedSymbols      []changedSymbolRef `json:"changed_symbols"`
-	Reasons             []changeReason     `json:"reasons"`
-	Risk                changeRisk         `json:"risk"`
-	Blast               map[string]any     `json:"blast,omitempty"`
-	VerificationCommand string             `json:"verification_command,omitempty"`
-	StopCondition       string             `json:"stop_condition,omitempty"`
-	EditStrategy        *editStrategy      `json:"edit_strategy,omitempty"`
-	APISurface          []apiSurfaceEntry  `json:"api_surface,omitempty"`
+	Verdict             changeVerdict           `json:"verdict"`
+	Source              string                  `json:"source"`
+	Classification      string                  `json:"classification"`
+	ChangedSymbols      []changedSymbolRef      `json:"changed_symbols"`
+	Reasons             []changeReason          `json:"reasons"`
+	Risk                changeRisk              `json:"risk"`
+	Blast               map[string]any          `json:"blast,omitempty"`
+	VerificationCommand string                  `json:"verification_command,omitempty"`
+	StopCondition       string                  `json:"stop_condition,omitempty"`
+	EditStrategy        *editStrategy           `json:"edit_strategy,omitempty"`
+	InferredCandidates  []inferredTestCandidate `json:"inferred_candidates,omitempty"`
+	InferredRunCommands []string                `json:"inferred_run_commands,omitempty"`
+	APISurface          []apiSurfaceEntry       `json:"api_surface,omitempty"`
 }
 
 // prediction is the normalised PREDICT-stage result. step is non-nil only for
@@ -860,6 +862,8 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 		}
 	}
 
+	inference := contractRustInference(p)
+	candidates, commands := s.rustTestCandidates(ctx, &inference)
 	verCmd, verificationErr := buildVerificationCommand(p)
 	if verificationErr != nil {
 		reasons = append(reasons, changeReason{
@@ -886,6 +890,8 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 		VerificationCommand: verCmd,
 		StopCondition:       stopCondition,
 		EditStrategy:        s.buildEditStrategy(ctx, p),
+		InferredCandidates:  candidates,
+		InferredRunCommands: commands,
 		APISurface:          apiSurface,
 	}
 	if p.impact != nil {

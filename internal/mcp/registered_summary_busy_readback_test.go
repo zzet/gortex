@@ -265,20 +265,29 @@ func testRegisteredFullAckSummaryStoreDeadline(t *testing.T, scenario string) {
 	}
 	backend.armed.Store(true)
 	allowance := &projectedSourceAllowance{tool: "get_file_summary"}
-	budget := projectedReadBudget
+	// Both branches widen the request's projection allowance; production
+	// keeps projectedReadBudget.
+	budget := canonicalLifecycleFixtureBudget
 	var first map[string]any
 	if scenario == "second_editor_commit" {
 		// The second editor's real commit runs inside this request in the
 		// fixture, so the shared allowance is widened as other lifecycle
 		// tests do. Production keeps the original allowance.
-		budget = canonicalLifecycleFixtureBudget
 		ctx := context.WithValue(base, projectedSourceDeadlineKey{}, time.Now().Add(budget))
 		ctx = context.WithValue(ctx, projectedSourceAllowanceKey{}, allowance)
 		result := snapshotRegisteredCall(t, s, ctx, 5, "read", map[string]any{"operation": "summary", "target": fileTarget, "output": output})
 		require.False(t, result.IsError, resultText(result))
 		first = extractTextResult(t, result)
 	} else {
-		first = read(5, "summary", fileTarget)
+		// The request's own allowance must still be open when it reaches the
+		// held store scope, however long canonical selection takes on a
+		// loaded host. Widen the per-pass allowance through the package test
+		// override; the store scope keeps its own 30ms cap, so the store
+		// deadline below still decides the reply.
+		ctx := context.WithValue(base, projectedReadBudgetKey{}, budget)
+		result := snapshotRegisteredCall(t, s, ctx, 5, "read", map[string]any{"operation": "summary", "target": fileTarget, "output": output})
+		require.False(t, result.IsError, resultText(result))
+		first = extractTextResult(t, result)
 	}
 	if scenario == "second_editor_commit" {
 		require.ErrorIs(t, holdErr, context.DeadlineExceeded)

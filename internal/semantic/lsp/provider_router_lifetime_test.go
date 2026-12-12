@@ -525,10 +525,15 @@ func TestRouterIdleVictimsReleaseTheirKeysIndependently(t *testing.T) {
 	}()
 	var next acquisition
 	replacedWhileFirstHeld := false
+	// The first child's close stays blocked on its held client lock until
+	// first.release below, so an acquire that depended on it could not
+	// return in this window however long it lasts. The bound only limits how
+	// long that failure takes to show: the replacement spawns and initializes
+	// a real child, which can take seconds on a loaded host.
 	select {
 	case next = <-acquired:
 		replacedWhileFirstHeld = true
-	case <-time.After(time.Second):
+	case <-time.After(30 * time.Second):
 		// Release the first child before failing so the reaper stays joined.
 	}
 	first.release()
