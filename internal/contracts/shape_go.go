@@ -11,6 +11,14 @@ import (
 // us an accurate span and we slice that directly.
 var goStructOpenRe = regexp.MustCompile(`(?s)type\s+\w+\s+struct\s*\{`)
 
+// goStructDeclRe matches a declaration line that opens a struct body.
+var goStructDeclRe = regexp.MustCompile(`^\s*type\s+\w+\s*(?:\[[^\]]*\])?\s*struct\b`)
+
+func firstLine(s string) string {
+	line, _, _ := strings.Cut(s, "\n")
+	return line
+}
+
 // goFieldRe parses one Go struct field line. Capture groups:
 //
 //	1: field name (or comma-separated names)
@@ -38,8 +46,14 @@ func extractGoShape(src []byte, startLine, endLine int) *Shape {
 	// docs, `type` keyword, the name) is noise.
 	openIdx := strings.Index(body, "{")
 	if openIdx < 0 {
-		// No opening brace in the slice — fall back to brace walk so
-		// types whose end_line == start_line still produce a shape.
+		// No opening brace in the slice — fall back to brace walk, but
+		// only when the declaration line itself opens a struct. A
+		// one-line type (`type Status string`, `type A = B`,
+		// `type L[T any] []T`) has no body, and walking on would
+		// return the next declaration's fields.
+		if !goStructDeclRe.MatchString(firstLine(body)) {
+			return nil
+		}
 		body = braceBody(src, startLine, 300)
 		openIdx = strings.Index(body, "{")
 		if openIdx < 0 {

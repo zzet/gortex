@@ -360,6 +360,32 @@ func (s *Store) queryActiveWriteLocked(ctx context.Context, query string, args .
 	return s.writerDB.QueryContext(ctx, query, args...)
 }
 
+// queryReadOrActiveBulk runs a read on the pinned bulk connection while a
+// cold bulk window is open, holding writeMu until release is called, because
+// the window's rows are visible only there. Outside a window writes commit
+// before writeMu is released, so the read pool sees the same rows and the
+// read runs there without holding writeMu: a long scan no longer stalls every
+// writer behind it.
+func (s *Store) queryReadOrActiveBulk(ctx context.Context, query string, args ...any) (*sql.Rows, func(), error) {
+	if s.bulkWindowOpen.Load() {
+		s.writeMu.Lock()
+		if s.bulkConn != nil {
+			rows, err := s.bulkConn.QueryContext(ctx, query, args...)
+			if err != nil {
+				s.writeMu.Unlock()
+				return nil, func() {}, err
+			}
+			return rows, s.writeMu.Unlock, nil
+		}
+		s.writeMu.Unlock()
+	}
+	rows, err := s.readPool().QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	return rows, func() {}, nil
+}
+
 // activeWriteConnLocked returns the sole writer connection while writeMu is
 // held. A cold bulk window already pins that connection, so callers must reuse
 // it and the returned release is a no-op; otherwise release returns the checked
@@ -489,11 +515,13 @@ func (s *Store) beginBulkLoadLocked() (outcome, reason string) {
 	for _, idx := range bulkDroppableIndexes {
 		_, _ = conn.ExecContext(ctx, "DROP INDEX IF EXISTS "+idx.name)
 	}
-	// The lazily built file-generation index goes too (the builder restores
-	// it once the window closes); clear the presence cache first so no new
-	// reader pins it.
+	// The lazily built generation indexes go too (the builder restores
+	// them once the window closes); clear the presence caches first so no
+	// new reader pins them.
 	s.forgetFileGenerationIndex()
 	_, _ = conn.ExecContext(ctx, "DROP INDEX IF EXISTS "+edgesByFileGenerationIndexName)
+	s.forgetKindGenerationIndex()
+	_, _ = conn.ExecContext(ctx, "DROP INDEX IF EXISTS "+edgesByKindGenerationIndexName)
 
 	s.bulkConn = conn
 	s.syncBulkWindowLocked()

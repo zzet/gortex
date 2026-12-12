@@ -127,6 +127,8 @@ func TestPlannerStatsCoversEveryIndexOnNodesAndEdges(t *testing.T) {
 	s := openPayloadStore(t)
 	_, err := s.writerDB.Exec(edgesByFileGenerationIndexDDL)
 	require.NoError(t, err)
+	_, err = s.writerDB.Exec(edgesByKindGenerationIndexDDL)
+	require.NoError(t, err)
 	indexes := explicitNodeEdgeIndexes(t, s)
 	require.GreaterOrEqual(t, len(indexes), 20, "precondition: the schema's indexes")
 	covered := 0

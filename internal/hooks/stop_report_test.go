@@ -230,7 +230,7 @@ func TestKimiStopBriefingRepeatSuppressed(t *testing.T) {
 func TestStopDiagnosticsOptOutKeepsTurnStateClearing(t *testing.T) {
 	configureLocalizationTerminalTestHome(t)
 	withSessionDir(t)
-	t.Setenv(stopDiagnosticsEnvVar, "off")
+	t.Setenv(StopDiagnosticsEnvVar, "off")
 	srv := newScriptedFakeServer(t, func(tool string, _ int) string {
 		if tool == "detect_changes" {
 			return stopFooChanges
@@ -257,7 +257,7 @@ func TestStopDiagnosticsOptOutKeepsTurnStateClearing(t *testing.T) {
 	}
 
 	claim := claimCheckTestInput(t, "SYMBOLS:\n- flush")
-	t.Setenv(stopDiagnosticsEnvVar, "off")
+	t.Setenv(StopDiagnosticsEnvVar, "off")
 	raw, err := json.Marshal(claim)
 	if err != nil {
 		t.Fatal(err)
