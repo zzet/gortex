@@ -26,20 +26,24 @@ func TestRepoPrefixesUsePayloadFreeCoveringIndex(t *testing.T) {
 		{ID: "also", Kind: graph.KindType, RepoPrefix: "other"},
 		{ID: "positive-empty", Kind: graph.KindFunction},
 	}, nil))
+	// Every statement the reader issues is recorded, whatever its text, so a
+	// differently shaped prefix read cannot escape the plan check below.
 	var mu sync.Mutex
 	var queries []string
-	readStatementObserver = func(q string) {
-		if strings.HasPrefix(strings.TrimSpace(q), "SELECT DISTINCT repo_prefix FROM nodes ") {
+	prefixes := func(h *Store) []string {
+		readStatementObserver = func(q string) {
 			mu.Lock()
 			queries = append(queries, q)
 			mu.Unlock()
 		}
+		defer func() { readStatementObserver = nil }()
+		return h.RepoPrefixes()
 	}
 	t.Cleanup(func() { readStatementObserver = nil })
 	check := func() {
-		require.ElementsMatch(t, []string{"repo", "é/日本"}, s.RepoPrefixes())
-		require.Equal(t, []string{"other"}, s.AtGeneration(7).RepoPrefixes())
-		require.Empty(t, s.AtGeneration(8).RepoPrefixes())
+		require.Equal(t, []string{"repo", "é/日本"}, prefixes(s), "prefixes come back in index order")
+		require.Equal(t, []string{"other"}, prefixes(s.AtGeneration(7)))
+		require.Empty(t, prefixes(s.AtGeneration(8)))
 	}
 	for _, state := range keyListStatsStates(func(t *testing.T, s *Store) {
 		_, err := s.writerDB.Exec("ANALYZE")
@@ -48,14 +52,24 @@ func TestRepoPrefixesUsePayloadFreeCoveringIndex(t *testing.T) {
 		t.Run(state.name, func(t *testing.T) { state.apply(t, s); check() })
 	}
 	require.NoError(t, s.AtGeneration(7).AddBatchChecked([]*graph.Node{{ID: "new", Kind: graph.KindFunction, RepoPrefix: "later"}}, nil))
-	require.ElementsMatch(t, []string{"other", "later"}, s.AtGeneration(7).RepoPrefixes())
-	require.ElementsMatch(t, []string{"repo", "é/日本"}, s.RepoPrefixes())
+	require.Equal(t, []string{"later", "other"}, prefixes(s.AtGeneration(7)))
+	require.Equal(t, []string{"repo", "é/日本"}, prefixes(s))
 	mu.Lock()
 	used := append([]string(nil), queries...)
 	mu.Unlock()
 	require.NotEmpty(t, used, "inspect the statement used by the real Reader API")
 	for _, q := range used {
-		require.Contains(t, planOfUnbound(t, s, q), "USING COVERING INDEX nodes_by_repo_kind", "prefix reads must not fetch payload B-trees")
+		plan := planOfUnbound(t, s, q)
+		reads := 0
+		for _, step := range strings.Split(plan, " | ") {
+			if !strings.Contains(step, " nodes ") && !strings.HasSuffix(step, " nodes") {
+				continue
+			}
+			reads++
+			require.Contains(t, step, "USING COVERING INDEX nodes_by_repo_kind", "prefix reads must not fetch payload B-trees: %s", plan)
+			require.NotContains(t, step, "SCAN nodes", "prefix reads seek the index, never walk all of it: %s", plan)
+		}
+		require.NotZero(t, reads, "the plan reads nodes: %s", plan)
 	}
 	require.Equal(t, strings.Repeat("x", 1<<20), s.GetNode("same").Meta["evidence"], "projection leaves the node payload unchanged")
 }
