@@ -5,6 +5,7 @@ import (
 	"os"
 	"weak"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/pathkey"
@@ -96,6 +97,12 @@ func (s *Server) retireCaughtUpProjection(proofCtx, ctx context.Context, root st
 	if !ok {
 		return false
 	}
+	// The catch-up is optional, so its reads stop where the read's allowance
+	// does. A store that cannot bound them keeps the unbounded reads.
+	store := backend
+	if bounded, ok := s.graph.(contextProjectionReader); ok {
+		store = &contextProjectionStore{ctx: proofCtx, reader: bounded}
+	}
 	var proveReadDelete func() bool
 	if entry.tombstone && entry.readDelete != nil && entry.readDelete.owner.Value() == idx {
 		proveReadDelete = func() bool {
@@ -119,7 +126,57 @@ func (s *Server) retireCaughtUpProjection(proofCtx, ctx context.Context, root st
 				s.readDeleteWatcherIdle(entry) && liveProjectionForAcknowledgement(entry) && proofCtx.Err() == nil
 		}
 	}
-	return pendingFileProjections.retireCaughtUp(backend, entry, proveReadDelete)
+	return pendingFileProjections.retireCaughtUp(store, entry, proveReadDelete)
+}
+
+// contextProjectionReader is the deadline-aware half of a projectionStore.
+type contextProjectionReader interface {
+	FileMetasByPathsContext(ctx context.Context, repoPrefix string, filePaths []string) (map[string]graph.FileMetaRow, error)
+	GetFileNodesContext(ctx context.Context, filePath string) []*graph.Node
+}
+
+// contextProjectionStore binds a read's catch-up retirement to the read's
+// context, so a busy store cannot hold the read past its allowance (#1699).
+// A node read has no error to return and comes back short when the context
+// ends, so the first failure sticks and fails validateProjectionRetirement:
+// a cut-short read is never retirement evidence.
+type contextProjectionStore struct {
+	ctx    context.Context
+	reader contextProjectionReader
+	err    error
+}
+
+func (p *contextProjectionStore) FileMetasByPaths(repoPrefix string, filePaths []string) (map[string]graph.FileMetaRow, error) {
+	if p.err != nil {
+		return nil, p.err
+	}
+	rows, err := p.reader.FileMetasByPathsContext(p.ctx, repoPrefix, filePaths)
+	if err != nil {
+		p.err = err
+		return nil, err
+	}
+	return rows, nil
+}
+
+func (p *contextProjectionStore) GetFileNodes(filePath string) []*graph.Node {
+	if p.err != nil {
+		return nil
+	}
+	nodes := p.reader.GetFileNodesContext(p.ctx, filePath)
+	if err := p.ctx.Err(); err != nil {
+		p.err = err
+		return nil
+	}
+	return nodes
+}
+
+// validateProjectionRetirement runs after every read and before the registry
+// lock is taken (see caughtUp).
+func (p *contextProjectionStore) validateProjectionRetirement() error {
+	if p.err != nil {
+		return p.err
+	}
+	return p.ctx.Err()
 }
 
 // A delegated watcher can return a zero tier for a repository it does not
