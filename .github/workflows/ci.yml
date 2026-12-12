@@ -292,6 +292,21 @@ jobs:
           version: v2.14.0
           args: --timeout=15m
 
+      # Formatting is checked on new code only, so files that are already
+      # unformatted do not fail the build. Pull requests only: on schedule and
+      # workflow_dispatch the action ignores only-new-issues and checks
+      # everything. The step above already installed golangci-lint, put it on
+      # PATH and restored the cache; installing it again fails in tar.
+      - name: gofmt (new code)
+        if: github.event_name == 'pull_request'
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: v2.14.0
+          install-mode: none
+          args: --config=.golangci.gofmt.yaml --timeout=15m
+          only-new-issues: true
+          skip-cache: true
+
       # goreleaser used to run `go mod tidy` as a release before-hook, which
       # meant an untidy go.mod was silently rewritten inside the release
       # container — the shipped binaries could be built against a module set

@@ -556,8 +556,15 @@ func (s *Server) requestAllowsGraceBaseFallback(req *mcp.CallToolRequest) bool {
 // kinds.
 func (s *Server) viewFacadeOperation(req *mcp.CallToolRequest) (facadeOperationSpec, bool) {
 	name := req.Params.Name
-	args := req.GetArguments()
-	operation := resolveFacadeOperationAlias(name, normalizeFacadeOperation(req.GetString("operation", "")))
+	return s.capabilityOperation(name, facadeCallOperation(name, req.GetArguments()))
+}
+
+// facadeCallOperation resolves the operation a facade call runs, the way
+// dispatch does: the named operation (normalized and aliased), else one
+// inferred from the arguments, else the facade's default.
+func facadeCallOperation(name string, args map[string]any) string {
+	named, _ := args["operation"].(string)
+	operation := resolveFacadeOperationAlias(name, normalizeFacadeOperation(named))
 	if name == "analyze" {
 		operation = requestedAnalyzeKind(args)
 		if operation == "" {
@@ -573,7 +580,7 @@ func (s *Server) viewFacadeOperation(req *mcp.CallToolRequest) (facadeOperationS
 	if name == "read" {
 		operation = normalizeFacadeReadOperation(operation, args)
 	}
-	return s.capabilityOperation(name, operation)
+	return operation
 }
 
 func graceFallbackSpecEligible(spec facadeOperationSpec) bool {
