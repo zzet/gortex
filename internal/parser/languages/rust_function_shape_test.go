@@ -83,15 +83,15 @@ func TestRustFunctionShape_GenericFn(t *testing.T) {
 }
 
 func TestRustFunctionShape_SkipsSelfParam(t *testing.T) {
-	src := `impl User {
-    fn name(&self) -> &str { "" }
-}
-`
-	nodes, _ := runRustExtract(t, "src/lib.rs", src)
-	for _, n := range nodes {
-		if n.Kind == graph.KindParam && n.Name == "self" {
-			t.Errorf("KindParam %q should not be emitted (self receiver)", n.Name)
-		}
+	for _, receiver := range []string{"&self", "self: Box<Self>", "self: Pin<&mut Self>"} {
+		t.Run(receiver, func(t *testing.T) {
+			src := "impl User { fn update(" + receiver + ", value: u8) {} }"
+			nodes, _ := runRustExtract(t, "src/lib.rs", src)
+			params := nodesOfKind(nodes, graph.KindParam)
+			if len(params) != 1 || params[0].Name != "value" || params[0].Meta["position"] != 0 {
+				t.Fatalf("expected only value at position 0, got %+v", params)
+			}
+		})
 	}
 }
 

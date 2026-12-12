@@ -42,7 +42,7 @@ var extractorVersions = map[string]int{
 	"c":          generatedParserProjectionPolicyVersion, // generated parser projection covers all strictly detected table sizes
 	"php":        5,                                      // HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: framework edges and attribute args are emitted in a stable order; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept; class/interface inheritance now emits typed structural edges)
 	"csharp":     27,                                     // HTTP consumers record host/external metadata and skip unresolved dynamic root calls (was: body-less interface members carry "bodyless", so the dead-code report tells them from default implementations; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
-	"rust":       12,                                     // HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: preserve proven standard Arc receivers in Rust assertions; trace Rust assertion operands to proven struct fields)
+	"rust":       13,                                     // omit typed self receivers from explicit parameters; preserve parseable Rust signatures across comments (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls; preserve proven standard Arc receivers in Rust assertions; trace Rust assertion operands to proven struct fields)
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      3,                                      // HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: explicitly instantiated generic calls emit call edges)
 	"python":     6,                                      // HTTP client consumers record host/external metadata from URL literals and same-file constants, keep interpolated path parameters, and skip unresolved dynamic root calls (was: os.environ.get / os.getenv reads that handle an unset var on the spot (or, ==, in, is) count as defaulted; optional env-var consumer reads record has_default and cover os.environ.get / single quotes; each name in `from X import a, b` gets its own imports edge, so import lines reach find_usages and rename; decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler)
@@ -137,6 +137,7 @@ var extractorSaltExtLang = map[string]string{
 	".hpp":    "cpp",
 	".hh":     "cpp",
 	".hxx":    "cpp",
+	".metal":  "cpp",
 	".cs":     "csharp",
 	// Razor templates are extracted by the C# extractor over their
 	// embedded code blocks, so a C# extraction fix has to re-flag them

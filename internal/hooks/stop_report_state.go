@@ -17,15 +17,21 @@ import (
 	"github.com/zzet/gortex/internal/platform"
 )
 
-// stopDiagnosticsEnvVar turns the end-of-turn diagnostics briefing off. The
+// StopDiagnosticsEnvVar turns the end-of-turn diagnostics briefing off. The
 // Stop hook keeps running for everything else it does: the per-turn
 // localization state reset and the claim check.
-const stopDiagnosticsEnvVar = "GORTEX_HOOK_STOP_DIAGNOSTICS"
+const StopDiagnosticsEnvVar = "GORTEX_HOOK_STOP_DIAGNOSTICS"
 
-// stopDiagnosticsDisabled reports whether the user opted out of the Stop
-// diagnostics briefing with GORTEX_HOOK_STOP_DIAGNOSTICS=off (or 0, false, no).
-func stopDiagnosticsDisabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(stopDiagnosticsEnvVar))) {
+// StopDiagnosticsDisabled reports whether this process's environment opts out
+// of the Stop diagnostics briefing.
+func StopDiagnosticsDisabled() bool {
+	return IsStopDiagnosticsOff(os.Getenv(StopDiagnosticsEnvVar))
+}
+
+// IsStopDiagnosticsOff reports whether value, as set for StopDiagnosticsEnvVar,
+// turns the briefing off: off, 0, false or no.
+func IsStopDiagnosticsOff(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "off", "0", "false", "no":
 		return true
 	}
