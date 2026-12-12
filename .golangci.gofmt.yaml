@@ -1,0 +1,14 @@
+# gofmt check for new code only, used by the pull request step in
+# .github/workflows/ci.yml. It is separate from .golangci.yaml so that the
+# linters there keep checking the whole tree.
+version: "2"
+
+linters:
+  default: none
+
+formatters:
+  enable:
+    - gofmt
+  settings:
+    gofmt:
+      simplify: true

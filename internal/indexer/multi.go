@@ -808,9 +808,12 @@ func (mi *MultiIndexer) beginDeferredPasses(ctx context.Context, applyGate <-cha
 		restoreGCTune: applyIndexGCTuning(mi.logger),
 	}
 	for _, idx := range indexers {
-		err := mi.withDeferredRepositoryMutation(idx, lanesHeld, func() {
-			enrich := idx.semanticMgr != nil && idx.semanticMgr.Enabled() && idx.semanticMgr.HasProviders() &&
+		requiresEnrich := func() bool {
+			return idx.semanticMgr != nil && idx.semanticMgr.Enabled() && idx.semanticMgr.HasProviders() &&
 				(idx.pendingEnrich.Load() || forced)
+		}
+		err := mi.withDeferredRepositoryMutation(idx, lanesHeld, func() {
+			enrich := requiresEnrich()
 			if !enrich && idx.pendingContractReg == nil {
 				return
 			}
@@ -828,6 +831,12 @@ func (mi *MultiIndexer) beginDeferredPasses(ctx context.Context, applyGate <-cha
 		})
 		if err != nil {
 			run.attemptAborted = true
+			// A repo that needed enrichment and was never admitted did not
+			// enrich: say so, or warmup reports enrichment complete for it.
+			if requiresEnrich() {
+				run.enrichErr = errors.Join(run.enrichErr,
+					fmt.Errorf("%s: enrichment attempt not admitted: %w", idx.repoPrefix, err))
+			}
 			mi.logger.Warn("deferred attempt admission failed", zap.String("repo", idx.repoPrefix), zap.Error(err))
 		}
 	}
@@ -856,6 +865,12 @@ func (mi *MultiIndexer) beginDeferredPasses(ctx context.Context, applyGate <-cha
 		}
 		if !owned {
 			run.attemptAborted = true
+			// A re-index that superseded the attempt may have enriched the
+			// repo itself; only enrichment still pending is outstanding.
+			if attempt.enrich && attempt.indexer.pendingEnrich.Load() {
+				run.enrichErr = errors.Join(run.enrichErr,
+					deferredEnrichAbortErr(attempt.indexer.repoPrefix, "attempt lost repository ownership before enrichment", err))
+			}
 			continue
 		}
 		started = append(started, attempt)
@@ -868,9 +883,11 @@ func (mi *MultiIndexer) beginDeferredPasses(ctx context.Context, applyGate <-cha
 	go func() {
 		defer close(run.poolDone)
 		// Written before poolDone closes; FinishTailResult reads it after Wait.
-		// ctx (the daemon warmup's) bounds only the enrichment work, so a
-		// shutdown during a cold startup compile cancels it promptly.
-		run.enrichErr = mi.runDeferredEnrichPoolErr(ctx, run.workIndexers)
+		// The admission errors joined above were all written before this
+		// goroutine started. ctx (the daemon warmup's) bounds only the
+		// enrichment work, so a shutdown during a cold startup compile
+		// cancels it promptly.
+		run.enrichErr = errors.Join(run.enrichErr, mi.runDeferredEnrichPoolErr(ctx, run.workIndexers))
 	}()
 	return run
 }
@@ -937,8 +954,24 @@ func (r *DeferredPassesRun) finishOwnedContractTails() {
 		}
 		if !owned {
 			r.attemptAborted = true
+			// The pool pass, or the re-index that superseded the attempt, may
+			// already have completed the enrichment; report only what is
+			// still pending.
+			if attempt.enrich && attempt.indexer.pendingEnrich.Load() {
+				r.enrichErr = errors.Join(r.enrichErr,
+					deferredEnrichAbortErr(attempt.indexer.repoPrefix, "attempt lost repository ownership before completion", err))
+			}
 		}
 	}
+}
+
+// deferredEnrichAbortErr reports a required enrichment attempt that lost its
+// repository ownership, wrapping the admission error when there was one.
+func deferredEnrichAbortErr(repo, what string, err error) error {
+	if err != nil {
+		return fmt.Errorf("%s: enrichment %s: %w", repo, what, err)
+	}
+	return fmt.Errorf("%s: enrichment %s", repo, what)
 }
 
 // normalizeDeferredCatchupScope preserves the resolver's full-pass semantics

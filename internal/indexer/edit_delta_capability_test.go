@@ -71,6 +71,8 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.RefFactsChainSplitter":                          "asserted by a delta on the view below it (its base) to split the chain's facts from the kept stack, never on the delta itself",
 	"anonymous{EdgesByKindKindFirst}":                      "asserted by the delta on the store at the bottom of its own stack (the kind-first scan of a whole corpus), never on the delta",
 	"graph.OverlayLayerProjectionReader":                   "a capability of an immutable overlay layer the delta composes over, asserted on the layers below, never on the delta",
+	"graph.OverlayLayerCheckedNameReader":                  "a capability of an immutable overlay layer the delta composes over (its checked name reads), asserted on the layers below, never on the delta",
+	"graph.CheckedNameReader":                              "asserted by the delta on the store at the bottom of its own stack (its checked name reads), never on the delta; the delta's checked name read is FindNodesByResolverNameScopes",
 	"graph.OverlayLayerConstantValueReader":                "checked physical-layer constant projection; DeltaWriter is the composed reader that resolves accepted file ownership, not a physical ancestry layer",
 	"graph.OverlayLayerSemanticBindingTypeReader":          "checked physical-layer compiler bindings; the selected OverlaidView composes accepted file ownership, while DeltaWriter is not a persisted ancestry layer",
 	"graph.OverlayLayerSemanticBindingFileReader":          "checked physical-layer compiler binding inventory; committed context comparison reads immutable ancestry layers, not a mutable per-file delta",
