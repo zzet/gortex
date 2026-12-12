@@ -98,7 +98,7 @@ func TestStatusBeforeAnySuccessfulPassDegradesInsteadOfFailing(t *testing.T) {
 		assert.True(t, got.st.AggregateBusy)
 		assert.Zero(t, got.st.AggregateCachedUnix,
 			"no pass has completed, so there is no snapshot age to claim")
-		assert.Empty(t, got.st.Workspaces, "the mutex-guarded rollup is genuinely unknown")
+		assert.Empty(t, got.st.Workspaces, "no repo is indexed yet, so the rollup is empty")
 		require.Len(t, got.st.TrackedRepos, 1, "the config registry is lock-free and still answers")
 		assert.True(t, got.st.TrackedRepos[0].Unloaded)
 		assert.True(t, got.st.TrackedRepos[0].Loading)
