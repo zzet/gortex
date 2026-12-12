@@ -136,6 +136,9 @@ type storeCore struct {
 	db           *sql.DB
 	backgroundDB *sql.DB
 	writerDB     *sql.DB
+	// previewRank is the long-lived graph-preview ranking connection
+	// (graph_preview_conn.go), opened on first use and closed with the store.
+	previewRank previewRankPool
 
 	// readGate is the common admission point of the on-disk reader pools (nil for
 	// in-memory stores, whose single pool has no WAL). The bounded WAL reclaim
@@ -2067,6 +2070,9 @@ func (s *Store) Close() (closeErr error) {
 	// on a goroutine no caller holds. stopMaintenanceLane cancels it and waits
 	// for it under its own bound.
 	s.stopMaintenanceLane()
+	// Close the preview ranking pool before the final WAL checkpoint so no late
+	// preview read can open and pin the log during teardown.
+	previewErr := s.previewRank.close()
 	emitGenerationInvalidation(GenerationInvalidation{
 		StoreCore: s.CoreIdentity(),
 		Kind:      GenerationInvalidationStoreClosed,
@@ -2148,7 +2154,7 @@ func (s *Store) Close() (closeErr error) {
 			_ = st.Close()
 		}
 	}
-	return errors.Join(bulkErr, checkpointErr, closeSQLitePools(s.db, s.backgroundDB, s.writerDB))
+	return errors.Join(bulkErr, checkpointErr, previewErr, closeSQLitePools(s.db, s.backgroundDB, s.writerDB))
 }
 
 const (
