@@ -80,10 +80,10 @@ func (s *Store) DeleteUnpublishedIfEmpty(ctx context.Context, generationID int64
 		return false, nil
 	}
 	seal := s.payloadSealFor(generationID)
+	sealed := false
 	switch seal.state.Load() {
 	case payloadSealSealed, payloadSealRetired:
-	default:
-		return false, fmt.Errorf("%w: generation %d is not sealed", ErrCatalogInvalidValue, generationID)
+		sealed = true
 	}
 	// One retiree at a time per generation: a sweep that fenced this id first
 	// holds the gate, and the state check below then refuses.
@@ -104,6 +104,11 @@ func (s *Store) DeleteUnpublishedIfEmpty(ctx context.Context, generationID int64
 		}
 		if err != nil {
 			return err
+		}
+		if !sealed {
+			// A gone row is a quiet refusal above; a present one must have
+			// been sealed by its caller first.
+			return fmt.Errorf("%w: generation %d is not sealed", ErrCatalogInvalidValue, generationID)
 		}
 		if state != ViewGenerationFailed {
 			return nil

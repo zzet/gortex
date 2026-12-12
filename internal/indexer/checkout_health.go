@@ -178,7 +178,7 @@ func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error
 	for _, generation := range generations {
 		out.Generations[string(generation.State)]++
 	}
-	if backlog := l.retirementBacklogFromContext(ctx, generations, time.Now()); !backlog.Empty() {
+	if backlog := l.retirementBacklogFrom(ctx, generations, time.Now()); !backlog.Empty() {
 		out.RetirementBacklog = &backlog
 	}
 	return out, nil

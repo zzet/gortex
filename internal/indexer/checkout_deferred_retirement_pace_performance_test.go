@@ -154,7 +154,7 @@ func paceRun(t *testing.T, retire bool) paceResult {
 			if err != nil {
 				continue
 			}
-			s := paceSample{at: time.Now(), backlog: l.retirementBacklogFrom(rows, time.Now())}
+			s := paceSample{at: time.Now(), backlog: l.retirementBacklogFrom(context.Background(), rows, time.Now())}
 			s.retiring = s.backlog.Retiring
 			smu.Lock()
 			samples = append(samples, s)

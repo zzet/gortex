@@ -63,18 +63,12 @@ func (l *CheckoutLifecycle) RetirementBacklog(ctx context.Context) (RetirementBa
 	if err != nil {
 		return RetirementBacklog{}, err
 	}
-	return l.retirementBacklogFromContext(ctx, rows, time.Now()), nil
+	return l.retirementBacklogFrom(ctx, rows, time.Now()), nil
 }
 
 // retirementBacklogFrom computes the backlog against a catalog listing the
-// caller already holds.
-func (l *CheckoutLifecycle) retirementBacklogFrom(rows []store_sqlite.ViewGeneration, now time.Time) RetirementBacklog {
-	return l.retirementBacklogFromContext(context.Background(), rows, now)
-}
-
-// retirementBacklogFromContext is retirementBacklogFrom with the context the
-// unpublished generations' counter read runs under.
-func (l *CheckoutLifecycle) retirementBacklogFromContext(ctx context.Context, rows []store_sqlite.ViewGeneration, now time.Time) RetirementBacklog {
+// caller already holds; ctx bounds the unpublished generations' counter read.
+func (l *CheckoutLifecycle) retirementBacklogFrom(ctx context.Context, rows []store_sqlite.ViewGeneration, now time.Time) RetirementBacklog {
 	var out RetirementBacklog
 	if l == nil {
 		return out

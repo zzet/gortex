@@ -196,8 +196,8 @@ func TestBackToBackFailuresOweNonEmptyRows(t *testing.T) {
 	}
 }
 
-// walRefusal is the error a build the WAL headroom refused returns.
-var walRefusal = fmt.Errorf("%w: drain paused", store_sqlite.ErrWarmupWALPressure)
+// errWALRefusal is the error a build the WAL headroom refused returns.
+var errWALRefusal = fmt.Errorf("%w: drain paused", store_sqlite.ErrWarmupWALPressure)
 
 func discovered(t *testing.T, l *CheckoutLifecycle, generationID int64) bool {
 	t.Helper()
@@ -223,7 +223,7 @@ func TestWALRefusedKeptReservationIsTheScratch(t *testing.T) {
 	layer := dirtyLayerID(f.checkoutID)
 
 	kept := reserveDirtyGeneration(t, f, c, "", "kept", old, true)
-	c.noteReservation(ctx, layer, kept, BuildReport{GenerationID: kept}, walRefusal)
+	c.noteReservation(ctx, layer, kept, BuildReport{GenerationID: kept}, errWALRefusal)
 	if got := c.keptReservationID(); got != kept {
 		t.Fatalf("retained reservation = %d, want the WAL-refused %d", got, kept)
 	}
@@ -286,7 +286,7 @@ func TestParkOwesScratchRow(t *testing.T) {
 	layer := dirtyLayerID(f.checkoutID)
 
 	kept := reserveDirtyGeneration(t, f, c, "", "kept", old, true)
-	c.noteReservation(ctx, layer, kept, BuildReport{GenerationID: kept}, walRefusal)
+	c.noteReservation(ctx, layer, kept, BuildReport{GenerationID: kept}, errWALRefusal)
 	owed := c.DrainRetirements()
 	if !slices.Contains(owed, kept) {
 		t.Fatalf("drained retirements %v omit the retained reservation %d", owed, kept)
@@ -300,7 +300,7 @@ func TestParkOwesScratchRow(t *testing.T) {
 
 	// A reservation whose coordinator never handed it over.
 	stranded := reserveDirtyGeneration(t, f, c, "", "stranded", old, true)
-	c.noteReservation(ctx, layer, stranded, BuildReport{GenerationID: stranded}, walRefusal)
+	c.noteReservation(ctx, layer, stranded, BuildReport{GenerationID: stranded}, errWALRefusal)
 	restarted := newGenerationRetirementLifecycle(f.store, started)
 	for _, generationID := range []int64{kept, stranded} {
 		if !discovered(t, restarted, generationID) {
