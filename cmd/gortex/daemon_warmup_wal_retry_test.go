@@ -198,6 +198,51 @@ func TestWarmupCancelledBeforeWALRetrySettlesRepository(t *testing.T) {
 	assert.Equal(t, indexer.RepoLoadFailed, load.State, "reason: %s", load.Reason)
 }
 
+func identityPending(entry config.RepoEntry) error {
+	return fmt.Errorf("reconciling %s: %w: %w", entry.Path, indexer.ErrRepoIdentityPending, context.DeadlineExceeded)
+}
+
+// A root whose identity observation missed its deadline in the parallel burst
+// (#2220: a 36-worktree family behind the shared Git limiter) is retried after
+// it, when it runs alone, instead of staying unindexed until restart.
+func TestWarmupRetriesRepositoryWithPendingIdentity(t *testing.T) {
+	f := newWarmupWALRetryFixture(t, "repo")
+	var mu sync.Mutex
+	calls := 0
+	stubLoads(t, func(ctx context.Context, entry config.RepoEntry, call int, real func(context.Context) (string, error)) (string, error) {
+		mu.Lock()
+		calls = call
+		mu.Unlock()
+		if call == 1 {
+			return "reconcile", identityPending(entry)
+		}
+		return real(ctx)
+	})
+
+	runWarmup(t, context.Background(), f)
+
+	mu.Lock()
+	assert.Equal(t, 2, calls, "the refused repository is loaded once more after the parallel phase")
+	mu.Unlock()
+	load, ok := f.mi.RepoLoadFor(f.repos["repo"])
+	require.True(t, ok)
+	assert.Equal(t, indexer.RepoLoadReady, load.State, "reason: %s", load.Reason)
+	assert.NotNil(t, f.mi.GetMetadata("repo"))
+	assert.NotEmpty(t, f.g.GetRepoNodes("repo"))
+}
+
+func TestWarmupRetryableCoversPendingIdentity(t *testing.T) {
+	ctx := t.Context()
+	assert.True(t, warmupRetryable(ctx, walRefusal(config.RepoEntry{Path: "x"})))
+	assert.True(t, warmupRetryable(ctx, identityPending(config.RepoEntry{Path: "x"})))
+	assert.False(t, warmupRetryable(ctx, fmt.Errorf("reconciling x: %w", context.DeadlineExceeded)))
+	assert.False(t, warmupRetryable(ctx, nil))
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	assert.False(t, warmupRetryable(cancelled, identityPending(config.RepoEntry{Path: "x"})),
+		"a cancelled warmup is not retried")
+}
+
 // A refusal caused by anything else still fails the repository: only the WAL
 // boundary's own timeout is retried.
 func TestWarmupDoesNotRetryOtherLoadFailures(t *testing.T) {

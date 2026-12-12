@@ -120,6 +120,31 @@ func TestEnsureDaemon_StopIntentSuppressesAutostart(t *testing.T) {
 	}
 }
 
+// A caller queued on the spawn lock behind another spawn must see a stop the
+// user issued while it waited: the stop intent is checked again under the
+// lock, so a late autostart never resurrects a daemon the user just stopped.
+func TestEnsureDaemon_StopIntentRecheckedUnderSpawnLock(t *testing.T) {
+	isolateSpawnLock(t)
+	defer restoreSeams()
+	var spawned int32
+	var stopped atomic.Bool
+	isDaemonRunning = func() bool { return false }
+	stopIntentActive = stopped.Load
+	waitForDaemonSpawnLock = func(context.Context, spawnLockTryer, spawnLockWaitOptions) (bool, error) {
+		// The user runs `gortex daemon stop` while this caller waits.
+		stopped.Store(true)
+		return true, nil
+	}
+	t.Cleanup(func() { waitForDaemonSpawnLock = waitForSpawnLock })
+	spawnDaemon = func() error { atomic.AddInt32(&spawned, 1); return nil }
+	if d := ensureDaemonReady(true); d != daemonUnavailable {
+		t.Fatalf("stop issued during the lock wait => daemonUnavailable, got %d", d)
+	}
+	if atomic.LoadInt32(&spawned) != 0 {
+		t.Fatal("a daemon stopped during the spawn-lock wait was respawned")
+	}
+}
+
 func TestEnsureDaemon_ServiceConfiguredSuppressesAutostart(t *testing.T) {
 	isolateSpawnLock(t)
 	defer restoreSeams()

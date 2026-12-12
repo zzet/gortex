@@ -105,7 +105,11 @@ func TestReadbackReferenceDeletionRequiresExactScopedRefusalAndSurvivors(t *test
 	require.False(t, readbackReferenceCorrect("source", absentSourceWire("symbol not found: foreign/probe.go::Target"), image, "Target", true))
 	structured := map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": `{"condition":"symbol_not_found","message":"symbol not found: removed by pending edit","data":{"id":"owned/probe.go::Target","reason":"removed by pending edit"}}`}}}
 	raw, _ := json.Marshal(structured)
-	require.True(t, readbackReferenceCorrect("source", raw, image, "Target", true))
+	require.True(t, readbackReferenceCorrect("source", raw, image, "Target", true), "older daemons' guidance shape still scores here")
+	// Current daemons send the typed not-found; it must score the same.
+	require.True(t, readbackReferenceCorrect("source", absentSourceWire(`{"error_code":"symbol_not_found","message":"symbol not found: owned/probe.go::Target","data":{"id":"owned/probe.go::Target","reason":"removed by pending edit"}}`), image, "Target", true))
+	require.False(t, readbackReferenceCorrect("source", absentSourceWire(`{"error_code":"symbol_not_found","message":"symbol not found: foreign/probe.go::Target","data":{"id":"foreign/probe.go::Target","reason":"removed by pending edit"}}`), image, "Target", true))
+	require.False(t, readbackReferenceCorrect("source", absentSourceWire(`{"error_code":"symbol_not_found","message":"symbol not found: owned/probe.go::Target","data":{"id":"owned/probe.go::Target","reason":"renamed"}}`), image, "Target", true))
 	require.False(t, readbackReferenceCorrect("source", readbackReferenceWire(b["source"]), image, "Target", true))
 	require.False(t, readbackReferenceCorrect("summary", readbackReferenceWire(b["summary"]), image, "Target", true), "a still-visible deleted row cannot be hidden by scoped not-found")
 }

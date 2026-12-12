@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/zzet/gortex/internal/killpoint"
 	"github.com/zzet/gortex/internal/semantic/lsp"
 	"github.com/zzet/gortex/internal/serverstack"
 )
@@ -38,6 +39,10 @@ func detachedDaemonEnv(parent []string, backendPath string) ([]string, error) {
 // variables apply only to a daemon the user starts: an autostarted one
 // inherits whatever environment the MCP client or hook that triggered it
 // had. When it drops any it writes one warning to w naming them.
+//
+// It also drops the crash-test seam variable (killpoint.EnvVar) without a
+// warning: a test arms the daemon it starts itself, and an armed client must
+// not hand the seam to a daemon it happens to start.
 func autostartDaemonEnv(env []string, w io.Writer) []string {
 	names := lsp.TrustEnvNames()
 	kept := make([]string, 0, len(env))
@@ -46,6 +51,9 @@ func autostartDaemonEnv(env []string, w io.Writer) []string {
 		key, value, _ := strings.Cut(entry, "=")
 		if runtime.GOOS == "windows" {
 			key = strings.ToUpper(key)
+		}
+		if key == killpoint.EnvVar {
+			continue
 		}
 		if !slices.Contains(names, key) {
 			kept = append(kept, entry)
@@ -61,4 +69,26 @@ func autostartDaemonEnv(env []string, w io.Writer) []string {
 			strings.Join(dropped, ", "))
 	}
 	return kept
+}
+
+// warnKillPointForwarded writes one warning to w when env arms the
+// crash-test seam (killpoint.EnvVar) for a daemon the user starts detached.
+// Such a start forwards the variable on purpose, so a test can arm a daemon it
+// starts itself; the warning stops an exported variable from arming a daemon
+// silently through `daemon start --detach`, `daemon restart` or an upgrade.
+func warnKillPointForwarded(env []string, w io.Writer) {
+	if w == nil {
+		return
+	}
+	for _, entry := range env {
+		key, value, _ := strings.Cut(entry, "=")
+		if runtime.GOOS == "windows" {
+			key = strings.ToUpper(key)
+		}
+		if key == killpoint.EnvVar && strings.TrimSpace(value) != "" {
+			fmt.Fprintf(w, "[gortex] warning: %s=%s is set; the daemon started now will stop at that crash-test point. Unset it unless a crash-recovery test started this daemon.\n",
+				killpoint.EnvVar, strings.TrimSpace(value))
+			return
+		}
+	}
 }

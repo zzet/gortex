@@ -2038,12 +2038,12 @@ func NewServer(engine *query.Engine, g graph.Store, idx *indexer.Indexer, watche
 		// listChanged=true: tools_search promotes deferred tools into
 		// the live MCP server on demand, and a planning-mode flip
 		// re-filters the surface — both rely on tools/list_changed.
-		server.WithToolCapabilities(true),
+		server.WithToolCapabilities(serverToolsListChanged),
 		// subscribe=true lets clients call resources/subscribe for
 		// bootstrap URIs and receive notifications/resources/updated
 		// after each graph re-warm. listChanged=false — the resource
 		// set is static for the server's lifetime.
-		server.WithResourceCapabilities(true, false),
+		server.WithResourceCapabilities(serverResourcesSubscribe, serverResourcesListChanged),
 		server.WithRecovery(),
 		// Per-session tools/list filter — hides editing tools while a
 		// session is in planning mode (see tools_mode.go).

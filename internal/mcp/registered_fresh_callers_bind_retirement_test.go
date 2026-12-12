@@ -28,6 +28,14 @@ func (s *callersRetirementCarryStore) LayerContractFileNodesContext(ctx context.
 	return rows, err
 }
 
+// freshCallersFixtureReadBudget widens the projection allowance of a fresh
+// callers request whose owner transition (a real reindex, retirement or peer
+// commit) runs inside that allowance. Production keeps projectedReadBudget;
+// on a loaded host the transition alone can outlast it, which made these
+// tests measure the host instead of the binding. The caller and freshness
+// deadlines still cap the widened allowance.
+const freshCallersFixtureReadBudget = 2 * time.Second
+
 func TestRegisteredFreshCallersRetirementDuringProjectionBind(t *testing.T) {
 	for _, surface := range []string{"raw", "facade"} {
 		for _, scenario := range []string{
@@ -154,9 +162,10 @@ func TestRegisteredFreshCallersRetirementDuringProjectionBind(t *testing.T) {
 					tool = "relations"
 					args = map[string]any{"operation": "callers", "target": map[string]any{"symbol": "main.go::Target"}, "require_fresh": true, "freshness_scope": "relations", "output": map[string]any{"format": "json", "max_bytes": 0}}
 				}
-				ctx, cancel := context.WithTimeout(base, 5*time.Second)
+				ctx, cancel := context.WithTimeout(base, 10*time.Second)
 				defer cancel()
 				original, _ := ctx.Deadline()
+				ctx = context.WithValue(ctx, projectedReadBudgetKey{}, freshCallersFixtureReadBudget)
 				if atSelection {
 					ctx = context.WithValue(ctx, checkedProjectionReadObserverKey{}, checkedProjectionReadObserver(func(ctx context.Context, selected *projectionEntry) {
 						if !moveOwner(ctx, selected) {

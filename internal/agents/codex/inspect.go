@@ -3,10 +3,13 @@ package codex
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
 	toml "github.com/pelletier/go-toml/v2"
+
+	"github.com/zzet/gortex/internal/agents"
 )
 
 // inspect.go is the read-only counterpart to Apply: it reports what is
@@ -24,6 +27,9 @@ type InstallState struct {
 	ConfigPath    string `json:"config_path"`
 	ConfigPresent bool   `json:"config_present"`
 	MCPServer     bool   `json:"mcp_server"`
+	// MCPStanza says whether the mcp_servers.gortex entry is what this
+	// binary's installer writes: one of the MCPStanza* values.
+	MCPStanza string `json:"mcp_stanza"`
 	// HooksPath is the hooks.json Codex reads alongside config.toml.
 	HooksPath string `json:"hooks_path,omitempty"`
 	// Hooks is the per-event count merged across every source in
@@ -70,6 +76,27 @@ func (s InstallState) HookCountIn(path string) int {
 	return 0
 }
 
+// The MCPStanza values of InstallState.
+const (
+	// MCPStanzaCurrent: Gortex wrote the entry, its command exists, and
+	// installing from this binary would leave it unchanged.
+	MCPStanzaCurrent = "current"
+	// MCPStanzaStale: Gortex wrote the entry and its command exists, but
+	// installing from this binary would update it.
+	MCPStanzaStale = "stale"
+	// MCPStanzaStaleCommandMissing: Gortex wrote the entry, but its command
+	// is not there any more, so Codex cannot start the server.
+	MCPStanzaStaleCommandMissing = "stale_command_missing"
+	// MCPStanzaMissing: there is no mcp_servers.gortex entry.
+	MCPStanzaMissing = "missing"
+	// MCPStanzaForeign: the entry is not one Gortex writes (another command,
+	// or a wrapper), so it is left alone and never reported current.
+	MCPStanzaForeign = "foreign"
+)
+
+// MCPStanzaRemedy is how a user brings a stale Gortex entry up to date.
+const MCPStanzaRemedy = "run `gortex install --agents=codex`"
+
 // HookEvents are the lifecycle events this adapter installs, in the order
 // they matter for adoption: SessionStart is what states the Gortex rule for
 // the session, so its absence explains a silent integration on its own.
@@ -104,7 +131,7 @@ func UserHookFiles(home string) (hooksJSON, configTOML string) {
 // JSON-configured machine into a false alarm — and into advice to install a
 // second, duplicate representation.
 func Inspect(home string) InstallState {
-	state := InstallState{Hooks: map[string]int{}}
+	state := InstallState{Hooks: map[string]int{}, MCPStanza: MCPStanzaMissing}
 	if home == "" {
 		return state
 	}
@@ -124,6 +151,7 @@ func Inspect(home string) InstallState {
 			if servers, ok := root["mcp_servers"].(map[string]any); ok {
 				_, state.MCPServer = servers["gortex"]
 			}
+			state.MCPStanza = mcpStanzaStatus(root)
 			state.HooksDisabled = hooksFeatureDisabled(root)
 			state.HookSources = append(state.HookSources, hookSourceFrom(state.ConfigPath, "toml", root))
 		}
@@ -152,6 +180,66 @@ func Inspect(home string) InstallState {
 			strings.Contains(text, "MANDATORY: Use Gortex MCP")
 	}
 	return state
+}
+
+// mcpStanzaStatus classifies the mcp_servers.gortex entry of a parsed
+// config.toml. Authorship is checked first, so an entry Gortex did not write
+// is never reported current; then the command must exist; then the installer
+// runs on a copy of the entry, and "current" means it would change nothing.
+func mcpStanzaStatus(root map[string]any) string {
+	servers, _ := root["mcp_servers"].(map[string]any)
+	entry, exists := servers["gortex"]
+	if !exists {
+		return MCPStanzaMissing
+	}
+	if !agents.IsGortexAuthoredMCPEntry(entry) {
+		return MCPStanzaForeign
+	}
+	command, _ := entry.(map[string]any)["command"].(string)
+	if !codexCommandExists(command) {
+		return MCPStanzaStaleCommandMissing
+	}
+	probe := map[string]any{"mcp_servers": map[string]any{"gortex": cloneTOMLValue(entry)}}
+	if upsertCodexMCPServer(probe, agents.ApplyOpts{}) {
+		return MCPStanzaStale
+	}
+	return MCPStanzaCurrent
+}
+
+// codexCommandExists reports whether an MCP entry's command names a file:
+// an absolute path is checked directly, a bare name through PATH.
+func codexCommandExists(command string) bool {
+	if command == "" {
+		return false
+	}
+	if filepath.IsAbs(command) {
+		info, err := os.Stat(command)
+		return err == nil && !info.IsDir()
+	}
+	_, err := exec.LookPath(command)
+	return err == nil
+}
+
+// cloneTOMLValue deep-copies a decoded TOML value (tables, arrays and
+// scalars), so the installer can run on the copy without touching the
+// original.
+func cloneTOMLValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			out[key] = cloneTOMLValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = cloneTOMLValue(item)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 // inspectJSONHookFile reads a Codex hooks.json.

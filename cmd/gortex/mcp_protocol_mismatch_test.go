@@ -6,8 +6,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,11 +73,12 @@ func TestRunMCPMismatchNeverCreatesEmbeddedStore(t *testing.T) {
 		name             string
 		protocol         *int
 		version, message string
+		action           string
 	}{
-		{"older", &zero, "v0.64.10", "daemon expects protocol 0, client sent 1"},
-		{"legacy", nil, "", "daemon expects protocol 0, client sent 1"},
-		{"newer protocol", &two, "v0.64.10", "daemon expects protocol 2, client sent 1"},
-		{"newer release", &zero, "v0.64.13", "daemon expects protocol 0, client sent 1"},
+		{"older", &zero, "v0.64.10", "daemon expects protocol 0, client sent 1", "restart_daemon"},
+		{"legacy", nil, "", "daemon expects protocol 0, client sent 1", "restart_daemon"},
+		{"newer protocol", &two, "v0.64.10", "daemon expects protocol 2, client sent 1", "restart_mcp_host"},
+		{"newer release", &zero, "v0.64.13", "daemon expects protocol 0, client sent 1", "restart_daemon"},
 	} {
 		for _, allow := range []bool{false, true} {
 			name := tc.name + "/deny"
@@ -124,19 +127,25 @@ func TestRunMCPMismatchNeverCreatesEmbeddedStore(t *testing.T) {
 				if err := os.WriteFile(path, []byte("mcp:\n  allow_embedded: "+value+"\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				cmd := &cobra.Command{}
-				cmd.SetContext(t.Context())
-				err := runMCP(cmd, nil)
-				if !errors.Is(err, daemon.ErrProtocolVersionMismatch) {
-					t.Fatalf("runMCP = %v", err)
+				if allow {
+					cmd := &cobra.Command{}
+					cmd.SetContext(t.Context())
+					err := runMCP(cmd, nil)
+					if !errors.Is(err, daemon.ErrProtocolVersionMismatch) {
+						t.Fatalf("runMCP = %v", err)
+					}
+					for _, want := range []string{"protocol", "CLI v0.64.12", "daemon "} {
+						if !strings.Contains(err.Error(), want) {
+							t.Fatalf("diagnostic %q missing %q", err, want)
+						}
+					}
+				} else {
+					// Without the embedded opt-in the host has been told the
+					// server is up: it gets the mismatch answer, not an exit.
+					requireTestMCPMismatchRelay(t, tc.action, "protocol", "v0.64.12", "daemon ")
 				}
 				if stops != 0 || spawns != 0 || !daemon.IsRunningAt(socket) {
 					t.Fatalf("refusal disturbed running daemon: stops=%d spawns=%d", stops, spawns)
-				}
-				for _, want := range []string{"protocol", "CLI v0.64.12", "daemon "} {
-					if !strings.Contains(err.Error(), want) {
-						t.Fatalf("diagnostic %q missing %q", err, want)
-					}
 				}
 				matches, globErr := filepath.Glob(filepath.Join(tmp, embeddedStoreDirPattern))
 				if globErr != nil || len(matches) != 0 {
@@ -178,9 +187,9 @@ func TestRunMCPObservedMismatchSurvivesReadyThenUnavailableProxy(t *testing.T) {
 				return daemonIdentity{version: "v0.64.12", protocol: daemon.ProtocolVersion, protocolKnown: true}
 			}
 			withFastDialRetry(t, 5*time.Millisecond)
-			proxyCalls := 0
+			var proxyCalls atomic.Int32
 			dialDaemon = func(daemon.Handshake) (*daemon.Client, error) {
-				proxyCalls++
+				proxyCalls.Add(1)
 				return nil, daemon.ErrDaemonUnavailable
 			}
 			path := config.DefaultGlobalConfigPath()
@@ -194,11 +203,28 @@ func TestRunMCPObservedMismatchSurvivesReadyThenUnavailableProxy(t *testing.T) {
 			if err := os.WriteFile(path, []byte("mcp:\n  allow_embedded: "+value+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			cmd := &cobra.Command{}
-			cmd.SetContext(t.Context())
-			err := runMCP(cmd, nil)
-			if !errors.Is(err, daemon.ErrProtocolVersionMismatch) || proxyCalls == 0 {
-				t.Fatalf("ready then unavailable proxy = %v (dials %d)", err, proxyCalls)
+			if allow {
+				cmd := &cobra.Command{}
+				cmd.SetContext(t.Context())
+				err := runMCP(cmd, nil)
+				if !errors.Is(err, daemon.ErrProtocolVersionMismatch) || proxyCalls.Load() == 0 {
+					t.Fatalf("ready then unavailable proxy = %v (dials %d)", err, proxyCalls.Load())
+				}
+			} else {
+				// The probe ran before the daemon check; the daemon the check
+				// found is compatible, and the dial found none. That is an
+				// outage, not a mismatch: the relay answers it retryably.
+				session := startTestMCP(t)
+				waitForTestCount(t, &proxyCalls, 1)
+				session.send(t, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search","arguments":{"query":"x"}}}`)
+				_, data := testMCPError(t, session.next(t, testMCPColdWait), "7", proxyDaemonUnavailableCode)
+				if data["retryable"] != true || data["daemon_state"] == "incompatible" {
+					t.Fatalf("-32098 data = %v, want the retryable outage form", data)
+				}
+				if err := session.close(t); err != nil {
+					t.Fatalf("runMCP after stdin EOF = %v, want nil", err)
+				}
+				requireNoTestMCPMismatch(t, session)
 			}
 			matches, globErr := filepath.Glob(filepath.Join(tmp, embeddedStoreDirPattern))
 			if globErr != nil || len(matches) != 0 {
@@ -237,6 +263,7 @@ func TestRunMCPHandoffMismatchSurvivesUnavailableProxy(t *testing.T) {
 					probeDaemonAvailability = func() error { return nil } // actual availability is socket-only
 					binaryVersion = func() string { return "v0.64.12" }
 					alive, replaced := true, false
+					var replacedFlag atomic.Bool
 					infoCalls := 0
 					stoppedMismatch := false
 					isDaemonRunning = func() bool { return alive }
@@ -259,10 +286,22 @@ func TestRunMCPHandoffMismatchSurvivesUnavailableProxy(t *testing.T) {
 						alive = false
 						return nil
 					}
-					spawnDaemon = func() error { alive, replaced = true, true; return nil }
+					spawnDaemon = func() error {
+						alive, replaced = true, true
+						replacedFlag.Store(true)
+						return nil
+					}
 					withFastDialRetry(t, 5*time.Millisecond)
-					proxyCalls := 0
-					dialDaemon = func(daemon.Handshake) (*daemon.Client, error) { proxyCalls++; return nil, daemon.ErrDaemonUnavailable }
+					var proxyCalls atomic.Int32
+					dialDaemon = func(daemon.Handshake) (*daemon.Client, error) {
+						proxyCalls.Add(1)
+						if allow || !replacedFlag.Load() {
+							return nil, daemon.ErrDaemonUnavailable
+						}
+						client, fake := newTestProxyDaemon(t, "replacement")
+						go answerAsTestDaemon(fake, "replacement")
+						return client, nil
+					}
 					path := config.DefaultGlobalConfigPath()
 					if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 						t.Fatal(err)
@@ -274,14 +313,35 @@ func TestRunMCPHandoffMismatchSurvivesUnavailableProxy(t *testing.T) {
 					if err := os.WriteFile(path, []byte("mcp:\n  allow_embedded: "+value+"\n"), 0o600); err != nil {
 						t.Fatal(err)
 					}
-					cmd := &cobra.Command{}
-					cmd.SetContext(t.Context())
-					err := runMCP(cmd, nil)
-					if !errors.Is(err, daemon.ErrProtocolVersionMismatch) || !replaced || !stoppedMismatch || proxyCalls == 0 {
-						t.Fatalf("post-handoff proxy disappearance = %v (replaced=%v, dials=%d)", err, replaced, proxyCalls)
-					}
-					if !strings.Contains(err.Error(), "v0.64.10 (protocol 0)") {
-						t.Fatalf("lost actual replacement mismatch identity: %v", err)
+					if allow {
+						cmd := &cobra.Command{}
+						cmd.SetContext(t.Context())
+						err := runMCP(cmd, nil)
+						if !errors.Is(err, daemon.ErrProtocolVersionMismatch) || !replaced || !stoppedMismatch || proxyCalls.Load() == 0 {
+							t.Fatalf("post-handoff proxy disappearance = %v (replaced=%v, dials=%d)", err, replaced, proxyCalls.Load())
+						}
+						if !strings.Contains(err.Error(), "v0.64.10 (protocol 0)") {
+							t.Fatalf("lost actual replacement mismatch identity: %v", err)
+						}
+					} else {
+						// The handoff ran in the background and replaced the
+						// incompatible daemon. The old daemon's identity is no
+						// mismatch: initialize is held and answered, the next
+						// call reaches the replacement, and no non-retryable
+						// -32098 or mismatch event is produced.
+						session := startTestMCP(t)
+						session.send(t, testMCPInitialize)
+						requireTestResult(t, nextTestMCPResponse(t, session, "1"), "1")
+						if got := serveTestMCPCall(t, session, 2); got != "replacement" {
+							t.Fatalf("call served by %q, want the replacement daemon", got)
+						}
+						if err := session.close(t); err != nil {
+							t.Fatalf("runMCP after stdin EOF = %v, want nil", err)
+						}
+						if !replaced || !stoppedMismatch {
+							t.Fatalf("background handoff: replaced=%v, stopped mismatch=%v", replaced, stoppedMismatch)
+						}
+						requireNoTestMCPMismatch(t, session)
 					}
 					matches, globErr := filepath.Glob(filepath.Join(tmp, embeddedStoreDirPattern))
 					if globErr != nil || len(matches) != 0 {
@@ -290,5 +350,57 @@ func TestRunMCPHandoffMismatchSurvivesUnavailableProxy(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// nextTestMCPResponse returns the session's next frame with the given id,
+// skipping notifications.
+func nextTestMCPResponse(t *testing.T, session *testMCPSession, id string) []byte {
+	t.Helper()
+	for {
+		frame := session.next(t, testMCPColdWait)
+		if testFrameHasID(frame, id) {
+			return frame
+		}
+	}
+}
+
+// serveTestMCPCall sends tools/call until a daemon answers it and returns
+// the text the daemon answered with. A -32098 must be the retryable outage
+// form: a mismatch answer fails the test.
+func serveTestMCPCall(t *testing.T, session *testMCPSession, firstID int) string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for id := firstID; time.Now().Before(deadline); id++ {
+		want := strconv.Itoa(id)
+		session.send(t, `{"jsonrpc":"2.0","id":`+want+`,"method":"tools/call","params":{"name":"search","arguments":{"query":"x"}}}`)
+		frame := nextTestMCPResponse(t, session, want)
+		if decoded := decodeTestFrame(t, frame); decoded.Error != nil {
+			if decoded.Error.Data["retryable"] != true || decoded.Error.Data["daemon_state"] == "incompatible" {
+				t.Fatalf("tools/call = %s, want a result or the retryable -32098", frame)
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		if texts := testResultTexts(t, frame); len(texts) > 0 {
+			return texts[0]
+		}
+		t.Fatalf("result = %s, want a text naming the daemon", frame)
+	}
+	t.Fatalf("no daemon served a call within 5s; stderr:\n%s", session.stderr.String())
+	return ""
+}
+
+// requireNoTestMCPMismatch fails if the session reported a mismatch on
+// stderr or in the event log.
+func requireNoTestMCPMismatch(t *testing.T, session *testMCPSession) {
+	t.Helper()
+	if strings.Contains(session.stderr.String(), "is incompatible with this binary") {
+		t.Fatalf("the relay entered the mismatch state; stderr:\n%s", session.stderr.String())
+	}
+	for _, event := range readTestProxyEvents(t, defaultProxyEventLogPath()) {
+		if event.Event == proxyEventMismatch {
+			t.Fatalf("mismatch event recorded: %+v", event)
+		}
 	}
 }
