@@ -2,9 +2,11 @@ package analysis
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/rustparams"
 	"github.com/zzet/gortex/internal/query"
 )
 
@@ -86,8 +88,29 @@ func summarizeReturnUsage(g graph.Reader, node *graph.Node) *ReturnUsageSummary 
 
 // parsedSignature holds the extracted parameter and return type info from a signature string.
 type parsedSignature struct {
-	Params  []string
-	Returns []string
+	Params   []string
+	Returns  []string
+	typeKeys []string // Rust grammar tokens, independent of display spelling
+	variadic bool     // Rust C variadics accept additional arguments after Params
+}
+
+func (s *parsedSignature) sameArity(other *parsedSignature) bool {
+	return len(s.Params) == len(other.Params) && s.variadic == other.variadic
+}
+
+func (s *parsedSignature) arity() string {
+	n := strconv.Itoa(len(s.Params))
+	if s.variadic {
+		return "at least " + n
+	}
+	return n
+}
+
+func (s *parsedSignature) sameParam(i int, other *parsedSignature) bool {
+	if s.typeKeys != nil && other.typeKeys != nil {
+		return s.typeKeys[i] == other.typeKeys[i]
+	}
+	return s.Params[i] == other.Params[i]
 }
 
 // VerifyChanges checks proposed signature changes against all callers and interface
@@ -103,15 +126,9 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 			continue
 		}
 
-		newSig := parseSignature(change.NewSignature)
-
-		// Get old signature from node metadata
-		var oldSig parsedSignature
-		if meta := node.Meta; meta != nil {
-			if sig, ok := meta["signature"].(string); ok {
-				oldSig = parseSignature(sig)
-			}
-		}
+		stored, _ := node.Meta["signature"].(string)
+		oldSig, oldOK := result.contractSignature(node, stored, "indexed")
+		newSig, newOK := result.contractSignature(node, change.NewSignature, "proposed")
 
 		// For a function/method, summarise how its call sites consume
 		// the return value — the sites that bind / return / branch on the
@@ -132,21 +149,24 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 				continue
 			}
 			result.CheckedCallers++
+			if !oldOK || !newOK {
+				continue
+			}
 
-			if len(oldSig.Params) != len(newSig.Params) {
+			if !oldSig.sameArity(&newSig) {
 				result.Violations = append(result.Violations, ContractViolation{
 					SymbolID:    callerNode.ID,
 					Name:        callerNode.Name,
 					FilePath:    callerNode.FilePath,
 					Line:        callerNode.StartLine,
 					Kind:        "caller_mismatch",
-					Description: fmt.Sprintf("parameter count changed from %d to %d in %s", len(oldSig.Params), len(newSig.Params), change.SymbolID),
+					Description: fmt.Sprintf("parameter count changed from %s to %s in %s", oldSig.arity(), newSig.arity(), change.SymbolID),
 					RepoPrefix:  callerNode.RepoPrefix,
 				})
 			} else {
 				// Check for type changes in parameters
 				for i := range oldSig.Params {
-					if oldSig.Params[i] != newSig.Params[i] {
+					if !oldSig.sameParam(i, &newSig) {
 						result.Violations = append(result.Violations, ContractViolation{
 							SymbolID:    callerNode.ID,
 							Name:        callerNode.Name,
@@ -162,8 +182,12 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 			}
 		}
 
-		// Check for removed parameters specifically
-		if len(newSig.Params) < len(oldSig.Params) {
+		if !oldOK || !newOK {
+			continue
+		}
+		// Rust argument slots don't identify which bindings were removed. Report
+		// the arity change above, not a guess that the last slots disappeared.
+		if node.Language != "rust" && len(newSig.Params) < len(oldSig.Params) {
 			for i := len(newSig.Params); i < len(oldSig.Params); i++ {
 				// Find callers that pass the removed parameter
 				for _, callerNode := range callerSG.Nodes {
@@ -205,8 +229,22 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		}
 	}
 
-	result.Clean = len(result.Violations) == 0
+	result.Clean = len(result.Violations) == 0 && len(result.Errors) == 0
 	return result
+}
+
+// contractSignature distinguishes a known empty Rust argument list from one
+// we couldn't verify. Other languages retain the existing Go-style parser.
+func (r *VerifyResult) contractSignature(node *graph.Node, sig, side string) (parsedSignature, bool) {
+	if node.Language != "rust" {
+		return parseSignature(sig), true
+	}
+	foreign, _ := node.Meta["external"].(bool)
+	shape, ok := rustparams.Parse(sig, foreign)
+	if !ok {
+		r.Errors = append(r.Errors, fmt.Sprintf("%s: %s Rust signature arity unknown", node.ID, side))
+	}
+	return parsedSignature{Params: shape.Types, typeKeys: shape.Keys, variadic: shape.Variadic}, ok
 }
 
 // checkInterfaceViolations checks if the changed symbol is a method that belongs to
@@ -255,25 +293,24 @@ func checkInterfaceViolations(g graph.Reader, engine *query.Engine, node *graph.
 					}
 
 					// Compare signatures
-					var implSig parsedSignature
-					if meta := method.Meta; meta != nil {
-						if sig, ok := meta["signature"].(string); ok {
-							implSig = parseSignature(sig)
-						}
+					stored, _ := method.Meta["signature"].(string)
+					implSig, ok := result.contractSignature(method, stored, "implementor")
+					if !ok {
+						continue
 					}
 
-					if len(implSig.Params) != len(newSig.Params) {
+					if !implSig.sameArity(newSig) {
 						result.Violations = append(result.Violations, ContractViolation{
 							SymbolID:    method.ID,
 							Name:        method.Name,
 							FilePath:    method.FilePath,
 							Line:        method.StartLine,
 							Kind:        "interface_violation",
-							Description: fmt.Sprintf("implementor %s has %d params but interface method now requires %d", implNode.Name, len(implSig.Params), len(newSig.Params)),
+							Description: fmt.Sprintf("implementor %s has %s params but interface method now requires %s", implNode.Name, implSig.arity(), newSig.arity()),
 						})
 					} else {
 						for i := range implSig.Params {
-							if implSig.Params[i] != newSig.Params[i] {
+							if !implSig.sameParam(i, newSig) {
 								result.Violations = append(result.Violations, ContractViolation{
 									SymbolID:    method.ID,
 									Name:        method.Name,

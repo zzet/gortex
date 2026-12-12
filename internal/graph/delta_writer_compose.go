@@ -126,16 +126,17 @@ type batchedNamesReader interface {
 
 // composedFindNodesByNames answers FindNodesByNames through the stack: one
 // batched query on the store at the bottom, every layer's own nodes, each row
-// kept only when no layer above its level speaks for its identity. ok is false
-// when the store at the bottom has no batched form.
-func (dw *DeltaWriter) composedFindNodesByNames(names []string) (map[string][]*Node, bool) {
+// kept only when no layer above its level speaks for its identity, the store
+// and the immutable layers read through reads. ok is false when the store at
+// the bottom has no batched form.
+func (dw *DeltaWriter) composedFindNodesByNames(reads *nameReads, names []string) (map[string][]*Node, bool) {
 	s := dw.stack()
 	base, ok := s.base.(batchedNamesReader)
 	if !ok {
 		return nil, false
 	}
 	out := make(map[string][]*Node, len(names))
-	for name, nodes := range base.FindNodesByNames(names) {
+	for name, nodes := range reads.baseNames(base, names) {
 		for _, n := range nodes {
 			if n != nil && !s.hiddenAbove(n.ID, 0) {
 				out[name] = append(out[name], n)
@@ -154,7 +155,7 @@ func (dw *DeltaWriter) composedFindNodesByNames(names []string) (map[string][]*N
 			continue
 		}
 		if p, ok := l.(OverlayLayerProjectionReader); ok {
-			for name, nodes := range p.LayerNodesByNames(names) {
+			for name, nodes := range reads.layerNames(p, names) {
 				dw.noteLayerRowsFor("nodes_by_names", len(nodes))
 				for _, n := range nodes {
 					if n != nil && !s.hiddenAbove(n.ID, i+1) {

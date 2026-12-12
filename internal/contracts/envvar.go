@@ -19,6 +19,15 @@ type envConsumerPattern struct {
 	defaultGroup int
 }
 
+// pyEnvUnsetHandled matches what follows the closing paren of a Python
+// os.environ.get("VAR") / os.getenv("VAR") read that handles VAR being unset
+// on the spot, the way `process.env.VAR || d` does in JS: an `or` fallback, an
+// equality, membership or identity check (`== "1"`, `in (...)`, `is None`).
+// Ordering comparisons and method calls are left out: they fail on None. So
+// is a bare `if os.getenv("VAR"):` — the same text ends
+// `if "x" in os.getenv("VAR"):`, which fails on None too.
+const pyEnvUnsetHandled = `\)[ \t]*(?:or\b|==|!=|in\b|not[ \t]+in\b|is\b)`
+
 var (
 	// Consumer patterns.
 	envConsumerPatterns = []envConsumerPattern{
@@ -29,10 +38,12 @@ var (
 		{re: regexp.MustCompile(`process\.env\.([A-Z][A-Z0-9_]+)(?:[ \t]*(\?\?|\|\|))?`), defaultGroup: 2},
 		// TS/JS: process.env["VAR"] [?? / || default]
 		{re: regexp.MustCompile(`process\.env\[\s*["']([^"']+)["']\s*\](?:[ \t]*(\?\?|\|\|))?`), defaultGroup: 2},
-		// Python: os.environ["VAR"], os.environ.get("VAR"[, default]), os.getenv("VAR"[, default])
+		// Python: os.environ["VAR"], os.environ.get("VAR"[, default]), os.getenv("VAR"[, default]).
+		// A get without a default still counts as defaulted when the read
+		// handles the unset case on the spot (pyEnvUnsetHandled).
 		{re: regexp.MustCompile(`os\.environ\[\s*["']([^"']+)["']\s*\]`)},
-		{re: regexp.MustCompile(`os\.environ\.get\(\s*["']([^"']+)["'](?:\s*(,))?`), defaultGroup: 2},
-		{re: regexp.MustCompile(`os\.getenv\(\s*["']([^"']+)["'](?:\s*(,))?`), defaultGroup: 2},
+		{re: regexp.MustCompile(`os\.environ\.get\(\s*["']([^"']+)["'](?:\s*(,|` + pyEnvUnsetHandled + `))?`), defaultGroup: 2},
+		{re: regexp.MustCompile(`os\.getenv\(\s*["']([^"']+)["'](?:\s*(,|` + pyEnvUnsetHandled + `))?`), defaultGroup: 2},
 		// Java: System.getenv("VAR")
 		{re: regexp.MustCompile(`System\.getenv\(\s*"([^"]+)"`)},
 	}

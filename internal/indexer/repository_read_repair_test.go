@@ -240,7 +240,7 @@ func TestRepositoryReadRepairContentRequiresSuccessfulAuthorityAndResult(t *test
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			coordinator := newRepositoryMutationCoordinator(nil)
-			coordinator.readRepairExecutor = func(_ []string, observation *ReadRepairObservation) (*IndexResult, error) {
+			coordinator.observedExecutor = func(_ []string, observation *ReadRepairObservation, _ *repositorySourceEditReads) (*IndexResult, error) {
 				observation.acceptFreshBlob("file.go", readRepairBlobSHA([]byte("accepted bytes")), true)
 				return test.result, nil
 			}
