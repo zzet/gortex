@@ -36,7 +36,7 @@ import (
 // index changes in a way an old on-disk DB would not already have, and append a
 // matching schemaMigrations entry describing how to bring an older store
 // forward (in place, or by rebuild).
-const currentSchemaVersion = 48
+const currentSchemaVersion = 50
 
 // schemaMigration is one forward step. Exactly one strategy applies:
 //   - rebuild=true: the change introduces structure/data that can only come
@@ -159,6 +159,7 @@ var schemaMigrations = []schemaMigration{
 	{version: 46, name: "cover scoped exact-name reads", inPlace: coverNodeDeclarationIndex, preserveAnalysis: true},
 	{version: 47, name: "name builtin stub languages as the parsers do", inPlace: renameBuiltinStubLanguages, preserveAnalysis: true},
 	{version: 48, name: "cover exact repository node histograms", inPlace: widenStatsHistogramIndex, preserveAnalysis: true},
+	{version: 50, name: "persist checkout last use", inPlace: createCheckoutUse, preserveAnalysis: true},
 }
 
 // renameBuiltinStubLanguages gives stored builtin stubs the language names

@@ -66,9 +66,9 @@ const (
 	defaultCheckoutQuietWindow = 300 * time.Millisecond
 
 	// defaultCheckoutPollInterval is how often a coordinator signals itself.
-	// It is the only signal source an automatic checkout has today (see
-	// CheckoutCoordinatorConfig.PollInterval), so it bounds how stale a
-	// worktree's view can be.
+	// It backs up the checkout's file watcher, and is the only signal source
+	// of a checkout that has none (see CheckoutCoordinatorConfig.PollInterval),
+	// so it bounds how stale such a worktree's view can be.
 	defaultCheckoutPollInterval = 15 * time.Second
 
 	// maxCheckoutPollBackoff caps how far the poll backs off, for a missing
@@ -324,6 +324,9 @@ type CheckoutCoordinatorConfig struct {
 	// re-sampled, which is the window the supersede rule exists to close.
 	// nil in production.
 	dirtyBarrier func()
+	// parked is a parked predecessor's reuse caches (checkout_park.go), seeded
+	// before the loop starts. nil for a cold start.
+	parked *parkedCoordinatorLayers
 	// snapshotConfig is snapshotDedicatedBaseConfig behind a seam one test can
 	// substitute; nil takes the real function.
 	//
@@ -721,12 +724,17 @@ type CheckoutCoordinator struct {
 	// the checkout's text searcher is keyed by — see checkout_text_search.go.
 	dirtyFingerprint string
 
-	// textMu guards the checkout's own trigram searcher and is held across the
-	// build, so concurrent searches on one checkout pay for one index.
+	// textMu guards the checkout's trigram searcher and its full-build
+	// reservation. The full build itself runs outside the mutex.
 	textMu    sync.Mutex
 	textIndex *trigram.Searcher
 	textKey   string
 	textState checkoutTextState
+	// textOwner is fixed before lifecycle registration. Incoming snapshots
+	// can be attached at registration and cleared by the actor's shutdown.
+	textOwner       checkoutTextOwner
+	textIncoming    atomic.Pointer[checkoutTextSnapshot]
+	textDestination atomic.Pointer[checkoutTextRestart]
 
 	cycleDone func(CheckoutCycle)
 	// prewarm loads the view reader's masks for a stack a flip will route
@@ -985,6 +993,11 @@ func NewCheckoutCoordinator(cfg CheckoutCoordinatorConfig) (*CheckoutCoordinator
 		dirtyBarrier:   cfg.dirtyBarrier,
 	}
 	c.contractAnalysis.Store(cfg.ContractAnalysis)
+	if parked := cfg.parked; parked != nil {
+		c.retained, c.retainedDirty, c.retainedMeta = parked.retained, parked.retainedDirty, parked.retainedMeta
+		c.routedCommit, c.routedDirty = parked.routedCommit, parked.routedDirty
+		retainedLayerMutationSeq.Add(1)
+	}
 	if !cfg.debounceDemand {
 		c.demand = make(chan struct{}, 1)
 	}
@@ -4936,6 +4949,38 @@ func (c *CheckoutCoordinator) DrainRetirements() []int64 {
 	c.routedDirty = 0
 	c.routedHintSeq++
 	return out
+}
+
+// takeParkedLayers is DrainRetirements for a park: the reuse caches and the
+// routed hints move to the lifecycle's parked record for the next coordinator
+// of this checkout, instead of to the sweep. The backlog of refused offers is
+// returned separately, for the lifecycle to owe: no loop is left to retry it.
+func (c *CheckoutCoordinator) takeParkedLayers() (parkedCoordinatorLayers, []int64) {
+	if c == nil {
+		return parkedCoordinatorLayers{}, nil
+	}
+	c.closeByteAnchor()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	backlog := make([]int64, 0, len(c.backlog))
+	for generationID := range c.backlog {
+		backlog = append(backlog, generationID)
+	}
+	layers := parkedCoordinatorLayers{
+		retained:      c.retained,
+		retainedDirty: c.retainedDirty,
+		retainedMeta:  c.retainedMeta,
+		routedCommit:  c.routedCommit,
+		routedDirty:   c.routedDirty,
+	}
+	c.backlog = map[int64]struct{}{}
+	c.retained = nil
+	c.retainedDirty = nil
+	c.retainedMeta = nil
+	c.routedCommit = 0
+	c.routedDirty = 0
+	c.routedHintSeq++
+	return layers, backlog
 }
 
 // retireNewestFirst orders a batch of retirements so a layer is offered before
