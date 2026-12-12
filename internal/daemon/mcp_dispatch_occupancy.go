@@ -94,7 +94,7 @@ type mcpDispatchOccupancy struct {
 	counts          [mcpOccupantCount]int
 }
 
-func (s *mcpDispatchScheduler) refusalOccupancyLocked(class MCPDispatchClass, session, reason string) *mcpDispatchOccupancy {
+func (s *mcpDispatchScheduler) refusalOccupancyLocked(class MCPDispatchClass, long bool, session, reason string) *mcpDispatchOccupancy {
 	if !s.owner.observeOccupancy {
 		return nil
 	}
@@ -103,7 +103,7 @@ func (s *mcpDispatchScheduler) refusalOccupancyLocked(class MCPDispatchClass, se
 	usedSlots := len(s.slots)
 	return &mcpDispatchOccupancy{
 		reason: reason, usedSlots: usedSlots, totalSlots: cap(s.slots),
-		queuedInLane: s.lanes[class].queued, requestEligible: s.eligibleAtOccupancyLocked(class, session, usedSlots),
+		queuedInLane: s.lanes[class].queued, requestEligible: s.eligibleAtOccupancyLocked(class, long, session, usedSlots),
 		counts: s.occupants,
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"sync"
 
 	"github.com/zzet/gortex/internal/llm"
+	"github.com/zzet/gortex/internal/progress"
 )
 
 // ToolFunc executes a single tool call. args is the parsed JSON object
@@ -193,6 +194,9 @@ func (a *Agent) Run(ctx context.Context, systemExtras, userQuestion string, maxS
 		transcript = append(transcript, Step{
 			Kind: "call", Raw: raw, Tool: call.Tool, Args: call.Args,
 		})
+		// One progress tick per step, so a long ask shows where it is and
+		// keeps the client's idle timer alive. A no-op without a reporter.
+		progress.FromContext(ctx).Report("ask: "+call.Tool, step+1, maxSteps)
 
 		// Loop detection: if we've already executed this exact
 		// (tool, args) pair in this run, refuse to execute it again and

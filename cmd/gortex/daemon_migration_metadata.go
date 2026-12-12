@@ -57,6 +57,13 @@ func (d *migrationMetadataDispatcher) DispatchClass(name string, args map[string
 	return d.catalog.DispatchClass(name, args)
 }
 
+func (d *migrationMetadataDispatcher) ToolBudget(name string, args map[string]any) daemon.MCPToolBudget {
+	if d.target != nil {
+		return d.target.ToolBudget(name, args)
+	}
+	return d.catalog.ToolBudget(name, args)
+}
+
 func (d *migrationMetadataDispatcher) SessionStarted(session *daemon.Session, write func([]byte) error) {
 	rec := &migrationMetadataSession{session: session, write: write}
 	rec.mu.Lock()

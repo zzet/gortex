@@ -45,6 +45,10 @@ type mcpDispatchScheduler struct {
 	occupants          [mcpOccupantCount]int
 	draining           [3]int
 	nonMutating        int
+	// longMutating counts active long-budget mutating grants. They are
+	// charged like non-mutating work (outsideMutationReserve), so they never
+	// occupy the slots reserved for edits.
+	longMutating       int
 	reservedAdmissions uint64
 	protocolWaiting    int
 	held               map[string]int
@@ -71,6 +75,7 @@ type mcpDispatchSessionQueue struct {
 
 type mcpDispatchWaiter struct {
 	class     MCPDispatchClass
+	long      bool
 	session   string
 	occupant  mcpDispatchOccupant
 	queuedAt  time.Time
@@ -93,6 +98,7 @@ const (
 type mcpScheduledGrant struct {
 	pool      *mcpDispatchScheduler
 	class     MCPDispatchClass
+	long      bool
 	session   string
 	occupant  mcpDispatchOccupant
 	state     mcpGrantState
@@ -141,15 +147,23 @@ func (s *mcpDispatchScheduler) otherSessionWaitingLocked(session string) bool {
 	return false
 }
 
-func (s *mcpDispatchScheduler) eligibleLocked(class MCPDispatchClass, session string) bool {
-	return s.eligibleAtOccupancyLocked(class, session, len(s.slots))
+// outsideMutationReserve reports whether a grant must leave the mutation
+// reserve free. Every non-mutating call does; so does a long-budget mutating
+// call, which may hold its slot for minutes and would otherwise keep edits out
+// of the capacity reserved for them.
+func outsideMutationReserve(class MCPDispatchClass, long bool) bool {
+	return class != MCPDispatchMutating || long
 }
 
-func (s *mcpDispatchScheduler) eligibleAtOccupancyLocked(class MCPDispatchClass, session string, usedSlots int) bool {
+func (s *mcpDispatchScheduler) eligibleLocked(class MCPDispatchClass, long bool, session string) bool {
+	return s.eligibleAtOccupancyLocked(class, long, session, len(s.slots))
+}
+
+func (s *mcpDispatchScheduler) eligibleAtOccupancyLocked(class MCPDispatchClass, long bool, session string, usedSlots int) bool {
 	if usedSlots >= cap(s.slots) {
 		return false
 	}
-	if class != MCPDispatchMutating && s.nonMutating >= cap(s.slots)-s.reserve {
+	if outsideMutationReserve(class, long) && s.nonMutating >= cap(s.slots)-s.reserve {
 		return false
 	}
 	if class == MCPDispatchSlow && s.active[class] >= s.slowLimit {
@@ -158,34 +172,38 @@ func (s *mcpDispatchScheduler) eligibleAtOccupancyLocked(class MCPDispatchClass,
 	return s.held[session] < mcpDispatchSessionLimit || !s.otherSessionWaitingLocked(session)
 }
 
-func (s *mcpDispatchScheduler) grantLocked(class MCPDispatchClass, session string, occupant mcpDispatchOccupant) *mcpScheduledGrant {
+func (s *mcpDispatchScheduler) grantLocked(class MCPDispatchClass, long bool, session string, occupant mcpDispatchOccupant) *mcpScheduledGrant {
 	select {
 	case s.slots <- struct{}{}:
 	default:
 		return nil // Protocol admission or an injected holder took capacity.
 	}
+	long = long && class == MCPDispatchMutating
 	s.active[class]++
+	if long {
+		s.longMutating++
+	}
 	viewmetrics.AddGauge(viewmetrics.MCPDispatchInFlight, 1, class.String())
-	if class == MCPDispatchMutating && s.active[class] <= s.reserve {
+	if class == MCPDispatchMutating && !long && s.active[class]-s.longMutating <= s.reserve {
 		s.reservedAdmissions++
 		viewmetrics.Count(viewmetrics.MCPDispatchReservedAdmissionsTotal)
 		viewmetrics.AddGauge(viewmetrics.MCPDispatchReservedSlotsUsed, 1)
 	}
-	if class != MCPDispatchMutating {
+	if outsideMutationReserve(class, long) {
 		s.nonMutating++
 	}
 	s.held[session]++
 	if s.owner.observeOccupancy {
 		s.occupants[occupant]++
 	}
-	return &mcpScheduledGrant{pool: s, class: class, session: session, occupant: occupant}
+	return &mcpScheduledGrant{pool: s, class: class, long: long, session: session, occupant: occupant}
 }
 
 // slowRunnableLocked reports whether some queued slow call could take a free
 // slot now.
 func (s *mcpDispatchScheduler) slowRunnableLocked() bool {
 	for _, q := range s.lanes[MCPDispatchSlow].sessions {
-		if s.eligibleLocked(MCPDispatchSlow, q.session) {
+		if s.eligibleLocked(MCPDispatchSlow, q.requests[0].long, q.session) {
 			return true
 		}
 	}
@@ -223,17 +241,17 @@ func (s *mcpDispatchScheduler) scheduleLocked() {
 					s.observeQueuedWaitLocked(waiter, mcpWaitRefused, now)
 					waiter.err = &mcpDispatchBusyError{
 						waited: now.Sub(waiter.queuedAt), retryAfter: s.retryAfterLocked(class), lane: class,
-						occupancy: s.refusalOccupancyLocked(class, waiter.session, "queue_budget_expired"),
+						occupancy: s.refusalOccupancyLocked(class, waiter.long, waiter.session, "queue_budget_expired"),
 					}
 					close(waiter.done)
 					admitted = true
 					break
 				}
-				if !s.eligibleLocked(class, q.session) {
+				if !s.eligibleLocked(class, waiter.long, q.session) {
 					continue
 				}
 				passesSlow := class != MCPDispatchSlow && s.slowRunnableLocked()
-				grant := s.grantLocked(class, q.session, waiter.occupant)
+				grant := s.grantLocked(class, waiter.long, q.session, waiter.occupant)
 				if grant == nil {
 					return
 				}
@@ -362,16 +380,18 @@ func (s *mcpDispatchScheduler) acquire(ctx context.Context, class MCPDispatchCla
 		signalMCPDispatchAdmission(ctx)
 		return nil, fmt.Errorf("%w: %w", errMCPDispatchNotStarted, err)
 	}
+	request := mcpDispatchRequestForContext(ctx)
 	var occupant mcpDispatchOccupant
 	if s.owner.observeOccupancy {
-		occupant = mcpDispatchRequestForContext(ctx).occupant
+		occupant = request.occupant
 	}
+	long := request.budget == MCPToolBudgetLong && class == MCPDispatchMutating
 	hasQueue := false
 	for i := range s.lanes {
 		hasQueue = hasQueue || s.lanes[i].queued > 0
 	}
-	if !hasQueue && s.eligibleLocked(class, session) {
-		if grant := s.grantLocked(class, session, occupant); grant != nil {
+	if !hasQueue && s.eligibleLocked(class, long, session) {
+		if grant := s.grantLocked(class, long, session, occupant); grant != nil {
 			s.observeWaitLocked(class, mcpWaitAdmitted, time.Since(now))
 			s.owner.mu.Unlock()
 			return grant, nil
@@ -381,12 +401,12 @@ func (s *mcpDispatchScheduler) acquire(ctx context.Context, class MCPDispatchCla
 	if s.lanes[class].queued >= mcpDispatchQueueFactor*cap(s.slots) {
 		s.observeWaitLocked(class, mcpWaitRefused, 0)
 		retry := s.retryAfterLocked(class)
-		occupancy := s.refusalOccupancyLocked(class, session, "queue_full")
+		occupancy := s.refusalOccupancyLocked(class, long, session, "queue_full")
 		s.owner.mu.Unlock()
 		signalMCPDispatchAdmission(ctx)
 		return nil, &mcpDispatchBusyError{retryAfter: retry, lane: class, occupancy: occupancy}
 	}
-	waiter := &mcpDispatchWaiter{class: class, session: session, occupant: occupant, queuedAt: now, done: make(chan struct{})}
+	waiter := &mcpDispatchWaiter{class: class, long: long, session: session, occupant: occupant, queuedAt: now, done: make(chan struct{})}
 	waiter.ctx = ctx
 	if wait > 0 {
 		waiter.expiresAt = now.Add(wait)
@@ -408,7 +428,7 @@ func (s *mcpDispatchScheduler) acquire(ctx context.Context, class MCPDispatchCla
 		s.removeLocked(waiter)
 		s.observeQueuedWaitLocked(waiter, mcpWaitRefused, now)
 		retry := s.retryAfterLocked(class)
-		occupancy := s.refusalOccupancyLocked(class, session, "queue_budget_unavailable")
+		occupancy := s.refusalOccupancyLocked(class, long, session, "queue_budget_unavailable")
 		s.scheduleLocked()
 		s.owner.mu.Unlock()
 		signalMCPDispatchAdmission(ctx)
@@ -446,7 +466,7 @@ func (s *mcpDispatchScheduler) acquire(ctx context.Context, class MCPDispatchCla
 	s.removeLocked(waiter)
 	s.observeQueuedWaitLocked(waiter, mcpWaitRefused, time.Now())
 	retry := s.retryAfterLocked(class)
-	occupancy := s.refusalOccupancyLocked(class, session, "queue_budget_expired")
+	occupancy := s.refusalOccupancyLocked(class, long, session, "queue_budget_expired")
 	s.scheduleLocked()
 	s.owner.mu.Unlock()
 	return nil, &mcpDispatchBusyError{waited: time.Since(now), retryAfter: retry, lane: class, occupancy: occupancy}
@@ -473,15 +493,18 @@ func (g *mcpScheduledGrant) dropActiveLocked(now time.Time) {
 		panic("MCP dispatch grant lost its capacity token")
 	}
 	s.active[g.class]--
+	if g.long {
+		s.longMutating--
+	}
 	if s.owner.observeOccupancy {
 		s.occupants[g.occupant]--
 	}
 	viewmetrics.AddGauge(viewmetrics.MCPDispatchInFlight, -1, g.class.String())
-	if !g.protocol && g.class == MCPDispatchMutating && s.active[g.class] < s.reserve {
+	if !g.protocol && g.class == MCPDispatchMutating && !g.long && s.active[g.class]-s.longMutating < s.reserve {
 		viewmetrics.AddGauge(viewmetrics.MCPDispatchReservedSlotsUsed, -1)
 	}
 	if !g.protocol {
-		if g.class != MCPDispatchMutating {
+		if outsideMutationReserve(g.class, g.long) {
 			s.nonMutating--
 		}
 		s.held[g.session]--

@@ -86,7 +86,7 @@ func (s *mcpDispatchScheduler) observeQueuedWaitLocked(waiter *mcpDispatchWaiter
 func (s *mcpDispatchScheduler) snapshot() MCPDispatchStatus {
 	s.owner.mu.Lock()
 	defer s.owner.mu.Unlock()
-	out := MCPDispatchStatus{Limit: cap(s.slots), SlowLimit: s.slowLimit, MutationReserve: s.reserve, ReservedSlotsUsed: min(s.reserve, s.active[MCPDispatchMutating]), ReservedAdmissions: s.reservedAdmissions, DrainingLimit: mcpDispatchDrainLimit, DrainingTotal: s.owner.draining, ProtocolWaiters: s.protocolWaiting, Lanes: make(map[string]MCPDispatchLaneStatus, 3)}
+	out := MCPDispatchStatus{Limit: cap(s.slots), SlowLimit: s.slowLimit, MutationReserve: s.reserve, ReservedSlotsUsed: min(s.reserve, s.active[MCPDispatchMutating]-s.longMutating), ReservedAdmissions: s.reservedAdmissions, DrainingLimit: mcpDispatchDrainLimit, DrainingTotal: s.owner.draining, ProtocolWaiters: s.protocolWaiting, Lanes: make(map[string]MCPDispatchLaneStatus, 3)}
 	for _, class := range [...]MCPDispatchClass{MCPDispatchMutating, MCPDispatchFast, MCPDispatchSlow} {
 		lane := &s.lanes[class]
 		row := MCPDispatchLaneStatus{InFlight: s.active[class], QueueDepth: lane.queued, Draining: s.draining[class], Refusals: lane.refusals, QueueWait: make(map[string]MCPDispatchWaitHistogram, 3)}
