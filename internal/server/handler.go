@@ -53,6 +53,8 @@ type Handler struct {
 	mcpServer     *mcpserver.MCPServer
 	graph         graph.Store
 	repoSnapshot  repoSnapshotCache
+	statsSnapshot statsSnapshotCache
+	graphDumpSlot chan struct{}
 	graphPreview  graphPreviewCache
 	version       string
 	logger        *zap.Logger
@@ -101,6 +103,8 @@ func NewHandler(mcpServer *mcpserver.MCPServer, g graph.Store, version string, l
 		mux:       http.NewServeMux(),
 		startTime: time.Now(),
 		activity:  newActivityBuffer(100),
+
+		graphDumpSlot: make(chan struct{}, 1),
 	}
 	h.registerRoutes()
 	return h
@@ -547,12 +551,15 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// length of the response.
 	read := h.beginBaseRead(r, "", graphview.CapSyntaxGraph)
 	defer read.release()
-	stats := h.graph.Stats()
+	// Health reports only the totals. Stats() also builds per-kind and
+	// per-language histograms with a scan of the corpus, which turns every
+	// health poll into a full read on a large store; the counters are O(1).
+	nodes, edges := h.graph.NodeCount(), h.graph.EdgeCount()
 	resp := HealthResponse{
 		Status:         "ok",
-		Indexed:        stats.TotalNodes > 0,
-		Nodes:          stats.TotalNodes,
-		Edges:          stats.TotalEdges,
+		Indexed:        nodes > 0,
+		Nodes:          nodes,
+		Edges:          edges,
 		Version:        h.version,
 		UptimeSeconds:  time.Since(h.startTime).Seconds(),
 		SchemaVersion:  SchemaVersion,
@@ -1002,6 +1009,39 @@ type GraphResponse struct {
 	View *BaseScopedRider `json:"view,omitempty"`
 }
 
+// graphDumpNodeLimit and graphDumpEdgeLimit cap a /v1/graph response. The
+// handler materializes every selected row and encodes one JSON document in
+// memory, so past these sizes the bounded preview endpoints are the answer.
+// Variables so tests can exercise the guard on small fixtures.
+var (
+	graphDumpNodeLimit = 200_000
+	graphDumpEdgeLimit = 1_000_000
+)
+
+// graphExportReader is a store that can stream a repository-scoped export
+// from one snapshot without reading the rest of the corpus.
+type graphExportReader interface {
+	ReadScopedGraphExport(ctx context.Context, repos []string, node func(*graph.Node) bool, edge func(*graph.Edge) bool) error
+}
+
+func graphDumpTooLarge(w http.ResponseWriter, nodes, edges int) {
+	WriteJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf(
+		"Graph dump is too large (%d nodes, %d edges; limits %d/%d); use /v1/graph/constellation or /v1/graph/3d, optionally with repo= and kind= filters",
+		nodes, edges, graphDumpNodeLimit, graphDumpEdgeLimit))
+}
+
+func briefNode(n *graph.Node) *graph.Node {
+	return &graph.Node{
+		ID:         n.ID,
+		Kind:       n.Kind,
+		Name:       n.Name,
+		FilePath:   n.FilePath,
+		StartLine:  n.StartLine,
+		Language:   n.Language,
+		RepoPrefix: n.RepoPrefix,
+	}
+}
+
 func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 	project := strings.TrimSpace(r.URL.Query().Get("project"))
 	repo := strings.TrimSpace(r.URL.Query().Get("repo"))
@@ -1009,6 +1049,18 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 	allowedPrefixes, err := h.resolveRepoFilter(project, repo)
 	if err != nil {
 		WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// One dump at a time: two concurrent exports can jointly exceed the
+	// daemon's memory budget even when each is under the limit.
+	select {
+	case h.graphDumpSlot <- struct{}{}:
+		defer func() { <-h.graphDumpSlot }()
+	case <-r.Context().Done():
+		return
+	default:
+		WriteJSONError(w, http.StatusServiceUnavailable, "Another graph dump is running; retry shortly")
 		return
 	}
 
@@ -1023,6 +1075,37 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 		graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
 	defer read.release()
 
+	// This endpoint materializes every selected node and edge and buffers one
+	// JSON document, which on a large store is a multi-GB allocation that
+	// stalls the daemon. One size guard applies to every request, scoped or
+	// not, and over the limit the answer is a 413. The store's row counters
+	// size it (the scoped sum reads one counter row per repository). It runs
+	// under the pin because, until the counters are ready, the whole-store
+	// counts fall back to a count over the generation. A refused dump loads
+	// no nodes or edges.
+	if allowedPrefixes == nil {
+		if nodes, edges := h.graph.NodeCount(), h.graph.EdgeCount(); nodes > graphDumpNodeLimit || edges > graphDumpEdgeLimit {
+			graphDumpTooLarge(w, nodes, edges)
+			return
+		}
+	} else {
+		estimates := h.graph.AllRepoMemoryEstimates()
+		var nodes, edges int
+		for prefix := range allowedPrefixes {
+			nodes += estimates[prefix].NodeCount
+			edges += estimates[prefix].EdgeCount
+		}
+		if nodes > graphDumpNodeLimit || edges > graphDumpEdgeLimit {
+			graphDumpTooLarge(w, nodes, edges)
+			return
+		}
+	}
+
+	if exporter, ok := h.graph.(graphExportReader); ok && allowedPrefixes != nil {
+		h.writeScopedGraphExport(w, r, exporter, allowedPrefixes, read)
+		return
+	}
+
 	nodes := h.graph.AllNodes()
 	edges := h.graph.AllEdges()
 
@@ -1034,15 +1117,7 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		briefNodes = append(briefNodes, &graph.Node{
-			ID:         n.ID,
-			Kind:       n.Kind,
-			Name:       n.Name,
-			FilePath:   n.FilePath,
-			StartLine:  n.StartLine,
-			Language:   n.Language,
-			RepoPrefix: n.RepoPrefix,
-		})
+		briefNodes = append(briefNodes, briefNode(n))
 		keptIDs[n.ID] = struct{}{}
 	}
 
@@ -1073,6 +1148,54 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 		Nodes: briefNodes,
 		Edges: filteredEdges,
 		Stats: stats,
+		View:  read.close(),
+	})
+}
+
+// writeScopedGraphExport answers a repository-scoped dump from the store's
+// one-snapshot export: only the scoped repositories' rows are read, and the
+// request's context cancels the read. The counters that admitted the request
+// can lag the rows, so the limits are enforced again while reading.
+func (h *Handler) writeScopedGraphExport(w http.ResponseWriter, r *http.Request, exporter graphExportReader, allowedPrefixes map[string]struct{}, read *baseRead) {
+	prefixes := make([]string, 0, len(allowedPrefixes))
+	for prefix := range allowedPrefixes {
+		prefixes = append(prefixes, prefix)
+	}
+	briefNodes := make([]*graph.Node, 0, 256)
+	edges := make([]*graph.Edge, 0, 1024)
+	overflow := false
+	err := exporter.ReadScopedGraphExport(r.Context(), prefixes,
+		func(n *graph.Node) bool {
+			if len(briefNodes) >= graphDumpNodeLimit {
+				overflow = true
+				return false
+			}
+			briefNodes = append(briefNodes, briefNode(n))
+			return true
+		},
+		func(e *graph.Edge) bool {
+			if len(edges) >= graphDumpEdgeLimit {
+				overflow = true
+				return false
+			}
+			edges = append(edges, e)
+			return true
+		})
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		h.logger.Warn("scoped graph dump read failed", zap.Error(err))
+		WriteJSONError(w, http.StatusInternalServerError, "Graph dump could not be read")
+		return
+	}
+	if overflow {
+		graphDumpTooLarge(w, len(briefNodes), len(edges))
+		return
+	}
+	WriteJSON(w, http.StatusOK, GraphResponse{
+		Nodes: briefNodes,
+		Edges: edges,
 		View:  read.close(),
 	})
 }

@@ -7,11 +7,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
+	gosrc "github.com/zzet/gortex/internal/parser/tsitter/golang"
 )
 
 type blockingLifecycleExtractor struct {
@@ -127,4 +129,38 @@ func TestMultiIndexerCloseDrainsMutationAndClosesIndexers(t *testing.T) {
 	if err := mi.Close(context.Background()); err != nil {
 		t.Fatalf("repeated Close: %v", err)
 	}
+}
+
+// treeExtractor blocks past the extraction budget, then returns a result
+// that owns a real parse tree, like the Go extractor does.
+type treeExtractor struct {
+	started chan struct{}
+	release chan struct{}
+	tree    *parser.ParseTree
+}
+
+func (e *treeExtractor) Language() string     { return "gotree" }
+func (e *treeExtractor) Extensions() []string { return []string{".gotree"} }
+func (e *treeExtractor) Extract(string, []byte) (*parser.ExtractionResult, error) {
+	close(e.started)
+	<-e.release
+	return &parser.ExtractionResult{Tree: e.tree}, nil
+}
+
+func TestTimedOutExtractionReleasesLateParseTree(t *testing.T) {
+	src := []byte("package p\n")
+	tree, err := parser.ParseFile(src, gosrc.GetLanguage())
+	require.NoError(t, err)
+	pt := parser.NewParseTree(tree, src, "go")
+	ext := &treeExtractor{started: make(chan struct{}), release: make(chan struct{}), tree: pt}
+	idx := New(graph.New(), parser.NewRegistry(), config.IndexConfig{MaxExtractMillis: 1}, zap.NewNop())
+
+	_, err = idx.extractWithTimeoutDone(ext, "slow.gotree", src, nil)
+	require.ErrorIs(t, err, errExtractTimeout)
+	<-ext.started
+	close(ext.release)
+	// Close waits for the abandoned extraction to finish, so the tree state
+	// is stable once it returns.
+	idx.Close()
+	require.Nil(t, pt.Tree(), "the late result's parse tree must be released once the caller has timed out")
 }

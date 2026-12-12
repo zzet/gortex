@@ -1,6 +1,10 @@
 package contracts
 
-import "strings"
+import (
+	"cmp"
+	"slices"
+	"strings"
+)
 
 // CrossLink represents a matched provider-consumer pair, possibly across repos.
 type CrossLink struct {
@@ -64,21 +68,49 @@ func Match(reg *Registry) MatchResult {
 		project   string
 		id        string
 	}
+	type wsIDKey struct {
+		workspace string
+		id        string
+	}
+	type wsHostKey struct {
+		workspace string
+		host      string
+	}
 	providers := make(map[bucketKey][]Contract)
 	consumers := make(map[bucketKey][]Contract)
+	workspaceProviderIDs := make(map[wsIDKey]struct{})
 
 	for _, id := range reg.AllIDs() {
 		for _, c := range reg.ByID(id) {
+			ws := c.EffectiveWorkspace()
 			key := bucketKey{
-				workspace: c.EffectiveWorkspace(),
+				workspace: ws,
 				project:   c.EffectiveProject(),
 				id:        id,
 			}
 			switch c.Role {
 			case RoleProvider:
 				providers[key] = append(providers[key], c)
+				workspaceProviderIDs[wsIDKey{workspace: ws, id: id}] = struct{}{}
 			case RoleConsumer:
 				consumers[key] = append(consumers[key], c)
+			}
+		}
+	}
+
+	// Identify hosts that belong to each workspace before the orphan pass: if
+	// any consumer targeting a host matches a provider ID in the same workspace
+	// (including across sibling projects in a monorepo workspace), treat that
+	// host as a workspace domain rather than a third-party API so unmatched
+	// calls to it stay visible as orphans.
+	workspaceHosts := make(map[wsHostKey]struct{})
+	for key, cons := range consumers {
+		if _, hasProv := workspaceProviderIDs[wsIDKey{workspace: key.workspace, id: key.id}]; !hasProv {
+			continue
+		}
+		for _, c := range cons {
+			if host := httpConsumerHost(c); host != "" {
+				workspaceHosts[wsHostKey{workspace: key.workspace, host: host}] = struct{}{}
 			}
 		}
 	}
@@ -113,12 +145,19 @@ func Match(reg *Registry) MatchResult {
 			continue
 		}
 		// No provider in this bucket — every consumer is orphaned, except
-		// optional consumers that carry an inline fallback default.
+		// optional consumers that carry an inline fallback default or
+		// consumers targeting an external third-party host that never pairs
+		// with a workspace provider.
 		// Orphan, never pair across the boundary even when an
 		// ID-equivalent exists in a sibling workspace.
 		for _, c := range cons {
 			if isOptionalConsumer(c) {
 				continue
+			}
+			if isExternalConsumer(c) {
+				if _, isWSHost := workspaceHosts[wsHostKey{workspace: key.workspace, host: httpConsumerHost(c)}]; !isWSHost {
+					continue
+				}
 			}
 			result.OrphanConsumers = append(result.OrphanConsumers, c)
 		}
@@ -127,7 +166,40 @@ func Match(reg *Registry) MatchResult {
 	joinRPCCanonical(&result)
 	joinTRPCCanonical(&result)
 
+	// The buckets above are Go maps, so the orphans come out in a different
+	// order on every call. Callers that show a capped prefix of them (the
+	// end-of-turn hook briefing, compact output) would show a different
+	// subset each time, which reads as new findings when nothing changed.
+	slices.SortStableFunc(result.OrphanProviders, compareContracts)
+	slices.SortStableFunc(result.OrphanConsumers, compareContracts)
+
 	return result
+}
+
+// isExternalConsumer reports whether a consumer carries external-host metadata
+// (`meta["external"] == true`). Match and Validate additionally check whether
+// that host pairs with any workspace provider; only hosts that never pair with
+// a workspace provider are omitted from orphan-consumer reports, while still
+// appearing in Registry listings (`contracts list`).
+func isExternalConsumer(c Contract) bool {
+	if c.Meta == nil {
+		return false
+	}
+	ext, _ := c.Meta["external"].(bool)
+	return ext
+}
+
+// compareContracts orders contracts by ID, then by where they are declared.
+func compareContracts(a, b Contract) int {
+	return cmp.Or(
+		cmp.Compare(a.ID, b.ID),
+		cmp.Compare(a.EffectiveWorkspace(), b.EffectiveWorkspace()),
+		cmp.Compare(a.EffectiveProject(), b.EffectiveProject()),
+		cmp.Compare(a.RepoPrefix, b.RepoPrefix),
+		cmp.Compare(a.FilePath, b.FilePath),
+		cmp.Compare(a.Line, b.Line),
+		cmp.Compare(a.SymbolID, b.SymbolID),
+	)
 }
 
 // isOptionalProvider reports whether a provider was extracted as an optional
