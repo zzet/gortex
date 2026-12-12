@@ -223,6 +223,12 @@ func outgoingEndpointFilesOf(g graph.Store, graphPaths []string) []string {
 			}
 		}
 	}
+	return outgoingEndpointFilesOfIDs(g, ids)
+}
+
+// outgoingEndpointFilesOfIDs is outgoingEndpointFilesOf for node ids a window
+// site already holds.
+func outgoingEndpointFilesOfIDs(g graph.Store, ids []string) []string {
 	if len(ids) == 0 {
 		return nil
 	}

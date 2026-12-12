@@ -5665,7 +5665,13 @@ func (idx *Indexer) indexFile(
 		if legacyPath != "" {
 			replaced = append(replaced, legacyPath)
 		}
-		replaced = append(replaced, outgoingEndpointFilesOf(idx.graph, replaced)...)
+		priorIDs := append(make([]string, 0, len(priorNodes)+len(legacyIDs)), legacyIDs...)
+		for _, node := range priorNodes {
+			if node != nil && node.ID != "" {
+				priorIDs = append(priorIDs, node.ID)
+			}
+		}
+		replaced = append(replaced, outgoingEndpointFilesOfIDs(idx.graph, priorIDs)...)
 		endReplace = idx.structuralReplace.begin(replaced...)
 		idx.invalidateGoModuleSourceStamp(relPath)
 		var npmConsumers, batchRenamed []string
