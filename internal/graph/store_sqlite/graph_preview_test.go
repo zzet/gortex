@@ -288,6 +288,24 @@ func TestReadGraphPreviewTopExclusionRanksVisibleNodes(t *testing.T) {
 	}
 }
 
+func TestReadGraphPreviewTopEdgeBatchPlan(t *testing.T) {
+	s := previewFixture(t)
+	for _, filter := range []string{" AND e.cross_repo != 0", " AND e.cross_repo = 0"} {
+		for _, sources := range []int{500, 100} {
+			query := graphPreviewEdgesSQL("e.cross_repo", filter, sources, 1600)
+			args := make([]any, sources+1600+2)
+			args[0], args[len(args)-1] = 0, 100_000
+			for i := 1; i < len(args)-1; i++ {
+				args[i] = fmt.Sprintf("id%d", i)
+			}
+			plan := sqliteExplainPlan(t, s.db, query, args...)
+			if !strings.Contains(plan, "from_id=?") || strings.Contains(plan, "to_id=?") {
+				t.Fatalf("expected source seeks for %d sources%s: %s", sources, filter, plan)
+			}
+		}
+	}
+}
+
 // The ranked reader's degree aggregation must probe the visible nodes through
 // an endpoint index, never fall back to the (from,to) pair-probe autoindex.
 func TestReadGraphPreviewTopRankPlan(t *testing.T) {

@@ -12,8 +12,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// graphPreviewNodePredicate renders the repo/kind scope as a WHERE suffix for
-// the nodes table (leading space included when non-empty), plus its arguments.
 // graphPreviewRankSQL is the degree ranking: one row per node with its
 // full-corpus degree, every stored edge at it in either direction. With a
 // visible set (preview_visible) only those nodes are ranked, but every edge at
@@ -30,6 +28,18 @@ func graphPreviewRankSQL(visible bool) string {
 	return `SELECT id, SUM(c) AS deg FROM (` + leg(`from_id`) + ` UNION ALL ` + leg(`to_id`) + `) GROUP BY id`
 }
 
+// Each batch owns disjoint sources but repeats every destination. Unary +
+// keeps SQLite from probing the same high-degree destinations in each batch.
+// Preserve destination-index order at the edge cap and bound the sorter.
+func graphPreviewEdgesSQL(flagExpr, crossFilter string, sources, targets int) string {
+	return `SELECT e.from_id, e.to_id, ` + flagExpr + ` FROM edges e
+		WHERE e.view_gen = ?1 AND e.from_id IN (?` + strings.Repeat(",?", sources-1) + `)
+		AND +e.to_id IN (?` + strings.Repeat(",?", targets-1) + `)` + crossFilter + `
+		ORDER BY +e.to_id, e.kind, e.id LIMIT ?`
+}
+
+// graphPreviewNodePredicate renders the repo/kind scope as a WHERE suffix for
+// the nodes table (leading space included when non-empty), plus its arguments.
 func graphPreviewNodePredicate(scope graph.PreviewScope) (string, []any) {
 	var b strings.Builder
 	var args []any
@@ -374,7 +384,6 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 		if includeCalls {
 			flagExpr = `(e.cross_repo != 0) + 2 * (e.kind = 'calls')`
 		}
-		toMarks := strings.Repeat(",?", len(ids)-1)
 		toArgs := make([]any, 0, len(ids))
 		for _, id := range ids {
 			toArgs = append(toArgs, id)
@@ -386,14 +395,14 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 					return previewErr(err)
 				}
 				part := ids[start:min(start+chunk, len(ids))]
-				args := make([]any, 0, len(part)+len(toArgs)+1)
+				args := make([]any, 0, len(part)+len(toArgs)+2)
 				args = append(args, s.viewGen)
 				for _, id := range part {
 					args = append(args, id)
 				}
 				args = append(args, toArgs...)
-				rows, err := tx.QueryContext(buildCtx, `SELECT e.from_id, e.to_id, `+flagExpr+` FROM edges e
-					WHERE e.view_gen = ?1 AND e.from_id IN (?`+strings.Repeat(",?", len(part)-1)+`) AND e.to_id IN (?`+toMarks+`)`+crossFirst, args...)
+				args = append(args, maxSelectionEdges-accepted)
+				rows, err := tx.QueryContext(buildCtx, graphPreviewEdgesSQL(flagExpr, crossFirst, len(part), len(ids)), args...)
 				if err != nil {
 					return previewErr(err)
 				}
