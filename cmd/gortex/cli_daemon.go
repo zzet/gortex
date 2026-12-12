@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/zzet/gortex/internal/daemon"
@@ -173,9 +174,26 @@ func extractToolResult(resp []byte) (json.RawMessage, error) {
 	}
 	payload := json.RawMessage(res.Content[0].Text)
 	if res.IsError {
-		return nil, errors.New(res.Content[0].Text)
+		return nil, errors.New(toolErrorText(res.Content[0].Text))
 	}
 	return payload, nil
+}
+
+// toolErrorText is the CLI error text for a tool error. A typed not-found
+// body carries its "symbol not found: <id>" headline in message; the CLI
+// prints that headline as the first line and the body after it, so a script
+// that reads the first line of a not-found error sees the same headline for
+// the typed form as for the prose one. Every other error is unchanged.
+func toolErrorText(text string) string {
+	var body struct {
+		ErrorCode string `json:"error_code"`
+		Message   string `json:"message"`
+	}
+	if json.Unmarshal([]byte(text), &body) != nil || body.ErrorCode != string(gortexmcp.ErrCodeSymbolNotFound) ||
+		!strings.HasPrefix(body.Message, "symbol not found: ") || strings.ContainsAny(body.Message, "\r\n") {
+		return text
+	}
+	return body.Message + "\n" + text
 }
 
 // resolveExecutor decides where a CLI graph query runs. This Stage-1 slice

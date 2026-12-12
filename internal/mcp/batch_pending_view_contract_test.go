@@ -64,7 +64,7 @@ func TestBatchPendingViewsRequireCompleteDurableFrontier(t *testing.T) {
 				}
 				return syncBatchDirectory(path)
 			}}
-			res := callBatchEdit(t, s, map[string]any{"transaction_id": "pending-view-" + name, "edits": []any{
+			res := callBatchEdit(t, s, map[string]any{"commit_evidence": "v1", "transaction_id": "pending-view-" + name, "edits": []any{
 				map[string]any{"op": "edit_file", "path": a, "old_string": "func helper() {}", "new_string": "func helper() {}\nfunc BatchFirstAfter() {}"},
 				map[string]any{"op": "edit_file", "path": b, "old_string": "func SecondBefore() {}", "new_string": "func BatchSecondAfter() {}"},
 			}})
@@ -72,6 +72,9 @@ func TestBatchPendingViewsRequireCompleteDurableFrontier(t *testing.T) {
 			require.NoError(t, json.Unmarshal([]byte(readText(t, res)), &receipt))
 			require.GreaterOrEqual(t, writes, 2)
 			if rollback {
+				if res.Meta != nil {
+					require.NotContains(t, res.Meta.AdditionalFields, batchHandoffMeta)
+				}
 				require.Equal(t, "rolled_back", receipt.DiskStatus)
 				require.Equal(t, beforeA, readAtomicBatchFixture(t, a))
 				require.Equal(t, beforeB, readAtomicBatchFixture(t, b))
@@ -81,6 +84,10 @@ func TestBatchPendingViewsRequireCompleteDurableFrontier(t *testing.T) {
 			}
 			require.Equal(t, "committed", receipt.DiskStatus)
 			require.Equal(t, "pending", receipt.GraphStatus)
+			require.NotNil(t, res.Meta)
+			evidence := res.Meta.AdditionalFields[batchHandoffMeta].(*batchHandoff)
+			require.Len(t, evidence.Files, 2)
+			require.Equal(t, receipt.TransactionID, evidence.Transaction)
 			first, second := liveEntry(pendingFileProjections, a), liveEntry(pendingFileProjections, b)
 			require.NotNil(t, first, "durable batch bytes need a pending file view before the watcher finishes")
 			require.NotNil(t, second, "the complete durable frontier must publish together")
