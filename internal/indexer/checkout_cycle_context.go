@@ -138,6 +138,10 @@ func markPublicationPhaseAt(ctx context.Context, phase PublicationPhase, at time
 	if ctx == nil {
 		return
 	}
+	switch phase {
+	case PublicationExtracted, PublicationSemanticDone, PublicationPayloadFlushed, PublicationPublished:
+		attemptFrom(ctx).phase(phase, at)
+	}
 	PublicationStampsFrom(ctx).markAt(phase, at)
 	if record := phaseRecordFrom(ctx); record != nil {
 		record.MarkAt(phase, at)

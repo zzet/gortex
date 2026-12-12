@@ -41,6 +41,15 @@ func TestStatusStorageReportsTheStoreWAL(t *testing.T) {
 	require.NotNil(t, st, "a SQLite store must produce a storage block")
 	assert.Equal(t, &daemon.SymbolSearchErrorStatus{Cancelled: 1}, st.SymbolSearchErrors)
 	assert.Positive(t, st.DBBytes)
+	free, _, err := store.CompactStatsContext(t.Context())
+	require.NoError(t, err)
+	for range 2 {
+		sample := storageStatusFor(store).Freelist
+		require.NotNil(t, sample)
+		assert.Equal(t, free, sample.Bytes)
+		assert.Positive(t, sample.SampledAtUnixMS)
+		assert.Same(t, store.CachedFreelist(), sample)
+	}
 	assert.GreaterOrEqual(t, st.WALPendingFrames, int64(0), "the wal-index of a live store is readable")
 	wantEstimate, wantPending := store.CloseCheckpointEstimate()
 	assert.Equal(t, wantEstimate.Milliseconds(), st.CloseCheckpointEstimateMS)
@@ -80,6 +89,39 @@ func TestStatusWALReclaimAveragesAndDurations(t *testing.T) {
 	assert.Equal(t, 150.0, got.ReaderWaitAvgMS)
 	assert.Equal(t, int64(10000), got.BackoffMS)
 	assert.Equal(t, "readers_in_flight=2", got.LastReason)
+}
+
+func TestBuildReceiptStatusTextAndJSON(t *testing.T) {
+	var old daemon.StatusResponse
+	require.NoError(t, json.Unmarshal([]byte(`{"build_lane":{"open":true}}`), &old))
+	var buf bytes.Buffer
+	require.NoError(t, renderDaemonStatusTo(&buf, old, "text"))
+	assert.NotContains(t, buf.String(), "attempt #")
+	assert.Contains(t, buf.String(), "interactive WAL: counts unavailable")
+
+	attempt := indexer.BuildAttemptStatus{
+		BuildLaneRequest: indexer.BuildLaneRequest{AttemptID: 9, Kind: "poll", TargetID: "original", OriginalPriority: "background"},
+		Outcome:          "yielded",
+		YieldRequestedBy: &indexer.BuildLaneRequest{AttemptID: 10, TargetID: "other", Kind: "poll", PromotedBy: "selection", OriginalPriority: "background"},
+		Commit:           &indexer.BuildPayloadStatus{GenerationID: 27, BaseGeneration: 7, InputID: "identity", Phase: "extracted", CommittedStage: "reserved", RestartOf: 8},
+	}
+	st := daemon.StatusResponse{
+		BuildLane: &daemon.BuildLaneStatus{Open: true, RecentAttempts: []indexer.BuildAttemptStatus{attempt}, RefreshWAL: &daemon.RefreshWALStatus{Refused: 5, Retry: 3}},
+		Storage:   &daemon.StorageStatus{WALReclaim: &daemon.WALReclaimStatus{Resets: 4, ShrinkInPlaceResets: 4}},
+	}
+	buf.Reset()
+	require.NoError(t, renderDaemonStatusTo(&buf, st, "json"))
+	var decoded daemon.StatusResponse
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &decoded))
+	require.Equal(t, st.BuildLane, decoded.BuildLane)
+	assert.NotContains(t, buf.String(), `"route_commit"`)
+	assert.NotContains(t, buf.String(), `"continuation"`)
+	buf.Reset()
+	require.NoError(t, renderDaemonStatusTo(&buf, decoded, "text"))
+	for _, field := range []string{"attempt #9 poll target=original", "outcome=yielded", "requested yield: #10 poll target=other", "promoted_by=selection", "generation=27", "committed=reserved restart_of=#8", "interactive WAL: refused=5 retry=3", "in-place resets=4", "physical WAL reduction=", "db freelist: unknown"} {
+		assert.Contains(t, buf.String(), field)
+	}
+	assert.NotContains(t, buf.String(), "attempt #10")
 }
 
 // TestStatusBuildLaneNamesTheHolder pins the lane-holder rendering: a build

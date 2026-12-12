@@ -145,6 +145,8 @@ type storeCore struct {
 	// walReclaim holds the reclaim's counters (WALReclaimStats).
 	walReclaim walReclaimState
 	walPassive walPassiveState
+	// Last successful maintenance observation. Status must not issue PRAGMAs.
+	freelistSample atomic.Pointer[FreelistSample]
 	// walCopy is the reclaim copy's budget and counters (wal_copy_pause.go).
 	walCopy walCopyState
 	// walBound holds background writers at the write gate while the reclaim

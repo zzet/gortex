@@ -853,6 +853,7 @@ func (s *Store) CompactStats() (freeBytes, totalBytes int64) {
 	if err := s.db.QueryRow(`PRAGMA freelist_count`).Scan(&freePages); err != nil {
 		return 0, 0
 	}
+	s.noteFreelist(freePages * pageSize)
 	return freePages * pageSize, pageCount * pageSize
 }
 

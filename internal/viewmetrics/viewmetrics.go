@@ -109,6 +109,16 @@ var process = New()
 // Default returns the process-wide registry.
 func Default() *Registry { return process }
 
+// BindCounter validates a fixed label set once. Hot gate grants need not
+// build the same key on every admission while holding the scheduling lock.
+func BindCounter(name string, labels ...string) func() {
+	key, ok := seriesKey(name, kindCounter, labels)
+	if !ok {
+		panic("viewmetrics: invalid fixed counter: " + name)
+	}
+	return func() { process.addCounter(key, 1) }
+}
+
 // Count adds one to a counter series.
 func Count(name string, labels ...string) { process.Count(name, labels...) }
 
@@ -131,6 +141,20 @@ func Observe(name string, d time.Duration, labels ...string) { process.Observe(n
 // Read returns a snapshot of the process-wide registry.
 func Read() Snapshot { return process.Snapshot() }
 
+// CheckoutRefreshWALCounts reads only the two interactive retry series. A
+// daemon without the retry producer has no such family, not two zero counts.
+func CheckoutRefreshWALCounts() (refused, retry int64, available bool) {
+	const family = "views_checkout_refresh_wal_total"
+	refusedKey, ok := seriesKey(family, kindCounter, []string{"refused"})
+	if !ok {
+		return 0, 0, false
+	}
+	retryKey, _ := seriesKey(family, kindCounter, []string{"retry"})
+	process.mu.Lock()
+	defer process.mu.Unlock()
+	return process.counters[refusedKey], process.counters[retryKey], true
+}
+
 // Reset clears the process-wide registry. It is the test seam: a test that
 // asserts on emission resets first so it reads its own call's counts.
 func Reset() { process.Reset() }
@@ -146,6 +170,10 @@ func (r *Registry) Add(name string, delta int64, labels ...string) {
 	if !ok {
 		return
 	}
+	r.addCounter(key, delta)
+}
+
+func (r *Registry) addCounter(key string, delta int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.counters[key] += delta
