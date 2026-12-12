@@ -983,6 +983,18 @@ SELECT m.name FROM sqlite_schema AS m
 	for _, table := range payloadGenerationTables() {
 		swept[table] = struct{}{}
 	}
+	// repo_work_outstanding carries view_gen only for symmetry with the
+	// sidecars: only generation zero is ever written (a derived handle writes
+	// through the base handle), and retirement never targets generation zero,
+	// so the sweep has no rows of its to collect.
+	baseOnly := map[string]struct{}{"repo_work_outstanding": {}}
+	kept := carriers[:0]
+	for _, table := range carriers {
+		if _, ok := baseOnly[table]; !ok {
+			kept = append(kept, table)
+		}
+	}
+	carriers = kept
 	for _, table := range carriers {
 		if _, ok := swept[table]; !ok {
 			t.Fatalf("table %s carries view_gen but the payload sweep does not visit it", table)
