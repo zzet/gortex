@@ -47,3 +47,22 @@ edit:
 
 An explicit `edit.ack: local` or `edit.ack: full` keeps working as before, and
 any other value is still rejected at startup.
+
+## A source read of a symbol a pending edit removed returns a typed error
+
+Between an edit's ACK and its graph publication, a source read
+(`get_symbol_source`, or `read` with `operation:"source"`) of a declaration the
+edit removed used to return recoverable guidance marked as an error, with
+`condition`, `recoverable` and top-level `suggested_tools` keys and a message
+that did not name the id. It now returns a typed error:
+`error_code: symbol_not_found`, `message: symbol not found: <id>`, and `data`
+with `id`, `reason: removed by pending edit`, `suggested_tools` and, when
+there are candidates, `did_you_mean`. `isError` is unchanged. A client that
+matched `condition` on this reply must read `error_code` instead, and a client
+that reads only the first line of a not-found reply should first check whether
+the text is a JSON object and read its `message`. After the edit is published,
+the same read returns the plain `symbol not found: <id>` reply, as before.
+`get_symbol` is unchanged. In the CLI, `gortex node` and `gortex call` start
+the error message with the line `symbol not found: <id>` and put the JSON body
+after it. See
+[Reading a symbol that a pending edit removed](mcp.md#reading-a-symbol-that-a-pending-edit-removed).

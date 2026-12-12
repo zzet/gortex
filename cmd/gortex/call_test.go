@@ -59,6 +59,68 @@ func TestCall_NotFoundFreshnessKeepsErrorHeadline(t *testing.T) {
 	}
 }
 
+// A typed not-found (a source read of a symbol a pending edit removed) keeps
+// the "symbol not found: <id>" headline as the error's first line in every
+// output mode, through both `gortex call` and `gortex node`. The typed body
+// follows it unchanged, so nothing it carries is lost.
+func TestCLI_TypedNotFoundKeepsErrorHeadline(t *testing.T) {
+	repo := t.TempDir()
+	stub := startStubDaemon(t, []string{repo})
+	const id = "fixture/main.go::Before"
+	const headline = "symbol not found: " + id
+	const body = `{"error_code":"symbol_not_found","message":"` + headline + `","data":{"id":"` + id + `","reason":"removed by pending edit","suggested_tools":["get_file_summary","search_symbols"],"did_you_mean":["fixture/main.go::After"]}}`
+	setResult := func(text string) {
+		stub.mu.Lock()
+		stub.mcpResult = json.RawMessage(text)
+		stub.mcpToolError = true
+		stub.mu.Unlock()
+	}
+	callRead := func(t *testing.T, format string) error {
+		t.Helper()
+		cmd, output := newCallTestCmd(t)
+		callIndex = repo
+		callJSON = `{"operation":"source","target":{"symbol":"` + id + `"}}`
+		cmd.Flags().StringVar(&callFormat, "format", "json", "")
+		require.NoError(t, cmd.Flags().Set("format", format))
+		err := runCall(cmd, []string{"read"})
+		require.Empty(t, output.String(), "CLI failures stay on the error channel")
+		return err
+	}
+	requireHeadline := func(t *testing.T, err error) {
+		t.Helper()
+		require.Error(t, err)
+		first, details, ok := strings.Cut(err.Error(), "\n")
+		require.True(t, ok, "the details follow the headline: %q", err.Error())
+		require.Equal(t, headline, first)
+		require.JSONEq(t, body, details)
+	}
+	setResult(body)
+	for _, format := range []string{"json", "toon", "text", "gcx"} {
+		t.Run("call/"+format, func(t *testing.T) {
+			requireHeadline(t, callRead(t, format))
+		})
+	}
+	for _, format := range []string{"", "json", "toon", "gcx"} {
+		t.Run("node/"+format, func(t *testing.T) {
+			savedIndex, savedFormat, savedCallers, savedContext := nodeIndex, nodeFormat, nodeCallers, nodeContext
+			t.Cleanup(func() {
+				nodeIndex, nodeFormat, nodeCallers, nodeContext = savedIndex, savedFormat, savedCallers, savedContext
+			})
+			nodeIndex, nodeFormat, nodeCallers, nodeContext = repo, format, false, 3
+			output := &bytes.Buffer{}
+			cmd := &cobra.Command{Use: "node", RunE: runNode}
+			cmd.SetOut(output)
+			cmd.SetErr(output)
+			requireHeadline(t, runNode(cmd, []string{id}))
+			require.Empty(t, output.String(), "CLI failures stay on the error channel")
+		})
+	}
+	// Any other typed error keeps its body verbatim.
+	const other = `{"error_code":"file_view_pending","message":"source file view is pending for this read","retriable":true}`
+	setResult(other)
+	require.EqualError(t, callRead(t, "json"), other)
+}
+
 func TestCall_ReportsRepoLoadingRefusal(t *testing.T) {
 	original := callDaemonTool
 	t.Cleanup(func() { callDaemonTool = original })

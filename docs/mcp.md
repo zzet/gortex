@@ -665,6 +665,47 @@ not a watcher's debounced attempt:
   `acknowledgement` counts `reindex_wait` as `not_applicable`, with a null
   duration.
 
+### Reading a symbol that a pending edit removed
+
+An edit can remove a declaration (delete, rename, move) while the indexed graph
+still holds it, between the edit's ACK and its graph publication. A source read
+of that symbol (`get_symbol_source`, or `read` with `operation:"source"`) in
+that window returns a typed error: `isError:true` with one text block holding
+
+```json
+{"error_code":"symbol_not_found","message":"symbol not found: <id>",
+ "data":{"id":"<id>","reason":"removed by pending edit",
+         "suggested_tools":["get_file_summary","search_symbols"],
+         "did_you_mean":["<candidate id>"]}}
+```
+
+The typed form appears when all of these hold: the edited file's view is live
+and matches the bytes on disk, that view no longer has the id, and the indexed
+graph still holds the exact id in that file within the caller's scope. The
+check reads the indexed graph under the request's own deadline, so a busy store
+makes it slower but does not change the answer. `did_you_mean` lists up to five
+nearby ids (after a rename it includes the new name) and is left out when there
+are none. The error is not retriable. A JSON body may also carry a `freshness`
+block; other output formats return the same body, because errors are not
+re-encoded.
+
+Every other definite miss is the plain one: an `isError` text reply whose
+first line is `symbol not found: <id>`, optionally followed on that line by
+` — did you mean: <ids>`. That covers a read after the edit is published, an id
+that never existed, a symbol outside the caller's scope, and a pending removal
+the server could not confirm because the indexed graph could not be read. (A
+read whose file view could not be built in time gets the retriable
+`file_view_pending` refusal instead; it is not an absence.) Treat both forms as
+the same definite absence: check `error_code` when the text is a JSON object,
+otherwise check the first line. `get_symbol` reports the same removal as
+non-error guidance (`condition:"symbol_not_found"`, `recoverable:true`), as it
+does for its plain miss.
+
+CLI verbs (`gortex node`, `gortex call`) start the error message with the line
+`symbol not found: <id>` for both forms, in every output format. The plain
+form may add its ` — did you mean` suffix on that line; the typed form puts its
+JSON body on the next line.
+
 ## Agent-optimized (token efficiency)
 
 | Tool | Description |
