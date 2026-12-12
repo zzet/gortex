@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -128,9 +127,10 @@ func (f *freshReplaceFixture) callers(t *testing.T) *mcplib.CallToolResult {
 	return res
 }
 
-// assertNoFreshTornRead holds both invariants: a reader never sees the empty
-// middle of a replacement, and an answer whose own label is pending or
-// incomplete never claims fresh. A typed retriable refusal is allowed.
+// assertNoFreshTornRead holds the invariant: a fresh relation read never sees
+// the empty middle of a replacement. A typed retriable refusal is allowed.
+// (fresh:true beside graph_freshness:pending is the documented contract:
+// fresh certifies the view wait, graph_freshness labels the relations.)
 func assertNoFreshTornRead(t *testing.T, res *mcplib.CallToolResult) {
 	t.Helper()
 	text := resultText(res)
@@ -141,30 +141,6 @@ func assertNoFreshTornRead(t *testing.T, res *mcplib.CallToolResult) {
 	body, err := sharedReceiptJSONBody(res)
 	require.NoError(t, err, text)
 	require.NotContains(t, string(body["caveat"]), "possible_extraction_gap", "the read saw main.go evicted: %s", text)
-	for _, block := range []map[string]any{freshnessBlock(t, body["freshness"]), metaFreshness(res)} {
-		if block["fresh"] != true {
-			continue
-		}
-		require.NotContains(t, []any{"pending", "failed"}, block["graph_freshness"], "fresh beside a pending label: %s", text)
-		require.NotEqual(t, false, block["complete"], "fresh beside complete:false: %s", text)
-	}
-}
-
-func freshnessBlock(t *testing.T, raw json.RawMessage) map[string]any {
-	t.Helper()
-	var block map[string]any
-	if len(raw) > 0 {
-		require.NoError(t, json.Unmarshal(raw, &block))
-	}
-	return block
-}
-
-func metaFreshness(res *mcplib.CallToolResult) map[string]any {
-	if res.Meta == nil {
-		return nil
-	}
-	block, _ := res.Meta.AdditionalFields["freshness"].(map[string]any)
-	return block
 }
 
 // Given a re-index of main.go held between the eviction of its rows and their
@@ -297,45 +273,4 @@ func TestRetryFreshReadReplacedReplaysOnceThenRefuses(t *testing.T) {
 		require.Contains(t, resultText(res), string(ErrCodeFileViewPending))
 		require.Equal(t, 2, calls)
 	}
-}
-
-func TestFreshClaimYieldsToPendingLabel(t *testing.T) {
-	for name, label := range map[string]map[string]any{
-		"pending":    {"graph_freshness": "pending"},
-		"failed":     {"graph_freshness": "failed"},
-		"incomplete": {"complete": false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			fields := map[string]any{"fresh": true, "waited_ms": int64(0)}
-			reconcileFreshAgainst(fields, label)
-			require.Equal(t, false, fields["fresh"])
-			require.NotEmpty(t, fields["fresh_reason"])
-		})
-	}
-	kept := map[string]any{"fresh": true, "graph_freshness": "unknown"}
-	reconcileFreshClaim(kept)
-	require.Equal(t, true, kept["fresh"], "a source view's unknown graph label is not a pending one")
-	reason := map[string]any{"fresh": true, "fresh_reason": "route_withdrawn", "graph_freshness": "pending"}
-	reconcileFreshClaim(reason)
-	require.Equal(t, false, reason["fresh"])
-	require.Equal(t, "route_withdrawn", reason["fresh_reason"], "an existing reason is kept")
-
-	// The tier rider merged into a block that already claims fresh.
-	res := decorateResultWithFreshness(mcplib.NewToolResultText(`{"edges":[],"freshness":{"fresh":true,"waited_ms":0}}`),
-		map[string]any{"graph_freshness": "pending", "complete": false, "pending_files": []string{"main.go"}})
-	body, err := sharedReceiptJSONBody(res)
-	require.NoError(t, err)
-	block := freshnessBlock(t, body["freshness"])
-	require.Equal(t, false, block["fresh"])
-	require.Equal(t, freshReasonGraphPending, block["fresh_reason"])
-
-	// Meta: a fresh claim merged onto a pending label, and the reverse.
-	meta := mergeFreshnessResultMeta(mergeFreshnessResultMeta(mcplib.NewToolResultText("x"), map[string]any{"graph_freshness": "pending"}), map[string]any{"fresh": true})
-	require.Equal(t, false, metaFreshness(meta)["fresh"])
-
-	// The view rider's claim is checked against every channel's label.
-	gcx := answerFreshnessLabel(nil, "GCX1 tool=get_callers graph_freshness=pending\nrows", nil)
-	require.Equal(t, "pending", gcx["graph_freshness"])
-	line := answerFreshnessLabel(nil, "relations: pending (1 files)\nbody", nil)
-	require.Equal(t, "pending", line["graph_freshness"])
 }

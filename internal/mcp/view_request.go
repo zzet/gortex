@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	wire "github.com/gortexhq/gcx-go"
 	"github.com/mark3labs/mcp-go/mcp"
 	"go.uber.org/zap"
 
@@ -2571,24 +2570,16 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 	// the whole read is over and the pin is still held.
 	s.markBaseCorpusChange(view)
 	fields := viewRiderFields(view)
-	text, ok := singleTextContent(res)
-	var asObj map[string]any
-	if ok && text != "" && !strings.HasPrefix(text, wire.Tag) {
-		if json.Unmarshal([]byte(text), &asObj) != nil {
-			asObj = nil
-		}
-	}
-	// The wait's fresh claim is about the moment before the handler; the
-	// answer's tier label was read after it. Every channel says the same.
-	reconcileFreshAgainst(fields, answerFreshnessLabel(res, text, asObj))
 	res = mergeFreshnessResultMeta(res, fields)
+	text, ok := singleTextContent(res)
 	if !ok || text == "" {
 		return res
 	}
 	if body, isGCX := injectGCXHeaderMeta(text, fields); isGCX {
 		return rebuildTextResult(res, body)
 	}
-	if asObj == nil {
+	var asObj map[string]any
+	if json.Unmarshal([]byte(text), &asObj) != nil {
 		return res
 	}
 	rider, _ := asObj["freshness"].(map[string]any)
@@ -2598,7 +2589,6 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 	for name, value := range fields {
 		rider[name] = value
 	}
-	reconcileFreshClaim(rider)
 	asObj["freshness"] = rider
 	body, err := json.Marshal(asObj)
 	if err != nil {
