@@ -210,7 +210,7 @@ func TestEnrichBash_ReadIndexableNotYetIndexed_Advises(t *testing.T) {
 // Mirrors the Read path.
 func TestHookSearchScope_VendoredSingleFile_NonSource(t *testing.T) {
 	stubFileIndexScope(t, fileIndexStatus{NeverIndexable: true, Tracked: true, ProbeOK: true})
-	v := hookSearchScope("/repo", map[string]any{"path": "node_modules/foo/bar.js"})
+	v := newHookRepoLookup().searchScope("/repo", map[string]any{"path": "node_modules/foo/bar.js"})
 	if v != searchScopeNonSource {
 		t.Fatalf("vendored single-file scope should be NonSource, got %v", v)
 	}
@@ -219,7 +219,7 @@ func TestHookSearchScope_VendoredSingleFile_NonSource(t *testing.T) {
 // Re-include parity with Read.
 func TestHookSearchScope_ReincludedVendoredSingleFile_Indexed(t *testing.T) {
 	stubFileIndexScope(t, fileIndexStatus{Indexed: true, Count: 3, Tracked: true, ProbeOK: true})
-	v := hookSearchScope("/repo", map[string]any{"path": "node_modules/foo/bar.js"})
+	v := newHookRepoLookup().searchScope("/repo", map[string]any{"path": "node_modules/foo/bar.js"})
 	if v != searchScopeIndexed {
 		t.Fatalf("re-included indexed single-file scope should be Indexed, got %v", v)
 	}
@@ -228,7 +228,7 @@ func TestHookSearchScope_ReincludedVendoredSingleFile_Indexed(t *testing.T) {
 // The non-vendored half.
 func TestHookSearchScope_NeverIndexableSingleFile_NonSource(t *testing.T) {
 	stubFileIndexScope(t, fileIndexStatus{NeverIndexable: true, Tracked: true, ProbeOK: true})
-	v := hookSearchScope("/repo", map[string]any{"path": "web/app.min.js"})
+	v := newHookRepoLookup().searchScope("/repo", map[string]any{"path": "web/app.min.js"})
 	if v != searchScopeNonSource {
 		t.Fatalf("unindexable single-file scope should be NonSource, got %v", v)
 	}
@@ -238,7 +238,7 @@ func TestHookSearchScope_NeverIndexableSingleFile_NonSource(t *testing.T) {
 // pattern probe run on different transports, so one failing is not proof.
 func TestHookSearchScope_SingleFileProbeUnavailable_Unproven(t *testing.T) {
 	stubFileIndexScope(t, fileIndexStatus{Unreached: true})
-	v := hookSearchScope("/repo", map[string]any{"path": "pkg/a.go"})
+	v := newHookRepoLookup().searchScope("/repo", map[string]any{"path": "pkg/a.go"})
 	if v != searchScopeUnproven {
 		t.Fatalf("no-verdict single-file scope should stay Unproven, got %v", v)
 	}
@@ -254,7 +254,7 @@ func TestHookSearchScope_SkippedFileIsNonSourceDespiteItsNode(t *testing.T) {
 		Tracked:        true,
 		ProbeOK:        true,
 	})
-	if v := hookSearchScope("/repo", map[string]any{"path": "internal/generated/huge.go"}); v != searchScopeNonSource {
+	if v := newHookRepoLookup().searchScope("/repo", map[string]any{"path": "internal/generated/huge.go"}); v != searchScopeNonSource {
 		t.Fatalf("a file the walk rejected is NonSource even though the graph names it, got %v", v)
 	}
 }
@@ -264,7 +264,7 @@ func TestHookSearchScope_SkippedFileIsNonSourceDespiteItsNode(t *testing.T) {
 // for any file the graph holds.
 func TestHookSearchScope_SymbollessSingleFile_Indexed(t *testing.T) {
 	stubFileIndexScope(t, fileIndexStatus{Symbolless: true, Tracked: true, ProbeOK: true})
-	if v := hookSearchScope("/repo", map[string]any{"path": "pkg/doc.go"}); v != searchScopeIndexed {
+	if v := newHookRepoLookup().searchScope("/repo", map[string]any{"path": "pkg/doc.go"}); v != searchScopeIndexed {
 		t.Fatalf("symbol-free single-file scope should be Indexed for the search doors, got %v", v)
 	}
 }
@@ -297,7 +297,7 @@ func TestGrepAndGlob_SymbollessSingleFile_DenyNamesTextSearch(t *testing.T) {
 func TestHookSearchScope_ProvenEmptyDirectory_NonSource(t *testing.T) {
 	stubScopeTracked(t, false, true)
 	dir := t.TempDir()
-	if v := hookSearchScope(dir, map[string]any{"path": "node_modules/dpack"}); v != searchScopeNonSource {
+	if v := newHookRepoLookup().searchScope(dir, map[string]any{"path": "node_modules/dpack"}); v != searchScopeNonSource {
 		t.Fatalf("proven-empty directory scope should be NonSource, got %v", v)
 	}
 }
@@ -318,7 +318,7 @@ func TestGrepAndGlob_ProvenEmptyDirectory_Silent(t *testing.T) {
 func TestHookSearchScope_UnprovableDirectory_Unproven(t *testing.T) {
 	stubScopeTracked(t, false, false)
 	dir := t.TempDir()
-	if v := hookSearchScope(dir, map[string]any{"path": "node_modules/dpack"}); v != searchScopeUnproven {
+	if v := newHookRepoLookup().searchScope(dir, map[string]any{"path": "node_modules/dpack"}); v != searchScopeUnproven {
 		t.Fatalf("unprovable directory scope should stay Unproven, got %v", v)
 	}
 }
@@ -327,7 +327,7 @@ func TestHookSearchScope_UnprovableDirectory_Unproven(t *testing.T) {
 func TestHookSearchScope_TrackedDirectory_Indexed(t *testing.T) {
 	stubScopeTracked(t, true, true)
 	dir := t.TempDir()
-	if v := hookSearchScope(dir, map[string]any{"path": filepath.Base(dir)}); v != searchScopeIndexed {
+	if v := newHookRepoLookup().searchScope(dir, map[string]any{"path": filepath.Base(dir)}); v != searchScopeIndexed {
 		t.Fatalf("tracked directory scope should be Indexed, got %v", v)
 	}
 }

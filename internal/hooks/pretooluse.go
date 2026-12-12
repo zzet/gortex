@@ -540,25 +540,27 @@ func enrich(input HookInput, port int) enrichResult {
 }
 
 func enrichWithProbe(input HookInput, port int, probe fileScopeProbe) enrichResult {
-	// The configured registry bounds normal redirects. It does not enumerate
-	// automatic linked checkouts, so an outside-root candidate may still
-	// establish recovery from its exact file probe, without expanding ordinary
-	// enforcement. Gortex MCP calls are not repo-scoped by this gate.
-	if !isGortexMCPToolName(input.ToolName) &&
-		!hookCallTargetsTrackedRepo(input.ToolName, input.ToolInput, input.CWD) {
-		return outsideConfiguredReadOnlyRecovery(input, probe)
+	var lookup hookRepoLookup
+	// Normal redirects cover configured roots and their linked worktrees.
+	// An outside-family candidate can still establish read-only recovery from
+	// its exact file probe. Gortex MCP calls have their own scoping.
+	if !isGortexMCPToolName(input.ToolName) {
+		lookup.repos = hookTrackedReposFn()
+		if !lookup.targetsTrackedRepo(input.ToolName, input.ToolInput, input.CWD) {
+			return lookup.outsideConfiguredReadOnlyRecovery(input, probe)
+		}
 	}
 	switch input.ToolName {
 	case "Read":
-		return enrichReadWithProbe(input.ToolInput, input.CWD, probe)
+		return lookup.enrichRead(input.ToolInput, input.CWD, probe)
 	case "Grep":
-		return enrichGrep(input.ToolInput, port, input.CWD)
+		return lookup.enrichGrep(input.ToolInput, input.CWD)
 	case "Glob":
-		return enrichGlob(input.ToolInput, input.CWD)
+		return lookup.enrichGlob(input.ToolInput, input.CWD)
 	case "Task":
 		return enrichTask(input.ToolInput, port)
 	case "Bash":
-		return enrichBashWithProbe(input.ToolInput, input.CWD, probe)
+		return lookup.enrichBash(input.ToolInput, input.CWD, probe)
 	case "Edit":
 		return enrichEditWithProbe(input.ToolInput, input.CWD, probe)
 	case "Write":
@@ -577,6 +579,10 @@ func enrichRead(toolInput map[string]any, cwd string) enrichResult {
 }
 
 func enrichReadWithProbe(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
+	return newHookRepoLookup().enrichRead(toolInput, cwd, probe)
+}
+
+func (lookup *hookRepoLookup) enrichRead(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
 	filePath, ok := toolInput["file_path"].(string)
 	if !ok || filePath == "" {
 		return enrichResult{}
@@ -594,16 +600,15 @@ func enrichReadWithProbe(toolInput map[string]any, cwd string, probe fileScopePr
 	if st.Loading {
 		return enrichResult{context: repoLoadingNativeAllowance(st.LoadingRepo)}
 	}
-	// A file in a linked worktree the session is not working in is served by
-	// that worktree's view, not the one graph tools default to (#820).
-	wtRoot := foreignWorktreeRoot(cwd, filePath)
+	wtRoot := lookup.worktreeRemedyRoot(cwd, filePath)
 
 	// If the file is indexed, BLOCK the read and provide graph alternatives.
 	if st.Indexed {
+		outline := readOutlineEvidence(cwd, filePath, lookup.fileSummaryQuery(cwd, filePath, wtRoot))
 		if wtRoot != "" {
 			return enrichResult{
 				deny:   true,
-				reason: worktreeReadDeny(filePath, wtRoot, st) + readOutlineEvidence(cwd, filePath),
+				reason: worktreeReadDeny(filePath, wtRoot, st) + outline,
 			}
 		}
 		var reason strings.Builder
@@ -617,7 +622,7 @@ func enrichReadWithProbe(toolInput map[string]any, cwd string, probe fileScopePr
 		// makes the caller spend its next turn asking for what the hook can
 		// already see. The outline is additive: with no answer the deny reads
 		// exactly as it did before.
-		reason.WriteString(readOutlineEvidence(cwd, filePath))
+		reason.WriteString(outline)
 
 		return enrichResult{
 			deny:   true,
@@ -723,29 +728,37 @@ func enrichGrep(toolInput map[string]any, _ int, cwdArg ...string) enrichResult 
 	if len(cwdArg) > 0 {
 		cwd = cwdArg[0]
 	}
+	return newHookRepoLookup().enrichGrep(toolInput, cwd)
+}
+
+func (lookup *hookRepoLookup) enrichGrep(toolInput map[string]any, cwd string) enrichResult {
 	pattern, _ := toolInput["pattern"].(string)
 	if pattern == "" {
 		return enrichResult{}
 	}
-	switch hookSearchScope(cwd, toolInput) {
-	case searchScopeNonSource:
+	verdict := lookup.searchScope(cwd, toolInput)
+	if verdict == searchScopeNonSource {
 		// The search is confined to docs or config. Neither the deny nor the
 		// "do not Grep indexed source" advisory is true of it, and the graph
 		// surface both point at has no answer for it either.
 		return enrichResult{}
-	case searchScopeIndexed:
+	}
+	scope, _ := toolInput["path"].(string)
+	root := lookup.worktreeRemedyRoot(cwd, scope)
+	if verdict == searchScopeIndexed {
 		reason := formatTrackedSearchDeny("Grep", pattern)
-		if scope, _ := toolInput["path"].(string); strings.TrimSpace(scope) != "" {
-			if root := foreignWorktreeRoot(cwd, scope); root != "" {
-				reason = worktreeSearchDeny("Grep", pattern, root)
-			}
+		if root != "" {
+			reason = worktreeSearchDeny("Grep", pattern, root)
 		}
 		return enrichResult{
 			deny:   true,
 			reason: reason,
 		}
 	}
-	return probeSymbolPattern("Grep", pattern, cwd, defaultGrepGuidance())
+	if root != "" {
+		cwd = root
+	}
+	return withWorktreeView(probeSymbolPattern("Grep", pattern, cwd, defaultGrepGuidance()), root)
 }
 
 // searchScopeVerdict is what a Grep/Glob scope resolves to. The three states
@@ -760,9 +773,9 @@ const (
 	searchScopeNonSource
 )
 
-// hookSearchScope classifies what a Grep/Glob call actually searches, from its
+// searchScope classifies what a Grep/Glob call actually searches, from its
 // `path` scope plus (for Grep) the `type` / `glob` filters that narrow it.
-func hookSearchScope(cwd string, toolInput map[string]any) searchScopeVerdict {
+func (lookup *hookRepoLookup) searchScope(cwd string, toolInput map[string]any) searchScopeVerdict {
 	if searchRestrictedToNonSource(toolInput) {
 		return searchScopeNonSource
 	}
@@ -800,8 +813,9 @@ func hookSearchScope(cwd string, toolInput map[string]any) searchScopeVerdict {
 		return searchScopeUnproven
 	}
 
-	// A directory scope. scopeTrackedFn reports whether it holds indexed
-	// source, and separately whether it could tell.
+	if scope == "" {
+		scope = cwd
+	}
 	hasSource, probeOK := scopeTrackedFn(cwd, scope)
 	switch {
 	case hasSource:
@@ -1133,8 +1147,8 @@ const readOutlineHeader = "\nSymbols indexed in this file:\n"
 // or "" when the daemon cannot answer inside readOutlineTimeout. Degrading to
 // "" rather than to a half-formatted section keeps the daemon-less deny byte
 // for byte what it has always been.
-func readOutlineEvidence(cwd, filePath string) string {
-	summary, ok := fileOutlineWithin(cwd, filePath, readOutlineTimeout)
+func readOutlineEvidence(cwd, filePath string, query hookFileQuery) string {
+	summary, ok := fileOutlineWithin(cwd, filePath, query, readOutlineTimeout)
 	if !ok || summary == nil {
 		return ""
 	}
@@ -1152,7 +1166,7 @@ func readOutlineEvidence(cwd, filePath string) string {
 // its own. daemonFileSummaryRaw's socket deadline is sized for the indexed
 // check that gates the deny; this call happens after that verdict, so it gets
 // a budget the caller never waits on.
-func fileOutlineWithin(cwd, filePath string, timeout time.Duration) (*hookFileSummary, bool) {
+func fileOutlineWithin(cwd, filePath string, query hookFileQuery, timeout time.Duration) (*hookFileSummary, bool) {
 	type outlineResult struct {
 		summary *hookFileSummary
 		ok      bool
@@ -1162,7 +1176,7 @@ func fileOutlineWithin(cwd, filePath string, timeout time.Duration) (*hookFileSu
 	probe := fileSummaryFn
 	done := make(chan outlineResult, 1)
 	go func() {
-		summary, ok := probe(cwd, filePath)
+		summary, ok := probe(cwd, filePath, &query)
 		done <- outlineResult{summary: summary, ok: ok}
 	}()
 	select {
@@ -1339,37 +1353,45 @@ func fileIndexStatusFromCoverage(result daemon.FileCoverageResult) fileIndexStat
 	return st
 }
 
-// daemonFileSummaryRaw resolves filePath to its tracked-repo root, asks the
-// daemon's get_file_summary tool over the AF_UNIX MCP channel, and returns
-// the raw tools/call response frame. ok=false on any failure (relative path
-// with no cwd, outside every tracked repo, daemon unreachable, socket error).
-// The graph keys files by their repo-relative path, so the absolute path is
-// resolved against its tracked-repo root and the root-relative path is what
-// gets queried (with the handshake CWD set to that root for scoping).
-//
-// Shared by the PreToolUse file-indexed probe (fileIndexedViaDaemon) and the
-// PostToolUse enrichment (fileSummaryViaDaemon) so both stay on the daemon
-// socket — the HTTP :8765 /api/graph/* API they used to hit was removed when
-// the web surface migrated to the daemon (#241).
-func daemonFileSummaryRaw(cwd, filePath string) ([]byte, bool) {
-	abs := filePath
-	if !filepath.IsAbs(abs) {
-		if cwd == "" {
-			return nil, false
-		}
-		abs = filepath.Join(cwd, abs)
-	}
+type hookFileQuery struct {
+	root string
+	path string
+}
 
-	root := repoRootForFile(abs)
+// fileSummaryQuery prepares the repo-relative path for get_file_summary.
+// When called after the scope gate, it reuses that event's family lookup.
+func (lookup *hookRepoLookup) fileSummaryQuery(cwd, filePath, viewRoot string) hookFileQuery {
+	abs, ok := hookAbsScopePath(filePath, cwd)
+	if !ok {
+		return hookFileQuery{}
+	}
+	_, root := lookup.resolve(abs)
 	if root == "" {
-		return nil, false // outside every tracked repo → not indexed
+		return hookFileQuery{}
+	}
+	if viewRoot != "" {
+		root = viewRoot
+	}
+	if checkout := lookup.checkouts[abs]; checkout.commonDir != "" && checkout.root == root {
+		abs = checkout.physicalPath
+	}
+	if !hasPathPrefix(abs, root) {
+		return hookFileQuery{}
 	}
 	rel, err := filepath.Rel(root, abs)
 	if err != nil {
+		return hookFileQuery{}
+	}
+	return hookFileQuery{root: root, path: rel}
+}
+
+// daemonFileSummaryRaw asks get_file_summary over the daemon's MCP socket.
+// The handshake CWD selects the checkout view.
+func daemonFileSummaryRaw(query hookFileQuery) ([]byte, bool) {
+	if query.root == "" {
 		return nil, false
 	}
-
-	client, err := daemon.Dial(hookMCPHandshake(root))
+	client, err := daemon.Dial(hookMCPHandshake(query.root))
 	if err != nil {
 		return nil, false
 	}
@@ -1382,7 +1404,7 @@ func daemonFileSummaryRaw(cwd, filePath string) ([]byte, bool) {
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name":      "get_file_summary",
-			"arguments": map[string]any{"path": rel, "format": "json"},
+			"arguments": map[string]any{"path": query.path, "format": "json"},
 		},
 	})
 	if err != nil {
@@ -1429,24 +1451,20 @@ func cachedDaemonStatus() (*daemon.StatusResponse, error) {
 	return statusCacheVal, statusCacheErr
 }
 
-// repoRootForFile returns the tracked-repo root that contains abs (longest
-// match wins for nested repos), or "" when no tracked repo owns it.
+// repoRootForFile returns the longest configured root containing abs, or its
+// actual checkout root when abs belongs to a tracked family by Git metadata.
 //
 // TODO(hook-local altitude): this hand-rolls a subset of the MCP server's
 // resolveFilePath (abs → repo-relative key) because get_file_summary does no
 // path resolution of its own — it looks the path up verbatim in the graph's
-// by-file index. It is also symlink-naive (no EvalSymlinks) where
-// resolveFilePath enforces the SECURITY.md repo-confinement guard, and yields
-// a bare repo-relative path that can diverge from the graph key in multi-repo
-// mode. The deeper fix is to route get_file_summary's path through
+// by-file index. The configured root lookup is lexical, and the bare
+// repo-relative path can diverge from the graph key in multi-repo mode. The
+// deeper fix is to route get_file_summary's path through
 // resolveFilePath server-side and have the hook forward {cwd, file_path}
 // verbatim — left to the maintainer as it touches a shared handler.
 func repoRootForFile(abs string) string {
-	repo, ok := trackedRepoForPath(abs)
-	if !ok {
-		return ""
-	}
-	return repo.Path
+	_, root := newHookRepoLookup().resolve(abs)
+	return root
 }
 
 // enrichBash classifies the Bash command and routes codebase-search shapes
@@ -1460,11 +1478,19 @@ func enrichBash(toolInput map[string]any, cwd string) enrichResult {
 }
 
 func enrichBashWithProbe(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
+	return newHookRepoLookup().enrichBash(toolInput, cwd, probe)
+}
+
+func (lookup *hookRepoLookup) enrichBash(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
 	cmd, _ := toolInput["command"].(string)
 	if cmd == "" {
 		return enrichResult{}
 	}
-	return enrichBashCommand(cmd, cwd, probe, 0, time.Time{})
+	return lookup.enrichBashCommand(cmd, cwd, probe, 0, time.Time{})
+}
+
+func enrichBashCommand(cmd, cwd string, probe fileScopeProbe, depth int, deadline time.Time) enrichResult {
+	return newHookRepoLookup().enrichBashCommand(cmd, cwd, probe, depth, deadline)
 }
 
 // maxBashCommand bounds shell scanning before the inline-Python budgets
@@ -1482,11 +1508,11 @@ const maxBashCommand = 256 << 10
 // analysis with its own budget, starting after command scanning. A zero deadline
 // gives each part its own; a nested command gets the deadline of the
 // command it is nested in.
-func enrichBashCommand(cmd, cwd string, probe fileScopeProbe, depth int, deadline time.Time) enrichResult {
+func (lookup *hookRepoLookup) enrichBashCommand(cmd, cwd string, probe fileScopeProbe, depth int, deadline time.Time) enrichResult {
 	if len(cmd) > maxBashCommand {
 		return enrichResult{}
 	}
-	r := enrichBashShapes(cmd, cwd, probe, deadline)
+	r := lookup.enrichBashShapes(cmd, cwd, probe, deadline)
 	if r.deny {
 		return r
 	}
@@ -1503,7 +1529,7 @@ func enrichBashCommand(cmd, cwd string, probe fileScopeProbe, depth int, deadlin
 	if depth == 0 {
 		nested = nestedCommands(shells, scripts, dirs, cwd)
 	}
-	r = enrichBashExtra(r, cwd, probe, deadline, scripts, shells, dirs, nested)
+	r = lookup.enrichBashExtra(r, cwd, probe, deadline, scripts, shells, dirs, nested)
 	if depth > 0 {
 		return r
 	}
@@ -1515,7 +1541,7 @@ func enrichBashCommand(cmd, cwd string, probe fileScopeProbe, depth int, deadlin
 
 // enrichBashExtra answers what the shapes cannot see: os.open, scripts
 // behind a wrapper and the nested commands.
-func enrichBashExtra(r enrichResult, cwd string, probe fileScopeProbe, deadline time.Time, scripts []analyzedScript, shells []inlineScript, dirs commandDirs, nested []nestedCommand) enrichResult {
+func (lookup *hookRepoLookup) enrichBashExtra(r enrichResult, cwd string, probe fileScopeProbe, deadline time.Time, scripts []analyzedScript, shells []inlineScript, dirs commandDirs, nested []nestedCommand) enrichResult {
 	if len(scripts) == 0 && len(shells) == 0 {
 		return r
 	}
@@ -1537,11 +1563,11 @@ func enrichBashExtra(r enrichResult, cwd string, probe fileScopeProbe, deadline 
 			r = w
 		}
 	}
-	return enrichNestedCommands(r, nested, probe, 0, deadline)
+	return lookup.enrichNestedCommands(r, nested, probe, 0, deadline)
 }
 
 // enrichBashShapes answers the shell shapes and inline Python of a command.
-func enrichBashShapes(cmd, cwd string, probe fileScopeProbe, deadline time.Time) enrichResult {
+func (lookup *hookRepoLookup) enrichBashShapes(cmd, cwd string, probe fileScopeProbe, deadline time.Time) enrichResult {
 	c := classifyBashCommand(cmd)
 	if c.Action == BashActionWriteSource {
 		if result, answered := enrichBashWrite(c, cwd); answered {
@@ -1561,7 +1587,7 @@ func enrichBashShapes(cmd, cwd string, probe fileScopeProbe, deadline time.Time)
 	trusted := !searchOperandsUncertain(cmd)
 	outsideGraph := func(next BashClassification) bool {
 		return next.Action == BashActionGrepLike && trusted &&
-			(bashSearchOutsideTrackedRepos(next.Paths, cwd) || bashSearchNonSource(next.Paths, cwd))
+			(lookup.bashSearchOutsideTrackedRepos(next.Paths, cwd) || bashSearchNonSource(next.Paths, cwd))
 	}
 	if outsideGraph(c) {
 		c = classifyBashReadCommandSkipping(cmd, outsideGraph)
@@ -1752,6 +1778,10 @@ func enrichGlob(toolInput map[string]any, cwdArg ...string) enrichResult {
 	if len(cwdArg) > 0 {
 		cwd = cwdArg[0]
 	}
+	return newHookRepoLookup().enrichGlob(toolInput, cwd)
+}
+
+func (lookup *hookRepoLookup) enrichGlob(toolInput map[string]any, cwd string) enrichResult {
 	pattern, ok := toolInput["pattern"].(string)
 	if !ok || pattern == "" {
 		return enrichResult{}
@@ -1760,24 +1790,32 @@ func enrichGlob(toolInput map[string]any, cwdArg ...string) enrichResult {
 		return enrichResult{}
 	}
 
-	switch hookSearchScope(cwd, toolInput) {
-	case searchScopeNonSource:
+	verdict := lookup.searchScope(cwd, toolInput)
+	if verdict == searchScopeNonSource {
 		// The enumeration is scoped to something that is not indexed source,
 		// so neither the deny nor the soft guidance below describes it.
 		return enrichResult{}
-	case searchScopeIndexed:
+	}
+	scope, _ := toolInput["path"].(string)
+	root := lookup.worktreeRemedyRoot(cwd, scope)
+	if verdict == searchScopeIndexed {
 		var b strings.Builder
 		fmt.Fprintf(&b, "[Gortex] BLOCKED: Glob `%s` targets indexed source. Use:\n", hookLabel(pattern))
-		b.WriteString("  - `explore(operation:\"outline\")` — repository/file outline\n")
-		b.WriteString("  - `search(operation:\"files\", query:\"<name>\")` — filename lookup\n")
-		b.WriteString("  - `search(operation:\"symbols\", query:\"<name>\")` — symbols with file paths\n")
-		b.WriteString("  - `read(operation:\"summary\", target:{file:\"<path>\"})` — a specific file overview\n")
+		view := ""
+		if root != "" {
+			b.WriteString(worktreeViewNote(root, nil))
+			view = ", " + worktreeViewSelector(root)
+		}
+		fmt.Fprintf(&b, "  - `explore(operation:\"outline\"%s)` — repository/file outline\n", view)
+		fmt.Fprintf(&b, "  - `search(operation:\"files\", query:\"<name>\"%s)` — filename lookup\n", view)
+		fmt.Fprintf(&b, "  - `search(operation:\"symbols\", query:\"<name>\"%s)` — symbols with file paths\n", view)
+		fmt.Fprintf(&b, "  - `read(operation:\"summary\", target:{file:\"<path>\"}%s)` — a specific file overview\n", view)
 		b.WriteString(gcxTip)
 		b.WriteString(toolref.MCPRequiredLine())
 		return enrichResult{deny: true, reason: b.String()}
 	}
 
-	return enrichResult{context: defaultGlobGuidance()}
+	return withWorktreeView(enrichResult{context: defaultGlobGuidance()}, root)
 }
 
 // defaultGlobGuidance is the soft-guidance message returned when a

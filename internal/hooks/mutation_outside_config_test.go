@@ -15,13 +15,13 @@ import (
 	"github.com/zzet/gortex/internal/daemon"
 )
 
-type outsideConfigFixture struct{ primary, target, sibling string }
+type linkedCheckoutFixture struct{ primary, target, sibling string }
 
-func newOutsideConfigFixture(t *testing.T) outsideConfigFixture {
+func newLinkedCheckoutFixture(t *testing.T) linkedCheckoutFixture {
 	t.Helper()
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
-	f := outsideConfigFixture{filepath.Join(base, "primary"), filepath.Join(base, "target"), filepath.Join(base, "sibling")}
+	f := linkedCheckoutFixture{filepath.Join(base, "primary"), filepath.Join(base, "target"), filepath.Join(base, "sibling")}
 	require.NoError(t, os.Mkdir(f.primary, 0o755))
 	writeFixtureFile(t, filepath.Join(f.primary, "a.go"), "package fixture\nfunc Target() {}\n")
 	git := func(args ...string) {
@@ -40,18 +40,33 @@ func newOutsideConfigFixture(t *testing.T) outsideConfigFixture {
 	git("commit", "-m", "Owned linked checkout fixture")
 	git("worktree", "add", "--detach", f.target)
 	git("worktree", "add", "--detach", f.sibling)
-	// Load a real primary-only registry; neither linked checkout is added to
-	// config to make the scope predicate pass.
-	configPath := writeGlobalConfig(t, fmt.Sprintf("repos:\n  - path: %q\n", f.primary))
+	return f
+}
+
+func newOutsideConfigFixture(t *testing.T) linkedCheckoutFixture {
+	t.Helper()
+	return newReadOnlyRecoveryFixture(t, false)
+}
+
+func newReadOnlyRecoveryFixture(t *testing.T, trackedFamily bool) linkedCheckoutFixture {
+	t.Helper()
+	f := newLinkedCheckoutFixture(t)
+	tracked := f.primary
+	if !trackedFamily {
+		// An unrelated family exercises exact-path recovery outside normal scope.
+		tracked = t.TempDir()
+		sessionGuidanceGit(t, tracked, "init", "--initial-branch=main")
+	}
+	configPath := writeGlobalConfig(t, fmt.Sprintf("repos:\n  - path: %q\n", tracked))
 	repos, ok := loadTrackedReposFromPath(configPath)
 	require.True(t, ok)
 	require.Len(t, repos, 1)
-	require.Equal(t, f.primary, repos[0].Path)
+	require.Equal(t, tracked, repos[0].Path)
 	previous := hookTrackedReposFn
 	hookTrackedReposFn = func() []daemon.TrackedRepoStatus { return repos }
 	t.Cleanup(func() { hookTrackedReposFn = previous })
-	require.Equal(t, f.target, linkedWorktreeRoot(filepath.Join(f.target, "a.go")))
-	require.False(t, hookCallTargetsTrackedRepo("Read", map[string]any{"file_path": "a.go"}, f.target))
+	require.True(t, newHookRepoLookup().linkedCheckout(filepath.Join(f.target, "a.go")).candidate)
+	require.Equal(t, trackedFamily, hookCallTargetsTrackedRepo("Read", map[string]any{"file_path": "a.go"}, f.target))
 	return f
 }
 
@@ -67,7 +82,15 @@ func outsideConfigDoors() []HookInput {
 }
 
 func TestOutsideConfigReadOnlyRecoveryFileDoorsUseOneProbe(t *testing.T) {
-	f := newOutsideConfigFixture(t)
+	for _, tracked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("family_tracked_%t", tracked), func(t *testing.T) {
+			testReadOnlyRecoveryFileDoors(t, newReadOnlyRecoveryFixture(t, tracked))
+		})
+	}
+}
+
+func testReadOnlyRecoveryFileDoors(t *testing.T, f linkedCheckoutFixture) {
+	t.Helper()
 	for _, input := range outsideConfigDoors() {
 		for _, block := range []bool{false, true} {
 			for _, mode := range []Mode{ModeDeny, ModeEnrich, ModeConsultUnlock, ModeAdaptiveNudge} {
@@ -142,7 +165,7 @@ func TestOutsideConfigRecoveryDoesNotExpandOtherScopesOrShellShapes(t *testing.T
 	require.Zero(t, calls, "ordinary outside paths and non-file doors must not acquire probes")
 	// Missing cwd is unproven to the existing global scope gate, not proof of
 	// being outside config. The recovery-only helper itself must not guess it.
-	require.Equal(t, enrichResult{}, outsideConfiguredReadOnlyRecovery(HookInput{ToolName: "Read", ToolInput: map[string]any{"file_path": "a.go"}}, queryFileIndexScope))
+	require.Equal(t, enrichResult{}, newHookRepoLookup().outsideConfiguredReadOnlyRecovery(HookInput{ToolName: "Read", ToolInput: map[string]any{"file_path": "a.go"}}, queryFileIndexScope))
 	require.Zero(t, calls)
 	// A forged pointer is only a candidate, never proof of graph membership.
 	fake := t.TempDir()
@@ -153,7 +176,8 @@ func TestOutsideConfigRecoveryDoesNotExpandOtherScopesOrShellShapes(t *testing.T
 }
 
 func TestOutsideConfigRecoveryLeavesConfiguredReadyRedirectIntact(t *testing.T) {
-	f := newOutsideConfigFixture(t)
+	f := newLinkedCheckoutFixture(t)
+	stubTrackedRepos(t, f.primary)
 	calls := 0
 	stubFileIndexScopeBy(t, func(_, _ string) fileIndexStatus {
 		calls++
@@ -184,8 +208,18 @@ func TestOutsideConfigRecoveryDoesNotBorrowTargetRefusalForReadySibling(t *testi
 }
 
 func TestOutsideConfigRecoveryLegacyProofStillBelongsToExactCheckoutSession(t *testing.T) {
-	f := newOutsideConfigFixture(t)
+	for _, tracked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("family_tracked_%t", tracked), func(t *testing.T) {
+			testLegacyRecoveryProof(t, tracked)
+		})
+	}
+}
+
+func testLegacyRecoveryProof(t *testing.T, tracked bool) {
+	t.Helper()
+	f := newReadOnlyRecoveryFixture(t, tracked)
 	t.Setenv(hookSessionDirEnvVar, t.TempDir())
+	stubFileOutline(t, nil, false)
 	require.True(t, observeMutationFallback(mutationPostFixture(f.target, "owner", true, legacyStaleRefusal), time.Now()))
 	for _, tc := range []struct {
 		name, cwd, session string
@@ -202,16 +236,29 @@ func TestOutsideConfigRecoveryLegacyProofStillBelongsToExactCheckoutSession(t *t
 			calls := 0
 			stubFileIndexScopeBy(t, func(_, _ string) fileIndexStatus { calls++; return tc.status })
 			result := enrich(HookInput{ToolName: "Read", CWD: tc.cwd, SessionID: tc.session, ToolInput: map[string]any{"file_path": "a.go"}}, 0)
-			require.False(t, result.deny)
+			require.Equal(t, tracked && tc.status.Indexed && !tc.allowed, result.deny)
 			require.Equal(t, tc.allowed, result.readOnlyAllowance)
 			require.Equal(t, 1, calls)
 		})
 	}
-	st := loadSessionState("owner")
-	for root := range st.MutationRefusals {
-		st.MutationRefusals[root] = time.Now().Add(-mutationRefusalFallbackTTL - time.Minute).UnixNano()
-	}
-	saveSessionState("owner", st)
-	stubFileIndexScope(t, fileIndexStatus{Indexed: true, Tracked: true, ProbeOK: true})
-	require.Equal(t, enrichResult{}, enrich(HookInput{ToolName: "Read", CWD: f.target, SessionID: "owner", ToolInput: map[string]any{"file_path": "a.go"}}, 0))
+	t.Run("expired", func(t *testing.T) {
+		st := loadSessionState("owner")
+		for root := range st.MutationRefusals {
+			st.MutationRefusals[root] = time.Now().Add(-mutationRefusalFallbackTTL - time.Minute).UnixNano()
+		}
+		saveSessionState("owner", st)
+		calls := 0
+		stubFileIndexScopeBy(t, func(_, _ string) fileIndexStatus {
+			calls++
+			return fileIndexStatus{Indexed: true, Tracked: true, ProbeOK: true}
+		})
+		result := enrich(HookInput{ToolName: "Read", CWD: f.target, SessionID: "owner", ToolInput: map[string]any{"file_path": "a.go"}}, 0)
+		if tracked {
+			require.True(t, result.deny)
+			require.False(t, result.readOnlyAllowance)
+		} else {
+			require.Equal(t, enrichResult{}, result)
+		}
+		require.Equal(t, 1, calls)
+	})
 }

@@ -12,11 +12,9 @@ const mutationRefusalFallbackTTL = 10 * time.Minute
 
 type fileScopeProbe func(cwd, path string) fileIndexStatus
 
-// The config registry names family primaries, not every automatic linked
-// checkout. Its outside-root gate must not hide an authoritative refusal for
-// the exact file being opened. This branch can only add recovery context;
-// ready/unknown/outside answers keep their previous silent behavior.
-func outsideConfiguredReadOnlyRecovery(input HookInput, probe fileScopeProbe) enrichResult {
+// An outside-family path can still have an authoritative refusal from the
+// daemon. Only a read-only result for the exact file adds recovery context.
+func (lookup *hookRepoLookup) outsideConfiguredReadOnlyRecovery(input HookInput, probe fileScopeProbe) enrichResult {
 	path := ""
 	writing := false
 	switch input.ToolName {
@@ -39,7 +37,7 @@ func outsideConfiguredReadOnlyRecovery(input HookInput, probe fileScopeProbe) en
 	abs, ok := hookAbsScopePath(path, input.CWD)
 	// Local linked metadata only chooses a candidate. It never establishes
 	// membership or permission: the existing exact path probe does that.
-	if !ok || linkedWorktreeRoot(abs) == "" {
+	if !ok || !lookup.linkedCheckout(abs).candidate {
 		return enrichResult{}
 	}
 	// Preserve the original pair so Codex's rewrite/advisory decision can

@@ -2,97 +2,45 @@ package hooks
 
 import (
 	"fmt"
-	"io"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/toolref"
 )
 
-// The read and search doors redirect to graph tools, and those tools answer
-// out of the view the session CWD selects. A target inside a linked worktree
-// the session is not working in is served by a different view: following the
-// standard "call explore, then read" remedy resolves against the session's
-// own checkout, where a branch-new file is invisible and a modified one comes
-// back with the wrong bytes. These helpers let the deny and advisory text name
-// the view the target actually lives in (#820).
+// Graph tools default to the view selected by the session CWD. A redirect can
+// name the target checkout explicitly when its view needs to be selected.
 
-// gitPointerMaxBytes bounds how much of a `.git` file is read. A linked
-// worktree's pointer is one `gitdir:` line; anything larger is not one.
-const gitPointerMaxBytes = 4096
-
-// linkedWorktreeRoot returns the root of the linked git worktree containing
-// abs, walking up from abs's directory to the nearest `.git` entry. A `.git`
-// directory is an ordinary checkout and a `.git` file pointing anywhere but
-// into a `worktrees/` admin directory is a submodule; both answer "".
-//
-// Deliberately symlink-naive, matching hookAbsScopePath and repoRootForFile.
-func linkedWorktreeRoot(abs string) string {
-	if abs == "" || !filepath.IsAbs(abs) {
-		return ""
+// worktreeRemedyRoot names linked targets outside the session's checkout and
+// worktrees admitted by the tracked-family fallback. An empty target means
+// the call searches its cwd.
+func (lookup *hookRepoLookup) worktreeRemedyRoot(cwd, target string) string {
+	if strings.TrimSpace(target) == "" {
+		target = cwd
 	}
-	dir := filepath.Dir(filepath.Clean(abs))
-	for {
-		info, err := os.Lstat(filepath.Join(dir, ".git"))
-		if err == nil {
-			if info.IsDir() || !info.Mode().IsRegular() {
-				return ""
-			}
-			if gitPointerIsLinkedWorktree(filepath.Join(dir, ".git")) {
-				return dir
-			}
-			return ""
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return ""
-		}
-		dir = parent
-	}
-}
-
-// gitPointerIsLinkedWorktree reports whether the `.git` file at path is a
-// linked worktree's pointer (`gitdir: <common>/worktrees/<name>`).
-func gitPointerIsLinkedWorktree(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = f.Close() }()
-	buf, err := io.ReadAll(io.LimitReader(f, gitPointerMaxBytes))
-	if err != nil {
-		return false
-	}
-	line, _, _ := strings.Cut(string(buf), "\n")
-	gitdir, ok := strings.CutPrefix(strings.TrimSpace(line), "gitdir:")
-	if !ok {
-		return false
-	}
-	gitdir = filepath.ToSlash(strings.TrimSpace(gitdir))
-	return strings.Contains(gitdir, "/worktrees/")
-}
-
-// foreignWorktreeRoot returns the linked worktree root that target lives in
-// when the session CWD is outside it — the one case where graph tools called
-// without a view selector answer from a different working copy than the file
-// the agent named. "" means the standard remedy holds: target is not in a
-// linked worktree, its path cannot be placed, or the session already works in
-// that worktree.
-func foreignWorktreeRoot(cwd, target string) string {
 	abs, ok := hookAbsScopePath(target, cwd)
 	if !ok {
 		return ""
 	}
-	root := linkedWorktreeRoot(abs)
-	if root == "" {
+	return lookup.worktreeViewForPath(cwd, abs)
+}
+
+func (lookup *hookRepoLookup) worktreeViewForPath(cwd, abs string) string {
+	checkout := lookup.linkedCheckout(abs)
+	if checkout.commonDir == "" {
 		return ""
 	}
-	if cwdAbs, ok := hookAbsScopePath(cwd, ""); ok && hasPathPrefix(cwdAbs, root) {
-		return ""
+	if cwdAbs, ok := hookAbsScopePath(cwd, ""); ok && pathkey.CanonicalHasPathPrefix(cwdAbs, checkout.root) {
+		// Embedded and directly configured worktrees keep the existing
+		// same-checkout remedy. Family fallback admissions name the view
+		// explicitly because the MCP session may have started elsewhere.
+		repo, root := lookup.resolve(abs)
+		if root == "" || repo.Path == root {
+			return ""
+		}
 	}
-	return root
+	return checkout.root
 }
 
 // worktreeViewSelector is the explicit view selection for an automatic
@@ -105,7 +53,7 @@ func worktreeViewSelector(root string) string {
 // tell whether that view was actually served.
 func worktreeViewNote(root string, view *daemon.ProbeView) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "  This file is in the linked worktree %s, not the session's checkout. Graph tools default to the session CWD's view, where this worktree's files are missing or stale — pass `%s` on each call.\n", root, worktreeViewSelector(root))
+	fmt.Fprintf(&b, "  The target is in the linked worktree %s. Pass `%s` on each graph call to select its view.\n", hookLabel(root), worktreeViewSelector(root))
 	if view != nil && !view.Exact {
 		reason := view.FallbackReason
 		if reason == "" {
@@ -118,7 +66,22 @@ func worktreeViewNote(root string, view *daemon.ProbeView) string {
 	return b.String()
 }
 
-// worktreeReadDeny is the Read deny for an indexed file in a foreign linked
+// withWorktreeView adds the explicit selector to an existing remedy.
+func withWorktreeView(result enrichResult, root string) enrichResult {
+	if root == "" || (result.reason == "" && result.context == "") {
+		return result
+	}
+	note := "\n" + worktreeViewNote(root, nil)
+	if result.reason != "" {
+		result.reason += note
+	}
+	if result.context != "" {
+		result.context += note
+	}
+	return result
+}
+
+// worktreeReadDeny is the Read deny for an indexed file in a linked
 // worktree: the same redirect, with every call carrying the view selector.
 func worktreeReadDeny(filePath, root string, st fileIndexStatus) string {
 	sel := worktreeViewSelector(root)
@@ -134,7 +97,7 @@ func worktreeReadDeny(filePath, root string, st fileIndexStatus) string {
 }
 
 // worktreeReadAdvisory replaces the "use explore first" advisory for a file in
-// a foreign linked worktree that its view does not hold yet — typically a
+// a linked worktree that its view does not hold yet — typically a
 // branch-new file, or a worktree whose view is still being built. The native
 // Read proceeds; the advice is what to do once the view answers.
 func worktreeReadAdvisory(filePath, root string, st fileIndexStatus) string {
@@ -147,7 +110,7 @@ func worktreeReadAdvisory(filePath, root string, st fileIndexStatus) string {
 }
 
 // worktreeSearchDeny is formatTrackedSearchDeny for a search scoped into a
-// foreign linked worktree: the indexed search surface, with the view selector.
+// linked worktree: the indexed search surface, with the view selector.
 func worktreeSearchDeny(tool, query, root string) string {
 	sel := worktreeViewSelector(root)
 	var b strings.Builder

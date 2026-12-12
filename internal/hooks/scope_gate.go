@@ -29,7 +29,11 @@ import (
 // in place — this gate removes false fires, it does not add new silence where
 // nothing was established.
 func hookCallTargetsTrackedRepo(toolName string, toolInput map[string]any, cwd string) bool {
-	if len(hookTrackedReposFn()) == 0 {
+	return newHookRepoLookup().targetsTrackedRepo(toolName, toolInput, cwd)
+}
+
+func (lookup *hookRepoLookup) targetsTrackedRepo(toolName string, toolInput map[string]any, cwd string) bool {
+	if len(lookup.repos) == 0 {
 		return true
 	}
 	// An explicit path target overrides cwd: an agent working in one repo can
@@ -37,16 +41,16 @@ func hookCallTargetsTrackedRepo(toolName string, toolInput map[string]any, cwd s
 	// shell's — that decides whether the graph has an answer.
 	if target, named := hookScopeTargetPath(toolName, toolInput); named {
 		if abs, ok := hookAbsScopePath(target, cwd); ok {
-			_, tracked := trackedRepoForPath(abs)
-			return tracked
+			_, root := lookup.resolve(abs)
+			return root != ""
 		}
 	}
 	abs, ok := hookAbsScopePath(cwd, "")
 	if !ok {
 		return true
 	}
-	_, tracked := trackedRepoForPath(abs)
-	return tracked
+	_, root := lookup.resolve(abs)
+	return root != ""
 }
 
 // hookScopeTargetPath returns the single path a tool call names, when it names
@@ -70,9 +74,8 @@ func hookScopeTargetPath(toolName string, toolInput map[string]any) (string, boo
 
 // hookAbsScopePath absolutises p against cwd. ok=false when there is nothing
 // to resolve — an empty path, or a relative path with no absolute cwd to
-// anchor it. Deliberately symlink-naive, matching repoRootForFile: a symlinked
-// worktree resolves to no repo, and the caller treats "no repo" as unproven
-// rather than as proof of being outside.
+// anchor it. The path keeps the caller's spelling for configured-root matches
+// and for the daemon's view lookup.
 func hookAbsScopePath(p, cwd string) (string, bool) {
 	p = strings.TrimSpace(p)
 	if p == "" {
