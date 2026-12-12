@@ -1920,10 +1920,7 @@ func (s *Server) liveInstructionFacts(scope cwdScope) string {
 		if snap := s.readinessBroadcaster.snapshot(); snap != nil {
 			if phase, _ := snap["phase"].(string); phase != "" {
 				ready, _ := snap["ready"].(bool)
-				state := "warming up — results may be partial until ready"
-				if ready {
-					state = "ready"
-				}
+				state := s.indexStatusLabel(ready)
 				lines = append(lines, fmt.Sprintf("Index status: %s (phase %q).", state, phase))
 			}
 		}

@@ -50,6 +50,12 @@ const (
 	// reconnect and no change to tracking configuration.
 	ErrCodeRepoLoading ErrorCode = "repo_loading"
 
+	// ErrCodeResolving — the daemon is in its searchable warmup stage:
+	// symbols, files and source answer in full, but this tool follows calls
+	// or references, which are still being resolved. Retryable in the same
+	// session once the daemon is ready; the data carries phase and percent.
+	ErrCodeResolving ErrorCode = "resolving"
+
 	// ErrCodeStoreBusy reports transient SQLite contention on a symbol search.
 	ErrCodeStoreBusy ErrorCode = "store_busy"
 

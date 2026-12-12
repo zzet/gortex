@@ -169,6 +169,10 @@ const detectChangesBudget = 300 * time.Millisecond
 // the budget is for the diff walk and the transport.
 const detectChangesWait = detectChangesBudget / 2
 
+// detectChangesClock is the clock detectChangeSet measures its wait on; a var
+// so a test can move it past the wait without sleeping.
+var detectChangesClock = time.Now
+
 // detectChangesAnswerBy is the briefing's answer_deadline: late enough that a
 // labelled partial bounded by detectChangesWait still arrives first, early
 // enough to leave the transport the rest of the budget.
@@ -179,7 +183,7 @@ const detectChangesAnswerBy = detectChangesBudget - 50*time.Millisecond
 // or replied with nothing once detectChangesWait had passed; changes is nil
 // when it is unreachable or the payload is unusable.
 func detectChangeSet(port int) (changes *changeSet, answered bool) {
-	started := time.Now()
+	started := detectChangesClock()
 	raw, answered := callServerToolWithin(port, "detect_changes", map[string]any{
 		"scope": postTaskDiffScope,
 		// The briefings never read by_depth; summary_only drops the
@@ -192,9 +196,15 @@ func detectChangeSet(port int) (changes *changeSet, answered bool) {
 		"answer_deadline": started.Add(detectChangesAnswerBy).UTC().Format(time.RFC3339Nano),
 	}, detectChangesBudget)
 	if raw == "" {
+		if toolRefusedResolving("detect_changes") {
+			// The daemon answered: symbols are searchable but references
+			// are still resolving after a restart, so there is no change
+			// set to brief yet. Quiet, never "did not answer".
+			return nil, true
+		}
 		// The daemon refuses a wait_deadline that passed before it took
 		// the call up: a busy daemon, not an unreachable one.
-		return nil, answered && time.Since(started) < detectChangesWait
+		return nil, answered && detectChangesClock().Sub(started) < detectChangesWait
 	}
 	if err := json.Unmarshal([]byte(raw), &changes); err != nil {
 		return nil, true

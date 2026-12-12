@@ -119,7 +119,7 @@ func callServerToolViaDaemon(cwd, name string, args map[string]any) string {
 	if err != nil {
 		return ""
 	}
-	return parseToolCallText(resp)
+	return daemonToolCallText(name, resp)
 }
 
 // parseToolCallText unwraps a tools/call JSON-RPC response to the first content

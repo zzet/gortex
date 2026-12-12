@@ -173,6 +173,11 @@ func extractToolResult(resp []byte) (json.RawMessage, error) {
 	}
 	payload := json.RawMessage(res.Content[0].Text)
 	if res.IsError {
+		// A resolving refusal is retryable like repo_loading: it takes the
+		// same wait and the same exit code 75, never a plain failure.
+		if resolving := resolvingToolError(res.Content[0].Text); resolving != nil {
+			return nil, resolving
+		}
 		return nil, errors.New(res.Content[0].Text)
 	}
 	return payload, nil

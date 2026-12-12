@@ -210,6 +210,12 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if blocked := s.bulkQueryError(req); blocked != nil {
 			return blocked, nil
 		}
+		// In the searchable warmup stage a tool that follows calls or
+		// references is refused as resolving (retryable) here, before any
+		// view or scope is taken for it. See readiness_stage.go.
+		if refused := s.resolvingRefusal(req); refused != nil {
+			return refused, nil
+		}
 		// Opt-in zero-config: background-index an untracked cwd on the first
 		// tool call (GORTEX_AUTOINDEX=1). Cheap getenv + sync.Once on the
 		// request path; all real work runs on a background goroutine.
@@ -389,9 +395,11 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// of the graph indexed so far) and the result is decorated
 		// with a structured `warming` block — flag + real progress
 		// percentage + phase + message. Graph-independent tools are
-		// untouched; a ready daemon is a transparent pass-through.
-		// See warmup_fastpath.go.
-		env, warming := s.checkWarmupFastPath(req.Params.Name)
+		// untouched; a ready daemon is a transparent pass-through. In the
+		// searchable stage a tool that reads only symbols, files or source
+		// answers complete instead. See warmup_fastpath.go and
+		// readiness_stage.go.
+		warmup := s.warmupGateFor(req.Params.Name, legacyName)
 		// Retrieval query logging: time the call and install a
 		// result-count holder so handlers can report an exact count
 		// (the logger falls back to parsing the response otherwise).
@@ -496,8 +504,8 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if logQuery {
 			s.queryLog.record(s, ctx, req, res, hErr, qStart)
 		}
-		if warming && hErr == nil {
-			res = decorateResultWithWarming(res, env)
+		if hErr == nil {
+			res = warmup.decorate(res)
 		}
 		// Inline freshness: when a file-reading tool returns content for a
 		// file that has changed on disk since it was indexed, attach a

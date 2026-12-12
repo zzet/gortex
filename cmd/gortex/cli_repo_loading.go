@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zzet/gortex/internal/daemon"
+	gortexmcp "github.com/zzet/gortex/internal/mcp"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/progress"
 )
@@ -38,10 +39,15 @@ func init() {
 // configured repository the daemon has not finished loading since it started.
 // It carries exit code 75, so a script or hook that runs the CLI can retry
 // later without parsing the message.
+//
+// The daemon's resolving refusal takes the same type: during the searchable
+// warmup stage a tool that follows calls or references is retried, waited for
+// and exited from exactly as a loading repository is. resolving marks it.
 type repoLoadingError struct {
 	admissionReason string
 	repo            string
 	details         repoLoadingDetails
+	resolving       bool
 	// waited is how long the CLI already waited before giving up for now.
 	waited time.Duration
 }
@@ -66,7 +72,15 @@ func (e *repoLoadingError) progress() string {
 func (e *repoLoadingError) Error() string {
 	msg := fmt.Sprintf("the gortex daemon is still loading %s after a restart", e.repo)
 	guidance := "the repository is already tracked"
-	if e.admissionReason != "" {
+	still := "still loading"
+	if e.resolving {
+		msg = "the gortex daemon is still resolving references after a restart"
+		if e.repo != "" {
+			msg = e.repo + " needs resolved references, which the gortex daemon is still resolving after a restart"
+		}
+		guidance = "symbol, file and source queries answer now"
+		still = "still resolving"
+	} else if e.admissionReason != "" {
 		msg = fmt.Sprintf("the gortex daemon is still resolving graph admission (repo_loading, %s)", e.admissionReason)
 		guidance = "graph admission for this path is not yet established"
 	}
@@ -81,13 +95,52 @@ func (e *repoLoadingError) Error() string {
 		msg += "]"
 	}
 	if e.waited > 0 {
-		msg += fmt.Sprintf("; still loading after waiting %s", e.waited.Round(time.Second))
+		msg += fmt.Sprintf("; %s after waiting %s", still, e.waited.Round(time.Second))
 	}
 	return msg + " — " + guidance + "; retry shortly (or pass --loading-wait to wait for it)"
 }
 
 // ExitCode implements the process-exit contract execute honours.
 func (e *repoLoadingError) ExitCode() int { return exitTempFail }
+
+// waitingNote is the line a waiting call prints before it retries.
+func (e *repoLoadingError) waitingNote(wait time.Duration) string {
+	if e.resolving {
+		return fmt.Sprintf("[gortex] the daemon is still resolving references (%s); waiting up to %s\n",
+			e.progress(), wait.Round(time.Second))
+	}
+	return fmt.Sprintf("[gortex] the daemon is still loading %s (%s); waiting up to %s\n",
+		e.repo, e.progress(), wait.Round(time.Second))
+}
+
+// resolvingToolError reads a tool error's text as the daemon's resolving
+// refusal: {"error_code":"resolving","retriable":true,"data":{"phase",
+// "percent","tool"}}. Any other text yields nil, so the caller keeps its
+// ordinary error.
+func resolvingToolError(text string) *repoLoadingError {
+	var refusal struct {
+		ErrorCode string `json:"error_code"`
+		Retriable *bool  `json:"retriable"`
+		Data      struct {
+			Phase   string `json:"phase"`
+			Percent *int   `json:"percent"`
+			Tool    string `json:"tool"`
+		} `json:"data"`
+	}
+	if json.Unmarshal([]byte(text), &refusal) != nil || refusal.ErrorCode != string(gortexmcp.ErrCodeResolving) {
+		return nil
+	}
+	return &repoLoadingError{
+		resolving: true,
+		repo:      refusal.Data.Tool,
+		details: repoLoadingDetails{
+			ErrorCode: refusal.ErrorCode,
+			Retryable: refusal.Retriable,
+			Phase:     refusal.Data.Phase,
+			Percent:   refusal.Data.Percent,
+		},
+	}
+}
 
 // effectiveLoadingWait is how long this invocation waits for a loading
 // repository: the explicit --loading-wait when given, otherwise the default on
@@ -112,8 +165,7 @@ func callToolWaitingForLoad(exec cliExecutor, tool string, args map[string]any, 
 	if !errors.As(err, &loading) || wait <= 0 {
 		return out, err
 	}
-	fmt.Fprintf(diagnostics, "[gortex] the daemon is still loading %s (%s); waiting up to %s\n",
-		loading.repo, loading.progress(), wait.Round(time.Second))
+	fmt.Fprint(diagnostics, loading.waitingNote(wait))
 	start := time.Now()
 	deadline := start.Add(wait)
 	ctx := context.Background()
