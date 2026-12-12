@@ -281,10 +281,13 @@ func TestReindexInsertChunksRespectBoundArgumentBytes(t *testing.T) {
 func TestReindexEdgesDownshiftsConnectionVariableLimit(t *testing.T) {
 	// The resolved-conversion arm no longer binds per-row variables, so the
 	// downshift is exercised through the generic simulator path: mixing
-	// conversion directions disqualifies the fast path, and the prefetch /
-	// delete / insert arms still bind bounded per-row VALUES relations that
-	// must discover and persist a lowered connection limit.
+	// conversion directions disqualifies the uniform fast path, the test
+	// switch keeps the chunk split from writing the isolated rows in place,
+	// and the prefetch / delete / insert arms still bind bounded per-row
+	// VALUES relations that must discover and persist a lowered connection
+	// limit.
 	store := openReindexReceiptTestStore(t)
+	reindexSwitchOff(t, &reindexMixedChunkSplitOff)
 	oldEdges := make([]*graph.Edge, 0, 120)
 	batch := make([]graph.EdgeReindex, 0, 120)
 	for i := 0; i < 120; i++ {
@@ -749,7 +752,7 @@ func TestReindexEdgesResolvedConversionReverseReceiptIgnoresExistingDestination(
 	assert.Equal(t, "existing", persisted[0].Origin)
 }
 
-func TestReindexEdgesResolvedConversionRejectsMixedDirections(t *testing.T) {
+func TestReindexEdgesResolvedConversionMixedDirectionsSplitInPlace(t *testing.T) {
 	store := openReindexReceiptTestStore(t)
 	const filePath = "repo/caller.go"
 	store.AddBatch(nil, []*graph.Edge{
@@ -766,13 +769,14 @@ func TestReindexEdgesResolvedConversionRejectsMixedDirections(t *testing.T) {
 		}},
 	})
 	require.NoError(t, err)
-	assert.NotZero(t, stats.selectStatements)
-	assert.Zero(t, stats.updateStatements)
-	assert.Equal(t, 2, stats.deletedRows)
-	assert.Equal(t, 2, stats.insertedRows)
+	assert.Zero(t, stats.selectStatements, "isolated conversions of either direction update in place")
+	assert.Equal(t, 1, stats.updateStatements)
+	assert.Equal(t, 2, stats.updatedRows)
+	assert.Zero(t, stats.deletedRows)
+	assert.Zero(t, stats.insertedRows)
 }
 
-func TestReindexEdgesResolvedConversionRefreshIdentityUsesGenericPath(t *testing.T) {
+func TestReindexEdgesResolvedConversionRefreshIdentityUpdatesInPlace(t *testing.T) {
 	store := openReindexReceiptTestStore(t)
 	const (
 		fromID           = "repo/caller.go::Refresh"
@@ -792,10 +796,11 @@ func TestReindexEdgesResolvedConversionRefreshIdentityUsesGenericPath(t *testing
 		},
 	}})
 	require.NoError(t, err)
-	assert.NotZero(t, stats.selectStatements)
-	assert.Zero(t, stats.updateStatements)
-	assert.Equal(t, 1, stats.deletedRows)
-	assert.Equal(t, 1, stats.insertedRows)
+	assert.Zero(t, stats.selectStatements, "an isolated refresh with no receipt updates in place")
+	assert.Equal(t, 1, stats.updateStatements)
+	assert.Equal(t, 1, stats.refreshUpdatedRows)
+	assert.Zero(t, stats.deletedRows)
+	assert.Zero(t, stats.insertedRows)
 }
 
 func TestReindexEdgesResolvedConversionReverseConvergencePreservesFirstCandidate(t *testing.T) {
