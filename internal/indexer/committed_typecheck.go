@@ -60,6 +60,10 @@ type CommittedTypecheckOutcome struct {
 	// NothingToCheck reports that the generation carries no Go file, so the
 	// stage had nothing to do (Ran is set).
 	NothingToCheck bool
+	// Starved reports that the workspace cap refused the Go provider.
+	Starved bool
+	// Disabled distinguishes a disabled or absent manager from a busy one.
+	Disabled bool
 	// Preempted reports that an edit's compiler load overtook the stage.
 	Preempted bool
 	// Reason says why the stage did not run to the end. Empty when it did.
@@ -79,6 +83,7 @@ func (b *SparseGenerationBuilder) runCommittedTypecheck(ctx context.Context, req
 	out := &report.CommittedTypecheck
 	*out = CommittedTypecheckOutcome{Requested: true}
 	if b.Semantic == nil {
+		out.Disabled = true
 		out.Reason = "no semantic enrichment manager is installed"
 		return
 	}
@@ -117,6 +122,8 @@ func (b *SparseGenerationBuilder) runCommittedTypecheck(ctx context.Context, req
 		Compiler:   scope,
 	})
 	out.Compiler = pass.Compiler
+	out.Starved = ranLanguage(pass.Starved, "go")
+	out.Disabled = pass.Disabled
 	b.Logger.Info("indexer: committed tree's type checker stage",
 		zap.String("checkout", req.committedTypecheck.CheckoutID),
 		zap.String("tree", req.Identity.TreeOID),
