@@ -436,8 +436,8 @@ func TestWritesInDiffedRepoCantTell(t *testing.T) {
 			if tc.session != "" {
 				saveSessionState(tc.session, sessionState{WrittenPaths: tc.writes, WrittenPathsTruncated: tc.truncated})
 			}
-			if files, ok := writesInDiffedRepo(sessionScope{SessionID: tc.session}, &changeSet{RepoRoot: tc.repoRoot}); ok {
-				t.Errorf("ok = true (files %v), want can't tell", files)
+			if written, ok := writesInDiffedRepo(sessionScope{SessionID: tc.session}, &changeSet{RepoRoot: tc.repoRoot}); ok {
+				t.Errorf("ok = true (files %v), want can't tell", written.OwnedFiles)
 			}
 		})
 	}

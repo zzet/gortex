@@ -136,6 +136,9 @@ type storeCore struct {
 	db           *sql.DB
 	backgroundDB *sql.DB
 	writerDB     *sql.DB
+	// previewRank is the long-lived graph-preview ranking connection
+	// (graph_preview_conn.go), opened on first use and closed with the store.
+	previewRank previewRankPool
 
 	// readGate is the common admission point of the on-disk reader pools (nil for
 	// in-memory stores, whose single pool has no WAL). The bounded WAL reclaim
@@ -2067,6 +2070,9 @@ func (s *Store) Close() (closeErr error) {
 	// on a goroutine no caller holds. stopMaintenanceLane cancels it and waits
 	// for it under its own bound.
 	s.stopMaintenanceLane()
+	// Close the preview ranking pool before the final WAL checkpoint so no late
+	// preview read can open and pin the log during teardown.
+	previewErr := s.previewRank.close()
 	emitGenerationInvalidation(GenerationInvalidation{
 		StoreCore: s.CoreIdentity(),
 		Kind:      GenerationInvalidationStoreClosed,
@@ -2148,7 +2154,7 @@ func (s *Store) Close() (closeErr error) {
 			_ = st.Close()
 		}
 	}
-	return errors.Join(bulkErr, checkpointErr, closeSQLitePools(s.db, s.backgroundDB, s.writerDB))
+	return errors.Join(bulkErr, checkpointErr, previewErr, closeSQLitePools(s.db, s.backgroundDB, s.writerDB))
 }
 
 const (
@@ -2295,16 +2301,7 @@ func (s *Store) prepare() error {
 
 	prep(&s.stmtRepoStatsNodes,
 		`SELECT repo_prefix, kind, language, COUNT(*) FROM nodes WHERE repo_prefix <> '' AND view_gen = ? GROUP BY repo_prefix, kind, language`)
-	// The nodes-edges endpoint JOINs pair generations in the ON clause and
-	// bind the pair once in the WHERE. Without the pairing an edge in this
-	// generation could be attributed to a repository through a node of
-	// another, and the row would count twice as generations accumulate.
-	prep(&s.stmtRepoStatsEdges,
-		`SELECT n.repo_prefix, COUNT(*)
-		 FROM edges e
-		 JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen
-		 WHERE n.repo_prefix <> '' AND e.view_gen = ?
-		 GROUP BY n.repo_prefix`)
+	prep(&s.stmtRepoStatsEdges, baseRepoStatsEdgesSQL)
 	prep(&s.stmtRepoNodeCount,
 		`SELECT COUNT(*) FROM nodes WHERE repo_prefix = ? AND view_gen = ?`)
 	// Select the repository's source IDs before counting edges. A flat join
@@ -2319,12 +2316,7 @@ func (s *Store) prepare() error {
 		 )`)
 	prep(&s.stmtAllRepoCountsNodes,
 		`SELECT repo_prefix, COUNT(*) FROM nodes WHERE repo_prefix <> '' AND view_gen = ? GROUP BY repo_prefix`)
-	prep(&s.stmtAllRepoCountsEdges,
-		`SELECT n.repo_prefix, COUNT(*)
-		 FROM edges e
-		 JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen
-		 WHERE n.repo_prefix <> '' AND e.view_gen = ?
-		 GROUP BY n.repo_prefix`)
+	prep(&s.stmtAllRepoCountsEdges, generationRepoStatsEdgesSQL)
 	// The counters the indexer persists on the way in. repo_index_state is
 	// WITHOUT ROWID, so its primary key IS the table: this reads one row per
 	// tracked repo with no scan of nodes or edges.
@@ -3688,7 +3680,7 @@ func (s *Store) RepoStatsContext(ctx context.Context) (map[string]graph.GraphSta
 	}
 	_ = rows.Close()
 
-	rows, err = s.stmtRepoStatsEdges.QueryContext(ctx, s.viewGen)
+	rows, err = s.repoEdgeCountsStmt(ctx).QueryContext(ctx, s.viewGen)
 	if err != nil {
 		return nil, err
 	}
@@ -3873,6 +3865,46 @@ func repoMemEstimateFor(nodeCount, edgeCount int) graph.RepoMemoryEstimate {
 	}
 }
 
+// The always-live repo/kind index includes the WITHOUT ROWID primary key.
+// Driving from it groups in repo order and seeks outgoing edges, avoiding a
+// wide node lookup per edge and a temporary GROUP BY tree. Leave the edge
+// index unpinned so the prepared statement survives bulk index drops;
+// repoEdgeCountsStmt selects it only while a generation-first adjacency key
+// is present.
+const baseRepoStatsEdgesSQL = `SELECT n.repo_prefix, COUNT(*)
+	FROM nodes n INDEXED BY nodes_by_repo_kind
+	CROSS JOIN edges e ON n.id = e.from_id AND n.view_gen = e.view_gen
+	WHERE n.repo_prefix > '' AND n.view_gen = ?
+	GROUP BY n.repo_prefix`
+
+// A small overlay should not scan all generations of the repo/kind index.
+const generationRepoStatsEdgesSQL = `SELECT n.repo_prefix, COUNT(*)
+	FROM edges e JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen
+	WHERE n.repo_prefix <> '' AND e.view_gen = ?
+	GROUP BY n.repo_prefix`
+
+func (s *Store) repoEdgeCountsStmt(ctx context.Context) *sql.Stmt {
+	// The repo-leading scan visits nodes in every generation. Use it only
+	// when base has edges, there are at least as many base edges as nodes
+	// to visit, and a generation-first outgoing edge index exists (without
+	// one, stale stats can turn the join into a nested generation scan).
+	// The counters choose the plan only; both statements count exact rows.
+	if s.viewGen == baseViewGeneration && s.rowCountersReady.Load() {
+		var dense bool
+		err := s.db.QueryRowContext(ctx, `SELECT edges > 0
+			AND edges >= (SELECT SUM(nodes) FROM `+rowCountsTable+`)
+			AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'edges'
+				AND name IN ('edges_by_from', 'edges_by_from_line', 'edges_by_from_line_kind'))
+			FROM `+rowCountsTable+` WHERE view_gen = ?`, s.viewGen).Scan(&dense)
+		if isNoSuchTableErr(err) {
+			s.rowCountersReady.Store(false)
+		} else if err == nil && dense {
+			return s.stmtRepoStatsEdges
+		}
+	}
+	return s.stmtAllRepoCountsEdges
+}
+
 // ScanRepoMemoryEstimates recomputes the per-repo estimates from the stored
 // nodes and edges, ignoring the persisted counters. This is the expensive
 // path AllRepoMemoryEstimates used to be: on a 9.4 GB store it is tens of
@@ -3887,7 +3919,7 @@ func (s *Store) ScanRepoMemoryEstimates(ctx context.Context) (map[string]graph.R
 	if err != nil {
 		return nil, err
 	}
-	edges, err := s.scanRepoCounts(ctx, s.stmtAllRepoCountsEdges)
+	edges, err := s.scanRepoCounts(ctx, s.repoEdgeCountsStmt(ctx))
 	if err != nil {
 		return nil, err
 	}
