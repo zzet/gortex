@@ -274,7 +274,7 @@ If you run an XDG layout (any absolute `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XD
 
 ### How it works
 
-- `gortex mcp` (what Claude Code spawns via `.mcp.json`) connects to and may auto-start the daemon, then acts as a thin stdio ↔ socket proxy (~5 MB per client). If no compatible daemon can be reached, it exits by default with instructions to start one or enable `mcp.allow_embedded` in the user-level config.
+- `gortex mcp` (what Claude Code spawns via `.mcp.json`) connects to and may auto-start the daemon, then acts as a thin stdio ↔ socket proxy (~5 MB per client). If no compatible daemon can be reached, it keeps the host connected, answers what it can itself, and connects once a daemon is up; requests that need the daemon get a retryable error that says how to start it. The embedded server needs `mcp.allow_embedded` in the user-level config.
 - With that opt-in, the embedded fallback infers its index root from the launch directory but refuses `/`, a drive root, `$HOME`, or a directory that merely contains tracked repositories. An inferred root never receives the repo-local notebook; an explicit `--index` is honoured verbatim and keeps it. The fallback identifies itself as `DEGRADED` in the MCP `initialize` instructions.
 - Every tracked repo gets its own fsnotify watcher so edits on disk flow into the graph live; no manual reload needed. `gortex track` attaches a watcher as part of the track operation; `gortex untrack` detaches it before evicting nodes.
 - Graph state lives in the on-disk store (`~/.gortex/store/store.sqlite`) as it is indexed. Daemon restarts open the store and re-index only the files whose mtime changed while it was down.
@@ -286,7 +286,7 @@ If you run an XDG layout (any absolute `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XD
 
 | Invocation | Daemon running | Daemon not running |
 |---|---|---|
-| Claude Code spawns `gortex mcp` | Proxies through daemon | Exits with guidance by default; embedded server only with `mcp.allow_embedded: true` |
+| Claude Code spawns `gortex mcp` | Proxies through daemon | Stays connected and answers `-32098` until a daemon is up; embedded server only with `mcp.allow_embedded: true` |
 | `gortex track /path` | Immediate re-index + watcher attached via daemon | Writes config; takes effect on next daemon/server start |
 | `gortex untrack /path` | Immediate graph eviction + watcher detached | Removes from config |
 | `gortex status` | Aggregate across tracked repos | One-shot local index |
