@@ -86,6 +86,61 @@ func TestPayloadRetirementQuantumResumesNestedAnalysisAndPreservesBase(t *testin
 	t.Logf("committed_rows=%d committed_payload_transactions=%d advanced_steps=%d elapsed=%s wal_delta_valid=%t wal_bytes=%d", rows, chunks, advanced, time.Since(started), wal.Valid, wal.Bytes)
 }
 
+func TestPayloadRetirementQuantumRechecksLastChildAndParentHolders(t *testing.T) {
+	s, parent := quantumPayloadFixture(t)
+	ctx := t.Context()
+	t.Setenv("GORTEX_SQLITE_ROW_COUNTERS", "1")
+	require.NoError(t, s.EnsureRowCounters(ctx))
+	child := func(layer string) int64 {
+		req := payloadRequest()
+		req.LayerID, req.BaseGenerationID = layer, parent
+		id, handle, err := s.BeginPayloadGeneration(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, handle.Close())
+		require.NoError(t, s.FencePayloadGenerationRetirement(ctx, id, nil))
+		return id
+	}
+	first, last := child("first"), child("last")
+	// The sibling isn't in the candidate batch. A last-child hint must
+	// account for it anyway, even though both children are already fenced.
+	finish := func() bool {
+		shapes, err := s.Catalog().RetirementCandidateShapes(ctx, []int64{last})
+		require.NoError(t, err)
+		return shapes[last].FinishLastChild
+	}
+	drain := func(id int64) {
+		for range 128 {
+			p, err := s.RetirePayloadGenerationQuantum(ctx, id, nil)
+			if p.CatalogRemoved {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, ErrPayloadSweepBudgetExhausted)
+		}
+		t.Fatalf("generation %d did not drain", id)
+	}
+	require.False(t, finish())
+	drain(first)
+	require.True(t, finish())
+	p, err := s.RetirePayloadGenerationQuantum(ctx, parent, nil)
+	require.ErrorIs(t, err, ErrCatalogGenerationReferenced)
+	require.Zero(t, p)
+	require.NoError(t, s.Catalog().FlipCheckoutRouteSlot(ctx, FlipCheckoutRouteSlotRequest{
+		CheckoutID: payloadCheckoutID, Slot: RouteSlotDirty, GenerationID: parent, State: RouteActive,
+	}))
+	drain(last)
+	p, err = s.RetirePayloadGenerationQuantum(ctx, parent, nil)
+	require.ErrorIs(t, err, ErrCatalogGenerationReferenced)
+	require.Zero(t, p)
+	require.NoError(t, s.Catalog().DeleteCheckoutRoute(ctx, payloadCheckoutID))
+	p, err = s.RetirePayloadGenerationQuantum(ctx, parent, func(id int64) bool { return id == parent })
+	require.ErrorIs(t, err, ErrPayloadGenerationInUse)
+	require.Zero(t, p)
+	require.Positive(t, countAtGeneration(t, s, "nodes", parent))
+	drain(parent)
+	require.Zero(t, countAtGeneration(t, s, "nodes", parent))
+}
+
 func TestPayloadRetirementQuantumRefusalAndWriterDeadlineHaveNoProgress(t *testing.T) {
 	for _, kind := range []string{"lease", "route", "expired", "held_writer"} {
 		t.Run(kind, func(t *testing.T) {

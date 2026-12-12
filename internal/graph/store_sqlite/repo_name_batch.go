@@ -76,9 +76,7 @@ func (s *Store) CountRepoLanguageSymbols(repoPrefix string, languages []string) 
 	if len(uniq) == 0 {
 		return 0
 	}
-	query := `SELECT COUNT(*) FROM nodes
-WHERE repo_prefix = ? AND language IN (` + strings.Repeat(",?", len(uniq))[1:] + `)
-  AND kind <> ? AND kind <> ? AND view_gen = ?`
+	query := repoLanguageCountSQL(len(uniq))
 	args := make([]any, 0, len(uniq)+4)
 	args = append(args, repoPrefix)
 	for _, language := range uniq {
@@ -91,6 +89,14 @@ WHERE repo_prefix = ? AND language IN (` + strings.Repeat(",?", len(uniq))[1:] +
 		return 0
 	}
 	return count
+}
+
+// Keep both seek keys eligible, but prefer the repo seek to scanning a
+// whole generation through the covering histogram. Bulk can drop either.
+func repoLanguageCountSQL(n int) string {
+	return `SELECT COUNT(*) FROM nodes
+WHERE repo_prefix = ? AND +language IN (` + strings.Repeat(",?", n)[1:] + `)
+  AND kind <> ? AND kind <> ? AND likely(view_gen = ?)`
 }
 
 // nameLookupSQLObserver, when a test sets it, is told the statement each
