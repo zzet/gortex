@@ -111,9 +111,10 @@ type parkingCheckout struct {
 }
 
 // parkBusyLocked reports whether a registered coordinator must not be parked
-// now: an activation is building for it, a chain fold of it holds the build
-// lane, or a park of it is already in progress. Callers hold coordMu; it takes
-// no coordinator lock.
+// now: an activation is building for it, a park of it is already in
+// progress, a chain fold of it holds the build lane, or it has work in hand
+// (capBusy: a wake, cycle, text build, edit or refresh). Callers hold coordMu;
+// it only try-locks the coordinator's locks and never waits on one.
 func (l *CheckoutLifecycle) parkBusyLocked(checkoutID string, coordinator *CheckoutCoordinator) bool {
 	if _, activating := l.coordinatorActivating[checkoutID]; activating {
 		return true
@@ -121,7 +122,7 @@ func (l *CheckoutLifecycle) parkBusyLocked(checkoutID string, coordinator *Check
 	if _, parking := l.parking[checkoutID]; parking {
 		return true
 	}
-	return coordinator.compactionInFlight()
+	return coordinator.compactionInFlight() || coordinator.capBusy() != ""
 }
 
 // checkoutParked reports whether a checkout is parked or being parked.
@@ -412,7 +413,7 @@ func (l *CheckoutLifecycle) runParkLoop(stop, wake <-chan struct{}, done chan<- 
 		base = context.Background()
 	}
 	for {
-		timer := time.NewTimer(l.idleSettings().scanEvery())
+		timer := time.NewTimer(l.parkLoopEvery())
 		select {
 		case <-stop:
 			timer.Stop()
@@ -427,9 +428,12 @@ func (l *CheckoutLifecycle) runParkLoop(stop, wake <-chan struct{}, done chan<- 
 	}
 }
 
-// parkPass is one pass of the park loop.
+// parkPass is one pass of the park loop: the idle rule, then the
+// live-coordinator cap and the checkout searcher limits
+// (checkout_coordinator_cap.go).
 func (l *CheckoutLifecycle) parkPass(ctx context.Context) {
 	if _, err := l.ReleaseIdleCheckouts(ctx); err != nil && ctx.Err() == nil {
 		l.logger.Debug("checkout lifecycle: idle pass failed", zap.Error(err))
 	}
+	l.capRules(ctx)
 }

@@ -759,12 +759,14 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 			logger.Warn("serverstack: views.retain_inactive is not a positive duration; using the shipped window",
 				zap.String("value", conf.Views.RetainInactive))
 		}
+		coordinators := coordinatorLimits(conf.Views, logger)
 		lifecycle, lerr := indexer.NewCheckoutLifecycle(indexer.CheckoutLifecycleConfig{
 			MultiIndexer:  mi,
 			ConfigManager: cm,
 			Graph:         g,
 			Logger:        logger,
 			LazyWorktrees: conf.Views.LazyWorktreeActivation,
+			Coordinators:  coordinators,
 			// A linked worktree's plain save wakes its coordinator.
 			WatchCheckouts: true,
 			RefViews: indexer.RefViewRetention{
@@ -1093,4 +1095,28 @@ func EagerLSPEnabled(sem config.SemanticConfig) bool {
 		return v == "1" || strings.EqualFold(v, "true")
 	}
 	return sem.EagerLSP
+}
+
+// coordinatorLimits parses the views block's coordinator keys once, at the
+// stack boundary. Parking is on unless views.coordinator_parking says off;
+// an unrecognised switch value or a negative bound is logged and treated as
+// unset.
+func coordinatorLimits(views config.ViewsConfig, logger *zap.Logger) indexer.CoordinatorLimits {
+	parking, recognized := views.CoordinatorParkingSetting()
+	if !recognized {
+		logger.Warn("serverstack: views.coordinator_parking is neither on nor off; parking stays on",
+			zap.String("value", views.CoordinatorParking))
+	}
+	limits := indexer.CoordinatorLimits{Parking: parking, MaxLive: views.MaxLiveCoordinators, MemoryBudget: views.CoordinatorMemoryBudget}
+	if limits.MaxLive < 0 {
+		logger.Warn("serverstack: views.max_live_coordinators is negative; deriving the cap",
+			zap.Int("value", views.MaxLiveCoordinators))
+		limits.MaxLive = 0
+	}
+	if limits.MemoryBudget < 0 {
+		logger.Warn("serverstack: views.coordinator_memory_budget is negative; deriving the budget",
+			zap.Int64("value", views.CoordinatorMemoryBudget))
+		limits.MemoryBudget = 0
+	}
+	return limits
 }

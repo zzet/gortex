@@ -735,6 +735,15 @@ type CheckoutCoordinator struct {
 	textOwner       checkoutTextOwner
 	textIncoming    atomic.Pointer[checkoutTextSnapshot]
 	textDestination atomic.Pointer[checkoutTextRestart]
+	// textUsedAt is when a search last used the searcher (unix nanoseconds,
+	// 0 for never) and textLive whether one is built. The searcher limits
+	// read both without textMu (checkout_text_limits.go).
+	textUsedAt atomic.Int64
+	textLive   atomic.Bool
+	// sampledCh is closed by the first working-copy sample a cycle records
+	// (noteDirtyFingerprint), which is what a search of a parked checkout
+	// waits for after reactivating it. Guarded by mu.
+	sampledCh chan struct{}
 
 	cycleDone func(CheckoutCycle)
 	// prewarm loads the view reader's masks for a stack a flip will route

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -74,6 +75,11 @@ type CheckoutTextQuery struct {
 //     return lines the view does not have.
 //   - The checkout has no route at all, so nothing has published a view of it
 //     and no layer vouches for what is on the root.
+//
+// A parked checkout is the one case where a missing coordinator is waited
+// for: the search reactivates it and waits, bounded, for its first sample
+// (awaitParkedSearchCoordinator), so an idle worktree that was parked to make
+// room answers instead of reporting that nothing indexes it.
 func (l *CheckoutLifecycle) GrepCheckout(ctx context.Context, q CheckoutTextQuery) ([]trigram.Match, bool, error) {
 	if l == nil || q.CheckoutID == "" || q.Query == "" {
 		return nil, false, nil
@@ -81,6 +87,9 @@ func (l *CheckoutLifecycle) GrepCheckout(ctx context.Context, q CheckoutTextQuer
 	l.coordMu.Lock()
 	coordinator := l.coordinators[q.CheckoutID]
 	l.coordMu.Unlock()
+	if coordinator == nil {
+		coordinator = l.awaitParkedSearchCoordinator(ctx, q.CheckoutID)
+	}
 	if coordinator == nil {
 		return nil, false, nil
 	}
@@ -91,6 +100,9 @@ func (l *CheckoutLifecycle) GrepCheckout(ctx context.Context, q CheckoutTextQuer
 	if !describes {
 		return nil, false, nil
 	}
+	// Stamped before the searcher is prepared, so the searcher limits never
+	// take a just-built index for an unused one.
+	coordinator.noteTextUse(l.clock())
 	searcher, err := coordinator.textSearcher(ctx)
 	if err == errCheckoutTextUnavailable {
 		return nil, false, nil
@@ -419,6 +431,7 @@ func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry boo
 	state.corpus = corpus
 	state.manifest, state.hasManifest = manifest, hasManifest
 	c.textKey = key
+	c.textLive.Store(true)
 	return c.textIndex, nil
 }
 
@@ -689,7 +702,43 @@ func (c *CheckoutCoordinator) textChainManifest(ctx context.Context, chain []int
 func (c *CheckoutCoordinator) noteDirtyFingerprint(fingerprint string) {
 	c.mu.Lock()
 	c.dirtyFingerprint = fingerprint
+	if fingerprint != "" {
+		if c.sampledCh == nil {
+			c.sampledCh = make(chan struct{})
+		}
+		select {
+		case <-c.sampledCh:
+		default:
+			close(c.sampledCh)
+		}
+	}
 	c.mu.Unlock()
+}
+
+// sampled is closed once a cycle has recorded the checkout's first
+// working-copy sample, the point from which a search is keyed to the tree on
+// disk rather than to nothing.
+func (c *CheckoutCoordinator) sampled() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sampledCh == nil {
+		c.sampledCh = make(chan struct{})
+	}
+	return c.sampledCh
+}
+
+// noteTextUse records that a search used the checkout's searcher at now.
+func (c *CheckoutCoordinator) noteTextUse(now time.Time) {
+	if c == nil {
+		return
+	}
+	at := now.UnixNano()
+	for {
+		prev := c.textUsedAt.Load()
+		if prev >= at || c.textUsedAt.CompareAndSwap(prev, at) {
+			return
+		}
+	}
 }
 
 // dirtyKey is the working tree the searcher is keyed by: the fingerprint of
@@ -719,13 +768,22 @@ func (c *CheckoutCoordinator) releaseTextSearcher() {
 			manifest:    state.manifest,
 			hasManifest: state.hasManifest,
 			configHash:  c.configHash,
+			usedAt:      c.textUsedAt.Load(),
 		})
 	}
+	c.dropTextIndexLocked()
+	c.textMu.Unlock()
+}
+
+// dropTextIndexLocked forgets the built index and the state it was keyed to,
+// keeping the counters. The next search rebuilds from first use. Callers hold
+// textMu.
+func (c *CheckoutCoordinator) dropTextIndexLocked() {
 	c.textIndex = nil
 	c.textKey = ""
 	stats, skip := c.textState.stats, c.textState.skipPatch
 	c.textState = checkoutTextState{stats: stats, skipPatch: skip}
-	c.textMu.Unlock()
+	c.textLive.Store(false)
 }
 
 // textCorpus is the repo-relative file set the checkout's working tree

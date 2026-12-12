@@ -32,6 +32,9 @@ type checkoutTextSnapshot struct {
 	manifest    resolvedManifest
 	hasManifest bool
 	configHash  string
+	// usedAt is the searcher's last search when its coordinator stopped
+	// (unix nanoseconds), so the searcher limits can age a parked snapshot.
+	usedAt int64
 }
 
 // The lifecycle binds this slot while the exact actor is registered. Its
@@ -160,6 +163,7 @@ func (c *CheckoutCoordinator) adoptCheckoutText(ctx context.Context, route store
 		return false
 	}
 	c.textIndex, c.textKey = snapshot.index, snapshot.key
+	c.textLive.Store(true)
 	state := &c.textState
 	state.routed, state.commit, state.dirty, state.epoch = true, route.CommitGenerationID, route.DirtyGenerationID, route.RouteEpoch
 	state.servingRoute = route

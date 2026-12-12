@@ -126,6 +126,10 @@ type CheckoutLifecycleConfig struct {
 	// (checkout_idle_release.go, checkout_park.go). The zero value runs no
 	// park loop; the daemon's stack enables it.
 	Idle IdleCheckoutConfig
+	// Coordinators caps live coordinators and checkout searchers
+	// (checkout_coordinator_cap.go). The zero value parks nothing; the
+	// daemon's stack enables it unless views.coordinator_parking is off.
+	Coordinators CoordinatorLimits
 
 	// indexBarrier is a test seam: it runs inside a promotion, between the
 	// sample the new corpus has to describe and the index that builds it,
@@ -220,6 +224,9 @@ type CheckoutLifecycle struct {
 	// retainedSweep tracks the throttling state for evictRetainedCoordinatorLayers
 	// (checkout_retained_budget.go).
 	retainedSweep retainedLayerSweepState
+	// capState is the live coordinator cap and the checkout searcher limits
+	// (checkout_coordinator_cap.go, checkout_text_limits.go).
+	capState coordinatorCapState
 
 	// observationMu bounds and coalesces first-request metadata work. Jobs
 	// belong to this lifecycle, not whichever request first waits for them.
@@ -551,6 +558,7 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 	// out of it — without editing the file the daemon reads.
 	l.cfgLazyWorktrees = cfg.LazyWorktrees
 	l.cfgWatchCheckouts = cfg.WatchCheckouts
+	l.capState.limits = cfg.Coordinators
 	if value, ok := worktreeLazyActivationEnv(); ok {
 		l.cfgLazyWorktrees = value
 	}
@@ -598,6 +606,8 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 	l.baseAdoptionRelease = l.catalog.ObserveDedicatedBaseAdoptions(l.dedicatedBaseAdopted)
 	if cfg.Idle.Enabled {
 		l.logIdleSettings()
+	}
+	if cfg.Idle.Enabled || cfg.Coordinators.Parking {
 		l.startParkLoop()
 	}
 	return l, nil
@@ -2586,6 +2596,9 @@ func (l *CheckoutLifecycle) beginCheckoutActivation(checkoutID string) (started,
 	}
 	l.coordinatorActivating[checkoutID] = struct{}{}
 	l.coordinatorStartWG.Add(1)
+	// The park loop makes room while the coordinator is being built, so the
+	// install rarely lands over the cap. It never blocks this lock.
+	l.wakeParker()
 	return true, false
 }
 
@@ -3453,6 +3466,9 @@ func (l *CheckoutLifecycle) installCoordinatorWithHead(
 	// the gauge stale until the next install or drop.
 	viewmetrics.SetGauge(viewmetrics.Coordinators, int64(len(l.coordinators)))
 	l.coordMu.Unlock()
+	// An install that did not come through an activation (an eager runtime
+	// worktree, a transition) can push the count over the cap too.
+	l.wakeParker()
 	return true
 }
 

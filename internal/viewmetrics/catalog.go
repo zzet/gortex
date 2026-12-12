@@ -117,6 +117,11 @@ const (
 	// CheckoutUseWritesTotal counts persisted last-use rows; writes are
 	// coalesced to at most one per checkout per minute.
 	CheckoutUseWritesTotal = "views_checkout_use_writes_total"
+	// CoordinatorCap is the live-coordinator cap the lifecycle resolved from
+	// views.max_live_coordinators or the coordinator memory budget. Read
+	// against Coordinators it is the overshoot: admission never waits for
+	// room, so a level above the cap means nothing was parkable.
+	CoordinatorCap = "views_coordinator_cap"
 
 	// GenerationPublishedTotal, GenerationSupersededTotal and
 	// GenerationRetiredTotal are the payload generation lifecycle, by who
@@ -243,6 +248,11 @@ const (
 	CheckoutSearcherInvalidatedTotal = "views_checkout_searcher_invalidated_total"
 	// CheckoutSearcherRebuildTotal breaks successful full builds down by reason.
 	CheckoutSearcherRebuildTotal = "views_checkout_searcher_rebuild_total"
+	// CheckoutSearchers is how many per-checkout trigram indexes the process
+	// holds, and CheckoutSearcherReleasesTotal how many were dropped by the
+	// idle limit or the searcher cap, by which one.
+	CheckoutSearchers             = "views_checkout_searchers"
+	CheckoutSearcherReleasesTotal = "views_checkout_searcher_releases_total"
 
 	// LSPWorkspaceTotal counts admissions to the per-checkout language-server
 	// workspace cap, by what the admission did.
@@ -402,8 +412,12 @@ const (
 )
 
 // Why a coordinator was parked: no use and no uncommitted edit for the idle
-// interval.
-const ParkReasonIdle = "idle"
+// interval, or the least recently used idle coordinator past the
+// live-coordinator cap.
+const (
+	ParkReasonIdle = "idle"
+	ParkReasonCap  = "cap"
+)
 
 // Linked-checkout contract scheduling policies: start a linked worktree's job
 // only once the daemon is idle, at most one at a time and spaced, or at once.
@@ -714,6 +728,13 @@ const (
 	WorkspaceStarved  = "starved"
 )
 
+// Checkout searcher release reasons: unused past the idle limit, or the least
+// recently used one past the searcher cap.
+const (
+	SearcherReleaseIdle = "idle"
+	SearcherReleaseCap  = "cap"
+)
+
 // ViewErrorCodes is the fallback-reason vocabulary: the stable wire codes
 // graphview produces. It is restated here rather than imported because the
 // packages that emit these counters are the ones graphview itself is built
@@ -829,13 +850,14 @@ var catalog = map[string]spec{
 	Coordinators:                {kind: kindGauge},
 	CheckoutSearcherParkedBytes: {kind: kindGauge},
 	CoordinatorParksTotal: {kind: kindCounter, labels: []labelSpec{
-		{name: LabelReason, values: []string{ParkReasonIdle}},
+		{name: LabelReason, values: []string{ParkReasonIdle, ParkReasonCap}},
 	}},
 	CheckoutsParked:        {kind: kindGauge},
 	CheckoutUnparkedTotal:  {kind: kindCounter},
 	IdleScanRunsTotal:      {kind: kindCounter},
 	IdleScanSamplesTotal:   {kind: kindCounter},
 	CheckoutUseWritesTotal: {kind: kindCounter},
+	CoordinatorCap:         {kind: kindGauge},
 
 	GenerationPublishedTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelOwner, values: []string{OwnerCheckout, OwnerRefView}},
@@ -939,6 +961,10 @@ var catalog = map[string]spec{
 			CheckoutRebuildFirstUse, CheckoutRebuildCommitMoved, CheckoutRebuildCommitMovedAlias,
 			CheckoutRebuildCommitMovedLarge, CheckoutRebuildNoManifest,
 		}},
+	}},
+	CheckoutSearchers: {kind: kindGauge},
+	CheckoutSearcherReleasesTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelReason, values: []string{SearcherReleaseIdle, SearcherReleaseCap}},
 	}},
 
 	LSPWorkspaceTotal: {kind: kindCounter, labels: []labelSpec{
