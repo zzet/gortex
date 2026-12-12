@@ -125,7 +125,7 @@ func (s *laneContentionSeam) contend(ctx context.Context, prefix string) {
 	for ctx.Err() == nil {
 		lane := s.mi.existingRepositoryMutationCoordinator(prefix)
 		if lane == nil {
-			sleepLaneContention(ctx, laneContentionRetry)
+			_ = sleepLaneContention(ctx, laneContentionRetry) // the loop rechecks ctx
 			continue
 		}
 		// runExclusiveFor's door (batch gate, then lane). The seam writes
@@ -135,7 +135,7 @@ func (s *laneContentionSeam) contend(ctx context.Context, prefix string) {
 			return sleepLaneContention(ctx, s.spec.hold)
 		})
 		if err != nil && ctx.Err() == nil {
-			sleepLaneContention(ctx, laneContentionRetry)
+			_ = sleepLaneContention(ctx, laneContentionRetry) // the loop rechecks ctx
 		}
 	}
 }
