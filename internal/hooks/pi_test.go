@@ -172,9 +172,9 @@ func TestHandlePi_StopReachesTheDaemonFromTheSessionCWD(t *testing.T) {
 	cwd := filepath.Join(repoFixtureRoot, "internal")
 	var dialed []string
 	old := callServerToolDaemonFn
-	callServerToolDaemonFn = func(dir, name string, _ map[string]any) string {
+	callServerToolDaemonFn = func(dir, name string, _ map[string]any) (string, bool) {
 		dialed = append(dialed, dir+" "+name)
-		return ""
+		return "", false
 	}
 	t.Cleanup(func() { callServerToolDaemonFn = old })
 

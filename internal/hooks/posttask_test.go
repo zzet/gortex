@@ -50,15 +50,15 @@ func TestRunPostTask_NoBridge(t *testing.T) {
 // unreachable bridge, and the Stop hook emitted the "relations: pending" briefing
 // where runPostTask promises silence. A live hook always probes the daemon socket
 // first (dispatch records hookCWD), so the daemon-socket seam makes the slow
-// refusal deterministic: it fails only once detectChangesWait has passed, and
-// the HTTP fallback to the unreachable port fails exactly as in
-// TestRunPostTask_NoBridge.
+// refusal deterministic: it reports the daemon as not reached only once
+// detectChangesWait has passed, and the HTTP fallback to the unreachable port
+// fails exactly as in TestRunPostTask_NoBridge.
 func TestRunPostTask_SlowUnreachableBridge_Silent(t *testing.T) {
 	delay := detectChangesWait + slowTransportFailureSlack
 	old := callServerToolDaemonFn
-	callServerToolDaemonFn = func(_, _ string, _ map[string]any) string {
+	callServerToolDaemonFn = func(_, _ string, _ map[string]any) (string, bool) {
 		time.Sleep(delay)
-		return ""
+		return "", false
 	}
 	t.Cleanup(func() { callServerToolDaemonFn = old })
 	setHookCWD(t.TempDir())
@@ -68,6 +68,41 @@ func TestRunPostTask_SlowUnreachableBridge_Silent(t *testing.T) {
 	out := captureStdout(t, func() { runPostTask(data, 1) })
 	if out != "" {
 		t.Errorf("expected no output when bridge unreachable, got: %q", out)
+	}
+}
+
+// TestRunPostTask_SocketRefusedLate_ReportsBusy covers the other answer the
+// daemon-socket seam can give, on the path a live Stop hook takes: a busy
+// daemon takes the detect_changes call up only after wait_deadline has passed
+// and refuses it with a tool error. The daemon was reached, with nothing
+// usable, so the seam reports ("", true) and the briefing says "relations:
+// pending" — the case that answer is kept for. The call must end at the
+// socket: nothing usually listens on the HTTP port in a live session, and
+// falling through to it would report an unreachable bridge and go silent
+// instead.
+func TestRunPostTask_SocketRefusedLate_ReportsBusy(t *testing.T) {
+	old := callServerToolDaemonFn
+	callServerToolDaemonFn = func(_, _ string, _ map[string]any) (string, bool) {
+		time.Sleep(detectChangesWait + slowTransportFailureSlack)
+		return "", true
+	}
+	t.Cleanup(func() { callServerToolDaemonFn = old })
+	setHookCWD(t.TempDir())
+	defer setHookCWD("")
+
+	started := time.Now()
+	changes, answered := detectChangeSet(1)
+	if changes != nil || answered {
+		t.Errorf("detectChangeSet on a late socket refusal = (%v, %v), want (nil, false)", changes, answered)
+	}
+	if elapsed := time.Since(started); elapsed < detectChangesWait {
+		t.Fatalf("the refusal arrived after %v, before detectChangesWait; the late branch is not exercised", elapsed)
+	}
+
+	data := []byte(`{"hook_event_name":"Stop","stop_hook_active":false}`)
+	out := captureStdout(t, func() { runPostTask(data, 1) })
+	if !strings.Contains(out, "relations: pending") {
+		t.Errorf("expected the busy-daemon advisory when the daemon refuses detect_changes late, got: %q", out)
 	}
 }
 

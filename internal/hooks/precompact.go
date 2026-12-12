@@ -341,15 +341,20 @@ type callProbe struct {
 // while a live hook process — which sets hookCWD from the payload — reaches a
 // normally-running daemon that only listens on the socket.
 //
-// reached is false only when no transport got an answer — every dial was
-// refused, every connection dropped — which is what an unreachable bridge
-// looks like, however long the failure took. It is not inferred from the
-// reply's timing: a refused dial can outlast a briefing's whole budget
-// (#2250).
+// reached is true once a transport got an answer — the daemon socket read a
+// response frame, or an HTTP response arrived — whatever it said: a tool
+// error or a non-200 counts, since something is listening. It is false only
+// when no transport did — every dial was refused, every connection dropped —
+// which is what an unreachable bridge looks like, however long the failure
+// took. It is not inferred from the reply's timing: a refused dial can
+// outlast a briefing's whole budget (#2250).
 //
-// Only a non-empty reply from the socket seam counts as reaching the daemon.
-// The seam folds a failed dial and a daemon's tool error into the same "", so
-// an empty one is no evidence either way and falls through to HTTP.
+// The daemon socket is tried first and is authoritative: when it answers
+// with nothing usable — it refuses a wait_deadline that passed before it took
+// the call up — the call ends there, reached, instead of falling through to
+// the HTTP port, which nothing usually listens on in a live session, whose
+// silence would then read as an unreachable bridge. Only an unreachable
+// socket falls through to HTTP.
 func callServerToolReach(port int, name string, args map[string]any) (raw string, reached bool) {
 	return callServerToolReachCtx(context.Background(), port, name, args, loadHookCWD(), callServerToolDaemonFn, callServerToolDialFn, nil)
 }
@@ -360,12 +365,14 @@ func callServerToolReachCtx(
 	name string,
 	args map[string]any,
 	cwd string,
-	daemonFn func(string, string, map[string]any) string,
+	daemonFn func(string, string, map[string]any) (raw string, reached bool),
 	dialFn func(context.Context, string, string) (net.Conn, error),
 	probe *callProbe,
 ) (raw string, reached bool) {
 	if cwd != "" {
-		if raw := daemonFn(cwd, name, args); raw != "" {
+		if raw, socketReached := daemonFn(cwd, name, args); raw != "" || socketReached {
+			// Answered, with text or with nothing usable: either way the
+			// daemon's answer stands (see callServerToolReach).
 			return raw, true
 		}
 	}
