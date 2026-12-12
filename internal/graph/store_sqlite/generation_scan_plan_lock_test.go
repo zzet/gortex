@@ -110,6 +110,10 @@ func TestGenerationScanPlansLockedAcrossStatisticsRegimes(t *testing.T) {
 				byKind := explainOnConn(t, ctx, conn, baseEdgesByKindSQL, string(graph.EdgeProvides), baseViewGeneration)
 				assertPlanShape(t, "edges_by_kind", byKind, "USING INDEX edges_by_kind (kind=?)", nil,
 					[]string{"edges_by_generation", "edges_by_to", "SCAN edges"})
+				byKindPaged := explainOnConn(t, ctx, conn, edgeKindPageSQL(lookupEdgeCols, edgesByKindIndexName, false),
+					baseViewGeneration, string(graph.EdgeProvides), int64(0), int64(1<<40), analysisProjectionPageSize)
+				assertPlanShape(t, "edges_by_kind_paged", byKindPaged, "USING INDEX edges_by_kind (kind=? AND rowid>? AND rowid<?)", nil,
+					[]string{"edges_by_generation", "edges_by_to", "SCAN edges", "TEMP B-TREE"})
 
 				// A dense kind of the fixture and a kind it has no rows of.
 				for _, kind := range []graph.EdgeKind{graph.EdgeCalls, graph.EdgeExtends} {

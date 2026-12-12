@@ -174,6 +174,25 @@ pub const fn zero() -> i32 { 0 }
 	assert.Equal(t, true, z.Meta["is_const"])
 }
 
+func TestRsExtractor_StoredSignature(t *testing.T) {
+	const lifetime = `fn f<'a>(x: &'a str) -> &'a str`
+	const literals = `fn f(b: [u8; '/' as usize], c: [u8; "//".len()])`
+	const macro = `fn f(x: m!(a, "b"))`
+	for _, tc := range []struct{ name, declaration, want string }{
+		{"lifetime", lifetime, lifetime},
+		{"nested block comment", `fn f(a: u8, /* one /* nested */ */ b: u8)`, `fn f(a: u8, b: u8)`},
+		{"literals", literals, literals},
+		{"macro type", macro, macro},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			byID, _ := rustNodesByID(t, tc.declaration+" { todo!() }")
+			f := byID["probe.rs::f"]
+			require.NotNil(t, f)
+			require.Equal(t, tc.want, f.Meta["signature"])
+		})
+	}
+}
+
 // A comment sitting between an attribute stack and its item is ordinary
 // Rust style; it used to discard every attribute above it.
 func TestRsExtractor_AttributesSurviveInterleavedComment(t *testing.T) {
