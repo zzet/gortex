@@ -139,7 +139,16 @@ func TestHotspotConsumersStartAnalysis(t *testing.T) {
 				require.Contains(t, cold["markdown"], "Retry in")
 				require.Contains(t, cold["markdown"], "16 indexed symbols")
 			}
-			require.Eventually(t, srv.analysisSnapshotStillCurrent, 5*time.Second, 10*time.Millisecond)
+			// The cold read started the pass. Wait for that pass to finish, not
+			// for its snapshot to be installed: the pass keeps running, and
+			// ensureAnalysis keeps answering analysis_pending, through its
+			// warm-up tail after the install. If no read started a pass, the
+			// wait ends at once and the currency check below fails. The bound
+			// only limits how long a hung pass takes to fail; a background pass
+			// may yield to other tool calls in the process at each checkpoint.
+			require.Eventually(t, func() bool { return !srv.analysisRun.running.Load() },
+				time.Minute, 10*time.Millisecond, "the pass the cold read started must finish")
+			require.True(t, srv.analysisSnapshotStillCurrent(), "the finished pass must leave a current snapshot")
 			warm := read()
 			require.NotContains(t, warm, "status")
 			switch surface {
