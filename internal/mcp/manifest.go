@@ -55,6 +55,16 @@ type ringMember struct {
 // format; budget pressure demotes an entry to a cheaper tier (full →
 // compressed → outline) rather than dropping it outright.
 func (s *Server) buildContextManifest(ctx context.Context, focus, outlineCandidates []*graph.Node, budget int) map[string]any {
+	mani, _ := s.buildContextManifestWithSavings(ctx, focus, outlineCandidates, budget)
+	return mani
+}
+
+// buildContextManifestWithSavings builds the graded-fidelity manifest and
+// returns one pendingSavings entry for every manifest entry that embeds source.
+// Callers that deliver the manifest as a read-family payload (graded
+// smart_context) flush the returned observations after if_none_match gating;
+// dry-run estimates and tools that book via the retrieval path discard them.
+func (s *Server) buildContextManifestWithSavings(ctx context.Context, focus, outlineCandidates []*graph.Node, budget int) (map[string]any, []pendingSavings) {
 	if budget <= 0 {
 		nodes := 0
 		if s.graph != nil {
@@ -65,7 +75,17 @@ func (s *Server) buildContextManifest(ctx context.Context, focus, outlineCandida
 	used := 0
 	placed := make(map[string]bool)
 	entries := make([]map[string]any, 0, len(focus)+len(outlineCandidates))
+	var pending []pendingSavings
 	omitted := 0
+	recordEntry := func(n *graph.Node, absPath string, totalFileChars int, fullSrc string, returned int64) {
+		pending = append(pending, pendingSavings{
+			node:     n,
+			absPath:  absPath,
+			tool:     "smart_context",
+			returned: returned,
+			fullFile: int64(tokens.EstimateFromSample(totalFileChars, fullSrc)),
+		})
+	}
 	// siblingCache memoises the polymorphic-family size per node ID for
 	// the duration of this call — a type that recurs across focus and
 	// ring is counted once.
@@ -97,12 +117,12 @@ func (s *Server) buildContextManifest(ctx context.Context, focus, outlineCandida
 
 	base := func(n *graph.Node) map[string]any {
 		e := map[string]any{
-			"id":         n.ID,
-			"kind":       string(n.Kind),
-			"name":       n.Name,
-			"file_path":  n.FilePath,
-			"language":   n.Language,
-			"start_line": n.StartLine,
+			"id":            n.ID,
+			"kind":          string(n.Kind),
+			"name":          n.Name,
+			"file_path":     n.FilePath,
+			"language":      n.Language,
+			"start_line":    n.StartLine,
 			"relation":      "",
 			"distance":      0,
 			"compressed":    false,
@@ -130,7 +150,7 @@ func (s *Server) buildContextManifest(ctx context.Context, focus, outlineCandida
 		}
 		placed[n.ID] = true
 		e := base(n)
-		src := s.manifestSymbolSource(ctx, n)
+		src, absPath, totalFileChars := s.manifestSymbolSourceWithStats(ctx, n)
 		if src != "" {
 			// Flow-spine-aware polymorphic-sibling skeletonization: a focus
 			// type / interface / method in a large interchangeable family
@@ -149,6 +169,7 @@ func (s *Server) buildContextManifest(ctx context.Context, focus, outlineCandida
 						e["off_spine"] = !onSpine[n.ID]
 						used += cc
 						entries = append(entries, e)
+						recordEntry(n, absPath, totalFileChars, src, int64(cc))
 						continue
 					}
 				}
@@ -158,6 +179,7 @@ func (s *Server) buildContextManifest(ctx context.Context, focus, outlineCandida
 				e["source"] = src
 				used += full
 				entries = append(entries, e)
+				recordEntry(n, absPath, totalFileChars, src, int64(full))
 				continue
 			}
 			if comp, err := elide.CompressString(src, n.Language); err == nil {
@@ -167,6 +189,7 @@ func (s *Server) buildContextManifest(ctx context.Context, focus, outlineCandida
 					e["compressed"] = true
 					used += cc
 					entries = append(entries, e)
+					recordEntry(n, absPath, totalFileChars, src, int64(cc))
 					continue
 				}
 			}
@@ -188,7 +211,7 @@ func (s *Server) buildContextManifest(ctx context.Context, focus, outlineCandida
 		e := base(n)
 		e["relation"] = rm.relation
 		e["distance"] = 1
-		src := s.manifestSymbolSource(ctx, n)
+		src, absPath, totalFileChars := s.manifestSymbolSourceWithStats(ctx, n)
 		if src != "" {
 			comp := src
 			if c, err := elide.CompressString(src, n.Language); err == nil {
@@ -200,6 +223,7 @@ func (s *Server) buildContextManifest(ctx context.Context, focus, outlineCandida
 				e["compressed"] = true
 				used += cc
 				entries = append(entries, e)
+				recordEntry(n, absPath, totalFileChars, src, int64(cc))
 				continue
 			}
 		}
@@ -235,26 +259,34 @@ func (s *Server) buildContextManifest(ctx context.Context, focus, outlineCandida
 		"tokens_used":  used,
 		"omitted":      omitted,
 		"entries":      entries,
-	}
+	}, pending
 }
 
 // manifestSymbolSource reads the on-disk source of a symbol worth
 // embedding (functions, methods, types, interfaces). Returns "" when
 // the symbol has no usable kind, range, or path.
 func (s *Server) manifestSymbolSource(ctx context.Context, n *graph.Node) string {
+	src, _, _ := s.manifestSymbolSourceWithStats(ctx, n)
+	return src
+}
+
+// manifestSymbolSourceWithStats reads the on-disk source of a symbol worth
+// embedding along with its resolved path and the backing file's total char
+// count for token-savings accounting.
+func (s *Server) manifestSymbolSourceWithStats(ctx context.Context, n *graph.Node) (string, string, int) {
 	if n == nil || !manifestSourceKinds[n.Kind] {
-		return ""
+		return "", "", 0
 	}
 	if n.StartLine <= 0 || n.EndLine <= 0 {
-		return ""
+		return "", "", 0
 	}
 	absPath, err := s.resolveNodePath(ctx, n)
 	if err != nil {
-		return ""
+		return "", "", 0
 	}
-	src, _, _, err := s.readLinesForCtx(ctx, absPath, n.StartLine, n.EndLine, 0)
+	src, _, totalFileChars, err := s.readLinesForCtx(ctx, absPath, n.StartLine, n.EndLine, 0)
 	if err != nil {
-		return ""
+		return "", "", 0
 	}
 	// smart_context is an assembly surface, so config-leaf secrets are always
 	// withheld here — the explicit-read override lives on read_file /
@@ -262,7 +294,7 @@ func (s *Server) manifestSymbolSource(ctx context.Context, n *graph.Node) string
 	if red, did := s.maybeRedactNodeSource(n, false, src); did {
 		src = red
 	}
-	return src
+	return src, absPath, totalFileChars
 }
 
 // skeletonizableKind reports whether a node kind participates in a

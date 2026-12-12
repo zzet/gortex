@@ -2373,8 +2373,10 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 	// and the keyword-match remainder as an outline — all packed
 	// under one token budget.
 	if graded {
-		result["context_manifest"] = s.buildContextManifest(
+		var manifestPending []pendingSavings
+		result["context_manifest"], manifestPending = s.buildContextManifestWithSavings(
 			ctx, relevantSymbols, outlineCandidates, tokenBudget)
+		pending = append(pending, manifestPending...)
 	}
 
 	// 5b. Include cross-repo dependencies when in multi-repo mode.

@@ -127,3 +127,76 @@ func TestExportContextSavingsBookedUnderExportContext(t *testing.T) {
 		require.Equal(t, "export_context", ev.Tool)
 	}
 }
+
+// TestGradedSmartContextRecordsSavings verifies that graded smart_context books
+// token savings for every manifest entry that embeds source, skips booking on
+// dry-run estimates and if_none_match hits, and never double-books (#713).
+func TestGradedSmartContextRecordsSavings(t *testing.T) {
+	srv, _, _ := newSingleRepoServer(t)
+	ctx := context.Background()
+
+	store, err := savings.Open("")
+	require.NoError(t, err)
+	srv.InitSavings(store, "")
+
+	calls := func() int64 {
+		return srv.tokenStats.snapshot()["calls_counted"].(int64)
+	}
+
+	// Dry-run estimate must not book any savings.
+	est := callToolByName(t, srv, ctx, "smart_context", map[string]any{
+		"task":     "Hello",
+		"fidelity": "graded",
+		"estimate": true,
+	})
+	require.False(t, est.IsError, "graded estimate must succeed: %s", textOfResult(t, est))
+	require.Equal(t, int64(0), calls(), "estimate=true must not record savings")
+
+	// Transferring graded smart_context must book once per manifest entry that
+	// ships source (and nothing from the !graded flat branch).
+	res := callToolByName(t, srv, ctx, "smart_context", map[string]any{
+		"task":     "Hello",
+		"fidelity": "graded",
+	})
+	require.False(t, res.IsError, "graded smart_context must succeed: %s", textOfResult(t, res))
+
+	var payload struct {
+		ETag            string `json:"etag"`
+		ContextManifest struct {
+			Entries []struct {
+				Source string `json:"source"`
+			} `json:"entries"`
+		} `json:"context_manifest"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(textOfResult(t, res)), &payload))
+	require.NotEmpty(t, payload.ETag)
+
+	var embedded int64
+	for _, e := range payload.ContextManifest.Entries {
+		if e.Source != "" {
+			embedded++
+		}
+	}
+	require.Greater(t, embedded, int64(0), "graded manifest must embed at least one symbol source")
+	require.Equal(t, embedded, calls(), "graded smart_context must record one savings observation per embedded entry")
+
+	snap := srv.tokenStats.snapshot()
+	require.Greater(t, snap["tokens_returned"].(int64), int64(0))
+	require.GreaterOrEqual(t, snap["tokens_saved"].(int64), int64(0))
+
+	events, err := store.EventsSince(time.Time{})
+	require.NoError(t, err)
+	require.Len(t, events, int(embedded))
+	for _, ev := range events {
+		require.Equal(t, "smart_context", ev.Tool)
+	}
+
+	// A warm if_none_match poll must not record again.
+	warm := callToolByName(t, srv, ctx, "smart_context", map[string]any{
+		"task":          "Hello",
+		"fidelity":      "graded",
+		"if_none_match": payload.ETag,
+	})
+	require.False(t, warm.IsError, "not-modified graded smart_context must succeed: %s", textOfResult(t, warm))
+	require.Equal(t, embedded, calls(), "not-modified graded smart_context must not record")
+}
