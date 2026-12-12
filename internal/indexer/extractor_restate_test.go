@@ -76,7 +76,7 @@ func testGoExtractorBumpRestates(t *testing.T, unreadableDir bool) {
 	require.NoError(t, err)
 	require.True(t, found)
 	older := extractorVersionsSnapshot()
-	older["go"] = extractorVersionForLang("go") - 1
+	older["go"] = extractorRestateVersions["go"] - 1
 	encoded, err := json.Marshal(older)
 	require.NoError(t, err)
 	state.ExtractorVersions = string(encoded)

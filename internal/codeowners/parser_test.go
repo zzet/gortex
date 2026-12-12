@@ -35,6 +35,23 @@ func TestParse_StripsInlineComments(t *testing.T) {
 	}
 }
 
+func TestParse_StripsTabSeparatedInlineComments(t *testing.T) {
+	src := []byte("*.go @go-team\t# owners of all go files\n/docs/\t# no owners yet\n")
+	rules := Parse(src)
+	if len(rules) != 2 {
+		t.Fatalf("expected 2 rules, got %+v", rules)
+	}
+	if len(rules[0].Owners) != 1 || rules[0].Owners[0] != "@go-team" {
+		t.Errorf("rule 0 owners = %q, want [@go-team]", rules[0].Owners)
+	}
+	if rules[1].Pattern != "/docs/" || len(rules[1].Owners) != 0 {
+		t.Errorf("rule 1 = %+v, want /docs/ with no owners", rules[1])
+	}
+	if got := MatchFile("docs/a.md", rules); got != nil {
+		t.Errorf("MatchFile(docs/a.md) = %q, want nil (the comment is not an owner)", got)
+	}
+}
+
 func TestMatchFile_LastMatchWins(t *testing.T) {
 	rules := Parse([]byte(`* @everyone
 *.go @go-team

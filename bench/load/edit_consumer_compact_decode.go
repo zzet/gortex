@@ -217,7 +217,7 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 			}
 		}
 	}
-	if operation == "change.verify" && body["clean"] != (len(body["violations"].([]any)) == 0) {
+	if operation == "change.verify" && body["clean"] != (len(body["violations"].([]any)) == 0 && len(body["errors"].([]any)) == 0) {
 		return nil, errors.New("compact verify clean/violation contradiction")
 	}
 	if !editConsumerPayloadValid(body) {
