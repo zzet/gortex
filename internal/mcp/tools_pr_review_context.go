@@ -241,22 +241,20 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 
 	// Share one call-level impact budget across the composite impact walk and
 	// every per-file walk in diff_context instead of renewing 3 s per file.
-	impactCtx, cancelImpact := withDiffImpactBudget(ctx)
+	impactCtx, cancelImpact := withDiffImpactBudget(ctx, s.diffImpactBudgetCap())
 	defer cancelImpact()
 
 	// --- composite impact (verdict input; also exposed) ---
 	if len(ids) > 0 {
-		imp, scored := diffImpactWithinBudget(impactCtx, s.readerFor(ctx), ids, communities, processes)
-		if !scored {
+		imp, complete := diffImpactWithinBudget(impactCtx, s.readerFor(ctx), ids, communities, processes)
+		if !complete {
 			out.Complete = false
-			affected := 0
-			if imp != nil {
-				affected = imp.TotalAffected
-			}
+		}
+		if imp == nil {
 			out.Impact = &prReviewImpact{
 				Risk:          riskUnknown,
-				TotalAffected: affected,
-				Summary:       "impact budget exhausted; blast radius not fully scored",
+				TotalAffected: 0,
+				Summary:       "impact budget exhausted; blast radius not scored",
 			}
 			out.Gates = append(out.Gates, prReviewImpactGate(analysis.RiskLevel(riskUnknown)))
 		} else {
@@ -271,14 +269,18 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 
 	// --- section: diff_context ---
 	if wantDiffCtx {
-		dcSyms, dcComplete := s.buildDiffContextSection(ctx, impactCtx, diff, communities, processes)
+		dcSyms, dcComplete, dcHasUnknown := s.buildDiffContextSection(ctx, impactCtx, diff, communities, processes)
 		out.DiffContext = dcSyms
 		dcStatus := prReviewPass
 		dcDetail := detailf("%d changed symbol(s) across %d file(s)", len(out.DiffContext), len(diff.ChangedFiles))
 		if !dcComplete {
 			out.Complete = false
+		}
+		if dcHasUnknown {
 			dcStatus = prReviewWarn
 			dcDetail += " (incomplete: impact budget exhausted; unscored files marked UNKNOWN)"
+		} else if !dcComplete {
+			dcDetail += " (incomplete: impact walk truncated; partial risks are lower bounds)"
 		}
 		out.Gates = append(out.Gates, reviewGate{
 			Name: "diff_context", Status: dcStatus, Detail: dcDetail,
@@ -378,7 +380,7 @@ func (s *Server) prReviewDiffFromIDs(ctx context.Context, idsArg string) *analys
 // the same per-symbol enrichment diff_context surfaces (signature, depth-1
 // callers/callees, community, processes) plus the per-file blast-radius risk
 // tier, capped to keep the section bounded.
-func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, diff *analysis.DiffResult, communities *analysis.CommunityResult, processes *analysis.ProcessResult) ([]diffContextSymbol, bool) {
+func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, diff *analysis.DiffResult, communities *analysis.CommunityResult, processes *analysis.ProcessResult) ([]diffContextSymbol, bool, bool) {
 	const cap = 50
 	engine := s.engineFor(ctx)
 	reader := s.readerFor(ctx)
@@ -387,7 +389,7 @@ func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, diff *a
 	fileIDs := map[string][]string{}
 	for _, cs := range diff.ChangedSymbols {
 		if ctx.Err() != nil {
-			return nil, false
+			return nil, false, false
 		}
 		if cs.ID == "" {
 			continue
@@ -406,14 +408,18 @@ func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, diff *a
 
 	fileRisk := make(map[string]string, len(filePaths))
 	complete := true
+	hasUnknown := false
 	for _, fp := range filePaths {
 		if ctx.Err() != nil {
-			return nil, false
+			return nil, false, hasUnknown
 		}
-		imp, scored := diffImpactWithinBudget(impactCtx, reader, fileIDs[fp], communities, processes)
-		if !scored {
-			fileRisk[fp] = riskUnknown
+		imp, walkComplete := diffImpactWithinBudget(impactCtx, reader, fileIDs[fp], communities, processes)
+		if !walkComplete {
 			complete = false
+		}
+		if imp == nil {
+			fileRisk[fp] = riskUnknown
+			hasUnknown = true
 			continue
 		}
 		fileRisk[fp] = string(imp.Risk)
@@ -422,7 +428,7 @@ func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, diff *a
 	var syms []diffContextSymbol
 	for _, cs := range diff.ChangedSymbols {
 		if ctx.Err() != nil {
-			return nil, false
+			return nil, false, hasUnknown
 		}
 		if len(syms) >= cap {
 			break
@@ -464,7 +470,7 @@ func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, diff *a
 		}
 		syms = append(syms, info)
 	}
-	return syms, complete
+	return syms, complete, hasUnknown
 }
 
 // buildConfigAuditSection runs the agent-config drift audit over the repo's
