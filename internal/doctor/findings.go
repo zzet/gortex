@@ -82,6 +82,10 @@ type AgentHooks struct {
 	// posture concept leave it false and keep the original warning
 	// semantics.
 	PostToolUseDenyPosture bool
+	// StopDiagnosticsOff is set when the user turned the Stop hook's
+	// end-of-turn briefing off. The hook still runs for its other work, so
+	// "ran but never emitted" is what they asked for.
+	StopDiagnosticsOff bool
 	// HooksDisabled marks a harness whose configuration switches hook
 	// execution off wholesale. It explains an idle install completely, so it
 	// must pre-empt the trust and PATH remedies — both of which would send
@@ -258,6 +262,12 @@ func Diagnose(agent AgentHooks, summary hooks.EffectivenessSummary, adoption Ado
 				add(SeverityInfo, "",
 					"%s ran %d time(s) and injected context 0 times — expected: on this host it only speaks to correct an answer that cites symbols outside its localization evidence.",
 					event, stats.Runs)
+				continue
+			}
+			if event == "Stop" && agent.StopDiagnosticsOff {
+				add(SeverityInfo, "",
+					"%s ran %d time(s) and injected context 0 times — expected: %s turns its end-of-turn briefing off.",
+					event, stats.Runs, hooks.StopDiagnosticsEnvVar)
 				continue
 			}
 			add(SeverityWarn, "",
