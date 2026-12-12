@@ -37,7 +37,7 @@ func TestHookSinksNeutraliseRepoStrings(t *testing.T) {
 	if got := briefingScope("", "/r/"+hostileHookName); strings.ContainsAny(got, "\n\u202e\u2066") || strings.Count(got, "`") != 2 {
 		t.Errorf("briefing scope not inert: %q", got)
 	}
-	if got := renderUnattributedFiles([]string{hostileHookName}, false); strings.Count(got, "\n") != 2 || strings.ContainsAny(got, "\u202e\u2066") {
+	if got := renderUnattributedFiles(attribution{Unattributed: []string{hostileHookName}}); strings.Count(got, "\n") != 2 || strings.ContainsAny(got, "\u202e\u2066") {
 		t.Errorf("unattributed files not inert: %q", got)
 	}
 	if got := inertLines("ok\n"+hostileHookName+"\nmore", 5); strings.ContainsAny(got, "`\u202e\u2066") {
