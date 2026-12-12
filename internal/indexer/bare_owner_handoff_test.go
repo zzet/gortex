@@ -72,7 +72,10 @@ func TestBareOwnerWatcherStartFailureKeepsTheTransferPending(t *testing.T) {
 	w.set(errors.New("watch limit reached"), nil)
 	_, err := f.lc.RecoverPublishedBareOwners(ctx)
 	require.ErrorContains(t, err, "watch limit reached")
-	require.Len(t, f.lc.PendingBareOwnerTransitions(), 1, "readers were admitted without a running watcher")
+	pending := f.lc.PendingBareOwnerTransitions()
+	require.Len(t, pending, 1, "readers were admitted without a running watcher")
+	require.Contains(t, pending[0].Reason, "watch limit reached", "readers were not told why they wait")
+	require.False(t, pending[0].OperatorRequired)
 	require.False(t, w.isAttached("src"))
 
 	w.set(nil, nil)

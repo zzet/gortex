@@ -67,6 +67,7 @@ func (l *CheckoutLifecycle) RecoverPublishedBareOwners(ctx context.Context) (map
 		}
 		if found {
 			if err := l.handOffBareOwner(ctx, record); err != nil {
+				l.noteBareOwnerHandoffFailure(record, err)
 				pending[prefix] = true
 				attempted[prefix] = true
 				failures = append(failures, fmt.Errorf("recover configured bare repository %s: %w", prefix, err))
@@ -82,6 +83,12 @@ func (l *CheckoutLifecycle) RecoverPublishedBareOwners(ctx context.Context) (map
 		}
 		l.PrimaryRegistered(prefix)
 		l.notifyTrackedSetChanged()
+		if found {
+			// The same family reconcile a transfer that hands off on its first attempt runs.
+			if err := l.reconcileFamilyNow(ctx, record.Graph.FamilyID, record.TargetRoot); err != nil {
+				failures = append(failures, fmt.Errorf("reconcile recovered bare repository %s: %w", prefix, err))
+			}
+		}
 	}
 	run := func(m store_sqlite.BareOwnerTransition) {
 		prefix := m.Graph.RepoPrefix
@@ -552,6 +559,7 @@ func (l *CheckoutLifecycle) resumeBareOwner(ctx context.Context, m store_sqlite.
 	}
 	// Readers stay pending until the replacement watcher runs and the target still holds the rebuilt source.
 	if err := l.handOffBareOwner(ctx, m); err != nil {
+		l.noteBareOwnerHandoffFailure(m, err)
 		return err
 	}
 	l.setBareOwnerTransition(m)
@@ -588,7 +596,7 @@ func (l *CheckoutLifecycle) handOffBareOwner(ctx context.Context, m store_sqlite
 		return err
 	}
 	if sample.HeadRef != m.HeadRef {
-		return fmt.Errorf("target HEAD left %s during the watcher handoff", m.HeadRef)
+		return fmt.Errorf("%w: target HEAD left %s during the watcher handoff", errBareOwnerMapping, m.HeadRef)
 	}
 	if sample.Fingerprint != "" && strings.HasPrefix(m.MutableReceipt, sample.HeadCommit+"/"+sample.Fingerprint+"/") {
 		return nil
@@ -610,6 +618,17 @@ func (l *CheckoutLifecycle) handOffBareOwner(ctx context.Context, m store_sqlite
 		return errors.New("target changed during the watcher handoff; retry with its latest files")
 	}
 	return nil
+}
+
+// noteBareOwnerHandoffFailure keeps readers pending with the handoff's reason.
+// The catalog already records the transfer as complete, so only the
+// process-local fence carries it; a mapping change waits for the operator
+// instead of the background retry.
+func (l *CheckoutLifecycle) noteBareOwnerHandoffFailure(record store_sqlite.BareOwnerTransition, err error) {
+	record.Phase = store_sqlite.BareOwnerRebuilding
+	record.Reason = err.Error()
+	record.OperatorRequired = errors.Is(err, errBareOwnerMapping)
+	l.setBareOwnerTransition(record)
 }
 
 func (l *CheckoutLifecycle) rebuildBareOwnerMutable(ctx context.Context, m *store_sqlite.BareOwnerTransition, entry config.RepoEntry) error {

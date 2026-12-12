@@ -89,7 +89,7 @@ func TestDirectGraphReadsTakeTheBareOwnerReadAdmission(t *testing.T) {
 		return rec
 	}
 
-	// An admitted read holds its admission until the response is written, so the transfer waits for it.
+	// An admitted read holds its admission while it reads the store, so the transfer waits for it.
 	first := make(chan *httptest.ResponseRecorder, 1)
 	entered := store.entered
 	go func() { first <- get("/v1/graph") }()
@@ -125,4 +125,61 @@ func TestDirectGraphReadsTakeTheBareOwnerReadAdmission(t *testing.T) {
 	admission.mu.Lock()
 	defer admission.mu.Unlock()
 	require.Zero(t, admission.live, "a direct read leaked its admission")
+}
+
+// stalledWriter is a client that stopped reading: its first body write never returns until unblocked.
+type stalledWriter struct {
+	header           http.Header
+	writing, unblock chan struct{}
+	once             sync.Once
+}
+
+func (w *stalledWriter) Header() http.Header { return w.header }
+func (w *stalledWriter) WriteHeader(int)     {}
+func (w *stalledWriter) Write(b []byte) (int, error) {
+	w.once.Do(func() { close(w.writing) })
+	<-w.unblock
+	return len(b), nil
+}
+
+func TestAStalledDirectReadClientDoesNotHoldTheTransfer(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "src/a.go::A", Kind: graph.KindFunction, Name: "A", FilePath: "src/a.go", RepoPrefix: "src"})
+	h := NewHandler(nil, g, "test", zap.NewNop())
+	admission := newFenceAdmission()
+	h.SetDirectReadAdmission(admission.admit)
+	w := &stalledWriter{header: http.Header{}, writing: make(chan struct{}), unblock: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/graph", nil))
+	}()
+	<-w.writing
+	staged := make(chan struct{})
+	go func() {
+		admission.stage("src")
+		close(staged)
+	}()
+	select {
+	case <-staged:
+	case <-time.After(10 * time.Second):
+		close(w.unblock)
+		t.Fatal("a client that stopped reading held the transfer drain")
+	}
+	close(w.unblock)
+	<-done
+}
+
+// Liveness answers even when the admission itself fails.
+func TestHealthAnswersWhenTheReadAdmissionFails(t *testing.T) {
+	h := NewHandler(nil, graph.New(), "test", zap.NewNop())
+	h.SetDirectReadAdmission(func(context.Context) (func(), map[string]error, error) {
+		return nil, nil, errors.New("repository admissions stopped")
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/stats", nil))
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 }
