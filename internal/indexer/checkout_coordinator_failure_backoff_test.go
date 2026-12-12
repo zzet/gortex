@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 // A checkout whose cycles keep failing backs its poll off instead of
@@ -73,6 +75,78 @@ func TestFailedCyclesBackThePollOff(t *testing.T) {
 	c.failedCycles.Store(3)
 	if got := c.failedCyclePollDelay(); got != 10*time.Minute {
 		t.Fatalf("poll delay with a 10m interval = %v, want 10m", got)
+	}
+}
+
+func TestCoordinatorBacksOffAfterWALPressurePause(t *testing.T) {
+	f := newCoordinatorFixture(t)
+	f.commitTreeB() // The checkout needs a real commit-layer drain.
+	const interval, quiet = 250 * time.Millisecond, 10 * time.Millisecond
+	held, release := make(chan struct{}), make(chan struct{})
+	type finishedCycle struct {
+		out CheckoutCycle
+		at  time.Time
+	}
+	outcomes := make(chan finishedCycle, 4)
+	var waits atomic.Int32
+	originalWait := awaitWarmupWAL
+	t.Cleanup(func() { awaitWarmupWAL = originalWait })
+	awaitWarmupWAL = func(_ *store_sqlite.Store, ctx context.Context) error {
+		if waits.Add(1) == 1 {
+			close(held)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return fmt.Errorf("%w: %w", store_sqlite.ErrWarmupWALPressure, context.DeadlineExceeded)
+	}
+	gate := NewViewBuildGate()
+	gate.Open()
+	c := f.coordinator(t, CheckoutCoordinatorConfig{
+		Gate: gate, PollInterval: interval, Debounce: quiet,
+		cycleDone: func(out CheckoutCycle) {
+			select {
+			case outcomes <- finishedCycle{out: out, at: time.Now()}:
+			default:
+			}
+		},
+	})
+	c.Signal("changed checkout")
+	select {
+	case <-held:
+	case finished := <-outcomes:
+		t.Fatalf("reconcile ended before the durable drain: %+v", finished.out)
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconcile never reached the durable drain")
+	}
+	// Let the old poll expire while reconcile is blocked on WAL headroom.
+	time.Sleep(2 * interval)
+	close(release)
+	awaitPaused := func() finishedCycle {
+		t.Helper()
+		select {
+		case finished := <-outcomes:
+			if out := finished.out; out.Err != nil || !out.Rescheduled || out.rescheduledBy != stallReasonWALPressure {
+				t.Fatalf("cycle did not reschedule on WAL pressure: %+v", out)
+			}
+			return finished
+		case <-time.After(5 * time.Second):
+			t.Fatal("missing WAL pause outcome")
+			return finishedCycle{}
+		}
+	}
+	first := awaitPaused()
+	if got := c.failedCyclePollDelay(); got != 2*interval {
+		t.Fatalf("first WAL pause: poll delay = %s, want %s", got, 2*interval)
+	}
+	second := awaitPaused()
+	if gap := second.out.cycleStarted.Sub(first.at); gap < 2*interval {
+		t.Fatalf("next cycle started after %s; want at least the backed-off poll interval %s", gap, 2*interval)
+	}
+	if got := c.failedCyclePollDelay(); got != 4*interval {
+		t.Fatalf("second WAL pause: poll delay = %s, want %s", got, 4*interval)
 	}
 }
 

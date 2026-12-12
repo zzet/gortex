@@ -80,6 +80,34 @@ func TestInitialClaimedDrainDoesNotWaitForItsCheckoutTicket(t *testing.T) {
 	}
 }
 
+func TestInitialClaimedDrainPublishesAfterWALRefusal(t *testing.T) {
+	builder, request, claim := privateClaimedDedicatedFixture(t)
+	releaseTicket := builder.Store.AnnounceCheckoutRefresh()
+	defer releaseTicket()
+	previousWait, previousRows := awaitWarmupWAL, drainYieldRows
+	t.Cleanup(func() { awaitWarmupWAL, drainYieldRows = previousWait, previousRows })
+	drainYieldRows = 1
+	waits := 0
+	awaitWarmupWAL = func(*store_sqlite.Store, context.Context) error {
+		waits++
+		return fmt.Errorf("%w: %w", store_sqlite.ErrWarmupWALPressure, context.DeadlineExceeded)
+	}
+
+	id, _, err := builder.BuildClaimedDedicatedBase(t.Context(), ClaimedDedicatedBaseRequest{
+		Claim: claim, RootPath: request.RootPath, WorkspaceID: request.WorkspaceID, ProjectID: request.ProjectID,
+	})
+	if err != nil || id != claim.GenerationID {
+		t.Fatalf("WAL pressure prevented publishing the prerequisite: generation=%d error=%v", id, err)
+	}
+	row, found, err := builder.Store.Catalog().GetViewGeneration(t.Context(), id)
+	if err != nil || !found || !servableGeneration(row.State) || !builder.Store.WriteWanted() {
+		t.Fatalf("prerequisite not ready for its waiting ticket: %+v, %v", row, err)
+	}
+	if waits != 1 {
+		t.Fatalf("waits = %d, want one bounded wait for the entire drain", waits)
+	}
+}
+
 type initialDrainRecordingStore struct {
 	*graph.Graph
 	batches []int

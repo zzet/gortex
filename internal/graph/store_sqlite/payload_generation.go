@@ -911,7 +911,8 @@ func (s *Store) WriteWanted() bool {
 // CompetingWriteWanted reports a queued writer or an ordinary announced
 // mutation. A long-lived checkout refresh ticket alone is excluded: it may
 // depend on the initial base being written before it can use the writer.
-// Global WAL/retirement cooperation must continue using WriteWanted.
+// Use WriteWanted when demand includes checkout tickets that are not waiting
+// for the work in question.
 func (s *Store) CompetingWriteWanted() bool {
 	return !s.coreless() && s.foldWriteWanted()
 }

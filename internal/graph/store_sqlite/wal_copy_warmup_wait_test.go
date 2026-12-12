@@ -25,7 +25,7 @@ func TestBlockedWarmupResumesAPacedCopy(t *testing.T) {
 	setCopyBudget(t, 1<<20, 16<<10, 0)
 	t.Setenv("GORTEX_SQLITE_WAL_COPY_BUDGET_MB", "1")
 	s.walCopy.sawBusy(time.Now())
-	startWarmupFixtureReclaimer(t, s, "32")
+	startWarmupFixtureReclaimer(t, s, "1", "32")
 	s.RequestWALReclaim()
 	require.Eventually(t, func() bool {
 		s.walCopy.mu.Lock()

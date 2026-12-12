@@ -755,9 +755,11 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		// a retry cannot re-adopt payload the failed writer left behind.
 		published := false
 		defer func() {
-			// A claimed full snapshot cancelled by shutdown keeps its
-			// reservation for the next start (builder_dedicated_claimed_resume.go).
-			if !published && !keepsReservationOnCancel(ctx) {
+			// A WAL-refused drain leaves a Building reservation for the same
+			// input to adopt and re-derive. Claimed shutdown keeps its reservation
+			// for the next start (builder_dedicated_claimed_resume.go).
+			retryReservation := req.Identity.LayerID != "" && errors.Is(physicalErr, store_sqlite.ErrWarmupWALPressure)
+			if !published && !keepsReservationOnCancel(ctx) && !retryReservation {
 				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), generationAbandonTimeout)
 				defer cancel()
 				cause := physicalErr
@@ -782,6 +784,11 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		defer func() {
 			closeErr := window.close()
 			if closeErr == nil {
+				return
+			}
+			if errors.Is(physicalErr, store_sqlite.ErrWarmupWALPressure) {
+				// Do not retry next to a bulk window that could not close.
+				physicalErr = fmt.Errorf("drain stopped (%v), but bulk close failed: %w", physicalErr, closeErr)
 				return
 			}
 			if physicalErr != nil {
