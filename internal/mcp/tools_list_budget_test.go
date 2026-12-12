@@ -96,7 +96,12 @@ const (
 // capped neighbourhood and the `callers_truncated` / `callees_truncated`
 // markers (+136 bytes). Measured cost is 29968 bytes; the rounded margin
 // remains below 1%.
-const agentPresetByteCeiling = 30000
+//
+// Re-based 30000 → 30100 when batch_symbols declared its handler-honored
+// `allow_secrets` option (zzet/gortex#635: a closed schema must declare every
+// key its handler reads). Measured cost is 30059 bytes; ~41 bytes of slack,
+// the rounded margin remains below 1%.
+const agentPresetByteCeiling = 30100
 
 // localizationPresetByteCeiling is the hard budget for the diet
 // localization preset (the `localization` instruction profile's tool
@@ -121,7 +126,12 @@ const agentPresetByteCeiling = 30000
 // Re-based 21450 → 21600 alongside the batch_symbols neighbourhood-truncation
 // description growth (+136 bytes, the same shared tool the agent surface
 // carries). Measured cost is 21525 bytes; the rounded margin remains below 1%.
-const localizationPresetByteCeiling = 21600
+//
+// Re-based 21600 → 21700 when batch_symbols declared its handler-honored
+// `allow_secrets` option (zzet/gortex#635), the same shared tool the agent
+// surface carries. Measured cost is 21616 bytes; ~84 bytes of slack, the
+// rounded margin remains below 1%.
+const localizationPresetByteCeiling = 21700
 
 // TestToolsListByteCeilings is the permanent measurement gate: it prints the
 // cold tools/list byte cost of every preset and asserts the agent preset
