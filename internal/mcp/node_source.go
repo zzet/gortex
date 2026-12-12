@@ -311,61 +311,108 @@ func (s *Server) pendingRecordReceipt(ctx context.Context, record *mutationCommi
 // no projection, a pending publication of the file is returned as receipt so
 // the caller can refuse with a typed, retryable error. Otherwise both results
 // are empty and the symbol is not found.
-func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *graph.Node, receipt string) {
+//
+// waitErr reports a request that ended while it waited for the file. The
+// lookup did not run then, so the symbol is not known to be missing.
+func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *graph.Node, receipt string, waitErr error) {
 	graphPath, local, ok := strings.Cut(id, "::")
 	if !ok || graphPath == "" || local == "" {
-		return nil, ""
+		return nil, "", nil
 	}
 	absPath, err := s.resolveGraphPath(ctx, graphPath)
 	if err != nil {
-		return nil, ""
+		return nil, "", nil
 	}
 	lockCtx, release, err := acquireMutationPath(ctx, absPath)
 	if err != nil {
-		return nil, ""
+		return nil, "", ctx.Err()
 	}
 	defer release()
 	if live := s.engineFor(ctx).GetSymbol(id); live != nil {
-		return live, ""
+		return live, "", nil
 	}
 	key := pathkey.MutationKey(absPath)
 	if entry := pendingFileProjections.snap.Load().entries[key]; entry != nil {
 		if entry.tombstone || entry.graphPath != graphPath {
-			return nil, ""
+			return nil, "", nil
 		}
 		projected := entry.layer.NodeByID(id)
 		if projected == nil {
-			return nil, ""
+			return nil, "", nil
 		}
 		resolved := *projected
 		if resolved.RepoPrefix == "" {
 			resolved.RepoPrefix = entry.repoPrefix
 		}
 		if resolved.FilePath != graphPath || resolved.RepoPrefix != entry.repoPrefix || !s.nodeInSessionScope(lockCtx, &resolved) {
-			return nil, ""
+			return nil, "", nil
 		}
-		return &resolved, ""
+		return &resolved, "", nil
 	}
 	owner, _ := s.indexerForRel(graphPath)
 	if owner == nil {
-		return nil, ""
+		return nil, "", nil
 	}
-	return nil, s.pendingPathReceipt(lockCtx, &graph.Node{ID: id, FilePath: graphPath, RepoPrefix: owner.RepoPrefix()}, absPath)
+	return nil, s.pendingPathReceipt(lockCtx, &graph.Node{ID: id, FilePath: graphPath, RepoPrefix: owner.RepoPrefix()}, absPath), nil
+}
+
+// pendingReferenceTarget resolves the target of a refactor that also needs
+// the symbol's graph references, after the graph lookup missed. The pending
+// projection can place the declaration but not its references, so a target
+// only the projection holds is refused until the file publishes. Both results
+// are nil when the symbol is not found.
+func (s *Server) pendingReferenceTarget(ctx context.Context, id, op string) (*graph.Node, *mcp.CallToolResult) {
+	node, receipt, waitErr := s.pendingSymbolTarget(ctx, id)
+	if waitErr != nil {
+		return nil, mcp.NewToolResultError(mutationLockError(op, waitErr))
+	}
+	if receipt != "" {
+		return nil, symbolEditPendingResult(id, receipt)
+	}
+	if node == nil {
+		return nil, nil
+	}
+	if live := s.engineFor(ctx).GetSymbol(id); live != nil {
+		return live, nil
+	}
+	if absPath, err := s.resolveNodePath(ctx, node); err == nil {
+		receipt = s.pendingPathReceipt(ctx, node, absPath)
+	}
+	return nil, symbolEditPendingResult(id, receipt)
+}
+
+// pendingLocateReceipt returns the receipt of the pending publication that
+// explains locateErr, an ambiguity symbolLinesUnderLock reported for node. It
+// is empty when no pending edit explains the error.
+func (s *Server) pendingLocateReceipt(ctx context.Context, node *graph.Node, absPath string, locateErr error) string {
+	var ambiguity *symbolProjectionAmbiguity
+	if errors.As(locateErr, &ambiguity) {
+		return s.pendingSymbolEditReceipt(ctx, node, ambiguity.entry)
+	}
+	if errors.Is(locateErr, errSymbolAmbiguous) {
+		// No projection of these bytes answered, and the graph rows the
+		// bytes were compared with may predate a publication in flight.
+		return s.pendingPathReceipt(ctx, node, absPath)
+	}
+	return ""
 }
 
 // symbolEditPendingResult is the typed, retryable refusal for a symbol edit
 // whose target cannot be resolved while an earlier edit of the same file is
-// still publishing. Nothing was written.
+// still publishing. Nothing was written. receipt is omitted when it is empty.
 func symbolEditPendingResult(id, receipt string) *mcp.CallToolResult {
+	data := map[string]any{
+		"symbol":           id,
+		"disk_status":      mutationDiskNotApplied,
+		"delivery_unknown": false,
+	}
+	if receipt != "" {
+		data["reindex_receipt"] = receipt
+	}
 	return NewStructuredErrorResult(StructuredError{
 		ErrorCode: ErrCodeSymbolEditPending,
 		Message:   "Wait for the earlier edit of this file to publish, then retry resolving the symbol.",
 		Retriable: true,
-		Data: map[string]any{
-			"symbol":           id,
-			"reindex_receipt":  receipt,
-			"disk_status":      mutationDiskNotApplied,
-			"delivery_unknown": false,
-		},
+		Data:      data,
 	})
 }
