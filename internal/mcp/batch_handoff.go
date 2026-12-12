@@ -12,7 +12,7 @@ const batchHandoffVersion = "v1"
 const batchReplacementLimit = 1024
 
 func batchEvidenceOption() mcp.ToolOption {
-	return mcp.WithString("commit_evidence", mcp.Enum(batchHandoffVersion), mcp.Description("Batch only: committed byte offsets and digests in _meta."))
+	return mcp.WithString("commit_evidence", mcp.Enum(batchHandoffVersion))
 }
 
 type batchReplacement struct {
