@@ -40,8 +40,8 @@ func TestContractStrictFillCheckpointsOnlyForStrictWaiters(t *testing.T) {
 			}
 			h.c.mu.Lock()
 			now := h.c.now()
-			current := h.c.registerLocked(NewContractActor("wt", []string{"r"}), now)
-			other := h.c.registerLocked(NewContractActor(otherCheckout, []string{"r"}), now)
+			current := h.c.registerLocked(NewContractActor("wt", []string{"r"}), "", now)
+			other := h.c.registerLocked(NewContractActor(otherCheckout, []string{"r"}), "", now)
 			current.state, other.state = contractActorRunning, tc.otherState
 			if tc.strict {
 				current.strictUntil = now.Add(time.Second)

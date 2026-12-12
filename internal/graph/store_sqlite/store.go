@@ -136,6 +136,9 @@ type storeCore struct {
 	db           *sql.DB
 	backgroundDB *sql.DB
 	writerDB     *sql.DB
+	// cohortQueue applies persisted contract cohort rows off the publish and
+	// read paths (contract_published_cohort_queue.go).
+	cohortQueue contractCohortQueue
 	// previewRank is the long-lived graph-preview ranking connection
 	// (graph_preview_conn.go), opened on first use and closed with the store.
 	previewRank previewRankPool
@@ -2038,6 +2041,8 @@ func (s *Store) Close() (closeErr error) {
 	if !s.ownsCore {
 		return nil
 	}
+	// Queued cohort rows are written while the store still accepts writes.
+	s.cohortQueue.close(s)
 	// Before GenerationInvalidationStoreClosed below: caches keyed by this
 	// core stop publishing for it (Closed).
 	if !s.coreless() {
