@@ -824,15 +824,27 @@ func (s *Server) handleGetRecentChanges(ctx context.Context, req mcp.CallToolReq
 }
 
 // suggestSymbolIDs builds a short "did you mean" hint for a symbol id that
-// could not be resolved. It offers in-scope ids that share the requested
-// name anywhere in the graph (the "right name, wrong path" case) and, when
-// the id carries a file path, the symbols defined in that file ranked by
-// name similarity (the "right path, stale name" case). Returns "" when
-// nothing plausible is nearby, so callers can append it unconditionally.
+// could not be resolved, from suggestedSymbolIDs. Returns "" when nothing
+// plausible is nearby, so callers can append it unconditionally.
 func (s *Server) suggestSymbolIDs(ctx context.Context, id string) string {
+	out := s.suggestedSymbolIDs(ctx, id)
+	if len(out) == 0 {
+		return ""
+	}
+	return " — did you mean: " + strings.Join(out, ", ")
+}
+
+// suggestedSymbolIDs lists up to five "did you mean" candidates for a symbol
+// id that could not be resolved. It offers in-scope ids that share the
+// requested name anywhere in the graph (the "right name, wrong path" case)
+// and, when the id carries a file path, the symbols defined in that file
+// ranked by name similarity (the "right path, stale name" case, which
+// includes the new name after a rename). Returns nil when nothing plausible
+// is nearby.
+func (s *Server) suggestedSymbolIDs(ctx context.Context, id string) []string {
 	eng := s.engineFor(ctx)
 	if eng == nil || s.graph == nil {
-		return ""
+		return nil
 	}
 	pathPart, namePart := "", id
 	if parts := strings.SplitN(id, "::", 2); len(parts) == 2 {
@@ -883,10 +895,7 @@ func (s *Server) suggestSymbolIDs(ctx context.Context, id string) string {
 			}
 		}
 	}
-	if len(out) == 0 {
-		return ""
-	}
-	return " — did you mean: " + strings.Join(out, ", ")
+	return out
 }
 
 func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -936,7 +945,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 			return s.metadataReadError(ctx, req, err), nil
 		}
 		if removed {
-			return removedProjectedSymbolGuidance(id, true), nil
+			return s.removedProjectedSymbolError(ctx, id), nil
 		}
 		if pending := s.pendingSourceMiss(ctx, req, id); pending != nil {
 			return pending, nil
