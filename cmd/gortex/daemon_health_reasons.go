@@ -56,12 +56,30 @@ type recoveryStoppedRepo struct {
 }
 
 // recoveryStoppedLister reports the repositories whose automatic recovery
-// stopped. The durable work-outstanding records that know this are not in this
-// build yet; once they are, an adapter over them is set as the monitor's
-// recovery source and each repository reads as recovery_stopped. Until then
-// the source is nil and the reason never appears.
+// stopped; each reads as recovery_stopped.
 type recoveryStoppedLister interface {
 	RecoveryStoppedRepos() []recoveryStoppedRepo
+}
+
+// workRecordRecovery lists stopped recoveries from the store's durable
+// work-outstanding records. Those are read from the store's in-memory mirror,
+// never SQL, so health can ask on every poll. A store without the records
+// reports none.
+type workRecordRecovery struct{ store graph.Store }
+
+func (w workRecordRecovery) RecoveryStoppedRepos() []recoveryStoppedRepo {
+	var out []recoveryStoppedRepo
+	for _, rec := range daemon.WorkOutstandingFor(w.store, nil) {
+		if !rec.RecoveryStopped {
+			continue
+		}
+		var since time.Time
+		if rec.StartedUnix > 0 {
+			since = time.Unix(rec.StartedUnix, 0)
+		}
+		out = append(out, recoveryStoppedRepo{Prefix: rec.Prefix, Summary: rec.Summary, Since: since})
+	}
+	return out
 }
 
 // healthMonitor answers "is this daemon healthy, and if not, why" for
@@ -99,6 +117,9 @@ func newHealthMonitor(g graph.Store, mi *indexer.MultiIndexer, logger *zap.Logge
 	}
 	if mi != nil {
 		m.repoLoads = mi.RepoLoads
+	}
+	if g != nil {
+		m.recovery = workRecordRecovery{store: g}
 	}
 	return m
 }
