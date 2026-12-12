@@ -420,6 +420,19 @@ func (s *Server) RecordDaemonToolOutcome(outcome daemon.MCPToolOutcome) {
 	s.queryLog.append(line)
 }
 
+func nestedFacadeQuestion(args map[string]any) string {
+	for _, field := range []string{"target", "source", "arguments", "options"} {
+		obj, ok := args[field].(map[string]any)
+		if !ok {
+			continue
+		}
+		if value := firstStringArg(obj, []string{"query", "task", "question", "symbol", "file", "id", "name"}); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
 // append writes one JSONL line, opening (and rotating) the file lazily.
 // All errors are swallowed — logging must never break a tool call.
 func (q *queryLogger) append(line []byte) {
