@@ -169,7 +169,7 @@ func newLocalizationPlannedRecoveryCompletion(operation, anchor string) localiza
 // completion.instruction carries the same obligation as one that reads the
 // rendered page. required_action stays "respond" — the terminal gate matches
 // that exact value.
-const localizationAnswerReadyInstruction = "Answer now from completion.final_response, naming the files and symbols you rely on. If its evidence does not fit the request, say so and name what does. Either way, do not call another tool for this request. " + localizationNewUserTaskRelease
+const localizationAnswerReadyInstruction = "For a location-only request, answer from completion.final_response and stop. Name the files and symbols you rely on and say if the evidence does not fit. " + localizationContinuationDirective + " " + localizationNewUserTaskRelease
 
 func newLocalizationCompletion(answerReady bool, exactSymbol string) localizationCompletion {
 	if answerReady {
@@ -1476,6 +1476,10 @@ func localizationRecoveryRejectedResult(completion localizationCompletion, facad
 // inactive navigation. The old contract remains live until finishLocalize
 // commits the successful replacement.
 func (s *localizationTerminalState) beginLocalize(task string, newUserTask bool) (uint64, *mcpgo.CallToolResult) {
+	return s.beginLocalizationBoundary(task, newUserTask, false)
+}
+
+func (s *localizationTerminalState) beginLocalizationBoundary(task string, newUserTask, continuation bool) (uint64, *mcpgo.CallToolResult) {
 	if s == nil {
 		return 0, nil
 	}
@@ -1488,7 +1492,14 @@ func (s *localizationTerminalState) beginLocalize(task string, newUserTask bool)
 	if s.reservation != nil {
 		return 0, localizationInProgressResult()
 	}
-	if s.state != localizationStateInactive && !newUserTask {
+	if continuation && s.state != localizationStateAnswerReady {
+		return 0, NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeInvalidArgument,
+			Message:   "options.continue_task requires an answer_ready localization in this session",
+			Data:      map[string]any{"field": "options.continue_task"},
+		})
+	}
+	if s.state != localizationStateInactive && !newUserTask && !continuation {
 		completion := s.completionLocked()
 		if s.state == localizationStateNeedsRecovery {
 			completion = s.releaseLocalizationAdvisoryLocked(nil)

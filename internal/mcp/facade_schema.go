@@ -136,6 +136,12 @@ func facadePublicCapabilitySchema(
 	if spec.Facade == "read" && spec.Operation == "file" {
 		addCandidate(facadePublicPath{container: "options", field: "new_user_task"}, false, true)
 	}
+	if spec.Facade == "explore" && spec.Operation == "task" {
+		putPath(facadePublicPath{container: "options", field: "continue_task"}, map[string]any{
+			"type":        "boolean",
+			"description": "True to resume this request after localize returned answer_ready.",
+		})
+	}
 
 	// Stable documented top-level aliases are available only when the actual
 	// normalizer lowers them into a field captured by this operation.

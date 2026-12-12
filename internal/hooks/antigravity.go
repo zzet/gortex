@@ -471,7 +471,7 @@ func antigravityLocalizationTerminalDeny(input HookInput, started time.Time) (st
 		return "", false
 	}
 	marker, marked := localizationTerminalMarkerFor(terminalTurn.Identity)
-	if !marked {
+	if !marked || localizationContinuationRequested(input) {
 		return "", false
 	}
 

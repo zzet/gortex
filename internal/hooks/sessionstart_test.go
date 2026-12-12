@@ -47,7 +47,7 @@ func TestRulePreambleRoutesByOutcomeAndPreservesExactIdentifiers(t *testing.T) {
 		"clearly framed problem section may be restored exactly at execution",
 		"only for a clearly lossy model task",
 		"evidence can reflect details beyond a concise tool argument",
-		"only when work will actually continue beyond localization into diagnosis, relationship analysis, or implementation",
+		"and `operation:\"task\"` even when the location is unknown",
 		"For `needs_recovery`, make one accepted, bounded Gortex MCP `search` or `read` call",
 		"preserves the recovery allowance",
 		"the rejected request does not count as the accepted recovery",

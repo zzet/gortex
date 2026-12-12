@@ -41,7 +41,7 @@ The machine-wide §gortex§ MCP server indexes tracked code. You MUST prefer gra
 // sectionExploreOpener positions the one-shot localization verb as
 // the opening move (standard rendering; the lean profile carries its
 // own condensed line).
-var sectionExploreOpener = bt(`For an explicitly named file to read/review/summarize, on the first direct file read caused by a new user request call §read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true})§; do not start localization. When the file, symbol, or evidence must be discovered, call §explore(operation:"localize")§ and obey §completion.required_action§; after §answer_ready§ answer from §completion.final_response§ and make no further tool calls. For diagnosis or requested changes, call §explore(operation:"task")§, make at most one focused follow-up, then proceed to impact, edit, and test.
+var sectionExploreOpener = bt(`For an explicitly named file to read/review/summarize, on the first direct file read caused by a new user request call §read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true})§; do not start localization. For diagnosis or changes, start with §explore(operation:"task")§ even when the location is unknown. Use §explore(operation:"localize")§ for a location-only answer. Follow §completion.required_action§. At §answer_ready§, answer location-only requests or use the explicit continuation to resume change work.
 
 `)
 
@@ -50,7 +50,7 @@ var sectionExploreOpener = bt(`For an explicitly named file to read/review/summa
 // can actually call; exact operation schemas remain on demand.
 var sectionCompactWorkflow = bt(`When Gortex can serve the step:
 
-1. Named-file read/review/summarize: first new-task call §read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true})§; do not localize. Unknown file/symbol/evidence: §explore(operation:"localize")§; obey §completion.required_action§; at §answer_ready§ answer from §completion.final_response§ and stop. Diagnosis/change: §explore(operation:"task")§.
+1. Named-file read/review/summarize: first new-task call §read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true})§; do not localize. Diagnosis/change: §explore(operation:"task")§ even with unknown locations. Location-only: §explore(operation:"localize")§; follow §completion§; at §answer_ready§ answer, or use the explicit continuation for change work.
 2. Diagnosis/change: at most one follow-up on one unresolved symbol with §search§, §read§, §relations§, or §trace§; then step 3. Never reopen indexed source with Read/Grep/Glob or shell equivalents.
 3. Before mutation, call §change(operation:"impact")§; for a signature change, also §change(operation:"verify")§ with the proposed signature. Mutate only with §edit§ or §refactor§. After mutation, call §change(operation:"detect")§, then its symbol IDs with §change(operation:"tests")§, §change(operation:"guards")§, and §change(operation:"contract")§.
 4. §capabilities§: exact operation fields only.
@@ -87,7 +87,7 @@ var sectionFullRuleTable = bt(`When Gortex can serve the step:
 | Instead of...                       | Use...                                   |
 |-------------------------------------|------------------------------------------|
 | Explicitly named file to read / review / summarize | First new-task read: §read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true})§ |
-| Unknown file / symbol / evidence / "where is X" | §explore(operation:"localize")§; obey §completion§ |
+| Location-only file, symbol, or evidence lookup | §explore(operation:"localize")§; obey §completion§ |
 | Diagnosing or changing code           | §explore(operation:"task")§, then impact/edit/test |
 | §Grep§ / §grep§ / §rg§ for a symbol | §search_symbols§ (BM25 + camelCase-aware) |
 | §Grep§ for references               | §find_usages§ (zero false positives)     |

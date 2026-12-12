@@ -31,9 +31,10 @@ const (
 	localizationTerminalAgentHardCap    = 64
 	localizationTerminalJanitorDeletes  = 32
 
-	localizationTerminalContext    = "[Gortex] Localization for this task is complete. Answer now from completion.final_response, naming the files and symbols you rely on; if its evidence does not fit the request, say so and name what does. Either way, do not call another tool."
-	localizationTerminalDenyReason = "[Gortex] Localization for this task is complete, so this tool call is blocked. Answer now from the retained evidence below, naming what you rely on; if it does not fit the request, say so in your answer."
-	localizationAdvisoryDenyReason = "[Gortex] Localization for this task is complete, so this additional Gortex navigation call was not run. Answer now from the retained evidence below, naming what you rely on; if it does not fit the request, say so in your answer."
+	localizationHookContinuation   = `For diagnosis or changes, call mcp__gortex__explore with task as the operation, the same request as the task, and options:{continue_task:true}.`
+	localizationTerminalContext    = "[Gortex] Localization for this task is complete. For a location-only request, answer from completion.final_response and do not call another tool. Name the files and symbols you rely on. " + localizationHookContinuation
+	localizationTerminalDenyReason = "[Gortex] Localization for this task is complete and this tool call was blocked. For a location-only request, answer from the retained evidence, naming what you rely on. " + localizationHookContinuation
+	localizationAdvisoryDenyReason = "[Gortex] Localization for this task is complete and this navigation call was blocked. For a location-only request, answer from the retained evidence, naming what you rely on. " + localizationHookContinuation
 	gortexPluginMCPToolPrefix      = "mcp__plugin_gortex_gortex__"
 	gortexCodexMCPToolPrefix       = "gortex__"
 	localizationHostMetaKey        = "gortex/localization"
@@ -102,6 +103,7 @@ type localizationToolSnapshot struct {
 	AuthToken       string                       `json:"auth_token,omitempty"`
 	Identity        localizationTerminalIdentity `json:"identity"`
 	CreatedUnixNano int64                        `json:"created_unix_nano"`
+	Continuation    bool                         `json:"continuation,omitempty"`
 }
 
 type localizationTerminalMarker struct {
@@ -177,7 +179,8 @@ func observeLocalizationTerminal(data []byte) (localizationTerminalHookInput, bo
 	if !localizationNavigationTool(input.ToolName) {
 		return localizationTerminalHookInput{}, false
 	}
-	identity, authToken, ok := consumeLocalizationToolSnapshot(input)
+	snapshot, ok := consumeLocalizationToolSnapshot(input)
+	identity := snapshot.Identity
 	if !ok || !localizationTerminalIdentityCurrent(identity) {
 		return localizationTerminalHookInput{}, false
 	}
@@ -190,8 +193,14 @@ func observeLocalizationTerminal(data []byte) (localizationTerminalHookInput, bo
 	// The one-shot receipt was published by the MCP server immediately before
 	// returning answer_ready and is correlated through the authenticated
 	// PreToolUse snapshot. Visible tool JSON is never an authority on this path.
-	if authToken != "" {
-		if receipt, authenticated := localizationauth.Consume(authToken); authenticated {
+	if snapshot.AuthToken != "" {
+		if receipt, authenticated := localizationauth.Consume(snapshot.AuthToken); authenticated {
+			if receipt.Continued {
+				if snapshot.Continuation {
+					recordLocalizationContinuation(identity)
+				}
+				return localizationTerminalHookInput{}, false
+			}
 			if !markLocalizationTerminalReceipt(identity, receipt) {
 				return localizationTerminalHookInput{}, false
 			}
@@ -415,6 +424,19 @@ func localizationProblemTaskRequest(toolName string, toolInput map[string]any) b
 	return newUserTask
 }
 
+func localizationContinuationRequested(input HookInput) bool {
+	if !isGortexMCPToolName(input.ToolName) || shortGortexToolName(input.ToolName) != "explore" {
+		return false
+	}
+	operation, _ := input.ToolInput["operation"].(string)
+	task, _ := input.ToolInput["task"].(string)
+	options, _ := input.ToolInput["options"].(map[string]any)
+	continuation, _ := options["continue_task"].(bool)
+	newUserTask, _ := options["new_user_task"].(bool)
+	return strings.EqualFold(strings.TrimSpace(operation), "task") && strings.TrimSpace(task) != "" &&
+		continuation && !newUserTask && strings.TrimSpace(input.ToolUseID) != ""
+}
+
 func localizationTerminalAdditionalContext(receipt localizationauth.Receipt) string {
 	return localizationTerminalContext + "\n\n" + receipt.FinalResponse
 }
@@ -611,6 +633,7 @@ func snapshotLocalizationToolUseWithAuth(input HookInput, identity localizationT
 		AuthToken:       authToken,
 		Identity:        identity,
 		CreatedUnixNano: time.Now().UnixNano(),
+		Continuation:    localizationContinuationRequested(input),
 	}
 	if !writeBoundedLocalizationState(localizationSnapshotPath(base, input.ToolUseID), snapshot) {
 		return "", false
@@ -618,10 +641,10 @@ func snapshotLocalizationToolUseWithAuth(input HookInput, identity localizationT
 	return authToken, true
 }
 
-func consumeLocalizationToolSnapshot(input localizationTerminalHookInput) (localizationTerminalIdentity, string, bool) {
+func consumeLocalizationToolSnapshot(input localizationTerminalHookInput) (localizationToolSnapshot, bool) {
 	base, ok := localizationTerminalBaseFor(input.SessionID, input.AgentID, input.CWD)
 	if !ok || strings.TrimSpace(input.ToolUseID) == "" {
-		return localizationTerminalIdentity{}, "", false
+		return localizationToolSnapshot{}, false
 	}
 	path := localizationSnapshotPath(base, input.ToolUseID)
 	var snapshot localizationToolSnapshot
@@ -629,19 +652,19 @@ func consumeLocalizationToolSnapshot(input localizationTerminalHookInput) (local
 		snapshot.Version != localizationTerminalMarkerVersion ||
 		snapshot.ToolUseID != strings.TrimSpace(input.ToolUseID) || snapshot.ToolName != input.ToolName ||
 		snapshot.Identity.SessionID != base.SessionID || snapshot.Identity.AgentID != base.AgentID || snapshot.Identity.CWD != base.CWD {
-		return localizationTerminalIdentity{}, "", false
+		return localizationToolSnapshot{}, false
 	}
 	if promptID := strings.TrimSpace(input.PromptID); promptID != "" && promptID != snapshot.Identity.PromptID {
-		return localizationTerminalIdentity{}, "", false
+		return localizationToolSnapshot{}, false
 	}
 	// Claiming the snapshot has to name exactly one winner. A rename does
 	// that on POSIX, but two racing MoveFileEx calls on one source can both
 	// fail on Windows and hand the turn to nobody, so the claim is an
 	// exclusive marker that arbitrates identically on both.
 	if !platform.ClaimFile(path) {
-		return localizationTerminalIdentity{}, "", false
+		return localizationToolSnapshot{}, false
 	}
-	return snapshot.Identity, snapshot.AuthToken, true
+	return snapshot, true
 }
 
 func localizationTerminalIdentityCurrent(identity localizationTerminalIdentity) bool {
@@ -673,7 +696,7 @@ func markLocalizationTerminalWithEvidence(
 	primaryIDs, evidenceIDs []string,
 ) bool {
 	if identity.SessionID == "" || identity.CWD == "" || identity.TurnToken == "" ||
-		contractVersion < localizationTerminalContractV2 {
+		contractVersion < localizationTerminalContractV2 || localizationContinued(identity) {
 		return false
 	}
 	marker := localizationTerminalMarker{
@@ -691,6 +714,33 @@ func markLocalizationTerminalWithEvidence(
 		path = localizationTerminalAdvisoryMarkerPath(identity)
 	}
 	return writeBoundedLocalizationState(path, marker)
+}
+
+// Keep a turn-specific acknowledgement so an older PostToolUse cannot restore
+// terminal advice after a successful continuation. A new user prompt has its
+// own identity and is unaffected even if the acknowledgement arrives late.
+func localizationContinuationPath(identity localizationTerminalIdentity) string {
+	path := localizationTerminalMarkerPath(identity)
+	if path == "" {
+		return ""
+	}
+	return strings.TrimSuffix(path, ".json") + ".continued.json"
+}
+
+func recordLocalizationContinuation(identity localizationTerminalIdentity) {
+	if !localizationTerminalIdentityCurrent(identity) {
+		return
+	}
+	writeBoundedLocalizationState(localizationContinuationPath(identity), localizationTurnState{
+		Version: localizationTerminalMarkerVersion, Identity: identity, CreatedUnixNano: time.Now().UnixNano(),
+	})
+}
+
+func localizationContinued(identity localizationTerminalIdentity) bool {
+	path := localizationContinuationPath(identity)
+	var state localizationTurnState
+	return readLocalizationState(path, &state) && state.Version == localizationTerminalMarkerVersion &&
+		state.Identity == identity && freshLocalizationTimestamp(path, state.CreatedUnixNano)
 }
 
 func localizationTerminalMarkerFor(identity localizationTerminalIdentity) (localizationTerminalMarker, bool) {
@@ -804,7 +854,7 @@ func readLocalizationTerminalMarker(path string, identity localizationTerminalId
 	var marker localizationTerminalMarker
 	if !readLocalizationState(path, &marker) || !freshLocalizationTimestamp(path, marker.ObservedUnixNano) ||
 		marker.Version != localizationTerminalMarkerVersion ||
-		marker.ContractVersion < localizationTerminalContractV2 || marker.Identity != identity {
+		marker.ContractVersion < localizationTerminalContractV2 || marker.Identity != identity || localizationContinued(identity) {
 		return localizationTerminalMarker{}, false
 	}
 	return marker, true

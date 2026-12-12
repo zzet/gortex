@@ -191,6 +191,18 @@ func boundHandler[Req, Res any](
 
 		select {
 		case got := <-done:
+			// A continuation may have finished at the same time its handler
+			// budget expired. The ready result cannot authorize a session
+			// transition after the child deadline, even with a live parent.
+			if kind == "tool" && name == "explore" && localizationContinuationChildExpired(ctx, callCtx) {
+				if err := ctx.Err(); err != nil {
+					var zero Res
+					return zero, err
+				}
+				// The result was already drained. No handler or view pin
+				// needs the detached-work accounting below.
+				return expired(timeout, commitNote, nil)
+			}
 			return got.res, got.err
 		case <-callCtx.Done():
 			// The outer dispatch may return before this inner handler. Carry
@@ -533,6 +545,9 @@ func (s *Server) boundToolHandler(h mcpserver.ToolHandlerFunc) mcpserver.ToolHan
 			return s.runAcknowledgedEdit(ctx, req, h)
 		}
 		ctx, actual := s.withProjectionAcknowledgement(ctx, req, h)
+		if requestHasLocalizationContinuation(req) {
+			return s.runBoundLocalizationContinuation(ctx, req, actual)
+		}
 		// Reads keep the original handler: no projection owner, observer or
 		// clock. Source-only tools share the actual lifetime independently.
 		return s.runBoundToolHandler(ctx, req, actual)
