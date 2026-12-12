@@ -377,7 +377,7 @@ func (r *mutationCommitRecord) recordGraphForReceipt(expectedReceipt string, out
 	}
 	r.graph = graphStatusFor(outcome)
 	r.graphRecorded = true
-	r.graphReason = ""
+	r.graphReason = outcome.graphReason
 	if r.reindexReceipt != outcome.Receipt {
 		r.pendingSourceRecovered = false
 	}

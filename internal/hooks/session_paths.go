@@ -316,6 +316,39 @@ func repoRelativeForOwnership(raw, repoRoot string) string {
 	return p
 }
 
+// writesInDiffedRepo is attributeChanges for an answer without a file list
+// (files_pending): the session's recorded writes inside the tree the daemon
+// named. ok is false when the session cannot be identified, when the answer
+// names no absolute tree, or when the write log was capped and holds none of
+// them: the caller then cannot rule out a write the diff would report.
+func writesInDiffedRepo(scope sessionScope, changes *changeSet) (files []string, ok bool) {
+	if changes == nil || strings.TrimSpace(scope.SessionID) == "" {
+		return nil, false
+	}
+	st := loadSessionState(scope.SessionID)
+	if len(st.WrittenPaths) == 0 {
+		return nil, true
+	}
+	// Only the daemon's echo: with no file list to intersect, a cwd-derived
+	// guess at the tree is exactly what #1655 showed cannot be made safe.
+	repoRoot := strings.TrimSpace(changes.RepoRoot)
+	if repoRoot == "" || !filepath.IsAbs(repoRoot) {
+		return nil, false
+	}
+	seen := make(map[string]bool, len(st.WrittenPaths))
+	for _, raw := range st.WrittenPaths {
+		if rel := repoRelativeForOwnership(raw, repoRoot); rel != "" && !seen[rel] {
+			seen[rel] = true
+			files = append(files, rel)
+		}
+	}
+	if len(files) == 0 && st.WrittenPathsTruncated {
+		return nil, false
+	}
+	sort.Strings(files)
+	return files, true
+}
+
 // attribution is the resolved ownership view of one detect_changes result.
 type attribution struct {
 	// Attributed is false when the session could not be identified at all,

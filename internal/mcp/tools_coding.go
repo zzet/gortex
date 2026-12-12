@@ -1602,9 +1602,18 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 	var runCommands []string
 	for _, t := range targets {
 		if strings.HasSuffix(t.File, "_test.go") {
-			dir := filepath.Dir(t.File)
-			pkg, pkgOK := textsafe.ShellQuote("./" + filepath.ToSlash(dir) + "/")
-			if !pkgOK {
+			// t.File is a graph path: it starts with the repo prefix, which is
+			// not a directory, and it says nothing about where go.mod sits. Run
+			// from the package's own directory in the checkout this request
+			// reads, so go finds the module whatever the caller's cwd. A view
+			// with no working copy has no such directory: the target is still
+			// listed, without a command that could not run.
+			abs, err := s.resolveGraphPath(ctx, t.File)
+			if err != nil {
+				continue
+			}
+			dir, dirOK := textsafe.ShellQuote(filepath.Dir(abs))
+			if !dirOK {
 				continue // never build a command around a path with control characters
 			}
 			if len(t.Functions) > 0 {
@@ -1612,9 +1621,9 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 				if !namesOK {
 					continue
 				}
-				runCommands = append(runCommands, fmt.Sprintf("go test -run %s %s", names, pkg))
+				runCommands = append(runCommands, fmt.Sprintf("go -C %s test -run %s .", dir, names))
 			} else {
-				runCommands = append(runCommands, fmt.Sprintf("go test %s", pkg))
+				runCommands = append(runCommands, fmt.Sprintf("go -C %s test .", dir))
 			}
 		}
 	}

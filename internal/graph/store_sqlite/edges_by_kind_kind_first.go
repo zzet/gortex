@@ -14,8 +14,30 @@ import (
 // bottom of a composed view (a whole corpus) asks for the kind-first plan: the
 // rows of one kind, filtered to the generation.
 func (s *Store) EdgesByKindKindFirst(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
+	if s.analysisPaged {
+		return func(yield func(*graph.Edge) bool) {
+			s.yieldEdgesOfKind(kind, true, yield)
+		}
+	}
 	return func(yield func(*graph.Edge) bool) {
-		for _, e := range s.queryEdgesSQL(baseEdgesByKindSQL, string(kind), s.viewGen) {
+		if s.kindGenerationIndexPresent() {
+			out, err := s.queryEdgesSQLChecked(kindGenerationEdgesByKindSQL, string(kind), s.viewGen)
+			if isNoSuchIndexErr(err) {
+				s.forgetKindGenerationIndex()
+			} else if err != nil {
+				panicOnFatal(err)
+				return
+			} else {
+				for _, e := range out {
+					if !yield(e) {
+						return
+					}
+				}
+				return
+			}
+		}
+		out := s.queryEdgesSQL(baseEdgesByKindSQL, string(kind), s.viewGen)
+		for _, e := range out {
 			if !yield(e) {
 				return
 			}
