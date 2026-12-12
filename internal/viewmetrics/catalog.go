@@ -66,6 +66,8 @@ const (
 
 	// CoordinatorCycleTotal counts reconcile cycles by what the cycle did.
 	CoordinatorCycleTotal = "views_coordinator_cycle_total"
+	// CheckoutRefreshWALTotal counts coalesced interactive refresh attempts, not tickets or writes.
+	CheckoutRefreshWALTotal = "views_checkout_refresh_wal_total"
 	// CoordinatorBuildSeconds is how long one slot's build took.
 	CoordinatorBuildSeconds = "views_coordinator_build_seconds"
 	// ViewBuildAdmissionTotal counts admissions by priority and terminal outcome.
@@ -518,6 +520,12 @@ const (
 	EvidenceNone                  = "none"
 )
 
+// Checkout refresh events under WAL pressure.
+const (
+	RefreshWALRefused = "refused"
+	RefreshWALRetry   = "retry"
+)
+
 // Coordinator cycle outcomes.
 const (
 	OutcomeBuiltCommit   = "built_commit"
@@ -766,6 +774,9 @@ var catalog = map[string]spec{
 			OutcomeSkipped, OutcomeSuperseded, OutcomeRescheduled,
 			OutcomeCASLost, OutcomeHeadMoved, OutcomeFailed, OutcomeDeferred,
 		}},
+	}},
+	CheckoutRefreshWALTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelEvent, values: []string{RefreshWALRefused, RefreshWALRetry}},
 	}},
 	CoordinatorBuildSeconds: {kind: kindDuration, labels: []labelSpec{
 		{name: LabelSlot, values: []string{SlotCommit, SlotDirty}},

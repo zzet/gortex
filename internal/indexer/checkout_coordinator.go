@@ -64,6 +64,7 @@ const (
 	// long enough to swallow an editor's save burst and a branch switch's
 	// event storm, short enough that a view is current before the next query.
 	defaultCheckoutQuietWindow = 300 * time.Millisecond
+	maxRefreshWALBackoff       = 5 * time.Second
 
 	// defaultCheckoutPollInterval is how often a coordinator signals itself.
 	// It is the only signal source an automatic checkout has today (see
@@ -654,6 +655,9 @@ type CheckoutCoordinator struct {
 	refreshHighWater uint64
 	refreshReserved  int
 	refreshClosed    bool
+	// Only the loop changes this, under refreshMu so enqueue observes it.
+	refreshWALPaused bool
+	refreshWALDelay  time.Duration // loop-owned; reset when the last ticket finishes
 	// retained is the commit-layer reuse cache, most recently routed first.
 	// Unrouted entries are additionally bounded by idle TTL, global count/byte
 	// budgets, and non-servable pruning (checkout_retained_budget.go); evicting
@@ -1224,8 +1228,44 @@ func (c *CheckoutCoordinator) run() {
 	// by a stream of signals is not extended past the coalesce cap, so a
 	// tree that never stops changing still gets a cycle.
 	var armedSince time.Time
+	// While WAL headroom is owed, the quiet timer is the retry timer.
+	// Signals still record changes, but cannot move the next sample.
+	var endWALWait func()
+	defer func() {
+		if endWALWait != nil {
+			endWALWait()
+		}
+	}()
+	refuseRefresh := func() {
+		viewmetrics.Count(viewmetrics.CheckoutRefreshWALTotal, viewmetrics.RefreshWALRefused)
+		if c.refreshWALDelay == 0 {
+			c.refreshWALDelay = defaultCheckoutQuietWindow
+		} else {
+			c.refreshWALDelay = min(2*c.refreshWALDelay, maxRefreshWALBackoff)
+		}
+		endWALWait = c.store.AnnounceRefreshWALWait()
+		stopTimer(quiet)
+		quiet.Reset(c.refreshWALDelay)
+		armed = quiet.C
+	}
 	runCycle := func() {
+		if lifetime.Err() != nil {
+			return
+		}
+		if c.refreshWALPaused {
+			viewmetrics.Count(viewmetrics.CheckoutRefreshWALTotal, viewmetrics.RefreshWALRetry)
+			// Recheck before Git, lane admission or any new private payload.
+			if !c.store.RefreshWALReady() {
+				refuseRefresh()
+				return
+			}
+			c.setRefreshWALPaused(false)
+		}
 		c.cycle(lifetime)
+		if c.refreshWALPaused {
+			refuseRefresh()
+			return
+		}
 		if !c.admissionDeferred.Swap(false) {
 			return
 		}
@@ -1245,6 +1285,9 @@ func (c *CheckoutCoordinator) run() {
 		case <-lifetime.Done():
 			return
 		case <-c.signal:
+			if endWALWait != nil {
+				continue
+			}
 			// Re-arm on every signal: the window is quiet time since the LAST
 			// claim that the checkout moved, not since the first.
 			now := time.Now()
@@ -1257,6 +1300,9 @@ func (c *CheckoutCoordinator) run() {
 			quiet.Reset(c.quiet)
 			armed = quiet.C
 		case <-c.demand:
+			if endWALWait != nil {
+				continue
+			}
 			// Demand is owed only while a ticket waits. A ticket the
 			// previous cycle already answered (one admitted while that
 			// cycle's build was in flight, completed by its pre-publish
@@ -1298,6 +1344,10 @@ func (c *CheckoutCoordinator) run() {
 			pollTimer.Reset(pollDelay)
 		case <-armed:
 			armed = nil
+			if endWALWait != nil {
+				endWALWait()
+				endWALWait = nil
+			}
 			// Re-check admission on the coalesced wake (signals and polls both
 			// arm it), for the same two reasons as on demand.
 			admitted = c.admissionWait()

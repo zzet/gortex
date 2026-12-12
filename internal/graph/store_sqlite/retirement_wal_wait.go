@@ -139,6 +139,29 @@ func (s *Store) awaitWALUnderCeiling(ctx context.Context, generationID int64, ep
 	return nil
 }
 
+// AnnounceRefreshWALWait keeps reclaim serving a blocked producer between
+// attempts. It grants no build-lane exemption. Release it when the timer
+// expires (even if build admission is closed) or the checkout stops.
+func (s *Store) AnnounceRefreshWALWait() func() {
+	if s.coreless() {
+		return func() {}
+	}
+	s.warmupWALWaiters.Add(1)
+	s.RequestWALReclaim()
+	return func() { s.warmupWALWaiters.Add(-1) }
+}
+
+// RefreshWALReady checks withdrawal headroom without starting a wait or
+// acquiring the writer. Each withdrawal still checks again before writing.
+func (s *Store) RefreshWALReady() bool {
+	threshold, ceiling := s.walReclaimBounds()
+	return s.warmupWALReady(retirementWALMark(threshold, ceiling), ceiling)
+}
+
+func (s *Store) warmupWALReady(mark, ceiling int64) bool {
+	return mark <= 0 || s.dbPath == "" || (s.retirementLogBytes() < mark && walFileSize(s.dbPath+"-wal") <= ceiling/2)
+}
+
 // AwaitWarmupWAL is the producer boundary for bounded startup-restage chunks.
 // It holds no writer or reader while the existing reclaim makes progress.
 // Unlike retirement's best-effort wait, refusal stops the next warmup chunk.
@@ -157,12 +180,7 @@ func (s *Store) awaitWarmupWAL(ctx context.Context, maxWait time.Duration) error
 	}
 	threshold, ceiling := s.walReclaimBounds()
 	mark := retirementWALMark(threshold, ceiling)
-	if mark <= 0 || s.dbPath == "" {
-		return nil
-	}
-	ready := func() bool {
-		return s.retirementLogBytes() < mark && walFileSize(s.dbPath+"-wal") <= ceiling/2
-	}
+	ready := func() bool { return s.warmupWALReady(mark, ceiling) }
 	if ready() {
 		return nil
 	}
