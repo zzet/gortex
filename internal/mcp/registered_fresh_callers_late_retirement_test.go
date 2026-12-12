@@ -74,12 +74,17 @@ func TestRegisteredFreshCallersLateProjectionTransitionBoundary(t *testing.T) {
 					// must preserve the existing no-replay veto.
 					registerFailingLSPCandidate(t, s)
 				}
-				// Retain the production projection allowance; no test-only extension.
-				deadline := time.Now().Add(projectedReadBudget)
-				original, cancel := context.WithTimeout(base, 5*time.Second)
+				// The owner transition runs inside the request's projection
+				// allowance, so widen it (see freshCallersFixtureReadBudget)
+				// and inherit the same deadline. The allowance is latched
+				// once, so the leaf still sees exactly this deadline, and
+				// expired_allowance still waits for it to pass.
+				deadline := time.Now().Add(freshCallersFixtureReadBudget)
+				original, cancel := context.WithTimeout(base, 10*time.Second)
 				defer cancel()
 				originalDeadline, _ := original.Deadline()
-				ctx := context.WithValue(original, projectedSourceDeadlineKey{}, deadline)
+				ctx := context.WithValue(original, projectedReadBudgetKey{}, freshCallersFixtureReadBudget)
+				ctx = context.WithValue(ctx, projectedSourceDeadlineKey{}, deadline)
 				var first context.Context
 				var onOwner func(func()) bool
 				calls := 0

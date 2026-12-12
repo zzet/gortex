@@ -16,7 +16,7 @@ gortex gain [flags]          Forward-looking per-call USD savings projection fro
 gortex context [flags]       Generate portable context briefing for a task
 gortex savings [flags]       Token-savings dashboard (Today / Last 7 days / All time + USD avoided)
 gortex status [flags]        Show index status (per-repo and per-project in multi-repo mode)
-gortex repos [--json]        List every tracked repo with git head-commit SHA, last-indexed time, and a freshness flag (MISSING when the path is gone)
+gortex repos [--json]        List every tracked repo with git head-commit SHA, last-indexed time, and a freshness flag (MISSING when the path is gone; recovering, passes pending or recovery stopped while interrupted work is outstanding, listed under work_outstanding in --json)
 gortex repos <sub>           families / explain-view / forget / reconcile / set-primary — worktree and checkout administration (see worktrees.md)
 gortex track <path>          Add a repository to the tracked workspace
 gortex untrack <path>        Remove a repository from the tracked workspace
@@ -178,7 +178,8 @@ gortex init --lsp-build-trust project   # turn build-running language servers on
 # `--no-daemon` is deprecated and does not bypass the opt-in.
 gortex mcp --index /path/to/repo --watch
 
-# Require the shared daemon even when embedded fallback is globally allowed.
+# Never use the embedded server, even when it is globally allowed; answer the
+# host until a daemon connects.
 gortex mcp --proxy
 ```
 
