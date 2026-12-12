@@ -328,7 +328,7 @@ func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *grap
 		return nil, "", ctx.Err()
 	}
 	defer release()
-	if live := s.engineFor(ctx).GetSymbol(id); live != nil {
+	if live := s.readerFor(ctx).GetNode(id); live != nil {
 		return live, "", nil
 	}
 	key := pathkey.MutationKey(absPath)
@@ -372,7 +372,7 @@ func (s *Server) pendingReferenceTarget(ctx context.Context, id, op string) (*gr
 	if node == nil {
 		return nil, nil
 	}
-	if live := s.engineFor(ctx).GetSymbol(id); live != nil {
+	if live := s.readerFor(ctx).GetNode(id); live != nil {
 		return live, nil
 	}
 	if absPath, err := s.resolveNodePath(ctx, node); err == nil {
