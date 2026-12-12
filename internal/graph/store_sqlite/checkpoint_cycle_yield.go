@@ -27,15 +27,21 @@ import (
 //     (cause errWALCheckpointYieldedToCycle) within
 //     walCheckpointCycleYieldPoll: its PASSIVE or TRUNCATE is interrupted, a
 //     reader wait ends, the writer is released;
-//   - deferral is bounded for the PASSIVE loop only: once it has been kept
-//     off the lane for walCheckpointMaxCycleDeferral and the WAL is above its
-//     pressure threshold, ONE PASSIVE runs anyway, without yielding, so a lane
-//     that never goes idle cannot grow the log without backfill. The reclaim
-//     (whose reset takes the writer and a TRUNCATE) does not run during a
-//     cycle either — unless the -wal file is over the WAL ceiling
-//     (walReclaimCeilingFactor × the reclaim threshold, never below
-//     walReclaimCeilingFloor): then one attempt runs despite the lane, bounded
-//     by the writer-hold cap rather than the lane, and logs reason=wal_ceiling.
+//   - deferral is bounded for the PASSIVE loop only, by WAL progress: once
+//     a busy lane has kept it off for walCheckpointMaxCycleDeferral (Ts)
+//     during which the log made no progress (no PASSIVE advanced the
+//     backfill, no reset restarted the log) and the WAL is above its
+//     pressure threshold, ONE PASSIVE runs anyway, without yielding. It takes
+//     no writer, never pauses for the lane, and its page copy is paced by the
+//     editing copy budget (wal_copy_pause.go), so its CPU stays bounded while
+//     a lane that never goes idle can no longer grow the log without
+//     backfill. It runs even where the PASSIVE would stand aside for the
+//     reclaim (the log over the reclaim's threshold): the reclaim is refused
+//     on a busy lane below its pressure mark, so "the reclaim owns it" would
+//     leave nothing running. A forced run starts a new episode, so forced
+//     runs are at least Ts apart. The reclaim (whose reset takes the writer
+//     and a TRUNCATE) does not run during a cycle below its pressure mark;
+//     over its hard cap one attempt runs despite the lane (wal_reclaim.go).
 //
 // Nothing else changes: the open-read gate, TRUNCATE-first, the writer hold
 // cap and the bulk-lease coordination behave exactly as before whenever the
@@ -55,10 +61,10 @@ var (
 	// checks the build lane.
 	walCheckpointCycleYieldPoll = 20 * time.Millisecond
 	// defaultWALCheckpointMaxCycleDeferral bounds how long the PASSIVE loop
-	// may be kept off a busy lane before one attempt runs anyway (when the
-	// WAL is above its threshold). Override with
+	// may be kept off a busy lane without WAL progress before one attempt
+	// runs anyway (when the WAL is above its threshold). Override with
 	// GORTEX_SQLITE_WAL_CHECKPOINT_CYCLE_DEFER_MS (0 disables the yield).
-	defaultWALCheckpointMaxCycleDeferral = 2 * time.Minute
+	defaultWALCheckpointMaxCycleDeferral = 10 * time.Second
 )
 
 const walCheckpointMaxCycleDeferralCap = 30 * time.Minute
@@ -92,7 +98,7 @@ type checkpointCycleYield struct {
 
 	deferrals atomic.Int64 // PASSIVE attempts not started: lane held
 	yields    atomic.Int64 // attempts (PASSIVE or reclaim) cancelled by a cycle
-	forced    atomic.Int64 // PASSIVE attempts run past the deferral bound
+	forced    atomic.Int64 // PASSIVE attempts forced past the starvation bound
 	refusals  atomic.Int64 // reclaim attempts not started: lane held
 	ceiling   atomic.Int64 // reclaim attempts run despite the lane: WAL over the hard cap
 	// lastHardCap is the unix nanos of the last of those.
@@ -199,25 +205,75 @@ func (s *Store) watchBuildLane(attempt *backgroundCheckpointAttempt, stop <-chan
 
 // cycleDeferral is the PASSIVE loop's goroutine-local deferral state.
 type cycleDeferral struct {
-	since  time.Time // first deferral or yield since the last attempt that ran
+	since  time.Time // first deferral, yield or stand-aside since the last attempt that ran
 	logged bool      // the episode's deferral line was written
+	// progressAt is when the episode last saw the WAL make progress; mark is
+	// the observation the next one is compared with.
+	progressAt time.Time
+	mark       walProgressMark
 }
 
-// decide reports whether the loop's due attempt may run now and, if so,
-// whether it is the forced one. overThreshold is consulted only once the bound
-// has passed.
-// While a cycle holds the lane nothing runs, however long the deferral: a
-// background PASSIVE's CPU would come out of the edit. A lane that never goes
-// idle is bounded by the reclaim's hard cap instead (wal_reclaim.go).
-func (d *cycleDeferral) decide(now time.Time, busy bool, maxDeferral time.Duration, overThreshold func() bool) (run, forced bool) {
-	if !busy {
-		return true, false
-	}
+// walProgressMark is the part of the wal-index header that moves only when
+// the log makes progress: the backfilled prefix (a checkpoint copied frames)
+// and the salt (the log was reset or restarted). Appends move neither.
+type walProgressMark struct {
+	valid    bool
+	salt     [8]byte
+	backfill uint32
+}
+
+// observe starts (or continues) the episode and notes WAL progress since the
+// previous observation. An unreadable wal-index is no evidence either way.
+func (d *cycleDeferral) observe(now time.Time, mark walProgressMark) {
 	if d.since.IsZero() {
 		d.since = now
 	}
-	_, _ = maxDeferral, overThreshold
+	if !mark.valid {
+		return
+	}
+	if d.mark.valid && mark != d.mark {
+		d.progressAt = now
+	}
+	d.mark = mark
+}
+
+// starvedFor is how long the episode has gone without WAL progress.
+func (d *cycleDeferral) starvedFor(now time.Time) time.Duration {
+	from := d.since
+	if d.progressAt.After(from) {
+		from = d.progressAt
+	}
+	return now.Sub(from)
+}
+
+// decide reports whether the loop's due attempt may run now and, if so,
+// whether it is the forced one. While a cycle holds the lane the attempt is
+// deferred until the episode has gone maxDeferral without WAL progress
+// (progress is read on every deferred poll); then, if the WAL is over its
+// pressure threshold (overThreshold), one forced PASSIVE runs.
+func (d *cycleDeferral) decide(now time.Time, busy bool, maxDeferral time.Duration, progress func() walProgressMark, overThreshold func() bool) (run, forced bool) {
+	if !busy {
+		return true, false
+	}
+	d.observe(now, progress())
+	if maxDeferral > 0 && d.starvedFor(now) >= maxDeferral && overThreshold() {
+		return true, true
+	}
 	return false, false
+}
+
+// starvedPast is consulted where the PASSIVE would stand aside for the
+// reclaim. While the lane is busy the stand-aside belongs to the deferral
+// episode; it reports whether the episode has gone the bound without WAL
+// progress, i.e. the reclaim was refused (or never reset the log) all along.
+// Then the PASSIVE stops standing aside and decide forces it. An idle lane
+// never starves: the reclaim is free to run.
+func (d *cycleDeferral) starvedPast(now time.Time, lane cycleLane) bool {
+	if !lane.busy() {
+		return false
+	}
+	d.observe(now, lane.progressMark())
+	return d.starvedFor(now) >= lane.maxDeferral
 }
 
 // ran resets the episode after an attempt that was not cut short by a cycle.
@@ -239,7 +295,8 @@ func logCycleDeferral(d *cycleDeferral, now time.Time) {
 }
 
 func logCycleForced(d *cycleDeferral, now time.Time) {
-	log.Printf("store_sqlite: wal checkpoint forced mode=PASSIVE reason=cycle_deferral_bound deferred_for=%s", now.Sub(d.since).Round(time.Millisecond))
+	log.Printf("store_sqlite: wal checkpoint forced mode=PASSIVE reason=cycle_deferral_bound deferred_for=%s no_progress_for=%s",
+		now.Sub(d.since).Round(time.Millisecond), d.starvedFor(now).Round(time.Millisecond))
 }
 
 func logPassiveReclaimStandAside(skips *walReclaimSkipLog, now time.Time, policyBytes, threshold int64) {
@@ -270,6 +327,16 @@ func (s *Store) cycleLane() cycleLane {
 
 func (l cycleLane) busy() bool {
 	return l.store != nil && l.maxDeferral > 0 && l.store.buildLaneBusy()
+}
+
+// progressMark reads the log's progress mark (walProgressMark) from the
+// wal-index header: one small read of the -shm file, no SQL, no lock.
+func (l cycleLane) progressMark() walProgressMark {
+	if l.store == nil {
+		return walProgressMark{}
+	}
+	backfill, mark := passiveBackfillMark(l.store.dbPath)
+	return walProgressMark{valid: mark.Valid, salt: mark.Salt, backfill: backfill}
 }
 
 func (l cycleLane) noteDeferral() {

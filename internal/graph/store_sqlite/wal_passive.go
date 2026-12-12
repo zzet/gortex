@@ -27,6 +27,13 @@ func (p *passiveCheckpointer) run(forced bool) (complete, retry bool) {
 		return false, true
 	}
 	defer p.store.finishBackgroundCheckpointAttempt(attempt)
+	if forced {
+		// The forced PASSIVE runs inside a busy lane (the starvation bound,
+		// checkpoint_cycle_yield.go): its pass never pauses for the edit and
+		// is paced by the editing copy budget instead. It takes no writer.
+		attempt.copy.pressure = true
+		attempt.copy.pausable.Store(true)
+	}
 	p.store.walPassive.update(func(st *WALPassiveStats) { st.Attempts++ })
 	ctx := attempt.ctx
 	var out passiveCheckpointResult
@@ -48,7 +55,9 @@ func (p *passiveCheckpointer) run(forced bool) (complete, retry bool) {
 		}
 		if p.db != nil {
 			started = time.Now()
-			out = p.store.passiveCheckpointResultContext(ctx, p.db)
+			out = p.store.passiveCheckpointResultVia(ctx, func() (walCheckpointResult, error) {
+				return p.store.pacedPassive(ctx, p.db, attempt)
+			})
 		}
 	}
 	// Settle exactly once after the same final coordination-cause check as
@@ -83,8 +92,14 @@ func (s *Store) passiveCheckpointResultContext(ctx context.Context, db *sql.DB) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	return s.passiveCheckpointResultVia(ctx, func() (walCheckpointResult, error) { return checkpointWALOnceOn(ctx, db, "PASSIVE") })
+}
+
+// passiveCheckpointResultVia measures and classifies one PASSIVE statement
+// run by checkpoint (plain, or paced by pacedPassive).
+func (s *Store) passiveCheckpointResultVia(ctx context.Context, checkpoint func() (walCheckpointResult, error)) passiveCheckpointResult {
 	before, mark := passiveBackfillMark(s.dbPath)
-	result, err := checkpointWALOnceOn(ctx, db, "PASSIVE")
+	result, err := checkpoint()
 	after := readWALWriteMark(s.dbPath)
 	out := passiveCheckpointResult{result: result, err: err}
 	// SQLite returns a cumulative backfilled prefix, not this call's work.
