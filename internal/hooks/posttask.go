@@ -198,9 +198,11 @@ func detectChangeSet(port int) (changes *changeSet, answered bool) {
 			// Nothing came back inside the budget: a stalled daemon.
 			return nil, false
 		case !reached:
-			// No transport got an answer: unreachable, which is silence however
-			// long the dial took to fail (#2250). Elapsed time is no evidence —
-			// a refused dial on WSL2 outlasts detectChangesWait.
+			// No transport got an answer (or the HTTP dial never connected
+			// inside the budget): unreachable, which is silence however long
+			// the dial took to fail (#2250). Elapsed time is no evidence — a
+			// refused dial on WSL2 can outlast both detectChangesWait and
+			// detectChangesBudget.
 			return nil, true
 		default:
 			// A daemon answered, with nothing usable. It refuses a
