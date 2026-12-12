@@ -157,8 +157,7 @@ func TestEmbedPoolSendsFirstRequestPromptlyForLargePlan(t *testing.T) {
 			t.Cleanup(srv.Close)
 
 			provider := embedding.NewAPIProvider(srv.URL+tc.base, "test-embed")
-			// The daemon probes the width at startup; doing the same here
-			// keeps the pool's workers from learning it concurrently.
+			// The daemon probes the width at startup; do the same.
 			if dims, err := provider.ProbeDimensions(t.Context()); err != nil || dims != 4 {
 				t.Fatalf("probe: dims=%d err=%v", dims, err)
 			}
