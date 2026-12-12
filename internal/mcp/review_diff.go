@@ -273,6 +273,12 @@ func (c *reviewDiskConfine) Close() error {
 // and reads from that same descriptor. A 0-byte regular file yields a non-nil
 // []byte{}.
 func (c *reviewDiskConfine) readRegularBoundedWithinRoot(rel string) ([]byte, error) {
+	return c.readRegularWithinLimit(rel, astquery.DefaultMaxFileSize)
+}
+
+// Check the open descriptor before allocating, then limit the read too in
+// case the file grows between Stat and Read.
+func (c *reviewDiskConfine) readRegularWithinLimit(rel string, limit int64) ([]byte, error) {
 	if c == nil || c.root == nil {
 		return nil, fmt.Errorf("%w: no repository root", errPathEscape)
 	}
@@ -296,17 +302,17 @@ func (c *reviewDiskConfine) readRegularBoundedWithinRoot(rel string) ([]byte, er
 	if !st.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: %s (%s)", errNotRegularFile, rel, st.Mode().Type())
 	}
-	if st.Size() > astquery.DefaultMaxFileSize {
+	if st.Size() > limit {
 		return nil, errOversized
 	}
 	var buf bytes.Buffer
 	if sz := st.Size(); sz > 0 {
 		buf.Grow(int(sz) + bytes.MinRead)
 	}
-	if _, err := buf.ReadFrom(io.LimitReader(f, astquery.DefaultMaxFileSize+1)); err != nil {
+	if _, err := buf.ReadFrom(io.LimitReader(f, limit+1)); err != nil {
 		return nil, err
 	}
-	if int64(buf.Len()) > astquery.DefaultMaxFileSize {
+	if int64(buf.Len()) > limit {
 		return nil, errOversized
 	}
 	data := buf.Bytes()
