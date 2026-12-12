@@ -13,7 +13,7 @@ import (
 // These seams exercise the real coordinator admission path without opening a
 // store or parsing a repository. Once admitted, a cycle waits at its barrier;
 // cancellation releases it before reconcile can touch the nil catalog.
-func startCheckoutSelectionCycle(t *testing.T, gate *ViewBuildGate, entered chan<- string, name string, selected bool) (*CheckoutCoordinator, context.CancelFunc) {
+func startCheckoutSelectionCycle(t testing.TB, gate *ViewBuildGate, entered chan<- string, name string, selected bool) (*CheckoutCoordinator, context.CancelFunc) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	c := &CheckoutCoordinator{
@@ -47,7 +47,7 @@ func startCheckoutSelectionCycle(t *testing.T, gate *ViewBuildGate, entered chan
 	return c, cancel
 }
 
-func awaitCheckoutSelectionQueues(t *testing.T, gate *ViewBuildGate, interactive, background int) {
+func awaitCheckoutSelectionQueues(t testing.TB, gate *ViewBuildGate, interactive, background int) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -60,7 +60,7 @@ func awaitCheckoutSelectionQueues(t *testing.T, gate *ViewBuildGate, interactive
 	t.Fatalf("queue did not reach interactive=%d background=%d: %+v", interactive, background, gate.Stats())
 }
 
-func awaitCheckoutSelectionName(t *testing.T, entered <-chan string, want string) {
+func awaitCheckoutSelectionName(t testing.TB, entered <-chan string, want string) {
 	t.Helper()
 	select {
 	case got := <-entered:
@@ -72,7 +72,7 @@ func awaitCheckoutSelectionName(t *testing.T, entered <-chan string, want string
 	}
 }
 
-func awaitCheckoutSelectionStopped(t *testing.T, c *CheckoutCoordinator) {
+func awaitCheckoutSelectionStopped(t testing.TB, c *CheckoutCoordinator) {
 	t.Helper()
 	select {
 	case <-c.done:
@@ -115,8 +115,9 @@ func TestCheckoutSelectionPromotesExistingQueuedCoordinator(t *testing.T) {
 			if len(selected.signal) != 0 {
 				t.Fatal("selection reset the coordinator debounce signal")
 			}
-			// Gate promotion is applied atomically when deciding the next grant;
-			// transient queue counters need not change before this release.
+			// ActivateCheckout calls PromoteDemanded, moving the selected cycle
+			// into the interactive queue immediately before release.
+			awaitCheckoutSelectionQueues(t, gate, 1, 1)
 			release()
 			awaitCheckoutSelectionName(t, entered, "selected")
 
@@ -146,6 +147,39 @@ func TestCheckoutSelectionPromotesExistingQueuedCoordinator(t *testing.T) {
 			awaitCheckoutSelectionStopped(t, background)
 		})
 	}
+}
+
+// TestCheckoutSelectionPreemptsAYieldableBackgroundHolder: selecting a
+// checkout whose cycle already queued behind another checkout's background
+// build asks that build for the lane at once, while it still holds it, rather
+// than leaving the selected cycle queued until the holder finishes.
+func TestCheckoutSelectionPreemptsAYieldableBackgroundHolder(t *testing.T) {
+	gate := NewViewBuildGate()
+	gate.Open()
+	release, err := gate.Acquire(t.Context(), ViewBuildBackground)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	yield, withdraw := gate.NoteYieldable(0)
+	defer withdraw()
+	entered := make(chan string, 1)
+	selected, cancelSelected := startCheckoutSelectionCycle(t, gate, entered, "selected", false)
+	awaitCheckoutSelectionQueues(t, gate, 0, 1)
+
+	lifecycle := &CheckoutLifecycle{coordinators: map[string]*CheckoutCoordinator{"selected": selected}}
+	if !lifecycle.ActivateCheckout("selected", "test selection") {
+		t.Fatal("existing coordinator selection was refused")
+	}
+	if !yieldFired(yield) {
+		t.Fatal("selecting a queued checkout did not ask the yieldable background holder for the lane")
+	}
+	awaitCheckoutSelectionQueues(t, gate, 1, 0)
+
+	release()
+	awaitCheckoutSelectionName(t, entered, "selected")
+	cancelSelected()
+	awaitCheckoutSelectionStopped(t, selected)
 }
 
 func TestCheckoutSelectionBeforeFirstCycleUsesInteractiveAdmission(t *testing.T) {
@@ -204,4 +238,53 @@ func BenchmarkCheckoutSelectionDemand(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		c.PrioritizeSelection()
 	}
+}
+
+// BenchmarkSelectedCycleAdmissionBehindBackgroundBuild measures how long a
+// selected checkout's queued cycle waits for the lane while another
+// checkout's background build holds it. The holder works for
+// benchSelectionHolderWork in benchSelectionHolderStep slices and checks its
+// yield channel between slices, as a background build does between files.
+// admission-ms is the time from the selection to the cycle's admission.
+func BenchmarkSelectedCycleAdmissionBehindBackgroundBuild(b *testing.B) {
+	const (
+		benchSelectionHolderWork = 500 * time.Millisecond
+		benchSelectionHolderStep = 10 * time.Millisecond
+	)
+	var total time.Duration
+	for i := 0; i < b.N; i++ {
+		gate := NewViewBuildGate()
+		gate.Open()
+		release, err := gate.Acquire(b.Context(), ViewBuildBackground)
+		if err != nil {
+			b.Fatal(err)
+		}
+		yield, withdraw := gate.NoteYieldable(0)
+		holderDone := make(chan struct{})
+		go func() {
+			defer close(holderDone)
+			defer release()
+			defer withdraw()
+			step := time.NewTicker(benchSelectionHolderStep)
+			defer step.Stop()
+			deadline := time.Now().Add(benchSelectionHolderWork)
+			for time.Now().Before(deadline) {
+				<-step.C
+				if yieldFired(yield) {
+					return
+				}
+			}
+		}()
+		entered := make(chan string, 1)
+		selected, cancelSelected := startCheckoutSelectionCycle(b, gate, entered, "selected", false)
+		awaitCheckoutSelectionQueues(b, gate, 0, 1)
+		started := time.Now()
+		selected.PrioritizeSelection()
+		awaitCheckoutSelectionName(b, entered, "selected")
+		total += time.Since(started)
+		cancelSelected()
+		awaitCheckoutSelectionStopped(b, selected)
+		<-holderDone
+	}
+	b.ReportMetric(total.Seconds()*1000/float64(b.N), "admission-ms")
 }
