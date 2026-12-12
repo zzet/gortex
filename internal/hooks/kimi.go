@@ -141,10 +141,10 @@ func runKimiPreToolUse(toolName string, toolInput map[string]any, sessionID stri
 }
 
 // runKimiStop runs the post-turn diagnostics on the changed working tree and
-// appends the findings as plain-stdout context so the agent can self-correct
-// before handoff. Reuses the shared briefing builder, so Kimi gets identical
-// diagnostics (test targets, guards, dead code, coverage, contracts) to Claude.
-// Skips when a Stop hook is already rerunning to avoid recursion.
+// appends the findings as plain-stdout context. Reuses the shared Stop
+// briefing, so Kimi gets identical diagnostics (test targets, guards, dead
+// code, coverage, contracts) to Claude, the same repeat suppression and the
+// same opt-out. Skips when a Stop hook is already rerunning to avoid recursion.
 func runKimiStop(data []byte, port int) {
 	var input PostTaskInput
 	if err := json.Unmarshal(data, &input); err != nil {
@@ -153,7 +153,7 @@ func runKimiStop(data []byte, port int) {
 	if input.StopHookActive {
 		return
 	}
-	briefing := buildPostTaskBriefing(port, sessionScope{
+	briefing := stopBriefing(port, sessionScope{
 		SessionID: input.SessionID,
 		CWD:       firstNonEmpty(input.CWD, loadHookCWD()),
 	})
