@@ -4252,7 +4252,7 @@ func (mi *MultiIndexer) prepareTrackRepo(entry config.RepoEntry) (*preparedTrack
 }
 
 func (mi *MultiIndexer) prepareTrackRepoContext(ctx context.Context, entry config.RepoEntry) (*preparedTrackRepo, error) {
-	before := time.Now().Add(prefixOwnershipTimeout)
+	before := identityDeadline(ctx)
 	absPath, err := filepath.Abs(entry.Path)
 	if err != nil {
 		return nil, fmt.Errorf("resolving path %s: %w", entry.Path, err)
@@ -4483,7 +4483,7 @@ var awaitWarmupWAL = (*store_sqlite.Store).AwaitWarmupWAL
 // prior mtimes are available — in that case there's nothing to
 // reconcile against and a full index is the correct path.
 func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoEntry, priorMtimes map[string]int64) (*IndexResult, error) {
-	before := time.Now().Add(prefixOwnershipTimeout)
+	before := identityDeadline(ctx)
 	start := time.Now()
 	setupTiming := mi.startReconcilePhase(mi.logger, entry.Name, "repository_setup",
 		zap.Int("prior_files", len(priorMtimes)))

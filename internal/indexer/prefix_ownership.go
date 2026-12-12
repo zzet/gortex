@@ -14,6 +14,33 @@ import (
 
 const prefixOwnershipTimeout = 2 * time.Second
 
+type identityBudgetKey struct{}
+
+// WithIdentityBudget returns ctx with a longer budget for establishing a
+// repository root's identity: the deadline the reconcile and track paths
+// compute, and the cap on each stat and naming discovery under it, use d in
+// place of the default two seconds. The default protects every track from a
+// physically stuck stat; only a caller that runs alone and can afford to wait
+// longer should extend it, such as the daemon's serial warmup retry. A budget
+// at or below the default leaves it unchanged.
+func WithIdentityBudget(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, identityBudgetKey{}, d)
+}
+
+// identityBudget is the identity budget for ctx: prefixOwnershipTimeout unless
+// WithIdentityBudget extended it.
+func identityBudget(ctx context.Context) time.Duration {
+	if d, ok := ctx.Value(identityBudgetKey{}).(time.Duration); ok && d > prefixOwnershipTimeout {
+		return d
+	}
+	return prefixOwnershipTimeout
+}
+
+// identityDeadline is the deadline for one identity preparation starting now.
+func identityDeadline(ctx context.Context) time.Time {
+	return time.Now().Add(identityBudget(ctx))
+}
+
 var (
 	errPrefixOwnerChanged    = errors.New("repository prefix owner changed during identity observation; retry the operation")
 	errPrefixConfigChanged   = errors.New("repository configuration changed during prefix preparation; retry the operation")
@@ -27,7 +54,10 @@ var ErrRepoIdentityPending = errPrefixIdentityUnknown
 // prefixStatAllowance is deliberately not a filesystem worker service. Native
 // filesystem calls have no portable cancellation API. At most two observations per indexer
 // may remain physically stuck; other callers wait only within their existing
-// identity deadline, without starting another physical call.
+// identity deadline, without starting another physical call. A caller with an
+// extended identity budget (WithIdentityBudget) waits on its observations one
+// at a time, so its longer naming discovery holds one slot, and only while it
+// waits; other callers still wait only within their own deadline.
 // Each worker captures only immutable path/function/channel inputs, never an
 // indexer, store or publication callback. Late results fit in a private buffer
 // and are discarded. Close therefore does NOT join a hung OS Stat, and makes no
@@ -67,7 +97,7 @@ func (a *prefixStatAllowance) acquire(ctx context.Context) error {
 func (a *prefixStatAllowance) observe(ctx context.Context, path string) prefixStatResult {
 	// A caller without a deadline still cannot wait indefinitely. Existing
 	// candidate/owner preparation deadlines are earlier and remain unchanged.
-	ctx, cancel := context.WithTimeout(ctx, prefixOwnershipTimeout)
+	ctx, cancel := context.WithTimeout(ctx, identityBudget(ctx))
 	defer cancel()
 	if err := a.acquire(ctx); err != nil {
 		return prefixStatResult{err: err}
@@ -159,7 +189,7 @@ type prefixOwnershipObservation struct {
 // there. The stable repository mutation lane retains its own admission recheck.
 // Both stats and one owner-replacement retry share this ONE deadline.
 func (mi *MultiIndexer) observePrefixOwnership(ctx context.Context, prefix, root string) (prefixOwnershipObservation, error) {
-	return mi.observePrefixOwnershipBefore(ctx, prefix, root, time.Now().Add(prefixOwnershipTimeout), nil)
+	return mi.observePrefixOwnershipBefore(ctx, prefix, root, identityDeadline(ctx), nil)
 }
 
 // before is shared with candidate validation during one preparation. A later
