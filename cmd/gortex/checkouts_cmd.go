@@ -240,6 +240,9 @@ type familyPayload struct {
 	PrimaryEpoch      int64             `json:"primary_epoch"`
 	PrimaryGraphID    string            `json:"primary_graph_id"`
 	PrimaryRepoPrefix string            `json:"primary_repo_prefix"`
+	DefaultBranch     string            `json:"default_branch"`
+	PrimaryBranch     string            `json:"primary_branch"`
+	PrimaryOffDefault bool              `json:"primary_off_default_branch"`
 	Graphs            []graphPayload    `json:"graphs"`
 	Checkouts         []checkoutPayload `json:"checkouts"`
 	RefViews          []refViewPayload  `json:"ref_views"`
@@ -428,6 +431,9 @@ func renderFamilies(w io.Writer, payload familiesPayload) {
 		} else {
 			fmt.Fprintf(w, "  primary: (none)  epoch %d\n", family.PrimaryEpoch)
 		}
+		if warning := primaryBranchWarning(family); warning != "" {
+			fmt.Fprintf(w, "  warning: %s\n", warning)
+		}
 		for _, graph := range family.Graphs {
 			fmt.Fprintf(w, "  graph  %-24s %s  %s  primary=%t served=%t generation=%d\n",
 				graph.RepoPrefix, graph.GraphID, graph.State,
@@ -446,6 +452,47 @@ func renderFamilies(w io.Writer, payload familiesPayload) {
 	if payload.TruncatedByBudget && payload.OriginalCountFamilies > payload.MaxReturnedFamilies {
 		fmt.Fprintf(w, "\nresponse budget: showing %d of %d checkout families\n",
 			payload.MaxReturnedFamilies, payload.OriginalCountFamilies)
+	}
+}
+
+// primaryBranchWarning explains a primary that was chosen automatically on a
+// branch other than the family's default, and names the command that moves
+// it. Nothing moves the primary on its own once it is chosen. A primary set
+// with set-primary (a nonzero epoch) is the operator's choice and draws no
+// warning.
+func primaryBranchWarning(family familyPayload) string {
+	if !family.PrimaryOffDefault || family.PrimaryGraphID == "" || family.DefaultBranch == "" || family.PrimaryEpoch > 0 {
+		return ""
+	}
+	on := "a detached HEAD"
+	if family.PrimaryBranch != "" {
+		on = "branch " + family.PrimaryBranch
+	}
+	warning := fmt.Sprintf("primary %s is on %s, not the default branch %s, so automatic worktrees compose over it",
+		family.PrimaryRepoPrefix, on, family.DefaultBranch)
+	defaultRef := "refs/heads/" + family.DefaultBranch
+	dedicated, observed := "", ""
+	for _, checkout := range family.Checkouts {
+		if checkout.HeadRef != defaultRef {
+			continue
+		}
+		if dedicated == "" && checkout.GraphID != "" {
+			dedicated = checkout.RootPath
+		}
+		if observed == "" {
+			observed = checkout.RootPath
+		}
+	}
+	switch {
+	case dedicated != "":
+		return warning + fmt.Sprintf("; to serve them from %s, preview `gortex repos set-primary %s` and rerun it with --confirm",
+			family.DefaultBranch, dedicated)
+	case observed != "":
+		return warning + fmt.Sprintf("; to serve them from %s, track %s and then run `gortex repos set-primary %s`",
+			family.DefaultBranch, observed, observed)
+	default:
+		return warning + fmt.Sprintf("; to serve them from %s, track a checkout of it and then run `gortex repos set-primary <path>`",
+			family.DefaultBranch)
 	}
 }
 
