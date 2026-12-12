@@ -122,7 +122,7 @@ func postTaskFindings(input PostTaskInput, port int) (claimCheck, briefing strin
 // turn, and an unchanged report repeated each time is noise the agent tends
 // to answer, which costs a turn per stop.
 func stopBriefing(port int, scope sessionScope) string {
-	if stopDiagnosticsDisabled() {
+	if StopDiagnosticsDisabled() {
 		return ""
 	}
 	return gateStopReport(scope.SessionID, buildPostTaskReport(port, scope))
@@ -154,6 +154,9 @@ type changeSet struct {
 	GraphFreshness   string `json:"graph_freshness"`
 	GraphStatus      string `json:"graph_status"`
 	PendingFileCount int    `json:"pending_file_count"`
+	// FilesPending marks an answer given at the deadline before git listed
+	// the changed files: RepoRoot is known, ChangedFiles is not.
+	FilesPending bool `json:"files_pending"`
 }
 
 // detectChangesBudget bounds the detect_changes round trip of a briefing. A
@@ -170,6 +173,11 @@ const detectChangesWait = detectChangesBudget / 2
 // so a test can move it past the wait without sleeping.
 var detectChangesClock = time.Now
 
+// detectChangesAnswerBy is the briefing's answer_deadline: late enough that a
+// labelled partial bounded by detectChangesWait still arrives first, early
+// enough to leave the transport the rest of the budget.
+const detectChangesAnswerBy = detectChangesBudget - 50*time.Millisecond
+
 // detectChangeSet asks the bridge for the current diff and decodes it.
 // answered is false when the bridge did not reply within detectChangesBudget,
 // or replied with nothing once detectChangesWait had passed; changes is nil
@@ -182,6 +190,10 @@ func detectChangeSet(port int) (changes *changeSet, answered bool) {
 		// largest part of the response.
 		"summary_only":  true,
 		"wait_deadline": started.Add(detectChangesWait).UTC().Format(time.RFC3339Nano),
+		// Past this, answer with the tree being diffed even if the diff is
+		// still running, so a stall can be attributed like any lagging
+		// answer instead of being reported to every session that wrote.
+		"answer_deadline": started.Add(detectChangesAnswerBy).UTC().Format(time.RFC3339Nano),
 	}, detectChangesBudget)
 	if raw == "" {
 		if toolRefusedResolving("detect_changes") {
@@ -230,6 +242,14 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 	if changes == nil {
 		if scope.SessionID != "" && len(loadSessionState(scope.SessionID).WrittenPaths) == 0 {
 			return "", true
+		}
+	} else if changes.FilesPending {
+		line = fmt.Sprintf("relations: pending (detect_changes answered within %v before listing the changed files)", detectChangesBudget)
+		if written, ok := writesInDiffedRepo(scope, changes); ok {
+			if len(written) == 0 {
+				return "", true
+			}
+			files = written
 		}
 	} else {
 		if line = changes.relationsLine(); line == "" {
