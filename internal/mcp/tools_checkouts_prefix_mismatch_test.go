@@ -17,6 +17,10 @@ import (
 // live registry serves the same root under another. The reconcile itself
 // cannot clear that, so it has to say so: the cause rides on the primary
 // owner's per-checkout detail, which every front door already prints.
+//
+// The family is reconciled by the root, which is the command the blocker
+// text names: the whole-daemon sweep finds families through their live
+// prefixes, so a family reachable only under its stale prefix is not in it.
 func TestReconcileCheckoutsReportsPrefixMismatch(t *testing.T) {
 	f := newCheckoutAdminFixture(t)
 	ctx := context.Background()
@@ -56,7 +60,8 @@ func TestReconcileCheckoutsReportsPrefixMismatch(t *testing.T) {
 		} `json:"families"`
 	}
 	require.NoError(t, json.Unmarshal(
-		callAdminTool(t, f.srv.handleReconcileCheckouts, map[string]any{}), &payload))
+		callAdminTool(t, f.srv.handleReconcileCheckouts, map[string]any{"family": f.main}), &payload))
+	require.Len(t, payload.Families, 1, "reconciling by the root reaches the family")
 	var detail string
 	for _, reported := range payload.Families {
 		if reported.FamilyID != family.FamilyID {
@@ -69,8 +74,10 @@ func TestReconcileCheckoutsReportsPrefixMismatch(t *testing.T) {
 		}
 	}
 	assert.Contains(t, detail, "prefix mismatch")
-	assert.Contains(t, detail, f.prefix, "the stale catalog prefix is named")
-	assert.Contains(t, detail, live, "the live prefix is named")
+	// The live key may extend the catalog prefix, so each is matched in its
+	// own position rather than as a bare substring.
+	assert.Contains(t, detail, "bound to corpus "+f.prefix+" but", "the stale catalog prefix is named")
+	assert.Contains(t, detail, "is registered as "+live, "the live prefix is named")
 	assert.NotRegexp(t, `\byet\b`, detail)
 	assert.NotRegexp(t, `(?i)\bforget\b`, detail)
 }
