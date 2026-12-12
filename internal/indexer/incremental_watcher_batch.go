@@ -47,7 +47,7 @@ func (idx *Indexer) incrementalReindexPathsWithReceiptMode(
 	paths []string,
 	mode incrementalPathMode,
 ) (result *IndexResult, receipt *graph.MutationReceipt, batch *reparsePendingEnrichmentBatch, err error) {
-	batch = &reparsePendingEnrichmentBatch{pointPublicationTarget: mode.pointPublicationTarget, deferResolverCatchup: true, publication: mode.publication, readRepair: mode.readRepair, pointPreparation: mode.pointPreparation, relationsRead: mode.relationsRead}
+	batch = &reparsePendingEnrichmentBatch{pointPublicationTarget: mode.pointPublicationTarget, deferResolverCatchup: true, publication: mode.publication, readRepair: mode.readRepair, sourceEditReads: mode.sourceEditReads, pointPreparation: mode.pointPreparation, relationsRead: mode.relationsRead}
 	receiptStore, _ := idx.graph.(graph.MutationReceiptStore)
 	if receiptStore == nil {
 		result, err = idx.incrementalReindexPathsMode(root, paths, mode, batch)

@@ -142,3 +142,36 @@ func TestInspectDetectsPostToolUsePosture(t *testing.T) {
 		})
 	}
 }
+
+// TestUserSettingsEnv: doctor reads hook opt-outs from the settings.json env
+// block, and anything unreadable there counts as unset.
+func TestUserSettingsEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings string
+		want     string
+	}{
+		{"set", `{"env":{"GORTEX_X":"off","OTHER":1}}`, "off"},
+		{"another variable", `{"env":{"OTHER":"off"}}`, ""},
+		{"not a string", `{"env":{"GORTEX_X":0}}`, ""},
+		{"no env block", `{"hooks":{}}`, ""},
+		{"broken file", `{"env":`, ""},
+		{"no file", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _ := agentstest.NewEnv(t)
+			if tc.settings != "" {
+				path := userSettingsPath(env.Home)
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(tc.settings), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := UserSettingsEnv(env.Home, "GORTEX_X"); got != tc.want {
+				t.Errorf("UserSettingsEnv=%q want %q", got, tc.want)
+			}
+		})
+	}
+}
