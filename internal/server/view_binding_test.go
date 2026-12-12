@@ -62,6 +62,8 @@ func (s *witnessStore) observations() []bool {
 func (s *witnessStore) AllNodes() []*graph.Node { s.note(); return s.Store.AllNodes() }
 func (s *witnessStore) AllEdges() []*graph.Edge { s.note(); return s.Store.AllEdges() }
 func (s *witnessStore) Stats() graph.GraphStats { s.note(); return s.Store.Stats() }
+func (s *witnessStore) NodeCount() int          { s.note(); return s.Store.NodeCount() }
+func (s *witnessStore) EdgeCount() int          { s.note(); return s.Store.EdgeCount() }
 func (s *witnessStore) RepoStats() map[string]graph.GraphStats {
 	s.note()
 	return s.Store.RepoStats()
@@ -431,6 +433,8 @@ type panicStore struct {
 }
 
 func (s *panicStore) Stats() graph.GraphStats                { panic("boom: Stats") }
+func (s *panicStore) NodeCount() int                         { panic("boom: NodeCount") }
+func (s *panicStore) EdgeCount() int                         { panic("boom: EdgeCount") }
 func (s *panicStore) AllNodes() []*graph.Node                { panic("boom: AllNodes") }
 func (s *panicStore) AllEdges() []*graph.Edge                { panic("boom: AllEdges") }
 func (s *panicStore) RepoStats() map[string]graph.GraphStats { panic("boom: RepoStats") }

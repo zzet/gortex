@@ -3,11 +3,14 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"log"
 	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -259,5 +262,340 @@ func TestFileGenerationIndexIsVersionNeutral(t *testing.T) {
 	endpointsWith, edgesWith := read(true)
 	if !reflect.DeepEqual(endpointsWith, endpointsWithout) || !reflect.DeepEqual(edgesWith, edgesWithout) {
 		t.Fatal("the store serves different rows with the index than without it")
+	}
+}
+
+// The builder builds edges_by_kind_generation beside edges_by_file_generation,
+// and a cold bulk window drops it and clears its cached presence (so no reader
+// names it inside the window) until the builder restores it.
+func TestLazyKindGenerationIndexIsBuiltAndDroppedByABulkWindow(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off") // this case runs the builder pass itself
+	s, _ := openTempStore(t)
+	inSchema := func() bool {
+		var present bool
+		if err := s.db.QueryRow(edgesByFileGenerationIndexPresenceSQL, edgesByKindGenerationIndexName).Scan(&present); err != nil { // the window holds the writer
+			t.Fatalf("probe: %v", err)
+		}
+		return present
+	}
+	if s.kindGenerationIndexPresent() || inSchema() {
+		t.Fatal("Open built edges_by_kind_generation")
+	}
+	s.buildMissingLazyIndexes(&lazyIndexHold{}, time.Now(), time.Second)
+	if !s.kindGenerationIndexPresent() || !s.fileGenerationIndexPresent() {
+		t.Fatal("the builder pass did not build both lazy indexes")
+	}
+
+	s.BeginBulkLoad()
+	if s.kindGenerationIndex.Load() != lazyIndexUnknown {
+		t.Fatal("the bulk window kept the cached presence")
+	}
+	if inSchema() {
+		t.Fatal("the bulk window kept edges_by_kind_generation")
+	}
+	if err := s.buildKindGenerationIndexOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "bulk window open") {
+		t.Fatalf("a build inside the bulk window = %v, want it deferred", err)
+	}
+	if err := s.FlushBulk(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	s.buildMissingLazyIndexes(&lazyIndexHold{}, time.Now(), time.Second)
+	if !s.kindGenerationIndexPresent() || !inSchema() {
+		t.Fatal("the builder did not restore edges_by_kind_generation after the window")
+	}
+}
+
+// The edges_by_kind_generation build waits while its owner holds it and while
+// the -wal file is over the reclaim threshold, logs the hold when it starts and
+// then at most once per lazyIndexHoldLogEvery, runs once the hold ends, and
+// runs anyway once a hold has lasted lazyIndexMaxHold. edges_by_file_generation
+// is never held.
+func TestKindGenerationIndexBuildHold(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off") // this case runs the builder passes itself
+	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "0") // and sets the reclaim threshold itself
+	s, _ := openTempStore(t)
+	writeFileHistoryFixture(t, s)
+	var logs bulkAdmissionLogBuffer
+	prior := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prior) })
+	holdLines := func() int {
+		return strings.Count(logs.text(), "lazy index "+edgesByKindGenerationIndexName+" build held")
+	}
+	setThreshold := func(bytes int64) {
+		s.walReclaim.update(func(st *WALReclaimStats) { st.ThresholdBytes = bytes })
+	}
+	drop := func() {
+		t.Helper()
+		s.writeMu.Lock()
+		_, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + edgesByKindGenerationIndexName)
+		s.writeMu.Unlock()
+		if err != nil {
+			t.Fatalf("drop: %v", err)
+		}
+		s.forgetKindGenerationIndex()
+	}
+	var owner atomic.Bool
+	s.SetLazyIndexBuildHold(owner.Load)
+
+	t.Run("owner_hold", func(t *testing.T) {
+		t.Cleanup(func() { owner.Store(false) })
+		logs.reset()
+		drop()
+		s.writeMu.Lock()
+		s.forgetFileGenerationIndex()
+		_, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + edgesByFileGenerationIndexName)
+		s.writeMu.Unlock()
+		if err != nil {
+			t.Fatalf("drop: %v", err)
+		}
+		owner.Store(true)
+		var hold lazyIndexHold
+		start := time.Now()
+		for _, at := range []time.Duration{0, time.Minute, lazyIndexHoldLogEvery - time.Second} {
+			s.buildMissingLazyIndexes(&hold, start.Add(at), time.Second)
+			if s.kindGenerationIndexPresent() {
+				t.Fatalf("built %s into the hold", at)
+			}
+		}
+		if !s.fileGenerationIndexPresent() {
+			t.Fatal("the hold kept edges_by_file_generation back too")
+		}
+		if n := holdLines(); n != 1 || !strings.Contains(logs.text(), "reason=owner_hold") {
+			t.Fatalf("hold lines=%d, want 1 with reason=owner_hold:\n%s", n, logs.text())
+		}
+		s.buildMissingLazyIndexes(&hold, start.Add(lazyIndexHoldLogEvery), time.Second)
+		if n := holdLines(); n != 2 {
+			t.Fatalf("hold lines=%d after %s, want 2", n, lazyIndexHoldLogEvery)
+		}
+		owner.Store(false)
+		s.buildMissingLazyIndexes(&hold, start.Add(lazyIndexHoldLogEvery+time.Minute), time.Second)
+		if !s.kindGenerationIndexPresent() {
+			t.Fatal("not built once the hold ended")
+		}
+	})
+
+	t.Run("wal_over_the_reclaim_threshold_keeps_waiting", func(t *testing.T) {
+		logs.reset()
+		drop()
+		if walFileSize(s.dbPath+"-wal") <= 1 {
+			t.Fatal("precondition: the fixture left a -wal file")
+		}
+		setThreshold(1)
+		t.Cleanup(func() { setThreshold(0) })
+		var hold lazyIndexHold
+		start := time.Now()
+		s.buildMissingLazyIndexes(&hold, start, time.Second)
+		if s.kindGenerationIndexPresent() || !strings.Contains(logs.text(), "reason=wal_over_reclaim_threshold") {
+			t.Fatalf("a -wal over the threshold did not hold the build:\n%s", logs.text())
+		}
+		// Even past lazyIndexMaxHold, a WAL hold keeps waiting rather than
+		// forcing a CREATE INDEX onto an oversized WAL.
+		s.buildMissingLazyIndexes(&hold, start.Add(2*lazyIndexMaxHold), time.Second)
+		if s.kindGenerationIndexPresent() {
+			t.Fatal("WAL hold forced the build past lazyIndexMaxHold")
+		}
+		setThreshold(1 << 50)
+		s.buildMissingLazyIndexes(&hold, start.Add(2*lazyIndexMaxHold+time.Minute), time.Second)
+		if !s.kindGenerationIndexPresent() {
+			t.Fatal("not built once the -wal was under the threshold")
+		}
+		if !s.LazyIndexStats().KindGenerationPresent {
+			t.Fatal("LazyIndexStats().KindGenerationPresent did not report true after build")
+		}
+	})
+
+	t.Run("build_lane_busy_and_writer_wanted_hold", func(t *testing.T) {
+		logs.reset()
+		drop()
+		var laneBusy atomic.Bool
+		s.SetBuildLaneBusy(laneBusy.Load)
+		t.Cleanup(func() { s.SetBuildLaneBusy(nil) })
+
+		laneBusy.Store(true)
+		var hold lazyIndexHold
+		start := time.Now()
+		s.buildMissingLazyIndexes(&hold, start, time.Second)
+		s.buildMissingLazyIndexes(&hold, start.Add(2*lazyIndexMaxHold), time.Second)
+		if s.kindGenerationIndexPresent() || !strings.Contains(logs.text(), "reason=build_lane_busy") {
+			t.Fatalf("build_lane_busy did not hold the build:\n%s", logs.text())
+		}
+		laneBusy.Store(false)
+
+		logs.reset()
+		endWrite := s.AnnounceWrite()
+		s.buildMissingLazyIndexes(&hold, start.Add(2*lazyIndexMaxHold+lazyIndexHoldLogEvery), time.Second)
+		if s.kindGenerationIndexPresent() || !strings.Contains(logs.text(), "reason=writer_wanted") {
+			endWrite()
+			t.Fatalf("writer_wanted did not hold the build:\n%s", logs.text())
+		}
+		endWrite()
+
+		s.buildMissingLazyIndexes(&hold, start.Add(2*lazyIndexMaxHold+2*time.Minute), time.Second)
+		if !s.kindGenerationIndexPresent() {
+			t.Fatal("not built once interactive work ended")
+		}
+	})
+
+	t.Run("bounded_owner_hold", func(t *testing.T) {
+		logs.reset()
+		drop()
+		owner.Store(true)
+		t.Cleanup(func() { owner.Store(false) })
+		var hold lazyIndexHold
+		start := time.Now()
+		s.buildMissingLazyIndexes(&hold, start, time.Second)
+		s.buildMissingLazyIndexes(&hold, start.Add(lazyIndexMaxHold-time.Second), time.Second)
+		if s.kindGenerationIndexPresent() {
+			t.Fatal("built before the hold reached its bound")
+		}
+		s.buildMissingLazyIndexes(&hold, start.Add(lazyIndexMaxHold), time.Second)
+		if !s.kindGenerationIndexPresent() {
+			t.Fatal("a hold past lazyIndexMaxHold still kept the build back")
+		}
+		if !strings.Contains(logs.text(), "building despite its hold reason=owner_hold") {
+			t.Fatalf("the bounded build was not logged:\n%s", logs.text())
+		}
+	})
+}
+
+// TestKindGenerationIndexBuildYieldsToArrivingWrite proves that once
+// edges_by_kind_generation starts building, an arriving writer interrupts the
+// CREATE INDEX transaction cleanly, rolls it back under writeMu without
+// counting a failure, lets the edit proceed promptly, and a subsequent idle
+// pass builds the index to completion.
+func TestKindGenerationIndexBuildYieldsToArrivingWrite(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off")
+	s, _ := openTempStore(t)
+	s.stopCheckpointLoop()
+	s.stopMaintenanceLane()
+
+	if _, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + edgesByKindGenerationIndexName); err != nil {
+		t.Fatal(err)
+	}
+	s.forgetKindGenerationIndex()
+	// Seed enough edges so CREATE INDEX stays in flight long enough for the
+	// concurrent write to arrive while writeMu is held.
+	_, err := s.writerDB.Exec(`
+WITH RECURSIVE cnt(i) AS (
+	SELECT 0
+	UNION ALL
+	SELECT i + 1 FROM cnt WHERE i + 1 < 300000
+)
+INSERT INTO edges(from_id, to_id, kind, file_path, line, meta, view_gen)
+SELECT 'f' || i, 't' || (i % 10000), 'CALLS', 'a.go', 1, '{}', i % 4 FROM cnt`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buildErrCh := make(chan error, 1)
+	go func() {
+		buildErrCh <- s.buildKindGenerationIndexOnce(context.Background())
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !s.writeMu.held() {
+		if time.Now().After(deadline) {
+			t.Fatal("buildKindGenerationIndexOnce did not acquire writeMu")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	writeStart := time.Now()
+	if err := s.AddBatchChecked([]*graph.Node{{
+		ID: "repo/edit.go::Yielded", Name: "Yielded", Kind: graph.KindFunction,
+		FilePath: "repo/edit.go", StartLine: 1, RepoPrefix: "repo",
+	}}, nil); err != nil {
+		t.Fatalf("concurrent write failed: %v", err)
+	}
+	writeWait := time.Since(writeStart)
+
+	buildErr := <-buildErrCh
+	if !errors.Is(buildErr, errLazyIndexYielded) {
+		t.Fatalf("buildKindGenerationIndexOnce err = %v, want %v", buildErr, errLazyIndexYielded)
+	}
+	if s.kindGenerationIndexPresent() {
+		t.Fatal("yielded build left edges_by_kind_generation present")
+	}
+	if st := s.LazyIndexStats(); st.Failures != 0 || st.KindGenerationPresent {
+		t.Fatalf("yielded build counted as failure or present: %+v", st)
+	}
+	t.Logf("yielded write wait = %s", writeWait.Round(time.Millisecond))
+
+	// Once writes stop, the next pass completes the build cleanly.
+	if err := s.buildKindGenerationIndexOnce(context.Background()); err != nil {
+		t.Fatalf("follow-up idle build failed: %v", err)
+	}
+	if !s.LazyIndexStats().KindGenerationPresent {
+		t.Fatal("follow-up idle build did not build edges_by_kind_generation")
+	}
+}
+
+func TestKindGenerationIndexYieldBackoff(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off")
+	s, _ := openTempStore(t)
+	s.stopCheckpointLoop()
+	s.stopMaintenanceLane()
+
+	if _, err := s.writerDB.Exec(`DROP INDEX IF EXISTS ` + edgesByKindGenerationIndexName); err != nil {
+		t.Fatal(err)
+	}
+	s.forgetKindGenerationIndex()
+
+	var attempts int
+	var nextErr error
+	buildStub := func(context.Context) error {
+		attempts++
+		return nextErr
+	}
+
+	var hold lazyIndexHold
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	// First yield backs off for lazyIndexYieldInitialBackoff (2m).
+	nextErr = errLazyIndexYielded
+	s.buildMissingLazyIndexesWith(&hold, now, lazyIndexPollInterval, buildStub)
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1", attempts)
+	}
+	s.buildMissingLazyIndexesWith(&hold, now.Add(lazyIndexYieldInitialBackoff-time.Second), lazyIndexPollInterval, buildStub)
+	if attempts != 1 {
+		t.Fatalf("rebuilt before backoff elapsed: attempts = %d", attempts)
+	}
+
+	// Second yield doubles to 4m, then 8m, 16m, capped at 30m.
+	now = now.Add(lazyIndexYieldInitialBackoff)
+	wantBackoffs := []time.Duration{
+		4 * time.Minute,
+		8 * time.Minute,
+		16 * time.Minute,
+		lazyIndexYieldMaxBackoff,
+		lazyIndexYieldMaxBackoff,
+	}
+	for i, want := range wantBackoffs {
+		prev := attempts
+		s.buildMissingLazyIndexesWith(&hold, now, lazyIndexPollInterval, buildStub)
+		if attempts != prev+1 {
+			t.Fatalf("step %d: expected attempt at backoff boundary", i)
+		}
+		if hold.yieldBackoff != want {
+			t.Fatalf("step %d: yieldBackoff = %s, want %s", i, hold.yieldBackoff, want)
+		}
+		s.buildMissingLazyIndexesWith(&hold, now.Add(want-time.Second), lazyIndexPollInterval, buildStub)
+		if attempts != prev+1 {
+			t.Fatalf("step %d: attempted before %s elapsed", i, want)
+		}
+		now = now.Add(want)
+	}
+
+	// A completed build resets the backoff so a future yield starts at 2m again.
+	nextErr = nil
+	s.buildMissingLazyIndexesWith(&hold, now, lazyIndexPollInterval, buildStub)
+	if hold.yieldBackoff != 0 || !hold.yieldUntil.IsZero() {
+		t.Fatalf("backoff not reset after success: %+v", hold)
+	}
+	nextErr = errLazyIndexYielded
+	s.buildMissingLazyIndexesWith(&hold, now.Add(time.Minute), lazyIndexPollInterval, buildStub)
+	if hold.yieldBackoff != lazyIndexYieldInitialBackoff {
+		t.Fatalf("after reset, yieldBackoff = %s, want %s", hold.yieldBackoff, lazyIndexYieldInitialBackoff)
 	}
 }
