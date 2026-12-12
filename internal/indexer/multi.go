@@ -111,6 +111,7 @@ type MultiIndexer struct {
 	remoteHostsWorkspace func(string) bool // a workspace name hosted by a configured remote (operator-owned); guarded by remoteHostsMu
 	slugRec              slugReconciler    // coalesces name re-evaluation after tracking changes
 	slugEntries          sync.Map          // repoPrefix → config.RepoEntry the repo was tracked with (operator names when not in the global config)
+	contractWorkspaces   sync.Map          // repoPrefix → contractWorkspaceState; readable without re-entering mi.mu
 	configMgr            *config.ConfigManager
 	logger               *zap.Logger
 	loggedCollisions     sync.Map
@@ -3616,9 +3617,7 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	// purely additive.
 	idx.SetRepoPrefix(repoPrefix)
 	entry := mi.configMgr.RepoPathLookup()(meta.RootPath)
-	ws, proj := mi.resolveRepoSlugs(entry, cfg, repoPrefix, meta.RootPath)
-	idx.SetWorkspaceID(ws)
-	idx.SetProjectID(proj)
+	mi.applyRepoSlugGrants(idx, entry, cfg, repoPrefix, meta.RootPath)
 
 	if _, err := idx.beginInstalledContractCoreInputs(context.Background()); err != nil {
 		return nil, err
@@ -3681,6 +3680,7 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	// new one shares its fence, so a later untrack withdraws both passes.
 	idx.inheritDeferredEnrichFence(oldIdx)
 	mi.indexers[repoPrefix] = idx
+	mi.setLiveContractWorkspace(repoPrefix, idx.contractWorkspace)
 	mi.mu.Unlock()
 	installed = true
 	if oldIdx != nil && oldIdx != idx {
@@ -4405,9 +4405,7 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 	// WorkspaceID-keyed contract registry and the boundary-enforced
 	// matcher both consume the result.
 	entryCopy := entry
-	ws, proj := mi.resolveRepoSlugs(&entryCopy, cfg, prefix, absPath)
-	idx.SetWorkspaceID(ws)
-	idx.SetProjectID(proj)
+	mi.applyRepoSlugGrants(idx, &entryCopy, cfg, prefix, absPath)
 
 	var result *IndexResult
 	installed := false
@@ -4472,6 +4470,7 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 			IsWorktree: isWorktree,
 		}
 		mi.indexers[prefix] = idx
+		mi.setLiveContractWorkspace(prefix, idx.contractWorkspace)
 		mi.mu.Unlock()
 		installed = true
 		// The exists check above holds the stable lane, so this is the
@@ -4602,9 +4601,7 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 	idx := mi.newPerRepoIndexerForMutation(ctx, cfg.Index)
 	idx.SetRepoPrefix(prefix)
 	entryCopy := entry
-	ws, proj := mi.resolveRepoSlugs(&entryCopy, cfg, prefix, absPath)
-	idx.SetWorkspaceID(ws)
-	idx.SetProjectID(proj)
+	mi.applyRepoSlugGrants(idx, &entryCopy, cfg, prefix, absPath)
 	idx.SetRootPath(absPath)
 	idx.SetFileMtimes(priorMtimes)
 	if store, ok := mi.graph.(*store_sqlite.Store); ok {
@@ -4808,6 +4805,7 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			IsWorktree: isWorktree,
 		}
 		mi.indexers[prefix] = idx
+		mi.setLiveContractWorkspace(prefix, idx.contractWorkspace)
 		mi.mu.Unlock()
 		installed = true
 		mi.markRepoRegistered(prefix, absPath)
@@ -5685,6 +5683,10 @@ func (mi *MultiIndexer) attachInlinedShapes(cr *contracts.Registry, g graph.Stor
 							if n.Kind != graph.KindType && n.Kind != graph.KindInterface {
 								continue
 							}
+							// Callers hold mi.mu (read).
+							if !mi.contractTypeVisibleLocked(n, items[i].RepoPrefix) {
+								continue
+							}
 							resolved = n.ID
 							resolvedNodes[n.ID] = n
 							if items[i].RepoPrefix != "" && strings.HasPrefix(n.ID, items[i].RepoPrefix+"/") {
@@ -5936,33 +5938,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 		for name := range bareTypeNames {
 			names = append(names, name)
 		}
-		matchesByName := mi.graph.FindNodesByNames(names)
-		lookup := func(name, repoHint string) []string {
-			matches := matchesByName[name]
-			if len(matches) == 0 {
-				return nil
-			}
-			ids := make([]string, 0, len(matches))
-			for _, n := range matches {
-				if n.Kind != graph.KindType && n.Kind != graph.KindInterface {
-					continue
-				}
-				ids = append(ids, n.ID)
-			}
-			// Prefer same-repo when multiple match.
-			if len(ids) > 1 && repoHint != "" {
-				var sameRepo []string
-				for _, id := range ids {
-					if strings.HasPrefix(id, repoHint+"/") {
-						sameRepo = append(sameRepo, id)
-					}
-				}
-				if len(sameRepo) > 0 {
-					return sameRepo
-				}
-			}
-			return ids
-		}
+		lookup := mi.contractTypeLookupLocked(mi.graph.FindNodesByNames(names))
 		for _, cr := range registries {
 			cr.UpgradeBareTypeRefs(lookup)
 		}
