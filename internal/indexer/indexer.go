@@ -5689,7 +5689,18 @@ func (idx *Indexer) indexFile(
 	defer func() { endReplace() }()
 	prepareEviction := func(result *parser.ExtractionResult) error {
 		endReplace()
-		endReplace = idx.structuralReplace.begin()
+		replaced := []string{graphPath}
+		if legacyPath != "" {
+			replaced = append(replaced, legacyPath)
+		}
+		priorIDs := append(make([]string, 0, len(priorNodes)+len(legacyIDs)), legacyIDs...)
+		for _, node := range priorNodes {
+			if node != nil && node.ID != "" {
+				priorIDs = append(priorIDs, node.ID)
+			}
+		}
+		replaced = append(replaced, outgoingEndpointFilesOfIDs(idx.graph, priorIDs)...)
+		endReplace = idx.structuralReplace.begin(replaced...)
 		idx.invalidateGoModuleSourceStamp(relPath)
 		var npmConsumers, batchRenamed []string
 		var err error

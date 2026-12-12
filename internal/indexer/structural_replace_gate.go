@@ -4,6 +4,8 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // structuralReplaceGate marks the window in which an incremental re-index has
@@ -21,29 +23,77 @@ type structuralReplaceGate struct {
 	seq      uint64
 	inFlight int
 	idle     chan struct{} // closed when inFlight returns to zero; nil while idle
+	// Per file: the graph paths of the open windows (a window opened with no
+	// paths covers every file), a channel closed and replaced at every begin
+	// and end, and the last replaceEventRing begins and ends, one per seq.
+	open    map[string]int
+	openAll int
+	changed chan struct{}
+	events  [replaceEventRing]replaceEvent
 }
 
-// begin opens a window and returns its idempotent end.
-func (g *structuralReplaceGate) begin() func() {
+// replaceEventRing bounds the begins and ends a reader can look back over.
+// A reader whose read spans more of them is answered conservatively.
+const replaceEventRing = 1024
+
+type replaceEvent struct {
+	paths []string
+	all   bool
+}
+
+// begin opens a window over graphPaths (every file when none is given) and
+// returns its idempotent end.
+func (g *structuralReplaceGate) begin(graphPaths ...string) func() {
+	paths := append([]string(nil), graphPaths...)
 	g.mu.Lock()
-	g.seq++
 	if g.inFlight == 0 {
 		g.idle = make(chan struct{})
 	}
 	g.inFlight++
+	if len(paths) == 0 {
+		g.openAll++
+	} else {
+		if g.open == nil {
+			g.open = make(map[string]int)
+		}
+		for _, path := range paths {
+			g.open[path]++
+		}
+	}
+	g.recordLocked(paths)
 	g.mu.Unlock()
 	var once sync.Once
-	return func() { once.Do(g.end) }
+	return func() { once.Do(func() { g.end(paths) }) }
 }
 
-func (g *structuralReplaceGate) end() {
+func (g *structuralReplaceGate) end(paths []string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.seq++
 	g.inFlight--
 	if g.inFlight == 0 {
 		close(g.idle)
 		g.idle = nil
+	}
+	if len(paths) == 0 {
+		g.openAll--
+	} else {
+		for _, path := range paths {
+			if g.open[path]--; g.open[path] <= 0 {
+				delete(g.open, path)
+			}
+		}
+	}
+	g.recordLocked(paths)
+}
+
+// recordLocked advances the sequence by one begin or end of a window over
+// paths, and wakes the readers waiting on a window.
+func (g *structuralReplaceGate) recordLocked(paths []string) {
+	g.seq++
+	g.events[(g.seq-1)%replaceEventRing] = replaceEvent{paths: paths, all: len(paths) == 0}
+	if g.changed != nil {
+		close(g.changed)
+		g.changed = nil
 	}
 }
 
@@ -63,6 +113,126 @@ func (g *structuralReplaceGate) state() (uint64, <-chan struct{}) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.seq, g.idle
+}
+
+// StructuralReplaceOpenFor is StructuralReplaceState for the files a read
+// depends on: the sequence, whether a window is open over any of graphPaths
+// (a window over every file counts), and a channel closed at the next begin
+// or end of any window, after which the reader asks again.
+func (idx *Indexer) StructuralReplaceOpenFor(graphPaths []string) (uint64, bool, <-chan struct{}) {
+	if idx == nil {
+		return 0, false, nil
+	}
+	return idx.structuralReplace.openFor(graphPaths)
+}
+
+func (g *structuralReplaceGate) openFor(paths []string) (uint64, bool, <-chan struct{}) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	open := g.openAll > 0
+	for _, path := range paths {
+		if open {
+			break
+		}
+		open = g.open[path] > 0
+	}
+	if !open {
+		return g.seq, false, nil
+	}
+	if g.changed == nil {
+		g.changed = make(chan struct{})
+	}
+	return g.seq, true, g.changed
+}
+
+// StructuralReplaceTouchedSince reports whether a window over any of
+// graphPaths (or over every file) began or ended after seq, a sequence from
+// StructuralReplaceOpenFor. When the record no longer reaches back to seq it
+// answers true.
+func (idx *Indexer) StructuralReplaceTouchedSince(seq uint64, graphPaths []string) bool {
+	if idx == nil {
+		return false
+	}
+	return idx.structuralReplace.touchedSince(seq, graphPaths)
+}
+
+func (g *structuralReplaceGate) touchedSince(seq uint64, paths []string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.seq == seq {
+		return false
+	}
+	if seq > g.seq || g.seq-seq > replaceEventRing {
+		return true
+	}
+	want := make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		want[path] = struct{}{}
+	}
+	for at := seq + 1; at <= g.seq; at++ {
+		event := g.events[(at-1)%replaceEventRing]
+		if event.all {
+			return true
+		}
+		for _, path := range event.paths {
+			if _, hit := want[path]; hit {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// outgoingEndpointFiles is the files of the nodes that edges out of a
+// replaced file point at. The eviction deletes those edges with their source
+// nodes, so inside the window a reader of an endpoint (a callee of the
+// replaced file) sees its callers change: the window covers the endpoint's
+// file too. nodesByID resolves endpoint ids whose file the id does not spell.
+func outgoingEndpointFiles(out map[string][]*graph.Edge, nodesByID map[string]*graph.Node) []string {
+	seen := make(map[string]struct{})
+	var files []string
+	for _, edges := range out {
+		for _, edge := range edges {
+			if edge == nil {
+				continue
+			}
+			file := graph.IDFile(edge.To)
+			if node := nodesByID[edge.To]; node != nil && node.FilePath != "" {
+				file = node.FilePath
+			}
+			if file == "" {
+				continue
+			}
+			if _, dup := seen[file]; !dup {
+				seen[file] = struct{}{}
+				files = append(files, file)
+			}
+		}
+	}
+	return files
+}
+
+// outgoingEndpointFilesOf loads the outgoing edges of the nodes in graphPaths
+// and returns their endpoint files, for window sites that hold no prior view.
+func outgoingEndpointFilesOf(g graph.Store, graphPaths []string) []string {
+	var ids []string
+	for _, path := range graphPaths {
+		for _, node := range g.GetFileNodes(path) {
+			if node != nil && node.ID != "" {
+				ids = append(ids, node.ID)
+			}
+		}
+	}
+	return outgoingEndpointFilesOfIDs(g, ids)
+}
+
+// outgoingEndpointFilesOfIDs is outgoingEndpointFilesOf for node ids a window
+// site already holds.
+func outgoingEndpointFilesOfIDs(g graph.Store, ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	return outgoingEndpointFiles(g.GetOutEdgesByNodeIDs(ids), nil)
 }
 
 var structuralReplaceHook atomic.Pointer[func(writer string, graphPaths []string)]
