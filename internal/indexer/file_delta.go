@@ -95,12 +95,12 @@ func (idx *Indexer) prepareFileDeltaWithAdmission(filePath string, tryOnly bool)
 }
 
 func (idx *Indexer) prepareFileDeltaWithAdmissionObserved(filePath string, tryOnly bool, repair *ReadRepairObservation, reads ...*relationsReadFrontier) (fileDeltaProbe, bool, bool) {
-	return idx.prepareFileDeltaWithPointAdmissionObserved(filePath, tryOnly, repair, nil, reads...)
+	return idx.prepareFileDeltaWithPointAdmissionObserved(filePath, tryOnly, repair, nil, nil, reads...)
 }
 
 // The optional typed point preparation may refuse the actual read's detected
 // extractor before it is invoked. All ordinary callers retain the old path.
-func (idx *Indexer) prepareFileDeltaWithPointAdmissionObserved(filePath string, tryOnly bool, repair *ReadRepairObservation, preparation *watcherPointPreparation, reads ...*relationsReadFrontier) (fileDeltaProbe, bool, bool) {
+func (idx *Indexer) prepareFileDeltaWithPointAdmissionObserved(filePath string, tryOnly bool, repair *ReadRepairObservation, preparation *watcherPointPreparation, edits *repositorySourceEditReads, reads ...*relationsReadFrontier) (fileDeltaProbe, bool, bool) {
 	var probe fileDeltaProbe
 	absPath, err := filepath.Abs(filePath)
 	if err != nil {
@@ -165,7 +165,7 @@ func (idx *Indexer) prepareFileDeltaWithPointAdmissionObserved(filePath string, 
 	if _, skip := idx.newContentAdmissionGate().skip(lang, int64(len(src))); skip {
 		return probe, false, false
 	}
-	if repair != nil && relPath == repair.path {
+	if (repair != nil && relPath == repair.path) || edits.wants(idx, relPath) {
 		probe.readRepairBlobSHA = readRepairBlobSHA(src)
 	}
 	src = idx.transforms.run(relPath, src)
