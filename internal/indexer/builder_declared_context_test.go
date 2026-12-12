@@ -4,6 +4,11 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/clones"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/indexer/source"
 )
 
 // cloneLeakTree is a changed file calling into five context files whose
@@ -81,4 +86,79 @@ func TestDeclaredContextKeepsCleanIndexParity(t *testing.T) {
 		t.Fatalf("no declared context was read: closure=%v", report.ClosurePaths)
 	}
 	assertCleanIndexParity(t, store, generationID, repoDir, "declared-context", true)
+}
+
+// The direct pass must not insert the dense clone clique just to delete it.
+// Compare the logical pass and the published view to a normal shadow, but
+// count actual SQLite writes independently of either final graph.
+func TestDirectWithdrawalAvoidsDeclaredCloneClique(t *testing.T) {
+	const size = 32
+	tree := map[string]string{"helper.go": "package fixture\nfunc Helper() {}\n"}
+	var hub strings.Builder
+	hub.WriteString("package fixture\nfunc Hub(){\n")
+	for i := range size {
+		name := fmt.Sprintf("Leaf%03d", i)
+		tree[name+".go"] = fmt.Sprintf("package fixture\nfunc %s(){\nHelper()\nHelper()\nHelper()\nHelper()\nHelper()\nHelper()\n}\n", name)
+		fmt.Fprintf(&hub, "%s()\n", name)
+	}
+	tree["hub.go"] = hub.String() + "}\n"
+	root := builderTempDir(t, "dense-clones")
+	s := builderOpenStore(t, "dense-clones")
+	builderWriteTree(t, root, tree)
+	builderIndex(t, s, root)
+	builderWriteFile(t, root, "hub.go", hub.String()+"Leaf000()\n}\n")
+	target, err := source.NewFilesystemSource(root)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = target.Close() })
+	b := builderNewBuilder(s)
+	build := func(name, maxFiles string) (graph.Reader, BuildReport) {
+		t.Setenv("GORTEX_SHADOW_MAX_FILES", maxFiles)
+		id, report, err := b.Build(t.Context(), BuildRequest{Identity: fastPathGenerationIdentity(name), Base: s, Target: target, RootPath: root, RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix, Changes: []LayerPathChange{{Path: "hub.go", Kind: LayerPathModified}}})
+		require.NoError(t, err)
+		return builderComposed(t, s, id), report
+	}
+	shadow, ref := build("shadow", "10000")
+	require.True(t, ref.ContextHeldInMemory)
+	const clique = size * (size - 1)
+	require.GreaterOrEqual(t, ref.ContextWithdrawnEdges, clique)
+	require.Len(t, ref.ContextPaths, size)
+	var written int
+	restore := s.SetBatchWriteHookForTest(func(_, edges int) error { written += edges; return nil })
+	defer restore()
+	direct, got := build("direct", "0")
+	require.False(t, got.ContextHeldInMemory)
+	require.Positive(t, written)
+	require.Less(t, written, clique, "declared-only pairs must never reach the writer")
+	require.Equal(t, ref.ContextPaths, got.ContextPaths)
+	require.Equal(t, ref.PassEdgeCount, got.PassEdgeCount)
+	require.Equal(t, ref.ContextWithdrawnEdges, got.ContextWithdrawnEdges)
+	builderAssertReadersAgree(t, direct, shadow)
+}
+
+func TestDeclaredCloneFilteringPreservesBridgesAndRetainedPaths(t *testing.T) {
+	s := builderOpenStore(t, "clone-bridges")
+	h := builderContextDerivedHandle(t, s)
+	node := func(name string) *graph.Node { return deltaWriteSetFn(builderRepoPrefix+"/"+name+".go", name) }
+	a, b, c, out, contract, doc := node("a"), node("b"), node("c"), node("out"), node("contract"), node("content")
+	canonical := deltaWriteSetFn(contract.FilePath, "route")
+	canonical.Kind = graph.KindContract
+	section := deltaWriteSetFn(doc.FilePath, "section")
+	section.Kind = graph.KindDoc
+	section.Meta = map[string]any{"data_class": "content"}
+	h.AddBatch([]*graph.Node{a, b, c, out, contract, doc, canonical, section}, nil)
+	filter := &declaredCloneFilter{handle: h, declared: map[string]struct{}{"a.go": {}, "b.go": {}, "c.go": {}, "contract.go": {}, "content.go": {}}}
+	require.True(t, filter.prepare(t.Context(), h, builderRepoPrefix))
+	pairs := []clones.Pair{{A: a.ID, B: b.ID, Similarity: 0.95}, {A: b.ID, B: c.ID, Similarity: 0.95}, {A: b.ID, B: out.ID, Similarity: 0.95}, {A: contract.ID, B: doc.ID, Similarity: 0.95}}
+	direct := make(map[[2]string]struct{})
+	materializeClonePairs(h, pairs, graph.EdgeSimilarTo, direct, filter)
+	diffuseSimilarityEdges(h, pairs, direct, filter)
+	// The omitted direct bridge a-b still contributes a-out. A crossing
+	// pair retains both directions until normal separation handles it.
+	require.True(t, h.EdgeExists(a.ID, out.ID, graph.EdgeSemanticallyRelated, a.FilePath, a.StartLine))
+	require.True(t, h.EdgeExists(out.ID, b.ID, graph.EdgeSimilarTo, out.FilePath, out.StartLine))
+	require.True(t, h.EdgeExists(b.ID, out.ID, graph.EdgeSimilarTo, b.FilePath, b.StartLine))
+	require.True(t, h.EdgeExists(contract.ID, doc.ID, graph.EdgeSimilarTo, contract.FilePath, contract.StartLine))
+	require.False(t, h.EdgeExists(a.ID, b.ID, graph.EdgeSimilarTo, a.FilePath, a.StartLine))
+	require.False(t, h.EdgeExists(a.ID, c.ID, graph.EdgeSemanticallyRelated, a.FilePath, a.StartLine))
+	require.Equal(t, 6, filter.withheld)
 }

@@ -170,12 +170,12 @@ func TestDetectClonesAndEmitEdges(t *testing.T) {
 		FilePath: "c.go", StartLine: 1, Language: "go",
 	})
 
-	stats, _ := detectClonesAndEmitEdgesWithBaselineCtx(context.Background(), g, "", 0)
+	stats, _ := detectClonesAndEmitEdgesWithBaselineCtx(context.Background(), g, "", 0, nil)
 	assert.Equal(t, 1, stats.Pairs)
 	assert.Equal(t, 2, stats.Edges)
 
 	// Idempotent: a second run dedupes via graph.AddEdge.
-	detectClonesAndEmitEdgesWithBaselineCtx(context.Background(), g, "", 0)
+	detectClonesAndEmitEdgesWithBaselineCtx(context.Background(), g, "", 0, nil)
 	assert.Len(t, similarToEdges(g), 2, "second pass must not duplicate edges")
 }
 
