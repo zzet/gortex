@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -167,34 +168,42 @@ func recordSessionWriteTargets(input HookInput) {
 		return
 	}
 
-	st := loadSessionState(input.SessionID)
+	// Hosts set agent_id only inside a subagent (or an in-process teammate).
+	subagent := strings.TrimSpace(input.AgentID) != ""
+	updateSessionState(input.SessionID, func(st *sessionState) bool {
+		// Unchanged when an agent re-edits the same path: nothing to rewrite.
+		return st.recordWrites(targets, subagent)
+	})
+}
+
+// recordWrites adds one tool call's write targets to the session's attribution
+// set and reports whether that changed anything.
+func (st *sessionState) recordWrites(targets []string, subagent bool) (changed bool) {
 	existing := make(map[string]bool, len(st.WrittenPaths))
 	for _, p := range st.WrittenPaths {
 		existing[p] = true
 	}
-	changed := false
 	for _, t := range targets {
-		if existing[t] {
-			continue
-		}
-		if len(st.WrittenPaths) >= sessionWrittenPathsCap {
-			// Stop appending rather than evicting the oldest: an early-turn
-			// edit is precisely the one most likely to still be dirty.
-			if !st.WrittenPathsTruncated {
-				st.WrittenPathsTruncated = true
-				changed = true
+		known := existing[t]
+		if !known {
+			if len(st.WrittenPaths) >= sessionWrittenPathsCap {
+				// Stop appending rather than evicting the oldest: an early-turn
+				// edit is precisely the one most likely to still be dirty.
+				if !st.WrittenPathsTruncated {
+					st.WrittenPathsTruncated = true
+					changed = true
+				}
+				continue
 			}
-			break
+			st.WrittenPaths = append(st.WrittenPaths, t)
+			existing[t] = true
+			changed = true
 		}
-		st.WrittenPaths = append(st.WrittenPaths, t)
-		existing[t] = true
-		changed = true
+		if st.creditWrite(t, subagent, known) {
+			changed = true
+		}
 	}
-	// Avoid rewriting the file when a session re-edits the same path.
-	if !changed {
-		return
-	}
-	saveSessionState(input.SessionID, st)
+	return changed
 }
 
 // trackedRepoForPath returns the tracked repo containing abs, preferring the
@@ -312,32 +321,43 @@ func repoRelativeForOwnership(raw, repoRoot string) string {
 // named. ok is false when the session cannot be identified, when the answer
 // names no absolute tree, or when the write log was capped and holds none of
 // them: the caller then cannot rule out a write the diff would report.
-func writesInDiffedRepo(scope sessionScope, changes *changeSet) (files []string, ok bool) {
+func writesInDiffedRepo(scope sessionScope, changes *changeSet) (written attribution, ok bool) {
 	if changes == nil || strings.TrimSpace(scope.SessionID) == "" {
-		return nil, false
+		return attribution{}, false
 	}
 	st := loadSessionState(scope.SessionID)
 	if len(st.WrittenPaths) == 0 {
-		return nil, true
+		return attribution{Attributed: true}, true
 	}
 	// Only the daemon's echo: with no file list to intersect, a cwd-derived
 	// guess at the tree is exactly what #1655 showed cannot be made safe.
 	repoRoot := strings.TrimSpace(changes.RepoRoot)
 	if repoRoot == "" || !filepath.IsAbs(repoRoot) {
-		return nil, false
+		return attribution{}, false
 	}
-	seen := make(map[string]bool, len(st.WrittenPaths))
+	byMain, bySubagent := make(map[string]bool), make(map[string]bool)
+	var files []string
 	for _, raw := range st.WrittenPaths {
-		if rel := repoRelativeForOwnership(raw, repoRoot); rel != "" && !seen[rel] {
-			seen[rel] = true
+		rel := repoRelativeForOwnership(raw, repoRoot)
+		if rel == "" {
+			continue
+		}
+		if !byMain[rel] && !bySubagent[rel] {
 			files = append(files, rel)
 		}
+		main, subagent := st.writersOf(raw)
+		byMain[rel] = byMain[rel] || main
+		bySubagent[rel] = bySubagent[rel] || subagent
 	}
 	if len(files) == 0 && st.WrittenPathsTruncated {
-		return nil, false
+		return attribution{}, false
 	}
 	sort.Strings(files)
-	return files, true
+	written = attribution{Attributed: true, Capped: st.WrittenPathsTruncated}
+	for _, f := range files {
+		written.addOwned(f, byMain[f], bySubagent[f])
+	}
+	return written, true
 }
 
 // attribution is the resolved ownership view of one detect_changes result.
@@ -347,8 +367,42 @@ type attribution struct {
 	Attributed   bool
 	OwnedSymbols []changedSymbol
 	OwnedFiles   []string
-	Unattributed []string
-	Capped       bool
+	// SubagentFiles and SharedFiles are the OwnedFiles the main agent did not
+	// write alone: written by subagents only, and by both.
+	SubagentFiles []string
+	SharedFiles   []string
+	Unattributed  []string
+	Capped        bool
+}
+
+// addOwned appends file to OwnedFiles and, by who wrote it, to SubagentFiles
+// or SharedFiles.
+func (a *attribution) addOwned(file string, main, subagent bool) {
+	a.OwnedFiles = append(a.OwnedFiles, file)
+	switch {
+	case subagent && main:
+		a.SharedFiles = append(a.SharedFiles, file)
+	case subagent:
+		a.SubagentFiles = append(a.SubagentFiles, file)
+	}
+}
+
+// writersOf reports which agents wrote a WrittenPaths entry.
+func (st *sessionState) writersOf(raw string) (main, subagent bool) {
+	mainToo, subagent := st.SubagentPaths[raw]
+	return !subagent || mainToo, subagent
+}
+
+// mainFiles returns the OwnedFiles only the main agent wrote.
+func (a attribution) mainFiles() []string {
+	return slices.DeleteFunc(slices.Clone(a.OwnedFiles), func(f string) bool {
+		return slices.Contains(a.SubagentFiles, f) || slices.Contains(a.SharedFiles, f)
+	})
+}
+
+// delegated reports whether a subagent wrote any of the session's files.
+func (a attribution) delegated() bool {
+	return len(a.SubagentFiles)+len(a.SharedFiles) > 0
 }
 
 // attributeChanges partitions a change set into this session's work and
@@ -380,6 +434,14 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 	}
 
 	owned := make(map[string]bool, len(st.WrittenPaths))
+	// The agents may spell one file differently, so collect them per dirty file.
+	byMain, bySubagent := make(map[string]bool), make(map[string]bool)
+	own := func(key, raw string) {
+		owned[key] = true
+		main, subagent := st.writersOf(raw)
+		byMain[key] = byMain[key] || main
+		bySubagent[key] = bySubagent[key] || subagent
+	}
 	for _, raw := range st.WrittenPaths {
 		rel := repoRelativeForOwnership(raw, repoRoot)
 		if rel == "" {
@@ -391,24 +453,26 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 		// dirty set, so a false hit can only misattribute within the diffed
 		// repo, never across repos.
 		if _, ok := dirty[rel]; ok {
-			owned[rel] = true
+			own(rel, raw)
 		}
 		if repoPrefix != "" && strings.HasPrefix(rel, repoPrefix+"/") {
 			if stripped := strings.TrimPrefix(rel, repoPrefix+"/"); dirty[stripped] != "" {
-				owned[stripped] = true
+				own(stripped, raw)
 			}
 		}
 	}
 
 	result := attribution{Attributed: true, Capped: st.WrittenPathsTruncated}
 	for key, original := range dirty {
-		if owned[key] {
-			result.OwnedFiles = append(result.OwnedFiles, original)
-		} else {
+		if !owned[key] {
 			result.Unattributed = append(result.Unattributed, original)
+			continue
 		}
+		result.addOwned(original, byMain[key], bySubagent[key])
 	}
 	sort.Strings(result.OwnedFiles)
+	sort.Strings(result.SubagentFiles)
+	sort.Strings(result.SharedFiles)
 	sort.Strings(result.Unattributed)
 
 	for _, cs := range changes.ChangedSymbols {

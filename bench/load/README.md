@@ -139,11 +139,21 @@ out-of-order or lost-write outcomes. No state is regenerated after dispatch.
 Rename retains the seven positive new-symbol probes and adds a distinct
 old-source absence probe/readback. Delete requires the exact scoped producer
 `symbol not found` refusal, complete nontruncated graph/search collections and
-a surviving declaration. A missing body, transport failure or empty partial
-page cannot stand in for absence. The same bound prober proves the original
-symbol exists during untimed setup; only replies sent after the actual edit
-wire start can earn post-edit absence. Expected refusals retain their own raw
-identity, endpoint and report count; they are not ordinary successful RPCs.
+a surviving declaration. The refusal is either the prose first line
+`symbol not found: <scoped id>` (optionally with its `— did you mean` suffix,
+and with at most one freshness tier line before or after it) or, for a source
+read while the edit is still pending, the typed error: one text block on an
+`isError` reply whose JSON body has `error_code: symbol_not_found`,
+`message: symbol not found: <scoped id>`, `data.id` equal to the scoped id and
+`data.reason: removed by pending edit`, with no `retriable` flag and no
+guidance keys. Other `data` keys (the recovery hints) and a `freshness` key are
+allowed. The older recoverable-guidance shape, which has `condition` instead of
+`error_code`, does not count as absence here. A missing body, transport failure
+or empty partial page cannot stand in for absence. The same bound prober proves
+the original symbol exists during untimed setup; only replies sent after the
+actual edit wire start can earn post-edit absence. Expected refusals retain
+their own raw identity, endpoint and report count; they are not ordinary
+successful RPCs.
 These new operation cells require actual runtime evidence before acceptance;
 other kinds and unsupported combinations fail explicitly.
 
@@ -237,8 +247,9 @@ JSON object whose numbers stay exact after the CLI's float64 re-encoding; the
 is a probe error with its stdout kept as evidence only. Probe cadence is bounded
 by process start, daemon dial and exit rather than 25 ms, and a probe's start is
 its process start. Rename, delete and relocation are refused in CLI mode,
-because their expected absence must be the exact scoped not-found refusal, and
-paired runs refuse CLI probes.
+because their expected absence must be the exact scoped not-found refusal (the
+prose line or the typed error described above), and paired runs refuse CLI
+probes.
 
 Each report's `output_modes` accounts every mode: `json`, `toon`, `compact`,
 `cli` and `gcx`, each `selected`, `not_selected` or `unavailable` with a

@@ -343,6 +343,10 @@ func TestStartupScopeEvidenceOwnedServingAndGrep(t *testing.T) {
 		t.Fatal(err)
 	}
 	options.Duration, options.WarmTimeout, options.StopTimeout = time.Second, 15*time.Second, 5*time.Second
+	// Each capture ends when the fixture answers it. The benchmark's
+	// one-second window would let a loaded host cut a capture short, so
+	// widen it: the test context is the only hang guard.
+	options.Startup.scopeDeadline = time.Minute
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	phase, _, _, _, _, err := runPhase(ctx, options, startupScenario, []Corpus{corpus}, "", dir)
@@ -391,9 +395,10 @@ func TestStartupScopeEvidenceOwnedServingAndGrep(t *testing.T) {
 					(mode == "facade-v1" && call.Surface == "tools_search_facade") {
 					t.Errorf("boot %d queried hidden tool %s on %s", i, call.Surface, mode)
 				}
-				if call.Started.Before(scope.ServingAt) || call.Completed.Before(call.Started) ||
-					call.Completed.After(scope.ServingAt.Add(time.Second)) {
-					t.Errorf("boot %d %s %s outside serving window: %+v", i, mode, call.Surface, call)
+				// Asked after the serving transition and answered after it
+				// was asked. How long the answer took depends on the host.
+				if call.Started.Before(scope.ServingAt) || call.Completed.Before(call.Started) {
+					t.Errorf("boot %d %s %s not answered after serving: %+v", i, mode, call.Surface, call)
 				}
 				if call.Surface == "graph_stats" || call.Surface == "workspace_graph" {
 					answer := decodeProbeFrame(call.Frame)

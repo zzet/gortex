@@ -1741,7 +1741,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 			return s.metadataReadError(ctx, req, err), nil
 		}
 		if removed {
-			return removedProjectedSymbolGuidance(id, false), nil
+			return removedProjectedSymbolGuidance(id), nil
 		}
 		return symbolNotFoundGuidance(id), nil
 	}
