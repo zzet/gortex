@@ -288,7 +288,10 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			var viewErr error
 			view, viewErr = s.resolveSourceRequestView(ctx, selector, &req, legacyName, freshness, capabilities)
 			if view == nil && viewErr == nil {
-				view, viewErr = s.resolveRequestView(ctx, selector, s.requestViewPolicy(&req, freshness))
+				// Only this selection may serve a linked checkout's withdrawn
+				// working tree, and only to the reads that bind projections.
+				selectCtx := s.withLinkedPendingRead(ctx, &req, legacyName, freshness, capabilities)
+				view, viewErr = s.resolveRequestView(selectCtx, selector, s.requestViewPolicy(&req, freshness))
 			}
 			if viewErr != nil {
 				control := checkoutControlFromContext(ctx)

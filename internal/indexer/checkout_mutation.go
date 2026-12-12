@@ -415,6 +415,18 @@ func (m *CheckoutMutation) Prepare(ctx context.Context) error {
 			m.refreshReserved = false
 			return fmt.Errorf("%w: withdraw dirty route: %w", ErrCheckoutMutationStale, err)
 		}
+		// The withdrawn layer is the last working tree the route published.
+		// Record it with the route the withdrawal left, so a reader of this
+		// checkout's acknowledged edits can compose them over it until the
+		// edit's build republishes.
+		if withdrawn > 0 {
+			m.coordinator.recordWithdrawnWorkingTree(WithdrawnWorkingTree{
+				CheckoutID:        m.checkout.CheckoutID,
+				Incarnation:       m.checkout.Incarnation,
+				Route:             m.route,
+				DirtyGenerationID: withdrawn,
+			})
+		}
 	}
 	m.coordinator.setPreferredDirtyParent(withdrawn, "withdrawn by a checkout mutation")
 	m.prepared = true

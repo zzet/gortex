@@ -1126,24 +1126,27 @@ func (s *Server) recordRequestView(view *requestView, err error) {
 }
 
 // requestViewKindLabel is one value of the routing counter's view-kind
-// vocabulary, which viewmetrics declares as {base, worktree, ref} for
-// RequestServedTotal (internal/viewmetrics/catalog.go). The catalog accepts
-// whatever string it is handed, so the vocabulary is checked here instead:
-// only a label a producer can name below is allowed to reach the counter, and
-// anything else falls through to requestViewKind's inference rather than
-// shipping a series nobody declared.
+// vocabulary, which viewmetrics declares as {base, worktree, ref,
+// worktree_pending} for RequestServedTotal (internal/viewmetrics/catalog.go).
+// The catalog accepts whatever string it is handed, so the vocabulary is
+// checked here instead: only a label a producer can name below is allowed to
+// reach the counter, and anything else falls through to requestViewKind's
+// inference rather than shipping a series nobody declared.
 type requestViewKindLabel string
 
 const (
 	requestViewKindBase     requestViewKindLabel = viewmetrics.ViewBase
 	requestViewKindWorktree requestViewKindLabel = viewmetrics.ViewWorktree
 	requestViewKindRef      requestViewKindLabel = viewmetrics.ViewRef
+	// requestViewKindWorktreePending is a linked worktree read served from
+	// the working tree a checkout mutation withdrew (linked_pending_view.go).
+	requestViewKindWorktreePending requestViewKindLabel = viewmetrics.ViewWorktreePending
 )
 
 // declared reports whether this label is in the counter's vocabulary.
 func (k requestViewKindLabel) declared() bool {
 	switch k {
-	case requestViewKindBase, requestViewKindWorktree, requestViewKindRef:
+	case requestViewKindBase, requestViewKindWorktree, requestViewKindRef, requestViewKindWorktreePending:
 		return true
 	default:
 		return false
@@ -1271,6 +1274,15 @@ func (s *Server) viewForSessionCWD(ctx context.Context) (*requestView, error) {
 		if s.requestIsMutationFromContext(ctx) {
 			return nil, graphview.NewViewError(graphview.CodeViewBuilding,
 				fmt.Sprintf("checkout %q is not fully routed yet", checkout.CheckoutID))
+		}
+		// A checkout mutation's own window: this session's acknowledged edits
+		// read over the working tree the mutation withdrew.
+		pending, routeMoved := s.withdrawnRouteView(ctx, requested, checkout, route)
+		if pending != nil {
+			return pending, nil
+		}
+		if routeMoved {
+			return s.materializeRequestView(ctx, requested, checkout, false)
 		}
 		rider := graphview.NewViewRider(graphview.Selector{Kind: graphview.SelectorWorktree, CheckoutID: checkout.CheckoutID})
 		rider.GraphID = route.GraphID
@@ -2319,7 +2331,16 @@ func (s *Server) materializeRequestView(
 	// must pass the same rule. A route that moved on to another ready state
 	// passes: it is a published state of this checkout, not a partial one.
 	if !view.ServesReadyRoute() {
+		pinned, _ := view.CheckoutMutationRoute()
 		view.Close()
+		// A cwd binding that lost the race to a checkout mutation may still
+		// read the working tree that mutation withdrew. A route that moved
+		// again here falls back rather than selecting once more.
+		if !strict {
+			if pending, _ := s.withdrawnRouteView(ctx, requested, checkout, pinned); pending != nil {
+				return pending, nil
+			}
+		}
 		s.activateSelectedCheckout(checkout.CheckoutID, "view requested but its route was withdrawn while materializing")
 		return viewFallback(strict, rider, graphview.NewViewError(graphview.CodeViewBuilding,
 			fmt.Sprintf("checkout %q is not fully routed yet", checkout.CheckoutID)))

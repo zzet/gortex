@@ -124,6 +124,26 @@ func TestSnapshotFlatOmitsZeroSeries(t *testing.T) {
 	}
 }
 
+// TestRequestServedCountsEveryDeclaredViewKind records one request per view
+// kind. A kind missing from the vocabulary lands in the other bucket, which is
+// how a pending linked read would stop being visible as itself.
+func TestRequestServedCountsEveryDeclaredViewKind(t *testing.T) {
+	r := New()
+	kinds := []string{ViewBase, ViewWorktree, ViewRef, ViewWorktreePending}
+	for _, kind := range kinds {
+		r.Count(RequestServedTotal, kind)
+	}
+	got := r.Snapshot().Counters
+	if len(got) != len(kinds) {
+		t.Fatalf("%d kinds made %d series, want one each: %v", len(kinds), len(got), got)
+	}
+	for _, kind := range kinds {
+		if got[RequestServedTotal+"{kind="+kind+"}"] != 1 {
+			t.Errorf("kind %q was not counted as itself: %v", kind, got)
+		}
+	}
+}
+
 func TestFallbackReasonCodeTakesTheLeadingToken(t *testing.T) {
 	for reason, want := range map[string]string{
 		"view_building": "view_building",

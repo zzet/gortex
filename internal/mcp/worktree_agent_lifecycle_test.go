@@ -50,15 +50,23 @@ func (e *lifecycleBlockingExtractor) unblock() { e.done.Do(func() { close(e.rele
 
 func newBlockedLifecycleFixture(t testing.TB) (*realCheckoutMutationFixture, *lifecycleBlockingExtractor) {
 	t.Helper()
+	return newBlockedLifecycleFixtureWithSetup(t, nil)
+}
+
+// newBlockedLifecycleFixtureWithSetup runs beforeRegister on the linked
+// worktree before the family registers, so files it writes there are part of
+// the checkout's first published working tree.
+func newBlockedLifecycleFixtureWithSetup(t testing.TB, beforeRegister func(*indexer.CheckoutLifecycle, string)) (*realCheckoutMutationFixture, *lifecycleBlockingExtractor) {
+	t.Helper()
 	e := &lifecycleBlockingExtractor{
 		marker: []byte("LifecycleBlocked"), entered: make(chan struct{}), release: make(chan struct{}),
 	}
-	f := newRealCheckoutMutationFixtureWithRegistry(t, func(registry *parser.Registry) {
+	f := newRealCheckoutMutationFixtureWithSetup(t, func(registry *parser.Registry) {
 		var found bool
 		e.Extractor, found = registry.GetByLanguage("go")
 		require.True(t, found)
 		registry.Register(e)
-	})
+	}, beforeRegister)
 	path := filepath.Join(f.worktree, "edit.go")
 	e.diskPath.Store(&path)
 	// Unblock before the fixture's lifecycle cleanup waits for its real worker.
@@ -398,14 +406,29 @@ func TestLinkedPendingSymbolSourceRequiresCommittedOwner(t *testing.T) {
 		require.Equal(t, false, rider["exact"])
 		require.Equal(t, graphview.CodeViewBuilding, rider["fallback_reason"])
 	}
+	// A graph read is admitted to the withdrawn working tree only for the
+	// session holding the edit's live projection, so the same two readers
+	// keep the labelled base fallback for it too.
+	summaryArgs := map[string]any{"path": path, "format": "json"}
+	assertSummaryFallback := func(res *mcplib.CallToolResult) {
+		t.Helper()
+		rider := linkedPendingRider(t, res)
+		require.Equal(t, "worktree:"+f.checkoutID, rider["requested_view"])
+		require.Equal(t, string(graphview.SelectorBase), rider["actual_view"])
+		require.Equal(t, false, rider["exact"])
+		require.Equal(t, graphview.CodeViewBuilding, rider["fallback_reason"])
+		require.NotContains(t, viewResultText(t, res), "LifecycleBlocked")
+	}
 	other := WithSessionCWD(guardE2ESession(t, f.srv, "linked-other-reader"), f.worktree)
 	other, cancelOther := context.WithTimeout(other, 30*time.Second)
 	defer cancelOther()
 	assertFallback(guardE2ECall(t, f.srv, other, 3, "get_symbol_source", args))
+	assertSummaryFallback(guardE2ECall(t, f.srv, other, 5, "get_file_summary", summaryArgs))
 
 	pendingFileProjections.drop(owner)
 	require.Nil(t, liveEntry(pendingFileProjections, filepath.Join(f.worktree, "edit.go")))
 	assertFallback(guardE2ECall(t, f.srv, ctx, 4, "get_symbol_source", args))
+	assertSummaryFallback(guardE2ECall(t, f.srv, ctx, 6, "get_file_summary", summaryArgs))
 	stillPending, found, err := catalog.GetCheckoutRoute(ctx, f.checkoutID)
 	require.NoError(t, err)
 	require.True(t, found)

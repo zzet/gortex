@@ -63,15 +63,19 @@ const worktreeLayerFilesShown = 16
 
 // worktreeAnswerIdentity derives the identity of a materialized checkout view.
 //
-// The view pinned the route at CheckoutRouteEpoch, and every route write bumps
-// the epoch (FlipCheckoutRoute / FlipCheckoutRouteSlot), so a route row read
-// back at that same epoch names exactly the two generations the view composed.
-// When the route has moved since, the generations are recovered from the view
-// itself instead: the dirty generation is its working-tree layer, and the
-// commit generation is the first non-dirty generation below it — a dirty
-// layer may sit on a chain of this checkout's earlier working-tree
-// generations, so its immediate base is not necessarily the commit layer. A
-// catalog read that fails leaves the affected fields out rather than guessing.
+// The view pinned the route at CheckoutRouteEpoch and keeps the row it pinned,
+// so the commit generation comes from that snapshot. That holds for a view of
+// the working tree a checkout mutation withdrew too: its pinned route is the
+// pending one, which names the commit generation but not the working-tree
+// layer the view composed. A view with no pinned route falls back to a route
+// row read back at the same epoch, since every route write bumps the epoch
+// (FlipCheckoutRoute / FlipCheckoutRouteSlot). When the route has moved since,
+// the generations are recovered from the view itself instead: the dirty
+// generation is its working-tree layer, and the commit generation is the first
+// non-dirty generation below it — a dirty layer may sit on a chain of this
+// checkout's earlier working-tree generations, so its immediate base is not
+// necessarily the commit layer. A catalog read that fails leaves the affected
+// fields out rather than guessing.
 func (s *Server) worktreeAnswerIdentity(ctx context.Context, checkout store_sqlite.Checkout, view *graphview.RepoView) *worktreeAnswerIdentity {
 	if view == nil {
 		return nil
@@ -87,13 +91,18 @@ func (s *Server) worktreeAnswerIdentity(ctx context.Context, checkout store_sqli
 		}
 	}
 	identity.layerFiles, identity.layerFileCount = worktreeLayerFiles(view.GenerationSources())
+	if pinned, ok := view.CheckoutMutationRoute(); ok && pinned.CommitGenerationID > 0 {
+		identity.commitGenerationID = pinned.CommitGenerationID
+	}
 	if s == nil || s.materializer == nil || s.materializer.Catalog == nil {
 		return identity
 	}
 	catalog := s.materializer.Catalog
-	if route, found, err := catalog.GetCheckoutRoute(ctx, checkout.CheckoutID); err == nil && found &&
-		route.RouteEpoch == view.CheckoutRouteEpoch && route.DirtyGenerationID == identity.dirtyGenerationID {
-		identity.commitGenerationID = route.CommitGenerationID
+	if identity.commitGenerationID == 0 {
+		if route, found, err := catalog.GetCheckoutRoute(ctx, checkout.CheckoutID); err == nil && found &&
+			route.RouteEpoch == view.CheckoutRouteEpoch && route.DirtyGenerationID == identity.dirtyGenerationID {
+			identity.commitGenerationID = route.CommitGenerationID
+		}
 	}
 	if identity.dirtyGenerationID == 0 {
 		if identity.commitGenerationID == 0 {
