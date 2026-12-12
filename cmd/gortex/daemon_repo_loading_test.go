@@ -86,20 +86,32 @@ func TestFileCoverage_CarriesLoadingRepoState(t *testing.T) {
 }
 
 func TestExtractToolResult_RepoLoadingIsTypedAndTempFail(t *testing.T) {
-	frame, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0", "id": 1,
-		"error": map[string]any{"code": -32000, "message": "repository loading", "data": map[string]any{
-			"error_code": "repo_loading", "retryable": true, "repo": "app", "phase": "parallel_parse", "percent": 15,
-		}},
-	})
-	_, err := extractToolResult(frame)
-	var loading *repoLoadingError
-	require.ErrorAs(t, err, &loading)
-	assert.Equal(t, exitTempFail, loading.ExitCode())
-	assert.Contains(t, err.Error(), "still loading app")
-	assert.Contains(t, err.Error(), "parallel_parse, 15%")
-	assert.NotContains(t, err.Error(), "gortex track")
-	assert.NotErrorIs(t, err, ErrRepoNotTracked, "a loading repository must never fall into the not-tracked remedy")
+	for _, tt := range []struct {
+		code, phase string
+		want        []string
+		percent     int
+	}{
+		{code: "repo_loading", phase: "parallel_parse", percent: 15, want: []string{"still loading app", "parallel_parse, 15%"}},
+		{code: "repo_rebuilding", phase: "parsing", percent: 40, want: []string{"rebuilding app's index", "parsing, 40%", "restart the rebuild"}},
+	} {
+		t.Run(tt.code, func(t *testing.T) {
+			frame, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0", "id": 1,
+				"error": map[string]any{"code": -32000, "message": "repository loading", "data": map[string]any{
+					"error_code": tt.code, "retryable": true, "repo": "app", "phase": tt.phase, "percent": tt.percent,
+				}},
+			})
+			_, err := extractToolResult(frame)
+			var loading *repoLoadingError
+			require.ErrorAs(t, err, &loading)
+			assert.Equal(t, exitTempFail, loading.ExitCode())
+			for _, want := range tt.want {
+				assert.Contains(t, err.Error(), want)
+			}
+			assert.NotContains(t, err.Error(), "gortex track")
+			assert.NotErrorIs(t, err, ErrRepoNotTracked, "a loading repository must never fall into the not-tracked remedy")
+		})
+	}
 }
 
 // fakeLoadingExecutor answers repo_loading a fixed number of times, then

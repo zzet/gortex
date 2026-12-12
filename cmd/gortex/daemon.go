@@ -2330,6 +2330,8 @@ func repoStateLabel(r daemon.TrackedRepoStatus) string {
 	switch {
 	case r.Missing:
 		return "MISSING"
+	case r.Rebuilding:
+		return fmt.Sprintf("rebuilding %d%%", r.RebuildPercent)
 	case r.Loading:
 		return "loading"
 	case r.Unloaded:
