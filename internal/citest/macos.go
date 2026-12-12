@@ -21,8 +21,12 @@ import (
 const macOSLabel = "ci:macos"
 
 // MacOSSelection records whether a plan runs the macOS test partitions and
-// why. Pull requests leave them out unless a change can behave differently on
-// macOS; every other event runs them. The macOS build job is not affected.
+// why. macOS runners are the scarcest, so a pull request leaves them out
+// unless it asks for them with the ci:macos or ci:full label or
+// CI_FULL_TESTS. Pushes to main, nightly and manual runs keep them. Matched
+// lists the changed paths that can behave differently on macOS; they are
+// advice for adding the label, and do not select macOS on their own. The
+// macOS build job follows the same decision.
 type MacOSSelection struct {
 	Selected bool         `json:"selected"`
 	Reason   string       `json:"reason"`
@@ -291,49 +295,40 @@ func (p *Planner) changedContent(ctx context.Context, base, name string, oldSide
 }
 
 // planMacOS decides whether the plan runs the macOS test partitions. Only a
-// pull request whose changed paths are known can leave them out.
+// pull request leaves them out, and only when it does not ask for them.
 func (p *Planner) planMacOS(ctx context.Context, event Event, base string, changes []Change, changesKnown bool) MacOSSelection {
 	switch {
 	case event.Name != "pull_request":
 		return MacOSSelection{Selected: true, Reason: "full macOS matrix for " + event.Name}
 	case event.Full || slices.Contains(event.Labels, "ci:full"):
 		return MacOSSelection{Selected: true, Reason: "explicit full-suite override"}
-	case event.Author == "dependabot[bot]":
-		return MacOSSelection{Selected: true, Reason: "Dependabot dependency update"}
 	}
 	s := MacOSSelection{}
+	var reasons []string
 	if slices.Contains(event.Labels, macOSLabel) {
 		s.Selected, s.Label = true, macOSLabel
-	}
-	if !changesKnown {
-		s.Selected = true
-		s.Reason = "changed paths are unknown"
-		if s.Label != "" {
-			s.Reason = "pull request has the " + macOSLabel + " label; " + s.Reason
-		}
-		return s
-	}
-	matches, err := p.macOSMatches(ctx, base, changes)
-	if err != nil {
-		return MacOSSelection{Selected: true, Label: s.Label, Reason: "macOS path check failed: " + err.Error()}
-	}
-	s.Matched = matches
-	var reasons []string
-	if s.Label != "" {
 		reasons = append(reasons, "pull request has the "+macOSLabel+" label")
+	} else {
+		reasons = append(reasons, "pull requests run macOS only with the "+macOSLabel+" or ci:full label; pushes to main and nightly runs cover it")
 	}
-	if len(matches) > 0 {
-		s.Selected = true
+	if changesKnown {
+		// The match is advice only, so a failed check leaves it empty.
+		if matches, err := p.macOSMatches(ctx, base, changes); err == nil {
+			s.Matched = matches
+		}
+	}
+	if len(s.Matched) > 0 {
 		rules := []string{}
-		for _, m := range matches {
+		for _, m := range s.Matched {
 			if !slices.Contains(rules, m.Rule) {
 				rules = append(rules, m.Rule)
 			}
 		}
-		reasons = append(reasons, fmt.Sprintf("%d changed path(s) are macOS-sensitive (%s)", len(matches), strings.Join(rules, ", ")))
-	}
-	if !s.Selected {
-		reasons = append(reasons, "no macOS-sensitive change and no "+macOSLabel+" label")
+		advice := fmt.Sprintf("%d changed path(s) are macOS-sensitive (%s)", len(s.Matched), strings.Join(rules, ", "))
+		if !s.Selected {
+			advice += "; add the " + macOSLabel + " label to test them on macOS before merging"
+		}
+		reasons = append(reasons, advice)
 	}
 	s.Reason = strings.Join(reasons, "; ")
 	return s

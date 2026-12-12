@@ -215,10 +215,9 @@ func TestSelectionResourcesDependenciesAndCIAlwaysFull(t *testing.T) {
 			}
 			f.write(path, text)
 			m := f.plan(f.commit())
-			// Module files, workflows and the CI planner can change macOS
-			// behavior; other full-suite fallbacks leave macOS out.
-			macOS := macOSPathRule(path) != ""
-			if m.Mode != "full" || !strings.Contains(m.Reason, path) || len(m.Matrix.Include) != fullRows(t, macOS) || m.MacOS.Selected != macOS {
+			// A full-suite fallback on a pull request still leaves macOS out
+			// unless the PR asks for it.
+			if m.Mode != "full" || !strings.Contains(m.Reason, path) || len(m.Matrix.Include) != fullRows(t, false) || m.MacOS.Selected {
 				t.Fatalf("fallback %s %s, macOS %+v", m.Mode, m.Reason, m.MacOS)
 			}
 		})
@@ -258,8 +257,7 @@ func TestSelectionNestedCgoGeneratedAndUnsupportedInputs(t *testing.T) {
 			f.git("reset", "--hard", f.base)
 			f.write(path, text)
 			m := f.plan(f.commit())
-			macOS := path == "leaf/cgo.go"
-			if m.Mode != "full" || len(m.Matrix.Include) != fullRows(t, macOS) || m.MacOS.Selected != macOS {
+			if m.Mode != "full" || len(m.Matrix.Include) != fullRows(t, false) || m.MacOS.Selected {
 				t.Fatalf("unsafe input optimized: %s, macOS %+v", m.Reason, m.MacOS)
 			}
 		})
@@ -311,12 +309,15 @@ func TestSelectionMainManualOverridesDependabotAndExplicitEmpty(t *testing.T) {
 		event.Base = f.base
 		event.Head = head
 		m, err := f.planner.Plan(t.Context(), event)
-		// A plain push is full without the deep-only macOS race job.
-		want, deep := fullRows(t, true), event.Name != "push"
+		// A plain push is full without the deep-only macOS race job. A
+		// Dependabot PR is full but, like any PR without a label, has no
+		// macOS rows.
+		macOS := event.Author != "dependabot[bot]"
+		want, deep := fullRows(t, macOS), event.Name != "push"
 		if !deep {
 			want--
 		}
-		if err != nil || m.Mode != "full" || m.Deep != deep || !m.MacOS.Selected || len(m.Matrix.Include) != want {
+		if err != nil || m.Mode != "full" || m.Deep != deep || m.MacOS.Selected != macOS || len(m.Matrix.Include) != want {
 			t.Fatalf("override %+v: %+v %v", event, m, err)
 		}
 	}

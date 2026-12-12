@@ -137,8 +137,9 @@ func TestDocumentationOverridesAndUnsafeStatusesRemainFull(t *testing.T) {
 		}
 		m, err := f.planner.Plan(t.Context(), e)
 		// A plain push to main is full but not deep: it leaves out only the
-		// macOS watcher race job. Every other override is deep.
-		want := fullRows(t, true)
+		// macOS watcher race job. Every other override is deep. A Dependabot
+		// PR has no label, so it has no macOS rows.
+		want := fullRows(t, name != "dependabot")
 		if name == "main" {
 			want--
 		}

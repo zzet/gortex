@@ -146,12 +146,13 @@ See [CI test selection](docs/ci-testing.md) for full-suite fallbacks, the
 `ci:full` PR label, and the `CI_FULL_TESTS=true` repository rollback switch.
 CI/dependency changes and Dependabot PRs always run the full suite.
 
-On pull requests the macOS test partitions run only when the PR changes a
-macOS-sensitive path (darwin-specific or cgo Go files, `internal/platform`,
-path keys, the file watcher, daemon start and socket code, native sources,
-`go.mod`/`go.sum`, or the CI workflows and scripts) or carries the `ci:macos`
-label. The macOS build runs on every PR, and pushes to `main` always run the
-macOS test partitions. A plain push to `main` leaves the macOS watcher race job
+Pull requests run no macOS jobs (tests or build) unless they carry the
+`ci:macos` or `ci:full` label. When a PR changes a macOS-sensitive path
+(darwin-specific or cgo Go files, `internal/platform`, path keys, the file
+watcher, daemon start and socket code, native sources, `go.mod`/`go.sum`, or
+the CI workflows and scripts), the job summary lists it; add `ci:macos` to test
+it on macOS before merging. Pushes to `main` always run the macOS test
+partitions and the macOS build. A plain push to `main` leaves the macOS watcher race job
 and the bench harness tests to the nightly run; `ci:full`, manual runs and the
 nightly run include them. Other labels do not start CI work.
 
