@@ -54,7 +54,7 @@ func TestOutlineHotspotWarmupReusesCompleteRankingAcrossRestart(t *testing.T) {
 		builds := 0
 		server.hotspotsFn = func(reader graph.Reader, communities *analysis.CommunityResult, threshold float64) []analysis.HotspotEntry {
 			builds++
-			require.True(t, server.ensureAnalysis().Running, "the public gate must remain pending during warmup")
+			require.True(t, server.ensureAnalysis().Ready, "the installed snapshot answers during warmup")
 			return analysis.FindHotspots(reader, communities, threshold)
 		}
 		server.RunAnalysis()
