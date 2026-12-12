@@ -40,6 +40,7 @@ func TestBroadCWDRepoRoot(t *testing.T) {
 		"file inside":       {"search_symbols", map[string]any{"repo": filepath.Join(repoA, "main.go")}},
 		"facade target":     {"search", map[string]any{"query": "x", "target": map[string]any{"repo": prefixA}}},
 		"facade container":  {"search", map[string]any{"query": "x", "arguments": map[string]any{"repo": prefixA}}},
+		"facade options":    {"search", map[string]any{"operation": "symbols", "query": "x", "options": map[string]any{"repo": prefixA}}},
 		"agreeing spelling": {"search_symbols", map[string]any{"repo": prefixA, "target": map[string]any{"repo": repoA}}},
 	}
 	for label, call := range served {
@@ -55,7 +56,7 @@ func TestBroadCWDRepoRoot(t *testing.T) {
 		"no selector":           {"search_symbols", map[string]any{"query": "x"}},
 		"every repository":      {"search_symbols", map[string]any{"repo": "*"}},
 		"outside the cwd":       {"search_symbols", map[string]any{"repo": prefixB}},
-		"relative path":         {"search_symbols", map[string]any{"repo": filepath.Base(repoA)}},
+		"relative path":         {"search_symbols", map[string]any{"repo": filepath.Join(filepath.Base(repoA), "main.go")}},
 		"unknown":               {"search_symbols", map[string]any{"repo": "no-such-repo"}},
 		"not a string":          {"search_symbols", map[string]any{"repo": 7}},
 		"conflicting selectors": {"search_symbols", map[string]any{"repo": prefixA, "target": map[string]any{"repo": prefixB}}},

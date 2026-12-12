@@ -68,12 +68,15 @@ func requireNoRPCError(t *testing.T, reply map[string]any, label string) {
 func TestDispatcher_BroadCWDServesNamedTrackedRepo(t *testing.T) {
 	d, _, sess, home, repo, homePrefix, outsidePrefix := broadCWDSetup(t)
 
-	for label, args := range map[string]map[string]any{
-		"repo by name":         {"query": "HomeScoped", "repo": homePrefix},
-		"repo by path":         {"query": "HomeScoped", "repo": repo},
-		"repo by path in repo": {"query": "HomeScoped", "repo": filepath.Join(repo, "a.go")},
+	// The public surface names the repository with options.repo; the facade
+	// lowers it onto search_symbols' repo argument.
+	for label, selector := range map[string]string{
+		"repo by name":         homePrefix,
+		"repo by path":         repo,
+		"repo by path in repo": filepath.Join(repo, "a.go"),
 	} {
-		reply := dispatchJSON(t, d, sess, toolCallFrame(t, 2, "search_symbols", args))
+		args := map[string]any{"operation": "symbols", "query": "HomeScoped", "options": map[string]any{"repo": selector}}
+		reply := dispatchJSON(t, d, sess, toolCallFrame(t, 2, "search", args))
 		requireNoRPCError(t, reply, label)
 		text := toolResultText(t, reply)
 		require.Contains(t, text, "HomeScoped", label)
@@ -82,9 +85,7 @@ func TestDispatcher_BroadCWDServesNamedTrackedRepo(t *testing.T) {
 
 	for label, frame := range map[string]string{
 		"workspace repos": toolCallFrame(t, 3, "workspace", map[string]any{"operation": "repos"}),
-		"list_repos":      toolCallFrame(t, 4, "list_repos", map[string]any{}),
 		"workspace info":  toolCallFrame(t, 5, "workspace", map[string]any{"operation": "info"}),
-		"workspace_info":  toolCallFrame(t, 6, "workspace_info", map[string]any{}),
 	} {
 		reply := dispatchJSON(t, d, sess, frame)
 		requireNoRPCError(t, reply, label)
@@ -98,7 +99,6 @@ func TestDispatcher_BroadCWDServesNamedTrackedRepo(t *testing.T) {
 	// lifecycle, so the handler's own answer is a tool error, not a refusal.
 	for label, frame := range map[string]string{
 		"workspace checkouts": toolCallFrame(t, 7, "workspace", map[string]any{"operation": "checkouts"}),
-		"list_checkouts":      toolCallFrame(t, 8, "list_checkouts", map[string]any{}),
 	} {
 		requireNoRPCError(t, dispatchJSON(t, d, sess, frame), label)
 	}
@@ -124,6 +124,7 @@ func TestDispatcher_BroadCWDKeepsRefusingEverythingElse(t *testing.T) {
 		"unknown repository":        toolCallFrame(t, 6, "search_symbols", map[string]any{"query": "HomeScoped", "repo": "no-such-repo"}),
 		"conflicting selectors":     toolCallFrame(t, 7, "search_symbols", map[string]any{"query": "HomeScoped", "repo": homePrefix, "target": map[string]any{"repo": outsidePrefix}}),
 		"graph stats":               toolCallFrame(t, 8, "workspace", map[string]any{"operation": "graph"}),
+		"facade outside repository": toolCallFrame(t, 16, "search", map[string]any{"operation": "symbols", "query": "OutsideOnly", "options": map[string]any{"repo": outsidePrefix}}),
 		"track the cwd":             toolCallFrame(t, 9, "track_repository", map[string]any{"path": "."}),
 		"track home by path":        toolCallFrame(t, 10, "track_repository", map[string]any{"path": home}),
 		"track while naming a repo": toolCallFrame(t, 11, "track_repository", map[string]any{"path": home, "repo": homePrefix}),
