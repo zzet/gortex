@@ -636,7 +636,7 @@ func renderTestTargets(port int, idsCSV string) string {
 		"compact": true,
 	})
 	raw = strings.TrimSpace(raw)
-	if raw == "" || raw == "no test targets found" {
+	if raw == "" || raw == "no statically linked tests found" {
 		return ""
 	}
 	return inertText(cappedText(raw, 15, 2000), 2000)

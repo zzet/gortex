@@ -20,6 +20,19 @@ import (
 // Preset names are deliberately not reserved: a user custom provider of
 // the same name (providers.json or inline `llm.custom`) always wins.
 var gatewayPresets = map[string]CustomProvider{
+	// AIGROW (https://aigrow.gg/ai-api/guide) serves Claude, GPT, Gemini,
+	// Grok, Qwen and Kimi models over the OpenAI Chat Completions API with
+	// bare model ids (list with prices: GET /v1/models, no key needed). The
+	// default model reasons; on the expand pass "low" kept it to 62-76
+	// reasoning tokens, so the JSON fits in the 192-token budget.
+	"aigrow": {
+		BaseURL:         "https://aigrow.gg/v1",
+		Model:           "gpt-6.1-sol",
+		APIKeyEnv:       "AIGROW_API_KEY",
+		SchemaMode:      "json_schema",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "low",
+	},
 	// API Route (https://www.api-route.com/docs/overview) uses the
 	// OpenAI Chat Completions API with bare model ids.
 	"api-route": {
