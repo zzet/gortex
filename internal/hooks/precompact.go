@@ -315,29 +315,63 @@ func cappedText(s string, maxLines, maxBytes int) string {
 // unit tests never set it, so they keep their existing "no bridge" semantics,
 // while a live hook process — which sets hookCWD from the payload — reaches a
 // normally-running daemon that only listens on the socket.
+//
+// Under a hook deadline (beginStopDeadline) the call returns by that deadline
+// whatever the transports do, and is skipped outright once too little of it is
+// left; either way the loss is recorded for the briefing.
 func callServerTool(port int, name string, args map[string]any) string {
+	if hookDeadline().IsZero() {
+		return callServerToolTransports(port, name, args)
+	}
+	raw, _ := callServerToolWithin(port, name, args, callServerToolTimeout)
+	return raw
+}
+
+// callServerToolTransports tries the daemon socket, then the HTTP surface.
+// Each transport bounds itself by hookCallDeadline, so an abandoned call does
+// not outlive the hook deadline by much either.
+func callServerToolTransports(port int, name string, args map[string]any) string {
 	cwd := loadHookCWD()
 	if cwd != "" {
 		if raw := callServerToolDaemonFn(cwd, name, args); raw != "" {
 			return raw
 		}
 	}
+	if deadline := hookDeadline(); !deadline.IsZero() && time.Until(deadline) < hookCallMinBudget {
+		markHookDeadlineCut()
+		return ""
+	}
 	return callServerToolHTTP(port, name, args)
 }
 
-// callServerToolWithin is callServerTool bounded by timeout. answered is false
-// when the call did not return in time: the bridge is reachable but busy,
-// which a briefing reports instead of folding it into the silence of an
-// unreachable bridge. The abandoned call ends with the hook process.
+// callServerToolWithin is callServerTool bounded by timeout, and by the hook
+// deadline when that comes first. answered is false when the call did not
+// return in time: the bridge is reachable but busy, which a briefing reports
+// instead of folding it into the silence of an unreachable bridge. The
+// abandoned call ends with the hook process.
 func callServerToolWithin(port int, name string, args map[string]any, timeout time.Duration) (raw string, answered bool) {
+	byDeadline := false
+	if deadline := hookDeadline(); !deadline.IsZero() {
+		left := time.Until(deadline)
+		if left < hookCallMinBudget {
+			markHookDeadlineCut()
+			return "", false
+		}
+		if left < timeout {
+			timeout, byDeadline = left, true
+		}
+	}
 	done := make(chan string, 1)
-	go func() { done <- callServerTool(port, name, args) }()
+	go func() { done <- callServerToolTransports(port, name, args) }()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case raw = <-done:
 		return raw, true
 	case <-timer.C:
+		if byDeadline {
+			markHookDeadlineCut()
+		}
 		return "", false
 	}
 }
@@ -354,7 +388,11 @@ func callServerToolHTTP(port int, name string, args map[string]any) string {
 		return ""
 	}
 
-	client := &http.Client{Timeout: 2 * time.Second}
+	timeout := time.Until(hookCallDeadline(2 * time.Second))
+	if timeout < hookCallMinBudget {
+		return ""
+	}
+	client := &http.Client{Timeout: timeout}
 	url := fmt.Sprintf("http://localhost:%d/v1/tools/%s", port, name)
 	resp, err := client.Post(url, "application/json", bytes.NewReader(body))
 	if err != nil {
