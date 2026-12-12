@@ -19,18 +19,18 @@ func TestViewsStatusCarriesTheRetirementBacklog(t *testing.T) {
 		Coordinators: 1,
 		RetirementBacklog: &indexer.RetirementBacklog{
 			Generations: 12, Retiring: 3, Parked: 2, BytesEstimate: 48 << 20,
-			DebtAgeSeconds: 95.5, LastRemovedAt: 1_800_000_123,
+			DebtAgeSeconds: 95.5, LastRemovedAt: 1_800_000_123, RetainedScratch: 1,
 		},
 	}
 	status := viewsStatusFromHealth(health)
 	require.Equal(t, &daemon.RetirementBacklog{
 		Generations: 12, Retiring: 3, Parked: 2, BytesEstimate: 48 << 20,
-		DebtAgeSeconds: 95.5, LastRemovedAt: 1_800_000_123,
+		DebtAgeSeconds: 95.5, LastRemovedAt: 1_800_000_123, RetainedScratch: 1,
 	}, status.RetirementBacklog)
 	body, err := json.Marshal(status)
 	require.NoError(t, err)
 	for _, key := range []string{`"retirement_backlog"`, `"generations":12`, `"retiring":3`, `"parked":2`,
-		`"bytes_estimate":50331648`, `"debt_age_s":95.5`, `"last_removed_at":1800000123`} {
+		`"bytes_estimate":50331648`, `"debt_age_s":95.5`, `"last_removed_at":1800000123`, `"retained_scratch":1`} {
 		require.Contains(t, string(body), key)
 	}
 

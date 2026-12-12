@@ -2290,46 +2290,56 @@ func (c *Catalog) deleteViewGeneration(ctx context.Context, generationID int64) 
 		return 0, fmt.Errorf("%w: generation_id %d", ErrCatalogInvalidValue, generationID)
 	}
 	err = c.withTx(ctx, func(tx *sql.Tx) error {
-		if err := tx.QueryRowContext(ctx,
-			`SELECT COALESCE(base_generation_id, 0) FROM view_generations WHERE generation_id = ?`, generationID,
-		).Scan(&base); errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("%w: generation %d", ErrCatalogNotFound, generationID)
-		} else if err != nil {
-			return err
-		}
-		var referenced bool
-		if err := tx.QueryRowContext(ctx, viewGenerationReferencedSQL,
-			generationID, generationID, generationID, generationID, generationID, generationID, generationID,
-		).Scan(&referenced); err != nil {
-			return err
-		}
-		if referenced {
-			return fmt.Errorf("%w: generation %d", ErrCatalogGenerationReferenced, generationID)
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM contract_attachment_inputs WHERE (repo_prefix,checkout_id,input_version,input_fingerprint) IN (SELECT repo_prefix,checkout_id,input_version,input_fingerprint FROM contract_attachments WHERE payload_generation=?)`, generationID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM contract_attachment_work WHERE (repo_prefix,checkout_id,attachment_version,attachment_fingerprint) IN (SELECT repo_prefix,checkout_id,input_version,input_fingerprint FROM contract_attachments WHERE payload_generation=?)`, generationID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM contract_attachments WHERE payload_generation=?`, generationID); err != nil {
-			return err
-		}
-		result, err := tx.ExecContext(ctx, `DELETE FROM view_generations WHERE generation_id = ?`, generationID)
-		if err != nil {
-			return err
-		}
-		changed, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if changed == 0 {
-			return fmt.Errorf("%w: generation %d", ErrCatalogNotFound, generationID)
-		}
-		return nil
+		var err error
+		base, err = deleteViewGenerationTx(ctx, tx, generationID)
+		return err
 	})
 	if err != nil {
 		return 0, err
+	}
+	return base, nil
+}
+
+// deleteViewGenerationTx is deleteViewGeneration inside the caller's writer
+// transaction, so a caller that must decide and delete atomically (the inline
+// delete of an empty unpublished generation) runs the same reference guard and
+// the same dependent-row deletes.
+func deleteViewGenerationTx(ctx context.Context, tx *sql.Tx, generationID int64) (base int64, err error) {
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(base_generation_id, 0) FROM view_generations WHERE generation_id = ?`, generationID,
+	).Scan(&base); errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("%w: generation %d", ErrCatalogNotFound, generationID)
+	} else if err != nil {
+		return 0, err
+	}
+	var referenced bool
+	if err := tx.QueryRowContext(ctx, viewGenerationReferencedSQL,
+		generationID, generationID, generationID, generationID, generationID, generationID, generationID,
+	).Scan(&referenced); err != nil {
+		return 0, err
+	}
+	if referenced {
+		return 0, fmt.Errorf("%w: generation %d", ErrCatalogGenerationReferenced, generationID)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM contract_attachment_inputs WHERE (repo_prefix,checkout_id,input_version,input_fingerprint) IN (SELECT repo_prefix,checkout_id,input_version,input_fingerprint FROM contract_attachments WHERE payload_generation=?)`, generationID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM contract_attachment_work WHERE (repo_prefix,checkout_id,attachment_version,attachment_fingerprint) IN (SELECT repo_prefix,checkout_id,input_version,input_fingerprint FROM contract_attachments WHERE payload_generation=?)`, generationID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM contract_attachments WHERE payload_generation=?`, generationID); err != nil {
+		return 0, err
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM view_generations WHERE generation_id = ?`, generationID)
+	if err != nil {
+		return 0, err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if changed == 0 {
+		return 0, fmt.Errorf("%w: generation %d", ErrCatalogNotFound, generationID)
 	}
 	return base, nil
 }

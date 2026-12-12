@@ -575,24 +575,6 @@ func (c *CheckoutCoordinator) holdWithdrawnDirty(ctx context.Context, route stor
 	return row.GenerationID
 }
 
-// deferFailedGeneration owes a failed build's generation a retirement: one the
-// builder abandoned (failed) or refused at its pre-publish fence
-// (superseded). A generation still building or ready is left alone: a
-// coalesced follower's error says nothing about the leader's generation. The
-// sweep retires nothing a route, a lease or a layer above still references.
-func (c *CheckoutCoordinator) deferFailedGeneration(ctx context.Context, generationID int64) {
-	if generationID <= 0 {
-		return
-	}
-	lookup := context.WithoutCancel(ctx)
-	row, found, err := c.catalog.GetViewGeneration(lookup, generationID)
-	if err != nil || !found ||
-		(row.State != store_sqlite.ViewGenerationFailed && row.State != store_sqlite.ViewGenerationSuperseded) {
-		return
-	}
-	c.deferRetire(generationID, "failed working-tree build")
-}
-
 // checkoutForegroundActivity names the foreground work a compaction must not
 // compete with, empty when there is none: an interactive build queued on the
 // shared lane (any checkout's), or a refresh ticket or a demand wake waiting
