@@ -3,7 +3,6 @@ package mcp
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
@@ -89,11 +88,9 @@ func (s *Server) admitCommittedSourceReconcile(ctx context.Context, path string,
 	if err != nil {
 		return nil, err
 	}
-	receipt := &mutationReceipt{
-		id: fmt.Sprintf("mutation-%d", mutationReceiptSequence.Add(1)), repo: fallback.repo, path: path,
-		done: make(chan struct{}), reconcileCommitSeq: snapshot.CommitSeq, reconcileBlob: snapshot.NewSHA,
-		reconcilePathKey: key,
-	}
+	receipt := newMutationReceipt(path, fallback.repo)
+	receipt.reconcileCommitSeq, receipt.reconcileBlob = snapshot.CommitSeq, snapshot.NewSHA
+	receipt.reconcilePathKey = key
 	s.pendingSourceFiles.canonicalReconciles.Store(key, receipt)
 	receipt.pinView(handoffRequestView(ctx, viewmetrics.HandoffFileMutation))
 	s.mutationReceipts.Store(receipt.id, receipt)
@@ -123,6 +120,9 @@ func (s *Server) completeCommittedSourceReconcile(owner *indexer.Indexer, commit
 			result.Reindexed = false
 			reason = committedReconcileOwnerChanged
 		}
+	}
+	if result.Err == nil && result.Reindexed {
+		s.repairOlderBatchFailures(receipt.path, receipt.sequence)
 	}
 	receipt.mu.Lock()
 	receipt.result = indexer.MutationResult{Reindexed: result.Reindexed && result.Err == nil, Err: result.Err}

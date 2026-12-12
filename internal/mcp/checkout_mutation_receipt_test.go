@@ -141,7 +141,7 @@ func TestCheckoutMutationReceiptCannotBeRepairedByCanonicalSweeps(t *testing.T) 
 	failure := errors.New("checkout incarnation disappeared")
 	done <- indexer.MutationResult{RequestedGeneration: 7, Err: failure}
 	waitCheckoutReceipt(t, s, receipt.id)
-	s.resolveSupersededFailedReceipts(path, 100, indexer.MutationResult{AppliedGeneration: 100, Reindexed: true})
+	s.resolveSupersededFailedReceipts(&mutationReceipt{path: path, generation: 100}, indexer.MutationResult{AppliedGeneration: 100, Reindexed: true})
 	if eligible := s.failedReceiptsBefore([]string{path}, filepath.Dir(path)); len(eligible) != 0 {
 		t.Fatalf("canonical reindex admitted checkout receipt: %#v", eligible)
 	}

@@ -747,10 +747,17 @@ func TestAtomicBatchTestServerJoinsSettlerBeforeCleanup(t *testing.T) {
 }
 
 func TestAtomicBatchPendingGraphReceiptCompletesWithoutDuplicateAdmission(t *testing.T) {
+	for _, mode := range []config.EditAckMode{config.EditAckLocal, config.EditAckFull} {
+		t.Run(string(mode), func(t *testing.T) { testPendingGraphReceipt(t, mode) })
+	}
+}
+
+func testPendingGraphReceipt(t *testing.T, mode config.EditAckMode) {
+	t.Helper()
 	done := make(chan indexer.MutationResult, 1)
 	var scheduled atomic.Int64
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled, done: done, generation: 7})
-	s.editAckMode = config.EditAckLocal
+	s.editAckMode = mode
 	path := writeAtomicBatchFixture(t, t.TempDir(), "pending.txt", "old\n")
 	edits := []batchEditItem{atomicFileEdit(path, "old", "new")}
 	receipt, err := s.runBatchTransaction(context.Background(), edits, "pending-graph")
@@ -761,8 +768,14 @@ func TestAtomicBatchPendingGraphReceiptCompletesWithoutDuplicateAdmission(t *tes
 		t.Fatalf("pending receipt = %+v", receipt)
 	}
 
-	// The batch still owns the live ticket independently of the bounded lookup
-	// registry. Expiry alone cannot make tracked work need replay.
+	// A full ACK can return at its deadline just before the worker hands
+	// the tickets to the settler. Model expiry only after that handoff.
+	value, ok := s.batchTransactions.Load(receipt.TransactionID)
+	require.True(t, ok)
+	state := value.(*batchTransactionState)
+	require.Eventually(t, func() bool {
+		return state.snapshot().CompletedAt != nil && state.ownsPublication()
+	}, time.Second, time.Millisecond)
 	s.mutationReceipts.Delete(receipt.Files[0].ReindexReceipt)
 	stillOwned, err := s.batchTransactionStatus(t.Context(), "pending-graph")
 	require.NoError(t, err)

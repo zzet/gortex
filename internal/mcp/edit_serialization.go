@@ -73,8 +73,19 @@ type mutationReindexOutcome struct {
 	checkoutIncarnation string
 }
 
+// All canonical publications share the numeric order used by receipt IDs.
+// A watcher generation and a disk commit sequence are not comparable.
+func newMutationReceipt(path, repo string) *mutationReceipt {
+	seq := mutationReceiptSequence.Add(1)
+	return &mutationReceipt{
+		id: fmt.Sprintf("mutation-%d", seq), sequence: seq, repo: repo, path: path,
+		done: make(chan struct{}),
+	}
+}
+
 type mutationReceipt struct {
 	id                         string
+	sequence                   uint64
 	repo                       string
 	path                       string
 	generation                 uint64
@@ -299,17 +310,11 @@ func (s *Server) trackCheckoutRecoveryTicket(ticket *indexer.CheckoutRefreshTick
 }
 
 func (s *Server) trackScopedMutationTicket(ticket *indexer.MutationTicket, repo, checkoutID, incarnation string, recoveryCandidates map[string]struct{}, retirements ...*sourceProjectionRetirement) *mutationReceipt {
-	receipt := &mutationReceipt{
-		ticket:              ticket,
-		id:                  fmt.Sprintf("mutation-%d", mutationReceiptSequence.Add(1)),
-		repo:                repo,
-		path:                ticket.Path,
-		generation:          ticket.Generation,
-		done:                make(chan struct{}),
-		checkoutScoped:      checkoutID != "",
-		checkoutID:          checkoutID,
-		checkoutIncarnation: incarnation,
-	}
+	receipt := newMutationReceipt(ticket.Path, repo)
+	receipt.ticket = ticket
+	receipt.generation = ticket.Generation
+	receipt.checkoutScoped = checkoutID != ""
+	receipt.checkoutID, receipt.checkoutIncarnation = checkoutID, incarnation
 	// Canonical admission already bound this record before waking the watcher.
 	// Keep only this existing consumer's local hold until Done reports; do not
 	// add completed timing history to the TTL receipt map.
@@ -335,7 +340,7 @@ func (s *Server) trackScopedMutationTicket(ticket *indexer.MutationTicket, repo,
 		receipt.mu.Unlock()
 		completeCanonicalPublication(publication, result)
 		if result.Err == nil && result.Reindexed && !receipt.checkoutScoped {
-			s.resolveSupersededFailedReceipts(receipt.path, receipt.generation, result)
+			s.resolveSupersededFailedReceipts(receipt, result)
 		}
 		if result.Err == nil && result.Reindexed && result.AppliedGeneration > 0 && receipt.checkoutScoped {
 			s.resolveCheckoutRecoveryReceipts(receipt, recoveryCandidates, result.AppliedGeneration)
@@ -420,12 +425,20 @@ func (s *Server) resolveCheckoutRecoveryReceipts(recovery *mutationReceipt, elig
 // result. Pending receipts and failures at or above the succeeded
 // generation are left untouched. The succeeded result is passed by value so
 // the sweep holds no lock besides the receipt it is stamping.
-func (s *Server) resolveSupersededFailedReceipts(succeededPath string, succeededGeneration uint64, applied indexer.MutationResult) {
-	cleanPath := filepath.Clean(succeededPath)
+func (s *Server) resolveSupersededFailedReceipts(succeeded *mutationReceipt, applied indexer.MutationResult) {
+	cleanPath := filepath.Clean(succeeded.path)
+	succeededGeneration := succeeded.generation
 	eligible := make(map[string]struct{})
 	s.mutationReceipts.Range(func(_, value any) bool {
 		other, ok := value.(*mutationReceipt)
-		if !ok || other.checkoutScoped || other.reconcileCommitSeq != 0 || other.batchPending != nil {
+		if !ok || other.checkoutScoped || other.reconcileCommitSeq != 0 {
+			return true
+		}
+		// Use the existing watcher sweep, not a second walk of retained receipts.
+		if other.batchPending != nil {
+			if other.path == cleanPath {
+				s.repairBatchReceipt(other, succeeded.sequence)
+			}
 			return true
 		}
 		if other.generation >= succeededGeneration || filepath.Clean(other.path) != cleanPath {
@@ -530,7 +543,7 @@ func (s *Server) resolveReindexedPathReceipts(reindexedPath string, eligible map
 		receipt.mu.Lock()
 		if receipt.completed && (receipt.result.Err != nil || !receipt.result.Reindexed) {
 			if receipt.batchPending != nil {
-				receipt.reconciled = true
+				s.retireBatchCandidateLocked(receipt)
 				receipt.mu.Unlock()
 				return true
 			}
@@ -628,6 +641,7 @@ type sourceMutationAdmission struct {
 	receipt    *mutationReceipt
 	immediate  mutationReindexOutcome
 	inlinePath string
+	inlineSeq  uint64
 	checkout   *checkoutMutationState
 	move       *moveObservation
 }
@@ -675,7 +689,7 @@ func (s *Server) admitSourceMutationsWithReconcile(ctx context.Context, absPath 
 		receipt, err := s.admitCommittedSourceReconcile(ctx, absPath, fallback)
 		return sourceMutationAdmission{receipt: receipt, immediate: mutationReindexOutcome{Err: err}}
 	}
-	return sourceMutationAdmission{inlinePath: absPath}
+	return sourceMutationAdmission{inlinePath: absPath, inlineSeq: mutationReceiptSequence.Add(1)}
 }
 
 // awaitSourceMutations performs only the admitted publication wait for a live
@@ -708,7 +722,11 @@ func (s *Server) awaitSourceMutations(ctx context.Context, admission sourceMutat
 		if admission.move != nil {
 			reindexed = admission.move.reindex(ctx, admission.inlinePath)
 		} else {
-			reindexed = s.reindexFile(admission.inlinePath)
+			result := s.reindexFileResult(admission.inlinePath, nil)
+			reindexed = result != nil
+			if reindexed && batchPathRepaired(result, admission.inlinePath) {
+				s.repairOlderBatchFailures(admission.inlinePath, admission.inlineSeq)
+			}
 		}
 		if reindexed {
 			retirement.run()
@@ -822,7 +840,7 @@ func (s *Server) mutationReceiptsForRepos(ctx context.Context, repos ...string) 
 		// never marks an original result fresh; exact route readiness remains
 		// the authority for the current view.
 		receipt.mu.RLock()
-		historical := receipt.reconciled || receipt.completed && ((receipt.checkoutScoped && (errors.Is(receipt.result.Err, indexer.ErrCheckoutRefreshSuperseded) || receipt.barrierRecoveredGeneration > 0)) ||
+		historical := receipt.completed && (receipt.reconciled || (receipt.checkoutScoped && (errors.Is(receipt.result.Err, indexer.ErrCheckoutRefreshSuperseded) || receipt.barrierRecoveredGeneration > 0)) ||
 			(receipt.reconcileCommitSeq != 0 && settledCommittedReconcileWithoutPublication(receipt.graphReason)))
 		receipt.mu.RUnlock()
 		if historical {

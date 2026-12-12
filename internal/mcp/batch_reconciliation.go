@@ -66,10 +66,10 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 			group = &frontier{}
 			groups[target] = group
 		}
-		receipt := &mutationReceipt{
-			id: fmt.Sprintf("mutation-%d", mutationReceiptSequence.Add(1)), repo: target.prefix, path: path,
-			done: make(chan struct{}), batchPending: &mutationReceipt{path: path}, reconcilePathKey: pathkey.MutationKey(path),
-		}
+		receipt := newMutationReceipt(path, target.prefix)
+		receipt.batchPending = &mutationReceipt{path: path}
+		receipt.reconcilePathKey = pathkey.MutationKey(path)
+		s.batchRepairCandidates.Add(1)
 		s.mutationReceipts.Store(receipt.id, receipt)
 		s.pendingSourceFiles.canonicalReconciles.Store(receipt.reconcilePathKey, receipt)
 		group.paths = append(group.paths, path)
@@ -83,7 +83,6 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 	go func() {
 		defer done()
 		for target, group := range groups {
-			priorFailures := s.batchReconciliationFailures(group.paths)
 			var result *indexer.IndexResult
 			var err error
 			if target.root != "" {
@@ -95,12 +94,11 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 			if err == nil {
 				failures, err = batchReconciliationFileErrors(result, group.paths)
 			}
-			if err == nil && !result.ResolutionWriteRefused {
-				for _, prior := range priorFailures {
-					if failures[prior.path] == nil && (slices.Contains(result.ReparsedFiles, prior.path) || slices.Contains(result.EvictedFiles, prior.path)) {
-						prior.mu.Lock()
-						prior.reconciled = true
-						prior.mu.Unlock()
+			if err == nil {
+				for _, prior := range s.batchReconciliationFailures(group.paths) {
+					i := slices.Index(group.paths, prior.path)
+					if prior != group.members[i].receipt && failures[prior.path] == nil && batchPathRepaired(result, prior.path) {
+						s.repairBatchReceipt(prior, group.members[i].receipt.sequence)
 					}
 				}
 			}
@@ -114,6 +112,9 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 				receipt.mu.Lock()
 				receipt.result = indexer.MutationResult{Reindexed: memberErr == nil, Err: memberErr}
 				receipt.completed = true
+				if memberErr == nil {
+					s.retireBatchCandidateLocked(receipt)
+				}
 				receipt.mu.Unlock()
 				s.pendingSourceFiles.canonicalReconciles.CompareAndDelete(receipt.reconcilePathKey, receipt)
 				s.scheduleMutationReceiptExpiry(receipt, mutationReceiptRetention)
@@ -131,8 +132,39 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 	}()
 }
 
-// Snapshot only older failures from this path set. Pending tickets, including
-// ones that fail during the reconcile, are not evidence of an older gap.
+func batchPathRepaired(result *indexer.IndexResult, path string) bool {
+	return !result.ResolutionWriteRefused && (slices.Contains(result.ReparsedFiles, path) || slices.Contains(result.EvictedFiles, path))
+}
+
+// A member leaves repair consideration once, on successful publication,
+// supersession, explicit repair or expiry. Its historical verdict is immutable.
+func (s *Server) retireBatchCandidateLocked(receipt *mutationReceipt) {
+	if !receipt.reconciled {
+		receipt.reconciled = true
+		s.batchRepairCandidates.Add(-1)
+	}
+}
+
+func (s *Server) repairBatchReceipt(prior *mutationReceipt, published uint64) {
+	if prior.sequence >= published {
+		return
+	}
+	prior.mu.Lock()
+	s.retireBatchCandidateLocked(prior)
+	prior.mu.Unlock()
+}
+
+func (s *Server) repairOlderBatchFailures(path string, published uint64) {
+	if s.batchRepairCandidates.Load() == 0 {
+		return
+	}
+	for _, prior := range s.batchReconciliationFailures([]string{path}) {
+		s.repairBatchReceipt(prior, published)
+	}
+}
+
+// Include unfinished members: an older failure may arrive after its repair.
+// A pending receipt stays visible until it actually completes.
 func (s *Server) batchReconciliationFailures(paths []string) []*mutationReceipt {
 	var failures []*mutationReceipt
 	s.mutationReceipts.Range(func(_, value any) bool {
@@ -141,9 +173,9 @@ func (s *Server) batchReconciliationFailures(paths []string) []*mutationReceipt 
 			return true
 		}
 		receipt.mu.RLock()
-		failed := !receipt.reconciled && receipt.completed && (receipt.result.Err != nil || !receipt.result.Reindexed)
+		candidate := !receipt.reconciled
 		receipt.mu.RUnlock()
-		if failed {
+		if candidate {
 			failures = append(failures, receipt)
 		}
 		return true

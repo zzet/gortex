@@ -73,6 +73,7 @@ func TestAtomicBatchACKDuringWatcherlessWarmup(t *testing.T) {
 			store := &batchWarmupGateStore{Store: graph.New(), entered: make(chan struct{}), release: release}
 			registry := testRegistry()
 			if tc.failAfterAttach {
+				registry = parser.NewRegistry()
 				registry.Register(batchFailingExtractor{languages.NewGoExtractor()})
 			}
 			mi := indexer.NewMultiIndexer(store, registry, search.NewNull(), cm, zap.NewNop())
@@ -182,6 +183,90 @@ func TestAtomicBatchACKDuringWatcherlessWarmup(t *testing.T) {
 	}
 }
 
+// The watcher has no ticket for the failed member. Hold another relation
+// tier pending: without the owning receipt the wait lasts until its deadline,
+// even though the batch already has a terminal failure.
+func TestAtomicBatchRequireFreshSeesOwnFailureWhileWatched(t *testing.T) {
+	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
+	reg := parser.NewRegistry()
+	reg.Register(batchFailingExtractor{languages.NewGoExtractor()})
+	s, root := setupTestServerWithRegistry(t, reg)
+	t.Cleanup(s.DrainBackground)
+	s.editAckMode = config.EditAckLocal
+	bad := filepath.Join(root, "main.go")
+	other := writeAtomicBatchFixture(t, root, "other.go", "package main\nfunc Other() {}\n")
+	s.SetWatcher(&watchedTierFixture{
+		mutationTestWatcher: mutationTestWatcher{reject: true},
+		paths:               map[string]indexer.MutationTierState{other: {Generation: 7}},
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	req := editOperationRequest("batch_edit", "")
+	req.Params.Arguments = map[string]any{
+		"transaction_id": "watched-owner", "format": "json", "require_fresh": true, "freshness_scope": "relations",
+		"wait_deadline": time.Now().Add(8 * time.Second).Format(time.RFC3339Nano),
+		"edits": []any{
+			map[string]any{"op": "edit_file", "path": bad, "old_string": "func helper()", "new_string": "func BrokenAfter()"},
+			map[string]any{"op": "edit_file", "path": other, "old_string": "func Other()", "new_string": "func Published()"},
+		},
+	}
+	started := time.Now()
+	reply, err := s.boundToolHandler(s.handleAtomicBatchEdit)(ctx, req)
+	require.NoError(t, err)
+	require.False(t, reply.IsError, toolResultText(reply))
+	require.Equal(t, "failed", resultJSON(t, reply)["graph_status"])
+	require.Contains(t, toolResultText(reply), "injected file extraction failure")
+	require.Less(t, time.Since(started), 4*time.Second, "the owning failure must end the wait, not the deadline")
+	require.Empty(t, s.freshnessFor(t.Context(), "relations", nil, []string{bad}).state)
+	require.Equal(t, "pending", s.freshnessFor(t.Context(), "relations", nil, []string{other}).state)
+}
+
+func TestBatchReconciliationReceiptIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		committed bool
+		batch     bool
+	}{
+		{name: "watcher_generation_zero"},
+		{name: "committed_reconcile", committed: true},
+		{name: "batch_reconcile", batch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, root := setupTestServer(t)
+			path := filepath.Join(root, "main.go")
+			s.SetWatcher(&watchedTierFixture{})
+			receipt := pendingFreshnessReceipt(s, "retained", "", path, 0)
+			if tc.committed {
+				receipt.reconcileCommitSeq = 10
+			}
+			if tc.batch {
+				receipt.batchPending = &mutationReceipt{path: path}
+				s.batchRepairCandidates.Add(1)
+			}
+			// Only active admissions, not the retained receipt map, feed a watched read.
+			require.Empty(t, s.freshnessFor(t.Context(), "relations", nil, []string{path}).state)
+			err := errors.New("failed publication")
+			completeFreshnessReceipt(receipt, indexer.MutationResult{Err: err})
+			require.Empty(t, s.laggingMutationReceipts(t.Context()))
+			require.Empty(t, s.freshnessFor(t.Context(), "relations", nil, []string{path}).state)
+			failures := s.batchReconciliationFailures([]string{path})
+			if tc.batch {
+				require.Len(t, failures, 1)
+				require.Same(t, receipt, failures[0])
+			} else {
+				require.Empty(t, failures)
+			}
+			s.resolveReindexedPathReceipts(path, map[string]struct{}{receipt.id: {}})
+			outcome := receipt.outcome(true)
+			if tc.committed || tc.batch {
+				require.ErrorIs(t, outcome.Err, err, "repair cannot rewrite exact history")
+			} else {
+				require.True(t, outcome.Reindexed, "generation zero is not a batch marker")
+			}
+		})
+	}
+}
+
 type blockedBatchAdmissionWatcher struct {
 	batchSetSchedulerSpy
 	entered chan struct{}
@@ -262,6 +347,116 @@ func (e batchFailingExtractor) Extract(path string, src []byte) (*parser.Extract
 		return nil, errors.New("injected file extraction failure")
 	}
 	return e.Extractor.Extract(path, src)
+}
+
+func TestSingleEditRepairsOnlyItsFailedBatchMember(t *testing.T) {
+	for _, backend := range []string{"registered", "standalone"} {
+		t.Run(backend, func(t *testing.T) {
+			t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
+			reg := parser.NewRegistry()
+			reg.Register(batchFailingExtractor{languages.NewGoExtractor()})
+			var s *Server
+			var root, prefix string
+			if backend == "registered" {
+				root = setupMiniRepo(t, "fixture")
+				gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: root, Name: "fixture"}}}
+				gc.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
+				require.NoError(t, gc.Save())
+				cm, err := config.NewConfigManager(gc.ConfigPath())
+				require.NoError(t, err)
+				store := graph.New()
+				mi := indexer.NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+				t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+				registerMCPFixtureRepos(t, mi, cm)
+				mi.CompleteStartupRelations()
+				s = NewServer(query.NewEngine(store), store, nil, nil, zap.NewNop(), nil, MultiRepoOptions{ConfigManager: cm, MultiIndexer: mi})
+				prefix = "fixture/"
+			} else {
+				s, root = setupTestServerWithRegistry(t, reg)
+			}
+			t.Cleanup(s.DrainBackground)
+			s.editAckMode = config.EditAckFull
+			a := writeAtomicBatchFixture(t, root, "a.go", "package main\nfunc BeforeA() {}\n")
+			b := writeAtomicBatchFixture(t, root, "b.go", "package main\nfunc BeforeB() {}\n")
+			batch, err := s.runBatchTransaction(t.Context(), []batchEditItem{
+				atomicFileEdit(a, "BeforeA", "BrokenAfter"),
+				atomicFileEdit(b, "BeforeB", "BrokenAfter"),
+			}, "two-failures")
+			require.NoError(t, err)
+			require.Equal(t, "failed", batch.GraphStatus)
+			for _, path := range []string{a, b} {
+				require.Equal(t, "failed", s.freshnessFor(t.Context(), "relations", nil, []string{path}).state)
+			}
+			req := editOperationRequest("edit_file", "")
+			req.Params.Arguments = map[string]any{"path": a, "old_string": "BrokenAfter", "new_string": "RepairedA", "format": "json"}
+			reply, err := s.handleEditFile(t.Context(), req)
+			require.NoError(t, err)
+			require.Equal(t, "fresh", resultJSON(t, reply)["graph_status"])
+			require.NotNil(t, s.graph.GetNode(prefix+"a.go::RepairedA"))
+			require.Empty(t, s.freshnessFor(t.Context(), "relations", nil, []string{a}).state)
+			require.Equal(t, "failed", s.freshnessFor(t.Context(), "relations", nil, []string{b}).state)
+			history, err := s.batchTransactionStatus(t.Context(), batch.TransactionID)
+			require.NoError(t, err)
+			require.Equal(t, "failed", history.GraphStatus)
+			for _, result := range history.Results {
+				ticket, ok := s.mutationReceiptState(result.ReindexReceipt)
+				require.True(t, ok)
+				require.ErrorContains(t, ticket.Err, "injected file extraction failure")
+			}
+		})
+	}
+}
+
+func TestBatchRepairUsesAdmissionOrderNotCompletionOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		successFirst bool
+		wantFailure  bool
+	}{
+		{name: "older_success_completes_last", successFirst: true, wantFailure: true},
+		{name: "older_failure_completes_last"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Server{}
+			path := filepath.Join(t.TempDir(), "file.go")
+			done := make(chan indexer.MutationResult, 1)
+			var success *mutationReceipt
+			admit := func() {
+				success = s.trackMutationTicket(&indexer.MutationTicket{Path: path, Generation: 42, Done: done})
+			}
+			if tc.successFirst {
+				admit()
+			}
+			failed := newMutationReceipt(path, "")
+			failed.batchPending = &mutationReceipt{path: path}
+			s.batchRepairCandidates.Add(1)
+			s.mutationReceipts.Store(failed.id, failed)
+			failure := indexer.MutationResult{Err: errors.New("batch failed")}
+			if tc.successFirst {
+				completeFreshnessReceipt(failed, failure)
+			} else {
+				admit()
+			}
+			done <- indexer.MutationResult{Reindexed: true, AppliedGeneration: 42}
+			close(done)
+			select {
+			case <-success.done:
+			case <-time.After(time.Second):
+				t.Fatal("watcher publication did not settle")
+			}
+			if !tc.successFirst {
+				require.Contains(t, s.laggingMutationReceipts(t.Context()), failed, "an in-flight receipt stays pending")
+				completeFreshnessReceipt(failed, failure)
+			}
+			_, err := s.mutationFreshnessSummaryForRepos(t.Context())
+			if tc.wantFailure {
+				require.ErrorIs(t, err, failure.Err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.ErrorIs(t, failed.outcome(true).Err, failure.Err)
+		})
+	}
 }
 
 func TestAtomicBatchWatcherlessPartialFailureAndRepair(t *testing.T) {
