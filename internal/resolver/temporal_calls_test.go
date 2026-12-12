@@ -933,3 +933,42 @@ func TestBuildConstDerefMap_AliasesFollowTheAmbiguityRule(t *testing.T) {
 		assert.Equal(t, "a", got["X"])
 	})
 }
+
+// TestBuildConstDerefMap_JavaConstantsFollowTheAmbiguityRule: two Java
+// `static final String` constants sharing a name give the name no value when
+// their literals differ, and keep it when they agree. The Java extractor emits
+// these as KindConstant nodes carrying Meta["value"]; KindField nodes with the
+// same meta take a second branch, so both kinds and a mix are covered.
+func TestBuildConstDerefMap_JavaConstantsFollowTheAmbiguityRule(t *testing.T) {
+	javaConst := func(kind graph.NodeKind, file, val string) *graph.Node {
+		return &graph.Node{
+			ID: file + "::WF", Kind: kind, Name: "WF",
+			FilePath: file, Language: "java", Meta: map[string]any{"value": val},
+		}
+	}
+	build := func(nodes ...*graph.Node) graph.Store {
+		g := graph.New()
+		for _, n := range nodes {
+			g.AddNode(n)
+		}
+		return g
+	}
+	kinds := map[string]graph.NodeKind{"constant": graph.KindConstant, "field": graph.KindField}
+
+	for name, k := range kinds {
+		t.Run(name+" with different values is dropped", func(t *testing.T) {
+			got := buildConstDerefMap(build(javaConst(k, "A.java", "a"), javaConst(k, "B.java", "b")), []string{"WF"})
+			assert.NotContains(t, got, "WF")
+		})
+		t.Run(name+" with the same value dereferences", func(t *testing.T) {
+			got := buildConstDerefMap(build(javaConst(k, "A.java", "a"), javaConst(k, "B.java", "a")), []string{"WF"})
+			assert.Equal(t, "a", got["WF"])
+		})
+	}
+
+	t.Run("constant and field with different values is dropped", func(t *testing.T) {
+		got := buildConstDerefMap(build(
+			javaConst(graph.KindConstant, "A.java", "a"), javaConst(graph.KindField, "B.java", "b")), []string{"WF"})
+		assert.NotContains(t, got, "WF")
+	})
+}
