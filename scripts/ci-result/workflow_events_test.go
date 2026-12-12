@@ -212,3 +212,73 @@ func TestCINightlyDeepRunIsScheduled(t *testing.T) {
 		t.Fatal("manual deep runs are not available")
 	}
 }
+
+type workflowStep struct {
+	Name string            `yaml:"name"`
+	ID   string            `yaml:"id"`
+	If   string            `yaml:"if"`
+	Uses string            `yaml:"uses"`
+	Run  string            `yaml:"run"`
+	With map[string]string `yaml:"with"`
+	Env  map[string]string `yaml:"env"`
+}
+
+// The indexer shards compile their test binary in a prebuild step, share it
+// before testing, and run the binary the step left. macOS logs its memory
+// around the build and the tests.
+func TestCITestJobSharesTheIndexerBinaryBeforeTesting(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflow struct {
+		Jobs map[string]struct {
+			Permissions map[string]string `yaml:"permissions"`
+			Steps       []workflowStep    `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	job := workflow.Jobs["test"]
+	// Polling this run's artifacts needs actions: read; checkout needs contents.
+	if !maps.Equal(job.Permissions, map[string]string{"contents": "read", "actions": "read"}) {
+		t.Fatalf("test job permissions = %v", job.Permissions)
+	}
+	index := func(match func(workflowStep) bool) int {
+		return slices.IndexFunc(job.Steps, match)
+	}
+	prebuild := index(func(s workflowStep) bool { return s.ID == "prebuild" })
+	upload := index(func(s workflowStep) bool { return s.If == "steps.prebuild.outputs.upload == 'true'" })
+	test := index(func(s workflowStep) bool { return s.ID == "test" })
+	if prebuild < 0 || prebuild >= upload || upload >= test {
+		t.Fatalf("want prebuild, share, test in order: %d %d %d", prebuild, upload, test)
+	}
+	if got := job.Steps[prebuild].If; got != "startsWith(matrix.partition, 'indexer:')" {
+		t.Errorf("prebuild runs outside the indexer shards: if=%q", got)
+	}
+	if job.Steps[prebuild].Env["GITHUB_TOKEN"] != "${{ github.token }}" {
+		t.Error("the prebuild step cannot list this run's artifacts without the token")
+	}
+	share := job.Steps[upload]
+	if !strings.HasPrefix(share.Uses, "actions/upload-artifact@") || share.With["path"] != "${{ steps.prebuild.outputs.dir }}" ||
+		share.With["overwrite"] != "true" || share.With["retention-days"] != "1" || share.With["if-no-files-found"] != "error" {
+		t.Errorf("share step = %+v", share)
+	}
+	if job.Steps[test].Env["TEST_PREBUILT"] != "${{ steps.prebuild.outputs.dir }}" {
+		t.Error("the test step does not run the shared binary")
+	}
+	probes := []int{}
+	for i, step := range job.Steps {
+		if strings.Contains(step.Run, "scripts/ci-memory-probe.sh") {
+			probes = append(probes, i)
+			if !strings.Contains(step.If, "runner.os == 'macOS'") {
+				t.Errorf("memory probe %q runs outside macOS: if=%q", step.Name, step.If)
+			}
+		}
+	}
+	if len(probes) != 3 || probes[0] > prebuild || probes[1] < upload || probes[1] > test || probes[2] < test ||
+		!strings.Contains(job.Steps[probes[2]].If, "always()") {
+		t.Fatalf("want memory probes before the build, after it and after the tests (even on failure): %v", probes)
+	}
+}

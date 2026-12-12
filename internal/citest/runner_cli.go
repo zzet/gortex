@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func WorkflowRows(text string, p Policy) ([]MatrixRow, error) {
@@ -76,7 +77,16 @@ func runnerOptions(root string, env []string) (RunOptions, error) {
 		}
 		workers = n
 	}
-	return RunOptions{Root: root, Env: env, Race: race == "true", Windows: isWindows, Workers: workers, Partition: envValue(env, "TEST_PARTITION"), Target: envValue(env, "TEST_TARGET")}, nil
+	var spent time.Duration
+	if value := envValue(env, "TEST_PREBUILD_SECONDS"); value != "" {
+		seconds, err := strconv.ParseFloat(value, 64)
+		if err != nil || seconds < 0 {
+			return RunOptions{}, fmt.Errorf("TEST_PREBUILD_SECONDS must be a nonnegative number")
+		}
+		spent = time.Duration(seconds * float64(time.Second))
+	}
+	return RunOptions{Root: root, Env: env, Race: race == "true", Windows: isWindows, Workers: workers, Partition: envValue(env, "TEST_PARTITION"), Target: envValue(env, "TEST_TARGET"),
+		PrebuiltDir: envValue(env, "TEST_PREBUILT"), PrebuildSpent: spent}, nil
 }
 func RunTests(ctx context.Context, root string, args, env []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("ci-test", flag.ContinueOnError)
@@ -85,6 +95,7 @@ func RunTests(ctx context.Context, root string, args, env []string, stdout, stde
 	selection := flags.String("selection", "", "validated manifest")
 	target := flags.String("target", envValue(env, "TEST_TARGET"), "native target")
 	workflow := flags.String("check-workflow", "", "validate full matrix and exit")
+	prebuilt := flags.String("prebuild", "", "compile or adopt the partition's shared test binary into this directory, then exit")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -120,6 +131,22 @@ func RunTests(ctx context.Context, root string, args, env []string, stdout, stde
 	opts, err := runnerOptions(root, env)
 	if err != nil {
 		return err
+	}
+	if *prebuilt != "" {
+		if *target == "" {
+			return fmt.Errorf("--prebuild needs --target or TEST_TARGET")
+		}
+		result, err := Prebuild(ctx, PrebuildOptions{Root: root, Partition: *part, Target: *target, Dir: *prebuilt, Race: opts.Race, Windows: opts.Windows, Env: env, Output: stdout})
+		if err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			// The test step compiles the binary itself and reports any
+			// failure with the job's usual evidence.
+			fmt.Fprintf(stdout, "prebuild: %v; the test step compiles instead\n", err)
+			result = PrebuildResult{Artifact: result.Artifact}
+		}
+		return writeStepOutputs(env, result)
 	}
 	opts.Partition = *part
 	opts.SelectionFile = *selection

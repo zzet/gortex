@@ -187,6 +187,11 @@ func assertCIWorkflowWiring(t *testing.T, input string) {
 		// The test build cache: restored everywhere, saved only from main.
 		"uses: actions/cache/restore@", "uses: actions/cache/save@",
 		"github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')",
+		// The indexer shards share one compiled test binary.
+		"go run ./scripts/ci-test --prebuild ", "TEST_PREBUILT: ${{ steps.prebuild.outputs.dir }}",
+		"TEST_PREBUILD_SECONDS: ${{ steps.prebuild.outputs.seconds }}", "name: ${{ steps.prebuild.outputs.artifact }}",
+		// The macOS memory probe.
+		"sh scripts/ci-memory-probe.sh ",
 	} {
 		if !strings.Contains(text, required) {
 			t.Errorf("workflow is missing required wiring %q", required)

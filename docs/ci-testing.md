@@ -171,6 +171,49 @@ version, `go.sum` hash and UTC date). A run that was cancelled or never reached
 the test step does not save. Pull requests restore it and never save their own,
 so PR entries cannot evict `main`'s cache.
 
+## Shared indexer test binary
+
+Both indexer shards of a target run the same test binary. Before the test
+step, each shard's **Build or adopt the shared test binary** step
+(`go run ./scripts/ci-test --prebuild <dir>`) compiles it with the flags the
+runner uses (race detector and coverage on Linux), and meanwhile lists this
+workflow run's artifacts once a minute for `test-binary-indexer-<os>`. The
+first binary ready wins:
+
+- a shard that finishes compiling uploads its binary as that artifact
+  (kept one day), then runs its tests with it;
+- a shard that finds the artifact first stops its own compile, downloads the
+  binary and runs its tests with it. A shard that starts after the other
+  shard shared its binary never compiles.
+
+Shard jobs often start minutes apart, because runners are scarce, and a
+macOS compile has taken anywhere from 7 to 40 minutes. Taking the first
+binary ready keeps one slow compile off both shards' critical path. A
+separate build job would add a serial step to every row, and a shard that
+only waits would inherit the other shard's slow compile.
+
+A binary carries a recipe next to it: package, checkout path, commit, build
+flags, the go env settings that change a binary (Go version, GOOS, GOARCH,
+cgo flags and compilers, `GOFLAGS`, `GOEXPERIMENT`) and the runner image.
+A shard adopts a binary, and the test step runs one, only when the recipe
+equals its own and the binary's SHA-256 matches. Anything else, a missing
+artifact, an API error or a failed compile in the prebuild step makes the
+test step compile the binary as before. The test job's token has
+`actions: read` to list the artifacts. The time the prebuild step took
+comes out of the test step's internal budget, as it did when the test step
+compiled.
+
+## Runner memory probe
+
+On macOS the test job logs memory before the build, after the build and
+after the tests (`scripts/ci-memory-probe.sh`): page-outs, swap-outs,
+compressions, the free-memory percentage, swap usage, `top`'s memory lines
+and the full `vm_stat`, plus `GOMAXPROCS`, `GOFLAGS` and the CPU count that
+set the build parallelism. The paging counters count since boot, so compare
+two probes of one job. macOS runners have 7 GB of memory against 16 GB on
+Linux, and the probe shows whether memory pressure explains the macOS
+compile times. It never fails the job.
+
 ## Test partitions
 
 Every target runs `indexer:1/2`, `indexer:2/2`, `mcp`, `store` and `rest`.
@@ -178,6 +221,9 @@ The default is a 35-minute internal test budget inside a 45-minute job limit.
 The two native macOS indexer shards, `indexer-race`, and `mcp` get 55 minutes
 internally and 65 minutes overall. Cold compilation can exhaust the default
 budget before watcher test discovery or leave too little time for MCP retries.
+The indexer shards compile in their prebuild step (see
+[Shared indexer test binary](#shared-indexer-test-binary)), whose time the
+test step deducts from its budget.
 On every target, `rest-cli-bench` gives `cmd/gortex` and every package under
 `bench/` a budget separate from `rest`. On Windows, `cmd/gortex` alone takes
 about seven minutes and the rest of `rest` about 26, so sharing one budget left
