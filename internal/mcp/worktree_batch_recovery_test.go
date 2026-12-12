@@ -205,7 +205,11 @@ func TestWorktreeBatchPreWriteJournalRecoversWithoutChangingDisk(t *testing.T) {
 
 func replayPreparedWorktreeBatch(t *testing.T, f *realCheckoutMutationFixture, id string) map[string]any {
 	t.Helper()
-	return lifecycleResultPayload(t, f.facade(t, f.worktree, "edit", worktreeBatchArgs(worktreeBatchChanges("New"), id)))
+	args := worktreeBatchArgs(worktreeBatchChanges("New"), id)
+	args["commit_evidence"] = "v1"
+	result := f.facade(t, f.worktree, "edit", args)
+	require.NotContains(t, result.Meta.AdditionalFields, batchHandoffMeta)
+	return lifecycleResultPayload(t, result)
 }
 
 func worktreeBatchSibling(t *testing.T, f *realCheckoutMutationFixture) string {

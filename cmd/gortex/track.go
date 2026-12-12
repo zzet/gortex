@@ -843,7 +843,7 @@ func untrackViaDaemon(cmd *cobra.Command, w io.Writer, index, target string) err
 		fmt.Fprintf(w, "[gortex] %s is already automatic; no index rows removed\n", target)
 		return nil
 	}
-	emitUntrackSummary(w, target, untrackResult{viaDaemon: true, demoted: payload.Demoted})
+	emitUntrackSummary(w, target, untrackResult{viaDaemon: true, demoted: payload.Demoted, pending: payload.Pending})
 	return nil
 }
 
@@ -855,7 +855,10 @@ type untrackResult struct {
 	configOnly bool
 	// demoted reports that the checkout kept its identity and moved to the
 	// family's automatic lane instead of being removed.
-	demoted   bool
+	demoted bool
+	// pending reports that the daemon accepted the untrack but its cleanup is
+	// still running; the repository leaves the config when it finishes.
+	pending   bool
 	repoCount int // tracked repo count *after* removal (configOnly path)
 }
 
@@ -884,6 +887,8 @@ func emitUntrackBanner(w io.Writer, target string, daemonUp bool) {
 func emitUntrackSummary(w io.Writer, target string, r untrackResult) {
 	if !progress.IsTTY(w) {
 		switch {
+		case r.pending:
+			fmt.Fprintf(w, "[gortex] untrack of %s accepted (via daemon); cleanup still running — it leaves the config when it finishes\n", target)
 		case r.demoted:
 			fmt.Fprintf(w, "[gortex] demoted %s to its family's automatic lane (via daemon)\n", target)
 		case r.viaDaemon:
@@ -896,6 +901,9 @@ func emitUntrackSummary(w io.Writer, target string, r untrackResult) {
 
 	var stats []string
 	switch {
+	case r.pending:
+		stats = append(stats, progress.Stat("via daemon", "", progress.StatGood))
+		stats = append(stats, progress.Stat("cleanup", "still running", progress.StatWarn))
 	case r.demoted:
 		stats = append(stats, progress.Stat("via daemon", "", progress.StatGood))
 		stats = append(stats, progress.Stat("served from", "the family primary", progress.StatGood))

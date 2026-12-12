@@ -110,6 +110,13 @@ func uriToSlashAbs(uri string) string {
 	if p == "" {
 		p = parsed.Opaque // tolerate `file:relative` shapes
 	}
+	// RFC 8089: `file://localhost/x` names the local /x, and any other
+	// authority is the server of a UNC path (`file://server/share/x`, as
+	// language servers on Windows report files on a network share). Dropping
+	// the host turned the latter into the unrelated local path /share/x.
+	if parsed.Host != "" && !strings.EqualFold(parsed.Host, "localhost") {
+		p = "//" + parsed.Host + p
+	}
 	if len(p) >= 3 && p[0] == '/' && isDriveLetter(p[1]) && p[2] == ':' {
 		p = p[1:] // /C:/repo -> C:/repo
 	}
