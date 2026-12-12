@@ -197,8 +197,9 @@ func doctorAgentProbes(home string) []agentProbe {
 				// Deny-posture installs never expect PostToolUse context
 				// injections (its matcher only watches Gortex tools); the
 				// flag keeps Diagnose from warning on that steady state.
-				postToolUseDeny: state.PostToolUseDenyPosture,
-				adoption:        doctor.ScanClaudeSessions(doctor.ClaudeHome(), since, 10),
+				postToolUseDeny:    state.PostToolUseDenyPosture,
+				stopDiagnosticsOff: hooks.IsStopDiagnosticsOff(claudecode.UserSettingsEnv(home, hooks.StopDiagnosticsEnvVar)),
+				adoption:           doctor.ScanClaudeSessions(doctor.ClaudeHome(), since, 10),
 			}, activity, now)
 		}},
 		{agent: copilotcli.Name, run: func(since time.Time, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
@@ -364,6 +365,7 @@ type agentRuntimeInput struct {
 	hookEvents          []string
 	install             doctorAgentInstall
 	postToolUseDeny     bool
+	stopDiagnosticsOff  bool
 	requiresTrust       bool
 	trustRemedy         string
 	hooksDisabledRemedy string
@@ -393,6 +395,7 @@ func buildAgentRuntime(in agentRuntimeInput, activity hooks.EffectivenessSummary
 		Agent:                  in.agent,
 		Configured:             in.install.Hooks,
 		PostToolUseDenyPosture: in.postToolUseDeny,
+		StopDiagnosticsOff:     in.stopDiagnosticsOff || hooks.StopDiagnosticsDisabled(),
 		RequiresTrust:          in.requiresTrust,
 		TrustRemedy:            in.trustRemedy,
 		HooksDisabled:          in.install.HooksDisabled,

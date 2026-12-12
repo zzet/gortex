@@ -492,6 +492,7 @@ What is **not** covered:
 | AL (Business Central) | `.al` | Tables, pages, codeunits, procedures |
 | Assembly | `.asm`, `.s`, `.S`, `.nasm`, `.masm`, `.inc`, `.a65` | Labels as functions; `call` / `jsr` / `bl` / `jmp` as edges; NASM/MASM/GAS/WLA-DX/CA65/ARM |
 | Shaders | `.glsl`, `.vert`, `.frag`, `.hlsl`, `.compute` | Functions, uniforms, `#include` |
+| Metal Shading Language | `.metal` | C++ extractor (language `cpp`): functions, including `[[stitchable]]` / `[[kernel]]` and `kernel` / `vertex` / `fragment` entry points, structs, `#include`, calls |
 
 ## Extension collisions
 
