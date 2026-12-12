@@ -55,6 +55,8 @@ type Message struct {
 type ToolSpec struct {
 	Name        string
 	Description string
+	// Params maps each argument name to its JSON Schema. Optional.
+	Params map[string]any
 }
 
 // JSONShape names the structured-output schema a provider must enforce
