@@ -195,6 +195,9 @@ func (s *Store) reclaimWALPressureResetOnce(ctx context.Context, ckptDB *sql.DB,
 		return fmt.Errorf("%w: %w", errWALPressureHold, err)
 	}
 	held := time.Now()
+	if res.completionAt == 0 {
+		res.completionAt = held.UnixNano()
+	}
 	writer := newWALReclaimWriterCredit(s, held)
 	writer.result = res
 	adaptiveCopy := false

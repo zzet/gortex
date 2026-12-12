@@ -698,8 +698,9 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 	// an edit starts. A positively above-pressure WAL/request qualifies the
 	// bounded pressure class even when it starts in an idle gap; later edits
 	// must not withdraw the completion needed to keep the log bounded.
-	// Hard-cap qualification still requires a busy lane and its spacing gate;
-	// bulk lease overrides retain their distinct yielding policy below hard cap.
+	// Hard-cap qualification still requires a busy lane and its spacing gate.
+	// At the bulk ceiling, a busy lane may use the short pressure reset without
+	// granting the longer bulk completion hold or hard-cap privileges.
 	policy := checkpointYieldsToCycle
 	laneBusy := s.cycleYieldEnabled() && s.buildLaneBusy()
 	hardCap, pressure := false, false
@@ -754,8 +755,12 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		if cfg.ceilingBytes <= 0 || size < cfg.ceilingBytes || !s.leaseOverrideDue(time.Now()) {
 			return walReclaimResult{outcome: walReclaimSkipped, reason: "checkpoint_lease"}
 		}
-		leasePolicy := checkpointOverridesLease // yields to edit cycles
-		if hardCap {
+		// In an idle gap, retain the cancellable bulk completion policy. If
+		// the lane is already busy, an over-ceiling log needs both permissions:
+		// access to the pinned connection and the short pressure reset.
+		pressure = pressure && s.buildLaneBusy()
+		leasePolicy := checkpointOverridesLease
+		if hardCap || pressure {
 			leasePolicy = checkpointOverridesLeaseAndCycle
 		}
 		attempt, berr = s.beginCheckpointAttempt(leasePolicy, true)
@@ -767,9 +772,6 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 			return walReclaimResult{outcome: walReclaimSkipped, reason: "checkpoint_in_flight"}
 		}
 		leaseOverride = true
-		// A bulk lease override retains its existing yielding policy unless
-		// the independently qualified hard-cap class also overrides the lane.
-		pressure = false
 		s.walReclaim.cycle.leaseOverrides.Add(1)
 		log.Printf("store_sqlite: wal reclaim running inside a bulk window reason=wal_ceiling wal_bytes=%d ceiling=%d", size, cfg.ceilingBytes)
 	} else if berr != nil {
@@ -823,7 +825,7 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 	policyBefore := s.walReclaimPolicyBytesFor(fileBefore)
 	res = walReclaimResult{
 		attempt: attempt, bytesBefore: fileBefore, leaseOverride: leaseOverride, began: true,
-		copy: attempt.copy, pressure: pressure, hardCap: hardCap, bulkCompletion: leaseOverride, bound: bound,
+		copy: attempt.copy, pressure: pressure, hardCap: hardCap, bulkCompletion: leaseOverride && !pressure, bound: bound,
 		lastResort: lastResortMark > 0 && policyBefore >= lastResortMark && !bound,
 	}
 	// Nothing in the log and nothing to shrink: never touch the writer.

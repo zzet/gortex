@@ -21,21 +21,13 @@ import (
 // holds the build lane. So, once the daemon installs a build-lane predicate
 // (SetBuildLaneBusy):
 //
-//   - no background checkpoint attempt starts while the lane is held; the
-//     loops retry at their next poll, which lands in an idle window;
-//   - an attempt already running when a cycle takes the lane is cancelled
-//     (cause errWALCheckpointYieldedToCycle) within
-//     walCheckpointCycleYieldPoll: its PASSIVE or TRUNCATE is interrupted, a
-//     reader wait ends, the writer is released;
-//   - deferral is bounded for the PASSIVE loop only: once it has been kept
-//     off the lane for walCheckpointMaxCycleDeferral and the WAL is above its
-//     pressure threshold, ONE PASSIVE runs anyway, without yielding, so a lane
-//     that never goes idle cannot grow the log without backfill. The reclaim
-//     (whose reset takes the writer and a TRUNCATE) does not run during a
-//     cycle either — unless the -wal file is over the WAL ceiling
-//     (walReclaimCeilingFactor × the reclaim threshold, never below
-//     walReclaimCeilingFloor): then one attempt runs despite the lane, bounded
-//     by the writer-hold cap rather than the lane, and logs reason=wal_ceiling.
+//   - ordinary checkpoint attempts do not start while the lane is held and
+//     yield when a cycle starts (cause errWALCheckpointYieldedToCycle);
+//   - periodic PASSIVE waits for an idle lane; reclaim handles sustained
+//     WAL pressure;
+//   - reclaim can run through a busy lane under its pressure or hard-cap
+//     policy. Inside a generation bulk window it must also qualify to override
+//     the checkpoint lease.
 //
 // Nothing else changes: the open-read gate, TRUNCATE-first, the writer hold
 // cap and the bulk-lease coordination behave exactly as before whenever the
@@ -54,10 +46,9 @@ var (
 	// walCheckpointCycleYieldPoll is how often a running background attempt
 	// checks the build lane.
 	walCheckpointCycleYieldPoll = 20 * time.Millisecond
-	// defaultWALCheckpointMaxCycleDeferral bounds how long the PASSIVE loop
-	// may be kept off a busy lane before one attempt runs anyway (when the
-	// WAL is above its threshold). Override with
-	// GORTEX_SQLITE_WAL_CHECKPOINT_CYCLE_DEFER_MS (0 disables the yield).
+	// defaultWALCheckpointMaxCycleDeferral enables cycle yielding by default.
+	// GORTEX_SQLITE_WAL_CHECKPOINT_CYCLE_DEFER_MS=0 disables it; a positive
+	// value does not force a periodic PASSIVE through a busy lane.
 	defaultWALCheckpointMaxCycleDeferral = 2 * time.Minute
 )
 
@@ -71,17 +62,13 @@ const (
 	// checkpointYieldsToCycle: refused while the lane is held, cancelled when
 	// a cycle takes it.
 	checkpointYieldsToCycle checkpointCyclePolicy = iota
-	// checkpointIgnoresCycle: ignores the lane — the bounded-deferral PASSIVE,
-	// and a reclaim over the WAL ceiling (still under the writer-hold cap and
-	// the open-read gate).
+	// checkpointIgnoresCycle ignores the lane but not a generation lease.
 	checkpointIgnoresCycle
-	// checkpointOverridesLease: the reclaim over the WAL ceiling while a
-	// generation bulk window holds the checkpoint lease. It ignores the lease
-	// and the lane (never another attempt in flight), runs under the
-	// writer-hold cap, and is rate-limited (walReclaimLeaseOverrideSpacing).
+	// checkpointOverridesLease ignores a generation lease but still yields
+	// to the lane.
 	checkpointOverridesLease
-	// checkpointOverridesLeaseAndCycle: the lease override over the WAL hard
-	// cap, which also ignores the lane (see reclaimWALAttempt).
+	// checkpointOverridesLeaseAndCycle ignores both the lease and the lane
+	// for pressure or hard-cap attempts admitted at the bulk ceiling.
 	checkpointOverridesLeaseAndCycle
 )
 
@@ -203,12 +190,8 @@ type cycleDeferral struct {
 	logged bool      // the episode's deferral line was written
 }
 
-// decide reports whether the loop's due attempt may run now and, if so,
-// whether it is the forced one. overThreshold is consulted only once the bound
-// has passed.
-// While a cycle holds the lane nothing runs, however long the deferral: a
-// background PASSIVE's CPU would come out of the edit. A lane that never goes
-// idle is bounded by the reclaim's hard cap instead (wal_reclaim.go).
+// decide admits a periodic PASSIVE only while the lane is idle. It never
+// forces a checkpoint during a busy lane; reclaim handles sustained pressure.
 func (d *cycleDeferral) decide(now time.Time, busy bool, maxDeferral time.Duration, overThreshold func() bool) (run, forced bool) {
 	if !busy {
 		return true, false
