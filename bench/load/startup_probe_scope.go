@@ -62,15 +62,22 @@ type startupScopeObserver struct {
 	serving     context.Context
 	stopServing context.CancelFunc
 	workers     sync.WaitGroup
+	// deadline bounds the MCP captures: from the serving marker for the
+	// burst, and from the early Grep's return for its health readback.
+	deadline time.Duration
 }
 
-func startStartupScopeObserver(ctx context.Context, p *privateRun, probe *startupProbe, started time.Time) *startupScopeObserver {
+// A deadline of zero selects startupScopeDeadline.
+func startStartupScopeObserver(ctx context.Context, p *privateRun, probe *startupProbe, started time.Time, deadline time.Duration) *startupScopeObserver {
+	if deadline <= 0 {
+		deadline = startupScopeDeadline
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	serving, stopServing := context.WithCancel(ctx)
 	primary := p.Repos[0]
 	_, symbol, _ := strings.Cut(primary.Corpus.Symbol, "::")
 	s := &startupScopeObserver{
-		ctx: ctx, cancel: cancel, serving: serving, stopServing: stopServing,
+		ctx: ctx, cancel: cancel, serving: serving, stopServing: stopServing, deadline: deadline,
 		probe: probe, cwd: probeCWD{Role: "primary", Dir: primary.Path, File: primary.File},
 		evidence: startupScopeEvidence{Root: primary.Path, Socket: p.Socket, PID: p.process.Process.Pid,
 			Stderr: filepath.Base(p.stderr.Name()), File: primary.File, Pattern: regexp.QuoteMeta(symbol)},
@@ -86,8 +93,8 @@ func startStartupScopeObserver(ctx context.Context, p *privateRun, probe *startu
 // at readiness can still be running then (#2136). Canceling it would kill the
 // hook and lose the readiness side of the evidence, so close stops only the
 // open-ended serving wait and lets every bounded call return its answer: the
-// Grep hooks within startupCallTimeout, the MCP captures within
-// startupScopeDeadline.
+// Grep hooks within startupCallTimeout, the MCP captures within the
+// observer's deadline.
 func (s *startupScopeObserver) close() {
 	s.stopServing()
 	s.workers.Wait()
@@ -101,7 +108,7 @@ func (s *startupScopeObserver) observeServing(stderr *os.File, started time.Time
 		return
 	}
 	s.evidence.Serving, s.evidence.ServingAt = raw, at
-	ctx, cancel := context.WithDeadline(s.ctx, at.Add(startupScopeDeadline))
+	ctx, cancel := context.WithDeadline(s.ctx, at.Add(s.deadline))
 	defer cancel()
 	legacy := []request{
 		{Tool: "index_health"},
@@ -154,7 +161,7 @@ func (s *startupScopeObserver) observeEarlyGrep() {
 	grepReturned := time.Now()
 	// The first ready poll is an upper bound. A separate matching loading
 	// answer after Grep exits can establish that it actually ran while loading.
-	ctx, cancel := context.WithTimeout(s.ctx, startupScopeDeadline)
+	ctx, cancel := context.WithTimeout(s.ctx, s.deadline)
 	defer cancel()
 	s.evidence.EarlyGrepHealth = s.capture(ctx, "core", "defer", "initialize", []request{{Tool: "index_health"}}, grepReturned)
 }
