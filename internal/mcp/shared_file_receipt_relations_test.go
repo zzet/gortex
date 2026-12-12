@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,13 +51,44 @@ type sharedReceiptOffer struct {
 // This observer forwards admission unchanged. The actual request context binds
 // one offered write to its own production ticket, never the latest path ticket.
 // When relations is set, it also records the watcher snapshots the server reads.
+// It remembers the source-event callback in effect so a test can deliver a
+// notification exactly as the native watcher would, and runs an optional
+// test-armed hook on the server's tier lookups.
 type sharedReceiptWatcher struct {
 	*indexer.Watcher
 	relations *relationGenerationWitness
+	sourceMu  sync.Mutex
+	source    func(string)
+	tierHook  atomic.Pointer[func(string)]
 }
 
 func (w *sharedReceiptWatcher) TierPaths() map[string]indexer.MutationTierState {
 	return w.relations.observe(w.Watcher.TierPaths())
+}
+
+func (w *sharedReceiptWatcher) OnSourceEvent(cb func(string)) {
+	w.sourceMu.Lock()
+	w.source = cb
+	w.sourceMu.Unlock()
+	w.Watcher.OnSourceEvent(cb)
+}
+
+// deliverSourceEvent invokes the callback a native notification for path
+// would invoke: the server's invalidation, or a test hold installed over it.
+func (w *sharedReceiptWatcher) deliverSourceEvent(path string) {
+	w.sourceMu.Lock()
+	cb := w.source
+	w.sourceMu.Unlock()
+	if cb != nil {
+		cb(path)
+	}
+}
+
+func (w *sharedReceiptWatcher) TierState(path string) indexer.MutationTierState {
+	if hook := w.tierHook.Load(); hook != nil {
+		(*hook)(path)
+	}
+	return w.Watcher.TierState(path)
 }
 
 func (w *sharedReceiptWatcher) EnqueueToolMutation(ctx context.Context, path string) (*indexer.MutationTicket, error) {

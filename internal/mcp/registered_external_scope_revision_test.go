@@ -95,8 +95,11 @@ func (s *externalRevisionScopeStore) observation() externalScopeObservation {
 // the real SQL scope reject its bundle while current file facts stay separate.
 func TestRegisteredExternalScopeRevisionKeepsOnlyCheckedLocalFileRows(t *testing.T) {
 	for _, tool := range []string{"get_editing_context", "get_file_summary"} {
-		for _, transition := range []string{"revision_only", "unchanged_scope", "source_event", "unchecked_eviction", "canonical_no_projection", "unknown_scope_error", "cancelled_scope"} {
-			t.Run(tool+"/"+transition, func(t *testing.T) {
+		// cancelled_scope/unbounded repeats the cancellation with the per-call
+		// deadline switched off, so no hang firewall races the handler's reply.
+		for _, name := range []string{"revision_only", "unchanged_scope", "source_event", "unchecked_eviction", "canonical_no_projection", "unknown_scope_error", "cancelled_scope", "cancelled_scope/unbounded"} {
+			t.Run(tool+"/"+name, func(t *testing.T) {
+				transition, firewall, _ := strings.Cut(name, "/")
 				selectedProjectionRegistry(t)
 				require.True(t, tokens.EncoderReady())
 				root := t.TempDir()
@@ -228,6 +231,12 @@ func TestRegisteredExternalScopeRevisionKeepsOnlyCheckedLocalFileRows(t *testing
 					s.EnsureToolPromotedForSession(caller, tool)
 					frame, marshalErr := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": map[string]any{"path": "main.go", "format": "json"}}})
 					require.NoError(t, marshalErr)
+					if firewall == "unbounded" {
+						// A supported configuration: with no per-call deadline the
+						// handler runs inline, and its in-band reply is the only
+						// envelope the caller can receive.
+						t.Setenv(ToolCallTimeoutEnv, "off")
+					}
 					reply := s.MCPServer().HandleMessage(WithAuthorizedToolCall(caller, tool), frame)
 					raw, marshalErr := json.Marshal(reply)
 					require.NoError(t, marshalErr)

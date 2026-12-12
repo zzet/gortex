@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -701,12 +702,12 @@ func TestSharedReceiptRegisteredRefusalAndVerifiedFollowup(t *testing.T) {
 				backend:  f.server.graph.(*projectionRetirementCoreOnlyStore).Store.(projectionStore),
 				key:      pathkey.MutationKey(path),
 			}
+			watcher, ok := f.server.currentWatcher().(*sharedReceiptWatcher)
+			require.True(t, ok)
 			var releaseSourceEvents func()
 			if reason == "newer_physical_owner" {
 				// The owner-fence witness isolates B's real physical publish
 				// from native invalidation that can mark A suspect first.
-				watcher, ok := f.server.currentWatcher().(*sharedReceiptWatcher)
-				require.True(t, ok)
 				releaseSourceEvents = holdSharedReceiptFixtureSourceEvents(t, watcher, retirement.registry, path)
 			}
 			original := &sharedReceiptOffer{agent: 0, ordinal: 0, population: "loaded", ticket: make(chan *indexer.MutationTicket, 1)}
@@ -715,20 +716,48 @@ func TestSharedReceiptRegisteredRefusalAndVerifiedFollowup(t *testing.T) {
 			ackOwner := liveEntry(pendingFileProjections, path)
 			require.NotNil(t, ackOwner)
 			require.Positive(t, ackOwner.sourceCommitSeq)
+			// The edit's own write produces native source notifications, and
+			// their delivery is asynchronous: on some platforms one lands
+			// while the first caller read is already selecting the ACK owner.
+			// Deliver exactly one there, through the callback a native event
+			// uses. The checked-read observer runs just before the read tests
+			// the owner for suspicion; the next watcher tier lookup on the
+			// request path is the caught-up retirement check, after that test
+			// and before the owner is retained.
+			var injected atomic.Int32
+			lateSourceEvent := checkedProjectionReadObserver(func(_ context.Context, selected *projectionEntry) {
+				if selected != ackOwner || selected.suspect.Load() {
+					return
+				}
+				var once sync.Once
+				hook := func(tierPath string) {
+					if pathkey.MutationKey(tierPath) != ackOwner.key {
+						return
+					}
+					once.Do(func() {
+						injected.Add(1)
+						watcher.deliverSourceEvent(path)
+					})
+				}
+				watcher.tierHook.CompareAndSwap(nil, &hook)
+			})
 			var peer *sharedReceiptOffer
 			var allowance *projectedSourceAllowance
 			var onOwner func(func()) bool
 			leaf, ok := f.server.facades.legacy("get_callers")
 			require.True(t, ok)
 			f.server.addTool(leaf.tool, func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
-				result, err := leaf.handler(ctx, req)
-				if offer, _ := ctx.Value(sharedReceiptOfferKey{}).(*sharedReceiptOffer); offer != original || allowance != nil {
-					return result, err
+				offer, _ := ctx.Value(sharedReceiptOfferKey{}).(*sharedReceiptOffer)
+				if offer != original || allowance != nil {
+					return leaf.handler(ctx, req)
 				}
+				result, err := leaf.handler(context.WithValue(ctx, checkedProjectionReadObserverKey{}, lateSourceEvent), req)
+				watcher.tierHook.Store(nil)
 				if !onOwner(func() {
 					require.NoError(t, err)
 					require.NotNil(t, result)
-					require.False(t, result.IsError)
+					require.Equal(t, int32(1), injected.Load(), "one native source event must land inside the first read's owner selection; none can if an earlier notification already marked the ACK owner suspect")
+					require.False(t, result.IsError, resultText(result))
 					require.True(t, f.server.hasRequestProjectionFact(ctx, "main.go"))
 					// The real watcher can mark this physical owner suspect. A
 					// checked read-built copy can retain the same ACK bytes.
