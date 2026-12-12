@@ -321,32 +321,43 @@ func repoRelativeForOwnership(raw, repoRoot string) string {
 // named. ok is false when the session cannot be identified, when the answer
 // names no absolute tree, or when the write log was capped and holds none of
 // them: the caller then cannot rule out a write the diff would report.
-func writesInDiffedRepo(scope sessionScope, changes *changeSet) (files []string, ok bool) {
+func writesInDiffedRepo(scope sessionScope, changes *changeSet) (written attribution, ok bool) {
 	if changes == nil || strings.TrimSpace(scope.SessionID) == "" {
-		return nil, false
+		return attribution{}, false
 	}
 	st := loadSessionState(scope.SessionID)
 	if len(st.WrittenPaths) == 0 {
-		return nil, true
+		return attribution{Attributed: true}, true
 	}
 	// Only the daemon's echo: with no file list to intersect, a cwd-derived
 	// guess at the tree is exactly what #1655 showed cannot be made safe.
 	repoRoot := strings.TrimSpace(changes.RepoRoot)
 	if repoRoot == "" || !filepath.IsAbs(repoRoot) {
-		return nil, false
+		return attribution{}, false
 	}
-	seen := make(map[string]bool, len(st.WrittenPaths))
+	byMain, bySubagent := make(map[string]bool), make(map[string]bool)
+	var files []string
 	for _, raw := range st.WrittenPaths {
-		if rel := repoRelativeForOwnership(raw, repoRoot); rel != "" && !seen[rel] {
-			seen[rel] = true
+		rel := repoRelativeForOwnership(raw, repoRoot)
+		if rel == "" {
+			continue
+		}
+		if !byMain[rel] && !bySubagent[rel] {
 			files = append(files, rel)
 		}
+		main, subagent := st.writersOf(raw)
+		byMain[rel] = byMain[rel] || main
+		bySubagent[rel] = bySubagent[rel] || subagent
 	}
 	if len(files) == 0 && st.WrittenPathsTruncated {
-		return nil, false
+		return attribution{}, false
 	}
 	sort.Strings(files)
-	return files, true
+	written = attribution{Attributed: true, Capped: st.WrittenPathsTruncated}
+	for _, f := range files {
+		written.addOwned(f, byMain[f], bySubagent[f])
+	}
+	return written, true
 }
 
 // attribution is the resolved ownership view of one detect_changes result.
@@ -362,6 +373,24 @@ type attribution struct {
 	SharedFiles   []string
 	Unattributed  []string
 	Capped        bool
+}
+
+// addOwned appends file to OwnedFiles and, by who wrote it, to SubagentFiles
+// or SharedFiles.
+func (a *attribution) addOwned(file string, main, subagent bool) {
+	a.OwnedFiles = append(a.OwnedFiles, file)
+	switch {
+	case subagent && main:
+		a.SharedFiles = append(a.SharedFiles, file)
+	case subagent:
+		a.SubagentFiles = append(a.SubagentFiles, file)
+	}
+}
+
+// writersOf reports which agents wrote a WrittenPaths entry.
+func (st *sessionState) writersOf(raw string) (main, subagent bool) {
+	mainToo, subagent := st.SubagentPaths[raw]
+	return !subagent || mainToo, subagent
 }
 
 // mainFiles returns the OwnedFiles only the main agent wrote.
@@ -409,13 +438,9 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 	byMain, bySubagent := make(map[string]bool), make(map[string]bool)
 	own := func(key, raw string) {
 		owned[key] = true
-		mainToo, subagent := st.SubagentPaths[raw]
-		if subagent {
-			bySubagent[key] = true
-		}
-		if !subagent || mainToo {
-			byMain[key] = true
-		}
+		main, subagent := st.writersOf(raw)
+		byMain[key] = byMain[key] || main
+		bySubagent[key] = bySubagent[key] || subagent
 	}
 	for _, raw := range st.WrittenPaths {
 		rel := repoRelativeForOwnership(raw, repoRoot)
@@ -443,13 +468,7 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 			result.Unattributed = append(result.Unattributed, original)
 			continue
 		}
-		result.OwnedFiles = append(result.OwnedFiles, original)
-		switch {
-		case bySubagent[key] && byMain[key]:
-			result.SharedFiles = append(result.SharedFiles, original)
-		case bySubagent[key]:
-			result.SubagentFiles = append(result.SubagentFiles, original)
-		}
+		result.addOwned(original, byMain[key], bySubagent[key])
 	}
 	sort.Strings(result.OwnedFiles)
 	sort.Strings(result.SubagentFiles)
