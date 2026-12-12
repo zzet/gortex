@@ -7791,6 +7791,7 @@ type incrementalPathMode struct {
 	publication            *PublicationStamps
 	pointPublicationTarget string // optional exact graph path for observed ownership
 	readRepair             *ReadRepairObservation
+	sourceEditReads        *repositorySourceEditReads
 	relationsRead          *relationsReadFrontier // optional point-only validated read coverage
 	onRelations            func(bool)             // file publication complete; true means the owned rebind was refused
 	onRepairedFiles        func(absPaths []string, all bool)
