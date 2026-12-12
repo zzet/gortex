@@ -22,6 +22,7 @@ func GortexChainTools(b llm.Backend, scope llm.Scope) []Tool {
 		Tool{
 			Name:        "contracts",
 			Description: `Find HTTP/gRPC/topic API contracts across all repos. args: {"role":"consumer|provider","method":"GET|POST|...","path":"/v1/stats"} — at least one arg required. Returns {"contracts":[{"type":...,"role":...,"repo":...,"method":...,"path":...,"file":...,"symbol_id":...}]}. Use to find producer↔consumer pairs by matching the same path.`,
+			Params:      stringParams("role", "type", "method", "path"),
 			Run: func(args map[string]any) (string, error) {
 				role, _ := args["role"].(string)
 				typ, _ := args["type"].(string)
@@ -43,6 +44,7 @@ func GortexChainTools(b llm.Backend, scope llm.Scope) []Tool {
 		Tool{
 			Name:        "get_dependencies",
 			Description: `Find what a symbol calls / imports / references (forward). args: {"id":"<symbol id>"}. Returns {"deps":[{"id":...,"kind":"calls|imports|references","file":...,"repo":...}]}. Use after picking a handler symbol to find downstream functions across repos.`,
+			Params:      stringParams("id"),
 			Run: func(args map[string]any) (string, error) {
 				id, _ := args["id"].(string)
 				if id == "" {
@@ -69,6 +71,7 @@ func GortexTools(b llm.Backend, scope llm.Scope) []Tool {
 		{
 			Name:        "search_symbols",
 			Description: `Fuzzy-find symbols across the indexed graph. args: {"query":"<symbol name or keywords>"}. Returns {"matches":[{"id":...,"kind":...,"path":...,"line":...,"repo":...}]}.`,
+			Params:      stringParams("query"),
 			Run: func(args map[string]any) (string, error) {
 				q, _ := args["query"].(string)
 				if q == "" {
@@ -90,6 +93,7 @@ func GortexTools(b llm.Backend, scope llm.Scope) []Tool {
 		{
 			Name:        "get_callers",
 			Description: `List functions that call a symbol id. args: {"id":"<symbol id from search_symbols>"}. Returns {"callers":[{"id":...,"file":...,"repo":...}]}.`,
+			Params:      stringParams("id"),
 			Run: func(args map[string]any) (string, error) {
 				id, _ := args["id"].(string)
 				if id == "" {
@@ -104,4 +108,12 @@ func GortexTools(b llm.Backend, scope llm.Scope) []Tool {
 			},
 		},
 	}
+}
+
+func stringParams(names ...string) map[string]any {
+	out := make(map[string]any, len(names))
+	for _, n := range names {
+		out[n] = map[string]any{"type": "string"}
+	}
+	return out
 }
