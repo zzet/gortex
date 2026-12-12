@@ -420,6 +420,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	}
 	warmupTask := newDaemonWarmup(cmd.Context())
 	defer warmupTask.cancel()
+	installLazyIndexBuildHold(state.graph, warmupTask)
 	compactionTask := newDaemonWarmup(cmd.Context())
 	defer compactionTask.cancel()
 	// catchupTask retries a failed startup resolve. It is separate from the
