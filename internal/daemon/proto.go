@@ -446,6 +446,12 @@ type StatusResponse struct {
 	// listener (via the GORTEX_DAEMON_PPROF_ADDR env var). Empty
 	// string means pprof is not enabled on this daemon.
 	PProfAddr string `json:"pprof_addr,omitempty"`
+	// KillAtArmed is the phase the crash-recovery test seam is armed for
+	// (GORTEX_TEST_KILL_AT in the daemon's start environment). A daemon
+	// armed by accident stops work when it reaches that phase, so status
+	// shows it. Empty on every normal daemon. Display only: nothing arms
+	// the seam through the control protocol.
+	KillAtArmed string `json:"kill_at_armed,omitempty"`
 	// Ready is false while the daemon is still loading the snapshot and
 	// resolving references in the background. It flips true once references
 	// are resolved and the graph is queryable — which can be well before
