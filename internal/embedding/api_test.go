@@ -721,3 +721,76 @@ func TestTruncateEmbedInputs(t *testing.T) {
 	assert.Equal(t, strings.Repeat("a", maxEmbedInputBytes-1), truncateEmbedInputs([]string{multibyte})[0],
 		"truncation must drop a partial UTF-8 rune")
 }
+
+// TestAPIProvider_ConcurrentLearnsDimsRaceFree drives many concurrent embeds
+// against a provider whose width is unknown (dims 0), so every worker tries to
+// record the learned width at once. Run under -race this fails if the write is
+// not synchronised. A barrier in the handler holds every request in flight
+// until all have arrived, so the responses (and the writes) overlap.
+func TestAPIProvider_ConcurrentLearnsDimsRaceFree(t *testing.T) {
+	const workers = 16
+	vec := []float32{1, 2, 3, 4, 5}
+
+	for _, tc := range []struct {
+		name   string
+		path   string
+		encode func(w http.ResponseWriter)
+	}{
+		{"openai", "", func(w http.ResponseWriter) {
+			_ = json.NewEncoder(w).Encode(openAIResponse{
+				Data: []openAIEmbedding{{Embedding: vec, Index: 0}},
+			})
+		}},
+		{"ollama", "/api/embed", func(w http.ResponseWriter) {
+			_ = json.NewEncoder(w).Encode(ollamaResponse{Embeddings: [][]float32{vec}})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Barrier: released by the last arrival, or after a timeout /
+			// client cancel, so the test can never hang.
+			var arrivals atomic.Int64
+			release := make(chan struct{})
+			var once sync.Once
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if arrivals.Add(1) >= workers {
+					once.Do(func() { close(release) })
+				}
+				select {
+				case <-release:
+				case <-time.After(2 * time.Second):
+				case <-r.Context().Done():
+				}
+				w.Header().Set("Content-Type", "application/json")
+				tc.encode(w)
+			}))
+			defer srv.Close()
+
+			p := NewAPIProvider(srv.URL+tc.path, "m")
+			require.Equal(t, 0, p.Dimensions(), "width must start unknown")
+
+			var wg sync.WaitGroup
+			errs := make(chan error, workers)
+			for i := 0; i < workers; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					var err error
+					_ = p.Dimensions() // concurrent reader vs. the writers
+					if i%2 == 0 {
+						_, err = p.EmbedBatch(context.Background(), []string{"x"})
+					} else {
+						_, err = p.Embed(context.Background(), "x")
+					}
+					_ = p.Dimensions()
+					errs <- err
+				}(i)
+			}
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, len(vec), p.Dimensions())
+		})
+	}
+}

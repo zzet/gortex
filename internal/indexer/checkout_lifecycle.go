@@ -350,6 +350,7 @@ type CheckoutLifecycle struct {
 	deferredRetirementActive      int64
 	deferredRetirementActiveSince time.Time
 	deferredRetirementPicks       int
+	deferredRetirementShapes      map[int64]store_sqlite.RetirementCandidateShape
 	// retirementIdleBurst replaces deferredRetirementIdleBurstDuration when
 	// positive (test seam: a drain of many bursts at fixture scale), and
 	// retirementBurst replaces deferredRetirementBurstDuration (test seam: the

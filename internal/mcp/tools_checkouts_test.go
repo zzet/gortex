@@ -1020,3 +1020,28 @@ func TestListCheckoutsRejectsUnknownAndConflictingArguments(t *testing.T) {
 	})
 	require.False(t, okRes.IsError, "universal args must remain accepted: %+v", okRes.Content)
 }
+
+// An untrack whose cleanup saga is still running must say so: the repository
+// stays in the config until the saga finishes, and nothing was counted yet.
+func TestUntrackResultPayloadReportsPendingCleanup(t *testing.T) {
+	pending := untrackResultPayload("untracked", indexer.UntrackResult{
+		Prefix: "repo", Plan: indexer.UntrackPlanForget, Pending: true,
+	})
+	assert.Equal(t, "untracking", pending["status"])
+	assert.Equal(t, true, pending["pending"])
+	assert.NotContains(t, pending, "transition_id")
+
+	demoting := untrackResultPayload("untracked", indexer.UntrackResult{
+		Prefix: "repo@wt", Plan: indexer.UntrackPlanDemote, Pending: true, TransitionID: "tr-1",
+	})
+	assert.Equal(t, "tr-1", demoting["transition_id"])
+
+	forgetting := untrackResultPayload("forgotten", indexer.UntrackResult{
+		Prefix: "repo", Plan: indexer.UntrackPlanForget, Pending: true,
+	})
+	assert.Equal(t, "forgetting", forgetting["status"])
+
+	done := untrackResultPayload("untracked", indexer.UntrackResult{Prefix: "repo", Plan: indexer.UntrackPlanForget})
+	assert.Equal(t, "untracked", done["status"])
+	assert.NotContains(t, done, "pending")
+}

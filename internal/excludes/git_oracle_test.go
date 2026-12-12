@@ -48,6 +48,7 @@ func TestGitIgnoreOracle(t *testing.T) {
 		{name: "spaces", root: "dir/   \n!dir/keep.go   \nspace\\ \n", paths: []string{"dir/", "dir/keep.go", "space ", "space", "open/a.go"}},
 		{name: "case", root: "Dir/\n!dir/keep.go\n", paths: []string{"Dir/keep.go", "dir/keep.go", "other/Dir/a.go"}},
 		{name: "source_precedence", root: "keep.go\n", excludes: []string{"!keep.go"}, paths: []string{"keep.go", "other.go"}},
+		{name: "negated_bracket", root: "[!_]*.go\n[!a-]x\nfoo[!x]bar\n", paths: []string{"a.go", "pkg/a.go", "pkg/_a.go", "bx", "sub/bx", "ax", "-x", "fooabar", "foo/", "foo/bar"}},
 		{name: "gortex_excludes", excludes: []string{"generated/", "!*.proto", "!generated/keep.go"}, paths: []string{"generated/", "generated/a.proto", "generated/keep.go", "src/a.proto"}},
 	}
 	// These pre-existing dependency differences are outside this prototype.

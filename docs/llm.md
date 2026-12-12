@@ -181,6 +181,7 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 
 | Preset | Base URL | Default model | Key | Prompt tier |
 |--------|----------|---------------|-----|-------------|
+| `aigrow` | `https://aigrow.gg/v1` | `gpt-6.1-sol` | `AIGROW_API_KEY` | `frontier` |
 | `api-route` | `https://global.api-route.com/v1` | `gpt-6.1-sol` | `API_ROUTE_API_KEY` | `frontier` |
 | `atlara` | `https://api.atlara.ai/v1` | `deepseek/deepseek-v4-flash` | `ATLARA_API_KEY` | `frontier` |
 | `cheapaimodel` | `https://api.cheapaimodel.ai/v1` | `deepseek-v4-1-flash` | `CHEAPAIMODEL_API_KEY` | `frontier` |

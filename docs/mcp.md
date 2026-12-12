@@ -527,6 +527,32 @@ the durable transaction. The server allocates one if omitted and includes it in
 the success or `batch_transaction={...}` deadline response. Supply the ID
 before sending the edit if you need to recover from losing the entire reply.
 
+Clients can opt in with the tool argument `commit_evidence: "v1"` on `edit.batch`
+or `batch_edit`. Check the advertised enum first. Only the original committing
+invocation receives `result._meta["gortex/commit_evidence"]`, even when graph
+publication is pending. **A deadline response carries no evidence**, even if
+the transaction subsequently commits. Previews, failures, rollback, status,
+retries, replay, recovery and graph refresh never supply it.
+
+The envelope shares `version`, `transaction_id`, `disk_status` and, for linked
+worktrees, `checkout_id`, `checkout_incarnation` and `checkout_root` across its
+`files`. Each changed file has its resolved absolute `path`, `before_sha256` and
+`after_sha256` (empty for absence). No source text is returned in evidence.
+
+- `replacements` lists actual execution order, one entry per occurrence, including
+  `replace_all`. `edit_index` indexes the original request array from zero. `offset`
+  is the zero-based byte position in the file at that step, after all preceding
+  replacements; `inserted_bytes` is the replacement length in bytes.
+- To reconstruct the original, verify the current disk digest, then walk each
+  file's replacements backwards in memory. Check the inserted bytes against
+  that request item's new text and substitute its old text. Verify the resulting
+  before digest before attributing anything.
+- A file that cannot be replayed gets a `reason` instead of partial replacements:
+  `eol_normalized`, `whole_file` (including both sides of a move), `non_regular_file`,
+  `replacement_limit` (1,024 occurrences per batch), or `missing_replacements`
+  (the write committed but no replacement record was available). Skip these
+  files unless you already have both verified images.
+
 Query the original checkout with `change` operation `receipt` and
 `options.transaction_id`, or ask for batch status without edits. Neither lookup
 writes files or admits publication. If the journal was interrupted or
@@ -672,7 +698,7 @@ not a watcher's debounced attempt:
 | `explore` | One-shot localization: free task/bug text in, the ranked neighborhood out — likely symbols with source + call paths (1-hop callers/callees), a file map, and a completeness cue, packed under a `token_budget` (default 9000; bodies demote to signatures past it, truncation reported honestly). The opening move for any task-shaped request — folds the whole search/read/callers exploration phase into one call |
 | `smart_context` | Task-aware minimal context — replaces 5-10 exploration calls. The working set is ranked through the full rerank pipeline. Always emits a `blast_radius` block (callers grouped by file + covering tests + a `no covering tests found` warning) and a file-clustered `working_set`; seed count and `token_budget` scale with graph size when unset. `fidelity: "graded"` returns a graph-distance-tiered `context_manifest` (large interchangeable symbol families are skeletonized to one representative) under one `token_budget`; `estimate: true` projects token cost without fetching; `if_none_match` dedups an unchanged pack to `not_modified` |
 | `get_edit_plan` | Dependency-ordered edit sequence for multi-file refactors |
-| `get_test_targets` | Maps changed symbols to test files and run commands |
+| `get_test_targets` | Lists statically linked tests and their `run_commands`. `total_files` counts linked files; `uncovered` lists symbols without static links, not runtime coverage gaps. When available, `inferred_candidates` and `inferred_run_commands` suggest additional checks without changing those counts or required verification. |
 | `get_untested_symbols` | Inverse of `get_test_targets` — functions/methods not reached from any test (test files and annotation-discovered tests), ranked by fan-in |
 | `suggest_pattern` | Extracts code pattern from an example — source, registration, tests |
 | `export_context` | Portable markdown/JSON context briefing for sharing outside MCP |
