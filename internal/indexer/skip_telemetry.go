@@ -123,7 +123,7 @@ func largeFileReadParallelism(workers int) int {
 // configured it calls Extract directly. On timeout it returns
 // errExtractTimeout; the slow extraction runs on to completion in its goroutine
 // (tree-sitter's own 5s parse cap bounds the worst case) and its result is
-// discarded.
+// discarded, with its parse tree released.
 func (idx *Indexer) extractWithTimeoutDone(
 	ext parser.Extractor,
 	relPath string,
@@ -152,18 +152,29 @@ func (idx *Indexer) extractWithTimeoutDone(
 		result *parser.ExtractionResult
 		err    error
 	}
-	ch := make(chan outcome, 1)
+	ch := make(chan outcome)
+	abandoned := make(chan struct{})
 	go func() {
 		r, err := safeExtractWithOptions(ext, relPath, src, opts)
-		finish()
-		ch <- outcome{result: r, err: err}
+		select {
+		case ch <- outcome{result: r, err: err}:
+			// The caller owns the result and finishes the admission.
+		case <-abandoned:
+			// The caller timed out and will never read the result. Release
+			// its parse tree here: the C tree has no finalizer, so dropping
+			// the result would leak it.
+			r.ReleaseTree()
+			finish()
+		}
 	}()
 	timer := time.NewTimer(time.Duration(budget) * time.Millisecond)
 	defer timer.Stop()
 	select {
 	case o := <-ch:
+		finish()
 		return o.result, o.err
 	case <-timer.C:
+		close(abandoned)
 		return nil, errExtractTimeout
 	}
 }
