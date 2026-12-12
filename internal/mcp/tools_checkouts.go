@@ -870,6 +870,15 @@ func untrackResultPayload(status string, result indexer.UntrackResult) map[strin
 	if result.Demoted {
 		payload["demoted"] = true
 	}
+	// The cleanup saga can outlive the call: the repository stays in the
+	// config until it finishes, and the removal counts are not known yet.
+	if result.Pending {
+		payload["status"] = pendingUntrackStatus(status)
+		payload["pending"] = true
+		if result.TransitionID != "" {
+			payload["transition_id"] = result.TransitionID
+		}
+	}
 	if len(result.Revoked) > 0 {
 		payload["revoked_intents"] = result.Revoked
 	}
@@ -881,6 +890,15 @@ func untrackResultPayload(status string, result indexer.UntrackResult) map[strin
 		payload["dependents"] = dependents
 	}
 	return payload
+}
+
+// pendingUntrackStatus names an untrack or forget whose cleanup is still
+// running, so a caller does not act on it as finished.
+func pendingUntrackStatus(status string) string {
+	if status == "forgotten" {
+		return "forgetting"
+	}
+	return "untracking"
 }
 
 // renderDependents projects closure rows into the response.
