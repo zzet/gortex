@@ -1,6 +1,7 @@
 package graphview
 
 import (
+	"context"
 	"iter"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -78,14 +79,7 @@ func (l *GenerationLayer) LayerNodesByNames(names []string) map[string][]*graph.
 	if len(names) == 0 || l.noNodeRows() {
 		return nil
 	}
-	batch := l.handle.FindNodesByNames(names)
-	out := make(map[string][]*graph.Node, len(batch))
-	for name, nodes := range batch {
-		if served := l.serveNodes(nodes); len(served) > 0 {
-			out[name] = served
-		}
-	}
-	return out
+	return l.servedNodesByName(l.handle.FindNodesByNames(names))
 }
 
 // LayerNodesByNamesInRepoLanguages is LayerNodesByNames scoped in the store's
@@ -96,7 +90,42 @@ func (l *GenerationLayer) LayerNodesByNamesInRepoLanguages(names []string, repoP
 	if len(names) == 0 || l.noNodeRows() {
 		return nil
 	}
-	batch := l.handle.FindNodesByNamesInRepoLanguages(names, repoPrefix, languages)
+	return l.servedNodesByName(l.handle.FindNodesByNamesInRepoLanguages(names, repoPrefix, languages))
+}
+
+var _ graph.OverlayLayerScopedNameReader = (*GenerationLayer)(nil)
+
+var _ graph.OverlayLayerCheckedNameReader = (*GenerationLayer)(nil)
+
+// LayerNodesByNamesContext is LayerNodesByNames returning the handle's read
+// error instead of an empty answer (graph.OverlayLayerCheckedNameReader).
+func (l *GenerationLayer) LayerNodesByNamesContext(ctx context.Context, names []string) (map[string][]*graph.Node, error) {
+	if len(names) == 0 || l.noNodeRows() {
+		return nil, nil
+	}
+	batch, err := l.handle.FindNodesByNamesContext(ctx, names)
+	if err != nil {
+		return nil, err
+	}
+	return l.servedNodesByName(batch), nil
+}
+
+// LayerNodesByNamesInRepoLanguagesContext is LayerNodesByNamesInRepoLanguages
+// returning the handle's read error instead of an empty answer
+// (graph.OverlayLayerCheckedNameReader).
+func (l *GenerationLayer) LayerNodesByNamesInRepoLanguagesContext(ctx context.Context, names []string, repoPrefix string, languages []string) (map[string][]*graph.Node, error) {
+	if len(names) == 0 || l.noNodeRows() {
+		return nil, nil
+	}
+	batch, err := l.handle.FindNodesByNamesInRepoLanguagesContext(ctx, names, repoPrefix, languages, nil)
+	if err != nil {
+		return nil, err
+	}
+	return l.servedNodesByName(batch), nil
+}
+
+// servedNodesByName keeps, per name, the nodes the layer serves.
+func (l *GenerationLayer) servedNodesByName(batch map[string][]*graph.Node) map[string][]*graph.Node {
 	out := make(map[string][]*graph.Node, len(batch))
 	for name, nodes := range batch {
 		if served := l.serveNodes(nodes); len(served) > 0 {
@@ -105,8 +134,6 @@ func (l *GenerationLayer) LayerNodesByNamesInRepoLanguages(names []string, repoP
 	}
 	return out
 }
-
-var _ graph.OverlayLayerScopedNameReader = (*GenerationLayer)(nil)
 
 // LayerRepoEdgesByKinds implements graph.OverlayLayerProjectionReader.
 func (l *GenerationLayer) LayerRepoEdgesByKinds(repoPrefixes []string, kinds []graph.EdgeKind) []graph.RepoEdgeRow {
