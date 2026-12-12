@@ -4,7 +4,6 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
-	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/zeebo/blake3"
@@ -16,6 +15,16 @@ import (
 
 // Absence in a projection is not by itself evidence of removal. The same
 // selected checked base must positively contain the requested, visible ID.
+//
+// The projection layer records only the file's current declarations, never
+// the ones it dropped, so the base read below is the only evidence that the
+// ID existed. It runs under the request's own deadline, not a shorter budget
+// of its own: the answer must not depend on how busy the store is. A slow
+// store slows this read as it slows the plain miss that would follow, whose
+// suggestions read the store without a budget. Only a failed base read (an
+// unsupported reader, an over-limit file, a store error or a cancelled
+// request) leaves removal unproven, and the caller then answers its plain
+// miss.
 func (s *Server) removedByPendingProjection(ctx context.Context, req mcplib.CallToolRequest, id string) (bool, error) {
 	file, _, ok := strings.Cut(id, "::")
 	if !ok {
@@ -57,9 +66,7 @@ func (s *Server) removedByPendingProjection(ctx context.Context, req mcplib.Call
 			return false, invalidateProjectedSource(entry)
 		}
 	}
-	budget, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
-	defer cancel()
-	rows, err := graph.ContractFileNodesContext(budget, s.requestSelectedBaseReader(ctx), entry.repoPrefix, []string{file})
+	rows, err := graph.ContractFileNodesContext(ctx, s.requestSelectedBaseReader(ctx), entry.repoPrefix, []string{file})
 	if err != nil {
 		return false, nil
 	}
@@ -75,13 +82,43 @@ func (s *Server) removedByPendingProjection(ctx context.Context, req mcplib.Call
 	return false, nil
 }
 
-func removedProjectedSymbolGuidance(id string, isError bool) *mcplib.CallToolResult {
-	result := newRecoverableResult(RecoverableGuidance{
+// removedProjectedSymbolReason names why a known declaration is absent from
+// the current parsed projection.
+const removedProjectedSymbolReason = "removed by pending edit"
+
+// removedProjectedSymbolTools are the tools that find what a removed
+// declaration's file holds now.
+var removedProjectedSymbolTools = []string{"get_file_summary", "search_symbols"}
+
+// removedProjectedSymbolGuidance is get_symbol's answer for a declaration a
+// pending edit removed: success-shaped guidance, like its plain miss.
+func removedProjectedSymbolGuidance(id string) *mcplib.CallToolResult {
+	return newRecoverableResult(RecoverableGuidance{
 		Condition:      ErrCodeSymbolNotFound,
-		Message:        "symbol not found: removed by pending edit",
-		SuggestedTools: []string{"get_file_summary", "search_symbols"},
-		Data:           map[string]any{"id": id, "reason": "removed by pending edit"},
+		Message:        "symbol not found: " + removedProjectedSymbolReason,
+		SuggestedTools: removedProjectedSymbolTools,
+		Data:           map[string]any{"id": id, "reason": removedProjectedSymbolReason},
 	})
-	result.IsError = isError
-	return result
+}
+
+// removedProjectedSymbolError is get_symbol_source's answer for the same
+// absence. A source read reports a miss as an error, so this one is typed:
+// the ordinary not-found headline for the id, and the removal in data. data
+// also carries the recovery hints the plain miss gives: the tools to look
+// with and, when there are any, the "did you mean" candidates, which include
+// the new name after a rename.
+func (s *Server) removedProjectedSymbolError(ctx context.Context, id string) *mcplib.CallToolResult {
+	data := map[string]any{
+		"id":              id,
+		"reason":          removedProjectedSymbolReason,
+		"suggested_tools": removedProjectedSymbolTools,
+	}
+	if candidates := s.suggestedSymbolIDs(ctx, id); len(candidates) != 0 {
+		data["did_you_mean"] = candidates
+	}
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeSymbolNotFound,
+		Message:   "symbol not found: " + id,
+		Data:      data,
+	})
 }
