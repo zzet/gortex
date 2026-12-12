@@ -5,12 +5,11 @@ on:
     tags:
       - 'v*'
 
+# Read-only by default. Each job below asks for exactly the scopes it uses:
+# contents: write to create or edit the GitHub release, id-token: write for
+# cosign keyless signing and SLSA-3 provenance via GitHub's OIDC token.
 permissions:
-  contents: write
-  # id-token: write is required for:
-  #   1. cosign keyless signing via GitHub's OIDC token
-  #   2. SLSA-3 provenance generation (the reusable workflow below also sets it)
-  id-token: write
+  contents: read
 
 jobs:
   # darwin is built on a NATIVE macOS runner so Apple's ld sets the
@@ -153,6 +152,11 @@ jobs:
   release:
     needs: build-darwin
     runs-on: ubuntu-latest
+    permissions:
+      # goreleaser creates the release; gh and action-gh-release upload to it.
+      contents: write
+      # cosign keyless signing.
+      id-token: write
     # Expose sha256 hashes of every release artifact so the provenance job
     # can feed them to the SLSA generator.
     outputs:
@@ -760,6 +764,9 @@ jobs:
     needs: release
     runs-on: ubuntu-latest
     continue-on-error: true
+    permissions:
+      # update_release_body edits the release notes.
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -789,19 +796,15 @@ jobs:
 
   # Releases are created with GITHUB_TOKEN, and events from GITHUB_TOKEN
   # do not start other workflows, so publish-claude-plugin's
-  # `release: published` trigger never fires for them. workflow_dispatch
-  # is the documented exception, so start it explicitly once the
-  # release exists.
+  # `release: published` trigger never fires for them. Call it as a
+  # reusable workflow once the release exists instead; unlike dispatching
+  # it, a call needs no `actions: write` token.
   publish-claude-plugin:
     needs: release
-    runs-on: ubuntu-latest
     permissions:
-      actions: write
-    steps:
-      - name: Dispatch publish-claude-plugin
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh workflow run publish-claude-plugin.yml \
-            --repo "$GITHUB_REPOSITORY" \
-            -f ref="$GITHUB_REF_NAME"
+      contents: read
+    uses: ./.github/workflows/publish-claude-plugin.yml
+    with:
+      ref: ${{ github.ref_name }}
+    secrets:
+      CLAUDE_PLUGIN_TOKEN: ${{ secrets.CLAUDE_PLUGIN_TOKEN }}

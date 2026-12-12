@@ -1,0 +1,8 @@
+{
+  "name": "skill-drift-cli",
+  "private": true,
+  "description": "Hash-pinned validator CLI for the skill-drift workflow.",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.316"
+  }
+}

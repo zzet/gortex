@@ -14,6 +14,9 @@ import (
 type workflowEventContract struct {
 	On          map[string]yaml.Node `yaml:"on"`
 	Permissions map[string]string    `yaml:"permissions"`
+	Jobs        map[string]struct {
+		Permissions map[string]string `yaml:"permissions"`
+	} `yaml:"jobs"`
 	Concurrency struct {
 		Group  string `yaml:"group"`
 		Cancel string `yaml:"cancel-in-progress"`
@@ -107,8 +110,18 @@ func TestCodeTriggerChangePreservesPushAndMeasurementBoundaries(t *testing.T) {
 			if len(request.Types) != 0 {
 				t.Fatal("security must retain its default PR activity types")
 			}
-			if !maps.Equal(workflow.Permissions, map[string]string{"contents": "read", "security-events": "write"}) {
+			if !maps.Equal(workflow.Permissions, map[string]string{"contents": "read"}) {
 				t.Fatalf("security token permissions changed: %v", workflow.Permissions)
+			}
+			// Only the job that uploads SARIF may write security events.
+			for job, contract := range workflow.Jobs {
+				want := map[string]string(nil)
+				if job == "trivy-fs" {
+					want = map[string]string{"contents": "read", "security-events": "write"}
+				}
+				if !maps.Equal(contract.Permissions, want) {
+					t.Fatalf("security job %s token permissions changed: %v", job, contract.Permissions)
+				}
 			}
 		}
 	}
