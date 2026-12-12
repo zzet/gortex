@@ -413,7 +413,7 @@ func TestCheckoutRefreshWALPressureSkipsPrivatePass(t *testing.T) {
 	require.NoError(t, err)
 	pin, err := raw.BeginTx(t.Context(), nil)
 	require.NoError(t, err)
-	defer pin.Rollback()
+	defer func() { _ = pin.Rollback() }()
 	var rows int
 	require.NoError(t, pin.QueryRow("SELECT count(*) FROM pressure").Scan(&rows))
 	var starts, batches, interrupted atomic.Int64
