@@ -178,7 +178,8 @@ gortex init --lsp-build-trust project   # turn build-running language servers on
 # `--no-daemon` is deprecated and does not bypass the opt-in.
 gortex mcp --index /path/to/repo --watch
 
-# Require the shared daemon even when embedded fallback is globally allowed.
+# Never use the embedded server, even when it is globally allowed; answer the
+# host until a daemon connects.
 gortex mcp --proxy
 ```
 

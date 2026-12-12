@@ -618,9 +618,12 @@ func TestBorrowedCommittedParentCollectsAfterLastChildRetires(t *testing.T) {
 	if row.BaseGenerationID != parent.GenerationID {
 		t.Fatal("child did not borrow parent")
 	}
-	// The originating checkout goes away; its empty dirty layer has to retire
-	// before only the borrower's immutable ancestry is retaining the parent.
+	// The owner's routed dirty layer and the borrower's immutable layer
+	// independently pin the parent. Neither can be collected through a route.
 	ownerRoute := f.routeOf(t, parent.CheckoutID)
+	if err := f.store.RetirePayloadGeneration(ctx, ownerRoute.DirtyGenerationID, f.leases.InUse); !errors.Is(err, store_sqlite.ErrCatalogGenerationReferenced) {
+		t.Fatalf("routed child lost protection: %v", err)
+	}
 	if err := f.catalog.DeleteCheckoutRoute(ctx, parent.CheckoutID); err != nil {
 		t.Fatal(err)
 	}
@@ -628,7 +631,7 @@ func TestBorrowedCommittedParentCollectsAfterLastChildRetires(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := f.store.RetirePayloadGeneration(ctx, parent.GenerationID, f.leases.InUse); !errors.Is(err, store_sqlite.ErrCatalogGenerationReferenced) {
-		t.Fatalf("borrowed parent lost protection: %v", err)
+		t.Fatalf("removing the first child lost the borrower's protection: %v", err)
 	}
 	assertViewIsItsOwnTree(t, f, child.checkoutID, childRoot)
 	// Moving the borrower back to primary removes it from the live stack,
@@ -643,12 +646,16 @@ func TestBorrowedCommittedParentCollectsAfterLastChildRetires(t *testing.T) {
 	if err := f.store.RetirePayloadGeneration(ctx, parent.GenerationID, f.leases.InUse); !errors.Is(err, store_sqlite.ErrCatalogGenerationReferenced) {
 		t.Fatalf("cached child no longer protects parent: %v", err)
 	}
-	// Once cache retention ends, collecting the superseded child releases
-	// its ancestry and the borrowed layer is physically collectable.
+	// A reader of the parent can outlive the last cached child.
+	lease := f.leases.Acquire(parent.GenerationID)
 	child.forgetRetained(borrowed.CommitGenerationID)
 	if err := f.store.RetirePayloadGeneration(ctx, borrowed.CommitGenerationID, f.leases.InUse); err != nil {
 		t.Fatal(err)
 	}
+	if err := f.store.RetirePayloadGeneration(ctx, parent.GenerationID, f.leases.InUse); !errors.Is(err, store_sqlite.ErrPayloadGenerationInUse) {
+		t.Fatalf("last child release bypassed parent lease: %v", err)
+	}
+	lease.Release()
 	if err := f.store.RetirePayloadGeneration(ctx, parent.GenerationID, f.leases.InUse); err != nil {
 		t.Fatal(err)
 	}

@@ -13,7 +13,10 @@
 //
 // Armed, a Reached call for the armed phase logs at Error level, syncs the
 // logger and parks the calling goroutine in a sleep loop until the process
-// is killed. The package sends no signals, so it behaves the same on
+// is killed. Only that goroutine stops: other goroutines (watcher re-index,
+// WAL checkpoints, deferred passes) keep running until the kill lands, so a
+// Reached call belongs where its caller is the only writer of the state the
+// test inspects. The package sends no signals, so it behaves the same on
 // every platform; the test that armed the process does the killing (on
 // Windows, exec.Cmd.Process.Kill is TerminateProcess).
 package killpoint

@@ -123,11 +123,11 @@ func (a AnalysisAvailability) markPending(payload map[string]any, fields ...stri
 // eagerly both delays readiness and keeps the result resident. This is the
 // path that replaces that eager pass.
 func (s *Server) ensureAnalysis() AnalysisAvailability {
-	// RunAnalysis holds analysisMu for the whole pass, so a plain RLock here
-	// would queue behind it and block the caller for minutes — the exact
-	// failure this path exists to prevent. Failing to take the lock is
-	// itself the answer: a writer holds it, so a pass is in flight.
-	if s.analysisPassActive.Load() || !s.analysisMu.TryRLock() {
+	// A running pass does not make the installed snapshot stale: readers
+	// answer from it while it matches the graph (analysis_pass.go), so the
+	// snapshot is checked first. Writers hold analysisMu only to install, so
+	// failing to take it without waiting means an install is under way.
+	if !s.analysisMu.TryRLock() {
 		return AnalysisAvailability{Running: true, RetryAfter: s.analysisRun.retryHint()}
 	}
 	var ready bool
@@ -141,7 +141,9 @@ func (s *Server) ensureAnalysis() AnalysisAvailability {
 		return AnalysisAvailability{Ready: true}
 	}
 
-	s.startBackgroundAnalysis("on-demand")
+	if !s.analysisPassActive.Load() {
+		s.startBackgroundAnalysis("on-demand")
+	}
 	return AnalysisAvailability{Running: true, RetryAfter: s.analysisRun.retryHint()}
 }
 
