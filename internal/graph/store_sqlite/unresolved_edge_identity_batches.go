@@ -37,19 +37,13 @@ func (s *Store) ScanUnresolvedEdgeIdentitiesBatched(
 		return
 	}
 
-	var after int64
-	for after < highWater {
-		identities, next, ok := s.unresolvedEdgeIdentityPage(
-			kindValues, after, highWater, batchSize,
-		)
-		if !ok || len(identities) == 0 || next <= after {
-			return
+	s.walkEdgeRowIDWindows(highWater, func(after, end int64) (int64, bool, bool) {
+		identities, next, ok := s.unresolvedEdgeIdentityPage(kindValues, after, end, batchSize)
+		if !ok || (len(identities) > 0 && !yield(identities)) {
+			return after, false, false
 		}
-		after = next
-		if !yield(identities) {
-			return
-		}
-	}
+		return next, len(identities) == batchSize, true
+	})
 }
 
 // unresolvedIdentityPageSQL is one keyset page of the attribution pass's
@@ -70,20 +64,18 @@ func (s *Store) unresolvedEdgeIdentityPage(
 	after, highWater int64,
 	limit int,
 ) ([]graph.EdgeIdentity, int64, bool) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
 	source, generation := s.unresolvedScanSource(unresolvedIdentityBaseSource)
 	args := make([]any, 0, len(kinds)+4)
 	args = append(args, s.viewGen, after, highWater)
 	args = append(args, toAnyArgs(kinds)...)
 	args = append(args, limit)
-	rows, err := s.queryActiveWriteLocked(
+	rows, release, err := s.queryReadOrActiveBulk(
 		context.Background(), unresolvedIdentityPageSQL(source, generation, len(kinds)), args...)
 	if err != nil {
 		panicOnFatal(err)
 		return nil, after, false
 	}
+	defer release()
 	defer rows.Close()
 
 	identities := make([]graph.EdgeIdentity, 0, limit)

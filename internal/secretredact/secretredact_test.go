@@ -1,6 +1,7 @@
 package secretredact
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -351,6 +352,267 @@ func TestConfigLeafChecksEveryPairInsideCredentialBlocks(t *testing.T) {
 	for _, kept := range []string{`"type": "bearer"`, `"minLength": 8`, `"$ref": "#/components/schemas/Token"`, `"$ref": "#/components/schemas/Key"`} {
 		if !strings.Contains(out, kept) {
 			t.Errorf("structural entry %q was withheld:\n%s", kept, out)
+		}
+	}
+}
+
+// TestConfigLeafChecksLongPairChains: a line with far more chained pairs than
+// any depth bound is redacted in one pass. A credential value is withheld
+// wherever it sits on the line, and the text around it, past the 32nd pair
+// included, comes back unchanged.
+func TestConfigLeafChecksLongPairChains(t *testing.T) {
+	const pairs = 100
+	// A JSON-style line: quoted credentials at the start, either side of the
+	// 32nd pair, and near the end.
+	secretAt := map[int]bool{0: true, 31: true, 32: true, 33: true, 70: true, pairs - 1: true}
+	var line, want strings.Builder
+	line.WriteString("{")
+	want.WriteString("{")
+	for i := 0; i < pairs; i++ {
+		fmt.Fprintf(&line, `"max_tokens": %d, `, i)
+		fmt.Fprintf(&want, `"max_tokens": %d, `, i)
+		if secretAt[i] {
+			fmt.Fprintf(&line, `"api_key": "Secret%dValue", `, i)
+			fmt.Fprintf(&want, `"api_key": "%s", `, Placeholder)
+		}
+	}
+	line.WriteString(`"region": "us-east-1"}`)
+	want.WriteString(`"region": "us-east-1"}`)
+	for _, path := range []string{"config.json", "c.yaml"} {
+		out, hits := ConfigLeaf(path, line.String()+"\n")
+		if out != want.String()+"\n" || hits != len(secretAt) {
+			t.Errorf("%s: json chain: hits=%d (want %d)\n got %q\nwant %q", path, hits, len(secretAt), out, want.String()+"\n")
+		}
+	}
+	if out, hits := Secrets(line.String()); out != want.String() || hits != len(secretAt) {
+		t.Errorf("Secrets: hits=%d, output differs", hits)
+	}
+
+	// A command line: unquoted flags, a credential flag after the 32nd pair.
+	line.Reset()
+	want.Reset()
+	line.WriteString("run: deploy")
+	want.WriteString("run: deploy")
+	for i := 0; i < pairs; i++ {
+		line.WriteString(" --auth=true --retries=3")
+		want.WriteString(" --auth=true --retries=3")
+		if i == 40 || i == pairs-1 {
+			line.WriteString(" --password=hunter2Secret9")
+			want.WriteString(" --password=" + Placeholder)
+		}
+	}
+	line.WriteString(" --region=us-east-1")
+	want.WriteString(" --region=us-east-1")
+	if out, hits := ConfigLeaf("c.yaml", line.String()+"\n"); out != want.String()+"\n" || hits != 2 {
+		t.Errorf("flag chain: hits=%d\n got %q\nwant %q", hits, out, want.String()+"\n")
+	}
+
+	// A credential value that is kept (a boolean) deep in a chain, then a
+	// credential that is not: the unquoted value of the last one runs to the
+	// end of the line, so only it and what follows are withheld.
+	line.Reset()
+	want.Reset()
+	for i := 0; i < pairs; i++ {
+		line.WriteString("auth: true , ")
+		want.WriteString("auth: true , ")
+	}
+	line.WriteString("password: hunter2Secret9 and the rest")
+	want.WriteString("password: " + Placeholder)
+	if out, hits := ConfigLeaf("c.yaml", line.String()+"\n"); out != want.String()+"\n" || hits != 1 {
+		t.Errorf("kept chain: hits=%d\n got %q\nwant %q", hits, out, want.String()+"\n")
+	}
+}
+
+// TestKeptValueScanStaysInsideItsBounds: the scan of a kept unquoted value
+// never opens a quoted value that runs past the end of that value.
+func TestKeptValueScanStaysInsideItsBounds(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{
+			// A flag's value ends at its first blank. `key_file` is a setting
+			// about a credential, so its quoted value is kept — but the quote
+			// opened inside the first flag's value has no end there, and must
+			// not hide the next flag.
+			"quote opened inside a flag",
+			"run: --token-file=key_file=\"a --password=hunter2Secret9\"\n",
+			"run: --token-file=key_file=\"a --password=" + Placeholder + "\n",
+		},
+		{
+			"quote opened inside a flag, a flag follows",
+			"run: --token-file=key_file=\"a --password=hunter2Secret9 --b=\"\n",
+			"run: --token-file=key_file=\"a --password=" + Placeholder + " --b=\"\n",
+		},
+		{
+			// A TOML triple quote opened on one line has no end there and
+			// must not swallow the password on the next.
+			"triple quote opened inside a line",
+			"max_tokens: password_file=\"\"\"\npassword: hunter2Secret9\n\"\"\"\n",
+			"max_tokens: password_file=\"\"\"\npassword: " + Placeholder + "\n\"\"\"\n",
+		},
+		{
+			"triple quote opened inside a line, deeper",
+			"a: max_tokens: x password_file=\"\"\" y\nauth: true\npassword: hunter2Secret9\n\"\"\"\n",
+			"a: max_tokens: x password_file=\"\"\" y\nauth: true\npassword: " + Placeholder + "\n\"\"\"\n",
+		},
+	}
+	for _, tc := range cases {
+		for _, f := range []struct {
+			name string
+			fn   func(string) (string, int)
+		}{
+			{"Secrets", Secrets},
+			{"ConfigLeaf", func(s string) (string, int) { return ConfigLeaf("c.yaml", s) }},
+		} {
+			if out, hits := f.fn(tc.in); out != tc.want || hits != 1 {
+				t.Errorf("%s/%s: hits=%d\n got %q\nwant %q", tc.name, f.name, hits, out, tc.want)
+			}
+		}
+	}
+	// In code a value ends at punctuation, and the scan goes on after it.
+	in := "token_file=a\"b;password=hunter2Secret9\"\n"
+	want := "token_file=a\"b;password=" + Placeholder + "\"\n"
+	if out, hits := SecretsInCode(in); out != want || hits != 1 {
+		t.Errorf("code: hits=%d\n got %q\nwant %q", hits, out, want)
+	}
+}
+
+// padTo returns prefix followed by fill bytes, n bytes in all.
+func padTo(prefix string, n int, fill byte) string {
+	return prefix + strings.Repeat(string(fill), n-len(prefix))
+}
+
+// TestKeepScanBoundary: the keep checks read a value of up to maxKeepScan bytes
+// whole, whatever delimiter follows it; a longer one is judged by its first word
+// and withheld.
+func TestKeepScanBoundary(t *testing.T) {
+	for _, n := range []int{maxKeepScan - 1, maxKeepScan, maxKeepScan + 1} {
+		keep := n <= maxKeepScan
+		for _, tail := range []string{"", "\n", "\nnext: 1\n"} {
+			// A code expression (SecretsInCode skips it)…
+			expr := padTo("self.", n, 'a')
+			in := "token = " + expr + tail
+			out, hits := SecretsInCode(in)
+			if keep != (hits == 0) || (keep && out != in) || (!keep && out != "token = "+Placeholder+tail) {
+				t.Errorf("code expr, %d bytes, tail %q: hits=%d keep=%v", n, tail, hits, keep)
+			}
+			// …and a reference to a secret held elsewhere, with a tail.
+			ref := padTo("${{ secrets.X }} ", n, 'a')
+			in = "token: " + ref + tail
+			out, hits = Secrets(in)
+			if keep != (hits == 0) || (keep && out != in) || (!keep && out != "token: "+Placeholder+tail) {
+				t.Errorf("reference, %d bytes, tail %q: hits=%d keep=%v", n, tail, hits, keep)
+			}
+		}
+	}
+}
+
+// TestLongValuesAreWithheldWhole: a value longer than maxKeepScan is replaced
+// to its real end, not at the cut, in config text and in code.
+func TestLongValuesAreWithheldWhole(t *testing.T) {
+	long := strings.Repeat("aB3xY9", 500) // 3000 bytes, no space, no quote
+	cases := []struct {
+		name string
+		fn   func(string) (string, int)
+		in   string
+		want string
+	}{
+		{"config", Secrets, "token: " + long + "\nregion: us-east-1\n", "token: " + Placeholder + "\nregion: us-east-1\n"},
+		{"config, words", Secrets, "token: " + long + " and the rest\nregion: x\n", "token: " + Placeholder + "\nregion: x\n"},
+		{"yaml", func(s string) (string, int) { return ConfigLeaf("c.yaml", s) }, "api_key: " + long + "\n", "api_key: " + Placeholder + "\n"},
+		{"flag", Secrets, "run: --token=" + long + " --region=us-east-1\n", "run: --token=" + Placeholder + " --region=us-east-1\n"},
+		{"code, unquoted", SecretsInCode, "password = " + long + "; other = 1\n", "password = " + Placeholder + "; other = 1\n"},
+		{"code, double quotes", SecretsInCode, "password = \"" + long + "\"; other = 1\n", "password = \"" + Placeholder + "\"; other = 1\n"},
+		{"code, single quotes", SecretsInCode, "password: '" + long + " with spaces'\n", "password: '" + Placeholder + "'\n"},
+		{"code, backticks", SecretsInCode, "password := `" + long + "`\n", "password := `" + Placeholder + "`\n"},
+		{"code, chained", SecretsInCode, "api_key = " + long + ", access_key = " + long + ")\n", "api_key = " + Placeholder + ", access_key = " + Placeholder + ")\n"},
+	}
+	for _, tc := range cases {
+		if out, hits := tc.fn(tc.in); out != tc.want || hits == 0 {
+			t.Errorf("%s: hits=%d\n got %.120q…\nwant %.120q…", tc.name, hits, out, tc.want)
+		}
+	}
+}
+
+// TestStructureModeStaysOnItsLine: under a credential key every entry is
+// withheld except schema keys, for any number of entries on the line, and the
+// mode ends with the object, not with the next line.
+func TestStructureModeStaysOnItsLine(t *testing.T) {
+	const entries = 40
+	var in, want strings.Builder
+	in.WriteString(`"password": {"type": "string"`)
+	want.WriteString(`"password": {"type": "string"`)
+	for i := 0; i < entries; i++ {
+		fmt.Fprintf(&in, `, "k%d": "Val%dX", "format": "f%d"`, i, i, i)
+		fmt.Fprintf(&want, `, "k%d": "%s", "format": "f%d"`, i, Placeholder, i)
+	}
+	in.WriteString("}\n")
+	want.WriteString("}\n")
+	out, hits := Secrets(in.String())
+	if out != want.String() || hits != entries {
+		t.Errorf("%d entries: hits=%d\n got %q\nwant %q", entries, hits, out, want.String())
+	}
+
+	// The next lines are not in structure mode: a scalar under a plain key is
+	// not withheld, and a credential on them is judged on its own.
+	multi := "password: {\"type\": \"string\", \"value\": \"Secret9Val\"}\n" +
+		"region: us-east-1\n" +
+		"\"owner\": \"someone\"\n" +
+		"max_tokens: 5\n" +
+		"api_key: hunter2Secret9\n"
+	wantMulti := "password: {\"type\": \"string\", \"value\": \"" + Placeholder + "\"}\n" +
+		"region: us-east-1\n" +
+		"\"owner\": \"someone\"\n" +
+		"max_tokens: 5\n" +
+		"api_key: " + Placeholder + "\n"
+	for _, f := range []func(string) (string, int){
+		Secrets,
+		func(s string) (string, int) { return ConfigLeaf("c.yaml", s) },
+	} {
+		if out, hits := f(multi); out != wantMulti || hits != 2 {
+			t.Errorf("multi-line: hits=%d\n got %q\nwant %q", hits, out, wantMulti)
+		}
+	}
+}
+
+// BenchmarkConfigLeafLongLine is the worst case for the pair scan: one line of
+// 1 MB made of pairs whose values are kept, so every pair is checked. The
+// filler line has no pair at all and is the cost of one scan over 1 MB.
+func BenchmarkConfigLeafLongLine(b *testing.B) {
+	const size = 1 << 20
+	for _, bc := range []struct{ name, unit string }{
+		{"max_tokens", `"max_tokens": 1, `},
+		{"auth_true", `"auth": true , `},
+		{"flags", `--auth=true `},
+		{"filler", `lorem ipsum dolor `},
+	} {
+		line := strings.Repeat(bc.unit, size/len(bc.unit)) + "\n"
+		b.Run(bc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(line)))
+			for i := 0; i < b.N; i++ {
+				ConfigLeaf("config.json", line)
+			}
+		})
+	}
+}
+
+// TestRedactAssignmentsLeavesNoSecretVisible: the single linear pass must not
+// let one construct hide the next. A withheld flag followed by an opening
+// triple quote, a resume right after a closing quote, and an object nested
+// under a credential key all redact every secret.
+func TestRedactAssignmentsLeavesNoSecretVisible(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		in      string
+		secrets []string
+	}{
+		{"withheld flag then triple quote", "--password=hunter2Secret9 key_file=\"\"\"\npassword: secret2Value9\n\"\"\"\n", []string{"hunter2Secret9", "secret2Value9"}},
+		{"adjacent quoted pairs", `password="secret1Value""api_key"="secret2Value"`, []string{"secret1Value", "secret2Value"}},
+		{"nested object structure mode", `"password": {"a": {"b": "Secret1Value"}, "c": "Secret2Value"}`, []string{"Secret1Value", "Secret2Value"}},
+	} {
+		out, _ := Secrets(tc.in)
+		for _, secret := range tc.secrets {
+			if strings.Contains(out, secret) {
+				t.Errorf("%s: %s visible in %q", tc.name, secret, out)
+			}
 		}
 	}
 }
