@@ -32,6 +32,11 @@ const proxyStdioDriverWait = 10 * time.Second
 // TestProxyStdioHelper is the `gortex mcp` process of the stdio driver tests.
 // The package's TestMain sandboxes it; only the daemon socket comes from the
 // parent, and autostart is off so it never spawns a daemon of its own.
+// proxyStdioLifetimeEnv overrides how long the helper's proxy runs before
+// its context ends (two minutes by default). A driver test that keeps the
+// proxy up longer than that sets it, or the helper exits cleanly mid-test.
+const proxyStdioLifetimeEnv = "GORTEX_TEST_PROXY_STDIO_LIFETIME"
+
 func TestProxyStdioHelper(t *testing.T) {
 	socket := os.Getenv("GORTEX_TEST_PROXY_STDIO_SOCKET")
 	if socket == "" {
@@ -39,7 +44,15 @@ func TestProxyStdioHelper(t *testing.T) {
 	}
 	t.Setenv("GORTEX_DAEMON_SOCKET", socket)
 	t.Setenv("GORTEX_AUTOSTART", "0")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	lifetime := 2 * time.Minute
+	if v := os.Getenv(proxyStdioLifetimeEnv); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			t.Fatalf("%s=%q: %v", proxyStdioLifetimeEnv, v, err)
+		}
+		lifetime = d
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), lifetime)
 	defer cancel()
 	cmd := &cobra.Command{}
 	cmd.SetContext(ctx)

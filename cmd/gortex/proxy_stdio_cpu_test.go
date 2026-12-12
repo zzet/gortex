@@ -13,6 +13,8 @@ const proxyStdioCPUWindow = 5 * time.Minute
 // A proxy with no daemon to reach redials on its backoff and otherwise idles:
 // over five minutes it uses under 1% of one CPU.
 func TestProxyStdioStoppedDaemonCPU(t *testing.T) {
+	// The helper's proxy must outlive the measured window.
+	t.Setenv(proxyStdioLifetimeEnv, (proxyStdioCPUWindow + 2*time.Minute).String())
 	socket := proxyStdioSocket(t)
 	driver := startProxyStdioDriver(t, socket)
 	started := time.Now()
