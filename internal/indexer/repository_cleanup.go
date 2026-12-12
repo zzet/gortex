@@ -52,6 +52,73 @@ func repositoryCleanupUntrackResult(out UntrackResult, err error) (UntrackResult
 	return out, err
 }
 
+// holdRestoredRepositoryCleanups holds back the physical cleanup (payload
+// retirement and purge) of every repository cleanup restoreRepositoryAdmissions
+// reopened, until ReleaseHeldRepositoryCleanups. Each one is an untrack a stop
+// interrupted; the logical withdrawal is already committed, so holding it
+// changes when its rows are deleted, not what is served. A cleanup whose cause
+// keeps the configuration entry is let go again when its attempt names that
+// cause (BeginGraphCleanupAttempt). It returns how many graphs it holds.
+func (l *CheckoutLifecycle) holdRestoredRepositoryCleanups() int {
+	l.repositoryAdmissionMu.Lock()
+	graphIDs := make([]string, 0, len(l.repositoryClosing))
+	for graphID := range l.repositoryClosing {
+		graphIDs = append(graphIDs, graphID)
+	}
+	l.repositoryAdmissionMu.Unlock()
+	if len(graphIDs) == 0 {
+		return 0
+	}
+	l.repositoryCleanupMu.Lock()
+	defer l.repositoryCleanupMu.Unlock()
+	if l.repositoryCleanupReleased {
+		return 0
+	}
+	if l.repositoryCleanupHeld == nil {
+		l.repositoryCleanupHeld = make(map[string]struct{}, len(graphIDs))
+	}
+	for _, graphID := range graphIDs {
+		l.repositoryCleanupHeld[graphID] = struct{}{}
+	}
+	return len(graphIDs)
+}
+
+func (l *CheckoutLifecycle) unholdRepositoryCleanup(graphID string) {
+	l.repositoryCleanupMu.Lock()
+	delete(l.repositoryCleanupHeld, graphID)
+	l.repositoryCleanupMu.Unlock()
+}
+
+func (l *CheckoutLifecycle) repositoryCleanupHeldFor(graphID string) bool {
+	l.repositoryCleanupMu.Lock()
+	defer l.repositoryCleanupMu.Unlock()
+	_, held := l.repositoryCleanupHeld[graphID]
+	return held
+}
+
+// ReleaseHeldRepositoryCleanups lets the cleanup runtime finish the interrupted
+// untracks a deferring Seed held back, and wakes it to do so. The daemon calls
+// it once the graph is queryable (or warmup ends without getting there). It is
+// idempotent, and a Seed after it holds nothing.
+func (l *CheckoutLifecycle) ReleaseHeldRepositoryCleanups() {
+	if l == nil {
+		return
+	}
+	l.repositoryCleanupMu.Lock()
+	l.repositoryCleanupReleased = true
+	held := len(l.repositoryCleanupHeld)
+	l.repositoryCleanupHeld = nil
+	runtime := l.repositoryCleanup
+	l.repositoryCleanupMu.Unlock()
+	if held == 0 {
+		return
+	}
+	l.logger.Info("checkout lifecycle released held repository cleanups", zap.Int("graphs", held))
+	if runtime != nil {
+		runtime.signal()
+	}
+}
+
 type repositoryCleanupPayload interface {
 	WaitPayloadBuildFlights(context.Context, ...int64) error
 	PayloadBuildFlightActive(int64) bool
@@ -219,7 +286,16 @@ func (h cleanupHooks) BeginGraphCleanupAttempt(ctx context.Context, graphID stri
 	if len(causes) > 0 && (state.cause == "" || reconcile.ConfigRemovalAllowed(causes[0])) {
 		state.cause = causes[0]
 	}
+	// Keep the hold to cleanups that remove a tracked repository without a
+	// mode transition. A cleanup whose cause keeps the configuration entry is
+	// recorded again only once it finishes, and a demotion runs its own config
+	// step from resumeModeTransitions through evictRepoChecked on the same
+	// prefix lane during Seed; leave both out of the hold.
+	unhold := !reconcile.ConfigRemovalAllowed(state.cause) || state.cause == reconcile.CauseDemotion
 	state.mu.Unlock()
+	if unhold {
+		h.l.unholdRepositoryCleanup(graphID)
+	}
 	return func() {
 		runtime.mu.Lock()
 		changed := false
@@ -267,6 +343,12 @@ func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID 
 	if err := l.catalog.ReleaseRepositoryCleanupPublication(ctx, state.identity); err != nil {
 		return err
 	}
+	// The publication is gone and admission stays closed, so a held graph
+	// serves nothing while it waits; only the delete itself is put off.
+	if l.repositoryCleanupHeldFor(graphID) {
+		return fmt.Errorf("%w: graph %s payload is held until the daemon is ready (%d generations)",
+			ErrRepositoryCleanupPending, graphID, len(ids))
+	}
 	// Newest-first retirement removes child references before parents. Its
 	// existing atomic fence also catches an allocated-before-Join late owner.
 	for _, id := range ids {
@@ -297,6 +379,12 @@ func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID 
 	_ = l.detachWatcherContext(ctx, state.identity.RepoPrefix)
 	finalize := l.repositoryConfigFinalizer(state.identity.RootPath, state.cause)
 	_, _, err = l.mi.purgeRepoForCleanup(ctx, state.identity.RepoPrefix, finalize)
+	if state.identity.RootPath != "" {
+		// A held startup cleanup was never registered in this process, so
+		// purgeRepoForCleanup sees nil metadata and skips forgetRepoLoad.
+		// Drop any lingering load record for its root here as a second guard.
+		l.mi.forgetRepoLoad(state.identity.RootPath)
+	}
 	if l.mi.GetMetadata(state.identity.RepoPrefix) == nil {
 		l.notifyTrackedSetChanged()
 	}
@@ -341,7 +429,10 @@ func (l *CheckoutLifecycle) repositoryConfigFinalizer(rootPath, cause string) fu
 	}
 }
 
-func (r *repositoryCleanupRuntime) actionable() bool {
+// actionable reports whether any state is ready for another pass. A held state
+// is not: nothing it waits on changes before the release signals the runtime,
+// so counting it would only re-arm the retry timer for the whole hold.
+func (r *repositoryCleanupRuntime) actionable(held func(graphID string) bool) bool {
 	r.mu.Lock()
 	states := make([]*repositoryCleanupState, 0, len(r.states))
 	for _, state := range r.states {
@@ -349,6 +440,9 @@ func (r *repositoryCleanupRuntime) actionable() bool {
 	}
 	r.mu.Unlock()
 	for _, state := range states {
+		if held(state.graphID) {
+			continue
+		}
 		state.mu.Lock()
 		ready := channelClosed(state.attemptDone) && (!state.initialized || channelClosed(state.waitReady))
 		state.mu.Unlock()
@@ -378,7 +472,7 @@ func (l *CheckoutLifecycle) runRepositoryCleanup(runtime *repositoryCleanupRunti
 		if runtime.ctx.Err() != nil {
 			return
 		}
-		if !runtime.actionable() {
+		if !runtime.actionable(l.repositoryCleanupHeldFor) {
 			continue
 		}
 		// Retry the existing journal, not a second independent cleanup engine.

@@ -43,6 +43,14 @@ func (a warmupRepoAccounting) load(ctx context.Context, state *daemonState, entr
 		}
 		return pathFn, &indexer.RepositoryCollisionSkip{Collision: collision}
 	}
+	if indexer.IsPreMutationLoadError(err) {
+		// The repository's mutation lane refused the load at admission, so it
+		// wrote nothing. Counting it as changed would drop the warm-restart
+		// fast path and the exact delta frontier for every other repository.
+		logger.Warn("daemon: startup load refused before mutation",
+			zap.String("path", entry.Path), zap.String("path_fn", pathFn), zap.Error(err))
+		return pathFn, err
+	}
 
 	indexed := ""
 	if priorMtimes != nil {

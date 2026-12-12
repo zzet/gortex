@@ -630,6 +630,25 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		}
 	}
 	configuredRepos := state.configManager.Global().ReposSnapshot()
+	// A repository whose interrupted untrack Seed is holding back still sits in
+	// the configuration file until the post-ready release removes it. Skip it
+	// before ExpectRepos and before loading so it is never recorded as a failed
+	// load in this process; keep its prefix in the orphan-scan known set below
+	// so orphan maintenance does not synchronously purge it during warmup.
+	var pendingCleanup map[string]bool
+	if state.lifecycle != nil {
+		configuredRepos = slices.DeleteFunc(configuredRepos, func(entry config.RepoEntry) bool {
+			prefix := indexer.EffectiveRepoPrefix(state.configManager, entry)
+			if prefix == "" || !state.lifecycle.RepositoryAdmissionClosed(prefix) {
+				return false
+			}
+			if pendingCleanup == nil {
+				pendingCleanup = make(map[string]bool)
+			}
+			pendingCleanup[prefix] = true
+			return true
+		})
+	}
 	// Every configured entry reads as loading, including one that prefix
 	// resolution below skips; the settle loop after the job loop ends that one
 	// as failed with the prefix's owner. Re-announced after the duplicate heal
@@ -667,6 +686,9 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			// A rejected collision still names a configured prefix, not an orphan.
 			known := warmupKnownPrefixes(state.configManager, state.multiIndexer, state.configManager.Global().ReposSnapshot(), repos)
 			for prefix := range protected {
+				known = append(known, prefix)
+			}
+			for prefix := range pendingCleanup {
 				known = append(known, prefix)
 			}
 			orphans := orphaner.OrphanRepoPrefixes(known)

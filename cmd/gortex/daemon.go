@@ -774,6 +774,10 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		defer func() {
 			runtimeactivity.End("warmup")
 			if ctx.Err() == nil {
+				// A warmup that never reached markReady still lets the
+				// untracks Seed held back finish (a repeat after markReady
+				// is a no-op).
+				state.lifecycle.ReleaseHeldRepositoryCleanups()
 				releaseMemoryToOS(logger, "warmup_complete")
 			}
 		}()
@@ -827,6 +831,9 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			if deferredRetirements != nil {
 				deferredRetirements.MarkReady()
 			}
+			// Seed held back the payload deletion of any untrack the last
+			// stop interrupted; with the graph queryable it can run now.
+			state.lifecycle.ReleaseHeldRepositoryCleanups()
 		})
 		mw, warmup := warmupDaemonStateContext(ctx, state, logger, markReady, controller.startAndAttachWatcher)
 		if !warmup.canFinalize(ctx) {
