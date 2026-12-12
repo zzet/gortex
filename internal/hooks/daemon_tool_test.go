@@ -1,6 +1,9 @@
 package hooks
 
 import (
+	"context"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,9 +19,9 @@ import (
 func TestCallServerToolDaemonFallbackGatedOnHookCWD(t *testing.T) {
 	var called int
 	old := callServerToolDaemonFn
-	callServerToolDaemonFn = func(_, name string, _ map[string]any) string {
+	callServerToolDaemonFn = func(_, name string, _ map[string]any) (string, bool) {
 		called++
-		return "daemon:" + name
+		return "daemon:" + name, true
 	}
 	t.Cleanup(func() { callServerToolDaemonFn = old })
 
@@ -41,6 +44,43 @@ func TestCallServerToolDaemonFallbackGatedOnHookCWD(t *testing.T) {
 	}
 	if called != 1 {
 		t.Fatalf("daemon fallback should fire exactly once, fired %d times", called)
+	}
+}
+
+// A daemon that answers over the socket is final, even when the answer has
+// nothing usable in it — a tool error: callServerToolReach then reports
+// ("", true) and never dials the HTTP port, so a briefing can tell the busy
+// daemon that refused a stale wait_deadline from an unreachable bridge. Only a
+// socket the daemon did not answer falls through to HTTP.
+func TestCallServerToolReach_StopsAtAnAnsweringDaemon(t *testing.T) {
+	setHookCWD("/repo")
+	defer setHookCWD("")
+
+	dials := 0
+	oldDial := callServerToolDialFn
+	callServerToolDialFn = func(context.Context, string, string) (net.Conn, error) {
+		dials++
+		return nil, errors.New("connection refused")
+	}
+	t.Cleanup(func() { callServerToolDialFn = oldDial })
+
+	old := callServerToolDaemonFn
+	t.Cleanup(func() { callServerToolDaemonFn = old })
+
+	callServerToolDaemonFn = func(_, _ string, _ map[string]any) (string, bool) { return "", true }
+	if raw, reached := callServerToolReach(0, "detect_changes", nil); raw != "" || !reached {
+		t.Errorf("callServerToolReach = (%q, %v) behind an answering daemon, want (\"\", true)", raw, reached)
+	}
+	if dials != 0 {
+		t.Errorf("HTTP dialed %d times behind an answering daemon; the daemon's answer must be final", dials)
+	}
+
+	callServerToolDaemonFn = func(_, _ string, _ map[string]any) (string, bool) { return "", false }
+	if raw, reached := callServerToolReach(0, "detect_changes", nil); raw != "" || reached {
+		t.Errorf("callServerToolReach = (%q, %v) behind an unreachable daemon, want (\"\", false)", raw, reached)
+	}
+	if dials != 1 {
+		t.Errorf("HTTP dialed %d times behind an unreachable daemon, want the fallback exactly once", dials)
 	}
 }
 

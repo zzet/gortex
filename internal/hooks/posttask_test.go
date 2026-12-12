@@ -1,8 +1,11 @@
 package hooks
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -37,6 +40,220 @@ func TestRunPostTask_NoBridge(t *testing.T) {
 	out := captureStdout(t, func() { runPostTask(data, 1) })
 	if out != "" {
 		t.Errorf("expected no output when bridge unreachable, got: %q", out)
+	}
+}
+
+// TestRunPostTask_SlowUnreachableBridge_Silent is the deterministic repro for
+// #2250: TestRunPostTask_NoBridge fails on WSL2 because the refused dial to the
+// bridge there takes longer than detectChangesWait. detectChangeSet read such a
+// slow transport failure as a busy daemon that answered late, instead of as an
+// unreachable bridge, and the Stop hook emitted the "relations: pending" briefing
+// where runPostTask promises silence. A live hook always probes the daemon socket
+// first (dispatch records hookCWD), so the daemon-socket seam makes the slow
+// refusal deterministic: it reports the daemon as not reached only once
+// detectChangesWait has passed, and the HTTP fallback to the unreachable port
+// fails exactly as in TestRunPostTask_NoBridge.
+func TestRunPostTask_SlowUnreachableBridge_Silent(t *testing.T) {
+	delay := detectChangesWait + slowTransportFailureSlack
+	old := callServerToolDaemonFn
+	callServerToolDaemonFn = func(_, _ string, _ map[string]any) (string, bool) {
+		time.Sleep(delay)
+		return "", false
+	}
+	t.Cleanup(func() { callServerToolDaemonFn = old })
+	setHookCWD(t.TempDir())
+	defer setHookCWD("")
+
+	data := []byte(`{"hook_event_name":"Stop","stop_hook_active":false}`)
+	out := captureStdout(t, func() { runPostTask(data, 1) })
+	if out != "" {
+		t.Errorf("expected no output when bridge unreachable, got: %q", out)
+	}
+}
+
+// TestRunPostTask_SocketRefusedLate_ReportsBusy covers the other answer the
+// daemon-socket seam can give, on the path a live Stop hook takes: a busy
+// daemon takes the detect_changes call up only after wait_deadline has passed
+// and refuses it with a tool error. The daemon was reached, with nothing
+// usable, so the seam reports ("", true) and the briefing says "relations:
+// pending" — the case that answer is kept for. The call must end at the
+// socket: nothing usually listens on the HTTP port in a live session, and
+// falling through to it would report an unreachable bridge and go silent
+// instead.
+func TestRunPostTask_SocketRefusedLate_ReportsBusy(t *testing.T) {
+	old := callServerToolDaemonFn
+	callServerToolDaemonFn = func(_, _ string, _ map[string]any) (string, bool) {
+		time.Sleep(detectChangesWait + slowTransportFailureSlack)
+		return "", true
+	}
+	t.Cleanup(func() { callServerToolDaemonFn = old })
+	setHookCWD(t.TempDir())
+	defer setHookCWD("")
+
+	started := time.Now()
+	changes, answered := detectChangeSet(1)
+	if changes != nil || answered {
+		t.Errorf("detectChangeSet on a late socket refusal = (%v, %v), want (nil, false)", changes, answered)
+	}
+	if elapsed := time.Since(started); elapsed < detectChangesWait {
+		t.Fatalf("the refusal arrived after %v, before detectChangesWait; the late branch is not exercised", elapsed)
+	}
+
+	data := []byte(`{"hook_event_name":"Stop","stop_hook_active":false}`)
+	out := captureStdout(t, func() { runPostTask(data, 1) })
+	if !strings.Contains(out, "relations: pending") {
+		t.Errorf("expected the busy-daemon advisory when the daemon refuses detect_changes late, got: %q", out)
+	}
+}
+
+// dropConnection takes the connection out of the server's hands and closes it
+// after delay without writing a response, so the client's request fails at the
+// transport level — like a refused dial, only at a time the test chooses.
+func dropConnection(w http.ResponseWriter, delay time.Duration) {
+	conn, _, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		return
+	}
+	time.Sleep(delay)
+	_ = conn.Close()
+}
+
+// slowTransportFailureSlack is how far past detectChangesWait a test lands a
+// transport failure it delays itself: enough that timer jitter cannot drop it
+// back before the deadline, little enough to leave the rest of the budget as
+// headroom.
+const slowTransportFailureSlack = 20 * time.Millisecond
+
+// A transport failure — a refused dial, a connection dropped before any
+// response — means the bridge was not reached, however long the failure took;
+// any answer at all — a non-200, a tool error — means it was. callServerTool
+// used to fold both into "", leaving the briefing to tell them apart by timing.
+func TestCallServerToolHTTP_ReportsWhetherTheBridgeAnswered(t *testing.T) {
+	servers := map[string]*httptest.Server{}
+	for name, handler := range map[string]http.HandlerFunc{
+		"connection dropped": func(w http.ResponseWriter, _ *http.Request) { dropConnection(w, 0) },
+		"not found":          func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) },
+		"tool error": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"wait_deadline is not in the future"}],"isError":true}`))
+		},
+	} {
+		servers[name] = httptest.NewServer(handler)
+		defer servers[name].Close()
+	}
+	answer := newFakeServer(map[string]string{"detect_changes": `{"changed_files":[],"changed_symbols":[]}`})
+	defer answer.Close()
+
+	for name, tc := range map[string]struct {
+		port    int
+		raw     string
+		reached bool
+	}{
+		"no listener":        {port: 1},
+		"connection dropped": {port: portFromURL(t, servers["connection dropped"].URL)},
+		"not found":          {port: portFromURL(t, servers["not found"].URL), reached: true},
+		"tool error":         {port: portFromURL(t, servers["tool error"].URL), reached: true},
+		"answer":             {port: portFromURL(t, answer.URL), raw: `{"changed_files":[],"changed_symbols":[]}`, reached: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if raw, reached := callServerToolHTTP(tc.port, "detect_changes", nil); raw != tc.raw || reached != tc.reached {
+				t.Errorf("callServerToolHTTP = (%q, %v), want (%q, %v)", raw, reached, tc.raw, tc.reached)
+			}
+			raw, answered, reached := callServerToolWithin(tc.port, "detect_changes", nil, time.Second)
+			if !answered || raw != tc.raw || reached != tc.reached {
+				t.Errorf("callServerToolWithin = (%q, %v, %v), want (%q, true, %v)", raw, answered, reached, tc.raw, tc.reached)
+			}
+		})
+	}
+}
+
+// The briefing tells an unreachable bridge from a busy daemon by whether a
+// daemon answered, never by how long the failure took: a transport failure that
+// outlasts detectChangesWait — a refused dial on WSL2 does — is silence, and the
+// "relations: pending" advisory is kept for a daemon that answered late with
+// nothing usable, or not at all inside the budget (#2250).
+func TestDetectChangeSet_TellsUnreachableFromBusy(t *testing.T) {
+	delay := detectChangesWait + slowTransportFailureSlack
+	servers := map[string]*httptest.Server{}
+	for name, handler := range map[string]http.HandlerFunc{
+		// The #2250 shape: the connection is taken and dropped without a
+		// response only once detectChangesWait has passed.
+		"slow transport failure": func(w http.ResponseWriter, _ *http.Request) { dropConnection(w, delay) },
+		"stalled": func(w http.ResponseWriter, _ *http.Request) {
+			dropConnection(w, detectChangesBudget+100*time.Millisecond)
+		},
+		"refused late": func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Arguments map[string]any `json:"arguments"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if deadline, err := time.Parse(time.RFC3339Nano, fmt.Sprint(req.Arguments["wait_deadline"])); err == nil {
+				time.Sleep(time.Until(deadline) + 10*time.Millisecond)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"wait_deadline is not in the future"}],"isError":true}`))
+		},
+	} {
+		servers[name] = httptest.NewServer(handler)
+		defer servers[name].Close()
+	}
+
+	for name, tc := range map[string]struct {
+		port     int
+		answered bool
+		// slow marks a bridge whose failure lands past detectChangesWait: the
+		// timing the briefing must not read as reachability.
+		slow bool
+	}{
+		"no listener":            {port: 1, answered: true},
+		"slow transport failure": {port: portFromURL(t, servers["slow transport failure"].URL), answered: true, slow: true},
+		"stalled":                {port: portFromURL(t, servers["stalled"].URL)},
+		"refused late":           {port: portFromURL(t, servers["refused late"].URL)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			started := time.Now()
+			changes, answered := detectChangeSet(tc.port)
+			if changes != nil || answered != tc.answered {
+				t.Errorf("detectChangeSet = (%v, %v), want (nil, %v)", changes, answered, tc.answered)
+			}
+			if tc.slow && time.Since(started) < detectChangesWait {
+				t.Fatalf("the transport failure came after %v, before detectChangesWait; the timing inference is not exercised", time.Since(started))
+			}
+		})
+	}
+}
+
+// When dialing an unreachable port takes >= detectChangesBudget (e.g. a slow
+// refused dial on WSL2 taking >= 300ms), callServerToolWithin must still report
+// it as unreachable (answered=true, reached=false) rather than stalled, so
+// detectChangeSet and runPostTask stay silent instead of emitting relations:
+// pending.
+func TestDetectChangeSet_SlowDialPastBudget_Silent(t *testing.T) {
+	oldDial := callServerToolDialFn
+	callServerToolDialFn = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(detectChangesBudget + 200*time.Millisecond):
+			return nil, errors.New("connection refused")
+		}
+	}
+	t.Cleanup(func() { callServerToolDialFn = oldDial })
+
+	raw, answered, reached := callServerToolWithin(1, "detect_changes", nil, 50*time.Millisecond)
+	if raw != "" || !answered || reached {
+		t.Fatalf("callServerToolWithin on slow dial = (%q, %v, %v), want (\"\", true, false)", raw, answered, reached)
+	}
+
+	changes, dcAnswered := detectChangeSet(1)
+	if changes != nil || !dcAnswered {
+		t.Fatalf("detectChangeSet on slow dial past budget = (%v, %v), want (nil, true)", changes, dcAnswered)
+	}
+
+	data := []byte(`{"hook_event_name":"Stop","stop_hook_active":false}`)
+	out := captureStdout(t, func() { runPostTask(data, 1) })
+	if out != "" {
+		t.Errorf("expected no output when dial times out without connecting, got: %q", out)
 	}
 }
 

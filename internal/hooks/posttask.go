@@ -177,11 +177,11 @@ const detectChangesAnswerBy = detectChangesBudget - 50*time.Millisecond
 
 // detectChangeSet asks the bridge for the current diff and decodes it.
 // answered is false when the bridge did not reply within detectChangesBudget,
-// or replied with nothing once detectChangesWait had passed; changes is nil
-// when it is unreachable or the payload is unusable.
+// or a daemon it reached replied with nothing once detectChangesWait had
+// passed; changes is nil when it is unreachable or the payload is unusable.
 func detectChangeSet(port int) (changes *changeSet, answered bool) {
 	started := time.Now()
-	raw, answered := callServerToolWithin(port, "detect_changes", map[string]any{
+	raw, replied, reached := callServerToolWithin(port, "detect_changes", map[string]any{
 		"scope": postTaskDiffScope,
 		// The briefings never read by_depth; summary_only drops the
 		// largest part of the response.
@@ -193,9 +193,24 @@ func detectChangeSet(port int) (changes *changeSet, answered bool) {
 		"answer_deadline": started.Add(detectChangesAnswerBy).UTC().Format(time.RFC3339Nano),
 	}, detectChangesBudget)
 	if raw == "" {
-		// The daemon refuses a wait_deadline that passed before it took
-		// the call up: a busy daemon, not an unreachable one.
-		return nil, answered && time.Since(started) < detectChangesWait
+		switch {
+		case !replied:
+			// Nothing came back inside the budget: a stalled daemon.
+			return nil, false
+		case !reached:
+			// No transport got an answer (or the HTTP dial never connected
+			// inside the budget): unreachable, which is silence however long
+			// the dial took to fail (#2250). Elapsed time is no evidence — a
+			// refused dial on WSL2 can outlast both detectChangesWait and
+			// detectChangesBudget.
+			return nil, true
+		default:
+			// A daemon answered, with nothing usable. It refuses a
+			// wait_deadline that passed before it took the call up — a busy
+			// daemon, not an unreachable one — and such a refusal cannot
+			// arrive before the deadline.
+			return nil, time.Since(started) < detectChangesWait
+		}
 	}
 	if err := json.Unmarshal([]byte(raw), &changes); err != nil {
 		return nil, true
