@@ -316,7 +316,7 @@ WITH requested_kinds(kind) AS (
 ), selected_ids(id) AS (
     SELECT candidate.id
     FROM requested_kinds AS k
-    CROSS JOIN nodes AS candidate
+    CROSS JOIN nodes AS candidate INDEXED BY nodes_by_repo_kind
         ON candidate.repo_prefix = ? AND candidate.kind = k.kind AND candidate.view_gen = ?
 )
 SELECT ` + columns + `
