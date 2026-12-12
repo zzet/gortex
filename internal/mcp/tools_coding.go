@@ -93,10 +93,10 @@ func (s *Server) registerCodingTools() {
 
 	s.addTool(
 		mcp.NewTool("get_test_targets",
-			mcp.WithDescription("Given changed symbol IDs, traces the call graph to find test files and test functions that exercise those symbols. Use after editing to know exactly which tests to run — no guessing, no running the entire suite."),
+			mcp.WithDescription("Find statically linked tests for changed symbols and report evidence-backed candidates separately. Neither static links nor inferred candidates measure runtime coverage."),
 			mcp.WithString("ids", mcp.Required(), mcp.Description("Comma-separated list of changed symbol IDs")),
 			mcp.WithNumber("depth", mcp.Description("Caller traversal depth (default: 3)")),
-			mcp.WithBoolean("compact", mcp.Description("One-line-per-test-file text output (file then its test functions), then the run commands, then the uncovered symbol IDs")),
+			mcp.WithBoolean("compact", mcp.Description("Text output listing static links, inferred candidates, run commands, and symbols without static links")),
 		),
 		s.handleGetTestTargets,
 	)
@@ -1500,6 +1500,41 @@ func buildWorkingSetClusters(nodes []*graph.Node) []map[string]any {
 	return clusters
 }
 
+// collectSymbolTests preserves the direct, transitive and self links in the
+// static result. Self links contribute a file, but no test function name.
+func (s *Server) collectSymbolTests(ctx context.Context, node *graph.Node, depth int, files map[string]map[string]bool, inference *rustTestInference) bool {
+	linked := false
+	link := func(n *graph.Node, includeName bool) {
+		linked = true
+		if files[n.FilePath] == nil {
+			files[n.FilePath] = make(map[string]bool)
+		}
+		if includeName && (n.Kind == graph.KindFunction || n.Kind == graph.KindMethod) {
+			files[n.FilePath][n.Name] = true
+		}
+	}
+	eng := s.engineFor(ctx)
+	for _, n := range eng.GetTesters(node.ID) {
+		if n != nil {
+			link(n, true)
+		}
+	}
+	testNodes := s.nodeGetterFor(ctx)
+	callers := eng.GetCallers(node.ID, query.QueryOptions{Depth: depth, Limit: 100, Detail: "full", Context: ctx})
+	for _, n := range callers.Nodes {
+		if graph.NodeIsTest(testNodes, n) {
+			link(n, true)
+		}
+	}
+	if graph.NodeIsTest(testNodes, node) {
+		link(node, false)
+	}
+	if !linked {
+		inference.collect(node, callers)
+	}
+	return linked
+}
+
 func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	idsStr, err := req.RequireString("ids")
 	if err != nil {
@@ -1523,58 +1558,14 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 	testFiles := make(map[string]map[string]bool)
 	// Track which changed symbols are covered.
 	coveredSymbols := make(map[string]bool)
+	var inference rustTestInference
 
-	testNodes := s.nodeGetterFor(ctx)
 	for _, id := range ids {
-		node := s.engineFor(ctx).GetSymbol(id)
-		if node == nil {
-			continue
-		}
-
-		// Direct testers come from the persistent EdgeTests edges that the
-		// indexer's test-edge pass attached to the graph. Those only link
-		// tests that call the symbol themselves, so the caller walk below
-		// still runs to find tests that reach it through other code.
-		if testers := s.engineFor(ctx).GetTesters(id); len(testers) > 0 {
-			for _, tn := range testers {
-				if tn == nil {
-					continue
-				}
-				coveredSymbols[id] = true
-				if testFiles[tn.FilePath] == nil {
-					testFiles[tn.FilePath] = make(map[string]bool)
-				}
-				if tn.Kind == graph.KindFunction || tn.Kind == graph.KindMethod {
-					testFiles[tn.FilePath][tn.Name] = true
-				}
-			}
-		}
-
-		// Indirect coverage (depth > 1), and graphs that haven't been
-		// re-indexed since the EdgeTests pass shipped.
-		// Keep metadata: inline tests have an is_test stamp but no test filename.
-		callers := s.engineFor(ctx).GetCallers(id, query.QueryOptions{Depth: depth, Limit: 100, Detail: "full", Context: ctx})
-		for _, cn := range callers.Nodes {
-			if !graph.NodeIsTest(testNodes, cn) {
-				continue
-			}
+		if node := s.engineFor(ctx).GetSymbol(id); node != nil && s.collectSymbolTests(ctx, node, depth, testFiles, &inference) {
 			coveredSymbols[id] = true
-			if testFiles[cn.FilePath] == nil {
-				testFiles[cn.FilePath] = make(map[string]bool)
-			}
-			if cn.Kind == graph.KindFunction || cn.Kind == graph.KindMethod {
-				testFiles[cn.FilePath][cn.Name] = true
-			}
-		}
-
-		// Also count the symbol itself if it belongs to a test.
-		if graph.NodeIsTest(testNodes, node) {
-			coveredSymbols[id] = true
-			if testFiles[node.FilePath] == nil {
-				testFiles[node.FilePath] = make(map[string]bool)
-			}
 		}
 	}
+	candidates, inferredCommands := s.rustTestCandidates(ctx, &inference)
 
 	// Build result.
 	var targets []testTarget
@@ -1628,7 +1619,7 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 		}
 	}
 
-	// Uncovered symbols (no test found).
+	// Keep the legacy uncovered field scoped to missing static links.
 	var uncovered []string
 	for _, id := range ids {
 		if !coveredSymbols[id] {
@@ -1641,34 +1632,50 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 	// and, until this branch existed, got a JSON blob pasted into markdown.
 	if isCompact(req) {
 		var b strings.Builder
-		// Sentinel first, so a caller can recognize "nothing covers this"
-		// from the leading line rather than having to scan to the end.
+		// An empty static set does not suppress inferred candidates below.
 		if len(targets) == 0 {
-			b.WriteString("no test targets found\n")
+			b.WriteString(noStaticTests + "\n")
 		}
 		for _, t := range targets {
 			if len(t.Functions) > 0 {
-				fmt.Fprintf(&b, "%s %s\n", compactField(t.File), compactField(strings.Join(t.Functions, " ")))
+				fmt.Fprintf(&b, "static: %s %s\n", compactField(t.File), compactField(strings.Join(t.Functions, " ")))
 			} else {
-				fmt.Fprintf(&b, "%s\n", compactField(t.File))
+				fmt.Fprintf(&b, "static: %s\n", compactField(t.File))
 			}
+		}
+		for _, candidate := range candidates {
+			fmt.Fprintf(&b, "inferred: %s — %s (%s)\n", compactField(candidate.File), compactField(candidate.Reason), compactField(candidate.SuggestingSymbol))
 		}
 		for _, c := range runCommands {
 			fmt.Fprintf(&b, "run: %s\n", c)
 		}
+		for _, c := range inferredCommands {
+			fmt.Fprintf(&b, "inferred run: %s\n", c)
+		}
 		if len(uncovered) > 0 {
-			fmt.Fprintf(&b, "uncovered: %s\n", compactField(strings.Join(uncovered, " ")))
+			fmt.Fprintf(&b, "without static links: %s\n", compactField(strings.Join(uncovered, " ")))
 		}
 		return mcp.NewToolResultText(b.String()), nil
 	}
 
-	return s.respondJSONOrTOON(ctx, req, map[string]any{
+	note := fmt.Sprintf("%d/%d changed symbols have statically linked tests", len(coveredSymbols), len(ids))
+	if len(targets) == 0 {
+		note += "; " + noStaticTests
+	}
+	result := map[string]any{
 		"test_targets":  targets,
 		"run_commands":  runCommands,
 		"total_files":   len(targets),
 		"uncovered":     uncovered,
-		"coverage_note": fmt.Sprintf("%d/%d changed symbols have test coverage", len(coveredSymbols), len(ids)),
-	})
+		"coverage_note": note,
+	}
+	if len(candidates) != 0 {
+		result["inferred_candidates"] = candidates
+	}
+	if len(inferredCommands) != 0 {
+		result["inferred_run_commands"] = inferredCommands
+	}
+	return s.respondJSONOrTOON(ctx, req, result)
 }
 
 // elideSourceForPattern keeps the first head + last tail of a source
