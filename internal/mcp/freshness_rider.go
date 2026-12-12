@@ -609,7 +609,9 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 	}
 	paths, watched := s.canonicalTierPaths(ctx)
 	var receipts []*mutationReceipt
-	if !watched {
+	if watched {
+		receipts = s.activeCommittedReconciles(ctx)
+	} else {
 		receipts = s.laggingMutationReceipts(ctx)
 	}
 	startup := s.multiIndexer != nil && s.multiIndexer.RelationsPending()
@@ -635,21 +637,35 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		generation uint64
 	}
 	states := make(map[string]pathState)
-	put := func(path, state string, generation uint64) {
+	scopedKey := func(path string) (string, bool) {
 		if len(ids)+len(files) == 0 {
 			if prefix := baseNarrowedRepoPrefix(requestViewFromContext(ctx)); prefix != "" && !strings.HasPrefix(s.repoRelative(path), prefix+"/") {
-				return
+				return "", false
 			}
 		}
 		if len(ids)+len(files) > 0 && !inScope(path) {
-			return
+			return "", false
 		}
 		if scope == "file" && s.hasRequestProjectionFact(ctx, path) {
+			return "", false
+		}
+		return s.repoRelative(path), true
+	}
+	put := func(path, state string, generation uint64) {
+		key, ok := scopedKey(path)
+		if !ok {
 			return
 		}
-		key := s.repoRelative(path)
 		if prior, exists := states[key]; !exists || generation >= prior.generation {
 			states[key] = pathState{state, generation}
+		}
+	}
+	putReconcile := func(path, state string) {
+		if key, ok := scopedKey(path); ok {
+			prior := states[key]
+			if prior.state != "failed" {
+				states[key] = pathState{state, prior.generation}
+			}
 		}
 	}
 	// Exact local projection is independent of background relation/derived
@@ -718,6 +734,9 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 			}
 		}
 		for _, receipt := range snapshots[0] {
+			if receipt.reconcileCommitSeq != 0 {
+				continue // merged separately below, outside watcher generation ordering
+			}
 			state := "pending"
 			if outcome := receipt.outcome(true); !outcome.Pending && (outcome.Err != nil || !outcome.Reindexed) {
 				state = "failed"
@@ -729,17 +748,34 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		for path, tiers := range paths {
 			putTiers(path, tiers)
 		}
-	} else {
-		for _, receipt := range receipts {
-			outcome := receipt.outcome(true)
-			if !outcome.Pending && outcome.Err == nil && outcome.Reindexed {
-				continue // a receipt can finish between selection and this read
-			}
-			state := "failed"
+	}
+	for _, receipt := range receipts {
+		outcome := receipt.outcome(true)
+		if receipt.reconcileCommitSeq != 0 {
 			if outcome.Pending {
-				state = "pending"
+				putReconcile(receipt.path, "pending")
 			}
-			put(receipt.path, state, receipt.generation)
+			continue
+		}
+		if !outcome.Pending && outcome.Err == nil && outcome.Reindexed {
+			continue // a receipt can finish between selection and this read
+		}
+		state := "failed"
+		if outcome.Pending {
+			state = "pending"
+		}
+		put(receipt.path, state, receipt.generation)
+	}
+	if len(snapshots) > 0 {
+		for _, receipt := range snapshots[0] {
+			if receipt.reconcileCommitSeq == 0 {
+				continue
+			}
+			state := "pending"
+			if outcome := receipt.outcome(true); !outcome.Pending && (outcome.Err != nil || !outcome.Reindexed) {
+				state = "failed"
+			}
+			putReconcile(receipt.path, state)
 		}
 	}
 	for path, state := range states {
