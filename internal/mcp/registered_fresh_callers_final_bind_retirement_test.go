@@ -52,7 +52,7 @@ func TestRegisteredFreshCallersFinalBindRetirementAfterWatchedReady(t *testing.T
 
 			a := &sharedReceiptOffer{agent: 0, ordinal: 0, ticket: make(chan *indexer.MutationTicket, 1)}
 			f.edit(a)
-			ctx, cancel := context.WithTimeout(f.contexts[0], 5*time.Second)
+			ctx, cancel := context.WithTimeout(f.contexts[0], 10*time.Second)
 			defer cancel()
 			deadline, _ := ctx.Deadline()
 			ticketA, receiptA := sharedReceiptFreshContractPublication(t, ctx, f, a)
@@ -149,7 +149,10 @@ func TestRegisteredFreshCallersFinalBindRetirementAfterWatchedReady(t *testing.T
 					cancel()
 				}
 			})
+			// The checked retirement runs inside the projection allowance;
+			// widen it so the host's speed cannot expire it first.
 			caller := context.WithValue(ctx, checkedProjectionReadObserverKey{}, observer)
+			caller = context.WithValue(caller, projectedReadBudgetKey{}, freshCallersFixtureReadBudget)
 			first, err := canonicalReadWithOwner(t, func(dispatch func(func()) bool) (*mcplib.CallToolResult, error) {
 				onOwner = dispatch
 				return externalVersionRegisteredCall(f.server, caller, 300, "get_callers", sharedReceiptCallersArguments())

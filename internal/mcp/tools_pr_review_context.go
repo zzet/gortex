@@ -625,7 +625,12 @@ func prReviewContractGate(c *contractImpact) reviewGate {
 // as BLOCK.
 func prReviewVerifyGate(r *analysis.VerifyResult) reviewGate {
 	g := reviewGate{Name: "verify_change", Status: prReviewPass}
-	if r == nil || r.Clean || len(r.Violations) == 0 {
+	if r != nil && len(r.Violations) == 0 && len(r.Errors) != 0 {
+		g.Status = prReviewWarn
+		g.Detail = detailf("verification incomplete: %s", r.Errors[0])
+		return g
+	}
+	if r == nil || len(r.Violations) == 0 {
 		g.Detail = "no broken callers or implementors"
 		return g
 	}

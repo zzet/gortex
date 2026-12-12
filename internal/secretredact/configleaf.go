@@ -272,7 +272,7 @@ func redactFollowingLines(s string, kubeSecret bool) (string, int) {
 					marker, body = "- ", body[2:]
 				}
 				if anyKeyAssignPattern.MatchString(body) || structuredValue(body) {
-					red, n := redactAssignments(body, false, false, 1, true)
+					red, n := redactAssignments(body, false, false, true)
 					lines[j] = lineIndent + marker + red
 					hits += n
 					continue

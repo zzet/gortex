@@ -6,6 +6,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/rustparams"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
@@ -152,27 +153,15 @@ func emitRustParamNodes(ownerID string, params *sitter.Node, src []byte, filePat
 	pos := 0
 	for i, _nc := 0, int(params.NamedChildCount()); i < _nc; i++ {
 		decl := params.NamedChild(i)
-		if decl == nil {
+		pat, typ := rustparams.Binding(decl)
+		if pat == nil || typ == nil {
 			continue
 		}
-		switch decl.Type() {
-		case "self_parameter":
-			// Receiver — not a free param. Skip.
-			continue
-		case "parameter":
-			// (parameter pattern: (identifier) type: (...)) plus
-			// optional `mut` modifier on the pattern.
-		default:
-			continue
-		}
-		name := rustParamName(decl, src)
+		name := rustParamName(pat, src)
 		if name == "" || name == "_" {
 			continue
 		}
-		typeRaw := ""
-		if t := decl.ChildByFieldName("type"); t != nil {
-			typeRaw = strings.TrimSpace(t.Content(src))
-		}
+		typeRaw := typ.Content(src)
 		paramID := ownerID + "#param:" + name + "@" + strconv.Itoa(pos)
 		meta := map[string]any{"position": pos}
 		if typeRaw != "" {
@@ -214,11 +203,7 @@ func emitRustParamNodes(ownerID string, params *sitter.Node, src []byte, filePat
 	}
 }
 
-func rustParamName(decl *sitter.Node, src []byte) string {
-	pat := decl.ChildByFieldName("pattern")
-	if pat == nil {
-		return ""
-	}
+func rustParamName(pat *sitter.Node, src []byte) string {
 	switch pat.Type() {
 	case "identifier":
 		return pat.Content(src)

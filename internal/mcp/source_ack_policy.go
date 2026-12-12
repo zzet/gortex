@@ -35,7 +35,7 @@ func (p sourceAckPolicy) local() bool {
 
 // Explicit tier waits reuse the single freshness producer. They never turn a
 // file/relations stamp into whole-patch completion, and own no source locks.
-func (s *Server) awaitSourceAckTier(ctx context.Context, policy sourceAckPolicy, paths []string, published <-chan struct{}) error {
+func (s *Server) awaitSourceAckTier(ctx context.Context, policy sourceAckPolicy, paths []string, published <-chan struct{}, sourceReceipts ...*mutationReceipt) error {
 	scope := policy.freshness.scope
 	if scope == "" {
 		scope = "file"
@@ -45,7 +45,18 @@ func (s *Server) awaitSourceAckTier(ctx context.Context, policy sourceAckPolicy,
 	defer cancel()
 	resumeIntent := suspendSourceMutationWriteIntent(ctx)
 	defer resumeIntent()
-	label := s.freshnessFor(waitCtx, scope, nil, paths)
+	check := func() relationFreshness {
+		label := s.freshnessFor(waitCtx, scope, nil, paths)
+		// An unstarted watcher cannot contribute this exact receipt to its
+		// tier list. Wait for the real reconcile when no earlier file tier
+		// was proved, without comparing its ownership to watcher generations.
+		if (label.state == "" || label.state == "failed") && len(sourceReceipts) == 1 && sourceReceipts[0].reconcileCommitSeq != 0 &&
+			(scope != "file" || !label.projected) && sourceReceipts[0].outcome(true).Pending {
+			label.state = "pending"
+		}
+		return label
+	}
+	label := check()
 	if label.state == "" || label.state == "failed" || !deadline.After(time.Now()) {
 		return editGateCheckoutACKSeed(ctx, s)
 	}
@@ -60,7 +71,7 @@ func (s *Server) awaitSourceAckTier(ctx context.Context, policy sourceAckPolicy,
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		label = s.freshnessFor(waitCtx, scope, nil, paths)
+		label = check()
 		if label.state == "" || label.state == "failed" {
 			return nil
 		}
