@@ -472,6 +472,100 @@ func (mi *MultiIndexer) staleSlugRepos() []string {
 	return changed
 }
 
+// Workspace stamp states reported by WorkspaceStamps.
+const (
+	// WorkspaceStampPending: the daemon has loaded new names for the repo
+	// but its re-stamp has not started; a reload or restart starts it.
+	WorkspaceStampPending = "pending"
+	// WorkspaceStampRestamping: the re-index that re-stamps the repo is
+	// queued or running.
+	WorkspaceStampRestamping = "restamping"
+	// WorkspaceStampFailed: the re-stamp re-index failed and its retries are
+	// spent; the repo stays mis-stamped until it is re-indexed.
+	WorkspaceStampFailed = "failed"
+)
+
+// WorkspaceStamp is one tracked repository whose nodes carry, or may still
+// carry, a workspace or project name other than the one it is granted now.
+// Lookups scoped to the granted workspace miss those nodes, so most of the
+// repo's files look absent while every count still adds up.
+type WorkspaceStamp struct {
+	Repo      string
+	Workspace string // granted workspace
+	Project   string // granted project
+	State     string // one of the WorkspaceStamp* states
+	Files     int    // files the repo had at its last index
+}
+
+// WorkspaceStamps lists the tracked repos whose name stamps do not match their
+// grant, sorted by repo. It reads the live indexers' stamps, the reconciler's
+// bookkeeping and the grants (which, for configured repos that are not live
+// yet, stats their git directory and reads their stat-cached .gortex.yaml).
+// It never queries the store, so a health probe can call it freely; stored
+// stamps that differ after a restart are seen once the startup reconcile has
+// flagged the repo. Repos stamped
+// with empty names are left to the legacy backfill and not listed.
+func (mi *MultiIndexer) WorkspaceStamps() []WorkspaceStamp {
+	if mi == nil || mi.configMgr == nil {
+		return nil
+	}
+	want := mi.liveRepoSlugs()
+	type live struct {
+		ws, proj string
+		files    int
+	}
+	repos := make(map[string]live, len(want))
+	mi.mu.RLock()
+	for prefix := range want {
+		idx := mi.indexers[prefix]
+		if idx == nil {
+			continue
+		}
+		l := live{ws: idx.WorkspaceID(), proj: idx.ProjectID()}
+		if meta := mi.repos[prefix]; meta != nil {
+			l.files = meta.FileCount
+		}
+		repos[prefix] = l
+	}
+	mi.mu.RUnlock()
+
+	r := &mi.slugRec
+	r.mu.Lock()
+	running := r.running
+	pending := make(map[string]bool, len(r.pending))
+	for prefix, on := range r.pending {
+		pending[prefix] = on
+	}
+	r.mu.Unlock()
+
+	var out []WorkspaceStamp
+	for prefix, w := range want {
+		l, ok := repos[prefix]
+		if !ok {
+			continue
+		}
+		state := ""
+		switch {
+		case pending[prefix] && running:
+			state = WorkspaceStampRestamping
+		case pending[prefix]:
+			state = WorkspaceStampFailed
+		case l.ws == "" || l.proj == "":
+			continue
+		case l.ws != w.ws || l.proj != w.proj:
+			state = WorkspaceStampPending
+			if running {
+				state = WorkspaceStampRestamping
+			}
+		default:
+			continue
+		}
+		out = append(out, WorkspaceStamp{Repo: prefix, Workspace: w.ws, Project: w.proj, State: state, Files: l.files})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Repo < out[j].Repo })
+	return out
+}
+
 // ReconcileSlugAssignments compares the names each live repo was stamped with
 // (live and stored) to what the current tracked set grants, and fully
 // re-indexes any repo whose names differ (a later-tracked repo's own name, or

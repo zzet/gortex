@@ -337,6 +337,7 @@ func (s *Server) refreshIndexHealthFileFailures(ctx context.Context, baseline ma
 	if section := pendingProjectionHealth(pendingFileProjections); section != nil {
 		result["pending_projection"] = section
 	}
+	s.applyIndexHealthWorkspaceStamps(result)
 	return result
 }
 
