@@ -1,7 +1,9 @@
 package indexer
 
 import (
+	"context"
 	"database/sql"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -131,4 +133,76 @@ func activateUntrackStorageAnalysis(t *testing.T, store *store_sqlite.Store, nod
 	require.True(t, found)
 	require.Equal(t, id, header.GenerationID)
 	return id, revision
+}
+
+// TestDrainCancelBeforeUntrackFinalizesParkedGoCalls verifies that cancelling
+// the yielding base drain mid-way leaves surviving Go module references intact
+// so the subsequent retry runs the atomic restub + purge cut and finalizes the
+// parked Go calls into external-call targets rather than leaving them parked.
+func TestDrainCancelBeforeUntrackFinalizesParkedGoCalls(t *testing.T) {
+	mi, g, repos := goModuleLifecycleFixture(t, "sqlite")
+	store := g.(*store_sqlite.Store)
+	for _, entry := range repos[:2] {
+		_, err := mi.TrackRepoCtx(t.Context(), entry)
+		require.NoError(t, err)
+	}
+	require.Equal(t, "b/lib.go::Hello", goModuleLifecycleCall(t, store).To)
+
+	// Populate enough unreferenced base rows in "b" to trigger the multi-chunk drain.
+	const extraNodes = 1500
+	nodes := make([]*graph.Node, 0, extraNodes)
+	edges := make([]*graph.Edge, 0, extraNodes)
+	for i := 0; i < extraNodes; i++ {
+		id := fmt.Sprintf("b/pkg_%04d.go::Extra%04d", i/20, i)
+		nodes = append(nodes, &graph.Node{
+			ID:         id,
+			Name:       fmt.Sprintf("Extra%04d", i),
+			RepoPrefix: "b",
+			FilePath:   fmt.Sprintf("b/pkg_%04d.go", i/20),
+			Language:   "go",
+			Kind:       graph.KindFunction,
+		})
+		if i > 0 {
+			edges = append(edges, &graph.Edge{
+				From:     nodes[i-1].ID,
+				To:       id,
+				Kind:     graph.EdgeCalls,
+				FilePath: nodes[i-1].FilePath,
+				Line:     10 + i,
+			})
+		}
+	}
+	require.NoError(t, store.AddBatchChecked(nodes, edges))
+
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	restore := store_sqlite.SetBaseDrainChunkHookForTest(func(prefix, phase string, count int) {
+		if prefix == "b" && phase == "unreferenced_nodes" {
+			cancel()
+		}
+	})
+	t.Cleanup(restore)
+
+	err := store.DrainUnreferencedBaseRepoRowsContext(cancelCtx, "b")
+	require.ErrorIs(t, err, context.Canceled)
+	restore()
+
+	// Partial drain shrank "b" without touching the consumer's Go call edge or
+	// the target node "b/lib.go::Hello".
+	remaining := store.GetRepoNodes("b")
+	require.NotEmpty(t, remaining)
+	require.Less(t, len(remaining), extraNodes)
+	require.NotNil(t, store.GetNode("b/lib.go::Hello"))
+	require.Equal(t, "b/lib.go::Hello", goModuleLifecycleCall(t, store).To,
+		"canceling mid-drain must not alter or park consumer Go calls")
+
+	// Retry drains the remaining unreferenced rows and runs the atomic untrack
+	// cut, finalizing the parked Go call to external-call::dep::...
+	require.NoError(t, store.DrainUnreferencedBaseRepoRowsContext(t.Context(), "b"))
+	_, _, err = mi.UntrackRepoChecked(t.Context(), "b")
+	require.NoError(t, err)
+	assert.Empty(t, store.GetRepoNodes("b"))
+	assert.Equal(t, "external-call::dep::example.org/library", goModuleLifecycleCall(t, store).To,
+		"parked Go call must be finalized on retry, not left unresolved")
+	assert.Empty(t, revisionCallTargets(store, "a/main.go::Caller", graph.EdgeCrossRepoCalls))
 }
