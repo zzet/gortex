@@ -432,7 +432,7 @@ func BenchmarkRegularGitInventory(b *testing.B) {
 					b.ReportAllocs()
 					b.ReportMetric(float64(len(listing)), "listing_bytes")
 					for b.Loop() {
-						order, _, metadata, err := parseTreeInventory(listing, complete)
+						order, _, metadata, _, err := parseTreeInventory(listing, complete)
 						if err != nil {
 							b.Fatal(err)
 						}

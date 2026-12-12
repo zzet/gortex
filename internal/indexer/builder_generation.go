@@ -3430,6 +3430,23 @@ func (b *SparseGenerationBuilder) declareProducers(
 			}
 		}
 	}
+	if missing := source.MissingSubtreesOf(req.Target); len(missing) > 0 {
+		// The target names submodules no local repository could serve: their
+		// files are absent from this generation, and an absence is not a fact
+		// about the commit. Everything derived from the file set is narrowed;
+		// layers above inherit the narrowing (the view composes worst-first).
+		reason := missingSubtreesReason(missing)
+		for i := range rows {
+			switch rows[i].Producer {
+			case string(graphview.CapSourceSnapshot), string(graphview.CapSyntaxGraph),
+				string(graphview.CapSearchSymbols), string(graphview.CapSearchContent):
+				if rows[i].State == store_sqlite.ProducerStateComplete {
+					rows[i].State = store_sqlite.ProducerStateIncomplete
+					rows[i].Reason = reason
+				}
+			}
+		}
+	}
 	if err := handle.SetProducerStates(rows); err != nil {
 		return fmt.Errorf("indexer: declare producers: %w", err)
 	}
@@ -3719,6 +3736,35 @@ func (s *fileSetSource) Identity() string {
 // caller owns the target source's lifetime — but the interface requires it and
 // leaving it unimplemented would strand a caller that does hold the wrapper.
 func (s *fileSetSource) Close() error { return s.inner.Close() }
+
+// MissingSubtrees forwards the wrapped source's unavailable submodules.
+func (s *fileSetSource) MissingSubtrees() []source.MissingSubtree {
+	return source.MissingSubtreesOf(s.inner)
+}
+
+// missingSubtreesReason renders the producer reason for a generation whose
+// target could not serve some submodules. It names a bounded number of them;
+// the count is always exact.
+func missingSubtreesReason(missing []source.MissingSubtree) string {
+	const shown = 5
+	names := make([]string, 0, min(len(missing), shown))
+	for i, m := range missing {
+		if i == shown {
+			break
+		}
+		commit := m.Commit
+		if len(commit) > 12 {
+			commit = commit[:12]
+		}
+		names = append(names, m.Path+"@"+commit)
+	}
+	more := ""
+	if len(missing) > shown {
+		more = fmt.Sprintf(" and %d more", len(missing)-shown)
+	}
+	return fmt.Sprintf("%d submodule(s) of the committed tree are not available locally, so their files are absent: %s%s",
+		len(missing), strings.Join(names, ", "), more)
+}
 
 func (s *fileSetSource) holds(p string) bool {
 	_, ok := s.keep[path.Clean(p)]

@@ -31,6 +31,9 @@ type treeEntry struct {
 	meta         FileMeta
 	oid          string
 	linkResolved bool
+	// repo is the repository whose object store holds the blob: the
+	// source's own for the tree's files, a submodule's for a mounted one.
+	repo string
 }
 
 // GitTreeSource serves content out of a committed git tree, without a
@@ -47,9 +50,11 @@ type treeEntry struct {
 // missing object.
 //
 // The namespace is the tree's blobs. Submodule entries (gitlinks) are
-// skipped, because the tree records only the commit id of another
-// repository and this source cannot produce its content; directories
-// are not entries at all. A symlink is reported like the filesystem
+// skipped by default, because the tree records only the commit id of
+// another repository; WithSubmodules instead mounts the content of every
+// submodule a local repository can serve at its gitlink path, and reports
+// the rest through MissingSubtrees (see submodule.go). Directories are not
+// entries at all. A symlink is reported like the filesystem
 // source reports one — Symlink set, SymlinkTarget carrying the target
 // text — but Open on a symlink differs: it returns the link blob (the
 // target text) rather than following it, since resolving a link inside
@@ -73,12 +78,22 @@ type GitTreeSource struct {
 	nonContent        map[string]fs.FileMode
 	inventoryComplete bool
 
+	// submodules is set when the source was built WithSubmodules; mounted
+	// and missing describe what that resolution found. All three are fixed
+	// after construction.
+	submodules bool
+	mounted    []MountedSubtree
+	missing    []MissingSubtree
+
 	// mu serializes the batch protocol and the lazy symlink-target
 	// cache. The pipe carries one request and one response at a time,
 	// so this lock is also what makes concurrent Open and Stat safe.
-	mu     sync.Mutex
-	batch  *gitBatch
-	closed bool
+	mu    sync.Mutex
+	batch *gitBatch
+	// subBatches holds one batch child per mounted submodule repository,
+	// started on that repository's first read.
+	subBatches map[string]*gitBatch
+	closed     bool
 	// spawns counts batch children started by this source. It exists so
 	// a test can prove that N reads still cost one process.
 	spawns int
@@ -100,33 +115,32 @@ var _ ContentSource = (*GitTreeSource)(nil)
 // construction fails with ErrObjectMissing — the same signal a pruned
 // blob gives later, and for the same reason: the source cannot serve
 // content it does not have, and must not pretend the content is empty.
-func NewGitTreeSource(ctx context.Context, repoDir, treeOID string) (*GitTreeSource, error) {
+// A submodule a mounted tree cannot serve is the exception that does not
+// fail construction: it is reported by MissingSubtrees instead.
+func NewGitTreeSource(ctx context.Context, repoDir, treeOID string, opts ...TreeOption) (*GitTreeSource, error) {
 	abs, resolved, err := resolveGitTreeOID(ctx, repoDir, treeOID)
 	if err != nil {
 		return nil, err
 	}
-
-	listing, err := runGit(ctx, abs, "ls-tree", "-r", "-t", "-l", "-z", "--full-tree", resolved)
+	cfg := newTreeConfig(opts)
+	inv, err := loadTreeInventory(ctx, abs, resolved, cfg)
 	if err != nil {
-		missing, probeErr := gitTreeHasMissingObjects(ctx, abs, resolved, true)
-		switch {
-		case probeErr != nil:
-			return nil, fmt.Errorf("git tree source: list %s: %w (local missing-tree probe failed: %v)", resolved, err, probeErr)
-		case missing:
-			return nil, fmt.Errorf("git tree source: list %s: %w", resolved, ErrObjectMissing)
-		default:
-			return nil, fmt.Errorf("git tree source: list %s: %w", resolved, err)
-		}
-	}
-	order, entries, nonContent, err := parseTreeInventory(listing, true)
-	if err != nil {
-		return nil, fmt.Errorf("git tree source: list %s: %w", resolved, err)
+		return nil, err
 	}
 	return &GitTreeSource{
-		repoDir: abs, treeOID: resolved, gitClass: gitcmd.ClassFromContext(ctx), order: order, entries: entries,
-		nonContent: nonContent, inventoryComplete: true,
+		repoDir: abs, treeOID: resolved, gitClass: gitcmd.ClassFromContext(ctx), order: inv.order, entries: inv.entries,
+		nonContent: inv.nonContent, inventoryComplete: true,
+		submodules: cfg.submodules, mounted: inv.mounted, missing: inv.missing,
 	}, nil
 }
+
+// MissingSubtrees reports the submodules this source names but cannot
+// serve. It is always nil for a source built without WithSubmodules, which
+// does not claim to serve submodules at all.
+func (s *GitTreeSource) MissingSubtrees() []MissingSubtree { return slices.Clone(s.missing) }
+
+// MountedSubtrees reports the submodules this source serves.
+func (s *GitTreeSource) MountedSubtrees() []MountedSubtree { return slices.Clone(s.mounted) }
 
 // VerifyGitTreeObjectsLocal proves that every tree and blob reachable from
 // treeOID is available in repoDir without allowing Git to lazily fetch a
@@ -182,12 +196,16 @@ func resolveGitTreeOID(ctx context.Context, repoDir, treeOID string) (string, st
 }
 
 func gitTreeHasMissingObjects(ctx context.Context, repoDir, treeOID string, treesOnly bool) (bool, error) {
+	return gitTreeHasMissingObjectsAt(ctx, checkoutLoc(repoDir), treeOID, treesOnly)
+}
+
+func gitTreeHasMissingObjectsAt(ctx context.Context, loc gitLoc, treeOID string, treesOnly bool) (bool, error) {
 	args := []string{"rev-list", "--objects", "--missing=print", "--no-object-names"}
 	if treesOnly {
 		args = append(args, "--filter=blob:none")
 	}
 	args = append(args, treeOID)
-	out, err := runGit(ctx, repoDir, args...)
+	out, err := runGitAt(ctx, loc, args...)
 	if err != nil {
 		return false, err
 	}
@@ -221,41 +239,52 @@ func parseMissingObjectList(out []byte) (bool, error) {
 // a blob whose bytes are gone locally — the last of which is reported
 // as an unknown size rather than a zero one.
 func parseTreeListing(out []byte) ([]string, map[string]*treeEntry, error) {
-	order, entries, _, err := parseTreeInventory(out, false)
+	order, entries, _, _, err := parseTreeInventory(out, false)
 	return order, entries, err
 }
 
-func parseTreeInventory(out []byte, keepNonContent bool) ([]string, map[string]*treeEntry, map[string]fs.FileMode, error) {
+// parseTreeInventory parses a listing into its blobs, its non-content
+// entries (when keepNonContent) and its gitlinks, which are returned
+// whatever keepNonContent says so a caller can mount them.
+func parseTreeInventory(out []byte, keepNonContent bool) ([]string, map[string]*treeEntry, map[string]fs.FileMode, []gitlinkRecord, error) {
 	entries := make(map[string]*treeEntry)
 	var nonContent map[string]fs.FileMode
 	if keepNonContent {
 		nonContent = make(map[string]fs.FileMode)
 	}
 	var order []string
+	var gitlinks []gitlinkRecord
 	for _, rec := range bytes.Split(out, []byte{0}) {
 		if len(rec) == 0 {
 			continue
 		}
 		tab := bytes.IndexByte(rec, '\t')
 		if tab < 0 {
-			return nil, nil, nil, fmt.Errorf("ls-tree record without a path separator: %q", rec)
+			return nil, nil, nil, nil, fmt.Errorf("ls-tree record without a path separator: %q", rec)
 		}
 		fields := strings.Fields(string(rec[:tab]))
 		if len(fields) < 3 {
-			return nil, nil, nil, fmt.Errorf("ls-tree record with %d fields: %q", len(fields), rec)
+			return nil, nil, nil, nil, fmt.Errorf("ls-tree record with %d fields: %q", len(fields), rec)
 		}
 		mode, err := strconv.ParseUint(fields[0], 8, 32)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("ls-tree mode %q: %w", fields[0], err)
+			return nil, nil, nil, nil, fmt.Errorf("ls-tree mode %q: %w", fields[0], err)
 		}
 		kind := mode & modeTypeMask
+		if kind == modeGitlink {
+			rel, err := normalizePath(string(rec[tab+1:]))
+			if err != nil {
+				return nil, nil, nil, nil, fmt.Errorf("ls-tree path %q: %w", rec[tab+1:], err)
+			}
+			gitlinks = append(gitlinks, gitlinkRecord{path: rel, commit: fields[2]})
+		}
 		if kind == modeGitlink || (kind != modeRegular && kind != modeSymlink) {
 			if !keepNonContent {
 				continue
 			}
 			rel, err := normalizePath(string(rec[tab+1:]))
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("ls-tree path %q: %w", rec[tab+1:], err)
+				return nil, nil, nil, nil, fmt.Errorf("ls-tree path %q: %w", rec[tab+1:], err)
 			}
 			entryMode := fs.ModeIrregular
 			if fields[1] == "tree" {
@@ -266,7 +295,7 @@ func parseTreeInventory(out []byte, keepNonContent bool) ([]string, map[string]*
 		}
 		oid := fields[2]
 		if !oidPattern.MatchString(oid) {
-			return nil, nil, nil, fmt.Errorf("ls-tree object id %q is not hexadecimal", oid)
+			return nil, nil, nil, nil, fmt.Errorf("ls-tree object id %q is not hexadecimal", oid)
 		}
 		size := int64(-1)
 		if len(fields) >= 4 {
@@ -276,7 +305,7 @@ func parseTreeInventory(out []byte, keepNonContent bool) ([]string, map[string]*
 		}
 		rel, err := normalizePath(string(rec[tab+1:]))
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("ls-tree path %q: %w", rec[tab+1:], err)
+			return nil, nil, nil, nil, fmt.Errorf("ls-tree path %q: %w", rec[tab+1:], err)
 		}
 		meta := FileMeta{Path: rel, Size: size, Mode: fs.FileMode(mode & 0o777)}
 		if kind == modeSymlink {
@@ -289,12 +318,18 @@ func parseTreeInventory(out []byte, keepNonContent bool) ([]string, map[string]*
 		entries[rel] = &treeEntry{meta: meta, oid: oid}
 	}
 	slices.Sort(order)
-	return order, entries, nonContent, nil
+	return order, entries, nonContent, gitlinks, nil
 }
 
 // Identity returns a stable description of the source: the repository
-// directory and the resolved tree object id.
-func (s *GitTreeSource) Identity() string { return "git:" + s.repoDir + "@" + s.treeOID }
+// directory and the resolved tree object id, marked when submodules are
+// mounted because the namespace then differs.
+func (s *GitTreeSource) Identity() string {
+	if s.submodules {
+		return "git+submodules:" + s.repoDir + "@" + s.treeOID
+	}
+	return "git:" + s.repoDir + "@" + s.treeOID
+}
 
 // Close terminates the batch child, if one was ever spawned. It is
 // idempotent, and a closed source refuses further reads.
@@ -305,6 +340,10 @@ func (s *GitTreeSource) Close() error {
 	if s.batch != nil {
 		s.batch.close()
 		s.batch = nil
+	}
+	for repo, b := range s.subBatches {
+		b.close()
+		delete(s.subBatches, repo)
 	}
 	return nil
 }
@@ -341,7 +380,7 @@ func (s *GitTreeSource) Open(p string) (io.ReadCloser, FileMeta, error) {
 	if err != nil {
 		return nil, FileMeta{}, err
 	}
-	data, err := s.readBlobLocked(e.oid)
+	data, err := s.readBlobLocked(e)
 	if err != nil {
 		return nil, FileMeta{}, fmt.Errorf("%s: %w", rel, err)
 	}
@@ -354,7 +393,7 @@ func (s *GitTreeSource) Open(p string) (io.ReadCloser, FileMeta, error) {
 
 // Walk visits every blob of the tree in lexicographic path order — the
 // same order the filesystem source uses, so the two can be merged.
-// Submodule entries are not visited. Symlink targets are resolved as
+// Unmounted submodule entries are not visited. Symlink targets are resolved as
 // they are reached, which means a tree containing links spawns the
 // batch child during the walk.
 func (s *GitTreeSource) Walk(ctx context.Context, fn func(FileMeta) error) error {
@@ -386,7 +425,7 @@ func (s *GitTreeSource) statLocked(rel string) (FileMeta, error) {
 		return FileMeta{}, err
 	}
 	if e.meta.Symlink && !e.linkResolved {
-		data, err := s.readBlobLocked(e.oid)
+		data, err := s.readBlobLocked(e)
 		if err != nil {
 			return FileMeta{}, fmt.Errorf("%s: %w", rel, err)
 		}
@@ -405,22 +444,78 @@ func (s *GitTreeSource) entryLocked(rel string) (*treeEntry, error) {
 	return e, nil
 }
 
-// readBlobLocked reads one blob through the batch child, starting it if
-// this is the first read. The caller must hold s.mu.
-func (s *GitTreeSource) readBlobLocked(oid string) ([]byte, error) {
+// readBlobLocked reads one entry's blob through the batch child of the
+// repository that holds it, starting that child if this is its first read.
+// The caller must hold s.mu.
+func (s *GitTreeSource) readBlobLocked(e *treeEntry) ([]byte, error) {
 	if s.closed {
 		return nil, errors.New("git tree source: closed")
 	}
-	if s.batch == nil {
-		ctx := gitcmd.WithClass(context.Background(), s.gitClass)
-		b, err := startGitBatch(ctx, s.repoDir)
+	b, err := s.batchForLocked(context.Background(), e.repo)
+	if err != nil {
+		return nil, err
+	}
+	return b.read(e.oid)
+}
+
+// batchForLocked returns the batch child serving repo, starting it on
+// first use. The source's own repository keeps the historical single
+// child in s.batch. A child started under a context that was cancelled
+// meanwhile is discarded rather than kept. The caller must hold s.mu.
+func (s *GitTreeSource) batchForLocked(ctx context.Context, repo string) (*gitBatch, error) {
+	ctx = gitcmd.WithClass(ctx, s.gitClass)
+	start := func(loc gitLoc) (*gitBatch, error) {
+		b, err := startGitBatchAt(ctx, loc)
 		if err != nil {
 			return nil, err
 		}
-		s.batch = b
-		s.spawns++
+		if err := ctx.Err(); err != nil {
+			b.close()
+			return nil, err
+		}
+		return b, nil
 	}
-	return s.batch.read(oid)
+	if repo == "" || repo == s.repoDir {
+		if s.batch == nil {
+			b, err := start(checkoutLoc(s.repoDir))
+			if err != nil {
+				return nil, err
+			}
+			s.batch = b
+			s.spawns++
+		}
+		return s.batch, nil
+	}
+	if b, ok := s.subBatches[repo]; ok {
+		return b, nil
+	}
+	// Every other repository is a mounted submodule's git directory.
+	b, err := start(gitDirLoc(repo))
+	if err != nil {
+		return nil, err
+	}
+	if s.subBatches == nil {
+		s.subBatches = map[string]*gitBatch{}
+	}
+	s.subBatches[repo] = b
+	s.spawns++
+	return b, nil
+}
+
+// retireBatchLocked closes and forgets a desynchronized batch child so the
+// next read starts a fresh one. The caller must hold s.mu.
+func (s *GitTreeSource) retireBatchLocked(repo string) {
+	if repo == "" || repo == s.repoDir {
+		if s.batch != nil {
+			s.batch.close()
+			s.batch = nil
+		}
+		return
+	}
+	if b, ok := s.subBatches[repo]; ok {
+		b.close()
+		delete(s.subBatches, repo)
+	}
 }
 
 // spawnCount reports how many batch children this source has started.

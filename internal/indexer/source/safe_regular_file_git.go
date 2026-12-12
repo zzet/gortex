@@ -47,7 +47,7 @@ func (s *GitTreeSource) ReadRegularFile(ctx context.Context, name string, maxByt
 	if err := regularMetadataError(meta, maxBytes); err != nil {
 		return nil, meta, err
 	}
-	data, err := s.readRegularBlobLocked(ctx, entry.oid, maxBytes)
+	data, err := s.readRegularBlobLocked(ctx, entry.repo, entry.oid, maxBytes)
 	if err != nil {
 		return nil, meta, fmt.Errorf("%s: %w", rel, err)
 	}
@@ -59,26 +59,17 @@ func (s *GitTreeSource) ReadRegularFile(ctx context.Context, name string, maxByt
 	}
 	return data, meta, nil
 }
-func (s *GitTreeSource) readRegularBlobLocked(ctx context.Context, oid string, maxBytes int64) ([]byte, error) {
+func (s *GitTreeSource) readRegularBlobLocked(ctx context.Context, repo, oid string, maxBytes int64) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if s.batch == nil {
-		batch, err := startGitBatch(ctx, s.repoDir)
-		if err != nil {
-			return nil, err
-		}
-		if err := ctx.Err(); err != nil {
-			batch.close()
-			return nil, err
-		}
-		s.batch = batch
-		s.spawns++
+	batch, err := s.batchForLocked(ctx, repo)
+	if err != nil {
+		return nil, err
 	}
-	data, err := s.batch.readBounded(oid, maxBytes)
-	if s.batch.broken != nil {
-		s.batch.close()
-		s.batch = nil
+	data, err := batch.readBounded(oid, maxBytes)
+	if batch.broken != nil {
+		s.retireBatchLocked(repo)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr

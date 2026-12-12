@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
+	"path/filepath"
 	"time"
 
 	"go.uber.org/zap"
@@ -277,7 +277,11 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 	}
 	adopted := validated.Status != "allocated"
 	reparse := func(ctx context.Context) (source.ContentSource, buildPlan, BuildReport, error) {
-		target, err := source.NewGitTreeSource(ctx, request.RootPath, identity.TreeOID)
+		// Submodules are mounted so the committed base holds what a checkout of
+		// the same commit holds: every view composed on it stands on this
+		// root alone (graphview/dedicated_root.go) and never sees generation
+		// zero's copy of the submodules.
+		target, err := source.NewGitTreeSource(ctx, request.RootPath, identity.TreeOID, source.WithSubmodules(request.RootPath))
 		if err != nil {
 			return nil, buildPlan{}, BuildReport{}, fmt.Errorf("indexer: open claimed base snapshot: %w", err)
 		}
@@ -861,7 +865,25 @@ func (b *SparseGenerationBuilder) claimedBaseCopyPlan(
 	case headTree != treeOID:
 		return false, none, "generation zero covers a different tree"
 	}
-	outside, err := b.generationZeroPathsOutsideTree(ctx, rootPath, repoPrefix, treeOID)
+	// The committed tree's namespace includes its submodules (the re-parse
+	// route mounts them), so the copy is only equivalent when generation zero
+	// indexed each of them at the commit the tree pins. The superproject's
+	// status cannot prove that on its own: an uninitialized submodule is
+	// silent, and submodule.<name>.ignore can hide a modified one.
+	listing, err := source.ListTree(ctx, rootPath, treeOID, source.WithSubmodules(rootPath))
+	switch {
+	case err != nil:
+		return false, none, "the committed tree's inventory is unreadable"
+	case len(listing.Missing) > 0:
+		return false, none, "a submodule of the committed tree is not available locally"
+	}
+	for _, sub := range listing.Mounted {
+		subHead, subClean, subProved := claimedBaseWorkingTreeState(ctx, filepath.Join(rootPath, filepath.FromSlash(sub.Path)))
+		if !subProved || !subClean || subHead != sub.Commit {
+			return false, none, "a submodule is not checked out clean at the commit the tree pins"
+		}
+	}
+	outside, err := b.generationZeroPathsOutsideTree(repoPrefix, listing.Paths)
 	switch {
 	case err != nil:
 		return false, none, "generation zero inventory is unreadable"
@@ -919,20 +941,13 @@ const claimedBaseGitProbeTimeout = 5 * time.Second
 // path it ignores, and the working-copy index admits files by its own rules.
 // A single such file would make the copied base claim a path the committed
 // tree has no bytes for, so its presence sends the build back to the re-parse.
-// The check reads names only — no blob is opened on either side.
-func (b *SparseGenerationBuilder) generationZeroPathsOutsideTree(
-	ctx context.Context,
-	rootPath, repoPrefix, treeOID string,
-) (int, error) {
-	out, err := gitcmd.Output(ctx, rootPath, "ls-tree", "-r", "--name-only", "--full-tree", "-z", treeOID)
-	if err != nil {
-		return 0, err
-	}
-	tree := make(map[string]struct{})
-	for _, name := range strings.Split(out, "\x00") {
-		if name != "" {
-			tree[name] = struct{}{}
-		}
+// The check reads names only — no blob is opened on either side. treePaths is
+// the committed tree's file namespace with its submodules mounted
+// (source.ListTree), the same namespace the re-parse route would index.
+func (b *SparseGenerationBuilder) generationZeroPathsOutsideTree(repoPrefix string, treePaths []string) (int, error) {
+	tree := make(map[string]struct{}, len(treePaths))
+	for _, name := range treePaths {
+		tree[name] = struct{}{}
 	}
 	rows, err := b.Store.AtGeneration(generationZero).FileMetasForRepo(repoPrefix)
 	if err != nil {

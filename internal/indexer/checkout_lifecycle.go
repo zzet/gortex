@@ -3122,11 +3122,13 @@ func dedicatedBaseConfigSections(cfg *config.Config) []DependencyRevisionConfigS
 			Include          []string `json:"include"`
 			RuleFiles        []string `json:"rule_files"`
 			RespectGitignore *bool    `json:"respect_gitignore"`
+			SubmoduleContent string   `json:"submodule_content"`
 		}{
 			Exclude:          cfg.Exclude,
 			Include:          cfg.Include,
 			RuleFiles:        cfg.RuleFiles,
 			RespectGitignore: cfg.RespectGitignore,
+			SubmoduleContent: committedSubmoduleContentVersion,
 		})},
 	}
 }
@@ -3134,6 +3136,14 @@ func dedicatedBaseConfigSections(cfg *config.Config) []DependencyRevisionConfigS
 // dedicatedBaseSourceSelectionSection names the domain beyond the producer's
 // required five.
 const dedicatedBaseSourceSelectionSection = "source-selection"
+
+// committedSubmoduleContentVersion names which files a committed-content
+// build admits from a tree's submodules. It is part of the source-selection
+// digest because it decides the file set exactly as include/exclude do: a
+// generation built while gitlinks were skipped holds none of a submodule's
+// files, and must not be reused by a build that mounts them ("gitlinks-mounted":
+// source.WithSubmodules). Bump it whenever that admission changes.
+const committedSubmoduleContentVersion = "gitlinks-mounted-v1"
 
 // configSectionDigest fingerprints one configuration domain.
 //
