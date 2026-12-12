@@ -37,10 +37,17 @@ func callRegisteredWrapped(t *testing.T, srv *Server, name string, args map[stri
 	return res
 }
 
+// payloadText is a result's first text block: the tool's payload. Session
+// notes (the read-count nudges) ride as later blocks and are not payload.
+func payloadText(res *mcplib.CallToolResult) string {
+	text, _ := singleTextContent(res)
+	return text
+}
+
 func resultObject(t *testing.T, res *mcplib.CallToolResult) map[string]any {
 	t.Helper()
 	var obj map[string]any
-	require.NoError(t, json.Unmarshal([]byte(toolResultText(res)), &obj), "result must be a JSON object: %s", toolResultText(res))
+	require.NoError(t, json.Unmarshal([]byte(payloadText(res)), &obj), "result must be a JSON object: %s", toolResultText(res))
 	return obj
 }
 
@@ -48,7 +55,7 @@ func resultErrorCode(res *mcplib.CallToolResult) string {
 	var obj struct {
 		ErrorCode string `json:"error_code"`
 	}
-	if res == nil || !res.IsError || json.Unmarshal([]byte(toolResultText(res)), &obj) != nil {
+	if res == nil || !res.IsError || json.Unmarshal([]byte(payloadText(res)), &obj) != nil {
 		return ""
 	}
 	return obj.ErrorCode
@@ -94,7 +101,7 @@ func TestMCPGatingInSearchableStage(t *testing.T) {
 					return
 				}
 				var obj map[string]any
-				if json.Unmarshal([]byte(toolResultText(res)), &obj) != nil {
+				if json.Unmarshal([]byte(payloadText(res)), &obj) != nil {
 					continue
 				}
 				_, warming := obj["warming"]
@@ -210,9 +217,14 @@ func TestEdgeToolsResolvingInSearchableWindow(t *testing.T) {
 		require.NoError(t, err, name)
 		require.NotNil(t, res, name)
 		called[need]++
-		text := toolResultText(res)
+		text := payloadText(res)
 		switch need {
 		case graphNeedEdge:
+			if resultErrorCode(res) == string(ErrCodeToolBlockedByMode) {
+				// The session gate answers first for a tool this surface
+				// cannot call at all; that refusal is not a partial answer.
+				break
+			}
 			assert.Equal(t, string(ErrCodeResolving), resultErrorCode(res), "edge tool %q in the searchable window: %s", name, text)
 		case graphNeedMixed:
 			var obj map[string]any
