@@ -27,11 +27,93 @@ type slugCandidate struct {
 	family       string // git common dir shared by linked worktrees ("" = none)
 }
 
-type slugPair struct{ ws, proj string }
+type slugPair struct {
+	ws, proj            string
+	workspaceConfigured bool
+}
 
 func (p slugPair) pair() (string, string) { return p.ws, p.proj }
 
-// resolveRepoSlugs returns the workspace and project names for the repo with
+func (p slugPair) contractWorkspace() string {
+	if p.workspaceConfigured {
+		return p.ws
+	}
+	return ""
+}
+
+type contractWorkspaceState struct {
+	workspace string
+	live      bool
+	removed   bool
+}
+
+func (idx *Indexer) applyRepoSlugGrant(grant slugPair) {
+	idx.SetWorkspaceID(grant.ws)
+	idx.SetProjectID(grant.proj)
+	idx.contractWorkspace = grant.contractWorkspace()
+	idx.contractWorkspaceSet = true
+}
+
+func (mi *MultiIndexer) applyRepoSlugGrants(idx *Indexer, entry *config.RepoEntry, cfg *config.Config, prefix, root string) {
+	grant, peers := mi.resolveRepoSlugGrants(entry, cfg, prefix, root)
+	idx.applyRepoSlugGrant(grant)
+	for peer, peerGrant := range peers {
+		if peer != prefix {
+			mi.seedWarmContractWorkspace(peer, peerGrant.contractWorkspace())
+		}
+	}
+}
+
+func (mi *MultiIndexer) setLiveContractWorkspace(prefix, ws string) {
+	if mi == nil || prefix == "" {
+		return
+	}
+	mi.contractWorkspaces.Store(prefix, contractWorkspaceState{workspace: ws, live: true})
+}
+
+func (mi *MultiIndexer) markRemovedContractWorkspace(prefix string) {
+	if mi == nil || prefix == "" {
+		return
+	}
+	mi.contractWorkspaces.Store(prefix, contractWorkspaceState{removed: true})
+}
+
+func (mi *MultiIndexer) seedWarmContractWorkspace(prefix, ws string) {
+	if mi == nil || prefix == "" {
+		return
+	}
+	next := contractWorkspaceState{workspace: ws}
+	for {
+		cur, loaded := mi.contractWorkspaces.LoadOrStore(prefix, next)
+		if !loaded {
+			return
+		}
+		state := cur.(contractWorkspaceState)
+		if state.live || state.removed || state.workspace == ws {
+			return
+		}
+		if mi.contractWorkspaces.CompareAndSwap(prefix, cur, next) {
+			return
+		}
+	}
+}
+
+func (mi *MultiIndexer) contractWorkspaceOf(prefix string) (string, bool) {
+	if mi == nil {
+		return "", false
+	}
+	v, ok := mi.contractWorkspaces.Load(prefix)
+	if !ok {
+		return "", false
+	}
+	state := v.(contractWorkspaceState)
+	if state.removed {
+		return "", false
+	}
+	return state.workspace, true
+}
+
+// resolveRepoSlugGrant returns the workspace and project names for the repo with
 // the given prefix and root.
 //
 // Precedence for one name: operator config (a global-config repos entry)
@@ -42,9 +124,18 @@ func (p slugPair) pair() (string, string) { return p.ws, p.proj }
 // repository already holds is not honoured: the repo gets its default name and
 // one warning is logged. Linked worktrees of one git repository share their
 // canonical checkout's claim. Nothing is persisted.
-func (mi *MultiIndexer) resolveRepoSlugs(entry *config.RepoEntry, cfg *config.Config, prefix, root string) (ws, proj string) {
+func (mi *MultiIndexer) resolveRepoSlugGrant(entry *config.RepoEntry, cfg *config.Config, prefix, root string) slugPair {
+	grant, _ := mi.resolveRepoSlugGrants(entry, cfg, prefix, root)
+	return grant
+}
+
+func (mi *MultiIndexer) resolveRepoSlugGrants(entry *config.RepoEntry, cfg *config.Config, prefix, root string) (slugPair, map[string]slugPair) {
 	if mi == nil || mi.configMgr == nil {
-		return resolveWorkspaceID(entry, cfg, prefix), resolveProjectID(entry, cfg, prefix)
+		grant := slugPair{
+			ws: resolveWorkspaceID(entry, cfg, prefix), proj: resolveProjectID(entry, cfg, prefix),
+			workspaceConfigured: resolveWorkspaceID(entry, cfg, "") != "",
+		}
+		return grant, nil
 	}
 	self := &slugCandidate{prefix: prefix, root: root, entry: entry, cfg: cfg}
 	if entry != nil && (entry.Workspace != "" || entry.Project != "") {
@@ -61,7 +152,8 @@ func (mi *MultiIndexer) resolveRepoSlugs(entry *config.RepoEntry, cfg *config.Co
 	}
 	_, selfLive := mi.repos[prefix]
 	mi.mu.RUnlock()
-	return mi.assignSlugs(self, roots, selfLive)[prefix].pair()
+	grants := mi.assignSlugs(self, roots, selfLive)
+	return grants[prefix], grants
 }
 
 // liveRepoSlugs resolves every live repo's names in one pass.
@@ -222,25 +314,25 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 		}
 	}
 	out := make(map[string]slugPair, len(cands))
-	grant := func(c *slugCandidate, kind, op, claim string, taken map[string]string) string {
+	grant := func(c *slugCandidate, kind, op, claim string, taken map[string]string) (string, bool) {
 		if op != "" {
-			return op
+			return op, true
 		}
 		if claim == "" {
-			return c.prefix
+			return c.prefix, false
 		}
 		owner, used := taken[claim]
 		if !used || owner == c.prefix || (c.family != "" && familyOf[owner] == c.family) {
 			if !used {
 				taken[claim] = c.prefix
 			}
-			return claim
+			return claim, true
 		}
 		if slugClashWarned.First(kind+"\x00"+c.prefix+"\x00"+claim) && mi.logger != nil {
 			mi.logger.Warn("repo config "+kind+" name is already used by another tracked repository; using the default name instead. Only operator config (global config repos entries or workspace definitions) can place two repositories in one "+kind,
 				zap.String("repo", c.prefix), zap.String("name", claim))
 		}
-		return c.prefix
+		return c.prefix, false
 	}
 	for _, c := range cands {
 		cw := claimWS(c)
@@ -248,10 +340,9 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 		if c.cfg != nil {
 			cp = c.cfg.Project
 		}
-		out[c.prefix] = slugPair{
-			ws:   grant(c, "workspace", c.opWS, cw, wsTaken),
-			proj: grant(c, "project", c.opProj, cp, projTaken),
-		}
+		ws, configured := grant(c, "workspace", c.opWS, cw, wsTaken)
+		proj, _ := grant(c, "project", c.opProj, cp, projTaken)
+		out[c.prefix] = slugPair{ws: ws, proj: proj, workspaceConfigured: configured}
 	}
 	return out
 }
@@ -456,7 +547,7 @@ func (mi *MultiIndexer) staleSlugRepos() []string {
 		if idx.WorkspaceID() == "" || idx.ProjectID() == "" {
 			continue
 		}
-		if idx.WorkspaceID() != w.ws || idx.ProjectID() != w.proj {
+		if idx.WorkspaceID() != w.ws || idx.ProjectID() != w.proj || idx.contractWorkspace != w.contractWorkspace() {
 			changed = append(changed, prefix)
 			continue
 		}
