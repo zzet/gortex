@@ -23,6 +23,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/intern"
+	"github.com/zzet/gortex/internal/killpoint"
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/platform"
@@ -624,7 +625,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	}
 
 	finishPrelude := startWarmupStep(logger, "prelude")
-	ctx = progress.WithReporter(indexer.WithIndexOrigin(ctx, "daemon_warmup"), progress.Nop{})
+	ctx = progress.WithReporter(indexer.WithAutomaticRecovery(indexer.WithIndexOrigin(ctx, "daemon_warmup")), progress.Nop{})
 	// BeginParallelBatch / EndBatch tells every per-repo Indexer
 	// constructed inside the loop to skip both the graph-wide
 	// derivation passes (InferImplements / InferOverrides /
@@ -643,6 +644,16 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			// passes. The topology callback still joins workers and seals its
 			// coordinated bulk connection before returning.
 			state.multiIndexer.ResetBatch()
+		}
+	}()
+	defer func() {
+		// Registered ahead of the deferred-pass join below, so it runs after
+		// that join. A graceful stop must not leave a contracts bit that
+		// forces a re-parse on the next start.
+		if ctx.Err() != nil {
+			if n := state.multiIndexer.SettleContractBitsOnGracefulStop(); n > 0 {
+				logger.Info("daemon: graceful stop settled owed contract passes", zap.Int("repos", n))
+			}
 		}
 	}()
 	finishBatch()
@@ -1093,13 +1104,50 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	})
 	needsRebuild := storeNeedsRebuild(state.graph)
 	forcedFullResolve := warmupFullResolveForced()
+	// Workspace passes an interrupted startup still owed join this one's
+	// changed set (daemon_warmup_work.go). Then record what this startup
+	// owes before any of it runs; the record goes after the end-of-batch
+	// passes.
+	globalWork := newWarmupGlobalWork(state.graph, logger)
+	defer globalWork.settle(ctx)
+	// Owed passes are kept for every configured repository, loaded or not:
+	// one that failed to load this startup still owes them, and begin below
+	// rewrites the record from this set.
+	configuredPrefixes := make(map[string]struct{}, len(repos))
+	for _, prefix := range warmupKnownPrefixes(state.configManager, state.multiIndexer, configuredRepos, repos) {
+		configuredPrefixes[prefix] = struct{}{}
+	}
+	resumedRepos, resumedWhole, resumedGlobal := globalWork.resume(func(prefix string) bool {
+		if _, ok := configuredPrefixes[prefix]; ok {
+			return true
+		}
+		return state.multiIndexer.GetIndexer(prefix) != nil
+	})
+	if resumedGlobal && !resumedWhole && len(resumedRepos) == 0 {
+		// Every repository it named is gone; nothing is owed any more.
+		globalWork.end()
+		resumedGlobal = false
+	}
+	if resumedGlobal {
+		anyChanged = true
+		if resumedWhole {
+			scopeUnknown.Store(true)
+		}
+		for _, prefix := range resumedRepos {
+			changed[prefix] = struct{}{}
+		}
+	}
+	if anyChanged {
+		globalWork.begin(changed, scopeUnknown.Load() || needsRebuild)
+	}
 	deltaPlans, deltaFiles, exactWarmDelta := deltaFrontier.snapshot(
 		int(changedRepos.Load()), scopeUnknown.Load(),
 	)
 	// The exact file frontier must not bypass lifecycle-wide safety signals or
 	// the operator override. These conditions already force a full master
-	// scope below; apply them to the branch selector too.
-	exactWarmDelta = exactWarmDelta && len(deltaFiles) > 0 && !needsRebuild && !forcedFullResolve
+	// scope below; apply them to the branch selector too. Resumed workspace
+	// passes are owed per repository, not per changed file.
+	exactWarmDelta = exactWarmDelta && len(deltaFiles) > 0 && !needsRebuild && !forcedFullResolve && !resumedGlobal
 	logger.Info("daemon: warmup delta frontier",
 		zap.Bool("exact", exactWarmDelta),
 		zap.Bool("forced_full_resolve", forcedFullResolve),
@@ -1198,6 +1246,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		resolveTimer := newWarmupResolveTimer(logger)
 		timedReady := resolveTimer.ready(markReady)
 		var resolveErr error
+		killpoint.Reached("warmup_resolve")
 		if exactWarmDelta {
 			resolveErr = state.multiIndexer.RunPreEnrichResolveFiles(ctx, deltaFiles, timedReady)
 		} else {
@@ -1247,6 +1296,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	if markReady != nil && resolveOK {
 		markReady()
 	}
+	killpoint.Reached("deferred_passes")
 
 	// Drain deferred per-repo passes (semantic enrich / contract
 	// extract+commit). These finish after ready: enrichment is a precision
@@ -1484,6 +1534,11 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	publishReadinessPhase(state, "end_batch_done", true, map[string]any{
 		"elapsed_ms": time.Since(phaseStart).Milliseconds(),
 	})
+	if anyChanged && resolveOK {
+		// The workspace passes this startup owed have run. A failed resolve
+		// keeps the record, so the next start runs them again.
+		globalWork.end()
+	}
 
 	// Seed module-derived edges before releasing base copies so committed
 	// bases include them. This runs after readiness and before watcher startup.

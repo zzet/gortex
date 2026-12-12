@@ -26,6 +26,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer/source"
+	"github.com/zzet/gortex/internal/killpoint"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/progress"
@@ -858,6 +859,14 @@ func (mi *MultiIndexer) beginDeferredPasses(ctx context.Context, applyGate <-cha
 				return
 			}
 			attempt.indexer.runDeferredGoMod()
+			// A contract-core repository's contract pass reads no enrichment
+			// output: run it now and clear its bit, instead of holding the bit
+			// through the whole enrichment pool. With an apply gate the
+			// caller's resolve has not run yet and the receipt is not open, so
+			// that form keeps the pass in the tail.
+			if applyGate == nil {
+				attempt.contractsDone = attempt.indexer.finishContractCoreCensus()
+			}
 			owned = true
 		})
 		if err != nil {
@@ -942,7 +951,11 @@ func (r *DeferredPassesRun) finishOwnedContractTails() {
 				return
 			}
 			idx := attempt.indexer
-			idx.runDeferredContractsAndReleaseSemanticState()
+			if attempt.contractsDone {
+				idx.releaseFinishedContractAttempt()
+			} else {
+				idx.runDeferredContractsAndReleaseSemanticState()
+			}
 			r.mi.refreshColdCensusMetadata(idx)
 			idx.SetSkipResolveInDeferred(false)
 			idx.deferredApplyGate = nil
@@ -2317,6 +2330,9 @@ const (
 
 func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[string]struct{}, onComputeDone func(), admission goModAdmission) error {
 	pending := mi.warmResolutionPasses(scope)
+	// Snapshot who owes the resolve before it starts: a repository that
+	// publishes an owed resolve while this one runs was not covered by it.
+	owing := mi.deferredPassOwners(scope, graph.DeferredPassResolve)
 	mi.runDeferredGoModAll(admission)
 	if err := mi.runMasterResolveHookedContext(ctx, scope, true, onComputeDone); err != nil {
 		return err
@@ -2335,7 +2351,14 @@ func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[strin
 	if err := mi.runCrossRepoResolveContext(ctx, false); err != nil {
 		return err
 	}
-	return finishWarmResolutions(pending)
+	if err := finishWarmResolutions(pending); err != nil {
+		return err
+	}
+	// The resolve a batch index deferred has now run for every repository
+	// in scope (all of them for a whole-graph scope). The exact-frontier
+	// form below resolves only changed files and clears nothing.
+	mi.clearDeferredPassFor(owing, graph.DeferredPassResolve)
+	return nil
 }
 
 // RunPreEnrichResolveFiles preserves an exact warm-reconcile frontier through
@@ -3612,10 +3635,20 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	// must not act on it.
 	endReplace := mi.repositoryReindex.begin(repoPrefix)
 	defer endReplace()
+	// The replacement starts here: record it before the restub and the
+	// eviction below, so a kill before the rebuild publishes is found by the
+	// next start instead of serving an empty repository as fresh.
+	// IndexRepo is an explicit request, never an automatic recovery: the
+	// recovery bound starts over.
+	idx.resetRecoveryAttempts(mi.graph)
+	if err := idx.beginRepoReplacement(withReplacementIndex(context.Background()), mi.graph); err != nil {
+		return nil, err
+	}
 	restubGoModuleRepoIncoming(mi.graph, repoPrefix)
 	if _, _, err := evictRepoCurrentGeneration(mi.graph, repoPrefix); err != nil {
 		return nil, err
 	}
+	killpoint.Reached("indexrepo_evicted")
 	inStructuralReplaceWindow("repository", []string{repoPrefix})
 	indexCtx := context.Background()
 	if reporter != nil {
@@ -4402,10 +4435,15 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 		if err := mi.checkTrackStoreSpace(ctx); err != nil {
 			return err
 		}
+		finishRecovery, recoveryErr := idx.trackRecoveryStart(ctx)
+		if recoveryErr != nil {
+			return recoveryErr
+		}
 		topologyChanged = true
 
 		var indexErr error
 		result, indexErr = idx.indexCtxRaw(ctx, absPath)
+		finishRecovery(ctx, indexErr)
 		if indexErr != nil {
 			return fmt.Errorf("indexing %s: %w", absPath, indexErr)
 		}
@@ -4637,7 +4675,7 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		// here) because the changed-file set is not enumerated on this path, so
 		// callers must key "did this repo change" off FullRetrack instead.
 		fullRetrack := func() (*IndexResult, error) {
-			r, e := idx.indexCtxRaw(ctx, absPath)
+			r, e := idx.indexCtxRaw(withReplacementIndex(ctx), absPath)
 			if e == nil && r != nil {
 				r.FullRetrack = true
 			}
@@ -4660,7 +4698,26 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			zap.Int("changed_files", len(changed)), zap.Int("deleted_files", len(deleted)),
 			zap.Bool("force_full", forceFull), zap.Bool("census_failed", censusErr != nil))
 		defer applyTiming.abort()
+		// Durable work-outstanding records outrank the census: they exist
+		// precisely because a kill can leave every mtime current over a
+		// repository whose replacement, first index or deferred passes never
+		// finished (work_outstanding.go). A record whose automatic recovery
+		// has stopped forces nothing; it stays for status and the log.
+		marker := idx.markerRouteAtBoot()
+		idx.logMarkerRoute(marker)
+		finishRecovery := func(context.Context, error) {}
+		if marker.counted() {
+			finishRecovery = beginMarkerRecovery(idx.repoWorkStoreFor(idx.graph), marker.row, idx.logger)
+		}
+		recoveryReason := ""
 		switch {
+		case marker.fullRetrack:
+			// Ahead of a failed census too: the preserving full-root
+			// incremental pass re-parses only stale files and cannot refill
+			// rows a cut-short replacement evicted.
+			route = "full_retrack"
+			recoveryReason = marker.reason
+			result, err = fullRetrack()
 		case censusErr != nil:
 			// A partial filesystem census cannot safely authorize replacement:
 			// preserve rows below unreadable paths through the existing
@@ -4670,7 +4727,7 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		case forceFull:
 			route = "full_retrack"
 			result, err = fullRetrack()
-		case churn == 0 && !idx.merkleEnabled() && len(idx.extractorVersionStaleLangSet()) == 0 && idx.censusResolutionCurrent(absPath):
+		case churn == 0 && !marker.resumeFirstIndex && !idx.merkleEnabled() && len(idx.extractorVersionStaleLangSet()) == 0 && idx.censusResolutionCurrent(absPath):
 			route = "census_noop"
 			result, err = idx.cleanCensusResult(ctx, detected, start)
 		case churn == 0:
@@ -4700,11 +4757,26 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			result, receipt, batch, err = idx.incrementalReindexPathsWithReceiptMode(absPath, append(changed, deleted...), incrementalPathMode{detectDeletions: true, forceExplicitFiles: true})
 		}
 		applyTiming.complete(err, zap.String("route", route))
+		finishRecovery(ctx, err)
 		if err != nil {
 			return fmt.Errorf("reconciling %s: %w", absPath, err)
 		}
 		if result == nil {
 			return fmt.Errorf("reconciling %s returned a nil result", absPath)
+		}
+		switch {
+		case marker.resumeFirstIndex && !result.FullRetrack:
+			// The census route resumed a cut-short first index; publish its
+			// end, which the cut-short index never reached.
+			owed, pubErr := idx.finishFirstIndexResume(ctx, absPath, result, batchMode.deferResolve)
+			if pubErr != nil {
+				return fmt.Errorf("reconciling %s: %w", absPath, pubErr)
+			}
+			result.RearmedDeferredPasses = owed
+		case len(marker.rearm) > 0 && !result.FullRetrack:
+			// Deferred passes owed without a re-parse: the batch caller
+			// counts the repository as changed so its passes run again.
+			result.RearmedDeferredPasses = append([]string(nil), marker.rearm...)
 		}
 		publishTiming := mi.startReconcilePhase(mi.logger, prefix, "publish_and_catchup", zap.String("route", route))
 		defer publishTiming.abort()
@@ -4795,14 +4867,22 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 
 		publishTiming.complete(nil)
 		// Total includes nested phase timings: do not sum it with them.
-		mi.logger.Info("daemon: reconciled repo from snapshot",
+		reconciledFields := []zap.Field{
 			zap.String("prefix", prefix),
 			zap.String("route", route),
 			zap.Int("changed", len(changed)),
 			zap.Int("deleted", len(deleted)),
 			zap.Bool("full_retrack", result.FullRetrack),
 			zap.Int("stale_files_reindexed", result.StaleFileCount),
-			zap.Duration("elapsed", time.Since(start)))
+			zap.Duration("elapsed", time.Since(start)),
+		}
+		if recoveryReason != "" {
+			reconciledFields = append(reconciledFields, zap.String("reason", recoveryReason))
+		}
+		if len(result.RearmedDeferredPasses) > 0 {
+			reconciledFields = append(reconciledFields, zap.Strings("rearmed_passes", result.RearmedDeferredPasses))
+		}
+		mi.logger.Info("daemon: reconciled repo from snapshot", reconciledFields...)
 		if len(changed) > 0 || len(deleted) > 0 {
 			mi.logger.Debug("daemon: reconcile changed-file census",
 				zap.String("prefix", prefix),

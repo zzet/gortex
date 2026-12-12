@@ -1090,6 +1090,25 @@ func TestOpenDedupesFnValuePlaceholders(t *testing.T) {
 	}
 }
 
+// A gap in the migration registry makes every upgrade across it lose the
+// active analysis generation (preservesAnalysis requires one step per
+// version), and nothing else would notice. The registry runs without a gap
+// from its first step to the current version.
+func TestSchemaMigrationRegistryIsContiguous(t *testing.T) {
+	if len(schemaMigrations) == 0 {
+		t.Fatal("empty migration registry")
+	}
+	first := schemaMigrations[0].version
+	for i, step := range schemaMigrations {
+		if step.version != first+i {
+			t.Fatalf("migration %q is version %d, want %d: the registry has a gap", step.name, step.version, first+i)
+		}
+	}
+	if last := schemaMigrations[len(schemaMigrations)-1].version; last != currentSchemaVersion {
+		t.Fatalf("last migration is version %d, current schema version is %d", last, currentSchemaVersion)
+	}
+}
+
 func TestOpenV46RenamesBuiltinStubLanguagesInPlace(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.sqlite")
 	s, err := Open(path)

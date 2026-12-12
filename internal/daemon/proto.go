@@ -446,6 +446,12 @@ type StatusResponse struct {
 	// listener (via the GORTEX_DAEMON_PPROF_ADDR env var). Empty
 	// string means pprof is not enabled on this daemon.
 	PProfAddr string `json:"pprof_addr,omitempty"`
+	// KillAtArmed is the phase the crash-recovery test seam is armed for
+	// (GORTEX_TEST_KILL_AT in the daemon's start environment). A daemon
+	// armed by accident stops work when it reaches that phase, so status
+	// shows it. Empty on every normal daemon. Display only: nothing arms
+	// the seam through the control protocol.
+	KillAtArmed string `json:"kill_at_armed,omitempty"`
 	// Ready is false while the daemon is still loading the snapshot and
 	// resolving references in the background. It flips true once references
 	// are resolved and the graph is queryable — which can be well before
@@ -548,6 +554,12 @@ type StatusResponse struct {
 	// after its lane, and what is known of the store's repository coupling:
 	// while it is not ready, each repository mutation holds the whole graph.
 	ReachTopology *reach.TopologyStatus `json:"reach_topology,omitempty"`
+	// WorkOutstanding lists durable work-outstanding records: a tracked
+	// repository whose re-track or first index was cut short, or whose
+	// deferred passes have not run, and the workspace passes a startup still
+	// owes. Read from the store's in-memory mirror on every call. Empty when
+	// nothing is outstanding.
+	WorkOutstanding []WorkOutstandingStatus `json:"work_outstanding,omitempty"`
 
 	// BinaryStale is true when the file at the daemon's os.Executable()
 	// path no longer matches the image the daemon is running (size or
