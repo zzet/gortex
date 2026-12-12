@@ -3,13 +3,24 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/search"
+	"github.com/zzet/gortex/internal/textsafe"
 )
 
 // newTestTargetsServer builds a graph where one symbol is exercised by three
@@ -77,7 +88,6 @@ func TestGetTestTargets_CompactIsText(t *testing.T) {
 	for _, want := range []string{
 		"pkg/a_test.go TestAlpha TestZeta", // one line per file, functions sorted
 		"pkg/b_test.go TestBeta",
-		"run: go test -run 'TestAlpha|TestZeta' ./pkg/",
 		"without static links: pkg/u.go::Uncovered",
 	} {
 		if !strings.Contains(out, want) {
@@ -174,7 +184,8 @@ func TestGetTestTargets_JSONShapeUnchanged(t *testing.T) {
 	// Sorting applies to the JSON path too — it was nondeterministic before.
 	require.Equal(t, "pkg/a_test.go", payload.TestTargets[0].File)
 	require.Equal(t, []string{"TestAlpha", "TestZeta"}, payload.TestTargets[0].Functions)
-	require.NotEmpty(t, payload.RunCommands)
+	// This fixture has no checkout on disk, so there is nowhere to run from.
+	require.Empty(t, payload.RunCommands)
 }
 
 func TestGetTestTargetsIndirectRustTests(t *testing.T) {
@@ -219,4 +230,106 @@ func TestGetTestTargetsDirectAndIndirectTests(t *testing.T) {
 	require.Contains(t, out, "pkg/s_test.go")
 	require.Contains(t, out, "pkg/app_test.go")
 	require.Contains(t, out, "TestGreet")
+}
+
+// newNestedModuleTestTargetsServer indexes one repo under the prefix "demo"
+// whose Go module sits in go/, below the repo root. Graph paths then carry a
+// prefix that is no directory on disk, and the repo root holds no go.mod.
+func newNestedModuleTestTargetsServer(t *testing.T) (*Server, string) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "checkout")
+	pkgDir := filepath.Join(dir, "go", "internal", "service")
+	require.NoError(t, os.MkdirAll(pkgDir, 0o755))
+	for path, body := range map[string]string{
+		filepath.Join(dir, "go", "go.mod"):         "module example.com/demo\n\ngo 1.26\n",
+		filepath.Join(pkgDir, "service.go"):        "package service\n\nfunc Run() int { return 1 }\n",
+		filepath.Join(pkgDir, "service_test.go"):   "package service\n\nimport \"testing\"\n\nfunc TestService(t *testing.T) {\n\tif Run() != 1 {\n\t\tt.Fatal(\"unexpected\")\n\t}\n}\n\nfunc TestServiceAgain(t *testing.T) {\n\t_ = Run()\n}\n",
+		filepath.Join(pkgDir, "unrelated_test.go"): "package service\n\nimport \"testing\"\n\nfunc TestUnrelated(t *testing.T) {}\n",
+	} {
+		require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
+	}
+
+	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
+	gc := &config.GlobalConfig{
+		Repos: []config.RepoEntry{{Path: dir, Name: "demo"}},
+	}
+	gc.SetConfigPath(tmpCfg)
+	require.NoError(t, gc.Save())
+	cm, err := config.NewConfigManager(tmpCfg)
+	require.NoError(t, err)
+
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	g := graph.New()
+	mi := indexer.NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
+	for _, entry := range cm.Global().ReposSnapshot() {
+		_, err := mi.TrackRepoCtx(context.Background(), entry)
+		require.NoError(t, err)
+	}
+
+	srv := NewServer(query.NewEngine(g), g, nil, nil, zap.NewNop(), nil, MultiRepoOptions{
+		ConfigManager: cm,
+		MultiIndexer:  mi,
+	})
+	return srv, dir
+}
+
+// TestGetTestTargets_RunCommandUsesPackageDirectory covers a repo indexed
+// under a prefix with its go.mod below the root. `go test ./demo/go/internal/service/`
+// runs from nowhere: the prefix is not a directory, and the repo root is
+// outside the module. The command has to enter the package's own directory.
+func TestGetTestTargets_RunCommandUsesPackageDirectory(t *testing.T) {
+	s, dir := newNestedModuleTestTargetsServer(t)
+	const symbol = "demo/go/internal/service/service.go::Run"
+	require.NotNil(t, s.graph.GetNode(symbol))
+
+	out := testTargetsText(t, s, map[string]any{"ids": symbol, "format": "json"})
+	var payload struct {
+		TestTargets []struct {
+			File      string   `json:"file"`
+			Functions []string `json:"functions"`
+		} `json:"test_targets"`
+		RunCommands []string `json:"run_commands"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &payload), out)
+
+	// The structured target keeps the graph path.
+	require.Len(t, payload.TestTargets, 1)
+	require.Equal(t, "demo/go/internal/service/service_test.go", payload.TestTargets[0].File)
+	require.Equal(t, []string{"TestService", "TestServiceAgain"}, payload.TestTargets[0].Functions)
+
+	pkgDir, ok := textsafe.ShellQuote(filepath.Join(dir, "go", "internal", "service"))
+	require.True(t, ok)
+	require.Equal(t, []string{"go -C " + pkgDir + " test -run 'TestService|TestServiceAgain' ."}, payload.RunCommands)
+
+	compact := testTargetsText(t, s, map[string]any{"ids": symbol, "compact": true})
+	require.Contains(t, compact, "demo/go/internal/service/service_test.go TestService TestServiceAgain\n")
+	require.Contains(t, compact, "run: go -C "+pkgDir+" test -run 'TestService|TestServiceAgain' .\n")
+}
+
+// TestGetTestTargets_NoRunCommandWithoutWorkingCopy: a ref view reads a
+// committed tree and has no directory to run a test from, so the target is
+// reported without a command.
+func TestGetTestTargets_NoRunCommandWithoutWorkingCopy(t *testing.T) {
+	s, _ := newNestedModuleTestTargetsServer(t)
+	const symbol = "demo/go/internal/service/service.go::Run"
+
+	view := &requestView{
+		kind:  requestViewKindRef,
+		files: &refViewFiles{fingerprint: "fp-ref-view", repoPrefix: "demo"},
+		rider: &graphview.ViewRider{
+			RequestedView: "git_ref:refs/heads/feature",
+			ActualView:    "fp-ref-view",
+			Exact:         true,
+		},
+	}
+	req := mcp.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"ids": symbol, "compact": true}
+	res, err := s.handleGetTestTargets(withRequestView(context.Background(), view), req)
+	require.NoError(t, err)
+	require.False(t, res.IsError)
+	out := res.Content[0].(mcp.TextContent).Text
+
+	require.Contains(t, out, "demo/go/internal/service/service_test.go TestService TestServiceAgain\n")
+	require.NotContains(t, out, "run:")
 }
