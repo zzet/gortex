@@ -46,7 +46,7 @@ var extractorVersions = map[string]int{
 	"vbnet":      2,                                      // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      3,                                      // HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: explicitly instantiated generic calls emit call edges)
 	"python":     6,                                      // HTTP client consumers record host/external metadata from URL literals and same-file constants, keep interpolated path parameters, and skip unresolved dynamic root calls (was: os.environ.get / os.getenv reads that handle an unset var on the spot (or, ==, in, is) count as defaulted; optional env-var consumer reads record has_default and cover os.environ.get / single quotes; each name in `from X import a, b` gets its own imports edge, so import lines reach find_usages and rename; decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler)
-	"go":         11,                                     // HTTP consumers record host/external metadata and skip unresolved dynamic root calls (was: re-derive go-types output: constants of an iota block map to their enum-member nodes, so their uses are linked; a method's named receiver and named results get their own nodes; a function-local var x is no package variable; grouped package-level var ( ... ) blocks emit a variable node per name; re-derive go-types output: one call/reference edge per use line, nested modules of the main build loaded; implements confirmed only for verified pairs, owner-qualified external field nodes, no external nodes for in-repo replace targets)
+	"go":         12,                                     // one-line Go types (`type Status string`) no longer carry the next struct's fields as their contract shape, and a type in a grouped `type ( ... )` block spans only its own spec (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls; re-derive go-types output: constants of an iota block map to their enum-member nodes, so their uses are linked; a method's named receiver and named results get their own nodes; a function-local var x is no package variable; grouped package-level var ( ... ) blocks emit a variable node per name; re-derive go-types output: one call/reference edge per use line, nested modules of the main build loaded; implements confirmed only for verified pairs, owner-qualified external field nodes, no external nodes for in-repo replace targets)
 	"cpp":        5,                                      // Unreal reflection/export macros and delegates, multi-base export heads, a definition replaces its forward declaration (was: explicit C++ dispatch for .C and .H)
 	"thrift":     2,                                      // fallback namespace selection orders scopes instead of depending on map iteration
 	"elixir":     2,                                      // Phoenix plug and HEEx component edges are emitted in a stable order
@@ -98,7 +98,7 @@ var extractorVersions = map[string]int{
 // output. Record the language's new version here in the same change that
 // raises it in extractorVersions.
 var extractorRestateVersions = map[string]int{
-	"go": 10, // go-types links the uses of iota-block constants
+	"go": 12, // contract shapes of one-line Go types are no longer taken from the next struct; grouped type specs keep their own lines
 }
 
 // extractorSaltExtLang maps a freshness extension key to the language
