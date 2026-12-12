@@ -321,7 +321,7 @@ func cappedText(s string, maxLines, maxBytes int) string {
 // left; either way the loss is recorded for the briefing.
 func callServerTool(port int, name string, args map[string]any) string {
 	if hookDeadline().IsZero() {
-		return callServerToolTransports(port, name, args)
+		return callServerToolTransports(callServerToolDaemonFn, port, name, args)
 	}
 	raw, _ := callServerToolWithin(port, name, args, callServerToolTimeout)
 	return raw
@@ -329,11 +329,13 @@ func callServerTool(port int, name string, args map[string]any) string {
 
 // callServerToolTransports tries the daemon socket, then the HTTP surface.
 // Each transport bounds itself by hookCallDeadline, so an abandoned call does
-// not outlive the hook deadline by much either.
-func callServerToolTransports(port int, name string, args map[string]any) string {
+// not outlive the hook deadline by much either. The caller passes the socket
+// transport in, so an abandoned call never reads the callServerToolDaemonFn
+// seam after its caller has moved on.
+func callServerToolTransports(viaDaemon func(cwd, name string, args map[string]any) string, port int, name string, args map[string]any) string {
 	cwd := loadHookCWD()
 	if cwd != "" {
-		if raw := callServerToolDaemonFn(cwd, name, args); raw != "" {
+		if raw := viaDaemon(cwd, name, args); raw != "" {
 			return raw
 		}
 	}
@@ -362,7 +364,8 @@ func callServerToolWithin(port int, name string, args map[string]any, timeout ti
 		}
 	}
 	done := make(chan string, 1)
-	go func() { done <- callServerToolTransports(port, name, args) }()
+	viaDaemon := callServerToolDaemonFn
+	go func() { done <- callServerToolTransports(viaDaemon, port, name, args) }()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
