@@ -150,6 +150,24 @@ func TestStopBriefingNamesTheAgentThatEditedWhileRelationsLag(t *testing.T) {
 	}
 }
 
+// Answered before git listed the files (files_pending), the briefing lists the
+// session's own writes instead, and labels them the same way.
+func TestStopBriefingNamesTheAgentThatEditedWhileFilesPending(t *testing.T) {
+	root := t.TempDir()
+	port := stopServer(t, root, `{"changed_files":[],"changed_symbols":[],"complete":false,"graph_status":"pending","files_pending":true}`)
+	runWrites(t, port, "s", root,
+		agentWrite{"", "Edit", filepath.Join(root, "a.go")},
+		agentWrite{"sub-1", "Edit", filepath.Join(root, "b.go")},
+		agentWrite{"", "Edit", filepath.Join(root, "c.go")},
+		agentWrite{"sub-1", "Edit", filepath.Join(root, "c.go")})
+
+	briefing := stopHook(t, port, "s", root)
+	want := "- `a.go`\n- `b.go` (edited by a subagent)\n- `c.go` (edited by you and a subagent)\n"
+	if !strings.Contains(briefing, "before listing the changed files") || !strings.Contains(briefing, want) {
+		t.Errorf("briefing missing\n%sgot:\n%s", want, briefing)
+	}
+}
+
 // The diff is the same, but whose it is changed: that is a new report.
 func TestStopBriefingEmitsAgainWhenTheEditorChanges(t *testing.T) {
 	root := t.TempDir()

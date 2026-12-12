@@ -238,10 +238,10 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 	} else if changes.FilesPending {
 		line = fmt.Sprintf("relations: pending (detect_changes answered within %v before listing the changed files)", detectChangesBudget)
 		if written, ok := writesInDiffedRepo(scope, changes); ok {
-			if len(written) == 0 {
+			if len(written.OwnedFiles) == 0 {
 				return "", true
 			}
-			files = written
+			files, attr = written.OwnedFiles, written
 		}
 	} else {
 		if line = changes.relationsLine(); line == "" {
