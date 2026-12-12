@@ -413,6 +413,14 @@ func (mi *MultiIndexer) scheduleSlugReconcile() {
 			_, failed := mi.reconcileSlugAssignments()
 			r.mu.Lock()
 			retry := failed > 0 && attempt < 6
+			if failed > 0 && !r.again && !retry {
+				// Retries ran out: say so in the durable record before
+				// stopping. A pass scheduled meanwhile sets r.again and
+				// runs below, putting its records back to running.
+				r.mu.Unlock()
+				mi.failRestampWork()
+				r.mu.Lock()
+			}
 			if !r.again && !retry {
 				r.running = false
 				r.mu.Unlock()
@@ -467,6 +475,10 @@ func (mi *MultiIndexer) staleSlugRepos() []string {
 				continue
 			}
 			mi.slugRec.setVerified(prefix, grant)
+			// The stored names match: a re-stamp record an earlier
+			// process left (killed mid re-stamp, or stopped after its
+			// retries failed) is no longer true.
+			mi.endRestampWork(prefix)
 		}
 	}
 	return changed
@@ -493,10 +505,11 @@ func (mi *MultiIndexer) reconcileSlugAssignments() (reindexed, failed int) {
 	// failed pass is retried instead of only logged.
 	for _, prefix := range changed {
 		mi.slugRec.markPending(prefix, true)
+		mi.beginRestampWork(prefix)
 	}
 	want := mi.liveRepoSlugs()
 	for _, prefix := range changed {
-		if _, err := mi.IndexRepo(prefix); err != nil {
+		if err := mi.restampReindex(prefix); err != nil {
 			failed++
 			if mi.logger != nil {
 				mi.logger.Warn("re-indexing a repository after its workspace/project name changed failed; it will be retried", zap.String("repo", prefix), zap.Error(err))
@@ -504,6 +517,7 @@ func (mi *MultiIndexer) reconcileSlugAssignments() (reindexed, failed int) {
 			continue
 		}
 		mi.slugRec.markPending(prefix, false)
+		mi.endRestampWork(prefix)
 		if w, ok := want[prefix]; ok {
 			mi.slugRec.setVerified(prefix, w.ws+"\x00"+w.proj)
 		}

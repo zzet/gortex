@@ -35,7 +35,12 @@ import (
 // index changes in a way an old on-disk DB would not already have, and append a
 // matching schemaMigrations entry describing how to bring an older store
 // forward (in place, or by rebuild).
-const currentSchemaVersion = 47
+const currentSchemaVersion = repoWorkOutstandingSchemaVersion
+
+// repoWorkOutstandingSchemaVersion is the step that adds repo_work_outstanding.
+// The step and currentSchemaVersion both name it, so placing the step after a
+// migration that lands first is a change to this one line.
+const repoWorkOutstandingSchemaVersion = 48
 
 // schemaMigration is one forward step. Exactly one strategy applies:
 //   - rebuild=true: the change introduces structure/data that can only come
@@ -157,6 +162,7 @@ var schemaMigrations = []schemaMigration{
 	{version: 45, name: "fence published bare owner transfers", inPlace: createBareOwnerTransitions, preserveAnalysis: true},
 	{version: 46, name: "cover scoped exact-name reads", inPlace: coverNodeDeclarationIndex, preserveAnalysis: true},
 	{version: 47, name: "name builtin stub languages as the parsers do", inPlace: renameBuiltinStubLanguages, preserveAnalysis: true},
+	{version: repoWorkOutstandingSchemaVersion, name: "record outstanding repository work", inPlace: createRepoWorkOutstanding, preserveAnalysis: true},
 }
 
 // renameBuiltinStubLanguages gives stored builtin stubs the language names

@@ -116,6 +116,13 @@ type repoStatus struct {
 	// scripted consumer must be able to tell "base, declared" from "an
 	// older gortex that did not say" — an absent field is the second.
 	FreshnessScope string `json:"freshness_scope"`
+	// WorkOutstanding lists the daemon's durable work-outstanding records for
+	// this repository: a re-track or first index that was cut short,
+	// deferred passes that have not run, or a re-stamp after a workspace or
+	// project change that is running or failed (kind restamp_pending, phase
+	// running or failed). While one is present the index is not what
+	// IndexedCommit claims, whatever Stale says.
+	WorkOutstanding []daemon.WorkOutstandingStatus `json:"work_outstanding,omitempty"`
 }
 
 // reposFreshnessScope names the generation `gortex repos` reports freshness
@@ -152,10 +159,16 @@ func runRepos(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	work, err := loadRepoWorkOutstanding()
+	if err != nil {
+		return err
+	}
 
 	entries := make([]repoStatus, 0, len(repos))
 	for _, r := range repos {
-		entries = append(entries, describeRepo(indexStates, len(repos), r))
+		entry := describeRepo(indexStates, len(repos), r)
+		entry.WorkOutstanding = daemon.WorkOutstandingFromRows(work[config.ResolvePrefix(r)], nil)
+		entries = append(entries, entry)
 	}
 	// Stable order regardless of config-file ordering so scripted
 	// diffs and the table stay deterministic.
@@ -193,6 +206,18 @@ func loadRepoIndexStates() (map[string]graph.RepoIndexState, error) {
 		return nil, fmt.Errorf("read index freshness from %s: %w", path, err)
 	}
 	return states, nil
+}
+
+// loadRepoWorkOutstanding reads the daemon's work-outstanding records from
+// the same store, read-only, keyed by repo prefix. A store without the table
+// (written by an older build) or no store at all means nothing outstanding.
+func loadRepoWorkOutstanding() (map[string][]graph.RepoWork, error) {
+	path := resolveReposBackendPath()
+	work, err := store_sqlite.ReadRepoWorkOutstanding(path)
+	if err != nil {
+		return nil, fmt.Errorf("read outstanding index work from %s: %w", path, err)
+	}
+	return work, nil
 }
 
 // resolveReposBackendPath picks the store to read freshness from:
@@ -388,13 +413,15 @@ func emitReposBanner(w interface{ Write([]byte) (int, error) }) {
 // emitReposSummary appends a stat strip below the table: total / fresh /
 // stale / never-indexed counts so the eye gets the headline at a glance.
 func emitReposSummary(w interface{ Write([]byte) (int, error) }, entries []repoStatus) {
-	fresh, stale, never, missing := 0, 0, 0, 0
+	fresh, stale, never, missing, outstanding := 0, 0, 0, 0, 0
 	for _, e := range entries {
 		switch {
 		// Missing wins over every freshness bucket: the entry has no
 		// checkout left to be fresh or stale about.
 		case e.Missing:
 			missing++
+		case len(e.WorkOutstanding) > 0:
+			outstanding++
 		case !e.Indexed:
 			never++
 		case e.Stale:
@@ -415,6 +442,9 @@ func emitReposSummary(w interface{ Write([]byte) (int, error) }, entries []repoS
 	}
 	if missing > 0 {
 		stats = append(stats, progress.Stat(strconv.Itoa(missing), "missing", progress.StatBad))
+	}
+	if outstanding > 0 {
+		stats = append(stats, progress.Stat(strconv.Itoa(outstanding), "work outstanding", progress.StatWarn))
 	}
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "  "+progress.StatStrip(stats...))
@@ -456,6 +486,15 @@ func freshnessCell(e repoStatus, tty bool) string {
 	case e.Missing:
 		label = "MISSING"
 		style = progress.StyleErr
+	case len(e.WorkOutstanding) > 0:
+		// Ahead of the freshness row: a cut-short re-track leaves a row
+		// that still names the old commit, or none at all.
+		var stopped bool
+		label, stopped = workOutstandingLabel(e.WorkOutstanding)
+		style = progress.StyleHint
+		if stopped {
+			style = progress.StyleErr
+		}
 	case !e.Indexed:
 		label = "not indexed"
 		style = progress.StyleErr
@@ -467,4 +506,45 @@ func freshnessCell(e repoStatus, tty bool) string {
 		return label
 	}
 	return style.Render(label)
+}
+
+// workOutstandingLabel is the freshness label for a repository with
+// outstanding work, and whether it needs the operator: a stopped recovery or
+// a failed re-stamp. The most serious record wins: a stopped recovery, a
+// failed re-stamp, a re-stamp in progress, a re-track in progress, then
+// passes still owed. A re-stamp outranks a re-track because the re-stamp is
+// itself a re-track and holds that record while it runs.
+func workOutstandingLabel(work []daemon.WorkOutstandingStatus) (string, bool) {
+	const (
+		rankPasses = iota
+		rankRecovering
+		rankRestamping
+		rankRestampFailed
+		rankRecoveryStopped
+	)
+	labels := [...]string{
+		rankPasses:          "passes pending",
+		rankRecovering:      "recovering",
+		rankRestamping:      "restamping",
+		rankRestampFailed:   "restamp failed",
+		rankRecoveryStopped: "recovery stopped",
+	}
+	rank := rankPasses
+	for _, w := range work {
+		r := rankPasses
+		switch {
+		case w.RecoveryStopped:
+			r = rankRecoveryStopped
+		case w.Kind == string(graph.RepoWorkRestamp) && w.Phase == graph.RestampPhaseFailed:
+			r = rankRestampFailed
+		case w.Kind == string(graph.RepoWorkRestamp):
+			r = rankRestamping
+		case w.Kind == string(graph.RepoWorkRetrack):
+			r = rankRecovering
+		}
+		if r > rank {
+			rank = r
+		}
+	}
+	return labels[rank], rank >= rankRestampFailed
 }

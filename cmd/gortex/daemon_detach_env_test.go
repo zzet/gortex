@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/killpoint"
 	"github.com/zzet/gortex/internal/platform"
 )
 
@@ -43,4 +45,13 @@ func TestDetachedDaemonEnvCarriesSQLiteTmpdir(t *testing.T) {
 	require.NoError(t, os.WriteFile(file, []byte("owned fixture"), 0o600))
 	_, err := detachedDaemonEnv(parent, filepath.Join(file, "store.sqlite"))
 	require.ErrorContains(t, err, "resolve detached SQLite temp directory")
+}
+
+// TestAutostartDaemonEnvDropsKillPoint: a daemon Gortex starts on its own
+// never inherits the crash-test seam, and dropping it is not a trust warning.
+func TestAutostartDaemonEnvDropsKillPoint(t *testing.T) {
+	var warn bytes.Buffer
+	got := autostartDaemonEnv([]string{"PATH=/bin", killpoint.EnvVar + "=published", "HOME=/h"}, &warn)
+	require.Equal(t, []string{"PATH=/bin", "HOME=/h"}, got)
+	require.Empty(t, warn.String())
 }

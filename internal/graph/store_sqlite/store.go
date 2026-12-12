@@ -80,6 +80,13 @@ type storeCore struct {
 	firstIndexDrainsMu sync.Mutex
 	firstIndexDrains   map[string]graph.FirstIndexDrain
 
+	// repoWork mirrors generation zero's repo_work_outstanding rows. Loaded at
+	// Open and updated after every committed write, purge and rekey, all of
+	// which hold writeMu; readers take only repoWorkMu, so a status path never
+	// queries SQL for them (repo_work_outstanding.go).
+	repoWorkMu sync.Mutex
+	repoWork   map[repoWorkKey]graph.RepoWork
+
 	// baseFTSPages retains only exact ranked rows keyed by same-transaction
 	// global FTS state and mutable base ownership revision.
 	baseFTSPages symbolFTSPageCache
@@ -1157,6 +1164,9 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	s.installWriterCacheCounters()
 	if err := s.initAnalysisGenerationState(); err != nil {
 		return nil, fmt.Errorf("sqlite analysis generation state: %w", err)
+	}
+	if err := s.loadRepoWork(); err != nil {
+		return nil, fmt.Errorf("sqlite load work-outstanding records: %w", err)
 	}
 	if err := s.prepare(); err != nil {
 		return nil, fmt.Errorf("sqlite prepare: %w", err)

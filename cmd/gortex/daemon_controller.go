@@ -24,6 +24,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/killpoint"
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/reconcile"
@@ -1217,6 +1218,7 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 		GraphIntegrity:     daemon.GraphIntegrityStatusFor(g),
 		Runtime:            runtimeStats,
 		PProfAddr:          daemonPProfAddr(),
+		KillAtArmed:        killpoint.Armed(),
 		Ready:              ready,
 		WarmupSeconds:      c.warmupSeconds.Load(),
 		EnrichmentComplete: enriched,
@@ -1237,6 +1239,7 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	}
 	resp.WarmupIncompleteReason = loadString(&c.incompleteReason)
 	resp.EnrichmentPartial = loadString(&c.enrichmentPartial)
+	resp.WorkOutstanding = daemon.WorkOutstandingFor(g, trackedPrefixFilter(tracked))
 	if c.multiIndexer != nil {
 		resp.RepositoryLanes = c.multiIndexer.RepositoryLanes()
 		topology := c.multiIndexer.ReachTopology()
