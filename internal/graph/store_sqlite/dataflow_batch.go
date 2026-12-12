@@ -37,29 +37,91 @@ func (s *Store) ScanEdgesByKindsBatched(
 		return
 	}
 
-	var after int64
+	s.walkEdgeRowIDWindows(highWater, func(after, end int64) (int64, bool, bool) {
+		edges, next, ok := s.edgeKindPage(kindValues, after, end, batchSize)
+		if !ok || (len(edges) > 0 && !yield(edges)) {
+			return after, false, false
+		}
+		return next, len(edges) == batchSize, true
+	})
+}
+
+// edgeRowIDScanWindow bounds the row-id span one page statement may read. A
+// page asks for batchSize matching rows, and a sparse kind or the unresolved
+// filter can match few rows among millions of other kinds' and generations'
+// rows, so without a bound one statement reads to the high-water mark: one
+// read snapshot held for the whole scan. 65536 row ids keep one statement
+// to milliseconds (under 20 ms in BenchmarkBatchedEdgeKindScan) while a
+// dense kind still fills a whole batch from one window.
+const edgeRowIDScanWindow = 65536
+
+// walkEdgeRowIDWindows drives page over (0, highWater] in windows of at most
+// edgeRowIDScanWindow row ids. page reads rows in (after, end] and reports
+// the highest id it read, whether it filled its batch (so the window may hold
+// more rows past that id), and whether the walk goes on. Once a window is
+// exhausted the walk seeks the generation's next edge id, so a generation
+// whose rows sit at high ids, or with long gaps between them, is not walked
+// one empty window at a time.
+func (s *Store) walkEdgeRowIDWindows(highWater int64, page func(after, end int64) (next int64, full, ok bool)) {
+	indexed := s.edgeGenerationIndexPresent()
+	after := s.edgeRowIDGapEnd(indexed, 0, highWater)
 	for after < highWater {
-		edges, next, ok := s.edgeKindPage(kindValues, after, highWater, batchSize)
-		if !ok || len(edges) == 0 || next <= after {
+		end := min(highWater, after+edgeRowIDScanWindow)
+		next, full, ok := page(after, end)
+		if !ok {
 			return
 		}
-		after = next
-		if !yield(edges) {
-			return
+		if full && next > after {
+			after = next
+			continue
 		}
+		after = s.edgeRowIDGapEnd(indexed, end, highWater)
 	}
 }
 
+// edgeRowIDGapEnd returns the id just below the generation's first edge after
+// after, or highWater when it has none. edges_by_generation (view_gen, id)
+// answers with one seek; without it the walk keeps its plain windows.
+func (s *Store) edgeRowIDGapEnd(indexed bool, after, highWater int64) int64 {
+	if !indexed || after >= highWater {
+		return after
+	}
+	rows, release, err := s.queryReadOrActiveBulk(context.Background(), `SELECT MIN(id) FROM edges INDEXED BY `+
+		edgesByGenerationIndexName+` WHERE view_gen = ? AND id > ? AND id <= ?`, s.viewGen, after, highWater)
+	if err != nil {
+		if !isNoSuchIndexErr(err) {
+			panicOnFatal(err)
+		}
+		return after
+	}
+	defer release()
+	defer rows.Close()
+	var first sql.NullInt64
+	if rows.Next() {
+		if err := rows.Scan(&first); err != nil {
+			panicOnFatal(err)
+			return after
+		}
+	}
+	if err := rows.Err(); err != nil {
+		panicOnFatal(err)
+		return after
+	}
+	if !first.Valid {
+		return highWater
+	}
+	return first.Int64 - 1
+}
+
 func (s *Store) edgeKindHighWater(kinds []string) (int64, bool) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
 	query := `SELECT COALESCE(MAX(id), 0) FROM edges WHERE kind IN (` +
 		inPlaceholders(len(kinds)) + `) AND view_gen = ?`
-	rows, err := s.queryActiveWriteLocked(context.Background(), query, append(toAnyArgs(kinds), s.viewGen)...)
+	rows, release, err := s.queryReadOrActiveBulk(context.Background(), query, append(toAnyArgs(kinds), s.viewGen)...)
 	if err != nil {
 		panicOnFatal(err)
 		return 0, false
 	}
+	defer release()
 	defer rows.Close()
 	if !rows.Next() {
 		return 0, false
@@ -81,8 +143,6 @@ func (s *Store) edgeKindPage(
 	after, highWater int64,
 	limit int,
 ) ([]*graph.Edge, int64, bool) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
 	query := `SELECT id, from_id, to_id, kind, file_path, line,
 	       confidence, confidence_label, origin, tier, cross_repo,
 	       meta, resolve_terminal, resolve_terminal_reason, semantic_source
@@ -94,11 +154,12 @@ func (s *Store) edgeKindPage(
 	args = append(args, after, highWater)
 	args = append(args, toAnyArgs(kinds)...)
 	args = append(args, s.viewGen, limit)
-	rows, err := s.queryActiveWriteLocked(context.Background(), query, args...)
+	rows, release, err := s.queryReadOrActiveBulk(context.Background(), query, args...)
 	if err != nil {
 		panicOnFatal(err)
 		return nil, after, false
 	}
+	defer release()
 	defer rows.Close()
 
 	edges := make([]*graph.Edge, 0, limit)
@@ -219,13 +280,12 @@ func (s *Store) dataflowLightEdgesByNodeIDs(
 }
 
 func (s *Store) queryDataflowLightActive(query string, args ...any) []*graph.Edge {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	rows, err := s.queryActiveWriteLocked(context.Background(), query, args...)
+	rows, release, err := s.queryReadOrActiveBulk(context.Background(), query, args...)
 	if err != nil {
 		panicOnFatal(err)
 		return nil
 	}
+	defer release()
 	defer rows.Close()
 	var out []*graph.Edge
 	for rows.Next() {
