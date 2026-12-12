@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -633,10 +634,10 @@ type ViewBinding struct {
 
 // ExplainView walks the binding chain for one filesystem path.
 //
-// Nothing is built and nothing is probed: every step reads a catalog row or
-// this process's coordinator registry, so the answer describes the daemon a
-// caller is actually talking to rather than one that would exist after a
-// reconciliation.
+// Nothing is built and nothing is probed: every step reads a catalog row,
+// this process's coordinator registry or its live repository registry, so the
+// answer describes the daemon a caller is actually talking to rather than one
+// that would exist after a reconciliation.
 func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewBinding, error) {
 	if l == nil {
 		return ViewBinding{}, fmt.Errorf("indexer: checkout lifecycle is not wired")
@@ -727,12 +728,27 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 		return out, nil
 	}
 	out.GraphID, out.RepoPrefix = primary.GraphID, primary.RepoPrefix
+	// A primary the live registry serves under another prefix is why no
+	// layers are built over it, and why none will be until the two agree.
+	serving, err := l.primaryServing(ctx, *primary)
+	if err != nil {
+		return out, err
+	}
+	explainMismatch := func() {
+		out.Reason = strings.Join(serving.Blockers(), "; ")
+		out.Chain = append(out.Chain, "corpus "+serving.CatalogPrefix+
+			" is not served: the live index for "+serving.Root+" is registered as "+serving.LivePrefix)
+	}
 
 	route, routed, err := l.catalog.GetCheckoutRoute(ctx, checkout.CheckoutID)
 	if err != nil {
 		return out, err
 	}
 	if !routed {
+		if serving.Mismatch() {
+			explainMismatch()
+			return out, nil
+		}
 		out.Reason = "the checkout has no route, so the base corpus answers"
 		return out, nil
 	}
@@ -742,6 +758,10 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 		"route points at graph %s with commit generation %d and dirty generation %d",
 		route.GraphID, route.CommitGenerationID, route.DirtyGenerationID))
 	if !graphview.RouteReady(route) {
+		if serving.Mismatch() {
+			explainMismatch()
+			return out, nil
+		}
 		out.Reason = "the route is " + string(route.State) + " and does not name both generations yet"
 		return out, nil
 	}

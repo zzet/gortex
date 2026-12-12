@@ -766,7 +766,7 @@ func (s *Server) handleReconcileCheckouts(ctx context.Context, req mcp.CallToolR
 		}
 		return s.respondJSONOrTOON(ctx, req, map[string]any{
 			"status":   "reconciled",
-			"families": []map[string]any{renderFamilyReport(report)},
+			"families": []map[string]any{s.renderReconciledFamily(ctx, report)},
 			// Counted for the family that was asked about, the way the
 			// whole-daemon scope counts every family. Leaving it out renders a
 			// family whose build loops are running as one running none.
@@ -780,7 +780,7 @@ func (s *Server) handleReconcileCheckouts(ctx context.Context, req mcp.CallToolR
 	}
 	families := make([]map[string]any, 0, len(sweep.Reports))
 	for _, report := range sweep.Reports {
-		families = append(families, renderFamilyReport(report))
+		families = append(families, s.renderReconciledFamily(ctx, report))
 	}
 	return s.respondJSONOrTOON(ctx, req, map[string]any{
 		"status":            "reconciled",
@@ -931,6 +931,35 @@ func renderFamilyReport(report reconcile.FamilyReport) map[string]any {
 	}
 	if report.Code != "" {
 		out["code"] = report.Code
+	}
+	return out
+}
+
+// renderReconciledFamily renders one family's reconcile report, with what a
+// reconcile cannot see from the catalog alone: a primary the live registry
+// serves under another prefix. The cause rides on the owning checkout's
+// detail, so every front door that already prints details shows it.
+//
+// The reconcile has already run; a failed read of the live binding leaves the
+// report as it was rather than failing the tool.
+func (s *Server) renderReconciledFamily(ctx context.Context, report reconcile.FamilyReport) map[string]any {
+	out := renderFamilyReport(report)
+	blockers, err := s.lifecycle.FamilyServingBlockers(ctx, report.FamilyID)
+	if err != nil || len(blockers) == 0 {
+		return out
+	}
+	rows, _ := out["checkouts"].([]map[string]any)
+	for _, row := range rows {
+		checkoutID, _ := row["checkout_id"].(string)
+		lines, ok := blockers[checkoutID]
+		if !ok || len(lines) == 0 {
+			continue
+		}
+		detail := strings.Join(lines, "; ")
+		if existing, _ := row["detail"].(string); existing != "" {
+			detail = existing + "; " + detail
+		}
+		row["detail"] = detail
 	}
 	return out
 }

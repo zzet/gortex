@@ -644,9 +644,12 @@ func trackedReposOf(c *daemon.Client) (daemon.StatusResponse, trackedReposAnswer
 // worktree would also be naming it as its own main.
 func worktreeCWDErr(worktree string, fam worktreeFamily, familyRepo string) error {
 	if familyRepo != "" {
+		// The daemon cannot say from here whether the view is still being
+		// built or never will be (a family primary served under another
+		// prefix), so the hint names the diagnostic instead of promising one.
 		return fmt.Errorf(
-			"the gortex daemon tracks %s but has not bound the worktree %s to a view yet — run `gortex repos reconcile %s` and retry",
-			familyRepo, worktree, familyRepo)
+			"the gortex daemon tracks %s but serves no view for the worktree %s — run `gortex repos explain-view %s` to see why, then `gortex repos reconcile %s`",
+			familyRepo, worktree, worktree, familyRepo)
 	}
 	remedy := fmt.Sprintf("track its main checkout with `gortex track %s`", fam.mainRepo)
 	if fam.mainRepo == "" {
