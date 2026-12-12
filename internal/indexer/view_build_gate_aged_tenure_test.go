@@ -24,9 +24,14 @@ func TestAgedBackgroundTenureCompletesOneUnit(t *testing.T) {
 		g := openTestViewBuildGate()
 		g.backgroundStarvation = starvation
 		ctx, stop := context.WithCancel(context.Background())
-		defer stop()
-
+		// Every goroutine is joined on every exit, a failure included, so the
+		// bubble never ends with one still parked.
 		var load sync.WaitGroup
+		defer func() {
+			stop()
+			load.Wait()
+		}()
+
 		for range 3 {
 			load.Add(1)
 			go func() {
@@ -48,7 +53,9 @@ func TestAgedBackgroundTenureCompletesOneUnit(t *testing.T) {
 			armedAgain bool
 		}
 		committed := make(chan outcome, 1)
+		load.Add(1)
 		go func() {
+			defer load.Done()
 			for attempts := 1; ctx.Err() == nil; attempts++ {
 				release, err := g.Acquire(ctx, ViewBuildBackground)
 				if err != nil {
@@ -62,6 +69,11 @@ func TestAgedBackgroundTenureCompletesOneUnit(t *testing.T) {
 					withdraw()
 					release()
 					continue
+				case <-ctx.Done():
+					timer.Stop()
+					withdraw()
+					release()
+					return
 				case <-timer.C:
 				}
 				withdraw()
@@ -85,7 +97,5 @@ func TestAgedBackgroundTenureCompletesOneUnit(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("the background build never committed under sustained interactive demand")
 		}
-		stop()
-		load.Wait()
 	})
 }
