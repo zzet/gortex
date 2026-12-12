@@ -260,6 +260,38 @@ func TestReadGraphPreviewTopPerRepoHonorsFilters(t *testing.T) {
 	}
 }
 
+func TestReadGraphPreviewTopExclusionBoundary(t *testing.T) {
+	s := previewFixture(t)
+	scope := graph.PreviewScope{ExcludeRepos: []string{"a", "absent"}}
+	tx, err := s.db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, tc := range []struct {
+		limit int
+		want  bool
+	}{{2, true}, {3, false}} {
+		got, err := previewNeedsVisibleSet(t.Context(), tx, scope, tc.limit)
+		if err != nil || got != tc.want {
+			t.Fatalf("limit %d: visible set = %t, err = %v", tc.limit, got, err)
+		}
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	// The two highest-ranked nodes are excluded. The remaining node still
+	// counts both cross-repo edges, but neither belongs in the output.
+	for _, limit := range []int{2, 3} {
+		for _, perRepo := range []int{0, 1} {
+			nodes, edges := readPreviewTopScope(t, s, scope, limit, perRepo)
+			if len(nodes) != 1 || nodes["c/c.go::C"] != 2 || len(edges) != 0 {
+				t.Fatalf("limit %d perRepo %d: nodes %v, edges %v", limit, perRepo, nodes, edges)
+			}
+		}
+	}
+}
+
 // An exclusion scope ranks the visible nodes and never selects an excluded
 // one (an earlier inversion of the visible set zeroed every degree).
 func TestReadGraphPreviewTopExclusionRanksVisibleNodes(t *testing.T) {
