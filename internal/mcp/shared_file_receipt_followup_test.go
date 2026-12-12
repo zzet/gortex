@@ -704,12 +704,12 @@ func TestSharedReceiptRegisteredRefusalAndVerifiedFollowup(t *testing.T) {
 			}
 			watcher, ok := f.server.currentWatcher().(*sharedReceiptWatcher)
 			require.True(t, ok)
-			var releaseSourceEvents func()
-			if reason == "newer_physical_owner" {
-				// The owner-fence witness isolates B's real physical publish
-				// from native invalidation that can mark A suspect first.
-				releaseSourceEvents = holdSharedReceiptFixtureSourceEvents(t, watcher, retirement.registry, path)
-			}
+			// Native invalidation must not race the controlled first-response
+			// transition. For the owner fence this isolates B's real physical
+			// publish; for both reasons it keeps a late notification of the
+			// edit's own write from marking A suspect inside its first read.
+			// The held events are replayed once the first reply is captured.
+			releaseSourceEvents := holdSharedReceiptFixtureSourceEvents(t, watcher, retirement.registry, path)
 			original := &sharedReceiptOffer{agent: 0, ordinal: 0, population: "loaded", ticket: make(chan *indexer.MutationTicket, 1)}
 			f.edit(original)
 			require.NoError(t, original.err)
@@ -832,9 +832,7 @@ func TestSharedReceiptRegisteredRefusalAndVerifiedFollowup(t *testing.T) {
 			require.NotNil(t, allowance)
 			require.Equal(t, int32(1), allowance.attempts.Load())
 			first := append(json.RawMessage(nil), original.content["get_callers"]...)
-			if releaseSourceEvents != nil {
-				releaseSourceEvents()
-			}
+			releaseSourceEvents()
 			t.Logf("controlled actual first caller response: %s", first)
 			require.Error(t, original.err)
 			require.False(t, original.callerExact)

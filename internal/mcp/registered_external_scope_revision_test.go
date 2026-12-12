@@ -275,9 +275,21 @@ func TestRegisteredExternalScopeRevisionKeepsOnlyCheckedLocalFileRows(t *testing
 				switch transition {
 				case "cancelled_scope":
 					require.ErrorIs(t, caller.Err(), context.Canceled)
-					require.NotNil(t, protocolError)
-					require.Equal(t, "context canceled", protocolError.Message)
-					require.Nil(t, result)
+					// Two honest envelopes exist. The hang firewall answers with a
+					// JSON-RPC error when it sees the cancellation first; the
+					// handler's own in-band refusal wins when it finishes before
+					// the firewall waits, and is the only reply when the per-call
+					// deadline is off. Neither may carry current data.
+					if protocolError != nil {
+						require.Contains(t, protocolError.Message, "context canceled")
+						require.Nil(t, result)
+						break
+					}
+					require.NotNil(t, result)
+					require.True(t, result.IsError, resultText(result))
+					require.Contains(t, resultText(result), tool+": context canceled")
+					require.NotContains(t, resultText(result), `"file_reason":"external_write"`)
+					require.NotContains(t, resultText(result), `"readback_exact":true`)
 				case "revision_only", "unchanged_scope":
 					require.NotNil(t, observed.entry, "the actual registered handler must borrow a current file projection")
 					requireCanonicalDefinitionRows(t, tool, result, expected)
