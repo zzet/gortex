@@ -8,6 +8,11 @@ import "github.com/zzet/gortex/internal/viewmetrics"
 // after constructor pins drain before declaring producer quiescence.
 func (l *CheckoutLifecycle) closeRepositoryCoordinators(prefix string) {
 	l.coordMu.Lock()
+	for id, restart := range l.textRestarts {
+		if restart.owner.primary.RepoPrefix == prefix {
+			l.revokeCheckoutTextRestartLocked(id)
+		}
+	}
 	actors := make(map[*CheckoutCoordinator]struct{})
 	for _, started := range l.started {
 		for _, actor := range started {

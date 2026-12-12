@@ -251,6 +251,7 @@ type CheckoutLifecycle struct {
 	coordMu          sync.Mutex
 	coordinators     map[string]*CheckoutCoordinator
 	coordinatorHeads map[string]checkoutHeadIdentity
+	textRestarts     map[string]*checkoutTextRestart
 	// coordinatorActivating names the checkouts an on-demand activation is
 	// building a coordinator for right now, so a burst of selections spawns
 	// exactly one build. coordinatorClosing rejects new activations once Close
@@ -2339,17 +2340,17 @@ func (l *CheckoutLifecycle) applyCoordinators(ctx context.Context, report reconc
 			report.Checkouts[i].State = entry.State
 		}
 		if report.PrimaryGraphID == "" || entry.State != store_sqlite.CheckoutStateReady {
-			l.dropCoordinator(entry.CheckoutID)
+			l.stopCoordinator(entry.CheckoutID, "", false)
 			l.withdrawStaleRoute(ctx, entry.CheckoutID)
 			continue
 		}
 		checkout, found, err := l.catalog.GetCheckout(ctx, entry.CheckoutID)
 		if err != nil || !found {
-			l.dropCoordinator(entry.CheckoutID)
+			l.stopCoordinator(entry.CheckoutID, "", false)
 			continue
 		}
 		if checkout.EffectiveMode != store_sqlite.CheckoutModeAutomatic {
-			l.dropCoordinator(entry.CheckoutID)
+			l.stopCoordinator(entry.CheckoutID, checkout.Incarnation, false)
 			l.withdrawStaleRoute(ctx, entry.CheckoutID)
 			continue
 		}
@@ -2700,7 +2701,10 @@ func (l *CheckoutLifecycle) ensureCoordinator(
 	}
 	l.coordMu.Unlock()
 	if current != nil {
-		l.dropCoordinator(checkout.CheckoutID)
+		retainText := current.textOwner.incarnation == checkout.Incarnation
+		if !l.stopCheckoutCoordinator(checkout.CheckoutID, "", retainText, current) {
+			return
+		}
 	}
 	coordinator, err := l.buildCoordinator(ctx, primaryGraphID, checkout)
 	if err != nil {
@@ -2922,6 +2926,15 @@ func (l *CheckoutLifecycle) buildCoordinator(
 	})
 	if err != nil {
 		return nil, err
+	}
+	if owners := ownerRead.Owners(); len(owners) == 1 {
+		if family, found, err := l.catalog.GetRepositoryFamily(ctx, checkout.FamilyID); err == nil && found {
+			root, _ := checkoutRootFileInfo(checkout.RootPath)
+			coordinator.textOwner = checkoutTextOwner{
+				incarnation: checkout.Incarnation, primary: owners[0],
+				primaryEpoch: family.PrimaryEpoch, root: root,
+			}
+		}
 	}
 	// Recorded here rather than at registration: the loop is already running
 	// when the constructor returns, and the transitions register only once the
@@ -3375,6 +3388,7 @@ func (l *CheckoutLifecycle) installCoordinatorWithHead(
 		_ = coordinator.Close()
 		return false
 	}
+	l.installCheckoutTextRestartLocked(checkoutID, coordinator)
 	l.coordinators[checkoutID] = coordinator
 	if rememberHead {
 		if l.coordinatorHeads == nil {
@@ -3393,20 +3407,47 @@ func (l *CheckoutLifecycle) installCoordinatorWithHead(
 	return true
 }
 
-// dropCoordinator stops one checkout's coordinator and takes over what it was
-// still going to collect.
+// dropCoordinator stops a coordinator while its checkout and route may
+// survive for a replacement.
+func (l *CheckoutLifecycle) dropCoordinator(checkoutID string) {
+	l.stopCoordinator(checkoutID, "", true)
+}
+
+// stopCoordinator stops one checkout's coordinator and takes over what it was
+// still going to collect. A known incarnation fences a teardown of old rows.
 //
 // It waits for an in-flight cycle, so the generation that cycle is filling
 // reaches a terminal state before the checkout's rows are touched. The
 // handover matters just as much: a stopped coordinator is the last thing that
 // knows which generations were built for its checkout, and the sweep is what
 // keeps insisting on them once it is gone.
-func (l *CheckoutLifecycle) dropCoordinator(checkoutID string) {
+func (l *CheckoutLifecycle) stopCoordinator(checkoutID, incarnation string, retainText bool) {
+	l.stopCheckoutCoordinator(checkoutID, incarnation, retainText, nil)
+}
+
+func (l *CheckoutLifecycle) stopCheckoutCoordinator(checkoutID, incarnation string, retainText bool, expected *CheckoutCoordinator) bool {
 	if l == nil {
-		return
+		return false
 	}
 	l.coordMu.Lock()
 	coordinator := l.coordinators[checkoutID]
+	if expected != nil && coordinator != expected {
+		l.coordMu.Unlock()
+		return false
+	}
+	if coordinator != nil && incarnation != "" && coordinator.textOwner.incarnation != "" &&
+		coordinator.textOwner.incarnation != incarnation {
+		l.coordMu.Unlock()
+		return false
+	}
+	if parked := l.textRestarts[checkoutID]; !retainText && parked != nil &&
+		(incarnation == "" || parked.owner.incarnation == incarnation) {
+		l.revokeCheckoutTextRestartLocked(checkoutID)
+	}
+	var restart *checkoutTextRestart
+	if slot := l.textRestarts[checkoutID]; retainText && coordinator != nil && slot != nil && slot.actor == coordinator {
+		restart = slot
+	}
 	delete(l.coordinators, checkoutID)
 	delete(l.coordinatorHeads, checkoutID)
 	// Under coordMu for the same reason as the install side: the level and
@@ -3422,10 +3463,14 @@ func (l *CheckoutLifecycle) dropCoordinator(checkoutID string) {
 	l.clearCoordinatorStartFailure(checkoutID)
 	l.forgetMutationRefusal(checkoutID)
 	if coordinator != nil {
-		_ = coordinator.Close()
+		err := coordinator.Close()
+		if restart != nil {
+			l.finishCheckoutTextStop(checkoutID, restart, err == nil)
+		}
 		l.oweRetirement(coordinator.DrainRetirements()...)
 		l.stopCheckoutWorkspaces(coordinator.root)
 	}
+	return true
 }
 
 // stopCheckoutWorkspaces stops the language servers a checkout's enrichment
@@ -3575,6 +3620,9 @@ func (l *CheckoutLifecycle) Cancel() {
 		l.retryMu.Unlock()
 		l.coordMu.Lock()
 		l.coordinatorClosing = true
+		for id := range l.textRestarts {
+			l.revokeCheckoutTextRestartLocked(id)
+		}
 		actors := make(map[*CheckoutCoordinator]struct{})
 		for _, actor := range l.coordinators {
 			actors[actor] = struct{}{}
@@ -4652,9 +4700,9 @@ type cleanupHooks struct{ l *CheckoutLifecycle }
 // checkout served from the corpus it is the live file watcher, so purging is
 // detaching it before the enclosing retirement saga removes the checkout's
 // identity and any dedicated corpus it owns.
-func (h cleanupHooks) PurgeCheckoutLayers(ctx context.Context, checkoutID, _ string) error {
+func (h cleanupHooks) PurgeCheckoutLayers(ctx context.Context, checkoutID, incarnation string) error {
 	h.l.oweRoutedGenerations(ctx, checkoutID)
-	h.l.dropCoordinator(checkoutID)
+	h.l.stopCoordinator(checkoutID, incarnation, false)
 	prefix := h.l.prefixForCheckout(ctx, checkoutID)
 	if prefix == "" {
 		return nil
