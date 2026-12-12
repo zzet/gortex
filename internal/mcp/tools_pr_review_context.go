@@ -263,7 +263,12 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 				TotalAffected: imp.TotalAffected,
 				Summary:       imp.Summary,
 			}
-			out.Gates = append(out.Gates, prReviewImpactGate(imp.Risk))
+			impactGate := prReviewImpactGate(imp.Risk)
+			if !complete && impactGate.Status == prReviewPass {
+				impactGate.Status = prReviewWarn
+				impactGate.Detail += " (incomplete: lower bound)"
+			}
+			out.Gates = append(out.Gates, impactGate)
 		}
 	}
 
@@ -275,12 +280,12 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 		dcDetail := detailf("%d changed symbol(s) across %d file(s)", len(out.DiffContext), len(diff.ChangedFiles))
 		if !dcComplete {
 			out.Complete = false
-		}
-		if dcHasUnknown {
 			dcStatus = prReviewWarn
-			dcDetail += " (incomplete: impact budget exhausted; unscored files marked UNKNOWN)"
-		} else if !dcComplete {
-			dcDetail += " (incomplete: impact walk truncated; partial risks are lower bounds)"
+			if dcHasUnknown {
+				dcDetail += " (incomplete: impact budget exhausted; unscored files marked UNKNOWN)"
+			} else {
+				dcDetail += " (incomplete: impact walk truncated; partial risks are lower bounds)"
+			}
 		}
 		out.Gates = append(out.Gates, reviewGate{
 			Name: "diff_context", Status: dcStatus, Detail: dcDetail,

@@ -150,6 +150,12 @@ func hubDiffRepo(t *testing.T, callerCount int) string {
 	return dir
 }
 
+func requireCompleteFalse(t *testing.T, complete *bool, msgAndArgs ...any) {
+	t.Helper()
+	require.NotNil(t, complete, "expected complete field to be present in JSON")
+	require.False(t, *complete, msgAndArgs...)
+}
+
 func decodePRReviewGCXSummary(t *testing.T, payload string) map[string]string {
 	t.Helper()
 	dec := wire.NewDecoder(strings.NewReader(payload))
@@ -305,10 +311,10 @@ func TestDiffContextAndPRReviewContextShareOneImpactBudget(t *testing.T) {
 
 		var got struct {
 			Files    []diffFileGroup `json:"files"`
-			Complete bool            `json:"complete"`
+			Complete *bool           `json:"complete"`
 		}
 		require.NoError(t, json.Unmarshal([]byte(toolText(res)), &got))
-		require.False(t, got.Complete, "exhausted budget must mark diff_context incomplete")
+		requireCompleteFalse(t, got.Complete, "exhausted budget must mark diff_context incomplete")
 		require.Len(t, got.Files, fileCount)
 
 		// No further walks run once the shared budget expires.
@@ -337,12 +343,12 @@ func TestDiffContextAndPRReviewContextShareOneImpactBudget(t *testing.T) {
 
 		var got struct {
 			Verdict     string              `json:"verdict"`
-			Complete    bool                `json:"complete"`
+			Complete    *bool               `json:"complete"`
 			Impact      *prReviewImpact     `json:"impact"`
 			DiffContext []diffContextSymbol `json:"diff_context"`
 		}
 		require.NoError(t, json.Unmarshal([]byte(toolText(res)), &got))
-		require.False(t, got.Complete, "exhausted budget must mark pr_review_context incomplete")
+		requireCompleteFalse(t, got.Complete, "exhausted budget must mark pr_review_context incomplete")
 		require.NotNil(t, got.Impact)
 		require.Equal(t, "MEDIUM", got.Impact.Risk, "partial composite walk must keep its lower-bound risk")
 		require.NotEqual(t, prReviewPass, got.Verdict, "unscored diff_context files must not report PASS")
@@ -401,11 +407,11 @@ func TestDiffContextAndPRReviewContextShareOneImpactBudget(t *testing.T) {
 		require.False(t, res.IsError, "serialization reserve must allow response before request deadline: %s", toolText(res))
 
 		var got struct {
-			Complete    bool                `json:"complete"`
+			Complete    *bool               `json:"complete"`
 			DiffContext []diffContextSymbol `json:"diff_context"`
 		}
 		require.NoError(t, json.Unmarshal([]byte(toolText(res)), &got))
-		require.False(t, got.Complete, "request-derived budget expiry must mark response incomplete")
+		requireCompleteFalse(t, got.Complete, "request-derived budget expiry must mark response incomplete")
 		require.Less(t, slowReserve.calls.Load(), int64(9), "shared budget must stop before composite + all per-file walks")
 
 		unknownCount := 0
@@ -441,15 +447,15 @@ func TestDiffImpactTruncationOver50DirectCallersReportsIncomplete(t *testing.T) 
 
 		var got struct {
 			Files    []diffFileGroup `json:"files"`
-			Complete bool            `json:"complete"`
+			Complete *bool           `json:"complete"`
 		}
 		require.NoError(t, json.Unmarshal([]byte(toolText(res)), &got))
-		require.False(t, got.Complete, "walk capped at 50 direct callers must report complete=false")
+		requireCompleteFalse(t, got.Complete, "walk capped at 50 direct callers must report complete=false")
 		require.Len(t, got.Files, 1)
 		require.Equal(t, "CRITICAL", got.Files[0].Risk)
 	})
 
-	t.Run("pr_review_context reports complete=false without spurious diff_context WARN", func(t *testing.T) {
+	t.Run("pr_review_context reports complete=false and WARNs diff_context gate", func(t *testing.T) {
 		req := mcplib.CallToolRequest{}
 		req.Params.Name = "pr_review_context"
 		req.Params.Arguments = map[string]any{
@@ -466,13 +472,13 @@ func TestDiffImpactTruncationOver50DirectCallersReportsIncomplete(t *testing.T) 
 
 		var got struct {
 			Verdict     string              `json:"verdict"`
-			Complete    bool                `json:"complete"`
+			Complete    *bool               `json:"complete"`
 			Gates       []reviewGate        `json:"gates"`
 			Impact      *prReviewImpact     `json:"impact"`
 			DiffContext []diffContextSymbol `json:"diff_context"`
 		}
 		require.NoError(t, json.Unmarshal([]byte(toolText(res)), &got))
-		require.False(t, got.Complete, "truncated hub walk must report complete=false even with time left")
+		requireCompleteFalse(t, got.Complete, "truncated hub walk must report complete=false even with time left")
 		require.Equal(t, prReviewBlock, got.Verdict)
 		require.NotNil(t, got.Impact)
 		require.Equal(t, "CRITICAL", got.Impact.Risk)
@@ -485,7 +491,8 @@ func TestDiffImpactTruncationOver50DirectCallersReportsIncomplete(t *testing.T) 
 			gates[gate.Name] = gate
 		}
 		require.Equal(t, prReviewBlock, gates["impact"].Status)
-		require.Equal(t, prReviewPass, gates["diff_context"].Status, "truncated hub walk with no UNKNOWN files must not raise diff_context WARN")
+		require.Equal(t, prReviewWarn, gates["diff_context"].Status, "truncated diff_context walk must gate WARN")
+		require.Contains(t, gates["diff_context"].Detail, "truncated")
 
 		gcxReq := mcplib.CallToolRequest{}
 		gcxReq.Params.Name = "pr_review_context"
@@ -508,11 +515,13 @@ func TestDiffImpactTruncationOver50DirectCallersReportsIncomplete(t *testing.T) 
 
 func TestCutCompositeWalkKeepsPartialRiskAndReportsIncomplete(t *testing.T) {
 	cases := []struct {
-		name     string
-		callers  int
-		wantRisk string
-		wantGate string
+		name               string
+		callers            int
+		wantRisk           string
+		wantGate           string
+		wantIncompleteNote bool
 	}{
+		{name: "MEDIUM floor raises impact gate to WARN when cut at depth 2", callers: 2, wantRisk: "MEDIUM", wantGate: prReviewWarn, wantIncompleteNote: true},
 		{name: "HIGH kept when cut at depth 2", callers: 5, wantRisk: "HIGH", wantGate: prReviewWarn},
 		{name: "CRITICAL kept as BLOCK when cut at depth 2", callers: 10, wantRisk: "CRITICAL", wantGate: prReviewBlock},
 	}
@@ -554,12 +563,12 @@ func TestCutCompositeWalkKeepsPartialRiskAndReportsIncomplete(t *testing.T) {
 
 			var got struct {
 				Verdict  string          `json:"verdict"`
-				Complete bool            `json:"complete"`
+				Complete *bool           `json:"complete"`
 				Gates    []reviewGate    `json:"gates"`
 				Impact   *prReviewImpact `json:"impact"`
 			}
 			require.NoError(t, json.Unmarshal([]byte(toolText(res)), &got))
-			require.False(t, got.Complete, "cut composite walk must report complete=false")
+			requireCompleteFalse(t, got.Complete, "cut composite walk must report complete=false")
 			require.NotNil(t, got.Impact)
 			require.Equal(t, tc.wantRisk, got.Impact.Risk, "partial composite walk must keep observed %s risk", tc.wantRisk)
 			require.Equal(t, tc.callers, got.Impact.TotalAffected)
@@ -571,6 +580,9 @@ func TestCutCompositeWalkKeepsPartialRiskAndReportsIncomplete(t *testing.T) {
 				gates[gate.Name] = gate
 			}
 			require.Equal(t, tc.wantGate, gates["impact"].Status)
+			if tc.wantIncompleteNote {
+				require.Contains(t, gates["impact"].Detail, "incomplete: lower bound")
+			}
 
 			slow.calls.Store(0)
 			gcxReq := mcplib.CallToolRequest{}
@@ -626,10 +638,10 @@ func TestDiffContextSortsUnknownBeforeLow(t *testing.T) {
 
 	var got struct {
 		Files    []diffFileGroup `json:"files"`
-		Complete bool            `json:"complete"`
+		Complete *bool           `json:"complete"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(toolText(res)), &got))
-	require.False(t, got.Complete)
+	requireCompleteFalse(t, got.Complete)
 	require.Len(t, got.Files, 3)
 	require.Equal(t, []string{files[1], files[2], files[0]}, []string{
 		got.Files[0].FilePath,
