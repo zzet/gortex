@@ -191,6 +191,61 @@ func TestFreshCallersReplayAReadAReplacementOverlapped(t *testing.T) {
 	require.Equal(t, 2, probes, "the overlapped read is voided and replayed exactly once")
 }
 
+// Given a read voided because a re-index of main.go began during it, when the
+// replay must wait for that re-index longer than a whole projection window,
+// then the replay waits under the caller's ceiling and answers. The window
+// the voided attempt started does not cut the replay's wait short.
+func TestFreshCallersReplayWaitsPastTheVoidedProjectionWindow(t *testing.T) {
+	f := newFreshReplaceFixture(t)
+	var (
+		probes  int
+		done    <-chan struct{}
+		holdErr error
+		waits   atomic.Int32
+		mu      sync.Mutex
+		latched []time.Time // when each projection window started
+		windows []time.Time // and its deadline
+	)
+	freshReadReplaceProbe = func() {
+		probes++
+		if probes == 1 {
+			done, holdErr = f.replaceHeld()
+		}
+	}
+	freshReadReplaceWaitHook = func() {
+		if waits.Add(1) == 1 {
+			time.AfterFunc(3*projectedReadBudget, f.open)
+		}
+	}
+	projectedReadWindowLatchHook = func(deadline time.Time) {
+		mu.Lock()
+		defer mu.Unlock()
+		latched = append(latched, time.Now())
+		windows = append(windows, deadline)
+	}
+	t.Cleanup(func() {
+		freshReadReplaceProbe, freshReadReplaceWaitHook, projectedReadWindowLatchHook = nil, nil, nil
+	})
+
+	res := f.callers(t)
+	require.NoError(t, holdErr)
+	f.open()
+	awaitGap(t, done, "the held re-index of main.go")
+	assertNoFreshTornRead(t, res)
+	require.False(t, res.IsError, "the replay waited out the re-index: %s", resultText(res))
+	require.Equal(t, 2, probes, "the overlapped read is voided and replayed exactly once")
+	require.GreaterOrEqual(t, waits.Load(), int32(1), "the replay found main.go's window open and waited")
+	// The replay still reads under a projection window: one of its own,
+	// started after the void and no longer than the projection budget.
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, windows, 2, "the first attempt and the replay each start one projection window")
+	require.True(t, windows[1].After(windows[0]), "the replay's window is its own, not the voided attempt's")
+	require.True(t, windows[1].After(latched[1]), "the replay's window is open when it starts")
+	require.LessOrEqual(t, windows[1].Sub(latched[1]), projectedReadBudget,
+		"the replay's window is bounded by the projection budget")
+}
+
 // Given a re-index of other.go held mid-replacement, when callers of
 // main.go's Target are read fresh, then the read neither waits for nor is
 // voided by the window over a file its answer does not depend on.

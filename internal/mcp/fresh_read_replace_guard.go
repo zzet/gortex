@@ -277,6 +277,23 @@ func retryFreshReadReplaced(attempt mcpserver.ToolHandlerFunc) mcpserver.ToolHan
 			if attempts >= freshReadReplaceAttempts {
 				return freshReadReplacePending(time.Since(started)), nil
 			}
+			rearmProjectedReadBudget(ctx)
 		}
 	}
+}
+
+// rearmProjectedReadBudget clears the projection window a voided attempt
+// started, so its replay waits for the re-index and then starts its own
+// window, as a first attempt does. The voided attempt's window would
+// otherwise cut the replay's waits short. The caller's ceiling still caps
+// both the waits and the new window, and the allowance still bounds the
+// number of attempts.
+func rearmProjectedReadBudget(ctx context.Context) {
+	allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
+	if allowance == nil {
+		return
+	}
+	allowance.deadlineMu.Lock()
+	allowance.deadline = time.Time{}
+	allowance.deadlineMu.Unlock()
 }

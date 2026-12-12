@@ -581,7 +581,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				replaceGuard.overlapped(s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles)) {
 				// The answer passed every ownership check but a replace window
 				// overlapped it: replay through the allowance, which also
-				// discards this attempt's accepted projections.
+				// discards this attempt's accepted projections. The replay
+				// waits for the re-index under a projection window of its own.
+				rearmProjectedReadBudget(ctx)
 				return nil, errProjectedSourceMoved
 			} else {
 				res, hErr = s.commitFreshSymbolPage(ctx, res, req.Params.Name, view)

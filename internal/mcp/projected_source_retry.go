@@ -158,9 +158,17 @@ func projectedReadBudgetAfterFreshness(ctx context.Context) context.Context {
 			}
 		}
 		allowance.deadline = deadline
+		if hook := projectedReadWindowLatchHook; hook != nil {
+			hook(deadline)
+		}
 	}
 	return context.WithValue(ctx, projectedSourceDeadlineKey{}, allowance.deadline)
 }
+
+// projectedReadWindowLatchHook observes each projection window an allowance
+// starts. Tests use it to check that a replay starts a bounded window of its
+// own.
+var projectedReadWindowLatchHook func(deadline time.Time)
 
 // Only observed time inside the watcher barrier is cumulative. In particular
 // projection/handler work between attempts never becomes reported wait time.
