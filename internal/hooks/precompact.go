@@ -305,69 +305,104 @@ func cappedText(s string, maxLines, maxBytes int) string {
 	return cut + "\n… truncated …\n"
 }
 
-// callServerTool resolves a Gortex tool call for a hook handler. Live hook
-// invocations carry a CWD and use the daemon's default AF_UNIX socket first;
-// the optional HTTP REST surface is a compatibility fallback for older
-// integrations and focused tests. Returns "" on any error so callers degrade
-// silently.
+// callServerTool resolves a Gortex tool call for a hook handler and returns
+// "" on any error so callers degrade silently. See callServerToolReach for
+// how the call is carried and for the reachability verdict a caller that
+// reports a stalled daemon needs instead.
+func callServerTool(port int, name string, args map[string]any) string {
+	raw, _ := callServerToolReach(port, name, args)
+	return raw
+}
+
+// callServerToolReach resolves a Gortex tool call for a hook handler and
+// reports whether a daemon was reached. Live hook invocations carry a CWD and
+// use the daemon's default AF_UNIX socket first; the optional HTTP REST surface
+// is a compatibility fallback for older integrations and focused tests. It
+// returns "" on any error so callers degrade silently.
 //
 // The socket fallback is gated on a set hookCWD (see setHookCWD): the pure-HTTP
 // unit tests never set it, so they keep their existing "no bridge" semantics,
 // while a live hook process — which sets hookCWD from the payload — reaches a
 // normally-running daemon that only listens on the socket.
-func callServerTool(port int, name string, args map[string]any) string {
+//
+// reached is false only when no transport got an answer — every dial was
+// refused, every connection dropped — which is what an unreachable bridge
+// looks like, however long the failure took. It is not inferred from the
+// reply's timing: a refused dial can outlast a briefing's whole budget
+// (#2250).
+//
+// Only a non-empty reply from the socket seam counts as reaching the daemon.
+// The seam folds a failed dial and a daemon's tool error into the same "", so
+// an empty one is no evidence either way and falls through to HTTP.
+func callServerToolReach(port int, name string, args map[string]any) (raw string, reached bool) {
 	cwd := loadHookCWD()
 	if cwd != "" {
 		if raw := callServerToolDaemonFn(cwd, name, args); raw != "" {
-			return raw
+			return raw, true
 		}
 	}
 	return callServerToolHTTP(port, name, args)
 }
 
+// toolReply is one resolved tool call: the text a daemon answered with, and
+// whether a daemon answered at all.
+type toolReply struct {
+	raw     string
+	reached bool
+}
+
 // callServerToolWithin is callServerTool bounded by timeout. answered is false
 // when the call did not return in time: the bridge is reachable but busy,
 // which a briefing reports instead of folding it into the silence of an
-// unreachable bridge. The abandoned call ends with the hook process.
-func callServerToolWithin(port int, name string, args map[string]any, timeout time.Duration) (raw string, answered bool) {
-	done := make(chan string, 1)
-	go func() { done <- callServerTool(port, name, args) }()
+// unreachable bridge. reached is callServerToolReach's verdict, and false
+// whenever answered is, since an abandoned call says nothing. The abandoned
+// call ends with the hook process.
+func callServerToolWithin(port int, name string, args map[string]any, timeout time.Duration) (raw string, answered, reached bool) {
+	done := make(chan toolReply, 1)
+	go func() {
+		raw, reached := callServerToolReach(port, name, args)
+		done <- toolReply{raw: raw, reached: reached}
+	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
-	case raw = <-done:
-		return raw, true
+	case reply := <-done:
+		return reply.raw, true, reply.reached
 	case <-timer.C:
-		return "", false
+		return "", false, false
 	}
 }
 
 // callServerToolHTTP issues a POST /v1/tools/{name} against the server and
-// returns the text content from the first response block. Returns empty string
-// on any error (server unreachable, non-200, missing content).
-func callServerToolHTTP(port int, name string, args map[string]any) string {
+// returns the text content from the first response block, and whether the
+// server answered at all. reached is true once any HTTP response has arrived,
+// whatever its status or body: something is listening on the port. It is false
+// only when the request failed before that (server unreachable, connection
+// dropped). The text is empty on any error (server unreachable, non-200,
+// missing content).
+func callServerToolHTTP(port int, name string, args map[string]any) (raw string, reached bool) {
 	if args == nil {
 		args = map[string]any{}
 	}
 	body, err := json.Marshal(map[string]any{"arguments": args})
 	if err != nil {
-		return ""
+		return "", false
 	}
 
 	client := &http.Client{Timeout: 2 * time.Second}
 	url := fmt.Sprintf("http://localhost:%d/v1/tools/%s", port, name)
 	resp, err := client.Post(url, "application/json", bytes.NewReader(body))
 	if err != nil {
-		return ""
+		return "", false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return ""
+		return "", true
 	}
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return ""
+		return "", true
 	}
 
 	var parsed struct {
@@ -378,10 +413,10 @@ func callServerToolHTTP(port int, name string, args map[string]any) string {
 		IsError bool `json:"isError"`
 	}
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
-		return ""
+		return "", true
 	}
 	if parsed.IsError || len(parsed.Content) == 0 {
-		return ""
+		return "", true
 	}
-	return parsed.Content[0].Text
+	return parsed.Content[0].Text, true
 }
