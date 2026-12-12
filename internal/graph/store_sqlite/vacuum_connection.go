@@ -7,14 +7,160 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // SQLite's deprecated temp_store_directory pragma changes a process-global
-// pointer. Serialize our dedicated FILE connections, including restoration and
-// physical close. Ordinary store connections retain temp_store(MEMORY).
-// This is separate from each store's write gate: two open stores can compact
-// concurrently otherwise. Waiting for this guard remains cancelable.
-var vacuumTempDirectoryGate sqliteWriteGate
+// pointer. Serialize exclusive directory mutations (VACUUM, including
+// restoration and physical close) against every connection that uses
+// temp_store(FILE) (such as preview ranking builds). Ordinary store connections
+// retain temp_store(MEMORY). This is separate from each store's write gate: two
+// open stores can compact concurrently otherwise. Waiting for this guard remains
+// cancelable.
+var vacuumTempDirectoryGate sqliteTempDirectoryGate
+
+// sqliteTempDirectoryGate is a context-aware RW gate over SQLite's process-global
+// temp_store_directory. Exclusive holders (VACUUM) mutate and restore the
+// directory; shared holders (disk-backed preview reads) use FILE temp storage
+// without mutating it. Exclusive waiters block new shared admissions so VACUUM
+// is not starved by concurrent reads.
+type sqliteTempDirectoryGate struct {
+	mu             sync.Mutex
+	cond           chan struct{}
+	readers        int
+	writer         bool
+	waitingWriters int
+	waiters        atomic.Int32
+}
+
+func (g *sqliteTempDirectoryGate) waiting() int32 { return g.waiters.Load() }
+
+func (g *sqliteTempDirectoryGate) waitChanLocked() <-chan struct{} {
+	if g.cond == nil {
+		g.cond = make(chan struct{})
+	}
+	return g.cond
+}
+
+func (g *sqliteTempDirectoryGate) notifyLocked() {
+	if g.cond != nil {
+		close(g.cond)
+		g.cond = nil
+	}
+}
+
+func (g *sqliteTempDirectoryGate) Lock() {
+	_ = g.LockContext(context.Background())
+}
+
+func (g *sqliteTempDirectoryGate) LockContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g.mu.Lock()
+	if !g.writer && g.readers == 0 {
+		g.writer = true
+		g.mu.Unlock()
+		return nil
+	}
+	g.waitingWriters++
+	g.waiters.Add(1)
+	defer g.waiters.Add(-1)
+	for {
+		if !g.writer && g.readers == 0 {
+			if err := ctx.Err(); err != nil {
+				g.waitingWriters--
+				if g.waitingWriters == 0 {
+					g.notifyLocked()
+				}
+				g.mu.Unlock()
+				return err
+			}
+			g.waitingWriters--
+			g.writer = true
+			g.mu.Unlock()
+			return nil
+		}
+		ch := g.waitChanLocked()
+		g.mu.Unlock()
+		select {
+		case <-ch:
+			g.mu.Lock()
+		case <-ctx.Done():
+			g.mu.Lock()
+			g.waitingWriters--
+			if g.waitingWriters == 0 {
+				g.notifyLocked()
+			}
+			g.mu.Unlock()
+			return ctx.Err()
+		}
+	}
+}
+
+func (g *sqliteTempDirectoryGate) Unlock() {
+	g.mu.Lock()
+	if !g.writer {
+		g.mu.Unlock()
+		panic("store_sqlite: unlock of unlocked temp directory gate")
+	}
+	g.writer = false
+	g.notifyLocked()
+	g.mu.Unlock()
+}
+
+func (g *sqliteTempDirectoryGate) RLockContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g.mu.Lock()
+	if !g.writer && g.waitingWriters == 0 {
+		g.readers++
+		g.mu.Unlock()
+		return nil
+	}
+	g.waiters.Add(1)
+	defer g.waiters.Add(-1)
+	for {
+		if !g.writer && g.waitingWriters == 0 {
+			if err := ctx.Err(); err != nil {
+				g.mu.Unlock()
+				return err
+			}
+			g.readers++
+			g.mu.Unlock()
+			return nil
+		}
+		ch := g.waitChanLocked()
+		g.mu.Unlock()
+		select {
+		case <-ch:
+			g.mu.Lock()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (g *sqliteTempDirectoryGate) RUnlock() {
+	g.mu.Lock()
+	if g.readers <= 0 {
+		g.mu.Unlock()
+		panic("store_sqlite: runlock of unlocked temp directory gate")
+	}
+	g.readers--
+	if g.readers == 0 {
+		g.notifyLocked()
+	}
+	g.mu.Unlock()
+}
 
 // ErrVacuumTempDirectory means no VACUUM ran because its scratch volume could
 // not be confirmed. Callers must skip instead of assuming the system temp
@@ -33,6 +179,14 @@ func (s *Store) withVacuumConnection(ctx context.Context, run func(*sql.Conn) er
 		return err
 	}
 	defer vacuumTempDirectoryGate.Unlock()
+	return s.withVacuumConnectionLocked(ctx, run)
+}
+
+// withVacuumConnectionLocked runs with vacuumTempDirectoryGate already held
+// exclusively by the caller (used by Store.vacuum, which acquires the
+// temp-directory gate before writeMu so VACUUM waits for disk-temp preview
+// builds without blocking writers).
+func (s *Store) withVacuumConnectionLocked(ctx context.Context, run func(*sql.Conn) error) (result error) {
 
 	// Ask the existing physical database, rather than interpreting a possibly
 	// escaped file: URI or guessing a default path. A memory database has no

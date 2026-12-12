@@ -637,7 +637,10 @@ func (c *realController) Untrack(ctx context.Context, p daemon.UntrackParams) (j
 	}
 
 	status := "untracked"
-	if result.Demoted {
+	switch {
+	case result.Pending:
+		status = "untracking"
+	case result.Demoted:
 		status = "demoted"
 	}
 	payload := map[string]any{
@@ -646,6 +649,9 @@ func (c *realController) Untrack(ctx context.Context, p daemon.UntrackParams) (j
 		"prefix":        result.Prefix,
 		"nodes_removed": result.NodesRemoved,
 		"edges_removed": result.EdgesRemoved,
+	}
+	if result.Pending {
+		payload["pending"] = true
 	}
 	if len(result.Revoked) > 0 {
 		payload["revoked_intents"] = result.Revoked

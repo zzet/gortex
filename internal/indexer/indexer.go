@@ -1568,6 +1568,8 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err
 				cancel()
 			}
 		}
+		var langErrs []error
+		failed := make(map[string]struct{})
 		for _, language := range languages {
 			files := byLanguage[language]
 			var result *semantic.EnrichResult
@@ -1586,7 +1588,13 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err
 					zap.String("language", language),
 					zap.Int("files", len(files)),
 					zap.Error(err))
-				return fmt.Errorf("%s: %s enrichment of %d files: %w", idx.repoPrefix, language, len(files), err)
+				// The repo's other languages are independent batches: run
+				// them anyway, and keep only this language's files pending.
+				langErrs = append(langErrs, fmt.Errorf("%s: %s enrichment of %d files: %w", idx.repoPrefix, language, len(files), err))
+				for _, file := range files {
+					failed[file] = struct{}{}
+				}
+				continue
 			}
 			if result != nil {
 				idx.logger.Info("semantic enrichment result",
@@ -1599,13 +1607,33 @@ func (idx *Indexer) runDeferredEnrichErr(ctx context.Context, startup bool) (err
 					zap.Float64("coverage", result.CoveragePercent),
 				)
 				if result.Partial {
-					return fmt.Errorf("%s: %s enrichment of %d files stopped partial", idx.repoPrefix, language, len(files))
+					langErrs = append(langErrs, fmt.Errorf("%s: %s enrichment of %d files stopped partial", idx.repoPrefix, language, len(files)))
+					for _, file := range files {
+						failed[file] = struct{}{}
+					}
 				}
 			}
 		}
 		// A file frontier proves only that the affected language/file batches
 		// were refreshed. It must never publish the whole-repository completion
 		// marker: files and packages outside this exact frontier did not run.
+		if len(failed) > 0 {
+			// Some languages failed or stopped partial. Discharge the files
+			// whose batches completed and keep the failed ones pending, so a
+			// language that keeps failing does not hold back its siblings.
+			completed := make([]string, 0, len(pendingFiles))
+			for _, file := range pendingFiles {
+				if _, bad := failed[file]; !bad {
+					completed = append(completed, file)
+				}
+			}
+			semantic.AdmitApply(enrichCtx, func() {
+				if idx.clearPendingEnrichFiles(pendingGeneration, completed) {
+					idx.dischargePendingEnrichFrontier(completed)
+				}
+			})
+			return errors.Join(langErrs...)
+		}
 		semantic.AdmitApply(enrichCtx, func() {
 			if idx.clearPendingEnrich(pendingGeneration) {
 				// The whole dispatched frontier is discharged, not just the paths a
@@ -7768,6 +7796,7 @@ type incrementalPathMode struct {
 	publication            *PublicationStamps
 	pointPublicationTarget string // optional exact graph path for observed ownership
 	readRepair             *ReadRepairObservation
+	sourceEditReads        *repositorySourceEditReads
 	relationsRead          *relationsReadFrontier // optional point-only validated read coverage
 	onRelations            func(bool)             // file publication complete; true means the owned rebind was refused
 	onRepairedFiles        func(absPaths []string, all bool)
