@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"slices"
 	"strings"
@@ -35,7 +36,7 @@ import (
 // index changes in a way an old on-disk DB would not already have, and append a
 // matching schemaMigrations entry describing how to bring an older store
 // forward (in place, or by rebuild).
-const currentSchemaVersion = 47
+const currentSchemaVersion = 48
 
 // schemaMigration is one forward step. Exactly one strategy applies:
 //   - rebuild=true: the change introduces structure/data that can only come
@@ -157,6 +158,7 @@ var schemaMigrations = []schemaMigration{
 	{version: 45, name: "fence published bare owner transfers", inPlace: createBareOwnerTransitions, preserveAnalysis: true},
 	{version: 46, name: "cover scoped exact-name reads", inPlace: coverNodeDeclarationIndex, preserveAnalysis: true},
 	{version: 47, name: "name builtin stub languages as the parsers do", inPlace: renameBuiltinStubLanguages, preserveAnalysis: true},
+	{version: 48, name: "cover exact repository node histograms", inPlace: widenStatsHistogramIndex, preserveAnalysis: true},
 }
 
 // renameBuiltinStubLanguages gives stored builtin stubs the language names
@@ -201,6 +203,35 @@ func coverNodeDeclarationIndex(tx *sql.Tx) error {
 		return err
 	}
 	_, err = tx.Exec(nodesByNameIndexDDL)
+	return err
+}
+
+func widenStatsHistogramIndex(tx *sql.Tx) error {
+	// An upgrade through v36 already built the current definition.
+	covered, err := indexColumnsMatch(tx, "nodes_stats_histogram", []string{"view_gen", "kind", "language", "repo_prefix"})
+	if err != nil || covered {
+		return err
+	}
+	log.Print("store_sqlite: rebuilding nodes_stats_histogram for v48; this can take tens of seconds on large stores")
+	if _, err := tx.Exec("DROP INDEX IF EXISTS nodes_stats_histogram"); err != nil {
+		return err
+	}
+	if err := createStatsHistogramIndex(tx); err != nil {
+		return err
+	}
+	// DROP removes this index's sqlite_stat1 row. Replace it while the
+	// index is warm so an otherwise healthy store doesn't need a full
+	// planner refresh on open. Never seed a zero-row estimate.
+	var populated bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM nodes)`).Scan(&populated); err != nil || !populated {
+		return err
+	}
+	// Match the other generation indexes' sampling. Mixing exact and
+	// sampled view_gen fanout can redirect reads to nodes_by_generation.
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA analysis_limit=%d`, plannerStatsAnalysisLimit)); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`ANALYZE nodes_stats_histogram`)
 	return err
 }
 
