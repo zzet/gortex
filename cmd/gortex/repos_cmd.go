@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/progress"
 	"github.com/zzet/gortex/internal/tui"
 )
@@ -44,6 +46,10 @@ Freshness is read straight out of the graph store. The store is located
 in this order: --backend-path if given, else the store a running daemon
 recorded at startup (so a daemon started with --backend-path is followed
 without repeating the flag here), else ~/.gortex/store/store.sqlite.
+When a daemon is running, gortex repos also reads each repository's
+tracked_repos[].restamp_state from daemon status and renders "restamping"
+or "restamp failed" in the FRESHNESS column while a workspace/project
+re-stamp is in progress or failed.
 
 Scope: the freshness rows are the BASE corpus only. This command reads
 repo_index_state directly, restricted to the base view generation, and
@@ -108,6 +114,10 @@ type repoStatus struct {
 	// go fresh again, so it is reported as its own state rather than
 	// collapsing into "stale" behind an empty HEAD (#312).
 	Missing bool `json:"missing,omitempty"`
+	// RestampState mirrors the running daemon's tracked_repos[].restamp_state
+	// field: "restamping" while a workspace/project re-stamp is in progress,
+	// "failed" when re-stamping failed, or empty when idle or offline.
+	RestampState string `json:"restamp_state,omitempty"`
 	// FreshnessScope names which generation the Indexed* / Stale fields
 	// describe. It is always reposFreshnessScope ("base"): the door this
 	// command reads through is base-only by construction
@@ -152,10 +162,11 @@ func runRepos(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	restampStates := loadRepoRestampStates()
 
 	entries := make([]repoStatus, 0, len(repos))
 	for _, r := range repos {
-		entries = append(entries, describeRepo(indexStates, len(repos), r))
+		entries = append(entries, describeRepo(indexStates, restampStates, len(repos), r))
 	}
 	// Stable order regardless of config-file ordering so scripted
 	// diffs and the table stay deterministic.
@@ -209,6 +220,49 @@ func resolveReposBackendPath() string {
 	return resolveStoreBackendPath(reposBackendPath)
 }
 
+// reposDaemonStatusTimeout bounds the best-effort daemon status probe used to
+// read tracked_repos[].restamp_state. Kept short so `gortex repos` stays fast
+// when no daemon is running or a daemon is wedged.
+const reposDaemonStatusTimeout = 500 * time.Millisecond
+
+// loadRepoRestampStates returns a map of repo prefix (and cleaned path) to the
+// daemon's live tracked_repos[].restamp_state value. Overridable in tests.
+var loadRepoRestampStates = fetchDaemonRestampStates
+
+func fetchDaemonRestampStates() map[string]string {
+	c, err := daemon.DialToWithDeadline(
+		daemon.SocketPath(),
+		daemon.Handshake{Mode: daemon.ModeControl, ClientName: "repos"},
+		time.Now().Add(reposDaemonStatusTimeout),
+	)
+	if err != nil {
+		return nil
+	}
+	defer c.Close()
+
+	resp, err := c.ControlWithTimeout(daemon.ControlStatus, nil, reposDaemonStatusTimeout)
+	if err != nil || !resp.OK || len(resp.Result) == 0 {
+		return nil
+	}
+	var st daemon.StatusResponse
+	if json.Unmarshal(resp.Result, &st) != nil {
+		return nil
+	}
+	out := make(map[string]string)
+	for _, r := range st.TrackedRepos {
+		if r.RestampState == "" {
+			continue
+		}
+		if r.Prefix != "" {
+			out[r.Prefix] = r.RestampState
+		}
+		if r.Path != "" {
+			out[filepath.Clean(r.Path)] = r.RestampState
+		}
+	}
+	return out
+}
+
 // describeRepo resolves one RepoEntry into a repoStatus by reading the
 // repo's current git HEAD and looking up its recorded index freshness.
 //
@@ -217,8 +271,9 @@ func resolveReposBackendPath() string {
 // path basename); this is what the daemon writes when it tracks or warms up
 // a repo. When there is exactly one tracked repo, a lone-repo index keyed
 // under the empty prefix counts too. A repo is fresh when the recorded
-// commit matches HEAD.
-func describeRepo(indexStates map[string]graph.RepoIndexState, repoCount int, r config.RepoEntry) repoStatus {
+// commit matches HEAD. Live workspace/project re-stamp state (when the daemon
+// is reachable) is overlaid from tracked_repos[].restamp_state.
+func describeRepo(indexStates map[string]graph.RepoIndexState, restampStates map[string]string, repoCount int, r config.RepoEntry) repoStatus {
 	head := gitCommitHash(r.Path)
 	branch := gitBranch(r.Path)
 
@@ -241,6 +296,13 @@ func describeRepo(indexStates map[string]graph.RepoIndexState, repoCount int, r 
 
 	// The daemon's freshness row for this repo's prefix.
 	prefix := config.ResolvePrefix(r)
+	if restampStates != nil {
+		if rs := restampStates[prefix]; rs != "" {
+			entry.RestampState = rs
+		} else if rs := restampStates[filepath.Clean(r.Path)]; rs != "" {
+			entry.RestampState = rs
+		}
+	}
 	st, ok := indexStates[prefix]
 	if !ok && repoCount == 1 {
 		// A single-repo (lone) index is keyed under the empty prefix.
@@ -388,13 +450,17 @@ func emitReposBanner(w interface{ Write([]byte) (int, error) }) {
 // emitReposSummary appends a stat strip below the table: total / fresh /
 // stale / never-indexed counts so the eye gets the headline at a glance.
 func emitReposSummary(w interface{ Write([]byte) (int, error) }, entries []repoStatus) {
-	fresh, stale, never, missing := 0, 0, 0, 0
+	fresh, stale, never, missing, restamping, restampFailed := 0, 0, 0, 0, 0, 0
 	for _, e := range entries {
 		switch {
 		// Missing wins over every freshness bucket: the entry has no
 		// checkout left to be fresh or stale about.
 		case e.Missing:
 			missing++
+		case e.RestampState == indexer.SlugRestampFailed:
+			restampFailed++
+		case e.RestampState == indexer.SlugRestampPending:
+			restamping++
 		case !e.Indexed:
 			never++
 		case e.Stale:
@@ -406,6 +472,12 @@ func emitReposSummary(w interface{ Write([]byte) (int, error) }, entries []repoS
 	stats := []string{
 		progress.Stat(strconv.Itoa(len(entries)), "tracked", progress.StatNeutral),
 		progress.Stat(strconv.Itoa(fresh), "fresh", progress.StatGood),
+	}
+	if restamping > 0 {
+		stats = append(stats, progress.Stat(strconv.Itoa(restamping), "restamping", progress.StatWarn))
+	}
+	if restampFailed > 0 {
+		stats = append(stats, progress.Stat(strconv.Itoa(restampFailed), "restamp failed", progress.StatBad))
 	}
 	if stale > 0 {
 		stats = append(stats, progress.Stat(strconv.Itoa(stale), "stale", progress.StatWarn))
@@ -456,6 +528,12 @@ func freshnessCell(e repoStatus, tty bool) string {
 	case e.Missing:
 		label = "MISSING"
 		style = progress.StyleErr
+	case e.RestampState == indexer.SlugRestampFailed:
+		label = "restamp failed"
+		style = progress.StyleErr
+	case e.RestampState == indexer.SlugRestampPending:
+		label = "restamping"
+		style = progress.StyleHint
 	case !e.Indexed:
 		label = "not indexed"
 		style = progress.StyleErr

@@ -16,7 +16,7 @@ gortex gain [flags]          Forward-looking per-call USD savings projection fro
 gortex context [flags]       Generate portable context briefing for a task
 gortex savings [flags]       Token-savings dashboard (Today / Last 7 days / All time + USD avoided)
 gortex status [flags]        Show index status (per-repo and per-project in multi-repo mode)
-gortex repos [--json]        List every tracked repo with git head-commit SHA, last-indexed time, and a freshness flag (MISSING when the path is gone)
+gortex repos [--json]        List every tracked repo with git head-commit SHA, last-indexed time, and a freshness flag (MISSING when the path is gone; restamping / restamp failed during a workspace/project re-stamp)
 gortex repos <sub>           families / explain-view / forget / reconcile / set-primary — worktree and checkout administration (see worktrees.md)
 gortex track <path>          Add a repository to the tracked workspace
 gortex untrack <path>        Remove a repository from the tracked workspace
@@ -293,6 +293,14 @@ so the CLI and an agent over MCP get the same answer from the same handler; see
 All five accept `--index` / `--repo <path>` (default `.`) to name the repository
 the daemon must track, and `--format text|json` (default `text`). The `--json`
 flag on the bare `gortex repos` table is unrelated and does not apply here.
+
+For the bare `gortex repos` table, the `FRESHNESS` column combines the base
+corpus `repo_index_state` row from the SQLite store with each repository's
+live `tracked_repos[].restamp_state` field from `gortex daemon status` (when a
+daemon is running). A repository whose workspace or project changed displays
+`restamping` while the background re-stamp/re-index is running or retrying, or
+`restamp failed` if retries were exhausted (and emits `"restamp_state":
+"restamping" | "failed"` under `gortex repos --json`).
 
 ```bash
 gortex repos families                              # every family the daemon tracks

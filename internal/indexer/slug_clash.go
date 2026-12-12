@@ -339,14 +339,36 @@ func (mi *MultiIndexer) SetRemoteHostsWorkspace(fn func(name string) bool) {
 // server set changed, for instance) and re-stamps any repo whose names differ.
 func (mi *MultiIndexer) RefreshSlugAssignments() { mi.scheduleSlugReconcile() }
 
+const (
+	// SlugRestampPending reports that a repository's workspace or project
+	// changed and its background re-stamp / re-index is running or retrying.
+	SlugRestampPending = "restamping"
+	// SlugRestampFailed reports that the repository's workspace/project
+	// re-stamp failed and is no longer retrying.
+	SlugRestampFailed = "failed"
+)
+
+// SlugRestampState reports the live workspace/project re-stamp state for
+// repoPrefix: SlugRestampPending ("restamping") while a re-stamp is in
+// progress or retrying, SlugRestampFailed ("failed") when re-stamping failed
+// without recovery, or "" when no re-stamp is outstanding.
+func (mi *MultiIndexer) SlugRestampState(repoPrefix string) string {
+	if mi == nil {
+		return ""
+	}
+	return mi.slugRec.state(repoPrefix)
+}
+
 type slugReconciler struct {
 	mu      sync.Mutex
 	running bool
 	again   bool
-	// pending holds repos whose re-index failed or was interrupted; they stay
-	// stale until a re-index succeeds. verified remembers, per repo, the grant
-	// its stored stamps were last confirmed against.
+	// pending holds repos whose re-index is queued, running, failed, or was
+	// interrupted; they stay stale until a re-index succeeds. failed records
+	// repos whose re-stamp failed once retries stopped. verified remembers,
+	// per repo, the grant its stored stamps were last confirmed against.
 	pending  map[string]bool
+	failed   map[string]bool
 	verified map[string]string
 }
 
@@ -358,8 +380,10 @@ func (r *slugReconciler) markPending(prefix string, on bool) {
 			r.pending = map[string]bool{}
 		}
 		r.pending[prefix] = true
+		delete(r.failed, prefix)
 	} else {
 		delete(r.pending, prefix)
+		delete(r.failed, prefix)
 	}
 }
 
@@ -367,6 +391,21 @@ func (r *slugReconciler) isPending(prefix string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.pending[prefix]
+}
+
+func (r *slugReconciler) state(prefix string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.failed[prefix] {
+		return SlugRestampFailed
+	}
+	if r.pending[prefix] {
+		if r.running {
+			return SlugRestampPending
+		}
+		return SlugRestampFailed
+	}
+	return ""
 }
 
 func (r *slugReconciler) verifiedFor(prefix, grant string) bool {
@@ -396,11 +435,19 @@ func (mi *MultiIndexer) scheduleSlugReconcile() {
 	}
 	// The comparison is cheap and runs on the caller's goroutine; only a repo
 	// that actually needs re-stamping starts background work.
-	if len(mi.staleSlugRepos()) == 0 {
+	stale := mi.staleSlugRepos()
+	if len(stale) == 0 {
 		return
 	}
 	r := &mi.slugRec
 	r.mu.Lock()
+	if r.pending == nil {
+		r.pending = map[string]bool{}
+	}
+	for _, prefix := range stale {
+		r.pending[prefix] = true
+		delete(r.failed, prefix)
+	}
 	if r.running {
 		r.again = true
 		r.mu.Unlock()
@@ -414,6 +461,14 @@ func (mi *MultiIndexer) scheduleSlugReconcile() {
 			r.mu.Lock()
 			retry := failed > 0 && attempt < 6
 			if !r.again && !retry {
+				if failed > 0 {
+					if r.failed == nil {
+						r.failed = map[string]bool{}
+					}
+					for prefix := range r.pending {
+						r.failed[prefix] = true
+					}
+				}
 				r.running = false
 				r.mu.Unlock()
 				return
