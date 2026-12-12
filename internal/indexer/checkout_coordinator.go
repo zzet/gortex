@@ -657,7 +657,7 @@ type CheckoutCoordinator struct {
 	refreshClosed    bool
 	// Only the loop changes this, under refreshMu so enqueue observes it.
 	refreshWALPaused bool
-	refreshWALDelay  time.Duration // loop-owned; reset when the last ticket finishes
+	refreshWALDelay  time.Duration // loop-owned; reset on publication or when the queue drains
 	// retained is the commit-layer reuse cache, most recently routed first.
 	// Unrouted entries are additionally bounded by idle TTL, global count/byte
 	// budgets, and non-servable pruning (checkout_retained_budget.go); evicting

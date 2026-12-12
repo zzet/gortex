@@ -527,6 +527,11 @@ func (c *CheckoutCoordinator) completeCheckoutRefreshTickets(ctx context.Context
 		c.failCheckoutRefreshRequests(owed, ErrCheckoutRefreshStopped)
 		return
 	}
+	// A publication ends the refusal run even if a later ticket missed
+	// its sample. An import batch also publishes before rescheduling.
+	if out.Err == nil && out.DirtyGenerationID > 0 && (!out.Rescheduled || out.DirtyBatchRemaining > 0) {
+		c.refreshWALDelay = 0
+	}
 	if out.Deferred || out.Rescheduled {
 		return
 	}

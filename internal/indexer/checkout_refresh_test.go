@@ -346,6 +346,48 @@ func TestCheckoutRefreshWALBackoff(t *testing.T) {
 	})
 }
 
+// The retry publishes for the first ticket. A request arriving after its
+// sample keeps the queue nonempty, but starts a new run of WAL refusals.
+func TestCheckoutRefreshWALPublicationResetsBackoffWithLateTicket(t *testing.T) {
+	f := newCoordinatorFixture(t)
+	synctest.Test(t, func(t *testing.T) {
+		c := f.coordinator(t, CheckoutCoordinatorConfig{})
+		l := &CheckoutLifecycle{catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+		var attempts atomic.Int32
+		c.cyclePreflight = func(ctx context.Context) (CheckoutCycle, bool) {
+			switch attempts.Add(1) {
+			case 1, 3:
+				return CheckoutCycle{Err: store_sqlite.ErrWarmupWALPressure}, true
+			default:
+				return c.settledWithoutBuild(ctx)
+			}
+		}
+		var late *CheckoutRefreshTicket
+		c.refreshSample = func(ctx context.Context, since time.Time) (gitstate.DirtySnapshot, time.Time, error) {
+			sample, at, err := c.sampler.SampleSinceStarted(ctx, since)
+			if err == nil && attempts.Load() == 2 {
+				// Enqueue before the first receipt is delivered, but too late
+				// to be covered by this publication's completion sample.
+				late, err = l.requestBoundCheckoutRefresh(ctx, f.checkoutID, f.worktree)
+			}
+			return sample, at, err
+		}
+		first, err := l.requestBoundCheckoutRefresh(t.Context(), f.checkoutID, f.worktree)
+		require.NoError(t, err)
+		published := awaitCheckoutRefresh(t, first)
+		require.NoError(t, published.Err)
+		require.Equal(t, uint64(f.route().DirtyGenerationID), published.AppliedGeneration)
+		require.NotNil(t, late)
+		synctest.Wait()
+		require.Equal(t, int32(3), attempts.Load())
+		assertCheckoutRefreshPending(t, late)
+		start := time.Now()
+		next := awaitCheckoutRefresh(t, late)
+		require.NoError(t, next.Err)
+		require.Equal(t, 300*time.Millisecond, time.Since(start), "late ticket inherited the previous publication's delay")
+	})
+}
+
 // Force the sparse manifest path. Once it has written real payload, pin the
 // WAL over the withdrawal mark. Count private writes separately from retries.
 func TestCheckoutRefreshWALPressureSkipsPrivatePass(t *testing.T) {
