@@ -33,6 +33,16 @@ var gatewayPresets = map[string]CustomProvider{
 		PromptProfile:   "frontier",
 		ReasoningEffort: "low",
 	},
+	// airub (https://airub.ru/docs) is an OpenAI-compatible API for GPT,
+	// Claude, Gemini, Grok and other models; model ids are bare (list:
+	// GET /v1/models, needs the key).
+	"airub": {
+		BaseURL:       "https://api.airub.ru/v1",
+		Model:         "gpt-5.4-mini",
+		APIKeyEnv:     "AIRUB_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
 	// API Route (https://www.api-route.com/docs/overview) uses the
 	// OpenAI Chat Completions API with bare model ids.
 	"api-route": {
