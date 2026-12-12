@@ -79,9 +79,10 @@ func TestDiffConsumersMatchFullViewsWithoutHydration(t *testing.T) {
 	wantImpact := analysis.AnalyzeImpact(store, []string{"Alpha"}, communities, processes)
 	require.NotEmpty(t, wantImpact.ByDepth[1])
 	require.True(t, server.releaseTransientAnalysisIfIdle())
-	gotImpact, err := server.analyzeDiffImpact(t.Context(), []string{"Alpha"})
+	gotImpact, enrichment, err := server.analyzeDiffImpactBudget(t.Context(), nil, []string{"Alpha"})
 	require.NoError(t, err)
 	require.Equal(t, wantImpact, gotImpact)
+	require.Equal(t, diffEnrichment{state: enrichmentComplete}, enrichment)
 	assertNoMaterializedAnalysis(t, server)
 
 	for _, tc := range []struct {
@@ -108,9 +109,12 @@ func TestDiffConsumersMatchFullViewsWithoutHydration(t *testing.T) {
 			lazy, err := tc.handler(t.Context(), req)
 			require.NoError(t, err)
 			require.False(t, lazy.IsError, toolText(lazy))
-			var want, got any
+			var want, got map[string]any
 			require.NoError(t, json.Unmarshal([]byte(toolText(full)), &want))
 			require.NoError(t, json.Unmarshal([]byte(toolText(lazy)), &got))
+			// Phase timings measure this run, not the answer.
+			delete(want, "timings_ms")
+			delete(got, "timings_ms")
 			require.Equal(t, want, got)
 			require.Greater(t, counting.calls, before)
 			assertNoMaterializedAnalysis(t, server)

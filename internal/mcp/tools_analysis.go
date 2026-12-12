@@ -12,6 +12,7 @@ import (
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
+	"go.uber.org/zap"
 )
 
 // detectDiffError gives failed repository discovery its own code and points
@@ -353,6 +354,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	}
 	scope := req.GetString("scope", "unstaged")
 	baseRef := req.GetString("base_ref", "main")
+	budget := newDetectBudget(ctx)
 
 	// Resolve the working tree: explicit repo selector, lone tracked repo,
 	// or the session's cwd-bound repo. The "." fallback keeps the standalone
@@ -382,7 +384,9 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	var keys []string
 	var deadline time.Time
 	if checkoutScoped {
+		started := time.Now()
 		pending, freshnessErr = s.mutationFreshnessSummaryForRepos(ctx, repoPrefix)
+		budget.record(detectPhaseFreshness, started)
 	} else {
 		// Read the freshness knobs before git runs. The middleware admitted
 		// a wait_deadline still in the future; one read after a slow diff can
@@ -393,7 +397,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		// Diff the files first: they are the relation scope the wait below
 		// is bounded to, so an edit elsewhere in the repository neither
 		// delays nor labels this answer.
-		files, err := analysis.MapGitDiffContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
+		files, err := s.detectGitDiff(ctx, budget, repoRoot, repoPrefix, scope, baseRef)
 		if err != nil {
 			return detectDiffError(err, repoRoot), nil
 		}
@@ -401,7 +405,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		for i, file := range files.ChangedFiles {
 			keys[i] = analysis.GraphKey(repoPrefix, file, analysis.RepoRelativePath)
 		}
-		deadline = relationWaitDeadline(ctx, freshness)
+		deadline = budget.bound(relationWaitDeadline(ctx, freshness))
 		label = s.awaitRelationFreshness(ctx, nil, keys, deadline)
 		if freshness.requireFresh && label.state != "" {
 			return label.requireFreshError(), nil
@@ -412,7 +416,11 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		if !checkoutScoped {
 			result["barrier_wait_ms"] = label.waited.Milliseconds()
 			label.apply(result)
+			budget.add(detectPhaseFreshness, label.waited)
 		}
+		timings := budget.timingsMS()
+		result["timings_ms"] = timings
+		s.logDetect(repoPrefix, scope, result, budget.budgetHits(), timings)
 		if isCompact(req) {
 			files, _ := result["changed_files"].([]string)
 			symbols, _ := result["changed_symbols"].([]analysis.ChangedSymbol)
@@ -443,15 +451,24 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		reader = nil
 	}
 
-	var err error
 	if diff == nil {
-		diff, err = analysis.MapGitDiffContext(ctx, reader, repoRoot, repoPrefix, scope, baseRef)
-	} else {
-		diff, err = analysis.JoinDiffSymbolsContext(ctx, reader, repoPrefix, diff)
+		// The checkout lane diffs here, with git and lowering on separate
+		// budgets like the canonical lane above.
+		files, err := s.detectGitDiff(ctx, budget, repoRoot, repoPrefix, scope, baseRef)
+		if err != nil {
+			return detectDiffError(err, repoRoot), nil
+		}
+		diff = files
 	}
-	if err != nil {
-		return detectDiffError(err, repoRoot), nil
+	var unjoined []string
+	if reader != nil {
+		joined, rest, err := s.detectLower(ctx, budget, reader, repoPrefix, diff)
+		if err != nil {
+			return detectDiffError(err, repoRoot), nil
+		}
+		diff, unjoined = joined, rest
 	}
+	loweringTruncated := len(unjoined) > 0
 
 	changedFiles := diff.ChangedFiles
 	if changedFiles == nil {
@@ -464,21 +481,41 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	if fileChanges == nil {
 		fileChanges = []analysis.FileChange{}
 	}
+	counts := func(affected int) map[string]int {
+		return map[string]int{
+			"repos":        1,
+			"hunks":        len(diff.Hunks),
+			"files":        len(changedFiles),
+			"seed_symbols": len(diff.ChangedSymbols),
+			"affected":     affected,
+		}
+	}
+	markLowering := func(result map[string]any) {
+		if loweringTruncated {
+			// changed_symbols is a prefix: the files below were not joined.
+			result["lowering_truncated"] = true
+			result["unjoined_files"] = capStrings(unjoined, detectMaxUnjoinedFiles)
+		}
+	}
 	if graphStatus != "ready" {
 		return respond(map[string]any{
 			"changed_symbols": []any{}, "changed_files": changedFiles, "file_changes": fileChanges,
 			"risk": "UNKNOWN", "complete": false, "graph_status": graphStatus,
 			"summary": "Git file changes are available; symbol mapping and impact await an exact published graph",
 			"detail":  graphDetail, "scope": scope, "repo": repoPrefix, "repo_root": repoRoot,
+			"counts": counts(0),
 		})
 	}
 
 	if len(diff.ChangedSymbols) == 0 {
-		return respond(map[string]any{
+		result := map[string]any{
 			"changed_symbols": []any{},
 			"changed_files":   changedFiles,
 			"file_changes":    fileChanges,
 			"risk":            "NONE",
+			// git answered and every changed file was joined; a stale label
+			// applied by respond still turns this false.
+			"complete": true,
 			// An empty symbol set has two very different causes, and calling
 			// both of them "no changes" is what makes a delete-only or
 			// docs-only change look like a clean tree.
@@ -491,7 +528,17 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 			"scope":     scope,
 			"repo":      repoPrefix,
 			"repo_root": repoRoot,
-		})
+			"counts":    counts(0),
+		}
+		if loweringTruncated {
+			// No symbol was joined before the budget ran out: that is not
+			// "nothing changed".
+			result["risk"] = "UNKNOWN"
+			result["complete"] = false
+			result["summary"] = fmt.Sprintf("%d changed file(s); symbol mapping stopped at its time budget before any symbol was joined — see unjoined_files", len(changedFiles))
+			markLowering(result)
+		}
+		return respond(result)
 	}
 
 	// Run impact analysis on the changed symbols
@@ -510,7 +557,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	}
 
 	walkCtx, waits := withImpactCoordinationWaits(impactWalkContext(ctx, freshness))
-	impact, err := s.analyzeDiffImpact(walkCtx, symbolIDs)
+	impact, enrichment, err := s.analyzeDiffImpactBudget(walkCtx, budget, symbolIDs)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -537,12 +584,75 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		"scope":     scope,
 		"repo":      repoPrefix,
 		"repo_root": repoRoot,
+		// The same completeness rule change.impact publishes, narrowed by
+		// every phase that stopped at its budget.
+		"complete": impactComplete(impact) && !loweringTruncated && !enrichment.cut &&
+			len(budget.budgetHits()) == 0,
+		"truncated":   impact.Truncated,
+		"lower_bound": impact.LowerBound,
+		"reach_mode":  impact.ReachMode,
+		"enrichment":  enrichment.state,
+		"counts":      counts(impact.TotalAffected),
 	}
+	if len(impact.Boundaries) > 0 {
+		detectResult["boundaries"] = impact.Boundaries[:min(detectMaxBoundaries, len(impact.Boundaries))]
+	}
+	markLowering(detectResult)
 	applyImpactDepthPaging(detectResult, impact.ByDepth,
 		req.GetBool("summary_only", false),
 		req.GetInt("offset", 0),
 		req.GetInt("limit", 100))
 	return respond(detectResult)
+}
+
+// detectGitDiff runs the file-only git diff under its phase budget. A git
+// failure, including one that ran out of budget, stays a tool error: a failed
+// `git diff` is not an empty diff.
+func (s *Server) detectGitDiff(ctx context.Context, budget *detectBudget, repoRoot, repoPrefix, scope, baseRef string) (*analysis.DiffResult, error) {
+	gitCtx, cancel := budget.phaseContext(ctx, detectGitCap, detectGitShare)
+	defer cancel()
+	started := time.Now()
+	files, err := detectGitDiffFn(gitCtx, repoRoot, repoPrefix, scope, baseRef)
+	budget.record(detectPhaseGitDiff, started)
+	if err != nil && softExpired(gitCtx, ctx) {
+		budget.hit(detectPhaseGitDiff)
+		return nil, fmt.Errorf("git diff did not finish within its time budget: %w", err)
+	}
+	return files, err
+}
+
+// detectLower joins the diff's hunks to graph symbols under the lowering
+// budget. When the budget runs out first it returns the symbols joined so far
+// and the files it did not reach; a caller's cancel is returned as an error.
+func (s *Server) detectLower(ctx context.Context, budget *detectBudget, reader graph.Reader, repoPrefix string, diff *analysis.DiffResult) (*analysis.DiffResult, []string, error) {
+	lowerCtx, cancel := budget.phaseContext(ctx, detectLowerCap, detectLowerShare)
+	defer cancel()
+	started := time.Now()
+	joined, unjoined, err := analysis.JoinDiffSymbolsPartialContext(lowerCtx, reader, repoPrefix, diff)
+	budget.record(detectPhaseLower, started)
+	if err == nil {
+		return joined, nil, nil
+	}
+	if !softExpired(lowerCtx, ctx) {
+		return nil, nil, err
+	}
+	budget.hit(detectPhaseLower)
+	return joined, unjoined, nil
+}
+
+// logDetect writes one bounded debug line per detect call.
+func (s *Server) logDetect(repo, scope string, result map[string]any, hits []string, timings map[string]int64) {
+	if s.logger == nil {
+		return
+	}
+	s.logger.Debug("detect_changes answered",
+		zap.String("repo", repo),
+		zap.String("scope", scope),
+		zap.Any("complete", result["complete"]),
+		zap.Any("risk", result["risk"]),
+		zap.Any("counts", result["counts"]),
+		zap.Strings("budget_hits", hits),
+		zap.Any("timings_ms", timings))
 }
 
 // tryImpactAnalysisSnapshots reads optional cached enrichments without waiting

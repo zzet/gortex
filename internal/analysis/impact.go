@@ -56,7 +56,18 @@ type ImpactResult struct {
 	// floor, so an agent can act on them (e.g. find_implementations on the
 	// interface). Omitted when empty.
 	Boundaries []graph.EpistemicBoundary `json:"boundaries,omitempty"`
+	// ReachMode says how the depth tiers were read: ReachModeIndex when the
+	// reach index answered every seed, ReachModeLiveWalk when impact fell
+	// back to walking the reader's edges. Callers publish it explicitly, so
+	// it stays out of this struct's JSON.
+	ReachMode string `json:"-"`
 }
+
+// Values of ImpactResult.ReachMode.
+const (
+	ReachModeIndex    = "index"
+	ReachModeLiveWalk = "live_walk"
+)
 
 // AnalyzeImpact performs depth-tiered blast radius analysis on a set of symbols.
 //
@@ -88,7 +99,9 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 	result := &ImpactResult{
 		ByDepth: make(map[int][]ImpactEntry),
 	}
+	result.ReachMode = ReachModeIndex
 	if !fillImpactFromReach(ctx, g, result, symbolIDs) {
+		result.ReachMode = ReachModeLiveWalk
 		fillImpactLive(ctx, g, result, symbolIDs)
 	}
 
