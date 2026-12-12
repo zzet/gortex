@@ -42,7 +42,23 @@ type Tracker struct {
 	byKind  map[string]int64
 	// kindEpoch counts each kind's Begin and End calls (KindEpoch).
 	kindEpoch map[string]uint64
+
+	// Interactive pressure (InteractivePressure). dispatches counts live
+	// ordinary MCP dispatch grants, editReceipts pending MCP edit receipts,
+	// and pressureRise is closed at the next rise; all are guarded by
+	// pressureMu. pressure's low bit is the busy decision and its other bits
+	// count transitions, so one atomic load reads both.
+	pressureMu   sync.Mutex
+	dispatches   int
+	editReceipts int
+	pressureRise chan struct{}
+	pressure     atomic.Uint64
 }
+
+// interactiveDispatchThreshold is how many ordinary dispatch grants may be
+// live before they count as interactive pressure on their own. Up to that,
+// a couple of agents' reads leave background work running.
+const interactiveDispatchThreshold = 2
 
 // NewTracker returns an independent tracker. Most production code uses the
 // process-wide package functions below; the constructor exists for isolated
@@ -169,6 +185,97 @@ func (t *Tracker) RunIfQuiet(quiet time.Duration, fn func()) (ran bool, retryAft
 	return true, 0
 }
 
+func (t *Tracker) changeInteractivePressure(dispatchDelta, receiptDelta int) {
+	if t == nil {
+		return
+	}
+	t.pressureMu.Lock()
+	defer t.pressureMu.Unlock()
+	t.dispatches = max(t.dispatches+dispatchDelta, 0)
+	t.editReceipts = max(t.editReceipts+receiptDelta, 0)
+	busy := t.editReceipts > 0 || t.dispatches > interactiveDispatchThreshold
+	state := t.pressure.Load()
+	if busy == (state&1 != 0) {
+		return
+	}
+	next := (state &^ 1) + 2
+	if busy {
+		next |= 1
+		if t.pressureRise != nil {
+			close(t.pressureRise)
+			t.pressureRise = nil
+		}
+	}
+	t.pressure.Store(next)
+}
+
+// BeginDispatch counts one granted ordinary MCP dispatch. The grant stays
+// live while a retained handler drains after its transport returned.
+func (t *Tracker) BeginDispatch() { t.changeInteractivePressure(1, 0) }
+
+// EndDispatch retires a grant BeginDispatch counted.
+func (t *Tracker) EndDispatch() { t.changeInteractivePressure(-1, 0) }
+
+// BeginEditReceipt counts an admitted MCP edit until its publication reports.
+func (t *Tracker) BeginEditReceipt() { t.changeInteractivePressure(0, 1) }
+
+// EndEditReceipt retires a receipt at its single terminal consumer.
+func (t *Tracker) EndEditReceipt() { t.changeInteractivePressure(0, -1) }
+
+// InteractivePressure is busy while an MCP edit receipt is pending or more
+// than interactiveDispatchThreshold ordinary dispatch grants are live. seq
+// counts transitions, so a consumer that samples it now and then still sees
+// a rise and fall that happened between two samples. The read allocates
+// nothing and takes no lock.
+func (t *Tracker) InteractivePressure() (busy bool, seq uint64) {
+	if t == nil {
+		return false, 0
+	}
+	state := t.pressure.Load()
+	return state&1 != 0, state >> 1
+}
+
+// InteractivePressureExcluding is InteractivePressure with excluded of the
+// live dispatch grants left out of the decision, for a consumer whose own
+// waiting callers hold grants: a contract RPC waiting on the producer it
+// would otherwise park. seq is the unexcluded transition count.
+func (t *Tracker) InteractivePressureExcluding(excluded int) (busy bool, seq uint64) {
+	if excluded <= 0 {
+		return t.InteractivePressure()
+	}
+	if t == nil {
+		return false, 0
+	}
+	t.pressureMu.Lock()
+	defer t.pressureMu.Unlock()
+	busy = t.editReceipts > 0 || t.dispatches-excluded > interactiveDispatchThreshold
+	return busy, t.pressure.Load() >> 1
+}
+
+// InteractivePressureRise returns a channel closed at the next rise of the
+// pressure, or an already closed one while it is busy. The channel is made
+// only when someone asks for it.
+func (t *Tracker) InteractivePressureRise() <-chan struct{} {
+	if t == nil {
+		return nil
+	}
+	t.pressureMu.Lock()
+	defer t.pressureMu.Unlock()
+	if t.pressure.Load()&1 != 0 {
+		return closedPressureRise
+	}
+	if t.pressureRise == nil {
+		t.pressureRise = make(chan struct{})
+	}
+	return t.pressureRise
+}
+
+var closedPressureRise = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 func normalizeKind(kind string) string {
 	if kind == "" {
 		return "unspecified"
@@ -189,6 +296,30 @@ func Current() Snapshot { return process.Snapshot() }
 
 // KindEpoch returns the process-wide KindEpoch of kind.
 func KindEpoch(kind string) uint64 { return process.KindEpoch(kind) }
+
+// BeginDispatch counts one process-wide ordinary MCP dispatch grant.
+func BeginDispatch() { process.BeginDispatch() }
+
+// EndDispatch retires a process-wide dispatch grant.
+func EndDispatch() { process.EndDispatch() }
+
+// BeginEditReceipt counts one process-wide pending MCP edit receipt.
+func BeginEditReceipt() { process.BeginEditReceipt() }
+
+// EndEditReceipt retires a process-wide edit receipt.
+func EndEditReceipt() { process.EndEditReceipt() }
+
+// InteractivePressure returns the process-wide pressure decision and its
+// transition count.
+func InteractivePressure() (busy bool, seq uint64) { return process.InteractivePressure() }
+
+// InteractivePressureExcluding is the process-wide InteractivePressureExcluding.
+func InteractivePressureExcluding(excluded int) (busy bool, seq uint64) {
+	return process.InteractivePressureExcluding(excluded)
+}
+
+// InteractivePressureRise returns the process-wide rise channel.
+func InteractivePressureRise() <-chan struct{} { return process.InteractivePressureRise() }
 
 // RunIfQuiet executes fn behind the process-wide exclusive gate.
 func RunIfQuiet(quiet time.Duration, fn func()) (bool, time.Duration) {

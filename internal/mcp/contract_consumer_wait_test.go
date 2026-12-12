@@ -601,8 +601,16 @@ func TestContractConsumerOrdinaryCallersAndTraversalExcludeLegacyDerivedLinks(t 
 
 func TestContractConsumerYieldCountsOrdinaryWorkAndBalancesFailure(t *testing.T) {
 	f := newContractConsumerFixture(t)
-	runtimeactivity.Begin("mcp")
-	defer runtimeactivity.End("mcp")
+	// The contract call's own dispatch grant and two others: at the pressure
+	// threshold once the waiting call is left out, past it otherwise.
+	for range 3 {
+		runtimeactivity.BeginDispatch()
+	}
+	defer func() {
+		for range 3 {
+			runtimeactivity.EndDispatch()
+		}
+	}()
 	fake := &contractRuntimeFake{t: t, waitActor: func(context.Context, indexer.ContractActor, uint64) (indexer.ContractActorStatus, error) {
 		return indexer.ContractActorStatus{}, context.Canceled
 	}}
@@ -610,11 +618,11 @@ func TestContractConsumerYieldCountsOrdinaryWorkAndBalancesFailure(t *testing.T)
 		if f.srv.ContractAnalysisShouldYield() {
 			t.Error("contract waiter self-starved")
 		}
-		runtimeactivity.Begin("mcp")
+		runtimeactivity.BeginDispatch()
 		if !f.srv.ContractAnalysisShouldYield() {
 			t.Error("ordinary concurrent tool did not retain priority")
 		}
-		runtimeactivity.End("mcp")
+		runtimeactivity.EndDispatch()
 		return scheduledAt(1)(ctx, req)
 	}
 	f.srv.SetContractAnalysisRuntime(fake.runtime())
@@ -628,19 +636,20 @@ func TestContractConsumerYieldCountsOrdinaryWorkAndBalancesFailure(t *testing.T)
 	require.True(t, f.srv.ContractAnalysisShouldYield())
 }
 
-// TestContractAnalysisDemandSeesCallsBetweenSamples: a tool call that starts
-// and ends between two samples is in flight at neither, but it moves the
-// demand sequence the contract scheduler's idle window watches.
+// TestContractAnalysisDemandSeesCallsBetweenSamples: a pressure pulse (here
+// an edit receipt) that rises and falls between two samples is busy at
+// neither, but it moves the demand sequence the contract scheduler's idle
+// window watches.
 func TestContractAnalysisDemandSeesCallsBetweenSamples(t *testing.T) {
 	f := newContractConsumerFixture(t)
 	_, before := f.srv.ContractAnalysisDemand()
-	runtimeactivity.Begin("mcp")
+	runtimeactivity.BeginEditReceipt()
 	busy, during := f.srv.ContractAnalysisDemand()
-	runtimeactivity.End("mcp")
+	runtimeactivity.EndEditReceipt()
 	_, after := f.srv.ContractAnalysisDemand()
 	require.True(t, busy)
-	require.Greater(t, during, before, "a call's start moves the sequence")
-	require.Greater(t, after, during, "so does its end")
+	require.Greater(t, during, before, "the rise moves the sequence")
+	require.Greater(t, after, during, "so does the fall")
 }
 
 func (f *contractConsumerFixture) strictList(ctx context.Context, wait time.Duration) (*mcplib.CallToolResult, error) {

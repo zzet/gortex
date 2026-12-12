@@ -88,6 +88,10 @@ func currentReceiptBaselineFixtureWith(t *testing.T, helpers []string, extra map
 	mi := NewMultiIndexer(store, idx.registry, search.NewNull(), nil, zap.NewNop())
 	mi.repos["fixture"] = &RepoMetadata{RepoPrefix: "fixture", RootPath: root}
 	mi.indexers["fixture"] = idx
+	// A tracked Indexer runs on its MultiIndexer's lane, as SetRepoPrefix
+	// attaches it in production; the header repair checks that attachment
+	// before each baseline write.
+	idx.attachRepositoryMutationCoordinator(mi.repositoryMutationCoordinator("fixture"))
 	leases := graphview.NewLeaseManager()
 	registration, err := leases.RegisterRawRepositoryOwnerPrepared(graphview.RawRepositoryOwner{RepoPrefix: "fixture", RootIdentity: root, Incarnation: t.Name()}, nil)
 	require.NoError(t, err)
@@ -284,24 +288,28 @@ func TestContractBaselineRepairBacksOffAfterFailure(t *testing.T) {
 		attempts++
 		return errors.New("injected persistent baseline failure")
 	}
-	r := &ContractStuckRepair{options: ContractStuckRepairOptions{Store: options.Store, MultiIndexer: options.MultiIndexer, Baseline: options, Logger: zap.NewNop()}, period: time.Hour}
+	r := &ContractStuckRepair{options: ContractStuckRepairOptions{Store: options.Store, MultiIndexer: options.MultiIndexer, Baseline: options, Logger: zap.NewNop()}, ctx: t.Context(), period: time.Hour}
 	current, found, err := options.Store.ContractInputStateContext(t.Context(), "fixture", "")
 	require.NoError(t, err)
 	require.True(t, found)
 	state := &contractRepoRepair{repo: "fixture", rebuildBaseline: true, pendingKey: current.InputVersion + "\x00" + current.InputFingerprint}
+	// One production pass: the held part under the repair's lane, then the
+	// header reconstruction after that lane is released.
+	admitted := func() {
+		t.Helper()
+		release, ok := options.MultiIndexer.TryRepositoryMutationLanesFor(OutputEntryContractRepair, []string{"fixture"})
+		require.True(t, ok)
+		r.runAdmittedPass(state, release)
+	}
 	pass := func() {
 		t.Helper()
 		current, _, err := options.Store.ContractInputStateContext(t.Context(), "fixture", "")
 		require.NoError(t, err)
-		require.NoError(t, options.MultiIndexer.withRepositoryMutationLanes(t.Context(), []string{"fixture"}, func() error {
-			ctx := withHeldRepositoryLanes(t.Context(), []string{"fixture"})
-			if state.pendingKey != current.InputVersion+"\x00"+current.InputFingerprint {
-				r.repairHeld(ctx, state) // Observe the failed reconcile's new key.
-			}
-			state.pendingSince = time.Now().Add(-2 * r.period)
-			r.repairHeld(ctx, state)
-			return nil
-		}))
+		if state.pendingKey != current.InputVersion+"\x00"+current.InputFingerprint {
+			admitted() // Observe the failed reconcile's new key.
+		}
+		state.pendingSince = time.Now().Add(-2 * r.period)
+		admitted()
 	}
 	pass()
 	require.Equal(t, 1, attempts)
