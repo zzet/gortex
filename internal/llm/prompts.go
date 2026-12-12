@@ -168,7 +168,10 @@ func VerifySystemPrompt(p PromptProfile) string {
 // instead. Returns nil for ShapeFreeform.
 //
 // tools is consulted only for ShapeToolCall, where the "tool" field is
-// constrained to an enum of the tool names.
+// constrained to an enum of the tool names and "args" declares the
+// union of the tools' Params. Providers such as Gemini fill a
+// structured response strictly from the schema, so an "args" object
+// with no declared properties always comes back empty.
 func JSONSchemaFor(shape JSONShape, tools []ToolSpec) map[string]any {
 	stringArray := map[string]any{
 		"type":  "array",
@@ -183,14 +186,22 @@ func JSONSchemaFor(shape JSONShape, tools []ToolSpec) map[string]any {
 		return listSchema("keep", stringArray)
 	case ShapeToolCall:
 		names := make([]any, len(tools))
+		params := map[string]any{}
 		for i, t := range tools {
 			names[i] = t.Name
+			for k, v := range t.Params {
+				params[k] = v
+			}
+		}
+		args := map[string]any{"type": "object"}
+		if len(params) > 0 {
+			args["properties"] = params
 		}
 		return map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"tool": map[string]any{"type": "string", "enum": names},
-				"args": map[string]any{"type": "object"},
+				"args": args,
 			},
 			"required":             []any{"tool", "args"},
 			"additionalProperties": false,
