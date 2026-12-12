@@ -158,26 +158,34 @@ func (s *Server) ensureProjected(ctx context.Context, paths []string) (context.C
 			if s.retireSelectedProjection(buildCtx, ctx, entry) {
 				continue
 			}
+			// The optional catch-up retirement can spend the allowance on a
+			// busy store (#1699). A physical edit's checked layer still owns
+			// the file, so serve it without the optional carry; retention
+			// rechecks that ownership.
+			allowanceSpent := false
 			if err := buildCtx.Err(); err != nil {
 				if ctx.Err() != nil {
 					return ctx, ctx.Err()
 				}
-				markRequestProjectionDeferred(ctx, graphPath, "external_write")
-				continue
+				if err != context.DeadlineExceeded || entry.commitSeq == 0 {
+					markRequestProjectionDeferred(ctx, graphPath, "external_write")
+					continue
+				}
+				allowanceSpent = true
 			}
 			var layer graph.OverlayLayerReader = entry.layer
 			var carryErr error
 			// Source hydration needs the checked file's exact symbol and bytes.
 			// Avoid spending its allowance on optional relation carry once the
 			// source handler's target is present in that immutable layer.
-			if sourceID == "" || entry.layer.NodeByID(sourceID) == nil {
+			if !allowanceSpent && (sourceID == "" || entry.layer.NodeByID(sourceID) == nil) {
 				var carried graph.OverlayLayerReader
 				carried, carryErr = projectedFileVisibility(buildCtx, s.requestSelectedBaseReader(ctx), entry)
 				if carryErr == nil {
 					layer = carried
 				}
 			}
-			if err := buildCtx.Err(); err != nil {
+			if err := buildCtx.Err(); err != nil && !allowanceSpent {
 				if ctx.Err() != nil {
 					return ctx, ctx.Err()
 				}
