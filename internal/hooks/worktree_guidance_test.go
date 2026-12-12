@@ -70,6 +70,40 @@ func TestSessionStartProbePreservesLoadingAndTerminalRegistrationState(t *testin
 	}
 }
 
+// A repository whose load failed or whose path is missing must be reported as
+// unavailable, with its reason, on every orientation surface, never as a load
+// still in progress or as discovery pending.
+func TestUnavailableRepoHooksReportTheFailure(t *testing.T) {
+	for _, state := range []string{daemon.RepoStateFailed, daemon.RepoStateMissing} {
+		t.Run(state, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "src")
+			status := sessionStartStatusFromProbe(daemon.ProbeResponse{TrackedRepos: []daemon.ProbeRepo{{
+				Path: root, Prefix: "src", State: state, StateReason: "injected load failure",
+			}}})
+			oldStatus := sessionStartStatusFn
+			t.Cleanup(func() { sessionStartStatusFn = oldStatus })
+			sessionStartStatusFn = func() (*daemon.StatusResponse, error) { return status, nil }
+			cwd := filepath.Join(root, "pkg")
+			for name, text := range map[string]string{
+				"session-start":      renderCwdCoverage(cwd, status),
+				"lean-session-start": renderLeanReadiness(cwd, status),
+				"external-agent":     buildStaleIndexHint(cwd),
+			} {
+				for _, want := range []string{"could not load repo", "repo_unavailable", state, "injected load failure"} {
+					if !strings.Contains(text, want) {
+						t.Errorf("%s: missing %q in: %s", name, want, text)
+					}
+				}
+				for _, unwanted := range []string{"still loading", "discovery is pending", "enforcement active"} {
+					if strings.Contains(text, unwanted) {
+						t.Errorf("%s: unexpected %q in: %s", name, unwanted, text)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestPrefixCollisionHooksPreserveOwnerGuidance(t *testing.T) {
 	root, owner := filepath.Join(t.TempDir(), "src"), filepath.Join(t.TempDir(), "src")
 	status := sessionStartStatusFromProbe(daemon.ProbeResponse{TrackedRepos: []daemon.ProbeRepo{{
@@ -88,5 +122,9 @@ func TestPrefixCollisionHooksPreserveOwnerGuidance(t *testing.T) {
 			strings.Contains(text, "untrack") || strings.Contains(text, "discovery is pending") || strings.Contains(text, "enforcement active") {
 			t.Errorf("%s lost collision owner/remedy: %s", name, text)
 		}
+	}
+	allow := repoUnavailableNativeAllowance("src", daemon.RepoStatePrefixCollision)
+	if !strings.Contains(allow, "prefix_collision") || strings.Contains(allow, "daemon recovers it") {
+		t.Errorf("prefix_collision native-read allowance should not promise automatic daemon recovery: %s", allow)
 	}
 }

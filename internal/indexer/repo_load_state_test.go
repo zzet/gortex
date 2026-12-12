@@ -174,15 +174,85 @@ func TestPendingRepoForPath(t *testing.T) {
 		_, pending := mi.PendingRepoForPath(t.TempDir())
 		assert.False(t, pending)
 	})
-	t.Run("worktree of a primary that finished loading is not pending", func(t *testing.T) {
+	t.Run("worktree of a primary whose load failed reports the failure", func(t *testing.T) {
 		mi.StartRepoLoad(main)
 		mi.FinishRepoLoad(main, errors.New("boom"))
-		_, pending := mi.PendingRepoForPath(worktree)
-		assert.False(t, pending, "only a loading primary claims its worktrees")
-		rec, pending := mi.PendingRepoForPath(main)
+		rec, pending := mi.PendingRepoForPath(worktree)
+		require.True(t, pending, "a worktree of a failed primary has no graph to fall back to")
+		assert.Equal(t, RepoLoadFailed, rec.State)
+		assert.Equal(t, absRepoRoot(main), rec.Root)
+		rec, pending = mi.PendingRepoForPath(main)
 		require.True(t, pending, "the failed root itself still reports its state")
 		assert.Equal(t, RepoLoadFailed, rec.State)
 	})
+}
+
+// A worktree of a family with a ready member is served through that member,
+// so a separately configured sibling whose load failed must not claim it.
+func TestPendingRepoForPathPrefersReadyFamilyMember(t *testing.T) {
+	mi := newRepoLoadTestMulti(t)
+	main, worktree := linkedWorktreeLayout(t)
+	writeRepoLoadSource(t, main)
+	// A second linked worktree of the same family, configured on its own.
+	sibling := filepath.Join(filepath.Dir(main), "sibling")
+	admin := filepath.Join(main, ".git", "worktrees", "sibling")
+	require.NoError(t, os.MkdirAll(admin, 0o755))
+	require.NoError(t, os.MkdirAll(sibling, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(admin, "commondir"), []byte("../..\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(sibling, ".git"), []byte("gitdir: "+admin+"\n"), 0o644))
+
+	mi.ExpectRepos([]config.RepoEntry{{Path: main}, {Path: sibling}})
+	mi.StartRepoLoad(sibling)
+	mi.FinishRepoLoad(sibling, errors.New("boom"))
+	_, err := mi.TrackRepoCtx(context.Background(), config.RepoEntry{Path: main})
+	require.NoError(t, err)
+
+	_, pending := mi.PendingRepoForPath(filepath.Join(worktree, "pkg"))
+	assert.False(t, pending, "the ready primary serves the worktree; the failed sibling must not refuse it")
+	rec, pending := mi.PendingRepoForPath(sibling)
+	require.True(t, pending, "the failed sibling itself still reports its state")
+	assert.Equal(t, RepoLoadFailed, rec.State)
+}
+
+func TestRestartRepoLoadClearsTheFailedAttempt(t *testing.T) {
+	mi := newRepoLoadTestMulti(t)
+	root := t.TempDir()
+	mi.ExpectRepos([]config.RepoEntry{{Path: root}})
+	mi.StartRepoLoad(root)
+	mi.FinishRepoLoad(root, errors.New("boom"))
+	failed, ok := mi.RepoLoadFor(root)
+	require.True(t, ok)
+	require.Equal(t, RepoLoadFailed, failed.State)
+
+	loadRoot, restartable := mi.RestartableLoadRoot(root)
+	require.True(t, restartable)
+	require.Equal(t, absRepoRoot(root), loadRoot)
+	require.True(t, mi.RestartRepoLoad(root))
+	rec, _ := mi.RepoLoadFor(root)
+	assert.Equal(t, RepoLoadRunning, rec.State)
+	assert.Contains(t, rec.Reason, "boom", "the previous failure stays visible while the retry runs")
+	assert.Empty(t, rec.ErrorCode)
+	assert.Empty(t, rec.OwnerPath)
+	assert.False(t, rec.Since.Before(failed.Since))
+
+	assert.False(t, mi.RestartRepoLoad(root), "a running load is not restarted")
+}
+
+func TestRestartRepoLoadLeavesPrefixCollisionsAlone(t *testing.T) {
+	owner, loser := filepath.Join(t.TempDir(), "src"), filepath.Join(t.TempDir(), "src")
+	for _, root := range []string{owner, loser} {
+		require.NoError(t, os.MkdirAll(root, 0o755))
+	}
+	mi := newRepoLoadTestMulti(t)
+	mi.ExpectRepos([]config.RepoEntry{{Path: owner}, {Path: loser}})
+	mi.markRepoRegistered("src", owner)
+	rec, ok := mi.RepoLoadFor(loser)
+	require.True(t, ok)
+	require.Equal(t, "prefix_collision", rec.ErrorCode)
+
+	_, restartable := mi.RestartableLoadRoot(loser)
+	assert.False(t, restartable, "a collision only resolves through configuration")
+	assert.False(t, mi.RestartRepoLoad(loser))
 }
 
 // The admission gate and the probe read the load state on every frame; it
@@ -400,4 +470,83 @@ func TestRepoRegistration_FileSaveDoesNotAnnounceAgain(t *testing.T) {
 		t.Fatalf("file save emitted a boot readiness/scope-invalidation event: %+v", rec)
 	case <-time.After(100 * time.Millisecond):
 	}
+}
+
+func TestMatchForPathCachesWorktreeLookupWhileRepoUnavailable(t *testing.T) {
+	mi := newRepoLoadTestMulti(t)
+
+	// One failed repository stays in the load table so snap.unavailable > 0,
+	// forcing unmatched paths into the worktree-common-dir lookup branch.
+	failedRoot := t.TempDir()
+	mi.ExpectRepos([]config.RepoEntry{{Path: failedRoot, Name: "failed"}})
+	mi.StartRepoLoad(failedRoot)
+	mi.FinishRepoLoad(failedRoot, errors.New("boom"))
+
+	unrelatedDir := t.TempDir()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	var lookups int
+	prevLookup, prevNow := lookupWorktreeCommonDir, worktreeLookupNow
+	lookupWorktreeCommonDir = func(path string) string {
+		lookups++
+		return prevLookup(path)
+	}
+	worktreeLookupNow = func() time.Time { return now }
+	t.Cleanup(func() {
+		lookupWorktreeCommonDir = prevLookup
+		worktreeLookupNow = prevNow
+	})
+
+	for i := 0; i < 20; i++ {
+		if _, pending := mi.PendingRepoForPath(unrelatedDir); pending {
+			t.Fatalf("unrelated directory unexpectedly matched a pending repo")
+		}
+	}
+	if lookups != 1 {
+		t.Fatalf("expected 1 filesystem walk for repeated unmatched lookups, got %d", lookups)
+	}
+
+	// Advancing past the TTL refreshes once, then caches again.
+	now = now.Add(worktreeLookupCacheTTL + time.Second)
+	for i := 0; i < 5; i++ {
+		_, _ = mi.PendingRepoForPath(unrelatedDir)
+	}
+	if lookups != 2 {
+		t.Fatalf("expected 2 filesystem walks after TTL expiry, got %d", lookups)
+	}
+
+	// Dropping the unavailable record leaves no loading/unavailable entries, so
+	// unmatched paths skip the worktree lookup entirely.
+	mi.ForgetRepoLoad(failedRoot)
+	now = now.Add(worktreeLookupCacheTTL + time.Second)
+	_, _ = mi.PendingRepoForPath(unrelatedDir)
+	if lookups != 2 {
+		t.Fatalf("expected no filesystem walk after forgetting unavailable repo, got %d", lookups)
+	}
+}
+
+func TestPruneUnconfiguredRepoLoadsDropsRemovedUnavailableRecords(t *testing.T) {
+	mi := newRepoLoadTestMulti(t)
+	keptRoot := t.TempDir()
+	removedRoot := t.TempDir()
+	missingRoot := filepath.Join(t.TempDir(), "gone")
+
+	mi.ExpectRepos([]config.RepoEntry{
+		{Path: keptRoot, Name: "kept"},
+		{Path: removedRoot, Name: "removed"},
+		{Path: missingRoot, Name: "missing"},
+	})
+	mi.StartRepoLoad(keptRoot)
+	mi.FinishRepoLoad(keptRoot, errors.New("still failing"))
+	mi.StartRepoLoad(removedRoot)
+	mi.FinishRepoLoad(removedRoot, errors.New("removed later"))
+
+	require.True(t, mi.PruneUnconfiguredRepoLoads([]config.RepoEntry{{Path: keptRoot, Name: "kept"}}))
+	_, ok := mi.RepoLoadFor(keptRoot)
+	assert.True(t, ok, "still-configured failed root must keep its record")
+	_, ok = mi.RepoLoadFor(removedRoot)
+	assert.False(t, ok, "removed failed root must be forgotten")
+	_, ok = mi.RepoLoadFor(missingRoot)
+	assert.False(t, ok, "removed missing root must be forgotten")
+	assert.False(t, mi.PruneUnconfiguredRepoLoads([]config.RepoEntry{{Path: keptRoot, Name: "kept"}}),
+		"second prune with same config should be a no-op")
 }

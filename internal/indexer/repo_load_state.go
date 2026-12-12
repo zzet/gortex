@@ -53,8 +53,9 @@ func (s RepoLoadState) Loading() bool {
 // Ready reports a registered repository.
 func (s RepoLoadState) Ready() bool { return s == RepoLoadReady }
 
-// Unavailable reports a terminal state that will not become ready without
-// intervention.
+// Unavailable reports a state that waiting on the current load will not
+// resolve. The daemon retries a failed or missing load in the background
+// (prefix collisions excepted), so it can still become ready later.
 func (s RepoLoadState) Unavailable() bool {
 	return s == RepoLoadFailed || s == RepoLoadMissing
 }
@@ -74,6 +75,10 @@ type RepoLoad struct {
 	ErrorCode  string `json:"error_code,omitempty"`
 	OwnerPath  string `json:"owner_path,omitempty"`
 	OwnerState string `json:"owner_state,omitempty"`
+	// RetryStopped reports that background retries for this unavailable load
+	// have stopped in this process (after a crash or repeated non-transient
+	// failures), so guidance must not promise another automatic retry.
+	RetryStopped bool `json:"retry_stopped,omitempty"`
 	// Since is when the repository entered State.
 	Since time.Time `json:"since"`
 
@@ -83,9 +88,11 @@ type RepoLoad struct {
 	key          string
 	canonicalKey string
 	// commonDir is the shared git directory resolved off the serving path.
-	// A declaration uses only root/.git as a loading-only candidate until
-	// warmup resolves identity; a request must independently resolve its own
-	// linked-worktree marker before this can produce a pending refusal.
+	// Once identity is resolved, it is stored in canonical spelling so
+	// matchForPath never walks symlinks per record. A declaration uses only
+	// root/.git as a loading-only candidate until warmup resolves identity; a
+	// request must independently resolve its own linked-worktree marker before
+	// this can produce a pending refusal.
 	commonDir string
 	// identityPending distinguishes a lexical boot declaration from the
 	// filesystem identity warmup fills in. It grants no graph admission.
@@ -117,15 +124,42 @@ type repoLoadTable struct {
 	listeners []func(RepoLoad) // guarded by mu
 }
 
+const (
+	// worktreeLookupCacheTTL bounds how long one snapshot caches a path's
+	// enclosing git common directory so repeated frames from the same session
+	// working directory do not walk the filesystem while a configured repo
+	// stays failed or missing.
+	worktreeLookupCacheTTL = 5 * time.Second
+	worktreeLookupCacheMax = 512
+)
+
+// Test seams for deterministic cache verification; production never swaps them.
+var (
+	lookupWorktreeCommonDir = enclosingWorktreeCommonDir
+	worktreeLookupNow       = time.Now
+)
+
+type worktreeLookupCacheEntry struct {
+	commonDir          string
+	canonicalCommonDir string
+	expiresAt          time.Time
+}
+
 type repoLoadSnapshot struct {
 	records []RepoLoad
 	// index maps both identity keys of every record to its position.
 	index map[string]int
-	// loading counts records in a non-terminal state, so the worktree arm
-	// can skip its filesystem walk once warmup has settled.
+	// loading counts records in a non-terminal state, and unavailable counts
+	// failed/missing records, so the worktree arm still attributes linked
+	// worktrees of failed or missing primaries without walking the filesystem
+	// once every configured repository is ready.
 	loading         int
+	unavailable     int
 	identityPending bool
 	readyByPrefix   map[string]int
+
+	worktreeCacheMu sync.RWMutex
+	worktreeCache   map[string]worktreeLookupCacheEntry
 }
 
 func newRepoLoadSnapshot(records []RepoLoad) *repoLoadSnapshot {
@@ -140,6 +174,9 @@ func newRepoLoadSnapshot(records []RepoLoad) *repoLoadSnapshot {
 		}
 		if rec.State.Loading() {
 			snap.loading++
+		}
+		if rec.State.Unavailable() {
+			snap.unavailable++
 		}
 		if rec.State.Ready() && rec.Prefix != "" {
 			snap.readyByPrefix[rec.Prefix] = i
@@ -325,6 +362,9 @@ func resolveRepoLoadIdentityWith(rec RepoLoad, canonicalize func(string) (string
 			return rec, err
 		}
 		rec.State, rec.Reason = RepoLoadMissing, "the configured path does not exist"
+		if resolvedRoot := pathkey.CanonicalPath(rec.Root); resolvedRoot != "" {
+			rec.commonDir = filepath.Join(pathkey.NormalizeVolume(resolvedRoot), ".git")
+		}
 	} else {
 		st, statErr := os.Stat(canonical)
 		if statErr != nil {
@@ -332,6 +372,9 @@ func resolveRepoLoadIdentityWith(rec RepoLoad, canonicalize func(string) (string
 		}
 		if !st.IsDir() {
 			rec.State, rec.Reason = RepoLoadMissing, "the configured path is not a directory"
+			norm := pathkey.NormalizeVolume(canonical)
+			rec.canonicalKey = pathkey.IdentityKey(norm)
+			rec.commonDir = filepath.Join(norm, ".git")
 		} else {
 			rec.canonicalKey = pathkey.IdentityKey(pathkey.NormalizeVolume(canonical))
 			info, resolveErr := resolveWorktreeChecked(canonical)
@@ -454,6 +497,70 @@ func (mi *MultiIndexer) FinishRepoLoad(path string, jobErr error) {
 	})
 }
 
+// RestartRepoLoad moves a failed or missing repository back to running so a
+// background retry can load it, and reports whether it did. The retry ends the
+// record with FinishRepoLoad, exactly like a warmup job. A prefix collision is
+// not restarted: loading again cannot resolve it. The previous diagnosis stays
+// in Reason until the retry ends.
+func (mi *MultiIndexer) RestartRepoLoad(path string) bool {
+	if mi == nil || path == "" {
+		return false
+	}
+	restarted := false
+	mi.setRepoLoad(absRepoRoot(path), func(rec *RepoLoad) bool {
+		if !rec.State.Unavailable() || rec.ErrorCode == "prefix_collision" {
+			return false
+		}
+		rec.State, rec.Since = RepoLoadRunning, time.Now()
+		rec.Reason = "retrying after: " + rec.Reason
+		rec.ErrorCode, rec.OwnerPath, rec.OwnerState = "", "", ""
+		rec.RetryStopped = false
+		restarted = true
+		return true
+	})
+	return restarted
+}
+
+// MarkRepoLoadRetryStopped records that the background retry loop will no
+// longer retry path in this process (after a panic or exhausted non-transient
+// retries), so user-facing guidance stops promising another automatic retry.
+func (mi *MultiIndexer) MarkRepoLoadRetryStopped(path string) {
+	if mi == nil || path == "" {
+		return
+	}
+	mi.setRepoLoad(absRepoRoot(path), func(rec *RepoLoad) bool {
+		if !rec.State.Unavailable() || rec.RetryStopped {
+			return false
+		}
+		rec.RetryStopped = true
+		return true
+	})
+}
+
+// RestartableLoadRoot finds the failed or missing record a resolved load entry
+// would end: the record at entryPath itself, or a configured bare root that
+// is loaded through the worktree at entryPath. A prefix collision is never
+// restartable.
+func (mi *MultiIndexer) RestartableLoadRoot(entryPath string) (string, bool) {
+	if mi == nil || entryPath == "" {
+		return "", false
+	}
+	entryRoot := absRepoRoot(entryPath)
+	for _, rec := range mi.repoLoads.load().records {
+		if !rec.State.Unavailable() || rec.ErrorCode == "prefix_collision" {
+			continue
+		}
+		if pathkey.EqualPaths(rec.Root, entryRoot) {
+			return rec.Root, true
+		}
+		if outcome, mapped := mi.bareRootOutcomeFor(rec.Root); mapped && outcome.worktree != "" &&
+			pathkey.EqualPaths(absRepoRoot(outcome.worktree), entryRoot) {
+			return rec.Root, true
+		}
+	}
+	return "", false
+}
+
 // repoLoadFailureReason states why a warmup job ended without registering.
 func repoLoadFailureReason(jobErr error, prefix, prefixOwner string) string {
 	switch {
@@ -534,6 +641,7 @@ func (mi *MultiIndexer) markRepoRegistered(prefix, root string) {
 		if i, ok := findRepoLoadRecord(records, root); ok {
 			records[i].State, records[i].Reason, records[i].Since = RepoLoadReady, "", now
 			records[i].ErrorCode, records[i].OwnerPath, records[i].OwnerState = "", "", ""
+			records[i].RetryStopped = false
 			if registered.canonicalKey != "" {
 				records[i].canonicalKey = registered.canonicalKey
 			}
@@ -561,6 +669,55 @@ func (mi *MultiIndexer) markRepoRegistered(prefix, root string) {
 			fn(announced)
 		}
 	}()
+}
+
+// ForgetRepoLoad drops root's load record once the repository leaves
+// configuration, so sessions in that root no longer see repo_unavailable.
+func (mi *MultiIndexer) ForgetRepoLoad(root string) {
+	mi.forgetRepoLoad(root)
+}
+
+// PruneUnconfiguredRepoLoads drops any unavailable (failed or missing) load
+// record whose root is no longer present in entries. Ready and actively
+// loading records are left to their own lifecycle paths. It reports whether
+// any record was removed.
+func (mi *MultiIndexer) PruneUnconfiguredRepoLoads(entries []config.RepoEntry) bool {
+	if mi == nil {
+		return false
+	}
+	configured := make(map[string]struct{}, 2*len(entries))
+	for _, entry := range entries {
+		abs := absRepoRoot(entry.Path)
+		if abs == "" {
+			continue
+		}
+		configured[pathkey.IdentityKey(abs)] = struct{}{}
+		if canonical := pathkey.CanonicalPath(abs); canonical != "" && canonical != abs {
+			configured[pathkey.IdentityKey(canonical)] = struct{}{}
+		}
+	}
+	pruned := false
+	mi.repoLoads.update(func(records []RepoLoad) ([]RepoLoad, bool) {
+		kept := records[:0]
+		changed := false
+		for _, rec := range records {
+			if rec.State.Unavailable() {
+				_, matchKey := configured[rec.key]
+				_, matchCanonical := configured[rec.canonicalKey]
+				if !matchKey && (rec.canonicalKey == "" || !matchCanonical) {
+					changed = true
+					continue
+				}
+			}
+			kept = append(kept, rec)
+		}
+		if !changed {
+			return records, false
+		}
+		pruned = true
+		return kept, true
+	})
+	return pruned
 }
 
 // forgetRepoLoad drops root's record once the repository leaves the registry
@@ -705,27 +862,68 @@ func (snap *repoLoadSnapshot) matchForPath(path string, includeReady bool) (Repo
 	if rec, ok := snap.contained(abs, includeReady); ok {
 		return rec, true
 	}
-	if snap.loading == 0 && !includeReady {
+	if snap.loading == 0 && snap.unavailable == 0 && !includeReady {
 		return RepoLoad{}, false
 	}
-	commonDir := enclosingWorktreeCommonDir(abs)
+	commonDir, canonicalCommonDir := snap.cachedWorktreeCommonDir(abs)
 	if commonDir == "" {
 		return RepoLoad{}, false
 	}
-	var ready RepoLoad
-	hasReady := false
+	// A worktree of a family with a ready member is served through that
+	// member, so an unavailable sibling (say, a separately tracked worktree
+	// whose load failed) only answers for a family with no ready member.
+	var unavailable, ready RepoLoad
+	hasUnavailable, hasReady := false, false
 	for _, rec := range snap.records {
-		if rec.commonDir == "" || !pathkey.EqualPaths(rec.commonDir, commonDir) {
+		if rec.commonDir == "" {
+			continue
+		}
+		if !pathkey.EqualPaths(rec.commonDir, commonDir) &&
+			!pathkey.EqualPaths(rec.commonDir, canonicalCommonDir) {
 			continue
 		}
 		if rec.State.Loading() {
 			return rec, true
 		}
-		if includeReady && rec.State.Ready() && !hasReady {
+		if rec.State.Unavailable() && !hasUnavailable {
+			unavailable, hasUnavailable = rec, true
+		}
+		if rec.State.Ready() && !hasReady {
 			ready, hasReady = rec, true
 		}
 	}
-	return ready, hasReady
+	if hasReady {
+		return ready, includeReady
+	}
+	return unavailable, hasUnavailable
+}
+
+func (s *repoLoadSnapshot) cachedWorktreeCommonDir(abs string) (commonDir, canonicalCommonDir string) {
+	now := worktreeLookupNow()
+	s.worktreeCacheMu.RLock()
+	if s.worktreeCache != nil {
+		if entry, ok := s.worktreeCache[abs]; ok && now.Before(entry.expiresAt) {
+			s.worktreeCacheMu.RUnlock()
+			return entry.commonDir, entry.canonicalCommonDir
+		}
+	}
+	s.worktreeCacheMu.RUnlock()
+
+	commonDir = lookupWorktreeCommonDir(abs)
+	if commonDir != "" {
+		canonicalCommonDir = pathkey.CanonicalPath(commonDir)
+	}
+	s.worktreeCacheMu.Lock()
+	if s.worktreeCache == nil || len(s.worktreeCache) >= worktreeLookupCacheMax {
+		s.worktreeCache = make(map[string]worktreeLookupCacheEntry)
+	}
+	s.worktreeCache[abs] = worktreeLookupCacheEntry{
+		commonDir:          commonDir,
+		canonicalCommonDir: canonicalCommonDir,
+		expiresAt:          now.Add(worktreeLookupCacheTTL),
+	}
+	s.worktreeCacheMu.Unlock()
+	return commonDir, canonicalCommonDir
 }
 
 // enclosing finds the nearest recorded root at or above path.
@@ -776,7 +974,7 @@ func enclosingWorktreeCommonDir(path string) string {
 		if err == nil {
 			info, resolveErr := resolveWorktreeChecked(dir)
 			if resolveErr != nil {
-				return ""
+				return missingWorktreeCommonDir(dir)
 			}
 			if info.GitCommonDir == "" {
 				return ""
@@ -792,4 +990,27 @@ func enclosingWorktreeCommonDir(path string) string {
 		}
 		dir = parent
 	}
+}
+
+// missingWorktreeCommonDir parses a linked worktree's `.git` gitdir pointer
+// when its primary repository (and thus the target gitdir) has been deleted.
+func missingWorktreeCommonDir(dir string) string {
+	raw, err := os.ReadFile(filepath.Join(dir, ".git"))
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(raw))
+	wtGitDir := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if wtGitDir == "" || wtGitDir == line {
+		return ""
+	}
+	if !filepath.IsAbs(wtGitDir) {
+		wtGitDir = filepath.Join(dir, wtGitDir)
+	}
+	wtGitDir = filepath.Clean(wtGitDir)
+	worktreesDir := filepath.Dir(wtGitDir)
+	if filepath.Base(worktreesDir) != "worktrees" {
+		return ""
+	}
+	return pathkey.NormalizeVolume(filepath.Dir(worktreesDir))
 }

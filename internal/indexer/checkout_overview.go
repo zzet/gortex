@@ -621,6 +621,11 @@ type ViewBinding struct {
 	Route           *RouteOverview `json:"route,omitempty"`
 	CoordinatorLive bool           `json:"coordinator_live"`
 
+	// LoadState and LoadReason report a configured repository that is still
+	// loading or failed to load (empty once registered and ready).
+	LoadState  string `json:"load_state,omitempty"`
+	LoadReason string `json:"load_reason,omitempty"`
+
 	// Composed reports that a composed checkout view answers rather than the
 	// base corpus on its own.
 	Composed bool `json:"composed"`
@@ -649,12 +654,34 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 		abs = path
 	}
 	out := ViewBinding{Path: abs}
+	var pendingLoad RepoLoad
+	hasPendingLoad := false
+	if l.mi != nil {
+		if rec, ok := l.mi.PendingRepoForPath(abs); ok && !rec.State.Ready() {
+			pendingLoad, hasPendingLoad = rec, true
+			out.LoadState = string(rec.State)
+			out.LoadReason = rec.Reason
+		}
+	}
+	applyUnavailable := func(b ViewBinding) ViewBinding {
+		if hasPendingLoad && pendingLoad.State.Unavailable() {
+			b.Composed = false
+			b.Reason = fmt.Sprintf("repository load %s: %s", pendingLoad.State, pendingLoad.Reason)
+			b.Chain = append(b.Chain, fmt.Sprintf("configured repository %s load state is %s: %s", pendingLoad.Root, pendingLoad.State, pendingLoad.Reason))
+		}
+		return b
+	}
 
 	checkout, found, err := l.checkoutForPath(ctx, abs)
 	if err != nil {
-		return out, err
+		return applyUnavailable(out), err
 	}
 	if !found {
+		if hasPendingLoad {
+			out.Reason = fmt.Sprintf("repository load %s: %s", pendingLoad.State, pendingLoad.Reason)
+			out.Chain = append(out.Chain, fmt.Sprintf("configured repository %s load state is %s: %s", pendingLoad.Root, pendingLoad.State, pendingLoad.Reason))
+			return out, nil
+		}
 		out.Reason = "no registered checkout contains this path"
 		out.Chain = append(out.Chain, "path "+abs+" is inside no registered checkout")
 		if prefix := l.ResolvePrefix(abs); prefix != "" {
@@ -708,7 +735,7 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 		}
 		out.Reason = "the checkout is " + string(checkout.State) + ", so its graph is available only as a read-only fallback"
 		out.Chain = append(out.Chain, "state is "+string(checkout.State)+": no checkout-specific layers are composed")
-		return out, nil
+		return applyUnavailable(out), nil
 	}
 
 	if checkout.EffectiveMode != store_sqlite.CheckoutModeAutomatic {
@@ -718,23 +745,23 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 			out.GraphID, out.RepoPrefix = owned.GraphID, owned.RepoPrefix
 			out.Chain = append(out.Chain, "corpus "+owned.RepoPrefix+" holds its nodes")
 		}
-		return out, nil
+		return applyUnavailable(out), nil
 	}
 	out.Chain = append(out.Chain, "mode is automatic: the family's primary corpus is the base")
 
 	if primary == nil {
 		out.Reason = "the family has no primary corpus to compose over"
-		return out, nil
+		return applyUnavailable(out), nil
 	}
 	out.GraphID, out.RepoPrefix = primary.GraphID, primary.RepoPrefix
 
 	route, routed, err := l.catalog.GetCheckoutRoute(ctx, checkout.CheckoutID)
 	if err != nil {
-		return out, err
+		return applyUnavailable(out), err
 	}
 	if !routed {
 		out.Reason = "the checkout has no route, so the base corpus answers"
-		return out, nil
+		return applyUnavailable(out), nil
 	}
 	out.Route = routeOverviewOf(route)
 	out.GraphID = route.GraphID
@@ -743,7 +770,10 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 		route.GraphID, route.CommitGenerationID, route.DirtyGenerationID))
 	if !graphview.RouteReady(route) {
 		out.Reason = "the route is " + string(route.State) + " and does not name both generations yet"
-		return out, nil
+		return applyUnavailable(out), nil
+	}
+	if hasPendingLoad && pendingLoad.State.Unavailable() {
+		return applyUnavailable(out), nil
 	}
 	out.Composed = true
 	out.Chain = append(out.Chain, "both layers are published: the composed checkout view answers")

@@ -383,7 +383,13 @@ func (c *realController) fileCoverageWithProbe(ctx context.Context, p daemon.Fil
 		}
 		if rec.State.Loading() && rec.State != indexer.RepoLoadIdentityPending {
 			out.RepoState, out.Repo = daemon.RepoStateLoading, rec.Label()
-		} else if !out.Tracked && (rec.State == indexer.RepoLoadIdentityPending || rec.State.Ready()) {
+			return out, nil
+		}
+		if rec.State.Unavailable() {
+			out.RepoState, out.Repo = publicRepoState(rec.State), rec.Label()
+			return out, nil
+		}
+		if !out.Tracked && (rec.State == indexer.RepoLoadIdentityPending || rec.State.Ready()) {
 			out.RepoState = daemon.RepoStateIdentityPending
 			return out, nil // unknown or newly ready needs a fresh authoritative probe
 		}
@@ -494,7 +500,13 @@ func (c *realController) dirCoverageWithProbe(ctx context.Context, p daemon.DirC
 		}
 		if rec.State.Loading() && rec.State != indexer.RepoLoadIdentityPending {
 			out.RepoState, out.Repo = daemon.RepoStateLoading, rec.Label()
-		} else if !out.Tracked && (rec.State == indexer.RepoLoadIdentityPending || rec.State.Ready()) {
+			return out, nil
+		}
+		if rec.State.Unavailable() {
+			out.RepoState, out.Repo = publicRepoState(rec.State), rec.Label()
+			return out, nil
+		}
+		if !out.Tracked && (rec.State == indexer.RepoLoadIdentityPending || rec.State.Ready()) {
 			out.RepoState = daemon.RepoStateIdentityPending
 			return out, nil // unknown or newly ready needs a fresh authoritative probe
 		}

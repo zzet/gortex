@@ -1899,6 +1899,12 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 			out.Removed++
 		}
 	}
+	// A failed or missing repository never entered AllMetadata, so the loop
+	// above cannot see its removal. Drop its unavailable load record once its
+	// root leaves configuration so sessions stop seeing repo_unavailable.
+	if l.mi.PruneUnconfiguredRepoLoads(configured) {
+		l.notifyTrackedSetChanged()
+	}
 	for _, err := range reloadErrs {
 		out.Errors = append(out.Errors, err.Error())
 	}

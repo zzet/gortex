@@ -32,10 +32,10 @@ func (a *repoPendingAdmission) Error() string {
 //
 // While the repository is loading, the connection metadata and the tools that
 // explain or wait for the load answer; every graph-backed call, resource read
-// and mutation gets repo_loading. Once the load has ended without registering,
-// the session gets the untracked rules — capabilities and track still answer,
-// because tracking again is the repair — with repo_unavailable and the reason
-// instead of repo_not_tracked.
+// and mutation gets repo_loading. Once the load has ended failed or missing,
+// every tool call except the bootstrap tools and explain_view gets the
+// non-retryable repo_unavailable with the reason; the daemon retries the load
+// in the background, so no tracking change is needed.
 func (d *mcpDispatcher) pendingRepoRefusal(sess *daemon.Session, frame []byte, pending *repoPendingAdmission) []byte {
 	rec := pending.load
 	method := peekFrameMethod(frame)
@@ -47,6 +47,14 @@ func (d *mcpDispatcher) pendingRepoRefusal(sess *daemon.Session, frame []byte, p
 	}
 	if !rec.State.Loading() {
 		if method == "tools/call" && !untrackedBootstrapCall(frame) {
+			name, args := peekFrameToolCall(frame)
+			legacy := name
+			if d.srv != nil {
+				legacy = d.srv.LegacyToolForCall(name, args)
+			}
+			if legacy == "explain_view" {
+				return nil
+			}
 			return repoUnavailableError(sess, frame, rec)
 		}
 		return nil
@@ -99,12 +107,13 @@ func (d *mcpDispatcher) bulkQueryRefusal(ctx context.Context, sess *daemon.Sessi
 
 // loadingAdmittedTool names the implementation tools a loading session may
 // call. They read no repository graph: the static catalog, the readiness
-// subscriptions, and track/index, whose handlers answer already_configured
-// for a repository that is still loading. graph_stats is not here: it reads
+// subscriptions, explain_view, which reports the load itself, and
+// track/index, whose handlers answer already_configured for a repository that
+// is still loading. graph_stats is not here: it reads
 // the store and can block behind warmup, which is the wait it would report on.
 func loadingAdmittedTool(legacy string) bool {
 	switch legacy {
-	case "capabilities", "tools_search", "track_repository", "index_repository":
+	case "capabilities", "tools_search", "track_repository", "index_repository", "explain_view":
 		return true
 	}
 	return strings.HasPrefix(legacy, "subscribe_") || strings.HasPrefix(legacy, "unsubscribe_")
@@ -177,15 +186,17 @@ func repoUnavailableError(sess *daemon.Session, inbound []byte, rec indexer.Repo
 			"suggestion": gortexmcp.PrefixCollisionSuggestion(rec),
 		})
 	}
-	return jsonRPCErrorFrame(inbound, fmt.Sprintf("repository unavailable: %s (%s)", rec.Label(), rec.Reason), map[string]any{
-		"error_code": string(gortexmcp.ErrCodeRepoUnavailable),
-		"retryable":  false,
-		"path":       requestCWD(sess, inbound),
-		"repo":       rec.Prefix,
-		"repo_path":  rec.Root,
-		"state":      string(rec.State),
-		"reason":     rec.Reason,
-		"suggestion": gortexmcp.RepoUnavailableSuggestion(rec),
+	return jsonRPCErrorFrame(inbound, fmt.Sprintf("repository unavailable: %s (%s: %s)", rec.Label(), rec.State, rec.Reason), map[string]any{
+		"error_code":  string(gortexmcp.ErrCodeRepoUnavailable),
+		"retryable":   false,
+		"path":        requestCWD(sess, inbound),
+		"repo":        rec.Prefix,
+		"repo_path":   rec.Root,
+		"state":       string(rec.State),
+		"reason":      rec.Reason,
+		"load_state":  string(rec.State),
+		"load_reason": rec.Reason,
+		"suggestion":  gortexmcp.RepoUnavailableSuggestion(rec),
 	})
 }
 

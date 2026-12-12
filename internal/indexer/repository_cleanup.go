@@ -335,6 +335,7 @@ func (l *CheckoutLifecycle) repositoryConfigFinalizer(rootPath, cause string) fu
 		}
 		removed, err := l.cfgMgr.Global().RemoveRepoAndSaveIfPresent(path)
 		if err == nil && removed {
+			l.mi.forgetRepoLoad(path)
 			l.logger.Info("config: removed tracked repo", zap.String("root", path), zap.String("cause", cause), zap.String("caller", "repository_cleanup"))
 		}
 		return err

@@ -23,6 +23,7 @@ type cwdScope struct {
 type automaticCheckoutScope struct {
 	cwdScope
 	registered bool
+	checkoutID string
 }
 
 type UnsafeCWDAdmissionError struct {
@@ -95,7 +96,10 @@ func (s *Server) scopeForAutomaticCheckoutWithPrefix(ctx context.Context, cwd st
 // scopeForRegisteredCheckout uses the same checkout record for readiness and
 // ownership. Resolving the family prefix may still need a separate lookup.
 func (s *Server) scopeForRegisteredCheckout(ctx context.Context, checkout store_sqlite.Checkout, lookup func(context.Context, store_sqlite.Checkout) (string, error)) (automaticCheckoutScope, error) {
-	scope := automaticCheckoutScope{registered: checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic}
+	scope := automaticCheckoutScope{
+		registered: checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic,
+		checkoutID: checkout.CheckoutID,
+	}
 	if !graphview.ServesAutomaticView(checkout) {
 		return scope, nil
 	}
@@ -107,6 +111,17 @@ func (s *Server) scopeForRegisteredCheckout(ctx context.Context, checkout store_
 		scope.cwdScope = s.trackedScopeForCWD(root)
 	}
 	return scope, nil
+}
+
+// checkoutRouteReady reports whether checkoutID currently has a ready route in
+// the catalog. Called only on the initialize-instructions path so per-frame
+// admission probes pay no extra catalog read.
+func (s *Server) checkoutRouteReady(ctx context.Context, checkoutID string) bool {
+	if checkoutID == "" || s == nil || s.materializer == nil || s.materializer.Catalog == nil {
+		return false
+	}
+	route, routed, err := s.materializer.Catalog.GetCheckoutRoute(ctx, checkoutID)
+	return err == nil && routed && graphview.RouteReady(route)
 }
 
 // CheckoutServesCWD reports whether a working directory binds to a registered
@@ -175,6 +190,16 @@ func ServerInstructionsCheckoutLoading(cwd, code string) string {
 		"Graph tools return %s (retryable) until checkout discovery completes; a checkout of a tracked repository "+
 		"then works in place, no reconnect is needed. Until then, retry shortly or continue with work that does not need the graph. "+
 		"Do not change tracking configuration to resolve this.", cwd, code, code)
+}
+
+// ServerInstructionsCheckoutBuilding is the guidance for a registered
+// checkout whose own graph is not routed yet: reads still answer, edits wait
+// for the route.
+func ServerInstructionsCheckoutBuilding(cwd string) string {
+	return fmt.Sprintf("Gortex is BUILDING the graph for checkout %s. "+
+		"Until it is ready, read tools still answer and their freshness metadata names any capability that is not current yet; "+
+		"edit tools return view_building (retryable). The checkout becomes fully served in place, no reconnect is needed. "+
+		"Do not change tracking configuration to resolve this.", cwd)
 }
 
 // CheckoutAdmissionInstructionsFor is CheckoutAdmissionInstructions on the
