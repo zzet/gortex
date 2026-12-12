@@ -696,6 +696,28 @@ func InstallHook(w io.Writer, settingsPath string, opts agents.ApplyOpts) (agent
 // read-shaped tools for graph augmentation. Switching modes rewrites only
 // installer-owned groups in place.
 func InstallHookWithMode(w io.Writer, settingsPath string, mode string, opts agents.ApplyOpts) (agents.FileAction, error) {
+	return installHook(w, settingsPath, mode, opts, nil)
+}
+
+// InstallProjectHook installs the project-scope hooks for root
+// (.claude/settings.local.json), leaving Stop out when the user settings or the
+// project's shared settings.json already declare a Gortex Stop hook (#2154).
+// home may be empty.
+func InstallProjectHook(w io.Writer, root, home, mode string, opts agents.ApplyOpts) (agents.FileAction, error) {
+	var otherScope []string
+	if home != "" {
+		otherScope = append(otherScope, userSettingsPath(home))
+	}
+	otherScope = append(otherScope, filepath.Join(root, ".claude", "settings.json"))
+	return installHook(w, filepath.Join(root, ".claude", "settings.local.json"), mode, opts, otherScope)
+}
+
+// installHook is InstallHookWithMode aware of the other settings scope.
+// Claude Code merges user and project settings and runs every declaration, so
+// a Stop hook in both files reports end-of-turn diagnostics twice. When one of
+// otherScope already declares a Gortex Stop hook, this install leaves Stop
+// out and says so (#2154).
+func installHook(w io.Writer, settingsPath string, mode string, opts agents.ApplyOpts, otherScope []string) (agents.FileAction, error) {
 	mode = normalizeHookMode(mode)
 	var settings map[string]any
 	existed := false
@@ -761,6 +783,12 @@ func InstallHookWithMode(w io.Writer, settingsPath string, mode string, opts age
 				},
 			},
 		})
+	}
+	if !stopInstalled {
+		if other := stopHookElsewhere(settingsPath, otherScope); other != "" {
+			logf(w, "[gortex] Stop hook already installed in %s; not adding a second one to %s", other, settingsPath)
+			stopInstalled = true
+		}
 	}
 	if !stopInstalled {
 		appendHookEntry(hooks, "Stop", map[string]any{

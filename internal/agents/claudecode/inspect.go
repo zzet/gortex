@@ -3,6 +3,8 @@ package claudecode
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/agents"
@@ -45,46 +47,11 @@ func Inspect(home string) InstallState {
 	// ~/.claude.json. Report the hooks file as the config path, since that is
 	// the one whose contents the runtime section is about.
 	state.ConfigPath = userSettingsPath(home)
-	if data, err := os.ReadFile(state.ConfigPath); err == nil {
-		state.ConfigPresent = true
-		var settings struct {
-			Hooks map[string][]struct {
-				Matcher string `json:"matcher"`
-				Hooks   []struct {
-					Command string `json:"command"`
-				} `json:"hooks"`
-			} `json:"hooks"`
-		}
-		if json.Unmarshal(data, &settings) == nil {
-			for event, entries := range settings.Hooks {
-				if _, tracked := state.Hooks[event]; !tracked {
-					continue
-				}
-				for _, entry := range entries {
-					gortexOwned := false
-					for _, h := range entry.Hooks {
-						// Same recogniser the installer's idempotency check
-						// uses: a gortex-invoking command, however it is
-						// spelled or pathed.
-						if strings.Contains(h.Command, "gortex") {
-							state.Hooks[event]++
-							gortexOwned = true
-							break
-						}
-					}
-					// The PostToolUse matcher is the posture tell: enrich
-					// mode joins the native read-shaped tools into it;
-					// deny mode leaves it watching Gortex tool calls only.
-					// An empty matcher matches every tool (native reads
-					// included), so it is treated as enrichment-capable
-					// rather than deny.
-					if gortexOwned && event == "PostToolUse" && entry.Matcher != "" &&
-						!postToolUseMatcherWatchesNativeTools(entry.Matcher) {
-						state.PostToolUseDenyPosture = true
-					}
-				}
-			}
-		}
+	counts, deny, present := countSettingsHooks(state.ConfigPath)
+	state.ConfigPresent = present
+	state.PostToolUseDenyPosture = deny
+	for event, n := range counts {
+		state.Hooks[event] = n
 	}
 
 	if data, err := os.ReadFile(userClaudeJSONPath(home)); err == nil {
@@ -133,4 +100,128 @@ func postToolUseMatcherWatchesNativeTools(matcher string) bool {
 	return strings.Contains(matcher, "Read") ||
 		strings.Contains(matcher, "Grep") ||
 		strings.Contains(matcher, "Glob")
+}
+
+// SettingsHookSource is one Claude Code settings file and the Gortex hooks it
+// declares. Claude Code merges user and project settings, so an event declared
+// in two of them runs twice.
+type SettingsHookSource struct {
+	Path  string         `json:"path"`
+	Hooks map[string]int `json:"hooks"`
+	Total int            `json:"total"`
+}
+
+// HookSources reports the Gortex hooks declared in each existing settings file
+// of the user scope and, when projectRoot is set, the project scope.
+func HookSources(home, projectRoot string) []SettingsHookSource {
+	// Claude Code loads settings.local.json at project scope only, so the
+	// user scope is settings.json alone.
+	var paths []string
+	if home != "" {
+		paths = append(paths, userSettingsPath(home))
+	}
+	if projectRoot != "" {
+		paths = append(paths, projectSettingsPaths(projectRoot)...)
+	}
+	var out []SettingsHookSource
+	seen := map[string]bool{}
+	for _, path := range paths {
+		// From $HOME the project and user scopes name the same file.
+		key := canonicalPath(path)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		counts, _, present := countSettingsHooks(path)
+		if !present {
+			continue
+		}
+		src := SettingsHookSource{Path: path, Hooks: counts}
+		for _, n := range counts {
+			src.Total += n
+		}
+		out = append(out, src)
+	}
+	return out
+}
+
+// canonicalPath resolves symlinks when the file exists, so two spellings of
+// one settings file compare equal.
+func canonicalPath(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return filepath.Clean(path)
+}
+
+func projectSettingsPaths(root string) []string {
+	return []string{
+		filepath.Join(root, ".claude", "settings.json"),
+		filepath.Join(root, ".claude", "settings.local.json"),
+	}
+}
+
+// countSettingsHooks counts the Gortex-owned entries per tracked event in one
+// settings file. Failures degrade to "not present".
+func countSettingsHooks(path string) (counts map[string]int, denyPosture, present bool) {
+	counts = map[string]int{}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return counts, false, false
+	}
+	present = true
+	var settings struct {
+		Hooks map[string][]struct {
+			Matcher string `json:"matcher"`
+			Hooks   []struct {
+				Command string `json:"command"`
+			} `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if json.Unmarshal(data, &settings) != nil {
+		return counts, false, present
+	}
+	for event, entries := range settings.Hooks {
+		if !slices.Contains(HookEvents, event) {
+			continue
+		}
+		for _, entry := range entries {
+			gortexOwned := false
+			for _, h := range entry.Hooks {
+				// Same recogniser the installer's idempotency check uses.
+				if commandInvokesGortexHook(h.Command) {
+					counts[event]++
+					gortexOwned = true
+					break
+				}
+			}
+			// The PostToolUse matcher is the posture tell: enrich mode joins
+			// the native read-shaped tools into it; deny mode leaves it
+			// watching Gortex tool calls only. An empty matcher matches every
+			// tool, so it is treated as enrichment-capable.
+			if gortexOwned && event == "PostToolUse" && entry.Matcher != "" &&
+				!postToolUseMatcherWatchesNativeTools(entry.Matcher) {
+				denyPosture = true
+			}
+		}
+	}
+	return counts, denyPosture, present
+}
+
+// stopHookElsewhere returns the first of paths that declares a Gortex Stop
+// hook. Paths naming the same file as except are ignored.
+func stopHookElsewhere(except string, paths []string) string {
+	self := ""
+	if except != "" {
+		self = canonicalPath(except)
+	}
+	for _, path := range paths {
+		if self != "" && canonicalPath(path) == self {
+			continue
+		}
+		if counts, _, _ := countSettingsHooks(path); counts["Stop"] > 0 {
+			return path
+		}
+	}
+	return ""
 }

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
+
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/antigravity"
 	"github.com/zzet/gortex/internal/agents/claudecode"
@@ -545,4 +547,91 @@ func TestDoctorRuntimeOhMyPiHooksDisabledRemedies(t *testing.T) {
 		}
 		t.Fatal("oh-my-pi not reported")
 	})
+}
+
+func TestDuplicateHookDeclarationsAcrossClaudeScopes(t *testing.T) {
+	events, files := duplicateHookDeclarations([]doctorHookSource{
+		{Path: "~/.claude/settings.json", Hooks: map[string]int{"Stop": 1, "PreToolUse": 1}, Total: 2},
+		{Path: ".claude/settings.local.json", Hooks: map[string]int{"Stop": 1}, Total: 1},
+	})
+	if len(events) != 1 || events[0] != "Stop" || len(files) != 2 {
+		t.Fatalf("events=%v files=%v, want Stop duplicated across two files", events, files)
+	}
+}
+
+func TestClaudeHookSourcesFromHomeCountsSettingsOnce(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	settings := filepath.Join(home, ".claude", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/bin/gortex hook"}]}]}}`
+	if err := os.WriteFile(settings, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(home)
+	sources := claudeHookSources(home)
+	if len(sources) != 1 {
+		t.Fatalf("sources = %+v, want the one settings file once", sources)
+	}
+	if events, _ := duplicateHookDeclarations(sources); len(events) != 0 {
+		t.Fatalf("single Stop reported as duplicate: %v", events)
+	}
+}
+
+func TestClaudeHookSourcesFlagsStopInBothScopes(t *testing.T) {
+	home, proj := t.TempDir(), t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	body := `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/bin/gortex hook"}]}]}}`
+	for _, p := range []string{
+		filepath.Join(home, ".claude", "settings.json"),
+		filepath.Join(proj, ".claude", "settings.local.json"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(proj)
+	events, files := duplicateHookDeclarations(claudeHookSources(home))
+	if len(events) != 1 || events[0] != "Stop" || len(files) != 2 {
+		t.Fatalf("events=%v files=%v, want Stop duplicated across two files", events, files)
+	}
+}
+
+func TestInitHooksOnlySkipsStopWhenUserScopeHasOne(t *testing.T) {
+	home, proj := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	user := filepath.Join(home, ".claude", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(user), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/bin/gortex hook"}]}]}}`
+	if err := os.WriteFile(user, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	savedAgents, savedSkip, savedMode, savedDry, savedForce := initAgents, initAgentsSkip, initHookMode, initDryRun, initForce
+	t.Cleanup(func() {
+		initAgents, initAgentsSkip, initHookMode, initDryRun, initForce = savedAgents, savedSkip, savedMode, savedDry, savedForce
+	})
+	initAgents, initAgentsSkip, initHookMode, initDryRun, initForce = "claude-code", "", "enrich", false, false
+
+	var stderr bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetErr(&stderr)
+	if err := runInitHooksOnly(cmd, proj); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(proj, ".claude", "settings.local.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"Stop"`) {
+		t.Fatalf("init --hooks-only added a second Stop hook:\n%s", data)
+	}
 }

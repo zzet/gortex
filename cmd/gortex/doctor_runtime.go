@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"time"
 
@@ -184,6 +185,7 @@ func doctorAgentProbes(home string) []agentProbe {
 				install: doctorAgentInstall{
 					ConfigPath: state.ConfigPath, ConfigPresent: state.ConfigPresent,
 					MCPServer: state.MCPServer, Hooks: state.Hooks,
+					HookSources:      claudeHookSources(home),
 					InstructionsPath: state.InstructionsPath, InstructionsWired: state.InstructionsWired,
 				},
 				// Deny-posture installs never expect PostToolUse context
@@ -288,6 +290,19 @@ func doctorAgentProbes(home string) []agentProbe {
 func codexHookSources(state codex.InstallState) []doctorHookSource {
 	out := make([]doctorHookSource, 0, len(state.HookSources))
 	for _, src := range state.HookSources {
+		out = append(out, doctorHookSource{Path: src.Path, Hooks: src.Hooks, Total: src.Total})
+	}
+	return out
+}
+
+// claudeHookSources lowers the user and current-project settings files into
+// the renderer's shape. Claude Code merges both scopes, so an event declared
+// in each (e.g. Stop installed by both `gortex install` and `gortex init`) runs
+// twice.
+func claudeHookSources(home string) []doctorHookSource {
+	root, _ := os.Getwd()
+	var out []doctorHookSource
+	for _, src := range claudecode.HookSources(home, root) {
 		out = append(out, doctorHookSource{Path: src.Path, Hooks: src.Hooks, Total: src.Total})
 	}
 	return out
