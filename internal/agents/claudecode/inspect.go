@@ -164,12 +164,28 @@ func projectSettingsPaths(root string) []string {
 // countSettingsHooks counts the Gortex-owned entries per tracked event in one
 // settings file. Failures degrade to "not present".
 func countSettingsHooks(path string) (counts map[string]int, denyPosture, present bool) {
-	counts = map[string]int{}
+	scan := scanSettingsHooks(path)
+	return scan.counts, scan.denyPosture, scan.present
+}
+
+// settingsScan is what one settings file declares. liveStop counts the Gortex
+// Stop entries whose command can still run: a stale or missing binary is
+// counted in counts but not here, so it is never reported as a duplicate.
+type settingsScan struct {
+	counts      map[string]int
+	liveStop    int
+	denyPosture bool
+	present     bool
+}
+
+func scanSettingsHooks(path string) (scan settingsScan) {
+	counts := map[string]int{}
+	scan.counts = counts
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return counts, false, false
+		return scan
 	}
-	present = true
+	scan.present = true
 	var settings struct {
 		Hooks map[string][]struct {
 			Matcher string `json:"matcher"`
@@ -179,20 +195,28 @@ func countSettingsHooks(path string) (counts map[string]int, denyPosture, presen
 		} `json:"hooks"`
 	}
 	if json.Unmarshal(data, &settings) != nil {
-		return counts, false, present
+		return scan
 	}
 	for event, entries := range settings.Hooks {
 		if !slices.Contains(HookEvents, event) {
 			continue
 		}
 		for _, entry := range entries {
-			gortexOwned := false
+			gortexOwned, live := false, false
 			for _, h := range entry.Hooks {
 				// Same recogniser the installer's idempotency check uses.
 				if commandInvokesGortexHook(h.Command) {
-					counts[event]++
 					gortexOwned = true
-					break
+					if !HookCommandPathIsEphemeral(h.Command) {
+						live = true
+					}
+				}
+			}
+			// An entry counts once; it is live if any Gortex command in it is.
+			if gortexOwned {
+				counts[event]++
+				if event == "Stop" && live {
+					scan.liveStop++
 				}
 			}
 			// The PostToolUse matcher is the posture tell: enrich mode joins
@@ -201,14 +225,14 @@ func countSettingsHooks(path string) (counts map[string]int, denyPosture, presen
 			// tool, so it is treated as enrichment-capable.
 			if gortexOwned && event == "PostToolUse" && entry.Matcher != "" &&
 				!postToolUseMatcherWatchesNativeTools(entry.Matcher) {
-				denyPosture = true
+				scan.denyPosture = true
 			}
 		}
 	}
-	return counts, denyPosture, present
+	return scan
 }
 
-// stopHookElsewhere returns the first of paths that declares a Gortex Stop
+// stopHookElsewhere returns the first of paths that declares a live Gortex Stop
 // hook. Paths naming the same file as except are ignored.
 func stopHookElsewhere(except string, paths []string) string {
 	self := ""
@@ -219,9 +243,36 @@ func stopHookElsewhere(except string, paths []string) string {
 		if self != "" && canonicalPath(path) == self {
 			continue
 		}
-		if counts, _, _ := countSettingsHooks(path); counts["Stop"] > 0 {
+		if scanSettingsHooks(path).liveStop > 0 {
 			return path
 		}
 	}
 	return ""
+}
+
+// StopScopes returns the settings files that declare a live Gortex Stop hook,
+// split by the scope Claude Code loads them from: user is ~/.claude/settings.json,
+// project is the shared and local settings of projectRoot. A Stop command that
+// is not a Gortex hook, or whose binary no longer exists, is not a declaration.
+func StopScopes(home, projectRoot string) (user, project []string) {
+	seen := map[string]bool{}
+	add := func(dst *[]string, path string) {
+		key := canonicalPath(path)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		if scanSettingsHooks(path).liveStop > 0 {
+			*dst = append(*dst, path)
+		}
+	}
+	if home != "" {
+		add(&user, userSettingsPath(home))
+	}
+	if projectRoot != "" {
+		for _, p := range projectSettingsPaths(projectRoot) {
+			add(&project, p)
+		}
+	}
+	return user, project
 }
