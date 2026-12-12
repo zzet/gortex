@@ -254,7 +254,7 @@ func freshReadReplacePending(waited time.Duration) *mcp.CallToolResult {
 			waited.Milliseconds()),
 		Retriable: true,
 		Data: map[string]any{
-			"reason": "reindex_in_flight", "graph_freshness": "pending",
+			"reason":      "reindex_in_flight",
 			"retry_scope": "read_only", "delivery_unknown": false,
 		},
 	})

@@ -439,7 +439,8 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			}
 		}
 		res, hErr := s.invokeAcknowledgedLeaf(ctx, req, h)
-		if replaceGuard != nil && hErr == nil && replaceGuard.overlapped(s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles)) {
+		// A refusal carries no answer to tear, so it stands.
+		if replaceGuard != nil && hErr == nil && (res == nil || !res.IsError) && replaceGuard.overlapped(s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles)) {
 			// Audited reads replay through their own allowance, which also
 			// discards the voided attempt's accepted projections.
 			if _, allowed := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance); auditedProjectionRead && allowed {
