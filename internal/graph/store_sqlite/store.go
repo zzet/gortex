@@ -203,9 +203,14 @@ type storeCore struct {
 	// map[string]int. See PublishedRepoLanguageCounts.
 	publishedLanguageCounts sync.Map
 
-	// fileGenerationIndex caches edges_by_file_generation's presence
-	// (lazy_graph_indexes.go); lazyIndex is its builder's telemetry.
+	// fileGenerationIndex and kindGenerationIndex cache the presence of
+	// edges_by_file_generation and edges_by_kind_generation
+	// (lazy_graph_indexes.go); lazyIndex is their builder's telemetry.
 	fileGenerationIndex atomic.Int32
+	kindGenerationIndex atomic.Int32
+	// lazyIndexBuildHold is the owner's hold on the edges_by_kind_generation
+	// build (SetLazyIndexBuildHold); nil when none is installed.
+	lazyIndexBuildHold atomic.Pointer[func() bool]
 	// walReclaimNudged asks the WAL reclaim loop to attempt at its next poll
 	// regardless of backoff (a residue drain handed it a busy TRUNCATE).
 	walReclaimNudged atomic.Bool
@@ -2188,9 +2193,34 @@ WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
 	// as provides on a large store, and no faster for a common one.
 	baseEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
 FROM edges WHERE kind = ? AND +view_gen = ?`
+	kindGenerationEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
+FROM edges INDEXED BY ` + edgesByKindGenerationIndexName + `
+WHERE kind = ? AND view_gen = ?`
 	generationEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
 FROM edges INDEXED BY edges_by_generation
 WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
+	// repoPrefixesSQL lists one generation's non-empty repository prefixes.
+	// nodes_by_repo_kind is always live and covers (repo_prefix, kind, id,
+	// view_gen), so no read loads a node payload. view_gen is the key's last
+	// column, so a DISTINCT over the generation's entries read every entry of
+	// every generation. The recursive arm instead seeks from one distinct
+	// prefix to the next (a loose index scan), and the EXISTS probe reads a
+	// prefix's entries only until it meets one of this generation. Only a
+	// prefix the generation lacks is read to its end, which the DISTINCT did
+	// for every prefix, so the read is never longer than before.
+	repoPrefixesSQL = `WITH RECURSIVE next_prefix(p) AS (
+    SELECT MIN(repo_prefix) FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > ''
+    UNION ALL
+    SELECT (SELECT MIN(repo_prefix) FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > next_prefix.p)
+    FROM next_prefix
+    WHERE next_prefix.p IS NOT NULL
+)
+SELECT p FROM next_prefix
+WHERE p IS NOT NULL
+  AND EXISTS (
+    SELECT 1 FROM nodes INDEXED BY nodes_by_repo_kind
+    WHERE repo_prefix = p AND view_gen = ?
+  )`
 )
 
 func (s *Store) prepare() error {
@@ -2271,10 +2301,7 @@ func (s *Store) prepare() error {
 	prep(&s.stmtNodeCount,
 		`SELECT COUNT(*) FROM nodes WHERE view_gen = ?`)
 	prep(&s.stmtGenerationNodeCount, generationNodeCountSQL)
-	// This always-live index covers the complete prefix/generation projection.
-	// A generation-index lookup loads wide node payloads merely to read prefixes.
-	prep(&s.stmtRepoPrefixes,
-		`SELECT DISTINCT repo_prefix FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix <> '' AND view_gen = ?`)
+	prep(&s.stmtRepoPrefixes, repoPrefixesSQL)
 
 	prep(&s.stmtRepoStatsNodes,
 		`SELECT repo_prefix, kind, language, COUNT(*) FROM nodes WHERE repo_prefix <> '' AND view_gen = ? GROUP BY repo_prefix, kind, language`)
@@ -4026,13 +4053,41 @@ func isStoreClosedErr(err error) bool {
 
 // EdgesByKind uses the kind index for the base corpus and the generation index
 // for derived views, where scanning a tiny layer is cheaper than scanning every
-// edge of the requested kind in generation zero and filtering afterward.
+// edge of the requested kind in generation zero and filtering afterward. Default
+// handles keep a single-statement snapshot; a handle bound through
+// BindAnalysisPages reads page by page (edgeKindPages) so no read snapshot is
+// held across a whole kind.
 func (s *Store) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
+	if s.analysisPaged {
+		return func(yield func(*graph.Edge) bool) {
+			s.yieldEdgesOfKind(kind, false, yield)
+		}
+	}
 	return func(yield func(*graph.Edge) bool) {
+		if s.kindGenerationIndexPresent() {
+			out, err := s.queryEdgesSQLChecked(kindGenerationEdgesByKindSQL, string(kind), s.viewGen)
+			if isNoSuchIndexErr(err) {
+				s.forgetKindGenerationIndex()
+			} else if err != nil {
+				panicOnFatal(err)
+				return
+			} else {
+				for _, e := range out {
+					if !yield(e) {
+						return
+					}
+				}
+				return
+			}
+		}
 		query := baseEdgesByKindSQL
 		args := []any{string(kind), s.viewGen}
 		if s.viewGen > baseViewGeneration {
-			query = generationEdgesByKindSQL
+			if s.edgeGenerationIndexPresent() {
+				query = generationEdgesByKindSQL
+			} else {
+				query = `SELECT ` + lookupEdgeCols + ` FROM edges WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
+			}
 			args = []any{s.viewGen, string(kind)}
 		}
 		out := s.queryEdgesSQL(query, args...)
@@ -4113,12 +4168,20 @@ func (s *Store) EdgesWithUnresolvedTarget() iter.Seq[*graph.Edge] {
 // does — skipping it hands back a result that is short by exactly the rows
 // that were corrupt, which is the one failure a caller cannot detect.
 func (s *Store) queryEdgesSQL(q string, args ...any) []*graph.Edge {
-	rows, err := s.db.Query(q, args...)
+	out, err := s.queryEdgesSQLChecked(q, args...)
 	if err != nil {
 		panicOnFatal(err)
-		return nil
+		return out
 	}
-	return s.scanEdgeRows(rows)
+	return out
+}
+
+func (s *Store) queryEdgesSQLChecked(q string, args ...any) ([]*graph.Edge, error) {
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	return s.scanEdgeRowsContext(rows)
 }
 
 // scanEdgeRows is queryEdgesSQL's scan over already-open rows; it closes them.
