@@ -253,4 +253,5 @@ func TestColdIndexAndResolveKeepWALUnderBound(t *testing.T) {
 			t.Fatalf("phase %s: -wal peak %d over the hard ceiling of four times the bound %d", phase, p, 4*bound)
 		}
 	}
+	t.Fatal("temporary measurement run: every check above passed; this failure only prints the logged WAL cycle data")
 }
