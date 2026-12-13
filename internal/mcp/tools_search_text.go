@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -196,6 +197,12 @@ func (s *Server) verifyTextLinesFromBytes(path string, raw []byte, fr fileRedact
 	}
 	return true
 }
+
+// maxConfigRedactionFileSize bounds whole-file config-leaf redaction reads in
+// search_text, matching trigram's 64 MiB indexed-file ceiling so large JSON /
+// YAML / lockfiles (e.g. >4 MiB package-lock.json) stay searchable and redacted
+// identically to main without allowing unbounded RAM growth. Overridable in tests.
+var maxConfigRedactionFileSize int64 = 64 << 20
 
 type textRedactionOutcome struct {
 	keep bool
@@ -495,8 +502,10 @@ func (s *Server) redactTextMatchesWithProofs(
 
 		needsWholeFileConfigRedaction := s.redactConfigSecretsEnabled(path) && isConfigLeafContent("", path, "")
 		needRawHash := pendingSnap != nil && pendingSnap.entries[pathkey.MutationKey(file)] != nil
-		if st.Size() > astquery.DefaultMaxFileSize {
-			if needsWholeFileConfigRedaction {
+		maxReadSize := int64(astquery.DefaultMaxFileSize)
+		if needsWholeFileConfigRedaction {
+			maxReadSize = maxConfigRedactionFileSize
+			if st.Size() > maxReadSize {
 				_ = f.Close()
 				applySingleLineFallback(fileRedaction{ok: true, all: true})
 				if wantProofs {
@@ -504,6 +513,7 @@ func (s *Server) redactTextMatchesWithProofs(
 				}
 				return
 			}
+		} else if st.Size() > astquery.DefaultMaxFileSize {
 			owner, _, rel, _ := s.fileMetaTarget(ctx, path)
 			proof := s.streamRedactAndProveTextFile(
 				ctx, f, st, owner, rel, gp, path, idxs, matches, outcomes,
@@ -516,9 +526,16 @@ func (s *Server) redactTextMatchesWithProofs(
 			return
 		}
 
-		raw, readErr := readAllSizedBounded(f, st.Size(), astquery.DefaultMaxFileSize)
+		raw, readErr := readAllSizedBounded(f, st.Size(), maxReadSize)
 		_ = f.Close()
 		if readErr != nil {
+			if needsWholeFileConfigRedaction && errors.Is(readErr, indexer.ErrSourceSearchBudget) {
+				applySingleLineFallback(fileRedaction{ok: true, all: true})
+				if wantProofs {
+					proofs[gp] = textFileProof{oversized: true}
+				}
+				return
+			}
 			applySingleLineFallback(fileRedaction{})
 			if wantProofs {
 				proofs[gp] = textFileProof{}

@@ -36,14 +36,14 @@ import (
 )
 
 const (
-	maxVerifiedDiffFiles       = 500
 	utf16StreamSniffLen        = 8192
 	maxStreamBufferedLineBytes = 1 << 20
 )
 
 var (
-	diffCacheMaxBytes  = 4 << 20
-	runVerifiedGitDiff = func(ctx context.Context, repoRoot string, args ...string) ([]byte, error) {
+	maxVerifiedDiffFiles = 500
+	diffCacheMaxBytes    = 4 << 20
+	runVerifiedGitDiff   = func(ctx context.Context, repoRoot string, args ...string) ([]byte, error) {
 		return gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot, args...)
 	}
 )

@@ -159,6 +159,174 @@ func changedSymbolsToSignatureChanges(g graph.Reader, changed []analysis.Changed
 	return out
 }
 
+// maxPRReviewRecomputeRounds bounds fixed-point recomputation when concurrent
+// file drift occurs during pr_review_context. Overridable in tests.
+var maxPRReviewRecomputeRounds = 4
+
+// precomputedPRReviewVerify holds per-changed-symbol VerifyChanges outputs
+// captured once BEFORE Pass 1's AnalyzeImpact / brief engine queries can
+// mutate node.Meta in place, allowing exact filtering to any surviving symbol
+// subset without re-reading node.Meta.
+type precomputedPRReviewVerify struct {
+	bySymbol map[string]*analysis.VerifyResult
+	repoByID map[string]string
+}
+
+func precomputePRReviewVerify(reader graph.Reader, engine *query.Engine, changed []analysis.ChangedSymbol) *precomputedPRReviewVerify {
+	if reader == nil || len(changed) == 0 {
+		return nil
+	}
+	changes := changedSymbolsToSignatureChanges(reader, changed)
+	if len(changes) == 0 {
+		return nil
+	}
+	pre := &precomputedPRReviewVerify{
+		bySymbol: make(map[string]*analysis.VerifyResult, len(changes)),
+		repoByID: make(map[string]string, len(changes)),
+	}
+	for _, ch := range changes {
+		if _, dup := pre.bySymbol[ch.SymbolID]; dup {
+			continue
+		}
+		if n := reader.GetNode(ch.SymbolID); n != nil && n.RepoPrefix != "" {
+			pre.repoByID[ch.SymbolID] = n.RepoPrefix
+		}
+		pre.bySymbol[ch.SymbolID] = analysis.VerifyChanges(reader, engine, []analysis.SignatureChange{ch})
+	}
+	return pre
+}
+
+func assemblePRReviewVerify(pre *precomputedPRReviewVerify, kept []analysis.ChangedSymbol) (*analysis.VerifyResult, reviewGate) {
+	if pre == nil || len(pre.bySymbol) == 0 || len(kept) == 0 {
+		return nil, reviewGate{
+			Name: "verify_change", Status: prReviewPass,
+			Detail: "no signature-bearing changed symbols to verify",
+		}
+	}
+	type vKey struct {
+		symbolID    string
+		kind        string
+		description string
+	}
+	merged := &analysis.VerifyResult{}
+	seenSym := make(map[string]struct{}, len(kept))
+	seenViol := make(map[vKey]struct{})
+	changedRepos := make(map[string]bool)
+	included := 0
+	for _, cs := range kept {
+		if cs.ID == "" {
+			continue
+		}
+		if _, dup := seenSym[cs.ID]; dup {
+			continue
+		}
+		seenSym[cs.ID] = struct{}{}
+		res, ok := pre.bySymbol[cs.ID]
+		if !ok || res == nil {
+			continue
+		}
+		included++
+		if rp := pre.repoByID[cs.ID]; rp != "" {
+			changedRepos[rp] = true
+		}
+		merged.CheckedCallers += res.CheckedCallers
+		merged.CheckedImpls += res.CheckedImpls
+		merged.ReturnUsage = append(merged.ReturnUsage, res.ReturnUsage...)
+		merged.Errors = append(merged.Errors, res.Errors...)
+		for _, v := range res.Violations {
+			k := vKey{symbolID: v.SymbolID, kind: v.Kind, description: v.Description}
+			if _, dup := seenViol[k]; !dup {
+				seenViol[k] = struct{}{}
+				merged.Violations = append(merged.Violations, v)
+			}
+		}
+	}
+	if included == 0 {
+		return nil, reviewGate{
+			Name: "verify_change", Status: prReviewPass,
+			Detail: "no signature-bearing changed symbols to verify",
+		}
+	}
+	for _, v := range merged.Violations {
+		if v.RepoPrefix != "" && !changedRepos[v.RepoPrefix] {
+			merged.CrossRepoViolations = true
+			break
+		}
+	}
+	merged.Clean = len(merged.Violations) == 0 && len(merged.Errors) == 0
+	return merged, prReviewVerifyGate(merged)
+}
+
+func mergeKnownFileRisk(dst, src map[string]string) {
+	for fp, risk := range src {
+		if fp == "" || risk == "" || risk == riskUnknown {
+			continue
+		}
+		if prReviewRiskRank(risk) > prReviewRiskRank(dst[fp]) {
+			dst[fp] = risk
+		}
+	}
+}
+
+func survivingFilePaths(diff *analysis.DiffResult, reader graph.Reader) []string {
+	if diff == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(diff.ChangedSymbols))
+	out := make([]string, 0, len(diff.ChangedSymbols))
+	for _, cs := range diff.ChangedSymbols {
+		fp := cs.FilePath
+		if fp == "" && cs.ID != "" && reader != nil {
+			if n := reader.GetNode(cs.ID); n != nil {
+				fp = n.FilePath
+			}
+		}
+		if fp == "" {
+			continue
+		}
+		if _, dup := seen[fp]; !dup {
+			seen[fp] = struct{}{}
+			out = append(out, fp)
+		}
+	}
+	return out
+}
+
+func shouldPreserveCriticalImpact(survivingFiles []string, knownFileRisk map[string]string, prevCompositeCritical bool) bool {
+	hasUnscored := false
+	for _, fp := range survivingFiles {
+		risk := knownFileRisk[fp]
+		if risk == string(analysis.RiskCritical) {
+			return true
+		}
+		if risk == "" || risk == riskUnknown {
+			hasUnscored = true
+		}
+	}
+	return prevCompositeCritical && hasUnscored
+}
+
+func applyCriticalImpactLowerBound(out *prReviewContext, summary string) {
+	if out.Impact == nil {
+		out.Impact = &prReviewImpact{}
+	}
+	out.Impact.Risk = string(analysis.RiskCritical)
+	out.Impact.Summary = summary
+	critGate := prReviewImpactGate(analysis.RiskCritical)
+	critGate.Detail += " (incomplete: lower bound)"
+	replaced := false
+	for i := range out.Gates {
+		if out.Gates[i].Name == "impact" {
+			out.Gates[i] = critGate
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		out.Gates = append(out.Gates, critGate)
+	}
+}
+
 // handlePRReviewContext runs the deterministic review gates for the
 // changeset and returns the composite envelope.
 func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -227,31 +395,74 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 	impactCtx, cancelImpact := withDiffImpactBudget(ctx, s.diffImpactBudgetCap())
 	defer cancelImpact()
 
-	s.populatePRReviewSections(ctx, impactCtx, reader, diff, ids, wantVerify, wantDiffCtx, communities, processes, &out)
+	// Precompute verify_change ONCE before Pass 1's AnalyzeImpact / brief
+	// queries can mutate node.Meta in place; recomputes filter this cache
+	// cleanly to surviving verified symbols without re-reading node.Meta.
+	var preVerify *precomputedPRReviewVerify
+	if wantVerify {
+		preVerify = precomputePRReviewVerify(reader, s.engineForReader(ctx, reader), diff.ChangedSymbols)
+	}
+
+	pass1FileRisk, _ := s.populatePRReviewSections(ctx, impactCtx, reader, diff, ids, preVerify, wantVerify, wantDiffCtx, communities, processes, &out)
 
 	// Post-section per-file witness and metadata validation before independent
-	// simulate_chain / audit_agent_config sections append. Preserves verified
-	// BLOCK verdicts on unaffected files instead of failing open to WARN.
+	// simulate_chain / audit_agent_config sections append. Loops to a bounded
+	// fixed point so consecutive drifts never downgrade a surviving verified
+	// BLOCK gate to WARN.
 	if verified != nil {
-		if dropped := s.reverifyDiffFiles(ctx, verified); len(dropped) > 0 {
-			keptDiff := &analysis.DiffResult{
-				ChangedFiles: diff.ChangedFiles,
-				FileChanges:  diff.FileChanges,
-				Hunks:        diff.Hunks,
+		knownFileRisk := make(map[string]string, len(pass1FileRisk))
+		mergeKnownFileRisk(knownFileRisk, pass1FileRisk)
+		curDiff := diff
+		curIDs := ids
+		prevCompositeCritical := out.Impact != nil && out.Impact.Risk == string(analysis.RiskCritical)
+
+		// When diff_context was omitted and Pass 1 hit CRITICAL across multiple
+		// files with remaining budget, record per-file risks so a later drift on
+		// only the CRITICAL file does not force a false-positive BLOCK, while an
+		// unscored surviving file still preserves CRITICAL fail-closed.
+		if !wantDiffCtx && prevCompositeCritical && len(curIDs) > 0 && impactCtx.Err() == nil && len(survivingFilePaths(curDiff, reader)) > 1 {
+			perFile, _, _ := computePerFileRisk(ctx, impactCtx, reader, curDiff, communities, processes)
+			mergeKnownFileRisk(knownFileRisk, perFile)
+		}
+
+		revalidationExhausted := false
+		for round := 0; ; round++ {
+			dropped := s.reverifyDiffFiles(ctx, verified)
+			if len(dropped) == 0 {
+				break
 			}
-			var keptIDs []string
-			for _, cs := range verified.diff.ChangedSymbols {
+
+			nextDiff := &analysis.DiffResult{
+				ChangedFiles: curDiff.ChangedFiles,
+				FileChanges:  curDiff.FileChanges,
+				Hunks:        curDiff.Hunks,
+			}
+			var nextIDs []string
+			for _, cs := range curDiff.ChangedSymbols {
 				if dropped[cs.FilePath] {
 					continue
 				}
-				keptDiff.ChangedSymbols = append(keptDiff.ChangedSymbols, cs)
+				nextDiff.ChangedSymbols = append(nextDiff.ChangedSymbols, cs)
 				if cs.ID != "" {
-					keptIDs = append(keptIDs, cs.ID)
+					nextIDs = append(nextIDs, cs.ID)
 				}
 			}
 
-			switch {
-			case len(keptIDs) == 0:
+			if len(out.DiffContext) > 0 {
+				keptDC := out.DiffContext[:0]
+				for _, sym := range out.DiffContext {
+					if !dropped[sym.File] {
+						keptDC = append(keptDC, sym)
+					}
+				}
+				if len(keptDC) == 0 {
+					out.DiffContext = nil
+				} else {
+					out.DiffContext = keptDC
+				}
+			}
+
+			if len(nextIDs) == 0 {
 				out.Gates = nil
 				out.Verify = nil
 				out.Impact = nil
@@ -259,123 +470,81 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 				out.Guards = nil
 				out.DiffContext = nil
 				out.ChangedSymbols = 0
-			case len(keptIDs) == len(ids):
-				// Dropped file(s) contributed zero symbols to ids (e.g.,
-				// comment-only drift): skip recompute so verified gates
-				// including any BLOCK stay intact.
-				if len(out.DiffContext) > 0 {
-					keptDC := out.DiffContext[:0]
-					for _, sym := range out.DiffContext {
-						if !dropped[sym.File] {
-							keptDC = append(keptDC, sym)
-						}
-					}
-					if len(keptDC) == 0 {
-						out.DiffContext = nil
-					} else {
-						out.DiffContext = keptDC
-					}
-				}
-				out.ChangedSymbols = len(keptDiff.ChangedSymbols)
-			default:
-				// Some verified symbols remain and at least one symbol dropped:
-				// recompute aggregate sections on keptIDs while preserving any
-				// verified CRITICAL lower-bound BLOCK if impactCtx expired.
-				survivingCritical := false
-				prevFileRisk := make(map[string]string, len(out.DiffContext))
-				for _, sym := range out.DiffContext {
-					if dropped[sym.File] {
-						continue
-					}
-					if sym.Risk != "" && sym.Risk != riskUnknown {
-						prevFileRisk[sym.File] = sym.Risk
-					}
-					if sym.Risk == string(analysis.RiskCritical) {
-						survivingCritical = true
-					}
-				}
-				recomputed := prReviewContext{
-					Complete:       true,
-					ChangedFiles:   keptDiff.ChangedFiles,
-					ChangedSymbols: len(keptDiff.ChangedSymbols),
-				}
-				s.populatePRReviewSections(ctx, impactCtx, reader, keptDiff, keptIDs, wantVerify, wantDiffCtx, communities, processes, &recomputed)
-				if survivingCritical && recomputed.Impact != nil && recomputed.Impact.Risk != string(analysis.RiskCritical) {
-					recomputed.Impact.Risk = string(analysis.RiskCritical)
-					recomputed.Impact.Summary = "blast radius CRITICAL (verified lower bound; impact budget exhausted on recompute)"
-					critGate := prReviewImpactGate(analysis.RiskCritical)
-					critGate.Detail += " (incomplete: lower bound)"
-					replaced := false
-					for i := range recomputed.Gates {
-						if recomputed.Gates[i].Name == "impact" {
-							recomputed.Gates[i] = critGate
-							replaced = true
-							break
-						}
-					}
-					if !replaced {
-						recomputed.Gates = append(recomputed.Gates, critGate)
-					}
-				}
-				for i := range recomputed.DiffContext {
-					if prev, ok := prevFileRisk[recomputed.DiffContext[i].File]; ok {
-						if recomputed.DiffContext[i].Risk == riskUnknown ||
-							(!recomputed.Complete && prReviewRiskRank(prev) > prReviewRiskRank(recomputed.DiffContext[i].Risk)) {
-							recomputed.DiffContext[i].Risk = prev
-						}
-					}
-				}
+				break
+			}
+			if len(nextIDs) == len(curIDs) {
+				// Dropped file(s) contributed zero symbols to curIDs (e.g.,
+				// comment-only drift): remaining verified files were just
+				// checked by reverifyDiffFiles, so keep existing verified gates
+				// including any BLOCK intact.
+				out.ChangedSymbols = len(nextDiff.ChangedSymbols)
+				break
+			}
 
-				// Post-recompute revalidation over the remaining verified files.
-				if dropped2 := s.reverifyDiffFiles(ctx, verified); len(dropped2) > 0 {
-					keptIDs2 := 0
-					for _, cs := range keptDiff.ChangedSymbols {
-						if !dropped2[cs.FilePath] && cs.ID != "" {
-							keptIDs2++
-						}
-					}
-					if len(recomputed.DiffContext) > 0 {
-						keptDC := recomputed.DiffContext[:0]
-						for _, sym := range recomputed.DiffContext {
-							if !dropped2[sym.File] {
-								keptDC = append(keptDC, sym)
-							}
-						}
-						if len(keptDC) == 0 {
-							recomputed.DiffContext = nil
-						} else {
-							recomputed.DiffContext = keptDC
-						}
-					}
-					if keptIDs2 == 0 {
-						recomputed.Gates = nil
-						recomputed.Verify = nil
-						recomputed.Impact = nil
-						recomputed.Contracts = nil
-						recomputed.Guards = nil
-						recomputed.DiffContext = nil
-						recomputed.ChangedSymbols = 0
-					} else if keptIDs2 < len(keptIDs) {
-						recomputed.Gates = nil
-						recomputed.Verify = nil
-						recomputed.Impact = nil
-						recomputed.Contracts = nil
-						recomputed.Guards = nil
-						recomputed.ChangedSymbols = keptIDs2
-					}
-				}
+			curDiff = nextDiff
+			curIDs = nextIDs
+			survivingFiles := survivingFilePaths(curDiff, reader)
 
-				out.Gates = recomputed.Gates
-				out.Verify = recomputed.Verify
-				out.Impact = recomputed.Impact
-				out.Contracts = recomputed.Contracts
-				out.Guards = recomputed.Guards
-				out.DiffContext = recomputed.DiffContext
-				out.ChangedSymbols = recomputed.ChangedSymbols
-				if !recomputed.Complete {
-					out.Complete = false
+			if round >= maxPRReviewRecomputeRounds {
+				// Bound reached under continuous concurrent drift: fail closed
+				// without leaking drifted-file data or losing surviving BLOCKs.
+				revalidationExhausted = true
+				out.Complete = false
+				out.ChangedSymbols = len(curDiff.ChangedSymbols)
+				out.Gates = nil
+				out.Verify = nil
+				out.Impact = nil
+				out.Contracts = nil
+				out.Guards = nil
+				if wantVerify {
+					verifyRes, verifyGate := assemblePRReviewVerify(preVerify, curDiff.ChangedSymbols)
+					out.Verify = verifyRes
+					out.Gates = append(out.Gates, verifyGate)
+				}
+				if shouldPreserveCriticalImpact(survivingFiles, knownFileRisk, prevCompositeCritical) {
+					applyCriticalImpactLowerBound(&out, "blast radius CRITICAL (verified lower bound; revalidation limit reached after repeated concurrent drift)")
+				}
+				if s.hasGuardRules(curIDs) || !s.architecture.IsEmpty() {
+					guards := s.evaluateGuards(reader, curIDs)
+					guards = append(guards, analysis.EvaluateArchitecture(reader, s.architecture, curIDs)...)
+					out.Guards = guards
+					out.Gates = append(out.Gates, prReviewGuardGate(guards))
+				}
+				break
+			}
+
+			recomputed := prReviewContext{
+				Complete:       true,
+				ChangedFiles:   curDiff.ChangedFiles,
+				ChangedSymbols: len(curDiff.ChangedSymbols),
+			}
+			reFileRisk, reImpactComplete := s.populatePRReviewSections(ctx, impactCtx, reader, curDiff, curIDs, preVerify, wantVerify, wantDiffCtx, communities, processes, &recomputed)
+			mergeKnownFileRisk(knownFileRisk, reFileRisk)
+
+			if !reImpactComplete && recomputed.Impact != nil && recomputed.Impact.Risk != string(analysis.RiskCritical) &&
+				shouldPreserveCriticalImpact(survivingFiles, knownFileRisk, prevCompositeCritical) {
+				applyCriticalImpactLowerBound(&recomputed, "blast radius CRITICAL (verified lower bound; impact budget exhausted on recompute)")
+			}
+			for i := range recomputed.DiffContext {
+				if prev, ok := knownFileRisk[recomputed.DiffContext[i].File]; ok {
+					if recomputed.DiffContext[i].Risk == riskUnknown ||
+						(!recomputed.Complete && prReviewRiskRank(prev) > prReviewRiskRank(recomputed.DiffContext[i].Risk)) {
+						recomputed.DiffContext[i].Risk = prev
+					}
 				}
 			}
+
+			out.Gates = recomputed.Gates
+			out.Verify = recomputed.Verify
+			out.Impact = recomputed.Impact
+			out.Contracts = recomputed.Contracts
+			out.Guards = recomputed.Guards
+			out.DiffContext = recomputed.DiffContext
+			out.ChangedSymbols = recomputed.ChangedSymbols
+			if !recomputed.Complete {
+				out.Complete = false
+			}
+			prevCompositeCritical = out.Impact != nil && out.Impact.Risk == string(analysis.RiskCritical)
 		}
 
 		out.UnverifiedFiles = verified.unverifiedFiles
@@ -387,6 +556,9 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 		}
 		if verified.hasMalformed {
 			incompleteNotes = append(incompleteNotes, "malformed diff entries skipped; symbol attribution incomplete")
+		}
+		if revalidationExhausted {
+			incompleteNotes = append(incompleteNotes, "revalidation limit reached after repeated concurrent drift")
 		}
 		if len(incompleteNotes) > 0 {
 			out.Complete = false
@@ -489,44 +661,33 @@ func (s *Server) prReviewDiffFromIDs(ctx context.Context, idsArg string) *analys
 }
 
 // populatePRReviewSections populates Verify, Impact, DiffContext, Contracts,
-// Guards, and Gates directly on out from reader and diff.
+// Guards, and Gates directly on out from reader and diff. Verify results are
+// assembled from preVerify (computed once before Pass 1 while node.Meta is
+// intact). Returns the per-file risk map (when diff_context ran) and whether
+// the composite impact walk completed within budget.
 func (s *Server) populatePRReviewSections(
 	ctx, impactCtx context.Context,
 	reader graph.Reader,
 	diff *analysis.DiffResult,
 	ids []string,
+	preVerify *precomputedPRReviewVerify,
 	wantVerify, wantDiffCtx bool,
 	communities *analysis.CommunityResult,
 	processes *analysis.ProcessResult,
 	out *prReviewContext,
-) {
-	// --- section: verify_change (computed FIRST) ---
-	//
-	// VerifyChanges reads the changed symbol's old signature and every
-	// implementor's signature from node.Meta. The impact / diff_context
-	// passes below run AnalyzeImpact and brief engine queries that re-stamp
-	// (and, for the brief-detail path, can empty) node.Meta in place — so the
-	// signature surface must be read before any of them runs.
-	engine := s.engineForReader(ctx, reader)
+) (map[string]string, bool) {
 	var verifyGate *reviewGate
 	if wantVerify {
-		changes := changedSymbolsToSignatureChanges(reader, diff.ChangedSymbols)
-		if len(changes) > 0 {
-			verifyResult := analysis.VerifyChanges(reader, engine, changes)
-			out.Verify = verifyResult
-			g := prReviewVerifyGate(verifyResult)
-			verifyGate = &g
-		} else {
-			verifyGate = &reviewGate{
-				Name: "verify_change", Status: prReviewPass,
-				Detail: "no signature-bearing changed symbols to verify",
-			}
-		}
+		verifyResult, g := assemblePRReviewVerify(preVerify, diff.ChangedSymbols)
+		out.Verify = verifyResult
+		verifyGate = &g
 	}
 
 	// --- composite impact (verdict input; also exposed) ---
+	impactComplete := true
 	if len(ids) > 0 {
 		imp, complete := diffImpactWithinBudget(impactCtx, reader, ids, communities, processes)
+		impactComplete = complete
 		if !complete {
 			out.Complete = false
 		}
@@ -553,8 +714,10 @@ func (s *Server) populatePRReviewSections(
 	}
 
 	// --- section: diff_context ---
+	var fileRisk map[string]string
 	if wantDiffCtx {
-		dcSyms, dcComplete, dcHasUnknown := s.buildDiffContextSection(ctx, impactCtx, reader, diff, communities, processes)
+		dcSyms, dcFileRisk, dcComplete, dcHasUnknown := s.buildDiffContextSection(ctx, impactCtx, reader, diff, communities, processes)
+		fileRisk = dcFileRisk
 		out.DiffContext = dcSyms
 		dcStatus := prReviewPass
 		dcDetail := detailf("%d changed symbol(s) across %d file(s)", len(out.DiffContext), len(diff.ChangedFiles))
@@ -579,7 +742,7 @@ func (s *Server) populatePRReviewSections(
 		out.Gates = append(out.Gates, optionalContractReviewGate(contractConsumerStatusFromContext(ctx), contracts))
 	}
 
-	// --- section: verify_change gate (result computed above) ---
+	// --- section: verify_change gate (result assembled above) ---
 	if verifyGate != nil {
 		out.Gates = append(out.Gates, *verifyGate)
 	}
@@ -591,20 +754,10 @@ func (s *Server) populatePRReviewSections(
 		out.Guards = guards
 		out.Gates = append(out.Gates, prReviewGuardGate(guards))
 	}
+	return fileRisk, impactComplete
 }
 
-// buildDiffContextSection builds the graph-enriched changed-symbol context —
-// the same per-symbol enrichment diff_context surfaces (signature, depth-1
-// callers/callees, community, processes) plus the per-file blast-radius risk
-// tier, capped to keep the section bounded.
-func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, reader graph.Reader, diff *analysis.DiffResult, communities *analysis.CommunityResult, processes *analysis.ProcessResult) ([]diffContextSymbol, bool, bool) {
-	const cap = 50
-	if reader == nil {
-		reader = s.readerFor(ctx)
-	}
-	engine := s.engineForReader(ctx, reader)
-
-	// Pre-compute per-file risk so every symbol in a file shares one tier.
+func computePerFileRisk(ctx, impactCtx context.Context, reader graph.Reader, diff *analysis.DiffResult, communities *analysis.CommunityResult, processes *analysis.ProcessResult) (map[string]string, bool, bool) {
 	fileIDs := map[string][]string{}
 	for _, cs := range diff.ChangedSymbols {
 		if ctx.Err() != nil {
@@ -630,7 +783,7 @@ func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, reader 
 	hasUnknown := false
 	for _, fp := range filePaths {
 		if ctx.Err() != nil {
-			return nil, false, hasUnknown
+			return fileRisk, false, hasUnknown
 		}
 		imp, walkComplete := diffImpactWithinBudget(impactCtx, reader, fileIDs[fp], communities, processes)
 		if !walkComplete {
@@ -643,11 +796,30 @@ func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, reader 
 		}
 		fileRisk[fp] = string(imp.Risk)
 	}
+	return fileRisk, complete, hasUnknown
+}
+
+// buildDiffContextSection builds the graph-enriched changed-symbol context —
+// the same per-symbol enrichment diff_context surfaces (signature, depth-1
+// callers/callees, community, processes) plus the per-file blast-radius risk
+// tier, capped to keep the section bounded. Returns the full uncapped per-file
+// risk map alongside the capped symbol list.
+func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, reader graph.Reader, diff *analysis.DiffResult, communities *analysis.CommunityResult, processes *analysis.ProcessResult) ([]diffContextSymbol, map[string]string, bool, bool) {
+	const cap = 50
+	if reader == nil {
+		reader = s.readerFor(ctx)
+	}
+	engine := s.engineForReader(ctx, reader)
+
+	fileRisk, complete, hasUnknown := computePerFileRisk(ctx, impactCtx, reader, diff, communities, processes)
+	if ctx.Err() != nil {
+		return nil, fileRisk, false, hasUnknown
+	}
 
 	var syms []diffContextSymbol
 	for _, cs := range diff.ChangedSymbols {
 		if ctx.Err() != nil {
-			return nil, false, hasUnknown
+			return nil, fileRisk, false, hasUnknown
 		}
 		if len(syms) >= cap {
 			break
@@ -689,7 +861,7 @@ func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, reader 
 		}
 		syms = append(syms, info)
 	}
-	return syms, complete, hasUnknown
+	return syms, fileRisk, complete, hasUnknown
 }
 
 // buildConfigAuditSection runs the agent-config drift audit over the repo's
