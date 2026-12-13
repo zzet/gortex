@@ -19,9 +19,10 @@ import (
 // reindexSinks reindex synchronously. A read handler that reaches one waits
 // behind the edit pipeline and repeats the watcher's work for the same file.
 var reindexSinks = map[string]bool{
-	"reindexFile":             true,
-	"IncrementalReindexRepo":  true,
-	"IncrementalReindexPaths": true,
+	"reindexFileObserved":            true,
+	"IncrementalReindexRepo":         true,
+	"IncrementalReindexRepoObserved": true,
+	"IncrementalReindexPaths":        true,
 }
 
 // readPathGuardEnforced turns the guard from a report into a gate once read
@@ -163,10 +164,10 @@ func (s *Server) registerFixture() {
 	s.addTool(mcp.NewTool("edit_fixture"), s.handleEditFixture)
 }
 func (s *Server) handleReadFixture() { s.refresh() }
-func (s *Server) refresh()           { s.reindexFile("x") }
-func (s *Server) handleEditFixture() { s.reindexFile("x") }
+func (s *Server) refresh()           { s.reindexFileObserved("x", nil) }
+func (s *Server) handleEditFixture() { s.reindexFileObserved("x", nil) }
 `, parser.SkipObjectResolution)
 	require.NoError(t, err)
-	require.Equal(t, []string{"tool:read_fixture -> handleReadFixture -> refresh -> reindexFile"},
+	require.Equal(t, []string{"tool:read_fixture -> handleReadFixture -> refresh -> reindexFileObserved"},
 		readReindexPaths(map[string]*ast.File{"fixture.go": fixture}, func(tool string) bool { return tool == "read_fixture" }))
 }

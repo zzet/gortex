@@ -291,7 +291,7 @@ Environment variables:
 - `GORTEX_ONNX_TELEMETRY=1` — permit telemetry from the optional `embeddings_onnx` backend (off by default). Set it in the daemon's environment before starting it. An asserted `DO_NOT_TRACK` still forces off; `GORTEX_TELEMETRY` controls a separate rollup. See [ONNX Runtime telemetry](telemetry.md#onnx-runtime-telemetry).
 - `GORTEX_RECONCILE_INTERVAL` — janitor tick that walks every tracked repo and runs the full-tree `IncrementalReindexPaths` pipeline against disk. Insurance against fsnotify gaps on NFS/SMB mounts, inotify watch-limit exhaustion, or daemon downtime where edits happened offline. Default `1h`; `"0"` or `"off"` disables; otherwise any Go duration string (e.g., `15m`).
 - The daemon also watches each tracked repo's `.git/HEAD`, so branch switches and rebases reconcile incrementally (via `git diff --name-status`) rather than by re-indexing every changed file individually — no configuration needed.
-- `GORTEX_WARMUP_FULL_RETRACK=1` — force every repo through a whole-repo re-track (evict + re-parse every file) on the next warm restart instead of the default scoped reconcile. An escape hatch for when the on-disk change census itself is suspect.
+- `GORTEX_WARMUP_FULL_RETRACK=1` — force every repo through a whole-repo re-track (evict + re-parse every file) on the next warm restart instead of the default scoped reconcile. An escape hatch for when the on-disk change census itself is suspect. Recovering from a killed daemon no longer needs it: the store records an interrupted re-index or unfinished deferred passes, and the next start re-tracks or re-runs only the repositories that need it (see [architecture.md](architecture.md)).
 - `GORTEX_WARMUP_FULL_RESOLVE=1` — force the warm-restart master resolve to re-examine the whole graph instead of scoping to changed repos; also makes the resolver ignore the durable terminal-edge stamp and re-attempt every previously-given-up-on edge. Use when a scoped resolve is suspected of missing edges.
 - `GORTEX_WARMUP_FORCE_ENRICH=1` — bypass the persisted per-repo enrichment-completion markers and re-run semantic enrichment for every repo on warm restart, even ones whose marker already matches HEAD on a clean tree. An in-process type pass (`typescript-types`, `csharp-types`, …) cut by its deadline normally resumes after its last committed page on the next start; with this set it starts again from the first page, so unset it again once the forced pass has run — while it stays set, a pass cut by its deadline repeats the same first pages on every start and never completes.
 - `GORTEX_DAEMON_HTTP_ADDR` — TCP listen address for the daemon HTTP surface (`/mcp` + `/v1`), e.g. `127.0.0.1:7411`. Overrides the `daemon.http_addr` global config value; a non-empty `--http-addr` flag wins over both. Resolved at startup only. Unset in all three leaves HTTP disabled. Non-loopback binds require `--http-auth-token` or `GORTEX_DAEMON_HTTP_TOKEN`.
@@ -365,7 +365,8 @@ through the build gate, for every one at startup — most of them never read. So
 automatic checkout the startup inventory sees keeps only its catalog row until a
 session or query selects it; the first selection wakes its coordinator, and the
 retry that follows finds the composed view built. A worktree already being served
-resumes on restart through its persisted route. A `git worktree add` performed
+is answered from its persisted route after a restart, with no coordinator until it
+is selected again. A `git worktree add` performed
 while the daemon is running is built eagerly on discovery by default — set
 `views.lazy_worktree_activation: true` (or `GORTEX_WORKTREE_LAZY_ACTIVATION=1`,
 which overrides the file either way) to defer those too, for worktree-heavy trees
@@ -412,7 +413,26 @@ views:
   lazy_worktree_activation: false  # keep a runtime-discovered worktree dormant
                                    # until it is selected, too (default: eager on
                                    # discovery; startup inventory is always dormant)
+  idle_coordinator_minutes: 120    # park an idle worktree's build loop (0 disables)
+  idle_checkout_days: 7            # release an idle worktree's layers (0 disables)
 ```
+
+**Idle worktrees give back what they hold, in two steps.** A linked worktree
+that no session has used and no edit has touched for `idle_coordinator_minutes`
+is *parked*: its build loop and file watcher stop, while its route, its reuse
+caches and its language servers stay, so the next use resumes it without a
+rebuild. One idle for `idle_checkout_days` is *released*: its layers go back to
+the retirement sweep and its next use rebuilds them. The primary checkout, a
+dedicated checkout, a worktree that is activating or converging, and one with an
+uncommitted file modified within the interval are never parked or released.
+Last use is persisted (at most one write per worktree per minute), so a restart
+does not reset it, and nothing is parked or released in the first ten minutes
+after a start (or the shortest configured interval, if that is shorter).
+`GORTEX_IDLE_CHECKOUT_MINUTES` and then `GORTEX_IDLE_CHECKOUT_DAYS` override
+`idle_checkout_days`, in that order; `0` disables the release either way.
+
+Persisting last use adds a table to the store. A store opened by this version
+cannot be opened by an older one; to downgrade, delete the store and re-index.
 
 Each is "unset" at zero (or at an unparseable duration, which is logged) and
 takes the shipped bound; a cap of zero would evict a generation the moment it

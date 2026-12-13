@@ -36,11 +36,14 @@ func (p sourceAckPolicy) local() bool {
 // Explicit tier waits reuse the single freshness producer. They never turn a
 // file/relations stamp into whole-patch completion, and own no source locks.
 func (s *Server) awaitSourceAckTier(ctx context.Context, policy sourceAckPolicy, paths []string, published <-chan struct{}, sourceReceipts ...*mutationReceipt) error {
+	return s.awaitSourceAckTierUntil(ctx, policy, paths, published, policy.freshness.effectiveDeadline(time.Now(), ctx), sourceReceipts...)
+}
+
+func (s *Server) awaitSourceAckTierUntil(ctx context.Context, policy sourceAckPolicy, paths []string, published <-chan struct{}, deadline time.Time, sourceReceipts ...*mutationReceipt) error {
 	scope := policy.freshness.scope
 	if scope == "" {
 		scope = "file"
 	}
-	deadline := policy.freshness.effectiveDeadline(time.Now(), ctx)
 	waitCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	resumeIntent := suspendSourceMutationWriteIntent(ctx)
@@ -50,9 +53,20 @@ func (s *Server) awaitSourceAckTier(ctx context.Context, policy sourceAckPolicy,
 		// An unstarted watcher cannot contribute this exact receipt to its
 		// tier list. Wait for the real reconcile when no earlier file tier
 		// was proved, without comparing its ownership to watcher generations.
-		if (label.state == "" || label.state == "failed") && len(sourceReceipts) == 1 && sourceReceipts[0].reconcileCommitSeq != 0 &&
-			(scope != "file" || !label.projected) && sourceReceipts[0].outcome(true).Pending {
-			label.state = "pending"
+		if scope != "file" || !label.projected {
+			for _, receipt := range sourceReceipts {
+				if receipt.batchPending == nil && receipt.reconcileCommitSeq == 0 {
+					continue
+				}
+				outcome := receipt.outcome(true)
+				if receipt.batchPending != nil && !outcome.Pending && (outcome.Err != nil || !outcome.Reindexed) {
+					label.state = "failed" // only the owning ACK observes this terminal result
+					break
+				}
+				if outcome.Pending {
+					label.state = "pending"
+				}
+			}
 		}
 		return label
 	}

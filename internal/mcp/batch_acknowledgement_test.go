@@ -16,6 +16,7 @@ import (
 
 func TestBatchAcknowledgementOriginalExecutionDuplicateEvictionAndRestart(t *testing.T) {
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{})
+	t.Cleanup(s.DrainBackground)
 	file := writeAtomicBatchFixture(t, t.TempDir(), "target.txt", "before\n")
 	var writes atomic.Int64
 	s.batchWriteOverride = func(path string, content []byte, mode os.FileMode) error {
@@ -43,6 +44,11 @@ func TestBatchAcknowledgementOriginalExecutionDuplicateEvictionAndRestart(t *tes
 	require.False(t, result.IsError)
 	require.EqualValues(t, 1, writes.Load(), "duplicate does not execute another physical batch")
 	require.Equal(t, first, s.batchAcknowledgement(state), "duplicate reply cannot replace the original RPC wall")
+
+	// Local ACK can return while the settler still owns the manifest.
+	require.Eventually(t, func() bool {
+		return state.snapshot().GraphStatus == "fresh"
+	}, time.Second, time.Millisecond)
 
 	manifest, err := os.ReadFile(batchManifestPath("original-ack-owner"))
 	require.NoError(t, err)

@@ -38,6 +38,30 @@ func graphPreviewEdgesSQL(flagExpr, crossFilter string, sources, targets int) st
 		ORDER BY +e.to_id, e.kind, e.id LIMIT ?`
 }
 
+// A small exclusion leaves almost the entire corpus visible. Rank globally
+// in that case: hydration and the 3D window still enforce the full predicate
+// before either limit. Bound the probe to one selection's worth of rows.
+func previewNeedsVisibleSet(ctx context.Context, tx *sql.Tx, scope graph.PreviewScope, limit int) (bool, error) {
+	if len(scope.Repos) != 0 || len(scope.NodeKinds) != 0 {
+		return true, nil
+	}
+	if len(scope.ExcludeRepos) == 0 {
+		return false, nil
+	}
+	args := make([]any, 0, len(scope.ExcludeRepos)+1)
+	for _, repo := range scope.ExcludeRepos {
+		args = append(args, repo)
+	}
+	// The always-live index covers all generations. Counting extra rows
+	// can only choose the original scoped plan.
+	var large bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM nodes INDEXED BY nodes_by_repo_kind
+		WHERE repo_prefix IN (?`+strings.Repeat(",?", len(args)-1)+`) LIMIT 1 OFFSET ?
+	)`, append(args, limit)...).Scan(&large)
+	return large, err
+}
+
 // graphPreviewNodePredicate renders the repo/kind scope as a WHERE suffix for
 // the nodes table (leading space included when non-empty), plus its arguments.
 func graphPreviewNodePredicate(scope graph.PreviewScope) (string, []any) {
@@ -238,7 +262,11 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 	// so one index serves both probes instead of a fresh ephemeral index per
 	// leg, and kind-only filters avoid scanning every ranked edge endpoint.
 	visibleRef := ``
-	if len(scope.Repos) > 0 || len(scope.ExcludeRepos) > 0 || len(scope.NodeKinds) > 0 {
+	needVisible, err := previewNeedsVisibleSet(buildCtx, tx, scope, maxNodes)
+	if err != nil {
+		return previewErr(err)
+	}
+	if needVisible {
 		if _, err := tx.ExecContext(buildCtx, `CREATE TEMPORARY TABLE preview_visible (id TEXT PRIMARY KEY)`); err != nil {
 			return previewErr(err)
 		}

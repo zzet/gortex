@@ -239,6 +239,13 @@ func (l *CheckoutLifecycle) openBareOwner(ctx context.Context, owner graphview.R
 	return nil
 }
 
+// bareOwnerOpened reports that owner already serves the graph and no transfer fence remains.
+func (l *CheckoutLifecycle) bareOwnerOpened(owner graphview.RepositoryOwner) bool {
+	l.repositoryAdmissionMu.Lock()
+	defer l.repositoryAdmissionMu.Unlock()
+	return l.bareOwnerAdmissions[owner.GraphID] == nil && l.repositoryOwners[owner.GraphID] == owner
+}
+
 func (a *OutputGenerationAuthority) fenceBareOwnerWriters(keys []string) (*bareOwnerWriterFence, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

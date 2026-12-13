@@ -50,6 +50,13 @@ const (
 	// reconnect and no change to tracking configuration.
 	ErrCodeRepoLoading ErrorCode = "repo_loading"
 
+	// ErrCodeRepoRebuilding — the cwd belongs to a configured repository
+	// whose warmup is running a whole-repo re-track: its files were evicted
+	// and are being parsed again. Retryable, with that repository's own
+	// phase and percent; tools start working in place once the rebuild
+	// publishes. Re-tracking would only restart the rebuild.
+	ErrCodeRepoRebuilding ErrorCode = "repo_rebuilding"
+
 	// ErrCodeStoreBusy reports transient SQLite contention on a symbol search.
 	ErrCodeStoreBusy ErrorCode = "store_busy"
 
