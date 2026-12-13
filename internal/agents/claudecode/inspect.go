@@ -105,6 +105,24 @@ func Inspect(home string) InstallState {
 	return state
 }
 
+// UserSettingsEnv returns the value the user-level settings.json sets for an
+// environment variable in its env block, or "" when it sets none. Claude Code
+// passes that block to its hooks, not to the shell doctor runs in.
+func UserSettingsEnv(home, name string) string {
+	data, err := os.ReadFile(userSettingsPath(home))
+	if err != nil {
+		return ""
+	}
+	var settings struct {
+		Env map[string]any `json:"env"`
+	}
+	if json.Unmarshal(data, &settings) != nil {
+		return ""
+	}
+	value, _ := settings.Env[name].(string)
+	return value
+}
+
 // postToolUseMatcherWatchesNativeTools reports whether a PostToolUse matcher
 // includes the native read-shaped tools — the enrich posture, where
 // InstallHookWithMode joins CurrentPostToolUseMatcher into the localization

@@ -39,6 +39,19 @@ func ServerInstructionsLoading(repo, phase string, percent int) string {
 		"the repository is already configured.", repo, loadingPhaseLabel(phase), percent)
 }
 
+// ServerInstructionsRebuilding is the LOADING preamble for a repository whose
+// warmup is running a whole-repo re-track, with that rebuild's own progress.
+func ServerInstructionsRebuilding(repo, phase string, percent int) string {
+	if strings.TrimSpace(repo) == "" {
+		repo = "this repository"
+	}
+	repo = instructionLabel(repo)
+	return fmt.Sprintf("Gortex is LOADING %s after a restart: its index is being rebuilt (%s, %d%%). "+
+		"Graph tools return repo_rebuilding (retryable) until the rebuild publishes; they start working in place, "+
+		"no reconnect is needed. Until then, retry shortly, continue with work that does not need the graph, "+
+		"or subscribe to workspace_readiness. Do not re-track it: that restarts the rebuild.", repo, loadingPhaseLabel(phase), percent)
+}
+
 // ServerInstructionsIdentityPending describes uncertainty, not ownership of
 // the caller's path. It is shared by initialization and modern discovery.
 func ServerInstructionsIdentityPending() string {
@@ -94,6 +107,14 @@ func RepoLoadingSuggestion(repo string) string {
 	repo = instructionLabel(repo)
 	return fmt.Sprintf("Gortex is still loading %s after a restart; tools start working in place, no reconnect needed. "+
 		"Retry shortly. Do not change tracking configuration.", repo)
+}
+
+// RepoRebuildingSuggestion is the remedy text a repo_rebuilding refusal
+// carries.
+func RepoRebuildingSuggestion(repo string) string {
+	repo = instructionLabel(repo)
+	return fmt.Sprintf("Gortex is rebuilding %s's index after a restart; tools start working in place once it publishes, "+
+		"no reconnect needed. Retry shortly. Do not re-track it: that restarts the rebuild.", repo)
 }
 
 // RepoUnavailableSuggestion is the remedy text a repo_unavailable refusal
@@ -230,6 +251,9 @@ func (s *Server) configuredRepoStillLoading(ctx context.Context, req mcp.CallToo
 		return nil, false
 	}
 	phase, percent := s.WarmupProgress()
+	if stage, _, _, rebuildPercent, rebuilding := rec.RebuildProgress(); rebuilding {
+		phase, percent = stage, rebuildPercent
+	}
 	res, err := s.respondJSONOrTOON(ctx, req, map[string]any{
 		"status":  "already_configured",
 		"state":   "loading",

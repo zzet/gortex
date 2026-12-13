@@ -474,19 +474,25 @@ func (s *Store) shrinkWAL(ctx context.Context, ckptDB *sql.DB) (slices int, shru
 }
 
 func (s *Store) shrinkWALBounded(ctx context.Context, ckptDB *sql.DB, regrowLimit int64) (slices int, shrunk int64, err error) {
+	slices, shrunk, _, err = s.shrinkWALBoundedWithReason(ctx, ckptDB, regrowLimit)
+	return slices, shrunk, err
+}
+
+func (s *Store) shrinkWALBoundedWithReason(ctx context.Context, ckptDB *sql.DB, regrowLimit int64) (slices int, shrunk int64, yieldReason string, err error) {
 	check := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if regrowLimit > 0 {
 			if live, ok := s.liveWALBytes(); ok && live > regrowLimit {
+				yieldReason = "wal_regrown"
 				return errWALShrinkWALRegrown
 			}
 		}
 		return nil
 	}
 	if err := check(); err != nil {
-		return 0, 0, err
+		return 0, 0, yieldReason, err
 	}
 	// Even a heuristic shrink owes cleanup if restoring the pager setting fails.
 	s.walShrinkPending.Store(true)
@@ -520,13 +526,21 @@ func (s *Store) shrinkWALBounded(ctx context.Context, ckptDB *sql.DB, regrowLimi
 	}()
 	for {
 		if err := check(); err != nil {
-			return slices, shrunk, err
+			return slices, shrunk, yieldReason, err
 		}
 		// A slice is an ftruncate under the writer. Wait for a gap, but
 		// reassess regrowth on every tick while yielding to writers.
-		if s.writeWanted() || (s.cycleYieldEnabled() && s.buildLaneBusy() && s.warmupWALWaiters.Load() == 0) {
+		if s.writeWanted() {
+			yieldReason = "writer_waiting"
 			if err := waitPoll(); err != nil {
-				return slices, shrunk, err
+				return slices, shrunk, yieldReason, err
+			}
+			continue
+		}
+		if s.cycleYieldEnabled() && s.buildLaneBusy() && s.warmupWALWaiters.Load() == 0 {
+			yieldReason = "build_lane_busy"
+			if err := waitPoll(); err != nil {
+				return slices, shrunk, yieldReason, err
 			}
 			continue
 		}
@@ -535,17 +549,20 @@ func (s *Store) shrinkWALBounded(ctx context.Context, ckptDB *sql.DB, regrowLimi
 			// A foreground writer can arrive after the outer idle check but
 			// before admission. Yield through the same writer-free wait, not
 			// a failed shrink; interactive/build refusals still stop this pass.
+			if errors.Is(serr, errWALReclaimWriterWaiting) {
+				yieldReason = "writer_waiting"
+			}
 			if err := ctx.Err(); err != nil {
-				return slices, shrunk, err
+				return slices, shrunk, yieldReason, err
 			}
 			if errors.Is(serr, errWALReclaimWriterWaiting) {
 				if err := waitPoll(); err != nil {
-					return slices, shrunk, err
+					return slices, shrunk, yieldReason, err
 				}
 				continue
 			}
 			log.Printf("store_sqlite: wal shrink paused after %d slices error=%q wal_bytes=%d", slices, serr, s.observedWALFileSize(walPath))
-			return slices, shrunk, serr
+			return slices, shrunk, yieldReason, serr
 		}
 		if step.after < step.before {
 			slices++
@@ -567,11 +584,11 @@ func (s *Store) shrinkWALBounded(ctx context.Context, ckptDB *sql.DB, regrowLimi
 			break
 		}
 		if err := check(); err != nil {
-			return slices, shrunk, err
+			return slices, shrunk, yieldReason, err
 		}
 		select {
 		case <-ctx.Done():
-			return slices, shrunk, ctx.Err()
+			return slices, shrunk, yieldReason, ctx.Err()
 		case <-time.After(walShrinkGap):
 		}
 	}
@@ -580,27 +597,30 @@ func (s *Store) shrinkWALBounded(ctx context.Context, ckptDB *sql.DB, regrowLimi
 	}
 	for {
 		if err := check(); err != nil {
-			return slices, shrunk, err
+			return slices, shrunk, yieldReason, err
 		}
 		lerr := s.restoreWriterJournalLimit(ctx)
 		if lerr == nil {
 			break
 		}
+		if errors.Is(lerr, errWALReclaimWriterWaiting) {
+			yieldReason = "writer_waiting"
+		}
 		if err := ctx.Err(); err != nil {
-			return slices, shrunk, err
+			return slices, shrunk, yieldReason, err
 		}
 		if errors.Is(lerr, errWALReclaimWriterWaiting) {
 			// Restoration is still pending. Wait without the writer, just as
 			// between slices, and retry only this actual demand refusal.
 			if err := waitPoll(); err != nil {
-				return slices, shrunk, err
+				return slices, shrunk, yieldReason, err
 			}
 			continue
 		}
 		log.Printf("store_sqlite: wal shrink could not restore the writer's journal_size_limit error=%q", lerr)
-		return slices, shrunk, lerr
+		return slices, shrunk, yieldReason, lerr
 	}
-	return slices, shrunk, nil
+	return slices, shrunk, "", nil
 }
 
 // restoreWriterJournalLimit gives the writer its 64 MiB limit back once the

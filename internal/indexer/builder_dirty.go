@@ -711,10 +711,11 @@ func (b *SparseGenerationBuilder) sampleDirtyAfterBuild(
 		if workingTreeMovedWhileSampling(err) && ctx.Err() == nil {
 			return after, b.tearDirtySnapshot(ctx, root, generationID, before, heldBySample)
 		}
-		if torn := b.tear(ctx, generationID); torn != nil {
-			return after, fmt.Errorf("indexer: re-sample %s: %w (tear: %v)", root, err, torn)
+		cause := fmt.Errorf("indexer: re-sample %s: %w", root, err)
+		if torn := b.tear(ctx, generationID, generationFailureReason(ctx, cause, cause.Error())); torn != nil {
+			return after, fmt.Errorf("%w (tear: %v)", cause, torn)
 		}
-		return after, fmt.Errorf("indexer: re-sample %s: %w", root, err)
+		return after, cause
 	}
 	return after, nil
 }
@@ -729,7 +730,7 @@ func (b *SparseGenerationBuilder) tearDirtySnapshot(ctx context.Context, root st
 		Before:       before,
 		After:        after,
 	}
-	if torn := b.tear(ctx, generationID); torn != nil {
+	if torn := b.tear(ctx, generationID, changed.Error()); torn != nil {
 		return fmt.Errorf("%w (tear: %v)", changed, torn)
 	}
 	return changed

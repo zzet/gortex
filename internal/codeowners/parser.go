@@ -66,15 +66,18 @@ func Parse(source []byte) []Rule {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
+		fields := strings.Fields(line)
 		// Drop trailing inline comments. CODEOWNERS supports them
 		// (GitHub treats anything after a "#" the same as gitignore
-		// does), so honour the comment delimiter even mid-line.
-		if i := strings.Index(line, " #"); i >= 0 {
-			line = strings.TrimSpace(line[:i])
-		}
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
+		// does), so honour the comment delimiter even mid-line. The
+		// "#" can follow any whitespace, a tab as well as a space, so
+		// the comment starts at the first word after the pattern that
+		// begins with it.
+		for i := 1; i < len(fields); i++ {
+			if strings.HasPrefix(fields[i], "#") {
+				fields = fields[:i]
+				break
+			}
 		}
 		rule := Rule{Pattern: fields[0]}
 		// Precompile the matcher in this single-goroutine parse so the

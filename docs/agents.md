@@ -224,7 +224,10 @@ gortex init --hooks-only             # refresh supported agent hooks only
 
 # Observe-only
 gortex doctor                        # config + hook activity + adoption
-gortex doctor --json                 # machine-readable report (always complete)
+gortex doctor --json                 # machine-readable report (always complete);
+                                     # environment.proxy_last_event and
+                                     # proxy_last_abnormal_event come from the
+                                     # `gortex mcp` event log
 gortex doctor --redact               # safe to paste into an issue
 gortex doctor --all                  # include adapters that are not installed
 ```
@@ -316,6 +319,18 @@ PreCompact hook, and re-running `gortex init` / `gortex install` removes
 the one older releases wrote (PreCompact hooks of your own are kept). The
 `gortex hook` handler still accepts the event from an install that has not
 been refreshed; it records telemetry and deliberately emits nothing.
+
+Stop carries the post-turn diagnostics briefing (test targets, guards, dead
+code, coverage and contract findings for the session's uncommitted edits).
+It is informational: it asks for no reply, and a session gets it only when
+its change set or the findings changed since the last report it was given.
+Repo-wide contract findings are shown once until they change. Two Stop
+entries for one session (user and project settings) emit one report. To turn
+the briefing off, set `GORTEX_HOOK_STOP_DIAGNOSTICS=off` (in the `env` block
+of the agent's settings file, or the shell the agent runs in). The Stop hook
+keeps resetting per-turn state and every other hook keeps working. With the
+briefing off, `gortex doctor` reports a silent Stop hook as expected when the
+variable is in the user-level Claude Code settings or in the shell it runs in.
 
 > **Daemon outage = per-call enforcement stands down.** Every per-call
 > surface (PreToolUse denies and graph advisories, PostToolUse follow-ups,
@@ -429,6 +444,14 @@ in `/hooks` after consolidating. `gortex doctor` shows where hooks are declared
 and warns about Gortex events declared in both files. It also reports when
 `[features] hooks = false` disables all hook execution.
 
+`gortex doctor` also checks the `[mcp_servers.gortex]` entry itself, as
+`mcp_stanza` in the agent's `install` object of `--json`: `current` (installing
+from this binary would change nothing), `stale` (an upgrade changed what the
+installer writes), `stale_command_missing` (the command it runs no longer
+exists, so Codex cannot start the server; a blocker), `missing`, or `foreign`
+(an entry Gortex did not write, which is left alone). For `stale` and
+`stale_command_missing` the remedy is `gortex install --agents=codex`.
+
 When hooks are enabled
 (the default), Codex receives user-level hooks. The default posture remains
 advisory. A team can opt into `deny`, `rewrite`, or `suppress` by setting
@@ -528,7 +551,7 @@ machine-wide user hook stays inert elsewhere):
 | ------- | -------- |
 | `UserPromptSubmit` | Injects graph symbols relevant to the prompt before the model runs. |
 | `PreToolUse` | Redirects native `Read`/`Grep`/`Glob`/`Bash` to graph tools — a hard `deny` for an indexed whole-file read, soft plain-stdout guidance otherwise — plus compact `read` shaping for broad file/editing-context operations. Shell rewrites of indexed source (`sed -i`, `>` redirects, `tee`) are redirected to `edit` / `refactor` on the same terms as `Edit` and `Write`. |
-| `Stop` | Runs post-turn diagnostics (changed symbols → test targets, guards, dead code, coverage, contracts) and feeds them back so the agent self-corrects before handoff. |
+| `Stop` | Runs post-turn diagnostics (changed symbols → test targets, guards, dead code, coverage, contracts) and prints them as informational context, only when they changed since the last report. `GORTEX_HOOK_STOP_DIAGNOSTICS=off` turns the briefing off. |
 | `SubagentStart` | Briefs a spawned subagent with `smart_context` results and the tool-swap table so it doesn't default to raw `Read`/`Grep`. |
 
 The diagnostics and briefing hooks reach the daemon over its unix

@@ -358,6 +358,7 @@ func TestChainFoldHoldsItsMembersAndOwnsItsDestination(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, ViewGenerationFailed, row.State)
+	require.Equal(t, "chain fold abandoned", row.Error)
 	require.False(t, store.PayloadBuildFlightActive(to))
 	require.False(t, store.chainFoldHolds(chain[0]))
 

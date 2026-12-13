@@ -157,11 +157,28 @@ func (d *mcpDispatcher) repoLoadingError(sess *daemon.Session, inbound []byte, r
 			"suggestion": suggestion,
 		})
 	}
+	label := rec.Label()
+	// A whole-repo re-track names this repository's own rebuild and how far
+	// along it is, not warmup's daemon-wide progress.
+	if stage, done, total, percent, ok := rec.RebuildProgress(); ok {
+		return jsonRPCErrorFrame(inbound, fmt.Sprintf("repository rebuilding: %s (%s, %d%%)", label, stage, percent), map[string]any{
+			"error_code":  string(gortexmcp.ErrCodeRepoRebuilding),
+			"retryable":   true,
+			"path":        requestCWD(sess, inbound),
+			"repo":        rec.Prefix,
+			"repo_path":   rec.Root,
+			"state":       string(rec.State),
+			"phase":       stage,
+			"percent":     percent,
+			"files_done":  done,
+			"files_total": total,
+			"suggestion":  gortexmcp.RepoRebuildingSuggestion(label),
+		})
+	}
 	phase, percent := "starting", 0
 	if d.srv != nil {
 		phase, percent = d.srv.WarmupProgress()
 	}
-	label := rec.Label()
 	return jsonRPCErrorFrame(inbound, fmt.Sprintf("repository loading: %s (%s, %d%%)", label, phase, percent), map[string]any{
 		"error_code": string(gortexmcp.ErrCodeRepoLoading),
 		"retryable":  true,
@@ -216,6 +233,8 @@ func (d *mcpDispatcher) loadingIndexHealth(inbound []byte, rec indexer.RepoLoad)
 		if rec.Reason == "scope_binding_pending" {
 			phase, reason, message = "scope_binding", rec.Reason, gortexmcp.ServerInstructionsScopeBindingPending()
 		}
+	} else if stage, _, _, rebuildPercent, ok := rec.RebuildProgress(); ok {
+		phase, percent, message = stage, rebuildPercent, gortexmcp.RepoRebuildingSuggestion(rec.Label())
 	} else {
 		message = gortexmcp.RepoLoadingSuggestion(rec.Label())
 	}
@@ -225,7 +244,11 @@ func (d *mcpDispatcher) loadingIndexHealth(inbound []byte, rec indexer.RepoLoad)
 func loadingIndexHealthFrame(inbound []byte, rec indexer.RepoLoad, phase string, percent int, message, reason string) []byte {
 	repos := []map[string]any{}
 	if rec.Root != "" && rec.State != indexer.RepoLoadIdentityPending {
-		repos = append(repos, map[string]any{"repo": rec.Prefix, "path": rec.Root, "state": string(rec.State), "since": rec.Since})
+		entry := map[string]any{"repo": rec.Prefix, "path": rec.Root, "state": string(rec.State), "since": rec.Since}
+		if stage, done, total, rebuildPercent, ok := rec.RebuildProgress(); ok {
+			entry["phase"], entry["percent"], entry["files_done"], entry["files_total"] = stage, rebuildPercent, done, total
+		}
+		repos = append(repos, entry)
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"status": "loading", "phase": phase, "percent": percent, "repos": repos, "message": message, "reason": reason,

@@ -260,7 +260,7 @@ func enforceLocalizationTerminalPreToolUse(input HookInput, started time.Time) b
 		return false
 	}
 	marker, marked := localizationTerminalMarkerFor(terminalTurn.Identity)
-	if !marked {
+	if !marked || localizationContinuationRequested(input) {
 		return false
 	}
 
@@ -1222,8 +1222,8 @@ func repoLoadingNativeAllowance(repo string) string {
 	if repo == "" {
 		return "[Gortex] Graph admission for this path is still resolving and is not yet established (repo_loading, identity_pending). Native tools are allowed while this temporary state resolves. Retry shortly without changing tracking configuration.\n"
 	}
-	return fmt.Sprintf("[Gortex] %s is still loading after a restart; graph tools return repo_loading until it is ready. "+
-		"Native reads are allowed until then.\n", hookLabel(repo))
+	return fmt.Sprintf("[Gortex] %s is still loading or being rebuilt after a restart; graph tools return repo_loading or "+
+		"repo_rebuilding until it is ready, without re-tracking. Native reads are allowed until then.\n", hookLabel(repo))
 }
 
 func repoUnavailableNativeAllowance(repo, state string) string {

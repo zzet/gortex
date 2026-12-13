@@ -83,6 +83,8 @@ type ContractFollowupSnapshot struct {
 	InFlight []string
 	// RepoConfigs is captured immutable extractor/transform policy authority.
 	RepoConfigs map[string]config.IndexConfig
+	// RepoContractWorkspaces freezes workspace grants (empty for default).
+	RepoContractWorkspaces map[string]string
 	// RepoExtractionOptions freezes repository parser options for baseline replay.
 	RepoExtractionOptions map[string]parser.ExtractionOptions
 	// TrackedRepoModules freezes accepted companion module identity.
