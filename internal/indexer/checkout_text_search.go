@@ -130,9 +130,19 @@ const checkoutTextResumePoll = 10 * time.Millisecond
 // The wait starts at most one activation of its own, for a parked record no
 // activation is consuming yet. An activation that ends without installing a
 // coordinator leaves the wait to run out rather than retrying it.
+//
+// A coordinator that came back holding its predecessor's searcher can adopt it
+// only once its first cycle has sampled the working tree
+// (adoptCheckoutText compares that fingerprint); searched before then, the
+// snapshot would be dropped and the whole index rebuilt. So the same bound
+// also covers that first sample. Running out of it there still answers, from
+// a fresh build.
 func (l *CheckoutLifecycle) coordinatorForText(ctx context.Context, checkoutID string) *CheckoutCoordinator {
 	coordinator, resume, coming := l.textCoordinatorState(checkoutID)
-	if coordinator != nil || !coming {
+	if coordinator == nil && !coming {
+		return nil
+	}
+	if coordinator != nil && !coordinator.awaitingTextAdoption() {
 		return coordinator
 	}
 	kicked := false
@@ -151,13 +161,16 @@ func (l *CheckoutLifecycle) coordinatorForText(ctx context.Context, checkoutID s
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return coordinator
 		case <-deadline.C:
-			return nil
+			return coordinator
 		case <-poll.C:
 		}
 		coordinator, resume, coming = l.textCoordinatorState(checkoutID)
-		if coordinator != nil || !coming {
+		if coordinator == nil && !coming {
+			return nil
+		}
+		if coordinator != nil && !coordinator.awaitingTextAdoption() {
 			return coordinator
 		}
 		if resume && !kicked {
@@ -165,6 +178,12 @@ func (l *CheckoutLifecycle) coordinatorForText(ctx context.Context, checkoutID s
 			l.ActivateCheckout(checkoutID, "text search on a parked checkout")
 		}
 	}
+}
+
+// awaitingTextAdoption reports that this coordinator holds a predecessor's
+// searcher it cannot adopt yet, because no cycle has sampled its working tree.
+func (c *CheckoutCoordinator) awaitingTextAdoption() bool {
+	return c.textIncoming.Load() != nil && c.dirtyKey() == ""
 }
 
 // textCoordinatorState reads checkoutID's registered coordinator; when there
