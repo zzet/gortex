@@ -796,7 +796,7 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 			if res.hardCap || (res.lastResort && res.brakedEdits && (s.buildLaneBusy() || s.editIntentActive())) {
 				s.walReclaim.cycle.lastHardCap.Store(at)
 			}
-			if res.leaseOverride {
+			if res.leaseOverride && !s.earlyPressureYield(&res) {
 				s.walReclaim.cycle.lastLeaseOverride.Store(at)
 			}
 		}
@@ -1127,6 +1127,19 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		res.outcome = walReclaimFailed
 	}
 	return res
+}
+
+// An edit that cuts the short pressure reset off before it spends even the
+// copy half of its writer credit should not cost the next gap. A busy lane
+// alone is not a preemption: require actual writer demand or an interactive
+// read, and count time across all holds, not time waiting for the writer.
+func (s *Store) earlyPressureYield(r *walReclaimResult) bool {
+	if !r.pressure || r.burstException() || r.outcome == walReclaimReset ||
+		r.adaptiveUsed || r.pauseClosed || r.writerSpent >= s.walPressureHold()/2 {
+		return false
+	}
+	cause := walReclaimInterruption(r.attempt.reclaimInterruption.Load())
+	return r.deferredInteractiveRead || cause == walReclaimWriterParked || cause == walReclaimWriteIntent
 }
 
 func (s *Store) clearLastResortDeferralsBelow(size, mark int64) {
