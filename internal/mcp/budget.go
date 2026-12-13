@@ -645,6 +645,16 @@ func encodeTaggedCursor(offset int, tag string) string {
 	if offset <= 0 {
 		return ""
 	}
+	return encodeResumeCursor(offset, tag)
+}
+
+// encodeResumeCursor packs {offset, sig} allowing offset == 0 so zero-row
+// budget floors can return a continuation bookmark at the current offset
+// without changing encodeCursor(0) == "".
+func encodeResumeCursor(offset int, tag string) string {
+	if offset < 0 {
+		return ""
+	}
 	payload := map[string]any{"offset": offset}
 	if tag != "" {
 		payload["sig"] = tag
@@ -790,11 +800,14 @@ func fitOffsetPaginatedPayload(ctx context.Context, payload any, req mcp.CallToo
 		generic["_original_count_"+listKey] = origLen
 		switch {
 		case k == 0:
-			delete(generic, "next_cursor")
 			if origLen > 0 {
+				generic["next_cursor"] = encodeResumeCursor(offset, cursorTag)
 				generic["truncated"] = true
-			} else if hasOrigTruncated {
-				generic["truncated"] = origTruncated
+			} else {
+				delete(generic, "next_cursor")
+				if hasOrigTruncated {
+					generic["truncated"] = origTruncated
+				}
 			}
 		case k < origLen:
 			generic["next_cursor"] = encodeTaggedCursor(offset+k, cursorTag)
@@ -816,25 +829,27 @@ func fitOffsetPaginatedPayload(ctx context.Context, payload any, req mcp.CallToo
 		}
 	}
 
-	searchPrefix := func(rows []any) int {
+	searchPrefix := func(rows []any) (int, bool) {
 		lo, hi := 0, len(rows)
 		best := 0
+		fitted := false
 		for lo <= hi {
 			mid := lo + (hi-lo)/2
 			applyCandidate(rows, mid)
 			if sz, err := payloadWireSize(generic, asTOON); err == nil && sz <= maxBytes {
 				best = mid
+				fitted = true
 				lo = mid + 1
 			} else {
 				hi = mid - 1
 			}
 		}
 		applyCandidate(rows, best)
-		return best
+		return best, fitted
 	}
 
 	// Step 2: single renderer-aware prefix binary search.
-	best := searchPrefix(origSlice)
+	best, fitted := searchPrefix(origSlice)
 
 	// Step 2b: prefetch_context oversized-source fallback before zero-row floor.
 	if best == 0 && origLen > 0 && req.Params.Name == "prefetch_context" {
@@ -858,8 +873,16 @@ func fitOffsetPaginatedPayload(ctx context.Context, payload any, req mcp.CallToo
 			if sz, err := payloadWireSize(generic, asTOON); err == nil && sz <= maxBytes {
 				return generic, true
 			}
-			searchPrefix(noSource)
+			best, fitted = searchPrefix(noSource)
 		}
+	}
+
+	// If even the zero-row skeleton exceeds maxBytes, strip optional decoration
+	// keys so the floor stays minimal while keeping next_cursor and truncated.
+	if best == 0 && !fitted {
+		delete(generic, "_meta_stripped")
+		delete(generic, "_max_tokens")
+		delete(generic, "_truncated_by_tokens")
 	}
 
 	return generic, true

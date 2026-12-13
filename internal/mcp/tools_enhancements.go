@@ -3094,7 +3094,7 @@ type diffFileRefGroup struct {
 	refs     []diffSymbolRef
 }
 
-func diffOrderFingerprint(groups []diffFileRefGroup) string {
+func diffSetFingerprint(groups []diffFileRefGroup) string {
 	h := sha256.New()
 	for _, g := range groups {
 		_, _ = h.Write([]byte(g.filePath))
@@ -3126,8 +3126,8 @@ func buildDiffContextPayload(groups []diffFileGroup, keptSymbols, totalSymbols, 
 	if budgetTruncated {
 		payload[budgetTruncatedKey] = true
 	}
-	if keptSymbols > 0 && offset+keptSymbols < totalSymbols {
-		payload["next_cursor"] = encodeTaggedCursor(offset+keptSymbols, orderSig)
+	if offset+keptSymbols < totalSymbols {
+		payload["next_cursor"] = encodeResumeCursor(offset+keptSymbols, orderSig)
 	}
 	return payload
 }
@@ -3193,7 +3193,8 @@ func sliceDiffGroups(groups []diffFileGroup, keepSymbols int) []diffFileGroup {
 func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	scope := req.GetString("scope", "unstaged")
 	baseRef := req.GetString("base_ref", "main")
-	offset, cursorSig := decodeTaggedCursor(req.GetString("cursor", ""))
+	rawCursor := strings.TrimSpace(req.GetString("cursor", ""))
+	offset, cursorSig := decodeTaggedCursor(rawCursor)
 
 	// Resolve the working tree: explicit repo selector, lone tracked repo,
 	// the session's cwd-bound repo, then its sole contained repo. "." is
@@ -3210,7 +3211,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	}
 
 	if len(diff.ChangedSymbols) == 0 {
-		if cursorSig != "" {
+		if rawCursor != "" {
 			return mcp.NewToolResultError("diff_context cursor invalidated: diff has no changed symbols; restart without cursor"), nil
 		}
 		return s.respondJSONOrTOON(ctx, req, map[string]any{
@@ -3236,7 +3237,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		ids = append(ids, cs.ID)
 	}
 	if len(fileMap) == 0 {
-		if cursorSig != "" {
+		if rawCursor != "" {
 			return mcp.NewToolResultError("diff_context cursor invalidated: diff has no changed symbols; restart without cursor"), nil
 		}
 		if isCompact(req) {
@@ -3302,26 +3303,32 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		})
 	}
 
-	// Sort by risk (CRITICAL > HIGH > MEDIUM > UNKNOWN > LOW) so unscored
-	// files are not dropped first by the 50-symbol cap.
-	riskOrder := map[string]int{"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, riskUnknown: 3, "LOW": 4}
-	sort.Slice(allGroups, func(i, j int) bool {
-		ri := riskOrder[allGroups[i].risk]
-		rj := riskOrder[allGroups[j].risk]
-		if ri != rj {
-			return ri < rj
-		}
-		return allGroups[i].filePath < allGroups[j].filePath
-	})
-
 	totalFiles := len(allGroups)
 	totalSymbols := 0
 	for _, g := range allGroups {
 		totalSymbols += len(g.refs)
 	}
-	orderSig := diffOrderFingerprint(allGroups)
-	if cursorSig != "" && cursorSig != orderSig {
-		return mcp.NewToolResultError("diff_context cursor invalidated: symbol ordering changed (impact budget or diff state changed); restart without cursor"), nil
+	// Fingerprint the canonical path-ordered changed-symbol set BEFORE any
+	// risk sorting so impact-budget timing jitter never invalidates a cursor.
+	setSig := diffSetFingerprint(allGroups)
+	if rawCursor != "" && (cursorSig == "" || cursorSig != setSig) {
+		return mcp.NewToolResultError("diff_context cursor invalidated: invalid cursor or diff changed; restart without cursor"), nil
+	}
+	// Keep risk ordering (CRITICAL > HIGH > MEDIUM > UNKNOWN > LOW) for
+	// single-page unpaginated responses; use timing-independent canonical path
+	// order whenever pagination is active so page boundaries never shift under
+	// impact-budget jitter.
+	usePathOrder := rawCursor != "" || totalSymbols > 50
+	if !usePathOrder {
+		riskOrder := map[string]int{"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, riskUnknown: 3, "LOW": 4}
+		sort.Slice(allGroups, func(i, j int) bool {
+			ri := riskOrder[allGroups[i].risk]
+			rj := riskOrder[allGroups[j].risk]
+			if ri != rj {
+				return ri < rj
+			}
+			return allGroups[i].filePath < allGroups[j].filePath
+		})
 	}
 	offset = min(offset, totalSymbols)
 
@@ -3411,7 +3418,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			}
 		}
 		if truncated {
-			fmt.Fprintf(&b, "... truncated (%d total symbols)\n", totalSymbols)
+			fmt.Fprintf(&b, "... truncated (%d total symbols, next_cursor=%s)\n", totalSymbols, encodeResumeCursor(offset+pageSymbols, setSig))
 		}
 		if hasUnknown {
 			b.WriteString("incomplete: impact budget exhausted; unscored files marked UNKNOWN\n")
@@ -3448,20 +3455,20 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 
 	var payload map[string]any
 	if fitBudget <= 0 || pageSymbols == 0 {
-		payload = buildDiffContextPayload(pageGroups, pageSymbols, totalSymbols, totalFiles, offset, orderSig, complete, false, false)
+		payload = buildDiffContextPayload(pageGroups, pageSymbols, totalSymbols, totalFiles, offset, setSig, complete, false, false)
 	} else {
-		fullPayload := buildDiffContextPayload(pageGroups, pageSymbols, totalSymbols, totalFiles, offset, orderSig, complete, false, false)
+		fullPayload := buildDiffContextPayload(pageGroups, pageSymbols, totalSymbols, totalFiles, offset, setSig, complete, false, false)
 		if measureDiffPayload(fullPayload) <= fitBudget {
 			payload = fullPayload
 		} else {
 			stripped := stripDiffSources(pageGroups, 0)
-			strippedPayload := buildDiffContextPayload(stripped, pageSymbols, totalSymbols, totalFiles, offset, orderSig, complete, true, true)
+			strippedPayload := buildDiffContextPayload(stripped, pageSymbols, totalSymbols, totalFiles, offset, setSig, complete, true, true)
 			if measureDiffPayload(strippedPayload) <= fitBudget {
 				bestKeep := 0
 				lo, hi := 1, pageSymbols-1
 				for lo <= hi {
 					mid := lo + (hi-lo)/2
-					cand := buildDiffContextPayload(stripDiffSources(pageGroups, mid), pageSymbols, totalSymbols, totalFiles, offset, orderSig, complete, true, true)
+					cand := buildDiffContextPayload(stripDiffSources(pageGroups, mid), pageSymbols, totalSymbols, totalFiles, offset, setSig, complete, true, true)
 					if measureDiffPayload(cand) <= fitBudget {
 						bestKeep = mid
 						lo = mid + 1
@@ -3470,18 +3477,26 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 					}
 				}
 				if bestKeep > 0 {
-					payload = buildDiffContextPayload(stripDiffSources(pageGroups, bestKeep), pageSymbols, totalSymbols, totalFiles, offset, orderSig, complete, true, true)
+					payload = buildDiffContextPayload(stripDiffSources(pageGroups, bestKeep), pageSymbols, totalSymbols, totalFiles, offset, setSig, complete, true, true)
 				} else {
 					payload = strippedPayload
 				}
 			} else {
+				// Budget trimming is splitting this <=50-symbol diff into
+				// multiple pages: switch to canonical path order so page 2
+				// (which uses path order) aligns without skips or duplicates.
+				if !usePathOrder {
+					sort.Slice(stripped, func(i, j int) bool {
+						return stripped[i].FilePath < stripped[j].FilePath
+					})
+				}
 				searchGroups := func(src []diffFileGroup) (int, map[string]any) {
 					best := 0
 					var bestPayload map[string]any
 					lo, hi := 1, pageSymbols
 					for lo <= hi {
 						mid := lo + (hi-lo)/2
-						cand := buildDiffContextPayload(sliceDiffGroups(src, mid), mid, totalSymbols, totalFiles, offset, orderSig, complete, true, true)
+						cand := buildDiffContextPayload(sliceDiffGroups(src, mid), mid, totalSymbols, totalFiles, offset, setSig, complete, true, true)
 						if measureDiffPayload(cand) <= fitBudget {
 							best = mid
 							bestPayload = cand
@@ -3499,7 +3514,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 				if kept > 0 {
 					payload = bestPayload
 				} else {
-					payload = buildDiffContextPayload([]diffFileGroup{}, 0, totalSymbols, totalFiles, offset, orderSig, complete, true, true)
+					payload = buildDiffContextPayload([]diffFileGroup{}, 0, totalSymbols, totalFiles, offset, setSig, complete, true, true)
 				}
 			}
 		}

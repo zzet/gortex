@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -1129,7 +1131,10 @@ func routedViewJSONReserve(ctx context.Context, asTOON bool) int {
 	if err != nil {
 		return 0
 	}
-	return len(vEncoded) + 64
+	// Headroom covers the `"freshness":` key (13 B) plus a mid-request
+	// markBaseCorpusChange expansion (`fallback_reason`, `base_changed`, and
+	// `exact` true->false: 55 B) with safety margin.
+	return len(vEncoded) + 104
 }
 
 // Reserve the rider before the existing per-shape fitters choose rows. The
@@ -1206,7 +1211,149 @@ func isCommittedSymbolPage(req mcp.CallToolRequest, fields map[string]any) bool 
 			return true
 		}
 	}
-	return req.Params.Name == "search_symbols" && req.GetString("cursor", "") == "" && fields["source_evidence"] == nil
+	return false
+}
+
+// fitDiffContextFreshnessJSON trims a freshness-decorated diff_context JSON
+// payload cleanly (stripping source bodies first, then dropping trailing
+// symbols across file groups) while keeping next_cursor aligned to offset+kept.
+func fitDiffContextFreshnessJSON(fields map[string]any, req mcp.CallToolRequest, budget int) ([]byte, bool) {
+	filesRaw, ok := fields["files"].([]any)
+	if !ok || len(filesRaw) == 0 {
+		return nil, false
+	}
+	offset, cursorSig := decodeTaggedCursor(req.GetString("cursor", ""))
+	if cursorSig == "" {
+		if nextStr, _ := fields["next_cursor"].(string); nextStr != "" {
+			_, cursorSig = decodeTaggedCursor(nextStr)
+		}
+	}
+	totalSymbols := 0
+	switch v := fields["total_symbols"].(type) {
+	case float64:
+		totalSymbols = int(v)
+	case int:
+		totalSymbols = v
+	}
+
+	// Build symbol-stripped copy of file groups first (only if groups carry symbols).
+	type fileEntry struct {
+		group map[string]any
+		syms  []any
+	}
+	entries := make([]fileEntry, 0, len(filesRaw))
+	pageSyms := 0
+	hasAnySource := false
+	for _, item := range filesRaw {
+		gm, ok := item.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		syms, ok := gm["symbols"].([]any)
+		if !ok {
+			return nil, false
+		}
+		clonedSyms := make([]any, len(syms))
+		for i, sItem := range syms {
+			if sm, ok := sItem.(map[string]any); ok {
+				cm := maps.Clone(sm)
+				if _, has := cm["source"]; has {
+					hasAnySource = true
+					delete(cm, "source")
+				}
+				clonedSyms[i] = cm
+			} else {
+				clonedSyms[i] = sItem
+			}
+		}
+		entries = append(entries, fileEntry{group: maps.Clone(gm), syms: clonedSyms})
+		pageSyms += len(clonedSyms)
+	}
+	if pageSyms == 0 {
+		return nil, false
+	}
+	if totalSymbols < offset+pageSyms {
+		totalSymbols = offset + pageSyms
+	}
+	if cursorSig == "" && offset == 0 && pageSyms == totalSymbols {
+		// Single-page risk-sorted diff being split by late freshness trimming:
+		// switch to canonical file_path order and compute its set fingerprint so
+		// page 2 aligns with handleDiffContext's canonical path order.
+		slices.SortFunc(entries, func(a, b fileEntry) int {
+			ap, _ := a.group["file_path"].(string)
+			bp, _ := b.group["file_path"].(string)
+			return strings.Compare(ap, bp)
+		})
+		h := sha256.New()
+		for _, e := range entries {
+			fp, _ := e.group["file_path"].(string)
+			_, _ = h.Write([]byte(fp))
+			_, _ = h.Write([]byte{0})
+			for _, sItem := range e.syms {
+				if sm, ok := sItem.(map[string]any); ok {
+					id, _ := sm["id"].(string)
+					_, _ = h.Write([]byte(id))
+					_, _ = h.Write([]byte{0})
+				}
+			}
+			_, _ = h.Write([]byte{'\n'})
+		}
+		cursorSig = hex.EncodeToString(h.Sum(nil)[:8])
+	}
+
+	buildCandidate := func(keep int) ([]byte, bool) {
+		cand := maps.Clone(fields)
+		if hasAnySource {
+			cand["source_omitted"] = true
+		}
+		cand[budgetTruncatedKey] = true
+		outFiles := make([]any, 0, len(entries))
+		rem := keep
+		for _, e := range entries {
+			if rem <= 0 {
+				break
+			}
+			take := min(len(e.syms), rem)
+			if take == 0 {
+				continue
+			}
+			g := maps.Clone(e.group)
+			g["symbols"] = e.syms[:take]
+			outFiles = append(outFiles, g)
+			rem -= take
+		}
+		cand["files"] = outFiles
+		truncated := offset+keep < totalSymbols
+		cand["truncated"] = truncated
+		if truncated && cursorSig != "" {
+			cand["next_cursor"] = encodeResumeCursor(offset+keep, cursorSig)
+		} else {
+			delete(cand, "next_cursor")
+		}
+		encoded, err := json.Marshal(cand)
+		if err != nil || len(encoded) > budget {
+			return nil, false
+		}
+		return encoded, true
+	}
+
+	// First try keeping all symbols with source stripped.
+	if encoded, ok := buildCandidate(pageSyms); ok {
+		return encoded, true
+	}
+	// Binary-search the largest symbol prefix [0..pageSyms-1] that fits.
+	lo, hi := 0, pageSyms-1
+	var best []byte
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		if encoded, ok := buildCandidate(mid); ok {
+			best = encoded
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best, len(best) > 0
 }
 
 func fitToolFreshnessBudget(ctx context.Context, req mcp.CallToolRequest, res *mcp.CallToolResult) *mcp.CallToolResult {
@@ -1303,12 +1450,39 @@ func fitToolFreshnessBudget(ctx context.Context, req mcp.CallToolRequest, res *m
 				return rebuildTextResult(res, string(encoded))
 			}
 		}
-		// Never generically discard committed v:2 search_symbols rows or collapse diff_context files.
-		if isCommittedSymbolPage(req, fields) || req.Params.Name == "diff_context" {
+		// Step 1c: shed verbose optional worktree layer prose/lists (keeping layer_file_count
+		// and mandatory view identity) before trimming rows or refusing committed pages.
+		if _, hasNote := rider["layer_note"]; hasNote {
+			strippedRider := maps.Clone(rider)
+			delete(strippedRider, "layer_note")
+			fields["freshness"] = strippedRider
+			rider = strippedRider
+			if encoded, err := json.Marshal(fields); err == nil && len(encoded) <= budget {
+				return rebuildTextResult(res, string(encoded))
+			}
+		}
+		if _, hasLayerFiles := rider["layer_files"]; hasLayerFiles {
+			if _, hasLayerCount := rider["layer_file_count"]; hasLayerCount {
+				strippedRider := maps.Clone(rider)
+				delete(strippedRider, "layer_files")
+				fields["freshness"] = strippedRider
+				rider = strippedRider
+				if encoded, err := json.Marshal(fields); err == nil && len(encoded) <= budget {
+					return rebuildTextResult(res, string(encoded))
+				}
+			}
+		}
+		// Never generically discard committed v:2 search_symbols rows; diff_context trims
+		// trailing symbols cleanly with an adjusted cursor before falling back.
+		if isCommittedSymbolPage(req, fields) {
 			return mcp.NewToolResultError("freshness exceeds max_bytes")
 		}
-		// Step 2: offset-paginated tools reuse the unified prefix fitter so next_cursor stays exact.
-		if key := offsetCursorListKey(ctx, req); key != "" {
+		if req.Params.Name == "diff_context" {
+			if encoded, ok := fitDiffContextFreshnessJSON(fields, req, budget); ok {
+				return rebuildTextResult(res, string(encoded))
+			}
+		} else if key := offsetCursorListKey(ctx, req); key != "" {
+			// Step 2: offset-paginated tools reuse the unified prefix fitter so next_cursor stays exact.
 			reserve := tokenBudgetDecorationReserve(req)
 			decorate := reserve == 0 || reserve < budget
 			fitted, _ := fitOffsetPaginatedPayload(ctx, fields, req, key, decodeCursor(req.GetString("cursor", "")), budget, nil, decorate, false)

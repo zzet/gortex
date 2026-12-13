@@ -331,32 +331,167 @@ func TestDiffContextSmallDiffAndOrderChangeRejection(t *testing.T) {
 	require.NotEmpty(t, targetSym["callers"])
 	require.NotEmpty(t, targetSym["callees"])
 
-	// 2. Signed cursor with mismatched order signature returns clear restart error.
-	badSigReq := mcplib.CallToolRequest{}
-	badSigReq.Params.Name = "diff_context"
-	badSigReq.Params.Arguments = map[string]any{
+	// 2. Real two-call timing-jitter test: Call 1 and Call 2 finish a different number of
+	// files under diffImpactBudget, changing UNKNOWN vs LOW/MEDIUM risk assignments, yet
+	// pagination succeeds with zero skips and zero duplicates because order is canonical path
+	// order and the fingerprint binds to the changed-symbol set rather than risk order.
+	t.Run("impact_budget_jitter_does_not_invalidate_cursor", func(t *testing.T) {
+		jDir, _ := multiFileDiffRepo(t, 4, true)
+		jg := graph.New()
+		jIdx := indexer.New(jg, testRegistry(), config.Default().Index, zap.NewNop())
+		_, jErr := jIdx.Index(jDir)
+		require.NoError(t, jErr)
+		jSrv := NewServer(query.NewEngine(jg), jg, jIdx, nil, zap.NewNop(), nil)
+		jSrv.diffImpactBudget = 120 * time.Millisecond
+
+		// Reference full symbol set (unbounded).
+		refReq := mcplib.CallToolRequest{}
+		refReq.Params.Name = "diff_context"
+		refReq.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref", "max_bytes": 0}
+		refRes, err := jSrv.handleDiffContext(t.Context(), refReq)
+		require.NoError(t, err)
+		refObj := resultJSON(t, refRes)
+		var wantIDs []string
+		for _, fg := range refObj["files"].([]any) {
+			for _, sym := range fg.(map[string]any)["symbols"].([]any) {
+				wantIDs = append(wantIDs, sym.(map[string]any)["id"].(string))
+			}
+		}
+		require.Len(t, wantIDs, 4)
+
+		// Call 1 stalls at file 2 (different risk cut-off), tight cap splits across pages.
+		slow1 := &slowImpactReader{Reader: jg, stallAt: 2}
+		ctx1 := withRequestView(t.Context(), &requestView{kind: requestViewKindWorktree, viewRoot: jDir, reader: slow1})
+		p1Req := mcplib.CallToolRequest{}
+		p1Req.Params.Name = "diff_context"
+		p1Req.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref", "max_bytes": 620}
+		p1Res, err := jSrv.handleDiffContext(ctx1, p1Req)
+		require.NoError(t, err)
+		require.False(t, p1Res.IsError, resultText(p1Res))
+		p1Obj := resultJSON(t, p1Res)
+		require.Equal(t, true, p1Obj["truncated"])
+		nextCursor, _ := p1Obj["next_cursor"].(string)
+		require.NotEmpty(t, nextCursor)
+
+		seen := map[string]bool{}
+		for _, fg := range p1Obj["files"].([]any) {
+			for _, sym := range fg.(map[string]any)["symbols"].([]any) {
+				seen[sym.(map[string]any)["id"].(string)] = true
+			}
+		}
+		require.NotEmpty(t, seen)
+		require.Less(t, len(seen), len(wantIDs))
+
+		// Call 2 stalls at file 4 (more files complete -> different UNKNOWN/LOW risks),
+		// yet continuation succeeds and finishes the diff with zero skips/duplicates.
+		slow2 := &slowImpactReader{Reader: jg, stallAt: 4}
+		ctx2 := withRequestView(t.Context(), &requestView{kind: requestViewKindWorktree, viewRoot: jDir, reader: slow2})
+		p2Req := mcplib.CallToolRequest{}
+		p2Req.Params.Name = "diff_context"
+		p2Req.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref", "max_bytes": 0, "cursor": nextCursor}
+		p2Res, err := jSrv.handleDiffContext(ctx2, p2Req)
+		require.NoError(t, err)
+		require.False(t, p2Res.IsError, "timing jitter must not invalidate page-2 cursor: %s", resultText(p2Res))
+		p2Obj := resultJSON(t, p2Res)
+		require.Equal(t, false, p2Obj["truncated"])
+		for _, fg := range p2Obj["files"].([]any) {
+			for _, sym := range fg.(map[string]any)["symbols"].([]any) {
+				id := sym.(map[string]any)["id"].(string)
+				require.False(t, seen[id], "duplicate symbol %s across jittered pages", id)
+				seen[id] = true
+			}
+		}
+		require.Len(t, seen, len(wantIDs))
+		for _, id := range wantIDs {
+			require.True(t, seen[id], "missing symbol %s after jittered walk", id)
+		}
+	})
+
+	// 3. Real diff change invalidates an active cursor.
+	page1Req := mcplib.CallToolRequest{}
+	page1Req.Params.Name = "diff_context"
+	page1Req.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref", "max_bytes": 260}
+	page1Res, err := srv.handleDiffContext(t.Context(), page1Req)
+	require.NoError(t, err)
+	require.False(t, page1Res.IsError, resultText(page1Res))
+	savedCursor, _ := resultJSON(t, page1Res)["next_cursor"].(string)
+	require.NotEmpty(t, savedCursor)
+
+	write("pkg/a.go", "package pkg\n\nfunc Helper() int { return 2 }\n\nfunc Target() int { return Helper() + 1 }\n\nfunc Added() int { return 3 }\n")
+	run("add", ".")
+	run("commit", "-m", "add symbol")
+	_, err = idx.Index(dir)
+	require.NoError(t, err)
+
+	changedReq := mcplib.CallToolRequest{}
+	changedReq.Params.Name = "diff_context"
+	changedReq.Params.Arguments = map[string]any{
 		"scope":    "compare",
 		"base_ref": "base-ref",
-		"cursor":   encodeTaggedCursor(1, "deadbeefcafebabe"),
+		"cursor":   savedCursor,
 	}
-	res, err = srv.handleDiffContext(t.Context(), badSigReq)
+	res, err = srv.handleDiffContext(t.Context(), changedReq)
 	require.NoError(t, err)
 	require.True(t, res.IsError)
 	require.Contains(t, resultText(res), "cursor invalidated")
 	require.Contains(t, resultText(res), "restart without cursor")
 
-	// 3. Signed cursor passed after the diff is emptied returns clear restart error.
+	// 4. Untagged and malformed cursors are rejected explicitly.
+	for _, badCur := range []string{encodeCursor(1), "not-a-valid-cursor"} {
+		untaggedReq := mcplib.CallToolRequest{}
+		untaggedReq.Params.Name = "diff_context"
+		untaggedReq.Params.Arguments = map[string]any{
+			"scope":    "compare",
+			"base_ref": "base-ref",
+			"cursor":   badCur,
+		}
+		res, err = srv.handleDiffContext(t.Context(), untaggedReq)
+		require.NoError(t, err)
+		require.True(t, res.IsError, "cursor %q must be rejected", badCur)
+		require.Contains(t, resultText(res), "cursor invalidated")
+	}
+
+	// 5. Signed cursor passed after the diff is emptied returns clear restart error.
 	emptyReq := mcplib.CallToolRequest{}
 	emptyReq.Params.Name = "diff_context"
 	emptyReq.Params.Arguments = map[string]any{
 		"scope":  "unstaged",
-		"cursor": encodeTaggedCursor(1, "0123456789abcdef"),
+		"cursor": savedCursor,
 	}
 	res, err = srv.handleDiffContext(t.Context(), emptyReq)
 	require.NoError(t, err)
 	require.True(t, res.IsError)
 	require.Contains(t, resultText(res), "cursor invalidated")
 	require.Contains(t, resultText(res), "restart without cursor")
+
+	// 6. Compact mode emits next_cursor past 50 symbols so compact callers can paginate.
+	t.Run("compact_mode_pagination", func(t *testing.T) {
+		cSrv, _, _ := buildLargeDiffFixture(t, 200)
+		cReq := mcplib.CallToolRequest{}
+		cReq.Params.Name = "diff_context"
+		cReq.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref", "compact": true}
+		cRes, err := cSrv.handleDiffContext(t.Context(), cReq)
+		require.NoError(t, err)
+		require.False(t, cRes.IsError, resultText(cRes))
+		p1Text := resultText(cRes)
+		require.Contains(t, p1Text, "... truncated (60 total symbols, next_cursor=")
+		_, after, found := strings.Cut(p1Text, "next_cursor=")
+		require.True(t, found)
+		cCursor, _, found := strings.Cut(after, ")")
+		require.True(t, found)
+		require.NotEmpty(t, cCursor)
+
+		cReq2 := mcplib.CallToolRequest{}
+		cReq2.Params.Name = "diff_context"
+		cReq2.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref", "compact": true, "cursor": cCursor}
+		cRes2, err := cSrv.handleDiffContext(t.Context(), cReq2)
+		require.NoError(t, err)
+		require.False(t, cRes2.IsError, resultText(cRes2))
+		p2Text := resultText(cRes2)
+		require.NotContains(t, p2Text, "... truncated")
+		p2Lines := strings.Split(strings.TrimSpace(p2Text), "\n")
+		require.Len(t, p2Lines, 10, "second compact page must return the remaining 10 symbols")
+	})
 }
 
 func TestDiffContextTightCapBareStubsAndZeroFloor(t *testing.T) {
@@ -414,7 +549,8 @@ func TestDiffContextTightCapBareStubsAndZeroFloor(t *testing.T) {
 	require.NotContains(t, stub, "callers")
 	require.NotContains(t, stub, "callees")
 
-	// Sub-skeleton cap: returns files: [] with next_cursor omitted.
+	// Sub-skeleton cap: returns files: [] with a bookmark next_cursor at the current offset
+	// so the caller can retry with a larger budget without losing position.
 	zeroReq := mcplib.CallToolRequest{}
 	zeroReq.Params.Name = "diff_context"
 	zeroReq.Params.Arguments = map[string]any{
@@ -428,7 +564,29 @@ func TestDiffContextTightCapBareStubsAndZeroFloor(t *testing.T) {
 	zeroParsed := resultJSON(t, res)
 	require.Empty(t, zeroParsed["files"])
 	require.Equal(t, true, zeroParsed["truncated"])
-	require.NotContains(t, zeroParsed, "next_cursor")
+	resumeCur, _ := zeroParsed["next_cursor"].(string)
+	require.NotEmpty(t, resumeCur, "zero-row floor must emit a bookmark cursor at current offset")
+	resumeOff, resumeSig := decodeTaggedCursor(resumeCur)
+	require.Equal(t, 0, resumeOff)
+	require.NotEmpty(t, resumeSig)
+
+	// Retrying from that bookmark cursor with a larger budget resumes cleanly from offset 0.
+	retryReq := mcplib.CallToolRequest{}
+	retryReq.Params.Name = "diff_context"
+	retryReq.Params.Arguments = map[string]any{
+		"scope":     "compare",
+		"base_ref":  "base-ref",
+		"max_bytes": 0,
+		"cursor":    resumeCur,
+	}
+	retryRes, err := srv.handleDiffContext(t.Context(), retryReq)
+	require.NoError(t, err)
+	require.False(t, retryRes.IsError, resultText(retryRes))
+	retryParsed := resultJSON(t, retryRes)
+	require.Equal(t, false, retryParsed["truncated"])
+	wantTotal := int(zeroParsed["total_symbols"].(float64))
+	require.GreaterOrEqual(t, wantTotal, 2)
+	require.Len(t, retryParsed["files"].([]any)[0].(map[string]any)["symbols"].([]any), wantTotal)
 }
 
 func TestFreshnessBudgetReserveAndShedPendingFilesBeforeResults(t *testing.T) {
@@ -754,10 +912,11 @@ func TestRoutedWorktreeRiderHonorsByteBudgetWithoutRegression(t *testing.T) {
 		require.NotContains(t, fullFinalObj, "next_cursor", "page 2 must be the final page")
 		require.Len(t, fullFinalObj["results"].([]any), 2)
 
-		// Now run a fresh sequence with max_bytes tightly below fullFinalLen (leaving room for both rows +
-		// worktree rider in respondJSONOrTOON, while overflowing once late stale_files/missing_files + hints
+		// Now run a fresh sequence with max_bytes tightly below fullFinalLen
+		// (leaving room for both rows + worktree rider + 104B base_changed headroom in
+		// respondJSONOrTOON on both pages, while page 2 overflows once late stale_files/missing_files + hints
 		// land — forcing Stage 2 drift compaction while preserving both committed rows and CLI drift flags).
-		tightFinalCap := fullFinalLen - 160
+		tightFinalCap := fullFinalLen - 50
 		ctxStage2 := func() context.Context {
 			return WithSessionID(withRequestView(t.Context(), makeRoutedWorktreeView(srv.graph)), "routed-v2-stage2")
 		}
@@ -846,6 +1005,89 @@ func TestRoutedWorktreeRiderHonorsByteBudgetWithoutRegression(t *testing.T) {
 		obj := resultJSON(t, res)
 		require.Equal(t, true, obj["_truncated_by_tokens"])
 		require.Equal(t, float64(maxTok), obj["_max_tokens"])
+	})
+
+	// (c2) Mid-request base_changed expansion and late freshness trimming on diff_context
+	// must never replace results with a hard "freshness exceeds max_bytes" error.
+	t.Run("base_changed_and_late_diff_freshness_trim", func(t *testing.T) {
+		// Simulate base_changed flipping mid-request after diff_context computes
+		// routedViewJSONReserve (+104 B) and before attachViewRider serializes the rider.
+		const tightCap = 4096
+		bcView := makeRoutedWorktreeView(diffSrv.graph)
+		bcCtx := withRequestView(t.Context(), bcView)
+		bcReq := mcplib.CallToolRequest{}
+		bcReq.Params.Name = "diff_context"
+		bcReq.Params.Arguments = map[string]any{
+			"scope":     "compare",
+			"base_ref":  "base-ref",
+			"format":    "json",
+			"max_bytes": tightCap,
+		}
+		midFlipHandler := func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+			res, err := diffSrv.handleDiffContext(ctx, req)
+			if err == nil {
+				bcView.mu.Lock()
+				bcView.baseChanged = true
+				bcView.mu.Unlock()
+				_ = bcView.rider.MarkFallback(bcView.rider.ActualView, baseChangedFallbackReason)
+			}
+			return res, err
+		}
+		bcRes, err := diffSrv.wrapToolHandler(midFlipHandler)(bcCtx, bcReq)
+		require.NoError(t, err)
+		require.False(t, bcRes.IsError, "base_changed expansion must not error: %s", resultText(bcRes))
+		require.LessOrEqual(t, len(resultText(bcRes)), tightCap)
+		bcObj := resultJSON(t, bcRes)
+		require.NotEmpty(t, bcObj["files"])
+		bcFresh := bcObj["freshness"].(map[string]any)
+		require.Equal(t, true, bcFresh["base_changed"])
+		require.Equal(t, "base_changed", bcFresh["fallback_reason"])
+
+		// Late freshness overflow on diff_context trims trailing symbols with adjusted next_cursor
+		// instead of returning "freshness exceeds max_bytes".
+		latePayload := map[string]any{
+			"files": []map[string]any{
+				{
+					"file_path": "pkg/f0.go",
+					"risk":      "LOW",
+					"symbols": []map[string]any{
+						{"id": "pkg/f0.go::S0", "name": "S0", "kind": "function", "start_line": 1, "source": strings.Repeat("x", 300)},
+						{"id": "pkg/f0.go::S1", "name": "S1", "kind": "function", "start_line": 10, "source": strings.Repeat("y", 300)},
+						{"id": "pkg/f0.go::S2", "name": "S2", "kind": "function", "start_line": 20, "source": strings.Repeat("z", 300)},
+					},
+				},
+			},
+			"total_symbols": 10,
+			"total_files":   2,
+			"truncated":     true,
+			"complete":      true,
+			"next_cursor":   encodeResumeCursor(3, "aabbccdd11223344"),
+			"freshness": map[string]any{
+				"requested_view": "worktree:wt-1",
+				"actual_view":    "worktree:wt-1",
+				"exact":          true,
+			},
+		}
+		lateRaw, err := json.Marshal(latePayload)
+		require.NoError(t, err)
+		// Cap below stripped 3-symbol payload so fitDiffContextFreshnessJSON must trim trailing symbols.
+		const lateCap = 460
+		require.Greater(t, len(lateRaw), lateCap)
+		lateReq := mcplib.CallToolRequest{}
+		lateReq.Params.Name = "diff_context"
+		lateReq.Params.Arguments = map[string]any{"max_bytes": lateCap}
+		lateRes := fitToolFreshnessBudget(t.Context(), lateReq, mcplib.NewToolResultText(string(lateRaw)))
+		require.False(t, lateRes.IsError, "diff_context must trim instead of failing: %s", resultText(lateRes))
+		require.LessOrEqual(t, len(resultText(lateRes)), lateCap)
+		lateObj := resultJSON(t, lateRes)
+		require.Equal(t, true, lateObj["truncated"])
+		require.Equal(t, true, lateObj["source_omitted"])
+		keptSyms := lateObj["files"].([]any)[0].(map[string]any)["symbols"].([]any)
+		require.NotEmpty(t, keptSyms)
+		require.Less(t, len(keptSyms), 3)
+		nextOff, nextSig := decodeTaggedCursor(lateObj["next_cursor"].(string))
+		require.Equal(t, len(keptSyms), nextOff)
+		require.Equal(t, "aabbccdd11223344", nextSig)
 	})
 
 	// (d) Near-cap routed read_file with list metadata (omissions + dependents):
@@ -1316,20 +1558,45 @@ func TestOffsetPaginationExhaustiveWalkUnderBudget(t *testing.T) {
 
 func TestOffsetPaginationZeroRowFloor(t *testing.T) {
 	srv := buildWinnowGraph(t)
-	req := mcplib.CallToolRequest{}
-	req.Params.Name = "winnow_symbols"
-	req.Params.Arguments = map[string]any{
-		"kind":      "function",
-		"limit":     2,
-		"format":    "json",
-		"max_bytes": 180, // below skeleton + row 1
+	// Test both offset=0 and offset=2: zero-row floor emits a bookmark cursor at the
+	// current offset so callers can retry with a larger cap without losing position.
+	for _, startOffset := range []int{0, 2} {
+		req := mcplib.CallToolRequest{}
+		req.Params.Name = "winnow_symbols"
+		args := map[string]any{
+			"kind":      "function",
+			"limit":     2,
+			"format":    "json",
+			"max_bytes": 180, // below skeleton + row 1
+		}
+		if startOffset > 0 {
+			args["cursor"] = encodeCursor(startOffset)
+		}
+		req.Params.Arguments = args
+		res, err := srv.handleWinnowSymbols(t.Context(), req)
+		require.NoError(t, err)
+		require.False(t, res.IsError, resultText(res))
+		obj := resultJSON(t, res)
+		require.Empty(t, obj["results"])
+		require.Equal(t, true, obj["truncated"])
+		require.Equal(t, true, obj[budgetTruncatedKey])
+		resumeCur, _ := obj["next_cursor"].(string)
+		require.NotEmpty(t, resumeCur, "zero-row floor must emit bookmark next_cursor at current offset %d", startOffset)
+		require.Equal(t, startOffset, decodeCursor(resumeCur))
+
+		// Retrying from that bookmark cursor with a larger budget returns rows from startOffset.
+		retryReq := mcplib.CallToolRequest{}
+		retryReq.Params.Name = "winnow_symbols"
+		retryReq.Params.Arguments = map[string]any{
+			"kind":      "function",
+			"limit":     2,
+			"format":    "json",
+			"max_bytes": 0,
+			"cursor":    resumeCur,
+		}
+		retryRes, err := srv.handleWinnowSymbols(t.Context(), retryReq)
+		require.NoError(t, err)
+		require.False(t, retryRes.IsError, resultText(retryRes))
+		require.NotEmpty(t, resultJSON(t, retryRes)["results"].([]any))
 	}
-	res, err := srv.handleWinnowSymbols(t.Context(), req)
-	require.NoError(t, err)
-	require.False(t, res.IsError, resultText(res))
-	obj := resultJSON(t, res)
-	require.Empty(t, obj["results"])
-	require.Equal(t, true, obj["truncated"])
-	require.Equal(t, true, obj[budgetTruncatedKey])
-	require.NotContains(t, obj, "next_cursor", "zero-row floor must clear stale next_cursor rather than skipping or looping")
 }
