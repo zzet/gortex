@@ -78,6 +78,11 @@ func newCoordinatorFixtureWithTree(t testing.TB, tree map[string]string) *coordi
 // base corpus indexed by index (a semantic-enabled index, say).
 func newCoordinatorFixtureIndexedBy(t testing.TB, tree map[string]string, index func(testing.TB, *store_sqlite.Store, string)) *coordinatorFixture {
 	t.Helper()
+	return newCoordinatorFixtureWithSetup(t, tree, nil, index)
+}
+
+func newCoordinatorFixtureWithSetup(t testing.TB, tree map[string]string, setup func(testing.TB, string), index func(testing.TB, *store_sqlite.Store, string)) *coordinatorFixture {
+	t.Helper()
 	builderIsolateGit(t)
 
 	family := builderTempDir(t, "family")
@@ -87,6 +92,9 @@ func newCoordinatorFixtureIndexedBy(t testing.TB, tree map[string]string, index 
 	}
 	builderGit(t, primary, "init", "--initial-branch=main")
 	builderWriteTree(t, primary, tree)
+	if setup != nil {
+		setup(t, primary)
+	}
 	builderGit(t, primary, "add", "-A")
 	builderGit(t, primary, "commit", "-m", "A")
 	treeA := builderGit(t, primary, "rev-parse", "HEAD^{tree}")
