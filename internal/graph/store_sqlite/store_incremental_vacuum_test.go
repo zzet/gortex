@@ -990,3 +990,154 @@ func TestTruncateReclaimedFileDefersWhenCheckpointLeavesFileUnshrunk(t *testing.
 		}
 	})
 }
+
+func TestIncrementalVacuumSliceDetailAndPageStatsContext(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("exact page stats and slice accounting match SQLite PRAGMAs", func(t *testing.T) {
+		s := openReclaimableStore(t)
+		ps, totalBefore, freeBefore, err := s.CompactPageStatsContext(ctx)
+		if err != nil {
+			t.Fatalf("CompactPageStatsContext: %v", err)
+		}
+		if ps <= 0 || totalBefore <= 0 || freeBefore <= 0 {
+			t.Fatalf("unexpected page stats: ps=%d total=%d free=%d", ps, totalBefore, freeBefore)
+		}
+		freeBytes, totalBytes, err := s.CompactStatsContext(ctx)
+		if err != nil {
+			t.Fatalf("CompactStatsContext: %v", err)
+		}
+		if freeBytes != freeBefore*ps || totalBytes != totalBefore*ps {
+			t.Fatalf("CompactStatsContext=(%d,%d) != CompactPageStatsContext*(ps)=(%d,%d)",
+				freeBytes, totalBytes, freeBefore*ps, totalBefore*ps)
+		}
+
+		res, err := s.IncrementalVacuumSliceDetailContext(ctx, 64, 0)
+		if err != nil {
+			t.Fatalf("IncrementalVacuumSliceDetailContext: %v", err)
+		}
+		if res.PageSize != ps || res.BeforeTotalPages != totalBefore || res.BeforeFreePages != freeBefore {
+			t.Fatalf("before accounting mismatch: %+v vs ps=%d total=%d free=%d", res, ps, totalBefore, freeBefore)
+		}
+		if res.AfterTotalPages >= res.BeforeTotalPages || res.ReclaimedBytes != (res.BeforeTotalPages-res.AfterTotalPages)*ps {
+			t.Fatalf("reclaimed accounting mismatch: %+v", res)
+		}
+		if res.RemainingFreeBytes != res.AfterFreePages*ps {
+			t.Fatalf("remaining free mismatch: %+v", res)
+		}
+		_, totalAfter, freeAfter, err := s.CompactPageStatsContext(ctx)
+		if err != nil {
+			t.Fatalf("CompactPageStatsContext after slice: %v", err)
+		}
+		if totalAfter != res.AfterTotalPages || freeAfter != res.AfterFreePages {
+			t.Fatalf("post-slice stats (%d,%d) != slice detail (%d,%d)",
+				totalAfter, freeAfter, res.AfterTotalPages, res.AfterFreePages)
+		}
+		if s.GetNode("p/f000.go::N0") == nil {
+			t.Fatal("surviving node unreadable after slice detail")
+		}
+	})
+
+	t.Run("writer-locked minFreeBytes skips vacuum after concurrent reuse", func(t *testing.T) {
+		s := openReclaimableStore(t)
+		ps, _, freeBefore, err := s.CompactPageStatsContext(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		minFreeBytes := (freeBefore * ps) / 2
+		t.Cleanup(func() { incrementalVacuumBeforeSliceLock = nil })
+		incrementalVacuumBeforeSliceLock = func() {
+			// Simulate concurrent writes consuming freelist pages right before writeMu.
+			seedPaddedFiles(t, s, "reuse", 18, 50)
+		}
+		res, err := s.IncrementalVacuumSliceDetailContext(ctx, 128, minFreeBytes)
+		incrementalVacuumBeforeSliceLock = nil
+		if err != nil {
+			t.Fatalf("IncrementalVacuumSliceDetailContext: %v", err)
+		}
+		if res.ReclaimedBytes != 0 || res.BeforeTotalPages != res.AfterTotalPages {
+			t.Fatalf("slice must skip vacuum when freelist dropped <= minFreeBytes: %+v (min=%d)", res, minFreeBytes)
+		}
+		if res.RemainingFreeBytes > minFreeBytes {
+			t.Fatalf("remainingFreeBytes=%d, want <= %d", res.RemainingFreeBytes, minFreeBytes)
+		}
+		if _, totalAfter, _, err := s.CompactPageStatsContext(ctx); err != nil || totalAfter != res.AfterTotalPages {
+			t.Fatalf("totalAfter=%d err=%v, want %d", totalAfter, err, res.AfterTotalPages)
+		}
+		if s.GetNode("reuse/f000.go::N0") == nil || s.GetNode("p/f000.go::N0") == nil {
+			t.Fatal("graph data unreadable after skipped slice")
+		}
+	})
+
+	t.Run("physical truncation deferral stays separate from logical page counts and write activity is lock-free", func(t *testing.T) {
+		t.Setenv("GORTEX_SQLITE_MMAP_MB", "0")
+		path := filepath.Join(t.TempDir(), "detail-trunc.sqlite")
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedPaddedFiles(t, s, "p", 20, 50)
+		for f := 1; f < 20; f++ {
+			s.EvictFile(fmt.Sprintf("p/f%03d.go", f))
+		}
+		if err := s.CheckpointWAL(); err != nil {
+			_ = s.Close()
+			t.Fatal(err)
+		}
+		res, err := s.IncrementalVacuumSliceDetailContext(ctx, 128, 0)
+		if err != nil || res.ReclaimedBytes <= 0 {
+			_ = s.Close()
+			t.Fatalf("slice: %+v err=%v", res, err)
+		}
+		if err := s.CheckpointWAL(); err != nil {
+			_ = s.Close()
+			t.Fatal(err)
+		}
+		logicalBytes := res.AfterTotalPages * res.PageSize
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		oversized := logicalBytes + 1<<20
+		if err := os.Truncate(path, oversized); err != nil {
+			t.Fatal(err)
+		}
+		s, err = Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+
+		prev := incrementalVacuumTruncateCheckpoint
+		t.Cleanup(func() { incrementalVacuumTruncateCheckpoint = prev })
+		incrementalVacuumTruncateCheckpoint = func(ctx context.Context, q walCheckpointQueryer, mode string) (walCheckpointResult, error) {
+			return walCheckpointResult{Busy: 0, WALFrames: 1, CheckpointedFrames: 1}, nil
+		}
+		err = s.runMaintenance(ctx, maintenanceIncrementalVacuum, true, func(runCtx context.Context) error {
+			return s.truncateReclaimedFile(ctx, runCtx)
+		})
+		if !errors.Is(err, ErrMaintenanceBusy) {
+			t.Fatalf("expected ErrMaintenanceBusy on unshrunk file, got %v", err)
+		}
+		ps, totalAfter, _, err := s.CompactPageStatsContext(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if totalAfter*ps > logicalBytes || fileSize(t, path) != oversized {
+			t.Fatalf("logical=%d physical=%d want logical<=%d and physical==%d",
+				totalAfter*ps, fileSize(t, path), logicalBytes, oversized)
+		}
+
+		if active, last := s.ForegroundWriteActivity(); active || !last.IsZero() {
+			t.Fatalf("before AnnounceWrite: active=%v last=%v, want false/zero", active, last)
+		}
+		release := s.AnnounceWrite()
+		if active, last := s.ForegroundWriteActivity(); !active || last.IsZero() {
+			release()
+			t.Fatalf("during AnnounceWrite: active=%v last=%v, want true/non-zero", active, last)
+		}
+		release()
+		if active, last := s.ForegroundWriteActivity(); active || last.IsZero() {
+			t.Fatalf("after release: active=%v last=%v, want false/non-zero", active, last)
+		}
+	})
+}

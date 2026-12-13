@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	deferredRetirementRetryBase = time.Second
-	deferredRetirementRetryMax  = time.Minute
-	deferredRetirementIdlePause = 30 * time.Second
+	deferredRetirementRetryBase              = time.Second
+	deferredRetirementRetryMax               = time.Minute
+	deferredRetirementIdlePause              = 30 * time.Second
+	deferredRetirementPendingReclaimInterval = 10 * time.Second
 )
 
 type deferredRetirementSweep = indexer.DeferredRetirementSweep
@@ -34,11 +35,13 @@ type deferredRetirementWorker struct {
 	// ready and before the first sweep: the one-time correction of
 	// generations an older derivation wrote (SetAfterReady).
 	afterReady func(context.Context)
-	// hasPendingDrain and onDrain are the loop's post-drain hook
-	// (indexer.DeferredRetirementLoop): the daemon's incremental space
-	// reclamation after retirement deletes rows.
-	hasPendingDrain func() bool
-	onDrain         func(context.Context) bool
+	// hasPendingDrain, onDrain, pendingReclaimInterval and onPendingReclaim
+	// are the loop's incremental space reclamation hooks
+	// (indexer.DeferredRetirementLoop).
+	hasPendingDrain        func() bool
+	onDrain                func(context.Context) bool
+	pendingReclaimInterval time.Duration
+	onPendingReclaim       func(context.Context) bool
 }
 
 // SetHasPendingDrain installs the report of drain work owed outside a sweep
@@ -61,6 +64,16 @@ func (w *deferredRetirementWorker) SetOnDrain(fn func(context.Context) bool) {
 	w.onDrain = fn
 }
 
+// SetOnPendingReclaim installs bounded maintenance work the worker runs after a
+// successful pending sweep once pendingReclaimInterval has elapsed; returning
+// true keeps the pending opportunity owed. It must be called before MarkReady.
+func (w *deferredRetirementWorker) SetOnPendingReclaim(fn func(context.Context) bool) {
+	if w == nil {
+		return
+	}
+	w.onPendingReclaim = fn
+}
+
 // SetAfterReady installs work the worker runs once after MarkReady, before
 // its first sweep. It must be called before MarkReady.
 func (w *deferredRetirementWorker) SetAfterReady(fn func(context.Context)) {
@@ -76,12 +89,13 @@ func startDeferredRetirementWorker(sweep deferredRetirementSweep, logger *zap.Lo
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	worker := &deferredRetirementWorker{
-		ready:     make(chan struct{}),
-		cancel:    cancel,
-		done:      make(chan struct{}),
-		idlePause: deferredRetirementIdlePause,
-		progress:  indexer.DeferredRetirementProgress,
-		wake:      indexer.DeferredRetirementWake,
+		ready:                  make(chan struct{}),
+		cancel:                 cancel,
+		done:                   make(chan struct{}),
+		idlePause:              deferredRetirementIdlePause,
+		progress:               indexer.DeferredRetirementProgress,
+		wake:                   indexer.DeferredRetirementWake,
+		pendingReclaimInterval: deferredRetirementPendingReclaimInterval,
 	}
 	go worker.run(ctx, sweep, logger, deferredRetirementRetryBase, deferredRetirementRetryMax)
 	return worker
@@ -126,7 +140,9 @@ func (w *deferredRetirementWorker) run(ctx context.Context, sweep deferredRetire
 		Progress:   w.progress,
 		Wake:       w.wake,
 
-		HasPendingDrain: w.hasPendingDrain,
-		OnDrain:         w.onDrain,
+		HasPendingDrain:        w.hasPendingDrain,
+		OnDrain:                w.onDrain,
+		PendingReclaimInterval: w.pendingReclaimInterval,
+		OnPendingReclaim:       w.onPendingReclaim,
 	}.Run(ctx)
 }

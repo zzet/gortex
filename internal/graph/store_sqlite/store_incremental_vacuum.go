@@ -122,27 +122,48 @@ func (s *Store) AutoVacuumMode() int {
 	return mode
 }
 
+// CompactPageStatsContext reads page_size, page_count and freelist_count on
+// the background pool, bounded by ctx. Unlike CompactStats it reports a failed
+// read instead of zeros, so a caller can tell "nothing to reclaim" from
+// "could not tell" and retry.
+func (s *Store) CompactPageStatsContext(ctx context.Context) (pageSize, totalPages, freePages int64, err error) {
+	if ctx == nil {
+		return 0, 0, 0, errors.New("store_sqlite: compact stats: nil context")
+	}
+	if s == nil || s.coreless() || s.db == nil {
+		return 0, 0, 0, errMaintenanceNoCore
+	}
+	conn, err := s.reclaimReadPool().Conn(ctx)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer conn.Close()
+	return pageCounts(ctx, conn)
+}
+
 // CompactStatsContext is CompactStats on the background pool, bounded by ctx:
 // freeBytes is the freelist and totalBytes the main file's page count, in
 // bytes. Unlike CompactStats it reports a failed read instead of zeros, so a
 // caller can tell "nothing to reclaim" from "could not tell" and retry.
 func (s *Store) CompactStatsContext(ctx context.Context) (freeBytes, totalBytes int64, err error) {
-	if ctx == nil {
-		return 0, 0, errors.New("store_sqlite: compact stats: nil context")
-	}
-	if s == nil || s.coreless() || s.db == nil {
-		return 0, 0, errMaintenanceNoCore
-	}
-	conn, err := s.reclaimReadPool().Conn(ctx)
+	pageSize, totalPages, freePages, err := s.CompactPageStatsContext(ctx)
 	if err != nil {
 		return 0, 0, err
 	}
-	defer conn.Close()
-	pageSize, pageCount, freePages, err := pageCounts(ctx, conn)
-	if err != nil {
-		return 0, 0, err
+	return freePages * pageSize, totalPages * pageSize, nil
+}
+
+// ForegroundWriteActivity reports whether an announced foreground write is
+// active and the latest instant store-level foreground write activity was
+// observed. Lock-free so daemon quiet-window checks add zero hot-path cost.
+func (s *Store) ForegroundWriteActivity() (active bool, last time.Time) {
+	if s == nil || s.coreless() {
+		return false, time.Time{}
 	}
-	return freePages * pageSize, pageCount * pageSize, nil
+	if nanos := s.walCopy.lastBusy.Load(); nanos != 0 {
+		last = time.Unix(0, nanos)
+	}
+	return s.editIntentActive(), last
 }
 
 // incrementalVacuumUnsupported reports a store with no separate file-backed
@@ -253,6 +274,18 @@ func (s *Store) passiveBackfill(runCtx context.Context) (walCheckpointResult, bo
 	return result, yielded, err
 }
 
+// IncrementalVacuumSliceResult is the exact page-level accounting of one
+// committed PRAGMA incremental_vacuum slice.
+type IncrementalVacuumSliceResult struct {
+	PageSize           int64
+	BeforeTotalPages   int64
+	BeforeFreePages    int64
+	AfterTotalPages    int64
+	AfterFreePages     int64
+	ReclaimedBytes     int64
+	RemainingFreeBytes int64
+}
+
 // IncrementalVacuumSliceContext moves at most maxPages pages (a default slice
 // when maxPages <= 0) from the end of the file into freelist slots, commits
 // the smaller page count and backfills it, so the main file shrinks in place.
@@ -265,28 +298,42 @@ func (s *Store) passiveBackfill(runCtx context.Context) (walCheckpointResult, bo
 // yet, or a priority maintenance job pre-empted the slice. Nothing was lost,
 // and the next call continues from whatever freelist is left.
 func (s *Store) IncrementalVacuumSliceContext(ctx context.Context, maxPages int) (reclaimedBytes int64, remainingFreeBytes int64, err error) {
-	if ctx == nil {
-		return 0, 0, errors.New("store_sqlite: incremental vacuum: nil context")
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, 0, err
-	}
-	if s == nil || s.coreless() {
-		return 0, 0, errMaintenanceNoCore
-	}
-	if s.incrementalVacuumUnsupported() {
-		return 0, 0, nil
-	}
-	mode, err := s.autoVacuumModeContext(ctx)
+	res, err := s.IncrementalVacuumSliceDetailContext(ctx, maxPages, 0)
 	if err != nil {
 		return 0, 0, err
 	}
+	return res.ReclaimedBytes, res.RemainingFreeBytes, nil
+}
+
+// IncrementalVacuumSliceDetailContext is IncrementalVacuumSliceContext with
+// exact before/after page accounting and an optional writer-locked freelist
+// floor: when minFreeBytes > 0 and the freelist has already dropped to or below
+// minFreeBytes under writeMu, the slice returns without running
+// PRAGMA incremental_vacuum.
+func (s *Store) IncrementalVacuumSliceDetailContext(ctx context.Context, maxPages int, minFreeBytes int64) (IncrementalVacuumSliceResult, error) {
+	if ctx == nil {
+		return IncrementalVacuumSliceResult{}, errors.New("store_sqlite: incremental vacuum: nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return IncrementalVacuumSliceResult{}, err
+	}
+	if s == nil || s.coreless() {
+		return IncrementalVacuumSliceResult{}, errMaintenanceNoCore
+	}
+	if s.incrementalVacuumUnsupported() {
+		return IncrementalVacuumSliceResult{}, nil
+	}
+	mode, err := s.autoVacuumModeContext(ctx)
+	if err != nil {
+		return IncrementalVacuumSliceResult{}, err
+	}
 	if mode != autoVacuumIncremental {
-		return 0, 0, nil
+		return IncrementalVacuumSliceResult{}, nil
 	}
 	if maxPages <= 0 {
 		maxPages = defaultIncrementalVacuumSlicePages
 	}
+	var res IncrementalVacuumSliceResult
 	err = s.runMaintenance(ctx, maintenanceIncrementalVacuum, true, func(runCtx context.Context) error {
 		if s.bulkWindowOpen.Load() || s.writeWanted() || s.buildLaneBusy() {
 			return incrementalVacuumBusy("interactive demand active")
@@ -295,7 +342,7 @@ func (s *Store) IncrementalVacuumSliceContext(ctx context.Context, maxPages int)
 			return err
 		}
 		var sliceErr error
-		reclaimedBytes, remainingFreeBytes, sliceErr = s.incrementalVacuumSlice(ctx, runCtx, maxPages)
+		res, sliceErr = s.incrementalVacuumSlice(ctx, runCtx, maxPages, minFreeBytes)
 		if sliceErr != nil {
 			return sliceErr
 		}
@@ -303,15 +350,15 @@ func (s *Store) IncrementalVacuumSliceContext(ctx context.Context, maxPages int)
 		// PASSIVE truncates the main file to it (on Windows only once no
 		// connection maps the file; see TruncateReclaimedFileContext). A
 		// failure here loses nothing: the next checkpoint backfills it.
-		if reclaimedBytes > 0 && runCtx.Err() == nil {
+		if res.ReclaimedBytes > 0 && runCtx.Err() == nil {
 			_, _, _ = s.passiveBackfill(runCtx)
 		}
 		return nil
 	})
 	if err != nil {
-		return 0, 0, err
+		return IncrementalVacuumSliceResult{}, err
 	}
-	return reclaimedBytes, remainingFreeBytes, nil
+	return res, nil
 }
 
 // boundIncrementalVacuumWAL keeps a slice from adding frames to a log over
@@ -404,19 +451,19 @@ func (s *Store) boundIncrementalVacuumWAL(ctx, runCtx context.Context) error {
 
 // incrementalVacuumSlice runs the slice's statement on the writer connection
 // under a briefly acquired writeMu.
-func (s *Store) incrementalVacuumSlice(ctx, runCtx context.Context, maxPages int) (reclaimedBytes, remainingFreeBytes int64, err error) {
+func (s *Store) incrementalVacuumSlice(ctx, runCtx context.Context, maxPages int, minFreeBytes int64) (IncrementalVacuumSliceResult, error) {
 	if hook := incrementalVacuumBeforeSliceLock; hook != nil {
 		hook()
 	}
 	if err := s.lockWriterForReclaim(ctx, runCtx); err != nil {
-		return 0, 0, err
+		return IncrementalVacuumSliceResult{}, err
 	}
 	defer s.writeMu.Unlock()
 	if s.bulkConn != nil {
-		return 0, 0, incrementalVacuumBusy("bulk writer pinned")
+		return IncrementalVacuumSliceResult{}, incrementalVacuumBusy("bulk writer pinned")
 	}
 	if s.writeWanted() || s.buildLaneBusy() {
-		return 0, 0, incrementalVacuumBusy("writer wanted")
+		return IncrementalVacuumSliceResult{}, incrementalVacuumBusy("writer wanted")
 	}
 	// The budget step ran before the writer was held, so an ordinary commit
 	// may have grown the log since. Decide again on the live log, under the
@@ -424,22 +471,30 @@ func (s *Store) incrementalVacuumSlice(ctx, runCtx context.Context, maxPages int
 	walPath := s.dbPath + "-wal"
 	if s.walOwnedByReclaim(walPath) {
 		s.wakeWALReclaimForBound()
-		return 0, 0, incrementalVacuumBusy("wal owned by reclaim")
+		return IncrementalVacuumSliceResult{}, incrementalVacuumBusy("wal owned by reclaim")
 	}
 	if max(s.retirementLogBytes(), s.observedWALFileSize(walPath)) > incrementalVacuumWALBudgetBytes {
-		return 0, 0, incrementalVacuumBusy("wal budget exceeded")
+		return IncrementalVacuumSliceResult{}, incrementalVacuumBusy("wal budget exceeded")
 	}
 	conn, err := s.writerDB.Conn(runCtx)
 	if err != nil {
-		return 0, 0, classifyIncrementalVacuumErr(ctx, runCtx, false, "writer connection", err)
+		return IncrementalVacuumSliceResult{}, classifyIncrementalVacuumErr(ctx, runCtx, false, "writer connection", err)
 	}
 	defer conn.Close()
 	pageSize, beforeTotalPages, beforeFreePages, err := pageCounts(runCtx, conn)
 	if err != nil {
-		return 0, 0, classifyIncrementalVacuumErr(ctx, runCtx, false, "page counts", err)
+		return IncrementalVacuumSliceResult{}, classifyIncrementalVacuumErr(ctx, runCtx, false, "page counts", err)
 	}
-	if beforeFreePages == 0 {
-		return 0, 0, nil
+	if beforeFreePages == 0 || (minFreeBytes > 0 && beforeFreePages*pageSize <= minFreeBytes) {
+		return IncrementalVacuumSliceResult{
+			PageSize:           pageSize,
+			BeforeTotalPages:   beforeTotalPages,
+			BeforeFreePages:    beforeFreePages,
+			AfterTotalPages:    beforeTotalPages,
+			AfterFreePages:     beforeFreePages,
+			ReclaimedBytes:     0,
+			RemainingFreeBytes: beforeFreePages * pageSize,
+		}, nil
 	}
 	stmtCtx, cancelStmt := context.WithCancel(runCtx)
 	stopWatch, yielded := s.cancelOnEditCycle(cancelStmt)
@@ -448,9 +503,9 @@ func (s *Store) incrementalVacuumSlice(ctx, runCtx context.Context, maxPages int
 	cancelStmt()
 	if execErr != nil {
 		if ctx.Err() == nil && (runCtx.Err() != nil || yielded.Load() || isSQLiteBusyErr(execErr)) {
-			return 0, 0, fmt.Errorf("%w: %s: preempted or yielded: %w", ErrMaintenanceBusy, maintenanceIncrementalVacuum, execErr)
+			return IncrementalVacuumSliceResult{}, fmt.Errorf("%w: %s: preempted or yielded: %w", ErrMaintenanceBusy, maintenanceIncrementalVacuum, execErr)
 		}
-		return 0, 0, execErr
+		return IncrementalVacuumSliceResult{}, execErr
 	}
 	// The slice committed. Read the result on a budget of its own, so a
 	// pre-emption landing right now cannot discard what it reclaimed.
@@ -458,9 +513,17 @@ func (s *Store) incrementalVacuumSlice(ctx, runCtx context.Context, maxPages int
 	defer cancelStats()
 	_, afterTotalPages, afterFreePages, err := pageCounts(statsCtx, conn)
 	if err != nil {
-		return 0, 0, err
+		return IncrementalVacuumSliceResult{}, err
 	}
-	return max(0, (beforeTotalPages-afterTotalPages)*pageSize), afterFreePages * pageSize, nil
+	return IncrementalVacuumSliceResult{
+		PageSize:           pageSize,
+		BeforeTotalPages:   beforeTotalPages,
+		BeforeFreePages:    beforeFreePages,
+		AfterTotalPages:    afterTotalPages,
+		AfterFreePages:     afterFreePages,
+		ReclaimedBytes:     max(0, (beforeTotalPages-afterTotalPages)*pageSize),
+		RemainingFreeBytes: afterFreePages * pageSize,
+	}, nil
 }
 
 // pageCounts reads page_size, page_count and freelist_count on one connection.
