@@ -56,9 +56,7 @@ func TestAwaitRouteSettledWaitsForTheBaseAfterTheRoute(t *testing.T) {
 
 // A coherent route settles at once; an unknown checkout does not wait.
 func TestAwaitCheckoutRouteSettledReadsTheCatalogRoute(t *testing.T) {
-	f := newCoordinatorFixture(t)
-	c := f.coordinator(t, CheckoutCoordinatorConfig{})
-	l := &CheckoutLifecycle{catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+	f, _, l := newCheckoutMutationFixture(t)
 	start := time.Now()
 	require.True(t, l.AwaitCheckoutRouteSettled(t.Context(), f.checkoutID))
 	require.Less(t, time.Since(start), checkoutRouteSettleWait)
