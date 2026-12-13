@@ -201,6 +201,63 @@ func TestDispatcher_LoadingRepo_WinsOverRouterArm(t *testing.T) {
 	assert.Equal(t, "repo_loading", data["error_code"])
 }
 
+// TestDispatcher_RebuildingRepo_AnswersRepoRebuilding checks every door a
+// rebuilding repository answers through names its own rebuild and progress,
+// never warmup's, and never tells the caller to re-track.
+func TestDispatcher_RebuildingRepo_AnswersRepoRebuilding(t *testing.T) {
+	d, mi, _, loading := loadingDispatcherSetup(t)
+	mi.StartRepoLoad(loading)
+	rebuild := mi.BeginRepoRebuild(loading)
+	require.NotNil(t, rebuild)
+	rebuild.Report("parsing", 40, 160)
+	sess := &daemon.Session{ID: "sess_rebuilding", CWD: loading}
+
+	data := errorData(t, dispatchJSON(t, d, sess,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_symbols","arguments":{"query":"LoadProbe"}}}`))
+	assert.Equal(t, "repo_rebuilding", data["error_code"])
+	assert.Equal(t, true, data["retryable"])
+	assert.Equal(t, loading, data["repo_path"])
+	assert.Equal(t, "rebuilding", data["state"])
+	assert.Equal(t, "parsing", data["phase"])
+	assert.EqualValues(t, 25, data["percent"])
+	assert.EqualValues(t, 40, data["files_done"])
+	assert.EqualValues(t, 160, data["files_total"])
+	suggestion, _ := data["suggestion"].(string)
+	assert.Contains(t, suggestion, "Do not re-track")
+	assert.NotContains(t, suggestion, "gortex track")
+
+	text := toolResultText(t, dispatchJSON(t, d, sess,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"index_health","arguments":{}}}`))
+	var health struct {
+		Status  string           `json:"status"`
+		Phase   string           `json:"phase"`
+		Percent int              `json:"percent"`
+		Repos   []map[string]any `json:"repos"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(text), &health))
+	assert.Equal(t, "loading", health.Status, "older clients keep reading a loading status")
+	assert.Equal(t, "parsing", health.Phase)
+	assert.Equal(t, 25, health.Percent)
+	require.Len(t, health.Repos, 1)
+	assert.Equal(t, "rebuilding", health.Repos[0]["state"])
+	assert.EqualValues(t, 160, health.Repos[0]["files_total"])
+
+	path, err := json.Marshal(loading)
+	require.NoError(t, err)
+	text = toolResultText(t, dispatchJSON(t, d, sess,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_admin","arguments":{"operation":"track","path":`+string(path)+`}}}`))
+	assert.Contains(t, text, "already_configured")
+	assert.Contains(t, text, "parsing")
+
+	parsed := dispatchJSON(t, d, sess, `{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}`)
+	result, ok := parsed["result"].(map[string]any)
+	require.True(t, ok, "rebuilding discovery must succeed: %v", parsed)
+	instr, _ := result["instructions"].(string)
+	assert.Contains(t, instr, "being rebuilt (parsing, 25%)")
+	assert.Contains(t, instr, "repo_rebuilding")
+	assert.NotContains(t, instr, "gortex track")
+}
+
 func TestDispatcher_FailedRepo_ReturnsRepoUnavailable(t *testing.T) {
 	d, mi, _, loading := loadingDispatcherSetup(t)
 	mi.StartRepoLoad(loading)
