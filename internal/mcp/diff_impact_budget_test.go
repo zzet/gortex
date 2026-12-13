@@ -120,7 +120,7 @@ func multiFileDiffRepo(t *testing.T, n int, withCallers bool) (string, []string)
 	run("tag", "base-ref")
 
 	for i, rel := range files {
-		write(rel, fmt.Sprintf("package pkg\n\nfunc Fn%d() int {\n\tv := %d\n\treturn v\n}\n", i+1, i+10))
+		write(rel, fmt.Sprintf("package pkg\n\nfunc Fn%d() int {\n\treturn %d\n}\n", i+1, i+10))
 	}
 	run("add", ".")
 	run("commit", "-m", "change")
@@ -144,7 +144,7 @@ func hubDiffRepo(t *testing.T, callerCount int) string {
 	run("commit", "-m", "base")
 	run("tag", "base-ref")
 
-	write("pkg/hub.go", "package pkg\n\nfunc Hub() int {\n\tv := 2\n\treturn v\n}\n")
+	write("pkg/hub.go", "package pkg\n\nfunc Hub() int {\n\treturn 2\n}\n")
 	run("add", ".")
 	run("commit", "-m", "change")
 	return dir
