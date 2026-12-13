@@ -841,6 +841,7 @@ func TestCall_LegacyDefaultDoesNotTriggerExplicitJSON(t *testing.T) {
 		name     string
 		tool     string
 		jsonArg  string
+		extraArg []string
 		legacy   bool
 		daemonJS string
 		checkOut func(t *testing.T, raw []byte)
@@ -891,6 +892,17 @@ func TestCall_LegacyDefaultDoesNotTriggerExplicitJSON(t *testing.T) {
 				require.Equal(t, exploreTaskMarkdown, envelope["text"])
 			},
 		},
+		{
+			name:     "find_usages --arg format=mermaid is overwritten with format:json and default-format meta (main behavior)",
+			tool:     "find_usages",
+			extraArg: []string{"id=pkg/foo.go::Bar", "format=mermaid"},
+			daemonJS: `{"nodes":[]}`,
+			checkOut: func(t *testing.T, raw []byte) {
+				var obj map[string]any
+				require.NoError(t, json.Unmarshal(raw, &obj))
+				require.Contains(t, obj, "nodes")
+			},
+		},
 	}
 
 	for _, tc := range legacyDefaults {
@@ -910,6 +922,7 @@ func TestCall_LegacyDefaultDoesNotTriggerExplicitJSON(t *testing.T) {
 			cmd, buf := newCallTestCmd(t)
 			callLegacy = tc.legacy
 			callJSON = tc.jsonArg
+			callArgs = tc.extraArg
 			require.NoError(t, runCall(cmd, []string{tc.tool}))
 			require.Equal(t, "json", gotArgs["format"], "legacy CLI must still forward default format:json")
 			require.True(t, gotDefaultMeta, "unflagged legacy call must mark format:json as CLI default")
@@ -968,6 +981,62 @@ func TestCall_LegacyDefaultDoesNotTriggerExplicitJSON(t *testing.T) {
 		require.NoError(t, runCall(cmd, []string{"explore"}))
 		require.Equal(t, "json", gotArgs["format"])
 		require.False(t, gotDefaultMeta, "caller-supplied format:json must NOT set default-format meta")
+	})
+}
+
+func TestCall_LegacyDefaultFormatMetaOverRealClosure(t *testing.T) {
+	repo := t.TempDir()
+	stub := startStubDaemon(t, []string{repo})
+	stub.mu.Lock()
+	stub.mcpResult = json.RawMessage(`{"ok":true}`)
+	stub.mu.Unlock()
+
+	t.Run("unflagged legacy call sends gortex_default_format meta over real relay", func(t *testing.T) {
+		cmd, _ := newCallTestCmd(t)
+		callIndex = repo
+		callLegacy = true
+		callJSON = `{"task":"retry backoff"}`
+		require.NoError(t, runCall(cmd, []string{"explore"}))
+
+		stub.mu.Lock()
+		tool, args, meta := stub.lastTool, stub.lastArgs, stub.lastMeta
+		stub.mu.Unlock()
+		require.Equal(t, "explore", tool)
+		require.Equal(t, "json", args["format"])
+		require.Equal(t, true, meta[gortexmcp.MetaKeyDefaultFormat],
+			"real callDaemonTool closure must send gortex_default_format meta on unflagged legacy call")
+	})
+
+	t.Run("explicit --format json omits gortex_default_format meta over real relay", func(t *testing.T) {
+		cmd, _ := newCallTestCmd(t)
+		callIndex = repo
+		callLegacy = true
+		callJSON = `{"task":"retry backoff"}`
+		cmd.Flags().StringVar(&callFormat, "format", "json", "")
+		require.NoError(t, cmd.Flags().Set("format", "json"))
+		require.NoError(t, runCall(cmd, []string{"explore"}))
+
+		stub.mu.Lock()
+		tool, args, meta := stub.lastTool, stub.lastArgs, stub.lastMeta
+		stub.mu.Unlock()
+		require.Equal(t, "explore", tool)
+		require.Equal(t, "json", args["format"])
+		require.NotContains(t, meta, gortexmcp.MetaKeyDefaultFormat)
+	})
+
+	t.Run("caller-supplied format:json omits gortex_default_format meta over real relay", func(t *testing.T) {
+		cmd, _ := newCallTestCmd(t)
+		callIndex = repo
+		callLegacy = true
+		callJSON = `{"task":"retry backoff","format":"json"}`
+		require.NoError(t, runCall(cmd, []string{"explore"}))
+
+		stub.mu.Lock()
+		tool, args, meta := stub.lastTool, stub.lastArgs, stub.lastMeta
+		stub.mu.Unlock()
+		require.Equal(t, "explore", tool)
+		require.Equal(t, "json", args["format"])
+		require.NotContains(t, meta, gortexmcp.MetaKeyDefaultFormat)
 	})
 }
 

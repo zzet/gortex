@@ -68,8 +68,9 @@ Use --dry to print the lowered argument object and the target tool without
 calling the daemon (works with no daemon running). Use --format to pick the
 wire format the tool renders (json|gcx|toon|text). --format json always prints
 parseable JSON: a tool that answers in prose is wrapped as
-{"tool":…,"format":"text","text":…}. An explicit --format json also prints
-repository loading refusals as JSON on stderr and exits with status 75.
+{"tool":…,"format":"text","text":…}. An explicit --format json (or a
+caller-supplied format:"json" / output.format:"json") also prints repository
+loading refusals as JSON on stderr and exits with status 75.
 
 When <tool> is one of the compact public tool names, this command automatically
 selects the compact surface for that connection and accepts the exact MCP
