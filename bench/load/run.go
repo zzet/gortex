@@ -16,6 +16,8 @@ import (
 type runOptions struct {
 	PairedOwnACKTransactions bool
 	RetainReadSourceFailures bool
+	RetainResponseBodies     bool
+	ResponseBodyLimitMiB     int
 	NightlySeed              string
 	EditACKMode              string
 	Binary                   string
@@ -74,6 +76,8 @@ func parseRun(args []string) (runOptions, error) {
 	f.BoolVar(&o.LosslessEditProbeEvidence, "lossless-edit-probe-evidence", false, "retain exact RPC payloads in bounded edit-gate evidence")
 	f.IntVar(&o.EditProbeRawLimitMiB, "edit-probe-raw-limit-mib", 0, "edit-and-probe per-edit raw evidence cap in MiB, 16..256; 0 selects 16, or 64 with --lossless-edit-probe-evidence")
 	f.BoolVar(&o.RetainReadSourceFailures, "retain-read-source-failures", false, "opt-in private bounded raw wire evidence for failed read.source attempts")
+	f.BoolVar(&o.RetainResponseBodies, "retain-response-bodies", false, "diagnosis only, never a gate run: keep every workload call's arguments and response body, bounded, in <out>.bodies.jsonl (private: may hold source code)")
+	f.IntVar(&o.ResponseBodyLimitMiB, "response-body-limit-mib", 0, "total cap for --retain-response-bodies in MiB, 1..1024; 0 selects 64")
 	f.BoolVar(&o.EditWaitCoChange, "edit-wait-cochange", false, "six-repository edit-and-probe setup: wait for the daemon's startup co-change mine to settle before the analysis gates; either ACK policy")
 	bindMemoryFlags(f, &o)
 	bindChurnFlags(f, &o.Churn)
@@ -87,7 +91,7 @@ func parseRun(args []string) (runOptions, error) {
 		return o, errors.New("--edit-repos must be positive")
 	}
 	o.editProbeBaseline = o.EditProbeRole == "baseline"
-	return o, errors.Join(validateRunOptions(o), validateMemoryOptions(o), o.Churn.validate(o.Scenario, o.Worktrees, o.Editors, o.WorktreeSteps))
+	return o, errors.Join(validateRunOptions(o), validateResponseBodyOptions(o), validateMemoryOptions(o), o.Churn.validate(o.Scenario, o.Worktrees, o.Editors, o.WorktreeSteps))
 }
 
 func bindRunFlags(f *flag.FlagSet, o *runOptions) {
@@ -355,6 +359,12 @@ func runCommand(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	bodies, err := startResponseBodyCapture(o)
+	if err != nil {
+		return err
+	}
+	defer bodies.finish()
+	ctx = withResponseBodies(ctx, bodies)
 	scenarios, _ := selectedScenarios(o)
 	for _, scenario := range scenarios {
 		phase, sweep, artifacts, crashes, version, err := runPhase(ctx, o, scenario, corpora, group, outputRoot)
@@ -364,6 +374,7 @@ func runCommand(ctx context.Context, args []string) error {
 			break
 		}
 	}
+	finishResponseBodies(&report, bodies)
 	if err := finishReport(&report, len(scenarios)); err != nil {
 		return err
 	}

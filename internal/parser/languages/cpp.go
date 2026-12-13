@@ -121,7 +121,9 @@ func NewCppExtractor() *CppExtractor {
 
 func (e *CppExtractor) Language() string { return "cpp" }
 func (e *CppExtractor) Extensions() []string {
-	return []string{".cpp", ".cc", ".cxx", ".hpp", ".hxx", ".C", ".H"}
+	// Metal Shading Language is C++14-based, so .metal sources share the
+	// C++ grammar and extractor.
+	return []string{".cpp", ".cc", ".cxx", ".hpp", ".hxx", ".C", ".H", ".metal"}
 }
 
 // --- Deferred call buffer ----------------------------------------

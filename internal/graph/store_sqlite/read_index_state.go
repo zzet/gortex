@@ -126,3 +126,62 @@ func isMissingTableErr(err error) bool {
 func isMissingColumnErr(err error, column string) bool {
 	return err != nil && strings.Contains(err.Error(), "no such column: "+column)
 }
+
+// ReadRepoWorkOutstanding opens the store at path read-only, the same way
+// ReadRepoIndexStates does, and returns generation zero's work-outstanding
+// records keyed by repo_prefix (the workspace record under the empty key). A
+// read-only status command needs them beside the freshness rows: a repository
+// whose re-track never published, or whose deferred passes never ran, still
+// has a freshness row and would otherwise read as indexed.
+//
+// No store file and a store that predates the table both mean "nothing
+// outstanding" and yield an empty map with a nil error; every other failure is
+// returned.
+func ReadRepoWorkOutstanding(path string) (map[string][]graph.RepoWork, error) {
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return map[string][]graph.RepoWork{}, nil
+		}
+		return nil, fmt.Errorf("stat sqlite store %q: %w", path, err)
+	}
+	dsn := path + "?_pragma=busy_timeout(2000)&_pragma=query_only(1)"
+	db, err := openSQLiteStoreDB(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite store %q: %w", path, err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	rows, err := db.Query(`
+SELECT repo_prefix, kind, phase, passes, started_at, attempts
+  FROM repo_work_outstanding WHERE view_gen = ?`, RepoIndexStateBaseViewGen)
+	if err != nil {
+		if isMissingTableErr(err) {
+			return map[string][]graph.RepoWork{}, nil
+		}
+		return nil, fmt.Errorf("read repo_work_outstanding from %q: %w", path, err)
+	}
+	defer rows.Close()
+
+	out := map[string][]graph.RepoWork{}
+	for rows.Next() {
+		var (
+			w      graph.RepoWork
+			kind   string
+			passes string
+		)
+		if err := rows.Scan(&w.RepoPrefix, &kind, &w.Phase, &passes, &w.StartedAt, &w.Attempts); err != nil {
+			return nil, fmt.Errorf("scan repo_work_outstanding: %w", err)
+		}
+		w.Kind = graph.RepoWorkKind(kind)
+		w.Passes = decodeRepoWorkPasses(passes)
+		out[w.RepoPrefix] = append(out[w.RepoPrefix], w)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate repo_work_outstanding: %w", err)
+	}
+	for prefix := range out {
+		sortRepoWork(out[prefix])
+	}
+	return out, nil
+}

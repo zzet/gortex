@@ -391,6 +391,20 @@ func TestUntrackReportsADemotion(t *testing.T) {
 		"[gortex] demoted /repo/wt to its family's automatic lane (via daemon)")
 }
 
+func TestUntrackReportsAPendingCleanup(t *testing.T) {
+	orig := untrackDaemonTool
+	t.Cleanup(func() { untrackDaemonTool = orig })
+	t.Cleanup(func() { untrackConfirm, untrackFormat = false, "text" })
+	untrackConfirm, untrackFormat = true, "text"
+	untrackDaemonTool = func(_, _ string, _ map[string]any) (json.RawMessage, error) {
+		return json.RawMessage(`{"status":"untracking","plan":"forget","prefix":"repo","pending":true,"nodes_removed":0,"edges_removed":0}`), nil
+	}
+	cmd, buf := newCheckoutsTestCmd(t)
+	require.NoError(t, untrackViaDaemon(cmd, buf, ".", "/repo"))
+	require.Contains(t, buf.String(), "untrack of /repo accepted (via daemon); cleanup still running")
+	require.NotContains(t, buf.String(), "[gortex] untracked /repo")
+}
+
 func TestUntrackReportsAnAlreadyAutomaticCheckout(t *testing.T) {
 	orig := untrackDaemonTool
 	t.Cleanup(func() { untrackDaemonTool = orig })

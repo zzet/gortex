@@ -24,6 +24,9 @@ type canonicalSummarySource struct {
 	bytes                               []byte
 	registry                            *projectionSnapshot
 	metadataTimeoutRegistry             *projectionSnapshot // observation awaiting an indexed content check
+	// nodes are the definitions already parsed from bytes when a routed view
+	// supplied the proof. Nil means they are parsed only if they are needed.
+	nodes []*graph.Node
 }
 
 // canonicalSummaryDefinitions supplies only file definitions when a checked
@@ -42,11 +45,18 @@ func (s *Server) canonicalSummaryDefinitions(ctx context.Context, graphPath stri
 	if !ok {
 		return nil
 	}
-	projection := checkedSummaryProjection(ctx, idx, proof)
-	if projection == nil || !s.canonicalSummaryBytesHold(ctx, proof) {
+	nodes := proof.nodes
+	if nodes == nil {
+		projection := checkedSummaryProjection(ctx, idx, proof)
+		if projection == nil {
+			return nil
+		}
+		nodes = projection.Nodes
+	}
+	if !s.canonicalSummaryBytesHold(ctx, proof) {
 		return nil
 	}
-	return &query.SubGraph{Nodes: projection.Nodes}
+	return &query.SubGraph{Nodes: nodes}
 }
 
 func checkedSummaryProjection(ctx context.Context, idx *indexer.Indexer, source *canonicalSummarySource) *indexer.Projection {

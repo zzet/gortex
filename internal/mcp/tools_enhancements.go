@@ -230,9 +230,10 @@ func (s *Server) registerEnhancementTools() {
 		mcp.NewTool("batch_edit",
 			mcp.WithDescription("Atomically applies a dependency-ordered edit set. Every guard and replacement is evaluated against one locked snapshot before any file is written; a commit failure restores all touched files. The durable transaction receipt survives response loss and daemon restart. Set transaction_id to recover if no reply arrives (else use the returned ID). Omit edits to query status; replay the same ID and edits only to recover. Each edit is one of four operations selected by `op`:\n  • edit_symbol (default): {id, old_source, new_source} — replace a fragment inside a symbol's body.\n  • edit_file: {op:\"edit_file\", path, old_string, new_string, replace_all?} — replace a string in any file (imports, config, comments).\n  • move_file: {op:\"move_file\", source, destination, expected_sha256?} — move one regular file without overwriting the destination.\n  • delete_file: {op:\"delete_file\", path, expected_sha256?} — delete one regular file.\nPass `edits` as a JSON array of objects (a JSON-encoded string is accepted for compatibility)."),
 			mcp.WithArray("edits",
-				mcp.Description("Edit operations. Required for execution; omit only when querying an existing transaction. Each item is an edit_symbol, edit_file, move_file, or delete_file object selected by `op`."),
+				mcp.Description("Required for execution; omit to query transaction status."),
 				mcp.Items(batchEditItemsSchema()),
 			),
+			batchEvidenceOption(),
 			mcp.WithString("transaction_id", mcp.Description("Optional idempotency key: set it if you may lose the reply, else use the returned ID.")),
 			mcp.WithBoolean("status_only", mcp.Description("Read-only transaction status. Edits may also simply be omitted.")),
 			mcp.WithBoolean("dry_run", mcp.Description("Return the dependency-ordered plan without applying changes")),
@@ -3188,28 +3189,56 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		fileMap[fp] = append(fileMap[fp], sym)
 	}
 
-	// Compute per-file risk
+	// Compute per-file risk under one shared call-level impact budget so total
+	// impact time stays bounded instead of renewing 3 s per changed file.
+	filePaths := make([]string, 0, len(fileMap))
+	for fp := range fileMap {
+		filePaths = append(filePaths, fp)
+	}
+	sort.Strings(filePaths)
+
+	impactCtx, cancelImpact := withDiffImpactBudget(ctx, s.diffImpactBudgetCap())
+	defer cancelImpact()
+
 	var groups []diffFileGroup
-	for fp, syms := range fileMap {
+	complete := true
+	hasUnknown := false
+	for _, fp := range filePaths {
 		if err := ctx.Err(); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		// Compute risk based on blast radius of symbols in this file
-		symbolIDs := make([]string, len(syms))
-		for i, sym := range syms {
-			symbolIDs[i] = sym.ID
+		syms := fileMap[fp]
+		risk := riskUnknown
+		if impactCtx.Err() != nil {
+			complete = false
+			hasUnknown = true
+		} else {
+			// Compute risk based on blast radius of symbols in this file
+			symbolIDs := make([]string, len(syms))
+			for i, sym := range syms {
+				symbolIDs[i] = sym.ID
+			}
+			impact, walkComplete := diffImpactWithinBudget(impactCtx, reader, symbolIDs, communities, processes)
+			if !walkComplete {
+				complete = false
+			}
+			if impact == nil {
+				hasUnknown = true
+			} else {
+				risk = string(impact.Risk)
+			}
 		}
-		impact := diffImpactContext(ctx, reader, symbolIDs, communities, processes)
 
 		groups = append(groups, diffFileGroup{
 			FilePath: fp,
-			Risk:     string(impact.Risk),
+			Risk:     risk,
 			Symbols:  syms,
 		})
 	}
 
-	// Sort by risk (CRITICAL > HIGH > MEDIUM > LOW)
-	riskOrder := map[string]int{"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+	// Sort by risk (CRITICAL > HIGH > MEDIUM > UNKNOWN > LOW) so unscored
+	// files are not dropped first by the 50-symbol cap.
+	riskOrder := map[string]int{"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, riskUnknown: 3, "LOW": 4}
 	sort.Slice(groups, func(i, j int) bool {
 		ri := riskOrder[groups[i].Risk]
 		rj := riskOrder[groups[j].Risk]
@@ -3258,6 +3287,11 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		if truncated {
 			fmt.Fprintf(&b, "... truncated (%d total symbols)\n", totalSymbols)
 		}
+		if hasUnknown {
+			b.WriteString("incomplete: impact budget exhausted; unscored files marked UNKNOWN\n")
+		} else if !complete {
+			b.WriteString("incomplete: impact walk truncated; partial risks are lower bounds\n")
+		}
 		return mcp.NewToolResultText(b.String()), nil
 	}
 
@@ -3266,6 +3300,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		"total_symbols": totalSymbols,
 		"total_files":   len(groups),
 		"truncated":     truncated,
+		"complete":      complete,
 	})
 }
 
@@ -4215,6 +4250,10 @@ type batchEditResult struct {
 	// CRLF<->LF-tolerant fallback and the replacement was written with the
 	// file's own line terminators.
 	EOLNormalized bool `json:"eol_normalized,omitempty"`
+	// ErrorCode and Retriable type a failed item whose target an earlier edit
+	// is still publishing; ReindexReceipt then names that edit.
+	ErrorCode ErrorCode `json:"error_code,omitempty"`
+	Retriable bool      `json:"retriable,omitempty"`
 }
 
 // batchEditItemsSchema is the JSON Schema for one batch_edit item: a

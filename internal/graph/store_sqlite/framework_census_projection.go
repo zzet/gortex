@@ -48,9 +48,11 @@ var frameworkCensusMetaKeys = [...]struct {
 }
 
 // FrameworkCensusEdgesSeq keeps the full metadata blob cursor-local and emits
-// only the identity and scalar keys consumed by framework admission. No store
-// re-entry occurs while the read cursor is open; framework passes exact-refetch
-// their selected identities only after this sequence has closed.
+// only the identity and scalar keys consumed by framework admission. Default
+// handles keep a single-statement snapshot per kind; a handle bound through
+// BindAnalysisPages reads page by page (edgeKindPages) and yields a page only
+// after its cursor has closed. Framework passes exact-refetch their selected
+// identities only after this sequence has closed.
 func (s *Store) FrameworkCensusEdgesSeq(kinds ...graph.EdgeKind) iter.Seq[graph.FrameworkCensusEdge] {
 	uniq, _ := aggDedupeEdgeKinds(kinds)
 	return func(yield func(graph.FrameworkCensusEdge) bool) {
@@ -67,15 +69,49 @@ func (s *Store) scanFrameworkCensusKind(
 	yield func(graph.FrameworkCensusEdge) bool,
 ) bool {
 	withMeta := kind != graph.EdgeAnnotated
-	query := `SELECT from_id, to_id, file_path, line`
+	cols := `from_id, to_id, file_path, line`
 	if withMeta {
-		query += `, meta`
+		cols += `, meta`
 	}
-	query += `
-FROM edges INDEXED BY edges_by_kind
-WHERE kind = ? AND view_gen = ?
-ORDER BY id`
-	rows, err := s.db.Query(query, string(kind), s.viewGen)
+	if s.analysisPaged {
+		// Kind first whatever the generation, as the census always read; each
+		// page's metadata is decoded while its cursor is open and the rows are
+		// yielded after it closes.
+		return pageEdgesOfKind(s, kind, true, cols, func(row *analysisEdgePageScanner) (graph.FrameworkCensusEdge, bool, error) {
+			out := graph.FrameworkCensusEdge{EdgeIdentity: graph.EdgeIdentity{Kind: kind}}
+			if !withMeta {
+				return out, true, row.Scan(&out.From, &out.To, &out.FilePath, &out.Line)
+			}
+			var meta sql.RawBytes
+			if err := row.Scan(&out.From, &out.To, &out.FilePath, &out.Line, &meta); err != nil {
+				return out, false, err
+			}
+			return out, true, decodeFrameworkCensusMeta(kind, meta, &out)
+		}, yield)
+	}
+	buildQuery := func(src, genPred string) string {
+		return `SELECT ` + cols + ` FROM ` + src + ` WHERE kind = ? AND ` + genPred + ` = ? ORDER BY id`
+	}
+	var rows *sql.Rows
+	var err error
+	if s.kindGenerationIndexPresent() {
+		rows, err = s.db.Query(buildQuery(`edges INDEXED BY `+edgesByKindGenerationIndexName, `view_gen`), string(kind), s.viewGen)
+		if isNoSuchIndexErr(err) {
+			s.forgetKindGenerationIndex()
+			rows, err = nil, nil
+		}
+	}
+	if rows == nil && err == nil {
+		source := `edges`
+		hinted := s.edgeKindIndexPresent()
+		if hinted {
+			source += ` INDEXED BY ` + edgesByKindIndexName
+		}
+		rows, err = s.db.Query(buildQuery(source, `+view_gen`), string(kind), s.viewGen)
+		if isNoSuchIndexErr(err) && hinted {
+			rows, err = s.db.Query(buildQuery(`edges`, `+view_gen`), string(kind), s.viewGen)
+		}
+	}
 	if err != nil {
 		panicOnFatal(err)
 		return false

@@ -37,6 +37,15 @@ func isSQLiteFullFailure(err error) bool {
 	return errors.As(err, &sqliteErr) && sqliteErr != nil && sqliteErr.Code()&0xff == 13
 }
 
+// isSQLiteIOFailure recognizes SQLITE_IOERR and its extended codes from the
+// driver. A volume that runs out of space does not always say SQLITE_FULL:
+// SQLite reports a failed truncate, sync or write as an I/O error whatever the
+// cause, so a full disk on Windows can arrive as SQLITE_IOERR_TRUNCATE.
+func isSQLiteIOFailure(err error) bool {
+	var sqliteErr *sqlite.Error
+	return errors.As(err, &sqliteErr) && sqliteErr != nil && sqliteErr.Code()&0xff == 10
+}
+
 // isSQLiteInterrupt recognizes SQLITE_INTERRUPT from the driver: a statement
 // sqlite3_interrupt stopped.
 func isSQLiteInterrupt(err error) bool {
@@ -131,8 +140,8 @@ func SafeStorageFailureReason(err error) string {
 //     and a volume that really is full says so again — with no cancellation
 //     over it — on the very next pass;
 //   - anything that already carries a *StorageError has been classified by
-//     the write gate (panicOnFatal wraps SQLITE_FULL and sealed-generation
-//     refusals there) and is passed through unchanged;
+//     the write gate (panicOnFatal wraps SQLITE_FULL, SQLITE_IOERR and
+//     sealed-generation refusals there) and is passed through unchanged;
 //   - anything else that unwraps to a driver error is the storage layer
 //     speaking — SQLITE_FULL on a volume with no space, SQLITE_IOERR on a
 //     failing disk, SQLITE_CORRUPT on a damaged database — and is wrapped so

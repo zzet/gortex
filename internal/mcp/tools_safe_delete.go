@@ -101,6 +101,12 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 
 	node := g.GetNode(id)
 	if node == nil {
+		var refusal *mcp.CallToolResult
+		if node, refusal = s.pendingReferenceTarget(ctx, id, "delete"); refusal != nil {
+			return refusal, nil
+		}
+	}
+	if node == nil {
 		return mcp.NewToolResultError("symbol not found: " + id), nil
 	}
 	if node.StartLine == 0 || node.EndLine == 0 {
