@@ -899,9 +899,10 @@ const (
 // batch's existing terminal authority. Journal/backup metadata never enters
 // this boundary. Batch observation belongs exclusively to forward I/O.
 type sourceMutationOperation struct {
-	kind        sourceMutationOperationKind
-	observation *mutationCommitRecord
-	projection  *preparedFileProjection
+	kind              sourceMutationOperationKind
+	observation       *mutationCommitRecord
+	projection        *preparedFileProjection
+	expectedBeforeSHA string
 }
 
 // commitFileMutation is the single guarded disk-commit primitive for the
@@ -1001,6 +1002,11 @@ func (s *Server) commitFileMutation(
 		record.markNotApplied(err)
 		return record, fmt.Errorf("%w: %w", errMutationNotApplied, err)
 	}
+	if view := requestViewFromContext(ctx); view != nil && view.sourceDryRun {
+		err := fmt.Errorf("%w: dry-run view cannot commit bytes to disk", errMutationNotApplied)
+		record.markNotApplied(err)
+		return record, err
+	}
 	if !mutationPathAdmitted(ctx, pathkey.MutationKey(absPath)) {
 		err := fmt.Errorf("%w: source path is not held for mutation", errMutationNotApplied)
 		record.markNotApplied(err)
@@ -1018,6 +1024,14 @@ func (s *Server) commitFileMutation(
 	// refusal names the encoding and the re-encode escape hatch.
 	if !remove {
 		if err := guardUTF16SourceWrite(tool, relPath, absPath); err != nil {
+			record.markNotApplied(err)
+			return record, err
+		}
+	}
+	if !remove && len(operations) == 1 && operations[0].expectedBeforeSHA != "" {
+		current, readErr := s.readFileWithinRepo(ctx, absPath)
+		if readErr != nil || gitBlobSHA(current) != operations[0].expectedBeforeSHA {
+			err := fmt.Errorf("%w: %s", errMutationNotApplied, errBaseSHADrift)
 			record.markNotApplied(err)
 			return record, err
 		}

@@ -5,10 +5,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/semantic"
@@ -23,90 +25,13 @@ func byteFixtureIncarnation(t *testing.T, f *coordinatorFixture) string {
 	return row.Incarnation
 }
 
-// A byte anchor needs actual unchanged HEAD file evidence. Unsupported
-// filesystems retain ordinary sampled admission; exercise that path rather
-// than pretending a certificate exists or skipping the mutation contract.
-func byteFixtureSupportsAuthorityOrChecksFallback(t *testing.T, f *coordinatorFixture, c *CheckoutCoordinator, l *CheckoutLifecycle) bool {
-	t.Helper()
-	if c.sampler.CaptureHeadEvidence().Usable() {
-		return true
-	}
-	before := f.route()
-	path := filepath.Join(f.worktree, "helper.go")
-	original, err := os.ReadFile(path)
-	require.NoError(t, err)
-	primaryPath := filepath.Join(f.primary, "helper.go")
-	primary, err := os.ReadFile(primaryPath)
-	require.NoError(t, err)
-	held := f.leases.Held()
-	func() {
-		attempt, finish, ok := c.beginByteMutationAttempt(t.Context())
-		require.True(t, ok)
-		defer finish()
-		m, err := l.BeginCheckoutByteMutation(t.Context(), f.checkoutID, f.worktree, byteFixtureIncarnation(t, f))
-		if m != nil {
-			m.Close()
-		}
-		require.Nil(t, m)
-		require.ErrorIs(t, err, ErrCheckoutByteAnchorUnavailable)
-		require.NoError(t, attempt.Err(), "unsupported evidence must not preempt the registered attempt")
-	}()
-	require.Equal(t, before, f.route())
-	require.Equal(t, held, f.leases.Held())
-	c.byteMu.Lock()
-	demand := c.byteDemand
-	c.byteMu.Unlock()
-	require.Zero(t, demand)
-	c.mu.Lock()
-	admissions := c.sourceMutations
-	c.mu.Unlock()
-	require.Zero(t, admissions)
-	// Ordinary mutation still samples, selects the actual worktree, writes and
-	// publishes its exact ticket. No unsupported fast-path claim is made.
-	m, err := l.BeginCheckoutMutation(t.Context(), f.checkoutID, f.worktree, before.RouteEpoch)
-	require.NoError(t, err)
-	defer m.Close()
-	require.NoError(t, m.Prepare(t.Context()))
-	next := string(original) + "\n// ordinary mutation without HEAD file evidence\n"
-	builderWriteFile(t, f.worktree, "helper.go", next)
-	ticket, err := m.EnqueueRefresh(t.Context(), path)
-	require.NoError(t, err)
-	m.Close()
-	c.cycle(t.Context())
-	result := awaitCheckoutRefresh(t, ticket)
-	require.NoError(t, result.Err)
-	require.True(t, result.Reindexed)
-	disk, err := os.ReadFile(path)
-	require.NoError(t, err)
-	require.Equal(t, next, string(disk))
-	untouched, err := os.ReadFile(primaryPath)
-	require.NoError(t, err)
-	require.Equal(t, primary, untouched)
-	sample, err := c.sampler.Sample(t.Context())
-	require.NoError(t, err)
-	row, found := f.generation(f.route().DirtyGenerationID)
-	require.True(t, found)
-	require.Equal(t, sample.Fingerprint, row.LowerViewFingerprint)
-	return false
-}
-
-func TestByteMutationUnavailableEvidenceKeepsOrdinaryMutationSafe(t *testing.T) {
-	f, c, l := newCheckoutMutationFixture(t)
-	forceSampledMutationAdmission(t, f, c)
-	require.False(t, byteFixtureSupportsAuthorityOrChecksFallback(t, f, c, l))
-}
-
 func TestByteMutationHandoffDrainsAttemptAndPreservesExactTickets(t *testing.T) {
 	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
 	f, c, l := newCheckoutMutationFixture(t)
-	if !byteFixtureSupportsAuthorityOrChecksFallback(t, f, c, l) {
-		return
-	}
 	p := newMotionContextProvider(t, c)
 	old := queueCheckoutSourceEdit(t, f, l, "package fixture\nfunc FirstHelper() {}\n")
 	done := semanticMotionCycle(t, c, t.Context(), p)
 	semanticMotionReceive(t, p.started)
-	// The route is withdrawn, but its genuine accepted ancestry was protected.
 	require.Zero(t, f.route().DirtyGenerationID)
 	path := filepath.Join(f.worktree, "byte.go")
 	before := []byte("package fixture\nfunc ByteBefore() {}\n")
@@ -118,14 +43,14 @@ func TestByteMutationHandoffDrainsAttemptAndPreservesExactTickets(t *testing.T) 
 	got := make(chan admission, 1)
 	incarnation := byteFixtureIncarnation(t, f)
 	go func() {
-		m, err := l.BeginCheckoutByteHandoff(t.Context(), f.checkoutID, f.worktree, incarnation)
+		m, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, incarnation)
 		got <- admission{m, err}
 	}()
 	semanticMotionReceive(t, p.canceled)
 	assertCheckoutRefreshPending(t, old)
 	select {
 	case <-got:
-		t.Fatal("byte authority returned before canceled provider drained")
+		t.Fatal("physical authority returned before canceled provider drained")
 	default:
 	}
 	disk, err := os.ReadFile(path)
@@ -179,63 +104,388 @@ func TestByteMutationHandoffDrainsAttemptAndPreservesExactTickets(t *testing.T) 
 	require.Zero(t, demand)
 }
 
-func TestByteMutationAuthorityRefusesMotionAndRouteABA(t *testing.T) {
-	for _, kind := range []string{"disk", "route", "head", "incarnation"} {
+func TestCheckoutPhysicalMutationAdmitsActivePendingAbsentAndEpochZeroRoutes(t *testing.T) {
+	for _, kind := range []string{"active_dirty", "pending_route", "absent_route", "route_epoch_zero"} {
 		t.Run(kind, func(t *testing.T) {
 			f, c, l := newCheckoutMutationFixture(t)
-			if !byteFixtureSupportsAuthorityOrChecksFallback(t, f, c, l) {
-				return
-			}
-			m, err := l.BeginCheckoutByteMutation(t.Context(), f.checkoutID, f.worktree, byteFixtureIncarnation(t, f))
-			require.NoError(t, err)
-			defer m.Close()
-			before, err := os.ReadFile(filepath.Join(f.worktree, "helper.go"))
-			require.NoError(t, err)
+			before := f.route()
+			wantReceipt := false
 			switch kind {
-			case "disk":
-				builderWriteFile(t, f.worktree, "external.go", "package fixture\nfunc External(){}\n")
-			case "route":
-				r := f.route()
-				require.NoError(t, f.catalog.FlipCheckoutRouteSlot(t.Context(), store_sqlite.FlipCheckoutRouteSlotRequest{CheckoutID: f.checkoutID, Slot: store_sqlite.RouteSlotDirty, GenerationID: r.DirtyGenerationID, ExpectedRouteEpoch: r.RouteEpoch, State: store_sqlite.RouteActive}))
-			case "head":
-				builderGit(t, f.worktree, "checkout", "-b", "moved-byte-head")
-			case "incarnation":
-				m.checkout.Incarnation = "different-incarnation"
+			case "active_dirty":
+				wantReceipt = true
+			case "pending_route":
+				require.NoError(t, c.clearDirtySlot(t.Context(), &before))
+				require.Equal(t, store_sqlite.RoutePending, f.route().State)
+			case "absent_route":
+				require.NoError(t, f.catalog.DeleteCheckoutRoute(t.Context(), f.checkoutID))
+				_, found, err := f.catalog.GetCheckoutRoute(t.Context(), f.checkoutID)
+				require.NoError(t, err)
+				require.False(t, found)
+			case "route_epoch_zero":
+				zeroEpoch := before
+				zeroEpoch.RouteEpoch = 0
+				require.NoError(t, f.catalog.UpsertCheckoutRoute(t.Context(), zeroEpoch))
+				require.Zero(t, f.route().RouteEpoch)
+				wantReceipt = true
 			}
-			require.Error(t, m.Prepare(t.Context()))
-			after, err := os.ReadFile(filepath.Join(f.worktree, "helper.go"))
+
+			m, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, byteFixtureIncarnation(t, f))
 			require.NoError(t, err)
-			require.Equal(t, before, after)
+			require.NotNil(t, m)
+			defer m.Close()
+			if wantReceipt {
+				require.NotNil(t, m.Receipt())
+			} else {
+				require.Nil(t, m.Receipt())
+			}
+
+			path := filepath.Join(f.worktree, "physical.go")
+			require.NoError(t, m.Prepare(t.Context()))
+			if wantReceipt {
+				afterPrepare := f.route()
+				require.Equal(t, store_sqlite.RoutePending, afterPrepare.State)
+				require.Zero(t, afterPrepare.DirtyGenerationID)
+				if kind == "route_epoch_zero" {
+					require.EqualValues(t, 1, afterPrepare.RouteEpoch)
+				}
+			}
+			body := "package fixture\nfunc PhysicalRoute_" + kind + "() {}\n"
+			builderWriteFile(t, f.worktree, "physical.go", body)
+			ticket, err := m.EnqueueRefresh(t.Context(), path)
+			require.NoError(t, err)
+			m.Close()
+
+			c.cycle(t.Context())
+			result := awaitCheckoutRefresh(t, ticket)
+			require.NoError(t, result.Err)
+			require.True(t, result.Reindexed)
+			disk, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, body, string(disk))
 		})
 	}
 }
 
-func TestByteMutationRequiresAcceptedAnchorAndReleasesAncestry(t *testing.T) {
-	f, c, l := newCheckoutMutationFixture(t)
-	if !byteFixtureSupportsAuthorityOrChecksFallback(t, f, c, l) {
-		return
+func TestCheckoutPhysicalMutationAdmitsAcrossHeadBaseAndUnrelatedMotion(t *testing.T) {
+	for _, kind := range []string{"head_moved", "unrelated_file", "primary_base_advanced", "unavailable_head_evidence"} {
+		t.Run(kind, func(t *testing.T) {
+			f, c, l := newCheckoutMutationFixture(t)
+			switch kind {
+			case "head_moved":
+				builderWriteFile(t, f.worktree, "other_commit.go", "package fixture\nfunc CommittedElsewhere() {}\n")
+				builderGit(t, f.worktree, "add", "other_commit.go")
+				builderGit(t, f.worktree, "commit", "-m", "external commit before physical mutation")
+			case "unrelated_file":
+				builderWriteFile(t, f.worktree, "external.go", "package fixture\nfunc ExternalSave() {}\n")
+			case "primary_base_advanced":
+				builderWriteFile(t, f.primary, "primary_advance.go", "package fixture\nfunc PrimaryAdvanced() {}\n")
+				builderGit(t, f.primary, "add", "primary_advance.go")
+				builderGit(t, f.primary, "commit", "-m", "advance primary base")
+				primaryTree := builderGit(t, f.primary, "rev-parse", "HEAD^{tree}")
+				baseGen, _, err := f.store.BeginPayloadGeneration(t.Context(), store_sqlite.PayloadGenerationRequest{
+					OwnerKind:      checkoutLayerOwnerKind,
+					GraphID:        f.graphID,
+					LayerID:        "physical-advanced-base",
+					CheckoutID:     f.primaryID,
+					GenerationKind: "dedicated",
+					TreeOID:        primaryTree,
+					CreatedAt:      time.Now().Unix(),
+				})
+				require.NoError(t, err)
+				require.NoError(t, f.store.PublishPayloadGeneration(t.Context(), baseGen, time.Now().Unix()))
+				dedicated, found, err := f.catalog.GetDedicatedGraph(t.Context(), f.graphID)
+				require.NoError(t, err)
+				require.True(t, found)
+				dedicated.ActiveGenerationID = baseGen
+				require.NoError(t, f.catalog.UpsertDedicatedGraph(t.Context(), dedicated))
+			case "unavailable_head_evidence":
+				forceSampledMutationAdmission(t, f, c)
+				builderWriteFile(t, f.worktree, "external.go", "package fixture\nfunc ExternalWithoutHeadEvidence() {}\n")
+			}
+
+			m, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, byteFixtureIncarnation(t, f))
+			require.NoError(t, err)
+			require.NotNil(t, m)
+			defer m.Close()
+
+			path := filepath.Join(f.worktree, "byte.go")
+			require.NoError(t, m.Prepare(t.Context()))
+			body := "package fixture\nfunc PhysicalAcross_" + kind + "() {}\n"
+			builderWriteFile(t, f.worktree, "byte.go", body)
+			ticket, err := m.EnqueueRefresh(t.Context(), path)
+			require.NoError(t, err)
+			m.Close()
+
+			if kind == "head_moved" {
+				// Even a second external commit between EnqueueRefresh and cycle
+				// completion must not supersede a headUnbound physical ticket whose
+				// committed file bytes remain intact.
+				builderWriteFile(t, f.worktree, "post_commit.go", "package fixture\nfunc PostCommit() {}\n")
+				builderGit(t, f.worktree, "add", "post_commit.go")
+				builderGit(t, f.worktree, "commit", "-m", "external commit after enqueue")
+			}
+
+			c.cycle(t.Context())
+			result := awaitCheckoutRefresh(t, ticket)
+			require.NoError(t, result.Err)
+			require.True(t, result.Reindexed)
+			disk, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, body, string(disk))
+		})
 	}
-	route := f.route()
-	require.NoError(t, c.captureByteAnchor(t.Context(), route))
-	old := c.byteAnchor
-	require.NotEmpty(t, old.ids)
-	for _, id := range old.ids {
-		require.True(t, f.leases.InUse(id))
+}
+
+func TestCheckoutPhysicalMutationOverlappingNoPrepareClosesResumeWork(t *testing.T) {
+	f := newCoordinatorFixture(t)
+	gate := NewViewBuildGate()
+	gate.Open()
+	c := f.coordinator(t, CheckoutCoordinatorConfig{Gate: gate, Debounce: 10 * time.Millisecond})
+	out := c.reconcile(context.Background())
+	require.NoError(t, out.Err)
+	require.Positive(t, out.DirtyGenerationID)
+	l := &CheckoutLifecycle{
+		catalog:      f.catalog,
+		store:        f.store,
+		coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c},
 	}
-	require.NoError(t, c.clearDirtySlot(t.Context(), &route))
-	require.Zero(t, c.routedDirty, "routedDirty cannot stand in for authenticated anchor")
-	m, err := l.BeginCheckoutByteMutation(t.Context(), f.checkoutID, f.worktree, byteFixtureIncarnation(t, f))
+	incarnation := byteFixtureIncarnation(t, f)
+
+	// Hold cycleMu as an in-flight cycle would, forcing two overlapping physical
+	// admissions onto the busy byteDemand path while a background file change waits.
+	c.cycleMu.Lock()
+	unlocked := false
+	unlock := func() {
+		if !unlocked {
+			unlocked = true
+			c.cycleMu.Unlock()
+		}
+	}
+	defer unlock()
+
+	beforeRoute := f.route()
+	builderWriteFile(t, f.worktree, "deferred_work.go", "package fixture\nfunc DeferredWork() {}\n")
+	// Trigger a background cycle while byteDemand will be held; it defers on byteDemand > 0.
+	c.Signal("external change before overlapping failed leases")
+
+	type outcome struct {
+		m   *CheckoutMutation
+		err error
+	}
+	firstCh := make(chan outcome, 1)
+	secondCh := make(chan outcome, 1)
+	go func() {
+		m, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, incarnation)
+		firstCh <- outcome{m, err}
+	}()
+	require.Eventually(t, func() bool {
+		c.byteMu.Lock()
+		defer c.byteMu.Unlock()
+		return c.byteDemand == 1
+	}, 5*time.Second, time.Millisecond)
+
+	go func() {
+		m, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, incarnation)
+		secondCh <- outcome{m, err}
+	}()
+	require.Eventually(t, func() bool {
+		c.byteMu.Lock()
+		defer c.byteMu.Unlock()
+		return c.byteDemand == 2
+	}, 5*time.Second, time.Millisecond)
+
+	unlock()
+	var first, second *CheckoutMutation
+	select {
+	case res := <-firstCh:
+		require.NoError(t, res.err)
+		first = res.m
+	case res := <-secondCh:
+		require.NoError(t, res.err)
+		first = res.m
+	case <-time.After(10 * time.Second):
+		t.Fatal("first overlapping physical lease did not acquire cycleMu")
+	}
+	// Close first lease without Prepare: byteDemand drops 2 -> 1 while second takes cycleMu.
+	first.Close()
+
+	select {
+	case res := <-firstCh:
+		require.NoError(t, res.err)
+		second = res.m
+	case res := <-secondCh:
+		require.NoError(t, res.err)
+		second = res.m
+	case <-time.After(10 * time.Second):
+		t.Fatal("second overlapping physical lease did not acquire cycleMu")
+	}
+	// Closing the final lease without Prepare drops byteDemand 1 -> 0 and must
+	// wake the live coordinator loop so deferred work publishes automatically.
+	second.Close()
+	c.byteMu.Lock()
+	demand := c.byteDemand
+	c.byteMu.Unlock()
+	require.Zero(t, demand)
+
+	sample, err := c.sampler.Sample(t.Context())
 	require.NoError(t, err)
-	c.closeByteAnchor()
-	for _, id := range old.ids {
-		require.True(t, f.leases.InUse(id), "each byte authority has its own ancestry hold")
+	require.Eventually(t, func() bool {
+		route := f.route()
+		if route.DirtyGenerationID == 0 || route.DirtyGenerationID == beforeRoute.DirtyGenerationID {
+			return false
+		}
+		row, found := f.generation(route.DirtyGenerationID)
+		return found && row.LowerViewFingerprint == sample.Fingerprint
+	}, 15*time.Second, 20*time.Millisecond, "closing the last overlapping no-Prepare lease did not resume coordinator work")
+}
+
+func TestCheckoutPhysicalMutationRefusesInvalidIdentityAndReplacedRoot(t *testing.T) {
+	replaceRoot := func(t *testing.T, root string) func() {
+		t.Helper()
+		backup := root + "-original"
+		require.NoError(t, os.Rename(root, backup))
+		require.NoError(t, os.CopyFS(root, os.DirFS(backup)))
+		var once sync.Once
+		restore := func() {
+			once.Do(func() {
+				_ = os.RemoveAll(root)
+				_ = os.Rename(backup, root)
+			})
+		}
+		t.Cleanup(restore)
+		return restore
 	}
-	m.Close()
-	for _, id := range old.ids {
-		require.False(t, f.leases.InUse(id))
-	}
-	_, err = l.BeginCheckoutByteMutation(t.Context(), f.checkoutID, f.worktree, byteFixtureIncarnation(t, f))
-	require.ErrorIs(t, err, ErrCheckoutByteAnchorUnavailable)
+
+	t.Run("retired_route", func(t *testing.T) {
+		f, _, l := newCheckoutMutationFixture(t)
+		route := f.route()
+		route.State = store_sqlite.RouteRetired
+		require.NoError(t, f.catalog.UpsertCheckoutRoute(t.Context(), route))
+		m, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, byteFixtureIncarnation(t, f))
+		require.Nil(t, m)
+		require.ErrorIs(t, err, ErrCheckoutMutationRouteRetired)
+	})
+
+	t.Run("unavailable_and_retired_route", func(t *testing.T) {
+		f, _, l := newCheckoutMutationFixture(t)
+		ch, found, err := f.catalog.GetCheckout(t.Context(), f.checkoutID)
+		require.NoError(t, err)
+		require.True(t, found)
+		ch.State = store_sqlite.CheckoutStateUnavailable
+		ch.UnavailableSince = time.Now().Unix()
+		require.NoError(t, f.catalog.UpsertCheckout(t.Context(), ch))
+		route := f.route()
+		route.State = store_sqlite.RouteRetired
+		require.NoError(t, f.catalog.UpsertCheckoutRoute(t.Context(), route))
+		m, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, ch.Incarnation)
+		require.Nil(t, m)
+		require.ErrorIs(t, err, ErrCheckoutMutationStale)
+		require.NotErrorIs(t, err, ErrCheckoutMutationRouteRetired)
+	})
+
+	t.Run("incarnation_mismatch", func(t *testing.T) {
+		f, _, l := newCheckoutMutationFixture(t)
+		m, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, "wrong-incarnation")
+		require.Nil(t, m)
+		require.ErrorIs(t, err, ErrCheckoutMutationStale)
+	})
+
+	t.Run("unavailable_and_mode_transitioning", func(t *testing.T) {
+		for _, mutate := range []struct {
+			name string
+			fn   func(*store_sqlite.Checkout)
+		}{
+			{"unavailable", func(ch *store_sqlite.Checkout) { ch.UnavailableSince = time.Now().Unix() }},
+			{"mode_transitioning", func(ch *store_sqlite.Checkout) { ch.ActiveIntentTransitionID = "intent-1" }},
+			{"desired_dedicated", func(ch *store_sqlite.Checkout) { ch.DesiredMode = store_sqlite.CheckoutModeDedicated }},
+		} {
+			t.Run(mutate.name, func(t *testing.T) {
+				f, _, l := newCheckoutMutationFixture(t)
+				ch, found, err := f.catalog.GetCheckout(t.Context(), f.checkoutID)
+				require.NoError(t, err)
+				require.True(t, found)
+				mutate.fn(&ch)
+				require.NoError(t, f.catalog.UpsertCheckout(t.Context(), ch))
+				m, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, ch.Incarnation)
+				require.Nil(t, m)
+				require.ErrorIs(t, err, ErrCheckoutMutationStale)
+			})
+		}
+	})
+
+	t.Run("replaced_root_before_admission", func(t *testing.T) {
+		f, _, l := newCheckoutMutationFixture(t)
+		ev := gitstate.SamplePathEvidence(f.worktree)
+		require.True(t, ev.RootExists)
+		require.NotEmpty(t, ev.RootIdentity)
+		require.NoError(t, f.catalog.UpsertCheckoutPathEvidence(t.Context(), store_sqlite.CheckoutPathEvidence{
+			CheckoutID:       f.checkoutID,
+			RootPathIdentity: ev.RootIdentity,
+			RootVolumeKind:   ev.VolumeKind,
+			RootVolumeToken:  ev.VolumeToken,
+			SampledAt:        time.Now().Unix(),
+		}))
+		before, err := os.ReadFile(filepath.Join(f.worktree, "helper.go"))
+		require.NoError(t, err)
+		replaceRoot(t, f.worktree)
+		m, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, byteFixtureIncarnation(t, f))
+		require.Nil(t, m)
+		require.ErrorIs(t, err, ErrCheckoutMutationStale)
+		require.Contains(t, err.Error(), "replaced")
+		after, err := os.ReadFile(filepath.Join(f.worktree, "helper.go"))
+		require.NoError(t, err)
+		require.Equal(t, before, after)
+	})
+
+	t.Run("replaced_root_during_admission_wait", func(t *testing.T) {
+		f, c, l := newCheckoutMutationFixture(t)
+		incarnation := byteFixtureIncarnation(t, f)
+		before, err := os.ReadFile(filepath.Join(f.worktree, "helper.go"))
+		require.NoError(t, err)
+		c.cycleMu.Lock()
+		type outcome struct {
+			m   *CheckoutMutation
+			err error
+		}
+		got := make(chan outcome, 1)
+		go func() {
+			m, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, incarnation)
+			got <- outcome{m, err}
+		}()
+		require.Eventually(t, func() bool {
+			c.byteMu.Lock()
+			defer c.byteMu.Unlock()
+			return c.byteDemand == 1
+		}, 5*time.Second, time.Millisecond)
+		replaceRoot(t, f.worktree)
+		c.cycleMu.Unlock()
+		res := semanticMotionReceive(t, got)
+		if res.m != nil {
+			res.m.Close()
+		}
+		require.Nil(t, res.m)
+		require.ErrorIs(t, res.err, ErrCheckoutMutationStale)
+		require.Contains(t, res.err.Error(), "replaced")
+		after, err := os.ReadFile(filepath.Join(f.worktree, "helper.go"))
+		require.NoError(t, err)
+		require.Equal(t, before, after)
+	})
+
+	t.Run("replaced_root_after_lease_before_prepare", func(t *testing.T) {
+		f, _, l := newCheckoutMutationFixture(t)
+		before, err := os.ReadFile(filepath.Join(f.worktree, "helper.go"))
+		require.NoError(t, err)
+		m, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, byteFixtureIncarnation(t, f))
+		require.NoError(t, err)
+		defer m.Close()
+		replaceRoot(t, f.worktree)
+		err = m.Prepare(t.Context())
+		require.ErrorIs(t, err, ErrCheckoutMutationStale)
+		require.Contains(t, err.Error(), "replaced")
+		after, err := os.ReadFile(filepath.Join(f.worktree, "helper.go"))
+		require.NoError(t, err)
+		require.Equal(t, before, after)
+	})
 }
 
 func TestByteMutationAttemptCommitWinsAndErrorsStayIndependent(t *testing.T) {
@@ -251,8 +501,13 @@ func TestByteMutationAttemptCommitWinsAndErrorsStayIndependent(t *testing.T) {
 				reachBuildCommitPoint(ctx)
 				reachBuildCommitPoint(ctx)
 			}
-			release, done := c.reserveByteMutation()
-			defer release()
+			idle, done := c.acquirePhysicalDemand()
+			require.False(t, idle)
+			defer func() {
+				if c.decrementByteDemand() == 0 {
+					c.wakeAfterPhysicalDemand(false)
+				}
+			}()
 			if committed {
 				require.NoError(t, ctx.Err())
 			} else {
@@ -275,9 +530,6 @@ func TestByteMutationAttemptCommitWinsAndErrorsStayIndependent(t *testing.T) {
 
 func TestByteMutationPreemptsOwnGateQueueWithoutTakingOtherCheckoutLane(t *testing.T) {
 	f, c, l := newCheckoutMutationFixture(t)
-	if !byteFixtureSupportsAuthorityOrChecksFallback(t, f, c, l) {
-		return
-	}
 	old := queueCheckoutSourceEdit(t, f, l, "package fixture\nfunc QueuedHelper(){}\n")
 	release, err := c.gate.Acquire(t.Context(), ViewBuildInteractive)
 	require.NoError(t, err)
@@ -285,7 +537,7 @@ func TestByteMutationPreemptsOwnGateQueueWithoutTakingOtherCheckoutLane(t *testi
 	done := make(chan struct{})
 	go func() { defer close(done); c.cycle(t.Context()) }()
 	require.Eventually(t, func() bool { return c.gate.Stats().InteractiveQueued > 0 }, 10*time.Second, time.Millisecond)
-	m, err := l.BeginCheckoutByteHandoff(t.Context(), f.checkoutID, f.worktree, byteFixtureIncarnation(t, f))
+	m, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, byteFixtureIncarnation(t, f))
 	require.NoError(t, err)
 	defer m.Close()
 	semanticMotionReceive(t, done)
@@ -300,9 +552,6 @@ func TestByteMutationPreemptsOwnGateQueueWithoutTakingOtherCheckoutLane(t *testi
 func TestByteMutationNoPrepareCloseResumesDrainedOldWork(t *testing.T) {
 	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
 	f, c, l := newCheckoutMutationFixture(t)
-	if !byteFixtureSupportsAuthorityOrChecksFallback(t, f, c, l) {
-		return
-	}
 	p := newMotionContextProvider(t, c)
 	old := queueCheckoutSourceEdit(t, f, l, "package fixture\nfunc PreservedHelper(){}\n")
 	done := semanticMotionCycle(t, c, t.Context(), p)
@@ -311,7 +560,7 @@ func TestByteMutationNoPrepareCloseResumesDrainedOldWork(t *testing.T) {
 	admitted := make(chan *CheckoutMutation, 1)
 	fail := make(chan error, 1)
 	go func() {
-		m, err := l.BeginCheckoutByteHandoff(t.Context(), f.checkoutID, f.worktree, incarnation)
+		m, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, incarnation)
 		if err != nil {
 			fail <- err
 			return
@@ -327,7 +576,7 @@ func TestByteMutationNoPrepareCloseResumesDrainedOldWork(t *testing.T) {
 	case err := <-fail:
 		t.Fatal(err)
 	case <-time.After(10 * time.Second):
-		t.Fatal("no byte admission")
+		t.Fatal("no physical admission")
 	}
 	assertCheckoutRefreshPending(t, old)
 	// A wrong target SHA/occurrence/parse rejection has not called Prepare.
@@ -375,8 +624,13 @@ func TestByteMutationFirstCommitPublicationProtectsLaterDirtyWork(t *testing.T) 
 	row, found := f.generation(routed.CommitGenerationID)
 	require.True(t, found)
 	require.True(t, servableGeneration(row.State))
-	release, attemptDone := c.reserveByteMutation()
-	defer release()
+	idle, attemptDone := c.acquirePhysicalDemand()
+	require.False(t, idle)
+	defer func() {
+		if c.decrementByteDemand() == 0 {
+			c.wakeAfterPhysicalDemand(false)
+		}
+	}()
 	require.NoError(t, providerCtx.Err(), "first publication commits the ENTIRE attempt")
 	select {
 	case <-p.canceled:

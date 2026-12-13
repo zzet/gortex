@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/indexer"
 )
@@ -81,7 +82,13 @@ func TestEditAdmissionRecomposesDiskMotionBeforeReadingTarget(t *testing.T) {
 					}
 				}()
 			}
-			result := f.edit(t, f.worktree, map[string]any{"path": "repo/edit.go", "old_string": "func New() {}", "new_string": "func AfterConcurrentWrite() {}"})
+			req := mcplib.CallToolRequest{}
+			req.Params.Name = "edit_symbol"
+			req.Params.Arguments = map[string]any{"id": "repo/edit.go::New", "old_source": "func New() {}", "new_source": "func AfterConcurrentWrite() {}"}
+			reqCtx := WithSessionCWD(WithSessionID(ctx, "disk-motion-recompose"), f.worktree)
+			result, err := f.srv.wrapToolHandler(f.srv.handleEditSymbol)(reqCtx, req)
+			require.NoError(t, err)
+			require.NotNil(t, result)
 			require.True(t, injected)
 			data, err := os.ReadFile(filepath.Join(f.worktree, "edit.go"))
 			require.NoError(t, err)

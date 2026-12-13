@@ -496,8 +496,6 @@ type CheckoutCoordinator struct {
 	byteMu           sync.Mutex
 	byteAttempt      *byteMutationAttempt
 	byteDemand       int
-	byteAnchorMu     sync.Mutex
-	byteAnchor       *checkoutByteAnchor
 
 	// racyHeal tracks the start-time index refresh (checkout_racy_index.go).
 	racyHeal racyHealState
@@ -1177,7 +1175,6 @@ func (c *CheckoutCoordinator) CloseContext(ctx context.Context) error {
 		if err := c.waitSourceMutations(ctx); err != nil {
 			return err
 		}
-		c.closeByteAnchor()
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -3501,7 +3498,6 @@ func (c *CheckoutCoordinator) moveCommitSlot(
 	route *store_sqlite.CheckoutRoute,
 	generationID int64,
 ) error {
-	_ = c.captureByteAnchor(ctx, *route)
 	if route.DirtyGenerationID <= 0 {
 		return c.flip(ctx, route, store_sqlite.RouteSlotCommit, generationID)
 	}
@@ -3545,9 +3541,6 @@ func (c *CheckoutCoordinator) moveCommitSlot(
 // or a slot-at-a-time flip from another surface. The rebuild that follows
 // would serve that pair for its whole duration, so the slot goes first.
 func (c *CheckoutCoordinator) clearDirtySlot(ctx context.Context, route *store_sqlite.CheckoutRoute) error {
-	// Acceleration is optional; an uncertain anchor leaves byte edits on the
-	// ordinary route path. Capture before the active route loses its reference.
-	_ = c.captureByteAnchor(ctx, *route)
 	var admissionErr error
 	ctx, admissionErr = resumeImportBuildLane(ctx, false)
 	if admissionErr != nil {
@@ -4976,7 +4969,6 @@ func (c *CheckoutCoordinator) DrainRetirements() []int64 {
 	if c == nil {
 		return nil
 	}
-	c.closeByteAnchor()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := make([]int64, 0, len(c.backlog)+len(c.retained)+len(c.retainedDirty)+1)
@@ -5012,7 +5004,6 @@ func (c *CheckoutCoordinator) takeParkedLayers() (parkedCoordinatorLayers, []int
 	if c == nil {
 		return parkedCoordinatorLayers{}, nil
 	}
-	c.closeByteAnchor()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	backlog := make([]int64, 0, len(c.backlog))
