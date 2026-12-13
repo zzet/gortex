@@ -91,6 +91,7 @@ type UnifiedFileDiff struct {
 	Binary          bool
 	ModeChange      bool // both "old mode " and "new mode " headers were present
 	Copied          bool // both "copy from " and "copy to " headers were present (git diff -C)
+	NewIndexOID     string
 	UnsafeOldPath   bool
 	UnsafeNewPath   bool
 	Malformed       bool
@@ -157,6 +158,7 @@ type unifiedEntryBuilder struct {
 	hasNewMode         bool
 	hasNewFileMode     bool
 	hasDeletedFileMode bool
+	newIndexOID        string
 	rawOldHeader       string
 	rawNewHeader       string
 	hasMinusHeader     bool
@@ -599,6 +601,15 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 			} else if !cur.binary {
 				cur.markMalformed("unexpected file header")
 			}
+		case strings.HasPrefix(line, "index "):
+			if len(cur.hunks) == 0 {
+				fields := strings.Fields(strings.TrimPrefix(line, "index "))
+				if len(fields) > 0 {
+					if _, after, ok := strings.Cut(fields[0], ".."); ok && strings.Trim(after, "0") != "" {
+						cur.newIndexOID = strings.ToLower(after)
+					}
+				}
+			}
 		case strings.HasPrefix(line, "old mode "):
 			cur.hasOldMode = true
 		case strings.HasPrefix(line, "new mode "):
@@ -747,6 +758,7 @@ func finalizeUnifiedEntry(st *unifiedEntryBuilder) (UnifiedFileDiff, bool) {
 		Binary:          st.binary,
 		ModeChange:      modeChange,
 		Copied:          copied,
+		NewIndexOID:     st.newIndexOID,
 		UnsafeOldPath:   unsafeOld,
 		UnsafeNewPath:   unsafeNew,
 		Malformed:       st.malformed,

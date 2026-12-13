@@ -12,6 +12,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search/trigram"
 	"github.com/zzet/gortex/internal/secretredact"
@@ -583,19 +584,25 @@ func (s *Server) enrichTextMatchesContext(
 	opts query.QueryOptions,
 ) ([]enrichedTextMatch, map[string]*fileSymbolIndex) {
 	out := make([]enrichedTextMatch, 0, len(matches))
+	if len(matches) == 0 {
+		return out, nil
+	}
 	exactPaths := make([]string, 0, len(matches))
 	aliasPaths := make([]string, 0, len(matches))
 	exactSeen := make(map[string]struct{}, len(matches))
 	aliasSeen := make(map[string]struct{}, len(matches))
-	for _, match := range matches {
+	byPath := make(map[string][]int, len(matches))
+	for i, match := range matches {
+		gp := graphPathKey(match.Path)
+		byPath[gp] = append(byPath[gp], i)
 		if _, duplicate := exactSeen[match.Path]; !duplicate {
 			exactSeen[match.Path] = struct{}{}
 			exactPaths = append(exactPaths, match.Path)
 		}
-		if alias := graphPathKey(match.Path); alias != match.Path {
-			if _, duplicate := aliasSeen[alias]; !duplicate {
-				aliasSeen[alias] = struct{}{}
-				aliasPaths = append(aliasPaths, alias)
+		if gp != match.Path {
+			if _, duplicate := aliasSeen[gp]; !duplicate {
+				aliasSeen[gp] = struct{}{}
+				aliasPaths = append(aliasPaths, gp)
 			}
 		}
 	}
@@ -606,7 +613,41 @@ func (s *Server) enrichTextMatchesContext(
 			orderedPaths = append(orderedPaths, alias)
 		}
 	}
-	indexes := s.buildFileSymbolIndexForOrderedPathsScopedContext(ctx, orderedPaths, opts)
+	checkTextFile := func(path string, raw []byte) bool {
+		idxs := byPath[graphPathKey(path)]
+		if len(idxs) == 0 {
+			return true
+		}
+		decoded := indexer.DecodeUTF16Source(raw)
+		if len(decoded) == 0 {
+			return false
+		}
+		lines := strings.Split(string(decoded), "\n")
+		var (
+			fr     fileRedaction
+			frDone bool
+		)
+		for _, idx := range idxs {
+			m := matches[idx]
+			if m.Line < 1 || m.Line > len(lines) {
+				return false
+			}
+			line := strings.TrimSuffix(lines[m.Line-1], "\r")
+			if line == m.Text || s.redactForRead("", m.Path, line) == m.Text {
+				continue
+			}
+			if !frDone {
+				fr = s.computeFileRedaction("", m.Path, decoded)
+				frDone = true
+			}
+			redLine, present := fr.lines[m.Line]
+			if !fr.ok || fr.all || !present || redLine != m.Text {
+				return false
+			}
+		}
+		return true
+	}
+	indexes := s.verifyFileIndexesWithCheck(ctx, s.readerFor(ctx), orderedPaths, opts, checkTextFile)
 	for _, match := range matches {
 		enriched := enrichedTextMatch{Path: match.Path, Line: match.Line, Text: s.redactForRead("", match.Path, match.Text)}
 		index := fileSymbolIndexForPath(indexes, match.Path)

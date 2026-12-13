@@ -15,6 +15,14 @@ type astTargetBoundedStore struct {
 	read  func(context.Context, string, graph.LocalizationNodeScope, int) (graph.BoundedNodeProjection, error)
 }
 
+func (store *astTargetBoundedStore) readReviewFileVersions(ctx context.Context, keys []graph.ConstantFileKey) (map[graph.ConstantFileKey]graph.FileMetaRow, bool) {
+	return readSelectedReviewFileVersions(ctx, store.Store, keys)
+}
+
+func (store *astTargetBoundedStore) SearchMutationRevision() (uint64, bool) {
+	return readerSearchMutationRevision(store.Store)
+}
+
 func (store *astTargetBoundedStore) AllNodes() []*graph.Node {
 	panic("AST enclosing lookup must not call AllNodes")
 }

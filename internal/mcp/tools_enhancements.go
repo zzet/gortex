@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/zeebo/blake3"
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/audit"
 	"github.com/zzet/gortex/internal/blame"
@@ -31,6 +32,7 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/persistence"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/secretredact"
 	"github.com/zzet/gortex/internal/semantic"
 	"github.com/zzet/gortex/internal/tokens"
 )
@@ -3089,151 +3091,164 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		return mcp.NewToolResultError(rootErr.Error()), nil
 	}
 
-	diff, err := analysis.MapGitDiffContext(ctx, s.readerFor(ctx), repoRoot, repoPrefix, scope, baseRef)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-
-	if len(diff.ChangedSymbols) == 0 {
-		return s.respondJSONOrTOON(ctx, req, map[string]any{
-			"files":   []any{},
-			"message": "no changes detected",
-		})
-	}
-
-	ids := make([]string, 0, len(diff.ChangedSymbols))
-	for _, cs := range diff.ChangedSymbols {
-		ids = append(ids, cs.ID)
-	}
-	communities, processes, err := s.analysisMembershipsForNodes(ctx, ids)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-
-	// Build enriched symbol info. The lookups run on the request's
-	// reader, matching the caller/chain walks below which already go
-	// through the request's engine.
 	reader := s.readerFor(ctx)
-	var allSymbols []diffSymbolInfo
-	for _, cs := range diff.ChangedSymbols {
-		if err := ctx.Err(); err != nil {
+	witness := s.beginBaseCorpusWitness(ctx, reader, []string{repoPrefix})
+	defer witness.release()
+
+	verified, err := s.mapVerifiedGitDiffContext(ctx, reader, witness, repoRoot, repoPrefix, scope, baseRef)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	diff := verified.diff
+
+	type diffSymbolWithNode struct {
+		info diffSymbolInfo
+		node *graph.Node
+	}
+
+	var (
+		groups         []diffFileGroup
+		groupNodes     map[string][]*graph.Node
+		fileLang       map[string]string
+		origCount      map[string]int
+		totalSymbols   int
+		truncated      bool
+		impactComplete = true
+		hasUnknown     bool
+	)
+
+	if len(diff.ChangedSymbols) > 0 {
+		ids := make([]string, 0, len(diff.ChangedSymbols))
+		for _, cs := range diff.ChangedSymbols {
+			ids = append(ids, cs.ID)
+		}
+		communities, processes, err := s.analysisMembershipsForNodes(ctx, ids)
+		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		node := reader.GetNode(cs.ID)
-		if node == nil {
-			continue
-		}
 
-		info := diffSymbolInfo{
-			ID:        cs.ID,
-			Name:      cs.Name,
-			Kind:      cs.Kind,
-			StartLine: cs.Line,
-		}
+		// Build enriched symbol info on the request's reader, retaining each
+		// *graph.Node so source hydration runs once after the 50-symbol cap.
+		fileMap := make(map[string][]diffSymbolWithNode)
+		fileLang = make(map[string]string)
+		engine := s.engineFor(ctx)
+		for _, cs := range diff.ChangedSymbols {
+			if err := ctx.Err(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			node := reader.GetNode(cs.ID)
+			if node == nil || node.FilePath == "" {
+				continue
+			}
 
-		// Signature
-		if sig, ok := node.Meta["signature"].(string); ok {
-			info.Signature = sig
-		}
+			info := diffSymbolInfo{
+				ID:        cs.ID,
+				Name:      cs.Name,
+				Kind:      cs.Kind,
+				StartLine: cs.Line,
+			}
 
-		// Source
-		if node.StartLine > 0 && node.EndLine > 0 {
-			if absPath, err := s.resolveNodePath(ctx, node); err == nil {
-				if source, _, _, readErr := s.readLinesForCtx(ctx, absPath, node.StartLine, node.EndLine, 0); readErr == nil {
-					info.Source = s.redactNodeForRead(node, source)
+			// Signature
+			if sig, ok := node.Meta["signature"].(string); ok {
+				info.Signature = sig
+			}
+
+			// Callers (depth 1)
+			callers := engine.GetCallers(cs.ID, query.QueryOptions{Depth: 1, Limit: 10, Detail: "brief"})
+			for _, cn := range callers.Nodes {
+				if cn.ID != cs.ID {
+					info.Callers = append(info.Callers, cn.ID)
 				}
 			}
-		}
 
-		// Callers (depth 1)
-		callers := s.engineFor(ctx).GetCallers(cs.ID, query.QueryOptions{Depth: 1, Limit: 10, Detail: "brief"})
-		for _, cn := range callers.Nodes {
-			if cn.ID != cs.ID {
-				info.Callers = append(info.Callers, cn.ID)
+			// Callees (depth 1)
+			callees := engine.GetCallChain(cs.ID, query.QueryOptions{Depth: 1, Limit: 10, Detail: "brief"})
+			for _, cn := range callees.Nodes {
+				if cn.ID != cs.ID {
+					info.Callees = append(info.Callees, cn.ID)
+				}
+			}
+
+			// Community
+			if communities != nil {
+				if cid, ok := communities.NodeToComm[cs.ID]; ok {
+					info.Community = cid
+				}
+			}
+
+			// Processes
+			if processes != nil {
+				info.Processes = processes.NodeToProcs[cs.ID]
+			}
+
+			fileMap[node.FilePath] = append(fileMap[node.FilePath], diffSymbolWithNode{info: info, node: node})
+			if fileLang[node.FilePath] == "" && node.Language != "" {
+				fileLang[node.FilePath] = node.Language
 			}
 		}
 
-		// Callees (depth 1)
-		callees := s.engineFor(ctx).GetCallChain(cs.ID, query.QueryOptions{Depth: 1, Limit: 10, Detail: "brief"})
-		for _, cn := range callees.Nodes {
-			if cn.ID != cs.ID {
-				info.Callees = append(info.Callees, cn.ID)
+		// Compute per-file risk under one shared call-level impact budget so total
+		// impact time stays bounded instead of renewing 3 s per changed file.
+		filePaths := make([]string, 0, len(fileMap))
+		for fp := range fileMap {
+			filePaths = append(filePaths, fp)
+		}
+		sort.Strings(filePaths)
+
+		impactCtx, cancelImpact := withDiffImpactBudget(ctx, s.diffImpactBudgetCap())
+		defer cancelImpact()
+
+		groups = make([]diffFileGroup, 0, len(filePaths))
+		groupNodes = make(map[string][]*graph.Node, len(filePaths))
+		for _, fp := range filePaths {
+			if err := ctx.Err(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
 			}
-		}
-
-		// Community
-		if communities != nil {
-			if cid, ok := communities.NodeToComm[cs.ID]; ok {
-				info.Community = cid
+			entries := fileMap[fp]
+			syms := make([]diffSymbolInfo, len(entries))
+			nodes := make([]*graph.Node, len(entries))
+			symbolIDs := make([]string, len(entries))
+			for i, entry := range entries {
+				syms[i] = entry.info
+				nodes[i] = entry.node
+				symbolIDs[i] = entry.info.ID
 			}
-		}
-
-		// Processes
-		if processes != nil {
-			info.Processes = processes.NodeToProcs[cs.ID]
-		}
-
-		allSymbols = append(allSymbols, info)
-	}
-
-	// Group by file
-	fileMap := make(map[string][]diffSymbolInfo)
-	for _, sym := range allSymbols {
-		fp := ""
-		if n := reader.GetNode(sym.ID); n != nil {
-			fp = n.FilePath
-		}
-		if fp == "" {
-			continue
-		}
-		fileMap[fp] = append(fileMap[fp], sym)
-	}
-
-	// Compute per-file risk under one shared call-level impact budget so total
-	// impact time stays bounded instead of renewing 3 s per changed file.
-	filePaths := make([]string, 0, len(fileMap))
-	for fp := range fileMap {
-		filePaths = append(filePaths, fp)
-	}
-	sort.Strings(filePaths)
-
-	impactCtx, cancelImpact := withDiffImpactBudget(ctx, s.diffImpactBudgetCap())
-	defer cancelImpact()
-
-	var groups []diffFileGroup
-	complete := true
-	hasUnknown := false
-	for _, fp := range filePaths {
-		if err := ctx.Err(); err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-		syms := fileMap[fp]
-		risk := riskUnknown
-		if impactCtx.Err() != nil {
-			complete = false
-			hasUnknown = true
-		} else {
-			// Compute risk based on blast radius of symbols in this file
-			symbolIDs := make([]string, len(syms))
-			for i, sym := range syms {
-				symbolIDs[i] = sym.ID
-			}
-			impact, walkComplete := diffImpactWithinBudget(impactCtx, reader, symbolIDs, communities, processes)
-			if !walkComplete {
-				complete = false
-			}
-			if impact == nil {
+			risk := riskUnknown
+			if impactCtx.Err() != nil {
+				impactComplete = false
 				hasUnknown = true
 			} else {
-				risk = string(impact.Risk)
+				// Compute risk based on blast radius of symbols in this file
+				impact, walkComplete := diffImpactWithinBudget(impactCtx, reader, symbolIDs, communities, processes)
+				if !walkComplete {
+					impactComplete = false
+				}
+				if impact == nil {
+					hasUnknown = true
+				} else {
+					risk = string(impact.Risk)
+				}
+			}
+
+			groups = append(groups, diffFileGroup{
+				FilePath: fp,
+				Risk:     risk,
+				Symbols:  syms,
+			})
+			groupNodes[fp] = nodes
+		}
+	}
+
+	// Single final metadata + base-witness re-check over every admitted proof
+	// (including files whose symbol join returned zero symbols).
+	if dropped := s.reverifyDiffFiles(ctx, reader, witness, verified); len(dropped) > 0 && len(groups) > 0 {
+		kept := groups[:0]
+		for _, g := range groups {
+			if !dropped[g.FilePath] {
+				kept = append(kept, g)
 			}
 		}
-
-		groups = append(groups, diffFileGroup{
-			FilePath: fp,
-			Risk:     risk,
-			Symbols:  syms,
-		})
+		groups = kept
 	}
 
 	// Sort by risk (CRITICAL > HIGH > MEDIUM > UNKNOWN > LOW) so unscored
@@ -3248,16 +3263,16 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		return groups[i].FilePath < groups[j].FilePath
 	})
 
-	// Truncate to 50 symbols total
-	totalSymbols := 0
+	// Record pre-cap counts before applying the 50-symbol cap so late
+	// hydration drops keep total_symbols and truncated accurate.
+	origCount = make(map[string]int, len(groups))
 	for _, g := range groups {
+		origCount[g.FilePath] = len(g.Symbols)
 		totalSymbols += len(g.Symbols)
 	}
-	truncated := false
 	if totalSymbols > 50 {
-		truncated = true
 		count := 0
-		var truncGroups []diffFileGroup
+		truncGroups := make([]diffFileGroup, 0, len(groups))
 		for _, g := range groups {
 			if count >= 50 {
 				break
@@ -3265,6 +3280,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			remaining := 50 - count
 			if len(g.Symbols) > remaining {
 				g.Symbols = g.Symbols[:remaining]
+				groupNodes[g.FilePath] = groupNodes[g.FilePath][:remaining]
 			}
 			truncGroups = append(truncGroups, g)
 			count += len(g.Symbols)
@@ -3272,9 +3288,147 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		groups = truncGroups
 	}
 
+	// Hydrate source only for surviving output groups, verifying raw byte
+	// equality and declaration bounds on each file before attaching source.
+	if len(groups) > 0 {
+		if s.hasIndexedFilesystem(ctx) {
+			confine, confineErr := openReviewDiskConfine(repoRoot, s.reviewRootAuthorityForRequest(ctx))
+			if confine != nil {
+				defer confine.Close()
+			}
+			keptGroups := make([]diffFileGroup, 0, len(groups))
+			for _, g := range groups {
+				if err := ctx.Err(); err != nil {
+					return mcp.NewToolResultError(err.Error()), nil
+				}
+				meta, hasMeta := verified.metaKeys[g.FilePath]
+				dropGroup := func() {
+					rel := meta.relPath
+					if rel == "" {
+						rel = analysis.RepoRelPath(repoPrefix, g.FilePath, analysis.GraphKeyedPath)
+					}
+					if rel != "" {
+						verified.unverifiedFiles = appendUnverifiedFiles(verified.unverifiedFiles, rel)
+					}
+					totalSymbols -= origCount[g.FilePath]
+				}
+				if confineErr != nil || !hasMeta {
+					dropGroup()
+					continue
+				}
+				raw, readErr := confine.readRegularBoundedWithinRoot(meta.relPath)
+				if readErr != nil || blake3.Sum256(raw) != meta.rawHash {
+					dropGroup()
+					continue
+				}
+				decoded := string(indexer.DecodeUTF16Source(raw))
+				var decodedLines []string
+				if decoded != "" {
+					decodedLines = strings.Split(decoded, "\n")
+				}
+				hasTrailingNL := strings.HasSuffix(decoded, "\n")
+				redactedFile, _ := s.maybeRedactConfigLeaf(fileLang[g.FilePath], g.FilePath, false, decoded)
+				redactedLines := decodedLines
+				redactAll := false
+				if redactedFile != decoded {
+					var splitRed []string
+					if redactedFile != "" {
+						splitRed = strings.Split(redactedFile, "\n")
+					}
+					if len(splitRed) != len(decodedLines) {
+						redactAll = true
+					} else {
+						redactedLines = splitRed
+					}
+				}
+				nodes := groupNodes[g.FilePath]
+				groupFailed := false
+				for si := range g.Symbols {
+					node := nodes[si]
+					if node == nil {
+						groupFailed = true
+						break
+					}
+					if _, boundsOK := sliceVerifiedLines(decodedLines, hasTrailingNL, node.StartLine, node.EndLine); !boundsOK {
+						groupFailed = true
+						break
+					}
+					var source string
+					if redactAll {
+						source = secretredact.Placeholder
+					} else {
+						source, _ = sliceVerifiedLines(redactedLines, hasTrailingNL, node.StartLine, node.EndLine)
+					}
+					if s.redactConfigSecretsEnabled(node.FilePath) && isSecretDataNode(node) {
+						if masked, hits := secretredact.MappingValues(source); hits > 0 {
+							source = masked
+						}
+					}
+					g.Symbols[si].Source = source
+				}
+				if groupFailed {
+					dropGroup()
+					continue
+				}
+				keptGroups = append(keptGroups, g)
+			}
+			groups = keptGroups
+		} else {
+			for gi := range groups {
+				nodes := groupNodes[groups[gi].FilePath]
+				for si := range groups[gi].Symbols {
+					node := nodes[si]
+					if node != nil && node.StartLine > 0 && node.EndLine > 0 {
+						if absPath, err := s.resolveNodePath(ctx, node); err == nil {
+							if source, _, _, readErr := s.readLinesForCtx(ctx, absPath, node.StartLine, node.EndLine, 0); readErr == nil {
+								groups[gi].Symbols[si].Source = s.redactNodeForRead(node, source)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	displayedSymbols := 0
+	for _, g := range groups {
+		displayedSymbols += len(g.Symbols)
+	}
+	truncated = totalSymbols > displayedSymbols
+
 	if err := ctx.Err(); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+
+	if len(groups) == 0 {
+		if len(verified.unverifiedFiles) == 0 {
+			return s.respondJSONOrTOON(ctx, req, map[string]any{
+				"files":   []any{},
+				"message": "no changes detected",
+			})
+		}
+		if isCompact(req) {
+			var b strings.Builder
+			if truncated {
+				fmt.Fprintf(&b, "... truncated (%d total symbols)\n", totalSymbols)
+			}
+			fmt.Fprintf(&b, "incomplete: %d changed file(s) have unverified graph revision; symbol attribution withheld (%s)\n",
+				len(verified.unverifiedFiles), formatUnverifiedFileSummary(verified.unverifiedFiles))
+			return mcp.NewToolResultText(b.String()), nil
+		}
+		return s.respondJSONOrTOON(ctx, req, map[string]any{
+			"files":            []any{},
+			"changed_files":    diff.ChangedFiles,
+			"unverified_files": verified.unverifiedFiles,
+			"total_symbols":    totalSymbols,
+			"total_files":      0,
+			"truncated":        truncated,
+			"complete":         false,
+			"message":          "graph revision does not match current file bytes; symbol attribution withheld",
+		})
+	}
+
+	complete := impactComplete && len(verified.unverifiedFiles) == 0
 
 	if isCompact(req) {
 		var b strings.Builder
@@ -3289,19 +3443,27 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		}
 		if hasUnknown {
 			b.WriteString("incomplete: impact budget exhausted; unscored files marked UNKNOWN\n")
-		} else if !complete {
+		} else if !impactComplete {
 			b.WriteString("incomplete: impact walk truncated; partial risks are lower bounds\n")
+		}
+		if len(verified.unverifiedFiles) > 0 {
+			fmt.Fprintf(&b, "incomplete: %d changed file(s) have unverified graph revision; symbol attribution withheld (%s)\n",
+				len(verified.unverifiedFiles), formatUnverifiedFileSummary(verified.unverifiedFiles))
 		}
 		return mcp.NewToolResultText(b.String()), nil
 	}
 
-	return s.respondJSONOrTOON(ctx, req, map[string]any{
+	payload := map[string]any{
 		"files":         groups,
 		"total_symbols": totalSymbols,
 		"total_files":   len(groups),
 		"truncated":     truncated,
 		"complete":      complete,
-	})
+	}
+	if len(verified.unverifiedFiles) > 0 {
+		payload["unverified_files"] = verified.unverifiedFiles
+	}
+	return s.respondJSONOrTOON(ctx, req, payload)
 }
 
 // ---------------------------------------------------------------------------

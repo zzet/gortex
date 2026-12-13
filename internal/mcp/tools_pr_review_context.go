@@ -72,18 +72,19 @@ type reviewGate struct {
 // gates slice always carries one row per evaluated section so the verdict is
 // auditable.
 type prReviewContext struct {
-	Verdict        string                    `json:"verdict"`
-	Complete       bool                      `json:"complete"`
-	Gates          []reviewGate              `json:"gates"`
-	ChangedFiles   []string                  `json:"changed_files"`
-	ChangedSymbols int                       `json:"changed_symbols"`
-	DiffContext    []diffContextSymbol       `json:"diff_context,omitempty"`
-	Impact         *prReviewImpact           `json:"impact,omitempty"`
-	Contracts      *contractImpact           `json:"contracts,omitempty"`
-	Verify         *analysis.VerifyResult    `json:"verify,omitempty"`
-	Guards         []analysis.GuardViolation `json:"guards,omitempty"`
-	Simulation     *prReviewSimulation       `json:"simulation,omitempty"`
-	ConfigAudit    *audit.Report             `json:"config_audit,omitempty"`
+	Verdict         string                    `json:"verdict"`
+	Complete        bool                      `json:"complete"`
+	Gates           []reviewGate              `json:"gates"`
+	ChangedFiles    []string                  `json:"changed_files"`
+	UnverifiedFiles []string                  `json:"unverified_files,omitempty"`
+	ChangedSymbols  int                       `json:"changed_symbols"`
+	DiffContext     []diffContextSymbol       `json:"diff_context,omitempty"`
+	Impact          *prReviewImpact           `json:"impact,omitempty"`
+	Contracts       *contractImpact           `json:"contracts,omitempty"`
+	Verify          *analysis.VerifyResult    `json:"verify,omitempty"`
+	Guards          []analysis.GuardViolation `json:"guards,omitempty"`
+	Simulation      *prReviewSimulation       `json:"simulation,omitempty"`
+	ConfigAudit     *audit.Report             `json:"config_audit,omitempty"`
 }
 
 // diffContextSymbol is the graph-enriched view of one changed symbol: its
@@ -176,9 +177,12 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 
 	// Enumerate the changeset. Caller-supplied ids take precedence; otherwise
 	// map the git diff to changed symbols.
+	reader := s.readerFor(ctx)
 	var (
-		diff *analysis.DiffResult
-		ids  []string
+		diff     *analysis.DiffResult
+		verified *verifiedGitDiff
+		witness  *baseCorpusWitness
+		ids      []string
 	)
 	if idsArg := strings.TrimSpace(req.GetString("ids", "")); idsArg != "" {
 		diff = s.prReviewDiffFromIDs(ctx, idsArg)
@@ -189,11 +193,14 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 		if repoRoot == "" {
 			return mcp.NewToolResultError("could not resolve a repository root for the changeset diff"), nil
 		}
-		d, err := analysis.MapGitDiffContext(ctx, s.readerFor(ctx), repoRoot, repoPrefix, scope, baseRef)
+		witness = s.beginBaseCorpusWitness(ctx, reader, []string{repoPrefix})
+		defer witness.release()
+		var err error
+		verified, err = s.mapVerifiedGitDiffContext(ctx, reader, witness, repoRoot, repoPrefix, scope, baseRef)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		diff = d
+		diff = verified.diff
 		for _, cs := range diff.ChangedSymbols {
 			if cs.ID != "" {
 				ids = append(ids, cs.ID)
@@ -220,9 +227,9 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 		verifyGate   *reviewGate
 	)
 	if wantVerify {
-		changes := changedSymbolsToSignatureChanges(s.readerFor(ctx), diff.ChangedSymbols)
+		changes := changedSymbolsToSignatureChanges(reader, diff.ChangedSymbols)
 		if len(changes) > 0 {
-			verifyResult = analysis.VerifyChanges(s.readerFor(ctx), s.engineFor(ctx), changes)
+			verifyResult = analysis.VerifyChanges(reader, s.engineFor(ctx), changes)
 			out.Verify = verifyResult
 			g := prReviewVerifyGate(verifyResult)
 			verifyGate = &g
@@ -246,7 +253,7 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 
 	// --- composite impact (verdict input; also exposed) ---
 	if len(ids) > 0 {
-		imp, complete := diffImpactWithinBudget(impactCtx, s.readerFor(ctx), ids, communities, processes)
+		imp, complete := diffImpactWithinBudget(impactCtx, reader, ids, communities, processes)
 		if !complete {
 			out.Complete = false
 		}
@@ -306,11 +313,75 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 
 	// --- guards gate (architecture + co-change / boundary rules) ---
 	if len(ids) > 0 && (s.hasGuardRules(ids) || !s.architecture.IsEmpty()) {
-		guardReader := s.readerFor(ctx)
+		guardReader := reader
 		guards := s.evaluateGuards(guardReader, ids)
 		guards = append(guards, analysis.EvaluateArchitecture(guardReader, s.architecture, ids)...)
 		out.Guards = guards
 		out.Gates = append(out.Gates, prReviewGuardGate(guards))
+	}
+
+	// Single final metadata + base-witness validation over every admitted proof
+	// before independent simulate_chain / audit_agent_config sections append.
+	if verified != nil {
+		if dropped := s.reverifyDiffFiles(ctx, reader, witness, verified); len(dropped) > 0 {
+			out.Gates = nil
+			out.Verify = nil
+			out.Impact = nil
+			out.Contracts = nil
+			out.Guards = nil
+			if len(out.DiffContext) > 0 {
+				keptDC := out.DiffContext[:0]
+				for _, sym := range out.DiffContext {
+					if !dropped[sym.File] {
+						keptDC = append(keptDC, sym)
+					}
+				}
+				if len(keptDC) == 0 {
+					out.DiffContext = nil
+				} else {
+					out.DiffContext = keptDC
+				}
+			}
+			remaining := 0
+			for _, cs := range verified.diff.ChangedSymbols {
+				if !dropped[cs.FilePath] {
+					remaining++
+				}
+			}
+			out.ChangedSymbols = remaining
+		}
+		out.UnverifiedFiles = verified.unverifiedFiles
+		if len(verified.unverifiedFiles) > 0 {
+			out.Complete = false
+			note := detailf("%d changed file(s) have unverified graph revision; symbol attribution withheld (%s)",
+				len(verified.unverifiedFiles), formatUnverifiedFileSummary(verified.unverifiedFiles))
+			if wantDiffCtx {
+				updated := false
+				for i := range out.Gates {
+					if out.Gates[i].Name == "diff_context" {
+						if out.Gates[i].Status == prReviewPass {
+							out.Gates[i].Status = prReviewWarn
+						}
+						out.Gates[i].Detail += "; " + note
+						updated = true
+						break
+					}
+				}
+				if !updated {
+					out.Gates = append(out.Gates, reviewGate{
+						Name:   "diff_context",
+						Status: prReviewWarn,
+						Detail: note,
+					})
+				}
+			} else {
+				out.Gates = append(out.Gates, reviewGate{
+					Name:   "diff_attribution",
+					Status: prReviewWarn,
+					Detail: note,
+				})
+			}
+		}
 	}
 
 	// --- section: simulate_chain (gated on an explicit overlay session) ---
@@ -742,6 +813,9 @@ func prReviewContextPayload(out prReviewContext) map[string]any {
 		"gates":           out.Gates,
 		"changed_files":   out.ChangedFiles,
 		"changed_symbols": out.ChangedSymbols,
+	}
+	if len(out.UnverifiedFiles) > 0 {
+		m["unverified_files"] = out.UnverifiedFiles
 	}
 	if out.DiffContext != nil {
 		m["diff_context"] = out.DiffContext

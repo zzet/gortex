@@ -30,6 +30,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/zeebo/blake3"
+
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
@@ -143,6 +145,7 @@ type Match struct {
 	Language   string            `json:"language"`
 	Text       string            `json:"text"`
 	Captures   map[string]string `json:"captures,omitempty"`
+	SourceHash [32]byte          `json:"-"`
 }
 
 // Result wraps the match list with summary counts. `Truncated` is set
@@ -511,6 +514,10 @@ func matchPrepared(
 	cutoff *atomic.Pointer[matchCutoff],
 	emit func(Match),
 ) (dropped int) {
+	var (
+		srcHash     [32]byte
+		srcHashDone bool
+	)
 	parser.EachMatch(q, root, src, func(h parser.QueryResult) {
 		// Prefer a "@match" capture as the row's anchor; fall back
 		// to the largest captured node when the user didn't tag
@@ -530,6 +537,10 @@ func matchPrepared(
 				return
 			}
 		}
+		if !srcHashDone {
+			srcHash = blake3.Sum256(src)
+			srcHashDone = true
+		}
 		capCount := len(h.Captures)
 		if _, ok := h.Captures["match"]; ok {
 			capCount--
@@ -545,14 +556,15 @@ func matchPrepared(
 			}
 		}
 		m := Match{
-			File:     t.GraphPath,
-			Line:     line,
-			EndLine:  anchor.EndLine + 1,
-			Column:   anchor.StartCol,
-			EndCol:   anchor.EndCol,
-			Language: t.Language,
-			Text:     truncateRune(anchor.Text, maxMatchText),
-			Captures: caps,
+			File:       t.GraphPath,
+			Line:       line,
+			EndLine:    anchor.EndLine + 1,
+			Column:     anchor.StartCol,
+			EndCol:     anchor.EndCol,
+			Language:   t.Language,
+			Text:       truncateRune(anchor.Text, maxMatchText),
+			Captures:   caps,
+			SourceHash: srcHash,
 		}
 		if detector != nil {
 			m.Detector = detector.Name

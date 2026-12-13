@@ -35,6 +35,14 @@ type slowImpactReader struct {
 	calls   atomic.Int64
 }
 
+func (r *slowImpactReader) readReviewFileVersions(ctx context.Context, keys []graph.ConstantFileKey) (map[graph.ConstantFileKey]graph.FileMetaRow, bool) {
+	return readSelectedReviewFileVersions(ctx, r.Reader, keys)
+}
+
+func (r *slowImpactReader) SearchMutationRevision() (uint64, bool) {
+	return readerSearchMutationRevision(r.Reader)
+}
+
 func (r *slowImpactReader) GetInEdgesByNodeIDsContext(ctx context.Context, ids []string, limit int) (map[string][]*graph.Edge, bool, error) {
 	n := r.calls.Add(1)
 	if r.stallAt > 0 {
