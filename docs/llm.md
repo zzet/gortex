@@ -194,6 +194,7 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `llm-buzz` | `https://api.llm.buzz/api/v1` | `openai/gpt-5.4-mini` | `LLM_BUZZ_API_KEY` | `frontier` |
 | `llmtr` | `https://llmtr.com/v1` | `qwen/qwen3.8-flash` | `LLMTR_API_KEY` | `frontier` |
 | `morse` | `https://inference.trymorse.ai/v1` | `deepseek-ai/deepseek-v4.1-flash-uncensored` | `MORSE_API_KEY` | `frontier` |
+| `notholy` | `https://api.notholy.com/v1` | `notholy-vector` | `NOTHOLY_API_KEY` | `frontier` |
 | `opper` | `https://api.opper.ai/v3/compat` | `gpt-6.1-terra` | `OPPER_API_KEY` | `frontier` |
 | `requesty` | `https://router.requesty.ai/v1` (EU: `https://router.eu.requesty.ai/v1`) | `openai/gpt-4o-mini` | `REQUESTY_API_KEY` | `frontier` |
 | `runcrate` | `https://api.runcrate.ai/v1` | `deepseek-ai/DeepSeek-V4.1-Flash` | `RUNCRATE_API_KEY` | `frontier` |
@@ -202,7 +203,7 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `uberllm` | `https://api.uberllm.dev/v1` | `deepseek/deepseek-v4-flash` | `UBERLLM_API_KEY` | `frontier` |
 | `worldrouter` | `https://inference-api.worldrouter.ai/v1` | `claude-sonnet-4-6:value-lite` | `WORLDROUTER_API_KEY` | `frontier` |
 
-The `cheapaimodel`, `impact-relay` and `teamorouter` presets also send `reasoning_effort: none`: their default models reason by default, and the reasoning can use up the small output budget of the `assist` passes before any JSON is written. Kimi models accept `none` too. GLM models always reason: with `none` they returned HTTP 400 or an empty answer, and with the default effort they used up the 192-token expand budget, so they are not a good fit for `assist`.
+The `cheapaimodel`, `impact-relay`, `notholy` and `teamorouter` presets also send `reasoning_effort: none`: their default models reason by default, and the reasoning can use up the small output budget of the `assist` passes before any JSON is written. Kimi models accept `none` too. GLM models always reason: with `none` they returned HTTP 400 or an empty answer, and with the default effort they used up the 192-token expand budget, so they are not a good fit for `assist`.
 
 When `llm.provider` names `X`, gortex resolves it in this order: a true built-in provider `X` → your custom provider `X` (global `providers.json`, the opt-in repo-local one, or inline `llm.custom.X`) → the preset `X`. Your own entry always wins over a same-named preset, as a whole — no preset field leaks into it. `GORTEX_LLM_MODEL` / `GORTEX_LLM_EFFORT` apply on top of whichever entry is resolved.
 

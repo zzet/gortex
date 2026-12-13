@@ -117,6 +117,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("morse preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(morse))
 	}
 
+	nh := Config{Provider: "notholy"}
+	cp, ok = nh.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.notholy.com/v1" || cp.Model != "notholy-vector" || cp.APIKeyEnv != "NOTHOLY_API_KEY" || cp.SchemaMode != "prompt" || cp.ReasoningEffort != "none" || ProfileFor(nh) != ProfileFrontier {
+		t.Errorf("notholy preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(nh))
+	}
+
 	opper := Config{Provider: "opper"}
 	cp, ok = opper.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.opper.ai/v3/compat" || cp.Model != "gpt-6.1-terra" || cp.APIKeyEnv != "OPPER_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(opper) != ProfileFrontier {
