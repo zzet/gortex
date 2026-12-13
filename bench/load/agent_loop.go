@@ -20,34 +20,40 @@ type loopAgent struct {
 }
 
 type loopResult struct {
-	Agent      int      `json:"agent"`
-	Iteration  int      `json:"iteration"`
-	Complete   bool     `json:"complete"`
-	GortexOnly bool     `json:"gortex_only"`
-	FirstPass  bool     `json:"first_pass"`
-	ACK        bool     `json:"edit_ack"`
-	SemanticMS *float64 `json:"ack_to_semantic_ms"`
-	Tokens     int      `json:"context_tokens"`
-	Fallbacks  []string `json:"native_fallbacks,omitempty"`
-	Error      string   `json:"error,omitempty"`
-	attempts   []loopAttempt
-	pendingACK time.Time
+	Agent        int      `json:"agent"`
+	Iteration    int      `json:"iteration"`
+	Complete     bool     `json:"complete"`
+	GortexOnly   bool     `json:"gortex_only"`
+	FirstPass    bool     `json:"first_pass"`
+	ACK          bool     `json:"edit_ack"`
+	SemanticMS   *float64 `json:"ack_to_semantic_ms"`
+	SourceTries  int      `json:"post_ack_source_tries"`
+	SourceRPCMS  float64  `json:"post_ack_source_rpc_ms"`
+	SourceWaitMS float64  `json:"post_ack_source_wait_ms"`
+	Tokens       int      `json:"context_tokens"`
+	Fallbacks    []string `json:"native_fallbacks,omitempty"`
+	Error        string   `json:"error,omitempty"`
+	attempts     []loopAttempt
+	pendingACK   time.Time
 }
 
 type loopAttempt struct {
-	Agent       int             `json:"agent"`
-	Iteration   int             `json:"iteration"`
-	Step        string          `json:"step"`
-	Try         int             `json:"try"`
-	Started     time.Time       `json:"started"`
-	DurationMS  float64         `json:"duration_ms"`
-	Outcome     string          `json:"outcome"`
-	Error       string          `json:"error,omitempty"`
-	RetryWaitMS float64         `json:"retry_wait_ms,omitempty"`
-	UnrelatedMS *float64        `json:"unrelated_publication_ms"`
-	Tokens      int             `json:"context_tokens"`
-	Raw         json.RawMessage `json:"result,omitempty"`
-	exactAt     time.Time
+	Agent           int             `json:"agent"`
+	Iteration       int             `json:"iteration"`
+	Step            string          `json:"step"`
+	Try             int             `json:"try"`
+	Started         time.Time       `json:"started"`
+	DurationMS      float64         `json:"duration_ms"`
+	Outcome         string          `json:"outcome"`
+	Error           string          `json:"error,omitempty"`
+	RPCError        *rpcError       `json:"rpc_error,omitempty"`
+	ResendAfter     string          `json:"resend_after,omitempty"`
+	ResendExhausted bool            `json:"resend_budget_exhausted,omitempty"`
+	RetryWaitMS     float64         `json:"retry_wait_ms,omitempty"`
+	UnrelatedMS     *float64        `json:"unrelated_publication_ms"`
+	Tokens          int             `json:"context_tokens"`
+	Raw             json.RawMessage `json:"result,omitempty"`
+	exactAt         time.Time
 }
 
 func (a *loopAgent) plan(iteration int) []request {
@@ -128,8 +134,11 @@ func (a *loopAgent) step(ctx context.Context, row *loopResult, r request) (time.
 	params := map[string]any{"name": r.Tool, "arguments": args}
 	stepCtx, cancel := context.WithTimeout(ctx, a.opts.Deadline)
 	defer cancel()
+	var resendAfter string
+	var backoff func(context.Context, time.Duration) error
+	resends := 0
 	for n := 1; ; n++ {
-		attempt := loopAttempt{Agent: row.Agent, Iteration: row.Iteration, Step: r.name(), Try: n, Started: time.Now()}
+		attempt := loopAttempt{Agent: row.Agent, Iteration: row.Iteration, Step: r.name(), Try: n, Started: time.Now(), ResendAfter: resendAfter}
 		raw, err := a.client.call(stepCtx, "tools/call", params)
 		finished := time.Now()
 		attempt.DurationMS, attempt.Raw = milliseconds(finished.Sub(attempt.Started)), raw
@@ -141,6 +150,7 @@ func (a *loopAgent) step(ctx context.Context, row *loopResult, r request) (time.
 		var body map[string]any
 		if err != nil {
 			attempt.Outcome, attempt.Error = loopRPCFailure(err), err.Error()
+			errors.As(err, &attempt.RPCError)
 		} else {
 			attempt.Outcome, body = a.assess(attempt.Step, row.Iteration, raw)
 			if r.Tool == "edit" && attempt.Outcome == "correct" && body["graph_status"] == "pending" {
@@ -152,16 +162,42 @@ func (a *loopAgent) step(ctx context.Context, row *loopResult, r request) (time.
 				}
 			}
 		}
-		retry := r.Tool != "edit" && (attempt.Outcome == "publication_pending" || attempt.Outcome == "view_building" || attempt.Outcome == "stale_source")
-		var delayed time.Duration
-		if retry {
-			start := time.Now()
-			retry = waitContext(stepCtx, a.opts.Poll) == nil
-			delayed = time.Since(start)
-			attempt.RetryWaitMS = milliseconds(delayed)
+		// An admission refusal permits a resend. A pending read permits
+		// polling. Neither is authority to replay an ambiguous write.
+		resendAfter = ""
+		retry := false
+		switch attempt.Outcome {
+		case "not_admitted:route_moved", "not_admitted:view_building", "not_admitted:server_busy":
+			delay := busyBackoff(resends)
+			if r.Tool != "edit" || editProbeResendFits(stepCtx, attempt.Started, finished, delay) {
+				if backoff == nil {
+					backoff = editProbeRetrySleep(int64(row.Iteration), row.Agent, len(row.attempts))
+				}
+				start := time.Now()
+				retry = backoff(stepCtx, delay) == nil
+				attempt.RetryWaitMS = milliseconds(time.Since(start))
+			}
+			if retry {
+				resendAfter = attempt.Outcome
+				resends++
+			} else if ctx.Err() == nil {
+				attempt.ResendExhausted = true
+			}
+		case "publication_pending", "view_building", "stale_source":
+			if r.Tool != "edit" {
+				start := time.Now()
+				retry = waitContext(stepCtx, a.opts.Poll) == nil
+				delayed := time.Since(start)
+				attempt.RetryWaitMS = milliseconds(delayed)
+				if attempt.Outcome == "publication_pending" {
+					attempt.UnrelatedMS = a.unrelatedWait(body, delayed)
+				}
+			}
 		}
-		if attempt.Outcome == "publication_pending" {
-			attempt.UnrelatedMS = a.unrelatedWait(body, delayed)
+		if row.ACK && attempt.Step == "read.source" {
+			row.SourceTries++
+			row.SourceRPCMS += attempt.DurationMS
+			row.SourceWaitMS += attempt.RetryWaitMS
 		}
 		row.attempts = append(row.attempts, attempt)
 		if !retry {

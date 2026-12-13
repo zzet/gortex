@@ -122,8 +122,17 @@ func (c *loopCell) run(ctx context.Context, o loopOptions, root string, corpus C
 	defer func() {
 		stop, done := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer done()
-		_, _, err := p.stop(stop)
-		resultErr = errors.Join(resultErr, err, os.RemoveAll(p.SocketDir))
+		_, forced, stopErr := p.stop(stop)
+		if forced {
+			stopErr = errors.Join(stopErr, errors.New("private daemon required forced shutdown"))
+		}
+		_, crashes, logErr := collectLogs(p.Root)
+		for name, count := range crashes {
+			if count > 0 {
+				logErr = errors.Join(logErr, fmt.Errorf("daemon logs: %s=%d", name, count))
+			}
+		}
+		resultErr = errors.Join(resultErr, stopErr, logErr, os.RemoveAll(p.SocketDir))
 	}()
 	if err := p.addWorktree(boot); err != nil {
 		return err

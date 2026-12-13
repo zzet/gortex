@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -19,6 +21,101 @@ func loopReply(t *testing.T, body any) json.RawMessage {
 		t.Fatal(err)
 	}
 	return raw
+}
+
+func loopRefusal(t *testing.T, message string) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{"isError": true, "content": []any{map[string]string{"type": "text", "text": message}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestAgentLoopRecoversWithoutHidingFirstResponses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		target := loopTargetFor("independent", 0)
+		file, test := "quotes/"+target.file, "quotes/"+target.test
+		id := file + "::Quote00"
+		caller := map[string]any{"file_path": test, "id": test + "::TestQuote00"}
+		symbol := map[string]any{"id": id, "name": target.name, "file_path": file, "start_line": 3, "from_line": 3, "end_line": 6, "source": target.declaration(1)}
+		stale := map[string]any{"id": id, "name": target.name, "file_path": file, "start_line": 3, "from_line": 3, "end_line": 3, "source": target.declaration(0)}
+		replies := []json.RawMessage{
+			json.RawMessage(`{"content":[{"type":"text","text":"1. Quote00  function | ID:   quotes/lane00/quote00.go::Quote00"}]}`),
+			nil, // busy read
+			loopReply(t, map[string]any{"defines": []any{symbol}}),
+			loopReply(t, map[string]any{"by_depth": map[string]any{"1": []any{caller}}}),
+			loopRefusal(t, refusalRetryRouteMoved),
+			loopRefusal(t, refusalRetryNotRouted),
+			nil, // busy edit
+			loopReply(t, map[string]any{"path": file, "status": "applied", "replacements": 1, "disk_status": "committed", "freshness": map[string]any{"exact": true, "checkout_id": refusalRetryCheckout}}),
+			loopReply(t, stale),
+			loopReply(t, symbol),
+			loopReply(t, map[string]any{"scope": "unstaged", "changed_files": []string{target.file}, "changed_symbols": []any{symbol}}),
+			loopReply(t, map[string]any{"test_targets": []any{map[string]any{"file": test, "functions": []string{"TestQuote00"}}}}),
+			loopReply(t, map[string]any{"files": []any{map[string]any{"file_path": file, "symbols": []any{symbol}}}}),
+		}
+		client := &scriptedEditCaller{reply: func(ctx context.Context, n int) (json.RawMessage, error) {
+			time.Sleep(10 * time.Millisecond)
+			if replies[n] == nil {
+				return nil, &rpcError{Code: -32002, Data: map[string]any{"outcome": "server_busy", "delivery_unknown": false}}
+			}
+			return replies[n], nil
+		}}
+		a := loopAgent{client: client, target: target, checkout: refusalRetryCheckout, repo: privateRepo{Prefix: "quotes"}, opts: loopOptions{Deadline: 2 * time.Second, Poll: 50 * time.Millisecond}}
+		rows := make([]loopResult, 1)
+		a.develop(t.Context(), rows)
+		r, s := rows[0], summarizeLoops(rows)
+		if !r.GortexOnly || r.FirstPass || s.Steps != 8 || s.FirstCorrect != 5 || s.EditResends != 3 || s.ReadResends != 1 || s.OnlyAfterResend != 1 || s.ResendRecoveries != 1 {
+			t.Fatalf("recovered steps incorrectly scored: %+v, %+v", r, s)
+		}
+		if s.RouteRefusals != 1 || s.RouteEdits != 1 || s.RouteResent != 1 || s.RouteRecovered != 1 || s.ResendExhausted != 0 {
+			t.Fatalf("lost route recovery: %+v", s)
+		}
+		if r.SourceTries != 2 || r.SourceRPCMS != 20 || r.SourceWaitMS != 50 || r.SemanticMS == nil || *r.SemanticMS != 70 || s.Censored != 0 {
+			t.Fatalf("stale source or resend delay credited: %+v", r)
+		}
+	})
+}
+
+func TestAgentLoopRefusalBudgetAndUnknownDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		hold    time.Duration
+		unknown bool
+		want    string
+	}{
+		{"slow_refusal", 600 * time.Millisecond, false, "not_admitted:route_moved"},
+		{"unknown_after_refusal", 0, true, "rpc_error"},
+		{"deadline_after_refusal", 0, false, "deadline"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := &scriptedEditCaller{reply: func(ctx context.Context, n int) (json.RawMessage, error) {
+					if n == 0 {
+						time.Sleep(tc.hold)
+						return loopRefusal(t, refusalRetryRouteMoved), nil
+					}
+					if tc.unknown {
+						return nil, &rpcError{Code: -32002, Data: map[string]any{"outcome": "server_busy", "delivery_unknown": true}}
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}}
+				a := loopAgent{client: client, opts: loopOptions{Deadline: time.Second}}
+				start := time.Now()
+				var row loopResult
+				_, got := a.step(t.Context(), &row, request{Tool: "edit", Operation: "file", Arguments: map[string]any{"operation": "file"}})
+				if got != tc.want || time.Since(start) > time.Second {
+					t.Fatalf("refusal replay or deadline reset: %s after %v", got, time.Since(start))
+				}
+				s := summarizeLoops([]loopResult{row})
+				if tc.hold > 0 && (s.ResendExhausted != 1 || client.calls != 1) || tc.hold == 0 && (s.ResendExhausted != 0 || client.calls != 2) {
+					t.Fatalf("wrong budget accounting: %+v, calls=%d", s, client.calls)
+				}
+			})
+		})
+	}
 }
 
 func TestAgentLoopAttribution(t *testing.T) {
@@ -92,7 +189,7 @@ func TestAgentLoopSummaryRetainsFailuresAndFirstResponses(t *testing.T) {
 	if *s.TokensPerCompletedLoop.Value != 105 || *s.TokensPerGortexLoop.Value != 120 {
 		t.Fatalf("recovered or failed loop put in wrong token denominator: %+v", s)
 	}
-	if *s.FirstCorrectPercent.Value != 25 || s.FirstPassLoops != 0 || s.Semantic.Count != 1 || s.ACKs != 2 || s.UnrelatedPublication.Value != nil {
+	if *s.FirstCorrectPercent.Value != 25 || s.FirstPassLoops != 0 || s.Semantic.Count != 1 || s.ACKs != 2 || s.Censored != 1 || s.UnrelatedPublication.Value != nil {
 		t.Fatalf("retry or missing evidence credited: %+v", s)
 	}
 	if s := summarizeLoops(rows[2:]); s.TokensPerGortexLoop.Value != nil || s.Semantic.P50.Value != nil {
@@ -140,6 +237,10 @@ func TestAgentLoopExactProjectionAndCappedDiff(t *testing.T) {
 	row["freshness"] = fresh
 	if got, _ := a.assess("read.source", 1, loopReply(t, row)); got != "correct" {
 		t.Fatalf("exact projected source rejected: %s", got)
+	}
+	pending := map[string]any{"id": row["id"], "freshness": fresh, "complete": false, "source_state": "pending", "source_reason": "external_write"}
+	if got, _ := a.assess("read.source", 1, loopReply(t, pending)); got != "publication_pending" {
+		t.Fatalf("ID-only external write response with a projection receipt scored as %s", got)
 	}
 	fresh["readback_exact"] = false
 	if got, _ := a.assess("read.source", 1, loopReply(t, row)); got != "publication_pending" {
@@ -189,7 +290,10 @@ func TestAgentLoopDispatcherRefusal(t *testing.T) {
 }
 
 func TestAgentLoopPrecommitRefusal(t *testing.T) {
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	repo := privateRepo{Path: filepath.Join(root, "linked")}
 	a := loopAgent{repo: repo, target: loopTargetFor("independent", 0), run: &privateRun{Root: root, Repos: []privateRepo{repo}}}
 	file := filepath.Join(repo.Path, a.target.file)
@@ -210,7 +314,10 @@ func TestAgentLoopPrecommitRefusal(t *testing.T) {
 }
 
 func TestAgentLoopLostEditNeverReplays(t *testing.T) {
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	a := loopAgent{repo: privateRepo{Path: root}, target: loopTargetFor("independent", 2)}
 	file := filepath.Join(root, a.target.file)
 	if err := os.Mkdir(filepath.Dir(file), 0o700); err != nil {

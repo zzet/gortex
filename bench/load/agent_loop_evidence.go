@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -17,8 +18,16 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 			return "tool_error", nil
 		}
 		refusal := Attempt{Outcome: "error", Code: remote.Code, Error: remote.Error(), ErrorData: remote.Data}
-		if code := editProbeNoMutationRefusal(refusal); step == "edit.file" && code != "" {
-			return "not_admitted:" + code, nil
+		if step == "edit.file" {
+			switch editProbeTransientCheckoutRefusal(remote.Message) {
+			case "view_read_only":
+				return "not_admitted:route_moved", nil
+			case "view_building":
+				return "not_admitted:view_building", nil
+			}
+			if code := editProbeNoMutationRefusal(refusal); code != "" {
+				return "not_admitted:" + code, nil
+			}
 		}
 		if step == "edit.file" && strings.HasPrefix(remote.Message, "edit cancelled before the disk commit — nothing was written and the file is unchanged (disk_status=not_applied, receipt=commit-") {
 			return "not_applied", nil
@@ -55,8 +64,18 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 		// an exact ranked symbol ID counts, never that echo or a neighbour.
 		id := a.repo.Prefix + "/" + t.file + "::" + t.name
 		for line := range strings.SplitSeq(string(text), "\n") {
-			if strings.HasSuffix(line, " ·  id: "+id) {
-				return "correct", nil
+			rank, rest, ok := strings.Cut(strings.TrimSpace(line), ".")
+			if !ok {
+				continue
+			}
+			if n, err := strconv.Atoi(rank); err != nil || n < 1 {
+				continue
+			}
+			fields := strings.Fields(rest)
+			for i := 1; i < len(fields); i++ {
+				if strings.EqualFold(fields[i-1], "id:") && strings.Trim(fields[i], "`") == id {
+					return "correct", nil
+				}
 			}
 		}
 		return "target_not_ranked", nil
@@ -77,13 +96,18 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 		}
 		return "correct", body // graph publication is measured after physical ACK
 	}
+	// A projection receipt can outlive the source it covered after an
+	// external write. A pending ID-only response has no declaration to score.
+	if body["source_state"] == "pending" {
+		return "publication_pending", body
+	}
 	if step == "read.source" && fresh["exact"] == true && fresh["checkout_id"] == a.checkout && fresh["file_view"] == "projected" && fresh["readback_exact"] == true {
 		// Exact file-local source is usable while relationships are pending.
 		// The fixture still has to prove identity, span and the new revision.
 		return t.answer(step, iteration, body), body
 	}
 	state, _, complete := editProbeAnswerFreshness(body)
-	if state == "pending" || state == "pending_unknown" || body["graph_status"] == "pending" || body["source_state"] == "pending" {
+	if state == "pending" || state == "pending_unknown" || body["graph_status"] == "pending" {
 		return "publication_pending", body
 	}
 	if state != "" && state != "fresh" || complete != nil && !*complete {
