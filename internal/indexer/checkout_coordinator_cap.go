@@ -52,10 +52,6 @@ const (
 	// coordinatorParkProtect is how long after its last call a checkout
 	// cannot be parked.
 	coordinatorParkProtect = 120 * time.Second
-	// unparkSearchWait bounds how long a search of a parked checkout waits
-	// for the reactivated coordinator's first sample.
-	unparkSearchWait = 5 * time.Second
-	unparkSearchPoll = 25 * time.Millisecond
 	// coordinatorCapPassEvery is how often the park loop runs the cap rule
 	// without a wake, so a protected checkout that ages out is parked
 	// without waiting for the next admission.
@@ -204,10 +200,6 @@ type coordinatorCapState struct {
 	// catalog).
 	routeReady func(ctx context.Context, checkoutID string) bool
 }
-
-// activateParkedCheckout is how parking asks for a coordinator back; a
-// variable so a test can observe the request without building one.
-var activateParkedCheckout = (*CheckoutLifecycle).ActivateCheckout
 
 // wakeParker asks the park loop for a pass. It never blocks, and does
 // nothing when the loop is not running.
@@ -407,46 +399,4 @@ func (c *CheckoutCoordinator) capBusy() string {
 		}
 	}
 	return ""
-}
-
-// awaitParkedSearchCoordinator reactivates a parked checkout for a search
-// and waits, bounded by unparkSearchWait and ctx, until its coordinator is
-// registered and has recorded its first sample. With an unchanged tree that
-// sample keys the searcher to the same tree it served before. It returns nil
-// when the checkout is not parked, the lifecycle is closing, or the wait
-// ran out; the search then answers as for a checkout nothing indexes.
-func (l *CheckoutLifecycle) awaitParkedSearchCoordinator(ctx context.Context, checkoutID string) *CheckoutCoordinator {
-	if l == nil || !l.checkoutParked(checkoutID) {
-		return nil
-	}
-	if !activateParkedCheckout(l, checkoutID, "search of a parked checkout") {
-		return nil
-	}
-	waitCtx, cancel := context.WithTimeout(ctx, unparkSearchWait)
-	defer cancel()
-	ticker := time.NewTicker(unparkSearchPoll)
-	defer ticker.Stop()
-	for {
-		l.coordMu.Lock()
-		coordinator, closing := l.coordinators[checkoutID], l.coordinatorClosing
-		l.coordMu.Unlock()
-		if closing {
-			return nil
-		}
-		if coordinator != nil {
-			select {
-			case <-coordinator.sampled():
-				return coordinator
-			case <-coordinator.lifetimeContext().Done():
-				return nil
-			case <-waitCtx.Done():
-				return nil
-			}
-		}
-		select {
-		case <-waitCtx.Done():
-			return nil
-		case <-ticker.C:
-		}
-	}
 }

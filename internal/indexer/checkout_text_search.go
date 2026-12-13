@@ -78,19 +78,11 @@ type CheckoutTextQuery struct {
 //     return lines the view does not have.
 //   - The checkout has no route at all, so nothing has published a view of it
 //     and no layer vouches for what is on the root.
-//
-// A parked checkout is the one case where a missing coordinator is waited
-// for: the search reactivates it and waits, bounded, for its first sample
-// (awaitParkedSearchCoordinator), so an idle worktree that was parked to make
-// room answers instead of reporting that nothing indexes it.
 func (l *CheckoutLifecycle) GrepCheckout(ctx context.Context, q CheckoutTextQuery) ([]trigram.Match, bool, error) {
 	if l == nil || q.CheckoutID == "" || q.Query == "" {
 		return nil, false, nil
 	}
 	coordinator := l.coordinatorForText(ctx, q.CheckoutID)
-	if coordinator == nil {
-		coordinator = l.awaitParkedSearchCoordinator(ctx, q.CheckoutID)
-	}
 	if coordinator == nil {
 		return nil, false, nil
 	}
@@ -799,29 +791,7 @@ func (c *CheckoutCoordinator) textChainManifest(ctx context.Context, chain []int
 func (c *CheckoutCoordinator) noteDirtyFingerprint(fingerprint string) {
 	c.mu.Lock()
 	c.dirtyFingerprint = fingerprint
-	if fingerprint != "" {
-		if c.sampledCh == nil {
-			c.sampledCh = make(chan struct{})
-		}
-		select {
-		case <-c.sampledCh:
-		default:
-			close(c.sampledCh)
-		}
-	}
 	c.mu.Unlock()
-}
-
-// sampled is closed once a cycle has recorded the checkout's first
-// working-copy sample, the point from which a search is keyed to the tree on
-// disk rather than to nothing.
-func (c *CheckoutCoordinator) sampled() <-chan struct{} {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.sampledCh == nil {
-		c.sampledCh = make(chan struct{})
-	}
-	return c.sampledCh
 }
 
 // noteTextUse records that a search used the checkout's searcher at now.

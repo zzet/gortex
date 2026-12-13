@@ -744,10 +744,6 @@ type CheckoutCoordinator struct {
 	// read both without textMu (checkout_text_limits.go).
 	textUsedAt atomic.Int64
 	textLive   atomic.Bool
-	// sampledCh is closed by the first working-copy sample a cycle records
-	// (noteDirtyFingerprint), which is what a search of a parked checkout
-	// waits for after reactivating it. Guarded by mu.
-	sampledCh chan struct{}
 
 	cycleDone func(CheckoutCycle)
 	// prewarm loads the view reader's masks for a stack a flip will route
