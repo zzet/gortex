@@ -156,6 +156,82 @@ func TestBuildReceiptRepeatedFailureIsNotResumption(t *testing.T) {
 	}
 }
 
+func TestBuildReceiptPhaseBelongsToGeneration(t *testing.T) {
+	gate := NewViewBuildGate()
+	gate.Open()
+	ctx := gate.withAttempt(t.Context(), "poll", "checkout", nil)
+	release, err := gate.Acquire(ctx, ViewBuildBackground)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	a := attemptFrom(ctx)
+	a.payload(GenerationIdentity{GenerationKind: CommitLayerGenerationKind}, 10, false)
+	dirty := GenerationIdentity{GenerationKind: DirtyLayerGenerationKind, BaseGenerationID: 10}
+	a.payload(dirty, 11, false)
+	markPayloadPhase(ctx, 10, PublicationPublished)
+	markPayloadPhase(ctx, 11, PublicationSemanticDone)
+	first := gate.RecentBuilds()[0]
+	if first.Commit == nil || first.Dirty == nil || first.Commit.CommittedStage != "published" || first.Dirty.CommittedStage != "reserved" || first.Dirty.Phase != "semantic_done" {
+		t.Fatalf("phase crossed payloads: commit=%+v dirty=%+v", first.Commit, first.Dirty)
+	}
+	a.payload(dirty, 12, false)
+	markPayloadPhase(ctx, 11, PublicationPublished)
+	a.failed(11, context.Canceled)
+	if p := gate.RecentBuilds()[0].Dirty; p == nil || p.GenerationID != 12 || p.Phase != "reserved" || p.Failure != "" {
+		t.Fatalf("late events changed replacement: %+v", p)
+	}
+}
+
+func TestBuildReceiptDirtyRestart(t *testing.T) {
+	original := GenerationIdentity{GenerationKind: DirtyLayerGenerationKind, BaseGenerationID: 10, LowerViewFingerprint: "a"}
+	for _, tc := range []struct {
+		name        string
+		generation  int64
+		base        int64
+		fingerprint string
+		adopted     bool
+		wantRestart bool
+	}{
+		{"fresh", 12, 10, "a", false, true},
+		{"adopted", 12, 10, "a", true, false},
+		{"same reservation", 11, 10, "a", false, false},
+		{"changed input", 12, 10, "b", false, false},
+		{"changed base", 12, 20, "a", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := NewViewBuildGate()
+			gate.Open()
+			record := func(identity GenerationIdentity, id int64, adopted bool, failure error) {
+				ctx := gate.withAttempt(t.Context(), "poll", "checkout", nil)
+				release, err := gate.Acquire(ctx, ViewBuildBackground)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer release()
+				a := attemptFrom(ctx)
+				a.payload(identity, id, adopted)
+				if failure != nil {
+					a.failed(id, failure)
+				}
+				a.finish(&CheckoutCycle{}, failure)
+			}
+			record(original, 11, false, context.Canceled)
+			next := original
+			next.BaseGenerationID, next.LowerViewFingerprint = tc.base, tc.fingerprint
+			record(next, tc.generation, tc.adopted, nil)
+			history := gate.RecentBuilds()
+			var want uint64
+			if tc.wantRestart {
+				want = history[0].AttemptID
+			}
+			if got := history[1].Dirty.RestartOf; got != want {
+				t.Fatalf("dirty restart_of = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
 func TestBuildReceiptPromotionOnReentry(t *testing.T) {
 	gate := NewViewBuildGate()
 	gate.Open()

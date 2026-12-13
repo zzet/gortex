@@ -862,7 +862,7 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 			}
 		}
 		report.Work.mark("pass")
-		markPublicationPhase(ctx, PublicationExtracted)
+		markPayloadPhase(ctx, generationID, PublicationExtracted)
 		// Enrichment runs before the masks so anything it adds to the payload is
 		// covered by the claims derived from it, and before the producer states
 		// so what it did is what they describe. A cancelled build (a yielding
@@ -886,7 +886,7 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 			return err
 		}
 		report.Work.mark("enrich")
-		markPublicationPhase(ctx, PublicationSemanticDone)
+		markPayloadPhase(ctx, generationID, PublicationSemanticDone)
 		// The context separation has to have decided before the masks are
 		// derived from what remains. In the read-only-context mode it already
 		// ran, inside the pass, against the in-memory corpus — the store never
@@ -948,12 +948,12 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		if err := stampBuiltGeneration(ctx, handle); err != nil {
 			return err
 		}
-		markPublicationPhase(ctx, PublicationPayloadFlushed)
+		markPayloadPhase(ctx, generationID, PublicationPayloadFlushed)
 		if err := b.Store.PublishPayloadGeneration(ctx, generationID, time.Now().Unix()); err != nil {
 			return fmt.Errorf("indexer: publish generation %d: %w", generationID, err)
 		}
 		report.Work.mark("publish")
-		markPublicationPhase(ctx, PublicationPublished)
+		markPayloadPhase(ctx, generationID, PublicationPublished)
 		published = true
 		return nil
 	}()

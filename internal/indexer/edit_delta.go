@@ -548,7 +548,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 			return err
 		}
 		recordLastEditDelta(delta)
-		markPublicationPhase(ctx, PublicationExtracted)
+		markPayloadPhase(ctx, generationID, PublicationExtracted)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -636,7 +636,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 				zap.Int("node_claims", delta.EnrichmentNodeClaims))
 		}
 		report.Work.mark("enrich")
-		markPublicationPhase(ctx, PublicationSemanticDone)
+		markPayloadPhase(ctx, generationID, PublicationSemanticDone)
 		if err := b.declareProducers(req, handle, &report); err != nil {
 			return err
 		}
@@ -662,7 +662,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		if err := stampBuiltGeneration(ctx, handle); err != nil {
 			return err
 		}
-		markPublicationPhase(ctx, PublicationPayloadFlushed)
+		markPayloadPhase(ctx, generationID, PublicationPayloadFlushed)
 		var publishErr error
 		if delta.contractInputWitness != nil {
 			publishErr = b.Store.PublishPayloadGenerationWithInputWitness(ctx, generationID, time.Now().Unix(), delta.contractInputWitness)
@@ -682,7 +682,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 			delta.carryRegistry(generationID)
 		}
 		report.Work.mark("publish")
-		markPublicationPhase(ctx, PublicationPublished)
+		markPayloadPhase(ctx, generationID, PublicationPublished)
 		published = true
 		return nil
 	}()

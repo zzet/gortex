@@ -182,15 +182,24 @@ func (a *buildAttempt) payload(identity GenerationIdentity, generation int64, ad
 	a.mu.Unlock()
 }
 
-func (a *buildAttempt) phase(phase PublicationPhase, at time.Time) {
+// A cycle can publish both layers and replace a dirty batch with a fold.
+// A late mark for a superseded generation must not advance its replacement.
+func (a *buildAttempt) payloadLocked(generation int64) *payloadProgress {
+	if a.commit != nil && a.commit.generation == generation {
+		return a.commit
+	}
+	if a.dirty != nil && a.dirty.generation == generation {
+		return a.dirty
+	}
+	return nil
+}
+
+func (a *buildAttempt) phase(generation int64, phase PublicationPhase, at time.Time) {
 	if a == nil {
 		return
 	}
 	a.mu.Lock()
-	p := a.dirty
-	if p == nil {
-		p = a.commit
-	}
+	p := a.payloadLocked(generation)
 	if p == nil {
 		a.mu.Unlock()
 		return
@@ -222,10 +231,8 @@ func (a *buildAttempt) failed(generation int64, cause error) {
 		label = "contract_demand"
 	}
 	a.mu.Lock()
-	if a.commit != nil && a.commit.generation == generation {
-		a.commit.failure = label
-	} else if a.dirty != nil && a.dirty.generation == generation {
-		a.dirty.failure = label
+	if p := a.payloadLocked(generation); p != nil {
+		p.failure = label
 	}
 	a.mu.Unlock()
 }
@@ -279,16 +286,39 @@ func (a *buildAttempt) finishRef(result RefViewResult, err error) {
 	a.mu.Unlock()
 }
 
-func (p payloadProgress) status() *BuildPayloadStatus {
+func (p payloadProgress) status(targetID string, history []BuildAttemptStatus) *BuildPayloadStatus {
 	if p.phase == "" {
 		return nil
 	}
 	// Compute opaque identity only on status reads. Include dependency and
 	// lower-view inputs, not just HEAD, and never serialize the raw key.
 	digest := sha256.Sum256([]byte(generationIdentityKey(p.identity)))
-	return &BuildPayloadStatus{GenerationID: p.generation, BaseGeneration: p.identity.BaseGenerationID,
+	status := &BuildPayloadStatus{GenerationID: p.generation, BaseGeneration: p.identity.BaseGenerationID,
 		Tree: p.identity.TreeOID, InputID: hex.EncodeToString(digest[:16]), Phase: p.phase,
 		PhaseAtUnixMS: p.phaseAt, CommittedStage: p.committed, Failure: p.failure}
+	// Only a fresh reservation on identical inputs after a failed payload
+	// is evidence of a restart. Compare the last observation of this slot.
+	if p.adopted || p.generation == 0 {
+		return status
+	}
+	for i := len(history) - 1; i >= 0; i-- {
+		prev := &history[i]
+		if prev.TargetID != targetID {
+			continue
+		}
+		prior := prev.Dirty
+		if p.identity.GenerationKind == CommitLayerGenerationKind {
+			prior = prev.Commit
+		}
+		if prior == nil {
+			continue
+		}
+		if prior.InputID == status.InputID && prior.Failure != "" && prior.GenerationID != p.generation {
+			status.RestartOf = prev.AttemptID
+		}
+		break
+	}
+	return status
 }
 
 // RecentBuilds snapshots grants oldest first. Only the pointer ring is copied
@@ -318,21 +348,8 @@ func (g *ViewBuildGate) RecentBuilds() []BuildAttemptStatus {
 			dirty = *a.dirty
 		}
 		a.mu.Unlock()
-		s.Commit, s.Dirty = commit.status(), dirty.status()
-		// Only a fresh reservation on identical inputs after an unsuccessful
-		// attempt is evidence of a restart. Adoption is not resumption.
-		if s.Commit != nil && !commit.adopted && commit.generation != 0 {
-			for j := len(out) - 1; j >= 0; j-- {
-				prev := out[j]
-				if prev.TargetID != s.TargetID || prev.Commit == nil {
-					continue
-				}
-				if prev.Commit.InputID == s.Commit.InputID && prev.Commit.Failure != "" && prev.Commit.GenerationID != commit.generation {
-					s.Commit.RestartOf = prev.AttemptID
-				}
-				break
-			}
-		}
+		s.Commit = commit.status(s.TargetID, out)
+		s.Dirty = dirty.status(s.TargetID, out)
 		out = append(out, s)
 	}
 	return out
