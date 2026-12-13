@@ -26,23 +26,23 @@ const maxCommittedParentDiffs = 8
 // the existing dedicated-base pins keep their retention policy unchanged.
 func (c *CheckoutCoordinator) preferPrimaryAfterCommitMove(
 	ctx context.Context, primary, parent primaryBase, route store_sqlite.CheckoutRoute, targetTree string,
-) bool {
+) (bool, int) {
 	if parent.pinAnchor <= 0 {
-		return false
+		return false, -1
 	}
 	row, found, err := c.catalog.GetViewGeneration(ctx, route.CommitGenerationID)
 	if err != nil || !found || row.TreeOID == targetTree {
-		return false
+		return false, -1
 	}
 	if primary.treeOID == targetTree {
-		return true
+		return true, -1
 	}
 	direct, err := diffTreeChanges(ctx, c.root, primary.treeOID, targetTree)
 	if err != nil {
-		return false
+		return false, -1
 	}
 	borrowed, err := diffTreeChanges(ctx, c.root, parent.treeOID, targetTree)
-	return err == nil && len(direct) <= len(borrowed)
+	return err == nil && len(direct) <= len(borrowed), len(direct)
 }
 
 // chooseCommittedParent substitutes a substantially closer immutable tree for
@@ -52,9 +52,16 @@ func (c *CheckoutCoordinator) preferPrimaryAfterCommitMove(
 func (c *CheckoutCoordinator) chooseCommittedParent(
 	ctx context.Context, base primaryBase, targetTree string,
 ) (primaryBase, func(), bool) {
+	parent, release, _, ok := c.chooseCommittedParentWithBudget(ctx, base, targetTree)
+	return parent, release, ok
+}
+
+func (c *CheckoutCoordinator) chooseCommittedParentWithBudget(
+	ctx context.Context, base primaryBase, targetTree string,
+) (primaryBase, func(), int, bool) {
 	if base.pinned || base.generationID <= 0 || !validGitOID(base.treeOID) || !validGitOID(targetTree) || base.treeOID == targetTree ||
 		c.releaseRequestedBasePin() == base.generationID {
-		return base, nil, false
+		return base, nil, -1, false
 	}
 	identity := c.commitIdentity(base, targetTree)
 	// Preserve exact own-checkout adoption even when its row is older than
@@ -62,10 +69,10 @@ func (c *CheckoutCoordinator) chooseCommittedParent(
 	// cache entries, which requires build admission the caller has not taken.
 	own, err := c.catalog.FindReusableViewGenerations(ctx, commitGenerationLookup(identity), maxStoredCommitLayerCandidates)
 	if err != nil {
-		return base, nil, false
+		return base, nil, -1, false
 	}
 	if _, ok := selectReusableCommitGeneration(own, generationIdentityKey(identity)); ok {
-		return base, nil, false
+		return base, nil, -1, false
 	}
 	rows, err := c.catalog.ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{
 		GraphID: base.graphID, OwnerKind: checkoutLayerOwnerKind,
@@ -73,7 +80,7 @@ func (c *CheckoutCoordinator) chooseCommittedParent(
 		Limit:  maxSharedCommitLayerCandidates,
 	})
 	if err != nil {
-		return base, nil, false
+		return base, nil, -1, false
 	}
 	candidates := make([]store_sqlite.ViewGeneration, 0, maxCommittedParentDiffs)
 	for _, row := range rows {
@@ -83,7 +90,7 @@ func (c *CheckoutCoordinator) chooseCommittedParent(
 		if sameCommitLayerInputs(row, identity) {
 			// Exact sharing is cheaper than any new build, including one over
 			// a closer parent. Keep its established adoption path unchanged.
-			return base, nil, false
+			return base, nil, -1, false
 		}
 		probe := c.commitIdentity(base, row.TreeOID)
 		if row.CheckoutID != "" && validGitOID(row.TreeOID) && sameCommitLayerInputs(row, probe) && len(candidates) < maxCommittedParentDiffs {
@@ -91,11 +98,11 @@ func (c *CheckoutCoordinator) chooseCommittedParent(
 		}
 	}
 	if len(candidates) == 0 {
-		return base, nil, false
+		return base, nil, -1, false
 	}
 	primaryChanges, err := diffTreeChanges(ctx, c.root, base.treeOID, targetTree)
 	if err != nil || len(primaryChanges) < 16 {
-		return base, nil, false
+		return base, nil, -1, false
 	}
 	// A candidate must remove more than half the changed paths. Small wins
 	// do not justify another layer in every subsequent graph read.
@@ -117,9 +124,9 @@ func (c *CheckoutCoordinator) chooseCommittedParent(
 		selected, release, bestChanges = parent, view.Close, len(changes)
 	}
 	if release == nil {
-		return base, nil, false
+		return base, nil, -1, false
 	}
-	return selected, release, true
+	return selected, release, len(primaryChanges), true
 }
 
 // openCommittedParent is the common admission rule for selection, persisted
@@ -186,8 +193,19 @@ func (c *CheckoutCoordinator) openCommittedParent(
 	}
 	return primaryBase{
 		graphID: graphID, generationID: row.GenerationID, treeOID: row.TreeOID,
-		pinned: true, pinAnchor: anchor.GenerationID,
+		pinned: true, pinAnchor: anchor.GenerationID, pinAnchorTreeOID: anchor.TreeOID,
 	}, view, true
+}
+
+func (c *CheckoutCoordinator) completeCommittedLayer(ctx context.Context, generationID int64) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	states, err := c.store.AtGeneration(generationID).ProducerStates()
+	if err != nil {
+		return false, err
+	}
+	return completeCommittedParentProducers(states), nil
 }
 
 func completeCommittedParentProducers(states []store_sqlite.ProducerCompleteness) bool {

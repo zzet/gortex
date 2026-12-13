@@ -897,6 +897,8 @@ type primaryBase struct {
 	// pinAnchor is the dedicated ancestor retained by a reused committed
 	// parent. Zero keeps the ordinary dedicated-base pin representation.
 	pinAnchor int64
+	// pinAnchorTreeOID is the immutable tree OID of pinAnchor's catalog row.
+	pinAnchorTreeOID string
 }
 
 // NewCheckoutCoordinator builds a coordinator and starts its loop. The caller
@@ -2148,16 +2150,25 @@ func (c *CheckoutCoordinator) reconcile(ctx context.Context) CheckoutCycle {
 	// pinRoutedBase refuses in the legacy regime and whenever anything but the
 	// base moved, so both fall through to the paths they always took.
 	primary := base
+	canonicalChanges := -1
+	var releaseParent func()
 	base, pinned := c.pinRoutedBase(ctx, base, route)
-	if pinned && c.preferPrimaryAfterCommitMove(ctx, primary, base, route, head.HeadTree) {
-		base, pinned = primary, false
-		c.notePinnedBase(0)
+	if pinned {
+		preferPrimary, directChanges := c.preferPrimaryAfterCommitMove(ctx, primary, base, route, head.HeadTree)
+		if preferPrimary {
+			base, pinned = primary, false
+			c.notePinnedBase(0)
+		} else if base.pinAnchor > 0 && base.pinAnchorTreeOID == primary.treeOID && directChanges >= 0 {
+			canonicalChanges = directChanges
+		}
 	}
 	out.BasePinned = pinned
 	if !pinned && route.CommitGenerationID == 0 {
-		if parent, release, ok := c.chooseCommittedParent(ctx, base, head.HeadTree); ok {
+		if parent, release, primaryChanges, ok := c.chooseCommittedParentWithBudget(ctx, base, head.HeadTree); ok {
 			defer release()
+			releaseParent = release
 			base = parent
+			canonicalChanges = primaryChanges
 			c.notePinnedBase(base.retirementAnchor())
 			out.BasePinned = true
 		}
@@ -2184,7 +2195,33 @@ func (c *CheckoutCoordinator) reconcile(ctx context.Context) CheckoutCycle {
 	}
 
 	lap("base_recompose")
-	commitGeneration, err := c.reconcileCommitSlot(ctx, base, head.HeadTree, &route, &out)
+	commitGeneration, err := c.reconcileCommitSlotWithBudget(ctx, base, head.HeadTree, canonicalChanges, &route, &out)
+	if errors.Is(err, errClosureTruncated) && base.pinAnchor > 0 {
+		if releaseParent != nil {
+			releaseParent()
+		}
+		c.logger.Debug("checkout coordinator: declined committed parent due to truncated closure; falling back to primary",
+			zap.String("checkout", c.checkoutID),
+			zap.Int64("parent_generation", base.generationID),
+			zap.Int64("primary_generation", primary.generationID))
+		if !pinned {
+			c.notePinnedBase(0)
+			out.BasePinned = false
+		}
+		// Recheck HEAD before fallback: speculative planning ran before Build's
+		// checkNeeded hooks, and primary fallback may reuse an existing generation
+		// (where reconcileDirtySlot reuses the cycle sample without re-sampling).
+		if checkErr := c.commitTargetCheck(head.HeadTree)(ctx); checkErr != nil {
+			err = checkErr
+		} else {
+			base = primary
+			commitGeneration, err = c.reconcileCommitSlotWithBudget(ctx, base, head.HeadTree, -1, &route, &out)
+			if err == nil {
+				c.notePinnedBase(0)
+				out.BasePinned = false
+			}
+		}
+	}
 	lap("commit_slot")
 	if err != nil {
 		if c.rescheduleObsoleteCommit(err, &out) {
@@ -3217,13 +3254,11 @@ func (c *CheckoutCoordinator) ensureRoute(ctx context.Context, base primaryBase)
 // reconcileCommitSlot points the commit slot at a generation describing the
 // checkout's HEAD tree over the primary's base, building one only when no
 // generation with that identity can be reached.
-func (c *CheckoutCoordinator) reconcileCommitSlot(
-	ctx context.Context,
-	base primaryBase,
-	targetTree string,
-	route *store_sqlite.CheckoutRoute,
-	out *CheckoutCycle,
-) (int64, error) {
+func (c *CheckoutCoordinator) reconcileCommitSlot(ctx context.Context, base primaryBase, targetTree string, route *store_sqlite.CheckoutRoute, out *CheckoutCycle) (int64, error) {
+	return c.reconcileCommitSlotWithBudget(ctx, base, targetTree, -1, route, out)
+}
+
+func (c *CheckoutCoordinator) reconcileCommitSlotWithBudget(ctx context.Context, base primaryBase, targetTree string, canonicalChanges int, route *store_sqlite.CheckoutRoute, out *CheckoutCycle) (int64, error) {
 	identity := c.commitIdentity(base, targetTree)
 	key := generationIdentityKey(identity)
 
@@ -3269,7 +3304,7 @@ func (c *CheckoutCoordinator) reconcileCommitSlot(
 		return 0, admissionErr
 	}
 	previous := route.CommitGenerationID
-	generationID, reused, err := c.resolveCommitLayer(ctx, base, targetTree)
+	generationID, reused, err := c.resolveCommitLayerWithBudget(ctx, base, targetTree, canonicalChanges)
 	if err != nil {
 		return 0, err
 	}
@@ -3374,15 +3409,50 @@ func (c *CheckoutCoordinator) baseMovedUnderCycle(ctx context.Context, base prim
 // It touches the route not at all. That is what lets a transition build a
 // whole stack for a graph the checkout is not being served from yet and only
 // then decide, in one write, that it is.
-func (c *CheckoutCoordinator) resolveCommitLayer(
-	ctx context.Context, base primaryBase, targetTree string,
+func (c *CheckoutCoordinator) resolveCommitLayer(ctx context.Context, base primaryBase, targetTree string) (int64, bool, error) {
+	return c.resolveCommitLayerWithBudget(ctx, base, targetTree, -1)
+}
+
+func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
+	ctx context.Context, base primaryBase, targetTree string, canonicalChanges int,
 ) (generationID int64, reused bool, err error) {
 	identity := c.commitIdentity(base, targetTree)
+	requireComplete := base.pinAnchor > 0
 	if cached, ok := c.cachedCommit(ctx, generationIdentityKey(identity)); ok {
-		return cached, true, nil
+		if !requireComplete {
+			return cached, true, nil
+		}
+		complete, err := c.completeCommittedLayer(ctx, cached)
+		if err != nil {
+			return 0, false, err
+		}
+		if complete {
+			return cached, true, nil
+		}
 	}
-	if stored, ok := c.storedCommit(ctx, identity); ok {
-		return stored, true, nil
+	if stored, ok, err := c.storedCommitWithPolicy(ctx, identity, requireComplete); err != nil || ok {
+		return stored, ok, err
+	}
+	var budgetChanges int
+	if requireComplete {
+		if canonicalChanges < 0 {
+			switch {
+			case base.pinAnchorTreeOID == targetTree:
+				canonicalChanges = 0
+			case validGitOID(base.pinAnchorTreeOID):
+				direct, diffErr := diffTreeChanges(ctx, c.root, base.pinAnchorTreeOID, targetTree)
+				if diffErr != nil {
+					if ctx.Err() != nil {
+						return 0, false, ctx.Err()
+					}
+					return 0, false, errClosureTruncated
+				}
+				canonicalChanges = len(direct)
+			default:
+				return 0, false, errClosureTruncated
+			}
+		}
+		budgetChanges = canonicalChanges
 	}
 	started := time.Now()
 	var baseReader LayerBase = c.store.AtGeneration(base.generationID)
@@ -3400,18 +3470,22 @@ func (c *CheckoutCoordinator) resolveCommitLayer(
 		baseReader = c.ancestryLayerBase(view)
 	}
 	generationID, report, err := c.builder.BuildCommitLayer(WithIndexOrigin(ctx, "checkout_coordinator"), CommitLayerRequest{
-		checkNeeded:   c.commitTargetCheck(targetTree),
-		Identity:      identity,
-		Base:          baseReader,
-		RepoDir:       c.root,
-		BaseTreeOID:   base.treeOID,
-		TargetTreeOID: targetTree,
-		RootPath:      c.root,
-		RepoPrefix:    c.repoPrefix,
-		WorkspaceID:   c.workspaceID,
-		ProjectID:     c.projectID,
+		checkNeeded:            c.commitTargetCheck(targetTree),
+		closureBudgetChanges:   budgetChanges,
+		rejectTruncatedClosure: requireComplete,
+		Identity:               identity,
+		Base:                   baseReader,
+		RepoDir:                c.root,
+		BaseTreeOID:            base.treeOID,
+		TargetTreeOID:          targetTree,
+		RootPath:               c.root,
+		RepoPrefix:             c.repoPrefix,
+		WorkspaceID:            c.workspaceID,
+		ProjectID:              c.projectID,
 	})
-	viewmetrics.Observe(viewmetrics.CoordinatorBuildSeconds, time.Since(started), viewmetrics.SlotCommit)
+	if !errors.Is(err, errClosureTruncated) {
+		viewmetrics.Observe(viewmetrics.CoordinatorBuildSeconds, time.Since(started), viewmetrics.SlotCommit)
+	}
 	if err != nil {
 		return 0, false, err
 	}
@@ -4330,6 +4404,11 @@ func (c *CheckoutCoordinator) adoptedCommitRowFor(row store_sqlite.ViewGeneratio
 // zero; TestStoredCommitLayerReuseWritesOnlyTheCacheEviction measures the
 // evicting one and attributes every write to the generation the cache gave up.
 func (c *CheckoutCoordinator) storedCommit(ctx context.Context, identity GenerationIdentity) (int64, bool) {
+	generationID, ok, _ := c.storedCommitWithPolicy(ctx, identity, false)
+	return generationID, ok
+}
+
+func (c *CheckoutCoordinator) storedCommitWithPolicy(ctx context.Context, identity GenerationIdentity, requireComplete bool) (int64, bool, error) {
 	key := generationIdentityKey(identity)
 	rows, err := c.catalog.FindReusableViewGenerations(ctx, commitGenerationLookup(identity), maxStoredCommitLayerCandidates)
 	if err != nil {
@@ -4338,28 +4417,46 @@ func (c *CheckoutCoordinator) storedCommit(ctx context.Context, identity Generat
 		// to avoid.
 		c.logger.Debug("checkout coordinator: stored commit layer lookup failed",
 			zap.String("checkout", c.checkoutID), zap.Error(err))
-		return 0, false
+		return 0, false, nil
 	}
-	generationID, ok := selectReusableCommitGeneration(rows, key)
+	var generationID int64
+	var ok bool
+	if !requireComplete {
+		generationID, ok = selectReusableCommitGeneration(rows, key)
+	} else {
+		for _, row := range rows {
+			if !servableGeneration(row.State) || generationRowKey(row) != key {
+				continue
+			}
+			complete, checkErr := c.completeCommittedLayer(ctx, row.GenerationID)
+			if checkErr != nil {
+				return 0, false, checkErr
+			}
+			if complete {
+				generationID, ok = row.GenerationID, true
+				break
+			}
+		}
+	}
 	if !ok {
-		if generationID, ok = c.sharedCommit(ctx, identity); !ok {
-			return 0, false
+		if generationID, ok, err = c.sharedCommitWithPolicy(ctx, identity, requireComplete); err != nil || !ok {
+			return 0, false, err
 		}
 	}
 	c.retainCommit(ctx, key, generationID)
-	return generationID, true
+	return generationID, true, nil
 }
 
-// sharedCommit adopts a commit layer another checkout of the graph built for
-// the same state: same base generation and base tree, same target tree, same
-// configuration, extractor, resolver and dependency identity. A commit layer
-// is a function of exactly those inputs — the checkout only names who built
-// it — so a new checkout at a tree another checkout already routes (a fresh
-// worktree of a branch, a restart that minted a new identity) serves that
+// sharedCommitWithPolicy adopts a commit layer another checkout of the graph
+// built for the same state: same base generation and base tree, same target
+// tree, same configuration, extractor, resolver and dependency identity. A
+// commit layer is a function of exactly those inputs — the checkout only names
+// who built it — so a new checkout at a tree another checkout already routes (a
+// fresh worktree of a branch, a restart that minted a new identity) serves that
 // layer instead of indexing the tree again. Retirement is safe to share: a
 // generation any route, ref view or dependent generation references is never
 // retired (the catalog's reference guard), whichever checkout offers it.
-func (c *CheckoutCoordinator) sharedCommit(ctx context.Context, identity GenerationIdentity) (int64, bool) {
+func (c *CheckoutCoordinator) sharedCommitWithPolicy(ctx context.Context, identity GenerationIdentity, requireComplete bool) (int64, bool, error) {
 	sharedCommitLookups.Add(1)
 	rows, err := c.catalog.ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{
 		GraphID:   identity.GraphID,
@@ -4370,7 +4467,7 @@ func (c *CheckoutCoordinator) sharedCommit(ctx context.Context, identity Generat
 	if err != nil {
 		c.logger.Debug("checkout coordinator: shared commit layer lookup failed",
 			zap.String("checkout", c.checkoutID), zap.Error(err))
-		return 0, false
+		return 0, false, nil
 	}
 	var best int64
 	for _, row := range rows {
@@ -4380,20 +4477,30 @@ func (c *CheckoutCoordinator) sharedCommit(ctx context.Context, identity Generat
 		if !servableGeneration(row.State) || !sameCommitLayerInputs(row, identity) {
 			continue
 		}
-		if row.GenerationID > best {
-			best = row.GenerationID
+		if row.GenerationID <= best {
+			continue
 		}
+		if requireComplete {
+			complete, checkErr := c.completeCommittedLayer(ctx, row.GenerationID)
+			if checkErr != nil {
+				return 0, false, checkErr
+			}
+			if !complete {
+				continue
+			}
+		}
+		best = row.GenerationID
 	}
 	if best == 0 {
-		return 0, false
+		return 0, false, nil
 	}
 	c.logger.Info("checkout coordinator: adopted another checkout's commit layer",
 		zap.String("checkout", c.checkoutID), zap.Int64("generation", best),
 		zap.String("tree", identity.TreeOID))
-	return best, true
+	return best, true, nil
 }
 
-// sharedCommitLookups counts the catalog scans sharedCommit made (tests).
+// sharedCommitLookups counts the catalog scans sharedCommitWithPolicy made (tests).
 var sharedCommitLookups atomic.Int64
 
 // sameCommitLayerInputs reports whether a stored generation was built from

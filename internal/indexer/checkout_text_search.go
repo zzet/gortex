@@ -543,6 +543,15 @@ func (c *CheckoutCoordinator) textCorpus(ctx context.Context, route store_sqlite
 		}
 		state.commitSide, state.commitSideFor = nil, 0
 		if routed && route.CommitGenerationID > 0 {
+			if parentID, err := c.borrowedCommitParentID(ctx, route.CommitGenerationID); err != nil {
+				return textCorpusSet{}, err
+			} else if parentID > 0 {
+				parentClaims, err := c.cachedLayerClaims(ctx, parentID, nil)
+				if err != nil {
+					return textCorpusSet{}, err
+				}
+				foldTextClaims(commit, parentClaims)
+			}
 			claims, err := c.cachedLayerClaims(ctx, route.CommitGenerationID, nil)
 			if err != nil {
 				return textCorpusSet{}, err
@@ -562,6 +571,18 @@ func (c *CheckoutCoordinator) textCorpus(ctx context.Context, route store_sqlite
 		}
 	}
 	return textCorpusSet{commit: commit, dirty: dirty}, nil
+}
+
+func (c *CheckoutCoordinator) borrowedCommitParentID(ctx context.Context, commitGenerationID int64) (int64, error) {
+	row, found, err := c.catalog.GetViewGeneration(ctx, commitGenerationID)
+	if err != nil || !found || row.BaseGenerationID <= 0 {
+		return 0, err
+	}
+	baseRow, found, err := c.catalog.GetViewGeneration(ctx, row.BaseGenerationID)
+	if err != nil || !found || baseRow.GenerationKind != CommitLayerGenerationKind {
+		return 0, err
+	}
+	return baseRow.GenerationID, nil
 }
 
 // textClaim is one path a generation claims, as the text corpus folds it:

@@ -29,6 +29,13 @@ type CommitLayerRequest struct {
 	// build remains valid even when nobody has its tree checked out; a
 	// coordinator can instead abandon work its checkout no longer needs.
 	checkNeeded func(context.Context) error
+	// closureBudgetChanges carries the canonical change count against the
+	// dedicated anchor when building over a borrowed committed parent.
+	// Zero uses len(changes) unless rejectTruncatedClosure is set.
+	closureBudgetChanges int
+	// rejectTruncatedClosure aborts before generation allocation and durable
+	// writes with errClosureTruncated when the planned closure truncates.
+	rejectTruncatedClosure bool
 
 	// Identity names the generation. GenerationKind and TreeOID are stamped by
 	// the builder from the request's own fields, so a caller cannot name one
@@ -86,15 +93,17 @@ func (b *SparseGenerationBuilder) BuildCommitLayer(
 	identity.TreeOID = req.TargetTreeOID
 
 	build := BuildRequest{
-		checkNeeded: req.checkNeeded,
-		Identity:    identity,
-		Base:        req.Base,
-		Target:      target,
-		Changes:     changes,
-		RootPath:    req.RootPath,
-		RepoPrefix:  req.RepoPrefix,
-		WorkspaceID: req.WorkspaceID,
-		ProjectID:   req.ProjectID,
+		checkNeeded:            req.checkNeeded,
+		closureBudgetChanges:   req.closureBudgetChanges,
+		rejectTruncatedClosure: req.rejectTruncatedClosure,
+		Identity:               identity,
+		Base:                   req.Base,
+		Target:                 target,
+		Changes:                changes,
+		RootPath:               req.RootPath,
+		RepoPrefix:             req.RepoPrefix,
+		WorkspaceID:            req.WorkspaceID,
+		ProjectID:              req.ProjectID,
 	}
 	if enrichesWorkingCopy(identity) {
 		build.committedTypecheck = &committedTypecheckStage{CheckoutID: identity.CheckoutID}
