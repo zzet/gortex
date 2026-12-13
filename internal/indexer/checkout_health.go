@@ -116,6 +116,14 @@ func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error
 	if count, registered := metrics.Counters[idleDeferred]; registered {
 		out.Counters[idleDeferred] = count
 	}
+	// A running coordinator registers its WAL refresh series at zero, so
+	// status can say no refresh was refused rather than omit the series.
+	for _, event := range [...]string{viewmetrics.RefreshWALRefused, viewmetrics.RefreshWALRetry} {
+		key := viewmetrics.CheckoutRefreshWALTotal + "{event=" + event + "}"
+		if count, registered := metrics.Counters[key]; registered {
+			out.Counters[key] = count
+		}
+	}
 	// A sampled idle pool has a known level even in the sparse status map.
 	for _, key := range [...]string{"store_reader_inuse{pool=interactive}", "store_reader_inuse{pool=background}"} {
 		if inUse, observed := metrics.Gauges[key]; observed && inUse == 0 {
