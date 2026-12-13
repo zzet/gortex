@@ -532,6 +532,9 @@ type CheckoutCoordinator struct {
 	// announceWrite replaces the store's AnnounceWrite for a waiting refresh
 	// ticket (a test seam; nil uses the store).
 	announceWrite func() func()
+	// beforeAdmissionPrecheckSample runs between the lock-free admission
+	// check's route read and its working-copy sample (a test seam).
+	beforeAdmissionPrecheckSample func()
 
 	// requestBase is CheckoutCoordinatorConfig.RequestBase; nil asks nothing.
 	requestBase func(string)
