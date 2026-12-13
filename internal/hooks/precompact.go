@@ -2,12 +2,15 @@ package hooks
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/zzet/gortex/internal/textsafe"
@@ -305,69 +308,187 @@ func cappedText(s string, maxLines, maxBytes int) string {
 	return cut + "\n… truncated …\n"
 }
 
-// callServerTool resolves a Gortex tool call for a hook handler. Live hook
-// invocations carry a CWD and use the daemon's default AF_UNIX socket first;
-// the optional HTTP REST surface is a compatibility fallback for older
-// integrations and focused tests. Returns "" on any error so callers degrade
-// silently.
+// callServerTool resolves a Gortex tool call for a hook handler and returns
+// "" on any error so callers degrade silently. See callServerToolReach for
+// how the call is carried and for the reachability verdict a caller that
+// reports a stalled daemon needs instead.
+func callServerTool(port int, name string, args map[string]any) string {
+	raw, _ := callServerToolReach(port, name, args)
+	return raw
+}
+
+// callServerToolDialFn is the TCP dialer callServerToolHTTP uses; tests swap
+// it to simulate slow dial refusals past detectChangesBudget without needing a
+// packet-dropping firewall.
+var callServerToolDialFn = (&net.Dialer{}).DialContext
+
+// callProbe tracks transport progress inside callServerToolReachCtx so
+// callServerToolWithin can tell a slow failed/pending TCP dial apart from a
+// connected daemon that stalled before answering.
+type callProbe struct {
+	inHTTP        atomic.Bool
+	dialConnected atomic.Bool
+}
+
+// callServerToolReach resolves a Gortex tool call for a hook handler and
+// reports whether a daemon was reached. Live hook invocations carry a CWD and
+// use the daemon's default AF_UNIX socket first; the optional HTTP REST surface
+// is a compatibility fallback for older integrations and focused tests. It
+// returns "" on any error so callers degrade silently.
 //
 // The socket fallback is gated on a set hookCWD (see setHookCWD): the pure-HTTP
 // unit tests never set it, so they keep their existing "no bridge" semantics,
 // while a live hook process — which sets hookCWD from the payload — reaches a
 // normally-running daemon that only listens on the socket.
-func callServerTool(port int, name string, args map[string]any) string {
-	cwd := loadHookCWD()
+//
+// reached is true once a transport got an answer — the daemon socket read a
+// response frame, or an HTTP response arrived — whatever it said: a tool
+// error or a non-200 counts, since something is listening. It is false only
+// when no transport did — every dial was refused, every connection dropped —
+// which is what an unreachable bridge looks like, however long the failure
+// took. It is not inferred from the reply's timing: a refused dial can
+// outlast a briefing's whole budget (#2250).
+//
+// The daemon socket is tried first and is authoritative: when it answers
+// with nothing usable — it refuses a wait_deadline that passed before it took
+// the call up — the call ends there, reached, instead of falling through to
+// the HTTP port, which nothing usually listens on in a live session, whose
+// silence would then read as an unreachable bridge. Only an unreachable
+// socket falls through to HTTP.
+func callServerToolReach(port int, name string, args map[string]any) (raw string, reached bool) {
+	return callServerToolReachCtx(context.Background(), port, name, args, loadHookCWD(), callServerToolDaemonFn, callServerToolDialFn, nil)
+}
+
+func callServerToolReachCtx(
+	ctx context.Context,
+	port int,
+	name string,
+	args map[string]any,
+	cwd string,
+	daemonFn func(string, string, map[string]any) (raw string, reached bool),
+	dialFn func(context.Context, string, string) (net.Conn, error),
+	probe *callProbe,
+) (raw string, reached bool) {
 	if cwd != "" {
-		if raw := callServerToolDaemonFn(cwd, name, args); raw != "" {
-			return raw
+		if raw, socketReached := daemonFn(cwd, name, args); raw != "" || socketReached {
+			// Answered, with text or with nothing usable: either way the
+			// daemon's answer stands (see callServerToolReach).
+			return raw, true
 		}
 	}
-	return callServerToolHTTP(port, name, args)
+	if probe != nil {
+		probe.inHTTP.Store(true)
+	}
+	return callServerToolHTTPCtx(ctx, port, name, args, dialFn, probe)
+}
+
+// toolReply is one resolved tool call: the text a daemon answered with, and
+// whether a daemon answered at all.
+type toolReply struct {
+	raw     string
+	reached bool
 }
 
 // callServerToolWithin is callServerTool bounded by timeout. answered is false
-// when the call did not return in time: the bridge is reachable but busy,
-// which a briefing reports instead of folding it into the silence of an
-// unreachable bridge. The abandoned call ends with the hook process.
-func callServerToolWithin(port int, name string, args map[string]any, timeout time.Duration) (raw string, answered bool) {
-	done := make(chan string, 1)
-	go func() { done <- callServerTool(port, name, args) }()
+// when a connected HTTP call or an in-flight daemon socket call did not return
+// in time: the bridge is reachable but busy, which a briefing reports instead
+// of folding it into the silence of an unreachable bridge. If the timeout fires
+// while the HTTP fallback has still not established a TCP connection, no
+// listener accepted the call, so it resolves as unreachable (answered=true,
+// reached=false). reached is callServerToolReach's verdict, and false whenever
+// answered is, since an abandoned call says nothing. The abandoned call ends
+// with the hook process.
+func callServerToolWithin(port int, name string, args map[string]any, timeout time.Duration) (raw string, answered, reached bool) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cwd := loadHookCWD()
+	daemonFn := callServerToolDaemonFn
+	dialFn := callServerToolDialFn
+	var probe callProbe
+
+	done := make(chan toolReply, 1)
+	go func() {
+		raw, reached := callServerToolReachCtx(ctx, port, name, args, cwd, daemonFn, dialFn, &probe)
+		done <- toolReply{raw: raw, reached: reached}
+	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
-	case raw = <-done:
-		return raw, true
+	case reply := <-done:
+		cancel()
+		return reply.raw, true, reply.reached
 	case <-timer.C:
-		return "", false
+		unreached := probe.inHTTP.Load() && !probe.dialConnected.Load()
+		cancel()
+		if unreached {
+			return "", true, false
+		}
+		return "", false, false
 	}
 }
 
 // callServerToolHTTP issues a POST /v1/tools/{name} against the server and
-// returns the text content from the first response block. Returns empty string
-// on any error (server unreachable, non-200, missing content).
-func callServerToolHTTP(port int, name string, args map[string]any) string {
+// returns the text content from the first response block, and whether the
+// server answered at all. reached is true once any HTTP response has arrived,
+// whatever its status or body: something is listening on the port. It is false
+// only when the request failed before that (server unreachable, connection
+// dropped). The text is empty on any error (server unreachable, non-200,
+// missing content).
+func callServerToolHTTP(port int, name string, args map[string]any) (raw string, reached bool) {
+	return callServerToolHTTPCtx(context.Background(), port, name, args, callServerToolDialFn, nil)
+}
+
+func callServerToolHTTPCtx(
+	ctx context.Context,
+	port int,
+	name string,
+	args map[string]any,
+	dialFn func(context.Context, string, string) (net.Conn, error),
+	probe *callProbe,
+) (raw string, reached bool) {
 	if args == nil {
 		args = map[string]any{}
 	}
 	body, err := json.Marshal(map[string]any{"arguments": args})
 	if err != nil {
-		return ""
+		return "", false
 	}
+	if dialFn == nil {
+		dialFn = (&net.Dialer{}).DialContext
+	}
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialFn(dialCtx, network, addr)
+			if err == nil && probe != nil {
+				probe.dialConnected.Store(true)
+			}
+			return conn, err
+		},
+	}
+	defer transport.CloseIdleConnections()
 
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: transport,
+	}
 	url := fmt.Sprintf("http://localhost:%d/v1/tools/%s", port, name)
-	resp, err := client.Post(url, "application/json", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return ""
+		return "", false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return ""
+		return "", true
 	}
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return ""
+		return "", true
 	}
 
 	var parsed struct {
@@ -378,10 +499,10 @@ func callServerToolHTTP(port int, name string, args map[string]any) string {
 		IsError bool `json:"isError"`
 	}
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
-		return ""
+		return "", true
 	}
 	if parsed.IsError || len(parsed.Content) == 0 {
-		return ""
+		return "", true
 	}
-	return parsed.Content[0].Text
+	return parsed.Content[0].Text, true
 }

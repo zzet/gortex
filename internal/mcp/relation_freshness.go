@@ -172,7 +172,7 @@ func (s *Server) laggingMutationReceipts(ctx context.Context) []*mutationReceipt
 			}
 			lagging = append(lagging, receipt)
 		}
-		return lagging
+		return append(lagging, s.activeCommittedReconciles(ctx)...)
 	}
 	for _, receipt := range s.mutationReceiptsForRepos(ctx) {
 		if outcome := receipt.outcome(true); outcome.Pending || outcome.Err != nil || !outcome.Reindexed {

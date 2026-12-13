@@ -100,6 +100,43 @@ type fileReadReceipt struct {
 	readRepairApplied bool
 }
 
+// repositorySourceEditReads is the exact-file read evidence of one executor
+// pass. The caller supplies only the paths of its admitted edits and may use
+// these observations only after that execution's output authority accepts.
+type repositorySourceEditReads struct {
+	owner   *Indexer
+	files   map[string]repositorySourceEditRead
+	tailErr error
+}
+
+type repositorySourceEditRead struct {
+	appliedBlob string
+	ambiguous   bool
+}
+
+func (r *repositorySourceEditReads) wants(owner *Indexer, path string) bool {
+	if r == nil || r.owner != owner {
+		return false
+	}
+	_, wanted := r.files[path]
+	return wanted
+}
+
+func (r *repositorySourceEditReads) recordApplied(owner *Indexer, path, blob string) {
+	if blob == "" || !r.wants(owner, path) {
+		return
+	}
+	current := r.files[path]
+	if current.ambiguous || current.appliedBlob == blob {
+		return
+	}
+	if current.appliedBlob != "" {
+		r.files[path] = repositorySourceEditRead{ambiguous: true}
+		return
+	}
+	r.files[path] = repositorySourceEditRead{appliedBlob: blob}
+}
+
 type incrementalFallback struct {
 	filePath      string
 	graphPath     string
@@ -422,8 +459,10 @@ func (idx *Indexer) reindexIncrementalChunk(
 		// prevents repositories from each holding a partial batch while all
 		// wait for capacity owned by the others.
 		var repair *ReadRepairObservation
+		var edits *repositorySourceEditReads
 		if markerBatch != nil {
 			repair = markerBatch.readRepair
+			edits = markerBatch.sourceEditReads
 		}
 		var probe fileDeltaProbe
 		probeOK := false
@@ -432,7 +471,7 @@ func (idx *Indexer) reindexIncrementalChunk(
 		}
 		admissionBusy := false
 		if !probeOK {
-			probe, probeOK, admissionBusy = idx.prepareFileDeltaWithAdmissionObserved(filePath, len(stages) > 0, repair, markerBatch.relationsReadFrontier())
+			probe, probeOK, admissionBusy = idx.prepareFileDeltaWithPointAdmissionObserved(filePath, len(stages) > 0, repair, nil, edits, markerBatch.relationsReadFrontier())
 		}
 		if admissionBusy {
 			break
@@ -615,11 +654,16 @@ func (idx *Indexer) reindexIncrementalChunk(
 	for _, filePath := range freshPaths {
 		freshSet[filePath] = struct{}{}
 	}
-	if markerBatch != nil && markerBatch.readRepair != nil {
+	if markerBatch != nil && (markerBatch.readRepair != nil || markerBatch.sourceEditReads != nil) {
 		for _, receipt := range receipts {
-			if _, fresh := freshSet[receipt.absPath]; fresh && receipt.readRepairBlobSHA != "" {
-				markerBatch.readRepair.acceptFreshBlob(idx.relKey(receipt.absPath), receipt.readRepairBlobSHA, receipt.readRepairApplied)
+			if _, fresh := freshSet[receipt.absPath]; !fresh || receipt.readRepairBlobSHA == "" || !receipt.readRepairApplied {
+				continue
 			}
+			path := idx.relKey(receipt.absPath)
+			if markerBatch.readRepair != nil {
+				markerBatch.readRepair.acceptFreshBlob(path, receipt.readRepairBlobSHA, true)
+			}
+			markerBatch.sourceEditReads.recordApplied(idx, path, receipt.readRepairBlobSHA)
 		}
 	}
 

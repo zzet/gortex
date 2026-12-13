@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/viewmetrics"
@@ -171,10 +172,112 @@ func (l *CheckoutLifecycle) parkReferencedRetirement(generationID int64, now tim
 	parked := len(l.retirementParked)
 	deferredRetirementParked.Store(int64(parked))
 	l.coordMu.Unlock()
-	if l.logger != nil && !again {
+	holders := retirementHolders(refusal)
+	logged, suppressed, totals := noteRetirementPark(holders, again, now)
+	if l.logger != nil && logged {
 		l.logger.Info("indexer: retirement parked a still-referenced generation",
-			zap.Int64("generation", generationID), zap.Int("parked", parked))
+			zap.Int64("generation", generationID), zap.Int("parked", parked),
+			zap.Strings("holders", retirementHolderNames(holders)), zap.Bool("again", again),
+			zap.Int64("suppressed", suppressed), zap.Int64("parks_total", totals.parks),
+			zap.Object("parks_by_holder", totals))
 	}
+}
+
+// The references a refusal can name, in ViewGenerationReferences order, and
+// retirementHolderUnknown for a refusal that did not say which.
+const (
+	retirementHolderRouted = iota
+	retirementHolderRefViewed
+	retirementHolderBased
+	retirementHolderGraphActive
+	retirementHolderDedicatedPublication
+	retirementHolderContractAttached
+	retirementHolderUnknown
+	retirementHolderKinds
+)
+
+var retirementHolderKindNames = [retirementHolderKinds]string{
+	"routed", "ref_viewed", "based", "graph_active", "dedicated_publication", "contract_attached", "unknown",
+}
+
+// retirementHolders names what the catalog said still references a refused
+// generation.
+func retirementHolders(refusal error) []int {
+	var referenced *store_sqlite.GenerationReferencedError
+	if !errors.As(refusal, &referenced) || !referenced.Refs.Any() {
+		return []int{retirementHolderUnknown}
+	}
+	r := referenced.Refs
+	var holders []int
+	for kind, held := range [...]bool{r.Routed, r.RefViewed, r.Based, r.GraphActive, r.DedicatedPublication, r.ContractAttached} {
+		if held {
+			holders = append(holders, kind)
+		}
+	}
+	return holders
+}
+
+func retirementHolderNames(holders []int) []string {
+	names := make([]string, len(holders))
+	for i, kind := range holders {
+		names[i] = retirementHolderKindNames[kind]
+	}
+	return names
+}
+
+// retirementReparkLogInterval spaces the lines for generations refused while
+// still parked (a path that does not consult parks offered one again). A park
+// of a generation not parked now, including one a release or the recheck
+// floor brought back, is always logged, as before; a repeat is logged at most
+// once per interval process-wide, and the next line counts the repeats it
+// skipped.
+const retirementReparkLogInterval = 10 * time.Second
+
+// retirementParkLog tallies every park by holder for the life of the process,
+// so a rate-limited log still attributes each one: a park held by two kinds
+// counts once under each.
+var retirementParkLog struct {
+	mu         sync.Mutex
+	lastRepark time.Time
+	suppressed int64
+	totals     retirementParkTotals
+}
+
+type retirementParkTotals struct {
+	parks    int64
+	byHolder [retirementHolderKinds]int64
+}
+
+// MarshalLogObject writes the holder kinds that have held a park.
+func (t retirementParkTotals) MarshalLogObject(enc zapcore.ObjectEncoder) error {
+	for kind, n := range t.byHolder {
+		if n > 0 {
+			enc.AddInt64(retirementHolderKindNames[kind], n)
+		}
+	}
+	return nil
+}
+
+// noteRetirementPark tallies one park and reports whether to log it, the
+// repeats skipped since the last line, and the totals so far.
+func noteRetirementPark(holders []int, again bool, now time.Time) (bool, int64, retirementParkTotals) {
+	retirementParkLog.mu.Lock()
+	defer retirementParkLog.mu.Unlock()
+	state := &retirementParkLog
+	state.totals.parks++
+	for _, kind := range holders {
+		state.totals.byHolder[kind]++
+	}
+	if again {
+		if !state.lastRepark.IsZero() && now.Sub(state.lastRepark) < retirementReparkLogInterval {
+			state.suppressed++
+			return false, 0, state.totals
+		}
+		state.lastRepark = now
+	}
+	suppressed := state.suppressed
+	state.suppressed = 0
+	return true, suppressed, state.totals
 }
 
 // retirementParkedNow reports whether a generation is still parked: no

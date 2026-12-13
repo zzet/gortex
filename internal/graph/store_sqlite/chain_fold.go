@@ -815,7 +815,7 @@ func (f *ChainFold) Abandon(ctx context.Context) error {
 	if f.released {
 		return nil
 	}
-	err := f.s.Catalog().SetViewGenerationState(ctx, f.to, ViewGenerationFailed, ViewGenerationBuilding)
+	err := f.s.Catalog().FailViewGeneration(ctx, f.to, "chain fold abandoned", ViewGenerationBuilding)
 	if relErr := f.Release(ctx); err == nil {
 		err = relErr
 	}

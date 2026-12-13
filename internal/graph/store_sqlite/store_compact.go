@@ -902,6 +902,15 @@ func (s *Store) CompactContext(ctx context.Context) error {
 // fail on the pinned connection's state or discard the settings FlushBulk has
 // to restore. Deferring is the honest answer — the freelist stays reusable.
 func (s *Store) vacuum(ctx context.Context) error {
+	// Acquire the temp-directory gate BEFORE writeMu so a VACUUM waiting for
+	// an in-flight disk-temp preview build does not hold the write gate and
+	// stall writers.
+	if !isMemoryPath(s.dbPath) {
+		if err := vacuumTempDirectoryGate.LockContext(ctx); err != nil {
+			return fmt.Errorf("%w: %s: temp directory gate: %w", ErrMaintenanceBusy, maintenanceVacuum, err)
+		}
+		defer vacuumTempDirectoryGate.Unlock()
+	}
 	if err := s.writeMu.LockContext(ctx); err != nil {
 		return fmt.Errorf("%w: %s: write gate: %w", ErrMaintenanceBusy, maintenanceVacuum, err)
 	}
@@ -913,7 +922,7 @@ func (s *Store) vacuum(ctx context.Context) error {
 		_, err := s.writerDB.ExecContext(ctx, `VACUUM`)
 		return err
 	}
-	err := s.withVacuumConnection(ctx, func(conn *sql.Conn) error {
+	err := s.withVacuumConnectionLocked(ctx, func(conn *sql.Conn) error {
 		// A VACUUM rewrites page 1, which is the only moment SQLite accepts an
 		// auto_vacuum change on an existing file: a legacy auto_vacuum=0 store
 		// upgrades to INCREMENTAL here, once, and from then on reclaims its

@@ -61,7 +61,17 @@ func (s *canonicalContextDeadlineStore) WithFileEditingContextReader(ctx context
 		return err
 	}
 	before := s.ReaderWaitMark()
-	s.observedErr = s.Store.WithFileEditingContextReader(ctx, fn)
+	readCtx := ctx
+	if errors.Is(readCtx.Err(), context.DeadlineExceeded) && s.budget > 0 {
+		// Fixture setup inside s.hold ran against the 30ms store scope; if
+		// test-only setup consumed that deadline under -race/load, give the
+		// real SQLite pool wait the same bounded duration so it still enters
+		// BeginTx instead of short-circuiting on ctx.Err().
+		var cancel context.CancelFunc
+		readCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), s.budget)
+		defer cancel()
+	}
+	s.observedErr = s.Store.WithFileEditingContextReader(readCtx, fn)
 	after := s.ReaderWaitMark()
 	s.waits = after.PoolWaits - before.PoolWaits
 	s.release()
@@ -87,9 +97,12 @@ func TestRegisteredCanonicalContextDeadlineKeepsPartialPendingWire(t *testing.T)
 	var holderErrors []error
 	var errorsMu sync.Mutex
 	count := sqliteInteractivePoolCapacity()
-	wrapped.hold = func(ctx context.Context) error {
-		entered := make(chan struct{}, count)
-		for range count {
+	entered := make(chan struct{}, count)
+	startHolders := func(n int) error {
+		if n <= 0 {
+			return nil
+		}
+		for range n {
 			holders.Add(1)
 			go func() {
 				defer holders.Done()
@@ -103,16 +116,26 @@ func TestRegisteredCanonicalContextDeadlineKeepsPartialPendingWire(t *testing.T)
 				errorsMu.Unlock()
 			}()
 		}
-		for range count {
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		for range n {
 			select {
 			case <-entered:
-			case <-ctx.Done():
-				return ctx.Err()
+			case <-t.Context().Done():
+				return t.Context().Err()
+			case <-timer.C:
+				return errors.New("interactive reader holder did not acquire pool slot")
 			}
 		}
 		return nil
 	}
 	t.Cleanup(func() { wrapped.release(); wrapped.join() })
+	// Pre-hold count-1 slots outside the 30ms store scope, leaving one free
+	// slot for canonical selection before saturating the pool in wrapped.hold.
+	require.NoError(t, startHolders(count-1))
+	wrapped.hold = func(context.Context) error {
+		return startHolders(1)
+	}
 	s.graph = wrapped
 	s.engine = query.NewEngine(wrapped)
 	leaf, ok := s.facades.legacy("get_editing_context")

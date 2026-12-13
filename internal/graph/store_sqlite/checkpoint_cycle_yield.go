@@ -242,6 +242,15 @@ func logCycleForced(d *cycleDeferral, now time.Time) {
 	log.Printf("store_sqlite: wal checkpoint forced mode=PASSIVE reason=cycle_deferral_bound deferred_for=%s", now.Sub(d.since).Round(time.Millisecond))
 }
 
+func logPassiveReclaimStandAside(skips *walReclaimSkipLog, now time.Time, policyBytes, threshold int64) {
+	skips.count++
+	if skips.last.IsZero() || now.Sub(skips.last) >= walReclaimSkipLogInterval {
+		log.Printf("store_sqlite: wal checkpoint stood aside mode=PASSIVE reason=reclaim_owns n=%d policy_bytes=%d threshold_bytes=%d",
+			skips.count, policyBytes, threshold)
+		skips.count, skips.last = 0, now
+	}
+}
+
 // cycleLane is the PASSIVE schedule's view of the build lane. The zero value
 // (no store, or the yield disabled) is never busy.
 type cycleLane struct {
@@ -293,14 +302,27 @@ func cycleCancelled(attempt *backgroundCheckpointAttempt) bool {
 	return attempt != nil && errors.Is(context.Cause(attempt.ctx), errWALCheckpointYieldedToCycle)
 }
 
-// reclaimOwns reports a log over the running reclaim's threshold: the reclaim
-// owns it and the periodic PASSIVE stands aside (wal_reclaim_converge.go).
+// reclaimOwns reports a log whose policy (live) bytes are over the running
+// reclaim's threshold: the reclaim owns it and the periodic PASSIVE stands
+// aside (wal_reclaim_converge.go). Using policy bytes matches the reclaim
+// loop's own admission (walShrinkState), so a physical dead tail whose live
+// frames stay under threshold does not keep PASSIVE standing aside while
+// reclaim declines to run.
 func (l cycleLane) reclaimOwns(walPath string) bool {
+	owned, _, _ := l.reclaimOwner(walPath)
+	return owned
+}
+
+func (l cycleLane) reclaimOwner(walPath string) (owned bool, policyBytes, threshold int64) {
 	if l.store == nil {
-		return false
+		return false, 0, 0
 	}
-	threshold := l.store.walReclaim.cycle.loopThreshold.Load()
-	return threshold > 0 && walFileSize(walPath) > threshold
+	threshold = l.store.walReclaim.cycle.loopThreshold.Load()
+	if threshold <= 0 {
+		return false, 0, 0
+	}
+	policyBytes = l.store.walReclaimPolicyBytes(walPath)
+	return policyBytes > threshold, policyBytes, threshold
 }
 
 // cancelOnEditCycle cancels an in-flight maintenance statement (through

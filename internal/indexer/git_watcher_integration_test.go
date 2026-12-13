@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -341,4 +342,52 @@ func TestGitWatcher_UntrackedFileStaysIndexed(t *testing.T) {
 	assert.NotEmpty(t, g.GetFileNodes("generated.go"),
 		"a file removed from git tracking but still on disk must stay indexed")
 	assert.NotEmpty(t, g.GetFileNodes("core.go"), "core.go is untouched")
+}
+
+// TestGitWatcher_AttribOnlyEventDoesNotReconcile covers an attribute-only
+// event on a watched ref file. On macOS, git mmaps a packed-refs file larger
+// than 32 KiB, and reading it that way raises NOTE_ATTRIB with the content and
+// mtime unchanged. Scheduling a reconcile for it runs `git rev-parse HEAD`,
+// which reads packed-refs again, so an idle repository never went quiet.
+func TestGitWatcher_AttribOnlyEventDoesNotReconcile(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available in PATH")
+	}
+	repoDir := t.TempDir()
+	runGit(t, repoDir, "init", "-q", "-b", "main")
+	runGit(t, repoDir, "config", "user.email", "test@example.com")
+	runGit(t, repoDir, "config", "user.name", "Test")
+	runGit(t, repoDir, "config", "commit.gpgsign", "false")
+	writeFile(t, filepath.Join(repoDir, "a.go"), "package main\n")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-q", "-m", "init")
+	runGit(t, repoDir, "pack-refs", "--all")
+
+	g := graph.New()
+	idx := New(g, newTestRegistry(), config.IndexConfig{Workers: 1}, zap.NewNop())
+	idx.search = search.NewNull()
+	idx.SetRootPath(repoDir)
+	_, err := idx.IndexCtx(testCtx(), repoDir)
+	require.NoError(t, err)
+
+	gw, err := NewGitWatcher(repoDir, idx, zap.NewNop())
+	require.NoError(t, err)
+	gw.debounce = 20 * time.Millisecond
+	var fired atomic.Int32
+	gw.reconcileTimerEntered = func() { fired.Add(1) }
+	require.NoError(t, gw.Start())
+	t.Cleanup(func() { _ = gw.Stop() })
+
+	// Rewriting the mode a file already has changes neither its content nor
+	// the ref probe's signature (size, mtime, mode), and raises the same
+	// attribute-only event on kqueue and inotify.
+	for _, name := range []string{"HEAD", "packed-refs"} {
+		path := filepath.Join(repoDir, ".git", name)
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		require.NoError(t, os.Chmod(path, info.Mode().Perm()))
+	}
+
+	time.Sleep(300 * time.Millisecond)
+	assert.Zero(t, fired.Load(), "an attribute-only ref event must not schedule a reconcile")
 }

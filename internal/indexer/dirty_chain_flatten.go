@@ -149,22 +149,26 @@ func (c *CheckoutCoordinator) flattenDirtyChainChecked(
 	}
 	phases.next("copy")
 	counts, finish, err := copy(ctx, oldestFirst, generationID)
-	abandon := func() {
+	abandon := func(cause error) {
 		phases.fail()
 		if finish != nil {
 			finish(context.WithoutCancel(ctx), false)
 		}
-		c.abandonCopiedGeneration(context.WithoutCancel(ctx), generationID)
+		c.abandonCopiedGeneration(
+			context.WithoutCancel(ctx), generationID,
+			generationFailureReason(ctx, cause, "folded working-tree generation abandoned before publication"),
+		)
 	}
 	if err != nil {
+		cause := fmt.Errorf("indexer: fold working-tree chain %v: %w", oldestFirst, err)
 		if errors.Is(err, errFoldDestinationNotOwned) {
 			// A concurrent physical owner, or its already-ready result, was
 			// never ours to fail or retire. Only this attempt is refused.
 			phases.fail()
 		} else {
-			abandon()
+			abandon(cause)
 		}
-		return dirtyLayerBuild{}, nil, fmt.Errorf("indexer: fold working-tree chain %v: %w", oldestFirst, err)
+		return dirtyLayerBuild{}, nil, cause
 	}
 	phases.next("manifest_write")
 	entries := make([]store_sqlite.InputManifestEntry, 0, len(manifest.entries))
@@ -179,32 +183,35 @@ func (c *CheckoutCoordinator) flattenDirtyChainChecked(
 		PolicyDigest:    manifest.policy,
 	}
 	if err := handle.WriteInputManifest(ctx, meta, entries); err != nil {
-		abandon()
-		return dirtyLayerBuild{}, nil, fmt.Errorf("indexer: write the folded manifest: %w", err)
+		cause := fmt.Errorf("indexer: write the folded manifest: %w", err)
+		abandon(cause)
+		return dirtyLayerBuild{}, nil, cause
 	}
 	phases.next("exact_validation")
 	if err := verifyFold(ctx, verify, root.GenerationID, oldestFirst, generationID); err != nil {
-		abandon()
-		return dirtyLayerBuild{}, nil, fmt.Errorf("%w: %v", errFlattenRefused, err)
+		cause := fmt.Errorf("%w: %v", errFlattenRefused, err)
+		abandon(cause)
+		return dirtyLayerBuild{}, nil, cause
 	}
 	phases.next("derivation_stamps")
 	if err := stampFoldedGeneration(ctx, c.store, oldestFirst, handle); err != nil {
-		abandon()
+		abandon(err)
 		return dirtyLayerBuild{}, nil, err
 	}
 	phases.next("publish_finish")
 	if err := publishCopiedGeneration(ctx, generationID, foldPublication, c.store.PreparePayloadGenerationPublication); err != nil {
-		abandon()
-		return dirtyLayerBuild{}, nil, fmt.Errorf("indexer: publish the folded working-tree generation %d: %w", generationID, err)
+		cause := fmt.Errorf("indexer: publish the folded working-tree generation %d: %w", generationID, err)
+		abandon(cause)
+		return dirtyLayerBuild{}, nil, cause
 	}
 	finish(context.WithoutCancel(ctx), true)
 	markPublicationPhase(ctx, PublicationPublished)
 	row, found, err := c.catalog.GetViewGeneration(ctx, generationID)
 	if err != nil || !found {
-		abandon()
 		if err == nil {
 			err = fmt.Errorf("indexer: folded generation %d vanished", generationID)
 		}
+		abandon(err)
 		return dirtyLayerBuild{}, nil, err
 	}
 	c.logger.Debug("checkout coordinator: working-tree chain folded by copy",

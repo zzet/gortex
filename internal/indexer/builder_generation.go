@@ -377,10 +377,6 @@ type EnrichmentOutcome struct {
 // UnmaskedPayloadNodes says the payload carries a node at a path no mask
 // claims.
 type BuildReport struct {
-	// The committed compiler pass ran against the complete in-memory corpus
-	// before context withdrawal. Do not repeat it against the drained subset.
-	committedTypecheckInMemory bool
-
 	GenerationID int64
 
 	// ChangedBodyFiles are the graph paths of the files holding a function
@@ -454,12 +450,12 @@ type BuildReport struct {
 	// through at those paths.
 	PlannedNotCovered []string
 
-	// NodeCount and EdgeCount are what the generation carries.
+	// NodeCount and EdgeCount are the rows the generation finally owns.
 	NodeCount int
 	EdgeCount int
-	// PassNodeCount and PassEdgeCount are what the pass produced before the
-	// read-only context was withheld from it; with nothing withheld they
-	// equal NodeCount and EdgeCount.
+	// PassNodeCount and PassEdgeCount measure the indexer's output before
+	// filtering or enrichment. Work.Store.BulkNodeRows and BulkEdgeRows
+	// count actual batch writes, including rows later withdrawn on disk.
 	PassNodeCount int
 	PassEdgeCount int
 
@@ -760,14 +756,14 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 			if !published && !keepsReservationOnCancel(ctx) {
 				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), generationAbandonTimeout)
 				defer cancel()
-				b.abandon(cleanupCtx, generationID)
+				cause := physicalErr
+				if cause == nil {
+					// Panic unwinding has no named return error. The outer defer
+					// still completes the flight and re-panics the original value.
+					cause = fmt.Errorf("indexer: payload generation %d exited before publication", generationID)
+				}
+				b.abandon(cleanupCtx, generationID, generationFailureReason(ctx, cause, "build abandoned before publication"))
 				if failed != nil {
-					cause := physicalErr
-					if cause == nil {
-						// Panic unwinding has no named return error. The outer defer
-						// still completes the flight and re-panics the original value.
-						cause = fmt.Errorf("indexer: payload generation %d exited before publication", generationID)
-					}
 					if err := failed(cleanupCtx, cause); err != nil && physicalErr != nil {
 						// Retain errors.Is for the physical failure. A refused/lost
 						// notification must not make the failed build successful.
@@ -863,7 +859,10 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 				return err
 			}
 		}
-		if !report.committedTypecheckInMemory {
+		// Only preemption leaves the full shadow for a second attempt. An
+		// initial refusal is final: the drain already omitted read-only files.
+		retryPreempted := report.CommittedTypecheck.Preempted
+		if !report.CommittedTypecheck.Requested || retryPreempted {
 			b.runEnrichment(ctx, req, handle, &report)
 		}
 		if err := ctx.Err(); err != nil {
@@ -877,8 +876,14 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		// saw the withheld half. Otherwise it runs here, against the
 		// generation the pass wrote, and withdraws the same set.
 		if !separation.applied {
+			rederived := providerRederivedLanguages(&report)
+			if retryPreempted {
+				// The report describes the last attempt. Even if that attempt was
+				// refused, the first may already have rebound calls or local types.
+				rederived["go"] = struct{}{}
+			}
 			var err error
-			if separation, err = b.separateContextPayload(ctx, req, plan, handle, providerRederivedLanguages(&report)); err != nil {
+			if separation, err = b.separateContextPayload(ctx, req, plan, handle, rederived); err != nil {
 				return err
 			}
 		}
@@ -1206,57 +1211,39 @@ func (b *SparseGenerationBuilder) runPass(
 	// called, separation.applied stays false, and the caller falls back to
 	// withdrawing the same set from the generation after the fact.
 	var separation contextSeparation
-	// The pass takes its node and edge counts before the drain, which is
-	// before this filter runs; what the generation holds is what survives
-	// the filter. The counts are re-taken here with the pass's own measure so
-	// the report describes the payload that is written, not the corpus the
-	// pass read.
-	var filteredNodes, filteredEdges int
-	filtered := false
 	var compiled *committedBindingCorpus
 	idx.setPassCorpusFilter(func(corpus *graph.Graph) error {
-		canSeparate := true
 		var payload contextCorpus = corpus
 		if req.checkNeeded != nil {
 			if err := req.checkNeeded(ctx); err != nil {
 				return err
 			}
 		}
-		// Compare typed context with typed context, and persist the compiler's
-		// changes once. Previously the untyped pass could not equal an enriched
-		// base, so unchanged context was drained and then updated by the compiler.
-		// A refused shadow admission still uses the existing post-pass stage.
+		// Compare the binding sidecar even on refusal: an empty projection
+		// cannot stand in for nonempty bindings in the base.
 		if req.Identity.GenerationKind == CommitLayerGenerationKind && req.committedTypecheck != nil && req.Enrich == nil && b.Semantic != nil && plan.hasGoOutputCandidates() {
 			compiled = &committedBindingCorpus{Graph: corpus}
 			b.runCommittedTypecheck(ctx, req, compiled, report)
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			report.committedTypecheckInMemory = report.CommittedTypecheck.Ran
-			// A refused/preempted compiler cannot prove typed context equal.
-			// Keep the complete corpus and use the established post-pass stage
-			// and separation instead, including its normal completeness report.
-			canSeparate = report.CommittedTypecheck.Ran
-			if canSeparate {
-				payload = compiled
-			}
+			payload = compiled
 		}
-		var err error
-		if canSeparate {
+		// A preempted compiler gets one retry on disk. Keep all its inputs
+		// until then, including any bindings already staged in compiled.
+		if !report.CommittedTypecheck.Preempted {
+			var err error
 			separation, err = b.separateAndPrune(ctx, req, plan, payload, providerRederivedLanguages(report))
 			if err != nil {
 				return err
 			}
 		}
-		// Base comparison can itself take time. Recheck immediately before
-		// allowing the pass to drain, including a move during comparison.
+		// Recheck immediately before the drain, including after preemption.
 		if req.checkNeeded != nil {
 			if err := req.checkNeeded(ctx); err != nil {
 				return err
 			}
 		}
-		filteredNodes, filteredEdges = passCorpusCounts(corpus, req.RepoPrefix)
-		filtered = true
 		return nil
 	})
 
@@ -1278,7 +1265,7 @@ func (b *SparseGenerationBuilder) runPass(
 	if err != nil {
 		return contextSeparation{}, fmt.Errorf("indexer: index generation payload: %w", err)
 	}
-	if report.committedTypecheckInMemory {
+	if compiled != nil {
 		if err := ctx.Err(); err != nil {
 			return contextSeparation{}, err
 		}
@@ -1287,26 +1274,10 @@ func (b *SparseGenerationBuilder) runPass(
 		}
 	}
 	if result != nil {
-		report.NodeCount = result.NodeCount
-		report.EdgeCount = result.EdgeCount
 		report.PassNodeCount, report.PassEdgeCount = result.NodeCount, result.EdgeCount
-		if filtered {
-			report.NodeCount, report.EdgeCount = filteredNodes, filteredEdges
-		}
 	}
 	report.ContextHeldInMemory = separation.applied
 	return separation, nil
-}
-
-// passCorpusCounts measures a pass corpus the way Indexer.repoNodeEdgeCount
-// measures the pass's graph: the repository's own nodes and edges when the
-// pass is prefixed, the whole corpus otherwise.
-func passCorpusCounts(corpus *graph.Graph, repoPrefix string) (int, int) {
-	if repoPrefix == "" {
-		return corpus.NodeCount(), corpus.EdgeCount()
-	}
-	est := corpus.RepoMemoryEstimate(repoPrefix)
-	return est.NodeCount, est.EdgeCount
 }
 
 // runEnrichment runs the semantic enrichment stage over the generation's own
@@ -3024,6 +2995,11 @@ func (b *SparseGenerationBuilder) writeMasks(
 		tombstones = append(tombstones, node.ID)
 		report.UnmaskedPayloadNodes++
 	}
+	// Count the final payload from the same rows the masks describe. On
+	// the direct path the indexer's counts still include withdrawn context.
+	edges := handle.AllEdges()
+	report.NodeCount, report.EdgeCount = len(nodes), len(edges)
+
 	// A pathless stub (a builtin sentinel, a stdlib or dependency symbol)
 	// whose last references the layer below held in the files this
 	// generation replaces or deletes is withdrawn with them: a whole index of
@@ -3036,7 +3012,7 @@ func (b *SparseGenerationBuilder) writeMasks(
 		for _, rel := range plan.deleted {
 			claimed[builderGraphPath(req.RepoPrefix, rel)] = struct{}{}
 		}
-		orphans := graph.OrphanedPathlessStubs(req.Base, claimed, nodes, handle.AllEdges())
+		orphans := graph.OrphanedPathlessStubs(req.Base, claimed, nodes, edges)
 		tombstones = append(tombstones, orphans...)
 		report.OrphanStubTombstones = len(orphans)
 	}
@@ -3046,7 +3022,7 @@ func (b *SparseGenerationBuilder) writeMasks(
 	}
 	report.NodeTombstones = len(tombstones)
 
-	markers, contested := b.unclaimedEdgeSources(req, handle, covered)
+	markers, contested := b.unclaimedEdgeSources(req, edges, covered)
 	markers = withoutSettledContextSources(handle, markers, withdrawn, covered)
 	for _, marker := range markers {
 		// A marker over a context path would claim an outgoing set the layer
@@ -3097,11 +3073,11 @@ func (b *SparseGenerationBuilder) writeMasks(
 // than one that names what it dropped.
 func (b *SparseGenerationBuilder) unclaimedEdgeSources(
 	req BuildRequest,
-	handle *store_sqlite.Store,
+	edges []*graph.Edge,
 	covered map[string]struct{},
 ) ([]store_sqlite.EdgeSourceMask, int) {
 	unclaimed := make(map[string]struct{})
-	for _, edge := range handle.AllEdges() {
+	for _, edge := range edges {
 		if edge == nil || edge.From == "" {
 			continue
 		}
@@ -3437,16 +3413,38 @@ func (b *SparseGenerationBuilder) declareProducers(
 	return nil
 }
 
+// generationFailureReason chooses the diagnostic stored in view_generations.error
+// when an unpublished generation leaves building for failed. When a build
+// stopped on context.Canceled whose context carries a richer cancel cause (such
+// as verified working-tree motion or live contract demand), prefer that cause
+// so operators can tell preemption apart from a real build error.
+func generationFailureReason(ctx context.Context, cause error, fallback string) string {
+	if cause != nil && errors.Is(cause, context.Canceled) && ctx != nil {
+		if ctxCause := context.Cause(ctx); ctxCause != nil && ctxCause != context.Canceled {
+			if msg := strings.TrimSpace(ctxCause.Error()); msg != "" {
+				return msg
+			}
+		}
+	}
+	if cause != nil {
+		if msg := strings.TrimSpace(cause.Error()); msg != "" {
+			return msg
+		}
+	}
+	return fallback
+}
+
 // abandon moves a generation whose build did not reach publish out of the
 // building state, so nothing adopts it and a sweep can collect it.
 //
-// A generation that has already left building is left alone: the pre-publish
-// step supersedes the one it refuses, and re-stating that verdict as a failure
-// would lose the distinction between "this build broke" and "this build's
-// inputs moved".
-func (b *SparseGenerationBuilder) abandon(ctx context.Context, generationID int64) {
-	err := b.Store.Catalog().SetViewGenerationState(
-		ctx, generationID, store_sqlite.ViewGenerationFailed, store_sqlite.ViewGenerationBuilding)
+// A generation that has already left building is left alone so an earlier
+// transition (such as tear recording a working-tree move) keeps its cause.
+func (b *SparseGenerationBuilder) abandon(ctx context.Context, generationID int64, reason string) {
+	if strings.TrimSpace(reason) == "" {
+		reason = "build abandoned before publication"
+	}
+	err := b.Store.Catalog().FailViewGeneration(
+		ctx, generationID, reason, store_sqlite.ViewGenerationBuilding)
 	if err != nil && !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
 		b.Logger.Warn("indexer: could not mark an abandoned generation failed",
 			zap.Int64("generation", generationID), zap.Error(err))
@@ -3463,9 +3461,12 @@ func (b *SparseGenerationBuilder) abandon(ctx context.Context, generationID int6
 // only by caller discipline. Failed is neither, so a torn build can never be
 // routed, served or chained on; the retirement sweeps collect failed
 // generations like superseded ones, leases respected.
-func (b *SparseGenerationBuilder) tear(ctx context.Context, generationID int64) error {
-	return b.Store.Catalog().SetViewGenerationState(
-		ctx, generationID, store_sqlite.ViewGenerationFailed, store_sqlite.ViewGenerationBuilding)
+func (b *SparseGenerationBuilder) tear(ctx context.Context, generationID int64, reason string) error {
+	if strings.TrimSpace(reason) == "" {
+		reason = "working-tree build torn before publication"
+	}
+	return b.Store.Catalog().FailViewGeneration(
+		ctx, generationID, reason, store_sqlite.ViewGenerationBuilding)
 }
 
 // derivedGenerationTarget reports whether a store handle is pinned to a
