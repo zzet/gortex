@@ -1,5 +1,52 @@
 # Daemon load profiles
 
+## Agent development loop
+
+```sh
+go run -trimpath ./bench/load agent-loop --binary /private/bin/gortex --scratch /private/results
+```
+
+This separate benchmark starts a private daemon and one linked checkout per
+cell. It runs **1, 4, 8 and 32** concurrent MCP sessions, first with independent
+Go packages, then with distinct files sharing a pricing helper and a caller.
+Use `--agents 4 --topology shared --loops 2` for a smaller run. The same agent
+keeps its session and file. After exact worktree admission, it explores its
+task once, then repeats editing context → impact → guarded edit → immediate
+symbol source → unstaged change detection → affected tests → diff review.
+Fixture generation, boot and admission are outside the measured workflow.
+
+**`gortex_only_percent`** counts offered loops that finish all required steps
+without native tools. A successful RPC alone is insufficient: answers must
+match the fixture's symbol, revision, direct callers and test. A truncated
+transitive impact report must still prove every expected direct caller, and
+a capped checkout-wide diff must contain the entire edited declaration.
+A partial risk assessment (`review.diff_context` with `complete: false`)
+does not invalidate an otherwise exact declaration.
+Read-only publication gaps can be retried within `--deadline`, spaced by
+`--poll`; edits are never retried. First-response accuracy counts logical
+steps before recovery. Native fallbacks read the owned source, inspect test
+callers or run a targeted Git diff. Only an explicit no-write refusal permits
+a native edit against the verified predecessor.
+An ambiguous edit is reconciled against disk, never blindly replayed.
+A failed fallback leaves the loop incomplete. Product misses remain in the
+report; setup, cancellation and artifact failures fail the command.
+
+`report.json` and stdout contain per-cell metrics and per-loop outcomes.
+`attempts.jsonl` in each cell's artifact directory retains individual replies.
+ACK latency ends at the first correct, usable `read.source` response, not a
+disk read. Exact projected source counts even while relationships are pending.
+Missing samples are not zeros. Token counts cover MCP response text, including
+retries and notes, not prompts or native tools. `tokens_per_completed_loop`
+includes recovered loops; `tokens_per_gortex_only_loop` excludes them. Unrelated
+publication time is a lower bound: reported barrier waits and actual retry
+delays when the complete pending list identifies only independent peers.
+In the independent case, this also counts `view_building` retry delays between
+an exact view and the next local edit when a peer acknowledged pending
+publication after that exact view and before the blocked request.
+No measurement is inferred from total RPC time.
+
+## Existing load profiles
+
 For isolated **new linked-checkout admission** (equal HEAD, divergent commit, and
 a HEAD switch during the initial build), see
 [the worktree-startup benchmark](worktree-startup.md). It uses generated fixtures,
