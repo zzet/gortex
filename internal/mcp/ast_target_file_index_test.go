@@ -19,10 +19,6 @@ func (store *astTargetBoundedStore) readReviewFileVersions(ctx context.Context, 
 	return readSelectedReviewFileVersions(ctx, store.Store, keys)
 }
 
-func (store *astTargetBoundedStore) SearchMutationRevision() (uint64, bool) {
-	return readerSearchMutationRevision(store.Store)
-}
-
 func (store *astTargetBoundedStore) AllNodes() []*graph.Node {
 	panic("AST enclosing lookup must not call AllNodes")
 }

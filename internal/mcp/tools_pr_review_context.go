@@ -72,19 +72,20 @@ type reviewGate struct {
 // gates slice always carries one row per evaluated section so the verdict is
 // auditable.
 type prReviewContext struct {
-	Verdict         string                    `json:"verdict"`
-	Complete        bool                      `json:"complete"`
-	Gates           []reviewGate              `json:"gates"`
-	ChangedFiles    []string                  `json:"changed_files"`
-	UnverifiedFiles []string                  `json:"unverified_files,omitempty"`
-	ChangedSymbols  int                       `json:"changed_symbols"`
-	DiffContext     []diffContextSymbol       `json:"diff_context,omitempty"`
-	Impact          *prReviewImpact           `json:"impact,omitempty"`
-	Contracts       *contractImpact           `json:"contracts,omitempty"`
-	Verify          *analysis.VerifyResult    `json:"verify,omitempty"`
-	Guards          []analysis.GuardViolation `json:"guards,omitempty"`
-	Simulation      *prReviewSimulation       `json:"simulation,omitempty"`
-	ConfigAudit     *audit.Report             `json:"config_audit,omitempty"`
+	Verdict              string                    `json:"verdict"`
+	Complete             bool                      `json:"complete"`
+	Gates                []reviewGate              `json:"gates"`
+	ChangedFiles         []string                  `json:"changed_files"`
+	UnverifiedFiles      []string                  `json:"unverified_files,omitempty"`
+	MalformedDiffEntries bool                      `json:"malformed_diff_entries,omitempty"`
+	ChangedSymbols       int                       `json:"changed_symbols"`
+	DiffContext          []diffContextSymbol       `json:"diff_context,omitempty"`
+	Impact               *prReviewImpact           `json:"impact,omitempty"`
+	Contracts            *contractImpact           `json:"contracts,omitempty"`
+	Verify               *analysis.VerifyResult    `json:"verify,omitempty"`
+	Guards               []analysis.GuardViolation `json:"guards,omitempty"`
+	Simulation           *prReviewSimulation       `json:"simulation,omitempty"`
+	ConfigAudit          *audit.Report             `json:"config_audit,omitempty"`
 }
 
 // diffContextSymbol is the graph-enriched view of one changed symbol: its
@@ -171,17 +172,17 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 	wantDiffCtx := wantSection("diff_context")
 	wantSimulate := wantSection("simulate")
 
-	repoRoot, repoPrefix := s.prReviewRepoRoot(ctx, req)
+	repoRoot, repoPrefix, extraAuthorityRoot, rootErr := s.resolveDiffRepoRoot(ctx, req, false)
 
 	scope, baseRef := siblingDiffScope(req)
 
 	// Enumerate the changeset. Caller-supplied ids take precedence; otherwise
 	// map the git diff to changed symbols.
-	reader := s.readerFor(ctx)
+	baseReader := s.readerFor(ctx)
+	reader := baseReader
 	var (
 		diff     *analysis.DiffResult
 		verified *verifiedGitDiff
-		witness  *baseCorpusWitness
 		ids      []string
 	)
 	if idsArg := strings.TrimSpace(req.GetString("ids", "")); idsArg != "" {
@@ -190,17 +191,19 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 			ids = append(ids, cs.ID)
 		}
 	} else {
+		if rootErr != nil {
+			return mcp.NewToolResultError(rootErr.Error()), nil
+		}
 		if repoRoot == "" {
 			return mcp.NewToolResultError("could not resolve a repository root for the changeset diff"), nil
 		}
-		witness = s.beginBaseCorpusWitness(ctx, reader, []string{repoPrefix})
-		defer witness.release()
 		var err error
-		verified, err = s.mapVerifiedGitDiffContext(ctx, reader, witness, repoRoot, repoPrefix, scope, baseRef)
+		verified, err = s.mapVerifiedGitDiffContext(ctx, baseReader, repoRoot, repoPrefix, scope, baseRef, extraAuthorityRoot)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		diff = verified.diff
+		reader = verified.reader
 		for _, cs := range diff.ChangedSymbols {
 			if cs.ID != "" {
 				ids = append(ids, cs.ID)
@@ -214,33 +217,6 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 		ChangedSymbols: len(diff.ChangedSymbols),
 	}
 
-	// --- section: verify_change (computed FIRST) ---
-	//
-	// VerifyChanges reads the changed symbol's old signature and every
-	// implementor's signature from node.Meta. The impact / diff_context
-	// passes below run AnalyzeImpact and brief engine queries that re-stamp
-	// (and, for the brief-detail path, can empty) node.Meta in place — so the
-	// signature surface must be read before any of them runs. We compute the
-	// verify result here and append its gate in section order below.
-	var (
-		verifyResult *analysis.VerifyResult
-		verifyGate   *reviewGate
-	)
-	if wantVerify {
-		changes := changedSymbolsToSignatureChanges(reader, diff.ChangedSymbols)
-		if len(changes) > 0 {
-			verifyResult = analysis.VerifyChanges(reader, s.engineFor(ctx), changes)
-			out.Verify = verifyResult
-			g := prReviewVerifyGate(verifyResult)
-			verifyGate = &g
-		} else {
-			verifyGate = &reviewGate{
-				Name: "verify_change", Status: prReviewPass,
-				Detail: "no signature-bearing changed symbols to verify",
-			}
-		}
-	}
-
 	communities, processes, err := s.analysisMembershipsForNodes(ctx, ids)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -251,110 +227,170 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 	impactCtx, cancelImpact := withDiffImpactBudget(ctx, s.diffImpactBudgetCap())
 	defer cancelImpact()
 
-	// --- composite impact (verdict input; also exposed) ---
-	if len(ids) > 0 {
-		imp, complete := diffImpactWithinBudget(impactCtx, reader, ids, communities, processes)
-		if !complete {
-			out.Complete = false
-		}
-		if imp == nil {
-			out.Impact = &prReviewImpact{
-				Risk:          riskUnknown,
-				TotalAffected: 0,
-				Summary:       "impact budget exhausted; blast radius not scored",
-			}
-			out.Gates = append(out.Gates, prReviewImpactGate(analysis.RiskLevel(riskUnknown)))
-		} else {
-			out.Impact = &prReviewImpact{
-				Risk:          string(imp.Risk),
-				TotalAffected: imp.TotalAffected,
-				Summary:       imp.Summary,
-			}
-			impactGate := prReviewImpactGate(imp.Risk)
-			if !complete && impactGate.Status == prReviewPass {
-				impactGate.Status = prReviewWarn
-				impactGate.Detail += " (incomplete: lower bound)"
-			}
-			out.Gates = append(out.Gates, impactGate)
-		}
-	}
+	s.populatePRReviewSections(ctx, impactCtx, reader, diff, ids, wantVerify, wantDiffCtx, communities, processes, &out)
 
-	// --- section: diff_context ---
-	if wantDiffCtx {
-		dcSyms, dcComplete, dcHasUnknown := s.buildDiffContextSection(ctx, impactCtx, diff, communities, processes)
-		out.DiffContext = dcSyms
-		dcStatus := prReviewPass
-		dcDetail := detailf("%d changed symbol(s) across %d file(s)", len(out.DiffContext), len(diff.ChangedFiles))
-		if !dcComplete {
-			out.Complete = false
-			dcStatus = prReviewWarn
-			if dcHasUnknown {
-				dcDetail += " (incomplete: impact budget exhausted; unscored files marked UNKNOWN)"
-			} else {
-				dcDetail += " (incomplete: impact walk truncated; partial risks are lower bounds)"
-			}
-		}
-		out.Gates = append(out.Gates, reviewGate{
-			Name: "diff_context", Status: dcStatus, Detail: dcDetail,
-		})
-	}
-
-	// --- contracts gate (always evaluated for the verdict) ---
-	if len(ids) > 0 {
-		contracts := s.computeContractImpactContext(ctx, ids)
-		out.Contracts = contracts
-		out.Gates = append(out.Gates, optionalContractReviewGate(contractConsumerStatusFromContext(ctx), contracts))
-	}
-
-	// --- section: verify_change gate (result computed above) ---
-	if verifyGate != nil {
-		out.Gates = append(out.Gates, *verifyGate)
-	}
-
-	// --- guards gate (architecture + co-change / boundary rules) ---
-	if len(ids) > 0 && (s.hasGuardRules(ids) || !s.architecture.IsEmpty()) {
-		guardReader := reader
-		guards := s.evaluateGuards(guardReader, ids)
-		guards = append(guards, analysis.EvaluateArchitecture(guardReader, s.architecture, ids)...)
-		out.Guards = guards
-		out.Gates = append(out.Gates, prReviewGuardGate(guards))
-	}
-
-	// Single final metadata + base-witness validation over every admitted proof
-	// before independent simulate_chain / audit_agent_config sections append.
+	// Post-section per-file witness and metadata validation before independent
+	// simulate_chain / audit_agent_config sections append. Preserves verified
+	// BLOCK verdicts on unaffected files instead of failing open to WARN.
 	if verified != nil {
-		if dropped := s.reverifyDiffFiles(ctx, reader, witness, verified); len(dropped) > 0 {
-			out.Gates = nil
-			out.Verify = nil
-			out.Impact = nil
-			out.Contracts = nil
-			out.Guards = nil
-			if len(out.DiffContext) > 0 {
-				keptDC := out.DiffContext[:0]
-				for _, sym := range out.DiffContext {
-					if !dropped[sym.File] {
-						keptDC = append(keptDC, sym)
+		if dropped := s.reverifyDiffFiles(ctx, verified); len(dropped) > 0 {
+			keptDiff := &analysis.DiffResult{
+				ChangedFiles: diff.ChangedFiles,
+				FileChanges:  diff.FileChanges,
+				Hunks:        diff.Hunks,
+			}
+			var keptIDs []string
+			for _, cs := range verified.diff.ChangedSymbols {
+				if dropped[cs.FilePath] {
+					continue
+				}
+				keptDiff.ChangedSymbols = append(keptDiff.ChangedSymbols, cs)
+				if cs.ID != "" {
+					keptIDs = append(keptIDs, cs.ID)
+				}
+			}
+
+			switch {
+			case len(keptIDs) == 0:
+				out.Gates = nil
+				out.Verify = nil
+				out.Impact = nil
+				out.Contracts = nil
+				out.Guards = nil
+				out.DiffContext = nil
+				out.ChangedSymbols = 0
+			case len(keptIDs) == len(ids):
+				// Dropped file(s) contributed zero symbols to ids (e.g.,
+				// comment-only drift): skip recompute so verified gates
+				// including any BLOCK stay intact.
+				if len(out.DiffContext) > 0 {
+					keptDC := out.DiffContext[:0]
+					for _, sym := range out.DiffContext {
+						if !dropped[sym.File] {
+							keptDC = append(keptDC, sym)
+						}
+					}
+					if len(keptDC) == 0 {
+						out.DiffContext = nil
+					} else {
+						out.DiffContext = keptDC
 					}
 				}
-				if len(keptDC) == 0 {
-					out.DiffContext = nil
-				} else {
-					out.DiffContext = keptDC
+				out.ChangedSymbols = len(keptDiff.ChangedSymbols)
+			default:
+				// Some verified symbols remain and at least one symbol dropped:
+				// recompute aggregate sections on keptIDs while preserving any
+				// verified CRITICAL lower-bound BLOCK if impactCtx expired.
+				survivingCritical := false
+				prevFileRisk := make(map[string]string, len(out.DiffContext))
+				for _, sym := range out.DiffContext {
+					if dropped[sym.File] {
+						continue
+					}
+					if sym.Risk != "" && sym.Risk != riskUnknown {
+						prevFileRisk[sym.File] = sym.Risk
+					}
+					if sym.Risk == string(analysis.RiskCritical) {
+						survivingCritical = true
+					}
+				}
+				recomputed := prReviewContext{
+					Complete:       true,
+					ChangedFiles:   keptDiff.ChangedFiles,
+					ChangedSymbols: len(keptDiff.ChangedSymbols),
+				}
+				s.populatePRReviewSections(ctx, impactCtx, reader, keptDiff, keptIDs, wantVerify, wantDiffCtx, communities, processes, &recomputed)
+				if survivingCritical && recomputed.Impact != nil && recomputed.Impact.Risk != string(analysis.RiskCritical) {
+					recomputed.Impact.Risk = string(analysis.RiskCritical)
+					recomputed.Impact.Summary = "blast radius CRITICAL (verified lower bound; impact budget exhausted on recompute)"
+					critGate := prReviewImpactGate(analysis.RiskCritical)
+					critGate.Detail += " (incomplete: lower bound)"
+					replaced := false
+					for i := range recomputed.Gates {
+						if recomputed.Gates[i].Name == "impact" {
+							recomputed.Gates[i] = critGate
+							replaced = true
+							break
+						}
+					}
+					if !replaced {
+						recomputed.Gates = append(recomputed.Gates, critGate)
+					}
+				}
+				for i := range recomputed.DiffContext {
+					if prev, ok := prevFileRisk[recomputed.DiffContext[i].File]; ok {
+						if recomputed.DiffContext[i].Risk == riskUnknown ||
+							(!recomputed.Complete && prReviewRiskRank(prev) > prReviewRiskRank(recomputed.DiffContext[i].Risk)) {
+							recomputed.DiffContext[i].Risk = prev
+						}
+					}
+				}
+
+				// Post-recompute revalidation over the remaining verified files.
+				if dropped2 := s.reverifyDiffFiles(ctx, verified); len(dropped2) > 0 {
+					keptIDs2 := 0
+					for _, cs := range keptDiff.ChangedSymbols {
+						if !dropped2[cs.FilePath] && cs.ID != "" {
+							keptIDs2++
+						}
+					}
+					if len(recomputed.DiffContext) > 0 {
+						keptDC := recomputed.DiffContext[:0]
+						for _, sym := range recomputed.DiffContext {
+							if !dropped2[sym.File] {
+								keptDC = append(keptDC, sym)
+							}
+						}
+						if len(keptDC) == 0 {
+							recomputed.DiffContext = nil
+						} else {
+							recomputed.DiffContext = keptDC
+						}
+					}
+					if keptIDs2 == 0 {
+						recomputed.Gates = nil
+						recomputed.Verify = nil
+						recomputed.Impact = nil
+						recomputed.Contracts = nil
+						recomputed.Guards = nil
+						recomputed.DiffContext = nil
+						recomputed.ChangedSymbols = 0
+					} else if keptIDs2 < len(keptIDs) {
+						recomputed.Gates = nil
+						recomputed.Verify = nil
+						recomputed.Impact = nil
+						recomputed.Contracts = nil
+						recomputed.Guards = nil
+						recomputed.ChangedSymbols = keptIDs2
+					}
+				}
+
+				out.Gates = recomputed.Gates
+				out.Verify = recomputed.Verify
+				out.Impact = recomputed.Impact
+				out.Contracts = recomputed.Contracts
+				out.Guards = recomputed.Guards
+				out.DiffContext = recomputed.DiffContext
+				out.ChangedSymbols = recomputed.ChangedSymbols
+				if !recomputed.Complete {
+					out.Complete = false
 				}
 			}
-			remaining := 0
-			for _, cs := range verified.diff.ChangedSymbols {
-				if !dropped[cs.FilePath] {
-					remaining++
-				}
-			}
-			out.ChangedSymbols = remaining
 		}
+
 		out.UnverifiedFiles = verified.unverifiedFiles
+		out.MalformedDiffEntries = verified.hasMalformed
+		var incompleteNotes []string
 		if len(verified.unverifiedFiles) > 0 {
+			incompleteNotes = append(incompleteNotes, detailf("%d changed file(s) have unverified graph revision; symbol attribution withheld (%s)",
+				len(verified.unverifiedFiles), formatUnverifiedFileSummary(verified.unverifiedFiles)))
+		}
+		if verified.hasMalformed {
+			incompleteNotes = append(incompleteNotes, "malformed diff entries skipped; symbol attribution incomplete")
+		}
+		if len(incompleteNotes) > 0 {
 			out.Complete = false
-			note := detailf("%d changed file(s) have unverified graph revision; symbol attribution withheld (%s)",
-				len(verified.unverifiedFiles), formatUnverifiedFileSummary(verified.unverifiedFiles))
+			note := strings.Join(incompleteNotes, "; ")
 			if wantDiffCtx {
 				updated := false
 				for i := range out.Gates {
@@ -452,14 +488,121 @@ func (s *Server) prReviewDiffFromIDs(ctx context.Context, idsArg string) *analys
 	return diff
 }
 
+// populatePRReviewSections populates Verify, Impact, DiffContext, Contracts,
+// Guards, and Gates directly on out from reader and diff.
+func (s *Server) populatePRReviewSections(
+	ctx, impactCtx context.Context,
+	reader graph.Reader,
+	diff *analysis.DiffResult,
+	ids []string,
+	wantVerify, wantDiffCtx bool,
+	communities *analysis.CommunityResult,
+	processes *analysis.ProcessResult,
+	out *prReviewContext,
+) {
+	// --- section: verify_change (computed FIRST) ---
+	//
+	// VerifyChanges reads the changed symbol's old signature and every
+	// implementor's signature from node.Meta. The impact / diff_context
+	// passes below run AnalyzeImpact and brief engine queries that re-stamp
+	// (and, for the brief-detail path, can empty) node.Meta in place — so the
+	// signature surface must be read before any of them runs.
+	engine := s.engineForReader(ctx, reader)
+	var verifyGate *reviewGate
+	if wantVerify {
+		changes := changedSymbolsToSignatureChanges(reader, diff.ChangedSymbols)
+		if len(changes) > 0 {
+			verifyResult := analysis.VerifyChanges(reader, engine, changes)
+			out.Verify = verifyResult
+			g := prReviewVerifyGate(verifyResult)
+			verifyGate = &g
+		} else {
+			verifyGate = &reviewGate{
+				Name: "verify_change", Status: prReviewPass,
+				Detail: "no signature-bearing changed symbols to verify",
+			}
+		}
+	}
+
+	// --- composite impact (verdict input; also exposed) ---
+	if len(ids) > 0 {
+		imp, complete := diffImpactWithinBudget(impactCtx, reader, ids, communities, processes)
+		if !complete {
+			out.Complete = false
+		}
+		if imp == nil {
+			out.Impact = &prReviewImpact{
+				Risk:          riskUnknown,
+				TotalAffected: 0,
+				Summary:       "impact budget exhausted; blast radius not scored",
+			}
+			out.Gates = append(out.Gates, prReviewImpactGate(analysis.RiskLevel(riskUnknown)))
+		} else {
+			out.Impact = &prReviewImpact{
+				Risk:          string(imp.Risk),
+				TotalAffected: imp.TotalAffected,
+				Summary:       imp.Summary,
+			}
+			impactGate := prReviewImpactGate(imp.Risk)
+			if !complete && impactGate.Status == prReviewPass {
+				impactGate.Status = prReviewWarn
+				impactGate.Detail += " (incomplete: lower bound)"
+			}
+			out.Gates = append(out.Gates, impactGate)
+		}
+	}
+
+	// --- section: diff_context ---
+	if wantDiffCtx {
+		dcSyms, dcComplete, dcHasUnknown := s.buildDiffContextSection(ctx, impactCtx, reader, diff, communities, processes)
+		out.DiffContext = dcSyms
+		dcStatus := prReviewPass
+		dcDetail := detailf("%d changed symbol(s) across %d file(s)", len(out.DiffContext), len(diff.ChangedFiles))
+		if !dcComplete {
+			out.Complete = false
+			dcStatus = prReviewWarn
+			if dcHasUnknown {
+				dcDetail += " (incomplete: impact budget exhausted; unscored files marked UNKNOWN)"
+			} else {
+				dcDetail += " (incomplete: impact walk truncated; partial risks are lower bounds)"
+			}
+		}
+		out.Gates = append(out.Gates, reviewGate{
+			Name: "diff_context", Status: dcStatus, Detail: dcDetail,
+		})
+	}
+
+	// --- contracts gate (always evaluated for the verdict) ---
+	if len(ids) > 0 {
+		contracts := s.computeContractImpactContext(ctx, ids)
+		out.Contracts = contracts
+		out.Gates = append(out.Gates, optionalContractReviewGate(contractConsumerStatusFromContext(ctx), contracts))
+	}
+
+	// --- section: verify_change gate (result computed above) ---
+	if verifyGate != nil {
+		out.Gates = append(out.Gates, *verifyGate)
+	}
+
+	// --- guards gate (architecture + co-change / boundary rules) ---
+	if len(ids) > 0 && (s.hasGuardRules(ids) || !s.architecture.IsEmpty()) {
+		guards := s.evaluateGuards(reader, ids)
+		guards = append(guards, analysis.EvaluateArchitecture(reader, s.architecture, ids)...)
+		out.Guards = guards
+		out.Gates = append(out.Gates, prReviewGuardGate(guards))
+	}
+}
+
 // buildDiffContextSection builds the graph-enriched changed-symbol context —
 // the same per-symbol enrichment diff_context surfaces (signature, depth-1
 // callers/callees, community, processes) plus the per-file blast-radius risk
 // tier, capped to keep the section bounded.
-func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, diff *analysis.DiffResult, communities *analysis.CommunityResult, processes *analysis.ProcessResult) ([]diffContextSymbol, bool, bool) {
+func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, reader graph.Reader, diff *analysis.DiffResult, communities *analysis.CommunityResult, processes *analysis.ProcessResult) ([]diffContextSymbol, bool, bool) {
 	const cap = 50
-	engine := s.engineFor(ctx)
-	reader := s.readerFor(ctx)
+	if reader == nil {
+		reader = s.readerFor(ctx)
+	}
+	engine := s.engineForReader(ctx, reader)
 
 	// Pre-compute per-file risk so every symbol in a file shares one tier.
 	fileIDs := map[string][]string{}
@@ -710,6 +853,21 @@ func prReviewSectionSet(arg string) func(string) bool {
 	return func(name string) bool { return want[name] }
 }
 
+func prReviewRiskRank(risk string) int {
+	switch risk {
+	case string(analysis.RiskCritical):
+		return 4
+	case string(analysis.RiskHigh):
+		return 3
+	case string(analysis.RiskMedium):
+		return 2
+	case string(analysis.RiskLow):
+		return 1
+	default:
+		return 0
+	}
+}
+
 // prReviewImpactGate maps the composite blast-radius risk to a gate status:
 // CRITICAL → BLOCK, HIGH / UNKNOWN → WARN, else PASS.
 func prReviewImpactGate(risk analysis.RiskLevel) reviewGate {
@@ -816,6 +974,9 @@ func prReviewContextPayload(out prReviewContext) map[string]any {
 	}
 	if len(out.UnverifiedFiles) > 0 {
 		m["unverified_files"] = out.UnverifiedFiles
+	}
+	if out.MalformedDiffEntries {
+		m["malformed_diff_entries"] = true
 	}
 	if out.DiffContext != nil {
 		m["diff_context"] = out.DiffContext

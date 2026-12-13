@@ -91,6 +91,7 @@ type UnifiedFileDiff struct {
 	Binary          bool
 	ModeChange      bool // both "old mode " and "new mode " headers were present
 	Copied          bool // both "copy from " and "copy to " headers were present (git diff -C)
+	IsSubmodule     bool // gitlink mode 160000 header observed before any hunks
 	NewIndexOID     string
 	UnsafeOldPath   bool
 	UnsafeNewPath   bool
@@ -158,6 +159,7 @@ type unifiedEntryBuilder struct {
 	hasNewMode         bool
 	hasNewFileMode     bool
 	hasDeletedFileMode bool
+	isSubmodule        bool
 	newIndexOID        string
 	rawOldHeader       string
 	rawNewHeader       string
@@ -609,17 +611,32 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 						cur.newIndexOID = strings.ToLower(after)
 					}
 				}
+				if len(fields) > 1 && fields[1] == "160000" {
+					cur.isSubmodule = true
+				}
 			}
 		case strings.HasPrefix(line, "old mode "):
 			cur.hasOldMode = true
+			if len(cur.hunks) == 0 && strings.TrimSpace(strings.TrimPrefix(line, "old mode ")) == "160000" {
+				cur.isSubmodule = true
+			}
 		case strings.HasPrefix(line, "new mode "):
 			cur.hasNewMode = true
+			if len(cur.hunks) == 0 && strings.TrimSpace(strings.TrimPrefix(line, "new mode ")) == "160000" {
+				cur.isSubmodule = true
+			}
 		case strings.HasPrefix(line, "new file mode "):
 			cur.added = true
 			cur.hasNewFileMode = true
+			if len(cur.hunks) == 0 && strings.TrimSpace(strings.TrimPrefix(line, "new file mode ")) == "160000" {
+				cur.isSubmodule = true
+			}
 		case strings.HasPrefix(line, "deleted file mode "):
 			cur.deleted = true
 			cur.hasDeletedFileMode = true
+			if len(cur.hunks) == 0 && strings.TrimSpace(strings.TrimPrefix(line, "deleted file mode ")) == "160000" {
+				cur.isSubmodule = true
+			}
 		case strings.HasPrefix(line, "rename from "):
 			cur.renamed = true
 			cur.hasRenameFrom = true
@@ -758,6 +775,7 @@ func finalizeUnifiedEntry(st *unifiedEntryBuilder) (UnifiedFileDiff, bool) {
 		Binary:          st.binary,
 		ModeChange:      modeChange,
 		Copied:          copied,
+		IsSubmodule:     st.isSubmodule,
 		NewIndexOID:     st.newIndexOID,
 		UnsafeOldPath:   unsafeOld,
 		UnsafeNewPath:   unsafeNew,

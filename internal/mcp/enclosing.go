@@ -71,12 +71,16 @@ func (s *Server) enrichASTMatchesContext(ctx context.Context, matches []astquery
 	for index := range matches {
 		matches[index].SymbolID = ""
 		matches[index].SymbolName = ""
+		matches[index].AttributionWithheld = false
 	}
-	if s == nil || len(matches) == 0 || ctx.Err() != nil {
+	if s == nil || len(matches) == 0 {
 		return
 	}
 	reader := s.readerFor(ctx)
-	if reader == nil {
+	if reader == nil || ctx.Err() != nil {
+		for index := range matches {
+			matches[index].AttributionWithheld = true
+		}
 		return
 	}
 	paths := make([]string, 0, astPostMatchFileLimit)
@@ -98,6 +102,9 @@ func (s *Server) enrichASTMatchesContext(ctx context.Context, matches []astquery
 		byPath[gp] = append(byPath[gp], i)
 	}
 	if len(paths) == 0 {
+		for index := range matches {
+			matches[index].AttributionWithheld = true
+		}
 		return
 	}
 	checkASTFile := func(path string, raw []byte) bool {
@@ -113,14 +120,21 @@ func (s *Server) enrichASTMatchesContext(ctx context.Context, matches []astquery
 		}
 		return true
 	}
-	indexes := s.verifyFileIndexesWithCheck(ctx, reader, paths, query.QueryOptions{}, checkASTFile)
+	projectedReader, boundPending := s.bindPendingFiles(ctx, reader, "", "", paths, false)
+	indexes := s.verifyFileIndexesWithProofs(ctx, projectedReader, reader, boundPending, paths, query.QueryOptions{}, nil, checkASTFile)
 	for i := range matches {
 		m := &matches[i]
+		if m.File == "" {
+			m.AttributionWithheld = true
+			continue
+		}
 		if _, ok := admitted[m.File]; !ok {
+			m.AttributionWithheld = true
 			continue
 		}
 		idx := fileSymbolIndexForPath(indexes, m.File)
 		if idx == nil || idx.saturated {
+			m.AttributionWithheld = true
 			continue
 		}
 		endLine := m.EndLine
@@ -129,7 +143,10 @@ func (s *Server) enrichASTMatchesContext(ctx context.Context, matches []astquery
 		} else if endLine > m.Line && m.EndCol == 0 {
 			endLine--
 		}
-		if owner := idx.smallestEnclosingRange(m.Line, endLine); owner != nil {
+		owner, ambiguous := idx.smallestEnclosingRange(m.Line, endLine)
+		if ambiguous {
+			m.AttributionWithheld = true
+		} else if owner != nil {
 			m.SymbolID = owner.ID
 			m.SymbolName = owner.Name
 		}
@@ -195,7 +212,8 @@ func (i *fileSymbolIndex) smallestEnclosing(line int) *graph.Node {
 		return nil
 	}
 	if i.strictAttribution {
-		return i.smallestEnclosingRange(line, line)
+		owner, _ := i.smallestEnclosingRange(line, line)
+		return owner
 	}
 	var best *graph.Node
 	bestSpan := int(^uint(0) >> 1)
@@ -216,12 +234,14 @@ func (i *fileSymbolIndex) smallestEnclosing(line int) *graph.Node {
 }
 
 // smallestEnclosingRange returns the unique narrowest symbol covering
-// [startLine, endLine], or nil when line coordinates alone cannot unambiguously
-// establish ownership (equal-span ties, partially overlapping siblings, shared
-// start-line or non-type shared end-line siblings, or closure boundary lines).
-func (i *fileSymbolIndex) smallestEnclosingRange(startLine, endLine int) *graph.Node {
+// [startLine, endLine], or (nil, ambiguous) when either no symbol covers the
+// range (ambiguous=false) or line coordinates alone cannot unambiguously
+// establish ownership (ambiguous=true: saturated index, equal-span ties,
+// partially overlapping siblings, shared start-line or non-type shared
+// end-line siblings, or closure boundary lines).
+func (i *fileSymbolIndex) smallestEnclosingRange(startLine, endLine int) (*graph.Node, bool) {
 	if i == nil || i.saturated || startLine <= 0 {
-		return nil
+		return nil, i != nil && i.saturated
 	}
 	if endLine < startLine {
 		endLine = startLine
@@ -242,10 +262,10 @@ func (i *fileSymbolIndex) smallestEnclosingRange(startLine, endLine int) *graph.
 		}
 	}
 	if best == nil {
-		return nil
+		return nil, false
 	}
 	if best.Kind == graph.KindClosure && (startLine == best.StartLine || endLine == best.EndLine) {
-		return nil
+		return nil, true
 	}
 	for _, other := range i.syms {
 		if other.StartLine > startLine {
@@ -255,20 +275,20 @@ func (i *fileSymbolIndex) smallestEnclosingRange(startLine, endLine int) *graph.
 			continue
 		}
 		if other.StartLine == best.StartLine && other.EndLine == best.EndLine {
-			return nil
+			return nil, true
 		}
 		if other.StartLine > best.StartLine || other.EndLine < best.EndLine {
-			return nil
+			return nil, true
 		}
 		if other.StartLine == best.StartLine && startLine == best.StartLine {
-			return nil
+			return nil, true
 		}
 		if other.EndLine == best.EndLine && endLine == best.EndLine &&
 			other.Kind != graph.KindType && other.Kind != graph.KindInterface {
-			return nil
+			return nil, true
 		}
 	}
-	return best
+	return best, false
 }
 
 // find returns (symbol_id, name) for the smallest enclosing symbol

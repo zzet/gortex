@@ -87,21 +87,48 @@ func (idx *Indexer) detectLanguageFromBytes(path string, raw []byte) (string, bo
 	return "", false
 }
 
+// HasDisallowedTransform reports whether any non-coordinate-safe transform
+// (anything other than built-in BOM strip or UTF-16 decode) matches the file.
+// Strictly lexical: never probes disk or spawns external commands.
+func (idx *Indexer) HasDisallowedTransform(relPath, graphPath string) bool {
+	if idx == nil || idx.transforms == nil {
+		return false
+	}
+	normRel := pathkey.Normalize(filepath.ToSlash(relPath))
+	for _, t := range idx.transforms.transforms {
+		switch t.(type) {
+		case bomStripTransform, utf16DecodeTransform:
+			continue
+		}
+		if t.matches(graphPath) || t.matches(normRel) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsFlatExcluded reports whether relPath under root matches the indexer's flat
+// exclusion rules (strictly lexical: never probes disk).
+func (idx *Indexer) IsFlatExcluded(root, relPath string) bool {
+	if idx == nil || root == "" || relPath == "" {
+		return false
+	}
+	abs, ok := absWithinRoot(root, relPath)
+	if !ok {
+		return false
+	}
+	return (pathExclusionRules{flat: idx.excludeMatcher()}).match(abs, root, false)
+}
+
 // CoordinateSafeContentIdentity returns the persisted (ContentHash, Size) for
 // raw bytes only when no arbitrary command transform matches the file. Strictly
 // byte-driven: never probes disk or spawns external commands.
 func (idx *Indexer) CoordinateSafeContentIdentity(relPath, graphPath string, raw []byte) (string, int, bool) {
 	if idx != nil && idx.transforms != nil {
-		normRel := pathkey.Normalize(filepath.ToSlash(relPath))
-		for _, t := range idx.transforms.transforms {
-			switch t.(type) {
-			case bomStripTransform, utf16DecodeTransform:
-				continue
-			}
-			if t.matches(graphPath) || t.matches(normRel) {
-				return "", 0, false
-			}
+		if idx.HasDisallowedTransform(relPath, graphPath) {
+			return "", 0, false
 		}
+		normRel := pathkey.Normalize(filepath.ToSlash(relPath))
 		raw = idx.transforms.run(normRel, raw)
 	}
 	return contentHashForSource(raw), len(raw), true

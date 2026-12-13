@@ -4,19 +4,23 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 	"github.com/zeebo/blake3"
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/astquery"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
@@ -25,6 +29,7 @@ import (
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/review"
 	"github.com/zzet/gortex/internal/search"
 	"github.com/zzet/gortex/internal/search/trigram"
 )
@@ -35,14 +40,15 @@ type attrSearchTextResponse struct {
 }
 
 type diffContextResponse struct {
-	Files           []diffFileGroup `json:"files"`
-	ChangedFiles    []string        `json:"changed_files"`
-	UnverifiedFiles []string        `json:"unverified_files"`
-	TotalSymbols    int             `json:"total_symbols"`
-	TotalFiles      int             `json:"total_files"`
-	Truncated       bool            `json:"truncated"`
-	Complete        *bool           `json:"complete"`
-	Message         string          `json:"message"`
+	Files                []diffFileGroup `json:"files"`
+	ChangedFiles         []string        `json:"changed_files"`
+	UnverifiedFiles      []string        `json:"unverified_files"`
+	MalformedDiffEntries bool            `json:"malformed_diff_entries"`
+	TotalSymbols         int             `json:"total_symbols"`
+	TotalFiles           int             `json:"total_files"`
+	Truncated            bool            `json:"truncated"`
+	Complete             *bool           `json:"complete"`
+	Message              string          `json:"message"`
 }
 
 func runSearchTextCtx(t *testing.T, srv *Server, ctx context.Context, q string) attrSearchTextResponse {
@@ -319,15 +325,13 @@ func TestSearchTextBaseNarrowedViewVerifiesAndEnriches(t *testing.T) {
 	_, gotName := contractIdxs["repo/pkg/base.go"].find(4)
 	require.Equal(t, "BaseFn", gotName)
 
-	// 4. An in-progress AcquireBaseCorpusMutation lease withholds enrichment even
-	// while disk bytes and FileMetaRow match (proving ValidateAcceptedCurrent),
-	// and resumes once the mutation completes.
+	// 4. An unrelated repo-wide AcquireBaseCorpusMutation lease does NOT
+	// withhold an unchanged file (per-file witness replaces repo-wide BasePin).
 	write, err := leases.AcquireBaseCorpusMutation(t.Context(), "repo", dir)
 	require.NoError(t, err)
 	duringMut := runSearchTextCtx(t, srv, baseCtx, "BASE_NARROW_TOKEN")
 	require.Len(t, duringMut.Matches, 1)
-	require.Empty(t, duringMut.Matches[0].SymbolID, "in-progress base mutation must withhold attribution")
-	require.Empty(t, duringMut.Matches[0].SymbolName)
+	require.Equal(t, "BaseFn", duringMut.Matches[0].SymbolName, "unrelated repo lease must not withhold unchanged file")
 
 	_, err = write.CompleteUnchanged("fp-v1")
 	require.NoError(t, err)
@@ -651,10 +655,6 @@ func (r *lateDriftReader) readReviewFileVersions(ctx context.Context, keys []gra
 	return map[graph.ConstantFileKey]graph.FileMetaRow{}, true
 }
 
-func (r *lateDriftReader) SearchMutationRevision() (uint64, bool) {
-	return readerSearchMutationRevision(r.Reader)
-}
-
 func TestPRReviewContextWarnsWithPathsAndExemptsManifests(t *testing.T) {
 	dir, runGit, writeFile := initDiffBudgetRepo(t)
 	writeFile("pkg/svc.go", "package pkg\n\n// header\nfunc Svc() int {\n\treturn 1\n}\n")
@@ -825,12 +825,19 @@ func TestSearchASTAnchorDriftAndCommandTransformRejection(t *testing.T) {
 	strictIdx.finalise()
 
 	// Multiline AST match [32, 34] spanning past 1-line closure -> outer.
-	owner := strictIdx.smallestEnclosingRange(32, 34)
+	owner, amb := strictIdx.smallestEnclosingRange(32, 34)
+	require.False(t, amb)
 	require.NotNil(t, owner)
 	require.Equal(t, "f::outer", owner.ID)
-	// Single-line match on line 32 containing inline closure -> nil.
+	// Single-line match on line 32 containing inline closure -> nil + ambiguous.
 	require.Nil(t, strictIdx.smallestEnclosing(32))
-	require.Nil(t, strictIdx.smallestEnclosingRange(32, 32))
+	owner32, amb32 := strictIdx.smallestEnclosingRange(32, 32)
+	require.Nil(t, owner32)
+	require.True(t, amb32)
+	// Verified top-level line outside all symbols -> nil + NOT ambiguous.
+	ownerTop, ambTop := strictIdx.smallestEnclosingRange(2, 2)
+	require.Nil(t, ownerTop)
+	require.False(t, ambTop)
 	// Strictly interior line of multiline closure -> multiCl; boundaries -> nil.
 	innerCl := strictIdx.smallestEnclosing(22)
 	require.NotNil(t, innerCl)
@@ -891,4 +898,854 @@ func TestSearchASTAnchorDriftAndCommandTransformRejection(t *testing.T) {
 	require.Empty(t, enr[0].SymbolName)
 	_, statErr := os.Stat(markerFile)
 	require.True(t, os.IsNotExist(statErr), "command transform must never execute during verification")
+}
+
+func gitMutationSearchFixture(t *testing.T) (*Server, *store_sqlite.Store, context.Context, string, func(...string)) {
+	t.Helper()
+	selectedProjectionRegistry(t)
+	t.Setenv("GORTEX_TOOLS", "full")
+	t.Setenv("GORTEX_PROJECTION", "1")
+	root, runGit, writeFile := initDiffBudgetRepo(t)
+	writeFile("main.go", "package sample\n\nfunc ExistingFn() string {\n\treturn \"EXISTING\"\n}\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "base")
+
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "local-ack-git.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	idx := indexer.New(store, testRegistry(), config.Default().Index, zap.NewNop())
+	t.Cleanup(idx.Close)
+	_, err = idx.Index(root)
+	require.NoError(t, err)
+	backend := search.NewSymbolSearcherBackend(store)
+	engine := query.NewEngine(store)
+	engine.SetSearch(backend)
+	s := NewServer(engine, store, idx, nil, zap.NewNop(), nil, MultiRepoOptions{EditAckMode: config.EditAckLocal})
+	pending := make(chan indexer.MutationResult)
+	t.Cleanup(func() { close(pending) })
+	s.SetWatcher(mutationTestWatcher{done: pending})
+	const session = "agent-loop-local-ack"
+	require.NoError(t, s.ConnectSession(session, func([]byte) error { return nil }))
+	t.Cleanup(func() { s.DisconnectSession(session) })
+	ctx := s.WithClientSession(WithSessionID(t.Context(), session), session)
+	s.NoteSessionToolPolicy(session, "full", "defer")
+	require.NotNil(t, s.MCPServer().HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"agent-loop-test","version":"1"}}}`)))
+	s.MCPServer().HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	return s, store, ctx, root, runGit
+}
+
+func TestAgentLoopLocalAckEditAttributedInDiffContextPRReviewAndSearchText(t *testing.T) {
+	t.Run("canonical_edit_and_new_file", func(t *testing.T) {
+		s, store, ctx, root, runGit := gitMutationSearchFixture(t)
+		mainPath := filepath.Join(root, "main.go")
+
+		// Local-ack edit_file adds LocalAckAdded while publication is blocked.
+		editRes := snapshotRegisteredCall(t, s, ctx, 10, "edit_file", map[string]any{
+			"path":       mainPath,
+			"old_string": "func ExistingFn() string {\n\treturn \"EXISTING\"\n}\n",
+			"new_string": "func ExistingFn() string {\n\treturn \"EXISTING\"\n}\n\nfunc LocalAckAdded() string {\n\treturn \"LOCAL_ACK_BODY_TOKEN\"\n}\n",
+			"format":     "json",
+		})
+		require.False(t, editRes.IsError, resultText(editRes))
+		editBody := extractTextResult(t, editRes)
+		require.Equal(t, "local", editBody["ack_mode"])
+		require.Equal(t, "committed", editBody["disk_status"])
+		require.Equal(t, "pending", editBody["graph_status"])
+		// Confirm the backing store does NOT yet contain the new symbol.
+		require.Nil(t, store.GetNode("main.go::LocalAckAdded"))
+
+		// 1. Immediate search_text attributes LocalAckAdded during publication lag.
+		searchRes := snapshotRegisteredCall(t, s, ctx, 11, "search_text", map[string]any{
+			"query": "LOCAL_ACK_BODY_TOKEN", "format": "json",
+		})
+		require.False(t, searchRes.IsError, resultText(searchRes))
+		var stOut attrSearchTextResponse
+		require.NoError(t, json.Unmarshal([]byte(resultText(searchRes)), &stOut))
+		require.Len(t, stOut.Matches, 1)
+		require.Equal(t, "main.go::LocalAckAdded", stOut.Matches[0].SymbolID)
+		require.Equal(t, "LocalAckAdded", stOut.Matches[0].SymbolName)
+
+		// 2. Immediate diff_context attributes LocalAckAdded with complete=true and matching source.
+		dcRes := snapshotRegisteredCall(t, s, ctx, 12, "diff_context", map[string]any{
+			"scope": "unstaged", "format": "json",
+		})
+		require.False(t, dcRes.IsError, resultText(dcRes))
+		var dcOut diffContextResponse
+		require.NoError(t, json.Unmarshal([]byte(resultText(dcRes)), &dcOut))
+		require.NotNil(t, dcOut.Complete)
+		require.True(t, *dcOut.Complete)
+		require.Empty(t, dcOut.UnverifiedFiles)
+		require.Len(t, dcOut.Files, 1)
+		var foundAdded *diffSymbolInfo
+		for i := range dcOut.Files[0].Symbols {
+			if dcOut.Files[0].Symbols[i].Name == "LocalAckAdded" {
+				foundAdded = &dcOut.Files[0].Symbols[i]
+			}
+		}
+		require.NotNil(t, foundAdded, "diff_context must attribute LocalAckAdded during publication lag")
+		require.Contains(t, foundAdded.Source, "LOCAL_ACK_BODY_TOKEN")
+
+		// 3. Immediate pr_review_context attributes LocalAckAdded with complete=true and verdict=PASS.
+		prRes := snapshotRegisteredCall(t, s, ctx, 13, "pr_review_context", map[string]any{
+			"scope": "unstaged", "audit_config": false, "format": "json",
+		})
+		prOut := decodePRReviewFull(t, prRes)
+		require.True(t, prOut.Complete)
+		require.Equal(t, prReviewPass, prOut.Verdict)
+		require.Empty(t, prOut.UnverifiedFiles)
+		require.Positive(t, prOut.ChangedSymbols)
+		var prFound bool
+		for _, sym := range prOut.DiffContext {
+			if sym.Name == "LocalAckAdded" {
+				prFound = true
+			}
+		}
+		require.True(t, prFound, "pr_review_context must attribute LocalAckAdded during publication lag")
+
+		// 4. Local-ack write_file creating a brand-new file -> immediate search_text
+		// attribution, and after `git add -N` -> immediate diff_context attribution.
+		newPath := filepath.Join(root, "brand_new.go")
+		writeRes := snapshotRegisteredCall(t, s, ctx, 14, "write_file", map[string]any{
+			"path":    newPath,
+			"content": "package sample\n\nfunc BrandNewLocalAck() string {\n\treturn \"BRAND_NEW_LOCAL_ACK_TOKEN\"\n}\n",
+			"format":  "json",
+		})
+		require.False(t, writeRes.IsError, resultText(writeRes))
+		require.Nil(t, store.GetNode("brand_new.go::BrandNewLocalAck"))
+
+		newSearch := snapshotRegisteredCall(t, s, ctx, 15, "search_text", map[string]any{
+			"query": "BRAND_NEW_LOCAL_ACK_TOKEN", "format": "json",
+		})
+		require.False(t, newSearch.IsError, resultText(newSearch))
+		var newST attrSearchTextResponse
+		require.NoError(t, json.Unmarshal([]byte(resultText(newSearch)), &newST))
+		require.Len(t, newST.Matches, 1)
+		require.Equal(t, "brand_new.go::BrandNewLocalAck", newST.Matches[0].SymbolID)
+		require.Equal(t, "BrandNewLocalAck", newST.Matches[0].SymbolName)
+
+		runGit("add", "-N", "brand_new.go")
+		newDCRes := snapshotRegisteredCall(t, s, ctx, 16, "diff_context", map[string]any{
+			"scope": "unstaged", "format": "json",
+		})
+		require.False(t, newDCRes.IsError, resultText(newDCRes))
+		var newDC diffContextResponse
+		require.NoError(t, json.Unmarshal([]byte(resultText(newDCRes)), &newDC))
+		require.NotNil(t, newDC.Complete)
+		require.True(t, *newDC.Complete)
+		require.Empty(t, newDC.UnverifiedFiles)
+		var foundBrandNew bool
+		for _, grp := range newDC.Files {
+			for _, sym := range grp.Symbols {
+				if sym.Name == "BrandNewLocalAck" && strings.Contains(sym.Source, "BRAND_NEW_LOCAL_ACK_TOKEN") {
+					foundBrandNew = true
+				}
+			}
+		}
+		require.True(t, foundBrandNew, "diff_context must attribute new write_file symbol after git add -N")
+	})
+
+	t.Run("linked_worktree_blocked_publication", func(t *testing.T) {
+		t.Setenv("GORTEX_TOOLS", "full")
+		t.Setenv("GORTEX_PROJECTION", "1")
+		t.Setenv("GORTEX_QUERY_LOG_DISABLE", "1")
+		selectedProjectionRegistry(t)
+
+		f, blocker := newBlockedLifecycleFixture(t)
+		const (
+			path      = "repo/edit.go"
+			oldSource = "func New() {}"
+			newSource = "func LifecycleBlocked() {}"
+		)
+		ctx := WithSessionCWD(guardE2ESession(t, f.srv, "wt-attr-blocked"), f.worktree)
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+
+		written := guardE2ECall(t, f.srv, ctx, 2, "edit_file", map[string]any{
+			"path": path, "old_string": oldSource, "new_string": newSource, "format": "json",
+		})
+		ack := lifecycleResultPayload(t, written)
+		require.Equal(t, "applied", ack["status"])
+		require.Equal(t, "pending", ack["graph_status"])
+
+		select {
+		case <-blocker.entered:
+		case <-ctx.Done():
+			t.Fatal("linked worktree refresh did not reach blocked parser")
+		}
+		route, found, err := f.store.Catalog().GetCheckoutRoute(ctx, f.checkoutID)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, store_sqlite.RoutePending, route.State)
+
+		// diff_context must diff the edited linked worktree (NEVER primary!) and
+		// attribute LifecycleBlocked through its live pending projection.
+		dcRes := guardE2ECall(t, f.srv, ctx, 3, "diff_context", map[string]any{
+			"scope": "unstaged", "format": "json",
+		})
+		require.False(t, dcRes.IsError, resultText(dcRes))
+		var dcOut diffContextResponse
+		require.NoError(t, json.Unmarshal([]byte(resultText(dcRes)), &dcOut))
+		require.NotNil(t, dcOut.Complete)
+		require.True(t, *dcOut.Complete)
+		require.Empty(t, dcOut.UnverifiedFiles)
+		var foundWT bool
+		for _, grp := range dcOut.Files {
+			for _, sym := range grp.Symbols {
+				if sym.Name == "LifecycleBlocked" && strings.Contains(sym.Source, newSource) {
+					foundWT = true
+				}
+			}
+		}
+		require.True(t, foundWT, "diff_context on RoutePending linked worktree must attribute LifecycleBlocked")
+
+		// search_text on RoutePending linked worktree preserves the documented
+		// lexical source-only lane (symbols_enriched: false).
+		stRes := guardE2ECall(t, f.srv, ctx, 4, "search_text", map[string]any{
+			"query": "LifecycleBlocked", "format": "json",
+		})
+		require.False(t, stRes.IsError, resultText(stRes))
+		stPayload := lifecycleResultPayload(t, stRes)
+		require.Equal(t, false, stPayload["symbols_enriched"])
+		rawMatches, ok := stPayload["matches"].([]any)
+		require.True(t, ok)
+		require.NotEmpty(t, rawMatches)
+	})
+}
+
+func TestConcurrentUnrelatedPublicationKeepsUnchangedFileAttributed(t *testing.T) {
+	selectedProjectionRegistry(t)
+	dir, runGit, writeFile := initDiffBudgetRepo(t)
+	writeFile("pkg/target.go", "package pkg\n\nfunc TargetFn() string {\n\treturn \"TARGET_UNRELATED_PUB_TOKEN\"\n}\n")
+	writeFile("pkg/other.go", "package pkg\n\nfunc OtherFn() int {\n\treturn 1\n}\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "base")
+
+	writeFile("pkg/target.go", "package pkg\n\nfunc TargetFn() string {\n\treturn \"TARGET_UNRELATED_PUB_TOKEN\" // edited\n}\n")
+	srv, g, idx := indexSingleRepoServer(t, dir, config.Default().Index)
+
+	otherAbs := filepath.Join(dir, "pkg", "other.go")
+	targetAbs := filepath.Join(dir, "pkg", "target.go")
+
+	// 1. Hold an active per-file replacement on pkg/other.go (FileReplaceEpoch("pkg/other.go").InFlight == true)
+	// AND publish + drop an unrelated pending entry on pkg/other.go while
+	// target.go stays attributed in both search_text and diff_context.
+	writeFile("pkg/other.go", "package pkg\n\nfunc OtherFn() int {\n\treturn 2\n}\n\nfunc OtherAdded() int {\n\treturn 3\n}\n")
+	otherEntered := make(chan struct{})
+	otherRelease := make(chan struct{})
+	var otherOnce sync.Once
+	restoreOther := indexer.SetStructuralReplaceHookForTest(func(writer string, paths []string) {
+		if (writer == "indexFile" || writer == "structuralBatch") && len(paths) > 0 && strings.HasSuffix(paths[0], "pkg/other.go") {
+			otherOnce.Do(func() { close(otherEntered) })
+			<-otherRelease
+		}
+	})
+	otherDone := make(chan error, 1)
+	go func() { otherDone <- idx.IndexFile(otherAbs) }()
+	t.Cleanup(func() {
+		releaseOnce(otherRelease)
+		restoreOther()
+	})
+	<-otherEntered
+	require.True(t, idx.FileReplaceEpoch("pkg/other.go").InFlight)
+	require.False(t, idx.FileReplaceEpoch("pkg/target.go").InFlight)
+
+	// Also publish and drop an unrelated pending entry on pkg/other.go.
+	otherBytes, err := os.ReadFile(otherAbs)
+	require.NoError(t, err)
+	otherStamp, err := statDiskStamp(otherAbs)
+	require.NoError(t, err)
+	otherProj, err := idx.ProjectSource(t.Context(), otherAbs, otherBytes)
+	require.NoError(t, err)
+	otherEntry := newProjectionEntry(otherAbs, idx.RepoPrefix(), otherProj, otherBytes, 99, otherStamp)
+	require.NoError(t, pendingFileProjections.publish(otherEntry))
+	pendingFileProjections.drop(otherEntry)
+
+	st := runSearchTextCtx(t, srv, t.Context(), "TARGET_UNRELATED_PUB_TOKEN")
+	require.Len(t, st.Matches, 1)
+	require.Equal(t, "TargetFn", st.Matches[0].SymbolName)
+
+	dc := runDiffContextCtx(t, srv, t.Context(), map[string]any{"scope": "unstaged", "format": "json"})
+	require.NotEmpty(t, dc.Files)
+	require.Equal(t, "pkg/target.go", dc.Files[0].FilePath)
+	require.Equal(t, "TargetFn", dc.Files[0].Symbols[0].Name)
+
+	releaseOnce(otherRelease)
+	require.NoError(t, <-otherDone)
+	restoreOther()
+
+	// 2. Hold an active per-file replacement on pkg/target.go itself (at
+	// structuralBatchAdded, after new nodes are added, with FileMetaRow matching
+	// disk) -> FileReplaceEpoch.InFlight alone must withhold attribution in BOTH
+	// search_text and diff_context until replacement completes.
+	targetV2 := "package pkg\n\nfunc TargetFn() string {\n\treturn \"TARGET_UNRELATED_PUB_TOKEN\" // edited\n}\n\nfunc TargetAdded() {}\n"
+	writeFile("pkg/target.go", targetV2)
+	targetEntered := make(chan struct{})
+	targetRelease := make(chan struct{})
+	var targetOnce sync.Once
+	restoreTarget := indexer.SetStructuralReplaceHookForTest(func(writer string, paths []string) {
+		if (writer == "indexFile" || writer == "structuralBatchAdded") && len(paths) > 0 && strings.HasSuffix(paths[0], "pkg/target.go") {
+			targetOnce.Do(func() { close(targetEntered) })
+			<-targetRelease
+		}
+	})
+	targetDone := make(chan error, 1)
+	go func() { targetDone <- idx.IndexFile(targetAbs) }()
+	t.Cleanup(func() {
+		releaseOnce(targetRelease)
+		restoreTarget()
+	})
+	<-targetEntered
+	require.True(t, idx.FileReplaceEpoch("pkg/target.go").InFlight)
+	// Seed matching FileMetaRow so ONLY FileReplaceEpoch.InFlight causes rejection.
+	seedTestFileMeta(t, g, "", "pkg/target.go", targetV2)
+
+	duringST := runSearchTextCtx(t, srv, t.Context(), "TARGET_UNRELATED_PUB_TOKEN")
+	require.Len(t, duringST.Matches, 1)
+	require.Empty(t, duringST.Matches[0].SymbolID, "in-flight replacement on target.go must withhold attribution")
+
+	duringDC := runDiffContextCtx(t, srv, t.Context(), map[string]any{"scope": "unstaged", "format": "json"})
+	requireCompleteFalse(t, duringDC.Complete)
+	require.Contains(t, duringDC.UnverifiedFiles, "pkg/target.go")
+
+	releaseOnce(targetRelease)
+	require.NoError(t, <-targetDone)
+	restoreTarget()
+
+	afterST := runSearchTextCtx(t, srv, t.Context(), "TARGET_UNRELATED_PUB_TOKEN")
+	require.Len(t, afterST.Matches, 1)
+	require.Equal(t, "TargetFn", afterST.Matches[0].SymbolName)
+
+	// 3. MultiIndexer whole-repo rebuild (RepositoryReindexState) withholds target.go
+	// while rebuilding and resumes once rebuild completes.
+	miDir := t.TempDir()
+	miFile := filepath.Join(miDir, "pkg", "mi.go")
+	require.NoError(t, os.MkdirAll(filepath.Dir(miFile), 0o755))
+	require.NoError(t, os.WriteFile(miFile, []byte("package pkg\n\nfunc MIFn() string {\n\treturn \"MI_REBUILD_TOKEN\"\n}\n"), 0o644))
+	miStore, err := store_sqlite.Open(filepath.Join(t.TempDir(), "mi-rebuild.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = miStore.Close() })
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: miDir, Name: "mirepo"}}}
+	gc.SetConfigPath(cfgPath)
+	require.NoError(t, gc.Save())
+	cm, err := config.NewConfigManager(cfgPath)
+	require.NoError(t, err)
+	mi := indexer.NewMultiIndexer(miStore, testRegistry(), search.NewNull(), cm, zap.NewNop())
+	t.Cleanup(func() { _ = mi.Close(context.Background()) })
+	_, err = mi.TrackRepoCtx(t.Context(), gc.Repos[0])
+	require.NoError(t, err)
+	miSrv := NewServer(query.NewEngine(miStore), miStore, nil, nil, zap.NewNop(), nil, MultiRepoOptions{
+		ConfigManager: cm, MultiIndexer: mi,
+	})
+
+	repoEntered := make(chan struct{})
+	repoRelease := make(chan struct{})
+	var repoOnce sync.Once
+	restoreRepo := indexer.SetStructuralReplaceHookForTest(func(writer string, paths []string) {
+		if writer == "repository" {
+			repoOnce.Do(func() { close(repoEntered) })
+			<-repoRelease
+		}
+	})
+	repoDone := make(chan error, 1)
+	go func() {
+		_, reErr := mi.IndexRepoCtx(context.Background(), "mirepo")
+		repoDone <- reErr
+	}()
+	t.Cleanup(func() {
+		releaseOnce(repoRelease)
+		restoreRepo()
+	})
+	<-repoEntered
+	_, rebuilding := mi.RepositoryReindexState()
+	require.Contains(t, rebuilding, "mirepo")
+
+	duringMI := runSearchTextCtx(t, miSrv, t.Context(), "MI_REBUILD_TOKEN")
+	require.Len(t, duringMI.Matches, 1)
+	require.Empty(t, duringMI.Matches[0].SymbolID, "whole-repo rebuild must withhold attribution")
+
+	releaseOnce(repoRelease)
+	require.NoError(t, <-repoDone)
+	restoreRepo()
+
+	afterMI := runSearchTextCtx(t, miSrv, t.Context(), "MI_REBUILD_TOKEN")
+	require.Len(t, afterMI.Matches, 1)
+	require.Equal(t, "MIFn", afterMI.Matches[0].SymbolName)
+}
+
+// selectiveLateDriftReader drops only dropPath on the second (and later)
+// file-version batch, and optionally stalls impact edge walks either after
+// stallAt total calls or after stallOnRecomputeCall calls once versionCall>=2.
+type selectiveLateDriftReader struct {
+	graph.Reader
+	dropPath             string
+	versionCall          atomic.Int32
+	stallAt              int64
+	stallOnRecomputeCall int64
+	impactCalls          atomic.Int64
+	recomputeImpactCalls atomic.Int64
+	stalled              atomic.Bool
+}
+
+func (r *selectiveLateDriftReader) readReviewFileVersions(ctx context.Context, keys []graph.ConstantFileKey) (map[graph.ConstantFileKey]graph.FileMetaRow, bool) {
+	rows, ok := readSelectedReviewFileVersions(ctx, r.Reader, keys)
+	if !ok || r.versionCall.Add(1) == 1 {
+		return rows, ok
+	}
+	filtered := make(map[graph.ConstantFileKey]graph.FileMetaRow, len(rows))
+	for k, v := range rows {
+		if k.FilePath == r.dropPath {
+			continue
+		}
+		filtered[k] = v
+	}
+	return filtered, true
+}
+
+func (r *selectiveLateDriftReader) GetInEdgesByNodeIDsContext(ctx context.Context, ids []string, limit int) (map[string][]*graph.Edge, bool, error) {
+	n := r.impactCalls.Add(1)
+	if r.versionCall.Load() >= 2 {
+		rc := r.recomputeImpactCalls.Add(1)
+		if r.stallOnRecomputeCall > 0 && rc >= r.stallOnRecomputeCall {
+			r.stalled.Store(true)
+			<-ctx.Done()
+			return nil, true, ctx.Err()
+		}
+	}
+	if r.stallAt > 0 && n >= r.stallAt {
+		r.stalled.Store(true)
+		<-ctx.Done()
+		return nil, true, ctx.Err()
+	}
+	all := r.GetInEdgesByNodeIDs(ids)
+	out := make(map[string][]*graph.Edge, len(all))
+	count := 0
+	for _, id := range ids {
+		for _, edge := range all[id] {
+			if count >= limit {
+				return out, true, nil
+			}
+			out[id] = append(out[id], edge)
+			count++
+		}
+	}
+	return out, false, nil
+}
+
+func TestPRReviewContextPreservesBlockOnPartialLateDrift(t *testing.T) {
+	t.Run("guard_block_preserved_when_sibling_symbol_file_drifts", func(t *testing.T) {
+		dir, runGit, writeFile := initDiffBudgetRepo(t)
+		writeFile("internal/infra/db.go", "package infra\n\nfunc Query() int { return 1 }\n")
+		writeFile("internal/domain/a.go", "package domain\n\nimport \"example.com/internal/infra\"\n\nfunc DomainFn() int {\n\treturn infra.Query()\n}\n")
+		writeFile("pkg/b.go", "package pkg\n\nfunc SiblingFn() int {\n\treturn 1\n}\n")
+		runGit("add", ".")
+		runGit("commit", "-m", "base")
+
+		writeFile("internal/domain/a.go", "package domain\n\nimport \"example.com/internal/infra\"\n\nfunc DomainFn() int {\n\treturn infra.Query() + 1\n}\n")
+		writeFile("pkg/b.go", "package pkg\n\nfunc SiblingFn() int {\n\treturn 2\n}\n")
+
+		srv, g, _ := indexSingleRepoServer(t, dir, config.Default().Index)
+		// Ensure the domain -> infra call edge exists for EvaluateArchitecture.
+		g.AddEdge(&graph.Edge{
+			From: "internal/domain/a.go::DomainFn",
+			To:   "internal/infra/db.go::Query",
+			Kind: graph.EdgeCalls,
+		})
+		srv.SetArchitecture(config.ArchitectureConfig{
+			Layers: map[string]config.LayerRule{
+				"domain": {Paths: []string{"internal/domain/**"}, Deny: []string{"*"}},
+				"infra":  {Paths: []string{"internal/infra/**"}, Allow: []string{"domain"}},
+			},
+		})
+
+		driftReader := &selectiveLateDriftReader{Reader: g, dropPath: "pkg/b.go"}
+		ctx := withRequestView(t.Context(), &requestView{kind: requestViewKindBase, reader: driftReader, baseNarrowed: true})
+		out := decodePRReviewFull(t, callPRReviewContext(t, srv, ctx, map[string]any{
+			"scope": "unstaged", "audit_config": false,
+		}))
+
+		require.False(t, out.Complete)
+		require.Equal(t, prReviewBlock, out.Verdict, "verified BLOCK from internal/domain/a.go must never downgrade to WARN when pkg/b.go drifts late")
+		require.Equal(t, []string{"pkg/b.go"}, out.UnverifiedFiles)
+		st, ok := attrGateStatus(out, "guards")
+		require.True(t, ok)
+		require.Equal(t, prReviewBlock, st)
+	})
+
+	t.Run("critical_impact_preserved_when_comment_only_file_drifts_with_expired_budget", func(t *testing.T) {
+		dir, runGit, writeFile := initDiffBudgetRepo(t)
+		writeFile("pkg/a.go", "package pkg\n\nfunc CoreHub() int {\n\treturn 1\n}\n")
+		writeFile("pkg/b.go", "package pkg\n\n// comment-v1\nfunc Helper() int {\n\treturn 1\n}\n")
+		runGit("add", ".")
+		runGit("commit", "-m", "base")
+
+		// Edit CoreHub in pkg/a.go and only a comment outside functions in pkg/b.go.
+		writeFile("pkg/a.go", "package pkg\n\nfunc CoreHub() int {\n\treturn 2\n}\n")
+		writeFile("pkg/b.go", "package pkg\n\n// comment-v2\nfunc Helper() int {\n\treturn 1\n}\n")
+
+		srv, g, _ := indexSingleRepoServer(t, dir, config.Default().Index)
+		// Give CoreHub 25 direct callers so AnalyzeImpact scores CRITICAL.
+		for i := 0; i < 25; i++ {
+			cid := fmt.Sprintf("pkg/caller_%02d.go::Call%02d", i, i)
+			g.AddNode(&graph.Node{
+				ID: cid, Name: fmt.Sprintf("Call%02d", i), Kind: graph.KindFunction,
+				FilePath: fmt.Sprintf("pkg/caller_%02d.go", i), Language: "go", StartLine: 1, EndLine: 3,
+			})
+			g.AddEdge(&graph.Edge{From: cid, To: "pkg/a.go::CoreHub", Kind: graph.EdgeCalls})
+		}
+		// Tight impact budget: allow initial composite + per-file walks, then stall
+		// any subsequent impact walk to prove expired-budget recompute cannot downgrade BLOCK.
+		srv.diffImpactBudget = 120 * time.Millisecond
+		driftReader := &selectiveLateDriftReader{Reader: g, dropPath: "pkg/b.go", stallAt: 6}
+		ctx := withRequestView(t.Context(), &requestView{kind: requestViewKindBase, reader: driftReader, baseNarrowed: true})
+		out := decodePRReviewFull(t, callPRReviewContext(t, srv, ctx, map[string]any{
+			"scope": "unstaged", "audit_config": false,
+		}))
+
+		require.False(t, out.Complete)
+		require.Equal(t, prReviewBlock, out.Verdict, "CRITICAL impact BLOCK from pkg/a.go must survive comment-only late drift in pkg/b.go")
+		require.Equal(t, []string{"pkg/b.go"}, out.UnverifiedFiles)
+		require.NotNil(t, out.Impact)
+		require.Equal(t, string(analysis.RiskCritical), out.Impact.Risk)
+		st, ok := attrGateStatus(out, "impact")
+		require.True(t, ok)
+		require.Equal(t, prReviewBlock, st)
+	})
+
+	t.Run("critical_impact_preserved_when_symbol_bearing_sibling_drifts_with_midwalk_budget_expiry", func(t *testing.T) {
+		dir, runGit, writeFile := initDiffBudgetRepo(t)
+		writeFile("pkg/a.go", "package pkg\n\nfunc CoreHub() int {\n\treturn 1\n}\n")
+		writeFile("pkg/b.go", "package pkg\n\nfunc SiblingFn() int {\n\treturn 1\n}\n")
+		runGit("add", ".")
+		runGit("commit", "-m", "base")
+
+		// Edit symbols in both pkg/a.go and pkg/b.go so dropping pkg/b.go late
+		// leaves 0 < len(keptIDs) < len(ids) and enters the recompute branch.
+		writeFile("pkg/a.go", "package pkg\n\nfunc CoreHub() int {\n\treturn 2\n}\n")
+		writeFile("pkg/b.go", "package pkg\n\nfunc SiblingFn() int {\n\treturn 2\n}\n")
+
+		srv, g, _ := indexSingleRepoServer(t, dir, config.Default().Index)
+		// 5 direct callers + 25 depth-2 callers: full walk scores CRITICAL
+		// (d1=5, d2=25), whereas mid-walk expiry at depth-2 returns a partial
+		// HIGH result (d1=5, d2=0, truncated=true) instead of UNKNOWN.
+		for i := 0; i < 5; i++ {
+			d1ID := fmt.Sprintf("pkg/d1_%02d.go::CallD1_%02d", i, i)
+			g.AddNode(&graph.Node{
+				ID: d1ID, Name: fmt.Sprintf("CallD1_%02d", i), Kind: graph.KindFunction,
+				FilePath: fmt.Sprintf("pkg/d1_%02d.go", i), Language: "go", StartLine: 1, EndLine: 3,
+			})
+			g.AddEdge(&graph.Edge{From: d1ID, To: "pkg/a.go::CoreHub", Kind: graph.EdgeCalls, Confidence: 1.0})
+			for j := 0; j < 5; j++ {
+				d2ID := fmt.Sprintf("pkg/d2_%02d_%02d.go::CallD2_%02d_%02d", i, j, i, j)
+				g.AddNode(&graph.Node{
+					ID: d2ID, Name: fmt.Sprintf("CallD2_%02d_%02d", i, j), Kind: graph.KindFunction,
+					FilePath: fmt.Sprintf("pkg/d2_%02d_%02d.go", i, j), Language: "go", StartLine: 1, EndLine: 3,
+				})
+				g.AddEdge(&graph.Edge{From: d2ID, To: d1ID, Kind: graph.EdgeCalls, Confidence: 1.0})
+			}
+		}
+
+		// Allow depth-1 of recompute (call 1) to succeed and stall depth-2 (call 2)
+		// until impactCtx expires, proving mid-walk partial HIGH cannot downgrade
+		// the surviving verified CRITICAL BLOCK to WARN.
+		srv.diffImpactBudget = 120 * time.Millisecond
+		driftReader := &selectiveLateDriftReader{
+			Reader:               g,
+			dropPath:             "pkg/b.go",
+			stallOnRecomputeCall: 2,
+		}
+		ctx := withRequestView(t.Context(), &requestView{kind: requestViewKindBase, reader: driftReader, baseNarrowed: true})
+		out := decodePRReviewFull(t, callPRReviewContext(t, srv, ctx, map[string]any{
+			"scope": "unstaged", "audit_config": false,
+		}))
+
+		require.True(t, driftReader.stalled.Load(), "recompute must hit mid-walk impactCtx expiry")
+		require.GreaterOrEqual(t, driftReader.recomputeImpactCalls.Load(), int64(2))
+		require.False(t, out.Complete)
+		require.Equal(t, prReviewBlock, out.Verdict, "verified CRITICAL BLOCK from pkg/a.go must survive partial-drift mid-walk impact expiry")
+		require.Equal(t, []string{"pkg/b.go"}, out.UnverifiedFiles)
+		require.NotNil(t, out.Impact)
+		require.Equal(t, string(analysis.RiskCritical), out.Impact.Risk)
+		st, ok := attrGateStatus(out, "impact")
+		require.True(t, ok)
+		require.Equal(t, prReviewBlock, st)
+		require.Len(t, out.DiffContext, 1)
+		require.Equal(t, "pkg/a.go", out.DiffContext[0].File)
+		require.Equal(t, "CoreHub", out.DiffContext[0].Name)
+		require.Equal(t, string(analysis.RiskCritical), out.DiffContext[0].Risk)
+	})
+}
+
+func TestLargeFilesBudgetAndWorktreeSecretCacheMiss(t *testing.T) {
+	t.Run("oversized_go_file_over_4MiB_attributed_in_search_and_diff", func(t *testing.T) {
+		dir, runGit, writeFile := initDiffBudgetRepo(t)
+		var baseBuf strings.Builder
+		baseBuf.WriteString("package pkg\n\n")
+		padding := "// " + strings.Repeat("a", 120) + "\n"
+		for baseBuf.Len() < (4<<20)+128<<10 {
+			baseBuf.WriteString(padding)
+		}
+		baseSrc := baseBuf.String() + "func BigGenerated() string {\n\treturn \"BIG_GEN_V1\"\n}\n"
+		writeFile("pkg/biggen.go", baseSrc)
+		runGit("add", ".")
+		runGit("commit", "-m", "base-big")
+
+		editedSrc := baseBuf.String() + "func BigGenerated() string {\n\treturn \"BIG_GEN_VERIFIED_TOKEN\"\n}\n"
+		require.Greater(t, len(editedSrc), astquery.DefaultMaxFileSize)
+		writeFile("pkg/biggen.go", editedSrc)
+
+		cfg := config.Default().Index
+		cfg.MaxFileSize = 0
+		srv, _, _ := indexSingleRepoServer(t, dir, cfg)
+
+		st := runSearchTextCtx(t, srv, t.Context(), "BIG_GEN_VERIFIED_TOKEN")
+		require.Len(t, st.Matches, 1)
+		require.Equal(t, "BigGenerated", st.Matches[0].SymbolName, ">4 MiB file must be attributed in search_text without errOversized")
+
+		dc := runDiffContextCtx(t, srv, t.Context(), map[string]any{"scope": "unstaged", "format": "json"})
+		require.NotNil(t, dc.Complete)
+		require.True(t, *dc.Complete, ">4 MiB file must be verified in diff_context without errOversized")
+		require.Empty(t, dc.UnverifiedFiles)
+		require.Len(t, dc.Files, 1)
+		require.Equal(t, "BigGenerated", dc.Files[0].Symbols[0].Name)
+		require.Contains(t, dc.Files[0].Symbols[0].Source, "BIG_GEN_VERIFIED_TOKEN")
+	})
+
+	t.Run("saturated_paths_beyond_localization_budget_not_opened_on_fallback", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "pkg"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "pkg/f1.go"), []byte("package pkg\n\nfunc F1() {}\nfunc F2() {}\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "pkg/f2.go"), []byte("package pkg\n\nfunc G1() {}\nfunc G2() {}\n"), 0o644))
+
+		srv, g, _ := indexSingleRepoServer(t, dir, config.Default().Index)
+
+		// Install a tight request budget with only 3 nodes remaining so pkg/f1.go
+		// consumes it and pkg/f2.go is marked saturated before disk checks run.
+		ctx := context.WithValue(t.Context(), localizationFileRequestBudgetContextKey{}, &localizationFileRequestBudget{remaining: 3})
+		var checked []string
+		idxs := srv.verifyFileIndexesWithCheck(ctx, g, []string{"pkg/f1.go", "pkg/f2.go"}, query.QueryOptions{}, func(path string, _ []byte) bool {
+			checked = append(checked, path)
+			return true
+		})
+		require.NotNil(t, idxs["pkg/f1.go"])
+		require.False(t, idxs["pkg/f1.go"].saturated)
+		require.NotNil(t, idxs["pkg/f2.go"])
+		require.True(t, idxs["pkg/f2.go"].saturated)
+		require.Equal(t, []string{"pkg/f1.go"}, checked, "saturated path beyond localization budget must not be opened on disk")
+	})
+
+	t.Run("worktree_secret_whole_file_redaction_holds_on_cache_miss", func(t *testing.T) {
+		origCap := diffCacheMaxBytes
+		diffCacheMaxBytes = 1 // Force cache-miss hydration path deterministically.
+		t.Cleanup(func() { diffCacheMaxBytes = origCap })
+
+		cfgDir, runCfgGit, writeCfg := initDiffBudgetRepo(t)
+		writeCfg("config.yaml", "service:\n  api_key:\n    canonical-secret-aaa\n")
+		runCfgGit("add", ".")
+		runCfgGit("commit", "-m", "base-cfg")
+
+		wt := filepath.Join(t.TempDir(), "wt-cfg-miss")
+		runGitT(t, cfgDir, "worktree", "add", "--detach", wt, "HEAD")
+		wtYAML := "service:\n  api_key:\n    worktree-cache-miss-secret-777\n"
+		require.NoError(t, os.WriteFile(filepath.Join(wt, "config.yaml"), []byte(wtYAML), 0o644))
+
+		canonSrv, _, _ := indexSingleRepoServer(t, cfgDir, config.Default().Index)
+		wtGraph := graph.New()
+		wtIdx := indexer.New(wtGraph, testRegistry(), config.Default().Index, zap.NewNop())
+		t.Cleanup(wtIdx.Close)
+		_, err := wtIdx.Index(wt)
+		require.NoError(t, err)
+
+		wtCtx := withRequestView(t.Context(), &requestView{
+			kind:         requestViewKindWorktree,
+			viewRoot:     wt,
+			reader:       wtGraph,
+			materialized: &graphview.RepoView{},
+		})
+		wtRes := runDiffContextCtx(t, canonSrv, wtCtx, map[string]any{"scope": "unstaged", "format": "json"})
+		require.NotNil(t, wtRes.Complete)
+		require.True(t, *wtRes.Complete)
+		wtJSON, _ := json.Marshal(wtRes)
+		require.NotContains(t, string(wtJSON), "worktree-cache-miss-secret-777",
+			"whole-file secret redaction must still hold on cache-miss hydration")
+		require.NotContains(t, string(wtJSON), "canonical-secret-aaa")
+	})
+}
+
+func TestDiffContextSubmodulePathlessMalformedAndAbsentDelete(t *testing.T) {
+	t.Run("submodule_160000_pointer_bump_exempt", func(t *testing.T) {
+		subDir, runSubGit, writeSub := initDiffBudgetRepo(t)
+		writeSub("sub.txt", "v1\n")
+		runSubGit("add", ".")
+		runSubGit("commit", "-m", "sub-v1")
+
+		mainDir, runMainGit, writeMain := initDiffBudgetRepo(t)
+		writeMain("pkg/app.go", "package pkg\n\nfunc App() int {\n\treturn 1\n}\n")
+		runMainGit("add", ".")
+		runMainGit("commit", "-m", "init")
+		runMainGit("-c", "protocol.file.allow=always", "submodule", "add", subDir, "deps/sub")
+		runMainGit("commit", "-m", "add-submodule")
+
+		// Advance submodule commit and bump pointer in main repo.
+		writeSub("sub.txt", "v2\n")
+		runSubGit("add", ".")
+		runSubGit("commit", "-m", "sub-v2")
+		runGitT(t, filepath.Join(mainDir, "deps", "sub"), "pull", "origin", "main")
+		writeMain("pkg/app.go", "package pkg\n\nfunc App() int {\n\treturn 2\n}\n")
+
+		srv, _, _ := indexSingleRepoServer(t, mainDir, config.Default().Index)
+		dc := runDiffContextCtx(t, srv, t.Context(), map[string]any{"scope": "unstaged", "format": "json"})
+		require.NotNil(t, dc.Complete)
+		require.True(t, *dc.Complete, "submodule 160000 pointer bump must remain exempt")
+		require.Empty(t, dc.UnverifiedFiles)
+		require.Len(t, dc.Files, 1)
+		require.Equal(t, "App", dc.Files[0].Symbols[0].Name)
+	})
+
+	t.Run("pathless_malformed_diff_skips_and_reports_incomplete", func(t *testing.T) {
+		dir, runGit, writeFile := initDiffBudgetRepo(t)
+		writeFile("pkg/a.go", "package pkg\n\nfunc A() {}\n")
+		runGit("add", ".")
+		runGit("commit", "-m", "init")
+		srv, _, _ := indexSingleRepoServer(t, dir, config.Default().Index)
+
+		rawPathless := "diff --git \n--- \"\"\n+++ \"\"\n@@ -1 +1 @@\n-old\n+new\n"
+		parsedCheck := analysis.ParseUnifiedDiff(rawPathless)
+		require.Len(t, parsedCheck, 1)
+		require.True(t, parsedCheck[0].Malformed)
+		require.Empty(t, parsedCheck[0].Path())
+
+		origRun := runVerifiedGitDiff
+		runVerifiedGitDiff = func(context.Context, string, ...string) ([]byte, error) {
+			return []byte(rawPathless), nil
+		}
+		t.Cleanup(func() { runVerifiedGitDiff = origRun })
+
+		dc := runDiffContextCtx(t, srv, t.Context(), map[string]any{"scope": "unstaged", "format": "json"})
+		requireCompleteFalse(t, dc.Complete)
+		require.True(t, dc.MalformedDiffEntries)
+		require.NotEqual(t, "no changes detected", dc.Message, "pathless malformed diff must bypass no-changes early return")
+
+		compactReq := mcplib.CallToolRequest{}
+		compactReq.Params.Name = "diff_context"
+		compactReq.Params.Arguments = map[string]any{"scope": "unstaged", "compact": true}
+		compactRes, err := srv.handleDiffContext(t.Context(), compactReq)
+		require.NoError(t, err)
+		require.False(t, compactRes.IsError)
+		require.Contains(t, toolText(compactRes), "malformed diff entries skipped")
+
+		prOut := decodePRReviewFull(t, callPRReviewContext(t, srv, t.Context(), map[string]any{
+			"scope": "unstaged", "audit_config": false,
+		}))
+		require.False(t, prOut.Complete)
+		require.True(t, prOut.MalformedDiffEntries)
+		require.Equal(t, prReviewWarn, prOut.Verdict)
+	})
+
+	t.Run("absent_deleted_file_exempt_without_tombstone_pollution", func(t *testing.T) {
+		selectedProjectionRegistry(t)
+		dir, runGit, writeFile := initDiffBudgetRepo(t)
+		writeFile("pkg/keep.go", "package pkg\n\nfunc Keep() int { return 1 }\n")
+		writeFile("pkg/gone.go", "package pkg\n\nfunc Gone() int { return 2 }\n")
+		runGit("add", ".")
+		runGit("commit", "-m", "init")
+
+		srv, _, _ := indexSingleRepoServer(t, dir, config.Default().Index)
+
+		// Delete pkg/gone.go on disk WITHOUT reindexing (old FileMetaRow and
+		// graph nodes remain in the store).
+		require.NoError(t, os.Remove(filepath.Join(dir, "pkg", "gone.go")))
+		require.Empty(t, pendingFileProjections.snap.Load().entries)
+
+		dc := runDiffContextCtx(t, srv, t.Context(), map[string]any{"scope": "unstaged", "format": "json"})
+		require.Empty(t, dc.UnverifiedFiles, "deleted file confirmed absent on disk must stay exempt")
+		require.Empty(t, dc.Files, "SkipGraphJoin must prevent joining deleted symbols")
+		require.Equal(t, "no changes detected", dc.Message)
+		require.Empty(t, pendingFileProjections.snap.Load().entries, "diff_context must never create read-built tombstones in pendingFileProjections")
+	})
+}
+
+func TestSearchASTMinFanInAndReviewGroundingWithheld(t *testing.T) {
+	t.Run("search_ast_min_fan_in_drops_withheld_and_keeps_top_level", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "pkg"), 0o755))
+		stalePath := filepath.Join(dir, "pkg/stale.go")
+		topPath := filepath.Join(dir, "pkg/top.go")
+
+		require.NoError(t, os.WriteFile(stalePath, []byte("package pkg\n\nfunc LowFanIn() {\n\tpanic(\"stale\")\n}\n"), 0o644))
+		require.NoError(t, os.WriteFile(topPath, []byte("package pkg\n\nvar topVal = initCall()\n\nfunc initCall() int { return 1 }\n"), 0o644))
+
+		srv, _, _ := indexSingleRepoServer(t, dir, config.Default().Index)
+
+		// Drift pkg/stale.go on disk without reindexing -> AttributionWithheld=true.
+		require.NoError(t, os.WriteFile(stalePath, []byte("package pkg\n\n// drifted\nfunc LowFanIn() {\n\tpanic(\"stale\")\n}\n"), 0o644))
+
+		staleOut := callSearchAST(t, srv, map[string]any{
+			"pattern":                      `((call_expression function: (identifier) @fn) @match (#eq? @fn "panic"))`,
+			"language":                     "go",
+			"min_fan_in_of_enclosing_func": float64(1),
+		})
+		require.Equal(t, float64(0), staleOut["total"], "withheld match must be dropped by min_fan_in instead of bypassing filter")
+		require.Equal(t, float64(1), staleOut["attribution_withheld"])
+		require.Equal(t, false, staleOut["complete"])
+
+		// Genuine top-level match (verified file, no enclosing symbol) is preserved.
+		topOut := callSearchAST(t, srv, map[string]any{
+			"pattern":                      `((call_expression function: (identifier) @fn) @match (#eq? @fn "initCall"))`,
+			"language":                     "go",
+			"min_fan_in_of_enclosing_func": float64(5),
+		})
+		require.Equal(t, float64(1), topOut["total"], "verified top-level match must be preserved by min_fan_in")
+		require.Nil(t, topOut["attribution_withheld"])
+		require.Nil(t, topOut["complete"])
+	})
+
+	t.Run("analyze_review_and_review_diff_report_incomplete_grounding", func(t *testing.T) {
+		dir, runGit, writeFile := initDiffBudgetRepo(t)
+		// Function with NO loop calling db.Query inside a range-less body would
+		// normally be refuted by graph grounding; when file bytes drift on disk
+		// (AttributionWithheld=true), grounding is withheld and reported incomplete.
+		loopQuerySrc := strings.Join([]string{
+			"package pkg",
+			"",
+			"type DB struct{}",
+			"func (DB) Query(string) {}",
+			"",
+			"func Fetch(db DB, ids []string) {",
+			"	for _, id := range ids {",
+			"		db.Query(id)",
+			"	}",
+			"}",
+			"",
+		}, "\n")
+		writeFile("pkg/q.go", "package pkg\n\nfunc Base() {}\n")
+		runGit("add", ".")
+		runGit("commit", "-m", "base")
+
+		writeFile("pkg/q.go", loopQuerySrc)
+		srv, _, _ := indexSingleRepoServer(t, dir, config.Default().Index)
+
+		// Drift pkg/q.go on disk without reindexing -> attribution withheld.
+		driftedSrc := "// drifted\n" + loopQuerySrc
+		writeFile("pkg/q.go", driftedSrc)
+
+		// 1. analyze kind=review reports grounding_withheld and complete=false.
+		analyzeOut := callAnalyzeReview(t, srv, map[string]any{"detector": "go-loop-query-call"})
+		require.GreaterOrEqual(t, analyzeOut["grounding_withheld"], float64(1))
+		require.Equal(t, false, analyzeOut["complete"])
+
+		// 2. prepareReviewChangeset downgrades rulepack check status to CheckPartial.
+		req := mcplib.CallToolRequest{}
+		req.Params.Name = "review"
+		req.Params.Arguments = map[string]any{"scope": "unstaged"}
+		prep, err := srv.prepareReviewChangeset(t.Context(), req, reviewChangesetOpts{
+			repoRoot:   dir,
+			scope:      "unstaged",
+			needImpact: false,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, prep.checks)
+		require.Equal(t, review.CheckPartial, prep.checks.Rulepack.Status)
+		require.Contains(t, prep.checks.Rulepack.Reason, "graph grounding incomplete: attribution withheld")
+	})
 }

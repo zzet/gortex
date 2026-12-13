@@ -19,6 +19,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/zeebo/blake3"
 	"github.com/zzet/gortex/internal/analysis"
+	"github.com/zzet/gortex/internal/astquery"
 	"github.com/zzet/gortex/internal/audit"
 	"github.com/zzet/gortex/internal/blame"
 	"github.com/zzet/gortex/internal/config"
@@ -3082,24 +3083,22 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	scope := req.GetString("scope", "unstaged")
 	baseRef := req.GetString("base_ref", "main")
 
-	// Resolve the working tree: explicit repo selector, lone tracked repo,
-	// the session's cwd-bound repo, then its sole contained repo. "." is
-	// reserved for the standalone (indexer-less) server, which is started
-	// in the tree it serves.
-	repoRoot, repoPrefix, rootErr := s.resolveDiffRoot(ctx, strings.TrimSpace(req.GetString("repo", "")))
+	// Resolve the working tree: linked worktree checkout (including RoutePending),
+	// explicit repo selector, lone tracked repo, the session's cwd-bound repo,
+	// then its sole contained repo. "." is reserved for the standalone
+	// (indexer-less) server, which is started in the tree it serves.
+	repoRoot, repoPrefix, extraAuthorityRoot, rootErr := s.resolveDiffRepoRoot(ctx, req, true)
 	if rootErr != nil {
 		return mcp.NewToolResultError(rootErr.Error()), nil
 	}
 
-	reader := s.readerFor(ctx)
-	witness := s.beginBaseCorpusWitness(ctx, reader, []string{repoPrefix})
-	defer witness.release()
-
-	verified, err := s.mapVerifiedGitDiffContext(ctx, reader, witness, repoRoot, repoPrefix, scope, baseRef)
+	baseReader := s.readerFor(ctx)
+	verified, err := s.mapVerifiedGitDiffContext(ctx, baseReader, repoRoot, repoPrefix, scope, baseRef, extraAuthorityRoot)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	diff := verified.diff
+	reader := verified.reader
 
 	type diffSymbolWithNode struct {
 		info diffSymbolInfo
@@ -3127,11 +3126,11 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 
-		// Build enriched symbol info on the request's reader, retaining each
-		// *graph.Node so source hydration runs once after the 50-symbol cap.
+		// Build enriched symbol info on the projected request reader, retaining
+		// each *graph.Node so source hydration runs once after the 50-symbol cap.
 		fileMap := make(map[string][]diffSymbolWithNode)
 		fileLang = make(map[string]string)
-		engine := s.engineFor(ctx)
+		engine := s.engineForReader(ctx, reader)
 		for _, cs := range diff.ChangedSymbols {
 			if err := ctx.Err(); err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
@@ -3239,9 +3238,9 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		}
 	}
 
-	// Single final metadata + base-witness re-check over every admitted proof
-	// (including files whose symbol join returned zero symbols).
-	if dropped := s.reverifyDiffFiles(ctx, reader, witness, verified); len(dropped) > 0 && len(groups) > 0 {
+	// Single final per-file witness and metadata re-check over every admitted
+	// proof (including files whose symbol join returned zero symbols).
+	if dropped := s.reverifyDiffFiles(ctx, verified); len(dropped) > 0 && len(groups) > 0 {
 		kept := groups[:0]
 		for _, g := range groups {
 			if !dropped[g.FilePath] {
@@ -3288,39 +3287,30 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		groups = truncGroups
 	}
 
-	// Hydrate source only for surviving output groups, verifying raw byte
-	// equality and declaration bounds on each file before attaching source.
+	// Hydrate source only for surviving output groups, preferring the bounded
+	// 4 MiB request byte cache (0 extra disk reads on normal diffs) and falling
+	// back to confined whole-file redaction or streaming line slicing on miss.
 	if len(groups) > 0 {
 		if s.hasIndexedFilesystem(ctx) {
-			confine, confineErr := openReviewDiskConfine(repoRoot, s.reviewRootAuthorityForRequest(ctx))
-			if confine != nil {
-				defer confine.Close()
+			var (
+				confine       *reviewDiskConfine
+				confineErr    error
+				confineOpened bool
+			)
+			ensureConfine := func() (*reviewDiskConfine, error) {
+				if !confineOpened {
+					confineOpened = true
+					confine, confineErr = s.openDiffDiskConfine(ctx, repoRoot, extraAuthorityRoot)
+				}
+				return confine, confineErr
 			}
-			keptGroups := make([]diffFileGroup, 0, len(groups))
-			for _, g := range groups {
-				if err := ctx.Err(); err != nil {
-					return mcp.NewToolResultError(err.Error()), nil
+			defer func() {
+				if confine != nil {
+					_ = confine.Close()
 				}
-				meta, hasMeta := verified.metaKeys[g.FilePath]
-				dropGroup := func() {
-					rel := meta.relPath
-					if rel == "" {
-						rel = analysis.RepoRelPath(repoPrefix, g.FilePath, analysis.GraphKeyedPath)
-					}
-					if rel != "" {
-						verified.unverifiedFiles = appendUnverifiedFiles(verified.unverifiedFiles, rel)
-					}
-					totalSymbols -= origCount[g.FilePath]
-				}
-				if confineErr != nil || !hasMeta {
-					dropGroup()
-					continue
-				}
-				raw, readErr := confine.readRegularBoundedWithinRoot(meta.relPath)
-				if readErr != nil || blake3.Sum256(raw) != meta.rawHash {
-					dropGroup()
-					continue
-				}
+			}()
+
+			hydrateFromRaw := func(g *diffFileGroup, raw []byte, nodes []*graph.Node) bool {
 				decoded := string(indexer.DecodeUTF16Source(raw))
 				var decodedLines []string
 				if decoded != "" {
@@ -3341,17 +3331,13 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 						redactedLines = splitRed
 					}
 				}
-				nodes := groupNodes[g.FilePath]
-				groupFailed := false
 				for si := range g.Symbols {
 					node := nodes[si]
 					if node == nil {
-						groupFailed = true
-						break
+						return false
 					}
 					if _, boundsOK := sliceVerifiedLines(decodedLines, hasTrailingNL, node.StartLine, node.EndLine); !boundsOK {
-						groupFailed = true
-						break
+						return false
 					}
 					var source string
 					if redactAll {
@@ -3366,9 +3352,86 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 					}
 					g.Symbols[si].Source = source
 				}
-				if groupFailed {
+				return true
+			}
+
+			keptGroups := make([]diffFileGroup, 0, len(groups))
+			for _, g := range groups {
+				if err := ctx.Err(); err != nil {
+					return mcp.NewToolResultError(err.Error()), nil
+				}
+				meta, hasMeta := verified.metaKeys[g.FilePath]
+				dropGroup := func() {
+					rel := meta.relPath
+					if rel == "" {
+						rel = analysis.RepoRelPath(repoPrefix, g.FilePath, analysis.GraphKeyedPath)
+					}
+					if rel != "" {
+						verified.unverifiedFiles = appendUnverifiedFiles(verified.unverifiedFiles, rel)
+					}
+					totalSymbols -= origCount[g.FilePath]
+				}
+				if !hasMeta {
 					dropGroup()
 					continue
+				}
+				nodes := groupNodes[g.FilePath]
+				if raw, cached := verified.cachedBytes[g.FilePath]; cached {
+					if !hydrateFromRaw(&g, raw, nodes) {
+						dropGroup()
+						continue
+					}
+					keptGroups = append(keptGroups, g)
+					continue
+				}
+
+				// Cache miss (large diff past 4 MiB cache budget or >4 MiB file).
+				c, cErr := ensureConfine()
+				if cErr != nil {
+					dropGroup()
+					continue
+				}
+				f, st, openErr := c.openRegularWithinRoot(meta.relPath)
+				if openErr != nil {
+					dropGroup()
+					continue
+				}
+				if st.Size() <= astquery.DefaultMaxFileSize {
+					raw, readErr := readAllSizedBounded(f, st.Size(), astquery.DefaultMaxFileSize)
+					_ = f.Close()
+					if readErr != nil || blake3.Sum256(raw) != meta.rawHash || !hydrateFromRaw(&g, raw, nodes) {
+						dropGroup()
+						continue
+					}
+					keptGroups = append(keptGroups, g)
+					continue
+				}
+				needsWholeFileConfigRedaction := s.redactConfigSecretsEnabled(g.FilePath) && isConfigLeafContent(fileLang[g.FilePath], g.FilePath, "")
+				if needsWholeFileConfigRedaction {
+					// >4 MiB config-leaf file cannot be whole-file redacted within
+					// 4 MiB: verify rawHash streaming and withhold sym.Source rather
+					// than emitting unredacted config fragments.
+					streamRes, streamErr := streamVerifyRegularFile(ctx, f, st, nil, meta.relPath, g.FilePath, false, "")
+					_ = f.Close()
+					if streamErr != nil || streamRes.rawHash != meta.rawHash {
+						dropGroup()
+						continue
+					}
+					for si := range g.Symbols {
+						g.Symbols[si].Source = ""
+					}
+					keptGroups = append(keptGroups, g)
+					continue
+				}
+
+				sources, ok := s.streamHydrateDiffGroup(ctx, f, meta.rawHash, nodes, fileLang[g.FilePath], g.FilePath)
+				_ = f.Close()
+				if !ok {
+					dropGroup()
+					continue
+				}
+				for si := range g.Symbols {
+					g.Symbols[si].Source = sources[si]
 				}
 				keptGroups = append(keptGroups, g)
 			}
@@ -3401,7 +3464,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	}
 
 	if len(groups) == 0 {
-		if len(verified.unverifiedFiles) == 0 {
+		if len(verified.unverifiedFiles) == 0 && !verified.hasMalformed {
 			return s.respondJSONOrTOON(ctx, req, map[string]any{
 				"files":   []any{},
 				"message": "no changes detected",
@@ -3412,23 +3475,38 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			if truncated {
 				fmt.Fprintf(&b, "... truncated (%d total symbols)\n", totalSymbols)
 			}
-			fmt.Fprintf(&b, "incomplete: %d changed file(s) have unverified graph revision; symbol attribution withheld (%s)\n",
-				len(verified.unverifiedFiles), formatUnverifiedFileSummary(verified.unverifiedFiles))
+			if len(verified.unverifiedFiles) > 0 {
+				fmt.Fprintf(&b, "incomplete: %d changed file(s) have unverified graph revision; symbol attribution withheld (%s)\n",
+					len(verified.unverifiedFiles), formatUnverifiedFileSummary(verified.unverifiedFiles))
+			}
+			if verified.hasMalformed {
+				b.WriteString("incomplete: malformed diff entries skipped; symbol attribution incomplete\n")
+			}
 			return mcp.NewToolResultText(b.String()), nil
 		}
-		return s.respondJSONOrTOON(ctx, req, map[string]any{
-			"files":            []any{},
-			"changed_files":    diff.ChangedFiles,
-			"unverified_files": verified.unverifiedFiles,
-			"total_symbols":    totalSymbols,
-			"total_files":      0,
-			"truncated":        truncated,
-			"complete":         false,
-			"message":          "graph revision does not match current file bytes; symbol attribution withheld",
-		})
+		msg := "graph revision does not match current file bytes; symbol attribution withheld"
+		if len(verified.unverifiedFiles) == 0 && verified.hasMalformed {
+			msg = "malformed diff entries skipped; symbol attribution incomplete"
+		}
+		payload := map[string]any{
+			"files":         []any{},
+			"changed_files": diff.ChangedFiles,
+			"total_symbols": totalSymbols,
+			"total_files":   0,
+			"truncated":     truncated,
+			"complete":      false,
+			"message":       msg,
+		}
+		if len(verified.unverifiedFiles) > 0 {
+			payload["unverified_files"] = verified.unverifiedFiles
+		}
+		if verified.hasMalformed {
+			payload["malformed_diff_entries"] = true
+		}
+		return s.respondJSONOrTOON(ctx, req, payload)
 	}
 
-	complete := impactComplete && len(verified.unverifiedFiles) == 0
+	complete := impactComplete && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
 
 	if isCompact(req) {
 		var b strings.Builder
@@ -3450,6 +3528,9 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			fmt.Fprintf(&b, "incomplete: %d changed file(s) have unverified graph revision; symbol attribution withheld (%s)\n",
 				len(verified.unverifiedFiles), formatUnverifiedFileSummary(verified.unverifiedFiles))
 		}
+		if verified.hasMalformed {
+			b.WriteString("incomplete: malformed diff entries skipped; symbol attribution incomplete\n")
+		}
 		return mcp.NewToolResultText(b.String()), nil
 	}
 
@@ -3462,6 +3543,9 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	}
 	if len(verified.unverifiedFiles) > 0 {
 		payload["unverified_files"] = verified.unverifiedFiles
+	}
+	if verified.hasMalformed {
+		payload["malformed_diff_entries"] = true
 	}
 	return s.respondJSONOrTOON(ctx, req, payload)
 }

@@ -133,19 +133,20 @@ type Options struct {
 // layer can hand them to the standard wire-format encoders without
 // translation.
 type Match struct {
-	File       string            `json:"file"`
-	Line       int               `json:"line"`
-	EndLine    int               `json:"end_line"`
-	Column     int               `json:"column"`
-	EndCol     int               `json:"end_col"`
-	SymbolID   string            `json:"symbol_id,omitempty"`
-	SymbolName string            `json:"symbol_name,omitempty"`
-	Detector   string            `json:"detector,omitempty"`
-	Severity   string            `json:"severity,omitempty"`
-	Language   string            `json:"language"`
-	Text       string            `json:"text"`
-	Captures   map[string]string `json:"captures,omitempty"`
-	SourceHash [32]byte          `json:"-"`
+	File                string            `json:"file"`
+	Line                int               `json:"line"`
+	EndLine             int               `json:"end_line"`
+	Column              int               `json:"column"`
+	EndCol              int               `json:"end_col"`
+	SymbolID            string            `json:"symbol_id,omitempty"`
+	SymbolName          string            `json:"symbol_name,omitempty"`
+	Detector            string            `json:"detector,omitempty"`
+	Severity            string            `json:"severity,omitempty"`
+	Language            string            `json:"language"`
+	Text                string            `json:"text"`
+	Captures            map[string]string `json:"captures,omitempty"`
+	SourceHash          [32]byte          `json:"-"`
+	AttributionWithheld bool              `json:"-"`
 }
 
 // Result wraps the match list with summary counts. `Truncated` is set
