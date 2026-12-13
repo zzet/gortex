@@ -1380,6 +1380,7 @@ func TestCheckoutCommitRejectTruncatedClosureAbortsBeforeWrite(t *testing.T) {
 	identity.LowerViewFingerprint = identity.TreeOID
 	identity.ProvenanceCommitOID = ""
 
+	beforeWAL := f.builder.Store.WALWriteMark()
 	id, report, err := f.builder.BuildCommitLayer(ctx, CommitLayerRequest{
 		closureBudgetChanges:   16,
 		rejectTruncatedClosure: true,
@@ -1393,8 +1394,12 @@ func TestCheckoutCommitRejectTruncatedClosureAbortsBeforeWrite(t *testing.T) {
 		WorkspaceID:            f.request.WorkspaceID,
 		ProjectID:              f.request.ProjectID,
 	})
+	walDelta := store_sqlite.WALWrittenBetween(beforeWAL, f.builder.Store.WALWriteMark())
 	if err != errClosureTruncated || id != 0 {
 		t.Fatalf("BuildCommitLayer = (id=%d, err=%v), want (0, errClosureTruncated)", id, err)
+	}
+	if walDelta.Valid && (walDelta.Reset || walDelta.Frames != 0) {
+		t.Fatalf("pre-write decline wrote WAL frames: %+v", walDelta)
 	}
 	if !report.ClosureTruncated || !report.ClosureDependentsTruncated || report.ClosureCap != 4 || report.ClosureCapSource != ClosureCapFromOperator {
 		t.Fatalf("unexpected report on pre-write decline: %+v", report)

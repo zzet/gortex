@@ -770,14 +770,14 @@ func (f *parityFixture) openCoordinator(tb testing.TB, checkoutID, root string) 
 		RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
 		Store: f.store, Builder: f.newBuilder(), Leases: f.leases,
 		Config: f.cfg, ConfigSections: dedicatedBaseConfigSections(config.Default()),
-		Logger: zap.NewNop(), PollInterval: -1,
+		Logger: zap.NewNop(), Debounce: time.Hour, PollInterval: -1,
 	})
 	if err != nil {
 		tb.Fatalf("NewCheckoutCoordinator(%s): %v", checkoutID, err)
 	}
 	tb.Cleanup(func() { _ = c.Close() })
-	if err := c.Close(); err != nil {
-		tb.Fatalf("close loop %s: %v", checkoutID, err)
+	if !c.awaitRacyIndexHeal(30 * time.Second) {
+		tb.Fatalf("awaitRacyIndexHeal(%s): timed out", checkoutID)
 	}
 	return c
 }
@@ -800,6 +800,23 @@ func assertCompleteCommitProducers(t *testing.T, store *store_sqlite.Store, genI
 	if !completeCommittedParentProducers(states) {
 		t.Fatalf("generation %d producers not complete: %+v", genID, states)
 	}
+}
+
+func countAllCommitGenerations(t *testing.T, f *parityFixture, checkoutID, treeOID string) int {
+	t.Helper()
+	rows, err := f.catalog.ListViewGenerations(context.Background(), store_sqlite.ViewGenerationFilter{
+		GraphID: f.graphID, OwnerKind: checkoutLayerOwnerKind,
+	})
+	if err != nil {
+		t.Fatalf("ListViewGenerations: %v", err)
+	}
+	n := 0
+	for _, row := range rows {
+		if row.GenerationKind == CommitLayerGenerationKind && row.CheckoutID == checkoutID && row.TreeOID == treeOID {
+			n++
+		}
+	}
+	return n
 }
 
 func countGenerationsWithBase(t *testing.T, f *parityFixture, baseID int64, treeOID string) int {
@@ -836,6 +853,7 @@ func TestCommittedParentParityAcrossCandidateOrderAndDirectOracle(t *testing.T) 
 			parityWriteFile(tb, root, fmt.Sprintf("branch%02d.go", i), fmt.Sprintf("package dedicated\n\nfunc Branch%02d() int { return Helper000() }\n", i))
 		}
 		parityWriteFile(tb, root, "parent_witness.go", "package dedicated\n\nconst ParentWitness = \"BORROWED_PARENT_WITNESS_TOKEN\"\n")
+		parityWriteFile(tb, root, "parent_deleted_by_child.go", "package dedicated\n\nconst ParentDeletedByChild = \"PARENT_DELETED_BY_CHILD_TOKEN\"\n")
 		builderGit(tb, root, "rm", "removed_in_parent.go")
 		builderGit(tb, root, "add", "-A")
 		builderGit(tb, root, "commit", "-m", fmt.Sprintf("parent-%d", count))
@@ -843,6 +861,7 @@ func TestCommittedParentParityAcrossCandidateOrderAndDirectOracle(t *testing.T) 
 	applyTargetWithDirty := func(tb testing.TB, root string) {
 		tb.Helper()
 		applyParentFiles(tb, root, 14)
+		builderGit(tb, root, "rm", "parent_deleted_by_child.go")
 		parityWriteFile(tb, root, "hub.go", editedHub)
 		builderGit(tb, root, "add", "-A")
 		builderGit(tb, root, "commit", "-m", "target-tree")
@@ -877,6 +896,9 @@ func TestCommittedParentParityAcrossCandidateOrderAndDirectOracle(t *testing.T) 
 	if got := oracleSearcher.Grep("BORROWED_PARENT_WITNESS_TOKEN", 0); len(got) != 1 || got[0].Path != "parent_witness.go" {
 		t.Fatalf("oracle text witness = %+v, want parent_witness.go", got)
 	}
+	if got := oracleSearcher.Grep("PARENT_DELETED_BY_CHILD_TOKEN", 0); len(got) != 0 {
+		t.Fatalf("oracle child-deleted parent text witness leaked: %+v", got)
+	}
 	oracleNodes := builderRenderNodes(oracleView.Reader.AllNodes())
 	oracleEdges := builderRenderEdges(oracleView.Reader.AllEdges())
 	oracleNodeCount := oracleView.Reader.NodeCount()
@@ -894,6 +916,7 @@ func TestCommittedParentParityAcrossCandidateOrderAndDirectOracle(t *testing.T) 
 	witnessFiles := []string{
 		builderRepoPrefix + "/hub.go",
 		builderRepoPrefix + "/parent_witness.go",
+		builderRepoPrefix + "/parent_deleted_by_child.go",
 		builderRepoPrefix + "/removed_in_parent.go",
 		builderRepoPrefix + "/dirty_witness.go",
 		builderRepoPrefix + fmt.Sprintf("/leaf%03d.go", leaves-1),
@@ -952,6 +975,9 @@ func TestCommittedParentParityAcrossCandidateOrderAndDirectOracle(t *testing.T) 
 		if got := searcher.Grep("REMOVED_IN_PARENT_WITNESS", 0); len(got) != 0 {
 			t.Fatalf("tombstoned parent text witness leaked: %+v", got)
 		}
+		if got := searcher.Grep("PARENT_DELETED_BY_CHILD_TOKEN", 0); len(got) != 0 {
+			t.Fatalf("child-deleted parent-only text witness leaked: %+v", got)
+		}
 		if got := searcher.Grep("DirtyCaller", 0); len(got) != 1 || got[0].Path != "dirty_witness.go" {
 			t.Fatalf("dirty text witness = %+v, want dirty_witness.go", got)
 		}
@@ -985,6 +1011,9 @@ func TestCommittedParentParityAcrossCandidateOrderAndDirectOracle(t *testing.T) 
 		assertMatchesOracle(t, f, child, p1ID)
 		// Parity must survive removing the source checkout and restarting a new coordinator.
 		if err := f.catalog.DeleteCheckoutRoute(ctx, p1C.checkoutID); err != nil {
+			t.Fatal(err)
+		}
+		if err := child.Close(); err != nil {
 			t.Fatal(err)
 		}
 		restarted := f.openCoordinator(t, child.checkoutID, childRoot)
@@ -1222,6 +1251,9 @@ func TestCommittedParentDeclinesTruncationAndFallbackGuards(t *testing.T) {
 			if got := countGenerationsWithBase(t, f, p1ID, t1Tree); got != 0 {
 				t.Fatalf("%s authoritative anchor cap failed to decline P1 pre-write: allocated %d", ch.name, got)
 			}
+			if got := countAllCommitGenerations(t, f, ch.c.checkoutID, t1Tree); got != 1 {
+				t.Fatalf("%s allocated %d commit generations for %s, want 1 single rebuild over advanced primary", ch.name, got, t1Tree)
+			}
 			row, _ := f.generation(f.routeOf(t, ch.c.checkoutID).CommitGenerationID)
 			if row.BaseGenerationID != advanced || ch.c.PinnedBaseGeneration() != 0 {
 				t.Fatalf("%s fallback row = %+v pin=%d, want advanced %d", ch.name, row, ch.c.PinnedBaseGeneration(), advanced)
@@ -1301,12 +1333,94 @@ func TestCommittedParentDeclinesTruncationAndFallbackGuards(t *testing.T) {
 		if slices.Contains(retainedIDs, legacyID) || !slices.Contains(retainedIDs, healthyID) {
 			t.Fatalf("retained = %v, want legacy %d displaced and healthy %d preserved", retainedIDs, legacyID, healthyID)
 		}
-		// Shared adoption on a sibling must adopt freshID, never legacyID.
+		// Seed a higher-ID incomplete row over P1 for the same inputs so shared
+		// adoption must skip it by completeness rather than picking highest ID.
+		other, _ := f.addCheckout(t, "other-incomplete")
+		p1Base2, p1View2, ok := other.openCommittedParent(ctx, f.graphID, p1Row)
+		if !ok {
+			t.Fatal("openCommittedParent(p1) for other failed")
+		}
+		newerLegacyID, _, err := truncBuilder.BuildCommitLayer(ctx, CommitLayerRequest{
+			Identity: other.commitIdentity(p1Base2, t1Tree), Base: other.ancestryLayerBase(p1View2),
+			RepoDir: childRoot, RootPath: childRoot, BaseTreeOID: p1Base2.treeOID, TargetTreeOID: t1Tree,
+			RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+		})
+		p1View2.Close()
+		if err != nil {
+			t.Fatalf("build higher-ID incomplete shared row: %v", err)
+		}
+		if newerLegacyID <= freshID {
+			t.Fatalf("newerLegacyID %d <= freshID %d; test precondition failed", newerLegacyID, freshID)
+		}
+		// Shared adoption on a sibling must skip higher-ID newerLegacyID and adopt freshID.
 		sib, sibRoot := f.addCheckout(t, "sib")
 		builderGit(t, sibRoot, "reset", "--hard", builderGit(t, childRoot, "rev-parse", "HEAD"))
 		if out := sib.reconcile(ctx); out.Err != nil || !out.CommitReused || out.CommitGenerationID != freshID {
-			t.Fatalf("sibling shared adoption = %+v, want reused %d", out, freshID)
+			t.Fatalf("sibling shared adoption = %+v, want reused %d (skipping higher incomplete %d)", out, freshID, newerLegacyID)
 		}
+	})
+
+	t.Run("producer_state_read_error_counts_as_reuse_miss", func(t *testing.T) {
+		f := newParityFixture(t, symmetricTree(3), config.Default().Index)
+		p1, p1Root := f.addCheckout(t, "p1")
+		writeBranch(t, p1Root, 16)
+		builderGit(t, p1Root, "add", "-A")
+		builderGit(t, p1Root, "commit", "-m", "p1")
+		if out := p1.reconcile(ctx); out.Err != nil || !out.CommitBuilt {
+			t.Fatalf("p1 reconcile: %+v", out)
+		}
+		p1ID := f.routeOf(t, p1.checkoutID).CommitGenerationID
+		p1Head := builderGit(t, p1Root, "rev-parse", "HEAD")
+
+		child, childRoot := f.addCheckout(t, "child")
+		builderGit(t, childRoot, "reset", "--hard", p1Head)
+		builderWriteFile(t, childRoot, "c1.go", "package sym\n\nfunc C1() int { return 1 }\n")
+		builderGit(t, childRoot, "add", "-A")
+		builderGit(t, childRoot, "commit", "-m", "t1")
+		t1Head := builderGit(t, childRoot, "rev-parse", "HEAD")
+		if out := child.reconcile(ctx); out.Err != nil || !out.CommitBuilt {
+			t.Fatalf("t1 reconcile: %+v", out)
+		}
+		cachedID := f.routeOf(t, child.checkoutID).CommitGenerationID
+		if row, _ := f.generation(cachedID); row.BaseGenerationID != p1ID {
+			t.Fatalf("t1 did not borrow p1: %+v", row)
+		}
+		// Move to T2 so T1 stays in both child's cache and catalog while child stays pinned to P1.
+		builderWriteFile(t, childRoot, "c2.go", "package sym\n\nfunc C2() int { return 2 }\n")
+		builderGit(t, childRoot, "add", "-A")
+		builderGit(t, childRoot, "commit", "-m", "t2")
+		if out := child.reconcile(ctx); out.Err != nil || !out.CommitBuilt {
+			t.Fatalf("t2 reconcile: %+v", out)
+		}
+
+		// Switch back to T1 and inject a transient ProducerStates error on cachedID.
+		builderGit(t, childRoot, "reset", "--hard", t1Head)
+		core, logs := observer.New(zapcore.DebugLevel)
+		child.logger = zap.New(core)
+		child.committedLayerProducers = func(id int64) ([]store_sqlite.ProducerCompleteness, error) {
+			if id == cachedID {
+				return nil, errors.New("simulated SQLITE_BUSY")
+			}
+			return f.store.AtGeneration(id).ProducerStates()
+		}
+		out := child.reconcile(ctx)
+		if out.Err != nil || !out.CommitBuilt || out.CommitReused {
+			t.Fatalf("reconcile with ProducerStates error = %+v, want clean rebuild without error", out)
+		}
+		if child.failedCycles.Load() != 0 {
+			t.Fatalf("failedCycles = %d, want 0", child.failedCycles.Load())
+		}
+		if logs.FilterMessage("checkout coordinator: committed layer completeness check failed").Len() == 0 {
+			t.Fatalf("expected debug completeness failure log, got %v", logs.All())
+		}
+		rebuiltID := f.routeOf(t, child.checkoutID).CommitGenerationID
+		if rebuiltID == cachedID {
+			t.Fatalf("reused errored generation %d instead of rebuilding", cachedID)
+		}
+		if row, _ := f.generation(rebuiltID); row.BaseGenerationID != p1ID {
+			t.Fatalf("rebuilt base = %d, want p1 %d", row.BaseGenerationID, p1ID)
+		}
+		assertCompleteCommitProducers(t, f.store, rebuiltID)
 	})
 
 	t.Run("head_move_during_declined_planning_reschedules_before_reused_primary", func(t *testing.T) {

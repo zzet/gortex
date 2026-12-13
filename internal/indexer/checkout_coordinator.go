@@ -811,6 +811,9 @@ type CheckoutCoordinator struct {
 	// retireCalled is a test seam: it observes every generation offerRetire
 	// retires inline. nil in production.
 	retireCalled func(int64)
+	// committedLayerProducers is a test seam for completeCommittedLayer's
+	// producer-state lookup; nil reads from c.store.
+	committedLayerProducers func(int64) ([]store_sqlite.ProducerCompleteness, error)
 
 	// compaction is the background working-tree chain compaction's state
 	// (dirty_chain_compaction.go).
@@ -3432,19 +3435,12 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 	identity := c.commitIdentity(base, targetTree)
 	requireComplete := base.pinAnchor > 0
 	if cached, ok := c.cachedCommit(ctx, generationIdentityKey(identity)); ok {
-		if !requireComplete {
-			return cached, true, nil
-		}
-		complete, err := c.completeCommittedLayer(ctx, cached)
-		if err != nil {
-			return 0, false, err
-		}
-		if complete {
+		if !requireComplete || c.completeCommittedLayer(ctx, cached) {
 			return cached, true, nil
 		}
 	}
-	if stored, ok, err := c.storedCommitWithPolicy(ctx, identity, requireComplete); err != nil || ok {
-		return stored, ok, err
+	if stored, ok := c.storedCommitWithPolicy(ctx, identity, requireComplete); ok {
+		return stored, true, nil
 	}
 	var budgetChanges int
 	if requireComplete {
@@ -4417,11 +4413,10 @@ func (c *CheckoutCoordinator) adoptedCommitRowFor(row store_sqlite.ViewGeneratio
 // zero; TestStoredCommitLayerReuseWritesOnlyTheCacheEviction measures the
 // evicting one and attributes every write to the generation the cache gave up.
 func (c *CheckoutCoordinator) storedCommit(ctx context.Context, identity GenerationIdentity) (int64, bool) {
-	generationID, ok, _ := c.storedCommitWithPolicy(ctx, identity, false)
-	return generationID, ok
+	return c.storedCommitWithPolicy(ctx, identity, false)
 }
 
-func (c *CheckoutCoordinator) storedCommitWithPolicy(ctx context.Context, identity GenerationIdentity, requireComplete bool) (int64, bool, error) {
+func (c *CheckoutCoordinator) storedCommitWithPolicy(ctx context.Context, identity GenerationIdentity, requireComplete bool) (int64, bool) {
 	key := generationIdentityKey(identity)
 	rows, err := c.catalog.FindReusableViewGenerations(ctx, commitGenerationLookup(identity), maxStoredCommitLayerCandidates)
 	if err != nil {
@@ -4430,7 +4425,7 @@ func (c *CheckoutCoordinator) storedCommitWithPolicy(ctx context.Context, identi
 		// to avoid.
 		c.logger.Debug("checkout coordinator: stored commit layer lookup failed",
 			zap.String("checkout", c.checkoutID), zap.Error(err))
-		return 0, false, nil
+		return 0, false
 	}
 	var generationID int64
 	var ok bool
@@ -4438,26 +4433,25 @@ func (c *CheckoutCoordinator) storedCommitWithPolicy(ctx context.Context, identi
 		generationID, ok = selectReusableCommitGeneration(rows, key)
 	} else {
 		for _, row := range rows {
+			if ctx.Err() != nil {
+				return 0, false
+			}
 			if !servableGeneration(row.State) || generationRowKey(row) != key {
 				continue
 			}
-			complete, checkErr := c.completeCommittedLayer(ctx, row.GenerationID)
-			if checkErr != nil {
-				return 0, false, checkErr
-			}
-			if complete {
+			if c.completeCommittedLayer(ctx, row.GenerationID) {
 				generationID, ok = row.GenerationID, true
 				break
 			}
 		}
 	}
 	if !ok {
-		if generationID, ok, err = c.sharedCommitWithPolicy(ctx, identity, requireComplete); err != nil || !ok {
-			return 0, false, err
+		if generationID, ok = c.sharedCommitWithPolicy(ctx, identity, requireComplete); !ok {
+			return 0, false
 		}
 	}
 	c.retainCommit(ctx, key, generationID)
-	return generationID, true, nil
+	return generationID, true
 }
 
 // sharedCommitWithPolicy adopts a commit layer another checkout of the graph
@@ -4469,7 +4463,7 @@ func (c *CheckoutCoordinator) storedCommitWithPolicy(ctx context.Context, identi
 // layer instead of indexing the tree again. Retirement is safe to share: a
 // generation any route, ref view or dependent generation references is never
 // retired (the catalog's reference guard), whichever checkout offers it.
-func (c *CheckoutCoordinator) sharedCommitWithPolicy(ctx context.Context, identity GenerationIdentity, requireComplete bool) (int64, bool, error) {
+func (c *CheckoutCoordinator) sharedCommitWithPolicy(ctx context.Context, identity GenerationIdentity, requireComplete bool) (int64, bool) {
 	sharedCommitLookups.Add(1)
 	rows, err := c.catalog.ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{
 		GraphID:   identity.GraphID,
@@ -4480,10 +4474,13 @@ func (c *CheckoutCoordinator) sharedCommitWithPolicy(ctx context.Context, identi
 	if err != nil {
 		c.logger.Debug("checkout coordinator: shared commit layer lookup failed",
 			zap.String("checkout", c.checkoutID), zap.Error(err))
-		return 0, false, nil
+		return 0, false
 	}
 	var best int64
 	for _, row := range rows {
+		if ctx.Err() != nil {
+			return 0, false
+		}
 		if row.GenerationKind != identity.GenerationKind || row.CheckoutID == identity.CheckoutID {
 			continue
 		}
@@ -4493,24 +4490,18 @@ func (c *CheckoutCoordinator) sharedCommitWithPolicy(ctx context.Context, identi
 		if row.GenerationID <= best {
 			continue
 		}
-		if requireComplete {
-			complete, checkErr := c.completeCommittedLayer(ctx, row.GenerationID)
-			if checkErr != nil {
-				return 0, false, checkErr
-			}
-			if !complete {
-				continue
-			}
+		if requireComplete && !c.completeCommittedLayer(ctx, row.GenerationID) {
+			continue
 		}
 		best = row.GenerationID
 	}
 	if best == 0 {
-		return 0, false, nil
+		return 0, false
 	}
 	c.logger.Info("checkout coordinator: adopted another checkout's commit layer",
 		zap.String("checkout", c.checkoutID), zap.Int64("generation", best),
 		zap.String("tree", identity.TreeOID))
-	return best, true, nil
+	return best, true
 }
 
 // sharedCommitLookups counts the catalog scans sharedCommitWithPolicy made (tests).

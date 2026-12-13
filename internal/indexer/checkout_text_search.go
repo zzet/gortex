@@ -868,14 +868,18 @@ func (c *CheckoutCoordinator) textCorpus(ctx context.Context, route store_sqlite
 		}
 		state.commitSide = textCommitCorpus{}
 		if routed && route.CommitGenerationID > 0 {
-			if parentID, err := c.borrowedCommitParentID(ctx, route.CommitGenerationID); err != nil {
+			row, found, err := c.catalog.GetViewGeneration(ctx, route.CommitGenerationID)
+			if err != nil {
+				return textCorpusSet{}, fmt.Errorf("indexer: read text corpus generation %d: %w", route.CommitGenerationID, err)
+			}
+			if parentID, err := c.borrowedCommitParentID(ctx, row, found); err != nil {
 				return textCorpusSet{}, err
 			} else if parentID > 0 {
 				parentClaims, err := c.cachedLayerClaims(ctx, parentID, nil)
 				if err != nil {
 					return textCorpusSet{}, err
 				}
-				foldTextClaims(commit, parentClaims)
+				foldTextClaims(commit.paths, parentClaims)
 			}
 			claims, err := c.cachedLayerClaims(ctx, route.CommitGenerationID, nil)
 			if err != nil {
@@ -884,10 +888,6 @@ func (c *CheckoutCoordinator) textCorpus(ctx context.Context, route store_sqlite
 			commit.generation = route.CommitGenerationID
 			commit.claims = claims
 			foldTextClaims(commit.paths, claims)
-			row, found, err := c.catalog.GetViewGeneration(ctx, commit.generation)
-			if err != nil {
-				return textCorpusSet{}, fmt.Errorf("indexer: read text corpus generation %d: %w", commit.generation, err)
-			}
 			if found && row.GraphID == route.GraphID && row.OwnerKind == checkoutLayerOwnerKind && row.GenerationKind == CommitLayerGenerationKind &&
 				servableGeneration(row.State) && validGitOID(row.TreeOID) && validGitOID(row.LowerViewFingerprint) && row.DependencyRevision != "" {
 				commit.tree = row.TreeOID
@@ -918,13 +918,12 @@ func (c *CheckoutCoordinator) textCorpus(ctx context.Context, route store_sqlite
 	return textCorpusSet{commit: commit, dirty: dirty}, nil
 }
 
-func (c *CheckoutCoordinator) borrowedCommitParentID(ctx context.Context, commitGenerationID int64) (int64, error) {
-	row, found, err := c.catalog.GetViewGeneration(ctx, commitGenerationID)
-	if err != nil || !found || row.BaseGenerationID <= 0 {
-		return 0, err
+func (c *CheckoutCoordinator) borrowedCommitParentID(ctx context.Context, row store_sqlite.ViewGeneration, found bool) (int64, error) {
+	if !found || row.BaseGenerationID <= 0 {
+		return 0, nil
 	}
-	baseRow, found, err := c.catalog.GetViewGeneration(ctx, row.BaseGenerationID)
-	if err != nil || !found || baseRow.GenerationKind != CommitLayerGenerationKind {
+	baseRow, baseFound, err := c.catalog.GetViewGeneration(ctx, row.BaseGenerationID)
+	if err != nil || !baseFound || baseRow.GenerationKind != CommitLayerGenerationKind {
 		return 0, err
 	}
 	return baseRow.GenerationID, nil

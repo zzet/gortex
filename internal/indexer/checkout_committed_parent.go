@@ -3,6 +3,8 @@ package indexer
 import (
 	"context"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 )
@@ -197,15 +199,27 @@ func (c *CheckoutCoordinator) openCommittedParent(
 	}, view, true
 }
 
-func (c *CheckoutCoordinator) completeCommittedLayer(ctx context.Context, generationID int64) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
+func (c *CheckoutCoordinator) completeCommittedLayer(ctx context.Context, generationID int64) bool {
+	if ctx.Err() != nil {
+		return false
 	}
-	states, err := c.store.AtGeneration(generationID).ProducerStates()
+	readStates := c.committedLayerProducers
+	if readStates == nil {
+		readStates = func(id int64) ([]store_sqlite.ProducerCompleteness, error) {
+			return c.store.AtGeneration(id).ProducerStates()
+		}
+	}
+	states, err := readStates(generationID)
 	if err != nil {
-		return false, err
+		// A transient producer-state read failure is a reuse miss, not a failed
+		// cycle: the build below produces the same payload without backoff.
+		c.logger.Debug("checkout coordinator: committed layer completeness check failed",
+			zap.String("checkout", c.checkoutID),
+			zap.Int64("generation", generationID),
+			zap.Error(err))
+		return false
 	}
-	return completeCommittedParentProducers(states), nil
+	return completeCommittedParentProducers(states)
 }
 
 func completeCommittedParentProducers(states []store_sqlite.ProducerCompleteness) bool {
