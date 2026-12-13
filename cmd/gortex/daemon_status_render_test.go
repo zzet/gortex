@@ -416,3 +416,79 @@ func TestRenderDaemonHeader_BinaryRow(t *testing.T) {
 		assert.NotContains(t, buf.String(), "binary")
 	})
 }
+
+func TestRenderDaemonHeader_OrphanPurgeProgress(t *testing.T) {
+	t.Run("active with current prefix keeps ready state and shows progress", func(t *testing.T) {
+		st := sampleStatus()
+		st.Ready = true
+		st.WarmupSeconds = 2
+		st.OrphanPurge = &daemon.OrphanPurgeProgress{
+			CurrentPrefix: "gone",
+			Purged:        1,
+			Total:         3,
+			Done:          false,
+		}
+		var buf bytes.Buffer
+		renderDaemonHeader(&buf, st)
+		out := buf.String()
+		assert.Contains(t, out, "ready — queryable (warmup 2s)")
+		assert.Contains(t, out, "orphan purge")
+		assert.Contains(t, out, "purging gone (1/3)")
+	})
+
+	t.Run("active without current prefix shows counts", func(t *testing.T) {
+		st := sampleStatus()
+		st.OrphanPurge = &daemon.OrphanPurgeProgress{
+			Purged: 2,
+			Total:  3,
+			Done:   false,
+		}
+		var buf bytes.Buffer
+		renderDaemonHeader(&buf, st)
+		assert.Contains(t, buf.String(), "purging 2/3")
+	})
+
+	t.Run("done omits the row", func(t *testing.T) {
+		st := sampleStatus()
+		st.OrphanPurge = &daemon.OrphanPurgeProgress{
+			Purged: 3,
+			Total:  3,
+			Done:   true,
+		}
+		var buf bytes.Buffer
+		renderDaemonHeader(&buf, st)
+		assert.NotContains(t, buf.String(), "orphan purge")
+	})
+
+	t.Run("nil omits the row", func(t *testing.T) {
+		st := sampleStatus()
+		var buf bytes.Buffer
+		renderDaemonHeader(&buf, st)
+		assert.NotContains(t, buf.String(), "orphan purge")
+	})
+}
+
+func TestOrphanPurgeTracker_SnapshotLifecycle(t *testing.T) {
+	var nilTracker *orphanPurgeTracker
+	assert.Nil(t, nilTracker.snapshot())
+
+	tr := &orphanPurgeTracker{}
+	tr.init(0)
+	assert.Nil(t, tr.snapshot())
+
+	tr.init(2)
+	assert.Equal(t, &daemon.OrphanPurgeProgress{Purged: 0, Total: 2, Done: false}, tr.snapshot())
+
+	tr.setCurrent("gone-a")
+	assert.Equal(t, &daemon.OrphanPurgeProgress{CurrentPrefix: "gone-a", Purged: 0, Total: 2, Done: false}, tr.snapshot())
+
+	tr.advance(true)
+	assert.Equal(t, &daemon.OrphanPurgeProgress{Purged: 1, Total: 2, Done: false}, tr.snapshot())
+
+	tr.setCurrent("gone-b")
+	tr.advance(false)
+	assert.Equal(t, &daemon.OrphanPurgeProgress{Purged: 1, Total: 2, Done: false}, tr.snapshot())
+
+	tr.finish()
+	assert.Nil(t, tr.snapshot())
+}

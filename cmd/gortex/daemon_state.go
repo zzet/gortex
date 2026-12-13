@@ -96,6 +96,105 @@ type daemonState struct {
 	// migratedStore is scoped to this open/boot, not persisted. A migration
 	// gets one complete re-index/enrichment boot before VACUUM is reconsidered.
 	migratedStore bool
+
+	// orphanPurge is the daemon-owned background purge of the orphaned repo
+	// prefixes startup scanned (#2301): `daemon status` reports its progress
+	// until it finishes, and shutdown joins it before the store closes.
+	orphanPurge orphanPurgeTracker
+}
+
+// orphanPurgeTracker owns the background orphan-prefix purge and its progress.
+// The value is usable zero-initialized, so a warmup fixture without a daemon
+// runs the purge exactly as the daemon does.
+type orphanPurgeTracker struct {
+	mu            sync.Mutex
+	currentPrefix string
+	purged        int
+	total         int
+	done          bool
+	running       sync.WaitGroup
+}
+
+// init resets the progress of a purge over total prefixes. A warmup without
+// orphans is done at once.
+func (t *orphanPurgeTracker) init(total int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.currentPrefix = ""
+	t.purged = 0
+	t.total = total
+	t.done = total <= 0
+}
+
+func (t *orphanPurgeTracker) setCurrent(prefix string) {
+	t.mu.Lock()
+	t.currentPrefix = prefix
+	t.mu.Unlock()
+}
+
+// advance ends the purge attempt of the current prefix, counting it when it
+// purged.
+func (t *orphanPurgeTracker) advance(purged bool) {
+	t.mu.Lock()
+	if purged {
+		t.purged++
+	}
+	t.currentPrefix = ""
+	t.mu.Unlock()
+}
+
+func (t *orphanPurgeTracker) finish() {
+	t.mu.Lock()
+	t.currentPrefix = ""
+	t.done = true
+	t.mu.Unlock()
+}
+
+// start runs the purge in a goroutine of the daemon's own. The caller closes
+// over the warmup context, so cancelling it stops the purge; warmup itself
+// returns without waiting, and shutdown joins through wait.
+func (t *orphanPurgeTracker) start(run func()) {
+	t.running.Add(1)
+	go func() {
+		defer t.running.Done()
+		defer t.finish()
+		run()
+	}()
+}
+
+// wait joins every purge started. Returns at once when none runs.
+func (t *orphanPurgeTracker) wait() {
+	t.running.Wait()
+}
+
+func (t *orphanPurgeTracker) snapshot() *daemon.OrphanPurgeProgress {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.total == 0 || t.done {
+		return nil
+	}
+	return &daemon.OrphanPurgeProgress{
+		CurrentPrefix: t.currentPrefix,
+		Purged:        t.purged,
+		Total:         t.total,
+		Done:          t.done,
+	}
+}
+
+// joinOrphanPurge waits for the background orphan-prefix purge to return. The
+// warmup context it runs under is revoked first (cancelBackground), so this
+// only keeps the backend open until the purge has let go of it.
+func joinOrphanPurge(state *daemonState, logger *zap.Logger) {
+	if state == nil {
+		return
+	}
+	started := time.Now()
+	logger.Info("daemon: shutdown phase start", zap.String("phase", "orphan_purge"))
+	state.orphanPurge.wait()
+	logger.Info("daemon: shutdown phase complete", zap.String("phase", "orphan_purge"), zap.Duration("elapsed", time.Since(started)))
 }
 
 // buildDaemonStateForStart keeps the foreground startup boundary injectable for
@@ -701,7 +800,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		})
 	}
 
-	// Purge orphaned repo prefixes BEFORE the warmup loop re-registers the
+	// Scan for orphaned repo prefixes BEFORE the warmup loop re-registers the
 	// tracked repos, while the store still reflects the prior run's state. A
 	// repo removed from config (or untracked before the sidecar-aware purge
 	// existed) can leave its nodes+edges AND its fifteen repo_prefix-keyed
@@ -710,54 +809,65 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	// gone long ago. Key the tracked repos through the same EffectiveRepoPrefix
 	// the warm mtime lookup + LSP-helper registry use (so the comparison
 	// matches what the indexer actually wrote), ask the store for any DISTINCT
-	// prefix outside that set, and PurgeRepo each. '' is never an orphan
-	// (shared global externals / solo data). Capability-probed, so only the
-	// sidecar-bearing on-disk store participates; the in-memory store skips it.
+	// prefix outside that set, and purge each in a background goroutine AFTER
+	// the daemon becomes queryable (markReady) so serving is never blocked (#2301).
+	// '' is never an orphan (shared global externals / solo data).
 	finishOrphans := startWarmupStep(logger, "orphan_maintenance")
 	orphanSupported := false
-	orphanCount, purgedCount, purgeFailures := 0, 0, 0
+	var orphanPurger interface{ PurgeRepo(string) error }
+	var orphans []string
 	if orphaner, ok := state.graph.(interface {
 		OrphanRepoPrefixes(known []string) []string
 	}); ok {
 		if purger, ok := state.graph.(interface{ PurgeRepo(string) error }); ok {
 			orphanSupported = true
+			orphanPurger = purger
 			finishScan := startWarmupStep(logger, "orphan_prefix_scan", zap.Int("repos", len(repos)))
 			// A rejected collision still names a configured prefix, not an orphan.
 			known := warmupKnownPrefixes(state.configManager, state.multiIndexer, state.configManager.Global().ReposSnapshot(), repos)
 			for prefix := range protected {
 				known = append(known, prefix)
 			}
-			orphans := orphaner.OrphanRepoPrefixes(known)
-			orphanCount = len(orphans)
-			finishScan(zap.Int("orphans", orphanCount))
-			for _, prefix := range orphans {
-				if ctx.Err() != nil {
-					return nil, timings
-				}
-				finishPurge := startWarmupStep(logger, "orphan_prefix_purge", zap.String("repo", prefix))
-				purge := purger.PurgeRepo
-				if scoped, ok := state.graph.(interface {
-					PurgeRepoContext(context.Context, string) error
-				}); ok {
-					purge = func(prefix string) error { return scoped.PurgeRepoContext(ctx, prefix) }
-				}
-				if err := purge(prefix); err != nil {
-					purgeFailures++
-					finishPurge(zap.String("outcome", "error"), zap.Error(err))
-					logger.Warn("daemon: purging orphaned repo prefix failed",
-						zap.String("prefix", prefix), zap.Error(err))
-					continue
-				}
-				purgedCount++
-				finishPurge(zap.String("outcome", "purged"))
-				logger.Info("daemon: purged orphaned repo prefix (no tracked repo in config keys under it)",
-					zap.String("prefix", prefix))
-			}
+			orphans = orphaner.OrphanRepoPrefixes(known)
+			finishScan(zap.Int("orphans", len(orphans)))
 		}
 	}
-
-	finishOrphans(zap.Bool("supported", orphanSupported), zap.Int("orphans", orphanCount),
-		zap.Int("purged", purgedCount), zap.Int("failed", purgeFailures))
+	state.orphanPurge.init(len(orphans))
+	if len(orphans) == 0 || orphanPurger == nil {
+		state.orphanPurge.finish()
+		finishOrphans(zap.Bool("supported", orphanSupported), zap.Int("orphans", len(orphans)),
+			zap.Int("purged", 0), zap.Int("failed", 0))
+	} else {
+		// Queued from the scan on: a track of one of these prefixes that
+		// arrives before the purge reaches it fences it (FenceOrphanPurge).
+		state.multiIndexer.RegisterPendingOrphanPurges(ctx, orphans)
+	}
+	orphanPurgeStarted := false
+	defer func() {
+		if ctx.Err() != nil {
+			state.orphanPurge.wait()
+		}
+		if !orphanPurgeStarted && len(orphans) > 0 && orphanPurger != nil {
+			state.orphanPurge.finish()
+			state.multiIndexer.DropUnstartedOrphanPurges(orphans)
+			finishOrphans(zap.Bool("supported", true), zap.Int("orphans", len(orphans)),
+				zap.Int("purged", 0), zap.Int("failed", 0))
+		}
+	}()
+	// startOrphanPurge runs below, once the graph is queryable. The purge
+	// then runs for as long as it takes without holding up warmup's return,
+	// and the daemon joins it at shutdown (joinOrphanPurge).
+	startOrphanPurge := func() {
+		if len(orphans) == 0 || orphanPurger == nil || ctx.Err() != nil {
+			return
+		}
+		orphanPurgeStarted = true
+		state.orphanPurge.start(func() {
+			purgedCount, purgeFailures := runOrphanPurgeLoop(ctx, state, orphanPurger, orphans, logger)
+			finishOrphans(zap.Bool("supported", true), zap.Int("orphans", len(orphans)),
+				zap.Int("purged", purgedCount), zap.Int("failed", purgeFailures))
+		})
+	}
 	if ctx.Err() != nil {
 		return nil, timings
 	}
@@ -1300,6 +1410,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	if markReady != nil && resolveOK {
 		markReady()
 	}
+	startOrphanPurge()
 	killpoint.Reached("deferred_passes")
 
 	// Drain deferred per-repo passes (semantic enrich / contract
@@ -1993,6 +2104,55 @@ func warmupResolveScope(changed map[string]struct{}, totalRepos int, anyChanged,
 	default:
 		return changed
 	}
+}
+
+// runOrphanPurgeLoop purges each orphaned prefix in turn. Every prefix is
+// admitted through the MultiIndexer's fence: a track that re-registered it
+// meanwhile has canceled or claimed its purge, and the loop skips it. After
+// the daemon's cancellation no prefix is admitted any more, so the queue is
+// left empty on every exit.
+func runOrphanPurgeLoop(
+	ctx context.Context,
+	state *daemonState,
+	purger interface{ PurgeRepo(string) error },
+	orphans []string,
+	logger *zap.Logger,
+) (purgedCount, purgeFailures int) {
+	for _, prefix := range orphans {
+		prefixCtx, finishEntry, ok := state.multiIndexer.AcquireOrphanPurge(prefix)
+		if !ok {
+			continue
+		}
+		state.orphanPurge.setCurrent(prefix)
+		finishPurge := startWarmupStep(logger, "orphan_prefix_purge", zap.String("repo", prefix))
+		purge := purger.PurgeRepo
+		if scoped, ok := state.graph.(interface {
+			PurgeRepoContext(context.Context, string) error
+		}); ok {
+			purge = func(p string) error { return scoped.PurgeRepoContext(prefixCtx, p) }
+		}
+		err := purge(prefix)
+		finishEntry()
+		switch {
+		case err == nil:
+			purgedCount++
+			state.orphanPurge.advance(true)
+			finishPurge(zap.String("outcome", "purged"))
+			logger.Info("daemon: purged orphaned repo prefix (no tracked repo in config keys under it)",
+				zap.String("prefix", prefix))
+		case prefixCtx.Err() != nil:
+			// The daemon stopped, or a re-track of this prefix claimed it.
+			state.orphanPurge.advance(false)
+			finishPurge(zap.String("outcome", "canceled"), zap.Error(err))
+		default:
+			purgeFailures++
+			state.orphanPurge.advance(false)
+			finishPurge(zap.String("outcome", "error"), zap.Error(err))
+			logger.Warn("daemon: purging orphaned repo prefix failed",
+				zap.String("prefix", prefix), zap.Error(err))
+		}
+	}
+	return purgedCount, purgeFailures
 }
 
 // warmupKnownPrefixes is the prefix set startup orphan maintenance keeps: every

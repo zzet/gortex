@@ -75,6 +75,9 @@ type realController struct {
 	// build-lane block out.
 	buildGate *indexer.ViewBuildGate
 
+	// orphanPurge reports progress of the background startup orphan-prefix purge.
+	orphanPurge *orphanPurgeTracker
+
 	// Probe-only filesystem discovery is coalesced and bounded separately from
 	// the controller lock. A stalled mount must not pin a probe or grow workers.
 	probeDiscoveryMu sync.Mutex
@@ -1243,6 +1246,7 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 		LocalServerSlug:    agg.localServerSlug,
 		LSPRouter:          agg.lspRouter,
 		Enrichment:         agg.enrichment,
+		OrphanPurge:        c.orphanPurge.snapshot(),
 		Views:              views,
 		PublicationPhases:  publicationPhasesStatus(indexer.DefaultPublicationPhases()),
 		Storage:            storageStatusFor(g),

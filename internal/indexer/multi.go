@@ -166,6 +166,13 @@ type MultiIndexer struct {
 	// derived-contract cleanup have all succeeded.
 	pendingRepositoryUntracks map[string]*repositoryUntrackState
 
+	// pendingOrphanPurgeMu guards the startup orphan-purge fence: the purges
+	// still queued or in flight (pendingOrphanPurges) and the prefixes an
+	// in-flight track has claimed against them (orphanPurgeClaims).
+	pendingOrphanPurgeMu sync.Mutex
+	pendingOrphanPurges  map[string]*pendingOrphanPurge
+	orphanPurgeClaims    map[string]int
+
 	// repositoryMutations owns one stable mutation lane per repository prefix.
 	// The slot survives Indexer replacement so an explicit re-index cannot race
 	// an old watcher instance on a second lane.
@@ -4386,6 +4393,15 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 	cfg := prepared.cfg
 	checkConfigured := prepared.checkConfigured
 	var err error
+	// The daemon's startup purge of this prefix may still be queued or in
+	// flight (#2301). Fence it before the first row is written, and keep the
+	// prefix claimed until this track has published or given up, so a purge
+	// registered meanwhile cannot run beside the index and delete its rows.
+	releasePurgeFence, err := mi.FenceOrphanPurge(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	defer releasePurgeFence()
 
 	// Every repo is prefixed, including the first one. There is no
 	// repo-count gate here any more: a lone repo is just the first tracked
@@ -6190,4 +6206,160 @@ func (mi *MultiIndexer) canCertifySingleRepoAtRefFacts() bool {
 	single := len(mi.repos) <= 1 && len(mi.indexers) <= 1 && mi.stitchProber == nil
 	mi.mu.RUnlock()
 	return single && !mi.hasPendingMasterRepoRetry.Load() && !mi.hasPendingCrossRepoRetry.Load()
+}
+
+// pendingOrphanPurge is one orphaned repository prefix the daemon's startup
+// purge has queued on this MultiIndexer and not finished. The daemon queues
+// the prefixes it scanned before its background purge leaves the ground, and
+// a track of one of them fences itself against that purge
+// (FenceOrphanPurge), so the purge can never delete rows a re-track wrote
+// between the scan and the purge (#2301).
+type pendingOrphanPurge struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
+	started bool
+}
+
+// RegisterPendingOrphanPurges queues the orphaned prefixes the daemon's
+// background purge is about to walk, each under a context of its own derived
+// from parent. A prefix a live repository owns or a track has already claimed
+// is left out: the scan raced that repository's registration, so its rows are
+// not orphans.
+func (mi *MultiIndexer) RegisterPendingOrphanPurges(parent context.Context, prefixes []string) {
+	if mi == nil || len(prefixes) == 0 {
+		return
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	mi.pendingOrphanPurgeMu.Lock()
+	defer mi.pendingOrphanPurgeMu.Unlock()
+	if mi.pendingOrphanPurges == nil {
+		mi.pendingOrphanPurges = make(map[string]*pendingOrphanPurge, len(prefixes))
+	}
+	for _, raw := range prefixes {
+		prefix := strings.TrimPrefix(raw, "/")
+		if prefix == "" || mi.orphanPurgeClaims[prefix] > 0 {
+			continue
+		}
+		if mi.GetMetadata(prefix) != nil || mi.GetIndexer(prefix) != nil {
+			continue
+		}
+		if _, queued := mi.pendingOrphanPurges[prefix]; queued {
+			continue
+		}
+		purgeCtx, cancel := context.WithCancel(parent)
+		mi.pendingOrphanPurges[prefix] = &pendingOrphanPurge{
+			ctx:    purgeCtx,
+			cancel: cancel,
+			done:   make(chan struct{}),
+		}
+	}
+}
+
+// AcquireOrphanPurge hands the purge of prefix to the caller: the context the
+// purge must run under and the func that releases the prefix once the purge
+// returned. ok is false once the prefix is no longer an orphan to purge — a
+// track fenced it, a repository owns it, or the daemon's purge was cancelled —
+// and the queue drops it. Only the daemon's one purge loop acquires.
+func (mi *MultiIndexer) AcquireOrphanPurge(prefix string) (context.Context, func(), bool) {
+	prefix = strings.TrimPrefix(prefix, "/")
+	if mi == nil || prefix == "" {
+		return nil, nil, false
+	}
+	mi.pendingOrphanPurgeMu.Lock()
+	defer mi.pendingOrphanPurgeMu.Unlock()
+	entry := mi.pendingOrphanPurges[prefix]
+	if entry == nil || entry.started {
+		return nil, nil, false
+	}
+	if entry.ctx.Err() != nil || mi.orphanPurgeClaims[prefix] > 0 || mi.GetMetadata(prefix) != nil || mi.GetIndexer(prefix) != nil {
+		mi.dropPendingOrphanPurgeLocked(prefix, entry)
+		return nil, nil, false
+	}
+	entry.started = true
+	return entry.ctx, sync.OnceFunc(func() {
+		// done is released only here, once the prefix is no longer pending:
+		// a track waiting on this purge then proceeds to index.
+		entry.cancel()
+		mi.pendingOrphanPurgeMu.Lock()
+		if mi.pendingOrphanPurges[prefix] == entry {
+			delete(mi.pendingOrphanPurges, prefix)
+		}
+		mi.pendingOrphanPurgeMu.Unlock()
+		close(entry.done)
+	}), true
+}
+
+// DropUnstartedOrphanPurges cancels and removes any queued orphan purges for
+// prefixes that never started (e.g., when warmup aborts before launching the
+// background purge goroutine).
+func (mi *MultiIndexer) DropUnstartedOrphanPurges(prefixes []string) {
+	if mi == nil || len(prefixes) == 0 {
+		return
+	}
+	mi.pendingOrphanPurgeMu.Lock()
+	defer mi.pendingOrphanPurgeMu.Unlock()
+	for _, raw := range prefixes {
+		prefix := strings.TrimPrefix(raw, "/")
+		if entry := mi.pendingOrphanPurges[prefix]; entry != nil && !entry.started {
+			mi.dropPendingOrphanPurgeLocked(prefix, entry)
+		}
+	}
+}
+
+// dropPendingOrphanPurgeLocked cancels a purge that never started and
+// releases any track waiting on it. The caller holds pendingOrphanPurgeMu.
+func (mi *MultiIndexer) dropPendingOrphanPurgeLocked(prefix string, entry *pendingOrphanPurge) {
+	entry.cancel()
+	delete(mi.pendingOrphanPurges, prefix)
+	close(entry.done)
+}
+
+// FenceOrphanPurge makes a track of prefix safe against its startup purge.
+// It claims the prefix for the track, cancels a purge that has not started
+// and waits for one that has to return; a purge queued later refuses the
+// claimed prefix. The returned func releases the claim once the track has
+// published its rows or given up, and blocks until an in-flight purge has
+// returned or ctx ended.
+func (mi *MultiIndexer) FenceOrphanPurge(ctx context.Context, prefix string) (func(), error) {
+	prefix = strings.TrimPrefix(prefix, "/")
+	if mi == nil || prefix == "" {
+		return func() {}, nil
+	}
+	mi.pendingOrphanPurgeMu.Lock()
+	if mi.orphanPurgeClaims == nil {
+		mi.orphanPurgeClaims = make(map[string]int)
+	}
+	mi.orphanPurgeClaims[prefix]++
+	var inFlight <-chan struct{}
+	if entry := mi.pendingOrphanPurges[prefix]; entry != nil {
+		entry.cancel()
+		if entry.started {
+			inFlight = entry.done
+		} else {
+			mi.dropPendingOrphanPurgeLocked(prefix, entry)
+		}
+	}
+	mi.pendingOrphanPurgeMu.Unlock()
+	release := sync.OnceFunc(func() {
+		mi.pendingOrphanPurgeMu.Lock()
+		if mi.orphanPurgeClaims[prefix] > 1 {
+			mi.orphanPurgeClaims[prefix]--
+		} else {
+			delete(mi.orphanPurgeClaims, prefix)
+		}
+		mi.pendingOrphanPurgeMu.Unlock()
+	})
+	if inFlight == nil {
+		return release, nil
+	}
+	select {
+	case <-inFlight:
+		return release, nil
+	case <-ctx.Done():
+		release()
+		return nil, ctx.Err()
+	}
 }

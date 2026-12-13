@@ -483,6 +483,11 @@ type StatusResponse struct {
 	// semantic manager is wired or it has never run a pass.
 	Enrichment *EnrichmentProgress `json:"enrichment,omitempty"`
 
+	// OrphanPurge reports live progress of the background startup purge of
+	// orphaned repository prefixes while it is running. Nil once finished or
+	// when no orphaned prefixes exist.
+	OrphanPurge *OrphanPurgeProgress `json:"orphan_purge,omitempty"`
+
 	// Workspaces aggregates TrackedRepos by workspace slug. Empty
 	// when no repo declares one (every repo defaults to its own
 	// workspace; the table form is more compact in that case).
@@ -868,6 +873,15 @@ type EnrichmentCurrent struct {
 	Provider        string  `json:"provider"`
 	ElapsedSeconds  float64 `json:"elapsed_seconds"`
 	DeadlineSeconds float64 `json:"deadline_seconds,omitempty"`
+}
+
+// OrphanPurgeProgress reports the background startup purge of orphaned
+// repository prefixes while it is running.
+type OrphanPurgeProgress struct {
+	CurrentPrefix string `json:"current_prefix,omitempty"`
+	Purged        int    `json:"purged"`
+	Total         int    `json:"total"`
+	Done          bool   `json:"done"`
 }
 
 // RuntimeStats captures Go runtime.MemStats fields users care about

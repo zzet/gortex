@@ -400,6 +400,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		configManager: state.configManager,
 		lifecycle:     state.lifecycle,
 		buildGate:     viewBuilds,
+		orphanPurge:   &state.orphanPurge,
 		logger:        logger,
 	}
 	if state.mcpServer != nil {
@@ -504,6 +505,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// already canceled, and a warmup still running cannot start it.
 		joinDaemonTask(catchupTask, "warmup_catchup_retry", logger)
 		stopDaemonWarmup(warmupTask, controller, logger)
+		joinOrphanPurge(state, logger)
 		joinDaemonCompaction(compactionTask, logger)
 		if stopJanitor != nil {
 			started := time.Now()
@@ -2026,6 +2028,9 @@ func renderDaemonHeader(w io.Writer, st daemon.StatusResponse) {
 	for _, line := range workOutstandingLines(st.WorkOutstanding) {
 		t.AppendRow(table.Row{"recovery", line})
 	}
+	if line := formatOrphanPurgeProgress(st.OrphanPurge); line != "" {
+		t.AppendRow(table.Row{"orphan purge", line})
+	}
 	if !st.Ready && st.IndexHealthError != "" {
 		t.AppendRow(table.Row{"index", "degraded — index health unavailable"})
 	} else if !st.Ready && st.IndexDegraded {
@@ -2198,6 +2203,16 @@ func formatEnrichmentProgress(e *daemon.EnrichmentProgress) string {
 	}
 	return fmt.Sprintf(" enriching %d/%d (%s, %s)",
 		e.ReposDone, e.ReposTotal, e.Current.Repo, elapsed)
+}
+
+func formatOrphanPurgeProgress(p *daemon.OrphanPurgeProgress) string {
+	if p == nil || p.Done || p.Total <= 0 {
+		return ""
+	}
+	if p.CurrentPrefix != "" {
+		return fmt.Sprintf("purging %s (%d/%d)", p.CurrentPrefix, p.Purged, p.Total)
+	}
+	return fmt.Sprintf("purging %d/%d", p.Purged, p.Total)
 }
 
 // renderDaemonRepos writes the per-repo breakdown as a single table.
