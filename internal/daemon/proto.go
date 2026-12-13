@@ -779,7 +779,7 @@ type RefreshWALStatus struct {
 // BuildLaneStatus is the view-build lane's state for daemon status.
 type BuildLaneStatus struct {
 	RecentAttempts []indexer.BuildAttemptStatus `json:"recent_attempts,omitempty"`
-	RefreshWAL     *RefreshWALStatus            `json:"refresh_wal"`
+	RefreshWAL     *RefreshWALStatus            `json:"refresh_wal,omitempty"`
 
 	Open   bool `json:"open"`
 	Active bool `json:"active"`

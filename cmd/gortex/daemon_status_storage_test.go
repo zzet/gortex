@@ -98,6 +98,18 @@ func TestBuildReceiptStatusTextAndJSON(t *testing.T) {
 	require.NoError(t, renderDaemonStatusTo(&buf, old, "text"))
 	assert.NotContains(t, buf.String(), "attempt #")
 	assert.Contains(t, buf.String(), "interactive WAL: counts unavailable")
+	buf.Reset()
+	require.NoError(t, renderDaemonStatusTo(&buf, old, "json"))
+	assert.NotContains(t, buf.String(), `"refresh_wal"`)
+
+	// A current daemon with no pressure reports both counters, not an
+	// unavailable sample. Exercise the wire distinction without global resets.
+	old.BuildLane.RefreshWAL = &daemon.RefreshWALStatus{}
+	buf.Reset()
+	require.NoError(t, renderDaemonStatusTo(&buf, old, "json"))
+	var zero daemon.StatusResponse
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &zero))
+	require.Equal(t, old.BuildLane.RefreshWAL, zero.BuildLane.RefreshWAL)
 
 	attempt := indexer.BuildAttemptStatus{
 		BuildLaneRequest: indexer.BuildLaneRequest{AttemptID: 9, Kind: "poll", TargetID: "original", OriginalPriority: "background"},

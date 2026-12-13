@@ -141,18 +141,16 @@ func Observe(name string, d time.Duration, labels ...string) { process.Observe(n
 // Read returns a snapshot of the process-wide registry.
 func Read() Snapshot { return process.Snapshot() }
 
-// CheckoutRefreshWALCounts reads only the two interactive retry series. A
-// daemon without the retry producer has no such family, not two zero counts.
+var (
+	refreshRefusedKey, refreshRefusedOK = seriesKey(CheckoutRefreshWALTotal, kindCounter, []string{RefreshWALRefused})
+	refreshRetryKey, refreshRetryOK     = seriesKey(CheckoutRefreshWALTotal, kindCounter, []string{RefreshWALRetry})
+)
+
+// CheckoutRefreshWALCounts reads both interactive retry series in one snapshot.
 func CheckoutRefreshWALCounts() (refused, retry int64, available bool) {
-	const family = "views_checkout_refresh_wal_total"
-	refusedKey, ok := seriesKey(family, kindCounter, []string{"refused"})
-	if !ok {
-		return 0, 0, false
-	}
-	retryKey, _ := seriesKey(family, kindCounter, []string{"retry"})
 	process.mu.Lock()
 	defer process.mu.Unlock()
-	return process.counters[refusedKey], process.counters[retryKey], true
+	return process.counters[refreshRefusedKey], process.counters[refreshRetryKey], refreshRefusedOK && refreshRetryOK
 }
 
 // Reset clears the process-wide registry. It is the test seam: a test that
