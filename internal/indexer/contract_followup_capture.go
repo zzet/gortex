@@ -316,6 +316,7 @@ func captureAcceptedContractFiles(ctx context.Context, options ContractFollowupC
 	metaByPath := make(map[string]graph.FileMetaRow)
 	sources := make(map[string]source.ContentSource)
 	configs := make(map[string]config.IndexConfig)
+	contractWorkspaces := make(map[string]string)
 	extractionOptions := make(map[string]parser.ExtractionOptions)
 	pathRepos := make(map[string]string)
 	scopes := make(map[string][2]string)
@@ -333,6 +334,7 @@ func captureAcceptedContractFiles(ctx context.Context, options ContractFollowupC
 		}
 		if idx := options.MultiIndexer.indexers[repo]; idx != nil {
 			scopes[repo] = [2]string{idx.workspaceID, idx.projectID}
+			contractWorkspaces[repo] = idx.contractWorkspace
 			extractionOptions[repo] = parser.NewExtractionOptions(idx.extractionOptionsValue().TemporalEnvHelpers())
 		}
 		options.MultiIndexer.mu.RUnlock()
@@ -382,6 +384,7 @@ func captureAcceptedContractFiles(ctx context.Context, options ContractFollowupC
 		snapshot.inventoryValues = inventoryProjection.detachedValues()
 	}
 	snapshot.RepoConfigs = configs
+	snapshot.RepoContractWorkspaces = contractWorkspaces
 	snapshot.RepoExtractionOptions = extractionOptions
 	snapshot.TrackedRepoModules = make(map[string]string)
 	options.MultiIndexer.mu.RLock()

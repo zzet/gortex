@@ -28,7 +28,7 @@ func TestPathlessPruneOverAnEmptyLayerBelowIsANoOp(t *testing.T) {
 			}
 		}
 	}
-	nodes, edges, pruned, err := pruneRedundantPathless(store, graph.New())
+	nodes, edges, pruned, err := pruneRedundantPathless(t.Context(), store, graph.New())
 	if err != nil {
 		t.Fatalf("prune over an empty layer below refused: %v (fixture carries %d unpathed stub out-edges)", err, unpathed)
 	}

@@ -280,6 +280,9 @@ type CheckoutLifecycle struct {
 	parking     map[string]*parkingCheckout
 	parkWG      sync.WaitGroup
 	parkBarrier func()
+	// textResumeWait overrides checkoutTextResumeWait (checkout_text_search.go)
+	// when positive; tests shorten or lengthen it.
+	textResumeWait time.Duration
 	// coordinatorActivating names the checkouts an on-demand activation is
 	// building a coordinator for right now, so a burst of selections spawns
 	// exactly one build. coordinatorClosing rejects new activations once Close

@@ -48,6 +48,17 @@ edit:
 An explicit `edit.ack: local` or `edit.ack: full` keeps working as before, and
 any other value is still rejected at startup.
 
+## Symbol edits no longer report a pending symbol as missing
+
+v0.64.13 fixed `edit_symbol` and `move_symbol` for a target that an earlier
+edit of the same file had written but not yet published. The other tools that
+take a symbol still answered `symbol not found`. Now `batch_edit`'s
+`edit_symbol` op applies the edit, and `rename_symbol`, `safe_delete_symbol`
+and `inline_symbol` return the retriable `symbol_edit_pending` error and write
+nothing. A call that is cancelled while it waits for the file says so instead
+of reporting the symbol as missing. See
+[Symbol refactors versus whole-file lifecycle](mcp.md#symbol-refactors-versus-whole-file-lifecycle).
+
 ## Interrupted re-indexes recover on the next start
 
 The store now records when a whole-repository re-index starts, and the
