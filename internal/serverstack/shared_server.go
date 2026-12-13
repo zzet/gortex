@@ -477,25 +477,7 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 			EagerLSP:          EagerLSPEnabled(conf.Semantic),
 		}
 		for _, pc := range conf.Semantic.Providers {
-			out := semantic.ProviderConfig{
-				Name:      pc.Name,
-				Languages: pc.Languages,
-				Command:   pc.Command,
-				Args:      pc.Args,
-				Env:       pc.Env,
-				Mode:      pc.Mode,
-				Daemon:    pc.Daemon,
-				Priority:  pc.Priority,
-				Enabled:   pc.Enabled,
-			}
-			if pc.Connect != nil {
-				out.Connect = &semantic.ConnectConfig{
-					Network:       pc.Connect.Network,
-					Address:       pc.Connect.Address,
-					FallbackSpawn: pc.Connect.FallbackSpawn,
-				}
-			}
-			semCfg.Providers = append(semCfg.Providers, out)
+			semCfg.Providers = append(semCfg.Providers, semanticProviderConfig(pc))
 		}
 		semMgr = semantic.NewManager(semCfg, logger)
 		// Own it immediately, including constructor-error cleanup. The stack
@@ -1086,4 +1068,30 @@ func EagerLSPEnabled(sem config.SemanticConfig) bool {
 		return v == "1" || strings.EqualFold(v, "true")
 	}
 	return sem.EagerLSP
+}
+
+// semanticProviderConfig copies one configured semantic provider into the
+// semantic layer's ProviderConfig, field for field, including max_parallel,
+// which the daemon-mode LSP registration reads from the copy.
+func semanticProviderConfig(pc config.SemanticProviderConfig) semantic.ProviderConfig {
+	out := semantic.ProviderConfig{
+		Name:        pc.Name,
+		Languages:   pc.Languages,
+		Command:     pc.Command,
+		Args:        pc.Args,
+		Env:         pc.Env,
+		Mode:        pc.Mode,
+		Daemon:      pc.Daemon,
+		MaxParallel: pc.MaxParallel,
+		Priority:    pc.Priority,
+		Enabled:     pc.Enabled,
+	}
+	if pc.Connect != nil {
+		out.Connect = &semantic.ConnectConfig{
+			Network:       pc.Connect.Network,
+			Address:       pc.Connect.Address,
+			FallbackSpawn: pc.Connect.FallbackSpawn,
+		}
+	}
+	return out
 }
