@@ -21,43 +21,93 @@ func TestTextSearchFirstOnParkedCheckoutWaitsForResume(t *testing.T) {
 	const file = "island.go"
 	want := []trigram.Match{{Path: file, Line: 3, Text: "// " + marker}}
 
-	// parked indexes the checkout, answers one search so its searcher exists,
-	// and parks its coordinator through the park primitive.
-	parked := func(t *testing.T, name string) (*familyFixture, string, CheckoutTextQuery) {
+	// parkedTree indexes the checkout, answers one search so its searcher
+	// exists, and parks its coordinator through the park primitive. A dirty
+	// tree carries an uncommitted file; a clean one is exactly its commit.
+	parkedTree := func(t *testing.T, name string, dirty bool) (*familyFixture, string, CheckoutTextQuery, []trigram.Match) {
 		t.Helper()
 		f := newFamilyFixture(t, name)
 		id := f.automatic.CheckoutID
-		worktreeWrite(t, f.worktree, file, "package a\n\n// "+marker+"\nfunc Island() {}\n")
+		query := CheckoutTextQuery{CheckoutID: id, Query: "func A"}
+		var expect []trigram.Match
+		if dirty {
+			worktreeWrite(t, f.worktree, file, "package a\n\n// "+marker+"\nfunc Island() {}\n")
+			query.Query, expect = marker, want
+		}
 		ticket, err := f.lc.RequestCheckoutRefresh(t.Context(), id, f.worktree)
 		require.NoError(t, err)
 		require.NoError(t, awaitCheckoutRefresh(t, ticket).Err)
-		query := CheckoutTextQuery{CheckoutID: id, Query: marker}
 		matches, served, err := f.lc.GrepCheckout(t.Context(), query)
 		require.NoError(t, err)
 		require.True(t, served)
-		require.Equal(t, want, matches)
+		require.Len(t, matches, 1)
+		if expect == nil {
+			expect = matches
+		}
+		require.Equal(t, expect, matches)
 		coordinator := lifecycleCoordinator(t, f.lc, id)
 		require.True(t, f.lc.parkCoordinator(t.Context(), id, coordinator, viewmetrics.ParkReasonIdle))
 		require.True(t, f.lc.checkoutParked(id))
 		require.False(t, f.lc.coordinatorRegistered(id))
+		f.lc.coordMu.Lock()
+		slot := f.lc.textRestarts[id]
+		kept := slot != nil && slot.snapshot.Load() != nil
+		f.lc.coordMu.Unlock()
+		require.True(t, kept, "the park did not keep the checkout's searcher for its successor")
+		return f, id, query, expect
+	}
+	parked := func(t *testing.T, name string) (*familyFixture, string, CheckoutTextQuery) {
+		t.Helper()
+		f, id, query, _ := parkedTree(t, name, true)
 		return f, id, query
 	}
 
-	t.Run("resumes and answers", func(t *testing.T) {
-		f, id, query := parked(t, "text-park-resume")
-		defer f.close()
-		// Generous, so a slow race run measures the resume, not the bound.
-		f.lc.textResumeWait = 30 * time.Second
-		built := viewmetrics.Read().Counters[viewmetrics.CheckoutSearcherBuiltTotal]
-		matches, served, err := f.lc.GrepCheckout(t.Context(), query)
-		require.NoError(t, err)
-		require.True(t, served, "the first text search after a park was refused instead of waiting for the resume")
-		require.Equal(t, want, matches)
-		require.True(t, f.lc.coordinatorRegistered(id))
-		require.False(t, f.lc.checkoutParked(id))
-		assert.Equal(t, built, viewmetrics.Read().Counters[viewmetrics.CheckoutSearcherBuiltTotal],
-			"resuming an unchanged tree rebuilt the checkout's searcher")
-	})
+	// Each tree, in three orders: searched as the very first read after the
+	// park; searched right after a request noted its use, the order a view
+	// request takes (the use starts the resume, which claims the parked record
+	// before the new coordinator is registered); and searched after something
+	// else resumed the coordinator and its first cycle sampled the tree. In
+	// every case the route keeps its working-tree layer, the search is served,
+	// and the parked searcher is adopted rather than rebuilt.
+	const (
+		searchFirst      = "search first"
+		useNotedFirst    = "use noted then searched"
+		resumedThenFound = "resumed then searched"
+	)
+	for _, tree := range []struct {
+		name  string
+		dirty bool
+	}{{"uncommitted file", true}, {"clean unchanged tree", false}} {
+		for _, order := range []string{searchFirst, useNotedFirst, resumedThenFound} {
+			t.Run(tree.name+"/"+order, func(t *testing.T) {
+				f, id, query, expect := parkedTree(t, "text-park-resume", tree.dirty)
+				defer f.close()
+				// Generous, so a slow race run measures the resume, not the bound.
+				f.lc.textResumeWait = 30 * time.Second
+				built := viewmetrics.Read().Counters[viewmetrics.CheckoutSearcherBuiltTotal]
+				switch order {
+				case useNotedFirst:
+					f.lc.NoteCheckoutUse(id, "view requested")
+				case resumedThenFound:
+					f.activateAndWait(id)
+					resumed := lifecycleCoordinator(t, f.lc, id)
+					require.Eventually(t, func() bool { return resumed.dirtyKey() != "" }, 15*time.Second, 5*time.Millisecond,
+						"the resumed coordinator never sampled its tree")
+				}
+				matches, served, err := f.lc.GrepCheckout(t.Context(), query)
+				require.NoError(t, err)
+				route, found := f.routeOf(id)
+				require.True(t, found)
+				require.Positive(t, route.DirtyGenerationID, "the resume withdrew the route's working-tree layer: %+v", route)
+				require.True(t, served, "a text search after a park was refused")
+				require.Equal(t, expect, matches)
+				require.True(t, f.lc.coordinatorRegistered(id))
+				require.False(t, f.lc.checkoutParked(id))
+				assert.Equal(t, built, viewmetrics.Read().Counters[viewmetrics.CheckoutSearcherBuiltTotal],
+					"resuming an unchanged tree rebuilt the checkout's searcher")
+			})
+		}
+	}
 
 	t.Run("bounded when the resume cannot finish", func(t *testing.T) {
 		f, id, query := parked(t, "text-park-bounded")
