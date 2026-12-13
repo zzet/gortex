@@ -63,6 +63,18 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Brocoding (https://brocod.ing/models) is a pay-as-you-go gateway for
+	// Claude, GPT, Gemini, DeepSeek, GLM, Kimi and other models over the
+	// OpenAI Chat Completions API; model ids are bare (list: GET /v1/models,
+	// needs the key). The default model answers the expand pass with JSON
+	// without a reasoning setting.
+	"brocoding": {
+		BaseURL:       "https://brocod.ing/v1",
+		Model:         "deepseek-v4.1",
+		APIKeyEnv:     "BROCODING_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
 	// cheapaimodel (https://cheapaimodel.ai/docs) serves DeepSeek, GLM,
 	// Kimi and Grok models over the OpenAI Chat Completions API; model ids
 	// are bare (list: https://cheapaimodel.ai/models). The default model
