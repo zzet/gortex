@@ -4044,9 +4044,10 @@ func panicOnFatal(err error) {
 	if errors.Is(err, sql.ErrConnDone) || isStoreClosedErr(err) {
 		return
 	}
-	// Keep sealed lifecycle refusals and actual SQLite-full failures typed so
-	// index/build recovery recognizes them without absorbing other panics.
-	if errors.Is(err, ErrPayloadGenerationSealed) || isSQLiteFullFailure(err) {
+	// Keep sealed lifecycle refusals and actual SQLite full-volume and I/O
+	// failures typed so index/build and watcher recovery recognize them
+	// without absorbing other panics. A full disk can surface as either code.
+	if errors.Is(err, ErrPayloadGenerationSealed) || isSQLiteFullFailure(err) || isSQLiteIOFailure(err) {
 		panic(&StorageError{err: err})
 	}
 	panic(fmt.Errorf("store_sqlite: %w", err))
