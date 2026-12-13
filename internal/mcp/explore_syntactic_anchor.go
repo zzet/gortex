@@ -29,6 +29,7 @@ const (
 // prose query shaping poorly, but often name the missing implementation more
 // precisely than the surrounding natural language.
 type exploreSyntacticAnchor struct {
+	task          string
 	query         string
 	source        string
 	terms         []string
@@ -65,6 +66,7 @@ func exploreSyntacticAnchors(task string) []exploreSyntacticAnchor {
 				return
 			}
 		}
+		anchor.task = task
 		anchor.mined = mined
 		out = append(out, anchor)
 	}
@@ -754,8 +756,12 @@ func exploreSyntacticAnchorEligibleNode(node *graph.Node) bool {
 	}
 }
 
+func exploreSyntacticAnchorEligibleNodeForTask(task string, node *graph.Node) bool {
+	return exploreSyntacticAnchorEligibleNode(node) && !exploreLocalizationTestLaneNode(task, node)
+}
+
 func exploreSyntacticAnchorNodeStrength(anchor exploreSyntacticAnchor, node *graph.Node) int {
-	if !exploreSyntacticAnchorEligibleNode(node) || !exploreSyntacticAnchorMatchesNode(anchor, node) {
+	if !exploreSyntacticAnchorEligibleNodeForTask(anchor.task, node) || !exploreSyntacticAnchorMatchesNode(anchor, node) {
 		return 0
 	}
 	identifierTerms := rerank.Tokenize(node.Name)
@@ -832,7 +838,7 @@ func exploreSyntacticAnchorCandidateWithTie(
 	bestSpan := 0
 	bestNameWidth := 0
 	for _, candidate := range candidates {
-		if candidate == nil || !exploreSyntacticAnchorEligibleNode(candidate.Node) ||
+		if candidate == nil || !exploreSyntacticAnchorEligibleNodeForTask(anchor.task, candidate.Node) ||
 			!scope.ScopeAllows(candidate.Node) || !exploreSyntacticAnchorMatchesNode(anchor, candidate.Node) {
 			continue
 		}
@@ -975,7 +981,11 @@ func (s *Server) exploreExactQualifiedAnchorCandidate(
 	if candidate := exploreSyntacticAnchorCandidate(anchor, candidates, scope, usedIDs, usedFiles); candidate != nil {
 		return candidate
 	}
-	return s.exploreQualifiedLeafCandidate(ctx, reader, anchor, ordinary, scope, usedIDs, usedFiles)
+	cand := s.exploreQualifiedLeafCandidate(ctx, reader, anchor, ordinary, scope, usedIDs, usedFiles)
+	if cand != nil && !exploreSyntacticAnchorEligibleNodeForTask(anchor.task, cand.Node) {
+		return nil
+	}
+	return cand
 }
 
 // gatherExploreSyntacticAnchorCandidates performs a tiny lexical retrieval for
@@ -1154,7 +1164,7 @@ func (s *Server) gatherExploreSyntacticAnchorCandidatesCollecting(
 				continue
 			}
 			node := nodes[hit.nodeID]
-			if !exploreSyntacticAnchorEligibleNode(node) || !scope.ScopeAllows(node) {
+			if !exploreSyntacticAnchorEligibleNodeForTask(task, node) || !scope.ScopeAllows(node) {
 				continue
 			}
 			if _, used := usedIDs[node.ID]; used {
@@ -1329,7 +1339,7 @@ func exploreSyntacticAnchorEvidenceReady(task string, targets []exploreTarget) b
 		return true
 	}
 	for _, target := range targets {
-		if !exploreSyntacticAnchorEligibleNode(target.node) || strings.TrimSpace(target.source) == "" {
+		if !exploreSyntacticAnchorEligibleNodeForTask(task, target.node) || strings.TrimSpace(target.source) == "" {
 			continue
 		}
 		declaration := strings.ToLower(target.source)
@@ -1364,7 +1374,11 @@ func exploreAuthoredSyntacticAnchorCount(anchors []exploreSyntacticAnchor) int {
 }
 
 func exploreSyntacticAnchorTargetMatchesAnchors(anchors []exploreSyntacticAnchor, target exploreTarget) int {
-	if !exploreSyntacticAnchorEligibleNode(target.node) || strings.TrimSpace(target.source) == "" {
+	task := ""
+	if len(anchors) > 0 {
+		task = anchors[0].task
+	}
+	if !exploreSyntacticAnchorEligibleNodeForTask(task, target.node) || strings.TrimSpace(target.source) == "" {
 		return 0
 	}
 	lowerSource := strings.ToLower(target.source)

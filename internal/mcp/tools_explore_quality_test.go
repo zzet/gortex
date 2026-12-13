@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/bits"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -417,24 +418,379 @@ func TestHandleExploreLocalizeAcceptsVerifiedLiteralAndExplicitSymbol(t *testing
 	})
 }
 
+func TestExploreDraftIsTestNodeClassifiesFixturesAndPreservesFixturesPackage(t *testing.T) {
+	fixtureNodes := []*graph.Node{
+		{ID: "phoenix::delete", Name: "delete", Kind: graph.KindFunction, FilePath: "bench/fixtures/di/phoenix/lib/my_app_web/controllers/user_controller.ex"},
+		{ID: "testdata::sample", Name: "sample", Kind: graph.KindFunction, FilePath: "pkg/testdata/sample.go"},
+		{ID: "jsfix::user", Name: "buildUser", Kind: graph.KindFunction, FilePath: "web/__fixtures__/user.ts"},
+		{ID: "benchfix::a", Name: "helper", Kind: graph.KindFunction, FilePath: "benchmarks/fixtures/a.go"},
+		{ID: "tfix1::a", Name: "helper", Kind: graph.KindFunction, FilePath: "pkg/test_fixtures/a.go"},
+		{ID: "tfix2::a", Name: "helper", Kind: graph.KindFunction, FilePath: "pkg/test-fixtures/a.go"},
+	}
+	for _, n := range fixtureNodes {
+		require.True(t, exploreIsFixtureNode(n), "expected fixture: %s", n.FilePath)
+		require.True(t, exploreDraftIsTestNode(n), "expected test lane node: %s", n.FilePath)
+		require.True(t, exploreLocalizationTestLaneNode("atomic file graph replacement in sqlite", n))
+	}
+	require.False(t, exploreLocalizationTestLaneNode("update the phoenix fixture controller", fixtureNodes[0]))
+	require.False(t, exploreLocalizationTestLaneNode("inspect testdata sample helper", fixtureNodes[1]))
+
+	e2eNode := &graph.Node{ID: "e2e/harness.go::runLogin", Name: "runLogin", Kind: graph.KindFunction, FilePath: "e2e/harness.go"}
+	require.False(t, exploreIsFixtureNode(e2eNode))
+	require.True(t, exploreDraftIsTestNode(e2eNode))
+	require.True(t, exploreLocalizationTestLaneNode("login timeout after refresh", e2eNode))
+	require.False(t, exploreLocalizationTestLaneNode("fix e2e login harness", e2eNode))
+
+	prodFixturesPkg := &graph.Node{ID: "internal/fixtures/scanner.go::TestContractSource", Name: "TestContractSource", Kind: graph.KindFunction, FilePath: "internal/fixtures/scanner.go"}
+	require.False(t, exploreIsFixtureNode(prodFixturesPkg))
+	require.False(t, exploreDraftIsTestNode(prodFixturesPkg))
+	require.False(t, exploreLocalizationTestLaneNode("classify contract sources", prodFixturesPkg))
+}
+
+func TestRerankExploreConceptCoverageAndReservationUnifiedMatching(t *testing.T) {
+	t.Run("sqlite compound matching and search_qual_name isolation", func(t *testing.T) {
+		evictFiles := &rerank.Candidate{
+			Node: &graph.Node{
+				ID: "internal/graph/store_sqlite/evict.go::Store.EvictFiles", Name: "EvictFiles",
+				QualName: "Store.EvictFiles", Kind: graph.KindMethod, FilePath: "internal/graph/store_sqlite/evict.go",
+			},
+			TextRank: 0, VectorRank: -1, Score: 5.0,
+		}
+		recordEvicted := &rerank.Candidate{
+			Node: &graph.Node{
+				ID: "internal/graph/store_sqlite/file_batch_evict.go::recordSQLiteEvictedNode", Name: "recordSQLiteEvictedNode",
+				Kind: graph.KindFunction, FilePath: "internal/graph/store_sqlite/file_batch_evict.go",
+			},
+			TextRank: 4, VectorRank: -1, Score: 4.5,
+		}
+		got := rerankExploreConceptCoverageWithContext("sqlite evict node", []*rerank.Candidate{evictFiles, recordEvicted}, nil, false)
+		require.Same(t, recordEvicted, got[0])
+		reserved, protectedID := reserveExploreConceptImplementation("sqlite evict node", rerank.QueryClassConcept, []*rerank.Candidate{evictFiles, recordEvicted}, 2)
+		require.Equal(t, recordEvicted.Node.ID, protectedID)
+		require.Same(t, recordEvicted, reserved[1])
+
+		// Path-synthesized search_qual_name must not boost a 1-concept stamp hook over real callables.
+		query := "Atomic file-graph replacement in SQLite on structural point reindex, preserving incoming restubs, receipt admission and rollback"
+		writeAt := &rerank.Candidate{
+			Node: &graph.Node{
+				ID: "internal/graph/store_sqlite/contract_receipt_stamps.go::contractReceiptWriteAt", Name: "contractReceiptWriteAt",
+				Kind: graph.KindFunction, FilePath: "internal/graph/store_sqlite/contract_receipt_stamps.go",
+				Meta: map[string]any{"search_qual_name": "internal.graph.store_sqlite.contractReceiptWriteAt"},
+			},
+			TextRank: 0, VectorRank: -1, Score: 6.0,
+		}
+		commitBatch := &rerank.Candidate{
+			Node: &graph.Node{
+				ID: "internal/indexer/incremental_batch.go::commitStructuralIncrementalBatch", Name: "commitStructuralIncrementalBatch",
+				Kind: graph.KindFunction, FilePath: "internal/indexer/incremental_batch.go",
+				Meta: map[string]any{"doc": "Commit atomic file-graph replacement on structural reindex."},
+			},
+			TextRank: 1, VectorRank: -1, Score: 5.8,
+		}
+		prepareReceipt := &rerank.Candidate{
+			Node: &graph.Node{
+				ID: "internal/graph/store_sqlite/reindex_receipt.go::Store.prepareSQLiteReindexReceiptTx", Name: "prepareSQLiteReindexReceiptTx",
+				QualName: "Store.prepareSQLiteReindexReceiptTx", Kind: graph.KindMethod, FilePath: "internal/graph/store_sqlite/reindex_receipt.go",
+			},
+			TextRank: 2, VectorRank: -1, Score: 5.5,
+		}
+		rctx := &rerank.Context{}
+		rctx.SeedEdgeCaches(nil, map[string][]*graph.Edge{
+			writeAt.Node.ID:     {{From: writeAt.Node.ID, To: prepareReceipt.Node.ID, Kind: graph.EdgeCalls}},
+			commitBatch.Node.ID: {{From: commitBatch.Node.ID, To: prepareReceipt.Node.ID, Kind: graph.EdgeCalls}},
+		}, true)
+		ranked := rerankExploreConceptCoverageWithContext(query, []*rerank.Candidate{writeAt, commitBatch, prepareReceipt}, rctx, false)
+		require.NotSame(t, writeAt, ranked[0], "1-concept path-only stamp helper must stay below tier-2 implementations")
+		require.NotSame(t, writeAt, ranked[1], "commitStructuralIncrementalBatch and prepareSQLiteReindexReceiptTx must both lead contractReceiptWriteAt")
+
+		_, resID := reserveExploreConceptImplementation(query, rerank.QueryClassConcept, []*rerank.Candidate{writeAt, prepareReceipt}, 2)
+		require.Equal(t, prepareReceipt.Node.ID, resID)
+		conj := reserveExploreComponentConjunction(query, rerank.QueryClassConcept, []*rerank.Candidate{prepareReceipt, writeAt}, 2)
+		require.Zero(t, conj[1].Signals[exploreConceptComplementSignal])
+	})
+
+	t.Run("noise suppression beyond N/3, draft demotion, and standalone Count", func(t *testing.T) {
+		query := "Atomic file-graph replacement in SQLite on structural point reindex, preserving incoming restubs, receipt admission and rollback"
+		writeStage := &rerank.Candidate{
+			Node: &graph.Node{
+				ID: "internal/graph/store_sqlite/contract_receipt_stamps.go::contractReceiptWriteStage", Name: "contractReceiptWriteStage",
+				Kind: graph.KindVariable, FilePath: "internal/graph/store_sqlite/contract_receipt_stamps.go",
+				Meta: map[string]any{"signature": "var contractReceiptWriteStage atomic.Pointer[func()]"},
+			},
+			TextRank: 0, VectorRank: -1, Score: 8.0,
+		}
+		testHook := &rerank.Candidate{
+			Node: &graph.Node{
+				ID: "internal/graph/store_sqlite/reindex_set.go::applySQLiteReindexSetForTest", Name: "applySQLiteReindexSetForTest",
+				Kind: graph.KindFunction, FilePath: "internal/graph/store_sqlite/reindex_set.go",
+			},
+			TextRank: 1, VectorRank: -1, Score: 8.5,
+		}
+		actorPrimary := &rerank.Candidate{
+			Node: &graph.Node{
+				ID: "internal/mcp/contract.go::contractActor.primary", Name: "primary",
+				QualName: "contractActor.primary", Kind: graph.KindField, FilePath: "internal/mcp/contract.go",
+			},
+			TextRank: 2, VectorRank: -1, Score: 7.5,
+		}
+		uiPoint := &rerank.Candidate{
+			Node: &graph.Node{
+				ID: "internal/server/constellation.go::point", Name: "point",
+				Kind: graph.KindType, FilePath: "internal/server/constellation.go",
+			},
+			TextRank: 3, VectorRank: -1, Score: 7.2,
+		}
+		moveReindex := &rerank.Candidate{
+			Node: &graph.Node{
+				ID: "internal/mcp/move_file_observation.go::moveObservation.reindex", Name: "reindex",
+				QualName: "moveObservation.reindex", Kind: graph.KindMethod, FilePath: "internal/mcp/move_file_observation.go",
+			},
+			TextRank: 4, VectorRank: -1, Score: 7.0,
+		}
+		prepareReceipt := &rerank.Candidate{
+			Node: &graph.Node{
+				ID: "internal/graph/store_sqlite/reindex_receipt.go::Store.prepareSQLiteReindexReceiptTx", Name: "prepareSQLiteReindexReceiptTx",
+				QualName: "Store.prepareSQLiteReindexReceiptTx", Kind: graph.KindMethod, FilePath: "internal/graph/store_sqlite/reindex_receipt.go",
+			},
+			TextRank: 5, VectorRank: -1, Score: 5.0,
+		}
+		applySet := &rerank.Candidate{
+			Node: &graph.Node{
+				ID: "internal/graph/store_sqlite/reindex_set.go::Store.applySQLiteReindexSetTx", Name: "applySQLiteReindexSetTx",
+				QualName: "Store.applySQLiteReindexSetTx", Kind: graph.KindMethod, FilePath: "internal/graph/store_sqlite/reindex_set.go",
+			},
+			TextRank: 6, VectorRank: -1, Score: 4.9,
+		}
+		rctx := &rerank.Context{}
+		rctx.SeedEdgeCaches(nil, map[string][]*graph.Edge{
+			prepareReceipt.Node.ID: {{From: prepareReceipt.Node.ID, To: applySet.Node.ID, Kind: graph.EdgeCalls}},
+		}, true)
+		ranked := rerankExploreConceptCoverageWithContext(query, []*rerank.Candidate{
+			writeStage, testHook, actorPrimary, uiPoint, moveReindex, prepareReceipt, applySet,
+		}, rctx, false)
+		require.Equal(t, prepareReceipt.Node.ID, ranked[0].Node.ID)
+		require.Equal(t, applySet.Node.ID, ranked[1].Node.ID)
+		require.Equal(t, testHook.Node.ID, ranked[len(ranked)-1].Node.ID)
+
+		// "point" must not substring-match "atomic.Pointer".
+		pointGroups := exploreConceptQueryGroups("point")
+		require.Zero(t, exploreConceptGroupsMask("var contractReceiptWriteStage atomic.Pointer[func()]", pointGroups))
+
+		// Reservation must not resurrect *ForTest or generic-only homonyms.
+		res, protID := reserveExploreConceptImplementation(query, rerank.QueryClassConcept, []*rerank.Candidate{testHook, actorPrimary, moveReindex, prepareReceipt}, 3)
+		require.Equal(t, prepareReceipt.Node.ID, protID)
+		require.NotEqual(t, testHook.Node.ID, res[1].Node.ID)
+
+		// Draft and full-body priority must not be hijacked by primary/point/reindex homonyms.
+		targets := []exploreTarget{
+			{node: prepareReceipt.Node, source: "func (s *Store) prepareSQLiteReindexReceiptTx() {}"},
+			{node: applySet.Node, source: "func (s *Store) applySQLiteReindexSetTx() {}"},
+			{node: actorPrimary.Node, source: "primary bool"},
+			{node: uiPoint.Node, source: "type point struct { x, y float64 }"},
+			{node: moveReindex.Node, source: "func (m *moveObservation) reindex() {}"},
+		}
+		draft := exploreAnswerDraft(query, targets)
+		require.Equal(t, prepareReceipt.Node.ID, draft[0].node.ID)
+		for _, entry := range draft {
+			if entry.node.ID == actorPrimary.Node.ID || entry.node.ID == uiPoint.Node.ID || entry.node.ID == moveReindex.Node.ID {
+				require.False(t, entry.exact, "homonym %s must not claim draft exactness", entry.node.ID)
+			}
+		}
+		preferred := explorePreferredFullBodyIDs(query, targets, draft, 2)
+		require.Equal(t, prepareReceipt.Node.ID, preferred[0])
+
+		// Standalone symbol lookup preserves exactness for generic-named symbols like "Count".
+		countNode := &graph.Node{ID: "pkg/duration_histogram.go::DurationHistogram.Count", Name: "Count", QualName: "DurationHistogram.Count", Kind: graph.KindMethod, FilePath: "pkg/duration_histogram.go"}
+		require.True(t, exploreDraftExactAnchor("Count", countNode))
+	})
+
+	t.Run("canonical equivalence and compound consumption", func(t *testing.T) {
+		require.Len(t, exploreConceptQueryGroups("install installing installed installs"), 1)
+		cacheGroups := exploreConceptQueryGroups("Why is cached repository selection stale after cache invalidation?")
+		require.Equal(t, 2, bits.OnesCount64(exploreConceptGroupsMask("cachedRepositoryField", cacheGroups)))
+		poolGroups := exploreConceptQueryGroups("DBPool connection pool leak")
+		require.Equal(t, 1, bits.OnesCount64(exploreConceptGroupsMask("DBPool", poolGroups)))
+		require.Equal(t, 1, bits.OnesCount64(exploreConceptGroupsMask("WorkerPool", poolGroups)))
+		idSetGroups := exploreConceptQueryGroups("IDSet membership set mismatch")
+		require.Equal(t, 1, bits.OnesCount64(exploreConceptGroupsMask("sameIDSet", idSetGroups)))
+	})
+
+	t.Run("explicit-file and verified-literal head protection across coverage and 1-slot reservation", func(t *testing.T) {
+		installOther := &rerank.Candidate{
+			Node:     &graph.Node{ID: "cmd/other.go::runInstallAll", Name: "runInstallAll", Kind: graph.KindFunction, FilePath: "cmd/other.go"},
+			TextRank: 0, VectorRank: -1, Score: 8,
+		}
+		installFile := &rerank.Candidate{
+			Node:     &graph.Node{ID: "cmd/gortex/install.go::runInstall", Name: "runInstall", Kind: graph.KindFunction, FilePath: "cmd/gortex/install.go"},
+			TextRank: 5, VectorRank: -1, Score: 2,
+		}
+		got := rerankExploreConceptCoverage("What is installed by install.go?", []*rerank.Candidate{installOther, installFile})
+		require.Same(t, installFile, got[0], "canonical collapse to <2 groups must not bypass explicit-file priority")
+
+		reindexEdges := &rerank.Candidate{
+			Node:     &graph.Node{ID: "internal/graph/store_sqlite/store.go::Store.ReindexEdges", Name: "ReindexEdges", QualName: "Store.ReindexEdges", Kind: graph.KindMethod, FilePath: "internal/graph/store_sqlite/store.go"},
+			TextRank: 1, VectorRank: -1, Score: 4,
+		}
+		applySet := &rerank.Candidate{
+			Node:     &graph.Node{ID: "internal/graph/store_sqlite/reindex_set.go::Store.applySQLiteReindexSetTx", Name: "applySQLiteReindexSetTx", QualName: "Store.applySQLiteReindexSetTx", Kind: graph.KindMethod, FilePath: "internal/graph/store_sqlite/reindex_set.go"},
+			TextRank: 0, VectorRank: -1, Score: 7,
+		}
+		storeQuery := "Why is reindexing failing in store.go?"
+		gotStore := rerankExploreConceptCoverage(storeQuery, []*rerank.Candidate{applySet, reindexEdges})
+		require.Same(t, reindexEdges, gotStore[0])
+		oneSlot, protID := reserveExploreConceptImplementation(storeQuery, rerank.QueryClassConcept, gotStore, 1)
+		require.Same(t, reindexEdges, oneSlot[0])
+		require.Empty(t, protID)
+
+		literalHead := &rerank.Candidate{
+			Node:     &graph.Node{ID: "pkg/reg.go::register", Name: "register", Kind: graph.KindFunction, FilePath: "pkg/reg.go"},
+			TextRank: 4, VectorRank: -1, Score: 1,
+			Signals: map[string]float64{exploreContentRecallExactSignal: 1},
+		}
+		litGot := rerankExploreConceptCoverage(`where is "ku" installed when installing`, []*rerank.Candidate{installOther, literalHead})
+		require.Same(t, literalHead, litGot[0])
+		litSlot, litProt := reserveExploreConceptImplementation(`where is "ku" installed when installing`, rerank.QueryClassConcept, litGot, 1)
+		require.Same(t, literalHead, litSlot[0])
+		require.Empty(t, litProt)
+	})
+}
+
+func TestRerankExploreConceptCoveragePrefersConnectedClusterOverIsolatedSingleton(t *testing.T) {
+	query := "sqlite reindex receipt rollback transaction"
+	singleton := &rerank.Candidate{
+		Node: &graph.Node{
+			ID: "pkg/misc.go::inspectSQLiteReindexReceipt", Name: "inspectSQLiteReindexReceipt", Kind: graph.KindFunction, FilePath: "pkg/misc.go",
+			Meta: map[string]any{"doc": "Inspect sqlite reindex receipt rollback transaction diagnostics."},
+		},
+		TextRank: 0, VectorRank: -1, Score: 5.1,
+	}
+	c1 := &rerank.Candidate{
+		Node: &graph.Node{
+			ID: "internal/graph/store_sqlite/reindex_receipt.go::Store.prepareSQLiteReindexReceiptTx", Name: "prepareSQLiteReindexReceiptTx",
+			QualName: "Store.prepareSQLiteReindexReceiptTx", Kind: graph.KindMethod, FilePath: "internal/graph/store_sqlite/reindex_receipt.go",
+			Meta: map[string]any{"doc": "Prepare sqlite reindex receipt rollback transaction."},
+		},
+		TextRank: 1, VectorRank: -1, Score: 5.0,
+	}
+	c2 := &rerank.Candidate{
+		Node: &graph.Node{
+			ID: "internal/graph/store_sqlite/reindex_set.go::Store.applySQLiteReindexReceiptTx", Name: "applySQLiteReindexReceiptTx",
+			QualName: "Store.applySQLiteReindexReceiptTx", Kind: graph.KindMethod, FilePath: "internal/graph/store_sqlite/reindex_set.go",
+			Meta: map[string]any{"doc": "Apply sqlite reindex receipt rollback transaction."},
+		},
+		TextRank: 2, VectorRank: -1, Score: 5.0,
+	}
+	c3 := &rerank.Candidate{
+		Node: &graph.Node{
+			ID: "internal/graph/store_sqlite/reindex_receipt.go::Store.publishSQLiteReindexReceiptLocked", Name: "publishSQLiteReindexReceiptLocked",
+			QualName: "Store.publishSQLiteReindexReceiptLocked", Kind: graph.KindMethod, FilePath: "internal/graph/store_sqlite/reindex_receipt.go",
+			Meta: map[string]any{"doc": "Publish sqlite reindex receipt rollback transaction."},
+		},
+		TextRank: 3, VectorRank: -1, Score: 5.0,
+	}
+	rctx := &rerank.Context{}
+	rctx.SeedEdgeCaches(nil, map[string][]*graph.Edge{
+		c1.Node.ID: {
+			{From: c1.Node.ID, To: c2.Node.ID, Kind: graph.EdgeCalls},
+			{From: c1.Node.ID, To: c3.Node.ID, Kind: graph.EdgeCalls},
+		},
+		c2.Node.ID: {{From: c2.Node.ID, To: c3.Node.ID, Kind: graph.EdgeCalls}},
+	}, true)
+	got := rerankExploreConceptCoverageWithContext(query, []*rerank.Candidate{singleton, c1, c2, c3}, rctx, false)
+	require.Equal(t, []string{c1.Node.ID, c2.Node.ID, c3.Node.ID}, []string{got[0].Node.ID, got[1].Node.ID, got[2].Node.ID})
+	require.Same(t, singleton, got[3])
+}
+
+func TestRerankExploreConceptCoveragePreservesGenericVectorBarrierAndAllGenericFallback(t *testing.T) {
+	t.Run("protected generic vector barrier", func(t *testing.T) {
+		preLex := &rerank.Candidate{
+			Node:     &graph.Node{ID: "pre", Name: "DeleteScopeMetadata", Kind: graph.KindFunction, FilePath: "pkg/meta.go"},
+			TextRank: 0, VectorRank: -1, Score: 3,
+		}
+		barrier := &rerank.Candidate{
+			Node:     &graph.Node{ID: "barrier", Name: "DeleteScope", QualName: "SidecarStore.DeleteScope", Kind: graph.KindMethod, FilePath: "pkg/sidecar.go"},
+			TextRank: 1, VectorRank: 0, Score: 5,
+		}
+		postLex := &rerank.Candidate{
+			Node:     &graph.Node{ID: "post", Name: "handleUntrackRepository", Kind: graph.KindFunction, FilePath: "pkg/untrack.go"},
+			TextRank: 2, VectorRank: -1, Score: 8,
+		}
+		fillerA := &rerank.Candidate{Node: &graph.Node{ID: "f1", Name: "clock", Kind: graph.KindType}, TextRank: 3, VectorRank: 3}
+		fillerB := &rerank.Candidate{Node: &graph.Node{ID: "f2", Name: "cache", Kind: graph.KindType}, TextRank: 4, VectorRank: 4}
+		fillerC := &rerank.Candidate{Node: &graph.Node{ID: "f3", Name: "queue", Kind: graph.KindType}, TextRank: 5, VectorRank: 5}
+
+		got := rerankExploreConceptCoverage(
+			"delete scope on repository untrack",
+			[]*rerank.Candidate{preLex, barrier, postLex, fillerA, fillerB, fillerC},
+		)
+		require.Equal(t, []string{preLex.Node.ID, barrier.Node.ID, postLex.Node.ID}, []string{got[0].Node.ID, got[1].Node.ID, got[2].Node.ID})
+	})
+
+	t.Run("all-generic lexical fallback", func(t *testing.T) {
+		zeroCallable := &rerank.Candidate{
+			Node:     &graph.Node{ID: "zero", Name: "runWorker", Kind: graph.KindFunction, FilePath: "pkg/worker.go"},
+			TextRank: 0, VectorRank: -1, Score: 4.0,
+		}
+		oneData := &rerank.Candidate{
+			Node:     &graph.Node{ID: "data", Name: "primary", Kind: graph.KindField, FilePath: "pkg/actor.go"},
+			TextRank: 1, VectorRank: -1, Score: 4.0,
+		}
+		got := rerankExploreConceptCoverage("update primary scope relation", []*rerank.Candidate{zeroCallable, oneData})
+		require.Same(t, oneData, got[0], "0-overlap callable must not outrank 1-term data declaration on an all-generic query")
+	})
+}
+
 func BenchmarkRerankExploreConceptCoverage80(b *testing.B) {
 	candidates := make([]*rerank.Candidate, 80)
 	for i := range candidates {
 		candidates[i] = &rerank.Candidate{
 			Node: &graph.Node{
-				ID: fmt.Sprintf("node-%d", i), Name: fmt.Sprintf("candidate%d", i),
-				QualName: fmt.Sprintf("pipeline.candidate%d", i), Kind: graph.KindFunction,
+				ID: fmt.Sprintf("node-%d", i), Name: fmt.Sprintf("prepareSQLiteCandidate%d", i),
+				QualName: fmt.Sprintf("Store.prepareSQLiteCandidate%d", i), Kind: graph.KindMethod,
 				FilePath: fmt.Sprintf("internal/pipeline/file%d.go", i%8),
-				Meta:     map[string]any{"doc": "Parse requests and dispatch matching candidates through the pipeline."},
+				Meta:     map[string]any{"doc": "Parse requests and dispatch matching SQLite candidates through the pipeline."},
 			},
 			TextRank: i, VectorRank: -1, Score: float64(80 - i),
 		}
 	}
-	query := "find request parsing and candidate dispatch in the matching pipeline"
+	query := "find request parsing and SQLite candidate dispatch in the matching pipeline"
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
 		work := append([]*rerank.Candidate(nil), candidates...)
 		rerankExploreConceptCoverage(query, work)
+	}
+}
+
+func BenchmarkExploreComplexRerankAndReserve80(b *testing.B) {
+	candidates := make([]*rerank.Candidate, 80)
+	outEdges := make(map[string][]*graph.Edge, 24)
+	for i := range candidates {
+		id := fmt.Sprintf("internal/graph/store_sqlite/file%d.go::Store.applySQLiteReindexReceipt%d", i%8, i)
+		candidates[i] = &rerank.Candidate{
+			Node: &graph.Node{
+				ID: id, Name: fmt.Sprintf("applySQLiteReindexReceipt%d", i),
+				QualName: fmt.Sprintf("Store.applySQLiteReindexReceipt%d", i), Kind: graph.KindMethod,
+				FilePath: fmt.Sprintf("internal/graph/store_sqlite/file%d.go", i%8),
+				Meta:     map[string]any{"doc": "Atomic file-graph replacement in SQLite on structural reindex receipt admission and rollback."},
+			},
+			TextRank: i, VectorRank: -1, Score: float64(80-i) * 0.1,
+		}
+	}
+	for i := 0; i < 12; i++ {
+		outEdges[candidates[i].Node.ID] = []*graph.Edge{
+			{From: candidates[i].Node.ID, To: candidates[i+1].Node.ID, Kind: graph.EdgeCalls},
+		}
+	}
+	rctx := &rerank.Context{}
+	rctx.SeedEdgeCaches(nil, outEdges, true)
+	query := "Atomic file-graph replacement in SQLite on structural point reindex, preserving incoming restubs, receipt admission and rollback"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		work := append([]*rerank.Candidate(nil), candidates...)
+		work = rerankExploreConceptCoverageWithContext(query, work, rctx, false)
+		work, _ = reserveExploreConceptImplementation(query, rerank.QueryClassConcept, work, exploreDefaultMaxSymbols)
+		_ = reserveExploreComponentConjunction(query, rerank.QueryClassConcept, work, exploreDefaultMaxSymbols)
 	}
 }
