@@ -617,3 +617,29 @@ func TestDartExtractor_FactoryChainReceiver(t *testing.T) {
 		t.Errorf("build() emitted %d times, want exactly 1 (no double-count)", seen["unresolved::*.build"])
 	}
 }
+
+// TestDartExtractor_ReportsSyntaxTheGrammarCannotParse pins the #2232
+// fallback: the grammar doesn't parse a dot shorthand, and the error node
+// swallows the class around it. The file must say so rather than read as a
+// clean parse with no symbols.
+func TestDartExtractor_ReportsSyntaxTheGrammarCannotParse(t *testing.T) {
+	e := NewDartExtractor()
+
+	result, err := e.Extract("shorthand.dart", []byte("final class X {\n  A get a => f(.c);\n}\n"))
+	require.NoError(t, err)
+	assert.True(t, result.ParseChecked)
+	assert.Positive(t, result.ParseErrors)
+	files := nodesOfKind(result.Nodes, graph.KindFile)
+	require.Len(t, files, 1)
+	assert.Equal(t, "partial", files[0].Meta["parse_health"])
+
+	// The same class with a qualified constant parses cleanly.
+	result, err = e.Extract("qualified.dart", []byte("final class X {\n  A get a => f(K.c);\n}\n"))
+	require.NoError(t, err)
+	assert.True(t, result.ParseChecked)
+	assert.Zero(t, result.ParseErrors)
+	files = nodesOfKind(result.Nodes, graph.KindFile)
+	require.Len(t, files, 1)
+	assert.NotContains(t, files[0].Meta, "parse_health")
+	require.Len(t, nodesOfKind(result.Nodes, graph.KindType), 1)
+}
