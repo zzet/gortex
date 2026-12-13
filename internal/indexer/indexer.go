@@ -91,6 +91,11 @@ type IndexResult struct {
 	// whole repo as changed because of one unparseable file. Empty on
 	// a clean pass and on full-index passes.
 	FailedFiles []string `json:"failed_files,omitempty"`
+	// ReparsedFiles are absolute paths successfully reparsed by this pass.
+	// Unlike StaleFileCount, this is per-file evidence, not discovery work.
+	ReparsedFiles []string `json:"-"`
+	// EvictedFiles are absolute paths whose deletion the pass applied.
+	EvictedFiles []string `json:"-"`
 	// QuarantinedFiles is the number of files held in the parser
 	// crash-isolation quarantine after this pass — files that
 	// SIGSEGV'd / hung / panicked the parser and were skipped with a
@@ -8168,7 +8173,10 @@ func (idx *Indexer) incrementalReindexPathsMode(
 					// A build that proves its reads records the absence: the
 					// path's rows leave the payload on it.
 					idx.contentProof.recordRead(absPath, nil, statErr)
-					if discovery.requested && mode.forceExplicitFiles && idx.incrementalPathOwned(absPath) {
+					// An explicitly missing file may own graph rows without an mtime
+					// (e.g. a document with no source parser). Only probe that path;
+					// directory discovery must not consume watcher deletions.
+					if discovery.requested && mode.detectDeletions && !idx.IsTracked(idx.relKey(absPath)) && idx.incrementalPathOwned(absPath) {
 						forcedDeletedFiles = append(forcedDeletedFiles, idx.relKey(absPath))
 					} else if !discovery.requested && !relPathInScope(idx.relKey(absPath), scopeRels) && idx.incrementalPathOwned(absPath) {
 						// The old rows still exist. Only an owning deletion request can certify them gone.
@@ -8299,8 +8307,8 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		// Deletion detection is deliberately opt-in. General scoped
 		// reconciles need it, while directory-create discovery must never
 		// consume a concurrent delete before the watcher can notify clients.
-		// Forced exact watcher paths additionally consult graph/file-meta
-		// ownership so a missing in-memory mtime cannot hide a real deletion.
+		// Explicitly missing paths also consult graph/file-meta ownership
+		// so a missing in-memory mtime cannot hide a real deletion.
 		candidateSet := make(map[string]struct{}, len(forcedDeletedFiles)+4)
 		for _, relPath := range forcedDeletedFiles {
 			candidateSet[relPath] = struct{}{}
@@ -8524,6 +8532,15 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		// reaching the scoped path). The scope is all we know about.
 		fileCount = len(diskFiles)
 	}
+	// Deletion errors leave via batchRefusal above; only the applied
+	// eviction set becomes evidence for downstream freshness repair.
+	var evictedFiles []string
+	if len(deletedFiles) > 0 {
+		evictedFiles = make([]string, len(deletedFiles))
+		for i, rel := range deletedFiles {
+			evictedFiles[i] = filepath.Join(absRoot, filepath.FromSlash(rel))
+		}
+	}
 	result := &IndexResult{
 		NodeCount:           nodes,
 		EdgeCount:           edges,
@@ -8531,6 +8548,8 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		StaleFileCount:      len(staleFiles),
 		DeletedFileCount:    len(deletedFiles),
 		FailedFiles:         failedFiles,
+		ReparsedFiles:       reparsedFiles,
+		EvictedFiles:        evictedFiles,
 		DurationMs:          time.Since(start).Milliseconds(),
 		DerivedInvalidation: invalidation,
 		CountsCached:        countsCached,
