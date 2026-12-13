@@ -837,4 +837,166 @@ func TestExplicitJSONWrappedProseTrimsTextUnderFreshnessBudget(t *testing.T) {
 	require.True(t, ok)
 	require.NotEmpty(t, trimmedText, "must trim text rather than dropping the entire answer")
 	require.True(t, strings.HasPrefix(longProse, trimmedText))
+
+	t.Run("does not truncate >40KB prose when caller omits max_bytes and max_tokens", func(t *testing.T) {
+		hugeProse := strings.Repeat("unbounded prose line for explicit json without budget\n", 900) // ~48 KB > DefaultMaxBytes
+		bigH := srv.wrapToolHandler(func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText(hugeProse), nil
+		})
+		res, err := bigH(t.Context(), makeReq("analyze", map[string]any{"kind": "help", "format": "json"}))
+		require.NoError(t, err)
+		require.False(t, res.IsError)
+		body, ok := singleTextContent(res)
+		require.True(t, ok)
+		require.True(t, json.Valid([]byte(body)))
+		var parsed map[string]any
+		require.NoError(t, json.Unmarshal([]byte(body), &parsed))
+		require.Equal(t, hugeProse, parsed["text"], "must not apply 40 KB default cap to prose when caller sent no budget")
+		require.NotContains(t, parsed, budgetTruncatedKey)
+	})
+
+	t.Run("tiny explicit cap below empty-text skeleton emits minimal truncated envelope", func(t *testing.T) {
+		tinyH := srv.wrapToolHandler(func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText(longProse), nil
+		})
+		res, err := tinyH(t.Context(), makeReq("analyze", map[string]any{
+			"kind":      "help",
+			"format":    "json",
+			"max_bytes": 20,
+		}))
+		require.NoError(t, err)
+		require.False(t, res.IsError)
+		body, ok := singleTextContent(res)
+		require.True(t, ok)
+		require.True(t, json.Valid([]byte(body)))
+		var parsed map[string]any
+		require.NoError(t, json.Unmarshal([]byte(body), &parsed))
+		require.Equal(t, "", parsed["text"])
+		require.Equal(t, true, parsed[budgetTruncatedKey])
+	})
+
+	t.Run("re-fits wrapped prose after correctness signals push past explicit max_bytes", func(t *testing.T) {
+		sigH := srv.wrapToolHandler(func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if p := pendingArgGuardRider(ctx); p != nil {
+				p.text = "Note: ignored unknown option: bogus_opt"
+				p.ignored = "bogus_opt"
+			}
+			return mcp.NewToolResultText(longProse), nil
+		})
+		const capBytes = 240
+		res, err := sigH(withArgGuardRiderSlot(t.Context()), makeReq("analyze", map[string]any{
+			"kind":      "help",
+			"format":    "json",
+			"max_bytes": capBytes,
+		}))
+		require.NoError(t, err)
+		require.False(t, res.IsError)
+		body, ok := singleTextContent(res)
+		require.True(t, ok)
+		require.LessOrEqual(t, len(body), capBytes)
+		var parsed map[string]any
+		require.NoError(t, json.Unmarshal([]byte(body), &parsed))
+		require.Equal(t, "bogus_opt", parsed["ignored_options"])
+		require.Equal(t, true, parsed[budgetTruncatedKey])
+	})
+}
+
+func TestCLIDefaultFormatMetaPreservesMainStdoutForLegacyTools(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "full")
+	srv, _ := setupTestServer(t)
+
+	callJSONRPC := func(t *testing.T, id int, tool string, args map[string]any, defaultMeta bool) string {
+		t.Helper()
+		params := map[string]any{"name": tool, "arguments": args}
+		if defaultMeta {
+			params["_meta"] = map[string]any{MetaKeyDefaultFormat: true}
+		}
+		frame, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  "tools/call",
+			"params":  params,
+		})
+		require.NoError(t, err)
+		raw, err := json.Marshal(srv.MCPServer().HandleMessage(t.Context(), frame))
+		require.NoError(t, err)
+		var resp struct {
+			Error  any                 `json:"error"`
+			Result *mcp.CallToolResult `json:"result"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &resp))
+		require.Nil(t, resp.Error, "unexpected JSON-RPC error for %s: %s", tool, string(raw))
+		require.NotNil(t, resp.Result)
+		require.False(t, resp.Result.IsError, "unexpected tool error for %s: %s", tool, toolResultText(resp.Result))
+		text, ok := singleTextContent(resp.Result)
+		require.True(t, ok)
+		return text
+	}
+
+	cases := []struct {
+		name  string
+		tool  string
+		args  map[string]any
+		check func(t *testing.T, body string)
+	}{
+		{
+			name: "gortex_wakeup returns JSON object (main behavior)",
+			tool: "gortex_wakeup",
+			args: map[string]any{"format": "json"},
+			check: func(t *testing.T, body string) {
+				var obj map[string]any
+				require.NoError(t, json.Unmarshal([]byte(body), &obj), "expected JSON from gortex_wakeup: %s", body)
+				require.Contains(t, obj, "markdown")
+				require.Contains(t, obj, "tokens_est")
+				require.NotEqual(t, "text", obj["format"])
+			},
+		},
+		{
+			name: "export_context returns JSON briefing (main behavior)",
+			tool: "export_context",
+			args: map[string]any{"task": "how does main call helper", "format": "json"},
+			check: func(t *testing.T, body string) {
+				var obj map[string]any
+				require.NoError(t, json.Unmarshal([]byte(body), &obj), "expected JSON from export_context: %s", body)
+				require.NotEqual(t, "text", obj["format"])
+			},
+		},
+		{
+			name: "generate_docs returns JSON bundle (main behavior)",
+			tool: "generate_docs",
+			args: map[string]any{"format": "json"},
+			check: func(t *testing.T, body string) {
+				var obj map[string]any
+				require.NoError(t, json.Unmarshal([]byte(body), &obj), "expected JSON from generate_docs: %s", body)
+				require.NotEqual(t, "text", obj["format"])
+			},
+		},
+		{
+			name: "explore legacy with CLI default meta keeps Markdown (main behavior)",
+			tool: "explore",
+			args: map[string]any{"task": "how does main call helper", "format": "json"},
+			check: func(t *testing.T, body string) {
+				require.False(t, json.Valid([]byte(body)), "CLI default meta must keep legacy explore Markdown, got JSON: %s", body)
+				require.Contains(t, body, "EXPLORE —")
+			},
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := callJSONRPC(t, i+1, tc.tool, tc.args, true)
+			tc.check(t, body)
+		})
+	}
+
+	t.Run("explore legacy without CLI default meta returns structured JSON envelope", func(t *testing.T) {
+		body := callJSONRPC(t, 100, "explore", map[string]any{
+			"task":   "how does main call helper",
+			"format": "json",
+		}, false)
+		var env exploreTaskEnvelope
+		require.NoError(t, json.Unmarshal([]byte(body), &env), "explicit format:json must return structured envelope: %s", body)
+		require.Equal(t, "how does main call helper", env.Task)
+		require.NotEmpty(t, env.Targets)
+	})
 }

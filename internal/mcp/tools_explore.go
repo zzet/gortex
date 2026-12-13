@@ -3052,7 +3052,7 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 			return s.completeEmptyLocalization(ctx, task, budget), nil
 		}
 		if explicitJSONRequested(req) {
-			payload := s.buildExploreTaskEnvelope(task, nil, budget, exploreExplicitMaxBytes(req), parseFields(req.GetString("fields", "")), nil)
+			payload := s.buildExploreTaskEnvelope(task, nil, budget, explicitBudget(ctx, req), parseFields(req.GetString("fields", "")), nil)
 			body, err := json.Marshal(payload)
 			if err != nil {
 				return mcp.NewToolResultError("encode explore task result: " + err.Error()), nil
@@ -3182,7 +3182,7 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 			ctx, eng.Reader(), task, declarationScope,
 		)
 		if explicitJSONRequested(req) {
-			payload := s.buildExploreTaskEnvelope(task, targets, budget, exploreExplicitMaxBytes(req), parseFields(req.GetString("fields", "")), outlineProvider)
+			payload := s.buildExploreTaskEnvelope(task, targets, budget, explicitBudget(ctx, req), parseFields(req.GetString("fields", "")), outlineProvider)
 			body, err := json.Marshal(payload)
 			if err != nil {
 				return mcp.NewToolResultError("encode explore task result: " + err.Error()), nil
@@ -7272,14 +7272,6 @@ func exploreLexicalTerms(task string) []string {
 		}
 	}
 	return out
-}
-
-func exploreExplicitMaxBytes(req mcp.CallToolRequest) int {
-	src, _ := resolveBudgetSource(req)
-	if src == budgetSourceBytes || src == budgetSourceTokens {
-		return effectiveBudget(req)
-	}
-	return 0
 }
 
 func estimateTokens(s string) int { return len(s) / exploreCharsPerToken }

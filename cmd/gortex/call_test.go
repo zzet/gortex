@@ -682,7 +682,7 @@ func TestCall_KnownMutatingToolWarns(t *testing.T) {
 			return json.RawMessage(cannedToolProfileJSON), nil
 		}
 		require.Equal(t, "edit_file", tool)
-		require.NotContains(t, args, "format", "unflagged legacy call must not inject implicit format:json")
+		require.Equal(t, "json", args["format"])
 		return json.RawMessage(`{"status":"ok"}`), nil
 	}
 
@@ -837,35 +837,101 @@ func TestCall_LegacyDefaultDoesNotTriggerExplicitJSON(t *testing.T) {
 	origLegacy := callDaemonTool
 	t.Cleanup(func() { callDaemonTool = origLegacy })
 
-	t.Run("unflagged legacy explore omits format and wraps prose as text envelope", func(t *testing.T) {
-		var gotArgs map[string]any
+	legacyDefaults := []struct {
+		name     string
+		tool     string
+		jsonArg  string
+		legacy   bool
+		daemonJS string
+		checkOut func(t *testing.T, raw []byte)
+	}{
+		{
+			name:     "gortex_wakeup forwards format:json with default-format meta",
+			tool:     "gortex_wakeup",
+			daemonJS: `{"markdown":"# Repo","tokens_est":42}`,
+			checkOut: func(t *testing.T, raw []byte) {
+				var obj map[string]any
+				require.NoError(t, json.Unmarshal(raw, &obj))
+				require.Equal(t, "# Repo", obj["markdown"])
+				require.Equal(t, float64(42), obj["tokens_est"])
+			},
+		},
+		{
+			name:     "export_context forwards format:json with default-format meta",
+			tool:     "export_context",
+			jsonArg:  `{"task":"retry"}`,
+			daemonJS: `{"relevant_symbols":[]}`,
+			checkOut: func(t *testing.T, raw []byte) {
+				var obj map[string]any
+				require.NoError(t, json.Unmarshal(raw, &obj))
+				require.Contains(t, obj, "relevant_symbols")
+			},
+		},
+		{
+			name:     "generate_docs forwards format:json with default-format meta",
+			tool:     "generate_docs",
+			daemonJS: `{"title":"docs","sections":[]}`,
+			checkOut: func(t *testing.T, raw []byte) {
+				var obj map[string]any
+				require.NoError(t, json.Unmarshal(raw, &obj))
+				require.Equal(t, "docs", obj["title"])
+			},
+		},
+		{
+			name:     "explore --legacy forwards format:json with default-format meta and wraps Markdown",
+			tool:     "explore",
+			jsonArg:  `{"task":"retry backoff"}`,
+			legacy:   true,
+			daemonJS: exploreTaskMarkdown,
+			checkOut: func(t *testing.T, raw []byte) {
+				var envelope map[string]any
+				require.NoError(t, json.Unmarshal(raw, &envelope))
+				require.Equal(t, "explore", envelope["tool"])
+				require.Equal(t, "text", envelope["format"])
+				require.Equal(t, exploreTaskMarkdown, envelope["text"])
+			},
+		},
+	}
+
+	for _, tc := range legacyDefaults {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				gotArgs        map[string]any
+				gotDefaultMeta bool
+			)
+			callDaemonTool = func(_ string, tool string, args map[string]any, _ io.Writer) (json.RawMessage, error) {
+				if tool == "tool_profile" {
+					return json.RawMessage(`{"live":["` + tc.tool + `"],"descriptors":[{"name":"` + tc.tool + `","mutating":false}]}`), nil
+				}
+				gotArgs = args
+				gotDefaultMeta = callLegacyDefaultFormat
+				return json.RawMessage(tc.daemonJS), nil
+			}
+			cmd, buf := newCallTestCmd(t)
+			callLegacy = tc.legacy
+			callJSON = tc.jsonArg
+			require.NoError(t, runCall(cmd, []string{tc.tool}))
+			require.Equal(t, "json", gotArgs["format"], "legacy CLI must still forward default format:json")
+			require.True(t, gotDefaultMeta, "unflagged legacy call must mark format:json as CLI default")
+			tc.checkOut(t, buf.Bytes())
+
+			frame, err := buildToolCallFrameWithOptions(1, tc.tool, gotArgs, true, gotDefaultMeta)
+			require.NoError(t, err)
+			require.Contains(t, string(frame), `"`+gortexmcp.MetaKeyDefaultFormat+`":true`)
+		})
+	}
+
+	t.Run("explicit --format json forwards format:json without default-format meta", func(t *testing.T) {
+		var (
+			gotArgs        map[string]any
+			gotDefaultMeta bool
+		)
 		callDaemonTool = func(_ string, tool string, args map[string]any, _ io.Writer) (json.RawMessage, error) {
 			if tool == "tool_profile" {
 				return json.RawMessage(`{"live":["explore"],"descriptors":[{"name":"explore","mutating":false}]}`), nil
 			}
 			gotArgs = args
-			return json.RawMessage(exploreTaskMarkdown), nil
-		}
-		cmd, buf := newCallTestCmd(t)
-		callLegacy = true
-		callJSON = `{"task":"retry backoff"}`
-		require.NoError(t, runCall(cmd, []string{"explore"}))
-		require.NotContains(t, gotArgs, "format", "CLI default must not pin format:json on legacy calls")
-
-		var envelope map[string]any
-		require.NoError(t, json.Unmarshal(buf.Bytes(), &envelope))
-		require.Equal(t, "explore", envelope["tool"])
-		require.Equal(t, "text", envelope["format"])
-		require.Equal(t, exploreTaskMarkdown, envelope["text"])
-	})
-
-	t.Run("explicit --format json forwards format:json on legacy explore", func(t *testing.T) {
-		var gotArgs map[string]any
-		callDaemonTool = func(_ string, tool string, args map[string]any, _ io.Writer) (json.RawMessage, error) {
-			if tool == "tool_profile" {
-				return json.RawMessage(`{"live":["explore"],"descriptors":[{"name":"explore","mutating":false}]}`), nil
-			}
-			gotArgs = args
+			gotDefaultMeta = callLegacyDefaultFormat
 			return json.RawMessage(`{"task":"retry backoff","targets":[]}`), nil
 		}
 		cmd, buf := newCallTestCmd(t)
@@ -875,6 +941,7 @@ func TestCall_LegacyDefaultDoesNotTriggerExplicitJSON(t *testing.T) {
 		require.NoError(t, cmd.Flags().Set("format", "json"))
 		require.NoError(t, runCall(cmd, []string{"explore"}))
 		require.Equal(t, "json", gotArgs["format"])
+		require.False(t, gotDefaultMeta, "explicit --format json must NOT set default-format meta")
 
 		var payload map[string]any
 		require.NoError(t, json.Unmarshal(buf.Bytes(), &payload))
@@ -882,13 +949,17 @@ func TestCall_LegacyDefaultDoesNotTriggerExplicitJSON(t *testing.T) {
 		require.NotContains(t, payload, "text")
 	})
 
-	t.Run("caller-supplied format:json in --json is preserved on legacy explore", func(t *testing.T) {
-		var gotArgs map[string]any
+	t.Run("caller-supplied format:json in --json clears default-format meta", func(t *testing.T) {
+		var (
+			gotArgs        map[string]any
+			gotDefaultMeta bool
+		)
 		callDaemonTool = func(_ string, tool string, args map[string]any, _ io.Writer) (json.RawMessage, error) {
 			if tool == "tool_profile" {
 				return json.RawMessage(`{"live":["explore"],"descriptors":[{"name":"explore","mutating":false}]}`), nil
 			}
 			gotArgs = args
+			gotDefaultMeta = callLegacyDefaultFormat
 			return json.RawMessage(`{"task":"retry backoff","targets":[]}`), nil
 		}
 		cmd, _ := newCallTestCmd(t)
@@ -896,6 +967,7 @@ func TestCall_LegacyDefaultDoesNotTriggerExplicitJSON(t *testing.T) {
 		callJSON = `{"task":"retry backoff","format":"json"}`
 		require.NoError(t, runCall(cmd, []string{"explore"}))
 		require.Equal(t, "json", gotArgs["format"])
+		require.False(t, gotDefaultMeta, "caller-supplied format:json must NOT set default-format meta")
 	})
 }
 

@@ -432,6 +432,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			defer releaseExplicitFreshness()
 		}
 		ctx = s.captureToolFreshness(ctx)
+		ctx = withExplicitBudget(ctx, req)
 		ctx, req = s.reserveToolFreshnessBudget(ctx, req.Params.Name, req)
 		res, hErr := s.invokeAcknowledgedLeaf(ctx, req, h)
 		if hErr == nil && res != nil && !res.IsError && lateExactnessRefusalIsSafe(req.Params.Name) {
@@ -512,7 +513,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			s.queryLog.record(s, ctx, req, res, hErr, qStart)
 		}
 		if hErr == nil {
-			res = ensureExplicitJSONPayload(req.Params.Name, req, res)
+			res = ensureExplicitJSONPayload(ctx, req.Params.Name, req, res)
 		}
 		if warming && hErr == nil {
 			res = decorateResultWithWarming(res, env)
@@ -597,6 +598,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			if _, reserved := ctx.Value(toolFreshnessBudgetKey{}).(int); reserved {
 				res = fitToolFreshnessBudget(ctx, req, res)
 			}
+			res = fitExplicitWrappedTextBudget(ctx, req, res)
 		}
 		return res, hErr
 	})))
@@ -639,16 +641,79 @@ func ExplicitJSONRequestedArgs(args map[string]any, facade bool) bool {
 	return strings.EqualFold(strings.TrimSpace(format), "json")
 }
 
+// MetaKeyDefaultFormat marks a tools/call params._meta envelope when the CLI
+// injected format:"json" from its flag/relay default rather than from an
+// explicit user request. Handlers that default to JSON still receive
+// format:"json", while explicit-JSON enforcement ignores the implicit default.
+const MetaKeyDefaultFormat = "gortex_default_format"
+
+func hasDefaultFormatMeta(req mcp.CallToolRequest) bool {
+	if req.Params.Meta == nil || len(req.Params.Meta.AdditionalFields) == 0 {
+		return false
+	}
+	v, _ := req.Params.Meta.AdditionalFields[MetaKeyDefaultFormat].(bool)
+	return v
+}
+
 func explicitJSONRequested(req mcp.CallToolRequest) bool {
+	if hasDefaultFormatMeta(req) {
+		return false
+	}
 	return ExplicitJSONRequestedArgs(req.GetArguments(), isFacadeToolName(req.Params.Name))
+}
+
+type explicitBudgetKey struct{}
+
+func explicitBudgetFromReq(req mcp.CallToolRequest) int {
+	// Resolve explicit max_bytes / max_tokens across top-level and facade output
+	// container so outer facade middleware sees output:{max_bytes:...} before
+	// reserveToolFreshnessBudget mutates req["max_bytes"].
+	if isFacadeToolName(req.Params.Name) {
+		if output, ok := req.GetArguments()["output"].(map[string]any); ok {
+			_, bytesInOut := output["max_bytes"]
+			_, tokensInOut := output["max_tokens"]
+			if bytesInOut || tokensInOut {
+				merged := maps.Clone(output)
+				for _, k := range []string{"max_bytes", "max_tokens"} {
+					if v, exists := req.GetArguments()[k]; exists {
+						merged[k] = v
+					}
+				}
+				probe := req
+				probe.Params.Arguments = merged
+				probe.Params.RawArguments = nil
+				req = probe
+			}
+		}
+	}
+	source, _ := resolveBudgetSource(req)
+	if source != budgetSourceBytes && source != budgetSourceTokens {
+		return 0
+	}
+	return effectiveBudget(req)
+}
+
+func withExplicitBudget(ctx context.Context, req mcp.CallToolRequest) context.Context {
+	return context.WithValue(ctx, explicitBudgetKey{}, explicitBudgetFromReq(req))
+}
+
+// explicitBudget returns the effective byte cap only when the caller
+// explicitly supplied max_bytes or max_tokens. Reads the pre-reservation cap
+// captured in ctx so reserveToolFreshnessBudget's temporary reduction does not
+// prematurely truncate or misclassify default-budget calls as explicit.
+func explicitBudget(ctx context.Context, req mcp.CallToolRequest) int {
+	if recorded, ok := ctx.Value(explicitBudgetKey{}).(int); ok {
+		return recorded
+	}
+	return explicitBudgetFromReq(req)
 }
 
 // ensureExplicitJSONPayload guarantees Content[0] is valid JSON on non-error
 // results when JSON was explicitly requested. When StructuredContent is already
 // present, it is marshaled directly instead of wrapping visible prose; prose-
 // only handlers fall back to {"tool":...,"format":"text","text":...} fitted to
-// the request byte budget.
-func ensureExplicitJSONPayload(toolName string, req mcp.CallToolRequest, res *mcp.CallToolResult) *mcp.CallToolResult {
+// any caller-supplied byte budget.
+func ensureExplicitJSONPayload(ctx context.Context, toolName string, req mcp.CallToolRequest, res *mcp.CallToolResult) *mcp.CallToolResult {
 	if res == nil || res.IsError || !explicitJSONRequested(req) {
 		return res
 	}
@@ -670,9 +735,17 @@ func ensureExplicitJSONPayload(toolName string, req mcp.CallToolRequest, res *mc
 			"format": "text",
 			"text":   text,
 		}
-		if budget := effectiveBudget(req); budget > 0 {
+		if budget := explicitBudget(ctx, req); budget > 0 {
 			if fitted, ok := fitWrappedTextJSON(envelope, budget); ok {
 				body = fitted
+			} else {
+				// Even an empty "text" value exceeds the caller's cap; emit
+				// the minimal truncated skeleton instead of the full untrimmed text.
+				envelope["text"] = ""
+				envelope[budgetTruncatedKey] = true
+				if minimal, err := json.Marshal(envelope); err == nil {
+					body = minimal
+				}
 			}
 		}
 		if len(body) == 0 {
@@ -778,7 +851,9 @@ func (s *Server) attachExplicitJSONCorrectnessSignals(ctx context.Context, res *
 		for _, fence := range excluded {
 			prefixes = append(prefixes, fence.Graph.RepoPrefix)
 		}
-		obj["incomplete"] = true
+		if _, taken := obj["incomplete"]; !taken {
+			obj["incomplete"] = true
+		}
 		if _, taken := obj["excluded_repositories"]; !taken {
 			obj["excluded_repositories"] = prefixes
 		}
@@ -803,6 +878,31 @@ func (s *Server) attachExplicitJSONCorrectnessSignals(ctx context.Context, res *
 		}
 	}
 	return out
+}
+
+// fitExplicitWrappedTextBudget re-fits a wrapped {"format":"text",...} JSON
+// response if post-handler decorators (warming, freshness, correctness signals)
+// pushed it past a caller-supplied max_bytes / max_tokens cap.
+func fitExplicitWrappedTextBudget(ctx context.Context, req mcp.CallToolRequest, res *mcp.CallToolResult) *mcp.CallToolResult {
+	if res == nil || res.IsError || !explicitJSONRequested(req) {
+		return res
+	}
+	budget := explicitBudget(ctx, req)
+	if budget <= 0 {
+		return res
+	}
+	text, ok := singleTextContent(res)
+	if !ok || len(text) <= budget {
+		return res
+	}
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(text), &fields); err != nil || fields == nil {
+		return res
+	}
+	if wrapped, ok := fitWrappedTextJSON(fields, budget); ok {
+		return rebuildTextResult(res, string(wrapped))
+	}
+	return res
 }
 
 // separateExplicitJSONDiagnostics moves ephemeral appended diagnostic text

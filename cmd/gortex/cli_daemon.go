@@ -61,14 +61,15 @@ type cliExecutor interface {
 // ModeMCP channel — the same warm graph the editor proxies hit, no cold
 // index. It pins the JSON wire format so per-tool decoding is stable.
 type daemonExecutor struct {
-	client         *daemon.Client
-	nextID         int
-	pinJSONDefault bool
+	client            *daemon.Client
+	nextID            int
+	pinJSONDefault    bool
+	defaultFormatMeta bool
 }
 
 func (d *daemonExecutor) CallTool(ctx context.Context, tool string, args map[string]any) (json.RawMessage, error) {
 	d.nextID++
-	frame, err := buildToolCallFrameWithDefault(d.nextID, tool, args, d.pinJSONDefault)
+	frame, err := buildToolCallFrameWithOptions(d.nextID, tool, args, d.pinJSONDefault, d.defaultFormatMeta)
 	if err != nil {
 		return nil, err
 	}
@@ -96,20 +97,30 @@ func buildToolCallFrame(id int, tool string, args map[string]any) ([]byte, error
 }
 
 func buildToolCallFrameWithDefault(id int, tool string, args map[string]any, pinJSON bool) ([]byte, error) {
+	return buildToolCallFrameWithOptions(id, tool, args, pinJSON, false)
+}
+
+func buildToolCallFrameWithOptions(id int, tool string, args map[string]any, pinJSON, defaultFormatMeta bool) ([]byte, error) {
 	if args == nil {
 		args = map[string]any{}
 	}
 	// Default to JSON, but honour a caller-provided format (e.g.
 	// mermaid / dot for diagram output) so the CLI can request the
 	// daemon's other renderers.
+	injectedDefault := false
 	if _, ok := args["format"]; pinJSON && !ok {
 		args["format"] = "json"
+		injectedDefault = true
+	}
+	params := map[string]any{"name": tool, "arguments": args}
+	if defaultFormatMeta || injectedDefault {
+		params["_meta"] = map[string]any{gortexmcp.MetaKeyDefaultFormat: true}
 	}
 	return json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
 		"method":  "tools/call",
-		"params":  map[string]any{"name": tool, "arguments": args},
+		"params":  params,
 	})
 }
 
@@ -210,10 +221,10 @@ func resolveExecutor(repoPath string) (cliExecutor, error) {
 // of daemon/client defaults; compact calls request facade-v1/hide. Neither path
 // changes the shared daemon or any other session.
 func resolveExecutorWithToolSurface(repoPath, tools, toolsMode string, diagnostics io.Writer) (cliExecutor, error) {
-	return resolveExecutorWithToolSurfaceAndPin(repoPath, tools, toolsMode, tools != gortexmcp.FacadeSurfaceVersion, diagnostics)
+	return resolveExecutorWithToolSurfaceAndMeta(repoPath, tools, toolsMode, false, diagnostics)
 }
 
-func resolveExecutorWithToolSurfaceAndPin(repoPath, tools, toolsMode string, pinJSON bool, diagnostics io.Writer) (cliExecutor, error) {
+func resolveExecutorWithToolSurfaceAndMeta(repoPath, tools, toolsMode string, defaultFormatMeta bool, diagnostics io.Writer) (cliExecutor, error) {
 	abs, err := filepath.Abs(repoPath)
 	if err != nil {
 		abs = repoPath
@@ -254,8 +265,9 @@ func resolveExecutorWithToolSurfaceAndPin(repoPath, tools, toolsMode string, pin
 		return nil, errors.New("retry shortly because the gortex daemon changed while resolving repository startup")
 	}
 	return &daemonExecutor{
-		client:         c,
-		pinJSONDefault: pinJSON,
+		client:            c,
+		pinJSONDefault:    tools != gortexmcp.FacadeSurfaceVersion,
+		defaultFormatMeta: defaultFormatMeta,
 	}, nil
 }
 
