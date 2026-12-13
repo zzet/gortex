@@ -2,10 +2,12 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -66,7 +68,10 @@ type CheckoutTextQuery struct {
 // nothing else in the daemon indexes that working copy, and the canonical
 // checkout's bytes describe a different tree.
 //
-//   - No coordinator holds the checkout, so no searcher exists for it.
+//   - No coordinator holds the checkout, and none is on its way back, so no
+//     searcher exists for it. A parked checkout, or one whose coordinator a
+//     park or an activation is bringing back, is waited for instead
+//     (coordinatorForText).
 //   - The checkout is routed, and its route names no working-tree layer. The
 //     view a caller reads in that window is the committed tree alone, and this
 //     root is free to hold edits that tree does not contain; answering would
@@ -77,9 +82,7 @@ func (l *CheckoutLifecycle) GrepCheckout(ctx context.Context, q CheckoutTextQuer
 	if l == nil || q.CheckoutID == "" || q.Query == "" {
 		return nil, false, nil
 	}
-	l.coordMu.Lock()
-	coordinator := l.coordinators[q.CheckoutID]
-	l.coordMu.Unlock()
+	coordinator := l.coordinatorForText(ctx, q.CheckoutID)
 	if coordinator == nil {
 		return nil, false, nil
 	}
@@ -91,6 +94,9 @@ func (l *CheckoutLifecycle) GrepCheckout(ctx context.Context, q CheckoutTextQuer
 		return nil, false, nil
 	}
 	searcher, err := coordinator.textSearcher(ctx)
+	if err == errCheckoutTextUnavailable {
+		return nil, false, nil
+	}
 	if err != nil {
 		return nil, true, err
 	}
@@ -98,6 +104,102 @@ func (l *CheckoutLifecycle) GrepCheckout(ctx context.Context, q CheckoutTextQuer
 		return searcher.GrepRegexp(q.Regexp, extractRegexLiterals(q.Query), "", q.Limit), true, nil
 	}
 	return searcher.Grep(q.Query, q.Limit), true, nil
+}
+
+// checkoutTextResumeWait bounds how long a text search waits for a parked
+// checkout's coordinator to come back before it reports that nothing serves
+// the checkout. Resuming an unchanged tree builds nothing (checkout_park.go),
+// so the wait normally ends well inside it.
+const checkoutTextResumeWait = 5 * time.Second
+
+// checkoutTextResumePoll is how often that wait looks at the registry.
+const checkoutTextResumePoll = 10 * time.Millisecond
+
+// coordinatorForText returns the coordinator that serves checkoutID's text
+// search, or nil when nothing will.
+//
+// Graph reads of a parked checkout are answered from its route, but its text
+// searcher sits in the restart slot with no coordinator to serve it, and a use
+// resumes the coordinator asynchronously (NoteCheckoutUse starts
+// ActivateCheckout and returns). A text search that is the first read after a
+// park would otherwise be refused while the resume it just started is still
+// running. So a checkout that is parked, being parked, or being activated is
+// waited for, up to checkoutTextResumeWait or the caller's deadline. A
+// checkout with no coordinator and nothing on the way is refused at once.
+//
+// The wait starts at most one activation of its own, for a parked record no
+// activation is consuming yet. An activation that ends without installing a
+// coordinator leaves the wait to run out rather than retrying it.
+//
+// A coordinator that came back holding its predecessor's searcher can adopt it
+// only once its first cycle has sampled the working tree
+// (adoptCheckoutText compares that fingerprint); searched before then, the
+// snapshot would be dropped and the whole index rebuilt. So the same bound
+// also covers that first sample. Running out of it there still answers, from
+// a fresh build.
+func (l *CheckoutLifecycle) coordinatorForText(ctx context.Context, checkoutID string) *CheckoutCoordinator {
+	coordinator, resume, coming := l.textCoordinatorState(checkoutID)
+	if coordinator == nil && !coming {
+		return nil
+	}
+	if coordinator != nil && !coordinator.awaitingTextAdoption() {
+		return coordinator
+	}
+	kicked := false
+	if resume {
+		kicked = true
+		l.ActivateCheckout(checkoutID, "text search on a parked checkout")
+	}
+	wait := l.textResumeWait
+	if wait <= 0 {
+		wait = checkoutTextResumeWait
+	}
+	deadline := time.NewTimer(wait)
+	defer deadline.Stop()
+	poll := time.NewTicker(checkoutTextResumePoll)
+	defer poll.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return coordinator
+		case <-deadline.C:
+			return coordinator
+		case <-poll.C:
+		}
+		coordinator, resume, coming = l.textCoordinatorState(checkoutID)
+		if coordinator == nil && !coming {
+			return nil
+		}
+		if coordinator != nil && !coordinator.awaitingTextAdoption() {
+			return coordinator
+		}
+		if resume && !kicked {
+			kicked = true
+			l.ActivateCheckout(checkoutID, "text search on a parked checkout")
+		}
+	}
+}
+
+// awaitingTextAdoption reports that this coordinator holds a predecessor's
+// searcher it cannot adopt yet, because no cycle has sampled its working tree.
+func (c *CheckoutCoordinator) awaitingTextAdoption() bool {
+	return c.textIncoming.Load() != nil && c.dirtyKey() == ""
+}
+
+// textCoordinatorState reads checkoutID's registered coordinator; when there
+// is none, coming reports that one is on its way back (a park in progress, a
+// parked record, an on-demand activation, or a started loop not installed
+// yet), and resume that a parked record has no activation consuming it.
+func (l *CheckoutLifecycle) textCoordinatorState(checkoutID string) (coordinator *CheckoutCoordinator, resume, coming bool) {
+	l.coordMu.Lock()
+	defer l.coordMu.Unlock()
+	if coordinator = l.coordinators[checkoutID]; coordinator != nil || l.coordinatorClosing {
+		return coordinator, false, false
+	}
+	_, parked := l.parked[checkoutID]
+	_, activating := l.coordinatorActivating[checkoutID]
+	coming = parked || l.parking[checkoutID] != nil || activating || l.runningLocked(checkoutID)
+	return nil, parked && !activating, coming
 }
 
 // routeDescribesTheWorkingCopy reports whether some routed layer of this
@@ -137,23 +239,36 @@ func (c *CheckoutCoordinator) routeDescribesTheWorkingCopy(ctx context.Context) 
 // patched path by path. Every other key change is a patch.
 const (
 	// textRebuildFirstUse: the coordinator has no searcher yet.
-	textRebuildFirstUse = "first_use"
+	textRebuildFirstUse = viewmetrics.CheckoutRebuildFirstUse
 	// textRebuildNoRoute: the checkout has no route, or its route names no
 	// working-tree layer, so there is no manifest to diff against.
 	textRebuildNoRoute = "no_route"
-	// textRebuildCommitMoved: the route's commit generation is not the one
-	// the searcher was built over. Committed paths are not in any
-	// working-tree manifest, so nothing short of a rebuild says which of
-	// them moved.
-	textRebuildCommitMoved = "commit_moved"
+	// textRebuildCommitMoved: the route's commit generation changed and the
+	// two committed and dirty layers cannot prove a common patch basis.
+	textRebuildCommitMoved = viewmetrics.CheckoutRebuildCommitMoved
+	// textRebuildCommitMovedLarge: the proved patch can touch too much of
+	// the checkout to favor reusing the searcher.
+	textRebuildCommitMovedLarge = viewmetrics.CheckoutRebuildCommitMovedLarge
+	// textRebuildCommitMovedAlias: some postings may depend on the target of
+	// an admitted alias, whose bytes can move without changing the alias path.
+	textRebuildCommitMovedAlias = viewmetrics.CheckoutRebuildCommitMovedAlias
 	// textRebuildNoManifest: the routed working-tree chain, or the one the
 	// searcher was built over, has no resolvable input manifest.
-	textRebuildNoManifest = "no_manifest"
+	textRebuildNoManifest = viewmetrics.CheckoutRebuildNoManifest
 )
+
+// Small moves always qualify when their possible changed-path set is proved.
+// On larger corpora, allow patching up to one quarter of committed paths.
+const textCommitPatchMinimumLimit = 50
 
 // textRouteAttempts bounds how often textSearcher re-reads a route that moved
 // while its generations were being pinned, the materializer's own retry.
 const textRouteAttempts = 4
+
+var (
+	errTextRouteChanged        = errors.New("checkout route or cached searcher changed during text preparation")
+	errCheckoutTextUnavailable = errors.New("checkout text became unavailable during search preparation")
+)
 
 // checkoutTextState is what the checkout's searcher was last built or patched
 // to describe. It lives under textMu with the searcher itself.
@@ -163,18 +278,18 @@ type checkoutTextState struct {
 	routed bool
 	commit int64
 	dirty  int64
+	epoch  int64
+	// servingRoute is the exact publication a replacement may adopt.
+	servingRoute store_sqlite.CheckoutRoute
 	// corpus is the repo-relative path set the searcher indexes.
 	corpus textCorpusSet
-	// commitSide caches the commit side of the corpus — the base inventory
-	// with the commit generation's claims folded in — for commitSideFor,
-	// the commit generation it was composed over. It is reused for as long
-	// as the route names that commit generation.
-	commitSide    map[string]struct{}
-	commitSideFor int64
+	// commitSide caches the last commit-side inventory read. The serving
+	// corpus separately retains the commit claims used by its searcher.
+	commitSide textCommitCorpus
 	// manifest is the resolved input manifest of the routed working-tree
 	// chain the searcher describes; hasManifest is false when there was
 	// none to resolve, which forces the next change to a rebuild.
-	manifest    map[string]store_sqlite.InputManifestEntry
+	manifest    resolvedManifest
 	hasManifest bool
 
 	// claims caches the file claims of the generations in the routed stack
@@ -182,6 +297,9 @@ type checkoutTextState struct {
 	claims map[int64][]textClaim
 
 	stats checkoutTextStats
+	// An in-progress full build owns this token. Only that builder closes
+	// it, and waiters observe completion outside textMu.
+	buildDone chan struct{}
 
 	// skipPatch is a test seam: a path it reports is left out of a patch,
 	// which is how a test proves the delta-equals-rebuild check can fail.
@@ -224,49 +342,64 @@ func (c *CheckoutCoordinator) textSearchStats() checkoutTextStats {
 // manifest the searcher was last brought to, and every path whose admitted
 // input changed — plus every path that entered or left the corpus — is
 // re-read (trigram.Searcher.Update) or dropped (Remove). A rebuild over the
-// whole corpus happens only when there is nothing to diff: the first use, a
-// route with no working-tree layer, a commit generation that moved, or a
-// chain without a resolvable manifest (textRebuild*).
+// whole corpus happens on first use, when evidence is missing, or when a
+// commit move's change set is too large to patch (textRebuild*).
 //
 // The route is part of the key because the cycle records a new fingerprint
 // before it builds: a search in between keeps the published state it has, and
 // the publication that follows changes the key and brings the patch.
 //
-// The lock is held across the update on purpose, the way the per-repository
-// searcher does it: a burst of concurrent searches on one checkout collapses
-// into a single build instead of several racing ones, each paying full corpus
-// memory. A search already running against the searcher when a patch lands
-// sees each file either before or after it; every candidate line is verified
-// against the bytes on disk, as it always was.
+// Patches are serialized under textMu. Full rebuilds reserve one flight per
+// checkout and run outside the lock. A search already running against the
+// searcher when a patch lands sees each file either before or after it, and
+// every candidate line is verified against the bytes on disk.
 func (c *CheckoutCoordinator) textSearcher(ctx context.Context) (*trigram.Searcher, error) {
+	for attempt := range textRouteAttempts {
+		searcher, err := c.textSearcherAttempt(ctx, attempt > 0, trigram.Build)
+		if err != errTextRouteChanged {
+			return searcher, err
+		}
+	}
+	return nil, fmt.Errorf("indexer: prepare text searcher for checkout %q: %w", c.checkoutID, errTextRouteChanged)
+}
+
+func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry bool, build func(string, []string) *trigram.Searcher) (*trigram.Searcher, error) {
 	fingerprint := c.dirtyKey()
 	route, routed, lease, err := c.pinTextRoute(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer lease.Release()
+	if retry && (!routed || route.DirtyGenerationID <= 0) {
+		return nil, errCheckoutTextUnavailable
+	}
 	key := fingerprint
 	if routed {
 		key = fmt.Sprintf("%s|%d|%d", fingerprint, route.CommitGenerationID, route.DirtyGenerationID)
 	}
 
 	c.textMu.Lock()
-	defer c.textMu.Unlock()
 	if c.textIndex != nil && c.textKey == key {
+		searcher := c.textIndex
+		c.textMu.Unlock()
+		return searcher, nil
+	}
+	if done := c.textState.buildDone; done != nil {
+		return nil, c.waitCheckoutTextBuild(ctx, done)
+	}
+	defer c.textMu.Unlock()
+	if c.textIndex == nil && c.adoptCheckoutText(ctx, route, fingerprint, key) {
 		return c.textIndex, nil
 	}
-	if c.textIndex != nil {
-		// A cached index keyed to a tree that has moved: the working copy was
-		// edited under it, which is the only thing that invalidates one.
-		viewmetrics.Count(viewmetrics.CheckoutSearcherInvalidatedTotal)
-	}
-
 	chain := c.textChain(ctx, route, routed)
 	corpus, err := c.textCorpus(ctx, route, routed, chain)
 	if err != nil {
 		return nil, err
 	}
 	manifest, hasManifest := c.textChainManifest(ctx, chain)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	state := &c.textState
 	reason := ""
@@ -275,60 +408,188 @@ func (c *CheckoutCoordinator) textSearcher(ctx context.Context) (*trigram.Search
 		reason = textRebuildFirstUse
 	case !routed || route.DirtyGenerationID <= 0:
 		reason = textRebuildNoRoute
-	case !state.routed || state.commit != route.CommitGenerationID:
-		reason = textRebuildCommitMoved
+	case state.commit != route.CommitGenerationID && c.textIndex.HasPathAliases():
+		reason = textRebuildCommitMovedAlias
 	case !hasManifest || !state.hasManifest:
 		reason = textRebuildNoManifest
+	}
+	var changed map[string]struct{}
+	var rebuildPaths []string
+	if reason == "" {
+		changed = textChangedPaths(state, corpus, manifest)
+		if !state.routed || state.commit != route.CommitGenerationID {
+			proven := c.canPatchTextCommit(state, corpus, manifest)
+			var delta []LayerPathChange
+			oldTree, newTree := state.corpus.commit.tree, corpus.commit.tree
+			comparedTrees := proven && oldTree != newTree
+			if comparedTrees {
+				// The new route lease stays live. The serving corpus retained
+				// the old claims and immutable tree OID even if it was retired.
+				oldSearcher, oldKey, oldEpoch := c.textIndex, c.textKey, state.epoch
+				c.textMu.Unlock()
+				delta, err = diffTreeChanges(ctx, c.root, oldTree, newTree)
+				c.textMu.Lock()
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				current, found, routeErr := c.catalog.GetCheckoutRoute(ctx, c.checkoutID)
+				if routeErr != nil {
+					return nil, routeErr
+				}
+				if c.textIndex == nil || !found || current.DirtyGenerationID <= 0 {
+					return nil, errCheckoutTextUnavailable
+				}
+				if current != route || c.dirtyKey() != fingerprint || c.textIndex != oldSearcher || c.textKey != oldKey || state.epoch != oldEpoch || state.buildDone != nil {
+					return nil, errTextRouteChanged
+				}
+				if c.store.AtGeneration(0).PayloadInputRevision() != corpus.commit.baseRevision {
+					state.commitSide = textCommitCorpus{}
+					return nil, errTextRouteChanged
+				}
+				proven = err == nil
+			}
+			if !proven {
+				reason = textRebuildCommitMoved
+			} else {
+				addTextCommitChanges(state.corpus, corpus, delta, changed)
+				if len(changed) > max(textCommitPatchMinimumLimit, len(corpus.commit.paths)/4) {
+					reason = textRebuildCommitMovedLarge
+				}
+			}
+			if comparedTrees {
+				if reason != "" {
+					rebuildPaths = corpus.paths()
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	var rebuilt *trigram.Searcher
+	if reason != "" {
+		if !routed || route.DirtyGenerationID <= 0 {
+			return nil, errCheckoutTextUnavailable
+		}
+		if rebuildPaths == nil {
+			rebuildPaths = corpus.paths()
+		}
+		rebuilt, err = c.buildCheckoutText(ctx, route, fingerprint, corpus.commit.baseRevision, rebuildPaths, build)
+		if err != nil {
+			return nil, err
+		}
+		// Serialize the final install with Cancel's coordinator revocation.
+		// The ordinary cache-hit and incremental paths do not take this lock.
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.sourceMutationsClosing || c.lifetimeContext().Err() != nil {
+			return nil, errCheckoutTextUnavailable
+		}
+		if c.dirtyFingerprint != fingerprint {
+			return nil, errTextRouteChanged
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if c.textIndex != nil {
+		viewmetrics.Count(viewmetrics.CheckoutSearcherInvalidatedTotal)
 	}
 	if state.stats.Rebuilds == nil {
 		state.stats.Rebuilds = map[string]int{}
 	}
 	if reason != "" {
-		paths := corpus.paths()
-		c.textIndex = trigram.Build(c.root, paths)
+		c.textIndex = rebuilt
 		viewmetrics.Count(viewmetrics.CheckoutSearcherBuiltTotal)
+		viewmetrics.Count(viewmetrics.CheckoutSearcherRebuildTotal, reason)
 		state.stats.Rebuilds[reason]++
-		state.stats.Last, state.stats.LastPaths = reason, len(paths)
+		state.stats.Last, state.stats.LastPaths = reason, len(rebuildPaths)
 	} else {
-		updated, removed := c.patchTextSearcher(state, corpus, manifest)
+		updated, removed := c.patchTextSearcher(state, corpus, changed)
 		state.stats.Patches++
 		state.stats.PathsUpdated += updated
 		state.stats.PathsRemoved += removed
 		state.stats.Last, state.stats.LastPaths = "patch", updated+removed
 	}
 	state.routed = routed
-	state.commit, state.dirty = route.CommitGenerationID, route.DirtyGenerationID
+	state.commit, state.dirty, state.epoch = route.CommitGenerationID, route.DirtyGenerationID, route.RouteEpoch
+	state.servingRoute = route
 	state.corpus = corpus
 	state.manifest, state.hasManifest = manifest, hasManifest
 	c.textKey = key
 	return c.textIndex, nil
 }
 
-// patchTextSearcher brings the cached searcher from state to (corpus,
-// manifest): every path whose resolved manifest entry differs between the two,
-// and every path that entered or left the corpus, is re-read when the new
-// corpus holds it and dropped when it does not. It returns how many paths it
-// re-read and dropped.
-//
-// It runs only when the commit generation has not moved (a moved one is a
-// rebuild), so both corpora share one commit side and membership can differ
-// only at a path some working-tree generation claims; and a path in neither
-// manifest is in its committed state on both sides, so its bytes on disk are
-// the ones the searcher already holds. The work is O(dirty paths), whatever
-// the size of the checkout.
-func (c *CheckoutCoordinator) patchTextSearcher(
-	state *checkoutTextState,
-	corpus textCorpusSet,
-	manifest map[string]store_sqlite.InputManifestEntry,
-) (updated, removed int) {
+// waitCheckoutTextBuild releases textMu before waiting on a selected build.
+func (c *CheckoutCoordinator) waitCheckoutTextBuild(ctx context.Context, done <-chan struct{}) error {
+	c.textMu.Unlock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.lifetimeContext().Done():
+		return errCheckoutTextUnavailable
+	case <-done:
+		return errTextRouteChanged
+	}
+}
+
+// buildCheckoutText holds textMu on entry and return. The caller retains its
+// route lease throughout construction and publication.
+func (c *CheckoutCoordinator) buildCheckoutText(ctx context.Context, route store_sqlite.CheckoutRoute, fingerprint string, revision store_sqlite.PayloadInputRevision, paths []string, build func(string, []string) *trigram.Searcher) (*trigram.Searcher, error) {
+	if c.lifetimeContext().Err() != nil {
+		return nil, errCheckoutTextUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	state := &c.textState
+	done := make(chan struct{})
+	state.buildDone = done
+	defer func() {
+		if state.buildDone == done {
+			state.buildDone = nil
+		}
+		close(done)
+	}()
+	previous, key, epoch := c.textIndex, c.textKey, state.epoch
+	built := func() *trigram.Searcher {
+		c.textMu.Unlock()
+		defer c.textMu.Lock()
+		return build(c.root, paths)
+	}()
+	if c.lifetimeContext().Err() != nil || state.buildDone != done {
+		return nil, errCheckoutTextUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	current, found, err := c.catalog.GetCheckoutRoute(ctx, c.checkoutID)
+	if err != nil {
+		return nil, err
+	}
+	if !found || current.DirtyGenerationID <= 0 {
+		return nil, errCheckoutTextUnavailable
+	}
+	if current != route || c.dirtyKey() != fingerprint || c.textIndex != previous || c.textKey != key || state.epoch != epoch {
+		return nil, errTextRouteChanged
+	}
+	if c.store.AtGeneration(0).PayloadInputRevision() != revision {
+		state.commitSide = textCommitCorpus{}
+		return nil, errTextRouteChanged
+	}
+	return built, nil
+}
+
+// textChangedPaths finds differences in the resolved dirty input and claims.
+func textChangedPaths(state *checkoutTextState, corpus textCorpusSet, manifest resolvedManifest) map[string]struct{} {
 	changed := map[string]struct{}{}
-	for p, next := range manifest {
-		if prev, ok := state.manifest[p]; !ok || !manifestEntriesEqual(prev, next) {
+	for p, next := range manifest.entries {
+		if prev, ok := state.manifest.entries[p]; !ok || !manifestEntriesEqual(prev, next) {
 			changed[p] = struct{}{}
 		}
 	}
-	for p := range state.manifest {
-		if _, ok := manifest[p]; !ok {
+	for p := range state.manifest.entries {
+		if _, ok := manifest.entries[p]; !ok {
 			changed[p] = struct{}{}
 		}
 	}
@@ -342,6 +603,41 @@ func (c *CheckoutCoordinator) patchTextSearcher(
 			changed[p] = struct{}{}
 		}
 	}
+	return changed
+}
+
+func (c *CheckoutCoordinator) canPatchTextCommit(state *checkoutTextState, corpus textCorpusSet, manifest resolvedManifest) bool {
+	previous, next := state.corpus.commit, corpus.commit
+	if !previous.stableBase || !next.stableBase || previous.baseRevision != next.baseRevision || previous.lineage != next.lineage {
+		return false
+	}
+	// A dirty policy includes the HEAD tree. Bind each persisted manifest to
+	// that tree under the same current policy before comparing their entries.
+	oldPolicy, newPolicy := previous.lineage, next.lineage
+	oldPolicy.TreeOID, newPolicy.TreeOID = previous.tree, next.tree
+	return state.manifest.policy == c.builder.dirtyManifestPolicyDigest(oldPolicy) && manifest.policy == c.builder.dirtyManifestPolicyDigest(newPolicy)
+}
+
+// addTextCommitChanges uses the exact Git tree delta for bytes and the file
+// claims for corpus membership. A changed path can produce no graph payload.
+func addTextCommitChanges(previous, next textCorpusSet, delta []LayerPathChange, changed map[string]struct{}) {
+	for _, change := range delta {
+		if previous.has(change.Path) || next.has(change.Path) {
+			changed[change.Path] = struct{}{}
+		}
+	}
+	for _, claims := range [][]textClaim{previous.commit.claims, next.commit.claims} {
+		for _, claim := range claims {
+			if previous.has(claim.rel) != next.has(claim.rel) {
+				changed[claim.rel] = struct{}{}
+			}
+		}
+	}
+}
+
+// patchTextSearcher reloads changed paths still in the corpus and removes
+// paths that left it. The caller has proved the complete changed-path set.
+func (c *CheckoutCoordinator) patchTextSearcher(state *checkoutTextState, corpus textCorpusSet, changed map[string]struct{}) (updated, removed int) {
 	for _, p := range sortedTextPaths(changed) {
 		if state.skipPatch != nil && state.skipPatch(p) {
 			continue
@@ -364,8 +660,20 @@ func (c *CheckoutCoordinator) patchTextSearcher(
 // working-tree chain's claims over it, true for a path a generation puts in
 // and false for one it takes out. The newest claim on a path wins.
 type textCorpusSet struct {
-	commit map[string]struct{}
+	commit textCommitCorpus
 	dirty  map[string]bool
+}
+
+// textCommitCorpus owns the exact folded inventory and its patch evidence.
+// The evidence can outlive the generation whose immutable claims it copied.
+type textCommitCorpus struct {
+	generation   int64
+	paths        map[string]struct{}
+	claims       []textClaim
+	lineage      GenerationIdentity
+	tree         string
+	baseRevision store_sqlite.PayloadInputRevision
+	stableBase   bool
 }
 
 // has reports whether the corpus holds rel.
@@ -373,21 +681,21 @@ func (s textCorpusSet) has(rel string) bool {
 	if present, claimed := s.dirty[rel]; claimed {
 		return present
 	}
-	_, held := s.commit[rel]
+	_, held := s.commit.paths[rel]
 	return held
 }
 
 // paths lists the corpus in ascending order.
 func (s textCorpusSet) paths() []string {
-	out := make([]string, 0, len(s.commit)+len(s.dirty))
-	for rel := range s.commit {
+	out := make([]string, 0, len(s.commit.paths)+len(s.dirty))
+	for rel := range s.commit.paths {
 		if present, claimed := s.dirty[rel]; claimed && !present {
 			continue
 		}
 		out = append(out, rel)
 	}
 	for rel, present := range s.dirty {
-		if _, held := s.commit[rel]; present && !held {
+		if _, held := s.commit.paths[rel]; present && !held {
 			out = append(out, rel)
 		}
 	}
@@ -451,23 +759,23 @@ func (c *CheckoutCoordinator) textChain(ctx context.Context, route store_sqlite.
 // version, or under another policy. Unlike loadDirtyChainManifest it does not
 // refuse a chain whose closure was truncated: that decides whether a build may
 // stack on the chain, not which bytes the working copy holds.
-func (c *CheckoutCoordinator) textChainManifest(ctx context.Context, chain []int64) (map[string]store_sqlite.InputManifestEntry, bool) {
+func (c *CheckoutCoordinator) textChainManifest(ctx context.Context, chain []int64) (resolvedManifest, bool) {
 	if len(chain) == 0 {
-		return nil, false
+		return resolvedManifest{}, false
 	}
 	links := make([]chainManifestLink, 0, len(chain))
 	for _, generationID := range chain {
 		meta, entries, found, err := c.store.AtGeneration(generationID).InputManifest(ctx)
 		if err != nil {
-			return nil, false
+			return resolvedManifest{}, false
 		}
 		links = append(links, chainManifestLink{Meta: meta, Entries: entries, OK: found})
 	}
 	resolved, reason := resolveChainLinks(links...)
 	if reason != "" {
-		return nil, false
+		return resolvedManifest{}, false
 	}
-	return resolved.entries, true
+	return resolved, true
 }
 
 // noteDirtyFingerprint records the working tree the cycle just sampled.
@@ -496,6 +804,21 @@ func (c *CheckoutCoordinator) dirtyKey() string {
 // stops, so the searcher lives exactly as long as the checkout it describes.
 func (c *CheckoutCoordinator) releaseTextSearcher() {
 	c.textMu.Lock()
+	c.textIncoming.Store(nil)
+	state := &c.textState
+	if destination := c.textDestination.Swap(nil); destination != nil &&
+		c.textIndex != nil && state.buildDone == nil &&
+		graphview.RouteReady(state.servingRoute) && state.servingRoute.GraphID == destination.owner.primary.GraphID {
+		destination.snapshot.Store(&checkoutTextSnapshot{
+			index:       c.textIndex,
+			key:         c.textKey,
+			route:       state.servingRoute,
+			corpus:      state.corpus,
+			manifest:    state.manifest,
+			hasManifest: state.hasManifest,
+			configHash:  c.configHash,
+		})
+	}
 	c.textIndex = nil
 	c.textKey = ""
 	stats, skip := c.textState.stats, c.textState.skipPatch
@@ -530,25 +853,47 @@ func (c *CheckoutCoordinator) releaseTextSearcher() {
 func (c *CheckoutCoordinator) textCorpus(ctx context.Context, route store_sqlite.CheckoutRoute, routed bool, chain []int64) (textCorpusSet, error) {
 	state := &c.textState
 	commit := state.commitSide
-	if !routed || route.CommitGenerationID <= 0 || state.commitSideFor != route.CommitGenerationID || commit == nil {
-		rows, err := c.store.AtGeneration(0).FileMetasForRepo(c.repoPrefix)
+	if !routed || route.CommitGenerationID <= 0 || commit.generation != route.CommitGenerationID {
+		base := c.store.AtGeneration(0)
+		revision := base.PayloadInputRevision()
+		rows, err := base.FileMetasForRepoContext(ctx, c.repoPrefix)
 		if err != nil {
 			return textCorpusSet{}, fmt.Errorf("indexer: read the base file inventory of %q: %w", c.repoPrefix, err)
 		}
-		commit = make(map[string]struct{}, len(rows))
+		commit = textCommitCorpus{paths: make(map[string]struct{}, len(rows)), baseRevision: revision}
 		for _, row := range rows {
 			if rel, owned := builderRelPath(c.repoPrefix, row.FilePath); owned {
-				commit[rel] = struct{}{}
+				commit.paths[rel] = struct{}{}
 			}
 		}
-		state.commitSide, state.commitSideFor = nil, 0
+		state.commitSide = textCommitCorpus{}
 		if routed && route.CommitGenerationID > 0 {
 			claims, err := c.cachedLayerClaims(ctx, route.CommitGenerationID, nil)
 			if err != nil {
 				return textCorpusSet{}, err
 			}
-			foldTextClaims(commit, claims)
-			state.commitSide, state.commitSideFor = commit, route.CommitGenerationID
+			commit.generation = route.CommitGenerationID
+			commit.claims = claims
+			foldTextClaims(commit.paths, claims)
+			row, found, err := c.catalog.GetViewGeneration(ctx, commit.generation)
+			if err != nil {
+				return textCorpusSet{}, fmt.Errorf("indexer: read text corpus generation %d: %w", commit.generation, err)
+			}
+			if found && row.GraphID == route.GraphID && row.OwnerKind == checkoutLayerOwnerKind && row.GenerationKind == CommitLayerGenerationKind &&
+				servableGeneration(row.State) && validGitOID(row.TreeOID) && validGitOID(row.LowerViewFingerprint) && row.DependencyRevision != "" {
+				commit.tree = row.TreeOID
+				commit.lineage = GenerationIdentity{
+					GraphID:              row.GraphID,
+					BaseGenerationID:     row.BaseGenerationID,
+					LowerViewFingerprint: row.LowerViewFingerprint,
+					ConfigHash:           row.ConfigHash,
+					ExtractorVersions:    row.ExtractorVersions,
+					ResolverVersion:      row.ResolverVersion,
+					DependencyRevision:   row.DependencyRevision,
+				}
+				commit.stableBase = base.PayloadInputRevision() == revision
+			}
+			state.commitSide = commit
 		}
 	}
 	dirty := map[string]bool{}
