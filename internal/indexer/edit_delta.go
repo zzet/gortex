@@ -1210,15 +1210,8 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		out.DeclarationDiff = measureDeclarationDiff(dw, fixedPaths)
 		lap("declaration_diff")
 	}
-	extracted := make(map[string]struct{}, len(fixed)+len(out.SharedRowEmitters))
-	for p := range fixed {
-		extracted[p] = struct{}{}
-	}
-	for _, rel := range append(append([]string(nil), out.SharedRowEmitters...), out.Dependents...) {
-		extracted[builderGraphPath(req.RepoPrefix, rel)] = struct{}{}
-	}
-	if err := editDeltaResolverRowFTS(idx, handle, payload.Nodes, extracted); err != nil {
-		return nil, fmt.Errorf("indexer: write resolver-minted symbol documents: %w", err)
+	if err := editDeltaResolverRowFTS(idx, handle, payload.Nodes, dw.WrittenSymbolFTS()); err != nil {
+		return nil, fmt.Errorf("indexer: write missing symbol documents: %w", err)
 	}
 	lap("write_fts")
 	// The generation's own freshness provenance: the sample's HEAD and dirty
@@ -1461,21 +1454,22 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	return out, nil
 }
 
-// editDeltaResolverRowFTS writes the symbol search document of every row the
-// delta carries that no file it re-derived extracted — the dependency, module
-// and external-call rows the resolver mints. The per-save engine writes
-// documents only for the rows it extracts from a file, while a whole index
-// writes one for every node it searches, minted rows included; without this a
-// row the delta introduces (the dependency stub a deleted package's importers
-// now bind to, say) is served with no document. extracted holds the graph
-// paths the engine re-derived from source.
-func editDeltaResolverRowFTS(idx *Indexer, handle *store_sqlite.Store, nodes []*graph.Node, extracted map[string]struct{}) error {
+// editDeltaResolverRowFTS writes the symbol search document of every searchable
+// node the delta carries whose document was not already written to the sidecar
+// during the per-save pass — resolver-minted dependency/module/external rows as
+// well as non-AST rows attached to an edited file (such as generated contract
+// routes). The per-save engine writes documents only for the rows it extracts
+// from a file, while a whole index writes one for every searchable node;
+// without this a row carried by the delta (and masked in lower layers) is
+// served with no search document. written holds the node IDs already written
+// through the delta's FTS sidecar.
+func editDeltaResolverRowFTS(idx *Indexer, handle *store_sqlite.Store, nodes []*graph.Node, written map[string]struct{}) error {
 	var items []graph.SymbolFTSItem
 	for _, node := range nodes {
 		if node == nil || !idx.shouldIndexForSearch(node) {
 			continue
 		}
-		if _, fromSource := extracted[node.FilePath]; fromSource {
+		if _, ok := written[node.ID]; ok {
 			continue
 		}
 		items = append(items, graph.SymbolFTSItem{NodeID: node.ID, Tokens: ftsTokensFor(node, idx.projectName)})

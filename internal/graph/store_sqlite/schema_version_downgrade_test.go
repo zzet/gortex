@@ -147,16 +147,22 @@ func TestSchemaDowngradeProbeInputs(t *testing.T) {
 			path := filepath.Join(t.TempDir(), name)
 			db := futureSchemaFixture(t, path, "wal")
 			inputs := []string{path, schemaFixtureURI(t, path, "mode=rw&immutable=1&_pragma=user_version(1)")}
+			// Stay on the fixture's volume so relative URI coverage runs on
+			// Windows when the checkout and %TEMP% live on different drives.
+			t.Chdir(t.TempDir())
 			cwd, err := os.Getwd()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if relative, err := filepath.Rel(cwd, path); err == nil {
-				escaped := (&url.URL{Path: filepath.ToSlash(relative)}).EscapedPath()
-				inputs = append(inputs, "file:"+escaped+"?mode=rw")
-			} else if runtime.GOOS != "windows" {
+			relative, err := filepath.Rel(cwd, path)
+			if err != nil {
 				t.Fatalf("relative fixture URI: %v", err)
 			}
+			if filepath.IsAbs(relative) {
+				t.Fatalf("expected relative path, got %q", relative)
+			}
+			escaped := (&url.URL{Path: filepath.ToSlash(relative)}).EscapedPath()
+			inputs = append(inputs, "file:"+escaped+"?mode=rw")
 			for _, input := range inputs {
 				store, err := Open(input, WithRebuild())
 				if store != nil {
