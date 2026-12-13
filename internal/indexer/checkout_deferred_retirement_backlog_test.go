@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -145,6 +146,9 @@ func TestRetirementBacklogAccountingDifferentiatesDebtShapes(t *testing.T) {
 	lc.coordMu.Lock()
 	lc.owed[smallSup] = struct{}{}
 	lc.owed[denseSup] = struct{}{}
+	lc.owed[failedGen] = struct{}{}
+	lc.owed[emptyGen] = struct{}{}
+	lc.owed[partGen] = struct{}{}
 	lc.owed[pinnedParent] = struct{}{}
 	lc.coordMu.Unlock()
 
@@ -182,6 +186,10 @@ func TestRetirementBacklogAccountingDifferentiatesDebtShapes(t *testing.T) {
 		require.Equal(t, 1, got.GraphEmptyGenerations)
 		require.Equal(t, 0, got.UnknownGenerations)
 		require.Equal(t, string(store_sqlite.PayloadCostKnown), got.Accounting)
+		require.Equal(t, string(store_sqlite.PayloadCostKnown), got.SplitAccounting)
+		require.Empty(t, got.AccountingError)
+		require.NotNil(t, got.EligibleDebt)
+		require.NotNil(t, got.ParkedDebt)
 		require.Equal(t, wantEligibleSource+wantParkedSource, got.SourceBytes)
 		require.Equal(t, got.SourceBytes, got.BytesEstimate)
 		require.Equal(t, wantEligibleNodes+wantParkedNodes, got.Nodes)
@@ -216,80 +224,149 @@ func TestRetirementBacklogAccountingDifferentiatesDebtShapes(t *testing.T) {
 	require.Greater(t, pairCosts.Costs[denseSup].IndexedBytesEstimate, pairCosts.Costs[smallSup].IndexedBytesEstimate)
 	require.Zero(t, pairCosts.Costs[failedGen].SourceBytes)
 	require.Positive(t, pairCosts.Costs[failedGen].IndexedBytesEstimate)
+}
 
-	// Reopening the store with row counters disabled proves unknown accounting is never labelled empty.
-	require.NoError(t, store.Close())
-	t.Setenv("GORTEX_SQLITE_ROW_COUNTERS", "0")
-	reopened, err := store_sqlite.Open(path)
+func TestViewsHealthDegradesBacklogOnCostLookupError(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	dbPath := filepath.Join(t.TempDir(), "backlog-degrade.sqlite")
+	store, err := store_sqlite.Open(dbPath)
 	require.NoError(t, err)
-	defer func() { _ = reopened.Close() }()
-	unknownLC := newGenerationRetirementLifecycle(reopened, now)
-	unknownBacklog, err := unknownLC.RetirementBacklog(ctx)
+	defer func() { _ = store.Close() }()
+	require.NoError(t, store.EnsureRowCounters(ctx))
+
+	failedGen := seedBacklogTestGeneration(t, store, "degrade-failed", 0, 0, 5, 8, false, store_sqlite.ViewGenerationFailed)
+	readyGen := seedBacklogTestGeneration(t, store, "degrade-ready", 0, 4096, 3, 4, true, store_sqlite.ViewGenerationReady)
+	_ = readyGen
+
+	lc := newGenerationRetirementLifecycle(store, now)
+	lc.owed[failedGen] = struct{}{}
+
+	// Deadline exceeded on cost lookup degrades to unknown + bounded error reason.
+	rows, err := lc.listAllViewGenerations(ctx)
 	require.NoError(t, err)
-	// Durable debt on disk: failedGen, emptyGen, and partGen.
-	require.Equal(t, 3, unknownBacklog.Generations)
-	require.Equal(t, 1, unknownBacklog.Retiring)
-	require.Equal(t, string(store_sqlite.PayloadCostUnknown), unknownBacklog.Accounting)
-	require.Equal(t, 3, unknownBacklog.UnknownGenerations)
-	require.Equal(t, 0, unknownBacklog.GraphEmptyGenerations)
-	require.Equal(t, int64(2048), unknownBacklog.SourceBytes)
-	require.Equal(t, int64(2048), unknownBacklog.BytesEstimate)
-	require.Zero(t, unknownBacklog.Nodes)
-	require.Zero(t, unknownBacklog.Edges)
-	require.Zero(t, unknownBacklog.IndexedBytesEstimate)
+	expiredCtx, cancelExpired := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancelExpired()
+	degradedDeadline := lc.retirementBacklogFrom(expiredCtx, rows, now)
+	require.Equal(t, 1, degradedDeadline.Generations)
+	require.Equal(t, 1, degradedDeadline.Eligible)
+	require.Equal(t, string(store_sqlite.PayloadCostUnknown), degradedDeadline.Accounting)
+	require.Equal(t, "deadline_exceeded", degradedDeadline.AccountingError)
+	require.Equal(t, 1, degradedDeadline.UnknownGenerations)
+	require.Zero(t, degradedDeadline.Nodes)
+	require.Zero(t, degradedDeadline.Edges)
+	require.Zero(t, degradedDeadline.IndexedBytesEstimate)
+	require.NotNil(t, degradedDeadline.EligibleDebt)
+	require.Equal(t, string(store_sqlite.PayloadCostUnknown), degradedDeadline.EligibleDebt.Accounting)
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	degradedCancel := lc.retirementBacklogFrom(canceledCtx, rows, now)
+	require.Equal(t, string(store_sqlite.PayloadCostUnknown), degradedCancel.Accounting)
+	require.Equal(t, "canceled", degradedCancel.AccountingError)
+
+	// End-to-end ViewsHealth: even if GenerationPayloadCosts returns a query/scan error,
+	// ViewsHealth must keep the full census instead of dropping the views block.
+	rawDB, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
+	require.NoError(t, err)
+	defer func() { _ = rawDB.Close() }()
+	_, err = rawDB.ExecContext(ctx, `UPDATE generation_row_counts SET nodes = 'corrupt' WHERE view_gen = ?`, failedGen)
+	require.NoError(t, err)
+	health, err := lc.ViewsHealth(ctx)
+	require.NoError(t, err, "cost-lookup failure must degrade backlog rather than dropping ViewsHealth")
+	require.Equal(t, 1, health.Generations[string(store_sqlite.ViewGenerationReady)])
+	require.Equal(t, 1, health.Generations[string(store_sqlite.ViewGenerationFailed)])
+	require.NotNil(t, health.RetirementBacklog)
+	require.Equal(t, 1, health.RetirementBacklog.Generations)
+	require.Equal(t, string(store_sqlite.PayloadCostUnknown), health.RetirementBacklog.Accounting)
+	require.Equal(t, "cost_lookup_failed", health.RetirementBacklog.AccountingError)
+	require.Equal(t, 1, health.RetirementBacklog.UnknownGenerations)
 }
 
 func TestRetirementBacklogRestartAndPaginationPast512(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 
-	// (a) Restart visibility: persisted failed + retiring generations appear on a fresh CheckoutLifecycle
-	// with zero in-memory owed set: unknown before EnsureRowCounters, known with exact counts after.
+	// (a) Restart visibility: persisted failed, retiring, and abandoned building generations
+	// appear on a fresh CheckoutLifecycle with zero in-memory owed set: unknown before
+	// EnsureRowCounters, known with exact counts after, and split unknown until the first sweep.
 	restartPath := filepath.Join(t.TempDir(), "backlog-restart.sqlite")
 	store, err := store_sqlite.Open(restartPath)
 	require.NoError(t, err)
 	require.NoError(t, store.EnsureRowCounters(ctx))
 
 	failedGen := seedBacklogTestGeneration(t, store, "restart-failed", 0, 0, 8, 12, false, store_sqlite.ViewGenerationFailed)
+	abandonedBuildingGen := seedBacklogTestGeneration(t, store, "restart-abandoned-building", 0, 0, 4, 6, false, store_sqlite.ViewGenerationBuilding)
 	retiringGen := seedBacklogTestGeneration(t, store, "restart-retiring", 0, 2048, 18, 20, true, store_sqlite.ViewGenerationSuperseded)
 	_, qErr := store.RetirePayloadGenerationQuantum(ctx, retiringGen, nil)
 	require.ErrorIs(t, qErr, store_sqlite.ErrPayloadSweepBudgetExhausted)
-	wantCosts, err := store.Catalog().GenerationPayloadCosts(ctx, []int64{failedGen, retiringGen})
+	wantCosts, err := store.Catalog().GenerationPayloadCosts(ctx, []int64{failedGen, abandonedBuildingGen, retiringGen})
 	require.NoError(t, err)
-	wantNodes := wantCosts.Costs[failedGen].Nodes + wantCosts.Costs[retiringGen].Nodes
-	wantEdges := wantCosts.Costs[failedGen].Edges + wantCosts.Costs[retiringGen].Edges
+	wantNodes := wantCosts.Costs[failedGen].Nodes + wantCosts.Costs[abandonedBuildingGen].Nodes + wantCosts.Costs[retiringGen].Nodes
+	wantEdges := wantCosts.Costs[failedGen].Edges + wantCosts.Costs[abandonedBuildingGen].Edges + wantCosts.Costs[retiringGen].Edges
 	require.NoError(t, store.Close())
 
 	// Reopen with row counters disabled first to observe durable debt in "unknown" state right after restart.
+	// Advance lifecycle clock past the old rows so abandonedBuildingGen predates buildingRecoveryCutoff.
+	restartNow := now.Add(2 * time.Minute)
 	t.Setenv("GORTEX_SQLITE_ROW_COUNTERS", "0")
 	reopenedUnknown, err := store_sqlite.Open(restartPath)
 	require.NoError(t, err)
-	freshUnknownLC := newGenerationRetirementLifecycle(reopenedUnknown, now)
+	freshUnknownLC := newGenerationRetirementLifecycle(reopenedUnknown, restartNow)
 	preBacklog, err := freshUnknownLC.RetirementBacklog(ctx)
 	require.NoError(t, err)
-	require.Equal(t, 2, preBacklog.Generations)
+	require.Equal(t, 3, preBacklog.Generations)
 	require.Equal(t, 1, preBacklog.Retiring)
 	require.Equal(t, string(store_sqlite.PayloadCostUnknown), preBacklog.Accounting)
-	require.Equal(t, 2, preBacklog.UnknownGenerations)
+	require.Equal(t, string(store_sqlite.PayloadCostUnknown), preBacklog.SplitAccounting)
+	require.Nil(t, preBacklog.EligibleDebt)
+	require.Nil(t, preBacklog.ParkedDebt)
+	require.Equal(t, 3, preBacklog.UnknownGenerations)
 	require.Equal(t, 0, preBacklog.GraphEmptyGenerations)
 	require.Equal(t, int64(2048), preBacklog.SourceBytes)
 	require.NoError(t, reopenedUnknown.Close())
 
-	// Reopen with row counters enabled and seeded -> exact persisted counts immediately visible.
+	// Reopen with row counters enabled and seeded -> exact persisted counts immediately visible,
+	// active in-flight building generation excluded, and pre-sweep split marked unknown until first sweep.
 	t.Setenv("GORTEX_SQLITE_ROW_COUNTERS", "1")
 	reopenedKnown, err := store_sqlite.Open(restartPath)
 	require.NoError(t, err)
 	defer func() { _ = reopenedKnown.Close() }()
 	require.NoError(t, reopenedKnown.EnsureRowCounters(ctx))
-	freshKnownLC := newGenerationRetirementLifecycle(reopenedKnown, now)
+	activeReq := store_sqlite.PayloadGenerationRequest{
+		OwnerKind:      "dedicated_graph",
+		GraphID:        "graph-backlog-test",
+		LayerID:        "restart-active-flight",
+		CheckoutID:     "checkout-backlog-test",
+		GenerationKind: "commit",
+		TreeOID:        "tree-active-flight",
+		CreatedAt:      restartNow.Unix(),
+	}
+	_, activeHandle, err := reopenedKnown.BeginPayloadGeneration(ctx, activeReq)
+	require.NoError(t, err)
+	defer func() { _ = activeHandle.Close() }()
+
+	freshKnownLC := newGenerationRetirementLifecycle(reopenedKnown, restartNow)
 	postBacklog, err := freshKnownLC.RetirementBacklog(ctx)
 	require.NoError(t, err)
-	require.Equal(t, 2, postBacklog.Generations)
+	require.Equal(t, 3, postBacklog.Generations, "active in-flight build must not be counted as abandoned debt")
 	require.Equal(t, 1, postBacklog.Retiring)
 	require.Equal(t, string(store_sqlite.PayloadCostKnown), postBacklog.Accounting)
+	require.Equal(t, string(store_sqlite.PayloadCostUnknown), postBacklog.SplitAccounting)
+	require.Nil(t, postBacklog.EligibleDebt)
+	require.Nil(t, postBacklog.ParkedDebt)
 	require.Equal(t, wantNodes, postBacklog.Nodes)
 	require.Equal(t, wantEdges, postBacklog.Edges)
 	require.Equal(t, store_sqlite.EstimateIndexedPayloadBytes(wantNodes, wantEdges), postBacklog.IndexedBytesEstimate)
+
+	// After the first sweep discovers durable debt, SplitAccounting transitions to "known".
+	_, _, err = freshKnownLC.SweepDeferredRetirements(ctx)
+	require.NoError(t, err)
+	afterSweepBacklog, err := freshKnownLC.RetirementBacklog(ctx)
+	require.NoError(t, err)
+	require.Equal(t, string(store_sqlite.PayloadCostKnown), afterSweepBacklog.SplitAccounting)
+	require.NotNil(t, afterSweepBacklog.EligibleDebt)
+	require.NotNil(t, afterSweepBacklog.ParkedDebt)
 
 	// (b) Pagination past 512: seed older debt behind 515 newer ready generations (520 total).
 	pagePath := filepath.Join(t.TempDir(), "backlog-paginate-520.sqlite")

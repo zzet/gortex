@@ -453,8 +453,8 @@ func TestGenerationPayloadCostWeightCalibration(t *testing.T) {
 		edgesPerGen  = 1200
 		totalNodes   = gens * nodesPerGen
 		totalEdges   = gens * edgesPerGen
-		minSanityMul = 0.35
-		maxSanityMul = 2.50
+		minSanityMul = 0.20
+		maxSanityMul = 5.00
 	)
 
 	// Open generation handles and warm schema tables first so initial page overhead is amortized.

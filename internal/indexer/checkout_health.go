@@ -2,7 +2,6 @@ package indexer
 
 import (
 	"context"
-	"time"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/viewmetrics"
@@ -86,7 +85,7 @@ type ViewsHealth struct {
 	PublicationStalls []CheckoutPublicationStall `json:"publication_stalls,omitempty"`
 	// RetirementBacklog is the deferred retirement sweep's outstanding work
 	// (checkout_deferred_retirement_backlog.go); nil when nothing is owed,
-	// parked, retiring or failed.
+	// parked, retiring, failed or abandoned-building.
 	RetirementBacklog *RetirementBacklog `json:"retirement_backlog,omitempty"`
 	// Counters is the view-lifecycle metric registry, flattened: series key to
 	// value. The registered idle producer's deferred count and observed
@@ -178,11 +177,7 @@ func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error
 	for _, generation := range generations {
 		out.Generations[string(generation.State)]++
 	}
-	backlog, err := l.retirementBacklogFrom(ctx, generations, time.Now())
-	if err != nil {
-		return out, err
-	}
-	if !backlog.Empty() {
+	if backlog := l.retirementBacklogFrom(ctx, generations, l.clock()); !backlog.Empty() {
 		out.RetirementBacklog = &backlog
 	}
 	return out, nil

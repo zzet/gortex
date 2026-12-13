@@ -970,7 +970,7 @@ type ViewsStatus struct {
 	// owed generations, how many are fenced and part-swept, how many wait
 	// parked on a reference, their recorded size, the age of the eligible
 	// debt and when a generation was last removed. Absent when nothing is
-	// owed, parked, retiring or failed.
+	// owed, parked, retiring, failed or abandoned-building.
 	RetirementBacklog *RetirementBacklog `json:"retirement_backlog,omitempty"`
 	// Counters is the view-lifecycle metric registry flattened to series key
 	// and value, zero-valued series omitted. Every label in a key comes from
@@ -1001,14 +1001,16 @@ type StorageFailure struct {
 }
 
 // RetirementDebtSummary mirrors indexer.RetirementDebtSummary on the wire.
+// Nodes, Edges, and IndexedBytesEstimate are omitted when Accounting is
+// "unknown" and explicitly encoded as 0 when Accounting is "known" and empty.
 type RetirementDebtSummary struct {
 	Generations           int    `json:"generations"`
 	GraphEmptyGenerations int    `json:"graph_empty_generations"`
 	UnknownGenerations    int    `json:"unknown_generations"`
 	SourceBytes           int64  `json:"source_bytes"`
-	Nodes                 int64  `json:"nodes"`
-	Edges                 int64  `json:"edges"`
-	IndexedBytesEstimate  int64  `json:"indexed_bytes_estimate"`
+	Nodes                 *int64 `json:"nodes,omitempty"`
+	Edges                 *int64 `json:"edges,omitempty"`
+	IndexedBytesEstimate  *int64 `json:"indexed_bytes_estimate,omitempty"`
 	Accounting            string `json:"accounting"`
 }
 
@@ -1016,17 +1018,22 @@ type RetirementDebtSummary struct {
 // embedded on RetirementBacklog. Kept behind an optional pointer so decoding a
 // legacy 6-field payload from an older daemon leaves it nil rather than
 // fabricating zero accounting on JSON re-encode or text rendering.
+// Nodes, Edges, and IndexedBytesEstimate are omitted when Accounting is
+// "unknown"; Eligible, EligibleDebt, and ParkedDebt are omitted when
+// SplitAccounting is "unknown" (pre-sweep durable debt right after restart).
 type RetirementBacklogAccounting struct {
-	Eligible              int                   `json:"eligible"`
-	SourceBytes           int64                 `json:"source_bytes"`
-	Nodes                 int64                 `json:"nodes"`
-	Edges                 int64                 `json:"edges"`
-	IndexedBytesEstimate  int64                 `json:"indexed_bytes_estimate"`
-	Accounting            string                `json:"accounting"`
-	GraphEmptyGenerations int                   `json:"graph_empty_generations"`
-	UnknownGenerations    int                   `json:"unknown_generations"`
-	EligibleDebt          RetirementDebtSummary `json:"eligible_debt"`
-	ParkedDebt            RetirementDebtSummary `json:"parked_debt"`
+	Eligible              *int                   `json:"eligible,omitempty"`
+	SourceBytes           int64                  `json:"source_bytes"`
+	Nodes                 *int64                 `json:"nodes,omitempty"`
+	Edges                 *int64                 `json:"edges,omitempty"`
+	IndexedBytesEstimate  *int64                 `json:"indexed_bytes_estimate,omitempty"`
+	Accounting            string                 `json:"accounting"`
+	AccountingError       string                 `json:"accounting_error,omitempty"`
+	SplitAccounting       string                 `json:"split_accounting,omitempty"`
+	GraphEmptyGenerations int                    `json:"graph_empty_generations"`
+	UnknownGenerations    int                    `json:"unknown_generations"`
+	EligibleDebt          *RetirementDebtSummary `json:"eligible_debt,omitempty"`
+	ParkedDebt            *RetirementDebtSummary `json:"parked_debt,omitempty"`
 }
 
 // RetirementBacklog mirrors indexer.RetirementBacklog on the wire; the

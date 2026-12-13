@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -36,12 +37,15 @@ type RetirementDebtSummary struct {
 	// publication from files.size (0 for never-published builds).
 	SourceBytes int64 `json:"source_bytes"`
 	// Nodes is the summed maintained node count across known generations.
+	// Consumers must check Accounting != "unknown" before reading this field.
 	Nodes int64 `json:"nodes"`
 	// Edges is the summed maintained edge count across known generations.
+	// Consumers must check Accounting != "unknown" before reading this field.
 	Edges int64 `json:"edges"`
 	// IndexedBytesEstimate is the relative SQLite indexed-payload estimate
 	// derived from Nodes and Edges. It is not exact per-generation allocation
-	// or space immediately reclaimable today.
+	// or space immediately reclaimable today. Consumers must check
+	// Accounting != "unknown" before reading this field.
 	IndexedBytesEstimate int64 `json:"indexed_bytes_estimate"`
 	// Accounting is "known", "partial", or "unknown".
 	Accounting string `json:"accounting"`
@@ -50,14 +54,15 @@ type RetirementDebtSummary struct {
 // RetirementBacklog is the deferred retirement sweep's outstanding work.
 type RetirementBacklog struct {
 	// Generations is how many surviving catalog generations are currently in
-	// the debt set (in-memory owed generations plus durable retiring/failed
-	// rows), parked ones included.
+	// the debt set (in-memory owed generations plus durable retiring, failed,
+	// and abandoned building rows), parked ones included.
 	Generations int `json:"generations"`
 	// Retiring is how many debt generations are fenced and part-swept.
 	Retiring int `json:"retiring"`
 	// Parked is how many debt generations wait parked on a catalog reference.
 	Parked int `json:"parked"`
-	// Eligible is how many debt generations are not currently parked.
+	// Eligible is how many debt generations are not currently parked when
+	// SplitAccounting == "known".
 	Eligible int `json:"eligible"`
 	// BytesEstimate is the preserved publication-time source byte total
 	// (identical to SourceBytes; a generation that never published counts 0).
@@ -66,17 +71,26 @@ type RetirementBacklog struct {
 	// (view_generations.storage_bytes) across debt generations.
 	SourceBytes int64 `json:"source_bytes"`
 	// Nodes is the summed maintained node count across debt generations with
-	// known row-counter accounting.
+	// known row-counter accounting (valid only when Accounting != "unknown").
 	Nodes int64 `json:"nodes"`
 	// Edges is the summed maintained edge count across debt generations with
-	// known row-counter accounting.
+	// known row-counter accounting (valid only when Accounting != "unknown").
 	Edges int64 `json:"edges"`
 	// IndexedBytesEstimate is the relative SQLite indexed-payload estimate
-	// across debt generations with known accounting (distinct from SourceBytes
-	// and not bytes immediately reclaimable today).
+	// across debt generations with known accounting (distinct from SourceBytes,
+	// not bytes immediately reclaimable today, and valid only when
+	// Accounting != "unknown").
 	IndexedBytesEstimate int64 `json:"indexed_bytes_estimate"`
 	// Accounting is "known", "partial", or "unknown".
 	Accounting string `json:"accounting"`
+	// AccountingError is a bounded, path-free reason when Accounting degraded
+	// to "unknown" because the batched cost lookup failed (e.g. deadline
+	// exceeded). Omitted when no lookup error occurred.
+	AccountingError string `json:"accounting_error,omitempty"`
+	// SplitAccounting is "known" when the eligible/parked split reflects live
+	// in-memory tracking or a completed sweep discovery pass, or "unknown"
+	// right after restart before the first sweep has evaluated durable debt.
+	SplitAccounting string `json:"split_accounting,omitempty"`
 	// GraphEmptyGenerations counts debt generations with known zero maintained
 	// nodes and edges in generation_row_counts; sidecars such as files or
 	// generation_file_masks may still exist.
@@ -84,10 +98,12 @@ type RetirementBacklog struct {
 	// UnknownGenerations counts debt generations whose maintained row-counter
 	// accounting was unavailable.
 	UnknownGenerations int `json:"unknown_generations"`
-	// EligibleDebt summarizes the non-parked portion of the backlog.
-	EligibleDebt RetirementDebtSummary `json:"eligible_debt"`
-	// ParkedDebt summarizes the parked portion of the backlog.
-	ParkedDebt RetirementDebtSummary `json:"parked_debt"`
+	// EligibleDebt summarizes the non-parked portion of the backlog when
+	// SplitAccounting == "known"; nil when the pre-sweep split is unknown.
+	EligibleDebt *RetirementDebtSummary `json:"eligible_debt,omitempty"`
+	// ParkedDebt summarizes the parked portion of the backlog when
+	// SplitAccounting == "known"; nil when the pre-sweep split is unknown.
+	ParkedDebt *RetirementDebtSummary `json:"parked_debt,omitempty"`
 	// DebtAgeSeconds is how long eligible debt has been waiting without the
 	// backlog emptying (0 when none is).
 	DebtAgeSeconds float64 `json:"debt_age_s"`
@@ -168,38 +184,44 @@ func (l *CheckoutLifecycle) RetirementBacklog(ctx context.Context) (RetirementBa
 	if err != nil {
 		return RetirementBacklog{}, err
 	}
-	return l.retirementBacklogFrom(ctx, rows, time.Now())
+	return l.retirementBacklogFrom(ctx, rows, l.clock()), nil
 }
 
 // retirementBacklogFrom computes the backlog against a catalog listing the
-// caller already holds.
+// caller already holds. A cost-lookup failure degrades to Accounting="unknown"
+// with a bounded AccountingError rather than aborting the views census.
 func (l *CheckoutLifecycle) retirementBacklogFrom(
 	ctx context.Context,
 	rows []store_sqlite.ViewGeneration,
 	now time.Time,
-) (RetirementBacklog, error) {
+) RetirementBacklog {
 	out := RetirementBacklog{
-		Accounting:   string(store_sqlite.PayloadCostKnown),
-		EligibleDebt: RetirementDebtSummary{Accounting: string(store_sqlite.PayloadCostKnown)},
-		ParkedDebt:   RetirementDebtSummary{Accounting: string(store_sqlite.PayloadCostKnown)},
+		Accounting:      string(store_sqlite.PayloadCostKnown),
+		SplitAccounting: string(store_sqlite.PayloadCostKnown),
+		EligibleDebt:    &RetirementDebtSummary{Accounting: string(store_sqlite.PayloadCostKnown)},
+		ParkedDebt:      &RetirementDebtSummary{Accounting: string(store_sqlite.PayloadCostKnown)},
 	}
 	if l == nil {
-		return out, nil
+		return out
 	}
 	// Parks are pruned against the owed set, so a park whose generation another
 	// path retired is not reported as parked work.
 	owed := l.owedRetirementSet()
 	parked := l.pruneAndSnapshotRetirementParked(owed)
+	abandonedBefore := now.Add(-abandonedBuildingGrace).Unix()
 
 	var (
-		debtIDs  []int64
-		seenDebt map[int64]struct{}
+		debtRows               []store_sqlite.ViewGeneration
+		debtIDs                []int64
+		seenDebt               map[int64]struct{}
+		hasUndiscoveredDurable bool
 	)
 	for _, row := range rows {
 		_, isOwed := owed[row.GenerationID]
-		if !isOwed &&
-			row.State != store_sqlite.ViewGenerationRetiring &&
-			row.State != store_sqlite.ViewGenerationFailed {
+		isDurableDebt := row.State == store_sqlite.ViewGenerationRetiring ||
+			row.State == store_sqlite.ViewGenerationFailed ||
+			l.isAbandonedBuildingGeneration(row, abandonedBefore)
+		if !isOwed && !isDurableDebt {
 			continue
 		}
 		if seenDebt == nil {
@@ -209,6 +231,10 @@ func (l *CheckoutLifecycle) retirementBacklogFrom(
 			continue
 		}
 		seenDebt[row.GenerationID] = struct{}{}
+		if !isOwed {
+			hasUndiscoveredDurable = true
+		}
+		debtRows = append(debtRows, row)
 		debtIDs = append(debtIDs, row.GenerationID)
 	}
 	if since := l.deferredRetirementEligibleSince.Load(); since != 0 {
@@ -216,51 +242,120 @@ func (l *CheckoutLifecycle) retirementBacklogFrom(
 	}
 	out.LastRemovedAt = l.deferredRetirementLastRemoved.Load()
 	if len(debtIDs) == 0 {
-		return out, nil
+		return out
 	}
+
+	splitKnown := l.deferredRetirementSwept.Load() || !hasUndiscoveredDurable
+	if !splitKnown {
+		out.SplitAccounting = string(store_sqlite.PayloadCostUnknown)
+		out.EligibleDebt = nil
+		out.ParkedDebt = nil
+	}
+
+	var (
+		batch store_sqlite.GenerationPayloadCostBatch
+		err   error
+	)
 	if l.catalog == nil {
-		return RetirementBacklog{}, errNoCatalog
+		err = errNoCatalog
+	} else {
+		batch, err = l.catalog.GenerationPayloadCosts(ctx, debtIDs)
 	}
-	batch, err := l.catalog.GenerationPayloadCosts(ctx, debtIDs)
 	if err != nil {
-		return RetirementBacklog{}, err
-	}
-	for _, cost := range batch.Costs {
-		out.Generations++
-		if cost.State == store_sqlite.ViewGenerationRetiring {
-			out.Retiring++
+		out.AccountingError = classifyDebtAccountingError(err)
+		for _, row := range debtRows {
+			tallyRetirementDebtRow(&out, row.GenerationID, row.State, row.StorageBytes,
+				0, 0, 0, store_sqlite.PayloadCostUnknown, splitKnown, parked)
 		}
-		target := &out.EligibleDebt
-		if _, isParked := parked[cost.GenerationID]; isParked {
+		finalizeRetirementBacklogAccounting(&out, splitKnown)
+		return out
+	}
+
+	for _, cost := range batch.Costs {
+		tallyRetirementDebtRow(&out, cost.GenerationID, cost.State, cost.SourceBytes,
+			cost.Nodes, cost.Edges, cost.IndexedBytesEstimate, cost.Accounting, splitKnown, parked)
+	}
+	finalizeRetirementBacklogAccounting(&out, splitKnown)
+	return out
+}
+
+func tallyRetirementDebtRow(
+	out *RetirementBacklog,
+	generationID int64,
+	state store_sqlite.ViewGenerationState,
+	sourceBytes, nodes, edges, indexedBytes int64,
+	accounting store_sqlite.PayloadCostState,
+	splitKnown bool,
+	parked map[int64]struct{},
+) {
+	out.Generations++
+	if state == store_sqlite.ViewGenerationRetiring {
+		out.Retiring++
+	}
+	out.SourceBytes += sourceBytes
+	out.BytesEstimate += sourceBytes
+
+	var target *RetirementDebtSummary
+	if splitKnown {
+		target = out.EligibleDebt
+		if _, isParked := parked[generationID]; isParked {
 			out.Parked++
-			target = &out.ParkedDebt
+			target = out.ParkedDebt
 		} else {
 			out.Eligible++
 		}
 		target.Generations++
-		target.SourceBytes += cost.SourceBytes
-		out.SourceBytes += cost.SourceBytes
-		out.BytesEstimate += cost.SourceBytes
-		if cost.Accounting == store_sqlite.PayloadCostKnown {
-			target.Nodes += cost.Nodes
-			target.Edges += cost.Edges
-			target.IndexedBytesEstimate += cost.IndexedBytesEstimate
-			out.Nodes += cost.Nodes
-			out.Edges += cost.Edges
-			out.IndexedBytesEstimate += cost.IndexedBytesEstimate
-			if cost.Nodes == 0 && cost.Edges == 0 {
-				target.GraphEmptyGenerations++
-				out.GraphEmptyGenerations++
-			}
-		} else {
-			target.UnknownGenerations++
-			out.UnknownGenerations++
-		}
+		target.SourceBytes += sourceBytes
 	}
+
+	if accounting == store_sqlite.PayloadCostKnown {
+		out.Nodes += nodes
+		out.Edges += edges
+		out.IndexedBytesEstimate += indexedBytes
+		if target != nil {
+			target.Nodes += nodes
+			target.Edges += edges
+			target.IndexedBytesEstimate += indexedBytes
+		}
+		if nodes == 0 && edges == 0 {
+			out.GraphEmptyGenerations++
+			if target != nil {
+				target.GraphEmptyGenerations++
+			}
+		}
+		return
+	}
+	out.UnknownGenerations++
+	if target != nil {
+		target.UnknownGenerations++
+	}
+}
+
+func finalizeRetirementBacklogAccounting(out *RetirementBacklog, splitKnown bool) {
 	out.Accounting = summarizeDebtAccounting(out.Generations, out.UnknownGenerations)
-	out.EligibleDebt.Accounting = summarizeDebtAccounting(out.EligibleDebt.Generations, out.EligibleDebt.UnknownGenerations)
-	out.ParkedDebt.Accounting = summarizeDebtAccounting(out.ParkedDebt.Generations, out.ParkedDebt.UnknownGenerations)
-	return out, nil
+	if splitKnown && out.EligibleDebt != nil && out.ParkedDebt != nil {
+		out.EligibleDebt.Accounting = summarizeDebtAccounting(out.EligibleDebt.Generations, out.EligibleDebt.UnknownGenerations)
+		out.ParkedDebt.Accounting = summarizeDebtAccounting(out.ParkedDebt.Generations, out.ParkedDebt.UnknownGenerations)
+	}
+}
+
+func classifyDebtAccountingError(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, errNoCatalog):
+		return "catalog_unavailable"
+	default:
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "database is locked") || strings.Contains(msg, "busy") {
+			return "database_busy"
+		}
+		return "cost_lookup_failed"
+	}
 }
 
 func summarizeDebtAccounting(generations, unknown int) string {
