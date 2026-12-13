@@ -2828,18 +2828,18 @@ func writeReviewRiskEvidence(buf *bytes.Buffer, tool string, result map[string]a
 }
 
 // encodePRReviewContext renders the deterministic PR-review rollup into GCX1:
-// a one-row summary (verdict + changed-file / changed-symbol counts), a gates
-// row-section (one row per evaluated section with its status + detail), and a
-// diff_context row-section carrying each changed symbol's risk + fan counts.
-// The append-only section layout keeps the encoder forward compatible — a new
-// section adds a row-section, never reorders an existing one.
+// a one-row summary (verdict + changed-file / changed-symbol counts + complete),
+// a gates row-section (one row per evaluated section with its status + detail),
+// and a diff_context row-section carrying each changed symbol's risk + fan
+// counts. The append-only section layout keeps the encoder forward compatible —
+// a new section adds a row-section, never reorders an existing one.
 func encodePRReviewContext(out prReviewContext) ([]byte, error) {
 	var buf bytes.Buffer
 
 	sumEnc := newGCX(&buf, "pr_review_context.summary",
-		[]string{"verdict", "changed_files", "changed_symbols"},
+		[]string{"verdict", "changed_files", "changed_symbols", "complete"},
 	)
-	if err := sumEnc.WriteRow(out.Verdict, len(out.ChangedFiles), out.ChangedSymbols); err != nil {
+	if err := sumEnc.WriteRow(out.Verdict, len(out.ChangedFiles), out.ChangedSymbols, out.Complete); err != nil {
 		return nil, err
 	}
 	if err := sumEnc.Close(); err != nil {

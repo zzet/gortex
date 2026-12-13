@@ -495,6 +495,11 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 	report.GenerationID = generationID
 	attemptFrom(ctx).payload(req.Identity, generationID, adopted)
 	flight, leader, ready, err := b.Store.JoinPayloadBuildFlight(ctx, generationID, adopted)
+	if errors.Is(err, store_sqlite.ErrInterruptedWithdrawal) {
+		// A previous sparse fallback owned this identity. Re-enter the
+		// ordinary fallback instead of writing a delta over its remnants.
+		return generationID, report, &editDeltaRefusedError{reason: err.Error()}
+	}
 	if err != nil {
 		report.Coalesced = adopted
 		report.Duration = time.Since(started)

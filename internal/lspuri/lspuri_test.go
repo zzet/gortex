@@ -13,10 +13,10 @@ import (
 
 func TestSlashAbsToURI(t *testing.T) {
 	cases := []struct{ in, want string }{
-		{"/repo/Main.java", "file:///repo/Main.java"},          // POSIX
-		{"C:/repo/Main.java", "file:///C:/repo/Main.java"},     // Windows drive (forward-slashed)
-		{"/repo/a b.java", "file:///repo/a%20b.java"},          // space is percent-encoded
-		{"D:/proj/src/X.java", "file:///D:/proj/src/X.java"},   // another drive
+		{"/repo/Main.java", "file:///repo/Main.java"},        // POSIX
+		{"C:/repo/Main.java", "file:///C:/repo/Main.java"},   // Windows drive (forward-slashed)
+		{"/repo/a b.java", "file:///repo/a%20b.java"},        // space is percent-encoded
+		{"D:/proj/src/X.java", "file:///D:/proj/src/X.java"}, // another drive
 		{"", ""},
 	}
 	for _, c := range cases {
@@ -28,11 +28,15 @@ func TestSlashAbsToURI(t *testing.T) {
 
 func TestURIToSlashAbs(t *testing.T) {
 	cases := []struct{ in, want string }{
-		{"file:///repo/Main.java", "/repo/Main.java"},            // POSIX
-		{"file:///C:/repo/Main.java", "C:/repo/Main.java"},       // Windows: strip leading slash before drive
-		{"file:///c:/repo/Main.java", "c:/repo/Main.java"},       // lowercase drive
-		{"file:///repo/a%20b.java", "/repo/a b.java"},            // percent-decoded
-		{"http://example.com/x", ""},                             // non-file scheme rejected
+		{"file:///repo/Main.java", "/repo/Main.java"},          // POSIX
+		{"file:///C:/repo/Main.java", "C:/repo/Main.java"},     // Windows: strip leading slash before drive
+		{"file:///c:/repo/Main.java", "c:/repo/Main.java"},     // lowercase drive
+		{"file:///repo/a%20b.java", "/repo/a b.java"},          // percent-decoded
+		{"http://example.com/x", ""},                           // non-file scheme rejected
+		{"file://localhost/repo/Main.java", "/repo/Main.java"}, // RFC 8089 localhost authority
+		{"file://LOCALHOST/C:/repo/Main.java", "C:/repo/Main.java"},
+		{"file://server/share/Main.java", "//server/share/Main.java"},   // UNC path keeps its server
+		{"file:////server/share/Main.java", "//server/share/Main.java"}, // the form PathToURI builds
 		{"", ""},
 	}
 	for _, c := range cases {

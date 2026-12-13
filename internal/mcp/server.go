@@ -428,6 +428,9 @@ type Server struct {
 	// defaults. sync.Map keeps directly-constructed servers usable.
 	mutationReceipts    sync.Map
 	mutationReindexWait time.Duration
+	// diffImpactBudget overrides defaultDiffImpactBudget on test servers;
+	// zero selects defaultDiffImpactBudget.
+	diffImpactBudget time.Duration
 	// mutationReceiptAfterFunc replaces retention scheduling in deterministic
 	// tests. Nil uses time.AfterFunc with the unchanged retention windows.
 	mutationReceiptAfterFunc func(time.Duration, func())
@@ -1597,7 +1600,7 @@ Worktree and branch routing:
 // codingAgentInstructions is intentionally terse because some MCP hosts repeat
 // initialize instructions beside every rendered tool. It describes what to do,
 // not how the server versions or implements its tool surface.
-const codingAgentInstructions = `When Gortex can serve the step: MUST use Gortex MCP. First explicit-file read per new user request: read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true}); do not localize. Unknown file/symbol/evidence: explore(operation:"localize"); obey completion.required_action; stop at answer_ready. Diagnosis/change: explore(operation:"task"); 1 follow-up. Pre-edit: change(operation:"impact"); signature: change(operation:"verify"). Mutate only via edit/refactor. Post-edit: change(operation:"detect"), tests/guards/contract. capabilities only if fields unknown.
+const codingAgentInstructions = `When Gortex can serve the step: MUST use Gortex MCP. First explicit-file read per new user request: read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true}); do not localize. Diagnosis/change: explore(operation:"task"); 1 focused follow-up. For a location-only answer: explore(operation:"localize"); obey completion.required_action and stop at answer_ready. For change lookups, follow explicit continuation. Pre-edit: change(operation:"impact"); signature: change(operation:"verify"). Mutate only via edit/refactor. Post-edit: change(operation:"detect"), tests/guards/contract. capabilities only if fields unknown.
 
 Worktree and branch routing:
 
@@ -1844,6 +1847,9 @@ func (s *Server) instructionsForRepoLoad(cwd, base string, rec indexer.RepoLoad)
 		}
 		return ServerInstructionsUnavailable(rec.Root, rec.Reason)
 	}
+	if stage, _, _, percent, rebuilding := rec.RebuildProgress(); rebuilding {
+		return ServerInstructionsRebuilding(rec.Label(), stage, percent) + "\n\n" + base
+	}
 	phase, percent := s.WarmupProgress()
 	return ServerInstructionsLoading(rec.Label(), phase, percent) + "\n\n" + base
 }
@@ -2038,12 +2044,12 @@ func NewServer(engine *query.Engine, g graph.Store, idx *indexer.Indexer, watche
 		// listChanged=true: tools_search promotes deferred tools into
 		// the live MCP server on demand, and a planning-mode flip
 		// re-filters the surface — both rely on tools/list_changed.
-		server.WithToolCapabilities(true),
+		server.WithToolCapabilities(serverToolsListChanged),
 		// subscribe=true lets clients call resources/subscribe for
 		// bootstrap URIs and receive notifications/resources/updated
 		// after each graph re-warm. listChanged=false — the resource
 		// set is static for the server's lifetime.
-		server.WithResourceCapabilities(true, false),
+		server.WithResourceCapabilities(serverResourcesSubscribe, serverResourcesListChanged),
 		server.WithRecovery(),
 		// Per-session tools/list filter — hides editing tools while a
 		// session is in planning mode (see tools_mode.go).

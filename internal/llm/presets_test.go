@@ -63,6 +63,18 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("cheaperinference preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ci))
 	}
 
+	ag := Config{Provider: "aigrow"}
+	cp, ok = ag.ActiveCustom()
+	if !ok || cp.BaseURL != "https://aigrow.gg/v1" || cp.Model != "gpt-6.1-sol" || cp.APIKeyEnv != "AIGROW_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "low" || ProfileFor(ag) != ProfileFrontier {
+		t.Errorf("aigrow preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ag))
+	}
+
+	arb := Config{Provider: "airub"}
+	cp, ok = arb.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.airub.ru/v1" || cp.Model != "gpt-5.4-mini" || cp.APIKeyEnv != "AIRUB_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "" || ProfileFor(arb) != ProfileFrontier {
+		t.Errorf("airub preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(arb))
+	}
+
 	route := Config{Provider: "api-route"}
 	cp, ok = route.ActiveCustom()
 	if !ok || cp.BaseURL != "https://global.api-route.com/v1" || cp.Model != "gpt-6.1-sol" || cp.APIKeyEnv != "API_ROUTE_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(route) != ProfileFrontier {

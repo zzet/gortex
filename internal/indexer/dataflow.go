@@ -3,8 +3,13 @@ package indexer
 import (
 	"sort"
 	"strings"
+	"sync/atomic"
+	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 const dataflowRewriteBatchSize = 2048
@@ -42,7 +47,23 @@ const dataflowRewriteBatchSize = 2048
 // matches their state are stripped of the dataflow markers so a
 // re-run of this pass becomes a no-op.
 func (idx *Indexer) materializeDataflowParams() {
-	materializeDataflowParamsInGraph(idx.graph)
+	materializeDataflowParamsLogged(idx.graph, idx.logger)
+}
+
+// dataflowLogger receives the whole-graph pass line when the caller has no
+// logger of its own (the multi-repository master resolve). A no-op until
+// SetDataflowLogger installs the daemon's.
+var dataflowLogger atomic.Pointer[zap.Logger]
+
+func init() { dataflowLogger.Store(zap.NewNop()) }
+
+// SetDataflowLogger installs the logger the whole-graph dataflow pass reports
+// through when its caller passes none. nil restores the no-op logger.
+func SetDataflowLogger(l *zap.Logger) {
+	if l == nil {
+		l = zap.NewNop()
+	}
+	dataflowLogger.Store(l)
 }
 
 // materializeDataflowParamsInGraph is materializeDataflowParams over any
@@ -51,13 +72,44 @@ func (idx *Indexer) materializeDataflowParams() {
 // arg_of / returns_to rows the per-save and delta paths write
 // (materializeDataflowParamsForStages / ForFiles). The rewrite is idempotent.
 func materializeDataflowParamsInGraph(g graph.Store) {
+	materializeDataflowParamsLogged(g, nil)
+}
+
+// materializeDataflowParamsLogged runs the whole-graph pass and logs one
+// "dataflow: whole-graph pass complete" line per pass, through logger or, when
+// it is nil, the installed dataflowLogger. The write counters are
+// process-interval activity sampled from g's own mark when g has one (so the
+// log-position fallback applies), else process-wide: bytes_written is every
+// main-database and log byte, wal_bytes the log share, rows the node, edge and
+// FTS statement rows, txns the begun write transactions. Concurrent writers
+// contribute to the interval.
+func materializeDataflowParamsLogged(g graph.Store, logger *zap.Logger) {
 	if g == nil {
 		return
 	}
+	if logger == nil {
+		logger = dataflowLogger.Load()
+	}
+	sample := store_sqlite.WriteMark
+	if source, ok := g.(interface{ WriteMark() store_sqlite.VFSIOMark }); ok {
+		sample = source.WriteMark
+	}
+	started, writes := time.Now(), sample()
+	scanned, rewritten := 0, 0
 	forEachDataflowEdgeBatch(g, dataflowRewriteBatchSize, func(edges []*graph.Edge) bool {
-		rewriteDataflowBatch(g, edges)
+		scanned += len(edges)
+		rewritten += rewriteDataflowBatch(g, edges)
 		return true
 	})
+	d := sample().Since(writes)
+	logger.Info("dataflow: whole-graph pass complete",
+		zap.Duration("elapsed", time.Since(started)),
+		zap.Int("edges", scanned),
+		zap.Int("rewritten", rewritten),
+		zap.Int64("bytes_written", d.WriterMainWriteBytes+d.OtherMainWriteBytes+d.WALBytes()),
+		zap.Int64("wal_bytes", d.WALBytes()),
+		zap.Int64("rows", d.Rows.Total()),
+		zap.Int64("txns", d.Transactions))
 }
 
 // materializeDataflowParamsForFilesInGraph materializes arg_of / returns_to

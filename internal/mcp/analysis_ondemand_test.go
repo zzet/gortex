@@ -1,10 +1,16 @@
 package mcp
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/analysis"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/query"
 )
 
 func TestAnalysisRetryHintWithoutAPriorPass(t *testing.T) {
@@ -57,4 +63,41 @@ func TestAnalysisPendingPayloadKeepsResponseShape(t *testing.T) {
 
 func TestAnalysisAvailabilityMessageIsEmptyWhenReady(t *testing.T) {
 	require.Empty(t, AnalysisAvailability{Ready: true}.Message())
+}
+
+// A pass in flight does not make the installed snapshot stale: readers answer
+// from it while it matches the graph, and only a stale one is pending.
+func TestEnsureAnalysisAnswersFromCurrentSnapshotDuringPass(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "ledger.go::Post", Name: "Post", FilePath: "ledger.go", Language: "go", Kind: graph.KindFunction})
+	for i := range 3 {
+		name := fmt.Sprintf("Caller%d", i)
+		g.AddNode(&graph.Node{ID: "ledger.go::" + name, Name: name, FilePath: "ledger.go", Language: "go", Kind: graph.KindFunction})
+		g.AddEdge(&graph.Edge{From: "ledger.go::" + name, To: "ledger.go::Post", Kind: graph.EdgeCalls})
+	}
+	srv := NewServer(query.NewEngine(g), g, nil, nil, zap.NewNop(), nil)
+	t.Cleanup(srv.DrainBackground)
+
+	// The outline ranking is warmed after the pass installs its snapshot.
+	var warmups int
+	var duringWarmup AnalysisAvailability
+	srv.hotspotsFn = func(reader graph.Reader, communities *analysis.CommunityResult, threshold float64) []analysis.HotspotEntry {
+		warmups++
+		require.True(t, srv.analysisPassActive.Load())
+		duringWarmup = srv.ensureAnalysis()
+		return analysis.FindHotspots(reader, communities, threshold)
+	}
+	srv.RunAnalysis()
+	require.Equal(t, 1, warmups)
+	require.True(t, duringWarmup.Ready, "the installed snapshot still matches the graph")
+
+	srv.analysisPassActive.Store(true)
+	defer srv.analysisPassActive.Store(false)
+	require.True(t, srv.ensureAnalysis().Ready, "a pass over an unchanged graph changes nothing")
+
+	g.AddNode(&graph.Node{ID: "ledger.go::Void", Name: "Void", FilePath: "ledger.go", Language: "go", Kind: graph.KindFunction})
+	stale := srv.ensureAnalysis()
+	require.False(t, stale.Ready)
+	require.True(t, stale.Running)
+	require.False(t, srv.analysisRun.running.Load(), "the pass in flight is joined, not doubled")
 }
