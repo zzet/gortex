@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -254,6 +255,83 @@ func TestPayloadWithdrawalSharesWaitAcrossPhases(t *testing.T) {
 	require.ErrorIs(t, err, ErrWarmupWALPressure)
 	require.Empty(t, h.GetInEdges(payloadAdded))
 	require.Zero(t, s.warmupWALWaiters.Load())
+}
+
+func TestPayloadWithdrawalResetWaitBudgetAndSynchronousRollback(t *testing.T) {
+	s := openPayloadStore(t)
+	seedPayloadBase(t, s)
+	seedPayloadControlPlane(t, s)
+	ctx := t.Context()
+
+	var nilSession *WithdrawalSession
+	nilSession.ResetWaitBudget()
+
+	id, h, err := s.BeginPayloadGeneration(ctx, payloadRequest())
+	require.NoError(t, err)
+	entered, err := h.BeginGenerationBulkLoad(id)
+	require.NoError(t, err)
+	require.True(t, entered)
+	defer func() { _ = h.EndGenerationBulkLoadFor(id) }()
+
+	w, keep := withdrawalFixture(t, h, 10)
+	w.AddNodes = []*graph.Node{{ID: payloadAdded, Kind: graph.KindFunction, Name: "Added", RepoPrefix: payloadRepo, FilePath: payloadKeptFile}}
+	w.AddEdges = []*graph.Edge{{From: payloadKept, To: payloadAdded, Kind: graph.EdgeCalls, FilePath: payloadKeptFile, Line: 200}}
+	origEdges := w.Edges
+	origAddNodes := w.AddNodes
+	origAddEdges := w.AddEdges
+
+	d := h.NewWithdrawalSession("graph.syntax")
+	require.NoError(t, d.withdrawPayloadSlice(ctx, &w, 4))
+	require.True(t, d.marked)
+	for i := 0; i < len(origEdges)-len(w.Edges); i++ {
+		require.Nil(t, origEdges[i], "committed edge prefix %d must be cleared for GC", i)
+	}
+	d.remaining = 0
+	d.ResetWaitBudget()
+	require.Equal(t, withdrawalWaitBudget, d.remaining)
+	require.True(t, d.marked, "ResetWaitBudget must preserve durable fence state")
+
+	// Cancel inside withdrawRows AFTER BeginTx has opened a transaction on the
+	// pinned bulkConn (and begun executing statements), so rollback must finish
+	// synchronously under writeMu before bulkConn is reused.
+	beforeTx := writeTransactionsBegun.Load()
+	cancelBase, cancel := context.WithCancel(ctx)
+	defer cancel()
+	midTxCtx := &cancelAfterTxBegunCtx{Context: cancelBase, after: beforeTx, cancel: cancel}
+	midTxCtx.skip.Store(1)
+	saved := w
+	require.ErrorIs(t, d.withdrawRows(midTxCtx, &saved, 8), context.Canceled)
+	require.Greater(t, writeTransactionsBegun.Load(), beforeTx, "withdrawRows must have started a transaction on bulkConn before rolling back")
+
+	// Immediately run another slice on the same pinned bulkConn: if rollback
+	// had been asynchronous or left a dangling transaction on bulkConn, SQLite
+	// would fail with "cannot start a transaction within a transaction".
+	require.NoError(t, d.WithdrawPayload(ctx, &w))
+	require.Nil(t, origAddNodes[0], "committed AddNodes prefix must be cleared for GC")
+	require.Nil(t, origAddEdges[0], "committed AddEdges prefix must be cleared for GC")
+	require.Nil(t, h.GetNode(payloadRemoved))
+	require.NotNil(t, h.GetNode(payloadAdded))
+	require.Len(t, h.GetOutEdges(payloadKept), len(keep)+1)
+	require.Equal(t, 1, countAtGeneration(t, s, "generation_producer_completeness", id))
+}
+
+// cancelAfterTxBegunCtx cancels its underlying context once a write transaction
+// has begun (after optional skip checks), exercising synchronous rollback inside
+// withdrawRows under writeMu.
+type cancelAfterTxBegunCtx struct {
+	context.Context
+	after  int64
+	skip   atomic.Int32
+	cancel context.CancelFunc
+}
+
+func (c *cancelAfterTxBegunCtx) Err() error {
+	if writeTransactionsBegun.Load() > c.after {
+		if c.skip.Add(-1) < 0 {
+			c.cancel()
+		}
+	}
+	return c.Context.Err()
 }
 
 // BenchmarkPayloadWithdrawal times the ready-to-publish tail over the same
