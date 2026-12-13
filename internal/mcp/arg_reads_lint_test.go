@@ -198,23 +198,16 @@ var argReadBaseline = []argReadBaselineRow{
 	{"find_files", "ref", "resolveScopeForRequest", 1, argReadReal, whyScopeRef},
 	{"find_implementations", "compact", "isCompact", 1, argReadReal, whyCompact},
 	{"find_overrides", "compact", "isCompact", 1, argReadReal, whyCompact},
-	{"get_call_chain", "operation", "viewFacadeOperation", 1, argReadOverApprox, whyFacadeOperation},
-	{"get_callers", "operation", "viewFacadeOperation", 1, argReadOverApprox, whyFacadeOperation},
-	{"get_cfg", "operation", "viewFacadeOperation", 1, argReadOverApprox, whyFacadeOperation},
 	{"get_class_hierarchy", "compact", "isCompact", 1, argReadReal, whyCompact},
 	{"get_communities", "ref", "resolveScopeForRequest", 1, argReadReal, whyScopeRef},
 	{"get_communities", "ref", "scopeNarrowingRequested", 1, argReadReal, "in a bound session, workspaceScopeBlock " +
 		"asks scopeNarrowingRequested whether ref was passed and then adds a note that the requested narrowing was " +
 		"widened to the workspace"},
-	{"get_editing_context", "operation", "viewFacadeOperation", 1, argReadOverApprox, whyFacadeOperation},
 	{"get_editing_context", "options", "auditedProjectionReadRetry", 1, argReadUndecided, whyOptionsEnvelope},
 	{"get_file_summary", "detail", "auditedProjectionReadRetry", 1, argReadOverApprox, whyOtherToolBranch},
-	{"get_file_summary", "operation", "viewFacadeOperation", 1, argReadOverApprox, whyFacadeOperation},
 	{"get_file_summary", "options", "auditedProjectionReadRetry", 1, argReadOverApprox, whyOtherToolBranch},
 	{"get_processes", "ref", "resolveScopeForRequest", 1, argReadReal, whyScopeRef},
 	{"get_recent_changes", "ref", "resolveScopeForRequest", 1, argReadReal, whyScopeRef},
-	{"get_symbol", "operation", "viewFacadeOperation", 1, argReadOverApprox, whyFacadeOperation},
-	{"get_symbol_source", "operation", "viewFacadeOperation", 1, argReadOverApprox, whyFacadeOperation},
 	{"get_symbol_source", "options", "pendingSourceMiss", 1, argReadUndecided, whyOptionsEnvelope},
 	{"get_symbol_source", "project", "resolveScopeForRequest", 1, argReadReal, whyPendingProjection},
 	{"get_symbol_source", "ref", "resolveScopeForRequest", 1, argReadReal, whyPendingProjection},
@@ -232,7 +225,6 @@ var argReadBaseline = []argReadBaselineRow{
 	{"post_review", "project", "resolveRepoFilter", 1, argReadReal, whyReviewPolicy},
 	{"post_review", "ref", "resolveRepoFilter", 1, argReadReal, whyReviewPolicy},
 	{"post_review", "workspace", "resolveRepoFilter", 1, argReadReal, whyReviewPolicy},
-	{"read_file", "operation", "viewFacadeOperation", 1, argReadOverApprox, whyFacadeOperation},
 	{"read_file", "project", "resolveScopeForRequest", 1, argReadReal, whyFileGrants},
 	{"read_file", "ref", "resolveScopeForRequest", 1, argReadReal, whyFileGrants},
 	{"read_file", "repo", "resolveScopeForRequest", 1, argReadReal, whyFileGrants},
@@ -248,10 +240,8 @@ var argReadBaseline = []argReadBaselineRow{
 	{"search_ast", "workspace", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
 	{"search_symbols", "file", "requestTargetsFile", 1, argReadReal, whyTargetsFileGrace},
 	{"search_symbols", "operation", "capabilityToolName", 1, argReadOverApprox, whyFacadeOperation},
-	{"search_symbols", "operation", "viewFacadeOperation", 1, argReadOverApprox, whyFacadeOperation},
 	{"search_text", "file", "requestTargetsFile", 1, argReadOverApprox, whyTargetsFileInert},
 	{"search_text", "operation", "capabilityToolName", 1, argReadOverApprox, whyFacadeOperation},
-	{"search_text", "operation", "viewFacadeOperation", 1, argReadOverApprox, whyFacadeOperation},
 	{"search_text", "ref", "resolveScopeForRequest", 1, argReadReal, whyScopeRef},
 	{"smart_context", "ref", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
 	{"smart_context", "workspace", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
@@ -1372,7 +1362,7 @@ const (
 	// callee's reads are not attributed to the tool.
 	argReadMaxOnward = 44
 	// argReadBaselineRows is len(argReadBaseline), pinned.
-	argReadBaselineRows = 85
+	argReadBaselineRows = 75
 	// argReadMinScanned is the fewest closed tools the walk may cover.
 	argReadMinScanned = 150
 )
