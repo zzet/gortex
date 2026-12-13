@@ -35,23 +35,34 @@ type deferredRetirementWorker struct {
 	// ready and before the first sweep: the one-time correction of
 	// generations an older derivation wrote (SetAfterReady).
 	afterReady func(context.Context)
-	// hasPendingDrain, onDrain, pendingReclaimInterval and onPendingReclaim
-	// are the loop's incremental space reclamation hooks
+	// hasPendingDrain, hasPendingReclaim, onDrain, pendingReclaimInterval and
+	// onPendingReclaim are the loop's incremental space reclamation hooks
 	// (indexer.DeferredRetirementLoop).
 	hasPendingDrain        func() bool
+	hasPendingReclaim      func() bool
 	onDrain                func(context.Context) bool
 	pendingReclaimInterval time.Duration
 	onPendingReclaim       func(context.Context) bool
 }
 
 // SetHasPendingDrain installs the report of drain work owed outside a sweep
-// (a boot reclamation that hit its per-pass cap). It must be called before
-// MarkReady.
+// (a boot reclamation that hit its per-pass cap or Windows file truncation
+// deferred until drain). It must be called before MarkReady.
 func (w *deferredRetirementWorker) SetHasPendingDrain(fn func() bool) {
 	if w == nil {
 		return
 	}
 	w.hasPendingDrain = fn
+}
+
+// SetHasPendingReclaim installs the report of pending-backlog slice work owed
+// outside a sweep (separate from drain-only obligations like Windows file
+// truncation). It must be called before MarkReady.
+func (w *deferredRetirementWorker) SetHasPendingReclaim(fn func() bool) {
+	if w == nil {
+		return
+	}
+	w.hasPendingReclaim = fn
 }
 
 // SetOnDrain installs work the worker runs once a retirement burst drains;
@@ -141,6 +152,7 @@ func (w *deferredRetirementWorker) run(ctx context.Context, sweep deferredRetire
 		Wake:       w.wake,
 
 		HasPendingDrain:        w.hasPendingDrain,
+		HasPendingReclaim:      w.hasPendingReclaim,
 		OnDrain:                w.onDrain,
 		PendingReclaimInterval: w.pendingReclaimInterval,
 		OnPendingReclaim:       w.onPendingReclaim,

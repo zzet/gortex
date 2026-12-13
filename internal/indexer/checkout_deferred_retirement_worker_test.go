@@ -311,6 +311,35 @@ func TestDeferredRetirementLoopPendingReclaimCadenceAndErrorBackoff(t *testing.T
 		require.Zero(t, drainCalls, "cleared boot work with no sweep commits must not re-run OnDrain")
 	})
 
+	t.Run("HasPendingReclaim suppresses pending probes while HasPendingDrain keeps OnDrain", func(t *testing.T) {
+		step := 0
+		pendingCalls := 0
+		drainCalls := 0
+		DeferredRetirementLoop{
+			Sweep: func(context.Context) (int, bool, error) {
+				step++
+				if step <= 3 {
+					return 0, true, nil // pending backlog with only drain-only work (e.g. Windows truncation) owed
+				}
+				return 0, false, nil
+			},
+			Logger:            zap.NewNop(),
+			BasePause:         time.Millisecond,
+			HasPendingDrain:   func() bool { return true },
+			HasPendingReclaim: func() bool { return false },
+			OnPendingReclaim: func(context.Context) bool {
+				pendingCalls++
+				return false
+			},
+			OnDrain: func(context.Context) bool {
+				drainCalls++
+				return false
+			},
+		}.Run(t.Context())
+		require.Zero(t, pendingCalls, "HasPendingReclaim=false must suppress pending probes even when HasPendingDrain=true")
+		require.Equal(t, 1, drainCalls, "HasPendingDrain=true must still run OnDrain once the queue empties")
+	})
+
 	t.Run("error backoff never invokes OnPendingReclaim and preserves owed work", func(t *testing.T) {
 		step := 0
 		pendingCalls := 0

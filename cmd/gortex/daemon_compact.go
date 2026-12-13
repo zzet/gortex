@@ -49,7 +49,8 @@ type storeIncrementalCompactor interface {
 	storeCompactor
 	AutoVacuumModeContext(ctx context.Context) (int, error)
 	CompactPageStatsContext(ctx context.Context) (pageSize, totalPages, freePages int64, err error)
-	IncrementalVacuumSliceDetailContext(ctx context.Context, maxPages int, minFreeBytes int64) (store_sqlite.IncrementalVacuumSliceResult, error)
+	IncrementalVacuumSliceDetailContext(ctx context.Context, maxPages int, minFreeBytes int64, allowWALReset bool) (store_sqlite.IncrementalVacuumSliceResult, error)
+	IncrementalVacuumWALOverBudget() bool
 	ForegroundWriteActivity() (active bool, last time.Time)
 }
 
@@ -83,6 +84,10 @@ const (
 	incrementalVacuumSlicePages = 1024
 	// incrementalVacuumMaxSlicesPerPass bounds one pass to about 1 GiB.
 	incrementalVacuumMaxSlicesPerPass = 256
+	// incrementalVacuumPendingDeadlineWarnThreshold escalates repeated pending
+	// attempt-budget expirations from Info to Warn so slow-disk starvation is
+	// visible without spamming single transient timeouts.
+	incrementalVacuumPendingDeadlineWarnThreshold = 3
 )
 
 // incrementalVacuumSlicePause separates slices so interactive work queued
@@ -193,14 +198,14 @@ func maybeCompactStoreWithGateContext(ctx context.Context, gate *daemonCompactio
 			// Unknown mode: neither reclaim nor VACUUM on a guess. A
 			// transient failure stays owed for the runtime pass to retry.
 			res := incrementalReclaimProbeFailedResult(ctx, ctx, viewmetrics.ReclaimModeBoot, false, "auto_vacuum mode", err)
-			applyIncrementalReclaimGate(ctx, viewmetrics.ReclaimModeBoot, gate, res)
+			applyIncrementalReclaimGate(ctx, viewmetrics.ReclaimModeBoot, gate, &res)
 			res.elapsed = time.Since(start)
 			emitIncrementalReclaimResult(logger, res)
 			return res.moreWork()
 		}
 		if mode == autoVacuumIncremental {
 			res := runIncrementalReclaimPassContext(ctx, ctx, viewmetrics.ReclaimModeBoot, gate, false, ic, defaultIncrementalReclaimPolicy(incrementalVacuumMaxSlicesPerPass), logger)
-			applyIncrementalReclaimGate(ctx, viewmetrics.ReclaimModeBoot, gate, res)
+			applyIncrementalReclaimGate(ctx, viewmetrics.ReclaimModeBoot, gate, &res)
 			res.elapsed = time.Since(start)
 			emitIncrementalReclaimResult(logger, res)
 			return res.moreWork()
@@ -282,25 +287,27 @@ func maybeVacuumLegacyStoreContext(ctx context.Context, c storeCompactor, path s
 
 // incrementalReclaimResult is the bounded accounting of one reclamation attempt.
 type incrementalReclaimResult struct {
-	mode                  string
-	outcome               string
-	deferralReason        string
-	pageSize              int64
-	beforeFreePages       int64
-	afterFreePages        int64
-	beforeTotalPages      int64
-	afterTotalPages       int64
-	logicalPagesReclaimed int64
-	reclaimedBytes        int64
-	remainingFreeBytes    int64
-	physicalShrunkBytes   int64
-	slices                int
-	sliceOwed             bool
-	truncateOwed          bool
-	truncateDeferred      bool
-	preserveObserved      bool
-	nextReuseDrops        int
-	elapsed               time.Duration
+	mode                    string
+	outcome                 string
+	deferralReason          string
+	pageSize                int64
+	beforeFreePages         int64
+	afterFreePages          int64
+	beforeTotalPages        int64
+	afterTotalPages         int64
+	logicalPagesReclaimed   int64
+	reclaimedBytes          int64
+	remainingFreeBytes      int64
+	physicalShrunkBytes     int64
+	slices                  int
+	sliceOwed               bool
+	truncateOwed            bool
+	truncateDeferred        bool
+	deadlineDeferred        bool
+	consecutiveDeadlineBusy int
+	preserveObserved        bool
+	nextReuseDrops          int
+	elapsed                 time.Duration
 
 	logMsg    string
 	logErr    error
@@ -354,6 +361,23 @@ func classifyBusyDeferral(err error) string {
 	return viewmetrics.ReclaimDeferBusy
 }
 
+// isAttemptDeadlineErr reports whether err was caused by attemptCtx's deadline
+// or contention rather than an independent store error (such as disk I/O) that
+// happened to land as the pending attempt budget expired.
+func isAttemptDeadlineErr(attemptCtx context.Context, err error) bool {
+	if attemptCtx.Err() == nil {
+		return false
+	}
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, store_sqlite.ErrMaintenanceBusy) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "interrupted") || strings.Contains(msg, "busy") || strings.Contains(msg, "locked")
+}
+
 func incrementalReclaimProbeFailedResult(parentCtx, attemptCtx context.Context, mode string, priorTruncateOwed bool, probe string, err error) incrementalReclaimResult {
 	res := incrementalReclaimResult{mode: mode, truncateOwed: priorTruncateOwed, preserveObserved: true, logProbe: probe}
 	if parentCtx.Err() != nil {
@@ -363,8 +387,9 @@ func incrementalReclaimProbeFailedResult(parentCtx, attemptCtx context.Context, 
 	res.outcome = viewmetrics.ReclaimOutcomeDeferred
 	res.sliceOwed = true
 	res.logErr = err
-	if attemptCtx.Err() != nil {
+	if isAttemptDeadlineErr(attemptCtx, err) {
 		res.deferralReason = viewmetrics.ReclaimDeferBusy
+		res.deadlineDeferred = true
 		res.logMsg = "daemon: incremental store reclamation deferred — pending attempt budget expired"
 		return res
 	}
@@ -386,8 +411,9 @@ func runWindowsTruncateStep(
 	case parentCtx.Err() != nil:
 		res.markCanceled(errors.Join(truncErr, parentCtx.Err()))
 		return true, false, false
-	case attemptCtx.Err() != nil:
+	case isAttemptDeadlineErr(attemptCtx, truncErr):
 		msg := "daemon: store file truncation deferred — pending attempt budget expired"
+		res.deadlineDeferred = true
 		if res.slices > 0 && logger != nil {
 			logger.Info(msg, zap.Error(attemptCtx.Err()))
 		} else {
@@ -455,6 +481,9 @@ func emitIncrementalReclaimResult(logger *zap.Logger, res incrementalReclaimResu
 		zap.Bool("more_work", res.moreWork()),
 		zap.Duration("elapsed", res.elapsed),
 	}
+	if res.consecutiveDeadlineBusy > 0 {
+		fields = append(fields, zap.Int("consecutive_deadline_deferrals", res.consecutiveDeadlineBusy))
+	}
 	if res.logReason != "" {
 		fields = append(fields, zap.String("reason", res.logReason))
 	}
@@ -476,6 +505,11 @@ func emitIncrementalReclaimResult(logger *zap.Logger, res incrementalReclaimResu
 			msg = "daemon: incremental store reclamation failed"
 		}
 		logger.Warn(msg, fields...)
+	case res.consecutiveDeadlineBusy >= incrementalVacuumPendingDeadlineWarnThreshold:
+		if msg == "" {
+			msg = "daemon: incremental store reclamation deferred — pending attempt budget expired"
+		}
+		logger.Warn(msg, fields...)
 	case res.slices > 0:
 		logger.Info("daemon: incremental store reclamation finished", fields...)
 	case res.outcome == viewmetrics.ReclaimOutcomeTruncated:
@@ -484,7 +518,7 @@ func emitIncrementalReclaimResult(logger *zap.Logger, res incrementalReclaimResu
 		logger.Info("daemon: incremental store reclamation attempt", fields...)
 	case res.deferralReason == viewmetrics.ReclaimDeferProbeFailed ||
 		res.deferralReason == viewmetrics.ReclaimDeferBusy ||
-		res.deferralReason == viewmetrics.ReclaimDeferWALBudget ||
+		(res.deferralReason == viewmetrics.ReclaimDeferWALBudget && res.logMsg != "") ||
 		res.deferralReason == viewmetrics.ReclaimDeferTruncateBusy:
 		if msg == "" {
 			msg = "daemon: incremental store reclamation attempt"
@@ -548,8 +582,8 @@ func maybeIncrementalReclaimAttemptContext(
 
 // runIncrementalReclaimPassContext executes one bounded incremental reclamation
 // pass under policy: up to policy.maxSlices slices (1 for pending backlog turns,
-// 256 for boot/drain), followed by Windows physical file truncation and at most
-// one WAL drain request.
+// 256 for boot/drain), followed by Windows physical file truncation (boot/drain
+// only) and at most one WAL drain request.
 func runIncrementalReclaimPassContext(
 	parentCtx, attemptCtx context.Context,
 	mode string,
@@ -581,6 +615,13 @@ func runIncrementalReclaimPassContext(
 			(physBefore > beforeTotal+policy.cushionBytes || (truncateOwed && physBefore > beforeTotal))
 		if !needTruncate {
 			res.outcome, res.sliceOwed, res.truncateOwed, res.logReason = viewmetrics.ReclaimOutcomeSkipped, false, false, "below_threshold"
+			return res
+		}
+		if mode == viewmetrics.ReclaimModePending {
+			// Leave read-gate-closing Windows truncation to boot and drain so
+			// pending turns never stall foreground reads; keep truncateOwed for
+			// OnDrain while clearing sliceOwed to stop 10s pending polling.
+			res.outcome, res.sliceOwed, res.truncateOwed, res.logReason = viewmetrics.ReclaimOutcomeSkipped, false, true, "below_threshold"
 			return res
 		}
 		canceled, retryBusy, failed := runWindowsTruncateStep(parentCtx, attemptCtx, wt, ic, physBefore, physBeforeOK, &res, logger)
@@ -617,6 +658,7 @@ func runIncrementalReclaimPassContext(
 		res.nextReuseDrops = nextReuseDrops
 	}
 
+	allowWALReset := mode != viewmetrics.ReclaimModePending
 	var deferred, sliceOwed, nothingMovable, belowTriggerInSlice bool
 sliceLoop:
 	for i := 0; i < policy.maxSlices; i++ {
@@ -624,7 +666,7 @@ sliceLoop:
 		if i == 0 {
 			minFree = policy.triggerBytes
 		}
-		sliceRes, err := ic.IncrementalVacuumSliceDetailContext(attemptCtx, policy.slicePages, minFree)
+		sliceRes, err := ic.IncrementalVacuumSliceDetailContext(attemptCtx, policy.slicePages, minFree, allowWALReset)
 		if err != nil {
 			// Check parent cancellation first: the lane wraps cancellation in
 			// ErrMaintenanceBusy, and shutdown owes nothing.
@@ -632,8 +674,9 @@ sliceLoop:
 				res.markCanceled(err)
 				return res
 			}
-			if attemptCtx.Err() != nil {
+			if isAttemptDeadlineErr(attemptCtx, err) {
 				res.noteSliceDeferred(logger, "daemon: incremental store reclamation deferred — pending attempt budget expired", viewmetrics.ReclaimDeferBusy, err)
+				res.deadlineDeferred = true
 				res.preserveObserved = true
 				deferred, sliceOwed = true, true
 				break
@@ -679,6 +722,7 @@ sliceLoop:
 					return res
 				}
 				res.noteSliceDeferred(logger, "daemon: incremental store reclamation deferred — pending attempt budget expired", viewmetrics.ReclaimDeferBusy, attemptCtx.Err())
+				res.deadlineDeferred = true
 				res.preserveObserved = true
 				deferred, sliceOwed = true, true
 				break sliceLoop
@@ -693,37 +737,24 @@ sliceLoop:
 
 	afterTotalBytes := res.afterTotalPages * pageSize
 	var truncateAttempted, truncateDeferred, truncateFailed bool
-	if (res.reclaimedBytes > 0 || truncateOwed) && parentCtx.Err() == nil && !deferred && hasTruncator {
+	if mode != viewmetrics.ReclaimModePending && (res.reclaimedBytes > 0 || truncateOwed) && parentCtx.Err() == nil && !deferred && hasTruncator {
 		physMid, physMidOK, _ := statFileSize(ic.Path())
 		if physMidOK && physMid <= afterTotalBytes {
 			truncateOwed = false
 		} else {
-			overhangRef := physMid
-			if mode == viewmetrics.ReclaimModePending && gate != nil &&
-				gate.lastTruncateRefusedLogical > 0 && gate.lastTruncateRefusedLogical < overhangRef {
-				overhangRef = gate.lastTruncateRefusedLogical
+			truncateAttempted = true
+			canceled, retryBusy, failed := runWindowsTruncateStep(parentCtx, attemptCtx, wt, ic, physBefore, physBeforeOK, &res, logger)
+			if canceled {
+				return res
 			}
-			shouldTruncate := policy.maxSlices > 1 || !sliceOwed || (physMidOK && overhangRef-afterTotalBytes > policy.cushionBytes)
-			if shouldTruncate {
-				truncateAttempted = true
-				canceled, retryBusy, failed := runWindowsTruncateStep(parentCtx, attemptCtx, wt, ic, physBefore, physBeforeOK, &res, logger)
-				if canceled {
-					return res
-				}
-				switch {
-				case retryBusy:
-					truncateDeferred, truncateOwed = true, true
-					res.deferralReason = viewmetrics.ReclaimDeferTruncateBusy
-				case failed:
-					truncateFailed, truncateOwed = true, false
-				default:
-					truncateOwed = false
-				}
-			} else if physMidOK && physMid > afterTotalBytes {
-				// Deliberately batched positive overhang while more logical
-				// slices remain owed: keep truncateOwed so a later drop below
-				// trigger still reconciles the physical file size.
-				truncateOwed = true
+			switch {
+			case retryBusy:
+				truncateDeferred, truncateOwed = true, true
+				res.deferralReason = viewmetrics.ReclaimDeferTruncateBusy
+			case failed:
+				truncateFailed, truncateOwed = true, false
+			default:
+				truncateOwed = false
 			}
 		}
 	}
@@ -737,8 +768,8 @@ sliceLoop:
 	if res.reclaimedBytes > 0 && !truncateAttempted {
 		physAfter, physAfterOK, _ := statFileSize(ic.Path())
 		res.physicalShrunkBytes = measuredShrink(physBefore, physBeforeOK, physAfter, physAfterOK)
-		if deferred && parentCtx.Err() == nil && hasTruncator && physAfterOK && physAfter > afterTotalBytes {
-			truncateOwed = true
+		if (deferred || mode == viewmetrics.ReclaimModePending) && parentCtx.Err() == nil && hasTruncator && physAfterOK {
+			truncateOwed = physAfter > afterTotalBytes
 		}
 	}
 
@@ -771,16 +802,17 @@ type daemonCompactionGate struct {
 	bootDone        atomic.Bool
 	inFlight        atomic.Bool
 	pendingReclaim  atomic.Bool // overall owed work (sliceOwed || truncateOwed) for HasPendingDrain
+	pendingSlices   atomic.Bool // logical slice work owed during pending backlogs for HasPendingReclaim
 	pendingTruncate atomic.Bool // Windows physical file truncation owed separately from logical page progress
 
 	// Recent active-sequence stats for sustained page-reuse detection and
-	// Windows batched-truncation refusal spacing on pending 1-slice turns.
-	// Read/written only while inFlight is held.
-	lastObservedAt             time.Time
-	lastObservedFree           int64
-	lastObservedTotal          int64
-	consecutiveReuseDrops      int
-	lastTruncateRefusedLogical int64
+	// consecutive pending attempt-budget expiry escalation. Read/written only
+	// while inFlight is held.
+	lastObservedAt          time.Time
+	lastObservedFree        int64
+	lastObservedTotal       int64
+	consecutiveReuseDrops   int
+	consecutiveDeadlineBusy int
 }
 
 func (g *daemonCompactionGate) clearObserved() {
@@ -790,31 +822,34 @@ func (g *daemonCompactionGate) clearObserved() {
 	g.lastObservedAt, g.lastObservedFree, g.lastObservedTotal, g.consecutiveReuseDrops = time.Time{}, 0, 0, 0
 }
 
-func applyIncrementalReclaimGate(parentCtx context.Context, mode string, gate *daemonCompactionGate, res incrementalReclaimResult) {
+func applyIncrementalReclaimGate(parentCtx context.Context, mode string, gate *daemonCompactionGate, res *incrementalReclaimResult) {
 	if gate == nil {
 		return
 	}
 	if parentCtx.Err() != nil {
 		gate.pendingReclaim.Store(false)
+		gate.pendingSlices.Store(false)
 		gate.pendingTruncate.Store(false)
 		if mode != viewmetrics.ReclaimModeBoot {
 			gate.clearObserved()
-			gate.lastTruncateRefusedLogical = 0
+			gate.consecutiveDeadlineBusy = 0
 		}
 		return
 	}
 	more := res.moreWork()
 	gate.pendingReclaim.Store(more)
+	gate.pendingSlices.Store(res.sliceOwed)
 	gate.pendingTruncate.Store(res.truncateOwed)
 	if mode == viewmetrics.ReclaimModeBoot {
 		return
 	}
-	if !res.truncateOwed {
-		gate.lastTruncateRefusedLogical = 0
-	} else if res.truncateDeferred && res.pageSize > 0 && res.afterTotalPages > 0 {
-		gate.lastTruncateRefusedLogical = res.afterTotalPages * res.pageSize
+	if mode == viewmetrics.ReclaimModePending && res.deadlineDeferred {
+		gate.consecutiveDeadlineBusy++
+		res.consecutiveDeadlineBusy = gate.consecutiveDeadlineBusy
+	} else {
+		gate.consecutiveDeadlineBusy = 0
 	}
-	if mode == viewmetrics.ReclaimModePending && more {
+	if mode == viewmetrics.ReclaimModePending && res.sliceOwed {
 		if !res.preserveObserved && res.pageSize > 0 && res.afterTotalPages > 0 {
 			gate.lastObservedAt = time.Now()
 			gate.lastObservedFree = res.afterFreePages * res.pageSize
@@ -848,7 +883,8 @@ func daemonPendingReclaimPressure(
 			return viewmetrics.ReclaimDeferForegroundPressure
 		}
 	}
-	if ic, ok := g.(storeIncrementalCompactor); ok {
+	ic, hasIC := g.(storeIncrementalCompactor)
+	if hasIC {
 		writeActive, writeLast := ic.ForegroundWriteActivity()
 		if writeActive {
 			return viewmetrics.ReclaimDeferForegroundPressure
@@ -862,6 +898,9 @@ func daemonPendingReclaimPressure(
 	}
 	if !last.IsZero() && now.Sub(last) < quietWindow {
 		return viewmetrics.ReclaimDeferQuietWindow
+	}
+	if hasIC && ic.IncrementalVacuumWALOverBudget() {
+		return viewmetrics.ReclaimDeferWALBudget
 	}
 	return ""
 }
@@ -911,7 +950,7 @@ func runDaemonRuntimeReclaim(
 			mode: mode, outcome: viewmetrics.ReclaimOutcomeSkipped,
 			logMsg: "daemon: incremental store reclamation disabled (GORTEX_SKIP_STORE_COMPACT=1)", logReason: "disabled",
 		}
-		applyIncrementalReclaimGate(ctx, mode, gate, res)
+		applyIncrementalReclaimGate(ctx, mode, gate, &res)
 		res.elapsed = time.Since(start)
 		emitIncrementalReclaimResult(logger, res)
 		return false
@@ -928,9 +967,12 @@ func runDaemonRuntimeReclaim(
 		defer cancel()
 	}
 	res := maybeIncrementalReclaimAttemptContext(ctx, attemptCtx, mode, gate, g, policy, logger)
-	applyIncrementalReclaimGate(ctx, mode, gate, res)
+	applyIncrementalReclaimGate(ctx, mode, gate, &res)
 	res.elapsed = time.Since(start)
 	emitIncrementalReclaimResult(logger, res)
+	if mode == viewmetrics.ReclaimModePending {
+		return res.sliceOwed
+	}
 	return res.moreWork()
 }
 

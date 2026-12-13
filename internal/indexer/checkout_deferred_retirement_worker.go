@@ -41,9 +41,14 @@ type DeferredRetirementLoop struct {
 	// idle pause early.
 	Wake func() <-chan struct{}
 	// HasPendingDrain, when set, reports drain work owed from elsewhere (such
-	// as a multi-GiB boot freelist that hit the per-pass slice cap), so
-	// OnDrain runs at the next idle point even if no sweep committed work.
+	// as a multi-GiB boot freelist that hit the per-pass slice cap or Windows
+	// physical file truncation deferred until drain), so OnDrain runs at the
+	// next idle point even if no sweep committed work.
 	HasPendingDrain func() bool
+	// HasPendingReclaim, when set, reports slice work owed during pending
+	// backlogs independently of drain-only obligations (such as Windows file
+	// truncation). When nil, pending turns fall back to HasPendingDrain.
+	HasPendingReclaim func() bool
 	// OnDrain, when set, runs once a retirement burst has drained (no error,
 	// nothing pending) after at least one generation was retired, a sweep
 	// committed slice progress, or HasPendingDrain reported owed work: the
@@ -57,9 +62,9 @@ type DeferredRetirementLoop struct {
 	PendingReclaimInterval time.Duration
 	// OnPendingReclaim, when set, runs a bounded maintenance opportunity after
 	// a successful sweep with pending == true (after Sweep returns and releases
-	// its fairness permit), when committed retirement work or HasPendingDrain
-	// reports owed work. Returning true keeps pending reclamation owed for the
-	// next cooldown.
+	// its fairness permit), when committed retirement work or HasPendingReclaim
+	// (falling back to HasPendingDrain) reports owed work. Returning true keeps
+	// pending reclamation owed for the next cooldown.
 	OnPendingReclaim func(context.Context) (moreWork bool)
 }
 
@@ -140,7 +145,11 @@ func (cfg DeferredRetirementLoop) Run(ctx context.Context) {
 			}
 			if cfg.OnPendingReclaim != nil && ctx.Err() == nil &&
 				(lastPendingReclaim.IsZero() || cfg.PendingReclaimInterval <= 0 || time.Since(lastPendingReclaim) >= cfg.PendingReclaimInterval) {
-				if !pendingReclaimOwed && cfg.HasPendingDrain != nil && cfg.HasPendingDrain() {
+				hasPending := cfg.HasPendingReclaim
+				if hasPending == nil {
+					hasPending = cfg.HasPendingDrain
+				}
+				if !pendingReclaimOwed && hasPending != nil && hasPending() {
 					pendingReclaimOwed = true
 				}
 				if pendingReclaimOwed {

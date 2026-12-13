@@ -53,9 +53,13 @@ type incrementalStub struct {
 	modeErr    error
 	statsErr   error
 	statsBlock chan struct{} // closed when stats are read; the read then waits for ctx
+	statsHook  func(context.Context) error
 
-	writeActive bool
-	writeLast   time.Time
+	writeActive       bool
+	writeLast         time.Time
+	walOverBudget     bool
+	lastAllowWALReset bool
+	sliceHook         func(ctx context.Context, maxPages int, minFreeBytes int64, allowWALReset bool) (store_sqlite.IncrementalVacuumSliceResult, error)
 
 	truncateErr    error
 	truncateCancel bool
@@ -87,13 +91,23 @@ func (s *incrementalStub) CompactPageStatsContext(ctx context.Context) (int64, i
 		<-ctx.Done()
 		return 0, 0, 0, ctx.Err()
 	}
+	if s.statsHook != nil {
+		if err := s.statsHook(ctx); err != nil {
+			return 0, 0, 0, err
+		}
+	}
 	if s.statsErr != nil {
 		return 0, 0, 0, s.statsErr
 	}
 	ps := s.effectivePageSize()
 	return ps, s.total / ps, s.free / ps, nil
 }
-func (s *incrementalStub) IncrementalVacuumSliceDetailContext(_ context.Context, _ int, minFreeBytes int64) (store_sqlite.IncrementalVacuumSliceResult, error) {
+func (s *incrementalStub) IncrementalVacuumSliceDetailContext(ctx context.Context, maxPages int, minFreeBytes int64, allowWALReset bool) (store_sqlite.IncrementalVacuumSliceResult, error) {
+	s.lastAllowWALReset = allowWALReset
+	if s.sliceHook != nil {
+		s.sliceCalls++
+		return s.sliceHook(ctx, maxPages, minFreeBytes, allowWALReset)
+	}
 	var r sliceResult
 	if len(s.slices) > 0 {
 		r = s.slices[min(s.sliceCalls, len(s.slices)-1)]
@@ -130,6 +144,9 @@ func (s *incrementalStub) IncrementalVacuumSliceDetailContext(_ context.Context,
 		ReclaimedBytes:     r.reclaimed,
 		RemainingFreeBytes: r.afterFree,
 	}, nil
+}
+func (s *incrementalStub) IncrementalVacuumWALOverBudget() bool {
+	return s.walOverBudget
 }
 func (s *incrementalStub) ForegroundWriteActivity() (bool, time.Time) {
 	return s.writeActive, s.writeLast
@@ -684,6 +701,7 @@ func TestDaemonPendingReclaimDisposableStoreConvergenceAndGuards(t *testing.T) {
 		gate := &daemonCompactionGate{}
 		gate.bootDone.Store(true)
 		gate.pendingReclaim.Store(true)
+		gate.pendingSlices.Store(true)
 
 		metricsBefore := viewmetrics.Read()
 		core, logs := observer.New(zapcore.DebugLevel)
@@ -704,6 +722,7 @@ func TestDaemonPendingReclaimDisposableStoreConvergenceAndGuards(t *testing.T) {
 		}, 2*time.Millisecond, 10*time.Millisecond)
 		worker.pendingReclaimInterval = 5 * time.Millisecond
 		worker.SetHasPendingDrain(gate.pendingReclaim.Load)
+		worker.SetHasPendingReclaim(gate.pendingSlices.Load)
 		worker.SetOnDrain(func(context.Context) bool {
 			drainCalls.Add(1)
 			return false
@@ -721,7 +740,7 @@ func TestDaemonPendingReclaimDisposableStoreConvergenceAndGuards(t *testing.T) {
 		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
 			freeNow, _, err := s.CompactStatsContext(t.Context())
-			if err == nil && freeNow <= policy.triggerBytes && fgWritten.Load() && !gate.pendingReclaim.Load() {
+			if err == nil && freeNow <= policy.triggerBytes && fgWritten.Load() && !gate.pendingSlices.Load() {
 				break
 			}
 			time.Sleep(10 * time.Millisecond)
@@ -836,22 +855,46 @@ func TestDaemonPendingReclaimDisposableStoreConvergenceAndGuards(t *testing.T) {
 			t.Fatalf("pending turn after OnDrain must not false-trigger page_reuse: slices=%d", stub.sliceCalls)
 		}
 
-		// WAL budget deferral classifies as wal_budget and resumes cleanly once cleared.
+		// Early pressure WAL-budget deferral skips slicing/reset at Debug level;
+		// once cleared, pending passes allowWALReset=false while drain passes allowWALReset=true.
 		gate = &daemonCompactionGate{}
 		gate.bootDone.Store(true)
 		stub = newIncrementalStub(t, 100*mib,
 			sliceResult{err: fmt.Errorf("%w: incremental_vacuum: wal budget exceeded", store_sqlite.ErrMaintenanceBusy)},
 			sliceResult{reclaimed: 4 * mib, afterFree: 30 * mib},
 		)
+		stub.walOverBudget = true
 		walBefore := viewmetrics.Read().Counters["views_incremental_reclaim_deferrals_total{reason=wal_budget}"]
-		if !runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, nil) {
-			t.Fatal("wal_budget deferral must owe more")
+		core, logs = observer.New(zapcore.DebugLevel)
+		if !runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, zap.New(core)) || stub.sliceCalls != 0 {
+			t.Fatalf("pressure wal_budget deferral must owe more without slicing: slices=%d", stub.sliceCalls)
 		}
 		if delta := viewmetrics.Read().Counters["views_incremental_reclaim_deferrals_total{reason=wal_budget}"] - walBefore; delta != 1 {
-			t.Fatalf("wal_budget deferral metric delta = %d, want 1", delta)
+			t.Fatalf("pressure wal_budget deferral metric delta = %d, want 1", delta)
 		}
-		if runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, nil) || stub.sliceCalls != 2 {
-			t.Fatalf("after WAL clears, pending turn must resume: slices=%d", stub.sliceCalls)
+		if entries := logs.All(); len(entries) != 1 || entries[0].Level != zapcore.DebugLevel || entries[0].ContextMap()["deferral_reason"] != viewmetrics.ReclaimDeferWALBudget {
+			t.Fatalf("pressure wal_budget deferral must log at Debug, got %v", entries)
+		}
+		// Store-level TOCTOU wal_budget refusal still classifies as wal_budget and resumes cleanly once cleared.
+		stub.walOverBudget = false
+		walBefore = viewmetrics.Read().Counters["views_incremental_reclaim_deferrals_total{reason=wal_budget}"]
+		if !runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, nil) {
+			t.Fatal("store-level wal_budget deferral must owe more")
+		}
+		if stub.lastAllowWALReset {
+			t.Fatal("pending mode must call IncrementalVacuumSliceDetailContext with allowWALReset=false")
+		}
+		if delta := viewmetrics.Read().Counters["views_incremental_reclaim_deferrals_total{reason=wal_budget}"] - walBefore; delta != 1 {
+			t.Fatalf("store-level wal_budget deferral metric delta = %d, want 1", delta)
+		}
+		if runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, nil) || stub.sliceCalls != 2 || stub.lastAllowWALReset {
+			t.Fatalf("after WAL clears, pending turn must resume with allowWALReset=false: slices=%d allowWALReset=%v", stub.sliceCalls, stub.lastAllowWALReset)
+		}
+		stub.free = 100 * mib
+		stub.slices = []sliceResult{{reclaimed: 4 * mib, afterFree: 30 * mib}}
+		stub.sliceCalls = 0
+		if runDaemonPostDrainReclaim(t.Context(), gate, stub, nil) || !stub.lastAllowWALReset {
+			t.Fatalf("drain mode must pass allowWALReset=true: allowWALReset=%v", stub.lastAllowWALReset)
 		}
 
 		// Before bootDone defers with boot_pending; GORTEX_SKIP_STORE_COMPACT=1 clears debt even under pressure.
@@ -948,10 +991,63 @@ func TestDaemonPendingReclaimDisposableStoreConvergenceAndGuards(t *testing.T) {
 			t.Fatalf("budget expiry stalled for %s", elapsed)
 		}
 		if warns := logs.FilterLevelExact(zapcore.WarnLevel).All(); len(warns) != 0 {
-			t.Fatalf("pending budget expiry must not log Warn: %v", warns)
+			t.Fatalf("first pending budget expiry must not log Warn: %v", warns)
 		}
-		if entries := logs.FilterLevelExact(zapcore.InfoLevel).All(); len(entries) != 1 || entries[0].ContextMap()["deferral_reason"] != viewmetrics.ReclaimDeferBusy {
-			t.Fatalf("want Info busy deferral log, got %v", logs.All())
+		if entries := logs.FilterLevelExact(zapcore.InfoLevel).All(); len(entries) != 1 ||
+			entries[0].ContextMap()["deferral_reason"] != viewmetrics.ReclaimDeferBusy ||
+			entries[0].ContextMap()["consecutive_deadline_deferrals"].(int64) != 1 {
+			t.Fatalf("want Info busy deferral log with consecutive_deadline_deferrals=1, got %v", logs.All())
+		}
+
+		// Repeated pending deadline hits escalate to Warn on the 3rd consecutive timeout and reset on success.
+		for turn := 2; turn <= 3; turn++ {
+			stub.statsBlock = make(chan struct{})
+			core, logs = observer.New(zapcore.DebugLevel)
+			if !runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, zap.New(core)) {
+				t.Fatalf("deadline turn %d must keep moreWork=true", turn)
+			}
+			wantLevel := zapcore.InfoLevel
+			if turn == 3 {
+				wantLevel = zapcore.WarnLevel
+			}
+			if entries := logs.FilterLevelExact(wantLevel).All(); len(entries) != 1 ||
+				entries[0].ContextMap()["consecutive_deadline_deferrals"].(int64) != int64(turn) {
+				t.Fatalf("deadline turn %d want level=%v consecutive=%d, got %v", turn, wantLevel, turn, logs.All())
+			}
+		}
+		stub.statsBlock = nil
+		stub.slices = []sliceResult{{reclaimed: 4 * mib, afterFree: 30 * mib}}
+		if runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, nil) || gate.consecutiveDeadlineBusy != 0 {
+			t.Fatalf("successful turn must reset consecutiveDeadlineBusy, got %d", gate.consecutiveDeadlineBusy)
+		}
+
+		// A genuine non-deadline error returning right as attemptCtx expires must classify as error (Warn), not busy.
+		errStub := newIncrementalStub(t, 100*mib)
+		errStub.sliceHook = func(ctx context.Context, _ int, _ int64, _ bool) (store_sqlite.IncrementalVacuumSliceResult, error) {
+			<-ctx.Done()
+			return store_sqlite.IncrementalVacuumSliceResult{}, errors.New("disk I/O error")
+		}
+		core, logs = observer.New(zapcore.DebugLevel)
+		if more := runDaemonPendingReclaim(t.Context(), gate, errStub, nil, nil, zap.New(core)); more {
+			t.Fatal("genuine slice error at attempt deadline must not loop as busy")
+		}
+		if warns := logs.FilterLevelExact(zapcore.WarnLevel).All(); len(warns) != 1 || warns[0].ContextMap()["outcome"] != viewmetrics.ReclaimOutcomeError {
+			t.Fatalf("genuine slice error at deadline must log Warn with outcome=error, got %v", logs.All())
+		}
+
+		// A genuine non-deadline probe error at attemptCtx expiry must classify as probe_failed, not budget busy.
+		probeErrStub := newIncrementalStub(t, 100*mib)
+		probeErrStub.statsHook = func(ctx context.Context) error {
+			<-ctx.Done()
+			return errors.New("disk I/O error")
+		}
+		core, logs = observer.New(zapcore.DebugLevel)
+		if more := runDaemonPendingReclaim(t.Context(), gate, probeErrStub, nil, nil, zap.New(core)); !more {
+			t.Fatal("probe error must keep retry eligibility")
+		}
+		if entries := logs.FilterMessage("daemon: incremental store reclamation deferred — store probe failed").All(); len(entries) != 1 ||
+			entries[0].ContextMap()["deferral_reason"] != viewmetrics.ReclaimDeferProbeFailed {
+			t.Fatalf("genuine probe error at deadline must classify as probe_failed, got %v", logs.All())
 		}
 
 		// Shutdown cancels and joins promptly and releases inFlight.
@@ -998,38 +1094,65 @@ func TestDaemonPendingReclaimDisposableStoreConvergenceAndGuards(t *testing.T) {
 			return stub
 		}
 
-		// Terminal partial pending batch (!sliceOwed, overhang < 32 MiB) reconciles immediately.
+		// Pending turns never run read-gate-closing Windows truncation: a terminal
+		// slice drops free <= trigger, clears pendingSlices (stopping 10s pending
+		// polling), and preserves pendingTruncate + pendingReclaim for OnDrain.
 		gate := &daemonCompactionGate{}
 		gate.bootDone.Store(true)
 		stub := makeFileStub(t, 100*mib, 100*mib, 66*mib, sliceResult{reclaimed: 4 * mib, afterFree: 62 * mib})
 		stub.truncateHook = func(context.Context) error { return os.Truncate(stub.path, stub.total) }
 		core, logs := observer.New(zapcore.DebugLevel)
-		if more := runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, zap.New(core)); more || stub.truncateCalls != 1 {
-			t.Fatalf("terminal partial batch: more=%v truncateCalls=%d, want false/1", more, stub.truncateCalls)
+		if more := runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, zap.New(core)); more || stub.truncateCalls != 0 {
+			t.Fatalf("terminal pending slice must skip truncation and stop pending polling: more=%v truncateCalls=%d", more, stub.truncateCalls)
 		}
-		if got := logs.FilterMessage("daemon: incremental store reclamation finished").All()[0].ContextMap()["physical_shrunk_bytes"].(int64); got != 4*mib {
-			t.Fatalf("terminal partial batch physical_shrunk_bytes=%d, want %d", got, 4*mib)
+		if gate.pendingSlices.Load() || !gate.pendingTruncate.Load() || !gate.pendingReclaim.Load() {
+			t.Fatalf("gate after terminal pending slice: slices=%v truncate=%v reclaim=%v, want false/true/true",
+				gate.pendingSlices.Load(), gate.pendingTruncate.Load(), gate.pendingReclaim.Load())
 		}
 
-		// Threshold-crossing sequence: slice 1 batches 4 MiB overhang while sliceOwed=true,
-		// then writes drop free <= trigger -> below-trigger path reconciles the 4 MiB overhang.
+		// A below-trigger pending probe while truncateOwed stays true also skips truncation
+		// without re-enabling pending polling, then OnDrain reconciles the physical file.
+		if more := runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, nil); more || stub.truncateCalls != 0 ||
+			gate.pendingSlices.Load() || !gate.pendingTruncate.Load() || !gate.pendingReclaim.Load() {
+			t.Fatalf("below-trigger pending probe: more=%v truncate=%d slices=%v pendingTruncate=%v pendingReclaim=%v",
+				more, stub.truncateCalls, gate.pendingSlices.Load(), gate.pendingTruncate.Load(), gate.pendingReclaim.Load())
+		}
+		physMetricsBefore := viewmetrics.Read().Counters[viewmetrics.IncrementalReclaimPhysicalBytesTotal]
+		core, logs = observer.New(zapcore.DebugLevel)
+		if more := runDaemonPostDrainReclaim(t.Context(), gate, stub, zap.New(core)); more || stub.truncateCalls != 1 ||
+			gate.pendingTruncate.Load() || gate.pendingReclaim.Load() {
+			t.Fatalf("OnDrain reconcile: more=%v truncate=%d pendingTruncate=%v pendingReclaim=%v",
+				more, stub.truncateCalls, gate.pendingTruncate.Load(), gate.pendingReclaim.Load())
+		}
+		if entries := logs.FilterMessage("daemon: incremental store reclamation truncated").All(); len(entries) != 1 ||
+			entries[0].ContextMap()["physical_shrunk_bytes"].(int64) != 4*mib {
+			t.Fatalf("OnDrain reconcile log: %v", logs.All())
+		}
+		if delta := viewmetrics.Read().Counters[viewmetrics.IncrementalReclaimPhysicalBytesTotal] - physMetricsBefore; delta != 4*mib {
+			t.Fatalf("OnDrain physical bytes metric delta=%d, want %d", delta, 4*mib)
+		}
+
+		// Multi-slice pending sequence accumulates overhang with zero pending truncations,
+		// survives nothing_movable without polling, and reconciles cleanly on OnDrain.
 		gate = &daemonCompactionGate{}
 		gate.bootDone.Store(true)
-		stub = makeFileStub(t, 200*mib, 200*mib, 100*mib, sliceResult{reclaimed: 4 * mib, afterFree: 96 * mib})
+		const physStart = 200 * mib
+		stub = makeFileStub(t, physStart, physStart, 100*mib, sliceResult{reclaimed: 4 * mib, afterFree: 96 * mib})
 		stub.truncateHook = func(context.Context) error { return os.Truncate(stub.path, stub.total) }
-		if more := runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, nil); !more || stub.truncateCalls != 0 || !gate.pendingTruncate.Load() {
-			t.Fatalf("slice 1 batch: more=%v truncate=%d pendingTruncate=%v, want true/0/true", more, stub.truncateCalls, gate.pendingTruncate.Load())
+		if more := runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, nil); !more || stub.truncateCalls != 0 ||
+			!gate.pendingSlices.Load() || !gate.pendingTruncate.Load() {
+			t.Fatalf("pending slice 1: more=%v truncate=%d slices=%v pendingTruncate=%v",
+				more, stub.truncateCalls, gate.pendingSlices.Load(), gate.pendingTruncate.Load())
 		}
-		stub.free = 50 * mib // writes consumed free pages below 64 MiB trigger
-		core, logs = observer.New(zapcore.DebugLevel)
-		if more := runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, zap.New(core)); more || stub.truncateCalls != 1 || gate.pendingTruncate.Load() {
-			t.Fatalf("threshold-crossing reconcile: more=%v truncate=%d pendingTruncate=%v", more, stub.truncateCalls, gate.pendingTruncate.Load())
-		}
-		if entries := logs.FilterMessage("daemon: incremental store reclamation truncated").All(); len(entries) != 1 || entries[0].ContextMap()["physical_shrunk_bytes"].(int64) != 4*mib {
-			t.Fatalf("threshold-crossing log: %v", logs.All())
+		stub.slices = []sliceResult{{reclaimed: 0, afterFree: stub.free}}
+		stub.sliceCalls = 0
+		if more := runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, nil); more || stub.truncateCalls != 0 ||
+			gate.pendingSlices.Load() || !gate.pendingTruncate.Load() || !gate.pendingReclaim.Load() {
+			t.Fatalf("pending nothing_movable: more=%v truncate=%d slices=%v pendingTruncate=%v pendingReclaim=%v",
+				more, stub.truncateCalls, gate.pendingSlices.Load(), gate.pendingTruncate.Load(), gate.pendingReclaim.Load())
 		}
 
-		// Multi-slice busy deferral retains newly created < 32 MiB overhang without truncating while busy.
+		// Multi-slice busy deferral in OnDrain retains newly created overhang without truncating while busy.
 		gate = &daemonCompactionGate{}
 		gate.bootDone.Store(true)
 		stub = makeFileStub(t, 200*mib, 200*mib, 100*mib,
@@ -1040,78 +1163,38 @@ func TestDaemonPendingReclaimDisposableStoreConvergenceAndGuards(t *testing.T) {
 			t.Fatalf("busy multi-slice overhang: more=%v truncate=%d pendingTruncate=%v, want true/0/true", more, stub.truncateCalls, gate.pendingTruncate.Load())
 		}
 
-		// Persistent truncation refusal while sliceOwed==true: batched by newly accumulated > 32 MiB
-		// overhang, refreshes post-truncation logical counts, survives nothing_movable, then direct-truncates.
+		// Drain truncation refusal refreshes post-truncation logical page counts and retries on next drain.
 		gate = &daemonCompactionGate{}
 		gate.bootDone.Store(true)
-		const physStart = 240 * mib
-		stub = makeFileStub(t, physStart, physStart, 200*mib)
-		var nextFree atomic.Int64
-		nextFree.Store(200 * mib)
+		stub = makeFileStub(t, 120*mib, 120*mib, 80*mib, sliceResult{reclaimed: 4 * mib, afterFree: 20 * mib})
 		stub.truncateHook = func(context.Context) error {
-			// Simulate PRAGMA incremental_vacuum(1) committing 1 page before NTFS refuses SetEndOfFile.
 			stub.total -= 4096
 			return fmt.Errorf("%w: incremental_vacuum: file did not shrink after checkpoint", store_sqlite.ErrMaintenanceBusy)
 		}
-		var turn9Log map[string]any
-		for turn := 1; turn <= 18; turn++ {
-			nf := nextFree.Add(-4 * mib)
-			stub.slices = []sliceResult{{reclaimed: 4 * mib, afterFree: nf}}
-			stub.sliceCalls = 0
-			core, logs = observer.New(zapcore.DebugLevel)
-			if !runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, zap.New(core)) {
-				t.Fatalf("turn %d must owe more", turn)
-			}
-			if turn == 9 {
-				turn9Log = logs.FilterMessage("daemon: incremental store reclamation finished").All()[0].ContextMap()
-			}
-			switch {
-			case turn <= 8:
-				if stub.truncateCalls != 0 {
-					t.Fatalf("turn %d truncated too early: calls=%d", turn, stub.truncateCalls)
-				}
-			case turn <= 17:
-				if stub.truncateCalls != 1 {
-					t.Fatalf("turn %d must not retry truncation before >32 MiB new overhang: calls=%d", turn, stub.truncateCalls)
-				}
-			case turn == 18:
-				if stub.truncateCalls != 2 {
-					t.Fatalf("turn 18 must retry truncation after >32 MiB new overhang: calls=%d", stub.truncateCalls)
-				}
-			}
+		core, logs = observer.New(zapcore.DebugLevel)
+		if more := runDaemonPostDrainReclaim(t.Context(), gate, stub, zap.New(core)); !more || !gate.pendingTruncate.Load() || gate.pendingSlices.Load() {
+			t.Fatalf("drain truncation refusal: more=%v pendingTruncate=%v pendingSlices=%v", more, gate.pendingTruncate.Load(), gate.pendingSlices.Load())
 		}
-		if turn9Log["physical_shrunk_bytes"].(int64) != 0 || turn9Log["deferral_reason"] != viewmetrics.ReclaimDeferTruncateBusy {
-			t.Fatalf("turn 9 log mismatch: %v", turn9Log)
+		drainLog := logs.FilterMessage("daemon: incremental store reclamation finished").All()[0].ContextMap()
+		if gotAfter, wantAfter := drainLog["after_total_pages"].(int64), (120*mib-4*mib-4096)/4096; gotAfter != wantAfter {
+			t.Fatalf("drain refusal after_total_pages=%d, want refreshed %d", gotAfter, wantAfter)
 		}
-		if gotAfter, wantAfter := turn9Log["after_total_pages"].(int64), (physStart-9*4*mib-4096)/4096; gotAfter != wantAfter {
-			t.Fatalf("turn 9 after_total_pages=%d, want refreshed %d", gotAfter, wantAfter)
+		if drainLog["deferral_reason"] != viewmetrics.ReclaimDeferTruncateBusy {
+			t.Fatalf("drain refusal deferral_reason=%v, want truncate_busy", drainLog["deferral_reason"])
 		}
-
-		// Survives a nothing_movable (reclaimed == 0) turn while truncateOwed is true.
-		stub.slices = []sliceResult{{reclaimed: 0, afterFree: stub.free}}
-		stub.sliceCalls = 0
-		if !runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, nil) || !gate.pendingTruncate.Load() || stub.truncateCalls != 3 {
-			t.Fatalf("nothing_movable must preserve truncateOwed: pendingTruncate=%v truncateCalls=%d", gate.pendingTruncate.Load(), stub.truncateCalls)
-		}
-
-		// Once below trigger and external blocker released, direct truncation runs with 0 new slices and measured shrink > 0.
-		stub.free = 20 * mib
 		stub.sliceCalls = 0
 		stub.truncateHook = func(context.Context) error { return os.Truncate(stub.path, stub.total) }
-		physMetricsBefore := viewmetrics.Read().Counters[viewmetrics.IncrementalReclaimPhysicalBytesTotal]
+		physMetricsBefore = viewmetrics.Read().Counters[viewmetrics.IncrementalReclaimPhysicalBytesTotal]
 		core, logs = observer.New(zapcore.DebugLevel)
-		if more := runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, zap.New(core)); more || stub.sliceCalls != 0 || stub.truncateCalls != 4 {
-			t.Fatalf("direct truncation after release: more=%v slices=%d truncate=%d", more, stub.sliceCalls, stub.truncateCalls)
+		if more := runDaemonPostDrainReclaim(t.Context(), gate, stub, zap.New(core)); more || stub.sliceCalls != 0 || stub.truncateCalls != 2 {
+			t.Fatalf("drain direct retry: more=%v slices=%d truncate=%d", more, stub.sliceCalls, stub.truncateCalls)
 		}
-		wantShrink := physStart - stub.total
-		if entries := logs.FilterMessage("daemon: incremental store reclamation truncated").All(); len(entries) != 1 || entries[0].ContextMap()["physical_shrunk_bytes"].(int64) != wantShrink {
-			t.Fatalf("direct truncation log: %v", logs.All())
-		}
+		wantShrink := 120*mib - stub.total
 		if delta := viewmetrics.Read().Counters[viewmetrics.IncrementalReclaimPhysicalBytesTotal] - physMetricsBefore; delta != wantShrink {
-			t.Fatalf("physical bytes metric delta=%d, want %d", delta, wantShrink)
+			t.Fatalf("drain retry physical bytes metric delta=%d, want %d", delta, wantShrink)
 		}
 
-		// Zero-shrink nil truncation reports skipped, not truncated.
+		// Zero-shrink nil truncation on drain reports skipped, not truncated.
 		gate = &daemonCompactionGate{}
 		gate.bootDone.Store(true)
 		gate.pendingTruncate.Store(true)
@@ -1119,7 +1202,7 @@ func TestDaemonPendingReclaimDisposableStoreConvergenceAndGuards(t *testing.T) {
 		stub.truncateErr = nil // returns nil without shrinking file
 		physMetricsBefore = viewmetrics.Read().Counters[viewmetrics.IncrementalReclaimPhysicalBytesTotal]
 		core, logs = observer.New(zapcore.DebugLevel)
-		if more := runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, zap.New(core)); more {
+		if more := runDaemonPostDrainReclaim(t.Context(), gate, stub, zap.New(core)); more {
 			t.Fatal("zero-shrink nil truncation must clear owed work")
 		}
 		if len(logs.FilterMessage("daemon: incremental store reclamation truncated").All()) != 0 {
@@ -1130,6 +1213,116 @@ func TestDaemonPendingReclaimDisposableStoreConvergenceAndGuards(t *testing.T) {
 		}
 		if delta := viewmetrics.Read().Counters[viewmetrics.IncrementalReclaimPhysicalBytesTotal] - physMetricsBefore; delta != 0 {
 			t.Fatalf("zero-shrink nil truncation must not attribute physical bytes: delta=%d", delta)
+		}
+	})
+
+	t.Run("worker yields to primary edits and resumes after quiet window", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "edit-contention.sqlite")
+		s, err := store_sqlite.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		seedPaddedStoreNodes(t, s, "e", 60, 40)
+		s.AddNode(&graph.Node{ID: "e/keep.go::F", Kind: graph.KindFunction, Name: "F", FilePath: "e/keep.go"})
+		for f := 0; f < 50; f++ {
+			s.EvictFile(fmt.Sprintf("e/f%03d.go", f))
+		}
+		if err := s.CheckpointWAL(); err != nil {
+			t.Fatal(err)
+		}
+		policy := incrementalReclaimPolicy{
+			triggerBytes: 256 << 10,
+			cushionBytes: 128 << 10,
+			slicePages:   64,
+			maxSlices:    1,
+		}
+		const testQuietWindow = 80 * time.Millisecond
+		gate := &daemonCompactionGate{}
+		gate.bootDone.Store(true)
+		gate.pendingReclaim.Store(true)
+		gate.pendingSlices.Store(true)
+
+		var slicesRun atomic.Int32
+		firstSlice := make(chan struct{})
+		var firstSliceOnce sync.Once
+		metricsBefore := viewmetrics.Read()
+		worker := startDeferredRetirementWorkerForTest(t, func(context.Context) (int, bool, error) {
+			return 0, true, nil
+		}, 2*time.Millisecond, 10*time.Millisecond)
+		worker.pendingReclaimInterval = 5 * time.Millisecond
+		worker.SetHasPendingDrain(gate.pendingReclaim.Load)
+		worker.SetHasPendingReclaim(gate.pendingSlices.Load)
+		worker.SetOnPendingReclaim(func(ctx context.Context) bool {
+			more := runDaemonRuntimeReclaim(ctx, viewmetrics.ReclaimModePending, gate, s, policy, func() string {
+				return daemonPendingReclaimPressure(s, nil, nil, time.Now(), testQuietWindow)
+			}, zap.NewNop())
+			if slicesRun.Add(1) == 1 {
+				firstSliceOnce.Do(func() { close(firstSlice) })
+			}
+			return more
+		})
+		worker.MarkReady()
+		defer worker.Stop()
+
+		select {
+		case <-firstSlice:
+		case <-time.After(5 * time.Second):
+			t.Fatal("pending reclaim worker never started slicing")
+		}
+
+		// Drive a burst of real primary-checkout edits while the worker is active.
+		var maxEditWait time.Duration
+		for i := 0; i < 6; i++ {
+			t0 := time.Now()
+			release := s.AnnounceWrite()
+			err := s.AddBatchChecked([]*graph.Node{{
+				ID:       fmt.Sprintf("e/edit%d.go::F", i),
+				Kind:     graph.KindFunction,
+				Name:     "F",
+				FilePath: fmt.Sprintf("e/edit%d.go", i),
+			}}, nil)
+			if i == 0 {
+				time.Sleep(25 * time.Millisecond) // hold long enough for at least one pressure check
+			}
+			release()
+			if err != nil {
+				t.Fatalf("primary edit %d failed: %v", i, err)
+			}
+			if d := time.Since(t0); d > maxEditWait {
+				maxEditWait = d
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if maxEditWait > 2*time.Second {
+			t.Fatalf("primary edit wait %s exceeded bound", maxEditWait)
+		}
+
+		// After edits stop and the quiet window expires, pending reclaim must resume and converge.
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			freeNow, _, err := s.CompactStatsContext(t.Context())
+			if err == nil && freeNow <= policy.triggerBytes && !gate.pendingSlices.Load() {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		worker.Stop()
+
+		freeAfter, _, err := s.CompactStatsContext(t.Context())
+		if err != nil || freeAfter > policy.triggerBytes {
+			t.Fatalf("worker did not resume and converge after quiet window: free=%d trigger=%d err=%v", freeAfter, policy.triggerBytes, err)
+		}
+		metricsAfter := viewmetrics.Read()
+		fgDelta := metricsAfter.Counters["views_incremental_reclaim_deferrals_total{reason=foreground_pressure}"] -
+			metricsBefore.Counters["views_incremental_reclaim_deferrals_total{reason=foreground_pressure}"]
+		quietDelta := metricsAfter.Counters["views_incremental_reclaim_deferrals_total{reason=quiet_window}"] -
+			metricsBefore.Counters["views_incremental_reclaim_deferrals_total{reason=quiet_window}"]
+		if fgDelta+quietDelta == 0 {
+			t.Fatalf("expected foreground_pressure or quiet_window deferrals during edit burst, got fg=%d quiet=%d", fgDelta, quietDelta)
+		}
+		if s.GetNode("e/keep.go::F") == nil || s.GetNode("e/edit5.go::F") == nil {
+			t.Fatal("surviving or edited nodes unreadable after edit-contention convergence")
 		}
 	})
 }

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -216,12 +218,67 @@ func classifyIncrementalVacuumErr(ctx, runCtx context.Context, yielded bool, ste
 	return err
 }
 
+// IncrementalVacuumWALOverBudget reports whether the WAL is currently owned by
+// the WAL reclaimer or exceeds incrementalVacuumWALBudgetBytes. Read-only: it
+// performs no checkpoint I/O and does not wake the WAL reclaimer, so pending
+// daemon turns can defer before entering the maintenance lane.
+func (s *Store) IncrementalVacuumWALOverBudget() bool {
+	if s == nil || s.coreless() || s.incrementalVacuumUnsupported() {
+		return false
+	}
+	walPath := s.dbPath + "-wal"
+	if s.walOwnedByReclaim(walPath) {
+		return true
+	}
+	return max(s.retirementLogBytes(), s.observedWALFileSize(walPath)) > incrementalVacuumWALBudgetBytes
+}
+
+// cancelOnInteractiveDemand cancels an in-flight maintenance step when
+// foreground write demand arrives (AnnounceWrite or a foreground waiter on
+// writeMu) or an edit-driven cycle takes the build lane, polling at
+// walCheckpointCycleYieldPoll. yielded reports whether it fired; stop ends the
+// watch and must be called when the step returns.
+func (s *Store) cancelOnInteractiveDemand(cancel context.CancelFunc) (stop func(), yielded *atomic.Bool) {
+	yielded = new(atomic.Bool)
+	if s.writeWanted() || s.buildLaneBusy() {
+		yielded.Store(true)
+		cancel()
+		return func() {}, yielded
+	}
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		ticker := time.NewTicker(walCheckpointCycleYieldPoll)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if s.writeWanted() || s.buildLaneBusy() {
+					yielded.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(done)
+			<-finished
+		})
+	}, yielded
+}
+
 // boundedStep runs fn under a context derived from runCtx, limited to timeout
-// and cancelled when an edit cycle takes the build lane. It reports whether
-// the edit-cycle watch fired.
+// and cancelled when foreground write demand or an edit cycle arrives. It
+// reports whether the interactive-demand watch fired.
 func (s *Store) boundedStep(runCtx context.Context, timeout time.Duration, fn func(context.Context) error) (yielded bool, err error) {
 	stepCtx, cancel := context.WithTimeout(runCtx, timeout)
-	stopWatch, fired := s.cancelOnEditCycle(cancel)
+	stopWatch, fired := s.cancelOnInteractiveDemand(cancel)
 	err = fn(stepCtx)
 	stopWatch()
 	cancel()
@@ -298,7 +355,7 @@ type IncrementalVacuumSliceResult struct {
 // yet, or a priority maintenance job pre-empted the slice. Nothing was lost,
 // and the next call continues from whatever freelist is left.
 func (s *Store) IncrementalVacuumSliceContext(ctx context.Context, maxPages int) (reclaimedBytes int64, remainingFreeBytes int64, err error) {
-	res, err := s.IncrementalVacuumSliceDetailContext(ctx, maxPages, 0)
+	res, err := s.IncrementalVacuumSliceDetailContext(ctx, maxPages, 0, true)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -306,11 +363,13 @@ func (s *Store) IncrementalVacuumSliceContext(ctx context.Context, maxPages int)
 }
 
 // IncrementalVacuumSliceDetailContext is IncrementalVacuumSliceContext with
-// exact before/after page accounting and an optional writer-locked freelist
-// floor: when minFreeBytes > 0 and the freelist has already dropped to or below
+// exact before/after page accounting, an optional writer-locked freelist floor
+// (when minFreeBytes > 0 and the freelist has already dropped to or below
 // minFreeBytes under writeMu, the slice returns without running
-// PRAGMA incremental_vacuum.
-func (s *Store) IncrementalVacuumSliceDetailContext(ctx context.Context, maxPages int, minFreeBytes int64) (IncrementalVacuumSliceResult, error) {
+// PRAGMA incremental_vacuum), and control over whether an over-budget WAL may
+// be reset by this call (true for boot/drain; false for pending backlog turns,
+// which defer with ErrMaintenanceBusy instead of running WAL resets).
+func (s *Store) IncrementalVacuumSliceDetailContext(ctx context.Context, maxPages int, minFreeBytes int64, allowWALReset bool) (IncrementalVacuumSliceResult, error) {
 	if ctx == nil {
 		return IncrementalVacuumSliceResult{}, errors.New("store_sqlite: incremental vacuum: nil context")
 	}
@@ -338,11 +397,15 @@ func (s *Store) IncrementalVacuumSliceDetailContext(ctx context.Context, maxPage
 		if s.bulkWindowOpen.Load() || s.writeWanted() || s.buildLaneBusy() {
 			return incrementalVacuumBusy("interactive demand active")
 		}
-		if err := s.boundIncrementalVacuumWAL(ctx, runCtx); err != nil {
-			return err
+		if allowWALReset {
+			if err := s.boundIncrementalVacuumWAL(ctx, runCtx); err != nil {
+				return err
+			}
+		} else if s.IncrementalVacuumWALOverBudget() {
+			return incrementalVacuumBusy("wal budget exceeded")
 		}
 		var sliceErr error
-		res, sliceErr = s.incrementalVacuumSlice(ctx, runCtx, maxPages, minFreeBytes)
+		res, sliceErr = s.incrementalVacuumSlice(ctx, runCtx, maxPages, minFreeBytes, allowWALReset)
 		if sliceErr != nil {
 			return sliceErr
 		}
@@ -350,7 +413,7 @@ func (s *Store) IncrementalVacuumSliceDetailContext(ctx context.Context, maxPage
 		// PASSIVE truncates the main file to it (on Windows only once no
 		// connection maps the file; see TruncateReclaimedFileContext). A
 		// failure here loses nothing: the next checkpoint backfills it.
-		if res.ReclaimedBytes > 0 && runCtx.Err() == nil {
+		if res.ReclaimedBytes > 0 && runCtx.Err() == nil && !s.writeWanted() && !s.buildLaneBusy() {
 			_, _, _ = s.passiveBackfill(runCtx)
 		}
 		return nil
@@ -451,7 +514,7 @@ func (s *Store) boundIncrementalVacuumWAL(ctx, runCtx context.Context) error {
 
 // incrementalVacuumSlice runs the slice's statement on the writer connection
 // under a briefly acquired writeMu.
-func (s *Store) incrementalVacuumSlice(ctx, runCtx context.Context, maxPages int, minFreeBytes int64) (IncrementalVacuumSliceResult, error) {
+func (s *Store) incrementalVacuumSlice(ctx, runCtx context.Context, maxPages int, minFreeBytes int64, allowWALReset bool) (IncrementalVacuumSliceResult, error) {
 	if hook := incrementalVacuumBeforeSliceLock; hook != nil {
 		hook()
 	}
@@ -470,7 +533,9 @@ func (s *Store) incrementalVacuumSlice(ctx, runCtx context.Context, maxPages int
 	// writer, before this slice adds frames to it.
 	walPath := s.dbPath + "-wal"
 	if s.walOwnedByReclaim(walPath) {
-		s.wakeWALReclaimForBound()
+		if allowWALReset {
+			s.wakeWALReclaimForBound()
+		}
 		return IncrementalVacuumSliceResult{}, incrementalVacuumBusy("wal owned by reclaim")
 	}
 	if max(s.retirementLogBytes(), s.observedWALFileSize(walPath)) > incrementalVacuumWALBudgetBytes {
@@ -497,7 +562,7 @@ func (s *Store) incrementalVacuumSlice(ctx, runCtx context.Context, maxPages int
 		}, nil
 	}
 	stmtCtx, cancelStmt := context.WithCancel(runCtx)
-	stopWatch, yielded := s.cancelOnEditCycle(cancelStmt)
+	stopWatch, yielded := s.cancelOnInteractiveDemand(cancelStmt)
 	_, execErr := conn.ExecContext(stmtCtx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, maxPages))
 	stopWatch()
 	cancelStmt()

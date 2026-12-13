@@ -1012,7 +1012,7 @@ func TestIncrementalVacuumSliceDetailAndPageStatsContext(t *testing.T) {
 				freeBytes, totalBytes, freeBefore*ps, totalBefore*ps)
 		}
 
-		res, err := s.IncrementalVacuumSliceDetailContext(ctx, 64, 0)
+		res, err := s.IncrementalVacuumSliceDetailContext(ctx, 64, 0, true)
 		if err != nil {
 			t.Fatalf("IncrementalVacuumSliceDetailContext: %v", err)
 		}
@@ -1050,7 +1050,7 @@ func TestIncrementalVacuumSliceDetailAndPageStatsContext(t *testing.T) {
 			// Simulate concurrent writes consuming freelist pages right before writeMu.
 			seedPaddedFiles(t, s, "reuse", 18, 50)
 		}
-		res, err := s.IncrementalVacuumSliceDetailContext(ctx, 128, minFreeBytes)
+		res, err := s.IncrementalVacuumSliceDetailContext(ctx, 128, minFreeBytes, true)
 		incrementalVacuumBeforeSliceLock = nil
 		if err != nil {
 			t.Fatalf("IncrementalVacuumSliceDetailContext: %v", err)
@@ -1084,7 +1084,7 @@ func TestIncrementalVacuumSliceDetailAndPageStatsContext(t *testing.T) {
 			_ = s.Close()
 			t.Fatal(err)
 		}
-		res, err := s.IncrementalVacuumSliceDetailContext(ctx, 128, 0)
+		res, err := s.IncrementalVacuumSliceDetailContext(ctx, 128, 0, true)
 		if err != nil || res.ReclaimedBytes <= 0 {
 			_ = s.Close()
 			t.Fatalf("slice: %+v err=%v", res, err)
@@ -1138,6 +1138,191 @@ func TestIncrementalVacuumSliceDetailAndPageStatsContext(t *testing.T) {
 		release()
 		if active, last := s.ForegroundWriteActivity(); active || last.IsZero() {
 			t.Fatalf("after release: active=%v last=%v, want false/non-zero", active, last)
+		}
+	})
+}
+
+func TestIncrementalVacuumSliceDetailNoWALResetOverBudget(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "0")
+	t.Setenv("GORTEX_SQLITE_WAL_AUTOCHECKPOINT_PAGES", "0")
+	previousBudget := incrementalVacuumWALBudgetBytes
+	incrementalVacuumWALBudgetBytes = 512 << 10
+	t.Cleanup(func() {
+		incrementalVacuumWALBudgetBytes = previousBudget
+		incrementalVacuumBeforeSliceLock = nil
+	})
+	ctx := context.Background()
+
+	s := openReclaimableStore(t)
+	wake := make(chan struct{}, 1)
+	s.walReclaimWake.Store(&wake)
+	t.Cleanup(func() { s.walReclaimWake.Store(nil); s.walShrinkPending.Store(false) })
+
+	if s.IncrementalVacuumWALOverBudget() {
+		t.Fatal("freshly checkpointed store must not report WAL over budget")
+	}
+
+	// Grow WAL past budget with NO pinned reader: allowWALReset=true would reset it,
+	// while allowWALReset=false (pending mode) must refuse without resetting or waking reclaim.
+	growWALPast(t, s, 2*incrementalVacuumWALBudgetBytes, "nobudget")
+	if !s.IncrementalVacuumWALOverBudget() {
+		t.Fatal("WAL above budget must report IncrementalVacuumWALOverBudget() == true")
+	}
+	walBefore := walFileSize(s.dbPath + "-wal")
+	resetsBefore := s.WALReclaimStats().ShrinkInPlaceResets
+	if _, err := s.IncrementalVacuumSliceDetailContext(ctx, 64, 0, false); !errors.Is(err, ErrMaintenanceBusy) {
+		t.Fatalf("allowWALReset=false over budget: %v, want ErrMaintenanceBusy", err)
+	}
+	if walAfter := walFileSize(s.dbPath + "-wal"); walAfter < walBefore {
+		t.Fatalf("allowWALReset=false unexpectedly reset WAL: %d -> %d", walBefore, walAfter)
+	}
+	if got := s.WALReclaimStats().ShrinkInPlaceResets; got != resetsBefore {
+		t.Fatalf("allowWALReset=false triggered shrink-in-place reset: %d -> %d", resetsBefore, got)
+	}
+	select {
+	case <-wake:
+		t.Fatal("allowWALReset=false must not wake WAL reclaimer")
+	default:
+	}
+
+	// TOCTOU window: WAL becomes reclaim-owned after initial check, before writeMu.
+	if err := s.CheckpointWAL(); err != nil {
+		t.Fatal(err)
+	}
+	incrementalVacuumBeforeSliceLock = func() {
+		s.walShrinkPending.Store(true)
+	}
+	_, err := s.IncrementalVacuumSliceDetailContext(ctx, 64, 0, false)
+	incrementalVacuumBeforeSliceLock = nil
+	s.walShrinkPending.Store(false)
+	if !errors.Is(err, ErrMaintenanceBusy) {
+		t.Fatalf("allowWALReset=false TOCTOU shrinkPending: %v, want ErrMaintenanceBusy", err)
+	}
+	select {
+	case <-wake:
+		t.Fatal("allowWALReset=false TOCTOU must not wake WAL reclaimer")
+	default:
+	}
+
+	// allowWALReset=true (boot/drain) still resets an unpinned over-budget WAL and slices.
+	growWALPast(t, s, 2*incrementalVacuumWALBudgetBytes, "allowreset")
+	res, err := s.IncrementalVacuumSliceDetailContext(ctx, 64, 0, true)
+	if err != nil || res.ReclaimedBytes <= 0 {
+		t.Fatalf("allowWALReset=true over budget: res=%+v err=%v, want reclaimed > 0", res, err)
+	}
+}
+
+func TestIncrementalVacuumMidSliceInteractiveDemandPreemption(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("cancelOnInteractiveDemand interrupts on AnnounceWrite and writeMu waiter without build lane", func(t *testing.T) {
+		s := openReclaimableStore(t)
+		s.SetBuildLaneBusy(nil) // primary checkout: no linked-checkout build lane predicate
+
+		stepCtx, cancel := context.WithCancel(ctx)
+		stopWatch, yielded := s.cancelOnInteractiveDemand(cancel)
+		defer func() {
+			stopWatch()
+			cancel()
+		}()
+		select {
+		case <-stepCtx.Done():
+			t.Fatal("cancelOnInteractiveDemand fired before any interactive demand")
+		case <-time.After(2 * walCheckpointCycleYieldPoll):
+		}
+
+		release := s.AnnounceWrite()
+		select {
+		case <-stepCtx.Done():
+		case <-time.After(time.Second):
+			release()
+			t.Fatal("AnnounceWrite did not cancel in-flight watch promptly")
+		}
+		release()
+		if !yielded.Load() {
+			t.Fatal("yielded must be true after AnnounceWrite cancellation")
+		}
+
+		// Foreground waiter parked on writeMu also cancels without AnnounceWrite.
+		s.writeMu.Lock()
+		stepCtx2, cancel2 := context.WithCancel(ctx)
+		stopWatch2, yielded2 := s.cancelOnInteractiveDemand(cancel2)
+		waitCtx, cancelWait := context.WithCancel(ctx)
+		waitDone := make(chan struct{})
+		go func() {
+			defer close(waitDone)
+			if err := s.writeMu.LockContext(waitCtx); err == nil {
+				s.writeMu.Unlock()
+			}
+		}()
+		select {
+		case <-stepCtx2.Done():
+		case <-time.After(time.Second):
+			cancelWait()
+			s.writeMu.Unlock()
+			<-waitDone
+			stopWatch2()
+			cancel2()
+			t.Fatal("foreground writeMu waiter did not cancel in-flight watch promptly")
+		}
+		cancelWait()
+		s.writeMu.Unlock()
+		<-waitDone
+		stopWatch2()
+		cancel2()
+		if !yielded2.Load() {
+			t.Fatal("yielded must be true after foreground writeMu waiter cancellation")
+		}
+	})
+
+	t.Run("concurrent primary AnnounceWrite completes promptly against active slice", func(t *testing.T) {
+		s, err := Open(filepath.Join(t.TempDir(), "preempt-live.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		seedPaddedFiles(t, s, "big", 80, 50)
+		for f := 1; f < 80; f++ {
+			s.EvictFile(fmt.Sprintf("big/f%03d.go", f))
+		}
+		if err := s.CheckpointWAL(); err != nil {
+			t.Fatal(err)
+		}
+
+		entered := make(chan struct{})
+		t.Cleanup(func() { incrementalVacuumBeforeSliceLock = nil })
+		incrementalVacuumBeforeSliceLock = func() { close(entered) }
+
+		sliceDone := make(chan error, 1)
+		go func() {
+			_, err := s.IncrementalVacuumSliceDetailContext(ctx, 2048, 0, false)
+			sliceDone <- err
+		}()
+		<-entered
+		incrementalVacuumBeforeSliceLock = nil
+
+		// Announce and execute a real primary-checkout write right as the slice takes writeMu.
+		start := time.Now()
+		release := s.AnnounceWrite()
+		writeErr := s.AddBatchChecked([]*graph.Node{{
+			ID:       "primary/edit.go::Saved",
+			Kind:     graph.KindFunction,
+			Name:     "Saved",
+			FilePath: "primary/edit.go",
+		}}, nil)
+		release()
+		writeWait := time.Since(start)
+		if writeErr != nil {
+			t.Fatalf("primary edit write failed: %v", writeErr)
+		}
+		if writeWait > 2*time.Second {
+			t.Fatalf("primary edit waited %s behind slice, want bounded wait", writeWait)
+		}
+		if err := <-sliceDone; err != nil && !errors.Is(err, ErrMaintenanceBusy) {
+			t.Fatalf("slice returned unexpected error: %v", err)
+		}
+		if s.GetNode("primary/edit.go::Saved") == nil || s.GetNode("big/f000.go::N0") == nil {
+			t.Fatal("nodes unreadable after concurrent slice/edit")
 		}
 	})
 }

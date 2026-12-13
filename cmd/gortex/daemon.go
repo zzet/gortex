@@ -463,6 +463,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// burst drains, advance single bounded slices during a pending backlog,
 		// and continue a boot reclamation that hit its cap.
 		retirementWorker.SetHasPendingDrain(compactionGate.pendingReclaim.Load)
+		retirementWorker.SetHasPendingReclaim(compactionGate.pendingSlices.Load)
 		retirementWorker.SetOnDrain(func(ctx context.Context) bool {
 			return runDaemonPostDrainReclaim(ctx, compactionGate, state.graph, logger)
 		})
