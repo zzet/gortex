@@ -39,6 +39,15 @@ type plannedBatchEdit struct {
 	idx             int
 	node            *graph.Node
 	err             string
+	// pendingReceipt is the publication of an earlier edit that err waits for.
+	pendingReceipt string
+}
+
+// batchSymbolPendingMessage says how to retry a batch that was refused because
+// an earlier edit of a target's file is still publishing. An aborted batch is
+// replayed, not run again, under its own transaction_id.
+func batchSymbolPendingMessage(symbolID string) string {
+	return "cannot resolve " + symbolID + " yet: wait for the earlier edit of its file to publish, then send the batch again with a new transaction_id"
 }
 
 type batchFileBuffer struct {
@@ -210,6 +219,9 @@ func batchFailureResults(plans []plannedBatchEdit, failedAt int, message string)
 		if i == failedAt {
 			result.Status = "failed"
 			result.Error = message
+			if plan.pendingReceipt != "" {
+				result.ErrorCode, result.Retriable, result.ReindexReceipt = ErrCodeSymbolEditPending, true, plan.pendingReceipt
+			}
 		}
 		results[i] = result
 	}
@@ -319,6 +331,18 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 				plan.err = "old_source and new_source are identical"
 			default:
 				plan.node = s.engineFor(ctx).GetSymbol(edit.SymbolID)
+				if plan.node == nil {
+					var waitErr error
+					plan.node, plan.pendingReceipt, waitErr = s.pendingSymbolTarget(ctx, edit.SymbolID)
+					if waitErr != nil {
+						plan.err = mutationLockError("edit", waitErr)
+						break
+					}
+					if plan.pendingReceipt != "" {
+						plan.err = batchSymbolPendingMessage(edit.SymbolID)
+						break
+					}
+				}
 				if plan.node == nil {
 					plan.err = "symbol not found: " + edit.SymbolID
 					break
@@ -1073,6 +1097,9 @@ func (s *Server) locateBatchSymbolsUnderLock(ctx context.Context, plans []planne
 		}
 		start, end, err := s.symbolLinesUnderLock(ctx, plan.node, plan.absPath, buffer.original)
 		if err != nil {
+			if plan.pendingReceipt = s.pendingLocateReceipt(ctx, plan.node, plan.absPath, err); plan.pendingReceipt != "" {
+				return i, errors.New(batchSymbolPendingMessage(plan.edit.SymbolID))
+			}
 			return i, fmt.Errorf("locate %s before batch commit: %w", plan.edit.SymbolID, err)
 		}
 		current := *plan.node

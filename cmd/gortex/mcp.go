@@ -634,6 +634,8 @@ func serveEmbeddedMCP(cmd *cobra.Command, logger *zap.Logger, start embeddedMCPS
 
 		serverHandler := server.NewHandler(srv.MCPServer(), g, version, logger)
 		serverHandler.SetToolPromoter(srv.EnsureToolPromotedForSession)
+		// Direct store reads wait out a bare-root owner transfer like tool calls do.
+		serverHandler.SetDirectReadAdmission(srv.AdmitDirectRead)
 		if cm != nil {
 			serverHandler.SetConfigManager(cm)
 		}

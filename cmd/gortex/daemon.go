@@ -665,6 +665,8 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// manager, and federation router — so this is pure composition.
 		v1 := server.NewHandler(state.mcpServer.MCPServer(), state.graph, version, logger)
 		v1.SetToolPromoter(state.mcpServer.EnsureToolPromotedForSession)
+		// Direct store reads wait out a bare-root owner transfer like tool calls do.
+		v1.SetDirectReadAdmission(state.mcpServer.AdmitDirectRead)
 
 		if state.configManager != nil {
 			v1.SetConfigManager(state.configManager)
@@ -2330,6 +2332,8 @@ func repoStateLabel(r daemon.TrackedRepoStatus) string {
 	switch {
 	case r.Missing:
 		return "MISSING"
+	case r.Rebuilding:
+		return fmt.Sprintf("rebuilding %d%%", r.RebuildPercent)
 	case r.Loading:
 		return "loading"
 	case r.Unloaded:

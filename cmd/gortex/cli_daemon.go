@@ -143,7 +143,7 @@ func extractToolResult(resp []byte) (json.RawMessage, error) {
 		switch data.ErrorCode {
 		case "repo_not_tracked":
 			return nil, ErrRepoNotTracked
-		case string(gortexmcp.ErrCodeRepoLoading):
+		case string(gortexmcp.ErrCodeRepoLoading), string(gortexmcp.ErrCodeRepoRebuilding):
 			repo := data.Repo
 			if repo == "" {
 				repo = data.RepoPath
@@ -420,7 +420,7 @@ func startupConfiguredRoot(deadline time.Time, instance, cwd string) string {
 	// can take over between ControlProbe and index_health, changing the
 	// phase while the configured repository is still queued or running.
 	repo := health.Repos[0]
-	if repo.State != indexer.RepoLoadQueued && repo.State != indexer.RepoLoadRunning {
+	if repo.State != indexer.RepoLoadQueued && repo.State != indexer.RepoLoadRunning && repo.State != indexer.RepoLoadRebuilding {
 		return ""
 	}
 	return repo.Path
