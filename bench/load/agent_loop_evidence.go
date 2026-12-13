@@ -62,6 +62,7 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 		}
 		// Task mode returns markdown, including an echo of the prompt. Only
 		// an exact ranked symbol ID counts, never that echo or a neighbour.
+		// Example: 1. Quote00  function  ·  quotes/lane00/quote00.go:3  ·  id: quotes/lane00/quote00.go::Quote00
 		id := a.repo.Prefix + "/" + t.file + "::" + t.name
 		for line := range strings.SplitSeq(string(text), "\n") {
 			rank, rest, ok := strings.Cut(strings.TrimSpace(line), ".")
