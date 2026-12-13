@@ -2,8 +2,6 @@ package mcp
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -1276,29 +1274,32 @@ func fitDiffContextFreshnessJSON(fields map[string]any, req mcp.CallToolRequest,
 		totalSymbols = offset + pageSyms
 	}
 	if cursorSig == "" && offset == 0 && pageSyms == totalSymbols {
-		// Single-page risk-sorted diff being split by late freshness trimming:
-		// switch to canonical file_path order and compute its set fingerprint so
-		// page 2 aligns with handleDiffContext's canonical path order.
-		slices.SortFunc(entries, func(a, b fileEntry) int {
-			ap, _ := a.group["file_path"].(string)
-			bp, _ := b.group["file_path"].(string)
-			return strings.Compare(ap, bp)
-		})
-		h := sha256.New()
-		for _, e := range entries {
+		// Single-page diff being split by late freshness trimming: keep risk
+		// order ("r:") when the impact walk completed, or switch to canonical
+		// file_path order ("p:") when incomplete or unknown.
+		mode := diffCursorModePath
+		if complete, ok := fields["complete"].(bool); ok && complete {
+			mode = diffCursorModeRisk
+		} else {
+			slices.SortFunc(entries, func(a, b fileEntry) int {
+				ap, _ := a.group["file_path"].(string)
+				bp, _ := b.group["file_path"].(string)
+				return strings.Compare(ap, bp)
+			})
+		}
+		fpGroups := make([]diffFingerprintGroup, len(entries))
+		for i, e := range entries {
 			fp, _ := e.group["file_path"].(string)
-			_, _ = h.Write([]byte(fp))
-			_, _ = h.Write([]byte{0})
+			ids := make([]string, 0, len(e.syms))
 			for _, sItem := range e.syms {
 				if sm, ok := sItem.(map[string]any); ok {
 					id, _ := sm["id"].(string)
-					_, _ = h.Write([]byte(id))
-					_, _ = h.Write([]byte{0})
+					ids = append(ids, id)
 				}
 			}
-			_, _ = h.Write([]byte{'\n'})
+			fpGroups[i] = diffFingerprintGroup{filePath: fp, ids: ids}
 		}
-		cursorSig = hex.EncodeToString(h.Sum(nil)[:8])
+		cursorSig = diffGroupsFingerprint(mode, fpGroups)
 	}
 
 	buildCandidate := func(keep int) ([]byte, bool) {

@@ -372,6 +372,8 @@ func TestDiffContextSmallDiffAndOrderChangeRejection(t *testing.T) {
 		require.Equal(t, true, p1Obj["truncated"])
 		nextCursor, _ := p1Obj["next_cursor"].(string)
 		require.NotEmpty(t, nextCursor)
+		_, p1Sig := decodeTaggedCursor(nextCursor)
+		require.True(t, strings.HasPrefix(p1Sig, diffCursorModePath), "incomplete walk must emit path-mode cursor, got %q", p1Sig)
 
 		seen := map[string]bool{}
 		for _, fg := range p1Obj["files"].([]any) {
@@ -405,6 +407,101 @@ func TestDiffContextSmallDiffAndOrderChangeRejection(t *testing.T) {
 		for _, id := range wantIDs {
 			require.True(t, seen[id], "missing symbol %s after jittered walk", id)
 		}
+
+		// Call 2 finishing completely (complete: false -> true) still honors the "p:"
+		// path-mode cursor without invalidation.
+		ctxFast := withRequestView(t.Context(), &requestView{kind: requestViewKindWorktree, viewRoot: jDir, reader: jg})
+		p2FastRes, err := jSrv.handleDiffContext(ctxFast, p2Req)
+		require.NoError(t, err)
+		require.False(t, p2FastRes.IsError, "p:-mode cursor must remain valid when call 2 finishes within budget: %s", resultText(p2FastRes))
+		require.Equal(t, false, resultJSON(t, p2FastRes)["truncated"])
+	})
+
+	// 2b. Complete impact walk on a large (>50 symbol) diff keeps risk-first ordering
+	// ("r:" cursor) so HIGH/MEDIUM files appear on page 1 even if alphabetically last,
+	// and explicitly refuses if page 2's walk becomes incomplete.
+	t.Run("complete_large_diff_preserves_risk_first_order", func(t *testing.T) {
+		rDir, rRun, rWrite := initDiffBudgetRepo(t)
+		writeLarge := func(ver string) {
+			for f := 0; f < 3; f++ {
+				var b strings.Builder
+				b.WriteString("package pkg\n\n")
+				for s := 0; s < 18; s++ {
+					fmt.Fprintf(&b, "func Cold%dSym%02d() string { return %q }\n", f+1, s, fmt.Sprintf("%s-%d-%02d", ver, f+1, s))
+				}
+				rWrite(fmt.Sprintf("pkg/a_cold%d.go", f+1), b.String())
+			}
+			rWrite("pkg/z_hot.go", fmt.Sprintf("package pkg\n\nfunc HotTarget() string { return %q }\nfunc HotHelper() string { return HotTarget() }\n", ver))
+			var callers strings.Builder
+			callers.WriteString("package pkg\n\n")
+			for c := 0; c < 12; c++ {
+				fmt.Fprintf(&callers, "func Caller%02d() string { return HotTarget() }\n", c)
+			}
+			rWrite("pkg/callers.go", callers.String())
+		}
+		writeLarge("base")
+		rRun("add", ".")
+		rRun("commit", "-m", "base")
+		rRun("tag", "base-ref")
+		writeLarge("head")
+		rRun("add", ".")
+		rRun("commit", "-m", "head")
+
+		rg := graph.New()
+		rIdx := indexer.New(rg, testRegistry(), config.Default().Index, zap.NewNop())
+		_, rErr := rIdx.Index(rDir)
+		require.NoError(t, rErr)
+		rSrv := NewServer(query.NewEngine(rg), rg, rIdx, nil, zap.NewNop(), nil)
+
+		p1Req := mcplib.CallToolRequest{}
+		p1Req.Params.Name = "diff_context"
+		p1Req.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref", "max_bytes": 0}
+		p1Res, err := rSrv.handleDiffContext(t.Context(), p1Req)
+		require.NoError(t, err)
+		require.False(t, p1Res.IsError, resultText(p1Res))
+		p1Obj := resultJSON(t, p1Res)
+		require.Equal(t, true, p1Obj["complete"])
+		require.Equal(t, true, p1Obj["truncated"])
+		p1Files := p1Obj["files"].([]any)
+		require.NotEmpty(t, p1Files)
+		firstFile := p1Files[0].(map[string]any)
+		require.Equal(t, "pkg/z_hot.go", firstFile["file_path"], "higher-risk file must sort first on page 1 when complete==true")
+		require.NotEqual(t, "LOW", firstFile["risk"])
+
+		rCursor, _ := p1Obj["next_cursor"].(string)
+		require.NotEmpty(t, rCursor)
+		_, rSig := decodeTaggedCursor(rCursor)
+		require.True(t, strings.HasPrefix(rSig, diffCursorModeRisk), "complete walk must emit risk-mode cursor, got %q", rSig)
+
+		seen := map[string]bool{}
+		for _, id := range diffPayloadSymbolIDs(t, p1Obj) {
+			seen[id] = true
+		}
+		require.Len(t, seen, 50)
+
+		p2Req := mcplib.CallToolRequest{}
+		p2Req.Params.Name = "diff_context"
+		p2Req.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref", "max_bytes": 0, "cursor": rCursor}
+		p2Res, err := rSrv.handleDiffContext(t.Context(), p2Req)
+		require.NoError(t, err)
+		require.False(t, p2Res.IsError, resultText(p2Res))
+		p2Obj := resultJSON(t, p2Res)
+		require.Equal(t, false, p2Obj["truncated"])
+		for _, id := range diffPayloadSymbolIDs(t, p2Obj) {
+			require.False(t, seen[id], "duplicate symbol %s across risk-ordered pages", id)
+			seen[id] = true
+		}
+		require.Len(t, seen, 55)
+
+		// If page 2 exhausts the impact budget (complete: true -> false), the "r:"
+		// cursor must refuse cleanly instead of silently mixing orders.
+		rSrv.diffImpactBudget = 120 * time.Millisecond
+		stalledReader := &slowImpactReader{Reader: rg, stallAt: 1}
+		stalledCtx := withRequestView(t.Context(), &requestView{kind: requestViewKindWorktree, viewRoot: rDir, reader: stalledReader})
+		stalledRes, err := rSrv.handleDiffContext(stalledCtx, p2Req)
+		require.NoError(t, err)
+		require.True(t, stalledRes.IsError)
+		require.Contains(t, resultText(stalledRes), "cursor invalidated")
 	})
 
 	// 3. Real diff change invalidates an active cursor.
@@ -1061,7 +1158,7 @@ func TestRoutedWorktreeRiderHonorsByteBudgetWithoutRegression(t *testing.T) {
 			"total_files":   2,
 			"truncated":     true,
 			"complete":      true,
-			"next_cursor":   encodeResumeCursor(3, "aabbccdd11223344"),
+			"next_cursor":   encodeResumeCursor(3, "r:aabbccdd11223344"),
 			"freshness": map[string]any{
 				"requested_view": "worktree:wt-1",
 				"actual_view":    "worktree:wt-1",
@@ -1087,7 +1184,76 @@ func TestRoutedWorktreeRiderHonorsByteBudgetWithoutRegression(t *testing.T) {
 		require.Less(t, len(keptSyms), 3)
 		nextOff, nextSig := decodeTaggedCursor(lateObj["next_cursor"].(string))
 		require.Equal(t, len(keptSyms), nextOff)
-		require.Equal(t, "aabbccdd11223344", nextSig)
+		require.Equal(t, "r:aabbccdd11223344", nextSig)
+
+		// Single-page late split computes the shared fingerprint in "r:" mode when complete==true
+		// (preserving risk order) and in "p:" mode when complete==false (switching to path order).
+		for _, tc := range []struct {
+			name       string
+			complete   bool
+			wantMode   string
+			wantFirst  string
+			wantGroups []diffFingerprintGroup
+		}{
+			{
+				name:      "complete_keeps_risk_order",
+				complete:  true,
+				wantMode:  diffCursorModeRisk,
+				wantFirst: "pkg/z_hot.go",
+				wantGroups: []diffFingerprintGroup{
+					{filePath: "pkg/z_hot.go", ids: []string{"pkg/z_hot.go::Hot"}},
+					{filePath: "pkg/a_cold.go", ids: []string{"pkg/a_cold.go::Cold1", "pkg/a_cold.go::Cold2"}},
+				},
+			},
+			{
+				name:      "incomplete_switches_to_path_order",
+				complete:  false,
+				wantMode:  diffCursorModePath,
+				wantFirst: "pkg/a_cold.go",
+				wantGroups: []diffFingerprintGroup{
+					{filePath: "pkg/a_cold.go", ids: []string{"pkg/a_cold.go::Cold1", "pkg/a_cold.go::Cold2"}},
+					{filePath: "pkg/z_hot.go", ids: []string{"pkg/z_hot.go::Hot"}},
+				},
+			},
+		} {
+			singlePayload := map[string]any{
+				"files": []map[string]any{
+					{
+						"file_path": "pkg/z_hot.go",
+						"risk":      "HIGH",
+						"symbols":   []map[string]any{{"id": "pkg/z_hot.go::Hot", "name": "Hot", "kind": "function", "start_line": 1, "source": strings.Repeat("h", 200)}},
+					},
+					{
+						"file_path": "pkg/a_cold.go",
+						"risk":      "LOW",
+						"symbols": []map[string]any{
+							{"id": "pkg/a_cold.go::Cold1", "name": "Cold1", "kind": "function", "start_line": 1, "source": strings.Repeat("c", 200)},
+							{"id": "pkg/a_cold.go::Cold2", "name": "Cold2", "kind": "function", "start_line": 10, "source": strings.Repeat("c", 200)},
+						},
+					},
+				},
+				"total_symbols": 3,
+				"total_files":   2,
+				"truncated":     false,
+				"complete":      tc.complete,
+				"freshness": map[string]any{
+					"requested_view": "worktree:wt-1",
+					"actual_view":    "worktree:wt-1",
+					"exact":          true,
+				},
+			}
+			sRaw, err := json.Marshal(singlePayload)
+			require.NoError(t, err)
+			sReq := mcplib.CallToolRequest{}
+			sReq.Params.Name = "diff_context"
+			sReq.Params.Arguments = map[string]any{"max_bytes": 460}
+			sRes := fitToolFreshnessBudget(t.Context(), sReq, mcplib.NewToolResultText(string(sRaw)))
+			require.False(t, sRes.IsError, "%s: %s", tc.name, resultText(sRes))
+			sObj := resultJSON(t, sRes)
+			require.Equal(t, tc.wantFirst, sObj["files"].([]any)[0].(map[string]any)["file_path"], tc.name)
+			_, gotSig := decodeTaggedCursor(sObj["next_cursor"].(string))
+			require.Equal(t, diffGroupsFingerprint(tc.wantMode, tc.wantGroups), gotSig, tc.name)
+		}
 	})
 
 	// (d) Near-cap routed read_file with list metadata (omissions + dependents):
