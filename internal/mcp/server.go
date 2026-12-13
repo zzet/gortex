@@ -1597,7 +1597,7 @@ Worktree and branch routing:
 // codingAgentInstructions is intentionally terse because some MCP hosts repeat
 // initialize instructions beside every rendered tool. It describes what to do,
 // not how the server versions or implements its tool surface.
-const codingAgentInstructions = `When Gortex can serve the step: MUST use Gortex MCP. First explicit-file read per new user request: read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true}); do not localize. Unknown file/symbol/evidence: explore(operation:"localize"); obey completion.required_action; stop at answer_ready. Diagnosis/change: explore(operation:"task"); 1 follow-up. Pre-edit: change(operation:"impact"); signature: change(operation:"verify"). Mutate only via edit/refactor. Post-edit: change(operation:"detect"), tests/guards/contract. capabilities only if fields unknown.
+const codingAgentInstructions = `When Gortex can serve the step: MUST use Gortex MCP. First explicit-file read per new user request: read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true}); do not localize. Diagnosis/change: explore(operation:"task"); 1 focused follow-up. For a location-only answer: explore(operation:"localize"); obey completion.required_action and stop at answer_ready. For change lookups, follow explicit continuation. Pre-edit: change(operation:"impact"); signature: change(operation:"verify"). Mutate only via edit/refactor. Post-edit: change(operation:"detect"), tests/guards/contract. capabilities only if fields unknown.
 
 Worktree and branch routing:
 
@@ -1843,6 +1843,9 @@ func (s *Server) instructionsForRepoLoad(cwd, base string, rec indexer.RepoLoad)
 			return ServerInstructionsPendingFamilyLoad(cwd, rec, roots...)
 		}
 		return ServerInstructionsUnavailable(rec.Root, rec.Reason)
+	}
+	if stage, _, _, percent, rebuilding := rec.RebuildProgress(); rebuilding {
+		return ServerInstructionsRebuilding(rec.Label(), stage, percent) + "\n\n" + base
 	}
 	phase, percent := s.WarmupProgress()
 	return ServerInstructionsLoading(rec.Label(), phase, percent) + "\n\n" + base

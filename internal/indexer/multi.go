@@ -4672,7 +4672,14 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		// here) because the changed-file set is not enumerated on this path, so
 		// callers must key "did this repo change" off FullRetrack instead.
 		fullRetrack := func() (*IndexResult, error) {
-			r, e := idx.indexCtxRaw(withReplacementIndex(ctx), absPath)
+			retrackCtx := withReplacementIndex(ctx)
+			// Mark the repository rebuilding before the evict step, so its
+			// refusals name this rebuild and its progress for the whole
+			// evict-to-publish window. Publication or a failed job ends it.
+			if rebuild := mi.BeginRepoRebuild(absPath); rebuild != nil {
+				retrackCtx = progress.WithReporter(retrackCtx, teeReporter{rebuild, progress.FromContext(retrackCtx)})
+			}
+			r, e := idx.indexCtxRaw(retrackCtx, absPath)
 			if e == nil && r != nil {
 				r.FullRetrack = true
 			}
