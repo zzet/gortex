@@ -4216,6 +4216,10 @@ type batchEditResult struct {
 	// CRLF<->LF-tolerant fallback and the replacement was written with the
 	// file's own line terminators.
 	EOLNormalized bool `json:"eol_normalized,omitempty"`
+	// ErrorCode and Retriable type a failed item whose target an earlier edit
+	// is still publishing; ReindexReceipt then names that edit.
+	ErrorCode ErrorCode `json:"error_code,omitempty"`
+	Retriable bool      `json:"retriable,omitempty"`
 }
 
 // batchEditItemsSchema is the JSON Schema for one batch_edit item: a
