@@ -60,7 +60,7 @@ func TestCommittedSourceReconcileReceiptKeepsItsOwnerAndVerdict(t *testing.T) {
 
 			// A later watcher generation and an ordinary reparse must not
 			// rewrite this exact terminal receipt into their own success.
-			srv.resolveSupersededFailedReceipts(path, 1, indexer.MutationResult{Reindexed: true, AppliedGeneration: 1})
+			srv.resolveSupersededFailedReceipts(&mutationReceipt{path: path, generation: 1}, indexer.MutationResult{Reindexed: true, AppliedGeneration: 1})
 			srv.resolveReindexedPathReceipts(path, map[string]struct{}{receipt.id: {}})
 			require.False(t, receipt.outcome(true).Reindexed)
 			require.Equal(t, tc.reason, srv.mutationStatusPayload(commit)["reason"])
