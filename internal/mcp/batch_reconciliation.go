@@ -95,7 +95,7 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 				failures, err = batchReconciliationFileErrors(result, group.paths)
 			}
 			if err == nil {
-				for _, prior := range s.batchReconciliationFailures(group.paths) {
+				for _, prior := range s.batchRepairCandidateReceipts(group.paths) {
 					i := slices.Index(group.paths, prior.path)
 					if prior != group.members[i].receipt && failures[prior.path] == nil && batchPathRepaired(result, prior.path) {
 						s.repairBatchReceipt(prior, group.members[i].receipt.sequence)
@@ -158,15 +158,15 @@ func (s *Server) repairOlderBatchFailures(path string, published uint64) {
 	if s.batchRepairCandidates.Load() == 0 {
 		return
 	}
-	for _, prior := range s.batchReconciliationFailures([]string{path}) {
+	for _, prior := range s.batchRepairCandidateReceipts([]string{path}) {
 		s.repairBatchReceipt(prior, published)
 	}
 }
 
 // Include unfinished members: an older failure may arrive after its repair.
 // A pending receipt stays visible until it actually completes.
-func (s *Server) batchReconciliationFailures(paths []string) []*mutationReceipt {
-	var failures []*mutationReceipt
+func (s *Server) batchRepairCandidateReceipts(paths []string) []*mutationReceipt {
+	var candidates []*mutationReceipt
 	s.mutationReceipts.Range(func(_, value any) bool {
 		receipt := value.(*mutationReceipt)
 		if receipt.batchPending == nil || !slices.Contains(paths, receipt.path) {
@@ -176,11 +176,11 @@ func (s *Server) batchReconciliationFailures(paths []string) []*mutationReceipt 
 		candidate := !receipt.reconciled
 		receipt.mu.RUnlock()
 		if candidate {
-			failures = append(failures, receipt)
+			candidates = append(candidates, receipt)
 		}
 		return true
 	})
-	return failures
+	return candidates
 }
 
 func batchReconciliationFileErrors(result *indexer.IndexResult, paths []string) (map[string]error, error) {

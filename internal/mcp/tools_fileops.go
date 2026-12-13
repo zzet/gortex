@@ -991,10 +991,6 @@ func incrementalReindexSucceeded(result *indexer.IndexResult, err error) bool {
 	return err == nil && result != nil && len(result.FailedFiles) == 0
 }
 
-// reindexFile refreshes the graph for a single file after a write. Best-effort:
-// non-source files or files outside any indexed repo are silently skipped.
-func (s *Server) reindexFile(absPath string) bool { return s.reindexFileObserved(absPath, nil) }
-
 func (s *Server) reindexFileObserved(absPath string, observer *indexer.ReadRepairObserver) bool {
 	return s.reindexFileResult(absPath, observer) != nil
 }

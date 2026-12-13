@@ -249,12 +249,12 @@ func TestBatchReconciliationReceiptIsolation(t *testing.T) {
 			completeFreshnessReceipt(receipt, indexer.MutationResult{Err: err})
 			require.Empty(t, s.laggingMutationReceipts(t.Context()))
 			require.Empty(t, s.freshnessFor(t.Context(), "relations", nil, []string{path}).state)
-			failures := s.batchReconciliationFailures([]string{path})
+			candidates := s.batchRepairCandidateReceipts([]string{path})
 			if tc.batch {
-				require.Len(t, failures, 1)
-				require.Same(t, receipt, failures[0])
+				require.Len(t, candidates, 1)
+				require.Same(t, receipt, candidates[0])
 			} else {
-				require.Empty(t, failures)
+				require.Empty(t, candidates)
 			}
 			s.resolveReindexedPathReceipts(path, map[string]struct{}{receipt.id: {}})
 			outcome := receipt.outcome(true)

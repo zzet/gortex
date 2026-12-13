@@ -22,13 +22,14 @@ import (
 
 func TestNoTicketDeleteReconcilesOnlyOwnedPaths(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		rel     string
-		ignored bool
+		name      string
+		rel       string
+		ignored   bool
+		graphOnly bool
 	}{
 		{name: "tracked", rel: "main.go"},
 		{name: "ignored", rel: "dist/ignored.go", ignored: true},
-		{name: "graph_only", rel: "guide.unparsedasset"},
+		{name: "graph_only", rel: "guide.unparsedasset", graphOnly: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, roots := newAnalyzeServer(t, false, analyzeRepoSpec{name: "repo", workspace: "ws", body: structuralBody("tracked")})
@@ -36,10 +37,10 @@ func TestNoTicketDeleteReconcilesOnlyOwnedPaths(t *testing.T) {
 			t.Cleanup(s.DrainBackground)
 			path := filepath.Join(roots["repo"], tc.rel)
 			key := "repo/" + tc.rel
-			if tc.rel != "main.go" {
+			if tc.ignored || tc.graphOnly {
 				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
 				require.NoError(t, os.WriteFile(path, []byte("document"), 0o600))
-				if !tc.ignored {
+				if tc.graphOnly {
 					_, known := testRegistry().DetectLanguage(path)
 					require.False(t, known)
 				}
@@ -67,6 +68,15 @@ func TestNoTicketDeleteReconcilesOnlyOwnedPaths(t *testing.T) {
 			}
 			require.True(t, outcome.Reindexed)
 			require.Empty(t, s.graph.GetFileNodes(key))
+			if tc.graphOnly {
+				nodes, edges := s.graph.AllNodes(), s.graph.AllEdges()
+				again, err := s.multiIndexer.IncrementalReindexRepo("repo", []string{path})
+				require.NoError(t, err)
+				require.Empty(t, again.FailedFiles)
+				require.Empty(t, again.EvictedFiles, "the first eviction must retire all ownership of the deleted file")
+				require.ElementsMatch(t, nodes, s.graph.AllNodes())
+				require.ElementsMatch(t, edges, s.graph.AllEdges())
+			}
 		})
 	}
 }
