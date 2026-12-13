@@ -441,7 +441,7 @@ func (ci *incrementalCloneIndex) UpdateFuncs(g graph.Store, repoPrefix string, f
 	pairs := make([]clones.Pair, 0, clonePairBatchSize)
 	seen := make(map[[2]string]struct{})
 	flush := func() {
-		materializeClonePairs(g, pairs, graph.EdgeSimilarTo, seen)
+		materializeClonePairs(g, pairs, graph.EdgeSimilarTo, seen, nil)
 		pairs = pairs[:0]
 	}
 	for _, item := range added {

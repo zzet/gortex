@@ -296,7 +296,7 @@ func prepareCloneFollowup(
 			return nil, err
 		}
 	}
-	_, baseline := detectClonesAndEmitEdgesWithBaselineCtx(ctx, scratch, repo, threshold)
+	_, baseline := detectClonesAndEmitEdgesWithBaselineCtx(ctx, scratch, repo, threshold, nil)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

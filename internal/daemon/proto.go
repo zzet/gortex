@@ -1442,10 +1442,18 @@ type TrackedRepoStatus struct {
 	// Loading is true when the repo is configured and its path exists, but
 	// the daemon has not finished warmup, so its index is not loaded yet.
 	// Unloaded remains true so older clients keep their existing behaviour.
-	Loading    bool   `json:"loading,omitempty"`
-	ErrorCode  string `json:"error_code,omitempty"`
-	OwnerPath  string `json:"owner_path,omitempty"`
-	OwnerState string `json:"owner_state,omitempty"`
+	Loading bool `json:"loading,omitempty"`
+	// Rebuilding is true while warmup runs a whole-repo re-track of a loading
+	// repo; the Rebuild fields are that rebuild's own progress. Loading stays
+	// true so older clients keep their existing behaviour.
+	Rebuilding        bool   `json:"rebuilding,omitempty"`
+	RebuildPhase      string `json:"rebuild_phase,omitempty"`
+	RebuildPercent    int    `json:"rebuild_percent,omitempty"`
+	RebuildFilesDone  int    `json:"rebuild_files_done,omitempty"`
+	RebuildFilesTotal int    `json:"rebuild_files_total,omitempty"`
+	ErrorCode         string `json:"error_code,omitempty"`
+	OwnerPath         string `json:"owner_path,omitempty"`
+	OwnerState        string `json:"owner_state,omitempty"`
 	// File indexing health includes unresolved failures and ledger read errors.
 	IndexHealthError string `json:"index_health_error,omitempty"`
 	FailedFiles      int    `json:"failed_files,omitempty"`

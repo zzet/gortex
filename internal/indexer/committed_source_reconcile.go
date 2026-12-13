@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -31,7 +32,16 @@ func (idx *Indexer) AdmitsSourcePath(absPath string) bool {
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return false
 	}
-	return !idx.shouldExclude(absPath, root, false) && !pathguard.RealPathEscapes(absPath, root)
+	if idx.shouldExclude(absPath, root, false) {
+		return false
+	}
+	if !pathguard.RealPathEscapes(absPath, root) {
+		return true
+	}
+	// A committed deletion leaves no leaf to resolve. Its parent must still
+	// belong to this tree; an existing but broken link is not a deletion.
+	_, err = os.Lstat(absPath)
+	return errors.Is(err, os.ErrNotExist) && !pathguard.RealPathEscapes(filepath.Dir(absPath), root)
 }
 
 // CommittedFileReconcileResult reports one accepted source edit. Its identity
