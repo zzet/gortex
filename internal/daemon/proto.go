@@ -970,7 +970,7 @@ type ViewsStatus struct {
 	// owed generations, how many are fenced and part-swept, how many wait
 	// parked on a reference, their recorded size, the age of the eligible
 	// debt and when a generation was last removed. Absent when nothing is
-	// owed, parked or retiring.
+	// owed, parked, retiring or failed.
 	RetirementBacklog *RetirementBacklog `json:"retirement_backlog,omitempty"`
 	// Counters is the view-lifecycle metric registry flattened to series key
 	// and value, zero-valued series omitted. Every label in a key comes from
@@ -1000,6 +1000,35 @@ type StorageFailure struct {
 	Reason string `json:"reason"`
 }
 
+// RetirementDebtSummary mirrors indexer.RetirementDebtSummary on the wire.
+type RetirementDebtSummary struct {
+	Generations           int    `json:"generations"`
+	GraphEmptyGenerations int    `json:"graph_empty_generations"`
+	UnknownGenerations    int    `json:"unknown_generations"`
+	SourceBytes           int64  `json:"source_bytes"`
+	Nodes                 int64  `json:"nodes"`
+	Edges                 int64  `json:"edges"`
+	IndexedBytesEstimate  int64  `json:"indexed_bytes_estimate"`
+	Accounting            string `json:"accounting"`
+}
+
+// RetirementBacklogAccounting holds the indexed-payload accounting fields
+// embedded on RetirementBacklog. Kept behind an optional pointer so decoding a
+// legacy 6-field payload from an older daemon leaves it nil rather than
+// fabricating zero accounting on JSON re-encode or text rendering.
+type RetirementBacklogAccounting struct {
+	Eligible              int                   `json:"eligible"`
+	SourceBytes           int64                 `json:"source_bytes"`
+	Nodes                 int64                 `json:"nodes"`
+	Edges                 int64                 `json:"edges"`
+	IndexedBytesEstimate  int64                 `json:"indexed_bytes_estimate"`
+	Accounting            string                `json:"accounting"`
+	GraphEmptyGenerations int                   `json:"graph_empty_generations"`
+	UnknownGenerations    int                   `json:"unknown_generations"`
+	EligibleDebt          RetirementDebtSummary `json:"eligible_debt"`
+	ParkedDebt            RetirementDebtSummary `json:"parked_debt"`
+}
+
 // RetirementBacklog mirrors indexer.RetirementBacklog on the wire; the
 // controller translates.
 type RetirementBacklog struct {
@@ -1009,6 +1038,7 @@ type RetirementBacklog struct {
 	BytesEstimate  int64   `json:"bytes_estimate"`
 	DebtAgeSeconds float64 `json:"debt_age_s"`
 	LastRemovedAt  int64   `json:"last_removed_at"`
+	*RetirementBacklogAccounting
 }
 
 // PublicationStall is one checkout's run of cycles that published nothing. It

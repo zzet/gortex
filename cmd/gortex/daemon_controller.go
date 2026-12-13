@@ -2036,6 +2036,31 @@ func viewsRetirementBacklog(backlog *indexer.RetirementBacklog) *daemon.Retireme
 		BytesEstimate:  backlog.BytesEstimate,
 		DebtAgeSeconds: backlog.DebtAgeSeconds,
 		LastRemovedAt:  backlog.LastRemovedAt,
+		RetirementBacklogAccounting: &daemon.RetirementBacklogAccounting{
+			Eligible:              backlog.Eligible,
+			SourceBytes:           backlog.SourceBytes,
+			Nodes:                 backlog.Nodes,
+			Edges:                 backlog.Edges,
+			IndexedBytesEstimate:  backlog.IndexedBytesEstimate,
+			Accounting:            backlog.Accounting,
+			GraphEmptyGenerations: backlog.GraphEmptyGenerations,
+			UnknownGenerations:    backlog.UnknownGenerations,
+			EligibleDebt:          viewsRetirementDebtSummary(backlog.EligibleDebt),
+			ParkedDebt:            viewsRetirementDebtSummary(backlog.ParkedDebt),
+		},
+	}
+}
+
+func viewsRetirementDebtSummary(summary indexer.RetirementDebtSummary) daemon.RetirementDebtSummary {
+	return daemon.RetirementDebtSummary{
+		Generations:           summary.Generations,
+		GraphEmptyGenerations: summary.GraphEmptyGenerations,
+		UnknownGenerations:    summary.UnknownGenerations,
+		SourceBytes:           summary.SourceBytes,
+		Nodes:                 summary.Nodes,
+		Edges:                 summary.Edges,
+		IndexedBytesEstimate:  summary.IndexedBytesEstimate,
+		Accounting:            summary.Accounting,
 	}
 }
 

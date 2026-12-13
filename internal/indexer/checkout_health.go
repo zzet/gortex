@@ -86,7 +86,7 @@ type ViewsHealth struct {
 	PublicationStalls []CheckoutPublicationStall `json:"publication_stalls,omitempty"`
 	// RetirementBacklog is the deferred retirement sweep's outstanding work
 	// (checkout_deferred_retirement_backlog.go); nil when nothing is owed,
-	// parked or retiring.
+	// parked, retiring or failed.
 	RetirementBacklog *RetirementBacklog `json:"retirement_backlog,omitempty"`
 	// Counters is the view-lifecycle metric registry, flattened: series key to
 	// value. The registered idle producer's deferred count and observed
@@ -170,7 +170,7 @@ func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error
 		}
 	}
 
-	generations, err := l.catalog.ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{})
+	generations, err := l.listAllViewGenerations(ctx)
 	if err != nil {
 		return out, err
 	}
@@ -178,7 +178,11 @@ func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error
 	for _, generation := range generations {
 		out.Generations[string(generation.State)]++
 	}
-	if backlog := l.retirementBacklogFrom(generations, time.Now()); !backlog.Empty() {
+	backlog, err := l.retirementBacklogFrom(ctx, generations, time.Now())
+	if err != nil {
+		return out, err
+	}
+	if !backlog.Empty() {
 		out.RetirementBacklog = &backlog
 	}
 	return out, nil
