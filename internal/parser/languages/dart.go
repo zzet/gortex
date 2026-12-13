@@ -31,12 +31,19 @@ func (e *DartExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	defer tree.Close()
 
 	root := tree.RootNode()
-	result := &parser.ExtractionResult{}
+	checked, parseErrors := parser.ParseErrorVerdict(root)
+	result := &parser.ExtractionResult{ParseChecked: checked, ParseErrors: parseErrors}
 
 	fileNode := &graph.Node{
 		ID: filePath, Kind: graph.KindFile, Name: filePath,
 		FilePath: filePath, StartLine: 1, EndLine: int(root.EndPoint().Row) + 1,
 		Language: "dart",
+	}
+	// The grammar predates some Dart syntax, such as dot shorthands (#2232), and
+	// an error node there can swallow the declarations around it. Flag the file
+	// so a parse that yields no symbols is reported, not counted as indexed.
+	if root.HasError() {
+		fileNode.Meta = map[string]any{"parse_health": "partial"}
 	}
 	result.Nodes = append(result.Nodes, fileNode)
 
