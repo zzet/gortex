@@ -116,18 +116,6 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			if callerOwnsProjectionFacts || legacy == "get_symbol" || legacy == "get_callers" {
 				return nil, nil
 			}
-			if explicitJSONRequested(request) {
-				reqArgs := request.GetArguments()
-				if f, _ := reqArgs["format"].(string); strings.TrimSpace(f) == "" {
-					cloned := make(map[string]any, len(reqArgs)+1)
-					for k, v := range reqArgs {
-						cloned[k] = v
-					}
-					cloned["format"] = "json"
-					request.Params.Arguments = cloned
-					request.Params.RawArguments = nil
-				}
-			}
 			pending, err := s.lateStormTransitionPending(selected, request, failure)
 			if pending == nil && err == nil {
 				pending, err = s.checkedReadTransitionPending(selected, request)
@@ -680,10 +668,11 @@ func explicitBudgetFromReq(req mcp.CallToolRequest) int {
 			_, tokensInOut := output["max_tokens"]
 			if bytesInOut || tokensInOut {
 				merged := maps.Clone(output)
-				for _, k := range []string{"max_bytes", "max_tokens"} {
-					if v, exists := req.GetArguments()[k]; exists {
-						merged[k] = v
-					}
+				if v, exists := req.GetArguments()["max_bytes"]; exists {
+					merged["max_bytes"] = v
+				}
+				if v, exists := req.GetArguments()["max_tokens"]; exists {
+					merged["max_tokens"] = v
 				}
 				probe := req
 				probe.Params.Arguments = merged
