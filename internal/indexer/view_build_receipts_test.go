@@ -203,7 +203,12 @@ func TestBuildReceiptRefreshPublishesDirtyRoute(t *testing.T) {
 	gate.Open()
 	c := f.coordinator(t, CheckoutCoordinatorConfig{Gate: gate, Debounce: time.Hour, debounceDemand: true})
 	coordinatorReconcile(t, c)
-	l := &CheckoutLifecycle{catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+	l := &CheckoutLifecycle{gate: gate, catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+	c.cycleBarrier = func(context.Context) {
+		if !l.EditCycleActive() {
+			t.Error("cycle started for a refresh ticket did not protect the edit")
+		}
+	}
 	ticket := queueCheckoutSourceEdit(t, f, l, "package fixture\nfunc PublishedTicket() {}\n")
 	c.cycle(t.Context())
 	result := awaitCheckoutRefresh(t, ticket)

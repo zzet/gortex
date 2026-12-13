@@ -537,10 +537,9 @@ func (g *ViewBuildGate) NoteHolder(holder ViewBuildLaneHolder) func() {
 	if !g.active {
 		return func() {}
 	}
+	// Maintenance uses the declared priority to recognize edit cycles.
+	// Promotion changes admission order, not the work the caller declared.
 	holder.Since = g.activeSince
-	if g.activeAttempt != nil {
-		holder.Priority = viewBuildPriorityLabel(g.activePriority)
-	}
 	noted := &holder
 	g.holder = noted
 	return func() {
