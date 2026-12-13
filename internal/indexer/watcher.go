@@ -3159,7 +3159,21 @@ func (w *Watcher) generationToolTicket(path string, generation uint64) (current,
 	if w.pendingGeneration[path] != generation {
 		return false, false
 	}
-	return true, w.mutationWaiters[path][generation].tool
+	return true, w.toolWaiterAtOrBelowLocked(path, generation)
+}
+
+// toolWaiterAtOrBelowLocked reports whether an MCP edit ticket still waits
+// on path at or below generation. A newer generation (a watcher event for the
+// same file, say) supersedes the edit's own patch, and the patch of that
+// generation then completes the edit's waiter, so it carries the edit's
+// class. w.mu is held.
+func (w *Watcher) toolWaiterAtOrBelowLocked(path string, generation uint64) bool {
+	for pending, waiter := range w.mutationWaiters[path] {
+		if pending <= generation && waiter.tool {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *Watcher) finishGeneration(path string, generation uint64) {

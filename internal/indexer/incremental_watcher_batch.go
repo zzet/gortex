@@ -1059,12 +1059,13 @@ func (w *Watcher) reindexMutationPaths(paths []string, force bool, frontier map[
 }
 
 // mutationSetHasCurrentToolTicket reports whether an MCP edit ticket waits on
-// any generation of frontier that is still its path's current one.
+// any path of frontier whose generation is still current, at or below that
+// generation (a superseded edit ticket is completed by the newer patch).
 func (w *Watcher) mutationSetHasCurrentToolTicket(frontier map[string]uint64) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for path, generation := range frontier {
-		if generation != 0 && w.pendingGeneration[path] == generation && w.mutationWaiters[path][generation].tool {
+		if generation != 0 && w.pendingGeneration[path] == generation && w.toolWaiterAtOrBelowLocked(path, generation) {
 			return true
 		}
 	}

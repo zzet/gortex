@@ -278,6 +278,14 @@ func TestToolPatchInteractiveExternalEventBackground(t *testing.T) {
 	w.pendingGeneration[path] = 7
 	w.mutationWaiters[path] = map[uint64]mutationWaiter{7: {tool: true}, 6: {tool: false}}
 	w.mu.Unlock()
+	// The fake waiters have no done channel: drop them on any exit, before the
+	// watcher's Stop would try to complete them.
+	t.Cleanup(func() {
+		w.mu.Lock()
+		delete(w.pendingGeneration, path)
+		delete(w.mutationWaiters, path)
+		w.mu.Unlock()
+	})
 	current, tool := w.generationToolTicket(path, 7)
 	require.True(t, current && tool, "an edit ticket's current generation")
 	current, tool = w.generationToolTicket(path, 6)
@@ -287,6 +295,24 @@ func TestToolPatchInteractiveExternalEventBackground(t *testing.T) {
 	require.False(t, tool, "an unticketed patch")
 	require.True(t, w.mutationSetHasCurrentToolTicket(map[string]uint64{path: 7}))
 	require.False(t, w.mutationSetHasCurrentToolTicket(map[string]uint64{path: 6}))
+	// A watcher event for the same file opens generation 8 over the edit's 7:
+	// the edit's own patch is superseded and generation 8's patch completes
+	// its waiter, so that patch is the edit's and carries its class. A tool
+	// waiter above the current generation does not count.
+	w.mu.Lock()
+	w.mutationWaiters[path][8] = mutationWaiter{}
+	w.pendingGeneration[path] = 8
+	w.mu.Unlock()
+	current, tool = w.generationToolTicket(path, 8)
+	require.True(t, current && tool, "the generation that completes a superseded edit ticket")
+	require.True(t, w.mutationSetHasCurrentToolTicket(map[string]uint64{path: 8}))
+	w.mu.Lock()
+	w.mutationWaiters[path] = map[uint64]mutationWaiter{8: {}, 9: {tool: true}}
+	w.mu.Unlock()
+	current, tool = w.generationToolTicket(path, 8)
+	require.True(t, current)
+	require.False(t, tool, "a tool waiter above the current generation")
+	require.False(t, w.mutationSetHasCurrentToolTicket(map[string]uint64{path: 8}))
 	w.mu.Lock()
 	delete(w.pendingGeneration, path)
 	delete(w.mutationWaiters, path)
