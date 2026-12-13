@@ -29,8 +29,6 @@ func (l *CheckoutLifecycle) SweepDeferredRetirements(ctx context.Context) (retir
 		return 0, true, fmt.Errorf("deferred retirement: nil context")
 	}
 	viewmetrics.Count(viewmetrics.RetirementPassesTotal)
-	// Idle checkouts give their layers to this sweep (at most hourly).
-	_, _ = l.ReleaseIdleCheckouts(ctx)
 	if err := l.lockRetirementSweep(ctx); err != nil {
 		return 0, true, err
 	}
@@ -97,7 +95,9 @@ func (l *CheckoutLifecycle) SweepDeferredRetirements(ctx context.Context) (retir
 		}
 		l.coordMu.Unlock()
 	}
-	retained := l.coordinatorRetainedSet(coordinators)
+	// A parked checkout's reuse caches are retained as a live coordinator's
+	// are: its successor adopts them (checkout_park.go).
+	retained := l.addParkedRetained(l.coordinatorRetainedSet(coordinators), l.clock())
 
 	// A restarted coordinator has no in-memory retirement backlog. With the
 	// shared build lane, old Ready layers of a served checkout are still safe

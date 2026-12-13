@@ -84,7 +84,7 @@ func TestMutationFreshnessSuccessResolvesSupersededFailures(t *testing.T) {
 		Reindexed:           true,
 	}
 	completeFreshnessReceipt(succeeded, appliedResult)
-	s.resolveSupersededFailedReceipts("/repo-a/file.go", 9, appliedResult)
+	s.resolveSupersededFailedReceipts(succeeded, appliedResult)
 
 	if _, loaded := s.mutationReceipts.Load("receipt-stale-failed"); !loaded {
 		t.Fatal("superseded receipt was deleted; it must stay queryable for the mutation-commit ledger")
@@ -144,7 +144,7 @@ func TestMutationFreshnessSuccessKeepsPendingSamePathReceipts(t *testing.T) {
 	}
 	succeeded := pendingFreshnessReceipt(s, "receipt-success", "repo-a", "/repo-a/file.go", 9)
 	completeFreshnessReceipt(succeeded, appliedResult)
-	s.resolveSupersededFailedReceipts("/repo-a/file.go", 9, appliedResult)
+	s.resolveSupersededFailedReceipts(succeeded, appliedResult)
 
 	if _, loaded := s.mutationReceipts.Load("receipt-inflight"); !loaded {
 		t.Fatal("a still-pending receipt for the same path was dropped by the resolve")

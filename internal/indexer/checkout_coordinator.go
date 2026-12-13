@@ -64,11 +64,12 @@ const (
 	// long enough to swallow an editor's save burst and a branch switch's
 	// event storm, short enough that a view is current before the next query.
 	defaultCheckoutQuietWindow = 300 * time.Millisecond
+	maxRefreshWALBackoff       = 5 * time.Second
 
 	// defaultCheckoutPollInterval is how often a coordinator signals itself.
-	// It is the only signal source an automatic checkout has today (see
-	// CheckoutCoordinatorConfig.PollInterval), so it bounds how stale a
-	// worktree's view can be.
+	// It backs up the checkout's file watcher, and is the only signal source
+	// of a checkout that has none (see CheckoutCoordinatorConfig.PollInterval),
+	// so it bounds how stale such a worktree's view can be.
 	defaultCheckoutPollInterval = 15 * time.Second
 
 	// maxCheckoutPollBackoff caps how far the poll backs off, for a missing
@@ -324,6 +325,9 @@ type CheckoutCoordinatorConfig struct {
 	// re-sampled, which is the window the supersede rule exists to close.
 	// nil in production.
 	dirtyBarrier func()
+	// parked is a parked predecessor's reuse caches (checkout_park.go), seeded
+	// before the loop starts. nil for a cold start.
+	parked *parkedCoordinatorLayers
 	// snapshotConfig is snapshotDedicatedBaseConfig behind a seam one test can
 	// substitute; nil takes the real function.
 	//
@@ -660,6 +664,9 @@ type CheckoutCoordinator struct {
 	refreshHighWater uint64
 	refreshReserved  int
 	refreshClosed    bool
+	// Only the loop changes this, under refreshMu so enqueue observes it.
+	refreshWALPaused bool
+	refreshWALDelay  time.Duration // loop-owned; reset on publication or when the queue drains
 	// retained is the commit-layer reuse cache, most recently routed first.
 	// Unrouted entries are additionally bounded by idle TTL, global count/byte
 	// budgets, and non-servable pruning (checkout_retained_budget.go); evicting
@@ -727,12 +734,17 @@ type CheckoutCoordinator struct {
 	// the checkout's text searcher is keyed by — see checkout_text_search.go.
 	dirtyFingerprint string
 
-	// textMu guards the checkout's own trigram searcher and is held across the
-	// build, so concurrent searches on one checkout pay for one index.
+	// textMu guards the checkout's trigram searcher and its full-build
+	// reservation. The full build itself runs outside the mutex.
 	textMu    sync.Mutex
 	textIndex *trigram.Searcher
 	textKey   string
 	textState checkoutTextState
+	// textOwner is fixed before lifecycle registration. Incoming snapshots
+	// can be attached at registration and cleared by the actor's shutdown.
+	textOwner       checkoutTextOwner
+	textIncoming    atomic.Pointer[checkoutTextSnapshot]
+	textDestination atomic.Pointer[checkoutTextRestart]
 
 	cycleDone func(CheckoutCycle)
 	// prewarm loads the view reader's masks for a stack a flip will route
@@ -991,6 +1003,11 @@ func NewCheckoutCoordinator(cfg CheckoutCoordinatorConfig) (*CheckoutCoordinator
 		dirtyBarrier:   cfg.dirtyBarrier,
 	}
 	c.contractAnalysis.Store(cfg.ContractAnalysis)
+	if parked := cfg.parked; parked != nil {
+		c.retained, c.retainedDirty, c.retainedMeta = parked.retained, parked.retainedDirty, parked.retainedMeta
+		c.routedCommit, c.routedDirty = parked.routedCommit, parked.routedDirty
+		retainedLayerMutationSeq.Add(1)
+	}
 	if !cfg.debounceDemand {
 		c.demand = make(chan struct{}, 1)
 	}
@@ -1230,8 +1247,44 @@ func (c *CheckoutCoordinator) run() {
 	// by a stream of signals is not extended past the coalesce cap, so a
 	// tree that never stops changing still gets a cycle.
 	var armedSince time.Time
+	// While WAL headroom is owed, the quiet timer is the retry timer.
+	// Signals still record changes, but cannot move the next sample.
+	var endWALWait func()
+	defer func() {
+		if endWALWait != nil {
+			endWALWait()
+		}
+	}()
+	refuseRefresh := func() {
+		viewmetrics.Count(viewmetrics.CheckoutRefreshWALTotal, viewmetrics.RefreshWALRefused)
+		if c.refreshWALDelay == 0 {
+			c.refreshWALDelay = defaultCheckoutQuietWindow
+		} else {
+			c.refreshWALDelay = min(2*c.refreshWALDelay, maxRefreshWALBackoff)
+		}
+		endWALWait = c.store.AnnounceRefreshWALWait()
+		stopTimer(quiet)
+		quiet.Reset(c.refreshWALDelay)
+		armed = quiet.C
+	}
 	runCycle := func() {
+		if lifetime.Err() != nil {
+			return
+		}
+		if c.refreshWALPaused {
+			viewmetrics.Count(viewmetrics.CheckoutRefreshWALTotal, viewmetrics.RefreshWALRetry)
+			// Recheck before Git, lane admission or any new private payload.
+			if !c.store.RefreshWALReady() {
+				refuseRefresh()
+				return
+			}
+			c.setRefreshWALPaused(false)
+		}
 		c.cycle(lifetime)
+		if c.refreshWALPaused {
+			refuseRefresh()
+			return
+		}
 		if !c.admissionDeferred.Swap(false) {
 			return
 		}
@@ -1251,6 +1304,9 @@ func (c *CheckoutCoordinator) run() {
 		case <-lifetime.Done():
 			return
 		case <-c.signal:
+			if endWALWait != nil {
+				continue
+			}
 			// Re-arm on every signal: the window is quiet time since the LAST
 			// claim that the checkout moved, not since the first.
 			now := time.Now()
@@ -1263,6 +1319,9 @@ func (c *CheckoutCoordinator) run() {
 			quiet.Reset(c.quiet)
 			armed = quiet.C
 		case <-c.demand:
+			if endWALWait != nil {
+				continue
+			}
 			// Demand is owed only while a ticket waits. A ticket the
 			// previous cycle already answered (one admitted while that
 			// cycle's build was in flight, completed by its pre-publish
@@ -1304,6 +1363,10 @@ func (c *CheckoutCoordinator) run() {
 			pollTimer.Reset(pollDelay)
 		case <-armed:
 			armed = nil
+			if endWALWait != nil {
+				endWALWait()
+				endWALWait = nil
+			}
 			// Re-check admission on the coalesced wake (signals and polls both
 			// arm it), for the same two reasons as on demand.
 			admitted = c.admissionWait()
@@ -1692,6 +1755,9 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) {
 		recordCoordinatorCycle(out)
 		c.reportCheckoutCycle(ctx, through, out)
 		return
+	}
+	if priority == ViewBuildInteractive {
+		ctx = store_sqlite.WithCheckoutWithdrawalLane(ctx)
 	}
 	out := c.reconcile(ctx)
 	if errors.Is(out.Err, ErrFamilyNotAdmitted) {
@@ -4942,6 +5008,38 @@ func (c *CheckoutCoordinator) DrainRetirements() []int64 {
 	c.routedDirty = 0
 	c.routedHintSeq++
 	return out
+}
+
+// takeParkedLayers is DrainRetirements for a park: the reuse caches and the
+// routed hints move to the lifecycle's parked record for the next coordinator
+// of this checkout, instead of to the sweep. The backlog of refused offers is
+// returned separately, for the lifecycle to owe: no loop is left to retry it.
+func (c *CheckoutCoordinator) takeParkedLayers() (parkedCoordinatorLayers, []int64) {
+	if c == nil {
+		return parkedCoordinatorLayers{}, nil
+	}
+	c.closeByteAnchor()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	backlog := make([]int64, 0, len(c.backlog))
+	for generationID := range c.backlog {
+		backlog = append(backlog, generationID)
+	}
+	layers := parkedCoordinatorLayers{
+		retained:      c.retained,
+		retainedDirty: c.retainedDirty,
+		retainedMeta:  c.retainedMeta,
+		routedCommit:  c.routedCommit,
+		routedDirty:   c.routedDirty,
+	}
+	c.backlog = map[int64]struct{}{}
+	c.retained = nil
+	c.retainedDirty = nil
+	c.retainedMeta = nil
+	c.routedCommit = 0
+	c.routedDirty = 0
+	c.routedHintSeq++
+	return layers, backlog
 }
 
 // retireNewestFirst orders a batch of retirements so a layer is offered before

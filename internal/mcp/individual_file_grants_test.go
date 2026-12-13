@@ -133,10 +133,14 @@ func TestIndividualFileGrantRegisteredWorktree(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("task note marker"), 0600))
 	grant, err := config.InspectFileGrant(path)
 	require.NoError(t, err)
+	// Stay on the fixture's volume so filepath.Rel succeeds on Windows when the
+	// checkout and %TEMP% live on different drives.
+	t.Chdir(t.TempDir())
 	cwd, err := os.Getwd()
 	require.NoError(t, err)
 	relative, err := filepath.Rel(cwd, checkout)
 	require.NoError(t, err)
+	require.False(t, filepath.IsAbs(relative))
 	server.configManager.Global().ReplaceRepos([]config.RepoEntry{{Path: primary}, {Path: relative, FileGrants: []config.FileGrant{grant}}})
 	checkFileGrantSurfaces(t, server, WithSessionCWD(t.Context(), checkout), path, "task note marker", true)
 	checkFileGrantSurfaces(t, server, WithSessionCWD(t.Context(), primary), path, "task note marker", false)

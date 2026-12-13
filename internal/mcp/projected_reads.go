@@ -514,6 +514,18 @@ func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.C
 			return nil, err
 		}
 		if held {
+			// The selected view is the index of a routed read. Keep its proof
+			// as the canonical match above does, so a busy store can still
+			// answer with the file's own definitions.
+			if registry != nil && pendingFileProjections.ownerAbsentSince(registry, key) && buildCtx.Err() == nil {
+				*summary = canonicalSummarySource{
+					indexer: idx, root: root, abs: abs, readPath: readPath, key: key,
+					graphPath: graphPath, stamp: after, bytes: raw, registry: registry,
+				}
+				if entry.parseChecked && entry.parseErrors == 0 {
+					summary.nodes = entry.layer.FileNodes(graphPath)
+				}
+			}
 			return nil, nil
 		}
 	}

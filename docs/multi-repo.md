@@ -365,7 +365,8 @@ through the build gate, for every one at startup — most of them never read. So
 automatic checkout the startup inventory sees keeps only its catalog row until a
 session or query selects it; the first selection wakes its coordinator, and the
 retry that follows finds the composed view built. A worktree already being served
-resumes on restart through its persisted route. A `git worktree add` performed
+is answered from its persisted route after a restart, with no coordinator until it
+is selected again. A `git worktree add` performed
 while the daemon is running is built eagerly on discovery by default — set
 `views.lazy_worktree_activation: true` (or `GORTEX_WORKTREE_LAZY_ACTIVATION=1`,
 which overrides the file either way) to defer those too, for worktree-heavy trees
@@ -412,7 +413,26 @@ views:
   lazy_worktree_activation: false  # keep a runtime-discovered worktree dormant
                                    # until it is selected, too (default: eager on
                                    # discovery; startup inventory is always dormant)
+  idle_coordinator_minutes: 120    # park an idle worktree's build loop (0 disables)
+  idle_checkout_days: 7            # release an idle worktree's layers (0 disables)
 ```
+
+**Idle worktrees give back what they hold, in two steps.** A linked worktree
+that no session has used and no edit has touched for `idle_coordinator_minutes`
+is *parked*: its build loop and file watcher stop, while its route, its reuse
+caches and its language servers stay, so the next use resumes it without a
+rebuild. One idle for `idle_checkout_days` is *released*: its layers go back to
+the retirement sweep and its next use rebuilds them. The primary checkout, a
+dedicated checkout, a worktree that is activating or converging, and one with an
+uncommitted file modified within the interval are never parked or released.
+Last use is persisted (at most one write per worktree per minute), so a restart
+does not reset it, and nothing is parked or released in the first ten minutes
+after a start (or the shortest configured interval, if that is shorter).
+`GORTEX_IDLE_CHECKOUT_MINUTES` and then `GORTEX_IDLE_CHECKOUT_DAYS` override
+`idle_checkout_days`, in that order; `0` disables the release either way.
+
+Persisting last use adds a table to the store. A store opened by this version
+cannot be opened by an older one; to downgrade, delete the store and re-index.
 
 Each is "unset" at zero (or at an unparseable duration, which is logged) and
 takes the shipped bound; a cap of zero would evict a generation the moment it

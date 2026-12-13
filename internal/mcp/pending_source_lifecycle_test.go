@@ -91,7 +91,7 @@ func TestPendingSourceRegistryRecoveryRetiresAtResolution(t *testing.T) {
 		s := &Server{}
 		old, _ := unobservedFailedSource(s, "", "", "/fixture/file.go", 4)
 		newer, receipt := unobservedFailedSource(s, "", "", "/fixture/file.go", 12)
-		s.resolveSupersededFailedReceipts("/fixture/file.go", 9, indexer.MutationResult{Reindexed: true, AppliedGeneration: 9})
+		s.resolveSupersededFailedReceipts(&mutationReceipt{path: "/fixture/file.go", generation: 9}, indexer.MutationResult{Reindexed: true, AppliedGeneration: 9})
 		require.NotContains(t, s.pendingSourceFiles.versions, old.id)
 		require.Contains(t, s.pendingSourceFiles.versions, newer.id, "a later failed ticket was not resolved by this success")
 		require.Equal(t, 1, pendingSourceVersionCount(s, ""))
