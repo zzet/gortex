@@ -1207,9 +1207,14 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	tracked := append([]daemon.TrackedRepoStatus(nil), agg.tracked...)
 	tracked = append(tracked, reconcileUnloadedRepos(configRepos, repoMissing, agg.tracked, ready)...)
 	for i := range tracked {
-		if rec, ok := c.multiIndexer.RepoLoadFor(tracked[i].Path); ok && rec.ErrorCode == daemon.ErrPrefixCollision {
+		rec, ok := c.multiIndexer.RepoLoadFor(tracked[i].Path)
+		if ok && rec.ErrorCode == daemon.ErrPrefixCollision {
 			tracked[i].Unloaded, tracked[i].Loading = true, false
 			tracked[i].ErrorCode, tracked[i].OwnerPath, tracked[i].OwnerState = rec.ErrorCode, rec.OwnerPath, rec.OwnerState
+		} else if stage, done, total, percent, rebuilding := rec.RebuildProgress(); ok && rebuilding {
+			tracked[i].Loading, tracked[i].Rebuilding = true, true
+			tracked[i].RebuildPhase, tracked[i].RebuildPercent = stage, percent
+			tracked[i].RebuildFilesDone, tracked[i].RebuildFilesTotal = done, total
 		}
 	}
 

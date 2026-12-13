@@ -1844,6 +1844,9 @@ func (s *Server) instructionsForRepoLoad(cwd, base string, rec indexer.RepoLoad)
 		}
 		return ServerInstructionsUnavailable(rec.Root, rec.Reason)
 	}
+	if stage, _, _, percent, rebuilding := rec.RebuildProgress(); rebuilding {
+		return ServerInstructionsRebuilding(rec.Label(), stage, percent) + "\n\n" + base
+	}
 	phase, percent := s.WarmupProgress()
 	return ServerInstructionsLoading(rec.Label(), phase, percent) + "\n\n" + base
 }
