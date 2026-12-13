@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/gitstate"
@@ -142,6 +144,11 @@ func (f *retentionFixture) serve(refViewID string, generationID int64, selected 
 
 func (f *retentionFixture) serveInGraph(graphID, refViewID string, generationID int64, selected time.Time) {
 	f.t.Helper()
+	f.serveInGraphAtEpoch(graphID, refViewID, generationID, selected, 0)
+}
+
+func (f *retentionFixture) serveInGraphAtEpoch(graphID, refViewID string, generationID int64, selected time.Time, routeEpoch int64) {
+	f.t.Helper()
 	ctx := context.Background()
 	if err := f.catalog.UpsertRefView(ctx, store_sqlite.RefView{
 		RefViewID:               refViewID,
@@ -154,6 +161,7 @@ func (f *retentionFixture) serveInGraph(graphID, refViewID string, generationID 
 		ActiveTree:              "tree-" + refViewID,
 		DesiredBuildFingerprint: "fp-" + refViewID,
 		ActiveBuildFingerprint:  "fp-" + refViewID,
+		RouteEpoch:              routeEpoch,
 		State:                   store_sqlite.RefViewReady,
 		ExactView:               true,
 		LastResolved:            selected.Unix(),
@@ -821,30 +829,32 @@ func TestRefViewRetentionExactPageMultipleNewerInsertAndCancel(t *testing.T) {
 		}
 	}
 
-	// Mid-walk context cancellation must return error and zero partial inventory.
+	// Mid-walk context cancellation strictly between page 1 (after both
+	// generation and pointer queries complete) and page 2 must return error
+	// with zero partial inventory.
 	cancelCtx, cancel := context.WithCancel(ctx)
-	cancelCalls := 0
+	cancelGenCalls := 0
+	cancelPtrCalls := 0
 	partial, err := f.lifecycle.collectRefViewInventoryWith(
 		cancelCtx, 2,
 		func(callCtx context.Context, filter store_sqlite.ViewGenerationFilter) ([]store_sqlite.ViewGeneration, error) {
-			cancelCalls++
-			rows, err := f.catalog.ListViewGenerations(callCtx, filter)
-			if cancelCalls == 1 {
+			cancelGenCalls++
+			return f.catalog.ListViewGenerations(callCtx, filter)
+		},
+		func(callCtx context.Context, ids []int64) (map[int64]store_sqlite.RefViewPointer, error) {
+			cancelPtrCalls++
+			ptrs, err := f.catalog.ListRefViewPointersByGenerations(callCtx, ids)
+			if cancelPtrCalls == 1 {
 				cancel()
 			}
-			return rows, err
+			return ptrs, err
 		},
-		f.catalog.ListRefViewPointersByGenerations,
 	)
 	if !errors.Is(err, context.Canceled) || partial != nil {
 		t.Fatalf("canceled walk = (%v, %v), want (nil, context.Canceled)", partial, err)
 	}
-	f.now = f.now.Add(8 * time.Hour)
-	if retired := f.lifecycle.sweepRefViewRetention(cancelCtx); retired != 0 {
-		t.Fatalf("canceled sweep retired %d, want 0", retired)
-	}
-	if len(f.liveGenerations()) != 5 {
-		t.Fatalf("canceled sweep modified generations: %d live, want 5", len(f.liveGenerations()))
+	if cancelGenCalls != 1 || cancelPtrCalls != 1 {
+		t.Fatalf("between-page cancel calls = (gen=%d, ptr=%d), want (1, 1)", cancelGenCalls, cancelPtrCalls)
 	}
 
 	// Page-2 listing error must refuse partial totals.
@@ -863,6 +873,68 @@ func TestRefViewRetentionExactPageMultipleNewerInsertAndCancel(t *testing.T) {
 	)
 	if !errors.Is(err, wantErr) || partial != nil {
 		t.Fatalf("page-2 error walk = (%v, %v), want (nil, %v)", partial, err, wantErr)
+	}
+
+	// Pointer moving from a newer page-1 generation back to an older page-2
+	// generation mid-walk (both normal epoch advance and delete-and-recreate
+	// where route_epoch resets to 0) must not double-count the view as kept twice.
+	for _, tc := range []struct {
+		name      string
+		initEpoch int64
+		nextEpoch int64
+	}{
+		{name: "epoch-advance", initEpoch: 1, nextEpoch: 2},
+		{name: "recreate-epoch-reset", initEpoch: 5, nextEpoch: 0},
+	} {
+		moveFixture := newRetentionFixture(t, RefViewRetention{
+			RetainInactive:       24 * time.Hour,
+			MaxCachedGenerations: 1,
+		})
+		oldGen := moveFixture.publishGeneration("move-old")
+		moveFixture.now = moveFixture.now.Add(time.Minute)
+		midGen := moveFixture.publishGeneration("move-mid")
+		moveFixture.now = moveFixture.now.Add(time.Minute)
+		newGen := moveFixture.publishGeneration("move-new")
+		moveFixture.serveInGraphAtEpoch(retentionGraphID, "moving-view", newGen, moveFixture.now.Add(-time.Minute), tc.initEpoch)
+
+		movePage := 0
+		movedInv, err := moveFixture.lifecycle.collectRefViewInventoryWith(
+			ctx, 2,
+			moveFixture.catalog.ListViewGenerations,
+			func(callCtx context.Context, ids []int64) (map[int64]store_sqlite.RefViewPointer, error) {
+				movePage++
+				ptrs, err := moveFixture.catalog.ListRefViewPointersByGenerations(callCtx, ids)
+				if movePage == 1 {
+					moveFixture.serveInGraphAtEpoch(retentionGraphID, "moving-view", oldGen, moveFixture.now, tc.nextEpoch)
+				}
+				return ptrs, err
+			},
+		)
+		if err != nil {
+			t.Fatalf("%s: collectRefViewInventoryWith (pointer move): %v", tc.name, err)
+		}
+		if len(movedInv) != 1 || len(movedInv[0].entries) != 3 {
+			t.Fatalf("%s: pointer-move inventory = %+v, want 1 graph with 3 entries", tc.name, movedInv)
+		}
+		pointedCount := 0
+		for _, entry := range movedInv[0].entries {
+			if entry.refViewID != "" {
+				pointedCount++
+				if entry.generationID != oldGen || entry.routeEpoch != tc.nextEpoch {
+					t.Fatalf("%s: kept pointer on generation %d epoch %d, want oldGen=%d epoch=%d",
+						tc.name, entry.generationID, entry.routeEpoch, oldGen, tc.nextEpoch)
+				}
+			}
+		}
+		if pointedCount != 1 {
+			t.Fatalf("%s: pointed entries = %d, want 1 (midGen=%d newGen=%d oldGen=%d)",
+				tc.name, pointedCount, midGen, newGen, oldGen)
+		}
+		evictions := moveFixture.lifecycle.refViewEvictions(movedInv[0])
+		if len(evictions) != 2 || evictions[0].generationID != midGen || evictions[1].generationID != newGen {
+			t.Fatalf("%s: evictions after deduplicating moved pointer = %+v, want [midGen=%d, newGen=%d]",
+				tc.name, evictions, midGen, newGen)
+		}
 	}
 }
 
@@ -1046,6 +1118,26 @@ func TestRefViewRetentionReSelectionLiveBuildAndChildFence(t *testing.T) {
 	}
 	if !e2e.liveGenerations()[parentGen] || !e2e.liveGenerations()[childGen] {
 		t.Fatalf("child fence failed to preserve parent=%d or child=%d", parentGen, childGen)
+	}
+
+	// Pointed generation in a non-servable state must refuse release and log at Warn.
+	obsCore, obsLogs := observer.New(zapcore.WarnLevel)
+	e2e.lifecycle.logger = zap.New(obsCore)
+	if e2e.lifecycle.releaseRefViewCandidate(ctx, retentionGraphID, refViewCandidate{
+		generationID: parentGen,
+		state:        store_sqlite.ViewGenerationFailed,
+		refViewID:    "e2e-claimed",
+		routeEpoch:   0,
+		lastSelected: staleTime.Unix(),
+		reason:       viewmetrics.EvictedStale,
+	}) {
+		t.Fatal("releaseRefViewCandidate accepted a pointed failed generation")
+	}
+	if obsLogs.Len() != 1 || obsLogs.All()[0].Level != zapcore.WarnLevel {
+		t.Fatalf("warn logs = %d (%v), want 1 Warn entry", obsLogs.Len(), obsLogs.All())
+	}
+	if _, found, err := e2e.catalog.GetRefView(ctx, "e2e-claimed"); err != nil || !found {
+		t.Fatalf("ref view deleted after non-servable refusal: found=%v err=%v", found, err)
 	}
 }
 

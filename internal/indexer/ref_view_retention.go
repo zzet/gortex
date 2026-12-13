@@ -126,6 +126,9 @@ type refViewCandidate struct {
 
 // collectRefViewInventory walks every ref-view generation page on the
 // background read pool and attaches active selector snapshots per page.
+// Each generation query bounds rows returned (<= 512) and each pointer query
+// bounds IDs looked up (<= 512); owner_kind is unindexed, so a page may scan
+// non-ref-view rows as the full table is walked.
 func (l *CheckoutLifecycle) collectRefViewInventory(ctx context.Context) ([]refViewGraphInventory, error) {
 	if l == nil || l.catalog == nil {
 		return nil, nil
@@ -153,7 +156,10 @@ func (l *CheckoutLifecycle) collectRefViewInventoryWith(
 	}
 	inFlightSince := l.clock().Add(-refViewBuildLiveness).Unix()
 	byGraph := map[string][]refViewInventoryEntry{}
-	var before int64
+	var (
+		before       int64
+		pointerPages int
+	)
 	type pageRecord struct {
 		graphID string
 		entry   refViewInventoryEntry
@@ -214,6 +220,7 @@ func (l *CheckoutLifecycle) collectRefViewInventoryWith(
 			if err != nil {
 				return nil, err
 			}
+			pointerPages++
 			for _, rec := range pageRecords {
 				if ptr, ok := pointers[rec.entry.generationID]; ok {
 					rec.entry.refViewID = ptr.RefViewID
@@ -242,12 +249,43 @@ func (l *CheckoutLifecycle) collectRefViewInventoryWith(
 	slices.Sort(graphIDs)
 	out := make([]refViewGraphInventory, 0, len(graphIDs))
 	for _, graphID := range graphIDs {
+		entries := byGraph[graphID]
+		if pointerPages > 1 {
+			dedupRefViewPointers(entries)
+		}
 		out = append(out, refViewGraphInventory{
 			graphID: graphID,
-			entries: byGraph[graphID],
+			entries: entries,
 		})
 	}
 	return out, nil
+}
+
+// dedupRefViewPointers ensures each ref_view_id appears on at most one
+// generation across multi-page pointer lookups. Because ref_view_id is the
+// primary key of ref_views (unique within one page query) and pages run
+// sequentially on SQLite WAL, a duplicate can only occur when a view moved to
+// an older generation between pages (including delete-and-recreate where
+// route_epoch resets to 0). The later page entry is unconditionally the newer
+// observation, so the displaced earlier entry becomes unpointed and the view
+// is not counted as kept twice.
+func dedupRefViewPointers(entries []refViewInventoryEntry) {
+	var seen map[string]int
+	for i := range entries {
+		id := entries[i].refViewID
+		if id == "" {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[string]int)
+		}
+		if prevIdx, dup := seen[id]; dup {
+			entries[prevIdx].refViewID = ""
+			entries[prevIdx].routeEpoch = 0
+			entries[prevIdx].lastSelected = 0
+		}
+		seen[id] = i
+	}
 }
 
 // releaseRefViewCandidate releases one retention candidate's selector pointer
@@ -260,6 +298,15 @@ func (l *CheckoutLifecycle) releaseRefViewCandidate(
 	candidate refViewCandidate,
 ) bool {
 	if candidate.refViewID != "" {
+		if candidate.state != store_sqlite.ViewGenerationReady &&
+			candidate.state != store_sqlite.ViewGenerationSuperseded {
+			l.logger.Warn("checkout lifecycle: refusing to release ref view pointing at non-servable generation",
+				zap.String("graph", graphID),
+				zap.String("ref_view", candidate.refViewID),
+				zap.Int64("generation", candidate.generationID),
+				zap.String("state", string(candidate.state)))
+			return false
+		}
 		activeBuildSince := max(int64(1), l.clock().Add(-refViewBuildLiveness).Unix())
 		released, err := l.catalog.ReleaseRefViewGeneration(ctx, store_sqlite.ReleaseRefViewGenerationRequest{
 			RefViewID:               candidate.refViewID,
