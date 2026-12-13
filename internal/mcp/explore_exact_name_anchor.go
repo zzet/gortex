@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"math/bits"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -40,25 +39,36 @@ func (s *Server) exploreTaskAnchors(
 	ordinary []*rerank.Candidate,
 	scope query.QueryOptions,
 ) []exploreSyntacticAnchor {
-	anchors := exploreSyntacticAnchors(task)
+	return s.exploreTaskAnchorsWithIntent(ctx, task, ordinary, scope, classifyExploreQueryIntent(task))
+}
+
+func (s *Server) exploreTaskAnchorsWithIntent(
+	ctx context.Context,
+	task string,
+	ordinary []*rerank.Candidate,
+	scope query.QueryOptions,
+	intent exploreQueryIntent,
+) []exploreSyntacticAnchor {
+	anchors := exploreSyntacticAnchorsWithIntent(task, intent)
 	slots := exploreSyntacticAnchorMaxTerms - len(anchors)
 	if slots <= 0 {
 		return anchors
 	}
-	return append(anchors, s.exploreExactNameAnchors(ctx, task, anchors, ordinary, scope, slots)...)
+	return append(anchors, s.exploreExactNameAnchorsWithIntent(ctx, task, anchors, ordinary, scope, slots, intent)...)
 }
 
-// exploreExactNameAnchors resolves plain task tokens against the graph name
-// index. Cost is fixed by construction: sixteen exact lookups plus at most
+// exploreExactNameAnchorsWithIntent resolves plain task tokens against the graph
+// name index. Cost is fixed by construction: sixteen exact lookups plus at most
 // three spelling variants for four misses and four ranked-file reads. The
 // recovery lane never scans the corpus or hydrates source.
-func (s *Server) exploreExactNameAnchors(
+func (s *Server) exploreExactNameAnchorsWithIntent(
 	ctx context.Context,
 	task string,
 	shaped []exploreSyntacticAnchor,
 	ordinary []*rerank.Candidate,
 	scope query.QueryOptions,
 	slots int,
+	intent exploreQueryIntent,
 ) []exploreSyntacticAnchor {
 	if s == nil || slots <= 0 || ctx.Err() != nil {
 		return nil
@@ -73,13 +83,12 @@ func (s *Server) exploreExactNameAnchors(
 	}
 	lookup := newExploreExactNameAnchorLookup(ctx, reader, ordinary)
 	groups := exploreConceptQueryGroups(task)
-	nonGenericMask := exploreConceptNonGenericMask(groups)
-	nonGenericCount := bits.OnesCount64(nonGenericMask)
+	allGroupsMask := exploreConceptAllGroupsMask(groups)
 	var coveredByStrongProd uint64
-	if nonGenericCount >= 6 && len(lookup.rankedNodes) > 0 {
-		coveredByStrongProd = exploreArchitecturalStrongCoverage(groups, nonGenericMask, lookup.rankedNodes)
+	if len(groups) >= 6 && len(lookup.rankedNodes) > 0 {
+		coveredByStrongProd = exploreArchitecturalStrongCoverage(groups, allGroupsMask, lookup.rankedNodes)
 	}
-	strongArchitecturalPool := nonGenericCount >= 6 && coveredByStrongProd != 0
+	strongArchitecturalPool := len(groups) >= 6 && coveredByStrongProd != 0
 	out := make([]exploreSyntacticAnchor, 0, slots)
 	for _, item := range tokens {
 		if ctx.Err() != nil {
@@ -89,14 +98,14 @@ func (s *Server) exploreExactNameAnchors(
 		requireCorroboration := strongArchitecturalPool && !protectedProvenance
 		var tokenGroupBit uint64
 		if requireCorroboration {
-			tokenGroupBit = exploreConceptGroupsMask(item.token, groups) & nonGenericMask
+			tokenGroupBit = exploreConceptGroupsMask(item.token, groups) & allGroupsMask
 			if (tokenGroupBit & coveredByStrongProd) != 0 {
 				continue
 			}
 		}
 		nodes := s.exploreExactNameAnchorNodes(
-			ctx, task, item.token, scope, lookup,
-			requireCorroboration, groups, nonGenericMask, tokenGroupBit,
+			ctx, task, intent, item.token, scope, lookup,
+			requireCorroboration, groups, allGroupsMask, tokenGroupBit,
 		)
 		if len(nodes) == 0 {
 			continue
@@ -106,6 +115,7 @@ func (s *Server) exploreExactNameAnchors(
 			continue
 		}
 		anchor.task = task
+		anchor.intent = intent
 		anchor.exactNodes = nodes
 		out = append(out, anchor)
 		if len(out) == slots {
@@ -342,16 +352,17 @@ func (lookup *exploreExactNameAnchorLookup) caseFoldedMatches(
 func (s *Server) exploreExactNameAnchorNodes(
 	ctx context.Context,
 	task string,
+	intent exploreQueryIntent,
 	token string,
 	scope query.QueryOptions,
 	lookup *exploreExactNameAnchorLookup,
 	requireCorroboration bool,
 	groups []exploreConceptGroup,
-	nonGenericMask uint64,
+	allGroupsMask uint64,
 	tokenGroupBit uint64,
 ) []*graph.Node {
 	eligibleNode := func(node *graph.Node) bool {
-		if node == nil || !exploreSyntacticAnchorEligibleNodeForTask(task, node) ||
+		if node == nil || !exploreSyntacticAnchorEligibleNodeWithIntent(task, intent, node) ||
 			!scope.ScopeAllows(node) || !s.nodeInSessionScope(ctx, node) {
 			return false
 		}
@@ -364,10 +375,10 @@ func (s *Server) exploreExactNameAnchorNodes(
 		identMask := exploreConceptGroupsMask(node.Name, groups) |
 			exploreConceptGroupsMask(exploreNodeQualName(node), groups) |
 			exploreConceptGroupsMask(nodeDisplayPath(node), groups)
-		return (identMask & nonGenericMask &^ tokenGroupBit) != 0
+		return (identMask & allGroupsMask &^ tokenGroupBit) != 0
 	}
-	nodeScope := s.localizationNodeScope(
-		ctx, scope, graph.KindFunction, graph.KindMethod, graph.KindType, graph.KindMacro,
+	nodeScope := s.localizationNodeScopeWithTests(
+		ctx, scope, !intent.test, graph.KindFunction, graph.KindMethod, graph.KindType, graph.KindMacro,
 	)
 	selectMatches := func(matches []*graph.Node, exact bool, shared int, truncated bool) ([]*graph.Node, bool) {
 		eligibleShared := 0
@@ -529,15 +540,7 @@ func exploreExactNameAnchorTaggedTokens(task string) []exploreExactNameToken {
 			if len(out) == exploreExactNameAnchorMaxTokens {
 				continue
 			}
-			explicitCall := false
-			if isExploreGenericConceptTerm(token) {
-				if !hasParen || !callAnchor(token) {
-					continue
-				}
-				explicitCall = true
-			} else if hasParen {
-				explicitCall = callAnchor(token)
-			}
+			explicitCall := hasParen && callAnchor(token)
 			seen[key] = len(out)
 			out = append(out, exploreExactNameToken{
 				token:        token,
@@ -688,7 +691,7 @@ func (s *Server) exploreQualifiedAnchorOwnerCandidate(
 		ctx,
 		reader,
 		owner,
-		s.localizationNodeScope(ctx, scope, graph.KindType, graph.KindInterface),
+		s.localizationNodeScopeWithTests(ctx, scope, !anchor.intent.test, graph.KindType, graph.KindInterface),
 		exploreExactNameAnchorOwnerRawScan,
 	)
 	if !ok {
@@ -706,7 +709,7 @@ func (s *Server) exploreQualifiedAnchorOwnerCandidate(
 			continue
 		}
 		if !scope.ScopeAllows(node) || !s.nodeInSessionScope(ctx, node) ||
-			exploreLocalizationTestLaneNode(anchor.task, node) {
+			exploreLocalizationTestLaneNodeWithIntent(anchor.task, node, anchor.intent) {
 			continue
 		}
 		if eligibleScanned == exploreExactNameAnchorOwnerScan {

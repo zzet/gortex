@@ -271,40 +271,69 @@ func TestReserveExploreConceptImplementationHandlesMoreThanInlineTermCapacity(t 
 	for i := range terms {
 		terms[i] = fmt.Sprintf("term%c%c", 'a'+rune(i/26), 'a'+rune(i%26))
 	}
-	terms[64] = "z_tail_sqlite"
-	primary := sourcePreservationCandidate("primary", 0, 0)
-	targetName := terms[0] + "_" + terms[64]
-	target := &rerank.Candidate{Node: &graph.Node{
-		ID:       "demo/worker.go::" + targetName,
-		Name:     targetName,
-		QualName: "demo." + targetName,
-		Kind:     graph.KindFunction,
-		FilePath: "demo/worker.go",
-	}}
-	secondary := &rerank.Candidate{Node: &graph.Node{
-		ID:       "demo/other.go::" + terms[0] + "_helper",
-		Name:     terms[0] + "_helper",
-		QualName: "demo." + terms[0] + "_helper",
-		Kind:     graph.KindFunction,
-		FilePath: "demo/other.go",
-	}, TextRank: 1, VectorRank: -1}
-	candidates := []*rerank.Candidate{
-		primary,
-		secondary,
-		target,
-	}
 
-	got, protected := reserveExploreConceptImplementation(
-		strings.Join(terms, " "),
-		rerank.QueryClassConcept,
-		candidates,
-		2,
-	)
+	t.Run("lead terms beyond inline capacity", func(t *testing.T) {
+		primary := sourcePreservationCandidate("primary", 0, 0)
+		targetName := terms[0] + "_" + terms[1]
+		target := &rerank.Candidate{Node: &graph.Node{
+			ID:       "demo/worker.go::" + targetName,
+			Name:     targetName,
+			QualName: "demo." + targetName,
+			Kind:     graph.KindFunction,
+			FilePath: "demo/worker.go",
+		}}
+		candidates := []*rerank.Candidate{
+			primary,
+			sourcePreservationCandidate("secondary", 1, 0),
+			target,
+		}
 
-	require.Len(t, got, len(candidates))
-	require.Same(t, primary, got[0], "reservation must preserve the semantic head")
-	require.Same(t, target, got[1], "the callable matching lead and late-alphabet tail terms must be reserved")
-	require.Equal(t, target.Node.ID, protected)
+		got, protected := reserveExploreConceptImplementation(
+			strings.Join(terms, " "),
+			rerank.QueryClassConcept,
+			candidates,
+			2,
+		)
+
+		require.Len(t, got, len(candidates))
+		require.Same(t, primary, got[0], "reservation must preserve the semantic head")
+		require.Same(t, target, got[1], "the callable matching long-query terms must be reserved")
+		require.Equal(t, target.Node.ID, protected)
+	})
+
+	t.Run("tail term retention past 64 groups", func(t *testing.T) {
+		tailTerms := append([]string(nil), terms...)
+		tailTerms[64] = "z_tail_sqlite"
+		primary := sourcePreservationCandidate("primary", 0, 0)
+		targetName := tailTerms[0] + "_" + tailTerms[64]
+		target := &rerank.Candidate{Node: &graph.Node{
+			ID:       "demo/worker.go::" + targetName,
+			Name:     targetName,
+			QualName: "demo." + targetName,
+			Kind:     graph.KindFunction,
+			FilePath: "demo/worker.go",
+		}}
+		secondary := &rerank.Candidate{Node: &graph.Node{
+			ID:       "demo/other.go::" + tailTerms[0] + "_helper",
+			Name:     tailTerms[0] + "_helper",
+			QualName: "demo." + tailTerms[0] + "_helper",
+			Kind:     graph.KindFunction,
+			FilePath: "demo/other.go",
+		}, TextRank: 1, VectorRank: -1}
+		candidates := []*rerank.Candidate{primary, secondary, target}
+
+		got, protected := reserveExploreConceptImplementation(
+			strings.Join(tailTerms, " "),
+			rerank.QueryClassConcept,
+			candidates,
+			2,
+		)
+
+		require.Len(t, got, len(candidates))
+		require.Same(t, primary, got[0], "reservation must preserve the semantic head")
+		require.Same(t, target, got[1], "the callable matching lead and late-alphabet tail terms must be reserved")
+		require.Equal(t, target.Node.ID, protected)
+	})
 }
 
 func TestExploreAnswerReadyKeepsQuotedNonExactConceptNonTerminal(t *testing.T) {

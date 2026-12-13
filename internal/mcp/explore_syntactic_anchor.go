@@ -30,6 +30,7 @@ const (
 // precisely than the surrounding natural language.
 type exploreSyntacticAnchor struct {
 	task          string
+	intent        exploreQueryIntent
 	query         string
 	source        string
 	terms         []string
@@ -54,6 +55,10 @@ type exploreSyntacticAnchor struct {
 // snippet is the only remaining spelling of the symbol it names, but prose the
 // author wrote deliberately still owns the slots it can fill.
 func exploreSyntacticAnchors(task string) []exploreSyntacticAnchor {
+	return exploreSyntacticAnchorsWithIntent(task, classifyExploreQueryIntent(task))
+}
+
+func exploreSyntacticAnchorsWithIntent(task string, intent exploreQueryIntent) []exploreSyntacticAnchor {
 	out := make([]exploreSyntacticAnchor, 0, exploreSyntacticAnchorMaxTerms)
 	tokens := exploreUnquotedCodeTokens(task)
 	add := func(raw string, mined bool) {
@@ -67,6 +72,7 @@ func exploreSyntacticAnchors(task string) []exploreSyntacticAnchor {
 			}
 		}
 		anchor.task = task
+		anchor.intent = intent
 		anchor.mined = mined
 		out = append(out, anchor)
 	}
@@ -686,16 +692,29 @@ func exploreSyntacticAnchorMatchesNode(anchor exploreSyntacticAnchor, node *grap
 		exploreSyntacticAnchorMatchesPath(anchor, node)
 }
 
-// exploreTaskQualifiedSyntacticAnchorMatchesNode checks the untouched task so a
-// late Owner::member anchor survives long-report query shaping and truncation.
-// Only explicit qualified members use this route; ordinary prose and bare
+// exploreTaskQualifiedSyntacticAnchors extracts explicit qualified member
+// anchors once from the untouched task so a late Owner::member anchor survives
+// long-report query shaping and truncation without rescanning per node.
+// Only multiline report-sized tasks use this route; ordinary prose and bare
 // identifiers continue to rely on the shaped query.
-func exploreTaskQualifiedSyntacticAnchorMatchesNode(task string, node *graph.Node) bool {
-	if node == nil || node.Kind == graph.KindType || node.Kind == graph.KindInterface ||
-		utf8.RuneCountInString(task) < shapeMinReportChars || !strings.ContainsAny(task, "\r\n") {
+func exploreTaskQualifiedSyntacticAnchors(task string, intent exploreQueryIntent) []exploreSyntacticAnchor {
+	if utf8.RuneCountInString(task) < shapeMinReportChars || !strings.ContainsAny(task, "\r\n") {
+		return nil
+	}
+	var qualified []exploreSyntacticAnchor
+	for _, anchor := range exploreSyntacticAnchorsWithIntent(task, intent) {
+		if anchor.qualifiedName != "" {
+			qualified = append(qualified, anchor)
+		}
+	}
+	return qualified
+}
+
+func exploreQualifiedSyntacticAnchorsMatchNode(anchors []exploreSyntacticAnchor, node *graph.Node) bool {
+	if len(anchors) == 0 || node == nil || node.Kind == graph.KindType || node.Kind == graph.KindInterface {
 		return false
 	}
-	for _, anchor := range exploreSyntacticAnchors(task) {
+	for _, anchor := range anchors {
 		if anchor.qualifiedName != "" &&
 			(exploreSyntacticAnchorMatchesIdentifier(anchor, node.ID) ||
 				exploreSyntacticAnchorMatchesIdentifier(anchor, node.QualName)) {
@@ -741,11 +760,8 @@ func exploreSyntacticAnchorMatchesIdentifier(anchor exploreSyntacticAnchor, iden
 	return true
 }
 
-func exploreSyntacticAnchorEligibleNode(node *graph.Node) bool {
+func exploreSyntacticAnchorEligibleKind(node *graph.Node) bool {
 	if node == nil {
-		return false
-	}
-	if isTest, _ := node.Meta["is_test"].(bool); isTest {
 		return false
 	}
 	switch node.Kind {
@@ -756,14 +772,29 @@ func exploreSyntacticAnchorEligibleNode(node *graph.Node) bool {
 	}
 }
 
-func exploreSyntacticAnchorEligibleNodeForTask(task string, node *graph.Node) bool {
-	return exploreSyntacticAnchorEligibleNode(node) && !exploreLocalizationTestLaneNode(task, node)
+func exploreSyntacticAnchorEligibleNode(node *graph.Node) bool {
+	if node == nil {
+		return false
+	}
+	if isTest, _ := node.Meta["is_test"].(bool); isTest {
+		return false
+	}
+	return exploreSyntacticAnchorEligibleKind(node)
+}
+
+func exploreSyntacticAnchorEligibleNodeWithIntent(task string, intent exploreQueryIntent, node *graph.Node) bool {
+	return node != nil && exploreSyntacticAnchorEligibleKind(node) && !exploreLocalizationTestLaneNodeWithIntent(task, node, intent)
 }
 
 func exploreSyntacticAnchorNodeStrength(anchor exploreSyntacticAnchor, node *graph.Node) int {
-	if !exploreSyntacticAnchorEligibleNodeForTask(anchor.task, node) || !exploreSyntacticAnchorMatchesNode(anchor, node) {
+	if !exploreSyntacticAnchorEligibleKind(node) || !exploreSyntacticAnchorMatchesNode(anchor, node) ||
+		!exploreSyntacticAnchorEligibleNodeWithIntent(anchor.task, anchor.intent, node) {
 		return 0
 	}
+	return exploreSyntacticAnchorNodeStrengthUnchecked(anchor, node)
+}
+
+func exploreSyntacticAnchorNodeStrengthUnchecked(anchor exploreSyntacticAnchor, node *graph.Node) int {
 	identifierTerms := rerank.Tokenize(node.Name)
 	strength := 0
 	if exploreSyntacticAnchorMatchesPath(anchor, node) {
@@ -838,14 +869,15 @@ func exploreSyntacticAnchorCandidateWithTie(
 	bestSpan := 0
 	bestNameWidth := 0
 	for _, candidate := range candidates {
-		if candidate == nil || !exploreSyntacticAnchorEligibleNodeForTask(anchor.task, candidate.Node) ||
-			!scope.ScopeAllows(candidate.Node) || !exploreSyntacticAnchorMatchesNode(anchor, candidate.Node) {
+		if candidate == nil || !exploreSyntacticAnchorEligibleKind(candidate.Node) ||
+			!scope.ScopeAllows(candidate.Node) || !exploreSyntacticAnchorMatchesNode(anchor, candidate.Node) ||
+			!exploreSyntacticAnchorEligibleNodeWithIntent(anchor.task, anchor.intent, candidate.Node) {
 			continue
 		}
 		if _, used := usedIDs[candidate.Node.ID]; used {
 			continue
 		}
-		strength := exploreSyntacticAnchorNodeStrength(anchor, candidate.Node)
+		strength := exploreSyntacticAnchorNodeStrengthUnchecked(anchor, candidate.Node)
 		_, repeatedFile := usedFiles[candidate.Node.FilePath]
 		diverse := !repeatedFile
 		span := max(0, candidate.Node.EndLine-candidate.Node.StartLine)
@@ -955,7 +987,7 @@ func (s *Server) exploreExactQualifiedAnchorCandidate(
 			ctx,
 			reader,
 			name,
-			s.localizationNodeScope(ctx, scope, graph.KindFunction, graph.KindMethod, graph.KindType, graph.KindInterface, graph.KindMacro),
+			s.localizationNodeScopeWithTests(ctx, scope, !anchor.intent.test, graph.KindFunction, graph.KindMethod, graph.KindType, graph.KindInterface, graph.KindMacro),
 			remaining,
 		)
 		if !ok {
@@ -982,7 +1014,7 @@ func (s *Server) exploreExactQualifiedAnchorCandidate(
 		return candidate
 	}
 	cand := s.exploreQualifiedLeafCandidate(ctx, reader, anchor, ordinary, scope, usedIDs, usedFiles)
-	if cand != nil && !exploreSyntacticAnchorEligibleNodeForTask(anchor.task, cand.Node) {
+	if cand != nil && !exploreSyntacticAnchorEligibleNodeWithIntent(anchor.task, anchor.intent, cand.Node) {
 		return nil
 	}
 	return cand
@@ -1038,10 +1070,25 @@ func (s *Server) gatherExploreSyntacticAnchorCandidatesCollecting(
 	rctx *rerank.Context,
 	collector *localizationSourceWindowHitCollector,
 ) ([]*rerank.Candidate, map[int]string) {
+	return s.gatherExploreSyntacticAnchorCandidatesCollectingWithIntent(
+		ctx, task, ordinary, eng, scope, rctx, collector, classifyExploreQueryIntent(task),
+	)
+}
+
+func (s *Server) gatherExploreSyntacticAnchorCandidatesCollectingWithIntent(
+	ctx context.Context,
+	task string,
+	ordinary []*rerank.Candidate,
+	eng *query.Engine,
+	scope query.QueryOptions,
+	rctx *rerank.Context,
+	collector *localizationSourceWindowHitCollector,
+	intent exploreQueryIntent,
+) ([]*rerank.Candidate, map[int]string) {
 	if s == nil || s.graph == nil || eng == nil || ctx.Err() != nil {
 		return nil, nil
 	}
-	anchors := s.exploreTaskAnchors(ctx, task, ordinary, scope)
+	anchors := s.exploreTaskAnchorsWithIntent(ctx, task, ordinary, scope, intent)
 	if len(anchors) == 0 {
 		return nil, nil
 	}
@@ -1164,7 +1211,7 @@ func (s *Server) gatherExploreSyntacticAnchorCandidatesCollecting(
 				continue
 			}
 			node := nodes[hit.nodeID]
-			if !exploreSyntacticAnchorEligibleNodeForTask(task, node) || !scope.ScopeAllows(node) {
+			if !exploreSyntacticAnchorEligibleNodeWithIntent(task, intent, node) || !scope.ScopeAllows(node) {
 				continue
 			}
 			if _, used := usedIDs[node.ID]; used {
@@ -1339,7 +1386,7 @@ func exploreSyntacticAnchorEvidenceReady(task string, targets []exploreTarget) b
 		return true
 	}
 	for _, target := range targets {
-		if !exploreSyntacticAnchorEligibleNodeForTask(task, target.node) || strings.TrimSpace(target.source) == "" {
+		if !exploreSyntacticAnchorEligibleNodeWithIntent(task, anchors[0].intent, target.node) || strings.TrimSpace(target.source) == "" {
 			continue
 		}
 		declaration := strings.ToLower(target.source)
@@ -1374,11 +1421,10 @@ func exploreAuthoredSyntacticAnchorCount(anchors []exploreSyntacticAnchor) int {
 }
 
 func exploreSyntacticAnchorTargetMatchesAnchors(anchors []exploreSyntacticAnchor, target exploreTarget) int {
-	task := ""
-	if len(anchors) > 0 {
-		task = anchors[0].task
+	if len(anchors) == 0 || strings.TrimSpace(target.source) == "" {
+		return 0
 	}
-	if !exploreSyntacticAnchorEligibleNodeForTask(task, target.node) || strings.TrimSpace(target.source) == "" {
+	if !exploreSyntacticAnchorEligibleNodeWithIntent(anchors[0].task, anchors[0].intent, target.node) {
 		return 0
 	}
 	lowerSource := strings.ToLower(target.source)

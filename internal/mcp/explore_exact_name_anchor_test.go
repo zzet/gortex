@@ -593,10 +593,28 @@ func TestExploreTaskAnchorsRankedFileProjectionFailsClosed(t *testing.T) {
 }
 
 func TestExploreTaskAnchorsPreserveFocusedExplicitCallAndFencedCluesWhileRejectingArchitecturalHijacks(t *testing.T) {
-	t.Run("generic exclusion, explicit bare call under indented/inline go test, and call-site spelling", func(t *testing.T) {
-		if got := exploreExactNameAnchorTokens("primary scope delete relation point status update"); len(got) != 0 {
-			t.Fatalf("generic words anchored unexpectedly: %v", got)
+	t.Run("prose CRUD anchoring, explicit bare call under indented/inline/quoted go test, late test mention, and call-site spelling", func(t *testing.T) {
+		storeDelete := &graph.Node{
+			ID:   "internal/graph/store.go::Store.Delete",
+			Name: "Delete", QualName: "Store.Delete", Kind: graph.KindMethod,
+			FilePath: "internal/graph/store.go", StartLine: 88,
 		}
+		deleteServer := exactNameAnchorServer(t, storeDelete)
+		deleteTask := "why does Delete leave orphaned edges"
+		deleteAnchors := deleteServer.exploreTaskAnchors(context.Background(), deleteTask, nil, query.QueryOptions{})
+		if len(deleteAnchors) != 1 || len(deleteAnchors[0].exactNodes) != 1 || deleteAnchors[0].exactNodes[0].ID != storeDelete.ID {
+			t.Fatalf("prose CRUD Delete anchors = %#v, want %q", deleteAnchors, storeDelete.ID)
+		}
+		deletePool := []*rerank.Candidate{
+			{Node: &graph.Node{ID: "pkg/a.go::edgeA", Name: "edgeA", Kind: graph.KindFunction, FilePath: "pkg/a.go"}, TextRank: 0, VectorRank: -1},
+			{Node: &graph.Node{ID: "pkg/b.go::edgeB", Name: "edgeB", Kind: graph.KindFunction, FilePath: "pkg/b.go"}, TextRank: 1, VectorRank: -1},
+			{Node: storeDelete, TextRank: 2, VectorRank: -1},
+		}
+		reservedDelete := reserveExploreSyntacticAnchorCandidates(deleteTask, deletePool, map[int]string{0: storeDelete.ID}, 2)
+		if reservedDelete[1].Node.ID != storeDelete.ID {
+			t.Fatalf("reservedDelete[1] = %q, want %q", reservedDelete[1].Node.ID, storeDelete.ID)
+		}
+
 		fixtureUpdate := &graph.Node{
 			ID:   "bench/fixtures/di/phoenix/lib/my_app_web/controllers/user_controller.ex::MyAppWeb.UserController.update",
 			Name: "update", QualName: "MyAppWeb.UserController.update", Kind: graph.KindFunction,
@@ -615,7 +633,9 @@ func TestExploreTaskAnchorsPreserveFocusedExplicitCallAndFencedCluesWhileRejecti
 			"    go test -race ./...\n" +
 			"After running the reproducer above on a warm repository, checkpoint reclamation stops progressing until the process restarts."
 		shortInline := "Why does update() fail when running `go test ./...` during WAL checkpoint busy state?"
-		for _, task := range []string{longIndented, shortInline} {
+		promptInline := "Why does update() fail when running `$ go test ./...` during WAL checkpoint busy state?"
+		quotedInline := `Why does update() fail when running "go test ./..." during WAL checkpoint busy state?`
+		for _, task := range []string{longIndented, shortInline, promptInline, quotedInline} {
 			anchors := server.exploreTaskAnchors(context.Background(), task, nil, query.QueryOptions{})
 			if len(anchors) != 1 || len(anchors[0].exactNodes) != 1 || anchors[0].exactNodes[0].ID != prodUpdate.ID {
 				t.Fatalf("task=%q anchors=%#v, want production %q", task, anchors, prodUpdate.ID)
@@ -628,6 +648,56 @@ func TestExploreTaskAnchorsPreserveFocusedExplicitCallAndFencedCluesWhileRejecti
 			if ordered[0].node.ID != prodUpdate.ID {
 				t.Fatalf("underfilled evidence head = %q, want %q", ordered[0].node.ID, prodUpdate.ID)
 			}
+		}
+
+		// Long report with late test mention preserves stamped store_reindex_test.go anchor via localizationNodeScopeWithTests.
+		stampedReindexTest := &graph.Node{
+			ID:       "internal/graph/store_sqlite/store_reindex_test.go::verifyReindexReceipt",
+			Name:     "verifyReindexReceipt",
+			Kind:     graph.KindFunction,
+			FilePath: "internal/graph/store_sqlite/store_reindex_test.go",
+			Meta:     map[string]any{"is_test": true},
+		}
+		lateTestSrv := exactNameAnchorServer(t, stampedReindexTest, fixtureUpdate)
+		lateTestReport := "SQLite reindex receipt validation fails under concurrent point reindex operations.\n\n" +
+			strings.Repeat("The reindex pipeline coordinates batch replacement across storage handles while keeping concurrent readers isolated from uncommitted rows. ", 8) +
+			"\n\nThe failing tests are in store_reindex_test.go inside verifyReindexReceipt."
+		lateAnchors := lateTestSrv.exploreTaskAnchors(context.Background(), lateTestReport, nil, query.QueryOptions{})
+		if len(lateAnchors) == 0 {
+			t.Fatalf("late test report yielded no anchors")
+		}
+		var matchedStamped bool
+		for _, a := range lateAnchors {
+			if cand := exploreSyntacticAnchorCandidate(a, []*rerank.Candidate{{Node: stampedReindexTest}, {Node: fixtureUpdate}}, query.QueryOptions{}, map[string]struct{}{}, map[string]struct{}{}); cand != nil && cand.Node.ID == stampedReindexTest.ID {
+				matchedStamped = true
+			}
+		}
+		if !matchedStamped {
+			t.Fatalf("stamped store_reindex_test.go node was not eligible under late test mention: %#v", lateAnchors)
+		}
+		// Plain exact-name lookup on stamped test function must also succeed when late test intent sets ExcludeTests=false.
+		stampedPlainTest := &graph.Node{
+			ID:       "internal/graph/store_sqlite/store_reindex_test.go::checkreindex",
+			Name:     "checkreindex",
+			Kind:     graph.KindFunction,
+			FilePath: "internal/graph/store_sqlite/store_reindex_test.go",
+			Meta:     map[string]any{"is_test": true},
+		}
+		latePlainSrv := exactNameAnchorServer(t, stampedPlainTest)
+		latePlainReport := "checkreindex validation fails under concurrent point reindex operations.\n\n" +
+			strings.Repeat("The reindex pipeline coordinates batch replacement across storage handles while keeping concurrent readers isolated from uncommitted rows. ", 8) +
+			"\n\nThe failing tests are in store_reindex_test.go."
+		latePlainAnchors := latePlainSrv.exploreTaskAnchors(context.Background(), latePlainReport, nil, query.QueryOptions{})
+		var foundExactStamped bool
+		for _, a := range latePlainAnchors {
+			for _, n := range a.exactNodes {
+				if n.ID == stampedPlainTest.ID {
+					foundExactStamped = true
+				}
+			}
+		}
+		if !foundExactStamped {
+			t.Fatalf("stamped exact-name test node was not reachable via localizationNodeScopeWithTests: %#v", latePlainAnchors)
 		}
 
 		lowerMount := &graph.Node{ID: "pkg/lower.go::mount", Name: "mount", Kind: graph.KindFunction, FilePath: "pkg/lower.go", StartLine: 10}
@@ -698,10 +768,11 @@ func TestExploreTaskAnchorsPreserveFocusedExplicitCallAndFencedCluesWhileRejecti
 			Name: "prepareSQLiteReindexReceiptTx", QualName: "Store.prepareSQLiteReindexReceiptTx",
 			Kind: graph.KindMethod, FilePath: "internal/graph/store_sqlite/reindex_receipt.go",
 		}
+		uiPoint := &graph.Node{ID: "internal/server/constellation.go::point", Name: "point", Kind: graph.KindType, FilePath: "internal/server/constellation.go"}
 		moveReindex := &graph.Node{ID: "internal/mcp/move.go::moveObservation.reindex", Name: "reindex", QualName: "moveObservation.reindex", Kind: graph.KindMethod, FilePath: "internal/mcp/move.go"}
 		accumReceipt := &graph.Node{ID: "internal/graph/accum.go::acc.receipt", Name: "receipt", QualName: "acc.receipt", Kind: graph.KindMethod, FilePath: "internal/graph/accum.go"}
 		selfRollback := &graph.Node{ID: "pkg/unrelated.go::rollback", Name: "rollback", Kind: graph.KindFunction, FilePath: "pkg/unrelated.go"}
-		server := exactNameAnchorServer(t, strongProd, moveReindex, accumReceipt, selfRollback)
+		server := exactNameAnchorServer(t, strongProd, uiPoint, moveReindex, accumReceipt, selfRollback)
 		ordinary := []*rerank.Candidate{{Node: strongProd}, {Node: selfRollback}}
 		if anchors := server.exploreTaskAnchors(context.Background(), task, ordinary, query.QueryOptions{}); len(anchors) != 0 {
 			t.Fatalf("covered/uncorroborated homonyms anchored: %#v", anchors)
@@ -871,6 +942,7 @@ func TestExploreSyntacticAnchorTaskAwareFixtureAndTestRecovery(t *testing.T) {
 			ID:   "repo/internal/mcp/tools_explore_quality_test.go::TestRerankExploreConceptCoverageRespectsSemanticBarriers",
 			Name: "TestRerankExploreConceptCoverageRespectsSemanticBarriers",
 			Kind: graph.KindFunction, FilePath: "repo/internal/mcp/tools_explore_quality_test.go", RepoPrefix: "repo", StartLine: 156, EndLine: 184,
+			Meta: map[string]any{"is_test": true},
 		}
 		loadCases := &graph.Node{
 			ID:   "repo/Storage.Tests.Shared/LoadCases.cs::LoadCases.Truncated",
@@ -896,7 +968,7 @@ func TestExploreSyntacticAnchorTaskAwareFixtureAndTestRecovery(t *testing.T) {
 
 		backtickTask := "Why does `TestRerankExploreConceptCoverageRespectsSemanticBarriers` fail?"
 		if !exploreQuotedRecallHasExactSourceNode(backtickTask, []string{testFn.Name}, testFn, query.QueryOptions{}) {
-			t.Fatal("backticked unstamped test function must count as covered in exploreQuotedRecallHasExactSourceNode")
+			t.Fatal("backticked stamped test function must count as covered in exploreQuotedRecallHasExactSourceNode")
 		}
 		req := mcpgo.CallToolRequest{}
 		req.Params.Arguments = map[string]any{"task": backtickTask, "max_symbols": 2, "repo": "repo"}

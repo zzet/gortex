@@ -553,7 +553,8 @@ func minimumExploreCausalHops(seedID string, sg *query.SubGraph, scope query.Que
 }
 
 func exploreAnswerDraft(task string, targets []exploreTarget) []exploreDraftEntry {
-	proseTestIntent := exploreQueryHasTestIntent(task)
+	intent := classifyExploreQueryIntent(task)
+	qualifiedAnchors := exploreTaskQualifiedSyntacticAnchors(task, intent)
 	query := shapeExploreQuery(task)
 	conceptTask := exploreQueryIsConceptTask(query)
 	if conceptTask {
@@ -587,14 +588,14 @@ func exploreAnswerDraft(task string, targets []exploreTarget) []exploreDraftEntr
 		}
 	}
 	var conceptGroups []exploreConceptGroup
-	var nonGenericMask uint64
+	var allGroupsMask uint64
 	var coveredByStrongProd uint64
 	strongArchitecturalPool := false
 	if conceptTask {
 		conceptGroups = exploreConceptQueryGroups(query)
-		nonGenericMask = exploreConceptNonGenericMask(conceptGroups)
-		if bits.OnesCount64(nonGenericMask) >= 6 {
-			coveredByStrongProd = exploreArchitecturalStrongCoverage(conceptGroups, nonGenericMask, targetNodes)
+		allGroupsMask = exploreConceptAllGroupsMask(conceptGroups)
+		if len(conceptGroups) >= 6 {
+			coveredByStrongProd = exploreArchitecturalStrongCoverage(conceptGroups, allGroupsMask, targetNodes)
 			strongArchitecturalPool = coveredByStrongProd != 0
 		}
 	}
@@ -630,9 +631,9 @@ func exploreAnswerDraft(task string, targets []exploreTarget) []exploreDraftEntr
 	}
 	makeEntry := func(n *graph.Node, source, evidence string, direct bool, parentRank int) (exploreDraftEntry, int) {
 		overlap, longest := exploreDraftTermOverlap(queryTerms, n)
-		explicitAnchor := exploreLocalizationExplicitAnchorWithIntent(query, n, proseTestIntent) ||
-			exploreTaskQualifiedSyntacticAnchorMatchesNode(task, n)
-		demotedFixture := exploreIsFixtureNode(n) && exploreLocalizationTestLaneNodeWithIntent(task, n, proseTestIntent)
+		explicitAnchor := exploreLocalizationExplicitAnchorWithIntent(query, n, intent) ||
+			exploreQualifiedSyntacticAnchorsMatchNode(qualifiedAnchors, n)
+		demotedFixture := exploreIsFixtureNode(n) && exploreLocalizationTestLaneNodeWithIntent(task, n, intent)
 		exact := exploreDraftExactAnchor(query, n) || explicitAnchor
 		if demotedFixture {
 			exact = false
@@ -652,7 +653,7 @@ func exploreAnswerDraft(task string, targets []exploreTarget) []exploreDraftEntr
 				normQuery := " " + exploreNormalizedAnchor(query) + " "
 				matchedMultiQual := normQual != "" && normQual != normName && strings.Contains(normQuery, " "+normQual+" ")
 				if !matchedMultiQual && !exploreCodeShapedToken(n.Name) && !strings.Contains(normName, " ") {
-					tokenBit := exploreConceptGroupsMask(n.Name, conceptGroups) & nonGenericMask
+					tokenBit := exploreConceptGroupsMask(n.Name, conceptGroups) & allGroupsMask
 					hasFilePeer := false
 					if n.FilePath != "" {
 						if first, ok := directFilePeers[n.FilePath]; ok && first != key {
@@ -662,7 +663,7 @@ func exploreAnswerDraft(task string, targets []exploreTarget) []exploreDraftEntr
 					corrobMask := exploreConceptGroupsMask(n.Name, conceptGroups) |
 						exploreConceptGroupsMask(exploreNodeQualName(n), conceptGroups) |
 						exploreConceptGroupsMask(nodeDisplayPath(n), conceptGroups)
-					hasOtherConcept := (corrobMask & nonGenericMask &^ tokenBit) != 0
+					hasOtherConcept := (corrobMask & allGroupsMask &^ tokenBit) != 0
 					if (tokenBit&coveredByStrongProd) != 0 || (!hasFilePeer && !hasOtherConcept) {
 						exact = false
 					}
@@ -1375,7 +1376,6 @@ func exploreDraftExactAnchor(query string, n *graph.Node) bool {
 	genericName := map[string]struct{}{
 		"clear": {}, "convert": {}, "get": {}, "set": {}, "write": {},
 	}
-	conceptQuery := exploreQueryClass(query) == rerank.QueryClassConcept
 	ownerQualifiedCallOnly := exploreQueryHasCallAnchor(query, n.Name) && !exploreQueryHasBareCallAnchor(query, n.Name)
 	normalizedName := normalize(n.Name)
 	normalizedQuery := " " + normalize(query) + " "
@@ -1385,9 +1385,6 @@ func exploreDraftExactAnchor(query string, n *graph.Node) bool {
 			continue
 		}
 		if _, generic := genericName[anchor]; generic {
-			continue
-		}
-		if conceptQuery && !strings.Contains(anchor, " ") && isExploreGenericConceptTerm(anchor) {
 			continue
 		}
 		if len(anchor) >= 3 && strings.Contains(normalizedQuery, " "+anchor+" ") {
@@ -1749,7 +1746,7 @@ func exploreQueryHasQualifiedMention(query, rawQual string) bool {
 }
 
 func exploreQueryHasBacktickedTestIdent(query string, n *graph.Node) bool {
-	if n == nil || exploreIsFixtureNode(n) || !exploreDraftIsTestNode(n) {
+	if n == nil || exploreIsFixtureNode(n) || (!exploreDraftIsTestNode(n) && !exploreIsTestHookName(n.Name)) {
 		return false
 	}
 	name := strings.TrimSpace(n.Name)
@@ -1757,10 +1754,17 @@ func exploreQueryHasBacktickedTestIdent(query string, n *graph.Node) bool {
 }
 
 func exploreLocalizationExplicitAnchor(query string, n *graph.Node) bool {
-	return exploreLocalizationExplicitAnchorWithIntent(query, n, exploreQueryHasTestIntent(query))
+	if n == nil {
+		return false
+	}
+	var intent exploreQueryIntent
+	if exploreIsFixtureNode(n) {
+		intent = classifyExploreQueryIntent(query)
+	}
+	return exploreLocalizationExplicitAnchorWithIntent(query, n, intent)
 }
 
-func exploreLocalizationExplicitAnchorWithIntent(query string, n *graph.Node, testIntent bool) bool {
+func exploreLocalizationExplicitAnchorWithIntent(query string, n *graph.Node, intent exploreQueryIntent) bool {
 	if n == nil {
 		return false
 	}
@@ -1774,7 +1778,7 @@ func exploreLocalizationExplicitAnchorWithIntent(query string, n *graph.Node, te
 	}
 	qualName := exploreNormalizedAnchor(rawQual)
 	if exploreQueryHasPathSymbolAnchor(query, n) ||
-		((!exploreIsFixtureNode(n) || testIntent) && exploreQueryHasBareCallAnchor(query, n.Name)) {
+		((!exploreIsFixtureNode(n) || intent.fixture) && exploreQueryHasBareCallAnchor(query, n.Name)) {
 		return true
 	}
 	qualifiedNameMatch := strings.Contains(n.Name, ".") || strings.Contains(n.Name, "::") ||
@@ -1833,7 +1837,7 @@ func exploreLocalizationExplicitAnchorWithIntent(query string, n *graph.Node, te
 		signature := exploreNormalizedAnchor(retrieval.Signature)
 		if signature != "" && strings.Contains(normalizedQuery, " "+signature+" ") {
 			if signature == name {
-				return (!exploreIsFixtureNode(n) || testIntent) && exploreQueryHasBareCallAnchor(query, n.Name)
+				return (!exploreIsFixtureNode(n) || intent.fixture) && exploreQueryHasBareCallAnchor(query, n.Name)
 			}
 			return true
 		}
@@ -1849,20 +1853,22 @@ func exploreLocalizationExplicitAnchorWithIntent(query string, n *graph.Node, te
 // accepted here: it can rank a neighborhood but must not prescribe the one
 // allowed post-localization source read.
 func exploreLocalizationExplicitTarget(task string, targets []exploreTarget) string {
+	intent := classifyExploreQueryIntent(task)
 	// Preserve exact qualified members from the untouched issue before shaping
 	// can truncate a late Owner::member mention out of a long report body.
-	for _, target := range targets {
-		if target.node != nil && exploreTaskQualifiedSyntacticAnchorMatchesNode(task, target.node) {
-			return target.node.ID
+	if qualifiedAnchors := exploreTaskQualifiedSyntacticAnchors(task, intent); len(qualifiedAnchors) > 0 {
+		for _, target := range targets {
+			if target.node != nil && exploreQualifiedSyntacticAnchorsMatchNode(qualifiedAnchors, target.node) {
+				return target.node.ID
+			}
 		}
 	}
-	proseTestIntent := exploreQueryHasTestIntent(task)
 	query := shapeExploreQuery(task)
 	if exploreQueryClass(query) == rerank.QueryClassConcept {
 		query = stripLeadingExploreDirective(query)
 	}
 	for _, target := range targets {
-		if target.node != nil && exploreLocalizationExplicitAnchorWithIntent(query, target.node, proseTestIntent) {
+		if target.node != nil && exploreLocalizationExplicitAnchorWithIntent(query, target.node, intent) {
 			return target.node.ID
 		}
 	}
@@ -1878,14 +1884,14 @@ func exploreLocalizationExplicitTarget(task string, targets []exploreTarget) str
 // outrank a rarer conjunctive implementation target. Retrieval order is the
 // stable final tie-breaker.
 func exploreLocalizationExactTarget(task string, targets []exploreTarget) string {
-	proseTestIntent := exploreQueryHasTestIntent(task)
+	intent := classifyExploreQueryIntent(task)
 	query := shapeExploreQuery(task)
 	class := exploreQueryClass(query)
 	if class == rerank.QueryClassConcept {
 		query = stripLeadingExploreDirective(query)
 	}
 	for _, target := range targets {
-		if target.node != nil && exploreLocalizationExplicitAnchorWithIntent(query, target.node, proseTestIntent) {
+		if target.node != nil && exploreLocalizationExplicitAnchorWithIntent(query, target.node, intent) {
 			return target.node.ID
 		}
 	}
@@ -2144,12 +2150,15 @@ func exploreConceptComplementFamilyPenalty(node *graph.Node, reserved []*graph.N
 }
 
 type exploreConceptImplementationMetric struct {
-	index       int
-	overlap     int
-	rare        int
-	longest     int
-	segments    int
-	matchedMask uint64
+	index         int
+	overlap       int
+	rare          int
+	longest       int
+	segments      int
+	matchedMask   uint64
+	leafNameMask  uint64
+	wholeLeafMask uint64
+	declQualMask  uint64
 }
 
 const (
@@ -2241,6 +2250,19 @@ func reserveExploreComponentConjunction(
 	candidates []*rerank.Candidate,
 	maxSymbols int,
 ) []*rerank.Candidate {
+	return reserveExploreComponentConjunctionWithIntent(
+		query, query, queryClass, candidates, maxSymbols, classifyExploreQueryIntent(query),
+	)
+}
+
+func reserveExploreComponentConjunctionWithIntent(
+	task string,
+	query string,
+	queryClass rerank.QueryClass,
+	candidates []*rerank.Candidate,
+	maxSymbols int,
+	intent exploreQueryIntent,
+) []*rerank.Candidate {
 	if queryClass != rerank.QueryClassConcept || maxSymbols < 2 || len(candidates) < 2 {
 		return candidates
 	}
@@ -2248,20 +2270,19 @@ func reserveExploreComponentConjunction(
 	if width < 2 {
 		return candidates
 	}
+	rawTask := task
+	if rawTask == "" {
+		rawTask = query
+	}
 
-	testIntent := exploreQueryHasTestIntent(query)
 	groups := exploreConceptQueryGroups(query)
 	if len(groups) < 2 {
 		return candidates
 	}
-	nonGenericMask := exploreConceptNonGenericMask(groups)
 	lowValue := exploreConceptComplementLowValueTermSet(query)
 	var activeMask uint64
 	for i, g := range groups {
 		if _, low := lowValue[g.key]; low {
-			continue
-		}
-		if nonGenericMask != 0 && g.generic {
 			continue
 		}
 		activeMask |= uint64(1) << i
@@ -2287,16 +2308,50 @@ func reserveExploreComponentConjunction(
 		return candidates
 	}
 
+	type conjunctionRawMask struct {
+		leafName  uint64
+		wholeLeaf uint64
+		declQual  uint64
+	}
+	rawMasks := make([]conjunctionRawMask, len(candidates))
 	matches := make([]uint64, len(candidates))
-	var frequency [64]int
+	var rawFrequency [64]int
+	matchedCandidateCount := 0
 	for candidateIndex, candidate := range candidates {
 		if candidate == nil || candidate.Node == nil {
 			continue
 		}
-		m := exploreConceptDeclMask(candidate.Node, groups) & activeMask
+		leafNameMask, wholeLeafMask, declQualMask := exploreConceptNodeRawMasks(candidate.Node, groups)
+		leafNameMask &= activeMask
+		wholeLeafMask &= activeMask
+		declQualMask &= activeMask
+		rawMasks[candidateIndex] = conjunctionRawMask{
+			leafName:  leafNameMask,
+			wholeLeaf: wholeLeafMask,
+			declQual:  declQualMask,
+		}
+		m := leafNameMask | declQualMask
 		matches[candidateIndex] = m
-		for bitsLeft := m; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
-			frequency[bits.TrailingZeros64(bitsLeft)]++
+		if m != 0 {
+			matchedCandidateCount++
+			for bitsLeft := m; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+				rawFrequency[bits.TrailingZeros64(bitsLeft)]++
+			}
+		}
+	}
+	frequency := rawFrequency
+	if matchedCandidateCount >= 6 {
+		effMask, _ := exploreWindowDiscriminatingMask(groups, rawFrequency, matchedCandidateCount)
+		frequency = [64]int{}
+		for candidateIndex, rm := range rawMasks {
+			if rm.leafName == 0 && rm.declQual == 0 {
+				continue
+			}
+			m := (exploreConceptEffectiveLeafMask(rm.leafName, rm.wholeLeaf, effMask) | (rm.declQual & effMask)) & activeMask
+			matches[candidateIndex] = m
+			for bitsLeft := m; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+				frequency[bits.TrailingZeros64(bitsLeft)]++
+			}
 		}
 	}
 
@@ -2304,7 +2359,7 @@ func reserveExploreComponentConjunction(
 	for index := 0; index < width; index++ {
 		candidate := candidates[index]
 		if candidate == nil || candidate.Node == nil || exploreDraftIsTestNode(candidate.Node) ||
-			(!testIntent && exploreIsTestHookName(candidate.Node.Name)) ||
+			exploreIsDemotedTestHook(rawTask, candidate.Node.Name, intent.test) ||
 			!exploreCodeDefinitionKind(candidate.Node.Kind) {
 			continue
 		}
@@ -2333,7 +2388,7 @@ func reserveExploreComponentConjunction(
 	bestByComponent := make(map[exploreComponentConjunctionKey]exploreComponentConjunctionWinner)
 	for index, candidate := range candidates {
 		if candidate == nil || candidate.Node == nil || exploreDraftIsTestNode(candidate.Node) ||
-			(!testIntent && exploreIsTestHookName(candidate.Node.Name)) ||
+			exploreIsDemotedTestHook(rawTask, candidate.Node.Name, intent.test) ||
 			(candidate.Node.Kind != graph.KindFunction && candidate.Node.Kind != graph.KindMethod) ||
 			exploreDraftGenericCandidate(candidate.Node, "") {
 			continue
@@ -2461,12 +2516,25 @@ func reserveExploreConceptImplementation(
 	candidates []*rerank.Candidate,
 	maxSymbols int,
 ) ([]*rerank.Candidate, string) {
+	return reserveExploreConceptImplementationWithIntent(
+		query, query, queryClass, candidates, maxSymbols, classifyExploreQueryIntent(query),
+	)
+}
+
+func reserveExploreConceptImplementationWithIntent(
+	task string,
+	query string,
+	queryClass rerank.QueryClass,
+	candidates []*rerank.Candidate,
+	maxSymbols int,
+	intent exploreQueryIntent,
+) ([]*rerank.Candidate, string) {
 	if queryClass != rerank.QueryClassConcept || len(candidates) == 0 || maxSymbols <= 0 {
 		return candidates, ""
 	}
 	if maxSymbols == 1 && candidates[0] != nil && candidates[0].Node != nil {
 		head := candidates[0]
-		if exploreLocalizationExplicitAnchor(query, head.Node) ||
+		if exploreLocalizationExplicitAnchorWithIntent(query, head.Node, intent) ||
 			head.Signals[exploreContentRecallExactSignal] > 0 ||
 			head.Signals[exploreSourceRangeSignal] > 0 {
 			return candidates, ""
@@ -2476,10 +2544,13 @@ func reserveExploreConceptImplementation(
 	if len(groups) == 0 {
 		return candidates, ""
 	}
-	testIntent := exploreQueryHasTestIntent(query)
-	nonGenericMask := exploreConceptNonGenericMask(groups)
+	rawTask := task
+	if rawTask == "" {
+		rawTask = query
+	}
 
-	var frequency [64]int
+	var rawFrequency [64]int
+	callableCount := 0
 	var metricStorage [80]exploreConceptImplementationMetric
 	metrics := metricStorage[:0]
 	if len(candidates) > len(metricStorage) {
@@ -2489,25 +2560,42 @@ func reserveExploreConceptImplementation(
 	for i, candidate := range candidates {
 		if candidate == nil || candidate.Node == nil ||
 			(candidate.Node.Kind != graph.KindFunction && candidate.Node.Kind != graph.KindMethod) ||
-			(!testIntent && exploreIsTestHookName(candidate.Node.Name)) {
+			exploreIsDemotedTestHook(rawTask, candidate.Node.Name, intent.test) {
 			continue
 		}
+		callableCount++
 		node := candidate.Node
-		matchedMask := exploreConceptDeclMask(node, groups)
-		metric := exploreConceptImplementationMetric{
-			index:       i,
-			overlap:     bits.OnesCount64(matchedMask),
-			segments:    exploreIdentifierSegmentCountBounded(node.Name),
-			matchedMask: matchedMask,
+		leafNameMask, wholeLeafMask, declQualMask := exploreConceptNodeRawMasks(node, groups)
+		rawMask := leafNameMask | declQualMask
+		for bitsLeft := rawMask; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+			rawFrequency[bits.TrailingZeros64(bitsLeft)]++
 		}
-		for bitsLeft := matchedMask; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+		metrics = append(metrics, exploreConceptImplementationMetric{
+			index:         i,
+			segments:      exploreIdentifierSegmentCountBounded(node.Name),
+			leafNameMask:  leafNameMask,
+			wholeLeafMask: wholeLeafMask,
+			declQualMask:  declQualMask,
+		})
+	}
+
+	effMask, _ := exploreWindowDiscriminatingMask(groups, rawFrequency, callableCount)
+	var frequency [64]int
+	for i := range metrics {
+		effDeclMask := exploreConceptEffectiveLeafMask(
+			metrics[i].leafNameMask, metrics[i].wholeLeafMask, effMask,
+		) | (metrics[i].declQualMask & effMask)
+		metrics[i].matchedMask = effDeclMask
+		metrics[i].overlap = bits.OnesCount64(effDeclMask)
+		longest := 0
+		for bitsLeft := effDeclMask; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
 			j := bits.TrailingZeros64(bitsLeft)
 			frequency[j]++
-			if tl := groups[j].termLen; tl > metric.longest {
-				metric.longest = tl
+			if tl := groups[j].termLen; tl > longest {
+				longest = tl
 			}
 		}
-		metrics = append(metrics, metric)
+		metrics[i].longest = longest
 	}
 
 	var rareMask uint64
@@ -2520,9 +2608,6 @@ func reserveExploreConceptImplementation(
 	best := exploreConceptImplementationMetric{index: -1}
 	for _, metric := range metrics {
 		if metric.overlap < 2 && (metric.overlap != 1 || metric.longest < 5 || metric.segments < 2) {
-			continue
-		}
-		if nonGenericMask != 0 && (metric.matchedMask&nonGenericMask) == 0 {
 			continue
 		}
 		metric.rare = bits.OnesCount64(metric.matchedMask & rareMask)
@@ -2561,8 +2646,7 @@ func reserveExploreConceptImplementation(
 	lowValue := exploreConceptComplementLowValueTermSet(query)
 	var lowValueMask, highValueMask uint64
 	for j, g := range groups {
-		_, isLow := lowValue[g.key]
-		if isLow || (nonGenericMask != 0 && g.generic) {
+		if _, isLow := lowValue[g.key]; isLow {
 			lowValueMask |= uint64(1) << j
 		} else {
 			highValueMask |= uint64(1) << j
@@ -2581,7 +2665,12 @@ func reserveExploreConceptImplementation(
 			}
 		}
 	}
-	coveredMask := exploreConceptDeclMask(candidates[0].Node, groups) | best.matchedMask
+	var headMask uint64
+	if candidates[0] != nil && candidates[0].Node != nil {
+		headLeaf, headWhole, headDeclQual := exploreConceptNodeRawMasks(candidates[0].Node, groups)
+		headMask = exploreConceptEffectiveLeafMask(headLeaf, headWhole, effMask) | (headDeclQual & effMask)
+	}
+	coveredMask := headMask | best.matchedMask
 	reservedNodes := []*graph.Node{candidates[0].Node}
 	if protected.Node != candidates[0].Node {
 		reservedNodes = append(reservedNodes, protected.Node)
@@ -2963,7 +3052,7 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 	// dropped) before search; a short focused query is passed through
 	// untouched. The original task is still shown in the header so the agent
 	// sees what it asked.
-	proseTestIntent := exploreQueryHasTestIntent(task)
+	queryIntent := classifyExploreQueryIntent(task)
 	searchQuery := shapeExploreQuery(task)
 	queryClass := exploreQueryClass(searchQuery)
 	if queryClass == rerank.QueryClassConcept {
@@ -3011,7 +3100,7 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 		if pipeline := eng.Rerank(); pipeline != nil {
 			ranked = pipeline.Rerank(searchQuery, ranked, rctx)
 		}
-		ranked = rerankExploreConceptCoverageWithContext(searchQuery, ranked, rctx, proseTestIntent)
+		ranked = rerankExploreConceptCoverageWithContext(task, searchQuery, ranked, rctx, queryIntent)
 	} else {
 		ranked = eng.SearchSymbolsRankedContext(ctx, searchQuery, fetch, opts, rctx)
 		// Quoted source evidence is useful regardless of the query classifier.
@@ -3033,8 +3122,8 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 	// index.
 	var protectedSyntacticAnchors map[int]string
 	if queryClass == rerank.QueryClassConcept {
-		anchorCandidates, protected := s.gatherExploreSyntacticAnchorCandidatesCollecting(
-			ctx, task, ranked, eng, opts, rctx, sourceWindowHits,
+		anchorCandidates, protected := s.gatherExploreSyntacticAnchorCandidatesCollectingWithIntent(
+			ctx, task, ranked, eng, opts, rctx, sourceWindowHits, queryIntent,
 		)
 		protectedSyntacticAnchors = protected
 		if len(anchorCandidates) > 0 {
@@ -3052,7 +3141,7 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 		if content := s.gatherExploreContentCandidatesForTermsCollecting(ctx, task, terms, ranked, fetch, opts, sourceWindowHits); len(content) > 0 {
 			ranked = mergeExploreCandidates(ranked, content, 0)
 			ranked = limitExploreCandidatesPreservingSourceLiteral(ranked, fetch*2)
-			ranked = rerankExploreConceptCoverageWithContext(searchQuery, ranked, rctx, proseTestIntent)
+			ranked = rerankExploreConceptCoverageWithContext(task, searchQuery, ranked, rctx, queryIntent)
 		}
 	}
 	// Exact source citations in issue bodies are stronger than semantic ranking:
@@ -3080,7 +3169,7 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 			if pipeline := eng.Rerank(); pipeline != nil {
 				unscoped = pipeline.Rerank(searchQuery, unscoped, rctx)
 			}
-			unscoped = rerankExploreConceptCoverageWithContext(searchQuery, unscoped, rctx, proseTestIntent)
+			unscoped = rerankExploreConceptCoverageWithContext(task, searchQuery, unscoped, rctx, queryIntent)
 		} else {
 			unscoped = eng.SearchSymbolsRankedContext(ctx, searchQuery, fetch, query.QueryOptions{}, rctx)
 		}
@@ -3120,7 +3209,7 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 		if _, protected := protectedAnchorIDs[c.Node.ID]; protected || exploreQueryHasBacktickedTestIdent(task, c.Node) {
 			anchorQuery = task
 		}
-		if exploreLocalizationTestLaneCandidateWithIntent(anchorQuery, c, proseTestIntent) || !exploreCodeDefinitionKind(c.Node.Kind) {
+		if exploreLocalizationTestLaneCandidateWithIntent(anchorQuery, c, queryIntent) || !exploreCodeDefinitionKind(c.Node.Kind) {
 			test = append(test, c)
 		} else {
 			prod = append(prod, c)
@@ -3155,8 +3244,8 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 		}
 		_, prod = diversifyByFile(prodNodes, prod, defaultMaxPerFile)
 	}
-	prod, protectedImplementationID := reserveExploreConceptImplementation(searchQuery, queryClass, prod, maxSymbols)
-	prod = reserveExploreComponentConjunction(searchQuery, queryClass, prod, maxSymbols)
+	prod, protectedImplementationID := reserveExploreConceptImplementationWithIntent(task, searchQuery, queryClass, prod, maxSymbols, queryIntent)
+	prod = reserveExploreComponentConjunctionWithIntent(task, searchQuery, queryClass, prod, maxSymbols, queryIntent)
 	// Path corroboration decides only what the cut was about to drop: one better
 	// corroborated row below it replaces the weakest row no lane reserved.
 	prod = liftExplorePathProbeCandidates(
@@ -3715,8 +3804,9 @@ func explorePreferredRefinementSymbol(task string, targets []exploreTarget) stri
 	if len(targets) == 0 {
 		return ""
 	}
+	intent := classifyExploreQueryIntent(task)
 	query := shapeExploreQuery(task)
-	syntacticAnchors := exploreSyntacticAnchors(task)
+	syntacticAnchors := exploreSyntacticAnchorsWithIntent(task, intent)
 	if exploreQueryIsConceptTask(query) {
 		query = stripLeadingExploreDirective(query)
 	}
@@ -3768,7 +3858,7 @@ func explorePreferredRefinementSymbol(task string, targets []exploreTarget) stri
 			bodyOverlap:       bodyOverlap,
 			longest:           longest,
 			anchorMatches:     exploreSyntacticAnchorTargetMatchesAnchors(syntacticAnchors, target),
-			explicit:          exploreLocalizationExplicitAnchor(query, target.node),
+			explicit:          exploreLocalizationExplicitAnchorWithIntent(query, target.node, intent),
 			callable:          callable,
 			generic:           exploreDraftGenericCandidate(target.node, target.source),
 		})
@@ -3905,12 +3995,20 @@ func localizationSecondaryTaskCitedTarget(
 		}
 	}
 	bestIndex, bestOffset := -1, -1
+	var intent exploreQueryIntent
+	intentComputed := false
 	for index, target := range targets {
 		if target.node == nil {
 			continue
 		}
-		if exploreIsFixtureNode(target.node) && exploreLocalizationTestLaneNode(task, target.node) {
-			continue
+		if exploreIsFixtureNode(target.node) {
+			if !intentComputed {
+				intent = classifyExploreQueryIntent(task)
+				intentComputed = true
+			}
+			if exploreLocalizationTestLaneNodeWithIntent(task, target.node, intent) {
+				continue
+			}
 		}
 		if _, selected := selectedIDs[exploreDraftNodeKey(target.node)]; selected {
 			continue
@@ -6217,8 +6315,20 @@ func exploreQuotedRecallHasExactSourceCandidate(
 	candidates []*rerank.Candidate,
 	scope query.QueryOptions,
 ) bool {
+	return exploreQuotedRecallHasExactSourceCandidateWithIntent(
+		task, terms, candidates, scope, classifyExploreQueryIntent(task),
+	)
+}
+
+func exploreQuotedRecallHasExactSourceCandidateWithIntent(
+	task string,
+	terms []string,
+	candidates []*rerank.Candidate,
+	scope query.QueryOptions,
+	intent exploreQueryIntent,
+) bool {
 	for _, candidate := range candidates {
-		if candidate != nil && exploreQuotedRecallHasExactSourceNode(task, terms, candidate.Node, scope) {
+		if candidate != nil && exploreQuotedRecallHasExactSourceNodeWithIntent(task, terms, candidate.Node, scope, intent) {
 			return true
 		}
 	}
@@ -6252,7 +6362,30 @@ func exploreQuotedRecallHasExactSourceNode(
 		!exploreLocalizableKind(node.Kind) || !exploreCodeDefinitionKind(node.Kind) {
 		return false
 	}
-	if exploreDraftIsTestNode(node) && !exploreQueryHasTestIntent(task) && !exploreQueryHasBacktickedTestIdent(task, node) {
+	var intent exploreQueryIntent
+	if stamped, _ := node.Meta["is_test"].(bool); stamped || exploreDraftIsTestNode(node) {
+		intent = classifyExploreQueryIntent(task)
+	}
+	return exploreQuotedRecallHasExactSourceNodeWithIntent(task, terms, node, scope, intent)
+}
+
+func exploreQuotedRecallHasExactSourceNodeWithIntent(
+	task string,
+	terms []string,
+	node *graph.Node,
+	scope query.QueryOptions,
+	intent exploreQueryIntent,
+) bool {
+	if node == nil || nodeDisplayPath(node) == "" || !scope.ScopeAllows(node) ||
+		!exploreLocalizableKind(node.Kind) || !exploreCodeDefinitionKind(node.Kind) {
+		return false
+	}
+	if exploreIsFixtureNode(node) {
+		if !intent.fixture {
+			return false
+		}
+	} else if stamped, _ := node.Meta["is_test"].(bool); (stamped || exploreDraftIsTestNode(node)) &&
+		!intent.test && !exploreQueryHasBacktickedTestIdent(task, node) {
 		return false
 	}
 	// Coverage means the term is visible in this node's own declaration text —
@@ -6288,58 +6421,392 @@ func exploreQuotedRecallHasExactSourceNode(
 // about test code or names this candidate outright, in which case the test node
 // is the answer and keeps its production slot.
 func exploreLocalizationTestLaneCandidate(query string, candidate *rerank.Candidate) bool {
-	return exploreLocalizationTestLaneCandidateWithIntent(query, candidate, exploreQueryHasTestIntent(query))
+	if candidate == nil || candidate.Node == nil || candidate.Signals[exploreSourceRangeSignal] > 0 {
+		return false
+	}
+	return exploreLocalizationTestLaneNode(query, candidate.Node)
 }
 
-func exploreLocalizationTestLaneCandidateWithIntent(query string, candidate *rerank.Candidate, testIntent bool) bool {
+func exploreLocalizationTestLaneCandidateWithIntent(query string, candidate *rerank.Candidate, intent exploreQueryIntent) bool {
 	if candidate == nil || candidate.Node == nil {
 		return false
 	}
 	if candidate.Signals[exploreSourceRangeSignal] > 0 {
 		return false
 	}
-	return exploreLocalizationTestLaneNodeWithIntent(query, candidate.Node, testIntent)
+	return exploreLocalizationTestLaneNodeWithIntent(query, candidate.Node, intent)
 }
 
 func exploreLocalizationTestLaneNode(query string, node *graph.Node) bool {
-	return exploreLocalizationTestLaneNodeWithIntent(query, node, exploreQueryHasTestIntent(query))
-}
-
-func exploreLocalizationTestLaneNodeWithIntent(query string, node *graph.Node, testIntent bool) bool {
 	if node == nil {
 		return false
 	}
-	if stamped, _ := node.Meta["is_test"].(bool); stamped {
-		return true
-	}
-	if !exploreDraftIsTestNode(node) {
+	stamped, _ := node.Meta["is_test"].(bool)
+	if !stamped && !exploreDraftIsTestNode(node) {
 		return false
 	}
-	return !testIntent && !exploreLocalizationExplicitAnchorWithIntent(query, node, testIntent)
+	return exploreLocalizationTestLaneNodeWithIntent(query, node, classifyExploreQueryIntent(query))
+}
+
+func exploreLocalizationTestLaneNodeWithIntent(query string, node *graph.Node, intent exploreQueryIntent) bool {
+	if node == nil {
+		return false
+	}
+	if exploreIsFixtureNode(node) {
+		return !intent.fixture && !exploreLocalizationExplicitAnchorWithIntent(query, node, intent)
+	}
+	if stamped, _ := node.Meta["is_test"].(bool); stamped || exploreDraftIsTestNode(node) {
+		return !intent.test && !exploreLocalizationExplicitAnchorWithIntent(query, node, intent)
+	}
+	return false
+}
+
+type exploreQueryIntent struct {
+	test    bool
+	fixture bool
 }
 
 func exploreQueryHasTestIntent(task string) bool {
-	prose := strings.Join(exploreBareLiteralProseLines(task), "\n")
-	if prose == "" {
-		return false
+	return classifyExploreQueryIntent(task).test
+}
+
+func classifyExploreQueryIntent(task string) exploreQueryIntent {
+	var intent exploreQueryIntent
+	if task == "" {
+		return intent
 	}
-	if strings.ContainsAny(prose, "\n\r") && len(prose) >= shapeMinReportChars {
-		prose = shapeExploreQuery(prose)
-	}
-	for _, token := range rerank.Tokenize(prose) {
-		switch strings.ToLower(token) {
-		case "test", "tests", "testing", "spec", "specs", "fixture", "fixtures", "testdata":
-			return true
+	var scanWord func(word string)
+	scanWord = func(word string) {
+		word = strings.Trim(word, ".:")
+		if word == "" {
+			return
+		}
+		if sep := strings.LastIndex(word, "::"); sep > 0 && exploreSourceExtension(path.Ext(word[:sep])) {
+			scanWord(word[:sep])
+			word = word[sep+2:]
+			if word == "" {
+				return
+			}
+		}
+		if exploreIsTestHookName(exploreLeafIdentifier(word)) {
+			return
+		}
+		if strings.IndexByte(word, '2') >= 0 {
+			for _, part := range strings.FieldsFunc(word, func(r rune) bool { return r == '_' || r == '.' || r == ':' }) {
+				if strings.EqualFold(part, "e2e") {
+					intent.test = true
+					break
+				}
+			}
+		}
+		for _, tok := range rerank.Tokenize(word) {
+			switch tok {
+			case "fixture", "fixtures", "testdata":
+				intent.fixture = true
+				intent.test = true
+			case "test", "tests", "testing", "spec", "specs", "e2e":
+				intent.test = true
+			}
 		}
 	}
-	for _, word := range strings.FieldsFunc(prose, func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-	}) {
-		if strings.EqualFold(word, "e2e") {
+	scanSegment := func(seg string) {
+		for _, word := range strings.FieldsFunc(seg, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '.' && r != ':'
+		}) {
+			scanWord(word)
+			if intent.test && intent.fixture {
+				return
+			}
+		}
+	}
+
+	fenced := false
+	for _, raw := range strings.Split(task, "\n") {
+		line := strings.TrimSpace(strings.TrimRight(raw, "\r"))
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			fenced = !fenced
+			continue
+		}
+		if line == "" || fenced || exploreIndentedCodeLine(raw) || exploreTextIsShellTestCommand(line, true) {
+			continue
+		}
+		segStart := 0
+		for i := 0; i < len(line); {
+			var openEnd, closeIdx, nextIdx int
+			switch line[i] {
+			case '`':
+				ticks := 1
+				for i+ticks < len(line) && line[i+ticks] == '`' {
+					ticks++
+				}
+				openEnd = i + ticks
+				closeIdx = -1
+				for j := openEnd; j+ticks <= len(line); j++ {
+					if line[j] != '`' {
+						continue
+					}
+					run := 1
+					for j+run < len(line) && line[j+run] == '`' {
+						run++
+					}
+					if run == ticks {
+						closeIdx, nextIdx = j, j+ticks
+						break
+					}
+					j += run - 1
+				}
+				if closeIdx < 0 {
+					i += ticks
+					continue
+				}
+			case '"':
+				openEnd = i + 1
+				closeIdx = -1
+				for j, escaped := openEnd, false; j < len(line); j++ {
+					if escaped {
+						escaped = false
+					} else if line[j] == '\\' {
+						escaped = true
+					} else if line[j] == '"' {
+						closeIdx, nextIdx = j, j+1
+						break
+					}
+				}
+				if closeIdx < 0 {
+					i++
+					continue
+				}
+			default:
+				i++
+				continue
+			}
+			if segStart < i {
+				scanSegment(line[segStart:i])
+			}
+			if span := line[openEnd:closeIdx]; !exploreTextIsShellTestCommand(span, false) {
+				scanSegment(span)
+			}
+			i, segStart = nextIdx, nextIdx
+			if intent.test && intent.fixture {
+				return intent
+			}
+		}
+		if segStart < len(line) {
+			scanSegment(line[segStart:])
+		}
+		if intent.test && intent.fixture {
+			return intent
+		}
+	}
+	return intent
+}
+
+func exploreIsShellEnvAssign(field string) bool {
+	eq := strings.IndexByte(field, '=')
+	if eq <= 0 {
+		return false
+	}
+	first := field[0]
+	if !exploreASCIILower(first) && !exploreASCIIUpper(first) && first != '_' {
+		return false
+	}
+	for i := 1; i < eq; i++ {
+		if !exploreASCIIIdentWordByte(field[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func exploreIsShellTestSubcommand(tok string) bool {
+	lower := strings.ToLower(tok)
+	switch lower {
+	case "test", "nextest", "check", "verify", "spec", "e2e", "itest", "unittest", "ctest":
+		return true
+	}
+	return strings.HasPrefix(lower, "test:") ||
+		strings.HasPrefix(lower, "test-") ||
+		strings.HasPrefix(lower, "test_")
+}
+
+func exploreIsShellProseWord(tok string) bool {
+	trimmed := strings.ToLower(strings.Trim(tok, ".,;:!?()[]{}"))
+	switch trimmed {
+	case "a", "an", "the", "is", "are", "was", "were", "be", "been",
+		"fail", "fails", "failed", "failing", "failure", "failures",
+		"pass", "passes", "passed", "passing",
+		"broken", "crash", "crashes", "crashed", "crashing", "flaky", "hang", "hangs", "stall", "stalls",
+		"suite", "sure", "why", "how", "what", "when", "where", "which",
+		"after", "before", "during", "while", "until", "because", "since",
+		"in", "on", "for", "of", "to", "from", "with", "without", "about", "into", "over", "under",
+		"cover", "covers", "fix", "should", "must", "does", "do", "did", "not", "still", "already", "only":
+		return true
+	default:
+		return false
+	}
+}
+
+func exploreShellArgsHaveProse(args []string) bool {
+	for _, arg := range args {
+		if exploreIsShellProseWord(arg) {
 			return true
 		}
 	}
 	return false
+}
+
+func exploreTextIsShellTestCommand(text string, rawLine bool) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || strings.HasSuffix(trimmed, "?") {
+		return false
+	}
+	if rawLine && strings.IndexByte(trimmed, '`') >= 0 {
+		return false
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return false
+	}
+	// Strip at most one leading shell prompt. On raw prose lines, never strip
+	// Markdown `#` headings or `>` blockquotes as shell prompts.
+	hasExplicitPrompt := false
+	f := fields[0]
+	switch {
+	case f == "$" || f == "%" || strings.EqualFold(f, "ps>"):
+		hasExplicitPrompt = true
+		fields = fields[1:]
+	case !rawLine && (f == "#" || f == ">"):
+		fields = fields[1:]
+	case len(f) > 1 && (f[0] == '$' || f[0] == '%') && f[1] != f[0]:
+		hasExplicitPrompt = true
+		fields[0] = f[1:]
+	case !rawLine && len(f) > 1 && (f[0] == '#' || f[0] == '>') && f[1] != f[0]:
+		fields[0] = f[1:]
+	case len(f) > 3 && strings.EqualFold(f[:3], "ps>"):
+		hasExplicitPrompt = true
+		fields[0] = f[3:]
+	}
+	for len(fields) > 0 && exploreIsShellEnvAssign(fields[0]) {
+		fields = fields[1:]
+	}
+	if len(fields) < 2 {
+		return false
+	}
+	cmd := fields[0]
+	cmdLower := strings.ToLower(cmd)
+	if !hasExplicitPrompt && cmd != cmdLower {
+		return false
+	}
+	args := fields[1:]
+	for _, field := range args {
+		norm := strings.ToLower(strings.ReplaceAll(field, "\\", "/"))
+		if strings.Contains(norm, "_test.") ||
+			strings.Contains(norm, ".test.") ||
+			strings.Contains(norm, ".spec.") ||
+			strings.Contains(norm, "testdata") ||
+			strings.Contains(norm, "fixture") ||
+			strings.Contains(norm, "e2e/") {
+			return false
+		}
+		if strings.Contains(norm, "/") {
+			slashed := "/" + strings.TrimPrefix(norm, "./")
+			if strings.Contains(slashed, "/test/") ||
+				strings.Contains(slashed, "/tests/") ||
+				strings.Contains(slashed, "/spec/") ||
+				strings.Contains(slashed, "/specs/") {
+				return false
+			}
+		}
+	}
+	switch cmdLower {
+	case "npm", "yarn", "pnpm", "bun":
+		if exploreIsShellTestSubcommand(args[0]) {
+			return !exploreShellArgsHaveProse(args[1:])
+		}
+		if strings.EqualFold(args[0], "run") && len(args) >= 2 && exploreIsShellTestSubcommand(args[1]) {
+			return !exploreShellArgsHaveProse(args[2:])
+		}
+		return false
+	case "zig":
+		if exploreIsShellTestSubcommand(args[0]) {
+			return !exploreShellArgsHaveProse(args[1:])
+		}
+		if strings.EqualFold(args[0], "build") && len(args) >= 2 && exploreIsShellTestSubcommand(args[1]) {
+			return !exploreShellArgsHaveProse(args[2:])
+		}
+		return false
+	case "go", "cargo", "dotnet", "swift", "mix", "mvn", "gradle", "make", "just", "bazel", "buck", "elixir":
+		idx := 0
+		for idx < len(args) && (strings.HasPrefix(args[idx], "-") || (cmdLower == "cargo" && strings.HasPrefix(args[idx], "+"))) {
+			idx++
+		}
+		if idx >= len(args) || !exploreIsShellTestSubcommand(args[idx]) {
+			return false
+		}
+		return !exploreShellArgsHaveProse(args[idx+1:])
+	case "npx":
+		idx := 0
+		for idx < len(args) && strings.HasPrefix(args[idx], "-") {
+			idx++
+		}
+		if idx >= len(args) {
+			return false
+		}
+		switch strings.ToLower(args[idx]) {
+		case "jest", "vitest", "mocha", "playwright", "cypress", "jasmine", "ava":
+			return !exploreShellArgsHaveProse(args[idx+1:])
+		default:
+			return false
+		}
+	case "python", "python3":
+		if len(args) >= 2 && args[0] == "-m" {
+			mod := strings.ToLower(args[1])
+			if mod == "pytest" || mod == "unittest" {
+				return !exploreShellArgsHaveProse(args[2:])
+			}
+		}
+		return false
+	case "uv", "poetry":
+		if len(args) >= 2 && strings.EqualFold(args[0], "run") {
+			sub := strings.ToLower(args[1])
+			if sub == "pytest" {
+				return !exploreShellArgsHaveProse(args[2:])
+			}
+			if len(args) >= 4 && (sub == "python" || sub == "python3") && args[2] == "-m" {
+				mod := strings.ToLower(args[3])
+				if mod == "pytest" || mod == "unittest" {
+					return !exploreShellArgsHaveProse(args[4:])
+				}
+			}
+		}
+		return false
+	case "bundle":
+		if len(args) >= 2 && strings.EqualFold(args[0], "exec") {
+			sub := strings.ToLower(args[1])
+			if sub == "rspec" || sub == "minitest" {
+				return !exploreShellArgsHaveProse(args[2:])
+			}
+			if sub == "rake" && len(args) >= 3 && exploreIsShellTestSubcommand(args[2]) {
+				return !exploreShellArgsHaveProse(args[3:])
+			}
+		}
+		return false
+	case "pytest", "jest", "vitest", "mocha", "rspec", "ctest":
+		if exploreShellArgsHaveProse(args) {
+			return false
+		}
+		if hasExplicitPrompt {
+			return true
+		}
+		for _, arg := range args {
+			if strings.HasPrefix(arg, "-") || strings.ContainsAny(arg, "/\\.=:*") {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 func exploreSourceLiteralConstructionIntent(task string) bool {
@@ -6552,6 +7019,7 @@ func (s *Server) gatherExploreContentCandidatesForTermsCollecting(
 	// still feeds one bounded source scan, so this preserves the fixed I/O cap.
 	sourceRecallTerms := make([]string, 0, len(terms)+len(bareTokens))
 	seenRecallTerms := make(map[string]struct{}, len(terms)+len(bareTokens))
+	intent := classifyExploreQueryIntent(task)
 	appendRecallTerm := func(term string) {
 		key := strings.ToLower(term)
 		if _, duplicate := seenRecallTerms[key]; duplicate {
@@ -6559,10 +7027,10 @@ func (s *Server) gatherExploreContentCandidatesForTermsCollecting(
 		}
 		seenRecallTerms[key] = struct{}{}
 		oneTerm := []string{term}
-		exactSourceFound := exploreQuotedRecallHasExactSourceCandidate(task, oneTerm, ordinary, scope)
+		exactSourceFound := exploreQuotedRecallHasExactSourceCandidateWithIntent(task, oneTerm, ordinary, scope, intent)
 		if !exactSourceFound {
 			for _, id := range order {
-				if exploreQuotedRecallHasExactSourceNode(task, oneTerm, nodes[id], scope) {
+				if exploreQuotedRecallHasExactSourceNodeWithIntent(task, oneTerm, nodes[id], scope, intent) {
 					exactSourceFound = true
 					break
 				}
@@ -6752,8 +7220,8 @@ func isASCIIVowel(b byte) bool {
 }
 
 // exploreConceptCanonicalStemASCII normalizes an already-lowercased ASCII
-// token in place. Query deduplication, generic-word lookup, and candidate
-// matching all share this single equivalence relation.
+// token in place. Query deduplication and candidate matching share this
+// single equivalence relation.
 func exploreConceptCanonicalStemASCII(buf []byte) []byte {
 	if len(buf) > 4 && buf[len(buf)-1] == 's' && buf[len(buf)-2] != 's' {
 		buf = buf[:len(buf)-1] // matches exploreTerminalTermRoot
@@ -6799,18 +7267,36 @@ func exploreConceptCanonicalStem(raw string) string {
 	return string(exploreConceptCanonicalStemASCII([]byte(strings.ToLower(raw))))
 }
 
-var exploreGenericConceptTerms = map[string]struct{}{
-	"primary": {}, "scope": {}, "delet": {}, "relation": {}, "point": {},
-	"stage": {}, "state": {}, "statu": {}, "value": {}, "result": {},
-	"target": {}, "type": {}, "kind": {}, "name": {}, "list": {},
-	"item": {}, "data": {}, "info": {}, "mode": {}, "field": {},
-	"count": {}, "updat": {}, "creat": {}, "insert": {}, "remov": {},
-	"path": {},
+func exploreASCIIIdentWordByte(b byte) bool {
+	return b == '_' || exploreASCIIIdentifierByte(b)
 }
 
-func isExploreGenericConceptTerm(term string) bool {
-	_, ok := exploreGenericConceptTerms[exploreConceptCanonicalStem(term)]
-	return ok
+func exploreLeafIdentifier(name string) string {
+	leaf := strings.TrimSpace(name)
+	if idx := strings.LastIndex(leaf, "::"); idx >= 0 {
+		leaf = leaf[idx+2:]
+	}
+	if dot := strings.LastIndexByte(leaf, '.'); dot >= 0 {
+		leaf = leaf[dot+1:]
+	}
+	return strings.TrimSpace(leaf)
+}
+
+func exploreQueryMentionsIdentifier(query, name string) bool {
+	leaf := exploreLeafIdentifier(name)
+	if len(leaf) < 4 || len(query) < len(leaf) {
+		return false
+	}
+	for i := 0; i <= len(query)-len(leaf); i++ {
+		if (i > 0 && exploreASCIIIdentWordByte(query[i-1])) ||
+			(i+len(leaf) < len(query) && exploreASCIIIdentWordByte(query[i+len(leaf)])) {
+			continue
+		}
+		if strings.EqualFold(query[i:i+len(leaf)], leaf) {
+			return true
+		}
+	}
+	return false
 }
 
 func exploreIsTestHookName(name string) bool {
@@ -6821,6 +7307,13 @@ func exploreIsTestHookName(name string) bool {
 		}
 	}
 	return false
+}
+
+func exploreIsDemotedTestHook(query, name string, testIntent bool) bool {
+	if testIntent || !exploreIsTestHookName(name) {
+		return false
+	}
+	return !exploreQueryMentionsIdentifier(query, name)
 }
 
 func exploreNodeQualName(n *graph.Node) string {
@@ -6862,7 +7355,6 @@ type exploreConceptGroup struct {
 	key         string
 	fallbackKey string
 	termLen     int
-	generic     bool
 }
 
 func isAllUpperASCII(s string) bool {
@@ -6900,20 +7392,86 @@ func exploreConceptFallbackKey(seg string) string {
 	if _, generic := exploreTerminalGenericTerms[exploreTerminalTermRoot(lower)]; generic {
 		return ""
 	}
-	if isExploreGenericConceptTerm(lower) {
-		return ""
-	}
 	return exploreConceptCanonicalStem(lower)
 }
 
-func exploreConceptNonGenericMask(groups []exploreConceptGroup) uint64 {
+func exploreConceptAllGroupsMask(groups []exploreConceptGroup) uint64 {
+	if len(groups) >= 64 {
+		return ^uint64(0)
+	}
+	return (uint64(1) << len(groups)) - 1
+}
+
+func exploreConceptWholeLeafMask(name string, groups []exploreConceptGroup) uint64 {
+	if len(groups) == 0 {
+		return 0
+	}
+	leaf := exploreLeafIdentifier(name)
+	if len(leaf) < 3 || len(leaf) > 64 {
+		return 0
+	}
+	var stack [64]byte
+	for i := 0; i < len(leaf); i++ {
+		b := leaf[i]
+		if b >= 0x80 || !exploreASCIIIdentifierByte(b) {
+			return 0
+		}
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		stack[i] = b
+	}
+	stem := exploreConceptCanonicalStemASCII(stack[:len(leaf)])
+	if len(stem) < 3 {
+		return 0
+	}
 	var mask uint64
 	for i := range groups {
-		if !groups[i].generic {
+		if string(stem) == groups[i].key || (groups[i].fallbackKey != "" && string(stem) == groups[i].fallbackKey) {
 			mask |= uint64(1) << i
 		}
 	}
 	return mask
+}
+
+func exploreWindowDiscriminatingMask(
+	groups []exploreConceptGroup,
+	freq [64]int,
+	candidateCount int,
+) (uint64, bool) {
+	allMask := exploreConceptAllGroupsMask(groups)
+	if candidateCount < 6 {
+		return allMask, false
+	}
+	var mask uint64
+	for j := range groups {
+		if freq[j] > 0 && freq[j]*2 <= candidateCount {
+			mask |= uint64(1) << j
+		}
+	}
+	if mask == 0 {
+		return allMask, true
+	}
+	return mask, false
+}
+
+func exploreConceptEffectiveLeafMask(leafNameMask, wholeLeafMask, effMask uint64) uint64 {
+	if bits.OnesCount64(leafNameMask) >= 2 {
+		return leafNameMask
+	}
+	return (leafNameMask & effMask) | wholeLeafMask
+}
+
+func exploreConceptNodeRawMasks(node *graph.Node, groups []exploreConceptGroup) (leafName, wholeLeaf, declQual uint64) {
+	if node == nil || len(groups) == 0 {
+		return 0, 0, 0
+	}
+	leafName = exploreConceptGroupsMask(node.Name, groups)
+	wholeLeaf = exploreConceptWholeLeafMask(node.Name, groups)
+	if dq := exploreNodeDeclQualName(node); dq != "" {
+		declQual = exploreConceptGroupsMask(dq, groups)
+	}
+	return leafName, wholeLeaf, declQual
 }
 
 func exploreConceptQueryGroups(query string) []exploreConceptGroup {
@@ -6949,7 +7507,6 @@ func exploreConceptQueryGroups(query string) []exploreConceptGroup {
 			key:         key,
 			fallbackKey: fallbackKey,
 			termLen:     termLen,
-			generic:     isExploreGenericConceptTerm(key),
 		})
 	}
 
@@ -7208,10 +7765,10 @@ func exploreConceptDeclMask(node *graph.Node, groups []exploreConceptGroup) uint
 
 func exploreArchitecturalStrongCoverage(
 	groups []exploreConceptGroup,
-	nonGenericMask uint64,
+	allGroupsMask uint64,
 	nodes []*graph.Node,
 ) uint64 {
-	if len(groups) == 0 || nonGenericMask == 0 || len(nodes) == 0 {
+	if len(groups) == 0 || allGroupsMask == 0 || len(nodes) == 0 {
 		return 0
 	}
 	var covered uint64
@@ -7226,7 +7783,7 @@ func exploreArchitecturalStrongCoverage(
 			continue
 		}
 		inspected++
-		mask := exploreConceptDeclMask(node, groups) & nonGenericMask
+		mask := exploreConceptDeclMask(node, groups) & allGroupsMask
 		if bits.OnesCount64(mask) >= 3 {
 			covered |= mask
 		}
@@ -7243,25 +7800,24 @@ func exploreArchitecturalStrongCoverage(
 // bounded exact body-literal hits remain strongest. Vector-backed candidates
 // retain their semantic ordering; coverage only reorders lexical-only rows.
 func rerankExploreConceptCoverage(query string, candidates []*rerank.Candidate) []*rerank.Candidate {
-	return rerankExploreConceptCoverageWithContext(query, candidates, nil, exploreQueryHasTestIntent(query))
+	return rerankExploreConceptCoverageWithContext(query, query, candidates, nil, classifyExploreQueryIntent(query))
 }
 
 func rerankExploreConceptCoverageWithContext(
+	task string,
 	query string,
 	candidates []*rerank.Candidate,
 	rctx *rerank.Context,
-	testIntent bool,
+	intent exploreQueryIntent,
 ) []*rerank.Candidate {
 	if exploreQueryClass(query) != rerank.QueryClassConcept || len(candidates) < 2 {
 		return candidates
 	}
-	groups := exploreConceptQueryGroups(query)
-	nonGenericMask := exploreConceptNonGenericMask(groups)
-	allGenericQuery := nonGenericMask == 0
-	effMask := nonGenericMask
-	if allGenericQuery {
-		effMask = ^uint64(0)
+	rawTask := task
+	if rawTask == "" {
+		rawTask = query
 	}
+	groups := exploreConceptQueryGroups(query)
 	type evidence struct {
 		explicit          bool
 		exactContent      bool
@@ -7271,7 +7827,10 @@ func rerankExploreConceptCoverageWithContext(
 		genericOnly       bool
 		dataDecl          bool
 		testHook          bool
-		declMask          uint64
+		leafNameMask      uint64
+		wholeLeafMask     uint64
+		declQualMask      uint64
+		sigDocMask        uint64
 		nonPathMask       uint64
 		pathMask          uint64
 		allMask           uint64
@@ -7294,11 +7853,12 @@ func rerankExploreConceptCoverageWithContext(
 		node := candidate.Node
 		retrieval := node.RetrievalMetadata()
 		metric := evidence{
-			explicit: exploreLocalizationExplicitAnchorWithIntent(query, node, testIntent),
+			explicit: exploreLocalizationExplicitAnchorWithIntent(query, node, intent) ||
+				(rawTask != query && exploreQueryHasBacktickedTestIdent(rawTask, node)),
 			callable: node.Kind == graph.KindFunction || node.Kind == graph.KindMethod,
 			generic:  exploreDraftGenericCandidate(node, ""),
 			dataDecl: exploreDataDefinitionKind(node.Kind),
-			testHook: !testIntent && exploreIsTestHookName(node.Name),
+			testHook: exploreIsDemotedTestHook(rawTask, node.Name, intent.test),
 		}
 		if candidate.Signals != nil {
 			metric.contentTerms = candidate.Signals[exploreContentRecallTermSignal]
@@ -7311,14 +7871,17 @@ func rerankExploreConceptCoverageWithContext(
 			if len(doc) > 768 {
 				doc = doc[:768]
 			}
-			declMask := exploreConceptDeclMask(node, groups)
-			nonPathMask := declMask |
-				exploreConceptGroupsMask(retrieval.Signature, groups) |
+			leafNameMask, wholeLeafMask, declQualMask := exploreConceptNodeRawMasks(node, groups)
+			sigDocMask := exploreConceptGroupsMask(retrieval.Signature, groups) |
 				exploreConceptGroupsMask(doc, groups)
+			nonPathMask := leafNameMask | declQualMask | sigDocMask
 			pathMask := exploreConceptGroupsMask(nodeDisplayPath(node), groups) |
 				exploreConceptGroupsMask(retrieval.QualName, groups)
 			allMask := nonPathMask | pathMask
-			metric.declMask = declMask
+			metric.leafNameMask = leafNameMask
+			metric.wholeLeafMask = wholeLeafMask
+			metric.declQualMask = declQualMask
+			metric.sigDocMask = sigDocMask
 			metric.nonPathMask = nonPathMask
 			metric.pathMask = pathMask
 			metric.allMask = allMask
@@ -7340,17 +7903,23 @@ func rerankExploreConceptCoverageWithContext(
 			discriminatingMask |= uint64(1) << j
 		}
 	}
+	effMask, allUbiquitous := exploreWindowDiscriminatingMask(groups, termFrequency, candidateCount)
 	for _, candidate := range candidates {
 		if candidate == nil || candidate.Node == nil {
 			continue
 		}
 		metric := metrics[candidate]
 		metric.overlap = bits.OnesCount64(metric.allMask & discriminatingMask)
-		metric.effDeclOverlap = bits.OnesCount64(metric.declMask & effMask)
-		metric.effNonPathOverlap = bits.OnesCount64(metric.nonPathMask & effMask)
-		metric.effPathExtra = bits.OnesCount64((metric.pathMask &^ metric.nonPathMask) & effMask)
-		metric.effAllOverlap = bits.OnesCount64(metric.allMask & effMask)
-		metric.genericOnly = !allGenericQuery && metric.effAllOverlap == 0 && metric.allMask != 0
+		effDeclMask := exploreConceptEffectiveLeafMask(metric.leafNameMask, metric.wholeLeafMask, effMask) |
+			(metric.declQualMask & effMask)
+		effNonPathMask := effDeclMask | (metric.sigDocMask & effMask)
+		effPathExtraMask := (metric.pathMask &^ metric.nonPathMask) & effMask
+		effAllMask := effNonPathMask | (metric.pathMask & effMask)
+		metric.effDeclOverlap = bits.OnesCount64(effDeclMask)
+		metric.effNonPathOverlap = bits.OnesCount64(effNonPathMask)
+		metric.effPathExtra = bits.OnesCount64(effPathExtraMask)
+		metric.effAllOverlap = bits.OnesCount64(effAllMask)
+		metric.genericOnly = !allUbiquitous && metric.effAllOverlap == 0 && metric.allMask != 0
 		metrics[candidate] = metric
 	}
 	coverageTier := func(overlap int) int {
@@ -7453,7 +8022,10 @@ func rerankExploreConceptCoverageWithContext(
 			if !exploreCodeDefinitionKind(candidate.Node.Kind) || metric.genericOnly || metric.testHook || metric.effNonPathOverlap < 2 {
 				continue
 			}
-			if !testIntent && exploreDraftIsTestNode(candidate.Node) {
+			if exploreIsFixtureNode(candidate.Node) && !intent.fixture {
+				continue
+			}
+			if !intent.test && exploreDraftIsTestNode(candidate.Node) {
 				continue
 			}
 			eligibleClusterIDs[candidate.Node.ID] = struct{}{}

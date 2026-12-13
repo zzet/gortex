@@ -688,11 +688,10 @@ func TestIndexedSwiftMemberDemotionOrdersTheLocalizationPageLeadingFile(t *testi
 		}
 	}
 	// Owner folding seats the type ahead of its members; the members that follow
-	// are ordered by tier (behavioral, constructor/keyword, data), and every
-	// leading-file candidate in the window stays on the page.
+	// are ordered by tier, and every one of them stays on the page.
 	require.Equal(t, []string{
 		"DirectoryConfiguration", "detect", "reload",
-		"DirectoryConfiguration.<init>", "deinit", "subscript",
-		"root",
+		"DirectoryConfiguration.<init>", "deinit",
+		"root", "shaderSlots",
 	}, leading, "unexpected leading-file order: %#v", envelope.Evidence)
 }
