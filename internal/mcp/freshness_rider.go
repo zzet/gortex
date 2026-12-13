@@ -1136,6 +1136,9 @@ func fitToolFreshnessBudget(ctx context.Context, req mcp.CallToolRequest, res *m
 		if err == nil && len(encoded) <= budget {
 			return rebuildTextResult(res, string(encoded))
 		}
+		if wrapped, ok := fitWrappedTextJSON(fields, budget); ok {
+			return rebuildTextResult(res, string(wrapped))
+		}
 		// An indivisible scalar can leave no answer rows to trim. Keep an
 		// explicit partial response, including the full pending-file count.
 		minimal := map[string]any{"freshness": maps.Clone(rider), budgetTruncatedKey: true}
