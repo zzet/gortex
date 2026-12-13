@@ -49,6 +49,7 @@ import (
 	"github.com/zzet/gortex/internal/semantic"
 	gortexsql "github.com/zzet/gortex/internal/sql"
 	"github.com/zzet/gortex/internal/todos"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // IndexResult holds the outcome of an indexing operation.
@@ -5773,6 +5774,16 @@ func (idx *Indexer) indexFile(
 	// EvictFile removes the nodes (and their clone_sig) from the graph,
 	// so it must be captured before evictExisting runs.
 	priorNodes, legacyIDs, legacyPath := idx.filePriorWithLegacy(graphPath, idx.graph.GetFileNodes(graphPath))
+	// The replace window below also covers the files the prior rows' outgoing
+	// edges point at. Read them here, with the prior rows, so the window does
+	// not stay open across a store read.
+	priorIDs := append(make([]string, 0, len(priorNodes)+len(legacyIDs)), legacyIDs...)
+	for _, node := range priorNodes {
+		if node != nil && node.ID != "" {
+			priorIDs = append(priorIDs, node.ID)
+		}
+	}
+	priorEndpointFiles := outgoingEndpointFilesOfIDs(idx.graph, viewmetrics.ReplaceWindowSiteIndexFile, priorIDs)
 	var legacyCarried []*graph.Edge
 	var bindingCallers []string
 	var oldFuncIDs []string
@@ -5792,13 +5803,7 @@ func (idx *Indexer) indexFile(
 		if legacyPath != "" {
 			replaced = append(replaced, legacyPath)
 		}
-		priorIDs := append(make([]string, 0, len(priorNodes)+len(legacyIDs)), legacyIDs...)
-		for _, node := range priorNodes {
-			if node != nil && node.ID != "" {
-				priorIDs = append(priorIDs, node.ID)
-			}
-		}
-		replaced = append(replaced, outgoingEndpointFilesOfIDs(idx.graph, priorIDs)...)
+		replaced = append(replaced, priorEndpointFiles...)
 		endReplace = idx.structuralReplace.begin(replaced...)
 		idx.invalidateGoModuleSourceStamp(relPath)
 		var npmConsumers, batchRenamed []string

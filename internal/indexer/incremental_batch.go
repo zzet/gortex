@@ -17,6 +17,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/resolver"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // A scoped warm reconcile can cover thousands of files after a branch switch,
@@ -237,7 +238,7 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		for _, path := range append(append([]string(nil), deletedFiles...), staleFiles...) {
 			replaced = append(replaced, idx.prefixPath(idx.relKey(path)))
 		}
-		replaced = append(replaced, outgoingEndpointFilesOf(idx.graph, replaced)...)
+		replaced = append(replaced, outgoingEndpointFilesOf(idx.graph, viewmetrics.ReplaceWindowSiteRenameBatch, replaced)...)
 		endReplace := idx.structuralReplace.begin(replaced...)
 		defer endReplace()
 	}

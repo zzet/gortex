@@ -87,6 +87,17 @@ const (
 	MutationRouteWaitSeconds      = "views_mutation_route_wait_seconds"
 	MutationRouteWaitBucketsTotal = "views_mutation_route_wait_buckets_total"
 
+	// ReplaceWindowFileLookupTotal counts the store reads a re-index makes to
+	// learn which files its structural-replace window covers, by the site
+	// that made one. A structural batch takes them from the prior view it
+	// already loaded and makes none.
+	ReplaceWindowFileLookupTotal = "views_replace_window_file_lookup_total"
+	// FreshReadReplaceTotal counts require_fresh relation reads that met a
+	// structural-replace window over a file their answer depends on: waited
+	// for one to close, replayed an answer one voided, or refused after the
+	// replay or the wait ran out.
+	FreshReadReplaceTotal = "views_fresh_read_replace_total"
+
 	// RepositoryLaneWaitSeconds is how long a blocking admission waited for a
 	// repository's mutation lane, and RepositoryLaneHoldSeconds how long each
 	// tenant then held it, both by lane class. Their _buckets_total series are
@@ -556,6 +567,20 @@ const (
 	RouteWaitError     = "error"
 )
 
+// Sites that read the store for a replace window's files: a single-file
+// re-index, and a delete-then-add rename batch.
+const (
+	ReplaceWindowSiteIndexFile   = "index_file"
+	ReplaceWindowSiteRenameBatch = "rename_batch"
+)
+
+// Fresh-read replace outcomes.
+const (
+	FreshReadReplaceWaited   = "waited"
+	FreshReadReplaceReplayed = "replayed"
+	FreshReadReplaceRefused  = "refused"
+)
+
 // Repository lane classes. Interactive is the point patch every primary edit
 // takes; background is every other tenant — coalesced reconciles, deferred
 // passes, topology, enrichment and janitors.
@@ -787,6 +812,12 @@ var catalog = map[string]spec{
 	}},
 	MutationRouteWaitSeconds:      {kind: kindDuration, histogram: MutationRouteWaitBucketsTotal},
 	MutationRouteWaitBucketsTotal: {kind: kindCounter, labels: []labelSpec{waitBucketLabel}},
+	ReplaceWindowFileLookupTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: "site", values: []string{ReplaceWindowSiteIndexFile, ReplaceWindowSiteRenameBatch}},
+	}},
+	FreshReadReplaceTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelOutcome, values: []string{FreshReadReplaceWaited, FreshReadReplaceReplayed, FreshReadReplaceRefused}},
+	}},
 
 	RepositoryLaneWaitSeconds:      {kind: kindDuration, labels: []labelSpec{laneClassLabel}, histogram: RepositoryLaneWaitBucketsTotal},
 	RepositoryLaneWaitBucketsTotal: {kind: kindCounter, labels: []labelSpec{laneClassLabel, waitBucketLabel}},

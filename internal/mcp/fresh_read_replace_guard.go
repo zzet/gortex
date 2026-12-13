@@ -12,6 +12,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // A require_fresh relation read must answer from a whole published state:
@@ -146,6 +147,7 @@ func (s *Server) awaitQuietReplace(ctx context.Context, deadline time.Time, path
 		return nil, nil, nil
 	}
 	started := time.Now()
+	waited := false
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	var ticker *time.Ticker
@@ -189,6 +191,10 @@ func (s *Server) awaitQuietReplace(ctx context.Context, deadline time.Time, path
 		if !repoBusy && busy == nil {
 			return guard, nil, nil
 		}
+		if !waited {
+			waited = true
+			viewmetrics.Count(viewmetrics.FreshReadReplaceTotal, viewmetrics.FreshReadReplaceWaited)
+		}
 		if hook := freshReadReplaceWaitHook; hook != nil {
 			hook()
 		}
@@ -204,6 +210,7 @@ func (s *Server) awaitQuietReplace(ctx context.Context, deadline time.Time, path
 		case <-busy:
 		case <-tick:
 		case <-timer.C:
+			viewmetrics.Count(viewmetrics.FreshReadReplaceTotal, viewmetrics.FreshReadReplaceRefused)
 			return nil, freshReadReplacePending(time.Since(started)), nil
 		case <-ctx.Done():
 			return nil, nil, ctx.Err()
@@ -275,8 +282,10 @@ func retryFreshReadReplaced(attempt mcpserver.ToolHandlerFunc) mcpserver.ToolHan
 				return nil, ctx.Err()
 			}
 			if attempts >= freshReadReplaceAttempts {
+				viewmetrics.Count(viewmetrics.FreshReadReplaceTotal, viewmetrics.FreshReadReplaceRefused)
 				return freshReadReplacePending(time.Since(started)), nil
 			}
+			viewmetrics.Count(viewmetrics.FreshReadReplaceTotal, viewmetrics.FreshReadReplaceReplayed)
 			rearmProjectedReadBudget(ctx)
 		}
 	}

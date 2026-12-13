@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // structuralReplaceGate marks the window in which an incremental re-index has
@@ -214,7 +215,8 @@ func outgoingEndpointFiles(out map[string][]*graph.Edge, nodesByID map[string]*g
 
 // outgoingEndpointFilesOf loads the outgoing edges of the nodes in graphPaths
 // and returns their endpoint files, for window sites that hold no prior view.
-func outgoingEndpointFilesOf(g graph.Store, graphPaths []string) []string {
+// site names the caller in ReplaceWindowFileLookupTotal.
+func outgoingEndpointFilesOf(g graph.Store, site string, graphPaths []string) []string {
 	var ids []string
 	for _, path := range graphPaths {
 		for _, node := range g.GetFileNodes(path) {
@@ -223,15 +225,16 @@ func outgoingEndpointFilesOf(g graph.Store, graphPaths []string) []string {
 			}
 		}
 	}
-	return outgoingEndpointFilesOfIDs(g, ids)
+	return outgoingEndpointFilesOfIDs(g, site, ids)
 }
 
 // outgoingEndpointFilesOfIDs is outgoingEndpointFilesOf for node ids a window
 // site already holds.
-func outgoingEndpointFilesOfIDs(g graph.Store, ids []string) []string {
+func outgoingEndpointFilesOfIDs(g graph.Store, site string, ids []string) []string {
 	if len(ids) == 0 {
 		return nil
 	}
+	viewmetrics.Count(viewmetrics.ReplaceWindowFileLookupTotal, site)
 	return outgoingEndpointFiles(g.GetOutEdgesByNodeIDs(ids), nil)
 }
 

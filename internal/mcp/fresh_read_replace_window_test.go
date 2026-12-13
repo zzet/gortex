@@ -20,6 +20,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // freshReplaceHoldFor ends a held window on its own, so a read that waits for
@@ -298,10 +299,14 @@ func TestFreshReadReplaceWaitExpiresTyped(t *testing.T) {
 	done, err := f.replaceHeld()
 	require.NoError(t, err)
 	defer func() { f.open(); awaitGap(t, done, "the held re-index of main.go") }()
+	before := viewmetrics.Read()
 	snapshot, pending, err := f.s.awaitQuietReplace(t.Context(), time.Now().Add(50*time.Millisecond), []string{"main.go"})
+	after := viewmetrics.Read()
 	require.NoError(t, err)
 	require.Nil(t, snapshot)
 	require.NotNil(t, pending)
+	require.EqualValues(t, 1, freshReplaceCounted(before, after, viewmetrics.FreshReadReplaceWaited), "the expired wait is counted once")
+	require.EqualValues(t, 1, freshReplaceCounted(before, after, viewmetrics.FreshReadReplaceRefused))
 	require.True(t, pending.IsError)
 	require.Contains(t, resultText(pending), string(ErrCodeFileViewPending))
 	require.Contains(t, resultText(pending), "reindex_in_flight")
@@ -317,15 +322,26 @@ func TestRetryFreshReadReplacedReplaysOnceThenRefuses(t *testing.T) {
 			}
 			return mcplib.NewToolResultText("whole"), nil
 		})
+		before := viewmetrics.Read()
 		res, err := handler(t.Context(), mcplib.CallToolRequest{})
+		after := viewmetrics.Read()
 		require.NoError(t, err)
+		require.EqualValues(t, 1, freshReplaceCounted(before, after, viewmetrics.FreshReadReplaceReplayed), "one replay either way")
 		if overlaps == 1 {
 			require.Equal(t, "whole", resultText(res))
 			require.Equal(t, 2, calls)
+			require.Zero(t, freshReplaceCounted(before, after, viewmetrics.FreshReadReplaceRefused))
 			continue
 		}
 		require.True(t, res.IsError, "two overlaps refuse instead of answering torn")
 		require.Contains(t, resultText(res), string(ErrCodeFileViewPending))
 		require.Equal(t, 2, calls)
+		require.EqualValues(t, 1, freshReplaceCounted(before, after, viewmetrics.FreshReadReplaceRefused))
 	}
+}
+
+// freshReplaceCounted is how far FreshReadReplaceTotal{outcome} moved.
+func freshReplaceCounted(before, after viewmetrics.Snapshot, outcome string) int64 {
+	key := viewmetrics.FreshReadReplaceTotal + "{outcome=" + outcome + "}"
+	return after.Counters[key] - before.Counters[key]
 }
