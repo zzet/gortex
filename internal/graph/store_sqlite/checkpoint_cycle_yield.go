@@ -88,7 +88,8 @@ const (
 // checkpointCycleYield is the build-lane predicate and its counters. It lives
 // on the shared core (inside walReclaimState) so every handle sees one.
 type checkpointCycleYield struct {
-	busy atomic.Pointer[func() bool]
+	busy              atomic.Pointer[func() bool]
+	withdrawalWaiting atomic.Int64 // interactive checkout between writes, awaiting the reclaim
 
 	deferrals atomic.Int64 // PASSIVE attempts not started: lane held
 	yields    atomic.Int64 // attempts (PASSIVE or reclaim) cancelled by a cycle
@@ -138,6 +139,11 @@ func (s *Store) buildLaneBusy() bool {
 	p := s.walReclaim.cycle.busy.Load()
 	// An announced mutation (edit or undo, admission to route flip) counts
 	// as a held lane: background work stands down for all of it.
+	if s.walReclaim.cycle.withdrawalWaiting.Load() > 0 && !s.CompetingWriteWanted() {
+		// The lane owner has stopped writing and awaits a producer reset.
+		// Actual queued writers and ordinary edit announcements still win.
+		return false
+	}
 	busy := p != nil && ((*p)() || s.editIntentActive())
 	if busy {
 		s.walCopy.sawBusy(time.Now())
