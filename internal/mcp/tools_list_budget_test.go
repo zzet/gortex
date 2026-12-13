@@ -98,7 +98,7 @@ const (
 // remains below 1%.
 //
 // Re-based 30000 → 30100 when batch_symbols declared its handler-honored
-// `allow_secrets` option (zzet/gortex#635: a closed schema must declare every
+// `allow_secrets` option (#635: a closed schema must declare every
 // key its handler reads). Measured cost is 30059 bytes; ~41 bytes of slack,
 // the rounded margin remains below 1%.
 const agentPresetByteCeiling = 30100
@@ -128,7 +128,7 @@ const agentPresetByteCeiling = 30100
 // carries). Measured cost is 21525 bytes; the rounded margin remains below 1%.
 //
 // Re-based 21600 → 21700 when batch_symbols declared its handler-honored
-// `allow_secrets` option (zzet/gortex#635), the same shared tool the agent
+// `allow_secrets` option (#635), the same shared tool the agent
 // surface carries. Measured cost is 21616 bytes; ~84 bytes of slack, the
 // rounded margin remains below 1%.
 const localizationPresetByteCeiling = 21700

@@ -32,7 +32,10 @@ const readPathGuardEnforced = true
 // names its body references, called or passed as a value, and every tool
 // registered with addTool or addControlTool, as "tool:<name>", to the names
 // its handler expression references. Methods of different types that share a
-// name merge, which can only over-report a path.
+// name merge, which can only over-report a path. The walk of
+// TestClosedToolsReadOnlyDeclaredArgs runs on this graph, so its baseline
+// depends on this precision: a change here can add or remove argReadBaseline
+// rows.
 func packageRefs(files map[string]*ast.File) map[string]map[string]bool {
 	refs := make(map[string]map[string]bool)
 	collect := func(key string, n ast.Node) {

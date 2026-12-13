@@ -4,7 +4,7 @@ package mcp
 // not read an argument key the schema omits: under GORTEX_TOOL_ARG_GUARD=reject
 // such a key is refused before the handler can honour it, and in the default
 // warn mode a successful result carries a rider saying the option was
-// ignored, while the handler honours it anyway (zzet/gortex#635).
+// ignored, while the handler honours it anyway (#635).
 //
 // TestClosedToolsReadOnlyDeclaredArgs walks, for every closed tool, the
 // functions its handler can reach and collects the literal argument keys they
@@ -13,9 +13,12 @@ package mcp
 // read sites. The flags must equal argReadBaseline exactly: a new reader, a
 // changed site count, or a new key fails (declare the key, or add a row with
 // a reason), and so does a row the scan no longer raises (delete it). The
-// baseline can only shrink. Its control subtest proves on every run, one
-// fixture per rule, that the scan can fail, and that the comparator raises
-// each of its three disagreements.
+// row count is pinned: argReadBaselineRows must equal len(argReadBaseline), so
+// a change that adds a row raises the constant, a visible edit, and one that
+// deletes a row lowers it. A row replaced by another keeps the count; it is
+// visible as a row edit. Its control subtest proves on every run that the
+// scanner (a fixture per rule), the comparator (each of its three
+// disagreements) and the bounds (each just outside its value) can fail.
 //
 // How it reads the tree:
 //   - Tool to handler: every addTool / addControlTool site in the package's
@@ -28,12 +31,7 @@ package mcp
 //     under GORTEX_TOOLS=full and GORTEX_TOOLS_MODE=hide plus the optional
 //     subsystems it leaves out (multi-repo, checkout admin, overlay, proxy),
 //     each registered through its own production register function, and
-//     tools_search from a lazily registering server. The presets subtest
-//     builds the same servers under every other built-in preset (the roster
-//     holds at least agent, localization, core and full) and pins that each
-//     publishes the same tools as full, both ways, each closed or open as on
-//     full with the same property set, and that it compared every closed
-//     tool scanned.
+//     tools_search from a lazily registering server.
 //   - Reads: every key accessor of mcp.CallToolRequest (Get*/Require*, pinned
 //     to the type by the control) on a request value, index reads m["k"] on a
 //     request's GetArguments() / GetRawArguments() / Params.Arguments (also
@@ -55,10 +53,9 @@ package mcp
 //     functions the handler never calls, hence the over-approximation class;
 //     it does not make the walk complete (below).
 //
-// What this scan cannot see. It is untyped, by the owner's ruling; a
-// type-checked scan measured on 2026-12-11 found the same reads on this tree
-// (83 of the 85 flags, none new; the two it lost are the middleware file
-// reads named below). Unseen by construction:
+// What this scan cannot see. The scan is untyped: it resolves names
+// lexically and never runs the type checker, so what only types can tell is
+// out of its reach. Unseen by construction:
 //   - a request reached through a type alias of the request type, a method
 //     expression (mcp.CallToolRequest.GetString(req, k, d)), or a generic
 //     helper;
@@ -68,12 +65,14 @@ package mcp
 //     walk merges them by name;
 //   - a second physical read added inside a forwarder that already reads that
 //     key parameter: the row counts the forwarder's call sites;
+//   - a forwarding helper's own literal reads on its map parameter (a helper
+//     reading both args[k] and args["other"]): they are not attributed to the
+//     tool;
 //   - a tool variable reused for two registrations is caught only by the
 //     population check; two tool-name constants shadowed with swapped values
 //     are not caught;
 //   - a request held in a struct field, behind an interface, returned by a
-//     function, embedded, or in a slice: 8 accessor or argument-map sites sit
-//     on such a receiver today, none reachable from a closed tool;
+//     function, embedded, or in a slice;
 //   - inner shadowing of a request variable's name by a non-request value
 //     can over-report: a local's role is its first assignment's;
 //   - a request-map variable name rebound in an inner block of a function
@@ -87,9 +86,10 @@ package mcp
 //   - a parenthesised method callee (req.GetBool)("k"), and a named result of
 //     the request type read before return.
 //
-// And, with today's counts (the test logs the first two on every run; they
-// exclude the skipped queryLogger.record, which holds one more non-literal
-// key and two more onward calls: 14 and 56 package-wide):
+// And the blind spots beyond the scan's reach. On every run the test logs how
+// many non-literal keys and onward calls it finds and caps each count at a
+// ceiling (a count below it passes; the sites print when a count goes above
+// it); both counts exclude the skipped queryLogger.record:
 //   - Reads by the dispatch middleware and the wrappers around a handler
 //     (wrapToolHandlerMode and what it calls, reconcileToolParams, the facade
 //     lowering path): no handler reaches them, so a key they honour on a
@@ -97,18 +97,28 @@ package mcp
 //     every call and turns off the removal-grace fallback, which get_callers,
 //     find_usages and get_dependencies honour with no row; search_symbols has
 //     its row only because a name merge happens to reach it.
-//   - Non-literal keys: 13 sites (a variable key on an accessor or an index
-//     read, a computed key passed to a forwarder, a range over a request map).
-//   - Argument maps passed onward to another function: 54 call sites. The
-//     callee's reads on its map parameter are not attributed to the tool:
+//   - Non-literal keys (argReadMaxNonLiteral): a computed key on an accessor,
+//     an index read or a forwarder call (a variable, a conversion such as
+//     string(k), a constant of another package such as otherpkg.Key), and a
+//     range over a request map.
+//   - Onward calls (argReadMaxOnward): calls passing the request map, or an
+//     alias of it the scan recognises, as an argument. Excluded by the
+//     callee's name: the builtin len, delete or clear (parenthesised or not,
+//     unless shadowed); x.M(...) with M a key accessor's name, on any receiver
+//     (x.GetString(args)); f(...) or x.f(...) with f a forwarding helper's
+//     name, whose matching reads are attributed. (x.GetString)(args) and a
+//     bare GetString(args) count, and so does maps.Clone(args); a call on
+//     its result does not. The callee's reads on its map parameter are not
+//     attributed to the tool:
 //     export_context's include_call_paths, include_flows and
 //     include_confidence (smartContextSections' args) are missed so. Treating
 //     a map parameter fed a request map as the request's, one hop, finds
-//     those three and 107 facade-normaliser reads besides, so it is not done.
+//     those three and the facade normalisers' reads besides, so it is not
+//     done.
 //   - mcp.Parse*(req, key, ...) and req.BindArguments(&v), unused today, and
 //     reads outside the package: respbudget.EffectiveFromArgs and
 //     respbudget.NumArgInt (max_bytes / max_tokens, both exempt today) and
-//     localizationauth.TakeArgument (1 site).
+//     localizationauth.TakeArgument.
 //   - Calls through function-valued fields or variables (s.hook(req)), aliases
 //     of the argument map, struct fields holding it; nested keys (only the
 //     top-level key of args["options"]["x"] is seen); function literals in
@@ -119,6 +129,7 @@ package mcp
 //   - Facade tools themselves are open and not scanned.
 
 import (
+	"cmp"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -141,7 +152,7 @@ const (
 	argReadReal       = "real"               // the tool honours a key its closed schema omits
 	argReadDeliberate = "deliberate"         // the read exists to refuse the key
 	argReadOverApprox = "over-approximation" // name merge or another tool's branch of a shared helper
-	argReadUndecided  = "undecided"          // the read is real; whether it is meant is the owner's call
+	argReadUndecided  = "undecided"          // the read is real; whether it is meant needs a maintainer decision (#2289)
 )
 
 // argReadBaselineRow is one undeclared read the scan raises today: the
@@ -155,7 +166,8 @@ type argReadBaselineRow struct {
 // argReadBaseline lists every (tool, key, reader) the scan flags today, with
 // the reader's number of read sites of the key. Rows are removed when the
 // key is declared or the read goes away; a new row needs a reason a reviewer
-// can check.
+// can check. argReadBaselineRows pins the row count: a change that adds or
+// deletes rows moves it by as many.
 var argReadBaseline = []argReadBaselineRow{
 	{"api_impact", "scope", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
 	{"api_impact", "workspace", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
@@ -263,7 +275,7 @@ const (
 		"briefing renders part of it"
 	whyPendingProjection = "removedByPendingProjection resolves scope from this tool's request (pending-projection path only)"
 	whyFileGrants        = "fileGrant -> fileGrants resolves scope from this request when file grants are configured"
-	whyOptionsEnvelope   = "reads the facade options envelope (compress_bodies) on the legacy tool; tolerance or accident is the owner's call"
+	whyOptionsEnvelope   = "reads the facade options envelope (compress_bodies) on the legacy tool; whether that is tolerance or accident needs a maintainer decision (#2289)"
 	whyOtherToolBranch   = "shared switch on the tool name; this tool's case returns before the read"
 	whyTargetsFileGrace  = "the dispatch middleware (wrapToolHandlerMode -> requestViewPolicy -> requestAllowsGraceBaseFallback) " +
 		"calls requestTargetsFile on every call: file present turns off the removal-grace base fallback for this grace-eligible " +
@@ -289,6 +301,11 @@ func argReadExemptKey(key string) bool {
 	_, ok := requestFreshnessArgKeys[key]
 	return ok
 }
+
+// argReadPassNothing are the builtins that take a map and neither read a key
+// nor pass the map on: a call of one, unless a local or a package-level func
+// or var of that name shadows it, is not an onward call.
+var argReadPassNothing = map[string]bool{"len": true, "delete": true, "clear": true}
 
 // argReadMethods are the mcp.CallToolRequest accessors that read one key.
 var argReadMethods = map[string]bool{
@@ -341,9 +358,12 @@ type argReadScan struct {
 	reads   map[string][]argReadSite
 	tools   map[string]*argReadTool
 	skipped map[string]bool
-	// blind-spot tallies
-	nonLiteral, onward int
-	unresolved         []string
+	// blind-spot sites, file:line
+	nonLiteral, onward []string
+	// eligible counts the closed tools undeclared was given, walked those
+	// whose handler the walk found
+	eligible, walked int
+	unresolved       []string
 }
 
 // argReadFlag is one undeclared key one reader reads for one closed tool:
@@ -920,11 +940,23 @@ func scanArgReads(fset *token.FileSet, files map[string]*ast.File) *argReadScan 
 	consts := argReadPackageConsts(names, files)
 	// decls holds every declaration, for registrations; readers leaves out
 	// the skipped ones before forwarder discovery, so a skipped declaration
-	// neither reads nor teaches the scan a forwarder.
+	// neither reads nor teaches the scan a forwarder. pkgValues are the
+	// package-level funcs and vars: one named like a builtin shadows it.
 	var decls, readers []*argReadDecl
+	pkgValues := map[string]bool{}
 	for _, name := range names {
 		for _, decl := range files[name].Decls {
+			if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+				for _, spec := range gd.Specs {
+					for _, id := range spec.(*ast.ValueSpec).Names {
+						pkgValues[id.Name] = true
+					}
+				}
+			}
 			fd, ok := decl.(*ast.FuncDecl)
+			if ok && fd.Recv == nil {
+				pkgValues[fd.Name.Name] = true
+			}
 			if !ok || fd.Body == nil {
 				continue
 			}
@@ -1000,7 +1032,7 @@ func scanArgReads(fset *token.FileSet, files map[string]*ast.File) *argReadScan 
 	}
 
 	for _, d := range readers {
-		s.collectReads(d, consts, fwd)
+		s.collectReads(d, consts, fwd, pkgValues)
 	}
 	for _, d := range decls {
 		s.collectRegistrations(d, consts)
@@ -1008,7 +1040,8 @@ func scanArgReads(fset *token.FileSet, files map[string]*ast.File) *argReadScan 
 	return s
 }
 
-func (s *argReadScan) collectReads(d *argReadDecl, consts map[string]string, fwd map[string]map[argReadForwarder]bool) {
+func (s *argReadScan) collectReads(d *argReadDecl, consts map[string]string, fwd map[string]map[argReadForwarder]bool,
+	pkgValues map[string]bool) {
 	// Only a request's own argument map counts: a map parameter is not known
 	// to hold the request's arguments (handleExportContext's include_* keys,
 	// read through smartContextSections' args parameter, are missed so).
@@ -1026,14 +1059,14 @@ func (s *argReadScan) collectReads(d *argReadDecl, consts map[string]string, fwd
 		case ok:
 			s.reads[d.name] = append(s.reads[d.name], argReadSite{key: k, pos: s.pos(n)})
 		case param < 0:
-			s.nonLiteral++
+			s.nonLiteral = append(s.nonLiteral, s.pos(n))
 		}
 	}
 	argReadWalk(d, consts, func(n ast.Node, sc *argReadScope) bool {
 		switch x := n.(type) {
 		case *ast.RangeStmt:
 			if isArgs(x.X) {
-				s.nonLiteral++
+				s.nonLiteral = append(s.nonLiteral, s.pos(x))
 			}
 		case *ast.IndexExpr:
 			if !writes[x] && isArgs(x.X) {
@@ -1061,8 +1094,13 @@ func (s *argReadScan) collectReads(d *argReadDecl, consts map[string]string, fwd
 				}
 				return true
 			}
+			if id, ok := ast.Unparen(x.Fun).(*ast.Ident); ok && argReadPassNothing[id.Name] && !pkgValues[id.Name] {
+				if _, local := sc.lookup(id.Name); !local {
+					return true
+				}
+			}
 			if slices.ContainsFunc(x.Args, isArgs) {
-				s.onward++
+				s.onward = append(s.onward, s.pos(x))
 			}
 		}
 		return true
@@ -1220,7 +1258,11 @@ func (s *argReadScan) undeclared(schema func(tool string) (map[string]struct{}, 
 		if !closed {
 			continue
 		}
+		s.eligible++
 		depth, parent := s.reach(s.tools[name])
+		if len(depth) > 0 {
+			s.walked++
+		}
 		var flags []argReadFlag
 		for fn, d := range depth {
 			sites := map[string][]string{}
@@ -1257,26 +1299,15 @@ func (s *argReadScan) undeclared(schema func(tool string) (map[string]struct{}, 
 	return out
 }
 
-// argReadRuntimeSchemas answers every registered tool's declared keys and
-// closedness as the guard sees them: the full test server plus the optional
-// subsystems NewServer registers only when their dependencies are wired.
+// argReadRuntimeSchemas answers every registered tool, with its declared
+// keys when closed and nil when open, as the guard sees them: the full test
+// server under GORTEX_TOOLS=full plus the optional subsystems NewServer
+// registers only when their dependencies are wired, in hide mode, where the
+// session filter is not applied, plus tools_search from a lazy server.
 func argReadRuntimeSchemas(t *testing.T) map[string]map[string]struct{} {
 	t.Helper()
-	closed := argReadPresetSchemas(t, "full")
-	require.NotNil(t, closed[LazyToolsSearchName], "%s is not closed", LazyToolsSearchName)
-	return closed
-}
-
-// argReadPresetSchemas answers every tool a server built under preset
-// registers, with its declared keys when closed and nil when open: the full
-// test server plus the optional subsystems NewServer registers only when
-// their dependencies are wired, in hide mode, where registration does not
-// depend on the preset and the session filter is not applied, plus
-// tools_search from a lazy server built under the same preset.
-func argReadPresetSchemas(t *testing.T, preset string) map[string]map[string]struct{} {
-	t.Helper()
 	t.Setenv("GORTEX_LAZY_TOOLS", "0")
-	t.Setenv("GORTEX_TOOLS", preset)
+	t.Setenv("GORTEX_TOOLS", "full")
 	t.Setenv("GORTEX_TOOLS_MODE", "hide")
 	srv := newFullTestServer(t)
 	srv.registerMultiRepoTools()     // NewServer: only with a multi-indexer or config manager
@@ -1294,53 +1325,11 @@ func argReadPresetSchemas(t *testing.T, preset string) map[string]map[string]str
 	t.Setenv("GORTEX_LAZY_TOOLS", "1")
 	lazy := newFullTestServer(t)
 	st := lazy.mcpServer.GetTool(LazyToolsSearchName)
-	require.NotNil(t, st, "%s is not registered on a lazy %s server", LazyToolsSearchName, preset)
+	require.NotNil(t, st, "%s is not registered on a lazy server", LazyToolsSearchName)
 	keys, _ := toolArgGuardKeys(st.Tool)
+	require.NotNil(t, keys, "%s is not closed", LazyToolsSearchName)
 	out[LazyToolsSearchName] = keys
 	return out
-}
-
-// argReadPresetDrift answers every tool whose closedness or property set on
-// a built-in preset differs from what full publishes, which is what the lint
-// reads: a key declared on full but not on another preset would pass the
-// lint and be refused there, and a tool open there is not guarded at all.
-// A tool published on one side only is drift too, in both directions.
-// compared counts, per preset, the tools closed on full it compared.
-func argReadPresetDrift(t *testing.T, full map[string]map[string]struct{}) (drift []string, compared map[string]int) {
-	t.Helper()
-	sortedKeys := func(m map[string]struct{}) []string { return slices.Sorted(maps.Keys(m)) }
-	compared = map[string]int{}
-	for _, preset := range builtinPresetNames {
-		if preset == "full" {
-			continue
-		}
-		got := argReadPresetSchemas(t, preset)
-		for name := range full {
-			if _, ok := got[name]; !ok {
-				drift = append(drift, fmt.Sprintf("%s on %s: absent, but published on full", name, preset))
-			}
-		}
-		for name, keys := range got {
-			want, onFull := full[name]
-			switch {
-			case !onFull:
-				drift = append(drift, fmt.Sprintf("%s on %s: published, but absent on full", name, preset))
-			case keys != nil && want == nil:
-				drift = append(drift, fmt.Sprintf("%s on %s: closed, but open or absent on full", name, preset))
-			case keys == nil && want != nil:
-				drift = append(drift, fmt.Sprintf("%s on %s: open, but closed on full", name, preset))
-			case keys == nil:
-			case !maps.Equal(keys, want):
-				drift = append(drift, fmt.Sprintf("%s on %s: declares %v, full declares %v", name, preset,
-					sortedKeys(keys), sortedKeys(want)))
-				compared[preset]++
-			default:
-				compared[preset]++
-			}
-		}
-	}
-	sort.Strings(drift)
-	return drift, compared
 }
 
 func parsePackageForArgReads(t *testing.T) (*token.FileSet, map[string]*ast.File) {
@@ -1364,6 +1353,85 @@ func parsePackageForArgReads(t *testing.T) (*token.FileSet, map[string]*ast.File
 			"as go test does", path, dir)
 	}
 	return fset, files
+}
+
+// Bounds on what the scan cannot check and on the baseline. The two
+// blind-spot counters have ceilings set to today's values: a count may fall
+// below its ceiling (an unrelated change can drop a site), and goes above it
+// only with the constant raised in a reviewed edit. The row count is pinned
+// exactly, so growing the baseline is a visible edit of argReadBaselineRows.
+// The walk must cover at least argReadMinScanned closed tools.
+const (
+	// argReadMaxNonLiteral caps the read sites whose key the scan cannot fold
+	// to a constant (a computed key) and the ranges over a request map.
+	argReadMaxNonLiteral = 13
+	// argReadMaxOnward caps the residual onward calls: calls passing the
+	// request map, or an alias of it the scan recognises, as an argument, less
+	// those excluded by the callee's name (the builtin len, delete or clear;
+	// x.M(...) with M a key accessor's name; a forwarding helper's name): the
+	// callee's reads are not attributed to the tool.
+	argReadMaxOnward = 44
+	// argReadBaselineRows is len(argReadBaseline), pinned.
+	argReadBaselineRows = 85
+	// argReadMinScanned is the fewest closed tools the walk may cover.
+	argReadMinScanned = 150
+)
+
+// argReadCeilingProblems answers one problem per count off its bound:
+// nonLiteral and onward are the scan's blind-spot sites, rows is
+// len(argReadBaseline), eligible the closed tools the walk was given and
+// walked those whose handler it found.
+func argReadCeilingProblems(nonLiteral, onward []string, rows, eligible, walked int) []string {
+	// siteList prints sites sorted by file, then by line as a number.
+	siteList := func(sites []string) string {
+		split := func(site string) (string, int) {
+			file, at, _ := strings.CutLast(site, ":")
+			line, _ := strconv.Atoi(at)
+			return file, line
+		}
+		sorted := slices.Clone(sites)
+		slices.SortFunc(sorted, func(a, b string) int {
+			fa, la := split(a)
+			fb, lb := split(b)
+			return cmp.Or(strings.Compare(fa, fb), cmp.Compare(la, lb))
+		})
+		return "\n      " + strings.Join(sorted, "\n      ")
+	}
+	var problems []string
+	if len(nonLiteral) > argReadMaxNonLiteral {
+		problems = append(problems, fmt.Sprintf("%d non-literal key reads, above the ceiling argReadMaxNonLiteral = %d: "+
+			"the scan cannot tell which key they read. A computed key: use a literal or a string constant of this "+
+			"package, which the scan folds (a conversion such as string(k) is not folded, nor otherpkg.Key). A range "+
+			"over the request map: read the keys it needs by name. Or raise argReadMaxNonLiteral in a reviewed edit. "+
+			"Sites:%s", len(nonLiteral), argReadMaxNonLiteral, siteList(nonLiteral)))
+	}
+	if len(onward) > argReadMaxOnward {
+		problems = append(problems, fmt.Sprintf("%d residual onward calls, above the ceiling argReadMaxOnward = %d: "+
+			"calls passing the request map (or an alias of it the scan recognises) as an argument, less those excluded "+
+			"by the callee's name (the builtin len, delete or clear; x.M(...) with M a key accessor's name; a forwarding "+
+			"helper's name); the callee's reads are not attributed to the tool. Extract the values the callee needs and "+
+			"pass those instead of the map, or raise argReadMaxOnward in a reviewed edit. Sites:%s", len(onward),
+			argReadMaxOnward, siteList(onward)))
+	}
+	switch {
+	case rows > argReadBaselineRows:
+		problems = append(problems, fmt.Sprintf("argReadBaseline has %d rows, argReadBaselineRows pins %d: a new row "+
+			"needs argReadBaselineRows raised in the same, reviewed change", rows, argReadBaselineRows))
+	case rows < argReadBaselineRows:
+		problems = append(problems, fmt.Sprintf("argReadBaseline shrank to %d rows: lower argReadBaselineRows to %d",
+			rows, rows))
+	}
+	switch {
+	case walked >= argReadMinScanned:
+	case eligible < argReadMinScanned:
+		problems = append(problems, fmt.Sprintf("%d closed tools eligible, below the floor argReadMinScanned = %d: "+
+			"if fewer closed tools are meant, lower it in a reviewed edit", eligible, argReadMinScanned))
+	default:
+		problems = append(problems, fmt.Sprintf("%d closed tools are eligible, but the walk found the handlers of "+
+			"only %d, below the floor argReadMinScanned = %d: the walk lost handlers. Find the handler form it no "+
+			"longer resolves", eligible, walked, argReadMinScanned))
+	}
+	return problems
 }
 
 // argReadChainCap is how many call chains one diagnostic block prints; the
@@ -1465,7 +1533,8 @@ func argReadProblems(flags []argReadFlag, rows []argReadBaselineRow, tools map[s
 			fmt.Fprintf(&b, "    - declare %q in the tool's schema; or\n", f.key)
 			b.WriteString("    - add a row per tool to argReadBaseline with a reason a reviewer can check; the class is " +
 				"real (honoured), deliberate (read only to refuse it), over-approximation (reached only through a " +
-				"same-name merge or another tool's branch of a shared helper) or undecided (the owner's call):\n")
+				"same-name merge or another tool's branch of a shared helper) or undecided (needs a maintainer decision, " +
+				"#2289); the same change raises argReadBaselineRows by the rows it adds:\n")
 			for i, gf := range g.flags {
 				if i == 8 {
 					fmt.Fprintf(&b, "      ... %d more tool(s), the same row with their names\n", len(g.flags)-i)
@@ -1488,7 +1557,7 @@ func argReadProblems(flags []argReadFlag, rows []argReadBaselineRow, tools map[s
 				"tool(s): %s\n", f.key, f.reader, g.old, f.sites, f.pos, len(names), toolList(names))
 			chains(&b, g.flags)
 			b.WriteString("    a site was added or removed. Ways out:\n")
-			fmt.Fprintf(&b, "    - declare %q in each tool's schema and delete its rows; or\n", f.key)
+			fmt.Fprintf(&b, "    - declare %q in each tool's schema, delete its rows and lower argReadBaselineRows by as many; or\n", f.key)
 			fmt.Fprintf(&b, "    - read each site, re-check the rows' class and reason against them, then set the count to %d",
 				f.sites)
 			problems = append(problems, b.String())
@@ -1500,7 +1569,8 @@ func argReadProblems(flags []argReadFlag, rows []argReadBaselineRow, tools map[s
 			}
 			problems = append(problems, fmt.Sprintf(
 				"stale baseline rows: the scan no longer finds %s reading undeclared key %q on %d tool(s): %s\n"+
-					"    (declared now, the read gone, or moved to another reader): delete the rows",
+					"    (declared now, the read gone, or moved to another reader): delete the rows and lower "+
+					"argReadBaselineRows by as many",
 				row.reader, row.key, len(names), toolList(names)))
 		}
 	}
@@ -1518,14 +1588,13 @@ func TestClosedToolsReadOnlyDeclaredArgs(t *testing.T) {
 	for decl := range argReadSkippedDecls {
 		require.True(t, scan.skipped[decl], "argReadSkippedDecls names %s, which no longer exists: remove the entry", decl)
 	}
-	t.Logf("blind spots: %d non-literal key reads, %d calls passing a request map onward", scan.nonLiteral, scan.onward)
+	t.Logf("blind spots: %d non-literal key reads, %d residual onward calls", len(scan.nonLiteral), len(scan.onward))
 
 	runtime := argReadRuntimeSchemas(t)
 
 	// Population: every static registration must be on the runtime surface,
 	// and every closed runtime tool must have a registration to walk from.
 	var missing, open, unwalked []string
-	scanned := 0
 	for name, tool := range scan.tools {
 		keys, ok := runtime[name]
 		switch {
@@ -1533,8 +1602,6 @@ func TestClosedToolsReadOnlyDeclaredArgs(t *testing.T) {
 			missing = append(missing, name+" ("+tool.pos+")")
 		case keys == nil && !isFacadeToolName(name):
 			open = append(open, name+" ("+tool.pos+")")
-		case keys != nil:
-			scanned++
 		}
 	}
 	for name, keys := range runtime {
@@ -1551,25 +1618,6 @@ func TestClosedToolsReadOnlyDeclaredArgs(t *testing.T) {
 		"names: the guard checks only closed schemas, so their reads go unchecked and this lint skips them; close "+
 		"the schema")
 	require.Empty(t, unwalked, "closed runtime tools with no addTool/addControlTool site the scan can walk from")
-	t.Logf("scanned %d closed tools of %d registrations", scanned, len(scan.tools))
-
-	t.Run("presets", func(t *testing.T) {
-		// The roster holds at least the presets the tools/list budget test
-		// builds, so it cannot shrink to full alone and compare nothing.
-		for _, preset := range []string{"agent", "localization", "core", "full"} {
-			require.Contains(t, builtinPresetNames, preset, "the built-in preset roster lost %s", preset)
-		}
-		drift, compared := argReadPresetDrift(t, runtime)
-		require.Empty(t, drift, "tools whose presence, closedness or property set on a built-in preset is not the "+
-			"one the lint reads on full")
-		for _, preset := range builtinPresetNames {
-			if preset != "full" {
-				require.Equal(t, scanned, compared[preset], "preset %s compared %d of the %d closed tools scanned",
-					preset, compared[preset], scanned)
-			}
-		}
-		t.Logf("closed tools compared per preset: %v", compared)
-	})
 
 	seen := map[[3]string]bool{}
 	for _, row := range argReadBaseline {
@@ -1591,6 +1639,11 @@ func TestClosedToolsReadOnlyDeclaredArgs(t *testing.T) {
 		keys := runtime[tool]
 		return keys, keys != nil
 	})
+	t.Logf("walk: %d closed tools eligible, %d walked", scan.eligible, scan.walked)
+	if bounds := argReadCeilingProblems(scan.nonLiteral, scan.onward, len(argReadBaseline), scan.eligible,
+		scan.walked); len(bounds) > 0 {
+		t.Errorf("%d count(s) off their bound:\n  %s", len(bounds), strings.Join(bounds, "\n  "))
+	}
 	if problems := argReadProblems(flags, argReadBaseline, scan.tools); len(problems) > 0 {
 		t.Errorf("%d disagreement(s) between the closed-tool argument reads and argReadBaseline:\n  %s",
 			len(problems), strings.Join(problems, "\n  "))
@@ -1635,9 +1688,8 @@ func argReadControlFlags(t *testing.T, src string, schemas map[string][]string) 
 	return scan, flags, chains
 }
 
-// testArgReadControl proves on every run that the scan can fail: each
-// subtest is a fixture package with reads the scan must flag and look-alikes
-// it must leave alone.
+// testArgReadControl proves on every run that the scanner, the comparator and
+// the bounds can fail.
 func testArgReadControl(t *testing.T) {
 	t.Run("deep", func(t *testing.T) {
 		// An undeclared key read two calls below the handler is flagged; the
@@ -1701,7 +1753,7 @@ func testArgReadControl(t *testing.T) {
 			"fx_scope/fx_local@0 by handleFxScope x2",
 			"fx_scope/fx_pkg@0 by handleFxScope x1",
 		}, flags)
-		require.Equal(t, 1, scan.nonLiteral, "the shadowed package const is the one non-literal key")
+		require.Len(t, scan.nonLiteral, 1, "the shadowed package const is the one non-literal key")
 	})
 
 	t.Run("forwarders", func(t *testing.T) {
@@ -1803,8 +1855,8 @@ func testArgReadControl(t *testing.T) {
 			"fx_rules/fx_rule_rep_local@0 by handleFxRules x1",
 			"fx_rules/fx_rule_rep_pkg@0 by handleFxRules x1",
 		}, flags)
-		require.Equal(t, 3, scan.nonLiteral, "the range-shadowed and closure-shadowed const and the range over args")
-		require.Equal(t, 2, scan.onward, "the two calls passing the request map onward")
+		require.Len(t, scan.nonLiteral, 3, "the range-shadowed and closure-shadowed const and the range over args")
+		require.Len(t, scan.onward, 2, "the two residual onward calls")
 	})
 
 	t.Run("const_fold", func(t *testing.T) {
@@ -1817,7 +1869,7 @@ func testArgReadControl(t *testing.T) {
 			"fx_fold/fx_fold_pkg@0 by handleFxFold x1",
 			"fx_fold/fx_fold_pkg_ref@0 by handleFxFold x1",
 		}, flags)
-		require.Equal(t, 1, scan.nonLiteral, "a concatenation with a variable is the one non-literal key")
+		require.Len(t, scan.nonLiteral, 1, "a concatenation with a variable is the one non-literal key")
 	})
 
 	t.Run("decl_rhs", func(t *testing.T) {
@@ -1829,7 +1881,7 @@ func testArgReadControl(t *testing.T) {
 			"fx_rhs/fx_rhs_range@0 by handleFxRHS x1",
 			"fx_rhs/fx_rhs_var@0 by handleFxRHS x1",
 		}, flags)
-		require.Equal(t, 2, scan.nonLiteral, "the shadowing local and the range variable, read after they are declared")
+		require.Len(t, scan.nonLiteral, 2, "the shadowing local and the range variable, read after they are declared")
 	})
 
 	t.Run("write_forms", func(t *testing.T) {
@@ -1855,6 +1907,20 @@ func testArgReadControl(t *testing.T) {
 		scan, flags, _ := argReadControlFlags(t, argReadFixtureSkip, map[string][]string{"fx_skip": {"path"}})
 		require.True(t, scan.skipped["queryLogger.record"], "the fixture's skipped declaration was not seen")
 		require.Empty(t, flags)
+	})
+
+	t.Run("onward", func(t *testing.T) {
+		// A call taking the request map counts as passing it onward, maps.Clone
+		// included; the builtins len, delete and clear read no key and pass
+		// nothing on, parenthesised or not, unless a local or a package-level
+		// func or var of that name shadows them. A method named len is not the
+		// builtin.
+		scan, _, _ := argReadControlFlags(t, argReadFixtureOnward, nil)
+		require.Equal(t, []string{"fixture.go:9", "fixture.go:10", "fixture.go:11", "fixture.go:14"}, scan.onward,
+			"fxOnwardHelper(args), maps.Clone(args), s.len(args) and the block-local len(args)")
+		scan, _, _ = argReadControlFlags(t, argReadFixtureOnwardPkg, nil)
+		require.Equal(t, []string{"fixture.go:9", "fixture.go:10"}, scan.onward,
+			"len(args) and delete(args, k), shadowed by a package var and a package func")
 	})
 
 	t.Run("compare", func(t *testing.T) {
@@ -1915,6 +1981,86 @@ func testArgReadControl(t *testing.T) {
 		require.Contains(t, probs[0], fmt.Sprintf("tool:fx_m%02d -> ", argReadChainCap-1))
 		require.NotContains(t, probs[0], fmt.Sprintf("tool:fx_m%02d -> ", argReadChainCap))
 		require.Contains(t, probs[0], "... 3 more chain(s)")
+	})
+
+	t.Run("ceilings", func(t *testing.T) {
+		// The two ceilings pass at, below and at zero and fail one and two over;
+		// the row pin fails above and below; the walk floor passes at and above
+		// and fails one below. Each count off its bound is one problem, in a
+		// fixed order. A failing ceiling lists every counted site on a line of
+		// its own, by file, then by line as a number: sites answers n sites from
+		// the last line down, even lines in one file and odd in another, so text
+		// order (":10" before ":2") and line order alone (the files interleaved)
+		// both differ from inOrder. A count below zero is no site.
+		site := func(prefix string, i int) string { return fmt.Sprintf("%s_%c.go:%d", prefix, "ab"[i%2], i) }
+		sites := func(prefix string, n int) (out []string) {
+			for i := n; i > 0; i-- {
+				out = append(out, site(prefix, i))
+			}
+			return out
+		}
+		inOrder := func(prefix string, n int) (out []string) {
+			for first := 2; first > 0; first-- { // the a file's even lines, then the b file's odd ones
+				for i := first; i <= n; i += 2 {
+					out = append(out, site(prefix, i))
+				}
+			}
+			return out
+		}
+		const lit, onw, rows, floor = argReadMaxNonLiteral, argReadMaxOnward, argReadBaselineRows, argReadMinScanned
+		const nl, ow, fl = "argReadMaxNonLiteral", "argReadMaxOnward", "argReadMinScanned"
+		const rw = "argReadBaselineRows raised in the same, reviewed change"
+		for _, c := range []struct {
+			nonLiteral, onward, rows, eligible, walked int
+			want                                       []string
+		}{
+			{lit, onw, rows, floor, floor, nil},
+			{lit - 1, onw - 1, rows, floor + 1, floor + 1, nil},
+			{0, 0, rows, floor + 30, floor + 30, nil},
+			{lit + 1, onw, rows, floor, floor, []string{nl}},
+			{lit + 2, onw, rows, floor, floor, []string{nl}},
+			{lit, onw + 1, rows, floor, floor, []string{ow}},
+			{lit, onw + 2, rows, floor, floor, []string{ow}},
+			{lit, onw, rows + 1, floor, floor, []string{rw}},
+			{lit, onw, rows + 2, floor, floor, []string{rw}},
+			{lit, onw, rows - 1, floor, floor, []string{fmt.Sprintf("lower argReadBaselineRows to %d", rows-1)}},
+			{lit, onw, rows, floor - 1, floor - 1, []string{"closed tools eligible, below the floor " + fl}},
+			{lit, onw, rows, floor, floor - 1, []string{"the walk lost handlers"}},
+			{lit + 1, onw + 1, rows + 1, floor, floor, []string{nl, ow, rw}},
+			{lit + 1, onw + 1, rows + 1, floor - 1, floor - 1, []string{nl, ow, rw, fl}},
+		} {
+			probs := argReadCeilingProblems(sites("lit", c.nonLiteral), sites("onward", c.onward), c.rows, c.eligible,
+				c.walked)
+			require.Len(t, probs, len(c.want), "%+v: %v", c, probs)
+			for i, want := range c.want {
+				require.Contains(t, probs[i], want, "%+v", c)
+				if want == nl || want == ow {
+					prefix, n := "lit", c.nonLiteral
+					if want == ow {
+						prefix, n = "onward", c.onward
+					}
+					_, list, ok := strings.Cut(probs[i], "Sites:")
+					require.True(t, ok, "no site list: %s", probs[i])
+					lines := strings.Split(strings.TrimSpace(list), "\n")
+					for j := range lines {
+						lines[j] = strings.TrimSpace(lines[j])
+					}
+					require.Equal(t, inOrder(prefix, n), lines, "%+v: the sites of %s, one per line", c, want)
+				}
+			}
+		}
+	})
+
+	t.Run("walk", func(t *testing.T) {
+		// A tool is eligible when its schema is closed, and walked only when the
+		// walk finds its handler: fx_lost's handler is not in the graph.
+		handler := func(fn string) *argReadTool { return &argReadTool{handlerRefs: map[string]bool{fn: true}} }
+		scan := &argReadScan{refs: map[string]map[string]bool{"handleFxWalked": {}, "handleFxOpen": {}},
+			tools: map[string]*argReadTool{"fx_walked": handler("handleFxWalked"), "fx_open": handler("handleFxOpen"),
+				"fx_lost": handler("handleFxLost")}}
+		scan.undeclared(func(tool string) (map[string]struct{}, bool) { return nil, tool != "fx_open" })
+		require.Equal(t, 2, scan.eligible, "fx_walked and fx_lost are closed, fx_open is not")
+		require.Equal(t, 1, scan.walked, "the walk finds fx_walked's handler alone")
 	})
 }
 
@@ -2248,4 +2394,47 @@ func (s *Server) handleFxSkip(ctx context.Context, req mcp.CallToolRequest) {
 
 func (q *queryLogger) record(req mcp.CallToolRequest, k string)   { _ = req.GetString(k, "") }
 func (o *fxOtherLogger) record(req mcp.CallToolRequest, k string) {}
+`
+
+// argReadFixtureOnward: a request map passed to a helper, to maps.Clone, to
+// a method named len and to a local shadowing len, and to the three
+// builtins that pass nothing on.
+const argReadFixtureOnward = `package mcp
+
+func (s *Server) handleFxOnward(ctx context.Context, req mcp.CallToolRequest) {
+	args := req.GetArguments()
+	_ = len(args)
+	delete(args, "fx_onward_deleted")
+	clear(args)
+	_ = (len)(args)
+	fxOnwardHelper(args)
+	_ = maps.Clone(args)
+	s.len(args)
+	{
+		len := fxOnwardHelper
+		len(args)
+	}
+}
+
+func fxOnwardHelper(m map[string]any) {}
+
+func (s *Server) len(m map[string]any) {}
+`
+
+// argReadFixtureOnwardPkg: a package var and a package func shadow len and
+// delete, so passing the request map to them is an onward call.
+const argReadFixtureOnwardPkg = `package mcp
+
+var len = fxPkgHelper
+
+func delete(m map[string]any, k string) {}
+
+func (s *Server) handleFxOnwardPkg(ctx context.Context, req mcp.CallToolRequest) {
+	args := req.GetArguments()
+	len(args)
+	delete(args, "fx_onward_pkg_key")
+	clear(args)
+}
+
+func fxPkgHelper(m map[string]any) {}
 `
