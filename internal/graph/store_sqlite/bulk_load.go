@@ -110,7 +110,8 @@ const nodesByNameIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_by_name ON nodes(n
 // v46 steps compare against the installed index.
 var nodesByNameIndexColumns = []string{"name", "view_gen", "id", "repo_prefix", "kind", "file_path", "workspace_id", "project_id"}
 
-const nodesStatsHistogramIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_stats_histogram ON nodes(view_gen, kind, language)`
+// Keep the corpus grouping prefix and cover RepoStatsContext in the same scan.
+const nodesStatsHistogramIndexDDL = `CREATE INDEX IF NOT EXISTS nodes_stats_histogram ON nodes(view_gen, kind, language, repo_prefix)`
 
 var bulkDroppableIndexes = []bulkDroppableIndex{
 	// Exact global histograms read one selected generation without loading wide

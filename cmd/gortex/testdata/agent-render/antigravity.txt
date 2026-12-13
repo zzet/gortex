@@ -213,7 +213,7 @@ Follow advertised tools and server/session instructions. Compact examples requir
 
 When Gortex can serve the step:
 
-1. Named-file read/review/summarize: first new-task call `read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true})`; do not localize. Unknown file/symbol/evidence: `explore(operation:"localize")`; obey `completion.required_action`; at `answer_ready` answer from `completion.final_response` and stop. Diagnosis/change: `explore(operation:"task")`.
+1. Named-file read/review/summarize: first new-task call `read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true})`; do not localize. Diagnosis/change: `explore(operation:"task")` even with unknown locations. Location-only: `explore(operation:"localize")`; follow `completion`; at `answer_ready` answer, or use the explicit continuation for change work.
 2. Diagnosis/change: at most one follow-up on one unresolved symbol with `search`, `read`, `relations`, or `trace`; then step 3. Never reopen indexed source with Read/Grep/Glob or shell equivalents.
 3. Before mutation, call `change(operation:"impact")`; for a signature change, also `change(operation:"verify")` with the proposed signature. Mutate only with `edit` or `refactor`. After mutation, call `change(operation:"detect")`, then its symbol IDs with `change(operation:"tests")`, `change(operation:"guards")`, and `change(operation:"contract")`.
 4. `capabilities`: exact operation fields only.

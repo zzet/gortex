@@ -3,6 +3,7 @@ package hooks
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -176,11 +177,11 @@ const detectChangesAnswerBy = detectChangesBudget - 50*time.Millisecond
 
 // detectChangeSet asks the bridge for the current diff and decodes it.
 // answered is false when the bridge did not reply within detectChangesBudget,
-// or replied with nothing once detectChangesWait had passed; changes is nil
-// when it is unreachable or the payload is unusable.
+// or a daemon it reached replied with nothing once detectChangesWait had
+// passed; changes is nil when it is unreachable or the payload is unusable.
 func detectChangeSet(port int) (changes *changeSet, answered bool) {
 	started := time.Now()
-	raw, answered := callServerToolWithin(port, "detect_changes", map[string]any{
+	raw, replied, reached := callServerToolWithin(port, "detect_changes", map[string]any{
 		"scope": postTaskDiffScope,
 		// The briefings never read by_depth; summary_only drops the
 		// largest part of the response.
@@ -192,9 +193,24 @@ func detectChangeSet(port int) (changes *changeSet, answered bool) {
 		"answer_deadline": started.Add(detectChangesAnswerBy).UTC().Format(time.RFC3339Nano),
 	}, detectChangesBudget)
 	if raw == "" {
-		// The daemon refuses a wait_deadline that passed before it took
-		// the call up: a busy daemon, not an unreachable one.
-		return nil, answered && time.Since(started) < detectChangesWait
+		switch {
+		case !replied:
+			// Nothing came back inside the budget: a stalled daemon.
+			return nil, false
+		case !reached:
+			// No transport got an answer (or the HTTP dial never connected
+			// inside the budget): unreachable, which is silence however long
+			// the dial took to fail (#2250). Elapsed time is no evidence — a
+			// refused dial on WSL2 can outlast both detectChangesWait and
+			// detectChangesBudget.
+			return nil, true
+		default:
+			// A daemon answered, with nothing usable. It refuses a
+			// wait_deadline that passed before it took the call up — a busy
+			// daemon, not an unreachable one — and such a refusal cannot
+			// arrive before the deadline.
+			return nil, time.Since(started) < detectChangesWait
+		}
 	}
 	if err := json.Unmarshal([]byte(raw), &changes); err != nil {
 		return nil, true
@@ -229,6 +245,7 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 	line := fmt.Sprintf("relations: pending (detect_changes did not answer within %v)", detectChangesBudget)
 	why := ""
 	var files []string
+	var attr attribution
 	if changes == nil {
 		if scope.SessionID != "" && len(loadSessionState(scope.SessionID).WrittenPaths) == 0 {
 			return "", true
@@ -236,10 +253,10 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 	} else if changes.FilesPending {
 		line = fmt.Sprintf("relations: pending (detect_changes answered within %v before listing the changed files)", detectChangesBudget)
 		if written, ok := writesInDiffedRepo(scope, changes); ok {
-			if len(written) == 0 {
+			if len(written.OwnedFiles) == 0 {
 				return "", true
 			}
-			files = written
+			files, attr = written.OwnedFiles, written
 		}
 	} else {
 		if line = changes.relationsLine(); line == "" {
@@ -247,7 +264,7 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 		}
 		why = " the graph is still publishing edits, so"
 		files = changes.ChangedFiles
-		if attr := attributeChanges(scope, changes); attr.Attributed {
+		if attr = attributeChanges(scope, changes); attr.Attributed {
 			if len(attr.OwnedFiles) == 0 {
 				return "", true
 			}
@@ -265,7 +282,14 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 				fmt.Fprintf(&sb, "- (+%d more)\n", len(files)-show)
 				break
 			}
-			fmt.Fprintf(&sb, "- `%s`\n", hookLabel(f))
+			by := ""
+			switch {
+			case slices.Contains(attr.SubagentFiles, f):
+				by = " (edited by a subagent)"
+			case slices.Contains(attr.SharedFiles, f):
+				by = " (edited by you and a subagent)"
+			}
+			fmt.Fprintf(&sb, "- `%s`%s\n", hookLabel(f), by)
 		}
 	}
 	return sb.String(), true
@@ -327,12 +351,8 @@ func ownedRisk(port int, ownedIDs []string, treeRisk string, ownsAll bool) strin
 	return impact.Risk
 }
 
-// renderUnattributedFiles names the dirty files this session did not write, so
-// an attribution miss degrades to a mention rather than a disappearance.
-func renderUnattributedFiles(files []string, capped bool) string {
-	if len(files) == 0 {
-		return ""
-	}
+// quotedFiles lists the first few files inline.
+func quotedFiles(files []string) string {
 	const show = 5
 	shown := files
 	suffix := ""
@@ -344,9 +364,44 @@ func renderUnattributedFiles(files []string, capped bool) string {
 	for i, f := range shown {
 		quoted[i] = "`" + hookLabel(f) + "`"
 	}
-	out := "_Also dirty, not attributed to this session:_ " + strings.Join(quoted, ", ") + suffix + "\n"
-	if capped {
-		out += "_This session's tracked-edit set hit its cap, so some of your own edits may be listed above._\n"
+	return strings.Join(quoted, ", ") + suffix
+}
+
+// renderFileWriters says which agent wrote each of the session's files, or ""
+// when no subagent wrote any: the heading already calls them all yours.
+func renderFileWriters(attr attribution) string {
+	if !attr.delegated() {
+		return ""
+	}
+	var sb strings.Builder
+	for _, group := range []struct {
+		by    string
+		files []string
+	}{
+		{"you", attr.mainFiles()},
+		{"you and a subagent", attr.SharedFiles},
+		{"a subagent", attr.SubagentFiles},
+	} {
+		if len(group.files) > 0 {
+			fmt.Fprintf(&sb, "- edited by %s: %s\n", group.by, quotedFiles(group.files))
+		}
+	}
+	return sb.String() + "\n"
+}
+
+// renderUnattributedFiles names the dirty files this session did not write, so
+// an attribution miss degrades to a mention rather than a disappearance.
+func renderUnattributedFiles(attr attribution) string {
+	if len(attr.Unattributed) == 0 {
+		return ""
+	}
+	out := "_Also dirty, not attributed to this session:_ " + quotedFiles(attr.Unattributed) + "\n"
+	if attr.Capped {
+		whose := "your own"
+		if attr.delegated() {
+			whose = "this session's"
+		}
+		out += "_This session's tracked-edit set hit its cap, so some of " + whose + " edits may be listed above._\n"
 	}
 	return out + "\n"
 }
@@ -417,13 +472,22 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 	ids := changedSymbolIDs(symbols)
 	idsCSV := strings.Join(ids, ",")
 
+	heading, whose := "Your edits this session", "your"
+	if attr.delegated() {
+		heading, whose = "Edits this session", "this session's"
+		if len(attr.SubagentFiles) == len(attr.OwnedFiles) {
+			heading = "Subagent edits this session"
+		}
+	}
+
 	var sb strings.Builder
 	if attr.Attributed {
 		// Only now is "post-task" a true description of the content.
 		sb.WriteString("## Gortex Post-Task Diagnostics\n\n")
-		fmt.Fprintf(&sb, "**Your edits this session:** %d symbol(s) across %d file(s) in %s — risk `%s`%s.\n\n",
-			len(symbols), len(attr.OwnedFiles), briefingScope(changes.Repo, changes.RepoRoot), risk, riskNote)
-		sb.WriteString(renderUnattributedFiles(attr.Unattributed, attr.Capped))
+		fmt.Fprintf(&sb, "**%s:** %d symbol(s) across %d file(s) in %s — risk `%s`%s.\n\n",
+			heading, len(symbols), len(attr.OwnedFiles), briefingScope(changes.Repo, changes.RepoRoot), risk, riskNote)
+		sb.WriteString(renderFileWriters(attr))
+		sb.WriteString(renderUnattributedFiles(attr))
 	} else {
 		sb.WriteString("## Gortex Working-Tree Diagnostics\n\n")
 		fmt.Fprintf(&sb, "**Measured:** %d symbol(s) across %d file(s) with %s in %s — aggregate risk `%s`%s.\n\n",
@@ -488,9 +552,9 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 	}
 
 	if attr.Attributed {
-		report.Footer = "_For information: these are the tests and checks Gortex links to your uncommitted edits. " +
+		report.Footer = "_For information: these are the tests and checks Gortex links to " + whose + " uncommitted edits. " +
 			"No reply is needed, and if these tests already passed there is nothing to do. This report repeats only " +
-			"when your edits or its findings change._\n"
+			"when " + whose + " edits or its findings change._\n"
 	} else {
 		report.Footer = "_For information: this covers the whole working tree, so some entries may not be your " +
 			"edits. Only the ones that match changes you made this session concern you; leave changes you did not " +
@@ -546,7 +610,7 @@ func buildMutationBriefing(port int, scope sessionScope) string {
 			"in %s; risk `%s`. The set spans everything you have edited this session, not only the patch just "+
 			"applied.\n\n",
 			len(ids), len(attr.OwnedFiles), briefingScope(changes.Repo, changes.RepoRoot), risk)
-		out.WriteString(renderUnattributedFiles(attr.Unattributed, attr.Capped))
+		out.WriteString(renderUnattributedFiles(attr))
 	} else {
 		fmt.Fprintf(&out, "Working-tree scan after this mutation: %d symbol(s) across %d file(s) with %s in %s; "+
 			"aggregate risk `%s`. The scan covers every uncommitted change in the tree, not only the patch just "+
@@ -587,7 +651,7 @@ func renderTestTargets(port int, idsCSV string) string {
 		"compact": true,
 	})
 	raw = strings.TrimSpace(raw)
-	if raw == "" || raw == "no test targets found" {
+	if raw == "" || raw == "no statically linked tests found" {
 		return ""
 	}
 	return inertText(cappedText(raw, 15, 2000), 2000)

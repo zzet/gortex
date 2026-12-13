@@ -1008,8 +1008,8 @@ func normaliseEditURI(raw string) string {
 		return ""
 	}
 	if strings.HasPrefix(raw, "file://") {
-		// lspuri.URIToAbsPath parses the URI: drops the optional host
-		// (e.g. localhost), decodes %xx, and fixes the Windows
+		// lspuri.URIToAbsPath parses the URI: drops a localhost host
+		// (keeping a UNC server), decodes %xx, and fixes the Windows
 		// drive-letter / separator shape. Any parse failure falls back
 		// to the raw string.
 		if p := lspuri.URIToAbsPath(raw); p != "" {

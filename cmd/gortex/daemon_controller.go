@@ -24,6 +24,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/killpoint"
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/reconcile"
@@ -637,7 +638,10 @@ func (c *realController) Untrack(ctx context.Context, p daemon.UntrackParams) (j
 	}
 
 	status := "untracked"
-	if result.Demoted {
+	switch {
+	case result.Pending:
+		status = "untracking"
+	case result.Demoted:
 		status = "demoted"
 	}
 	payload := map[string]any{
@@ -646,6 +650,9 @@ func (c *realController) Untrack(ctx context.Context, p daemon.UntrackParams) (j
 		"prefix":        result.Prefix,
 		"nodes_removed": result.NodesRemoved,
 		"edges_removed": result.EdgesRemoved,
+	}
+	if result.Pending {
+		payload["pending"] = true
 	}
 	if len(result.Revoked) > 0 {
 		payload["revoked_intents"] = result.Revoked
@@ -1165,6 +1172,18 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	// under the mutex the coordinators contend for.
 	views := c.collectViewsStatus(ctx)
 
+	// The per-repo table is built from the indexer registry, which has its
+	// own lock and publishes metadata copy-on-write, and from the estimates
+	// read above. Neither is guarded by c.mu, so the counts stay live while
+	// a re-track or reload holds it (#1057).
+	table := c.buildRepoTable(repoTableInput{
+		settled:         settled,
+		memEstimates:    memEstimates,
+		wholeStoreNodes: wholeStoreNodes,
+		wholeStoreEdges: wholeStoreEdges,
+		repoMissing:     repoMissing,
+	})
+
 	// Everything above is the slow half and c.mu below is the contended half.
 	// Re-check between them: a caller whose budget expired during the scans
 	// must not go on to queue behind a mutex held by a minutes-long track.
@@ -1172,13 +1191,7 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 		return daemon.StatusResponse{}, err
 	}
 
-	agg, cached, err := c.statusAggregateFor(ctx, waitForAggregate, statusAggregateInput{
-		settled:         settled,
-		memEstimates:    memEstimates,
-		wholeStoreNodes: wholeStoreNodes,
-		wholeStoreEdges: wholeStoreEdges,
-		repoMissing:     repoMissing,
-	})
+	agg, cached, err := c.statusAggregateFor(ctx, waitForAggregate)
 	if err != nil {
 		return daemon.StatusResponse{}, err
 	}
@@ -1192,17 +1205,19 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	// Synthesised rows carry zero counts and are appended AFTER the workspace
 	// rollup, which summarises indexed content only.
 	//
-	// Both inputs were read without the controller mutex, so this half still
-	// answers on a pass that had to serve a cached aggregate: a daemon in its
+	// Both inputs were read without the controller mutex, so a daemon in its
 	// first track reports the repos it is about to index rather than none.
-	// The copy keeps the cached slice immutable — it is shared by every
-	// subsequent busy pass.
-	tracked := append([]daemon.TrackedRepoStatus(nil), agg.tracked...)
-	tracked = append(tracked, reconcileUnloadedRepos(configRepos, repoMissing, agg.tracked, ready)...)
+	// The table is built fresh on every pass, so appending to it is safe.
+	tracked := append(table.tracked, reconcileUnloadedRepos(configRepos, repoMissing, table.tracked, ready)...)
 	for i := range tracked {
-		if rec, ok := c.multiIndexer.RepoLoadFor(tracked[i].Path); ok && rec.ErrorCode == daemon.ErrPrefixCollision {
+		rec, ok := c.multiIndexer.RepoLoadFor(tracked[i].Path)
+		if ok && rec.ErrorCode == daemon.ErrPrefixCollision {
 			tracked[i].Unloaded, tracked[i].Loading = true, false
 			tracked[i].ErrorCode, tracked[i].OwnerPath, tracked[i].OwnerState = rec.ErrorCode, rec.OwnerPath, rec.OwnerState
+		} else if stage, done, total, percent, rebuilding := rec.RebuildProgress(); ok && rebuilding {
+			tracked[i].Loading, tracked[i].Rebuilding = true, true
+			tracked[i].RebuildPhase, tracked[i].RebuildPercent = stage, percent
+			tracked[i].RebuildFilesDone, tracked[i].RebuildFilesTotal = done, total
 		}
 	}
 
@@ -1212,17 +1227,18 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	resp := daemon.StatusResponse{
 		TrackedRepos:       tracked,
 		MemoryBytes:        mem.Alloc,
-		SearchBackend:      agg.searchBackend,
+		SearchBackend:      table.searchBackend,
 		TrigramCache:       trigramCacheForResponse(),
 		GraphIntegrity:     daemon.GraphIntegrityStatusFor(g),
 		Runtime:            runtimeStats,
 		PProfAddr:          daemonPProfAddr(),
+		KillAtArmed:        killpoint.Armed(),
 		Ready:              ready,
 		WarmupSeconds:      c.warmupSeconds.Load(),
 		EnrichmentComplete: enriched,
 		EnrichSeconds:      c.enrichSeconds.Load(),
 		WarmupIncomplete:   c.warmupIncomplete.Load(),
-		Workspaces:         agg.workspaces,
+		Workspaces:         table.workspaces,
 		ConfiguredServers:  agg.configuredServers,
 		LocalServerSlug:    agg.localServerSlug,
 		LSPRouter:          agg.lspRouter,
@@ -1237,6 +1253,7 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	}
 	resp.WarmupIncompleteReason = loadString(&c.incompleteReason)
 	resp.EnrichmentPartial = loadString(&c.enrichmentPartial)
+	resp.WorkOutstanding = daemon.WorkOutstandingFor(g, trackedPrefixFilter(tracked))
 	if c.multiIndexer != nil {
 		resp.RepositoryLanes = c.multiIndexer.RepositoryLanes()
 		topology := c.multiIndexer.ReachTopology()
@@ -1258,9 +1275,9 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 		})
 	}
 	if cached {
-		// Say which half is a snapshot. Without the marker a stale repo
-		// table is indistinguishable from a current one, and an empty one
-		// reads as "nothing is tracked" rather than "not computed yet".
+		// Say which half is a snapshot: the configured servers, LSP router,
+		// enrichment progress and tool surface. The repo table above is live
+		// either way.
 		resp.AggregateBusy = true
 		if !agg.takenAt.IsZero() {
 			resp.AggregateCachedUnix = agg.takenAt.Unix()
@@ -1272,19 +1289,15 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	// See internal/daemon/server.go around the ControlStatus handler.
 }
 
-// statusAggregate is the half of a status response that only the controller
-// mutex can produce: the per-repo table and everything derived from the
-// indexer registry behind it. Status caches the last one it managed to
-// compute, so a caller arriving while a track holds the mutex gets that
-// instead of a timeout.
+// statusAggregate is the half of a status response computed under the
+// controller mutex. Status caches the last one it managed to compute, so a
+// caller arriving while a track holds the mutex gets that instead of a
+// timeout. The per-repo table is not part of it: see statusRepoTable.
 //
 // Treat a stored aggregate as immutable — every busy pass shares the one
 // pointer, so a reader that appends to its slices corrupts the next answer.
 type statusAggregate struct {
 	takenAt           time.Time
-	tracked           []daemon.TrackedRepoStatus
-	workspaces        []daemon.WorkspaceSummary
-	searchBackend     daemon.SearchBackendStats
 	configuredServers []daemon.ConfiguredServerStatus
 	localServerSlug   string
 	lspRouter         *daemon.LSPRouterStatus
@@ -1294,10 +1307,17 @@ type statusAggregate struct {
 	learnedTools      int
 }
 
-// statusAggregateInput carries the lock-free half of the computation into the
-// aggregate pass: the corpus-wide estimates and the repo-path liveness map are
-// deliberately gathered before the mutex is taken (see status).
-type statusAggregateInput struct {
+// statusRepoTable is the per-repo table and its rollups, built on every
+// status pass without the controller mutex.
+type statusRepoTable struct {
+	tracked       []daemon.TrackedRepoStatus
+	workspaces    []daemon.WorkspaceSummary
+	searchBackend daemon.SearchBackendStats
+}
+
+// repoTableInput carries the corpus-wide estimates and the repo-path liveness
+// map, gathered before the table is built (see status).
+type repoTableInput struct {
 	// settled is true once the warmup tail finished, enriched or not.
 	settled         bool
 	memEstimates    map[string]graph.RepoMemoryEstimate
@@ -1330,12 +1350,12 @@ const statusLockReserve = 250 * time.Millisecond
 //
 // wait is the StatusExact contract: hold out for the mutex until the caller's
 // context ends, and report that expiry rather than substituting a snapshot.
-func (c *realController) statusAggregateFor(ctx context.Context, wait bool, in statusAggregateInput) (*statusAggregate, bool, error) {
+func (c *realController) statusAggregateFor(ctx context.Context, wait bool) (*statusAggregate, bool, error) {
 	if wait {
 		if err := lockContext(ctx, &c.mu, 0); err != nil {
 			return nil, false, err
 		}
-		return c.storeStatusAggregate(in), false, nil
+		return c.storeStatusAggregate(), false, nil
 	}
 
 	budget := statusLockWait
@@ -1349,11 +1369,11 @@ func (c *realController) statusAggregateFor(ctx context.Context, wait bool, in s
 		// Not enough budget left to wait in: the answer has to be assembled
 		// now. One attempt still catches a free mutex.
 		if c.mu.TryLock() {
-			return c.storeStatusAggregate(in), false, nil
+			return c.storeStatusAggregate(), false, nil
 		}
 	default:
 		if err := lockContext(ctx, &c.mu, budget); err == nil {
-			return c.storeStatusAggregate(in), false, nil
+			return c.storeStatusAggregate(), false, nil
 		}
 	}
 
@@ -1370,8 +1390,8 @@ func (c *realController) statusAggregateFor(ctx context.Context, wait bool, in s
 
 // storeStatusAggregate computes the aggregate under the already-held mutex,
 // publishes it as the new last-good snapshot, and releases the mutex.
-func (c *realController) storeStatusAggregate(in statusAggregateInput) *statusAggregate {
-	agg := c.buildStatusAggregate(in)
+func (c *realController) storeStatusAggregate() *statusAggregate {
+	agg := c.buildStatusAggregate()
 	// Publish before releasing, so mu orders the stores: a pass descheduled
 	// between building and publishing cannot overwrite a newer snapshot with
 	// its own older one.
@@ -1414,10 +1434,13 @@ func lockContext(ctx context.Context, mu *sync.Mutex, budget time.Duration) erro
 	}
 }
 
-// buildStatusAggregate assembles the per-repo table and its rollups. Callers
-// must hold c.mu: it reads the indexer registry that track / untrack / reload
-// mutate.
-func (c *realController) buildStatusAggregate(in statusAggregateInput) *statusAggregate {
+// buildRepoTable assembles the per-repo table and its rollups. It does not
+// take c.mu: the indexer registry it reads has its own lock and replaces each
+// repo's metadata pointer rather than mutating it, so a status pass during a
+// track, re-track or reload reports the live counts of every indexed repo.
+// Rows from different repos may come from slightly different moments, which
+// is fine for status; nothing may gate on them.
+func (c *realController) buildRepoTable(in repoTableInput) statusRepoTable {
 	enriched := in.settled
 	memEstimates := in.memEstimates
 	repoMissing := in.repoMissing
@@ -1614,11 +1637,18 @@ func (c *realController) buildStatusAggregate(in statusAggregateInput) *statusAg
 		workspaces = append(workspaces, *wsAgg[k])
 	}
 
+	return statusRepoTable{
+		tracked:       tracked,
+		workspaces:    workspaces,
+		searchBackend: searchBackendForResponse,
+	}
+}
+
+// buildStatusAggregate assembles the half of the response that is still
+// computed under c.mu. Callers must hold it.
+func (c *realController) buildStatusAggregate() *statusAggregate {
 	agg := &statusAggregate{
 		takenAt:           time.Now(),
-		tracked:           tracked,
-		workspaces:        workspaces,
-		searchBackend:     searchBackendForResponse,
 		configuredServers: c.collectConfiguredServers(),
 		localServerSlug:   c.localServerSlug(),
 		lspRouter:         c.collectLSPRouterStatus(),

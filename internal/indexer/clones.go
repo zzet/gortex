@@ -8,6 +8,7 @@ import (
 
 	"github.com/zzet/gortex/internal/clones"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/progress"
 )
@@ -717,11 +718,45 @@ type CloneDetectionStats struct {
 	DiffusedEdges      int // EdgeSemanticallyRelated emitted (= 2·DiffusedPairs)
 }
 
+// declaredCloneFilter is available only to a private, direct sparse pass
+// with no subsequent semantic provider. Both endpoints must be at files
+// whose withdrawal is independent of their adjacency. A declared path can
+// still be retained for content or a canonical contract, so exclude both
+// classes conservatively, even if the lower layer might serve the contract.
+type declaredCloneFilter struct {
+	handle   *store_sqlite.Store
+	declared map[string]struct{}
+	eligible map[string]struct{}
+	withheld int
+}
+
+// prepare runs once, only when there are actual clone candidates. Shadows
+// already filter the full graph before drain. A partial read is not proof.
+func (f *declaredCloneFilter) prepare(ctx context.Context, g graph.Store, repo string) bool {
+	if g != f.handle {
+		return false
+	}
+	blockers, err := f.handle.NodesByKindsContext(ctx, []graph.NodeKind{graph.KindContract, graph.KindDoc})
+	if err != nil {
+		return false
+	}
+	f.eligible = make(map[string]struct{}, len(f.declared))
+	for rel := range f.declared {
+		f.eligible[builderGraphPath(repo, rel)] = struct{}{}
+	}
+	for _, node := range blockers {
+		if node.Kind == graph.KindContract || graph.IsContentNode(node) {
+			delete(f.eligible, node.FilePath)
+		}
+	}
+	return len(f.eligible) != 0
+}
+
 // detectClonesAndEmitEdgesWithBaselineCtx performs the context-aware clone
 // pass and also returns the finalized compact-corpus baseline. The baseline is
 // complete only when the paged projection was read successfully; callers hand
 // it to AdoptBaselineOrRebuild after this function releases ResolveMutex.
-func detectClonesAndEmitEdgesWithBaselineCtx(ctx context.Context, g graph.Store, repoPrefix string, threshold float64) (CloneDetectionStats, *cloneCorpusBaseline) {
+func detectClonesAndEmitEdgesWithBaselineCtx(ctx context.Context, g graph.Store, repoPrefix string, threshold float64, filter *declaredCloneFilter) (CloneDetectionStats, *cloneCorpusBaseline) {
 	var stats CloneDetectionStats
 	if g == nil {
 		return stats, nil
@@ -773,8 +808,11 @@ func detectClonesAndEmitEdgesWithBaselineCtx(ctx context.Context, g graph.Store,
 	stats.SkippedBucketItems = sbi
 	stats.Pairs = len(detected)
 	reporter.Report("clones: emit similarity edges", len(detected), 0)
+	if filter != nil && (len(detected) == 0 || !filter.prepare(ctx, g, repoPrefix)) {
+		filter = nil
+	}
 	directPairs := make(map[[2]string]struct{}, len(detected))
-	_, stats.Edges = materializeClonePairs(g, detected, graph.EdgeSimilarTo, directPairs)
+	_, stats.Edges = materializeClonePairs(g, detected, graph.EdgeSimilarTo, directPairs, filter)
 
 	// Graph-diffusion smoothing. Runs here, after the direct clone
 	// edges are materialised, while detectClonesAndEmitEdges still
@@ -782,7 +820,7 @@ func detectClonesAndEmitEdgesWithBaselineCtx(ctx context.Context, g graph.Store,
 	// edge state and must rendezvous on the same lock as the clone
 	// pass it extends.
 	reporter.Report("clones: diffuse similarity edges", 0, 0)
-	dp, de := diffuseSimilarityEdges(g, detected, directPairs)
+	dp, de := diffuseSimilarityEdges(g, detected, directPairs, filter)
 	stats.DiffusedPairs = dp
 	stats.DiffusedEdges = de
 	return stats, baseline
@@ -858,7 +896,7 @@ type diffusionEdge struct {
 // directPairs carries the canonicalised clone pairs already emitted as
 // EdgeSimilarTo; any pair in that set is skipped so semantically_related
 // and similar_to partition cleanly.
-func diffuseSimilarityEdges(g graph.Store, pairs []clones.Pair, directPairs map[[2]string]struct{}) (diffusedPairs, diffusedEdges int) {
+func diffuseSimilarityEdges(g graph.Store, pairs []clones.Pair, directPairs map[[2]string]struct{}, filter *declaredCloneFilter) (diffusedPairs, diffusedEdges int) {
 	if g == nil || len(pairs) < 2 {
 		return 0, 0
 	}
@@ -941,7 +979,7 @@ func diffuseSimilarityEdges(g graph.Store, pairs []clones.Pair, directPairs map[
 		ranked = ranked[:diffusionMaxPairs]
 	}
 
-	return materializeClonePairs(g, ranked, graph.EdgeSemanticallyRelated, nil)
+	return materializeClonePairs(g, ranked, graph.EdgeSemanticallyRelated, nil, filter)
 }
 
 // materializeClonePairs persists symmetric clone-derived relations without a
@@ -956,7 +994,7 @@ func diffuseSimilarityEdges(g graph.Store, pairs []clones.Pair, directPairs map[
 // duplicate occurrence is suppressed from the physical write. Clone detection
 // normally returns unique pairs, while incremental queries can surface a pair
 // once from each newly-added endpoint.
-func materializeClonePairs(g graph.Store, pairs []clones.Pair, kind graph.EdgeKind, seenPairs map[[2]string]struct{}) (materializedPairs, logicalEdges int) {
+func materializeClonePairs(g graph.Store, pairs []clones.Pair, kind graph.EdgeKind, seenPairs map[[2]string]struct{}, filter *declaredCloneFilter) (materializedPairs, logicalEdges int) {
 	if g == nil || len(pairs) == 0 {
 		return 0, 0
 	}
@@ -1015,8 +1053,8 @@ func materializeClonePairs(g graph.Store, pairs []clones.Pair, kind graph.EdgeKi
 		sort.Strings(ids)
 		nodes := g.GetNodesByIDs(ids)
 
-		edges := make([]*graph.Edge, 0, 2*len(pending))
-		edgeSeen := make(map[edgeIdentity]struct{}, 2*len(pending))
+		var edges []*graph.Edge
+		var edgeSeen map[edgeIdentity]struct{}
 		stage := func(from, to *graph.Node, similarity float64) {
 			edge := cloneRelationEdge(kind, from, to, similarity)
 			key := edgeIdentity{from: edge.From, to: edge.To, kind: edge.Kind, file: edge.FilePath, line: edge.Line}
@@ -1035,6 +1073,21 @@ func materializeClonePairs(g graph.Store, pairs []clones.Pair, kind graph.EdgeKi
 			seenPairs[item.key] = struct{}{}
 			materializedPairs += item.occurrences
 			logicalEdges += 2 * item.occurrences
+			// Suppress only the physical write. The complete direct set
+			// still excludes these pairs from diffusion, and they remain
+			// available as bridges and count against the global ranking cap.
+			if filter != nil {
+				_, left := filter.eligible[from.FilePath]
+				_, right := filter.eligible[to.FilePath]
+				if left && right {
+					filter.withheld += 2
+					continue
+				}
+			}
+			if edges == nil {
+				edges = make([]*graph.Edge, 0, 2*len(pending))
+				edgeSeen = make(map[edgeIdentity]struct{}, 2*len(pending))
+			}
 			stage(from, to, item.pair.Similarity)
 			stage(to, from, item.pair.Similarity)
 		}
