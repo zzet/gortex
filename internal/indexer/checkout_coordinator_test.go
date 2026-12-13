@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/reconcile"
 	"github.com/zzet/gortex/internal/search"
 	"github.com/zzet/gortex/internal/semantic"
@@ -2403,5 +2405,120 @@ func TestCoordinatorRefusesACommitLayerOverAMovedBase(t *testing.T) {
 	}
 	if !graphview.RouteReady(f.route()) {
 		t.Fatalf("the checkout did not come back up: %+v", f.route())
+	}
+}
+
+// TestCoordinatorPageEditPreservesGeneratedRouteSearchDocument verifies that
+// editing a file-routed page in a linked checkout keeps the generated HTTP
+// route node, its symbol-search document, and composed symbol search in parity
+// with a clean index of the same files.
+func TestCoordinatorPageEditPreservesGeneratedRouteSearchDocument(t *testing.T) {
+	const routeID = "http::GET::/"
+	tree := map[string]string{
+		"tsconfig.json":  `{"compilerOptions":{"paths":{"~/*":["./lib/*"]}}}`,
+		"lib/auth.ts":    "export function useRedirect() { return 1 }\n",
+		"pages/index.ts": "import { useRedirect } from '~/auth'\nexport function run() { return useRedirect() }\n",
+	}
+	f := newCoordinatorFixtureWithTree(t, tree)
+	c := chainCoordinatorOn(t, f, CheckoutCoordinatorConfig{})
+	if initial := coordinatorReconcile(t, c); initial.DirtyGenerationID == 0 {
+		t.Fatalf("initial reconcile did not settle: %+v", initial)
+	}
+
+	routeDoc := func(docs []string) (string, bool) {
+		for _, doc := range docs {
+			if id, _, ok := strings.Cut(doc, "\t"); ok && id == routeID {
+				return doc, true
+			}
+		}
+		return "", false
+	}
+	searchRoute := func(eng *query.Engine) bool {
+		for _, node := range eng.SearchSymbols("http get ", 50) {
+			if node != nil && node.ID == routeID {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, step := range []struct {
+		name    string
+		content string
+	}{
+		{
+			name:    "body_edit",
+			content: "import { useRedirect } from '~/auth'\nexport function run() { return useRedirect() + 1 }\n",
+		},
+		{
+			name:    "structural_edit",
+			content: "import { useRedirect } from '~/auth'\nexport function run() { return useRedirect() + 2 }\nexport function helper() { return 2 }\n",
+		},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			builderWriteFile(t, f.worktree, "pages/index.ts", step.content)
+			out := coordinatorReconcile(t, c)
+			if !out.DirtyBuilt || out.DirtyBatchRemaining != 0 || out.DirtyGenerationID == 0 {
+				t.Fatalf("reconcile after %s = %+v", step.name, out)
+			}
+			if LastEditDeltaReport() == nil {
+				t.Fatalf("%s did not build through the edit delta path", step.name)
+			}
+
+			chain := c.dirtyChainMembers(t.Context(), out.DirtyGenerationID)
+			slices.Reverse(chain)
+			if result := assertCleanIndexParityChain(t, f.store, chain, f.worktree, "page-"+step.name, true); !result.ok() {
+				t.Fatalf("working tree differs from clean index after %s: %v", step.name, result.Diffs)
+			}
+
+			clean := builderOpenStore(t, "clean-page-"+step.name)
+			builderIndex(t, clean, f.worktree)
+
+			composed := dirtyChainComposed(t, f.store, chain)
+			gotNode := composed.GetNode(routeID)
+			wantNode := clean.GetNode(routeID)
+			if wantNode == nil || gotNode == nil {
+				t.Fatalf("route node missing: got=%v want=%v", gotNode, wantNode)
+			}
+			if gotNode.Kind != wantNode.Kind || gotNode.FilePath != wantNode.FilePath || gotNode.Name != wantNode.Name {
+				t.Fatalf("route node = %+v, want %+v", gotNode, wantNode)
+			}
+
+			cleanDoc, cleanOK := routeDoc(parityFTSRows(t, parityOpenRaw(t, clean), 0))
+			if !cleanOK {
+				t.Fatalf("clean index missing symbol-search document for %s", routeID)
+			}
+			composedDoc, composedOK := routeDoc(parityComposeFTSChain(t, parityOpenRaw(t, f.store), chain))
+			if !composedOK || composedDoc != cleanDoc {
+				t.Fatalf("route search document = (%q, %v), want (%q, true)", composedDoc, composedOK, cleanDoc)
+			}
+
+			cleanEng := query.NewEngine(clean)
+			cleanEng.SetSearch(search.NewSymbolSearcherBackend(clean))
+			cleanEng.SetRerank(nil)
+			if !searchRoute(cleanEng) {
+				t.Fatalf("clean symbol search did not find %s", routeID)
+			}
+
+			layers := make([]query.ViewLayerSource, 0, len(chain))
+			for _, id := range chain {
+				h := f.store.AtGeneration(id)
+				layer, err := graphview.NewGenerationLayer(h)
+				if err != nil {
+					t.Fatalf("NewGenerationLayer(%d): %v", id, err)
+				}
+				layers = append(layers, query.ViewLayerSource{
+					Search: search.NewSymbolSearcherBackend(h),
+					Layer:  layer,
+				})
+			}
+			baseEng := query.NewEngine(f.store.AtGeneration(0))
+			baseEng.SetSearch(search.NewSymbolSearcherBackend(f.store.AtGeneration(0)))
+			baseEng.SetRerank(nil)
+			viewEng := baseEng.WithViewLayers(composed, layers)
+			if !searchRoute(viewEng) {
+				t.Fatalf("composed working-tree symbol search did not find %s", routeID)
+			}
+		})
 	}
 }
