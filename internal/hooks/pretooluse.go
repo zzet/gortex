@@ -260,7 +260,7 @@ func enforceLocalizationTerminalPreToolUse(input HookInput, started time.Time) b
 		return false
 	}
 	marker, marked := localizationTerminalMarkerFor(terminalTurn.Identity)
-	if !marked {
+	if !marked || localizationContinuationRequested(input) {
 		return false
 	}
 
