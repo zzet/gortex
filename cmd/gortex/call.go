@@ -32,7 +32,7 @@ var (
 // package var so a test can stub the daemon call (and the catalog fetch used
 // for name validation) without a running daemon.
 var callDaemonTool = func(repoPath, tool string, args map[string]any, diagnostics io.Writer) (json.RawMessage, error) {
-	return requireDaemonToolWithSurface(repoPath, tool, args, cliLegacyToolSurface, cliLegacyToolMode, diagnostics)
+	return requireDaemonToolWithSurfaceAndPin(repoPath, tool, args, cliLegacyToolSurface, cliLegacyToolMode, false, diagnostics)
 }
 
 // callFacadeDaemonTool uses the same shell argument lowering and output path as
@@ -112,15 +112,17 @@ func runCall(cmd *cobra.Command, args []string) error {
 	if flag := cmd.Flags().Lookup("format"); flag != nil && flag.Changed {
 		formatExplicit = true
 	}
-	// Legacy handlers historically receive the CLI's json default. Compact
-	// calls mirror the supplied MCP object exactly unless --format was explicit.
+	// Only forward an explicit --format flag to the daemon. Unflagged calls
+	// keep the caller's request object intact so the CLI's default --format json
+	// does not silently turn legacy prose tools (like explore --legacy) into
+	// explicit JSON requests.
 	if compactCall {
 		if formatExplicit {
 			if err := mergeCompactOutputFormat(argObj, callFormat); err != nil {
 				return err
 			}
 		}
-	} else if callFormat != "" {
+	} else if formatExplicit && callFormat != "" {
 		argObj["format"] = callFormat
 	}
 	if callDry {
@@ -130,7 +132,7 @@ func runCall(cmd *cobra.Command, args []string) error {
 	diagnostics := stderr
 	var pendingDiagnostics bytes.Buffer
 	jsonRefusals := (formatExplicit && callFormat == "json") ||
-		(compactCall && !formatExplicit && !compactOutputRequested(argObj) && explicitCompactOutputFormat(argObj) == "json")
+		(!formatExplicit && gortexmcp.ExplicitJSONRequestedArgs(argObj, compactCall))
 	if jsonRefusals {
 		// A loading refusal owns stderr in explicit JSON mode. Keep notices
 		// until we know whether the call ends with that refusal.
@@ -207,24 +209,6 @@ func explicitCompactOutputFormat(argObj map[string]any) string {
 		return ""
 	}
 	return strings.ToLower(strings.TrimSpace(requested))
-}
-
-func compactOutputRequested(argObj map[string]any) bool {
-	if len(argObj) == 0 {
-		return false
-	}
-	var compact bool
-	for _, key := range []string{"arguments", "options", "output"} {
-		if sub, ok := argObj[key].(map[string]any); ok {
-			if v, ok := sub["compact"].(bool); ok {
-				compact = v
-			}
-		}
-	}
-	if v, ok := argObj["compact"].(bool); ok {
-		compact = v
-	}
-	return compact
 }
 
 // emitCallJSON keeps the --format json promise for every tool on the surface,

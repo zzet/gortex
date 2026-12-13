@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
@@ -574,9 +576,12 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// is what keeps the unknown-option signal alive on the case it
 		// exists for: a drifted file mid-edit carrying both riders.
 		if hErr == nil {
-			res = s.attachPendingArgGuardRider(ctx, res)
-			res = attachBareOwnerExclusionNote(ctx, res)
-			res = separateExplicitJSONDiagnostics(req, res)
+			if explicitJSONRequested(req) {
+				res = s.attachExplicitJSONCorrectnessSignals(ctx, res)
+			} else {
+				res = s.attachPendingArgGuardRider(ctx, res)
+				res = attachBareOwnerExclusionNote(ctx, res)
+			}
 		}
 		// Capture large successful responses into the session ring so
 		// the post-filter tools can re-cut them without re-querying.
@@ -597,12 +602,11 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 	})))
 }
 
-// explicitJSONRequested reports whether the caller explicitly asked for JSON
-// output without overriding it via compact: true. Container precedence mirrors
-// normalizeFacadeArguments: arguments -> options -> source -> context -> guard
-// -> output -> top-level keys (last present value wins for each key).
-func explicitJSONRequested(req mcp.CallToolRequest) bool {
-	args := req.GetArguments()
+// ExplicitJSONRequestedArgs reports whether args explicitly asks for JSON
+// output without overriding it via compact: true. Facade calls resolve compact
+// and format across facade containers in normalizeFacadeArguments order;
+// legacy (non-facade) calls inspect top-level keys only.
+func ExplicitJSONRequestedArgs(args map[string]any, facade bool) bool {
 	if len(args) == 0 {
 		return false
 	}
@@ -621,9 +625,11 @@ func explicitJSONRequested(req mcp.CallToolRequest) bool {
 			format = v
 		}
 	}
-	for _, key := range []string{"arguments", "options", "source", "context", "guard", "output"} {
-		if sub, ok := args[key].(map[string]any); ok {
-			apply(sub)
+	if facade {
+		for _, key := range []string{"arguments", "options", "source", "context", "guard", "output"} {
+			if sub, ok := args[key].(map[string]any); ok {
+				apply(sub)
+			}
 		}
 	}
 	apply(args)
@@ -633,10 +639,15 @@ func explicitJSONRequested(req mcp.CallToolRequest) bool {
 	return strings.EqualFold(strings.TrimSpace(format), "json")
 }
 
+func explicitJSONRequested(req mcp.CallToolRequest) bool {
+	return ExplicitJSONRequestedArgs(req.GetArguments(), isFacadeToolName(req.Params.Name))
+}
+
 // ensureExplicitJSONPayload guarantees Content[0] is valid JSON on non-error
 // results when JSON was explicitly requested. When StructuredContent is already
 // present, it is marshaled directly instead of wrapping visible prose; prose-
-// only handlers fall back to {"tool":...,"format":"text","text":...}.
+// only handlers fall back to {"tool":...,"format":"text","text":...} fitted to
+// the request byte budget.
 func ensureExplicitJSONPayload(toolName string, req mcp.CallToolRequest, res *mcp.CallToolResult) *mcp.CallToolResult {
 	if res == nil || res.IsError || !explicitJSONRequested(req) {
 		return res
@@ -654,15 +665,23 @@ func ensureExplicitJSONPayload(toolName string, req mcp.CallToolRequest, res *mc
 		}
 	}
 	if len(body) == 0 {
-		encoded, err := json.Marshal(map[string]any{
+		envelope := map[string]any{
 			"tool":   toolName,
 			"format": "text",
 			"text":   text,
-		})
-		if err != nil {
-			return res
 		}
-		body = encoded
+		if budget := effectiveBudget(req); budget > 0 {
+			if fitted, ok := fitWrappedTextJSON(envelope, budget); ok {
+				body = fitted
+			}
+		}
+		if len(body) == 0 {
+			encoded, err := json.Marshal(envelope)
+			if err != nil {
+				return res
+			}
+			body = encoded
+		}
 	}
 	out := *res
 	out.Content = append([]mcp.Content(nil), res.Content...)
@@ -670,9 +689,126 @@ func ensureExplicitJSONPayload(toolName string, req mcp.CallToolRequest, res *mc
 	return &out
 }
 
-// separateExplicitJSONDiagnostics moves appended diagnostic text blocks
-// (Content[1:]) into _meta.diagnostics on explicit-JSON responses so Content
-// remains a single valid JSON block for multi-block consumers.
+// fitWrappedTextJSON trims the string "text" field of a {"format":"text",...}
+// JSON envelope so its marshaled bytes fit within budget without dropping the
+// entire answer. Returns (nil, false) when fields is not a text wrapper or even
+// an empty "text" value exceeds budget.
+func fitWrappedTextJSON(fields map[string]any, budget int) ([]byte, bool) {
+	if budget <= 0 || fields == nil {
+		return nil, false
+	}
+	if format, _ := fields["format"].(string); format != "text" {
+		return nil, false
+	}
+	rawText, ok := fields["text"].(string)
+	if !ok {
+		return nil, false
+	}
+	if encoded, err := json.Marshal(fields); err == nil && len(encoded) <= budget {
+		return encoded, true
+	}
+	cloned := maps.Clone(fields)
+	cloned[budgetTruncatedKey] = true
+	cloned["text"] = ""
+	emptyBytes, err := json.Marshal(cloned)
+	if err != nil || len(emptyBytes) > budget {
+		return nil, false
+	}
+	lo, hi := 0, len(rawText)
+	best := emptyBytes
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		for mid > lo && !utf8.RuneStart(rawText[mid]) {
+			mid--
+		}
+		if mid == lo {
+			break
+		}
+		cloned["text"] = rawText[:mid]
+		candidate, mErr := json.Marshal(cloned)
+		if mErr == nil && len(candidate) <= budget {
+			lo = mid
+			best = candidate
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best, true
+}
+
+// attachExplicitJSONCorrectnessSignals merges arg-guard ignored options and
+// bare-owner repository exclusions directly into the visible Content[0] JSON
+// payload so agents see incompleteness and ignored-option warnings even on
+// MCP hosts that never surface _meta.
+func (s *Server) attachExplicitJSONCorrectnessSignals(ctx context.Context, res *mcp.CallToolResult) *mcp.CallToolResult {
+	if res == nil || res.IsError {
+		return res
+	}
+	pending := pendingArgGuardRider(ctx)
+	hasIgnored := pending != nil && (pending.ignored != "" || pending.text != "")
+	excluded := bareOwnerExclusions(ctx)
+	if !hasIgnored && len(excluded) == 0 {
+		return res
+	}
+	text, ok := singleTextContent(res)
+	if !ok || !json.Valid([]byte(text)) {
+		// Defensive fallback if Content[0] is unexpectedly non-JSON.
+		res = s.attachPendingArgGuardRider(ctx, res)
+		return attachBareOwnerExclusionNote(ctx, res)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(text), &obj); err != nil || obj == nil {
+		var decoded any
+		if uErr := json.Unmarshal([]byte(text), &decoded); uErr != nil {
+			return res
+		}
+		obj = map[string]any{"results": decoded}
+	}
+	if hasIgnored {
+		if _, taken := obj["ignored_options"]; !taken {
+			if pending.ignored != "" {
+				obj["ignored_options"] = pending.ignored
+			} else {
+				obj["ignored_options"] = pending.text
+			}
+		}
+	}
+	if len(excluded) > 0 {
+		prefixes := make([]string, 0, len(excluded))
+		for _, fence := range excluded {
+			prefixes = append(prefixes, fence.Graph.RepoPrefix)
+		}
+		obj["incomplete"] = true
+		if _, taken := obj["excluded_repositories"]; !taken {
+			obj["excluded_repositories"] = prefixes
+		}
+	}
+	body, err := json.Marshal(obj)
+	if err != nil {
+		return res
+	}
+	out := rebuildTextResult(res, string(body))
+	if hasIgnored && s.sanitizeInjection {
+		if hits := detectInjection(pending.text); len(hits) > 0 {
+			if out.Meta == nil || out.Meta.AdditionalFields["gortex_security"] == nil {
+				if out.Meta != nil {
+					cloned := &mcp.Meta{
+						ProgressToken:    out.Meta.ProgressToken,
+						AdditionalFields: maps.Clone(out.Meta.AdditionalFields),
+					}
+					out.Meta = cloned
+				}
+				annotateSecurityMeta(out, nil, hits)
+			}
+		}
+	}
+	return out
+}
+
+// separateExplicitJSONDiagnostics moves ephemeral appended diagnostic text
+// blocks (such as session momentum notes in Content[1:]) into _meta.diagnostics
+// on explicit-JSON responses so Content remains a single valid JSON block for
+// multi-block consumers.
 func separateExplicitJSONDiagnostics(req mcp.CallToolRequest, res *mcp.CallToolResult) *mcp.CallToolResult {
 	if res == nil || res.IsError || len(res.Content) <= 1 || !explicitJSONRequested(req) {
 		return res
@@ -694,7 +830,9 @@ func separateExplicitJSONDiagnostics(req mcp.CallToolRequest, res *mcp.CallToolR
 	if !removed {
 		return res
 	}
-	res.Content = kept
+	out := *res
+	out.Content = kept
+	res = &out
 	if len(extracted) > 0 {
 		var combined []string
 		if res.Meta != nil && res.Meta.AdditionalFields != nil {

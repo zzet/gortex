@@ -210,6 +210,10 @@ func resolveExecutor(repoPath string) (cliExecutor, error) {
 // of daemon/client defaults; compact calls request facade-v1/hide. Neither path
 // changes the shared daemon or any other session.
 func resolveExecutorWithToolSurface(repoPath, tools, toolsMode string, diagnostics io.Writer) (cliExecutor, error) {
+	return resolveExecutorWithToolSurfaceAndPin(repoPath, tools, toolsMode, tools != gortexmcp.FacadeSurfaceVersion, diagnostics)
+}
+
+func resolveExecutorWithToolSurfaceAndPin(repoPath, tools, toolsMode string, pinJSON bool, diagnostics io.Writer) (cliExecutor, error) {
 	abs, err := filepath.Abs(repoPath)
 	if err != nil {
 		abs = repoPath
@@ -251,7 +255,7 @@ func resolveExecutorWithToolSurface(repoPath, tools, toolsMode string, diagnosti
 	}
 	return &daemonExecutor{
 		client:         c,
-		pinJSONDefault: tools != gortexmcp.FacadeSurfaceVersion,
+		pinJSONDefault: pinJSON,
 	}, nil
 }
 

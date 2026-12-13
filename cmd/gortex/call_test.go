@@ -682,7 +682,7 @@ func TestCall_KnownMutatingToolWarns(t *testing.T) {
 			return json.RawMessage(cannedToolProfileJSON), nil
 		}
 		require.Equal(t, "edit_file", tool)
-		require.Equal(t, "json", args["format"])
+		require.NotContains(t, args, "format", "unflagged legacy call must not inject implicit format:json")
 		return json.RawMessage(`{"status":"ok"}`), nil
 	}
 
@@ -815,6 +815,87 @@ func TestCall_CompactOutputFormatJSONUsesJSONLoadingRefusal(t *testing.T) {
 		require.Empty(t, stdout.String())
 		require.Contains(t, stderr.String(), "note: session can change session state")
 		require.False(t, json.Valid(stderr.Bytes()))
+	})
+
+	t.Run("context compact true also preserves non-JSON stderr behavior", func(t *testing.T) {
+		cmd, _ := newCallTestCmd(t)
+		var stdout, stderr bytes.Buffer
+		cmd.SetOut(&stdout)
+		cmd.SetErr(&stderr)
+		callJSON = `{"operation":"status","output":{"format":"json"},"context":{"compact":true}}`
+
+		err := runCall(cmd, []string{"session"})
+		require.ErrorIs(t, err, loadingErr)
+		require.False(t, cmd.SilenceErrors)
+		require.Empty(t, stdout.String())
+		require.Contains(t, stderr.String(), "note: session can change session state")
+		require.False(t, json.Valid(stderr.Bytes()))
+	})
+}
+
+func TestCall_LegacyDefaultDoesNotTriggerExplicitJSON(t *testing.T) {
+	origLegacy := callDaemonTool
+	t.Cleanup(func() { callDaemonTool = origLegacy })
+
+	t.Run("unflagged legacy explore omits format and wraps prose as text envelope", func(t *testing.T) {
+		var gotArgs map[string]any
+		callDaemonTool = func(_ string, tool string, args map[string]any, _ io.Writer) (json.RawMessage, error) {
+			if tool == "tool_profile" {
+				return json.RawMessage(`{"live":["explore"],"descriptors":[{"name":"explore","mutating":false}]}`), nil
+			}
+			gotArgs = args
+			return json.RawMessage(exploreTaskMarkdown), nil
+		}
+		cmd, buf := newCallTestCmd(t)
+		callLegacy = true
+		callJSON = `{"task":"retry backoff"}`
+		require.NoError(t, runCall(cmd, []string{"explore"}))
+		require.NotContains(t, gotArgs, "format", "CLI default must not pin format:json on legacy calls")
+
+		var envelope map[string]any
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &envelope))
+		require.Equal(t, "explore", envelope["tool"])
+		require.Equal(t, "text", envelope["format"])
+		require.Equal(t, exploreTaskMarkdown, envelope["text"])
+	})
+
+	t.Run("explicit --format json forwards format:json on legacy explore", func(t *testing.T) {
+		var gotArgs map[string]any
+		callDaemonTool = func(_ string, tool string, args map[string]any, _ io.Writer) (json.RawMessage, error) {
+			if tool == "tool_profile" {
+				return json.RawMessage(`{"live":["explore"],"descriptors":[{"name":"explore","mutating":false}]}`), nil
+			}
+			gotArgs = args
+			return json.RawMessage(`{"task":"retry backoff","targets":[]}`), nil
+		}
+		cmd, buf := newCallTestCmd(t)
+		callLegacy = true
+		callJSON = `{"task":"retry backoff"}`
+		cmd.Flags().StringVar(&callFormat, "format", "json", "")
+		require.NoError(t, cmd.Flags().Set("format", "json"))
+		require.NoError(t, runCall(cmd, []string{"explore"}))
+		require.Equal(t, "json", gotArgs["format"])
+
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &payload))
+		require.Equal(t, "retry backoff", payload["task"])
+		require.NotContains(t, payload, "text")
+	})
+
+	t.Run("caller-supplied format:json in --json is preserved on legacy explore", func(t *testing.T) {
+		var gotArgs map[string]any
+		callDaemonTool = func(_ string, tool string, args map[string]any, _ io.Writer) (json.RawMessage, error) {
+			if tool == "tool_profile" {
+				return json.RawMessage(`{"live":["explore"],"descriptors":[{"name":"explore","mutating":false}]}`), nil
+			}
+			gotArgs = args
+			return json.RawMessage(`{"task":"retry backoff","targets":[]}`), nil
+		}
+		cmd, _ := newCallTestCmd(t)
+		callLegacy = true
+		callJSON = `{"task":"retry backoff","format":"json"}`
+		require.NoError(t, runCall(cmd, []string{"explore"}))
+		require.Equal(t, "json", gotArgs["format"])
 	})
 }
 

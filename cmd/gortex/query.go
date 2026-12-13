@@ -13,6 +13,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/gitstate"
+	gortexmcp "github.com/zzet/gortex/internal/mcp"
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
@@ -58,8 +59,12 @@ func requireDaemonTool(repoPath, tool string, args map[string]any) (json.RawMess
 // surface without changing daemon-global configuration. It shares the normal
 // daemon-required and repo-not-tracked error behavior.
 func requireDaemonToolWithSurface(repoPath, tool string, args map[string]any, tools, toolsMode string, diagnostics io.Writer) (json.RawMessage, error) {
+	return requireDaemonToolWithSurfaceAndPin(repoPath, tool, args, tools, toolsMode, tools != gortexmcp.FacadeSurfaceVersion, diagnostics)
+}
+
+func requireDaemonToolWithSurfaceAndPin(repoPath, tool string, args map[string]any, tools, toolsMode string, pinJSON bool, diagnostics io.Writer) (json.RawMessage, error) {
 	args = applyCLIRequireFresh(args)
-	exec, err := resolveExecutorWithToolSurface(repoPath, tools, toolsMode, diagnostics)
+	exec, err := resolveExecutorWithToolSurfaceAndPin(repoPath, tools, toolsMode, pinJSON, diagnostics)
 	if err != nil {
 		if errors.Is(err, ErrNoExecutor) {
 			return nil, daemonRequiredErr(repoPath)

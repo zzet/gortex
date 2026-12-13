@@ -42,6 +42,7 @@ func TestExploreTaskExplicitJSONReturnsStructuredEnvelope(t *testing.T) {
 		"output":    map[string]any{"format": "json"},
 	})
 	require.False(t, facadeRes.IsError, toolResultText(facadeRes))
+	require.Nil(t, facadeRes.StructuredContent, "explore.task JSON must not duplicate payload in StructuredContent")
 	require.Len(t, facadeRes.Content, 1)
 	facadeText, ok := singleTextContent(facadeRes)
 	require.True(t, ok)
@@ -82,6 +83,7 @@ func TestExploreTaskExplicitJSONReturnsStructuredEnvelope(t *testing.T) {
 	}))
 	require.NoError(t, err)
 	require.False(t, legacyRes.IsError, toolResultText(legacyRes))
+	require.Nil(t, legacyRes.StructuredContent, "legacy explore explicit JSON must not duplicate payload in StructuredContent")
 	require.Len(t, legacyRes.Content, 1)
 	legacyText, ok := singleTextContent(legacyRes)
 	require.True(t, ok)
@@ -574,7 +576,7 @@ func TestExplicitJSONSeparatesDiagnosticsIntoMeta(t *testing.T) {
 			p.text = "Note: ignored unknown option: bogus_opt"
 			p.ignored = "bogus_opt"
 		}
-		return mcp.NewToolResultJSON(map[string]any{"ok": true})
+		return mcp.NewToolResultText(`{"ok":true}`), nil
 	})
 
 	fences := []store_sqlite.BareOwnerTransition{{
@@ -592,30 +594,60 @@ func TestExplicitJSONSeparatesDiagnosticsIntoMeta(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// Threshold call with all three diagnostic riders active + explicit format:"json" in cold-facade arguments container.
+	// Threshold call with all three signals active under explicit format:"json".
 	diagCtx := withBareOwnerExclusions(withArgGuardRiderSlot(ctx), fences)
-	res, err := h(diagCtx, makeReq("read_file", map[string]any{
-		"arguments": map[string]any{"format": "json"},
-	}))
+	res, err := h(diagCtx, makeReq("read_file", map[string]any{"format": "json"}))
 	require.NoError(t, err)
 	require.False(t, res.IsError)
 	require.Len(t, res.Content, 1, "explicit JSON must keep a single Content block")
 	combinedText := toolResultText(res)
 	require.True(t, json.Valid([]byte(combinedText)), "toolResultText must remain valid JSON, got:\n%s", combinedText)
 
+	// Correctness signals MUST remain visible inside Content[0] JSON.
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal([]byte(combinedText), &payload))
+	require.Equal(t, true, payload["ok"])
+	require.Equal(t, "bogus_opt", payload["ignored_options"])
+	require.Equal(t, true, payload["incomplete"])
+	require.Equal(t, []any{"pendingrepo"}, payload["excluded_repositories"])
+
+	// Only the ephemeral momentum note moves out of band to _meta.diagnostics.
 	require.NotNil(t, res.Meta)
 	diags, ok := res.Meta.AdditionalFields["diagnostics"].([]string)
 	require.True(t, ok, "expected _meta.diagnostics []string, got: %#v", res.Meta.AdditionalFields["diagnostics"])
 	joined := strings.Join(diags, "\n")
-	require.Contains(t, joined, "bogus_opt")
-	require.Contains(t, joined, "pendingrepo")
 	require.Contains(t, joined, "Session note")
+	require.NotContains(t, joined, "bogus_opt", "ignored_options must stay visible in Content[0], not hidden in _meta")
+	require.NotContains(t, joined, "pendingrepo", "excluded_repositories must stay visible in Content[0], not hidden in _meta")
 
-	// Non-explicit-JSON call keeps the appended diagnostic text block in Content[1:].
+	// Cold-facade arguments:{format:"json"} also merges correctness signals into Content[0].
+	const facadeSess = "sess_facade_signals"
+	srv.NoteSessionToolPolicy(facadeSess, FacadeSurfaceVersion, "hide")
+	facadeCtx := withBareOwnerExclusions(withArgGuardRiderSlot(WithSessionID(t.Context(), facadeSess)), fences)
+	facadeRes, err := h(facadeCtx, makeReq("workspace", map[string]any{
+		"arguments": map[string]any{"format": "json"},
+	}))
+	require.NoError(t, err)
+	require.False(t, facadeRes.IsError, toolResultText(facadeRes))
+	require.Len(t, facadeRes.Content, 1)
+	var facadePayload map[string]any
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(facadeRes)), &facadePayload))
+	require.Equal(t, "bogus_opt", facadePayload["ignored_options"])
+	require.Equal(t, true, facadePayload["incomplete"])
+	require.Equal(t, []any{"pendingrepo"}, facadePayload["excluded_repositories"])
+
+	// Non-explicit-JSON call keeps appended diagnostic text blocks in Content[1:].
 	nonJSONCtx := withBareOwnerExclusions(withArgGuardRiderSlot(WithSessionID(t.Context(), "sess_diag_non_json")), fences)
 	nonJSONRes, err := h(nonJSONCtx, makeReq("read_file", map[string]any{}))
 	require.NoError(t, err)
 	require.Greater(t, len(nonJSONRes.Content), 1, "non-explicit-JSON call must keep appended diagnostic blocks")
+
+	// mergeResultMeta must not mutate a shared Meta pointer across results.
+	base := mergeResultMeta(mcp.NewToolResultText(`{"ok":true}`), map[string]any{"existing": "keep"})
+	rebuilt := rebuildTextResult(base, `{"ok":true}`)
+	decorated := mergeResultMeta(rebuilt, map[string]any{"diagnostics": []string{"only-on-copy"}})
+	require.NotContains(t, base.Meta.AdditionalFields, "diagnostics", "mergeResultMeta must copy-on-write Meta")
+	require.Equal(t, []string{"only-on-copy"}, decorated.Meta.AdditionalFields["diagnostics"])
 }
 
 func TestExplicitJSONRespectsCompactPrecedence(t *testing.T) {
@@ -625,23 +657,56 @@ func TestExplicitJSONRespectsCompactPrecedence(t *testing.T) {
 		return mcp.NewToolResultText(compactWire), nil
 	})
 
+	const facadeSess = "sess_compact_prec_facade"
+	srv.NoteSessionToolPolicy(facadeSess, FacadeSurfaceVersion, "hide")
+	facadeCtx := WithSessionID(t.Context(), facadeSess)
+
+	// Contrast control: without compact: true, the middleware MUST wrap the exact
+	// same response as JSON (so removing the middleware fails this test).
+	controlReq := makeReq("relations", map[string]any{
+		"output": map[string]any{"format": "json"},
+	})
+	require.True(t, explicitJSONRequested(controlReq))
+	controlRes, err := h(facadeCtx, controlReq)
+	require.NoError(t, err)
+	require.False(t, controlRes.IsError, toolResultText(controlRes))
+	controlText, ok := singleTextContent(controlRes)
+	require.True(t, ok)
+	require.True(t, json.Valid([]byte(controlText)), "control without compact:true must be wrapped by middleware: %s", controlText)
+	var controlObj map[string]any
+	require.NoError(t, json.Unmarshal([]byte(controlText), &controlObj))
+	require.Equal(t, "text", controlObj["format"])
+	require.Equal(t, compactWire, controlObj["text"])
+
 	cases := []struct {
 		name string
+		tool string
 		args map[string]any
 	}{
 		{
-			name: "top-level compact",
+			name: "legacy top-level compact",
+			tool: "verify_change",
 			args: map[string]any{"format": "json", "compact": true},
 		},
 		{
-			name: "options compact with output format json",
+			name: "facade options compact with output format json",
+			tool: "relations",
 			args: map[string]any{
 				"options": map[string]any{"compact": true},
 				"output":  map[string]any{"format": "json"},
 			},
 		},
 		{
-			name: "output compact with output format json",
+			name: "facade context compact with output format json",
+			tool: "relations",
+			args: map[string]any{
+				"context": map[string]any{"compact": true},
+				"output":  map[string]any{"format": "json"},
+			},
+		},
+		{
+			name: "facade output compact with output format json",
+			tool: "relations",
 			args: map[string]any{
 				"output": map[string]any{"format": "json", "compact": true},
 			},
@@ -650,15 +715,126 @@ func TestExplicitJSONRespectsCompactPrecedence(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req := makeReq("verify_change", tc.args)
+			req := makeReq(tc.tool, tc.args)
 			require.False(t, explicitJSONRequested(req), "compact: true must override format: json")
-			res, err := h(t.Context(), req)
+			callCtx := t.Context()
+			if isFacadeToolName(tc.tool) {
+				callCtx = facadeCtx
+			}
+			res, err := h(callCtx, req)
 			require.NoError(t, err)
-			require.False(t, res.IsError)
+			require.False(t, res.IsError, toolResultText(res))
 			text, ok := singleTextContent(res)
 			require.True(t, ok)
 			require.Equal(t, compactWire, text, "compact text must be preserved untouched")
 			require.False(t, json.Valid([]byte(text)))
 		})
 	}
+}
+
+func TestExplicitJSONPassThroughGuards(t *testing.T) {
+	srv, _ := setupTestServer(t)
+
+	t.Run("IsError passes through unchanged", func(t *testing.T) {
+		h := srv.wrapToolHandler(func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultError("symbol not found: main.go::Missing"), nil
+		})
+		res, err := h(t.Context(), makeReq("get_symbol_source", map[string]any{"format": "json"}))
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		text, ok := singleTextContent(res)
+		require.True(t, ok)
+		require.Equal(t, "symbol not found: main.go::Missing", text)
+	})
+
+	t.Run("already-valid JSON is not re-wrapped", func(t *testing.T) {
+		const rawJSON = `{"symbols":["main.go::main"],"count":1}`
+		h := srv.wrapToolHandler(func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText(rawJSON), nil
+		})
+		res, err := h(t.Context(), makeReq("search_symbols", map[string]any{"format": "json"}))
+		require.NoError(t, err)
+		require.False(t, res.IsError)
+		text, ok := singleTextContent(res)
+		require.True(t, ok)
+		require.Equal(t, rawJSON, text)
+	})
+
+	t.Run("explicit GCX and TOON pass through untouched", func(t *testing.T) {
+		for _, tc := range []struct {
+			format string
+			wire   string
+		}{
+			{"gcx", "GCX1|search_symbols\nid\tname\nmain.go::main\tmain\n"},
+			{"toon", "results[1]{id,name}:\n  main.go::main,main\n"},
+		} {
+			t.Run(tc.format, func(t *testing.T) {
+				h := srv.wrapToolHandler(func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					return mcp.NewToolResultText(tc.wire), nil
+				})
+				res, err := h(t.Context(), makeReq("search_symbols", map[string]any{"format": tc.format}))
+				require.NoError(t, err)
+				require.False(t, res.IsError)
+				text, ok := singleTextContent(res)
+				require.True(t, ok)
+				require.Equal(t, tc.wire, text)
+			})
+		}
+	})
+
+	t.Run("legacy tool ignores nested arguments.format in GCX session", func(t *testing.T) {
+		const gcxWire = "GCX1|read_file\nline\ttext\n1\tpackage main\n"
+		const sess = "legacy-gcx-nested-args"
+		srv.NoteSessionClient(sess, "claude-code", "1")
+		srv.NoteSessionToolPolicy(sess, "full", "eager")
+		ctx := WithSessionID(t.Context(), sess)
+		require.Equal(t, "gcx", srv.resolveSessionFormat(ctx), "fixture sanity: session default must be gcx")
+		h := srv.wrapToolHandler(func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText(gcxWire), nil
+		})
+		req := makeReq("read_file", map[string]any{
+			"path":      "main.go",
+			"arguments": map[string]any{"format": "json"},
+		})
+		require.False(t, explicitJSONRequested(req), "legacy tool must inspect top-level format only")
+		res, err := h(ctx, req)
+		require.NoError(t, err)
+		text, ok := singleTextContent(res)
+		require.True(t, ok)
+		require.Equal(t, gcxWire, text, "GCX output must not be mislabelled as format:text JSON")
+	})
+}
+
+func TestExplicitJSONWrappedProseTrimsTextUnderFreshnessBudget(t *testing.T) {
+	srv, root := newRelationFixture(t)
+	srv.SetWatcher(&watchedTierFixture{paths: map[string]indexer.MutationTierState{
+		filepath.Join(root, "target.go"): {Generation: 1, AckAt: time.Now()},
+	}})
+	longProse := strings.Repeat("line with \"quotes\" and\nnewlines in target.go prose output ", 12)
+	h := srv.wrapToolHandler(func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText(longProse), nil
+	})
+
+	const maxBytes = 360
+	res, err := h(t.Context(), makeReq("read_file", map[string]any{
+		"path":      "target.go",
+		"format":    "json",
+		"max_bytes": maxBytes,
+	}))
+	require.NoError(t, err)
+	require.False(t, res.IsError, toolResultText(res))
+	text, ok := singleTextContent(res)
+	require.True(t, ok)
+	require.LessOrEqual(t, len(text), maxBytes, "wrapped prose + freshness must honor max_bytes")
+	require.True(t, json.Valid([]byte(text)), "trimmed response must remain valid JSON: %s", text)
+
+	var obj map[string]any
+	require.NoError(t, json.Unmarshal([]byte(text), &obj))
+	require.Equal(t, "text", obj["format"])
+	require.Equal(t, true, obj[budgetTruncatedKey])
+	require.Contains(t, obj, "freshness")
+	trimmedText, ok := obj["text"].(string)
+	require.True(t, ok)
+	require.NotEmpty(t, trimmedText, "must trim text rather than dropping the entire answer")
+	require.True(t, strings.HasPrefix(longProse, trimmedText))
 }
