@@ -1329,6 +1329,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		// handler actually retrieved, not the riders bolted on afterwards.
 		raw := result
 		afterFreshSymbolAcceptance(ctx, func() { s.recordRetrievalSavings(ctx, spec.Legacy, raw) })
+		result = ensureExplicitJSONPayload(spec.Facade, forwarded, result)
 		if spec.Legacy == "get_file_summary" || spec.Legacy == "get_symbol_source" || spec.Legacy == "get_callers" ||
 			spec.Legacy == "get_editing_context" && auditedProjectionReadRetry(spec.Legacy, forwarded) {
 			// Keep a proven file-read transition typed until the outer audited
@@ -1350,6 +1351,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	result = decorateFacadeResultIdentity(result, spec)
 	if state, _ := ctx.Value(freshSymbolAttemptKey{}).(*freshSymbolAttempt); state != nil {
 		state.decorate = func(raw *mcpgo.CallToolResult) *mcpgo.CallToolResult {
+			raw = ensureExplicitJSONPayload(spec.Facade, forwarded, raw)
 			return decorateFacadeResultIdentity(s.decorateFacadeFreshness(ctx, spec.Legacy, forwarded, raw), spec)
 		}
 	}

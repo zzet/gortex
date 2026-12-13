@@ -129,7 +129,8 @@ func runCall(cmd *cobra.Command, args []string) error {
 	stderr := cmd.ErrOrStderr()
 	diagnostics := stderr
 	var pendingDiagnostics bytes.Buffer
-	jsonRefusals := formatExplicit && callFormat == "json"
+	jsonRefusals := (formatExplicit && callFormat == "json") ||
+		(compactCall && !formatExplicit && !compactOutputRequested(argObj) && explicitCompactOutputFormat(argObj) == "json")
 	if jsonRefusals {
 		// A loading refusal owns stderr in explicit JSON mode. Keep notices
 		// until we know whether the call ends with that refusal.
@@ -179,10 +180,8 @@ func runCall(cmd *cobra.Command, args []string) error {
 
 	responseFormat := callFormat
 	if compactCall && !formatExplicit {
-		if output, ok := argObj["output"].(map[string]any); ok {
-			if requested, ok := output["format"].(string); ok && requested != "" {
-				responseFormat = requested
-			}
+		if requested := explicitCompactOutputFormat(argObj); requested != "" {
+			responseFormat = requested
 		}
 	}
 	switch responseFormat {
@@ -198,14 +197,43 @@ func runCall(cmd *cobra.Command, args []string) error {
 	}
 }
 
+func explicitCompactOutputFormat(argObj map[string]any) string {
+	output, ok := argObj["output"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	requested, ok := output["format"].(string)
+	if !ok {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(requested))
+}
+
+func compactOutputRequested(argObj map[string]any) bool {
+	if len(argObj) == 0 {
+		return false
+	}
+	var compact bool
+	for _, key := range []string{"arguments", "options", "output"} {
+		if sub, ok := argObj[key].(map[string]any); ok {
+			if v, ok := sub["compact"].(bool); ok {
+				compact = v
+			}
+		}
+	}
+	if v, ok := argObj["compact"].(bool); ok {
+		compact = v
+	}
+	return compact
+}
+
 // emitCallJSON keeps the --format json promise for every tool on the surface,
 // including the ones that answer in prose. A JSON payload is re-indented and
 // printed unchanged. A payload the tool rendered as text is wrapped in a
 // minimal envelope so a JSON client parses a response instead of failing on the
-// first markdown character. explore(operation:"task") is the case in the core
-// surface: it returns the human-oriented localization page and has no
-// structured response upstream to surface instead, unlike operation:"localize",
-// whose envelope passes straight through.
+// first markdown character. explore(operation:"task") returns structured JSON
+// when JSON is explicitly requested, while emitCallJSON remains the CLI
+// fallback wrapper for default compact calls or non-JSON tool payloads.
 func emitCallJSON(cmd *cobra.Command, tool string, raw json.RawMessage) error {
 	if json.Valid(raw) {
 		return emitDaemonJSON(cmd, raw)

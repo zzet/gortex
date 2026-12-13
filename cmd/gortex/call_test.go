@@ -764,6 +764,60 @@ func TestCall_DaemonRequired(t *testing.T) {
 	require.Contains(t, err.Error(), "gortex track")
 }
 
+func TestCall_CompactOutputFormatJSONUsesJSONLoadingRefusal(t *testing.T) {
+	origLegacy, origFacade := callDaemonTool, callFacadeDaemonTool
+	t.Cleanup(func() { callDaemonTool, callFacadeDaemonTool = origLegacy, origFacade })
+	callDaemonTool = func(string, string, map[string]any, io.Writer) (json.RawMessage, error) {
+		t.Fatal("compact call must not use legacy relay")
+		return nil, nil
+	}
+	pct := 42
+	loadingErr := &repoLoadingError{
+		repo: "app",
+		details: repoLoadingDetails{
+			Phase:   "parallel_parse",
+			Percent: &pct,
+		},
+	}
+	callFacadeDaemonTool = func(string, string, map[string]any, io.Writer) (json.RawMessage, error) {
+		return nil, loadingErr
+	}
+
+	t.Run("output format json emits JSON refusal on stderr without note pollution", func(t *testing.T) {
+		cmd, _ := newCallTestCmd(t)
+		var stdout, stderr bytes.Buffer
+		cmd.SetOut(&stdout)
+		cmd.SetErr(&stderr)
+		callJSON = `{"operation":"status","output":{"format":"json"}}`
+
+		err := runCall(cmd, []string{"session"})
+		require.ErrorIs(t, err, loadingErr)
+		require.True(t, cmd.SilenceErrors)
+		require.Empty(t, stdout.String())
+		require.NotContains(t, stderr.String(), "note:")
+
+		var details map[string]any
+		require.NoError(t, json.Unmarshal(stderr.Bytes(), &details), "stderr must be valid JSON refusal, got: %s", stderr.String())
+		require.Equal(t, "parallel_parse", details["phase"])
+		require.Equal(t, float64(42), details["percent"])
+	})
+
+	t.Run("output compact true preserves non-JSON stderr behavior", func(t *testing.T) {
+		cmd, _ := newCallTestCmd(t)
+		var stdout, stderr bytes.Buffer
+		cmd.SetOut(&stdout)
+		cmd.SetErr(&stderr)
+		callJSON = `{"operation":"status","output":{"format":"json","compact":true}}`
+
+		err := runCall(cmd, []string{"session"})
+		require.ErrorIs(t, err, loadingErr)
+		require.False(t, cmd.SilenceErrors)
+		require.Empty(t, stdout.String())
+		require.Contains(t, stderr.String(), "note: session can change session state")
+		require.False(t, json.Valid(stderr.Bytes()))
+	})
+}
+
 // writeTempJSON writes content to a temp file and returns its path.
 func writeTempJSON(t *testing.T, content string) string {
 	t.Helper()

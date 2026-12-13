@@ -1,0 +1,664 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/indexer"
+)
+
+func callFacadeThroughMiddleware(t *testing.T, srv *Server, ctx context.Context, facade string, args map[string]any) *mcp.CallToolResult {
+	t.Helper()
+	h := srv.wrapToolHandler(func(callCtx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return srv.handleFacade(callCtx, facade, req)
+	})
+	res, err := h(ctx, makeReq(facade, args))
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	return res
+}
+
+func TestExploreTaskExplicitJSONReturnsStructuredEnvelope(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	ctx := t.Context()
+
+	// 1. Facade explore(operation:"task", output:{format:"json"}).
+	facadeRes := callFacadeThroughMiddleware(t, srv, ctx, "explore", map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+		"output":    map[string]any{"format": "json"},
+	})
+	require.False(t, facadeRes.IsError, toolResultText(facadeRes))
+	require.Len(t, facadeRes.Content, 1)
+	facadeText, ok := singleTextContent(facadeRes)
+	require.True(t, ok)
+	require.True(t, json.Valid([]byte(facadeText)), "expected valid JSON, got:\n%s", facadeText)
+
+	var env exploreTaskEnvelope
+	require.NoError(t, json.Unmarshal([]byte(facadeText), &env))
+	require.Equal(t, "how does main call helper", env.Task)
+	require.NotEmpty(t, env.Files)
+	require.NotEmpty(t, env.Symbols)
+	require.Equal(t, len(env.Symbols), len(env.Targets))
+	require.NotEmpty(t, env.AnswerDraft)
+	require.Equal(t, localizationStateLocalized, env.Completion.State)
+	require.Equal(t, "task", env.Completion.Scope)
+	require.Equal(t, "continue_task", env.Completion.RequiredAction)
+	require.False(t, env.Terminal)
+	for i, row := range env.Targets {
+		require.Equal(t, i+1, row.Rank)
+		require.Equal(t, env.Symbols[i], row.ID)
+		require.NotEmpty(t, row.File)
+		require.NotEmpty(t, row.Location)
+	}
+	// Verify neighbor IDs are surfaced on targets with call edges (main <-> helper).
+	foundNeighbor := false
+	for _, row := range env.Targets {
+		if len(row.Callers) > 0 || len(row.Callees) > 0 {
+			foundNeighbor = true
+			break
+		}
+	}
+	require.True(t, foundNeighbor, "expected callers or callees on ranked targets: %+v", env.Targets)
+
+	// 2. Legacy explore(task:"...", format:"json").
+	legacyHandler := srv.wrapToolHandler(srv.handleExplore)
+	legacyRes, err := legacyHandler(ctx, makeReq("explore", map[string]any{
+		"task":   "how does main call helper",
+		"format": "json",
+	}))
+	require.NoError(t, err)
+	require.False(t, legacyRes.IsError, toolResultText(legacyRes))
+	require.Len(t, legacyRes.Content, 1)
+	legacyText, ok := singleTextContent(legacyRes)
+	require.True(t, ok)
+	var legacyEnv exploreTaskEnvelope
+	require.NoError(t, json.Unmarshal([]byte(legacyText), &legacyEnv))
+	require.Equal(t, env.Symbols, legacyEnv.Symbols)
+	require.Equal(t, localizationStateLocalized, legacyEnv.Completion.State)
+	require.False(t, legacyEnv.Terminal)
+
+	// 3. Default omitted-format explore.task remains Markdown.
+	defaultRes := callFacadeThroughMiddleware(t, srv, ctx, "explore", map[string]any{
+		"operation": "task",
+		"task":      "how does main call helper",
+	})
+	require.False(t, defaultRes.IsError)
+	defaultText, ok := singleTextContent(defaultRes)
+	require.True(t, ok)
+	require.False(t, json.Valid([]byte(defaultText)), "default explore.task must remain Markdown")
+	require.Contains(t, defaultText, "EXPLORE — ")
+	require.Contains(t, defaultText, "## Completion")
+
+	// 4. Nil-outline fallback preserves full source budget identically to nil provider.
+	targets := exploreTestTargets()
+	withoutProvider := srv.buildExploreTaskEnvelope("retry backoff", targets, exploreDefaultBudgetTokens, 0, nil, nil)
+	providerCalls := 0
+	withNilOutline := srv.buildExploreTaskEnvelope("retry backoff", targets, exploreDefaultBudgetTokens, 0, nil, func([]exploreTarget) *localizationPageOutline {
+		providerCalls++
+		return nil
+	})
+	require.Equal(t, 1, providerCalls)
+	rawWithout, err := json.Marshal(withoutProvider)
+	require.NoError(t, err)
+	rawWithNil, err := json.Marshal(withNilOutline)
+	require.NoError(t, err)
+	require.JSONEq(t, string(rawWithout), string(rawWithNil))
+}
+
+func TestExploreTaskExplicitJSONSelfFitsExplicitMaxBytes(t *testing.T) {
+	srv := &Server{}
+	longBody := "func Retry(ctx context.Context) error {\n" +
+		strings.Repeat("\t// backoff retry jitter delay logic step\n", 14) +
+		"\treturn nil\n}"
+	makeNeighbors := func(prefix string, count int) []*graph.Node {
+		out := make([]*graph.Node, 0, count)
+		for i := 0; i < count; i++ {
+			out = append(out, &graph.Node{
+				ID:       fmt.Sprintf("pkg/very/long/neighbor/path/%s_%02d.go::CallerOrCalleeLongSymbolName%02d", prefix, i, i),
+				Name:     fmt.Sprintf("%s_%02d", prefix, i),
+				Kind:     graph.KindFunction,
+				FilePath: fmt.Sprintf("pkg/very/long/neighbor/path/%s_%02d.go", prefix, i),
+			})
+		}
+		return out
+	}
+	targets := []exploreTarget{
+		{
+			node: &graph.Node{
+				ID: "retry.go::Retry", Name: "Retry", Kind: graph.KindFunction,
+				FilePath: "retry.go", StartLine: 10, EndLine: 30, Language: "go",
+			},
+			source:  longBody,
+			callers: makeNeighbors("callerA", 4),
+			callees: makeNeighbors("calleeA", 4),
+		},
+		{
+			node: &graph.Node{
+				ID: "backoff.go::Backoff", Name: "Backoff", Kind: graph.KindFunction,
+				FilePath: "backoff.go", StartLine: 5, EndLine: 25, Language: "go",
+			},
+			source:  strings.ReplaceAll(longBody, "Retry", "Backoff"),
+			callers: makeNeighbors("callerB", 4),
+			callees: makeNeighbors("calleeB", 4),
+		},
+	}
+	outlineRows := make([]localizationOutlineRow, 0, 20)
+	for i := 0; i < 20; i++ {
+		outlineRows = append(outlineRows, localizationOutlineRow{
+			Name: fmt.Sprintf("RetryDeclaration%02d", i),
+			Line: i + 1,
+			Kind: "f",
+		})
+	}
+	provider := exploreTaskOutlineProvider(func([]exploreTarget) *localizationPageOutline {
+		return &localizationPageOutline{
+			Leading: &localizationFileOutline{File: "retry.go", Declared: len(outlineRows), Rows: outlineRows, all: outlineRows},
+			Others: []*localizationFileOutline{
+				{File: "backoff.go", Declared: len(outlineRows), Rows: outlineRows, all: outlineRows, rank: 1},
+			},
+		}
+	})
+
+	fullPayload := srv.buildExploreTaskEnvelope("retry backoff", targets, exploreMaxBudgetTokens, 0, nil, provider)
+	fullBytes, err := json.Marshal(fullPayload)
+	require.NoError(t, err)
+
+	// Fit under a cap smaller than full source + outlines + neighbors, above mandatory skeleton floor.
+	skeletonOnly := srv.buildExploreTaskEnvelope("retry backoff", targets, exploreMaxBudgetTokens, 1, nil, provider)
+	skeletonBytes, err := json.Marshal(skeletonOnly)
+	require.NoError(t, err)
+	require.Less(t, len(skeletonBytes), len(fullBytes))
+
+	capBytes := len(skeletonBytes) + 120
+	require.Less(t, capBytes, len(fullBytes))
+	fitted := srv.buildExploreTaskEnvelope("retry backoff", targets, exploreMaxBudgetTokens, capBytes, nil, provider)
+	fittedBytes, err := json.Marshal(fitted)
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(fittedBytes), capBytes, "expected fitted JSON <= %d bytes, got %d:\n%s", capBytes, len(fittedBytes), string(fittedBytes))
+
+	var env exploreTaskEnvelope
+	require.NoError(t, json.Unmarshal(fittedBytes, &env))
+	require.True(t, env.Truncated)
+	require.Len(t, env.Symbols, len(targets), "symbols must never be emptied")
+	require.Len(t, env.Targets, len(targets), "len(symbols) must stay equal to len(targets)")
+	require.Equal(t, []string{"retry.go::Retry", "backoff.go::Backoff"}, env.Symbols)
+	require.NotEmpty(t, env.Files)
+	require.NotEmpty(t, env.AnswerDraft)
+
+	// Mandatory floor: even at maxBytes=1, ranked files, symbols, answer_draft, and target identity rows stay intact.
+	var floorEnv exploreTaskEnvelope
+	require.NoError(t, json.Unmarshal(skeletonBytes, &floorEnv))
+	require.Equal(t, []string{"retry.go::Retry", "backoff.go::Backoff"}, floorEnv.Symbols)
+	require.Len(t, floorEnv.Targets, 2)
+	for i, row := range floorEnv.Targets {
+		require.Equal(t, i+1, row.Rank)
+		require.NotEmpty(t, row.ID)
+		require.NotEmpty(t, row.Name)
+		require.NotEmpty(t, row.Kind)
+		require.NotEmpty(t, row.File)
+		require.Greater(t, row.Line, 0)
+		require.NotEmpty(t, row.Location)
+		require.Empty(t, row.Source)
+		require.Empty(t, row.Callers)
+		require.Empty(t, row.Callees)
+	}
+
+	// Metadata-heavy + fields-filtered case: excluded callers/callees must not displace requested source.
+	shortSourceTargets := []exploreTarget{
+		{
+			node:    targets[0].node,
+			source:  "func Retry(ctx context.Context) error { return nil }",
+			callers: makeNeighbors("heavyCaller", 12),
+			callees: makeNeighbors("heavyCallee", 12),
+		},
+	}
+	unfilteredNoCap := srv.buildExploreTaskEnvelope("Retry", shortSourceTargets, exploreMaxBudgetTokens, 0, nil, nil)
+	unfilteredRaw, err := json.Marshal(unfilteredNoCap)
+	require.NoError(t, err)
+	fields := []string{"id", "name", "source"}
+	filteredNoCap := srv.buildExploreTaskEnvelope("Retry", shortSourceTargets, exploreMaxBudgetTokens, 0, fields, nil)
+	filteredRaw, err := json.Marshal(filteredNoCap)
+	require.NoError(t, err)
+	require.Less(t, len(filteredRaw), len(unfilteredRaw))
+
+	// Choose a byte cap between filteredRaw and unfilteredRaw so unfiltered would overflow,
+	// while the fields-filtered projection fits WITH source intact.
+	midCap := len(filteredRaw) + 64
+	require.Less(t, midCap, len(unfilteredRaw))
+	filteredFitted := srv.buildExploreTaskEnvelope("Retry", shortSourceTargets, exploreMaxBudgetTokens, midCap, fields, nil)
+	filteredFittedRaw, err := json.Marshal(filteredFitted)
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(filteredFittedRaw), midCap)
+	var projected map[string]any
+	require.NoError(t, json.Unmarshal(filteredFittedRaw, &projected))
+	projTargets, ok := projected["targets"].([]any)
+	require.True(t, ok)
+	require.Len(t, projTargets, 1)
+	firstRow := projTargets[0].(map[string]any)
+	require.Contains(t, firstRow["source"], "func Retry", "excluded callers/callees must not displace requested source")
+	require.NotContains(t, firstRow, "callers")
+	require.NotContains(t, firstRow, "callees")
+}
+
+func TestExploreTaskExplicitJSONEmptyResult(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	res := callFacadeThroughMiddleware(t, srv, t.Context(), "explore", map[string]any{
+		"operation": "task",
+		"task":      "zzzzCompletelyUnmatchedSymbol99999",
+		"output":    map[string]any{"format": "json"},
+	})
+	require.False(t, res.IsError, toolResultText(res))
+	require.Len(t, res.Content, 1)
+	text, ok := singleTextContent(res)
+	require.True(t, ok)
+	require.True(t, json.Valid([]byte(text)), "expected valid JSON, got:\n%s", text)
+
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal([]byte(text), &raw))
+	require.Equal(t, []any{}, raw["files"], "empty files must serialize as [] not null")
+	require.Equal(t, []any{}, raw["symbols"], "empty symbols must serialize as [] not null")
+	require.Equal(t, []any{}, raw["targets"], "empty targets must serialize as [] not null")
+	require.Equal(t, []any{}, raw["answer_draft"], "empty answer_draft must serialize as [] not null")
+
+	var env exploreTaskEnvelope
+	require.NoError(t, json.Unmarshal([]byte(text), &env))
+	require.Equal(t, localizationStateLocalized, env.Completion.State)
+	require.Equal(t, "task", env.Completion.Scope)
+	require.False(t, env.Terminal)
+	require.Contains(t, env.Message, "No ranked symbols matched")
+}
+
+func TestExploreTaskExplicitJSONMergesViewAndWarmingRidersAsJSON(t *testing.T) {
+	t.Run("view rider merges freshness JSON", func(t *testing.T) {
+		f := newViewStackWithSibling(t)
+		ctx := WithSessionCWD(t.Context(), f.repoRoot)
+		res := callFacadeThroughMiddleware(t, f.srv, ctx, "explore", map[string]any{
+			"operation": "task",
+			"task":      "where is Work defined",
+			"view":      map[string]any{"kind": "worktree", "checkout_id": viewTestWorktree},
+			"output":    map[string]any{"format": "json"},
+		})
+		require.False(t, res.IsError, toolResultText(res))
+		require.Len(t, res.Content, 1)
+		text, ok := singleTextContent(res)
+		require.True(t, ok)
+		require.True(t, json.Valid([]byte(text)), "expected valid JSON with view rider, got:\n%s", text)
+
+		var obj map[string]any
+		require.NoError(t, json.Unmarshal([]byte(text), &obj))
+		require.Contains(t, obj, "completion")
+		require.Contains(t, obj, "symbols")
+		freshness, ok := obj["freshness"].(map[string]any)
+		require.True(t, ok, "expected structured freshness view rider in JSON payload: %s", text)
+		require.NotEmpty(t, freshness["actual_view"])
+		require.NotEmpty(t, freshness["requested_view"])
+	})
+
+	t.Run("warming rider merges warming JSON", func(t *testing.T) {
+		srv, _ := setupTestServer(t)
+		srv.readinessBroadcaster = newReadinessBroadcaster(&fakeSpecificSender{}, zap.NewNop())
+		srv.readinessBroadcaster.publish(map[string]any{"phase": "deferred_passes_all", "ready": false})
+
+		res := callFacadeThroughMiddleware(t, srv, t.Context(), "explore", map[string]any{
+			"operation": "task",
+			"task":      "how does main call helper",
+			"output":    map[string]any{"format": "json"},
+		})
+		require.False(t, res.IsError, toolResultText(res))
+		require.Len(t, res.Content, 1)
+		text, ok := singleTextContent(res)
+		require.True(t, ok)
+		require.True(t, json.Valid([]byte(text)), "expected valid JSON with warming rider, got:\n%s", text)
+
+		var obj map[string]any
+		require.NoError(t, json.Unmarshal([]byte(text), &obj))
+		require.Contains(t, obj, "completion")
+		require.Contains(t, obj, "symbols")
+		warming, ok := obj["warming"].(map[string]any)
+		require.True(t, ok, "expected structured warming object in JSON payload: %s", text)
+		require.Equal(t, true, warming["warming"])
+		require.Equal(t, "deferred_passes_all", warming["phase"])
+	})
+}
+
+func TestExplicitJSONPreservesStructuredContentAndWrapsProseOnly(t *testing.T) {
+	t.Run("tools_search surfaces StructuredContent tools array", func(t *testing.T) {
+		t.Setenv("GORTEX_LAZY_TOOLS", "1")
+		srv, _ := setupTestServer(t)
+		h := srv.wrapToolHandler(srv.handleToolsSearch)
+		res, err := h(t.Context(), makeReq(LazyToolsSearchName, map[string]any{
+			"query":  "select:get_architecture",
+			"format": "json",
+		}))
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(res))
+		require.Len(t, res.Content, 1)
+		text, ok := singleTextContent(res)
+		require.True(t, ok)
+		require.True(t, json.Valid([]byte(text)), "expected valid JSON, got:\n%s", text)
+
+		var obj map[string]any
+		require.NoError(t, json.Unmarshal([]byte(text), &obj))
+		require.NotEqual(t, "text", obj["format"], "must surface StructuredContent instead of text wrapper")
+		tools, ok := obj["tools"].([]any)
+		require.True(t, ok, "expected canonical top-level tools array: %s", text)
+		require.NotEmpty(t, tools)
+	})
+
+	t.Run("routed post-terminal localization replay retains completion JSON after view rider", func(t *testing.T) {
+		f := newViewStackWithSibling(t)
+		completion := newLocalizationCompletion(true, "PRIMARY: repo/work.go — repo/work.go::Work")
+		replayHandler := f.srv.wrapToolHandler(func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return localizationAnswerReadyResult(completion), nil
+		})
+		ctx := WithSessionCWD(t.Context(), f.repoRoot)
+		res, err := replayHandler(ctx, makeReq("explore", map[string]any{
+			"operation": "localize",
+			"task":      "where is Work",
+			"view":      map[string]any{"kind": "worktree", "checkout_id": viewTestWorktree},
+			"output":    map[string]any{"format": "json"},
+		}))
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(res))
+		require.Len(t, res.Content, 1)
+		text, ok := singleTextContent(res)
+		require.True(t, ok)
+		require.True(t, json.Valid([]byte(text)), "expected valid JSON after view rider, got:\n%s", text)
+
+		var obj map[string]any
+		require.NoError(t, json.Unmarshal([]byte(text), &obj))
+		require.Equal(t, true, obj["terminal"])
+		comp, ok := obj["completion"].(map[string]any)
+		require.True(t, ok, "expected completion JSON object: %s", text)
+		require.Equal(t, localizationStateAnswerReady, comp["state"])
+		require.Contains(t, obj, "freshness")
+	})
+
+	t.Run("prose-only analyze help wraps cleanly", func(t *testing.T) {
+		srv, _ := setupTestServer(t)
+		h := srv.wrapToolHandler(srv.handleAnalyze)
+		res, err := h(t.Context(), makeReq("analyze", map[string]any{
+			"kind":   "help",
+			"format": "json",
+		}))
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(res))
+		require.Len(t, res.Content, 1)
+		text, ok := singleTextContent(res)
+		require.True(t, ok)
+		require.True(t, json.Valid([]byte(text)), "expected wrapped JSON, got:\n%s", text)
+
+		var obj map[string]any
+		require.NoError(t, json.Unmarshal([]byte(text), &obj))
+		require.Equal(t, "analyze", obj["tool"])
+		require.Equal(t, "text", obj["format"])
+		require.NotEmpty(t, obj["text"])
+	})
+
+	t.Run("freshness-eligible prose handler wraps before freshness merge", func(t *testing.T) {
+		srv, dir := setupTestServer(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nfunc main() { helper() }\nfunc helper() {}\n// drifted\n"), 0o644))
+		h := srv.wrapToolHandler(func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText("plain prose summary for main.go"), nil
+		})
+		res, err := h(t.Context(), makeReq("read_file", map[string]any{
+			"path":   "main.go",
+			"format": "json",
+		}))
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(res))
+		require.Len(t, res.Content, 1)
+		text, ok := singleTextContent(res)
+		require.True(t, ok)
+		require.True(t, json.Valid([]byte(text)), "expected valid JSON with merged freshness, got:\n%s", text)
+
+		var obj map[string]any
+		require.NoError(t, json.Unmarshal([]byte(text), &obj))
+		require.Equal(t, "read_file", obj["tool"])
+		require.Equal(t, "text", obj["format"])
+		require.Equal(t, "plain prose summary for main.go", obj["text"])
+		require.Contains(t, obj, "freshness", "freshness must merge as structured JSON key")
+	})
+
+	t.Run("facade prose handler wraps before facade freshness merge", func(t *testing.T) {
+		srv, dir := setupTestServer(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nfunc main() { helper() }\nfunc helper() {}\n// drifted\n"), 0o644))
+
+		srv.facades.mu.Lock()
+		orig := srv.facades.captured["read_file"]
+		srv.facades.captured["read_file"] = capturedFacadeTool{
+			tool: orig.tool,
+			handler: func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return mcp.NewToolResultText("plain prose summary for main.go"), nil
+			},
+		}
+		srv.facades.mu.Unlock()
+		t.Cleanup(func() {
+			srv.facades.mu.Lock()
+			srv.facades.captured["read_file"] = orig
+			srv.facades.mu.Unlock()
+		})
+
+		const session = "facade-prose-wrap-freshness"
+		srv.NoteSessionToolPolicy(session, FacadeSurfaceVersion, "hide")
+		ctx := WithSessionID(t.Context(), session)
+
+		res := callFacadeThroughMiddleware(t, srv, ctx, "read", map[string]any{
+			"operation": "file",
+			"target":    map[string]any{"file": "main.go"},
+			"output":    map[string]any{"format": "json"},
+		})
+		require.False(t, res.IsError, toolResultText(res))
+		require.Len(t, res.Content, 1)
+		text, ok := singleTextContent(res)
+		require.True(t, ok)
+		require.True(t, json.Valid([]byte(text)), "expected valid JSON with merged facade freshness, got:\n%s", text)
+
+		var obj map[string]any
+		require.NoError(t, json.Unmarshal([]byte(text), &obj))
+		require.Equal(t, "read", obj["tool"])
+		require.Equal(t, "text", obj["format"])
+		require.Equal(t, "plain prose summary for main.go", obj["text"])
+		require.Contains(t, obj, "freshness", "facade freshness must merge as structured JSON key")
+	})
+}
+
+func TestExplicitJSONTerminalPendingRendersJSONInGCXSession(t *testing.T) {
+	selectedProjectionRegistry(t)
+	s, path, _, raw := acknowledgedCanonicalFile(t)
+	external := []byte(strings.Replace(string(raw), "func Target()", "// external version\n\nfunc Target()", 1))
+	require.NoError(t, os.WriteFile(path+".external", external, 0o600))
+	require.NoError(t, os.Rename(path+".external", path))
+	pendingFileProjections.markSuspect(path)
+
+	session := "gcx-terminal-pending-json"
+	require.NoError(t, s.ConnectSession(session, func([]byte) error { return nil }))
+	t.Cleanup(func() { s.DisconnectSession(session) })
+	ctx := s.WithClientSession(WithSessionID(t.Context(), session), session)
+	// Initialize with claude-code so the session defaults to GCX (which falls back to TOON in respondJSONOrTOON).
+	require.NotNil(t, s.MCPServer().HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"claude-code","version":"1"}}}`)))
+	s.NoteSessionClient(session, "claude-code", "1")
+	s.NoteSessionToolPolicy(session, FacadeSurfaceVersion, "hide")
+	require.Equal(t, "gcx", s.resolveSessionFormat(ctx), "fixture sanity: session default must be gcx")
+
+	watcher := &checkedPendingTierWatcher{mutationTestWatcher: mutationTestWatcher{done: make(chan indexer.MutationResult)}}
+	s.SetWatcher(watcher)
+
+	var selectedEntry *projectionEntry
+	var observationErr error
+	var calls atomic.Int32
+	s.facades.mu.RLock()
+	captured := s.facades.captured["get_file_summary"]
+	s.facades.mu.RUnlock()
+	leaf := captured.handler
+	s.facades.mu.Lock()
+	s.facades.captured["get_file_summary"] = capturedFacadeTool{
+		tool: captured.tool,
+		handler: func(call context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			result, err := leaf(call, request)
+			if err == nil && result != nil && !result.IsError && calls.Add(1) <= 2 {
+				if facts, _ := call.Value(requestProjectionFactsKey{}).(*requestProjectionFacts); facts != nil {
+					facts.mu.RLock()
+					for _, entry := range facts.entries {
+						selectedEntry = entry
+					}
+					facts.mu.RUnlock()
+				}
+				if selectedEntry != nil {
+					watcher.armed.Store(true)
+				}
+			}
+			return result, err
+		},
+	}
+	s.facades.mu.Unlock()
+
+	watcher.observe = func() {
+		if err := s.indexer.IndexFile(path); err != nil {
+			observationErr = err
+			return
+		}
+		retirement := s.canonicalProjectionRetirement(path)
+		if retirement == nil {
+			observationErr = fmt.Errorf("no canonical retirement callback")
+			return
+		}
+		retirement.run()
+	}
+
+	allowance := &projectedSourceAllowance{tool: "get_file_summary"}
+	require.True(t, allowance.claim())
+	ctx = context.WithValue(ctx, projectedSourceAllowanceKey{}, allowance)
+	ctx = context.WithValue(ctx, projectedSourceDeadlineKey{}, time.Now().Add(projectedReadBudget))
+
+	// Nested output.format="json" on the facade request (no top-level "format").
+	res := callFacadeThroughMiddleware(t, s, ctx, "read", map[string]any{
+		"operation": "summary",
+		"path":      "main.go",
+		"output":    map[string]any{"format": "json"},
+	})
+	require.NoError(t, observationErr)
+	require.False(t, res.IsError, toolResultText(res))
+	require.Len(t, res.Content, 1)
+	text, ok := singleTextContent(res)
+	require.True(t, ok)
+	require.True(t, json.Valid([]byte(text)), "expected valid JSON pending payload in GCX session, got:\n%s", text)
+
+	var obj map[string]any
+	require.NoError(t, json.Unmarshal([]byte(text), &obj))
+	require.Equal(t, false, obj["complete"])
+	freshness, ok := obj["freshness"].(map[string]any)
+	require.True(t, ok, "expected freshness map in pending JSON: %s", text)
+	require.Equal(t, "pending", freshness["graph_freshness"])
+	require.Equal(t, "external_write", freshness["file_reason"])
+}
+
+func TestExplicitJSONSeparatesDiagnosticsIntoMeta(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	h := srv.wrapToolHandler(func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if p := pendingArgGuardRider(ctx); p != nil {
+			p.text = "Note: ignored unknown option: bogus_opt"
+			p.ignored = "bogus_opt"
+		}
+		return mcp.NewToolResultJSON(map[string]any{"ok": true})
+	})
+
+	fences := []store_sqlite.BareOwnerTransition{{
+		BareOwnerObservation: store_sqlite.BareOwnerObservation{
+			Graph: store_sqlite.DedicatedGraph{GraphID: "g1", RepoPrefix: "pendingrepo", FamilyID: "fam1"},
+		},
+		Phase: store_sqlite.BareOwnerRebuilding,
+	}}
+
+	// Prime session reads up to momentumReadThreshold-1 so the next read fires momentum.
+	sessID := "sess_diag_sep_json"
+	ctx := WithSessionID(t.Context(), sessID)
+	for i := 1; i < momentumReadThreshold; i++ {
+		_, err := h(ctx, makeReq("read_file", map[string]any{"format": "json"}))
+		require.NoError(t, err)
+	}
+
+	// Threshold call with all three diagnostic riders active + explicit format:"json" in cold-facade arguments container.
+	diagCtx := withBareOwnerExclusions(withArgGuardRiderSlot(ctx), fences)
+	res, err := h(diagCtx, makeReq("read_file", map[string]any{
+		"arguments": map[string]any{"format": "json"},
+	}))
+	require.NoError(t, err)
+	require.False(t, res.IsError)
+	require.Len(t, res.Content, 1, "explicit JSON must keep a single Content block")
+	combinedText := toolResultText(res)
+	require.True(t, json.Valid([]byte(combinedText)), "toolResultText must remain valid JSON, got:\n%s", combinedText)
+
+	require.NotNil(t, res.Meta)
+	diags, ok := res.Meta.AdditionalFields["diagnostics"].([]string)
+	require.True(t, ok, "expected _meta.diagnostics []string, got: %#v", res.Meta.AdditionalFields["diagnostics"])
+	joined := strings.Join(diags, "\n")
+	require.Contains(t, joined, "bogus_opt")
+	require.Contains(t, joined, "pendingrepo")
+	require.Contains(t, joined, "Session note")
+
+	// Non-explicit-JSON call keeps the appended diagnostic text block in Content[1:].
+	nonJSONCtx := withBareOwnerExclusions(withArgGuardRiderSlot(WithSessionID(t.Context(), "sess_diag_non_json")), fences)
+	nonJSONRes, err := h(nonJSONCtx, makeReq("read_file", map[string]any{}))
+	require.NoError(t, err)
+	require.Greater(t, len(nonJSONRes.Content), 1, "non-explicit-JSON call must keep appended diagnostic blocks")
+}
+
+func TestExplicitJSONRespectsCompactPrecedence(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	const compactWire = "relations: ok\nsymbol main.go::main\n"
+	h := srv.wrapToolHandler(func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText(compactWire), nil
+	})
+
+	cases := []struct {
+		name string
+		args map[string]any
+	}{
+		{
+			name: "top-level compact",
+			args: map[string]any{"format": "json", "compact": true},
+		},
+		{
+			name: "options compact with output format json",
+			args: map[string]any{
+				"options": map[string]any{"compact": true},
+				"output":  map[string]any{"format": "json"},
+			},
+		},
+		{
+			name: "output compact with output format json",
+			args: map[string]any{
+				"output": map[string]any{"format": "json", "compact": true},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := makeReq("verify_change", tc.args)
+			require.False(t, explicitJSONRequested(req), "compact: true must override format: json")
+			res, err := h(t.Context(), req)
+			require.NoError(t, err)
+			require.False(t, res.IsError)
+			text, ok := singleTextContent(res)
+			require.True(t, ok)
+			require.Equal(t, compactWire, text, "compact text must be preserved untouched")
+			require.False(t, json.Valid([]byte(text)))
+		})
+	}
+}
