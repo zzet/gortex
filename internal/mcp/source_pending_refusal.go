@@ -16,7 +16,7 @@ import (
 // internal replay, source extraction, new allowance or successful response.
 func (s *Server) pendingSourceMiss(ctx context.Context, req mcplib.CallToolRequest, id string) *mcplib.CallToolResult {
 	name, known := s.legacyToolName(&req)
-	if ctx.Err() != nil || !known || name != "get_symbol_source" {
+	if ctx.Err() != nil || !known || (name != "get_symbol_source" && name != "batch_symbols") {
 		return nil
 	}
 	args := req.GetArguments()

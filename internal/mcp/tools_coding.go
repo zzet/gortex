@@ -1291,6 +1291,27 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError("ids is required"), nil
 	}
 
+	var files []string
+	seenFiles := make(map[string]bool, len(ids))
+	for i, id := range ids {
+		id = s.resolveSymbolID(ctx, id)
+		ids[i] = id
+		if file, _, ok := strings.Cut(id, "::"); ok && file != "" && !seenFiles[file] {
+			seenFiles[file] = true
+			files = append(files, file)
+		}
+	}
+	if len(files) > 0 {
+		var err error
+		ctx, err = s.ensureProjected(ctx, files)
+		if err != nil {
+			if errors.Is(err, errProjectedSourceMoved) {
+				return nil, err
+			}
+			return s.metadataReadError(ctx, req, err), nil
+		}
+	}
+
 	includeSource := false
 	if v, ok := req.GetArguments()["include_source"].(bool); ok {
 		includeSource = v
@@ -1308,6 +1329,30 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 		// miss — identical to a genuinely absent ID so the boundary
 		// stays opaque.
 		if node == nil || !s.nodeInSessionScope(ctx, node) {
+			if s.BulkQueryIndexesUnavailable() {
+				return bulkQueryLoadingError(), nil
+			}
+			if node != nil {
+				results = append(results, map[string]any{
+					"id":    id,
+					"error": "symbol not found",
+				})
+				continue
+			}
+			removed, err := s.removedByPendingProjection(ctx, req, id)
+			if errors.Is(err, errProjectedSourceMoved) {
+				return nil, err
+			}
+			if err != nil {
+				return s.metadataReadError(ctx, req, err), nil
+			}
+			if removed {
+				results = append(results, s.removedProjectedSymbolRow(ctx, id))
+				continue
+			}
+			if pending := s.pendingSourceMiss(ctx, req, id); pending != nil {
+				return pending, nil
+			}
 			results = append(results, map[string]any{
 				"id":    id,
 				"error": "symbol not found",
@@ -1364,7 +1409,12 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 		// Source code (optional).
 		if includeSource && node.StartLine > 0 && node.EndLine > 0 {
 			if absPath, err := s.resolveNodePath(ctx, node); err == nil {
-				if ns, err := s.readNodeSource(ctx, node, absPath); err == nil {
+				ns, err := s.readNodeSource(ctx, node, absPath)
+				if err != nil {
+					if errors.Is(err, errProjectedSourceMoved) {
+						return nil, err
+					}
+				} else {
 					source, fromLine, totalFileChars, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, contextLines)
 					entry["start_line"], entry["end_line"] = ns.startLine, ns.endLine
 					if red, did := s.maybeRedactNodeSource(node, req.GetBool("allow_secrets", false), source); did {
@@ -1396,7 +1446,9 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 	if ifNoneMatch := req.GetString("if_none_match", ""); ifNoneMatch != "" && ifNoneMatch == etag {
 		return notModifiedResult(etag), nil
 	}
-	s.recordPendingSavings(ctx, pending)
+	afterFreshSymbolAcceptance(ctx, func() {
+		s.recordPendingSavings(ctx, pending)
+	})
 	batchResult["etag"] = etag
 
 	if s.isGCX(ctx, req) {
