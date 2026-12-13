@@ -208,7 +208,11 @@ var (
 	errDependencyRevisionChanged = errors.New("indexer: dependency revision changed during resumed commit build")
 )
 
-const defaultSuspendedCommitFlightTTL = 2 * time.Minute
+const (
+	defaultSuspendedCommitFlightTTL  = 2 * time.Minute
+	defaultSuspendedCommitMaxAge     = 10 * time.Minute
+	defaultSuspendedCommitMaxResumes = 16
+)
 
 // CheckoutCoordinatorConfig is what one coordinator needs to serve one
 // automatic checkout.
@@ -224,6 +228,14 @@ type CheckoutCoordinatorConfig struct {
 	// its generation pinned across interactive lane yields; <= 0 takes
 	// defaultSuspendedCommitFlightTTL.
 	SuspendedCommitTTL time.Duration
+	// SuspendedCommitMaxAge bounds the total wall age of a suspended commit
+	// build from its first suspension across all progressing turns; <= 0 takes
+	// defaultSuspendedCommitMaxAge.
+	SuspendedCommitMaxAge time.Duration
+	// SuspendedCommitMaxResumes bounds how many resumed turns one suspended
+	// commit flight may take before being abandoned and rebuilt fresh; <= 0
+	// takes defaultSuspendedCommitMaxResumes.
+	SuspendedCommitMaxResumes int
 	// GitWork serialises the start-time racily clean index refresh behind the
 	// lifecycle's own git work (checkout_racy_index.go); nil runs it
 	// unserialised.
@@ -793,11 +805,13 @@ type CheckoutCoordinator struct {
 	// suspendedCommit holds at most one live suspended commit-layer build
 	// across interactive lane yields. Guarded by mu (never held across I/O or
 	// cycleMu); suspendedDeadline mirrors expiresAt for lock-free fast paths.
-	suspendedCommitTTL time.Duration
-	suspendedCommit    *commitBuildFlight
-	suspendedDeadline  atomic.Int64
-	suspendedExpiryWG  sync.WaitGroup
-	suspendedClosed    bool
+	suspendedCommitTTL        time.Duration
+	suspendedCommitMaxAge     time.Duration
+	suspendedCommitMaxResumes int
+	suspendedCommit           *commitBuildFlight
+	suspendedDeadline         atomic.Int64
+	suspendedExpiryWG         sync.WaitGroup
+	suspendedClosed           bool
 
 	// laneYields is how many background cycles in a row gave the build lane
 	// up to an interactive build (ViewBuildGate.NoteYieldable). Background
@@ -988,31 +1002,33 @@ func NewCheckoutCoordinator(cfg CheckoutCoordinatorConfig) (*CheckoutCoordinator
 			"indexer: freeze the index configuration for checkout %s: %w", cfg.CheckoutID, snapshotErr)
 	}
 	c := &CheckoutCoordinator{
-		checkoutID:         cfg.CheckoutID,
-		incarnation:        cfg.Incarnation,
-		suspendedCommitTTL: cfg.SuspendedCommitTTL,
-		root:               cfg.CheckoutRoot,
-		sampler:            sampler,
-		familyID:           cfg.FamilyID,
-		repoPrefix:         cfg.RepoPrefix,
-		workspaceID:        cfg.WorkspaceID,
-		projectID:          cfg.ProjectID,
-		store:              cfg.Store,
-		catalog:            cfg.Store.Catalog(),
-		builder:            cfg.Builder,
-		leases:             cfg.Leases,
-		logger:             logger,
-		gate:               cfg.Gate,
-		requestBase:        cfg.RequestBase,
-		quiet:              cfg.Debounce,
-		poll:               cfg.PollInterval,
-		retain:             cfg.Retain,
-		now:                cfg.now,
-		config:             frozen,
-		configSections:     slices.Clone(cfg.ConfigSections),
-		configHash:         checkoutConfigHash(configFingerprint, cfg.ConfigSections),
-		extractors:         cfg.Builder.extractorVersionsFingerprint(),
-		resolverVersion:    resolverVersionFingerprint(),
+		checkoutID:                cfg.CheckoutID,
+		incarnation:               cfg.Incarnation,
+		suspendedCommitTTL:        cfg.SuspendedCommitTTL,
+		suspendedCommitMaxAge:     cfg.SuspendedCommitMaxAge,
+		suspendedCommitMaxResumes: cfg.SuspendedCommitMaxResumes,
+		root:                      cfg.CheckoutRoot,
+		sampler:                   sampler,
+		familyID:                  cfg.FamilyID,
+		repoPrefix:                cfg.RepoPrefix,
+		workspaceID:               cfg.WorkspaceID,
+		projectID:                 cfg.ProjectID,
+		store:                     cfg.Store,
+		catalog:                   cfg.Store.Catalog(),
+		builder:                   cfg.Builder,
+		leases:                    cfg.Leases,
+		logger:                    logger,
+		gate:                      cfg.Gate,
+		requestBase:               cfg.RequestBase,
+		quiet:                     cfg.Debounce,
+		poll:                      cfg.PollInterval,
+		retain:                    cfg.Retain,
+		now:                       cfg.now,
+		config:                    frozen,
+		configSections:            slices.Clone(cfg.ConfigSections),
+		configHash:                checkoutConfigHash(configFingerprint, cfg.ConfigSections),
+		extractors:                cfg.Builder.extractorVersionsFingerprint(),
+		resolverVersion:           resolverVersionFingerprint(),
 
 		signal:         make(chan struct{}, 1),
 		stop:           make(chan struct{}),
@@ -3473,6 +3489,7 @@ func (c *CheckoutCoordinator) resolveCommitLayer(
 	if flight != nil {
 		prevProgress = flight.progressSeq
 		resumedGenID = flight.generationID
+		flight.resumes++
 		targetCheck := c.commitTargetCheck(targetTree)
 		ancestry := flight.ancestry
 		expectedDepRev := identity.DependencyRevision
@@ -3530,13 +3547,16 @@ func (c *CheckoutCoordinator) resolveCommitLayer(
 	viewmetrics.Observe(viewmetrics.CoordinatorBuildSeconds, time.Since(started), viewmetrics.SlotCommit)
 	if err != nil {
 		if flight != nil && isBackgroundLaneYieldCancel(ctx) && c.lifetimeContext().Err() == nil {
+			if resumedGenID > 0 && flight.generationID != resumedGenID {
+				c.deferRetire(resumedGenID, "stale suspended commit flight replaced")
+			}
 			if flight.key == "" {
 				c.parkNewSuspendedCommit(flight, identity, base)
 			} else {
 				c.reattachSuspendedCommit(flight, flight.progressSeq > prevProgress)
 			}
 			flight = nil
-		} else if flight == nil && resumedGenID > 0 {
+		} else if resumedGenID > 0 && (flight == nil || flight.generationID != resumedGenID) {
 			c.deferRetire(resumedGenID, "resumed commit flight abandoned")
 		}
 		return 0, false, err
@@ -3570,10 +3590,10 @@ func (c *CheckoutCoordinator) commitTargetCheck(targetTree string) func(context.
 		}
 		evidence := c.sampler.CaptureHeadEvidence()
 		head, err := gitstate.SampleHEAD(ctx, c.root)
-		if err != nil {
-			return err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
-		if err := ctx.Err(); err != nil {
+		if err != nil {
 			return err
 		}
 		if head.TreeOID != targetTree {
@@ -3609,6 +3629,7 @@ func (c *CheckoutCoordinator) rescheduleDependencyChanged(err error, out *Checko
 	viewmetrics.Count(viewmetrics.CoordinatorCycleTotal, viewmetrics.OutcomeRescheduled)
 	c.logger.Debug("checkout coordinator: rescheduled commit build after dependency revision changed",
 		zap.String("checkout", c.checkoutID), zap.Error(err))
+	c.InvalidateDependencyCohort("dependency revision changed during resumed commit build")
 	c.Signal("dependency revision changed during resumed commit build")
 	return true
 }
@@ -3618,6 +3639,20 @@ func (c *CheckoutCoordinator) suspendedTTL() time.Duration {
 		return c.suspendedCommitTTL
 	}
 	return defaultSuspendedCommitFlightTTL
+}
+
+func (c *CheckoutCoordinator) suspendedMaxAge() time.Duration {
+	if c.suspendedCommitMaxAge > 0 {
+		return c.suspendedCommitMaxAge
+	}
+	return defaultSuspendedCommitMaxAge
+}
+
+func (c *CheckoutCoordinator) suspendedMaxResumes() int {
+	if c.suspendedCommitMaxResumes > 0 {
+		return c.suspendedCommitMaxResumes
+	}
+	return defaultSuspendedCommitMaxResumes
 }
 
 func (c *CheckoutCoordinator) validateCheckoutOwnership(ctx context.Context) error {
@@ -3682,6 +3717,9 @@ func (c *CheckoutCoordinator) parkNewSuspendedCommit(f *commitBuildFlight, ident
 		f.key = generationIdentityKey(identity)
 		f.incarnation = c.incarnation
 		f.base = base
+		if f.hardDeadline.IsZero() {
+			f.hardDeadline = c.clock().Add(c.suspendedMaxAge())
+		}
 	}
 	c.reattachSuspendedCommit(f, true)
 }
@@ -3690,10 +3728,21 @@ func (c *CheckoutCoordinator) reattachSuspendedCommit(f *commitBuildFlight, rene
 	if f == nil {
 		return
 	}
+	now := c.clock()
+	if (!f.hardDeadline.IsZero() && !now.Before(f.hardDeadline)) || f.resumes >= c.suspendedMaxResumes() {
+		f.abandon(c.builder, context.Background(), errSuspendedCommitExpired)
+		c.deferRetire(f.generationID, "suspended commit lifetime ceiling reached")
+		return
+	}
 	if renewExpiry {
-		now := c.clock()
 		f.suspendedAt = now
-		f.expiresAt = now.Add(c.suspendedTTL())
+		exp := now.Add(c.suspendedTTL())
+		if !f.hardDeadline.IsZero() && exp.After(f.hardDeadline) {
+			exp = f.hardDeadline
+		}
+		f.expiresAt = exp
+	} else if !f.hardDeadline.IsZero() && f.expiresAt.After(f.hardDeadline) {
+		f.expiresAt = f.hardDeadline
 	}
 	var (
 		attached bool
@@ -3836,7 +3885,7 @@ func (c *CheckoutCoordinator) takeResumableCommitFlight(
 		f.abandon(c.builder, ctx, errors.New("suspended commit ancestry changed"))
 		c.deferRetire(f.generationID, "suspended commit ancestry changed")
 		return nil, nil
-	case c.clock().After(f.expiresAt):
+	case c.clock().After(f.expiresAt) || (!f.hardDeadline.IsZero() && !c.clock().Before(f.hardDeadline)) || f.resumes >= c.suspendedMaxResumes():
 		f.abandon(c.builder, ctx, errSuspendedCommitExpired)
 		c.deferRetire(f.generationID, "suspended commit flight expired")
 		return nil, nil

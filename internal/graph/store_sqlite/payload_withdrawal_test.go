@@ -291,17 +291,22 @@ func TestPayloadWithdrawalResetWaitBudgetAndSynchronousRollback(t *testing.T) {
 	require.Equal(t, withdrawalWaitBudget, d.remaining)
 	require.True(t, d.marked, "ResetWaitBudget must preserve durable fence state")
 
-	// Cancel inside withdrawRows AFTER BeginTx has opened a transaction on the
-	// pinned bulkConn (and begun executing statements), so rollback must finish
-	// synchronously under writeMu before bulkConn is reused.
+	// Cancel inside withdrawRows AFTER BeginTx and checkManagedPayloadWriteTx
+	// succeed, while a DELETE statement is executing on the pinned bulkConn:
+	// rollback must finish synchronously under writeMu leaving rows intact
+	// before bulkConn is reused.
+	edgesBeforeCancel := len(h.GetOutEdges(payloadKept))
 	beforeTx := writeTransactionsBegun.Load()
 	cancelBase, cancel := context.WithCancel(ctx)
 	defer cancel()
 	midTxCtx := &cancelAfterTxBegunCtx{Context: cancelBase, after: beforeTx, cancel: cancel}
-	midTxCtx.skip.Store(1)
+	// skip=2 skips bulk_load.go:327 and checkManagedPayloadWriteTx so cancel
+	// lands inside withdrawRows's SQL DELETE execution on bulkConn.
+	midTxCtx.skip.Store(2)
 	saved := w
 	require.ErrorIs(t, d.withdrawRows(midTxCtx, &saved, 8), context.Canceled)
 	require.Greater(t, writeTransactionsBegun.Load(), beforeTx, "withdrawRows must have started a transaction on bulkConn before rolling back")
+	require.Equal(t, edgesBeforeCancel, len(h.GetOutEdges(payloadKept)), "synchronous rollback must leave canceled DELETE slice uncommitted")
 
 	// Immediately run another slice on the same pinned bulkConn: if rollback
 	// had been asynchronous or left a dangling transaction on bulkConn, SQLite

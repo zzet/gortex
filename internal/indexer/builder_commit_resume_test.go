@@ -830,6 +830,155 @@ func Changed() { Helper(); Helper() }
 		require.True(t, out2.CommitBuilt)
 		assertGenerationArtifactsEqual(t, refF.store, refRes.CommitGenerationID, resF.store, out2.CommitGenerationID)
 	})
+
+	t.Run("mid_withdraw_rows_statement_yield_resumes_cleanly", func(t *testing.T) {
+		t.Setenv("GORTEX_SHADOW_MAX_FILES", "0")
+		midBase, midTarget := admissionTreePair(40)
+		refF := newCommitResumeFixture(t, midBase, nil)
+		builderWriteTree(t, refF.worktree, midTarget)
+		builderGit(t, refF.worktree, "add", "-A")
+		builderGit(t, refF.worktree, "commit", "-m", "mid-stmt")
+		refC := refF.newCoordinator(t, CheckoutCoordinatorConfig{Debounce: time.Hour, PollInterval: -1})
+		refOut := runOneBackgroundCycle(t, refC)
+		require.NoError(t, refOut.Err)
+		require.True(t, refOut.CommitBuilt)
+
+		resF := newCommitResumeFixture(t, midBase, nil)
+		builderWriteTree(t, resF.worktree, midTarget)
+		builderGit(t, resF.worktree, "add", "-A")
+		builderGit(t, resF.worktree, "commit", "-m", "mid-stmt")
+		resC := resF.newCoordinator(t, CheckoutCoordinatorConfig{Debounce: time.Hour, PollInterval: -1})
+
+		// Turn 1: suspend inside on-disk separation after 1 committed slice.
+		var cycleCtx context.Context
+		resC.cycleBarrier = func(ctx context.Context) { cycleCtx = ctx }
+		var waitCh <-chan time.Duration
+		var yieldedFirst atomic.Bool
+		resC.builder.withdrawalCommitted = func(*store_sqlite.Store) error {
+			if yieldedFirst.CompareAndSwap(false, true) && cycleCtx != nil {
+				waitCh = triggerInteractiveYield(cycleCtx, resF.gate)
+				return cycleCtx.Err()
+			}
+			return nil
+		}
+		out1 := runOneBackgroundCycle(t, resC)
+		if waitCh != nil {
+			require.GreaterOrEqual(t, <-waitCh, time.Duration(0))
+		}
+		resC.cycleBarrier = nil
+		resC.builder.withdrawalCommitted = nil
+		require.Equal(t, laneYieldedToInteractive, out1.YieldedTo)
+
+		resC.mu.Lock()
+		slot := resC.suspendedCommit
+		resC.suspendedCommit = nil
+		resC.suspendedDeadline.Store(0)
+		if slot != nil && slot.expiryTimer != nil {
+			slot.expiryTimer.Stop()
+			slot.expiryTimer = nil
+		}
+		resC.mu.Unlock()
+		require.NotNil(t, slot)
+		require.Equal(t, commitStageSeparating, slot.state.stage)
+		require.NotNil(t, slot.state.onDiskSep)
+		suspendedGen := slot.generationID
+		edgesBefore := len(slot.state.onDiskSep.contextWork.Edges)
+
+		// Turn 2: resume directly through BuildCommitLayer with a context that fires
+		// a real lane yield inside withdrawRows's SQL execution (after catalog/flight
+		// admission and BeginTx), verifying rollback + preservation of slot.
+		resC.describeDependencyCohort(t.Context())
+		base, err := resC.primaryBase(t.Context())
+		require.NoError(t, err)
+		targetOID := builderGit(t, resF.worktree, "rev-parse", "HEAD^{tree}")
+		view, err := resC.baseViewMaterializer().MaterializeRefView(t.Context(), base.graphID, base.generationID)
+		require.NoError(t, err)
+		defer view.Close()
+		baseReader := resC.ancestryLayerBase(view)
+
+		releaseBg, err := resF.gate.Acquire(t.Context(), ViewBuildBackground)
+		require.NoError(t, err)
+		yieldCtx, laneYield := armBackgroundLaneYield(t.Context(), resF.gate, 0)
+		stmtCtx := &fireYieldOnNthErrCtx{Context: yieldCtx, fire: laneYield.fire}
+		// Let resumeCommitBuildFlight admission + writeMu + BeginTx + managed check
+		// proceed, then fire lane yield inside withdrawRows's DELETE statement.
+		stmtCtx.remaining.Store(6)
+		var committedDuringMidYield atomic.Bool
+		resC.builder.withdrawalCommitted = func(*store_sqlite.Store) error {
+			committedDuringMidYield.Store(true)
+			return nil
+		}
+		_, _, midErr := resC.builder.BuildCommitLayer(stmtCtx, CommitLayerRequest{
+			resumeSlot:    &slot,
+			Identity:      resC.commitIdentity(base, targetOID),
+			Base:          baseReader,
+			RepoDir:       resF.worktree,
+			BaseTreeOID:   base.treeOID,
+			TargetTreeOID: targetOID,
+			RootPath:      resF.worktree,
+			RepoPrefix:    builderRepoPrefix,
+			WorkspaceID:   builderRepoPrefix,
+			ProjectID:     builderRepoPrefix,
+		})
+		resC.builder.withdrawalCommitted = nil
+		laneYield.close()
+		releaseBg()
+
+		require.ErrorIs(t, midErr, context.Canceled)
+		require.True(t, isBackgroundLaneYieldCancel(yieldCtx))
+		require.False(t, committedDuringMidYield.Load(), "canceled withdrawRows statement must roll back instead of committing")
+		require.NotNil(t, slot, "mid-withdrawRows statement yield must preserve suspended flight")
+		require.Equal(t, suspendedGen, slot.generationID)
+		require.Equal(t, edgesBefore, len(slot.state.onDiskSep.contextWork.Edges), "rolled-back slice must not advance withdrawal cursor")
+
+		// Turn 3: re-park and finish cleanly via coordinator, verifying full parity.
+		resC.reattachSuspendedCommit(slot, false)
+		out3 := runOneBackgroundCycle(t, resC)
+		require.NoError(t, out3.Err)
+		require.True(t, out3.CommitBuilt)
+		require.Equal(t, suspendedGen, out3.CommitGenerationID, "same generation must publish after mid-statement yield")
+		assertGenerationArtifactsEqual(t, refF.store, refOut.CommitGenerationID, resF.store, out3.CommitGenerationID)
+	})
+}
+
+type fireYieldOnNthErrCtx struct {
+	context.Context
+	remaining atomic.Int32
+	fire      func()
+	fired     atomic.Bool
+}
+
+func (c *fireYieldOnNthErrCtx) Err() error {
+	if c.remaining.Add(-1) < 0 && c.fired.CompareAndSwap(false, true) {
+		c.fire()
+	}
+	return c.Context.Err()
+}
+
+func TestCommitTargetCheckReturnsContextErrorOnYield(t *testing.T) {
+	baseTree, targetTree := admissionTreePair(1)
+	f := newCommitResumeFixture(t, baseTree, nil)
+	builderWriteTree(t, f.worktree, targetTree)
+	builderGit(t, f.worktree, "add", "-A")
+	builderGit(t, f.worktree, "commit", "-m", "detached-target")
+	builderGit(t, f.worktree, "checkout", "--detach", "HEAD")
+	targetOID := builderGit(t, f.worktree, "rev-parse", "HEAD^{tree}")
+
+	c := f.newCoordinator(t, CheckoutCoordinatorConfig{Debounce: time.Hour, PollInterval: -1})
+	releaseBg, err := f.gate.Acquire(t.Context(), ViewBuildBackground)
+	require.NoError(t, err)
+	defer releaseBg()
+	yieldCtx, laneYield := armBackgroundLaneYield(t.Context(), f.gate, 0)
+	defer laneYield.close()
+
+	// Allow commitTargetCheck's entry ctx.Err() check to pass (remaining=1), then
+	// fire the lane yield during SampleHEAD's git execution so SampleHEAD returns
+	// a git/detached-HEAD error while ctx.Err() is context.Canceled.
+	wrapped := &fireYieldOnNthErrCtx{Context: yieldCtx, fire: laneYield.fire}
+	wrapped.remaining.Store(1)
+	err = c.commitTargetCheck(targetOID)(wrapped)
+	require.ErrorIs(t, err, context.Canceled, "lane yield during SampleHEAD must return context.Canceled, not ErrHEADUnavailable")
+	require.True(t, isBackgroundLaneYieldCancel(yieldCtx))
 }
 
 func TestCommitBuildResumeShadowRefusedCompiler(t *testing.T) {
@@ -1184,13 +1333,22 @@ func TestCommitBuildAbandonsOnIdentityBaseDependencyAndIncarnationChange(t *test
 		require.True(t, lOut.Rescheduled && lOut.YieldedTo == laneYieldedToInteractive)
 		require.Zero(t, lc.suspendedDeadline.Load(), "mutable generation-0 base must never suspend")
 
-		// Mid-correction ancestor (PayloadInputRevision bumped before Finish):
-		// must abandon suspended flight instead of resuming.
+		// Mid-correction ancestor (PayloadInputRevision bumped before Finish)
+		// with NO analysis generation present: ReplaceSourceEdges calls
+		// bumpAnalysisViewRevision unconditionally (derivation_stamps.go:449),
+		// so both takeResumableCommitFlight and checkResumedReady must detect
+		// the partial correction even though GenerationCorrectionEpoch is unchanged.
 		f := newCommitResumeFixture(t, baseTree, nil)
+		var activeAnalysis int
+		require.NoError(t, parityOpenRaw(t, f.store).QueryRow(`SELECT COUNT(*) FROM analysis_active_generation`).Scan(&activeAnalysis))
+		require.Zero(t, activeAnalysis, "fixture must have no analysis generation present")
 		builderWriteTree(t, f.worktree, targetTree)
 		builderGit(t, f.worktree, "add", "-A")
 		builderGit(t, f.worktree, "commit", "-m", "target")
 		c, suspendedGen := suspendAtPassDone(t, f, CheckoutCoordinatorConfig{Debounce: time.Hour, PollInterval: -1})
+
+		epochBefore := f.store.GenerationCorrectionEpoch(f.baseGen)
+		revBefore := f.store.AtGeneration(f.baseGen).PayloadInputRevision()
 
 		// Start a DerivedCorrection chunk on baseGen WITHOUT calling Finish yet:
 		// ReplaceSourceEdges bumps analysisViewRevision (PayloadInputRevision) while
@@ -1203,6 +1361,8 @@ func TestCommitBuildAbandonsOnIdentityBaseDependencyAndIncarnationChange(t *test
 		require.NoError(t, corr.ReplaceSourceEdges(t.Context(), []string{"mid_corr.go::Src"}, []*graph.Edge{
 			{From: "mid_corr.go::Src", To: "mid_corr.go::Src", Kind: graph.EdgeAccessesField, FilePath: "mid_corr.go", Line: 1},
 		}, nil))
+		require.Equal(t, epochBefore, f.store.GenerationCorrectionEpoch(f.baseGen), "epoch stays unchanged before Finish")
+		require.NotEqual(t, revBefore, f.store.AtGeneration(f.baseGen).PayloadInputRevision(), "PayloadInputRevision must advance without any analysis generation")
 
 		out := runOneBackgroundCycle(t, c)
 		require.NoError(t, out.Err)
@@ -1211,6 +1371,38 @@ func TestCommitBuildAbandonsOnIdentityBaseDependencyAndIncarnationChange(t *test
 		gRow, ok := f.generation(suspendedGen)
 		require.True(t, ok && gRow.State == store_sqlite.ViewGenerationFailed)
 		require.False(t, f.store.PayloadBuildFlightActive(suspendedGen))
+
+		// Also verify checkResumedReady catches a no-analysis mid-resumed-turn correction chunk.
+		builderWriteFile(t, f.worktree, "mid_corr_resumed.go", "package fixture\nfunc MidCorrResumed() {}\n")
+		builderGit(t, f.worktree, "add", "-A")
+		builderGit(t, f.worktree, "commit", "-m", "target2")
+		var yMid atomic.Bool
+		c.builder.commitStageReached = func(ctx context.Context, stage commitBuildStage) {
+			if stage == commitStagePassDone && yMid.CompareAndSwap(false, true) {
+				triggerInteractiveYield(ctx, f.gate)
+			}
+		}
+		require.True(t, runOneBackgroundCycle(t, c).YieldedTo == laneYieldedToInteractive)
+		c.mu.Lock()
+		suspendedGen2 := c.suspendedCommit.generationID
+		c.mu.Unlock()
+
+		var injectedMidResume atomic.Bool
+		c.builder.commitStageReached = func(_ context.Context, stage commitBuildStage) {
+			if stage == commitStageMetadataWritten && injectedMidResume.CompareAndSwap(false, true) {
+				require.NoError(t, corr.ReplaceSourceEdges(context.Background(), []string{"mid_corr2.go::Src"}, []*graph.Edge{
+					{From: "mid_corr2.go::Src", To: "mid_corr2.go::Src", Kind: graph.EdgeAccessesField, FilePath: "mid_corr2.go", Line: 2},
+				}, nil))
+			}
+		}
+		resOut := runOneBackgroundCycle(t, c)
+		c.builder.commitStageReached = nil
+		require.True(t, injectedMidResume.Load())
+		require.NoError(t, resOut.Err)
+		require.True(t, resOut.Rescheduled, "mid-resumed-turn ancestor correction must reschedule cleanly")
+		gRow2, ok := f.generation(suspendedGen2)
+		require.True(t, ok && gRow2.State == store_sqlite.ViewGenerationFailed)
+		require.False(t, f.store.PayloadBuildFlightActive(suspendedGen2))
 	})
 }
 
@@ -1445,6 +1637,197 @@ func TestCommitBuildRemovalExpiryAndOrphanRecovery(t *testing.T) {
 		require.NotEqual(t, gen3, outExp.CommitGenerationID)
 		g3Row, ok := f2.generation(gen3)
 		require.True(t, ok && g3Row.State == store_sqlite.ViewGenerationFailed)
+	})
+
+	t.Run("one_slice_per_turn_hits_max_resumes_and_max_age_ceilings", func(t *testing.T) {
+		// Part A: MaxResumes hard ceiling under steady 1-slice-per-turn progress.
+		largeBase, largeTarget := admissionTreePair(80)
+		fA := newCommitResumeFixture(t, largeBase, nil)
+		builderWriteTree(t, fA.worktree, largeTarget)
+		builderGit(t, fA.worktree, "add", "-A")
+		builderGit(t, fA.worktree, "commit", "-m", "large-target")
+
+		cA := fA.newCoordinator(t, CheckoutCoordinatorConfig{
+			Debounce:                  time.Hour,
+			PollInterval:              -1,
+			SuspendedCommitTTL:        time.Hour,
+			SuspendedCommitMaxAge:     time.Hour,
+			SuspendedCommitMaxResumes: 2,
+		})
+		var cycleCtxA context.Context
+		cA.cycleBarrier = func(ctx context.Context) { cycleCtxA = ctx }
+		var waitChA <-chan time.Duration
+		var slicesA atomic.Int32
+		cA.builder.withdrawalCommitted = func(*store_sqlite.Store) error {
+			slicesA.Add(1)
+			if cycleCtxA != nil {
+				waitChA = triggerInteractiveYield(cycleCtxA, fA.gate)
+				return cycleCtxA.Err()
+			}
+			return nil
+		}
+
+		// Turn 1 (fresh): commits 1 slice and suspends (resumes=0).
+		require.Equal(t, laneYieldedToInteractive, runOneBackgroundCycle(t, cA).YieldedTo)
+		if waitChA != nil {
+			require.GreaterOrEqual(t, <-waitChA, time.Duration(0))
+			waitChA = nil
+		}
+		cA.mu.Lock()
+		require.NotNil(t, cA.suspendedCommit)
+		genA := cA.suspendedCommit.generationID
+		cA.mu.Unlock()
+
+		// Turn 2 (resume #1 < 2): commits 1 slice, yields, stays parked.
+		require.Equal(t, laneYieldedToInteractive, runOneBackgroundCycle(t, cA).YieldedTo)
+		if waitChA != nil {
+			require.GreaterOrEqual(t, <-waitChA, time.Duration(0))
+			waitChA = nil
+		}
+		require.NotZero(t, cA.suspendedDeadline.Load(), "resume #1 below ceiling must remain parked")
+
+		// Turn 3 (resume #2 == MaxResumes): commits 1 slice, yields -> hits ceiling -> abandoned & queued for retire!
+		require.Equal(t, laneYieldedToInteractive, runOneBackgroundCycle(t, cA).YieldedTo)
+		if waitChA != nil {
+			require.GreaterOrEqual(t, <-waitChA, time.Duration(0))
+			waitChA = nil
+		}
+		require.GreaterOrEqual(t, slicesA.Load(), int32(3), "must have driven at least 3 single-slice turns")
+		require.Zero(t, cA.suspendedDeadline.Load(), "hitting MaxResumes ceiling must abandon flight")
+		require.False(t, fA.store.PayloadBuildFlightActive(genA))
+		gARow, ok := fA.generation(genA)
+		require.True(t, ok && gARow.State == store_sqlite.ViewGenerationFailed)
+		cA.mu.Lock()
+		_, queuedA := cA.backlog[genA]
+		cA.mu.Unlock()
+		require.True(t, queuedA, "abandoned flight at ceiling must be queued for retirement")
+
+		// Turn 4 (uninterrupted): rebuilds fresh generation and publishes cleanly.
+		cA.builder.withdrawalCommitted = nil
+		cA.cycleBarrier = nil
+		outA := runOneBackgroundCycle(t, cA)
+		require.NoError(t, outA.Err)
+		require.True(t, outA.CommitBuilt)
+		require.NotEqual(t, genA, outA.CommitGenerationID)
+
+		// Part B: MaxAge hard total-age ceiling under steady 1-slice-per-turn progress.
+		var muB sync.Mutex
+		nowB := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+		clockB := func() time.Time { muB.Lock(); defer muB.Unlock(); return nowB }
+		advanceB := func(d time.Duration) { muB.Lock(); nowB = nowB.Add(d); muB.Unlock() }
+
+		fB := newCommitResumeFixture(t, largeBase, nil)
+		builderWriteTree(t, fB.worktree, largeTarget)
+		builderGit(t, fB.worktree, "add", "-A")
+		builderGit(t, fB.worktree, "commit", "-m", "large-target-b")
+		cB := fB.newCoordinator(t, CheckoutCoordinatorConfig{
+			Debounce:                  time.Hour,
+			PollInterval:              -1,
+			SuspendedCommitTTL:        100 * time.Millisecond,
+			SuspendedCommitMaxAge:     180 * time.Millisecond,
+			SuspendedCommitMaxResumes: 100,
+			now:                       clockB,
+		})
+		var cycleCtxB context.Context
+		cB.cycleBarrier = func(ctx context.Context) { cycleCtxB = ctx }
+		var waitChB <-chan time.Duration
+		cB.builder.withdrawalCommitted = func(*store_sqlite.Store) error {
+			if cycleCtxB != nil {
+				waitChB = triggerInteractiveYield(cycleCtxB, fB.gate)
+				return cycleCtxB.Err()
+			}
+			return nil
+		}
+
+		// t=0: fresh build suspends (hardDeadline=180ms, expiresAt=100ms).
+		require.Equal(t, laneYieldedToInteractive, runOneBackgroundCycle(t, cB).YieldedTo)
+		if waitChB != nil {
+			require.GreaterOrEqual(t, <-waitChB, time.Duration(0))
+			waitChB = nil
+		}
+		cB.mu.Lock()
+		genB := cB.suspendedCommit.generationID
+		hardB := cB.suspendedCommit.hardDeadline
+		cB.mu.Unlock()
+
+		// t=70ms (<100ms idle): progresses 1 slice -> renews expiresAt to 170ms (<=180ms).
+		advanceB(70 * time.Millisecond)
+		require.Equal(t, laneYieldedToInteractive, runOneBackgroundCycle(t, cB).YieldedTo)
+		if waitChB != nil {
+			require.GreaterOrEqual(t, <-waitChB, time.Duration(0))
+			waitChB = nil
+		}
+
+		// t=140ms (<100ms idle): progresses 1 slice -> expiresAt clamped to hardDeadline (180ms).
+		advanceB(70 * time.Millisecond)
+		require.Equal(t, laneYieldedToInteractive, runOneBackgroundCycle(t, cB).YieldedTo)
+		if waitChB != nil {
+			require.GreaterOrEqual(t, <-waitChB, time.Duration(0))
+			waitChB = nil
+		}
+		cB.mu.Lock()
+		require.NotNil(t, cB.suspendedCommit)
+		require.Equal(t, hardB, cB.suspendedCommit.expiresAt, "renewed expiry must clamp to hardDeadline")
+		cB.mu.Unlock()
+
+		// t=190ms (idle gap only 50ms < 100ms TTL, but total age 190ms > 180ms MaxAge!):
+		// must abandon genB and rebuild fresh.
+		advanceB(50 * time.Millisecond)
+		cB.builder.withdrawalCommitted = nil
+		cB.cycleBarrier = nil
+		outB := runOneBackgroundCycle(t, cB)
+		require.NoError(t, outB.Err)
+		require.True(t, outB.CommitBuilt)
+		require.NotEqual(t, genB, outB.CommitGenerationID, "total age past MaxAge must abandon and rebuild")
+		gBRow, ok := fB.generation(genB)
+		require.True(t, ok && gBRow.State == store_sqlite.ViewGenerationFailed)
+	})
+
+	t.Run("fallback_fresh_then_yield_retires_stale_flight", func(t *testing.T) {
+		f := newCommitResumeFixture(t, baseTree, nil)
+		builderWriteTree(t, f.worktree, targetTree)
+		builderGit(t, f.worktree, "add", "-A")
+		builderGit(t, f.worktree, "commit", "-m", "target")
+		c := f.newCoordinator(t, CheckoutCoordinatorConfig{Debounce: time.Hour, PollInterval: -1})
+		var yieldedFirst atomic.Bool
+		c.builder.commitStageReached = func(ctx context.Context, stage commitBuildStage) {
+			if stage == commitStagePassDone && yieldedFirst.CompareAndSwap(false, true) {
+				triggerInteractiveYield(ctx, f.gate)
+			}
+		}
+		require.Equal(t, laneYieldedToInteractive, runOneBackgroundCycle(t, c).YieldedTo)
+		c.builder.commitStageReached = nil
+		c.mu.Lock()
+		require.NotNil(t, c.suspendedCommit)
+		staleGen := c.suspendedCommit.generationID
+		c.mu.Unlock()
+
+		// Force the suspended generation out of building so resumeCommitBuildFlight
+		// abandons it and falls back to a fresh build in the same turn.
+		require.NoError(t, f.catalog.FailViewGeneration(t.Context(), staleGen, "external stale test", store_sqlite.ViewGenerationBuilding))
+
+		// Yield the fallback fresh build at commitStagePassDone so resolveCommitLayer
+		// takes the park branch with a new generationID != staleGen.
+		var yieldedFresh atomic.Bool
+		c.builder.commitStageReached = func(ctx context.Context, stage commitBuildStage) {
+			if stage == commitStagePassDone && yieldedFresh.CompareAndSwap(false, true) {
+				triggerInteractiveYield(ctx, f.gate)
+			}
+		}
+		out := runOneBackgroundCycle(t, c)
+		c.builder.commitStageReached = nil
+		require.Equal(t, laneYieldedToInteractive, out.YieldedTo)
+		require.True(t, yieldedFresh.Load())
+
+		c.mu.Lock()
+		require.NotNil(t, c.suspendedCommit)
+		freshGen := c.suspendedCommit.generationID
+		_, staleQueued := c.backlog[staleGen]
+		c.mu.Unlock()
+		require.NotEqual(t, staleGen, freshGen)
+		require.True(t, staleQueued, "stale resumed generation must be queued for retirement even when fallback fresh build yields")
+		require.False(t, f.store.PayloadBuildFlightActive(staleGen))
+		require.Equal(t, 1, c.SweepRetirements(t.Context()), "stale generation must be collected by retirement sweep")
 	})
 
 	t.Run("pre_withdrawal_orphaned_reservation_crash_recovery", func(t *testing.T) {

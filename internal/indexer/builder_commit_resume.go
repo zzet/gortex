@@ -95,7 +95,9 @@ type commitBuildFlight struct {
 	flight                 *store_sqlite.PayloadBuildFlight
 	state                  commitBuildState
 	progressSeq            uint64
+	resumes                int
 	suspendedAt, expiresAt time.Time
+	hardDeadline           time.Time
 	expiryTimer            *time.Timer
 	abandoned              atomic.Bool
 }
