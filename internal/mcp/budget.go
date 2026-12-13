@@ -2,9 +2,11 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 
@@ -25,7 +27,7 @@ const avgBytesPerToken = respbudget.AvgBytesPerToken
 // tokenBudgetParamDescription is the canonical description string
 // for the `max_tokens` parameter wired onto every list-shaped tool.
 // Centralised so the wording stays consistent across the registry.
-const tokenBudgetParamDescription = "Cap the marshaled response at approximately this many tokens (3.5 bytes/token heuristic; composable with max_bytes — tighter wins). Use when you have a token budget instead of a byte budget. Omit for no cap; pass 0 to opt out explicitly."
+const tokenBudgetParamDescription = "Cap response tokens. Tighter of max_tokens/max_bytes wins (~3.5 bytes/token); 0 opts out."
 
 // tokensToBytes converts a token budget into a byte cap; see
 // respbudget.TokensToBytes for the ratio's calibration notes.
@@ -378,6 +380,10 @@ func resolveBudgetSource(req mcp.CallToolRequest) (budgetSource, int) {
 // Best-effort: payload that isn't a map[string]any is returned
 // untouched (no shape to decorate).
 func decorateTokenBudgetJSON(payload any, req mcp.CallToolRequest) any {
+	return decorateTokenBudgetJSONWithContext(context.Background(), payload, req)
+}
+
+func decorateTokenBudgetJSONWithContext(ctx context.Context, payload any, req mcp.CallToolRequest) any {
 	if payload == nil {
 		return payload
 	}
@@ -390,7 +396,13 @@ func decorateTokenBudgetJSON(payload any, req mcp.CallToolRequest) any {
 	if !hasFlag || !flag {
 		return payload
 	}
-	source, value := resolveBudgetSource(req)
+	var source budgetSource
+	var value int
+	if tb, reserved := ctx.Value(toolFreshnessBudgetKey{}).(toolFreshnessBudget); reserved {
+		source, value = tb.source, tb.sourceVal
+	} else {
+		source, value = resolveBudgetSource(req)
+	}
 	if source == budgetSourceTokens && value > 0 {
 		m["_max_tokens"] = value
 		m["_truncated_by_tokens"] = true
@@ -552,9 +564,9 @@ func applyDegradationObserved(payload any, shape DegradeShape, maxBytes int, ret
 			generic[k] = arr
 		}
 		if stripped {
+			generic[budgetTruncatedKey] = true
+			generic["_meta_stripped"] = shape.MetaStrip
 			if size, _ := json.Marshal(generic); len(size) <= maxBytes {
-				generic[budgetTruncatedKey] = true
-				generic["_meta_stripped"] = shape.MetaStrip
 				return generic, true
 			}
 		}
@@ -595,6 +607,9 @@ func applyDegradationObserved(payload any, shape DegradeShape, maxBytes int, ret
 					}
 				}
 				if droppedCount > 0 {
+					if retain != nil && len(kept) == 0 && originalLen > 0 {
+						continue
+					}
 					generic[k] = kept
 					if retain != nil {
 						retain(k, keptPositions)
@@ -604,10 +619,11 @@ func applyDegradationObserved(payload any, shape DegradeShape, maxBytes int, ret
 					anyDropped = true
 				}
 			}
-			_ = anyDropped
-			if size, _ := json.Marshal(generic); len(size) <= maxBytes {
+			if anyDropped {
 				generic[budgetTruncatedKey] = true
-				return generic, true
+				if size, _ := json.Marshal(generic); len(size) <= maxBytes {
+					return generic, true
+				}
 			}
 		}
 	}
@@ -622,10 +638,18 @@ func applyDegradationObserved(payload any, shape DegradeShape, maxBytes int, ret
 // the encoding later without breaking callers as long as we keep the
 // "round-trip what the server gave you" contract.
 func encodeCursor(offset int) string {
+	return encodeTaggedCursor(offset, "")
+}
+
+func encodeTaggedCursor(offset int, tag string) string {
 	if offset <= 0 {
 		return ""
 	}
-	raw, err := json.Marshal(map[string]any{"offset": offset})
+	payload := map[string]any{"offset": offset}
+	if tag != "" {
+		payload["sig"] = tag
+	}
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return ""
 	}
@@ -637,23 +661,208 @@ func encodeCursor(offset int) string {
 // rather than failing the call — defensive against agents that might
 // reuse stale cursors after a server restart.
 func decodeCursor(cursor string) int {
+	offset, _ := decodeTaggedCursor(cursor)
+	return offset
+}
+
+func decodeTaggedCursor(cursor string) (int, string) {
 	if cursor == "" {
-		return 0
+		return 0, ""
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(cursor)
 	if err != nil {
-		return 0
+		return 0, ""
 	}
 	var p struct {
-		Offset int `json:"offset"`
+		Offset int    `json:"offset"`
+		Sig    string `json:"sig"`
 	}
 	if err := json.Unmarshal(raw, &p); err != nil {
-		return 0
+		return 0, ""
 	}
 	if p.Offset < 0 {
-		return 0
+		return 0, ""
 	}
-	return p.Offset
+	return p.Offset, p.Sig
+}
+
+func payloadWireSize(payload any, asTOON bool) (int, error) {
+	if asTOON {
+		return checkoutOverviewTOONSize(payload)
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return 0, err
+	}
+	return len(encoded), nil
+}
+
+func offsetCursorListKey(ctx context.Context, req mcp.CallToolRequest) string {
+	switch req.Params.Name {
+	case "winnow_symbols":
+		return "results"
+	case "prefetch_context":
+		return "candidates"
+	case "search_symbols":
+		if symbolBudgetRetainer(ctx, req) == nil {
+			if _, isV2 := parseSymbolCursor(req.GetString("cursor", "")); !isV2 {
+				return "results"
+			}
+		}
+		return ""
+	default:
+		return ""
+	}
+}
+
+// fitOffsetPaginatedPayload performs renderer-aware prefix fitting for
+// offset-paginated list tools in a single pass, keeping MetaStrip and
+// reconciling next_cursor / truncated / token decoration without interior tier
+// drops.
+func fitOffsetPaginatedPayload(ctx context.Context, payload any, req mcp.CallToolRequest, listKey string, offset, maxBytes int, metaStrip []string, decorate, asTOON bool) (any, bool) {
+	if maxBytes <= 0 || payload == nil {
+		return payload, false
+	}
+	if sz, err := payloadWireSize(payload, asTOON); err == nil && sz <= maxBytes {
+		return payload, false
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return payload, false
+	}
+	var generic map[string]any
+	if err := json.Unmarshal(raw, &generic); err != nil || generic == nil {
+		return payload, false
+	}
+	origSlice, ok := generic[listKey].([]any)
+	if !ok {
+		return payload, false
+	}
+	origLen := len(origSlice)
+	origNextCursor, hasOrigNextCursor := generic["next_cursor"]
+	origTruncated, hasOrigTruncated := generic["truncated"]
+	cursorTag := ""
+	if generic["source_evidence"] != nil {
+		cursorTag = "source"
+	} else if nextStr, ok := origNextCursor.(string); ok {
+		if _, tag := decodeTaggedCursor(nextStr); tag == "source" {
+			cursorTag = "source"
+		}
+	}
+
+	// Step 1: optional MetaStrip before dropping any rows.
+	if len(metaStrip) > 0 && origLen > 0 {
+		stripped := false
+		for i, row := range origSlice {
+			rowMap, ok := row.(map[string]any)
+			if !ok {
+				continue
+			}
+			for _, ms := range metaStrip {
+				if _, has := rowMap[ms]; has {
+					delete(rowMap, ms)
+					stripped = true
+				}
+			}
+			origSlice[i] = rowMap
+		}
+		generic[listKey] = origSlice
+		if stripped {
+			generic[budgetTruncatedKey] = true
+			generic["_meta_stripped"] = metaStrip
+			if decorate {
+				decorateTokenBudgetJSONWithContext(ctx, generic, req)
+			}
+			if sz, err := payloadWireSize(generic, asTOON); err == nil && sz <= maxBytes {
+				return generic, true
+			}
+		}
+	}
+
+	applyCandidate := func(rows []any, k int) {
+		if k == 0 {
+			generic[listKey] = []any{}
+		} else {
+			generic[listKey] = rows[:k]
+		}
+		generic[budgetTruncatedKey] = true
+		generic["_max_returned_"+listKey] = k
+		generic["_original_count_"+listKey] = origLen
+		switch {
+		case k == 0:
+			delete(generic, "next_cursor")
+			if origLen > 0 {
+				generic["truncated"] = true
+			} else if hasOrigTruncated {
+				generic["truncated"] = origTruncated
+			}
+		case k < origLen:
+			generic["next_cursor"] = encodeTaggedCursor(offset+k, cursorTag)
+			generic["truncated"] = true
+		default:
+			if hasOrigNextCursor {
+				generic["next_cursor"] = origNextCursor
+			} else {
+				delete(generic, "next_cursor")
+			}
+			if hasOrigTruncated {
+				generic["truncated"] = origTruncated
+			} else {
+				delete(generic, "truncated")
+			}
+		}
+		if decorate {
+			decorateTokenBudgetJSONWithContext(ctx, generic, req)
+		}
+	}
+
+	searchPrefix := func(rows []any) int {
+		lo, hi := 0, len(rows)
+		best := 0
+		for lo <= hi {
+			mid := lo + (hi-lo)/2
+			applyCandidate(rows, mid)
+			if sz, err := payloadWireSize(generic, asTOON); err == nil && sz <= maxBytes {
+				best = mid
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		applyCandidate(rows, best)
+		return best
+	}
+
+	// Step 2: single renderer-aware prefix binary search.
+	best := searchPrefix(origSlice)
+
+	// Step 2b: prefetch_context oversized-source fallback before zero-row floor.
+	if best == 0 && origLen > 0 && req.Params.Name == "prefetch_context" {
+		hasSource := false
+		noSource := make([]any, origLen)
+		for i, row := range origSlice {
+			if rowMap, ok := row.(map[string]any); ok {
+				if _, has := rowMap["source"]; has {
+					hasSource = true
+					cloned := maps.Clone(rowMap)
+					delete(cloned, "source")
+					noSource[i] = cloned
+					continue
+				}
+			}
+			noSource[i] = row
+		}
+		if hasSource {
+			generic["source_omitted"] = true
+			applyCandidate(noSource, origLen)
+			if sz, err := payloadWireSize(generic, asTOON); err == nil && sz <= maxBytes {
+				return generic, true
+			}
+			searchPrefix(noSource)
+		}
+	}
+
+	return generic, true
 }
 
 // applyOffsetLimit slices a generic []any according to offset/limit

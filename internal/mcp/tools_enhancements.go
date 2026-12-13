@@ -3,6 +3,8 @@ package mcp
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -172,7 +174,7 @@ func (s *Server) registerEnhancementTools() {
 			mcp.WithString("fields", mcp.Description("Comma-separated list of fields to keep on each result (e.g. \"id,score,fan_in\").")),
 			mcp.WithBoolean("compact", mcp.Description("One-line-per-result text output")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
-			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed; truncation metadata rides on the response. Omit for no cap.")),
+			mcp.WithNumber("max_tokens", mcp.Description(tokenBudgetParamDescription)),
 			mcp.WithString("repo", mcp.Description("Filter results to a specific repository prefix")),
 			mcp.WithString("project", mcp.Description("Filter results to repositories in a specific project")),
 			mcp.WithString("ref", mcp.Description("Filter results to repositories with a specific reference tag")),
@@ -198,7 +200,12 @@ func (s *Server) registerEnhancementTools() {
 			mcp.WithDescription("Returns graph-enriched context for symbols affected by a git diff: source, callers, callees, community, processes, and per-file risk."),
 			mcp.WithString("scope", mcp.Description("unstaged (default), staged, all, or compare")),
 			mcp.WithString("base_ref", mcp.Description("Branch/commit for compare scope (default: main)")),
+			mcp.WithString("cursor", mcp.Description("Opaque pagination cursor from a previous `next_cursor` to fetch the next page.")),
+			mcp.WithString("fields", mcp.Description("Comma-separated list of fields to keep on each file group (e.g. \"file_path,risk\").")),
 			mcp.WithBoolean("compact", mcp.Description("One-line-per-symbol condensed output")),
+			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
+			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed; truncation metadata rides on the response. Omit for no cap.")),
+			mcp.WithNumber("max_tokens", mcp.Description(tokenBudgetParamDescription)),
 			mcp.WithString("repo", mcp.Description("Repository prefix or path (multi-repo mode); defaults to the lone tracked repo or the session's cwd-bound repo")),
 		),
 		s.handleDiffContext,
@@ -622,9 +629,12 @@ func (s *Server) handlePrefetchContext(ctx context.Context, req mcp.CallToolRequ
 		})
 	}
 
-	// Sort by confidence descending
+	// Sort by confidence descending, with deterministic ID tie-breaking.
 	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].Confidence > candidates[j].Confidence
+		if candidates[i].Confidence != candidates[j].Confidence {
+			return candidates[i].Confidence > candidates[j].Confidence
+		}
+		return candidates[i].ID < candidates[j].ID
 	})
 
 	// Default page size 10, capped at totalCount. The cursor opens the
@@ -684,9 +694,6 @@ func (s *Server) handlePrefetchContext(ctx context.Context, req mcp.CallToolRequ
 	}
 	if nextCursor != "" {
 		result["next_cursor"] = nextCursor
-	}
-	if s.isTOON(ctx, req) {
-		return returnTOON(result)
 	}
 	return s.respondJSONOrTOON(ctx, req, result)
 }
@@ -3076,9 +3083,117 @@ type diffSymbolInfo struct {
 	Processes []string `json:"processes,omitempty"`
 }
 
+type diffSymbolRef struct {
+	cs   analysis.ChangedSymbol
+	node *graph.Node
+}
+
+type diffFileRefGroup struct {
+	filePath string
+	risk     string
+	refs     []diffSymbolRef
+}
+
+func diffOrderFingerprint(groups []diffFileRefGroup) string {
+	h := sha256.New()
+	for _, g := range groups {
+		_, _ = h.Write([]byte(g.filePath))
+		_, _ = h.Write([]byte{0})
+		for _, ref := range g.refs {
+			_, _ = h.Write([]byte(ref.cs.ID))
+			_, _ = h.Write([]byte{0})
+		}
+		_, _ = h.Write([]byte{'\n'})
+	}
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:8])
+}
+
+func buildDiffContextPayload(groups []diffFileGroup, keptSymbols, totalSymbols, totalFiles, offset int, orderSig string, complete, sourceOmitted, budgetTruncated bool) map[string]any {
+	if groups == nil {
+		groups = []diffFileGroup{}
+	}
+	payload := map[string]any{
+		"files":         groups,
+		"total_symbols": totalSymbols,
+		"total_files":   totalFiles,
+		"truncated":     (offset + keptSymbols) < totalSymbols,
+		"complete":      complete,
+	}
+	if sourceOmitted {
+		payload["source_omitted"] = true
+	}
+	if budgetTruncated {
+		payload[budgetTruncatedKey] = true
+	}
+	if keptSymbols > 0 && offset+keptSymbols < totalSymbols {
+		payload["next_cursor"] = encodeTaggedCursor(offset+keptSymbols, orderSig)
+	}
+	return payload
+}
+
+func stripDiffSources(groups []diffFileGroup, keepSource int) []diffFileGroup {
+	out := make([]diffFileGroup, len(groups))
+	seen := 0
+	for i, g := range groups {
+		syms := make([]diffSymbolInfo, len(g.Symbols))
+		for j, sym := range g.Symbols {
+			if seen >= keepSource {
+				sym.Source = ""
+			}
+			syms[j] = sym
+			seen++
+		}
+		out[i] = diffFileGroup{FilePath: g.FilePath, Risk: g.Risk, Symbols: syms}
+	}
+	return out
+}
+
+func stripDiffEnrichment(groups []diffFileGroup) []diffFileGroup {
+	out := make([]diffFileGroup, len(groups))
+	for i, g := range groups {
+		syms := make([]diffSymbolInfo, len(g.Symbols))
+		for j, sym := range g.Symbols {
+			syms[j] = diffSymbolInfo{
+				ID:        sym.ID,
+				Name:      sym.Name,
+				Kind:      sym.Kind,
+				StartLine: sym.StartLine,
+			}
+		}
+		out[i] = diffFileGroup{FilePath: g.FilePath, Risk: g.Risk, Symbols: syms}
+	}
+	return out
+}
+
+func sliceDiffGroups(groups []diffFileGroup, keepSymbols int) []diffFileGroup {
+	if keepSymbols <= 0 {
+		return []diffFileGroup{}
+	}
+	out := make([]diffFileGroup, 0, len(groups))
+	remaining := keepSymbols
+	for _, g := range groups {
+		if remaining <= 0 {
+			break
+		}
+		if len(g.Symbols) == 0 {
+			continue
+		}
+		take := min(len(g.Symbols), remaining)
+		out = append(out, diffFileGroup{
+			FilePath: g.FilePath,
+			Risk:     g.Risk,
+			Symbols:  g.Symbols[:take],
+		})
+		remaining -= take
+	}
+	return out
+}
+
 func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	scope := req.GetString("scope", "unstaged")
 	baseRef := req.GetString("base_ref", "main")
+	offset, cursorSig := decodeTaggedCursor(req.GetString("cursor", ""))
 
 	// Resolve the working tree: explicit repo selector, lone tracked repo,
 	// the session's cwd-bound repo, then its sole contained repo. "." is
@@ -3095,98 +3210,50 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	}
 
 	if len(diff.ChangedSymbols) == 0 {
+		if cursorSig != "" {
+			return mcp.NewToolResultError("diff_context cursor invalidated: diff has no changed symbols; restart without cursor"), nil
+		}
 		return s.respondJSONOrTOON(ctx, req, map[string]any{
 			"files":   []any{},
 			"message": "no changes detected",
 		})
 	}
 
-	ids := make([]string, 0, len(diff.ChangedSymbols))
-	for _, cs := range diff.ChangedSymbols {
-		ids = append(ids, cs.ID)
-	}
-	communities, processes, err := s.analysisMembershipsForNodes(ctx, ids)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-
-	// Build enriched symbol info. The lookups run on the request's
-	// reader, matching the caller/chain walks below which already go
-	// through the request's engine.
+	// Group changed symbol references by file before per-symbol enrichment so
+	// only the paginated window incurs disk/graph reads.
 	reader := s.readerFor(ctx)
-	var allSymbols []diffSymbolInfo
+	fileMap := make(map[string][]diffSymbolRef)
+	ids := make([]string, 0, len(diff.ChangedSymbols))
 	for _, cs := range diff.ChangedSymbols {
 		if err := ctx.Err(); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		node := reader.GetNode(cs.ID)
-		if node == nil {
+		if node == nil || node.FilePath == "" {
 			continue
 		}
-
-		info := diffSymbolInfo{
-			ID:        cs.ID,
-			Name:      cs.Name,
-			Kind:      cs.Kind,
-			StartLine: cs.Line,
+		fileMap[node.FilePath] = append(fileMap[node.FilePath], diffSymbolRef{cs: cs, node: node})
+		ids = append(ids, cs.ID)
+	}
+	if len(fileMap) == 0 {
+		if cursorSig != "" {
+			return mcp.NewToolResultError("diff_context cursor invalidated: diff has no changed symbols; restart without cursor"), nil
 		}
-
-		// Signature
-		if sig, ok := node.Meta["signature"].(string); ok {
-			info.Signature = sig
+		if isCompact(req) {
+			return mcp.NewToolResultText(""), nil
 		}
-
-		// Source
-		if node.StartLine > 0 && node.EndLine > 0 {
-			if absPath, err := s.resolveNodePath(ctx, node); err == nil {
-				if source, _, _, readErr := s.readLinesForCtx(ctx, absPath, node.StartLine, node.EndLine, 0); readErr == nil {
-					info.Source = s.redactNodeForRead(node, source)
-				}
-			}
-		}
-
-		// Callers (depth 1)
-		callers := s.engineFor(ctx).GetCallers(cs.ID, query.QueryOptions{Depth: 1, Limit: 10, Detail: "brief"})
-		for _, cn := range callers.Nodes {
-			if cn.ID != cs.ID {
-				info.Callers = append(info.Callers, cn.ID)
-			}
-		}
-
-		// Callees (depth 1)
-		callees := s.engineFor(ctx).GetCallChain(cs.ID, query.QueryOptions{Depth: 1, Limit: 10, Detail: "brief"})
-		for _, cn := range callees.Nodes {
-			if cn.ID != cs.ID {
-				info.Callees = append(info.Callees, cn.ID)
-			}
-		}
-
-		// Community
-		if communities != nil {
-			if cid, ok := communities.NodeToComm[cs.ID]; ok {
-				info.Community = cid
-			}
-		}
-
-		// Processes
-		if processes != nil {
-			info.Processes = processes.NodeToProcs[cs.ID]
-		}
-
-		allSymbols = append(allSymbols, info)
+		return s.respondJSONOrTOON(ctx, req, map[string]any{
+			"files":         []diffFileGroup{},
+			"total_symbols": 0,
+			"total_files":   0,
+			"truncated":     false,
+			"complete":      true,
+		})
 	}
 
-	// Group by file
-	fileMap := make(map[string][]diffSymbolInfo)
-	for _, sym := range allSymbols {
-		fp := ""
-		if n := reader.GetNode(sym.ID); n != nil {
-			fp = n.FilePath
-		}
-		if fp == "" {
-			continue
-		}
-		fileMap[fp] = append(fileMap[fp], sym)
+	communities, processes, err := s.analysisMembershipsForNodes(ctx, ids)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 
 	// Compute per-file risk under one shared call-level impact budget so total
@@ -3200,23 +3267,22 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	impactCtx, cancelImpact := withDiffImpactBudget(ctx, s.diffImpactBudgetCap())
 	defer cancelImpact()
 
-	var groups []diffFileGroup
+	allGroups := make([]diffFileRefGroup, 0, len(filePaths))
 	complete := true
 	hasUnknown := false
 	for _, fp := range filePaths {
 		if err := ctx.Err(); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		syms := fileMap[fp]
+		refs := fileMap[fp]
 		risk := riskUnknown
 		if impactCtx.Err() != nil {
 			complete = false
 			hasUnknown = true
 		} else {
-			// Compute risk based on blast radius of symbols in this file
-			symbolIDs := make([]string, len(syms))
-			for i, sym := range syms {
-				symbolIDs[i] = sym.ID
+			symbolIDs := make([]string, len(refs))
+			for i, ref := range refs {
+				symbolIDs[i] = ref.cs.ID
 			}
 			impact, walkComplete := diffImpactWithinBudget(impactCtx, reader, symbolIDs, communities, processes)
 			if !walkComplete {
@@ -3229,56 +3295,116 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			}
 		}
 
-		groups = append(groups, diffFileGroup{
-			FilePath: fp,
-			Risk:     risk,
-			Symbols:  syms,
+		allGroups = append(allGroups, diffFileRefGroup{
+			filePath: fp,
+			risk:     risk,
+			refs:     refs,
 		})
 	}
 
 	// Sort by risk (CRITICAL > HIGH > MEDIUM > UNKNOWN > LOW) so unscored
 	// files are not dropped first by the 50-symbol cap.
 	riskOrder := map[string]int{"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, riskUnknown: 3, "LOW": 4}
-	sort.Slice(groups, func(i, j int) bool {
-		ri := riskOrder[groups[i].Risk]
-		rj := riskOrder[groups[j].Risk]
+	sort.Slice(allGroups, func(i, j int) bool {
+		ri := riskOrder[allGroups[i].risk]
+		rj := riskOrder[allGroups[j].risk]
 		if ri != rj {
 			return ri < rj
 		}
-		return groups[i].FilePath < groups[j].FilePath
+		return allGroups[i].filePath < allGroups[j].filePath
 	})
 
-	// Truncate to 50 symbols total
+	totalFiles := len(allGroups)
 	totalSymbols := 0
-	for _, g := range groups {
-		totalSymbols += len(g.Symbols)
+	for _, g := range allGroups {
+		totalSymbols += len(g.refs)
 	}
-	truncated := false
-	if totalSymbols > 50 {
-		truncated = true
-		count := 0
-		var truncGroups []diffFileGroup
-		for _, g := range groups {
-			if count >= 50 {
-				break
-			}
-			remaining := 50 - count
-			if len(g.Symbols) > remaining {
-				g.Symbols = g.Symbols[:remaining]
-			}
-			truncGroups = append(truncGroups, g)
-			count += len(g.Symbols)
+	orderSig := diffOrderFingerprint(allGroups)
+	if cursorSig != "" && cursorSig != orderSig {
+		return mcp.NewToolResultError("diff_context cursor invalidated: symbol ordering changed (impact budget or diff state changed); restart without cursor"), nil
+	}
+	offset = min(offset, totalSymbols)
+
+	// Enrich only the deterministic [offset, min(offset+50, totalSymbols)) window.
+	pageEnd := min(offset+50, totalSymbols)
+	compactMode := isCompact(req)
+	var pageGroups []diffFileGroup
+	pageSymbols := 0
+	pos := 0
+	for _, g := range allGroups {
+		if pos >= pageEnd {
+			break
 		}
-		groups = truncGroups
+		gStart := pos
+		gEnd := pos + len(g.refs)
+		pos = gEnd
+		if gEnd <= offset {
+			continue
+		}
+		lo := max(0, offset-gStart)
+		hi := min(len(g.refs), pageEnd-gStart)
+		syms := make([]diffSymbolInfo, 0, hi-lo)
+		for _, ref := range g.refs[lo:hi] {
+			if err := ctx.Err(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			cs, node := ref.cs, ref.node
+			info := diffSymbolInfo{
+				ID:        cs.ID,
+				Name:      cs.Name,
+				Kind:      cs.Kind,
+				StartLine: cs.Line,
+			}
+			if sig, ok := node.Meta["signature"].(string); ok {
+				info.Signature = sig
+			}
+			if !compactMode && node.StartLine > 0 && node.EndLine > 0 {
+				if absPath, err := s.resolveNodePath(ctx, node); err == nil {
+					if source, _, _, readErr := s.readLinesForCtx(ctx, absPath, node.StartLine, node.EndLine, 0); readErr == nil {
+						info.Source = s.redactNodeForRead(node, source)
+					}
+				}
+			}
+			callers := s.engineFor(ctx).GetCallers(cs.ID, query.QueryOptions{Depth: 1, Limit: 10, Detail: "brief"})
+			for _, cn := range callers.Nodes {
+				if cn.ID != cs.ID {
+					info.Callers = append(info.Callers, cn.ID)
+				}
+			}
+			callees := s.engineFor(ctx).GetCallChain(cs.ID, query.QueryOptions{Depth: 1, Limit: 10, Detail: "brief"})
+			for _, cn := range callees.Nodes {
+				if cn.ID != cs.ID {
+					info.Callees = append(info.Callees, cn.ID)
+				}
+			}
+			if communities != nil {
+				if cid, ok := communities.NodeToComm[cs.ID]; ok {
+					info.Community = cid
+				}
+			}
+			if processes != nil {
+				info.Processes = processes.NodeToProcs[cs.ID]
+			}
+			syms = append(syms, info)
+		}
+		if len(syms) > 0 {
+			pageGroups = append(pageGroups, diffFileGroup{
+				FilePath: g.filePath,
+				Risk:     g.risk,
+				Symbols:  syms,
+			})
+			pageSymbols += len(syms)
+		}
 	}
 
 	if err := ctx.Err(); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	if isCompact(req) {
+	if compactMode {
+		truncated := (offset + pageSymbols) < totalSymbols
 		var b strings.Builder
-		for _, g := range groups {
+		for _, g := range pageGroups {
 			for _, sym := range g.Symbols {
 				fmt.Fprintf(&b, "%s %s %s callers=%d callees=%d\n",
 					sym.ID, sym.Kind, g.Risk, len(sym.Callers), len(sym.Callees))
@@ -3295,13 +3421,98 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		return mcp.NewToolResultText(b.String()), nil
 	}
 
-	return s.respondJSONOrTOON(ctx, req, map[string]any{
-		"files":         groups,
-		"total_symbols": totalSymbols,
-		"total_files":   len(groups),
-		"truncated":     truncated,
-		"complete":      complete,
-	})
+	fields := parseFields(req.GetString("fields", ""))
+	asTOON := s.isTOON(ctx, req) || s.isGCX(ctx, req)
+	budget := effectiveBudget(req)
+	fitCap := budget
+	if fitCap > 0 {
+		if viewReserve := routedViewJSONReserve(ctx, asTOON); viewReserve > 0 {
+			fitCap = max(1, fitCap-viewReserve)
+		}
+	}
+	reserve := tokenBudgetDecorationReserve(req)
+	decorate := reserve == 0 || reserve < fitCap
+	fitBudget := fitCap
+	if fitBudget > 0 && reserve > 0 && decorate {
+		fitBudget -= reserve
+	}
+
+	measureDiffPayload := func(p map[string]any) int {
+		projected := applyFieldsFilter(p, fields)
+		sz, err := payloadWireSize(projected, asTOON)
+		if err != nil {
+			return math.MaxInt
+		}
+		return sz
+	}
+
+	var payload map[string]any
+	if fitBudget <= 0 || pageSymbols == 0 {
+		payload = buildDiffContextPayload(pageGroups, pageSymbols, totalSymbols, totalFiles, offset, orderSig, complete, false, false)
+	} else {
+		fullPayload := buildDiffContextPayload(pageGroups, pageSymbols, totalSymbols, totalFiles, offset, orderSig, complete, false, false)
+		if measureDiffPayload(fullPayload) <= fitBudget {
+			payload = fullPayload
+		} else {
+			stripped := stripDiffSources(pageGroups, 0)
+			strippedPayload := buildDiffContextPayload(stripped, pageSymbols, totalSymbols, totalFiles, offset, orderSig, complete, true, true)
+			if measureDiffPayload(strippedPayload) <= fitBudget {
+				bestKeep := 0
+				lo, hi := 1, pageSymbols-1
+				for lo <= hi {
+					mid := lo + (hi-lo)/2
+					cand := buildDiffContextPayload(stripDiffSources(pageGroups, mid), pageSymbols, totalSymbols, totalFiles, offset, orderSig, complete, true, true)
+					if measureDiffPayload(cand) <= fitBudget {
+						bestKeep = mid
+						lo = mid + 1
+					} else {
+						hi = mid - 1
+					}
+				}
+				if bestKeep > 0 {
+					payload = buildDiffContextPayload(stripDiffSources(pageGroups, bestKeep), pageSymbols, totalSymbols, totalFiles, offset, orderSig, complete, true, true)
+				} else {
+					payload = strippedPayload
+				}
+			} else {
+				searchGroups := func(src []diffFileGroup) (int, map[string]any) {
+					best := 0
+					var bestPayload map[string]any
+					lo, hi := 1, pageSymbols
+					for lo <= hi {
+						mid := lo + (hi-lo)/2
+						cand := buildDiffContextPayload(sliceDiffGroups(src, mid), mid, totalSymbols, totalFiles, offset, orderSig, complete, true, true)
+						if measureDiffPayload(cand) <= fitBudget {
+							best = mid
+							bestPayload = cand
+							lo = mid + 1
+						} else {
+							hi = mid - 1
+						}
+					}
+					return best, bestPayload
+				}
+				kept, bestPayload := searchGroups(stripped)
+				if kept == 0 {
+					kept, bestPayload = searchGroups(stripDiffEnrichment(stripped))
+				}
+				if kept > 0 {
+					payload = bestPayload
+				} else {
+					payload = buildDiffContextPayload([]diffFileGroup{}, 0, totalSymbols, totalFiles, offset, orderSig, complete, true, true)
+				}
+			}
+		}
+	}
+
+	if asTOON {
+		out := applyFieldsFilter(payload, fields)
+		if decorate {
+			out = decorateTokenBudgetJSONWithContext(ctx, out, req)
+		}
+		return returnTOON(out)
+	}
+	return s.respondJSONOrTOON(ctx, req, payload)
 }
 
 // ---------------------------------------------------------------------------

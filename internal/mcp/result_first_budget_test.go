@@ -1,0 +1,1335 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	mcplib "github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/require"
+	toon "github.com/toon-format/toon-go"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/respbudget"
+)
+
+// buildLargeDiffFixture creates a 4-file, 60-symbol git diff with large symbol
+// bodies so the unpaginated payload exceeds respbudget.DefaultMaxBytes (40_000).
+func buildLargeDiffFixture(t *testing.T, bodyRepeat int) (*Server, string, []string) {
+	t.Helper()
+	dir, run, write := initDiffBudgetRepo(t)
+
+	const numFiles = 4
+	const symsPerFile = 15
+	padding := strings.Repeat("x", bodyRepeat)
+
+	writeFiles := func(version string) {
+		for f := 0; f < numFiles; f++ {
+			var b strings.Builder
+			b.WriteString("package pkg\n\n")
+			for s := 0; s < symsPerFile; s++ {
+				fmt.Fprintf(&b, "func File%dSym%02d() string {\n\t// %s %s\n\treturn %q\n}\n\n",
+					f+1, s, version, padding, fmt.Sprintf("%s-%d-%02d", version, f+1, s))
+			}
+			write(fmt.Sprintf("pkg/file%d.go", f+1), b.String())
+		}
+	}
+
+	writeFiles("base")
+	run("add", ".")
+	run("commit", "-m", "base")
+	run("tag", "base-ref")
+
+	writeFiles("head")
+	run("add", ".")
+	run("commit", "-m", "head")
+
+	g := graph.New()
+	idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+
+	eng := query.NewEngine(g)
+	srv := NewServer(eng, g, idx, nil, zap.NewNop(), nil)
+
+	wantIDs := make([]string, 0, numFiles*symsPerFile)
+	for f := 0; f < numFiles; f++ {
+		for s := 0; s < symsPerFile; s++ {
+			wantIDs = append(wantIDs, fmt.Sprintf("pkg/file%d.go::File%dSym%02d", f+1, f+1, s))
+		}
+	}
+	return srv, dir, wantIDs
+}
+
+func makeRoutedWorktreeView(reader graph.Reader) *requestView {
+	layerFiles := make([]string, 16)
+	for i := range layerFiles {
+		layerFiles[i] = fmt.Sprintf("internal/service/module_%02d/handler_implementation_layer.go", i)
+	}
+	return &requestView{
+		reader: reader,
+		rider: &graphview.ViewRider{
+			RequestedView:   "auto",
+			ActualView:      "worktree",
+			Exact:           true,
+			CheckoutID:      "chk-worktree-01",
+			GraphID:         "graph-primary-01",
+			ViewFingerprint: "vf-0123456789abcdef",
+		},
+		answerIdentity: &worktreeAnswerIdentity{
+			routeEpoch:         7,
+			commitGenerationID: 12,
+			dirtyGenerationID:  19,
+			incarnation:        "inc-wt-01",
+			viewFingerprint:    "vf-0123456789abcdef",
+			sourceFingerprint:  "sf-fedcba9876543210",
+			layerFiles:         layerFiles,
+			layerFileCount:     24,
+		},
+	}
+}
+
+func diffPayloadSymbolIDs(t *testing.T, obj map[string]any) []string {
+	t.Helper()
+	files, ok := obj["files"].([]any)
+	require.True(t, ok, "expected files array in payload: %v", obj)
+	var ids []string
+	for _, rawFile := range files {
+		fMap, ok := rawFile.(map[string]any)
+		require.True(t, ok)
+		syms, ok := fMap["symbols"].([]any)
+		require.True(t, ok)
+		for _, rawSym := range syms {
+			sMap, ok := rawSym.(map[string]any)
+			require.True(t, ok)
+			id, _ := sMap["id"].(string)
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func TestDiffContextLargeDiffPaginatesWithoutEmptyFiles(t *testing.T) {
+	srv, _, wantIDs := buildLargeDiffFixture(t, 900)
+	require.Len(t, wantIDs, 60)
+
+	callJSON := func(ctx context.Context, args map[string]any) (map[string]any, string) {
+		t.Helper()
+		req := mcplib.CallToolRequest{}
+		req.Params.Name = "diff_context"
+		req.Params.Arguments = args
+		res, err := srv.handleDiffContext(ctx, req)
+		require.NoError(t, err)
+		require.False(t, res.IsError, resultText(res))
+		text := resultText(res)
+		var parsed map[string]any
+		require.NoError(t, json.Unmarshal([]byte(text), &parsed))
+		return parsed, text
+	}
+
+	// 1. Default budget (DefaultMaxBytes = 40_000): non-empty files + full 60-symbol walk.
+	var seen []string
+	cursor := ""
+	for page := 0; page < 20; page++ {
+		args := map[string]any{"scope": "compare", "base_ref": "base-ref"}
+		if cursor != "" {
+			args["cursor"] = cursor
+		}
+		parsed, raw := callJSON(t.Context(), args)
+		require.LessOrEqual(t, len(raw), respbudget.DefaultMaxBytes)
+		require.Equal(t, float64(4), parsed["total_files"])
+		require.Equal(t, float64(60), parsed["total_symbols"])
+		ids := diffPayloadSymbolIDs(t, parsed)
+		require.NotEmpty(t, ids, "page %d must not collapse to files: []", page)
+		seen = append(seen, ids...)
+		next, _ := parsed["next_cursor"].(string)
+		if page == 0 {
+			require.Equal(t, true, parsed["truncated"])
+			require.NotEmpty(t, next)
+		}
+		if next == "" {
+			require.Equal(t, false, parsed["truncated"])
+			break
+		}
+		cursor = next
+	}
+	require.Equal(t, wantIDs, seen, "default-budget walk must visit all 60 symbols with zero gaps/duplicates")
+
+	// 2. Tight max_bytes (2500): non-empty files + lossless 60-symbol walk.
+	seen = nil
+	cursor = ""
+	for page := 0; page < 40; page++ {
+		args := map[string]any{"scope": "compare", "base_ref": "base-ref", "max_bytes": 2500}
+		if cursor != "" {
+			args["cursor"] = cursor
+		}
+		parsed, raw := callJSON(t.Context(), args)
+		require.LessOrEqual(t, len(raw), 2500)
+		ids := diffPayloadSymbolIDs(t, parsed)
+		require.NotEmpty(t, ids, "tight-cap page %d must not collapse to files: []", page)
+		seen = append(seen, ids...)
+		next, _ := parsed["next_cursor"].(string)
+		if next == "" {
+			break
+		}
+		cursor = next
+	}
+	require.Equal(t, wantIDs, seen, "tight max_bytes walk must visit all 60 symbols with zero gaps/duplicates")
+
+	// 3. max_tokens: preserves _truncated_by_tokens and byte cap.
+	tokParsed, tokRaw := callJSON(t.Context(), map[string]any{
+		"scope": "compare", "base_ref": "base-ref", "max_tokens": 700,
+	})
+	require.LessOrEqual(t, len(tokRaw), tokensToBytes(700))
+	require.Equal(t, true, tokParsed["_truncated_by_tokens"])
+	require.Equal(t, float64(700), tokParsed["_max_tokens"])
+	require.NotEmpty(t, diffPayloadSymbolIDs(t, tokParsed))
+
+	// 4. Routed worktree TOON: fits <= max_bytes without paying nonexistent JSON view-rider charge,
+	// and traverses all 60 symbols cleanly.
+	routedCtx := withRequestView(t.Context(), makeRoutedWorktreeView(srv.graph))
+	const toonCap = 2400
+	var toonSeen []string
+	cursor = ""
+	for page := 0; page < 40; page++ {
+		args := map[string]any{
+			"scope":     "compare",
+			"base_ref":  "base-ref",
+			"format":    "toon",
+			"max_bytes": toonCap,
+		}
+		if cursor != "" {
+			args["cursor"] = cursor
+		}
+		req := mcplib.CallToolRequest{}
+		req.Params.Name = "diff_context"
+		req.Params.Arguments = args
+		res, err := srv.handleDiffContext(routedCtx, req)
+		require.NoError(t, err)
+		require.False(t, res.IsError, resultText(res))
+		res = srv.attachViewRider(routedCtx, res)
+		text := resultText(res)
+		require.LessOrEqual(t, len(text), toonCap, "routed TOON page %d exceeded cap", page)
+		decoded, err := toon.Decode([]byte(text), toon.WithStrictMode(true))
+		require.NoError(t, err)
+		obj, ok := decoded.(map[string]any)
+		require.True(t, ok)
+		ids := diffPayloadSymbolIDs(t, obj)
+		require.NotEmpty(t, ids, "routed TOON page %d must return symbols without JSON view charge", page)
+		toonSeen = append(toonSeen, ids...)
+		next, _ := obj["next_cursor"].(string)
+		if next == "" {
+			break
+		}
+		cursor = next
+	}
+	require.Equal(t, wantIDs, toonSeen, "routed TOON walk must visit all 60 symbols with zero gaps/duplicates")
+
+	// 5. fields: "file_path,risk" projection avoids unnecessary source shedding/truncation.
+	projParsed, projRaw := callJSON(t.Context(), map[string]any{
+		"scope": "compare", "base_ref": "base-ref", "fields": "file_path,risk", "max_bytes": 1200,
+	})
+	require.LessOrEqual(t, len(projRaw), 1200)
+	require.NotContains(t, projParsed, "source_omitted")
+	require.NotContains(t, projParsed, budgetTruncatedKey)
+	projFiles := projParsed["files"].([]any)
+	require.NotEmpty(t, projFiles)
+	firstGroup := projFiles[0].(map[string]any)
+	require.Contains(t, firstGroup, "file_path")
+	require.Contains(t, firstGroup, "risk")
+	require.NotContains(t, firstGroup, "symbols")
+
+	// 6. Published schema validation (legacy + facade) for continuation args carrying
+	// cursor, format, fields, max_bytes.
+	legacy, ok := srv.facades.legacy("diff_context")
+	require.True(t, ok)
+	legacySchema := facadeSchemaMapForTest(t, legacy.tool.InputSchema)
+	continuationArgs := map[string]any{
+		"scope":     "compare",
+		"base_ref":  "base-ref",
+		"cursor":    encodeTaggedCursor(5, "0123456789abcdef"),
+		"format":    "toon",
+		"fields":    "file_path,risk",
+		"max_bytes": float64(4000),
+	}
+	require.NoError(t, validateFacadeSchema(legacySchema, continuationArgs, "$"))
+
+	spec, ok := srv.facades.operation("review", "diff_context")
+	require.True(t, ok)
+	capDoc := srv.facadeCapability(spec, true)
+	facadeSchema := facadeSchemaMapForTest(t, capDoc["input_schema"])
+	facadeContinuation := map[string]any{
+		"operation": "diff_context",
+		"source": map[string]any{
+			"scope": "compare",
+		},
+		"output": map[string]any{
+			"format":    "toon",
+			"fields":    "file_path,risk",
+			"max_bytes": float64(4000),
+		},
+		"options": map[string]any{
+			"base_ref": "base-ref",
+			"cursor":   encodeTaggedCursor(5, "0123456789abcdef"),
+		},
+	}
+	require.NoError(t, validateFacadeSchema(facadeSchema, facadeContinuation, "$"))
+}
+
+func TestDiffContextSmallDiffAndOrderChangeRejection(t *testing.T) {
+	dir, run, write := initDiffBudgetRepo(t)
+	write("pkg/a.go", "package pkg\n\nfunc Helper() int { return 1 }\n\nfunc Target() int { return Helper() }\n")
+	write("pkg/caller.go", "package pkg\n\nfunc Caller() int { return Target() }\n")
+	run("add", ".")
+	run("commit", "-m", "base")
+	run("tag", "base-ref")
+
+	write("pkg/a.go", "package pkg\n\nfunc Helper() int { return 2 }\n\nfunc Target() int { return Helper() + 1 }\n")
+	run("add", ".")
+	run("commit", "-m", "head")
+
+	g := graph.New()
+	idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
+
+	// 1. Small diff keeps full Source, Callers, Callees, truncated=false, omits next_cursor & source_omitted.
+	req := mcplib.CallToolRequest{}
+	req.Params.Name = "diff_context"
+	req.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref"}
+	res, err := srv.handleDiffContext(t.Context(), req)
+	require.NoError(t, err)
+	require.False(t, res.IsError, resultText(res))
+	parsed := resultJSON(t, res)
+	require.Equal(t, false, parsed["truncated"])
+	require.Equal(t, float64(1), parsed["total_files"])
+	require.Equal(t, float64(2), parsed["total_symbols"])
+	require.NotContains(t, parsed, "next_cursor")
+	require.NotContains(t, parsed, "source_omitted")
+	syms := parsed["files"].([]any)[0].(map[string]any)["symbols"].([]any)
+	var targetSym map[string]any
+	for _, s := range syms {
+		m := s.(map[string]any)
+		if m["name"] == "Target" {
+			targetSym = m
+		}
+	}
+	require.NotNil(t, targetSym)
+	require.Contains(t, targetSym["source"], "func Target()")
+	require.NotEmpty(t, targetSym["callers"])
+	require.NotEmpty(t, targetSym["callees"])
+
+	// 2. Signed cursor with mismatched order signature returns clear restart error.
+	badSigReq := mcplib.CallToolRequest{}
+	badSigReq.Params.Name = "diff_context"
+	badSigReq.Params.Arguments = map[string]any{
+		"scope":    "compare",
+		"base_ref": "base-ref",
+		"cursor":   encodeTaggedCursor(1, "deadbeefcafebabe"),
+	}
+	res, err = srv.handleDiffContext(t.Context(), badSigReq)
+	require.NoError(t, err)
+	require.True(t, res.IsError)
+	require.Contains(t, resultText(res), "cursor invalidated")
+	require.Contains(t, resultText(res), "restart without cursor")
+
+	// 3. Signed cursor passed after the diff is emptied returns clear restart error.
+	emptyReq := mcplib.CallToolRequest{}
+	emptyReq.Params.Name = "diff_context"
+	emptyReq.Params.Arguments = map[string]any{
+		"scope":  "unstaged",
+		"cursor": encodeTaggedCursor(1, "0123456789abcdef"),
+	}
+	res, err = srv.handleDiffContext(t.Context(), emptyReq)
+	require.NoError(t, err)
+	require.True(t, res.IsError)
+	require.Contains(t, resultText(res), "cursor invalidated")
+	require.Contains(t, resultText(res), "restart without cursor")
+}
+
+func TestDiffContextTightCapBareStubsAndZeroFloor(t *testing.T) {
+	dir, run, write := initDiffBudgetRepo(t)
+	write("pkg/a.go", "package pkg\n\nfunc Alpha(a, b, c string) string { return a + b + c }\nfunc Beta(a, b, c string) string { return a + b + c }\n")
+	run("add", ".")
+	run("commit", "-m", "base")
+	run("tag", "base-ref")
+
+	write("pkg/a.go", "package pkg\n\nfunc Alpha(a, b, c string) string { return a + b + c + \"!\" }\nfunc Beta(a, b, c string) string { return a + b + c + \"!\" }\n")
+	run("add", ".")
+	run("commit", "-m", "head")
+
+	g := graph.New()
+	idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+
+	// Inflate signature metadata so stripped-source symbol 1 still exceeds cap while bare stub fits.
+	for _, id := range []string{"pkg/a.go::Alpha", "pkg/a.go::Beta"} {
+		n := g.GetNode(id)
+		require.NotNil(t, n)
+		if n.Meta == nil {
+			n.Meta = map[string]any{}
+		}
+		n.Meta["signature"] = "func " + n.Name + "(" + strings.Repeat("arg string, ", 30) + ") string"
+	}
+	srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
+
+	// Extreme cap: falls back to bare symbol stub + next_cursor.
+	stubReq := mcplib.CallToolRequest{}
+	stubReq.Params.Name = "diff_context"
+	stubReq.Params.Arguments = map[string]any{
+		"scope":     "compare",
+		"base_ref":  "base-ref",
+		"max_bytes": 380,
+	}
+	res, err := srv.handleDiffContext(t.Context(), stubReq)
+	require.NoError(t, err)
+	require.False(t, res.IsError, resultText(res))
+	raw := resultText(res)
+	require.LessOrEqual(t, len(raw), 380)
+	parsed := resultJSON(t, res)
+	require.Equal(t, true, parsed["source_omitted"])
+	require.Equal(t, true, parsed["truncated"])
+	require.NotEmpty(t, parsed["next_cursor"])
+	syms := parsed["files"].([]any)[0].(map[string]any)["symbols"].([]any)
+	require.Len(t, syms, 1)
+	stub := syms[0].(map[string]any)
+	require.NotEmpty(t, stub["id"])
+	require.NotEmpty(t, stub["name"])
+	require.NotEmpty(t, stub["kind"])
+	require.NotContains(t, stub, "signature")
+	require.NotContains(t, stub, "source")
+	require.NotContains(t, stub, "callers")
+	require.NotContains(t, stub, "callees")
+
+	// Sub-skeleton cap: returns files: [] with next_cursor omitted.
+	zeroReq := mcplib.CallToolRequest{}
+	zeroReq.Params.Name = "diff_context"
+	zeroReq.Params.Arguments = map[string]any{
+		"scope":     "compare",
+		"base_ref":  "base-ref",
+		"max_bytes": 120,
+	}
+	res, err = srv.handleDiffContext(t.Context(), zeroReq)
+	require.NoError(t, err)
+	require.False(t, res.IsError, resultText(res))
+	zeroParsed := resultJSON(t, res)
+	require.Empty(t, zeroParsed["files"])
+	require.Equal(t, true, zeroParsed["truncated"])
+	require.NotContains(t, zeroParsed, "next_cursor")
+}
+
+func TestFreshnessBudgetReserveAndShedPendingFilesBeforeResults(t *testing.T) {
+	// Part A: get_callers on a seed with 16 distinct in-scope pending caller files.
+	s, root := newRelationFixture(t)
+	seed := targetID(t, s)
+	pendingPaths := make(map[string]indexer.MutationTierState, 16)
+	for i := 0; i < 16; i++ {
+		rel := fmt.Sprintf("pkg/sub_%02d/very_long_caller_module_path_%02d.go", i, i)
+		id := fmt.Sprintf("%s::CallerFn%02d", rel, i)
+		s.graph.AddNode(&graph.Node{
+			ID: id, Name: fmt.Sprintf("CallerFn%02d", i),
+			Kind: graph.KindFunction, FilePath: rel, StartLine: 10, EndLine: 20, Language: "go",
+		})
+		s.graph.AddEdge(&graph.Edge{
+			From: id, To: seed, Kind: graph.EdgeCalls,
+			FilePath: rel, Line: 12, Origin: graph.OriginASTResolved, Confidence: 1,
+		})
+		pendingPaths[filepath.Join(root, filepath.FromSlash(rel))] = indexer.MutationTierState{
+			Generation: 1, AckAt: time.Now(),
+		}
+	}
+	s.SetWatcher(&watchedTierFixture{paths: pendingPaths})
+
+	// Check reserveToolFreshnessBudget keeps >= 75% of budget for results and preserves max_tokens source.
+	// Pick tightBudget where 2*len(fullFreshnessJSON)+64 > tightBudget (so the old code starved max_bytes to 1),
+	// while the 75% result share leaves room for non-empty caller nodes and edges.
+	const tightBudget = 2400
+	probeReq := mcplib.CallToolRequest{}
+	probeReq.Params.Name = "get_callers"
+	probeReq.Params.Arguments = map[string]any{"id": seed, "format": "json", "max_bytes": tightBudget}
+	reservedCtx, reservedReq := s.reserveToolFreshnessBudget(t.Context(), "get_callers", probeReq)
+	innerMaxBytes, ok := numArgInt(reservedReq.GetArguments(), "max_bytes")
+	require.True(t, ok)
+	require.GreaterOrEqual(t, innerMaxBytes, tightBudget-tightBudget/4, "watcher reserve must keep >= 75% of budget for results")
+	tb, ok := reservedCtx.Value(toolFreshnessBudgetKey{}).(toolFreshnessBudget)
+	require.True(t, ok)
+	require.Equal(t, tightBudget, tb.cap)
+
+	// Full wrapToolHandler call under tight max_bytes sheds freshness.pending_files first while keeping results.
+	callReq := mcplib.CallToolRequest{}
+	callReq.Params.Name = "get_callers"
+	callReq.Params.Arguments = map[string]any{"id": seed, "format": "json", "max_bytes": tightBudget}
+	res, err := s.wrapToolHandler(s.handleGetCallers)(t.Context(), callReq)
+	require.NoError(t, err)
+	require.False(t, res.IsError, resultText(res))
+	raw := resultText(res)
+	require.LessOrEqual(t, len(raw), tightBudget)
+	parsed := resultJSON(t, res)
+	freshness, ok := parsed["freshness"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "pending", freshness["graph_freshness"])
+	require.Equal(t, "relations", freshness["freshness_scope"])
+	require.Equal(t, float64(16), freshness["pending_file_count"])
+	require.NotContains(t, freshness, "pending_files", "bulky pending_files must be shed before emptying results")
+	nodes, _ := parsed["nodes"].([]any)
+	edges, _ := parsed["edges"].([]any)
+	require.True(t, len(nodes) > 0 || len(edges) > 0, "results must remain non-empty after shedding pending_files")
+	require.NotEmpty(t, edges, "caller edges must remain non-empty after shedding pending_files")
+
+	// Under max_tokens, reserveToolFreshnessBudget preserves _truncated_by_tokens: true.
+	tokReq := mcplib.CallToolRequest{}
+	tokReq.Params.Name = "get_callers"
+	tokReq.Params.Arguments = map[string]any{"id": seed, "format": "json", "max_tokens": 450}
+	tokRes, err := s.wrapToolHandler(s.handleGetCallers)(t.Context(), tokReq)
+	require.NoError(t, err)
+	require.False(t, tokRes.IsError, resultText(tokRes))
+	require.LessOrEqual(t, len(resultText(tokRes)), tokensToBytes(450))
+	tokParsed := resultJSON(t, tokRes)
+	require.Equal(t, true, tokParsed["_truncated_by_tokens"])
+	require.Equal(t, float64(450), tokParsed["_max_tokens"])
+
+	// Part B: get_edit_plan with 16 pending files + >16 edit steps, including the
+	// max_tokens boundary between fitCap and innerBudget.
+	for i := 16; i < 18; i++ {
+		rel := fmt.Sprintf("pkg/extra_%02d/extra_caller_%02d.go", i, i)
+		id := fmt.Sprintf("%s::ExtraCaller%02d", rel, i)
+		s.graph.AddNode(&graph.Node{
+			ID: id, Name: fmt.Sprintf("ExtraCaller%02d", i),
+			Kind: graph.KindFunction, FilePath: rel, StartLine: 10, EndLine: 20, Language: "go",
+		})
+		s.graph.AddEdge(&graph.Edge{
+			From: id, To: seed, Kind: graph.EdgeCalls,
+			FilePath: rel, Line: 12, Origin: graph.OriginASTResolved, Confidence: 1,
+		})
+	}
+	unboundedReq := mcplib.CallToolRequest{}
+	unboundedReq.Params.Name = "get_edit_plan"
+	unboundedReq.Params.Arguments = map[string]any{"ids": seed, "format": "json", "max_bytes": 0}
+	unboundedRes, err := s.handleGetEditPlan(t.Context(), unboundedReq)
+	require.NoError(t, err)
+	require.False(t, unboundedRes.IsError, resultText(unboundedRes))
+	fullLen := len(resultText(unboundedRes))
+	fullObj := resultJSON(t, unboundedRes)
+	require.Greater(t, len(fullObj["edit_order"].([]any)), 16)
+	require.Equal(t, float64(16), fullObj["pending_file_count"])
+	require.Contains(t, fullObj, "pending_files")
+
+	// Choose max_tokens so fitCap > fullLen > innerBudget (fullLen sits inside the token decoration reserve window).
+	boundaryTokens := bytesToTokens(fullLen + 20)
+	for tokensToBytes(boundaryTokens) <= fullLen || tokensToBytes(boundaryTokens)-tokenBudgetDecorationReserve(mcplib.CallToolRequest{
+		Params: mcplib.CallToolParams{Arguments: map[string]any{"max_tokens": boundaryTokens}},
+	}) >= fullLen {
+		boundaryTokens++
+	}
+	boundaryReq := mcplib.CallToolRequest{}
+	boundaryReq.Params.Name = "get_edit_plan"
+	boundaryReq.Params.Arguments = map[string]any{"ids": seed, "format": "json", "max_tokens": boundaryTokens}
+	boundaryRes, err := s.handleGetEditPlan(t.Context(), boundaryReq)
+	require.NoError(t, err)
+	require.False(t, boundaryRes.IsError, resultText(boundaryRes))
+	boundaryRaw := resultText(boundaryRes)
+	require.LessOrEqual(t, len(boundaryRaw), tokensToBytes(boundaryTokens))
+	boundaryObj := resultJSON(t, boundaryRes)
+	require.NotContains(t, boundaryObj, "pending_files", "top-level pending_files must shed at innerBudget boundary")
+	require.Equal(t, "pending", boundaryObj["graph_freshness"])
+	require.Equal(t, "relations", boundaryObj["freshness_scope"])
+	require.Equal(t, float64(16), boundaryObj["pending_file_count"])
+	require.Len(t, boundaryObj["edit_order"].([]any), len(fullObj["edit_order"].([]any)),
+		"shedding top-level pending_files must keep all edit_order steps intact")
+}
+
+func TestRoutedWorktreeRiderHonorsByteBudgetWithoutRegression(t *testing.T) {
+	// (a) diff_context / review(operation:"diff_context") at realistic 4 KB cap (JSON and TOON).
+	diffSrv, _, _ := buildLargeDiffFixture(t, 600)
+	diffView := makeRoutedWorktreeView(diffSrv.graph)
+	diffCtx := withRequestView(t.Context(), diffView)
+
+	for _, tc := range []struct {
+		name   string
+		format string
+		facade bool
+	}{
+		{name: "legacy_json", format: "json", facade: false},
+		{name: "legacy_toon", format: "toon", facade: false},
+		{name: "facade_json", format: "json", facade: true},
+	} {
+		t.Run("diff_"+tc.name, func(t *testing.T) {
+			const capBytes = 4096
+			req := mcplib.CallToolRequest{}
+			var handler func(context.Context, mcplib.CallToolRequest) (*mcplib.CallToolResult, error)
+			if tc.facade {
+				req.Params.Name = "review"
+				req.Params.Arguments = map[string]any{
+					"operation": "diff_context",
+					"scope":     "compare",
+					"base_ref":  "base-ref",
+					"output":    map[string]any{"format": tc.format, "max_bytes": capBytes},
+				}
+				handler = func(ctx context.Context, r mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+					return diffSrv.handleFacade(ctx, "review", r)
+				}
+			} else {
+				req.Params.Name = "diff_context"
+				req.Params.Arguments = map[string]any{
+					"scope":     "compare",
+					"base_ref":  "base-ref",
+					"format":    tc.format,
+					"max_bytes": capBytes,
+				}
+				handler = diffSrv.handleDiffContext
+			}
+			res, err := diffSrv.wrapToolHandler(handler)(diffCtx, req)
+			require.NoError(t, err)
+			require.False(t, res.IsError, resultText(res))
+			text := resultText(res)
+			require.LessOrEqual(t, len(text), capBytes)
+			if tc.format == "json" {
+				parsed := resultJSON(t, res)
+				require.NotEmpty(t, diffPayloadSymbolIDs(t, parsed))
+				fresh, ok := parsed["freshness"].(map[string]any)
+				require.True(t, ok)
+				require.Contains(t, fresh, "layer_files")
+				require.Contains(t, fresh, "layer_note")
+			} else {
+				decoded, err := toon.Decode([]byte(text), toon.WithStrictMode(true))
+				require.NoError(t, err)
+				require.NotEmpty(t, diffPayloadSymbolIDs(t, decoded.(map[string]any)))
+			}
+		})
+	}
+
+	// (b) Routed v:2 search_symbols exhaustive walk:
+	// - projected fields:"id,name" under tight cap (no "budget cannot fit a row", truncated == (next_cursor != ""))
+	// - unprojected near-cap final page with BOTH stale and missing files (symbolPageIdentity stability +
+	//   Stage 2 omits hints while preserving stale/missing flags + pending_file_count, final <= cap)
+	// - facade search terminal-page call with options:{max_bytes: 0} + stale files
+	t.Run("search_v2_routed_projected_and_stale_final", func(t *testing.T) {
+		root := t.TempDir()
+		staleFile := filepath.Join(root, "stale.go")
+		missingFile := filepath.Join(root, "missing.go")
+		require.NoError(t, os.WriteFile(staleFile, []byte("package pkg\nfunc StaleSym() {}\n"), 0o644))
+		require.NoError(t, os.WriteFile(missingFile, []byte("package pkg\nfunc MissingSym() {}\n"), 0o644))
+
+		g := graph.New()
+		idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+		_, err := idx.Index(root)
+		require.NoError(t, err)
+
+		backend := newOrderedBackend()
+		wantIDs := make([]string, 0, 12)
+		for i := 0; i < 12; i++ {
+			file := "stale.go"
+			if i >= 10 {
+				file = "missing.go"
+			}
+			id := fmt.Sprintf("%s::AlphaItem%02d", file, i)
+			g.AddNode(&graph.Node{
+				ID: id, Name: fmt.Sprintf("AlphaItem%02d", i), Kind: graph.KindFunction,
+				FilePath: file, Language: "go", StartLine: i + 1, EndLine: i + 2,
+			})
+			backend.put("alpha", id)
+			wantIDs = append(wantIDs, id)
+		}
+		eng := query.NewEngine(g)
+		eng.SetSearch(backend)
+		eng.SetRerank(nil)
+		srv := NewServer(eng, g, idx, nil, zap.NewNop(), nil)
+
+		// 1. Projected fields:"id,name" exhaustive walk under tight cap.
+		// Build a fresh routed request view per call (matching real MCP requests) and size projCap
+		// for rider + ~2-3 projected rows, smaller than a full 6-row page.
+		probeCtx := WithSessionID(withRequestView(t.Context(), makeRoutedWorktreeView(srv.graph)), "routed-v2-session")
+		riderReserve := routedViewJSONReserve(probeCtx, false)
+		projCap := riderReserve + 620
+		var seen []string
+		seenSet := map[string]bool{}
+		cursor := ""
+		sawBudgetShortenedNominalFinal := false
+		for page := 0; page < 15; page++ {
+			callCtx := WithSessionID(withRequestView(t.Context(), makeRoutedWorktreeView(srv.graph)), "routed-v2-session")
+			req := mcplib.CallToolRequest{}
+			req.Params.Name = "search_symbols"
+			args := map[string]any{
+				"query":        "alpha",
+				"fields":       "id,name",
+				"limit":        6,
+				"max_per_file": 20,
+				"max_bytes":    projCap,
+			}
+			if cursor != "" {
+				args["cursor"] = cursor
+			}
+			req.Params.Arguments = args
+			res, err := srv.wrapToolHandler(srv.handleSearchSymbols)(callCtx, req)
+			require.NoError(t, err)
+			require.False(t, res.IsError, "page %d failed: %s", page, resultText(res))
+			text := resultText(res)
+			require.LessOrEqual(t, len(text), projCap)
+			obj := resultJSON(t, res)
+			next, _ := obj["next_cursor"].(string)
+			require.Equal(t, next != "", obj["truncated"], "truncated must match next_cursor presence")
+			rows := obj["results"].([]any)
+			require.NotEmpty(t, rows)
+			if len(seen)+len(rows) < len(wantIDs) && len(rows) < 6 && next != "" {
+				sawBudgetShortenedNominalFinal = true
+			}
+			for _, raw := range rows {
+				id := raw.(map[string]any)["id"].(string)
+				require.False(t, seenSet[id], "duplicate ID %s", id)
+				seenSet[id] = true
+				seen = append(seen, id)
+			}
+			if next == "" {
+				break
+			}
+			cursor = next
+		}
+		require.True(t, sawBudgetShortenedNominalFinal, "expected at least one budget-shortened page")
+		require.ElementsMatch(t, wantIDs, seen)
+
+		// 2. Introduce BOTH disk drift (stale.go modified with future mtime) AND deletion (missing.go removed)
+		// on a 4-symbol sequence (limit=2) so final page 2 contains BOTH a stale.go row and a missing.go row!
+		require.NoError(t, os.WriteFile(staleFile, []byte("package pkg\nfunc StaleSym() { println(1) }\n"), 0o644))
+		future := time.Now().Add(5 * time.Second)
+		require.NoError(t, os.Chtimes(staleFile, future, future))
+		require.NoError(t, os.Remove(missingFile))
+		require.Equal(t, indexer.FileStale, idx.TrackedFileState("stale.go"))
+		require.Equal(t, indexer.FileMissing, idx.TrackedFileState("missing.go"))
+
+		driftBackend := newOrderedBackend()
+		driftIDs := []struct {
+			file, name string
+		}{
+			{"stale.go", "DriftItem00"},
+			{"stale.go", "DriftItem01"},
+			{"stale.go", "DriftItem02"},
+			{"missing.go", "DriftItem03"},
+		}
+		for i, d := range driftIDs {
+			id := fmt.Sprintf("%s::%s", d.file, d.name)
+			g.AddNode(&graph.Node{
+				ID: id, Name: d.name, Kind: graph.KindFunction,
+				FilePath: d.file, Language: "go", StartLine: 60 + i, EndLine: 61 + i,
+			})
+			driftBackend.put("drift", id)
+		}
+		eng.SetSearch(driftBackend)
+
+		ctxFinal := func() context.Context {
+			return WithSessionID(withRequestView(t.Context(), makeRoutedWorktreeView(srv.graph)), "routed-v2-stale-final")
+		}
+		// Measure page 2 (2 rows: 1 stale.go + 1 missing.go) with generous cap to pick exact Stage 2 boundary.
+		p1Req := mcplib.CallToolRequest{}
+		p1Req.Params.Name = "search_symbols"
+		p1Req.Params.Arguments = map[string]any{"query": "drift", "limit": 2, "max_per_file": 20, "max_bytes": 16000}
+		p1Res, err := srv.wrapToolHandler(srv.handleSearchSymbols)(ctxFinal(), p1Req)
+		require.NoError(t, err)
+		require.False(t, p1Res.IsError, resultText(p1Res))
+		p1Cursor, _ := resultJSON(t, p1Res)["next_cursor"].(string)
+		require.NotEmpty(t, p1Cursor)
+		_, isV2 := parseSymbolCursor(p1Cursor)
+		require.True(t, isV2)
+
+		p2ProbeReq := mcplib.CallToolRequest{}
+		p2ProbeReq.Params.Name = "search_symbols"
+		p2ProbeReq.Params.Arguments = map[string]any{"query": "drift", "limit": 2, "max_per_file": 20, "max_bytes": 16000, "cursor": p1Cursor}
+		p2ProbeRes, err := srv.wrapToolHandler(srv.handleSearchSymbols)(ctxFinal(), p2ProbeReq)
+		require.NoError(t, err)
+		require.False(t, p2ProbeRes.IsError, resultText(p2ProbeRes))
+		fullFinalLen := len(resultText(p2ProbeRes))
+		fullFinalObj := resultJSON(t, p2ProbeRes)
+		require.NotContains(t, fullFinalObj, "next_cursor", "page 2 must be the final page")
+		require.Len(t, fullFinalObj["results"].([]any), 2)
+
+		// Now run a fresh sequence with max_bytes tightly below fullFinalLen (leaving room for both rows +
+		// worktree rider in respondJSONOrTOON, while overflowing once late stale_files/missing_files + hints
+		// land — forcing Stage 2 drift compaction while preserving both committed rows and CLI drift flags).
+		tightFinalCap := fullFinalLen - 160
+		ctxStage2 := func() context.Context {
+			return WithSessionID(withRequestView(t.Context(), makeRoutedWorktreeView(srv.graph)), "routed-v2-stage2")
+		}
+		p1Stage2Req := mcplib.CallToolRequest{}
+		p1Stage2Req.Params.Name = "search_symbols"
+		p1Stage2Req.Params.Arguments = map[string]any{"query": "drift", "limit": 2, "max_per_file": 20, "max_bytes": tightFinalCap}
+		p1Stage2Res, err := srv.wrapToolHandler(srv.handleSearchSymbols)(ctxStage2(), p1Stage2Req)
+		require.NoError(t, err)
+		require.False(t, p1Stage2Res.IsError, resultText(p1Stage2Res))
+		cur := resultJSON(t, p1Stage2Res)["next_cursor"].(string)
+		require.NotEmpty(t, cur)
+
+		p2Stage2Req := mcplib.CallToolRequest{}
+		p2Stage2Req.Params.Name = "search_symbols"
+		p2Stage2Req.Params.Arguments = map[string]any{"query": "drift", "limit": 2, "max_per_file": 20, "max_bytes": tightFinalCap, "cursor": cur}
+		p2Stage2Res, err := srv.wrapToolHandler(srv.handleSearchSymbols)(ctxStage2(), p2Stage2Req)
+		require.NoError(t, err)
+		require.False(t, p2Stage2Res.IsError, resultText(p2Stage2Res))
+		finalRaw := resultText(p2Stage2Res)
+		require.LessOrEqual(t, len(finalRaw), tightFinalCap)
+		finalObj := resultJSON(t, p2Stage2Res)
+		require.NotContains(t, finalObj, "next_cursor", "page 2 must remain the final page")
+		require.Len(t, finalObj["results"].([]any), 2, "both committed final-page rows must survive")
+		fresh, ok := finalObj["freshness"].(map[string]any)
+		require.True(t, ok)
+		require.NotContains(t, fresh, "stale_hint", "Stage 2 must omit bulky stale_hint prose")
+		require.NotContains(t, fresh, "missing_hint", "Stage 2 must omit bulky missing_hint prose")
+		require.Equal(t, true, fresh["stale"], "Stage 2 must preserve CLI-recognized stale flag")
+		require.Equal(t, true, fresh["missing"], "Stage 2 must preserve CLI-recognized missing flag")
+		require.Equal(t, float64(2), fresh["pending_file_count"])
+
+		// 3. Facade search terminal-page call with options: {max_bytes: 0} + stale files
+		// verifies pre-view facade normalization preserves opt-out and committed rows.
+		const facadeSession = "routed-v2-facade-optout"
+		srv.NoteSessionToolPolicy(facadeSession, FacadeSurfaceVersion, "hide")
+		ctxFacade := func() context.Context {
+			return WithSessionID(withRequestView(t.Context(), makeRoutedWorktreeView(srv.graph)), facadeSession)
+		}
+		facadeHandler := func(ctx context.Context, r mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+			return srv.handleFacade(ctx, "search", r)
+		}
+		facP1 := mcplib.CallToolRequest{}
+		facP1.Params.Name = "search"
+		facP1.Params.Arguments = map[string]any{
+			"operation": "symbols",
+			"query":     "drift",
+			"options":   map[string]any{"limit": 2, "max_per_file": 20, "max_bytes": 0},
+		}
+		facP1Res, err := srv.wrapToolHandler(facadeHandler)(ctxFacade(), facP1)
+		require.NoError(t, err)
+		require.False(t, facP1Res.IsError, resultText(facP1Res))
+		facCursor := resultJSON(t, facP1Res)["next_cursor"].(string)
+		require.NotEmpty(t, facCursor)
+
+		facP2 := mcplib.CallToolRequest{}
+		facP2.Params.Name = "search"
+		facP2.Params.Arguments = map[string]any{
+			"operation": "symbols",
+			"query":     "drift",
+			"options":   map[string]any{"limit": 2, "max_per_file": 20, "max_bytes": 0, "cursor": facCursor},
+		}
+		facP2Res, err := srv.wrapToolHandler(facadeHandler)(ctxFacade(), facP2)
+		require.NoError(t, err)
+		require.False(t, facP2Res.IsError, resultText(facP2Res))
+		facP2Obj := resultJSON(t, facP2Res)
+		require.Len(t, facP2Obj["results"].([]any), 2, "options:{max_bytes:0} must preserve all committed final-page rows")
+		require.NotContains(t, facP2Obj, "next_cursor")
+	})
+
+	// (c) Routed max_tokens call verifies _truncated_by_tokens: true and byte cap.
+	t.Run("routed_max_tokens", func(t *testing.T) {
+		const maxTok = 1100
+		req := mcplib.CallToolRequest{}
+		req.Params.Name = "diff_context"
+		req.Params.Arguments = map[string]any{
+			"scope":      "compare",
+			"base_ref":   "base-ref",
+			"format":     "json",
+			"max_tokens": maxTok,
+		}
+		res, err := diffSrv.wrapToolHandler(diffSrv.handleDiffContext)(diffCtx, req)
+		require.NoError(t, err)
+		require.False(t, res.IsError, resultText(res))
+		text := resultText(res)
+		require.LessOrEqual(t, len(text), tokensToBytes(maxTok))
+		obj := resultJSON(t, res)
+		require.Equal(t, true, obj["_truncated_by_tokens"])
+		require.Equal(t, float64(maxTok), obj["_max_tokens"])
+	})
+
+	// (d) Near-cap routed read_file with list metadata (omissions + dependents):
+	// verifies neither scalar content nor list metadata is dropped.
+	t.Run("routed_read_file_untouched", func(t *testing.T) {
+		srv, root := setupTestServer(t)
+		var lines strings.Builder
+		lines.WriteString("package main\n\n")
+		for i := 0; i < 40; i++ {
+			fmt.Fprintf(&lines, "func Line%02d() int { return %d }\n", i, i)
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(root, "target.go"), []byte(lines.String()), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "dep.go"), []byte("package main\nfunc UseTarget() int { return Line00() }\n"), 0o644))
+		_, err := srv.indexer.Index(root)
+		require.NoError(t, err)
+
+		// Measure unrouted read_file response with omissions (windowed) + dependents.
+		baseReq := mcplib.CallToolRequest{}
+		baseReq.Params.Name = "read_file"
+		baseReq.Params.Arguments = map[string]any{
+			"path": "target.go", "offset": 1, "limit": 10, "format": "json", "max_bytes": 0,
+		}
+		baseRes, err := srv.handleReadFile(t.Context(), baseReq)
+		require.NoError(t, err)
+		require.False(t, baseRes.IsError, resultText(baseRes))
+		baseObj := resultJSON(t, baseRes)
+		baseLen := len(resultText(baseRes))
+		require.NotEmpty(t, baseObj["content"])
+		require.NotEmpty(t, baseObj["omissions"], "fixture must emit windowed omission list metadata")
+
+		// Now call through wrapToolHandler on a routed worktree view with max_bytes = baseLen + 50
+		// (smaller than baseLen + worktree rider!). Because read_file is NOT a routed paginated tool,
+		// respondJSONOrTOON must NOT shrink its cap by the worktree rider, preserving content and omissions.
+		wtCtx := withRequestView(t.Context(), makeRoutedWorktreeView(srv.graph))
+		routedReq := mcplib.CallToolRequest{}
+		routedReq.Params.Name = "read_file"
+		routedReq.Params.Arguments = map[string]any{
+			"path": "target.go", "offset": 1, "limit": 10, "format": "json", "max_bytes": baseLen + 50,
+		}
+		routedRes, err := srv.wrapToolHandler(srv.handleReadFile)(wtCtx, routedReq)
+		require.NoError(t, err)
+		require.False(t, routedRes.IsError, resultText(routedRes))
+		routedObj := resultJSON(t, routedRes)
+		require.Equal(t, baseObj["content"], routedObj["content"])
+		require.Equal(t, baseObj["omissions"], routedObj["omissions"])
+		if deps, ok := baseObj["dependents"]; ok {
+			require.Equal(t, deps, routedObj["dependents"])
+		}
+	})
+}
+
+func TestOffsetPaginationExhaustiveWalkUnderBudget(t *testing.T) {
+	// 1. handleWinnowSymbols: mixed param/function kinds, fields:"id,name", doc meta-strip boundary,
+	// and unprojected TOON with nested contributions maps.
+	t.Run("winnow_symbols", func(t *testing.T) {
+		g := graph.New()
+		for i := 0; i < 10; i++ {
+			kind := graph.KindFunction
+			if i%2 == 1 {
+				kind = graph.KindParam
+			}
+			file := fmt.Sprintf("pkg/mod%02d.go", i)
+			id := fmt.Sprintf("%s::Sym%02d", file, i)
+			g.AddNode(&graph.Node{
+				ID: id, Name: fmt.Sprintf("Sym%02d", i), Kind: kind,
+				FilePath: file, Language: "go", StartLine: i + 1, EndLine: i + 5,
+				Meta: map[string]any{"doc": strings.Repeat("documentation text ", 6)},
+			})
+			if i > 0 {
+				g.AddEdge(&graph.Edge{
+					From: fmt.Sprintf("pkg/mod%02d.go::Sym%02d", i-1, i-1),
+					To:   id, Kind: graph.EdgeCalls,
+				})
+			}
+		}
+		srv := NewServer(query.NewEngine(g), g, nil, nil, zap.NewNop(), nil)
+
+		refReq := mcplib.CallToolRequest{}
+		refReq.Params.Name = "winnow_symbols"
+		refReq.Params.Arguments = map[string]any{"kind": "function,param", "limit": 50, "max_bytes": 0}
+		refRes, err := srv.handleWinnowSymbols(t.Context(), refReq)
+		require.NoError(t, err)
+		refRows := resultJSON(t, refRes)["results"].([]any)
+		require.Len(t, refRows, 10)
+		wantIDs := make([]string, len(refRows))
+		for i, r := range refRows {
+			wantIDs[i] = r.(map[string]any)["id"].(string)
+		}
+
+		// (a) Mixed param/function JSON walk under tight cap: zero interior param drops!
+		walkWinnow := func(extraArgs map[string]any, asTOON bool, capBytes int) []string {
+			t.Helper()
+			var got []string
+			cursor := ""
+			for page := 0; page < 20; page++ {
+				args := map[string]any{"kind": "function,param", "limit": 10, "max_bytes": capBytes}
+				for k, v := range extraArgs {
+					args[k] = v
+				}
+				if cursor != "" {
+					args["cursor"] = cursor
+				}
+				req := mcplib.CallToolRequest{}
+				req.Params.Name = "winnow_symbols"
+				req.Params.Arguments = args
+				res, err := srv.handleWinnowSymbols(t.Context(), req)
+				require.NoError(t, err)
+				require.False(t, res.IsError, resultText(res))
+				text := resultText(res)
+				require.LessOrEqual(t, len(text), capBytes, "page %d exceeded cap %d (len=%d)", page, capBytes, len(text))
+				var obj map[string]any
+				if asTOON {
+					decoded, err := toon.Decode([]byte(text), toon.WithStrictMode(true))
+					require.NoError(t, err)
+					obj = decoded.(map[string]any)
+				} else {
+					require.NoError(t, json.Unmarshal([]byte(text), &obj))
+				}
+				rows := obj["results"].([]any)
+				require.NotEmpty(t, rows)
+				for _, r := range rows {
+					got = append(got, r.(map[string]any)["id"].(string))
+				}
+				next, _ := obj["next_cursor"].(string)
+				if next == "" {
+					break
+				}
+				cursor = next
+			}
+			return got
+		}
+
+		require.Equal(t, wantIDs, walkWinnow(map[string]any{"format": "json"}, false, 1200),
+			"JSON walk with mixed param/function kinds must match reference 1-to-1")
+		require.Equal(t, wantIDs, walkWinnow(map[string]any{"format": "json", "fields": "id,name"}, false, 400),
+			"projected fields:id,name walk must match reference 1-to-1")
+		require.Equal(t, wantIDs, walkWinnow(map[string]any{"format": "toon"}, true, 1200),
+			"unprojected TOON walk with nested contributions maps must honor max_bytes and match reference 1-to-1")
+
+		// (b) doc meta-strip boundary: cap smaller than full JSON with doc, larger than stripped JSON without doc.
+		fullJSONLen := len(resultText(refRes))
+		strippedCap := fullJSONLen - 400
+		metaReq := mcplib.CallToolRequest{}
+		metaReq.Params.Name = "winnow_symbols"
+		metaReq.Params.Arguments = map[string]any{"kind": "function,param", "limit": 10, "format": "json", "max_bytes": strippedCap}
+		metaRes, err := srv.handleWinnowSymbols(t.Context(), metaReq)
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(resultText(metaRes)), strippedCap)
+		metaObj := resultJSON(t, metaRes)
+		require.Equal(t, true, metaObj[budgetTruncatedKey])
+		require.NotEmpty(t, metaObj["_meta_stripped"])
+		require.Len(t, metaObj["results"].([]any), 10, "meta-strip alone must keep all 10 rows without dropping rows")
+	})
+
+	// 2. handlePrefetchContext: equal-confidence ties, tabular TOON fitting without JSON-induced truncation,
+	// tight TOON/JSON exhaustive walk, and oversized include_source fallback.
+	t.Run("prefetch_context", func(t *testing.T) {
+		root := t.TempDir()
+		g := graph.New()
+		seedID := "pkg/seed.go::Seed"
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "pkg"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "pkg/seed.go"), []byte("package pkg\nfunc Seed() {}\n"), 0o644))
+
+		for i := 0; i < 8; i++ {
+			rel := fmt.Sprintf("pkg/cand%02d.go", i)
+			body := fmt.Sprintf("package pkg\nfunc Cand%02d() string {\n\treturn %q\n}\n", i, strings.Repeat("S", 1200))
+			require.NoError(t, os.WriteFile(filepath.Join(root, filepath.FromSlash(rel)), []byte(body), 0o644))
+		}
+		idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+		_, err := idx.Index(root)
+		require.NoError(t, err)
+		// Add identical 1-hop edges from Seed so every candidate shares the same confidence score (equal-confidence ties).
+		for i := 0; i < 8; i++ {
+			id := fmt.Sprintf("pkg/cand%02d.go::Cand%02d", i, i)
+			g.AddEdge(&graph.Edge{From: seedID, To: id, Kind: graph.EdgeCalls})
+		}
+		srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
+
+		refReq := mcplib.CallToolRequest{}
+		refReq.Params.Name = "prefetch_context"
+		refReq.Params.Arguments = map[string]any{"recent_symbols": seedID, "limit": 20, "format": "json", "max_bytes": 0}
+		refRes, err := srv.handlePrefetchContext(t.Context(), refReq)
+		require.NoError(t, err)
+		refJSONLen := len(resultText(refRes))
+		refCands := resultJSON(t, refRes)["candidates"].([]any)
+		require.Len(t, refCands, 8)
+		wantIDs := make([]string, len(refCands))
+		for i, c := range refCands {
+			wantIDs[i] = c.(map[string]any)["id"].(string)
+		}
+		// Repeated calls must produce identical deterministic tie order.
+		refRes2, err := srv.handlePrefetchContext(t.Context(), refReq)
+		require.NoError(t, err)
+		got2 := make([]string, 0, 8)
+		for _, c := range resultJSON(t, refRes2)["candidates"].([]any) {
+			got2 = append(got2, c.(map[string]any)["id"].(string))
+		}
+		require.Equal(t, wantIDs, got2, "equal-confidence candidates must sort deterministically")
+
+		// Tabular TOON fits untrimmed when JSON > cap >= TOON!
+		toonRefReq := mcplib.CallToolRequest{}
+		toonRefReq.Params.Name = "prefetch_context"
+		toonRefReq.Params.Arguments = map[string]any{"recent_symbols": seedID, "limit": 20, "format": "toon", "max_bytes": 0}
+		toonRefRes, err := srv.handlePrefetchContext(t.Context(), toonRefReq)
+		require.NoError(t, err)
+		toonRefLen := len(resultText(toonRefRes))
+		require.Less(t, toonRefLen, refJSONLen, "tabular TOON should be smaller than JSON")
+		midCap := toonRefLen + (refJSONLen-toonRefLen)/2
+		toonFitReq := mcplib.CallToolRequest{}
+		toonFitReq.Params.Name = "prefetch_context"
+		toonFitReq.Params.Arguments = map[string]any{"recent_symbols": seedID, "limit": 20, "format": "toon", "max_bytes": midCap}
+		toonFitRes, err := srv.handlePrefetchContext(t.Context(), toonFitReq)
+		require.NoError(t, err)
+		toonFitText := resultText(toonFitRes)
+		require.LessOrEqual(t, len(toonFitText), midCap)
+		decoded, err := toon.Decode([]byte(toonFitText), toon.WithStrictMode(true))
+		require.NoError(t, err)
+		toonFitObj := decoded.(map[string]any)
+		require.Len(t, toonFitObj["candidates"].([]any), 8, "fitting tabular TOON must not be truncated due to JSON size")
+		require.NotContains(t, toonFitObj, budgetTruncatedKey)
+
+		// Exhaustive JSON and TOON walks under tight max_bytes match reference 1-to-1.
+		for _, format := range []string{"json", "toon"} {
+			var got []string
+			cursor := ""
+			const tightCap = 520
+			for page := 0; page < 20; page++ {
+				args := map[string]any{"recent_symbols": seedID, "limit": 8, "format": format, "max_bytes": tightCap}
+				if cursor != "" {
+					args["cursor"] = cursor
+				}
+				req := mcplib.CallToolRequest{}
+				req.Params.Name = "prefetch_context"
+				req.Params.Arguments = args
+				res, err := srv.handlePrefetchContext(t.Context(), req)
+				require.NoError(t, err)
+				text := resultText(res)
+				require.LessOrEqual(t, len(text), tightCap)
+				var obj map[string]any
+				if format == "toon" {
+					dec, err := toon.Decode([]byte(text), toon.WithStrictMode(true))
+					require.NoError(t, err)
+					obj = dec.(map[string]any)
+				} else {
+					require.NoError(t, json.Unmarshal([]byte(text), &obj))
+				}
+				cands := obj["candidates"].([]any)
+				require.NotEmpty(t, cands)
+				for _, c := range cands {
+					got = append(got, c.(map[string]any)["id"].(string))
+				}
+				next, _ := obj["next_cursor"].(string)
+				if next == "" {
+					break
+				}
+				cursor = next
+			}
+			require.Equal(t, wantIDs, got, "prefetch_context %s walk must match reference 1-to-1", format)
+		}
+
+		// Oversized leading include_source: true body:
+		// (i) when cap is below row 0's source body (~1250 bytes), source is omitted before zero-row floor
+		//     while returning candidates + advancing next_cursor.
+		omitReq := mcplib.CallToolRequest{}
+		omitReq.Params.Name = "prefetch_context"
+		omitReq.Params.Arguments = map[string]any{
+			"recent_symbols": seedID, "limit": 8, "include_source": true, "format": "json", "max_bytes": 650,
+		}
+		omitRes, err := srv.handlePrefetchContext(t.Context(), omitReq)
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(resultText(omitRes)), 650)
+		omitObj := resultJSON(t, omitRes)
+		require.Equal(t, true, omitObj["source_omitted"])
+		require.NotEmpty(t, omitObj["candidates"].([]any))
+		require.NotEmpty(t, omitObj["next_cursor"])
+		for _, c := range omitObj["candidates"].([]any) {
+			require.NotContains(t, c.(map[string]any), "source")
+		}
+
+		// (ii) when cap allows at least 1 candidate WITH source, source is preserved.
+		keepReq := mcplib.CallToolRequest{}
+		keepReq.Params.Name = "prefetch_context"
+		keepReq.Params.Arguments = map[string]any{
+			"recent_symbols": seedID, "limit": 8, "include_source": true, "format": "json", "max_bytes": 2200,
+		}
+		keepRes, err := srv.handlePrefetchContext(t.Context(), keepReq)
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(resultText(keepRes)), 2200)
+		keepObj := resultJSON(t, keepRes)
+		require.NotContains(t, keepObj, "source_omitted")
+		keepCands := keepObj["candidates"].([]any)
+		require.NotEmpty(t, keepCands)
+		require.NotEmpty(t, keepCands[0].(map[string]any)["source"])
+	})
+
+	// 3. handleSourceSearchSymbols: late-disk-drift offset page trimmed in fitToolFreshnessBudget
+	// with max_tokens, tight one-row late-drift Step 1b compaction boundary, and pending-to-ready
+	// publication transition refusing "source"-tagged cursor.
+	t.Run("source_search_symbols_drift_and_origin_guard", func(t *testing.T) {
+		stack := newViewStack(t)
+		for i := 0; i < 6; i++ {
+			file := filepath.Join(stack.worktreeRoot, fmt.Sprintf("src_%02d.go", i))
+			require.NoError(t, os.WriteFile(file, []byte(fmt.Sprintf("package repo\nfunc SourceMatch%02d() {}\n", i)), 0o644))
+		}
+		routeViewCheckout(t, stack.store, stack.graphID, stack.commit, stack.dirty, store_sqlite.RoutePending)
+		stack.srv.freshnessWaiter = &fakeFreshnessWaiter{answer: func(int, string, string) (*indexer.CheckoutRefreshTicket, error) {
+			return nil, nil
+		}}
+
+		// Reference sequence via source search.
+		refRes, err := stack.callHandler(t, stack.worktreeRoot, "search_symbols", freshArgs(map[string]any{
+			"query": "SourceMatch", "query_class": "symbol", "limit": 20, "max_bytes": 0, requireExactArgName: true,
+		}, time.Second), stack.srv.handleSearchSymbols)
+		require.NoError(t, err)
+		require.False(t, refRes.IsError, resultText(refRes))
+		refObj := resultJSON(t, refRes)
+		refRows := refObj["results"].([]any)
+		require.Len(t, refRows, 6)
+		wantIDs := make([]string, len(refRows))
+		for i, r := range refRows {
+			wantIDs[i] = r.(map[string]any)["id"].(string)
+		}
+
+		// Exhaustive walk with max_tokens under source search — every page carries "source"-tagged cursor.
+		// Pick maxTok below the full 6-row response size so pagination splits into multiple pages regardless of temp path length.
+		var got []string
+		cursor := ""
+		var savedSourceCursor string
+		maxTok := bytesToTokens(len(resultText(refRes)) - 450)
+		for page := 0; page < 15; page++ {
+			args := freshArgs(map[string]any{
+				"query": "SourceMatch", "query_class": "symbol", "limit": 6, "max_tokens": maxTok, requireExactArgName: true,
+			}, time.Second)
+			if cursor != "" {
+				args["cursor"] = cursor
+			}
+			res, err := stack.callHandler(t, stack.worktreeRoot, "search_symbols", args, stack.srv.handleSearchSymbols)
+			require.NoError(t, err)
+			require.False(t, res.IsError, resultText(res))
+			text := resultText(res)
+			require.LessOrEqual(t, len(text), tokensToBytes(maxTok))
+			obj := resultJSON(t, res)
+			rows := obj["results"].([]any)
+			require.NotEmpty(t, rows)
+			for _, r := range rows {
+				got = append(got, r.(map[string]any)["id"].(string))
+			}
+			next, _ := obj["next_cursor"].(string)
+			if next != "" {
+				_, tag := decodeTaggedCursor(next)
+				require.Equal(t, "source", tag)
+				if savedSourceCursor == "" {
+					savedSourceCursor = next
+				}
+				require.Equal(t, true, obj["_truncated_by_tokens"])
+			}
+			if next == "" {
+				break
+			}
+			cursor = next
+		}
+		require.Equal(t, wantIDs, got)
+		require.NotEmpty(t, savedSourceCursor)
+
+		// Direct fitToolFreshnessBudget test:
+		// (a) Late-disk-drift offset page trimmed in fitToolFreshnessBudget with max_tokens preserves
+		//     _truncated_by_tokens: true and advances next_cursor accurately.
+		driftPayload := map[string]any{
+			"results":         refRows,
+			"total":           len(refRows),
+			"truncated":       false,
+			"ranking":         "lexical_name",
+			"query_class":     "symbol",
+			"source_evidence": map[string]any{"verified": true},
+			"freshness": map[string]any{
+				"stale_files": []map[string]any{
+					{"repo": "repo", "file": "src_00.go", "indexed_sha": "0123456789ab", "working_tree_dirty": true},
+					{"repo": "repo", "file": "src_01.go", "indexed_sha": "0123456789ab", "working_tree_dirty": true},
+				},
+				"stale_hint": "some result files changed on disk since indexing; re-read them before acting on the graph view",
+			},
+		}
+		driftRaw, err := json.Marshal(driftPayload)
+		require.NoError(t, err)
+		// Pick max_tokens large enough for 2 rows + compact freshness + next_cursor + token meta, smaller than all 6 rows.
+		twoRowProbe, err := json.Marshal(map[string]any{
+			"results":                 refRows[:2],
+			"total":                   len(refRows),
+			"truncated":               true,
+			"next_cursor":             encodeTaggedCursor(2, "source"),
+			"ranking":                 "lexical_name",
+			"query_class":             "symbol",
+			"source_evidence":         map[string]any{"verified": true},
+			"freshness":               map[string]any{"stale": true, "pending_file_count": 2},
+			"_truncated_by_budget":    true,
+			"_truncated_by_tokens":    true,
+			"_max_tokens":             999,
+			"_max_returned_results":   2,
+			"_original_count_results": len(refRows),
+		})
+		require.NoError(t, err)
+		fitTokens := bytesToTokens(len(twoRowProbe)+64) + 1
+		require.Less(t, tokensToBytes(fitTokens), len(driftRaw))
+		fitReq := mcplib.CallToolRequest{}
+		fitReq.Params.Name = "search_symbols"
+		fitReq.Params.Arguments = map[string]any{"query": "SourceMatch", "max_tokens": fitTokens}
+		fitRes := fitToolFreshnessBudget(t.Context(), fitReq, mcplib.NewToolResultText(string(driftRaw)))
+		require.False(t, fitRes.IsError, resultText(fitRes))
+		require.LessOrEqual(t, len(resultText(fitRes)), tokensToBytes(fitTokens))
+		fitObj := resultJSON(t, fitRes)
+		keptRows := fitObj["results"].([]any)
+		require.NotEmpty(t, keptRows)
+		require.Less(t, len(keptRows), len(refRows))
+		require.Equal(t, true, fitObj["_truncated_by_tokens"])
+		nextOff, nextTag := decodeTaggedCursor(fitObj["next_cursor"].(string))
+		require.Equal(t, len(keptRows), nextOff)
+		require.Equal(t, "source", nextTag)
+
+		// (b) Tight one-row late-drift boundary: Step 1b drift compaction keeps the row + advancing next_cursor
+		// instead of dropping the row to [].
+		oneRowPayload := map[string]any{
+			"results":         refRows[:1],
+			"total":           len(refRows),
+			"truncated":       true,
+			"next_cursor":     encodeTaggedCursor(1, "source"),
+			"ranking":         "lexical_name",
+			"query_class":     "symbol",
+			"source_evidence": map[string]any{"verified": true},
+			"freshness": map[string]any{
+				"stale_files": []map[string]any{
+					{"repo": "repo", "file": "src_00.go", "indexed_sha": "0123456789ab", "working_tree_dirty": true},
+				},
+				"stale_hint": "some result files changed on disk since indexing; re-read them before acting on the graph view",
+			},
+		}
+		oneRowFull, err := json.Marshal(oneRowPayload)
+		require.NoError(t, err)
+		// Cap below full one-row+hint payload so Step 1b Stage 2 compacts hints, keeping row 0 + next_cursor intact.
+		oneRowCap := len(oneRowFull) - 100
+		oneRowReq := mcplib.CallToolRequest{}
+		oneRowReq.Params.Name = "search_symbols"
+		oneRowReq.Params.Arguments = map[string]any{"query": "SourceMatch", "max_bytes": oneRowCap}
+		oneRowRes := fitToolFreshnessBudget(t.Context(), oneRowReq, mcplib.NewToolResultText(string(oneRowFull)))
+		require.False(t, oneRowRes.IsError, resultText(oneRowRes))
+		require.LessOrEqual(t, len(resultText(oneRowRes)), oneRowCap)
+		oneRowObj := resultJSON(t, oneRowRes)
+		require.Len(t, oneRowObj["results"].([]any), 1, "Step 1b compaction must preserve the single row")
+		require.Equal(t, encodeTaggedCursor(1, "source"), oneRowObj["next_cursor"])
+		oneRowFresh := oneRowObj["freshness"].(map[string]any)
+		require.Equal(t, true, oneRowFresh["stale"])
+		require.NotContains(t, oneRowFresh, "stale_hint")
+
+		// (c) Pending-to-ready publication transition: passing the "source"-tagged cursor to graph-ranked
+		// handleSearchSymbols refuses cleanly instead of silently applying to graph ranking.
+		readyReq := mcplib.CallToolRequest{}
+		readyReq.Params.Name = "search_symbols"
+		readyReq.Params.Arguments = map[string]any{
+			"query":  "SourceMatch",
+			"cursor": savedSourceCursor,
+		}
+		readyRes, err := stack.srv.handleSearchSymbols(t.Context(), readyReq)
+		require.NoError(t, err)
+		require.True(t, readyRes.IsError)
+		require.Contains(t, resultText(readyRes), "cursor invalidated")
+		require.Contains(t, resultText(readyRes), "restart without cursor")
+	})
+}
+
+func TestOffsetPaginationZeroRowFloor(t *testing.T) {
+	srv := buildWinnowGraph(t)
+	req := mcplib.CallToolRequest{}
+	req.Params.Name = "winnow_symbols"
+	req.Params.Arguments = map[string]any{
+		"kind":      "function",
+		"limit":     2,
+		"format":    "json",
+		"max_bytes": 180, // below skeleton + row 1
+	}
+	res, err := srv.handleWinnowSymbols(t.Context(), req)
+	require.NoError(t, err)
+	require.False(t, res.IsError, resultText(res))
+	obj := resultJSON(t, res)
+	require.Empty(t, obj["results"])
+	require.Equal(t, true, obj["truncated"])
+	require.Equal(t, true, obj[budgetTruncatedKey])
+	require.NotContains(t, obj, "next_cursor", "zero-row floor must clear stale next_cursor rather than skipping or looping")
+}

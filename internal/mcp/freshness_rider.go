@@ -948,20 +948,18 @@ func (s *Server) decorateToolFreshnessChecked(ctx context.Context, name string, 
 			res = decorateResultWithFreshness(res, fields)
 		}
 	}
-	// The outer facade wrapper retains the compact request. Use the same
-	// lowering as the handler so nested output budgets, including explicit
-	// opt-outs and top-level overrides, survive this final fit.
-	if output, ok := req.GetArguments()["output"].(map[string]any); ok {
-		_, bytesPresent := output["max_bytes"]
-		_, tokensPresent := output["max_tokens"]
-		if (bytesPresent || tokensPresent) && isFacadeToolName(req.Params.Name) {
-			if spec, ok := s.viewFacadeOperation(&req); ok {
-				req.Params.Arguments = normalizeFacadeArguments(spec, req.GetArguments())
-				req.Params.RawArguments = nil
-			}
+	return fitToolFreshnessBudget(ctx, s.normalizeFacadeFitRequest(req), res), nil
+}
+
+func (s *Server) normalizeFacadeFitRequest(req mcp.CallToolRequest) mcp.CallToolRequest {
+	if isFacadeToolName(req.Params.Name) {
+		if spec, ok := s.viewFacadeOperation(&req); ok {
+			req.Params.Name = spec.Legacy
+			req.Params.Arguments = normalizeFacadeArguments(spec, req.GetArguments())
+			req.Params.RawArguments = nil
 		}
 	}
-	return fitToolFreshnessBudget(ctx, req, res), nil
+	return req
 }
 
 func (s *Server) explicitFreshness(ctx context.Context, req mcp.CallToolRequest, label relationFreshness) relationFreshness {
@@ -1075,16 +1073,76 @@ func (s *Server) captureExplicitFreshness(ctx context.Context, req mcp.CallToolR
 
 type toolFreshnessBudgetKey struct{}
 
+type toolFreshnessBudget struct {
+	cap       int
+	source    budgetSource
+	sourceVal int
+}
+
+func isRoutedPaginatedTool(name string) bool {
+	switch name {
+	case "diff_context", "winnow_symbols", "prefetch_context", "search_symbols":
+		return true
+	default:
+		return false
+	}
+}
+
+// shedTopLevelPendingFiles drops bulky top-level pending_files arrays stamped
+// by label.apply(response) before generic longest-list-first trimming runs.
+func shedTopLevelPendingFiles(payload any, maxBytes int, asTOON bool) any {
+	if maxBytes <= 0 {
+		return payload
+	}
+	m, ok := payload.(map[string]any)
+	if !ok {
+		return payload
+	}
+	if _, hasFresh := m["graph_freshness"]; !hasFresh {
+		return payload
+	}
+	if _, hasPending := m["pending_files"]; !hasPending {
+		return payload
+	}
+	if sz, err := payloadWireSize(m, asTOON); err == nil && sz <= maxBytes {
+		return payload
+	}
+	cloned := maps.Clone(m)
+	delete(cloned, "pending_files")
+	return cloned
+}
+
+// routedViewJSONReserve computes the mandatory JSON view-rider byte overhead
+// at render time without mutating caller arguments. TOON carries view
+// provenance only in _meta and pays zero inline bytes.
+func routedViewJSONReserve(ctx context.Context, asTOON bool) int {
+	if asTOON {
+		return 0
+	}
+	view := requestViewFromContext(ctx)
+	if view == nil || view.rider == nil {
+		return 0
+	}
+	vf := viewRiderFields(view)
+	delete(vf, "pending_files")
+	vEncoded, err := json.Marshal(vf)
+	if err != nil {
+		return 0
+	}
+	return len(vEncoded) + 64
+}
+
 // Reserve the rider before the existing per-shape fitters choose rows. The
 // original cap remains request-local so a late publication gap is fitted too.
 func (s *Server) reserveToolFreshnessBudget(ctx context.Context, name string, req mcp.CallToolRequest) (context.Context, mcp.CallToolRequest) {
-	if _, reserved := ctx.Value(toolFreshnessBudgetKey{}).(int); reserved {
+	if _, reserved := ctx.Value(toolFreshnessBudgetKey{}).(toolFreshnessBudget); reserved {
 		return ctx, req
 	}
 	budget := effectiveBudget(req)
 	if budget <= 0 {
 		return ctx, req
 	}
+	origSource, origVal := resolveBudgetSource(req)
 	scope, ids, files := freshnessTargets(name, req)
 	if scope == "" {
 		return ctx, req
@@ -1100,12 +1158,31 @@ func (s *Server) reserveToolFreshnessBudget(ctx context.Context, name string, re
 	if label.state == "" {
 		return ctx, req
 	}
-	reserve := len(label.line()) + 1
-	if !isCompact(req) {
-		fields := make(map[string]any)
-		label.apply(fields)
-		encoded, _ := json.Marshal(fields)
-		reserve += 2*len(encoded) + 64 // JSON block or escaped GCX header metadata
+	lineReserve := len(label.line()) + 1
+	maxReserve := max(lineReserve, budget/4)
+	var reserve int
+	switch {
+	case isCompact(req) || s.isTOON(ctx, req):
+		reserve = lineReserve
+	case s.isGCX(ctx, req):
+		compactFields := make(map[string]any)
+		label.apply(compactFields)
+		delete(compactFields, "pending_files")
+		compactEncoded, _ := json.Marshal(compactFields)
+		reserve = min(lineReserve+len(compactEncoded)+32, maxReserve)
+	default:
+		fullFields := make(map[string]any)
+		label.apply(fullFields)
+		fullEncoded, _ := json.Marshal(fullFields)
+		fullReserve := lineReserve + 2*len(fullEncoded) + 64
+		if fullReserve <= maxReserve {
+			reserve = fullReserve
+		} else {
+			compactFields := maps.Clone(fullFields)
+			delete(compactFields, "pending_files")
+			compactEncoded, _ := json.Marshal(compactFields)
+			reserve = min(lineReserve+len(compactEncoded)+32, maxReserve)
+		}
 	}
 	args := maps.Clone(req.GetArguments())
 	if args == nil {
@@ -1113,12 +1190,30 @@ func (s *Server) reserveToolFreshnessBudget(ctx context.Context, name string, re
 	}
 	args["max_bytes"] = max(1, budget-reserve)
 	req.Params.Arguments, req.Params.RawArguments = args, nil
-	return context.WithValue(ctx, toolFreshnessBudgetKey{}, budget), req
+	return context.WithValue(ctx, toolFreshnessBudgetKey{}, toolFreshnessBudget{
+		cap:       budget,
+		source:    origSource,
+		sourceVal: origVal,
+	}), req
+}
+
+func isCommittedSymbolPage(req mcp.CallToolRequest, fields map[string]any) bool {
+	if _, isV2 := parseSymbolCursor(req.GetString("cursor", "")); isV2 {
+		return true
+	}
+	if next, _ := fields["next_cursor"].(string); next != "" {
+		if _, isV2 := parseSymbolCursor(next); isV2 {
+			return true
+		}
+	}
+	return req.Params.Name == "search_symbols" && req.GetString("cursor", "") == "" && fields["source_evidence"] == nil
 }
 
 func fitToolFreshnessBudget(ctx context.Context, req mcp.CallToolRequest, res *mcp.CallToolResult) *mcp.CallToolResult {
-	budget, reserved := ctx.Value(toolFreshnessBudgetKey{}).(int)
-	if !reserved {
+	budget := 0
+	if tb, reserved := ctx.Value(toolFreshnessBudgetKey{}).(toolFreshnessBudget); reserved {
+		budget = tb.cap
+	} else {
 		budget = effectiveBudget(req)
 	}
 	body, ok := singleTextContent(res)
@@ -1131,21 +1226,110 @@ func fitToolFreshnessBudget(ctx context.Context, req mcp.CallToolRequest, res *m
 		if !labelled {
 			return res
 		}
-		fitted, _ := applyBudget(fields, budget)
-		encoded, err := json.Marshal(fitted)
-		if err == nil && len(encoded) <= budget {
-			return rebuildTextResult(res, string(encoded))
+		// Step 1a: shed bulky optional pending_files before sacrificing any result rows.
+		if _, hasPending := rider["pending_files"]; hasPending {
+			strippedRider := maps.Clone(rider)
+			delete(strippedRider, "pending_files")
+			fields["freshness"] = strippedRider
+			rider = strippedRider
+			if encoded, err := json.Marshal(fields); err == nil && len(encoded) <= budget {
+				return rebuildTextResult(res, string(encoded))
+			}
 		}
+		// Step 1b: compact late stale_files/missing_files while preserving CLI drift detection.
+		staleArr, hasStale := rider["stale_files"].([]any)
+		missingArr, hasMissing := rider["missing_files"].([]any)
+		if hasStale || hasMissing {
+			compactDriftEntries := func(items []any) []map[string]any {
+				out := make([]map[string]any, 0, len(items))
+				for _, item := range items {
+					m, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					entry := make(map[string]any, 2)
+					if f, ok := m["file"]; ok {
+						entry["file"] = f
+					}
+					if r, ok := m["repo"]; ok {
+						entry["repo"] = r
+					}
+					out = append(out, entry)
+				}
+				return out
+			}
+			stage1 := maps.Clone(rider)
+			if hasStale {
+				stage1["stale_files"] = compactDriftEntries(staleArr)
+			}
+			if hasMissing {
+				stage1["missing_files"] = compactDriftEntries(missingArr)
+			}
+			fields["freshness"] = stage1
+			rider = stage1
+			if encoded, err := json.Marshal(fields); err == nil && len(encoded) <= budget {
+				return rebuildTextResult(res, string(encoded))
+			}
+			stage2 := maps.Clone(rider)
+			delete(stage2, "stale_files")
+			delete(stage2, "missing_files")
+			delete(stage2, "stale_hint")
+			delete(stage2, "missing_hint")
+			delete(stage2, "stale_file_count")
+			delete(stage2, "missing_file_count")
+			if len(staleArr) > 0 {
+				stage2["stale"] = true
+			}
+			if len(missingArr) > 0 {
+				stage2["missing"] = true
+			}
+			driftCount := len(staleArr) + len(missingArr)
+			existingCount := 0
+			switch v := stage2["pending_file_count"].(type) {
+			case float64:
+				existingCount = int(v)
+			case int:
+				existingCount = v
+			}
+			if existingCount < driftCount {
+				existingCount = driftCount
+			}
+			if existingCount > 0 {
+				stage2["pending_file_count"] = existingCount
+			}
+			fields["freshness"] = stage2
+			rider = stage2
+			if encoded, err := json.Marshal(fields); err == nil && len(encoded) <= budget {
+				return rebuildTextResult(res, string(encoded))
+			}
+		}
+		// Never generically discard committed v:2 search_symbols rows or collapse diff_context files.
+		if isCommittedSymbolPage(req, fields) || req.Params.Name == "diff_context" {
+			return mcp.NewToolResultError("freshness exceeds max_bytes")
+		}
+		// Step 2: offset-paginated tools reuse the unified prefix fitter so next_cursor stays exact.
+		if key := offsetCursorListKey(ctx, req); key != "" {
+			reserve := tokenBudgetDecorationReserve(req)
+			decorate := reserve == 0 || reserve < budget
+			fitted, _ := fitOffsetPaginatedPayload(ctx, fields, req, key, decodeCursor(req.GetString("cursor", "")), budget, nil, decorate, false)
+			if encoded, err := json.Marshal(fitted); err == nil && len(encoded) <= budget {
+				return rebuildTextResult(res, string(encoded))
+			}
+		} else {
+			fitted, _ := applyBudget(fields, budget)
+			if encoded, err := json.Marshal(fitted); err == nil && len(encoded) <= budget {
+				return rebuildTextResult(res, string(encoded))
+			}
+		}
+		// Step 3: wrapped text JSON fallback.
 		if wrapped, ok := fitWrappedTextJSON(fields, budget); ok {
 			return rebuildTextResult(res, string(wrapped))
 		}
-		// An indivisible scalar can leave no answer rows to trim. Keep an
-		// explicit partial response, including the full pending-file count.
+		// Step 4: indivisible scalar fallback keeping compact freshness metadata.
 		minimal := map[string]any{"freshness": maps.Clone(rider), budgetTruncatedKey: true}
 		minimalRider := minimal["freshness"].(map[string]any)
 		delete(minimalRider, "pending_files")
-		encoded, err = json.Marshal(minimal)
-		if err == nil && len(encoded) <= budget {
+		if encoded, err := json.Marshal(minimal); err == nil && len(encoded) <= budget {
 			return rebuildTextResult(res, string(encoded))
 		}
 		return mcp.NewToolResultError("freshness exceeds max_bytes")
