@@ -162,6 +162,9 @@ var plannerStatsIndexProbes = map[string]plannerStatsIndexProbe{
 	"edges_by_from_line_kind": {table: "edges"},
 	"edges_by_generation":     {table: "edges"},
 	"edges_by_kind":           {table: "edges"},
+	// The lazy (kind, view_gen) index: without its row a read by file and
+	// kind takes it over edges_by_file (planner_stats_checkpoint_test.go).
+	edgesByKindGenerationIndexName: {table: "edges"},
 	// Non-partial node indexes.
 	"nodes_by_file":       {table: "nodes"},
 	"nodes_by_generation": {table: "nodes"},

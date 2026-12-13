@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -26,6 +27,62 @@ func TestWarmupShrinkPermissionIsLiveAndDoesNotAuthorizeOtherCompletion(t *testi
 	release()
 	s.warmupWALWaiters.Store(0)
 	require.ErrorIs(t, s.reclaimCompletionCause(t.Context(), &walReclaimResult{warmupShrink: true}), errWALReclaimEditBurst)
+}
+
+// A refresh backing off may let shrink past a busy build lane, but an
+// announced edit must still win, even if the shrink already queued.
+func TestRefreshWALBackoffYieldsShrinkToAnnouncedEdit(t *testing.T) {
+	s, db := f2CheckpointFixture(t)
+	size := walShrinkKeepBytes + walShrinkMinSlice
+	previous := walShrinkInPlaceBytes
+	walShrinkInPlaceBytes = size
+	defer func() { walShrinkInPlaceBytes = previous }()
+	makeF2WALDeadTail(t, s, size)
+	lane := &fakeBuildLane{}
+	lane.install(s)
+	lane.held.Store(true)
+	defer lane.held.Store(false)
+	defer s.AnnounceRefreshWALWait()()
+
+	// Admit a shrink past the lane, but announce the edit before it gets
+	// the writer. The announcement alone must prevent the truncate.
+	s.writeMu.Lock()
+	queued := f2Async(t, func() error {
+		_, err := s.shrinkWALSliceOnce(t.Context(), db, walShrinkMinSlice)
+		return err
+	})
+	var release func()
+	func() {
+		defer s.writeMu.Unlock()
+		require.Eventually(t, func() bool { return s.writeMu.reclaimWaiters.Load() > 0 }, time.Second, time.Millisecond)
+		release = s.AnnounceWrite()
+	}()
+	defer release()
+	require.ErrorIs(t, queued(), walIntentDemand)
+	require.Equal(t, size, walFileSize(s.dbPath+"-wal"))
+
+	// The next pass sees the same edit before admission. It must leave the
+	// writer available and the pending cleanup intact.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*walReclaimYieldPoll)
+		defer cancel()
+		slices, _, reason, err := s.shrinkWALBoundedWithReason(ctx, db, 0)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, "writer_waiting", reason)
+		require.Zero(t, slices)
+	})
+	require.True(t, s.walShrinkPending.Load())
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, f2WritePayload(ctx, s, "foreground edit"))
+	release()
+
+	// Keep the lane busy and the refresh backed off until shrink finishes.
+	_, shrunk, err := s.shrinkWAL(ctx, db)
+	require.NoError(t, err)
+	require.Positive(t, shrunk)
+	require.Equal(t, walShrinkKeepBytes, walFileSize(s.dbPath+"-wal"))
+	require.False(t, s.walShrinkPending.Load())
 }
 
 func TestWarmupShrinkWithdrawnWhileWriterAdmissionQueued(t *testing.T) {

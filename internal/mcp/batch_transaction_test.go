@@ -27,11 +27,16 @@ import (
 func newAtomicBatchTestServer(t *testing.T, watcher watcherHistory) *Server {
 	t.Helper()
 	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
-	return &Server{
+	s := &Server{
 		watcher:             watcher,
 		session:             newSessionState(),
 		mutationReindexWait: 100 * time.Millisecond,
 	}
+	// A pending batch hands its graph tickets to a background settler that
+	// writes the final journal. Join it before the journal directory is
+	// removed; cleanups run in reverse order, so this runs first.
+	t.Cleanup(s.DrainBackground)
+	return s
 }
 
 func writeAtomicBatchFixture(t *testing.T, dir, name, content string) string {
@@ -586,16 +591,16 @@ func TestFacadeBatchLostReplyAfterCompletionReplaysOriginal(t *testing.T) {
 	}
 	options := map[string]any{"transaction_id": "lost-reply"}
 	change := map[string]any{"op": "edit_file", "path": path, "old_string": "before", "new_string": "after"}
-	args := map[string]any{"operation": "batch", "options": options, "changes": []any{change}}
+	args := map[string]any{"operation": "batch", "options": options, "changes": []any{change}, "commit_evidence": "v1"}
 	req := mcpgo.CallToolRequest{}
 	req.Params.Name, req.Params.Arguments = "edit", args
-	completed, release, exited := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	completed, release, exited := make(chan *mcpgo.CallToolResult, 1), make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
 	result, err := s.runBoundToolHandler(t.Context(), req, func(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
 		defer close(exited)
 		reply, err := s.handleFacade(ctx, "edit", req)
-		close(completed)
+		completed <- reply
 		<-release
 		return reply, err
 	})
@@ -603,7 +608,12 @@ func TestFacadeBatchLostReplyAfterCompletionReplaysOriginal(t *testing.T) {
 	require.True(t, result.IsError)
 	require.Contains(t, toolResultText(result), `batch_transaction={"transaction_id":"lost-reply"}`)
 	select {
-	case <-completed:
+	case original := <-completed:
+		require.NotNil(t, original.Meta)
+		require.Contains(t, original.Meta.AdditionalFields, batchHandoffMeta)
+		if result.Meta != nil {
+			require.NotContains(t, result.Meta.AdditionalFields, batchHandoffMeta)
+		}
 	default:
 		t.Fatal("completion did not precede the lost reply")
 	}
@@ -617,7 +627,9 @@ func TestFacadeBatchLostReplyAfterCompletionReplaysOriginal(t *testing.T) {
 	status := unmarshalResult(t, call(1, "change", map[string]any{"operation": "receipt", "options": options}))
 	require.Equal(t, "committed", status["disk_status"])
 	require.Equal(t, "fresh", status["graph_status"])
-	replay := unmarshalResult(t, call(2, "edit", args))
+	retried := call(2, "edit", args)
+	require.NotContains(t, retried.Meta.AdditionalFields, batchHandoffMeta)
+	replay := unmarshalResult(t, retried)
 	require.Equal(t, status["completed_at"], replay["completed_at"])
 	require.Equal(t, status["fingerprint"], replay["fingerprint"])
 	change["new_string"] = "different"
@@ -716,12 +728,36 @@ func TestAtomicBatchPendingSettlerJoinsBackgroundDrain(t *testing.T) {
 	close(done)
 }
 
+func TestAtomicBatchTestServerJoinsSettlerBeforeCleanup(t *testing.T) {
+	done := make(chan indexer.MutationResult, 1)
+	var s *Server
+	t.Run("local ack leaves graph pending", func(t *testing.T) {
+		s = newAtomicBatchTestServer(t, mutationTestWatcher{done: done, generation: 7})
+		path := writeAtomicBatchFixture(t, t.TempDir(), "pending.txt", "old\n")
+		receipt, err := s.runBatchTransaction(t.Context(), []batchEditItem{atomicFileEdit(path, "old", "new")}, "helper-drain")
+		require.NoError(t, err)
+		require.Equal(t, "pending", receipt.GraphStatus)
+	})
+	value, ok := s.batchTransactions.Load("helper-drain")
+	require.True(t, ok)
+	owned := value.(*batchTransactionState).ownsPublication()
+	s.DrainBackground()
+	close(done)
+	require.False(t, owned, "the settler outlived its test and could write into the removed journal directory")
+}
+
 func TestAtomicBatchPendingGraphReceiptCompletesWithoutDuplicateAdmission(t *testing.T) {
+	for _, mode := range []config.EditAckMode{config.EditAckLocal, config.EditAckFull} {
+		t.Run(string(mode), func(t *testing.T) { testPendingGraphReceipt(t, mode) })
+	}
+}
+
+func testPendingGraphReceipt(t *testing.T, mode config.EditAckMode) {
+	t.Helper()
 	done := make(chan indexer.MutationResult, 1)
 	var scheduled atomic.Int64
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled, done: done, generation: 7})
-	s.editAckMode = config.EditAckFull
-	s.mutationReindexWait = 5 * time.Millisecond
+	s.editAckMode = mode
 	path := writeAtomicBatchFixture(t, t.TempDir(), "pending.txt", "old\n")
 	edits := []batchEditItem{atomicFileEdit(path, "old", "new")}
 	receipt, err := s.runBatchTransaction(context.Background(), edits, "pending-graph")
@@ -732,8 +768,14 @@ func TestAtomicBatchPendingGraphReceiptCompletesWithoutDuplicateAdmission(t *tes
 		t.Fatalf("pending receipt = %+v", receipt)
 	}
 
-	// The batch still owns the live ticket independently of the bounded lookup
-	// registry. Expiry alone cannot make tracked work need replay.
+	// A full ACK can return at its deadline just before the worker hands
+	// the tickets to the settler. Model expiry only after that handoff.
+	value, ok := s.batchTransactions.Load(receipt.TransactionID)
+	require.True(t, ok)
+	state := value.(*batchTransactionState)
+	require.Eventually(t, func() bool {
+		return state.snapshot().CompletedAt != nil && state.ownsPublication()
+	}, time.Second, time.Millisecond)
 	s.mutationReceipts.Delete(receipt.Files[0].ReindexReceipt)
 	stillOwned, err := s.batchTransactionStatus(t.Context(), "pending-graph")
 	require.NoError(t, err)

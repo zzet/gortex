@@ -1482,7 +1482,9 @@ const localizationAnswerClaimDiscipline = "Name only symbols this page lists or 
 // Every later navigation call in the session replays this evidence, so a
 // caller whose user has moved on to another request must be told how to
 // start it; without this line the release exists only in code.
-const localizationNewUserTaskRelease = `If the user has since asked something else, start that request with explore(operation:"localize", task:"<request>", options:{new_user_task:true}).`
+const localizationNewUserTaskRelease = `For a new request use options:{new_user_task:true} with explore.task for diagnosis or changes, or explore.localize for a location-only answer.`
+
+const localizationContinuationDirective = `For diagnosis or changes, continue with explore(operation:"task", task:"<same request>", options:{continue_task:true}).`
 
 // The directive is the only instruction the caller sees on a terminal page, so
 // it names the one failure mode measurement keeps finding: an answer that
@@ -1498,7 +1500,7 @@ const localizationNewUserTaskRelease = `If the user has since asked something el
 // caller's own statements against 2% on pages without it. Ask for the answer,
 // name what the answer should carry, and leave the caller free to disagree —
 // its disagreement is right more often than not.
-const localizationAnswerReadyDirective = "Localization for this task is complete. Answer now from this evidence, naming the files and symbols you rely on. If it does not fit the request, say so and name what does — your judgement about the code is welcome, another navigation call is not. " + localizationAnswerClaimDiscipline + " " + localizationNewUserTaskRelease
+const localizationAnswerReadyDirective = "Localization for this task is complete. For a location-only request, answer from this evidence and stop. If it does not fit, say so. " + localizationAnswerClaimDiscipline + " " + localizationContinuationDirective + " " + localizationNewUserTaskRelease
 
 // The same instruction as a closing line is read after the answer is already
 // shaped, which is why it is obeyed at a rate indistinguishable from absence.
@@ -1506,13 +1508,13 @@ const localizationAnswerReadyDirective = "Localization for this task is complete
 // how many candidates, what each row must carry, and the one thing a caller
 // must not leave out when nothing corroborated the match. Two lines is the
 // budget — every byte here is a byte the evidence rows do not get.
-const localizationAnswerShapeDirective = "ANSWER WITH: the 2-3 strongest candidates below, each as its file plus a bare qualified identifier (Class.method), nothing trailing it.\n" +
-	"If the match is unconfirmed, say so in the answer."
+const localizationAnswerShapeDirective = "Location-only answer: the 2-3 strongest candidates as file + bare qualified ID (Class.method).\n" +
+	"Say if the match is unconfirmed."
 
 // localizationUnconfirmedAnswerDirective closes a page that terminates without
 // corroboration. It must not read as the proven directive: the caller has to
 // know the bounded allowance ran out and the candidates were never confirmed.
-const localizationUnconfirmedAnswerDirective = "The bounded localization allowance is spent and nothing corroborated these candidates. Answer now from them, naming the files and symbols you rely on, and say plainly that the match is unconfirmed. " + localizationAnswerClaimDiscipline + " " + localizationNewUserTaskRelease
+const localizationUnconfirmedAnswerDirective = "The bounded lookup ended without corroboration. For a location-only answer, name the files and symbols you rely on and say the match is unconfirmed. " + localizationAnswerClaimDiscipline + " " + localizationContinuationDirective + " " + localizationNewUserTaskRelease
 
 const (
 	localizationAnswerHeading      = "LOCALIZATION:"
