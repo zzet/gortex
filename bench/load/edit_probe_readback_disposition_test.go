@@ -59,6 +59,10 @@ func TestMarkExactClaimedIncorrect(t *testing.T) {
 		Kind: editProbeReadbackTypedRefusal, ErrorCode: "file_view_pending", RequestedView: view, ActualView: view, Exact: &exact}}
 	fallback := answer(false, &exact, "", none)
 	fallback.Disposition.ActualView = "base"
+	// The body of a deferred source read labels itself, with no freshness object.
+	sourcePending := editProbeReadback{Kind: "source", ConcurrentCommits: none, Disposition: editProbeReadbackDispositionKind("source", nil,
+		map[string]any{"id": "a.go::F", "source_state": "pending", "source_reason": "external_write", "complete": false}, nil, nil)}
+	sourcePending.Disposition.RequestedView, sourcePending.Disposition.ActualView, sourcePending.Disposition.Exact = view, view, &exact
 	for name, tc := range map[string]struct {
 		back editProbeReadback
 		want int
@@ -66,6 +70,7 @@ func TestMarkExactClaimedIncorrect(t *testing.T) {
 		"exact unlabelled wrong":    {answer(false, &exact, "", none), 1},
 		"exact claimed fresh wrong": {answer(false, &exact, "fresh", none), 1},
 		"labelled pending":          {answer(false, &exact, "pending", none), 0},
+		"source body pending":       {sourcePending, 0},
 		"raced a same-file commit":  {answer(false, &exact, "", observed), 0},
 		"attribution unavailable":   {answer(false, &exact, "", &editProbeCommitWitness{State: "unavailable"}), 0},
 		"not exact":                 {answer(false, &inexact, "", none), 0},

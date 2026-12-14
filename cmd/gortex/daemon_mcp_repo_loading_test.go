@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/indexer"
+	gortexmcp "github.com/zzet/gortex/internal/mcp"
 )
 
 // loadingDispatcherSetup builds a dispatcher whose daemon has one registered
@@ -72,6 +74,32 @@ func toolResultText(t *testing.T, parsed map[string]any) string {
 	block, _ := content[0].(map[string]any)
 	text, _ := block["text"].(string)
 	return text
+}
+
+func TestRESTCWDAdmissionPreservesLoadingClassification(t *testing.T) {
+	d, _, _, loading := loadingDispatcherSetup(t)
+
+	status, body, handled := d.restCWDAdmission(t.Context(), loading, "search_symbols", map[string]any{"query": "LoadProbe"})
+	require.True(t, handled)
+	require.Equal(t, http.StatusServiceUnavailable, status)
+	var refusal gortexmcp.StructuredError
+	require.NoError(t, json.Unmarshal(body, &refusal))
+	require.Equal(t, gortexmcp.ErrCodeRepoLoading, refusal.ErrorCode)
+	require.True(t, refusal.Retriable)
+	require.Equal(t, loading, refusal.Data["path"])
+	require.NotContains(t, refusal.Message, "gortex track")
+
+	status, body, handled = d.restCWDAdmission(t.Context(), loading, "index_health", nil)
+	require.True(t, handled)
+	require.Equal(t, http.StatusOK, status)
+	var result map[string]any
+	require.NoError(t, json.Unmarshal(body, &result))
+	require.Contains(t, result, "content")
+
+	status, body, handled = d.restCWDAdmission(t.Context(), loading, "track_repository", map[string]any{"path": loading})
+	require.False(t, handled, "loading bootstrap call must reach its handler")
+	require.Zero(t, status)
+	require.Nil(t, body)
 }
 
 func TestDispatcher_LoadingRepo_AnswersByMethod(t *testing.T) {

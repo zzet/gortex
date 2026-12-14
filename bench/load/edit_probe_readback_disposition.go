@@ -89,6 +89,12 @@ func editProbeReadbackDispositionKind(kind string, raw json.RawMessage, payload 
 	}
 	out := &editProbeReadbackDisposition{Kind: editProbeReadbackAnswer}
 	out.FreshnessState, out.FreshnessReason, out.FreshnessComplete = editProbeAnswerFreshness(payload)
+	// A source answer can say it is pending in its own body (source_state)
+	// with no freshness label; that is a label too.
+	if state, _ := payload["source_state"].(string); out.FreshnessState == "" && state != "" {
+		out.FreshnessState = state
+		out.FreshnessReason, _ = payload["source_reason"].(string)
+	}
 	if nodes, ok := payload["nodes"].([]any); ok {
 		count := len(nodes)
 		out.NodeCount = &count
