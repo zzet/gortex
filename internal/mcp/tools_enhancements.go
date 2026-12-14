@@ -3119,6 +3119,12 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		if err := ctx.Err(); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
+		// A parameter or local is part of its function's row, whose source
+		// already shows it. As rows of their own they took two of the 50
+		// slots per edited function and pushed whole files out of the reply.
+		if kind := graph.NodeKind(cs.Kind); kind == graph.KindParam || kind == graph.KindLocal {
+			continue
+		}
 		node := reader.GetNode(cs.ID)
 		if node == nil {
 			continue
@@ -3253,6 +3259,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	for _, g := range groups {
 		totalSymbols += len(g.Symbols)
 	}
+	totalFiles := len(groups)
 	truncated := false
 	if totalSymbols > 50 {
 		truncated = true
@@ -3285,7 +3292,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			}
 		}
 		if truncated {
-			fmt.Fprintf(&b, "... truncated (%d total symbols)\n", totalSymbols)
+			fmt.Fprintf(&b, "... truncated (%d total symbols, %d of %d files omitted)\n", totalSymbols, totalFiles-len(groups), totalFiles)
 		}
 		if hasUnknown {
 			b.WriteString("incomplete: impact budget exhausted; unscored files marked UNKNOWN\n")
@@ -3298,7 +3305,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	return s.respondJSONOrTOON(ctx, req, map[string]any{
 		"files":         groups,
 		"total_symbols": totalSymbols,
-		"total_files":   len(groups),
+		"total_files":   totalFiles,
+		"omitted_files": totalFiles - len(groups),
 		"truncated":     truncated,
 		"complete":      complete,
 	})
