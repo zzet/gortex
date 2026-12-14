@@ -17,10 +17,11 @@ const checkoutPublicationStallThreshold = 3
 // Stall reasons. A failed cycle's reason is stallReasonFailedPrefix followed
 // by checkoutCycleFailureClass of its error. The others name what stopped a
 // rescheduled cycle (CheckoutCycle.rescheduledBy): the working tree moving
-// under its builds, a lost route flip, the primary base advancing, or the
-// checkout committing under the cycle.
+// under its builds, a lost route flip, the primary base advancing, the
+// checkout committing under the cycle, or insufficient WAL headroom.
 const (
 	stallReasonTornByMotion = "torn_by_motion"
+	stallReasonWALPressure  = "wal_pressure"
 	stallReasonRouteMoved   = "route_moved"
 	stallReasonBaseMoved    = "base_moved"
 	stallReasonHeadMoved    = "head_moved"
@@ -49,8 +50,9 @@ type CheckoutPublicationStall struct {
 	// StallReason is the latest cycle's outcome: torn_by_motion (the working
 	// tree moved under its builds), route_moved (a lost route flip),
 	// base_moved (the primary base advanced under it), head_moved (the
-	// checkout committed under it), or failed:<class> with the bounded class
-	// of checkoutCycleFailureClass.
+	// checkout committed under it), wal_pressure (a background drain waited
+	// for WAL headroom), or failed:<class> with the bounded class of
+	// checkoutCycleFailureClass.
 	StallReason string `json:"stall_reason"`
 	// ChangeSetSize is how many paths the latest working-tree build planned
 	// over the parent it stood on (the routed parent for a chained delta), 0
