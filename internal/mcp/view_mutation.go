@@ -152,7 +152,7 @@ func (s *Server) awaitRouteRecomposition(ctx context.Context, view *requestView)
 	resumeIntent := suspendSourceMutationWriteIntent(ctx)
 	defer resumeIntent()
 	return awaitRouteRecompositionTickets(ctx, func(ctx context.Context) (*indexer.CheckoutRefreshTicket, error) {
-		return s.lifecycle.RequestCheckoutRefresh(ctx, view.rider.CheckoutID, view.viewRoot)
+		return s.lifecycle.RequestCheckoutRefresh(indexer.WithEditRefreshDemand(ctx), view.rider.CheckoutID, view.viewRoot)
 	})
 }
 

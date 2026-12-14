@@ -218,6 +218,11 @@ func projectFile(ctx context.Context, idx *indexer.Indexer, absPath string, raw 
 func newProjectionEntry(absPath, repoPrefix string, projection *indexer.Projection, raw []byte, commitSeq uint64, disk diskStamp) *projectionEntry {
 	layer := graph.NewOverlayLayer()
 	layer.MarkFile(projection.GraphPath, false)
+	layer.SetFileMeta(repoPrefix, projection.GraphPath, graph.FileMetaRow{
+		FilePath:    projection.GraphPath,
+		ContentHash: projection.ContentHash,
+		Size:        projection.ContentSize,
+	})
 	for _, n := range projection.Nodes {
 		layer.AddNode(projection.GraphPath, n)
 	}
