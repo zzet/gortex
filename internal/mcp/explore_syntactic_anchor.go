@@ -93,7 +93,7 @@ func exploreSyntacticAnchorsWithIntent(task string, intent exploreQueryIntent) [
 
 	for lane, laneTokens := range [2][]string{tokens, exploreFencedCodeTokens(task)} {
 		for _, token := range laneTokens {
-			if strings.HasPrefix(token, "--") {
+			if strings.HasPrefix(token, "--") || strings.ContainsAny(token, "/\\") {
 				continue
 			}
 			if exploreSyntacticAnchorRuntimeDataPath(token) || !exploreCodeShapedToken(token) {
@@ -241,13 +241,110 @@ func exploreUnquotedCodeTokens(task string) []string {
 		}
 		masked.WriteRune(r)
 	}
-	return strings.FieldsFunc(masked.String(), func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '.' && r != ':' && r != '-'
+	isLegacySplit := func(r rune) bool {
+		return r == '/' || r == '\\' || r == '[' || r == ']' || r == '+' || r == '@'
+	}
+	rawChunks := strings.FieldsFunc(masked.String(), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) &&
+			r != '_' && r != '.' && r != ':' && r != '-' && !isLegacySplit(r)
 	})
+	out := make([]string, 0, len(rawChunks))
+	for _, chunk := range rawChunks {
+		if !strings.ContainsAny(chunk, "/\\[]+@") {
+			out = append(out, chunk)
+		} else if sep := strings.LastIndex(chunk, "::"); sep > 0 && exploreDirectorySourcePathToken(chunk[:sep]) {
+			out = append(out, chunk[:sep])
+			if tail := chunk[sep+2:]; tail != "" {
+				out = append(out, strings.FieldsFunc(tail, isLegacySplit)...)
+			}
+		} else if exploreDirectorySourcePathToken(chunk) {
+			out = append(out, chunk)
+		} else {
+			out = append(out, strings.FieldsFunc(chunk, isLegacySplit)...)
+		}
+	}
+	return out
+}
+
+func stripExplorePathLineSuffix(path string) string {
+	s := strings.Trim(strings.TrimSpace(path), "`'\"(){}<>,;?!:")
+	for len(s) > 1 && s != ".." && !strings.HasSuffix(s, "/..") && !strings.HasSuffix(s, "\\..") && s[len(s)-1] == '.' {
+		s = s[:len(s)-1]
+	}
+	if strings.HasPrefix(s, "[") {
+		depth, closeIdx := 0, -1
+		for i := 0; i < len(s) && closeIdx < 0; i++ {
+			switch s[i] {
+			case '[':
+				depth++
+			case ']':
+				if depth--; depth == 0 {
+					closeIdx = i
+				}
+			}
+		}
+		switch {
+		case closeIdx < 0:
+			return stripExplorePathLineSuffix(s[1:])
+		case closeIdx == len(s)-1:
+			return stripExplorePathLineSuffix(s[1 : len(s)-1])
+		case strings.ContainsAny(s[1:closeIdx], "/\\"):
+			return stripExplorePathLineSuffix(s[1:closeIdx] + s[closeIdx+1:])
+		}
+	}
+	for seg := s[strings.LastIndexAny(s, "/\\")+1:]; strings.HasSuffix(s, "]") && strings.Count(seg, "]") > strings.Count(seg, "["); seg = s[strings.LastIndexAny(s, "/\\")+1:] {
+		s = s[:len(s)-1]
+	}
+	if sep := strings.LastIndex(s, "::"); sep > 0 {
+		return stripExplorePathLineSuffix(s[:sep])
+	}
+	base := s[strings.LastIndexAny(s, "/\\")+1:]
+	if loc := exploreLineCoordSuffixRE.FindStringIndex(base); loc != nil && loc[0] > 0 {
+		if dot := strings.LastIndexByte(base[:loc[0]], '.'); dot > 0 && dot < loc[0]-1 {
+			return stripExplorePathLineSuffix(s[:len(s)-len(base)+loc[0]])
+		}
+	}
+	return s
+}
+
+func exploreDirectorySourcePathToken(chunk string) bool {
+	if !strings.ContainsAny(chunk, "/\\") || strings.Contains(chunk, "://") || strings.Contains(chunk, "(*") {
+		return false
+	}
+	cleaned := strings.ReplaceAll(stripExplorePathLineSuffix(chunk), "\\", "/")
+	norm := strings.TrimPrefix(cleaned, "./")
+	firstSlash, lastSlash := strings.IndexByte(norm, '/'), strings.LastIndexByte(norm, '/')
+	if strings.HasPrefix(cleaned, "//") || firstSlash <= 0 || lastSlash <= 0 || lastSlash == len(norm)-1 ||
+		!exploreSourceExtension(filepath.Ext(norm[lastSlash+1:])) {
+		return false
+	}
+	for _, suffix := range []string{".ai", ".com", ".dev", ".io", ".net", ".org"} {
+		if strings.HasSuffix(strings.ToLower(norm[:firstSlash]), suffix) {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		depth := 0
+		for i := 0; i < len(seg) && depth >= 0; i++ {
+			switch seg[i] {
+			case '[':
+				depth++
+			case ']':
+				if depth--; i > 0 && seg[i-1] == '[' {
+					return false
+				}
+			}
+		}
+		if seg == "" || depth != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 const (
 	exploreSourceRangeSignal      = "explore_source_range"
+	exploreCitedFileSignal        = "explore_cited_file"
 	exploreSourceRangeMaxAnchors  = 4
 	exploreSourceRangeContextSize = 320
 	exploreSourceRangeMaxSpan     = 512
@@ -255,8 +352,10 @@ const (
 )
 
 var (
+	exploreSourcePathRE        = regexp.MustCompile(`(?:[A-Za-z0-9_@+.-]+|\[{1,2}\.{0,3}[A-Za-z0-9_-]+\]{1,2})*(?:[\\/](?:[A-Za-z0-9_@+.-]+|\[{1,2}\.{0,3}[A-Za-z0-9_-]+\]{1,2})+)+|(?:[A-Za-z0-9_@+-]+|\[{1,2}\.{0,3}[A-Za-z0-9_-]+\]{1,2})+(?:\.[A-Za-z0-9_@+-]+)+`)
+	exploreLineCoordSuffixRE   = regexp.MustCompile("(?i)[`'\"]?:[0-9]{1,8}(?:[-–—:][0-9]{1,8})?[`'\"]?$")
 	exploreSourceRangeLineRE   = regexp.MustCompile(`(?i)\blines?\s+([0-9]{1,8})(?:(?:\s+to\s+|\s*[-–—]\s*)([0-9]{1,8}))?`)
-	exploreSourceRangeInlineRE = regexp.MustCompile(`^\s*:([0-9]{1,8})(?:[-–—]([0-9]{1,8}))?`)
+	exploreSourceRangeInlineRE = regexp.MustCompile("^[`'\"]?\\s*:([0-9]{1,8})(?:[-–—]([0-9]{1,8}))?")
 )
 
 // exploreSourceRangeSpecs pairs an explicit source path with the line citation
@@ -264,14 +363,14 @@ var (
 // later "Lines X to Y" fragment; stack traces commonly use path:line instead.
 // Both shapes are bounded and ignored unless the path has a source extension.
 func exploreSourceRangeSpecs(task string) []rangeSpec {
-	matches := exploreArtifactPathRE.FindAllStringIndex(task, -1)
+	matches := exploreSourcePathRE.FindAllStringIndex(task, -1)
 	if len(matches) == 0 {
 		return nil
 	}
 	seen := make(map[string]struct{}, exploreSourceRangeMaxAnchors)
 	out := make([]rangeSpec, 0, exploreSourceRangeMaxAnchors)
 	for index, match := range matches {
-		path := strings.Trim(task[match[0]:match[1]], "`'\"()[]{}<>,;")
+		path := stripExplorePathLineSuffix(task[match[0]:match[1]])
 		normalizedPath := strings.ReplaceAll(path, "\\", "/")
 		if !exploreSourceExtension(filepath.Ext(normalizedPath)) {
 			continue
@@ -531,10 +630,16 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 	reader graph.Reader,
 	scope query.QueryOptions,
 ) []*rerank.Candidate {
-	specs := exploreSourceRangeSpecs(task)
-	if s == nil || reader == nil || len(specs) == 0 || ctx.Err() != nil {
+	if s == nil || reader == nil || ctx.Err() != nil {
 		return ordinary
 	}
+	specs := exploreSourceRangeSpecs(task)
+	proseFiles := exploreProseDirectorySourceFiles(task, exploreSourceRangeMaxAnchors)
+	if len(specs) == 0 && len(proseFiles) == 0 {
+		return ordinary
+	}
+	ctx = withLocalizationFileRequestBudget(ctx)
+	budget := localizationFileBudgetFor(ctx)
 	type resolvedRange struct {
 		spec       rangeSpec
 		graphPaths []string
@@ -542,6 +647,12 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 	resolved := make([]resolvedRange, 0, len(specs))
 	orderedPaths := make([]string, 0, len(specs)*exploreSourceRangeMaxAliases)
 	seenPaths := make(map[string]struct{}, len(specs)*exploreSourceRangeMaxAliases)
+	rangeScope := scope
+	if len(rangeScope.RepoAllow) == 0 {
+		if singleRepo, unambiguous := s.resolveExploreSourceLiteralRepoPrefix("", scope); unambiguous && singleRepo != "" {
+			rangeScope.RepoAllow = map[string]bool{singleRepo: true}
+		}
+	}
 	for _, spec := range specs {
 		absPath, relPath, err := s.resolveFilePath(ctx, spec.File)
 		resolvedGraphPath := ""
@@ -553,7 +664,7 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 			}
 		}
 		graphPaths := exploreSourceRangeScopedGraphPathAliases(
-			spec.File, resolvedGraphPath, resolvedRepoPrefix, scope,
+			spec.File, resolvedGraphPath, resolvedRepoPrefix, rangeScope,
 		)
 		if len(graphPaths) == 0 {
 			continue
@@ -566,15 +677,19 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 			}
 		}
 	}
-	if len(resolved) == 0 {
+	if len(resolved) == 0 && len(proseFiles) == 0 {
 		return ordinary
 	}
-	indexes := s.buildFileSymbolIndexForOrderedPathsScopedReaderContext(ctx, reader, orderedPaths, scope)
+	var indexes map[string]*fileSymbolIndex
+	if len(resolved) > 0 {
+		indexes = s.buildFileSymbolIndexForOrderedPathsScopedReaderContext(ctx, reader, orderedPaths, scope)
+	}
 	if ctx.Err() != nil {
 		return ordinary
 	}
 	exactNodes := make([]*graph.Node, 0, len(resolved))
-	seenNodes := make(map[string]struct{}, len(resolved))
+	seenNodes := make(map[string]struct{}, exploreSourceRangeMaxAnchors)
+	coveredFiles := make(map[string]struct{}, exploreSourceRangeMaxAnchors)
 	for _, item := range resolved {
 		if ctx.Err() != nil {
 			return ordinary
@@ -589,6 +704,9 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 				continue
 			}
 			seenNodes[node.ID] = struct{}{}
+			if fp := filepath.ToSlash(node.FilePath); fp != "" {
+				coveredFiles[fp] = struct{}{}
+			}
 			exactNodes = append(exactNodes, node)
 			if len(exactNodes) == exploreSourceRangeMaxAnchors {
 				break
@@ -598,17 +716,93 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 			break
 		}
 	}
-	if ctx.Err() != nil || len(exactNodes) == 0 {
+	if ctx.Err() != nil {
 		return ordinary
 	}
 	ordinaryByID := make(map[string]*rerank.Candidate, len(ordinary))
-	for _, candidate := range ordinary {
-		if candidate != nil && candidate.Node != nil {
+	ordinaryPos := make(map[string]int, len(ordinary))
+	var ordinaryByFile map[string][]*rerank.Candidate
+	needCited := len(proseFiles) > 0 && len(exactNodes) < exploreSourceRangeMaxAnchors
+	if needCited {
+		ordinaryByFile = make(map[string][]*rerank.Candidate, 8)
+	}
+	for idx, candidate := range ordinary {
+		if candidate == nil || candidate.Node == nil {
+			continue
+		}
+		if _, dup := ordinaryByID[candidate.Node.ID]; !dup {
 			ordinaryByID[candidate.Node.ID] = candidate
+			ordinaryPos[candidate.Node.ID] = idx
+		}
+		if needCited && scope.ScopeAllows(candidate.Node) && s.nodeInSessionScope(ctx, candidate.Node) {
+			if fp := filepath.ToSlash(candidate.Node.FilePath); fp != "" {
+				ordinaryByFile[fp] = append(ordinaryByFile[fp], candidate)
+			}
 		}
 	}
-	out := make([]*rerank.Candidate, 0, len(ordinary)+len(exactNodes))
-	promoted := make(map[string]struct{}, len(exactNodes))
+	var citedCandidates []*rerank.Candidate
+	if needCited {
+		intent := classifyExploreQueryIntent(task)
+		anchors := exploreSyntacticAnchorsWithIntent(task, intent)
+		primaryScope := s.localizationNodeScopeWithTests(ctx, scope, !intent.test, localizationFileIndexKinds...)
+		dataScope := s.localizationNodeScopeWithTests(ctx, scope, !intent.test, graph.KindConstant, graph.KindVariable)
+		for _, rawFile := range proseFiles {
+			if len(exactNodes)+len(citedCandidates) >= exploreSourceRangeMaxAnchors || ctx.Err() != nil {
+				break
+			}
+			graphPaths := s.exploreCitedFileGraphPaths(ctx, rawFile, scope)
+			covered := false
+			for _, gp := range graphPaths {
+				_, c := coveredFiles[gp]
+				covered = covered || c
+			}
+			for pathIdx, gp := range graphPaths {
+				if covered {
+					break
+				}
+				page, ok := boundedLocalizationFileNodes(ctx, reader, budget, gp, primaryScope, localizationFileNodeLimit)
+				if !ok {
+					continue
+				}
+				hasFileNode := false
+				projected := make([]*graph.Node, 0, len(page.Nodes))
+				for _, n := range page.Nodes {
+					if n != nil && n.Kind == graph.KindFile {
+						hasFileNode = true
+					} else if n != nil && exploreLocalizableKind(n.Kind) && scope.ScopeAllows(n) && s.nodeInSessionScope(ctx, n) {
+						projected = append(projected, n)
+					}
+				}
+				ordForFile := ordinaryByFile[gp]
+				if len(projected) == 0 && len(ordForFile) == 0 && (hasFileNode || pathIdx == len(graphPaths)-1) {
+					dataPage, dataOK := boundedLocalizationFileNodes(ctx, reader, budget, gp, dataScope, 16)
+					if !dataOK {
+						continue
+					}
+					for _, n := range dataPage.Nodes {
+						if n != nil && exploreLocalizableKind(n.Kind) && scope.ScopeAllows(n) && s.nodeInSessionScope(ctx, n) {
+							projected = append(projected, n)
+						}
+					}
+				}
+				selected := selectExploreCitedFileCandidate(task, rawFile, gp, intent, anchors, ordForFile, ordinaryPos, projected)
+				if selected == nil || selected.Node == nil {
+					continue
+				}
+				coveredFiles[gp] = struct{}{}
+				if _, dup := seenNodes[selected.Node.ID]; !dup {
+					seenNodes[selected.Node.ID] = struct{}{}
+					citedCandidates = append(citedCandidates, selected)
+				}
+				break
+			}
+		}
+	}
+	if ctx.Err() != nil || (len(exactNodes) == 0 && len(citedCandidates) == 0) {
+		return ordinary
+	}
+	out := make([]*rerank.Candidate, 0, len(ordinary)+len(exactNodes)+len(citedCandidates))
+	promoted := make(map[string]struct{}, len(exactNodes)+len(citedCandidates))
 	for _, node := range exactNodes {
 		candidate := &rerank.Candidate{Node: node, TextRank: -1, VectorRank: -1}
 		if existing := ordinaryByID[node.ID]; existing != nil {
@@ -619,6 +813,17 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 		candidate.Signals[exploreSourceRangeSignal] = 1
 		out = append(out, candidate)
 		promoted[node.ID] = struct{}{}
+	}
+	for _, selected := range citedCandidates {
+		clone := *selected
+		if existing := ordinaryByID[selected.Node.ID]; existing != nil {
+			clone = *existing
+		}
+		candidate := &clone
+		markExploreSyntacticAnchorCandidate(candidate)
+		candidate.Signals[exploreCitedFileSignal] = 1
+		out = append(out, candidate)
+		promoted[candidate.Node.ID] = struct{}{}
 	}
 	for _, candidate := range ordinary {
 		if candidate == nil || candidate.Node == nil {
@@ -633,6 +838,275 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 		return ordinary
 	}
 	return out
+}
+
+func exploreProseTextWithoutCodeBlocks(task string) string {
+	if !strings.Contains(task, "```") && !strings.Contains(task, "~~~") &&
+		!strings.Contains(task, "\n    ") && !strings.Contains(task, "\n\t") &&
+		!strings.HasPrefix(task, "    ") && !strings.HasPrefix(task, "\t") {
+		return task
+	}
+	var b strings.Builder
+	fenced := false
+	for _, raw := range strings.Split(task, "\n") {
+		trimmed := strings.TrimSpace(strings.TrimRight(raw, "\r"))
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			fenced = !fenced
+		} else if !fenced && !exploreIndentedCodeLine(raw) {
+			b.WriteString(raw)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+func exploreProseDirectorySourceFiles(task string, limit int) []string {
+	return exploreProseDirectorySourcePaths(task, limit, false)
+}
+
+func exploreProseDirectorySourcePaths(task string, limit int, allowLineRange bool) []string {
+	if limit <= 0 || !strings.ContainsAny(task, "/\\") {
+		return nil
+	}
+	prose := exploreProseTextWithoutCodeBlocks(task)
+	matches := exploreSourcePathRE.FindAllStringIndex(prose, -1)
+	seen := make(map[string]struct{}, min(limit, len(matches)))
+	var out []string
+	for index, match := range matches {
+		start, end := match[0], match[1]
+		tokStart, tokEnd := start, end
+		for tokStart > 0 {
+			r, width := utf8.DecodeLastRuneInString(prose[:tokStart])
+			if unicode.IsSpace(r) || strings.ContainsRune("`'\"()[]{}<>,;", r) {
+				break
+			}
+			tokStart -= width
+		}
+		for tokEnd < len(prose) {
+			r, width := utf8.DecodeRuneInString(prose[tokEnd:])
+			if unicode.IsSpace(r) || strings.ContainsRune("`'\"()[]{}<>,;", r) {
+				break
+			}
+			tokEnd += width
+		}
+		if strings.Contains(prose[tokStart:tokEnd], "://") || strings.HasPrefix(prose[start:end], "//") ||
+			strings.HasPrefix(prose[end:], "(*") || strings.HasPrefix(prose[end:], "::") {
+			continue
+		}
+		if !allowLineRange {
+			tailEnd := min(len(prose), end+exploreSourceRangeContextSize)
+			if index+1 < len(matches) && matches[index+1][0] < tailEnd {
+				tailEnd = matches[index+1][0]
+			}
+			if _, _, hasRange := exploreSourceRangeLines(prose[end:tailEnd]); hasRange {
+				continue
+			}
+		}
+		cleanPath := stripExplorePathLineSuffix(prose[start:end])
+		if !exploreDirectorySourcePathToken(cleanPath) {
+			continue
+		}
+		key := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(cleanPath, "\\", "/"), "./"))
+		if _, dup := seen[key]; !dup {
+			seen[key] = struct{}{}
+			out = append(out, cleanPath)
+			if len(out) == limit {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (s *Server) exploreCitedFileGraphPaths(ctx context.Context, rawPath string, scope query.QueryOptions) []string {
+	normalizedRaw := strings.ReplaceAll(strings.TrimSpace(rawPath), "\\", "/")
+	if normalizedRaw == "" || exploreSourceRangeTraversalPath(normalizedRaw) {
+		return nil
+	}
+	singleRepo, unambiguous := s.resolveExploreSourceLiteralRepoPrefix("", scope)
+	var out []string
+	add := func(p string) {
+		p = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(p)), "./")
+		if p == "" || p == "." || p == "/" || p == ".." || strings.HasPrefix(p, "../") {
+			return
+		}
+		for _, existing := range out {
+			if existing == p {
+				return
+			}
+		}
+		out = append(out, p)
+	}
+	if absPath, relPath, err := s.resolveFilePath(ctx, rawPath); err == nil {
+		resolvedRepo := ""
+		if s.multiIndexer != nil {
+			if resolvedRepo = matchedRepoPrefix(s.multiIndexer, relPath); resolvedRepo == "" && absPath != "" {
+				resolvedRepo = s.multiIndexer.RepoForFile(absPath)
+			}
+		} else if s.indexer != nil {
+			resolvedRepo = strings.TrimSuffix(strings.TrimSpace(s.indexer.RepoPrefix()), "/")
+		}
+		if resolvedRepo != "" && len(scope.RepoAllow) > 0 && !repoNarrowAdmits(scope.RepoAllow, resolvedRepo) {
+			return nil
+		}
+		add(s.resolveOverlayGraphPath(relPath, absPath))
+	} else if !unambiguous {
+		return nil
+	}
+	if !unambiguous || exploreSourceRangeAbsolutePath(normalizedRaw) {
+		return out
+	}
+	raw := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(normalizedRaw)), "./")
+	if raw == "" || raw == "." || raw == "/" || raw == ".." || strings.HasPrefix(raw, "../") {
+		return out
+	}
+	if singleRepo != "" {
+		relative := raw
+		if strings.HasPrefix(relative, singleRepo+"/") {
+			relative = strings.TrimPrefix(relative, singleRepo+"/")
+		} else if slash := strings.IndexByte(relative, '/'); slash > 0 && exploreSourceRangeLogicalRepoLabel(singleRepo, relative[:slash]) {
+			relative = relative[slash+1:]
+		}
+		add(singleRepo + "/" + relative)
+	} else if len(out) == 0 && s.multiIndexer == nil {
+		add(raw)
+	}
+	return out
+}
+
+func exploreTaskHasBasenameSymbolAnchor(text, base, rawName string) bool {
+	name := strings.TrimSpace(rawName)
+	if text == "" || base == "" || name == "" {
+		return false
+	}
+	lower, needle := strings.ToLower(text), strings.ToLower(base+"::"+name)
+	for offset := 0; offset+len(needle) <= len(lower); {
+		idx := strings.Index(lower[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(needle)
+		beforeOK := start == 0
+		if !beforeOK {
+			prevR, _ := utf8.DecodeLastRuneInString(lower[:start])
+			beforeOK = !unicode.IsLetter(prevR) && !unicode.IsDigit(prevR) &&
+				!strings.ContainsRune("_$/\\.-+@", prevR)
+		}
+		afterOK := end == len(lower) || !localizationIdentifierByte(lower[end])
+		if afterOK && end < len(lower) {
+			nextR, _ := utf8.DecodeRuneInString(lower[end:])
+			afterOK = !unicode.IsLetter(nextR) && !unicode.IsDigit(nextR)
+		}
+		if beforeOK && afterOK {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
+}
+
+func exploreTaskNamesStandaloneDataIdentifier(text, identifier string, minRunes int) bool {
+	if identifier == "" || text == "" || utf8.RuneCountInString(identifier) < minRunes {
+		return false
+	}
+	for offset := 0; offset+len(identifier) <= len(text); {
+		idx := strings.Index(text[offset:], identifier)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(identifier)
+		beforeOK := start == 0 || !localizationIdentifierByte(text[start-1])
+		afterOK := end == len(text) || !localizationIdentifierByte(text[end])
+		if beforeOK && afterOK && end < len(text) {
+			// A dotted/member receiver such as `accountStore.fetchPaymentList()`
+			// names the member call, not a 1-line local variable declaration.
+			if (text[end] == '.' && end+1 < len(text) && localizationIdentifierByte(text[end+1])) ||
+				(text[end] == '?' && end+2 < len(text) && text[end+1] == '.' && localizationIdentifierByte(text[end+2])) ||
+				(text[end] == ':' && end+1 < len(text) && text[end+1] == ':') ||
+				(text[end] == '-' && end+1 < len(text) && text[end+1] == '>') {
+				afterOK = false
+			}
+		}
+		if beforeOK && afterOK {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
+}
+
+func selectExploreCitedFileCandidate(
+	task, rawFile, resolvedPath string, intent exploreQueryIntent,
+	anchors []exploreSyntacticAnchor, ord []*rerank.Candidate, ordPos map[string]int, projected []*graph.Node,
+) *rerank.Candidate {
+	noPath := strings.ReplaceAll(strings.ReplaceAll(task, rawFile, " "), strings.ReplaceAll(rawFile, "\\", "/"), " ")
+	base := filepath.Base(strings.ReplaceAll(resolvedPath, "\\", "/"))
+	ext := strings.ToLower(filepath.Ext(base))
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	var best *rerank.Candidate
+	var bestKey [4]int
+	seen := make(map[string]struct{}, len(ord)+len(projected))
+	consider := func(c *rerank.Candidate, inOrd bool, pos int) {
+		n := c.Node
+		if n == nil || n.ID == "" || !exploreLocalizableKind(n.Kind) || !exploreCodeDefinitionKind(n.Kind) {
+			return
+		}
+		if _, dup := seen[n.ID]; dup {
+			return
+		}
+		seen[n.ID] = struct{}{}
+		sameStem := strings.EqualFold(strings.TrimSpace(n.Name), stem)
+		namedIdent := false
+		if !sameStem && exploreCodeShapedToken(n.Name) {
+			if exploreDataDefinitionKind(n.Kind) {
+				namedIdent = exploreTaskNamesStandaloneDataIdentifier(noPath, n.Name, 3)
+			} else {
+				namedIdent = localizationTaskNamesIdentifier(noPath, n.Name, 3)
+			}
+		}
+		explicit := exploreQueryHasPathSymbolAnchor(task, n) ||
+			exploreTaskHasBasenameSymbolAnchor(noPath, base, n.Name) ||
+			exploreQueryHasBareCallAnchor(noPath, n.Name) ||
+			namedIdent
+		if inOrd && exploreIsUnrequestedInlineTestNode(n, intent) && !explicit && !exploreQueryHasBacktickedTestIdent(task, n) {
+			return
+		}
+		bits := 0
+		for i, ok := range [5]bool{
+			inOrd,
+			!exploreDataDefinitionKind(n.Kind) || exploreCandidateMatchesTypedAnchorField(anchors, n),
+			(ext == ".vue" || ext == ".svelte" || ext == ".astro") && n.Kind == graph.KindType && sameStem && n.StartLine == 1,
+			explicit,
+			c.Signals[exploreContentRecallExactSignal] > 0 || c.Signals[exploreSourceLiteralSignal] > 0 || c.Signals[exploreSourceLiteralCalleeSignal] > 0,
+		} {
+			if ok {
+				bits |= 1 << i
+			}
+		}
+		key := [4]int{bits, -pos, max(0, n.EndLine-n.StartLine), -n.StartLine}
+		for k := 0; best != nil && k < 4; k++ {
+			if key[k] != bestKey[k] {
+				if key[k] > bestKey[k] {
+					best, bestKey = c, key
+				}
+				return
+			}
+		}
+		if best == nil || n.ID < best.Node.ID {
+			best, bestKey = c, key
+		}
+	}
+	for _, c := range ord {
+		if c != nil && c.Node != nil {
+			consider(c, true, ordPos[c.Node.ID])
+		}
+	}
+	for _, n := range projected {
+		consider(&rerank.Candidate{Node: n, TextRank: -1, VectorRank: -1}, false, len(ordPos))
+	}
+	return best
 }
 
 func exploreSyntacticAnchorRuntimeDataPath(token string) bool {

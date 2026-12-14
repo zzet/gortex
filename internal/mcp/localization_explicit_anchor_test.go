@@ -2,10 +2,23 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	mcpgo "github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search/rerank"
 )
@@ -415,5 +428,194 @@ func TestLocalizationEvidenceTargetsPrioritizeExplicitConsumerBeforeCausalOwner(
 	}
 	if selected[0].node.ID != explicit.node.ID || selected[1].node.ID != owner.node.ID {
 		t.Fatalf("selected order = [%s, %s], want explicit consumer then causal owner", selected[0].node.ID, selected[1].node.ID)
+	}
+}
+
+func TestExploreDirectoryPathAnchorsAndSpecificity(t *testing.T) {
+	for _, ext := range []string{".astro", ".cjs", ".cshtml", ".cts", ".mjs", ".mts", ".razor", ".svelte", ".vue"} {
+		require.True(t, exploreSourceExtension(ext), "expected source extension: %s", ext)
+	}
+	_, ok := exploreDottedQualifiedMention("PaymentList.vue")
+	require.False(t, ok, "SFC filename must not misparse as Owner.member")
+
+	for _, prompt := range []string{
+		"Inspect app/pages/account/payment/index.vue and fetchPayments",
+		"Inspect app/pages/account/payment/index.vue:106. Then check fetchPayments",
+		"Inspect `src/payments.ts`:42 and app/pages/account/payment/index.vue:106-120",
+		"Inspect app/pages/[id]/index.vue and src/routes/account/+page.svelte",
+		`r.GET("/base/metrics") r.DELETE("/base/v1/:id") app/pages/account/payment/index.vue::toEdit`,
+	} {
+		for _, a := range exploreSyntacticAnchors(prompt) {
+			require.NotEqual(t, "index.vue", a.source, "prompt=%q leaked bare index.vue anchor", prompt)
+			require.NotEqual(t, "page.svelte", a.source, "prompt=%q leaked bare page.svelte anchor", prompt)
+			require.NotContains(t, a.source, "/", "prompt=%q leaked slash path into syntactic anchors", prompt)
+		}
+	}
+	qualAnchors := exploreSyntacticAnchors(`r.GET("/base/metrics") r.DELETE("/base/v1/:id") app/pages/account/payment/index.vue::toEdit`)
+	require.Len(t, qualAnchors, 1)
+	require.Equal(t, "toedit", qualAnchors[0].source)
+	require.Equal(t, "edit", qualAnchors[0].compact)
+
+	specs := exploreSourceRangeSpecs("Check `src/payments.ts`:42 and app/pages/[id]/index.vue:106-120.")
+	require.Len(t, specs, 2)
+	require.Equal(t, rangeSpec{File: "src/payments.ts", StartLine: 42, EndLine: 42}, specs[0])
+	require.Equal(t, rangeSpec{File: "app/pages/[id]/index.vue", StartLine: 106, EndLine: 120}, specs[1])
+
+	pathSymQuery := "Trace capture failure in `src/payments.ts::capture`."
+	pathAnchors, hasDir := exploreQueryPathAnchors(pathSymQuery)
+	require.True(t, hasDir)
+	require.Empty(t, pathAnchors, "path::symbol must set hasDirectory without emitting a whole-file anchor")
+	capture := &graph.Node{ID: "repo/src/payments.ts::capture", Name: "capture", Kind: graph.KindFunction, FilePath: "repo/src/payments.ts", RepoPrefix: "repo"}
+	siblingRefund := &graph.Node{ID: "repo/src/payments.ts::refund", Name: "refund", Kind: graph.KindFunction, FilePath: "repo/src/payments.ts", RepoPrefix: "repo"}
+	otherRefund := &graph.Node{ID: "repo/other/payments.ts::refund", Name: "refund", Kind: graph.KindFunction, FilePath: "repo/other/payments.ts", RepoPrefix: "repo"}
+	require.True(t, exploreLocalizationExplicitAnchor(pathSymQuery, capture))
+	require.False(t, exploreLocalizationExplicitAnchor(pathSymQuery, siblingRefund))
+	require.False(t, exploreLocalizationExplicitAnchor(pathSymQuery, otherRefund))
+	require.True(t, exploreDraftExactAnchor(pathSymQuery, capture))
+	require.False(t, exploreDraftExactAnchor(pathSymQuery, siblingRefund))
+	require.False(t, exploreDraftExactAnchor(pathSymQuery, otherRefund))
+
+	inlineTestNode := &graph.Node{
+		ID: "src/util.rs::test_replace", Name: "test_replace", Kind: graph.KindFunction,
+		FilePath: "src/util.rs", Meta: map[string]any{"is_test": true},
+	}
+	require.False(t, exploreLocalizationExplicitAnchor("Check replacement logic in src/util.rs", inlineTestNode))
+	require.True(t, exploreLocalizationExplicitAnchor("Check failing unit tests in src/util.rs", inlineTestNode))
+
+	// Citing repo-prefixed src/standard.rs through promotion must preserve PR #2358's
+	// StandardSink.replacer (typedAnchorField) ahead of weaker same-file print_match.
+	rustSrv := newIndexedRustTypedAnchorLocalizationServer(t)
+	rustTask := "--multiline with --replace in src/standard.rs causes duplicate output when a match spans multiple lines and printer prints the same match multiple times"
+	replacerNode := rustSrv.graph.GetNode("rust-fixture/src/standard.rs::StandardSink.replacer")
+	printMatchNode := rustSrv.graph.GetNode("rust-fixture/src/standard.rs::StandardSink.print_match")
+	require.NotNil(t, replacerNode)
+	require.NotNil(t, printMatchNode)
+	promotedRust := rustSrv.promoteExploreSourceRangeCandidates(
+		context.Background(),
+		rustTask,
+		[]*rerank.Candidate{{Node: replacerNode, Score: 1.2}, {Node: printMatchNode, Score: 0.8}},
+		rustSrv.engineFor(context.Background()).Reader(),
+		query.QueryOptions{RepoAllow: map[string]bool{"rust-fixture": true}},
+	)
+	require.NotEmpty(t, promotedRust)
+	require.Equal(t, replacerNode.ID, promotedRust[0].Node.ID)
+	rustEnv := callIndexedRustTypedAnchorLocalization(t, rustSrv, rustTask, 10)
+	foundProjected := false
+	for _, ev := range rustEnv.Evidence {
+		if filepath.Base(ev.File) == "util.rs" && ev.Name == "replace_all" && ev.Provenance == localizationProvenanceTypedAnchorProjection {
+			foundProjected = true
+		}
+	}
+	require.True(t, foundProjected, "expected util.rs::replace_all typed-anchor projection, got %#v", rustEnv.Evidence)
+
+	// End-to-end handleExplore on a repo-prefixed Vue/TS workspace.
+	vueRoot := t.TempDir()
+	vueFiles := map[string]string{
+		"app/pages/index.vue":                  "<script setup lang=\"ts\">\nconst home = true\n</script>\n<template><div>home</div></template>\n",
+		"app/pages/account/payment/index.vue":  "<script setup lang=\"ts\">\nconst { data } = useLazyAsyncData('fetch-payments', () => fetchAccountPaymentMethods())\nfunction toEdit() { return data }\n</script>\n<template><div>payment</div></template>\n",
+		"app/pages/account/billing/index.vue":  "<script setup lang=\"ts\">\nconst billing = true\n</script>\n<template><div>billing</div></template>\n",
+		"app/pages/checkout/payment/index.vue": "<script setup lang=\"ts\">\nconst checkout = true\n</script>\n<template><div>checkout</div></template>\n",
+		"app/composables/usePayments.ts":       "export function fetchAccountPaymentMethods() {\n  return ['card']\n}\n",
+	}
+	for rel, body := range vueFiles {
+		full := filepath.Join(vueRoot, filepath.FromSlash(rel))
+		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
+		require.NoError(t, os.WriteFile(full, []byte(body), 0o644))
+	}
+	vueStore, err := store_sqlite.Open(filepath.Join(t.TempDir(), "vue.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, vueStore.Close()) })
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewVueExtractor())
+	reg.Register(languages.NewTypeScriptExtractor())
+	vueIdx := indexer.New(vueStore, reg, config.IndexConfig{Workers: 1}, zap.NewNop())
+	vueIdx.SetRepoPrefix("frontend")
+	vueIdx.SetWorkspaceID("frontend")
+	vueIdx.SetProjectID("frontend")
+	_, err = vueIdx.IndexCtx(context.Background(), vueRoot)
+	require.NoError(t, err)
+	vueEng := query.NewEngine(vueStore)
+	vueEng.SetSearchProvider(vueIdx.Search)
+	vueSrv := NewServer(vueEng, vueStore, vueIdx, nil, zap.NewNop(), nil)
+
+	callLocalize := func(task string, maxSyms int) localizationExploreEnvelope {
+		req := mcpgo.CallToolRequest{}
+		req.Params.Arguments = map[string]any{
+			"task": task, "localize": true, "max_symbols": maxSyms, "repository_id": "frontend",
+		}
+		res, callErr := vueSrv.handleExplore(context.Background(), req)
+		require.NoError(t, callErr)
+		require.False(t, res.IsError)
+		var env localizationExploreEnvelope
+		require.NoError(t, json.Unmarshal([]byte(res.Content[0].(mcpgo.TextContent).Text), &env))
+		return env
+	}
+
+	oneSlot := callLocalize("Investigate fetch account payment methods in app/pages/account/payment/index.vue", 1)
+	require.Equal(t, []string{"frontend/app/pages/account/payment/index.vue::index"}, oneSlot.Symbols)
+
+	longReport := "Payment page fails to refresh methods on account navigation\n\n" +
+		strings.Repeat("Users navigating between account tabs observe stale state when reloading methods. ", 4) + "\n" +
+		"Check `app/pages/account/payment/index.vue` where `useLazyAsyncData('fetch-payments')` runs.\n"
+	paymentSFC := vueSrv.graph.GetNode("frontend/app/pages/account/payment/index.vue::index")
+	require.NotNil(t, paymentSFC)
+	require.True(t, exploreAnswerReady(longReport, []exploreTarget{{node: paymentSFC, citedFile: true}}))
+	longEnv := callLocalize(longReport, 8)
+	require.Contains(t, longEnv.Symbols, "frontend/app/pages/account/payment/index.vue::index")
+	require.NotContains(t, longEnv.Symbols, "frontend/app/pages/index.vue::index")
+
+	taskReq := mcpgo.CallToolRequest{}
+	taskReq.Params.Arguments = map[string]any{
+		"task": "Check app/pages/account/payment/index.vue and useLazyAsyncData('fetch-payments')", "repository_id": "frontend",
+	}
+	taskRes, err := vueSrv.handleExplore(context.Background(), taskReq)
+	require.NoError(t, err)
+	require.Contains(t, taskRes.Content[0].(mcpgo.TextContent).Text, "frontend/app/pages/account/payment/index.vue")
+
+	threePages := callLocalize(
+		"Compare app/pages/account/payment/index.vue, app/pages/account/billing/index.vue, and app/pages/checkout/payment/index.vue when fetching account payment methods",
+		4,
+	)
+	require.Contains(t, threePages.Symbols, "frontend/app/pages/account/payment/index.vue::index")
+	require.Contains(t, threePages.Symbols, "frontend/app/pages/account/billing/index.vue::index")
+	require.Contains(t, threePages.Symbols, "frontend/app/pages/checkout/payment/index.vue::index")
+	require.NotContains(t, threePages.Symbols, "frontend/app/pages/index.vue::index")
+}
+
+func TestExploreQuotedRecallTermsExtractSingleQuotedCodeLiteralsWithoutProseNoise(t *testing.T) {
+	positives := []struct {
+		task string
+		want []string
+	}{
+		{task: "Check useLazyAsyncData('fetch-payments') in payment page", want: []string{"fetch-payments"}},
+		{task: "Trace useFetch('/api/payments') handler", want: []string{"/api/payments"}},
+		{task: "Why does emit('a:b') not fire", want: []string{"a:b"}},
+		{task: "Route key 'user/profile' is missing", want: []string{"user/profile"}},
+		{task: "Inspect `useLazyAsyncData('fetch-payments', () => load())`", want: []string{"fetch-payments"}},
+		{task: "Check useState<string>('mode') default", want: []string{"mode"}},
+		{task: "Check why `index.vue`'s useLazyAsyncData('fetch-payments') fails", want: []string{"index.vue", "fetch-payments"}},
+		{task: "Config object { key: 'simple' } overrides default", want: []string{"simple"}},
+		{task: "Check why `\"` breaks useLazyAsyncData('fetch-payments')", want: []string{"fetch-payments"}},
+		{task: `Unexpected " before useLazyAsyncData('fetch-payments')`, want: []string{"fetch-payments"}},
+	}
+	for _, tc := range positives {
+		require.Equal(t, tc.want, exploreQuotedRecallTerms(tc.task), tc.task)
+		require.Equal(t, tc.want, exploreQuotedRecallClaimTerms(tc.task), tc.task)
+	}
+
+	fencedTask := "Request fails during hydration:\n```ts\nuseFetch('/api/fenced')\n```\n"
+	require.Equal(t, []string{"/api/fenced"}, exploreQuotedRecallTerms(fencedTask))
+	require.Nil(t, exploreQuotedRecallClaimTerms(fencedTask))
+
+	for _, neg := range []string{
+		"customer's card isn't saved",
+		"customers' cards fail validation",
+		"fn parse<'a>(input: &'a str) -> &'a str",
+		"perform a ('soft') delete on the record",
+		"modes: 'simple', 'advanced'",
+		"user clicked 'Submit.' twice",
+	} {
+		require.Nil(t, exploreQuotedRecallTerms(neg), neg)
+		require.Nil(t, exploreQuotedRecallClaimTerms(neg), neg)
 	}
 }

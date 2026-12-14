@@ -116,6 +116,24 @@ func exploreFencedRecallLiterals(task string) []string {
 	return append(quoted, messages...)
 }
 
+// exploreFencedSingleQuotedLiterals extracts grammar-bounded single-quoted code
+// literals from code blocks for content recall without arming claim gates.
+func exploreFencedSingleQuotedLiterals(task string) []string {
+	if !strings.ContainsRune(task, '\'') {
+		return nil
+	}
+	var out []string
+	for _, line := range exploreFencedCodeLines(task) {
+		for _, lit := range exploreSingleQuotedCodeLiterals(line) {
+			out = append(out, lit)
+			if len(out) >= exploreFencedLiteralMaxCandidates {
+				return out
+			}
+		}
+	}
+	return out
+}
+
 // exploreFencedMessageLine extracts the message a code-block line reports. The
 // universal shape is "<origin>: <message>" — a level, an exception class, or a
 // file coordinate followed by the sentence a source literal produced — so the
