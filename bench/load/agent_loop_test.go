@@ -155,8 +155,8 @@ func TestAgentLoopAttribution(t *testing.T) {
 // neighbour names it, it is not.
 func TestAgentLoopExploreTaskRankedID(t *testing.T) {
 	a := loopAgent{repo: privateRepo{Prefix: "shared"}, target: loopTargetFor("shared", 1), checkout: "linked"}
-	id := "shared/quotes/pricing/quote01.go::Quote01"
-	neighbour := "shared/quotes/pricing/quote00.go::Quote00"
+	idOf := func(t loopTarget) string { return a.repo.Prefix + "/" + t.file + "::" + t.name }
+	id, neighbour := idOf(a.target), idOf(loopTargetFor("shared", 0))
 	draft := func(ids ...string) map[string]any {
 		rows := []any{}
 		for i, id := range ids {
@@ -179,10 +179,10 @@ func TestAgentLoopExploreTaskRankedID(t *testing.T) {
 		"json ranks a neighbour":   {loopReply(t, draft(neighbour)), "target_not_ranked"},
 		"json with no answer rows": {loopReply(t, draft()), "target_not_ranked"},
 		"markdown ranks the target": {markdown("Task: adjust Quote01 id: "+id,
-			"1. Quote00  function  ·  quotes/pricing/quote00.go:3  ·  id: "+neighbour,
-			"2. Quote01  function  ·  quotes/pricing/quote01.go:3  ·  id: `"+id+"`"), "correct"},
+			"1. Quote00  function  ·  pricing/quote00.go:3  ·  id: "+neighbour,
+			"2. Quote01  function  ·  pricing/quote01.go:3  ·  id: `"+id+"`"), "correct"},
 		"markdown echo only": {markdown("Task: adjust Quote01 id: "+id,
-			"1. Quote00  function  ·  quotes/pricing/quote00.go:3  ·  id: "+neighbour), "target_not_ranked"},
+			"1. Quote00  function  ·  pricing/quote00.go:3  ·  id: "+neighbour), "target_not_ranked"},
 	} {
 		if got, _ := a.assess("explore.task", 1, tc.reply); got != tc.want {
 			t.Errorf("%s: %s, want %s", name, got, tc.want)
