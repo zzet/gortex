@@ -239,9 +239,9 @@ func TestContractLinkedIdleDefersWhileBusyAndStartsAfterTheWindow(t *testing.T) 
 		h.settle("r")
 		require.True(t, h.held(first.Actor))
 		h.c.mu.Lock()
-		active, held := h.c.activeLocked(h.c.now())
+		load := h.c.admissionLocked(h.c.now(), "")
 		h.c.mu.Unlock()
-		require.Equal(t, [2]int{1, 1}, [2]int{active, held})
+		require.Equal(t, [2]int{1, 0}, [2]int{load.active, load.queued}, "a held actor has work but takes no queue place")
 		h.advance(contractInterestTTL)
 		h.settle("r")
 		h.c.mu.Lock()
@@ -249,9 +249,9 @@ func TestContractLinkedIdleDefersWhileBusyAndStartsAfterTheWindow(t *testing.T) 
 		require.Equal(t, contractActorIdle, a.state)
 		require.True(t, a.interestExpired)
 		require.False(t, a.held)
-		active, _ = h.c.activeLocked(h.c.now())
+		load = h.c.admissionLocked(h.c.now(), "")
 		h.c.mu.Unlock()
-		require.Zero(t, active, "an expired hold leaves the registry's actors with work")
+		require.Zero(t, load.active, "an expired hold leaves the registry's actors with work")
 		deferred := linkedCounter(ContractLinkedIdle, viewmetrics.ContractLinkedDeferred)
 		renewed := h.scheduleLinked(t.Context(), "wt", "r", "k", false)
 		require.Equal(t, ContractScheduled, renewed.Result)
@@ -373,8 +373,8 @@ func TestContractLinkedIdleHoldsLeaveTheQueueCapacity(t *testing.T) {
 	h.release("r/wt4@k")
 	require.Equal(t, ContractActorPublished, h.wait(strict).Result)
 
-	// Held actors count against the registry: once every actor it keeps has
-	// work, a new one is refused.
+	// Held actors count against the registry. An idle standalone actor
+	// is evictable, but when every entry has work a newcomer is refused.
 	refused := false
 	for i := 5; i < 2*contractSchedulerMaxActors && !refused; i++ {
 		_, err := h.c.Schedule(t.Context(), h.linkedRequest(fmt.Sprintf("wt%d", i), "r", "k", false))
@@ -386,12 +386,16 @@ func TestContractLinkedIdleHoldsLeaveTheQueueCapacity(t *testing.T) {
 	require.True(t, refused)
 	h.c.mu.Lock()
 	withWork := 0
+	registered := len(h.c.actors)
+	keptStrict := h.c.actors[strict.Actor] != nil
 	for _, a := range h.c.actors {
 		if a.hasWork() {
 			withWork++
 		}
 	}
 	h.c.mu.Unlock()
+	require.Equal(t, contractSchedulerMaxActors, registered)
+	require.False(t, keptStrict, "the published idle actor leaves room for held work")
 	require.Equal(t, contractSchedulerMaxActors, withWork)
 }
 

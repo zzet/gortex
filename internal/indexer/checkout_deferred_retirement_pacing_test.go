@@ -4,7 +4,12 @@ import (
 	"context"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 // pacedLifecycle is a lifecycle over one failed generation whose foreground
@@ -71,6 +76,46 @@ func TestDeferredRetirementPausesOnTheLogWhileEditing(t *testing.T) {
 	if _, _, err := lifecycle.SweepDeferredRetirements(context.Background()); err != nil || *slices != 1 {
 		t.Fatalf("idle checkout: err=%v slices=%d; want one slice", err, *slices)
 	}
+}
+
+func TestAgedRetirementWALPausePacesRetriesOutsideTheLane(t *testing.T) {
+	l, gate, id := agedRetirementFixture(t)
+	l.owed[id] = struct{}{}
+	since := l.deferredRetirementEligibleSince.Load()
+	l.walBytes = func() int64 { return deferredRetirementWALPause + 1 }
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		started := time.Now()
+		calls := 0
+		DeferredRetirementLoop{
+			BasePause: time.Second,
+			Progress:  DeferredRetirementProgress,
+			Sweep: func(ctx context.Context) (int, bool, error) {
+				calls++
+				if calls == 3 {
+					cancel()
+					return 0, false, nil
+				}
+				return l.serveDeferredRetirementBurst(ctx, gate, []int64{id}, nil, nil)
+			},
+		}.Run(ctx)
+		require.Equal(t, 2*time.Second, time.Since(started))
+	})
+	require.Zero(t, gate.Stats().AdmittedBackground, "WAL refusal spent a build turn")
+	require.True(t, l.retirementWALPaused.Load())
+	require.Zero(t, l.deferredRetirementProgress.Load())
+	require.Equal(t, since, l.deferredRetirementEligibleSince.Load())
+	requireGenerationStateWithPayload(t, l.store, id, store_sqlite.ViewGenerationFailed)
+
+	// Writable headroom returns with the same foreground ticket outstanding.
+	l.walBytes = func() int64 { return 0 }
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	DeferredRetirementLoop{Sweep: l.SweepDeferredRetirements, Progress: DeferredRetirementProgress}.Run(ctx)
+	require.NoError(t, ctx.Err())
+	require.False(t, l.retirementWALPaused.Load())
+	requireGenerationRetired(t, l.store, id)
 }
 
 // While a checkout is being edited the smallest generation goes first and a

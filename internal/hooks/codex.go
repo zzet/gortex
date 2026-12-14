@@ -64,12 +64,14 @@ func RunCodex(port int, selected ...CodexMode) {
 
 func runCodex(data []byte, port int, selected ...CodexMode) {
 	var peek struct {
-		HookEventName string `json:"hook_event_name"`
-		ToolName      string `json:"tool_name"`
-		SessionID     string `json:"session_id"`
-		PromptID      string `json:"prompt_id"`
-		AgentID       string `json:"agent_id"`
-		CWD           string `json:"cwd"`
+		HookEventName string          `json:"hook_event_name"`
+		ToolName      string          `json:"tool_name"`
+		ToolUseID     string          `json:"tool_use_id"`
+		ToolInput     json.RawMessage `json:"tool_input"`
+		SessionID     string          `json:"session_id"`
+		PromptID      string          `json:"prompt_id"`
+		AgentID       string          `json:"agent_id"`
+		CWD           string          `json:"cwd"`
 		// Codex sends the active model slug on every hook event. Claude Code
 		// does not, which is why its hint has to be recovered from the
 		// transcript; here it is simply handed to us.
@@ -87,13 +89,17 @@ func runCodex(data []byte, port int, selected ...CodexMode) {
 	defer setHookCWD("")
 
 	// Codex has specialized Bash and Gortex-read handlers, so enforce the
-	// shared terminal contract before dispatch. Decode only the identity and
-	// tool name here: Codex permits tool_input to be any JSON value, and a
-	// scalar or array must not bypass an enforceable terminal marker merely
-	// because later tool-specific handlers expect an arguments object.
+	// shared terminal contract before dispatch. Codex permits tool_input to be
+	// any JSON value. Only a structured continuation can pass the marker.
+	var localizationArguments map[string]any
+	if peek.HookEventName == "PreToolUse" && localizationNavigationTool(peek.ToolName) {
+		_ = json.Unmarshal(peek.ToolInput, &localizationArguments)
+	}
 	if peek.HookEventName == "PreToolUse" && enforceLocalizationTerminalPreToolUse(HookInput{
 		HookEventName: peek.HookEventName,
 		ToolName:      peek.ToolName,
+		ToolUseID:     peek.ToolUseID,
+		ToolInput:     localizationArguments,
 		SessionID:     peek.SessionID,
 		PromptID:      peek.PromptID,
 		AgentID:       peek.AgentID,

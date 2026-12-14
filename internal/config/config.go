@@ -590,6 +590,18 @@ type ViewsConfig struct {
 	// worktree add` after the daemon is up builds its view eagerly on
 	// discovery. The GORTEX_WORKTREE_LAZY_ACTIVATION env var overrides it.
 	LazyWorktreeActivation bool `mapstructure:"lazy_worktree_activation" yaml:"lazy_worktree_activation,omitempty"`
+	// IdleCoordinatorMinutes parks a linked worktree's build loop after this
+	// many minutes with no use and no uncommitted edit: the loop and its
+	// watcher stop, while the route, the reuse caches and the language servers
+	// stay, so the next use resumes without a rebuild. Nil takes the shipped
+	// 120; 0 disables parking.
+	IdleCoordinatorMinutes *int `mapstructure:"idle_coordinator_minutes" yaml:"idle_coordinator_minutes,omitempty"`
+	// IdleCheckoutDays releases a linked worktree's layers after this many
+	// days with no use and no uncommitted edit; the next use rebuilds them.
+	// Nil takes the shipped 7; 0 disables the release. The
+	// GORTEX_IDLE_CHECKOUT_MINUTES and GORTEX_IDLE_CHECKOUT_DAYS env vars
+	// override it, in that order.
+	IdleCheckoutDays *int `mapstructure:"idle_checkout_days" yaml:"idle_checkout_days,omitempty"`
 }
 
 // RetainInactiveDuration parses RetainInactive. An empty or malformed value
@@ -2105,6 +2117,19 @@ func workingDirConfigFile() string {
 		return ""
 	}
 	return abs
+}
+
+// OperatorToolPolicy returns the machine-level MCP tool policy: the defaults,
+// the mcp.tools block of the user's global config.yaml, and the
+// GORTEX_MCP_TOOLS_* environment. It reads no .gortex.yaml. The stdio proxy
+// uses it to answer tools/list before the daemon connects; once connected,
+// the daemon's own answer, which also honours a platform .gortex.yaml and its
+// --tools flag, replaces it.
+func OperatorToolPolicy() MCPToolsConfig {
+	t := Default().MCP.Tools
+	layerGlobalToolPolicy(&t, func(string) bool { return false })
+	applyToolPolicyEnv(&t)
+	return t
 }
 
 // layerGlobalToolPolicy puts the mcp.tools block of the user's global

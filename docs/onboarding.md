@@ -147,7 +147,7 @@ Once installed, three things happen without you lifting a finger:
 - **PreToolUse on `Read` / `Grep` / `Glob`** — Gortex suggests the right graph tool instead and, for indexed source files, blocks whole-file reads.
 - **PreToolUse on `Task`** — spawned subagents get a task-scoped briefing with `smart_context` results + a tool-swap table, so they don't inherit the bad habit of reaching for `Read`.
 - **SessionStart** — at session start, and again right after Claude Code compacts the conversation (`source="compact"`), Gortex injects an orientation snapshot so the agent survives compaction without re-exploring. Claude Code discards PreCompact output, which is why the snapshot rides on SessionStart.
-- **Stop** — after the agent finishes a turn, Gortex runs `detect_changes` → `get_test_targets`, `check_guards`, `analyze dead_code`, `contracts check` and feeds the results back so the agent self-corrects before handoff. The diagnostics are scoped to the symbols *this session* edited: PreToolUse records each write target, and the Stop hook partitions the working-tree diff against that set, so a sibling session editing the same checkout does not turn up as your work. Files it cannot attribute are listed separately rather than dropped, and when the session cannot be identified at all the briefing reports the whole tree and labels itself as such.
+- **Stop** — after the agent finishes a turn, Gortex runs `detect_changes` → `get_test_targets`, `check_guards`, `analyze dead_code`, `contracts check` and feeds the results back as information, with no reply asked for. A session gets the report only when its edits or the findings changed since the last one, and repo-wide contract findings are shown once until they change; `GORTEX_HOOK_STOP_DIAGNOSTICS=off` turns the report off while the other hooks keep working. The diagnostics are scoped to the symbols *this session* edited: PreToolUse records each write target, and the Stop hook partitions the working-tree diff against that set, so a sibling session editing the same checkout does not turn up as your work. Files it cannot attribute are listed separately rather than dropped, and when the session cannot be identified at all the briefing reports the whole tree and labels itself as such.
 
 All four degrade silently when the bridge is unreachable — they never block your normal flow.
 
@@ -274,7 +274,7 @@ If you run an XDG layout (any absolute `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XD
 
 ### How it works
 
-- `gortex mcp` (what Claude Code spawns via `.mcp.json`) connects to and may auto-start the daemon, then acts as a thin stdio ↔ socket proxy (~5 MB per client). If no compatible daemon can be reached, it exits by default with instructions to start one or enable `mcp.allow_embedded` in the user-level config.
+- `gortex mcp` (what Claude Code spawns via `.mcp.json`) connects to and may auto-start the daemon, then acts as a thin stdio ↔ socket proxy (~5 MB per client). If no compatible daemon can be reached, it keeps the host connected, answers what it can itself, and connects once a daemon is up; requests that need the daemon get a retryable error that says how to start it. The embedded server needs `mcp.allow_embedded` in the user-level config.
 - With that opt-in, the embedded fallback infers its index root from the launch directory but refuses `/`, a drive root, `$HOME`, or a directory that merely contains tracked repositories. An inferred root never receives the repo-local notebook; an explicit `--index` is honoured verbatim and keeps it. The fallback identifies itself as `DEGRADED` in the MCP `initialize` instructions.
 - Every tracked repo gets its own fsnotify watcher so edits on disk flow into the graph live; no manual reload needed. `gortex track` attaches a watcher as part of the track operation; `gortex untrack` detaches it before evicting nodes.
 - Graph state lives in the on-disk store (`~/.gortex/store/store.sqlite`) as it is indexed. Daemon restarts open the store and re-index only the files whose mtime changed while it was down.
@@ -286,7 +286,7 @@ If you run an XDG layout (any absolute `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XD
 
 | Invocation | Daemon running | Daemon not running |
 |---|---|---|
-| Claude Code spawns `gortex mcp` | Proxies through daemon | Exits with guidance by default; embedded server only with `mcp.allow_embedded: true` |
+| Claude Code spawns `gortex mcp` | Proxies through daemon | Stays connected and answers `-32098` until a daemon is up; embedded server only with `mcp.allow_embedded: true` |
 | `gortex track /path` | Immediate re-index + watcher attached via daemon | Writes config; takes effect on next daemon/server start |
 | `gortex untrack /path` | Immediate graph eviction + watcher detached | Removes from config |
 | `gortex status` | Aggregate across tracked repos | One-shot local index |

@@ -82,7 +82,12 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil {
 		var receipt string
-		if node, receipt = s.pendingSymbolTarget(ctx, id); receipt != "" {
+		var waitErr error
+		node, receipt, waitErr = s.pendingSymbolTarget(ctx, id)
+		if waitErr != nil {
+			return mcp.NewToolResultError(mutationLockError("move", waitErr)), nil
+		}
+		if receipt != "" {
 			return symbolEditPendingResult(id, receipt), nil
 		}
 	}
@@ -1141,6 +1146,12 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 	dryRun := req.GetBool("dry_run", false)
 
 	node := s.engineFor(ctx).GetSymbol(id)
+	if node == nil {
+		var refusal *mcp.CallToolResult
+		if node, refusal = s.pendingReferenceTarget(ctx, id, "inline"); refusal != nil {
+			return refusal, nil
+		}
+	}
 	if node == nil {
 		return mcp.NewToolResultError("symbol not found: " + id), nil
 	}

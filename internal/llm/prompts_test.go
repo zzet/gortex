@@ -89,6 +89,28 @@ func TestJSONSchemaFor_ToolCallEnumeratesNames(t *testing.T) {
 	}
 }
 
+func TestJSONSchemaFor_ToolCallArgsDeclareToolParams(t *testing.T) {
+	str := map[string]any{"type": "string"}
+	s := JSONSchemaFor(ShapeToolCall, []ToolSpec{
+		{Name: "search_symbols", Params: map[string]any{"query": str}},
+		{Name: "get_callers", Params: map[string]any{"id": str}},
+	})
+	args := s["properties"].(map[string]any)["args"].(map[string]any)
+	props, ok := args["properties"].(map[string]any)
+	if !ok || len(props) != 2 || props["query"] == nil || props["id"] == nil {
+		t.Fatalf("args=%v want query and id properties", args)
+	}
+	if _, ok := args["required"]; ok {
+		t.Errorf("args must not require a key shared by only some tools: %v", args)
+	}
+
+	bare := JSONSchemaFor(ShapeToolCall, []ToolSpec{{Name: "search_symbols"}})
+	bareArgs := bare["properties"].(map[string]any)["args"].(map[string]any)
+	if _, ok := bareArgs["properties"]; ok {
+		t.Errorf("args without tool params should stay an open object: %v", bareArgs)
+	}
+}
+
 func TestProfileFor_CustomProviderPromptProfile(t *testing.T) {
 	custom := func(profile string) Config {
 		return Config{Provider: "mygw", Custom: map[string]CustomProvider{

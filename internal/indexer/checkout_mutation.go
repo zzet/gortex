@@ -415,6 +415,18 @@ func (m *CheckoutMutation) Prepare(ctx context.Context) error {
 			m.refreshReserved = false
 			return fmt.Errorf("%w: withdraw dirty route: %w", ErrCheckoutMutationStale, err)
 		}
+		// The withdrawn layer is the last working tree the route published.
+		// Record it with the route the withdrawal left, so a reader of this
+		// checkout's acknowledged edits can compose them over it until the
+		// edit's build republishes.
+		if withdrawn > 0 {
+			m.coordinator.recordWithdrawnWorkingTree(WithdrawnWorkingTree{
+				CheckoutID:        m.checkout.CheckoutID,
+				Incarnation:       m.checkout.Incarnation,
+				Route:             m.route,
+				DirtyGenerationID: withdrawn,
+			})
+		}
 	}
 	m.coordinator.setPreferredDirtyParent(withdrawn, "withdrawn by a checkout mutation")
 	m.prepared = true
@@ -745,6 +757,9 @@ func (c *CheckoutCoordinator) refuseStaleAdmission(ctx context.Context, expected
 	if _, err := c.checkRouteLayers(ctx, route); err != nil {
 		return err
 	}
+	if c.beforeAdmissionPrecheckSample != nil {
+		c.beforeAdmissionPrecheckSample()
+	}
 	sample, err := sampleMutationAdmission(ctx, c.sampler, time.Time{})
 	if err != nil {
 		// A deadline that runs out inside the git call is the caller's
@@ -755,7 +770,24 @@ func (c *CheckoutCoordinator) refuseStaleAdmission(ctx context.Context, expected
 		}
 		return &checkoutMutationSampleFailure{err: fmt.Errorf("%w: sample checkout: %w", ErrCheckoutMutationStale, err)}
 	}
-	return c.checkRoutedSnapshot(ctx, route, sample)
+	err = c.checkRoutedSnapshot(ctx, route, sample)
+	if errors.Is(err, ErrCheckoutMutationDiskMoved) && c.routeChangedSince(ctx, route) {
+		// The route was read before the sample, without the lock. The lock
+		// holder withdrew or republished it while the sample ran: an edit
+		// whose own write is the disk change. The tree is not stale against
+		// a stable route, so do not refuse here. Admission waits for the lock
+		// and checks the route again under it, and Prepare's sample stays the
+		// authority on the disk.
+		return nil
+	}
+	return err
+}
+
+// routeChangedSince reports whether the checkout's route is no longer before.
+// A failed read reports false and keeps the caller's refusal.
+func (c *CheckoutCoordinator) routeChangedSince(ctx context.Context, before store_sqlite.CheckoutRoute) bool {
+	current, found, err := c.catalog.GetCheckoutRoute(ctx, c.checkoutID)
+	return err == nil && (!found || current != before)
 }
 
 func checkoutMutationContext(ctx, lifetime context.Context) (context.Context, context.CancelFunc) {

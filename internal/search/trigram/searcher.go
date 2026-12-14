@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/zzet/gortex/internal/graphpath"
 	"github.com/zzet/gortex/internal/pathguard"
@@ -27,6 +28,8 @@ type Match struct {
 type Searcher struct {
 	root string
 	ix   *Index
+	// An observed alias can depend on bytes outside that path's own delta.
+	pathAliases atomic.Bool
 
 	// mu guards the path metadata below against a concurrent Update.
 	// Index has its own lock for the postings. Existing path entries are
@@ -82,7 +85,11 @@ func Build(root string, relPaths []string) *Searcher {
 			s.pathSorted = false
 		}
 		abs := filepath.Join(root, filepath.FromSlash(rel))
-		if confine.Escapes(abs) {
+		escapes, aliased := confine.EscapesWithAlias(abs)
+		if aliased {
+			s.pathAliases.Store(true)
+		}
+		if escapes {
 			continue
 		}
 		// Stat first: an oversized file must not be read at all, which is
@@ -102,6 +109,10 @@ func Build(root string, relPaths []string) *Searcher {
 	}
 	return s
 }
+
+// HasPathAliases reports whether this build or a later update observed an
+// alias on an indexed path. The observation stays conservative until Build.
+func (s *Searcher) HasPathAliases() bool { return s.pathAliases.Load() }
 
 // Update re-reads one repo-relative path and refreshes its postings in
 // place, so an incremental index pass costs one file instead of a whole
@@ -129,7 +140,11 @@ func (s *Searcher) Update(rel string) {
 	s.mu.Unlock()
 
 	abs := filepath.Join(s.root, filepath.FromSlash(rel))
-	if pathguard.NewConfiner(s.root).Escapes(abs) {
+	escapes, aliased := pathguard.NewConfiner(s.root).EscapesWithAlias(abs)
+	if aliased {
+		s.pathAliases.Store(true)
+	}
+	if escapes {
 		s.dropDoc(docID)
 		return
 	}

@@ -2,6 +2,8 @@ package store_sqlite
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -48,6 +50,11 @@ func (s *Store) validatePayloadBuildFlight(f *PayloadBuildFlight, generationID i
 	return nil
 }
 
+// ErrInterruptedWithdrawal means the previous writer committed at least one
+// private withdrawal slice but lost its in-memory frontier. The reservation
+// was fenced failed; a new request can start with an empty generation.
+var ErrInterruptedWithdrawal = errors.New("interrupted private generation withdrawal")
+
 // JoinPayloadBuildFlight coalesces physical payload construction by catalog
 // generation ID. The returned booleans are mutually exclusive:
 //
@@ -91,8 +98,16 @@ func (s *Store) JoinPayloadBuildFlight(
 	// check cannot miss an already admitted physical leader. A losing leader
 	// completes/removes its flight before returning; loaded followers share that
 	// terminal result through the existing rendezvous.
-	generation, found, readErr := s.Catalog().GetViewGeneration(ctx, generationID)
-	if readErr != nil {
+	// Test the durable withdrawal fence only after winning the flight.
+	// Allocation history is not authority: the original allocator may have
+	// arrived here after an adopter already wrote and left. Keep this in the
+	// same catalog read as the lifecycle check.
+	var lifecycle ViewGenerationState
+	var interrupted bool
+	readErr := s.db.QueryRowContext(ctx, `SELECT state, EXISTS(
+ SELECT 1 FROM generation_producer_completeness WHERE view_gen=generation_id AND state=? AND reason=?)
+ FROM view_generations WHERE generation_id=?`, string(ProducerStateBuilding), withdrawalReason, generationID).Scan(&lifecycle, &interrupted)
+	if readErr != nil && !errors.Is(readErr, sql.ErrNoRows) {
 		flight.Complete(readErr)
 		return nil, false, false, readErr
 	}
@@ -100,19 +115,32 @@ func (s *Store) JoinPayloadBuildFlight(
 	if adopted {
 		label = "adopted payload generation"
 	}
-	if !found {
+	if errors.Is(readErr, sql.ErrNoRows) {
 		readErr = fmt.Errorf("%w: %s %d disappeared", ErrCatalogInvalidValue, label, generationID)
 		flight.Complete(readErr)
 		return nil, false, false, readErr
 	}
-	switch generation.State {
+	switch lifecycle {
 	case ViewGenerationReady:
 		flight.Complete(nil)
 		return nil, false, true, nil
 	case ViewGenerationBuilding:
+		if interrupted {
+			// Leave the reservation alone while a fresh attempt would still
+			// be refused. Never rebuild a frontier from the surviving subset.
+			err := s.awaitWarmupWAL(ctx, withdrawalWaitBudget)
+			if err == nil {
+				err = s.Catalog().FailViewGeneration(ctx, generationID, ErrInterruptedWithdrawal.Error(), ViewGenerationBuilding)
+			}
+			if err == nil {
+				err = ErrInterruptedWithdrawal
+			}
+			flight.Complete(err)
+			return nil, false, false, err
+		}
 		return flight, true, false, nil
 	default:
-		readErr = fmt.Errorf("%w: %s %d is %q", ErrCatalogInvalidValue, label, generationID, generation.State)
+		readErr = fmt.Errorf("%w: %s %d is %q", ErrCatalogInvalidValue, label, generationID, lifecycle)
 		flight.Complete(readErr)
 		return nil, false, false, readErr
 	}
