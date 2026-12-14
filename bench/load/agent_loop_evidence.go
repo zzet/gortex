@@ -60,24 +60,8 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 		if err != nil {
 			return "invalid_payload", nil
 		}
-		// Task mode returns markdown, including an echo of the prompt. Only
-		// an exact ranked symbol ID counts, never that echo or a neighbour.
-		// Example: 1. Quote00  function  ·  quotes/lane00/quote00.go:3  ·  id: quotes/lane00/quote00.go::Quote00
-		id := a.repo.Prefix + "/" + t.file + "::" + t.name
-		for line := range strings.SplitSeq(string(text), "\n") {
-			rank, rest, ok := strings.Cut(strings.TrimSpace(line), ".")
-			if !ok {
-				continue
-			}
-			if n, err := strconv.Atoi(rank); err != nil || n < 1 {
-				continue
-			}
-			fields := strings.Fields(rest)
-			for i := 1; i < len(fields); i++ {
-				if strings.EqualFold(fields[i-1], "id:") && strings.Trim(fields[i], "`") == id {
-					return "correct", nil
-				}
-			}
+		if exploreTaskRanksID(text, a.repo.Prefix+"/"+t.file+"::"+t.name) {
+			return "correct", nil
 		}
 		return "target_not_ranked", nil
 	}
@@ -259,4 +243,45 @@ func (a *loopAgent) unrelatedWait(body map[string]any, delayed time.Duration) *f
 	}
 	ms := float64(barrier) + milliseconds(delayed)
 	return &ms
+}
+
+// exploreTaskRanksID reports whether a task-mode explore answer ranks the
+// symbol id. Only an exact ranked symbol ID counts, never the echo of the
+// prompt or a neighbour. A JSON answer lists its ranked symbols in
+// answer_draft. Older builds answer in markdown, one ranked line per symbol
+// ending in its id, such as "1. Quote00  function  ·  quotes/lane00/quote00.go:3
+// ·  id: quotes/lane00/quote00.go::Quote00".
+func exploreTaskRanksID(text []byte, id string) bool {
+	if trimmed := strings.TrimSpace(string(text)); strings.HasPrefix(trimmed, "{") {
+		var answer struct {
+			AnswerDraft []struct {
+				ID string `json:"id"`
+			} `json:"answer_draft"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &answer); err != nil {
+			return false
+		}
+		for _, row := range answer.AnswerDraft {
+			if row.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	for line := range strings.SplitSeq(string(text), "\n") {
+		rank, rest, ok := strings.Cut(strings.TrimSpace(line), ".")
+		if !ok {
+			continue
+		}
+		if n, err := strconv.Atoi(rank); err != nil || n < 1 {
+			continue
+		}
+		fields := strings.Fields(rest)
+		for i := 1; i < len(fields); i++ {
+			if strings.EqualFold(fields[i-1], "id:") && strings.Trim(fields[i], "`") == id {
+				return true
+			}
+		}
+	}
+	return false
 }
