@@ -538,68 +538,73 @@ func (b *contractCoreStorageBackend) flushColdRows(ctx context.Context) error {
 // failed body's open window, or namespace-wide work refuses the whole accept.
 // The header itself is accepted only through the store's exact-state check,
 // so a newer mutation that moved it is never accepted in its place.
-func (b *contractCoreStorageBackend) acceptSettledPendingHeader(ctx context.Context) error {
+// The returned outcome names how far the attempt got, for the accept-path log
+// line; it is empty for the cheap in-memory and header-already-accepted exits.
+func (b *contractCoreStorageBackend) acceptSettledPendingHeader(ctx context.Context) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.generation != 0 || b.cold {
-		return nil
+		return "", nil
 	}
 	// Any open core-write window of this repository and checkout is a
 	// mutation that has not ended its core writes (or a failed body's
 	// orphan), whether or not its file carries pending contract work.
 	for _, window := range b.store.OpenContractCoreWindows(b.repo) {
 		if window.Checkout == b.checkout {
-			return nil
+			return "", nil
 		}
 	}
 	state, found, err := b.store.ContractInputStateContext(ctx, b.repo, b.checkout)
 	if err != nil || !found || state.Accepted {
-		return err
+		return "", err
 	}
 	work, err := b.store.PendingContractWorkForScopeContext(ctx, b.repo, b.checkout)
-	if err != nil || len(work) == 0 {
-		return err
+	if err != nil {
+		return "work_read_failed", err
+	}
+	if len(work) == 0 {
+		return "no_pending_work", nil
 	}
 	paths := make([]string, 0, len(work))
 	for _, row := range work {
 		if row.FilePath == "" || row.FilePath == b.repo+"/" {
-			return nil // namespace-wide work is the baseline's to certify
+			return "namespace_work", nil // namespace-wide work is the baseline's to certify
 		}
 		paths = append(paths, row.FilePath)
 	}
 	paths = appendUniqueSorted(nil, paths...)
 	if len(paths) > 64 {
-		return nil // leave a wide header to the repair rather than read it unbounded
+		return "wide_header", nil // leave a wide header to the repair rather than read it unbounded
 	}
 	writes := b.store.ContractReceiptWriteStates(b.repo, b.checkout, paths)
 	stored, err := b.store.ContractBoundaryReceiptsForPathsContext(ctx, b.repo, b.checkout, paths)
 	if err != nil {
-		return err
+		return "receipt_read_failed", err
 	}
 	var settled []graph.ContractBoundaryReceipt
 	for _, path := range paths {
 		row, write := stored[path], writes[path]
 		if row == nil || write.Writing {
-			return nil
+			return "path_writing", nil
 		}
 		if row.Accepted {
 			continue
 		}
 		if !write.Settled {
-			return nil
+			return "path_unsettled", nil
 		}
 		settled = append(settled, *row)
 	}
 	if len(settled) == 0 {
-		return nil
+		return "nothing_settled", nil
 	}
 	if err := b.store.AcceptContractInputMutationWithReceiptsContext(ctx, state, settled); err != nil {
 		if errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
-			return nil // a newer mutation moved the header or a receipt since the read
+			return "stale_guard", nil // a newer mutation moved the header or a receipt since the read
 		}
-		return err
+		return "accept_failed", err
 	}
-	return nil
+	return "accepted", nil
 }
 
 func (b *contractCoreStorageBackend) hasPendingColdNamespace() bool {

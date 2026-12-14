@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -392,7 +393,12 @@ func (j *contractCoreInputJournal) accept(coreErr error) error {
 			// A pass that began no receipt (a point patch that found the
 			// persisted receipt already matching) may still be the last
 			// mutation of a header a landed, overtaken pass left pending.
-			return storage.acceptSettledPendingHeader(j.ctx)
+			started := time.Now()
+			outcome, err := storage.acceptSettledPendingHeader(j.ctx)
+			if outcome != "" && j.logger != nil {
+				j.logger.Info("contract settled header accept", zap.String("outcome", outcome), zap.Float64("elapsed_ms", contractMillis(time.Since(started))), zap.Error(err))
+			}
+			return err
 		}
 	}
 	if err := j.backend.AcceptBoundaryMutation(j.ctx); err != nil {
