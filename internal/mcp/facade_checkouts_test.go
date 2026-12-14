@@ -84,7 +84,10 @@ func TestWorkspaceCheckoutsFacadeDispatchPreservesFilters(t *testing.T) {
 	require.Equal(t, "json", received["format"])
 	require.NotContains(t, received, "operation")
 	require.NotContains(t, received, "arguments")
-	require.Contains(t, result.Content, mcpgo.TextContent{Type: "text", Text: "checkout-inventory-sentinel"})
+	out := unmarshalResult(t, result)
+	require.Equal(t, "workspace", out["tool"])
+	require.Equal(t, "text", out["format"])
+	require.Equal(t, "checkout-inventory-sentinel", out["text"])
 }
 
 func TestWorkspaceCheckoutsFacadeCapabilitiesExposeFilters(t *testing.T) {

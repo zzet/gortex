@@ -635,6 +635,12 @@ type CheckoutCoordinator struct {
 	watcherStartWG       sync.WaitGroup
 	watcherStartsDrained chan struct{}
 
+	// withdrawn is the working tree the last checkout mutation took off the
+	// route (checkout_withdrawn_view.go). It is not guarded by cycleMu: a
+	// mutation lease holds that lock until Close, and readers must not wait
+	// for it.
+	withdrawn atomic.Pointer[WithdrawnWorkingTree]
+
 	// cycleMu serializes the loop's own cycles against a caller-driven
 	// transition. Both move this checkout's route, and a transition that
 	// builds off-route only keeps its promise if the loop cannot flip the
@@ -739,6 +745,11 @@ type CheckoutCoordinator struct {
 	textOwner       checkoutTextOwner
 	textIncoming    atomic.Pointer[checkoutTextSnapshot]
 	textDestination atomic.Pointer[checkoutTextRestart]
+	// textUsedAt is when a search last used the searcher (unix nanoseconds,
+	// 0 for never) and textLive whether one is built. The searcher limits
+	// read both without textMu (checkout_text_limits.go).
+	textUsedAt atomic.Int64
+	textLive   atomic.Bool
 
 	cycleDone func(CheckoutCycle)
 	// prewarm loads the view reader's masks for a stack a flip will route
@@ -753,6 +764,9 @@ type CheckoutCoordinator struct {
 	// importPreambleBarrier delays the read-only pin/recomposition decisions
 	// in progress tests; production has no barrier.
 	importPreambleBarrier func(context.Context)
+	// beforeAdmissionPrecheckSample runs between the lock-free admission
+	// check's route read and its working-copy sample (a test seam).
+	beforeAdmissionPrecheckSample func()
 	// importAdmissionBarrier observes a grant before its initial yield arm (tests only).
 	importAdmissionBarrier func(context.Context)
 	// importFoldPlanningBarrier delays read-only post-publication fold planning

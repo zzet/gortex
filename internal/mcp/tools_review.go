@@ -1194,7 +1194,7 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 	changeView := prep.changeView
 	changedSyms := s.classifyChangedSymbols(ctx, diff, changeView, impact)
 
-	verCmd := review.VerificationCommand(testTargets, reviewPackLang(diff))
+	verCmd := review.VerificationCommand(testTargets, reviewPackLang(diff), s.goPackageLocator(ctx))
 
 	// Cost bound: run a speculative preview_edit for the high-risk (d=1-heavy)
 	// changed symbols only — skipped when disk reads are disallowed (e.g. git_ref).
