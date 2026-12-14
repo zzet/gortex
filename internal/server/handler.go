@@ -91,6 +91,12 @@ type Handler struct {
 	// admitted (see SetDirectReadAdmission). Nil admits every read.
 	readAdmission DirectReadAdmission
 
+	// cwdAdmission applies the daemon's complete tracked-repository admission to
+	// an explicit cwd on /v1/tools calls. It may return either a structured
+	// refusal or a synthetic readiness response. Nil preserves standalone-server
+	// behavior.
+	cwdAdmission func(context.Context, string, string, map[string]any) (int, []byte, bool)
+
 	// promoteTool promotes a deferred tool on demand before a by-name
 	// dispatch (see SetToolPromoter). Nil leaves deferred tools unreachable
 	// until something else promotes them.
@@ -218,6 +224,13 @@ func (h *Handler) SetRouter(r *daemon.Router) {
 	h.decision = daemon.NewProxyDecision(func() *daemon.Router { return h.router })
 }
 
+// SetCWDAdmission wires the MCP dispatcher's tracked-repository admission into
+// the REST tool entrypoint. Requests that do not name a cwd bypass this check.
+// A handled result supplies its HTTP status and already-encoded JSON body.
+func (h *Handler) SetCWDAdmission(fn func(context.Context, string, string, map[string]any) (int, []byte, bool)) {
+	h.cwdAdmission = fn
+}
+
 // SetToolPromoter wires the promote-on-demand hook for deferred tools.
 // Under the defer-mode tool surface (the `core` default) most tools live
 // in a lazy catalog and are unknown to the MCP server until promoted, so
@@ -297,14 +310,29 @@ func (h *Handler) peekRouteContext(body []byte, r *http.Request) (scope, cwd str
 		}
 	}
 	if cwd == "" {
-		// HTTP clients without an explicit cwd in the body can pass
-		// it via header — matches the daemon's session-cwd plumbing.
-		// Streamable HTTP transport trims this same header at every
-		// read site; match that so a padded value doesn't silently
-		// become the session's workspace boundary.
-		cwd = strings.TrimSpace(r.Header.Get("X-Gortex-Cwd"))
+		cwd = requestViewCWD(r)
 	}
 	return scope, cwd
+}
+
+// peekToolArguments returns the argument object accepted by the REST tool
+// endpoint. Nested MCP-style arguments take precedence over the legacy flat
+// body, matching the routing context parser above.
+func peekToolArguments(body []byte) map[string]any {
+	var nested struct {
+		Arguments map[string]any `json:"arguments"`
+	}
+	if json.Unmarshal(body, &nested) != nil {
+		return nil
+	}
+	if nested.Arguments != nil {
+		return nested.Arguments
+	}
+	var flat map[string]any
+	if json.Unmarshal(body, &flat) != nil {
+		return nil
+	}
+	return flat
 }
 
 // requestViewCWD returns the workspace boundary this request names: the
@@ -708,6 +736,14 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request) {
 	// the session's workspace boundary from context otherwise sees
 	// nothing and enforces no boundary at all.
 	scope, cwd := h.peekRouteContext(body, r)
+	if cwd != "" && h.cwdAdmission != nil {
+		if status, response, handled := h.cwdAdmission(ctx, cwd, toolName, peekToolArguments(body)); handled {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(response)
+			return
+		}
+	}
 	if cwd != "" {
 		ctx = gortexmcp.WithSessionCWD(ctx, cwd)
 	}
