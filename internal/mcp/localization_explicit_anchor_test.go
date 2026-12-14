@@ -431,7 +431,7 @@ func TestLocalizationEvidenceTargetsPrioritizeExplicitConsumerBeforeCausalOwner(
 	}
 }
 
-func TestExploreDirectoryPathAnchorsAndSpecificity(t *testing.T) {
+func TestExploreDirectoryPathSyntaxAndSpecificity(t *testing.T) {
 	for _, ext := range []string{".astro", ".cjs", ".cshtml", ".cts", ".mjs", ".mts", ".razor", ".svelte", ".vue"} {
 		require.True(t, exploreSourceExtension(ext), "expected source extension: %s", ext)
 	}
@@ -461,19 +461,27 @@ func TestExploreDirectoryPathAnchorsAndSpecificity(t *testing.T) {
 	require.Equal(t, rangeSpec{File: "src/payments.ts", StartLine: 42, EndLine: 42}, specs[0])
 	require.Equal(t, rangeSpec{File: "app/pages/[id]/index.vue", StartLine: 106, EndLine: 120}, specs[1])
 
+	// path::symbol sets hasDirectory without emitting a whole-file anchor and
+	// refuses repo-prefix stripping by default (preventing unscoped multi-repo collisions).
 	pathSymQuery := "Trace capture failure in `src/payments.ts::capture`."
 	pathAnchors, hasDir := exploreQueryPathAnchors(pathSymQuery)
 	require.True(t, hasDir)
 	require.Empty(t, pathAnchors, "path::symbol must set hasDirectory without emitting a whole-file anchor")
-	capture := &graph.Node{ID: "repo/src/payments.ts::capture", Name: "capture", Kind: graph.KindFunction, FilePath: "repo/src/payments.ts", RepoPrefix: "repo"}
-	siblingRefund := &graph.Node{ID: "repo/src/payments.ts::refund", Name: "refund", Kind: graph.KindFunction, FilePath: "repo/src/payments.ts", RepoPrefix: "repo"}
-	otherRefund := &graph.Node{ID: "repo/other/payments.ts::refund", Name: "refund", Kind: graph.KindFunction, FilePath: "repo/other/payments.ts", RepoPrefix: "repo"}
-	require.True(t, exploreLocalizationExplicitAnchor(pathSymQuery, capture))
+	bareCapture := &graph.Node{ID: "src/payments.ts::capture", Name: "capture", Kind: graph.KindFunction, FilePath: "src/payments.ts"}
+	siblingRefund := &graph.Node{ID: "src/payments.ts::refund", Name: "refund", Kind: graph.KindFunction, FilePath: "src/payments.ts"}
+	otherRefund := &graph.Node{ID: "other/payments.ts::refund", Name: "refund", Kind: graph.KindFunction, FilePath: "other/payments.ts"}
+	repoACapture := &graph.Node{ID: "repo-a/src/payments.ts::capture", Name: "capture", Kind: graph.KindFunction, FilePath: "repo-a/src/payments.ts", RepoPrefix: "repo-a"}
+	repoBCapture := &graph.Node{ID: "repo-b/src/payments.ts::capture", Name: "capture", Kind: graph.KindFunction, FilePath: "repo-b/src/payments.ts", RepoPrefix: "repo-b"}
+	require.True(t, exploreLocalizationExplicitAnchor(pathSymQuery, bareCapture))
 	require.False(t, exploreLocalizationExplicitAnchor(pathSymQuery, siblingRefund))
 	require.False(t, exploreLocalizationExplicitAnchor(pathSymQuery, otherRefund))
-	require.True(t, exploreDraftExactAnchor(pathSymQuery, capture))
+	require.True(t, exploreDraftExactAnchor(pathSymQuery, bareCapture))
 	require.False(t, exploreDraftExactAnchor(pathSymQuery, siblingRefund))
 	require.False(t, exploreDraftExactAnchor(pathSymQuery, otherRefund))
+	require.False(t, exploreLocalizationExplicitAnchor(pathSymQuery, repoACapture), "unscoped path::symbol must not strip repo-a prefix")
+	require.False(t, exploreLocalizationExplicitAnchor(pathSymQuery, repoBCapture), "unscoped path::symbol must not strip repo-b prefix")
+	require.True(t, exploreLocalizationExplicitAnchor("Trace capture failure in `repo-a/src/payments.ts::capture`.", repoACapture))
+	require.False(t, exploreLocalizationExplicitAnchor("Trace capture failure in `repo-a/src/payments.ts::capture`.", repoBCapture))
 
 	inlineTestNode := &graph.Node{
 		ID: "src/util.rs::test_replace", Name: "test_replace", Kind: graph.KindFunction,
@@ -481,15 +489,48 @@ func TestExploreDirectoryPathAnchorsAndSpecificity(t *testing.T) {
 	}
 	require.False(t, exploreLocalizationExplicitAnchor("Check replacement logic in src/util.rs", inlineTestNode))
 	require.True(t, exploreLocalizationExplicitAnchor("Check failing unit tests in src/util.rs", inlineTestNode))
+}
 
-	// Citing repo-prefixed src/standard.rs through promotion must preserve PR #2358's
-	// StandardSink.replacer (typedAnchorField) ahead of weaker same-file print_match.
+func TestExploreCitedFileCompletionAuthorityAndLongReportIsolation(t *testing.T) {
+	paymentSFC := &graph.Node{
+		ID: "frontend/app/pages/account/payment/index.vue::index", Name: "index", Kind: graph.KindType,
+		FilePath: "frontend/app/pages/account/payment/index.vue", RepoPrefix: "frontend", StartLine: 1, EndLine: 125,
+	}
+
+	// Direct QueryClassPath query with unambiguously resolved citedFile may complete.
+	require.True(t, exploreAnswerReady("app/pages/account/payment/index.vue", []exploreTarget{{node: paymentSFC, citedFile: true}}))
+	require.Equal(t, paymentSFC.ID, exploreLocalizationExplicitTarget("app/pages/account/payment/index.vue", []exploreTarget{{node: paymentSFC, citedFile: true}}))
+
+	// Concept tasks (including long reports and multi-file lists) must not gain
+	// terminal completion authority from citedFile or sourceRange alone.
+	longReport := "Payment page fails to refresh methods on account navigation\n\n" +
+		strings.Repeat("Users navigating between account tabs observe stale state when reloading methods. ", 4) + "\n" +
+		"Check `app/pages/account/payment/index.vue` where `useLazyAsyncData('fetch-payments')` runs.\n"
+	require.False(t, exploreAnswerReady(longReport, []exploreTarget{{node: paymentSFC, citedFile: true}}))
+	require.Empty(t, exploreLocalizationExplicitTarget(longReport, []exploreTarget{{node: paymentSFC, citedFile: true}}))
+
+	fourFiles := "Compare app/pages/account/payment/index.vue, app/pages/account/billing/index.vue, app/pages/checkout/payment/index.vue, and app/pages/account/profile/index.vue"
+	require.False(t, exploreAnswerReady(fourFiles, []exploreTarget{{node: paymentSFC, citedFile: true}}))
+	require.Empty(t, exploreLocalizationExplicitTarget(fourFiles, []exploreTarget{{node: paymentSFC, citedFile: true}}))
+
+	// A nonexistent backticked path in a long report must not disable structural
+	// bodies or the bare-literal lane.
+	missingPathReport := "Session token validation rejects valid refresh requests under concurrent rotation.\n\n" +
+		strings.Repeat("Active workers observe stale refresh tokens after key rotation completes in background loops. ", 4) + "\n" +
+		"Note: checked `does/not/exist/missing_handler.ts` earlier, see refresh_token_expired_v2.\n"
+	require.True(t, exploreAllowsStructuralBody(missingPathReport))
+	shaped := stripLeadingExploreDirective(shapeExploreQuery(missingPathReport))
+	require.True(t, exploreBareLiteralLaneEligible(missingPathReport, shaped, true, false, nil, nil))
+}
+
+func TestExploreCitedFilePreservesRustTypedAnchorProjection(t *testing.T) {
 	rustSrv := newIndexedRustTypedAnchorLocalizationServer(t)
 	rustTask := "--multiline with --replace in src/standard.rs causes duplicate output when a match spans multiple lines and printer prints the same match multiple times"
 	replacerNode := rustSrv.graph.GetNode("rust-fixture/src/standard.rs::StandardSink.replacer")
 	printMatchNode := rustSrv.graph.GetNode("rust-fixture/src/standard.rs::StandardSink.print_match")
 	require.NotNil(t, replacerNode)
 	require.NotNil(t, printMatchNode)
+
 	promotedRust := rustSrv.promoteExploreSourceRangeCandidates(
 		context.Background(),
 		rustTask,
@@ -499,6 +540,7 @@ func TestExploreDirectoryPathAnchorsAndSpecificity(t *testing.T) {
 	)
 	require.NotEmpty(t, promotedRust)
 	require.Equal(t, replacerNode.ID, promotedRust[0].Node.ID)
+
 	rustEnv := callIndexedRustTypedAnchorLocalization(t, rustSrv, rustTask, 10)
 	foundProjected := false
 	for _, ev := range rustEnv.Evidence {
@@ -507,8 +549,9 @@ func TestExploreDirectoryPathAnchorsAndSpecificity(t *testing.T) {
 		}
 	}
 	require.True(t, foundProjected, "expected util.rs::replace_all typed-anchor projection, got %#v", rustEnv.Evidence)
+}
 
-	// End-to-end handleExplore on a repo-prefixed Vue/TS workspace.
+func TestExploreHandleExploreRepoPrefixedVueSFC(t *testing.T) {
 	vueRoot := t.TempDir()
 	vueFiles := map[string]string{
 		"app/pages/index.vue":                  "<script setup lang=\"ts\">\nconst home = true\n</script>\n<template><div>home</div></template>\n",
@@ -557,9 +600,6 @@ func TestExploreDirectoryPathAnchorsAndSpecificity(t *testing.T) {
 	longReport := "Payment page fails to refresh methods on account navigation\n\n" +
 		strings.Repeat("Users navigating between account tabs observe stale state when reloading methods. ", 4) + "\n" +
 		"Check `app/pages/account/payment/index.vue` where `useLazyAsyncData('fetch-payments')` runs.\n"
-	paymentSFC := vueSrv.graph.GetNode("frontend/app/pages/account/payment/index.vue::index")
-	require.NotNil(t, paymentSFC)
-	require.True(t, exploreAnswerReady(longReport, []exploreTarget{{node: paymentSFC, citedFile: true}}))
 	longEnv := callLocalize(longReport, 8)
 	require.Contains(t, longEnv.Symbols, "frontend/app/pages/account/payment/index.vue::index")
 	require.NotContains(t, longEnv.Symbols, "frontend/app/pages/index.vue::index")
@@ -582,30 +622,31 @@ func TestExploreDirectoryPathAnchorsAndSpecificity(t *testing.T) {
 	require.NotContains(t, threePages.Symbols, "frontend/app/pages/index.vue::index")
 }
 
-func TestExploreQuotedRecallTermsExtractSingleQuotedCodeLiteralsWithoutProseNoise(t *testing.T) {
+func TestExploreQuotedRecallTermsSingleQuotedCodeLiterals(t *testing.T) {
 	positives := []struct {
 		task string
 		want []string
 	}{
 		{task: "Check useLazyAsyncData('fetch-payments') in payment page", want: []string{"fetch-payments"}},
-		{task: "Trace useFetch('/api/payments') handler", want: []string{"/api/payments"}},
-		{task: "Why does emit('a:b') not fire", want: []string{"a:b"}},
-		{task: "Route key 'user/profile' is missing", want: []string{"user/profile"}},
 		{task: "Inspect `useLazyAsyncData('fetch-payments', () => load())`", want: []string{"fetch-payments"}},
 		{task: "Check useState<string>('mode') default", want: []string{"mode"}},
 		{task: "Check why `index.vue`'s useLazyAsyncData('fetch-payments') fails", want: []string{"index.vue", "fetch-payments"}},
 		{task: "Config object { key: 'simple' } overrides default", want: []string{"simple"}},
 		{task: "Check why `\"` breaks useLazyAsyncData('fetch-payments')", want: []string{"fetch-payments"}},
 		{task: `Unexpected " before useLazyAsyncData('fetch-payments')`, want: []string{"fetch-payments"}},
+		{task: "Cache key 'fetch_payments' expires early", want: []string{"fetch_payments"}},
+		{task: "Event 'account.payment' or 'payment:selected' is dropped", want: []string{"account.payment", "payment:selected"}},
+		{task: "Backticked key `'fetch-payments'` is stale", want: []string{"fetch-payments"}},
+		{task: "Verify country code mapping in params('en')", want: []string{"en"}},
 	}
 	for _, tc := range positives {
 		require.Equal(t, tc.want, exploreQuotedRecallTerms(tc.task), tc.task)
 		require.Equal(t, tc.want, exploreQuotedRecallClaimTerms(tc.task), tc.task)
 	}
 
-	fencedTask := "Request fails during hydration:\n```ts\nuseFetch('/api/fenced')\n```\n"
-	require.Equal(t, []string{"/api/fenced"}, exploreQuotedRecallTerms(fencedTask))
-	require.Nil(t, exploreQuotedRecallClaimTerms(fencedTask))
+	fencedTask := "Request fails during hydration:\n```ts\nuseLazyAsyncData('fetch-fenced-payments')\n```\n"
+	require.Equal(t, []string{"fetch-fenced-payments"}, exploreQuotedRecallTerms(fencedTask))
+	require.Empty(t, exploreQuotedRecallClaimTerms(fencedTask))
 
 	for _, neg := range []string{
 		"customer's card isn't saved",
@@ -614,8 +655,17 @@ func TestExploreQuotedRecallTermsExtractSingleQuotedCodeLiteralsWithoutProseNois
 		"perform a ('soft') delete on the record",
 		"modes: 'simple', 'advanced'",
 		"user clicked 'Submit.' twice",
+		"use params('id') when fetching records",
+		"Why does emit('a:b') not fire",
+		"Trace useFetch('/api/payments') handler",
+		"open the file in 'read-only' mode",
+		"this is an 'either/or' choice",
+		"fails on 'macOS' and 'iPhone' browsers",
+		"for example, 'e.g.' should be ignored",
+		"run sed 's/v1/v2/g' on the output",
+		"keep a '16:9' aspect ratio",
 	} {
-		require.Nil(t, exploreQuotedRecallTerms(neg), neg)
-		require.Nil(t, exploreQuotedRecallClaimTerms(neg), neg)
+		require.Empty(t, exploreQuotedRecallTerms(neg), neg)
+		require.Empty(t, exploreQuotedRecallClaimTerms(neg), neg)
 	}
 }

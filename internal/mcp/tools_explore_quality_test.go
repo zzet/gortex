@@ -1192,3 +1192,50 @@ func BenchmarkExploreTaskAnchorsLongReport80(b *testing.B) {
 		_, _ = srv.gatherExploreSyntacticAnchorCandidatesCollecting(ctx, task, ordinary, eng, scope, nil, nil)
 	}
 }
+
+func BenchmarkExploreCitedPathAndQuotes80(b *testing.B) {
+	const (
+		vueFile   = "frontend/app/pages/account/payment/index.vue"
+		storeFile = "frontend/app/stores/account.ts"
+	)
+	g := graph.New()
+	ordinary := make([]*rerank.Candidate, 0, 80)
+	for i := 0; i < 80; i++ {
+		node := &graph.Node{
+			ID: fmt.Sprintf("frontend/app/pages/account/section%d/index.vue::helper%d", i%10, i), Name: fmt.Sprintf("helper%d", i),
+			Kind: graph.KindFunction, FilePath: fmt.Sprintf("frontend/app/pages/account/section%d/index.vue", i%10),
+			RepoPrefix: "frontend", StartLine: i + 1, EndLine: i + 10,
+		}
+		g.AddNode(node)
+		ordinary = append(ordinary, &rerank.Candidate{Node: node, TextRank: i, VectorRank: -1, Score: float64(80 - i)})
+	}
+	g.AddNode(&graph.Node{
+		ID: vueFile + "::index", Name: "index", Kind: graph.KindType,
+		FilePath: vueFile, RepoPrefix: "frontend", StartLine: 1, EndLine: 140,
+	})
+	for i := 0; i < 24; i++ {
+		g.AddNode(&graph.Node{
+			ID: fmt.Sprintf("%s::paymentHelper%d", vueFile, i), Name: fmt.Sprintf("paymentHelper%d", i),
+			Kind: graph.KindFunction, FilePath: vueFile, RepoPrefix: "frontend", StartLine: 10 + i*4, EndLine: 13 + i*4,
+		})
+	}
+	for i := 0; i < 96; i++ {
+		g.AddNode(&graph.Node{
+			ID: fmt.Sprintf("%s::accountAction%d", storeFile, i), Name: fmt.Sprintf("accountAction%d", i),
+			Kind: graph.KindFunction, FilePath: storeFile, RepoPrefix: "frontend", StartLine: 1 + i*3, EndLine: 3 + i*3,
+		})
+	}
+	eng := query.NewEngine(g)
+	srv := NewServer(eng, g, nil, nil, zap.NewNop(), nil)
+	task := "In app/pages/account/payment/index.vue, `useLazyAsyncData('fetch-payments')` loses Nuxt SSR context before `accountStore.fetchPaymentList()` in app/stores/account.ts; we ported this from src/legacy/http_client.ts.\n\n" +
+		strings.Repeat("Users navigating between account tabs observe stale 'read-only' state while reloading saved payment methods across SSR hydration boundaries.\n", 4)
+	ctx := context.Background()
+	scope := query.QueryOptions{RepoAllow: map[string]bool{"frontend": true}}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = exploreSyntacticAnchors(task)
+		_ = exploreQuotedRecallTerms(task)
+		_ = srv.promoteExploreSourceRangeCandidates(ctx, task, ordinary, g, scope)
+	}
+}

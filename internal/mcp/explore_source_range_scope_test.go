@@ -2,8 +2,10 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -178,69 +180,105 @@ func TestPromoteExploreSourceRangeCandidatesUsesSingleScopedRepoPrefix(t *testin
 	require.Same(t, ordinary[0], noReader[0])
 }
 
-func TestPromoteExploreSourceRangeCandidatesPromotesProseDirectorySourceFiles(t *testing.T) {
+type citedFileTestFixture struct {
+	srv                                    *Server
+	graph                                  *graph.Graph
+	sfcOwner, toHelper, toEdit             *graph.Node
+	formatPayment, accountStoreVar         *graph.Node
+	utilProd, utilWarmTest, onlyInlineTest *graph.Node
+	mwConst, varA, varB                    *graph.Node
+	legacyClient, billingExport            *graph.Node
+	headerProd, headerTest                 *graph.Node
+	other                                  *rerank.Candidate
+}
+
+func newCitedFileTestFixture(t *testing.T) citedFileTestFixture {
+	t.Helper()
 	const (
-		vueFile  = "frontend/app/pages/account/payment/index.vue"
-		utilFile = "frontend/src/util.rs"
-		testOnly = "frontend/src/helper.rs"
-		mwFile   = "frontend/app/middleware/auth.ts"
-		bigVars  = "frontend/app/middleware/vars.ts"
+		vueFile      = "frontend/app/pages/account/payment/index.vue"
+		utilFile     = "frontend/src/util.rs"
+		testOnly     = "frontend/src/helper.rs"
+		mwFile       = "frontend/app/middleware/auth.ts"
+		bigVars      = "frontend/app/middleware/vars.ts"
+		legacyFile   = "frontend/src/legacy/http_client.ts"
+		billingFile  = "frontend/src/legacy/billing_export.ts"
+		headerFile   = "frontend/pkg/header.go"
+		headerTestFl = "frontend/pkg/header_test.go"
 	)
-	sfcOwner := &graph.Node{
-		ID: vueFile + "::index", Name: "index", Kind: graph.KindType,
-		FilePath: vueFile, RepoPrefix: "frontend", StartLine: 1, EndLine: 140,
-	}
-	toHelper := &graph.Node{
-		ID: vueFile + "::to", Name: "to", Kind: graph.KindFunction,
-		FilePath: vueFile, RepoPrefix: "frontend", StartLine: 10, EndLine: 35,
-	}
-	toEdit := &graph.Node{
-		ID: vueFile + "::toEdit", Name: "toEdit", Kind: graph.KindFunction,
-		FilePath: vueFile, RepoPrefix: "frontend", StartLine: 40, EndLine: 55,
-	}
-	formatPayment := &graph.Node{
-		ID: vueFile + "::formatPayment", Name: "formatPayment", Kind: graph.KindFunction,
-		FilePath: vueFile, RepoPrefix: "frontend", StartLine: 60, EndLine: 72,
-	}
-	accountStoreVar := &graph.Node{
-		ID: vueFile + "::accountStore", Name: "accountStore", Kind: graph.KindVariable,
-		FilePath: vueFile, RepoPrefix: "frontend", StartLine: 93, EndLine: 93,
-	}
-	utilProd := &graph.Node{
-		ID: utilFile + "::replace_all", Name: "replace_all", Kind: graph.KindFunction,
-		FilePath: utilFile, RepoPrefix: "frontend", StartLine: 10, EndLine: 30,
-	}
-	utilWarmTest := &graph.Node{
-		ID: utilFile + "::test_replace", Name: "test_replace", Kind: graph.KindFunction,
-		FilePath: utilFile, RepoPrefix: "frontend", StartLine: 35, EndLine: 50,
-		Meta: map[string]any{"is_test": true},
-	}
-	onlyInlineTest := &graph.Node{
-		ID: testOnly + "::test_only", Name: "test_only", Kind: graph.KindFunction,
-		FilePath: testOnly, RepoPrefix: "frontend", StartLine: 5, EndLine: 20,
-		Meta: map[string]any{"is_test": true},
+	f := citedFileTestFixture{
+		sfcOwner: &graph.Node{
+			ID: vueFile + "::index", Name: "index", Kind: graph.KindType,
+			FilePath: vueFile, RepoPrefix: "frontend", StartLine: 1, EndLine: 140,
+		},
+		toHelper: &graph.Node{
+			ID: vueFile + "::to", Name: "to", Kind: graph.KindFunction,
+			FilePath: vueFile, RepoPrefix: "frontend", StartLine: 10, EndLine: 35,
+		},
+		toEdit: &graph.Node{
+			ID: vueFile + "::toEdit", Name: "toEdit", Kind: graph.KindFunction,
+			FilePath: vueFile, RepoPrefix: "frontend", StartLine: 40, EndLine: 55,
+		},
+		formatPayment: &graph.Node{
+			ID: vueFile + "::formatPayment", Name: "formatPayment", Kind: graph.KindFunction,
+			FilePath: vueFile, RepoPrefix: "frontend", StartLine: 60, EndLine: 72,
+		},
+		accountStoreVar: &graph.Node{
+			ID: vueFile + "::accountStore", Name: "accountStore", Kind: graph.KindVariable,
+			FilePath: vueFile, RepoPrefix: "frontend", StartLine: 93, EndLine: 93,
+		},
+		utilProd: &graph.Node{
+			ID: utilFile + "::replace_all", Name: "replace_all", Kind: graph.KindFunction,
+			FilePath: utilFile, RepoPrefix: "frontend", StartLine: 10, EndLine: 30,
+		},
+		utilWarmTest: &graph.Node{
+			ID: utilFile + "::test_replace", Name: "test_replace", Kind: graph.KindFunction,
+			FilePath: utilFile, RepoPrefix: "frontend", StartLine: 35, EndLine: 50,
+			Meta: map[string]any{"is_test": true},
+		},
+		onlyInlineTest: &graph.Node{
+			ID: testOnly + "::test_only", Name: "test_only", Kind: graph.KindFunction,
+			FilePath: testOnly, RepoPrefix: "frontend", StartLine: 5, EndLine: 20,
+			Meta: map[string]any{"is_test": true},
+		},
+		mwConst: &graph.Node{
+			ID: mwFile + "::authMiddleware", Name: "authMiddleware", Kind: graph.KindVariable,
+			FilePath: mwFile, RepoPrefix: "frontend", StartLine: 3, EndLine: 12,
+		},
+		varA: &graph.Node{ID: bigVars + "::varA", Name: "varA", Kind: graph.KindVariable, FilePath: bigVars, RepoPrefix: "frontend", StartLine: 2, EndLine: 8},
+		varB: &graph.Node{ID: bigVars + "::varB", Name: "varB", Kind: graph.KindVariable, FilePath: bigVars, RepoPrefix: "frontend", StartLine: 10, EndLine: 18},
+		legacyClient: &graph.Node{
+			ID: legacyFile + "::sendHTTPRequest", Name: "sendHTTPRequest", Kind: graph.KindFunction,
+			FilePath: legacyFile, RepoPrefix: "frontend", StartLine: 1, EndLine: 25,
+		},
+		billingExport: &graph.Node{
+			ID: billingFile + "::exportInvoice", Name: "exportInvoice", Kind: graph.KindFunction,
+			FilePath: billingFile, RepoPrefix: "frontend", StartLine: 1, EndLine: 25,
+		},
+		headerProd: &graph.Node{
+			ID: headerFile + "::ParseHeader", Name: "ParseHeader", Kind: graph.KindFunction,
+			FilePath: headerFile, RepoPrefix: "frontend", StartLine: 1, EndLine: 30,
+		},
+		headerTest: &graph.Node{
+			ID: headerTestFl + "::TestParseHeader", Name: "TestParseHeader", Kind: graph.KindFunction,
+			FilePath: headerTestFl, RepoPrefix: "frontend", StartLine: 1, EndLine: 20,
+			Meta: map[string]any{"is_test": true},
+		},
+		other: &rerank.Candidate{Node: &graph.Node{
+			ID: "frontend/app/other.ts::unrelated", Name: "unrelated", Kind: graph.KindFunction,
+			FilePath: "frontend/app/other.ts", RepoPrefix: "frontend", StartLine: 1, EndLine: 10,
+		}},
 	}
 	mwFileNode := &graph.Node{ID: mwFile, Name: mwFile, Kind: graph.KindFile, FilePath: mwFile, RepoPrefix: "frontend", StartLine: 1, EndLine: 12}
-	mwConst := &graph.Node{
-		ID: mwFile + "::authMiddleware", Name: "authMiddleware", Kind: graph.KindVariable,
-		FilePath: mwFile, RepoPrefix: "frontend", StartLine: 3, EndLine: 12,
-	}
 	bigFileNode := &graph.Node{ID: bigVars, Name: bigVars, Kind: graph.KindFile, FilePath: bigVars, RepoPrefix: "frontend", StartLine: 1, EndLine: 20}
-	varA := &graph.Node{ID: bigVars + "::varA", Name: "varA", Kind: graph.KindVariable, FilePath: bigVars, RepoPrefix: "frontend", StartLine: 2, EndLine: 8}
-	varB := &graph.Node{ID: bigVars + "::varB", Name: "varB", Kind: graph.KindVariable, FilePath: bigVars, RepoPrefix: "frontend", StartLine: 10, EndLine: 18}
-	other := &rerank.Candidate{Node: &graph.Node{
-		ID: "frontend/app/other.ts::unrelated", Name: "unrelated", Kind: graph.KindFunction,
-		FilePath: "frontend/app/other.ts", RepoPrefix: "frontend", StartLine: 1, EndLine: 10,
-	}}
 
 	g := graph.New()
 	g.AddBatch([]*graph.Node{
-		sfcOwner, toHelper, toEdit, formatPayment, accountStoreVar, utilProd, utilWarmTest, onlyInlineTest,
-		mwFileNode, mwConst, bigFileNode, varA, varB, other.Node,
+		f.sfcOwner, f.toHelper, f.toEdit, f.formatPayment, f.accountStoreVar,
+		f.utilProd, f.utilWarmTest, f.onlyInlineTest, mwFileNode, f.mwConst,
+		bigFileNode, f.varA, f.varB, f.legacyClient, f.billingExport,
+		f.headerProd, f.headerTest, f.other.Node,
 	}, nil)
 
-	// Attach a standalone prefixed indexer so unscoped requests (empty RepoAllow)
-	// also resolve unambiguously via resolveExploreSourceLiteralRepoPrefix.
 	root := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "app"), 0o755))
 	reg := parser.NewRegistry()
@@ -249,120 +287,230 @@ func TestPromoteExploreSourceRangeCandidatesPromotesProseDirectorySourceFiles(t 
 	idx.SetRepoPrefix("frontend")
 	_, err := idx.IndexCtx(context.Background(), root)
 	require.NoError(t, err)
-	s := &Server{graph: g, engine: query.NewEngine(g), indexer: idx}
 
-	// Cold SFC owner beats warm ranked inner helpers, and carries cited-file
+	f.graph = g
+	f.srv = &Server{graph: g, engine: query.NewEngine(g), indexer: idx}
+	return f
+}
+
+func TestPromoteExploreCitedFileSelectsSFCOwnerAndExplicitMembers(t *testing.T) {
+	f := newCitedFileTestFixture(t)
+
+	// Cold SFC owner beats warm ranked inner helpers and carries cited-file
 	// signals without exploreSourceRangeSignal.
-	ordinaryWithHelpers := []*rerank.Candidate{{Node: formatPayment, Score: 1.5}, {Node: toEdit, Score: 1.1}, other}
-	got := s.promoteExploreSourceRangeCandidates(
+	ordinaryWithHelpers := []*rerank.Candidate{{Node: f.formatPayment, Score: 1.5}, {Node: f.toEdit, Score: 1.1}, f.other}
+	got := f.srv.promoteExploreSourceRangeCandidates(
 		context.Background(),
 		"Investigate payment display bug in app/pages/account/payment/index.vue",
-		ordinaryWithHelpers, g, query.QueryOptions{},
+		ordinaryWithHelpers, f.graph, query.QueryOptions{},
 	)
-	require.Equal(t, sfcOwner.ID, got[0].Node.ID)
+	require.Equal(t, f.sfcOwner.ID, got[0].Node.ID)
 	require.Equal(t, float64(1), got[0].Signals[exploreSyntacticAnchorSignal])
 	require.Equal(t, float64(1), got[0].Signals[exploreConceptComplementSignal])
 	require.Equal(t, float64(1), got[0].Signals[exploreCitedFileSignal])
 	require.Zero(t, got[0].Signals[exploreSourceRangeSignal])
 
-	// Explicitly named inner callable (bare name or index.vue::toEdit) beats SFC owner,
-	// without prefix-matching sibling "to" or suffix-matching "other_index.vue::toEdit".
-	for _, task := range []string{
-		"Investigate toEdit in app/pages/account/payment/index.vue",
-		"Investigate app/pages/account/payment/index.vue and index.vue::toEdit",
-	} {
-		named := s.promoteExploreSourceRangeCandidates(context.Background(), task, []*rerank.Candidate{other}, g, query.QueryOptions{})
-		require.Equal(t, toEdit.ID, named[0].Node.ID, task)
+	// Explicitly named inner callable (bare name, basename::sym, or path::sym)
+	// beats SFC owner without prefix-matching sibling "to" or "other_index.vue::toEdit".
+	cases := []struct {
+		name string
+		task string
+		want string
+	}{
+		{name: "bare_member", task: "Investigate toEdit in app/pages/account/payment/index.vue", want: f.toEdit.ID},
+		{name: "basename_qualified", task: "Investigate app/pages/account/payment/index.vue and index.vue::toEdit", want: f.toEdit.ID},
+		{name: "path_qualified", task: "Investigate app/pages/account/payment/index.vue::toEdit failure", want: f.toEdit.ID},
+		{name: "different_basename_ignored", task: "Investigate payment bug in app/pages/account/payment/index.vue (compare other_index.vue::toEdit)", want: f.sfcOwner.ID},
+		{name: "dotted_receiver_keeps_sfc_owner", task: "In app/pages/account/payment/index.vue, accountStore.fetchPaymentList() loses SSR context", want: f.sfcOwner.ID},
+		{name: "standalone_var_selected", task: "In app/pages/account/payment/index.vue, inspect accountStore initialization", want: f.accountStoreVar.ID},
 	}
-	require.False(t, exploreTaskHasBasenameSymbolAnchor("index.vue::toEdit", "index.vue", "to"))
-	require.False(t, exploreTaskHasBasenameSymbolAnchor("other_index.vue::toEdit", "index.vue", "toEdit"))
-	require.False(t, exploreTaskHasBasenameSymbolAnchor("index.vue::toEdit", "index.vue", ""))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ord := []*rerank.Candidate{{Node: f.accountStoreVar, Score: 2.0}, f.other}
+			promoted := f.srv.promoteExploreSourceRangeCandidates(context.Background(), tc.task, ord, f.graph, query.QueryOptions{})
+			require.Equal(t, tc.want, promoted[0].Node.ID)
+		})
+	}
+}
 
-	// A dotted call receiver (accountStore.fetchPaymentList()) must not promote
-	// a 1-line local KindVariable ahead of the enclosing SFC component root,
-	// whereas a standalone variable mention still selects it.
-	receiverGot := s.promoteExploreSourceRangeCandidates(
-		context.Background(),
-		"In app/pages/account/payment/index.vue, accountStore.fetchPaymentList() loses SSR context",
-		[]*rerank.Candidate{{Node: accountStoreVar, Score: 2.0}, other}, g, query.QueryOptions{},
-	)
-	require.Equal(t, sfcOwner.ID, receiverGot[0].Node.ID)
-	standaloneVarGot := s.promoteExploreSourceRangeCandidates(
-		context.Background(),
-		"In app/pages/account/payment/index.vue, inspect accountStore initialization",
-		[]*rerank.Candidate{{Node: accountStoreVar, Score: 2.0}, other}, g, query.QueryOptions{},
-	)
-	require.Equal(t, accountStoreVar.ID, standaloneVarGot[0].Node.ID)
+func TestPromoteExploreCitedFileHonorsInlineTestsAndBudgetCap(t *testing.T) {
+	f := newCitedFileTestFixture(t)
 
 	// Warm and cold inline Rust #[test] functions inside production files stay excluded when !intent.test.
-	gotUtil := s.promoteExploreSourceRangeCandidates(
+	gotUtil := f.srv.promoteExploreSourceRangeCandidates(
 		context.Background(), "Check replacement logic in src/util.rs",
-		[]*rerank.Candidate{{Node: utilWarmTest, Score: 2.0}, other}, g, query.QueryOptions{},
+		[]*rerank.Candidate{{Node: f.utilWarmTest, Score: 2.0}, f.other}, f.graph, query.QueryOptions{},
 	)
-	require.Equal(t, utilProd.ID, gotUtil[0].Node.ID)
-	gotTestOnly := s.promoteExploreSourceRangeCandidates(
+	require.Equal(t, f.utilProd.ID, gotUtil[0].Node.ID)
+
+	gotTestOnly := f.srv.promoteExploreSourceRangeCandidates(
 		context.Background(), "Check helper logic in src/helper.rs",
-		[]*rerank.Candidate{{Node: onlyInlineTest, Score: 2.0}, other}, g, query.QueryOptions{},
+		[]*rerank.Candidate{{Node: f.onlyInlineTest, Score: 2.0}, f.other}, f.graph, query.QueryOptions{},
 	)
 	require.Len(t, gotTestOnly, 2)
-	require.Equal(t, onlyInlineTest.ID, gotTestOnly[0].Node.ID, "no promotion should occur when file has only unrequested inline tests")
+	require.Equal(t, f.onlyInlineTest.ID, gotTestOnly[0].Node.ID, "no promotion should occur when file has only unrequested inline tests")
 	require.Zero(t, gotTestOnly[0].Signals[exploreCitedFileSignal])
 
 	// Cold KindVariable-only .ts module resolves under shared budget, and rejects truncated pages.
-	gotMW := s.promoteExploreSourceRangeCandidates(
+	gotMW := f.srv.promoteExploreSourceRangeCandidates(
 		context.Background(), "Inspect route guard in app/middleware/auth.ts",
-		[]*rerank.Candidate{other}, g, query.QueryOptions{},
+		[]*rerank.Candidate{f.other}, f.graph, query.QueryOptions{},
 	)
-	require.Equal(t, mwConst.ID, gotMW[0].Node.ID)
+	require.Equal(t, f.mwConst.ID, gotMW[0].Node.ID)
+
 	tightCtx := context.WithValue(context.Background(), localizationFileRequestBudgetContextKey{}, &localizationFileRequestBudget{remaining: 2})
-	truncated := s.promoteExploreSourceRangeCandidates(
+	truncated := f.srv.promoteExploreSourceRangeCandidates(
 		tightCtx, "Inspect variables in app/middleware/vars.ts",
-		[]*rerank.Candidate{other}, g, query.QueryOptions{},
+		[]*rerank.Candidate{f.other}, f.graph, query.QueryOptions{},
 	)
 	require.Len(t, truncated, 1, "truncated KindVariable page must be rejected")
 
-	// URLs and fenced code-block paths are ignored; exact file:line citations win priority under exploreSourceRangeMaxAnchors.
-	ignored := s.promoteExploreSourceRangeCandidates(
-		context.Background(),
-		"See https://example.com/app/pages/account/payment/index.vue and:\n```\napp/pages/account/payment/index.vue\n```\n",
-		[]*rerank.Candidate{other}, g, query.QueryOptions{},
+	// Four oversized cited files cannot exhaust the shared request-wide 4,096-row budget.
+	for fileIdx := 0; fileIdx < 4; fileIdx++ {
+		fp := fmt.Sprintf("frontend/app/big/file%d.ts", fileIdx)
+		nodes := make([]*graph.Node, 0, exploreCitedFileNodeLimit+40)
+		for symIdx := 0; symIdx < exploreCitedFileNodeLimit+40; symIdx++ {
+			nodes = append(nodes, &graph.Node{
+				ID: fmt.Sprintf("%s::fn%d", fp, symIdx), Name: fmt.Sprintf("fn%d", symIdx),
+				Kind: graph.KindFunction, FilePath: fp, RepoPrefix: "frontend", StartLine: symIdx + 1, EndLine: symIdx + 2,
+			})
+		}
+		f.graph.AddBatch(nodes, nil)
+	}
+	sharedBudget := &localizationFileRequestBudget{remaining: localizationFileRequestLimit}
+	budgetCtx := context.WithValue(context.Background(), localizationFileRequestBudgetContextKey{}, sharedBudget)
+	_ = f.srv.promoteExploreSourceRangeCandidates(
+		budgetCtx,
+		"Compare app/big/file0.ts, app/big/file1.ts, app/big/file2.ts, and app/big/file3.ts",
+		[]*rerank.Candidate{f.other}, f.graph, query.QueryOptions{},
 	)
-	require.Len(t, ignored, 1)
+	require.GreaterOrEqual(t, sharedBudget.remaining, localizationFileRequestLimit-exploreCitedFileLaneBudget,
+		"cited-file lookups must reserve a bounded slice and preserve request budget for downstream lanes")
+}
 
-	capped := s.promoteExploreSourceRangeCandidates(
+func TestPromoteExploreCitedFileIgnoresIncidentalAndReproducerMentions(t *testing.T) {
+	f := newCitedFileTestFixture(t)
+
+	negatives := []struct {
+		name     string
+		task     string
+		ordinary []*rerank.Candidate
+		wantHead string
+	}{
+		{
+			name:     "passing_ported_from",
+			task:     "Fix retry backoff timeout in scheduler; we ported this from src/legacy/http_client.ts",
+			ordinary: []*rerank.Candidate{f.other},
+			wantHead: f.other.Node.ID,
+		},
+		{
+			name:     "passing_copied_from",
+			task:     "Fix HTTP timeout handling; we copied the retry logic from `src/legacy/http_client.ts`",
+			ordinary: []*rerank.Candidate{f.other},
+			wantHead: f.other.Node.ID,
+		},
+		{
+			name:     "passing_unlike_contrast",
+			task:     "Fix HTTP client timeout; unlike src/legacy/http_client.ts, keep retries bounded",
+			ordinary: []*rerank.Candidate{f.other},
+			wantHead: f.other.Node.ID,
+		},
+		{
+			name:     "reproducer_in_test_file",
+			task:     "Fix header parsing crash; the reproducer is TestParseHeader in pkg/header_test.go",
+			ordinary: []*rerank.Candidate{{Node: f.headerProd, Score: 1.5}},
+			wantHead: f.headerProd.ID,
+		},
+		{
+			name:     "test_path_not_head_promoted_over_prod",
+			task:     "Fix header parsing crash when TestParseHeader in pkg/header_test.go runs",
+			ordinary: []*rerank.Candidate{{Node: f.headerProd, Score: 1.5}},
+			wantHead: f.headerProd.ID,
+		},
+		{
+			name:     "off_topic_incidental_note",
+			task:     "Fix retry backoff timeout in scheduler (note: src/legacy/billing_export.ts uses old formatting)",
+			ordinary: []*rerank.Candidate{f.other},
+			wantHead: f.other.Node.ID,
+		},
+		{
+			name:     "url_and_fenced_block_ignored",
+			task:     "See https://example.com/app/pages/account/payment/index.vue and:\n```\napp/pages/account/payment/index.vue\n```\n",
+			ordinary: []*rerank.Candidate{f.other},
+			wantHead: f.other.Node.ID,
+		},
+	}
+	for _, tc := range negatives {
+		t.Run(tc.name, func(t *testing.T) {
+			got := f.srv.promoteExploreSourceRangeCandidates(context.Background(), tc.task, tc.ordinary, f.graph, query.QueryOptions{})
+			require.Equal(t, tc.wantHead, got[0].Node.ID)
+			require.Zero(t, got[0].Signals[exploreCitedFileSignal])
+		})
+	}
+
+	// Exact file:line citations retain priority under exploreSourceRangeMaxAnchors.
+	scoped := query.QueryOptions{RepoAllow: map[string]bool{"frontend": true}}
+	capped := f.srv.promoteExploreSourceRangeCandidates(
 		context.Background(),
 		"app/pages/account/payment/index.vue:42 app/pages/account/payment/index.vue:62 src/util.rs:15 app/middleware/auth.ts app/middleware/vars.ts",
-		[]*rerank.Candidate{other}, g, query.QueryOptions{},
+		[]*rerank.Candidate{f.other}, f.graph, scoped,
 	)
-	require.Equal(t, toEdit.ID, capped[0].Node.ID)
+	require.Equal(t, f.toEdit.ID, capped[0].Node.ID)
 	require.Equal(t, float64(1), capped[0].Signals[exploreSourceRangeSignal])
-	require.Equal(t, formatPayment.ID, capped[1].Node.ID)
-	require.Equal(t, utilProd.ID, capped[2].Node.ID)
-	require.Equal(t, mwConst.ID, capped[3].Node.ID)
+	require.Equal(t, f.formatPayment.ID, capped[1].Node.ID)
+	require.Equal(t, f.utilProd.ID, capped[2].Node.ID)
+	require.Equal(t, f.mwConst.ID, capped[3].Node.ID)
 	require.Equal(t, float64(1), capped[3].Signals[exploreCitedFileSignal])
-	require.Equal(t, other.Node.ID, capped[4].Node.ID)
+	require.Equal(t, f.other.Node.ID, capped[4].Node.ID)
+}
 
-	// Negative multi-repo ambiguity & bare-graph non-shortening isolation.
+func TestPromoteExploreCitedFileMultiRepoIsolation(t *testing.T) {
 	multiG := graph.New()
-	repoA := &graph.Node{ID: "repo-a/src/index.ts::boot", Name: "boot", Kind: graph.KindFunction, FilePath: "repo-a/src/index.ts", RepoPrefix: "repo-a", StartLine: 1, EndLine: 10}
-	repoB := &graph.Node{ID: "repo-b/src/index.ts::boot", Name: "boot", Kind: graph.KindFunction, FilePath: "repo-b/src/index.ts", RepoPrefix: "repo-b", StartLine: 1, EndLine: 10}
+	repoA := &graph.Node{ID: "repo-a/src/payments.ts::capture", Name: "capture", Kind: graph.KindFunction, FilePath: "repo-a/src/payments.ts", RepoPrefix: "repo-a", StartLine: 1, EndLine: 10}
+	repoB := &graph.Node{ID: "repo-b/src/payments.ts::capture", Name: "capture", Kind: graph.KindFunction, FilePath: "repo-b/src/payments.ts", RepoPrefix: "repo-b", StartLine: 1, EndLine: 10}
 	bareRoot := &graph.Node{ID: "index.ts::rootBoot", Name: "rootBoot", Kind: graph.KindFunction, FilePath: "index.ts", StartLine: 1, EndLine: 10}
-	multiG.AddBatch([]*graph.Node{repoA, repoB, bareRoot}, nil)
+	unrelated := &graph.Node{ID: "repo-a/src/other.ts::unrelated", Name: "unrelated", Kind: graph.KindFunction, FilePath: "repo-a/src/other.ts", RepoPrefix: "repo-a", StartLine: 1, EndLine: 10}
+	multiG.AddBatch([]*graph.Node{repoA, repoB, bareRoot, unrelated}, nil)
 	multiSrv := &Server{graph: multiG, engine: query.NewEngine(multiG)}
 
+	// Unscoped multi-repo path and path::symbol must never strip repo prefixes or collide across repos.
 	ambiguousScope := query.QueryOptions{RepoAllow: map[string]bool{"repo-a": true, "repo-b": true}}
-	ambiguousGot := multiSrv.promoteExploreSourceRangeCandidates(
-		context.Background(), "Inspect src/index.ts startup", []*rerank.Candidate{{Node: repoA}}, multiG, ambiguousScope,
-	)
-	require.Len(t, ambiguousGot, 1)
-	require.Zero(t, ambiguousGot[0].Signals[exploreCitedFileSignal])
-	onlyOneRepoTargets := []exploreTarget{{node: repoA, source: "export function boot() {}"}}
-	require.False(t, exploreAnswerReady("src/index.ts", onlyOneRepoTargets))
-	require.Empty(t, exploreLocalizationExplicitTarget("Inspect src/index.ts startup", onlyOneRepoTargets))
+	for _, task := range []string{"Inspect src/payments.ts", "Trace failure in src/payments.ts::capture"} {
+		got := multiSrv.promoteExploreSourceRangeCandidates(
+			context.Background(), task, []*rerank.Candidate{{Node: repoA}, {Node: repoB}}, multiG, ambiguousScope,
+		)
+		require.Len(t, got, 2, task)
+		require.Zero(t, got[0].Signals[exploreCitedFileSignal], task)
+		require.False(t, exploreLocalizationExplicitAnchor(task, repoA), task)
+		require.False(t, exploreLocalizationExplicitAnchor(task, repoB), task)
+		require.False(t, exploreQueryHasPathSymbolAnchor(task, repoA), task)
+		require.False(t, exploreQueryHasPathSymbolAnchor(task, repoB), task)
+	}
+	onlyOneRepoTargets := []exploreTarget{{node: repoA, source: "export function capture() {}"}}
+	require.False(t, exploreAnswerReady("src/payments.ts", onlyOneRepoTargets))
+	require.Empty(t, exploreLocalizationExplicitTarget("Inspect src/payments.ts startup", onlyOneRepoTargets))
 
+	// Missing src/index.ts in a bare graph must not suffix-fallback to root index.ts.
 	bareGot := multiSrv.promoteExploreSourceRangeCandidates(
-		context.Background(), "Inspect src/index.ts startup", []*rerank.Candidate{{Node: other.Node}}, multiG, query.QueryOptions{},
+		context.Background(), "Inspect src/index.ts startup", []*rerank.Candidate{{Node: unrelated}}, multiG, query.QueryOptions{},
 	)
 	require.Len(t, bareGot, 1)
-	require.Equal(t, other.Node.ID, bareGot[0].Node.ID, "missing src/index.ts must not suffix-fallback to root index.ts")
+	require.Equal(t, unrelated.ID, bareGot[0].Node.ID)
+}
+
+func TestStripExplorePathLineSuffixLinearAndBrackets(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: "`src/payments.ts`:42.", want: "src/payments.ts"},
+		{in: "[src/payments.ts]:42", want: "src/payments.ts"},
+		{in: "[app/pages/[id]/index.vue:106-120]", want: "app/pages/[id]/index.vue"},
+		{in: "[[...slug]].vue:12", want: "[[...slug]].vue"},
+		{in: "app/pages/account/payment/index.vue::toEdit", want: "app/pages/account/payment/index.vue"},
+		{in: strings.Repeat("[", 5000) + "src/a.ts" + strings.Repeat("]", 5000), want: "src/a.ts"},
+	}
+	for _, tc := range cases {
+		require.Equal(t, tc.want, stripExplorePathLineSuffix(tc.in))
+	}
 }

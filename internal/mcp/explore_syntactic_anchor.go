@@ -267,41 +267,64 @@ func exploreUnquotedCodeTokens(task string) []string {
 }
 
 func stripExplorePathLineSuffix(path string) string {
-	s := strings.Trim(strings.TrimSpace(path), "`'\"(){}<>,;?!:")
-	for len(s) > 1 && s != ".." && !strings.HasSuffix(s, "/..") && !strings.HasSuffix(s, "\\..") && s[len(s)-1] == '.' {
-		s = s[:len(s)-1]
-	}
-	if strings.HasPrefix(s, "[") {
-		depth, closeIdx := 0, -1
-		for i := 0; i < len(s) && closeIdx < 0; i++ {
-			switch s[i] {
-			case '[':
-				depth++
-			case ']':
-				if depth--; depth == 0 {
-					closeIdx = i
+	s := path
+	for pass := 0; pass < 4; pass++ {
+		prev := s
+		s = strings.Trim(strings.TrimSpace(s), "`'\"(){}<>,;?!:")
+		for len(s) > 1 && s != ".." && !strings.HasSuffix(s, "/..") && !strings.HasSuffix(s, "\\..") && s[len(s)-1] == '.' {
+			s = s[:len(s)-1]
+		}
+		if sep := strings.LastIndex(s, "::"); sep > 0 {
+			s = s[:sep]
+		}
+		if strings.HasPrefix(s, "[") {
+			depth, closeIdx, leadingOpens := 0, -1, 0
+			for leadingOpens < len(s) && s[leadingOpens] == '[' {
+				leadingOpens++
+			}
+			for i := 0; i < len(s) && closeIdx < 0; i++ {
+				switch s[i] {
+				case '[':
+					depth++
+				case ']':
+					if depth--; depth == 0 {
+						closeIdx = i
+					}
 				}
 			}
+			switch {
+			case closeIdx < 0:
+				s = s[min(leadingOpens, depth):]
+			case closeIdx == len(s)-1:
+				s = s[1 : len(s)-1]
+			case strings.ContainsAny(s[1:closeIdx], "/\\"):
+				s = s[1:closeIdx] + s[closeIdx+1:]
+			}
 		}
-		switch {
-		case closeIdx < 0:
-			return stripExplorePathLineSuffix(s[1:])
-		case closeIdx == len(s)-1:
-			return stripExplorePathLineSuffix(s[1 : len(s)-1])
-		case strings.ContainsAny(s[1:closeIdx], "/\\"):
-			return stripExplorePathLineSuffix(s[1:closeIdx] + s[closeIdx+1:])
+		if strings.HasSuffix(s, "]") {
+			segStart := strings.LastIndexAny(s, "/\\") + 1
+			excess := 0
+			for i := segStart; i < len(s); i++ {
+				switch s[i] {
+				case '[':
+					excess++
+				case ']':
+					excess--
+				}
+			}
+			for excess < 0 && len(s) > segStart && s[len(s)-1] == ']' {
+				s = s[:len(s)-1]
+				excess++
+			}
 		}
-	}
-	for seg := s[strings.LastIndexAny(s, "/\\")+1:]; strings.HasSuffix(s, "]") && strings.Count(seg, "]") > strings.Count(seg, "["); seg = s[strings.LastIndexAny(s, "/\\")+1:] {
-		s = s[:len(s)-1]
-	}
-	if sep := strings.LastIndex(s, "::"); sep > 0 {
-		return stripExplorePathLineSuffix(s[:sep])
-	}
-	base := s[strings.LastIndexAny(s, "/\\")+1:]
-	if loc := exploreLineCoordSuffixRE.FindStringIndex(base); loc != nil && loc[0] > 0 {
-		if dot := strings.LastIndexByte(base[:loc[0]], '.'); dot > 0 && dot < loc[0]-1 {
-			return stripExplorePathLineSuffix(s[:len(s)-len(base)+loc[0]])
+		base := s[strings.LastIndexAny(s, "/\\")+1:]
+		if loc := exploreLineCoordSuffixRE.FindStringIndex(base); loc != nil && loc[0] > 0 {
+			if dot := strings.LastIndexByte(base[:loc[0]], '.'); dot > 0 && dot < loc[0]-1 {
+				s = s[:len(s)-len(base)+loc[0]]
+			}
+		}
+		if s == prev {
+			break
 		}
 	}
 	return s
@@ -349,6 +372,9 @@ const (
 	exploreSourceRangeContextSize = 320
 	exploreSourceRangeMaxSpan     = 512
 	exploreSourceRangeMaxAliases  = 4
+	exploreCitedFileLaneBudget    = 1024
+	exploreCitedFileNodeLimit     = 256
+	exploreCitedFileDataLimit     = 16
 )
 
 var (
@@ -647,12 +673,6 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 	resolved := make([]resolvedRange, 0, len(specs))
 	orderedPaths := make([]string, 0, len(specs)*exploreSourceRangeMaxAliases)
 	seenPaths := make(map[string]struct{}, len(specs)*exploreSourceRangeMaxAliases)
-	rangeScope := scope
-	if len(rangeScope.RepoAllow) == 0 {
-		if singleRepo, unambiguous := s.resolveExploreSourceLiteralRepoPrefix("", scope); unambiguous && singleRepo != "" {
-			rangeScope.RepoAllow = map[string]bool{singleRepo: true}
-		}
-	}
 	for _, spec := range specs {
 		absPath, relPath, err := s.resolveFilePath(ctx, spec.File)
 		resolvedGraphPath := ""
@@ -664,7 +684,7 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 			}
 		}
 		graphPaths := exploreSourceRangeScopedGraphPathAliases(
-			spec.File, resolvedGraphPath, resolvedRepoPrefix, rangeScope,
+			spec.File, resolvedGraphPath, resolvedRepoPrefix, scope,
 		)
 		if len(graphPaths) == 0 {
 			continue
@@ -742,8 +762,36 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 	}
 	var citedCandidates []*rerank.Candidate
 	if needCited {
+		citedCap := budget.reserve(exploreCitedFileLaneBudget)
+		citedBudget := &localizationFileRequestBudget{remaining: citedCap}
+		defer func() {
+			budget.finish(citedCap, citedCap-citedBudget.remaining)
+		}()
 		intent := classifyExploreQueryIntent(task)
 		anchors := exploreSyntacticAnchorsWithIntent(task, intent)
+		shapedClass := exploreQueryClass(shapeExploreQuery(task))
+		hasProdOrdinary := false
+		for _, c := range ordinary {
+			if c != nil && c.Node != nil && !exploreDraftIsTestNode(c.Node) {
+				hasProdOrdinary = true
+				break
+			}
+		}
+		taskWithoutCitedPaths := task
+		for _, sp := range specs {
+			taskWithoutCitedPaths = strings.ReplaceAll(taskWithoutCitedPaths, sp.File, " ")
+			if slash := strings.ReplaceAll(sp.File, "\\", "/"); slash != sp.File {
+				taskWithoutCitedPaths = strings.ReplaceAll(taskWithoutCitedPaths, slash, " ")
+			}
+		}
+		for _, rf := range proseFiles {
+			taskWithoutCitedPaths = strings.ReplaceAll(taskWithoutCitedPaths, rf, " ")
+			if slash := strings.ReplaceAll(rf, "\\", "/"); slash != rf {
+				taskWithoutCitedPaths = strings.ReplaceAll(taskWithoutCitedPaths, slash, " ")
+			}
+		}
+		nonPathTerms := exploreTerminalTerms(stripLeadingExploreDirective(taskWithoutCitedPaths))
+		pathSymbols := exploreTaskPathSymbolPairs(task)
 		primaryScope := s.localizationNodeScopeWithTests(ctx, scope, !intent.test, localizationFileIndexKinds...)
 		dataScope := s.localizationNodeScopeWithTests(ctx, scope, !intent.test, graph.KindConstant, graph.KindVariable)
 		for _, rawFile := range proseFiles {
@@ -760,8 +808,12 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 				if covered {
 					break
 				}
-				page, ok := boundedLocalizationFileNodes(ctx, reader, budget, gp, primaryScope, localizationFileNodeLimit)
-				if !ok {
+				if exploreDraftIsTestPath(gp) && shapedClass != rerank.QueryClassPath && hasProdOrdinary {
+					continue
+				}
+				ordForFile := ordinaryByFile[gp]
+				page, ok := boundedLocalizationFileNodes(ctx, reader, citedBudget, gp, primaryScope, exploreCitedFileNodeLimit)
+				if !ok && (ctx.Err() != nil || len(ordForFile) == 0) {
 					continue
 				}
 				hasFileNode := false
@@ -773,9 +825,8 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 						projected = append(projected, n)
 					}
 				}
-				ordForFile := ordinaryByFile[gp]
-				if len(projected) == 0 && len(ordForFile) == 0 && (hasFileNode || pathIdx == len(graphPaths)-1) {
-					dataPage, dataOK := boundedLocalizationFileNodes(ctx, reader, budget, gp, dataScope, 16)
+				if ok && len(projected) == 0 && len(ordForFile) == 0 && (hasFileNode || pathIdx == len(graphPaths)-1) {
+					dataPage, dataOK := boundedLocalizationFileNodes(ctx, reader, citedBudget, gp, dataScope, exploreCitedFileDataLimit)
 					if !dataOK {
 						continue
 					}
@@ -785,8 +836,20 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 						}
 					}
 				}
-				selected := selectExploreCitedFileCandidate(task, rawFile, gp, intent, anchors, ordForFile, ordinaryPos, projected)
+				selected, explicit, hasLiteralProof, hasRelevantOverlap := selectExploreCitedFileCandidate(
+					task, rawFile, gp, intent, anchors, pathSymbols, nonPathTerms, ordForFile, ordinaryPos, projected,
+				)
 				if selected == nil || selected.Node == nil {
+					continue
+				}
+				relevant := shapedClass == rerank.QueryClassPath ||
+					len(nonPathTerms) <= 2 ||
+					(len(proseFiles) == 1 && len(nonPathTerms) <= 3) ||
+					hasLiteralProof ||
+					explicit ||
+					len(ordForFile) > 0 ||
+					hasRelevantOverlap
+				if !relevant {
 					continue
 				}
 				coveredFiles[gp] = struct{}{}
@@ -840,31 +903,69 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 	return out
 }
 
-func exploreProseTextWithoutCodeBlocks(task string) string {
-	if !strings.Contains(task, "```") && !strings.Contains(task, "~~~") &&
-		!strings.Contains(task, "\n    ") && !strings.Contains(task, "\n\t") &&
-		!strings.HasPrefix(task, "    ") && !strings.HasPrefix(task, "\t") {
-		return task
+var exploreCitedPathGenericSegments = map[string]struct{}{
+	"app": {}, "cmd": {}, "component": {}, "components": {}, "index": {},
+	"init": {}, "internal": {}, "lib": {}, "main": {}, "mod": {},
+	"page": {}, "pages": {}, "pkg": {}, "src": {},
+}
+
+// exploreCitedPathHasIncidentalFraming reports whether the clause immediately
+// preceding a prose path match frames it as a passing historical reference,
+// comparative contrast, or test reproducer rather than an investigation target.
+func exploreCitedPathHasIncidentalFraming(prose string, start int) bool {
+	clauseStart := start
+	for clauseStart > 0 && start-clauseStart < 64 {
+		switch prose[clauseStart-1] {
+		case '\n', '\r', '.', ';', '!', '?', ',', '(', ')':
+			goto done
+		}
+		clauseStart--
+	}
+done:
+	if clauseStart >= start {
+		return false
 	}
 	var b strings.Builder
-	fenced := false
-	for _, raw := range strings.Split(task, "\n") {
-		trimmed := strings.TrimSpace(strings.TrimRight(raw, "\r"))
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			fenced = !fenced
-		} else if !fenced && !exploreIndentedCodeLine(raw) {
-			b.WriteString(raw)
-			b.WriteByte('\n')
+	b.Grow(start - clauseStart + 2)
+	b.WriteByte(' ')
+	lastSpace := true
+	for _, r := range prose[clauseStart:start] {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(unicode.ToLower(r))
+			lastSpace = false
+		} else if !lastSpace {
+			b.WriteByte(' ')
+			lastSpace = true
 		}
 	}
-	return b.String()
+	if !lastSpace {
+		b.WriteByte(' ')
+	}
+	clause := b.String()
+	for _, phrase := range []string{
+		" reproducer ", " repro ", " reproduced in ", " reproduced by ",
+		" reproduction in ", " reproduction is ", " regression test in ", " test case in ",
+		" instead of ", " rather than ", " unlike ",
+		" compared to ", " compared with ", " similar to ",
+		" differs from ", " different from ",
+		" originally from ", " originally in ", " previously from ", " previously in ",
+		" inspired by ",
+	} {
+		if strings.Contains(clause, phrase) {
+			return true
+		}
+	}
+	if strings.Contains(clause, " from ") {
+		for _, verb := range []string{" ported ", " copied ", " migrated ", " moved ", " adapted ", " borrowed "} {
+			if strings.Contains(clause, verb) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func exploreProseDirectorySourceFiles(task string, limit int) []string {
-	return exploreProseDirectorySourcePaths(task, limit, false)
-}
-
-func exploreProseDirectorySourcePaths(task string, limit int, allowLineRange bool) []string {
 	if limit <= 0 || !strings.ContainsAny(task, "/\\") {
 		return nil
 	}
@@ -890,17 +991,18 @@ func exploreProseDirectorySourcePaths(task string, limit int, allowLineRange boo
 			tokEnd += width
 		}
 		if strings.Contains(prose[tokStart:tokEnd], "://") || strings.HasPrefix(prose[start:end], "//") ||
-			strings.HasPrefix(prose[end:], "(*") || strings.HasPrefix(prose[end:], "::") {
+			strings.HasPrefix(prose[end:], "(*") {
 			continue
 		}
-		if !allowLineRange {
-			tailEnd := min(len(prose), end+exploreSourceRangeContextSize)
-			if index+1 < len(matches) && matches[index+1][0] < tailEnd {
-				tailEnd = matches[index+1][0]
-			}
-			if _, _, hasRange := exploreSourceRangeLines(prose[end:tailEnd]); hasRange {
-				continue
-			}
+		if exploreCitedPathHasIncidentalFraming(prose, start) {
+			continue
+		}
+		tailEnd := min(len(prose), end+exploreSourceRangeContextSize)
+		if index+1 < len(matches) && matches[index+1][0] < tailEnd {
+			tailEnd = matches[index+1][0]
+		}
+		if _, _, hasRange := exploreSourceRangeLines(prose[end:tailEnd]); hasRange {
+			continue
 		}
 		cleanPath := stripExplorePathLineSuffix(prose[start:end])
 		if !exploreDirectorySourcePathToken(cleanPath) {
@@ -937,116 +1039,241 @@ func (s *Server) exploreCitedFileGraphPaths(ctx context.Context, rawPath string,
 		}
 		out = append(out, p)
 	}
-	if absPath, relPath, err := s.resolveFilePath(ctx, rawPath); err == nil {
-		resolvedRepo := ""
-		if s.multiIndexer != nil {
-			if resolvedRepo = matchedRepoPrefix(s.multiIndexer, relPath); resolvedRepo == "" && absPath != "" {
-				resolvedRepo = s.multiIndexer.RepoForFile(absPath)
-			}
-		} else if s.indexer != nil {
-			resolvedRepo = strings.TrimSuffix(strings.TrimSpace(s.indexer.RepoPrefix()), "/")
-		}
-		if resolvedRepo != "" && len(scope.RepoAllow) > 0 && !repoNarrowAdmits(scope.RepoAllow, resolvedRepo) {
+	// When scope pins one unambiguous repo and rawPath is relative, construct the
+	// graph path directly without filesystem stat fanout across sibling repos.
+	if unambiguous && !exploreSourceRangeAbsolutePath(normalizedRaw) {
+		raw := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(normalizedRaw)), "./")
+		if raw == "" || raw == "." || raw == "/" || raw == ".." || strings.HasPrefix(raw, "../") {
 			return nil
 		}
-		add(s.resolveOverlayGraphPath(relPath, absPath))
-	} else if !unambiguous {
+		if singleRepo != "" {
+			relative := raw
+			if strings.HasPrefix(relative, singleRepo+"/") {
+				relative = strings.TrimPrefix(relative, singleRepo+"/")
+			} else if slash := strings.IndexByte(relative, '/'); slash > 0 && exploreSourceRangeLogicalRepoLabel(singleRepo, relative[:slash]) {
+				relative = relative[slash+1:]
+			}
+			add(singleRepo + "/" + relative)
+		} else if s.multiIndexer == nil {
+			add(raw)
+		}
+		return out
+	}
+	// Multi-repo unscoped or absolute path: resolve only when rawPath is absolute
+	// or carries an explicit tracked repo prefix to avoid O(repos) stat probing.
+	if !exploreSourceRangeAbsolutePath(normalizedRaw) && s.multiIndexer != nil && matchedRepoPrefix(s.multiIndexer, normalizedRaw) == "" {
 		return nil
 	}
-	if !unambiguous || exploreSourceRangeAbsolutePath(normalizedRaw) {
-		return out
+	absPath, relPath, err := s.resolveFilePath(ctx, rawPath)
+	if err != nil {
+		return nil
 	}
-	raw := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(normalizedRaw)), "./")
-	if raw == "" || raw == "." || raw == "/" || raw == ".." || strings.HasPrefix(raw, "../") {
-		return out
-	}
-	if singleRepo != "" {
-		relative := raw
-		if strings.HasPrefix(relative, singleRepo+"/") {
-			relative = strings.TrimPrefix(relative, singleRepo+"/")
-		} else if slash := strings.IndexByte(relative, '/'); slash > 0 && exploreSourceRangeLogicalRepoLabel(singleRepo, relative[:slash]) {
-			relative = relative[slash+1:]
+	resolvedRepo := ""
+	if s.multiIndexer != nil {
+		if resolvedRepo = matchedRepoPrefix(s.multiIndexer, relPath); resolvedRepo == "" && absPath != "" {
+			resolvedRepo = s.multiIndexer.RepoForFile(absPath)
 		}
-		add(singleRepo + "/" + relative)
-	} else if len(out) == 0 && s.multiIndexer == nil {
-		add(raw)
+	} else if s.indexer != nil {
+		resolvedRepo = strings.TrimSuffix(strings.TrimSpace(s.indexer.RepoPrefix()), "/")
+	}
+	if resolvedRepo != "" && len(scope.RepoAllow) > 0 && !repoNarrowAdmits(scope.RepoAllow, resolvedRepo) {
+		return nil
+	}
+	graphPath := s.resolveOverlayGraphPathForRequest(ctx, relPath, absPath)
+	add(graphPath)
+	if resolvedRepo != "" && !strings.HasPrefix(graphPath, resolvedRepo+"/") {
+		add(resolvedRepo + "/" + graphPath)
 	}
 	return out
 }
 
-func exploreTaskHasBasenameSymbolAnchor(text, base, rawName string) bool {
-	name := strings.TrimSpace(rawName)
-	if text == "" || base == "" || name == "" {
-		return false
-	}
-	lower, needle := strings.ToLower(text), strings.ToLower(base+"::"+name)
-	for offset := 0; offset+len(needle) <= len(lower); {
-		idx := strings.Index(lower[offset:], needle)
-		if idx < 0 {
-			return false
-		}
-		start := offset + idx
-		end := start + len(needle)
-		beforeOK := start == 0
-		if !beforeOK {
-			prevR, _ := utf8.DecodeLastRuneInString(lower[:start])
-			beforeOK = !unicode.IsLetter(prevR) && !unicode.IsDigit(prevR) &&
-				!strings.ContainsRune("_$/\\.-+@", prevR)
-		}
-		afterOK := end == len(lower) || !localizationIdentifierByte(lower[end])
-		if afterOK && end < len(lower) {
-			nextR, _ := utf8.DecodeRuneInString(lower[end:])
-			afterOK = !unicode.IsLetter(nextR) && !unicode.IsDigit(nextR)
-		}
-		if beforeOK && afterOK {
-			return true
-		}
-		offset = start + 1
-	}
-	return false
+type explorePathSymbolPair struct {
+	anchor string
+	symbol string
 }
 
-func exploreTaskNamesStandaloneDataIdentifier(text, identifier string, minRunes int) bool {
-	if identifier == "" || text == "" || utf8.RuneCountInString(identifier) < minRunes {
-		return false
+func exploreTaskPathSymbolPairs(task string) []explorePathSymbolPair {
+	if !strings.Contains(task, "::") {
+		return nil
 	}
-	for offset := 0; offset+len(identifier) <= len(text); {
-		idx := strings.Index(text[offset:], identifier)
-		if idx < 0 {
-			return false
+	var pairs []explorePathSymbolPair
+	for _, field := range strings.Fields(task) {
+		field = strings.Trim(field, "`'\"()[]{}<>,;?!:.")
+		sep := strings.LastIndex(field, "::")
+		if sep <= 0 || !strings.ContainsAny(field[:sep], "/\\") {
+			continue
 		}
-		start := offset + idx
-		end := start + len(identifier)
-		beforeOK := start == 0 || !localizationIdentifierByte(text[start-1])
-		afterOK := end == len(text) || !localizationIdentifierByte(text[end])
-		if beforeOK && afterOK && end < len(text) {
+		anchor := exploreNormalizedPath(stripExplorePathLineSuffix(field[:sep]))
+		symbol := exploreNormalizedAnchor(field[sep+2:])
+		if anchor != "" && symbol != "" {
+			pairs = append(pairs, explorePathSymbolPair{anchor: anchor, symbol: symbol})
+		}
+	}
+	return pairs
+}
+
+func exploreScanCitedFileTextSignals(noPath, base string) (idents, standaloneIdents, bareCalls, baseSymbols map[string]struct{}) {
+	idents = make(map[string]struct{}, 16)
+	standaloneIdents = make(map[string]struct{}, 16)
+	bareCalls = make(map[string]struct{}, 8)
+	for i := 0; i < len(noPath); {
+		if !localizationIdentifierByte(noPath[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < len(noPath) && localizationIdentifierByte(noPath[i]) {
+			i++
+		}
+		tok := noPath[start:i]
+		isFileQualifiedMember := false
+		if start >= 2 && noPath[start-2] == ':' && noPath[start-1] == ':' {
+			qStart := start - 2
+			for qStart > 0 {
+				r, w := utf8.DecodeLastRuneInString(noPath[:qStart])
+				if unicode.IsSpace(r) || strings.ContainsRune("`'\"()[]{}<>,;", r) {
+					break
+				}
+				qStart -= w
+			}
+			isFileQualifiedMember = strings.ContainsAny(noPath[qStart:start-2], "./\\")
+		}
+		if len(tok) >= 3 && !isFileQualifiedMember {
+			idents[tok] = struct{}{}
 			// A dotted/member receiver such as `accountStore.fetchPaymentList()`
 			// names the member call, not a 1-line local variable declaration.
-			if (text[end] == '.' && end+1 < len(text) && localizationIdentifierByte(text[end+1])) ||
-				(text[end] == '?' && end+2 < len(text) && text[end+1] == '.' && localizationIdentifierByte(text[end+2])) ||
-				(text[end] == ':' && end+1 < len(text) && text[end+1] == ':') ||
-				(text[end] == '-' && end+1 < len(text) && text[end+1] == '>') {
-				afterOK = false
+			isMemberReceiver := i < len(noPath) &&
+				((noPath[i] == '.' && i+1 < len(noPath) && localizationIdentifierByte(noPath[i+1])) ||
+					(noPath[i] == '?' && i+2 < len(noPath) && noPath[i+1] == '.' && localizationIdentifierByte(noPath[i+2])) ||
+					(noPath[i] == ':' && i+1 < len(noPath) && noPath[i+1] == ':') ||
+					(noPath[i] == '-' && i+1 < len(noPath) && noPath[i+1] == '>'))
+			if !isMemberReceiver {
+				standaloneIdents[tok] = struct{}{}
 			}
 		}
-		if beforeOK && afterOK {
+		after := i
+		for after < len(noPath) && (noPath[after] == ' ' || noPath[after] == '\t') {
+			after++
+		}
+		if after < len(noPath) && noPath[after] == '(' {
+			// Match exploreQueryHasBareCallAnchor: exclude calls qualified by a
+			// non-receiver prefix (`Owner.fn(` or `pkg::fn(`) while allowing
+			// `this.`/`self.`/`super.`/`cls.`.
+			segEnd := -1
+			if start >= 2 && noPath[start-2] == ':' && noPath[start-1] == ':' {
+				segEnd = start - 2
+			} else if start >= 1 && noPath[start-1] == '.' {
+				segEnd = start - 1
+			}
+			qualified := false
+			if segEnd > 0 {
+				segStart := segEnd
+				for segStart > 0 && localizationIdentifierByte(noPath[segStart-1]) {
+					segStart--
+				}
+				if segStart < segEnd {
+					switch strings.ToLower(noPath[segStart:segEnd]) {
+					case "this", "self", "super", "cls":
+					default:
+						qualified = true
+					}
+				}
+			}
+			if !qualified {
+				bareCalls[tok] = struct{}{}
+			}
+		}
+	}
+	if base != "" && strings.Contains(noPath, "::") {
+		lower := strings.ToLower(noPath)
+		prefix := strings.ToLower(base) + "::"
+		for offset := 0; offset+len(prefix) < len(lower); {
+			idx := strings.Index(lower[offset:], prefix)
+			if idx < 0 {
+				break
+			}
+			start := offset + idx
+			beforeOK := start == 0
+			if !beforeOK {
+				prevR, _ := utf8.DecodeLastRuneInString(lower[:start])
+				beforeOK = !unicode.IsLetter(prevR) && !unicode.IsDigit(prevR) &&
+					!strings.ContainsRune("_$/\\.-+@", prevR)
+			}
+			if beforeOK {
+				symStart := start + len(prefix)
+				symEnd := symStart
+				for symEnd < len(lower) {
+					r, w := utf8.DecodeRuneInString(lower[symEnd:])
+					if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
+						break
+					}
+					symEnd += w
+				}
+				if symEnd > symStart {
+					if baseSymbols == nil {
+						baseSymbols = make(map[string]struct{}, 4)
+					}
+					baseSymbols[lower[symStart:symEnd]] = struct{}{}
+				}
+			}
+			offset = start + 1
+		}
+	}
+	return idents, standaloneIdents, bareCalls, baseSymbols
+}
+
+func exploreCitedFilePathOverlapsTerms(rawFile string, nonPathTerms map[string]struct{}) bool {
+	if len(nonPathTerms) == 0 {
+		return false
+	}
+	slash := strings.ReplaceAll(rawFile, "\\", "/")
+	if ext := filepath.Ext(slash); ext != "" {
+		slash = strings.TrimSuffix(slash, ext)
+	}
+	for term := range exploreTerminalTerms(slash) {
+		if _, generic := exploreCitedPathGenericSegments[term]; generic {
+			continue
+		}
+		if _, hit := nonPathTerms[term]; hit {
 			return true
 		}
-		offset = start + 1
 	}
 	return false
 }
 
 func selectExploreCitedFileCandidate(
 	task, rawFile, resolvedPath string, intent exploreQueryIntent,
-	anchors []exploreSyntacticAnchor, ord []*rerank.Candidate, ordPos map[string]int, projected []*graph.Node,
-) *rerank.Candidate {
+	anchors []exploreSyntacticAnchor, pathSymbols []explorePathSymbolPair, nonPathTerms map[string]struct{},
+	ord []*rerank.Candidate, ordPos map[string]int, projected []*graph.Node,
+) (*rerank.Candidate, bool, bool, bool) {
 	noPath := strings.ReplaceAll(strings.ReplaceAll(task, rawFile, " "), strings.ReplaceAll(rawFile, "\\", "/"), " ")
 	base := filepath.Base(strings.ReplaceAll(resolvedPath, "\\", "/"))
 	ext := strings.ToLower(filepath.Ext(base))
 	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	idents, standaloneIdents, bareCalls, baseSymbols := exploreScanCitedFileTextSignals(noPath, base)
+	hasPathOverlap := exploreCitedFilePathOverlapsTerms(rawFile, nonPathTerms)
+	hasSymbolOverlap := false
+	var filePathSymbols map[string]struct{}
+	if len(pathSymbols) > 0 {
+		probeNode := &graph.Node{FilePath: resolvedPath}
+		if len(ord) > 0 && ord[0] != nil && ord[0].Node != nil {
+			probeNode = ord[0].Node
+		} else if len(projected) > 0 && projected[0] != nil {
+			probeNode = projected[0]
+		}
+		normResolved := exploreNormalizedPath(nodeDisplayPath(probeNode))
+		for _, pair := range pathSymbols {
+			if exploreNodeMatchesDirectoryPathAnchor(probeNode, normResolved, pair.anchor, true) {
+				if filePathSymbols == nil {
+					filePathSymbols = make(map[string]struct{}, 4)
+				}
+				filePathSymbols[pair.symbol] = struct{}{}
+			}
+		}
+	}
 	var best *rerank.Candidate
 	var bestKey [4]int
+	bestExplicit, bestLiteralProof := false, false
 	seen := make(map[string]struct{}, len(ord)+len(projected))
 	consider := func(c *rerank.Candidate, inOrd bool, pos int) {
 		n := c.Node
@@ -1057,29 +1284,64 @@ func selectExploreCitedFileCandidate(
 			return
 		}
 		seen[n.ID] = struct{}{}
+		if !hasPathOverlap && !hasSymbolOverlap && len(nonPathTerms) > 0 {
+			for term := range exploreTerminalTerms(n.Name + " " + n.QualName) {
+				if _, hit := nonPathTerms[term]; hit {
+					hasSymbolOverlap = true
+					break
+				}
+			}
+		}
 		sameStem := strings.EqualFold(strings.TrimSpace(n.Name), stem)
 		namedIdent := false
 		if !sameStem && exploreCodeShapedToken(n.Name) {
 			if exploreDataDefinitionKind(n.Kind) {
-				namedIdent = exploreTaskNamesStandaloneDataIdentifier(noPath, n.Name, 3)
+				_, namedIdent = standaloneIdents[n.Name]
 			} else {
-				namedIdent = localizationTaskNamesIdentifier(noPath, n.Name, 3)
+				_, namedIdent = idents[n.Name]
 			}
 		}
-		explicit := exploreQueryHasPathSymbolAnchor(task, n) ||
-			exploreTaskHasBasenameSymbolAnchor(noPath, base, n.Name) ||
-			exploreQueryHasBareCallAnchor(noPath, n.Name) ||
-			namedIdent
+		pathSymMatch := false
+		if len(baseSymbols) > 0 {
+			_, pathSymMatch = baseSymbols[strings.ToLower(strings.TrimSpace(n.Name))]
+		}
+		if !pathSymMatch && len(filePathSymbols) > 0 {
+			normName := exploreNormalizedAnchor(n.Name)
+			normQual := exploreNormalizedAnchor(n.QualName)
+			if normQual == "" {
+				normQual = normName
+			}
+			if _, hit := filePathSymbols[normName]; hit {
+				pathSymMatch = true
+			} else if _, hit := filePathSymbols[normQual]; hit {
+				pathSymMatch = true
+			} else {
+				for sym := range filePathSymbols {
+					if strings.HasSuffix(normQual, " "+sym) {
+						pathSymMatch = true
+						break
+					}
+				}
+			}
+		}
+		bareCallMatch := false
+		if strings.Contains(n.Name, "::") || strings.Contains(n.Name, ".") {
+			bareCallMatch = exploreQueryHasBareCallAnchor(noPath, n.Name)
+		} else {
+			_, bareCallMatch = bareCalls[strings.TrimSpace(n.Name)]
+		}
+		explicit := pathSymMatch || bareCallMatch || namedIdent
 		if inOrd && exploreIsUnrequestedInlineTestNode(n, intent) && !explicit && !exploreQueryHasBacktickedTestIdent(task, n) {
 			return
 		}
+		literalProof := c.Signals[exploreContentRecallExactSignal] > 0 || c.Signals[exploreSourceLiteralSignal] > 0 || c.Signals[exploreSourceLiteralCalleeSignal] > 0
 		bits := 0
 		for i, ok := range [5]bool{
 			inOrd,
 			!exploreDataDefinitionKind(n.Kind) || exploreCandidateMatchesTypedAnchorField(anchors, n),
 			(ext == ".vue" || ext == ".svelte" || ext == ".astro") && n.Kind == graph.KindType && sameStem && n.StartLine == 1,
 			explicit,
-			c.Signals[exploreContentRecallExactSignal] > 0 || c.Signals[exploreSourceLiteralSignal] > 0 || c.Signals[exploreSourceLiteralCalleeSignal] > 0,
+			literalProof,
 		} {
 			if ok {
 				bits |= 1 << i
@@ -1089,13 +1351,13 @@ func selectExploreCitedFileCandidate(
 		for k := 0; best != nil && k < 4; k++ {
 			if key[k] != bestKey[k] {
 				if key[k] > bestKey[k] {
-					best, bestKey = c, key
+					best, bestKey, bestExplicit, bestLiteralProof = c, key, explicit, literalProof
 				}
 				return
 			}
 		}
 		if best == nil || n.ID < best.Node.ID {
-			best, bestKey = c, key
+			best, bestKey, bestExplicit, bestLiteralProof = c, key, explicit, literalProof
 		}
 	}
 	for _, c := range ord {
@@ -1106,7 +1368,7 @@ func selectExploreCitedFileCandidate(
 	for _, n := range projected {
 		consider(&rerank.Candidate{Node: n, TextRank: -1, VectorRank: -1}, false, len(ordPos))
 	}
-	return best
+	return best, bestExplicit, bestLiteralProof, hasPathOverlap || hasSymbolOverlap
 }
 
 func exploreSyntacticAnchorRuntimeDataPath(token string) bool {
