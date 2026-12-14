@@ -261,10 +261,11 @@ func (s *Server) awaitContractCohort(ctx, waitCtx context.Context, status *contr
 		epoch := runtime.InputEpoch()
 		binding, pending, err := s.openContractConsumerTargets(waitCtx, selected, checkout, repos, targets)
 		if err == nil {
-			if edit := s.pendingContractSourceEdit(repos, checkout); edit != nil {
+			if edit := s.pendingContractSourceEdit(repos, checkout, SessionIDFromContext(ctx)); edit != nil {
 				// A local ACK returns before the watcher patch moves the contract
 				// inputs, so this analysis is current only for the pre-edit
-				// inputs. Wait for the edit to report, then open them again.
+				// inputs of the caller's own edit. Wait for that edit to report,
+				// then open them again.
 				if waitErr := s.waitContractSourceEdit(waitCtx, edit); waitErr != nil {
 					if ctx.Err() != nil || !status.allowServed {
 						binding.close()

@@ -977,3 +977,65 @@ func TestRequiredContractListWaitsForAPendingEdit(t *testing.T) {
 		require.Zero(t, f.srv.contractAnalysisWaiters.Load())
 	})
 }
+
+// TestContractReadsWaitOnlyForTheirOwnSessionsEdit: freshness after an edit is
+// read-your-writes. Session x's pending edit neither holds nor flags session
+// y's contract reads, required or optional: y gets the analysis as it stands.
+// x's own required read still waits for the edit and then answers fresh.
+func TestContractReadsWaitOnlyForTheirOwnSessionsEdit(t *testing.T) {
+	f := newContractConsumerFixture(t)
+	f.publish(t, nil, "", "/current")
+	installForbiddenContractRuntime(t, f.srv)
+	edit := &mutationReceipt{id: "mutation-session-x", repo: "repo", session: "x", path: filepath.Join(f.root, "repo", "handler.go"), done: make(chan struct{})}
+	f.srv.mutationReceipts.Store(edit.id, edit)
+	within := func(d time.Duration) requestFreshness {
+		return requestFreshness{hasDeadline: true, deadline: time.Now().Add(d)}
+	}
+
+	other := WithSessionID(t.Context(), "y")
+	started := time.Now()
+	ctx, refusal := prepareConsumerForTest(other, f, within(5*time.Second), capabilityRequest{})
+	require.Nil(t, refusal)
+	require.Less(t, time.Since(started), 2*time.Second, "another session's pending edit must not hold the read")
+	binding := contractAnalysisFromContext(ctx)
+	require.NotNil(t, binding)
+	t.Cleanup(binding.close)
+	status := contractConsumerStatusFromContext(ctx)
+	require.True(t, status.fresh, "another session's pending edit leaves a required read fresh")
+	require.Equal(t, graphview.StateComplete, status.state)
+	require.Zero(t, f.srv.contractAnalysisWaiters.Load())
+
+	optional := prepareOptionalForTest(t, other, f, false)
+	t.Cleanup(contractAnalysisFromContext(optional).close)
+	require.NotNil(t, f.srv.optionalContractRegistryForContext(optional))
+	require.True(t, contractConsumerStatusFromContext(optional).fresh, "another session's pending edit leaves an optional read fresh")
+
+	own := WithSessionID(t.Context(), "x")
+	type answer struct {
+		ctx     context.Context
+		refusal *mcplib.CallToolResult
+	}
+	done := make(chan answer, 1)
+	go func() {
+		ctx, refusal := prepareConsumerForTest(own, f, within(20*time.Second), capabilityRequest{})
+		done <- answer{ctx, refusal}
+	}()
+	require.Eventually(t, func() bool { return f.srv.contractAnalysisWaiters.Load() == 1 }, 10*time.Second, time.Millisecond,
+		"the editing session's own read waits for its edit")
+	edit.mu.Lock()
+	edit.completed = true
+	edit.mu.Unlock()
+	close(edit.done)
+	select {
+	case got := <-done:
+		require.Nil(t, got.refusal)
+		binding := contractAnalysisFromContext(got.ctx)
+		require.NotNil(t, binding)
+		t.Cleanup(binding.close)
+		status := contractConsumerStatusFromContext(got.ctx)
+		require.True(t, status.fresh)
+		require.Equal(t, graphview.StateComplete, status.state)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the editing session's read did not answer after its edit reported")
+	}
+}

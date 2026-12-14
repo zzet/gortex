@@ -108,7 +108,7 @@ func (s *Server) bindOptionalContractConsumer(ctx context.Context, req mcp.CallT
 		opened = mergeContractGroupBindings(parts, &s.contractRegistries)
 	}
 	adopt(opened)
-	if fresh && s.pendingContractSourceEdit(repos, checkout) != nil {
+	if fresh && s.pendingContractSourceEdit(repos, checkout, SessionIDFromContext(ctx)) != nil {
 		// The analysis is current for the inputs it can see, but an MCP edit
 		// in scope has not reached them yet: a local ACK returns before the
 		// watcher patch moves the contract inputs.
@@ -124,20 +124,21 @@ func (s *Server) bindOptionalContractConsumer(ctx context.Context, req mcp.CallT
 	return nil
 }
 
-// pendingContractSourceEdit returns the done channel of an MCP edit admitted
-// to one of repos, on the read's own checkout (empty for the primary), that
-// has not yet reported its graph publication, or nil when there is none.
-// Until it reports, the contract inputs do not show the edit, so analysis of
-// them is not fresh for the caller's edit. Optional and required consumers
-// share this lookup.
-func (s *Server) pendingContractSourceEdit(repos []string, checkout string) <-chan struct{} {
+// pendingContractSourceEdit returns the done channel of an MCP edit the
+// reading session itself admitted to one of repos, on the read's own checkout
+// (empty for the primary), that has not yet reported its graph publication, or
+// nil when there is none. Until it reports, the contract inputs do not show
+// the edit, so analysis of them is not fresh for the caller's own edit. Other
+// sessions' pending edits are not consulted: they get the analysis as it
+// stands (read-your-writes). Optional and required consumers share this lookup.
+func (s *Server) pendingContractSourceEdit(repos []string, checkout, session string) <-chan struct{} {
 	if len(repos) == 0 {
 		return nil
 	}
 	var pending <-chan struct{}
 	s.mutationReceipts.Range(func(_, value any) bool {
 		receipt, ok := value.(*mutationReceipt)
-		if !ok || !slices.Contains(repos, receipt.repo) {
+		if !ok || receipt.session != session || !slices.Contains(repos, receipt.repo) {
 			return true
 		}
 		if checkout == "" && receipt.checkoutScoped || checkout != "" && receipt.checkoutID != checkout {
