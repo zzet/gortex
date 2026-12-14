@@ -563,6 +563,7 @@ func TestDuplicateHookDeclarationsAcrossClaudeScopes(t *testing.T) {
 func TestClaudeHookSourcesFromHomeCountsSettingsOnce(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	settings := filepath.Join(home, ".claude", "settings.json")
 	if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
@@ -649,6 +650,7 @@ func stopFindings(findings []doctor.Finding) []doctor.Finding {
 func TestDoctorClaudeIdenticalHooksWithoutStopAreNotFlagged(t *testing.T) {
 	home, proj := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	for _, p := range []string{
 		filepath.Join(home, ".claude", "settings.json"),
@@ -671,6 +673,7 @@ func TestDoctorClaudeIdenticalHooksWithoutStopAreNotFlagged(t *testing.T) {
 func TestDoctorClaudeStopInBothScopesIsOneFinding(t *testing.T) {
 	home, proj := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	user := filepath.Join(home, ".claude", "settings.json")
 	local := filepath.Join(proj, ".claude", "settings.local.json")
@@ -700,6 +703,7 @@ func TestDoctorClaudeStopInBothScopesIsOneFinding(t *testing.T) {
 func TestDoctorClaudeStopFindingRedactsPaths(t *testing.T) {
 	home, proj := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	user := filepath.Join(home, ".claude", "settings.json")
 	local := filepath.Join(proj, ".claude", "settings.local.json")
@@ -732,6 +736,7 @@ func TestDoctorClaudeStopFindingRedactsPaths(t *testing.T) {
 func TestDoctorClaudeStopInSharedProjectSettingsIsFlagged(t *testing.T) {
 	home, proj := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	writeClaudeSettings(t, filepath.Join(home, ".claude", "settings.json"), liveStopSettings)
 	writeClaudeSettings(t, filepath.Join(proj, ".claude", "settings.json"), liveStopSettings)
@@ -746,6 +751,7 @@ func TestDoctorClaudeBrokenStopIsNotADeclaration(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			home, proj := t.TempDir(), t.TempDir()
 			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
 			t.Setenv("CLAUDE_CONFIG_DIR", "")
 			writeClaudeSettings(t, filepath.Join(home, ".claude", "settings.json"), broken)
 			writeClaudeSettings(t, filepath.Join(proj, ".claude", "settings.local.json"), liveStopSettings)
@@ -761,6 +767,7 @@ func TestDoctorClaudeBrokenStopIsNotADeclaration(t *testing.T) {
 func TestDoctorClaudeCountsQuotedHookCommands(t *testing.T) {
 	home, proj := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	cmd := `'/home/Jane Doe/go/bin/gortex' hook`
 	writeClaudeSettings(t, filepath.Join(home, ".claude", "settings.json"),
@@ -794,6 +801,7 @@ func runClaudeInitHooksOnly(t *testing.T, home, proj string) string {
 func TestInitHooksOnlyKeepsStopAndWarnsWhenUserScopeHasOne(t *testing.T) {
 	home, proj := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	user := filepath.Join(home, ".claude", "settings.json")
 	writeClaudeSettings(t, user, liveStopSettings)
