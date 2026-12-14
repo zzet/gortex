@@ -134,8 +134,11 @@ func settleReaderPoolMetricWait(t *testing.T, pool *sql.DB, release func()) {
 		require.NoError(t, <-done)
 	}
 	after := pool.Stats()
+	// WaitCount is the signal: it went up exactly once. WaitDuration is
+	// measured by the clock, and on Windows a wait shorter than the timer
+	// resolution adds 0, so the duration can stay equal while the count moved.
 	require.Equal(t, before.WaitCount+1, after.WaitCount)
-	require.Greater(t, after.WaitDuration, before.WaitDuration)
+	require.GreaterOrEqual(t, after.WaitDuration, before.WaitDuration)
 }
 
 // HoldReadersForViewsHealthTest keeps both real pools checked out until the
