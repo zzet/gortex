@@ -47,7 +47,7 @@ func auditedProjectionReadRetry(tool string, req mcplib.CallToolRequest) bool {
 	switch tool {
 	case "get_symbol_source", "get_file_summary":
 		return true
-	case "get_callers":
+	case "get_callers", "get_call_chain":
 		freshness := takeRequestFreshness(&req)
 		// Exact-view requests retain their existing freshness controller. A
 		// plain fresh traversal can replay a checked retirement after its wait,
@@ -92,7 +92,7 @@ func (s *Server) withProjectedSourceReadBudget(next mcpserver.ToolHandlerFunc) m
 		}
 		if _, exists := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance); !exists {
 			freshness := takeRequestFreshness(&req)
-			if legacy == "get_callers" && freshness.requireFresh {
+			if (legacy == "get_callers" || legacy == "get_call_chain") && freshness.requireFresh {
 				started := time.Now()
 				ctx = withToolReceivedAt(ctx, started)
 				// Latch the caller's wait ceiling once, rather than renewing it
@@ -222,7 +222,7 @@ func retryAfterCheckedProjectionChange(ctx context.Context) bool {
 // event revision, it must still match the retired entry.
 func retryAfterCheckedProjectionBindRetirement(ctx context.Context, entry *projectionEntry, sourceEvents *uint64) bool {
 	allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
-	if allowance == nil || !allowance.afterFreshness || allowance.tool != "get_callers" || ctx.Err() != nil {
+	if allowance == nil || !allowance.afterFreshness || (allowance.tool != "get_callers" && allowance.tool != "get_call_chain") || ctx.Err() != nil {
 		return false
 	}
 	if state, _ := ctx.Value(freshSymbolAttemptKey{}).(*freshSymbolAttempt); state != nil && state.replayUnsafe {
