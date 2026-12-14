@@ -3763,6 +3763,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	if err := idx.beginRepoReplacement(ctx, markerTarget); err != nil {
 		return nil, err
 	}
+	if !shadowTaken {
+		endRepoReplace := idx.repositoryReindex.begin(idx.RepoPrefix())
+		defer endRepoReplace()
+	}
 	// The shadow branch changes nothing on disk until its eviction, which
 	// runs only after the parse succeeded. A shadow pass that stops before
 	// then (cancelled, refused admission, failed parse) leaves the old rows
@@ -5792,9 +5796,13 @@ func (idx *Indexer) indexFile(
 	// (structural_replace_gate.go); every exit ends it.
 	endReplace := func() {}
 	defer func() { endReplace() }()
+	endFileReplace := func() {}
+	defer func() { endFileReplace() }()
 	prepareEviction := func(result *parser.ExtractionResult) error {
 		endReplace()
 		endReplace = idx.structuralReplace.begin()
+		endFileReplace()
+		endFileReplace = idx.structuralReplace.beginFiles([]string{graphPath, legacyPath})
 		idx.invalidateGoModuleSourceStamp(relPath)
 		var npmConsumers, batchRenamed []string
 		var err error
@@ -5945,6 +5953,7 @@ func (idx *Indexer) indexFile(
 			evictExisting(nil)
 			idx.graph.AddBatch([]*graph.Node{n}, nil)
 			endReplace()
+			endFileReplace()
 			flushRenamedRequireCallers()
 			if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 				return idx.fileIndexFailureError(absPath)
@@ -5978,6 +5987,7 @@ func (idx *Indexer) indexFile(
 			evictExisting(nil)
 			idx.graph.AddBatch([]*graph.Node{n}, nil)
 			endReplace()
+			endFileReplace()
 			flushRenamedRequireCallers()
 			if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 				return idx.fileIndexFailureError(absPath)
@@ -6176,6 +6186,7 @@ func (idx *Indexer) indexFile(
 	idx.graph.AddBatch(result.Nodes, append(result.Edges, legacyCarried...))
 	endReplace()
 	idx.persistFileMeta(relPath, src, result)
+	endFileReplace()
 	idx.persistConstValues(result)
 	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges); !delta.empty() {
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
