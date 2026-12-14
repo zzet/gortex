@@ -58,8 +58,12 @@ func requireDaemonTool(repoPath, tool string, args map[string]any) (json.RawMess
 // surface without changing daemon-global configuration. It shares the normal
 // daemon-required and repo-not-tracked error behavior.
 func requireDaemonToolWithSurface(repoPath, tool string, args map[string]any, tools, toolsMode string, diagnostics io.Writer) (json.RawMessage, error) {
+	return requireDaemonToolWithSurfaceAndMeta(repoPath, tool, args, tools, toolsMode, false, diagnostics)
+}
+
+func requireDaemonToolWithSurfaceAndMeta(repoPath, tool string, args map[string]any, tools, toolsMode string, defaultFormatMeta bool, diagnostics io.Writer) (json.RawMessage, error) {
 	args = applyCLIRequireFresh(args)
-	exec, err := resolveExecutorWithToolSurface(repoPath, tools, toolsMode, diagnostics)
+	exec, err := resolveExecutorWithToolSurfaceAndMeta(repoPath, tools, toolsMode, defaultFormatMeta, diagnostics)
 	if err != nil {
 		if errors.Is(err, ErrNoExecutor) {
 			return nil, daemonRequiredErr(repoPath)

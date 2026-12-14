@@ -135,6 +135,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("runcrate preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(rc))
 	}
 
+	bro := Config{Provider: "brocoding"}
+	cp, ok = bro.ActiveCustom()
+	if !ok || cp.BaseURL != "https://brocod.ing/v1" || cp.Model != "deepseek-v4.1" || cp.APIKeyEnv != "BROCODING_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(bro) != ProfileFrontier {
+		t.Errorf("brocoding preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(bro))
+	}
+
 	cam := Config{Provider: "cheapaimodel"}
 	cp, ok = cam.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.cheapaimodel.ai/v1" || cp.Model != "deepseek-v4-1-flash" || cp.APIKeyEnv != "CHEAPAIMODEL_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(cam) != ProfileFrontier {
