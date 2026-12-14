@@ -234,3 +234,45 @@ func TestSymbolSourceRetryIsBoundedAndCancellationDoesNotReplay(t *testing.T) {
 		})
 	}
 }
+
+func TestBatchSymbolsPendingEditProjectionRemovedAndKept(t *testing.T) {
+	selectedProjectionRegistry(t)
+	s, root := setupTestServer(t)
+	s.SetWatcher(mutationTestWatcher{})
+	ack := callTool(t, s, "edit_file", map[string]any{
+		"path":       filepath.Join(root, "main.go"),
+		"old_string": "func helper() {}",
+		"new_string": "func Survivor() { println(\"kept\") }",
+		"format":     "json",
+	})
+	require.False(t, ack.IsError, "%s", resultText(ack))
+	require.NotNil(t, s.graph.GetNode("main.go::helper"), "prove base still contains the removed declaration")
+
+	req := mcplib.CallToolRequest{}
+	req.Params.Name = "batch_symbols"
+	req.Params.Arguments = map[string]any{
+		"ids":            []any{"main.go::helper", "main.go::Survivor"},
+		"include_source": true,
+		"context_lines":  0,
+		"format":         "json",
+	}
+	result, err := s.wrapToolHandler(s.handleBatchSymbols)(t.Context(), req)
+	require.NoError(t, err)
+	require.False(t, result.IsError, "%s", resultText(result))
+
+	resp := extractTextResult(t, result)
+	rows := resp["symbols"].([]any)
+	require.Len(t, rows, 2)
+
+	removed := rows[0].(map[string]any)
+	require.Equal(t, "main.go::helper", removed["id"])
+	require.Equal(t, string(ErrCodeSymbolNotFound), removed["error_code"])
+	require.Equal(t, "symbol not found: main.go::helper", removed["error"])
+	data := removed["data"].(map[string]any)
+	require.Equal(t, removedProjectedSymbolReason, data["reason"])
+	require.Contains(t, data["did_you_mean"], "main.go::Survivor")
+
+	kept := rows[1].(map[string]any)
+	require.Equal(t, "main.go::Survivor", kept["id"])
+	require.Contains(t, kept["source"], "Survivor")
+}

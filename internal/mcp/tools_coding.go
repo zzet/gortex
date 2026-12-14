@@ -1306,6 +1306,26 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 	// workspace.
 	sessWS, _, _ := s.sessionScope(ctx)
 
+	// Project all referenced files so pending edits are visible per row.
+	var projectedFiles []string
+	seenFiles := make(map[string]bool)
+	for _, id := range ids {
+		if file, _, ok := strings.Cut(id, "::"); ok && file != "" && !seenFiles[file] {
+			seenFiles[file] = true
+			projectedFiles = append(projectedFiles, file)
+		}
+	}
+	if len(projectedFiles) > 0 {
+		var err error
+		ctx, err = s.ensureProjected(ctx, projectedFiles)
+		if err != nil {
+			if errors.Is(err, errProjectedSourceMoved) {
+				return nil, err
+			}
+			return s.metadataReadError(ctx, req, err), nil
+		}
+	}
+
 	var results []map[string]any
 	var pending []pendingSavings
 	for _, id := range ids {
@@ -1314,6 +1334,19 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 		// miss — identical to a genuinely absent ID so the boundary
 		// stays opaque.
 		if node == nil || !s.nodeInSessionScope(ctx, node) {
+			if node == nil {
+				removed, err := s.removedByPendingProjection(ctx, req, id)
+				if errors.Is(err, errProjectedSourceMoved) {
+					return nil, err
+				}
+				if err != nil {
+					return s.metadataReadError(ctx, req, err), nil
+				}
+				if removed {
+					results = append(results, s.removedProjectedSymbolRow(ctx, id))
+					continue
+				}
+			}
 			results = append(results, map[string]any{
 				"id":    id,
 				"error": "symbol not found",
@@ -1370,7 +1403,11 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 		// Source code (optional).
 		if includeSource && node.StartLine > 0 && node.EndLine > 0 {
 			if absPath, err := s.resolveNodePath(ctx, node); err == nil {
-				if ns, err := s.readNodeSource(ctx, node, absPath); err == nil {
+				ns, err := s.readNodeSource(ctx, node, absPath)
+				if errors.Is(err, errProjectedSourceMoved) {
+					return nil, err
+				}
+				if err == nil {
 					source, fromLine, totalFileChars, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, contextLines)
 					entry["start_line"], entry["end_line"] = ns.startLine, ns.endLine
 					if red, did := s.maybeRedactNodeSource(node, req.GetBool("allow_secrets", false), source); did {

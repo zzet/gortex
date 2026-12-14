@@ -101,13 +101,9 @@ func removedProjectedSymbolGuidance(id string) *mcplib.CallToolResult {
 	})
 }
 
-// removedProjectedSymbolError is get_symbol_source's answer for the same
-// absence. A source read reports a miss as an error, so this one is typed:
-// the ordinary not-found headline for the id, and the removal in data. data
-// also carries the recovery hints the plain miss gives: the tools to look
-// with and, when there are any, the "did you mean" candidates, which include
-// the new name after a rename.
-func (s *Server) removedProjectedSymbolError(ctx context.Context, id string) *mcplib.CallToolResult {
+// removedProjectedSymbolData builds the structured error data payload shared
+// by single-symbol and batch_symbols removal misses.
+func (s *Server) removedProjectedSymbolData(ctx context.Context, id string) map[string]any {
 	data := map[string]any{
 		"id":              id,
 		"reason":          removedProjectedSymbolReason,
@@ -116,9 +112,30 @@ func (s *Server) removedProjectedSymbolError(ctx context.Context, id string) *mc
 	if candidates := s.suggestedSymbolIDs(ctx, id); len(candidates) != 0 {
 		data["did_you_mean"] = candidates
 	}
+	return data
+}
+
+// removedProjectedSymbolRow is batch_symbols' per-row error for a declaration
+// a pending edit removed, matching removedProjectedSymbolError's fields.
+func (s *Server) removedProjectedSymbolRow(ctx context.Context, id string) map[string]any {
+	return map[string]any{
+		"id":         id,
+		"error_code": ErrCodeSymbolNotFound,
+		"error":      "symbol not found: " + id,
+		"data":       s.removedProjectedSymbolData(ctx, id),
+	}
+}
+
+// removedProjectedSymbolError is get_symbol_source's answer for the same
+// absence. A source read reports a miss as an error, so this one is typed:
+// the ordinary not-found headline for the id, and the removal in data. data
+// also carries the recovery hints the plain miss gives: the tools to look
+// with and, when there are any, the "did you mean" candidates, which include
+// the new name after a rename.
+func (s *Server) removedProjectedSymbolError(ctx context.Context, id string) *mcplib.CallToolResult {
 	return NewStructuredErrorResult(StructuredError{
 		ErrorCode: ErrCodeSymbolNotFound,
 		Message:   "symbol not found: " + id,
-		Data:      data,
+		Data:      s.removedProjectedSymbolData(ctx, id),
 	})
 }
