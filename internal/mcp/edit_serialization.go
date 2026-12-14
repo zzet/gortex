@@ -26,7 +26,7 @@ const (
 var mutationReceiptSequence = epochMutationSequence()
 var mutationLockSequence atomic.Uint64
 
-var errMutationLockBusy = errors.New("retryable: exclusive file lock held by stuck writer")
+var errMutationLockBusy = errors.New("exclusive file lock busy: held past half its max hold")
 
 // mutationPathLocks serializes read-modify-write tool calls per on-disk path.
 // MCP requests can run concurrently, and atomic rename only makes each write
@@ -76,28 +76,8 @@ type mutationLockMeta struct {
 }
 
 func mutationLockMetaFrom(ctx context.Context) mutationLockMeta {
-	if ctx == nil {
-		return mutationLockMeta{}
-	}
 	meta, _ := ctx.Value(mutationLockMetaKey{}).(mutationLockMeta)
 	return meta
-}
-
-func withMutationLockMeta(ctx context.Context, meta mutationLockMeta) context.Context {
-	existing := mutationLockMetaFrom(ctx)
-	if meta.operation != "" {
-		existing.operation = meta.operation
-	}
-	if meta.mutationID != "" {
-		existing.mutationID = meta.mutationID
-		existing.mutationSeq = 0
-	} else if meta.mutationSeq > 0 && existing.mutationID == "" {
-		existing.mutationSeq = meta.mutationSeq
-	}
-	if meta.maxHold > 0 {
-		existing.maxHold = meta.maxHold
-	}
-	return context.WithValue(ctx, mutationLockMetaKey{}, existing)
 }
 
 func (s *Server) withMutationLockMeta(ctx context.Context, operation, mutationID string) context.Context {
@@ -110,34 +90,18 @@ func (s *Server) withMutationLockMeta(ctx context.Context, operation, mutationID
 		existing.mutationSeq = 0
 	}
 	if existing.maxHold <= 0 {
-		if s != nil && s.ToolCallTimeout > 0 {
-			existing.maxHold = s.ToolCallTimeout
-		} else if ctx == nil {
-			existing.maxHold = s.mutationLockMaxHold(ctx)
-		} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-			existing.maxHold = s.mutationLockMaxHold(ctx)
-		}
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, mutationLockMetaKey{}, existing)
-}
-
-func (s *Server) mutationLockMaxHold(ctx context.Context) time.Duration {
-	if s != nil {
 		if timeout := s.toolCallTimeout(); timeout > 0 {
-			return timeout
-		}
-	}
-	if ctx != nil {
-		if deadline, ok := ctx.Deadline(); ok {
+			existing.maxHold = timeout
+		} else if deadline, ok := ctx.Deadline(); ok {
 			if remaining := time.Until(deadline); remaining > 0 {
-				return remaining
+				existing.maxHold = remaining
 			}
 		}
+		if existing.maxHold <= 0 {
+			existing.maxHold = DefaultToolCallTimeout
+		}
 	}
-	return DefaultToolCallTimeout
+	return context.WithValue(ctx, mutationLockMetaKey{}, existing)
 }
 
 func effectiveMutationLockMaxHold(ctx context.Context, meta mutationLockMeta, now time.Time) time.Duration {
@@ -145,11 +109,9 @@ func effectiveMutationLockMaxHold(ctx context.Context, meta mutationLockMeta, no
 	if maxHold <= 0 {
 		maxHold = DefaultToolCallTimeout
 	}
-	if ctx != nil {
-		if deadline, ok := ctx.Deadline(); ok {
-			if remaining := deadline.Sub(now); remaining > 0 && remaining < maxHold {
-				maxHold = remaining
-			}
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := deadline.Sub(now); remaining > 0 && remaining < maxHold {
+			maxHold = remaining
 		}
 	}
 	return maxHold
@@ -210,6 +172,7 @@ func (e *mutationLockWaitError) Error() string {
 func (e *mutationLockWaitError) Unwrap() error { return e.err }
 
 type mutationLockBusyError struct {
+	path    string
 	holder  mutationLockHolderSnapshot
 	elapsed time.Duration
 }
@@ -377,9 +340,6 @@ func acquireMutationPathKey(ctx context.Context, path string) (func(), error) {
 }
 
 func acquireMutationPathKeyWithMeta(ctx context.Context, path string, meta mutationLockMeta) (func(), error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	mutationPathLocks.Lock()
 	entry := mutationPathLocks.byPath[path]
 	if entry == nil {
@@ -446,7 +406,7 @@ func acquireMutationPathKeyWithMeta(ctx context.Context, path string, meta mutat
 			snap := entry.holderSnapshotLocked()
 			entry.mu.Unlock()
 			releaseMutationPathRef(path, entry)
-			return nil, &mutationLockBusyError{holder: snap, elapsed: elapsed}
+			return nil, &mutationLockBusyError{path: path, holder: snap, elapsed: elapsed}
 		}
 		if entry.changed == nil {
 			entry.changed = make(chan struct{})

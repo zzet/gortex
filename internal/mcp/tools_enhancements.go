@@ -2866,6 +2866,9 @@ func (s *Server) handleScaffold(ctx context.Context, req mcp.CallToolRequest) (*
 		ctx = s.withMutationLockMeta(ctx, "scaffold", "")
 		ctx, release, err := acquireMutationPaths(ctx, paths)
 		if err != nil {
+			if busy := mutationLockBusyResult("scaffold", err); busy != nil {
+				return busy, nil
+			}
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		defer release()
@@ -4507,8 +4510,9 @@ type batchEditResult struct {
 	// CRLF<->LF-tolerant fallback and the replacement was written with the
 	// file's own line terminators.
 	EOLNormalized bool `json:"eol_normalized,omitempty"`
-	// ErrorCode and Retriable type a failed item whose target an earlier edit
-	// is still publishing; ReindexReceipt then names that edit.
+	// ErrorCode and Retriable type a failed item the caller can retry (such as
+	// a pending publication or a busy file lock); ReindexReceipt names the
+	// pending edit when applicable.
 	ErrorCode ErrorCode `json:"error_code,omitempty"`
 	Retriable bool      `json:"retriable,omitempty"`
 }

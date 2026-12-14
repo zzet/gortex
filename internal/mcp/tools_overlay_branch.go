@@ -280,6 +280,9 @@ func (s *Server) handleOverlayMerge(ctx context.Context, req mcp.CallToolRequest
 		ctx = s.withMutationLockMeta(ctx, "overlay_merge", "")
 		ctx, release, err = acquireMutationPaths(ctx, paths)
 		if err != nil {
+			if busy := mutationLockBusyResult("overlay_merge", err); busy != nil {
+				return busy, nil
+			}
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		defer release()

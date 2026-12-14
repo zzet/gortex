@@ -3110,7 +3110,7 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	ctx = s.withMutationLockMeta(ctx, "rename_symbol", "")
 	ctx, releaseMutation, lockErr := acquireMutationPaths(ctx, absPaths)
 	if lockErr != nil {
-		return mcp.NewToolResultError(mutationLockError("rename", lockErr)), nil
+		return mutationLockToolResult("rename", lockErr), nil
 	}
 	defer releaseMutation()
 
@@ -3192,7 +3192,7 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		var waitErr error
 		node, receipt, waitErr = s.pendingSymbolTarget(ctx, id)
 		if waitErr != nil {
-			return mcp.NewToolResultError(mutationLockError("edit", waitErr)), nil
+			return mutationLockToolResult("edit", waitErr), nil
 		}
 		if receipt != "" {
 			return symbolEditPendingResult(id, receipt), nil
@@ -3213,7 +3213,7 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	ctx, releaseMutation, lockErr := acquireMutationPath(ctx, absPath)
 	if lockErr != nil {
-		return mcp.NewToolResultError(mutationLockError("edit", lockErr)), nil
+		return mutationLockToolResult("edit", lockErr), nil
 	}
 	defer releaseMutation()
 

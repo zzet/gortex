@@ -366,6 +366,9 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 	ctx = s.withMutationLockMeta(ctx, "safe_delete_symbol", "")
 	ctx, releasePaths, lockErr := acquireMutationPaths(ctx, paths)
 	if lockErr != nil {
+		if busy := mutationLockBusyResult("delete", lockErr); busy != nil {
+			return busy, nil
+		}
 		return mcp.NewToolResultError("lock delete frontier: " + lockErr.Error()), nil
 	}
 	defer releasePaths()

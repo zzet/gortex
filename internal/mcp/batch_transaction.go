@@ -39,6 +39,8 @@ type plannedBatchEdit struct {
 	idx             int
 	node            *graph.Node
 	err             string
+	errCode         ErrorCode
+	retriable       bool
 	// pendingReceipt is the publication of an earlier edit that err waits for.
 	pendingReceipt string
 }
@@ -221,6 +223,8 @@ func batchFailureResults(plans []plannedBatchEdit, failedAt int, message string)
 			result.Error = message
 			if plan.pendingReceipt != "" {
 				result.ErrorCode, result.Retriable, result.ReindexReceipt = ErrCodeSymbolEditPending, true, plan.pendingReceipt
+			} else if plan.errCode != "" {
+				result.ErrorCode, result.Retriable = plan.errCode, plan.retriable
 			}
 		}
 		results[i] = result
@@ -336,6 +340,10 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 					plan.node, plan.pendingReceipt, waitErr = s.pendingSymbolTarget(ctx, edit.SymbolID)
 					if waitErr != nil {
 						plan.err = mutationLockError("edit", waitErr)
+						if errors.Is(waitErr, errMutationLockBusy) {
+							plan.errCode = ErrCodeFileLockBusy
+							plan.retriable = true
+						}
 						break
 					}
 					if plan.pendingReceipt != "" {
@@ -1162,9 +1170,24 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 	ctx = s.withMutationLockMeta(ctx, "batch_edit", receipt.TransactionID)
 	ctx, release, lockErr := acquireMutationPaths(ctx, paths)
 	if lockErr != nil {
-		receipt.Results = batchFailureResults(plans, 0, mutationLockError("edit", lockErr))
+		failedAt := 0
+		var busy *mutationLockBusyError
+		if errors.As(lockErr, &busy) && busy.path != "" {
+			for i, plan := range plans {
+				if pathkey.MutationKey(plan.absPath) == busy.path ||
+					(plan.destinationPath != "" && pathkey.MutationKey(plan.destinationPath) == busy.path) {
+					failedAt = i
+					break
+				}
+			}
+		}
+		receipt.Results = batchFailureResults(plans, failedAt, mutationLockError("edit", lockErr))
+		if busy != nil && failedAt < len(receipt.Results) {
+			receipt.Results[failedAt].ErrorCode = ErrCodeFileLockBusy
+			receipt.Results[failedAt].Retriable = true
+		}
 		receipt.Summary = batchSummary(receipt.Results)
-		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", receipt.Results[0].Error), nil
+		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", receipt.Results[failedAt].Error), nil
 	}
 	defer func() {
 		if release != nil {
@@ -1968,6 +1991,10 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 			entry := map[string]any{
 				"order": i + 1, "op": item.op, "id": item.edit.SymbolID,
 				"path": item.file, "destination": item.destination, "status": status,
+			}
+			if item.errCode != "" {
+				entry["error_code"] = item.errCode
+				entry["retriable"] = item.retriable
 			}
 			if preflight := preflights[i]; preflight != nil {
 				preflight.annotate(entry, item)

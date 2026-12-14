@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,11 +18,8 @@ func TestMutationLockTimeoutNamesHolderIdentityAndHoldTime(t *testing.T) {
 	t.Run("explicit holder metadata", func(t *testing.T) {
 		target := filepath.Join(t.TempDir(), "target.go")
 		synctest.Test(t, func(t *testing.T) {
-			holderCtx := withMutationLockMeta(context.Background(), mutationLockMeta{
-				operation:  "edit_file",
-				mutationID: "mut-stuck-1",
-				maxHold:    30 * time.Second,
-			})
+			s := &Server{ToolCallTimeout: 30 * time.Second}
+			holderCtx := s.withMutationLockMeta(context.Background(), "edit_file", "mut-slow-1")
 			_, release, err := acquireMutationPath(holderCtx, target)
 			require.NoError(t, err)
 			defer release()
@@ -32,13 +30,13 @@ func TestMutationLockTimeoutNamesHolderIdentityAndHoldTime(t *testing.T) {
 			_, _, err = acquireMutationPath(waitCtx, target)
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.Contains(t, err.Error(), "operation=edit_file")
-			require.Contains(t, err.Error(), "mutation_id=mut-stuck-1")
+			require.Contains(t, err.Error(), "mutation_id=mut-slow-1")
 			require.Contains(t, err.Error(), "for 5s")
 
 			rendered := mutationLockError("edit", err)
 			require.Contains(t, rendered, "edit cancelled while waiting for exclusive file access:")
 			require.Contains(t, rendered, "operation=edit_file")
-			require.Contains(t, rendered, "mutation_id=mut-stuck-1")
+			require.Contains(t, rendered, "mutation_id=mut-slow-1")
 			require.Contains(t, rendered, "for 5s")
 			require.Equal(t, 1, mutationRefs(target))
 		})
@@ -67,16 +65,12 @@ func TestMutationLockTimeoutNamesHolderIdentityAndHoldTime(t *testing.T) {
 	t.Run("canceled context preserves context.Canceled even past half maxHold", func(t *testing.T) {
 		target := filepath.Join(t.TempDir(), "cancel.go")
 		synctest.Test(t, func(t *testing.T) {
-			holderCtx := withMutationLockMeta(context.Background(), mutationLockMeta{
-				operation:  "write_file",
-				mutationID: "mut-cancel-1",
-				maxHold:    10 * time.Second,
-			})
+			s := &Server{ToolCallTimeout: 10 * time.Second}
+			holderCtx := s.withMutationLockMeta(context.Background(), "write_file", "mut-cancel-1")
 			_, release, err := acquireMutationPath(holderCtx, target)
 			require.NoError(t, err)
 			defer release()
 
-			// Waiter cancelled while queued before half maxHold.
 			waitCtx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)
 			go func() {
@@ -92,7 +86,6 @@ func TestMutationLockTimeoutNamesHolderIdentityAndHoldTime(t *testing.T) {
 			require.Contains(t, err.Error(), "mutation_id=mut-cancel-1")
 			require.Contains(t, err.Error(), "for 3s")
 
-			// Already-cancelled caller arriving past half maxHold still gets context.Canceled.
 			time.Sleep(3 * time.Second)
 			alreadyCanceled, cancelNow := context.WithCancel(context.Background())
 			cancelNow()
@@ -109,13 +102,10 @@ func TestMutationLockTimeoutNamesHolderIdentityAndHoldTime(t *testing.T) {
 }
 
 func TestMutationLockRefusesNewAcquiresPastHalfMaxHold(t *testing.T) {
-	target := filepath.Join(t.TempDir(), "stuck.go")
+	target := filepath.Join(t.TempDir(), "slow.go")
 	synctest.Test(t, func(t *testing.T) {
-		holderCtx := withMutationLockMeta(context.Background(), mutationLockMeta{
-			operation:  "write_file",
-			mutationID: "mut-slow-1",
-			maxHold:    10 * time.Second,
-		})
+		s := &Server{ToolCallTimeout: 10 * time.Second}
+		holderCtx := s.withMutationLockMeta(context.Background(), "write_file", "mut-slow-1")
 		_, release, err := acquireMutationPath(holderCtx, target)
 		require.NoError(t, err)
 
@@ -144,17 +134,18 @@ func TestMutationLockRefusesNewAcquiresPastHalfMaxHold(t *testing.T) {
 		_, _, err = acquireMutationPath(newCtx, target)
 		require.Equal(t, time.Duration(0), time.Since(refuseStart))
 		require.ErrorIs(t, err, errMutationLockBusy)
+		require.Contains(t, err.Error(), "exclusive file lock busy: held past half its max hold")
+		require.NotContains(t, err.Error(), "stuck writer")
 		require.Contains(t, err.Error(), "operation=write_file")
 		require.Contains(t, err.Error(), "mutation_id=mut-slow-1")
 		require.Contains(t, err.Error(), "held_for=5s")
 		require.Contains(t, err.Error(), "max_hold=10s")
 
 		rendered := mutationLockError("edit", err)
-		require.Contains(t, rendered, "edit refused: retryable:")
+		require.Contains(t, rendered, "edit refused: exclusive file lock busy: held past half its max hold")
 		require.Contains(t, rendered, "mutation_id=mut-slow-1")
 		require.Equal(t, 2, mutationRefs(target))
 
-		// Releasing the holder unblocks the earlier queued waiter cleanly.
 		release()
 		require.NoError(t, <-waiterDone)
 	})
@@ -164,23 +155,18 @@ func TestMutationLockRefusesNewAcquiresPastHalfMaxHold(t *testing.T) {
 func TestMutationLockMaxHoldReflectsRemainingDeadlineAfterWait(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "remaining.go")
 	synctest.Test(t, func(t *testing.T) {
-		firstCtx := withMutationLockMeta(context.Background(), mutationLockMeta{
-			operation:  "edit_file",
-			mutationID: "mut-first",
-			maxHold:    30 * time.Second,
-		})
+		firstSrv := &Server{ToolCallTimeout: 30 * time.Second}
+		firstCtx := firstSrv.withMutationLockMeta(context.Background(), "edit_file", "mut-first")
 		_, releaseFirst, err := acquireMutationPath(firstCtx, target)
 		require.NoError(t, err)
 
 		// Second writer has a 10s deadline and queues for 4s behind the first writer.
 		secondAcquired := make(chan func(), 1)
 		go func() {
+			secondSrv := &Server{ToolCallTimeout: 30 * time.Second}
 			secondCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			secondCtx = withMutationLockMeta(secondCtx, mutationLockMeta{
-				operation:  "edit_file",
-				mutationID: "mut-second",
-			})
+			secondCtx = secondSrv.withMutationLockMeta(secondCtx, "edit_file", "mut-second")
 			_, rel, waitErr := acquireMutationPath(secondCtx, target)
 			require.NoError(t, waitErr)
 			secondAcquired <- rel
@@ -203,6 +189,24 @@ func TestMutationLockMaxHoldReflectsRemainingDeadlineAfterWait(t *testing.T) {
 	require.Equal(t, 0, mutationRefs(target))
 }
 
+func TestWithMutationLockMetaFallbackOrder(t *testing.T) {
+	t.Setenv(ToolCallTimeoutEnv, "off")
+	synctest.Test(t, func(t *testing.T) {
+		configured := &Server{ToolCallTimeout: 12 * time.Second}
+		meta := mutationLockMetaFrom(configured.withMutationLockMeta(context.Background(), "edit_file", "m1"))
+		require.Equal(t, 12*time.Second, meta.maxHold)
+
+		disabled := &Server{ToolCallTimeout: -1}
+		deadlineCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		meta = mutationLockMetaFrom(disabled.withMutationLockMeta(deadlineCtx, "edit_file", "m2"))
+		require.Equal(t, 8*time.Second, meta.maxHold)
+
+		meta = mutationLockMetaFrom(disabled.withMutationLockMeta(context.Background(), "edit_file", "m3"))
+		require.Equal(t, DefaultToolCallTimeout, meta.maxHold)
+	})
+}
+
 func TestMutationLockMultiPathSharesAutoIDAndRollsBackOnRefusal(t *testing.T) {
 	dir := t.TempDir()
 	pathA := filepath.Join(dir, "a.go")
@@ -210,11 +214,8 @@ func TestMutationLockMultiPathSharesAutoIDAndRollsBackOnRefusal(t *testing.T) {
 
 	t.Run("rolls back acquired paths when later path is refused", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			holderCtx := withMutationLockMeta(context.Background(), mutationLockMeta{
-				operation:  "batch_edit",
-				mutationID: "txn-42",
-				maxHold:    10 * time.Second,
-			})
+			s := &Server{ToolCallTimeout: 10 * time.Second}
+			holderCtx := s.withMutationLockMeta(context.Background(), "batch_edit", "txn-42")
 			_, releaseB, err := acquireMutationPath(holderCtx, pathB)
 			require.NoError(t, err)
 			defer releaseB()
@@ -234,10 +235,8 @@ func TestMutationLockMultiPathSharesAutoIDAndRollsBackOnRefusal(t *testing.T) {
 
 	t.Run("shared generated mutation id across multi-path acquire", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			holderCtx := withMutationLockMeta(context.Background(), mutationLockMeta{
-				operation: "rename_symbol",
-				maxHold:   30 * time.Second,
-			})
+			s := &Server{ToolCallTimeout: 30 * time.Second}
+			holderCtx := s.withMutationLockMeta(context.Background(), "rename_symbol", "")
 			_, release, err := acquireMutationPaths(holderCtx, []string{pathA, pathB})
 			require.NoError(t, err)
 			defer release()
@@ -264,25 +263,24 @@ func TestMutationLockMultiPathSharesAutoIDAndRollsBackOnRefusal(t *testing.T) {
 	})
 }
 
-func TestMutationLockDiagnosticsThroughEditFileAndPendingSymbolTarget(t *testing.T) {
+func TestMutationLockDiagnosticsThroughToolsAndBatchEdit(t *testing.T) {
 	s, root := setupTestServer(t)
+	s.ToolCallTimeout = 10 * time.Second
+	other := filepath.Join(root, "alpha.go")
 	target := filepath.Join(root, "main.go")
+	require.NoError(t, os.WriteFile(other, []byte("package p\nfunc Alpha() {}\n"), 0o644))
 	require.NoError(t, os.WriteFile(target, []byte("package p\nfunc F() {}\n"), 0o644))
 
 	synctest.Test(t, func(t *testing.T) {
-		holderCtx := withMutationLockMeta(context.Background(), mutationLockMeta{
-			operation:  "edit_file",
-			mutationID: "mut-handler-1",
-			maxHold:    10 * time.Second,
-		})
+		holderCtx := s.withMutationLockMeta(context.Background(), "edit_file", "mut-handler-1")
 		_, release, err := acquireMutationPath(holderCtx, target)
 		require.NoError(t, err)
 		defer release()
 
-		// Timeout through handleEditFile names the holder.
+		// Timeout through handleEditFile keeps its plain text shape with holder appended.
 		timeoutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		req := mcp.CallToolRequest{
+		editReq := mcp.CallToolRequest{
 			Params: mcp.CallToolParams{
 				Name: "edit_file",
 				Arguments: map[string]any{
@@ -292,24 +290,83 @@ func TestMutationLockDiagnosticsThroughEditFileAndPendingSymbolTarget(t *testing
 				},
 			},
 		}
-		res, err := s.handleEditFile(timeoutCtx, req)
+		res, err := s.handleEditFile(timeoutCtx, editReq)
 		require.NoError(t, err)
 		require.True(t, res.IsError)
 		text := resultText(res)
+		require.Contains(t, text, "edit cancelled while waiting for exclusive file access:")
 		require.Contains(t, text, "operation=edit_file")
 		require.Contains(t, text, "mutation_id=mut-handler-1")
 		require.Contains(t, text, "for 2s")
 
-		// Past half maxHold (6s >= 5s), new acquires get the retryable busy error.
+		// Past half maxHold (6s >= 5s), single-file tools return typed ErrCodeFileLockBusy.
 		time.Sleep(4 * time.Second)
-		res, err = s.handleEditFile(context.Background(), req)
+		res, err = s.handleEditFile(context.Background(), editReq)
 		require.NoError(t, err)
 		require.True(t, res.IsError)
-		text = resultText(res)
-		require.Contains(t, text, "edit refused: retryable:")
-		require.Contains(t, text, "operation=edit_file")
-		require.Contains(t, text, "mutation_id=mut-handler-1")
-		require.Contains(t, text, "held_for=6s")
+		var refusal StructuredError
+		require.NoError(t, json.Unmarshal([]byte(resultText(res)), &refusal))
+		require.Equal(t, ErrCodeFileLockBusy, refusal.ErrorCode)
+		require.True(t, refusal.Retriable)
+		require.Contains(t, refusal.Message, "exclusive file lock busy: held past half its max hold")
+		require.Contains(t, refusal.Message, "operation=edit_file")
+		require.Contains(t, refusal.Message, "mutation_id=mut-handler-1")
+		require.Equal(t, "edit_file", refusal.Data["operation"])
+		require.Equal(t, "mut-handler-1", refusal.Data["mutation_id"])
+		require.Equal(t, "6s", refusal.Data["held_for"])
+		require.Equal(t, "10s", refusal.Data["max_hold"])
+		require.Equal(t, mutationDiskNotApplied, refusal.Data["disk_status"])
+		require.Equal(t, false, refusal.Data["delivery_unknown"])
+
+		writeReq := mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "write_file",
+				Arguments: map[string]any{
+					"path":    target,
+					"content": "package p\nfunc F() { _ = 2 }\n",
+				},
+			},
+		}
+		res, err = s.handleWriteFile(context.Background(), writeReq)
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		var writeRefusal StructuredError
+		require.NoError(t, json.Unmarshal([]byte(resultText(res)), &writeRefusal))
+		require.Equal(t, ErrCodeFileLockBusy, writeRefusal.ErrorCode)
+		require.True(t, writeRefusal.Retriable)
+		require.Equal(t, "mut-handler-1", writeRefusal.Data["mutation_id"])
+
+		// Batch edit marks the busy file's row with ErrCodeFileLockBusy and retriable=true.
+		batchReq := mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "batch_edit",
+				Arguments: map[string]any{
+					"format": "json",
+					"edits": []any{
+						map[string]any{"op": "edit_file", "path": other, "old_string": "func Alpha() {}", "new_string": "func Alpha() { _ = 1 }"},
+						map[string]any{"op": "edit_file", "path": target, "old_string": "func F() {}", "new_string": "func F() { _ = 1 }"},
+					},
+				},
+			},
+		}
+		res, err = s.handleBatchEdit(context.Background(), batchReq)
+		require.NoError(t, err)
+		var batch map[string]any
+		require.NoError(t, json.Unmarshal([]byte(resultText(res)), &batch))
+		require.Equal(t, "aborted", batch["status"])
+		require.Equal(t, "unchanged", batch["disk_status"])
+		results, ok := batch["results"].([]any)
+		require.True(t, ok)
+		require.Len(t, results, 2)
+		firstRow := results[0].(map[string]any)
+		secondRow := results[1].(map[string]any)
+		require.Equal(t, "skipped", firstRow["status"])
+		require.Equal(t, "failed", secondRow["status"])
+		require.Equal(t, string(ErrCodeFileLockBusy), secondRow["error_code"])
+		require.Equal(t, true, secondRow["retriable"])
+		require.Contains(t, secondRow["error"], "operation=edit_file")
+		require.Contains(t, secondRow["error"], "mutation_id=mut-handler-1")
+		require.Contains(t, secondRow["error"], "held_for=6s")
 
 		_, _, symErr := s.pendingSymbolTarget(context.Background(), "main.go::F")
 		require.ErrorIs(t, symErr, errMutationLockBusy)
