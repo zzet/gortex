@@ -3051,6 +3051,14 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 		if localize {
 			return s.completeEmptyLocalization(ctx, task, budget), nil
 		}
+		if explicitJSONRequested(req) {
+			payload := s.buildExploreTaskEnvelope(task, nil, budget, explicitBudget(ctx, req), parseFields(req.GetString("fields", "")), nil)
+			body, err := json.Marshal(payload)
+			if err != nil {
+				return mcp.NewToolResultError("encode explore task result: " + err.Error()), nil
+			}
+			return mcp.NewToolResultText(string(body)), nil
+		}
 		return mcp.NewToolResultText(fmt.Sprintf(
 			"EXPLORE — %s\n\nNo ranked symbols matched this request. Widen the wording, use search(operation:\"text\", query:\"<literal>\") for a literal lead, or search(operation:\"files\", query:\"<filename>\") for a path lead.",
 			truncateOneLine(task, 200))), nil
@@ -3173,6 +3181,14 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 		outlineProvider := newExploreTaskPageOutlineProvider(
 			ctx, eng.Reader(), task, declarationScope,
 		)
+		if explicitJSONRequested(req) {
+			payload := s.buildExploreTaskEnvelope(task, targets, budget, explicitBudget(ctx, req), parseFields(req.GetString("fields", "")), outlineProvider)
+			body, err := json.Marshal(payload)
+			if err != nil {
+				return mcp.NewToolResultError("encode explore task result: " + err.Error()), nil
+			}
+			return mcp.NewToolResultText(string(body)), nil
+		}
 		return mcp.NewToolResultText(s.renderExploreTask(task, targets, budget, outlineProvider)), nil
 	}
 	declarations := newLocalizationFileDeclarationCache(ctx, eng.Reader(), declarationScope)

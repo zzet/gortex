@@ -105,6 +105,9 @@ type ViewsHealth struct {
 // the whole block on an error, which reads as "not available" instead.
 func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error) {
 	metrics := viewmetrics.Read()
+	if l != nil && l.catalog != nil {
+		metrics.Gauges[viewmetrics.CheckoutSearcherParkedBytes] = l.parkedCheckoutTextBytes()
+	}
 	if l != nil && l.store != nil {
 		l.store.AppendReaderPoolMetrics(&metrics)
 	}
