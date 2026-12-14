@@ -1188,6 +1188,8 @@ func (s *Server) commitFileMutation(
 		if errors.Is(writeErr, os.ErrNotExist) {
 			writeErr = nil
 		}
+	} else if s.mutationWriteHook != nil {
+		writeErr = s.mutationWriteHook(target, data, perm)
 	} else {
 		writeErr = agents.AtomicWriteFile(target, data, perm)
 	}

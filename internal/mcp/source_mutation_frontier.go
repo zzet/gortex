@@ -3,7 +3,9 @@ package mcp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
@@ -235,9 +237,44 @@ func (s *Server) completeCommittedSourceMutations(ctx context.Context, writes []
 	}
 	admissions := s.admitSourceMutationFrontier(ctx, targets)
 	releasePaths()
+	if mutationLockForcedErr(ctx) != nil {
+		return final, nil
+	}
 	outcomes := s.awaitSourceMutationFrontier(ctx, admissions)
 	for i, outcome := range outcomes {
 		final[i].record.recordGraph(outcome)
 	}
 	return final, outcomes
+}
+
+func appliedMutationLabels(writes []committedSourceMutation) []string {
+	labels := make([]string, 0, len(writes))
+	for _, write := range writes {
+		label := write.target.path
+		if write.record != nil {
+			snap := write.record.snapshot()
+			if snap.Path != "" {
+				label = snap.Path
+			}
+			if snap.Receipt != "" {
+				label = fmt.Sprintf("%s (receipt=%s)", label, snap.Receipt)
+			}
+		}
+		labels = append(labels, label)
+	}
+	return labels
+}
+
+func multiFilePostWriteForcedMessage(op string, applied []string, forcedErr error) string {
+	return fmt.Sprintf(
+		"%s applied to disk (disk_status=%s, applied=[%s]), but its exclusive file lock was forcibly released so post-write follow-up (projections and graph refresh) was abandoned — do not retry blindly: %v",
+		op, mutationDiskCommitted, strings.Join(applied, ", "), forcedErr,
+	)
+}
+
+func multiFilePartialApplyMessage(op string, applied, notApplied []string, err error) string {
+	return fmt.Sprintf(
+		"%s partially applied to disk (applied=[%s], not_applied=[%s]) — do not retry blindly: %v",
+		op, strings.Join(applied, ", "), strings.Join(notApplied, ", "), err,
+	)
 }

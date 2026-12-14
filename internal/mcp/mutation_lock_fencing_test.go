@@ -15,7 +15,9 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 type slowEnqueueScheduler struct {
@@ -126,19 +128,44 @@ func TestMutationLockHungDiskWriteKeepsLockAndReturnsRetryableBusy(t *testing.T)
 	s.ToolCallTimeout = 10 * time.Second
 
 	target := filepath.Join(root, "hung.go")
-	require.NoError(t, os.WriteFile(target, []byte("package p\nfunc Hung() {}\n"), 0o644))
+	orig := "package p\nfunc Hung() {}\n"
+	require.NoError(t, os.WriteFile(target, []byte(orig), 0o644))
 
 	synctest.Test(t, func(t *testing.T) {
+		defer s.indexer.Close()
+		writeStarted := make(chan struct{})
+		releaseWrite := make(chan struct{})
+		s.mutationWriteHook = func(path string, data []byte, perm os.FileMode) error {
+			close(writeStarted)
+			<-releaseWrite
+			return agents.AtomicWriteFile(path, data, perm)
+		}
+		defer func() { s.mutationWriteHook = nil }()
+
 		baseCtx, note := withMutationCommitNote(context.Background())
 		holderCtx := s.withMutationLockMeta(baseCtx, "edit_file", "mut-hung-1")
-		heldCtx, release, err := acquireMutationPath(holderCtx, target)
-		require.NoError(t, err)
-		defer release()
+		type editOutcome struct {
+			res *mcp.CallToolResult
+			err error
+		}
+		holderDone := make(chan editOutcome, 1)
+		go func() {
+			res, err := s.handleEditFile(holderCtx, mcp.CallToolRequest{
+				Params: mcp.CallToolParams{
+					Name: "edit_file",
+					Arguments: map[string]any{
+						"path":       target,
+						"old_string": "func Hung() {}",
+						"new_string": "func Hung() { _ = 42 }",
+					},
+				},
+			})
+			holderDone <- editOutcome{res: res, err: err}
+		}()
 
-		leaveDiskCommit, err := enterMutationDiskCommit(heldCtx)
-		require.NoError(t, err)
+		<-writeStarted
 
-		// Queue a waiter before half maxHold.
+		// Queue a waiter before half maxHold while the real disk write is stalled.
 		time.Sleep(2 * time.Second)
 		earlyWaiterErr := make(chan error, 1)
 		go func() {
@@ -152,7 +179,7 @@ func TestMutationLockHungDiskWriteKeepsLockAndReturnsRetryableBusy(t *testing.T)
 		}()
 		synctest.Wait()
 
-		// Advance past maxHold while the disk write is still in flight.
+		// Advance past maxHold while the real disk write is still in flight.
 		// Forced release must NOT hand over the lock; both the already-queued
 		// waiter and any new caller receive an immediate retryable busy refusal
 		// naming the holder and stating a disk write is in flight.
@@ -197,10 +224,22 @@ func TestMutationLockHungDiskWriteKeepsLockAndReturnsRetryableBusy(t *testing.T)
 		require.Equal(t, mutationDiskNotApplied, refusal.Data["disk_status"])
 
 		// Once the hung disk write completes, leaveDiskCommit releases the
-		// deferred forced lock immediately and records the forced release.
-		leaveDiskCommit()
-		require.ErrorIs(t, mutationLockForcedErr(heldCtx), errMutationLockForcedRelease)
+		// deferred forced lock immediately and handleEditFile reports committed
+		// with abandoned post-write follow-up.
+		close(releaseWrite)
+		got := <-holderDone
+		require.NoError(t, got.err)
+		require.True(t, got.res.IsError)
+		text := resultText(got.res)
+		require.Contains(t, text, "applied to disk")
+		require.Contains(t, text, "disk_status=committed")
+		require.Contains(t, text, "receipt=commit-")
+		require.Contains(t, text, "post-write follow-up was abandoned")
 		require.ErrorIs(t, note.forcedLockRelease(), errMutationLockForcedRelease)
+
+		onDisk, readErr := os.ReadFile(target)
+		require.NoError(t, readErr)
+		require.Contains(t, string(onDisk), "func Hung() { _ = 42 }")
 
 		nextCtx, nextRelease, nextErr := acquireMutationPath(context.Background(), target)
 		require.NoError(t, nextErr)
@@ -350,4 +389,280 @@ func TestMutationLockForcedReleaseAfterDiskWriteReportsCommittedAndAbandonedFoll
 		require.Contains(t, string(onDisk), "func Post() { _ = 1 }")
 	})
 	require.Equal(t, 0, mutationRefs(target))
+}
+
+func TestMutationLockEnterDiskCommitHolderCheckRefusesAlone(t *testing.T) {
+	s, root := setupTestServer(t)
+	s.ToolCallTimeout = 30 * time.Second
+
+	singlePath := filepath.Join(root, "holder_single.go")
+	orig := "package p\nfunc Single() {}\n"
+	require.NoError(t, os.WriteFile(singlePath, []byte(orig), 0o644))
+	pathA := filepath.Join(root, "holder_a.go")
+	pathB := filepath.Join(root, "holder_b.go")
+
+	synctest.Test(t, func(t *testing.T) {
+		defer s.indexer.Close()
+
+		// Single-lease fast path: clear entry.holder directly without setting
+		// forcedErr or cancelling heldCtx so only the holder check refuses.
+		holderCtx := s.withMutationLockMeta(context.Background(), "edit_file", "mut-holder-1")
+		heldCtx, release, err := acquireMutationPath(holderCtx, singlePath)
+		require.NoError(t, err)
+		admission := heldCtx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
+		lease := admission.leases[0]
+
+		lease.entry.mu.Lock()
+		lease.entry.holder = nil
+		lease.entry.mu.Unlock()
+
+		require.NoError(t, heldCtx.Err())
+		require.NoError(t, mutationLockForcedErr(heldCtx))
+		leave, commitErr := enterMutationDiskCommit(heldCtx)
+		require.Nil(t, leave)
+		require.ErrorIs(t, commitErr, errMutationLockForcedRelease)
+		require.Equal(t, 0, lease.committing)
+
+		commit, writeErr := s.commitFileMutation(heldCtx, "edit_file", "mut-holder-1", "", "holder_single.go", singlePath, []byte("package p\nfunc Clobbered() {}\n"), 0o644)
+		require.ErrorIs(t, writeErr, errMutationNotApplied)
+		require.ErrorIs(t, writeErr, errMutationLockForcedRelease)
+		require.Equal(t, mutationDiskNotApplied, commit.diskStatus())
+		onDisk, readErr := os.ReadFile(singlePath)
+		require.NoError(t, readErr)
+		require.Equal(t, orig, string(onDisk))
+
+		lease.entry.mu.Lock()
+		lease.entry.holder = lease
+		lease.entry.mu.Unlock()
+		release()
+
+		// Multi-lease path: swap the second lease's holder directly so the
+		// holder check rejects and leaves committing == 0 on all leases.
+		multiCtx, releaseMulti, err := acquireMutationPaths(holderCtx, []string{pathA, pathB})
+		require.NoError(t, err)
+		multiAdm := multiCtx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
+		leaseA, leaseB := multiAdm.leases[0], multiAdm.leases[1]
+
+		leaseB.entry.mu.Lock()
+		leaseB.entry.holder = nil
+		leaseB.entry.mu.Unlock()
+
+		require.NoError(t, multiCtx.Err())
+		require.NoError(t, mutationLockForcedErr(multiCtx))
+		leave, commitErr = enterMutationDiskCommit(multiCtx)
+		require.Nil(t, leave)
+		require.ErrorIs(t, commitErr, errMutationLockForcedRelease)
+		require.Equal(t, 0, leaseA.committing)
+		require.Equal(t, 0, leaseB.committing)
+
+		leaseB.entry.mu.Lock()
+		leaseB.entry.holder = leaseB
+		leaseB.entry.mu.Unlock()
+		releaseMulti()
+	})
+	require.Equal(t, 0, mutationRefs(singlePath))
+	require.Equal(t, 0, mutationRefs(pathA))
+	require.Equal(t, 0, mutationRefs(pathB))
+}
+
+func TestMutationLockSiblingLeaseEvictedOutsideCommitSpan(t *testing.T) {
+	dir := t.TempDir()
+	pathA := filepath.Join(dir, "sib_a.go")
+	pathB := filepath.Join(dir, "sib_b.go")
+
+	synctest.Test(t, func(t *testing.T) {
+		s := &Server{ToolCallTimeout: 10 * time.Second}
+		holderCtx := s.withMutationLockMeta(context.Background(), "rename_symbol", "mut-sib-1")
+		heldCtx, release, err := acquireMutationPaths(holderCtx, []string{pathA, pathB})
+		require.NoError(t, err)
+
+		admission := heldCtx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
+		require.Len(t, admission.leases, 2)
+
+		// Force-release only the first lease outside any commit span; the
+		// sibling lease on pathB must also be evicted immediately.
+		admission.leases[0].forceRelease()
+		require.Equal(t, 0, mutationRefs(pathA))
+		require.Equal(t, 0, mutationRefs(pathB))
+		require.ErrorIs(t, heldCtx.Err(), context.Canceled)
+		require.ErrorIs(t, mutationLockForcedErr(heldCtx), errMutationLockForcedRelease)
+
+		// Another writer acquires pathB immediately without waiting for the
+		// original holder's release().
+		_, nextRelease, nextErr := acquireMutationPath(context.Background(), pathB)
+		require.NoError(t, nextErr)
+		require.Equal(t, 1, mutationRefs(pathB))
+
+		// Original release() must be a safe no-op that leaves the new holder intact.
+		release()
+		require.Equal(t, 0, mutationRefs(pathA))
+		require.Equal(t, 1, mutationRefs(pathB))
+		nextRelease()
+	})
+	require.Equal(t, 0, mutationRefs(pathA))
+	require.Equal(t, 0, mutationRefs(pathB))
+}
+
+func TestMutationLockNoDeadlineAndReadOnlySkipTimer(t *testing.T) {
+	t.Setenv(ToolCallTimeoutEnv, "off")
+	dir := t.TempDir()
+	target := filepath.Join(dir, "unbounded.go")
+	readTarget := filepath.Join(dir, "readonly.go")
+
+	synctest.Test(t, func(t *testing.T) {
+		disabled := &Server{ToolCallTimeout: -1}
+		holderCtx := disabled.withMutationLockMeta(context.Background(), "rename_symbol", "mut-unbounded")
+		heldCtx, release, err := acquireMutationPath(holderCtx, target)
+		require.NoError(t, err)
+		admission := heldCtx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
+		require.Nil(t, admission.leases[0].timer)
+
+		// Holding well past DefaultToolCallTimeout with timeouts disabled and
+		// no deadline must not trigger forced release.
+		time.Sleep(2 * DefaultToolCallTimeout)
+		synctest.Wait()
+		require.NoError(t, heldCtx.Err())
+		require.NoError(t, mutationLockForcedErr(heldCtx))
+		release()
+
+		// Read-side lock acquires never create a lease timer even when the
+		// server has a short ToolCallTimeout.
+		bounded := &Server{ToolCallTimeout: 5 * time.Second}
+		readCtx := bounded.withMutationLockMeta(context.Background(), "edit_symbol", "mut-read")
+		releaseRead, err := acquireMutationPathRead(readCtx, readTarget)
+		require.NoError(t, err)
+
+		mutationPathLocks.Lock()
+		entry := mutationPathLocks.byPath[pathkey.MutationKey(readTarget)]
+		mutationPathLocks.Unlock()
+		require.NotNil(t, entry)
+		entry.mu.Lock()
+		require.NotNil(t, entry.holder)
+		require.Nil(t, entry.holder.timer)
+		entry.mu.Unlock()
+
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		require.True(t, entry.isHeld())
+		releaseRead()
+	})
+	require.Equal(t, 0, mutationRefs(target))
+	require.Equal(t, 0, mutationRefs(readTarget))
+}
+
+func TestMutationLockBatchPostWriteForcedReleaseReportsAbandonedFollowup(t *testing.T) {
+	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
+	s, root := setupTestServer(t)
+	s.ToolCallTimeout = 5 * time.Second
+
+	alpha := filepath.Join(root, "post_alpha.go")
+	beta := filepath.Join(root, "post_beta.go")
+	require.NoError(t, os.WriteFile(alpha, []byte("package p\nfunc Alpha() {}\n"), 0o644))
+	require.NoError(t, os.WriteFile(beta, []byte("package p\nfunc Beta() {}\n"), 0o644))
+
+	synctest.Test(t, func(t *testing.T) {
+		defer s.indexer.Close()
+		betaStarted := make(chan struct{})
+		releaseBetaOK := make(chan struct{})
+		s.batchWriteOverride = func(path string, data []byte, perm os.FileMode) error {
+			if filepath.Clean(path) == filepath.Clean(beta) {
+				close(betaStarted)
+				<-releaseBetaOK
+			}
+			return os.WriteFile(path, data, perm)
+		}
+		defer func() { s.batchWriteOverride = nil }()
+
+		batchDone := make(chan batchTransactionReceipt, 1)
+		go func() {
+			receipt, err := s.runBatchTransaction(context.Background(), []batchEditItem{
+				{Op: "edit_file", Path: alpha, OldString: "func Alpha() {}", NewString: "func Alpha() { _ = 1 }"},
+				{Op: "edit_file", Path: beta, OldString: "func Beta() {}", NewString: "func Beta() { _ = 2 }"},
+			}, "txn-post-1")
+			require.NoError(t, err)
+			batchDone <- receipt
+		}()
+
+		<-betaStarted
+		time.Sleep(7 * time.Second)
+		synctest.Wait()
+		close(releaseBetaOK)
+
+		receipt := <-batchDone
+		require.Equal(t, "committed", receipt.Status)
+		require.Equal(t, "committed", receipt.DiskStatus)
+		require.Equal(t, "stale", receipt.GraphStatus)
+		require.Contains(t, receipt.Error, "applied to disk")
+		require.Contains(t, receipt.Error, "disk_status=committed")
+		require.Contains(t, receipt.Error, "forcibly released")
+		require.Contains(t, receipt.Error, "abandoned")
+
+		alphaAfter, err := os.ReadFile(alpha)
+		require.NoError(t, err)
+		require.Contains(t, string(alphaAfter), "_ = 1")
+		betaAfter, err := os.ReadFile(beta)
+		require.NoError(t, err)
+		require.Contains(t, string(betaAfter), "_ = 2")
+	})
+	require.Equal(t, 0, mutationRefs(alpha))
+	require.Equal(t, 0, mutationRefs(beta))
+}
+
+func TestMutationLockMultiFileRenamePartialApplyReportsAppliedAndNotApplied(t *testing.T) {
+	s, root := setupTestServer(t)
+	s.ToolCallTimeout = 5 * time.Second
+
+	fileA := filepath.Join(root, "ren_a.go")
+	fileB := filepath.Join(root, "ren_b.go")
+	fileC := filepath.Join(root, "ren_c.go")
+	origA := "package p\nfunc OldA() {}\n"
+	origB := "package p\nfunc OldB() {}\n"
+	origC := "package p\nfunc OldC() {}\n"
+	require.NoError(t, os.WriteFile(fileA, []byte(origA), 0o644))
+	require.NoError(t, os.WriteFile(fileB, []byte(origB), 0o644))
+	require.NoError(t, os.WriteFile(fileC, []byte(origC), 0o644))
+
+	synctest.Test(t, func(t *testing.T) {
+		defer s.indexer.Close()
+		commits := 0
+		s.mutationPreCommitHook = func(_ *mutationCommitRecord) {
+			commits++
+			if commits == 2 {
+				// Stall before fileB's disk write so maxHold fires between fileA and fileB.
+				time.Sleep(6 * time.Second)
+			}
+		}
+		defer func() { s.mutationPreCommitHook = nil }()
+
+		ctx := s.withMutationLockMeta(context.Background(), "rename_symbol", "mut-ren-partial")
+		ctx, release, err := acquireMutationPaths(ctx, []string{fileA, fileB, fileC})
+		require.NoError(t, err)
+		defer release()
+
+		writes := []*renameFileWrite{
+			{RelPath: "ren_a.go", AbsPath: fileA, Edits: 1, Old: []byte(origA), New: []byte("package p\nfunc NewA() {}\n")},
+			{RelPath: "ren_b.go", AbsPath: fileB, Edits: 1, Old: []byte(origB), New: []byte("package p\nfunc NewB() {}\n")},
+			{RelPath: "ren_c.go", AbsPath: fileC, Edits: 1, Old: []byte(origC), New: []byte("package p\nfunc NewC() {}\n")},
+		}
+		results := s.commitRenameWrites(ctx, writes, release)
+		require.Len(t, results, 3)
+		require.Equal(t, "applied", results[0]["status"])
+		require.Equal(t, "failed", results[1]["status"])
+		require.Contains(t, results[1]["error"], errMutationLockForcedRelease.Error())
+		require.Equal(t, "not_applied", results[2]["status"])
+		require.Equal(t, mutationDiskNotApplied, results[2]["disk_status"])
+
+		aDisk, err := os.ReadFile(fileA)
+		require.NoError(t, err)
+		require.Contains(t, string(aDisk), "func NewA()")
+		bDisk, err := os.ReadFile(fileB)
+		require.NoError(t, err)
+		require.Equal(t, origB, string(bDisk))
+		cDisk, err := os.ReadFile(fileC)
+		require.NoError(t, err)
+		require.Equal(t, origC, string(cDisk))
+	})
+	require.Equal(t, 0, mutationRefs(fileA))
+	require.Equal(t, 0, mutationRefs(fileB))
+	require.Equal(t, 0, mutationRefs(fileC))
 }

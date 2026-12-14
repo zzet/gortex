@@ -413,7 +413,7 @@ func (s *Server) commitRenameWrites(ctx context.Context, writes []*renameFileWri
 	var records []*mutationCommitRecord
 	var projections []committedFileProjection
 	var applied []map[string]any
-	for _, w := range writes {
+	for i, w := range writes {
 		entry := map[string]any{
 			"file":          w.RelPath,
 			"edits":         w.Edits,
@@ -453,6 +453,18 @@ func (s *Server) commitRenameWrites(ctx context.Context, writes []*renameFileWri
 			attachMutationCommit(entry, commit)
 			results = append(results, entry)
 			if errors.Is(err, errMutationNotApplied) {
+				for _, rem := range writes[i+1:] {
+					results = append(results, map[string]any{
+						"file":          rem.RelPath,
+						"edits":         rem.Edits,
+						"bytes_written": 0,
+						"new_sha":       rem.NewSHA,
+						"status":        "not_applied",
+						"disk_status":   mutationDiskNotApplied,
+						"reindexed":     false,
+						"error":         "skipped after earlier write was cancelled: " + err.Error(),
+					})
+				}
 				break
 			}
 			continue
@@ -468,6 +480,12 @@ func (s *Server) commitRenameWrites(ctx context.Context, writes []*renameFileWri
 	s.publishCommittedProjectionCohort(ctx, projections)
 	admissions := s.admitSourceMutationFrontier(ctx, targets)
 	releasePaths()
+	if mutationLockForcedErr(ctx) != nil {
+		for i, commit := range records {
+			attachMutationCommit(applied[i], commit)
+		}
+		return results
+	}
 	outcomes := s.awaitSourceMutationFrontier(ctx, admissions)
 	for i, outcome := range outcomes {
 		entry, target, commit := applied[i], targets[i], records[i]

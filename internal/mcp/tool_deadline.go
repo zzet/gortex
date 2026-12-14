@@ -148,7 +148,7 @@ func boundHandler[Req, Res any](
 		// there, which is the only way this frame can say what landed after it
 		// has stopped waiting for the handler.
 		callCtx, commitNote := withMutationCommitNote(callCtx)
-		if kind == "tool" {
+		if kind == "tool" && (daemon.HasEffect(name, daemon.EffectFilesystemWrite) || name == "overlay") {
 			callCtx = s.withMutationLockMeta(callCtx, name, "")
 		}
 		// The other half of the same idea: a slot the view middleware

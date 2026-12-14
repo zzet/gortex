@@ -3129,12 +3129,21 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	results := s.commitRenameWrites(ctx, writes, releaseMutation)
 	written := 0
 	failed := 0
+	var appliedFiles []string
+	var notAppliedFiles []string
 	for _, r := range results {
+		file, _ := r["file"].(string)
 		if r["status"] == "applied" {
 			written++
+			if receipt, _ := r["mutation_receipt"].(string); receipt != "" {
+				appliedFiles = append(appliedFiles, fmt.Sprintf("%s (receipt=%s)", file, receipt))
+				continue
+			}
+			appliedFiles = append(appliedFiles, file)
 			continue
 		}
 		failed++
+		notAppliedFiles = append(notAppliedFiles, file)
 	}
 	resp["status"] = "applied"
 	if len(provisional) > 0 {
@@ -3149,8 +3158,21 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 		// the caller has to know the tree is now inconsistent.
 		resp["files_failed"] = failed
 		resp["status"] = "partially_applied"
+		resp["applied_files"] = appliedFiles
+		resp["not_applied_files"] = notAppliedFiles
 		if written == 0 {
 			resp["status"] = "failed"
+		}
+	}
+	if forcedErr := mutationLockForcedErr(ctx); forcedErr != nil && written > 0 {
+		resp["follow_up_abandoned"] = true
+		resp["applied_files"] = appliedFiles
+		if len(notAppliedFiles) > 0 {
+			resp["not_applied_files"] = notAppliedFiles
+			resp["error"] = multiFilePartialApplyMessage("rename", appliedFiles, notAppliedFiles, forcedErr)
+		} else {
+			resp["status"] = "applied_followup_abandoned"
+			resp["error"] = multiFilePostWriteForcedMessage("rename", appliedFiles, forcedErr)
 		}
 	}
 	return respond(resp)

@@ -580,6 +580,37 @@ func mutationPathAdmitted(ctx context.Context, key string) bool {
 	return false
 }
 
+func leaveSingleMutationDiskCommit(lease *mutationLockLease) {
+	lease.entry.mu.Lock()
+	lease.committing--
+	var timer *time.Timer
+	evicted := false
+	if lease.committing == 0 && lease.deferredForce && lease.entry.holder == lease && !lease.released {
+		lease.entry.holder = nil
+		lease.released = true
+		timer = lease.timer
+		lease.timer = nil
+		if lease.entry.changed != nil {
+			close(lease.entry.changed)
+			lease.entry.changed = nil
+		}
+		evicted = true
+	}
+	lease.entry.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
+	if evicted {
+		lease.dropRef()
+		if lease.note != nil && lease.forcedErr != nil {
+			lease.note.recordForcedLockRelease(lease.forcedErr)
+		}
+		if lease.admission != nil && lease.forcedErr != nil {
+			lease.admission.markForced(lease.forcedErr, lease)
+		}
+	}
+}
+
 // enterMutationDiskCommit marks every lease in ctx's admission chain as
 // non-preemptible while OS disk writes or rollbacks are in flight. Entry locks
 // are taken in the same sorted lexical path order as acquireMutationPaths so
@@ -590,6 +621,43 @@ func enterMutationDiskCommit(ctx context.Context) (func(), error) {
 	admission, _ := ctx.Value(mutationPathAdmissionKey{}).(*mutationPathAdmission)
 	if admission == nil {
 		return func() {}, nil
+	}
+	if admission.parent == nil {
+		if errPtr := admission.forcedErr.Load(); errPtr != nil {
+			return nil, *errPtr
+		}
+		admission.mu.Lock()
+		n := len(admission.leases)
+		var single *mutationLockLease
+		if n == 1 {
+			single = admission.leases[0]
+		}
+		admission.mu.Unlock()
+		if n == 0 {
+			return func() {}, nil
+		}
+		if single != nil {
+			single.entry.mu.Lock()
+			if single.entry.holder != single || single.released {
+				evictErr := single.forcedErr
+				single.entry.mu.Unlock()
+				if evictErr == nil {
+					evictErr = mutationLockForcedErr(ctx)
+				}
+				if evictErr == nil {
+					evictErr = errMutationLockForcedRelease
+				}
+				return nil, evictErr
+			}
+			single.committing++
+			single.entry.mu.Unlock()
+			var left atomic.Bool
+			return func() {
+				if left.CompareAndSwap(false, true) {
+					leaveSingleMutationDiskCommit(single)
+				}
+			}, nil
+		}
 	}
 	seen := make(map[*mutationPathLock]struct{})
 	var leases []*mutationLockLease
@@ -635,40 +703,41 @@ func enterMutationDiskCommit(ctx context.Context) (func(), error) {
 		leases[i].entry.mu.Unlock()
 	}
 
-	var once sync.Once
+	var left atomic.Bool
 	return func() {
-		once.Do(func() {
-			var evicted []*mutationLockLease
-			for _, lease := range leases {
-				lease.entry.mu.Lock()
-				lease.committing--
-				var timer *time.Timer
-				if lease.committing == 0 && lease.deferredForce && lease.entry.holder == lease && !lease.released {
-					lease.entry.holder = nil
-					lease.released = true
-					timer = lease.timer
-					lease.timer = nil
-					if lease.entry.changed != nil {
-						close(lease.entry.changed)
-						lease.entry.changed = nil
-					}
-					evicted = append(evicted, lease)
+		if !left.CompareAndSwap(false, true) {
+			return
+		}
+		var evicted []*mutationLockLease
+		for _, lease := range leases {
+			lease.entry.mu.Lock()
+			lease.committing--
+			var timer *time.Timer
+			if lease.committing == 0 && lease.deferredForce && lease.entry.holder == lease && !lease.released {
+				lease.entry.holder = nil
+				lease.released = true
+				timer = lease.timer
+				lease.timer = nil
+				if lease.entry.changed != nil {
+					close(lease.entry.changed)
+					lease.entry.changed = nil
 				}
-				lease.entry.mu.Unlock()
-				if timer != nil {
-					timer.Stop()
-				}
+				evicted = append(evicted, lease)
 			}
-			for _, lease := range evicted {
-				lease.dropRef()
-				if lease.note != nil && lease.forcedErr != nil {
-					lease.note.recordForcedLockRelease(lease.forcedErr)
-				}
-				if lease.admission != nil && lease.forcedErr != nil {
-					lease.admission.markForced(lease.forcedErr, lease)
-				}
+			lease.entry.mu.Unlock()
+			if timer != nil {
+				timer.Stop()
 			}
-		})
+		}
+		for _, lease := range evicted {
+			lease.dropRef()
+			if lease.note != nil && lease.forcedErr != nil {
+				lease.note.recordForcedLockRelease(lease.forcedErr)
+			}
+			if lease.admission != nil && lease.forcedErr != nil {
+				lease.admission.markForced(lease.forcedErr, lease)
+			}
+		}
 	}, nil
 }
 
@@ -676,6 +745,23 @@ func enterMutationDiskCommit(ctx context.Context) (func(), error) {
 // context proving ownership of that captured path identity until release.
 func acquireMutationPath(ctx context.Context, path string) (context.Context, func(), error) {
 	return acquireMutationPaths(ctx, []string{path})
+}
+
+// acquireMutationPathRead serializes a read-only lookup behind any active
+// writer for path without creating a mutation admission, lease timer, or child
+// cancel context.
+func acquireMutationPathRead(ctx context.Context, path string) (func(), error) {
+	if err := guardGitMetadataMutation(ctx, path); err != nil {
+		return nil, err
+	}
+	if err := guardCheckoutMutationPath(ctx, path); err != nil {
+		return nil, err
+	}
+	key := pathkey.MutationKey(path)
+	if mutationPathAdmitted(ctx, key) {
+		return func() {}, nil
+	}
+	return acquireMutationPathKeyWithMeta(ctx, key, mutationLockMetaFrom(ctx))
 }
 
 // acquireMutationPathKey acquires an already-admitted, captured path identity.
@@ -735,7 +821,7 @@ func acquireMutationLease(ctx context.Context, path string, meta mutationLockMet
 				admission:   admission,
 			}
 			entry.holder = lease
-			if maxHold > 0 {
+			if admission != nil && maxHold > 0 {
 				lease.timer = time.AfterFunc(maxHold, lease.forceRelease)
 			}
 			entry.mu.Unlock()

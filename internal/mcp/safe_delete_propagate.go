@@ -220,7 +220,8 @@ func (s *Server) applyRemoveLinePatchesHeld(ctx context.Context, plan []callerPa
 			byFile[patch.abs] = append(byFile[patch.abs], patch)
 		}
 	}
-	for _, abs := range slices.Sorted(maps.Keys(byFile)) {
+	ordered := slices.Sorted(maps.Keys(byFile))
+	for i, abs := range ordered {
 		ok, refused, commit, ferr := s.removePlannedLines(ctx, abs, byFile[abs])
 		applied = append(applied, ok...)
 		failed = append(failed, refused...)
@@ -228,6 +229,18 @@ func (s *Server) applyRemoveLinePatchesHeld(ctx context.Context, plan []callerPa
 			writes = append(writes, captureCommittedSourceMutation(ctx, abs, commit))
 		}
 		if ferr != nil {
+			if len(ok) == 0 && len(refused) == 0 {
+				for _, p := range byFile[abs] {
+					p.Reason = mutationDiskNotApplied
+					failed = append(failed, p)
+				}
+			}
+			for _, remAbs := range ordered[i+1:] {
+				for _, p := range byFile[remAbs] {
+					p.Reason = mutationDiskNotApplied
+					failed = append(failed, p)
+				}
+			}
 			return applied, failed, writes, ferr
 		}
 	}
