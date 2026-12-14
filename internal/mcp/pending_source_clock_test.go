@@ -113,7 +113,7 @@ func TestOrphanedCommitRecordClockCannotPublish(t *testing.T) {
 				record := s.beginMutationCommit(ctx, "edit", "", "", "file.go", "/fixture/file.go")
 				record.markCommitted("bytes", 5)
 				done := make(chan indexer.MutationResult, 1)
-				receipt := s.trackScopedMutationTicket(&indexer.MutationTicket{Path: "/fixture/file.go", Generation: 7, Done: done}, "fixture", checkoutID, "incarnation", nil)
+				receipt := s.trackScopedMutationTicket(&indexer.MutationTicket{Path: "/fixture/file.go", Generation: 7, Done: done}, "fixture", checkoutID, "incarnation", false, nil)
 				// The handler has not recorded its ticket yet. Completion cannot
 				// refresh that binding; its retained outcome will then expire.
 				done <- indexer.MutationResult{RequestedGeneration: 7, Err: context.DeadlineExceeded}

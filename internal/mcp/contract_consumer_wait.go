@@ -56,27 +56,31 @@ func (s *Server) SetContractAnalysisRuntime(runtime *ContractAnalysisRuntime) {
 // generation), so a stale capture is taken again at least once a second.
 const contractConsumerInputsPoll = time.Second
 
-// ContractAnalysisShouldYield excludes RPCs suspended for this producer from
-// foreground demand. Ordinary active tools and the edit lane retain priority.
+// ContractAnalysisShouldYield reads the shared interactive-pressure signal:
+// a pending MCP edit receipt, or more than two live dispatch grants. RPCs
+// suspended for this producer are left out of the grants, so a caller waiting
+// on contract analysis never parks the analysis it waits for. The edit lane
+// and an installed analysis yield keep their priority.
 func (s *Server) ContractAnalysisShouldYield() bool {
-	if s == nil {
-		return false
-	}
-	if s.analysisYield != nil && s.analysisYield() {
-		return true
-	}
-	if s.editLaneBusy() {
-		return true
-	}
-	return runtimeactivity.Current().ByKind["mcp"] > s.contractAnalysisWaiters.Load()
+	busy, _ := s.ContractAnalysisDemand()
+	return busy
 }
 
-// ContractAnalysisDemand is ContractAnalysisShouldYield with a sequence that
-// moves whenever a tool call starts or ends: a scheduler that samples it now
-// and then still sees the calls that came and went between two samples.
+// ContractAnalysisDemand is ContractAnalysisShouldYield with the signal's
+// transition sequence: a scheduler that samples it now and then still sees a
+// rise and fall of pressure between two samples.
 func (s *Server) ContractAnalysisDemand() (busy bool, seq uint64) {
-	seq = runtimeactivity.KindEpoch("mcp")
-	return s.ContractAnalysisShouldYield(), seq
+	if s == nil {
+		return false, 0
+	}
+	busy, seq = runtimeactivity.InteractivePressureExcluding(int(s.contractAnalysisWaiters.Load()))
+	if !busy && s.analysisYield != nil && s.analysisYield() {
+		busy = true
+	}
+	if !busy && s.editLaneBusy() {
+		busy = true
+	}
+	return busy, seq
 }
 
 type contractConsumerContextKey struct{}

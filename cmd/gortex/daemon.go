@@ -469,6 +469,9 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	defer retirementWorker.Stop()
 	// Assigned before Listen/Serve can admit a control shutdown.
 	var cancelJanitor, stopJanitor func()
+	// stopLaneContention joins the lane contention test seam; a no-op unless
+	// GORTEX_TEST_LANE_CONTENTION was set at start.
+	stopLaneContention := func() {}
 	var joinStartupOnce sync.Once
 	joinStartupReporter := func() {
 		joinStartupOnce.Do(func() {
@@ -512,6 +515,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			logger.Info("daemon: shutdown phase complete", zap.String("phase", "reconcile_janitor"), zap.Duration("elapsed", time.Since(started)))
 		}
 		retirementWorker.Stop()
+		stopLaneContention()
 	}
 	runTeardown := installDaemonTeardown(controller, stopBackground, func() error {
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
@@ -665,6 +669,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// manager, and federation router — so this is pure composition.
 		v1 := server.NewHandler(state.mcpServer.MCPServer(), state.graph, version, logger)
 		v1.SetToolPromoter(state.mcpServer.EnsureToolPromotedForSession)
+		v1.SetCWDAdmission(disp.restCWDAdmission)
 		// Direct store reads wait out a bare-root owner transfer like tool calls do.
 		v1.SetDirectReadAdmission(state.mcpServer.AdmitDirectRead)
 
@@ -735,6 +740,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	// Set to "0" to disable.
 	cancelJanitor, stopJanitor = startReconcileJanitor(
 		state.multiIndexer, state.lifecycle, reconcileInterval(), logger)
+	stopLaneContention = indexer.StartLaneContentionSeam(state.multiIndexer, logger)
 
 	// Physical cleanup left by Seed runs only after the ready phase is
 	// published. Install and own the worker before enabling deferral so every

@@ -156,6 +156,7 @@ Data flow, graph schema (node and edge kinds, multi-repo fields, test taxonomy),
 | First-time walkthrough | [onboarding.md](docs/onboarding.md) |
 | Installation & supply-chain verification | [installation.md](docs/installation.md) |
 | Full feature catalog | [features.md](docs/features.md) |
+| Configuration (`.gortex.yaml` reference) | [configuration.md](docs/configuration.md) |
 | CLI reference | [cli.md](docs/cli.md) |
 | MCP tools, resources, prompts | [mcp.md](docs/mcp.md) |
 | Multi-repo workspaces | [multi-repo.md](docs/multi-repo.md) |
