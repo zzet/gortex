@@ -776,6 +776,9 @@ func projectedFileVisibility(ctx context.Context, base graph.Reader, entry *proj
 	}
 	layer := graph.NewOverlayLayer()
 	layer.MarkFile(entry.graphPath, false)
+	if meta, ok := entry.layer.FileMeta(entry.repoPrefix, entry.graphPath); ok {
+		layer.SetFileMeta(entry.repoPrefix, entry.graphPath, meta)
+	}
 	for _, node := range entry.layer.FileNodes(entry.graphPath) {
 		layer.AddNode(entry.graphPath, node)
 	}

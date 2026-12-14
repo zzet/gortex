@@ -53,6 +53,7 @@ type Projection struct {
 	// function as FileMetaRow.ContentHash, so the two are equal once the
 	// index holds these bytes.
 	ContentHash  string
+	ContentSize  int
 	Nodes        []*graph.Node
 	Edges        []*graph.Edge
 	ParseErrors  int
@@ -175,6 +176,7 @@ func (idx *Indexer) projectSource(ctx context.Context, absPath string, src []byt
 		GraphPath:    idx.prefixPath(relPath),
 		Language:     language,
 		ContentHash:  contentHashForSource(transformed),
+		ContentSize:  len(transformed),
 		Nodes:        result.Nodes,
 		Edges:        result.Edges,
 		ParseErrors:  parseErrors,

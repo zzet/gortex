@@ -2147,6 +2147,71 @@ func (r *baseGraphReader) SearchMutationRevision() (uint64, bool) {
 	return readerSearchMutationRevision(r.base)
 }
 
+// ReadConstantValueProjectionContext serves file-only metadata projection
+// narrowed to this view's repository so base-narrowed views verify file
+// revisions both directly and when wrapped inside OverlaidView.
+func (r *baseGraphReader) ReadConstantValueProjectionContext(
+	ctx context.Context,
+	ids []string,
+	files []graph.ConstantFileKey,
+) (graph.ConstantValueProjection, error) {
+	if len(ids) > 0 {
+		return graph.ConstantValueProjection{}, graph.ErrConstantProjectionUnsupported
+	}
+	checked, ok := r.base.(graph.ConstantValueProjectionReader)
+	if !ok {
+		return graph.ConstantValueProjection{}, graph.ErrConstantProjectionUnsupported
+	}
+	filtered := make([]graph.ConstantFileKey, 0, len(files))
+	for _, k := range files {
+		if r.ownsSearchRepo(k.RepoPrefix, k.FilePath) {
+			filtered = append(filtered, k)
+		}
+	}
+	p, err := checked.ReadConstantValueProjectionContext(ctx, nil, filtered)
+	if err != nil {
+		return graph.ConstantValueProjection{}, err
+	}
+	out := graph.ConstantValueProjection{Files: make(map[graph.ConstantFileKey]graph.FileMetaRow, len(p.Files))}
+	for k, row := range p.Files {
+		if r.ownsSearchRepo(k.RepoPrefix, k.FilePath) {
+			out.Files[k] = row
+		}
+	}
+	return out, nil
+}
+
+// FindFileNodesBounded narrows bounded per-file node projection to this view's
+// repository without forwarding BoundedExactNameReader.
+func (r *baseGraphReader) FindFileNodesBounded(
+	ctx context.Context,
+	filePath string,
+	scope graph.LocalizationNodeScope,
+	limit int,
+) (graph.BoundedNodeProjection, error) {
+	bounded, ok := r.base.(graph.BoundedFileNodeReader)
+	if !ok {
+		return graph.BoundedNodeProjection{}, graph.ErrBoundedLocalizationUnavailable
+	}
+	if len(scope.RepoAllow) > 0 && !scope.RepoAllow[r.repoPrefix] {
+		return graph.BoundedNodeProjection{}, nil
+	}
+	narrowed := scope
+	narrowed.RepoAllow = map[string]bool{r.repoPrefix: true}
+	page, err := bounded.FindFileNodesBounded(ctx, filePath, narrowed, limit)
+	if err != nil {
+		return graph.BoundedNodeProjection{}, err
+	}
+	kept := r.keep(page.Nodes)
+	if len(kept) != len(page.Nodes) {
+		page.Nodes = kept
+		if !page.Truncated {
+			page.Total = len(kept)
+		}
+	}
+	return page, nil
+}
+
 // Stats reports this repository's counters.
 //
 // The per-repo rollup answers it whenever the backend keeps one. When it does
@@ -2256,9 +2321,11 @@ func (r *baseGraphContentReader) AppendContent(string, []graph.ContentFTSItem) e
 func (r *baseGraphContentReader) BuildContentIndex() error { return errBaseGraphReadOnly }
 
 var (
-	_ graph.Reader          = (*baseGraphReader)(nil)
-	_ graph.Reader          = (*baseGraphContentReader)(nil)
-	_ graph.ContentSearcher = (*baseGraphContentReader)(nil)
+	_ graph.Reader                        = (*baseGraphReader)(nil)
+	_ graph.ConstantValueProjectionReader = (*baseGraphReader)(nil)
+	_ graph.BoundedFileNodeReader         = (*baseGraphReader)(nil)
+	_ graph.Reader                        = (*baseGraphContentReader)(nil)
+	_ graph.ContentSearcher               = (*baseGraphContentReader)(nil)
 )
 
 // materializeRequestView turns a routed checkout into the reader that answers
