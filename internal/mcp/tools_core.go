@@ -2857,6 +2857,14 @@ func (s *Server) handleGetFileSummary(ctx context.Context, req mcp.CallToolReque
 				sg = definitions
 			}
 		}
+		if len(sg.Nodes) == 0 && errors.Is(storeErr, context.DeadlineExceeded) {
+			// The projection of this file was deferred, so no rescue above
+			// could prove its bytes. Serve the last published definitions,
+			// as an unbusy read does, under the same pending label.
+			if published := s.deferredSummaryDefinitions(ctx, s.readerFor(ctx), fp); published != nil {
+				sg = published
+			}
+		}
 	} else if storeErr != nil {
 		if errors.Is(storeErr, graph.ErrContractProjectionStale) {
 			if s.metadataReadRetryScope(req) && retryAfterCheckedProjectionChange(ctx) {
