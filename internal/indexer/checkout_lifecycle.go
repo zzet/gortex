@@ -393,10 +393,13 @@ type CheckoutLifecycle struct {
 	// (checkout_deferred_retirement_parked.go). Guarded by coordMu.
 	retirementParked map[int64]retirementPark
 	// deferredRetirementLastRemoved is when (unix seconds) the deferred sweep
-	// last removed a generation's catalog row, and retirementWALPaused
+	// last removed a generation's catalog row, deferredRetirementSwept records
+	// that at least one discovery pass completed since startup (so the
+	// eligible/parked split is grounded in sweep state), and retirementWALPaused
 	// whether its bursts are currently held by the WAL pause
 	// (checkout_deferred_retirement_backlog.go).
 	deferredRetirementLastRemoved atomic.Int64
+	deferredRetirementSwept       atomic.Bool
 	retirementWALPaused           atomic.Bool
 	// retirementReleasedAged is, per parked generation a release brought
 	// back with the debt age its park kept, that generation's own debt clock
