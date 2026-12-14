@@ -255,7 +255,7 @@ func (s *Server) mutationStatusPayload(record *mutationCommitRecord) map[string]
 	if snap.Reason == "receipt_lost" {
 		payload["graph_note"] = "publication outcome is unavailable because its freshness receipt was lost; this does not establish graph freshness"
 	} else if snap.Reason == "reconciled_from_graph" {
-		payload["graph_note"] = "freshness receipt was lost after restart; on-disk bytes and indexed graph content hash match the committed record"
+		payload["graph_note"] = "freshness receipt is no longer retained; on-disk bytes and indexed graph content hash match the committed record"
 	} else if note := mutationGraphStatusNote(snap.GraphStatus, snap.GraphRecorded, snap.CheckoutID); note != "" {
 		payload["graph_note"] = note
 	}

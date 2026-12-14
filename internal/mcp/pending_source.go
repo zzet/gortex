@@ -146,7 +146,7 @@ func (s *Server) refreshPendingSourceRecord(record *mutationCommitRecord) {
 			s.applyPendingSourceReceipt(record, snap, receipt)
 		}
 	} else {
-		s.reconcileLostReceiptRecord(record, snap, true)
+		s.reconcileLostReceiptRecord(record, snap)
 	}
 }
 
@@ -178,18 +178,8 @@ func (s *Server) graphHoldsCommittedBytes(record *mutationCommitRecord, snap mut
 	}
 	record.mu.RLock()
 	absPath := record.absPath
-	repoPrefix := record.repoPrefix
-	graphPath := record.graphPath
 	record.mu.RUnlock()
-	if graphPath == "" || (repoPrefix == "" && absPath != "") {
-		resolvedPrefix, resolvedPath := s.mutationCommitGraphTarget(snap.Path, absPath)
-		if repoPrefix == "" {
-			repoPrefix = resolvedPrefix
-		}
-		if graphPath == "" || resolvedPrefix != "" {
-			graphPath = resolvedPath
-		}
-	}
+	repoPrefix, graphPath := s.mutationCommitGraphTarget(snap.Path, absPath)
 	if graphPath == "" {
 		return false, "record has no graph path to verify indexed content"
 	}
@@ -208,50 +198,21 @@ func (s *Server) graphHoldsCommittedBytes(record *mutationCommitRecord, snap mut
 	return true, ""
 }
 
-func (s *Server) reconcileLostReceiptRecord(record *mutationCommitRecord, snap mutationCommitSnapshot, persist bool) bool {
+func (s *Server) reconcileLostReceiptRecord(record *mutationCommitRecord, snap mutationCommitSnapshot) {
 	if snap.GraphStatus != mutationGraphPending && (snap.GraphStatus != mutationGraphStale || snap.GraphRecorded) {
-		return false
+		return
 	}
 	data, matched, detail := commitRecordMatchesDisk(record, snap)
 	if !matched {
-		return record.setReceiptLost(snap.ReindexReceipt, detail, persist)
+		record.markReceiptLostWithDetail(snap.ReindexReceipt, detail)
+		return
 	}
 	graphMatched, graphDetail := s.graphHoldsCommittedBytes(record, snap, data)
 	if graphMatched {
-		return record.setReconciledFromGraph(snap.ReindexReceipt, persist)
+		record.markReconciledFromGraph(snap.ReindexReceipt)
+		return
 	}
-	return record.setReceiptLost(snap.ReindexReceipt, graphDetail, persist)
-}
-
-func (s *Server) loadAndReconcileMutationCommits() {
-	if s.mutationCommits.loadPersisted(s) > 0 {
-		s.reconcileOrphanedCommits()
-	}
-}
-
-func (s *Server) reconcileOrphanedCommits() {
-	changed := false
-	for _, record := range s.mutationCommits.recent(maxMutationCommits) {
-		if !record.isPhysicalCommit() {
-			continue
-		}
-		snap := record.snapshot()
-		if snap.GraphStatus == mutationGraphFresh {
-			continue
-		}
-		if snap.ReindexReceipt != "" {
-			if _, ok := s.mutationReceipts.Load(snap.ReindexReceipt); ok {
-				continue
-			}
-		}
-		if s.reconcileLostReceiptRecord(record, snap, false) {
-			changed = true
-		}
-		s.retireSettledPendingSource(record)
-	}
-	if changed {
-		s.mutationCommits.persist()
-	}
+	record.markReceiptLostWithDetail(snap.ReindexReceipt, graphDetail)
 }
 
 func (s *Server) applyPendingSourceReceipt(record *mutationCommitRecord, snap mutationCommitSnapshot, receipt *mutationReceipt) {
