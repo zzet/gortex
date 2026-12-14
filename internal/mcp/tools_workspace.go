@@ -62,6 +62,17 @@ func (s *Server) handleListRepos(ctx context.Context, req mcp.CallToolRequest) (
 // its own resolved workspace; an unbound session falls back to the
 // process-global bind.
 func (s *Server) buildListReposPayload(ctx context.Context) map[string]any {
+	// A session in a broad directory has no workspace of its own; it lists
+	// the repositories below it, which it may name with `repo`.
+	if broad, ok := s.broadCWDScopeFor(ctx); ok {
+		return map[string]any{
+			"mode":   "broad_cwd",
+			"cwd":    broad.cwd,
+			"reason": broad.reason,
+			"repos":  broad.names(),
+			"hint":   broadCWDHint,
+		}
+	}
 	if sessWS, _, bound := s.sessionScope(ctx); bound {
 		repos := s.sessionWorkspaceRepos(ctx)
 		names := make([]string, 0, len(repos))
@@ -97,6 +108,18 @@ func (s *Server) handleWorkspaceInfo(ctx context.Context, req mcp.CallToolReques
 // resolved workspace — the boundary the query tools enforce — instead
 // of the process-global bind, which is nil on the daemon.
 func (s *Server) buildWorkspaceInfoPayload(ctx context.Context) map[string]any {
+	// A broad directory binds no workspace: every call it can make runs in
+	// one named repository, so the repository is the isolation bound.
+	if broad, ok := s.broadCWDScopeFor(ctx); ok {
+		return map[string]any{
+			"mode":             "broad_cwd",
+			"cwd":              broad.cwd,
+			"reason":           broad.reason,
+			"members":          broad.members(),
+			"isolation_bounds": "repo",
+			"hint":             broadCWDHint,
+		}
+	}
 	if sessWS, sessProj, bound := s.sessionScope(ctx); bound {
 		return map[string]any{
 			"mode":             "workspace",

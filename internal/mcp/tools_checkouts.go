@@ -204,6 +204,11 @@ func (s *Server) handleListCheckouts(ctx context.Context, req mcp.CallToolReques
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	repos, bound := s.sessionWorkspaceRepoSet(ctx)
+	if broad, ok := s.broadCWDScopeFor(ctx); ok {
+		// A broad directory sees the checkouts of the repositories below it,
+		// the same set its workspace catalog lists.
+		repos, bound = broad.repoSet(), true
+	}
 	overview = checkoutOverviewInScope(overview, repos, bound)
 	if filter.CheckoutID != "" || filter.Path != "" {
 		overview = dropFamiliesWithoutCheckouts(overview)

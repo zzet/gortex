@@ -137,6 +137,24 @@ func (d *mcpDispatcher) Dispatch(ctx context.Context, sess *daemon.Session, fram
 		ctx = gortexmcp.WithHookRole(ctx)
 	}
 	reachable, admissionErr := d.cwdReachableChecked(ctx, cwd)
+	// A broad cwd (home, an ancestor of it, a filesystem root) is never bound
+	// to the repositories under it, and it is never tracked or indexed. A call
+	// can still name one of those repositories with `repo`: it runs as if the
+	// session had started there, so its scope is exactly that session's. The
+	// workspace catalog reads answer without one. Everything else keeps the
+	// cwd_too_broad refusal. The resolution is per frame and never sticks.
+	broadRooted, broadCatalog := false, false
+	var unsafeCWD *gortexmcp.UnsafeCWDAdmissionError
+	if errors.As(admissionErr, &unsafeCWD) && peekFrameMethod(frame) == "tools/call" {
+		name, args := peekFrameToolCall(frame)
+		if root, ok := d.srv.BroadCWDRepoRoot(cwd, name, args); ok {
+			cwd, broadRooted = root, true
+			ctx = gortexmcp.WithSessionCWD(ctx, cwd)
+			reachable, admissionErr = d.cwdReachableChecked(ctx, cwd)
+		} else {
+			broadCatalog = d.srv.BroadCWDCatalogCall(name, args)
+		}
+	}
 	// A configured repository the registry does not hold yet is neither
 	// tracked nor untracked: it is loading, or its load ended without
 	// registering it. It gets its own answers below, never the untracked
@@ -151,7 +169,7 @@ func (d *mcpDispatcher) Dispatch(ctx context.Context, sess *daemon.Session, fram
 		pending = nil // still unadmitted; only the guidance/refusal classification changes
 	}
 	untracked := cwd != "" && !reachable && admissionErr == nil && pending == nil
-	if admissionErr != nil && !checkoutAdmissionMetadataMethod(peekFrameMethod(frame)) {
+	if admissionErr != nil && !broadCatalog && !checkoutAdmissionMetadataMethod(peekFrameMethod(frame)) {
 		return checkoutAdmissionError(cwd, frame, admissionErr), nil
 	}
 	if cwd != "" && !reachable && admissionErr == nil && d.bootstrapTracksOwnFamilyRoot(cwd, frame) {
@@ -204,7 +222,9 @@ func (d *mcpDispatcher) Dispatch(ctx context.Context, sess *daemon.Session, fram
 	// A session in a repository that is still loading is local by definition:
 	// the router must not hand its admitted calls to whatever server a
 	// workspace roster names.
-	if d.router.Load() != nil && pending == nil {
+	// A call from a broad cwd is local too: it names a locally tracked
+	// repository, or reads the local catalog.
+	if d.router.Load() != nil && pending == nil && !broadRooted && !broadCatalog {
 		if proxied, ok := d.tryProxyToolCall(ctx, sess, frame); ok {
 			return proxied, nil
 		}
@@ -482,7 +502,11 @@ func checkoutAdmissionError(cwd string, inbound []byte, err error) []byte {
 	var unsafeCWD *gortexmcp.UnsafeCWDAdmissionError
 	if errors.As(err, &unsafeCWD) {
 		data["reason"] = unsafeCWD.Reason
-		data["remedy"] = "start the session in a repository or a workspace folder"
+		data["remedy"] = "name a tracked repository under this directory with `repo` (its name, or an absolute path inside it), " +
+			"or start the session in a repository or a workspace folder"
+		if len(unsafeCWD.Repos) > 0 {
+			data["repos"] = unsafeCWD.Repos
+		}
 	}
 	out, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
@@ -591,6 +615,7 @@ func (d *mcpDispatcher) cwdReachableChecked(ctx context.Context, cwd string) (bo
 					return false, &gortexmcp.UnsafeCWDAdmissionError{
 						Path:   cwd,
 						Reason: reason,
+						Repos:  d.srv.BroadCWDRepoNames(cwd),
 					}
 				}
 				if instructions, known := gortexmcp.PendingAutomaticCheckoutInstructions(cwd, d.familyRoots()...); known {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"go.uber.org/zap"
 
@@ -28,6 +29,9 @@ type automaticCheckoutScope struct {
 type UnsafeCWDAdmissionError struct {
 	Path   string
 	Reason string
+	// Repos names the tracked repositories under Path. A call that names one
+	// of them with `repo` is served in that repository.
+	Repos []string
 }
 
 func (e *UnsafeCWDAdmissionError) Error() string {
@@ -160,8 +164,16 @@ func CheckoutAdmissionInstructions(cwd string, err error, base string) string {
 	}
 	var unsafeCWD *UnsafeCWDAdmissionError
 	if errors.As(err, &unsafeCWD) {
-		return fmt.Sprintf("Gortex cannot serve %s (%s, retryable=false): %s. No graph access has been granted and a retry "+
-			"will not change this. Start the session in a repository or a workspace folder instead.", cwd, code, unsafeCWD.Reason)
+		repos := "none are tracked yet"
+		if len(unsafeCWD.Repos) > 0 {
+			repos = strings.Join(unsafeCWD.Repos, ", ")
+		}
+		return fmt.Sprintf("Gortex will not bind %s as this session's scope (%s, retryable=false): %s. A retry will not change this, "+
+			"and tracking or indexing this directory is refused. Calls that do not name a repository are refused. "+
+			"A call that names a tracked repository under this directory with `repo` (its name, or an absolute path inside it) "+
+			"runs as if the session had started in that repository. Tracked repositories under it: %s. "+
+			"workspace info, repos and checkouts list them. Start the session in a repository or a workspace folder "+
+			"to work without naming one.", cwd, code, unsafeCWD.Reason, repos)
 	}
 	return fmt.Sprintf("Gortex checkout discovery is unavailable for %s (%s, retryable=%t): %v. "+
 		"No graph access has been granted. Retry after discovery can complete; do not change tracking configuration to resolve this admission error.", cwd, code, retryable, err)
