@@ -1324,6 +1324,7 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 
 	var results []map[string]any
 	var pending []pendingSavings
+	removalScope := s.sessionResolvedScope(ctx)
 	removalCache := make(pendingRemovalProofCache)
 	for _, id := range ids {
 		node := s.engineFor(ctx).GetSymbol(id)
@@ -1344,7 +1345,7 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 				results = append(results, plainBatchSymbolMissRow(id))
 				continue
 			}
-			removed, err := s.removedByPendingProjectionCached(ctx, req, id, removalCache)
+			removed, err := s.removedByPendingProjectionCached(ctx, id, removalScope, removalCache)
 			if errors.Is(err, errProjectedSourceMoved) {
 				return nil, err
 			}
@@ -1361,7 +1362,7 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 				results = append(results, s.removedProjectedSymbolRow(ctx, id))
 				continue
 			}
-			if s.isPendingSourceMiss(ctx, req, id) {
+			if s.isPendingSourceMiss(ctx, id) {
 				results = append(results, map[string]any{
 					"id":         id,
 					"error":      "source file view is pending for this read",

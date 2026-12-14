@@ -21,6 +21,14 @@ type pendingRemovalFileCacheEntry struct {
 
 type pendingRemovalProofCache map[string]*pendingRemovalFileCacheEntry
 
+func (s *Server) sessionResolvedScope(ctx context.Context) ResolvedScope {
+	opts, _ := s.sessionScopeOptions(ctx)
+	return s.excludeBareOwnerRepos(ctx, ResolvedScope{
+		WorkspaceID: opts.WorkspaceID,
+		RepoAllow:   opts.RepoAllow,
+	})
+}
+
 // Absence in a projection is not by itself evidence of removal. The same
 // selected checked base must positively contain the requested, visible ID.
 //
@@ -34,10 +42,14 @@ type pendingRemovalProofCache map[string]*pendingRemovalFileCacheEntry
 // request) leaves removal unproven, and the caller then answers its plain
 // miss.
 func (s *Server) removedByPendingProjection(ctx context.Context, req mcplib.CallToolRequest, id string) (bool, error) {
-	return s.removedByPendingProjectionCached(ctx, req, id, nil)
+	scope, refused := s.resolveScope(ctx, req, toolIntentForName(req.Params.Name))
+	if refused != nil {
+		return false, nil
+	}
+	return s.removedByPendingProjectionCached(ctx, id, scope, nil)
 }
 
-func (s *Server) removedByPendingProjectionCached(ctx context.Context, req mcplib.CallToolRequest, id string, cache pendingRemovalProofCache) (bool, error) {
+func (s *Server) removedByPendingProjectionCached(ctx context.Context, id string, scope ResolvedScope, cache pendingRemovalProofCache) (bool, error) {
 	file, _, ok := strings.Cut(id, "::")
 	if !ok {
 		return false, nil
@@ -106,10 +118,6 @@ func (s *Server) removedByPendingProjectionCached(ctx context.Context, req mcpli
 	}
 	rows, err := graph.ContractFileNodesContext(ctx, s.requestSelectedBaseReader(ctx), entry.repoPrefix, []string{file})
 	if err != nil {
-		return storeEmpty()
-	}
-	scope, refused := s.resolveScope(ctx, req, toolIntentForName(req.Params.Name))
-	if refused != nil {
 		return storeEmpty()
 	}
 	if cache != nil {

@@ -14,27 +14,9 @@ import (
 // removal path. A request-local deferral cannot certify absence; it also does
 // not prove that the requested symbol exists. This boundary authorizes no
 // internal replay, source extraction, new allowance or successful response.
-func (s *Server) isPendingSourceMiss(ctx context.Context, req mcplib.CallToolRequest, id string) bool {
-	name, known := s.legacyToolName(&req)
-	if ctx.Err() != nil || !known || (name != "get_symbol_source" && name != "batch_symbols") {
+func (s *Server) isPendingSourceMiss(ctx context.Context, id string) bool {
+	if ctx.Err() != nil {
 		return false
-	}
-	args := req.GetArguments()
-	values := []map[string]any{args}
-	if raw, present := args["options"]; present {
-		options, ok := raw.(map[string]any)
-		if !ok {
-			return false
-		}
-		values = append(values, options)
-	}
-	for _, options := range values {
-		if raw, present := options["compress_bodies"]; present {
-			value, ok := raw.(bool)
-			if !ok || value {
-				return false
-			}
-		}
 	}
 	file, symbol, qualified := strings.Cut(id, "::")
 	if !qualified || symbol == "" || file == "" || filepath.IsAbs(file) || file != path.Clean(file) {
@@ -70,7 +52,28 @@ func (s *Server) isPendingSourceMiss(ctx context.Context, req mcplib.CallToolReq
 }
 
 func (s *Server) pendingSourceMiss(ctx context.Context, req mcplib.CallToolRequest, id string) *mcplib.CallToolResult {
-	if !s.isPendingSourceMiss(ctx, req, id) {
+	name, known := s.legacyToolName(&req)
+	if ctx.Err() != nil || !known || name != "get_symbol_source" {
+		return nil
+	}
+	args := req.GetArguments()
+	values := []map[string]any{args}
+	if raw, present := args["options"]; present {
+		options, ok := raw.(map[string]any)
+		if !ok {
+			return nil
+		}
+		values = append(values, options)
+	}
+	for _, options := range values {
+		if raw, present := options["compress_bodies"]; present {
+			value, ok := raw.(bool)
+			if !ok || value {
+				return nil
+			}
+		}
+	}
+	if !s.isPendingSourceMiss(ctx, id) {
 		return nil
 	}
 	return metadataTransientResult(ErrCodeFileViewPending, "source file view is pending for this read", "projection_deferred")
