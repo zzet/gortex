@@ -47,6 +47,7 @@ func writeReviewFixture(t *testing.T, srv *Server, name, lang, src string) strin
 		ID: abs, Kind: graph.KindFile, Name: abs,
 		FilePath: abs, Language: lang, StartLine: 1, EndLine: 500,
 	})
+	seedTestFileMeta(t, srv.graph, "", abs, src)
 	return abs
 }
 

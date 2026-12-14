@@ -98,15 +98,31 @@ func TestPrivateOwnershipRejectsSymlinkEscapes(t *testing.T) {
 func TestPrivateEnvironmentAndManifestValidation(t *testing.T) {
 	t.Setenv("GORTEX_DAEMON_SOCKET", "/other/session.sock")
 	t.Setenv("GORTEX_LLM_PROVIDER", "external")
-	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_COUNT", "3")
+	t.Setenv("GIT_CONFIG_KEY_2", "core.hooksPath")
+	t.Setenv("GIT_DIR", "/other/.git")
 	env := privateEnv("/owned", "/owned/socket", "/owned/gitconfig")
 	values := make(map[string]string)
 	for _, entry := range env {
 		key, value, _ := strings.Cut(entry, "=")
 		values[key] = value
 	}
-	if values["GORTEX_DAEMON_SOCKET"] != "/owned/socket" || values["GORTEX_LLM_PROVIDER"] != "" || values["GIT_CONFIG_COUNT"] != "" || values["HOME"] != filepath.Join("/owned", "home") {
+	if values["GORTEX_DAEMON_SOCKET"] != "/owned/socket" || values["GORTEX_LLM_PROVIDER"] != "" || values["GIT_CONFIG_COUNT"] != "2" || values["GIT_CONFIG_KEY_2"] != "" || values["GIT_DIR"] != "" || values["HOME"] != filepath.Join("/owned", "home") {
 		t.Fatalf("inherited daemon/git environment: %v", values)
+	}
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	gitEnv := privateEnv(root, "", os.DevNull)
+	for _, args := range [][]string{{"init", "-q", repo}, {"-C", repo, "config", "--get", "maintenance.auto"}, {"-C", repo, "config", "--get", "gc.auto"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Env = gitEnv
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		if got := strings.TrimSpace(string(out)); args[0] == "-C" && got != map[string]string{"maintenance.auto": "false", "gc.auto": "0"}[args[4]] {
+			t.Fatalf("private git %s = %q; background maintenance can race a clone", args[4], got)
+		}
 	}
 	path := filepath.Join(t.TempDir(), "manifest.json")
 	for _, data := range []string{`[]`, `[{}]`, `[{"unknown":true}]`, `[] []`} {
