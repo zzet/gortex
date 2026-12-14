@@ -17,6 +17,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/resolver"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // A scoped warm reconcile can cover thousands of files after a branch switch,
@@ -233,7 +234,12 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		// A delete-then-add rename evicts the old path here and re-adds its
 		// rows under the new path later in this pass: mark that gap
 		// (structural_replace_gate.go).
-		endReplace := idx.structuralReplace.begin()
+		replaced := make([]string, 0, len(deletedFiles)+len(staleFiles))
+		for _, path := range append(append([]string(nil), deletedFiles...), staleFiles...) {
+			replaced = append(replaced, idx.prefixPath(idx.relKey(path)))
+		}
+		replaced = append(replaced, outgoingEndpointFilesOf(idx.graph, viewmetrics.ReplaceWindowSiteRenameBatch, replaced)...)
+		endReplace := idx.structuralReplace.begin(replaced...)
 		defer endReplace()
 	}
 	deleteTiming := idx.startReconcilePhase(idx.logger, idx.repoPrefix, "graph_delete",
@@ -1414,7 +1420,9 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	// them (parked_references.go), through the eviction to the AddBatch that
 	// re-adds these files, a reader can see them half replaced. The gate
 	// marks that window (structural_replace_gate.go).
-	endReplace := idx.structuralReplace.begin()
+	replaced := append(append([]string(nil), paths...), legacyPaths...)
+	replaced = append(replaced, outgoingEndpointFiles(view.outByNode, view.nodesByID)...)
+	endReplace := idx.structuralReplace.begin(replaced...)
 	defer endReplace()
 	carried, npmConsumers, renamedCallers, err := restubIncomingRefsFromViewWithFence(idx.graph, stages, view, markerBatch, fenceBeforeWrite)
 	if err != nil {
