@@ -49,16 +49,41 @@ var mutatingEdgeKinds = map[graph.EdgeKind]struct{}{
 // the feature degrades to pure-AST behaviour rather than dropping
 // findings on a missing graph.
 func GroundReviewMatches(g graph.Reader, matches []astquery.Match) []astquery.Match {
+	kept, _ := GroundReviewMatchesDetailed(g, matches)
+	return kept
+}
+
+// GroundReviewMatchesDetailed runs the graph-grounding post-pass and counts
+// grounding-eligible matches whose enclosing-symbol attribution was withheld
+// (distinguishing withheld attribution from genuine top-level matches where
+// SymbolID == "" && !AttributionWithheld). Withheld matches are kept fail-safe
+// so no candidate finding is silently dropped.
+func GroundReviewMatchesDetailed(g graph.Reader, matches []astquery.Match) (kept []astquery.Match, ungroundedWithheld int) {
 	if len(matches) == 0 {
-		return matches
+		return matches, 0
 	}
 	out := matches[:0:0]
 	for _, m := range matches {
+		if isGroundingEligibleDetector(m.Detector) && m.AttributionWithheld {
+			ungroundedWithheld++
+			out = append(out, m)
+			continue
+		}
 		if keepReviewMatch(g, m) {
 			out = append(out, m)
 		}
 	}
-	return out
+	return out, ungroundedWithheld
+}
+
+func isGroundingEligibleDetector(detector string) bool {
+	switch detector {
+	case detectorLoopQueryGo, detectorLoopQueryPy,
+		detectorCheckActMapGo, detectorCheckActDictPy:
+		return true
+	default:
+		return false
+	}
 }
 
 func keepReviewMatch(g graph.Reader, m astquery.Match) bool {

@@ -27,9 +27,9 @@ func requireLocalizationTerminalReplay(t *testing.T, result *mcpgo.CallToolResul
 	t.Helper()
 	return requireLocalizationReplayClosing(t, result, localizationAnswerReadyDirective, []string{
 		"Localization for this task is complete",
-		"Answer now",
-		"naming the files and symbols you rely on",
-		"another navigation call is not",
+		"location-only request",
+		"answer from this evidence and stop",
+		"options:{continue_task:true}",
 	})
 }
 
@@ -38,9 +38,9 @@ func requireLocalizationTerminalReplay(t *testing.T, result *mcpgo.CallToolResul
 func requireLocalizationUnconfirmedReplay(t *testing.T, result *mcpgo.CallToolResult) localizationTerminalContract {
 	t.Helper()
 	return requireLocalizationReplayClosing(t, result, localizationUnconfirmedAnswerDirective, []string{
-		"bounded localization allowance is spent",
-		"Answer now",
-		"say plainly that the match is unconfirmed",
+		"The bounded lookup ended without corroboration",
+		"say the match is unconfirmed",
+		"options:{continue_task:true}",
 	})
 }
 

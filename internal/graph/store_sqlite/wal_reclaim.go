@@ -701,8 +701,9 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 	// an edit starts. A positively above-pressure WAL/request qualifies the
 	// bounded pressure class even when it starts in an idle gap; later edits
 	// must not withdraw the completion needed to keep the log bounded.
-	// Hard-cap qualification still requires a busy lane and its spacing gate;
-	// bulk lease overrides retain their distinct yielding policy below hard cap.
+	// Hard-cap qualification still requires a busy lane and its spacing gate.
+	// At the bulk ceiling, a busy lane may use the short pressure reset without
+	// granting the longer bulk completion hold or hard-cap privileges.
 	policy := checkpointYieldsToCycle
 	laneBusy := s.cycleYieldEnabled() && s.buildLaneBusy()
 	hardCap, pressure := false, false
@@ -759,8 +760,12 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		if cfg.ceilingBytes <= 0 || size < cfg.ceilingBytes || !s.leaseOverrideDue(time.Now()) {
 			return walReclaimResult{outcome: walReclaimSkipped, reason: "checkpoint_lease"}
 		}
-		leasePolicy := checkpointOverridesLease // yields to edit cycles
-		if hardCap {
+		// In an idle gap, retain the cancellable bulk completion policy. If
+		// the lane is already busy, an over-ceiling log needs both permissions:
+		// access to the pinned connection and the short pressure reset.
+		pressure = pressure && s.buildLaneBusy()
+		leasePolicy := checkpointOverridesLease
+		if hardCap || pressure {
 			leasePolicy = checkpointOverridesLeaseAndCycle
 		}
 		attempt, berr = s.beginCheckpointAttempt(leasePolicy, true)
@@ -772,9 +777,6 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 			return walReclaimResult{outcome: walReclaimSkipped, reason: "checkpoint_in_flight"}
 		}
 		leaseOverride = true
-		// A bulk lease override retains its existing yielding policy unless
-		// the independently qualified hard-cap class also overrides the lane.
-		pressure = false
 		s.walReclaim.cycle.leaseOverrides.Add(1)
 		log.Printf("store_sqlite: wal reclaim running inside a bulk window reason=wal_ceiling wal_bytes=%d ceiling=%d", size, cfg.ceilingBytes)
 	} else if berr != nil {
@@ -799,7 +801,7 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 			if res.hardCap || (res.lastResort && res.brakedEdits && (s.buildLaneBusy() || s.editIntentActive())) {
 				s.walReclaim.cycle.lastHardCap.Store(at)
 			}
-			if res.leaseOverride {
+			if res.leaseOverride && !s.earlyPressureYield(&res) {
 				s.walReclaim.cycle.lastLeaseOverride.Store(at)
 			}
 		}
@@ -828,7 +830,7 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 	fileBefore, policyBefore := state.fileBytes, state.policyBytes
 	res = walReclaimResult{
 		attempt: attempt, bytesBefore: fileBefore, leaseOverride: leaseOverride, began: true,
-		copy: attempt.copy, pressure: pressure, hardCap: hardCap, bulkCompletion: leaseOverride, bound: bound,
+		copy: attempt.copy, pressure: pressure, hardCap: hardCap, bulkCompletion: leaseOverride && !pressure, bound: bound,
 		producerWaiting: producerWaiting,
 		lastResort:      lastResortMark > 0 && policyBefore >= lastResortMark && !servingProducer,
 	}
@@ -1131,6 +1133,19 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		res.outcome = walReclaimFailed
 	}
 	return res
+}
+
+// An edit that cuts the short pressure reset off before it spends even the
+// copy half of its writer credit should not cost the next gap. A busy lane
+// alone is not a preemption: require actual writer demand or an interactive
+// read, and count time across all holds, not time waiting for the writer.
+func (s *Store) earlyPressureYield(r *walReclaimResult) bool {
+	if !r.pressure || r.burstException() || r.outcome == walReclaimReset ||
+		r.adaptiveUsed || r.pauseClosed || r.writerSpent >= s.walPressureHold()/2 {
+		return false
+	}
+	cause := walReclaimInterruption(r.attempt.reclaimInterruption.Load())
+	return r.deferredInteractiveRead || cause == walReclaimWriterParked || cause == walReclaimWriteIntent
 }
 
 func (s *Store) clearLastResortDeferralsBelow(size, mark int64) {

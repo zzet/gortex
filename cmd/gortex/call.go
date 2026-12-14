@@ -18,21 +18,22 @@ import (
 )
 
 var (
-	callIndex    string
-	callJSON     string
-	callJSONFile string
-	callArgs     []string
-	callFormat   string
-	callDry      bool
-	callQuiet    bool
-	callLegacy   bool
+	callIndex               string
+	callJSON                string
+	callJSONFile            string
+	callArgs                []string
+	callFormat              string
+	callDry                 bool
+	callQuiet               bool
+	callLegacy              bool
+	callLegacyDefaultFormat bool
 )
 
 // callDaemonTool is the daemon-tool relay seam. It is indirected through a
 // package var so a test can stub the daemon call (and the catalog fetch used
 // for name validation) without a running daemon.
 var callDaemonTool = func(repoPath, tool string, args map[string]any, diagnostics io.Writer) (json.RawMessage, error) {
-	return requireDaemonToolWithSurface(repoPath, tool, args, cliLegacyToolSurface, cliLegacyToolMode, diagnostics)
+	return requireDaemonToolWithSurfaceAndMeta(repoPath, tool, args, cliLegacyToolSurface, cliLegacyToolMode, callLegacyDefaultFormat, diagnostics)
 }
 
 // callFacadeDaemonTool uses the same shell argument lowering and output path as
@@ -67,8 +68,9 @@ Use --dry to print the lowered argument object and the target tool without
 calling the daemon (works with no daemon running). Use --format to pick the
 wire format the tool renders (json|gcx|toon|text). --format json always prints
 parseable JSON: a tool that answers in prose is wrapped as
-{"tool":…,"format":"text","text":…}. An explicit --format json also prints
-repository loading refusals as JSON on stderr and exits with status 75.
+{"tool":…,"format":"text","text":…}. An explicit --format json (or a
+caller-supplied format:"json" / output.format:"json") also prints repository
+loading refusals as JSON on stderr and exits with status 75.
 
 When <tool> is one of the compact public tool names, this command automatically
 selects the compact surface for that connection and accepts the exact MCP
@@ -114,6 +116,11 @@ func runCall(cmd *cobra.Command, args []string) error {
 	}
 	// Legacy handlers historically receive the CLI's json default. Compact
 	// calls mirror the supplied MCP object exactly unless --format was explicit.
+	// Track when legacy format:"json" came from the CLI default (not --format
+	// json or a caller-supplied format:"json") so the daemon keeps legacy
+	// default stdout intact without triggering explicit-JSON enforcement.
+	callerSuppliedLegacyJSON := !compactCall && !formatExplicit && gortexmcp.ExplicitJSONRequestedArgs(argObj, false)
+	defaultLegacyFormat := !compactCall && !formatExplicit && !callerSuppliedLegacyJSON && callFormat == "json"
 	if compactCall {
 		if formatExplicit {
 			if err := mergeCompactOutputFormat(argObj, callFormat); err != nil {
@@ -129,7 +136,9 @@ func runCall(cmd *cobra.Command, args []string) error {
 	stderr := cmd.ErrOrStderr()
 	diagnostics := stderr
 	var pendingDiagnostics bytes.Buffer
-	jsonRefusals := formatExplicit && callFormat == "json"
+	jsonRefusals := (formatExplicit && callFormat == "json") ||
+		callerSuppliedLegacyJSON ||
+		(compactCall && !formatExplicit && gortexmcp.ExplicitJSONRequestedArgs(argObj, true))
 	if jsonRefusals {
 		// A loading refusal owns stderr in explicit JSON mode. Keep notices
 		// until we know whether the call ends with that refusal.
@@ -158,6 +167,10 @@ func runCall(cmd *cobra.Command, args []string) error {
 	relay := callDaemonTool
 	if compactCall {
 		relay = callFacadeDaemonTool
+	} else {
+		prevDefaultFormat := callLegacyDefaultFormat
+		callLegacyDefaultFormat = defaultLegacyFormat
+		defer func() { callLegacyDefaultFormat = prevDefaultFormat }()
 	}
 	raw, err := relay(callIndex, tool, argObj, diagnostics)
 	if jsonRefusals {
@@ -179,10 +192,8 @@ func runCall(cmd *cobra.Command, args []string) error {
 
 	responseFormat := callFormat
 	if compactCall && !formatExplicit {
-		if output, ok := argObj["output"].(map[string]any); ok {
-			if requested, ok := output["format"].(string); ok && requested != "" {
-				responseFormat = requested
-			}
+		if requested := explicitCompactOutputFormat(argObj); requested != "" {
+			responseFormat = requested
 		}
 	}
 	switch responseFormat {
@@ -198,14 +209,25 @@ func runCall(cmd *cobra.Command, args []string) error {
 	}
 }
 
+func explicitCompactOutputFormat(argObj map[string]any) string {
+	output, ok := argObj["output"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	requested, ok := output["format"].(string)
+	if !ok {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(requested))
+}
+
 // emitCallJSON keeps the --format json promise for every tool on the surface,
 // including the ones that answer in prose. A JSON payload is re-indented and
 // printed unchanged. A payload the tool rendered as text is wrapped in a
 // minimal envelope so a JSON client parses a response instead of failing on the
-// first markdown character. explore(operation:"task") is the case in the core
-// surface: it returns the human-oriented localization page and has no
-// structured response upstream to surface instead, unlike operation:"localize",
-// whose envelope passes straight through.
+// first markdown character. explore(operation:"task") returns structured JSON
+// when JSON is explicitly requested, while emitCallJSON remains the CLI
+// fallback wrapper for default compact calls or non-JSON tool payloads.
 func emitCallJSON(cmd *cobra.Command, tool string, raw json.RawMessage) error {
 	if json.Valid(raw) {
 		return emitDaemonJSON(cmd, raw)

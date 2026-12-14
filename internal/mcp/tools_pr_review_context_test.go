@@ -177,12 +177,18 @@ func TestPRReviewContext_WorktreeViewKeepsTheRepoPrefix(t *testing.T) {
 	runGitT(t, dir, "worktree", "add", "--detach", worktree, "HEAD")
 	require.NoError(t, os.WriteFile(filepath.Join(worktree, filepath.FromSlash(fileB)),
 		[]byte("package alpha\n\nfunc Beta() int {\n\treturn 4\n}\n"), 0o644))
+	wtGraph := graph.New()
+	wtIdx := indexer.New(wtGraph, testRegistry(), config.Default().Index, zap.NewNop())
+	t.Cleanup(wtIdx.Close)
+	wtIdx.SetRepoPrefix("repo")
+	_, err = wtIdx.Index(worktree)
+	require.NoError(t, err)
 
 	// When pr_review_context diffs through a view of that worktree.
 	ctx := withRequestView(t.Context(), &requestView{
 		kind:         requestViewKindWorktree,
 		viewRoot:     worktree,
-		reader:       g,
+		reader:       wtGraph,
 		materialized: &graphview.RepoView{ID: graphview.RepoViewID{RepoPrefix: "repo"}},
 	})
 	req := mcplib.CallToolRequest{}

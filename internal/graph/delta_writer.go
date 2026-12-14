@@ -115,6 +115,11 @@ type DeltaWriter struct {
 	// may have removed (delta_writer_shared.go).
 	builtinTargets map[string]struct{}
 
+	// symbolFTSMu guards writtenSymbolFTS, the node IDs whose symbol FTS
+	// documents were written to the sidecar through this delta.
+	symbolFTSMu      sync.Mutex
+	writtenSymbolFTS map[string]struct{}
+
 	statsMu sync.Mutex
 	stats   DeltaWriterStats
 	// unsupported records every write the delta cannot express. A delta with
@@ -1345,7 +1350,26 @@ func (dw *DeltaWriter) GetNodesByIDs(ids []string) map[string]*Node {
 
 // FindNodesByNames implements Store.
 func (dw *DeltaWriter) FindNodesByNames(names []string) map[string][]*Node {
-	if composed, ok := dw.composedFindNodesByNames(UniqueRecordingPaths(names)); ok {
+	return dw.findNodesByNames(uncheckedNameReads(), names)
+}
+
+// findNodesByNamesChecked is FindNodesByNames through checked reads: a read
+// of the store or a layer below that fails fails it.
+func (dw *DeltaWriter) findNodesByNamesChecked(names []string) (map[string][]*Node, error) {
+	reads := checkedNameReads()
+	out := dw.findNodesByNames(reads, names)
+	if reads.err != nil {
+		return nil, reads.err
+	}
+	return out, nil
+}
+
+// findNodesByNames is FindNodesByNames with the store and the immutable
+// layers read through reads. Without a batched store at the bottom it reads
+// name by name through the composed view, which has no checked form; such a
+// store is an in-memory one in practice.
+func (dw *DeltaWriter) findNodesByNames(reads *nameReads, names []string) map[string][]*Node {
+	if composed, ok := dw.composedFindNodesByNames(reads, UniqueRecordingPaths(names)); ok {
 		out := make(map[string][]*Node, len(composed))
 		for name, nodes := range composed {
 			out[name] = cloneDeltaNodes(nodes)

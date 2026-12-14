@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"bytes"
 	"strconv"
 	"strings"
 
@@ -675,26 +676,26 @@ func buildRustSignature(fn *sitter.Node, name string, src []byte) string {
 	}
 	var b strings.Builder
 	if mods := childOfTypeRust(fn, "function_modifiers"); mods != nil {
-		b.WriteString(strings.Join(strings.Fields(mods.Content(src)), " "))
+		writeRustSignaturePart(&b, mods, src)
 		b.WriteByte(' ')
 	}
 	b.WriteString("fn ")
 	b.WriteString(name)
 	if tp := fn.ChildByFieldName("type_parameters"); tp != nil {
-		b.WriteString(collapseRustWhitespace(tp.Content(src)))
+		writeRustSignaturePart(&b, tp, src)
 	}
 	if params := fn.ChildByFieldName("parameters"); params != nil {
-		b.WriteString(collapseRustWhitespace(params.Content(src)))
+		writeRustSignaturePart(&b, params, src)
 	} else {
 		b.WriteString("()")
 	}
 	if rt := fn.ChildByFieldName("return_type"); rt != nil {
 		b.WriteString(" -> ")
-		b.WriteString(collapseRustWhitespace(rt.Content(src)))
+		writeRustSignaturePart(&b, rt, src)
 	}
 	if wc := childOfTypeRust(fn, "where_clause"); wc != nil {
 		b.WriteByte(' ')
-		b.WriteString(collapseRustWhitespace(wc.Content(src)))
+		writeRustSignaturePart(&b, wc, src)
 	}
 	return b.String()
 }
@@ -714,10 +715,45 @@ func childOfTypeRust(n *sitter.Node, t string) *sitter.Node {
 	return nil
 }
 
-// collapseRustWhitespace flattens a multi-line signature fragment onto
-// one line so the stamped signature stays a single readable string.
-func collapseRustWhitespace(s string) string {
-	return strings.Join(strings.Fields(s), " ")
+// writeRustSignaturePart removes comment trivia before flattening whitespace:
+// flattening first would let a line comment swallow the rest of the declaration.
+func writeRustSignaturePart(b *strings.Builder, part *sitter.Node, src []byte) {
+	text := src[part.StartByte():part.EndByte()]
+	if !bytes.ContainsAny(text, `/"'!`) {
+		// No comment, literal or macro invocation to distinguish; avoid a tree walk.
+		first := true
+		for field := range bytes.FieldsSeq(text) {
+			if !first {
+				b.WriteByte(' ')
+			}
+			b.Write(field)
+			first = false
+		}
+		return
+	}
+	var lastEnd uint32
+	var write func(*sitter.Node)
+	write = func(n *sitter.Node) {
+		switch n.Type() {
+		case "line_comment", "block_comment":
+			return
+		case "string_literal", "raw_string_literal", "char_literal", "token_tree":
+			// Keep literal contents and macro inputs verbatim, as in rustparams type comparisons.
+		default:
+			if count := int(n.ChildCount()); count > 0 {
+				for i := 0; i < count; i++ {
+					write(n.Child(i))
+				}
+				return
+			}
+		}
+		if lastEnd != 0 && lastEnd < n.StartByte() {
+			b.WriteByte(' ')
+		}
+		lastEnd = n.EndByte()
+		b.Write(src[n.StartByte():lastEnd])
+	}
+	write(part)
 }
 
 // applyRustFnQualifiers merges the async/unsafe/const/extern markers
