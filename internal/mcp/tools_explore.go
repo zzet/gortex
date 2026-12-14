@@ -7942,7 +7942,9 @@ func rerankExploreConceptCoverageWithContext(
 		}
 		metric := metrics[candidate]
 		metric.overlap = bits.OnesCount64(metric.allMask & discriminatingMask)
-		metric.discNonPathOverlap = bits.OnesCount64(metric.nonPathMask & discriminatingMask)
+		if metric.typedAnchorField {
+			metric.discNonPathOverlap = bits.OnesCount64(metric.nonPathMask & discriminatingMask)
+		}
 		effDeclMask := exploreConceptEffectiveLeafMask(metric.leafNameMask, metric.wholeLeafMask, effMask) |
 			(metric.declQualMask & effMask)
 		effNonPathMask := effDeclMask | (metric.sigDocMask & effMask)
@@ -8080,12 +8082,15 @@ func rerankExploreConceptCoverageWithContext(
 	lexicalScore := func(candidate *rerank.Candidate, metric evidence) float64 {
 		score := candidate.Score
 		declOverlap := metric.effDeclOverlap
-		if metric.typedAnchorField && declOverlap == 0 {
-			declOverlap = 1
+		if metric.typedAnchorField {
+			// A typed-anchor field carries a short leaf name and puts its
+			// multi-concept evidence in docs/types; count its syntactic anchor
+			// plus discriminating non-path terms on the existing declaration
+			// scale without changing scoring for any other candidate.
+			declOverlap = max(declOverlap, 1+metric.discNonPathOverlap)
 		}
 		score += 0.45 * float64(min(declOverlap, 4))
-		score += 0.15 * float64(min(max(0, metric.effNonPathOverlap-metric.effDeclOverlap), 2))
-		score += 0.35 * float64(min(metric.discNonPathOverlap, 4))
+		score += 0.15 * float64(min(max(0, metric.effNonPathOverlap-declOverlap), 2))
 		score += 0.10 * float64(min(metric.effPathExtra, 2))
 		if clusterCounts != nil && candidate.Node != nil {
 			score += 0.35 * float64(min(clusterCounts[candidate.Node.ID], 3)) / 3.0
