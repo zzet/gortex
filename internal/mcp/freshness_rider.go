@@ -1212,23 +1212,56 @@ func isCommittedSymbolPage(req mcp.CallToolRequest, fields map[string]any) bool 
 	return false
 }
 
+type diffContextTrimHintKey struct{}
+
+// diffContextTrimHint carries handler-known upfront pagination coordinates from
+// handleDiffContext to fitDiffContextFreshnessJSON through the request context
+// so late freshness trimming can binary-search a partial prefix with exact
+// upfront offsets even after a late hydration drop or on single-page diffs.
+type diffContextTrimHint struct {
+	populated            bool
+	orderSig             string
+	totalSymbols         int
+	resortsToPathOnSplit bool
+	nextOffset           func(kept int) int
+	pathNextOffset       func(kept int) int
+}
+
+func withDiffContextTrimHint(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Value(diffContextTrimHintKey{}).(*diffContextTrimHint); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, diffContextTrimHintKey{}, &diffContextTrimHint{})
+}
+
+func diffContextTrimHintFromContext(ctx context.Context) *diffContextTrimHint {
+	if ctx == nil {
+		return nil
+	}
+	h, _ := ctx.Value(diffContextTrimHintKey{}).(*diffContextTrimHint)
+	return h
+}
+
 // fitDiffContextFreshnessJSON trims a freshness-decorated diff_context JSON
 // payload cleanly (stripping source bodies first, then dropping trailing
 // symbols across file groups) while keeping next_cursor aligned in the upfront
 // coordinate space and preserving omitted_files projection and after-window
 // semantics.
-func fitDiffContextFreshnessJSON(fields map[string]any, req mcp.CallToolRequest, budget int) ([]byte, bool) {
+func fitDiffContextFreshnessJSON(ctx context.Context, fields map[string]any, req mcp.CallToolRequest, budget int) ([]byte, bool) {
 	filesRaw, ok := fields["files"].([]any)
 	if !ok || len(filesRaw) == 0 {
 		return nil, false
 	}
+	hint := diffContextTrimHintFromContext(ctx)
+	useHint := hint != nil && hint.populated && hint.nextOffset != nil
+
 	offset, cursorSig := decodeTaggedCursor(req.GetString("cursor", ""))
-	wireNextOff := 0
-	if nextStr, _ := fields["next_cursor"].(string); nextStr != "" {
-		nextOff, nextSig := decodeTaggedCursor(nextStr)
-		wireNextOff = nextOff
-		if cursorSig == "" {
-			cursorSig = nextSig
+	if !useHint && cursorSig == "" {
+		if nextStr, _ := fields["next_cursor"].(string); nextStr != "" {
+			_, cursorSig = decodeTaggedCursor(nextStr)
 		}
 	}
 	intField := func(key string) (int, bool) {
@@ -1280,42 +1313,51 @@ func fitDiffContextFreshnessJSON(fields map[string]any, req mcp.CallToolRequest,
 	if pageSyms == 0 {
 		return nil, false
 	}
-	if totalSymbols < offset+pageSyms {
-		totalSymbols = offset + pageSyms
-	}
-	if wireNextOff > totalSymbols {
-		totalSymbols = wireNextOff
-	}
-	if cursorSig == "" && offset == 0 && pageSyms == totalSymbols {
-		// Single-page diff being split by late freshness trimming: keep risk
-		// order ("r:") when complete, matching handleDiffContext's upfrontComplete
-		// condition, or switch to canonical file_path order ("p:") otherwise.
-		mode := diffCursorModePath
-		if complete, ok := fields["complete"].(bool); ok && complete {
-			mode = diffCursorModeRisk
-		} else {
-			slices.SortFunc(entries, func(a, b fileEntry) int {
-				ap, _ := a.group["file_path"].(string)
-				bp, _ := b.group["file_path"].(string)
-				return strings.Compare(ap, bp)
-			})
+
+	var nextOffsetForKept func(int) int
+	resortsToPathOnSplit := false
+	if useHint {
+		cursorSig = hint.orderSig
+		totalSymbols = hint.totalSymbols
+		nextOffsetForKept = hint.nextOffset
+		resortsToPathOnSplit = hint.resortsToPathOnSplit && hint.pathNextOffset != nil
+	} else {
+		if totalSymbols < offset+pageSyms {
+			totalSymbols = offset + pageSyms
 		}
-		fpGroups := make([]diffFingerprintGroup, len(entries))
-		for i, e := range entries {
-			fp, _ := e.group["file_path"].(string)
-			ids := make([]string, 0, len(e.syms))
-			for _, sItem := range e.syms {
-				if sm, ok := sItem.(map[string]any); ok {
-					id, _ := sm["id"].(string)
-					ids = append(ids, id)
-				}
+		if cursorSig == "" && offset == 0 && pageSyms == totalSymbols {
+			// Standalone wire-JSON fallback (no handler context hint): keep
+			// risk order ("r:") when complete, matching handleDiffContext's
+			// upfrontComplete condition, or switch to canonical file_path order
+			// ("p:") otherwise.
+			mode := diffCursorModePath
+			if complete, ok := fields["complete"].(bool); ok && complete {
+				mode = diffCursorModeRisk
+			} else {
+				slices.SortFunc(entries, func(a, b fileEntry) int {
+					ap, _ := a.group["file_path"].(string)
+					bp, _ := b.group["file_path"].(string)
+					return strings.Compare(ap, bp)
+				})
 			}
-			fpGroups[i] = diffFingerprintGroup{filePath: fp, ids: ids}
+			fpGroups := make([]diffFingerprintGroup, len(entries))
+			for i, e := range entries {
+				fp, _ := e.group["file_path"].(string)
+				ids := make([]string, 0, len(e.syms))
+				for _, sItem := range e.syms {
+					if sm, ok := sItem.(map[string]any); ok {
+						id, _ := sm["id"].(string)
+						ids = append(ids, id)
+					}
+				}
+				fpGroups[i] = diffFingerprintGroup{filePath: fp, ids: ids}
+			}
+			cursorSig = diffGroupsFingerprint(mode, fpGroups)
 		}
-		cursorSig = diffGroupsFingerprint(mode, fpGroups)
+		nextOffsetForKept = func(keep int) int { return offset + keep }
 	}
 
-	buildCandidate := func(keep, nextOff int) ([]byte, bool) {
+	buildCandidate := func(keep int) ([]byte, bool) {
 		cand := maps.Clone(fields)
 		if hasAnySource {
 			cand["source_omitted"] = true
@@ -1340,6 +1382,7 @@ func fitDiffContextFreshnessJSON(fields map[string]any, req mcp.CallToolRequest,
 		if hasOmittedFiles {
 			cand["omitted_files"] = max(0, origOmitted+(len(entries)-len(outFiles)))
 		}
+		nextOff := nextOffsetForKept(keep)
 		truncated := nextOff < totalSymbols
 		cand["truncated"] = truncated
 		if truncated && cursorSig != "" {
@@ -1354,29 +1397,25 @@ func fitDiffContextFreshnessJSON(fields map[string]any, req mcp.CallToolRequest,
 		return encoded, true
 	}
 
-	fullNextOff := offset + pageSyms
-	lateDroppedOnPage := wireNextOff > fullNextOff
-	if lateDroppedOnPage {
-		fullNextOff = wireNextOff
-	}
-
-	// First try keeping all symbols with source stripped.
-	if encoded, ok := buildCandidate(pageSyms, fullNextOff); ok {
+	// First try keeping all symbols with source stripped (without changing
+	// single-page risk order when the page is not split).
+	if encoded, ok := buildCandidate(pageSyms); ok {
 		return encoded, true
 	}
-	// If a late hydration drop consumed unattributed rows inside this window,
-	// interpolating an upfront offset for a partial prefix from wire JSON alone
-	// cannot locate the dropped gap; fall back directly to the zero-row bookmark
-	// at offset so continuation never skips or duplicates rows.
-	if lateDroppedOnPage {
-		return buildCandidate(0, offset)
+	if resortsToPathOnSplit {
+		slices.SortFunc(entries, func(a, b fileEntry) int {
+			ap, _ := a.group["file_path"].(string)
+			bp, _ := b.group["file_path"].(string)
+			return strings.Compare(ap, bp)
+		})
+		nextOffsetForKept = hint.pathNextOffset
 	}
 	// Binary-search the largest symbol prefix [0..pageSyms-1] that fits.
 	lo, hi := 0, pageSyms-1
 	var best []byte
 	for lo <= hi {
 		mid := lo + (hi-lo)/2
-		if encoded, ok := buildCandidate(mid, offset+mid); ok {
+		if encoded, ok := buildCandidate(mid); ok {
 			best = encoded
 			lo = mid + 1
 		} else {
@@ -1508,7 +1547,7 @@ func fitToolFreshnessBudget(ctx context.Context, req mcp.CallToolRequest, res *m
 			return mcp.NewToolResultError("freshness exceeds max_bytes")
 		}
 		if req.Params.Name == "diff_context" {
-			if encoded, ok := fitDiffContextFreshnessJSON(fields, req, budget); ok {
+			if encoded, ok := fitDiffContextFreshnessJSON(ctx, fields, req, budget); ok {
 				return rebuildTextResult(res, string(encoded))
 			}
 		} else if key := offsetCursorListKey(ctx, req); key != "" {

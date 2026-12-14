@@ -423,6 +423,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			defer releaseExplicitFreshness()
 		}
 		ctx = s.captureToolFreshness(ctx)
+		if legacyName == "diff_context" || req.Params.Name == "diff_context" {
+			ctx = withDiffContextTrimHint(ctx)
+		}
 		ctx = withExplicitBudget(ctx, req)
 		ctx, req = s.reserveToolFreshnessBudget(ctx, req.Params.Name, req)
 		res, hErr := s.invokeAcknowledgedLeaf(ctx, req, h)

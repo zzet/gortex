@@ -920,10 +920,11 @@ func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T)
 		require.NotNil(t, corruptNode)
 		corruptNode.EndLine = 99999
 
+		p1Ctx := withDiffContextTrimHint(t.Context())
 		p1Req := mcplib.CallToolRequest{}
 		p1Req.Params.Name = "diff_context"
 		p1Req.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref", "max_bytes": 0}
-		p1Res, err := srv.handleDiffContext(t.Context(), p1Req)
+		p1Res, err := srv.handleDiffContext(p1Ctx, p1Req)
 		require.NoError(t, err)
 		require.False(t, p1Res.IsError, resultText(p1Res))
 		p1 := resultJSON(t, p1Res)
@@ -993,9 +994,9 @@ func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T)
 		}
 		require.Equal(t, wantSurviving, budgetSeen)
 
-		// Late freshness trimming after a late hydration drop preserves wire next_cursor=50
-		// when source stripping fits, and falls back to bookmark offset=0 (never fabricating
-		// a mismatched mid-page offset) when source stripping alone does not fit.
+		// Late freshness trimming after a late hydration drop uses the handler context
+		// hint to binary-search a partial prefix with exact upfront offsets (advancing
+		// past offset 0 instead of repeating zero rows forever).
 		p1Fresh := maps.Clone(p1)
 		p1Fresh["freshness"] = map[string]any{"requested_view": "worktree:wt-1", "actual_view": "worktree:wt-1", "exact": true}
 		p1FreshRaw, err := json.Marshal(p1Fresh)
@@ -1003,23 +1004,45 @@ func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T)
 		stripReq := mcplib.CallToolRequest{}
 		stripReq.Params.Name = "diff_context"
 		stripReq.Params.Arguments = map[string]any{"max_bytes": len(p1FreshRaw) - 200}
-		stripRes := fitToolFreshnessBudget(t.Context(), stripReq, mcplib.NewToolResultText(string(p1FreshRaw)))
+		stripRes := fitToolFreshnessBudget(p1Ctx, stripReq, mcplib.NewToolResultText(string(p1FreshRaw)))
 		require.False(t, stripRes.IsError, resultText(stripRes))
 		stripObj := resultJSON(t, stripRes)
 		stripOff, stripSig := decodeTaggedCursor(stripObj["next_cursor"].(string))
 		require.Equal(t, 50, stripOff, "source-stripped late freshness trim must preserve upfront offset 50")
 		require.Equal(t, nextSig, stripSig)
 
-		tinyReq := mcplib.CallToolRequest{}
-		tinyReq.Params.Name = "diff_context"
-		tinyReq.Params.Arguments = map[string]any{"max_bytes": 520}
-		tinyRes := fitToolFreshnessBudget(t.Context(), tinyReq, mcplib.NewToolResultText(string(p1FreshRaw)))
-		require.False(t, tinyRes.IsError, resultText(tinyRes))
-		tinyObj := resultJSON(t, tinyRes)
-		require.Empty(t, tinyObj["files"])
-		tinyOff, tinySig := decodeTaggedCursor(tinyObj["next_cursor"].(string))
-		require.Equal(t, 0, tinyOff, "when source stripping does not fit after a late drop, bookmark at request offset 0")
-		require.Equal(t, nextSig, tinySig)
+		// Tighter cap that fits ~20 stripped symbols (spanning file1 + part of file3,
+		// across the dropped file2 gap): must keep a non-empty prefix and emit an
+		// advancing cursor whose continuation finishes all surviving rows cleanly.
+		partialReq := mcplib.CallToolRequest{}
+		partialReq.Params.Name = "diff_context"
+		partialReq.Params.Arguments = map[string]any{"max_bytes": 3200}
+		partialRes := fitToolFreshnessBudget(p1Ctx, partialReq, mcplib.NewToolResultText(string(p1FreshRaw)))
+		require.False(t, partialRes.IsError, resultText(partialRes))
+		require.LessOrEqual(t, len(resultText(partialRes)), 3200)
+		partialObj := resultJSON(t, partialRes)
+		partialIDs := diffPayloadSymbolIDs(t, partialObj)
+		require.Greater(t, len(partialIDs), 15, "partial trim should span past file1 across dropped file2")
+		require.Less(t, len(partialIDs), 35, "partial trim must drop trailing symbols to fit")
+		partialCur, _ := partialObj["next_cursor"].(string)
+		require.NotEmpty(t, partialCur)
+		partialOff, partialSig := decodeTaggedCursor(partialCur)
+		require.Equal(t, len(partialIDs)+15, partialOff, "cursor offset must advance in upfront space across dropped file2")
+		require.Equal(t, nextSig, partialSig)
+
+		// Continuation from partialCur with disk untouched must return the exact remaining
+		// surviving symbols with zero skips or duplicates.
+		contReq := mcplib.CallToolRequest{}
+		contReq.Params.Name = "diff_context"
+		contReq.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref", "max_bytes": 0, "cursor": partialCur}
+		contRes, err := srv.handleDiffContext(t.Context(), contReq)
+		require.NoError(t, err)
+		require.False(t, contRes.IsError, "continuation from partial freshness cursor must succeed: %s", resultText(contRes))
+		contObj := resultJSON(t, contRes)
+		require.Equal(t, false, contObj["truncated"])
+		require.Equal(t, float64(0), contObj["omitted_files"])
+		combined := append(append([]string(nil), partialIDs...), diffPayloadSymbolIDs(t, contObj)...)
+		require.Equal(t, wantSurviving, combined)
 
 		// Finally, if pkg/file2.go actually changes on disk before Page 2, upfront verification
 		// drops it and returns one honest cursor-invalidated restart error.
@@ -1031,6 +1054,136 @@ func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T)
 		require.NoError(t, err)
 		require.True(t, driftRes.IsError)
 		require.Contains(t, resultText(driftRes), "cursor invalidated")
+	})
+
+	// 3. Single-page diff (<=50 symbols) with a late hydration drop + late freshness trim
+	// must emit a usable cursor (via handler context hint) whose Page 2 finishes cleanly.
+	t.Run("single_page_late_drop_freshness_trim_emits_usable_cursor", func(t *testing.T) {
+		sDir, sRun, sWrite := initDiffBudgetRepo(t)
+		write4 := func(ver string) {
+			pad := strings.Repeat("v", 120)
+			for f := 1; f <= 4; f++ {
+				var b strings.Builder
+				b.WriteString("package pkg\n\n")
+				for s := 0; s < 4; s++ {
+					fmt.Fprintf(&b, "func Single%dSym%02d() string {\n\t// %s %s\n\treturn %q\n}\n\n",
+						f, s, ver, pad, fmt.Sprintf("%s-%d-%02d", ver, f, s))
+				}
+				sWrite(fmt.Sprintf("pkg/s%d.go", f), b.String())
+			}
+		}
+		write4("base")
+		sRun("add", ".")
+		sRun("commit", "-m", "base")
+		sRun("tag", "base-ref")
+		write4("head")
+		sRun("add", ".")
+		sRun("commit", "-m", "head")
+
+		sg := graph.New()
+		sIdx := indexer.New(sg, testRegistry(), config.Default().Index, zap.NewNop())
+		_, err := sIdx.Index(sDir)
+		require.NoError(t, err)
+		sSrv := NewServer(query.NewEngine(sg), sg, sIdx, nil, zap.NewNop(), nil)
+
+		// Corrupt pkg/s2.go so it passes upfront verification and fails only late hydration.
+		corrupt := sg.GetNode("pkg/s2.go::Single2Sym00")
+		require.NotNil(t, corrupt)
+		corrupt.EndLine = 99999
+
+		var wantSurviving []string
+		for _, f := range []int{1, 3, 4} {
+			for s := 0; s < 4; s++ {
+				wantSurviving = append(wantSurviving, fmt.Sprintf("pkg/s%d.go::Single%dSym%02d", f, f, s))
+			}
+		}
+
+		// Run through wrapToolHandler with a routed worktree view and tight max_bytes
+		// where the single-page unpaginated result overflows after late freshness attachment
+		// (exercising the real handler -> context hint -> fitDiffContextFreshnessJSON pipeline).
+		sCtx := withDiffContextTrimHint(t.Context())
+		p1Req := mcplib.CallToolRequest{}
+		p1Req.Params.Name = "diff_context"
+		p1Req.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref", "max_bytes": 0}
+		p1Res, err := sSrv.handleDiffContext(sCtx, p1Req)
+		require.NoError(t, err)
+		require.False(t, p1Res.IsError, resultText(p1Res))
+		p1Obj := resultJSON(t, p1Res)
+		require.Equal(t, false, p1Obj["truncated"])
+		require.Equal(t, false, p1Obj["complete"])
+		require.Equal(t, float64(16), p1Obj["total_symbols"])
+		require.Equal(t, float64(4), p1Obj["total_files"])
+		require.NotContains(t, p1Obj, "next_cursor")
+		require.Len(t, diffPayloadSymbolIDs(t, p1Obj), 12)
+
+		p1Obj["freshness"] = map[string]any{"requested_view": "worktree:wt-1", "actual_view": "worktree:wt-1", "exact": true}
+		p1Raw, err := json.Marshal(p1Obj)
+		require.NoError(t, err)
+		trimReq := mcplib.CallToolRequest{}
+		trimReq.Params.Name = "diff_context"
+		trimReq.Params.Arguments = map[string]any{"max_bytes": 1400}
+		trimRes := fitToolFreshnessBudget(sCtx, trimReq, mcplib.NewToolResultText(string(p1Raw)))
+		require.False(t, trimRes.IsError, resultText(trimRes))
+		require.LessOrEqual(t, len(resultText(trimRes)), 1400)
+		trimObj := resultJSON(t, trimRes)
+		require.Equal(t, true, trimObj["truncated"])
+		trimIDs := diffPayloadSymbolIDs(t, trimObj)
+		require.NotEmpty(t, trimIDs)
+		require.Less(t, len(trimIDs), 12)
+		trimCur, _ := trimObj["next_cursor"].(string)
+		require.NotEmpty(t, trimCur, "single-page diff with late drop + freshness trim must emit usable cursor")
+
+		// Page 2 with trimCur (disk untouched) must succeed and return every remaining surviving symbol.
+		p2Req := mcplib.CallToolRequest{}
+		p2Req.Params.Name = "diff_context"
+		p2Req.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref", "max_bytes": 0, "cursor": trimCur}
+		p2Res, err := sSrv.handleDiffContext(t.Context(), p2Req)
+		require.NoError(t, err)
+		require.False(t, p2Res.IsError, "page 2 from single-page late-drop cursor must succeed: %s", resultText(p2Res))
+		p2Obj := resultJSON(t, p2Res)
+		require.Equal(t, false, p2Obj["truncated"])
+		require.Equal(t, float64(0), p2Obj["omitted_files"])
+		require.NotContains(t, p2Obj, "next_cursor")
+		combined := append(append([]string(nil), trimIDs...), diffPayloadSymbolIDs(t, p2Obj)...)
+		require.Equal(t, wantSurviving, combined)
+	})
+
+	// 4. Empty non-truncated final page (all remaining rows on that page failed late hydration)
+	// keeps upfront total_symbols and total_files consistent with earlier pages of the walk.
+	t.Run("empty_final_page_keeps_upfront_totals", func(t *testing.T) {
+		srv, _, _ := buildLargeDiffFixture(t, 200)
+		// Corrupt pkg/file4.go::File4Sym05 so Page 1 (0..50) succeeds and Page 2
+		// (offset=50, containing only file4[5..14]) fails late hydration and is empty.
+		corruptNode := srv.graph.GetNode("pkg/file4.go::File4Sym05")
+		require.NotNil(t, corruptNode)
+		corruptNode.EndLine = 99999
+
+		p1Req := mcplib.CallToolRequest{}
+		p1Req.Params.Name = "diff_context"
+		p1Req.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref", "max_bytes": 0}
+		p1Res, err := srv.handleDiffContext(t.Context(), p1Req)
+		require.NoError(t, err)
+		require.False(t, p1Res.IsError, resultText(p1Res))
+		p1 := resultJSON(t, p1Res)
+		require.Equal(t, float64(60), p1["total_symbols"])
+		require.Equal(t, float64(4), p1["total_files"])
+		p1Cur, _ := p1["next_cursor"].(string)
+		require.NotEmpty(t, p1Cur)
+
+		p2Req := mcplib.CallToolRequest{}
+		p2Req.Params.Name = "diff_context"
+		p2Req.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref", "max_bytes": 0, "cursor": p1Cur}
+		p2Res, err := srv.handleDiffContext(t.Context(), p2Req)
+		require.NoError(t, err)
+		require.False(t, p2Res.IsError, resultText(p2Res))
+		p2 := resultJSON(t, p2Res)
+		require.Empty(t, p2["files"])
+		require.Equal(t, false, p2["truncated"])
+		require.Equal(t, false, p2["complete"])
+		require.Equal(t, float64(0), p2["omitted_files"])
+		require.Equal(t, float64(60), p2["total_symbols"], "empty final page must agree with earlier pages' total_symbols")
+		require.Equal(t, float64(4), p2["total_files"], "empty final page must agree with earlier pages' total_files")
+		require.Equal(t, []any{"pkg/file4.go"}, p2["unverified_files"])
 	})
 }
 

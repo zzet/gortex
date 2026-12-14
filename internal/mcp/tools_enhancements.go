@@ -3775,17 +3775,11 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		}
 		truncated := pageEnd < totalSymbols
 		omittedFiles := countDiffOmittedFilesAfter(allGroups, offset, nil, droppedHydration)
-		repTotalSymbols := totalSymbols
-		repTotalFiles := totalFiles
-		if !truncated {
-			repTotalSymbols = 0
-			repTotalFiles = 0
-		}
 		if compactMode {
 			var b strings.Builder
 			if truncated {
 				fmt.Fprintf(&b, "... truncated (%d total symbols, %d of %d files omitted, next_cursor=%s)\n",
-					repTotalSymbols, omittedFiles, repTotalFiles, encodeResumeCursor(pageEnd, orderSig))
+					totalSymbols, omittedFiles, totalFiles, encodeResumeCursor(pageEnd, orderSig))
 			}
 			if len(verified.unverifiedFiles) > 0 {
 				fmt.Fprintf(&b, "incomplete: %d changed file(s) have unverified graph revision; symbol attribution withheld (%s)\n",
@@ -3803,8 +3797,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		payload := map[string]any{
 			"files":         []any{},
 			"changed_files": diff.ChangedFiles,
-			"total_symbols": repTotalSymbols,
-			"total_files":   repTotalFiles,
+			"total_symbols": totalSymbols,
+			"total_files":   totalFiles,
 			"omitted_files": omittedFiles,
 			"truncated":     truncated,
 			"complete":      false,
@@ -3927,8 +3921,35 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		}
 	}
 
+	buildPathSortedWindow := func(gs []diffFileGroup) ([]diffFileRefGroup, []windowGroup) {
+		pathAll := slices.Clone(allGroups)
+		sort.Slice(pathAll, func(i, j int) bool {
+			return pathAll[i].filePath < pathAll[j].filePath
+		})
+		byPath := make(map[string]diffFileGroup, len(gs))
+		for _, g := range gs {
+			byPath[g.FilePath] = g
+		}
+		pathWin := make([]windowGroup, 0, len(gs))
+		pPos := 0
+		for _, g := range pathAll {
+			gStart := pPos
+			gEnd := pPos + len(g.refs)
+			pPos = gEnd
+			if pg, ok := byPath[g.filePath]; ok {
+				pathWin = append(pathWin, windowGroup{
+					group:        pg,
+					upfrontStart: gStart,
+					upfrontEnd:   gEnd,
+				})
+			}
+		}
+		return pathAll, pathWin
+	}
+
 	activeAllGroups := allGroups
 	nextOffsetForKept := makeNextOffsetFn(activeAllGroups, window)
+	switchedToPathInPass3 := false
 
 	buildPayload := func(gs []diffFileGroup, kept int, sourceOmitted, budgetTruncated bool) map[string]any {
 		omittedFiles := countDiffOmittedFilesAfter(activeAllGroups, offset, gs, droppedHydration)
@@ -3975,30 +3996,10 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 					sort.Slice(stripped, func(i, j int) bool {
 						return stripped[i].FilePath < stripped[j].FilePath
 					})
-					pathAll := slices.Clone(allGroups)
-					sort.Slice(pathAll, func(i, j int) bool {
-						return pathAll[i].filePath < pathAll[j].filePath
-					})
-					pathWin := make([]windowGroup, 0, len(stripped))
-					strippedByPath := make(map[string]diffFileGroup, len(stripped))
-					for _, sg := range stripped {
-						strippedByPath[sg.FilePath] = sg
-					}
-					pPos := 0
-					for _, g := range pathAll {
-						gStart := pPos
-						gEnd := pPos + len(g.refs)
-						pPos = gEnd
-						if sg, ok := strippedByPath[g.filePath]; ok {
-							pathWin = append(pathWin, windowGroup{
-								group:        sg,
-								upfrontStart: gStart,
-								upfrontEnd:   gEnd,
-							})
-						}
-					}
+					pathAll, pathWin := buildPathSortedWindow(stripped)
 					activeAllGroups = pathAll
 					nextOffsetForKept = makeNextOffsetFn(activeAllGroups, pathWin)
+					switchedToPathInPass3 = true
 				}
 				searchGroups := func(src []diffFileGroup) (int, map[string]any) {
 					best := 0
@@ -4027,6 +4028,23 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 					payload = buildPayload([]diffFileGroup{}, 0, true, true)
 				}
 			}
+		}
+	}
+
+	if hint := diffContextTrimHintFromContext(ctx); hint != nil {
+		resortsToPath := !usePathOrder && orderMode == diffCursorModePath && !switchedToPathInPass3
+		var pathNext func(int) int
+		if resortsToPath {
+			pathAll, pathWin := buildPathSortedWindow(pageGroups)
+			pathNext = makeNextOffsetFn(pathAll, pathWin)
+		}
+		*hint = diffContextTrimHint{
+			populated:            true,
+			orderSig:             orderSig,
+			totalSymbols:         totalSymbols,
+			resortsToPathOnSplit: resortsToPath,
+			nextOffset:           nextOffsetForKept,
+			pathNextOffset:       pathNext,
 		}
 	}
 
