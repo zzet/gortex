@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -107,6 +108,13 @@ func (s *Server) bindOptionalContractConsumer(ctx context.Context, req mcp.CallT
 		opened = mergeContractGroupBindings(parts, &s.contractRegistries)
 	}
 	adopt(opened)
+	if fresh && s.contractSourceEditPending(repos, checkout) {
+		// The analysis is current for the inputs it can see, but an MCP edit
+		// in scope has not reached them yet: a local ACK returns before the
+		// watcher patch moves the contract inputs.
+		status.state, status.reason, status.fresh = graphview.StateBuilding, "source_edit_pending", false
+		return nil
+	}
 	if fresh {
 		status.state, status.reason, status.fresh = graphview.StateComplete, "", true
 		status.retryAfter = 0
@@ -114,6 +122,35 @@ func (s *Server) bindOptionalContractConsumer(ctx context.Context, req mcp.CallT
 	}
 	status.state, status.reason, status.fresh = graphview.StateBuilding, "contract_analysis_pending", false
 	return nil
+}
+
+// contractSourceEditPending reports whether an MCP edit admitted to one of
+// repos, on the read's own checkout (empty for the primary), has not yet
+// reported its graph publication. Until it does, the contract inputs do not
+// show the edit, so analysis of them is not fresh for the caller's edit.
+func (s *Server) contractSourceEditPending(repos []string, checkout string) bool {
+	if len(repos) == 0 {
+		return false
+	}
+	pending := false
+	s.mutationReceipts.Range(func(_, value any) bool {
+		receipt, ok := value.(*mutationReceipt)
+		if !ok || !slices.Contains(repos, receipt.repo) {
+			return true
+		}
+		if checkout == "" && receipt.checkoutScoped || checkout != "" && receipt.checkoutID != checkout {
+			return true
+		}
+		receipt.mu.RLock()
+		completed := receipt.completed
+		receipt.mu.RUnlock()
+		if !completed {
+			pending = true
+			return false
+		}
+		return true
+	})
+	return pending
 }
 
 // optionalContractCohort opens one cohort's current analysis; otherwise it
