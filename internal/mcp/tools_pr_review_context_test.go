@@ -363,7 +363,7 @@ func TestPRReviewContext_SimulateUsesOverlayCohort(t *testing.T) {
 
 	cohort := "pr-review-cohort"
 	explicit := "pr-review-explicit"
-	require.NoError(t, srv.OverlayManager().RegisterWithID(cohort, ""))
+	require.NoError(t, srv.OverlayManager().RegisterWithID("real-transport-session/"+cohort, ""))
 	require.NoError(t, srv.OverlayManager().RegisterWithID(explicit, ""))
 	ctx := WithOverlayCohortID(WithSessionID(context.Background(), "real-transport-session"), cohort)
 
@@ -379,7 +379,8 @@ func TestPRReviewContext_SimulateUsesOverlayCohort(t *testing.T) {
 	out := decodePRReview(t, callPRReviewContext(t, srv, ctx, args))
 	require.NotNil(t, out.Simulation)
 	require.True(t, out.Simulation.Ran)
-	require.Equal(t, cohort, out.Simulation.SessionID)
+	require.Equal(t, "real-transport-session/"+cohort, out.Simulation.SessionID,
+		"the cohort is namespaced under the caller's real session")
 
 	args["session_id"] = explicit
 	out = decodePRReview(t, callPRReviewContext(t, srv, ctx, args))

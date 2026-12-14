@@ -109,6 +109,18 @@ const (
 	// registered (expired, dropped, or never existed).
 	ErrCodeOverlaySessionUnknown ErrorCode = "overlay_session_unknown"
 
+	// ErrCodeOverlayCohortRequiresSession — the request named an
+	// overlay cohort (X-Gortex-Overlay-Session) without a real MCP
+	// session id to own it. Cohorts live under their session; send
+	// Mcp-Session-Id (or ?session_id=) with the header.
+	ErrCodeOverlayCohortRequiresSession ErrorCode = "overlay_cohort_requires_session"
+
+	// ErrCodeOverlayCohortSessionUnknown — the request named an overlay
+	// cohort under a session id the server does not know (never minted,
+	// expired, or ended). The request is refused and no session is
+	// created; open a new MCP session and retry with its id.
+	ErrCodeOverlayCohortSessionUnknown ErrorCode = "overlay_cohort_session_unknown"
+
 	// ErrCodeInvalidArgument — the tool args failed validation.
 	// Generic catch-all so per-tool handlers don't have to invent
 	// their own code for "you passed nonsense".

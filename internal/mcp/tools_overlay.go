@@ -83,12 +83,18 @@ func (s *Server) registerOverlayTools() {
 	s.registerOverlayBranchTools()
 }
 
-// overlaySessionID returns the calling request's overlay cohort id —
-// SessionIDFromContext by default, or the X-Gortex-Overlay-Session
-// override when one was set (see WithOverlayCohortID) — or a
-// structured MCP error result when neither is present. Used by every
-// overlay_* handler.
+// overlaySessionID returns the calling request's overlay store key —
+// SessionIDFromContext by default, or `<session-id>/<cohort>` when an
+// X-Gortex-Overlay-Session cohort was named (see WithOverlayCohortID)
+// — or an MCP error result when there is no session to own it. Used by
+// every overlay_* handler.
 func (s *Server) overlaySessionID(ctx context.Context) (string, *mcp.CallToolResult) {
+	if err := OverlayCohortError(ctx); err != nil {
+		return "", NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeOverlayCohortRequiresSession,
+			Message:   err.Error(),
+		})
+	}
 	id := OverlayCohortIDFromContext(ctx)
 	if id == "" {
 		return "", mcp.NewToolResultError("overlay tools require an MCP session — connect via the daemon or set X-Mcp-Session-Id")
