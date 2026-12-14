@@ -3039,6 +3039,9 @@ func (s *Server) handleGetCallChain(ctx context.Context, req mcp.CallToolRequest
 	var bindErr error
 	ctx, bindErr = s.bindPendingRelationReads(ctx)
 	if bindErr != nil {
+		if errors.Is(bindErr, errProjectedSourceMoved) {
+			return nil, bindErr
+		}
 		return s.metadataReadError(ctx, req, bindErr), nil
 	}
 	id, err := s.symbolIDArg(ctx, req)

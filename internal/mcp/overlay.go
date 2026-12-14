@@ -113,7 +113,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			legacy, _ := s.legacyToolName(&request)
 			// Auditing a complete-response replay does not add a data-free
 			// pending response to symbol metadata or caller traversals.
-			if callerOwnsProjectionFacts || legacy == "get_symbol" || legacy == "get_callers" {
+			if callerOwnsProjectionFacts || legacy == "get_symbol" || legacy == "get_callers" || legacy == "get_call_chain" {
 				return nil, nil
 			}
 			pending, err := s.lateStormTransitionPending(selected, request, failure)
@@ -412,7 +412,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		}
 		indexer.StampPublicationPhase(ctx, indexer.PublicationHandlerStarted)
 		projectionTool := req.Params.Name
-		if legacyName == "get_file_summary" || legacyName == "get_callers" && auditedProjectionRead {
+		if legacyName == "get_file_summary" || (legacyName == "get_callers" || legacyName == "get_call_chain") && auditedProjectionRead {
 			// The normalized facade leaf and outer final validation must own
 			// the same attempt-local facts, not two unrelated context values.
 			projectionTool = legacyName

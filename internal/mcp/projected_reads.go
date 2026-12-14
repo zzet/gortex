@@ -210,7 +210,7 @@ func (s *Server) ensureProjected(ctx context.Context, paths []string) (context.C
 	}
 	if guard, err := requestProjectionStageRefusal(ctx, projectionReadSelection); err != nil {
 		allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
-		if allowance != nil && allowance.afterFreshness && allowance.tool == "get_callers" &&
+		if allowance != nil && allowance.afterFreshness && (allowance.tool == "get_callers" || allowance.tool == "get_call_chain") &&
 			(guard == projectionOwnerAbsentBefore || guard == projectionOwnerAbsentAfter) && retryAfterCheckedProjectionChange(ctx) {
 			return ctx, errProjectedSourceMoved
 		}

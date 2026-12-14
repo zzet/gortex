@@ -183,10 +183,10 @@ func TestReadBuiltProjectionClearsAfterPublication(t *testing.T) {
 
 			// Reads at the same time, right after publication, through file
 			// and relation tools: a relation read binds every registered
-			// projection, and get_call_chain has no retry of its own. Two of
-			// them can race on the same retirement, and get_call_chain may
-			// then label its reply pending, so only refusals and rows are
-			// scored here; the sequential reads below score the label.
+			// projection, and two concurrent reads can race on the same
+			// retirement and still label a reply pending, so only refusals
+			// and rows are scored here; the sequential reads below score the
+			// label.
 			tools := []string{"get_file_summary", "get_callers", "get_call_chain", "get_file_summary", "get_callers", "get_call_chain"}
 			replies := make([]readBuiltReply, len(tools))
 			var wg sync.WaitGroup
