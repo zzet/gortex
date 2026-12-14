@@ -423,6 +423,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			defer releaseExplicitFreshness()
 		}
 		ctx = s.captureToolFreshness(ctx)
+		if legacyName == "diff_context" || req.Params.Name == "diff_context" {
+			ctx = withDiffContextTrimHint(ctx)
+		}
 		ctx = withExplicitBudget(ctx, req)
 		ctx, req = s.reserveToolFreshnessBudget(ctx, req.Params.Name, req)
 		// A fresh relation read reads only while no indexed file is half
@@ -623,8 +626,14 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if hErr == nil {
 			res = s.maybeAttachMomentumNote(ctx, req.Params.Name, res)
 			res = separateExplicitJSONDiagnostics(req, res)
-			if _, reserved := ctx.Value(toolFreshnessBudgetKey{}).(int); reserved {
-				res = fitToolFreshnessBudget(ctx, req, res)
+			fitReq := s.normalizeFacadeFitRequest(req)
+			_, reserved := ctx.Value(toolFreshnessBudgetKey{}).(toolFreshnessBudget)
+			activeView := requestViewFromContext(ctx)
+			if activeView == nil {
+				activeView = view
+			}
+			if reserved || (activeView != nil && activeView.rider != nil && isRoutedPaginatedTool(fitReq.Params.Name)) {
+				res = fitToolFreshnessBudget(ctx, fitReq, res)
 			}
 			res = fitExplicitWrappedTextBudget(ctx, req, res)
 		}
