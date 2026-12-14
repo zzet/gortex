@@ -47,10 +47,34 @@ const (
 	// FamilyInventorySeconds is how long enumerating one checkout family's
 	// worktrees took, split by whether git answered.
 	FamilyInventorySeconds = "views_family_inventory_seconds"
-	// FamilyDiscoveryLagSeconds is how long a checkout existed before a
-	// reconciliation pass first observed it — the staleness window between a
-	// worktree being created and the daemon knowing about it.
+	// FamilyDiscoveryLagSeconds is the gap between observations of a known
+	// checkout: how long a reconciliation pass found since the last one wrote
+	// it. A first sighting records nothing here; see
+	// CheckoutFirstSightingSeconds.
 	FamilyDiscoveryLagSeconds = "views_family_discovery_lag_seconds"
+
+	// First-request checkout discovery. One entry per checkout root proves a
+	// new worktree, waits for an authorized request, and allocates its
+	// identity.
+	//
+	// CheckoutObservationSeconds is how long one entry ran from its first
+	// request to its outcome.
+	CheckoutObservationSeconds = "views_checkout_observation_seconds"
+	// CheckoutObservationRestartsTotal counts entries that ended on positive
+	// invalidation and so must start over; retryable failures never count.
+	CheckoutObservationRestartsTotal = "views_checkout_observation_restarts_total"
+	// CheckoutObservationGitSpawnsTotal counts the Git processes entries
+	// started; divided by CheckoutObservationJobsTotal it is the spawn cost
+	// of one discovery.
+	CheckoutObservationGitSpawnsTotal = "views_checkout_observation_git_spawns_total"
+	// CheckoutObservationJobsTotal counts entries started.
+	CheckoutObservationJobsTotal = "views_checkout_observation_jobs_total"
+	// CheckoutObservationResumesTotal counts requests that joined an entry
+	// still in progress: discovery work continued across requests.
+	CheckoutObservationResumesTotal = "views_checkout_observation_resumes_total"
+	// CheckoutFirstSightingSeconds is how long a new worktree waited, from the
+	// first request in it, until its identity was allocated.
+	CheckoutFirstSightingSeconds = "views_checkout_first_sighting_seconds"
 	// Families is how many checkout families the last sweep reconciled.
 	Families = "views_families"
 
@@ -89,6 +113,17 @@ const (
 	MutationRouteWaitSeconds      = "views_mutation_route_wait_seconds"
 	MutationRouteWaitBucketsTotal = "views_mutation_route_wait_buckets_total"
 
+	// ReplaceWindowFileLookupTotal counts the store reads a re-index makes to
+	// learn which files its structural-replace window covers, by the site
+	// that made one. A structural batch takes them from the prior view it
+	// already loaded and makes none.
+	ReplaceWindowFileLookupTotal = "views_replace_window_file_lookup_total"
+	// FreshReadReplaceTotal counts require_fresh relation reads that met a
+	// structural-replace window over a file their answer depends on: waited
+	// for one to close, replayed an answer one voided, or refused after the
+	// replay or the wait ran out.
+	FreshReadReplaceTotal = "views_fresh_read_replace_total"
+
 	// RepositoryLaneWaitSeconds is how long a blocking admission waited for a
 	// repository's mutation lane, and RepositoryLaneHoldSeconds how long each
 	// tenant then held it, both by lane class. Their _buckets_total series are
@@ -119,6 +154,11 @@ const (
 	// CheckoutUseWritesTotal counts persisted last-use rows; writes are
 	// coalesced to at most one per checkout per minute.
 	CheckoutUseWritesTotal = "views_checkout_use_writes_total"
+	// CoordinatorCap is the live-coordinator cap the lifecycle resolved from
+	// views.max_live_coordinators or the coordinator memory budget. Read
+	// against Coordinators it is the overshoot: admission never waits for
+	// room, so a level above the cap means nothing was parkable.
+	CoordinatorCap = "views_coordinator_cap"
 
 	// GenerationPublishedTotal, GenerationSupersededTotal and
 	// GenerationRetiredTotal are the payload generation lifecycle, by who
@@ -258,6 +298,11 @@ const (
 	CheckoutSearcherInvalidatedTotal = "views_checkout_searcher_invalidated_total"
 	// CheckoutSearcherRebuildTotal breaks successful full builds down by reason.
 	CheckoutSearcherRebuildTotal = "views_checkout_searcher_rebuild_total"
+	// CheckoutSearchers is how many per-checkout trigram indexes the process
+	// holds, and CheckoutSearcherReleasesTotal how many were dropped by the
+	// idle limit or the searcher cap, by which one.
+	CheckoutSearchers             = "views_checkout_searchers"
+	CheckoutSearcherReleasesTotal = "views_checkout_searcher_releases_total"
 
 	// LSPWorkspaceTotal counts admissions to the per-checkout language-server
 	// workspace cap, by what the admission did.
@@ -417,8 +462,12 @@ const (
 )
 
 // Why a coordinator was parked: no use and no uncommitted edit for the idle
-// interval.
-const ParkReasonIdle = "idle"
+// interval, or the least recently used idle coordinator past the
+// live-coordinator cap.
+const (
+	ParkReasonIdle = "idle"
+	ParkReasonCap  = "cap"
+)
 
 // Linked-checkout contract scheduling policies: start a linked worktree's job
 // only once the daemon is idle, at most one at a time and spaced, or at once.
@@ -601,6 +650,20 @@ const (
 	RouteWaitError     = "error"
 )
 
+// Sites that read the store for a replace window's files: a single-file
+// re-index, and a delete-then-add rename batch.
+const (
+	ReplaceWindowSiteIndexFile   = "index_file"
+	ReplaceWindowSiteRenameBatch = "rename_batch"
+)
+
+// Fresh-read replace outcomes.
+const (
+	FreshReadReplaceWaited   = "waited"
+	FreshReadReplaceReplayed = "replayed"
+	FreshReadReplaceRefused  = "refused"
+)
+
 // Repository lane classes. Interactive is the point patch every primary edit
 // takes; background is every other tenant — coalesced reconciles, deferred
 // passes, topology, enrichment and janitors.
@@ -737,6 +800,11 @@ const (
 	ViewWorktree = "worktree"
 	ViewRef      = "ref"
 	ViewUnrouted = "unrouted"
+	// ViewWorktreePending is a linked worktree read answered while a checkout
+	// mutation holds the route pending: the working tree it withdrew, with the
+	// session's acknowledged edits projected on top. It is a RequestServedTotal
+	// value only; materialization still counts it as a worktree view.
+	ViewWorktreePending = "worktree_pending"
 )
 
 // Plain success/failure, for series whose only question is whether the step
@@ -744,6 +812,16 @@ const (
 const (
 	OutcomeOK    = "ok"
 	OutcomeError = "error"
+)
+
+// How a first-request discovery entry ended: an identity found, nothing to
+// discover, a stale proof, cancellation, or another error.
+const (
+	ObservationOutcomeFound    = "found"
+	ObservationOutcomeNone     = "none"
+	ObservationOutcomeStale    = "stale"
+	ObservationOutcomeCanceled = "canceled"
+	ObservationOutcomeError    = "error"
 )
 
 // Probe answer exactness.
@@ -764,6 +842,13 @@ const (
 	WorkspaceReused   = "reused"
 	WorkspaceEvicted  = "evicted"
 	WorkspaceStarved  = "starved"
+)
+
+// Checkout searcher release reasons: unused past the idle limit, or the least
+// recently used one past the searcher cap.
+const (
+	SearcherReleaseIdle = "idle"
+	SearcherReleaseCap  = "cap"
 )
 
 // ViewErrorCodes is the fallback-reason vocabulary: the stable wire codes
@@ -834,6 +919,15 @@ var catalog = map[string]spec{
 	FamilyDiscoveryLagSeconds: {kind: kindDuration},
 	Families:                  {kind: kindGauge},
 
+	CheckoutObservationSeconds: {kind: kindDuration, labels: []labelSpec{
+		{name: LabelOutcome, values: []string{ObservationOutcomeFound, ObservationOutcomeNone, ObservationOutcomeStale, ObservationOutcomeCanceled, ObservationOutcomeError}},
+	}},
+	CheckoutObservationRestartsTotal:  {kind: kindCounter},
+	CheckoutObservationGitSpawnsTotal: {kind: kindCounter},
+	CheckoutObservationJobsTotal:      {kind: kindCounter},
+	CheckoutObservationResumesTotal:   {kind: kindCounter},
+	CheckoutFirstSightingSeconds:      {kind: kindDuration},
+
 	CheckoutTransitionTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelFrom, values: checkoutStates},
 		{name: LabelTo, values: checkoutStates},
@@ -875,6 +969,12 @@ var catalog = map[string]spec{
 	}},
 	MutationRouteWaitSeconds:      {kind: kindDuration, histogram: MutationRouteWaitBucketsTotal},
 	MutationRouteWaitBucketsTotal: {kind: kindCounter, labels: []labelSpec{waitBucketLabel}},
+	ReplaceWindowFileLookupTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: "site", values: []string{ReplaceWindowSiteIndexFile, ReplaceWindowSiteRenameBatch}},
+	}},
+	FreshReadReplaceTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelOutcome, values: []string{FreshReadReplaceWaited, FreshReadReplaceReplayed, FreshReadReplaceRefused}},
+	}},
 
 	RepositoryLaneWaitSeconds:      {kind: kindDuration, labels: []labelSpec{laneClassLabel}, histogram: RepositoryLaneWaitBucketsTotal},
 	RepositoryLaneWaitBucketsTotal: {kind: kindCounter, labels: []labelSpec{laneClassLabel, waitBucketLabel}},
@@ -884,13 +984,14 @@ var catalog = map[string]spec{
 	Coordinators:                {kind: kindGauge},
 	CheckoutSearcherParkedBytes: {kind: kindGauge},
 	CoordinatorParksTotal: {kind: kindCounter, labels: []labelSpec{
-		{name: LabelReason, values: []string{ParkReasonIdle}},
+		{name: LabelReason, values: []string{ParkReasonIdle, ParkReasonCap}},
 	}},
 	CheckoutsParked:        {kind: kindGauge},
 	CheckoutUnparkedTotal:  {kind: kindCounter},
 	IdleScanRunsTotal:      {kind: kindCounter},
 	IdleScanSamplesTotal:   {kind: kindCounter},
 	CheckoutUseWritesTotal: {kind: kindCounter},
+	CoordinatorCap:         {kind: kindGauge},
 
 	GenerationPublishedTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelOwner, values: []string{OwnerCheckout, OwnerRefView}},
@@ -986,7 +1087,7 @@ var catalog = map[string]spec{
 	}},
 
 	RequestServedTotal: {kind: kindCounter, labels: []labelSpec{
-		{name: LabelKind, values: []string{ViewBase, ViewWorktree, ViewRef}},
+		{name: LabelKind, values: []string{ViewBase, ViewWorktree, ViewRef, ViewWorktreePending}},
 	}},
 	RequestFallbackTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelReason, values: ViewErrorCodes},
@@ -1011,6 +1112,10 @@ var catalog = map[string]spec{
 			CheckoutRebuildFirstUse, CheckoutRebuildCommitMoved, CheckoutRebuildCommitMovedAlias,
 			CheckoutRebuildCommitMovedLarge, CheckoutRebuildNoManifest,
 		}},
+	}},
+	CheckoutSearchers: {kind: kindGauge},
+	CheckoutSearcherReleasesTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelReason, values: []string{SearcherReleaseIdle, SearcherReleaseCap}},
 	}},
 
 	LSPWorkspaceTotal: {kind: kindCounter, labels: []labelSpec{

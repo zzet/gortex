@@ -45,6 +45,20 @@ func (s *Server) reindexIndexers() []*indexer.Indexer {
 	return out
 }
 
+// reindexSources is the server's indexers, whose replace windows a read can
+// observe, and every holder of a whole-repository re-index state.
+func (s *Server) reindexSources() ([]*indexer.Indexer, []repositoryReindexer) {
+	indexers := s.reindexIndexers()
+	var repoReindexers []repositoryReindexer
+	if s.multiIndexer != nil {
+		repoReindexers = append(repoReindexers, s.multiIndexer)
+	}
+	for _, idx := range indexers {
+		repoReindexers = append(repoReindexers, idx)
+	}
+	return indexers, repoReindexers
+}
+
 // reindexSnapshot is the sequences of every indexer's windows and of every
 // whole-repository re-index, observed while none was in flight.
 type reindexSnapshot struct {
@@ -80,14 +94,7 @@ var safeDeleteReindexWaitHook func()
 // whole-repository re-index refuses at once; an open window is waited for
 // until deadline, then refused.
 func (s *Server) quietReindexSnapshot(ctx context.Context, deadline time.Time) (reindexSnapshot, *mcp.CallToolResult, error) {
-	indexers := s.reindexIndexers()
-	var repoReindexers []repositoryReindexer
-	if s.multiIndexer != nil {
-		repoReindexers = append(repoReindexers, s.multiIndexer)
-	}
-	for _, idx := range indexers {
-		repoReindexers = append(repoReindexers, idx)
-	}
+	indexers, repoReindexers := s.reindexSources()
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	for {

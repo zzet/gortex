@@ -2,12 +2,14 @@ package mcp
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
+	"github.com/zeebo/blake3"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -51,6 +53,22 @@ func fixtureDirInRepo(t *testing.T, srv *Server) string {
 // server's indexed root and returns the absolute path. Tests register a
 // KindFile node pointing at the returned path so the engine can find and
 // parse it.
+func seedTestFileMeta(t *testing.T, store graph.Store, repoPrefix, filePath, src string) {
+	t.Helper()
+	fw, ok := store.(graph.FileMetaWriter)
+	if !ok {
+		return
+	}
+	sum := blake3.Sum256([]byte(src))
+	if err := fw.SetFileMetas(repoPrefix, []graph.FileMetaRow{{
+		FilePath:    filepath.ToSlash(filePath),
+		ContentHash: hex.EncodeToString(sum[:]),
+		Size:        len(src),
+	}}); err != nil {
+		t.Fatalf("seed file meta %q: %v", filePath, err)
+	}
+}
+
 func writeTempGoFile(t *testing.T, srv *Server, name, src string) string {
 	t.Helper()
 	dir := fixtureDirInRepo(t, srv)
@@ -58,6 +76,7 @@ func writeTempGoFile(t *testing.T, srv *Server, name, src string) string {
 	if err := os.WriteFile(abs, []byte(src), 0o644); err != nil {
 		t.Fatalf("write fixture: %v", err)
 	}
+	seedTestFileMeta(t, srv.graph, "", abs, src)
 	return abs
 }
 
@@ -100,17 +119,19 @@ func F() {
 
 func TestSearchASTUsesBoundedEnclosingProjection(t *testing.T) {
 	srv, _ := setupTestServer(t)
-	abs := writeTempGoFile(t, srv, "bounded.go", `package x
+	boundedSrc := `package x
 
 func Bounded() {
 	panic("boom")
 }
-`)
+`
+	abs := writeTempGoFile(t, srv, "bounded.go", boundedSrc)
 	quietAbs := writeTempGoFile(t, srv, "quiet.go", `package x
 
 func Quiet() {}
 `)
 	backing := graph.New()
+	seedTestFileMeta(t, backing, "", abs, boundedSrc)
 	backing.AddNode(&graph.Node{
 		ID: abs, Kind: graph.KindFile, Name: abs,
 		FilePath: abs, Language: "go", StartLine: 1, EndLine: 5,

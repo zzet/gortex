@@ -216,6 +216,28 @@ func TestSilentZeroLedgerLifecycle(t *testing.T) {
 	require.Empty(t, LoadFileIndexFailures(g, ""))
 }
 
+// TestIndexReportsDartFileTheGrammarCannotParse is the #2232 shape: a Dart
+// file whose only class sits in syntax the grammar can't parse used to index
+// with no symbols and no failure. It must land in the failure ledger, while a
+// clean sibling must not.
+func TestIndexReportsDartFileTheGrammarCannotParse(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "broken.dart"),
+		[]byte("final class X {\n  A get a => f(c;\n}\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "closed.dart"),
+		[]byte("final class Y {\n  A get a => f(c);\n}\n"), 0o644))
+
+	g := graph.New()
+	idx := newContentSourceIndexer(t, g)
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+
+	rows := LoadFileIndexFailures(g, "")
+	require.Len(t, rows, 1)
+	require.Equal(t, "broken.dart", filepath.Base(rows[0].Path))
+	require.Contains(t, rows[0].Error, "no symbols")
+}
+
 // TestSilentZeroExtraction pins the detector: only a partial-health file
 // node with zero symbols counts — a legitimate empty file and a healthy
 // result must both stay out of the ledger.
