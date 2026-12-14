@@ -99,6 +99,7 @@ func seedMutationFoldCap(t *testing.T, f *realCheckoutMutationFixture) store_sql
 // The production three-second fold budget is unchanged.
 func TestDefaultWorktreeMutationWaitingForRouteDoesNotBlockRequiredFold(t *testing.T) {
 	t.Setenv("GORTEX_TOOLS", "facade-v1")
+	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
 	f := newRealCheckoutMutationFixtureWithSetup(t, nil, func(_ *indexer.CheckoutLifecycle, worktree string) {
 		// These real files enter the initial accepted dirty census. Later
 		// one-file edits leave them unchanged; no catalog/manifest is seeded.
@@ -203,9 +204,15 @@ func TestDefaultWorktreeMutationWaitingForRouteDoesNotBlockRequiredFold(t *testi
 		defer close(secondFinished)
 		req := mcplib.CallToolRequest{}
 		req.Params.Name, req.Params.Arguments = "edit", map[string]any{
-			"operation": "symbol", "target": map[string]any{"symbol": "repo/edit.go::FoldFirst"},
-			"match": "func FoldFirst() {}", "replacement": "func FoldSecond() {}",
-			"require_complete": true,
+			"operation": "batch",
+			"changes": []any{
+				map[string]any{
+					"op":         "edit_file",
+					"path":       "repo/edit.go",
+					"old_string": "func FoldFirst() {}",
+					"new_string": "func FoldSecond() {}",
+				},
+			},
 		}
 		result, callErr := tool.Handler(secondCtx, req)
 		if callErr != nil {
@@ -257,7 +264,7 @@ func TestDefaultWorktreeMutationWaitingForRouteDoesNotBlockRequiredFold(t *testi
 	select {
 	case second := <-secondDone:
 		lifecycleResultPayload(t, second)
-		f.awaitMutation(t, f.worktree, second)
+		awaitWorktreeBatch(t, f, f.worktree, f.worktree, second)
 	case <-secondCtx.Done():
 		t.Fatal("second default mutation did not finish inside its original deadline")
 	}

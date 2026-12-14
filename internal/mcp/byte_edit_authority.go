@@ -44,11 +44,10 @@ func (s *Server) byteEditRequest(req *mcp.CallToolRequest, freshness requestFres
 		if err != nil {
 			return nil, false
 		}
-		filePart, localPart, ok := strings.Cut(id, "::")
-		if !ok || filePart == "" || localPart == "" || len(filePart) > 4096 || strings.ContainsAny(filePart, "\x00*?\n\r") {
+		filePart, diskFile, _, localPart, ok := parsePhysicalSymbolID(id)
+		if !ok || len(filePart) > 4096 || strings.ContainsAny(filePart, "\x00*?\n\r") {
 			return nil, false
 		}
-		diskFile, _ := splitVirtualSymbolScope(filePart)
 		slash := filepath.ToSlash(diskFile)
 		candidate := slash
 		if !filepath.IsAbs(diskFile) && s.multiIndexer != nil {
@@ -96,6 +95,18 @@ func (s *Server) byteEditRequest(req *mcp.CallToolRequest, freshness requestFres
 	return &lowered, true
 }
 
+func parsePhysicalSymbolID(rawID string) (filePart, diskFile, virtualScope, localPart string, ok bool) {
+	filePart, localPart, ok = strings.Cut(rawID, "::")
+	if !ok || filePart == "" || localPart == "" {
+		return "", "", "", "", false
+	}
+	diskFile, virtualScope = splitVirtualSymbolScope(filePart)
+	if diskFile == "" {
+		return "", "", "", "", false
+	}
+	return filePart, diskFile, virtualScope, localPart, true
+}
+
 func newPhysicalSourceView(
 	selector graphview.Selector,
 	control *checkoutControlScope,
@@ -118,8 +129,30 @@ func newPhysicalSourceView(
 		sourceRepoPrefix:          control.RepoPrefix,
 		sourceGraphPending:        graphPending,
 		sourceDryRun:              dryRun,
+		physicalEditAuthority:     true,
 		declared:                  graphview.Completeness{graphview.CapSourceSnapshot: graphview.StateComplete},
 	}
+}
+
+func openPhysicalSourceView(
+	selector graphview.Selector,
+	control *checkoutControlScope,
+	graphPending bool,
+	dryRun bool,
+) (*requestView, error) {
+	root := control.Checkout.RootPath
+	info, err := indexer.SourceRootFileInfo(root)
+	if err != nil || !info.IsDir() {
+		if err == nil {
+			err = fmt.Errorf("%s: checkout root is unavailable", graphview.CodeViewReadOnly)
+		}
+		return nil, err
+	}
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, err
+	}
+	return newPhysicalSourceView(selector, control, info, resolved, graphPending, dryRun), nil
 }
 
 // prepareByteEditAuthority runs after all tool/session/repository-scope gates,
@@ -185,30 +218,24 @@ func (s *Server) prepareByteEditAuthority(ctx context.Context, req *mcp.CallTool
 			return ctx, nil, noop, mcp.NewToolResultError(fmt.Sprintf(
 				"%s: checkout identity or availability changed", graphview.CodeViewReadOnly))
 		}
-		info, err := indexer.SourceRootFileInfo(root)
-		if err != nil || !info.IsDir() {
-			if err == nil {
-				err = fmt.Errorf("%s: checkout root is unavailable", graphview.CodeViewReadOnly)
-			}
+		graphPending := control.Route == nil || !graphview.RouteReady(*control.Route)
+		view, err := openPhysicalSourceView(selector, control, graphPending, true)
+		if err != nil {
 			return ctx, nil, noop, mcp.NewToolResultError(err.Error())
 		}
 		stored, hasEvidence, err := s.materializer.Catalog.GetCheckoutPathEvidence(ctx, control.Checkout.CheckoutID)
 		if err != nil {
+			view.close()
 			return ctx, nil, noop, mcp.NewToolResultError(err.Error())
 		}
 		if hasEvidence && stored.RootPathIdentity != "" {
 			ev := gitstate.SamplePathEvidence(root)
 			if !ev.RootExists || (ev.RootIdentity != "" && ev.RootIdentity != stored.RootPathIdentity) {
+				view.close()
 				return ctx, nil, noop, mcp.NewToolResultError(fmt.Sprintf(
 					"%s: checkout root was replaced", graphview.CodeViewReadOnly))
 			}
 		}
-		resolved, err := filepath.EvalSymlinks(root)
-		if err != nil {
-			return ctx, nil, noop, mcp.NewToolResultError(err.Error())
-		}
-		graphPending := control.Route == nil || !graphview.RouteReady(*control.Route)
-		view := newPhysicalSourceView(selector, control, info, resolved, graphPending, true)
 		ctx = withRequestView(ctx, view)
 		ctx = withCheckoutControl(ctx, control)
 		if snapshot != nil {
@@ -235,6 +262,9 @@ func (s *Server) prepareByteEditAuthority(ctx context.Context, req *mcp.CallTool
 		if rawID, idErr := lowered.RequireString("id"); idErr == nil && rawID != "" {
 			preverified = s.preverifyPhysicalEditSymbol(ctx, selector, control, rawID)
 		}
+		if s.physicalSymbolAfterPreverify != nil {
+			s.physicalSymbolAfterPreverify()
+		}
 	}
 
 	mutation, err := s.lifecycle.BeginCheckoutPhysicalMutation(ctx, control.Checkout.CheckoutID, root, control.Checkout.Incarnation)
@@ -246,17 +276,11 @@ func (s *Server) prepareByteEditAuthority(ctx context.Context, req *mcp.CallTool
 		message := fmt.Sprintf("%s: physical mutation admission refused; no files were changed: %v", graphview.CodeViewReadOnly, err)
 		return ctx, nil, noop, mcp.NewToolResultError(checkoutMutationRecoveryMessage(message, err, nativeAllowed))
 	}
-	info, err := indexer.SourceRootFileInfo(root)
+	view, err := openPhysicalSourceView(selector, control, true, false)
 	if err != nil {
 		mutation.Close()
 		return ctx, nil, noop, mcp.NewToolResultError(err.Error())
 	}
-	resolved, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		mutation.Close()
-		return ctx, nil, noop, mcp.NewToolResultError(err.Error())
-	}
-	view := newPhysicalSourceView(selector, control, info, resolved, true, false)
 	ctx = withRequestView(ctx, view)
 	ctx = withCheckoutMutation(ctx, mutation, root)
 	// byteEditRequest admits only top-level single-file edit/write/symbol shapes.

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1344,7 +1345,11 @@ func TestSymbolEditRetiredRouteAndOverlayRemainRefused(t *testing.T) {
 }
 
 func TestSymbolEditPreverifiedCacheInvalidation(t *testing.T) {
-	f := newRealCheckoutMutationFixture(t)
+	gate := indexer.NewViewBuildGate()
+	gate.Open()
+	f := newRealCheckoutMutationFixtureWithSetup(t, nil, func(l *indexer.CheckoutLifecycle, _ string) {
+		l.SetBuildGate(gate)
+	})
 	editPath := filepath.Join(f.worktree, "edit.go")
 	original, err := os.ReadFile(editPath)
 	require.NoError(t, err)
@@ -1356,72 +1361,145 @@ func TestSymbolEditPreverifiedCacheInvalidation(t *testing.T) {
 	req.Params.Arguments = map[string]any{
 		"id":         "repo/edit.go::New",
 		"old_source": "func New() {}",
-		"new_source": "func PreverifiedFallback() {}",
+		"new_source": "func NewStage1() {}",
 		"format":     "json",
 	}
 	control, err := f.srv.resolveCheckoutControlScope(ctx, selector, &req)
 	require.NoError(t, err)
 	require.NotNil(t, control)
 
+	// 1. Unit matches checks: exact target + bytes hit; byte drift or mismatched canonicalID miss.
 	pre := f.srv.preverifyPhysicalEditSymbol(ctx, selector, control, "repo/edit.go::New")
 	require.NotNil(t, pre)
 	require.NotNil(t, pre.verified.node)
 	require.Equal(t, "repo/edit.go::New", pre.target.canonicalID)
+	require.True(t, pre.matches(pre.target, original))
 
-	info, err := indexer.SourceRootFileInfo(f.worktree)
-	require.NoError(t, err)
-	resolved, err := filepath.EvalSymlinks(f.worktree)
-	require.NoError(t, err)
-	view := newPhysicalSourceView(selector, control, info, resolved, true, false)
-
-	// Exact bytes, checkout incarnation, target, and pending entry hit the cache.
-	require.True(t, pre.matches(view, "repo/edit.go::New", pre.target, original))
-
-	// Disk byte drift invalidates the cache.
 	drifted := append(append([]byte(nil), original...), []byte("\n// drift\n")...)
-	require.False(t, pre.matches(view, "repo/edit.go::New", pre.target, drifted))
+	require.False(t, pre.matches(pre.target, drifted))
 
-	// Checkout incarnation or rawID mismatch invalidates the cache.
-	badInc := newPhysicalSourceView(selector, control, info, resolved, true, false)
-	badInc.sourceCheckoutIncarnation = "other-incarnation"
-	require.False(t, pre.matches(badInc, "repo/edit.go::New", pre.target, original))
-	require.False(t, pre.matches(view, "edit.go::New", pre.target, original))
+	otherTarget := pre.target
+	otherTarget.canonicalID = "repo/edit.go::Other"
+	require.False(t, pre.matches(otherTarget, original))
 
-	// A -> B -> A projection swap invalidates the cache even when bytes match original.
-	editRes := f.edit(t, f.worktree, map[string]any{
-		"path":       "repo/edit.go",
-		"old_string": "func New() {}",
-		"new_string": "func TempSwap() {}",
+	// 2. End-to-end cache-hit proof across Stage 1, Stage 2, and Stage 3.
+	var cacheHits atomic.Int32
+	f.srv.physicalSymbolCacheHit = func() { cacheHits.Add(1) }
+	t.Cleanup(func() {
+		f.srv.physicalSymbolCacheHit = nil
+		f.srv.physicalSymbolAfterPreverify = nil
 	})
-	require.False(t, editRes.IsError, viewResultText(t, editRes))
-	require.NoError(t, os.WriteFile(editPath, original, 0o644))
-	require.False(t, pre.matches(view, "repo/edit.go::New", pre.target, original))
 
-	// Injecting a stale pre-verified snapshot (bad span + outdated pendingEntry)
-	// after prepareByteEditAuthority must be rejected by pre.matches under lock,
-	// falling back to verifyPhysicalEditSymbol and landing the edit at the true line.
-	stale := *pre
-	stale.verified.startLine = 99
-	stale.verified.endLine = 99
-	editReq := mcplib.CallToolRequest{}
-	editReq.Params.Name = "edit_symbol"
-	editReq.Params.Arguments = map[string]any{
+	releaseGate, err := gate.Acquire(t.Context(), indexer.ViewBuildInteractive)
+	require.NoError(t, err)
+	releaseGate = sync.OnceFunc(releaseGate)
+	t.Cleanup(releaseGate)
+
+	// Stage 1 hit: unchanged indexed FileMetaRow.
+	cacheHits.Store(0)
+	stage1Res := f.editSymbol(t, f.worktree, "preverify-cache", map[string]any{
 		"id":         "repo/edit.go::New",
 		"old_source": "func New() {}",
-		"new_source": "func PreverifiedFallback() {}",
+		"new_source": "func NewStage1() {}",
 		"format":     "json",
+	})
+	require.False(t, stage1Res.IsError, viewResultText(t, stage1Res))
+	require.Equal(t, int32(1), cacheHits.Load(), "Stage 1 pre-verified span must hit under path lock")
+	got1, err := os.ReadFile(editPath)
+	require.NoError(t, err)
+	require.Contains(t, string(got1), "func NewStage1() {}")
+	require.NotNil(t, liveEntry(pendingFileProjections, editPath))
+
+	// Stage 2 hit: live pending projection while withdrawn Stage 1 route is checked.
+	cacheHits.Store(0)
+	stage2Res := f.editSymbol(t, f.worktree, "preverify-cache", map[string]any{
+		"id":         "repo/edit.go::NewStage1",
+		"old_source": "func NewStage1() {}",
+		"new_source": "func NewStage2() {}",
+		"format":     "json",
+	})
+	require.False(t, stage2Res.IsError, viewResultText(t, stage2Res))
+	require.Equal(t, int32(1), cacheHits.Load(), "Stage 2 pre-verified pending projection span must hit under path lock")
+	got2, err := os.ReadFile(editPath)
+	require.NoError(t, err)
+	require.Contains(t, string(got2), "func NewStage2() {}")
+
+	// Stage 3 hit: settle publication, then drift bytes on disk away from both FileMetaRow and pending projections.
+	releaseGate()
+	f.awaitMutation(t, f.worktree, stage2Res)
+	cur2, err := os.ReadFile(editPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(editPath, append([]byte("// external stage3 drift 1\n// external stage3 drift 2\n"), cur2...), 0o644))
+
+	cacheHits.Store(0)
+	stage3Res := f.editSymbol(t, f.worktree, "preverify-cache", map[string]any{
+		"id":         "repo/edit.go::NewStage2",
+		"old_source": "func NewStage2() {}",
+		"new_source": "func NewStage3() {}",
+		"format":     "json",
+	})
+	require.False(t, stage3Res.IsError, viewResultText(t, stage3Res))
+	require.Equal(t, int32(1), cacheHits.Load(), "Stage 3 pre-verified extracted span must hit under path lock")
+	got3, err := os.ReadFile(editPath)
+	require.NoError(t, err)
+	require.Contains(t, string(got3), "func NewStage3() {}")
+	f.awaitMutation(t, f.worktree, stage3Res)
+
+	// 3. End-to-end concurrent file drift between preverifyPhysicalEditSymbol and BeginCheckoutPhysicalMutation.
+	var driftFired atomic.Bool
+	f.srv.physicalSymbolAfterPreverify = func() {
+		if driftFired.CompareAndSwap(false, true) {
+			cur, readErr := os.ReadFile(editPath)
+			require.NoError(t, readErr)
+			require.NoError(t, os.WriteFile(editPath, append([]byte("// concurrent header 1\n// concurrent header 2\n"), cur...), 0o644))
+		}
 	}
-	byteCtx, byteView, releaseByte, refusal := f.srv.prepareByteEditAuthority(ctx, &editReq, selector, requestFreshness{}, capabilityRequest{})
-	require.Nil(t, refusal)
-	require.NotNil(t, byteView)
-	defer releaseByte()
-	defer byteView.close()
-	res, err := f.srv.handleEditSymbol(withPreverifiedPhysicalSymbol(byteCtx, &stale), editReq)
+	cacheHits.Store(0)
+	shiftRes := f.editSymbol(t, f.worktree, "preverify-cache", map[string]any{
+		"id":         "repo/edit.go::NewStage3",
+		"old_source": "func NewStage3() {}",
+		"new_source": "func NewShifted() {}",
+		"format":     "json",
+	})
+	f.srv.physicalSymbolAfterPreverify = nil
+	require.True(t, driftFired.Load())
+	require.False(t, shiftRes.IsError, viewResultText(t, shiftRes))
+	require.Zero(t, cacheHits.Load(), "stale pre-verified span must be rejected after concurrent byte drift")
+	gotShift, err := os.ReadFile(editPath)
 	require.NoError(t, err)
-	require.NotNil(t, res)
-	require.False(t, res.IsError, viewResultText(t, res))
-	after, err := os.ReadFile(editPath)
+	require.Contains(t, string(gotShift), "// concurrent header 1\n// concurrent header 2\n")
+	require.Contains(t, string(gotShift), "func NewShifted() {}")
+	require.NotContains(t, string(gotShift), "func NewStage3() {}")
+	f.awaitMutation(t, f.worktree, shiftRes)
+
+	// 4. End-to-end checkout root replacement between preverifyPhysicalEditSymbol and BeginCheckoutPhysicalMutation.
+	beforeReplace, err := os.ReadFile(editPath)
 	require.NoError(t, err)
-	require.Contains(t, string(after), "func PreverifiedFallback() {}")
-	require.False(t, stale.matches(view, "repo/edit.go::New", pre.target, after))
+	var replaceFired atomic.Bool
+	f.srv.physicalSymbolAfterPreverify = func() {
+		if replaceFired.CompareAndSwap(false, true) {
+			ev, found, evErr := f.store.Catalog().GetCheckoutPathEvidence(t.Context(), f.checkoutID)
+			require.NoError(t, evErr)
+			if !found {
+				ev = store_sqlite.CheckoutPathEvidence{CheckoutID: f.checkoutID}
+			}
+			ev.RootPathIdentity = "replaced-between-preverify-and-begin"
+			require.NoError(t, f.store.Catalog().UpsertCheckoutPathEvidence(t.Context(), ev))
+		}
+	}
+	cacheHits.Store(0)
+	replaceRes := f.editSymbol(t, f.worktree, "preverify-cache", map[string]any{
+		"id":         "repo/edit.go::NewShifted",
+		"old_source": "func NewShifted() {}",
+		"new_source": "func MustNotLand() {}",
+		"format":     "json",
+	})
+	f.srv.physicalSymbolAfterPreverify = nil
+	require.True(t, replaceFired.Load())
+	require.True(t, replaceRes.IsError)
+	require.Contains(t, viewResultText(t, replaceRes), graphview.CodeViewReadOnly)
+	require.Zero(t, cacheHits.Load())
+	afterReplace, err := os.ReadFile(editPath)
+	require.NoError(t, err)
+	require.Equal(t, beforeReplace, afterReplace)
 }

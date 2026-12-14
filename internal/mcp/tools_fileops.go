@@ -1200,8 +1200,8 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 		kind:       sourceWrite,
 		projection: prepared,
 		beforeImage: targetBeforeImage{
-			mode:        beforeImageSHA,
-			sha:         gitBlobSHA(content),
+			mode:        beforeImageBytes,
+			raw:         content,
 			fromBaseSHA: baseSHA != "",
 		},
 	})
@@ -1392,8 +1392,8 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 	beforeImage := targetBeforeImage{mode: beforeImageAbsent}
 	if fileExists {
 		beforeImage = targetBeforeImage{
-			mode:        beforeImageSHA,
-			sha:         gitBlobSHA(priorContent),
+			mode:        beforeImageBytes,
+			raw:         priorContent,
 			fromBaseSHA: baseSHA != "",
 		}
 	}

@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/zeebo/blake3"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -31,26 +30,23 @@ type physicalSymbolTarget struct {
 }
 
 type physicalSymbolResolution struct {
-	node          *graph.Node
-	startLine     int
-	endLine       int
-	pendingResult *mcp.CallToolResult
+	node           *graph.Node
+	startLine      int
+	endLine        int
+	pendingReceipt string
 }
 
 type preverifiedPhysicalSymbolKey struct{}
 
-// preverifiedPhysicalSymbol holds a read-only Stage 1/2 verification snapshot
-// computed before BeginCheckoutPhysicalMutation acquires checkout-wide cycleMu,
-// allowing concurrent edit_symbol calls on different files to verify in parallel
-// and reuse the span under acquireMutationPath when bytes and pending state match.
+// preverifiedPhysicalSymbol holds a read-only Stage 1/2/3 verification
+// success computed before BeginCheckoutPhysicalMutation acquires
+// checkout-wide cycleMu. A cached success depends only on target identity
+// and bytes; refusals are never cached, and BeginCheckoutPhysicalMutation
+// enforces checkout identity and incarnation under cycleMu.
 type preverifiedPhysicalSymbol struct {
-	rawID        string
-	root         string
-	incarnation  string
-	target       physicalSymbolTarget
-	contentHash  [32]byte
-	pendingEntry *projectionEntry
-	verified     physicalSymbolResolution
+	target      physicalSymbolTarget
+	contentHash [32]byte
+	verified    physicalSymbolResolution
 }
 
 func withPreverifiedPhysicalSymbol(ctx context.Context, pre *preverifiedPhysicalSymbol) context.Context {
@@ -65,17 +61,11 @@ func preverifiedPhysicalSymbolFromContext(ctx context.Context) *preverifiedPhysi
 	return pre
 }
 
-func (p *preverifiedPhysicalSymbol) matches(view *requestView, rawID string, target physicalSymbolTarget, content []byte) bool {
-	if p == nil || view == nil || p.verified.node == nil || p.verified.pendingResult != nil {
-		return false
-	}
-	if p.rawID != rawID || p.root != view.viewRoot || p.incarnation != view.sourceCheckoutIncarnation {
+func (p *preverifiedPhysicalSymbol) matches(target physicalSymbolTarget, content []byte) bool {
+	if p == nil || p.verified.node == nil || p.verified.pendingReceipt != "" {
 		return false
 	}
 	if p.target.absPath != target.absPath || p.target.canonicalID != target.canonicalID || p.target.graphPath != target.graphPath {
-		return false
-	}
-	if pendingFileProjections.snap.Load().entries[pathkey.MutationKey(target.absPath)] != p.pendingEntry {
 		return false
 	}
 	return blake3.Sum256(content) == p.contentHash
@@ -148,12 +138,8 @@ func (s *Server) resolvePhysicalSymbolPath(ctx context.Context, view *requestVie
 	if view == nil || view.viewRoot == "" {
 		return physicalSymbolTarget{}, fmt.Errorf("checkout mutation requires a selected working copy")
 	}
-	filePart, localPart, ok := strings.Cut(rawID, "::")
-	if !ok || filePart == "" || localPart == "" {
-		return physicalSymbolTarget{}, errPhysicalSymbolNotFound
-	}
-	diskFile, virtualScope := splitVirtualSymbolScope(filePart)
-	if diskFile == "" {
+	_, diskFile, virtualScope, localPart, ok := parsePhysicalSymbolID(rawID)
+	if !ok {
 		return physicalSymbolTarget{}, errPhysicalSymbolNotFound
 	}
 	targetPath := diskFile
@@ -220,14 +206,18 @@ func matCoversFileImmutable(mat *graphview.RepoView, graphPath string) bool {
 	return false
 }
 
-func (s *Server) openCheckoutVerificationView(ctx context.Context, view *requestView) (*graphview.RepoView, func()) {
+func (s *Server) openCheckoutVerificationView(ctx context.Context, view *requestView) (*graphview.RepoView, bool, func()) {
 	noop := func() {}
 	if s == nil || s.materializer == nil || s.materializer.Catalog == nil || view == nil || view.rider == nil || view.rider.CheckoutID == "" {
-		return nil, noop
+		return nil, false, noop
 	}
 	route, found, err := s.materializer.Catalog.GetCheckoutRoute(ctx, view.rider.CheckoutID)
-	if err != nil || !found {
-		return nil, noop
+	if err != nil {
+		return nil, false, noop
+	}
+	noPublishedGen := !found || (route.CommitGenerationID == 0 && route.DirtyGenerationID == 0)
+	if !found {
+		return nil, noPublishedGen, noop
 	}
 	var mat *graphview.RepoView
 	switch {
@@ -254,13 +244,13 @@ func (s *Server) openCheckoutVerificationView(ctx context.Context, view *request
 		}
 	}
 	if mat == nil {
-		return nil, noop
+		return nil, noPublishedGen, noop
 	}
 	var basePin *graphview.BasePin
 	if s.materializer.Leases != nil && mat.ComposesBaseCorpus() {
 		basePin = s.materializer.Leases.AcquireBaseCorpus(mat.ID.RepoPrefix)
 	}
-	return mat, func() {
+	return mat, noPublishedGen, func() {
 		mat.Close()
 		basePin.Release()
 	}
@@ -647,19 +637,20 @@ func (s *Server) physicalPendingReceipt(ctx context.Context, probe *graph.Node, 
 
 func (s *Server) physicalAmbiguityResult(ctx context.Context, probe *graph.Node, absPath string, entry *projectionEntry, canonicalID string) (physicalSymbolResolution, error) {
 	if receipt := s.physicalPendingReceipt(ctx, probe, absPath, entry); receipt != "" {
-		return physicalSymbolResolution{pendingResult: symbolEditPendingResult(canonicalID, receipt)}, nil
+		return physicalSymbolResolution{pendingReceipt: receipt}, nil
 	}
 	return physicalSymbolResolution{}, fmt.Errorf("%w: %s", errSymbolAmbiguous, canonicalID)
 }
 
 type indexedVerificationState struct {
-	resolved     physicalSymbolResolution
-	stage        int // 1 = Stage 1 mat+FileMetaRow, 2 = Stage 2 pending projection, 0 = needs Stage 3
-	base         string
-	positional   bool
-	hadPriorNode bool
-	priorMulti   bool
-	matMatched   bool
+	resolved      physicalSymbolResolution
+	stage         int // 1 = Stage 1 mat+FileMetaRow, 2 = Stage 2 pending projection, 0 = needs Stage 3
+	stage1Checked bool
+	base          string
+	positional    bool
+	hadPriorNode  bool
+	priorMulti    bool
+	matMatched    bool
 }
 
 // verifyPhysicalEditSymbolIndexed executes read-only Stage 1 (active/withdrawn
@@ -676,8 +667,12 @@ func (s *Server) verifyPhysicalEditSymbolIndexed(ctx context.Context, view *requ
 	probe := physicalScopeNode(target)
 
 	// Stage 1: Active or withdrawn checkout view + cryptographic FileMetaRow proof.
-	mat, closeMat := s.openCheckoutVerificationView(ctx, view)
+	// stage1Checked proves priorMulti and hadPriorNode were evaluated against
+	// Stage 1 (or no published generation existed for the checkout), preventing
+	// pre-lock Stage 2/3 caching when an existing Stage 1 view was transiently unavailable.
+	mat, noPublishedGen, closeMat := s.openCheckoutVerificationView(ctx, view)
 	defer closeMat()
+	state.stage1Checked = noPublishedGen
 	if validate, immutable, ok := s.beginMatFileRead(ctx, mat, target.owner, target.graphPath); ok {
 		metaKey := graph.ConstantFileKey{RepoPrefix: target.owner.RepoPrefix(), FilePath: target.graphPath}
 		firstRows, firstOK := readSelectedReviewFileVersions(ctx, mat.Reader, []graph.ConstantFileKey{metaKey})
@@ -702,6 +697,7 @@ func (s *Server) verifyPhysicalEditSymbolIndexed(ctx context.Context, view *requ
 			metaStable = lastOK && firstRows[metaKey] == lastRows[metaKey]
 		}
 		if validate() {
+			state.stage1Checked = true
 			if matScan.resolvedBase != "" {
 				state.base = matScan.resolvedBase
 				state.positional = state.positional || state.base != target.localPart
@@ -811,77 +807,37 @@ func (s *Server) verifyUnpublishedPhysicalSymbol(
 	return finishPhysicalSymbol(target, scan.firstExact, lineCount)
 }
 
-// preverifyPhysicalEditSymbol speculatively runs read-only Stage 1/2
-// verification before BeginCheckoutPhysicalMutation acquires checkout-wide
-// cycleMu. It never refuses or mutates state; any miss or error returns nil so
-// the authoritative under-lock path runs normally.
-func (s *Server) preverifyPhysicalEditSymbol(ctx context.Context, selector graphview.Selector, control *checkoutControlScope, rawID string) *preverifiedPhysicalSymbol {
-	if s == nil || control == nil || rawID == "" {
-		return nil
+func (s *Server) verifyPhysicalEditSymbolExtracted(
+	ctx context.Context,
+	target physicalSymbolTarget,
+	content []byte,
+	lineCount int,
+	state indexedVerificationState,
+	observeParseLap bool,
+) (physicalSymbolResolution, error) {
+	if state.stage != 0 {
+		return state.resolved, nil
 	}
-	root := control.Checkout.RootPath
-	info, err := indexer.SourceRootFileInfo(root)
-	if err != nil || !info.IsDir() {
-		return nil
-	}
-	resolved, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return nil
-	}
-	preView := newPhysicalSourceView(selector, control, info, resolved, true, false)
-	preCtx := withRequestView(ctx, preView)
-	target, err := s.resolvePhysicalSymbolPath(preCtx, preView, rawID)
-	if err != nil {
-		return nil
-	}
-	content, err := s.readFileWithinRepo(preCtx, target.absPath)
-	if err != nil || indexer.LooksUTF16Source(content) {
-		return nil
-	}
-	key := pathkey.MutationKey(target.absPath)
-	entry := pendingFileProjections.snap.Load().entries[key]
-	lineCount := bytes.Count(content, []byte{'\n'}) + 1
-	state, err := s.verifyPhysicalEditSymbolIndexed(preCtx, preView, target, content, lineCount)
-	if err != nil || (state.stage != 1 && state.stage != 2) || state.resolved.node == nil || state.resolved.pendingResult != nil {
-		return nil
-	}
-	if pendingFileProjections.snap.Load().entries[key] != entry {
-		return nil
-	}
-	return &preverifiedPhysicalSymbol{
-		rawID:        rawID,
-		root:         root,
-		incarnation:  control.Checkout.Incarnation,
-		target:       target,
-		contentHash:  blake3.Sum256(content),
-		pendingEntry: entry,
-		verified:     state.resolved,
-	}
-}
-
-func (s *Server) verifyPhysicalEditSymbol(ctx context.Context, view *requestView, target physicalSymbolTarget, content []byte) (physicalSymbolResolution, error) {
-	key := pathkey.MutationKey(target.absPath)
-	if !mutationPathAdmitted(ctx, key) {
-		return physicalSymbolResolution{}, fmt.Errorf("%w: symbol path is not held", errMutationNotApplied)
-	}
-	lineCount := bytes.Count(content, []byte{'\n'}) + 1
 	extractIDPrefix := target.rel + target.virtualScope
 	extractExactID := extractIDPrefix + "::" + target.localPart
 	probe := physicalScopeNode(target)
 
-	state, err := s.verifyPhysicalEditSymbolIndexed(ctx, view, target, content, lineCount)
-	if err != nil || state.stage != 0 {
-		return state.resolved, err
-	}
-
 	// Stage 3: Direct coordinate-stable single-file extraction.
-	s.noteAcknowledgementParser(ctx, "source_extraction_for_symbol_location")
-	parseLap := s.beginAcknowledgementLap(ctx, editAckParseGate)
+	// Pre-lock verification passes observeParseLap=false because middleware wall
+	// time before leafStarted is already billed to Middleware; starting a leaf
+	// editAckParseGate lap there would double-count SubtotalMS.
+	var parseLap editAcknowledgementLap
+	if observeParseLap {
+		s.noteAcknowledgementParser(ctx, "source_extraction_for_symbol_location")
+		parseLap = s.beginAcknowledgementLap(ctx, editAckParseGate)
+	}
 	extracted, err := target.owner.ExtractSource(ctx, target.rel, content)
-	parseLap.finish()
+	if observeParseLap {
+		parseLap.finish()
+	}
 	if err != nil {
 		if receipt := s.physicalPendingReceipt(ctx, probe, target.absPath, nil); receipt != "" {
-			return physicalSymbolResolution{pendingResult: symbolEditPendingResult(target.canonicalID, receipt)}, nil
+			return physicalSymbolResolution{pendingReceipt: receipt}, nil
 		}
 		return physicalSymbolResolution{}, fmt.Errorf("locate %s in the current file: %w", target.canonicalID, err)
 	}
@@ -898,4 +854,69 @@ func (s *Server) verifyPhysicalEditSymbol(ctx context.Context, view *requestView
 		return finishPhysicalSymbol(target, curScan.firstExact, lineCount)
 	}
 	return s.verifyUnpublishedPhysicalSymbol(ctx, probe, target, curScan, nil, state, lineCount)
+}
+
+// preverifyPhysicalEditSymbol speculatively runs read-only Stage 1/2/3
+// verification before BeginCheckoutPhysicalMutation acquires checkout-wide
+// cycleMu. It never refuses or mutates state; any miss or error returns nil so
+// the authoritative under-lock path runs normally.
+func (s *Server) preverifyPhysicalEditSymbol(ctx context.Context, selector graphview.Selector, control *checkoutControlScope, rawID string) *preverifiedPhysicalSymbol {
+	if s == nil || control == nil || rawID == "" {
+		return nil
+	}
+	preView, err := openPhysicalSourceView(selector, control, true, false)
+	if err != nil {
+		return nil
+	}
+	defer preView.close()
+	preCtx := withRequestView(ctx, preView)
+	target, err := s.resolvePhysicalSymbolPath(preCtx, preView, rawID)
+	if err != nil {
+		return nil
+	}
+	content, err := s.readFileWithinRepo(preCtx, target.absPath)
+	if err != nil || indexer.LooksUTF16Source(content) {
+		return nil
+	}
+	lineCount := bytes.Count(content, []byte{'\n'}) + 1
+	state, err := s.verifyPhysicalEditSymbolIndexed(preCtx, preView, target, content, lineCount)
+	if err != nil {
+		return nil
+	}
+	var resolved physicalSymbolResolution
+	switch {
+	case state.stage == 1:
+		resolved = state.resolved
+	case state.stage == 2 && state.stage1Checked:
+		resolved = state.resolved
+	case state.stage == 0 && state.stage1Checked:
+		res, extractErr := s.verifyPhysicalEditSymbolExtracted(preCtx, target, content, lineCount, state, false)
+		if extractErr != nil {
+			return nil
+		}
+		resolved = res
+	default:
+		return nil
+	}
+	if resolved.node == nil || resolved.pendingReceipt != "" {
+		return nil
+	}
+	return &preverifiedPhysicalSymbol{
+		target:      target,
+		contentHash: blake3.Sum256(content),
+		verified:    resolved,
+	}
+}
+
+func (s *Server) verifyPhysicalEditSymbol(ctx context.Context, view *requestView, target physicalSymbolTarget, content []byte) (physicalSymbolResolution, error) {
+	key := pathkey.MutationKey(target.absPath)
+	if !mutationPathAdmitted(ctx, key) {
+		return physicalSymbolResolution{}, fmt.Errorf("%w: symbol path is not held", errMutationNotApplied)
+	}
+	lineCount := bytes.Count(content, []byte{'\n'}) + 1
+	state, err := s.verifyPhysicalEditSymbolIndexed(ctx, view, target, content, lineCount)
+	if err != nil || state.stage != 0 {
+		return state.resolved, err
+	}
+	return s.verifyPhysicalEditSymbolExtracted(ctx, target, content, lineCount, state, true)
 }

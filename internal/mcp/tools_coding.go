@@ -3157,10 +3157,7 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 
 func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	s.noteAcknowledgementParser(ctx, "not_applicable_text_splice")
-	physicalView := requestViewFromContext(ctx)
-	if physicalView != nil && physicalView.sourceScope != "file" {
-		physicalView = nil
-	}
+	physicalView := physicalEditRequestView(ctx)
 	var (
 		id    string
 		rawID string
@@ -3296,7 +3293,10 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 			verified  physicalSymbolResolution
 			verifyErr error
 		)
-		if pre := preverifiedPhysicalSymbolFromContext(ctx); pre != nil && pre.matches(physicalView, rawID, target, content) {
+		if pre := preverifiedPhysicalSymbolFromContext(ctx); pre != nil && pre.matches(target, content) {
+			if s.physicalSymbolCacheHit != nil {
+				s.physicalSymbolCacheHit()
+			}
 			verified = pre.verified
 		} else {
 			verified, verifyErr = s.verifyPhysicalEditSymbol(ctx, physicalView, target, content)
@@ -3307,8 +3307,8 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 			}
 			return mcp.NewToolResultError(verifyErr.Error()), nil
 		}
-		if verified.pendingResult != nil {
-			return verified.pendingResult, nil
+		if verified.pendingReceipt != "" {
+			return symbolEditPendingResult(id, verified.pendingReceipt), nil
 		}
 		node = verified.node
 		start = verified.startLine
@@ -3384,8 +3384,8 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	commit, writeErr := s.commitFileMutation(ctx, "edit_symbol", mutationID, fingerprint, node.FilePath, absPath, newContentBytes, perm, sourceMutationOperation{
 		kind: sourceWrite,
 		beforeImage: targetBeforeImage{
-			mode:        beforeImageSHA,
-			sha:         gitBlobSHA(content),
+			mode:        beforeImageBytes,
+			raw:         content,
 			fromBaseSHA: baseSHA != "",
 		},
 	})
