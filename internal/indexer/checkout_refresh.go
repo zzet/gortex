@@ -83,6 +83,11 @@ type checkoutRefreshRequest struct {
 	// record is the caller's publication record (WithPublicationRecord),
 	// bound to the ticket at admission, before the coordinator is woken.
 	record *PublicationPhaseRecord
+	// interactiveEdit marks a ticket an edit waits on: its committed bytes,
+	// or the route recomposition its admission asked for. Under WAL
+	// backoff it caps the retry clock and lets demand run a cycle as soon as
+	// headroom returns (CheckoutCoordinator.run).
+	interactiveEdit bool
 	// releaseWrite ends this ticket's write announcement. Only a cohort
 	// waiting for WAL space drops it before completion, so reclaim can run.
 	// Chain folds yield only to ordinary announcements and actual writer-gate
@@ -151,6 +156,7 @@ func (m *CheckoutMutation) committedRefreshRequest(ctx context.Context, path str
 		checkout: m.checkout, rootInfo: m.rootInfo,
 		headRef: m.headRef, headCommit: m.headCommit, headTree: m.headTree,
 		bindAtCompletion: true, headUnbound: m.physicalOnly, record: publicationRecordFrom(ctx), done: done,
+		interactiveEdit: true,
 		ticket: &CheckoutRefreshTicket{
 			CheckoutID: m.checkout.CheckoutID, Incarnation: m.checkout.Incarnation,
 			Root: m.checkout.RootPath, RepoPrefix: m.coordinator.repoPrefix,
@@ -200,7 +206,21 @@ func (l *CheckoutLifecycle) requestCheckoutRefresh(
 	if err != nil {
 		return nil, err
 	}
+	request.interactiveEdit = editRefreshDemand(ctx)
 	return c.enqueueCheckoutRefresh(request, false)
+}
+
+type editRefreshDemandKey struct{}
+
+// WithEditRefreshDemand marks an explicit refresh as one an edit's admission
+// waits on (a route recomposition before the edit reads its target).
+func WithEditRefreshDemand(ctx context.Context) context.Context {
+	return context.WithValue(ctx, editRefreshDemandKey{}, true)
+}
+
+func editRefreshDemand(ctx context.Context) bool {
+	marked, _ := ctx.Value(editRefreshDemandKey{}).(bool)
+	return marked
 }
 
 // checkoutRefreshTarget resolves and validates the live coordinator an
@@ -1015,6 +1035,28 @@ func (c *CheckoutCoordinator) setRefreshWALPaused(paused bool) {
 			r.releaseWrite = nil
 		}
 	}
+}
+
+// interactiveEditRefreshWaiting reports whether an edit waits on this
+// checkout's next publication.
+func (c *CheckoutCoordinator) interactiveEditRefreshWaiting() bool {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	for _, r := range c.refreshWaiters {
+		if r.interactiveEdit {
+			return true
+		}
+	}
+	return false
+}
+
+// refreshWALReady checks withdrawal headroom without a writer;
+// refreshWALReadyCheck is the test seam.
+func (c *CheckoutCoordinator) refreshWALReady() bool {
+	if c.refreshWALReadyCheck != nil {
+		return c.refreshWALReadyCheck()
+	}
+	return c.store.RefreshWALReady()
 }
 
 // announceTicketWrite announces a waiting ticket's mutation to the store (see

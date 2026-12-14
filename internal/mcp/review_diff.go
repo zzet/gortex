@@ -1007,6 +1007,7 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 	// Ground surviving on-disk matches with graph metadata, setting m.File to
 	// graphKey strictly around enrichment+grounding and restoring relPath.
 	var matches []astquery.Match
+	groundingWithheld := 0
 	if len(runner.matches) > 0 {
 		ground := make([]astquery.Match, len(runner.matches))
 		gkToRel := make(map[string]string, len(runner.matches))
@@ -1017,7 +1018,8 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 			ground[i] = m
 		}
 		s.enrichASTMatchesContext(ctx, ground)
-		kept := review.GroundReviewMatches(graphReader, ground)
+		kept, withheld := review.GroundReviewMatchesDetailed(graphReader, ground)
+		groundingWithheld = withheld
 		for i := range kept {
 			if rel, ok := gkToRel[kept[i].File]; ok {
 				kept[i].File = rel
@@ -1029,6 +1031,7 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 	}
 
 	checks := s.buildReviewChecks(opts, graphReader, repoAllowed, fileStates, lookedUpIndexed, indexedCache)
+	markIncompleteRulepackGrounding(checks, groundingWithheld)
 
 	var impact map[string]*analysis.ImpactResult
 	var coverageKnown bool
@@ -1725,6 +1728,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 	processBatchMatches(pass1.matches)
 	processBatchMatches(pass2.matches)
 
+	groundingWithheld := 0
 	if len(tier2bMatches) > 0 {
 		ground := make([]astquery.Match, len(tier2bMatches))
 		gkToRel := make(map[string]string, len(tier2bMatches))
@@ -1736,7 +1740,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 		}
 		if graphReader != nil {
 			s.enrichASTMatchesContext(ctx, ground)
-			ground = review.GroundReviewMatches(graphReader, ground)
+			ground, groundingWithheld = review.GroundReviewMatchesDetailed(graphReader, ground)
 		}
 		for i := range ground {
 			if rel, ok := gkToRel[ground[i].File]; ok {
@@ -1770,6 +1774,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 	}
 
 	checks := s.buildReviewChecks(opts, graphReader, repoAllowed, fileStates, lookedUpIndexed, indexedCache)
+	markIncompleteRulepackGrounding(checks, groundingWithheld)
 
 	var impact map[string]*analysis.ImpactResult
 	var coverageKnown bool
@@ -1812,6 +1817,21 @@ func isCompleteAddedFile(f analysis.UnifiedFileDiff) bool {
 	}
 	h := f.Hunks[0]
 	return !h.Malformed && h.OldCount == 0 && h.NewStart == 1 && h.NewLinesSeen == h.NewCount
+}
+
+func markIncompleteRulepackGrounding(checks *review.ReviewChecks, withheld int) {
+	if checks == nil || withheld <= 0 {
+		return
+	}
+	const reason = "graph grounding incomplete: attribution withheld"
+	if checks.Rulepack.Status == review.CheckRan {
+		checks.Rulepack.Status = review.CheckPartial
+	}
+	if checks.Rulepack.Reason == "" {
+		checks.Rulepack.Reason = reason
+	} else if !strings.Contains(checks.Rulepack.Reason, reason) {
+		checks.Rulepack.Reason += "; " + reason
+	}
 }
 
 func (s *Server) buildReviewChecks(

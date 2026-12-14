@@ -65,6 +65,10 @@ const (
 	// event storm, short enough that a view is current before the next query.
 	defaultCheckoutQuietWindow = 300 * time.Millisecond
 	maxRefreshWALBackoff       = 5 * time.Second
+	// maxInteractiveRefreshWALBackoff caps the retry clock while an edit
+	// waits for its publication. The headroom check before each retry still
+	// keeps every write behind reclaim.
+	maxInteractiveRefreshWALBackoff = time.Second
 
 	// defaultCheckoutPollInterval is how often a coordinator signals itself.
 	// It backs up the checkout's file watcher, and is the only signal source
@@ -533,6 +537,9 @@ type CheckoutCoordinator struct {
 	// announceWrite replaces the store's AnnounceWrite for a waiting refresh
 	// ticket (a test seam; nil uses the store).
 	announceWrite func() func()
+	// refreshWALReadyCheck replaces the store's RefreshWALReady (a test seam;
+	// nil uses the store).
+	refreshWALReadyCheck func() bool
 
 	// requestBase is CheckoutCoordinatorConfig.RequestBase; nil asks nothing.
 	requestBase func(string)
@@ -632,6 +639,12 @@ type CheckoutCoordinator struct {
 	cancelLifetime       context.CancelFunc
 	watcherStartWG       sync.WaitGroup
 	watcherStartsDrained chan struct{}
+
+	// withdrawn is the working tree the last checkout mutation took off the
+	// route (checkout_withdrawn_view.go). It is not guarded by cycleMu: a
+	// mutation lease holds that lock until Close, and readers must not wait
+	// for it.
+	withdrawn atomic.Pointer[WithdrawnWorkingTree]
 
 	// cycleMu serializes the loop's own cycles against a caller-driven
 	// transition. Both move this checkout's route, and a transition that
@@ -751,6 +764,9 @@ type CheckoutCoordinator struct {
 	// importPreambleBarrier delays the read-only pin/recomposition decisions
 	// in progress tests; production has no barrier.
 	importPreambleBarrier func(context.Context)
+	// beforeAdmissionPrecheckSample runs between the lock-free admission
+	// check's route read and its working-copy sample (a test seam).
+	beforeAdmissionPrecheckSample func()
 	// importAdmissionBarrier observes a grant before its initial yield arm (tests only).
 	importAdmissionBarrier func(context.Context)
 	// importFoldPlanningBarrier delays read-only post-publication fold planning
@@ -1239,8 +1255,14 @@ func (c *CheckoutCoordinator) run() {
 	// tree that never stops changing still gets a cycle.
 	var armedSince time.Time
 	// While WAL headroom is owed, the quiet timer is the retry timer.
-	// Signals still record changes, but cannot move the next sample.
+	// Signals still record changes, but cannot move the next sample. Demand
+	// moves it only for a waiting edit: it runs at once when headroom is
+	// back, and otherwise brings the retry within the interactive cap.
 	var endWALWait func()
+	var walRetryAt time.Time
+	// Register both series at zero so status reports "no refusals" as 0.
+	viewmetrics.Add(viewmetrics.CheckoutRefreshWALTotal, 0, viewmetrics.RefreshWALRefused)
+	viewmetrics.Add(viewmetrics.CheckoutRefreshWALTotal, 0, viewmetrics.RefreshWALRetry)
 	defer func() {
 		if endWALWait != nil {
 			endWALWait()
@@ -1253,9 +1275,14 @@ func (c *CheckoutCoordinator) run() {
 		} else {
 			c.refreshWALDelay = min(2*c.refreshWALDelay, maxRefreshWALBackoff)
 		}
+		wait := c.refreshWALDelay
+		if c.interactiveEditRefreshWaiting() {
+			wait = min(wait, maxInteractiveRefreshWALBackoff)
+		}
 		endWALWait = c.store.AnnounceRefreshWALWait()
 		stopTimer(quiet)
-		quiet.Reset(c.refreshWALDelay)
+		quiet.Reset(wait)
+		walRetryAt = time.Now().Add(wait)
 		armed = quiet.C
 	}
 	runCycle := func() {
@@ -1265,7 +1292,7 @@ func (c *CheckoutCoordinator) run() {
 		if c.refreshWALPaused {
 			viewmetrics.Count(viewmetrics.CheckoutRefreshWALTotal, viewmetrics.RefreshWALRetry)
 			// Recheck before Git, lane admission or any new private payload.
-			if !c.store.RefreshWALReady() {
+			if !c.refreshWALReady() {
 				refuseRefresh()
 				return
 			}
@@ -1311,7 +1338,22 @@ func (c *CheckoutCoordinator) run() {
 			armed = quiet.C
 		case <-c.demand:
 			if endWALWait != nil {
-				continue
+				// Background tickets keep the backoff. A waiting edit
+				// is answered at once when headroom is back.
+				if !c.interactiveEditRefreshWaiting() {
+					continue
+				}
+				if !c.refreshWALReady() {
+					if time.Until(walRetryAt) > maxInteractiveRefreshWALBackoff {
+						stopTimer(quiet)
+						quiet.Reset(maxInteractiveRefreshWALBackoff)
+						walRetryAt = time.Now().Add(maxInteractiveRefreshWALBackoff)
+						armed = quiet.C
+					}
+					continue
+				}
+				endWALWait()
+				endWALWait = nil
 			}
 			// Demand is owed only while a ticket waits. A ticket the
 			// previous cycle already answered (one admitted while that
