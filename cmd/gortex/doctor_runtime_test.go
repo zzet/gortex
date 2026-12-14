@@ -617,9 +617,18 @@ func writeClaudeSettings(t *testing.T, path, body string) {
 
 const (
 	liveStopSettings   = `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"gortex hook"}]}]}}`
-	staleStopSettings  = `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/nonexistent/dir/gortex hook"}]}]}}`
 	foreignStopSetting = `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo hook"}]}]}}`
 )
+
+// staleStopSettings returns a Stop hook whose binary is missing. The path is
+// built from a temp dir so it is absolute on every OS: a rooted path without a
+// drive letter is not absolute on Windows, so it would count as a live hook.
+// ToSlash keeps the JSON free of backslash escapes.
+func staleStopSettings(t *testing.T) string {
+	t.Helper()
+	missing := filepath.ToSlash(filepath.Join(t.TempDir(), "gone", "gortex"))
+	return `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"` + missing + ` hook"}]}]}}`
+}
 
 func claudeDoctorFindings(t *testing.T, home string) []doctor.Finding {
 	t.Helper()
@@ -747,13 +756,16 @@ func TestDoctorClaudeStopInSharedProjectSettingsIsFlagged(t *testing.T) {
 }
 
 func TestDoctorClaudeBrokenStopIsNotADeclaration(t *testing.T) {
-	for name, broken := range map[string]string{"missing binary": staleStopSettings, "not gortex": foreignStopSetting} {
+	for name, broken := range map[string]func(*testing.T) string{
+		"missing binary": staleStopSettings,
+		"not gortex":     func(*testing.T) string { return foreignStopSetting },
+	} {
 		t.Run(name, func(t *testing.T) {
 			home, proj := t.TempDir(), t.TempDir()
 			t.Setenv("HOME", home)
 			t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
 			t.Setenv("CLAUDE_CONFIG_DIR", "")
-			writeClaudeSettings(t, filepath.Join(home, ".claude", "settings.json"), broken)
+			writeClaudeSettings(t, filepath.Join(home, ".claude", "settings.json"), broken(t))
 			writeClaudeSettings(t, filepath.Join(proj, ".claude", "settings.local.json"), liveStopSettings)
 			t.Chdir(proj)
 			if got := stopFindings(claudeDoctorFindings(t, home)); len(got) != 0 {
