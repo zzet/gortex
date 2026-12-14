@@ -389,6 +389,33 @@ func TestPRReviewContext_SimulateUsesOverlayCohort(t *testing.T) {
 	require.Equal(t, explicit, out.Simulation.SessionID)
 }
 
+// TestPRReviewContext_SimulateRefusesSlashedSessionID: an explicit
+// `session_id` is used as the overlay store key verbatim, so one naming a
+// cohort (`<session-id>/<cohort>`) is refused rather than reaching it
+// directly; a caller simulates on its own cohort via the cohort header.
+func TestPRReviewContext_SimulateRefusesSlashedSessionID(t *testing.T) {
+	srv, dir, targetFile, _ := setupOverlayServer(t)
+	require.NoError(t, srv.OverlayManager().RegisterWithID("other-session/c", ""))
+
+	edits := "[" + buildSingleFileEdit(targetFile, "package main\n\nfunc Target() {}\nfunc Added() {}\n") + "]"
+	out := decodePRReview(t, callPRReviewContext(t, srv, context.Background(), map[string]any{
+		"repo":         dir,
+		"scope":        "staged",
+		"edits":        edits,
+		"session_id":   "other-session/c",
+		"sections":     "simulate",
+		"audit_config": false,
+	}))
+
+	require.NotNil(t, out.Simulation)
+	require.False(t, out.Simulation.Ran, "a slashed session id must not run the simulation")
+	require.Contains(t, out.Simulation.Note, "must not contain")
+	require.Empty(t, out.Simulation.SessionID)
+	status, ok := gateStatus(out, "simulate_chain")
+	require.True(t, ok)
+	require.Equal(t, prReviewWarn, status)
+}
+
 // TestPRReviewContext_GCXAndBudget: the gcx, toon, and max_bytes paths all
 // round-trip.
 func TestPRReviewContext_GCXAndBudget(t *testing.T) {

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -71,4 +72,67 @@ func TestReleaseSession_DropsNamespacedCohorts(t *testing.T) {
 	assert.True(t, om.Has("sess-10/a"), "another session's cohort must survive")
 	_, cached := srv.overlayLayerCache.Load("sess-10/a")
 	assert.True(t, cached)
+}
+
+// Every store key splits back into exactly one (session, cohort) pair: a
+// cohort name may not contain the separator (so ("a", "b/x") and ("a/b",
+// "x") cannot share a key) and is bounded in length, and a session id
+// containing the separator binds no overlay state at all.
+func TestOverlayStoreKey_RejectsAmbiguousKeys(t *testing.T) {
+	cases := []struct {
+		session, cohort string
+		want            string
+		err             error
+	}{
+		{"a", "", "a", nil},
+		{"a", "b", "a/b", nil},
+		{"sess_0f", "ci-1.2_x", "sess_0f/ci-1.2_x", nil},
+		{"a", strings.Repeat("c", 64), "a/" + strings.Repeat("c", 64), nil},
+		{"a", "b/x", "", ErrOverlayCohortInvalid},
+		{"a/b", "x", "", ErrOverlaySessionIDInvalid},
+		{"a/b", "", "", ErrOverlaySessionIDInvalid},
+		{"a", strings.Repeat("c", 65), "", ErrOverlayCohortInvalid},
+		{"a", ".hidden", "", ErrOverlayCohortInvalid},
+		{"a", "..", "", ErrOverlayCohortInvalid},
+		{"a", "has space", "", ErrOverlayCohortInvalid},
+		{"", "b/x", "", ErrOverlayCohortRequiresSession},
+	}
+	for _, tc := range cases {
+		got, err := overlayStoreKey(tc.session, tc.cohort)
+		if tc.err != nil {
+			assert.ErrorIs(t, err, tc.err, "%q + %q", tc.session, tc.cohort)
+			assert.Empty(t, got, "%q + %q", tc.session, tc.cohort)
+			continue
+		}
+		require.NoError(t, err, "%q + %q", tc.session, tc.cohort)
+		assert.Equal(t, tc.want, got)
+	}
+
+	// The context accessors agree, and report a code callers can surface.
+	ctx := WithOverlayCohortID(WithSessionID(context.Background(), "a"), "b/x")
+	assert.Equal(t, "", OverlayCohortIDFromContext(ctx))
+	assert.Equal(t, ErrCodeOverlayCohortInvalid, OverlayCohortErrorCode(OverlayCohortError(ctx)))
+
+	slashed := WithSessionID(context.Background(), "a/b")
+	assert.Equal(t, "", OverlayCohortIDFromContext(slashed))
+	assert.Equal(t, ErrCodeInvalidArgument, OverlayCohortErrorCode(OverlayCohortError(slashed)))
+}
+
+// The overlay tools refuse a session id containing the separator with a
+// typed error instead of reaching `a/b`, which would be cohort b of
+// session a.
+func TestOverlayTools_SlashedSessionIDRefused(t *testing.T) {
+	srv, _, _, _ := setupOverlayServer(t)
+	require.NoError(t, srv.OverlayManager().RegisterWithID("a/b", ""))
+
+	req := mcplib.CallToolRequest{}
+	req.Params.Name = "overlay_push"
+	req.Params.Arguments = map[string]any{"path": "x.go", "content": "package main\n"}
+	res, err := srv.handleOverlayPush(WithSessionID(context.Background(), "a/b"), req)
+	require.NoError(t, err)
+	require.True(t, res.IsError)
+	assert.Contains(t, toolText(res), string(ErrCodeInvalidArgument))
+	files, err := srv.OverlayManager().Files("a/b")
+	require.NoError(t, err)
+	assert.Empty(t, files, "the push must not land in session a's cohort b")
 }

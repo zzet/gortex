@@ -121,7 +121,9 @@ func (h *Handler) SetSessionLookup(fn func(id string) bool) { h.sessionKnown = f
 // cohort to ctx, or refuses the request when the cohort has no session
 // to own it: no session id at all (overlay_cohort_requires_session), or
 // one the server does not know — never minted, expired, or ended
-// (overlay_cohort_session_unknown). A refused request never reaches
+// (overlay_cohort_session_unknown). A cohort name that is not 1-64
+// letters, digits, ".", "_" or "-" (in particular one containing "/")
+// is refused with overlay_cohort_invalid. A refused request never reaches
 // tool dispatch, so it neither creates a session nor touches overlay
 // state. Without the header ctx is returned unchanged.
 func (h *Handler) attachOverlayCohort(ctx context.Context, w http.ResponseWriter, r *http.Request) (context.Context, bool) {
@@ -134,6 +136,13 @@ func (h *Handler) attachOverlayCohort(ctx context.Context, w http.ResponseWriter
 		WriteJSON(w, http.StatusBadRequest, gortexmcp.StructuredError{
 			ErrorCode: gortexmcp.ErrCodeOverlayCohortRequiresSession,
 			Message:   gortexmcp.ErrOverlayCohortRequiresSession.Error(),
+		})
+		return ctx, false
+	}
+	if err := gortexmcp.ValidateOverlayCohortName(cohort); err != nil {
+		WriteJSON(w, http.StatusBadRequest, gortexmcp.StructuredError{
+			ErrorCode: gortexmcp.ErrCodeOverlayCohortInvalid,
+			Message:   err.Error(),
 		})
 		return ctx, false
 	}

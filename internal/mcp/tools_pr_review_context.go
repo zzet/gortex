@@ -902,6 +902,18 @@ func (s *Server) buildPRReviewSimulation(ctx context.Context, req mcp.CallToolRe
 	}
 
 	sessionID := strings.TrimSpace(req.GetString("session_id", ""))
+	if err := ValidateOverlaySessionID(sessionID); err != nil {
+		// An explicit id is used as the overlay store key verbatim, so it
+		// must not reach a cohort (`<session-id>/<cohort>`) directly. A
+		// caller simulates on its own cohort via X-Gortex-Overlay-Session.
+		return &prReviewSimulation{
+			Ran: false, GraphUntouched: true,
+			Note: "simulation section skipped: " + err.Error(),
+		}, reviewGate{
+			Name: "simulate_chain", Status: prReviewWarn,
+			Detail: "skipped: " + string(ErrCodeInvalidArgument),
+		}, nil
+	}
 	if sessionID == "" {
 		if err := OverlayCohortError(ctx); err != nil {
 			return &prReviewSimulation{
@@ -909,7 +921,7 @@ func (s *Server) buildPRReviewSimulation(ctx context.Context, req mcp.CallToolRe
 				Note: "simulation section skipped: " + err.Error(),
 			}, reviewGate{
 				Name: "simulate_chain", Status: prReviewWarn,
-				Detail: "skipped: " + string(ErrCodeOverlayCohortRequiresSession),
+				Detail: "skipped: " + string(OverlayCohortErrorCode(err)),
 			}, nil
 		}
 		sessionID = OverlayCohortIDFromContext(ctx)

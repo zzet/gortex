@@ -91,7 +91,7 @@ func (s *Server) registerOverlayTools() {
 func (s *Server) overlaySessionID(ctx context.Context) (string, *mcp.CallToolResult) {
 	if err := OverlayCohortError(ctx); err != nil {
 		return "", NewStructuredErrorResult(StructuredError{
-			ErrorCode: ErrCodeOverlayCohortRequiresSession,
+			ErrorCode: OverlayCohortErrorCode(err),
 			Message:   err.Error(),
 		})
 	}

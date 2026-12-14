@@ -20,6 +20,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
+	gortexmcp "github.com/zzet/gortex/internal/mcp"
 	"github.com/zzet/gortex/internal/server/hub"
 )
 
@@ -251,6 +252,10 @@ func (h *Handler) handleOverlayRegister(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	if err := gortexmcp.ValidateOverlaySessionID(body.SessionID); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	id := body.SessionID
 	if id == "" {
 		id = h.overlays.Register(body.WorkspaceID)
@@ -270,6 +275,25 @@ func (h *Handler) handleOverlayRegister(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+// overlayPathSessionID returns the {id} path value of a
+// /v1/overlay/sessions route, or writes 400 when it is empty or
+// contains "/". ServeMux decodes an escaped slash (%2F) inside one
+// segment, so without the check `<sid>%2F<cohort>` would address a
+// cohort directly; these routes are bound to a session id and take no
+// cohort (cohorts are reached through X-Gortex-Overlay-Session).
+func overlayPathSessionID(w http.ResponseWriter, r *http.Request) (string, bool) {
+	id := r.PathValue("id")
+	if id == "" {
+		http.Error(w, "session id required", http.StatusBadRequest)
+		return "", false
+	}
+	if err := gortexmcp.ValidateOverlaySessionID(id); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return "", false
+	}
+	return id, true
+}
+
 // handleOverlayPush handles PUT /v1/overlay/sessions/{id}/files.
 // Body: OverlayFile JSON. Path is required; Content or Deleted=true.
 func (h *Handler) handleOverlayPush(w http.ResponseWriter, r *http.Request) {
@@ -277,9 +301,8 @@ func (h *Handler) handleOverlayPush(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "overlay support not enabled on this server", http.StatusServiceUnavailable)
 		return
 	}
-	id := r.PathValue("id")
-	if id == "" {
-		http.Error(w, "session id required", http.StatusBadRequest)
+	id, ok := overlayPathSessionID(w, r)
+	if !ok {
 		return
 	}
 	var overlay daemon.OverlayFile
@@ -308,9 +331,8 @@ func (h *Handler) handleOverlayDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "overlay support not enabled on this server", http.StatusServiceUnavailable)
 		return
 	}
-	id := r.PathValue("id")
-	if id == "" {
-		http.Error(w, "session id required", http.StatusBadRequest)
+	id, ok := overlayPathSessionID(w, r)
+	if !ok {
 		return
 	}
 	var body struct {
@@ -342,9 +364,8 @@ func (h *Handler) handleOverlayDrop(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "overlay support not enabled on this server", http.StatusServiceUnavailable)
 		return
 	}
-	id := r.PathValue("id")
-	if id == "" {
-		http.Error(w, "session id required", http.StatusBadRequest)
+	id, ok := overlayPathSessionID(w, r)
+	if !ok {
 		return
 	}
 	h.overlays.Drop(id)
@@ -358,9 +379,8 @@ func (h *Handler) handleOverlayList(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "overlay support not enabled on this server", http.StatusServiceUnavailable)
 		return
 	}
-	id := r.PathValue("id")
-	if id == "" {
-		http.Error(w, "session id required", http.StatusBadRequest)
+	id, ok := overlayPathSessionID(w, r)
+	if !ok {
 		return
 	}
 	files, err := h.overlays.Files(id)
@@ -1620,6 +1640,11 @@ func mapToOrderedKV(m map[string]int) []kvEntry {
 }
 
 func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	// Refuse a cohort the request cannot own before doing any work.
+	toolCtx, ok := h.requestToolContext(w, r)
+	if !ok {
+		return
+	}
 	// The hero numbers come straight off the store; the caveats and
 	// processes sections come from tools, which resolve their own view
 	// through the seam. Pin the base corpus for the direct half so a
@@ -1660,10 +1685,6 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request) {
 
 	snap.View = read.close()
 
-	toolCtx, ok := h.requestToolContext(w, r)
-	if !ok {
-		return
-	}
 	ctx, cancel := context.WithCancel(toolCtx)
 	defer cancel()
 

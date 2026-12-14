@@ -121,6 +121,12 @@ const (
 	// created; open a new MCP session and retry with its id.
 	ErrCodeOverlayCohortSessionUnknown ErrorCode = "overlay_cohort_session_unknown"
 
+	// ErrCodeOverlayCohortInvalid — the X-Gortex-Overlay-Session cohort
+	// name is not 1-64 letters, digits, ".", "_" or "-" starting with a
+	// letter or digit. In particular it may not contain "/", which
+	// separates a session id from its cohorts.
+	ErrCodeOverlayCohortInvalid ErrorCode = "overlay_cohort_invalid"
+
 	// ErrCodeInvalidArgument — the tool args failed validation.
 	// Generic catch-all so per-tool handlers don't have to invent
 	// their own code for "you passed nonsense".
