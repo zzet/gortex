@@ -28,7 +28,7 @@ func (e *VueExtractor) Language() string     { return "vue" }
 func (e *VueExtractor) Extensions() []string { return []string{".vue"} }
 
 func (e *VueExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
-	result := &parser.ExtractionResult{}
+	result := &parser.ExtractionResult{ParseChecked: true, ParseErrors: 0}
 	lineCount := 1 + strings.Count(string(src), "\n")
 
 	fileNode := &graph.Node{
@@ -60,12 +60,14 @@ func (e *VueExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 		}
 		content := src[contentStart:contentEnd]
 		lineOffset := strings.Count(string(src[:contentStart]), "\n")
-		var delegate parser.Extractor = e.js
-		ts, setup := markupScriptAttributes(attrs)
-		if ts {
-			delegate = e.ts
+		ts, tsx, setup := markupScriptLang(attrs)
+		delegate := selectMarkupScriptDelegate(e.ts, e.js, ts, tsx)
+		script, checked, parseErrs := delegateInlineScriptSliceWithVerdict(delegate, content, lineOffset, filePath, fileNode.ID, "vue", result)
+		if !checked {
+			result.ParseChecked = false
+		} else {
+			result.ParseErrors += parseErrs
 		}
-		script := delegateInlineScriptSlice(delegate, content, lineOffset, filePath, fileNode.ID, "vue", result)
 		if script != nil && !setup {
 			if fileNode.Meta == nil {
 				fileNode.Meta = make(map[string]any)

@@ -117,3 +117,227 @@ function go() { t.run(); }
 		t.Errorf("non-store getter must not produce a store-factory placeholder")
 	}
 }
+
+func TestPinia_LetBeforeEachAndAnonymousIt(t *testing.T) {
+	src := `import { beforeEach, describe, it } from 'vitest';
+import { useAccountStore } from '~/stores/account';
+
+describe('account store', () => {
+  let accountStore: ReturnType<typeof useAccountStore>;
+  beforeEach(() => {
+    accountStore = useAccountStore();
+  });
+  it('fetches payment list', async () => {
+    await accountStore.fetchPaymentList();
+  });
+});
+`
+	res, err := NewTypeScriptExtractor().Extract("app/stores/tests/account.spec.ts", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := piniaPlaceholder(res.Edges, "fetchPaymentList")
+	if e == nil {
+		t.Fatalf("expected store-factory placeholder for accountStore.fetchPaymentList()")
+	}
+	if e.From != "app/stores/tests/account.spec.ts" {
+		t.Errorf("From = %q, want app/stores/tests/account.spec.ts", e.From)
+	}
+	if e.To != "unresolved::useAccountStore.fetchPaymentList" {
+		t.Errorf("To = %q, want unresolved::useAccountStore.fetchPaymentList", e.To)
+	}
+	for _, edge := range res.Edges {
+		if edge.Kind == graph.EdgeCalls && edge.To == "unresolved::*.fetchPaymentList" {
+			t.Errorf("un-upgraded duplicate member call edge remained: %+v", edge)
+		}
+	}
+}
+
+func TestPinia_VueScriptSetupCallbackAttribution(t *testing.T) {
+	vue := `<template><div>payments</div></template>
+<script setup lang="ts">
+const accountStore = useAccountStore();
+useLazyAsyncData('payments', () => accountStore.fetchPaymentList());
+</script>
+`
+	res, err := NewVueExtractor().Extract("Profile.vue", []byte(vue))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := piniaPlaceholder(res.Edges, "fetchPaymentList")
+	if e == nil {
+		t.Fatalf("expected store-factory placeholder from Vue <script setup> callback")
+	}
+	if e.From != "Profile.vue" {
+		t.Errorf("From = %q, want Profile.vue", e.From)
+	}
+	if e.To != "unresolved::useAccountStore.fetchPaymentList" {
+		t.Errorf("To = %q, want unresolved::useAccountStore.fetchPaymentList", e.To)
+	}
+}
+
+func TestPinia_ChainedAndDestructuredCalls(t *testing.T) {
+	src := `const { fetchPaymentList, fetchAddresses: loadAddresses } = useAccountStore();
+async function run() {
+  await useAccountStore().fetchAddresses();
+  await fetchPaymentList();
+  await loadAddresses();
+}
+`
+	res, err := NewTypeScriptExtractor().Extract("runner.ts", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var addressesCount, paymentsCount int
+	for _, e := range res.Edges {
+		if e.Kind != graph.EdgeCalls {
+			continue
+		}
+		if e.To == "unresolved::fetchPaymentList" || e.To == "unresolved::loadAddresses" {
+			t.Errorf("stray bare call edge remained for destructured Pinia action: %+v", e)
+		}
+		if e.Meta != nil && e.Meta["via"] == "store-factory" {
+			switch e.To {
+			case "unresolved::useAccountStore.fetchAddresses":
+				addressesCount++
+			case "unresolved::useAccountStore.fetchPaymentList":
+				paymentsCount++
+			}
+		}
+	}
+	if addressesCount != 2 {
+		t.Errorf("fetchAddresses store-factory call count = %d, want 2 (chained + aliased destructured)", addressesCount)
+	}
+	if paymentsCount != 1 {
+		t.Errorf("fetchPaymentList store-factory call count = %d, want 1", paymentsCount)
+	}
+}
+
+func TestPinia_SameLineMultiStoreCallsDistinct(t *testing.T) {
+	src := `const cart = useCartStore();
+const account = useAccountStore();
+async function resetAll() {
+  await Promise.all([cart.reset(), account.reset()]);
+}
+`
+	res, err := NewTypeScriptExtractor().Extract("reset.ts", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeCalls && e.Meta != nil && e.Meta["via"] == "store-factory" {
+			got[e.To] = true
+		}
+	}
+	for _, want := range []string{"unresolved::useCartStore.reset", "unresolved::useAccountStore.reset"} {
+		if !got[want] {
+			t.Errorf("missing store-factory call %q in %v", want, got)
+		}
+	}
+}
+
+func TestPinia_LexicalScopeIsolationAndParameterShadowing(t *testing.T) {
+	src := `describe('isolation', () => {
+  let accountStore: any;
+  beforeEach(() => {
+    accountStore = useAccountStore();
+  });
+  it('cart', () => {
+    const store = useCartStore();
+    store.reset();
+  });
+  it('order', () => {
+    const store = useOrderStore();
+    store.reset();
+  });
+  const shadowedHelper = (accountStore: { fetchPaymentList: () => void }) => {
+    accountStore.fetchPaymentList();
+  };
+  shadowedHelper({ fetchPaymentList() {} });
+});
+`
+	res, err := NewTypeScriptExtractor().Extract("isolation.spec.ts", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeCalls && e.Meta != nil && e.Meta["via"] == "store-factory" {
+			got[e.To] = true
+		}
+	}
+	if !got["unresolved::useCartStore.reset"] || !got["unresolved::useOrderStore.reset"] {
+		t.Errorf("expected isolated sibling store resets, got %v", got)
+	}
+	if got["unresolved::useAccountStore.fetchPaymentList"] {
+		t.Errorf("parameter-shadowed accountStore must not emit store-factory call: %v", got)
+	}
+}
+
+func TestPinia_TypedMockDoesNotManufactureStoreEdge(t *testing.T) {
+	src := `import { vi } from 'vitest';
+import type { useAccountStore } from '~/stores/account';
+
+const mock: Pick<ReturnType<typeof useAccountStore>, 'fetchAddresses'> = {
+  fetchAddresses: vi.fn(),
+};
+mock.fetchAddresses();
+`
+	res, err := NewTypeScriptExtractor().Extract("mock.spec.ts", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range res.Edges {
+		if e.Meta != nil && e.Meta["via"] == "store-factory" {
+			t.Errorf("typed mock must not emit store-factory edge: %+v", e)
+		}
+	}
+}
+
+func TestVueSFCImportRefs_ValueShorthandJSXAndParameterShadow(t *testing.T) {
+	src := `import PaymentPage from '~/pages/account/payment/index.vue';
+import { default as CardPage } from './Card.vue';
+import RawTemplate from './Raw.vue?raw';
+import type TypeOnlyPage from './TypeOnly.vue';
+
+function mountPages() {
+  renderWithI18n(PaymentPage, { components: { CardPage } });
+  const raw = RawTemplate;
+  return <PaymentPage />;
+}
+
+function Preview(PaymentPage: any) {
+  return <PaymentPage />;
+}
+`
+	res, err := NewTypeScriptExtractor().Extract("app/pages/payment/tests/index.spec.tsx", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type refKey struct{ from, to string }
+	vueRefs := map[refKey]string{}
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeReferences && e.Meta != nil && e.Meta["ref_context"] == "vue_import" {
+			tpl, _ := e.Meta["template_name"].(string)
+			vueRefs[refKey{e.From, e.To}] = tpl
+		}
+	}
+	mountID := "app/pages/payment/tests/index.spec.tsx::mountPages"
+	previewID := "app/pages/payment/tests/index.spec.tsx::Preview"
+	if got := vueRefs[refKey{mountID, "unresolved::PaymentPage"}]; got != "PaymentPage" {
+		t.Errorf("PaymentPage vue_import template_name = %q, want PaymentPage (refs=%v)", got, vueRefs)
+	}
+	if got := vueRefs[refKey{mountID, "unresolved::CardPage"}]; got != "CardPage" {
+		t.Errorf("CardPage vue_import template_name = %q, want CardPage (refs=%v)", got, vueRefs)
+	}
+	if _, bad := vueRefs[refKey{mountID, "unresolved::RawTemplate"}]; bad {
+		t.Errorf("query-asset .vue?raw import must not emit vue_import ref")
+	}
+	if _, bad := vueRefs[refKey{mountID, "unresolved::TypeOnlyPage"}]; bad {
+		t.Errorf("type-only .vue import must not emit vue_import ref")
+	}
+	if _, bad := vueRefs[refKey{previewID, "unresolved::PaymentPage"}]; bad {
+		t.Errorf("parameter-shadowed JSX <PaymentPage/> in Preview must not emit vue_import ref")
+	}
+}

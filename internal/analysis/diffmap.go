@@ -126,6 +126,7 @@ type FileChange struct {
 	Path          string         `json:"path"`
 	PreviousPath  string         `json:"previous_path,omitempty"`
 	Kind          FileChangeKind `json:"change_kind"`
+	Untracked     bool           `json:"untracked,omitempty"`
 	SkipGraphJoin bool           `json:"-"`
 }
 
@@ -149,6 +150,7 @@ type DiffResult struct {
 	ChangedSymbols []ChangedSymbol `json:"changed_symbols"`
 	ChangedFiles   []string        `json:"changed_files"`
 	FileChanges    []FileChange    `json:"file_changes"`
+	matchSpans     []MatchSpan
 }
 
 // MapGitDiff parses git diff output and maps changed lines to symbols in the graph.
@@ -195,10 +197,102 @@ func MapGitDiffContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix
 	return res, err
 }
 
-// JoinDiffSymbolsContext maps a file-only diff (MapGitDiffContext with a nil
-// reader) to the symbols g indexes, without running git again. A caller that
-// needs the changed files before it can pick its reader diffs once this way.
+// MapGitWorktreeChangesContext maps tracked git diff changes and, for
+// working-tree scopes ("" / "unstaged" / "all"), non-ignored untracked files
+// enumerated by `git ls-files --others --exclude-standard -z`.
+func MapGitWorktreeChangesContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix, scope, baseRef string) (*DiffResult, error) {
+	diff, err := MapGitDiffContext(ctx, g, repoRoot, repoPrefix, scope, baseRef)
+	if err != nil || scope == "staged" || scope == "compare" {
+		return diff, err
+	}
+	gitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	output, err := gitcmd.Run(gitcmd.WithClass(gitCtx, gitcmd.Interactive), repoRoot, "ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return nil, gitDiffFailure(gitCtx, repoRoot, err)
+	}
+	if len(output) == 0 {
+		return diff, nil
+	}
+	existing := make(map[string]bool, len(diff.ChangedFiles)+len(diff.FileChanges))
+	for _, f := range diff.ChangedFiles {
+		existing[f] = true
+	}
+	for _, fc := range diff.FileChanges {
+		if fc.Path != "" {
+			existing[fc.Path] = true
+		}
+		if fc.PreviousPath != "" {
+			existing[fc.PreviousPath] = true
+		}
+	}
+	var untrackedPaths []string
+	for _, raw := range strings.Split(string(output), "\x00") {
+		if raw == "" || strings.HasSuffix(raw, "/") || isUnsafeDiffPath(raw) {
+			continue
+		}
+		clean := cleanDiffPath(raw)
+		if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") || existing[clean] {
+			continue
+		}
+		existing[clean] = true
+		untrackedPaths = append(untrackedPaths, clean)
+	}
+	if len(untrackedPaths) == 0 {
+		return diff, nil
+	}
+	sort.Strings(untrackedPaths)
+	for _, clean := range untrackedPaths {
+		diff.FileChanges = append(diff.FileChanges, FileChange{
+			Path:      clean,
+			Kind:      FileAdded,
+			Untracked: true,
+		})
+		diff.ChangedFiles = append(diff.ChangedFiles, clean)
+	}
+	sort.Strings(diff.ChangedFiles)
+	if g != nil {
+		symbolSeen := make(map[string]bool, len(diff.ChangedSymbols))
+		for _, cs := range diff.ChangedSymbols {
+			symbolSeen[cs.ID] = true
+		}
+		for _, clean := range untrackedPaths {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			for _, n := range joinFileNodesContext(ctx, g, repoPrefix, clean) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if n == nil || n.Kind == graph.KindFile || isSharedAnnotation(n) || symbolSeen[n.ID] {
+					continue
+				}
+				symbolSeen[n.ID] = true
+				diff.ChangedSymbols = append(diff.ChangedSymbols, ChangedSymbol{
+					ID:       n.ID,
+					Name:     n.Name,
+					Kind:     string(n.Kind),
+					FilePath: n.FilePath,
+					Line:     n.StartLine,
+				})
+			}
+		}
+	}
+	return diff, nil
+}
+
+// JoinDiffSymbolsContext maps a file-only diff (MapGitDiffContext or
+// MapGitWorktreeChangesContext with a nil reader) to the symbols g indexes,
+// without running git again. A caller that needs the changed files before it
+// can pick its reader diffs once this way.
 func JoinDiffSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix string, diff *DiffResult) (*DiffResult, error) {
+	if diff == nil {
+		return &DiffResult{}, nil
+	}
+	if len(diff.matchSpans) > 0 || len(diff.Hunks) == 0 {
+		res, _, err := MapDiffSpansContext(ctx, g, repoPrefix, diff.matchSpans, diff.Hunks, diff.FileChanges)
+		return res, err
+	}
 	return joinHunksToSymbolsContext(ctx, g, repoPrefix, diff.Hunks, diff.FileChanges)
 }
 
@@ -310,7 +404,7 @@ func MapDiffSpansContext(
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	result := &DiffResult{Hunks: reportHunks, FileChanges: files}
+	result := &DiffResult{Hunks: reportHunks, FileChanges: files, matchSpans: matchSpans}
 
 	fileSet := make(map[string]bool)
 	symbolSeen := make(map[string]bool)
@@ -337,7 +431,7 @@ func MapDiffSpansContext(
 	annotationSites := make(map[string]map[string][]annotationSite)
 
 	addSymbol := func(n *graph.Node) {
-		if n.Kind == graph.KindFile || isSharedAnnotation(n) || symbolSeen[n.ID] {
+		if n == nil || n.Kind == graph.KindFile || isSharedAnnotation(n) || symbolSeen[n.ID] {
 			return
 		}
 		symbolSeen[n.ID] = true
@@ -436,6 +530,21 @@ func MapDiffSpansContext(
 		}
 		if fc.Path != "" {
 			fileSet[fc.Path] = true
+		}
+		if fc.Untracked {
+			if g != nil && !fc.SkipGraphJoin && fc.Path != "" {
+				nodes, err := lookupFile(fc.Path)
+				if err != nil {
+					return nil, nil, err
+				}
+				for _, n := range nodes {
+					if err := ctx.Err(); err != nil {
+						return nil, nil, err
+					}
+					addSymbol(n)
+				}
+			}
+			continue
 		}
 		vanished := fc.PreviousPath
 		if fc.Kind == FileDeleted {

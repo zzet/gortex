@@ -1,6 +1,9 @@
 package resolver
 
 import (
+	"path/filepath"
+	"strings"
+
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -8,6 +11,38 @@ import (
 // store-factory call placeholder the same-file pass could not bind (the store
 // lives in another file).
 const storeFactoryVia = "store-factory"
+
+// IsSynthesizedBy reports whether edge e was stamped as materialized by the
+// named framework synthesizer.
+func IsSynthesizedBy(e *graph.Edge, name string) bool {
+	return e != nil && e.Meta != nil && e.Meta[MetaSynthesizedBy] == name
+}
+
+// ResolveStoreFactoryCallsForFilesWithSelection re-runs store-factory action
+// binding for changed JS/TS and embedded-script markup files when structural
+// reparses do not schedule the full framework synthesizer registry.
+func ResolveStoreFactoryCallsForFilesWithSelection(
+	g graph.Store,
+	scope map[string]bool,
+	files []string,
+	selection FrameworkSynthesizerSelection,
+) int {
+	if g == nil || len(files) == 0 || !selection.allows(SynthStoreFactory) || !hasStoreFactoryScriptFile(files) {
+		return 0
+	}
+	seed := newFrameworkDeclaredSeed(g, frameworkScopeForFiles(g, scope, files), files)
+	return resolveStoreFactoryCalls(seed.passStore(SynthStoreFactory), nil)
+}
+
+func hasStoreFactoryScriptFile(files []string) bool {
+	for _, f := range files {
+		switch strings.ToLower(filepath.Ext(f)) {
+		case ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte", ".astro":
+			return true
+		}
+	}
+	return false
+}
 
 // ResolveStoreFactoryCalls binds Zustand/Redux/Pinia/MobX indirect action
 // calls — `useStore.getState().fetchUser()` and `const {fetchUser} =
@@ -84,11 +119,14 @@ func resolveStoreFactoryCalls(g graph.Store, cands *frameworkPassCandidates) int
 		cands := sameBoundaryCandidates(g, e.From, index[binding][action])
 		target := pickStoreAction(g, e, cands)
 
-		want := "unresolved::*." + action
+		want := "unresolved::" + binding + "." + action
+		if target == nil && e.To == "unresolved::*."+action {
+			want = e.To
+		}
 		if target != nil {
 			want = target.ID
 		}
-		if e.To == want {
+		if e.To == want && (target == nil || IsSynthesizedBy(e, SynthStoreFactory)) {
 			if target != nil {
 				resolved++
 			}

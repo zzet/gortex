@@ -59,7 +59,7 @@ func (s *Server) registerAnalysisTools() {
 
 	s.addTool(
 		mcp.NewTool("detect_changes",
-			mcp.WithDescription("Maps uncommitted git changes to symbols in the graph and runs blast radius analysis. The key pre-commit review tool. changed_files and file_changes are the file-granular view (added/modified/deleted/renamed) and stay populated for changes that carry no indexed symbol, so an empty changed_symbols never means 'nothing changed'. Untracked and ignored files are not observed — every scope reads `git diff`."),
+			mcp.WithDescription("Maps uncommitted git changes to symbols in the graph and runs blast radius analysis. The key pre-commit review tool. changed_files and file_changes are the file-granular view (added/modified/deleted/renamed/untracked) and stay populated for changes that carry no indexed symbol, so an empty changed_symbols never means 'nothing changed'. Ignored files are not observed; staged and compare scopes read tracked git diff entries only."),
 			mcp.WithString("scope", mcp.Description("unstaged (default), staged, all, or compare")),
 			mcp.WithString("base_ref", mcp.Description("Branch/commit for compare scope (default: main)")),
 			mcp.WithString("repo", mcp.Description("Repository prefix or path (multi-repo mode); defaults to the lone tracked repo or the session's cwd-bound repo")),
@@ -331,10 +331,10 @@ func uniqueRepoPrefixesFromSteps(steps []analysis.Step) []string {
 	return out
 }
 
-// detectUnobservedNote names what `git diff` cannot see, so a caller reading an
-// empty or short result knows which changes this tool never had a chance to
-// report rather than concluding the working tree is clean.
-const detectUnobservedNote = "untracked and ignored files are not observed: every scope reads `git diff`, which lists tracked files only"
+// detectUnobservedNote names what working-tree detection does not observe, so a
+// caller reading an empty or short result knows which changes this tool does
+// not report rather than concluding the working tree is clean.
+const detectUnobservedNote = "ignored files are not observed; staged and compare scopes read tracked git diff entries only"
 
 // detectEmptySymbolSummary distinguishes the two causes of an empty symbol set.
 // Files that carry no indexed symbol — docs, manifests, fixtures — and files
@@ -342,7 +342,7 @@ const detectUnobservedNote = "untracked and ignored files are not observed: ever
 // reporting them with the same sentence as a clean tree hides them.
 func detectEmptySymbolSummary(changedFiles int) string {
 	if changedFiles == 0 {
-		return "no changes detected in tracked files"
+		return "no changes detected"
 	}
 	return fmt.Sprintf("%d changed file(s), none mapping to indexed symbols — see changed_files and file_changes", changedFiles)
 }
@@ -393,7 +393,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		// Diff the files first: they are the relation scope the wait below
 		// is bounded to, so an edit elsewhere in the repository neither
 		// delays nor labels this answer.
-		files, err := analysis.MapGitDiffContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
+		files, err := analysis.MapGitWorktreeChangesContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
 		if err != nil {
 			return detectDiffError(err, repoRoot), nil
 		}
@@ -445,12 +445,17 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 
 	var err error
 	if diff == nil {
-		diff, err = analysis.MapGitDiffContext(ctx, reader, repoRoot, repoPrefix, scope, baseRef)
-	} else {
-		diff, err = analysis.JoinDiffSymbolsContext(ctx, reader, repoPrefix, diff)
+		diff, err = analysis.MapGitWorktreeChangesContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
+		if err != nil {
+			return detectDiffError(err, repoRoot), nil
+		}
 	}
-	if err != nil {
-		return detectDiffError(err, repoRoot), nil
+	if graphStatus == "ready" {
+		ctx, reader = s.projectUntrackedDetectFiles(ctx, reader, repoPrefix, diff.FileChanges)
+		diff, err = analysis.JoinDiffSymbolsContext(ctx, reader, repoPrefix, diff)
+		if err != nil {
+			return detectDiffError(err, repoRoot), nil
+		}
 	}
 
 	changedFiles := diff.ChangedFiles
@@ -557,6 +562,92 @@ func (s *Server) tryImpactAnalysisSnapshots() (*analysis.CommunityResult, *analy
 	return s.communities, s.processes
 }
 
+type impactTargetFileKey struct{}
+
+func withImpactTargetFile(ctx context.Context, path string) context.Context {
+	if path == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, impactTargetFileKey{}, path)
+}
+
+func impactTargetFileFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	path, _ := ctx.Value(impactTargetFileKey{}).(string)
+	return path
+}
+
+const maxProjectedUntrackedDetectFiles = 8
+
+func (s *Server) projectUntrackedDetectFiles(
+	ctx context.Context,
+	reader graph.Reader,
+	repoPrefix string,
+	changes []analysis.FileChange,
+) (context.Context, graph.Reader) {
+	if reader == nil || len(changes) == 0 || requestReadsCommittedTree(ctx) {
+		return ctx, reader
+	}
+	hasUntracked := false
+	for _, fc := range changes {
+		if fc.Untracked && fc.Path != "" {
+			hasUntracked = true
+			break
+		}
+	}
+	if !hasUntracked {
+		return ctx, reader
+	}
+	deadline := projectedReadDeadline(ctx, time.Now())
+	if existing, ok := ctx.Value(projectedSourceDeadlineKey{}).(time.Time); ok && existing.Before(deadline) {
+		deadline = existing
+	} else {
+		ctx = context.WithValue(ctx, projectedSourceDeadlineKey{}, deadline)
+	}
+	probeCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+
+	projectedCount := 0
+	for _, fc := range changes {
+		if !fc.Untracked || fc.Path == "" {
+			continue
+		}
+		if projectedCount >= maxProjectedUntrackedDetectFiles || !time.Now().Before(deadline) || probeCtx.Err() != nil {
+			break
+		}
+		gk := analysis.GraphKey(repoPrefix, fc.Path, analysis.RepoRelativePath)
+		idx, rel := s.indexerForRel(gk)
+		if idx == nil || !idx.CanProjectPath(rel) {
+			continue
+		}
+		var existingNodes []*graph.Node
+		if ctxReader, ok := reader.(interface {
+			GetFileNodesContext(context.Context, string) []*graph.Node
+		}); ok {
+			existingNodes = ctxReader.GetFileNodesContext(probeCtx, gk)
+		} else {
+			existingNodes = reader.GetFileNodes(gk)
+		}
+		if len(existingNodes) > 0 {
+			continue
+		}
+		if !time.Now().Before(deadline) || probeCtx.Err() != nil {
+			break
+		}
+		projectedCount++
+		nextCtx, err := s.ensureProjected(ctx, []string{gk})
+		if err == nil {
+			ctx = nextCtx
+			reader = s.readerFor(ctx)
+		} else if ctx.Err() != nil {
+			break
+		}
+	}
+	return ctx, reader
+}
+
 // handleEnhancedChangeImpact replaces the original explain_change_impact with risk tiering
 // and cross-community warnings.
 func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToolRequest) (out *mcp.CallToolResult, outErr error) {
@@ -587,7 +678,12 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	impactCtx, cancelImpact := context.WithTimeout(ctx, 3*time.Second)
 	defer cancelImpact()
 	communities, processes := s.tryImpactAnalysisSnapshots()
-	impact := analysis.AnalyzeImpactContext(impactWalkContext(impactCtx, freshness), s.readerFor(ctx), ids, communities, processes)
+	walkCtx := impactWalkContext(impactCtx, freshness)
+	impactReader := s.readerFor(ctx)
+	impact := analysis.AnalyzeImpactContext(walkCtx, impactReader, ids, communities, processes)
+	if targetFile := impactTargetFileFromContext(ctx); targetFile != "" {
+		analysis.IncludeFileImporterTestsContext(walkCtx, impactReader, impact, targetFile)
+	}
 	if waits.cutShort() && ctx.Err() == nil {
 		label = label.publicationPending()
 		if freshness.requireFresh {

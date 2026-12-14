@@ -437,7 +437,7 @@ func (s *Server) lowerDiffSource(ctx context.Context, req mcp.CallToolRequest) (
 	if rootErr != nil {
 		return nil, rootErr
 	}
-	diff, err := analysis.MapGitDiff(s.readerFor(ctx), repoRoot, repoPrefix, scope, base)
+	diff, err := analysis.MapGitWorktreeChangesContext(ctx, s.readerFor(ctx), repoRoot, repoPrefix, scope, base)
 	if err != nil {
 		return nil, err
 	}

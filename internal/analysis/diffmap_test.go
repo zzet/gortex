@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path"
@@ -828,6 +829,216 @@ func TestJoinHunksToSymbolsPrefixedDeleteAndRename(t *testing.T) {
 	for _, shadow := range []string{key("pkg/gone.go") + "::ShadowGone", key("pkg/old.go") + "::ShadowOld"} {
 		if got[shadow] {
 			t.Fatalf("unchanged shadow %q was taken as changed: %#v", shadow, res.ChangedSymbols)
+		}
+	}
+}
+
+func TestMapGitWorktreeChangesUntrackedScopes(t *testing.T) {
+	dir := newDeleteRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("ignored.go\nnode_modules/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sub", "tracked.go"), []byte("package sub\n\nfunc Tracked() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, dir, "add", ".gitignore", "sub/tracked.go")
+	gitIn(t, dir, "commit", "-m", "add gitignore and subdir")
+
+	// Non-ignored untracked files at root and inside tracked subdirectory.
+	if err := os.WriteFile(filepath.Join(dir, "fresh.go"), []byte("package foo\n\nfunc Fresh() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sub", "untracked_sub.go"), []byte("package sub\n\nfunc SubFresh() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Ignored files that git ls-files --exclude-standard must skip.
+	if err := os.WriteFile(filepath.Join(dir, "ignored.go"), []byte("package foo\n\nfunc Ignored() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "node_modules", "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "node_modules", "pkg", "index.js"), []byte("export const x = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Intent-to-add file already visible to `git diff` — must not duplicate.
+	if err := os.WriteFile(filepath.Join(dir, "intent.go"), []byte("package foo\n\nfunc Intent() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, dir, "add", "-N", "intent.go")
+
+	g := deleteRepoGraph()
+	g.AddNode(&graph.Node{ID: "fresh.go", Kind: graph.KindFile, Name: "fresh.go", FilePath: "fresh.go", StartLine: 1, EndLine: 3, Language: "go"})
+	g.AddNode(&graph.Node{ID: "fresh.go::Fresh", Kind: graph.KindFunction, Name: "Fresh", FilePath: "fresh.go", StartLine: 3, EndLine: 3, Language: "go"})
+	g.AddNode(&graph.Node{ID: "sub/untracked_sub.go", Kind: graph.KindFile, Name: "sub/untracked_sub.go", FilePath: "sub/untracked_sub.go", StartLine: 1, EndLine: 3, Language: "go"})
+	g.AddNode(&graph.Node{ID: "sub/untracked_sub.go::SubFresh", Kind: graph.KindFunction, Name: "SubFresh", FilePath: "sub/untracked_sub.go", StartLine: 3, EndLine: 3, Language: "go"})
+
+	for _, scope := range []string{"", "unstaged", "all"} {
+		res, err := MapGitWorktreeChangesContext(context.Background(), g, dir, "", scope, "main")
+		if err != nil {
+			t.Fatalf("scope %q: %v", scope, err)
+		}
+		for _, want := range []string{"fresh.go", "sub/untracked_sub.go", "intent.go"} {
+			if !hasFile(res.ChangedFiles, want) {
+				t.Fatalf("scope %q: missing %q in ChangedFiles %v", scope, want, res.ChangedFiles)
+			}
+		}
+		for _, excluded := range []string{"ignored.go", "node_modules/pkg/index.js"} {
+			if hasFile(res.ChangedFiles, excluded) {
+				t.Fatalf("scope %q: ignored file %q leaked into ChangedFiles %v", scope, excluded, res.ChangedFiles)
+			}
+		}
+		fc, ok := findFileChange(res.FileChanges, "fresh.go")
+		if !ok || !fc.Untracked || fc.Kind != FileAdded {
+			t.Fatalf("scope %q: fresh.go FileChange = %+v, want Untracked=true Kind=FileAdded", scope, fc)
+		}
+		intentCount := 0
+		for _, item := range res.FileChanges {
+			if item.Path == "intent.go" {
+				intentCount++
+			}
+		}
+		if intentCount != 1 {
+			t.Fatalf("scope %q: intent.go FileChange count = %d, want 1", scope, intentCount)
+		}
+		symSet := map[string]bool{}
+		for _, cs := range res.ChangedSymbols {
+			if cs.Kind == string(graph.KindFile) {
+				t.Fatalf("scope %q: KindFile leaked into ChangedSymbols: %+v", scope, cs)
+			}
+			symSet[cs.ID] = true
+		}
+		if !symSet["fresh.go::Fresh"] || !symSet["sub/untracked_sub.go::SubFresh"] {
+			t.Fatalf("scope %q: missing untracked symbols in %v", scope, res.ChangedSymbols)
+		}
+	}
+
+	// Two-phase nil-reader then JoinDiffSymbolsContext must retain untracked files & symbols.
+	fileOnly, err := MapGitWorktreeChangesContext(context.Background(), nil, dir, "", "unstaged", "main")
+	if err != nil {
+		t.Fatalf("file-only MapGitWorktreeChangesContext: %v", err)
+	}
+	joined, err := JoinDiffSymbolsContext(context.Background(), g, "", fileOnly)
+	if err != nil {
+		t.Fatalf("JoinDiffSymbolsContext: %v", err)
+	}
+	if !hasFile(joined.ChangedFiles, "fresh.go") {
+		t.Fatalf("JoinDiffSymbolsContext dropped untracked fresh.go from ChangedFiles: %v", joined.ChangedFiles)
+	}
+	foundFresh := false
+	for _, cs := range joined.ChangedSymbols {
+		if cs.ID == "fresh.go::Fresh" {
+			foundFresh = true
+		}
+	}
+	if !foundFresh {
+		t.Fatalf("JoinDiffSymbolsContext missed fresh.go::Fresh: %v", joined.ChangedSymbols)
+	}
+
+	// Staged and compare scopes must exclude untracked files.
+	for _, scope := range []string{"staged", "compare"} {
+		res, err := MapGitWorktreeChangesContext(context.Background(), g, dir, "", scope, "HEAD")
+		if err != nil {
+			t.Fatalf("scope %q: %v", scope, err)
+		}
+		if hasFile(res.ChangedFiles, "fresh.go") || hasFile(res.ChangedFiles, "sub/untracked_sub.go") {
+			t.Fatalf("scope %q must exclude untracked files, got %v", scope, res.ChangedFiles)
+		}
+	}
+
+	// Tracked subdirectory root must return subdirectory-relative paths.
+	subGraph := graph.New()
+	subGraph.AddNode(&graph.Node{ID: "untracked_sub.go::SubFresh", Kind: graph.KindFunction, Name: "SubFresh", FilePath: "untracked_sub.go", StartLine: 3, EndLine: 3, Language: "go"})
+	subRes, err := MapGitWorktreeChangesContext(context.Background(), subGraph, filepath.Join(dir, "sub"), "", "unstaged", "main")
+	if err != nil {
+		t.Fatalf("subdir MapGitWorktreeChangesContext: %v", err)
+	}
+	if !hasFile(subRes.ChangedFiles, "untracked_sub.go") || hasFile(subRes.ChangedFiles, "fresh.go") {
+		t.Fatalf("subdir ChangedFiles = %v, want [untracked_sub.go] only", subRes.ChangedFiles)
+	}
+}
+
+func TestJoinDiffSymbolsContextPreservesPureDeletionStrictGap(t *testing.T) {
+	dir := t.TempDir()
+	gitIn(t, dir, "init")
+	gitIn(t, dir, "config", "user.email", "test@example.com")
+	gitIn(t, dir, "config", "user.name", "Test")
+
+	beforeSrc := "package p\n\nfunc Before() {\n\t_ = 1\n}\n\nfunc Removed() {\n\t_ = 2\n}\n\nfunc After() {\n\t_ = 3\n}\n"
+	afterSrc := "package p\n\nfunc Before() {\n\t_ = 1\n}\n\nfunc After() {\n\t_ = 3\n}\n"
+	fpath := filepath.Join(dir, "gap.go")
+	if err := os.WriteFile(fpath, []byte(beforeSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, dir, "add", "gap.go")
+	gitIn(t, dir, "commit", "-m", "initial")
+	if err := os.WriteFile(fpath, []byte(afterSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Post-edit graph holds Before (lines 3-5) and After (lines 7-9); Removed is gone.
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "gap.go", Kind: graph.KindFile, Name: "gap.go", FilePath: "gap.go", StartLine: 1, EndLine: 9, Language: "go"})
+	g.AddNode(&graph.Node{ID: "gap.go::Before", Kind: graph.KindFunction, Name: "Before", FilePath: "gap.go", StartLine: 3, EndLine: 5, Language: "go"})
+	g.AddNode(&graph.Node{ID: "gap.go::After", Kind: graph.KindFunction, Name: "After", FilePath: "gap.go", StartLine: 7, EndLine: 9, Language: "go"})
+
+	direct, err := MapGitWorktreeChangesContext(context.Background(), g, dir, "", "unstaged", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileOnly, err := MapGitWorktreeChangesContext(context.Background(), nil, dir, "", "unstaged", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	twoPhase, err := JoinDiffSymbolsContext(context.Background(), g, "", fileOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(direct.ChangedSymbols) != 0 || len(twoPhase.ChangedSymbols) != 0 {
+		t.Fatalf("pure deletion between neighbors must not misattribute Before/After: direct=%v twoPhase=%v", direct.ChangedSymbols, twoPhase.ChangedSymbols)
+	}
+}
+
+func BenchmarkMapGitWorktreeChangesUnstaged(b *testing.B) {
+	dir := b.TempDir()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			b.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "bench@example.com")
+	runGit("config", "user.name", "Bench")
+	if err := os.WriteFile(filepath.Join(dir, "tracked.go"), []byte("package p\n\nfunc Tracked() int { return 1 }\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	runGit("add", "tracked.go")
+	runGit("commit", "-m", "init")
+	if err := os.WriteFile(filepath.Join(dir, "tracked.go"), []byte("package p\n\nfunc Tracked() int { return 2 }\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "untracked.go"), []byte("package p\n\nfunc Untracked() int { return 3 }\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "tracked.go::Tracked", Kind: graph.KindFunction, Name: "Tracked", FilePath: "tracked.go", StartLine: 3, EndLine: 3, Language: "go"})
+	g.AddNode(&graph.Node{ID: "untracked.go::Untracked", Kind: graph.KindFunction, Name: "Untracked", FilePath: "untracked.go", StartLine: 3, EndLine: 3, Language: "go"})
+
+	ctx := context.Background()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := MapGitWorktreeChangesContext(ctx, g, dir, "", "unstaged", "HEAD")
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(res.ChangedFiles) != 2 {
+			b.Fatalf("ChangedFiles = %v, want 2 files", res.ChangedFiles)
 		}
 	}
 }
