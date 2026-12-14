@@ -946,6 +946,60 @@ index; queryability and enrichment are separate observed upper bounds with a
 recorded polling interval. Older daemons without `loaded_roots` retain their
 legacy receipt and must still pass source-backed per-root checks.
 
+## Agent development loop
+
+```sh
+go run -trimpath ./bench/load agent-loop --binary /private/bin/gortex --scratch /private/results
+```
+
+Each cell starts a private daemon and one linked checkout. **1, 4, 8 and 32**
+concurrent MCP sessions edit distinct files, first in independent Go packages,
+then with a shared pricing helper and caller. Use `--agents 4 --topology shared
+--loops 2` for a smaller run. Fixture generation, boot and exact worktree admission
+are outside the measured workflow. All cells retain their repositories, stores,
+logs and raw replies under `--scratch`.
+
+Each agent explores once, then repeats editing context → impact → guarded edit →
+immediate symbol source → unstaged change detection → affected tests → diff review.
+`gortex_only_percent` counts offered loops that finish all required steps without
+native tools. Impact must prove the expected direct callers, and test discovery
+must find the fixture test. Change detection checks symbol membership in the
+cumulative unstaged diff, not which edit introduced it. Source and diff review
+must show the entire updated declaration, even in a capped diff. A partial risk
+walk (`review.diff_context` with `complete: false`) does not invalidate it.
+
+First-response accuracy counts only the first try of each logical step. A
+checkout still routing or a route moved before admission permits resending
+the same edit. Dispatcher busy replies permit resending a read or edit only
+with explicit non-delivery. Resends use bounded backoff within the original
+`--deadline`; an edit stops if another attempt as slow as the refusal plus
+backoff would not fit. Only a confirmed no-write refusal permits a native
+edit against the verified predecessor. Ambiguous writes are reconciled on
+disk, never replayed. A failed fallback leaves the loop incomplete. Product
+misses remain in the report; setup, cancellation, daemon crashes, forced
+shutdown and artifact failures fail the command.
+
+`report.json` and stdout contain per-cell metrics and per-loop outcomes.
+`attempts.jsonl` retains individual attempts. `route_moved_refusals` counts
+replies; `edits_with_route_moved`, `route_moved_edits_resent` and
+`route_moved_edits_recovered` count distinct edits. Recovery means an ACK
+after resending, not necessarily Gortex-only completion of the whole loop.
+
+ACK latency ends at the first correct `read.source` response, including exact
+projected source while relationships are pending. It includes RPC time and
+retry waits (`--poll` defaults to 50 ms for pending or stale reads). Each
+acknowledged edit reports source tries, RPC time and wait time. Percentiles
+exclude ACKs without a usable read; `ack_to_semantic_censored` counts them.
+
+Token counts cover MCP response text including retries and notes, not prompts
+or native tools. `tokens_per_completed_loop` includes recovered loops;
+`tokens_per_gortex_only_loop` excludes them. Unrelated publication time is a
+lower bound: reported barrier waits and actual retry delays when the complete
+pending list identifies only independent peers. In independent cells it also
+counts `view_building` retry delays between an exact view and the next local
+edit when a peer acknowledged pending publication after that exact view and
+before the blocked request. Missing measurements are not zeros.
+
 ## Primary contract freshness
 
 `--scenario contract-freshness` (never part of `all`) measures how long a

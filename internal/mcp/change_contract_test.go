@@ -145,7 +145,7 @@ func TestBuildVerificationCommand(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cmd, err := buildVerificationCommand(tt.prediction)
+			cmd, err := buildVerificationCommand(tt.prediction, nil)
 			if tt.wantErr != "" {
 				require.EqualError(t, err, tt.wantErr)
 				return
