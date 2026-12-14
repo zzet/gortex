@@ -61,14 +61,15 @@ type cliExecutor interface {
 // ModeMCP channel — the same warm graph the editor proxies hit, no cold
 // index. It pins the JSON wire format so per-tool decoding is stable.
 type daemonExecutor struct {
-	client         *daemon.Client
-	nextID         int
-	pinJSONDefault bool
+	client            *daemon.Client
+	nextID            int
+	pinJSONDefault    bool
+	defaultFormatMeta bool
 }
 
 func (d *daemonExecutor) CallTool(ctx context.Context, tool string, args map[string]any) (json.RawMessage, error) {
 	d.nextID++
-	frame, err := buildToolCallFrameWithDefault(d.nextID, tool, args, d.pinJSONDefault)
+	frame, err := buildToolCallFrameWithOptions(d.nextID, tool, args, d.pinJSONDefault, d.defaultFormatMeta)
 	if err != nil {
 		return nil, err
 	}
@@ -96,20 +97,30 @@ func buildToolCallFrame(id int, tool string, args map[string]any) ([]byte, error
 }
 
 func buildToolCallFrameWithDefault(id int, tool string, args map[string]any, pinJSON bool) ([]byte, error) {
+	return buildToolCallFrameWithOptions(id, tool, args, pinJSON, false)
+}
+
+func buildToolCallFrameWithOptions(id int, tool string, args map[string]any, pinJSON, defaultFormatMeta bool) ([]byte, error) {
 	if args == nil {
 		args = map[string]any{}
 	}
 	// Default to JSON, but honour a caller-provided format (e.g.
 	// mermaid / dot for diagram output) so the CLI can request the
 	// daemon's other renderers.
+	injectedDefault := false
 	if _, ok := args["format"]; pinJSON && !ok {
 		args["format"] = "json"
+		injectedDefault = true
+	}
+	params := map[string]any{"name": tool, "arguments": args}
+	if defaultFormatMeta || injectedDefault {
+		params["_meta"] = map[string]any{gortexmcp.MetaKeyDefaultFormat: true}
 	}
 	return json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
 		"method":  "tools/call",
-		"params":  map[string]any{"name": tool, "arguments": args},
+		"params":  params,
 	})
 }
 
@@ -143,7 +154,7 @@ func extractToolResult(resp []byte) (json.RawMessage, error) {
 		switch data.ErrorCode {
 		case "repo_not_tracked":
 			return nil, ErrRepoNotTracked
-		case string(gortexmcp.ErrCodeRepoLoading):
+		case string(gortexmcp.ErrCodeRepoLoading), string(gortexmcp.ErrCodeRepoRebuilding):
 			repo := data.Repo
 			if repo == "" {
 				repo = data.RepoPath
@@ -210,6 +221,10 @@ func resolveExecutor(repoPath string) (cliExecutor, error) {
 // of daemon/client defaults; compact calls request facade-v1/hide. Neither path
 // changes the shared daemon or any other session.
 func resolveExecutorWithToolSurface(repoPath, tools, toolsMode string, diagnostics io.Writer) (cliExecutor, error) {
+	return resolveExecutorWithToolSurfaceAndMeta(repoPath, tools, toolsMode, false, diagnostics)
+}
+
+func resolveExecutorWithToolSurfaceAndMeta(repoPath, tools, toolsMode string, defaultFormatMeta bool, diagnostics io.Writer) (cliExecutor, error) {
 	abs, err := filepath.Abs(repoPath)
 	if err != nil {
 		abs = repoPath
@@ -250,8 +265,9 @@ func resolveExecutorWithToolSurface(repoPath, tools, toolsMode string, diagnosti
 		return nil, errors.New("retry shortly because the gortex daemon changed while resolving repository startup")
 	}
 	return &daemonExecutor{
-		client:         c,
-		pinJSONDefault: tools != gortexmcp.FacadeSurfaceVersion,
+		client:            c,
+		pinJSONDefault:    tools != gortexmcp.FacadeSurfaceVersion,
+		defaultFormatMeta: defaultFormatMeta,
 	}, nil
 }
 
@@ -420,7 +436,7 @@ func startupConfiguredRoot(deadline time.Time, instance, cwd string) string {
 	// can take over between ControlProbe and index_health, changing the
 	// phase while the configured repository is still queued or running.
 	repo := health.Repos[0]
-	if repo.State != indexer.RepoLoadQueued && repo.State != indexer.RepoLoadRunning {
+	if repo.State != indexer.RepoLoadQueued && repo.State != indexer.RepoLoadRunning && repo.State != indexer.RepoLoadRebuilding {
 		return ""
 	}
 	return repo.Path

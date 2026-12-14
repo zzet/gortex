@@ -14,11 +14,8 @@ import (
 	"github.com/zzet/gortex/internal/parser/languages"
 )
 
-// BenchmarkEditFileReindex measures the synchronous work an edit_file
-// request pays after the text splice: reindexFile -> IndexFile ->
-// indexFile(resolve=true). Because indexFile does NO change-diffing,
-// re-indexing an unchanged file does the exact same work as a real edit,
-// so we can measure the true hot path without writing to the repo.
+// BenchmarkEditFileReindex measures IndexFile with and without resolution,
+// and the resolver pass alone, without changing the source file.
 //
 // Corpus defaults to the repo root (../.. from internal/indexer) so the
 // graph matches production scale; override with GORTEX_BENCH_CORPUS (a
@@ -81,8 +78,7 @@ func BenchmarkEditFileReindex(b *testing.B) {
 	abs, _ := filepath.Abs(target)
 	graphPath := idx.prefixPath(idx.relKey(abs))
 
-	// 1. Full hot path: parse + evict + add + persist + resolve. This is
-	//    what edit_file pays today.
+	// 1. Parse + evict + add + persist + resolve.
 	b.Run("IndexFile_resolve", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {

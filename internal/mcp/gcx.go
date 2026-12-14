@@ -442,6 +442,22 @@ func encodeBatchSymbols(rows []map[string]any, includeSource bool) ([]byte, erro
 		fields = append(fields, "source")
 	}
 	fields = append(fields, "error")
+	hasErrorMeta := false
+	hasSourceState := false
+	for _, r := range rows {
+		if r["error_code"] != nil || r["retriable"] != nil || r["reason"] != nil || r["suggested_tools"] != nil || r["did_you_mean"] != nil {
+			hasErrorMeta = true
+		}
+		if r["source_state"] != nil || r["source_reason"] != nil {
+			hasSourceState = true
+		}
+	}
+	if hasErrorMeta {
+		fields = append(fields, "error_code", "retriable", "reason", "suggested_tools", "did_you_mean")
+	}
+	if hasSourceState {
+		fields = append(fields, "source_state", "source_reason")
+	}
 	var buf bytes.Buffer
 	enc := newGCX(&buf, "batch_symbols", fields,
 		"count", fmt.Sprintf("%d", len(rows)),
@@ -460,11 +476,44 @@ func encodeBatchSymbols(rows []map[string]any, includeSource bool) ([]byte, erro
 			values = append(values, str(r["source"]))
 		}
 		values = append(values, str(r["error"]))
+		if hasErrorMeta {
+			values = append(values,
+				str(r["error_code"]),
+				str(r["retriable"]),
+				str(r["reason"]),
+				joinStringList(r["suggested_tools"]),
+				joinStringList(r["did_you_mean"]),
+			)
+		}
+		if hasSourceState {
+			values = append(values,
+				str(r["source_state"]),
+				str(r["source_reason"]),
+			)
+		}
 		if err := enc.WriteRow(values...); err != nil {
 			return nil, err
 		}
 	}
 	return buf.Bytes(), enc.Close()
+}
+
+func joinStringList(v any) string {
+	switch xs := v.(type) {
+	case []string:
+		return strings.Join(xs, ",")
+	case []any:
+		if len(xs) == 0 {
+			return ""
+		}
+		parts := make([]string, len(xs))
+		for i, x := range xs {
+			parts[i] = str(x)
+		}
+		return strings.Join(parts, ",")
+	default:
+		return ""
+	}
 }
 
 // zeroEdgeCaveatMeta renders a zero-edge caveat's machine-checkable class
@@ -2828,18 +2877,18 @@ func writeReviewRiskEvidence(buf *bytes.Buffer, tool string, result map[string]a
 }
 
 // encodePRReviewContext renders the deterministic PR-review rollup into GCX1:
-// a one-row summary (verdict + changed-file / changed-symbol counts), a gates
-// row-section (one row per evaluated section with its status + detail), and a
-// diff_context row-section carrying each changed symbol's risk + fan counts.
-// The append-only section layout keeps the encoder forward compatible — a new
-// section adds a row-section, never reorders an existing one.
+// a one-row summary (verdict + changed-file / changed-symbol counts + complete),
+// a gates row-section (one row per evaluated section with its status + detail),
+// and a diff_context row-section carrying each changed symbol's risk + fan
+// counts. The append-only section layout keeps the encoder forward compatible —
+// a new section adds a row-section, never reorders an existing one.
 func encodePRReviewContext(out prReviewContext) ([]byte, error) {
 	var buf bytes.Buffer
 
 	sumEnc := newGCX(&buf, "pr_review_context.summary",
-		[]string{"verdict", "changed_files", "changed_symbols"},
+		[]string{"verdict", "changed_files", "changed_symbols", "complete"},
 	)
-	if err := sumEnc.WriteRow(out.Verdict, len(out.ChangedFiles), out.ChangedSymbols); err != nil {
+	if err := sumEnc.WriteRow(out.Verdict, len(out.ChangedFiles), out.ChangedSymbols, out.Complete); err != nil {
 		return nil, err
 	}
 	if err := sumEnc.Close(); err != nil {

@@ -87,6 +87,16 @@ type Handler struct {
 	// (pinned:false) instead of implying a hold they do not have.
 	baseLeases BaseCorpusLeases
 
+	// readAdmission admits a direct store read the way a tool call is
+	// admitted (see SetDirectReadAdmission). Nil admits every read.
+	readAdmission DirectReadAdmission
+
+	// cwdAdmission applies the daemon's complete tracked-repository admission to
+	// an explicit cwd on /v1/tools calls. It may return either a structured
+	// refusal or a synthetic readiness response. Nil preserves standalone-server
+	// behavior.
+	cwdAdmission func(context.Context, string, string, map[string]any) (int, []byte, bool)
+
 	// promoteTool promotes a deferred tool on demand before a by-name
 	// dispatch (see SetToolPromoter). Nil leaves deferred tools unreachable
 	// until something else promotes them.
@@ -154,19 +164,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) registerRoutes() {
-	h.mux.HandleFunc("GET /v1/health", h.handleHealth)
+	// Endpoints that read the shared store directly take the same read
+	// admission a tool call takes. Health only holds it: liveness must
+	// answer while a repository is pending.
+	h.mux.HandleFunc("GET /v1/health", h.admitDirectRead(h.handleHealth, nil, false))
 	h.mux.HandleFunc("GET /v1/tools", h.handleListTools)
 	h.mux.HandleFunc("POST /v1/tools/", h.handleToolCall)
-	h.mux.HandleFunc("GET /v1/stats", h.handleStats)
-	h.mux.HandleFunc("GET /v1/graph", h.handleGetGraph)
-	h.mux.HandleFunc("GET /v1/graph/constellation", h.handleConstellation)
-	h.mux.HandleFunc("GET /v1/graph/3d", h.handleGraph3D)
-	h.mux.HandleFunc("GET /v1/subgraph", h.handleSubGraph)
+	h.mux.HandleFunc("GET /v1/stats", h.admitDirectRead(h.handleStats, nil, true))
+	h.mux.HandleFunc("GET /v1/graph", h.admitDirectRead(h.handleGetGraph, h.graphReadScope, true))
+	h.mux.HandleFunc("GET /v1/graph/constellation", h.admitDirectRead(h.handleConstellation, nil, true))
+	h.mux.HandleFunc("GET /v1/graph/3d", h.admitDirectRead(h.handleGraph3D, nil, true))
+	h.mux.HandleFunc("GET /v1/subgraph", h.admitDirectRead(h.handleSubGraph, nil, true))
 	h.mux.HandleFunc("GET /v1/events", h.handleEvents)
 	h.mux.HandleFunc("GET /v1/activity", h.handleActivity)
-	h.mux.HandleFunc("GET /v1/caveats", h.handleCaveats)
-	h.mux.HandleFunc("GET /v1/dashboard", h.handleDashboard)
-	h.mux.HandleFunc("GET /v1/repos", h.handleRepos)
+	h.mux.HandleFunc("GET /v1/caveats", h.admitDirectRead(h.handleCaveats, nil, true))
+	h.mux.HandleFunc("GET /v1/dashboard", h.admitDirectRead(h.handleDashboard, nil, true))
+	h.mux.HandleFunc("GET /v1/repos", h.admitDirectRead(h.handleRepos, nil, true))
 	h.mux.HandleFunc("GET /v1/processes", h.handleProcesses)
 	h.mux.HandleFunc("GET /v1/contracts", h.handleContracts)
 	h.mux.HandleFunc("GET /v1/contracts/validate", h.handleContractsValidate)
@@ -183,7 +196,7 @@ func (h *Handler) registerRoutes() {
 	// doesn't yet know which server owns a given workspace; the
 	// response lets the daemon's lookup path skip a roundtrip on every
 	// subsequent query against the workspace.
-	h.mux.HandleFunc("GET /v1/workspaces/{ws}/repos", h.handleWorkspaceRoster)
+	h.mux.HandleFunc("GET /v1/workspaces/{ws}/repos", h.admitDirectRead(h.handleWorkspaceRoster, nil, true))
 	// Editor overlay sessions. Clients register a session, push file
 	// overlays for in-flight edits, and the server merges them on top
 	// of the indexed graph for the duration of the session. The actual
@@ -209,6 +222,13 @@ func (h *Handler) SetOverlayManager(m *daemon.OverlayManager) { h.overlays = m }
 func (h *Handler) SetRouter(r *daemon.Router) {
 	h.router = r
 	h.decision = daemon.NewProxyDecision(func() *daemon.Router { return h.router })
+}
+
+// SetCWDAdmission wires the MCP dispatcher's tracked-repository admission into
+// the REST tool entrypoint. Requests that do not name a cwd bypass this check.
+// A handled result supplies its HTTP status and already-encoded JSON body.
+func (h *Handler) SetCWDAdmission(fn func(context.Context, string, string, map[string]any) (int, []byte, bool)) {
+	h.cwdAdmission = fn
 }
 
 // SetToolPromoter wires the promote-on-demand hook for deferred tools.
@@ -290,14 +310,29 @@ func (h *Handler) peekRouteContext(body []byte, r *http.Request) (scope, cwd str
 		}
 	}
 	if cwd == "" {
-		// HTTP clients without an explicit cwd in the body can pass
-		// it via header — matches the daemon's session-cwd plumbing.
-		// Streamable HTTP transport trims this same header at every
-		// read site; match that so a padded value doesn't silently
-		// become the session's workspace boundary.
-		cwd = strings.TrimSpace(r.Header.Get("X-Gortex-Cwd"))
+		cwd = requestViewCWD(r)
 	}
 	return scope, cwd
+}
+
+// peekToolArguments returns the argument object accepted by the REST tool
+// endpoint. Nested MCP-style arguments take precedence over the legacy flat
+// body, matching the routing context parser above.
+func peekToolArguments(body []byte) map[string]any {
+	var nested struct {
+		Arguments map[string]any `json:"arguments"`
+	}
+	if json.Unmarshal(body, &nested) != nil {
+		return nil
+	}
+	if nested.Arguments != nil {
+		return nested.Arguments
+	}
+	var flat map[string]any
+	if json.Unmarshal(body, &flat) != nil {
+		return nil
+	}
+	return flat
 }
 
 // requestViewCWD returns the workspace boundary this request names: the
@@ -701,6 +736,14 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request) {
 	// the session's workspace boundary from context otherwise sees
 	// nothing and enforces no boundary at all.
 	scope, cwd := h.peekRouteContext(body, r)
+	if cwd != "" && h.cwdAdmission != nil {
+		if status, response, handled := h.cwdAdmission(ctx, cwd, toolName, peekToolArguments(body)); handled {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(response)
+			return
+		}
+	}
 	if cwd != "" {
 		ctx = gortexmcp.WithSessionCWD(ctx, cwd)
 	}
