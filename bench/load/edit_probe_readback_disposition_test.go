@@ -41,3 +41,46 @@ func TestEditProbeConcurrentCommitWitness(t *testing.T) {
 		}
 	}
 }
+
+// A wrong answer that claims an exact view with no pending label and no
+// concurrent same-file commit is a stale read presented as current. Labelled
+// pending answers, refusals, correct answers and reads that raced another
+// commit to the same file are not.
+func TestMarkExactClaimedIncorrect(t *testing.T) {
+	view := "worktree:c1"
+	exact, inexact := true, false
+	none := &editProbeCommitWitness{State: "none_observed"}
+	observed := &editProbeCommitWitness{State: "observed", Commits: []editProbeConcurrentCommit{{Ordinal: 2}}}
+	answer := func(correct bool, isExact *bool, freshness string, witness *editProbeCommitWitness) editProbeReadback {
+		return editProbeReadback{Kind: "source", Correct: correct, ConcurrentCommits: witness, Disposition: &editProbeReadbackDisposition{
+			Kind: editProbeReadbackAnswer, RequestedView: view, ActualView: view, Exact: isExact, FreshnessState: freshness}}
+	}
+	refusal := editProbeReadback{Kind: "source", ConcurrentCommits: none, Disposition: &editProbeReadbackDisposition{
+		Kind: editProbeReadbackTypedRefusal, ErrorCode: "file_view_pending", RequestedView: view, ActualView: view, Exact: &exact}}
+	fallback := answer(false, &exact, "", none)
+	fallback.Disposition.ActualView = "base"
+	for name, tc := range map[string]struct {
+		back editProbeReadback
+		want int
+	}{
+		"exact unlabelled wrong":    {answer(false, &exact, "", none), 1},
+		"exact claimed fresh wrong": {answer(false, &exact, "fresh", none), 1},
+		"labelled pending":          {answer(false, &exact, "pending", none), 0},
+		"raced a same-file commit":  {answer(false, &exact, "", observed), 0},
+		"attribution unavailable":   {answer(false, &exact, "", &editProbeCommitWitness{State: "unavailable"}), 0},
+		"not exact":                 {answer(false, &inexact, "", none), 0},
+		"another view answered":     {fallback, 0},
+		"correct":                   {answer(true, &exact, "", none), 0},
+		"typed refusal":             {refusal, 0},
+	} {
+		record := editProbeRecord{Readbacks: []editProbeReadback{tc.back}}
+		markExactClaimedIncorrect(&record)
+		if record.ExactClaimedIncorrect != tc.want || record.StaleClaimedFresh != (tc.want > 0) || (len(record.Errors) > 0) != (tc.want > 0) {
+			t.Errorf("%s: count=%d stale=%v errors=%v, want count %d", name, record.ExactClaimedIncorrect, record.StaleClaimedFresh, record.Errors, tc.want)
+		}
+	}
+	summary := summarizeEditProbe([]editProbeRecord{{Outcome: "diagnostic_failure", ExactClaimedIncorrect: 2}, {Outcome: "complete"}}, 1)
+	if summary.ExactClaimedIncorrect != 2 {
+		t.Errorf("summary exact_claimed_incorrect = %d, want 2", summary.ExactClaimedIncorrect)
+	}
+}
