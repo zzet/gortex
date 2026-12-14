@@ -476,7 +476,7 @@ func (e *CSharpExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		return nil, err
 	}
 	if hasCSharpConditional(src) {
-		if alt, _, altErr := e.extractCSharp(filePath, blankConditionalDirectives(src)); altErr == nil && csharpSymbolCount(alt) > csharpSymbolCount(res) {
+		if alt, _, altErr := e.extractCSharpSource(filePath, blankConditionalDirectives(src), false); altErr == nil && csharpSymbolCount(alt) > csharpSymbolCount(res) {
 			return alt, nil
 		}
 	}
@@ -507,7 +507,15 @@ func csharpSymbolCount(r *parser.ExtractionResult) int {
 	return n
 }
 
+// extractCSharp extracts one source exactly as it parses.
 func (e *CSharpExtractor) extractCSharp(filePath string, src []byte) (*parser.ExtractionResult, bool, error) {
+	return e.extractCSharpSource(filePath, src, true)
+}
+
+// extractCSharpSource extracts one parse of src. asWritten is false for the
+// directive-blanked variant: its text is not the file's, so no member of it
+// may type a receiver (csharpMemberReceiversAllowed judges the file itself).
+func (e *CSharpExtractor) extractCSharpSource(filePath string, src []byte, asWritten bool) (*parser.ExtractionResult, bool, error) {
 	tree, err := parser.ParseFile(src, e.lang)
 	if err != nil {
 		return nil, false, err
@@ -1224,7 +1232,9 @@ func (e *CSharpExtractor) extractCSharp(filePath string, src []byte) (*parser.Ex
 	// Member accesses ride the same deferred machinery as calls — the
 	// receiver-typing ladder needs the finished tenv.
 	emitCSharpMemberAccesses(accesses, src, filePath, funcRanges,
-		tenvByOwner, builtinsByOwner, result)
+		tenvByOwner, builtinsByOwner, result,
+		&csharpMemberReceivers{src: src, filePath: filePath, result: result, aliases: fileAliases,
+			off: !asWritten || !csharpMemberReceiversAllowed(root, src)})
 
 	// Field-identifier uses reuse the same shadow indexes the receiver
 	// stamps consulted: every DECLARED local by name (typed or not — tenv

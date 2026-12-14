@@ -439,7 +439,11 @@ func (t cppIgnoreMacrosTransform) rewrite(_ string, src []byte) []byte {
 // default for a code graph that indexes every symbol regardless of build
 // flags — sidesteps it. Replacement is space-for-character with tabs and
 // newlines kept, so the file's length and every symbol's line/column stay
-// exact: an offset-preserving pre-parse transform.
+// exact: an offset-preserving pre-parse transform. The directive's `#`
+// becomes languages.CSharpBlankedDirectiveMark instead of a space: white
+// space to the grammar all the same, and the one trace left that the file
+// had conditional code, for the extractor steps that must not trust such a
+// file.
 type csharpPreprocBlankTransform struct{}
 
 func (csharpPreprocBlankTransform) name() string { return "csharp-preproc-blank" }
@@ -453,9 +457,9 @@ func (csharpPreprocBlankTransform) rewrite(_ string, src []byte) []byte {
 }
 
 // blankCSharpPreprocDirectives replaces every conditional-compilation
-// directive line's characters with spaces (tabs and newlines preserved),
-// keeping the byte length identical. Returns src unchanged when it holds no
-// `#` at all.
+// directive line's characters with spaces (tabs and newlines preserved, the
+// `#` marked with languages.CSharpBlankedDirectiveMark), keeping the byte
+// length identical. Returns src unchanged when it holds no `#` at all.
 func blankCSharpPreprocDirectives(src []byte) []byte {
 	if !bytes.ContainsRune(src, '#') {
 		return src
@@ -463,9 +467,12 @@ func blankCSharpPreprocDirectives(src []byte) []byte {
 	return csharpPreprocRe.ReplaceAllFunc(src, func(m []byte) []byte {
 		out := make([]byte, len(m))
 		for i, b := range m {
-			if b == '\t' {
+			switch b {
+			case '\t':
 				out[i] = '\t' // keep tab columns
-			} else {
+			case '#':
+				out[i] = languages.CSharpBlankedDirectiveMark
+			default:
 				out[i] = ' '
 			}
 		}
