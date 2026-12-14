@@ -27,6 +27,9 @@ func NewVueExtractor() *VueExtractor {
 func (e *VueExtractor) Language() string     { return "vue" }
 func (e *VueExtractor) Extensions() []string { return []string{".vue"} }
 
+// Extract parses a Vue SFC. ParseChecked and ParseErrors reflect tree-sitter
+// parsing of carved <script> / <script setup> blocks only (not <template> or
+// <style> markup), and fileNode.Meta["parse_checked_scope"] records "script".
 func (e *VueExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
 	result := &parser.ExtractionResult{ParseChecked: true, ParseErrors: 0}
 	lineCount := 1 + strings.Count(string(src), "\n")
@@ -34,6 +37,7 @@ func (e *VueExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 	fileNode := &graph.Node{
 		ID: filePath, Kind: graph.KindFile, Name: filePath,
 		FilePath: filePath, StartLine: 1, EndLine: lineCount, Language: "vue",
+		Meta: map[string]any{"parse_checked_scope": "script"},
 	}
 	result.Nodes = append(result.Nodes, fileNode)
 

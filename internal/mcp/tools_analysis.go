@@ -397,14 +397,22 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		if err != nil {
 			return detectDiffError(err, repoRoot), nil
 		}
-		keys = make([]string, len(files.ChangedFiles))
-		for i, file := range files.ChangedFiles {
-			keys[i] = analysis.GraphKey(repoPrefix, file, analysis.RepoRelativePath)
+		// Keep untracked paths out of relation-freshness wait keys: untracked
+		// files are not part of tracked-commit publication and are projected
+		// on demand below within a bounded budget.
+		keys = make([]string, 0, len(files.FileChanges))
+		for _, fc := range files.FileChanges {
+			if fc.Untracked || fc.Path == "" {
+				continue
+			}
+			keys = append(keys, analysis.GraphKey(repoPrefix, fc.Path, analysis.RepoRelativePath))
 		}
 		deadline = relationWaitDeadline(ctx, freshness)
-		label = s.awaitRelationFreshness(ctx, nil, keys, deadline)
-		if freshness.requireFresh && label.state != "" {
-			return label.requireFreshError(), nil
+		if len(keys) > 0 {
+			label = s.awaitRelationFreshness(ctx, nil, keys, deadline)
+			if freshness.requireFresh && label.state != "" {
+				return label.requireFreshError(), nil
+			}
 		}
 		diff = files
 	}
@@ -469,17 +477,24 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	if fileChanges == nil {
 		fileChanges = []analysis.FileChange{}
 	}
+	applyUntrackedTruncation := func(result map[string]any) map[string]any {
+		if diff != nil && diff.UntrackedTruncated {
+			result["untracked_truncated"] = true
+			result["untracked_total"] = diff.UntrackedTotal
+		}
+		return result
+	}
 	if graphStatus != "ready" {
-		return respond(map[string]any{
+		return respond(applyUntrackedTruncation(map[string]any{
 			"changed_symbols": []any{}, "changed_files": changedFiles, "file_changes": fileChanges,
 			"risk": "UNKNOWN", "complete": false, "graph_status": graphStatus,
 			"summary": "Git file changes are available; symbol mapping and impact await an exact published graph",
 			"detail":  graphDetail, "scope": scope, "repo": repoPrefix, "repo_root": repoRoot,
-		})
+		}))
 	}
 
 	if len(diff.ChangedSymbols) == 0 {
-		return respond(map[string]any{
+		return respond(applyUntrackedTruncation(map[string]any{
 			"changed_symbols": []any{},
 			"changed_files":   changedFiles,
 			"file_changes":    fileChanges,
@@ -496,13 +511,36 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 			"scope":     scope,
 			"repo":      repoPrefix,
 			"repo_root": repoRoot,
-		})
+		}))
 	}
 
-	// Run impact analysis on the changed symbols
-	symbolIDs := make([]string, len(diff.ChangedSymbols))
-	for i, cs := range diff.ChangedSymbols {
-		symbolIDs[i] = cs.ID
+	// Run impact analysis strictly on tracked changed symbols: untracked files
+	// are reported in changed_files/file_changes/changed_symbols but never
+	// seed impact traversal or relation-freshness waits.
+	symbolIDs := make([]string, 0, len(diff.ChangedSymbols))
+	for _, cs := range diff.ChangedSymbols {
+		if !cs.Untracked {
+			symbolIDs = append(symbolIDs, cs.ID)
+		}
+	}
+	if len(symbolIDs) == 0 {
+		detectResult := applyUntrackedTruncation(map[string]any{
+			"changed_symbols":      diff.ChangedSymbols,
+			"changed_files":        changedFiles,
+			"file_changes":         fileChanges,
+			"risk":                 "NONE",
+			"summary":              "0 direct dependents, 0 transitively affected, 0 test files, risk: NONE",
+			"by_depth":             map[int][]analysis.ImpactEntry{},
+			"affected_processes":   []string{},
+			"affected_communities": []string{},
+			"test_files":           []string{},
+			"total_affected":       0,
+			"note":                 detectUnobservedNote,
+			"scope":                scope,
+			"repo":                 repoPrefix,
+			"repo_root":            repoRoot,
+		})
+		return respond(detectResult)
 	}
 	if !checkoutScoped {
 		// The walk reads the changed symbols' callers, and an edit outside
@@ -526,7 +564,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		}
 	}
 
-	detectResult := map[string]any{
+	detectResult := applyUntrackedTruncation(map[string]any{
 		"changed_symbols":      diff.ChangedSymbols,
 		"changed_files":        changedFiles,
 		"file_changes":         fileChanges,
@@ -542,7 +580,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		"scope":     scope,
 		"repo":      repoPrefix,
 		"repo_root": repoRoot,
-	}
+	})
 	applyImpactDepthPaging(detectResult, impact.ByDepth,
 		req.GetBool("summary_only", false),
 		req.GetInt("offset", 0),
@@ -681,7 +719,7 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	walkCtx := impactWalkContext(impactCtx, freshness)
 	impactReader := s.readerFor(ctx)
 	impact := analysis.AnalyzeImpactContext(walkCtx, impactReader, ids, communities, processes)
-	if targetFile := impactTargetFileFromContext(ctx); targetFile != "" {
+	if targetFile := impactTargetFileFromContext(ctx); targetFile != "" && strings.HasSuffix(strings.ToLower(targetFile), ".vue") {
 		analysis.IncludeFileImporterTestsContext(walkCtx, impactReader, impact, targetFile)
 	}
 	if waits.cutShort() && ctx.Err() == nil {

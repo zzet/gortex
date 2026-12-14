@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -132,11 +133,12 @@ type FileChange struct {
 
 // ChangedSymbol is a symbol affected by a git diff hunk.
 type ChangedSymbol struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Kind     string `json:"kind"`
-	FilePath string `json:"file_path"`
-	Line     int    `json:"start_line"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	FilePath  string `json:"file_path"`
+	Line      int    `json:"start_line"`
+	Untracked bool   `json:"untracked,omitempty"`
 }
 
 // DiffResult is the output of git diff → symbol mapping.
@@ -146,11 +148,13 @@ type ChangedSymbol struct {
 // (docs, manifests, fixtures) and for deletes/renames the graph still indexes
 // under the old path, so an empty ChangedSymbols never means "nothing changed".
 type DiffResult struct {
-	Hunks          []DiffHunk      `json:"hunks"`
-	ChangedSymbols []ChangedSymbol `json:"changed_symbols"`
-	ChangedFiles   []string        `json:"changed_files"`
-	FileChanges    []FileChange    `json:"file_changes"`
-	matchSpans     []MatchSpan
+	Hunks              []DiffHunk      `json:"hunks"`
+	ChangedSymbols     []ChangedSymbol `json:"changed_symbols"`
+	ChangedFiles       []string        `json:"changed_files"`
+	FileChanges        []FileChange    `json:"file_changes"`
+	UntrackedTruncated bool            `json:"untracked_truncated,omitempty"`
+	UntrackedTotal     int             `json:"untracked_total,omitempty"`
+	matchSpans         []MatchSpan
 }
 
 // MapGitDiff parses git diff output and maps changed lines to symbols in the graph.
@@ -197,9 +201,95 @@ func MapGitDiffContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix
 	return res, err
 }
 
+const (
+	// MaxUntrackedWorktreeFiles caps how many untracked working-tree files
+	// MapGitWorktreeChangesContext admits so an unignored build/, target/,
+	// .venv/, or node_modules/ tree cannot flood changed_files, file_changes,
+	// or downstream lookups.
+	MaxUntrackedWorktreeFiles = 64
+
+	// maxUntrackedDirScanEntries bounds the pure-Go probe used to decide
+	// whether a collapsed untracked directory is small enough to expand via
+	// git ls-files; large trees abort after reading a handful of entries.
+	maxUntrackedDirScanEntries      = 64
+	maxUntrackedTotalDirScanEntries = 256
+)
+
+// readDirBounded reads at most limit+1 directory entries without enumerating
+// or sorting an entire large flat directory.
+func readDirBounded(dir string, limit int) ([]os.DirEntry, bool, error) {
+	if limit <= 0 {
+		return nil, true, nil
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(limit + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, false, err
+	}
+	if len(entries) > limit {
+		return entries[:limit], true, nil
+	}
+	return entries, false, nil
+}
+
+// isSmallUntrackedDir performs a bounded BFS over rootDir to decide whether a
+// collapsed untracked directory is small enough to expand with git ls-files.
+// Symlinks and nested .git directories are skipped; returning small=false
+// indicates the directory exceeded either maxFiles or the scan-entry budget.
+func isSmallUntrackedDir(ctx context.Context, rootDir string, maxFiles int, totalScanBudget *int) (observedFiles int, small bool) {
+	if maxFiles <= 0 || totalScanBudget == nil || *totalScanBudget <= 0 {
+		return 0, false
+	}
+	queue := []string{rootDir}
+	dirEntriesScanned := 0
+	for len(queue) > 0 {
+		if ctx.Err() != nil {
+			return observedFiles, false
+		}
+		rem := min(maxUntrackedDirScanEntries-dirEntriesScanned, *totalScanBudget)
+		if rem <= 0 {
+			return max(1, observedFiles), false
+		}
+		dir := queue[0]
+		queue = queue[1:]
+		entries, more, err := readDirBounded(dir, rem)
+		if err != nil {
+			return observedFiles, false
+		}
+		if more {
+			*totalScanBudget -= rem
+			return max(1, observedFiles), false
+		}
+		for _, entry := range entries {
+			dirEntriesScanned++
+			*totalScanBudget--
+			name := entry.Name()
+			if name == ".git" || entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			if entry.IsDir() {
+				queue = append(queue, filepath.Join(dir, name))
+				continue
+			}
+			observedFiles++
+			if observedFiles > maxFiles {
+				return observedFiles, false
+			}
+		}
+	}
+	return observedFiles, true
+}
+
 // MapGitWorktreeChangesContext maps tracked git diff changes and, for
-// working-tree scopes ("" / "unstaged" / "all"), non-ignored untracked files
-// enumerated by `git ls-files --others --exclude-standard -z`.
+// working-tree scopes ("" / "unstaged" / "all"), a bounded set of non-ignored
+// untracked files. Git enumerates with --directory --no-empty-directory so
+// large unignored trees (.venv/, target/, build/) stay collapsed without a full
+// tree walk; only small collapsed directories are expanded, and lists exceeding
+// MaxUntrackedWorktreeFiles set UntrackedTruncated and UntrackedTotal.
 func MapGitWorktreeChangesContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix, scope, baseRef string) (*DiffResult, error) {
 	diff, err := MapGitDiffContext(ctx, g, repoRoot, repoPrefix, scope, baseRef)
 	if err != nil || scope == "staged" || scope == "compare" {
@@ -207,7 +297,11 @@ func MapGitWorktreeChangesContext(ctx context.Context, g graph.Reader, repoRoot,
 	}
 	gitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	output, err := gitcmd.Run(gitcmd.WithClass(gitCtx, gitcmd.Interactive), repoRoot, "ls-files", "--others", "--exclude-standard", "-z")
+	output, err := gitcmd.Run(
+		gitcmd.WithClass(gitCtx, gitcmd.Interactive),
+		repoRoot,
+		"ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "-z",
+	)
 	if err != nil {
 		return nil, gitDiffFailure(gitCtx, repoRoot, err)
 	}
@@ -226,9 +320,27 @@ func MapGitWorktreeChangesContext(ctx context.Context, g graph.Reader, repoRoot,
 			existing[fc.PreviousPath] = true
 		}
 	}
-	var untrackedPaths []string
+	var directFiles []string
+	var collapsedDirs []string
+	seenDirs := make(map[string]bool)
 	for _, raw := range strings.Split(string(output), "\x00") {
-		if raw == "" || strings.HasSuffix(raw, "/") || isUnsafeDiffPath(raw) {
+		if raw == "" {
+			continue
+		}
+		if strings.HasSuffix(raw, "/") {
+			trimmed := strings.TrimSuffix(raw, "/")
+			if trimmed == "" || isUnsafeDiffPath(trimmed) {
+				continue
+			}
+			cleanDir := cleanDiffPath(trimmed)
+			if cleanDir == "" || cleanDir == "." || cleanDir == ".." || strings.HasPrefix(cleanDir, "../") || strings.HasPrefix(cleanDir, "/") || seenDirs[cleanDir] {
+				continue
+			}
+			seenDirs[cleanDir] = true
+			collapsedDirs = append(collapsedDirs, cleanDir)
+			continue
+		}
+		if isUnsafeDiffPath(raw) {
 			continue
 		}
 		clean := cleanDiffPath(raw)
@@ -236,13 +348,87 @@ func MapGitWorktreeChangesContext(ctx context.Context, g graph.Reader, repoRoot,
 			continue
 		}
 		existing[clean] = true
-		untrackedPaths = append(untrackedPaths, clean)
+		directFiles = append(directFiles, clean)
 	}
-	if len(untrackedPaths) == 0 {
+	if len(directFiles) == 0 && len(collapsedDirs) == 0 {
 		return diff, nil
 	}
-	sort.Strings(untrackedPaths)
-	for _, clean := range untrackedPaths {
+	sort.Strings(directFiles)
+	sort.Strings(collapsedDirs)
+
+	var kept []string
+	untrackedTotal := len(directFiles)
+	if len(directFiles) > MaxUntrackedWorktreeFiles {
+		kept = append(kept, directFiles[:MaxUntrackedWorktreeFiles]...)
+		diff.UntrackedTruncated = true
+		untrackedTotal += len(collapsedDirs)
+	} else {
+		kept = append(kept, directFiles...)
+		if len(collapsedDirs) > 0 {
+			remaining := MaxUntrackedWorktreeFiles - len(kept)
+			if remaining <= 0 {
+				diff.UntrackedTruncated = true
+				untrackedTotal += len(collapsedDirs)
+			} else {
+				probeBudget := remaining
+				scanBudget := maxUntrackedTotalDirScanEntries
+				var smallDirs []string
+				for _, dir := range collapsedDirs {
+					if probeBudget <= 0 || scanBudget <= 0 {
+						diff.UntrackedTruncated = true
+						untrackedTotal++
+						continue
+					}
+					obs, small := isSmallUntrackedDir(gitCtx, filepath.Join(repoRoot, filepath.FromSlash(dir)), probeBudget, &scanBudget)
+					if !small {
+						diff.UntrackedTruncated = true
+						untrackedTotal += max(1, obs)
+						continue
+					}
+					smallDirs = append(smallDirs, dir+"/")
+					probeBudget -= obs
+				}
+				if len(smallDirs) > 0 {
+					args := make([]string, 0, 5+len(smallDirs))
+					args = append(args, "ls-files", "--others", "--exclude-standard", "-z", "--")
+					args = append(args, smallDirs...)
+					expandedOut, expErr := gitcmd.Run(gitcmd.WithClass(gitCtx, gitcmd.Interactive), repoRoot, args...)
+					if expErr != nil {
+						return nil, gitDiffFailure(gitCtx, repoRoot, expErr)
+					}
+					var expanded []string
+					for _, raw := range strings.Split(string(expandedOut), "\x00") {
+						if raw == "" || strings.HasSuffix(raw, "/") || isUnsafeDiffPath(raw) {
+							continue
+						}
+						clean := cleanDiffPath(raw)
+						if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") || existing[clean] {
+							continue
+						}
+						existing[clean] = true
+						expanded = append(expanded, clean)
+					}
+					sort.Strings(expanded)
+					untrackedTotal += len(expanded)
+					room := MaxUntrackedWorktreeFiles - len(kept)
+					if len(expanded) > room {
+						kept = append(kept, expanded[:room]...)
+						diff.UntrackedTruncated = true
+					} else {
+						kept = append(kept, expanded...)
+					}
+				}
+			}
+		}
+	}
+	if diff.UntrackedTruncated {
+		diff.UntrackedTotal = untrackedTotal
+	}
+	if len(kept) == 0 {
+		return diff, nil
+	}
+	sort.Strings(kept)
+	for _, clean := range kept {
 		diff.FileChanges = append(diff.FileChanges, FileChange{
 			Path:      clean,
 			Kind:      FileAdded,
@@ -256,7 +442,7 @@ func MapGitWorktreeChangesContext(ctx context.Context, g graph.Reader, repoRoot,
 		for _, cs := range diff.ChangedSymbols {
 			symbolSeen[cs.ID] = true
 		}
-		for _, clean := range untrackedPaths {
+		for _, clean := range kept {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -269,11 +455,12 @@ func MapGitWorktreeChangesContext(ctx context.Context, g graph.Reader, repoRoot,
 				}
 				symbolSeen[n.ID] = true
 				diff.ChangedSymbols = append(diff.ChangedSymbols, ChangedSymbol{
-					ID:       n.ID,
-					Name:     n.Name,
-					Kind:     string(n.Kind),
-					FilePath: n.FilePath,
-					Line:     n.StartLine,
+					ID:        n.ID,
+					Name:      n.Name,
+					Kind:      string(n.Kind),
+					FilePath:  n.FilePath,
+					Line:      n.StartLine,
+					Untracked: true,
 				})
 			}
 		}
@@ -289,11 +476,18 @@ func JoinDiffSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix stri
 	if diff == nil {
 		return &DiffResult{}, nil
 	}
+	var res *DiffResult
+	var err error
 	if len(diff.matchSpans) > 0 || len(diff.Hunks) == 0 {
-		res, _, err := MapDiffSpansContext(ctx, g, repoPrefix, diff.matchSpans, diff.Hunks, diff.FileChanges)
-		return res, err
+		res, _, err = MapDiffSpansContext(ctx, g, repoPrefix, diff.matchSpans, diff.Hunks, diff.FileChanges)
+	} else {
+		res, err = joinHunksToSymbolsContext(ctx, g, repoPrefix, diff.Hunks, diff.FileChanges)
 	}
-	return joinHunksToSymbolsContext(ctx, g, repoPrefix, diff.Hunks, diff.FileChanges)
+	if err == nil && res != nil {
+		res.UntrackedTruncated = diff.UntrackedTruncated
+		res.UntrackedTotal = diff.UntrackedTotal
+	}
+	return res, err
 }
 
 // PathDomain names the vocabulary a file path is spelled in. The two overlap,
@@ -430,17 +624,18 @@ func MapDiffSpansContext(
 	type annotationSite struct{ start, end int }
 	annotationSites := make(map[string]map[string][]annotationSite)
 
-	addSymbol := func(n *graph.Node) {
+	addSymbol := func(n *graph.Node, untracked bool) {
 		if n == nil || n.Kind == graph.KindFile || isSharedAnnotation(n) || symbolSeen[n.ID] {
 			return
 		}
 		symbolSeen[n.ID] = true
 		result.ChangedSymbols = append(result.ChangedSymbols, ChangedSymbol{
-			ID:       n.ID,
-			Name:     n.Name,
-			Kind:     string(n.Kind),
-			FilePath: n.FilePath,
-			Line:     n.StartLine,
+			ID:        n.ID,
+			Name:      n.Name,
+			Kind:      string(n.Kind),
+			FilePath:  n.FilePath,
+			Line:      n.StartLine,
+			Untracked: untracked,
 		})
 	}
 
@@ -475,7 +670,7 @@ func MapDiffSpansContext(
 				continue
 			}
 			if span.Overlaps(n.StartLine, n.EndLine) {
-				addSymbol(n)
+				addSymbol(n, false)
 				continue
 			}
 			// An attribute may precede the declaration range. Walk from the
@@ -512,7 +707,7 @@ func MapDiffSpansContext(
 			}
 			for _, site := range byOwner[n.ID] {
 				if span.Overlaps(site.start, site.end) {
-					addSymbol(n)
+					addSymbol(n, false)
 					break
 				}
 			}
@@ -541,7 +736,7 @@ func MapDiffSpansContext(
 					if err := ctx.Err(); err != nil {
 						return nil, nil, err
 					}
-					addSymbol(n)
+					addSymbol(n, true)
 				}
 			}
 			continue
@@ -565,7 +760,7 @@ func MapDiffSpansContext(
 			if err := ctx.Err(); err != nil {
 				return nil, nil, err
 			}
-			addSymbol(n)
+			addSymbol(n, false)
 		}
 	}
 

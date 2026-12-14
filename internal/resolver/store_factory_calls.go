@@ -20,7 +20,9 @@ func IsSynthesizedBy(e *graph.Edge, name string) bool {
 
 // ResolveStoreFactoryCallsForFilesWithSelection re-runs store-factory action
 // binding for changed JS/TS and embedded-script markup files when structural
-// reparses do not schedule the full framework synthesizer registry.
+// reparses do not schedule the full framework synthesizer registry. Returns 0
+// without reading incoming edges, neighbours, or named targets when the edited
+// files contain neither store-factory action nodes nor store-factory call edges.
 func ResolveStoreFactoryCallsForFilesWithSelection(
 	g graph.Store,
 	scope map[string]bool,
@@ -31,7 +33,31 @@ func ResolveStoreFactoryCallsForFilesWithSelection(
 		return 0
 	}
 	seed := newFrameworkDeclaredSeed(g, frameworkScopeForFiles(g, scope, files), files)
+	if !seedHasStoreFactoryActivity(seed) {
+		return 0
+	}
 	return resolveStoreFactoryCalls(seed.passStore(SynthStoreFactory), nil)
+}
+
+func seedHasStoreFactoryActivity(seed *frameworkDeclaredSeed) bool {
+	if seed == nil || len(seed.fileIDs) == 0 {
+		return false
+	}
+	for _, node := range seed.fileNodes {
+		if node != nil && node.Meta != nil {
+			if binding, _ := node.Meta["store_factory"].(string); binding != "" {
+				return true
+			}
+		}
+	}
+	if seed.store != nil {
+		for row := range graph.EdgesInScopeSeq(seed.store, seed.scope.repoPrefixes, seed.scope.filePaths, graph.EdgeCalls) {
+			if frameworkEdgeVia(row.Edge) == storeFactoryVia {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func hasStoreFactoryScriptFile(files []string) bool {

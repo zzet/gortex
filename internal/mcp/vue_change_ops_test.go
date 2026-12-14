@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -372,6 +373,42 @@ describe("payment SSR", () => {
 		}
 	}
 	require.True(t, foundProjectedSymbol, "expected projected symbol verifyServerPaymentSSR in changed_symbols: %v", detectResp["changed_symbols"])
+	require.Equal(t, "NONE", detectResp["risk"], "untracked-only detect must not seed impact analysis: %v", detectResp)
+
+	// 4b. Large unignored directory reports untracked_truncated without flooding changed_files or seeding impact.
+	largeVenvDir := filepath.Join(repoRoot, "unignored_venv", "site-packages")
+	require.NoError(t, os.MkdirAll(largeVenvDir, 0o755))
+	for i := 0; i < 120; i++ {
+		require.NoError(t, os.WriteFile(filepath.Join(largeVenvDir, fmt.Sprintf("mod_%03d.py", i)), []byte("def f(): return 1\n"), 0o644))
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(repoRoot, "unignored_venv")) })
+
+	truncDetectResp := callFacadeJSON(t, srv, ctx, 8, "change", map[string]any{
+		"operation": "detect",
+		"output":    map[string]any{"format": "json"},
+	})
+	require.Equal(t, true, truncDetectResp["untracked_truncated"], "detect=%v", truncDetectResp)
+	require.Greater(t, truncDetectResp["untracked_total"], float64(1), "detect=%v", truncDetectResp)
+	require.Contains(t, toStringSlice(truncDetectResp["changed_files"]), untrackedRel)
+	for _, f := range toStringSlice(truncDetectResp["changed_files"]) {
+		require.False(t, strings.HasPrefix(f, "unignored_venv/"), "large unignored dir leaked into changed_files: %s", f)
+	}
+
+	// 4c. Non-Vue file-targeted impact does not add type-only importing tests via IncludeFileImporterTestsContext.
+	typeOnlySpecRel := "app/stores/tests/account-types.spec.ts"
+	writeVueFixtureFiles(t, repoRoot, map[string]string{
+		typeOnlySpecRel: "import type { useAccountStore } from '~/stores/account';\nexport type AccountStoreType = ReturnType<typeof useAccountStore>;\n",
+	})
+	_, err = mi.IncrementalReindexRepo(prefix, []string{typeOnlySpecRel})
+	require.NoError(t, err)
+	nonVueImpactResp := callFacadeJSON(t, srv, ctx, 9, "change", map[string]any{
+		"operation": "impact",
+		"target":    map[string]any{"file": "app/stores/account.ts"},
+		"output":    map[string]any{"format": "json"},
+	})
+	for _, tf := range toStringSlice(nonVueImpactResp["test_files"]) {
+		require.NotContains(t, tf, "account-types.spec.ts", "non-Vue target.file must not add type-only importing spec: %v", nonVueImpactResp)
+	}
 
 	// 5. FrameworkSynthesizers = [] leaves store-factory calls unbound across both Resolver and CrossRepoResolver.
 	t.Run("FrameworkSynthesizersDisabled", func(t *testing.T) {

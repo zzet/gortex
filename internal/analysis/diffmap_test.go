@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path"
@@ -999,6 +1000,176 @@ func TestJoinDiffSymbolsContextPreservesPureDeletionStrictGap(t *testing.T) {
 	}
 	if len(direct.ChangedSymbols) != 0 || len(twoPhase.ChangedSymbols) != 0 {
 		t.Fatalf("pure deletion between neighbors must not misattribute Before/After: direct=%v twoPhase=%v", direct.ChangedSymbols, twoPhase.ChangedSymbols)
+	}
+}
+
+func TestMapGitWorktreeChangesUntrackedCapAndDirectoryCollapse(t *testing.T) {
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("*.log\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tracked.go"), []byte("package p\n\nfunc Tracked() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".gitignore", "tracked.go")
+	runGit("commit", "-m", "init")
+
+	// Small new untracked directory expands and respects .gitignore.
+	smallDir := filepath.Join(dir, "newtests")
+	if err := os.MkdirAll(smallDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"a.spec.ts", "b.spec.ts", "debug.log"} {
+		if err := os.WriteFile(filepath.Join(smallDir, f), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	smallRes, err := MapGitWorktreeChangesContext(context.Background(), nil, dir, "", "unstaged", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if smallRes.UntrackedTruncated {
+		t.Fatalf("small untracked directory unexpectedly truncated: %+v", smallRes)
+	}
+	if len(smallRes.ChangedFiles) != 2 || smallRes.ChangedFiles[0] != "newtests/a.spec.ts" || smallRes.ChangedFiles[1] != "newtests/b.spec.ts" {
+		t.Fatalf("small dir ChangedFiles = %v, want [newtests/a.spec.ts newtests/b.spec.ts]", smallRes.ChangedFiles)
+	}
+
+	// Large unignored directory stays collapsed, triggers truncation, and never floods ChangedFiles.
+	largeDir := filepath.Join(dir, "unignored_venv", "site-packages")
+	if err := os.MkdirAll(largeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 150; i++ {
+		name := filepath.Join(largeDir, fmt.Sprintf("mod_%03d.py", i))
+		if err := os.WriteFile(name, []byte("x = 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "direct.spec.ts"), []byte("export const ok = true;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	largeRes, err := MapGitWorktreeChangesContext(context.Background(), nil, dir, "", "unstaged", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !largeRes.UntrackedTruncated || largeRes.UntrackedTotal <= len(largeRes.ChangedFiles) {
+		t.Fatalf("expected truncation for large unignored dir: truncated=%v total=%d files=%v",
+			largeRes.UntrackedTruncated, largeRes.UntrackedTotal, largeRes.ChangedFiles)
+	}
+	for _, f := range largeRes.ChangedFiles {
+		if strings.HasPrefix(f, "unignored_venv/") {
+			t.Fatalf("large unignored dir leaked into ChangedFiles: %s", f)
+		}
+	}
+	// JoinDiffSymbolsContext preserves truncation flags and marks untracked symbols.
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "direct.spec.ts::ok", Kind: graph.KindConstant, Name: "ok", FilePath: "direct.spec.ts", StartLine: 1, EndLine: 1, Language: "typescript"})
+	joined, err := JoinDiffSymbolsContext(context.Background(), g, "", largeRes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !joined.UntrackedTruncated || joined.UntrackedTotal != largeRes.UntrackedTotal {
+		t.Fatalf("JoinDiffSymbolsContext lost truncation metadata: got (%v, %d), want (%v, %d)",
+			joined.UntrackedTruncated, joined.UntrackedTotal, largeRes.UntrackedTruncated, largeRes.UntrackedTotal)
+	}
+	if len(joined.ChangedSymbols) != 1 || !joined.ChangedSymbols[0].Untracked {
+		t.Fatalf("expected 1 Untracked ChangedSymbol, got %+v", joined.ChangedSymbols)
+	}
+
+	// Direct loose untracked files above MaxUntrackedWorktreeFiles are capped with exact total.
+	if err := os.RemoveAll(filepath.Join(dir, "unignored_venv")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(smallDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "direct.spec.ts")); err != nil {
+		t.Fatal(err)
+	}
+	const looseTotal = MaxUntrackedWorktreeFiles + 16
+	for i := 0; i < looseTotal; i++ {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("loose_%03d.ts", i)), []byte("export const v = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cappedRes, err := MapGitWorktreeChangesContext(context.Background(), nil, dir, "", "unstaged", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cappedRes.UntrackedTruncated || cappedRes.UntrackedTotal != looseTotal {
+		t.Fatalf("capped loose files: truncated=%v total=%d, want true/%d",
+			cappedRes.UntrackedTruncated, cappedRes.UntrackedTotal, looseTotal)
+	}
+	if len(cappedRes.ChangedFiles) != MaxUntrackedWorktreeFiles || len(cappedRes.FileChanges) != MaxUntrackedWorktreeFiles {
+		t.Fatalf("capped counts = files:%d changes:%d, want %d",
+			len(cappedRes.ChangedFiles), len(cappedRes.FileChanges), MaxUntrackedWorktreeFiles)
+	}
+}
+
+func BenchmarkMapGitWorktreeChangesLargeUntrackedTree(b *testing.B) {
+	dir := b.TempDir()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			b.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "bench@example.com")
+	runGit("config", "user.name", "Bench")
+	if err := os.WriteFile(filepath.Join(dir, "tracked.go"), []byte("package p\n\nfunc Tracked() int { return 1 }\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	runGit("add", "tracked.go")
+	runGit("commit", "-m", "init")
+	if err := os.WriteFile(filepath.Join(dir, "tracked.go"), []byte("package p\n\nfunc Tracked() int { return 2 }\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "spec_a.ts"), []byte("export const a = 1;\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "spec_b.ts"), []byte("export const b = 2;\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	// 5,000 unignored files inside a stray .venv-like directory (50 subdirs x 100 files).
+	for d := 0; d < 50; d++ {
+		sub := filepath.Join(dir, "unignored_venv", "lib", fmt.Sprintf("pkg_%02d", d))
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			b.Fatal(err)
+		}
+		for f := 0; f < 100; f++ {
+			if err := os.WriteFile(filepath.Join(sub, fmt.Sprintf("f_%03d.py", f)), []byte("x = 1\n"), 0o644); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "tracked.go::Tracked", Kind: graph.KindFunction, Name: "Tracked", FilePath: "tracked.go", StartLine: 3, EndLine: 3, Language: "go"})
+
+	ctx := context.Background()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := MapGitWorktreeChangesContext(ctx, g, dir, "", "unstaged", "HEAD")
+		if err != nil {
+			b.Fatal(err)
+		}
+		if !res.UntrackedTruncated || len(res.ChangedFiles) != 3 {
+			b.Fatalf("truncated=%v ChangedFiles=%v, want true and 3 files", res.UntrackedTruncated, res.ChangedFiles)
+		}
 	}
 }
 

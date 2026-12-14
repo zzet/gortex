@@ -341,3 +341,145 @@ function Preview(PaymentPage: any) {
 		t.Errorf("parameter-shadowed JSX <PaymentPage/> in Preview must not emit vue_import ref")
 	}
 }
+
+func TestPinia_AmbiguousMultiGetterReassignmentAndShadowing(t *testing.T) {
+	t.Run("sibling_describes_sharing_outer_let_bind_nothing", func(t *testing.T) {
+		src := `let store: any;
+
+describe('store A', () => {
+  beforeEach(() => {
+    store = useAlphaStore();
+  });
+  it('calls alpha reset', () => {
+    store.reset();
+  });
+});
+
+describe('store B', () => {
+  beforeEach(() => {
+    store = useBetaStore();
+  });
+  it('calls beta reset', () => {
+    store.reset();
+  });
+});
+`
+		res, err := NewTypeScriptExtractor().Extract("stores/shared.spec.ts", []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range res.Edges {
+			if e.Kind == graph.EdgeCalls && e.Meta != nil && e.Meta["via"] == "store-factory" {
+				t.Fatalf("ambiguous shared outer store must bind nothing, got edge %+v", e)
+			}
+		}
+	})
+
+	t.Run("same_scope_reassignment_to_other_getter_or_mock_binds_nothing", func(t *testing.T) {
+		src := `function testReassign() {
+  let s: any = useAlphaStore();
+  s.reset();
+  s = useBetaStore();
+  s.reset();
+}
+
+function testMockReassign(mockStore: any) {
+  let s: any = useAlphaStore();
+  s = mockStore;
+  s.reset();
+}
+`
+		res, err := NewTypeScriptExtractor().Extract("stores/reassign.spec.ts", []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range res.Edges {
+			if e.Kind == graph.EdgeCalls && e.Meta != nil && e.Meta["via"] == "store-factory" {
+				t.Fatalf("reassigned store must bind nothing, got edge %+v", e)
+			}
+		}
+	})
+
+	t.Run("inner_const_and_parameter_shadow_bind_nothing", func(t *testing.T) {
+		src := `const store = useAlphaStore();
+
+function innerConst(fake: any) {
+  const store = fake;
+  store.reset();
+}
+
+const innerParam = (store: any) => {
+  store.reset();
+};
+`
+		res, err := NewTypeScriptExtractor().Extract("stores/shadow.spec.ts", []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range res.Edges {
+			if e.Kind == graph.EdgeCalls && e.Meta != nil && e.Meta["via"] == "store-factory" {
+				t.Fatalf("shadowed store calls must bind nothing, got edge %+v", e)
+			}
+		}
+	})
+
+	t.Run("afterEach_nullish_reset_and_separate_describes_still_bind", func(t *testing.T) {
+		src := `describe('alpha', () => {
+  let store: any;
+  beforeEach(() => { store = useAlphaStore(); });
+  afterEach(() => { store = undefined; });
+  it('runs alpha', () => { store.reset(); });
+});
+
+describe('beta', () => {
+  let store: any;
+  beforeEach(() => { store = useBetaStore(); });
+  afterEach(() => { store = null; });
+  it('runs beta', () => { store.reset(); });
+});
+`
+		res, err := NewTypeScriptExtractor().Extract("stores/isolated.spec.ts", []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]bool{}
+		for _, e := range res.Edges {
+			if e.Kind == graph.EdgeCalls && e.Meta != nil && e.Meta["via"] == "store-factory" {
+				got[e.To] = true
+			}
+		}
+		if !got["unresolved::useAlphaStore.reset"] || !got["unresolved::useBetaStore.reset"] {
+			t.Fatalf("expected isolated describes to bind both getters, got %v", got)
+		}
+	})
+
+	t.Run("non_pinia_store_tokens_skipped_by_fast_scan", func(t *testing.T) {
+		for _, src := range []string{
+			`export class StoreService { reset() {} }`,
+			`const s = createStore(reducer); s.dispatch(action);`,
+			`const s = useStore(); s.select(getUser);`,
+			`export const BookStore = { buy() {} };`,
+		} {
+			if hasPiniaGetterToken([]byte(src)) {
+				t.Fatalf("hasPiniaGetterToken(%q) = true, want false", src)
+			}
+		}
+		if !hasPiniaGetterToken([]byte(`const s = useAccountStore(); s.fetchPaymentList();`)) {
+			t.Fatal("hasPiniaGetterToken missed useAccountStore()")
+		}
+	})
+
+	t.Run("vue_extractor_marks_script_only_parse_checked_scope", func(t *testing.T) {
+		src := `<template><div>hello</div></template>
+<script setup lang="ts">
+const count = 1;
+</script>`
+		res, err := NewVueExtractor().Extract("Sample.vue", []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Nodes) == 0 || res.Nodes[0].Meta["parse_checked_scope"] != "script" {
+			t.Fatalf("expected fileNode parse_checked_scope=script, got %+v", res.Nodes[0].Meta)
+		}
+	})
+}

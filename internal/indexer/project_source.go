@@ -17,7 +17,7 @@ import (
 var projectionLanguages = map[string]bool{
 	"go":         true,
 	"typescript": true,
-	"vue":        true,
+	"vue":        true, // ParseChecked/ParseErrors verdict covers carved <script>/<script setup> blocks only (not <template>/<style>)
 	"python":     true,
 	"c":          true,
 	"java":       true,

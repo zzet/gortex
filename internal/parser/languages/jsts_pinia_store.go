@@ -20,6 +20,58 @@ import (
 // SynthStoreFactory resolves across files. Shared by the JS and TS extractors
 // (and, through Vue's <script> delegation, by .vue single-file components).
 
+// piniaAmbiguousGetter marks a variable assigned from conflicting store
+// getters or reassigned to a non-store value; calls on an ambiguous local
+// emit no store-factory edge rather than guessing.
+const piniaAmbiguousGetter = "\x00ambiguous"
+
+func isJSIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+// hasPiniaGetterToken reports whether src contains a JS/TS identifier matching
+// piniaStoreGetterName (`use<NonEmpty>Store`), avoiding AST walks on non-Pinia
+// files that merely contain "Store" (NgRx, Redux, domain classes) while still
+// covering Nuxt auto-imported getters that have no `pinia` import.
+func hasPiniaGetterToken(src []byte) bool {
+	const suffix = "Store"
+	for i := 0; i < len(src); {
+		rel := bytes.Index(src[i:], []byte(suffix))
+		if rel < 0 {
+			return false
+		}
+		end := i + rel + len(suffix)
+		if end < len(src) && isJSIdentByte(src[end]) {
+			i = end
+			continue
+		}
+		start := i + rel
+		for start > 0 && isJSIdentByte(src[start-1]) {
+			start--
+		}
+		if end-start > len("useStore") && bytes.HasPrefix(src[start:end], []byte("use")) {
+			return true
+		}
+		i = end
+	}
+	return false
+}
+
+func isPiniaNullishReset(n *sitter.Node, src []byte) bool {
+	n = unwrapPiniaExpr(n)
+	if n == nil {
+		return false
+	}
+	switch n.Type() {
+	case "null", "undefined":
+		return true
+	case "identifier":
+		return n.Content(src) == "undefined"
+	}
+	return false
+}
+
 // piniaStoreGetterName reports whether a callee name is a Pinia store
 // getter by the framework convention: `use<Name>Store`.
 func piniaStoreGetterName(name string) bool {
@@ -108,9 +160,19 @@ func capturePiniaStoreCalls(result *parser.ExtractionResult, root *sitter.Node, 
 	if !bytes.Contains(src, []byte("Store")) {
 		return
 	}
+	hasDefineStore := bytes.Contains(src, []byte("defineStore"))
+	hasGetterToken := hasPiniaGetterToken(src)
+	if !hasDefineStore && !hasGetterToken {
+		return
+	}
 	// 0. Tag setup-store actions (returned functions) so they join the
 	// store-factory index the options-API path already populates.
-	tagPiniaSetupStoreActions(result, root, filePath, src)
+	if hasDefineStore {
+		tagPiniaSetupStoreActions(result, root, filePath, src)
+	}
+	if !hasGetterToken {
+		return
+	}
 
 	// 1. Lexically scoped bindings keyed by scopeNode.Id() (tsitter allocates
 	// fresh *sitter.Node wrappers per AST navigation).
@@ -130,7 +192,7 @@ func capturePiniaStoreCalls(result *parser.ExtractionResult, root *sitter.Node, 
 		}
 		m[varName] = true
 	}
-	setScopeGetter := func(scopeID uintptr, varName, getter string) {
+	recordScopeGetter := func(scopeID uintptr, varName, getter string) {
 		if scopeID == 0 || varName == "" || getter == "" {
 			return
 		}
@@ -139,9 +201,13 @@ func capturePiniaStoreCalls(result *parser.ExtractionResult, root *sitter.Node, 
 			m = make(map[string]string)
 			scopeGetter[scopeID] = m
 		}
+		if cur, exists := m[varName]; exists && cur != getter {
+			m[varName] = piniaAmbiguousGetter
+			return
+		}
 		m[varName] = getter
 	}
-	setScopeDestructured := func(scopeID uintptr, local, getter, action string) {
+	recordScopeDestructured := func(scopeID uintptr, local, getter, action string) {
 		if scopeID == 0 || local == "" || getter == "" || action == "" {
 			return
 		}
@@ -149,6 +215,10 @@ func capturePiniaStoreCalls(result *parser.ExtractionResult, root *sitter.Node, 
 		if m == nil {
 			m = make(map[string]piniaActionRef)
 			scopeDestructured[scopeID] = m
+		}
+		if cur, exists := m[local]; exists && (cur.getter != getter || cur.action != action) {
+			m[local] = piniaActionRef{getter: piniaAmbiguousGetter}
+			return
 		}
 		m[local] = piniaActionRef{getter: getter, action: action}
 	}
@@ -188,13 +258,17 @@ func capturePiniaStoreCalls(result *parser.ExtractionResult, root *sitter.Node, 
 				return
 			}
 			visitJSPattern(nameNode, src, func(v string) { markDeclared(scopeID, v) })
-			getter := piniaCallGetter(n.ChildByFieldName("value"), src)
+			valNode := n.ChildByFieldName("value")
+			getter := piniaCallGetter(valNode, src)
 			if getter == "" {
+				if valNode != nil && !isPiniaNullishReset(valNode, src) && nameNode.Type() == "identifier" {
+					recordScopeGetter(scopeID, nameNode.Content(src), piniaAmbiguousGetter)
+				}
 				return
 			}
 			switch nameNode.Type() {
 			case "identifier":
-				setScopeGetter(scopeID, nameNode.Content(src), getter)
+				recordScopeGetter(scopeID, nameNode.Content(src), getter)
 			case "object_pattern":
 				for i, nc := 0, int(nameNode.NamedChildCount()); i < nc; i++ {
 					c := nameNode.NamedChild(i)
@@ -204,12 +278,12 @@ func capturePiniaStoreCalls(result *parser.ExtractionResult, root *sitter.Node, 
 					switch c.Type() {
 					case "shorthand_property_identifier_pattern":
 						ident := c.Content(src)
-						setScopeDestructured(scopeID, ident, getter, ident)
+						recordScopeDestructured(scopeID, ident, getter, ident)
 					case "object_assignment_pattern":
 						if left := c.ChildByFieldName("left"); left != nil &&
 							(left.Type() == "shorthand_property_identifier_pattern" || left.Type() == "identifier") {
 							ident := left.Content(src)
-							setScopeDestructured(scopeID, ident, getter, ident)
+							recordScopeDestructured(scopeID, ident, getter, ident)
 						}
 					case "pair_pattern":
 						origProp := rtkPairKey(c, src)
@@ -218,7 +292,7 @@ func capturePiniaStoreCalls(result *parser.ExtractionResult, root *sitter.Node, 
 							valNode = valNode.ChildByFieldName("left")
 						}
 						if origProp != "" && valNode != nil && valNode.Type() == "identifier" {
-							setScopeDestructured(scopeID, valNode.Content(src), getter, origProp)
+							recordScopeDestructured(scopeID, valNode.Content(src), getter, origProp)
 						}
 					}
 				}
@@ -229,9 +303,13 @@ func capturePiniaStoreCalls(result *parser.ExtractionResult, root *sitter.Node, 
 			if left == nil || left.Type() != "identifier" {
 				return
 			}
-			getter := piniaCallGetter(n.ChildByFieldName("right"), src)
-			if getter == "" {
+			right := n.ChildByFieldName("right")
+			if isPiniaNullishReset(right, src) {
 				return
+			}
+			getter := piniaCallGetter(right, src)
+			if getter == "" {
+				getter = piniaAmbiguousGetter
 			}
 			pendingAssigns = append(pendingAssigns, piniaPendingAssign{
 				node:    n,
@@ -246,17 +324,18 @@ func capturePiniaStoreCalls(result *parser.ExtractionResult, root *sitter.Node, 
 		if immediate == nil {
 			continue
 		}
-		immID := immediate.Id()
-		targetID := immID
+		targetID := immediate.Id()
 		for cur := immediate; cur != nil; cur = enclosingPiniaScope(cur) {
 			if declaredScope[cur.Id()][pa.varName] {
 				targetID = cur.Id()
 				break
 			}
 		}
-		setScopeGetter(immID, pa.varName, pa.getter)
-		if targetID != immID && scopeGetter[targetID][pa.varName] == "" {
-			setScopeGetter(targetID, pa.varName, pa.getter)
+		recordScopeGetter(targetID, pa.varName, pa.getter)
+		if m := scopeDestructured[targetID]; m != nil {
+			if _, exists := m[pa.varName]; exists {
+				m[pa.varName] = piniaActionRef{getter: piniaAmbiguousGetter}
+			}
 		}
 	}
 
@@ -292,7 +371,9 @@ func capturePiniaStoreCalls(result *parser.ExtractionResult, root *sitter.Node, 
 				for cur := enclosingPiniaScope(call); cur != nil; cur = enclosingPiniaScope(cur) {
 					sid := cur.Id()
 					if g := scopeGetter[sid][objName]; g != "" {
-						getter = g
+						if g != piniaAmbiguousGetter {
+							getter = g
+						}
 						break
 					}
 					if declaredScope[sid][objName] {
@@ -310,9 +391,11 @@ func capturePiniaStoreCalls(result *parser.ExtractionResult, root *sitter.Node, 
 			for cur := enclosingPiniaScope(call); cur != nil; cur = enclosingPiniaScope(cur) {
 				sid := cur.Id()
 				if ref, ok := scopeDestructured[sid][fnName]; ok && ref.getter != "" {
-					getter = ref.getter
-					member = ref.action
-					destructuredLocal = fnName
+					if ref.getter != piniaAmbiguousGetter {
+						getter = ref.getter
+						member = ref.action
+						destructuredLocal = fnName
+					}
 					break
 				}
 				if declaredScope[sid][fnName] {
