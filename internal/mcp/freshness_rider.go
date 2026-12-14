@@ -1233,6 +1233,13 @@ func fitDiffContextFreshnessJSON(fields map[string]any, req mcp.CallToolRequest,
 	case int:
 		totalSymbols = v
 	}
+	totalFiles := 0
+	switch v := fields["total_files"].(type) {
+	case float64:
+		totalFiles = int(v)
+	case int:
+		totalFiles = v
+	}
 
 	// Build symbol-stripped copy of file groups first (only if groups carry symbols).
 	type fileEntry struct {
@@ -1272,6 +1279,9 @@ func fitDiffContextFreshnessJSON(fields map[string]any, req mcp.CallToolRequest,
 	}
 	if totalSymbols < offset+pageSyms {
 		totalSymbols = offset + pageSyms
+	}
+	if totalFiles < len(entries) {
+		totalFiles = len(entries)
 	}
 	if cursorSig == "" && offset == 0 && pageSyms == totalSymbols {
 		// Single-page diff being split by late freshness trimming: keep risk
@@ -1324,6 +1334,7 @@ func fitDiffContextFreshnessJSON(fields map[string]any, req mcp.CallToolRequest,
 			rem -= take
 		}
 		cand["files"] = outFiles
+		cand["omitted_files"] = max(0, totalFiles-len(outFiles))
 		truncated := offset+keep < totalSymbols
 		cand["truncated"] = truncated
 		if truncated && cursorSig != "" {
