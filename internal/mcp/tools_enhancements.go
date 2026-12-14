@@ -3112,6 +3112,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		origCount      map[string]int
 		totalSymbols   int
 		truncated      bool
+		capOmitted     int // files the 50-symbol cap left out entirely
 		impactComplete = true
 		hasUnknown     bool
 	)
@@ -3134,6 +3135,12 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		for _, cs := range diff.ChangedSymbols {
 			if err := ctx.Err(); err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
+			}
+			// A parameter or local is part of its function's row, whose source
+			// already shows it. As rows of their own they took two of the 50
+			// slots per edited function and pushed whole files out of the reply.
+			if kind := graph.NodeKind(cs.Kind); kind == graph.KindParam || kind == graph.KindLocal {
+				continue
 			}
 			node := reader.GetNode(cs.ID)
 			if node == nil || node.FilePath == "" {
@@ -3284,6 +3291,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			truncGroups = append(truncGroups, g)
 			count += len(g.Symbols)
 		}
+		capOmitted = len(groups) - len(truncGroups)
 		groups = truncGroups
 	}
 
@@ -3473,7 +3481,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		if isCompact(req) {
 			var b strings.Builder
 			if truncated {
-				fmt.Fprintf(&b, "... truncated (%d total symbols)\n", totalSymbols)
+				fmt.Fprintf(&b, "... truncated (%d total symbols, %d files omitted)\n", totalSymbols, capOmitted)
 			}
 			if len(verified.unverifiedFiles) > 0 {
 				fmt.Fprintf(&b, "incomplete: %d changed file(s) have unverified graph revision; symbol attribution withheld (%s)\n",
@@ -3492,7 +3500,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			"files":         []any{},
 			"changed_files": diff.ChangedFiles,
 			"total_symbols": totalSymbols,
-			"total_files":   0,
+			"total_files":   capOmitted,
+			"omitted_files": capOmitted,
 			"truncated":     truncated,
 			"complete":      false,
 			"message":       msg,
@@ -3517,7 +3526,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			}
 		}
 		if truncated {
-			fmt.Fprintf(&b, "... truncated (%d total symbols)\n", totalSymbols)
+			fmt.Fprintf(&b, "... truncated (%d total symbols, %d of %d files omitted)\n", totalSymbols, capOmitted, len(groups)+capOmitted)
 		}
 		if hasUnknown {
 			b.WriteString("incomplete: impact budget exhausted; unscored files marked UNKNOWN\n")
@@ -3537,7 +3546,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	payload := map[string]any{
 		"files":         groups,
 		"total_symbols": totalSymbols,
-		"total_files":   len(groups),
+		"total_files":   len(groups) + capOmitted,
+		"omitted_files": capOmitted,
 		"truncated":     truncated,
 		"complete":      complete,
 	}
