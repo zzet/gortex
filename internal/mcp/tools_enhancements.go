@@ -3458,8 +3458,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	upfrontComplete := impactComplete && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
 	var (
 		orderSig     string
-		orderMode    = diffCursorModePath
-		usePathOrder = false
+		orderMode    string
+		usePathOrder bool
 	)
 	if rawCursor != "" {
 		switch {
@@ -3482,10 +3482,10 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	} else if upfrontComplete {
 		orderMode = diffCursorModeRisk
 		sortByRisk(allGroups)
-		orderSig = computeOrderSig(diffCursorModeRisk, allGroups)
+		orderSig = computeOrderSig(orderMode, allGroups)
 	} else {
 		orderMode = diffCursorModePath
-		orderSig = computeOrderSig(diffCursorModePath, allGroups)
+		orderSig = computeOrderSig(orderMode, allGroups)
 		usePathOrder = totalSymbols > 50
 		if !usePathOrder {
 			sortByRisk(allGroups)
