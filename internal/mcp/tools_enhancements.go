@@ -2863,6 +2863,7 @@ func (s *Server) handleScaffold(ctx context.Context, req mcp.CallToolRequest) (*
 			}
 			paths = append(paths, abs)
 		}
+		ctx = s.withMutationLockMeta(ctx, "scaffold", "")
 		ctx, release, err := acquireMutationPaths(ctx, paths)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil

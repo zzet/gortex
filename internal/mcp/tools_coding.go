@@ -3107,6 +3107,7 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 		}
 		absPaths = append(absPaths, abs)
 	}
+	ctx = s.withMutationLockMeta(ctx, "rename_symbol", "")
 	ctx, releaseMutation, lockErr := acquireMutationPaths(ctx, absPaths)
 	if lockErr != nil {
 		return mcp.NewToolResultError(mutationLockError("rename", lockErr)), nil
@@ -3179,6 +3180,7 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		return mcp.NewToolResultError(errEvidenceDryRun), nil
 	}
 	mutationID := strings.TrimSpace(req.GetString("mutation_id", ""))
+	ctx = s.withMutationLockMeta(ctx, "edit_symbol", mutationID)
 
 	if oldSource == newSource {
 		return mcp.NewToolResultError("old_source and new_source are identical"), nil

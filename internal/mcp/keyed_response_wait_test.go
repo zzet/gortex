@@ -75,7 +75,7 @@ func keyedReplayResponseHandoff(t *testing.T, mode string) {
 		mutationPathLocks.Lock()
 		defer mutationPathLocks.Unlock()
 		entry := mutationPathLocks.byPath[key]
-		return entry != nil && entry.refs == 1 && len(entry.token) == 0
+		return entry != nil && entry.refs == 1 && entry.isHeld()
 	}, time.Second, time.Millisecond, "the duplicate must own the path and wait at the held record")
 	probe := make(chan error, 1)
 	go func() {

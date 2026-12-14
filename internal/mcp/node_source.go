@@ -325,7 +325,10 @@ func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *grap
 	}
 	lockCtx, release, err := acquireMutationPath(ctx, absPath)
 	if err != nil {
-		return nil, "", ctx.Err()
+		if ctx.Err() != nil || errors.Is(err, errMutationLockBusy) {
+			return nil, "", err
+		}
+		return nil, "", nil
 	}
 	defer release()
 	if live := s.readerFor(ctx).GetNode(id); live != nil {

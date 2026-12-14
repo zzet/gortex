@@ -393,6 +393,7 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	for _, edit := range callerEdits {
 		plans = append(plans, plannedSource{path: edit.absPath, before: edit.origContent, existed: true})
 	}
+	ctx = s.withMutationLockMeta(ctx, "move_symbol", "")
 	ctx, release, lockErr := lockPlannedSources(ctx, plans)
 	if lockErr != nil {
 		return mcp.NewToolResultError(lockErr.Error()), nil
@@ -1387,6 +1388,7 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 	if calleeDeleted && !calleeInCaller {
 		plans = append(plans, plannedSource{path: calleeAbs, before: calleeContent, existed: true})
 	}
+	ctx = s.withMutationLockMeta(ctx, "inline_symbol", "")
 	ctx, release, lockErr := lockPlannedSources(ctx, plans)
 	if lockErr != nil {
 		return mcp.NewToolResultError(lockErr.Error()), nil

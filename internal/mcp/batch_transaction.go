@@ -1159,6 +1159,7 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 			paths = append(paths, plan.destinationPath)
 		}
 	}
+	ctx = s.withMutationLockMeta(ctx, "batch_edit", receipt.TransactionID)
 	ctx, release, lockErr := acquireMutationPaths(ctx, paths)
 	if lockErr != nil {
 		receipt.Results = batchFailureResults(plans, 0, mutationLockError("edit", lockErr))

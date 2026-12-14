@@ -453,6 +453,9 @@ func mutationLockError(op string, err error) string {
 	if errors.Is(err, errGitMetadataMutation) || errors.Is(err, errAgentConfigMutation) {
 		return err.Error()
 	}
+	if errors.Is(err, errMutationLockBusy) {
+		return op + " refused: " + err.Error()
+	}
 	return op + " cancelled while waiting for exclusive file access: " + err.Error()
 }
 
