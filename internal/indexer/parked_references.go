@@ -348,10 +348,38 @@ func (mi *MultiIndexer) GoModulePath(repoPrefix string) string {
 	return mi.trackedGoModules()[repoPrefix]
 }
 
+// parkingReindexFiles is the graph paths a restub batch changes: each edge's
+// recording file and the files of the endpoints it moves between. With none
+// known the window covers every file.
+func parkingReindexFiles(batch []graph.EdgeReindex) []string {
+	seen := make(map[string]struct{}, 2*len(batch))
+	var files []string
+	add := func(path string) {
+		if path == "" {
+			return
+		}
+		if _, dup := seen[path]; !dup {
+			seen[path] = struct{}{}
+			files = append(files, path)
+		}
+	}
+	for _, change := range batch {
+		if change.Edge == nil {
+			return nil
+		}
+		add(change.Edge.FilePath)
+		add(graph.IDFile(change.Edge.From))
+		add(graph.IDFile(change.Edge.To))
+		add(graph.IDFile(change.OldFrom))
+		add(graph.IDFile(change.OldTo))
+	}
+	return files
+}
+
 // applyParkingReindexes writes a restub batch and records what it parked,
 // inside a structural-replace window.
 func (idx *Indexer) applyParkingReindexes(batch []graph.EdgeReindex) []string {
-	end := idx.structuralReplace.begin()
+	end := idx.structuralReplace.begin(parkingReindexFiles(batch)...)
 	defer end()
 	dropped := graph.ApplyEdgeReindexes(idx.graph, batch)
 	recordParkedReferences(idx.graph, batch)

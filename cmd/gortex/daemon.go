@@ -669,6 +669,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// manager, and federation router — so this is pure composition.
 		v1 := server.NewHandler(state.mcpServer.MCPServer(), state.graph, version, logger)
 		v1.SetToolPromoter(state.mcpServer.EnsureToolPromotedForSession)
+		v1.SetCWDAdmission(disp.restCWDAdmission)
 		// Direct store reads wait out a bare-root owner transfer like tool calls do.
 		v1.SetDirectReadAdmission(state.mcpServer.AdmitDirectRead)
 
