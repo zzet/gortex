@@ -1105,6 +1105,10 @@ func TestDaemonPendingReclaimDisposableStoreConvergenceAndGuards(t *testing.T) {
 		if more := runDaemonPendingReclaim(t.Context(), gate, stub, nil, nil, zap.New(core)); more || stub.truncateCalls != 0 {
 			t.Fatalf("terminal pending slice must skip truncation and stop pending polling: more=%v truncateCalls=%d", more, stub.truncateCalls)
 		}
+		if entries := logs.FilterMessage("daemon: incremental store reclamation finished").All(); len(entries) != 1 ||
+			entries[0].ContextMap()["slice_owed"] != false || entries[0].ContextMap()["truncate_owed"] != true {
+			t.Fatalf("terminal pending slice log: %v", logs.All())
+		}
 		if gate.pendingSlices.Load() || !gate.pendingTruncate.Load() || !gate.pendingReclaim.Load() {
 			t.Fatalf("gate after terminal pending slice: slices=%v truncate=%v reclaim=%v, want false/true/true",
 				gate.pendingSlices.Load(), gate.pendingTruncate.Load(), gate.pendingReclaim.Load())
@@ -1190,6 +1194,10 @@ func TestDaemonPendingReclaimDisposableStoreConvergenceAndGuards(t *testing.T) {
 			t.Fatalf("drain direct retry: more=%v slices=%d truncate=%d", more, stub.sliceCalls, stub.truncateCalls)
 		}
 		wantShrink := 120*mib - stub.total
+		if entries := logs.FilterMessage("daemon: incremental store reclamation truncated").All(); len(entries) != 1 ||
+			entries[0].ContextMap()["physical_shrunk_bytes"].(int64) != wantShrink {
+			t.Fatalf("drain direct retry log: %v", logs.All())
+		}
 		if delta := viewmetrics.Read().Counters[viewmetrics.IncrementalReclaimPhysicalBytesTotal] - physMetricsBefore; delta != wantShrink {
 			t.Fatalf("drain retry physical bytes metric delta=%d, want %d", delta, wantShrink)
 		}
