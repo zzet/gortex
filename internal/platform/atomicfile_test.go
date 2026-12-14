@@ -1,11 +1,14 @@
 package platform
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestReplaceFileReplacesAnExistingDestination(t *testing.T) {
@@ -259,5 +262,50 @@ func TestClaimFileRefusesAHeldClaim(t *testing.T) {
 	release()
 	if !ClaimFile(path) {
 		t.Fatal("a released claim was not reclaimable")
+	}
+}
+
+func TestReplaceFileNamesSharingViolationWhenRetriesExhausted(t *testing.T) {
+	sentinel := errors.New("The process cannot access the file because it is being used by another process.")
+	isSharing := func(err error) bool { return errors.Is(err, sentinel) }
+
+	var attempts int
+	err := replaceFileWith(func() error {
+		attempts++
+		return sentinel
+	}, "/tmp/target.go", isSharing, 25*time.Millisecond, 5*time.Millisecond, 10*time.Millisecond)
+	if err == nil {
+		t.Fatal("expected error when sharing violation persists")
+	}
+	if attempts < 2 {
+		t.Fatalf("expected retries before failing, got %d attempt(s)", attempts)
+	}
+	if !errors.Is(err, ErrSharingViolation) {
+		t.Fatalf("expected ErrSharingViolation, got %v", err)
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected underlying error to remain wrapped, got %v", err)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "sharing violation") {
+		t.Fatalf("error must name sharing violation, got %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "another process") {
+		t.Fatalf("error must name external process handle, got %q", err.Error())
+	}
+
+	nonSharing := errors.New("permission denied")
+	attempts = 0
+	err = replaceFileWith(func() error {
+		attempts++
+		return nonSharing
+	}, "/tmp/target.go", isSharing, 25*time.Millisecond, 5*time.Millisecond, 10*time.Millisecond)
+	if attempts != 1 {
+		t.Fatalf("non-sharing error must not retry, got %d attempts", attempts)
+	}
+	if errors.Is(err, ErrSharingViolation) {
+		t.Fatalf("non-sharing error must not wrap ErrSharingViolation: %v", err)
+	}
+	if !errors.Is(err, nonSharing) {
+		t.Fatalf("expected underlying error, got %v", err)
 	}
 }

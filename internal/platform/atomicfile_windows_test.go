@@ -3,8 +3,13 @@
 package platform
 
 import (
+	"bufio"
+	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -66,5 +71,71 @@ func TestTransientSharingErrorIncludesMappedFile(t *testing.T) {
 	}
 	if transientSharingError(&os.PathError{Op: "rename", Path: "missing.txt", Err: windows.ERROR_FILE_NOT_FOUND}) {
 		t.Fatal("ERROR_FILE_NOT_FOUND should not be retried")
+	}
+}
+
+const holdFileHelperEnv = "GORTEX_TEST_HOLD_SHARING_FILE"
+
+func TestHelperHoldFileForSharingViolation(t *testing.T) {
+	path := os.Getenv(holdFileHelperEnv)
+	if path == "" {
+		return
+	}
+	h := openExclusiveNoDelete(t, path)
+	defer func() { _ = syscall.CloseHandle(h) }()
+	fmt.Fprintln(os.Stdout, "ready")
+	buf := make([]byte, 1)
+	_, _ = os.Stdin.Read(buf)
+}
+
+func TestReplaceFileBlockedByAnotherProcessNamesSharingViolation(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.txt")
+	dst := filepath.Join(dir, "dst.txt")
+	if err := os.WriteFile(src, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperHoldFileForSharingViolation$")
+	cmd.Env = append(os.Environ(), holdFileHelperEnv+"="+dst)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	}()
+
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "ready" {
+		t.Fatalf("helper failed to acquire handle: line=%q err=%v", line, err)
+	}
+
+	err = ReplaceFile(src, dst)
+	if err == nil {
+		t.Fatal("ReplaceFile succeeded while another process held an exclusive handle")
+	}
+	if !errors.Is(err, ErrSharingViolation) {
+		t.Fatalf("expected ErrSharingViolation, got %v", err)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "sharing violation") {
+		t.Fatalf("error must name sharing violation, got %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "another process") {
+		t.Fatalf("error must name another process, got %q", err.Error())
+	}
+	if got, readErr := os.ReadFile(dst); readErr != nil || string(got) != "old" {
+		t.Fatalf("destination corrupted after failed replace: %q (err=%v)", got, readErr)
 	}
 }
