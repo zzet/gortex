@@ -97,20 +97,14 @@ func (s *Server) withMutationLockMeta(ctx context.Context, operation, mutationID
 				existing.maxHold = remaining
 			}
 		}
-		if existing.maxHold <= 0 {
-			existing.maxHold = DefaultToolCallTimeout
-		}
 	}
 	return context.WithValue(ctx, mutationLockMetaKey{}, existing)
 }
 
 func effectiveMutationLockMaxHold(ctx context.Context, meta mutationLockMeta, now time.Time) time.Duration {
 	maxHold := meta.maxHold
-	if maxHold <= 0 {
-		maxHold = DefaultToolCallTimeout
-	}
 	if deadline, ok := ctx.Deadline(); ok {
-		if remaining := deadline.Sub(now); remaining > 0 && remaining < maxHold {
+		if remaining := deadline.Sub(now); remaining > 0 && (maxHold <= 0 || remaining < maxHold) {
 			maxHold = remaining
 		}
 	}
