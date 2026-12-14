@@ -147,6 +147,11 @@ func (s *Store) lockWALReclaimWriter(ctx context.Context, r *walReclaimResult) e
 		s.writeMu.Unlock()
 		return err
 	}
+	// A pressure override may finish on the open-gate path if the lane
+	// goes idle during the copy. Both paths charge the first admission.
+	if r.leaseOverride && r.pressure && r.completionAt == 0 {
+		r.completionAt = time.Now().UnixNano()
+	}
 	s.writeMu.beginReclaim(s.editBurstActive())
 	check := s.editBurstActive
 	s.writeMu.reclaimBurstCheck.Store(&check)
