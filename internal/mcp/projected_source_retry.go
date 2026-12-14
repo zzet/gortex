@@ -87,7 +87,10 @@ func (s *Server) withProjectedSourceReadBudget(next mcpserver.ToolHandlerFunc) m
 		// Every symbol shape keeps its early projection-selection allowance.
 		// Only full JSON with inert enrichment also qualifies after the leaf;
 		// session bookkeeping is staged until the final acceptance check.
-		if !known || !auditedProjectionReadRetry(legacy, req) && legacy != "get_symbol" {
+		// batch_symbols joins this bypass instead of auditedProjectionReadRetry
+		// so it gets the two-attempt moved-source retry without enabling the
+		// single-file checkedReadTransitionPending path.
+		if !known || !auditedProjectionReadRetry(legacy, req) && legacy != "get_symbol" && legacy != "batch_symbols" {
 			return next(ctx, req)
 		}
 		if _, exists := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance); !exists {
