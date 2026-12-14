@@ -139,6 +139,8 @@ func checkoutCycleFailureClass(err error) string {
 	switch {
 	case err == nil:
 		return ""
+	case errors.Is(err, store_sqlite.ErrWarmupWALPressure):
+		return "wal_pressure"
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return "canceled"
 	case errors.Is(err, store_sqlite.ErrCatalogStaleGuard):

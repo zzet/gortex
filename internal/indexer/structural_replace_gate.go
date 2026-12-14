@@ -27,10 +27,21 @@ type structuralReplaceGate struct {
 	// Per file: the graph paths of the open windows (a window opened with no
 	// paths covers every file), a channel closed and replaced at every begin
 	// and end, and the last replaceEventRing begins and ends, one per seq.
-	open    map[string]int
-	openAll int
-	changed chan struct{}
-	events  [replaceEventRing]replaceEvent
+	open         map[string]int
+	openAll      int
+	changed      chan struct{}
+	events       [replaceEventRing]replaceEvent
+	fileInFlight map[string]int
+	fileSeq      map[string]uint64
+}
+
+// FileReplaceEpoch reports a single graph path's incremental replacement state.
+// Readers sample it before and after reading nodes/metadata to detect an
+// in-flight or intervening replacement of that specific file without failing
+// unchanged files in the same repository.
+type FileReplaceEpoch struct {
+	Seq      uint64
+	InFlight bool
 }
 
 // replaceEventRing bounds the begins and ends a reader can look back over.
@@ -236,6 +247,73 @@ func outgoingEndpointFilesOfIDs(g graph.Store, site string, ids []string) []stri
 	}
 	viewmetrics.Count(viewmetrics.ReplaceWindowFileLookupTotal, site)
 	return outgoingEndpointFiles(g.GetOutEdgesByNodeIDs(ids), nil)
+}
+
+// beginFiles opens a per-file replacement window for each unique non-empty
+// graph path and returns an idempotent cleanup that closes it.
+func (g *structuralReplaceGate) beginFiles(paths []string) func() {
+	if len(paths) == 0 {
+		return func() {}
+	}
+	unique := make([]string, 0, len(paths))
+	seen := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		unique = append(unique, p)
+	}
+	if len(unique) == 0 {
+		return func() {}
+	}
+	g.mu.Lock()
+	if g.fileInFlight == nil {
+		g.fileInFlight = make(map[string]int, len(unique))
+		g.fileSeq = make(map[string]uint64, len(unique))
+	}
+	for _, p := range unique {
+		g.fileInFlight[p]++
+		g.fileSeq[p]++
+	}
+	g.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			for _, p := range unique {
+				g.fileSeq[p]++
+				if g.fileInFlight[p]--; g.fileInFlight[p] <= 0 {
+					delete(g.fileInFlight, p)
+				}
+			}
+		})
+	}
+}
+
+func (g *structuralReplaceGate) fileEpoch(graphPath string) FileReplaceEpoch {
+	if graphPath == "" {
+		return FileReplaceEpoch{}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return FileReplaceEpoch{
+		Seq:      g.fileSeq[graphPath],
+		InFlight: g.fileInFlight[graphPath] > 0,
+	}
+}
+
+// FileReplaceEpoch returns the per-file incremental replacement epoch for
+// graphPath. A nil indexer returns the zero epoch.
+func (idx *Indexer) FileReplaceEpoch(graphPath string) FileReplaceEpoch {
+	if idx == nil {
+		return FileReplaceEpoch{}
+	}
+	return idx.structuralReplace.fileEpoch(graphPath)
 }
 
 var structuralReplaceHook atomic.Pointer[func(writer string, graphPaths []string)]

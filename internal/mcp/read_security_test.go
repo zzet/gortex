@@ -237,7 +237,18 @@ func TestGraphReadHandlersRefuseFileSwappedForOutsideSymlink(t *testing.T) {
 		}, check: sourceOmitted},
 		{name: "diff_context", run: func(t *testing.T, f swapFixture) *mcplib.CallToolResult {
 			return callHandler(t, f.srv.handleDiffContext, map[string]any{"scope": "unstaged", "format": "json"})
-		}, check: sourceOmitted},
+		}, check: func(t *testing.T, f swapFixture, res *mcplib.CallToolResult) {
+			require.False(t, res.IsError, toolText(res))
+			text := toolText(res)
+			require.NotContains(t, text, `"source"`, "its source is omitted")
+			require.NotContains(t, text, swapCanary, "no outside bytes leak")
+			require.Contains(t, text, `"complete":false`, "unverified diff is incomplete")
+			var payload struct {
+				UnverifiedFiles []string `json:"unverified_files"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(text), &payload))
+			require.Contains(t, payload.UnverifiedFiles, f.rel, "symlinked file is withheld as unverified")
+		}},
 		{name: "search_ast", run: searchAST, check: astSkipped},
 		{name: "search_ast_dir_link", dirLink: true, run: searchAST, check: astSkipped},
 		{name: "get_symbol_source", run: func(t *testing.T, f swapFixture) *mcplib.CallToolResult {

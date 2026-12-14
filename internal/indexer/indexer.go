@@ -92,6 +92,11 @@ type IndexResult struct {
 	// whole repo as changed because of one unparseable file. Empty on
 	// a clean pass and on full-index passes.
 	FailedFiles []string `json:"failed_files,omitempty"`
+	// ReparsedFiles are absolute paths successfully reparsed by this pass.
+	// Unlike StaleFileCount, this is per-file evidence, not discovery work.
+	ReparsedFiles []string `json:"-"`
+	// EvictedFiles are absolute paths whose deletion the pass applied.
+	EvictedFiles []string `json:"-"`
 	// QuarantinedFiles is the number of files held in the parser
 	// crash-isolation quarantine after this pass — files that
 	// SIGSEGV'd / hung / panicked the parser and were skipped with a
@@ -498,6 +503,7 @@ type Indexer struct {
 	// handle is disqualified, because nothing would then bound what the drain
 	// writes.
 	passCorpusFilter func(*graph.Graph) error
+	passCloneFilter  *declaredCloneFilter
 
 	// The mutation lane owns retry state. Both local and master resolvers can
 	// read the immutable snapshot without looking it up again by checkout root.
@@ -3758,6 +3764,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	if err := idx.beginRepoReplacement(ctx, markerTarget); err != nil {
 		return nil, err
 	}
+	if !shadowTaken {
+		endRepoReplace := idx.repositoryReindex.begin(idx.RepoPrefix())
+		defer endRepoReplace()
+	}
 	// The shadow branch changes nothing on disk until its eviction, which
 	// runs only after the parse succeeded. A shadow pass that stops before
 	// then (cancelled, refused admission, failed parse) leaves the old rows
@@ -5350,7 +5360,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 				)
 			}
 			reporter.Report("clone detection pass", 0, 0)
-			cs, cloneBaseline := detectClonesAndEmitEdgesWithBaselineCtx(ctx, idx.graph, idx.repoPrefix, idx.cloneThreshold())
+			cs, cloneBaseline := detectClonesAndEmitEdgesWithBaselineCtx(ctx, idx.graph, idx.repoPrefix, idx.cloneThreshold(), idx.passCloneFilter)
 			if cs.Items > 0 {
 				idx.logger.Info("clone edges emitted",
 					zap.Int("items", cs.Items),
@@ -5797,6 +5807,8 @@ func (idx *Indexer) indexFile(
 	// (structural_replace_gate.go); every exit ends it.
 	endReplace := func() {}
 	defer func() { endReplace() }()
+	endFileReplace := func() {}
+	defer func() { endFileReplace() }()
 	prepareEviction := func(result *parser.ExtractionResult) error {
 		endReplace()
 		replaced := []string{graphPath}
@@ -5805,6 +5817,8 @@ func (idx *Indexer) indexFile(
 		}
 		replaced = append(replaced, priorEndpointFiles...)
 		endReplace = idx.structuralReplace.begin(replaced...)
+		endFileReplace()
+		endFileReplace = idx.structuralReplace.beginFiles([]string{graphPath, legacyPath})
 		idx.invalidateGoModuleSourceStamp(relPath)
 		var npmConsumers, batchRenamed []string
 		var err error
@@ -5955,6 +5969,7 @@ func (idx *Indexer) indexFile(
 			evictExisting(nil)
 			idx.graph.AddBatch([]*graph.Node{n}, nil)
 			endReplace()
+			endFileReplace()
 			flushRenamedRequireCallers()
 			if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 				return idx.fileIndexFailureError(absPath)
@@ -5988,6 +6003,7 @@ func (idx *Indexer) indexFile(
 			evictExisting(nil)
 			idx.graph.AddBatch([]*graph.Node{n}, nil)
 			endReplace()
+			endFileReplace()
 			flushRenamedRequireCallers()
 			if !idx.recordFileReadVersion(mtimeKey, absPath, readVersion) {
 				return idx.fileIndexFailureError(absPath)
@@ -6186,6 +6202,7 @@ func (idx *Indexer) indexFile(
 	idx.graph.AddBatch(result.Nodes, append(result.Edges, legacyCarried...))
 	endReplace()
 	idx.persistFileMeta(relPath, src, result)
+	endFileReplace()
 	idx.persistConstValues(result)
 	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges); !delta.empty() {
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
@@ -8183,7 +8200,10 @@ func (idx *Indexer) incrementalReindexPathsMode(
 					// A build that proves its reads records the absence: the
 					// path's rows leave the payload on it.
 					idx.contentProof.recordRead(absPath, nil, statErr)
-					if discovery.requested && mode.forceExplicitFiles && idx.incrementalPathOwned(absPath) {
+					// An explicitly missing file may own graph rows without an mtime
+					// (e.g. a document with no source parser). Only probe that path;
+					// directory discovery must not consume watcher deletions.
+					if discovery.requested && mode.detectDeletions && !idx.IsTracked(idx.relKey(absPath)) && idx.incrementalPathOwned(absPath) {
 						forcedDeletedFiles = append(forcedDeletedFiles, idx.relKey(absPath))
 					} else if !discovery.requested && !relPathInScope(idx.relKey(absPath), scopeRels) && idx.incrementalPathOwned(absPath) {
 						// The old rows still exist. Only an owning deletion request can certify them gone.
@@ -8314,8 +8334,8 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		// Deletion detection is deliberately opt-in. General scoped
 		// reconciles need it, while directory-create discovery must never
 		// consume a concurrent delete before the watcher can notify clients.
-		// Forced exact watcher paths additionally consult graph/file-meta
-		// ownership so a missing in-memory mtime cannot hide a real deletion.
+		// Explicitly missing paths also consult graph/file-meta ownership
+		// so a missing in-memory mtime cannot hide a real deletion.
 		candidateSet := make(map[string]struct{}, len(forcedDeletedFiles)+4)
 		for _, relPath := range forcedDeletedFiles {
 			candidateSet[relPath] = struct{}{}
@@ -8539,6 +8559,15 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		// reaching the scoped path). The scope is all we know about.
 		fileCount = len(diskFiles)
 	}
+	// Deletion errors leave via batchRefusal above; only the applied
+	// eviction set becomes evidence for downstream freshness repair.
+	var evictedFiles []string
+	if len(deletedFiles) > 0 {
+		evictedFiles = make([]string, len(deletedFiles))
+		for i, rel := range deletedFiles {
+			evictedFiles[i] = filepath.Join(absRoot, filepath.FromSlash(rel))
+		}
+	}
 	result := &IndexResult{
 		NodeCount:           nodes,
 		EdgeCount:           edges,
@@ -8546,6 +8575,8 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		StaleFileCount:      len(staleFiles),
 		DeletedFileCount:    len(deletedFiles),
 		FailedFiles:         failedFiles,
+		ReparsedFiles:       reparsedFiles,
+		EvictedFiles:        evictedFiles,
 		DurationMs:          time.Since(start).Milliseconds(),
 		DerivedInvalidation: invalidation,
 		CountsCached:        countsCached,
