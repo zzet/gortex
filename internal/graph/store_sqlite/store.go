@@ -1656,15 +1656,16 @@ func (s *walCheckpointSchedule) attempt(now time.Time, walPath string, checkpoin
 
 // attemptYielding is attempt with the build lane consulted (see
 // checkpoint_cycle_yield.go): a due attempt is deferred — without backoff,
-// to the next poll — while a mutation cycle holds the lane, until the
-// deferral bound passes with the WAL above its threshold, when one forced
-// (non-yielding) PASSIVE runs. An attempt a cycle cut short counts toward the
-// same bound and does not back off either.
+// to the next poll — while a mutation cycle holds the lane, until the lane
+// has kept it off for the bound without WAL progress and the WAL is above its
+// threshold, when one forced (non-yielding, writer-free, paced) PASSIVE runs,
+// even over the reclaim's threshold. An attempt a cycle cut short counts
+// toward the same bound and does not back off either.
 func (s *walCheckpointSchedule) attemptYielding(now time.Time, walPath string, lane cycleLane, checkpoint func(forced bool) (complete, retry bool)) bool {
 	if now.Before(s.nextPeriodic) && !s.gate.due(now, walPath) {
 		return false
 	}
-	if owned, policyBytes, threshold := lane.reclaimOwner(walPath); owned {
+	if owned, policyBytes, threshold := lane.reclaimOwner(walPath); owned && !s.cycle.starvedPast(now, lane) {
 		if s.passive != nil {
 			s.passive.update(func(st *WALPassiveStats) { st.StoodAsideReclaim++; st.LastOutcome = "stood_aside_reclaim" })
 		}
@@ -1675,7 +1676,7 @@ func (s *walCheckpointSchedule) attemptYielding(now time.Time, walPath string, l
 		// the copy.
 		return false
 	}
-	run, forced := s.cycle.decide(now, lane.busy(), lane.maxDeferral, func() bool { return s.gate.over(walPath) })
+	run, forced := s.cycle.decide(now, lane.busy(), lane.maxDeferral, lane.progressMark, func() bool { return s.gate.over(walPath) })
 	if !run {
 		lane.noteDeferral()
 		if s.passive != nil {
@@ -4043,9 +4044,10 @@ func panicOnFatal(err error) {
 	if errors.Is(err, sql.ErrConnDone) || isStoreClosedErr(err) {
 		return
 	}
-	// Keep sealed lifecycle refusals and actual SQLite-full failures typed so
-	// index/build recovery recognizes them without absorbing other panics.
-	if errors.Is(err, ErrPayloadGenerationSealed) || isSQLiteFullFailure(err) {
+	// Keep sealed lifecycle refusals and actual SQLite full-volume and I/O
+	// failures typed so index/build and watcher recovery recognize them
+	// without absorbing other panics. A full disk can surface as either code.
+	if errors.Is(err, ErrPayloadGenerationSealed) || isSQLiteFullFailure(err) || isSQLiteIOFailure(err) {
 		panic(&StorageError{err: err})
 	}
 	panic(fmt.Errorf("store_sqlite: %w", err))

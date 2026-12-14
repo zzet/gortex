@@ -425,12 +425,13 @@ type StatusResponse struct {
 	// rendering an unasked zero as a real one is the same class of mistake as
 	// reading a timed-out status as "nothing is tracked".
 	CountsUnknown bool `json:"counts_unknown,omitempty"`
-	// AggregateBusy marks a response whose repo table, workspace rollup and
-	// search attribution did not come from this pass: the controller mutex
-	// was held by a long-running track / reload / enrichment for the whole
-	// slice of the budget the aggregate was allowed, so what is reported is
-	// the last pass that did hold it. Everything else — readiness, runtime,
-	// the view census — is live.
+	// AggregateBusy marks a response whose configured servers, LSP router,
+	// enrichment progress and tool surface did not come from this pass: the
+	// controller mutex was held by a long-running track / reload / enrichment
+	// for the whole slice of the budget the aggregate was allowed, so what is
+	// reported is the last pass that did hold it. Everything else — the repo
+	// table and workspace rollup, readiness, runtime, the view census — is
+	// live.
 	//
 	// A late-but-marked answer beats a timeout: `daemon status` is how a
 	// user finds out that a track is what the daemon is busy with, so it is
@@ -438,9 +439,8 @@ type StatusResponse struct {
 	// see the response they always saw.
 	AggregateBusy bool `json:"aggregate_busy,omitempty"`
 	// AggregateCachedUnix is when the served aggregate was computed. Zero
-	// alongside AggregateBusy means no pass has ever completed one, so the
-	// repo table is empty because it is unknown — not because nothing is
-	// tracked.
+	// alongside AggregateBusy means no pass has ever completed one, so those
+	// fields are empty because they are unknown.
 	AggregateCachedUnix int64 `json:"aggregate_cached_unix,omitempty"`
 	// PProfAddr is set when the daemon has opened an HTTP pprof
 	// listener (via the GORTEX_DAEMON_PPROF_ADDR env var). Empty
@@ -1442,10 +1442,18 @@ type TrackedRepoStatus struct {
 	// Loading is true when the repo is configured and its path exists, but
 	// the daemon has not finished warmup, so its index is not loaded yet.
 	// Unloaded remains true so older clients keep their existing behaviour.
-	Loading    bool   `json:"loading,omitempty"`
-	ErrorCode  string `json:"error_code,omitempty"`
-	OwnerPath  string `json:"owner_path,omitempty"`
-	OwnerState string `json:"owner_state,omitempty"`
+	Loading bool `json:"loading,omitempty"`
+	// Rebuilding is true while warmup runs a whole-repo re-track of a loading
+	// repo; the Rebuild fields are that rebuild's own progress. Loading stays
+	// true so older clients keep their existing behaviour.
+	Rebuilding        bool   `json:"rebuilding,omitempty"`
+	RebuildPhase      string `json:"rebuild_phase,omitempty"`
+	RebuildPercent    int    `json:"rebuild_percent,omitempty"`
+	RebuildFilesDone  int    `json:"rebuild_files_done,omitempty"`
+	RebuildFilesTotal int    `json:"rebuild_files_total,omitempty"`
+	ErrorCode         string `json:"error_code,omitempty"`
+	OwnerPath         string `json:"owner_path,omitempty"`
+	OwnerState        string `json:"owner_state,omitempty"`
 	// File indexing health includes unresolved failures and ledger read errors.
 	IndexHealthError string `json:"index_health_error,omitempty"`
 	FailedFiles      int    `json:"failed_files,omitempty"`

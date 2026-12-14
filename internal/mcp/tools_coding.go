@@ -84,6 +84,7 @@ func (s *Server) registerCodingTools() {
 			mcp.WithString("ids", mcp.Required(), mcp.Description("Comma-separated list of symbol IDs")),
 			mcp.WithBoolean("include_source", mcp.Description("Include source code for each symbol (default: false)")),
 			mcp.WithNumber("context_lines", mcp.Description("Extra lines above/below source (default: 3, only if include_source)")),
+			mcp.WithBoolean("allow_secrets", mcp.Description("Serve secret-shaped values verbatim when a symbol is a config / data-leaf value (.env, *.yaml, *.properties, ...), only if include_source. By default such values are withheld. Default: false.")),
 			mcp.WithString("if_none_match", mcp.Description("ETag from a previous response — returns not_modified if content unchanged")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed; truncation metadata rides on the response. Omit for no cap.")),
@@ -2867,6 +2868,12 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 				Data:      recovery,
 			}), nil
 		}
+		var refusal *mcp.CallToolResult
+		if node, refusal = s.pendingReferenceTarget(ctx, id, "rename"); refusal != nil {
+			return refusal, nil
+		}
+	}
+	if node == nil {
 		return mcp.NewToolResultError("symbol not found: " + id), nil
 	}
 
@@ -3232,7 +3239,12 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil {
 		var receipt string
-		if node, receipt = s.pendingSymbolTarget(ctx, id); receipt != "" {
+		var waitErr error
+		node, receipt, waitErr = s.pendingSymbolTarget(ctx, id)
+		if waitErr != nil {
+			return mcp.NewToolResultError(mutationLockError("edit", waitErr)), nil
+		}
+		if receipt != "" {
 			return symbolEditPendingResult(id, receipt), nil
 		}
 	}
@@ -3294,17 +3306,8 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 
 	start, end, locateErr := s.symbolLinesUnderLock(ctx, node, absPath, content)
 	if locateErr != nil {
-		var ambiguity *symbolProjectionAmbiguity
-		if errors.As(locateErr, &ambiguity) {
-			if receipt := s.pendingSymbolEditReceipt(ctx, node, ambiguity.entry); receipt != "" {
-				return symbolEditPendingResult(id, receipt), nil
-			}
-		} else if errors.Is(locateErr, errSymbolAmbiguous) {
-			// No projection of these bytes answered, and the graph rows the
-			// bytes were compared with may predate a publication in flight.
-			if receipt := s.pendingPathReceipt(ctx, node, absPath); receipt != "" {
-				return symbolEditPendingResult(id, receipt), nil
-			}
+		if receipt := s.pendingLocateReceipt(ctx, node, absPath, locateErr); receipt != "" {
+			return symbolEditPendingResult(id, receipt), nil
 		}
 		return mcp.NewToolResultError(locateErr.Error()), nil
 	}
