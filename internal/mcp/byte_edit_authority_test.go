@@ -13,6 +13,7 @@ import (
 
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/gitstate"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
@@ -441,12 +442,29 @@ func TestGuardedReadyByteEditAfterUnrelatedSaveUsesCheckedAuthority(t *testing.T
 }
 
 func TestPhysicalEditTargetDriftRefusesBeforeWithdrawingRoute(t *testing.T) {
-	for _, tool := range []string{"edit_file", "write_file_base_sha"} {
-		t.Run(tool, func(t *testing.T) {
+	cases := []struct {
+		name        string
+		wantMessage string
+	}{
+		{"edit_file", errTargetFileChanged},
+		{"edit_file_base_sha", errBaseSHADrift},
+		{"write_file_no_base_sha", errTargetFileChanged},
+		{"write_file_base_sha", errBaseSHADrift},
+		{"write_file_create_no_base_sha", errTargetFileChanged},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			f := newRealCheckoutMutationFixture(t)
 			target := filepath.Join(f.worktree, "edit.go")
-			original, err := os.ReadFile(target)
-			require.NoError(t, err)
+			if tc.name == "write_file_create_no_base_sha" {
+				target = filepath.Join(f.worktree, "created_race.go")
+			}
+			var original []byte
+			if tc.name != "write_file_create_no_base_sha" {
+				var err error
+				original, err = os.ReadFile(target)
+				require.NoError(t, err)
+			}
 			beforeRoute, found, err := f.store.Catalog().GetCheckoutRoute(t.Context(), f.checkoutID)
 			require.NoError(t, err)
 			require.True(t, found)
@@ -456,11 +474,24 @@ func TestPhysicalEditTargetDriftRefusesBeforeWithdrawingRoute(t *testing.T) {
 			}
 
 			var r *mcplib.CallToolResult
-			if tool == "edit_file" {
+			switch tc.name {
+			case "edit_file":
 				r = f.edit(t, f.worktree, map[string]any{
 					"path": "repo/edit.go", "old_string": "func New() {}", "new_string": "func Clobbered() {}", "format": "json",
 				})
-			} else {
+			case "edit_file_base_sha":
+				r = f.edit(t, f.worktree, map[string]any{
+					"path": "repo/edit.go", "old_string": "func New() {}", "new_string": "func Clobbered() {}",
+					"base_sha": gitBlobSHA(original), "format": "json",
+				})
+			case "write_file_no_base_sha":
+				ctx := WithSessionCWD(WithSessionID(t.Context(), "write-target-drift-plain"), f.worktree)
+				var callErr error
+				r, callErr = f.srv.wrapToolHandler(f.srv.handleWriteFile)(ctx, writeFileRequest(map[string]any{
+					"path": "repo/edit.go", "content": "package repo\n\nfunc Clobbered() {}\n", "format": "json",
+				}))
+				require.NoError(t, callErr)
+			case "write_file_base_sha":
 				ctx := WithSessionCWD(WithSessionID(t.Context(), "write-target-drift"), f.worktree)
 				var callErr error
 				r, callErr = f.srv.wrapToolHandler(f.srv.handleWriteFile)(ctx, writeFileRequest(map[string]any{
@@ -468,9 +499,21 @@ func TestPhysicalEditTargetDriftRefusesBeforeWithdrawingRoute(t *testing.T) {
 					"base_sha": gitBlobSHA(original), "format": "json",
 				}))
 				require.NoError(t, callErr)
+			case "write_file_create_no_base_sha":
+				ctx := WithSessionCWD(WithSessionID(t.Context(), "write-create-drift-plain"), f.worktree)
+				var callErr error
+				r, callErr = f.srv.wrapToolHandler(f.srv.handleWriteFile)(ctx, writeFileRequest(map[string]any{
+					"path": "repo/created_race.go", "content": "package repo\n\nfunc ClobberedCreate() {}\n", "format": "json",
+				}))
+				require.NoError(t, callErr)
 			}
 			require.True(t, r.IsError, viewResultText(t, r))
-			require.Contains(t, viewResultText(t, r), "base_sha mismatch")
+			text := viewResultText(t, r)
+			require.Contains(t, text, "disk_status=not_applied")
+			require.Contains(t, text, tc.wantMessage)
+			if tc.wantMessage == errTargetFileChanged {
+				require.NotContains(t, text, "base_sha mismatch")
+			}
 			afterDisk, err := os.ReadFile(target)
 			require.NoError(t, err)
 			require.Equal(t, external, afterDisk, "external target bytes must be preserved on drift")
@@ -481,6 +524,208 @@ func TestPhysicalEditTargetDriftRefusesBeforeWithdrawingRoute(t *testing.T) {
 			_, refused := f.srv.lifecycle.CheckoutMutationRefusal(t.Context(), f.checkoutID, f.worktree)
 			require.False(t, refused, "target byte drift must not arm read_only native fallback")
 		})
+	}
+}
+
+func TestPhysicalEditGitCheckoutSameTargetRefusesPreCommitAndPostPrepare(t *testing.T) {
+	for _, stage := range []string{"pre_commit", "post_prepare"} {
+		for _, tool := range []string{"edit_file", "write_file_overwrite", "write_file_create"} {
+			t.Run(stage+"/"+tool, func(t *testing.T) {
+				f := newRealCheckoutMutationFixture(t)
+
+				// Commit the worktree's edit.go ("func New() {}") onto start-target, then
+				// create an alternate commit on other-target that rewrites edit.go and adds
+				// created_by_checkout.go, and switch back to start-target so git checkout
+				// other-target cleanly rewrites the target inside the hook.
+				checkoutMutationGit(t, f.worktree, "checkout", "-b", "start-target")
+				checkoutMutationGit(t, f.worktree, "add", "edit.go")
+				checkoutMutationGit(t, f.worktree, "commit", "-m", "commit initial edit.go")
+
+				checkedOutEdit := "package repo\n\nfunc CheckedOutTarget() {}\n"
+				checkedOutCreate := "package repo\n\nfunc CreatedByCheckout() {}\n"
+				checkoutMutationGit(t, f.worktree, "checkout", "-b", "other-target")
+				require.NoError(t, os.WriteFile(filepath.Join(f.worktree, "edit.go"), []byte(checkedOutEdit), 0o644))
+				require.NoError(t, os.WriteFile(filepath.Join(f.worktree, "created_by_checkout.go"), []byte(checkedOutCreate), 0o644))
+				checkoutMutationGit(t, f.worktree, "add", "edit.go", "created_by_checkout.go")
+				checkoutMutationGit(t, f.worktree, "commit", "-m", "alternate target bytes")
+				checkoutMutationGit(t, f.worktree, "checkout", "start-target")
+				require.Eventually(t, func() bool {
+					route, found, err := f.store.Catalog().GetCheckoutRoute(t.Context(), f.checkoutID)
+					return err == nil && found && route.State == store_sqlite.RouteActive
+				}, 15*time.Second, 25*time.Millisecond)
+
+				beforeRoute, found, err := f.store.Catalog().GetCheckoutRoute(t.Context(), f.checkoutID)
+				require.NoError(t, err)
+				require.True(t, found)
+
+				hookFired := false
+				runCheckout := func(*mutationCommitRecord) {
+					hookFired = true
+					checkoutMutationGit(t, f.worktree, "checkout", "other-target")
+				}
+				if stage == "pre_commit" {
+					f.srv.mutationPreCommitHook = runCheckout
+				} else {
+					f.srv.mutationPostPrepareHook = runCheckout
+				}
+
+				target := filepath.Join(f.worktree, "edit.go")
+				wantBytes := checkedOutEdit
+				var r *mcplib.CallToolResult
+				switch tool {
+				case "edit_file":
+					r = f.edit(t, f.worktree, map[string]any{
+						"path": "repo/edit.go", "old_string": "func New() {}", "new_string": "func LostUpdate() {}", "format": "json",
+					})
+				case "write_file_overwrite":
+					ctx := WithSessionCWD(WithSessionID(t.Context(), "git-race-overwrite"), f.worktree)
+					var callErr error
+					r, callErr = f.srv.wrapToolHandler(f.srv.handleWriteFile)(ctx, writeFileRequest(map[string]any{
+						"path": "repo/edit.go", "content": "package repo\n\nfunc LostUpdate() {}\n", "format": "json",
+					}))
+					require.NoError(t, callErr)
+				case "write_file_create":
+					target = filepath.Join(f.worktree, "created_by_checkout.go")
+					wantBytes = checkedOutCreate
+					ctx := WithSessionCWD(WithSessionID(t.Context(), "git-race-create"), f.worktree)
+					var callErr error
+					r, callErr = f.srv.wrapToolHandler(f.srv.handleWriteFile)(ctx, writeFileRequest(map[string]any{
+						"path": "repo/created_by_checkout.go", "content": "package repo\n\nfunc LostCreate() {}\n", "format": "json",
+					}))
+					require.NoError(t, callErr)
+				}
+
+				require.True(t, hookFired, "expected %s hook to run", stage)
+				require.True(t, r.IsError, viewResultText(t, r))
+				text := viewResultText(t, r)
+				require.Contains(t, text, "disk_status=not_applied")
+				require.Contains(t, text, errTargetFileChanged)
+				require.NotContains(t, text, "base_sha mismatch")
+
+				afterDisk, err := os.ReadFile(target)
+				require.NoError(t, err)
+				require.Equal(t, wantBytes, string(afterDisk), "git checkout target bytes must remain untouched")
+
+				_, refused := f.srv.lifecycle.CheckoutMutationRefusal(t.Context(), f.checkoutID, f.worktree)
+				require.False(t, refused, "target drift must not arm read_only native fallback")
+
+				if stage == "pre_commit" {
+					afterRoute, found, err := f.store.Catalog().GetCheckoutRoute(t.Context(), f.checkoutID)
+					require.NoError(t, err)
+					require.True(t, found)
+					require.Equal(t, beforeRoute, afterRoute, "pre-commit target drift must not withdraw the dirty route")
+				} else {
+					// Post-Prepare refusal may have withdrawn the dirty route before
+					// rejecting the write; Close() must recover the checkout to RouteActive.
+					require.Eventually(t, func() bool {
+						route, found, err := f.store.Catalog().GetCheckoutRoute(t.Context(), f.checkoutID)
+						return err == nil && found && route.State == store_sqlite.RouteActive
+					}, 15*time.Second, 25*time.Millisecond, "withdrawn route did not recover after post-Prepare refusal")
+				}
+			})
+		}
+	}
+}
+
+func TestPhysicalEditHeadMoveUnrelatedFileExactGraphReadBack(t *testing.T) {
+	for _, timing := range []string{"before_admission", "during_prepare"} {
+		for _, tool := range []string{"edit_file", "write_file"} {
+			t.Run(timing+"/"+tool, func(t *testing.T) {
+				f := newRealCheckoutMutationFixture(t)
+				baseHead := checkoutMutationGit(t, f.worktree, "rev-parse", "HEAD")
+
+				// Create an alternate commit that changes only an unrelated file so
+				// HEAD moves underneath the edit without touching repo/edit.go.
+				checkoutMutationGit(t, f.worktree, "checkout", "-b", "unrelated-head")
+				require.NoError(t, os.WriteFile(filepath.Join(f.worktree, "unrelated.go"), []byte("package repo\n\nfunc UnrelatedHeadMove() {}\n"), 0o644))
+				checkoutMutationGit(t, f.worktree, "add", "unrelated.go")
+				checkoutMutationGit(t, f.worktree, "commit", "-m", "unrelated file commit")
+				checkoutMutationGit(t, f.worktree, "checkout", "--detach", baseHead)
+				require.Eventually(t, func() bool {
+					route, found, err := f.store.Catalog().GetCheckoutRoute(t.Context(), f.checkoutID)
+					return err == nil && found && route.State == store_sqlite.RouteActive
+				}, 15*time.Second, 25*time.Millisecond)
+
+				ordinaryAdmissions := 0
+				previous := mutationBeforeAdmission
+				mutationBeforeAdmission = func(context.Context) { ordinaryAdmissions++ }
+				t.Cleanup(func() { mutationBeforeAdmission = previous })
+
+				moved := false
+				moveHead := func() {
+					moved = true
+					checkoutMutationGit(t, f.worktree, "checkout", "unrelated-head")
+				}
+				if timing == "before_admission" {
+					moveHead()
+				} else {
+					f.srv.mutationPostPrepareHook = func(*mutationCommitRecord) { moveHead() }
+				}
+
+				const wantDecl = "func AfterHeadMoveReadBack() {}"
+				const wantFile = "package repo\n\n" + wantDecl + "\n"
+				var r *mcplib.CallToolResult
+				if tool == "edit_file" {
+					r = f.edit(t, f.worktree, map[string]any{
+						"path": "repo/edit.go", "old_string": "func New() {}", "new_string": wantDecl, "format": "json",
+					})
+				} else {
+					ctx := WithSessionCWD(WithSessionID(t.Context(), "head-move-write"), f.worktree)
+					var callErr error
+					r, callErr = f.srv.wrapToolHandler(f.srv.handleWriteFile)(ctx, writeFileRequest(map[string]any{
+						"path": "repo/edit.go", "content": wantFile, "format": "json",
+					}))
+					require.NoError(t, callErr)
+				}
+				require.True(t, moved, "HEAD move did not run")
+				require.False(t, r.IsError, viewResultText(t, r))
+				require.Zero(t, ordinaryAdmissions, "physical edit must not enter materialized admission")
+
+				f.awaitMutation(t, f.worktree, r)
+
+				diskBytes, err := os.ReadFile(filepath.Join(f.worktree, "edit.go"))
+				require.NoError(t, err)
+				require.Contains(t, string(diskBytes), wantDecl)
+
+				// Exact graph read-back (#1670): must serve the worktree view (not base
+				// fallback) with exact bytes and symbol attribution for the new content.
+				readCtx := WithSessionCWD(WithSessionID(t.Context(), "head-move-exact-readback"), f.worktree)
+				symReq := mcplib.CallToolRequest{}
+				symReq.Params.Name = "get_symbol_source"
+				symReq.Params.Arguments = map[string]any{
+					"id":            "repo/edit.go::AfterHeadMoveReadBack",
+					"context_lines": 0,
+					"require_exact": true,
+					"format":        "json",
+				}
+				symRes, err := f.srv.wrapToolHandler(f.srv.handleGetSymbolSource)(readCtx, symReq)
+				require.NoError(t, err)
+				require.False(t, symRes.IsError, viewResultText(t, symRes))
+
+				fresh := resultFreshness(t, symRes)
+				require.Equal(t, true, fresh["exact"])
+				require.Equal(t, "worktree:"+f.checkoutID, fresh["actual_view"])
+
+				payload := decodeFileOpsResult(t, symRes)
+				require.Equal(t, "repo/edit.go::AfterHeadMoveReadBack", payload["id"])
+				require.Equal(t, "AfterHeadMoveReadBack", payload["name"])
+				require.Contains(t, payload["source"], wantDecl)
+
+				var reader graph.Reader
+				checkReq := mcplib.CallToolRequest{}
+				checkReq.Params.Name = "get_symbol"
+				checkReq.Params.Arguments = map[string]any{"require_exact": true}
+				checkRes, err := f.srv.wrapToolHandler(func(ctx context.Context, _ mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+					reader = f.srv.readerFor(ctx)
+					return mcplib.NewToolResultText(`{"ok":true}`), nil
+				})(readCtx, checkReq)
+				require.NoError(t, err)
+				require.False(t, checkRes.IsError, viewResultText(t, checkRes))
+				require.True(t, hasNode(reader, "repo/edit.go::AfterHeadMoveReadBack"))
+				require.False(t, hasNode(reader, "repo/edit.go::New"))
+				require.True(t, hasNode(reader, "repo/unrelated.go::UnrelatedHeadMove"))
+			})
+		}
 	}
 }
 

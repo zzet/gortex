@@ -14,6 +14,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/semantic"
+	"github.com/zzet/gortex/internal/viewmetrics"
 	"go.uber.org/zap"
 )
 
@@ -648,4 +649,172 @@ func TestByteMutationFirstCommitPublicationProtectsLaterDirtyWork(t *testing.T) 
 	result := awaitCheckoutRefresh(t, ticket)
 	require.NoError(t, result.Err)
 	require.True(t, result.Reindexed)
+}
+
+func TestCheckoutPhysicalMutationLiveLoopBurstCountersAndRecovery(t *testing.T) {
+	f := newCoordinatorFixture(t)
+	gate := NewViewBuildGate()
+	gate.Open()
+
+	cycles := make(chan CheckoutCycle, 32)
+	c := f.coordinator(t, CheckoutCoordinatorConfig{
+		Gate:     gate,
+		Debounce: 10 * time.Millisecond,
+		cycleDone: func(out CheckoutCycle) {
+			select {
+			case cycles <- out:
+			default:
+			}
+		},
+	})
+	// Establish an initial active dirty route before starting the burst.
+	out := c.reconcile(context.Background())
+	require.NoError(t, out.Err)
+	require.Positive(t, out.DirtyGenerationID)
+
+	l := &CheckoutLifecycle{
+		catalog:      f.catalog,
+		store:        f.store,
+		coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c},
+	}
+	incarnation := byteFixtureIncarnation(t, f)
+
+	const interruptedKey = "views_checkout_byte_handoff_total{event=interrupted}"
+	const deferredKey = "views_checkout_byte_handoff_total{event=demand_deferred}"
+	beforeMetrics := viewmetrics.Read()
+
+	// Step 1: Hold the shared build gate and queue a real refresh ticket so the
+	// live coordinator loop starts an interactive attempt and queues on the gate.
+	releaseGate, err := gate.AcquireForFamily(t.Context(), ViewBuildInteractive, c.familyID)
+	require.NoError(t, err)
+	gateReleased := false
+	unlockGate := func() {
+		if !gateReleased {
+			gateReleased = true
+			releaseGate()
+		}
+	}
+	defer unlockGate()
+
+	builderWriteFile(t, f.worktree, "burst_seed.go", "package fixture\nfunc BurstSeed() {}\n")
+	seedTicket, err := l.RequestBoundCheckoutRefresh(t.Context(), f.checkoutID, f.worktree)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		c.byteMu.Lock()
+		hasAttempt := c.byteAttempt != nil
+		c.byteMu.Unlock()
+		return hasAttempt && gate.Stats().InteractiveQueued >= 1
+	}, 10*time.Second, time.Millisecond, "live coordinator never queued its interactive attempt on the gate")
+
+	// Step 2: Physical admission interrupts the queued interactive attempt.
+	lease1, err := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, incarnation)
+	require.NoError(t, err)
+	defer lease1.Close()
+
+	waitForCycle := func(match func(CheckoutCycle) bool, desc string) {
+		t.Helper()
+		deadline := time.After(10 * time.Second)
+		for {
+			select {
+			case got := <-cycles:
+				if match(got) {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for %s", desc)
+			}
+		}
+	}
+	waitForCycle(func(got CheckoutCycle) bool {
+		return got.Rescheduled && got.YieldedTo == "byte_mutation"
+	}, "interrupted byte_mutation cycle")
+	afterInterrupt := viewmetrics.Read()
+	require.GreaterOrEqual(t, afterInterrupt.Counters[interruptedKey]-beforeMetrics.Counters[interruptedKey], int64(1),
+		"interrupted cycle must increment views_checkout_byte_handoff_total{event=interrupted}")
+
+	// Step 3: Establish an overlapping physical reservation while lease1 holds
+	// cycleMu, and trigger a demand wake to force an observed demand_deferred.
+	type leaseResult struct {
+		m   *CheckoutMutation
+		err error
+	}
+	lease2Ch := make(chan leaseResult, 1)
+	go func() {
+		m, leaseErr := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, incarnation)
+		lease2Ch <- leaseResult{m, leaseErr}
+	}()
+	require.Eventually(t, func() bool {
+		c.byteMu.Lock()
+		defer c.byteMu.Unlock()
+		return c.byteDemand == 2
+	}, 5*time.Second, time.Millisecond)
+
+	c.SignalDemand("live burst demand deferral check")
+	waitForCycle(func(got CheckoutCycle) bool {
+		return got.Deferred && got.YieldedTo == "byte_demand"
+	}, "demand_deferred cycle")
+	afterDefer := viewmetrics.Read()
+	require.GreaterOrEqual(t, afterDefer.Counters[deferredKey]-beforeMetrics.Counters[deferredKey], int64(1),
+		"byteDemand deferral must increment views_checkout_byte_handoff_total{event=demand_deferred}")
+
+	// Step 4: Commit distinct-path edits across overlapping leases while demand
+	// stays nonzero. Neither ticket should complete prematurely or fail.
+	path1 := filepath.Join(f.worktree, "burst_one.go")
+	require.NoError(t, lease1.Prepare(t.Context()))
+	builderWriteFile(t, f.worktree, "burst_one.go", "package fixture\nfunc BurstOne() {}\n")
+	ticket1, err := lease1.EnqueueRefresh(t.Context(), path1)
+	require.NoError(t, err)
+	lease1.Close() // byteDemand drops 2 -> 1; lease2 takes cycleMu
+
+	var lease2 *CheckoutMutation
+	select {
+	case res := <-lease2Ch:
+		require.NoError(t, res.err)
+		lease2 = res.m
+	case <-time.After(10 * time.Second):
+		t.Fatal("overlapping physical lease2 did not acquire cycleMu")
+	}
+	defer lease2.Close()
+
+	path2 := filepath.Join(f.worktree, "burst_two.go")
+	require.NoError(t, lease2.Prepare(t.Context()))
+	builderWriteFile(t, f.worktree, "burst_two.go", "package fixture\nfunc BurstTwo() {}\n")
+	ticket2, err := lease2.EnqueueRefresh(t.Context(), path2)
+	require.NoError(t, err)
+
+	// Step 5: Tickets stay pending while gate and final reservation remain held.
+	for name, tk := range map[string]*CheckoutRefreshTicket{"seed": seedTicket, "one": ticket1, "two": ticket2} {
+		select {
+		case res := <-tk.Ticket.Done:
+			t.Fatalf("ticket %s settled prematurely during burst: %+v", name, res)
+		default:
+		}
+	}
+
+	// Step 6: Release the build gate and final reservation without manually
+	// invoking c.cycle(). The live loop must publish automatically and settle
+	// every ticket with the exact final fingerprint and zero residual demand.
+	unlockGate()
+	lease2.Close()
+
+	c.byteMu.Lock()
+	residualDemand := c.byteDemand
+	c.byteMu.Unlock()
+	require.Zero(t, residualDemand)
+
+	finalSample, err := c.sampler.Sample(t.Context())
+	require.NoError(t, err)
+	for name, tk := range map[string]*CheckoutRefreshTicket{"seed": seedTicket, "one": ticket1, "two": ticket2} {
+		res := awaitCheckoutRefresh(t, tk)
+		require.NoError(t, res.Err, "ticket %s failed after burst drained", name)
+		require.True(t, res.Reindexed, "ticket %s must report reindexed", name)
+		require.Positive(t, res.AppliedGeneration, "ticket %s must name published generation", name)
+	}
+	route := f.route()
+	require.Equal(t, store_sqlite.RouteActive, route.State)
+	require.Positive(t, route.DirtyGenerationID)
+	row, found := f.generation(route.DirtyGenerationID)
+	require.True(t, found)
+	require.Equal(t, finalSample.Fingerprint, row.LowerViewFingerprint)
 }

@@ -895,14 +895,59 @@ const (
 	sourceCohortWrite
 )
 
+type targetBeforeImageMode uint8
+
+const (
+	beforeImageUnchecked targetBeforeImageMode = iota
+	beforeImageSHA
+	beforeImageAbsent
+)
+
+// targetBeforeImage pins the target file state observed by edit_file or
+// write_file before projection and Prepare so concurrent target modifications
+// (external writes or git checkout) cannot cause a silent lost update.
+type targetBeforeImage struct {
+	mode        targetBeforeImageMode
+	sha         string
+	fromBaseSHA bool
+}
+
 // This private descriptor selects ordinary prepared source I/O or a durable
 // batch's existing terminal authority. Journal/backup metadata never enters
 // this boundary. Batch observation belongs exclusively to forward I/O.
 type sourceMutationOperation struct {
-	kind              sourceMutationOperationKind
-	observation       *mutationCommitRecord
-	projection        *preparedFileProjection
-	expectedBeforeSHA string
+	kind        sourceMutationOperationKind
+	observation *mutationCommitRecord
+	projection  *preparedFileProjection
+	beforeImage targetBeforeImage
+}
+
+func (s *Server) verifyTargetBeforeImage(ctx context.Context, path string, expected targetBeforeImage) error {
+	if expected.mode == beforeImageUnchecked {
+		return nil
+	}
+	msg := errTargetFileChanged
+	if expected.fromBaseSHA {
+		msg = errBaseSHADrift
+	}
+	switch expected.mode {
+	case beforeImageSHA:
+		current, err := s.readFileWithinRepo(ctx, path)
+		if err != nil || gitBlobSHA(current) != expected.sha {
+			return fmt.Errorf("%w: %s", errMutationNotApplied, msg)
+		}
+		return nil
+	case beforeImageAbsent:
+		if err := s.guardSymlinkWithinRepo(ctx, path); err != nil {
+			return fmt.Errorf("%w: %w", errMutationNotApplied, err)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %s", errMutationNotApplied, msg)
+		}
+		return nil
+	default:
+		return nil
+	}
 }
 
 // commitFileMutation is the single guarded disk-commit primitive for the
@@ -1028,13 +1073,13 @@ func (s *Server) commitFileMutation(
 			return record, err
 		}
 	}
-	if !remove && len(operations) == 1 && operations[0].expectedBeforeSHA != "" {
-		current, readErr := s.readFileWithinRepo(ctx, absPath)
-		if readErr != nil || gitBlobSHA(current) != operations[0].expectedBeforeSHA {
-			err := fmt.Errorf("%w: %s", errMutationNotApplied, errBaseSHADrift)
-			record.markNotApplied(err)
-			return record, err
-		}
+	var beforeImage targetBeforeImage
+	if !remove && len(operations) == 1 {
+		beforeImage = operations[0].beforeImage
+	}
+	if err := s.verifyTargetBeforeImage(ctx, absPath, beforeImage); err != nil {
+		record.markNotApplied(err)
+		return record, err
 	}
 	if err := prepareCheckoutMutation(ctx, absPath); err != nil {
 		record.markNotApplied(err)
@@ -1047,6 +1092,9 @@ func (s *Server) commitFileMutation(
 			return record, &nativeCheckoutPrecommitRefusal{err: refusal}
 		}
 		return record, refusal
+	}
+	if s.mutationPostPrepareHook != nil {
+		s.mutationPostPrepareHook(record)
 	}
 	// Preparing may wait for durable route invalidation. Cancellation during
 	// that wait still guarantees that this handler has not written any bytes.
@@ -1106,6 +1154,13 @@ func (s *Server) commitFileMutation(
 	target, err := agentWriteTarget(ctx, absPath)
 	if err != nil {
 		err = fmt.Errorf("%w: %w", errMutationNotApplied, err)
+		record.markNotApplied(err)
+		return record, err
+	}
+	// Repeat the before-image check after Prepare and projection right next to
+	// the final write target guard so the unguarded window is strictly the
+	// final read-to-rename (closing clearDirtySlot / resumeImportBuildLane waits).
+	if err := s.verifyTargetBeforeImage(ctx, target, beforeImage); err != nil {
 		record.markNotApplied(err)
 		return record, err
 	}

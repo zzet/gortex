@@ -1196,7 +1196,15 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 		perm = info.Mode().Perm()
 	}
 	fallback := s.captureCommittedSourceReconcile(ctx, absPath)
-	commit, writeErr := s.commitFileMutation(ctx, "edit_file", mutationID, fingerprint, relPath, absPath, newContentBytes, perm, sourceMutationOperation{kind: sourceWrite, projection: prepared, expectedBeforeSHA: gitBlobSHA(content)})
+	commit, writeErr := s.commitFileMutation(ctx, "edit_file", mutationID, fingerprint, relPath, absPath, newContentBytes, perm, sourceMutationOperation{
+		kind:       sourceWrite,
+		projection: prepared,
+		beforeImage: targetBeforeImage{
+			mode:        beforeImageSHA,
+			sha:         gitBlobSHA(content),
+			fromBaseSHA: baseSHA != "",
+		},
+	})
 	defer commit.finishResponseWait()
 	if writeErr != nil {
 		if errors.Is(writeErr, errMutationNotApplied) {
@@ -1303,8 +1311,24 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 		perm = info.Mode().Perm()
 		fileExists = true
 		fileExistenceKnown = true
+	} else if errors.Is(err, os.ErrNotExist) {
+		fileExistenceKnown = true
 	} else {
-		fileExistenceKnown = errors.Is(err, os.ErrNotExist)
+		return mcp.NewToolResultError(fmt.Sprintf("could not inspect file: %v", err)), nil
+	}
+
+	// Read the prior bytes once: base_sha drift checking, parse-gate comparison,
+	// UTF-16 protection, physical evidence before_sha256, and the commit-time
+	// before-image guard all bind to this exact snapshot.
+	var priorContent []byte
+	priorContentKnown := fileExistenceKnown && !fileExists
+	if fileExists {
+		var readErr error
+		priorContent, readErr = readRegularFile(absPath)
+		if readErr != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("could not read file: %v", readErr)), nil
+		}
+		priorContentKnown = true
 	}
 
 	// Drift guard: when the caller observed the file at base_sha,
@@ -1312,30 +1336,13 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 	// passed base_sha for a file that no longer exists, that is
 	// also drift (the file they read is gone).
 	if baseSHA != "" {
-		if !fileExists {
-			return mcp.NewToolResultError(errBaseSHADrift), nil
-		}
-		existing, readErr := readRegularFile(absPath)
-		if readErr != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("could not read file for drift check: %v", readErr)), nil
-		}
-		if gitBlobSHA(existing) != baseSHA {
+		if !fileExists || gitBlobSHA(priorContent) != baseSHA {
 			return mcp.NewToolResultError(errBaseSHADrift), nil
 		}
 	}
 
 	contentBytes := []byte(content)
 	newSHA := gitBlobSHA(contentBytes)
-
-	// Read the prior bytes once: the parse gate compares against them, and an
-	// evidence receipt digests them as before_sha256.
-	var priorContent []byte
-	priorContentKnown := fileExistenceKnown && !fileExists
-	if fileExists {
-		var readErr error
-		priorContent, readErr = readRegularFile(absPath)
-		priorContentKnown = readErr == nil
-	}
 	// Before anything is written, so a withheld receipt never leaves an
 	// overwritten file behind.
 	if evidenceRequested && fileExists {
@@ -1365,9 +1372,7 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 		oldContent := ""
 		if status == "overwritten" {
 			dryStatus = "would_overwrite"
-			if existing, e := readRegularFile(absPath); e == nil {
-				oldContent = string(existing)
-			}
+			oldContent = string(priorContent)
 		}
 		preview := map[string]any{
 			"path":          relPath,
@@ -1384,7 +1389,19 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 		return s.respondJSONOrTOON(ctx, req, preview)
 	}
 
-	commit, writeErr := s.commitFileMutation(ctx, "write_file", mutationID, fingerprint, relPath, absPath, contentBytes, perm, sourceMutationOperation{kind: sourceWrite, projection: prepared, expectedBeforeSHA: baseSHA})
+	beforeImage := targetBeforeImage{mode: beforeImageAbsent}
+	if fileExists {
+		beforeImage = targetBeforeImage{
+			mode:        beforeImageSHA,
+			sha:         gitBlobSHA(priorContent),
+			fromBaseSHA: baseSHA != "",
+		}
+	}
+	commit, writeErr := s.commitFileMutation(ctx, "write_file", mutationID, fingerprint, relPath, absPath, contentBytes, perm, sourceMutationOperation{
+		kind:        sourceWrite,
+		projection:  prepared,
+		beforeImage: beforeImage,
+	})
 	defer commit.finishResponseWait()
 	if writeErr != nil {
 		if errors.Is(writeErr, errMutationNotApplied) {

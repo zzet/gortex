@@ -1441,6 +1441,24 @@ func (c *CheckoutCoordinator) deferCycle() {
 	}
 }
 
+// deferByteDemandCycle records a cycle held back while physical single-file
+// mutations hold byteDemand. Work resumes once the final physical demand
+// reservation drains (wakeAfterPhysicalDemand).
+func (c *CheckoutCoordinator) deferByteDemandCycle() {
+	c.mu.Lock()
+	reason := c.reason
+	c.mu.Unlock()
+	viewmetrics.Count(viewmetrics.CoordinatorCycleTotal, viewmetrics.OutcomeDeferred)
+	viewmetrics.Count(viewmetrics.CheckoutByteHandoffTotal, viewmetrics.ByteHandoffDemandDeferred)
+	if c.logger != nil {
+		c.logger.Debug("checkout coordinator: build deferred by active physical byte mutation demand",
+			zap.String("checkout", c.checkoutID), zap.String("reason", reason))
+	}
+	if c.cycleDone != nil {
+		c.cycleDone(CheckoutCycle{Deferred: true, YieldedTo: "byte_demand"})
+	}
+}
+
 // stopTimer stops a timer and drains a callback that already fired, so a
 // following Reset arms a window that is empty.
 func stopTimer(t *time.Timer) {
@@ -1459,7 +1477,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) {
 	}
 	ctx, finishByteAttempt, admittedByteAttempt := c.beginByteMutationAttempt(ctx)
 	if !admittedByteAttempt {
-		c.deferCycle()
+		c.deferByteDemandCycle()
 		return
 	}
 	defer finishByteAttempt()
