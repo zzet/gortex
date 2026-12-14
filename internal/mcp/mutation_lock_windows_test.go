@@ -61,8 +61,8 @@ func TestEditFileRenameBlockedByAnotherProcessNamesSharingViolation(t *testing.T
 	require.NoError(t, err)
 	require.True(t, res.IsError)
 	msg := resultText(res)
-	require.Contains(t, strings.ToLower(msg), "sharing violation")
-	require.Contains(t, msg, "another process")
+	require.True(t, strings.Contains(msg, "held open by another handle") || strings.Contains(msg, "access denied after retrying"),
+		"expected held-handle or retried access-denied message, got %q", msg)
 
 	got, readErr := os.ReadFile(target)
 	require.NoError(t, readErr)

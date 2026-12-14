@@ -66,10 +66,28 @@ func TestRemoveFileRetriesPastLongSharingViolation(t *testing.T) {
 }
 
 func TestTransientSharingErrorIncludesMappedFile(t *testing.T) {
-	if !transientSharingError(&os.PathError{Op: "rename", Path: "held.txt", Err: windows.ERROR_USER_MAPPED_FILE}) {
-		t.Fatal("ERROR_USER_MAPPED_FILE should be retried")
+	for _, code := range []syscall.Errno{
+		windows.ERROR_SHARING_VIOLATION,
+		windows.ERROR_LOCK_VIOLATION,
+		windows.ERROR_USER_MAPPED_FILE,
+	} {
+		err := &os.PathError{Op: "rename", Path: "held.txt", Err: code}
+		if got := classifyTransientFileError(err); got != transientFileErrorSharing {
+			t.Fatalf("code %d classified as %v, want sharing", code, got)
+		}
+		if !transientSharingError(err) {
+			t.Fatalf("code %d should be retried", code)
+		}
 	}
-	if transientSharingError(&os.PathError{Op: "rename", Path: "missing.txt", Err: windows.ERROR_FILE_NOT_FOUND}) {
+	accessErr := &os.PathError{Op: "rename", Path: "held.txt", Err: windows.ERROR_ACCESS_DENIED}
+	if got := classifyTransientFileError(accessErr); got != transientFileErrorAccessDenied {
+		t.Fatalf("ERROR_ACCESS_DENIED classified as %v, want access denied", got)
+	}
+	if !transientSharingError(accessErr) {
+		t.Fatal("ERROR_ACCESS_DENIED should be retried")
+	}
+	notFoundErr := &os.PathError{Op: "rename", Path: "missing.txt", Err: windows.ERROR_FILE_NOT_FOUND}
+	if transientSharingError(notFoundErr) {
 		t.Fatal("ERROR_FILE_NOT_FOUND should not be retried")
 	}
 }
@@ -126,14 +144,20 @@ func TestReplaceFileBlockedByAnotherProcessNamesSharingViolation(t *testing.T) {
 	if err == nil {
 		t.Fatal("ReplaceFile succeeded while another process held an exclusive handle")
 	}
-	if !errors.Is(err, ErrSharingViolation) {
-		t.Fatalf("expected ErrSharingViolation, got %v", err)
-	}
-	if !strings.Contains(strings.ToLower(err.Error()), "sharing violation") {
-		t.Fatalf("error must name sharing violation, got %q", err.Error())
-	}
-	if !strings.Contains(err.Error(), "another process") {
-		t.Fatalf("error must name another process, got %q", err.Error())
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		if errors.Is(err, ErrSharingViolation) {
+			t.Fatalf("ERROR_ACCESS_DENIED must not wrap ErrSharingViolation: %v", err)
+		}
+		if !strings.Contains(err.Error(), "access denied after retrying") {
+			t.Fatalf("expected access denied retry message, got %q", err.Error())
+		}
+	} else {
+		if !errors.Is(err, ErrSharingViolation) {
+			t.Fatalf("expected ErrSharingViolation, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "another handle") {
+			t.Fatalf("error must name another handle, got %q", err.Error())
+		}
 	}
 	if got, readErr := os.ReadFile(dst); readErr != nil || string(got) != "old" {
 		t.Fatalf("destination corrupted after failed replace: %q (err=%v)", got, readErr)
