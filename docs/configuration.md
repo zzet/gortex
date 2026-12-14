@@ -2,12 +2,12 @@
 
 Gortex reads configuration from two places:
 
-- **`.gortex.yaml`** — a YAML file named exactly `.gortex.yaml` (other names and extensions are not loaded). It is read in two roles, and which role a key is read in decides whether a tracked repository's own file can set it (see [Where each key is read](#where-each-key-is-read)):
-  - the **daemon's own config**: the file passed with `--config`, else `./.gortex.yaml` in the working directory, else `~/.gortex/.gortex.yaml` (the platform config directory);
-  - a **tracked repository's config**: `.gortex.yaml` at that repository's root.
+- **`.gortex.yaml`** — read in two roles, and the role a key is read in decides whether a tracked repository's own file can set it (see [Where each key is read](#where-each-key-is-read)):
+  - the **daemon's own config**: the file passed with `--config` (any path is accepted), else the platform file `~/.gortex/.gortex.yaml` (`<XDG_CONFIG_HOME>/gortex/.gortex.yaml` when `XDG_CONFIG_HOME` is an absolute path) when one exists, with `./.gortex.yaml` from the working directory layered on top of it when present. Only a file named exactly `.gortex.yaml` is loaded from the working directory. In the platform config directory the daemon searches by name and takes the first of `.gortex.json`, `.gortex.toml`, `.gortex.yaml`, `.gortex.yml` or a bare `.gortex`, parsed as YAML; use `.gortex.yaml`;
+  - a **tracked repository's config**: `.gortex.yaml` at that repository's root. Other names and extensions are not loaded.
 - **`~/.gortex/config.yaml`** — the global user config (`<XDG_CONFIG_HOME>/gortex/config.yaml` when `XDG_CONFIG_HOME` is an absolute path). It holds the tracked-repository roster (`repos`, `projects`, `active_project`), a global `exclude`, user-level `llm`, `embedding` and `edit`, and operator-only policy such as `mcp.allow_embedded`, `mcp.tools`, `review.post.allow_public` and `lsp.build_trust`. See [multi-repo.md](multi-repo.md), [llm.md](llm.md) and [lsp.md](lsp.md).
 
-A `.gortex.yaml` found in the working directory is treated as a repository config: the platform `.gortex.yaml` (if any) is layered underneath it and the [security gates](#security-gates-on-repository-gortexyaml) apply. An explicit `--config` file and the platform file are operator config.
+A `.gortex.yaml` found in the working directory is treated as a repository config: the platform `.gortex.yaml` (if any) is layered underneath it and the gates in [Settings a repository file cannot change](#settings-a-repository-file-cannot-change) apply. An explicit `--config` file and the platform file are operator config.
 
 Every file is parsed on top of the compiled-in defaults: omitting a key keeps its default.
 
@@ -15,37 +15,57 @@ Every file is parsed on top of the compiled-in defaults: omitting a key keeps it
 
 ## Where each key is read
 
-| Read from each tracked repository's own `.gortex.yaml` | Read only from the daemon's own config |
-| --- | --- |
-| [`exclude`](#exclude), [`include`](#include), [`respect_gitignore`](#respect_gitignore), [`guards`](#guards), [`workspace` / `project`](#workspace-project-projects-cross_workspace_deps), [`index`](#index), [`watch`](#watch), [`review`](#review), `mcp.tools` (deny / narrowing only), [`mcp.smart_context`](#mcp), `semantic.skip_embed` / `semantic.skip_search`, `search.index_prose` | [`architecture`](#architecture), [`events`](#events), [`artifacts`](#artifacts), [`rule_files`](#rule_files), [`queries`](#queries), [`edit`](#edit), [`scope`](#scope), [`search`](#search) (other keys), [`embedding`](#embedding), [`semantic`](#semantic) (other keys), [`mcp`](#mcp) (`tools` policy, `redact_config_secrets`), [`llm`](#llm), [`federation`](#federation), [`views`](#views), [`contract_analysis`](#contract_analysis) |
+**Read from each tracked repository's own `.gortex.yaml`:**
 
-A key in the right-hand column placed in a tracked repository's `.gortex.yaml` is accepted by the parser but is not used to configure the daemon. Daemon-level keys are read when the daemon starts and need `gortex daemon restart` to change. `guards` falls back to the daemon's rules for a repository that declares none.
+- [`exclude`](#exclude), [`include`](#include), [`respect_gitignore`](#respect_gitignore)
+- [`guards`](#guards)
+- [`workspace` / `project`](#workspace-project-projects-cross_workspace_deps)
+- [`index`](#index), except `index.grammars`, `index.extractor_plugins` and `index.fallback_chunkers`, which are daemon-only (see below)
+- [`watch`](#watch)
+- [`review`](#review)
+- `mcp.tools` (deny entries and narrowing only), [`mcp.smart_context`](#mcp)
+- `semantic.skip_embed`, `semantic.skip_search`
+- `search.index_prose`
+
+**Read only from the daemon's own config:**
+
+- [`architecture`](#architecture), [`events`](#events), [`artifacts`](#artifacts), [`rule_files`](#rule_files), [`queries`](#queries)
+- [`edit`](#edit), [`scope`](#scope), [`search`](#search) (other keys)
+- [`embedding`](#embedding), [`semantic`](#semantic) (other keys), [`llm`](#llm)
+- [`mcp`](#mcp) (the `tools` policy and `redact_config_secrets`)
+- [`federation`](#federation), [`views`](#views), [`contract_analysis`](#contract_analysis)
+- `index.grammars`, `index.extractor_plugins`, `index.fallback_chunkers`: the daemon builds one shared parser registry at startup from its own config. A tracked repository's entries never register a language in the daemon; they reach only the parser worker processes used when `index.crash_isolation` is on.
+
+A daemon-only key placed in a tracked repository's `.gortex.yaml` is accepted by the parser but is not used to configure the daemon. Daemon-level keys are read when the daemon starts and need `gortex daemon restart` to change. `guards` falls back to the daemon's rules for a repository that declares none.
 
 ---
 
-## Security gates on repository `.gortex.yaml`
+## Settings a repository file cannot change
 
-A repository's file may come from an untrusted clone, so Gortex discards execution-capable and operator-only settings from it unless the operator opts in. A discarded key falls back to the operator's value (or the default).
+A `.gortex.yaml` may come from an untrusted clone, so Gortex discards execution-capable and operator-only settings from it unless the operator opts in. The table below describes the file the daemon (or `gortex mcp`) loads from its working directory: there a discarded key falls back to the operator's value (the platform config), or to the default when there is none.
 
-| Setting | Behavior in a repository `.gortex.yaml` | Opt-in |
-| --- | --- | --- |
-| `index.extractor_plugins` | Ignored (runs commands) | `GORTEX_ALLOW_LOCAL_EXTRACTOR_PLUGINS=1` |
-| `index.transforms` | Ignored (runs commands) | `GORTEX_ALLOW_LOCAL_TRANSFORMS=1` |
-| `index.grammars` | Ignored (loads native libraries) | `GORTEX_ALLOW_LOCAL_GRAMMARS=1` |
-| `semantic.providers` | Ignored (spawns subprocesses) | `GORTEX_ALLOW_LOCAL_SEMANTIC_PROVIDERS=1` |
-| `llm` (whole block) | Ignored (selects binaries / endpoints) | `GORTEX_ALLOW_LOCAL_PROVIDERS=1` |
-| `embedding.provider`, `embedding.api_url`, `embedding.api_model` | Ignored (redirects embedding traffic) | `GORTEX_ALLOW_LOCAL_PROVIDERS=1` |
-| `mcp.tools` | May only add `deny` entries or narrow the surface (a `readonly`, `edit`, `nav` or `localization` preset, or `mode: hide`); anything that widens it is ignored | Operator config, `GORTEX_TOOLS` or `--tools` |
-| `mcp.redact_config_secrets` | Ignored | Operator config only |
-| `review.post.allow_public` | Ignored | Operator config only |
-| `rule_files`, `semantic.additional_workspace_folders` | Entries outside the repository root (absolute paths elsewhere, `..` escapes, `~`) are dropped | Operator config only |
-| `cross_workspace_deps` | Ignored with a warning | `repos[].cross_workspace_deps` in `~/.gortex/config.yaml` (`gortex workspace deps add`) |
+A tracked repository's `.gortex.yaml` goes through the same filter, but most of these keys are never read from it at all (`llm`, `embedding.*`, `semantic.providers`, `semantic.additional_workspace_folders`, `rule_files` and the daemon-only `index.grammars` and `index.extractor_plugins` come from the daemon's config only). The opt-in variables therefore do not make a tracked repository's `llm:` block, for example, take effect; they only let the daemon use that block from a file in its working directory. For a tracked repository a discarded key always falls back to the compiled default. The last column shows which rows apply to tracked repositories.
+
+| Setting | Behavior in a repository `.gortex.yaml` | Opt-in | Applies to tracked repositories |
+| --- | --- | --- | --- |
+| `index.extractor_plugins` | Ignored (runs commands) | `GORTEX_ALLOW_LOCAL_EXTRACTOR_PLUGINS=1` | No: daemon-only key |
+| `index.transforms` | Ignored (runs commands) | `GORTEX_ALLOW_LOCAL_TRANSFORMS=1` | Yes |
+| `index.grammars` | Ignored (loads native libraries) | `GORTEX_ALLOW_LOCAL_GRAMMARS=1` | No: daemon-only key |
+| `semantic.providers` | Ignored (spawns subprocesses) | `GORTEX_ALLOW_LOCAL_SEMANTIC_PROVIDERS=1` | No: daemon-only key |
+| `llm` (whole block) | Ignored (selects binaries / endpoints) | `GORTEX_ALLOW_LOCAL_PROVIDERS=1` | No: daemon-only key |
+| `embedding.provider`, `embedding.api_url`, `embedding.api_model` | Ignored (redirects embedding traffic) | `GORTEX_ALLOW_LOCAL_PROVIDERS=1` | No: daemon-only key |
+| `mcp.tools` | May only add `deny` entries or narrow the surface (a `readonly`, `edit`, `nav` or `localization` preset, or `mode: hide`); anything that widens it is ignored | Operator config, `GORTEX_TOOLS` or `--tools` | Yes |
+| `mcp.redact_config_secrets` | Ignored | Operator config only | No: daemon-only key |
+| `review.post.allow_public` | Ignored | Operator config only | Yes |
+| `semantic.enabled` | May turn enrichment off, not on | Operator config only | Filtered, but the key is read from the daemon's config only |
+| `rule_files`, `semantic.additional_workspace_folders` | Entries outside the repository root (absolute paths elsewhere, `..` escapes, `~`) are dropped | Operator config only | No: daemon-only keys |
+| `cross_workspace_deps` | Ignored with a warning | `repos[].cross_workspace_deps` in `~/.gortex/config.yaml` (`gortex workspace deps add`) | Yes |
 
 ---
 
 ## Applying changes
 
-`gortex daemon reload` re-reads `~/.gortex/config.yaml` and every tracked repository's `.gortex.yaml`, pushes the refreshed `exclude` / `include` lists into each repository's live indexer, and re-evaluates workspace/project slugs. Guard rules are read from the reloaded config on the next `check_guards` call. Other repository keys (`index.*`, `watch.*`) are not pushed into running indexers or watchers; run `gortex daemon restart` to apply them.
+`gortex daemon reload` re-reads `~/.gortex/config.yaml` and every tracked repository's `.gortex.yaml`, pushes the refreshed `exclude` / `include` lists into each repository's live indexer, and re-evaluates workspace/project slugs. It also adds and removes tracked repositories to match `repos` in `~/.gortex/config.yaml`. Guard rules are read from the reloaded config on the next `check_guards` call, and the per-repository `review`, `mcp.tools` and `mcp.smart_context` settings take effect on the next tool call, because they are read through the config manager on every call. Other repository keys (`index.*`, `watch.*`) are not pushed into running indexers or watchers; run `gortex daemon restart` to apply them.
 
 `gortex config exclude add` / `remove` trigger a reload automatically after writing the file.
 
@@ -53,10 +73,10 @@ A repository's file may come from an untrusted clone, so Gortex discards executi
 
 ## Validation and warnings
 
-- **Unknown keys** at any nesting depth are ignored and logged as a warning by the daemon and by `gortex init` (for example `index.ignore` instead of `exclude`).
+- **Unknown keys** at any nesting depth are ignored. A warning is logged for a tracked repository's file, by `gortex init` and by `gortex config exclude list` (for example `index.ignore` instead of `exclude`). The daemon's own config file (`--config`, platform or working directory) gets no unknown-key check.
 - **Malformed YAML or a type error** in a tracked repository's file: the daemon logs a warning and keeps that repository's last good parse. A negative `index.declared_context_max` is treated the same way.
 - **Invalid slugs:** `workspace` and `project` must be 1–64 characters of Unicode letters, digits, ASCII space, `.`, `_` or `-`, with no leading or trailing space and not `.` or `..`; control, format and bidi characters, `/`, `:` and backticks are rejected. An invalid slug is ignored with a warning and the default applies.
-- **Errors when loading the daemon's own config:** setting both `project` and `projects`, an `edit.ack` other than `local` or `full`, a negative `index.declared_context_max`, a `cross_workspace_deps` entry without `workspace` or `modules`, a `cross_workspace_deps[].mode` other than `read-only`, or a `semantic.providers[].connect` block without a non-empty `address` and a `network` of `tcp`, `tcp4`, `tcp6` or `unix`.
+- **Errors when loading the daemon's own config:** setting both `project` and `projects`, an `edit.ack` other than `local` or `full`, a negative `index.declared_context_max`, a `cross_workspace_deps` entry without `workspace` or `modules`, a non-empty `cross_workspace_deps[].mode` other than `read-only` (an empty `mode` means `read-only`), or a `semantic.providers[].connect` block without a non-empty `address` and a `network` of `tcp`, `tcp4`, `tcp6` or `unix`.
 - **Semantic keys in a repository file:** `semantic.enabled`, `semantic.eager_lsp` and `semantic.providers` log a warning that they belong in the daemon's config.
 
 ---
@@ -65,7 +85,7 @@ A repository's file may come from an untrusted clone, so Gortex discards executi
 
 Co-change and boundary rules, evaluated by `check_guards` and by the `change_contract` pipeline. Each changed symbol is checked against the rules of its own repository.
 
-`kind: co-change` reports a violation when the change set contains a symbol whose file path starts with `source` but none whose path starts with `target`. `kind: boundary` reports a violation when a changed symbol whose path starts with `source` has an outgoing `calls` or `references` edge to a symbol whose path starts with `target`. `source` and `target` are plain string prefixes (not segment-aware: `internal/mcp` also matches `internal/mcpx`) compared with the symbol's graph file path; `except` globs are matched against that same path. In a multi-repo graph that path begins with the repository prefix.
+`kind: co-change` reports a violation when the change set contains a symbol whose file path starts with `source` but none whose path starts with `target`. `kind: boundary` reports a violation when a changed symbol whose path starts with `source` has an outgoing `calls` or `references` edge to a symbol whose path starts with `target`. `source` and `target` are plain string prefixes (not segment-aware: `internal/mcp` also matches `internal/mcpx`) compared with the symbol's graph file path; `except` globs are matched against that same path. Under the daemon that path always begins with the repository prefix, even when only one repository is tracked, so `source`, `target` and event globs must include it (for example `myrepo/internal/ui/`); `except: "**/*_test.go"` works either way. `architecture` globs are different: they are repository-relative.
 
 Severity maps to the `change_contract` verdict: `error` → refuse, `warn` → warn, `info` → annotate.
 
@@ -84,19 +104,19 @@ guards:
   rules:
     - name: ui-no-direct-db
       kind: boundary
-      source: internal/ui/
-      target: internal/db/
+      source: myrepo/internal/ui/
+      target: myrepo/internal/db/
       severity: error
       message: "UI code must go through internal/service/"
       except:
         - "**/*_test.go"
     - name: api-types-require-docs
       kind: co-change
-      source: internal/api/types/
-      target: docs/api/
+      source: myrepo/internal/api/types/
+      target: myrepo/docs/api/
 ```
 
-Test a rule with `gortex edit guards --ids internal/ui/panel.go::Render` (the CLI form of `check_guards`).
+Test a rule with `gortex edit guards --ids myrepo/internal/ui/panel.go::Render` (the CLI form of `check_guards`).
 
 ---
 
@@ -150,7 +170,7 @@ architecture:
 
 ## `events`
 
-Event-boundary rules over the pub/sub graph (`emits`, `produces_topic`, `listens_on`, `consumes_topic` edges), evaluated for changed symbols as a `change_contract` rule family. Path globs are matched against the symbol's graph file path.
+Event-boundary rules over the pub/sub graph (`emits`, `produces_topic`, `listens_on`, `consumes_topic` edges), evaluated for changed symbols as a `change_contract` rule family. Path globs are matched against the symbol's graph file path, which begins with the repository prefix under the daemon (for example `myrepo/services/billing/**`).
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -168,9 +188,9 @@ events:
   rules:
     - name: billing-events-owner
       topic: "billing.*"
-      producer: "services/billing/**"
+      producer: "myrepo/services/billing/**"
       require_consumer: true
-      forbid: ["services/frontend/**"]
+      forbid: ["myrepo/services/frontend/**"]
       severity: error
 ```
 
@@ -393,7 +413,7 @@ Declares producer/consumer boundaries for a custom event bus or SSE flow so they
 
 ### `index.fallback_chunkers`
 
-Regex chunkers for languages without a tree-sitter grammar. Built-in extractors win on language or extension collisions.
+Regex chunkers for languages without a tree-sitter grammar. Built-in extractors win on language or extension collisions. Daemon config only: a tracked repository's entries do not register a language.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -403,7 +423,7 @@ Regex chunkers for languages without a tree-sitter grammar. Built-in extractors 
 
 ### `index.transforms`, `index.grammars`, `index.extractor_plugins`
 
-Execution-capable hooks, ignored in a repository `.gortex.yaml` unless opted in (see [Security gates](#security-gates-on-repository-gortexyaml)).
+Execution-capable hooks. Only `index.transforms` is read per repository, and it is ignored in a repository `.gortex.yaml` unless opted in. `index.grammars` and `index.extractor_plugins` are daemon config only: the daemon registers them in its shared parser registry at startup, and a tracked repository's entries never register a language (see [Settings a repository file cannot change](#settings-a-repository-file-cannot-change)).
 
 | Key | Fields |
 | --- | --- |
@@ -441,7 +461,7 @@ Tunes `search_symbols` / `winnow_symbols`. See [semantic-search.md](semantic-sea
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `search.weights` | `map[string]float64` | built-in | Per-signal rerank weights; `0` disables a signal. Signals: `bm25`, `semantic`, `fan_in`, `hits`, `fan_out`, `churn`, `co_change`, `community`, `minhash`, `api_signature`, `type_signature`, `recency`, `feedback`, `file_coherence`, `path_penalty`, `definition_bias`, `source_bias`, `provenance`, `proximity`. |
+| `search.weights` | `map[string]float64` | built-in | Per-signal rerank weights; `0` disables a signal. Signals: `bm25`, `semantic`, `semantic_cosine`, `fan_in`, `hits`, `fan_out`, `churn`, `co_change`, `community`, `minhash`, `api_signature`, `type_signature`, `recency`, `feedback`, `file_coherence`, `path_penalty`, `definition_bias`, `source_bias`, `provenance`, `proximity`, `overload`. |
 | `search.keyword_soup_rewrite` | `string` | `split` | Handling of boolean/OR-soup queries: `split` (BM25 OR-merge plus a `query_advice` nudge), `nudge` (nudge only) or `off`. |
 | `search.rerank_embedder` | `bool` | `true` | Load the bundled static code-embedding model for rerank scoring, independent of `embedding:`. Set `false` on memory-constrained machines. |
 | `search.equivalence_classes` | `bool` | `true` | Deterministic synonym expansion from curated and repository-mined concept classes. |
@@ -454,7 +474,7 @@ Tunes `search_symbols` / `winnow_symbols`. See [semantic-search.md](semantic-sea
 
 ## `embedding`
 
-The semantic-search vector channel. Provider guide: [semantic-search.md](semantic-search.md). In a repository file `provider`, `api_url` and `api_model` are gated (see above).
+The semantic-search vector channel. Provider guide: [semantic-search.md](semantic-search.md). In a `.gortex.yaml` in the daemon's working directory `provider`, `api_url` and `api_model` are gated (see [Settings a repository file cannot change](#settings-a-repository-file-cannot-change)).
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -494,14 +514,14 @@ Semantic enrichment (`go/types`, LSP). Setup: [lsp.md](lsp.md). Only `skip_embed
 
 ## `mcp`
 
-Tool-surface policy, secret redaction and `smart_context` sections. Full reference: [mcp.md](mcp.md).
+Tool-surface policy, secret redaction and `smart_context` sections. Full reference: [mcp.md](mcp.md). The operator-side `GORTEX_MCP_TOOLS_PRESET`, `_MODE`, `_ALLOW` and `_DENY` variables set the same `mcp.tools` block.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `mcp.tools.preset` | `string` | `core` | `core`, `full`, `agent`, `facade-v1`, `readonly`, `edit`, `nav` or `localization`. Env: `GORTEX_TOOLS`. |
-| `mcp.tools.mode` | `string` | `defer` | `defer` publishes the preset eagerly and keeps the rest reachable through `tools_search`; `hide` removes and blocks the rest. Env: `GORTEX_TOOLS_MODE`. |
-| `mcp.tools.allow` | `[]string` | `[]` | Tools added to the preset. Ignored in a repository file. |
-| `mcp.tools.deny` | `[]string` | `[]` | Tools removed from the surface. In a repository file these are added to the operator's `deny`. |
+| `mcp.tools.preset` | `string` | `core` | `core`, `full`, `agent`, `facade-v1`, `readonly`, `edit`, `nav` or `localization`. Env: `GORTEX_TOOLS`; the operator-side `GORTEX_MCP_TOOLS_PRESET` sets the same field. |
+| `mcp.tools.mode` | `string` | `defer` | `defer` publishes the preset eagerly and keeps the rest reachable through `tools_search`; `hide` removes and blocks the rest. Env: `GORTEX_TOOLS_MODE`; the operator-side `GORTEX_MCP_TOOLS_MODE` sets the same field. |
+| `mcp.tools.allow` | `[]string` | `[]` | Tools added to the preset. Ignored in a repository file. Operator env: `GORTEX_MCP_TOOLS_ALLOW`. |
+| `mcp.tools.deny` | `[]string` | `[]` | Tools removed from the surface. In a repository file these are added to the operator's `deny`. Operator env: `GORTEX_MCP_TOOLS_DENY`. |
 | `mcp.redact_config_secrets` | `bool` | `true` | Withhold secret-shaped values from config/data files on content-serving read tools. |
 | `mcp.smart_context.in_pack` | `bool` | `false` | Master switch for optional `smart_context` enrichment sections (a per-call `include_*` argument overrides it). |
 | `mcp.smart_context.include_call_paths` | `bool` | `false` | Anchored call-path chains, when `in_pack` is on. |
@@ -512,7 +532,7 @@ Tool-surface policy, secret redaction and `smart_context` sections. Full referen
 
 ## `llm`
 
-Backend for the `ask` tool and `search_symbols` assist. In a repository `.gortex.yaml` the whole block is ignored unless `GORTEX_ALLOW_LOCAL_PROVIDERS=1`; put it in the daemon config or `~/.gortex/config.yaml`. All provider keys and environment overrides: [llm.md](llm.md).
+Backend for the `ask` tool and `search_symbols` assist. Daemon config only: a tracked repository's `llm:` block is never read. A `.gortex.yaml` in the daemon's working directory has the block ignored unless `GORTEX_ALLOW_LOCAL_PROVIDERS=1`; put it in `~/.gortex/config.yaml`. All provider keys and environment overrides: [llm.md](llm.md).
 
 ---
 
@@ -592,4 +612,4 @@ When the daemon spends CPU on contract analysis of linked git worktrees. Daemon 
 
 ## Accepted but currently unused keys
 
-These keys parse without a warning but no code reads them, so setting them changes nothing: `index.languages`, `query.default_depth`, `query.max_depth`, `mcp.transport`, `mcp.port`, `semantic.watch_debounce_ms`, `semantic.refute_unconfirmed`, the `languages` list of every `index.coverage` domain, `index.coverage.flags.recognizers`, and the `index.coverage.sql` keys other than `enabled`.
+These keys parse without a warning but no code reads them, so setting them changes nothing: `index.languages`, `query.default_depth`, `query.max_depth`, `mcp.transport`, `mcp.port`, `semantic.watch_debounce_ms`, `semantic.refute_unconfirmed`, the `languages` list of the `index.coverage` domains that accept one (not `todos`, `flags`, `sql` or `clones`), `index.coverage.flags.recognizers`, and the `index.coverage.sql` keys other than `enabled`.
