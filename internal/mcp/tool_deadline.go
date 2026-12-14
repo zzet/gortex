@@ -148,6 +148,9 @@ func boundHandler[Req, Res any](
 		// there, which is the only way this frame can say what landed after it
 		// has stopped waiting for the handler.
 		callCtx, commitNote := withMutationCommitNote(callCtx)
+		if kind == "tool" {
+			callCtx = s.withMutationLockMeta(callCtx, name, "")
+		}
 		// The other half of the same idea: a slot the view middleware
 		// publishes the request's materialized view into, so this frame can
 		// keep it pinned — and say what it is holding — if it ever stops
@@ -604,6 +607,9 @@ func (s *Server) runBoundToolHandler(ctx context.Context, req mcp.CallToolReques
 				message = abandonedBatchMessage(name, batchID, timeout, retained)
 			} else {
 				message = abandonedToolMessage(name, timeout, note.verdict(), retained)
+			}
+			if forced := note.forcedLockRelease(); forced != nil {
+				message += "\n" + forced.Error()
 			}
 			return mcp.NewToolResultError("request_diagnostic=" + string(diagnostic) + "\n" + message), nil
 		},

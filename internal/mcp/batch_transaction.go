@@ -1194,6 +1194,11 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 			release()
 		}
 	}()
+	if err := mutationLockForcedErr(ctx); err != nil {
+		receipt.Results = batchFailureResults(plans, 0, "edit cancelled before commit: "+err.Error())
+		receipt.Summary = batchSummary(receipt.Results)
+		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", receipt.Results[0].Error), nil
+	}
 	if err := ctx.Err(); err != nil {
 		receipt.Results = batchFailureResults(plans, 0, "edit cancelled before commit: "+err.Error())
 		receipt.Summary = batchSummary(receipt.Results)
@@ -1224,6 +1229,9 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 	}
 	receipt.Status, receipt.DiskStatus, receipt.GraphStatus = "prepared", "unchanged", "not_started"
 	state.publish(receipt, false)
+	if err := mutationLockForcedErr(ctx); err != nil {
+		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "edit cancelled before commit: "+err.Error()), nil
+	}
 	if err := ctx.Err(); err != nil {
 		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "edit cancelled before commit: "+err.Error()), nil
 	}
@@ -1244,9 +1252,21 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 		state.publish(receipt, false)
 	}
 
+	if err := mutationLockForcedErr(ctx); err != nil {
+		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "edit cancelled before commit: "+err.Error()), nil
+	}
 	if err := ctx.Err(); err != nil {
 		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "edit cancelled before commit: "+err.Error()), nil
 	}
+
+	// Pin the entire batch's lock set once before the first file write and hold
+	// it through every forward write, directory sync, and any rollback so a
+	// rollback is never fenced out mid-batch.
+	leaveDiskCommit, fenceErr := enterMutationDiskCommit(ctx)
+	if fenceErr != nil {
+		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", "edit cancelled before commit: "+fenceErr.Error()), nil
+	}
+	defer leaveDiskCommit()
 
 	// The durable prepared journal remains the recovery authority. Live readers
 	// must not mistake that before-image journal for the current disk state.
@@ -1316,6 +1336,7 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 		return finishCommitFailure(failedPath, message), nil
 	}
 	observeEditSourceComplete(ctx) // all forward effects and directory durability completed
+	leaveDiskCommit()
 
 	for i := range receipt.Results {
 		receipt.Results[i].Status = "applied"

@@ -3331,6 +3331,9 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 
 	admission := s.admitSourceMutations(ctx, absPath)
 	releaseMutation()
+	if forcedErr := mutationLockForcedErr(ctx); forcedErr != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("edit applied to disk (disk_status=%s, receipt=%s), but its exclusive file lock was forcibly released so post-write follow-up was abandoned — do not retry blindly: %v", commit.diskStatus(), commit.id, forcedErr)), nil
+	}
 	reindexOutcome := s.awaitSourceMutations(ctx, admission)
 	commit.recordGraph(reindexOutcome)
 

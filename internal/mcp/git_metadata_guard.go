@@ -467,18 +467,22 @@ func mutationLockBusyResult(op string, err error) *mcp.CallToolResult {
 	if !errors.As(err, &busy) {
 		return nil
 	}
+	data := map[string]any{
+		"operation":        busy.holder.operationLabel(),
+		"mutation_id":      busy.holder.mutationIDLabel(),
+		"held_for":         formatHoldDuration(busy.elapsed),
+		"max_hold":         formatHoldDuration(busy.holder.MaxHold),
+		"disk_status":      mutationDiskNotApplied,
+		"delivery_unknown": false,
+	}
+	if busy.diskWriteInFlight {
+		data["disk_write_in_flight"] = true
+	}
 	return NewStructuredErrorResult(StructuredError{
 		ErrorCode: ErrCodeFileLockBusy,
 		Message:   mutationLockError(op, err),
 		Retriable: true,
-		Data: map[string]any{
-			"operation":        busy.holder.operationLabel(),
-			"mutation_id":      busy.holder.mutationIDLabel(),
-			"held_for":         formatHoldDuration(busy.elapsed),
-			"max_hold":         formatHoldDuration(busy.holder.MaxHold),
-			"disk_status":      mutationDiskNotApplied,
-			"delivery_unknown": false,
-		},
+		Data:      data,
 	})
 }
 

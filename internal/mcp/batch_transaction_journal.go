@@ -402,6 +402,13 @@ func (s *Server) recoverBatchTransaction(ctx context.Context, state *batchTransa
 			state.publish(receipt, true)
 			return
 		}
+		leaveDiskCommit, fenceErr := enterMutationDiskCommit(recoveryCtx)
+		if fenceErr != nil {
+			receipt.Error = fenceErr.Error()
+			state.publish(receipt, true)
+			return
+		}
+		defer leaveDiskCommit()
 		status, rollbackErr := s.rollbackBatchReceipt(receipt, recoveryCtx)
 		receipt.Recovered = true
 		message := "recovered interrupted mixed commit by restoring original bytes"
