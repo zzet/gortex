@@ -218,6 +218,9 @@ func buildViewStack(t *testing.T, includeOther, includeSibling, nestInOther bool
 		ConfigManager: cm,
 	})
 	srv.SetMaterializer(&graphview.Materializer{Store: store, Catalog: store.Catalog(), Leases: stack.leases})
+	// The routed worktree here is a plain directory no coordinator can sample,
+	// so a text search must not start one and wait out the bound for it.
+	srv.lifecycle.SetSearchActivationWait(-1)
 	stack.srv = srv
 	// Cancel MCP workers and checkout observers before joining either group.
 	// LIFO cleanup joins both before closing SQLite and removing the temp tree.

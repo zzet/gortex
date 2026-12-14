@@ -61,52 +61,83 @@ type CheckoutTextQuery struct {
 	Limit int
 }
 
+// CheckoutTextAnswer is one text search over a routed checkout.
+type CheckoutTextAnswer struct {
+	// Matches are the lines found; empty when the search was not served.
+	Matches []trigram.Match
+	// Served reports whether a searcher over the checkout's working copy
+	// answered (GrepCheckout's served).
+	Served bool
+	// Unserved, when the search was not served, says why in a clause a
+	// refusal can append to "nothing indexes its working copy for text
+	// search". It is empty when there is nothing to add: the checkout is not
+	// one a search starts a coordinator for, or its route names no
+	// working-tree layer.
+	Unserved string
+}
+
 // GrepCheckout runs a text search over one routed checkout's working tree and
-// reports whether anything served it.
+// reports whether anything served it. It is SearchCheckoutText without the
+// reason an unserved search carries.
+func (l *CheckoutLifecycle) GrepCheckout(ctx context.Context, q CheckoutTextQuery) ([]trigram.Match, bool, error) {
+	answer, err := l.SearchCheckoutText(ctx, q)
+	return answer.Matches, answer.Served, err
+}
+
+// SearchCheckoutText runs a text search over one routed checkout's working
+// tree.
 //
-// served is false in two cases, and neither is a reason to look elsewhere:
+// Served is false in these cases, and none is a reason to look elsewhere:
 // nothing else in the daemon indexes that working copy, and the canonical
 // checkout's bytes describe a different tree.
 //
-//   - No coordinator holds the checkout, and none is on its way back, so no
-//     searcher exists for it. A parked checkout, or one whose coordinator a
-//     park or an activation is bringing back, is waited for instead
-//     (coordinatorForText).
+//   - No coordinator holds the checkout, and none can be brought up within
+//     the wait below, so no searcher exists for it.
 //   - The checkout is routed, and its route names no working-tree layer. The
 //     view a caller reads in that window is the committed tree alone, and this
 //     root is free to hold edits that tree does not contain; answering would
 //     return lines the view does not have.
 //   - The checkout has no route at all, so nothing has published a view of it
 //     and no layer vouches for what is on the root.
-func (l *CheckoutLifecycle) GrepCheckout(ctx context.Context, q CheckoutTextQuery) ([]trigram.Match, bool, error) {
+//
+// A missing coordinator is waited for when the search can bring one up
+// (coordinatorForText): a parked checkout, one a park or an activation is
+// bringing back, or a routed one left dormant at startup or stopped with its
+// route kept. So an idle or dormant worktree answers instead of reporting
+// that nothing indexes it. When the wait cannot end in a coordinator,
+// Unserved says why.
+func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTextQuery) (CheckoutTextAnswer, error) {
 	if l == nil || q.CheckoutID == "" || q.Query == "" {
-		return nil, false, nil
+		return CheckoutTextAnswer{}, nil
 	}
-	coordinator := l.coordinatorForText(ctx, q.CheckoutID)
+	coordinator, unserved := l.coordinatorForText(ctx, q.CheckoutID)
 	if coordinator == nil {
-		return nil, false, nil
+		return CheckoutTextAnswer{Unserved: unserved}, nil
 	}
 	describes, err := coordinator.routeDescribesTheWorkingCopy(ctx)
 	if err != nil {
-		return nil, true, err
+		return CheckoutTextAnswer{Served: true}, err
 	}
 	if !describes {
-		return nil, false, nil
+		return CheckoutTextAnswer{}, nil
 	}
 	// Stamped before the searcher is prepared, so the searcher limits never
 	// take a just-built index for an unused one.
 	coordinator.noteTextUse(l.clock())
 	searcher, err := coordinator.textSearcher(ctx)
 	if err == errCheckoutTextUnavailable {
-		return nil, false, nil
+		return CheckoutTextAnswer{}, nil
 	}
 	if err != nil {
-		return nil, true, err
+		return CheckoutTextAnswer{Served: true}, err
 	}
 	if q.Regexp != nil {
-		return searcher.GrepRegexp(q.Regexp, extractRegexLiterals(q.Query), "", q.Limit), true, nil
+		return CheckoutTextAnswer{
+			Matches: searcher.GrepRegexp(q.Regexp, extractRegexLiterals(q.Query), "", q.Limit),
+			Served:  true,
+		}, nil
 	}
-	return searcher.Grep(q.Query, q.Limit), true, nil
+	return CheckoutTextAnswer{Matches: searcher.Grep(q.Query, q.Limit), Served: true}, nil
 }
 
 // checkoutTextResumeWait bounds how long a text search waits for a parked
@@ -119,7 +150,8 @@ const checkoutTextResumeWait = 5 * time.Second
 const checkoutTextResumePoll = 10 * time.Millisecond
 
 // coordinatorForText returns the coordinator that serves checkoutID's text
-// search, or nil when nothing will.
+// search, or nil and, when there is one, the reason nothing will (a clause a
+// refusal appends to "nothing indexes its working copy for text search").
 //
 // Graph reads of a parked checkout are answered from its route, but its text
 // searcher sits in the restart slot with no coordinator to serve it, and a use
@@ -127,12 +159,29 @@ const checkoutTextResumePoll = 10 * time.Millisecond
 // ActivateCheckout and returns). A text search that is the first read after a
 // park would otherwise be refused while the resume it just started is still
 // running. So a checkout that is parked, being parked, or being activated is
-// waited for, up to checkoutTextResumeWait or the caller's deadline. A
-// checkout with no coordinator and nothing on the way is refused at once.
+// waited for, up to checkoutTextResumeWait or the caller's deadline.
 //
-// The wait starts at most one activation of its own, for a parked record no
-// activation is consuming yet. An activation that ends without installing a
-// coordinator leaves the wait to run out rather than retrying it.
+// A routed checkout with no coordinator and nothing on the way is started
+// here when it qualifies: ready, served automatically, and with a route that
+// serves both slots, but left dormant at startup or stopped with its route
+// kept (searchCatalogVerdict). Graph reads of it already work off the route;
+// only its text search needs a live coordinator, so this is where it gets
+// one. Any other checkout with no coordinator is refused at once with no
+// reason. The live-coordinator cap never refuses this activation: the park
+// loop makes room by parking an idle checkout, or the daemon runs over the
+// cap.
+//
+// A search never fights a deliberate stop. A checkout that is retiring, being
+// demoted or moved to another primary, being untracked or already untracked,
+// or a lifecycle that is shutting down, answers at once with the reason and
+// starts nothing. The stop is checked before the activation, inside its
+// admission and at its install (fenceActivation), and again after every poll,
+// so one that lands mid-wait returns its reason rather than the coordinator.
+//
+// The wait starts at most one activation of its own. When the checkout stops
+// being on its way (the activation ended without installing a coordinator,
+// and no park or parked record will bring one), the wait ends at once with
+// the recorded start failure instead of running out the bound.
 //
 // A coordinator that came back holding its predecessor's searcher can adopt it
 // only once its first cycle has sampled the working tree
@@ -140,45 +189,95 @@ const checkoutTextResumePoll = 10 * time.Millisecond
 // snapshot would be dropped and the whole index rebuilt. So the same bound
 // also covers that first sample. Running out of it there still answers, from
 // a fresh build.
-func (l *CheckoutLifecycle) coordinatorForText(ctx context.Context, checkoutID string) *CheckoutCoordinator {
+func (l *CheckoutLifecycle) coordinatorForText(ctx context.Context, checkoutID string) (*CheckoutCoordinator, string) {
 	coordinator, resume, coming := l.textCoordinatorState(checkoutID)
-	if coordinator == nil && !coming {
-		return nil
-	}
 	if coordinator != nil && !coordinator.awaitingTextAdoption() {
-		return coordinator
+		return coordinator, ""
+	}
+	bound, on := l.searchActivationWait()
+	if !on {
+		return coordinator, ""
+	}
+	if coordinator == nil {
+		if stop := l.searchStopInMemory(checkoutID); stop != "" {
+			return nil, stop
+		}
+		qualifies, stop := l.searchCatalogVerdict(ctx, checkoutID)
+		if stop != "" {
+			return nil, stop
+		}
+		if !coming && !qualifies {
+			return nil, ""
+		}
 	}
 	kicked := false
-	if resume {
+	kick := func(reason string) string {
 		kicked = true
-		l.ActivateCheckout(checkoutID, "text search on a parked checkout")
+		if activateForTextSearch(l, checkoutID, reason) {
+			return ""
+		}
+		// ActivateCheckout refuses only a closing lifecycle or a fenced
+		// checkout; a fence that has lifted since is the closing case too.
+		if stop := l.searchStopInMemory(checkoutID); stop != "" {
+			return stop
+		}
+		return searchUnservedClosing
 	}
-	wait := l.textResumeWait
-	if wait <= 0 {
-		wait = checkoutTextResumeWait
+	switch {
+	case coordinator != nil:
+	case resume:
+		if why := kick("text search on a parked checkout"); why != "" {
+			return nil, why
+		}
+	case !coming:
+		if why := kick("text search on a routed checkout with no coordinator"); why != "" {
+			return nil, why
+		}
 	}
-	deadline := time.NewTimer(wait)
+	deadline := time.NewTimer(bound)
 	defer deadline.Stop()
 	poll := time.NewTicker(checkoutTextResumePoll)
 	defer poll.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return coordinator
+			if coordinator != nil {
+				return coordinator, ""
+			}
+			return nil, searchWaitExpired(ctx, bound)
 		case <-deadline.C:
-			return coordinator
+			if coordinator != nil {
+				return coordinator, ""
+			}
+			return nil, searchWaitExpired(ctx, bound)
 		case <-poll.C:
 		}
-		coordinator, resume, coming = l.textCoordinatorState(checkoutID)
-		if coordinator == nil && !coming {
-			return nil
+		if stop := l.searchStopInMemory(checkoutID); stop != "" {
+			return nil, stop
 		}
+		coordinator, resume, coming = l.textCoordinatorState(checkoutID)
 		if coordinator != nil && !coordinator.awaitingTextAdoption() {
-			return coordinator
+			if stop := l.searchStopNow(ctx, checkoutID); stop != "" {
+				return nil, stop
+			}
+			return coordinator, ""
+		}
+		if coordinator == nil && !coming {
+			// Nothing will bring a coordinator back: a stop landed, or the
+			// activation ended without installing one. Waiting out the bound
+			// would not change either.
+			if stop := l.searchStopNow(ctx, checkoutID); stop != "" {
+				return nil, stop
+			}
+			if kicked {
+				return nil, l.searchStartFailure(checkoutID)
+			}
+			return nil, searchUnservedStopped
 		}
 		if resume && !kicked {
-			kicked = true
-			l.ActivateCheckout(checkoutID, "text search on a parked checkout")
+			if why := kick("text search on a parked checkout"); why != "" {
+				return nil, why
+			}
 		}
 	}
 }
