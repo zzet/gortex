@@ -400,6 +400,96 @@ func TestCheckoutRefreshWALPublicationResetsBackoffWithLateTicket(t *testing.T) 
 	})
 }
 
+// Four refusals grow the clock to 2.4 s (next retry at 4.5 s). A ticket that
+// arrives at 2.2 s is answered by the next cycle:
+//   - a background ticket waits for the clock, even with headroom back;
+//   - an edit runs at once when headroom is back;
+//   - an edit under a pinned WAL is retried within 1 s, and its cycle runs at
+//     the first retry after headroom returns;
+//   - a background ticket under a pinned WAL keeps doubling the clock.
+func TestCheckoutRefreshWALBackoffAnswersWaitingEdit(t *testing.T) {
+	const ms = time.Millisecond
+	for _, tc := range []struct {
+		name         string
+		edit         bool
+		unpinAt      time.Duration   // WAL over the mark from the late ticket until then; 0 never pinned
+		wantChecks   []time.Duration // headroom checks from the late ticket on
+		wantAnswered time.Duration
+	}{
+		{name: "background_with_headroom", wantChecks: []time.Duration{4500 * ms}, wantAnswered: 4500 * ms},
+		{name: "edit_with_headroom", edit: true, wantChecks: []time.Duration{2200 * ms, 2200 * ms}, wantAnswered: 2200 * ms},
+		{name: "edit_under_pinned_wal", edit: true, unpinAt: 3500 * ms, wantChecks: []time.Duration{2200 * ms, 3200 * ms, 4200 * ms}, wantAnswered: 4200 * ms},
+		{name: "background_under_pinned_wal", unpinAt: 5000 * ms, wantChecks: []time.Duration{4500 * ms, 9300 * ms}, wantAnswered: 9300 * ms},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				terminal := errors.New("answered")
+				refused := fmt.Errorf("%w: %w", store_sqlite.ErrWarmupWALPressure, context.DeadlineExceeded)
+				var mu sync.Mutex
+				var attempts []time.Duration
+				var checks []time.Duration
+				var late atomic.Bool
+				var pinned atomic.Bool
+				start := time.Now()
+				c := &CheckoutCoordinator{checkoutID: "wal-edit-" + tc.name, root: ".", lifetime: t.Context(), quiet: 10 * ms,
+					signal: make(chan struct{}, 1), demand: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
+				c.announceWrite = func() func() { return func() {} }
+				c.refreshWALReadyCheck = func() bool {
+					if late.Load() {
+						mu.Lock()
+						checks = append(checks, time.Since(start))
+						mu.Unlock()
+					}
+					return !pinned.Load()
+				}
+				c.cyclePreflight = func(context.Context) (CheckoutCycle, bool) {
+					mu.Lock()
+					attempts = append(attempts, time.Since(start))
+					n := len(attempts)
+					mu.Unlock()
+					if n <= 4 {
+						return CheckoutCycle{Err: refused}, true
+					}
+					return CheckoutCycle{Err: terminal}, true
+				}
+				enqueue := func(edit bool) *CheckoutRefreshTicket {
+					done := make(chan MutationResult, 1)
+					r := &checkoutRefreshRequest{ticket: &CheckoutRefreshTicket{Ticket: &MutationTicket{Done: done}}, done: done, interactiveEdit: edit}
+					ticket, err := c.enqueueCheckoutRefresh(r, false)
+					require.NoError(t, err)
+					synctest.Wait()
+					return ticket
+				}
+				go c.run()
+				defer c.Close()
+				first := enqueue(false)
+				time.Sleep(time.Until(start.Add(2200 * ms)))
+				synctest.Wait()
+				mu.Lock()
+				require.Equal(t, []time.Duration{0, 300 * ms, 900 * ms, 2100 * ms}, attempts, "refusals before the late ticket")
+				mu.Unlock()
+				pinned.Store(tc.unpinAt > 0)
+				late.Store(true)
+				second := enqueue(tc.edit)
+				if tc.unpinAt > 0 {
+					time.Sleep(time.Until(start.Add(tc.unpinAt)))
+					pinned.Store(false)
+				}
+				for _, ticket := range []*CheckoutRefreshTicket{second, first} {
+					got := awaitCheckoutRefresh(t, ticket)
+					require.ErrorIs(t, got.Err, terminal)
+				}
+				require.Equal(t, tc.wantAnswered, time.Since(start), "late ticket answered")
+				mu.Lock()
+				defer mu.Unlock()
+				require.Equal(t, tc.wantAnswered, attempts[len(attempts)-1], "answering cycle")
+				require.Len(t, attempts, 5, "retries under a pinned WAL entered a cycle")
+				require.Equal(t, tc.wantChecks, checks, "headroom checks")
+			})
+		})
+	}
+}
+
 // Force the sparse manifest path. Once it has written real payload, pin the
 // WAL over the withdrawal mark. Count private writes separately from retries.
 func TestCheckoutRefreshWALPressureSkipsPrivatePass(t *testing.T) {

@@ -166,17 +166,24 @@ Exactly one row.
 
 ### `batch_symbols`
 
-| field      | type   |
-|------------|--------|
-| id         | string |
-| kind       | string |
-| name       | string |
-| path       | string |
-| start_line | int    |
-| end_line   | int    |
-| sig        | string |
-| source     | string | *(present only when `include_source=true`)* |
-| error      | string | non-empty when the symbol could not be resolved |
+| field           | type   | description |
+|-----------------|--------|-------------|
+| id              | string | |
+| kind            | string | |
+| name            | string | |
+| path            | string | |
+| start_line      | int    | |
+| end_line        | int    | |
+| sig             | string | |
+| source          | string | *(present only when `include_source=true`)* |
+| error           | string | non-empty when the symbol could not be resolved |
+| error_code      | string | machine-readable row error code *(present only when at least one row carries error metadata)* |
+| retriable       | bool   | whether the row failure is retriable *(present only when at least one row carries error metadata)* |
+| reason          | string | cause detail such as `removed by pending edit` or `projection_deferred` *(present only when at least one row carries error metadata)* |
+| suggested_tools | string | comma-joined recovery tool names *(present only when at least one row carries error metadata)* |
+| did_you_mean    | string | comma-joined candidate symbol IDs *(present only when at least one row carries error metadata)* |
+| source_state    | string | `pending` when `include_source=true` hit a deferred file view *(present only when at least one row carries it)* |
+| source_reason   | string | deferral cause such as `external_write` *(present only when at least one row carries it)* |
 
 ### `find_usages`
 

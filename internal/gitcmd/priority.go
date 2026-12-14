@@ -2,6 +2,7 @@ package gitcmd
 
 import (
 	"context"
+	"sync/atomic"
 
 	"github.com/zzet/gortex/internal/pathkey"
 )
@@ -16,6 +17,7 @@ const (
 
 type classKey struct{}
 type checkoutKey struct{}
+type spawnCounterKey struct{}
 
 // WithClass sets the Git admission class for calls using ctx. Unmarked
 // contexts use Background.
@@ -48,4 +50,21 @@ func checkoutFromContext(ctx context.Context, dir string) string {
 		return ""
 	}
 	return pathkey.IdentityKey(dir)
+}
+
+// WithSpawnCounter makes every Git process started with ctx (or a context
+// derived from it) add one to counter, so one unit of work can count its own
+// spawns. Counting is one context lookup and an atomic add: no allocation and
+// no lock on the spawn path.
+func WithSpawnCounter(ctx context.Context, counter *atomic.Int64) context.Context {
+	return context.WithValue(ctx, spawnCounterKey{}, counter)
+}
+
+func countSpawn(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if counter, _ := ctx.Value(spawnCounterKey{}).(*atomic.Int64); counter != nil {
+		counter.Add(1)
+	}
 }

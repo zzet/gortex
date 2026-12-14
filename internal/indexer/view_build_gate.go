@@ -215,6 +215,12 @@ type ViewBuildGate struct {
 	yieldClosed    bool
 	yieldRequests  uint64
 	yieldRefusals  uint64
+	// activeStarved marks a background tenure granted through the starvation
+	// path, ahead of eligible interactive waiters. Its first NoteYieldable
+	// arms nothing (starvedArmSkipped records that it was spent), so the
+	// holder completes at least one unit before it can be asked to yield.
+	activeStarved     bool
+	starvedArmSkipped bool
 
 	nextAttempt   uint64
 	activeAttempt *buildAttempt
@@ -307,9 +313,12 @@ func (g *ViewBuildGate) Acquire(ctx context.Context, priority ViewBuildPriority)
 }
 
 // AcquirePromotable is Acquire with a coalesced demand signal. A signal promotes
-// a queued background waiter to the interactive tail; it never preempts an
-// active build. If the interactive queue is full, the waiter retains its
-// background place and promotion is retried as capacity becomes available.
+// a queued background waiter to the interactive tail. Once promoted, it asks a
+// background holder that armed a yield (NoteYieldable) to give the lane up at
+// its next safe point; it never interrupts a holder that armed none, withdrew
+// it, or has spent its yields. If the interactive queue is full, the waiter
+// retains its background place and promotion is retried as capacity becomes
+// available.
 // Demand is consumed under the gate mutex before admission decisions; queue
 // statistics may still classify it as background until that scheduling point.
 // The caller owns demand; a buffered channel of capacity one coalesces signals.
@@ -369,7 +378,10 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 		return nil, err
 	}
 	priority = normalizeViewBuildPriority(priority)
-	attempt := attemptFrom(ctx)
+	var attempt *buildAttempt
+	if retirementAge == nil {
+		attempt = attemptFrom(ctx)
+	}
 	promotionRequested := ""
 
 	g.mu.Lock()
@@ -407,6 +419,7 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 		}
 		g.grantedLocked(attempt)
 		g.activePriority, g.yield, g.yieldClosed = priority, nil, false
+		g.activeStarved, g.starvedArmSkipped = false, false
 		g.recordPriorityLocked(priority, retirementAge != nil)
 		g.recordAdmittedLocked(priority)
 		g.mu.Unlock()
@@ -522,6 +535,7 @@ func (g *ViewBuildGate) release() {
 	g.activeAttempt = nil
 	g.activeSince, g.holder = time.Time{}, nil
 	g.yield, g.yieldClosed = nil, false
+	g.activeStarved, g.starvedArmSkipped = false, false
 	g.grantNextLocked()
 }
 
@@ -564,6 +578,13 @@ func (g *ViewBuildGate) NoteHolder(holder ViewBuildLaneHolder) func() {
 // not hold the lane, NoteYieldable arms nothing and returns a nil channel
 // (which never fires). withdraw disarms it (at the holder's commit point,
 // say, after which giving up would waste more than it saves).
+//
+// The first call in a tenure granted through the starvation path also arms
+// nothing: the holder completes at least that unit, and the call after its
+// commit point arms as usual. Holders that always pass yields=0 (checkout
+// cycles) are never capped by maxViewBuildYields, so this is what makes a
+// background build progress at least once per starvation period however fast
+// interactive demand arrives.
 func (g *ViewBuildGate) NoteYieldable(yields int) (yield <-chan struct{}, withdraw func()) {
 	if g == nil {
 		return nil, func() {}
@@ -571,6 +592,10 @@ func (g *ViewBuildGate) NoteYieldable(yields int) (yield <-chan struct{}, withdr
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.active || g.activePriority != ViewBuildBackground {
+		return nil, func() {}
+	}
+	if g.activeStarved && !g.starvedArmSkipped {
+		g.starvedArmSkipped = true
 		return nil, func() {}
 	}
 	if yields >= maxViewBuildYields {
@@ -629,9 +654,13 @@ func (g *ViewBuildGate) grantNextLocked() {
 		var waiter *viewBuildWaiter
 		interactive := g.eligibleCountLocked(g.interactive)
 		background := g.eligibleCountLocked(g.background)
+		// A background grant past eligible interactive waiters is the
+		// starvation path.
+		starved := false
 		if background > 0 && (interactive == 0 || g.interactiveBurst >= maxInteractiveBuildBurst) {
 			if i := g.nextBackgroundLocked(now, interactive > 0); i >= 0 {
 				waiter = g.takeBackgroundEligibleLocked(i)
+				starved = interactive > 0
 			}
 		}
 		if waiter == nil {
@@ -650,6 +679,7 @@ func (g *ViewBuildGate) grantNextLocked() {
 		g.active = true
 		g.activeSince, g.holder = time.Now(), nil
 		g.activePriority, g.yield, g.yieldClosed = waiter.priority, nil, false
+		g.activeStarved, g.starvedArmSkipped = starved && waiter.priority == ViewBuildBackground, false
 		waiter.granted = true
 		g.grantedLocked(waiter.attempt)
 		g.recordAdmittedLocked(waiter.priority)
@@ -792,6 +822,7 @@ func (g *ViewBuildGate) promoteDemandedLocked() {
 		if waiter.promotionRequested != "" && len(g.interactive) < g.interactiveLimit {
 			g.promotableQueued--
 			waiter.attempt.promotedLocked(waiter.promotionRequested, time.Now())
+			waiter.demand = nil
 			waiter.promotionRequested = ""
 			waiter.priority = ViewBuildInteractive
 			g.interactive = append(g.interactive, waiter)
@@ -830,7 +861,6 @@ func takeBuildDemand(signal <-chan struct{}, a *buildAttempt) string {
 		case cause := <-a.demand:
 			return cause
 		default:
-			return ""
 		}
 	}
 	select {

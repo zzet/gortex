@@ -105,6 +105,12 @@ type ViewsHealth struct {
 // the whole block on an error, which reads as "not available" instead.
 func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error) {
 	metrics := viewmetrics.Read()
+	if l != nil && l.catalog != nil {
+		metrics.Gauges[viewmetrics.CheckoutSearcherParkedBytes] = l.parkedCheckoutTextBytes()
+	}
+	// Counted at read time from atomics, so a 1 s sampler sees the level
+	// the searcher limits act on rather than the last pass's.
+	metrics.Gauges[viewmetrics.CheckoutSearchers] = l.checkoutSearcherCount()
 	if l != nil && l.store != nil {
 		l.store.AppendReaderPoolMetrics(&metrics)
 	}
@@ -115,6 +121,14 @@ func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error
 	const idleDeferred = viewmetrics.ContractLinkedJobsTotal + "{policy=" + viewmetrics.ContractLinkedIdle + ",event=" + viewmetrics.ContractLinkedDeferred + "}"
 	if count, registered := metrics.Counters[idleDeferred]; registered {
 		out.Counters[idleDeferred] = count
+	}
+	// A running coordinator registers its WAL refresh series at zero, so
+	// status can say no refresh was refused rather than omit the series.
+	for _, event := range [...]string{viewmetrics.RefreshWALRefused, viewmetrics.RefreshWALRetry} {
+		key := viewmetrics.CheckoutRefreshWALTotal + "{event=" + event + "}"
+		if count, registered := metrics.Counters[key]; registered {
+			out.Counters[key] = count
+		}
 	}
 	// A sampled idle pool has a known level even in the sparse status map.
 	for _, key := range [...]string{"store_reader_inuse{pool=interactive}", "store_reader_inuse{pool=background}"} {

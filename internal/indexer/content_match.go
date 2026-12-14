@@ -69,3 +69,98 @@ func (idx *Indexer) IndexedContentMatches(relPath string, src []byte) bool {
 	src = idx.transforms.run(relPath, src)
 	return len(src) == row.Size && contentHashForSource(src) == row.ContentHash
 }
+
+func (idx *Indexer) detectLanguageFromBytes(path string, raw []byte) (string, bool) {
+	if idx == nil {
+		return "", false
+	}
+	if idx.registry != nil {
+		if lang, ok := idx.registry.DetectLanguageContent(path, raw); ok {
+			return lang, true
+		}
+	}
+	if idx.transforms != nil {
+		if lang := idx.transforms.languageFor(path); lang != "" {
+			return lang, true
+		}
+	}
+	return "", false
+}
+
+// HasDisallowedTransform reports whether any non-coordinate-safe transform
+// (anything other than built-in BOM strip or UTF-16 decode) matches the file.
+// Strictly lexical: never probes disk or spawns external commands.
+func (idx *Indexer) HasDisallowedTransform(relPath, graphPath string) bool {
+	if idx == nil || idx.transforms == nil {
+		return false
+	}
+	normRel := pathkey.Normalize(filepath.ToSlash(relPath))
+	for _, t := range idx.transforms.transforms {
+		switch t.(type) {
+		case bomStripTransform, utf16DecodeTransform:
+			continue
+		}
+		if t.matches(graphPath) || t.matches(normRel) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsFlatExcluded reports whether relPath under root matches the indexer's flat
+// exclusion rules (strictly lexical: never probes disk).
+func (idx *Indexer) IsFlatExcluded(root, relPath string) bool {
+	if idx == nil || root == "" || relPath == "" {
+		return false
+	}
+	abs, ok := absWithinRoot(root, relPath)
+	if !ok {
+		return false
+	}
+	return (pathExclusionRules{flat: idx.excludeMatcher()}).match(abs, root, false)
+}
+
+// CoordinateSafeContentIdentity returns the persisted (ContentHash, Size) for
+// raw bytes only when no arbitrary command transform matches the file. Strictly
+// byte-driven: never probes disk or spawns external commands.
+func (idx *Indexer) CoordinateSafeContentIdentity(relPath, graphPath string, raw []byte) (string, int, bool) {
+	if idx != nil && idx.transforms != nil {
+		if idx.HasDisallowedTransform(relPath, graphPath) {
+			return "", 0, false
+		}
+		normRel := pathkey.Normalize(filepath.ToSlash(relPath))
+		raw = idx.transforms.run(normRel, raw)
+	}
+	return contentHashForSource(raw), len(raw), true
+}
+
+// IndexesFile reports whether the indexer would admit and parse relPath under
+// root with bytes raw using strictly lexical/byte-driven rules (flat exclusions,
+// language detection from bytes, size cap, and content admission — no per-folder
+// ignore reads or nested-checkout filesystem probes). When exclusion depends on
+// unread per-folder ignore files, callers conservatively treat the file as
+// indexable (fail-closed into unverified_files rather than probing disk).
+func (idx *Indexer) IndexesFile(root, relPath string, raw []byte) bool {
+	if idx == nil || idx.registry == nil || root == "" {
+		return false
+	}
+	abs, ok := absWithinRoot(root, relPath)
+	if !ok {
+		return false
+	}
+	if (pathExclusionRules{flat: idx.excludeMatcher()}).match(abs, root, false) {
+		return false
+	}
+	lang, ok := idx.detectLanguageFromBytes(abs, raw)
+	if !ok {
+		return false
+	}
+	if maxSize := idx.config.MaxFileSize; maxSize > 0 && int64(len(raw)) > maxSize {
+		return false
+	}
+	if _, skip := idx.newContentAdmissionGate().skip(lang, int64(len(raw))); skip {
+		return false
+	}
+	ext, _ := idx.registry.GetByLanguage(lang)
+	return ext != nil
+}

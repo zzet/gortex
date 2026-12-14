@@ -50,6 +50,11 @@ var ErrInventoryUnavailable = errors.New("git worktree inventory unavailable")
 // it carries no information.
 var ErrHEADUnavailable = errors.New("git HEAD state unavailable")
 
+// ErrPartialInventory refuses a partial inventory where a whole-family one is
+// required. A partial inventory lists every record but annotates only its
+// selected one, so the others' missing admin names would read as removals.
+var ErrPartialInventory = errors.New("git worktree inventory is partial")
+
 // FamilyInventory is one snapshot of a checkout family.
 type FamilyInventory struct {
 	// CommonDir is the shared git directory every worktree in the
@@ -64,6 +69,21 @@ type FamilyInventory struct {
 	// Records are the family's worktrees in git's own order. The first
 	// record is always the main worktree.
 	Records []WorktreeRecord
+	// Partial marks an inventory from InventorySelected: every record is
+	// listed, but only Records[Selected] (and the main record's position)
+	// is annotated. It describes that one checkout and nothing else; it is
+	// never evidence that any other checkout is gone or unreachable.
+	Partial bool
+	// Selected is the index of the annotated record of a partial inventory.
+	Selected int
+}
+
+// SelectedRecord returns the one record a partial inventory describes.
+func (inv *FamilyInventory) SelectedRecord() (*WorktreeRecord, bool) {
+	if inv == nil || !inv.Partial || inv.Selected < 0 || inv.Selected >= len(inv.Records) {
+		return nil, false
+	}
+	return &inv.Records[inv.Selected], true
 }
 
 // WorktreeRecord is one worktree of a checkout family, as git reports
@@ -179,6 +199,51 @@ func Inventory(ctx context.Context, dir string) (*FamilyInventory, error) {
 		Records:   parsePorcelainZ(out),
 	}
 	annotateRecords(ctx, inv, commonDir)
+	return inv, nil
+}
+
+// InventorySelected lists the family of the checkout m names with one Git
+// process, and annotates only the record that checkout is: the deepest
+// record containing cwd, which must be m's own root. Picking the deepest
+// record is what selects a worktree nested inside another checkout. The
+// result is Partial; see FamilyInventory.Partial for what it may not be used
+// for.
+func InventorySelected(ctx context.Context, m FamilyMarker, cwd string) (*FamilyInventory, error) {
+	if m.Root == "" || m.GitDir == "" || m.CommonDir == "" || m.AdminName == "" {
+		return nil, fmt.Errorf("gitstate: incomplete checkout marker for %s: %w", cwd, ErrInventoryUnavailable)
+	}
+	out, err := gitcmd.Run(ctx, m.Root, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return nil, fmt.Errorf("gitstate: list worktrees in %s: %w: %w", m.Root, ErrInventoryUnavailable, err)
+	}
+	inv := &FamilyInventory{CommonDir: m.CommonDir, GitDir: m.GitDir, Records: parsePorcelainZ(out), Partial: true, Selected: -1}
+	if len(inv.Records) == 0 {
+		return nil, fmt.Errorf("gitstate: empty worktree list in %s: %w", m.Root, ErrInventoryUnavailable)
+	}
+	inv.Records[0].IsMain = true
+	inv.Records[0].AdminName = MainAdminName
+	canonicalCWD := pathkey.CanonicalExistingRoot(cwd)
+	deepest := -1
+	for i := range inv.Records {
+		record := &inv.Records[i]
+		if record.Bare || !pathkey.HasPathPrefix(canonicalCWD, pathkey.CanonicalExistingRoot(record.Path)) {
+			continue
+		}
+		if deepest < 0 || len(pathkey.CanonicalExistingRoot(record.Path)) > len(pathkey.CanonicalExistingRoot(inv.Records[deepest].Path)) {
+			deepest = i
+		}
+	}
+	if deepest < 0 || !pathkey.SamePathIdentity(inv.Records[deepest].Path, m.Root) || (deepest == 0) != (m.AdminName == MainAdminName) {
+		return nil, fmt.Errorf("gitstate: git does not list %s as the checkout holding %s: %w", m.Root, cwd, ErrInventoryUnavailable)
+	}
+	selected := &inv.Records[deepest]
+	if _, err := os.Lstat(selected.Path); err == nil {
+		selected.RootAccessible = true
+	} else {
+		selected.RootErr = err
+	}
+	selected.AdminName = m.AdminName
+	inv.Selected = deepest
 	return inv, nil
 }
 
@@ -339,6 +404,11 @@ func finalizeRecord(r WorktreeRecord) WorktreeRecord {
 // annotateRecords fills in the fields that porcelain output does not
 // carry: which record is the main worktree, whether each root is
 // reachable on disk, and each linked worktree's administrative name.
+//
+// The admin name comes from the worktree's own marker files when they can be
+// trusted, and from the admin directories' gitdir files otherwise. Git is
+// asked only when neither source names it, or the two disagree, so a whole
+// family costs no process per worktree.
 func annotateRecords(ctx context.Context, inv *FamilyInventory, commonDir string) {
 	var adminIndex []adminEntry
 	indexed := false
@@ -367,13 +437,35 @@ func annotateRecords(ctx context.Context, inv *FamilyInventory, commonDir string
 			r.AdminName = MainAdminName
 			continue
 		}
+		fromIndex := adminIndexFor(r.Path)
+		fromMarker := ""
 		if r.RootAccessible {
-			r.AdminName = adminNameFromWorktree(ctx, r.Path)
+			fromMarker = adminNameFromMarker(r.Path, commonDir)
 		}
-		if r.AdminName == "" {
-			r.AdminName = adminIndexFor(r.Path)
+		switch {
+		case fromMarker != "" && (fromIndex == "" || fromIndex == fromMarker):
+			r.AdminName = fromMarker
+		case fromMarker == "" && fromIndex != "":
+			r.AdminName = fromIndex
+		default:
+			if r.RootAccessible {
+				r.AdminName = adminNameFromWorktree(ctx, r.Path)
+			}
+			if r.AdminName == "" {
+				r.AdminName = fromIndex
+			}
 		}
 	}
+}
+
+// adminNameFromMarker is the admin name root's marker files prove for a
+// linked worktree of the family at commonDir, or "".
+func adminNameFromMarker(root, commonDir string) string {
+	m, ok := ResolveFamilyDirsFromMarker(root)
+	if !ok || m.AdminName == MainAdminName || !pathkey.SamePathIdentity(m.Root, root) || !pathkey.SamePathIdentity(m.CommonDir, commonDir) {
+		return ""
+	}
+	return m.AdminName
 }
 
 // adminNameFromWorktree asks git for the worktree's own git directory
@@ -444,6 +536,9 @@ func buildAdminIndex(commonDir string) []adminEntry {
 		if recorded == "" {
 			continue
 		}
+		// With worktree.useRelativePaths the recorded path is relative to
+		// the admin directory itself.
+		recorded = resolveAgainst(filepath.Join(base, e.Name()), recorded)
 		index = append(index, adminEntry{root: filepath.Dir(recorded), name: e.Name()})
 	}
 	return index
