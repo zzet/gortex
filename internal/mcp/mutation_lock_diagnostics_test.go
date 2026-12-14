@@ -191,6 +191,7 @@ func TestMutationLockMaxHoldReflectsRemainingDeadlineAfterWait(t *testing.T) {
 
 func TestWithMutationLockMetaFallbackOrder(t *testing.T) {
 	t.Setenv(ToolCallTimeoutEnv, "off")
+	target := filepath.Join(t.TempDir(), "unbounded.go")
 	synctest.Test(t, func(t *testing.T) {
 		configured := &Server{ToolCallTimeout: 12 * time.Second}
 		meta := mutationLockMetaFrom(configured.withMutationLockMeta(context.Background(), "edit_file", "m1"))
@@ -203,7 +204,27 @@ func TestWithMutationLockMetaFallbackOrder(t *testing.T) {
 		require.Equal(t, 8*time.Second, meta.maxHold)
 
 		meta = mutationLockMetaFrom(disabled.withMutationLockMeta(context.Background(), "edit_file", "m3"))
-		require.Equal(t, DefaultToolCallTimeout, meta.maxHold)
+		require.Equal(t, time.Duration(0), meta.maxHold)
+
+		// With tool timeouts disabled and no context deadline, holding past
+		// DefaultToolCallTimeout must not trigger half-hold refusal.
+		holderCtx := disabled.withMutationLockMeta(context.Background(), "rename_symbol", "m4")
+		_, release, err := acquireMutationPath(holderCtx, target)
+		require.NoError(t, err)
+
+		time.Sleep(DefaultToolCallTimeout + 30*time.Second)
+		waiterDone := make(chan error, 1)
+		go func() {
+			_, rel, waitErr := acquireMutationPath(context.Background(), target)
+			if rel != nil {
+				rel()
+			}
+			waiterDone <- waitErr
+		}()
+		synctest.Wait()
+		require.Equal(t, 2, mutationRefs(target))
+		release()
+		require.NoError(t, <-waiterDone)
 	})
 }
 
