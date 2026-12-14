@@ -958,3 +958,60 @@ func TestRunCodexPostToolUseRecordsEveryDispatchedRun(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexBashPostUsesConfiguredRoots(t *testing.T) {
+	f := newLinkedCheckoutFixture(t)
+	stubTrackedRepos(t, f.primary)
+	for _, tc := range []struct{ name, command, response string }{
+		{"grep", "rg Target .", "a.go:2:func Target() {}"},
+		{"glob", "find . -name '*.go'", "a.go\n"},
+		{"read", "cat a.go", "package fixture"},
+		{"range", "sed -n '1,20p' a.go", "package fixture"},
+	} {
+		for _, mode := range []string{"enrich", "suppress"} {
+			for _, cwd := range []string{f.primary, f.target} {
+				t.Run(tc.name+"/"+mode+"/"+filepath.Base(cwd), func(t *testing.T) {
+					var want hookFileQuery
+					if cwd == f.primary {
+						want = hookFileQuery{root: cwd, path: "a.go"}
+					}
+					calls := 0
+					prev := fileSummaryFn
+					t.Cleanup(func() { fileSummaryFn = prev })
+					fileSummaryFn = func(_, _ string, query *hookFileQuery) (*hookFileSummary, bool) {
+						calls++
+						if query == nil || *query != want {
+							t.Fatalf("query = %+v, want %+v", query, want)
+						}
+						if query.root == "" {
+							return nil, false
+						}
+						return &hookFileSummary{Symbols: []summaryNode{{Name: "Target", Kind: "function", StartLine: 2, EndLine: 2}}}, true
+					}
+					data, err := json.Marshal(postHookInput{HookEventName: "PostToolUse", ToolName: "Bash",
+						CWD: cwd, ToolInput: map[string]any{"command": tc.command}, ToolResponse: tc.response})
+					if err != nil {
+						t.Fatal(err)
+					}
+					out := captureStdout(t, func() { runCodex(data, 0, ParseCodexMode(mode)) })
+					if calls != 1 || (out == "") != (cwd == f.target) {
+						t.Fatalf("summary calls = %d, output = %q", calls, out)
+					}
+					if out != "" {
+						var got HookOutput
+						if err := json.Unmarshal([]byte(out), &got); err != nil || got.HookSpecificOutput == nil || got.HookSpecificOutput.AdditionalContext == "" {
+							t.Fatalf("missing context: %s", out)
+						}
+						if mode == "suppress" {
+							if got.Decision != "block" || got.Reason != got.HookSpecificOutput.AdditionalContext {
+								t.Fatalf("missing replacement: %s", out)
+							}
+						} else if got.Decision != "" || got.Reason != "" {
+							t.Fatalf("unexpected replacement: %s", out)
+						}
+					}
+				})
+			}
+		}
+	}
+}
