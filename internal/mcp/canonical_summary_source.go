@@ -134,6 +134,32 @@ func (s *Server) storeSummaryDefinitions(ctx context.Context, reader graph.Reade
 	return &query.SubGraph{Nodes: nodes, TotalNodes: len(nodes)}
 }
 
+// deferredSummaryDefinitions reads the file's last published definition rows
+// in a second checked store scope when the request deferred its projection of
+// the file (another write moved it, the projection budget ran out, or a storm
+// is queued) and its 30ms store read expired. These are the rows an unbusy
+// read serves for a deferred file, and the reply keeps the same pending label
+// naming the deferral, so they never pass for the current bytes. A request
+// holding its own layer for the file, or a refused scope, serves no rows.
+// Edges and dependents stay omitted.
+func (s *Server) deferredSummaryDefinitions(ctx context.Context, reader graph.Reader, graphPath string) *query.SubGraph {
+	if reason := requestDeferredProjectionFiles(ctx)[graphPath]; reason != "external_write" && reason != "storm" {
+		return nil
+	}
+	if ctx.Err() != nil || requestLocalFileLayer(ctx, graphPath) != nil {
+		return nil
+	}
+	var nodes []*graph.Node
+	err := withCheckedStoreRows(ctx, reader, summaryStoreDefinitionsBudget, func(rows graph.FileEditingContextRows) error {
+		nodes = rows.GetFileNodes(graphPath)
+		return nil
+	})
+	if err != nil || len(nodes) == 0 {
+		return nil
+	}
+	return &query.SubGraph{Nodes: nodes, TotalNodes: len(nodes)}
+}
+
 // canonicalSummarySelectionHolds checks that the proof still names the
 // request's selected tracked file, checkout path and disk stamp, with no
 // projection owner of the file since the proof was captured.
