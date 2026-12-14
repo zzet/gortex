@@ -766,6 +766,9 @@ type CheckoutCoordinator struct {
 	// importPreambleBarrier delays the read-only pin/recomposition decisions
 	// in progress tests; production has no barrier.
 	importPreambleBarrier func(context.Context)
+	// beforeAdmissionPrecheckSample runs between the lock-free admission
+	// check's route read and its working-copy sample (a test seam).
+	beforeAdmissionPrecheckSample func()
 	// importAdmissionBarrier observes a grant before its initial yield arm (tests only).
 	importAdmissionBarrier func(context.Context)
 	// importFoldPlanningBarrier delays read-only post-publication fold planning
