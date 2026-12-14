@@ -3136,7 +3136,7 @@ func diffRefGroupsFingerprint(mode string, groups []diffFileRefGroup) string {
 
 func buildDiffContextPayload(
 	groups []diffFileGroup,
-	keptSymbols, totalSymbols, totalFiles, offset int,
+	nextOffset, totalSymbols, totalFiles, omittedFiles int,
 	orderSig string,
 	complete, sourceOmitted, budgetTruncated bool,
 	unverifiedFiles []string,
@@ -3145,13 +3145,13 @@ func buildDiffContextPayload(
 	if groups == nil {
 		groups = []diffFileGroup{}
 	}
-	omittedFiles := max(0, totalFiles-len(groups))
+	truncated := nextOffset < totalSymbols
 	payload := map[string]any{
 		"files":         groups,
 		"total_symbols": totalSymbols,
 		"total_files":   totalFiles,
-		"omitted_files": omittedFiles,
-		"truncated":     (offset + keptSymbols) < totalSymbols,
+		"omitted_files": max(0, omittedFiles),
+		"truncated":     truncated,
 		"complete":      complete,
 	}
 	if len(unverifiedFiles) > 0 {
@@ -3166,10 +3166,33 @@ func buildDiffContextPayload(
 	if budgetTruncated {
 		payload[budgetTruncatedKey] = true
 	}
-	if offset+keptSymbols < totalSymbols {
-		payload["next_cursor"] = encodeResumeCursor(offset+keptSymbols, orderSig)
+	if truncated {
+		payload["next_cursor"] = encodeResumeCursor(nextOffset, orderSig)
 	}
 	return payload
+}
+
+// countDiffOmittedFilesAfter returns the number of files in allGroups that lie
+// at or after offset, were not returned in keptGroups on this page, and were
+// not withheld under unverified_files during late hydration.
+func countDiffOmittedFilesAfter(allGroups []diffFileRefGroup, offset int, keptGroups []diffFileGroup, dropped map[string]bool) int {
+	keptSet := make(map[string]bool, len(keptGroups))
+	for _, g := range keptGroups {
+		if len(g.Symbols) > 0 {
+			keptSet[g.FilePath] = true
+		}
+	}
+	omitted := 0
+	pos := 0
+	for _, g := range allGroups {
+		gEnd := pos + len(g.refs)
+		pos = gEnd
+		if gEnd <= offset || keptSet[g.filePath] || dropped[g.filePath] {
+			continue
+		}
+		omitted++
+	}
+	return omitted
 }
 
 func stripDiffSources(groups []diffFileGroup, keepSource int) []diffFileGroup {
@@ -3423,11 +3446,13 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		return diffRefGroupsFingerprint(diffCursorModeRisk, gs)
 	}
 
-	// Keep risk-first order (CRITICAL > HIGH > MEDIUM > LOW) whenever the impact
-	// walk completed within budget, since risk order is deterministic for a given
-	// graph. Fall back to timing-independent canonical path order when the walk
-	// was cut short, and encode the mode ("r:" vs "p:") in the cursor fingerprint
-	// so p:-mode continuation stays in path order even if a later call finishes.
+	// Keep risk-first order (CRITICAL > HIGH > MEDIUM > LOW) whenever the
+	// upfront diff is complete (impact walk finished and no upfront unverified
+	// or malformed entries), matching fitDiffContextFreshnessJSON's condition.
+	// Fall back to timing-independent canonical path order otherwise, encoding
+	// the mode ("r:" vs "p:") in the cursor fingerprint so p:-mode continuation
+	// stays in path order even if a later call completes.
+	upfrontComplete := impactComplete && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
 	var (
 		orderSig     string
 		orderMode    = diffCursorModePath
@@ -3436,7 +3461,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	if rawCursor != "" {
 		switch {
 		case strings.HasPrefix(cursorSig, diffCursorModeRisk):
-			if !impactComplete {
+			if !upfrontComplete {
 				return mcp.NewToolResultError("diff_context cursor invalidated: impact walk incomplete or diff changed; restart without cursor"), nil
 			}
 			orderMode = diffCursorModeRisk
@@ -3451,7 +3476,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		if cursorSig != orderSig {
 			return mcp.NewToolResultError("diff_context cursor invalidated: invalid cursor or diff changed; restart without cursor"), nil
 		}
-	} else if impactComplete {
+	} else if upfrontComplete {
 		orderMode = diffCursorModeRisk
 		sortByRisk(allGroups)
 		orderSig = computeOrderSig(diffCursorModeRisk, allGroups)
@@ -3466,13 +3491,18 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	offset = min(offset, totalSymbols)
 
 	// Enrich only the deterministic [offset, min(offset+50, totalSymbols)) window
-	// on the projected request reader, retaining each *graph.Node for verified
-	// source hydration.
+	// on the projected request reader, retaining each *graph.Node and its upfront
+	// coordinate span for verified source hydration and cursor accounting.
+	type windowGroup struct {
+		group        diffFileGroup
+		nodes        []*graph.Node
+		upfrontStart int
+		upfrontEnd   int
+	}
 	pageEnd := min(offset+50, totalSymbols)
 	compactMode := isCompact(req)
 	engine := s.engineForReader(ctx, reader)
-	var pageGroups []diffFileGroup
-	groupNodes := make(map[string][]*graph.Node)
+	var window []windowGroup
 	pos := 0
 	for _, g := range allGroups {
 		if pos >= pageEnd {
@@ -3526,23 +3556,28 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			nodes = append(nodes, node)
 		}
 		if len(syms) > 0 {
-			pageGroups = append(pageGroups, diffFileGroup{
-				FilePath: g.filePath,
-				Risk:     g.risk,
-				Symbols:  syms,
+			window = append(window, windowGroup{
+				group: diffFileGroup{
+					FilePath: g.filePath,
+					Risk:     g.risk,
+					Symbols:  syms,
+				},
+				nodes:        nodes,
+				upfrontStart: gStart + lo,
+				upfrontEnd:   gStart + hi,
 			})
-			groupNodes[g.filePath] = nodes
 		}
 	}
 
 	// Hydrate source only for surviving window groups, preferring the bounded
 	// 4 MiB request byte cache (0 extra disk reads on normal diffs) and falling
 	// back to confined whole-file redaction or streaming line slicing on miss.
-	// Any file dropped during late hydration is removed from allGroups so the
-	// recomputed fingerprint, total_files/omitted_files, and next_cursor align
-	// with the verified surviving set.
+	// Any file dropped during late hydration is reported under unverified_files
+	// and treated as consumed in the upfront coordinate space (orderSig,
+	// totalSymbols, and positions stay upfront so a repeating late failure
+	// pages through cleanly instead of looping on restart).
 	var droppedHydration map[string]bool
-	if len(pageGroups) > 0 {
+	if len(window) > 0 {
 		if s.hasIndexedFilesystem(ctx) {
 			var (
 				confine       *reviewDiskConfine
@@ -3613,11 +3648,12 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 				return true
 			}
 
-			keptGroups := make([]diffFileGroup, 0, len(pageGroups))
-			for _, g := range pageGroups {
+			keptWindow := make([]windowGroup, 0, len(window))
+			for _, wg := range window {
 				if err := ctx.Err(); err != nil {
 					return mcp.NewToolResultError(err.Error()), nil
 				}
+				g := wg.group
 				meta, hasMeta := verified.metaKeys[g.FilePath]
 				dropGroup := func() {
 					rel := meta.relPath
@@ -3636,13 +3672,14 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 					dropGroup()
 					continue
 				}
-				nodes := groupNodes[g.FilePath]
+				nodes := wg.nodes
 				if raw, cached := verified.cachedBytes[g.FilePath]; cached {
 					if !hydrateFromRaw(&g, raw, nodes) {
 						dropGroup()
 						continue
 					}
-					keptGroups = append(keptGroups, g)
+					wg.group = g
+					keptWindow = append(keptWindow, wg)
 					continue
 				}
 
@@ -3664,7 +3701,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 						dropGroup()
 						continue
 					}
-					keptGroups = append(keptGroups, g)
+					wg.group = g
+					keptWindow = append(keptWindow, wg)
 					continue
 				}
 				needsWholeFileConfigRedaction := s.redactConfigSecretsEnabled(g.FilePath) && isConfigLeafContent(fileLang[g.FilePath], g.FilePath, "")
@@ -3681,7 +3719,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 					for si := range g.Symbols {
 						g.Symbols[si].Source = ""
 					}
-					keptGroups = append(keptGroups, g)
+					wg.group = g
+					keptWindow = append(keptWindow, wg)
 					continue
 				}
 
@@ -3696,18 +3735,18 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 						g.Symbols[si].Source = sources[si]
 					}
 				}
-				keptGroups = append(keptGroups, g)
+				wg.group = g
+				keptWindow = append(keptWindow, wg)
 			}
-			pageGroups = keptGroups
+			window = keptWindow
 		} else if !compactMode {
-			for gi := range pageGroups {
-				nodes := groupNodes[pageGroups[gi].FilePath]
-				for si := range pageGroups[gi].Symbols {
-					node := nodes[si]
+			for wi := range window {
+				for si := range window[wi].group.Symbols {
+					node := window[wi].nodes[si]
 					if node != nil && node.StartLine > 0 && node.EndLine > 0 {
 						if absPath, err := s.resolveNodePath(ctx, node); err == nil {
 							if source, _, _, readErr := s.readLinesForCtx(ctx, absPath, node.StartLine, node.EndLine, 0); readErr == nil {
-								pageGroups[gi].Symbols[si].Source = s.redactNodeForRead(node, source)
+								window[wi].group.Symbols[si].Source = s.redactNodeForRead(node, source)
 							}
 						}
 					}
@@ -3716,35 +3755,11 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		}
 	}
 
-	if len(droppedHydration) > 0 {
-		droppedBeforeOffset := 0
-		survivingAll := allGroups[:0]
-		pos = 0
-		for _, g := range allGroups {
-			gStart := pos
-			gEnd := pos + len(g.refs)
-			pos = gEnd
-			if droppedHydration[g.filePath] {
-				if gStart < offset {
-					droppedBeforeOffset += min(gEnd, offset) - gStart
-				}
-				continue
-			}
-			survivingAll = append(survivingAll, g)
-		}
-		allGroups = survivingAll
-		offset = max(0, offset-droppedBeforeOffset)
-		totalFiles = len(allGroups)
-		totalSymbols = 0
-		for _, g := range allGroups {
-			totalSymbols += len(g.refs)
-		}
-		orderSig = computeOrderSig(orderMode, allGroups)
-	}
-
+	pageGroups := make([]diffFileGroup, len(window))
 	pageSymbols := 0
-	for _, g := range pageGroups {
-		pageSymbols += len(g.Symbols)
+	for i, wg := range window {
+		pageGroups[i] = wg.group
+		pageSymbols += len(wg.group.Symbols)
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -3758,13 +3773,19 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 				"message": "no changes detected",
 			})
 		}
-		truncated := offset < totalSymbols
-		omittedFiles := totalFiles
+		truncated := pageEnd < totalSymbols
+		omittedFiles := countDiffOmittedFilesAfter(allGroups, offset, nil, droppedHydration)
+		repTotalSymbols := totalSymbols
+		repTotalFiles := totalFiles
+		if !truncated {
+			repTotalSymbols = 0
+			repTotalFiles = 0
+		}
 		if compactMode {
 			var b strings.Builder
 			if truncated {
 				fmt.Fprintf(&b, "... truncated (%d total symbols, %d of %d files omitted, next_cursor=%s)\n",
-					totalSymbols, omittedFiles, totalFiles, encodeResumeCursor(offset, orderSig))
+					repTotalSymbols, omittedFiles, repTotalFiles, encodeResumeCursor(pageEnd, orderSig))
 			}
 			if len(verified.unverifiedFiles) > 0 {
 				fmt.Fprintf(&b, "incomplete: %d changed file(s) have unverified graph revision; symbol attribution withheld (%s)\n",
@@ -3782,15 +3803,15 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		payload := map[string]any{
 			"files":         []any{},
 			"changed_files": diff.ChangedFiles,
-			"total_symbols": totalSymbols,
-			"total_files":   totalFiles,
+			"total_symbols": repTotalSymbols,
+			"total_files":   repTotalFiles,
 			"omitted_files": omittedFiles,
 			"truncated":     truncated,
 			"complete":      false,
 			"message":       msg,
 		}
 		if truncated {
-			payload["next_cursor"] = encodeResumeCursor(offset, orderSig)
+			payload["next_cursor"] = encodeResumeCursor(pageEnd, orderSig)
 		}
 		if len(verified.unverifiedFiles) > 0 {
 			payload["unverified_files"] = verified.unverifiedFiles
@@ -3804,8 +3825,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	complete := impactComplete && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
 
 	if compactMode {
-		truncated := (offset + pageSymbols) < totalSymbols
-		omittedFiles := max(0, totalFiles-len(pageGroups))
+		truncated := pageEnd < totalSymbols
+		omittedFiles := countDiffOmittedFilesAfter(allGroups, offset, pageGroups, droppedHydration)
 		var b strings.Builder
 		for _, g := range pageGroups {
 			for _, sym := range g.Symbols {
@@ -3815,7 +3836,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		}
 		if truncated {
 			fmt.Fprintf(&b, "... truncated (%d total symbols, %d of %d files omitted, next_cursor=%s)\n",
-				totalSymbols, omittedFiles, totalFiles, encodeResumeCursor(offset+pageSymbols, orderSig))
+				totalSymbols, omittedFiles, totalFiles, encodeResumeCursor(pageEnd, orderSig))
 		}
 		if hasUnknown {
 			b.WriteString("incomplete: impact budget exhausted; unscored files marked UNKNOWN\n")
@@ -3857,9 +3878,62 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		return sz
 	}
 
+	// Build upfront symbol end-offsets for kept groups so budget trimming never
+	// skips or duplicates symbols even when a late hydration drop consumed rows
+	// inside the current window.
+	makeNextOffsetFn := func(orderedAll []diffFileRefGroup, orderedWindow []windowGroup) func(int) int {
+		symEndOffset := make([]int, 0, pageSymbols)
+		for _, wg := range orderedWindow {
+			for j := range wg.group.Symbols {
+				symEndOffset = append(symEndOffset, wg.upfrontStart+j+1)
+			}
+		}
+		// Advance past any immediately-following late-dropped groups within [offset, pageEnd).
+		skipTrailingDropped := func(end int) int {
+			if len(droppedHydration) == 0 {
+				return end
+			}
+			cur := end
+			pos := 0
+			for _, g := range orderedAll {
+				gStart := pos
+				gEnd := pos + len(g.refs)
+				pos = gEnd
+				if gEnd <= cur {
+					continue
+				}
+				if gStart >= pageEnd {
+					break
+				}
+				if gStart == cur && droppedHydration[g.filePath] {
+					cur = min(gEnd, pageEnd)
+					continue
+				}
+				break
+			}
+			return cur
+		}
+		return func(kept int) int {
+			if kept >= pageSymbols {
+				return pageEnd
+			}
+			if kept <= 0 {
+				if len(orderedWindow) > 0 {
+					return orderedWindow[0].upfrontStart
+				}
+				return offset
+			}
+			return skipTrailingDropped(symEndOffset[kept-1])
+		}
+	}
+
+	activeAllGroups := allGroups
+	nextOffsetForKept := makeNextOffsetFn(activeAllGroups, window)
+
 	buildPayload := func(gs []diffFileGroup, kept int, sourceOmitted, budgetTruncated bool) map[string]any {
+		omittedFiles := countDiffOmittedFilesAfter(activeAllGroups, offset, gs, droppedHydration)
 		return buildDiffContextPayload(
-			gs, kept, totalSymbols, totalFiles, offset, orderSig,
+			gs, nextOffsetForKept(kept), totalSymbols, totalFiles, omittedFiles, orderSig,
 			complete, sourceOmitted, budgetTruncated,
 			verified.unverifiedFiles, verified.hasMalformed,
 		)
@@ -3901,6 +3975,30 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 					sort.Slice(stripped, func(i, j int) bool {
 						return stripped[i].FilePath < stripped[j].FilePath
 					})
+					pathAll := slices.Clone(allGroups)
+					sort.Slice(pathAll, func(i, j int) bool {
+						return pathAll[i].filePath < pathAll[j].filePath
+					})
+					pathWin := make([]windowGroup, 0, len(stripped))
+					strippedByPath := make(map[string]diffFileGroup, len(stripped))
+					for _, sg := range stripped {
+						strippedByPath[sg.FilePath] = sg
+					}
+					pPos := 0
+					for _, g := range pathAll {
+						gStart := pPos
+						gEnd := pPos + len(g.refs)
+						pPos = gEnd
+						if sg, ok := strippedByPath[g.filePath]; ok {
+							pathWin = append(pathWin, windowGroup{
+								group:        sg,
+								upfrontStart: gStart,
+								upfrontEnd:   gEnd,
+							})
+						}
+					}
+					activeAllGroups = pathAll
+					nextOffsetForKept = makeNextOffsetFn(activeAllGroups, pathWin)
 				}
 				searchGroups := func(src []diffFileGroup) (int, map[string]any) {
 					best := 0

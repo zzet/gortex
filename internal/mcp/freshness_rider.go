@@ -1214,32 +1214,35 @@ func isCommittedSymbolPage(req mcp.CallToolRequest, fields map[string]any) bool 
 
 // fitDiffContextFreshnessJSON trims a freshness-decorated diff_context JSON
 // payload cleanly (stripping source bodies first, then dropping trailing
-// symbols across file groups) while keeping next_cursor aligned to offset+kept.
+// symbols across file groups) while keeping next_cursor aligned in the upfront
+// coordinate space and preserving omitted_files projection and after-window
+// semantics.
 func fitDiffContextFreshnessJSON(fields map[string]any, req mcp.CallToolRequest, budget int) ([]byte, bool) {
 	filesRaw, ok := fields["files"].([]any)
 	if !ok || len(filesRaw) == 0 {
 		return nil, false
 	}
 	offset, cursorSig := decodeTaggedCursor(req.GetString("cursor", ""))
-	if cursorSig == "" {
-		if nextStr, _ := fields["next_cursor"].(string); nextStr != "" {
-			_, cursorSig = decodeTaggedCursor(nextStr)
+	wireNextOff := 0
+	if nextStr, _ := fields["next_cursor"].(string); nextStr != "" {
+		nextOff, nextSig := decodeTaggedCursor(nextStr)
+		wireNextOff = nextOff
+		if cursorSig == "" {
+			cursorSig = nextSig
 		}
 	}
-	totalSymbols := 0
-	switch v := fields["total_symbols"].(type) {
-	case float64:
-		totalSymbols = int(v)
-	case int:
-		totalSymbols = v
+	intField := func(key string) (int, bool) {
+		switch v := fields[key].(type) {
+		case float64:
+			return int(v), true
+		case int:
+			return v, true
+		default:
+			return 0, false
+		}
 	}
-	totalFiles := 0
-	switch v := fields["total_files"].(type) {
-	case float64:
-		totalFiles = int(v)
-	case int:
-		totalFiles = v
-	}
+	totalSymbols, _ := intField("total_symbols")
+	origOmitted, hasOmittedFiles := intField("omitted_files")
 
 	// Build symbol-stripped copy of file groups first (only if groups carry symbols).
 	type fileEntry struct {
@@ -1280,13 +1283,13 @@ func fitDiffContextFreshnessJSON(fields map[string]any, req mcp.CallToolRequest,
 	if totalSymbols < offset+pageSyms {
 		totalSymbols = offset + pageSyms
 	}
-	if totalFiles < len(entries) {
-		totalFiles = len(entries)
+	if wireNextOff > totalSymbols {
+		totalSymbols = wireNextOff
 	}
 	if cursorSig == "" && offset == 0 && pageSyms == totalSymbols {
 		// Single-page diff being split by late freshness trimming: keep risk
-		// order ("r:") when the impact walk completed, or switch to canonical
-		// file_path order ("p:") when incomplete or unknown.
+		// order ("r:") when complete, matching handleDiffContext's upfrontComplete
+		// condition, or switch to canonical file_path order ("p:") otherwise.
 		mode := diffCursorModePath
 		if complete, ok := fields["complete"].(bool); ok && complete {
 			mode = diffCursorModeRisk
@@ -1312,7 +1315,7 @@ func fitDiffContextFreshnessJSON(fields map[string]any, req mcp.CallToolRequest,
 		cursorSig = diffGroupsFingerprint(mode, fpGroups)
 	}
 
-	buildCandidate := func(keep int) ([]byte, bool) {
+	buildCandidate := func(keep, nextOff int) ([]byte, bool) {
 		cand := maps.Clone(fields)
 		if hasAnySource {
 			cand["source_omitted"] = true
@@ -1334,11 +1337,13 @@ func fitDiffContextFreshnessJSON(fields map[string]any, req mcp.CallToolRequest,
 			rem -= take
 		}
 		cand["files"] = outFiles
-		cand["omitted_files"] = max(0, totalFiles-len(outFiles))
-		truncated := offset+keep < totalSymbols
+		if hasOmittedFiles {
+			cand["omitted_files"] = max(0, origOmitted+(len(entries)-len(outFiles)))
+		}
+		truncated := nextOff < totalSymbols
 		cand["truncated"] = truncated
 		if truncated && cursorSig != "" {
-			cand["next_cursor"] = encodeResumeCursor(offset+keep, cursorSig)
+			cand["next_cursor"] = encodeResumeCursor(nextOff, cursorSig)
 		} else {
 			delete(cand, "next_cursor")
 		}
@@ -1349,16 +1354,29 @@ func fitDiffContextFreshnessJSON(fields map[string]any, req mcp.CallToolRequest,
 		return encoded, true
 	}
 
+	fullNextOff := offset + pageSyms
+	lateDroppedOnPage := wireNextOff > fullNextOff
+	if lateDroppedOnPage {
+		fullNextOff = wireNextOff
+	}
+
 	// First try keeping all symbols with source stripped.
-	if encoded, ok := buildCandidate(pageSyms); ok {
+	if encoded, ok := buildCandidate(pageSyms, fullNextOff); ok {
 		return encoded, true
+	}
+	// If a late hydration drop consumed unattributed rows inside this window,
+	// interpolating an upfront offset for a partial prefix from wire JSON alone
+	// cannot locate the dropped gap; fall back directly to the zero-row bookmark
+	// at offset so continuation never skips or duplicates rows.
+	if lateDroppedOnPage {
+		return buildCandidate(0, offset)
 	}
 	// Binary-search the largest symbol prefix [0..pageSyms-1] that fits.
 	lo, hi := 0, pageSyms-1
 	var best []byte
 	for lo <= hi {
 		mid := lo + (hi-lo)/2
-		if encoded, ok := buildCandidate(mid); ok {
+		if encoded, ok := buildCandidate(mid, offset+mid); ok {
 			best = encoded
 			lo = mid + 1
 		} else {
