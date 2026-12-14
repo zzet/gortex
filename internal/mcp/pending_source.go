@@ -1,9 +1,13 @@
 package mcp
 
 import (
+	"encoding/hex"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
+
+	"github.com/zeebo/blake3"
 )
 
 // pendingSourceRegistry keeps per-commit publication evidence, independently
@@ -131,7 +135,10 @@ func (s *Server) refreshPendingSourceRecord(record *mutationCommitRecord) {
 	}
 	defer s.retireSettledPendingSource(record)
 	snap := record.snapshot()
-	if snap.GraphStatus == mutationGraphFresh || snap.ReindexReceipt == "" {
+	if snap.GraphStatus == mutationGraphFresh {
+		return
+	}
+	if snap.ReindexReceipt == "" {
 		return
 	}
 	if value, ok := s.mutationReceipts.Load(snap.ReindexReceipt); ok {
@@ -139,7 +146,111 @@ func (s *Server) refreshPendingSourceRecord(record *mutationCommitRecord) {
 			s.applyPendingSourceReceipt(record, snap, receipt)
 		}
 	} else {
-		record.markReceiptLost(snap.ReindexReceipt)
+		s.reconcileLostReceiptRecord(record, snap, true)
+	}
+}
+
+func (s *Server) mutationCommitGraphTarget(relPath, absPath string) (string, string) {
+	repoPrefix := ""
+	graphPath := filepath.ToSlash(relPath)
+	if absPath != "" {
+		if idx := s.pickIndexerForPath(absPath); idx != nil {
+			repoPrefix = idx.RepoPrefix()
+			graphPath = s.resolveOverlayGraphPath(relPath, absPath)
+			if repoPrefix != "" && graphPath != "" && !strings.HasPrefix(graphPath, repoPrefix+"/") {
+				graphPath = repoPrefix + "/" + strings.TrimPrefix(graphPath, "/")
+			}
+		}
+	}
+	return repoPrefix, graphPath
+}
+
+func (s *Server) graphHoldsCommittedBytes(record *mutationCommitRecord, snap mutationCommitSnapshot, data []byte) (bool, string) {
+	if snap.CheckoutID != "" {
+		return false, "checkout graph publication could not be verified after receipt loss"
+	}
+	if s.graph == nil {
+		return false, "graph store unavailable to verify indexed content"
+	}
+	store, ok := s.graph.(projectionStore)
+	if !ok {
+		return false, "graph store does not expose file metadata to verify indexed content"
+	}
+	record.mu.RLock()
+	absPath := record.absPath
+	repoPrefix := record.repoPrefix
+	graphPath := record.graphPath
+	record.mu.RUnlock()
+	if graphPath == "" || (repoPrefix == "" && absPath != "") {
+		resolvedPrefix, resolvedPath := s.mutationCommitGraphTarget(snap.Path, absPath)
+		if repoPrefix == "" {
+			repoPrefix = resolvedPrefix
+		}
+		if graphPath == "" || resolvedPrefix != "" {
+			graphPath = resolvedPath
+		}
+	}
+	if graphPath == "" {
+		return false, "record has no graph path to verify indexed content"
+	}
+	rows, err := store.FileMetasByPaths(repoPrefix, []string{graphPath})
+	if err != nil {
+		return false, "could not query graph file metadata: " + err.Error()
+	}
+	row, found := rows[graphPath]
+	if !found || row.ContentHash == "" {
+		return false, "graph does not contain indexed metadata for committed file"
+	}
+	sum := blake3.Sum256(data)
+	if row.ContentHash != hex.EncodeToString(sum[:]) {
+		return false, "graph indexed content hash differs from committed bytes"
+	}
+	return true, ""
+}
+
+func (s *Server) reconcileLostReceiptRecord(record *mutationCommitRecord, snap mutationCommitSnapshot, persist bool) bool {
+	if snap.GraphStatus != mutationGraphPending && (snap.GraphStatus != mutationGraphStale || snap.GraphRecorded) {
+		return false
+	}
+	data, matched, detail := commitRecordMatchesDisk(record, snap)
+	if !matched {
+		return record.setReceiptLost(snap.ReindexReceipt, detail, persist)
+	}
+	graphMatched, graphDetail := s.graphHoldsCommittedBytes(record, snap, data)
+	if graphMatched {
+		return record.setReconciledFromGraph(snap.ReindexReceipt, persist)
+	}
+	return record.setReceiptLost(snap.ReindexReceipt, graphDetail, persist)
+}
+
+func (s *Server) loadAndReconcileMutationCommits() {
+	if s.mutationCommits.loadPersisted(s) > 0 {
+		s.reconcileOrphanedCommits()
+	}
+}
+
+func (s *Server) reconcileOrphanedCommits() {
+	changed := false
+	for _, record := range s.mutationCommits.recent(maxMutationCommits) {
+		if !record.isPhysicalCommit() {
+			continue
+		}
+		snap := record.snapshot()
+		if snap.GraphStatus == mutationGraphFresh {
+			continue
+		}
+		if snap.ReindexReceipt != "" {
+			if _, ok := s.mutationReceipts.Load(snap.ReindexReceipt); ok {
+				continue
+			}
+		}
+		if s.reconcileLostReceiptRecord(record, snap, false) {
+			changed = true
+		}
+		s.retireSettledPendingSource(record)
+	}
+	if changed {
+		s.mutationCommits.persist()
 	}
 }
 

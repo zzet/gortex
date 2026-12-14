@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -79,6 +80,8 @@ const (
 	maxMutationCommits = 512
 	// maxMutationCommitListing caps an unfiltered mutation_status listing.
 	maxMutationCommitListing = 20
+	// mutationCommitLedgerPathEnv overrides the persisted mutation ledger file.
+	mutationCommitLedgerPathEnv = "GORTEX_MUTATION_LEDGER_PATH"
 )
 
 // mutationIDParamDescription is shared across the three single-file mutating
@@ -119,12 +122,14 @@ type mutationCommitRecord struct {
 	owner                  *Server
 	pendingSourceRecovered bool
 
-	id      string
-	ackMode string
-	tool    string
-	key     string
-	relPath string
-	absPath string
+	id         string
+	ackMode    string
+	tool       string
+	key        string
+	relPath    string
+	absPath    string
+	repoPrefix string
+	graphPath  string
 	// fingerprint identifies the logical edit this record was created for. It
 	// is only consulted when key != "", to reject a mutation_id reused for a
 	// different payload.
@@ -286,6 +291,7 @@ func (r *mutationCommitRecord) markNotApplied(err error) {
 		r.mu.Unlock()
 		if r.owner != nil {
 			r.owner.retireSettledPendingSource(r)
+			r.owner.mutationCommits.persist()
 		}
 	}()
 	r.disk = mutationDiskNotApplied
@@ -305,6 +311,7 @@ func (r *mutationCommitRecord) markFailed(err error) {
 		r.mu.Unlock()
 		if r.owner != nil {
 			r.owner.retireSettledPendingSource(r)
+			r.owner.mutationCommits.persist()
 		}
 	}()
 	r.disk = mutationDiskFailed
@@ -324,7 +331,6 @@ func (r *mutationCommitRecord) markCommittedContent(newSHA string, bytesWritten 
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.disk = mutationDiskCommitted
 	if r.commitSeq == 0 {
 		r.commitSeq = mutationDiskCommitSequence.Add(1)
@@ -333,6 +339,11 @@ func (r *mutationCommitRecord) markCommittedContent(newSHA string, bytesWritten 
 	r.newSHA = newSHA
 	r.bytesWritten = bytesWritten
 	r.committedAt = time.Now()
+	owner := r.owner
+	r.mu.Unlock()
+	if owner != nil {
+		owner.mutationCommits.persist()
+	}
 }
 
 // recordGraph stamps the graph half of the receipt from the freshness outcome
@@ -357,13 +368,15 @@ func (r *mutationCommitRecord) recordGraphForReceipt(expectedReceipt string, out
 		ledger.mu.Lock()
 	}
 	r.mu.Lock()
+	changed := false
 	defer func() {
 		r.mu.Unlock()
 		if ledger != nil {
 			ledger.mu.Unlock()
 		}
-		if r.owner != nil {
+		if changed && r.owner != nil {
 			r.owner.refreshPendingSourceRecord(r)
+			r.owner.mutationCommits.persist()
 		}
 	}()
 	if expectedReceipt != "" && (r.reindexReceipt != expectedReceipt ||
@@ -375,6 +388,7 @@ func (r *mutationCommitRecord) recordGraphForReceipt(expectedReceipt string, out
 	if outcome.Pending && r.graphRecorded && r.graph != mutationGraphPending && r.reindexReceipt != "" && r.reindexReceipt == outcome.Receipt {
 		return
 	}
+	changed = true
 	r.graph = graphStatusFor(outcome)
 	r.graphRecorded = true
 	r.graphReason = outcome.graphReason
@@ -450,22 +464,102 @@ func (r *mutationCommitRecord) markSourceRecoveredForReceipt(expectedReceipt str
 	}
 }
 
-// A missing bound ticket is terminal failure, never publication evidence. The
-// identity/state recheck avoids overriding a concurrent rebind or completion.
+// A missing bound ticket is terminal failure unless disk and graph
+// reconciliation prove the committed bytes are indexed. The identity/state
+// recheck avoids overriding a concurrent rebind or completion.
 func (r *mutationCommitRecord) markReceiptLost(id string) {
+	r.markReceiptLostWithDetail(id, "")
+}
+
+func (r *mutationCommitRecord) markReceiptLostWithDetail(id, detail string) {
+	r.setReceiptLost(id, detail, true)
+}
+
+func (r *mutationCommitRecord) setReceiptLost(id, detail string, persist bool) bool {
 	if !r.isPhysicalCommit() {
-		return
+		return false
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if id == "" || r.reindexReceipt != id ||
-		(r.graph != mutationGraphPending && (r.graph != mutationGraphStale || r.graphRecorded)) {
-		return
+	if r.reindexReceipt != id {
+		r.mu.Unlock()
+		return false
+	}
+	if r.graph != mutationGraphPending && (r.graph != mutationGraphStale || r.graphRecorded) {
+		r.mu.Unlock()
+		return false
 	}
 	r.graph = mutationGraphFailed
 	r.graphRecorded = true
 	r.graphReason = "receipt_lost"
-	r.errText = "graph freshness receipt " + id + " is no longer retained"
+	if id != "" {
+		r.errText = "graph freshness receipt " + id + " is no longer retained"
+	} else {
+		r.errText = "graph freshness receipt is missing after restart"
+	}
+	if detail != "" {
+		r.errText += "; " + detail
+	}
+	owner := r.owner
+	r.mu.Unlock()
+	if persist && owner != nil {
+		owner.mutationCommits.persist()
+	}
+	return true
+}
+
+func (r *mutationCommitRecord) markReconciledFromGraph(id string) {
+	r.setReconciledFromGraph(id, true)
+}
+
+func (r *mutationCommitRecord) setReconciledFromGraph(id string, persist bool) bool {
+	if !r.isPhysicalCommit() {
+		return false
+	}
+	r.mu.Lock()
+	if r.reindexReceipt != id {
+		r.mu.Unlock()
+		return false
+	}
+	if r.graph != mutationGraphPending && (r.graph != mutationGraphStale || r.graphRecorded) {
+		r.mu.Unlock()
+		return false
+	}
+	r.graph = mutationGraphFresh
+	r.graphRecorded = true
+	r.graphReason = "reconciled_from_graph"
+	r.errText = ""
+	owner := r.owner
+	r.mu.Unlock()
+	if persist && owner != nil {
+		owner.mutationCommits.persist()
+	}
+	return true
+}
+
+func commitRecordMatchesDisk(record *mutationCommitRecord, snap mutationCommitSnapshot) ([]byte, bool, string) {
+	if snap.DiskStatus != mutationDiskCommitted {
+		return nil, false, "disk commit was not confirmed"
+	}
+	if snap.NewSHA == "" && snap.ContentSHA256 == "" {
+		return nil, false, "record has no committed content SHA"
+	}
+	record.mu.RLock()
+	absPath := record.absPath
+	record.mu.RUnlock()
+	if absPath == "" {
+		return nil, false, "record has no file path"
+	}
+	data, err := readRegularFile(absPath)
+	if err != nil {
+		return nil, false, "on-disk file unreadable: " + err.Error()
+	}
+	if snap.NewSHA != "" && gitBlobSHA(data) != snap.NewSHA {
+		return nil, false, "on-disk SHA differs from committed record"
+	}
+	if snap.ContentSHA256 != "" && sha256Hex(data) != snap.ContentSHA256 {
+		return nil, false, "on-disk SHA-256 differs from committed record"
+	}
+	return data, true, ""
 }
 
 // retainResponse stores the successful payload for idempotent replay. Only
@@ -537,10 +631,155 @@ func graphStatusFor(outcome mutationReindexOutcome) string {
 // is not a general-purpose timing registry.
 type mutationCommitLedger struct {
 	mu               sync.Mutex
+	persistMu        sync.Mutex
+	persistPath      string
 	byID             map[string]*mutationCommitRecord
 	byKey            map[string]*mutationCommitRecord
 	byReindexReceipt map[string]*mutationCommitRecord
 	ordered          []*mutationCommitRecord
+}
+
+type persistedMutationCommit struct {
+	ID                  string    `json:"id"`
+	AckMode             string    `json:"ack_mode,omitempty"`
+	Tool                string    `json:"tool,omitempty"`
+	Key                 string    `json:"key,omitempty"`
+	Fingerprint         string    `json:"fingerprint,omitempty"`
+	RelPath             string    `json:"rel_path,omitempty"`
+	AbsPath             string    `json:"abs_path,omitempty"`
+	RepoPrefix          string    `json:"repo_prefix,omitempty"`
+	GraphPath           string    `json:"graph_path,omitempty"`
+	Disk                string    `json:"disk"`
+	Graph               string    `json:"graph"`
+	GraphRecorded       bool      `json:"graph_recorded"`
+	ContentSHA256       string    `json:"content_sha256,omitempty"`
+	NewSHA              string    `json:"new_sha,omitempty"`
+	BytesWritten        int       `json:"bytes_written,omitempty"`
+	ReindexReceipt      string    `json:"reindex_receipt,omitempty"`
+	CheckoutID          string    `json:"checkout_id,omitempty"`
+	CheckoutIncarnation string    `json:"checkout_incarnation,omitempty"`
+	ErrText             string    `json:"err_text,omitempty"`
+	GraphReason         string    `json:"graph_reason,omitempty"`
+	StartedAt           time.Time `json:"started_at"`
+	CommittedAt         time.Time `json:"committed_at,omitempty"`
+}
+
+func (l *mutationCommitLedger) setPersistPath(path string) {
+	l.mu.Lock()
+	l.persistPath = path
+	l.mu.Unlock()
+}
+
+func (l *mutationCommitLedger) persist() {
+	l.persistMu.Lock()
+	defer l.persistMu.Unlock()
+
+	l.mu.Lock()
+	path := l.persistPath
+	if path == "" {
+		l.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	l.evictLocked(now)
+	records := make([]*mutationCommitRecord, 0, len(l.ordered))
+	for _, record := range l.ordered {
+		if record.isPhysicalCommit() {
+			records = append(records, record)
+		}
+	}
+	l.mu.Unlock()
+
+	entries := make([]persistedMutationCommit, 0, len(records))
+	for _, record := range records {
+		record.mu.RLock()
+		entries = append(entries, persistedMutationCommit{
+			ID:                  record.id,
+			AckMode:             record.ackMode,
+			Tool:                record.tool,
+			Key:                 record.key,
+			Fingerprint:         record.fingerprint,
+			RelPath:             record.relPath,
+			AbsPath:             record.absPath,
+			RepoPrefix:          record.repoPrefix,
+			GraphPath:           record.graphPath,
+			Disk:                record.disk,
+			Graph:               record.graph,
+			GraphRecorded:       record.graphRecorded,
+			ContentSHA256:       record.contentSHA256,
+			NewSHA:              record.newSHA,
+			BytesWritten:        record.bytesWritten,
+			ReindexReceipt:      record.reindexReceipt,
+			CheckoutID:          record.checkoutID,
+			CheckoutIncarnation: record.checkoutIncarnation,
+			ErrText:             record.errText,
+			GraphReason:         record.graphReason,
+			StartedAt:           record.startedAt,
+			CommittedAt:         record.committedAt,
+		})
+		record.mu.RUnlock()
+	}
+
+	payload, err := json.Marshal(entries)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	_ = agents.AtomicWriteFile(path, payload, 0o600)
+}
+
+func (l *mutationCommitLedger) loadPersisted(owner *Server) int {
+	l.mu.Lock()
+	path := l.persistPath
+	l.mu.Unlock()
+	if path == "" {
+		return 0
+	}
+	payload, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	var entries []persistedMutationCommit
+	if err := json.Unmarshal(payload, &entries); err != nil {
+		return 0
+	}
+	now := time.Now()
+	loaded := 0
+	for _, entry := range entries {
+		if entry.ID == "" || (!entry.StartedAt.IsZero() && now.Sub(entry.StartedAt) > mutationCommitRetention) {
+			continue
+		}
+		record := &mutationCommitRecord{
+			owner:               owner,
+			id:                  entry.ID,
+			ackMode:             entry.AckMode,
+			tool:                entry.Tool,
+			key:                 entry.Key,
+			fingerprint:         entry.Fingerprint,
+			relPath:             entry.RelPath,
+			absPath:             entry.AbsPath,
+			repoPrefix:          entry.RepoPrefix,
+			graphPath:           entry.GraphPath,
+			disk:                entry.Disk,
+			graph:               entry.Graph,
+			graphRecorded:       entry.GraphRecorded,
+			contentSHA256:       entry.ContentSHA256,
+			newSHA:              entry.NewSHA,
+			bytesWritten:        entry.BytesWritten,
+			reindexReceipt:      entry.ReindexReceipt,
+			checkoutID:          entry.CheckoutID,
+			checkoutIncarnation: entry.CheckoutIncarnation,
+			errText:             entry.ErrText,
+			graphReason:         entry.GraphReason,
+			startedAt:           entry.StartedAt,
+			committedAt:         entry.CommittedAt,
+		}
+		l.put(record)
+		loaded++
+	}
+	return loaded
 }
 
 func (l *mutationCommitLedger) put(record *mutationCommitRecord) {
@@ -895,6 +1134,7 @@ func (n *mutationCommitNote) verdict() mutationCommitVerdict {
 // guards the write, so that a record exists for every path on which a write is
 // still reachable.
 func (s *Server) beginMutationCommit(ctx context.Context, tool, mutationID, fingerprint, relPath, absPath string) *mutationCommitRecord {
+	repoPrefix, graphPath := s.mutationCommitGraphTarget(relPath, absPath)
 	record := &mutationCommitRecord{
 		owner:       s,
 		ackMode:     string(s.sourceAckPolicy(ctx).mode),
@@ -904,6 +1144,8 @@ func (s *Server) beginMutationCommit(ctx context.Context, tool, mutationID, fing
 		fingerprint: fingerprint,
 		relPath:     relPath,
 		absPath:     absPath,
+		repoPrefix:  repoPrefix,
+		graphPath:   graphPath,
 		disk:        mutationDiskInFlight,
 		// Seed, not an outcome: graphRecorded stays false until something
 		// reports back, and that is what makes the difference visible.

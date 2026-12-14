@@ -2248,6 +2248,21 @@ func NewServer(engine *query.Engine, g graph.Store, idx *indexer.Indexer, watche
 	// Capture process CPU/count0 together, after construction and before this
 	// Server's registered handlers can be called. Never reset on stats reads.
 	s.initializeEditCPUObservation(platform.ProcessCPUTime)
+
+	if ledgerPath := strings.TrimSpace(os.Getenv(mutationCommitLedgerPathEnv)); ledgerPath != "" {
+		s.mutationCommits.setPersistPath(filepath.Clean(ledgerPath))
+	} else if s.configManager != nil {
+		cfgPath := ""
+		if globalCfg := s.configManager.Global(); globalCfg != nil {
+			cfgPath = strings.TrimSpace(globalCfg.ConfigPath())
+		}
+		if cfgPath != "" && filepath.Clean(cfgPath) != filepath.Clean(config.DefaultGlobalConfigPath()) {
+			s.mutationCommits.setPersistPath(filepath.Join(filepath.Dir(cfgPath), "mutation-commits.json"))
+		} else {
+			s.mutationCommits.setPersistPath(filepath.Join(daemon.StateDir(), "mutation-commits.json"))
+		}
+	}
+	s.loadAndReconcileMutationCommits()
 	return s
 }
 
