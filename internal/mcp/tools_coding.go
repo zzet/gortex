@@ -1349,16 +1349,12 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 				return nil, err
 			}
 			if err != nil {
-				row := map[string]any{
-					"id":        id,
-					"error":     err.Error(),
-					"retriable": false,
-				}
-				if errors.Is(err, projectionSuperseded) {
-					row["error_code"] = string(ErrCodeProjectionSuperseded)
-					row["retriable"] = true
-				}
-				results = append(results, row)
+				results = append(results, map[string]any{
+					"id":         id,
+					"error":      err.Error(),
+					"error_code": string(ErrCodeFileViewPending),
+					"retriable":  true,
+				})
 				continue
 			}
 			if removed {

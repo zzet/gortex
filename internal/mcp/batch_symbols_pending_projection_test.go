@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -303,18 +304,6 @@ func TestBatchSymbolsPendingProjection_RetriesMovedSource(t *testing.T) {
 	require.Equal(t, "func Probe() int { return 2 }", row["source"])
 }
 
-type getNodeHookGraph struct {
-	*graph.Graph
-	onGetNode func(id string)
-}
-
-func (g getNodeHookGraph) GetNode(id string) *graph.Node {
-	if g.onGetNode != nil {
-		g.onGetNode(id)
-	}
-	return g.Graph.GetNode(id)
-}
-
 func TestBatchSymbolsPendingProjection_DeferralAndBulkAdmission(t *testing.T) {
 	t.Run("storm_deferral_reports_per_row_pending_and_keeps_surviving_row", func(t *testing.T) {
 		selectedProjectionRegistry(t)
@@ -444,17 +433,28 @@ func TestBatchSymbolsPendingProjection_DeferralAndBulkAdmission(t *testing.T) {
 		})
 		require.False(t, ack.IsError, "%s", resultText(ack))
 
-		base, ok := s.graph.(*graph.Graph)
-		require.True(t, ok)
-		removedFile := false
-		s.graph = getNodeHookGraph{
-			Graph: base,
-			onGetNode: func(id string) {
-				if id == "other.go::Stable" && !removedFile {
-					removedFile = true
-					_ = os.Remove(mainPath)
+		probe := filepath.Join(t.TempDir(), "chmod-probe")
+		require.NoError(t, os.WriteFile(probe, []byte("probe"), 0o600))
+		require.NoError(t, os.Chmod(probe, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(probe, 0o600) })
+		if _, err := os.ReadFile(probe); !errors.Is(err, os.ErrPermission) {
+			t.Skip("fixture requires an account that enforces Unix mode bits")
+		}
+
+		t.Cleanup(func() { _ = os.Chmod(mainPath, 0o600) })
+		var lockedFile atomic.Bool
+		actual := func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+			var err error
+			ctx, err = s.ensureProjected(ctx, []string{"main.go"})
+			if err != nil {
+				return nil, err
+			}
+			if lockedFile.CompareAndSwap(false, true) {
+				if err := os.Chmod(mainPath, 0o000); err != nil {
+					return nil, err
 				}
-			},
+			}
+			return s.handleBatchSymbols(ctx, req)
 		}
 
 		req := mcplib.CallToolRequest{}
@@ -463,10 +463,10 @@ func TestBatchSymbolsPendingProjection_DeferralAndBulkAdmission(t *testing.T) {
 			"ids":    []any{"other.go::Stable", "main.go::Gone"},
 			"format": "json",
 		}
-		res, err := s.handleBatchSymbols(t.Context(), req)
+		res, err := s.wrapToolHandler(actual)(t.Context(), req)
 		require.NoError(t, err)
 		require.False(t, res.IsError, "%s", resultText(res))
-		require.True(t, removedFile)
+		require.True(t, lockedFile.Load())
 
 		resp := extractTextResult(t, res)
 		rows := resp["symbols"].([]any)
@@ -479,7 +479,10 @@ func TestBatchSymbolsPendingProjection_DeferralAndBulkAdmission(t *testing.T) {
 		errored := rows[1].(map[string]any)
 		require.Equal(t, "main.go::Gone", errored["id"])
 		require.NotEmpty(t, errored["error"])
-		require.Equal(t, false, errored["retriable"])
+		require.Equal(t, string(ErrCodeFileViewPending), errored["error_code"])
+		require.Equal(t, true, errored["retriable"])
+		require.Nil(t, errored["reason"])
+		require.Nil(t, errored["suggested_tools"])
 	})
 }
 
