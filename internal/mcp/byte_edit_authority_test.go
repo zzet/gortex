@@ -240,7 +240,7 @@ func testByteEditTargetGuardsAndExcludedShapes(t *testing.T, forceUnavailable bo
 		{name: "braced_route", want: true, fn: func(_ *mcplib.CallToolRequest, a map[string]any, _ *requestFreshness, _ *capabilityRequest) {
 			a["path"] = "app/users/{id}/page.tsx"
 		}},
-		{name: "symbol", want: false, fn: func(req *mcplib.CallToolRequest, _ map[string]any, _ *requestFreshness, _ *capabilityRequest) {
+		{name: "symbol_missing_id", want: false, fn: func(req *mcplib.CallToolRequest, _ map[string]any, _ *requestFreshness, _ *capabilityRequest) {
 			req.Params.Name = "edit_symbol"
 		}},
 		{name: "batch", want: false, fn: func(req *mcplib.CallToolRequest, _ map[string]any, _ *requestFreshness, _ *capabilityRequest) {

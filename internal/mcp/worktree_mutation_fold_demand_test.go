@@ -205,6 +205,7 @@ func TestDefaultWorktreeMutationWaitingForRouteDoesNotBlockRequiredFold(t *testi
 		req.Params.Name, req.Params.Arguments = "edit", map[string]any{
 			"operation": "symbol", "target": map[string]any{"symbol": "repo/edit.go::FoldFirst"},
 			"match": "func FoldFirst() {}", "replacement": "func FoldSecond() {}",
+			"require_complete": true,
 		}
 		result, callErr := tool.Handler(secondCtx, req)
 		if callErr != nil {

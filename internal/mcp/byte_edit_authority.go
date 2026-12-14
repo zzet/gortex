@@ -9,14 +9,16 @@ import (
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 )
 
-// byteEditRequest admits single-file byte edits (edit_file / write_file,
-// including dry-run previews) that operate solely on on-disk target bytes and
-// do not request explicit graph freshness or graph capabilities.
+// byteEditRequest admits single-file byte and symbol edits (edit_file /
+// write_file / edit_symbol, including dry-run previews) that verify their
+// target directly on disk and do not request explicit graph freshness or
+// graph capabilities.
 func (s *Server) byteEditRequest(req *mcp.CallToolRequest, freshness requestFreshness, caps capabilityRequest) (*mcp.CallToolRequest, bool) {
 	if s == nil || s.lifecycle == nil || req == nil || freshness.requireFresh || freshness.hasDeadline || caps.requireComplete {
 		return nil, false
@@ -29,13 +31,48 @@ func (s *Server) byteEditRequest(req *mcp.CallToolRequest, freshness requestFres
 	lowered := *req
 	if isFacadeToolName(req.Params.Name) {
 		spec, ok := s.viewFacadeOperation(req)
-		if !ok || (spec.Legacy != "edit_file" && spec.Legacy != "write_file") {
+		if !ok || (spec.Legacy != "edit_file" && spec.Legacy != "write_file" && spec.Legacy != "edit_symbol") {
 			return nil, false
 		}
 		lowered.Params.Name = spec.Legacy
 		lowered.Params.Arguments = normalizeFacadeArguments(spec, req.GetArguments())
-	} else if req.Params.Name != "edit_file" && req.Params.Name != "write_file" {
+	} else if req.Params.Name != "edit_file" && req.Params.Name != "write_file" && req.Params.Name != "edit_symbol" {
 		return nil, false
+	}
+	if lowered.Params.Name == "edit_symbol" {
+		id, err := lowered.RequireString("id")
+		if err != nil {
+			return nil, false
+		}
+		filePart, localPart, ok := strings.Cut(id, "::")
+		if !ok || filePart == "" || localPart == "" || len(filePart) > 4096 || strings.ContainsAny(filePart, "\x00*?\n\r") {
+			return nil, false
+		}
+		diskFile, _ := splitVirtualSymbolScope(filePart)
+		slash := filepath.ToSlash(diskFile)
+		candidate := slash
+		if !filepath.IsAbs(diskFile) && s.multiIndexer != nil {
+			if prefix := matchedRepoPrefix(s.multiIndexer, slash); prefix != "" {
+				candidate = strings.TrimPrefix(slash, prefix+"/")
+				if candidate == "" {
+					return nil, false
+				}
+			}
+		}
+		if canonicalContractTarget(id) || canonicalContractTarget(candidate+"::"+localPart) {
+			return nil, false
+		}
+		if !filepath.IsAbs(diskFile) && !strings.Contains(candidate, "/") && !strings.Contains(filepath.Base(candidate), ".") && s.detectLanguageForContent(candidate, nil) == "" {
+			return nil, false
+		}
+		old, err := lowered.RequireString("old_source")
+		if err != nil || old == "" {
+			return nil, false
+		}
+		if _, err := lowered.RequireString("new_source"); err != nil {
+			return nil, false
+		}
+		return &lowered, true
 	}
 	path := lowered.GetString("path", "")
 	if path == "" || len(path) > 4096 || strings.ContainsAny(path, "\x00*?\n\r") || strings.Contains(path, "::") {
@@ -155,6 +192,17 @@ func (s *Server) prepareByteEditAuthority(ctx context.Context, req *mcp.CallTool
 			}
 			return ctx, nil, noop, mcp.NewToolResultError(err.Error())
 		}
+		stored, hasEvidence, err := s.materializer.Catalog.GetCheckoutPathEvidence(ctx, control.Checkout.CheckoutID)
+		if err != nil {
+			return ctx, nil, noop, mcp.NewToolResultError(err.Error())
+		}
+		if hasEvidence && stored.RootPathIdentity != "" {
+			ev := gitstate.SamplePathEvidence(root)
+			if !ev.RootExists || (ev.RootIdentity != "" && ev.RootIdentity != stored.RootPathIdentity) {
+				return ctx, nil, noop, mcp.NewToolResultError(fmt.Sprintf(
+					"%s: checkout root was replaced", graphview.CodeViewReadOnly))
+			}
+		}
 		resolved, err := filepath.EvalSymlinks(root)
 		if err != nil {
 			return ctx, nil, noop, mcp.NewToolResultError(err.Error())
@@ -166,18 +214,27 @@ func (s *Server) prepareByteEditAuthority(ctx context.Context, req *mcp.CallTool
 		if snapshot != nil {
 			ctx = withOverlayRequestSnapshot(ctx, snapshot)
 		}
-		abs, _, err := s.resolveFilePath(ctx, lowered.GetString("path", ""))
-		if err == nil {
-			err = guardCheckoutMutationRootPath(root, abs)
-		}
-		if err != nil {
-			view.close()
-			return ctx, nil, noop, mcp.NewToolResultError(err.Error())
+		if lowered.Params.Name != "edit_symbol" {
+			abs, _, err := s.resolveFilePath(ctx, lowered.GetString("path", ""))
+			if err == nil {
+				err = guardCheckoutMutationRootPath(root, abs)
+			}
+			if err != nil {
+				view.close()
+				return ctx, nil, noop, mcp.NewToolResultError(err.Error())
+			}
 		}
 		if graphPending {
 			s.activateSelectedCheckout(control.Checkout.CheckoutID, "source dry-run of an unrouted checkout")
 		}
 		return ctx, view, noop, nil
+	}
+
+	var preverified *preverifiedPhysicalSymbol
+	if lowered.Params.Name == "edit_symbol" {
+		if rawID, idErr := lowered.RequireString("id"); idErr == nil && rawID != "" {
+			preverified = s.preverifyPhysicalEditSymbol(ctx, selector, control, rawID)
+		}
 	}
 
 	mutation, err := s.lifecycle.BeginCheckoutPhysicalMutation(ctx, control.Checkout.CheckoutID, root, control.Checkout.Incarnation)
@@ -202,20 +259,25 @@ func (s *Server) prepareByteEditAuthority(ctx context.Context, req *mcp.CallTool
 	view := newPhysicalSourceView(selector, control, info, resolved, true, false)
 	ctx = withRequestView(ctx, view)
 	ctx = withCheckoutMutation(ctx, mutation, root)
-	// byteEditRequest admits only top-level single-file edit/write shapes.
+	// byteEditRequest admits only top-level single-file edit/write/symbol shapes.
 	checkoutMutationFromContext(ctx).singleFile = true
 	ctx = withCheckoutControl(ctx, control)
 	if snapshot != nil {
 		ctx = withOverlayRequestSnapshot(ctx, snapshot)
 	}
-	abs, _, err := s.resolveFilePath(ctx, lowered.GetString("path", ""))
-	if err == nil {
-		err = guardCheckoutMutationPath(ctx, abs)
+	if lowered.Params.Name != "edit_symbol" {
+		abs, _, err := s.resolveFilePath(ctx, lowered.GetString("path", ""))
+		if err == nil {
+			err = guardCheckoutMutationPath(ctx, abs)
+		}
+		if err != nil {
+			mutation.Close()
+			view.close()
+			return ctx, nil, noop, mcp.NewToolResultError(err.Error())
+		}
 	}
-	if err != nil {
-		mutation.Close()
-		view.close()
-		return ctx, nil, noop, mcp.NewToolResultError(err.Error())
+	if preverified != nil {
+		ctx = withPreverifiedPhysicalSymbol(ctx, preverified)
 	}
 	return ctx, view, mutation.Close, nil
 }

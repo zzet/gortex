@@ -3157,7 +3157,20 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 
 func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	s.noteAcknowledgementParser(ctx, "not_applicable_text_splice")
-	id, err := s.symbolIDArg(ctx, req)
+	physicalView := requestViewFromContext(ctx)
+	if physicalView != nil && physicalView.sourceScope != "file" {
+		physicalView = nil
+	}
+	var (
+		id    string
+		rawID string
+		err   error
+	)
+	if physicalView != nil {
+		rawID, err = req.RequireString("id")
+	} else {
+		id, err = s.symbolIDArg(ctx, req)
+	}
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}
@@ -3184,31 +3197,53 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		return mcp.NewToolResultError("old_source and new_source are identical"), nil
 	}
 
-	node := s.engineFor(ctx).GetSymbol(id)
-	if node == nil {
-		var receipt string
-		var waitErr error
-		node, receipt, waitErr = s.pendingSymbolTarget(ctx, id)
-		if waitErr != nil {
-			return mcp.NewToolResultError(mutationLockError("edit", waitErr)), nil
+	var (
+		node     *graph.Node
+		target   physicalSymbolTarget
+		absPath  string
+		filePath string
+	)
+	if physicalView != nil {
+		var pathErr error
+		target, pathErr = s.resolvePhysicalSymbolPath(ctx, physicalView, rawID)
+		if pathErr != nil {
+			if errors.Is(pathErr, errPhysicalSymbolNotFound) {
+				return mcp.NewToolResultError("symbol not found: " + rawID), nil
+			}
+			return mcp.NewToolResultError(pathErr.Error()), nil
 		}
-		if receipt != "" {
-			return symbolEditPendingResult(id, receipt), nil
+		id = target.canonicalID
+		absPath = target.absPath
+		filePath = target.graphPath
+	} else {
+		node = s.engineFor(ctx).GetSymbol(id)
+		if node == nil {
+			var receipt string
+			var waitErr error
+			node, receipt, waitErr = s.pendingSymbolTarget(ctx, id)
+			if waitErr != nil {
+				return mcp.NewToolResultError(mutationLockError("edit", waitErr)), nil
+			}
+			if receipt != "" {
+				return symbolEditPendingResult(id, receipt), nil
+			}
 		}
-	}
-	if node == nil {
-		return mcp.NewToolResultError("symbol not found: " + id + s.suggestSymbolIDs(ctx, id)), nil
+		if node == nil {
+			return mcp.NewToolResultError("symbol not found: " + id + s.suggestSymbolIDs(ctx, id)), nil
+		}
+
+		if node.StartLine == 0 || node.EndLine == 0 {
+			return mcp.NewToolResultError(externalRefusal(node, id, "symbol has no line range: "+id)), nil
+		}
+
+		// Resolve file path.
+		absPath, err = s.resolveNodePath(ctx, node)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		filePath = node.FilePath
 	}
 
-	if node.StartLine == 0 || node.EndLine == 0 {
-		return mcp.NewToolResultError(externalRefusal(node, id, "symbol has no line range: "+id)), nil
-	}
-
-	// Resolve file path.
-	absPath, err := s.resolveNodePath(ctx, node)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
 	ctx, releaseMutation, lockErr := acquireMutationPath(ctx, absPath)
 	if lockErr != nil {
 		return mcp.NewToolResultError(mutationLockError("edit", lockErr)), nil
@@ -3232,6 +3267,9 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	// content we splice into.
 	content, err := s.readFileWithinRepo(ctx, absPath)
 	if err != nil {
+		if physicalView != nil && errors.Is(err, os.ErrNotExist) {
+			return mcp.NewToolResultError("symbol not found: " + id), nil
+		}
 		return mcp.NewToolResultError(fmt.Sprintf("could not read file: %v", err)), nil
 	}
 	// Refuse before any match attempt: a UTF-16 file's failure mode below
@@ -3239,7 +3277,7 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	// get_symbol_source — which serves the decoded text — a loop with no
 	// exit (#846).
 	if indexer.LooksUTF16Source(content) {
-		return mcp.NewToolResultError(refuseUTF16Edit("edit_symbol", node.FilePath).Error()), nil
+		return mcp.NewToolResultError(refuseUTF16Edit("edit_symbol", filePath).Error()), nil
 	}
 	if baseSHA != "" && gitBlobSHA(content) != baseSHA {
 		return mcp.NewToolResultError(errBaseSHADrift), nil
@@ -3247,21 +3285,47 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	// Before anything is written, so a withheld receipt never leaves a
 	// half-applied edit behind.
 	if evidenceRequested {
-		if err := s.guardMutationEvidenceIntent(s.detectLanguageForPath(ctx, absPath, node.FilePath), node.FilePath, content); err != nil {
+		if err := s.guardMutationEvidenceIntent(s.detectLanguageForPath(ctx, absPath, filePath), filePath, content); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 	}
 
-	start, end, locateErr := s.symbolLinesUnderLock(ctx, node, absPath, content)
-	if locateErr != nil {
-		if receipt := s.pendingLocateReceipt(ctx, node, absPath, locateErr); receipt != "" {
-			return symbolEditPendingResult(id, receipt), nil
+	var start, end int
+	if physicalView != nil {
+		var (
+			verified  physicalSymbolResolution
+			verifyErr error
+		)
+		if pre := preverifiedPhysicalSymbolFromContext(ctx); pre != nil && pre.matches(physicalView, rawID, target, content) {
+			verified = pre.verified
+		} else {
+			verified, verifyErr = s.verifyPhysicalEditSymbol(ctx, physicalView, target, content)
 		}
-		return mcp.NewToolResultError(locateErr.Error()), nil
+		if verifyErr != nil {
+			if errors.Is(verifyErr, errPhysicalSymbolNotFound) {
+				return mcp.NewToolResultError("symbol not found: " + id), nil
+			}
+			return mcp.NewToolResultError(verifyErr.Error()), nil
+		}
+		if verified.pendingResult != nil {
+			return verified.pendingResult, nil
+		}
+		node = verified.node
+		start = verified.startLine
+		end = verified.endLine
+	} else {
+		var locateErr error
+		start, end, locateErr = s.symbolLinesUnderLock(ctx, node, absPath, content)
+		if locateErr != nil {
+			if receipt := s.pendingLocateReceipt(ctx, node, absPath, locateErr); receipt != "" {
+				return symbolEditPendingResult(id, receipt), nil
+			}
+			return mcp.NewToolResultError(locateErr.Error()), nil
+		}
+		resolved := *node
+		resolved.StartLine, resolved.EndLine = start, end
+		node = &resolved
 	}
-	resolved := *node
-	resolved.StartLine, resolved.EndLine = start, end
-	node = &resolved
 	fileStr := string(content)
 	edit, locateErr := locateSymbolEdit(fileStr, start, end, oldSource)
 	if locateErr != nil {
@@ -3288,6 +3352,11 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	newContentBytes := []byte(newContent)
 
 	if dryRun {
+		if physicalView != nil && physicalView.sourceDryRun {
+			if err := s.validateSourceCheckoutIdentity(ctx, physicalView); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+		}
 		// Validate everything but skip the write; return a unified-diff
 		// preview so the caller can review the change before committing.
 		preview := map[string]any{
@@ -3312,7 +3381,14 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	if info, statErr := os.Stat(absPath); statErr == nil {
 		perm = info.Mode().Perm()
 	}
-	commit, writeErr := s.commitFileMutation(ctx, "edit_symbol", mutationID, fingerprint, node.FilePath, absPath, newContentBytes, perm)
+	commit, writeErr := s.commitFileMutation(ctx, "edit_symbol", mutationID, fingerprint, node.FilePath, absPath, newContentBytes, perm, sourceMutationOperation{
+		kind: sourceWrite,
+		beforeImage: targetBeforeImage{
+			mode:        beforeImageSHA,
+			sha:         gitBlobSHA(content),
+			fromBaseSHA: baseSHA != "",
+		},
+	})
 	defer commit.finishResponseWait()
 	if writeErr != nil {
 		if errors.Is(writeErr, errMutationNotApplied) {

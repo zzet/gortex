@@ -66,6 +66,7 @@ func TestFirstEditAfterTheCommittedBasePublishesLands(t *testing.T) {
 			req.Params.Name = "edit_symbol"
 			req.Params.Arguments = map[string]any{
 				"id": "repo/edit.go::New", "old_source": "func New() {}", "new_source": "func AfterThePublication() {}",
+				"require_complete": true,
 			}
 			reqCtx := WithSessionCWD(WithSessionID(ctx, "first-edit-after-base-publish"), fixture.worktree)
 			written, err := fixture.srv.wrapToolHandler(fixture.srv.handleEditSymbol)(reqCtx, req)
