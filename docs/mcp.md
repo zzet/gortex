@@ -856,6 +856,20 @@ otherwise check the first line. `get_symbol` reports the same removal as
 non-error guidance (`condition:"symbol_not_found"`, `recoverable:true`), as it
 does for its plain miss.
 
+`batch_symbols` (and `read` with `operation:"symbols"`) keeps every failure on
+its own row so one missing or pending id never drops the rest of the batch.
+Both a plain miss and a pending-edit removal keep `"error":"symbol not found"`,
+`"error_code":"symbol_not_found"`, and `"retriable":false` (the row already
+carries `"id"`), so clients distinguish a confirmed removal by `"reason"`
+(`"removed by pending edit"`), `"suggested_tools"`
+(`["get_file_summary","search_symbols"]`), and optional `"did_you_mean"`.
+Transient per-row failures set `"retriable":true`: `"error_code":"file_view_pending"`
+(with `"reason":"projection_deferred"`) when that file's view was deferred, and
+`"error_code":"repo_loading"` while bulk query indexes are unavailable. When
+`include_source:true` encounters a deferred file on an existing symbol, that row
+keeps its metadata and sets `"source_state":"pending"` and
+`"source_reason":"external_write"` instead of `"source"`.
+
 CLI verbs (`gortex node`, `gortex call`) start the error message with the line
 `symbol not found: <id>` for both forms, in every output format. The plain
 form may add its ` — did you mean` suffix on that line; the typed form puts its

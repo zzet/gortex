@@ -153,6 +153,22 @@ type StructuredError struct {
 	Data      map[string]any `json:"data,omitempty"`
 }
 
+// RepoNotTrackedError returns the canonical refusal for a client-reported cwd
+// that is outside every tracked repository. Keeping the human-readable message
+// and recovery fields here lets MCP and REST expose the same contract while
+// retaining their transport-specific envelopes.
+func RepoNotTrackedError(cwd string) StructuredError {
+	const recovery = "Use `gortex repos` to list tracked repositories, then reconnect MCP with its working directory inside the intended repository."
+	return StructuredError{
+		ErrorCode: ErrCodeRepoNotTracked,
+		Message:   fmt.Sprintf("repository not tracked: %s. %s", cwd, recovery),
+		Data: map[string]any{
+			"path":       cwd,
+			"suggestion": fmt.Sprintf("%s Alternatively, run `gortex track %s` to include this repo in the shared graph.", recovery, cwd),
+		},
+	}
+}
+
 // NewStructuredErrorResult returns a CallToolResult whose IsError is
 // true and whose single TextContent block is the JSON form of err.
 // Use this from any MCP handler that wants to surface a typed
