@@ -443,14 +443,20 @@ func encodeBatchSymbols(rows []map[string]any, includeSource bool) ([]byte, erro
 	}
 	fields = append(fields, "error")
 	hasErrorMeta := false
+	hasSourceState := false
 	for _, r := range rows {
-		if r["error_code"] != nil || r["reason"] != nil || r["suggested_tools"] != nil || r["did_you_mean"] != nil {
+		if r["error_code"] != nil || r["retriable"] != nil || r["reason"] != nil || r["suggested_tools"] != nil || r["did_you_mean"] != nil {
 			hasErrorMeta = true
-			break
+		}
+		if r["source_state"] != nil || r["source_reason"] != nil {
+			hasSourceState = true
 		}
 	}
 	if hasErrorMeta {
-		fields = append(fields, "error_code", "reason", "suggested_tools", "did_you_mean")
+		fields = append(fields, "error_code", "retriable", "reason", "suggested_tools", "did_you_mean")
+	}
+	if hasSourceState {
+		fields = append(fields, "source_state", "source_reason")
 	}
 	var buf bytes.Buffer
 	enc := newGCX(&buf, "batch_symbols", fields,
@@ -473,9 +479,16 @@ func encodeBatchSymbols(rows []map[string]any, includeSource bool) ([]byte, erro
 		if hasErrorMeta {
 			values = append(values,
 				str(r["error_code"]),
+				str(r["retriable"]),
 				str(r["reason"]),
 				joinStringList(r["suggested_tools"]),
 				joinStringList(r["did_you_mean"]),
+			)
+		}
+		if hasSourceState {
+			values = append(values,
+				str(r["source_state"]),
+				str(r["source_reason"]),
 			)
 		}
 		if err := enc.WriteRow(values...); err != nil {

@@ -1324,6 +1324,7 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 
 	var results []map[string]any
 	var pending []pendingSavings
+	removalCache := make(pendingRemovalProofCache)
 	for _, id := range ids {
 		node := s.engineFor(ctx).GetSymbol(id)
 		// A node outside the session's workspace is reported as a
@@ -1331,33 +1332,50 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 		// stays opaque.
 		if node == nil || !s.nodeInSessionScope(ctx, node) {
 			if s.BulkQueryIndexesUnavailable() {
-				return bulkQueryLoadingError(), nil
-			}
-			if node != nil {
 				results = append(results, map[string]any{
-					"id":    id,
-					"error": "symbol not found",
+					"id":         id,
+					"error":      "Query indexes are being built or repaired; retry in this session without reconnecting or changing tracking.",
+					"error_code": string(ErrCodeRepoLoading),
+					"retriable":  true,
 				})
 				continue
 			}
-			removed, err := s.removedByPendingProjection(ctx, req, id)
+			if node != nil {
+				results = append(results, plainBatchSymbolMissRow(id))
+				continue
+			}
+			removed, err := s.removedByPendingProjectionCached(ctx, req, id, removalCache)
 			if errors.Is(err, errProjectedSourceMoved) {
 				return nil, err
 			}
 			if err != nil {
-				return s.metadataReadError(ctx, req, err), nil
+				row := map[string]any{
+					"id":        id,
+					"error":     err.Error(),
+					"retriable": false,
+				}
+				if errors.Is(err, projectionSuperseded) {
+					row["error_code"] = string(ErrCodeProjectionSuperseded)
+					row["retriable"] = true
+				}
+				results = append(results, row)
+				continue
 			}
 			if removed {
 				results = append(results, s.removedProjectedSymbolRow(ctx, id))
 				continue
 			}
-			if pending := s.pendingSourceMiss(ctx, req, id); pending != nil {
-				return pending, nil
+			if s.isPendingSourceMiss(ctx, req, id) {
+				results = append(results, map[string]any{
+					"id":         id,
+					"error":      "source file view is pending for this read",
+					"error_code": string(ErrCodeFileViewPending),
+					"retriable":  true,
+					"reason":     "projection_deferred",
+				})
+				continue
 			}
-			results = append(results, map[string]any{
-				"id":    id,
-				"error": "symbol not found",
-			})
+			results = append(results, plainBatchSymbolMissRow(id))
 			continue
 		}
 
@@ -1414,6 +1432,10 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 				if err != nil {
 					if errors.Is(err, errProjectedSourceMoved) {
 						return nil, err
+					}
+					if errors.Is(err, errProjectedSourceDeferred) {
+						entry["source_state"] = "pending"
+						entry["source_reason"] = "external_write"
 					}
 				} else {
 					source, fromLine, totalFileChars, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, contextLines)
