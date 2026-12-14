@@ -3254,6 +3254,9 @@ func sliceDiffGroups(groups []diffFileGroup, keepSymbols int) []diffFileGroup {
 }
 
 func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if hint := diffContextTrimHintFromContext(ctx); hint != nil {
+		*hint = diffContextTrimHint{}
+	}
 	scope := req.GetString("scope", "unstaged")
 	baseRef := req.GetString("base_ref", "main")
 	rawCursor := strings.TrimSpace(req.GetString("cursor", ""))
