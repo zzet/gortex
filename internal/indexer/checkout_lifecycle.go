@@ -453,6 +453,9 @@ type CheckoutLifecycle struct {
 	refViewsClosed  bool
 	// refViewRetention bounds how much ref-view payload survives a sweep.
 	refViewRetention RefViewRetention
+	// refViewRetentionPageSize overrides the default 512-row discovery page
+	// size when positive (test seam; 0 uses defaultRefViewRetentionPageSize).
+	refViewRetentionPageSize int
 	// indexBarrier is the promotion's test seam; nil in production.
 	indexBarrier func()
 	// afterRegisterTrack is a test-only scheduling barrier, nil in production:
