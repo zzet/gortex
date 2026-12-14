@@ -72,22 +72,22 @@ func Inspect(home string) InstallState {
 	return state
 }
 
-// UserSettingsEnv returns the value the user-level settings.json sets for an
-// environment variable in its env block, or "" when it sets none. Claude Code
-// passes that block to its hooks, not to the shell doctor runs in.
-func UserSettingsEnv(home, name string) string {
+// UserSettingsEnv looks up a string value in user-level settings.json's env
+// block. The boolean distinguishes an explicitly empty value from an unset
+// or invalid setting.
+func UserSettingsEnv(home, name string) (string, bool) {
 	data, err := os.ReadFile(userSettingsPath(home))
 	if err != nil {
-		return ""
+		return "", false
 	}
 	var settings struct {
 		Env map[string]any `json:"env"`
 	}
 	if json.Unmarshal(data, &settings) != nil {
-		return ""
+		return "", false
 	}
-	value, _ := settings.Env[name].(string)
-	return value
+	value, ok := settings.Env[name].(string)
+	return value, ok
 }
 
 // postToolUseMatcherWatchesNativeTools reports whether a PostToolUse matcher
