@@ -385,8 +385,14 @@ func (j *contractCoreInputJournal) accept(coreErr error) error {
 	}
 	if len(j.begun) == 0 {
 		storage, ok := j.backend.(*contractCoreStorageBackend)
-		if !ok || !storage.hasPendingColdNamespace() {
+		if !ok {
 			return nil
+		}
+		if !storage.hasPendingColdNamespace() {
+			// A pass that began no receipt (a point patch that found the
+			// persisted receipt already matching) may still be the last
+			// mutation of a header a landed, overtaken pass left pending.
+			return storage.acceptSettledPendingHeader(j.ctx)
 		}
 	}
 	if err := j.backend.AcceptBoundaryMutation(j.ctx); err != nil {
