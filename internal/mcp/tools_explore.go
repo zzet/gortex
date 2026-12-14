@@ -7794,6 +7794,24 @@ func exploreArchitecturalStrongCoverage(
 	return covered
 }
 
+// exploreCandidateMatchesTypedAnchorField mirrors localizationMemberSlotGuard's
+// typed-field boundary so concept coverage does not evict a syntactic-anchor
+// KindField before projectExploreTypedAnchorCandidates can prove its owner,
+// consumer, and typed-member call chain.
+func exploreCandidateMatchesTypedAnchorField(anchors []exploreSyntacticAnchor, node *graph.Node) bool {
+	if node == nil || node.Kind != graph.KindField || len(anchors) == 0 {
+		return false
+	}
+	fieldType := exploreTypedAnchorFieldType(node)
+	for _, anchor := range anchors {
+		if exploreSyntacticAnchorMatchesNode(anchor, node) ||
+			(fieldType != "" && exploreSyntacticAnchorMatchesIdentifier(anchor, fieldType)) {
+			return true
+		}
+	}
+	return false
+}
+
 // rerankExploreConceptCoverage corrects the principal weakness of prefix-OR
 // symbol retrieval: one rare identifier can otherwise outrank an implementation
 // whose metadata covers several independent task concepts. Explicit anchors and
@@ -7818,29 +7836,42 @@ func rerankExploreConceptCoverageWithContext(
 		rawTask = query
 	}
 	groups := exploreConceptQueryGroups(query)
+	hasFieldCandidate := false
+	for _, candidate := range candidates {
+		if candidate != nil && candidate.Node != nil && candidate.Node.Kind == graph.KindField {
+			hasFieldCandidate = true
+			break
+		}
+	}
+	var syntacticAnchors []exploreSyntacticAnchor
+	if hasFieldCandidate {
+		syntacticAnchors = exploreSyntacticAnchorsWithIntent(rawTask, intent)
+	}
 	type evidence struct {
-		explicit          bool
-		exactContent      bool
-		ambiguousExact    bool
-		callable          bool
-		generic           bool
-		genericOnly       bool
-		dataDecl          bool
-		testHook          bool
-		leafNameMask      uint64
-		wholeLeafMask     uint64
-		declQualMask      uint64
-		sigDocMask        uint64
-		nonPathMask       uint64
-		pathMask          uint64
-		allMask           uint64
-		overlap           int
-		effDeclOverlap    int
-		effNonPathOverlap int
-		effPathExtra      int
-		effAllOverlap     int
-		contentTerms      float64
-		contentRank       float64
+		explicit           bool
+		exactContent       bool
+		ambiguousExact     bool
+		callable           bool
+		generic            bool
+		genericOnly        bool
+		dataDecl           bool
+		typedAnchorField   bool
+		testHook           bool
+		leafNameMask       uint64
+		wholeLeafMask      uint64
+		declQualMask       uint64
+		sigDocMask         uint64
+		nonPathMask        uint64
+		pathMask           uint64
+		allMask            uint64
+		overlap            int
+		discNonPathOverlap int
+		effDeclOverlap     int
+		effNonPathOverlap  int
+		effPathExtra       int
+		effAllOverlap      int
+		contentTerms       float64
+		contentRank        float64
 	}
 	metrics := make(map[*rerank.Candidate]evidence, len(candidates))
 	var termFrequency [64]int
@@ -7855,10 +7886,11 @@ func rerankExploreConceptCoverageWithContext(
 		metric := evidence{
 			explicit: exploreLocalizationExplicitAnchorWithIntent(query, node, intent) ||
 				(rawTask != query && exploreQueryHasBacktickedTestIdent(rawTask, node)),
-			callable: node.Kind == graph.KindFunction || node.Kind == graph.KindMethod,
-			generic:  exploreDraftGenericCandidate(node, ""),
-			dataDecl: exploreDataDefinitionKind(node.Kind),
-			testHook: exploreIsDemotedTestHook(rawTask, node.Name, intent.test),
+			callable:         node.Kind == graph.KindFunction || node.Kind == graph.KindMethod,
+			generic:          exploreDraftGenericCandidate(node, ""),
+			dataDecl:         exploreDataDefinitionKind(node.Kind),
+			typedAnchorField: len(syntacticAnchors) > 0 && exploreCandidateMatchesTypedAnchorField(syntacticAnchors, node),
+			testHook:         exploreIsDemotedTestHook(rawTask, node.Name, intent.test),
 		}
 		if candidate.Signals != nil {
 			metric.contentTerms = candidate.Signals[exploreContentRecallTermSignal]
@@ -7910,6 +7942,7 @@ func rerankExploreConceptCoverageWithContext(
 		}
 		metric := metrics[candidate]
 		metric.overlap = bits.OnesCount64(metric.allMask & discriminatingMask)
+		metric.discNonPathOverlap = bits.OnesCount64(metric.nonPathMask & discriminatingMask)
 		effDeclMask := exploreConceptEffectiveLeafMask(metric.leafNameMask, metric.wholeLeafMask, effMask) |
 			(metric.declQualMask & effMask)
 		effNonPathMask := effDeclMask | (metric.sigDocMask & effMask)
@@ -8036,9 +8069,9 @@ func rerankExploreConceptCoverageWithContext(
 		switch {
 		case metric.testHook:
 			return -1
-		case !metric.genericOnly && !metric.dataDecl && metric.effDeclOverlap >= 1 && metric.effNonPathOverlap >= 2:
+		case !metric.genericOnly && ((!metric.dataDecl && metric.effDeclOverlap >= 1) || metric.typedAnchorField) && metric.effNonPathOverlap >= 2:
 			return 2
-		case !metric.genericOnly && ((!metric.dataDecl && metric.effAllOverlap >= 1) || metric.effDeclOverlap >= 2):
+		case !metric.genericOnly && (((!metric.dataDecl || metric.typedAnchorField) && metric.effAllOverlap >= 1) || metric.effDeclOverlap >= 2):
 			return 1
 		default:
 			return 0
@@ -8046,13 +8079,18 @@ func rerankExploreConceptCoverageWithContext(
 	}
 	lexicalScore := func(candidate *rerank.Candidate, metric evidence) float64 {
 		score := candidate.Score
-		score += 0.45 * float64(min(metric.effDeclOverlap, 4))
+		declOverlap := metric.effDeclOverlap
+		if metric.typedAnchorField && declOverlap == 0 {
+			declOverlap = 1
+		}
+		score += 0.45 * float64(min(declOverlap, 4))
 		score += 0.15 * float64(min(max(0, metric.effNonPathOverlap-metric.effDeclOverlap), 2))
+		score += 0.35 * float64(min(metric.discNonPathOverlap, 4))
 		score += 0.10 * float64(min(metric.effPathExtra, 2))
 		if clusterCounts != nil && candidate.Node != nil {
 			score += 0.35 * float64(min(clusterCounts[candidate.Node.ID], 3)) / 3.0
 		}
-		if metric.generic || metric.genericOnly || metric.dataDecl {
+		if metric.generic || metric.genericOnly || (metric.dataDecl && !metric.typedAnchorField) {
 			score -= 0.25
 		}
 		return score

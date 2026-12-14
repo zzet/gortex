@@ -1010,6 +1010,84 @@ func TestExploreProseCRUDDeleteAndWindowFrequencyStoreFilter(t *testing.T) {
 	})
 }
 
+func TestRerankExploreConceptCoveragePreservesTypedAnchorField(t *testing.T) {
+	task := "--multiline with --replace causes duplicate output when a match spans multiple lines and printer prints the same match multiple times"
+	strongCallable := &rerank.Candidate{
+		Node: &graph.Node{
+			ID: "src/repeated_match.rs::avoid_printing_same_match_multiple_times", Name: "avoid_printing_same_match_multiple_times",
+			Kind: graph.KindFunction, FilePath: "src/repeated_match.rs",
+		},
+		TextRank: 0, VectorRank: -1, Score: 2.2,
+	}
+	typedAnchorField := &rerank.Candidate{
+		Node: &graph.Node{
+			ID: "src/standard.rs::StandardSink.replacer", Name: "replacer", QualName: "StandardSink.replacer",
+			Kind: graph.KindField, FilePath: "src/standard.rs",
+			Meta: map[string]any{
+				"field_type": "Replacer<DefaultMatcher>",
+				"doc":        "Applies one replacement to a multiline match without duplicate output.",
+			},
+		},
+		TextRank: 5, VectorRank: -1, Score: 1.6,
+	}
+	bareField := &rerank.Candidate{
+		Node: &graph.Node{
+			ID: "src/standard.rs::StandardSink.replacement", Name: "replacement", QualName: "StandardSink.replacement",
+			Kind: graph.KindField, FilePath: "src/standard.rs",
+			Meta: map[string]any{"field_type": "Vec<u8>"},
+		},
+		TextRank: 6, VectorRank: -1, Score: 1.9,
+	}
+	nonAnchorField := &rerank.Candidate{
+		Node: &graph.Node{
+			ID: "src/standard.rs::StandardSink.primary", Name: "primary", QualName: "StandardSink.primary",
+			Kind: graph.KindField, FilePath: "src/standard.rs",
+			Meta: map[string]any{"field_type": "bool", "doc": "Tracks duplicate multiline output match."},
+		},
+		TextRank: 7, VectorRank: -1, Score: 1.9,
+	}
+	// Four helpers share ubiquitous "match" (>50% of the window) plus only one
+	// discriminating concept each.
+	helpers := []*rerank.Candidate{
+		{Node: &graph.Node{ID: "src/line_buffer.rs::match_across_lines", Name: "match_across_lines", Kind: graph.KindFunction, FilePath: "src/line_buffer.rs"}, TextRank: 1, VectorRank: -1, Score: 2.0},
+		{Node: &graph.Node{ID: "src/line_buffer.rs::duplicate_match", Name: "duplicate_match", Kind: graph.KindFunction, FilePath: "src/line_buffer.rs"}, TextRank: 2, VectorRank: -1, Score: 1.9},
+		{Node: &graph.Node{ID: "src/line_buffer.rs::multiline_match", Name: "multiline_match", Kind: graph.KindFunction, FilePath: "src/line_buffer.rs"}, TextRank: 3, VectorRank: -1, Score: 1.85},
+		{Node: &graph.Node{ID: "src/standard.rs::StandardSink.print_match", Name: "print_match", QualName: "StandardSink.print_match", Kind: graph.KindMethod, FilePath: "src/standard.rs"}, TextRank: 4, VectorRank: -1, Score: 1.8},
+	}
+
+	// Four extra single-concept callables bring N=12 (maxFrequency=4) so the
+	// doc concepts (multiline, duplicate, output) stay discriminating (<=N/3)
+	// while "match" remains ubiquitous (>50%), mirroring the Rust e2e window.
+	fillers := []*rerank.Candidate{
+		{Node: &graph.Node{ID: "src/a.rs::match_one", Name: "match_one", Kind: graph.KindFunction, FilePath: "src/a.rs"}, TextRank: 8, VectorRank: -1, Score: 1.5},
+		{Node: &graph.Node{ID: "src/b.rs::match_two", Name: "match_two", Kind: graph.KindFunction, FilePath: "src/b.rs"}, TextRank: 9, VectorRank: -1, Score: 1.4},
+		{Node: &graph.Node{ID: "src/c.rs::match_three", Name: "match_three", Kind: graph.KindFunction, FilePath: "src/c.rs"}, TextRank: 10, VectorRank: -1, Score: 1.3},
+		{Node: &graph.Node{ID: "src/d.rs::replace_bytes", Name: "replace_bytes", Kind: graph.KindFunction, FilePath: "src/d.rs"}, TextRank: 11, VectorRank: -1, Score: 1.2},
+	}
+
+	input := []*rerank.Candidate{
+		strongCallable, helpers[0], helpers[1], helpers[2], helpers[3],
+		typedAnchorField, bareField, nonAnchorField,
+		fillers[0], fillers[1], fillers[2], fillers[3],
+	}
+	ranked := rerankExploreConceptCoverageWithContext(task, shapeExploreQuery(task), input, nil, classifyExploreQueryIntent(task))
+
+	rankOf := func(id string) int {
+		for i, c := range ranked {
+			if c.Node.ID == id {
+				return i
+			}
+		}
+		return -1
+	}
+	require.Equal(t, strongCallable.Node.ID, ranked[0].Node.ID, "multi-discriminating callable must still lead")
+	require.Equal(t, typedAnchorField.Node.ID, ranked[1].Node.ID, "typed-anchor field with multi-concept discriminating doc must outrank 1-discriminating-concept helpers")
+	for _, helper := range helpers {
+		require.Less(t, rankOf(helper.Node.ID), rankOf(nonAnchorField.Node.ID), "non-anchor field must stay demoted below callables (%s)", helper.Node.ID)
+		require.Less(t, rankOf(helper.Node.ID), rankOf(bareField.Node.ID), "undocumented typed-anchor field must stay demoted below callables (%s)", helper.Node.ID)
+	}
+}
+
 func BenchmarkRerankExploreConceptCoverage80(b *testing.B) {
 	candidates := make([]*rerank.Candidate, 80)
 	for i := range candidates {
