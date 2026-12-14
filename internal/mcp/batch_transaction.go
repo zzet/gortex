@@ -1342,18 +1342,10 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 			receipt.Results[i].Status = "applied"
 		}
 		receipt.Summary = batchSummary(receipt.Results)
-		receipt.Status, receipt.DiskStatus, receipt.GraphStatus = "committed", "committed", "stale"
-		receipt.Error = fmt.Sprintf(
+		msg := fmt.Sprintf(
 			"batch applied to disk (disk_status=committed, transaction_id=%s), but its exclusive file lock was forcibly released so post-write follow-up (projections and graph refresh) was abandoned: %v",
 			receipt.TransactionID, forcedErr,
 		)
-		state.publish(receipt, false)
-		if persistErr := s.persistBatchManifest(receipt); persistErr != nil {
-			receipt.Error = receipt.Error + "; terminal journal update failed: " + persistErr.Error()
-		}
-		for _, observation := range fileObservations {
-			s.finishBatchFileObservation(observation, receipt)
-		}
 		for _, plan := range plans {
 			session := s.sessionFor(ctx)
 			session.recordModified(plan.file)
@@ -1364,11 +1356,11 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 				session.recordSymbol(plan.edit.SymbolID)
 			}
 		}
-		captureBatchHandoff(evidence, receipt, buffers)
 		release()
 		release = nil
-		state.publish(receipt, true)
-		return state.snapshot(), nil
+		finished := s.finishBatchTransaction(state, receipt, "committed", "committed", "untracked", msg)
+		captureBatchHandoff(evidence, finished, buffers)
+		return finished, nil
 	}
 
 	for i := range receipt.Results {

@@ -573,12 +573,13 @@ func TestMutationLockBatchPostWriteForcedReleaseReportsAbandonedFollowup(t *test
 		}
 		defer func() { s.batchWriteOverride = nil }()
 
+		edits := []batchEditItem{
+			{Op: "edit_file", Path: alpha, OldString: "func Alpha() {}", NewString: "func Alpha() { _ = 1 }"},
+			{Op: "edit_file", Path: beta, OldString: "func Beta() {}", NewString: "func Beta() { _ = 2 }"},
+		}
 		batchDone := make(chan batchTransactionReceipt, 1)
 		go func() {
-			receipt, err := s.runBatchTransaction(context.Background(), []batchEditItem{
-				{Op: "edit_file", Path: alpha, OldString: "func Alpha() {}", NewString: "func Alpha() { _ = 1 }"},
-				{Op: "edit_file", Path: beta, OldString: "func Beta() {}", NewString: "func Beta() { _ = 2 }"},
-			}, "txn-post-1")
+			receipt, err := s.runBatchTransaction(context.Background(), edits, "txn-post-1")
 			require.NoError(t, err)
 			batchDone <- receipt
 		}()
@@ -591,7 +592,8 @@ func TestMutationLockBatchPostWriteForcedReleaseReportsAbandonedFollowup(t *test
 		receipt := <-batchDone
 		require.Equal(t, "committed", receipt.Status)
 		require.Equal(t, "committed", receipt.DiskStatus)
-		require.Equal(t, "stale", receipt.GraphStatus)
+		require.Equal(t, "untracked", receipt.GraphStatus)
+		require.NotNil(t, receipt.CompletedAt)
 		require.Contains(t, receipt.Error, "applied to disk")
 		require.Contains(t, receipt.Error, "disk_status=committed")
 		require.Contains(t, receipt.Error, "forcibly released")
@@ -603,6 +605,35 @@ func TestMutationLockBatchPostWriteForcedReleaseReportsAbandonedFollowup(t *test
 		betaAfter, err := os.ReadFile(beta)
 		require.NoError(t, err)
 		require.Contains(t, string(betaAfter), "_ = 2")
+
+		// Backups must have been cleaned up by finishBatchTransaction.
+		require.NotEmpty(t, receipt.Files)
+		txnDir := batchTransactionDir(receipt.TransactionID)
+		for _, f := range receipt.Files {
+			if f.Backup != "" {
+				_, statErr := os.Stat(filepath.Join(txnDir, f.Backup))
+				require.ErrorIs(t, statErr, os.ErrNotExist, "backup %s must be cleaned up", f.Backup)
+			}
+		}
+
+		// Replaying the same transaction_id must recover the untracked graph
+		// publication without repeating writes.
+		s.batchWriteOverride = func(path string, _ []byte, _ os.FileMode) error {
+			t.Fatalf("replay must not rewrite %s", path)
+			return nil
+		}
+		replayed, err := s.runBatchTransaction(context.Background(), edits, "txn-post-1")
+		require.NoError(t, err)
+		require.Equal(t, "committed", replayed.Status)
+		require.Equal(t, "committed", replayed.DiskStatus)
+		require.NotEqual(t, "untracked", replayed.GraphStatus)
+		synctest.Wait()
+		settled, err := s.batchTransactionStatus(context.Background(), "txn-post-1")
+		require.NoError(t, err)
+		require.Equal(t, "fresh", settled.GraphStatus)
+		for _, res := range settled.Results {
+			require.True(t, res.Reindexed, "replayed file %s must be reindexed", res.FilePath)
+		}
 	})
 	require.Equal(t, 0, mutationRefs(alpha))
 	require.Equal(t, 0, mutationRefs(beta))

@@ -749,11 +749,16 @@ func TestRenameStopsWritingOnceCancelled(t *testing.T) {
 	require.NoError(t, err)
 	defer releasePaths()
 	results := s.commitRenameWrites(heldCtx, writes, releasePaths)
-	require.Len(t, results, 2, "the rename must stop instead of attempting every remaining file")
+	require.Len(t, results, 3, "the rename must report every file, with unattempted files marked not_applied")
 	require.Equal(t, "applied", results[0]["status"])
 	require.Equal(t, mutationDiskCommitted, results[0]["disk_status"])
 	require.Equal(t, "failed", results[1]["status"])
 	require.Equal(t, mutationDiskNotApplied, results[1]["disk_status"])
+	require.Equal(t, "not_applied", results[2]["status"])
+	require.Equal(t, mutationDiskNotApplied, results[2]["disk_status"])
+	require.Equal(t, 0, results[2]["bytes_written"])
+	_, hasReceipt := results[2]["mutation_receipt"]
+	require.False(t, hasReceipt, "unattempted file must not mint a commit receipt")
 
 	first, err := os.ReadFile(writes[0].AbsPath)
 	require.NoError(t, err)
