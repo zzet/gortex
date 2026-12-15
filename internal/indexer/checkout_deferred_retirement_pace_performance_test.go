@@ -150,11 +150,11 @@ func paceRun(t *testing.T, retire bool) paceResult {
 				return
 			case <-ticker.C:
 			}
-			rows, err := f.catalog.ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{})
+			backlog, err := l.RetirementBacklog(ctx)
 			if err != nil {
 				continue
 			}
-			s := paceSample{at: time.Now(), backlog: l.retirementBacklogFrom(rows, time.Now())}
+			s := paceSample{at: time.Now(), backlog: backlog}
 			s.retiring = s.backlog.Retiring
 			smu.Lock()
 			samples = append(samples, s)

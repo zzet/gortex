@@ -2,15 +2,25 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/reconcile"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -57,10 +67,15 @@ func newRetentionFixture(t *testing.T, bounds RefViewRetention) *retentionFixtur
 // and records its payload size itself, which is the size the byte bound reads.
 func (f *retentionFixture) publishGeneration(layerID string) int64 {
 	f.t.Helper()
+	return f.publishGenerationInGraph(retentionGraphID, layerID)
+}
+
+func (f *retentionFixture) publishGenerationInGraph(graphID, layerID string) int64 {
+	f.t.Helper()
 	ctx := context.Background()
 	generationID, handle, err := f.store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{
 		OwnerKind:      refViewOwnerKind,
-		GraphID:        retentionGraphID,
+		GraphID:        graphID,
 		LayerID:        layerID,
 		GenerationKind: CommitLayerGenerationKind,
 		TreeOID:        "tree-" + layerID,
@@ -124,10 +139,20 @@ func (f *retentionFixture) graphBytes() int64 {
 // serve points a ref view at a generation with a given last-selection time.
 func (f *retentionFixture) serve(refViewID string, generationID int64, selected time.Time) {
 	f.t.Helper()
+	f.serveInGraph(retentionGraphID, refViewID, generationID, selected)
+}
+
+func (f *retentionFixture) serveInGraph(graphID, refViewID string, generationID int64, selected time.Time) {
+	f.t.Helper()
+	f.serveInGraphAtEpoch(graphID, refViewID, generationID, selected, 0)
+}
+
+func (f *retentionFixture) serveInGraphAtEpoch(graphID, refViewID string, generationID int64, selected time.Time, routeEpoch int64) {
+	f.t.Helper()
 	ctx := context.Background()
 	if err := f.catalog.UpsertRefView(ctx, store_sqlite.RefView{
 		RefViewID:               refViewID,
-		GraphID:                 retentionGraphID,
+		GraphID:                 graphID,
 		SelectorKind:            "git_ref",
 		SelectorValue:           "refs/heads/" + refViewID,
 		EnrichmentProfile:       defaultEnrichmentProfile,
@@ -136,6 +161,7 @@ func (f *retentionFixture) serve(refViewID string, generationID int64, selected 
 		ActiveTree:              "tree-" + refViewID,
 		DesiredBuildFingerprint: "fp-" + refViewID,
 		ActiveBuildFingerprint:  "fp-" + refViewID,
+		RouteEpoch:              routeEpoch,
 		State:                   store_sqlite.RefViewReady,
 		ExactView:               true,
 		LastResolved:            selected.Unix(),
@@ -147,8 +173,13 @@ func (f *retentionFixture) serve(refViewID string, generationID int64, selected 
 
 func (f *retentionFixture) liveGenerations() map[int64]bool {
 	f.t.Helper()
+	return f.liveGenerationsInGraph(retentionGraphID)
+}
+
+func (f *retentionFixture) liveGenerationsInGraph(graphID string) map[int64]bool {
+	f.t.Helper()
 	rows, err := f.catalog.ListViewGenerations(context.Background(), store_sqlite.ViewGenerationFilter{
-		GraphID: retentionGraphID,
+		GraphID: graphID,
 	})
 	if err != nil {
 		f.t.Fatalf("ListViewGenerations: %v", err)
@@ -166,37 +197,42 @@ func (f *retentionFixture) liveGenerations() map[int64]bool {
 // however far over the cap the graph is.
 func TestRefViewRetentionEvictsLeastRecentlySelected(t *testing.T) {
 	const limit = 3
-	f := newRetentionFixture(t, RefViewRetention{
-		RetainInactive:       24 * time.Hour,
-		MaxCachedGenerations: limit,
-	})
+	for _, pageSize := range []int{0, 2} {
+		t.Run(fmt.Sprintf("pageSize=%d", pageSize), func(t *testing.T) {
+			f := newRetentionFixture(t, RefViewRetention{
+				RetainInactive:       24 * time.Hour,
+				MaxCachedGenerations: limit,
+			})
+			f.lifecycle.refViewRetentionPageSize = pageSize
 
-	// One view actively serving, selected a moment ago.
-	served := f.publishGeneration("served")
-	f.serve("served", served, f.now.Add(-time.Minute))
+			// One view actively serving, selected a moment ago.
+			served := f.publishGeneration("served")
+			f.serve("served", served, f.now.Add(-time.Minute))
 
-	// limit + 2 generations nothing points at any more — what a graph
-	// accumulates as the branches it was asked about move on.
-	ids := make([]int64, 0, limit+2)
-	for i := range limit + 2 {
-		f.now = f.now.Add(time.Minute)
-		ids = append(ids, f.publishGeneration(fmt.Sprintf("stranded%d", i)))
-	}
+			// limit + 2 generations nothing points at any more — what a graph
+			// accumulates as the branches it was asked about move on.
+			ids := make([]int64, 0, limit+2)
+			for i := range limit + 2 {
+				f.now = f.now.Add(time.Minute)
+				ids = append(ids, f.publishGeneration(fmt.Sprintf("stranded%d", i)))
+			}
 
-	// The graph holds 1 + limit + 2 generations, so three have to go.
-	if retired := f.lifecycle.sweepRefViewRetention(context.Background()); retired != 3 {
-		t.Fatalf("the sweep retired %d generations, want the 3 over the cap of %d", retired, limit)
-	}
-	live := f.liveGenerations()
-	if !live[served] {
-		t.Error("the generation a recently selected view is serving was evicted")
-	}
-	for i, generationID := range ids {
-		want := i >= 3
-		if live[generationID] != want {
-			t.Errorf("generation %d (publish rank %d) live=%v, want %v",
-				generationID, i, live[generationID], want)
-		}
+			// The graph holds 1 + limit + 2 generations, so three have to go.
+			if retired := f.lifecycle.sweepRefViewRetention(context.Background()); retired != 3 {
+				t.Fatalf("the sweep retired %d generations, want the 3 over the cap of %d", retired, limit)
+			}
+			live := f.liveGenerations()
+			if !live[served] {
+				t.Error("the generation a recently selected view is serving was evicted")
+			}
+			for i, generationID := range ids {
+				want := i >= 3
+				if live[generationID] != want {
+					t.Errorf("generation %d (publish rank %d) live=%v, want %v",
+						generationID, i, live[generationID], want)
+				}
+			}
+		})
 	}
 }
 
@@ -284,36 +320,41 @@ func TestRefViewRetentionNeverEvictsALeasedGeneration(t *testing.T) {
 // sizes the publishes actually recorded: over budget, the least recently
 // selected generation goes even though the count and the window have room.
 func TestRefViewRetentionHonoursTheByteBudget(t *testing.T) {
-	f := newRetentionFixture(t, RefViewRetention{
-		RetainInactive:       24 * time.Hour,
-		MaxCachedGenerations: 100,
-	})
-	served := f.publishGeneration("served")
-	f.serve("served", served, f.now.Add(-time.Minute))
-	oldest := f.publishGeneration("oldest")
-	f.now = f.now.Add(time.Minute)
-	newest := f.publishGeneration("newest")
+	for _, pageSize := range []int{0, 2} {
+		t.Run(fmt.Sprintf("pageSize=%d", pageSize), func(t *testing.T) {
+			f := newRetentionFixture(t, RefViewRetention{
+				RetainInactive:       24 * time.Hour,
+				MaxCachedGenerations: 100,
+			})
+			f.lifecycle.refViewRetentionPageSize = pageSize
+			served := f.publishGeneration("served")
+			f.serve("served", served, f.now.Add(-time.Minute))
+			oldest := f.publishGeneration("oldest")
+			f.now = f.now.Add(time.Minute)
+			newest := f.publishGeneration("newest")
 
-	total := f.graphBytes()
-	if total <= 0 {
-		t.Fatalf("the publishes recorded no payload size (%d); the byte bound has nothing to read", total)
-	}
-	// A budget one byte under what the graph holds: exactly one generation has
-	// to go, and it must be the least recently selected one.
-	f.lifecycle.refViewRetention.MaxBytesPerGraph = total - 1
+			total := f.graphBytes()
+			if total <= 0 {
+				t.Fatalf("the publishes recorded no payload size (%d); the byte bound has nothing to read", total)
+			}
+			// A budget one byte under what the graph holds: exactly one generation has
+			// to go, and it must be the least recently selected one.
+			f.lifecycle.refViewRetention.MaxBytesPerGraph = total - 1
 
-	if retired := f.lifecycle.sweepRefViewRetention(context.Background()); retired != 1 {
-		t.Fatalf("the sweep retired %d generations, want the one over the budget", retired)
-	}
-	live := f.liveGenerations()
-	if live[oldest] {
-		t.Error("the oldest inactive generation survived the byte budget")
-	}
-	if !live[newest] {
-		t.Error("the newest inactive generation was evicted first")
-	}
-	if !live[served] {
-		t.Error("the byte budget evicted a generation a recently selected view is serving")
+			if retired := f.lifecycle.sweepRefViewRetention(context.Background()); retired != 1 {
+				t.Fatalf("the sweep retired %d generations, want the one over the budget", retired)
+			}
+			live := f.liveGenerations()
+			if live[oldest] {
+				t.Error("the oldest inactive generation survived the byte budget")
+			}
+			if !live[newest] {
+				t.Error("the newest inactive generation was evicted first")
+			}
+			if !live[served] {
+				t.Error("the byte budget evicted a generation a recently selected view is serving")
+			}
+		})
 	}
 }
 
@@ -325,6 +366,7 @@ func TestRefViewRetentionHonoursTheByteBudget(t *testing.T) {
 // candidate scan, and only a building generation past the liveness window —
 // one no builder is left behind — is collected.
 func TestRefViewRetentionKeepsAnInFlightBuild(t *testing.T) {
+	ctx := context.Background()
 	f := newRetentionFixture(t, RefViewRetention{
 		RetainInactive:       time.Hour,
 		MaxCachedGenerations: 1,
@@ -335,14 +377,43 @@ func TestRefViewRetentionKeepsAnInFlightBuild(t *testing.T) {
 	// The graph is at its cap already, which is exactly when the candidate
 	// loop starts handing generations to the retire.
 	inFlight := f.beginGeneration("inflight", f.now)
+	flightActive := f.beginGeneration("inflight-old", f.now.Add(-2*refViewBuildLiveness))
+	flight, leader, ready, err := f.store.JoinPayloadBuildFlight(ctx, flightActive, false)
+	if err != nil || !leader || ready {
+		t.Fatalf("JoinPayloadBuildFlight: leader=%v ready=%v err=%v", leader, ready, err)
+	}
+	defer flight.Complete(nil)
 	crashed := f.beginGeneration("crashed", f.now.Add(-2*refViewBuildLiveness))
 
-	if retired := f.lifecycle.sweepRefViewRetention(context.Background()); retired != 1 {
+	inventories, err := f.lifecycle.collectRefViewInventory(ctx)
+	if err != nil {
+		t.Fatalf("collectRefViewInventory: %v", err)
+	}
+	seen := map[int64]bool{}
+	for _, inv := range inventories {
+		for _, entry := range inv.entries {
+			seen[entry.generationID] = true
+		}
+	}
+	if seen[inFlight] {
+		t.Errorf("recent in-flight generation %d leaked into collectRefViewInventory", inFlight)
+	}
+	if seen[flightActive] {
+		t.Errorf("active-flight generation %d leaked into collectRefViewInventory", flightActive)
+	}
+	if !seen[served] || !seen[crashed] {
+		t.Fatalf("inventory missing expected entries: seen=%v want served=%d crashed=%d", seen, served, crashed)
+	}
+
+	if retired := f.lifecycle.sweepRefViewRetention(ctx); retired != 1 {
 		t.Fatalf("the sweep retired %d generations, want only the abandoned build's", retired)
 	}
 	live := f.liveGenerations()
 	if !live[inFlight] {
 		t.Error("the sweep collected a build that was still writing its payload")
+	}
+	if !live[flightActive] {
+		t.Error("the sweep collected a build with an active build flight")
 	}
 	if live[crashed] {
 		t.Error("the payload of a build nothing is running survived the sweep")
@@ -350,12 +421,14 @@ func TestRefViewRetentionKeepsAnInFlightBuild(t *testing.T) {
 	if !live[served] {
 		t.Error("the generation a recently selected view is serving was evicted")
 	}
-	row, found, err := f.catalog.GetViewGeneration(context.Background(), inFlight)
-	if err != nil || !found {
-		t.Fatalf("read the in-flight generation: found=%v err=%v", found, err)
-	}
-	if row.State != store_sqlite.ViewGenerationBuilding {
-		t.Errorf("the in-flight generation is %s, want it left building", row.State)
+	for _, id := range []int64{inFlight, flightActive} {
+		row, found, err := f.catalog.GetViewGeneration(ctx, id)
+		if err != nil || !found {
+			t.Fatalf("read the in-flight generation %d: found=%v err=%v", id, found, err)
+		}
+		if row.State != store_sqlite.ViewGenerationBuilding {
+			t.Errorf("in-flight generation %d is %s, want it left building", id, row.State)
+		}
 	}
 }
 
@@ -445,13 +518,16 @@ func TestQueueRefViewRetirementRejectsStalePointerCandidate(t *testing.T) {
 	replacement := f.publishGeneration("replacement")
 	f.serve("moving-ref", replacement, f.now)
 
-	queued := f.lifecycle.queueRefViewRetirement(context.Background(), retentionGraphID, refViewCandidate{
+	released := f.lifecycle.releaseRefViewCandidate(context.Background(), retentionGraphID, refViewCandidate{
 		generationID: oldGeneration,
+		state:        store_sqlite.ViewGenerationReady,
 		refViewID:    "moving-ref",
+		routeEpoch:   0,
+		lastSelected: f.now.Unix(),
 		reason:       viewmetrics.EvictedStale,
-	}, store_sqlite.ViewGenerationReady)
-	if queued {
-		t.Fatal("stale ref-view candidate was queued")
+	})
+	if released {
+		t.Fatal("stale ref-view candidate was released")
 	}
 	view, found, err := f.catalog.GetRefView(context.Background(), "moving-ref")
 	if err != nil || !found {
@@ -467,26 +543,47 @@ func TestQueueRefViewRetirementRejectsStalePointerCandidate(t *testing.T) {
 }
 
 func TestReleaseRefViewGenerationRollsBackForNonReadyGeneration(t *testing.T) {
+	ctx := context.Background()
 	f := newRetentionFixture(t, RefViewRetention{})
 	generationID := f.publishGeneration("already-superseded")
-	if err := f.store.MarkPayloadGenerationSuperseded(context.Background(), generationID); err != nil {
+	if err := f.store.MarkPayloadGenerationSuperseded(ctx, generationID); err != nil {
 		t.Fatalf("mark generation superseded: %v", err)
 	}
 	f.serve("superseded-ref", generationID, f.now)
 
-	released, err := f.catalog.ReleaseRefViewGeneration(
-		context.Background(), "superseded-ref", generationID,
-	)
+	req := store_sqlite.ReleaseRefViewGenerationRequest{
+		RefViewID:               "superseded-ref",
+		GenerationID:            generationID,
+		ExpectedRouteEpoch:      0,
+		ExpectedLastSelected:    f.now.Unix(),
+		ActiveBuildSince:        f.now.Add(-refViewBuildLiveness).Unix(),
+		ExpectedGenerationState: store_sqlite.ViewGenerationReady,
+	}
+	released, err := f.catalog.ReleaseRefViewGeneration(ctx, req)
 	if err == nil {
 		t.Fatal("release of non-ready generation returned no error")
 	}
 	if released {
 		t.Fatal("non-ready generation was reported released")
 	}
-	view, found, err := f.catalog.GetRefView(context.Background(), "superseded-ref")
+	view, found, err := f.catalog.GetRefView(ctx, "superseded-ref")
 	if err != nil || !found || view.ActiveGenerationID != generationID {
 		t.Fatalf("rollback lost ref pointer: found=%v active=%d err=%v",
 			found, view.ActiveGenerationID, err)
+	}
+
+	// Explicitly observed superseded state releases cleanly without an idle write.
+	req.ExpectedGenerationState = store_sqlite.ViewGenerationSuperseded
+	released, err = f.catalog.ReleaseRefViewGeneration(ctx, req)
+	if err != nil || !released {
+		t.Fatalf("release of observed superseded generation = (%v, %v), want (true, <nil>)", released, err)
+	}
+	if _, found, err := f.catalog.GetRefView(ctx, "superseded-ref"); err != nil || found {
+		t.Fatalf("superseded ref pointer survived release: found=%v err=%v", found, err)
+	}
+	row, found, err := f.catalog.GetViewGeneration(ctx, generationID)
+	if err != nil || !found || row.State != store_sqlite.ViewGenerationSuperseded {
+		t.Fatalf("superseded generation state = %s (found=%v err=%v), want superseded", row.State, found, err)
 	}
 }
 
@@ -496,12 +593,13 @@ func TestQueueUnpointedCandidateDoesNotSupersedeNewlyPointedGeneration(t *testin
 	generationID := f.publishGeneration("newly-pointed")
 	f.serve("new-pointer", generationID, f.now)
 
-	queued := f.lifecycle.queueRefViewRetirement(context.Background(), retentionGraphID, refViewCandidate{
+	released := f.lifecycle.releaseRefViewCandidate(context.Background(), retentionGraphID, refViewCandidate{
 		generationID: generationID,
+		state:        store_sqlite.ViewGenerationReady,
 		reason:       viewmetrics.EvictedStale,
-	}, store_sqlite.ViewGenerationReady)
-	if queued {
-		t.Fatal("unpointed candidate was queued after a ref began serving it")
+	})
+	if released {
+		t.Fatal("unpointed candidate was released after a ref began serving it")
 	}
 	row, found, err := f.catalog.GetViewGeneration(context.Background(), generationID)
 	if err != nil || !found || row.State != store_sqlite.ViewGenerationReady {
@@ -537,4 +635,737 @@ func TestQueueUnpointedRefViewRetirementPersistsBeforeQueue(t *testing.T) {
 	if !queued {
 		t.Fatal("durably superseded generation was not queued")
 	}
+}
+
+func TestRefViewRetentionPagedDiscoveryBothJanitorsAndCrossGraphIsolation(t *testing.T) {
+	const (
+		graphA = "graph-a"
+		graphB = "graph-b"
+	)
+	for _, mode := range []string{"sync", "deferred"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			f := newRetentionFixture(t, RefViewRetention{
+				RetainInactive:       time.Hour,
+				MaxCachedGenerations: 3,
+			})
+			f.lifecycle.refViewRetentionPageSize = 2
+			f.lifecycle.owed = map[int64]struct{}{}
+			f.lifecycle.coordinators = map[string]*CheckoutCoordinator{}
+
+			// Page 3 (oldest): eligible pointed generation on Graph A with nonzero RouteEpoch.
+			oldA := f.publishGenerationInGraph(graphA, "old-a")
+			staleTime := f.now.Add(-8 * time.Hour)
+			if err := f.catalog.UpsertRefView(ctx, store_sqlite.RefView{
+				RefViewID:               "old-a",
+				GraphID:                 graphA,
+				SelectorKind:            "git_ref",
+				SelectorValue:           "refs/heads/old-a",
+				EnrichmentProfile:       defaultEnrichmentProfile,
+				DesiredTree:             "tree-old-a",
+				ActiveGenerationID:      oldA,
+				ActiveTree:              "tree-old-a",
+				DesiredBuildFingerprint: "fp-old-a",
+				ActiveBuildFingerprint:  "fp-old-a",
+				RouteEpoch:              5,
+				State:                   store_sqlite.RefViewReady,
+				ExactView:               true,
+				LastResolved:            staleTime.Unix(),
+				LastSelected:            staleTime.Unix(),
+			}); err != nil {
+				t.Fatalf("UpsertRefView(old-a): %v", err)
+			}
+
+			// Page 2: unpointed, recent, in-budget control generation on Graph B.
+			controlB := f.publishGenerationInGraph(graphB, "control-b")
+
+			// Pages 1–2 (newest): full page+ of protected newer generations on Graph A.
+			freshA := make([]int64, 3)
+			for i := range freshA {
+				name := fmt.Sprintf("fresh-a-%d", i)
+				freshA[i] = f.publishGenerationInGraph(graphA, name)
+				f.serveInGraph(graphA, name, freshA[i], f.now.Add(-time.Minute))
+			}
+
+			// Directly verify collectRefViewInventory exposes complete per-graph
+			// entries (including unpointed ready rows and nonzero routeEpoch) before TTL.
+			inventories, err := f.lifecycle.collectRefViewInventory(ctx)
+			if err != nil {
+				t.Fatalf("collectRefViewInventory: %v", err)
+			}
+			if len(inventories) != 2 || inventories[0].graphID != graphA || inventories[1].graphID != graphB {
+				t.Fatalf("inventories = %+v, want [%s, %s]", inventories, graphA, graphB)
+			}
+			var sawOldA bool
+			for _, e := range inventories[0].entries {
+				if e.generationID == oldA && e.refViewID == "old-a" && e.routeEpoch == 5 {
+					sawOldA = true
+				}
+			}
+			if !sawOldA {
+				t.Fatalf("graph-a inventory missing old-a with routeEpoch=5: %+v", inventories[0].entries)
+			}
+			if len(inventories[1].entries) != 1 ||
+				inventories[1].entries[0].generationID != controlB ||
+				inventories[1].entries[0].refViewID != "" ||
+				inventories[1].entries[0].state != store_sqlite.ViewGenerationReady {
+				t.Fatalf("graph-b inventory = %+v, want unpointed ready controlB=%d", inventories[1].entries, controlB)
+			}
+
+			if mode == "sync" {
+				if retired := f.lifecycle.sweepRefViewRetention(ctx); retired != 1 {
+					t.Fatalf("sweepRefViewRetention retired %d, want 1", retired)
+				}
+				if _, found, err := f.catalog.GetRefView(ctx, "old-a"); err != nil || found {
+					t.Fatalf("old-a pointer survived sync sweep: found=%v err=%v", found, err)
+				}
+				liveA := f.liveGenerationsInGraph(graphA)
+				if liveA[oldA] {
+					t.Fatalf("oldA=%d survived sync sweep", oldA)
+				}
+				for _, id := range freshA {
+					if !liveA[id] {
+						t.Errorf("protected freshA=%d evicted", id)
+					}
+				}
+				if !f.liveGenerationsInGraph(graphB)[controlB] {
+					t.Errorf("graph-b controlB=%d was evicted by graph-a pressure", controlB)
+				}
+				if retired := f.lifecycle.sweepRefViewRetention(ctx); retired != 0 {
+					t.Fatalf("second sync sweep retired %d, want 0", retired)
+				}
+				return
+			}
+
+			// Deferred mode: verify durable pointer release, superseded state, and
+			// owedRetirementSet membership immediately before SweepDeferredRetirements.
+			f.lifecycle.queueRefViewRetirements(ctx)
+			if _, found, err := f.catalog.GetRefView(ctx, "old-a"); err != nil || found {
+				t.Fatalf("old-a pointer survived deferred queue: found=%v err=%v", found, err)
+			}
+			rowA, found, err := f.catalog.GetViewGeneration(ctx, oldA)
+			if err != nil || !found || rowA.State != store_sqlite.ViewGenerationSuperseded {
+				t.Fatalf("oldA state = %s (found=%v err=%v), want superseded", rowA.State, found, err)
+			}
+			owed := f.lifecycle.owedRetirementSet()
+			if len(owed) != 1 {
+				t.Fatalf("owedRetirementSet = %v, want only oldA=%d", owed, oldA)
+			}
+			if _, ok := owed[oldA]; !ok {
+				t.Fatalf("oldA=%d missing from owedRetirementSet=%v", oldA, owed)
+			}
+			rowB, found, err := f.catalog.GetViewGeneration(ctx, controlB)
+			if err != nil || !found || rowB.State != store_sqlite.ViewGenerationReady {
+				t.Fatalf("controlB mutated: state=%s found=%v err=%v", rowB.State, found, err)
+			}
+			for _, id := range freshA {
+				row, found, err := f.catalog.GetViewGeneration(ctx, id)
+				if err != nil || !found || row.State != store_sqlite.ViewGenerationReady {
+					t.Errorf("freshA=%d mutated: state=%s found=%v err=%v", id, row.State, found, err)
+				}
+			}
+			// Subsequent pass must not evict any additional generation.
+			f.lifecycle.queueRefViewRetirements(ctx)
+			owed2 := f.lifecycle.owedRetirementSet()
+			if len(owed2) != 1 {
+				t.Fatalf("second deferred pass queued extra generations: %v", owed2)
+			}
+		})
+	}
+}
+
+func TestRefViewRetentionExactPageMultipleNewerInsertAndCancel(t *testing.T) {
+	ctx := context.Background()
+	f := newRetentionFixture(t, RefViewRetention{
+		RetainInactive:       time.Hour,
+		MaxCachedGenerations: 100,
+	})
+	var seeded [4]int64
+	for i := range seeded {
+		seeded[i] = f.publishGeneration(fmt.Sprintf("p%d", i))
+	}
+
+	// Exact page multiple (4 rows, pageSize=2 -> 3 generation calls including empty
+	// terminal page) with a concurrent newer insertion between page 1 and page 2.
+	var genCalls, ptrCalls int
+	var newerID int64
+	inventories, err := f.lifecycle.collectRefViewInventoryWith(
+		ctx, 2,
+		func(callCtx context.Context, filter store_sqlite.ViewGenerationFilter) ([]store_sqlite.ViewGeneration, error) {
+			genCalls++
+			rows, err := f.catalog.ListViewGenerations(callCtx, filter)
+			if genCalls == 1 && err == nil {
+				newerID = f.publishGeneration("newer-mid-walk")
+			}
+			return rows, err
+		},
+		func(callCtx context.Context, ids []int64) (map[int64]store_sqlite.RefViewPointer, error) {
+			ptrCalls++
+			return f.catalog.ListRefViewPointersByGenerations(callCtx, ids)
+		},
+	)
+	if err != nil {
+		t.Fatalf("collectRefViewInventoryWith: %v", err)
+	}
+	if genCalls != 3 || ptrCalls != 2 {
+		t.Fatalf("query counts = (gen=%d, ptr=%d), want (3, 2)", genCalls, ptrCalls)
+	}
+	if len(inventories) != 1 {
+		t.Fatalf("inventories = %d, want 1 (got %+v)", len(inventories), inventories)
+	}
+	if len(inventories[0].entries) != 4 {
+		t.Fatalf("inventory entries = %d, want exact 4 (got %+v)", len(inventories[0].entries), inventories[0].entries)
+	}
+	seen := map[int64]int{}
+	for _, e := range inventories[0].entries {
+		seen[e.generationID]++
+		if e.generationID == newerID {
+			t.Fatalf("concurrent newer generation %d leaked into descending walk", newerID)
+		}
+	}
+	for _, id := range seeded {
+		if seen[id] != 1 {
+			t.Errorf("generation %d seen %d times, want 1", id, seen[id])
+		}
+	}
+
+	// Mid-walk context cancellation strictly between page 1 (after both
+	// generation and pointer queries complete) and page 2 must return error
+	// with zero partial inventory.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancelGenCalls := 0
+	cancelPtrCalls := 0
+	partial, err := f.lifecycle.collectRefViewInventoryWith(
+		cancelCtx, 2,
+		func(callCtx context.Context, filter store_sqlite.ViewGenerationFilter) ([]store_sqlite.ViewGeneration, error) {
+			cancelGenCalls++
+			return f.catalog.ListViewGenerations(callCtx, filter)
+		},
+		func(callCtx context.Context, ids []int64) (map[int64]store_sqlite.RefViewPointer, error) {
+			cancelPtrCalls++
+			ptrs, err := f.catalog.ListRefViewPointersByGenerations(callCtx, ids)
+			if cancelPtrCalls == 1 {
+				cancel()
+			}
+			return ptrs, err
+		},
+	)
+	if !errors.Is(err, context.Canceled) || partial != nil {
+		t.Fatalf("canceled walk = (%v, %v), want (nil, context.Canceled)", partial, err)
+	}
+	if cancelGenCalls != 1 || cancelPtrCalls != 1 {
+		t.Fatalf("between-page cancel calls = (gen=%d, ptr=%d), want (1, 1)", cancelGenCalls, cancelPtrCalls)
+	}
+
+	// Page-2 listing error must refuse partial totals.
+	wantErr := errors.New("page-2 failure")
+	errCalls := 0
+	partial, err = f.lifecycle.collectRefViewInventoryWith(
+		ctx, 2,
+		func(callCtx context.Context, filter store_sqlite.ViewGenerationFilter) ([]store_sqlite.ViewGeneration, error) {
+			errCalls++
+			if errCalls == 2 {
+				return nil, wantErr
+			}
+			return f.catalog.ListViewGenerations(callCtx, filter)
+		},
+		f.catalog.ListRefViewPointersByGenerations,
+	)
+	if !errors.Is(err, wantErr) || partial != nil {
+		t.Fatalf("page-2 error walk = (%v, %v), want (nil, %v)", partial, err, wantErr)
+	}
+
+	// Pointer moving from a newer page-1 generation back to an older page-2
+	// generation mid-walk (both normal epoch advance and delete-and-recreate
+	// where route_epoch resets to 0) must not double-count the view as kept twice.
+	for _, tc := range []struct {
+		name      string
+		initEpoch int64
+		nextEpoch int64
+	}{
+		{name: "epoch-advance", initEpoch: 1, nextEpoch: 2},
+		{name: "recreate-epoch-reset", initEpoch: 5, nextEpoch: 0},
+	} {
+		moveFixture := newRetentionFixture(t, RefViewRetention{
+			RetainInactive:       24 * time.Hour,
+			MaxCachedGenerations: 1,
+		})
+		oldGen := moveFixture.publishGeneration("move-old")
+		moveFixture.now = moveFixture.now.Add(time.Minute)
+		midGen := moveFixture.publishGeneration("move-mid")
+		moveFixture.now = moveFixture.now.Add(time.Minute)
+		newGen := moveFixture.publishGeneration("move-new")
+		moveFixture.serveInGraphAtEpoch(retentionGraphID, "moving-view", newGen, moveFixture.now.Add(-time.Minute), tc.initEpoch)
+
+		movePage := 0
+		movedInv, err := moveFixture.lifecycle.collectRefViewInventoryWith(
+			ctx, 2,
+			moveFixture.catalog.ListViewGenerations,
+			func(callCtx context.Context, ids []int64) (map[int64]store_sqlite.RefViewPointer, error) {
+				movePage++
+				ptrs, err := moveFixture.catalog.ListRefViewPointersByGenerations(callCtx, ids)
+				if movePage == 1 {
+					moveFixture.serveInGraphAtEpoch(retentionGraphID, "moving-view", oldGen, moveFixture.now, tc.nextEpoch)
+				}
+				return ptrs, err
+			},
+		)
+		if err != nil {
+			t.Fatalf("%s: collectRefViewInventoryWith (pointer move): %v", tc.name, err)
+		}
+		if len(movedInv) != 1 || len(movedInv[0].entries) != 3 {
+			t.Fatalf("%s: pointer-move inventory = %+v, want 1 graph with 3 entries", tc.name, movedInv)
+		}
+		pointedCount := 0
+		for _, entry := range movedInv[0].entries {
+			if entry.refViewID != "" {
+				pointedCount++
+				if entry.generationID != oldGen || entry.routeEpoch != tc.nextEpoch {
+					t.Fatalf("%s: kept pointer on generation %d epoch %d, want oldGen=%d epoch=%d",
+						tc.name, entry.generationID, entry.routeEpoch, oldGen, tc.nextEpoch)
+				}
+			}
+		}
+		if pointedCount != 1 {
+			t.Fatalf("%s: pointed entries = %d, want 1 (midGen=%d newGen=%d oldGen=%d)",
+				tc.name, pointedCount, midGen, newGen, oldGen)
+		}
+		evictions := moveFixture.lifecycle.refViewEvictions(movedInv[0])
+		if len(evictions) != 2 || evictions[0].generationID != midGen || evictions[1].generationID != newGen {
+			t.Fatalf("%s: evictions after deduplicating moved pointer = %+v, want [midGen=%d, newGen=%d]",
+				tc.name, evictions, midGen, newGen)
+		}
+	}
+}
+
+func TestRefViewRetentionReSelectionLiveBuildAndChildFence(t *testing.T) {
+	ctx := context.Background()
+	f := newRetentionFixture(t, RefViewRetention{
+		RetainInactive:       time.Hour,
+		MaxCachedGenerations: 100,
+	})
+	staleTime := f.now.Add(-8 * time.Hour)
+
+	// (a) Same-tree TouchRefViewSelection advances last_selected at the same epoch.
+	genTouch := f.publishGeneration("touch")
+	f.serve("view-touch", genTouch, staleTime)
+	if err := f.catalog.TouchRefViewSelection(ctx, store_sqlite.TouchRefViewSelectionRequest{
+		RefViewID:          "view-touch",
+		ExpectedRouteEpoch: 0,
+		ActiveRef:          "refs/heads/view-touch",
+		ActiveCommit:       "commit-touch",
+		LastResolved:       f.now.Unix(),
+		LastSelected:       f.now.Unix(),
+	}); err != nil {
+		t.Fatalf("TouchRefViewSelection: %v", err)
+	}
+	if f.lifecycle.releaseRefViewCandidate(ctx, retentionGraphID, refViewCandidate{
+		generationID: genTouch,
+		state:        store_sqlite.ViewGenerationReady,
+		refViewID:    "view-touch",
+		routeEpoch:   0,
+		lastSelected: staleTime.Unix(),
+	}) {
+		t.Fatal("stale candidate released after TouchRefViewSelection")
+	}
+
+	// (b) Moved-tree UpdateRefViewDesire bumps route_epoch while keeping last_selected constant.
+	genEpoch := f.publishGeneration("epoch")
+	f.serve("view-epoch", genEpoch, staleTime)
+	if err := f.catalog.UpdateRefViewDesire(ctx, store_sqlite.UpdateRefViewDesireRequest{
+		RefViewID:               "view-epoch",
+		DesiredRef:              "refs/heads/view-epoch",
+		DesiredCommit:           "commit-moved",
+		DesiredTree:             "tree-moved",
+		DesiredBuildFingerprint: "fp-moved",
+		State:                   store_sqlite.RefViewBuilding,
+		LastResolved:            staleTime.Unix(),
+		LastSelected:            staleTime.Unix(),
+	}); err != nil {
+		t.Fatalf("UpdateRefViewDesire: %v", err)
+	}
+	if f.lifecycle.releaseRefViewCandidate(ctx, retentionGraphID, refViewCandidate{
+		generationID: genEpoch,
+		state:        store_sqlite.ViewGenerationReady,
+		refViewID:    "view-epoch",
+		routeEpoch:   0,
+		lastSelected: staleTime.Unix(),
+	}) {
+		t.Fatal("stale candidate released after UpdateRefViewDesire epoch bump")
+	}
+
+	// (c) AdoptRefViewGeneration moves active_generation_id and route_epoch.
+	genAdoptOld := f.publishGeneration("adopt-old")
+	genAdoptNew := f.publishGeneration("adopt-new")
+	f.serve("view-adopt", genAdoptOld, staleTime)
+	if err := f.catalog.AdoptRefViewGeneration(ctx, store_sqlite.AdoptRefViewGenerationRequest{
+		RefViewID:                       "view-adopt",
+		ExpectedRouteEpoch:              0,
+		ExpectedDesiredTree:             "tree-view-adopt",
+		ExpectedDesiredBuildFingerprint: "fp-view-adopt",
+		GenerationID:                    genAdoptNew,
+		ActiveRef:                       "refs/heads/view-adopt",
+		ActiveCommit:                    "commit-adopt",
+		ActiveTree:                      "tree-view-adopt",
+		ActiveBuildFingerprint:          "fp-view-adopt",
+		ExactView:                       true,
+		LastResolved:                    f.now.Unix(),
+		LastSelected:                    f.now.Unix(),
+	}); err != nil {
+		t.Fatalf("AdoptRefViewGeneration: %v", err)
+	}
+	if f.lifecycle.releaseRefViewCandidate(ctx, retentionGraphID, refViewCandidate{
+		generationID: genAdoptOld,
+		state:        store_sqlite.ViewGenerationReady,
+		refViewID:    "view-adopt",
+		routeEpoch:   0,
+		lastSelected: staleTime.Unix(),
+	}) {
+		t.Fatal("stale candidate released after AdoptRefViewGeneration")
+	}
+
+	// (d) Stale selector with a live ref_view_builds claim is protected from cascade delete.
+	genClaimed := f.publishGeneration("live-build-view")
+	f.serve("view-live-build", genClaimed, staleTime)
+	if _, err := f.catalog.ClaimRefViewBuild(ctx, store_sqlite.RefViewBuild{
+		BuildID:            "build-live",
+		RefViewID:          "view-live-build",
+		DesiredRef:         "refs/heads/view-live-build",
+		DesiredCommit:      "commit-next",
+		DesiredTree:        "tree-next",
+		BaseGenerationID:   0,
+		EnrichmentProfile:  defaultEnrichmentProfile,
+		BuildFingerprint:   "fp-next",
+		CapturedRouteEpoch: 0,
+		State:              store_sqlite.ViewGenerationBuilding,
+		BuildToken:         "token-live",
+		CreatedAt:          f.now.Add(-time.Minute).Unix(),
+		LastProgress:       f.now.Add(-time.Second).Unix(),
+	}, 0); err != nil {
+		t.Fatalf("ClaimRefViewBuild: %v", err)
+	}
+	if f.lifecycle.releaseRefViewCandidate(ctx, retentionGraphID, refViewCandidate{
+		generationID: genClaimed,
+		state:        store_sqlite.ViewGenerationReady,
+		refViewID:    "view-live-build",
+		routeEpoch:   0,
+		lastSelected: staleTime.Unix(),
+	}) {
+		t.Fatal("stale selector with live ref_view_builds claim was released")
+	}
+
+	// End-to-end synchronous sweep on two separate stale views:
+	// 1. Stale view with live ref_view_builds claim -> pointer preserved.
+	// 2. Unclaimed stale parent with a fresh child -> pointer released, parent
+	//    superseded, but payload kept alive by the child fence.
+	e2e := newRetentionFixture(t, RefViewRetention{
+		RetainInactive:       time.Hour,
+		MaxCachedGenerations: 100,
+	})
+	e2eStale := e2e.now.Add(-8 * time.Hour)
+	claimedGen := e2e.publishGeneration("e2e-claimed")
+	e2e.serve("e2e-claimed", claimedGen, e2eStale)
+	if _, err := e2e.catalog.ClaimRefViewBuild(ctx, store_sqlite.RefViewBuild{
+		BuildID:            "e2e-build-live",
+		RefViewID:          "e2e-claimed",
+		DesiredRef:         "refs/heads/e2e-claimed",
+		DesiredCommit:      "commit-e2e",
+		DesiredTree:        "tree-e2e-next",
+		BaseGenerationID:   0,
+		EnrichmentProfile:  defaultEnrichmentProfile,
+		BuildFingerprint:   "fp-e2e-next",
+		CapturedRouteEpoch: 0,
+		State:              store_sqlite.ViewGenerationBuilding,
+		BuildToken:         "token-e2e-live",
+		CreatedAt:          e2e.now.Add(-time.Minute).Unix(),
+		LastProgress:       e2e.now.Add(-time.Second).Unix(),
+	}, 0); err != nil {
+		t.Fatalf("e2e ClaimRefViewBuild: %v", err)
+	}
+
+	parentGen := e2e.publishGeneration("e2e-parent")
+	e2e.serve("e2e-parent", parentGen, e2eStale)
+	childGen, _, err := e2e.store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{
+		OwnerKind:        refViewOwnerKind,
+		GraphID:          retentionGraphID,
+		LayerID:          "e2e-child",
+		GenerationKind:   CommitLayerGenerationKind,
+		BaseGenerationID: parentGen,
+		TreeOID:          "tree-e2e-child",
+		CreatedAt:        e2e.now.Unix(),
+	})
+	if err != nil {
+		t.Fatalf("BeginPayloadGeneration(child): %v", err)
+	}
+	if err := e2e.store.PublishPayloadGeneration(ctx, childGen, e2e.now.Unix()); err != nil {
+		t.Fatalf("PublishPayloadGeneration(child): %v", err)
+	}
+	e2e.serve("e2e-child", childGen, e2e.now.Add(-time.Minute))
+
+	if retired := e2e.lifecycle.sweepRefViewRetention(ctx); retired != 0 {
+		t.Fatalf("e2e sweepRefViewRetention retired %d, want 0", retired)
+	}
+	if _, found, err := e2e.catalog.GetRefView(ctx, "e2e-claimed"); err != nil || !found {
+		t.Fatalf("claimed stale pointer was deleted: found=%v err=%v", found, err)
+	}
+	if _, found, err := e2e.catalog.GetRefView(ctx, "e2e-parent"); err != nil || found {
+		t.Fatalf("unclaimed stale parent pointer survived: found=%v err=%v", found, err)
+	}
+	parentRow, found, err := e2e.catalog.GetViewGeneration(ctx, parentGen)
+	if err != nil || !found || parentRow.State != store_sqlite.ViewGenerationSuperseded {
+		t.Fatalf("parent generation after sweep = (found=%v state=%s err=%v), want live superseded",
+			found, parentRow.State, err)
+	}
+	if !e2e.liveGenerations()[parentGen] || !e2e.liveGenerations()[childGen] {
+		t.Fatalf("child fence failed to preserve parent=%d or child=%d", parentGen, childGen)
+	}
+
+	// Pointed generation in a non-servable state must refuse release and log at Warn.
+	obsCore, obsLogs := observer.New(zapcore.WarnLevel)
+	e2e.lifecycle.logger = zap.New(obsCore)
+	if e2e.lifecycle.releaseRefViewCandidate(ctx, retentionGraphID, refViewCandidate{
+		generationID: parentGen,
+		state:        store_sqlite.ViewGenerationFailed,
+		refViewID:    "e2e-claimed",
+		routeEpoch:   0,
+		lastSelected: staleTime.Unix(),
+		reason:       viewmetrics.EvictedStale,
+	}) {
+		t.Fatal("releaseRefViewCandidate accepted a pointed failed generation")
+	}
+	if obsLogs.Len() != 1 || obsLogs.All()[0].Level != zapcore.WarnLevel {
+		t.Fatalf("warn logs = %d (%v), want 1 Warn entry", obsLogs.Len(), obsLogs.All())
+	}
+	if _, found, err := e2e.catalog.GetRefView(ctx, "e2e-claimed"); err != nil || !found {
+		t.Fatalf("ref view deleted after non-servable refusal: found=%v err=%v", found, err)
+	}
+}
+
+func benchSeedProtectedRefViews(b *testing.B, store *store_sqlite.Store, now time.Time, count int) *CheckoutLifecycle {
+	b.Helper()
+	ctx := context.Background()
+	catalog := store.Catalog()
+	selected := now.Add(-time.Minute).Unix()
+	for i := range count {
+		name := fmt.Sprintf("bench-%04d", i)
+		genID, _, err := store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{
+			OwnerKind:      refViewOwnerKind,
+			GraphID:        retentionGraphID,
+			LayerID:        name,
+			GenerationKind: CommitLayerGenerationKind,
+			TreeOID:        "tree-" + name,
+			CreatedAt:      now.Unix(),
+		})
+		if err != nil {
+			b.Fatalf("BeginPayloadGeneration(%s): %v", name, err)
+		}
+		if err := store.PublishPayloadGeneration(ctx, genID, now.Unix()); err != nil {
+			b.Fatalf("PublishPayloadGeneration(%s): %v", name, err)
+		}
+		if err := catalog.UpsertRefView(ctx, store_sqlite.RefView{
+			RefViewID:               name,
+			GraphID:                 retentionGraphID,
+			SelectorKind:            "git_ref",
+			SelectorValue:           "refs/heads/" + name,
+			EnrichmentProfile:       defaultEnrichmentProfile,
+			DesiredTree:             "tree-" + name,
+			ActiveGenerationID:      genID,
+			ActiveTree:              "tree-" + name,
+			DesiredBuildFingerprint: "fp-" + name,
+			ActiveBuildFingerprint:  "fp-" + name,
+			State:                   store_sqlite.RefViewReady,
+			ExactView:               true,
+			LastResolved:            selected,
+			LastSelected:            selected,
+		}); err != nil {
+			b.Fatalf("UpsertRefView(%s): %v", name, err)
+		}
+	}
+	return &CheckoutLifecycle{
+		store:            store,
+		catalog:          catalog,
+		leases:           graphview.NewLeaseManager(),
+		logger:           zap.NewNop(),
+		now:              func() time.Time { return now },
+		refViewRetention: RefViewRetention{RetainInactive: 24 * time.Hour, MaxCachedGenerations: 32}.withDefaults(),
+	}
+}
+
+func BenchmarkRefViewRetentionSweep(b *testing.B) {
+	now := time.Unix(1_000_000_000, 0)
+	ctx := context.Background()
+
+	b.Run("SmallInventory_12", func(b *testing.B) {
+		store := builderOpenStore(b, "bench-small")
+		lifecycle := benchSeedProtectedRefViews(b, store, now, 12)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if retired := lifecycle.sweepRefViewRetention(ctx); retired != 0 {
+				b.Fatalf("retired %d protected generations, want 0", retired)
+			}
+		}
+	})
+
+	b.Run("MultiPage_1200_ConcurrentWriter", func(b *testing.B) {
+		store := builderOpenStore(b, "bench-multipage")
+		lifecycle := benchSeedProtectedRefViews(b, store, now, 1200)
+		catalog := store.Catalog()
+		var (
+			commits       atomic.Int64
+			peakHeapInuse atomic.Uint64
+			stop          = make(chan struct{})
+			wg            sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			ts := now.Unix()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				ts++
+				if err := catalog.TouchRefViewSelection(ctx, store_sqlite.TouchRefViewSelectionRequest{
+					RefViewID:          "bench-0000",
+					ExpectedRouteEpoch: 0,
+					ActiveRef:          "refs/heads/bench-0000",
+					ActiveCommit:       "commit-bench",
+					LastResolved:       ts,
+					LastSelected:       ts,
+				}); err == nil {
+					commits.Add(1)
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			var ms runtime.MemStats
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+					runtime.ReadMemStats(&ms)
+					for prev := peakHeapInuse.Load(); ms.HeapInuse > prev; prev = peakHeapInuse.Load() {
+						if peakHeapInuse.CompareAndSwap(prev, ms.HeapInuse) {
+							break
+						}
+					}
+				}
+			}
+		}()
+		b.ReportAllocs()
+		commits.Store(0)
+		peakHeapInuse.Store(0)
+		start := time.Now()
+		b.ResetTimer()
+		for range b.N {
+			if retired := lifecycle.sweepRefViewRetention(ctx); retired != 0 {
+				b.Fatalf("retired %d protected generations, want 0", retired)
+			}
+		}
+		b.StopTimer()
+		elapsed := time.Since(start)
+		close(stop)
+		wg.Wait()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		if ms.HeapInuse > peakHeapInuse.Load() {
+			peakHeapInuse.Store(ms.HeapInuse)
+		}
+		b.ReportMetric(float64(peakHeapInuse.Load()), "peak-heap-inuse-B")
+		if elapsed > 0 {
+			b.ReportMetric(float64(commits.Load())/elapsed.Seconds(), "writer-commits/s")
+		}
+	})
+
+	b.Run("WarmSelectorHit", func(b *testing.B) {
+		builderIsolateGit(b)
+		repo := builderTempDir(b, "refview-warm-bench")
+		builderGit(b, repo, "init", "--initial-branch=main")
+		builderWriteTree(b, repo, builderTreeA())
+		builderGit(b, repo, "add", "-A")
+		builderGit(b, repo, "commit", "-m", "A")
+		treeA := builderGit(b, repo, "rev-parse", "HEAD^{tree}")
+		commitA := builderGit(b, repo, "rev-parse", "HEAD^{commit}")
+		builderGit(b, repo, "update-ref", "refs/heads/warm", commitA)
+
+		store := builderOpenStore(b, "bench-warm")
+		builderIndex(b, store, repo)
+		catalog := store.Catalog()
+		graphID := GraphIDFor(builderRepoPrefix)
+		ts := time.Now().Unix()
+		if err := catalog.UpsertRepositoryFamily(ctx, store_sqlite.RepositoryFamily{
+			FamilyID:          "family-bench-warm",
+			CommonDirIdentity: filepath.Join(repo, ".git"),
+			State:             reconcile.FamilyStateReady,
+			CreatedAt:         ts,
+			LastSeen:          ts,
+		}); err != nil {
+			b.Fatalf("UpsertRepositoryFamily: %v", err)
+		}
+		if err := catalog.AllocateCheckout(ctx, store_sqlite.Checkout{
+			CheckoutID:     "checkout-bench-warm",
+			Incarnation:    "incarnation-bench-warm",
+			FamilyID:       "family-bench-warm",
+			RootPath:       repo,
+			GitDir:         filepath.Join(repo, ".git"),
+			AdminName:      "@main",
+			State:          store_sqlite.CheckoutStateReady,
+			DesiredMode:    store_sqlite.CheckoutModeDedicated,
+			EffectiveMode:  store_sqlite.CheckoutModeDedicated,
+			HeadRef:        "refs/heads/main",
+			HeadTree:       treeA,
+			LastAccessible: ts,
+			LastSeen:       ts,
+		}); err != nil {
+			b.Fatalf("AllocateCheckout: %v", err)
+		}
+		if err := catalog.UpsertDedicatedGraph(ctx, store_sqlite.DedicatedGraph{
+			GraphID:         graphID,
+			OwnerCheckoutID: "checkout-bench-warm",
+			RepoPrefix:      builderRepoPrefix,
+			FamilyID:        "family-bench-warm",
+			IsPrimaryBase:   true,
+			State:           reconcile.GraphStateReady,
+		}); err != nil {
+			b.Fatalf("UpsertDedicatedGraph: %v", err)
+		}
+		mgr, err := NewRefViewManager(RefViewManagerConfig{
+			Store:   store,
+			Builder: builderNewBuilder(store),
+			Config:  config.Default().Index,
+			Logger:  zap.NewNop(),
+		})
+		if err != nil {
+			b.Fatalf("NewRefViewManager: %v", err)
+		}
+		b.Cleanup(func() { _ = mgr.Close() })
+		req := RefViewRequest{
+			GraphID:       graphID,
+			SelectorKind:  gitstate.ViewSelectorGitRef,
+			SelectorValue: "refs/heads/warm",
+			RepoDir:       repo,
+			RepoPrefix:    builderRepoPrefix,
+			WorkspaceID:   builderRepoPrefix,
+			ProjectID:     builderRepoPrefix,
+		}
+		first, err := mgr.EnsureRefView(ctx, req)
+		if err != nil || first.State != store_sqlite.RefViewReady {
+			b.Fatalf("warm EnsureRefView = (%+v, %v), want ready", first, err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			res, err := mgr.EnsureRefView(ctx, req)
+			if err != nil || res.State != store_sqlite.RefViewReady || res.Built {
+				b.Fatalf("EnsureRefView = (%+v, %v), want warm ready hit", res, err)
+			}
+		}
+	})
 }

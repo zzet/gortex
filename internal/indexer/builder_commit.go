@@ -35,6 +35,9 @@ type CommitLayerRequest struct {
 	// resumeSlot carries an in-process suspended commitBuildFlight across
 	// cooperative background lane yields. Ref-view builds leave it nil.
 	resumeSlot **commitBuildFlight
+	// allowAdoptGen names a pre-pass WAL-refused reservation retained by the
+	// same coordinator in this process (#2135).
+	allowAdoptGen int64
 
 	// Identity names the generation. GenerationKind and TreeOID are stamped by
 	// the builder from the request's own fields, so a caller cannot name one
@@ -101,6 +104,7 @@ func (b *SparseGenerationBuilder) BuildCommitLayer(
 		checkNeeded:       req.checkNeeded,
 		checkResumedReady: req.checkResumedReady,
 		resumeSlot:        req.resumeSlot,
+		allowAdoptGen:     req.allowAdoptGen,
 		Identity:          identity,
 		Base:              req.Base,
 		Target:            target,

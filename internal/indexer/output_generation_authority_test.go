@@ -462,6 +462,7 @@ func outputMutationEntryValue(identifier string) (string, bool) {
 		"OutputEntryEnrichmentCorpus":        OutputEntryEnrichmentCorpus,
 		"OutputEntryContractBaseline":        OutputEntryContractBaseline,
 		"OutputEntryContractRepair":          OutputEntryContractRepair,
+		"OutputEntryLaneContentionSeam":      OutputEntryLaneContentionSeam,
 	}
 	value, ok := known[identifier]
 	return string(value), ok

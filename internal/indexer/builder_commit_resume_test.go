@@ -1906,7 +1906,9 @@ func TestCommitBuildWALPressureStaysSeparateFromPrioritySuspension(t *testing.T)
 	builderGit(t, f.worktree, "commit", "-m", "scale target")
 
 	raw := parityOpenRaw(t, f.store)
-	_, err := raw.Exec("CREATE TABLE wal_pin_test(payload BLOB)")
+	_, err := raw.Exec("PRAGMA busy_timeout = 5000")
+	require.NoError(t, err)
+	_, err = raw.Exec("CREATE TABLE wal_pin_test(payload BLOB)")
 	require.NoError(t, err)
 	// Truncate fixture-setup WAL so Step 1 starts well below the 8 MB mark.
 	_, err = raw.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -2012,6 +2014,45 @@ func TestCommitBuildWALPressureStaysSeparateFromPrioritySuspension(t *testing.T)
 	require.NotEqual(t, suspendedGen, route.CommitGenerationID)
 	require.Zero(t, c.suspendedDeadline.Load())
 	require.False(t, f.store.PayloadBuildFlightActive(route.CommitGenerationID))
+
+	t.Run("pre_pass_wal_refusal_reuses_reservation", func(t *testing.T) {
+		t.Setenv("GORTEX_SHADOW_MAX_FILES", "10000")
+		base2, target2 := admissionTreePair(2)
+		f2 := newCommitResumeFixture(t, base2, nil)
+		builderWriteTree(t, f2.worktree, target2)
+		builderGit(t, f2.worktree, "add", "-A")
+		builderGit(t, f2.worktree, "commit", "-m", "wal-pre-pass")
+		c2 := f2.newCoordinator(t, CheckoutCoordinatorConfig{Debounce: time.Hour, PollInterval: -1})
+
+		prevWait, prevRows := awaitWarmupWAL, drainYieldRows
+		t.Cleanup(func() { awaitWarmupWAL, drainYieldRows = prevWait, prevRows })
+		drainYieldRows = 1
+		var waits atomic.Int32
+		awaitWarmupWAL = func(*store_sqlite.Store, context.Context) error {
+			if waits.Add(1) == 1 {
+				return nil
+			}
+			return fmt.Errorf("%w: %w", store_sqlite.ErrWarmupWALPressure, context.DeadlineExceeded)
+		}
+
+		// Turn 1: background commit drain pauses on ErrWarmupWALPressure (#2135).
+		out1 := runOneBackgroundCycle(t, c2)
+		require.NoError(t, out1.Err)
+		require.True(t, out1.Rescheduled)
+		require.Equal(t, stallReasonWALPressure, out1.rescheduledBy)
+		require.Zero(t, c2.suspendedDeadline.Load(), "WAL pause must not park as a priority suspension")
+		rows1 := commitGenerationsForCheckout(t, f2.catalog, f2.checkoutID)
+		require.Len(t, rows1, 1)
+		require.Equal(t, store_sqlite.ViewGenerationBuilding, rows1[0].State, "#2135 must keep pre-pass reservation building")
+		retainedGen := rows1[0].GenerationID
+
+		// Turn 2: WAL headroom returns -> coordinator adopts retainedGen via allowAdoptGen.
+		awaitWarmupWAL = prevWait
+		out2 := runOneBackgroundCycle(t, c2)
+		require.NoError(t, out2.Err)
+		require.True(t, out2.CommitBuilt)
+		require.Equal(t, retainedGen, out2.CommitGenerationID, "coordinator retry must adopt its own #2135 pre-pass WAL reservation")
+	})
 }
 
 func TestCommitBuildYieldDuringPassAbandonsSafely(t *testing.T) {

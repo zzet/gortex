@@ -186,6 +186,10 @@ type BuildRequest struct {
 	// resumeSlot carries an in-process suspended commitBuildFlight across
 	// cooperative background lane yields. Non-coordinator builds leave it nil.
 	resumeSlot **commitBuildFlight
+	// allowAdoptGen names a pre-pass WAL-refused reservation retained by the
+	// same coordinator in this process (#2135), distinguishing it from a
+	// crashed post-pass orphan reservation.
+	allowAdoptGen int64
 
 	// contractFullCensus is set only by the claimed complete-snapshot producer.
 	contractFullCensus bool
@@ -776,10 +780,14 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		// only mutable state forever. Cleanup completes before followers wake, so
 		// a retry cannot re-adopt payload the failed writer left behind.
 		published := false
+		postPassReached := false
 		defer func() {
-			// A claimed full snapshot cancelled by shutdown keeps its
-			// reservation for the next start (builder_dedicated_claimed_resume.go).
-			if !published && !suspended && !keepsReservationOnCancel(ctx) {
+			// A WAL-refused pre-pass drain leaves a Building reservation for
+			// the same input to adopt and re-derive (#2135). Claimed shutdown
+			// keeps its reservation for the next start
+			// (builder_dedicated_claimed_resume.go).
+			retryReservation := req.Identity.LayerID != "" && !postPassReached && errors.Is(physicalErr, store_sqlite.ErrWarmupWALPressure)
+			if !published && !suspended && !keepsReservationOnCancel(ctx) && !retryReservation {
 				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), generationAbandonTimeout)
 				defer cancel()
 				cause := physicalErr
@@ -801,8 +809,9 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		// Crash-recovery guard for coordinator commit builds: an adopted
 		// building generation whose former process-local flight vanished may
 		// hold partial pre-withdrawal payload or sidecar rows. Abandon it and
-		// let buildPlannedGeneration retry once on a clean generation.
-		if adopted && req.resumeSlot != nil {
+		// let buildPlannedGeneration retry once on a clean generation, except
+		// when adopting this coordinator's own pre-pass WAL retry reservation.
+		if adopted && req.resumeSlot != nil && generationID != req.allowAdoptGen {
 			return errOrphanedCommitReservation
 		}
 		window := &generationBulkWindow{
@@ -811,6 +820,11 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		defer func() {
 			closeErr := window.close()
 			if closeErr == nil {
+				return
+			}
+			if errors.Is(physicalErr, store_sqlite.ErrWarmupWALPressure) {
+				// Do not retry next to a bulk window that could not close.
+				physicalErr = fmt.Errorf("drain stopped (%v), but bulk close failed: %w", physicalErr, closeErr)
 				return
 			}
 			if physicalErr != nil {
@@ -882,6 +896,7 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		postPassReached = true
 		report.Work.mark("pass")
 		markPublicationPhase(ctx, PublicationExtracted)
 		state := commitBuildState{

@@ -2365,6 +2365,9 @@
                               "evidence_write_ms": {
                                 "type": "number"
                               },
+                              "exact_claimed_incorrect": {
+                                "type": "integer"
+                              },
                               "expected_refusals": {
                                 "type": "integer"
                               },
@@ -6011,6 +6014,9 @@
                                     "null"
                                   ]
                                 },
+                                "exact_claimed_incorrect": {
+                                  "type": "integer"
+                                },
                                 "measures": {
                                   "additionalProperties": {
                                     "additionalProperties": false,
@@ -6768,6 +6774,9 @@
                                       "object",
                                       "null"
                                     ]
+                                  },
+                                  "exact_claimed_incorrect": {
+                                    "type": "integer"
                                   },
                                   "measures": {
                                     "additionalProperties": {
