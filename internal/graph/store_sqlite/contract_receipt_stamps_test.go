@@ -2,8 +2,10 @@ package store_sqlite
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -684,4 +686,62 @@ func TestUnacceptedContractBoundaryReceiptPathsBoundedAndIndexed(t *testing.T) {
 	got, err = s.UnacceptedContractBoundaryReceiptPathsContext(canceled, "repo", "")
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, got)
+}
+
+func TestMigrateSchemaAddsContractBoundaryUnacceptedIndex(t *testing.T) {
+	previous := 0
+	found := false
+	for _, m := range schemaMigrations {
+		if m.version == contractBoundaryUnacceptedIndexSchemaVersion {
+			found = true
+			require.False(t, m.rebuild, "migration v%d must be in-place", m.version)
+			require.NotNil(t, m.inPlace, "migration v%d must set inPlace", m.version)
+			require.True(t, m.preserveAnalysis, "migration v%d must preserve analysis", m.version)
+			break
+		}
+		previous = m.version
+	}
+	require.True(t, found, "no migration registered at v%d", contractBoundaryUnacceptedIndexSchemaVersion)
+
+	path := filepath.Join(t.TempDir(), "store.sqlite")
+	s, err := Open(path)
+	require.NoError(t, err)
+	accepted := boundaryStorageReceipt("accepted.go", "a")
+	unaccepted := boundaryStorageReceipt("unaccepted.go", "u")
+	require.NoError(t, s.SetContractBoundaryReceiptsContext(t.Context(), []graph.ContractBoundaryReceipt{accepted, unaccepted}))
+	require.NoError(t, s.AcceptContractBoundaryReceiptsContext(t.Context(), []graph.ContractBoundaryReceipt{accepted}))
+	require.NoError(t, s.Close())
+
+	withRawDB(t, path, func(db *sql.DB) {
+		_, err := db.Exec(`DROP INDEX contract_boundary_receipt_unaccepted`)
+		require.NoError(t, err)
+		for range 2 {
+			tx, err := db.Begin()
+			require.NoError(t, err)
+			require.NoError(t, createContractBoundaryUnacceptedIndex(tx))
+			require.NoError(t, tx.Commit())
+		}
+		require.True(t, indexNames(t, db)["contract_boundary_receipt_unaccepted"])
+		_, err = db.Exec(`DROP INDEX contract_boundary_receipt_unaccepted`)
+		require.NoError(t, err)
+		require.NoError(t, setUserVersion(db, previous))
+	})
+
+	migrated, err := Open(path)
+	require.NoError(t, err)
+	defer migrated.Close()
+	require.False(t, migrated.NeedsRebuild())
+	version, err := readUserVersion(migrated.db)
+	require.NoError(t, err)
+	require.Equal(t, currentSchemaVersion, version)
+	require.True(t, indexNames(t, migrated.db)["contract_boundary_receipt_unaccepted"])
+
+	paths, err := migrated.UnacceptedContractBoundaryReceiptPathsContext(t.Context(), "repo", "")
+	require.NoError(t, err)
+	require.Equal(t, []string{unaccepted.FilePath}, paths)
+
+	got, ok, err := migrated.ContractBoundaryReceiptContext(t.Context(), "repo", "", accepted.FilePath)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.True(t, got.Accepted)
 }

@@ -38,6 +38,11 @@ func createContractBoundaryStampIndex(tx *sql.Tx) error {
 	return err
 }
 
+func createContractBoundaryUnacceptedIndex(tx *sql.Tx) error {
+	_, err := tx.Exec(contractBoundaryUnacceptedIndexDDL)
+	return err
+}
+
 func createContractBoundaryReceiptTables(tx *sql.Tx) error {
 	for _, t := range []generationMaskTable{{table: "generation_contract_boundary_receipt", body: contractBoundaryReceiptTableBody}, {table: "generation_contract_boundary_keys", body: contractBoundaryKeysTableBody}, {table: "generation_contract_boundary_baseline", body: contractBoundaryBaselineTableBody}} {
 		if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS ` + t.table + t.body); err != nil {
