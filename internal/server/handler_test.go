@@ -495,7 +495,9 @@ func TestV1EventsEndpoint_NoHub(t *testing.T) {
 // SAME call answered about the caller's checkout when it happened to be served
 // locally and about the remote's base corpus when it was proxied. The handler
 // attaches daemon.ProxyIdentity before the routing decision;
-// ServerClient.ProxyToolCtx turns it back into those two headers.
+// ServerClient.ProxyToolCtx turns it back into those two headers. The session
+// header carries daemon.RemoteSessionID of the caller's id, a stable per-remote
+// stand-in, never the local id itself (#2420).
 func TestToolCallProxiesTheCallersViewIdentityToTheRemote(t *testing.T) {
 	type seen struct {
 		cwd     string
@@ -539,8 +541,10 @@ func TestToolCallProxiesTheCallersViewIdentityToTheRemote(t *testing.T) {
 	case s := <-got:
 		assert.Equal(t, "/work/checkout", s.cwd,
 			"the remote could not resolve the caller's view: no X-Gortex-Cwd forwarded")
-		assert.Equal(t, "session-7", s.session,
-			"the remote saw no session identity: no Mcp-Session-Id forwarded")
+		assert.Equal(t, daemon.RemoteSessionID("remote", upstream.URL, "session-7"), s.session,
+			"the remote did not see the per-remote session id in Mcp-Session-Id")
+		assert.NotContains(t, s.session, "session-7",
+			"the remote saw the caller's local session id")
 	case <-time.After(10 * time.Second):
 		t.Fatal("the upstream was never called")
 	}
