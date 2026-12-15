@@ -125,12 +125,12 @@ func TestCommittedTopViewRefusesTextSearchAsACapability(t *testing.T) {
 // capability name and a state, which says a view cannot be searched without
 // saying what about the view makes it unsearchable. The reason is what a caller
 // now has that it did not have before.
-func TestCommittedTreeRefusalExplainsItself(t *testing.T) {
+func TestCommittedTreeRegexpRefusalExplainsItself(t *testing.T) {
 	stack := newRefStack(t)
 	stack.awaitRefViewReady(t, graphview.SelectorGitRef, "refs/heads/feature")
 
 	res, err := stack.call(t, "search_text", refSelector("git_ref", "refs/heads/feature"),
-		map[string]any{"query": "func Keeper"}, stack.srv.handleSearchText)
+		map[string]any{"query": "func Keeper", "regexp": true}, stack.srv.handleSearchText)
 	if err != nil {
 		t.Fatalf("search through the ref view: %v", err)
 	}

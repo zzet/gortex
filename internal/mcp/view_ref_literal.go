@@ -1,0 +1,94 @@
+package mcp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer/source"
+)
+
+// A committed ref has no trigram index. Search only the file nodes selected by
+// its pinned reader, against the blobs of that same tree. Strict search.text
+// requests still require the index and are refused by the capability gate.
+func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, view *requestView, query string, limit, requestedLimit int, resolved ResolvedScope, paths []string) (*mcp.CallToolResult, error) {
+	if err := view.completeness().Evaluate([]graphview.CapabilityID{graphview.CapSyntaxGraph, graphview.CapSourceSnapshot}, nil); err != nil {
+		return mcp.NewToolResultError("search_text: " + err.Error()), nil
+	}
+	files := view.files
+	idx := s.indexer
+	if s.multiIndexer != nil {
+		idx = s.multiIndexer.GetIndexer(files.repoPrefix)
+	}
+	if idx == nil || view.reader == nil {
+		return viewTextUnavailable(view, "no scoped reader or indexer is available for the committed tree"), nil
+	}
+	tree, err := files.open(ctx)
+	if err != nil {
+		return mcp.NewToolResultError("search_text: " + err.Error()), nil
+	}
+	session, bound := s.sessionScopeOptions(ctx)
+	scope := queryOptionsForResolvedScope(resolved)
+	prefixes := expandPathPrefixesWithRepos(normalizePathPrefixes(paths), []string{files.repoPrefix})
+	var usage sourceTextUsage
+	var bounded bool
+	matches := make([]enrichedTextMatch, 0)
+	for n := range view.reader.NodesByKind(graph.KindFile) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if n == nil || n.RepoPrefix != files.repoPrefix || (bound && !session.ScopeAllows(n)) || !scope.ScopeAllows(n) {
+			continue
+		}
+		if len(prefixes) > 0 && !pathMatchesAnyPrefix(n.FilePath, prefixes) {
+			continue
+		}
+		maxBytes, err := usage.nextReadLimit()
+		if err != nil {
+			bounded = true
+			break
+		}
+		rel := repoRelativePath(n)
+		data, _, err := tree.ReadRegularFile(ctx, rel, maxBytes)
+		if err != nil {
+			if errors.Is(err, source.ErrRegularFileTooLarge) {
+				bounded = true
+				break
+			}
+			if errors.Is(err, source.ErrObjectMissing) {
+				files.withdraw()
+				err = graphview.WrapViewError(graphview.CodeSourceObjectMissing, fmt.Sprintf("%s is gone from the local object store", files.uri(rel)), err)
+			}
+			return mcp.NewToolResultError("search_text: committed scan incomplete: " + err.Error()), nil
+		}
+		usage.files++
+		usage.bytes += int64(len(data))
+		hits, err := s.scanSourceSearchText(ctx, idx, rel, n.FilePath, data, query, nil, limit-len(matches))
+		if err != nil {
+			return nil, err
+		}
+		matches = append(matches, hits...)
+		if len(matches) >= limit {
+			break
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	incomplete := bounded || len(matches) >= limit
+	resp := map[string]any{
+		"query": query, "matches": matches, "count": len(matches), "symbols_enriched": false, "incomplete": incomplete,
+		"source_evidence": map[string]any{"verified": true, "files_scanned": usage.files, "corpus_complete": !incomplete, "tree": files.treeOID},
+	}
+	if bounded {
+		resp["count_is_exact"] = false
+		resp["truncation_note"] = "committed scan reached its file or byte bound; narrow the path"
+	} else if len(matches) >= limit {
+		stampLimitTruncation(resp, requestedLimit, limit, searchTextTruncationNote)
+	}
+	return s.respondScopedJSONOrTOON(ctx, req, resp, resolved)
+}

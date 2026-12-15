@@ -143,7 +143,7 @@ An existing session keeps its CWD when another worktree is created. To use the n
 
 For checkout IDs and discovery state, use ` + "`workspace(operation:\"checkouts\")`" + `. You can also select ` + "`view:{kind:\"worktree\",checkout_id:\"…\"}`" + `, where checkout_id is the opaque identifier from that inventory, not a filesystem path. Supply exactly one of path or checkout_id.
 
-For an inactive ref, use ` + "`view:{kind:\"git_ref\",value:\"refs/heads/release\",graph_id:\"…\"}`" + `. Inactive ref/commit views have committed source and structural graph only—no working-copy LSP, ` + "`search.text`" + `, or edits. Exact worktree edits are allowed only through the approved coordinator-backed path; fallback and ref/commit views are read-only.
+For an inactive ref, use ` + "`view:{kind:\"git_ref\",value:\"refs/heads/release\",graph_id:\"…\"}`" + `. Inactive ref/commit views have no working-copy LSP or edits. Exact ` + "`git_ref`" + ` views permit a bounded literal source scan with ` + "`search.text`" + `. Exact worktree edits are allowed only through the approved coordinator-backed path; fallback and ref/commit views are read-only.
 
 Checkout administration previews destructive effects by default. Before primary closure, family forget, or set-primary, inspect the preview and obtain explicit user confirmation before sending confirm.`
 

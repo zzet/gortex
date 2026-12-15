@@ -316,7 +316,7 @@ A spec whose first token isn't a known preset (`search_symbols,find_files,…`) 
 |------|-------------|
 | `graph_stats` | Node/edge counts by kind, language, per-repo stats, session token savings, and an `edge_identity_revisions` counter (edges re-keyed when their provenance changed) |
 | `search_symbols` | Find symbols by name (replaces Grep). Inline `kind:`/`flavor:`/`lang:`/`path:` field clauses (also a top-level `flavor` param) + `query_class` / `max_per_file` tuning; accepts `repo`, `project`, `ref`, `scope` params. `flavor:` filters type nodes by their structural shape — `class`/`struct`/`enum`/`interface`/`trait`/`protocol`/`object`/`record`/`type_alias`/`newtype`/`message`/`service`/`table`/`view`/`module`/… — with `flavor:component` spanning every UI component (React / Vue / Svelte / SwiftUI / Compose / Flutter / Angular / …); a `kind:class`-style value that is only a flavor routes to this filter automatically. `corpus: code\|docs\|all` selects the corpus (`docs` has its own retrieval channel + prose-tuned ranking); `vocab_anchored: true` constrains LLM expansion to the repo's own vocabulary; a zero-result identifier query is auto-decomposed into leaf terms (`decomposed: true`) |
-| `search_text` | Trigram-accelerated literal (or `regexp: true`) code search across the repo — the alt grep backbone. Returns file/line/text rows, each carrying the enclosing symbol (`symbol_id` / `symbol_name`) |
+| `search_text` | Trigram-accelerated literal (or `regexp: true`) code search across the repo — the alt grep backbone. Returns file/line/text rows with enclosing symbols when available. Exact `git_ref` views use the [bounded literal scan](#literal-search-on-a-git-ref). |
 | `find_files` | Find source files by **name** — the file-name counterpart of `search_symbols`. `query` (basename/path substring, ranked exact > prefix > substring) and/or `glob` (e.g. `internal/**/*_test.go`), with optional `fuzzy` subsequence matching and `path` / `repo` scoping. File nodes are excluded from the symbol index, so `search_symbols kind:file` cannot return them — use this |
 | `winnow_symbols` | Structured constraint-chain retrieval — `kind`, `language`, `community`, `path_prefix`, `min_fan_in`, `min_fan_out`, `min_churn`, `text_match` with per-axis score contributions |
 | `get_symbol` | Symbol location and signature (replaces Read). Accepts `repo`, `project`, `ref` params |
@@ -326,6 +326,12 @@ A spec whose first token isn't a known preset (`search_symbols,find_files,…`) 
 | `plan_turn` | Opening-move router — returns ranked next calls with pre-filled args for a task description (~200 tokens) |
 
 Under full ACK, `search_symbols` can retry once before ranking when the serving store proves an equivalent retirement of the superseded projection. It still returns the typed, retriable `projection_superseded` refusal when that proof is missing or the retry budget expires. Local ACK and pinned or editor-overlay searches do not take this retry.
+
+### Literal search on a Git ref
+
+Use `search(operation:"text", query:"needle", view:{kind:"git_ref", graph_id:"…", value:"refs/remotes/origin/topic"})` to search indexed files in an exact committed view. The server scans the selected tree's regular Git blobs, with the same decoding, binary exclusion and redaction as a source scan. Repository and path filters apply before the result limit. The response identifies the resolved commit and tree. It does not include files granted from disk, working-copy edits or enclosing symbols.
+
+This scan can read up to 20,000 files or 128 MiB, with a 64 MiB ceiling per file. If the scan reaches a file, byte or result bound, the response includes `incomplete: true` and `count_is_exact: false`. Narrow the path and retry. The view still lacks the trigram index, so requesting `require_complete`, requiring the `search.text` capability, or using a regular expression still returns a capability error. Commit selectors and fallback views remain unsupported.
 
 ## Graph traversal
 
