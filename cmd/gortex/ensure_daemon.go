@@ -387,8 +387,8 @@ func replaceStaleDaemon(observed daemonIdentity) (daemonDecision, daemonIdentity
 	}
 	// A supervised daemon is bounced through its supervisor, as `daemon
 	// restart` does; a manual stop+start would orphan it from the unit.
-	if serviceActive() {
-		canUpgrade := serviceRunsCLI()
+	if program, supervised := serviceProgram(); supervised {
+		canUpgrade := serviceRunsCLI(program)
 		// The external supervisor query can outlive a concurrent daemon swap.
 		// Recheck its direction before asking the supervisor to restart it.
 		current := runningDaemonInfo()

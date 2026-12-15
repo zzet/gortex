@@ -530,18 +530,22 @@ func parseLaunchctlPrint(out string) launchdServiceState {
 // query that failed would turn `daemon restart` into an error in exactly the
 // restricted contexts where it works today.
 func launchdServiceLoaded(uid int, probe launchdProbe) bool {
-	_, loaded := loadedLaunchdService(uid, probe)
-	return loaded
+	_, lookup := loadedLaunchdService(uid, probe)
+	return lookup == launchdFound
 }
 
-func loadedLaunchdService(uid int, probe launchdProbe) (launchdServiceState, bool) {
+func loadedLaunchdService(uid int, probe launchdProbe) (launchdServiceState, launchdLookup) {
+	result := launchdAbsent
 	for _, domain := range launchdDomains(uid) {
 		out, code, err := probe(domain + "/" + daemonServiceName)
-		if lookup, _ := classifyLaunchctlPrint(out, code, err); lookup == launchdFound {
-			return parseLaunchctlPrint(out), true
+		switch lookup, _ := classifyLaunchctlPrint(out, code, err); lookup {
+		case launchdFound:
+			return parseLaunchctlPrint(out), launchdFound
+		case launchdUnreadable:
+			result = launchdUnreadable
 		}
 	}
-	return launchdServiceState{}, false
+	return launchdServiceState{}, result
 }
 
 func statusLaunchd(w io.Writer) error {

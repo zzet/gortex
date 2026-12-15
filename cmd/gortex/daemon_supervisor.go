@@ -160,19 +160,58 @@ func defaultServiceActive() bool {
 
 const pinnedServiceRemedy = "if the service points to another binary, update the executable path, reload the service definition and start the new version"
 
-// Read the loaded program because a unit on disk may have changed since the supervisor loaded it.
-func defaultServiceProgram() string {
+// Only confirmed absence permits automatic replacement outside the supervisor.
+func defaultServiceProgram() (program string, supervised bool) {
+	var path string
+	var err error
 	switch runtime.GOOS {
 	case "darwin":
-		st, _ := loadedLaunchdService(os.Getuid(), launchctlPrint)
-		return st.Program
+		path, err = launchdPlistPath()
 	case "linux":
-		out, err := exec.Command("systemctl", "--user", "show", "--property=ExecStart", "--value", daemonServiceName).Output()
-		if err == nil {
-			return systemdProgram(string(out))
+		path, err = systemdUnitPath()
+	default:
+		return "", false
+	}
+	if err != nil {
+		return "", true
+	}
+	if _, err := os.Stat(path); err != nil {
+		return "", !os.IsNotExist(err)
+	}
+	if runtime.GOOS == "darwin" {
+		return launchdHandoffTarget(os.Getuid(), launchctlPrint)
+	}
+	out, err := exec.Command("systemctl", "--user", "show", "--property=ActiveState,ExecStart", daemonServiceName).Output()
+	return systemdHandoffTarget(string(out), err)
+}
+
+func launchdHandoffTarget(uid int, probe launchdProbe) (string, bool) {
+	state, lookup := loadedLaunchdService(uid, probe)
+	return state.Program, lookup != launchdAbsent
+}
+
+func systemdHandoffTarget(out string, err error) (string, bool) {
+	if err != nil {
+		return "", true
+	}
+	var program, state string
+	for line := range strings.SplitSeq(out, "\n") {
+		key, value, _ := strings.Cut(line, "=")
+		switch key {
+		case "ActiveState":
+			state = value
+		case "ExecStart":
+			program = systemdProgram(value)
 		}
 	}
-	return ""
+	switch state {
+	case "active":
+		return program, true
+	case "inactive", "failed":
+		return "", false
+	default:
+		return "", true
+	}
 }
 
 func systemdProgram(out string) string {
@@ -188,9 +227,9 @@ func systemdProgram(out string) string {
 }
 
 // Never run the service executable to discover its version: even a version query can refresh agent files.
-func serviceRunsCLI() bool {
+func serviceRunsCLI(program string) bool {
 	exe, err := os.Executable()
-	return err == nil && sameServiceBinary(exe, serviceProgram())
+	return err == nil && sameServiceBinary(exe, program)
 }
 
 func sameServiceBinary(exe, program string) bool {
