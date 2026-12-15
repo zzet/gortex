@@ -14,6 +14,9 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/indexer/source"
 )
 
 // An edit-driven (interactive) build that starts waiting for the lane while
@@ -98,5 +101,65 @@ func TestBackgroundDrainGivesTheLaneToAnEditWithinTheBound(t *testing.T) {
 	}
 	if !yield.Yielded() || indexErr == nil || !errors.Is(indexErr, context.Canceled) {
 		t.Fatalf("the background build did not stop for the lane: yielded=%v err=%v", yield.Yielded(), indexErr)
+	}
+}
+
+func TestBackgroundDrainWALRefusalKeepsReservationForRetry(t *testing.T) {
+	builder, fixture, _ := privateDedicatedBuilderFixture(t)
+	ctx := t.Context()
+	target, err := source.NewGitTreeSource(ctx, fixture.RootPath, fixture.Identity.TreeOID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	req := BuildRequest{
+		Identity: fixture.Identity, Base: graph.New(), Target: target,
+		Changes:  []LayerPathChange{{Path: "base.go", Kind: LayerPathAdded}},
+		RootPath: fixture.RootPath, RepoPrefix: fixture.RepoPrefix,
+		WorkspaceID: fixture.WorkspaceID, ProjectID: fixture.ProjectID,
+	}
+	// Checkout cycles name a layer; unnamed builds are never adopted.
+	req.Identity.LayerID = commitLayerID(fixture.Identity.CheckoutID)
+	previousWait, previousRows := awaitWarmupWAL, drainYieldRows
+	t.Cleanup(func() { awaitWarmupWAL, drainYieldRows = previousWait, previousRows })
+	drainYieldRows = 1
+	waits := 0
+	awaitWarmupWAL = func(*store_sqlite.Store, context.Context) error {
+		waits++
+		if waits == 1 {
+			return nil // persist one slice before refusing the next
+		}
+		return fmt.Errorf("%w: %w", store_sqlite.ErrWarmupWALPressure, context.DeadlineExceeded)
+	}
+	gate := NewViewBuildGate()
+	gate.Open()
+	build := func() (int64, error) {
+		release, err := gate.Acquire(ctx, ViewBuildBackground)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		attempt, yield := armBackgroundLaneYield(ctx, gate, 0)
+		defer yield.close()
+		id, _, err := builder.Build(attempt, req)
+		return id, err
+	}
+	id, err := build()
+	if id <= 0 || !errors.Is(err, store_sqlite.ErrWarmupWALPressure) || strings.Contains(err.Error(), "persist bulk graph batch") {
+		t.Fatalf("background drain did not stop cooperatively: generation=%d error=%v", id, err)
+	}
+	row, found, err := builder.Store.Catalog().GetViewGeneration(ctx, id)
+	if err != nil || !found || row.State != store_sqlite.ViewGenerationBuilding {
+		t.Fatalf("reservation not retained: %+v, %v", row, err)
+	}
+
+	awaitWarmupWAL = previousWait
+	retryID, err := build()
+	if err != nil || retryID != id {
+		t.Fatalf("retry did not adopt the same generation: first=%d retry=%d error=%v", id, retryID, err)
+	}
+	row, found, err = builder.Store.Catalog().GetViewGeneration(ctx, retryID)
+	if err != nil || !found || !servableGeneration(row.State) {
+		t.Fatalf("retry did not publish: %+v, %v", row, err)
 	}
 }

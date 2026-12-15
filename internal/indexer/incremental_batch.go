@@ -17,6 +17,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/resolver"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // A scoped warm reconcile can cover thousands of files after a branch switch,
@@ -233,7 +234,12 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		// A delete-then-add rename evicts the old path here and re-adds its
 		// rows under the new path later in this pass: mark that gap
 		// (structural_replace_gate.go).
-		endReplace := idx.structuralReplace.begin()
+		replaced := make([]string, 0, len(deletedFiles)+len(staleFiles))
+		for _, path := range append(append([]string(nil), deletedFiles...), staleFiles...) {
+			replaced = append(replaced, idx.prefixPath(idx.relKey(path)))
+		}
+		replaced = append(replaced, outgoingEndpointFilesOf(idx.graph, viewmetrics.ReplaceWindowSiteRenameBatch, replaced)...)
+		endReplace := idx.structuralReplace.begin(replaced...)
 		defer endReplace()
 	}
 	deleteTiming := idx.startReconcilePhase(idx.logger, idx.repoPrefix, "graph_delete",
@@ -1073,6 +1079,8 @@ func (idx *Indexer) commitIncrementalStages(
 	idx.replaceIncrementalContentBatch(stages)
 	idx.applyLap("content")
 
+	endFiles := idx.structuralReplace.beginFiles(stageGraphPaths(stages))
+	defer endFiles()
 	if len(structural) > 0 {
 		idx.commitStructuralIncrementalBatch(structural, view, markerBatch)
 		if idx.batchRefusal() != nil {
@@ -1084,6 +1092,7 @@ func (idx *Indexer) commitIncrementalStages(
 	}
 	idx.applyLap("metadata")
 	idx.persistIncrementalSidecars(stages)
+	endFiles()
 	idx.applyLap("sidecars")
 	apply.end()
 	search := markerBatch.publicationStamps().beginPatchLap(patchSearch)
@@ -1113,6 +1122,22 @@ func (idx *Indexer) commitIncrementalStages(
 	apply.end()
 	timing.complete(nil, zap.Int("structural_files", len(structural)), zap.Int("metadata_files", len(metadata)))
 	return plan
+}
+
+func stageGraphPaths(stages []*incrementalBatchStage) []string {
+	paths := make([]string, 0, len(stages))
+	for _, stage := range stages {
+		if stage == nil {
+			continue
+		}
+		if stage.graphPath != "" {
+			paths = append(paths, stage.graphPath)
+		}
+		if stage.legacyPath != "" {
+			paths = append(paths, stage.legacyPath)
+		}
+	}
+	return paths
 }
 
 func structuralPriorIDs(stages []*incrementalBatchStage) map[string]struct{} {
@@ -1395,7 +1420,9 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	// them (parked_references.go), through the eviction to the AddBatch that
 	// re-adds these files, a reader can see them half replaced. The gate
 	// marks that window (structural_replace_gate.go).
-	endReplace := idx.structuralReplace.begin()
+	replaced := append(append([]string(nil), paths...), legacyPaths...)
+	replaced = append(replaced, outgoingEndpointFiles(view.outByNode, view.nodesByID)...)
+	endReplace := idx.structuralReplace.begin(replaced...)
 	defer endReplace()
 	carried, npmConsumers, renamedCallers, err := restubIncomingRefsFromViewWithFence(idx.graph, stages, view, markerBatch, fenceBeforeWrite)
 	if err != nil {
@@ -3459,6 +3486,12 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 	if len(deleted) == 0 {
 		return 0, 0, nil, nil, nil
 	}
+	deletedGraphPaths := make([]string, len(deleted))
+	for i, relPath := range deleted {
+		deletedGraphPaths[i] = idx.prefixPath(relPath)
+	}
+	endFiles := idx.structuralReplace.beginFiles(deletedGraphPaths)
+	defer endFiles()
 	defer idx.flushFileIndexFailures()
 	idx.goModuleSourceMu.Lock()
 	// A recovery that read one of these files before the eviction must not

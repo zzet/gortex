@@ -684,6 +684,15 @@ publication is still tracked and can finish on its own. A `failed` publication
 is terminal for that transaction; repair it separately with
 `workspace_admin` operation `reindex`.
 
+Once a batch commits, it can return `disk_status=committed` and
+`graph_status=pending` even during daemon startup, before the watcher is ready.
+For canonical batches, full ACK gives graph admission and publication a shared
+wait budget, and local ACK does not wait for publication unless the request
+sets `require_fresh`. A request that sets it uses the freshness deadline as
+its budget. Checkout batches return after ticket admission without waiting
+for publication. Check the same transaction ID for the final verdict; do not
+resend to make a pending batch finish.
+
 `physical_evidence` and `disk_status` answer different questions and compose:
 the first attests *what bytes* are on disk, the second whether the write
 happened at all. A call abandoned before its response returns no evidence block
@@ -848,6 +857,20 @@ the same definite absence: check `error_code` when the text is a JSON object,
 otherwise check the first line. `get_symbol` reports the same removal as
 non-error guidance (`condition:"symbol_not_found"`, `recoverable:true`), as it
 does for its plain miss.
+
+`batch_symbols` (and `read` with `operation:"symbols"`) keeps every failure on
+its own row so one missing or pending id never drops the rest of the batch.
+Both a plain miss and a pending-edit removal keep `"error":"symbol not found"`,
+`"error_code":"symbol_not_found"`, and `"retriable":false` (the row already
+carries `"id"`), so clients distinguish a confirmed removal by `"reason"`
+(`"removed by pending edit"`), `"suggested_tools"`
+(`["get_file_summary","search_symbols"]`), and optional `"did_you_mean"`.
+Transient per-row failures set `"retriable":true`: `"error_code":"file_view_pending"`
+(with `"reason":"projection_deferred"`) when that file's view was deferred, and
+`"error_code":"repo_loading"` while bulk query indexes are unavailable. When
+`include_source:true` encounters a deferred file on an existing symbol, that row
+keeps its metadata and sets `"source_state":"pending"` and
+`"source_reason":"external_write"` instead of `"source"`.
 
 CLI verbs (`gortex node`, `gortex call`) start the error message with the line
 `symbol not found: <id>` for both forms, in every output format. The plain

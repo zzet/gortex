@@ -56,27 +56,31 @@ func (s *Server) SetContractAnalysisRuntime(runtime *ContractAnalysisRuntime) {
 // generation), so a stale capture is taken again at least once a second.
 const contractConsumerInputsPoll = time.Second
 
-// ContractAnalysisShouldYield excludes RPCs suspended for this producer from
-// foreground demand. Ordinary active tools and the edit lane retain priority.
+// ContractAnalysisShouldYield reads the shared interactive-pressure signal:
+// a pending MCP edit receipt, or more than two live dispatch grants. RPCs
+// suspended for this producer are left out of the grants, so a caller waiting
+// on contract analysis never parks the analysis it waits for. The edit lane
+// and an installed analysis yield keep their priority.
 func (s *Server) ContractAnalysisShouldYield() bool {
-	if s == nil {
-		return false
-	}
-	if s.analysisYield != nil && s.analysisYield() {
-		return true
-	}
-	if s.editLaneBusy() {
-		return true
-	}
-	return runtimeactivity.Current().ByKind["mcp"] > s.contractAnalysisWaiters.Load()
+	busy, _ := s.ContractAnalysisDemand()
+	return busy
 }
 
-// ContractAnalysisDemand is ContractAnalysisShouldYield with a sequence that
-// moves whenever a tool call starts or ends: a scheduler that samples it now
-// and then still sees the calls that came and went between two samples.
+// ContractAnalysisDemand is ContractAnalysisShouldYield with the signal's
+// transition sequence: a scheduler that samples it now and then still sees a
+// rise and fall of pressure between two samples.
 func (s *Server) ContractAnalysisDemand() (busy bool, seq uint64) {
-	seq = runtimeactivity.KindEpoch("mcp")
-	return s.ContractAnalysisShouldYield(), seq
+	if s == nil {
+		return false, 0
+	}
+	busy, seq = runtimeactivity.InteractivePressureExcluding(int(s.contractAnalysisWaiters.Load()))
+	if !busy && s.analysisYield != nil && s.analysisYield() {
+		busy = true
+	}
+	if !busy && s.editLaneBusy() {
+		busy = true
+	}
+	return busy, seq
 }
 
 type contractConsumerContextKey struct{}
@@ -257,6 +261,28 @@ func (s *Server) awaitContractCohort(ctx, waitCtx context.Context, status *contr
 		epoch := runtime.InputEpoch()
 		binding, pending, err := s.openContractConsumerTargets(waitCtx, selected, checkout, repos, targets)
 		if err == nil {
+			if edit := s.pendingContractSourceEdit(repos, checkout, SessionIDFromContext(ctx)); edit != nil {
+				// A local ACK returns before the watcher patch moves the contract
+				// inputs, so this analysis is current only for the pre-edit
+				// inputs of the caller's own edit. Wait for that edit to report,
+				// then open them again.
+				if waitErr := s.waitContractSourceEdit(waitCtx, edit); waitErr != nil {
+					if ctx.Err() != nil || !status.allowServed {
+						binding.close()
+						return nil, contractWaitRefusal(waitErr, 0)
+					}
+					// Out of time: serve the pre-edit analysis, marked not fresh.
+					status.state, status.reason, status.fresh = graphview.StateBuilding, "source_edit_pending", false
+					binding.served = true
+					if view != nil {
+						complete := graphview.StateComplete
+						view.contractCompleteness = &complete
+					}
+					return binding, nil
+				}
+				binding.close()
+				continue
+			}
 			status.state, status.reason, status.fresh = graphview.StateComplete, "", true
 			binding.served = status.allowServed
 			if view != nil {
@@ -387,6 +413,19 @@ func (s *Server) waitContractInputs(ctx context.Context, since uint64) error {
 	defer cancel()
 	_ = s.contractAnalysisRuntime.WaitInputs(wait, since)
 	return ctx.Err()
+}
+
+// waitContractSourceEdit waits, as a suspended producer waiter, for a pending
+// MCP edit to report its graph publication: the watcher patch that moves the
+// contract inputs must not be parked behind the read waiting for it.
+func (s *Server) waitContractSourceEdit(ctx context.Context, edit <-chan struct{}) error {
+	defer s.enterContractWait(ctx)()
+	select {
+	case <-edit:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 type pendingContractBinding struct {

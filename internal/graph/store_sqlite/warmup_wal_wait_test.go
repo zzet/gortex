@@ -25,9 +25,9 @@ func warmupWALFixture(t *testing.T) (*Store, *sql.DB) {
 	return s, db
 }
 
-func startWarmupFixtureReclaimer(t *testing.T, s *Store, ceilingMB string) {
+func startWarmupFixtureReclaimer(t *testing.T, s *Store, thresholdMB, ceilingMB string) {
 	t.Helper()
-	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "1")
+	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", thresholdMB)
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_CEILING_MB", ceilingMB)
 	oldFloor := walReclaimCeilingFloor
 	walReclaimCeilingFloor = 1 << 20
@@ -79,7 +79,7 @@ func TestWarmupWALWaitKeepsPhysicalHeadroomAfterLogicalReset(t *testing.T) {
 	defer cancel()
 	require.ErrorIs(t, s.AwaitWarmupWAL(ctx), context.DeadlineExceeded)
 	require.Equal(t, before, walFileSize(s.dbPath+"-wal"), "logical reset bypassed physical headroom")
-	startWarmupFixtureReclaimer(t, s, "8")
+	startWarmupFixtureReclaimer(t, s, "1", "8")
 	progress, stop := context.WithTimeout(t.Context(), 2*time.Second)
 	defer stop()
 	require.NoError(t, s.AwaitWarmupWAL(progress), "production nudge must reclaim an otherwise reusable allocation")
@@ -108,7 +108,7 @@ func TestWarmupWALWaitReclaimsLargeRetainedAllocation(t *testing.T) {
 	defer lane.held.Store(false)
 	releaseWriter := s.AnnounceWrite()
 	defer func() { releaseWriter() }()
-	startWarmupFixtureReclaimer(t, s, "1024")
+	startWarmupFixtureReclaimer(t, s, "1", "1024")
 	refused, stop := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	require.ErrorIs(t, s.AwaitWarmupWAL(refused), context.DeadlineExceeded)
 	stop()
@@ -129,6 +129,67 @@ func TestWarmupWALWaitReclaimsLargeRetainedAllocation(t *testing.T) {
 	require.Equal(t, "large-retained-allocation", payload)
 }
 
+func TestWarmupWALWaitReclaimsInsideGenerationWindowWithWaitingTicket(t *testing.T) {
+	s, _ := warmupWALFixture(t)
+	(&fakeBuildLane{}).install(s)
+	require.NoError(t, s.CheckpointWAL())
+	t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", "0")
+	const generation = 77
+	engaged, err := s.BeginGenerationBulkLoad(generation)
+	require.NoError(t, err)
+	require.True(t, engaged)
+	defer func() { require.NoError(t, s.EndGenerationBulkLoadFor(generation)) }()
+	for k := range 3 {
+		_, err := boundChurnWrite(s, k)
+		require.NoError(t, err)
+	}
+	require.Greater(t, s.retirementLogBytes(), int64(1<<20))
+	require.Less(t, s.retirementLogBytes(), int64(32<<20))
+	releaseTicket := s.AnnounceCheckoutRefresh()
+	defer releaseTicket()
+	releaseWriter := s.AnnounceWrite()
+	defer releaseWriter()
+	startWarmupFixtureReclaimer(t, s, "1", "32")
+
+	blocked, stop := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer stop()
+	require.ErrorIs(t, s.AwaitWarmupWAL(blocked), context.DeadlineExceeded, "the competing writer must retain priority")
+	require.Greater(t, s.retirementLogBytes(), int64(1<<20))
+	releaseWriter()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, s.AwaitWarmupWAL(ctx), "the next chunk must not wait for the bulk window to end")
+	require.Less(t, s.retirementLogBytes(), int64(1<<20))
+	gotGeneration, active := s.InGenerationBulkLoad()
+	require.True(t, active)
+	require.EqualValues(t, generation, gotGeneration)
+	require.True(t, s.WriteWanted(), "reclaim must not release the checkout ticket")
+	_, err = boundChurnWrite(s, 3)
+	require.NoError(t, err)
+}
+
+func TestWarmupWALWaitReclaimsPhysicalPressureBelowThreshold(t *testing.T) {
+	s, _ := warmupWALFixture(t)
+	require.NoError(t, s.CheckpointWAL())
+	t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", "0")
+	const halfCeiling = 8 << 20
+	const threshold = 12 << 20
+	walPath := s.dbPath + "-wal"
+	for k := 0; k < 16 && walFileSize(walPath) <= halfCeiling; k++ {
+		_, err := boundChurnWrite(s, k)
+		require.NoError(t, err)
+	}
+	require.Greater(t, s.retirementLogBytes(), int64(halfCeiling))
+	require.Less(t, walFileSize(walPath), int64(threshold))
+	startWarmupFixtureReclaimer(t, s, "12", "16")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, s.AwaitWarmupWAL(ctx))
+	require.LessOrEqual(t, walFileSize(walPath), int64(halfCeiling))
+}
+
 // This is a producer boundary: no next chunk is allocated while an older
 // reader prevents progress. Cancellation refuses it; a real reader release
 // plus checkpoint admits the next actual bounded write.
@@ -145,7 +206,7 @@ func TestWarmupWALWaitGatesNextAllocationUntilReaderProgress(t *testing.T) {
 			require.NoError(t, churnWriteOnce(s, 1))
 			require.Greater(t, s.retirementLogBytes(), int64(1<<20))
 			before := walFileSize(s.dbPath + "-wal")
-			startWarmupFixtureReclaimer(t, s, "32")
+			startWarmupFixtureReclaimer(t, s, "1", "32")
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			if kind == "deadline" {

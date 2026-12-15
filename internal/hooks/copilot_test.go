@@ -202,7 +202,7 @@ func TestHandleCopilotSessionStartEmitsAdditionalContext(t *testing.T) {
 func TestHandleCopilotPostToolUseEnrichesGrepOutput(t *testing.T) {
 	withDaemonReachable(t, true)
 	oldSummary := fileSummaryFn
-	fileSummaryFn = func(_, _ string) (*hookFileSummary, bool) {
+	fileSummaryFn = func(_, _ string, _ *hookFileQuery) (*hookFileSummary, bool) {
 		return &hookFileSummary{Symbols: []summaryNode{
 			{Name: "ValidateToken", Kind: "function", StartLine: 1, EndLine: 10},
 		}}, true

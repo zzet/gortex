@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -226,19 +227,48 @@ func warmAnalysis(ctx context.Context, client *socketClient, deadline time.Durat
 			return gate, attempts, err
 		}
 		gate["analysis_publication"] = payload
-		var receipt struct {
-			Returned    *int            `json:"returned"`
-			Total       *int            `json:"total"`
-			Communities json.RawMessage `json:"communities"`
-		}
-		if err := json.Unmarshal(payload, &receipt); err != nil {
+		pending, err := analysisPublicationPending(payload)
+		if err != nil {
 			return gate, attempts, err
 		}
-		if receipt.Returned == nil || receipt.Total == nil || receipt.Communities == nil {
-			return gate, attempts, errors.New("current analysis has no public durable-generation receipt; phase not measured")
+		if pending {
+			// The first analysis has not published yet: wait for it rather
+			// than start a phase against a daemon that is still settling.
+			if err := waitContext(ctx, time.Second); err != nil {
+				return gate, attempts, fmt.Errorf("analysis publication still pending at the warm-up deadline: %w", err)
+			}
+			continue
 		}
 		return gate, attempts, nil
 	}
+}
+
+// analysisPublicationNotYet is the communities resource's answer before the
+// daemon's first analysis has published.
+const analysisPublicationNotYet = "no communities detected yet"
+
+// analysisPublicationPending reads the communities resource. A receipt with
+// returned, total and communities is the published analysis. The empty answer
+// the resource gives before the first publication is pending, so the gate
+// waits for it. Anything else has no receipt and the phase is not measured.
+func analysisPublicationPending(payload json.RawMessage) (bool, error) {
+	var receipt struct {
+		Returned    *int            `json:"returned"`
+		Total       *int            `json:"total"`
+		Communities json.RawMessage `json:"communities"`
+		Message     string          `json:"message"`
+	}
+	if err := json.Unmarshal(payload, &receipt); err != nil {
+		return false, err
+	}
+	if receipt.Returned != nil && receipt.Total != nil && receipt.Communities != nil {
+		return false, nil
+	}
+	if receipt.Returned == nil && receipt.Total == nil && receipt.Message == analysisPublicationNotYet &&
+		strings.TrimSpace(string(receipt.Communities)) == "[]" {
+		return true, nil
+	}
+	return false, errors.New("current analysis has no public durable-generation receipt; phase not measured")
 }
 
 // Notification support is a recorded capability, not a substitute for a public
