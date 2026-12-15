@@ -284,11 +284,11 @@ func (l *CheckoutLifecycle) retirementBacklogFrom(
 				continue
 			}
 			summary.Nodes += cost.Nodes
-				summary.Edges += cost.Edges
-				summary.IndexedBytesEstimate += cost.IndexedBytesEstimate
-				if cost.Nodes == 0 && cost.Edges == 0 {
-					summary.GraphEmptyGenerations++
-				}
+			summary.Edges += cost.Edges
+			summary.IndexedBytesEstimate += cost.IndexedBytesEstimate
+			if cost.Nodes == 0 && cost.Edges == 0 {
+				summary.GraphEmptyGenerations++
+			}
 		}
 		if summary.Generations > 0 {
 			summary.Accounting = summarizeDebtAccounting(summary.Generations, summary.UnknownGenerations)
