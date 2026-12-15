@@ -955,7 +955,9 @@ go run -trimpath ./bench/load agent-loop --binary /private/bin/gortex --scratch 
 Each cell starts a private daemon and one linked checkout. **1, 4, 8 and 32**
 concurrent MCP sessions edit distinct files, first in independent Go packages,
 then with a shared pricing helper and caller. Use `--agents 4 --topology shared
---loops 2` for a smaller run. Fixture generation, boot and exact worktree admission
+--loops 2` for a smaller run. `--edit-step symbol` makes each loop's edit through
+`edit.symbol` instead of `edit.file`, and `--edit-ack local|full` sets the
+private daemon's `edit.ack` policy (omitted, the product default applies). Fixture generation, boot and exact worktree admission
 are outside the measured workflow. All cells retain their repositories, stores,
 logs and raw replies under `--scratch`.
 

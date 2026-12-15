@@ -18,7 +18,7 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 			return "tool_error", nil
 		}
 		refusal := Attempt{Outcome: "error", Code: remote.Code, Error: remote.Error(), ErrorData: remote.Data}
-		if step == "edit.file" {
+		if loopEditStep(step) {
 			switch editProbeTransientCheckoutRefusal(remote.Message) {
 			case "view_read_only":
 				return "not_admitted:route_moved", nil
@@ -29,7 +29,7 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 				return "not_admitted:" + code, nil
 			}
 		}
-		if step == "edit.file" && strings.HasPrefix(remote.Message, "edit cancelled before the disk commit — nothing was written and the file is unchanged (disk_status=not_applied, receipt=commit-") {
+		if loopEditStep(step) && strings.HasPrefix(remote.Message, "edit cancelled before the disk commit — nothing was written and the file is unchanged (disk_status=not_applied, receipt=commit-") {
 			return "not_applied", nil
 		}
 		code := editProbeRefusalCode(refusal)
@@ -89,9 +89,17 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 	if fresh["exact"] == false || fresh["checkout_id"] != nil && fresh["checkout_id"] != a.checkout {
 		return "wrong_view", body
 	}
-	if step == "edit.file" {
+	if loopEditStep(step) {
+		// edit.file reports the path and its one replacement; edit.symbol
+		// reports the file and the symbol it replaced.
 		path, _ := body["path"].(string)
-		if body["status"] != "applied" || body["replacements"] != json.Number("1") || !editProbeFixturePath(path, t.file) ||
+		applied := body["replacements"] == json.Number("1")
+		if step == "edit.symbol" {
+			path, _ = body["file"].(string)
+			symbol, _ := body["symbol"].(string)
+			applied = strings.HasSuffix(symbol, t.file+"::"+t.name)
+		}
+		if body["status"] != "applied" || !applied || !editProbeFixturePath(path, t.file) ||
 			fresh["checkout_id"] != a.checkout || fresh["exact"] != true || body["disk_status"] != "committed" {
 			return "unconfirmed_edit", body
 		}
