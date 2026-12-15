@@ -157,7 +157,11 @@ func purgeRepositoryRowsTx(ctx context.Context, tx *sql.Tx, prefix string, ids [
 	if err := purgeRepoEdgesTxContext(ctx, tx, ids); err != nil {
 		return false, fmt.Errorf("store_sqlite: PurgeRepo edges: %w", err)
 	}
-	changed := len(ids) > 0
+	sited, err := purgeRepoSitedEdgesTxContext(ctx, tx, prefix)
+	if err != nil {
+		return false, fmt.Errorf("store_sqlite: PurgeRepo sited edges: %w", err)
+	}
+	changed := len(ids) > 0 || sited
 	for _, table := range purgeSidecarTables {
 		res, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE repo_prefix = ?`, prefix)
 		noteTableRows(table, res, err)
@@ -461,6 +465,27 @@ func repoNodeIDsTxContext(ctx context.Context, tx *sql.Tx, repoPrefix string) ([
 	}
 	_ = rows.Close()
 	return ids, nil
+}
+
+// purgeRepoSitedEdgesTxContext deletes every edge sited in the repository
+// (file_path under "<prefix>/"), in every generation. Node-keyed deletion
+// misses edges whose endpoints are not nodes: dataflow edges keyed from a
+// repository-prefixed placeholder ("<prefix>/unresolved::*.x") to a local
+// pseudo-ID or to another repository's node. No read can reach their site
+// once the repository is gone, and nothing else collects them. Surviving
+// consumers' edges are sited in their own repositories and are untouched.
+// edges_by_file leads with file_path, so this is one range seek.
+func purgeRepoSitedEdgesTxContext(ctx context.Context, tx *sql.Tx, prefix string) (bool, error) {
+	if prefix == "" {
+		return false, nil
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM edges WHERE file_path >= ? AND file_path < ?`, prefix+"/", prefix+"0")
+	noteTableRows("edges", res, err)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return err == nil && n > 0, nil
 }
 
 // purgeEdgeChunkRows bounds how many edge rows one incoming-edge DELETE
