@@ -32,7 +32,7 @@ func TestOpenReconcilesBareOwnerJournal(t *testing.T) {
 			}
 			intents, err := f.c.ListTrackingIntents(ctx, observation.Target.CheckoutID)
 			require.NoError(t, err)
-			require.NoError(t, setUserVersion(f.store.db, tc.version))
+			require.NoError(t, setUserVersion(f.store.writerDB, tc.version))
 			require.NoError(t, f.store.Close())
 
 			for range 2 {
