@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -150,19 +149,22 @@ func TestAgentLoopAttribution(t *testing.T) {
 }
 
 // Given the explore task answer for Quote01 in the JSON shape current builds
-// return and in the markdown shape older builds return, when the answer ranks
-// the exact symbol id it is correct, and when only the prompt echo or a
-// neighbour names it, it is not.
+// return and in the markdown shape older builds return, when the likely
+// targets rank the exact symbol id it is correct, and when only the prompt
+// echo, the answer draft or a neighbour names it, it is not.
 func TestAgentLoopExploreTaskRankedID(t *testing.T) {
 	a := loopAgent{repo: privateRepo{Prefix: "shared"}, target: loopTargetFor("shared", 1), checkout: "linked"}
 	idOf := func(t loopTarget) string { return a.repo.Prefix + "/" + t.file + "::" + t.name }
 	id, neighbour := idOf(a.target), idOf(loopTargetFor("shared", 0))
-	draft := func(ids ...string) map[string]any {
-		rows := []any{}
-		for i, id := range ids {
-			rows = append(rows, map[string]any{"id": id, "symbol": id[strings.LastIndex(id, ":")+1:], "evidence": "ranked #" + strconv.Itoa(i+1)})
+	answer := func(draft []string, ranked ...string) map[string]any {
+		draftRows, targetRows := []any{}, []any{}
+		for _, id := range draft {
+			draftRows = append(draftRows, map[string]any{"id": id, "symbol": id[strings.LastIndex(id, ":")+1:], "evidence": "direct match"})
 		}
-		return map[string]any{"task": "Adjust the fixed surcharge in Quote01 (" + id + ")", "answer_draft": rows, "terminal": true}
+		for i, id := range ranked {
+			targetRows = append(targetRows, map[string]any{"rank": i + 1, "id": id, "name": id[strings.LastIndex(id, ":")+1:], "kind": "function"})
+		}
+		return map[string]any{"task": "Adjust the fixed surcharge in Quote01 (" + id + ")", "answer_draft": draftRows, "targets": targetRows, "terminal": true}
 	}
 	markdown := func(lines ...string) json.RawMessage {
 		raw, err := json.Marshal(map[string]any{"content": []any{map[string]any{"type": "text", "text": strings.Join(lines, "\n")}}})
@@ -175,9 +177,10 @@ func TestAgentLoopExploreTaskRankedID(t *testing.T) {
 		reply json.RawMessage
 		want  string
 	}{
-		"json ranks the target":    {loopReply(t, draft(neighbour, id)), "correct"},
-		"json ranks a neighbour":   {loopReply(t, draft(neighbour)), "target_not_ranked"},
-		"json with no answer rows": {loopReply(t, draft()), "target_not_ranked"},
+		"json ranks the target":         {loopReply(t, answer(nil, neighbour, id)), "correct"},
+		"json ranks a neighbour":        {loopReply(t, answer(nil, neighbour)), "target_not_ranked"},
+		"json drafts but does not rank": {loopReply(t, answer([]string{id}, neighbour)), "target_not_ranked"},
+		"json with no rows":             {loopReply(t, answer(nil)), "target_not_ranked"},
 		"markdown ranks the target": {markdown("Task: adjust Quote01 id: "+id,
 			"1. Quote00  function  ·  pricing/quote00.go:3  ·  id: "+neighbour,
 			"2. Quote01  function  ·  pricing/quote01.go:3  ·  id: `"+id+"`"), "correct"},

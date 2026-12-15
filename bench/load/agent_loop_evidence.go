@@ -246,23 +246,25 @@ func (a *loopAgent) unrelatedWait(body map[string]any, delayed time.Duration) *f
 }
 
 // exploreTaskRanksID reports whether a task-mode explore answer ranks the
-// symbol id. Only an exact ranked symbol ID counts, never the echo of the
-// prompt or a neighbour. A JSON answer lists its ranked symbols in
-// answer_draft. Older builds answer in markdown, one ranked line per symbol
-// ending in its id, such as "1. Quote00  function  ·  quotes/lane00/quote00.go:3
-// ·  id: quotes/lane00/quote00.go::Quote00".
+// symbol id among its likely targets. Only an exact ranked symbol ID counts,
+// never the echo of the prompt, a neighbour, or the shorter answer draft. A
+// JSON answer lists the ranked symbols in targets, each with its rank. Older
+// builds answer in markdown, one ranked line per likely target ending in its
+// id, such as "1. Quote00  function  ·  quotes/lane00/quote00.go:3  ·  id:
+// quotes/lane00/quote00.go::Quote00".
 func exploreTaskRanksID(text []byte, id string) bool {
 	if trimmed := strings.TrimSpace(string(text)); strings.HasPrefix(trimmed, "{") {
 		var answer struct {
-			AnswerDraft []struct {
-				ID string `json:"id"`
-			} `json:"answer_draft"`
+			Targets []struct {
+				Rank int    `json:"rank"`
+				ID   string `json:"id"`
+			} `json:"targets"`
 		}
 		if err := json.Unmarshal([]byte(trimmed), &answer); err != nil {
 			return false
 		}
-		for _, row := range answer.AnswerDraft {
-			if row.ID == id {
+		for _, row := range answer.Targets {
+			if row.Rank >= 1 && row.ID == id {
 				return true
 			}
 		}
