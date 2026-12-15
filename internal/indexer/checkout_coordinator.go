@@ -1720,8 +1720,8 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	// at background priority (yieldedCycle).
 	var laneYield *backgroundLaneYield
 	// treeMove abandons the background build when the checkout's watcher
-	// reports a change to a path it reads (checkout_motion.go), up to the
-	// same commit point.
+	// reports a change to a path it reads (checkout_motion.go). A captured
+	// delta can defer the watcher abort while its publication fence runs.
 	var treeMove *backgroundLaneYield
 	if priority == ViewBuildBackground && c.importAdmissionBarrier != nil {
 		c.importAdmissionBarrier(ctx)

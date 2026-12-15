@@ -646,6 +646,9 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		}
 		report.Work.mark("separate_masks_producers")
 		if req.PrePublish != nil {
+			if req.contentProof.active() && !req.contentProof.isUnbounded() {
+				defer pauseTreeMoveAbort(ctx)()
+			}
 			if err := b.measurePrepublish(&report, func() error {
 				return req.PrePublish(req.contentProof.readSet(ctx, plan.indexed, plan.deleted), generationID)
 			}); err != nil {
