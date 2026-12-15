@@ -421,18 +421,28 @@ func TestExternalWorktreeEditAndWriteRedirects(t *testing.T) {
 	st.MutationKnown = true
 	stubFileIndexScope(t, st)
 	sel := worktreeViewSelector(f.target)
-	for _, call := range []HookInput{
-		{ToolName: "Edit", CWD: f.target, ToolInput: map[string]any{"file_path": "a.go"}},
-		{ToolName: "Write", CWD: f.primary, ToolInput: map[string]any{"file_path": filepath.Join(f.target, "a.go")}},
+	writePath := filepath.Join(f.target, "a.go")
+	for _, tc := range []struct {
+		tool, cwd, path, firstLine string
+	}{
+		{"Edit", f.target, "a.go", "Edit of a.go (indexed source). Edits require an exact worktree view."},
+		{"Write", f.primary, writePath, "Write of " + hookLabel(writePath) + " (indexed source). Writes require an exact worktree view."},
 	} {
-		t.Run(call.ToolName, func(t *testing.T) {
+		t.Run(tc.tool, func(t *testing.T) {
+			call := HookInput{ToolName: tc.tool, CWD: tc.cwd, ToolInput: map[string]any{"file_path": tc.path}}
 			withEditBlocking(t, false)
 			advice := enrich(call, 0)
+			if got, _, _ := strings.Cut(advice.context, "\n"); got != "[Gortex] "+tc.firstLine {
+				t.Errorf("advisory first line = %q, want %q", got, "[Gortex] "+tc.firstLine)
+			}
 			if advice.deny || !strings.Contains(advice.context, sel) {
 				t.Errorf("want advisory with the worktree view, got %+v", advice)
 			}
 			withEditBlocking(t, true)
 			block := enrich(call, 0)
+			if got, _, _ := strings.Cut(block.reason, "\n"); got != "[Gortex] BLOCKED: "+tc.firstLine {
+				t.Errorf("block first line = %q, want %q", got, "[Gortex] BLOCKED: "+tc.firstLine)
+			}
 			if !block.deny || !strings.Contains(block.reason, sel) || block.context != advice.context {
 				t.Errorf("want block with the same worktree advice, got %+v", block)
 			}

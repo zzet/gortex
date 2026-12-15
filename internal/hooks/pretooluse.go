@@ -1878,7 +1878,9 @@ func writeRedirect(subject string, alternatives ...string) enrichResult {
 	return writeRedirectResult(body.String(), "To bypass this redirect: unset GORTEX_HOOK_BLOCK_EDIT, or target a path outside the tracked repos.\n")
 }
 
-// Standard and worktree redirects share the same opt-in blocking policy.
+// writeRedirectResult applies the same opt-in blocking policy to standard
+// and worktree redirects. Edit, Write, and shell writes share it so no
+// door can drift into being the quiet one.
 func writeRedirectResult(body, hint string) enrichResult {
 	body += "\n" + toolref.MCPRequiredLine()
 	advisory := "[Gortex] " + body
@@ -1950,7 +1952,7 @@ func (lookup *hookRepoLookup) enrichNativeWrite(tool string, toolInput map[strin
 			operation = "write"
 		}
 		var body strings.Builder
-		fmt.Fprintf(&body, "%s of %s (indexed source). Edits require an exact worktree view.\n", tool, hookLabel(filePath))
+		fmt.Fprintf(&body, "%s of %s (indexed source). %s require an exact worktree view.\n", tool, hookLabel(filePath), tool+"s")
 		body.WriteString(worktreeViewNote(root, st.View))
 		fmt.Fprintf(&body, "  - `edit(operation:%q, target:{file:\"<absolute path>\"}, %s)`\n", operation, worktreeViewSelector(root))
 		return writeRedirectResult(body.String(), "To return to advisory mode, unset GORTEX_HOOK_BLOCK_EDIT.\n")
