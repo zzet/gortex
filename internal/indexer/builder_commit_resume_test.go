@@ -1500,6 +1500,10 @@ func TestCommitBuildRemovalExpiryAndOrphanRecovery(t *testing.T) {
 		c1.mu.Unlock()
 		require.True(t, f1.store.PayloadBuildFlightActive(gen1))
 
+		// Clear the stage hook before spawning the queued cycle goroutine so
+		// the build cannot race reading commitStageReached once the lane opens.
+		c1.builder.commitStageReached = nil
+
 		// Hold interactive lane so coordinator's cycle blocks waiting for admission.
 		releaseLane, err := f1.gate.Acquire(t.Context(), ViewBuildInteractive)
 		require.NoError(t, err)
@@ -1513,7 +1517,6 @@ func TestCommitBuildRemovalExpiryAndOrphanRecovery(t *testing.T) {
 		require.True(t, found && row.State == store_sqlite.ViewGenerationFailed)
 
 		releaseLane()
-		c1.builder.commitStageReached = nil
 		outAfter := <-queuedDone
 		require.NoError(t, outAfter.Err)
 		require.True(t, outAfter.CommitBuilt)
