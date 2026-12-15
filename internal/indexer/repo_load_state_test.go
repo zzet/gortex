@@ -16,6 +16,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/search"
 )
 
@@ -576,4 +577,122 @@ func TestResolveRecoveredRepoDoesNotBlockBatchAdmission(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("ResolveRecoveredRepo blocked behind shared batchMutationGate.RLock")
 	}
+}
+
+// ResolveRecoveredRepo must run edge publication inside
+// beginRepositoryTopologyMutation so reachability readers wait until
+// cross-repo publication completes and stale cached records are invalidated
+// when edges change (while a no-op resolve preserves cached records).
+func TestResolveRecoveredRepoGuardsPublicationAndInvalidatesReach(t *testing.T) {
+	mi := newRepoLoadTestMulti(t)
+	g := mi.Graph()
+	t.Cleanup(func() { reach.AwaitFrontierReads(context.Background()) })
+
+	providerDir := t.TempDir()
+	recoveredDir := t.TempDir()
+	unrelatedDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(providerDir, "go.mod"), []byte("module example.org/provider\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(providerDir, "lib.go"),
+		[]byte("package provider\nfunc SharedProviderFunc() {}\nfunc LocalCaller() { SharedProviderFunc() }\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(recoveredDir, "go.mod"), []byte("module example.org/recovered\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(recoveredDir, "main.go"),
+		[]byte("package recovered\nimport provider \"example.org/provider\"\nfunc RecoveredCaller() { provider.SharedProviderFunc() }\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(unrelatedDir, "go.mod"), []byte("module example.org/unrelated\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(unrelatedDir, "main.go"),
+		[]byte("package unrelated\nfunc Standalone() {}\n"), 0o644))
+
+	// Track recovered before provider so RecoveredCaller starts with a
+	// dep::example.org/provider::SharedProviderFunc edge, then track provider
+	// with global passes deferred so ResolveRecoveredRepo is the pass that
+	// binds the cross-repo call.
+	_, err := mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: recoveredDir, Name: "recovered", Workspace: "shared"})
+	require.NoError(t, err)
+	_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: unrelatedDir, Name: "unrelated", Workspace: "shared"})
+	require.NoError(t, err)
+	mi.mu.Lock()
+	mi.deferGlobalPasses = true
+	mi.mu.Unlock()
+	_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: providerDir, Name: "provider", Workspace: "shared"})
+	mi.mu.Lock()
+	mi.deferGlobalPasses = false
+	mi.mu.Unlock()
+	require.NoError(t, err)
+
+	// Build reachability before ResolveRecoveredRepo runs: SharedProviderFunc
+	// has only LocalCaller in its published reach record.
+	reach.BuildIndex(g)
+	d1, _, _, hit, _ := reach.LookupCached(g, "provider/lib.go::SharedProviderFunc")
+	require.True(t, hit, "fixture must start from a published reach record")
+	require.Equal(t, []string{"provider/lib.go::LocalCaller"}, reachIDs(d1))
+
+	midEntered := make(chan struct{})
+	releaseMid := make(chan struct{})
+	t.Cleanup(mi.SetResolveRecoveredRepoHookForTest(func(phase, prefix string) {
+		if phase == "mid_publish" && prefix == "provider" {
+			close(midEntered)
+			<-releaseMid
+		}
+	}))
+
+	done := make(chan error, 1)
+	go func() {
+		done <- mi.ResolveRecoveredRepo(t.Context(), "provider")
+	}()
+
+	select {
+	case <-midEntered:
+	case err := <-done:
+		t.Fatalf("ResolveRecoveredRepo returned before mid_publish: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("ResolveRecoveredRepo never reached mid_publish")
+	}
+
+	// While paused mid-publication, the topology writer is held so reachability
+	// lookups wait rather than seeing a stale cache or half-published edges,
+	// while unrelated repositories keep their own admission lanes free.
+	require.Equal(t, 1, reach.Topology(g).WholeGraph.Writers)
+	releaseLane, free := mi.TryRepositoryMutationLanes([]string{"unrelated"})
+	require.True(t, free, "unrelated repository lane must remain free during ResolveRecoveredRepo")
+	releaseLane()
+
+	type reachRes struct {
+		d1        []reach.Entry
+		hit       bool
+		truncated bool
+	}
+	lookupCh := make(chan reachRes, 1)
+	go func() {
+		d1, _, _, hit, truncated := reach.LookupContext(t.Context(), g, "provider/lib.go::SharedProviderFunc")
+		lookupCh <- reachRes{d1: d1, hit: hit, truncated: truncated}
+	}()
+	select {
+	case res := <-lookupCh:
+		close(releaseMid)
+		t.Fatalf("reach lookup escaped an active ResolveRecoveredRepo publication: %+v", res)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	close(releaseMid)
+	require.NoError(t, <-done)
+
+	select {
+	case res := <-lookupCh:
+		require.True(t, res.hit)
+		require.False(t, res.truncated)
+		assert.ElementsMatch(t, []string{"provider/lib.go::LocalCaller", "recovered/main.go::RecoveredCaller"}, reachIDs(res.d1))
+	case <-time.After(5 * time.Second):
+		t.Fatal("reach lookup stayed blocked after ResolveRecoveredRepo released")
+	}
+
+	// When a follow-up ResolveRecoveredRepo changes no edges, cached reach
+	// records stay warm (changed=false).
+	reach.BuildIndex(g)
+	d1, _, _, hit, _ = reach.LookupCached(g, "provider/lib.go::SharedProviderFunc")
+	require.True(t, hit)
+	require.ElementsMatch(t, []string{"provider/lib.go::LocalCaller", "recovered/main.go::RecoveredCaller"}, reachIDs(d1))
+
+	require.NoError(t, mi.ResolveRecoveredRepo(t.Context(), "unrelated"))
+	d1, _, _, hit, _ = reach.LookupCached(g, "provider/lib.go::SharedProviderFunc")
+	assert.True(t, hit, "no-op ResolveRecoveredRepo must not invalidate cached reach records")
+	assert.ElementsMatch(t, []string{"provider/lib.go::LocalCaller", "recovered/main.go::RecoveredCaller"}, reachIDs(d1))
 }

@@ -359,13 +359,21 @@ func (cr *CrossRepoResolver) applyGoModuleReindexes(batch []graph.EdgeReindex, s
 // ResolveDeferredGoModuleEdges needs no directory, dependency or whole-repo frontier.
 // Each bounded batch releases the shared resolve lock before the next one starts.
 func (cr *CrossRepoResolver) ResolveDeferredGoModuleEdges(edges []*graph.Edge) error {
+	_, err := cr.ResolveDeferredGoModuleEdgesChanged(edges)
+	return err
+}
+
+// ResolveDeferredGoModuleEdgesChanged resolves deferred Go module edges and
+// reports whether any edge was rebound or demoted.
+func (cr *CrossRepoResolver) ResolveDeferredGoModuleEdgesChanged(edges []*graph.Edge) (bool, error) {
+	stats := &CrossRepoStats{ByRepo: make(map[string]int)}
 	for start := 0; start < len(edges); start += externalCallMutationChunk {
 		end := min(start+externalCallMutationChunk, len(edges))
 		cr.mu.Lock()
-		cr.resolveGoModuleEdgesLocked(edges[start:end], nil)
+		cr.resolveGoModuleEdgesLocked(edges[start:end], stats)
 		cr.mu.Unlock()
 	}
-	return nil
+	return stats.Mutated(), nil
 }
 
 // ResolveDeferredGoModuleEdgeIdentities refetches only current exact rows.
@@ -487,6 +495,9 @@ func (cr *CrossRepoResolver) resolveGoModuleEdgesLocked(edges []*graph.Edge, sta
 	if stats == nil {
 		return
 	}
+	if len(batch) > 0 {
+		stats.mutated = true
+	}
 	for _, row := range batch {
 		if isSyntheticResolveTarget(row.Edge.To) {
 			stats.Unresolved++
@@ -502,19 +513,36 @@ func (cr *CrossRepoResolver) resolveGoModuleEdgesLocked(edges []*graph.Edge, sta
 
 // RetryGoModuleDeps is the revision-keyed migration used after publishing a module.
 func (cr *CrossRepoResolver) RetryGoModuleDeps(ctx context.Context) error {
+	_, err := cr.RetryGoModuleDepsChanged(ctx)
+	return err
+}
+
+// RetryGoModuleDepsChanged runs RetryGoModuleDeps and reports whether any edge
+// changed.
+func (cr *CrossRepoResolver) RetryGoModuleDepsChanged(ctx context.Context) (bool, error) {
 	cr.mu.Lock()
 	defer cr.mu.Unlock()
-	return cr.retryGoModuleDeps(ctx, &CrossRepoStats{ByRepo: make(map[string]int)})
+	stats := &CrossRepoStats{ByRepo: make(map[string]int)}
+	err := cr.retryGoModuleDeps(ctx, stats)
+	return stats.Mutated(), err
 }
 
 // ResolveGoModuleIncomingForRepo probes exact targets for the provider's definitions.
 // Reindexing has no changed-symbol receipt, so stream only its definition IDs and
 // hydrate at most one batch; never load the repository's nodes or edges as a set.
 func (cr *CrossRepoResolver) ResolveGoModuleIncomingForRepo(repo string) error {
+	_, err := cr.ResolveGoModuleIncomingForRepoChanged(repo)
+	return err
+}
+
+// ResolveGoModuleIncomingForRepoChanged probes exact targets for repo's
+// definitions and reports whether any incoming edge changed.
+func (cr *CrossRepoResolver) ResolveGoModuleIncomingForRepoChanged(repo string) (bool, error) {
 	if cr.goModules[repo] == "" {
-		return nil
+		return false, nil
 	}
 	var ids []string
+	changed := false
 	flush := func() error {
 		nodes := cr.graph.GetNodesByIDs(ids)
 		byFile := make(map[string][]*graph.Node)
@@ -530,20 +558,26 @@ func (cr *CrossRepoResolver) ResolveGoModuleIncomingForRepo(repo string) error {
 		}
 		edges := cr.goModuleIncomingEdges(byFile, files)
 		ids = ids[:0]
-		return cr.ResolveDeferredGoModuleEdges(edges)
+		batchChanged, err := cr.ResolveDeferredGoModuleEdgesChanged(edges)
+		if batchChanged {
+			changed = true
+		}
+		return err
 	}
 	for n := range graph.RepoNodeIdentitiesSeq(cr.graph, []string{repo}, graph.KindFunction, graph.KindType, graph.KindInterface) {
 		ids = append(ids, n.ID)
 		if len(ids) == externalCallMutationChunk {
 			if err := flush(); err != nil {
-				return err
+				return changed, err
 			}
 		}
 	}
 	if len(ids) > 0 {
-		return flush()
+		if err := flush(); err != nil {
+			return changed, err
+		}
 	}
-	return nil
+	return changed, nil
 }
 
 // Re-check only marked incoming calls into providers affected by identity edits.
