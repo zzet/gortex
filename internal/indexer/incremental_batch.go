@@ -2140,9 +2140,6 @@ func restubIncomingRefsFromViewWithFence(
 	// An incoming dataflow source can be a placeholder with no node to
 	// evict. Its recording file still owns it and will re-extract it.
 	callerSurvives := func(edge *graph.Edge) bool {
-		if edge == nil {
-			return false
-		}
 		_, sourceEvicted := evicted[edge.From]
 		_, siteReparsed := reparsed[edge.FilePath]
 		return !sourceEvicted && !siteReparsed
@@ -2216,7 +2213,7 @@ func restubIncomingRefsFromViewWithFence(
 				// the eviction deletes is the one a whole index holds.
 				if carryIntoParam(frontier, stage, node) {
 					for _, edge := range view.inByNode[node.ID] {
-						if !callerSurvives(edge) || !callerOwnedDataflowIn(edge.Kind) || graph.IsUnresolvedTarget(edge.To) {
+						if edge == nil || !callerOwnedDataflowIn(edge.Kind) || graph.IsUnresolvedTarget(edge.To) || !callerSurvives(edge) {
 							continue
 						}
 						if _, duplicate := carriedSeen[edge]; !duplicate {
@@ -2229,7 +2226,7 @@ func restubIncomingRefsFromViewWithFence(
 					// go back to the owner (argOfIntoSurvivingOwner) for the
 					// affected-by pass to re-materialize.
 					for _, edge := range view.inByNode[node.ID] {
-						if !callerSurvives(edge) {
+						if edge == nil || !callerSurvives(edge) {
 							continue
 						}
 						if moved := argOfIntoSurvivingOwner(frontier, node, edge); moved != nil {
