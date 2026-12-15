@@ -139,7 +139,7 @@ func exploreFencedRecallLiterals(task string) []string {
 			}
 		}
 		if strings.ContainsRune(line, '\'') {
-			for _, lit := range exploreSingleQuotedCodeLiterals(line) {
+			for _, lit := range exploreSingleQuotedCodeLiterals(line, true) {
 				if inner := strings.TrimSpace(lit); inner != "" {
 					quoted = append(quoted, inner)
 				}

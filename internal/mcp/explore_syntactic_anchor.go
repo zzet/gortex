@@ -785,8 +785,8 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 			}
 		}
 		for _, rf := range proseFiles {
-			taskWithoutCitedPaths = strings.ReplaceAll(taskWithoutCitedPaths, rf, " ")
-			if slash := strings.ReplaceAll(rf, "\\", "/"); slash != rf {
+			taskWithoutCitedPaths = strings.ReplaceAll(taskWithoutCitedPaths, rf.path, " ")
+			if slash := strings.ReplaceAll(rf.path, "\\", "/"); slash != rf.path {
 				taskWithoutCitedPaths = strings.ReplaceAll(taskWithoutCitedPaths, slash, " ")
 			}
 		}
@@ -794,16 +794,25 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 		pathSymbols := exploreTaskPathSymbolPairs(task)
 		primaryScope := s.localizationNodeScopeWithTests(ctx, scope, !intent.test, localizationFileIndexKinds...)
 		dataScope := s.localizationNodeScopeWithTests(ctx, scope, !intent.test, graph.KindConstant, graph.KindVariable)
-		for _, rawFile := range proseFiles {
+		for _, cited := range proseFiles {
 			if len(exactNodes)+len(citedCandidates) >= exploreSourceRangeMaxAnchors || ctx.Err() != nil {
 				break
 			}
+			rawFile := cited.path
 			graphPaths := s.exploreCitedFileGraphPaths(ctx, rawFile, scope)
 			covered := false
 			for _, gp := range graphPaths {
 				_, c := coveredFiles[gp]
 				covered = covered || c
 			}
+			localSentence := cited.localSentence
+			for _, rf := range proseFiles {
+				localSentence = strings.ReplaceAll(localSentence, rf.path, " ")
+				if slash := strings.ReplaceAll(rf.path, "\\", "/"); slash != rf.path {
+					localSentence = strings.ReplaceAll(localSentence, slash, " ")
+				}
+			}
+			localTerms := exploreTerminalTerms(stripLeadingExploreDirective(localSentence))
 			for pathIdx, gp := range graphPaths {
 				if covered {
 					break
@@ -836,19 +845,23 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 						}
 					}
 				}
-				selected, explicit, hasLiteralProof, hasRelevantOverlap := selectExploreCitedFileCandidate(
-					task, rawFile, gp, intent, anchors, pathSymbols, nonPathTerms, ordForFile, ordinaryPos, projected,
+				selected, explicit, hasLiteralProof := selectExploreCitedFileCandidate(
+					task, rawFile, gp, intent, anchors, pathSymbols, ordForFile, ordinaryPos, projected,
 				)
 				if selected == nil || selected.Node == nil {
 					continue
 				}
+				ownTerms := exploreCitedFileOwnTerms(rawFile, selected.Node)
+				localOverlap := exploreTermSetIntersectionCount(ownTerms, localTerms)
+				taskOverlap := exploreTermSetIntersectionCount(ownTerms, nonPathTerms)
 				relevant := shapedClass == rerank.QueryClassPath ||
 					len(nonPathTerms) <= 2 ||
 					(len(proseFiles) == 1 && len(nonPathTerms) <= 3) ||
 					hasLiteralProof ||
 					explicit ||
-					len(ordForFile) > 0 ||
-					hasRelevantOverlap
+					exploreCandidateMatchesTypedAnchorField(anchors, selected.Node) ||
+					localOverlap >= 1 ||
+					taskOverlap >= 2
 				if !relevant {
 					continue
 				}
@@ -965,14 +978,49 @@ done:
 	return false
 }
 
-func exploreProseDirectorySourceFiles(task string, limit int) []string {
+type exploreCitedFileSpec struct {
+	path          string
+	localSentence string
+}
+
+func exploreSentenceBoundaryDot(prose string, dotIdx int) bool {
+	if dotIdx+1 >= len(prose) {
+		return true
+	}
+	next, _ := utf8.DecodeRuneInString(prose[dotIdx+1:])
+	return unicode.IsSpace(next) || strings.ContainsRune("`'\"()[]{}", next)
+}
+
+func exploreCitedFileLocalSentence(prose string, start, end int) string {
+	sentStart := start
+	for sentStart > 0 && start-sentStart < 120 {
+		ch := prose[sentStart-1]
+		if ch == '\n' || ch == '\r' || ch == ';' || ch == '!' || ch == '?' ||
+			(ch == '.' && exploreSentenceBoundaryDot(prose, sentStart-1)) {
+			break
+		}
+		sentStart--
+	}
+	sentEnd := end
+	for sentEnd < len(prose) && sentEnd-end < 120 {
+		ch := prose[sentEnd]
+		if ch == '\n' || ch == '\r' || ch == ';' || ch == '!' || ch == '?' ||
+			(ch == '.' && exploreSentenceBoundaryDot(prose, sentEnd)) {
+			break
+		}
+		sentEnd++
+	}
+	return prose[sentStart:sentEnd]
+}
+
+func exploreProseDirectorySourceFiles(task string, limit int) []exploreCitedFileSpec {
 	if limit <= 0 || !strings.ContainsAny(task, "/\\") {
 		return nil
 	}
 	prose := exploreProseTextWithoutCodeBlocks(task)
 	matches := exploreSourcePathRE.FindAllStringIndex(prose, -1)
 	seen := make(map[string]struct{}, min(limit, len(matches)))
-	var out []string
+	var out []exploreCitedFileSpec
 	for index, match := range matches {
 		start, end := match[0], match[1]
 		tokStart, tokEnd := start, end
@@ -1011,7 +1059,10 @@ func exploreProseDirectorySourceFiles(task string, limit int) []string {
 		key := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(cleanPath, "\\", "/"), "./"))
 		if _, dup := seen[key]; !dup {
 			seen[key] = struct{}{}
-			out = append(out, cleanPath)
+			out = append(out, exploreCitedFileSpec{
+				path:          cleanPath,
+				localSentence: exploreCitedFileLocalSentence(prose, start, end),
+			})
 			if len(out) == limit {
 				break
 			}
@@ -1026,6 +1077,9 @@ func (s *Server) exploreCitedFileGraphPaths(ctx context.Context, rawPath string,
 		return nil
 	}
 	singleRepo, unambiguous := s.resolveExploreSourceLiteralRepoPrefix("", scope)
+	if view := requestViewPathRoot(ctx); view.repoPrefix != "" && singleRepo == "" {
+		singleRepo = strings.TrimSuffix(strings.TrimSpace(view.repoPrefix), "/")
+	}
 	var out []string
 	add := func(p string) {
 		p = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(p)), "./")
@@ -1157,8 +1211,7 @@ func exploreScanCitedFileTextSignals(noPath, base string) (idents, standaloneIde
 		}
 		if after < len(noPath) && noPath[after] == '(' {
 			// Match exploreQueryHasBareCallAnchor: exclude calls qualified by a
-			// non-receiver prefix (`Owner.fn(` or `pkg::fn(`) while allowing
-			// `this.`/`self.`/`super.`/`cls.`.
+			// PascalCase/type receiver (`Owner.fn(` or `Pkg::fn(`).
 			segEnd := -1
 			if start >= 2 && noPath[start-2] == ':' && noPath[start-1] == ':' {
 				segEnd = start - 2
@@ -1171,13 +1224,8 @@ func exploreScanCitedFileTextSignals(noPath, base string) (idents, standaloneIde
 				for segStart > 0 && localizationIdentifierByte(noPath[segStart-1]) {
 					segStart--
 				}
-				if segStart < segEnd {
-					switch strings.ToLower(noPath[segStart:segEnd]) {
-					case "this", "self", "super", "cls":
-					default:
-						qualified = true
-					}
-				}
+				prevSeg := noPath[segStart:segEnd]
+				qualified = len(prevSeg) >= 2 && exploreASCIIUpper(prevSeg[0]) && exploreIdentifierSegment(prevSeg)
 			}
 			if !qualified {
 				bareCalls[tok] = struct{}{}
@@ -1222,37 +1270,48 @@ func exploreScanCitedFileTextSignals(noPath, base string) (idents, standaloneIde
 	return idents, standaloneIdents, bareCalls, baseSymbols
 }
 
-func exploreCitedFilePathOverlapsTerms(rawFile string, nonPathTerms map[string]struct{}) bool {
-	if len(nonPathTerms) == 0 {
-		return false
-	}
+func exploreCitedFileOwnTerms(rawFile string, node *graph.Node) map[string]struct{} {
+	terms := make(map[string]struct{}, 8)
 	slash := strings.ReplaceAll(rawFile, "\\", "/")
 	if ext := filepath.Ext(slash); ext != "" {
 		slash = strings.TrimSuffix(slash, ext)
 	}
 	for term := range exploreTerminalTerms(slash) {
-		if _, generic := exploreCitedPathGenericSegments[term]; generic {
-			continue
-		}
-		if _, hit := nonPathTerms[term]; hit {
-			return true
+		if _, generic := exploreCitedPathGenericSegments[term]; !generic {
+			terms[term] = struct{}{}
 		}
 	}
-	return false
+	if node != nil {
+		for term := range exploreTerminalTerms(node.Name + " " + node.QualName) {
+			terms[term] = struct{}{}
+		}
+	}
+	return terms
+}
+
+func exploreTermSetIntersectionCount(a, b map[string]struct{}) int {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	count := 0
+	for term := range a {
+		if _, hit := b[term]; hit {
+			count++
+		}
+	}
+	return count
 }
 
 func selectExploreCitedFileCandidate(
 	task, rawFile, resolvedPath string, intent exploreQueryIntent,
-	anchors []exploreSyntacticAnchor, pathSymbols []explorePathSymbolPair, nonPathTerms map[string]struct{},
+	anchors []exploreSyntacticAnchor, pathSymbols []explorePathSymbolPair,
 	ord []*rerank.Candidate, ordPos map[string]int, projected []*graph.Node,
-) (*rerank.Candidate, bool, bool, bool) {
+) (*rerank.Candidate, bool, bool) {
 	noPath := strings.ReplaceAll(strings.ReplaceAll(task, rawFile, " "), strings.ReplaceAll(rawFile, "\\", "/"), " ")
 	base := filepath.Base(strings.ReplaceAll(resolvedPath, "\\", "/"))
 	ext := strings.ToLower(filepath.Ext(base))
 	stem := strings.TrimSuffix(base, filepath.Ext(base))
 	idents, standaloneIdents, bareCalls, baseSymbols := exploreScanCitedFileTextSignals(noPath, base)
-	hasPathOverlap := exploreCitedFilePathOverlapsTerms(rawFile, nonPathTerms)
-	hasSymbolOverlap := false
 	var filePathSymbols map[string]struct{}
 	if len(pathSymbols) > 0 {
 		probeNode := &graph.Node{FilePath: resolvedPath}
@@ -1284,14 +1343,6 @@ func selectExploreCitedFileCandidate(
 			return
 		}
 		seen[n.ID] = struct{}{}
-		if !hasPathOverlap && !hasSymbolOverlap && len(nonPathTerms) > 0 {
-			for term := range exploreTerminalTerms(n.Name + " " + n.QualName) {
-				if _, hit := nonPathTerms[term]; hit {
-					hasSymbolOverlap = true
-					break
-				}
-			}
-		}
 		sameStem := strings.EqualFold(strings.TrimSpace(n.Name), stem)
 		namedIdent := false
 		if !sameStem && exploreCodeShapedToken(n.Name) {
@@ -1368,7 +1419,7 @@ func selectExploreCitedFileCandidate(
 	for _, n := range projected {
 		consider(&rerank.Candidate{Node: n, TextRank: -1, VectorRank: -1}, false, len(ordPos))
 	}
-	return best, bestExplicit, bestLiteralProof, hasPathOverlap || hasSymbolOverlap
+	return best, bestExplicit, bestLiteralProof
 }
 
 func exploreSyntacticAnchorRuntimeDataPath(token string) bool {

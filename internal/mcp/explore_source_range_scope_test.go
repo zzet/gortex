@@ -320,6 +320,7 @@ func TestPromoteExploreCitedFileSelectsSFCOwnerAndExplicitMembers(t *testing.T) 
 		{name: "bare_member", task: "Investigate toEdit in app/pages/account/payment/index.vue", want: f.toEdit.ID},
 		{name: "basename_qualified", task: "Investigate app/pages/account/payment/index.vue and index.vue::toEdit", want: f.toEdit.ID},
 		{name: "path_qualified", task: "Investigate app/pages/account/payment/index.vue::toEdit failure", want: f.toEdit.ID},
+		{name: "lowercase_receiver_call", task: "In app/pages/account/payment/index.vue, form.toEdit() fails validation", want: f.toEdit.ID},
 		{name: "different_basename_ignored", task: "Investigate payment bug in app/pages/account/payment/index.vue (compare other_index.vue::toEdit)", want: f.sfcOwner.ID},
 		{name: "dotted_receiver_keeps_sfc_owner", task: "In app/pages/account/payment/index.vue, accountStore.fetchPaymentList() loses SSR context", want: f.sfcOwner.ID},
 		{name: "standalone_var_selected", task: "In app/pages/account/payment/index.vue, inspect accountStore initialization", want: f.accountStoreVar.ID},
@@ -434,17 +435,43 @@ func TestPromoteExploreCitedFileIgnoresIncidentalAndReproducerMentions(t *testin
 			wantHead: f.other.Node.ID,
 		},
 		{
+			name:     "non_phrase_passing_mention",
+			task:     "Fix HTTP retry backoff timeout in scheduler; we took this from src/legacy/http_client.ts",
+			ordinary: []*rerank.Candidate{f.other},
+			wantHead: f.other.Node.ID,
+		},
+		{
 			name:     "url_and_fenced_block_ignored",
 			task:     "See https://example.com/app/pages/account/payment/index.vue and:\n```\napp/pages/account/payment/index.vue\n```\n",
 			ordinary: []*rerank.Candidate{f.other},
 			wantHead: f.other.Node.ID,
 		},
 	}
+	// Populate extra symbols in src/legacy/http_client.ts including one sharing a
+	// distant task term ("handleTimeout") so a passing mention outside the phrase
+	// list cannot pass relevance via 1-of-256 unrelated symbols.
+	extraLegacy := make([]*graph.Node, 0, 100)
+	extraLegacy = append(extraLegacy, &graph.Node{
+		ID: "frontend/src/legacy/http_client.ts::handleTimeout", Name: "handleTimeout",
+		Kind: graph.KindFunction, FilePath: "frontend/src/legacy/http_client.ts", RepoPrefix: "frontend", StartLine: 40, EndLine: 44,
+	})
+	for i := 0; i < 99; i++ {
+		extraLegacy = append(extraLegacy, &graph.Node{
+			ID: fmt.Sprintf("frontend/src/legacy/http_client.ts::helper%d", i), Name: fmt.Sprintf("helper%d", i),
+			Kind: graph.KindFunction, FilePath: "frontend/src/legacy/http_client.ts", RepoPrefix: "frontend", StartLine: 50 + i*2, EndLine: 51 + i*2,
+		})
+	}
+	f.graph.AddBatch(extraLegacy, nil)
+
 	for _, tc := range negatives {
 		t.Run(tc.name, func(t *testing.T) {
 			got := f.srv.promoteExploreSourceRangeCandidates(context.Background(), tc.task, tc.ordinary, f.graph, query.QueryOptions{})
 			require.Equal(t, tc.wantHead, got[0].Node.ID)
 			require.Zero(t, got[0].Signals[exploreCitedFileSignal])
+			if tc.name == "non_phrase_passing_mention" {
+				reserved, _ := reserveExploreConceptImplementation(tc.task, rerank.QueryClassConcept, got, 1)
+				require.Equal(t, tc.wantHead, reserved[0].Node.ID, "max_symbols=1 must not retain an unpromoted passing mention")
+			}
 		})
 	}
 
@@ -483,8 +510,8 @@ func TestPromoteExploreCitedFileMultiRepoIsolation(t *testing.T) {
 		require.Zero(t, got[0].Signals[exploreCitedFileSignal], task)
 		require.False(t, exploreLocalizationExplicitAnchor(task, repoA), task)
 		require.False(t, exploreLocalizationExplicitAnchor(task, repoB), task)
-		require.False(t, exploreQueryHasPathSymbolAnchor(task, repoA), task)
-		require.False(t, exploreQueryHasPathSymbolAnchor(task, repoB), task)
+		require.False(t, exploreQueryHasPathSymbolAnchor(task, repoA, false), task)
+		require.False(t, exploreQueryHasPathSymbolAnchor(task, repoB, false), task)
 	}
 	onlyOneRepoTargets := []exploreTarget{{node: repoA, source: "export function capture() {}"}}
 	require.False(t, exploreAnswerReady("src/payments.ts", onlyOneRepoTargets))

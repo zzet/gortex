@@ -492,26 +492,52 @@ func TestExploreDirectoryPathSyntaxAndSpecificity(t *testing.T) {
 }
 
 func TestExploreCitedFileCompletionAuthorityAndLongReportIsolation(t *testing.T) {
-	paymentSFC := &graph.Node{
+	prefixedSFC := &graph.Node{
 		ID: "frontend/app/pages/account/payment/index.vue::index", Name: "index", Kind: graph.KindType,
 		FilePath: "frontend/app/pages/account/payment/index.vue", RepoPrefix: "frontend", StartLine: 1, EndLine: 125,
 	}
+	// Unprefixed graph shape (as built by `gortex eval-server`): normalizedPath == anchor
+	// even without repo stripping, so completion authority must still gate on query class / evidence.
+	unprefixedSFC := &graph.Node{
+		ID: "app/pages/account/payment/index.vue::index", Name: "index", Kind: graph.KindType,
+		FilePath: "app/pages/account/payment/index.vue", StartLine: 1, EndLine: 125,
+	}
+	unprefixedCapture := &graph.Node{
+		ID: "src/payments.ts::capture", Name: "capture", Kind: graph.KindFunction,
+		FilePath: "src/payments.ts", StartLine: 10, EndLine: 25,
+	}
 
-	// Direct QueryClassPath query with unambiguously resolved citedFile may complete.
-	require.True(t, exploreAnswerReady("app/pages/account/payment/index.vue", []exploreTarget{{node: paymentSFC, citedFile: true}}))
-	require.Equal(t, paymentSFC.ID, exploreLocalizationExplicitTarget("app/pages/account/payment/index.vue", []exploreTarget{{node: paymentSFC, citedFile: true}}))
-
-	// Concept tasks (including long reports and multi-file lists) must not gain
-	// terminal completion authority from citedFile or sourceRange alone.
+	shortConcept := "Check app/pages/account/payment/index.vue where payment methods fail to refresh"
 	longReport := "Payment page fails to refresh methods on account navigation\n\n" +
 		strings.Repeat("Users navigating between account tabs observe stale state when reloading methods. ", 4) + "\n" +
 		"Check `app/pages/account/payment/index.vue` where `useLazyAsyncData('fetch-payments')` runs.\n"
-	require.False(t, exploreAnswerReady(longReport, []exploreTarget{{node: paymentSFC, citedFile: true}}))
-	require.Empty(t, exploreLocalizationExplicitTarget(longReport, []exploreTarget{{node: paymentSFC, citedFile: true}}))
-
 	fourFiles := "Compare app/pages/account/payment/index.vue, app/pages/account/billing/index.vue, app/pages/checkout/payment/index.vue, and app/pages/account/profile/index.vue"
-	require.False(t, exploreAnswerReady(fourFiles, []exploreTarget{{node: paymentSFC, citedFile: true}}))
-	require.Empty(t, exploreLocalizationExplicitTarget(fourFiles, []exploreTarget{{node: paymentSFC, citedFile: true}}))
+
+	for _, tc := range []struct {
+		name string
+		node *graph.Node
+	}{
+		{name: "prefixed_graph", node: prefixedSFC},
+		{name: "unprefixed_graph", node: unprefixedSFC},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Direct QueryClassPath query with unambiguously resolved citedFile may complete.
+			require.True(t, exploreAnswerReady("app/pages/account/payment/index.vue", []exploreTarget{{node: tc.node, citedFile: true}}))
+			require.Equal(t, tc.node.ID, exploreLocalizationExplicitTarget("app/pages/account/payment/index.vue", []exploreTarget{{node: tc.node, citedFile: true}}))
+
+			// Concept tasks (short, long reports, and multi-file lists) must not gain
+			// terminal completion authority from a bare file path or citedFile alone.
+			for _, conceptTask := range []string{shortConcept, longReport, fourFiles} {
+				require.False(t, exploreAnswerReady(conceptTask, []exploreTarget{{node: tc.node, citedFile: true}}), conceptTask)
+				require.Empty(t, exploreLocalizationExplicitTarget(conceptTask, []exploreTarget{{node: tc.node, citedFile: true}}), conceptTask)
+			}
+			// Verified exact literal evidence still grants completion authority on concept tasks.
+			require.True(t, exploreAnswerReady(shortConcept, []exploreTarget{{node: tc.node, citedFile: true, exactContent: true}}))
+		})
+	}
+	// Explicit path::symbol on an unprefixed graph still grants completion authority.
+	require.True(t, exploreAnswerReady("Trace failure in src/payments.ts::capture", []exploreTarget{{node: unprefixedCapture, citedFile: true}}))
+	require.Equal(t, unprefixedCapture.ID, exploreLocalizationExplicitTarget("Trace failure in src/payments.ts::capture", []exploreTarget{{node: unprefixedCapture, citedFile: true}}))
 
 	// A nonexistent backticked path in a long report must not disable structural
 	// bodies or the bare-literal lane.
@@ -632,16 +658,31 @@ func TestExploreQuotedRecallTermsSingleQuotedCodeLiterals(t *testing.T) {
 		{task: "Check useState<string>('mode') default", want: []string{"mode"}},
 		{task: "Check why `index.vue`'s useLazyAsyncData('fetch-payments') fails", want: []string{"index.vue", "fetch-payments"}},
 		{task: "Config object { key: 'simple' } overrides default", want: []string{"simple"}},
+		{task: "Check keys ['fetch-payments', 'account-list'] in loader", want: []string{"fetch-payments", "account-list"}},
 		{task: "Check why `\"` breaks useLazyAsyncData('fetch-payments')", want: []string{"fetch-payments"}},
 		{task: `Unexpected " before useLazyAsyncData('fetch-payments')`, want: []string{"fetch-payments"}},
-		{task: "Cache key 'fetch_payments' expires early", want: []string{"fetch_payments"}},
-		{task: "Event 'account.payment' or 'payment:selected' is dropped", want: []string{"account.payment", "payment:selected"}},
 		{task: "Backticked key `'fetch-payments'` is stale", want: []string{"fetch-payments"}},
+		{task: "Check `'pending'` status in payment loader", want: []string{"pending"}},
+		{task: "Error `'connection reset by peer'` during fetch", want: []string{"connection reset by peer"}},
 		{task: "Verify country code mapping in params('en')", want: []string{"en"}},
 	}
 	for _, tc := range positives {
 		require.Equal(t, tc.want, exploreQuotedRecallTerms(tc.task), tc.task)
 		require.Equal(t, tc.want, exploreQuotedRecallClaimTerms(tc.task), tc.task)
+	}
+
+	// Standalone plain-prose code keys aid retrieval without arming claim gates.
+	retrievalOnly := []struct {
+		task string
+		want []string
+	}{
+		{task: "Cache key 'fetch_payments' expires early", want: []string{"fetch_payments"}},
+		{task: "Event 'account.payment' or 'payment:selected' is dropped", want: []string{"account.payment", "payment:selected"}},
+		{task: "See 'user_id' and 'update:modelValue' fields", want: []string{"user_id", "update:modelValue"}},
+	}
+	for _, tc := range retrievalOnly {
+		require.Equal(t, tc.want, exploreQuotedRecallTerms(tc.task), tc.task)
+		require.Empty(t, exploreQuotedRecallClaimTerms(tc.task), tc.task)
 	}
 
 	fencedTask := "Request fails during hydration:\n```ts\nuseLazyAsyncData('fetch-fenced-payments')\n```\n"
@@ -655,6 +696,7 @@ func TestExploreQuotedRecallTermsSingleQuotedCodeLiterals(t *testing.T) {
 		"perform a ('soft') delete on the record",
 		"modes: 'simple', 'advanced'",
 		"user clicked 'Submit.' twice",
+		"see [the docs, 'here'] for details",
 		"use params('id') when fetching records",
 		"Why does emit('a:b') not fire",
 		"Trace useFetch('/api/payments') handler",

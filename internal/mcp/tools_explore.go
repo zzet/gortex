@@ -360,12 +360,12 @@ func exploreQueryHasBareCallAnchor(query, name string) bool {
 	return false
 }
 
-func exploreQueryHasPathSymbolAnchor(query string, n *graph.Node) bool {
-	return exploreQueryHasPathSymbolAnchorWithRepoStrip(query, n, false)
-}
-
-func exploreQueryHasPathSymbolAnchorWithRepoStrip(query string, n *graph.Node, allowRepoStrip bool) bool {
+func exploreQueryHasPathSymbolAnchor(query string, n *graph.Node, allowRepoStrip bool) bool {
 	if n == nil {
+		return false
+	}
+	pairs := exploreTaskPathSymbolPairs(query)
+	if len(pairs) == 0 {
 		return false
 	}
 	normalizedPath := exploreNormalizedPath(nodeDisplayPath(n))
@@ -376,18 +376,11 @@ func exploreQueryHasPathSymbolAnchorWithRepoStrip(query string, n *graph.Node, a
 			qualName = exploreNormalizedAnchor(n.ID[separator+2:])
 		}
 	}
-	for _, field := range strings.Fields(query) {
-		field = strings.Trim(field, "`'\"()[]{}<>,;?!:.")
-		separator := strings.LastIndex(field, "::")
-		if separator <= 0 || !strings.ContainsAny(field[:separator], "/\\") {
+	for _, pair := range pairs {
+		if !exploreNodeMatchesDirectoryPathAnchor(n, normalizedPath, pair.anchor, allowRepoStrip) {
 			continue
 		}
-		anchor := exploreNormalizedPath(stripExplorePathLineSuffix(field[:separator]))
-		if !exploreNodeMatchesDirectoryPathAnchor(n, normalizedPath, anchor, allowRepoStrip) {
-			continue
-		}
-		symbol := exploreNormalizedAnchor(field[separator+2:])
-		if symbol != "" && (symbol == name || symbol == qualName || strings.HasSuffix(qualName, " "+symbol)) {
+		if pair.symbol == name || pair.symbol == qualName || strings.HasSuffix(qualName, " "+pair.symbol) {
 			return true
 		}
 	}
@@ -644,7 +637,7 @@ func exploreAnswerDraft(task string, targets []exploreTarget) []exploreDraftEntr
 		overlap, longest := exploreDraftTermOverlap(queryTerms, n)
 		_, allowRepoStrip := repoStripAuthorizedKeys[exploreDraftNodeKey(n)]
 		allowRepoStrip = allowRepoStrip && direct
-		explicitAnchor := exploreLocalizationExplicitAnchorWithRepoStrip(query, n, intent, allowRepoStrip) ||
+		explicitAnchor := exploreLocalizationExplicitAnchorWithOptions(query, n, intent, allowRepoStrip, true) ||
 			exploreQualifiedSyntacticAnchorsMatchNode(qualifiedAnchors, n)
 		demotedFixture := exploreIsFixtureNode(n) && exploreLocalizationTestLaneNodeWithIntent(task, n, intent)
 		exact := exploreDraftExactAnchorWithIntent(query, n, intent, allowRepoStrip) || explicitAnchor
@@ -1380,7 +1373,7 @@ func exploreDraftExactAnchorWithIntent(
 	if n == nil {
 		return false
 	}
-	if exploreQueryHasPathSymbolAnchorWithRepoStrip(query, n, allowRepoStrip) {
+	if exploreQueryHasPathSymbolAnchor(query, n, allowRepoStrip) {
 		return true
 	}
 	inlineTest := exploreIsUnrequestedInlineTestNode(n, intent)
@@ -1522,8 +1515,9 @@ func exploreAnswerReady(task string, targets []exploreTarget) bool {
 	matchedNode := func(node *graph.Node) int { return matchedNodeFor(node, queryTerms) }
 	head := targets[0]
 	headMatches := matchedNode(head.node)
-	headAllow := head.citedFile && class == rerank.QueryClassPath
-	headExplicit := exploreLocalizationExplicitAnchorWithRepoStrip(query, head.node, intent, headAllow)
+	allowWholeFilePath := class == rerank.QueryClassPath
+	headAllow := head.citedFile && allowWholeFilePath
+	headExplicit := exploreLocalizationExplicitAnchorWithOptions(query, head.node, intent, headAllow, allowWholeFilePath)
 	strongSourceLiteral := head.sourceLiteral && head.sourceLiteralCallee && !head.exactContentAmbiguous
 	if class == rerank.QueryClassConcept && !headExplicit &&
 		!exploreSyntacticAnchorEvidenceReady(task, targets) && !strongSourceLiteral {
@@ -1845,11 +1839,11 @@ func exploreLocalizationExplicitAnchor(query string, n *graph.Node) bool {
 }
 
 func exploreLocalizationExplicitAnchorWithIntent(query string, n *graph.Node, intent exploreQueryIntent) bool {
-	return exploreLocalizationExplicitAnchorWithRepoStrip(query, n, intent, false)
+	return exploreLocalizationExplicitAnchorWithOptions(query, n, intent, false, true)
 }
 
-func exploreLocalizationExplicitAnchorWithRepoStrip(
-	query string, n *graph.Node, intent exploreQueryIntent, allowRepoStrip bool,
+func exploreLocalizationExplicitAnchorWithOptions(
+	query string, n *graph.Node, intent exploreQueryIntent, allowRepoStrip, allowWholeFilePath bool,
 ) bool {
 	if n == nil {
 		return false
@@ -1863,7 +1857,7 @@ func exploreLocalizationExplicitAnchorWithRepoStrip(
 		rawQual = n.Name
 	}
 	qualName := exploreNormalizedAnchor(rawQual)
-	if exploreQueryHasPathSymbolAnchorWithRepoStrip(query, n, allowRepoStrip) ||
+	if exploreQueryHasPathSymbolAnchor(query, n, allowRepoStrip) ||
 		((!exploreIsFixtureNode(n) || intent.fixture) && exploreQueryHasBareCallAnchor(query, n.Name)) {
 		return true
 	}
@@ -1882,7 +1876,7 @@ func exploreLocalizationExplicitAnchorWithRepoStrip(
 	inlineTest := exploreIsUnrequestedInlineTestNode(n, intent)
 	pathAnchors, hasDirectory := exploreQueryPathAnchors(query)
 	if hasDirectory {
-		if inlineTest {
+		if !allowWholeFilePath || inlineTest {
 			return false
 		}
 		for _, anchor := range pathAnchors {
@@ -1897,7 +1891,7 @@ func exploreLocalizationExplicitAnchorWithRepoStrip(
 	if exploreQueryHasBacktickedTestIdent(query, n) {
 		return true
 	}
-	if !inlineTest {
+	if allowWholeFilePath && !inlineTest {
 		// Same separator fold as above — the basename fallback must see a
 		// file name, not a whole backslash-joined Windows path.
 		path = strings.ReplaceAll(path, "\\", "/")
@@ -1946,9 +1940,10 @@ func exploreLocalizationExplicitTarget(task string, targets []exploreTarget) str
 	if class == rerank.QueryClassConcept {
 		query = stripLeadingExploreDirective(query)
 	}
+	allowWholeFilePath := class == rerank.QueryClassPath
 	for _, target := range targets {
-		allow := target.citedFile && class == rerank.QueryClassPath
-		if target.node != nil && exploreLocalizationExplicitAnchorWithRepoStrip(query, target.node, intent, allow) {
+		allow := target.citedFile && allowWholeFilePath
+		if target.node != nil && exploreLocalizationExplicitAnchorWithOptions(query, target.node, intent, allow, allowWholeFilePath) {
 			return target.node.ID
 		}
 	}
@@ -1970,9 +1965,10 @@ func exploreLocalizationExactTarget(task string, targets []exploreTarget) string
 	if class == rerank.QueryClassConcept {
 		query = stripLeadingExploreDirective(query)
 	}
+	allowWholeFilePath := class == rerank.QueryClassPath
 	for _, target := range targets {
-		allow := target.citedFile && class == rerank.QueryClassPath
-		if target.node != nil && exploreLocalizationExplicitAnchorWithRepoStrip(query, target.node, intent, allow) {
+		allow := target.citedFile && allowWholeFilePath
+		if target.node != nil && exploreLocalizationExplicitAnchorWithOptions(query, target.node, intent, allow, allowWholeFilePath) {
 			return target.node.ID
 		}
 	}
@@ -3959,7 +3955,7 @@ func explorePreferredRefinementSymbol(task string, targets []exploreTarget) stri
 			bodyOverlap:       bodyOverlap,
 			longest:           longest,
 			anchorMatches:     exploreSyntacticAnchorTargetMatchesAnchors(syntacticAnchors, target),
-			explicit:          exploreLocalizationExplicitAnchorWithRepoStrip(query, target.node, intent, allow),
+			explicit:          exploreLocalizationExplicitAnchorWithOptions(query, target.node, intent, allow, true),
 			callable:          callable,
 			generic:           exploreDraftGenericCandidate(target.node, target.source),
 		})
@@ -5398,7 +5394,6 @@ func diversifyRepeatedExploreNames(cands []*rerank.Candidate, class rerank.Query
 	head := cands[:0]
 	for _, cand := range cands {
 		if cand == nil || cand.Node == nil ||
-			cand.Signals[exploreSourceRangeSignal] > 0 ||
 			cand.Signals[exploreCitedFileSignal] > 0 {
 			head = append(head, cand)
 			continue
@@ -6290,6 +6285,12 @@ func exploreQuotedRecallTerms(task string) []string {
 	seen := make(map[string]struct{}, exploreQuotedRecallMaxMinedTerms)
 	out := make([]string, 0, exploreQuotedRecallMaxMinedTerms)
 	out = admitExploreQuotedRecallTerms(task, exploreProseQuotedLiterals(task), out, seen, exploreQuotedRecallMaxTerms)
+	if strings.ContainsRune(task, '\'') && len(out) < exploreQuotedRecallMaxTerms {
+		out = admitExploreQuotedRecallTerms(
+			task, exploreSingleQuotedCodeLiterals(exploreProseTextWithoutCodeBlocks(task), true),
+			out, seen, exploreQuotedRecallMaxTerms,
+		)
+	}
 	return admitExploreQuotedRecallTerms(
 		task, exploreFencedRecallLiterals(task), out, seen, exploreQuotedRecallMaxMinedTerms,
 	)
@@ -6332,13 +6333,15 @@ func exploreProseQuotedLiterals(task string) []string {
 			break
 		}
 		span := rest[:end]
-		if trimmed := strings.TrimSpace(span); len(trimmed) < 2 || trimmed[0] != '\'' || trimmed[len(trimmed)-1] != '\'' || strings.ContainsRune(trimmed[1:len(trimmed)-1], '\'') {
+		if trimmed := strings.TrimSpace(span); len(trimmed) >= 2 && trimmed[0] == '\'' && trimmed[len(trimmed)-1] == '\'' && !strings.ContainsRune(trimmed[1:len(trimmed)-1], '\'') {
+			literals = append(literals, trimmed[1:len(trimmed)-1])
+		} else {
 			literals = append(literals, span)
 		}
 		rest = rest[end+1:]
 	}
 	if strings.ContainsRune(task, '\'') {
-		literals = append(literals, exploreSingleQuotedCodeLiterals(exploreProseTextWithoutCodeBlocks(task))...)
+		literals = append(literals, exploreSingleQuotedCodeLiterals(exploreProseTextWithoutCodeBlocks(task), false)...)
 	}
 	return literals
 }
@@ -6383,7 +6386,7 @@ func exploreIsSingleQuoteCallTargetRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("_$)]>", r)
 }
 
-func exploreSingleQuotedStandaloneCodeKey(inner string, inBacktick bool) bool {
+func exploreSingleQuotedStandaloneCodeKey(inner string) bool {
 	if len(inner) < 2 || strings.ContainsAny(inner, " \t") {
 		return false
 	}
@@ -6392,7 +6395,7 @@ func exploreSingleQuotedStandaloneCodeKey(inner string, inBacktick bool) bool {
 	if (!unicode.IsLetter(first) && first != '_') || (!unicode.IsLetter(last) && !unicode.IsDigit(last)) {
 		return false
 	}
-	hasUnderscore, hasDotOrColon, hasHyphen := false, false, false
+	hasUnderscore, hasDotOrColon := false, false
 	prevSep := false
 	for _, r := range inner {
 		switch {
@@ -6407,36 +6410,11 @@ func exploreSingleQuotedStandaloneCodeKey(inner string, inBacktick bool) bool {
 			}
 			hasDotOrColon = true
 			prevSep = true
-		case r == '-':
-			if prevSep {
-				return false
-			}
-			hasHyphen = true
-			prevSep = true
 		default:
 			return false
 		}
 	}
 	if hasUnderscore {
-		return true
-	}
-	if hasHyphen && !hasDotOrColon {
-		if !inBacktick {
-			return false
-		}
-		segs := strings.Split(inner, "-")
-		if len(segs) < 2 {
-			return false
-		}
-		for _, seg := range segs {
-			if utf8.RuneCountInString(seg) < 2 {
-				return false
-			}
-			r, _ := utf8.DecodeRuneInString(seg)
-			if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
-				return false
-			}
-		}
 		return true
 	}
 	if hasDotOrColon {
@@ -6505,7 +6483,7 @@ func exploreHasClosingDoubleQuote(line string, start, backtickWidth int) bool {
 	return false
 }
 
-func exploreSingleQuotedCodeLiterals(text string) []string {
+func exploreSingleQuotedCodeLiterals(text string, includeStandalone bool) []string {
 	if !strings.ContainsRune(text, '\'') {
 		return nil
 	}
@@ -6516,7 +6494,7 @@ func exploreSingleQuotedCodeLiterals(text string) []string {
 			continue
 		}
 		backtickWidth, braceDepth, bracketDepth, parenDepth, inDouble := 0, 0, 0, 0, false
-		var parenIsCall [32]bool
+		var parenIsCall, bracketIsCode [32]bool
 		for i := 0; i < len(line); {
 			ch := line[i]
 			if ch == '`' && (!inDouble || backtickWidth > 0) {
@@ -6553,6 +6531,21 @@ func exploreSingleQuotedCodeLiterals(text string) []string {
 				case '}':
 					braceDepth = max(0, braceDepth-1)
 				case '[':
+					if bracketDepth < len(bracketIsCode) {
+						nextPos := i + 1
+						for nextPos < len(line) && (line[nextPos] == ' ' || line[nextPos] == '\t') {
+							nextPos++
+						}
+						prevTarget := false
+						if i > 0 {
+							prevR, _ := utf8.DecodeLastRuneInString(line[:i])
+							prevTarget = unicode.IsLetter(prevR) || unicode.IsDigit(prevR) || strings.ContainsRune("_$)]", prevR)
+						}
+						nextCode := nextPos < len(line) &&
+							(line[nextPos] == '\'' || line[nextPos] == '"' || line[nextPos] == '{' || line[nextPos] == '[' ||
+								(line[nextPos] >= '0' && line[nextPos] <= '9'))
+						bracketIsCode[bracketDepth] = prevTarget || nextCode
+					}
 					bracketDepth++
 				case ']':
 					bracketDepth = max(0, bracketDepth-1)
@@ -6621,6 +6614,7 @@ func exploreSingleQuotedCodeLiterals(text string) []string {
 					nextByte = line[nextIdx]
 				}
 				inCall := parenDepth > 0 && parenDepth <= len(parenIsCall) && parenIsCall[parenDepth-1]
+				inCodeBracket := bracketDepth > 0 && bracketDepth <= len(bracketIsCode) && bracketIsCode[bracketDepth-1]
 				exprOK := false
 				switch prevByte {
 				case '(':
@@ -6635,16 +6629,16 @@ func exploreSingleQuotedCodeLiterals(text string) []string {
 						prevIsTarget = unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("_$)]", r)
 					}
 					exprOK = (prevIsTarget && nextByte == ']') ||
-						(nextByte == ',' && strings.IndexByte(line[nextIdx+1:], ']') >= 0)
+						(inCodeBracket && nextByte == ',' && strings.IndexByte(line[nextIdx+1:], ']') >= 0)
 				case ',':
 					exprOK = (inCall && (nextByte == ')' || nextByte == ',')) ||
-						(bracketDepth > 0 && (parenDepth == 0 || inCall) && (nextByte == ']' || nextByte == ','))
+						(inCodeBracket && (parenDepth == 0 || inCall) && (nextByte == ']' || nextByte == ','))
 				case '=':
 					exprOK = nextIdx >= len(line) || strings.IndexByte(";,)]}", nextByte) >= 0
 				case ':':
 					exprOK = braceDepth > 0 && (nextByte == ',' || nextByte == '}')
 				}
-				if exprOK || exploreSingleQuotedStandaloneCodeKey(inner, backtickWidth > 0) {
+				if exprOK || (includeStandalone && exploreSingleQuotedStandaloneCodeKey(inner)) {
 					out = append(out, inner)
 					i = j + 1
 					continue
