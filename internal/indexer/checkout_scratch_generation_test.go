@@ -191,8 +191,11 @@ func TestBackToBackFailuresOweNonEmptyRows(t *testing.T) {
 	if backlog.Generations < 2 {
 		t.Fatalf("backlog holds %d generations, want both failures", backlog.Generations)
 	}
-	if backlog.BytesEstimate <= 0 {
-		t.Fatalf("backlog bytes_estimate = %d with two unpublished generations holding payload", backlog.BytesEstimate)
+	if backlog.BytesEstimate != 0 || backlog.SourceBytes != 0 {
+		t.Fatalf("unpublished payload recorded source bytes: legacy=%d source=%d", backlog.BytesEstimate, backlog.SourceBytes)
+	}
+	if backlog.Accounting != "known" || backlog.Nodes < 2 || backlog.IndexedBytesEstimate <= 0 {
+		t.Fatalf("missing indexed payload accounting for two failed generations: %+v", backlog)
 	}
 }
 
@@ -216,7 +219,10 @@ func discovered(t *testing.T, l *CheckoutLifecycle, generationID int64) bool {
 func TestWALRefusedKeptReservationIsTheScratch(t *testing.T) {
 	ctx := context.Background()
 	f := newCoordinatorFixture(t)
-	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	if err := f.store.EnsureRowCounters(ctx); err != nil {
+		t.Fatalf("EnsureRowCounters: %v", err)
+	}
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
 	coordinatorReconcile(t, c)
 	started := time.Now()
 	old := started.Add(-2 * time.Minute)
@@ -240,8 +246,15 @@ func TestWALRefusedKeptReservationIsTheScratch(t *testing.T) {
 	if !c.retirementInUseContext(ctx, kept) {
 		t.Fatalf("the retained reservation %d is not in use for retirement", kept)
 	}
-	if backlog, err := l.RetirementBacklog(ctx); err != nil || backlog.RetainedScratch != 1 {
+	backlog, err := l.RetirementBacklog(ctx)
+	if err != nil || backlog.RetainedScratch != 1 {
 		t.Fatalf("backlog retained_scratch = %d (err %v), want 1", backlog.RetainedScratch, err)
+	}
+	if payload := backlog.RetainedScratchPayload; payload == nil || payload.Nodes != 1 || payload.IndexedBytesEstimate <= 0 {
+		t.Fatalf("retained scratch payload accounting = %+v, want one indexed node", payload)
+	}
+	if backlog.Nodes != 0 {
+		t.Fatalf("retirement debt counts %d nodes, want no nodes from the held reservation", backlog.Nodes)
 	}
 
 	// A follower neither replaces a hold nor clears the leader's own hold.
@@ -288,7 +301,7 @@ func TestWALRefusedKeptReservationIsTheScratch(t *testing.T) {
 func TestParkOwesScratchRow(t *testing.T) {
 	ctx := context.Background()
 	f := newCoordinatorFixture(t)
-	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
 	coordinatorReconcile(t, c)
 	started := time.Now()
 	old := started.Add(-2 * time.Minute)
@@ -296,6 +309,13 @@ func TestParkOwesScratchRow(t *testing.T) {
 
 	kept := reserveDirtyGeneration(t, f, c, "", "kept", old, true)
 	c.noteReservation(ctx, layer, kept, BuildReport{GenerationID: kept}, errWALRefusal)
+	if got := c.keptReservationID(); got != kept {
+		t.Fatalf("retained reservation before park = %d, want %d", got, kept)
+	}
+	// finishPark closes the coordinator before transferring parked caches.
+	if err := c.Close(); err != nil {
+		t.Fatalf("close coordinator for park: %v", err)
+	}
 	parked, owed := c.takeParkedLayers()
 	if parked.routedCommit == kept || parked.routedDirty == kept {
 		t.Fatalf("parked layers carry the unpublished reservation %d", kept)
@@ -311,8 +331,12 @@ func TestParkOwesScratchRow(t *testing.T) {
 	}
 
 	// A reservation whose coordinator never handed it over.
-	stranded := reserveDirtyGeneration(t, f, c, "", "stranded", old, true)
-	c.noteReservation(ctx, layer, stranded, BuildReport{GenerationID: stranded}, errWALRefusal)
+	former := f.coordinator(t, CheckoutCoordinatorConfig{})
+	stranded := reserveDirtyGeneration(t, f, former, "", "stranded", old, true)
+	former.noteReservation(ctx, layer, stranded, BuildReport{GenerationID: stranded}, errWALRefusal)
+	if got := former.keptReservationID(); got != stranded {
+		t.Fatalf("retained reservation before losing the coordinator = %d, want %d", got, stranded)
+	}
 	restarted := newGenerationRetirementLifecycle(f.store, started)
 	for _, generationID := range []int64{kept, stranded} {
 		if !discovered(t, restarted, generationID) {
@@ -325,13 +349,16 @@ func TestParkOwesScratchRow(t *testing.T) {
 func TestReleaseKeptLeavesAdoptedFlight(t *testing.T) {
 	ctx := t.Context()
 	f := newCoordinatorFixture(t)
-	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
 	coordinatorReconcile(t, c)
 	layer := dirtyLayerID(f.checkoutID)
 	started := time.Now()
 	kept := reserveDirtyGeneration(t, f, c, "", "adopted", started, false)
 	c.noteReservation(ctx, layer, kept, BuildReport{GenerationID: kept}, errWALRefusal)
 
+	if got := c.keptReservationID(); got != kept {
+		t.Fatalf("retained reservation before adoption = %d, want %d", got, kept)
+	}
 	flight, leader, ready, err := f.store.JoinPayloadBuildFlight(ctx, kept, true)
 	if err != nil || !leader || ready {
 		t.Fatalf("adopt reservation %d: leader=%v ready=%v err=%v", kept, leader, ready, err)
