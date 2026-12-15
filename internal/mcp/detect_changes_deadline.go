@@ -20,10 +20,6 @@ import (
 func (s *Server) detectDiffRoot(ctx context.Context, req mcp.CallToolRequest) (repoRoot, repoPrefix string, err error) {
 	repoSelector := strings.TrimSpace(req.GetString("repo", ""))
 	if root := s.embeddedIndexRoot; root != "" {
-		// Git walks up to an enclosing repository when --index names a subdirectory.
-		if top := gitRepoRoot(root); top == "" || pathkey.CanonicalPath(top) != root {
-			return "", "", fmt.Errorf("embedded index must be a Git working tree root to detect changes")
-		}
 		if repoSelector != "" && (!filepath.IsAbs(repoSelector) || pathkey.CanonicalPath(repoSelector) != root) {
 			return "", "", fmt.Errorf("repo %q does not match the embedded index", repoSelector)
 		}

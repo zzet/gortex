@@ -47,7 +47,7 @@ func (s *Server) autoIndexCWDBackground() {
 	if s.multiIndexer.RepoForFile(cwd) != "" {
 		return
 	}
-	root := gitRepoRoot(cwd)
+	root := gitRepoRoot(context.Background(), cwd)
 	if root == "" {
 		// A bare repository's directory has no work tree for git to name.
 		// Its HEAD worktree stands in for it, as for `gortex track` (#1746).
@@ -98,8 +98,8 @@ func (s *Server) autoIndexCWDBackground() {
 
 // gitRepoRoot resolves the git working-tree root containing dir, or "" when
 // dir is not in a git repo.
-func gitRepoRoot(dir string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+func gitRepoRoot(ctx context.Context, dir string) string {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	out, err := gitcmd.Output(gitcmd.WithClass(ctx, gitcmd.Interactive), dir, "rev-parse", "--show-toplevel")
 	if err != nil {

@@ -146,7 +146,25 @@ func TestEmbeddedDetectChanges(t *testing.T) {
 		_, _, err := srv.detectDiffRoot(t.Context(), makeReq("detect_changes", map[string]any{"repo": repo}))
 		require.ErrorContains(t, err, "does not match")
 	}
-	srv.SetEmbeddedIndexRoot(filepath.Join(tree, "dir"))
-	_, _, err := srv.detectDiffRoot(t.Context(), makeReq("detect_changes", nil))
-	require.ErrorContains(t, err, "Git working tree root")
+	t.Run("stalled Git discovery", func(t *testing.T) {
+		blockedGit(t)
+		started := time.Now()
+		res, err := srv.handleDetectChanges(t.Context(), makeReq("detect_changes", map[string]any{
+			"format":          "json",
+			"answer_deadline": started.Add(200 * time.Millisecond).UTC().Format(time.RFC3339Nano),
+		}))
+		require.Less(t, time.Since(started), 2*time.Second, "the answer waited for Git discovery")
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(res))
+		payload := lifecycleResultPayload(t, res)
+		require.Equal(t, true, payload["files_pending"])
+		require.Equal(t, false, payload["complete"])
+		require.Equal(t, tree, payload["repo_root"])
+	})
+	subdir := critiqueTestServer(t)
+	subdir.SetEmbeddedIndexRoot(filepath.Join(tree, "dir"))
+	res, err := subdir.handleDetectChanges(t.Context(), makeReq("detect_changes", nil))
+	require.NoError(t, err)
+	require.True(t, res.IsError)
+	require.Contains(t, toolResultText(res), "Git working tree root")
 }
