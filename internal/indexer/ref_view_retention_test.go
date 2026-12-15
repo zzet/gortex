@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -736,7 +737,11 @@ func TestRefViewRetentionPagedDiscoveryBothJanitorsAndCrossGraphIsolation(t *tes
 				t.Fatalf("graph-b inventory = %+v, want pointed ready controlB=%d", inventories[1].entries, controlB)
 			}
 
-			evictions := f.lifecycle.refViewEvictions(inventories[0])
+			var evictions []refViewCandidate
+			f.lifecycle.refViewEvictions(ctx, inventories[0], func(c refViewCandidate) bool {
+				evictions = append(evictions, c)
+				return true
+			})
 			if len(evictions) != 2 || evictions[0].generationID != unpointedA || evictions[1].generationID != oldA {
 				t.Fatalf("evictions = %+v, want unpointed %d before stale %d", evictions, unpointedA, oldA)
 			}
@@ -960,7 +965,11 @@ func TestRefViewRetentionExactPageMultipleNewerInsertAndCancel(t *testing.T) {
 			t.Fatalf("%s: pointed entries = %d, want 1 (midGen=%d newGen=%d oldGen=%d)",
 				tc.name, pointedCount, midGen, newGen, oldGen)
 		}
-		evictions := moveFixture.lifecycle.refViewEvictions(movedInv[0])
+		var evictions []refViewCandidate
+		moveFixture.lifecycle.refViewEvictions(ctx, movedInv[0], func(c refViewCandidate) bool {
+			evictions = append(evictions, c)
+			return true
+		})
 		if len(evictions) != 2 || evictions[0].generationID != midGen || evictions[1].generationID != newGen {
 			t.Fatalf("%s: evictions after deduplicating moved pointer = %+v, want [midGen=%d, newGen=%d]",
 				tc.name, evictions, midGen, newGen)
@@ -1317,7 +1326,9 @@ func TestRefViewDisplacementHeldBySecondSelectorAndChildAcrossRestart(t *testing
 		requireGenerationStateWithPayload(t, s, a, store_sqlite.ViewGenerationReady)
 		require.Empty(t, l.owed)
 		require.NoError(t, s.MarkPayloadGenerationSuperseded(t.Context(), child))
+		before := viewmetrics.Read()
 		drainDisplacedRef(t, l, child)
+		require.Zero(t, counterDeltaKey(before, viewmetrics.Read(), displacedKey), "child removal is not a selector move")
 		require.Contains(t, l.owed, a, "last-child burst must hand off the parent without another scan")
 		requireGenerationStateWithPayload(t, s, a, store_sqlite.ViewGenerationSuperseded)
 		drainDisplacedRef(t, l, a)
@@ -1410,6 +1421,200 @@ func TestRefViewDisplacementReaderLeaseOnlyAndReSelectionRace(t *testing.T) {
 		require.NotEqual(t, a.GenerationID, rollback.GenerationID)
 		requireGenerationStateWithPayload(t, f.store, rollback.GenerationID, store_sqlite.ViewGenerationReady)
 	})
+}
+
+// A child may belong to another owner and need not be in the ref inventory.
+func holdRefByChild(t testing.TB, s *store_sqlite.Store, parent int64) int64 {
+	t.Helper()
+	id, err := s.Catalog().CreateViewGeneration(t.Context(), store_sqlite.ViewGeneration{
+		OwnerKind: checkoutLayerOwnerKind, GenerationKind: CommitLayerGenerationKind,
+		BaseGenerationID: parent, State: store_sqlite.ViewGenerationReady,
+	})
+	require.NoError(t, err)
+	return id
+}
+
+func TestRefViewRetentionHeldBudget(t *testing.T) {
+	for _, mode := range []string{"sync", "deferred"} {
+		for _, hold := range []string{"ready", "superseded", "stale-selector"} {
+			for _, reason := range []string{viewmetrics.EvictedOverCount, viewmetrics.EvictedOverBytes} {
+				t.Run(mode+"/"+hold+"/"+reason, func(t *testing.T) {
+					checkHeldRefBudget(t, mode, hold, reason)
+				})
+			}
+		}
+	}
+}
+
+func checkHeldRefBudget(t *testing.T, mode, hold, reason string) {
+	f := newRetentionFixture(t, RefViewRetention{})
+	f.lifecycle.refViewRetentionPageSize = 2
+	warm := f.publishGeneration("warm")
+	f.serve("warm", warm, f.now)
+	parent := f.publishGeneration("parent")
+	want := store_sqlite.ViewGenerationReady
+	switch hold {
+	case "superseded":
+		require.NoError(t, f.store.MarkPayloadGenerationSuperseded(t.Context(), parent))
+		want = store_sqlite.ViewGenerationSuperseded
+	case "stale-selector":
+		f.serve("stale", parent, f.now.Add(-8*24*time.Hour))
+	}
+	holdRefByChild(t, f.store, parent)
+	oldest := f.failedGeneration("oldest")
+	f.now = f.now.Add(time.Minute)
+	newest := f.failedGeneration("newest")
+	if reason == viewmetrics.EvictedOverCount {
+		f.lifecycle.refViewRetention.MaxCachedGenerations = 3
+	} else {
+		f.lifecycle.refViewRetention.MaxBytesPerGraph = f.graphBytes() - 1
+	}
+	before := viewmetrics.Read()
+	if mode == "sync" {
+		require.Equal(t, 1, f.lifecycle.sweepRefViewRetention(t.Context()))
+		requireGenerationRetired(t, f.store, oldest)
+	} else {
+		f.lifecycle.queueRefViewRetirements(t.Context())
+		owed := f.lifecycle.owedRetirementSet()
+		require.Len(t, owed, 1)
+		require.Contains(t, owed, oldest)
+	}
+	requireGenerationStateWithPayload(t, f.store, parent, want)
+	requireGenerationStateWithPayload(t, f.store, warm, store_sqlite.ViewGenerationReady)
+	requireCatalogGenerationPresent(t, f.store, newest)
+	after := viewmetrics.Read()
+	require.EqualValues(t, 1, counterDeltaKey(before, after, viewmetrics.RefViewEvictedTotal+"{reason="+reason+"}"))
+	if hold == "stale-selector" {
+		_, found, err := f.catalog.GetRefView(t.Context(), "stale")
+		require.NoError(t, err)
+		require.False(t, found)
+		require.EqualValues(t, 1, counterDeltaKey(before, after, viewmetrics.RefViewEvictedTotal+"{reason=stale}"))
+		require.EqualValues(t, 1, counterDeltaKey(before, after, heldKey))
+	}
+}
+
+func TestRefViewRetentionHoldAfterInventory(t *testing.T) {
+	f := newRetentionFixture(t, RefViewRetention{MaxCachedGenerations: 1})
+	parent := f.publishGeneration("parent")
+	other := f.failedGeneration("other")
+	inv, err := f.lifecycle.collectRefViewInventory(t.Context())
+	require.NoError(t, err)
+	require.Len(t, inv, 1)
+	holdRefByChild(t, f.store, parent)
+	var offered []int64
+	f.lifecycle.refViewEvictions(t.Context(), inv[0], func(c refViewCandidate) bool {
+		offered = append(offered, c.generationID)
+		return f.lifecycle.releaseRefViewCandidate(t.Context(), retentionGraphID, c)
+	})
+	require.Equal(t, []int64{parent, other}, offered)
+	requireGenerationStateWithPayload(t, f.store, parent, store_sqlite.ViewGenerationReady)
+}
+
+func seedHeldRefInventory(t testing.TB, s *store_sqlite.Store, n int) {
+	t.Helper()
+	for range n {
+		id, err := s.Catalog().CreateViewGeneration(t.Context(), store_sqlite.ViewGeneration{
+			GraphID: retentionGraphID, OwnerKind: refViewOwnerKind, GenerationKind: CommitLayerGenerationKind,
+			State: store_sqlite.ViewGenerationReady, StorageBytes: 1024,
+		})
+		require.NoError(t, err)
+		holdRefByChild(t, s, id)
+	}
+}
+
+func refRetentionEditor(t testing.TB, s *store_sqlite.Store) (*Indexer, string) {
+	t.Helper()
+	root := t.TempDir()
+	idx := New(s, builderGoRegistry(), config.Default().Index, zap.NewNop())
+	t.Cleanup(func() { idx.Close() })
+	idx.SetRepoPrefix("unrelated")
+	idx.SetRootPath(root)
+	return idx, filepath.Join(root, "edit.go")
+}
+
+func TestRefViewRetentionHeldInventoryDoesNotWaitForEditor(t *testing.T) {
+	f := newRetentionFixture(t, RefViewRetention{MaxCachedGenerations: 1})
+	seedHeldRefInventory(t, f.store, defaultRefViewRetentionPageSize+1)
+	idx, path := refRetentionEditor(t, f.store)
+	require.NoError(t, os.WriteFile(path, []byte("package unrelated\nfunc Edited() {}\n"), 0644))
+	// Keep the writer busy and queue an actual edit in another repository.
+	// Both janitors must finish their held-only passes without taking a turn.
+	release, err := f.store.HoldWriteGate(t.Context())
+	require.NoError(t, err)
+	done := make(chan struct{})
+	var editErr error
+	go func() {
+		defer close(done)
+		editErr = idx.IndexFile(path)
+	}()
+	defer func() { release(); <-done }()
+	require.Eventually(t, f.store.WriteWanted, 10*time.Second, time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	before := viewmetrics.Read()
+	for range 2 {
+		f.lifecycle.queueRefViewRetirements(ctx)
+		require.Zero(t, f.lifecycle.sweepRefViewRetention(ctx))
+		require.NoError(t, ctx.Err(), "held recovery tried to take the writer")
+	}
+	release()
+	<-done
+	require.NoError(t, editErr)
+	require.NotEmpty(t, f.store.FindNodesByNameInRepo("Edited", "unrelated"))
+	require.Empty(t, f.lifecycle.owedRetirementSet())
+	require.Zero(t, counterDeltaKey(before, viewmetrics.Read(), heldKey))
+}
+
+func BenchmarkRefViewHeldInventory(b *testing.B) {
+	s := builderOpenStore(b, "held")
+	seedHeldRefInventory(b, s, 1200)
+	l := newGenerationRetirementLifecycle(s, time.Now())
+	l.refViewRetention = DefaultRefViewRetention()
+	idx, path := refRetentionEditor(b, s)
+	stop, done := make(chan struct{}), make(chan struct{})
+	var edits atomic.Int64
+	var editErr error
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			name := fmt.Sprintf("Edited%d", i)
+			if editErr = os.WriteFile(path, []byte("package unrelated\nfunc "+name+"() {}\n"), 0644); editErr != nil {
+				return
+			}
+			if editErr = idx.IndexFile(path); editErr != nil {
+				return
+			}
+			if len(s.FindNodesByNameInRepo(name, "unrelated")) == 0 {
+				editErr = fmt.Errorf("edit %s not visible", name)
+				return
+			}
+			edits.Add(1)
+		}
+	}()
+	var writes store_sqlite.WriterAttribution
+	writes.BindStore(s)
+	b.ReportAllocs()
+	b.ResetTimer()
+	store_sqlite.AttributeWriterWrites(&writes, func() {
+		for range b.N {
+			l.queueRefViewRetirements(b.Context())
+		}
+	})
+	b.StopTimer()
+	completed := edits.Load()
+	close(stop)
+	<-done
+	require.NoError(b, editErr)
+	require.Empty(b, l.owedRetirementSet())
+	if stats := writes.Snapshot(); stats.Available {
+		b.ReportMetric(float64(stats.Holds)/float64(b.N), "janitor-writer-holds/op")
+	}
+	b.ReportMetric(float64(completed)/b.Elapsed().Seconds(), "edits/s")
 }
 
 func benchSeedProtectedRefViews(b *testing.B, store *store_sqlite.Store, now time.Time, count int) *CheckoutLifecycle {
