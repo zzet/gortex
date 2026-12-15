@@ -398,7 +398,9 @@ func replaceStaleDaemon(observed daemonIdentity) (daemonDecision, daemonIdentity
 		if current.err != nil && !current.mismatch() {
 			return daemonUnavailable, observedMismatch, daemonHandoffError(identity, "recheck supervised daemon", current.err)
 		}
-		if !canUpgrade || !current.olderThan(binaryVersion()) {
+		// The selected socket may belong to another daemon running the same executable.
+		ownsSocket := current.peerPID > 0 && target.pid == strconv.Itoa(current.peerPID)
+		if !ownsSocket || !canUpgrade || !current.olderThan(binaryVersion()) {
 			if current.mismatch() {
 				return daemonReady, observedMismatch, daemonMismatchError(current)
 			}

@@ -165,6 +165,7 @@ const pinnedServiceRemedy = "if the service points to another binary, update the
 const olderDaemonRemedy = pinnedServiceRemedy + ". Otherwise run `gortex daemon restart`"
 
 type serviceTarget struct {
+	pid         string
 	program     string
 	launchdPath string
 }
@@ -180,7 +181,7 @@ func probeServiceProgram(goos string, timeout time.Duration) (serviceTarget, boo
 	return handoffTarget(goos, os.Getuid(), func(path string) (string, int, error) {
 		return launchctlPrintContext(ctx, path)
 	}, func() (string, error) {
-		return runServiceProbe(ctx, "systemctl", "--user", "show", "--property=ActiveState,ExecStart", daemonServiceName)
+		return runServiceProbe(ctx, "systemctl", "--user", "show", "--property=ActiveState,MainPID,ExecStart", daemonServiceName)
 	})
 }
 
@@ -201,7 +202,7 @@ func handoffTarget(goos string, uid int, launchd launchdProbe, systemd func() (s
 	switch goos {
 	case "darwin":
 		state, lookup := loadedLaunchdService(uid, launchd)
-		return serviceTarget{program: state.Program, launchdPath: state.ServicePath}, lookup != launchdAbsent
+		return serviceTarget{program: state.Program, pid: state.PID, launchdPath: state.ServicePath}, lookup != launchdAbsent
 	case "linux":
 		return systemdHandoffTarget(systemd())
 	default:
@@ -216,19 +217,21 @@ func systemdHandoffTarget(out string, err error) (serviceTarget, bool) {
 	if err != nil {
 		return serviceTarget{}, true
 	}
-	var program, state string
+	var program, state, pid string
 	for line := range strings.SplitSeq(out, "\n") {
 		key, value, _ := strings.Cut(line, "=")
 		switch key {
 		case "ActiveState":
 			state = value
+		case "MainPID":
+			pid = value
 		case "ExecStart":
 			program = systemdProgram(value)
 		}
 	}
 	switch state {
 	case "active":
-		return serviceTarget{program: program}, true
+		return serviceTarget{program: program, pid: pid}, true
 	case "inactive", "failed":
 		return serviceTarget{}, false
 	default:

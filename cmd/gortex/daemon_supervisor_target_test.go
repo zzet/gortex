@@ -23,9 +23,9 @@ func TestEnsureDaemonPinnedService(t *testing.T) {
 		name  string
 		probe func() (serviceTarget, bool)
 	}{
-		{"different program", func() (serviceTarget, bool) { return serviceTarget{program: old}, true }},
-		{"unknown program", func() (serviceTarget, bool) { return serviceTarget{program: ""}, true }},
-		{"missing program", func() (serviceTarget, bool) { return serviceTarget{program: old + ".missing"}, true }},
+		{"different program", func() (serviceTarget, bool) { return serviceTarget{program: old, pid: "27574"}, true }},
+		{"unknown program", func() (serviceTarget, bool) { return serviceTarget{program: "", pid: "27574"}, true }},
+		{"missing program", func() (serviceTarget, bool) { return serviceTarget{program: old + ".missing", pid: "27574"}, true }},
 		{"launchd unreadable", func() (serviceTarget, bool) {
 			// A missing service in one domain says nothing about a domain we could not read.
 			script := newProbeScript(launchctlPrintNoService, launchctlNoSuchService, nil).
@@ -34,7 +34,7 @@ func TestEnsureDaemonPinnedService(t *testing.T) {
 		}},
 		{"system-wide user unit", func() (serviceTarget, bool) {
 			return handoffTarget("linux", 501, nil, func() (string, error) {
-				return "ActiveState=active\nExecStart={ path=" + old + " ; argv[]=" + old + " daemon start ; }\n", nil
+				return "ActiveState=active\nMainPID=27574\nExecStart={ path=" + old + " ; argv[]=" + old + " daemon start ; }\n", nil
 			})
 		}},
 		{"systemd unreachable", func() (serviceTarget, bool) {
@@ -52,6 +52,7 @@ func TestEnsureDaemonPinnedService(t *testing.T) {
 					runningDaemonInfo = func() daemonIdentity {
 						return daemonIdentityFromMismatch(&daemon.ProtocolMismatchError{
 							DaemonVersion:       "v0.64.12",
+							PeerPID:             27574,
 							DaemonProtocolKnown: true,
 							DaemonProtocol:      daemon.ProtocolVersion - 1,
 							ClientProtocol:      daemon.ProtocolVersion,
@@ -108,11 +109,11 @@ func TestLoadedServiceProgram(t *testing.T) {
 	script := newProbeScript(launchctlPrintNoService, launchctlNoSuchService, nil).
 		answer("user/501/"+daemonServiceName, launchctlPrintRunning, 0, nil)
 	exe, ok := handoffTarget("darwin", 501, script.probe, nil)
-	if !ok || exe.program != "/opt/homebrew/bin/gortex" {
+	if !ok || exe.pid != "27574" || exe.program != "/opt/homebrew/bin/gortex" {
 		t.Fatalf("loaded launchd program = %q, loaded=%v", exe.program, ok)
 	}
-	got, ok := systemdHandoffTarget("ExecStart={ path=/usr/local/bin/gortex ; argv[]=/usr/local/bin/gortex daemon start ; ignore_errors=no ; }\nActiveState=active\n", nil)
-	if !ok || got.program != "/usr/local/bin/gortex" || systemdProgram("not a program") != "" {
+	got, ok := systemdHandoffTarget("ExecStart={ path=/usr/local/bin/gortex ; argv[]=/usr/local/bin/gortex daemon start ; ignore_errors=no ; }\nActiveState=active\nMainPID=27574\n", nil)
+	if !ok || got.pid != "27574" || got.program != "/usr/local/bin/gortex" || systemdProgram("not a program") != "" {
 		t.Fatalf("loaded systemd program = %q", got.program)
 	}
 }
@@ -125,7 +126,7 @@ func TestEnsureDaemonRestartsVerifiedDomain(t *testing.T) {
 	}
 	path := "user/501/" + daemonServiceName
 	script := newProbeScript(launchctlPrintNoService, launchctlNoSuchService, nil).
-		answer(path, "program = "+exe+"\n", 0, nil)
+		answer(path, "program = "+exe+"\npid = 27574\n", 0, nil)
 	serviceProgram = func() (serviceTarget, bool) { return handoffTarget("darwin", 501, script.probe, nil) }
 	var restarted string
 	launchdKickstart = func(w io.Writer, target string) error {
@@ -135,6 +136,60 @@ func TestEnsureDaemonRestartsVerifiedDomain(t *testing.T) {
 	decision, _, err := ensureDaemonReadyWithError(true)
 	if err != nil || decision != daemonReady || restarted != path || f.restarts.Load() != 1 || f.stops.Load() != 0 || f.spawns.Load() != 0 {
 		t.Fatalf("restarted %q, want %q: decision=%v err=%v", restarted, path, decision, err)
+	}
+}
+
+func TestEnsureDaemonChecksSocketOwnership(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		servicePID string
+		peerPID    int
+		restart    bool
+	}{
+		{"matching socket", "27574", 27574, true},
+		{"separate socket", "27574", 27575, false},
+		{"unknown service", "", 27574, false},
+		{"unknown peer", "27574", 0, false},
+		{"zero identities", "0", 0, false},
+	} {
+		for label, incompatible := range map[string]bool{"compatible": false, "incompatible": true} {
+			t.Run(tc.name+"/"+label, func(t *testing.T) {
+				f := installStaleDaemonFixture(t, "v0.64.12", "v0.64.13")
+				serviceProgram = func() (serviceTarget, bool) {
+					return systemdHandoffTarget("ActiveState=active\nMainPID="+tc.servicePID+"\nExecStart={ path="+exe+" ; argv[]="+exe+" daemon start ; }\n", nil)
+				}
+				fresh := runningDaemonInfo
+				runningDaemonInfo = func() daemonIdentity {
+					if f.restarts.Load() != 0 {
+						return fresh()
+					}
+					if incompatible {
+						return daemonIdentityFromMismatch(&daemon.ProtocolMismatchError{
+							DaemonVersion: "v0.64.12", DaemonProtocolKnown: true, DaemonProtocol: daemon.ProtocolVersion - 1,
+							ClientProtocol: daemon.ProtocolVersion, PeerPID: tc.peerPID,
+						})
+					}
+					return daemonIdentity{version: "v0.64.12", protocol: daemon.ProtocolVersion, protocolKnown: true, peerPID: tc.peerPID}
+				}
+				decision, observed, err := ensureDaemonReadyWithError(true)
+				if tc.restart {
+					if decision != daemonReady || err != nil || f.restarts.Load() != 1 || f.stops.Load() != 0 || f.spawns.Load() != 0 {
+						t.Fatalf("verified owner did not restart once: decision=%v err=%v", decision, err)
+					}
+					return
+				}
+				if decision != daemonReady || observed.mismatch() != incompatible || errors.Is(err, daemon.ErrProtocolVersionMismatch) != incompatible || (!incompatible && err != nil) {
+					t.Fatalf("decision=%v observed=%+v err=%v", decision, observed, err)
+				}
+				if f.stops.Load() != 0 || f.spawns.Load() != 0 || f.restarts.Load() != 0 {
+					t.Fatal("an unverified socket must not trigger a replacement")
+				}
+			})
+		}
 	}
 }
 
