@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/server"
+	"github.com/zzet/gortex/internal/testdsn"
 )
 
 // Issue #1820: a cold first index that hit a full volume left the repository
@@ -42,13 +44,46 @@ func TestWarmupStorageFailureMakesHealthReportTheFailedRepository(t *testing.T) 
 
 	runWarmup(t, context.Background(), f)
 
-	load, ok := f.mi.RepoLoadFor(f.repos["full"])
-	require.True(t, ok)
-	require.Equal(t, indexer.RepoLoadFailed, load.State, "reason: %s", load.Reason)
-	require.Contains(t, load.Reason, "storage operation failed")
+	assertWarmupFailedRepositoryHealth(t, f, "full", "storage operation failed")
 	fine, ok := f.mi.RepoLoadFor(f.repos["fine"])
 	require.True(t, ok)
 	require.Equal(t, indexer.RepoLoadReady, fine.State, "the other repository still loads: %s", fine.Reason)
+}
+
+func TestWarmupRowCounterWriteFailureMakesHealthReportTheFailedRepository(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off")
+	t.Setenv("GORTEX_SQLITE_ROW_COUNTERS", "1")
+	f := newWarmupWALRetryFixture(t, "counter-failure")
+	ctx := t.Context()
+	require.Zero(t, f.g.NodeCount())
+	require.NoError(t, f.g.EnsureRowCounters(ctx))
+	require.True(t, f.g.RowCountersReady())
+
+	path, err := f.g.MainDatabasePath(ctx)
+	require.NoError(t, err)
+	db, err := sql.Open("sqlite", testdsn.FileURI(path, ""))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	// Seed is complete. Refuse the installed node INSERT trigger's write
+	// to the counter table while the real first-index drain is persisting.
+	_, err = db.ExecContext(ctx, `CREATE TRIGGER test_fail_counter_write
+		BEFORE INSERT ON generation_row_counts WHEN NEW.nodes > 0
+		BEGIN SELECT RAISE(ABORT, 'fixture first-index counter write failed'); END`)
+	require.NoError(t, err)
+
+	runWarmup(t, ctx, f)
+	require.Zero(t, f.g.NodeCount(), "the graph insert must roll back with the counter write")
+	assertWarmupFailedRepositoryHealth(t, f, "counter-failure", "fixture first-index counter write failed")
+}
+
+func assertWarmupFailedRepositoryHealth(t *testing.T, f *warmupWALRetryFixture, name, reason string) {
+	t.Helper()
+	root := f.repos[name]
+	load, ok := f.mi.RepoLoadFor(root)
+	require.True(t, ok)
+	require.Equal(t, indexer.RepoLoadFailed, load.State, "reason: %s", load.Reason)
+	require.Contains(t, load.Reason, reason)
 
 	clock := newFakeHealthClock()
 	clock.t = time.Now()
@@ -62,13 +97,13 @@ func TestWarmupStorageFailureMakesHealthReportTheFailedRepository(t *testing.T) 
 	require.NoError(t, err)
 	var row *daemon.TrackedRepoStatus
 	for i := range status.TrackedRepos {
-		if status.TrackedRepos[i].Path == f.repos["full"] {
+		if status.TrackedRepos[i].Path == root {
 			row = &status.TrackedRepos[i]
 		}
 	}
 	require.NotNil(t, row, "the failed repository must stay in the status inventory: %+v", status.TrackedRepos)
 	assert.Equal(t, daemon.RepoStateFailed, row.State)
-	assert.Contains(t, row.StateReason, "storage operation failed")
+	assert.Contains(t, row.StateReason, reason)
 	assert.Equal(t, "FAILED", repoStateLabel(*row))
 	require.NotNil(t, status.Health)
 	assert.Equal(t, daemon.HealthStatusDegraded, status.Health.Status)
@@ -86,11 +121,14 @@ func TestWarmupStorageFailureMakesHealthReportTheFailedRepository(t *testing.T) 
 	require.Len(t, health.Reasons, 1)
 	assert.Equal(t, daemon.HealthReasonRepoFailed, health.Reasons[0].Code)
 	assert.Equal(t, load.Prefix, health.Reasons[0].Prefix)
+	assert.Contains(t, health.Reasons[0].Message, reason)
 
 	// /healthz: still live until the failure has held for the dwell, then 503.
 	healthz := &healthzState{}
 	healthz.set(controller.healthSnapshot)
 	assert.Equal(t, http.StatusOK, serveHealthz(t, healthz).Code)
 	clock.advance(healthTerminalDwell + time.Second)
-	assert.Equal(t, http.StatusServiceUnavailable, serveHealthz(t, healthz).Code)
+	terminal := serveHealthz(t, healthz)
+	assert.Equal(t, http.StatusServiceUnavailable, terminal.Code)
+	assert.Contains(t, terminal.Body.String(), `"code":"repo_failed"`)
 }
