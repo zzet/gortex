@@ -441,7 +441,7 @@ func (f *Federator) fanOut(ctx context.Context, tool string, body []byte, remote
 			zap.String("tool", tool),
 			zap.String("target_slug", rem.Slug),
 			zap.String("cwd", audit.Cwd),
-			zap.String("session_id", audit.SessionID),
+			zap.String("session_id", StatusSessionID(audit.SessionID)),
 			zap.String("via", "fan-out"))
 
 		if f.breaker.isOpen(rem.Slug) {
