@@ -276,7 +276,7 @@ func TestReadRegularFileGitMissingBlobHasUnknownSize(t *testing.T) {
 	}
 	src := regularGitTree(t, root, tree)
 	data, meta, err := ReadRegularFile(t.Context(), src, "go.mod", 64)
-	if data != nil || meta.Size >= 0 || !errors.Is(err, ErrRegularFileSizeUnknown) || errors.Is(err, fs.ErrNotExist) {
+	if data != nil || meta.Size >= 0 || !errors.Is(err, ErrRegularFileSizeUnknown) || !errors.Is(err, ErrObjectMissing) || errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("unknown size = %q, %+v, %v", data, meta, err)
 	}
 	if src.spawnCount() != 0 {

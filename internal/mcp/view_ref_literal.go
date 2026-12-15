@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
@@ -34,7 +36,7 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 	}
 	session, bound := s.sessionScopeOptions(ctx)
 	scope := queryOptionsForResolvedScope(resolved)
-	shared, perRepo := splitPathFilterForRepos(paths, repos)
+	shared, perRepo := splitPathFilterForRepos(normalizePathPrefixesWith(paths, filepath.ToSlash), repos)
 	prefixes := append(shared, perRepo[files.repoPrefix]...)
 	// A different repo's qualified filters select no paths here. An empty remainder selects this entire repo.
 	filtered := (len(prefixes) > 0 || len(perRepo) > 0) && !slices.Contains(prefixes, "")
@@ -48,7 +50,7 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 		if n == nil || n.RepoPrefix != files.repoPrefix || (bound && !session.ScopeAllows(n)) || !scope.ScopeAllows(n) {
 			continue
 		}
-		rel := repoRelativePath(n)
+		rel := strings.TrimPrefix(filepath.ToSlash(n.FilePath), files.repoPrefix+"/")
 		if filtered && !pathMatchesAnyPrefix(rel, prefixes) {
 			continue
 		}

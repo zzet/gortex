@@ -9,6 +9,7 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 )
 
@@ -117,4 +118,49 @@ func TestRefLiteralSearchThroughFacade(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, res.IsError, viewResultText(t, res))
 	require.Equal(t, []string{"repo/edit.go"}, searchTextMatchPaths(t, res))
+}
+
+func TestRefLiteralSearchPrunedBlobWithdrawsSource(t *testing.T) {
+	stack := newRefStack(t)
+	const ref = "refs/heads/feature"
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	id := stack.refViewGeneration(t)
+	before := refProducerStates(t, stack, id)
+	blob := refGit(t, stack.repo, "rev-parse", ref+":edit.go")
+	if err := os.Remove(filepath.Join(stack.repo, ".git", "objects", blob[:2], blob[2:])); err != nil {
+		t.Skipf("fixture requires a loose blob: %v", err)
+	}
+	res, err := stack.call(t, "search_text", refSelector("git_ref", ref),
+		map[string]any{"query": "func New", "path": "edit.go"}, stack.srv.handleSearchText)
+	require.NoError(t, err)
+	assertToolError(t, res, graphview.CodeSourceObjectMissing)
+	before[string(graphview.CapSourceSnapshot)] = store_sqlite.ProducerStateUnavailable
+	require.Equal(t, before, refProducerStates(t, stack, id))
+}
+
+func TestRefLiteralSearchPreservesBackslashOnPOSIX(t *testing.T) {
+	if filepath.Separator != '/' {
+		t.Skip("backslash is a path separator")
+	}
+	stack := newRefStack(t)
+	require.NoError(t, os.Mkdir(filepath.Join(stack.repo, "a"), 0755))
+	refWriteFiles(t, stack.repo, map[string]string{
+		"a\\b.go": "package repo\nfunc BackslashMarker() {}\n",
+		"a/b.go":  "package nested\nfunc SlashMarker() {}\n",
+	})
+	refGit(t, stack.repo, "add", "-A")
+	refGit(t, stack.repo, "commit", "-m", "add distinct paths")
+	const ref = "refs/heads/main"
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	for _, tc := range []struct{ query, file string }{
+		{"BackslashMarker", "a\\b.go"}, {"SlashMarker", "a/b.go"},
+	} {
+		for _, filter := range []string{"", "repo/" + tc.file} {
+			res, err := stack.call(t, "search_text", refSelector("git_ref", ref),
+				map[string]any{"query": tc.query, "path": filter}, stack.srv.handleSearchText)
+			require.NoError(t, err)
+			require.False(t, res.IsError, viewResultText(t, res))
+			require.Equal(t, []string{"repo/" + tc.file}, searchTextMatchPaths(t, res))
+		}
+	}
 }
