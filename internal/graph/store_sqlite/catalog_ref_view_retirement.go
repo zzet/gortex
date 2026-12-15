@@ -223,8 +223,8 @@ DELETE FROM ref_views
 }
 
 // MarkUnreferencedRefViewGenerationSuperseded makes an unpointed ready
-// generation durable retirement work. A ref view attached after candidate
-// selection wins the compare-and-set and leaves the generation unchanged.
+// generation durable retirement work. Recheck all durable holders, including
+// children outside the ref inventory, in the same transaction as the change.
 func (c *Catalog) MarkUnreferencedRefViewGenerationSuperseded(
 	ctx context.Context,
 	generationID int64,
@@ -234,17 +234,13 @@ func (c *Catalog) MarkUnreferencedRefViewGenerationSuperseded(
 	}
 	var marked bool
 	err := c.withTx(ctx, func(tx *sql.Tx) error {
+		held, err := viewGenerationRetirementReferencedTx(ctx, tx, generationID)
+		if err != nil || held {
+			return err
+		}
 		result, err := tx.ExecContext(ctx, `
-UPDATE view_generations
-SET state = ?
-WHERE generation_id = ?
-  AND state = ?
-  AND NOT EXISTS (
-    SELECT 1 FROM ref_views WHERE active_generation_id = ?
-  )`,
-			string(ViewGenerationSuperseded), generationID,
-			string(ViewGenerationReady), generationID,
-		)
+UPDATE view_generations SET state = ? WHERE generation_id = ? AND state = ?`,
+			string(ViewGenerationSuperseded), generationID, string(ViewGenerationReady))
 		if err != nil {
 			return err
 		}

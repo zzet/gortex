@@ -2241,7 +2241,7 @@ func (c *Catalog) ViewGenerationReferences(
 	if generationID <= 0 {
 		return refs, fmt.Errorf("%w: generation_id %d", ErrCatalogInvalidValue, generationID)
 	}
-	err := c.store.db.QueryRowContext(ctx, viewGenerationReferencesSQL,
+	err := c.store.readPool().QueryRowContext(ctx, viewGenerationReferencesSQL,
 		generationID, generationID, generationID, generationID, generationID, generationID, generationID,
 	).Scan(&refs.Routed, &refs.RefViewed, &refs.Based, &refs.GraphActive, &refs.DedicatedPublication, &refs.ContractAttached)
 	return refs, err

@@ -3573,13 +3573,13 @@ func (l *CheckoutLifecycle) stopCheckoutWorkspaces(root string) {
 }
 
 // oweRetirement records generations the lifecycle has to collect because no
-// coordinator is left to offer them. New debt is counted owed and wakes an
-// idle retirement worker, as a coordinator's deferral does.
-func (l *CheckoutLifecycle) oweRetirement(generations ...int64) {
+// coordinator is left to offer them. It returns the number newly queued;
+// only new debt is counted owed and wakes the idle retirement worker.
+func (l *CheckoutLifecycle) oweRetirement(generations ...int64) int {
 	if l == nil || l.store == nil || len(generations) == 0 {
-		return
+		return 0
 	}
-	added := make([]int64, 0, len(generations))
+	var added []int64
 	l.coordMu.Lock()
 	if l.owed == nil {
 		l.owed = make(map[int64]struct{}, len(generations))
@@ -3588,9 +3588,13 @@ func (l *CheckoutLifecycle) oweRetirement(generations ...int64) {
 		if generationID <= 0 {
 			continue
 		}
-		if _, known := l.owed[generationID]; !known {
-			added = append(added, generationID)
+		if _, known := l.owed[generationID]; known {
+			continue
 		}
+		if added == nil {
+			added = make([]int64, 0, len(generations))
+		}
+		added = append(added, generationID)
 		l.owed[generationID] = struct{}{}
 	}
 	l.coordMu.Unlock()
@@ -3600,6 +3604,7 @@ func (l *CheckoutLifecycle) oweRetirement(generations ...int64) {
 	if len(added) > 0 {
 		notifyDeferredRetirementWork()
 	}
+	return len(added)
 }
 
 // oweRoutedGenerations remembers what a checkout's route names, so the payload

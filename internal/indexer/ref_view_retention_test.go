@@ -449,6 +449,16 @@ func TestRefViewRetentionOverBudgetProtectedEntryRecordedNotRecoverable(t *testi
 	require.Zero(t, gauge())
 }
 
+// acceptedRefViewEvictions records the leaf order assuming each offer succeeds.
+func acceptedRefViewEvictions(ctx context.Context, l *CheckoutLifecycle, inv refViewGraphInventory) ([]refViewCandidate, refViewRetentionResult) {
+	var offers []refViewCandidate
+	result := l.refViewEvictions(ctx, inv, func(c refViewCandidate) bool {
+		offers = append(offers, c)
+		return !c.detachOnly
+	})
+	return offers, result
+}
+
 func TestRefViewRetentionSharedParentDedicatedBaseAndConcurrentGuards(t *testing.T) {
 	for _, mode := range []string{"last-child", "lease", "reselection", "detach"} {
 		t.Run(mode, func(t *testing.T) {
@@ -462,20 +472,20 @@ func TestRefViewRetentionSharedParentDedicatedBaseAndConcurrentGuards(t *testing
 			last := f.publishLayer(retentionGraphID, "last", CommitLayerGenerationKind, parent, 1)
 			cost := f.costs(parent, first, last)
 			pin := cost[parent].IndexedBytesEstimate + cost[last].IndexedBytesEstimate
-			plan := func() refViewEvictionPlan {
+			inventory := func() refViewGraphInventory {
 				inv, err := f.lifecycle.collectRefViewInventory(ctx)
 				require.NoError(t, err)
-				return f.lifecycle.planRefViewEvictions(inv[0])
+				return inv[0]
 			}
 			switch mode {
 			case "last-child":
 				// Removing only the first tip still leaves the graph one
 				// byte over: the shared parent hasn't been released.
 				f.lifecycle.refViewRetention.MaxBytesPerGraph = pin - 1
-				p := plan()
-				require.Len(t, p.candidates, 2)
-				require.Equal(t, first, p.candidates[0].generationID)
-				require.Equal(t, last, p.candidates[1].generationID)
+				offers, p := acceptedRefViewEvictions(ctx, f.lifecycle, inventory())
+				require.Len(t, offers, 2)
+				require.Equal(t, first, offers[0].generationID)
+				require.Equal(t, last, offers[1].generationID)
 				require.Equal(t, cost[parent].IndexedBytesEstimate, p.remaining.IndexedBytesEstimate)
 				// Neither the dedicated base nor two copies of the shared
 				// parent should force out the second tip at this exact cap.
@@ -493,11 +503,12 @@ func TestRefViewRetentionSharedParentDedicatedBaseAndConcurrentGuards(t *testing
 				require.Equal(t, 1, f.lifecycle.sweepRefViewRetention(ctx))
 				require.True(t, f.liveGenerations()[last])
 			case "reselection":
-				p := plan()
-				require.Len(t, p.candidates, 3)
-				require.Equal(t, parent, p.candidates[2].generationID)
+				inv := inventory()
+				offers, _ := acceptedRefViewEvictions(ctx, f.lifecycle, inv)
+				require.Len(t, offers, 3)
+				require.Equal(t, parent, offers[2].generationID)
 				f.serve("last", last, f.now) // wins after discovery, before release
-				f.lifecycle.applyRefViewEvictions(ctx, retentionGraphID, p, true)
+				f.lifecycle.applyRefViewEvictions(ctx, inv, queueRefViews)
 				require.Equal(t, map[int64]struct{}{first: {}}, f.lifecycle.owedRetirementSet())
 				require.Equal(t, store_sqlite.ViewGenerationReady, f.costs(last)[last].State)
 			case "detach":
@@ -514,7 +525,8 @@ func TestRefViewRetentionSharedParentDedicatedBaseAndConcurrentGuards(t *testing
 				require.Zero(t, counterDeltaKey(before, viewmetrics.Read(), viewmetrics.RefViewEvictedTotal+"{reason="+viewmetrics.EvictedStale+"}"))
 				f.lifecycle.queueRefViewRetirements(ctx)
 				require.Empty(t, f.lifecycle.owedRetirementSet())
-				require.Empty(t, plan().candidates)
+				offers, _ := acceptedRefViewEvictions(ctx, f.lifecycle, inventory())
+				require.Empty(t, offers)
 				return
 			}
 			require.Equal(t, store_sqlite.ViewGenerationReady, f.costs(parent)[parent].State)
@@ -586,10 +598,10 @@ func TestRefViewRetentionBlocksBrokenChains(t *testing.T) {
 		inv.entries[0].lastSelected = now.Unix()
 		inv.entries = append(inv.entries, refViewInventoryEntry{generationID: 1000})
 		inv.entries[0].priced, inv.entries[0].indexedBytes = true, 1000
-		p := l.planRefViewEvictions(inv)
-		require.Len(t, p.candidates, 1)
-		require.EqualValues(t, 1000, p.candidates[0].generationID)
-		require.False(t, p.overBudgetProtected)
+		offers, p := acceptedRefViewEvictions(t.Context(), l, inv)
+		require.Len(t, offers, 1)
+		require.EqualValues(t, 1000, offers[0].generationID)
+		require.Zero(t, p.protectedOverBudgetBytes)
 	}
 	require.Equal(t, 2, logs.Len())
 }
@@ -1166,7 +1178,7 @@ func TestRefViewRetentionExactPageMultipleNewerInsertAndCancel(t *testing.T) {
 			t.Fatalf("%s: pointed entries = %d, want 1 (midGen=%d newGen=%d oldGen=%d)",
 				tc.name, pointedCount, midGen, newGen, oldGen)
 		}
-		evictions := moveFixture.lifecycle.planRefViewEvictions(movedInv[0]).candidates
+		evictions, _ := acceptedRefViewEvictions(ctx, moveFixture.lifecycle, movedInv[0])
 		if len(evictions) != 2 || evictions[0].generationID != midGen || evictions[1].generationID != newGen {
 			t.Fatalf("%s: evictions after deduplicating moved pointer = %+v, want [midGen=%d, newGen=%d]",
 				tc.name, evictions, midGen, newGen)
@@ -1423,10 +1435,16 @@ func BenchmarkRefViewRetentionSweep(b *testing.B) {
 			if inv[0].pricingFailed || len(inv[0].entries) != len(ids) {
 				b.Fatalf("pricing: generations=%d failed=%v", len(inv[0].entries), inv[0].pricingFailed)
 			}
-			candidates := f.lifecycle.planRefViewEvictions(inv[0]).candidates
-			if len(candidates) != len(ids) || candidates[0].generationID != ids[0] ||
-				candidates[len(ids)-1].generationID != ids[len(ids)-1] || candidates[len(ids)-1].reason != viewmetrics.EvictedOverBytes {
-				b.Fatalf("unexpected eviction order: %d candidates", len(candidates))
+			offered := 0
+			f.lifecycle.refViewEvictions(ctx, inv[0], func(c refViewCandidate) bool {
+				if offered >= len(ids) || c.generationID != ids[offered] || c.reason != viewmetrics.EvictedOverBytes {
+					b.Fatalf("unexpected eviction at %d: %+v", offered, c)
+				}
+				offered++
+				return true
+			})
+			if offered != len(ids) {
+				b.Fatalf("offered %d candidates, want %d", offered, len(ids))
 			}
 		}
 	})
