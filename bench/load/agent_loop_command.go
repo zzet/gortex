@@ -23,6 +23,8 @@ type loopOptions struct {
 	Loops    int           `json:"loops"`
 	Deadline time.Duration `json:"deadline_ns"`
 	Poll     time.Duration `json:"poll_ns"`
+	EditStep string        `json:"edit_step"`
+	EditACK  string        `json:"edit_ack,omitempty"`
 }
 
 type loopCell struct {
@@ -46,14 +48,17 @@ func agentLoopCommand(ctx context.Context, args []string) error {
 	f.IntVar(&o.Loops, "loops", 2, "edits per agent in the same session")
 	f.DurationVar(&o.Deadline, "deadline", 10*time.Second, "budget per logical step, including publication retries")
 	f.DurationVar(&o.Poll, "poll", 50*time.Millisecond, "delay between read-only publication probes")
+	f.StringVar(&o.EditStep, "edit-step", "file", "edit each loop through edit.file or edit.symbol")
+	f.StringVar(&o.EditACK, "edit-ack", "", "owned daemon edit.ack policy: local or full; omit to keep the product default (local)")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	counts := []int{1, 4, 8, 32}
 	topologies := []string{"independent", "shared"}
 	if f.NArg() != 0 || o.Binary == "" || o.Scratch == "" || o.Loops < 1 || o.Deadline <= 0 || o.Poll <= 0 ||
-		o.Agents != 0 && !slices.Contains(counts, o.Agents) || o.Topology != "both" && !slices.Contains(topologies, o.Topology) {
-		return errors.New("agent-loop requires --binary, --scratch, --agents 0|1|4|8|32, --topology independent|shared|both and positive loops/deadline/poll")
+		o.Agents != 0 && !slices.Contains(counts, o.Agents) || o.Topology != "both" && !slices.Contains(topologies, o.Topology) ||
+		o.EditStep != "file" && o.EditStep != "symbol" || o.EditACK != "" && o.EditACK != "local" && o.EditACK != "full" {
+		return errors.New("agent-loop requires --binary, --scratch, --agents 0|1|4|8|32, --topology independent|shared|both, --edit-step file|symbol, an optional --edit-ack local|full and positive loops/deadline/poll")
 	}
 	sha, err := discoveryFileSHA(o.Binary)
 	if err != nil {
@@ -137,6 +142,7 @@ func (c *loopCell) run(ctx context.Context, o loopOptions, root string, corpus C
 	if err := p.addWorktree(boot); err != nil {
 		return err
 	}
+	p.editACKMode = o.EditACK
 	configured, err := p.writeBootRepos(true)
 	if err != nil {
 		return err

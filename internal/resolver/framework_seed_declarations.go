@@ -196,6 +196,7 @@ var frameworkSynthSeedDeclarations = map[string]frameworkSeedDeclaration{
 	// actions and getters its binding and action name.
 	SynthStoreFactory: {
 		incoming:  []graph.EdgeKind{graph.EdgeCalls},
+		endpoints: true,
 		nameKinds: []graph.EdgeKind{graph.EdgeCalls},
 		nameKeys:  []string{"store_binding", "store_action"},
 		nameEdge:  func(e *graph.Edge) bool { return frameworkEdgeVia(e) == storeFactoryVia },
@@ -416,7 +417,48 @@ func (d *frameworkDeclaredSeed) readIncoming() {
 		started := time.Now()
 		d.incoming = make(map[graph.EdgeKind][]*graph.Edge)
 		if d.store != nil && len(d.fileIDs) > 0 {
-			rows := d.store.GetInEdgesByNodeIDs(d.fileIDs)
+			queryIDs := d.fileIDs
+			var placeholderIDs []string
+			var seenPlaceholders map[string]struct{}
+			for _, id := range d.fileIDs {
+				n := d.fileNodes[id]
+				if n == nil || n.Meta == nil {
+					continue
+				}
+				binding, _ := n.Meta["store_factory"].(string)
+				if binding == "" {
+					continue
+				}
+				member, _ := n.Meta["store_member"].(string)
+				if member == "" {
+					member = n.Name
+				}
+				if seenPlaceholders == nil {
+					seenPlaceholders = make(map[string]struct{}, len(d.fileIDs)+8)
+					for _, fid := range d.fileIDs {
+						seenPlaceholders[fid] = struct{}{}
+					}
+				}
+				for _, cand := range graph.UnresolvedNameCandidateIDsForName(binding+"."+member, n.RepoPrefix) {
+					if _, dup := seenPlaceholders[cand]; !dup {
+						seenPlaceholders[cand] = struct{}{}
+						placeholderIDs = append(placeholderIDs, cand)
+					}
+				}
+				for _, cand := range graph.UnresolvedNameCandidateIDsForName(member, n.RepoPrefix) {
+					if _, dup := seenPlaceholders[cand]; !dup {
+						seenPlaceholders[cand] = struct{}{}
+						placeholderIDs = append(placeholderIDs, cand)
+					}
+				}
+			}
+			if len(placeholderIDs) > 0 {
+				sort.Strings(placeholderIDs)
+				queryIDs = make([]string, 0, len(d.fileIDs)+len(placeholderIDs))
+				queryIDs = append(queryIDs, d.fileIDs...)
+				queryIDs = append(queryIDs, placeholderIDs...)
+			}
+			rows := d.store.GetInEdgesByNodeIDs(queryIDs)
 			for _, id := range d.fileIDs {
 				for _, edge := range rows[id] {
 					if edge == nil {
@@ -425,6 +467,18 @@ func (d *frameworkDeclaredSeed) readIncoming() {
 					d.rows++
 					if _, own := d.fileNodes[edge.From]; own {
 						continue // already served by the source-owned file projection
+					}
+					d.incoming[edge.Kind] = append(d.incoming[edge.Kind], edge)
+				}
+			}
+			for _, id := range placeholderIDs {
+				for _, edge := range rows[id] {
+					if edge == nil || frameworkEdgeVia(edge) != storeFactoryVia {
+						continue
+					}
+					d.rows++
+					if _, own := d.fileNodes[edge.From]; own {
+						continue
 					}
 					d.incoming[edge.Kind] = append(d.incoming[edge.Kind], edge)
 				}
@@ -549,6 +603,11 @@ func (decl frameworkSeedDeclaration) noteNameEdge(tokens map[string]struct{}, ed
 	for _, key := range decl.nameKeys {
 		if value, ok := edge.Meta[key]; ok {
 			addDeclaredFrameworkToken(tokens, value)
+		}
+	}
+	if binding, _ := edge.Meta["store_binding"].(string); binding != "" {
+		if action, _ := edge.Meta["store_action"].(string); action != "" {
+			addDeclaredFrameworkToken(tokens, binding+"."+action)
 		}
 	}
 }

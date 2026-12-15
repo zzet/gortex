@@ -93,6 +93,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("infer preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(inf))
 	}
 
+	kunavo := Config{Provider: "kunavo"}
+	cp, ok = kunavo.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.kunavo.com/v1" || cp.Model != "claude-haiku-4-5" || cp.APIKeyEnv != "KUNAVO_API_KEY" || cp.SchemaMode != "prompt" || cp.ReasoningEffort != "" || ProfileFor(kunavo) != ProfileFrontier {
+		t.Errorf("kunavo preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(kunavo))
+	}
+
 	buzz := Config{Provider: "llm-buzz"}
 	cp, ok = buzz.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.llm.buzz/api/v1" || cp.Model != "openai/gpt-5.4-mini" || cp.APIKeyEnv != "LLM_BUZZ_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(buzz) != ProfileFrontier {
@@ -115,6 +121,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 	cp, ok = morse.ActiveCustom()
 	if !ok || cp.BaseURL != "https://inference.trymorse.ai/v1" || cp.Model != "deepseek-ai/deepseek-v4.1-flash-uncensored" || cp.APIKeyEnv != "MORSE_API_KEY" || cp.SchemaMode != "prompt" || ProfileFor(morse) != ProfileFrontier {
 		t.Errorf("morse preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(morse))
+	}
+
+	nh := Config{Provider: "notholy"}
+	cp, ok = nh.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.notholy.com/v1" || cp.Model != "notholy-vector" || cp.APIKeyEnv != "NOTHOLY_API_KEY" || cp.SchemaMode != "prompt" || cp.ReasoningEffort != "none" || ProfileFor(nh) != ProfileFrontier {
+		t.Errorf("notholy preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(nh))
 	}
 
 	opper := Config{Provider: "opper"}
