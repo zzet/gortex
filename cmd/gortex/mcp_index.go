@@ -17,8 +17,7 @@ type embeddedIndexPlan struct {
 	// a directory the user never asked us to index is worse than no
 	// graph, because it silently answers with the wrong corpus.
 	Index string
-	// Notebook defaults to the explicit index root. Inferred roots and
-	// --private-notebook use the same user cache as the daemon.
+	// Inferred roots and --private-notebook keep the notebook outside the checkout.
 	Notebook string
 	// Inferred is true when Index was guessed from the launch cwd rather
 	// than passed as --index.
