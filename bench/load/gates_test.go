@@ -87,3 +87,27 @@ func TestWorktreeBootConfigContainsOnlyPrimaryCorpus(t *testing.T) {
 		t.Fatalf("owned boot config: %s %v", data, err)
 	}
 }
+
+// The communities resource answers before the first analysis publishes with
+// an empty list and a message. The gate waits on that answer; a published
+// receipt passes, and any other shape still voids the phase.
+func TestAnalysisPublicationPendingWaitsOnlyForTheFirstPublication(t *testing.T) {
+	for _, tc := range []struct {
+		payload string
+		pending bool
+		err     bool
+	}{
+		{payload: `{"communities":[],"message":"no communities detected yet"}`, pending: true},
+		{payload: `{"communities":[{"id":"c1"}],"returned":1,"total":1}`},
+		{payload: `{"communities":[],"returned":0,"total":0}`},
+		{payload: `{"communities":[{"id":"c1"}],"message":"no communities detected yet"}`, err: true},
+		{payload: `{"communities":[],"message":"index failed"}`, err: true},
+		{payload: `{"message":"no communities detected yet"}`, err: true},
+		{payload: `{}`, err: true},
+	} {
+		pending, err := analysisPublicationPending(json.RawMessage(tc.payload))
+		if pending != tc.pending || (err != nil) != tc.err {
+			t.Errorf("%s: pending=%v err=%v, want pending=%v err=%v", tc.payload, pending, err, tc.pending, tc.err)
+		}
+	}
+}

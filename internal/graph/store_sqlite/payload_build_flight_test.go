@@ -198,6 +198,57 @@ func TestPayloadBuildFlightRechecksReadyAdoptionAfterFlightRemoval(t *testing.T)
 	}
 }
 
+func TestReleasedReservationRefusesConcurrentAdoption(t *testing.T) {
+	store, adopter, generationID := payloadFlightHandles(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// Hold the writer so the release can claim the flight before it can
+	// commit the failed state. The concurrent join must follow that claim.
+	store.writeMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			store.writeMu.Unlock()
+		}
+	}()
+	type releaseResult struct {
+		failed bool
+		err    error
+	}
+	released := make(chan releaseResult, 1)
+	go func() {
+		failed, err := store.FailIdlePayloadBuild(ctx, generationID, "reservation released")
+		released <- releaseResult{failed, err}
+	}()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for !adopter.PayloadBuildFlightActive(generationID) {
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatalf("release did not claim the flight: %v", ctx.Err())
+		}
+	}
+	follower, leader, ready, err := adopter.JoinPayloadBuildFlight(ctx, generationID, true)
+	if err != nil || follower == nil || leader || ready {
+		t.Fatalf("concurrent adoption: leader=%v ready=%v err=%v", leader, ready, err)
+	}
+	store.writeMu.Unlock()
+	locked = false
+	result := <-released
+	if !result.failed || result.err != nil {
+		t.Fatalf("release failed=%v err=%v", result.failed, result.err)
+	}
+	if err := follower.Wait(ctx); !errors.Is(err, ErrCatalogStaleGuard) {
+		t.Fatalf("adoption error = %v, want stale guard", err)
+	}
+	row, found, err := store.Catalog().GetViewGeneration(ctx, generationID)
+	if err != nil || !found || row.State != ViewGenerationFailed {
+		t.Fatalf("released reservation: found=%v state=%q err=%v", found, row.State, err)
+	}
+}
+
 func BenchmarkPayloadBuildFlight(b *testing.B) {
 	for _, callers := range []int{1, 8, 64} {
 		b.Run(fmt.Sprintf("%d_callers", callers), func(b *testing.B) {

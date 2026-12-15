@@ -244,6 +244,15 @@ func TestWALRefusedKeptReservationIsTheScratch(t *testing.T) {
 		t.Fatalf("backlog retained_scratch = %d (err %v), want 1", backlog.RetainedScratch, err)
 	}
 
+	// A follower neither replaces a hold nor clears the leader's own hold.
+	follower := reserveDirtyGeneration(t, f, c, "", "follower", started, false)
+	for _, id := range []int64{kept, follower} {
+		c.noteReservation(ctx, layer, id, BuildReport{GenerationID: id, Coalesced: true}, context.Canceled)
+		if got := c.keptReservationID(); got != kept {
+			t.Fatalf("retained reservation after follower %d = %d, want %d", id, got, kept)
+		}
+	}
+
 	// A failure on another layer is owed, not retained.
 	other := reserveDirtyGeneration(t, f, c, "other-layer", "other", started, true)
 	if err := f.catalog.FailViewGeneration(ctx, other, "cancelled", store_sqlite.ViewGenerationBuilding); err != nil {
@@ -287,15 +296,18 @@ func TestParkOwesScratchRow(t *testing.T) {
 
 	kept := reserveDirtyGeneration(t, f, c, "", "kept", old, true)
 	c.noteReservation(ctx, layer, kept, BuildReport{GenerationID: kept}, errWALRefusal)
-	owed := c.DrainRetirements()
+	parked, owed := c.takeParkedLayers()
+	if parked.routedCommit == kept || parked.routedDirty == kept {
+		t.Fatalf("parked layers carry the unpublished reservation %d", kept)
+	}
 	if !slices.Contains(owed, kept) {
-		t.Fatalf("drained retirements %v omit the retained reservation %d", owed, kept)
+		t.Fatalf("parked retirements %v omit the retained reservation %d", owed, kept)
 	}
 	if got := c.keptReservationID(); got != 0 {
-		t.Fatalf("retained reservation after the drain = %d, want none", got)
+		t.Fatalf("retained reservation after the park = %d, want none", got)
 	}
 	if row, found := f.generation(kept); !found || row.State != store_sqlite.ViewGenerationFailed {
-		t.Fatalf("drained reservation %d: found=%v state=%q, want failed", kept, found, row.State)
+		t.Fatalf("parked reservation %d: found=%v state=%q, want failed", kept, found, row.State)
 	}
 
 	// A reservation whose coordinator never handed it over.
@@ -306,5 +318,38 @@ func TestParkOwesScratchRow(t *testing.T) {
 		if !discovered(t, restarted, generationID) {
 			t.Fatalf("after a restart, discovery did not collect generation %d", generationID)
 		}
+	}
+}
+
+// Replacing a hold must not mutate a reservation a new writer already adopted.
+func TestReleaseKeptLeavesAdoptedFlight(t *testing.T) {
+	ctx := t.Context()
+	f := newCoordinatorFixture(t)
+	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	coordinatorReconcile(t, c)
+	layer := dirtyLayerID(f.checkoutID)
+	started := time.Now()
+	kept := reserveDirtyGeneration(t, f, c, "", "adopted", started, false)
+	c.noteReservation(ctx, layer, kept, BuildReport{GenerationID: kept}, errWALRefusal)
+
+	flight, leader, ready, err := f.store.JoinPayloadBuildFlight(ctx, kept, true)
+	if err != nil || !leader || ready {
+		t.Fatalf("adopt reservation %d: leader=%v ready=%v err=%v", kept, leader, ready, err)
+	}
+	t.Cleanup(func() { flight.Complete(context.Canceled) })
+	next := reserveDirtyGeneration(t, f, c, "", "replacement", started, false)
+	c.noteReservation(ctx, layer, next, BuildReport{GenerationID: next}, errWALRefusal)
+	if got := c.keptReservationID(); got != next {
+		t.Fatalf("replacement reservation = %d, want %d", got, next)
+	}
+	if row, found := f.generation(kept); !found || row.State != store_sqlite.ViewGenerationBuilding {
+		t.Fatalf("adopted reservation %d: found=%v state=%q, want building", kept, found, row.State)
+	}
+	if coordinatorOwes(c, kept) {
+		t.Fatalf("coordinator owes adopted reservation %d", kept)
+	}
+	flight.Complete(context.Canceled)
+	if owed := c.DrainRetirements(); !slices.Contains(owed, next) {
+		t.Fatalf("drained retirements %v omit replacement reservation %d", owed, next)
 	}
 }

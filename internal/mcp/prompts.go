@@ -3,6 +3,8 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -136,11 +138,17 @@ func (s *Server) handlePromptPreCommit(ctx context.Context, req mcp.GetPromptReq
 		for file, names := range testFiles {
 			fmt.Fprintf(&b, "- `%s`", instructionLabel(file))
 			if len(names) > 0 && strings.HasSuffix(file, "_test.go") {
-				dir := file[:strings.LastIndex(file, "/")]
-				run, runOK := textsafe.ShellQuote(strings.Join(names, "|"))
-				pkg, pkgOK := textsafe.ShellQuote("./" + dir + "/")
-				if runOK && pkgOK {
-					fmt.Fprintf(&b, "\n  ```\n  go test -run %s %s\n  ```", run, pkg)
+				// Run from the package's directory in this request's checkout,
+				// as get_test_targets does: the graph path carries the repo
+				// prefix and says nothing about where go.mod sits.
+				if abs, err := s.resolveGraphPath(ctx, file); err == nil {
+					sorted := append([]string(nil), names...)
+					sort.Strings(sorted)
+					run, runOK := textsafe.ShellQuote(strings.Join(sorted, "|"))
+					dir, dirOK := textsafe.ShellQuote(filepath.Dir(abs))
+					if runOK && dirOK {
+						fmt.Fprintf(&b, "\n  ```\n  go -C %s test -run %s .\n  ```", dir, run)
+					}
 				}
 			}
 			b.WriteString("\n")

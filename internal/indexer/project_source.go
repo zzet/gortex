@@ -17,6 +17,7 @@ import (
 var projectionLanguages = map[string]bool{
 	"go":         true,
 	"typescript": true,
+	"vue":        true, // ParseChecked/ParseErrors verdict covers carved <script>/<script setup> blocks only (not <template>/<style>)
 	"python":     true,
 	"c":          true,
 	"java":       true,
@@ -53,11 +54,22 @@ type Projection struct {
 	// function as FileMetaRow.ContentHash, so the two are equal once the
 	// index holds these bytes.
 	ContentHash  string
+	ContentSize  int
 	Nodes        []*graph.Node
 	Edges        []*graph.Edge
 	ParseErrors  int
 	ParseChecked bool // zero errors are trustworthy only with the explicit full-parse proof
 	BuildTime    time.Duration
+}
+
+// CanProjectPath reports whether path's filename maps to a language eligible
+// for single-file source projection without reading file bytes from disk.
+func (idx *Indexer) CanProjectPath(path string) bool {
+	if idx == nil || idx.registry == nil {
+		return false
+	}
+	lang, ok := idx.registry.DetectLanguage(path)
+	return ok && projectionLanguages[lang]
 }
 
 // ProjectSource builds the projection of src, the bytes a tool just wrote to
@@ -175,6 +187,7 @@ func (idx *Indexer) projectSource(ctx context.Context, absPath string, src []byt
 		GraphPath:    idx.prefixPath(relPath),
 		Language:     language,
 		ContentHash:  contentHashForSource(transformed),
+		ContentSize:  len(transformed),
 		Nodes:        result.Nodes,
 		Edges:        result.Edges,
 		ParseErrors:  parseErrors,

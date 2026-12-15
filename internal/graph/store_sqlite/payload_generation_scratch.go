@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 )
 
 // Unpublished generations: the inline delete of an empty failed build.
@@ -162,47 +161,4 @@ func (s *Store) DeleteUnpublishedIfEmpty(ctx context.Context, generationID int64
 		Kind:         GenerationInvalidationRetired,
 	})
 	return true, nil
-}
-
-// generationRowCountsChunk bounds the ids one counter read binds.
-const generationRowCountsChunk = 500
-
-// GenerationRowCounts reads the writer-maintained node and edge counts of the
-// given generations, summed per generation (row_counters.go). A generation
-// with no counter row is absent from the map. ok is false, with no read made,
-// while the counters are not installed and seeded.
-func (s *Store) GenerationRowCounts(ctx context.Context, generationIDs []int64) (map[int64]int64, bool, error) {
-	if ctx == nil {
-		return nil, false, fmt.Errorf("%w: nil context", ErrCatalogInvalidValue)
-	}
-	if !s.RowCountersReady() {
-		return nil, false, nil
-	}
-	out := make(map[int64]int64, len(generationIDs))
-	for start := 0; start < len(generationIDs); start += generationRowCountsChunk {
-		chunk := generationIDs[start:min(start+generationRowCountsChunk, len(generationIDs))]
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
-			args[i] = id
-		}
-		rows, err := s.db.QueryContext(ctx, `SELECT view_gen, nodes + edges FROM `+rowCountsTable+
-			` WHERE view_gen IN (`+strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")+`)`, args...)
-		if err != nil {
-			return nil, true, err
-		}
-		for rows.Next() {
-			var id, count int64
-			if err := rows.Scan(&id, &count); err != nil {
-				_ = rows.Close()
-				return nil, true, err
-			}
-			out[id] = count
-		}
-		err = rows.Err()
-		_ = rows.Close()
-		if err != nil {
-			return nil, true, err
-		}
-	}
-	return out, true, nil
 }

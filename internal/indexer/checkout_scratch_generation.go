@@ -13,8 +13,8 @@ import (
 
 // Generations a working-tree build never published.
 //
-// Most interactive working-tree builds do not publish: a newer save arrives,
-// the tree moves under the build, or the build is preempted. Each one still
+// An interactive working-tree build can stop before publication when a newer
+// save arrives, the tree moves under the build, or the build is preempted. Each one still
 // reserved a generation row before it gave up, and that row used to become
 // retirement debt whether or not it held anything. disposeUnpublished settles
 // such a generation for the coordinator that owns it:
@@ -58,7 +58,13 @@ func (c *CheckoutCoordinator) disposeUnpublished(ctx context.Context, generation
 	disposeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unpublishedDisposeTimeout)
 	defer cancel()
 	row, found, err := c.catalog.GetViewGeneration(disposeCtx, generationID)
-	if err != nil || !found {
+	if err != nil {
+		// Discovery can recover durable failed rows. A lookup error does not
+		// establish that this generation belongs to this failed attempt.
+		notifyDeferredRetirementWork()
+		return ""
+	}
+	if !found {
 		return ""
 	}
 	switch row.State {
@@ -134,13 +140,13 @@ const keptReleaseReason = "build reservation not re-adopted"
 // adopted the kept generation, and releases the kept generation when an
 // attempt on its layer built another one.
 func (c *CheckoutCoordinator) noteReservation(ctx context.Context, layer string, generationID int64, report BuildReport, err error) {
-	if c == nil || c.catalog == nil {
+	if c == nil || c.catalog == nil || report.Coalesced {
 		return
 	}
 	if generationID <= 0 {
 		generationID = report.GenerationID
 	}
-	if generationID > 0 && !report.Coalesced && errors.Is(err, store_sqlite.ErrWarmupWALPressure) && c.stillBuilding(ctx, generationID) {
+	if generationID > 0 && errors.Is(err, store_sqlite.ErrWarmupWALPressure) && c.ownsBuildingReservation(ctx, layer, generationID) {
 		c.keepReservation(ctx, layer, generationID)
 		return
 	}
@@ -168,6 +174,11 @@ func (c *CheckoutCoordinator) noteReservation(ctx context.Context, layer string,
 // one it replaces.
 func (c *CheckoutCoordinator) keepReservation(ctx context.Context, layer string, generationID int64) {
 	c.mu.Lock()
+	if c.sourceMutationsClosing {
+		c.mu.Unlock()
+		c.releaseKept(ctx, generationID)
+		return
+	}
 	previous := c.kept
 	c.kept = keptReservation{id: generationID, layer: layer}
 	c.mu.Unlock()
@@ -176,27 +187,30 @@ func (c *CheckoutCoordinator) keepReservation(ctx context.Context, layer string,
 	}
 }
 
-// stillBuilding reports whether a generation's row is building.
-func (c *CheckoutCoordinator) stillBuilding(ctx context.Context, generationID int64) bool {
+// ownsBuildingReservation verifies the returned generation belongs to this layer.
+func (c *CheckoutCoordinator) ownsBuildingReservation(ctx context.Context, layer string, generationID int64) bool {
 	lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unpublishedDisposeTimeout)
 	defer cancel()
 	row, found, err := c.catalog.GetViewGeneration(lookupCtx, generationID)
-	return err == nil && found && row.State == store_sqlite.ViewGenerationBuilding
+	return err == nil && found && row.State == store_sqlite.ViewGenerationBuilding &&
+		row.OwnerKind == checkoutLayerOwnerKind && row.CheckoutID == c.checkoutID && row.LayerID == layer
 }
 
 // failKept moves a released reservation from building to failed, unless a
 // build flight holds it — then whoever adopted it owns it — and reports
 // whether the generation is still this coordinator's to settle.
 func (c *CheckoutCoordinator) failKept(ctx context.Context, generationID int64) bool {
-	if c.store != nil && c.store.PayloadBuildFlightActive(generationID) {
+	if c.store == nil {
 		return false
 	}
-	err := c.catalog.FailViewGeneration(ctx, generationID, keptReleaseReason, store_sqlite.ViewGenerationBuilding)
+	failed, err := c.store.FailIdlePayloadBuild(ctx, generationID, keptReleaseReason)
 	if err != nil && !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
 		c.logger.Debug("checkout coordinator: could not fail a released build reservation",
 			zap.String("checkout", c.checkoutID), zap.Int64("generation", generationID), zap.Error(err))
 	}
-	return true
+	// If the write failed, durable orphan discovery can recover the building
+	// row once its grace elapses. An adopted or advanced row is not ours to owe.
+	return failed
 }
 
 // releaseKept fails a released reservation and settles it like any other
@@ -213,7 +227,7 @@ func (c *CheckoutCoordinator) releaseKept(ctx context.Context, generationID int6
 // releaseKeptForOwing empties the slot for a coordinator going away and
 // returns the reservation, failed, for the caller to owe (0 for none or for
 // one a live flight adopted).
-func (c *CheckoutCoordinator) releaseKeptForOwing() int64 {
+func (c *CheckoutCoordinator) releaseKeptForOwing(ctx context.Context) int64 {
 	if c == nil {
 		return 0
 	}
@@ -224,7 +238,7 @@ func (c *CheckoutCoordinator) releaseKeptForOwing() int64 {
 	if kept.id <= 0 || c.catalog == nil {
 		return kept.id
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), unpublishedDisposeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, unpublishedDisposeTimeout)
 	defer cancel()
 	if !c.failKept(ctx, kept.id) {
 		return 0
