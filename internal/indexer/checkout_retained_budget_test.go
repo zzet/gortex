@@ -1305,6 +1305,35 @@ func (f *retainedBudgetFixture) keepCommit(c *CheckoutCoordinator, base int64, l
 	return id
 }
 
+func TestRetainedBudgetDefaultIsSharedAcrossCheckouts(t *testing.T) {
+	isolateRetainedBudgetEnv(t, "0", "", "")
+	f, l, first := newCheckoutCostFixture(t)
+	f.ensureRowCounters()
+	second := f.newCoordinator("second", l.buildGate(), func() time.Time { return f.now })
+	l.coordinators[second.checkoutID] = second
+	coords := []*CheckoutCoordinator{first, second}
+	shared, key := f.publishLayerWithRows(first.checkoutID, CommitLayerGenerationKind, commitLayerID(first.checkoutID), 0, "shared", 1024, 1)
+	first.retainCommit(t.Context(), key, shared)
+	second.retainCommit(t.Context(), key, shared)
+	f.now = f.now.Add(time.Second)
+	other := f.keepCommit(second, 0, "other", 1)
+	// Scale only the maintained counts: two physical GiB, three holders.
+	for _, id := range []int64{shared, other} {
+		execRetainedTestSQL(t, f.store, "UPDATE generation_row_counts SET nodes=? WHERE view_gen=?", (1<<30)/store_sqlite.IndexedNodeCostBytes, id)
+	}
+	require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), coords))
+	require.Empty(t, l.owed, "a shared generation must not be charged twice")
+	f.now = f.now.Add(time.Second)
+	extra := f.keepCommit(first, 0, "extra", 1)
+	// Neither checkout exceeds 2 GiB on its own. Together they now do.
+	require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), coords))
+	require.Equal(t, map[int64]struct{}{shared: {}}, l.owed)
+	require.False(t, first.holdsRetainedOrRouted(shared))
+	require.False(t, second.holdsRetainedOrRouted(shared))
+	require.True(t, first.holdsRetainedOrRouted(extra))
+	require.True(t, second.holdsRetainedOrRouted(other))
+}
+
 func TestRetainedBudgetEqualSourceBytesDifferentIndexedCostAndDedicatedBase(t *testing.T) {
 	f, l, c := newCheckoutCostFixture(t)
 	f.ensureRowCounters()
@@ -2284,7 +2313,8 @@ func TestRetainedBudgetEnvParsing(t *testing.T) {
 			raw  string
 			want int64
 		}{
-			{"", defaultMaxRetainedLayerBytes},
+			{"", 2 << 30},
+			{"268435456", 256 << 20},
 			{"1048576", 1048576},
 			{"0", 0},
 			{"off", 0},

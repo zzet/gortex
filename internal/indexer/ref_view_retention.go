@@ -63,7 +63,7 @@ func DefaultRefViewRetention() RefViewRetention {
 	return RefViewRetention{
 		RetainInactive:       7 * 24 * time.Hour,
 		MaxCachedGenerations: 32,
-		MaxBytesPerGraph:     5 << 30,
+		MaxBytesPerGraph:     24 << 30,
 	}
 }
 

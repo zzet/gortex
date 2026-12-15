@@ -20,10 +20,10 @@ import (
 const (
 	defaultRetainedLayerTTL  = 15 * time.Minute
 	defaultMaxRetainedLayers = 8
-	// GORTEX_RETAINED_LAYERS_MAX_BYTES targets unrouted indexed bytes, not
-	// source bytes. 0/off disables it. Recently displaced layers may share
-	// up to 25% extra for one minute; neither count nor TTL gets a waiver.
-	defaultMaxRetainedLayerBytes = int64(256 << 20) // 256 MiB
+	// GORTEX_RETAINED_LAYERS_MAX_BYTES is one indexed-byte target shared by
+	// all checkouts' unrouted layers. 0/off disables it. Recently displaced
+	// layers may share 25% extra for one minute; count and TTL still apply.
+	defaultMaxRetainedLayerBytes = int64(2 << 30) // 2 GiB
 	retainedLayerSweepEvery      = 15 * time.Second
 	retainedLayerGrace           = time.Minute
 )

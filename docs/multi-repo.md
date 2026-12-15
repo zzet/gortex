@@ -402,9 +402,13 @@ routed, based-upon or leased generation is simply offered again next sweep. A
 selector whose payload was evicted resolves and rebuilds on its next selection.
 
 The [ref-view and checkout byte limits](configuration.md#views) use indexed
-payload estimates, not source sizes. When row counts are unavailable (for
-example, while seeding or with `GORTEX_SQLITE_ROW_COUNTERS=0`), only count
-and age limits apply. There is no source-size fallback.
+payload estimates, not source sizes. Ref views default to **24 GiB per graph**.
+Unrouted checkout layers share **2 GiB across all checkouts**; a physical
+generation shared by several worktrees counts once. [Review custom limits
+on upgrade](upgrade-v0.64.15.md#retained-cache-byte-limits): indexed size was
+about 58 times the source size in one sample. When row counts are unavailable
+(for example, while seeding or with `GORTEX_SQLITE_ROW_COUNTERS=0`), only
+count and age limits apply. There is no source-size fallback.
 
 ```yaml
 # ~/.gortex/config.yaml (or per-repo .gortex.yaml)
@@ -412,8 +416,7 @@ views:
   retain_inactive: 168h          # keep a generation this long after the last
                                  # selection of the view serving it (default 7 days)
   max_cached_generations: 32     # per-graph cap on cached ref-view generations
-  max_bytes_per_graph: 5368709120  # estimated indexed bytes per graph (default 5 GiB)
-                                   # source-byte limits may now evict eligible views sooner
+  max_bytes_per_graph: 25769803776 # estimated indexed bytes per graph (default 24 GiB)
   superseded_chain_retention: 2    # replaced base chains kept per graph so a revert
                                    # re-adopts instead of rebuilding (-1 keeps none)
   lazy_worktree_activation: false  # keep a runtime-discovered worktree dormant

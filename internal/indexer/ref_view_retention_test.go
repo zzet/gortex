@@ -413,6 +413,25 @@ func TestRefViewRetentionEqualSourceBytesDifferentIndexedCostAcrossPages(t *test
 	require.Equal(t, f.lifecycle.refViewRetention.MaxBytesPerGraph, f.graphBytes())
 }
 
+func TestRefViewRetentionDefaultChargesEachGraphSeparately(t *testing.T) {
+	f := newRetentionFixture(t, RefViewRetention{})
+	f.ensureRowCounters()
+	t.Cleanup(func() { viewmetrics.SetGauge(viewmetrics.RefViewProtectedOverBudgetBytes, 0) })
+	for _, graphID := range []string{"one", "two"} {
+		id := f.publishGenerationInGraph(graphID, graphID)
+		f.serveInGraph(graphID, graphID, id, f.now)
+		// Price one warm payload at exactly 24 GiB without building it.
+		execRetainedTestSQL(t, f.store, "UPDATE generation_row_counts SET nodes=? WHERE view_gen=?", (24<<30)/store_sqlite.IndexedNodeCostBytes, id)
+	}
+	f.lifecycle.queueRefViewRetirements(t.Context())
+	require.Zero(t, viewmetrics.Read().Gauges[viewmetrics.RefViewProtectedOverBudgetBytes])
+	extra := f.publishGenerationInGraph("two", "extra")
+	f.serveInGraph("two", "extra", extra, f.now)
+	f.lifecycle.queueRefViewRetirements(t.Context())
+	require.Equal(t, store_sqlite.IndexedNodeCostBytes, viewmetrics.Read().Gauges[viewmetrics.RefViewProtectedOverBudgetBytes])
+	require.Empty(t, f.lifecycle.owedRetirementSet())
+}
+
 func TestRefViewRetentionOverBudgetProtectedEntryRecordedNotRecoverable(t *testing.T) {
 	ctx := t.Context()
 	f := newRetentionFixture(t, RefViewRetention{MaxBytesPerGraph: 1000})
@@ -690,9 +709,11 @@ func TestRefViewRetentionDefaults(t *testing.T) {
 	if shipped.MaxCachedGenerations != 32 {
 		t.Errorf("MaxCachedGenerations = %d, want 32", shipped.MaxCachedGenerations)
 	}
-	if shipped.MaxBytesPerGraph != 5<<30 {
-		t.Errorf("MaxBytesPerGraph = %d, want 5GiB", shipped.MaxBytesPerGraph)
+	if shipped.MaxBytesPerGraph != 24<<30 {
+		t.Errorf("MaxBytesPerGraph = %d, want 24 GiB", shipped.MaxBytesPerGraph)
 	}
+	custom := RefViewRetention{MaxBytesPerGraph: 5 << 30}.withDefaults()
+	require.Equal(t, int64(5<<30), custom.MaxBytesPerGraph, "an explicit limit keeps its numeric value")
 	if got := (RefViewRetention{}).withDefaults(); got != shipped {
 		t.Errorf("an unset configuration = %+v, want the shipped bounds %+v", got, shipped)
 	}
