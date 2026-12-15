@@ -104,25 +104,56 @@ func applyValuePatterns(body string, patterns []valuePattern) (string, int) {
 //
 // Group 1 is the key. Groups 2–5 are a quoted value — TOML triple quotes,
 // double, single or backtick quotes, with backslash escapes — which may hold
-// spaces. Group 6 is an unquoted value: in config text it runs to the end of
-// the line (a value may contain spaces, commas, parentheses or ';'); in code
-// it stops at whitespace and statement punctuation.
+// spaces. Group 6 is only the first character (rune) of an unquoted value: where
+// the value ends depends on the mode (unquotedEnd), so the match stays short and
+// the scan can go on from the end of the key rather than from the end of the
+// line.
 var (
-	assignPattern     = assignRegexp(`[^'"` + "`" + `\s][^\n]*`)
-	assignCodePattern = assignRegexp(`[^'"` + "`" + `\s,;)]+`)
+	assignPattern     = assignRegexp(`[^'"`+"`"+`\s]`, true)
+	assignCodePattern = assignRegexp(`[^'"`+"`"+`\s,;)]`, true)
 	// anyKeyAssignPattern is assignPattern for every key, not only
 	// credential-shaped ones: inside an object under a credential key every
 	// entry is checked (schemaStructuralKey).
-	anyKeyAssignPattern = regexp.MustCompile(
-		`(?:^|[^A-Za-z0-9_.$-])([A-Za-z0-9_.$-]+)['"]?[ \t]*(?::=|[:=])[ \t]*` +
-			`(?:"""([^"]*?)"""|"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|` + "`([^`\\n]*)`" + `|([^'"` + "`" + `\s][^\n]*))`,
-	)
+	anyKeyAssignPattern = anyKeyRegexp(true)
+
+	// The Mid variants cannot start a key at the very start of the text they
+	// search. The scan uses them after a match it has consumed: the character
+	// before the resumed position is the end of that match (a closing quote),
+	// not the start of a text, so it neither begins a key nor lets one begin
+	// right there.
+	assignPatternMid       = assignRegexp(`[^'"`+"`"+`\s]`, false)
+	assignCodePatternMid   = assignRegexp(`[^'"`+"`"+`\s,;)]`, false)
+	anyKeyAssignPatternMid = anyKeyRegexp(false)
 )
 
-func assignRegexp(unquoted string) *regexp.Regexp {
+// valueAlternatives is the value part shared by the assignment patterns;
+// unquoted is the class of an unquoted value's first character.
+func valueAlternatives(unquoted string) string {
+	return `(?:"""([^"]*?)"""|"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|` + "`([^`\\n]*)`" + `|(` + unquoted + `))`
+}
+
+// keyStart is what may come before a key: the start of the text, or a character
+// that cannot belong to a key.
+func keyStart(class string, atStart bool) string {
+	if atStart {
+		return `(?:^|` + class + `)`
+	}
+	return `(?:` + class + `)`
+}
+
+func assignRegexp(unquoted string, atStart bool) *regexp.Regexp {
 	return regexp.MustCompile(
-		`(?i)(?:^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*?(?:pass|pwd|secret|key|token|auth|credential)[A-Za-z0-9_.-]*)['"]?[ \t]*(?::=|[:=])[ \t]*` +
-			`(?:"""([^"]*?)"""|"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|` + "`([^`\\n]*)`" + `|(` + unquoted + `))`,
+		`(?i)` + keyStart(`[^A-Za-z0-9_.-]`, atStart) +
+			`([A-Za-z0-9_.-]*?(?:pass|pwd|secret|key|token|auth|credential)[A-Za-z0-9_.-]*)['"]?[ \t]*(?::=|[:=])[ \t]*` +
+			valueAlternatives(unquoted),
+	)
+}
+
+func anyKeyRegexp(atStart bool) *regexp.Regexp {
+	return regexp.MustCompile(
+		keyStart(`[^A-Za-z0-9_.$-]`, atStart) +
+			`([A-Za-z0-9_.$-]+)['"]?[ \t]*(?::=|[:=])[ \t]*` +
+			valueAlternatives(`[^'"`+"`"+`\s]`),
 	)
 }
 
@@ -372,13 +403,10 @@ func redact(body string, code, env bool) (string, int) {
 		return sub[1] + Placeholder + "@"
 	})
 	n := 0
-	out, n = redactAssignments(out, code, env, 0, false)
+	out, n = redactAssignments(out, code, env, false)
 	return out, hits + n
 }
 
-// redactAssignments redacts the value of every credential-named assignment. A
-// candidate whose key is not a credential is searched again inside its value,
-// so a connection string such as `STORAGE=…;AccountKey=…` is still found.
 // structuredValue reports an unquoted value that opens an object or a list of
 // objects.
 func structuredValue(value string) bool {
@@ -411,31 +439,171 @@ func schemaStructuralKey(key string) bool {
 	return strings.HasPrefix(k, "x-") || schemaStructuralKeys[k]
 }
 
-// maxStructureDepth bounds the recursion through one line's nested pairs
-// inside a credential key's structure; deeper text is withheld.
-const maxStructureDepth = 32
+// maxKeepScan bounds how much of an unquoted value the keep checks read. An
+// unquoted value runs to the end of the line, so checking it whole at every
+// pair of a long chain would read the line once per pair. A value longer than
+// this (more than maxKeepScan bytes) is judged by its first word only; it is
+// never a placeholder, a reference, a short literal or a code expression, so it
+// is withheld unless that word is a non-secret. A value of exactly maxKeepScan
+// bytes is still checked whole. The bound is only on the checks: a withheld
+// value is always replaced to its real end.
+const maxKeepScan = 1024
 
-// redactAssignments withholds credential-named values. under marks text that
-// lies inside an object under a credential key: there only schema structural
-// keys keep their scalar values (schemaStructuralKey), nested objects get the
-// same rule, and every other scalar entry is withheld.
-func redactAssignments(body string, code, env bool, depth int, under bool) (string, int) {
-	re := assignPattern
-	switch {
-	case under:
-		re = anyKeyAssignPattern
-	case code:
-		re = assignCodePattern
-	}
-	hits := 0
-	out := re.ReplaceAllStringFunc(body, func(m string) string {
-		idx := re.FindStringSubmatchIndex(m)
-		if len(idx) < 14 {
-			return m
+// stopSet picks which characters end an unquoted value: the end of the line;
+// in code whitespace and statement punctuation; for a command-line flag
+// (`--token=…`) the first blank.
+type stopSet int
+
+const (
+	stopLine stopSet = iota
+	stopCode
+	stopFlag
+	stopSets
+)
+
+var stopChars = [stopSets]string{stopLine: "\n", stopCode: " \t\n\f\r'\"`,;)", stopFlag: " \t\n"}
+
+// stopCache remembers, per stop set, where the first stop character at or
+// after some earlier position is, so a chain of pairs on one long line looks
+// for the end of its values once rather than once per pair.
+type stopCache struct {
+	valid     bool
+	from, idx int // no stop character in body[from:idx]; idx is len(body) if none
+}
+
+// unquotedEnd returns where the unquoted value that starts at start ends: at
+// the first stop character of the set, or at limit, whichever comes first.
+// Outside code the trailing blanks of a value that runs to the end of the line
+// are dropped.
+func unquotedEnd(body string, start, limit int, set stopSet, cache *[stopSets]stopCache) int {
+	c := &cache[set]
+	if !c.valid || start < c.from || start > c.idx {
+		i := strings.IndexAny(body[start:], stopChars[set])
+		if i < 0 {
+			i = len(body) - start
 		}
-		key := m[idx[2]:idx[3]]
-		// The value is whichever of groups 2–6 matched; an unquoted run
-		// drops trailing whitespace.
+		*c = stopCache{valid: true, from: start, idx: start + i}
+	}
+	end := min(c.idx, limit)
+	if set != stopCode && (end == limit || body[end] == '\n') {
+		for end > start+1 && strings.IndexByte(" \t\r", body[end-1]) >= 0 {
+			end--
+		}
+	}
+	return end
+}
+
+func pick(first bool, a, b *regexp.Regexp) *regexp.Regexp {
+	if first {
+		return a
+	}
+	return b
+}
+
+// firstField returns the first whitespace-separated word of v and whether v
+// goes on after it.
+func firstField(v string) (word string, more bool) {
+	t := strings.TrimSpace(v)
+	if i := strings.IndexFunc(t, unicode.IsSpace); i >= 0 {
+		return t[:i], true
+	}
+	return t, false
+}
+
+// shorterThan reports whether s has fewer than n runes.
+func shorterThan(s string, n int) bool {
+	for range s {
+		if n--; n == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// redactAssignments withholds credential-named values in one pass over body.
+// The pattern finds the next `key: value` pair; the pair is judged on its own
+// and the scan goes on after the value if it was withheld, and from the start
+// of the value if it was kept, because a kept unquoted value can hold more
+// pairs (`"auth": true , "password": "…"`, or a connection string such as
+// `STORAGE=…;AccountKey=…`). However many pairs a line chains there is no depth
+// limit, and the search for the next pair never starts over from the line
+// start. What a pair's checks read is bounded (maxKeepScan bytes of an
+// unquoted value), so a check may read up to that many bytes again for each
+// pair.
+//
+// A kept unquoted value is scanned only inside its own extent: the pattern
+// cannot open a quoted value there that runs on past the value's end (a flag
+// ending at a blank, a code value ending at punctuation, a line ending at a
+// newline — a TOML triple quote could otherwise swallow the next line). The
+// ends of the values being scanned are held in bounds, innermost last; when the
+// scan reaches one it goes on after it, outside the value.
+//
+// under marks text that lies inside an object under a credential key: there
+// only schema structural keys keep their scalar values (schemaStructuralKey),
+// nested objects get the same rule, and every other scalar entry is withheld.
+func redactAssignments(body string, code, env, under bool) (string, int) {
+	var (
+		out    strings.Builder
+		hits   int
+		copied int // body[:copied] is already in out
+		pos    int // where the scan goes on
+		// body[pos:structEnd] is inside an object under a credential key.
+		structEnd int
+		bounds    []int // ends of the kept unquoted values being scanned, innermost last
+		// fresh: pos is the start of the text or of a kept unquoted value, where
+		// a key may begin; otherwise a match ended just before pos.
+		fresh  = true
+		stops  [stopSets]stopCache
+		isCred map[string]bool // KeyIsCredential memo, by key
+	)
+	credential := func(key string) bool {
+		v, ok := isCred[key]
+		if !ok {
+			if isCred == nil {
+				isCred = make(map[string]bool)
+			}
+			v = KeyIsCredential(key)
+			isCred[key] = v
+		}
+		return v
+	}
+	if under {
+		structEnd = len(body)
+	}
+	for pos < len(body) {
+		for len(bounds) > 0 && bounds[len(bounds)-1] <= pos {
+			bounds = bounds[:len(bounds)-1]
+		}
+		scanEnd := len(body)
+		if len(bounds) > 0 {
+			scanEnd = bounds[len(bounds)-1]
+		}
+		structure := pos < structEnd
+		var re *regexp.Regexp
+		limit := scanEnd
+		switch {
+		case structure:
+			re, limit = pick(fresh, anyKeyAssignPattern, anyKeyAssignPatternMid), min(structEnd, scanEnd)
+		case code:
+			re = pick(fresh, assignCodePattern, assignCodePatternMid)
+		default:
+			re = pick(fresh, assignPattern, assignPatternMid)
+		}
+		idx := re.FindStringSubmatchIndex(body[pos:limit])
+		if idx == nil {
+			if limit == len(body) {
+				break
+			}
+			pos, fresh = limit, false
+			continue
+		}
+		for i := range idx {
+			if idx[i] >= 0 {
+				idx[i] += pos
+			}
+		}
+		key := body[idx[2]:idx[3]]
+		// The value is whichever of groups 2–6 matched.
 		start, end, quoted := -1, -1, false
 		for g := 2; g <= 6; g++ {
 			if idx[2*g] >= 0 {
@@ -443,46 +611,63 @@ func redactAssignments(body string, code, env bool, depth int, under bool) (stri
 				break
 			}
 		}
-		if start < 0 {
-			return m
+		set := stopLine
+		switch {
+		case code && !structure:
+			set = stopCode // a superset of the blanks that end a flag
+		case strings.HasPrefix(key, "-"):
+			set = stopFlag
 		}
 		if !quoted {
-			end = start + len(strings.TrimRight(m[start:end], " \t\r"))
-			// A command-line flag (`--token=…`) ends at whitespace; the rest
-			// of the line can hold further flags, so it is scanned too.
-			if strings.HasPrefix(key, "-") {
-				if j := strings.IndexAny(m[start:end], " \t"); j >= 0 {
-					end = start + j
-					if depth < maxStructureDepth {
-						rest, n := redactAssignments(m[end:], code, env, depth+1, under)
-						hits += n
-						m = m[:end] + rest
-					} else {
-						hits++
-						m = m[:end+1] + Placeholder
-					}
-				}
+			end = unquotedEnd(body, start, limit, set, &stops)
+		}
+		// value is what the checks read: all of a quoted value, at most
+		// maxKeepScan bytes of an unquoted one (whole: it is all of it).
+		whole := quoted || end-start <= maxKeepScan
+		value := body[start:end]
+		if !whole {
+			value = body[start : start+maxKeepScan]
+		}
+		// A flag ends at its first blank but the rest of its line is scanned too,
+		// as a region of its own that ends with the line.
+		lineEnd := end
+		if !quoted && set == stopFlag {
+			lineEnd = unquotedEnd(body, start, limit, stopLine, &stops)
+		}
+		// bound limits the scan to body[:e] from here on.
+		top := scanEnd
+		bound := func(e int) {
+			if e < top {
+				bounds = append(bounds, e)
+				top = e
 			}
 		}
-		value := m[start:end]
-		if value == "" {
-			return m
-		}
-		// keepRest keeps an unquoted value that is not withheld, but scans it
-		// again: it runs to the end of the line, so it can carry further
-		// pairs (`"auth": true , "password": "…"`). Past the depth bound it
-		// is withheld instead.
-		keepRest := func(under bool) string {
+		// keep leaves the pair as it is and goes on after a quoted value, inside
+		// an unquoted one, which is then scanned only up to its end.
+		keep := func() {
 			if quoted {
-				return m
+				pos, fresh = idx[1], false
+				return
 			}
-			if depth >= maxStructureDepth {
-				hits++
-				return m[:start] + Placeholder + m[end:]
+			pos, fresh = start, true
+			bound(lineEnd)
+			bound(end)
+		}
+		// withhold replaces the value and goes on after it.
+		withhold := func() {
+			out.WriteString(body[copied:start])
+			out.WriteString(Placeholder)
+			copied, pos, fresh = end, end, false
+			if quoted {
+				pos = idx[1]
+			} else {
+				bound(lineEnd)
 			}
-			inner, n := redactAssignments(value, code, env, depth+1, under)
-			hits += n
-			return m[:start] + inner + m[end:]
+			hits++
+		}
+		if value == "" {
+			keep()
+			continue
 		}
 		// An object, or a list of objects, under a credential key may be
 		// structure — a JSON Schema / OpenAPI property definition such as
@@ -490,65 +675,63 @@ func redactAssignments(body string, code, env bool, depth int, under bool) (stri
 		// structural entries stay readable and every other scalar entry in
 		// it, at any depth, is withheld ("password": {"value": "…"}).
 		// Scalars and scalar lists under a credential key stay withheld.
-		if !quoted && structuredValue(value) && (under || KeyIsCredential(key)) {
-			if depth < maxStructureDepth {
-				inner, n := redactAssignments(value, code, env, depth+1, true)
-				hits += n
-				return m[:start] + inner + m[end:]
+		if !quoted && structuredValue(value) && (structure || credential(key)) {
+			if !structure {
+				structEnd = end
 			}
-			hits++
-			return m[:start] + Placeholder + m[end:]
+			keep()
+			continue
 		}
-		if under {
-			if schemaStructuralKey(key) {
-				// An unquoted value runs to the end of the line and can
-				// carry further pairs (`"minLength": 8, "default": "…"`).
-				if !quoted && depth < maxStructureDepth {
-					inner, n := redactAssignments(value, code, env, depth+1, true)
-					hits += n
-					return m[:start] + inner + m[end:]
-				}
-				if quoted || depth < maxStructureDepth {
-					return m
-				}
-			}
+		if structure {
+			// An unquoted structural value runs to the end of the line and
+			// can carry further pairs (`"minLength": 8, "default": "…"`).
 			// An obvious non-secret (a placeholder, a reference such as
 			// `key: password` naming a Secret's key) is left as everywhere
 			// else in the redactor.
-			if value == Placeholder || IsNonSecretValue(strings.TrimSpace(value)) {
-				return keepRest(true)
+			if schemaStructuralKey(key) || (whole && (value == Placeholder || IsNonSecretValue(strings.TrimSpace(value)))) {
+				keep()
+			} else {
+				withhold()
 			}
-			hits++
-			return m[:start] + Placeholder + m[end:]
+			continue
 		}
-		if !KeyIsCredential(key) {
-			return keepRest(false)
+		// A key that is not a credential keeps its value, which is scanned on
+		// for further pairs.
+		if !credential(key) {
+			keep()
+			continue
 		}
 		// The non-secret check looks at the whole value and, for an
 		// unquoted config value, at its first word (`your-token-here in the
 		// env`, `${{ secrets.X }} --access public`).
-		keep := IsNonSecretValue(value)
-		if !keep && !quoted {
-			keep = IsNonSecretValue(strings.Fields(value)[0])
+		nonSecret := whole && IsNonSecretValue(value)
+		if !nonSecret && !quoted {
+			word, more := firstField(value)
+			nonSecret = (whole || more) && IsNonSecretValue(word)
 		}
 		// A quoted human sentence (a locale string under forgot_password) is
 		// UI text — except in a dotenv file, where every value is a value.
-		if !keep && quoted && !env {
-			keep = sentencePattern.MatchString(strings.TrimSpace(value))
+		if !nonSecret && quoted && !env {
+			nonSecret = sentencePattern.MatchString(strings.TrimSpace(value))
 		}
-		if len([]rune(strings.TrimSpace(value))) < 6 || keep || value == Placeholder {
-			return keepRest(false)
+		if nonSecret || value == Placeholder || (whole && shorterThan(strings.TrimSpace(value), 6)) {
+			keep()
+			continue
 		}
 		// `:=` is a Go / Makefile assignment, so even config text treats a
 		// code-shaped value after it as code; `=` and `:` do so only in code.
-		codeSep := strings.HasSuffix(strings.TrimRight(m[:start], " \t"), ":=")
-		if !quoted && (code || codeSep) && codeValuePattern.MatchString(value) {
-			return keepRest(false)
+		codeSep := strings.HasSuffix(strings.TrimRight(body[idx[0]:start], " \t"), ":=")
+		if !quoted && whole && (code || codeSep) && codeValuePattern.MatchString(value) {
+			keep()
+			continue
 		}
-		hits++
-		return m[:start] + Placeholder + m[end:]
-	})
-	return out, hits
+		withhold()
+	}
+	if hits == 0 {
+		return body, 0
+	}
+	out.WriteString(body[copied:])
+	return out.String(), hits
 }
 
 // referencePattern matches a value that refers to a secret held elsewhere

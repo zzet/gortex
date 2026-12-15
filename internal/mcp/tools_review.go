@@ -635,9 +635,14 @@ func (s *Server) handleReview(ctx context.Context, req mcp.CallToolRequest) (*mc
 // on PK miss), reads each file once through a repository-rooted descriptor,
 // and runs all review detectors in single-parse RunBundle passes.
 func (s *Server) reviewRulepackMatches(ctx context.Context, changedFiles []string, domain analysis.PathDomain, repoPrefix string, allowedRepos map[string]bool) []astquery.Match {
+	kept, _ := s.reviewRulepackMatchesDetailed(ctx, changedFiles, domain, repoPrefix, allowedRepos)
+	return kept
+}
+
+func (s *Server) reviewRulepackMatchesDetailed(ctx context.Context, changedFiles []string, domain analysis.PathDomain, repoPrefix string, allowedRepos map[string]bool) ([]astquery.Match, int) {
 	collected := s.runReviewRulepackChangedFiles(ctx, changedFiles, domain, repoPrefix, allowedRepos)
 	if len(collected) == 0 {
-		return nil
+		return nil, 0
 	}
 
 	// Graph-grounding post-pass: drop the N+1 / check-then-act rows the resolved
@@ -646,11 +651,11 @@ func (s *Server) reviewRulepackMatches(ctx context.Context, changedFiles []strin
 	// post-match enrichment must precede it; path rewriting still happens only
 	// after the surviving rows are known.
 	s.enrichASTMatchesContext(ctx, collected)
-	kept := review.GroundReviewMatches(s.readerFor(ctx), collected)
+	kept, withheld := review.GroundReviewMatchesDetailed(s.readerFor(ctx), collected)
 	for i := range kept {
 		kept[i].File = reviewRepoRelPath(kept[i].File, repoPrefix)
 	}
-	return kept
+	return kept, withheld
 }
 
 // reviewChangedGraphPaths maps a changeset's file paths onto the vocabulary the
@@ -1194,7 +1199,7 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 	changeView := prep.changeView
 	changedSyms := s.classifyChangedSymbols(ctx, diff, changeView, impact)
 
-	verCmd := review.VerificationCommand(testTargets, reviewPackLang(diff))
+	verCmd := review.VerificationCommand(testTargets, reviewPackLang(diff), s.goPackageLocator(ctx))
 
 	// Cost bound: run a speculative preview_edit for the high-risk (d=1-heavy)
 	// changed symbols only — skipped when disk reads are disallowed (e.g. git_ref).

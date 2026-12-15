@@ -86,7 +86,66 @@ func (c *editProbeCaller) expectedAbsence(data json.RawMessage, identity wireCal
 	if message, matched := editProbeExactNotFound(data, scoped); matched {
 		return &editProbeExpectedAbsence{symbol: scoped, message: message}
 	}
+	if message, matched := editProbeTypedRemoval(data, scoped); matched {
+		return &editProbeExpectedAbsence{symbol: scoped, message: message}
+	}
 	return nil
+}
+
+// editProbeRemovedSymbolReason is the product's reason for a declaration that
+// a pending edit removed from the current parsed projection.
+const editProbeRemovedSymbolReason = "removed by pending edit"
+
+// editProbeTypedRemoval accepts only the product's typed not-found for a
+// declaration a pending edit removed: one text block on an isError reply,
+// whose JSON body has error_code symbol_not_found, the exact not-found
+// headline for the scoped id, and data naming that id and the removal. A
+// freshness rider may add keys. Guidance keys (the success-shaped form older
+// daemons marked isError), a retriable flag, or any other id or reason do
+// not pass, so the delete oracle stays typed-only.
+func editProbeTypedRemoval(raw json.RawMessage, scopedID string) (string, bool) {
+	if scopedID == "" || strings.ContainsAny(scopedID, "\r\n\x00") {
+		return "", false
+	}
+	var response struct {
+		IsError    bool `json:"isError"`
+		Structured any  `json:"structuredContent"`
+		Content    []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(raw, &response) != nil || !response.IsError || response.Structured != nil || len(response.Content) != 1 || response.Content[0].Type != "text" {
+		return "", false
+	}
+	text := response.Content[0].Text
+	var keys map[string]json.RawMessage
+	if json.Unmarshal([]byte(text), &keys) != nil || keys == nil {
+		return "", false
+	}
+	if _, guidance := keys["condition"]; guidance {
+		return "", false
+	}
+	if _, guidance := keys["recoverable"]; guidance {
+		return "", false
+	}
+	var body struct {
+		ErrorCode string `json:"error_code"`
+		Message   string `json:"message"`
+		Retriable bool   `json:"retriable"`
+		Data      struct {
+			ID     string `json:"id"`
+			Reason string `json:"reason"`
+		} `json:"data"`
+	}
+	if json.Unmarshal([]byte(text), &body) != nil {
+		return "", false
+	}
+	if body.ErrorCode != "symbol_not_found" || body.Message != "symbol not found: "+scopedID || body.Retriable ||
+		body.Data.ID != scopedID || body.Data.Reason != editProbeRemovedSymbolReason {
+		return "", false
+	}
+	return text, true
 }
 
 // Before-state proof is obtained on the same bound prober session during

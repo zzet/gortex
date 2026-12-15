@@ -86,7 +86,9 @@ type APIProvider struct {
 	model  string
 	apiKey string
 	client *http.Client
-	dims   int
+	// dims is the vector width: learned lazily from the first non-empty
+	// response, from several pool workers at once, hence atomic (0 = unknown).
+	dims   atomic.Int64
 	format apiFormat
 
 	// tokensUsed accumulates the `usage.total_tokens` reported by the
@@ -240,7 +242,7 @@ func (p *APIProvider) EmbedBatch(ctx context.Context, texts []string) ([][]float
 	return vecs, nil
 }
 
-func (p *APIProvider) Dimensions() int { return p.dims }
+func (p *APIProvider) Dimensions() int { return int(p.dims.Load()) }
 func (p *APIProvider) Close() error    { return nil }
 
 // ProbeDimensions makes one tiny embedding call to discover and cache the
@@ -271,10 +273,10 @@ func (p *APIProvider) ProbeDimensions(ctx context.Context) (int, error) {
 	}
 	// Embed -> EmbedBatch -> embed{OpenAI,Ollama} already cached p.dims from
 	// the response; fall back to the returned vector's length defensively.
-	if p.dims == 0 && len(vec) > 0 {
-		p.dims = len(vec)
+	if len(vec) > 0 && p.dims.Load() == 0 {
+		p.dims.CompareAndSwap(0, int64(len(vec)))
 	}
-	return p.dims, nil
+	return p.Dimensions(), nil
 }
 
 // Concurrent reports that this provider is safe — and worth — calling
@@ -525,8 +527,8 @@ func (p *APIProvider) embedOllamaOnce(ctx context.Context, texts []string) ([][]
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
 
-	if len(result.Embeddings) > 0 && p.dims == 0 {
-		p.dims = len(result.Embeddings[0])
+	if p.dims.Load() == 0 && len(result.Embeddings) > 0 && len(result.Embeddings[0]) > 0 {
+		p.dims.CompareAndSwap(0, int64(len(result.Embeddings[0])))
 	}
 
 	return result.Embeddings, nil
@@ -612,8 +614,8 @@ func (p *APIProvider) embedOpenAI(ctx context.Context, texts []string) ([][]floa
 		vecs[d.Index] = d.Embedding
 	}
 
-	if len(vecs) > 0 && p.dims == 0 && len(vecs[0]) > 0 {
-		p.dims = len(vecs[0])
+	if p.dims.Load() == 0 && len(vecs) > 0 && len(vecs[0]) > 0 {
+		p.dims.CompareAndSwap(0, int64(len(vecs[0])))
 	}
 
 	return vecs, nil

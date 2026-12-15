@@ -17,9 +17,9 @@ func TestCanonicalLaneWaitObservesActualBlockedGrantAfterBatchAdmission(t *testi
 	stamps.markAt(PublicationCycleStarted, time.Now())
 	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), publicationStampsKey{}, stamps))
 	coordinator := newRepositoryMutationCoordinator(nil)
-	<-coordinator.lane // real lane occupied before this attempt enters
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { coordinator.lane <- struct{}{} }) }
+	release, held := coordinator.tryExclusive(OutputEntryDeferredPasses) // real lane occupied before this attempt enters
+	require.True(t, held)
+	release = sync.OnceFunc(release)
 	hookSawStart := false
 	coordinator.batchAdmissionHook = func() {
 		stamps.mu.Lock()
@@ -72,7 +72,8 @@ func TestCanonicalLaneWaitCancellationHasNoGrant(t *testing.T) {
 	stamps := &PublicationStamps{patchLaps: &canonicalPatchLaps{}}
 	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), publicationStampsKey{}, stamps))
 	coordinator := newRepositoryMutationCoordinator(nil)
-	<-coordinator.lane
+	release, held := coordinator.tryExclusive(OutputEntryDeferredPasses)
+	require.True(t, held)
 	done := make(chan error, 1)
 	finished := make(chan struct{})
 	go func() {
@@ -86,7 +87,7 @@ func TestCanonicalLaneWaitCancellationHasNoGrant(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Error("canceled lane wait did not join")
 		}
-		coordinator.lane <- struct{}{}
+		release()
 	})
 	require.Eventually(t, func() bool { stamps.mu.Lock(); defer stamps.mu.Unlock(); return !stamps.laneWait.started.IsZero() }, 2*time.Second, time.Millisecond)
 	cancel()
