@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -68,7 +69,8 @@ func TestEmbeddedMCPPrivateNotebookServesLinkedCheckout(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return strings.Contains(session.stderr.String(), "[gortex] indexed ")
 	}, testMCPColdWait, 10*time.Millisecond)
-	mustWriteTestFrame(t, stdin, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"operation":"file","target":{"file":"source.go"}}}}`+"\n"))
+	read := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"operation":"file","target":{"file":%q}}}}`, filepath.Join(checkout, "source.go"))
+	mustWriteTestFrame(t, stdin, []byte(read+"\n"))
 	reply := nextTestMCPResponse(t, session, "2")
 	requireTestResult(t, reply, "2")
 	require.Contains(t, strings.Join(testResultTexts(t, reply), ""), "func LinkedCheckoutOnly()")
