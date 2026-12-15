@@ -1223,8 +1223,12 @@ type diffContextTrimHint struct {
 	orderSig             string
 	totalSymbols         int
 	resortsToPathOnSplit bool
+	orderedSyms          []diffWindowSymLoc
+	pathOrderedSyms      []diffWindowSymLoc
 	nextOffset           func(kept int) int
 	pathNextOffset       func(kept int) int
+	omittedFiles         func(kept int) int
+	pathOmittedFiles     func(kept int) int
 }
 
 func withDiffContextTrimHint(ctx context.Context) context.Context {
@@ -1314,12 +1318,42 @@ func fitDiffContextFreshnessJSON(ctx context.Context, fields map[string]any, req
 		return nil, false
 	}
 
-	var nextOffsetForKept func(int) int
+	interleaveEntries := func(es []fileEntry) []diffWindowSymLoc {
+		ordered := make([]diffWindowSymLoc, 0, pageSyms)
+		active := make([]int, 0, len(es))
+		for ei, e := range es {
+			if len(e.syms) > 0 {
+				active = append(active, ei)
+			}
+		}
+		for round := 0; len(active) > 0; round++ {
+			next := active[:0]
+			for _, ei := range active {
+				ordered = append(ordered, diffWindowSymLoc{
+					groupPos:      ei,
+					upfrontOffset: offset + len(ordered),
+				})
+				if round+1 < len(es[ei].syms) {
+					next = append(next, ei)
+				}
+			}
+			active = next
+		}
+		return ordered
+	}
+
+	var (
+		orderedSyms         []diffWindowSymLoc
+		nextOffsetForKept   func(int) int
+		omittedFilesForKept func(int) int
+	)
 	resortsToPathOnSplit := false
 	if useHint {
 		cursorSig = hint.orderSig
 		totalSymbols = hint.totalSymbols
+		orderedSyms = hint.orderedSyms
 		nextOffsetForKept = hint.nextOffset
+		omittedFilesForKept = hint.omittedFiles
 		resortsToPathOnSplit = hint.resortsToPathOnSplit && hint.pathNextOffset != nil
 	} else {
 		if totalSymbols < offset+pageSyms {
@@ -1354,6 +1388,7 @@ func fitDiffContextFreshnessJSON(ctx context.Context, fields map[string]any, req
 			}
 			cursorSig = diffGroupsFingerprint(mode, fpGroups)
 		}
+		orderedSyms = interleaveEntries(entries)
 		nextOffsetForKept = func(keep int) int { return offset + keep }
 	}
 
@@ -1364,23 +1399,46 @@ func fitDiffContextFreshnessJSON(ctx context.Context, fields map[string]any, req
 		}
 		cand[budgetTruncatedKey] = true
 		outFiles := make([]any, 0, len(entries))
-		rem := keep
-		for _, e := range entries {
-			if rem <= 0 {
-				break
+		if keep > 0 && len(orderedSyms) == pageSyms {
+			counts := make([]int, len(entries))
+			limit := min(keep, len(orderedSyms))
+			for _, loc := range orderedSyms[:limit] {
+				if loc.groupPos >= 0 && loc.groupPos < len(counts) {
+					counts[loc.groupPos]++
+				}
 			}
-			take := min(len(e.syms), rem)
-			if take == 0 {
-				continue
+			for i, e := range entries {
+				take := min(len(e.syms), counts[i])
+				if take == 0 {
+					continue
+				}
+				g := maps.Clone(e.group)
+				g["symbols"] = e.syms[:take]
+				outFiles = append(outFiles, g)
 			}
-			g := maps.Clone(e.group)
-			g["symbols"] = e.syms[:take]
-			outFiles = append(outFiles, g)
-			rem -= take
+		} else {
+			rem := keep
+			for _, e := range entries {
+				if rem <= 0 {
+					break
+				}
+				take := min(len(e.syms), rem)
+				if take == 0 {
+					continue
+				}
+				g := maps.Clone(e.group)
+				g["symbols"] = e.syms[:take]
+				outFiles = append(outFiles, g)
+				rem -= take
+			}
 		}
 		cand["files"] = outFiles
 		if hasOmittedFiles {
-			cand["omitted_files"] = max(0, origOmitted+(len(entries)-len(outFiles)))
+			if omittedFilesForKept != nil {
+				cand["omitted_files"] = max(0, omittedFilesForKept(keep))
+			} else {
+				cand["omitted_files"] = max(0, origOmitted+(len(entries)-len(outFiles)))
+			}
 		}
 		nextOff := nextOffsetForKept(keep)
 		truncated := nextOff < totalSymbols
@@ -1409,6 +1467,14 @@ func fitDiffContextFreshnessJSON(ctx context.Context, fields map[string]any, req
 			return strings.Compare(ap, bp)
 		})
 		nextOffsetForKept = hint.pathNextOffset
+		if hint.pathOmittedFiles != nil {
+			omittedFilesForKept = hint.pathOmittedFiles
+		}
+		if len(hint.pathOrderedSyms) == pageSyms {
+			orderedSyms = hint.pathOrderedSyms
+		} else {
+			orderedSyms = interleaveEntries(entries)
+		}
 	}
 	// Binary-search the largest symbol prefix [0..pageSyms-1] that fits.
 	lo, hi := 0, pageSyms-1

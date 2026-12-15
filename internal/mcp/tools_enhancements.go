@@ -3097,6 +3097,77 @@ type diffFileRefGroup struct {
 	refs     []diffSymbolRef
 }
 
+type diffFlatRef struct {
+	groupIdx int
+	symIdx   int
+	ref      diffSymbolRef
+}
+
+type diffWindowSymLoc struct {
+	groupPos      int
+	upfrontOffset int
+}
+
+// interleaveDiffRefs orders changed declarations across groups round-robin
+// (one declaration per file before taking a second from any file) while
+// preserving each file's declaration order and the caller's group order.
+func interleaveDiffRefs(groups []diffFileRefGroup, totalSymbols int) []diffFlatRef {
+	flat := make([]diffFlatRef, 0, totalSymbols)
+	active := make([]int, 0, len(groups))
+	for gi, g := range groups {
+		if len(g.refs) > 0 {
+			active = append(active, gi)
+		}
+	}
+	for round := 0; len(active) > 0; round++ {
+		next := active[:0]
+		for _, gi := range active {
+			refs := groups[gi].refs
+			flat = append(flat, diffFlatRef{
+				groupIdx: gi,
+				symIdx:   round,
+				ref:      refs[round],
+			})
+			if round+1 < len(refs) {
+				next = append(next, gi)
+			}
+		}
+		active = next
+	}
+	return flat
+}
+
+func remapOrderedSymsForSlice(numGroups int, ordered []diffWindowSymLoc, kept int) []diffWindowSymLoc {
+	if kept <= 0 || len(ordered) == 0 || numGroups <= 0 {
+		return nil
+	}
+	limit := min(kept, len(ordered))
+	counts := make([]int, numGroups)
+	for _, loc := range ordered[:limit] {
+		if loc.groupPos >= 0 && loc.groupPos < numGroups {
+			counts[loc.groupPos]++
+		}
+	}
+	remap := make([]int, numGroups)
+	nextGroup := 0
+	for i, c := range counts {
+		if c > 0 {
+			remap[i] = nextGroup
+			nextGroup++
+		} else {
+			remap[i] = -1
+		}
+	}
+	out := make([]diffWindowSymLoc, limit)
+	for i, loc := range ordered[:limit] {
+		out[i] = diffWindowSymLoc{
+			groupPos:      remap[loc.groupPos],
+			upfrontOffset: loc.upfrontOffset,
+		}
+	}
+	return out
+}
+
 const (
 	diffCursorModeRisk = "r:"
 	diffCursorModePath = "p:"
@@ -3172,22 +3243,21 @@ func buildDiffContextPayload(
 	return payload
 }
 
-// countDiffOmittedFilesAfter returns the number of files in allGroups that lie
-// at or after offset, were not returned in keptGroups on this page, and were
-// not withheld under unverified_files during late hydration.
-func countDiffOmittedFilesAfter(allGroups []diffFileRefGroup, offset int, keptGroups []diffFileGroup, dropped map[string]bool) int {
-	keptSet := make(map[string]bool, len(keptGroups))
-	for _, g := range keptGroups {
-		if len(g.Symbols) > 0 {
-			keptSet[g.FilePath] = true
-		}
+// countDiffOmittedFilesUnseen returns the number of non-dropped files in
+// allGroups whose first declaration in the interleaved stream lies at or
+// after nextOffset (files never yet returned up to and including this page).
+func countDiffOmittedFilesUnseen(flat []diffFlatRef, allGroups []diffFileRefGroup, nextOffset int, dropped map[string]bool) int {
+	if nextOffset >= len(flat) {
+		return 0
+	}
+	seenBefore := make([]bool, len(allGroups))
+	limit := min(nextOffset, len(flat))
+	for i := 0; i < limit; i++ {
+		seenBefore[flat[i].groupIdx] = true
 	}
 	omitted := 0
-	pos := 0
-	for _, g := range allGroups {
-		gEnd := pos + len(g.refs)
-		pos = gEnd
-		if gEnd <= offset || keptSet[g.filePath] || dropped[g.filePath] {
+	for gi, g := range allGroups {
+		if len(g.refs) == 0 || seenBefore[gi] || dropped[g.filePath] {
 			continue
 		}
 		omitted++
@@ -3195,17 +3265,25 @@ func countDiffOmittedFilesAfter(allGroups []diffFileRefGroup, offset int, keptGr
 	return omitted
 }
 
-func stripDiffSources(groups []diffFileGroup, keepSource int) []diffFileGroup {
+func stripDiffSources(groups []diffFileGroup, ordered []diffWindowSymLoc, keepSource int) []diffFileGroup {
+	counts := make([]int, len(groups))
+	if keepSource > 0 && len(ordered) > 0 {
+		limit := min(keepSource, len(ordered))
+		for _, loc := range ordered[:limit] {
+			if loc.groupPos >= 0 && loc.groupPos < len(counts) {
+				counts[loc.groupPos]++
+			}
+		}
+	}
 	out := make([]diffFileGroup, len(groups))
-	seen := 0
 	for i, g := range groups {
+		keepN := counts[i]
 		syms := make([]diffSymbolInfo, len(g.Symbols))
 		for j, sym := range g.Symbols {
-			if seen >= keepSource {
+			if j >= keepN {
 				sym.Source = ""
 			}
 			syms[j] = sym
-			seen++
 		}
 		out[i] = diffFileGroup{FilePath: g.FilePath, Risk: g.Risk, Symbols: syms}
 	}
@@ -3229,26 +3307,28 @@ func stripDiffEnrichment(groups []diffFileGroup) []diffFileGroup {
 	return out
 }
 
-func sliceDiffGroups(groups []diffFileGroup, keepSymbols int) []diffFileGroup {
-	if keepSymbols <= 0 {
+func sliceDiffGroups(groups []diffFileGroup, ordered []diffWindowSymLoc, keepSymbols int) []diffFileGroup {
+	if keepSymbols <= 0 || len(ordered) == 0 {
 		return []diffFileGroup{}
 	}
-	out := make([]diffFileGroup, 0, len(groups))
-	remaining := keepSymbols
-	for _, g := range groups {
-		if remaining <= 0 {
-			break
+	counts := make([]int, len(groups))
+	limit := min(keepSymbols, len(ordered))
+	for _, loc := range ordered[:limit] {
+		if loc.groupPos >= 0 && loc.groupPos < len(counts) {
+			counts[loc.groupPos]++
 		}
-		if len(g.Symbols) == 0 {
+	}
+	out := make([]diffFileGroup, 0, len(groups))
+	for i, g := range groups {
+		take := min(len(g.Symbols), counts[i])
+		if take == 0 {
 			continue
 		}
-		take := min(len(g.Symbols), remaining)
 		out = append(out, diffFileGroup{
 			FilePath: g.FilePath,
 			Risk:     g.Risk,
 			Symbols:  g.Symbols[:take],
 		})
-		remaining -= take
 	}
 	return out
 }
@@ -3492,40 +3572,46 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		}
 	}
 	offset = min(offset, totalSymbols)
+	flat := interleaveDiffRefs(allGroups, totalSymbols)
 
-	// Enrich only the deterministic [offset, min(offset+50, totalSymbols)) window
-	// on the projected request reader, retaining each *graph.Node and its upfront
-	// coordinate span for verified source hydration and cursor accounting.
+	// Enrich only the deterministic [offset, min(offset+50, totalSymbols))
+	// round-robin window on the projected request reader, retaining each
+	// *graph.Node and its upfront interleaved slot offset for verified source
+	// hydration and cursor accounting.
 	type windowGroup struct {
-		group        diffFileGroup
-		nodes        []*graph.Node
-		upfrontStart int
-		upfrontEnd   int
+		group          diffFileGroup
+		nodes          []*graph.Node
+		upfrontOffsets []int
+	}
+	type pendingRef struct {
+		ref           diffSymbolRef
+		upfrontOffset int
 	}
 	pageEnd := min(offset+50, totalSymbols)
 	compactMode := isCompact(req)
 	engine := s.engineForReader(ctx, reader)
+	byGroup := make([][]pendingRef, len(allGroups))
+	for pos := offset; pos < pageEnd; pos++ {
+		fr := flat[pos]
+		byGroup[fr.groupIdx] = append(byGroup[fr.groupIdx], pendingRef{
+			ref:           fr.ref,
+			upfrontOffset: pos,
+		})
+	}
 	var window []windowGroup
-	pos := 0
-	for _, g := range allGroups {
-		if pos >= pageEnd {
-			break
-		}
-		gStart := pos
-		gEnd := pos + len(g.refs)
-		pos = gEnd
-		if gEnd <= offset {
+	for gi, g := range allGroups {
+		pending := byGroup[gi]
+		if len(pending) == 0 {
 			continue
 		}
-		lo := max(0, offset-gStart)
-		hi := min(len(g.refs), pageEnd-gStart)
-		syms := make([]diffSymbolInfo, 0, hi-lo)
-		nodes := make([]*graph.Node, 0, hi-lo)
-		for _, ref := range g.refs[lo:hi] {
+		syms := make([]diffSymbolInfo, 0, len(pending))
+		nodes := make([]*graph.Node, 0, len(pending))
+		offsets := make([]int, 0, len(pending))
+		for _, pr := range pending {
 			if err := ctx.Err(); err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
-			cs, node := ref.cs, ref.node
+			cs, node := pr.ref.cs, pr.ref.node
 			info := diffSymbolInfo{
 				ID:        cs.ID,
 				Name:      cs.Name,
@@ -3557,6 +3643,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			}
 			syms = append(syms, info)
 			nodes = append(nodes, node)
+			offsets = append(offsets, pr.upfrontOffset)
 		}
 		if len(syms) > 0 {
 			window = append(window, windowGroup{
@@ -3565,9 +3652,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 					Risk:     g.risk,
 					Symbols:  syms,
 				},
-				nodes:        nodes,
-				upfrontStart: gStart + lo,
-				upfrontEnd:   gStart + hi,
+				nodes:          nodes,
+				upfrontOffsets: offsets,
 			})
 		}
 	}
@@ -3777,7 +3863,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			})
 		}
 		truncated := pageEnd < totalSymbols
-		omittedFiles := countDiffOmittedFilesAfter(allGroups, offset, nil, droppedHydration)
+		omittedFiles := countDiffOmittedFilesUnseen(flat, allGroups, pageEnd, droppedHydration)
 		if compactMode {
 			var b strings.Builder
 			if truncated {
@@ -3823,7 +3909,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 
 	if compactMode {
 		truncated := pageEnd < totalSymbols
-		omittedFiles := countDiffOmittedFilesAfter(allGroups, offset, pageGroups, droppedHydration)
+		omittedFiles := countDiffOmittedFilesUnseen(flat, allGroups, pageEnd, droppedHydration)
 		var b strings.Builder
 		for _, g := range pageGroups {
 			for _, sym := range g.Symbols {
@@ -3875,89 +3961,90 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		return sz
 	}
 
-	// Build upfront symbol end-offsets for kept groups so budget trimming never
+	// Build upfront symbol offsets for kept groups so budget trimming never
 	// skips or duplicates symbols even when a late hydration drop consumed rows
 	// inside the current window.
-	makeNextOffsetFn := func(orderedAll []diffFileRefGroup, orderedWindow []windowGroup) func(int) int {
-		symEndOffset := make([]int, 0, pageSymbols)
-		for _, wg := range orderedWindow {
-			for j := range wg.group.Symbols {
-				symEndOffset = append(symEndOffset, wg.upfrontStart+j+1)
+	buildOrderedSyms := func(win []windowGroup) []diffWindowSymLoc {
+		ordered := make([]diffWindowSymLoc, 0, pageSymbols)
+		for gi, wg := range win {
+			for si := range wg.group.Symbols {
+				ordered = append(ordered, diffWindowSymLoc{
+					groupPos:      gi,
+					upfrontOffset: wg.upfrontOffsets[si],
+				})
 			}
 		}
-		// Advance past any immediately-following late-dropped groups within [offset, pageEnd).
+		slices.SortFunc(ordered, func(a, b diffWindowSymLoc) int {
+			return cmp.Compare(a.upfrontOffset, b.upfrontOffset)
+		})
+		return ordered
+	}
+
+	makeNextOffsetFn := func(orderedFlat []diffFlatRef, orderedAll []diffFileRefGroup, orderedSyms []diffWindowSymLoc) func(int) int {
+		// Advance past any immediately-following late-dropped slots within [offset, pageEnd).
 		skipTrailingDropped := func(end int) int {
 			if len(droppedHydration) == 0 {
 				return end
 			}
 			cur := end
-			pos := 0
-			for _, g := range orderedAll {
-				gStart := pos
-				gEnd := pos + len(g.refs)
-				pos = gEnd
-				if gEnd <= cur {
-					continue
-				}
-				if gStart >= pageEnd {
-					break
-				}
-				if gStart == cur && droppedHydration[g.filePath] {
-					cur = min(gEnd, pageEnd)
-					continue
-				}
-				break
+			for cur < pageEnd && droppedHydration[orderedAll[orderedFlat[cur].groupIdx].filePath] {
+				cur++
 			}
 			return cur
 		}
 		return func(kept int) int {
-			if kept >= pageSymbols {
+			if kept >= len(orderedSyms) {
 				return pageEnd
 			}
 			if kept <= 0 {
-				if len(orderedWindow) > 0 {
-					return orderedWindow[0].upfrontStart
+				if len(orderedSyms) > 0 {
+					return orderedSyms[0].upfrontOffset
 				}
 				return offset
 			}
-			return skipTrailingDropped(symEndOffset[kept-1])
+			return skipTrailingDropped(orderedSyms[kept-1].upfrontOffset + 1)
 		}
 	}
 
-	buildPathSortedWindow := func(gs []diffFileGroup) ([]diffFileRefGroup, []windowGroup) {
+	buildPathSortedState := func(gs []diffFileGroup) ([]diffFileRefGroup, []diffFlatRef, []diffWindowSymLoc) {
 		pathAll := slices.Clone(allGroups)
 		sort.Slice(pathAll, func(i, j int) bool {
 			return pathAll[i].filePath < pathAll[j].filePath
 		})
-		byPath := make(map[string]diffFileGroup, len(gs))
-		for _, g := range gs {
-			byPath[g.FilePath] = g
+		pathFlat := interleaveDiffRefs(pathAll, totalSymbols)
+		posByPath := make(map[string]int, len(gs))
+		for i, g := range gs {
+			posByPath[g.FilePath] = i
 		}
-		pathWin := make([]windowGroup, 0, len(gs))
-		pPos := 0
-		for _, g := range pathAll {
-			gStart := pPos
-			gEnd := pPos + len(g.refs)
-			pPos = gEnd
-			if pg, ok := byPath[g.filePath]; ok {
-				pathWin = append(pathWin, windowGroup{
-					group:        pg,
-					upfrontStart: gStart,
-					upfrontEnd:   gEnd,
+		ordered := make([]diffWindowSymLoc, 0, pageSymbols)
+		for pos := offset; pos < pageEnd; pos++ {
+			fr := pathFlat[pos]
+			fp := pathAll[fr.groupIdx].filePath
+			if gp, ok := posByPath[fp]; ok && fr.symIdx < len(gs[gp].Symbols) {
+				ordered = append(ordered, diffWindowSymLoc{
+					groupPos:      gp,
+					upfrontOffset: pos,
 				})
 			}
 		}
-		return pathAll, pathWin
+		return pathAll, pathFlat, ordered
 	}
 
 	activeAllGroups := allGroups
-	nextOffsetForKept := makeNextOffsetFn(activeAllGroups, window)
+	activeFlat := flat
+	activeOrderedSyms := buildOrderedSyms(window)
+	hintOrderedSyms := activeOrderedSyms
+	nextOffsetForKept := makeNextOffsetFn(activeFlat, activeAllGroups, activeOrderedSyms)
+	omittedFilesForKept := func(kept int) int {
+		return countDiffOmittedFilesUnseen(activeFlat, activeAllGroups, nextOffsetForKept(kept), droppedHydration)
+	}
 	switchedToPathInPass3 := false
 
 	buildPayload := func(gs []diffFileGroup, kept int, sourceOmitted, budgetTruncated bool) map[string]any {
-		omittedFiles := countDiffOmittedFilesAfter(activeAllGroups, offset, gs, droppedHydration)
+		nextOff := nextOffsetForKept(kept)
+		omittedFiles := countDiffOmittedFilesUnseen(activeFlat, activeAllGroups, nextOff, droppedHydration)
 		return buildDiffContextPayload(
-			gs, nextOffsetForKept(kept), totalSymbols, totalFiles, omittedFiles, orderSig,
+			gs, nextOff, totalSymbols, totalFiles, omittedFiles, orderSig,
 			complete, sourceOmitted, budgetTruncated,
 			verified.unverifiedFiles, verified.hasMalformed,
 		)
@@ -3971,14 +4058,14 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		if measureDiffPayload(fullPayload) <= fitBudget {
 			payload = fullPayload
 		} else {
-			stripped := stripDiffSources(pageGroups, 0)
+			stripped := stripDiffSources(pageGroups, activeOrderedSyms, 0)
 			strippedPayload := buildPayload(stripped, pageSymbols, true, true)
 			if measureDiffPayload(strippedPayload) <= fitBudget {
 				bestKeep := 0
 				lo, hi := 1, pageSymbols-1
 				for lo <= hi {
 					mid := lo + (hi-lo)/2
-					cand := buildPayload(stripDiffSources(pageGroups, mid), pageSymbols, true, true)
+					cand := buildPayload(stripDiffSources(pageGroups, activeOrderedSyms, mid), pageSymbols, true, true)
 					if measureDiffPayload(cand) <= fitBudget {
 						bestKeep = mid
 						lo = mid + 1
@@ -3987,7 +4074,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 					}
 				}
 				if bestKeep > 0 {
-					payload = buildPayload(stripDiffSources(pageGroups, bestKeep), pageSymbols, true, true)
+					payload = buildPayload(stripDiffSources(pageGroups, activeOrderedSyms, bestKeep), pageSymbols, true, true)
 				} else {
 					payload = strippedPayload
 				}
@@ -3999,9 +4086,11 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 					sort.Slice(stripped, func(i, j int) bool {
 						return stripped[i].FilePath < stripped[j].FilePath
 					})
-					pathAll, pathWin := buildPathSortedWindow(stripped)
+					pathAll, pathFlat, pathOrdered := buildPathSortedState(stripped)
 					activeAllGroups = pathAll
-					nextOffsetForKept = makeNextOffsetFn(activeAllGroups, pathWin)
+					activeFlat = pathFlat
+					activeOrderedSyms = pathOrdered
+					nextOffsetForKept = makeNextOffsetFn(activeFlat, activeAllGroups, activeOrderedSyms)
 					switchedToPathInPass3 = true
 				}
 				searchGroups := func(src []diffFileGroup) (int, map[string]any) {
@@ -4010,7 +4099,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 					lo, hi := 1, pageSymbols
 					for lo <= hi {
 						mid := lo + (hi-lo)/2
-						cand := buildPayload(sliceDiffGroups(src, mid), mid, true, true)
+						cand := buildPayload(sliceDiffGroups(src, activeOrderedSyms, mid), mid, true, true)
 						if measureDiffPayload(cand) <= fitBudget {
 							best = mid
 							bestPayload = cand
@@ -4027,8 +4116,10 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 				}
 				if kept > 0 {
 					payload = bestPayload
+					hintOrderedSyms = remapOrderedSymsForSlice(len(stripped), activeOrderedSyms, kept)
 				} else {
 					payload = buildPayload([]diffFileGroup{}, 0, true, true)
+					hintOrderedSyms = nil
 				}
 			}
 		}
@@ -4036,18 +4127,34 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 
 	if hint := diffContextTrimHintFromContext(ctx); hint != nil {
 		resortsToPath := !usePathOrder && orderMode == diffCursorModePath && !switchedToPathInPass3
-		var pathNext func(int) int
+		var (
+			pathOrdered []diffWindowSymLoc
+			pathNext    func(int) int
+			pathOmitted func(int) int
+		)
 		if resortsToPath {
-			pathAll, pathWin := buildPathSortedWindow(pageGroups)
-			pathNext = makeNextOffsetFn(pathAll, pathWin)
+			pathGroups := slices.Clone(pageGroups)
+			sort.Slice(pathGroups, func(i, j int) bool {
+				return pathGroups[i].FilePath < pathGroups[j].FilePath
+			})
+			pathAll, pathFlat, pathOrd := buildPathSortedState(pathGroups)
+			pathOrdered = pathOrd
+			pathNext = makeNextOffsetFn(pathFlat, pathAll, pathOrdered)
+			pathOmitted = func(kept int) int {
+				return countDiffOmittedFilesUnseen(pathFlat, pathAll, pathNext(kept), droppedHydration)
+			}
 		}
 		*hint = diffContextTrimHint{
 			populated:            true,
 			orderSig:             orderSig,
 			totalSymbols:         totalSymbols,
 			resortsToPathOnSplit: resortsToPath,
+			orderedSyms:          hintOrderedSyms,
+			pathOrderedSyms:      pathOrdered,
 			nextOffset:           nextOffsetForKept,
 			pathNextOffset:       pathNext,
+			omittedFiles:         omittedFilesForKept,
+			pathOmittedFiles:     pathOmitted,
 		}
 	}
 

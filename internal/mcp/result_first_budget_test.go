@@ -165,7 +165,8 @@ func TestDiffContextLargeDiffPaginatesWithoutEmptyFiles(t *testing.T) {
 		}
 		cursor = next
 	}
-	require.Equal(t, wantIDs, seen, "default-budget walk must visit all 60 symbols with zero gaps/duplicates")
+	require.Len(t, seen, len(wantIDs))
+	require.ElementsMatch(t, wantIDs, seen, "default-budget walk must visit all 60 symbols with zero gaps/duplicates")
 
 	// 2. Tight max_bytes (2500): non-empty files + lossless 60-symbol walk.
 	seen = nil
@@ -186,7 +187,8 @@ func TestDiffContextLargeDiffPaginatesWithoutEmptyFiles(t *testing.T) {
 		}
 		cursor = next
 	}
-	require.Equal(t, wantIDs, seen, "tight max_bytes walk must visit all 60 symbols with zero gaps/duplicates")
+	require.Len(t, seen, len(wantIDs))
+	require.ElementsMatch(t, wantIDs, seen, "tight max_bytes walk must visit all 60 symbols with zero gaps/duplicates")
 
 	// 3. max_tokens: preserves _truncated_by_tokens and byte cap.
 	tokParsed, tokRaw := callJSON(t.Context(), map[string]any{
@@ -235,7 +237,8 @@ func TestDiffContextLargeDiffPaginatesWithoutEmptyFiles(t *testing.T) {
 		}
 		cursor = next
 	}
-	require.Equal(t, wantIDs, toonSeen, "routed TOON walk must visit all 60 symbols with zero gaps/duplicates")
+	require.Len(t, toonSeen, len(wantIDs))
+	require.ElementsMatch(t, wantIDs, toonSeen, "routed TOON walk must visit all 60 symbols with zero gaps/duplicates")
 
 	// 5. fields: "file_path,risk" projection avoids unnecessary source shedding/truncation.
 	projParsed, projRaw := callJSON(t.Context(), map[string]any{
@@ -698,12 +701,13 @@ func TestDiffContextBudgetAndFreshnessOmittedFilesAgree(t *testing.T) {
 		srv, _, wantIDs := buildLargeDiffFixture(t, 900)
 		allPaths := []string{"pkg/file1.go", "pkg/file2.go", "pkg/file3.go", "pkg/file4.go"}
 		var seen []string
+		seenFiles := make(map[string]bool, len(allPaths))
 		cursor := ""
 		sawBudgetOmitted := false
 		sawFinalZero := false
 		prevOmitted := 4
 		for page := 0; page < 50; page++ {
-			args := map[string]any{"scope": "compare", "base_ref": "base-ref", "max_bytes": 1500}
+			args := map[string]any{"scope": "compare", "base_ref": "base-ref", "max_bytes": 650}
 			if cursor != "" {
 				args["cursor"] = cursor
 			}
@@ -721,19 +725,13 @@ func TestDiffContextBudgetAndFreshnessOmittedFilesAgree(t *testing.T) {
 			require.LessOrEqual(t, omittedFiles, prevOmitted, "page %d omitted_files must not grow across pages", page)
 			prevOmitted = omittedFiles
 
-			// Count files strictly after the highest file returned on this page.
-			lastIdx := -1
+			require.NotEmpty(t, files)
 			for _, f := range files {
 				fp := f.(map[string]any)["file_path"].(string)
-				for idx, p := range allPaths {
-					if p == fp && idx > lastIdx {
-						lastIdx = idx
-					}
-				}
+				seenFiles[fp] = true
 			}
-			require.GreaterOrEqual(t, lastIdx, 0)
-			wantAfter := len(allPaths) - 1 - lastIdx
-			require.Equal(t, wantAfter, omittedFiles, "page %d omitted_files must count only files after this page", page)
+			wantUnseen := len(allPaths) - len(seenFiles)
+			require.Equal(t, wantUnseen, omittedFiles, "page %d omitted_files must count only unseen files", page)
 			if omittedFiles > 0 {
 				sawBudgetOmitted = true
 			}
@@ -749,7 +747,8 @@ func TestDiffContextBudgetAndFreshnessOmittedFilesAgree(t *testing.T) {
 		}
 		require.True(t, sawBudgetOmitted, "expected at least one budget-trimmed page with omitted_files > 0")
 		require.True(t, sawFinalZero, "expected walk to reach final page with omitted_files=0")
-		require.Equal(t, wantIDs, seen)
+		require.Len(t, seen, len(wantIDs))
+		require.ElementsMatch(t, wantIDs, seen)
 
 		// 55-file cap pagination: Page 1 omits 5 files; final Page 2 reports omitted_files=0.
 		dir55 := manyEditedFunctionsRepo(t, 55)
@@ -905,7 +904,8 @@ func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T)
 			cursor = next
 		}
 		require.True(t, sawFinalZero)
-		require.Equal(t, wantVerified, seen)
+		require.Len(t, seen, len(wantVerified))
+		require.ElementsMatch(t, wantVerified, seen)
 	})
 
 	// 2. Repeating late hydration drop with disk left untouched keeps the cursor in the
@@ -914,11 +914,14 @@ func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T)
 	// an actual disk edit before Page 2 triggers one honest restart.
 	t.Run("late_hydration_drop_untouched_disk_pages_through_cleanly", func(t *testing.T) {
 		srv, dir, allIDs := buildLargeDiffFixture(t, 200)
-		// Corrupt one node's EndLine in pkg/file2.go so mapVerifiedGitDiffContext admits it
-		// (file bytes still match FileMetaRow) and late hydrateFromRaw drops pkg/file2.go.
-		corruptNode := srv.graph.GetNode("pkg/file2.go::File2Sym00")
-		require.NotNil(t, corruptNode)
-		corruptNode.EndLine = 99999
+		// Corrupt pkg/file2.go nodes' EndLine so mapVerifiedGitDiffContext admits
+		// pkg/file2.go (file bytes still match FileMetaRow) and late hydrateFromRaw
+		// drops pkg/file2.go on every page it appears in.
+		for s := 0; s < 15; s++ {
+			corruptNode := srv.graph.GetNode(fmt.Sprintf("pkg/file2.go::File2Sym%02d", s))
+			require.NotNil(t, corruptNode)
+			corruptNode.EndLine = 99999
+		}
 
 		p1Ctx := withDiffContextTrimHint(t.Context())
 		p1Req := mcplib.CallToolRequest{}
@@ -935,7 +938,7 @@ func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T)
 		require.Equal(t, float64(0), p1["omitted_files"])
 		require.Equal(t, true, p1["truncated"])
 		p1IDs := diffPayloadSymbolIDs(t, p1)
-		require.Len(t, p1IDs, 35, "35 surviving symbols (file1:15 + file3:15 + file4:5)")
+		require.Len(t, p1IDs, 37, "37 surviving symbols (file1:13 + file3:12 + file4:12)")
 
 		nextCur, _ := p1["next_cursor"].(string)
 		require.NotEmpty(t, nextCur)
@@ -963,13 +966,16 @@ func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T)
 		require.Equal(t, float64(0), p2["omitted_files"])
 		require.NotContains(t, p2, "next_cursor")
 		p2IDs := diffPayloadSymbolIDs(t, p2)
-		require.Equal(t, allIDs[50:60], p2IDs, "page 2 must return remaining 10 symbols of file4 with zero skips/duplicates")
-
-		// Budget-trimmed walk over the same untouched-disk late-drop fixture must also
-		// visit every surviving symbol (45 total) with zero skips or duplicates.
+		require.Len(t, p2IDs, 8, "page 2 must return remaining 8 surviving symbols (file1:2 + file3:3 + file4:3)")
 		var wantSurviving []string
 		wantSurviving = append(wantSurviving, allIDs[0:15]...)
 		wantSurviving = append(wantSurviving, allIDs[30:60]...)
+		p12IDs := append(append([]string(nil), p1IDs...), p2IDs...)
+		require.Len(t, p12IDs, len(wantSurviving))
+		require.ElementsMatch(t, wantSurviving, p12IDs, "page 1 + page 2 must cover all surviving symbols with zero skips/duplicates")
+
+		// Budget-trimmed walk over the same untouched-disk late-drop fixture must also
+		// visit every surviving symbol (45 total) with zero skips or duplicates.
 		var budgetSeen []string
 		cur := ""
 		for page := 0; page < 40; page++ {
@@ -992,7 +998,8 @@ func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T)
 			}
 			cur = nxt
 		}
-		require.Equal(t, wantSurviving, budgetSeen)
+		require.Len(t, budgetSeen, len(wantSurviving))
+		require.ElementsMatch(t, wantSurviving, budgetSeen)
 
 		// Late freshness trimming after a late hydration drop uses the handler context
 		// hint to binary-search a partial prefix with exact upfront offsets (advancing
@@ -1022,12 +1029,13 @@ func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T)
 		require.LessOrEqual(t, len(resultText(partialRes)), 3200)
 		partialObj := resultJSON(t, partialRes)
 		partialIDs := diffPayloadSymbolIDs(t, partialObj)
-		require.Greater(t, len(partialIDs), 15, "partial trim should span past file1 across dropped file2")
-		require.Less(t, len(partialIDs), 35, "partial trim must drop trailing symbols to fit")
+		require.Greater(t, len(partialIDs), 15, "partial trim should span past 15 surviving symbols")
+		require.Less(t, len(partialIDs), 37, "partial trim must drop trailing symbols to fit")
 		partialCur, _ := partialObj["next_cursor"].(string)
 		require.NotEmpty(t, partialCur)
 		partialOff, partialSig := decodeTaggedCursor(partialCur)
-		require.Equal(t, len(partialIDs)+15, partialOff, "cursor offset must advance in upfront space across dropped file2")
+		require.Greater(t, partialOff, len(partialIDs), "cursor offset must advance past dropped file2 slots in upfront space")
+		require.Less(t, partialOff, 50)
 		require.Equal(t, nextSig, partialSig)
 
 		// Continuation from partialCur with disk untouched must return the exact remaining
@@ -1042,7 +1050,8 @@ func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T)
 		require.Equal(t, false, contObj["truncated"])
 		require.Equal(t, float64(0), contObj["omitted_files"])
 		combined := append(append([]string(nil), partialIDs...), diffPayloadSymbolIDs(t, contObj)...)
-		require.Equal(t, wantSurviving, combined)
+		require.Len(t, combined, len(wantSurviving))
+		require.ElementsMatch(t, wantSurviving, combined)
 
 		// Finally, if pkg/file2.go actually changes on disk before Page 2, upfront verification
 		// drops it and returns one honest cursor-invalidated restart error.
@@ -1086,10 +1095,13 @@ func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T)
 		require.NoError(t, err)
 		sSrv := NewServer(query.NewEngine(sg), sg, sIdx, nil, zap.NewNop(), nil)
 
-		// Corrupt pkg/s2.go so it passes upfront verification and fails only late hydration.
-		corrupt := sg.GetNode("pkg/s2.go::Single2Sym00")
-		require.NotNil(t, corrupt)
-		corrupt.EndLine = 99999
+		// Corrupt pkg/s2.go nodes so it passes upfront verification and fails only
+		// late hydration on every page.
+		for s := 0; s < 4; s++ {
+			corrupt := sg.GetNode(fmt.Sprintf("pkg/s2.go::Single2Sym%02d", s))
+			require.NotNil(t, corrupt)
+			corrupt.EndLine = 99999
+		}
 
 		var wantSurviving []string
 		for _, f := range []int{1, 3, 4} {
@@ -1145,18 +1157,27 @@ func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T)
 		require.Equal(t, float64(0), p2Obj["omitted_files"])
 		require.NotContains(t, p2Obj, "next_cursor")
 		combined := append(append([]string(nil), trimIDs...), diffPayloadSymbolIDs(t, p2Obj)...)
-		require.Equal(t, wantSurviving, combined)
+		require.Len(t, combined, len(wantSurviving))
+		require.ElementsMatch(t, wantSurviving, combined)
 	})
 
 	// 4. Empty non-truncated final page (all remaining rows on that page failed late hydration)
 	// keeps upfront total_symbols and total_files consistent with earlier pages of the walk.
 	t.Run("empty_final_page_keeps_upfront_totals", func(t *testing.T) {
 		srv, _, _ := buildLargeDiffFixture(t, 200)
-		// Corrupt pkg/file4.go::File4Sym05 so Page 1 (0..50) succeeds and Page 2
-		// (offset=50, containing only file4[5..14]) fails late hydration and is empty.
-		corruptNode := srv.graph.GetNode("pkg/file4.go::File4Sym05")
-		require.NotNil(t, corruptNode)
-		corruptNode.EndLine = 99999
+		// Corrupt one node in each file whose round-robin occurrences reach Page 2 [50..60)
+		// (file1[13..14], file2[13..14], file3[12..14], file4[12..14]) so Page 1 (0..50)
+		// succeeds and Page 2 (offset=50) fails late hydration on all 4 files and is empty.
+		for _, id := range []string{
+			"pkg/file1.go::File1Sym13",
+			"pkg/file2.go::File2Sym13",
+			"pkg/file3.go::File3Sym12",
+			"pkg/file4.go::File4Sym12",
+		} {
+			corruptNode := srv.graph.GetNode(id)
+			require.NotNil(t, corruptNode)
+			corruptNode.EndLine = 99999
+		}
 
 		p1Req := mcplib.CallToolRequest{}
 		p1Req.Params.Name = "diff_context"
@@ -1183,7 +1204,7 @@ func TestDiffContextVerificationDropsRecomputeFingerprintAndCursor(t *testing.T)
 		require.Equal(t, float64(0), p2["omitted_files"])
 		require.Equal(t, float64(60), p2["total_symbols"], "empty final page must agree with earlier pages' total_symbols")
 		require.Equal(t, float64(4), p2["total_files"], "empty final page must agree with earlier pages' total_files")
-		require.Equal(t, []any{"pkg/file4.go"}, p2["unverified_files"])
+		require.ElementsMatch(t, []any{"pkg/file1.go", "pkg/file2.go", "pkg/file3.go", "pkg/file4.go"}, p2["unverified_files"])
 	})
 }
 
