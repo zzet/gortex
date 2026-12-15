@@ -138,10 +138,16 @@ func (l *CheckoutLifecycle) resolveDestructivePrefix(ctx context.Context, pathOr
 // PreviewUntrack decides what untracking one path or prefix would do, and
 // enumerates what it would take with it.
 //
-// Nothing is written. Every branch below is a property of the catalog rows, so
-// a preview and the confirm that follows it read the same evidence — the only
-// thing that can come between them is another actor moving the rows, which is
-// what the incarnation and epoch guards on the confirm are for.
+// Nothing is written. Every branch below but one is a property of the catalog
+// rows, so a preview and the confirm that follows it read the same evidence —
+// the only thing that can come between them is another actor moving the rows,
+// which is what the incarnation and epoch guards on the confirm are for.
+//
+// The exception is whether the family primary is actually served. The
+// catalog cannot answer that, so the preview also reads the live registry, as
+// PreviewSetPrimary does: a demotion over a primary the registry does not
+// serve under its catalog prefix cannot complete, and refusing it here leaves
+// every intent in place instead of revoking them first and failing after.
 func (l *CheckoutLifecycle) PreviewUntrack(ctx context.Context, pathOrPrefix string) (UntrackPreview, error) {
 	return l.previewUntrack(ctx, pathOrPrefix, false)
 }
@@ -186,7 +192,23 @@ func (l *CheckoutLifecycle) previewUntrack(ctx context.Context, pathOrPrefix str
 		return out, err
 	}
 	if checkout == nil {
-		if meta := l.mi.GetMetadata(prefix); meta != nil && l.ResolvePrefix(pathOrPrefix) == prefix {
+		meta := l.mi.GetMetadata(prefix)
+		if meta == nil {
+			return out, nil
+		}
+		// The live corpus has no catalog identity under its own prefix, but
+		// its root may still have one under a stale prefix. Evicting the live
+		// corpus there would drop what serves the root and leave the stale
+		// binding behind, so the untrack is refused with the cause instead.
+		blockers, err := l.staleBindingBlockers(ctx, prefix, meta.RootPath)
+		if err != nil {
+			return out, err
+		}
+		if len(blockers) > 0 {
+			out.Plan, out.Blockers = UntrackPlanBlocked, blockers
+			return out, nil
+		}
+		if l.ResolvePrefix(pathOrPrefix) == prefix {
 			out.uncatalogedOwner = prefixOwnerWitness{prefix: prefix, root: meta.RootPath, meta: meta}
 		}
 		return out, nil
@@ -253,6 +275,17 @@ func (l *CheckoutLifecycle) previewUntrack(ctx context.Context, pathOrPrefix str
 		}
 		return out, nil
 	}
+	// The rows say the primary can serve; the live registry has to agree, or
+	// the demotion revokes every intent and then fails building its
+	// coordinator.
+	serving, err := l.primaryServing(ctx, *primary)
+	if err != nil {
+		return out, err
+	}
+	if blockers := serving.Blockers(); len(blockers) > 0 {
+		out.Plan, out.Blockers = UntrackPlanBlocked, blockers
+		return out, nil
+	}
 	family, found, err := l.catalog.GetRepositoryFamily(ctx, checkout.FamilyID)
 	if err != nil {
 		return out, err
@@ -302,6 +335,12 @@ func (l *CheckoutLifecycle) PreviewForget(ctx context.Context, pathOrPrefix stri
 	}
 	switch preview.Plan {
 	case UntrackPlanEvict, UntrackPlanForget, UntrackPlanPrimaryClosure:
+		return preview, nil
+	}
+	if preview.Plan == UntrackPlanBlocked && preview.CheckoutID == "" {
+		// A live corpus whose root is bound under a stale prefix: there is no
+		// checkout of its own to forget, and forgetting the live corpus would
+		// drop the one index that serves the root.
 		return preview, nil
 	}
 	// A demote or a blocked untrack both describe a checkout that could have
@@ -358,8 +397,7 @@ func (l *CheckoutLifecycle) demote(
 		return err
 	}
 	if coordinator == nil {
-		return fmt.Errorf("indexer: the primary graph %s cannot serve checkout %s yet",
-			authorization.PrimaryGraphID, checkout.CheckoutID)
+		return l.unservedPrimaryError(ctx, authorization.PrimaryGraphID, checkout.CheckoutID)
 	}
 	if _, err := coordinator.RehomeTo(ctx, authorization.PrimaryGraphID); err != nil {
 		_ = coordinator.Close()
