@@ -24,3 +24,16 @@ func TestChunkSymbolImba(t *testing.T) {
 		})
 	}
 }
+
+func TestChunkSymbolImbaDoFunction(t *testing.T) {
+	const header = "const f = do(x, y)\n"
+	src := header + strings.Repeat("    step(x,y)\n", 12)
+	chunks := ChunkSymbol([]byte(src), "imba", "f", ChunkOptions{ThresholdLines: 4, WindowLines: 3})
+	require.Len(t, chunks, 4)
+	var out strings.Builder
+	for _, c := range chunks {
+		assert.Equal(t, 3, strings.Count(c.Text, "step("))
+		out.WriteString(c.Text)
+	}
+	assert.Equal(t, src, out.String())
+}

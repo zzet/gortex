@@ -20,6 +20,7 @@
 package elide
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -399,8 +400,8 @@ func initSpecs() {
 		},
 		"imba": {
 			grammarFn: imbalang.GetLanguage,
-			parents:   parents("function_declaration", "method_definition", "getter", "setter", "arrow_function"),
-			findBody:  fieldFinder("body", "statement_block"),
+			parents:   parents("function_declaration", "method_definition", "getter", "setter", "variable_declarator", "arrow_function"),
+			findBody:  imbalang.Body,
 			style:     stubImba,
 		},
 		"javascript": {
@@ -652,6 +653,9 @@ func declName(node *sitter.Node, src []byte) string {
 		return ""
 	}
 	if n := node.ChildByFieldName("name"); n != nil {
+		if n.Type() == "typed_identifier" {
+			return imbalang.Name(n, src)
+		}
 		return n.Content(src)
 	}
 	// C / C++: the name lives inside nested declarator wrappers.
@@ -739,10 +743,20 @@ func collectRanges(root *sitter.Node, spec *languageSpec, src []byte, opts Optio
 						})
 						return
 					default: // FidelityCompress
-						stub, lineCount := renderStub(spec.style, body, src)
-						_ = lineCount
+						stub, _ := renderStub(spec.style, body, src)
+						start := body.StartByte()
+						if spec.style == stubImba && body.Type() == "arrow_function" {
+							// The hidden block starts after the do parameters.
+							first := body.ChildByFieldName("body")
+							header := src[start:first.StartByte()]
+							start += uint32(len(bytes.TrimRight(header, " \t\r\n")))
+							// Don't let a comment swallow a callback's closing delimiter.
+							if rest := bytes.TrimLeft(src[body.EndByte():], " \t"); len(rest) > 0 && rest[0] != '\r' && rest[0] != '\n' {
+								stub += "\n"
+							}
+						}
 						out = append(out, elideRange{
-							startByte: body.StartByte(),
+							startByte: start,
 							endByte:   body.EndByte(),
 							stub:      stub,
 						})

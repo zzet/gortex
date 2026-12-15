@@ -274,3 +274,113 @@ func TestImbaRegistryAndRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestImbaAliasedExportsAndForwardTags(t *testing.T) {
+	res, err := NewImbaExtractor().Extract("panel.imba", []byte(`def draw
+    <widget>
+    <div>
+class User
+mixin Active
+tag widget
+export {User as PublicUser, widget as Widget, Active as Act, missing as Gone}
+`))
+	require.NoError(t, err)
+	exports, _ := res.Nodes[0].Meta[graph.JSLocalExportsMeta].(string)
+	for alias, name := range map[string]string{"PublicUser": "User", "Widget": "widget", "Act": "Active", "Gone": ""} {
+		assert.Equal(t, name, graph.JSBinding(exports, alias), alias)
+	}
+	assert.True(t, hasEdgeBetween(res.Edges, graph.EdgeInstantiates, "panel.imba::draw", "unresolved::widget"))
+	assert.False(t, hasEdgeBetween(res.Edges, graph.EdgeInstantiates, "panel.imba::draw", "unresolved::div"))
+}
+
+func TestImbaTypedNameAndPropertyCalls(t *testing.T) {
+	src := []byte(`def format\String(value)
+    let saved = @save(value)
+    return normalize(saved)
+export {format as convert}
+`)
+	res, err := NewImbaExtractor().Extract("typed.imba", src)
+	require.NoError(t, err)
+	nodes := nodesByID(res.Nodes)
+	fn := "typed.imba::format"
+	require.Contains(t, nodes, fn)
+	assert.Equal(t, `def format\String(value)`, nodes[fn].Meta["signature"])
+	exports, _ := res.Nodes[0].Meta[graph.JSLocalExportsMeta].(string)
+	assert.Equal(t, "format", graph.JSBinding(exports, "convert"))
+	assert.True(t, hasEdgeBetween(res.Edges, graph.EdgeCalls, fn, "unresolved::normalize"))
+	assert.True(t, hasEdgeBetween(res.Edges, graph.EdgeCalls, fn, "unresolved::*.save"))
+	for _, edge := range edgesOfKind(res.Edges, graph.EdgeCalls) {
+		if edge.To == "unresolved::*.save" {
+			assert.Equal(t, "self", edge.Meta["receiver"])
+		}
+	}
+}
+
+func TestImbaLexicalBindings(t *testing.T) {
+	src := []byte(`import {work} from './worker'
+def normal
+    work()
+    require('./real')
+def run(work, require)
+    work()
+    require('./hidden')
+def typed(work\Function)
+    work()
+def localWork
+    const work = factory()
+    work()
+const callback = do(work, require)
+    work()
+    require('./not-a-module')
+const nested = do(x)
+    let work = x
+    work()
+`)
+	res, err := NewImbaExtractor().Extract("app.imba", src)
+	require.NoError(t, err)
+	calls := map[string]any{}
+	for _, edge := range res.Edges {
+		if edge.Kind == graph.EdgeImports {
+			assert.NotContains(t, edge.To, "hidden")
+			assert.NotContains(t, edge.To, "not-a-module")
+		}
+		if edge.Kind == graph.EdgeCalls && (edge.To == "unresolved::work" || edge.To == "unresolved::require") {
+			calls[strings.TrimPrefix(edge.From, "app.imba::")+"."+strings.TrimPrefix(edge.To, "unresolved::")] = edge.Meta[graph.JSLexicalBindingMeta]
+		}
+	}
+	assert.True(t, hasEdgeBetween(res.Edges, graph.EdgeImports, "app.imba", "unresolved::import::./real"))
+	assert.Equal(t, map[string]any{
+		"normal.work":      nil,
+		"run.work":         graph.JSPendingParameter,
+		"run.require":      graph.JSPendingParameter,
+		"typed.work":       graph.JSPendingParameter,
+		"localWork.work":   graph.JSLexicalLocal,
+		"callback.work":    graph.JSPendingParameter,
+		"callback.require": graph.JSPendingParameter,
+		"nested.work":      graph.JSLexicalLocal,
+	}, calls)
+}
+
+func TestImbaSelfCallsAndDecorators(t *testing.T) {
+	src := []byte(`class Store
+    field @ref(Other)
+    def run(value)
+        @save(value)
+        @flush!
+        return @load(value)
+`)
+	e := NewImbaExtractor()
+	tree, err := parser.ParseFile(src, e.lang)
+	require.NoError(t, err)
+	defer tree.Close()
+	require.False(t, tree.RootNode().HasError())
+	res, err := e.Extract("store.imba", src)
+	require.NoError(t, err)
+	calls := edgesOfKind(res.Edges, graph.EdgeCalls)
+	require.Len(t, calls, 3)
+	for i, target := range []string{"save", "flush", "load"} {
+		assert.Equal(t, "store.imba::Store.run", calls[i].From)
+		assert.Equal(t, "unresolved::*."+target, calls[i].To)
+		assert.Equal(t, "self", calls[i].Meta["receiver"])
+	}
+}

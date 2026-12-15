@@ -54,6 +54,22 @@ def imba(grammar):
     bang = rules["bang_expression"]["content"]["members"]
     bang[1] = {"type": "IMMEDIATE_TOKEN", "content": literal("!")}
 
+    # At the start of a statement, @name(args) can be a decorator or
+    # a call. Prefer a valid decorator, while preserving self calls in
+    # expression contexts, including bare calls in method bodies.
+    at = {"type": "ALIAS", "content": symbol("identifier"),
+          "named": True, "value": "at_property_identifier"}
+    callee = {"type": "FIELD", "name": "function", "content": at}
+    args = {"type": "FIELD", "name": "arguments", "content": symbol("arguments")}
+    call = {"type": "PREC", "value": "call", "content": seq(literal("@"), callee, args)}
+    rules["call_expression"]["members"].append({"type": "PREC_DYNAMIC", "value": -1, "content": call})
+    grammar["conflicts"].append(["decorator_call_expression", "call_expression"])
+
+    # The same callee also accepts the postfix form @name!.
+    bang[0]["content"]["members"].append(symbol("at_property_identifier"))
+    rules["bang_expression"] = choice(rules["bang_expression"], {
+        "type": "PREC", "value": "call", "content": seq(literal("@"), callee, bang[1])})
+
     # In inline HTML, leave each tag and braced expression visible.
     def token(pattern, immediate=False):
         return {"type": "IMMEDIATE_TOKEN" if immediate else "TOKEN",

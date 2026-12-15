@@ -55,3 +55,50 @@ func TestIndexImba(t *testing.T) {
 	require.Nil(t, g.GetNode("app/viewer.imba::render"))
 	expectEdge("viewer.imba::refresh", graph.EdgeCalls, "profile.imba::validProfiles")
 }
+
+func TestIndexImbaShadowedImport(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "worker.imba"), `export def work(x)
+    return x
+class User
+export {User as PublicUser}
+`)
+	writeFile(t, filepath.Join(dir, "main.imba"), `import {work, PublicUser as Visitor} from './worker'
+def callImport
+    new Visitor()
+    work()
+def shadow(work)
+    work()
+`)
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewImbaExtractor())
+	g := newFTSStore(t)
+	idx := New(g, reg, config.Default().Index, zap.NewNop())
+	idx.SetRepoPrefix("app")
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	var imports []string
+	for _, e := range g.GetOutEdges("app/main.imba") {
+		if e.Kind == graph.EdgeImports {
+			imports = append(imports, e.To)
+		}
+	}
+	require.Contains(t, imports, "app/worker.imba::User")
+	for _, name := range []string{"callImport", "shadow"} {
+		var targets, instances []string
+		for _, e := range g.GetOutEdges("app/main.imba::" + name) {
+			switch e.Kind {
+			case graph.EdgeCalls:
+				targets = append(targets, e.To)
+			case graph.EdgeInstantiates:
+				instances = append(instances, e.To)
+			}
+		}
+		if name == "callImport" {
+			require.Contains(t, targets, "app/worker.imba::work")
+			require.Contains(t, instances, "app/worker.imba::User")
+		} else {
+			require.NotContains(t, targets, "app/worker.imba::work")
+		}
+	}
+}

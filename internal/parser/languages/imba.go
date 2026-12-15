@@ -26,13 +26,23 @@ func (e *ImbaExtractor) Extract(path string, src []byte) (*parser.ExtractionResu
 	s := imbaSymbols{symbolEmitter: newSymbolEmitter(path, e.Language(), src, root, DocLangHash)}
 	s.file.Meta = make(map[string]any)
 	recordJSExports(root, src, s.file)
-	if locals, ok := s.file.Meta[graph.JSLocalExportsMeta].(string); ok {
-		s.exports.WriteString(locals)
+	// A lowercase tag can be referenced before its declaration.
+	for child := range root.NamedChildren() {
+		if child.Type() == "export_statement" {
+			child = child.ChildByFieldName("declaration")
+		}
+		if child != nil && child.Type() == "tag_declaration" {
+			if name := imba.Name(child.ChildByFieldName("name"), src); name != "" {
+				if s.tags == nil {
+					s.tags = make(map[string]bool)
+				}
+				s.tags[name] = true
+			}
+		}
 	}
+	s.scopes.imba = true
 	s.walk(root, path, "")
-	if s.exports.Len() > 0 {
-		s.file.Meta[graph.JSLocalExportsMeta] = s.exports.String()
-	}
+	clearCollapsedJSShadows(s.result.Edges)
 	if runner := DetectJSTSTestRunner(path, src, s.imports); runner != "" {
 		s.file.Meta["test_runner"] = runner
 	}
@@ -42,7 +52,8 @@ func (e *ImbaExtractor) Extract(path string, src []byte) (*parser.ExtractionResu
 type imbaSymbols struct {
 	*symbolEmitter
 	imports []string
-	exports strings.Builder
+	tags    map[string]bool
+	scopes  jsScopeCache
 }
 
 // Tokens directly following a tag may include leading whitespace.
@@ -119,7 +130,7 @@ func (s *imbaSymbols) walk(n *sitter.Node, caller, receiver string) {
 		// HTML literals and <self> are not references to custom tags.
 		if tag := n.ChildByFieldName("head"); tag != nil && tag.Type() == "tag_name" {
 			name := s.text(tag)
-			if strings.Contains(name, "-") || (len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z') {
+			if s.tags[name] || strings.Contains(name, "-") || (len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z') {
 				s.edge(caller, "unresolved::"+name, graph.EdgeInstantiates, int(n.StartPoint().Row)+1)
 			}
 		}
@@ -130,32 +141,15 @@ func (s *imbaSymbols) walk(n *sitter.Node, caller, receiver string) {
 }
 
 func (s *imbaSymbols) declaration(decl, binding *sitter.Node, kind graph.NodeKind, recv, field string) *graph.Node {
-	id := binding.ChildByFieldName(field)
-	if id == nil || id.IsMissing() || id.HasError() {
-		return nil
-	}
-	if id.Type() == "typed_identifier" || id.Type() == "class_name" {
-		id = firstNonCommentNamedChild(id)
-		if id == nil {
-			return nil
-		}
-	}
-	switch id.Type() {
-	case "identifier", "property_identifier", "tag_name", "decorated_method_name":
-	default:
-		return nil
-	}
-	node := s.define(decl, kind, recv, s.text(id))
+	name := imba.Name(binding.ChildByFieldName(field), s.src)
+	node := s.define(decl, kind, recv, name)
 	if node != nil {
 		if p := decl.Parent(); p != nil && p.Type() == "export_statement" {
 			node.Meta["exported"] = true
 			node.Meta["visibility"] = "public"
-			// Imba puts default declarations in the value field and wraps
-			// class, mixin and tag names in Imba-specific syntax nodes.
+			// Imba puts default declarations in the value field.
 			if findChildByType(p, "default") != nil {
 				s.file.Meta[graph.DefaultExportMeta] = node.Name
-			} else if kind == graph.KindType {
-				graph.AppendJSBinding(&s.exports, node.Name, node.Name)
 			}
 		}
 	}
@@ -170,11 +164,15 @@ func (s *imbaSymbols) callExpression(n *sitter.Node, caller string) {
 	line := int(n.StartPoint().Row) + 1
 	switch fn.Type() {
 	case "identifier":
-		if spec := jsStaticRequireCall(n, s.src); spec != "" {
+		if spec := s.scopes.staticRequireSpec(n, s.src); spec != "" {
 			s.edge(s.file.ID, "unresolved::import::"+spec, graph.EdgeImports, line)
 			return
 		}
-		s.call(caller, "", s.text(fn), line)
+		name := s.text(fn)
+		edge := s.edge(caller, "unresolved::"+name, graph.EdgeCalls, line)
+		s.scopes.stamp(edge, n, name, s.src)
+	case "at_property_identifier":
+		s.call(caller, "self", strings.TrimLeft(s.text(fn), "@"), line)
 	case "member_expression":
 		prop := fn.ChildByFieldName("property")
 		if prop == nil || prop.Type() != "property_identifier" {

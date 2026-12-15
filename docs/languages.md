@@ -199,10 +199,18 @@ an exported `declare function` signature can be the call target.
 ### Imba
 
 Imba (`.imba` and `.imba2`) uses the [Imba grammar](https://github.com/imba/tree-sitter-imba/tree/19185dc5137c8fffe356bcada4b5d52cee5922c3).
-It recognizes tabs and spaces for indented blocks. A tag is a type with
-methods and fields. Imports use the JavaScript module resolver, including
-named imports and the emitted `.js` path of an Imba file. The indexer
-does not run the Imba compiler.
+Imba accepts both tabs and spaces for indentation. Gortex treats tags as
+types with fields and methods. A lowercase tag such as `<widget>` refers
+to a custom tag when `tag widget` is declared in the same file, even if
+the declaration comes later. Indented `do` functions support selective
+body compression and splitting on statement boundaries. The extractor
+records `@save()` and `@save!` as calls on `self` and distinguishes
+these expressions from decorators.
+
+Imports use the JavaScript module resolver, including named aliases and
+the emitted `.js` path of an Imba file. Parameters and local bindings
+can shadow imported names, including `require`. Gortex does not invoke
+the Imba compiler.
 
 An indexed JavaScript file normally wins. When code generation detection
 is enabled, an Imba import of `./profile.js` can resolve to its sibling

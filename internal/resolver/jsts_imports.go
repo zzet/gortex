@@ -121,7 +121,9 @@ func jstsImportTargetAndAliasStem(getNode func(string) *graph.Node, pathAlias Pa
 		local := symbol
 		scope, _ := file.Meta[graph.JSExportScopeMeta].(string)
 		explicit := false
-		if scope != "" {
+		// Imba uses ordinary file-level IDs even when an export clause
+		// renames the class, tag, mixin or function being imported.
+		if scope != "" || file.Language == "imba" {
 			locals, _ := file.Meta[graph.JSLocalExportsMeta].(string)
 			if exported := graph.JSBinding(locals, symbol); exported != "" {
 				local = exported
@@ -136,6 +138,31 @@ func jstsImportTargetAndAliasStem(getNode func(string) *graph.Node, pathAlias Pa
 		}
 	}
 	return file.ID, alias
+}
+
+// For new Visitor(), follow both sides of the binding when an Imba
+// module exports User as PublicUser and the caller imports it as Visitor.
+// Read the source spelling, since the import edge may still be unresolved.
+func (r *Resolver) imbaImportedType(file, name string) *graph.Node {
+	if ext := jsTSExt(file); ext != ".imba" && ext != ".imba2" {
+		return nil
+	}
+	for _, edge := range r.callerOutEdges(file) {
+		if edge == nil || edge.Kind != graph.EdgeImports {
+			continue
+		}
+		bindings, _ := edge.Meta[graph.ImportBindingsMeta].(string)
+		exported := graph.JSBinding(bindings, name)
+		spec, _ := edge.Meta[graph.JSImportSourceMeta].(string)
+		if spec == "" || exported == "" || exported == graph.JSNamespaceBinding || exported == graph.JSDefaultBinding {
+			continue
+		}
+		id := resolveJSTSImportTarget(r.requireGetNode, r.pathAlias, file, spec+"::"+exported)
+		if n := r.requireGetNode(id); n != nil && n.Kind == graph.KindType && n.Language == "imba" {
+			return n
+		}
+	}
+	return nil
 }
 
 // jsTSImportCallerFile returns the importing file's graph path for an
