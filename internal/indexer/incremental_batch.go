@@ -2176,6 +2176,7 @@ func restubIncomingRefsFromViewWithFence(
 			// Deletion stages carry no result; nothing is carried then.
 			fresh = newJSFreshImportIndex(extractionNodes(stage.result), nil)
 		}
+		var replay unchangedLocalArgumentReplay
 		for _, node := range stage.priorNodes {
 			if jsModule && node != nil && (!fileSurvives || node.Kind != graph.KindFile) {
 				carried, reindexes, stage.bindingCallers = partitionJSImports(view.inByNode[node.ID], evicted, fresh, node, fileSurvives, carriedSeen, carried, reindexes, stage.bindingCallers)
@@ -2213,13 +2214,21 @@ func restubIncomingRefsFromViewWithFence(
 				// the eviction deletes is the one a whole index holds.
 				if carryIntoParam(frontier, stage, node) {
 					for _, edge := range view.inByNode[node.ID] {
-						if edge == nil || !callerOwnedDataflowIn(edge.Kind) || graph.IsUnresolvedTarget(edge.To) || !callerSurvives(edge) {
+						if edge == nil || !callerOwnedDataflowIn(edge.Kind) || graph.IsUnresolvedTarget(edge.To) {
 							continue
 						}
-						if _, duplicate := carriedSeen[edge]; !duplicate {
-							carriedSeen[edge] = struct{}{}
-							carried = append(carried, edge)
+						if _, duplicate := carriedSeen[edge]; duplicate {
+							continue
 						}
+						carriedEdge := edge
+						if !callerSurvives(edge) {
+							carriedEdge = replay.bind(stage, node, edge)
+							if carriedEdge == nil {
+								continue
+							}
+						}
+						carriedSeen[edge] = struct{}{}
+						carried = append(carried, carriedEdge)
 					}
 				} else {
 					// The owner's contract changed: its callers' arguments
