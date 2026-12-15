@@ -6,6 +6,15 @@ from grammarutil import choice, generate, literal, opt, seq, symbol
 
 def imba(grammar):
     rules = grammar["rules"]
+    # Keep the carriage return out of raw argument and string tokens.
+    # Otherwise a trailing "do" may disappear into the raw argument list.
+    for token in rules["parenless_call_statement_raw_tail"]["content"]["members"]:
+        token["value"] = token["value"].replace(r"\n", r"\r\n")
+    for kind in ("double_string", "triple_string", "template_string", "triple_template_string"):
+        fragment = rules["unescaped_" + kind + "_fragment"]["content"]["content"]
+        fragment["value"] = fragment["value"].replace(r"\n", r"\r\n")
+    rules["string_newline_fragment"]["content"]["content"]["value"] = r"\r?\n[^\S\r\n]*"
+
     # A nested suite may be a tag label or the surrounding code block.
     grammar["conflicts"].append(["_statement_block", "block"])
     # Keep the first dot of 0...10 in the range operator.

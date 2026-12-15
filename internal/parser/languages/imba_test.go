@@ -160,6 +160,26 @@ func TestImbaIndentationState(t *testing.T) {
 	}
 }
 
+func TestImbaCRLFKeepsCallbacksAndInterpolation(t *testing.T) {
+	// A raw argument token can consume "do" before CRLF without causing
+	// a parse error. Verify node identity as well as successful parsing.
+	const src = "spec.it \"counter\" do\n\tincr()\n" +
+		"def info(name)\n\tconst desc = \"\"\"\n\tWelcome {name}\n\n\tAgain\n\t\"\"\"\n\treturn desc\n"
+	e := NewImbaExtractor()
+	parse := func(code string) string {
+		t.Helper()
+		tree, err := parser.ParseFile([]byte(code), e.lang)
+		require.NoError(t, err)
+		defer tree.Close()
+		require.False(t, tree.RootNode().HasError())
+		return tree.RootNode().String()
+	}
+	want := parse(src)
+	require.Contains(t, want, "parenless_do_statement")
+	require.Contains(t, want, "string_interpolation")
+	require.Equal(t, want, parse(strings.ReplaceAll(src, "\n", "\r\n")))
+}
+
 func TestImbaNestedBlocksAndContinuations(t *testing.T) {
 	src := []byte(`def convert(items)
     const rows = items.map(do(item)
