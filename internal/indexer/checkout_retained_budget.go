@@ -598,7 +598,7 @@ func (l *CheckoutLifecycle) retainedLayerCosts(
 			}
 		}
 		if len(missing) > 0 {
-			batch, err := retainedCostCatalog(l.store, l.catalogHandle(), ctx).GenerationPayloadCosts(ctx, missing)
+			batch, err := rows.cat.GenerationPayloadCosts(ctx, missing)
 			if err != nil {
 				return retainedLayerByteBudget{}, err
 			}
@@ -629,7 +629,7 @@ func (l *CheckoutLifecycle) retainedLayerCosts(
 	var pins map[int64]struct{}
 	if needRoutes {
 		var err error
-		pins, err = l.retainedSiblingPins(ctx, snaps, candidates, now)
+		pins, err = l.retainedSiblingPins(ctx, rows.cat, snaps, candidates, now)
 		if err != nil {
 			return retainedLayerByteBudget{}, err
 		}
@@ -659,9 +659,9 @@ func (l *CheckoutLifecycle) retainedLayerCosts(
 // Only projected excess warrants consulting parked caches and durable routes
 // of siblings without a live coordinator (including dormant checkouts).
 func (l *CheckoutLifecycle) retainedSiblingPins(
-	ctx context.Context, snaps []coordinatorRetainedSnapshot, candidates map[int64]*globalRetainedCandidate, now time.Time,
+	ctx context.Context, cat *store_sqlite.Catalog, snaps []coordinatorRetainedSnapshot,
+	candidates map[int64]*globalRetainedCandidate, now time.Time,
 ) (map[int64]struct{}, error) {
-	cat := retainedCostCatalog(l.store, l.catalogHandle(), ctx)
 	holders := make([]bool, len(snaps))
 	for _, cand := range candidates {
 		for _, h := range cand.holders {
@@ -1011,10 +1011,10 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 	var deps retainedLayerGraph
 	var costRows *generationRowCache
 	if price {
-		costRows = &generationRowCache{cat: cat, layers: shapes}
+		costRows = &generationRowCache{cat: reader, layers: shapes}
 	}
 	if !flat {
-		getLayer := cat.GetViewGeneration
+		getLayer := reader.GetViewGeneration
 		if price {
 			getLayer = costRows.get
 		}

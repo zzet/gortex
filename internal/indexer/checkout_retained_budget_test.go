@@ -1481,6 +1481,51 @@ func TestRetainedBudgetMissingAccountingAndRowCounterActivation(t *testing.T) {
 	}
 }
 
+func TestRetainedBudgetGapWhileInteractiveReadersBusy(t *testing.T) {
+	for _, mode := range []string{"indexed", "count only"} {
+		t.Run(mode, func(t *testing.T) {
+			f, l, c := newCheckoutCostFixture(t)
+			f.ensureRowCounters()
+			c.familyID = "" // the sibling check also needs the catalog's checkout row
+			root := f.keepCommit(c, 0, "root", 2)
+			gap, _ := f.publishLayerWithRows(c.checkoutID, CommitLayerGenerationKind, commitLayerID(c.checkoutID), root, "gap", 1024, 8)
+			tip := f.keepCommit(c, gap, "tip", 2)
+			if mode == "indexed" {
+				// The two cached commits alone fit. Only reading the uncached
+				// parent can prove the excess and charge the tip correctly.
+				isolateRetainedBudgetEnv(t, "0", "0", fmt.Sprint(f.indexedBytes(root, tip)))
+			} else {
+				isolateRetainedBudgetEnv(t, "0", "1", "off")
+			}
+			// Hold real foreground transactions until another reader queues.
+			// A sweep that uses the same pool will time out without evicting.
+			waits := func() int64 {
+				var snap viewmetrics.Snapshot
+				f.store.AppendReaderPoolMetrics(&snap)
+				return snap.Durations["store_reader_wait_seconds{pool=interactive}"].Count
+			}
+			before := waits()
+			release := make(chan struct{})
+			var readers sync.WaitGroup
+			defer func() { close(release); readers.Wait() }()
+			for range 16 {
+				readers.Go(func() {
+					if err := f.store.WithFileEditingContextReader(t.Context(), func(context.Context, graph.FileEditingContextRows) error {
+						<-release
+						return nil
+					}); err != nil {
+						t.Errorf("hold foreground reader: %v", err)
+					}
+				})
+			}
+			require.Eventually(t, func() bool { return waits() > before }, 5*time.Second, time.Millisecond)
+			require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), l.registeredCoordinators()))
+			require.Equal(t, map[int64]struct{}{tip: {}}, l.owed)
+			require.True(t, c.holdsRetainedOrRouted(root))
+		})
+	}
+}
+
 func TestRetainedBudgetSnapshotFollowsMovedSlots(t *testing.T) {
 	f, l, c := newCheckoutCostFixture(t)
 	f.ensureRowCounters()

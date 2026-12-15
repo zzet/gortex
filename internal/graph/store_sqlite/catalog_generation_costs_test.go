@@ -156,6 +156,51 @@ func TestRetainedLayerShapesParityAndPaging(t *testing.T) {
 	require.Zero(t, priced.Layers[base].Cost.IndexedBytesEstimate)
 }
 
+func TestRetainedLayerPointReadsHonorBoundPool(t *testing.T) {
+	store, req := payloadLifecycleRaceStore(t, "retained-point-reads")
+	stopStoreBackgroundReaders(store)
+	cat := store.Catalog()
+	const family = "retained-point-family"
+	require.NoError(t, cat.UpsertRepositoryFamily(t.Context(), RepositoryFamily{FamilyID: family, CommonDirIdentity: "common", State: "ready"}))
+	require.NoError(t, cat.UpsertCheckout(t.Context(), Checkout{
+		CheckoutID: req.CheckoutID, FamilyID: family, Incarnation: "first", State: CheckoutStateReady,
+		DesiredMode: CheckoutModeAutomatic, EffectiveMode: CheckoutModeAutomatic,
+	}))
+	parent := seedCostTestGeneration(t, store, req, "gap", 100, 2, 1, true, ViewGenerationReady)
+	req.BaseGenerationID = parent
+	tip := seedCostTestGeneration(t, store, req, "tip", 100, 2, 1, true, ViewGenerationReady)
+	for _, tc := range []struct {
+		name       string
+		held       *sql.DB
+		background bool
+	}{
+		{"interactive occupied", store.db, true},
+		{"background occupied", store.backgroundDB, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := holdReaderPool(t, tc.held)
+			defer release()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			reader := cat
+			if tc.background {
+				reader = store.WithReadContext(graph.WithBackgroundReadPool(ctx)).Catalog()
+			}
+			snapshot, err := reader.RetainedLayerSnapshot(ctx, nil, []int64{tip}, true)
+			require.NoError(t, err)
+			require.NotContains(t, snapshot.Layers, parent)
+			row, found, err := reader.GetViewGeneration(ctx, snapshot.Layers[tip].BaseGenerationID)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, parent, row.GenerationID)
+			checkout, found, err := reader.GetCheckout(ctx, row.CheckoutID)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, family, checkout.FamilyID)
+		})
+	}
+}
+
 func TestRetainedLayerShapesUnknownCounters(t *testing.T) {
 	store, req := payloadLifecycleRaceStore(t, "retained-counters")
 	stopStoreBackgroundReaders(store)

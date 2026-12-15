@@ -612,10 +612,15 @@ sweep. Ref-view budgets don’t get this allowance.
 
 Both limits count shared ancestors once and exclude dedicated bases. Limits
 tuned for source bytes may now evict eligible entries sooner. The estimate
-is not disk space immediately recoverable. While counts are unavailable
-(during initial seeding or with `GORTEX_SQLITE_ROW_COUNTERS=0` or
-`GORTEX_SQLITE_LAZY_INDEXES=off` on a new store), byte limits alone cannot
-evict unpriced entries. Count and age limits still apply.
+is not disk space immediately recoverable.
+
+**When row counts are unavailable, neither byte limit is enforced.** Unlike
+previous versions, the daemon does not fall back to source file sizes. Only
+count and age limits apply during initial seeding, with
+`GORTEX_SQLITE_ROW_COUNTERS=0`, or on a new store with
+`GORTEX_SQLITE_LAZY_INDEXES=off`. If only some counts are available, the
+sweep can evict priced entries when their known total alone exceeds the
+budget. It never evicts an unpriced entry for its byte cost.
 
 ---
 

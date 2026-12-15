@@ -53,6 +53,104 @@ func TestRetainedBudgetGraceExpiresAfterDisplacement(t *testing.T) {
 	}
 }
 
+func TestRetainedBudgetRouteFlappingRespectsAggregateGrace(t *testing.T) {
+	for _, end := range []string{"expiry", "one byte less", "partial"} {
+		t.Run(end, func(t *testing.T) {
+			f, l, first := newCheckoutCostFixture(t)
+			f.ensureRowCounters()
+			t.Cleanup(func() { viewmetrics.SetGauge(viewmetrics.RetainedLayerGraceBytes, 0) })
+			second := f.newCoordinator("second", l.buildGate(), func() time.Time { return f.now })
+			second.familyID = f.familyID
+			l.coordinators[second.checkoutID] = second
+			coords := []*CheckoutCoordinator{first, second}
+			// Each branch has two independent consumers of one uncached
+			// parent. Only the displaced branch belongs to the byte budget.
+			var parents [2]int64
+			var tips [2][2]retainedCommitLayer
+			for branch, name := range []string{"A", "B"} {
+				parents[branch], _ = f.publishLayerWithRows(first.checkoutID, CommitLayerGenerationKind, commitLayerID(first.checkoutID), 0, "base-"+name, 1024, 2)
+				for i, c := range coords {
+					id, key := f.publishLayerWithRows(c.checkoutID, CommitLayerGenerationKind, commitLayerID(c.checkoutID), parents[branch], c.checkoutID+name, 1024, 2)
+					c.retainCommit(t.Context(), key, id)
+					tips[branch][i] = retainedCommitLayer{generationID: id, key: key}
+				}
+			}
+			for i, c := range coords {
+				f.routeTraceCommit(c, tips[0][i].generationID)
+			}
+			cost := f.indexedBytes(parents[0], tips[0][0].generationID, tips[0][1].generationID)
+			limit := cost * 4 / 5
+			isolateRetainedBudgetEnv(t, "0", "0", fmt.Sprint(limit))
+			sweep := func() {
+				t.Helper()
+				require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), coords))
+			}
+			grace := func() int64 { return viewmetrics.Read().Gauges[viewmetrics.RetainedLayerGraceBytes] }
+			cycles := 2
+			if end == "expiry" {
+				cycles = 100
+			}
+			for turn := range 2 * cycles {
+				var cold int64
+				f.now = f.now.Add(15 * time.Second)
+				old, active := turn%2, 1-turn%2
+				for i, c := range coords {
+					next := tips[active][i]
+					id, hit := c.cachedCommit(t.Context(), next.key)
+					require.True(t, hit, "rebuild at switch %d", turn)
+					require.Equal(t, next.generationID, id)
+					f.routeTraceCommit(c, id)
+				}
+				if turn == cycles {
+					// A more recently built but never routed layer must
+					// not displace a hot branch or enlarge its allowance.
+					cold = f.keepCommit(first, 0, "cold", 1)
+				}
+				sweep()
+				if cold != 0 {
+					require.Contains(t, l.owed, cold)
+				}
+				held := l.coordinatorRetainedSet(coords)
+				for _, tip := range tips[active] {
+					delete(held, tip.generationID)
+				}
+				require.Len(t, held, 2)
+				ids := []int64{parents[old]}
+				for id := range held {
+					ids = append(ids, id)
+				}
+				actual := f.indexedBytes(ids...)
+				require.Equal(t, limit+limit/4, actual, "switch %d", turn)
+				require.Equal(t, actual-limit, grace())
+			}
+			// A is routed again. Both B tips are individually below the
+			// target, so checking each in isolation would miss the excess.
+			var unknown int64
+			switch end {
+			case "expiry":
+				f.now = f.now.Add(59 * time.Second)
+				sweep()
+				require.Equal(t, cost-limit, grace())
+				f.now = f.now.Add(time.Second)
+			case "one byte less":
+				limit--
+				t.Setenv("GORTEX_RETAINED_LAYERS_MAX_BYTES", fmt.Sprint(limit))
+			case "partial":
+				unknown = f.keepCommit(first, 0, "unknown", 1)
+				execRetainedTestSQL(t, f.store, "UPDATE generation_row_counts SET nodes=-1 WHERE view_gen=?", unknown)
+			}
+			sweep()
+			if unknown != 0 {
+				require.True(t, first.holdsRetainedOrRouted(unknown))
+			}
+			require.Zero(t, grace())
+			require.False(t, first.holdsRetainedOrRouted(tips[1][0].generationID))
+			require.True(t, second.holdsRetainedOrRouted(tips[1][1].generationID))
+			require.LessOrEqual(t, f.indexedBytes(parents[1], tips[1][1].generationID), limit)
+		})
+	}
+}
+
 func TestRetainedBudgetGraceDoesNotOverrideOtherLimits(t *testing.T) {
 	for _, mode := range []string{"cold_first", "hard_ceiling", "count", "ttl", "partial", "lookup_error"} {
 		t.Run(mode, func(t *testing.T) {

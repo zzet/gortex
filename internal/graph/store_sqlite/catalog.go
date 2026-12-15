@@ -366,7 +366,7 @@ func scanCheckout(scan func(...any) error, checkout *Checkout) error {
 // GetCheckout returns one checkout. The bool is false when no row exists.
 func (c *Catalog) GetCheckout(ctx context.Context, checkoutID string) (Checkout, bool, error) {
 	checkout := Checkout{CheckoutID: checkoutID}
-	row := c.store.db.QueryRowContext(ctx, `SELECT `+checkoutColumns+` FROM checkouts WHERE checkout_id = ?`, checkoutID)
+	row := c.store.readPool().QueryRowContext(ctx, `SELECT `+checkoutColumns+` FROM checkouts WHERE checkout_id = ?`, checkoutID)
 	err := scanCheckout(row.Scan, &checkout)
 	if err == sql.ErrNoRows {
 		return Checkout{}, false, nil
@@ -1746,7 +1746,7 @@ func scanViewGeneration(scan func(...any) error, generation *ViewGeneration) err
 // GetViewGeneration returns one generation.
 func (c *Catalog) GetViewGeneration(ctx context.Context, generationID int64) (ViewGeneration, bool, error) {
 	generation := ViewGeneration{GenerationID: generationID}
-	row := c.store.db.QueryRowContext(ctx,
+	row := c.store.readPool().QueryRowContext(ctx,
 		`SELECT `+viewGenerationColumns+` FROM view_generations WHERE generation_id = ?`,
 		generationID)
 	err := scanViewGeneration(row.Scan, &generation)

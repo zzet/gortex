@@ -401,6 +401,11 @@ every candidate is offered to the same guarded retire the coordinators use, so a
 routed, based-upon or leased generation is simply offered again next sweep. A
 selector whose payload was evicted resolves and rebuilds on its next selection.
 
+The [ref-view and checkout byte limits](configuration.md#views) use indexed
+payload estimates, not source sizes. When row counts are unavailable (for
+example, while seeding or with `GORTEX_SQLITE_ROW_COUNTERS=0`), only count
+and age limits apply. There is no source-size fallback.
+
 ```yaml
 # ~/.gortex/config.yaml (or per-repo .gortex.yaml)
 views:
