@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -174,6 +175,42 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 		result.Truncated = true
 	}
 
+	var vueComponentIDs []string
+	for _, id := range symbolIDs {
+		if n := seedNodes[id]; n != nil && n.Language == "vue" && n.Meta["component"] == true {
+			vueComponentIDs = append(vueComponentIDs, id)
+		}
+	}
+	if len(vueComponentIDs) > 0 {
+		refSources, refTruncated, refErr := incomingSourceIDsByKindContext(ctx, g, vueComponentIDs, graph.EdgeReferences, maxImpactEntriesPerTier*4)
+		if refErr != nil || refTruncated {
+			result.Truncated = true
+		}
+		if len(refSources) > 0 {
+			sourceNodes, srcErr := getImpactNodesContext(ctx, g, refSources)
+			if srcErr != nil {
+				result.Truncated = true
+			}
+			added := false
+			for _, srcID := range refSources {
+				sn := sourceNodes[srcID]
+				if sn != nil && sn.Kind == graph.KindFile && graph.NodeIsTest(g, sn) {
+					fp := sn.FilePath
+					if fp == "" {
+						fp = sn.ID
+					}
+					if fp != "" {
+						result.TestFiles = append(result.TestFiles, fp)
+						added = true
+					}
+				}
+			}
+			if added {
+				result.TestFiles = dedup(result.TestFiles)
+			}
+		}
+	}
+
 	// Epistemic lower bound: blast radius is a count of *callers*, so a seed
 	// that implements/overrides an interface may be reached through dynamic
 	// dispatch the resolver could not attribute — the count is then a floor.
@@ -189,19 +226,7 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 	}
 
 	// Summary
-	result.Summary = fmt.Sprintf(
-		"%d direct dependents, %d transitively affected, %d test files, risk: %s",
-		d1, result.TotalAffected, len(result.TestFiles), result.Risk,
-	)
-	if result.Truncated {
-		result.Summary += " — lower bound: reach traversal or output budget was reached; more callers may exist"
-	}
-	if graph.LowerBoundCaveat(result.Boundaries) {
-		result.Summary += fmt.Sprintf(
-			" — lower bound: %d dispatch boundary(ies) may add more callers",
-			len(result.Boundaries),
-		)
-	}
+	result.Summary = formatImpactSummary(result, d1)
 
 	// Group affected symbols by RepoPrefix and detect cross-repo impact.
 	repoSet := make(map[string]bool)
@@ -227,6 +252,173 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 	return result
 }
 
+func formatImpactSummary(result *ImpactResult, directCount int) string {
+	summary := fmt.Sprintf(
+		"%d direct dependents, %d transitively affected, %d test files, risk: %s",
+		directCount, result.TotalAffected, len(result.TestFiles), result.Risk,
+	)
+	if result.Truncated {
+		summary += " — lower bound: reach traversal or output budget was reached; more callers may exist"
+	}
+	if graph.LowerBoundCaveat(result.Boundaries) {
+		summary += fmt.Sprintf(
+			" — lower bound: %d dispatch boundary(ies) may add more callers",
+			len(result.Boundaries),
+		)
+	}
+	return summary
+}
+
+func incomingSourceIDsByKindContext(
+	ctx context.Context,
+	g graph.Reader,
+	targetIDs []string,
+	kind graph.EdgeKind,
+	limit int,
+) ([]string, bool, error) {
+	if g == nil || len(targetIDs) == 0 || limit <= 0 {
+		return nil, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
+	if bounded, ok := g.(graph.BoundedIncomingSourceReader); ok {
+		proj, err := bounded.FindIncomingSourcesBounded(ctx, targetIDs, kind, limit)
+		if err == nil {
+			seen := make(map[string]struct{})
+			var sources []string
+			var truncatedTargets []string
+			for _, targetID := range targetIDs {
+				if proj.Truncated[targetID] {
+					truncatedTargets = append(truncatedTargets, targetID)
+					continue
+				}
+				for _, srcID := range proj.Sources[targetID] {
+					if srcID == "" {
+						continue
+					}
+					if _, dup := seen[srcID]; !dup {
+						seen[srcID] = struct{}{}
+						sources = append(sources, srcID)
+					}
+				}
+			}
+			if len(truncatedTargets) == 0 {
+				sort.Strings(sources)
+				return sources, false, nil
+			}
+			extra, _, fbErr := fallbackIncomingSourcesByKindContext(ctx, g, truncatedTargets, kind, limit)
+			for _, srcID := range extra {
+				if _, dup := seen[srcID]; !dup {
+					seen[srcID] = struct{}{}
+					sources = append(sources, srcID)
+				}
+			}
+			sort.Strings(sources)
+			return sources, true, fbErr
+		}
+		if !errors.Is(err, graph.ErrBoundedLocalizationUnavailable) {
+			return nil, true, err
+		}
+	}
+	return fallbackIncomingSourcesByKindContext(ctx, g, targetIDs, kind, limit)
+}
+
+func fallbackIncomingSourcesByKindContext(
+	ctx context.Context,
+	g graph.Reader,
+	targetIDs []string,
+	kind graph.EdgeKind,
+	limit int,
+) ([]string, bool, error) {
+	var (
+		inByID    map[string][]*graph.Edge
+		truncated bool
+		err       error
+	)
+	if reader, ok := g.(boundedIncomingEdgeReader); ok {
+		inByID, truncated, err = reader.GetInEdgesByNodeIDsContext(ctx, targetIDs, limit*4)
+		if err != nil {
+			return nil, true, err
+		}
+	} else {
+		if err := ctx.Err(); err != nil {
+			return nil, true, err
+		}
+		inByID = g.GetInEdgesByNodeIDs(targetIDs)
+	}
+	seen := make(map[string]struct{})
+	var sources []string
+	for _, targetID := range targetIDs {
+		for _, edge := range inByID[targetID] {
+			if edge == nil || edge.Kind != kind || edge.From == "" {
+				continue
+			}
+			if _, dup := seen[edge.From]; dup {
+				continue
+			}
+			if len(seen) >= limit {
+				truncated = true
+				break
+			}
+			seen[edge.From] = struct{}{}
+			sources = append(sources, edge.From)
+		}
+	}
+	sort.Strings(sources)
+	return sources, truncated, nil
+}
+
+// IncludeFileImporterTestsContext supplements result.TestFiles with test files
+// that directly import targetFile (matching file-level dependents in read.file)
+// and refreshes result.Summary. ByDepth and Risk are left unchanged unless
+// bounded lookup truncation elevates a LOW risk verdict to MEDIUM.
+func IncludeFileImporterTestsContext(ctx context.Context, g graph.Reader, result *ImpactResult, targetFile string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if g == nil || result == nil || targetFile == "" || ctx.Err() != nil {
+		return
+	}
+	sources, truncated, err := incomingSourceIDsByKindContext(ctx, g, []string{targetFile}, graph.EdgeImports, maxImpactEntriesPerTier*4)
+	if err != nil || truncated {
+		result.Truncated = true
+		result.LowerBound = true
+		if result.Risk == RiskLow {
+			result.Risk = RiskMedium
+		}
+	}
+	if len(sources) > 0 {
+		nodes, nodeErr := getImpactNodesContext(ctx, g, sources)
+		if nodeErr != nil {
+			result.Truncated = true
+			result.LowerBound = true
+			if result.Risk == RiskLow {
+				result.Risk = RiskMedium
+			}
+		}
+		for _, id := range sources {
+			node := nodes[id]
+			if (node != nil && graph.NodeIsTest(g, node)) || (node == nil && IsTestFile(id)) {
+				fp := id
+				if node != nil && node.FilePath != "" {
+					fp = node.FilePath
+				} else if node != nil && node.ID != "" {
+					fp = node.ID
+				}
+				if fp != "" {
+					result.TestFiles = append(result.TestFiles, fp)
+				}
+			}
+		}
+	}
+	if len(result.TestFiles) > 0 {
+		result.TestFiles = dedup(result.TestFiles)
+		sort.Strings(result.TestFiles)
+	}
+	result.Summary = formatImpactSummary(result, len(result.ByDepth[1]))
+}
+
 // fillImpactLive is the pre-precomputed-reach implementation: a
 // depth-3 BFS over incoming edges that materialises one ImpactEntry
 // per discovered node, attributing the in-edge that introduced it to
@@ -236,6 +428,10 @@ const maxImpactEntriesPerTier = 50
 
 type impactNodesContextGetter interface {
 	GetNodesByIDsContext(context.Context, []string) (map[string]*graph.Node, error)
+}
+
+type boundedIncomingEdgeReader interface {
+	GetInEdgesByNodeIDsContext(context.Context, []string, int) (map[string][]*graph.Edge, bool, error)
 }
 
 func getImpactNodesContext(ctx context.Context, g graph.Reader, ids []string) (map[string]*graph.Node, error) {
@@ -251,9 +447,6 @@ func getImpactNodesContext(ctx context.Context, g graph.Reader, ids []string) (m
 func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, symbolIDs []string) {
 	const maxLiveImpactEdges = maxImpactEntriesPerTier + 1
 
-	type boundedIncomingEdgeReader interface {
-		GetInEdgesByNodeIDsContext(context.Context, []string, int) (map[string][]*graph.Edge, bool, error)
-	}
 	readIncoming := func(ids []string, limit int) (map[string][]*graph.Edge, bool, error) {
 		if reader, ok := g.(boundedIncomingEdgeReader); ok {
 			return reader.GetInEdgesByNodeIDsContext(ctx, ids, limit)

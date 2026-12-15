@@ -71,7 +71,11 @@ func (a *loopAgent) plan(iteration int) []request {
 	}
 	add("read", "editing_context", map[string]any{"target": file})
 	add("change", "impact", map[string]any{"target": symbol})
-	add("edit", "file", map[string]any{"target": file, "match": t.declaration(iteration - 1), "replacement": t.declaration(iteration), "guard": map[string]any{"expected_occurrences": 1}})
+	if a.opts.EditStep == "symbol" {
+		add("edit", "symbol", map[string]any{"target": symbol, "match": t.declaration(iteration - 1), "replacement": t.declaration(iteration)})
+	} else {
+		add("edit", "file", map[string]any{"target": file, "match": t.declaration(iteration - 1), "replacement": t.declaration(iteration), "guard": map[string]any{"expected_occurrences": 1}})
+	}
 	add("read", "source", map[string]any{"target": symbol, "context": map[string]any{"context_lines": 0}})
 	add("change", "detect", map[string]any{"source": diff})
 	add("change", "tests", map[string]any{"target": symbol})
@@ -109,7 +113,7 @@ func (a *loopAgent) develop(ctx context.Context, rows []loopResult) {
 				continue
 			}
 			switch r.name() {
-			case "edit.file":
+			case "edit.file", "edit.symbol":
 				ack, row.ACK = finished, true
 			case "read.source":
 				if row.ACK {
@@ -265,7 +269,7 @@ func (a *loopAgent) native(ctx context.Context, step string, iteration int, refu
 	if err != nil {
 		return err
 	}
-	if step == "edit.file" && refused && text == t.source(iteration-1) {
+	if loopEditStep(step) && refused && text == t.source(iteration-1) {
 		// The refusal explicitly guaranteed no mutation. This agent is
 		// the only writer of this file, in the registered private worktree.
 		repo := a.repo
@@ -276,4 +280,10 @@ func (a *loopAgent) native(ctx context.Context, step string, iteration int, refu
 		return fmt.Errorf("checkout does not contain expected revision %d", iteration)
 	}
 	return nil
+}
+
+// loopEditStep reports whether step is the loop's one logical edit, made
+// through edit.file or edit.symbol.
+func loopEditStep(step string) bool {
+	return step == "edit.file" || step == "edit.symbol"
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -147,6 +148,51 @@ func TestAgentLoopAttribution(t *testing.T) {
 	}
 }
 
+// Given the explore task answer for Quote01 in the JSON shape current builds
+// return and in the markdown shape older builds return, when the likely
+// targets rank the exact symbol id it is correct, and when only the prompt
+// echo, the answer draft or a neighbour names it, it is not.
+func TestAgentLoopExploreTaskRankedID(t *testing.T) {
+	a := loopAgent{repo: privateRepo{Prefix: "shared"}, target: loopTargetFor("shared", 1), checkout: "linked"}
+	idOf := func(t loopTarget) string { return a.repo.Prefix + "/" + t.file + "::" + t.name }
+	id, neighbour := idOf(a.target), idOf(loopTargetFor("shared", 0))
+	answer := func(draft []string, ranked ...string) map[string]any {
+		draftRows, targetRows := []any{}, []any{}
+		for _, id := range draft {
+			draftRows = append(draftRows, map[string]any{"id": id, "symbol": id[strings.LastIndex(id, ":")+1:], "evidence": "direct match"})
+		}
+		for i, id := range ranked {
+			targetRows = append(targetRows, map[string]any{"rank": i + 1, "id": id, "name": id[strings.LastIndex(id, ":")+1:], "kind": "function"})
+		}
+		return map[string]any{"task": "Adjust the fixed surcharge in Quote01 (" + id + ")", "answer_draft": draftRows, "targets": targetRows, "terminal": true}
+	}
+	markdown := func(lines ...string) json.RawMessage {
+		raw, err := json.Marshal(map[string]any{"content": []any{map[string]any{"type": "text", "text": strings.Join(lines, "\n")}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	for name, tc := range map[string]struct {
+		reply json.RawMessage
+		want  string
+	}{
+		"json ranks the target":         {loopReply(t, answer(nil, neighbour, id)), "correct"},
+		"json ranks a neighbour":        {loopReply(t, answer(nil, neighbour)), "target_not_ranked"},
+		"json drafts but does not rank": {loopReply(t, answer([]string{id}, neighbour)), "target_not_ranked"},
+		"json with no rows":             {loopReply(t, answer(nil)), "target_not_ranked"},
+		"markdown ranks the target": {markdown("Task: adjust Quote01 id: "+id,
+			"1. Quote00  function  ·  pricing/quote00.go:3  ·  id: "+neighbour,
+			"2. Quote01  function  ·  pricing/quote01.go:3  ·  id: `"+id+"`"), "correct"},
+		"markdown echo only": {markdown("Task: adjust Quote01 id: "+id,
+			"1. Quote00  function  ·  pricing/quote00.go:3  ·  id: "+neighbour), "target_not_ranked"},
+	} {
+		if got, _ := a.assess("explore.task", 1, tc.reply); got != tc.want {
+			t.Errorf("%s: %s, want %s", name, got, tc.want)
+		}
+	}
+}
+
 func TestAgentLoopDisjointPublication(t *testing.T) {
 	a := loopAgent{target: loopTargetFor("independent", 0), repo: privateRepo{Prefix: "quotes"}}
 	body := map[string]any{"graph_status": "pending", "complete": false, "changed_symbols": []any{}, "barrier_wait_ms": 4, "pending_file_count": 1}
@@ -194,6 +240,45 @@ func TestAgentLoopSummaryRetainsFailuresAndFirstResponses(t *testing.T) {
 	}
 	if s := summarizeLoops(rows[2:]); s.TokensPerGortexLoop.Value != nil || s.Semantic.P50.Value != nil {
 		t.Fatalf("missing samples reported as measurements: %+v", s)
+	}
+}
+
+// Given --edit-step symbol, each loop edits its target through edit.symbol
+// with the same before and after declarations, and the reply counts only when
+// it applied that symbol's file in the agent's checkout.
+func TestAgentLoopEditSymbolStep(t *testing.T) {
+	a := loopAgent{repo: privateRepo{Prefix: "quotes"}, target: loopTargetFor("independent", 0), checkout: "linked"}
+	edit := func(plan []request) request {
+		for _, r := range plan {
+			if r.Tool == "edit" {
+				return r
+			}
+		}
+		t.Fatal("plan has no edit step")
+		return request{}
+	}
+	if r := edit(a.plan(2)); r.name() != "edit.file" {
+		t.Fatalf("default edit step = %s, want edit.file", r.name())
+	}
+	a.opts.EditStep = "symbol"
+	r := edit(a.plan(2))
+	if target, _ := r.Arguments["target"].(map[string]any); r.name() != "edit.symbol" || target["symbol"] != a.target.file+"::"+a.target.name ||
+		r.Arguments["match"] != a.target.declaration(1) || r.Arguments["replacement"] != a.target.declaration(2) {
+		t.Fatalf("symbol edit step = %s %v", r.name(), r.Arguments)
+	}
+	applied := func(symbol string) json.RawMessage {
+		return loopReply(t, map[string]any{"file": "quotes/" + a.target.file, "symbol": symbol, "status": "applied", "disk_status": "committed",
+			"freshness": map[string]any{"checkout_id": "linked", "exact": true}})
+	}
+	if got, _ := a.assess("edit.symbol", 2, applied("quotes/"+a.target.file+"::"+a.target.name)); got != "correct" {
+		t.Fatalf("applied symbol edit: %s", got)
+	}
+	if got, _ := a.assess("edit.symbol", 2, applied("quotes/"+a.target.file+"::Other")); got != "unconfirmed_edit" {
+		t.Fatalf("edit of another symbol: %s", got)
+	}
+	refusal := json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"view_building: checkout \"linked\" is not fully routed yet"}]}`)
+	if got, _ := a.assess("edit.symbol", 2, refusal); got != "not_admitted:view_building" {
+		t.Fatalf("symbol edit pre-admission refusal: %s", got)
 	}
 }
 

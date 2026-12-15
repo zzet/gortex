@@ -793,10 +793,16 @@ func (s *Server) ReleaseSession(id string) {
 	// vector we don't want. The TTL is a fail-safe for "client
 	// crashed and we never observed the disconnect"; this is the
 	// fast path that closes the window when we DO observe it.
+	//
+	// The same holds for the named cohorts the session owns
+	// (`<session-id>/<cohort>`, see WithOverlayCohortID): they end
+	// with their session instead of lingering to the idle TTL.
 	if s.overlays != nil {
 		s.overlays.Drop(id)
+		s.overlays.DropPrefix(overlaySessionPrefix(id))
 	}
 	s.overlayCacheInvalidate(id)
+	s.overlayCacheInvalidatePrefix(overlaySessionPrefix(id))
 }
 
 // sessionState tracks recent agent activity for context recovery after compaction.

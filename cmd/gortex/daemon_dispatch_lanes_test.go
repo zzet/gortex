@@ -225,8 +225,9 @@ func TestDaemonHTTPAndUnixShareLanesBeforeRemoteRouting(t *testing.T) {
 	}
 	select {
 	case identity := <-remoteIdentity:
-		if identity != sid {
-			t.Fatalf("remote identity=%q want=%q", identity, sid)
+		// The remote sees the per-remote stand-in, never the local id.
+		if want := daemon.RemoteSessionID("remote", upstream.URL, sid); identity != want {
+			t.Fatalf("remote identity=%q want=%q", identity, want)
 		}
 	default:
 		t.Fatal("remote received no session identity")
