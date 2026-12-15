@@ -996,22 +996,71 @@ func exploreSentenceBoundaryDot(prose string, dotIdx int) bool {
 	return unicode.IsSpace(next) || strings.ContainsRune("`'\"()[]{}", next)
 }
 
+func exploreIsCallParenOpen(s string, openIdx int) bool {
+	return openIdx > 0 && (localizationIdentifierByte(s[openIdx-1]) || s[openIdx-1] == ']' || s[openIdx-1] == ')')
+}
+
+func exploreMatchingParenOpen(s string, closeIdx, minIdx int) int {
+	depth := 1
+	for i := closeIdx - 1; i >= minIdx; i-- {
+		switch s[i] {
+		case '\n', '\r', ';', '!', '?':
+			return -1
+		case ')':
+			depth++
+		case '(':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
 func exploreCitedFileLocalSentence(prose string, start, end int) string {
+	minStart := max(0, start-120)
 	sentStart := start
-	for sentStart > 0 && start-sentStart < 120 {
+	for sentStart > minStart {
 		ch := prose[sentStart-1]
-		if ch == '\n' || ch == '\r' || ch == ';' || ch == '!' || ch == '?' || ch == '(' || ch == ')' ||
+		if ch == '\n' || ch == '\r' || ch == ';' || ch == '!' || ch == '?' || ch == '(' ||
 			(ch == '.' && exploreSentenceBoundaryDot(prose, sentStart-1)) {
 			break
 		}
+		if ch == ')' {
+			openIdx := exploreMatchingParenOpen(prose, sentStart-1, minStart)
+			if openIdx < 0 {
+				break
+			}
+			sentStart = openIdx
+			continue
+		}
 		sentStart--
 	}
+	maxEnd := min(len(prose), end+120)
 	sentEnd := end
-	for sentEnd < len(prose) && sentEnd-end < 120 {
+	callParenDepth := 0
+	for sentEnd < maxEnd {
 		ch := prose[sentEnd]
-		if ch == '\n' || ch == '\r' || ch == ';' || ch == '!' || ch == '?' || ch == '(' || ch == ')' ||
+		if ch == '\n' || ch == '\r' || ch == ';' || ch == '!' || ch == '?' ||
 			(ch == '.' && exploreSentenceBoundaryDot(prose, sentEnd)) {
 			break
+		}
+		if ch == '(' {
+			if !exploreIsCallParenOpen(prose, sentEnd) {
+				break
+			}
+			callParenDepth++
+			sentEnd++
+			continue
+		}
+		if ch == ')' {
+			if callParenDepth == 0 {
+				break
+			}
+			callParenDepth--
+			sentEnd++
+			continue
 		}
 		sentEnd++
 	}

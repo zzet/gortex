@@ -324,6 +324,9 @@ func TestPromoteExploreCitedFileSelectsSFCOwnerAndExplicitMembers(t *testing.T) 
 		{name: "lowercase_receiver_call", task: "In app/pages/account/payment/index.vue, form.toEdit() fails validation", want: f.toEdit.ID},
 		{name: "different_basename_ignored", task: "Investigate payment bug in app/pages/account/payment/index.vue (compare other_index.vue::toEdit)", want: f.sfcOwner.ID},
 		{name: "dotted_receiver_keeps_sfc_owner", task: "In app/pages/account/payment/index.vue, accountStore.fetchPaymentList() loses SSR context", want: f.sfcOwner.ID},
+		{name: "call_arg_after_cited_file", task: "In app/pages/account/payment/index.vue, useLazyAsyncData('fetch-payments') loses Nuxt SSR context across await activateFromQuery()", want: f.sfcOwner.ID},
+		{name: "minimal_file_and_call_arg", task: "app/pages/account/payment/index.vue useLazyAsyncData('fetch-payments')", want: f.sfcOwner.ID},
+		{name: "call_arg_before_cited_file", task: "useLazyAsyncData('fetch-payments') loses Nuxt SSR context in app/pages/account/payment/index.vue", want: f.sfcOwner.ID},
 		{name: "standalone_var_selected", task: "In app/pages/account/payment/index.vue, inspect accountStore initialization", want: f.accountStoreVar.ID},
 	}
 	for _, tc := range cases {
