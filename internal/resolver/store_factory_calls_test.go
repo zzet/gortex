@@ -147,3 +147,33 @@ func TestResolveStoreFactoryCalls_PiniaGetterDisambiguates(t *testing.T) {
 		t.Fatalf("useUserStore.login() bound to %q (want user.ts login)", bound)
 	}
 }
+
+func TestResolveStoreFactoryCallsForFilesWithSelection_NonStoreSkipsNeighbours(t *testing.T) {
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		frameworkTestNode("a", "a/util.ts", "a/util.ts", graph.KindFile, "a/util.ts", "typescript", nil),
+		frameworkTestNode("a", "a/util.ts", "a/util.ts::format", graph.KindFunction, "format", "typescript", nil),
+		frameworkTestNode("a", "a/caller.ts", "a/caller.ts::render", graph.KindFunction, "render", "typescript", nil),
+		frameworkTestNode("a", "a/dep.ts", "a/dep.ts::helper", graph.KindFunction, "helper", "typescript", nil),
+	}, []*graph.Edge{
+		{From: "a/caller.ts::render", To: "a/util.ts::format", Kind: graph.EdgeCalls, FilePath: "a/caller.ts", Line: 4},
+		{From: "a/util.ts::format", To: "a/dep.ts::helper", Kind: graph.EdgeCalls, FilePath: "a/util.ts", Line: 8},
+	})
+
+	trap := &frameworkScopeTrapStore{Store: g}
+	got := ResolveStoreFactoryCallsForFilesWithSelection(
+		trap,
+		map[string]bool{"a": true},
+		[]string{"a/util.ts"},
+		AllFrameworkSynthesizers(),
+	)
+	if got != 0 {
+		t.Fatalf("resolved = %d, want 0", got)
+	}
+	if trap.batchInEdges != 0 || trap.batchOutEdges != 0 || trap.batchNodes != 0 || trap.batchNames != 0 ||
+		trap.pointInEdges != 0 || trap.pointOutEdges != 0 || trap.pointNodes != 0 {
+		t.Fatalf("non-store JS/TS edit must not read incoming/outgoing/neighbour/name rows: in=%d out=%d nodes=%d names=%d point=(%d,%d,%d)",
+			trap.batchInEdges, trap.batchOutEdges, trap.batchNodes, trap.batchNames,
+			trap.pointInEdges, trap.pointOutEdges, trap.pointNodes)
+	}
+}

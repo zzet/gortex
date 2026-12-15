@@ -18,7 +18,7 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 			return "tool_error", nil
 		}
 		refusal := Attempt{Outcome: "error", Code: remote.Code, Error: remote.Error(), ErrorData: remote.Data}
-		if step == "edit.file" {
+		if loopEditStep(step) {
 			switch editProbeTransientCheckoutRefusal(remote.Message) {
 			case "view_read_only":
 				return "not_admitted:route_moved", nil
@@ -29,7 +29,7 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 				return "not_admitted:" + code, nil
 			}
 		}
-		if step == "edit.file" && strings.HasPrefix(remote.Message, "edit cancelled before the disk commit — nothing was written and the file is unchanged (disk_status=not_applied, receipt=commit-") {
+		if loopEditStep(step) && strings.HasPrefix(remote.Message, "edit cancelled before the disk commit — nothing was written and the file is unchanged (disk_status=not_applied, receipt=commit-") {
 			return "not_applied", nil
 		}
 		code := editProbeRefusalCode(refusal)
@@ -60,24 +60,8 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 		if err != nil {
 			return "invalid_payload", nil
 		}
-		// Task mode returns markdown, including an echo of the prompt. Only
-		// an exact ranked symbol ID counts, never that echo or a neighbour.
-		// Example: 1. Quote00  function  ·  quotes/lane00/quote00.go:3  ·  id: quotes/lane00/quote00.go::Quote00
-		id := a.repo.Prefix + "/" + t.file + "::" + t.name
-		for line := range strings.SplitSeq(string(text), "\n") {
-			rank, rest, ok := strings.Cut(strings.TrimSpace(line), ".")
-			if !ok {
-				continue
-			}
-			if n, err := strconv.Atoi(rank); err != nil || n < 1 {
-				continue
-			}
-			fields := strings.Fields(rest)
-			for i := 1; i < len(fields); i++ {
-				if strings.EqualFold(fields[i-1], "id:") && strings.Trim(fields[i], "`") == id {
-					return "correct", nil
-				}
-			}
+		if exploreTaskRanksID(text, a.repo.Prefix+"/"+t.file+"::"+t.name) {
+			return "correct", nil
 		}
 		return "target_not_ranked", nil
 	}
@@ -89,9 +73,17 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 	if fresh["exact"] == false || fresh["checkout_id"] != nil && fresh["checkout_id"] != a.checkout {
 		return "wrong_view", body
 	}
-	if step == "edit.file" {
+	if loopEditStep(step) {
+		// edit.file reports the path and its one replacement; edit.symbol
+		// reports the file and the symbol it replaced.
 		path, _ := body["path"].(string)
-		if body["status"] != "applied" || body["replacements"] != json.Number("1") || !editProbeFixturePath(path, t.file) ||
+		applied := body["replacements"] == json.Number("1")
+		if step == "edit.symbol" {
+			path, _ = body["file"].(string)
+			symbol, _ := body["symbol"].(string)
+			applied = strings.HasSuffix(symbol, t.file+"::"+t.name)
+		}
+		if body["status"] != "applied" || !applied || !editProbeFixturePath(path, t.file) ||
 			fresh["checkout_id"] != a.checkout || fresh["exact"] != true || body["disk_status"] != "committed" {
 			return "unconfirmed_edit", body
 		}
@@ -259,4 +251,47 @@ func (a *loopAgent) unrelatedWait(body map[string]any, delayed time.Duration) *f
 	}
 	ms := float64(barrier) + milliseconds(delayed)
 	return &ms
+}
+
+// exploreTaskRanksID reports whether a task-mode explore answer ranks the
+// symbol id among its likely targets. Only an exact ranked symbol ID counts,
+// never the echo of the prompt, a neighbour, or the shorter answer draft. A
+// JSON answer lists the ranked symbols in targets, each with its rank. Older
+// builds answer in markdown, one ranked line per likely target ending in its
+// id, such as "1. Quote00  function  ·  quotes/lane00/quote00.go:3  ·  id:
+// quotes/lane00/quote00.go::Quote00".
+func exploreTaskRanksID(text []byte, id string) bool {
+	if trimmed := strings.TrimSpace(string(text)); strings.HasPrefix(trimmed, "{") {
+		var answer struct {
+			Targets []struct {
+				Rank int    `json:"rank"`
+				ID   string `json:"id"`
+			} `json:"targets"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &answer); err != nil {
+			return false
+		}
+		for _, row := range answer.Targets {
+			if row.Rank >= 1 && row.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	for line := range strings.SplitSeq(string(text), "\n") {
+		rank, rest, ok := strings.Cut(strings.TrimSpace(line), ".")
+		if !ok {
+			continue
+		}
+		if n, err := strconv.Atoi(rank); err != nil || n < 1 {
+			continue
+		}
+		fields := strings.Fields(rest)
+		for i := 1; i < len(fields); i++ {
+			if strings.EqualFold(fields[i-1], "id:") && strings.Trim(fields[i], "`") == id {
+				return true
+			}
+		}
+	}
+	return false
 }

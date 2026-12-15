@@ -363,7 +363,7 @@ func TestPRReviewContext_SimulateUsesOverlayCohort(t *testing.T) {
 
 	cohort := "pr-review-cohort"
 	explicit := "pr-review-explicit"
-	require.NoError(t, srv.OverlayManager().RegisterWithID(cohort, ""))
+	require.NoError(t, srv.OverlayManager().RegisterWithID("real-transport-session/"+cohort, ""))
 	require.NoError(t, srv.OverlayManager().RegisterWithID(explicit, ""))
 	ctx := WithOverlayCohortID(WithSessionID(context.Background(), "real-transport-session"), cohort)
 
@@ -379,13 +379,41 @@ func TestPRReviewContext_SimulateUsesOverlayCohort(t *testing.T) {
 	out := decodePRReview(t, callPRReviewContext(t, srv, ctx, args))
 	require.NotNil(t, out.Simulation)
 	require.True(t, out.Simulation.Ran)
-	require.Equal(t, cohort, out.Simulation.SessionID)
+	require.Equal(t, "real-transport-session/"+cohort, out.Simulation.SessionID,
+		"the cohort is namespaced under the caller's real session")
 
 	args["session_id"] = explicit
 	out = decodePRReview(t, callPRReviewContext(t, srv, ctx, args))
 	require.NotNil(t, out.Simulation)
 	require.True(t, out.Simulation.Ran)
 	require.Equal(t, explicit, out.Simulation.SessionID)
+}
+
+// TestPRReviewContext_SimulateRefusesSlashedSessionID: an explicit
+// `session_id` is used as the overlay store key verbatim, so one naming a
+// cohort (`<session-id>/<cohort>`) is refused rather than reaching it
+// directly; a caller simulates on its own cohort via the cohort header.
+func TestPRReviewContext_SimulateRefusesSlashedSessionID(t *testing.T) {
+	srv, dir, targetFile, _ := setupOverlayServer(t)
+	require.NoError(t, srv.OverlayManager().RegisterWithID("other-session/c", ""))
+
+	edits := "[" + buildSingleFileEdit(targetFile, "package main\n\nfunc Target() {}\nfunc Added() {}\n") + "]"
+	out := decodePRReview(t, callPRReviewContext(t, srv, context.Background(), map[string]any{
+		"repo":         dir,
+		"scope":        "staged",
+		"edits":        edits,
+		"session_id":   "other-session/c",
+		"sections":     "simulate",
+		"audit_config": false,
+	}))
+
+	require.NotNil(t, out.Simulation)
+	require.False(t, out.Simulation.Ran, "a slashed session id must not run the simulation")
+	require.Contains(t, out.Simulation.Note, "must not contain")
+	require.Empty(t, out.Simulation.SessionID)
+	status, ok := gateStatus(out, "simulate_chain")
+	require.True(t, ok)
+	require.Equal(t, prReviewWarn, status)
 }
 
 // TestPRReviewContext_GCXAndBudget: the gcx, toon, and max_bytes paths all
