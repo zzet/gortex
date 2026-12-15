@@ -12,7 +12,6 @@ import (
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
-	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // detectDiffError gives failed repository discovery its own code and points
@@ -368,8 +367,14 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	}
 	// Check for an enclosing repository only inside the cancellable run.
 	if s.embeddedIndexRoot != "" {
-		if top := gitRepoRoot(ctx, repoRoot); top == "" || pathkey.CanonicalPath(top) != repoRoot {
-			return mcp.NewToolResultError("could not verify the embedded index as a Git working tree root"), nil
+		discoveryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		top, err := analysis.GitDiffRoot(discoveryCtx, repoRoot)
+		cancel()
+		if err != nil {
+			return detectDiffError(err, repoRoot), nil
+		}
+		if !sameEmbeddedDiffRoot(repoRoot, top) {
+			return mcp.NewToolResultError("embedded index must be a Git working tree root to detect changes"), nil
 		}
 	}
 	var pending bool

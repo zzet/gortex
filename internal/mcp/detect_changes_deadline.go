@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -12,19 +13,19 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/daemon"
-	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // detectDiffRoot resolves the same tree for full and deadline-limited answers.
 func (s *Server) detectDiffRoot(ctx context.Context, req mcp.CallToolRequest) (repoRoot, repoPrefix string, err error) {
-	repoSelector := strings.TrimSpace(req.GetString("repo", ""))
+	repoSelector := req.GetString("repo", "")
 	if root := s.embeddedIndexRoot; root != "" {
-		if repoSelector != "" && (!filepath.IsAbs(repoSelector) || pathkey.CanonicalPath(repoSelector) != root) {
+		if repoSelector != "" && !sameEmbeddedDiffRoot(root, repoSelector) {
 			return "", "", fmt.Errorf("repo %q does not match the embedded index", repoSelector)
 		}
 		return root, "", nil
 	}
+	repoSelector = strings.TrimSpace(repoSelector)
 	control := checkoutControlFromContext(ctx)
 	if control != nil && control.CheckoutScoped {
 		err = control.validateRepoSelector(repoSelector)
@@ -39,6 +40,21 @@ func (s *Server) detectDiffRoot(ctx context.Context, req mcp.CallToolRequest) (r
 		return "", "", err
 	}
 	return repoRoot, repoPrefix, nil
+}
+
+func sameEmbeddedDiffRoot(root, candidate string) bool {
+	if !filepath.IsAbs(candidate) {
+		return false
+	}
+	if candidate == root {
+		return true
+	}
+	indexed, err := os.Stat(root)
+	if err != nil || !indexed.IsDir() {
+		return false
+	}
+	other, err := os.Stat(candidate)
+	return err == nil && os.SameFile(indexed, other)
 }
 
 // detectByDeadlineRunKey marks the full run an answer_deadline call starts,

@@ -21,7 +21,7 @@ func TestAutoIndexHelpers(t *testing.T) {
 
 	// Not a git repo: no root, and ls-files errors so the size bound never
 	// blocks (returns not-over).
-	require.Equal(t, "", gitRepoRoot(t.Context(), dir))
+	require.Equal(t, "", gitRepoRoot(dir))
 	if _, over := repoFileCountOverLimit(dir, 0); over {
 		t.Error("a non-git dir must not be flagged over the limit")
 	}
@@ -32,7 +32,7 @@ func TestAutoIndexHelpers(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "b.go"), []byte("package b\n"), 0o644))
 	runGitT(t, dir, "add", ".")
 
-	root := gitRepoRoot(t.Context(), dir)
+	root := gitRepoRoot(dir)
 	require.NotEmpty(t, root)
 	rootResolved, _ := filepath.EvalSymlinks(root)
 	dirResolved, _ := filepath.EvalSymlinks(dir)

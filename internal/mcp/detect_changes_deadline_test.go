@@ -168,3 +168,31 @@ func TestEmbeddedDetectChanges(t *testing.T) {
 	require.True(t, res.IsError)
 	require.Contains(t, toolResultText(res), "Git working tree root")
 }
+
+func TestEmbeddedDetectChangesPreservesDirectoryNames(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows strips trailing spaces from directory names")
+	}
+	parent := resolvePath(t, t.TempDir())
+	plain := filepath.Join(parent, "tree")
+	spaced := plain + " "
+	for _, root := range []string{plain, spaced} {
+		require.NoError(t, os.Mkdir(root, 0o755))
+		checkoutMutationGit(t, root, "init")
+	}
+	srv := critiqueTestServer(t)
+	srv.SetEmbeddedIndexRoot(plain)
+	_, _, err := srv.detectDiffRoot(t.Context(), makeReq("detect_changes", map[string]any{"repo": spaced}))
+	require.ErrorContains(t, err, "does not match")
+
+	alias := filepath.Join(parent, "alias")
+	require.NoError(t, os.Symlink(spaced, alias))
+	srv.SetEmbeddedIndexRoot(spaced)
+	for _, selector := range []string{"", spaced, alias} {
+		req := makeReq("detect_changes", map[string]any{"repo": selector, "format": "json"})
+		res, err := srv.handleDetectChanges(t.Context(), req)
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(res))
+		require.Equal(t, spaced, lifecycleResultPayload(t, res)["repo_root"])
+	}
+}

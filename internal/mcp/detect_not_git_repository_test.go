@@ -25,10 +25,22 @@ func TestDetectChangesOnANonGitRootNamesTheReason(t *testing.T) {
 		RepoPrefix:     "repo",
 		CheckoutScoped: true,
 	})
+	t.Run("selected checkout", func(t *testing.T) {
+		requireNonGitDetection(t, stack.srv, ctx, root)
+	})
+	t.Run("explicit embedded index", func(t *testing.T) {
+		srv := critiqueTestServer(t)
+		srv.SetEmbeddedIndexRoot(root)
+		requireNonGitDetection(t, srv, t.Context(), root)
+	})
+}
+
+func requireNonGitDetection(t *testing.T, srv *Server, ctx context.Context, root string) {
+	t.Helper()
 	var req mcp.CallToolRequest
 	req.Params.Name = "detect_changes"
 	req.Params.Arguments = map[string]any{"scope": "unstaged", "format": "json"}
-	result, err := stack.srv.handleDetectChanges(ctx, req)
+	result, err := srv.handleDetectChanges(ctx, req)
 	require.NoError(t, err)
 	require.True(t, result.IsError)
 

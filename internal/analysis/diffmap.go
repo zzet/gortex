@@ -24,6 +24,15 @@ import (
 // point the agent at `ranges`, which reads the graph instead of git.
 var ErrNotInWorkTree = errors.New("not inside a git work tree")
 
+// GitDiffRoot preserves path whitespace and classifies discovery failures like a failed diff.
+func GitDiffRoot(ctx context.Context, dir string) (string, error) {
+	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", gitDiffFailure(ctx, dir, err)
+	}
+	return strings.TrimSuffix(string(out), "\n"), nil
+}
+
 // gitDiffFailure classifies a failed diff only when Git positively reports
 // that discovery found no repository under the same directory and environment.
 func gitDiffFailure(ctx context.Context, dir string, diffErr error) error {
