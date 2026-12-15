@@ -6,7 +6,7 @@ func TestDaemonSkewWarning(t *testing.T) {
 	cases := []struct{ name, daemonV, localV, want string }{
 		{"equal versions", "v0.63.4+5f5fce2", "v0.63.4+5f5fce2", ""},
 		{"daemon older", "v0.63.4+5f9ce2a", "v0.63.5+abcdef1",
-			"warning: daemon v0.63.4+5f9ce2a != binary v0.63.5+abcdef1 — run 'gortex daemon restart' to upgrade the daemon"},
+			"warning: daemon v0.63.4+5f9ce2a != binary v0.63.5+abcdef1 — if the service points to another binary, run 'gortex daemon install-service' with this binary, otherwise run 'gortex daemon restart' to upgrade the daemon"},
 		{"daemon newer", "v0.63.5+abcdef1", "v0.63.4+5f9ce2a",
 			"warning: daemon v0.63.5+abcdef1 != binary v0.63.4+5f9ce2a — this binary is older than the running daemon — run 'gortex upgrade'"},
 		{"same version different build", "v0.63.4+aaaaaaa", "v0.63.4+bbbbbbb",

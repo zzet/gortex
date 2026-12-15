@@ -54,7 +54,9 @@ The embedded server is an agent session like any other MCP client: its working d
 
 Unless the embedded server is allowed, `gortex mcp` reads stdin at once. (With `mcp.allow_embedded`, it still runs the daemon check first, to choose between the daemon and the embedded server.) The daemon check (auto-starting the daemon when `GORTEX_AUTOSTART` allows, or replacing a daemon older than the binary) runs in the background, and the first connect attempt waits for it. Frames the host sends in the first 500 ms, or until that first attempt resolves, are held in order, so a daemon that is about to answer gets the real `initialize`; after that the proxy answers them as described below.
 
-A daemon that is running but older than the binary is reported on stderr once, on the first connect, with the restart command.
+The first connection reports an older daemon once on stderr. On macOS and Linux, automatic replacement of a supervised daemon requires the loaded launchd or systemd service to launch the same executable as the client. Symlinks and identical copies qualify. If the target differs or cannot be verified, the client leaves the service running. It can connect only if the protocol is compatible.
+
+To move a pinned service to a new binary, run `gortex daemon install-service` from the intended installation when clients can reconnect. This replaces the service configuration and stops the existing daemon. To preserve a custom unit, update its executable and reload it through the supervisor instead. Restarting a service still pinned to the old executable loads the old version again.
 
 When no daemon runs and none will be started for this session (autostart is off, or `gortex daemon stop` left a stop intent), `-32098` says so: `daemon_state` is `stopped`, `required_action` is `start_daemon`, and the message names the start command (`gortex daemon start`, or the service unit's start command when one is configured). When a service unit is configured and autostart is on, the supervisor owns the daemon and no `start_daemon` is given.
 

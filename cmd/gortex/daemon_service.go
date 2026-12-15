@@ -480,6 +480,7 @@ func launchctlFailureDetail(out string) string {
 // launchdServiceState is the part of a `launchctl print` report a status line
 // needs.
 type launchdServiceState struct {
+	Program  string
 	State    string
 	PID      string
 	LastExit string
@@ -497,6 +498,10 @@ func parseLaunchctlPrint(out string) launchdServiceState {
 			continue
 		}
 		switch key {
+		case "program":
+			if st.Program == "" {
+				st.Program = value
+			}
 		case "state":
 			if st.State == "" {
 				st.State = value
@@ -525,13 +530,18 @@ func parseLaunchctlPrint(out string) launchdServiceState {
 // query that failed would turn `daemon restart` into an error in exactly the
 // restricted contexts where it works today.
 func launchdServiceLoaded(uid int, probe launchdProbe) bool {
+	_, loaded := loadedLaunchdService(uid, probe)
+	return loaded
+}
+
+func loadedLaunchdService(uid int, probe launchdProbe) (launchdServiceState, bool) {
 	for _, domain := range launchdDomains(uid) {
 		out, code, err := probe(domain + "/" + daemonServiceName)
 		if lookup, _ := classifyLaunchctlPrint(out, code, err); lookup == launchdFound {
-			return true
+			return parseLaunchctlPrint(out), true
 		}
 	}
-	return false
+	return launchdServiceState{}, false
 }
 
 func statusLaunchd(w io.Writer) error {

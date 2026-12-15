@@ -1,11 +1,13 @@
 package main
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 )
@@ -30,6 +32,7 @@ import (
 // launchd.
 var (
 	serviceActive     = defaultServiceActive
+	serviceProgram    = defaultServiceProgram
 	serviceConfigured = defaultServiceConfigured
 	serviceStop       = defaultServiceStop
 	serviceRestart    = defaultServiceRestart
@@ -153,6 +156,73 @@ func defaultServiceActive() bool {
 	default:
 		return false
 	}
+}
+
+// Read the loaded program because a unit on disk may have changed since the supervisor loaded it.
+func defaultServiceProgram() string {
+	switch runtime.GOOS {
+	case "darwin":
+		st, _ := loadedLaunchdService(os.Getuid(), launchctlPrint)
+		return st.Program
+	case "linux":
+		out, err := exec.Command("systemctl", "--user", "show", "--property=ExecStart", "--value", daemonServiceName).Output()
+		if err == nil {
+			return systemdProgram(string(out))
+		}
+	}
+	return ""
+}
+
+func systemdProgram(out string) string {
+	fields, ok := strings.CutPrefix(strings.TrimSpace(out), "{ path=")
+	if !ok {
+		return ""
+	}
+	path, _, ok := strings.Cut(fields, " ; argv[]=")
+	if !ok {
+		return ""
+	}
+	return path
+}
+
+// Never run the service executable to discover its version: even a version query can refresh agent files.
+func serviceRunsCLI() bool {
+	exe, err := os.Executable()
+	return err == nil && sameServiceBinary(exe, serviceProgram())
+}
+
+func sameServiceBinary(exe, program string) bool {
+	if !filepath.IsAbs(program) {
+		return false
+	}
+	local, err := os.Stat(exe)
+	if err != nil || !local.Mode().IsRegular() {
+		return false
+	}
+	target, err := os.Stat(program)
+	if err != nil || !target.Mode().IsRegular() || target.Size() != local.Size() {
+		return false
+	}
+	if os.SameFile(local, target) {
+		return true
+	}
+	// A supervisor may point at a copy of the upgraded executable.
+	digest := func(path string) (string, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = f.Close() }()
+		h := sha256.New()
+		_, err = io.Copy(h, f)
+		return string(h.Sum(nil)), err
+	}
+	a, err := digest(exe)
+	if err != nil {
+		return false
+	}
+	b, err := digest(program)
+	return err == nil && a == b
 }
 
 // defaultServiceStop stops the daemon via its supervisor so it stays down — the

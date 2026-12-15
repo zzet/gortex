@@ -60,6 +60,7 @@ func restoreSeams() {
 	binaryVersion = canonicalVersion
 	stopStaleDaemon = stopDaemonForHandoff
 	serviceActive = defaultServiceActive
+	serviceProgram = defaultServiceProgram
 	serviceConfigured = defaultServiceConfigured
 	serviceRestart = defaultServiceRestart
 }
