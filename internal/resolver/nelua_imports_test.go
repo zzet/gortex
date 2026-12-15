@@ -11,6 +11,9 @@ func TestResolveNeluaRequires(t *testing.T) {
 	g := graph.New()
 	for _, file := range []string{"mod/tools/main.nelua", "mod/core/state.nelua", "mod/lib/math/init.nelua",
 		"mod/tools/peer.nelua", "mod/core/widget/init.nelua", "mod/src/codec.nelua",
+		"mod/a/widget.nelua", "mod/b/widget/init.nelua", "mod/lib/unique.nelua",
+		"mod/lib/unique/init.nelua", "mod/tools/sub/thing.nelua", "mod/lib/shadow.nelua",
+		"mod/shadow/init.nelua",
 		"mod/a/ambiguous.nelua", "mod/b/ambiguous.nelua", "other/foreign.nelua", "other/src/codec.nelua"} {
 		repo := "mod"
 		if file[:4] != "mod/" {
@@ -22,7 +25,11 @@ func TestResolveNeluaRequires(t *testing.T) {
 	seedFile(g, "mod/luau_only.luau", "luau")
 	const from = "mod/tools/main.nelua"
 	wants := map[string]string{
-		"core.state":          "mod/core/state.nelua",
+		"core.state": "mod/core/state.nelua",
+		".peer":      "mod/tools/peer.nelua", ".sub.thing": "mod/tools/sub/thing.nelua",
+		"..core.state": "mod/core/state.nelua", "...other.foreign": "",
+		".codec": "", "widget": "", "unique": "mod/lib/unique.nelua",
+		"shadow":              "mod/shadow/init.nelua",
 		"core/widget":         "mod/core/widget/init.nelua",
 		"math":                "mod/lib/math/init.nelua",
 		"./peer":              "mod/tools/peer.nelua",

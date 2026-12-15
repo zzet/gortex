@@ -91,11 +91,15 @@ on interface nodes stores the expected method set for implementation matching.
 ### Nelua
 
 Nelua (`.nelua`) uses the [Nelua grammar](https://github.com/Spaceghost/nelua/tree/bf878dccbbd36331f99047ae9e4f366c8ad34b22/tools/tree-sitter-nelua).
-A literal `require 'core.state'` looks for `core/state.nelua` or
-`core/state/init.nelua`. A relative path starts beside the importing file.
-For other paths, a library prefix is inferred only for a unique
-matching suffix in the same repository. Gortex records fields, enum members,
-and named parameter and return types. The grammar also recognizes
+Gortex decodes literal `require` arguments without evaluating code.
+`require 'core.state'` looks for `core/state.nelua` or `core/state/init.nelua`.
+Relative paths start beside the importing file. In `tools/main.nelua`,
+`.peer` refers to `tools/peer.nelua` and `..core.state` refers to
+`core/state.nelua`. Gortex infers a library prefix only when both filename
+patterns together identify a single root within the repository.
+
+Gortex records fields, enum members, and named parameter and return types.
+The grammar also recognizes
 `#syntax` directives, compound assignments, lambdas, guard statements and
 Bend2 declarations. Gortex never runs the Nelua preprocessor. Names generated
 at compile time and code inside foreign-language strings may be absent.

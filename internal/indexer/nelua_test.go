@@ -47,7 +47,8 @@ func TestIndexNelua(t *testing.T) {
 	expectEdge("host.nelua", graph.EdgeImports, "core/state.nelua")
 	expectEdge("host.nelua::gu_init", graph.EdgeCalls, "core/state.nelua::state_init")
 
-	writeFile(t, host, "require 'core.state'\nglobal function gu_reload() state_init() end\n")
+	// A saved, escaped relative require must retain both the import and the call.
+	writeFile(t, host, "require '.core\\x2estate'\nglobal function gu_reload() state_init() end\n")
 	require.NoError(t, idx.IndexFile(host))
 	require.Nil(t, g.GetNode("app/host.nelua::gu_init"))
 	expectEdge("host.nelua", graph.EdgeImports, "core/state.nelua")

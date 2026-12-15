@@ -211,3 +211,87 @@ end
 	assert.True(t, hasEdgeBetween(res.Edges, graph.EdgeCalls, "extensions.nelua::worker", "unresolved::run"))
 	assert.False(t, hasEdgeBetween(res.Edges, graph.EdgeCalls, "extensions.nelua", "unresolved::foreign"))
 }
+
+func TestNeluaArrayElementTypes(t *testing.T) {
+	res, err := NewNeluaExtractor().Extract("arrays.nelua", []byte(`local Store = @record{
+  points: array(Position, 4),
+  entries: array(*Position, Capacity),
+  fixed: [Capacity]Position,
+  nested: array([Capacity]Position)
+}
+local function build(items: array(Position, Capacity)): array(Position, 3) end
+`))
+	require.NoError(t, err)
+	for _, name := range []string{"Store.points", "Store.entries", "Store.fixed", "Store.nested", "build"} {
+		id := "arrays.nelua::" + name
+		assert.True(t, hasEdgeBetween(res.Edges, graph.EdgeTypedAs, id, "unresolved::Position"), name)
+		assert.False(t, hasEdgeBetween(res.Edges, graph.EdgeTypedAs, id, "unresolved::Capacity"), name)
+	}
+	assert.True(t, hasEdgeBetween(res.Edges, graph.EdgeReferences, "arrays.nelua::build", "unresolved::Position"))
+}
+
+func TestNeluaBoundFunctionExtents(t *testing.T) {
+	src := `local f, g = function()
+    first()
+end, function(x: integer)
+    second(x)
+end
+M.run, M.stop = fn(x) => run(x), fn() => stop()
+`
+	res, err := NewNeluaExtractor().Extract("pairs.nelua", []byte(src))
+	require.NoError(t, err)
+	nodes := nodesByID(res.Nodes)
+	for _, tc := range []struct {
+		name, header, call                         string
+		startLine, startColumn, endLine, endColumn int
+	}{
+		{"f", "local f = function()", "first", 1, 13, 3, 3},
+		{"g", "local g = function(x: integer)", "second", 3, 5, 5, 3},
+		{"M.run", "M.run = fn(x)", "run", 6, 16, 6, 31},
+		{"M.stop", "M.stop = fn()", "stop", 6, 33, 6, 47},
+	} {
+		fn := nodes["pairs.nelua::"+tc.name]
+		require.NotNil(t, fn, tc.name)
+		assert.Equal(t, tc.header, fn.Meta["signature"], tc.name)
+		assert.Equal(t, []int{tc.startLine, tc.startColumn, tc.endLine, tc.endColumn},
+			[]int{fn.StartLine, fn.StartColumn, fn.EndLine, fn.EndColumn}, tc.name)
+		assert.True(t, hasEdgeBetween(res.Edges, graph.EdgeCalls, fn.ID, "unresolved::"+tc.call), tc.name)
+	}
+}
+
+func TestNeluaRequireEscapes(t *testing.T) {
+	src := `require "core\x2estate"
+require 'mod\046peer'
+require "modules\u{2e}math"
+require "foo\z
+  .bar"
+require [=[raw\x2etext]=]
+require "bad\400"
+require "bad\xZ1"
+require "bad\u{}"
+require "bad\q"
+require "bad\0path"
+`
+	res, err := NewNeluaExtractor().Extract("app.nelua", []byte(src))
+	require.NoError(t, err)
+	var imports []string
+	for _, edge := range edgesOfKind(res.Edges, graph.EdgeImports) {
+		imports = append(imports, edge.To)
+	}
+	assert.Equal(t, []string{
+		"unresolved::import::core.state", "unresolved::import::mod.peer",
+		"unresolved::import::modules.math", "unresolved::import::foo.bar",
+		`unresolved::import::raw\x2etext`,
+	}, imports)
+}
+
+func TestNeluaModuleString(t *testing.T) {
+	for _, tc := range []struct{ literal, want string }{
+		{`a\\b\'\"`, `a\b'"`}, {`a\x2eb`, "a.b"}, {`\65\066c`, "ABc"},
+		{`a\u{3c0}`, "aπ"}, {"a\\z \t\r\nb", "ab"}, {"a\\\r\nb", "a\nb"},
+		{`a\q`, ""}, {`\256`, ""}, {`\u{d800}`, ""}, {`\u{110000}`, ""},
+		{`a\x0`, ""}, {`bad\`, ""}, {"a\x00b", ""},
+	} {
+		assert.Equal(t, tc.want, neluaModuleString(tc.literal), "%q", tc.literal)
+	}
+}

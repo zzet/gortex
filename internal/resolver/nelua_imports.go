@@ -28,7 +28,8 @@ func (r *Resolver) indexNeluaModule(file graph.FileNodeIdentity) {
 // relative specifier names one location. For a project-specific library
 // root, accept only a unique suffix without executing compiler settings.
 func (r *Resolver) resolveNeluaRequire(from, repo, spec string) string {
-	if spec == "" || path.IsAbs(spec) {
+	spec = strings.ReplaceAll(spec, "\\", "/")
+	if spec == "" || path.IsAbs(spec) || (len(spec) > 1 && spec[1] == ':') {
 		return ""
 	}
 	prefix := ""
@@ -36,9 +37,20 @@ func (r *Resolver) resolveNeluaRequire(from, repo, spec string) string {
 		prefix = repo + "/"
 	}
 	mod := strings.TrimSuffix(spec, ".nelua")
-	relative := strings.HasPrefix(mod, "./") || strings.HasPrefix(mod, "../")
+	relative := strings.HasPrefix(mod, ".")
 	if relative {
-		mod = path.Join(path.Dir(strings.TrimPrefix(from, prefix)), mod)
+		file := strings.TrimPrefix(from, prefix)
+		if !strings.HasPrefix(mod, "./") && !strings.HasPrefix(mod, "../") {
+			// Nelua's fs.reqrelpath treats .peer as a sibling and each
+			// additional leading dot as one directory up.
+			rest := strings.TrimLeft(mod, ".")
+			up := len(mod) - len(rest) - 1
+			if rest == "" || rest[0] == '/' || up > strings.Count(file, "/") {
+				return ""
+			}
+			mod = strings.Repeat("../", up) + strings.ReplaceAll(rest, ".", "/")
+		}
+		mod = path.Join(path.Dir(file), mod)
 	} else if !strings.Contains(mod, "/") {
 		mod = strings.ReplaceAll(mod, ".", "/")
 	}
@@ -56,19 +68,25 @@ func (r *Resolver) resolveNeluaRequire(from, repo, spec string) string {
 	if relative {
 		return ""
 	}
+	// Compare all inferred library roots across both filename templates.
+	// The direct module wins over its init file only within the same root.
+	var root, match string
 	for _, candidate := range candidates {
-		match := ""
+		suffix := "/" + candidate
 		for _, file := range r.neluaByBase[path.Base(candidate)] {
-			if file.RepoPrefix == repo && strings.HasSuffix(file.FilePath, "/"+candidate) {
-				if match != "" && match != file.ID {
-					return ""
-				}
-				match = file.ID
+			if file.RepoPrefix != repo {
+				continue
+			}
+			dir, ok := strings.CutSuffix(file.FilePath, suffix)
+			if !ok {
+				continue
+			}
+			if match == "" {
+				root, match = dir, file.ID
+			} else if dir != root {
+				return ""
 			}
 		}
-		if match != "" {
-			return match
-		}
 	}
-	return ""
+	return match
 }
