@@ -19,6 +19,21 @@ type RefViewPointer struct {
 	LastSelected int64
 }
 
+func refViewGenerationParams(ids []int64, tail ...any) (string, []any, error) {
+	if len(ids) > maxViewGenerationListing {
+		return "", nil, fmt.Errorf("%w: generation_ids count %d exceeds %d",
+			ErrCatalogInvalidValue, len(ids), maxViewGenerationListing)
+	}
+	args := make([]any, len(ids), len(ids)+len(tail))
+	for i, id := range ids {
+		if id <= 0 {
+			return "", nil, fmt.Errorf("%w: generation_id %d", ErrCatalogInvalidValue, id)
+		}
+		args[i] = id
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", len(ids)), ","), append(args, tail...), nil
+}
+
 // ListRefViewPointersByGenerations returns the active ref-view pointer for each
 // positive generationID in one bounded readPool() query (at most
 // maxViewGenerationListing IDs). If multiple views ever name one generation,
@@ -30,17 +45,9 @@ func (c *Catalog) ListRefViewPointersByGenerations(
 	if len(generationIDs) == 0 {
 		return nil, nil
 	}
-	if len(generationIDs) > maxViewGenerationListing {
-		return nil, fmt.Errorf("%w: generation_ids count %d exceeds %d",
-			ErrCatalogInvalidValue, len(generationIDs), maxViewGenerationListing)
-	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(generationIDs)), ",")
-	args := make([]any, len(generationIDs))
-	for i, id := range generationIDs {
-		if id <= 0 {
-			return nil, fmt.Errorf("%w: generation_id %d", ErrCatalogInvalidValue, id)
-		}
-		args[i] = id
+	placeholders, args, err := refViewGenerationParams(generationIDs)
+	if err != nil {
+		return nil, err
 	}
 	rows, err := c.store.readPool().QueryContext(ctx, `
 SELECT ref_view_id, active_generation_id, route_epoch, last_selected
@@ -85,23 +92,75 @@ type ReleaseRefViewGenerationOutcome struct {
 	Disposition RefViewGenerationDisposition
 }
 
-// The last consumer is checked after the selector or child is detached, in
-// the same writer transaction. Only recovery needs to fence the gap between
-// publishing a ready payload and adopting it under a live build claim.
-// The literal state and CROSS JOIN drive the probe from the small partial
+// A live build can still adopt a ready payload or use it as its base. The
+// literal state and CROSS JOIN drive the probe from the small partial
 // ref_view_builds_single_inflight index before seeking selector rows.
-const supersedeRefViewSQL = `
-UPDATE view_generations SET state = ?
- WHERE generation_id = ? AND owner_kind = ? AND state = ?
-   AND NOT (` + viewGenerationReferencedSQL + `)
-   AND (? = 0 OR NOT EXISTS (
+const refViewBuildGuardSQL = `(? = 0 OR NOT EXISTS (
        SELECT 1 FROM ref_view_builds b
        CROSS JOIN ref_views rv ON rv.ref_view_id = b.ref_view_id
         WHERE b.state = 'building' AND b.last_progress >= ?
-          AND (b.base_generation_id = view_generations.generation_id OR
-               (rv.graph_id = view_generations.graph_id AND b.desired_tree = view_generations.tree_oid
-                AND COALESCE(b.base_generation_id, 0) = COALESCE(view_generations.base_generation_id, 0)))
+          AND (b.base_generation_id = %[1]s.generation_id OR
+               (rv.graph_id = %[1]s.graph_id AND b.desired_tree = %[1]s.tree_oid
+                AND COALESCE(b.base_generation_id, 0) = COALESCE(%[1]s.base_generation_id, 0)))
    ))`
+
+// The last consumer is checked after the selector or child is detached, in
+// the same writer transaction. Only recovery passes a nonzero build cutoff.
+var supersedeRefViewSQL = `
+UPDATE view_generations SET state = ?
+ WHERE generation_id = ? AND owner_kind = ? AND state = ?
+   AND NOT (` + viewGenerationReferencedSQL + `)
+   AND ` + fmt.Sprintf(refViewBuildGuardSQL, "view_generations")
+
+// Qualify the outer row so the child lookup cannot bind to its own ID.
+var unheldRefViewGuardSQL = `
+   AND candidate.owner_kind = ? AND candidate.state IN (?, ?)
+   AND NOT (` + fmt.Sprintf(viewGenerationReferencedSQLTemplate, "candidate.generation_id") + `)
+   AND (candidate.state = ? OR ` + fmt.Sprintf(refViewBuildGuardSQL, "candidate") + `)`
+
+func unheldRefViewGenerationsQuery(ids []int64, activeBuildSince int64) (string, []any, error) {
+	placeholders, args, err := refViewGenerationParams(ids,
+		refViewGenerationOwnerKind, string(ViewGenerationReady), string(ViewGenerationSuperseded),
+		string(ViewGenerationSuperseded), activeBuildSince, activeBuildSince)
+	if err != nil {
+		return "", nil, err
+	}
+	return `SELECT candidate.generation_id FROM view_generations candidate
+ WHERE candidate.generation_id IN (` + placeholders + `)` + unheldRefViewGuardSQL, args, nil
+}
+
+// UnheldRefViewGenerations filters one page of unpointed candidates to ready
+// or superseded ref payloads without durable holders. Ready payloads also
+// respect the live-build cutoff (zero disables it). This read is advisory:
+// supersession and retirement must still recheck in their writer transactions.
+func (c *Catalog) UnheldRefViewGenerations(
+	ctx context.Context, ids []int64, activeBuildSince int64,
+) (map[int64]bool, error) {
+	if activeBuildSince < 0 {
+		return nil, fmt.Errorf("%w: build_since %d", ErrCatalogInvalidValue, activeBuildSince)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	query, args, err := unheldRefViewGenerationsQuery(ids, activeBuildSince)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := c.store.readPool().QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	unheld := make(map[int64]bool)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		unheld[id] = true
+	}
+	return unheld, rows.Err()
+}
 
 // Child deletion needs only the transition bit, not the reason a base stayed.
 func (c *Catalog) supersedeUnreferencedRefViewGenerationTx(
@@ -156,12 +215,16 @@ func (c *Catalog) displaceRefViewGenerationTx(
 	return RefViewGenerationDispositionNone, false, nil
 }
 
-// Record only committed outcomes. A retention-bound handoff counts as an
-// eviction rather than a displacement, but either path can encounter a hold.
-func recordRefViewDisplacementOutcome(disposition RefViewGenerationDisposition, transitioned, countDisplaced bool) {
+func recordRefViewSuperseded(transitioned bool) {
 	if transitioned {
 		viewmetrics.Count(viewmetrics.GenerationSupersededTotal, viewmetrics.OwnerRefView)
 	}
+}
+
+// Only committed selector changes count. A retention-bound detach is an
+// eviction rather than a displacement, but either path can leave a hold.
+func recordRefViewDisplacementOutcome(disposition RefViewGenerationDisposition, transitioned, countDisplaced bool) {
+	recordRefViewSuperseded(transitioned)
 	switch disposition {
 	case RefViewGenerationDispositionSuperseded:
 		if countDisplaced {
@@ -273,6 +336,6 @@ func (c *Catalog) MarkUnreferencedRefViewGenerationSuperseded(
 	if err != nil {
 		return RefViewGenerationDispositionNone, err
 	}
-	recordRefViewDisplacementOutcome(disposition, transitioned, true)
+	recordRefViewSuperseded(transitioned)
 	return disposition, nil
 }

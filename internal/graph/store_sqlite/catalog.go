@@ -2247,27 +2247,30 @@ func (c *Catalog) ViewGenerationReferences(
 	return refs, err
 }
 
-// viewGenerationReferencedSQL is the reference guard DeleteViewGeneration
-// enforces inside its own transaction.
-const viewGenerationReferencedSQL = `
-SELECT EXISTS(SELECT 1 FROM checkout_routes WHERE commit_generation_id = ? OR dirty_generation_id = ?)
-    OR EXISTS(SELECT 1 FROM ref_views WHERE active_generation_id = ?)
-    OR EXISTS(SELECT 1 FROM view_generations WHERE base_generation_id = ?)
-    OR EXISTS(SELECT 1 FROM dedicated_graphs WHERE active_generation_id = ?)
+// The delete guard and the read-pool probe differ only in how they name
+// the generation: seven bound IDs for a single row, or the outer query's
+// generation_id for a batch. Expand only these fixed SQL expressions at init.
+const viewGenerationReferencedSQLTemplate = `
+SELECT EXISTS(SELECT 1 FROM checkout_routes WHERE commit_generation_id = %[1]s OR dirty_generation_id = %[1]s)
+    OR EXISTS(SELECT 1 FROM ref_views WHERE active_generation_id = %[1]s)
+    OR EXISTS(SELECT 1 FROM view_generations WHERE base_generation_id = %[1]s)
+    OR EXISTS(SELECT 1 FROM dedicated_graphs WHERE active_generation_id = %[1]s)
     OR EXISTS(SELECT 1 FROM dedicated_base_publications
-              WHERE generation_id = ? AND attempt_state IN ('building', 'ready', 'adopted'))
+              WHERE generation_id = %[1]s AND attempt_state IN ('building', 'ready', 'adopted'))
     OR ` + contractAttachmentReferenceSQL
+
+var viewGenerationReferencedSQL = fmt.Sprintf(viewGenerationReferencedSQLTemplate, "?")
 
 // viewGenerationReferencesSQL is the same guard with its clauses kept apart,
 // so one round trip answers both "is it referenced" and "by what".
-const viewGenerationReferencesSQL = `
+var viewGenerationReferencesSQL = `
 SELECT EXISTS(SELECT 1 FROM checkout_routes WHERE commit_generation_id = ? OR dirty_generation_id = ?),
        EXISTS(SELECT 1 FROM ref_views WHERE active_generation_id = ?),
        EXISTS(SELECT 1 FROM view_generations WHERE base_generation_id = ?),
        EXISTS(SELECT 1 FROM dedicated_graphs WHERE active_generation_id = ?),
        EXISTS(SELECT 1 FROM dedicated_base_publications
                WHERE generation_id = ? AND attempt_state IN ('building', 'ready', 'adopted')),
-       ` + contractAttachmentReferenceSQL
+       ` + fmt.Sprintf(contractAttachmentReferenceSQL, "?")
 
 // DeleteViewGeneration removes a generation nothing points at. SQLite's own
 // foreign keys already refuse a delete under a route, a ref view, or another
@@ -2333,9 +2336,7 @@ func (c *Catalog) deleteViewGeneration(ctx context.Context, generationID int64) 
 	if err != nil {
 		return 0, false, err
 	}
-	if baseSuperseded {
-		recordRefViewDisplacementOutcome(RefViewGenerationDispositionSuperseded, true, true)
-	}
+	recordRefViewSuperseded(baseSuperseded)
 	return base, baseSuperseded, nil
 }
 

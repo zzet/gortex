@@ -245,11 +245,13 @@ const (
 	// RefViewSelectionTotal counts ref-view selections by what serving the
 	// selector took.
 	RefViewSelectionTotal = "views_ref_view_selection_total"
-	// RefViewEvictedTotal counts ref-view generations the retention bounds
-	// collected, by which bound decided it.
+	// RefViewEvictedTotal counts bound-driven evictions by reason. Detaching a
+	// selector counts even if its payload survives; without a selector, count
+	// the generation when it is retired or queued for retirement.
 	RefViewEvictedTotal = "views_ref_view_evicted_total"
-	// RefViewDisplacementTotal separates retirement handoffs from payloads
-	// still held by another consumer. GenerationRetiredTotal counts deletion.
+	// RefViewDisplacementTotal counts selector moves that displace a payload
+	// and moves or detachments that leave it held by another reference.
+	// Recovery and child deletion are not selector events.
 	RefViewDisplacementTotal = "views_ref_view_displacement_total"
 
 	// MaterializationTotal counts attempts to turn a route or a ref-view
@@ -760,7 +762,7 @@ const (
 	RefViewFailed    = "failed"
 )
 
-// Ref-view disposition after a reference is lost or an orphan is found.
+// Ref-view payload disposition after a selector moves or is detached.
 const (
 	RefViewDisplaced       = "displaced"
 	RefViewHeldByReference = "held_by_reference"

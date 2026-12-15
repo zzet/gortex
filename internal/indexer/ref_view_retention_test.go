@@ -1361,10 +1361,11 @@ func TestRefViewDisplacementReaderLeaseOnlyAndReSelectionRace(t *testing.T) {
 		f.now = f.now.Add(refViewBuildLiveness)
 		f.lifecycle.queueRefViewRetirements(t.Context())
 		requireGenerationStateWithPayload(t, f.store, id, store_sqlite.ViewGenerationReady)
-		require.EqualValues(t, 1, counterDeltaKey(before, viewmetrics.Read(), heldKey))
+		require.Zero(t, counterDeltaKey(before, viewmetrics.Read(), heldKey), "a recovery probe is not a selector hold")
 		f.now = f.now.Add(time.Second)
 		f.lifecycle.queueRefViewRetirements(t.Context())
 		requireGenerationStateWithPayload(t, f.store, id, store_sqlite.ViewGenerationSuperseded)
+		require.Zero(t, counterDeltaKey(before, viewmetrics.Read(), displacedKey), "orphan recovery is not displacement")
 		drainDisplacedRef(t, f.lifecycle, id)
 	})
 	t.Run("selection before release and after fence", func(t *testing.T) {

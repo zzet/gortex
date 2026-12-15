@@ -14,6 +14,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // catalogTables is every table the checkout-lifecycle control plane owns. The
@@ -1100,13 +1101,106 @@ func TestRefViewDisplacementRechecksContractAttachment(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, payload.SetProducerState(ProducerCompleteness{Producer: "graph.contracts", State: ProducerStateComplete}))
 	require.NoError(t, h.PublishContractAttachmentContext(ctx, state, attachmentFor(state, id), nil, 1))
-	disposition, err := s.Catalog().MarkUnreferencedRefViewGenerationSuperseded(ctx, id, 1)
-	require.NoError(t, err)
-	require.Equal(t, RefViewGenerationDispositionHeldByReference, disposition)
+	catalog := s.Catalog()
+	assertHeld := func() {
+		t.Helper()
+		unheld, err := catalog.UnheldRefViewGenerations(ctx, []int64{id}, 1)
+		require.NoError(t, err)
+		require.Empty(t, unheld)
+		disposition, err := catalog.MarkUnreferencedRefViewGenerationSuperseded(ctx, id, 1)
+		require.NoError(t, err)
+		require.Equal(t, RefViewGenerationDispositionHeldByReference, disposition)
+	}
+	assertHeld()
+
+	// Retire the current input while another core still needs its previous
+	// snapshot. The attachment row alone is not a hold once both are gone.
+	next := reservedGeneration(t, s, "next-core")
+	n := s.AtGeneration(next)
+	require.NoError(t, n.SetContractInputStateWithWorkContext(ctx, nil, state, nil))
+	require.NoError(t, n.SetContractInputStateWithWorkContext(ctx, &state, attachmentState("next"), nil))
+	publishContractCoreForTest(t, s, next)
 	require.NoError(t, s.RetirePayloadGeneration(ctx, core, nil))
-	disposition, err = s.Catalog().MarkUnreferencedRefViewGenerationSuperseded(ctx, id, 1)
+	assertHeld()
+	require.NoError(t, s.RetirePayloadGeneration(ctx, next, nil))
+	unheld, err := catalog.UnheldRefViewGenerations(ctx, []int64{id}, 1)
+	require.NoError(t, err)
+	require.True(t, unheld[id])
+	disposition, err := catalog.MarkUnreferencedRefViewGenerationSuperseded(ctx, id, 1)
 	require.NoError(t, err)
 	require.Equal(t, RefViewGenerationDispositionSuperseded, disposition)
+}
+
+func TestCatalogUnheldRefViewGenerationsRechecksHolders(t *testing.T) {
+	ctx := t.Context()
+	c := openCatalogStore(t).Catalog()
+	view := seedRefView(t, c, "moving", "graph")
+	create := func(tree string, state ViewGenerationState, base int64) int64 {
+		t.Helper()
+		id, err := c.CreateViewGeneration(ctx, ViewGeneration{
+			OwnerKind: refViewGenerationOwnerKind, GraphID: view.GraphID, GenerationKind: "commit",
+			TreeOID: tree, BaseGenerationID: base, State: state,
+		})
+		require.NoError(t, err)
+		return id
+	}
+	parent := create("parent", ViewGenerationReady, 0)
+	selected := create("selected", ViewGenerationReady, 0)
+	base := create("base", ViewGenerationReady, 0)
+	published := create("published", ViewGenerationReady, 0)
+	older := create("published", ViewGenerationSuperseded, 0)
+	building := create("building", ViewGenerationBuilding, 0)
+	other := seedBuildingGeneration(t, c, view.GraphID)
+	require.NoError(t, c.PublishViewGeneration(ctx, other, 100))
+	ids := []int64{parent, selected, base, published, older, building, other}
+	assertUnheld := func(cutoff int64, want map[int64]bool) {
+		t.Helper()
+		got, err := c.UnheldRefViewGenerations(ctx, ids, cutoff)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	assertUnheld(100, map[int64]bool{parent: true, selected: true, base: true, published: true, older: true})
+
+	// All of these holders arrive after the positive read. The writer must
+	// still refuse supersession, including at the inclusive liveness cutoff.
+	child := create("child", ViewGenerationReady, parent)
+	_, err := c.AdoptRefViewGeneration(ctx, catalogAdmissionAdoptionRequest(view, selected))
+	require.NoError(t, err)
+	for _, build := range []RefViewBuild{
+		{BuildID: "target", DesiredTree: "published"},
+		{BuildID: "base", DesiredTree: "other", BaseGenerationID: base},
+	} {
+		build.RefViewID, build.BuildToken, build.BuildFingerprint = view.RefViewID, build.BuildID, "fp"
+		build.State, build.LastProgress = ViewGenerationBuilding, 100
+		_, err := c.ClaimRefViewBuild(ctx, build, 0)
+		require.NoError(t, err)
+	}
+	before := viewmetrics.Read().Counters
+	assertUnheld(100, map[int64]bool{older: true}) // The claim cannot adopt a superseded generation.
+	for _, id := range []int64{parent, selected, base, published} {
+		disposition, err := c.MarkUnreferencedRefViewGenerationSuperseded(ctx, id, 100)
+		require.NoError(t, err)
+		require.Equal(t, RefViewGenerationDispositionHeldByReference, disposition, "generation %d", id)
+	}
+	require.NoError(t, c.SetViewGenerationState(ctx, selected, ViewGenerationSuperseded, ViewGenerationReady))
+	require.ErrorIs(t, c.BeginViewGenerationRetirement(ctx, selected), ErrCatalogGenerationReferenced)
+	require.NoError(t, c.DeleteViewGeneration(ctx, child))
+	assertUnheld(100, map[int64]bool{parent: true, older: true})
+	withoutClaims := map[int64]bool{parent: true, base: true, published: true, older: true}
+	assertUnheld(101, withoutClaims)
+	assertUnheld(0, withoutClaims)
+	disposition, err := c.MarkUnreferencedRefViewGenerationSuperseded(ctx, published, 101)
+	require.NoError(t, err)
+	require.Equal(t, RefViewGenerationDispositionSuperseded, disposition)
+
+	// Child release and recovery are two transitions, not selector events.
+	after := viewmetrics.Read().Counters
+	for _, outcome := range []string{viewmetrics.RefViewDisplaced, viewmetrics.RefViewHeldByReference} {
+		key := viewmetrics.RefViewDisplacementTotal + "{outcome=" + outcome + "}"
+		require.Equal(t, before[key], after[key], key)
+	}
+	key := viewmetrics.GenerationSupersededTotal + "{owner=" + viewmetrics.OwnerRefView + "}"
+	require.Equal(t, before[key]+2, after[key], key)
 }
 
 func TestCatalogRefAdmissionAdoptClosingGraphs(t *testing.T) {
@@ -1138,6 +1232,38 @@ func TestRefViewBuildActiveProbeRidesPartialIndex(t *testing.T) {
 	if builds < 0 || strings.Index(plan, "SEARCH rv ") < builds {
 		t.Fatalf("expected the in-flight partial index driving ref-view lookups:\n%s", plan)
 	}
+}
+
+func TestCatalogUnheldRefViewGenerationsBoundedProbe(t *testing.T) {
+	s := openCatalogStore(t)
+	c := s.Catalog()
+	ids := make([]int64, maxViewGenerationListing)
+	for i := range ids {
+		ids[i] = int64(i + 1)
+	}
+	query, args, err := unheldRefViewGenerationsQuery(ids, 1)
+	require.NoError(t, err)
+	plan := sqliteExplainPlan(t, s.readPool(), query, args...)
+	require.Contains(t, plan, "SEARCH candidate USING INTEGER PRIMARY KEY")
+	for _, index := range []string{
+		"view_generations_by_base", "ref_views_by_active_generation",
+		"contract_attachment_payload", "ref_view_builds_single_inflight",
+	} {
+		require.Contains(t, plan, index)
+	}
+	require.Greater(t, strings.Index(plan, "SEARCH rv "), strings.Index(plan, "ref_view_builds_single_inflight"), plan)
+
+	ctx := t.Context()
+	_, err = c.UnheldRefViewGenerations(ctx, append(ids, maxViewGenerationListing+1), 1)
+	require.ErrorIs(t, err, ErrCatalogInvalidValue)
+	_, err = c.UnheldRefViewGenerations(ctx, []int64{1, 0}, 1)
+	require.ErrorIs(t, err, ErrCatalogInvalidValue)
+	_, err = c.UnheldRefViewGenerations(ctx, ids, -1)
+	require.ErrorIs(t, err, ErrCatalogInvalidValue)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = c.UnheldRefViewGenerations(canceled, ids, 1)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 // TestCatalogRefViewAdoptionRevalidates proves the publish-side compare-and-

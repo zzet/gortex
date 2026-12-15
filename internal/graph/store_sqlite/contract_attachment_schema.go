@@ -54,7 +54,7 @@ func createContractAttachmentTables(tx *sql.Tx) error {
 // Historical attachments remain referenced while any core generation retains
 // their input identity, or debt rows retain exact acknowledged old scopes.
 const contractAttachmentReferenceSQL = `EXISTS(SELECT 1 FROM contract_attachments a
- WHERE a.payload_generation=? AND (
+ WHERE a.payload_generation=%[1]s AND (
  EXISTS(SELECT 1 FROM generation_contract_input_state i WHERE i.repo_prefix=a.repo_prefix AND i.checkout_id=a.checkout_id AND ((i.input_version=a.input_version AND i.input_fingerprint=a.input_fingerprint) OR (i.previous_input_version=a.input_version AND i.previous_input_fingerprint=a.input_fingerprint)))
  OR (EXISTS(SELECT 1 FROM contract_attachment_inputs x WHERE x.repo_prefix=a.repo_prefix AND x.checkout_id=a.checkout_id AND x.input_version=a.input_version AND x.input_fingerprint=a.input_fingerprint AND x.source_found=1 AND x.source_effective=1)
  AND NOT EXISTS(SELECT 1 FROM contract_attachment_inputs x WHERE x.repo_prefix=a.repo_prefix AND x.checkout_id=a.checkout_id AND x.input_version=a.input_version AND x.input_fingerprint=a.input_fingerprint AND x.source_found=1 AND x.source_effective=1 AND NOT EXISTS(SELECT 1 FROM generation_contract_input_state i WHERE i.repo_prefix=x.source_repo AND ((i.input_version=x.source_version AND i.input_fingerprint=x.source_fingerprint) OR (i.previous_input_version=x.source_version AND i.previous_input_fingerprint=x.source_fingerprint)))))
