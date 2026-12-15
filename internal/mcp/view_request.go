@@ -2670,12 +2670,12 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 	s.markBaseCorpusChange(view)
 	fields := viewRiderFields(view)
 	res = mergeFreshnessResultMeta(res, fields)
-	if view.checkoutRouteBehind {
-		res = renderFreshnessLine(res, fields)
-	}
 	text, ok := singleTextContent(res)
 	if !ok || text == "" {
 		return res
+	}
+	if view.checkoutRouteBehind && !json.Valid([]byte(text)) {
+		return renderFreshnessLine(res, fields)
 	}
 	if body, isGCX := injectGCXHeaderMeta(text, fields); isGCX {
 		return rebuildTextResult(res, body)

@@ -359,6 +359,7 @@ func TestLinkedPendingGraphReadRequiresProjectionBindingForExactness(t *testing.
 	requireWithdrawnTreeAnswer(t, f, "search_symbols", projected)
 	require.False(t, projected.IsError, viewResultText(t, projected))
 	require.Contains(t, viewResultText(t, projected), linkedPendingID)
+	require.Equal(t, true, resultFreshness(t, projected)["exact"])
 
 	strict := guardE2ECall(t, f.srv, reader, 11, "search_symbols", map[string]any{
 		"query": "LifecycleBlocked", "debug": true, "format": "json", "require_exact": true,
@@ -404,5 +405,7 @@ func TestLinkedPendingSearchReportsPendingWhenProjectionRetiresBeforeBinding(t *
 	require.Equal(t, "worktree:"+f.checkoutID, rider["actual_view"])
 	require.Equal(t, false, rider["exact"], "the withdrawn search no longer has the acknowledged projection")
 	require.Equal(t, "pending", rider["graph_freshness"])
+	require.Equal(t, "pending", resultFreshness(t, res)["graph_freshness"],
+		"the registered JSON read must keep its pending state in the body")
 	f.awaitMutation(t, f.worktree, edit.written)
 }

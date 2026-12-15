@@ -194,5 +194,12 @@ func TestBehindWorktreeRiderKeepsJSONBody(t *testing.T) {
 	require.Equal(t, false, freshness["exact"])
 	require.Equal(t, "pending", freshness["graph_freshness"])
 	require.Equal(t, "declarations", freshness["freshness_scope"])
-	require.Equal(t, freshness, metaFreshness(t, reply))
+	envelope := metaFreshness(t, reply)
+	require.Equal(t, freshness["exact"], envelope["exact"])
+	require.Equal(t, freshness["graph_freshness"], envelope["graph_freshness"])
+	require.Equal(t, freshness["freshness_scope"], envelope["freshness_scope"])
+
+	text := (&Server{}).attachViewRider(ctx, mcplib.NewToolResultText("search matched one symbol"))
+	require.Equal(t, "declarations: pending (0 files)\nsearch matched one symbol", viewResultText(t, text))
+	require.Equal(t, "pending", metaFreshness(t, text)["graph_freshness"])
 }

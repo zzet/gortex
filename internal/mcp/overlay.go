@@ -488,7 +488,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// exact:false + a fallback_reason to a caller that had asked never to
 		// receive one. See refuseWithdrawnExactness.
 		if hErr == nil {
-			s.markWorktreeRouteBehind(ctx, view)
+			s.markWorktreeRouteBehind(ctx, req.Params.Name, view)
 			if refused := s.refuseWithdrawnExactness(req.Params.Name, requireExactView, view); refused != nil {
 				noteFreshSymbolWithdrawal(ctx, view, res)
 				// A late refusal is still a call that RAN, unlike every other
