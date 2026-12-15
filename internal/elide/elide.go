@@ -35,6 +35,7 @@ import (
 	csharplang "github.com/zzet/gortex/internal/parser/tsitter/csharp"
 	elixirlang "github.com/zzet/gortex/internal/parser/tsitter/elixir"
 	golang "github.com/zzet/gortex/internal/parser/tsitter/golang"
+	imbalang "github.com/zzet/gortex/internal/parser/tsitter/imba"
 	javalang "github.com/zzet/gortex/internal/parser/tsitter/java"
 	jslang "github.com/zzet/gortex/internal/parser/tsitter/javascript"
 	kotlinlang "github.com/zzet/gortex/internal/parser/tsitter/kotlin"
@@ -204,6 +205,7 @@ const (
 	stubBrace  stubStyle = iota // { /* N lines elided */ }
 	stubPython                  // ...  # N lines elided
 	stubRuby                    // # N lines elided
+	stubImba                    // # N lines elided
 	stubElixir                  // # N lines elided  (between `do` and `end`)
 )
 
@@ -394,6 +396,12 @@ func initSpecs() {
 			),
 			findBody: fieldFinder("body", "statement_block"),
 			style:    stubBrace,
+		},
+		"imba": {
+			grammarFn: imbalang.GetLanguage,
+			parents:   parents("function_declaration", "method_definition", "getter", "setter", "arrow_function"),
+			findBody:  fieldFinder("body", "statement_block"),
+			style:     stubImba,
 		},
 		"javascript": {
 			grammarFn: jslang.GetLanguage,
@@ -759,7 +767,7 @@ func collectRanges(root *sitter.Node, spec *languageSpec, src []byte, opts Optio
 func omitMarker(style stubStyle, name string) string {
 	prefix := "//"
 	switch style {
-	case stubPython, stubRuby, stubElixir:
+	case stubPython, stubRuby, stubElixir, stubImba:
 		prefix = "#"
 	}
 	if name == "" {
@@ -784,6 +792,10 @@ func renderStub(style stubStyle, body *sitter.Node, src []byte) (string, int) {
 		// we emit only the ellipsis stub.
 		lines := max(endRow-startRow+1, 1)
 		return fmt.Sprintf("...  # %d lines elided", lines), lines
+	case stubImba:
+		// Imba's statement_block includes the newline and first indent.
+		lines := max(endRow-startRow, 1)
+		return fmt.Sprintf(" # %d lines elided", lines), lines
 	case stubRuby:
 		// body_statement byte range is the inner statements; the
 		// surrounding `def name`/`end` keywords stay verbatim. The

@@ -34,11 +34,11 @@ func (cr *CrossRepoResolver) SetPathAliasResolver(fn PathAliasResolver) { cr.pat
 // specifier may carry on disk, probed in order. The stem (no extension)
 // is also probed as a directory whose entry point is `index.<ext>`.
 var jsTSImportExts = []string{
-	".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs",
+	".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".imba", ".imba2",
 }
 
 // jsTSEmittedSourceExts maps an EMITTED JavaScript extension a module
-// specifier may carry to the TypeScript source extensions that compile to
+// specifier may carry to the source extensions that compile to
 // it, in TypeScript's own resolution order.
 //
 // Under `moduleResolution: node16` / `nodenext` — mandatory for ESM
@@ -56,13 +56,13 @@ var jsTSImportExts = []string{
 // exists is the better target than a sibling `alpha.d.ts` that carries
 // types but no body. `.d.*` entries stay last for the same reason.
 var jsTSEmittedSourceExts = map[string][]string{
-	".js":  {".ts", ".tsx", ".d.ts"},
+	".js":  {".ts", ".tsx", ".imba", ".imba2", ".d.ts"},
 	".jsx": {".tsx", ".d.ts"},
 	".mjs": {".mts", ".d.mts"},
 	".cjs": {".cts", ".d.cts"},
 }
 
-// EmittedJSSourceExts returns the TypeScript source extensions that compile
+// EmittedJSSourceExts returns the source extensions that compile
 // to the emitted-JavaScript extension ext (".js", ".jsx", ".mjs", ".cjs"),
 // in probe order — nil for anything else. Exported so the query layer's
 // re-export barrel walk expands `nodenext` specifiers exactly the way the
@@ -113,7 +113,7 @@ func jstsImportTargetAndAliasStem(getNode func(string) *graph.Node, pathAlias Pa
 	if !strings.HasPrefix(spec, "./") && !strings.HasPrefix(spec, "../") {
 		alias = graph.JSModuleStem(stem)
 	}
-	file := probeJSTSFile(getNode, stem)
+	file := probeJSTSImportFile(getNode, callerFile, stem)
 	if file == nil {
 		return "", alias
 	}
@@ -180,6 +180,32 @@ func expandJSTSSpecifier(pathAlias PathAliasResolver, callerFile, spec string) s
 	return ""
 }
 
+// probeJSTSImportFile keeps module, symbol and call bindings in sync.
+// Imba projects may ship both the original and its generated JS. Follow
+// an explicit header only to a same-stem sibling, never an arbitrary path.
+func probeJSTSImportFile(getNode func(string) *graph.Node, caller, stem string) *graph.Node {
+	file := probeJSTSFile(getNode, stem)
+	if ext := jsTSExt(caller); file == nil || (ext != ".imba" && ext != ".imba2") {
+		return file
+	}
+	if file.Meta["generated_by"] != "imba" || !strings.HasSuffix(file.ID, ".js") {
+		return file
+	}
+	source, _ := file.Meta["generated_from"].(string)
+	ext := jsTSExt(source)
+	if ext != ".imba" && ext != ".imba2" {
+		return file
+	}
+	sibling := strings.TrimSuffix(file.ID, ".js") + ext
+	if sibling != source && !strings.HasSuffix(sibling, "/"+source) {
+		return file
+	}
+	if original := getNode(sibling); original != nil && original.Kind == graph.KindFile && original.Language == "imba" {
+		return original
+	}
+	return file
+}
+
 // probeJSTSFile returns the indexed KindFile node a specifier stem resolves
 // to — trying an explicit author-written extension first,
 // then each source extension, then a directory `index.<ext>` barrel — or
@@ -205,7 +231,7 @@ func probeJSTSFileBy(isFile func(string) bool, stem string) string {
 	}
 	// An explicit source extension the author wrote (`./auth.js`) is tried
 	// verbatim first, then — when it names an emitted JavaScript file —
-	// against the TypeScript sources that compile to it.
+	// against the TypeScript or Imba sources that compile to it.
 	switch ext := jsTSExt(stem); ext {
 	case ".vue", ".svelte", ".astro":
 		// A single-file component is only ever imported by its full name
@@ -214,7 +240,7 @@ func probeJSTSFileBy(isFile func(string) bool, stem string) string {
 			return stem
 		}
 		return ""
-	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs":
+	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".imba", ".imba2":
 		if isFile(stem) {
 			return stem
 		}
@@ -330,6 +356,7 @@ func jsTSExt(p string) string {
 // isJSTSPath reports whether a file path is a JavaScript / TypeScript
 // source file - the only importers whose specifiers this resolver expands.
 //
+// Imba uses the same module specifiers and can import compiled .js paths.
 // Single-file components (.vue / .svelte / .astro) count too: their <script>
 // block is carved out and parsed by the JS/TS extractor, so the import edges
 // it emits carry the host .vue path as FilePath. Rejecting them here left
@@ -342,7 +369,7 @@ func jsTSExt(p string) string {
 // (internal/graph/store_sqlite/store_ts_alias_state.go).
 func isJSTSPath(p string) bool {
 	switch jsTSExt(p) {
-	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs",
+	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".imba", ".imba2",
 		".vue", ".svelte", ".astro":
 		return true
 	}

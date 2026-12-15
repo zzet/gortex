@@ -9,6 +9,7 @@ import (
 	clang "github.com/zzet/gortex/internal/parser/tsitter/c"
 	cpplang "github.com/zzet/gortex/internal/parser/tsitter/cpp"
 	golang "github.com/zzet/gortex/internal/parser/tsitter/golang"
+	imbalang "github.com/zzet/gortex/internal/parser/tsitter/imba"
 	javalang "github.com/zzet/gortex/internal/parser/tsitter/java"
 	jslang "github.com/zzet/gortex/internal/parser/tsitter/javascript"
 	kotlinlang "github.com/zzet/gortex/internal/parser/tsitter/kotlin"
@@ -286,6 +287,14 @@ func chunkSpecFor(language string) *chunkSpec {
 			grammar:       tsxlang.GetLanguage,
 			findContainer: tsLikeContainer,
 		}
+	case "imba":
+		return &chunkSpec{grammar: imbalang.GetLanguage, findContainer: braceContainer(
+			containerSpec{decl: "function_declaration", body: "statement_block", bodyField: "body"},
+			containerSpec{decl: "method_definition", body: "statement_block", bodyField: "body"},
+			containerSpec{decl: "class_declaration", body: "class_body", bodyField: "body"},
+			containerSpec{decl: "tag_declaration", body: "class_body", bodyField: "body"},
+			containerSpec{decl: "mixin_declaration", body: "class_body", bodyField: "body"},
+		)}
 	case "javascript", "js", "jsx":
 		return &chunkSpec{
 			grammar:       jslang.GetLanguage,

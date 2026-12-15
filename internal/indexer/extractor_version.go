@@ -112,6 +112,8 @@ var extractorSaltExtLang = map[string]string{
 	".pyi":    "python",
 	".js":     "javascript",
 	".jsx":    "javascript",
+	".imba":   "imba",
+	".imba2":  "imba",
 	".mjs":    "javascript",
 	".cjs":    "javascript",
 	".ts":     "typescript",

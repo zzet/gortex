@@ -445,7 +445,7 @@ func JSModuleStem(file string) string {
 		}
 	}
 	switch ext := path.Ext(file); ext {
-	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs":
+	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".imba", ".imba2":
 		return strings.TrimSuffix(file, ext)
 	}
 	return file
