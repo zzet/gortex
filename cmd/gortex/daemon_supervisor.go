@@ -158,6 +158,8 @@ func defaultServiceActive() bool {
 	}
 }
 
+const pinnedServiceRemedy = "if the service points to another binary, update the executable path, reload the service definition and start the new version"
+
 // Read the loaded program because a unit on disk may have changed since the supervisor loaded it.
 func defaultServiceProgram() string {
 	switch runtime.GOOS {
@@ -194,6 +196,12 @@ func serviceRunsCLI() bool {
 func sameServiceBinary(exe, program string) bool {
 	if !filepath.IsAbs(program) {
 		return false
+	}
+	// A copied binary can match byte for byte and still lack execute permission.
+	if runtime.GOOS != "windows" {
+		if _, err := exec.LookPath(program); err != nil {
+			return false
+		}
 	}
 	local, err := os.Stat(exe)
 	if err != nil || !local.Mode().IsRegular() {

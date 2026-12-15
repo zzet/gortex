@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -41,6 +42,9 @@ func TestEnsureDaemonPinnedService(t *testing.T) {
 			}
 			for range 3 {
 				decision, observed, err := ensureDaemonReadyWithError(true)
+				if tc.mismatch && (err == nil || !strings.Contains(err.Error(), "reload the service definition")) {
+					t.Fatalf("missing service update guidance: %v", err)
+				}
 				if decision != daemonReady || observed.mismatch() != tc.mismatch ||
 					errors.Is(err, daemon.ErrProtocolVersionMismatch) != tc.mismatch || (err != nil && !tc.mismatch) {
 					t.Fatalf("decision=%v observed=%+v err=%v", decision, observed, err)
@@ -89,7 +93,12 @@ func TestServiceBinaryIdentity(t *testing.T) {
 	if err := os.Symlink(exe, alias); err == nil && !sameServiceBinary(exe, alias) {
 		t.Fatal("the service symlink points to this binary")
 	}
-	if !strings.Contains(daemonSkewWarning("v0.64.12", "v0.64.13"), "gortex daemon install-service") {
-		t.Fatal("an operator needs the service update command")
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(other, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if sameServiceBinary(exe, other) {
+			t.Fatal("a non-executable copy cannot replace a running service")
+		}
 	}
 }

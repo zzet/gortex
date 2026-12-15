@@ -212,7 +212,7 @@ func daemonSkewWarning(daemonVer, localVer string) string {
 	}
 	switch semver.Compare(d, l) {
 	case -1:
-		return base + " — if the service points to another binary, run 'gortex daemon install-service' with this binary, otherwise run 'gortex daemon restart' to upgrade the daemon"
+		return base + " — " + pinnedServiceRemedy + ". Otherwise run 'gortex daemon restart' to upgrade the daemon"
 	case 1: // daemon newer — this binary is the stale side
 		return base + " — this binary is older than the running daemon — run 'gortex upgrade'"
 	default: // same precedence, different build metadata
