@@ -133,7 +133,8 @@ func (r *unchangedLocalArgumentReplay) bind(stage *incrementalBatchStage, param 
 	if edge == nil {
 		return nil
 	}
-	bound := *edge
-	bound.To = param.ID
+	// The unchanged extraction proves the site, but its raw row lacks the
+	// resolution provenance. Keep the prior complete bound row.
+	bound := *prior
 	return &bound
 }
