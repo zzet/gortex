@@ -12,6 +12,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
@@ -195,4 +196,48 @@ func TestEmbeddedDetectChangesPreservesDirectoryNames(t *testing.T) {
 		require.False(t, res.IsError, toolResultText(res))
 		require.Equal(t, spaced, lifecycleResultPayload(t, res)["repo_root"])
 	}
+}
+
+func TestEmbeddedDetectChangesRejectsForeignGitIndex(t *testing.T) {
+	mainRepo := initReviewDiffGitRepo(t, map[string]string{"base.go": "package demo\n"})
+	tree := filepath.Join(t.TempDir(), "linked")
+	gitInit(t, mainRepo, "worktree", "add", "-b", "feature", tree)
+	tree = resolvePath(t, tree)
+	for root, file := range map[string]string{mainRepo: "main_only.go", tree: "linked_only.go"} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, file), []byte("package demo\n"), 0o644))
+		gitInit(t, root, "add", file)
+	}
+	srv := critiqueTestServer(t)
+	srv.SetEmbeddedIndexRoot(tree)
+	detect := func(t *testing.T) *mcp.CallToolResult {
+		t.Helper()
+		res, err := srv.handleDetectChanges(t.Context(), makeReq("detect_changes", map[string]any{
+			"scope": "staged", "format": "json",
+		}))
+		require.NoError(t, err)
+		return res
+	}
+
+	t.Run("foreign index", func(t *testing.T) {
+		t.Setenv("GIT_INDEX_FILE", filepath.Join(mainRepo, ".git", "index"))
+		res := detect(t)
+		require.True(t, res.IsError)
+		require.Contains(t, toolResultText(res), "GIT_INDEX_FILE")
+		require.NotContains(t, toolResultText(res), "main_only.go")
+	})
+
+	t.Run("matching index", func(t *testing.T) {
+		marker, ok := gitstate.ResolveFamilyDirsFromMarker(tree)
+		if !ok {
+			t.Skip("checkout metadata cannot establish the linked index on this host")
+		}
+		t.Setenv("GIT_INDEX_FILE", filepath.Join(marker.GitDir, "index"))
+		res := detect(t)
+		require.False(t, res.IsError, toolResultText(res))
+		require.Equal(t, []any{"linked_only.go"}, lifecycleResultPayload(t, res)["changed_files"])
+	})
+
+	res := detect(t)
+	require.False(t, res.IsError, toolResultText(res))
+	require.Equal(t, []any{"linked_only.go"}, lifecycleResultPayload(t, res)["changed_files"])
 }

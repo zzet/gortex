@@ -46,7 +46,7 @@ With the opt-in, daemon-unavailable launches—including `gortex mcp --index ...
 
 The embedded server is an agent session like any other MCP client: its working directory is the launch directory when that lies inside the indexed tree, caller-named paths stay confined to the indexed repository, and out-of-repository writes or `track_repository force` are refused. Use the `gortex` CLI against a running daemon for those.
 
-In embedded mode, `gortex mcp --index /path/to/worktree` binds `change(operation:"detect")` to that Git working tree, even if the client starts elsewhere. Omit the repository selector or pass the same absolute root. A different selector or a subdirectory index is refused so Git cannot report changes from another checkout or an enclosing repository.
+In embedded mode, `gortex mcp --index /path/to/worktree` binds `change(operation:"detect")` to that Git working tree, even if the client starts elsewhere. Omit the repository selector or pass the same absolute root. A different selector or a subdirectory index is refused so Git cannot report changes from another checkout or an enclosing repository. If the client inherits `GIT_INDEX_FILE`, detection refuses to run unless it can verify that file is the selected checkout’s own Git index. Unset the variable when launching the client to use the default index.
 
 ## When the daemon is down or restarts
 

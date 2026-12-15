@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -55,6 +56,27 @@ func sameEmbeddedDiffRoot(root, candidate string) bool {
 	}
 	other, err := os.Stat(candidate)
 	return err == nil && os.SameFile(indexed, other)
+}
+
+// An inherited index can redirect a diff even when Git reports the right working tree.
+func embeddedIndexMatches(root string) bool {
+	path, set := os.LookupEnv("GIT_INDEX_FILE")
+	if !set {
+		return true
+	}
+	marker, ok := gitstate.ResolveFamilyDirsFromMarker(root)
+	if !ok || !sameEmbeddedDiffRoot(root, marker.Root) {
+		return false
+	}
+	if !filepath.IsAbs(path) {
+		path = root + string(os.PathSeparator) + path
+	}
+	want, err := os.Stat(filepath.Join(marker.GitDir, "index"))
+	if err != nil || !want.Mode().IsRegular() {
+		return false
+	}
+	actual, err := os.Stat(path)
+	return err == nil && os.SameFile(want, actual)
 }
 
 // detectByDeadlineRunKey marks the full run an answer_deadline call starts,

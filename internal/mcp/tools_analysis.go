@@ -367,6 +367,9 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	}
 	// Check for an enclosing repository only inside the cancellable run.
 	if s.embeddedIndexRoot != "" {
+		if !embeddedIndexMatches(repoRoot) {
+			return mcp.NewToolResultError("GIT_INDEX_FILE must identify the embedded working tree's own index; unset it to use the default"), nil
+		}
 		discoveryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		top, err := analysis.GitDiffRoot(discoveryCtx, repoRoot)
 		cancel()
