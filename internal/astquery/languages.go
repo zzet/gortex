@@ -12,6 +12,7 @@ import (
 	jslang "github.com/zzet/gortex/internal/parser/tsitter/javascript"
 	kotlinlang "github.com/zzet/gortex/internal/parser/tsitter/kotlin"
 	mqllang "github.com/zzet/gortex/internal/parser/tsitter/mql"
+	nelualang "github.com/zzet/gortex/internal/parser/tsitter/nelua"
 	phplang "github.com/zzet/gortex/internal/parser/tsitter/php"
 	pylang "github.com/zzet/gortex/internal/parser/tsitter/python"
 	rubylang "github.com/zzet/gortex/internal/parser/tsitter/ruby"
@@ -33,6 +34,8 @@ import (
 // language here doesn't require touching detectors.go.
 func DefaultLanguageResolver(name string) *sitter.Language {
 	switch name {
+	case "nelua":
+		return nelualang.GetLanguage()
 	case "go":
 		return golang.GetLanguage()
 	case "python":

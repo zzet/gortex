@@ -154,6 +154,7 @@ var extractorSaltExtLang = map[string]string{
 	".m":      "objc",
 	".mm":     "objcpp",
 	".lua":    "lua",
+	".nelua":  "nelua",
 	".dart":   "dart",
 	".ex":     "elixir",
 	".exs":    "elixir",
