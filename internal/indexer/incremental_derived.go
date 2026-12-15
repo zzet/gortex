@@ -424,9 +424,14 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		// survived a structural reparse. Rebind the fresh file-local reads and
 		// external terminals evicted with these files, without a registry run.
 		phase = time.Now()
+		selection := mi.frameworkSynthesizerSelection(scopedPrefixes)
 		report.Framework += resolver.ResolveValueRefsForFilesWithSelection(
 			mi.graph, scopedPrefixes, merged.structuralFiles,
-			mi.frameworkSynthesizerSelection(scopedPrefixes),
+			selection,
+		)
+		report.Framework += resolver.ResolveStoreFactoryCallsForFilesWithSelection(
+			mi.graph, scopedPrefixes, merged.structuralFiles,
+			selection,
 		)
 		report.FrameworkMs += time.Since(phase).Milliseconds()
 		notePassFaults("framework")
