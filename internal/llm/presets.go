@@ -130,6 +130,15 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Kunavo (https://kunavo.com/docs/quickstart) uses bare model IDs.
+	// Prompt mode keeps open tool arguments out of Claude's response schema.
+	"kunavo": {
+		BaseURL:       "https://api.kunavo.com/v1",
+		Model:         "claude-haiku-4-5",
+		APIKeyEnv:     "KUNAVO_API_KEY",
+		SchemaMode:    "prompt",
+		PromptProfile: "frontier",
+	},
 	// llm.buzz (https://llm.buzz) is an OpenAI-compatible gateway; model
 	// ids carry a vendor prefix (list: GET /api/v1/models).
 	"llm-buzz": {

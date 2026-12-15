@@ -93,6 +93,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("infer preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(inf))
 	}
 
+	kunavo := Config{Provider: "kunavo"}
+	cp, ok = kunavo.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.kunavo.com/v1" || cp.Model != "claude-haiku-4-5" || cp.APIKeyEnv != "KUNAVO_API_KEY" || cp.SchemaMode != "prompt" || cp.ReasoningEffort != "" || ProfileFor(kunavo) != ProfileFrontier {
+		t.Errorf("kunavo preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(kunavo))
+	}
+
 	buzz := Config{Provider: "llm-buzz"}
 	cp, ok = buzz.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.llm.buzz/api/v1" || cp.Model != "openai/gpt-5.4-mini" || cp.APIKeyEnv != "LLM_BUZZ_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(buzz) != ProfileFrontier {
