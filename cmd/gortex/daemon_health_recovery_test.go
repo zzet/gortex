@@ -25,7 +25,7 @@ func TestHealthMonitorReportsStoppedRecoveryFromWorkRecords(t *testing.T) {
 		RepoPrefix: "big", Kind: graph.RepoWorkRetrack, Phase: graph.RetrackPhaseFirstIndex,
 	}))
 
-	m := newHealthMonitor(store, nil, zap.NewNop())
+	m := newHealthMonitor(t.Context(), store, nil, zap.NewNop())
 	m.diskUsage = func(string) (uint64, uint64, error) { return 100 * healthGiB, 50 * healthGiB, nil }
 	assert.Equal(t, daemon.HealthStatusOK, m.Snapshot().Status, "recovery still in progress is not a reason")
 

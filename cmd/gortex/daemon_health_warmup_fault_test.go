@@ -52,7 +52,7 @@ func TestWarmupStorageFailureMakesHealthReportTheFailedRepository(t *testing.T) 
 
 	clock := newFakeHealthClock()
 	clock.t = time.Now()
-	monitor := newHealthMonitor(f.g, f.mi, zap.NewNop())
+	monitor := newHealthMonitor(t.Context(), f.g, f.mi, zap.NewNop())
 	monitor.now = clock.now
 	monitor.diskUsage = func(string) (uint64, uint64, error) { return 100 * healthGiB, 50 * healthGiB, nil }
 	controller := &realController{graph: f.g, multiIndexer: f.mi, configManager: f.state.configManager, health: monitor}

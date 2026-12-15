@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 )
 
@@ -32,10 +34,10 @@ func diskUsageOf(total uint64, avail *uint64) func(string) (uint64, uint64, erro
 
 func newTestHealthMonitor(clock *fakeHealthClock) *healthMonitor {
 	return &healthMonitor{
-		now:      clock.now,
-		storeDir: func() string { return "/store" },
-		dwell:    healthTerminalDwell,
-		logger:   zap.NewNop(),
+		now:    clock.now,
+		dir:    "/store",
+		dwell:  healthTerminalDwell,
+		logger: zap.NewNop(),
 	}
 }
 
@@ -134,6 +136,23 @@ func TestHealthMonitorSamplesDiskAtMostOncePerInterval(t *testing.T) {
 	assert.Equal(t, 2, calls)
 }
 
+func TestHealthMonitorResolvesStoreVolumeBeforePolling(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	store, err := store_sqlite.Open(filepath.Join(dir, "graph.sqlite"))
+	require.NoError(t, err)
+	monitor := newHealthMonitor(t.Context(), store, nil, zap.NewNop())
+	require.NoError(t, store.Close())
+
+	var sampled string
+	monitor.diskUsage = func(path string) (uint64, uint64, error) {
+		sampled = path
+		return 100 * healthGiB, 0, nil
+	}
+	assert.Equal(t, []string{daemon.HealthReasonDiskLow}, reasonCodes(monitor.Snapshot()))
+	assert.Equal(t, dir, sampled)
+}
+
 // A volume that cannot be measured reports nothing: health never fails
 // closed on a probe it could not make.
 func TestHealthMonitorUnknownDiskReportsNothing(t *testing.T) {
@@ -144,7 +163,7 @@ func TestHealthMonitorUnknownDiskReportsNothing(t *testing.T) {
 
 	called := false
 	m = newTestHealthMonitor(clock)
-	m.storeDir = func() string { return "" }
+	m.dir = ""
 	m.diskUsage = func(string) (uint64, uint64, error) { called = true; return 100 * healthGiB, 0, nil }
 	assert.Equal(t, daemon.HealthStatusOK, m.Snapshot().Status)
 	assert.False(t, called, "no store directory, no probe")
@@ -159,7 +178,7 @@ func TestHealthMonitorUnknownDiskReportsNothing(t *testing.T) {
 func TestHealthMonitorReportsFailedRepositoryLoads(t *testing.T) {
 	clock := newFakeHealthClock()
 	m := newTestHealthMonitor(clock)
-	m.storeDir = func() string { return "" }
+	m.dir = ""
 	loads := []indexer.RepoLoad{
 		{Root: "/r/ok", Prefix: "ok", State: indexer.RepoLoadReady, Since: clock.t},
 		{Root: "/r/full", Prefix: "full", State: indexer.RepoLoadFailed, Reason: "indexing /r/full: disk I/O error", Since: clock.t},
@@ -195,7 +214,7 @@ func (f fakeRecoveryStopped) RecoveryStoppedRepos() []recoveryStoppedRepo { retu
 func TestHealthMonitorReportsRecoveryStopped(t *testing.T) {
 	clock := newFakeHealthClock()
 	m := newTestHealthMonitor(clock)
-	m.storeDir = func() string { return "" }
+	m.dir = ""
 	m.recovery = fakeRecoveryStopped{{Prefix: "big", Summary: "automatic recovery stopped", Since: clock.t.Add(-time.Hour)}}
 	snap := m.Snapshot()
 	require.Equal(t, []string{daemon.HealthReasonRecoveryStopped}, reasonCodes(snap))
@@ -292,10 +311,9 @@ func TestStatusRowsNameAFailedLoad(t *testing.T) {
 		"/r/twin": {Root: "/r/twin", State: indexer.RepoLoadFailed, ErrorCode: daemon.ErrPrefixCollision},
 		"/r/ok":   {Root: "/r/ok", State: indexer.RepoLoadReady},
 	}
-	markFailedRepoLoads(rows, func(path string) (indexer.RepoLoad, bool) {
-		rec, ok := loads[path]
-		return rec, ok
-	})
+	for i := range rows {
+		markFailedRepoLoad(&rows[i], loads[rows[i].Path])
+	}
 	assert.Equal(t, daemon.RepoStateFailed, rows[0].State)
 	assert.Contains(t, rows[0].StateReason, "disk I/O error")
 	assert.False(t, rows[0].Loading)

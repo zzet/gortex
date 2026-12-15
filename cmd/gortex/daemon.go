@@ -401,7 +401,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		lifecycle:     state.lifecycle,
 		buildGate:     viewBuilds,
 		logger:        logger,
-		health:        newHealthMonitor(state.graph, state.multiIndexer, logger),
+		health:        newHealthMonitor(cmd.Context(), state.graph, state.multiIndexer, logger),
 	}
 	if state.mcpServer != nil {
 		srv := state.mcpServer

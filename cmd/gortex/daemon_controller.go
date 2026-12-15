@@ -1221,9 +1221,10 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 			tracked[i].Loading, tracked[i].Rebuilding = true, true
 			tracked[i].RebuildPhase, tracked[i].RebuildPercent = stage, percent
 			tracked[i].RebuildFilesDone, tracked[i].RebuildFilesTotal = done, total
+		} else if ok {
+			markFailedRepoLoad(&tracked[i], rec)
 		}
 	}
-	markFailedRepoLoads(tracked, c.multiIndexer.RepoLoadFor)
 
 	// mem and the runtime block were sampled before the mutex was taken —
 	// see the note at the top of status.

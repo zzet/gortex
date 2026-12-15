@@ -90,15 +90,13 @@ func (w workRecordRecovery) RecoveryStoppedRepos() []recoveryStoppedRepo {
 type healthMonitor struct {
 	now       func() time.Time
 	diskUsage func(dir string) (total, avail uint64, err error)
-	storeDir  func() string
+	dir       string
 	repoLoads func() []indexer.RepoLoad
 	recovery  recoveryStoppedLister
 	dwell     time.Duration
 	logger    *zap.Logger
 
 	mu             sync.Mutex
-	dir            string
-	dirAttempted   bool
 	sampledAt      time.Time
 	diskKnown      bool
 	total, avail   uint64
@@ -107,11 +105,11 @@ type healthMonitor struct {
 	probeErrLogged bool
 }
 
-func newHealthMonitor(g graph.Store, mi *indexer.MultiIndexer, logger *zap.Logger) *healthMonitor {
+func newHealthMonitor(ctx context.Context, g graph.Store, mi *indexer.MultiIndexer, logger *zap.Logger) *healthMonitor {
 	m := &healthMonitor{
 		now:       time.Now,
 		diskUsage: platform.DiskUsageBytes,
-		storeDir:  func() string { return storeVolumeDir(g) },
+		dir:       storeVolumeDir(ctx, g),
 		dwell:     healthTerminalDwell,
 		logger:    logger,
 	}
@@ -125,14 +123,15 @@ func newHealthMonitor(g graph.Store, mi *indexer.MultiIndexer, logger *zap.Logge
 }
 
 // storeVolumeDir is the directory holding the store's main database file, the
-// final symlink resolved (its target can be on another volume). Empty when
-// the store is not SQLite or does not name a file.
-func storeVolumeDir(g graph.Store) string {
+// final symlink resolved (its target can be on another volume). Health
+// resolves it at attachment so requests can sample disk without querying
+// the store. A non-file store or a failed lookup yields an empty directory.
+func storeVolumeDir(ctx context.Context, g graph.Store) string {
 	store, ok := g.(*store_sqlite.Store)
 	if !ok || store == nil {
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), healthStoreDirResolveWait)
+	ctx, cancel := context.WithTimeout(ctx, healthStoreDirResolveWait)
 	defer cancel()
 	path, err := store.MainDatabasePath(ctx)
 	if err != nil || path == "" {
@@ -235,12 +234,6 @@ func (m *healthMonitor) diskReason(now time.Time) (timedReason, bool) {
 
 func (m *healthMonitor) sampleDiskLocked(now time.Time) {
 	m.sampledAt = now
-	if !m.dirAttempted {
-		m.dirAttempted = true
-		if m.storeDir != nil {
-			m.dir = m.storeDir()
-		}
-	}
 	if m.dir == "" || m.diskUsage == nil {
 		m.diskKnown = false
 		return
@@ -337,24 +330,13 @@ func (c *realController) healthSnapshot() daemon.HealthSnapshot {
 	return c.health.Snapshot()
 }
 
-// markFailedRepoLoads states why an unloaded repository holds no index: a load
-// that ended without registering it reads as failed, with its reason, instead
-// of "not indexed". A prefix collision keeps its own error code and a missing
-// path its own flag.
-func markFailedRepoLoads(tracked []daemon.TrackedRepoStatus, lookup func(string) (indexer.RepoLoad, bool)) {
-	if lookup == nil {
+// markFailedRepoLoad records a failed load for an unloaded repository.
+// A prefix collision keeps its own error code and a missing path its own flag.
+func markFailedRepoLoad(tracked *daemon.TrackedRepoStatus, rec indexer.RepoLoad) {
+	if !tracked.Unloaded || tracked.Missing || rec.State != indexer.RepoLoadFailed || rec.ErrorCode == daemon.ErrPrefixCollision {
 		return
 	}
-	for i := range tracked {
-		if !tracked[i].Unloaded || tracked[i].Missing {
-			continue
-		}
-		rec, ok := lookup(tracked[i].Path)
-		if !ok || rec.State != indexer.RepoLoadFailed || rec.ErrorCode == daemon.ErrPrefixCollision {
-			continue
-		}
-		tracked[i].State, tracked[i].StateReason, tracked[i].Loading = daemon.RepoStateFailed, rec.Reason, false
-	}
+	tracked.State, tracked.StateReason, tracked.Loading = daemon.RepoStateFailed, rec.Reason, false
 }
 
 // renderDaemonHealth prints one line when the daemon is degraded.
