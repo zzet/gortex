@@ -50,6 +50,8 @@ const (
 	RepoLoadFailed RepoLoadState = "failed"
 	// RepoLoadMissing is a configured repository whose path does not exist.
 	RepoLoadMissing RepoLoadState = "missing"
+	// RepoLoadUntracking is a durably withdrawn repository with cleanup in progress.
+	RepoLoadUntracking RepoLoadState = "untracking"
 )
 
 // Loading reports a state that has not reached a terminal answer yet.
@@ -107,6 +109,7 @@ type RepoLoad struct {
 	// record share it, so the re-track writes progress without republishing
 	// the table on every file.
 	rebuild *repoRebuildProgress
+	untrack *repoUntrackProgress
 }
 
 // repoRebuildProgress is one whole-repo re-track's progress, written by the
@@ -187,6 +190,7 @@ type repoLoadSnapshot struct {
 	loading         int
 	identityPending bool
 	readyByPrefix   map[string]int
+	untracking      []RepoLoad
 }
 
 func newRepoLoadSnapshot(records []RepoLoad) *repoLoadSnapshot {
@@ -204,6 +208,9 @@ func newRepoLoadSnapshot(records []RepoLoad) *repoLoadSnapshot {
 		}
 		if rec.State.Ready() && rec.Prefix != "" {
 			snap.readyByPrefix[rec.Prefix] = i
+		}
+		if rec.State == RepoLoadUntracking {
+			snap.untracking = append(snap.untracking, rec)
 		}
 	}
 	return snap
@@ -620,7 +627,8 @@ func (mi *MultiIndexer) markRepoRegistered(prefix, root string) {
 	mi.repoLoads.update(func(records []RepoLoad) ([]RepoLoad, bool) {
 		listeners = slices.Clone(mi.repoLoads.listeners)
 		if i, ok := findRepoLoadRecord(records, root); ok {
-			records[i].State, records[i].Reason, records[i].Since, records[i].rebuild = RepoLoadReady, "", now, nil
+			records[i].State, records[i].Reason, records[i].Since = RepoLoadReady, "", now
+			records[i].rebuild, records[i].untrack = nil, nil
 			records[i].ErrorCode, records[i].OwnerPath, records[i].OwnerState = "", "", ""
 			if registered.canonicalKey != "" {
 				records[i].canonicalKey = registered.canonicalKey

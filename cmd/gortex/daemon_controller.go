@@ -620,19 +620,21 @@ func (c *realController) Untrack(ctx context.Context, p daemon.UntrackParams) (j
 		return nil, fmt.Errorf("checkout lifecycle not initialized")
 	}
 
-	preview, err := c.lifecycle.PreviewUntrack(ctx, p.PathOrPrefix)
-	if err != nil {
-		return nil, err
+	var result indexer.UntrackResult
+	var err error
+	if p.PendingOnly {
+		result, err = c.lifecycle.RetryPendingUntrack(ctx, p.PathOrPrefix)
+	} else {
+		preview, previewErr := c.lifecycle.PreviewUntrack(ctx, p.PathOrPrefix)
+		if previewErr != nil {
+			return nil, previewErr
+		}
+		if !p.Confirm && destructiveUntrackPlan(preview.Plan) {
+			return json.Marshal(untrackPreviewPayload(preview))
+		}
+		// Run the same confirmed lifecycle entry point as the MCP tool.
+		result, err = c.lifecycle.ApplyConfirmedUntrack(ctx, preview)
 	}
-	if !p.Confirm && destructiveUntrackPlan(preview.Plan) {
-		return json.Marshal(untrackPreviewPayload(preview))
-	}
-
-	// The lifecycle revokes every revocable tracking intent and runs the
-	// plan's saga — which detaches the watcher before evicting from the graph
-	// (a late fsnotify event must not race the eviction), then persists the
-	// config and invalidates every session.
-	result, err := c.lifecycle.ApplyUntrack(ctx, preview)
 	if err != nil {
 		return nil, err
 	}
@@ -955,9 +957,14 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 		resp.CloseCheckpointPolicy = policy.CloseCheckpointPolicy()
 	}
 	if c.multiIndexer != nil {
+		untracking := make(map[string]bool)
+		for _, rec := range c.multiIndexer.RepoUntracks() {
+			untracking[rec.Root] = true
+			resp.UntrackingRepos = append(resp.UntrackingRepos, daemon.ProbeRepo{Path: rec.Root, Prefix: rec.Prefix})
+		}
 		roots := make([]string, 0)
 		for _, meta := range c.multiIndexer.AllMetadata() {
-			if meta != nil {
+			if meta != nil && !untracking[meta.RootPath] {
 				roots = append(roots, meta.RootPath)
 			}
 		}
@@ -1209,7 +1216,17 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	// first track reports the repos it is about to index rather than none.
 	// The table is built fresh on every pass, so appending to it is safe.
 	tracked := append(table.tracked, reconcileUnloadedRepos(configRepos, repoMissing, table.tracked, ready)...)
+	untracking := make(map[string]indexer.RepoLoad)
+	loads := c.multiIndexer.RepoUntracks()
+	for _, rec := range loads {
+		untracking[rec.Root] = rec
+	}
 	for i := range tracked {
+		if rec, ok := untracking[tracked[i].Path]; ok {
+			tracked[i] = untrackingRepoStatus(rec)
+			delete(untracking, rec.Root)
+			continue
+		}
 		rec, ok := c.multiIndexer.RepoLoadFor(tracked[i].Path)
 		if ok && rec.ErrorCode == daemon.ErrPrefixCollision {
 			tracked[i].Unloaded, tracked[i].Loading = true, false
@@ -1218,6 +1235,12 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 			tracked[i].Loading, tracked[i].Rebuilding = true, true
 			tracked[i].RebuildPhase, tracked[i].RebuildPercent = stage, percent
 			tracked[i].RebuildFilesDone, tracked[i].RebuildFilesTotal = done, total
+		}
+	}
+
+	for _, rec := range loads {
+		if _, ok := untracking[rec.Root]; ok {
+			tracked = append(tracked, untrackingRepoStatus(rec))
 		}
 	}
 
@@ -1344,6 +1367,14 @@ const statusLockWait = 2 * time.Second
 // expires (Server.handleControlBounded), so a wait that runs to the deadline
 // produces exactly the timeout it was meant to prevent.
 const statusLockReserve = 250 * time.Millisecond
+
+func untrackingRepoStatus(rec indexer.RepoLoad) daemon.TrackedRepoStatus {
+	phase, remaining, _ := rec.UntrackProgress()
+	return daemon.TrackedRepoStatus{
+		Prefix: rec.Prefix, Path: rec.Root, Unloaded: true, Untracking: true,
+		UntrackPhase: phase, UntrackRowsLeft: &remaining,
+	}
+}
 
 // statusAggregateFor produces the mutex-guarded half of a status response,
 // reporting whether it had to be served from the last successful pass.

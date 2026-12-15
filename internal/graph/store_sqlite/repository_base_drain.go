@@ -70,6 +70,24 @@ func notifyBaseDrainChunk(prefix, phase string, count int) {
 // or failure mid-drain leaves every surviving consumer reference intact and
 // idempotent for the next retry without dropping parked Go calls.
 func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix string) error {
+	return s.DrainUnreferencedBaseRepoRowsGatedContext(ctx, prefix, nil, nil)
+}
+
+// BaseDrainChunkGate admits one drain chunk. It runs before the chunk takes
+// writeMu, and the returned finish runs after the chunk's transaction ends,
+// with whether the chunk deleted rows. A caller uses it to give each chunk the
+// same reader exclusion a whole-repository removal holds for its full length.
+type BaseDrainChunkGate func(ctx context.Context) (finish func(changed bool), err error)
+
+// BaseDrainProgress receives the phase and committed row count outside the
+// SQLite write lock and topology gate.
+type BaseDrainProgress func(phase string, deleted int)
+
+// DrainUnreferencedBaseRepoRowsGatedContext admits each chunk through gate and
+// reports its committed work. A nil gate admits every chunk.
+func (s *Store) DrainUnreferencedBaseRepoRowsGatedContext(
+	ctx context.Context, prefix string, gate BaseDrainChunkGate, progress BaseDrainProgress,
+) error {
 	if prefix == "" || s.viewGen != baseViewGeneration || s.bulkWindowOpen.Load() {
 		return nil
 	}
@@ -88,12 +106,17 @@ func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix
 		if err := s.awaitWALUnderCeiling(ctx, baseViewGeneration, &walEpisode); err != nil {
 			return err
 		}
-		nextAfter, deleted, stop, err := s.drainBaseRepoOutgoingEdgesStep(ctx, prefix, afterID)
+		nextAfter, deleted, stop, err := gatedBaseDrainStep(ctx, gate, func() (string, int, bool, error) {
+			return s.drainBaseRepoOutgoingEdgesStep(ctx, prefix, afterID)
+		})
+		if deleted > 0 {
+			if progress != nil {
+				progress("outgoing_edges", deleted)
+			}
+			notifyBaseDrainChunk(prefix, "outgoing_edges", deleted)
+		}
 		if err != nil {
 			return err
-		}
-		if deleted > 0 {
-			notifyBaseDrainChunk(prefix, "outgoing_edges", deleted)
 		}
 		if stop {
 			break
@@ -111,12 +134,17 @@ func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix
 		if err := s.awaitWALUnderCeiling(ctx, baseViewGeneration, &walEpisode); err != nil {
 			return err
 		}
-		nextAfter, deleted, stop, err := s.drainBaseRepoUnreferencedNodesStep(ctx, prefix, afterID, keptFileSentinels)
+		nextAfter, deleted, stop, err := gatedBaseDrainStep(ctx, gate, func() (string, int, bool, error) {
+			return s.drainBaseRepoUnreferencedNodesStep(ctx, prefix, afterID, keptFileSentinels)
+		})
+		if deleted > 0 {
+			if progress != nil {
+				progress("unreferenced_nodes", deleted)
+			}
+			notifyBaseDrainChunk(prefix, "unreferenced_nodes", deleted)
+		}
 		if err != nil {
 			return err
-		}
-		if deleted > 0 {
-			notifyBaseDrainChunk(prefix, "unreferenced_nodes", deleted)
 		}
 		if stop {
 			break
@@ -124,6 +152,30 @@ func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix
 		afterID = nextAfter
 	}
 	return nil
+}
+
+// BaseRepoRowsDrainableContext reports whether DrainUnreferencedBaseRepoRows*
+// would do any work for prefix: a base payload, no bulk window, both edge
+// endpoint indexes, and more than one chunk of base nodes. A caller uses it to
+// keep a small repository's removal a single reversible transaction.
+func (s *Store) BaseRepoRowsDrainableContext(ctx context.Context, prefix string) (bool, error) {
+	if prefix == "" || s.viewGen != baseViewGeneration || s.bulkWindowOpen.Load() {
+		return false, nil
+	}
+	return s.shouldDrainBaseRepoRows(ctx, prefix)
+}
+
+func gatedBaseDrainStep(ctx context.Context, gate BaseDrainChunkGate, step func() (string, int, bool, error)) (string, int, bool, error) {
+	if gate == nil {
+		return step()
+	}
+	finish, err := gate(ctx)
+	if err != nil {
+		return "", 0, false, err
+	}
+	nextAfter, deleted, stop, err := step()
+	finish(deleted > 0)
+	return nextAfter, deleted, stop, err
 }
 
 func (s *Store) shouldDrainBaseRepoRows(ctx context.Context, prefix string) (bool, error) {

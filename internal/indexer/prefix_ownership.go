@@ -134,9 +134,10 @@ func (a *prefixStatAllowance) observe(ctx context.Context, path string) prefixSt
 // only for equality outside the lock, never dereferenced there. Replacing an
 // entry at the same root (ABA by spelling) must invalidate the observation.
 type prefixOwnerWitness struct {
-	prefix string
-	root   string
-	meta   *RepoMetadata
+	prefix       string
+	root         string
+	meta         *RepoMetadata
+	continuation *repositoryUntrackState
 }
 
 type prefixOwnerSnapshot struct {
@@ -342,8 +343,12 @@ func (mi *MultiIndexer) validatePrefixCleanupOwnerLocked(prefix string, expected
 		}
 		return errPrefixOwnerChanged
 	}
+	state := mi.pendingRepositoryUntracks[prefix]
+	if expected.continuation != nil && state != expected.continuation {
+		return errPrefixOwnerChanged
+	}
 	owned := current
-	if state := mi.pendingRepositoryUntracks[prefix]; state != nil {
+	if state != nil {
 		owned = state.metadata // retained cleanup owns this immutable snapshot
 	}
 	if prefix != expected.prefix || owned == nil || owned != expected.meta || owned.RootPath != expected.root {

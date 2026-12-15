@@ -1501,6 +1501,9 @@ func (l *CheckoutLifecycle) applyUntrack(
 		Plan:       preview.Plan,
 		Dependents: preview.Closure,
 	}
+	if preview.withdrawn != nil {
+		return l.ApplyConfirmedUntrack(ctx, preview)
+	}
 	if preview.Plan == UntrackPlanEvict {
 		// No catalog identity: a store without a catalog, or a directory git
 		// does not administer. The side effects are the same ones the hooks
@@ -4939,19 +4942,32 @@ func (l *CheckoutLifecycle) finishCommittedRepositoryUntrack(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// The durable cut has passed. Shutdown joins the exact reservation and
-	// caller cancellation cannot abandon mandatory publication or config.
-	ctx = context.WithoutCancel(ctx)
+	// A completed payload cut owns mandatory publication and config cleanup.
+	// A still-pending payload cut takes the detached lifecycle context so a
+	// shutdown can interrupt its SQL and leave the orphan for warmup.
+	if payload.pendingPurge == nil {
+		ctx = context.WithoutCancel(ctx)
+	}
 	prefix := a.expected.prefix
 	workspaceID := l.workspaceForPrefix(prefix)
-	stopWatcher := func() { _ = l.detachWatcherContext(ctx, prefix) }
+	stopWatcher := func() {
+		if ctx.Err() == nil {
+			_ = l.detachWatcherContext(ctx, prefix)
+		}
+	}
 	finalize := l.repositoryConfigFinalizer(a.expected.root, reconcile.CauseUntrack)
 	nodes, edges, err := l.mi.untrackRepoWithOwner(ctx, prefix, true, finalize, false, &a.expected, stopWatcher, &payload)
 	l.notifyRepositoryEvicted(prefix, workspaceID)
 	if err != nil {
 		return nodes, edges, err
 	}
-	return nodes, edges, a.detachCompleted()
+	if err := a.detachCompleted(); err != nil {
+		return nodes, edges, err
+	}
+	if payload.withdrawal != nil {
+		l.mi.forgetRepoUntrackProgress(a.expected.root, payload.withdrawal)
+	}
+	return nodes, edges, nil
 }
 
 func (l *CheckoutLifecycle) notifyRepositoryEvicted(prefix, workspaceID string) {

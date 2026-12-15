@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/reconcile"
 )
 
@@ -53,6 +54,7 @@ var ErrUntrackBlocked = errors.New("indexer: this checkout cannot be untracked o
 // cannot drift apart.
 type UntrackPreview struct {
 	uncatalogedOwner prefixOwnerWitness
+	withdrawn        *repositoryUntrackState
 
 	Prefix      string
 	CheckoutID  string
@@ -146,6 +148,25 @@ func (l *CheckoutLifecycle) PreviewUntrack(ctx context.Context, pathOrPrefix str
 	return l.previewUntrack(ctx, pathOrPrefix, false)
 }
 
+// RetryPendingUntrack resumes only an already-withdrawn exact owner. It does
+// not resolve a containing or newly registered repository.
+func (l *CheckoutLifecycle) RetryPendingUntrack(ctx context.Context, target string) (UntrackResult, error) {
+	if l == nil || l.mi == nil {
+		return UntrackResult{}, errors.New("indexer: checkout lifecycle is not wired")
+	}
+	if state := l.mi.withdrawnUntrackFor(target); state != nil {
+		return l.ApplyConfirmedUntrack(ctx, UntrackPreview{
+			Prefix: state.metadata.RepoPrefix, Plan: UntrackPlanEvict, withdrawn: state,
+		})
+	}
+	for _, rec := range l.mi.RepoUntracks() {
+		if target == rec.Prefix || filepath.IsAbs(target) && pathkey.SamePathIdentity(target, rec.Root) {
+			return UntrackResult{Prefix: rec.Prefix, Plan: UntrackPlanEvict, Pending: true}, nil
+		}
+	}
+	return UntrackResult{}, fmt.Errorf("%w: %s", ErrCheckoutNotTracked, target)
+}
+
 func (l *CheckoutLifecycle) previewUntrack(ctx context.Context, pathOrPrefix string, forget bool) (UntrackPreview, error) {
 	if l == nil || l.mi == nil {
 		return UntrackPreview{}, errors.New("indexer: checkout lifecycle is not wired")
@@ -171,6 +192,9 @@ func (l *CheckoutLifecycle) previewUntrack(ctx context.Context, pathOrPrefix str
 					Accessible: checkout.State == store_sqlite.CheckoutStateReady}, nil
 			}
 		}
+	}
+	if pending := l.mi.withdrawnUntrackFor(pathOrPrefix); pending != nil {
+		return UntrackPreview{Prefix: pending.metadata.RepoPrefix, Plan: UntrackPlanEvict, withdrawn: pending}, nil
 	}
 	prefix, err := l.resolveDestructivePrefix(ctx, pathOrPrefix)
 	if err != nil {
