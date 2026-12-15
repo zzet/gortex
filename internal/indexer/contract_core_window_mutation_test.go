@@ -549,4 +549,79 @@ func TestContractSettledHeaderAcceptRefusesWideOrIncompleteReceipts(t *testing.T
 		require.NoError(t, err)
 		require.False(t, helper.Accepted)
 	})
+
+	t.Run("64_paths_accepted", func(t *testing.T) {
+		f, template := setupPendingHeader(t)
+		extras := make([]graph.ContractBoundaryReceipt, 63)
+		for i := range extras {
+			row := template
+			row.FilePath = fmt.Sprintf("fixture/extra_%02d.go", i)
+			extras[i] = row
+		}
+		settleAndClose(t, f, extras)
+
+		backend, err := newPrimaryContractCoreStorageBackend(t.Context(), f.store, "fixture")
+		require.NoError(t, err)
+		outcome, err := backend.acceptSettledPendingHeader(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, "accepted", outcome)
+
+		state, found, err := f.store.ContractInputStateContext(t.Context(), "fixture", "")
+		require.NoError(t, err)
+		require.True(t, found)
+		require.True(t, state.Accepted)
+		consts, _, err := f.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", "fixture/consts.go")
+		require.NoError(t, err)
+		require.True(t, consts.Accepted)
+		for _, extra := range extras {
+			stored, _, err := f.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", extra.FilePath)
+			require.NoError(t, err)
+			require.True(t, stored.Accepted)
+		}
+	})
+
+	t.Run("pending_work_failure_envelope_accepted", func(t *testing.T) {
+		f := newRouteConstantFixture(t)
+		initial, err := f.job(nil, nil)
+		require.NoError(t, err)
+		require.True(t, initial.Published)
+
+		m := newContractLaneMutation(t, f, "indexer")
+		err = m.run(t.Context(), func(func(*OutputSourceContent)) error {
+			journal := m.idx.contractCoreInputs
+			require.NotNil(t, journal)
+			if err := journal.stageFailureEnvelopes(t.Context(), []string{"fixture/consts.go"}); err != nil {
+				return err
+			}
+			journal.settle()
+			journal.written()
+			return errPatchLandedSuperseded
+		})
+		require.ErrorIs(t, err, errMutationSuperseded)
+
+		pending, found, err := f.store.ContractInputStateContext(t.Context(), "fixture", "")
+		require.NoError(t, err)
+		require.True(t, found)
+		require.False(t, pending.Accepted)
+		work, err := f.store.PendingContractWorkForScopeContext(t.Context(), "fixture", "")
+		require.NoError(t, err)
+		require.NotEmpty(t, work)
+		var workPaths []string
+		for _, row := range work {
+			workPaths = append(workPaths, row.FilePath)
+		}
+		require.Contains(t, workPaths, "fixture/consts.go")
+
+		require.NoError(t, m.run(t.Context(), func(func(*OutputSourceContent)) error { return nil }))
+
+		state, found, err := f.store.ContractInputStateContext(t.Context(), "fixture", "")
+		require.NoError(t, err)
+		require.True(t, found)
+		require.True(t, state.Accepted, "a settled failure envelope on a pending-work path must be accepted with the header")
+		consts, _, err := f.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", "fixture/consts.go")
+		require.NoError(t, err)
+		require.True(t, consts.Accepted)
+		require.True(t, contractReceiptIsFailureEnvelope(consts))
+		require.Empty(t, f.store.OpenContractCoreWindows("fixture"))
+	})
 }

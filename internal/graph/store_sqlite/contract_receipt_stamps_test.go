@@ -3,6 +3,8 @@ package store_sqlite
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -605,4 +607,81 @@ func TestContractCoreWindowCloseIdentifiesTheOpenedSequence(t *testing.T) {
 	s.ForgetContractReceiptWritesForTest("repo", "", []string{a.FilePath})
 	_, ok = s.ContractCoreWindowClosedAt("repo", "", a.FilePath, first)
 	require.False(t, ok, "a restarted sequence cannot match a previous process's close")
+}
+
+func TestUnacceptedContractBoundaryReceiptPathsBoundedAndIndexed(t *testing.T) {
+	s := openCatalogStore(t)
+	s.stopCheckpointLoop()
+	s.stopMaintenanceLane()
+	ctx := context.Background()
+
+	// Seed >64 accepted rows for the target scope, plus unaccepted rows in other
+	// scopes/generations to verify filtering and bounded cost.
+	acceptedRows := make([]graph.ContractBoundaryReceipt, 70)
+	for i := range acceptedRows {
+		row := boundaryStorageReceipt(fmt.Sprintf("accepted_%02d.go", i), fmt.Sprintf("a%02d", i))
+		acceptedRows[i] = row
+	}
+	require.NoError(t, s.SetContractBoundaryReceiptsContext(ctx, acceptedRows))
+	require.NoError(t, s.AcceptContractBoundaryReceiptsContext(ctx, acceptedRows))
+
+	otherActor := boundaryStorageReceipt("other_actor.go", "oa")
+	otherActor.CheckoutID = "linked"
+	otherRepo := boundaryStorageReceipt("other_repo.go", "or")
+	otherRepo.RepoPrefix = "other"
+	otherRepo.FilePath = "other/other_repo.go"
+	otherGen := boundaryStorageReceipt("other_gen.go", "og")
+	require.NoError(t, s.SetContractBoundaryReceiptsContext(ctx, []graph.ContractBoundaryReceipt{otherActor, otherRepo}))
+	require.NoError(t, s.AtGeneration(2).SetContractBoundaryReceiptsContext(ctx, []graph.ContractBoundaryReceipt{otherGen}))
+
+	var mu sync.Mutex
+	var queries []string
+	readStatementObserver = func(q string) {
+		if strings.Contains(q, "accepted=0") {
+			mu.Lock()
+			queries = append(queries, q)
+			mu.Unlock()
+		}
+	}
+	t.Cleanup(func() { readStatementObserver = nil })
+
+	// With only accepted rows in this scope, the query returns empty.
+	got, err := s.UnacceptedContractBoundaryReceiptPathsContext(ctx, "repo", "")
+	require.NoError(t, err)
+	require.Empty(t, got)
+	mu.Lock()
+	used := append([]string(nil), queries...)
+	mu.Unlock()
+	require.NotEmpty(t, used)
+	for _, q := range used {
+		plan := planOfUnbound(t, s, q)
+		require.Contains(t, plan, "USING COVERING INDEX contract_boundary_receipt_unaccepted", "unaccepted query must use partial covering index: %s", plan)
+	}
+
+	// Exactly 64 unaccepted rows is within the bound and returned sorted.
+	unaccepted := make([]graph.ContractBoundaryReceipt, 64)
+	want := make([]string, 64)
+	for i := range unaccepted {
+		row := boundaryStorageReceipt(fmt.Sprintf("pending_%02d.go", i), fmt.Sprintf("p%02d", i))
+		unaccepted[i] = row
+		want[i] = row.FilePath
+	}
+	require.NoError(t, s.SetContractBoundaryReceiptsContext(ctx, unaccepted))
+	got, err = s.UnacceptedContractBoundaryReceiptPathsContext(ctx, "repo", "")
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	// Adding a 65th unaccepted row trips the limit via LIMIT 65.
+	extra := boundaryStorageReceipt("pending_64.go", "p64")
+	require.NoError(t, s.SetContractBoundaryReceiptsContext(ctx, []graph.ContractBoundaryReceipt{extra}))
+	got, err = s.UnacceptedContractBoundaryReceiptPathsContext(ctx, "repo", "")
+	require.ErrorIs(t, err, ErrContractBoundaryReceiptLimit)
+	require.Nil(t, got)
+
+	// Canceled context fails closed.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	got, err = s.UnacceptedContractBoundaryReceiptPathsContext(canceled, "repo", "")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, got)
 }

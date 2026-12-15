@@ -1714,6 +1714,7 @@ func buildGenerationMaskSchemaSQL() string {
 	b.WriteString(contractAttachmentInputsSchemaSQL)
 	b.WriteString(contractBoundaryKeysFileIndexDDL)
 	b.WriteString(contractBoundaryStampIndexDDL)
+	b.WriteString(contractBoundaryUnacceptedIndexDDL)
 	return b.String()
 }
 
