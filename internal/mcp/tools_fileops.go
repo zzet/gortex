@@ -991,16 +991,16 @@ func incrementalReindexSucceeded(result *indexer.IndexResult, err error) bool {
 	return err == nil && result != nil && len(result.FailedFiles) == 0
 }
 
-// reindexFile refreshes the graph for a single file after a write. Best-effort:
-// non-source files or files outside any indexed repo are silently skipped.
-func (s *Server) reindexFile(absPath string) bool { return s.reindexFileObserved(absPath, nil) }
-
 func (s *Server) reindexFileObserved(absPath string, observer *indexer.ReadRepairObserver) bool {
+	return s.reindexFileResult(absPath, observer) != nil
+}
+
+func (s *Server) reindexFileResult(absPath string, observer *indexer.ReadRepairObserver) *indexer.IndexResult {
 	if s.multiIndexer != nil {
 		if prefix := s.multiIndexer.RepoForFile(absPath); prefix != "" {
 			result, err := s.multiIndexer.IncrementalReindexRepoObserved(prefix, []string{absPath}, observer)
 			if incrementalReindexSucceeded(result, err) {
-				return true
+				return result
 			}
 		}
 	}
@@ -1009,12 +1009,12 @@ func (s *Server) reindexFileObserved(absPath string, observer *indexer.ReadRepai
 			if _, ok := relativeWithinRoot(root, absPath); ok {
 				result, reindexErr := s.indexer.IncrementalReindexPaths(root, []string{absPath})
 				if incrementalReindexSucceeded(result, reindexErr) {
-					return true
+					return result
 				}
 			}
 		}
 	}
-	return false
+	return nil
 }
 
 // fileSyntaxHealth reads back the parse-error stamp the indexer places on a
@@ -1195,6 +1195,7 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 	if info, err := os.Stat(absPath); err == nil {
 		perm = info.Mode().Perm()
 	}
+	fallback := s.captureCommittedSourceReconcile(ctx, absPath)
 	commit, writeErr := s.commitFileMutation(ctx, "edit_file", mutationID, fingerprint, relPath, absPath, newContentBytes, perm, sourceMutationOperation{kind: sourceWrite, projection: prepared})
 	defer commit.finishResponseWait()
 	if writeErr != nil {
@@ -1210,10 +1211,13 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 	sess := s.sessionFor(ctx)
 	sess.recordModified(relPath)
 
-	admission := s.admitSourceMutations(ctx, absPath)
+	fallback.commit = commit
+	admission := s.admitSourceMutationsWithReconcile(ctx, absPath, fallback)
 	releaseMutation()
 	reindexOutcome := s.awaitSourceMutations(ctx, admission)
-	commit.recordGraph(reindexOutcome)
+	if admission.receipt == nil || admission.receipt.reconcileCommitSeq == 0 {
+		commit.recordGraph(reindexOutcome)
+	}
 
 	resp := map[string]any{
 		"path":          relPath,

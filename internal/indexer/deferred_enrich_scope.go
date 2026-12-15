@@ -219,3 +219,24 @@ func (idx *Indexer) clearPendingEnrich(generation uint64) bool {
 	idx.pendingEnrich.Store(false)
 	return true
 }
+
+// clearPendingEnrichFiles retires only the given files of the work represented
+// by generation, for a file-frontier pass where some languages completed and
+// others failed: the failed files stay queued and the repo stays pending. Like
+// clearPendingEnrich it declines when a watcher queued newer work mid-pass, so
+// that work keeps its own markers.
+func (idx *Indexer) clearPendingEnrichFiles(generation uint64, filePaths []string) bool {
+	idx.deferredEnrichMu.Lock()
+	defer idx.deferredEnrichMu.Unlock()
+	if idx.deferredEnrichGeneration != generation {
+		return false
+	}
+	for _, filePath := range filePaths {
+		delete(idx.deferredEnrichFiles, filePath)
+	}
+	if len(idx.deferredEnrichFiles) == 0 && !idx.deferredEnrichFull {
+		idx.deferredEnrichFiles = nil
+		idx.pendingEnrich.Store(false)
+	}
+	return true
+}

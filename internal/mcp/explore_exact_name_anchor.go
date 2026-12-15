@@ -39,25 +39,36 @@ func (s *Server) exploreTaskAnchors(
 	ordinary []*rerank.Candidate,
 	scope query.QueryOptions,
 ) []exploreSyntacticAnchor {
-	anchors := exploreSyntacticAnchors(task)
+	return s.exploreTaskAnchorsWithIntent(ctx, task, ordinary, scope, classifyExploreQueryIntent(task))
+}
+
+func (s *Server) exploreTaskAnchorsWithIntent(
+	ctx context.Context,
+	task string,
+	ordinary []*rerank.Candidate,
+	scope query.QueryOptions,
+	intent exploreQueryIntent,
+) []exploreSyntacticAnchor {
+	anchors := exploreSyntacticAnchorsWithIntent(task, intent)
 	slots := exploreSyntacticAnchorMaxTerms - len(anchors)
 	if slots <= 0 {
 		return anchors
 	}
-	return append(anchors, s.exploreExactNameAnchors(ctx, task, anchors, ordinary, scope, slots)...)
+	return append(anchors, s.exploreExactNameAnchorsWithIntent(ctx, task, anchors, ordinary, scope, slots, intent)...)
 }
 
-// exploreExactNameAnchors resolves plain task tokens against the graph name
-// index. Cost is fixed by construction: sixteen exact lookups plus at most
+// exploreExactNameAnchorsWithIntent resolves plain task tokens against the graph
+// name index. Cost is fixed by construction: sixteen exact lookups plus at most
 // three spelling variants for four misses and four ranked-file reads. The
 // recovery lane never scans the corpus or hydrates source.
-func (s *Server) exploreExactNameAnchors(
+func (s *Server) exploreExactNameAnchorsWithIntent(
 	ctx context.Context,
 	task string,
 	shaped []exploreSyntacticAnchor,
 	ordinary []*rerank.Candidate,
 	scope query.QueryOptions,
 	slots int,
+	intent exploreQueryIntent,
 ) []exploreSyntacticAnchor {
 	if s == nil || slots <= 0 || ctx.Err() != nil {
 		return nil
@@ -66,24 +77,45 @@ func (s *Server) exploreExactNameAnchors(
 	if reader == nil {
 		return nil
 	}
-	tokens := exploreExactNameAnchorTokens(task)
+	tokens := exploreExactNameAnchorTaggedTokens(task)
 	if len(tokens) == 0 {
 		return nil
 	}
 	lookup := newExploreExactNameAnchorLookup(ctx, reader, ordinary)
+	groups := exploreConceptQueryGroups(task)
+	allGroupsMask := exploreConceptAllGroupsMask(groups)
+	var coveredByStrongProd uint64
+	if len(groups) >= 6 && len(lookup.rankedNodes) > 0 {
+		coveredByStrongProd = exploreArchitecturalStrongCoverage(groups, allGroupsMask, lookup.rankedNodes)
+	}
+	strongArchitecturalPool := len(groups) >= 6 && coveredByStrongProd != 0
 	out := make([]exploreSyntacticAnchor, 0, slots)
-	for _, token := range tokens {
+	for _, item := range tokens {
 		if ctx.Err() != nil {
 			break
 		}
-		nodes := s.exploreExactNameAnchorNodes(ctx, token, scope, lookup)
+		protectedProvenance := item.fenced || item.explicitCall
+		requireCorroboration := strongArchitecturalPool && !protectedProvenance
+		var tokenGroupBit uint64
+		if requireCorroboration {
+			tokenGroupBit = exploreConceptGroupsMask(item.token, groups) & allGroupsMask
+			if (tokenGroupBit & coveredByStrongProd) != 0 {
+				continue
+			}
+		}
+		nodes := s.exploreExactNameAnchorNodes(
+			ctx, task, intent, item.token, scope, lookup,
+			requireCorroboration, groups, allGroupsMask, tokenGroupBit,
+		)
 		if len(nodes) == 0 {
 			continue
 		}
-		anchor, ok := newExploreSyntacticAnchor(token)
+		anchor, ok := newExploreSyntacticAnchor(item.token)
 		if !ok || exploreExactNameAnchorDuplicate(anchor, shaped, out) {
 			continue
 		}
+		anchor.task = task
+		anchor.intent = intent
 		anchor.exactNodes = nodes
 		out = append(out, anchor)
 		if len(out) == slots {
@@ -115,6 +147,7 @@ type exploreExactNameAnchorLookup struct {
 	rankedNodes    []*graph.Node
 	rankedFiles    []string
 	pooledFiles    map[string]struct{}
+	pooledFilePeer map[string]string
 	fallbackTokens int
 	fileNodes      map[string]exploreExactNameFileNodes
 }
@@ -125,18 +158,28 @@ func newExploreExactNameAnchorLookup(
 	ordinary []*rerank.Candidate,
 ) *exploreExactNameAnchorLookup {
 	lookup := &exploreExactNameAnchorLookup{
-		reader:      reader,
-		fileBudget:  localizationFileBudgetFor(ctx),
-		pooledFiles: exploreRankedPoolFiles(ordinary),
-		fileNodes:   make(map[string]exploreExactNameFileNodes, exploreExactNameAnchorCaseFoldMaxFiles),
+		reader:         reader,
+		fileBudget:     localizationFileBudgetFor(ctx),
+		pooledFiles:    exploreRankedPoolFiles(ordinary),
+		pooledFilePeer: make(map[string]string, len(ordinary)),
+		fileNodes:      make(map[string]exploreExactNameFileNodes, exploreExactNameAnchorCaseFoldMaxFiles),
 	}
 	seenFiles := make(map[string]struct{}, exploreExactNameAnchorCaseFoldMaxFiles)
 	for _, candidate := range ordinary {
 		if candidate == nil || candidate.Node == nil {
 			continue
 		}
-		lookup.rankedNodes = append(lookup.rankedNodes, candidate.Node)
-		path := candidate.Node.FilePath
+		node := candidate.Node
+		lookup.rankedNodes = append(lookup.rankedNodes, node)
+		if node.FilePath != "" && node.ID != "" &&
+			exploreCodeDefinitionKind(node.Kind) && !exploreDraftIsTestNode(node) {
+			if first, exists := lookup.pooledFilePeer[node.FilePath]; !exists {
+				lookup.pooledFilePeer[node.FilePath] = node.ID
+			} else if first != node.ID {
+				lookup.pooledFilePeer[node.FilePath] = "*"
+			}
+		}
+		path := node.FilePath
 		if path == "" || len(lookup.rankedFiles) == exploreExactNameAnchorCaseFoldMaxFiles {
 			continue
 		}
@@ -147,6 +190,14 @@ func newExploreExactNameAnchorLookup(
 		lookup.rankedFiles = append(lookup.rankedFiles, path)
 	}
 	return lookup
+}
+
+func (lookup *exploreExactNameAnchorLookup) hasOtherPooledNodeInFile(node *graph.Node) bool {
+	if lookup == nil || node == nil || node.FilePath == "" || node.ID == "" {
+		return false
+	}
+	first, ok := lookup.pooledFilePeer[node.FilePath]
+	return ok && first != node.ID
 }
 
 func (lookup *exploreExactNameAnchorLookup) boundedFileNodes(
@@ -300,18 +351,36 @@ func (lookup *exploreExactNameAnchorLookup) caseFoldedMatches(
 // foreign homonyms cannot suppress bounded case-fold recovery.
 func (s *Server) exploreExactNameAnchorNodes(
 	ctx context.Context,
+	task string,
+	intent exploreQueryIntent,
 	token string,
 	scope query.QueryOptions,
 	lookup *exploreExactNameAnchorLookup,
+	requireCorroboration bool,
+	groups []exploreConceptGroup,
+	allGroupsMask uint64,
+	tokenGroupBit uint64,
 ) []*graph.Node {
 	eligibleNode := func(node *graph.Node) bool {
-		return node != nil && exploreSyntacticAnchorEligibleNode(node) &&
-			scope.ScopeAllows(node) && s.nodeInSessionScope(ctx, node)
+		if node == nil || !exploreSyntacticAnchorEligibleNodeWithIntent(task, intent, node) ||
+			!scope.ScopeAllows(node) || !s.nodeInSessionScope(ctx, node) {
+			return false
+		}
+		if !requireCorroboration {
+			return true
+		}
+		if lookup.hasOtherPooledNodeInFile(node) {
+			return true
+		}
+		identMask := exploreConceptGroupsMask(node.Name, groups) |
+			exploreConceptGroupsMask(exploreNodeQualName(node), groups) |
+			exploreConceptGroupsMask(nodeDisplayPath(node), groups)
+		return (identMask & allGroupsMask &^ tokenGroupBit) != 0
 	}
-	nodeScope := s.localizationNodeScope(
-		ctx, scope, graph.KindFunction, graph.KindMethod, graph.KindType, graph.KindMacro,
+	nodeScope := s.localizationNodeScopeWithTests(
+		ctx, scope, !intent.test, graph.KindFunction, graph.KindMethod, graph.KindType, graph.KindMacro,
 	)
-	selectMatches := func(matches []*graph.Node, exact bool, shared int) ([]*graph.Node, bool) {
+	selectMatches := func(matches []*graph.Node, exact bool, shared int, truncated bool) ([]*graph.Node, bool) {
 		eligibleShared := 0
 		eligible := make([]*graph.Node, 0, exploreExactNameAnchorMaxNodes)
 		pooled := make([]*graph.Node, 0, exploreExactNameAnchorMaxNodes)
@@ -334,7 +403,10 @@ func (s *Server) exploreExactNameAnchorNodes(
 			if len(pooled) > 0 {
 				return pooled, true
 			}
-			return lookup.preferredFileMatches(ctx, token, exact, nodeScope, eligibleNode), true
+			if pref := lookup.preferredFileMatches(ctx, token, exact, nodeScope, eligibleNode); len(pref) > 0 {
+				return pref, true
+			}
+			return nil, truncated || eligibleShared > 0
 		}
 		return eligible, eligibleShared > 0
 	}
@@ -347,12 +419,12 @@ func (s *Server) exploreExactNameAnchorNodes(
 		exploreExactNameAnchorMaxNodes,
 	)
 	if ok {
-		if exact, found := selectMatches(page.Nodes, true, page.Total); found {
+		if exact, found := selectMatches(page.Nodes, true, page.Total, page.Truncated); found {
 			return exact
 		}
 	}
 	matches, shared := lookup.caseFoldedMatches(ctx, token, nodeScope, eligibleNode)
-	selected, _ := selectMatches(matches, false, shared)
+	selected, _ := selectMatches(matches, false, shared, false)
 	return selected
 }
 
@@ -415,36 +487,81 @@ func exploreRankedPoolFiles(candidates []*rerank.Candidate) map[string]struct{} 
 	return files
 }
 
-// exploreExactNameAnchorTokens returns the bounded, deduplicated prose tokens
-// worth one name lookup each, then the tokens mined from code blocks. Tokens
-// the author wrote as prose rank first and the shared budget is unchanged, so
-// mining can only spend the lookups prose left over. Code-shaped tokens are
-// excluded on purpose: they already own the syntactic lane, and re-admitting
-// them here would spend the budget re-deriving anchors that exist.
-func exploreExactNameAnchorTokens(task string) []string {
-	seen := make(map[string]struct{}, exploreExactNameAnchorMaxTokens)
-	out := make([]string, 0, exploreExactNameAnchorMaxTokens)
-	for _, lane := range [2][]string{exploreUnquotedCodeTokens(task), exploreFencedCodeTokens(task)} {
+type exploreExactNameToken struct {
+	token        string
+	fenced       bool
+	explicitCall bool
+}
+
+// exploreExactNameAnchorTaggedTokens returns the bounded, deduplicated prose
+// tokens worth one name lookup each, then the tokens mined from code blocks,
+// annotated with fenced and explicit bare-call provenance. Tokens the author
+// wrote as prose rank first and the shared budget is unchanged, so mining can
+// only spend the lookups prose left over. Code-shaped tokens are excluded on
+// purpose: they already own the syntactic lane, and re-admitting them here
+// would spend the budget re-deriving anchors that exist.
+func exploreExactNameAnchorTaggedTokens(task string) []exploreExactNameToken {
+	hasParen := strings.IndexByte(task, '(') >= 0
+	seen := make(map[string]int, exploreExactNameAnchorMaxTokens)
+	var checkedCall map[string]bool
+	if hasParen {
+		checkedCall = make(map[string]bool, exploreExactNameAnchorMaxTokens)
+	}
+	callAnchor := func(token string) bool {
+		if !hasParen {
+			return false
+		}
+		if cached, ok := checkedCall[token]; ok {
+			return cached
+		}
+		res := exploreQueryHasBareCallAnchor(task, token)
+		checkedCall[token] = res
+		return res
+	}
+	out := make([]exploreExactNameToken, 0, exploreExactNameAnchorMaxTokens)
+	for laneIndex, lane := range [2][]string{exploreUnquotedCodeTokens(task), exploreFencedCodeTokens(task)} {
+		isFenced := laneIndex > 0
 		for _, raw := range lane {
 			token := strings.Trim(raw, "-_.:()[]{}<>,;'\"")
-			if !exploreExactNameAnchorToken(token) {
+			if !exploreExactNameAnchorBaseToken(token) {
 				continue
 			}
 			key := strings.ToLower(token)
-			if _, duplicate := seen[key]; duplicate {
+			if idx, dup := seen[key]; dup {
+				if isFenced {
+					out[idx].fenced = true
+				}
+				if hasParen && !out[idx].explicitCall && callAnchor(token) {
+					out[idx].explicitCall = true
+					out[idx].token = token
+				}
 				continue
 			}
-			seen[key] = struct{}{}
-			out = append(out, token)
 			if len(out) == exploreExactNameAnchorMaxTokens {
-				return out
+				continue
 			}
+			explicitCall := hasParen && callAnchor(token)
+			seen[key] = len(out)
+			out = append(out, exploreExactNameToken{
+				token:        token,
+				fenced:       isFenced,
+				explicitCall: explicitCall,
+			})
 		}
 	}
 	return out
 }
 
-func exploreExactNameAnchorToken(token string) bool {
+func exploreExactNameAnchorTokens(task string) []string {
+	tagged := exploreExactNameAnchorTaggedTokens(task)
+	out := make([]string, len(tagged))
+	for i, item := range tagged {
+		out[i] = item.token
+	}
+	return out
+}
+
+func exploreExactNameAnchorBaseToken(token string) bool {
 	if len(token) < exploreExactNameAnchorMinChars || len(token) > exploreExactNameAnchorMaxChars {
 		return false
 	}
@@ -574,7 +691,7 @@ func (s *Server) exploreQualifiedAnchorOwnerCandidate(
 		ctx,
 		reader,
 		owner,
-		s.localizationNodeScope(ctx, scope, graph.KindType, graph.KindInterface),
+		s.localizationNodeScopeWithTests(ctx, scope, !anchor.intent.test, graph.KindType, graph.KindInterface),
 		exploreExactNameAnchorOwnerRawScan,
 	)
 	if !ok {
@@ -591,7 +708,8 @@ func (s *Server) exploreQualifiedAnchorOwnerCandidate(
 			(node.Kind != graph.KindType && node.Kind != graph.KindInterface) {
 			continue
 		}
-		if !scope.ScopeAllows(node) || !s.nodeInSessionScope(ctx, node) {
+		if !scope.ScopeAllows(node) || !s.nodeInSessionScope(ctx, node) ||
+			exploreLocalizationTestLaneNodeWithIntent(anchor.task, node, anchor.intent) {
 			continue
 		}
 		if eligibleScanned == exploreExactNameAnchorOwnerScan {

@@ -1648,6 +1648,48 @@ func parseLastReturnTypeForError(result string) string {
 	return ""
 }
 
+// goTypeSpecDef returns the node a type's lines and doc comment come from.
+// A single `type X ...` declaration uses the declaration itself. In a
+// grouped `type ( ... )` block it is the type's own spec (the parent of the
+// name), so each type spans only its own lines instead of the whole block.
+func goTypeSpecDef(decl, name *parser.CapturedNode) *parser.CapturedNode {
+	if decl == nil || decl.Node == nil || name == nil || name.Node == nil {
+		return decl
+	}
+	spec := name.Node.Parent()
+	if spec == nil || spec.Parent() == nil || spec.Type() == "type_declaration" {
+		return decl
+	}
+	grouped := false
+	list := spec.Parent()
+	for i := 0; i < int(list.ChildCount()); i++ {
+		if list.Child(i).Type() == "(" {
+			grouped = true
+			break
+		}
+	}
+	if !grouped {
+		return decl
+	}
+	return &parser.CapturedNode{
+		Text:      decl.Text,
+		StartLine: int(spec.StartPoint().Row),
+		EndLine:   int(spec.EndPoint().Row),
+		StartCol:  int(spec.StartPoint().Column),
+		EndCol:    int(spec.EndPoint().Column),
+		Node:      spec,
+	}
+}
+
+// goTypeDoc returns the doc comment of a type: the one above its own spec,
+// falling back to the one above the enclosing `type (` group, as go/doc does.
+func goTypeDoc(src []byte, decl, def *parser.CapturedNode) string {
+	if doc := ExtractDocAboveByte(src, int(def.Node.StartByte()), DocLangSlashSlash); doc != "" || def == decl {
+		return doc
+	}
+	return ExtractDocAboveByte(src, int(decl.Node.StartByte()), DocLangSlashSlash)
+}
+
 // emitTypeDecl handles the generic `type X <body>` form. The body node
 // discriminates struct vs interface vs named primitive — interfaces
 // carry their method-signature set in Meta for structural inference.
@@ -1657,7 +1699,8 @@ func (e *GoExtractor) emitTypeDecl(m parser.QueryResult, filePath, fileID string
 		return
 	}
 	seen[name] = true
-	def := m.Captures["typedef.def"]
+	decl := m.Captures["typedef.def"]
+	def := goTypeSpecDef(decl, m.Captures["typedef.name"])
 	body := m.Captures["typedef.body"]
 	id := filePath + "::" + name
 
@@ -1679,7 +1722,7 @@ func (e *GoExtractor) emitTypeDecl(m parser.QueryResult, filePath, fileID string
 			isStruct = true
 		}
 	}
-	if doc := ExtractDocAboveByte(src, int(def.Node.StartByte()), DocLangSlashSlash); doc != "" {
+	if doc := goTypeDoc(src, decl, def); doc != "" {
 		node.Meta["doc"] = doc
 	}
 	node.Meta["visibility"] = VisibilityByCase(name)
@@ -1908,7 +1951,8 @@ func (e *GoExtractor) emitTypeAlias(m parser.QueryResult, filePath, fileID strin
 		return
 	}
 	seen[name] = true
-	def := m.Captures["alias.def"]
+	decl := m.Captures["alias.def"]
+	def := goTypeSpecDef(decl, m.Captures["alias.name"])
 	id := filePath + "::" + name
 	node := &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
@@ -1921,7 +1965,7 @@ func (e *GoExtractor) emitTypeAlias(m parser.QueryResult, filePath, fileID strin
 			"alias": true,
 		},
 	}
-	if doc := ExtractDocAboveByte(src, int(def.Node.StartByte()), DocLangSlashSlash); doc != "" {
+	if doc := goTypeDoc(src, decl, def); doc != "" {
 		node.Meta["doc"] = doc
 	}
 	node.Meta["visibility"] = VisibilityByCase(name)

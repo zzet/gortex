@@ -20,6 +20,29 @@ import (
 // Preset names are deliberately not reserved: a user custom provider of
 // the same name (providers.json or inline `llm.custom`) always wins.
 var gatewayPresets = map[string]CustomProvider{
+	// AIGROW (https://aigrow.gg/ai-api/guide) serves Claude, GPT, Gemini,
+	// Grok, Qwen and Kimi models over the OpenAI Chat Completions API with
+	// bare model ids (list with prices: GET /v1/models, no key needed). The
+	// default model reasons; on the expand pass "low" kept it to 62-76
+	// reasoning tokens, so the JSON fits in the 192-token budget.
+	"aigrow": {
+		BaseURL:         "https://aigrow.gg/v1",
+		Model:           "gpt-6.1-sol",
+		APIKeyEnv:       "AIGROW_API_KEY",
+		SchemaMode:      "json_schema",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "low",
+	},
+	// airub (https://airub.ru/docs) is an OpenAI-compatible API for GPT,
+	// Claude, Gemini, Grok and other models; model ids are bare (list:
+	// GET /v1/models, needs the key).
+	"airub": {
+		BaseURL:       "https://api.airub.ru/v1",
+		Model:         "gpt-5.4-mini",
+		APIKeyEnv:     "AIRUB_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
 	// API Route (https://www.api-route.com/docs/overview) uses the
 	// OpenAI Chat Completions API with bare model ids.
 	"api-route": {
@@ -37,6 +60,18 @@ var gatewayPresets = map[string]CustomProvider{
 		BaseURL:       "https://api.atlara.ai/v1",
 		Model:         "deepseek/deepseek-v4-flash",
 		APIKeyEnv:     "ATLARA_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
+	// Brocoding (https://brocod.ing/models) is a pay-as-you-go gateway for
+	// Claude, GPT, Gemini, DeepSeek, GLM, Kimi and other models over the
+	// OpenAI Chat Completions API; model ids are bare (list: GET /v1/models,
+	// needs the key). The default model answers the expand pass with JSON
+	// without a reasoning setting.
+	"brocoding": {
+		BaseURL:       "https://brocod.ing/v1",
+		Model:         "deepseek-v4.1",
+		APIKeyEnv:     "BROCODING_API_KEY",
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},

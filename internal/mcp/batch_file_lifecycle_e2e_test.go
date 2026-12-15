@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
+	"github.com/zzet/gortex/internal/config"
 )
 
 // TestAtomicBatchLifecycleRefreshesRealGraph drives move_file and delete_file
@@ -19,6 +20,8 @@ import (
 func TestAtomicBatchLifecycleRefreshesRealGraph(t *testing.T) {
 	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
 	srv, dir := setupTestServer(t)
+	srv.editAckMode = config.EditAckFull
+	t.Cleanup(srv.DrainBackground)
 	extra := filepath.Join(dir, "extra.go")
 	if err := os.WriteFile(extra, []byte("package main\n\nfunc extraFn() {}\n"), 0o644); err != nil {
 		t.Fatal(err)

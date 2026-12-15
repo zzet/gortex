@@ -10,12 +10,15 @@ import (
 // stubDaemonTool routes callServerTool's daemon-socket fallback to a canned
 // response map, so hook handlers that fan out to graph tools are exercised over
 // the production transport without touching a real daemon. A missing tool name
-// yields "" (unreachable/no-signal), matching how the daemon degrades.
+// yields ("", false) — not reached, matching how the daemon degrades — so the
+// call falls through to HTTP as it would with no daemon; a present one is a
+// daemon that answered.
 func stubDaemonTool(t *testing.T, responses map[string]string) {
 	t.Helper()
 	old := callServerToolDaemonFn
-	callServerToolDaemonFn = func(_, name string, _ map[string]any) string {
-		return responses[name]
+	callServerToolDaemonFn = func(_, name string, _ map[string]any) (string, bool) {
+		raw, ok := responses[name]
+		return raw, ok
 	}
 	t.Cleanup(func() { callServerToolDaemonFn = old })
 }

@@ -311,6 +311,15 @@ func fixtureStartupGrep(marker string) int {
 		_ = f.Close()
 		fmt.Println(`{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"repository is loading"}}`)
 	case os.IsExist(err):
+		// A slow readiness-side answer: the hook announces that it is in
+		// flight, then holds its decision for the configured time.
+		if hold := os.Getenv("LOAD_FIXTURE_GREP_HOLD"); hold != "" {
+			delay, err := time.ParseDuration(hold)
+			if err != nil || os.WriteFile(marker+".held", nil, 0o600) != nil {
+				return 7
+			}
+			time.Sleep(delay)
+		}
 		fmt.Println(`{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"file indexed"}}`)
 	default:
 		return 7

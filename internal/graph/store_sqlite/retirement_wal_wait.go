@@ -139,13 +139,43 @@ func (s *Store) awaitWALUnderCeiling(ctx context.Context, generationID int64, ep
 	return nil
 }
 
-// AwaitWarmupWAL is the producer boundary for bounded startup-restage chunks.
-// It holds no writer or reader while the existing reclaim makes progress.
-// Unlike retirement's best-effort wait, refusal stops the next warmup chunk.
+// AnnounceRefreshWALWait keeps reclaim serving a blocked producer between
+// attempts. It grants no build-lane exemption. Release it when the timer
+// expires (even if build admission is closed) or the checkout stops.
+func (s *Store) AnnounceRefreshWALWait() func() {
+	if s.coreless() {
+		return func() {}
+	}
+	s.warmupWALWaiters.Add(1)
+	s.RequestWALReclaim()
+	return func() { s.warmupWALWaiters.Add(-1) }
+}
+
+// RefreshWALReady checks withdrawal headroom without starting a wait or
+// acquiring the writer. Each withdrawal still checks again before writing.
+func (s *Store) RefreshWALReady() bool {
+	threshold, ceiling := s.walReclaimBounds()
+	mark := retirementWALMark(threshold, ceiling)
+	if mark <= 0 || s.dbPath == "" {
+		return true
+	}
+	return s.warmupWALReady(walFileSize(s.dbPath+"-wal"), mark, ceiling)
+}
+
+// AwaitWarmupWAL guards bounded startup-restage and background generation
+// chunks. It holds no store lock while reclaim runs, even if the generation
+// keeps its bulk lease. Unlike retirement's best-effort wait, refusal stops
+// the next chunk.
 // A reset allocation below half the ceiling remains reusable; a logical reset
 // alone cannot admit a physical file that has consumed that chunk headroom.
 // This early pressure boundary is not an arbitrary-transaction byte quota.
 func (s *Store) AwaitWarmupWAL(ctx context.Context) error {
+	return s.awaitWarmupWAL(ctx, retirementWALWaitMax)
+}
+
+// maxWait bounds only the reclaim wait. A timeout of our own is pressure;
+// cancellation of the caller is not, even when both deadlines race.
+func (s *Store) awaitWarmupWAL(ctx context.Context, maxWait time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -155,14 +185,18 @@ func (s *Store) AwaitWarmupWAL(ctx context.Context) error {
 		return nil
 	}
 	ready := func() bool {
-		return s.retirementLogBytes() < mark && walFileSize(s.dbPath+"-wal") <= ceiling/2
+		return s.warmupWALReady(walFileSize(s.dbPath+"-wal"), mark, ceiling)
 	}
 	if ready() {
 		return nil
 	}
 	s.warmupWALWaiters.Add(1)
 	defer s.warmupWALWaiters.Add(-1)
-	if err := s.waitForWALReclaim(ctx, retirementWALWaitMax, ready); err != nil {
+	if own, _ := ctx.Value(checkoutWithdrawalKey{}).(bool); own {
+		s.walReclaim.cycle.withdrawalWaiting.Add(1)
+		defer s.walReclaim.cycle.withdrawalWaiting.Add(-1)
+	}
+	if err := s.waitForWALReclaim(ctx, maxWait, ready); err != nil {
 		if ctx.Err() == nil {
 			// Name the reclaim's last attempt, so a refusal says what kept
 			// the log over its mark (a reader, an edit burst, a busy lane).
@@ -170,9 +204,15 @@ func (s *Store) AwaitWarmupWAL(ctx context.Context) error {
 			return fmt.Errorf("%w (wal_bytes=%d mark=%d reclaim_last=%s/%s): %w",
 				ErrWarmupWALPressure, s.retirementLogBytes(), mark, st.LastOutcome, st.LastReason, err)
 		}
-		return err
+		return ctx.Err()
 	}
 	return nil
+}
+
+// warmupWALReady is shared by producers and the reclaim loop: a valid
+// ceiling can require physical headroom before the live WAL reaches its mark.
+func (s *Store) warmupWALReady(fileBytes, mark, ceiling int64) bool {
+	return mark <= 0 || s.dbPath == "" || (fileBytes <= ceiling/2 && s.retirementLogBytes() < mark)
 }
 
 func (s *Store) waitForWALReclaim(ctx context.Context, maxWait time.Duration, ready func() bool) error {
@@ -182,17 +222,28 @@ func (s *Store) waitForWALReclaim(ctx context.Context, maxWait time.Duration, re
 	waitCtx, cancel := context.WithTimeout(ctx, maxWait)
 	defer cancel()
 	s.RequestWALReclaim()
-	poll := time.NewTicker(retirementWALWaitPoll)
+	// A withdrawal may need several resets in one short allowance. Notice
+	// completed resets at the writer gate's cadence without nudging reclaim
+	// more often or changing long retirement and warmup polls.
+	interval := retirementWALWaitPoll
+	if maxWait <= withdrawalWaitBudget {
+		interval = min(interval, walBoundPoll)
+	}
+	nextNudge := time.Now().Add(retirementWALWaitPoll)
+	poll := time.NewTicker(interval)
 	defer poll.Stop()
 	for {
 		select {
 		case <-waitCtx.Done():
 			return waitCtx.Err()
-		case <-poll.C:
+		case now := <-poll.C:
 			if ready() {
 				return nil
 			}
-			s.RequestWALReclaim()
+			if !now.Before(nextNudge) {
+				s.RequestWALReclaim()
+				nextNudge = now.Add(retirementWALWaitPoll)
+			}
 		}
 	}
 }
@@ -232,12 +283,21 @@ func (s *Store) yieldToEditWriters(ctx context.Context) {
 		return
 	}
 	s.walReclaim.cycle.retirementEditYields.Add(1)
-	deadline := time.Now().Add(retirementEditYieldMax)
-	for s.writeWanted() && ctx.Err() == nil {
-		if !time.Now().Before(deadline) {
-			s.walReclaim.cycle.retirementEditYieldTimeouts.Add(1)
-			return
-		}
-		time.Sleep(retirementEditYieldPoll)
+	if !yieldToEditWritersWhile(ctx, s.writeWanted, retirementEditYieldMax) {
+		s.walReclaim.cycle.retirementEditYieldTimeouts.Add(1)
 	}
+}
+
+// A checkout's own refresh ticket must not stand down the build it awaits.
+// Retirement and private builders therefore share the wait, not the predicate.
+func yieldToEditWritersWhile(ctx context.Context, wanted func() bool, limit time.Duration) bool {
+	deadline := time.Now().Add(limit)
+	for wanted() && ctx.Err() == nil {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		time.Sleep(min(remaining, retirementEditYieldPoll))
+	}
+	return true
 }

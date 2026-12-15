@@ -29,7 +29,7 @@ func TestPerformanceCheckoutSearcherFirstSearchAfterEditTiming(t *testing.T) {
 func textTimeFirstSearch(t *testing.T, predirty int) {
 	layout := accumulatedDirtyIndependent
 	f := newCoordinatorFixtureWithTree(t, accumulatedDirtyTree(layout))
-	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
 	ctx := context.Background()
 	write := func(i int, body, comment bool) {
 		if err := os.WriteFile(filepath.Join(f.worktree, accumulatedDirtyUnitPath(layout, i)),

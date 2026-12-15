@@ -139,11 +139,21 @@ out-of-order or lost-write outcomes. No state is regenerated after dispatch.
 Rename retains the seven positive new-symbol probes and adds a distinct
 old-source absence probe/readback. Delete requires the exact scoped producer
 `symbol not found` refusal, complete nontruncated graph/search collections and
-a surviving declaration. A missing body, transport failure or empty partial
-page cannot stand in for absence. The same bound prober proves the original
-symbol exists during untimed setup; only replies sent after the actual edit
-wire start can earn post-edit absence. Expected refusals retain their own raw
-identity, endpoint and report count; they are not ordinary successful RPCs.
+a surviving declaration. The refusal is either the prose first line
+`symbol not found: <scoped id>` (optionally with its `— did you mean` suffix,
+and with at most one freshness tier line before or after it) or, for a source
+read while the edit is still pending, the typed error: one text block on an
+`isError` reply whose JSON body has `error_code: symbol_not_found`,
+`message: symbol not found: <scoped id>`, `data.id` equal to the scoped id and
+`data.reason: removed by pending edit`, with no `retriable` flag and no
+guidance keys. Other `data` keys (the recovery hints) and a `freshness` key are
+allowed. The older recoverable-guidance shape, which has `condition` instead of
+`error_code`, does not count as absence here. A missing body, transport failure
+or empty partial page cannot stand in for absence. The same bound prober proves
+the original symbol exists during untimed setup; only replies sent after the
+actual edit wire start can earn post-edit absence. Expected refusals retain
+their own raw identity, endpoint and report count; they are not ordinary
+successful RPCs.
 These new operation cells require actual runtime evidence before acceptance;
 other kinds and unsupported combinations fail explicitly.
 
@@ -237,8 +247,9 @@ JSON object whose numbers stay exact after the CLI's float64 re-encoding; the
 is a probe error with its stdout kept as evidence only. Probe cadence is bounded
 by process start, daemon dial and exit rather than 25 ms, and a probe's start is
 its process start. Rename, delete and relocation are refused in CLI mode,
-because their expected absence must be the exact scoped not-found refusal, and
-paired runs refuse CLI probes.
+because their expected absence must be the exact scoped not-found refusal (the
+prose line or the typed error described above), and paired runs refuse CLI
+probes.
 
 Each report's `output_modes` accounts every mode: `json`, `toon`, `compact`,
 `cli` and `gcx`, each `selected`, `not_selected` or `unavailable` with a
@@ -935,6 +946,60 @@ index; queryability and enrichment are separate observed upper bounds with a
 recorded polling interval. Older daemons without `loaded_roots` retain their
 legacy receipt and must still pass source-backed per-root checks.
 
+## Agent development loop
+
+```sh
+go run -trimpath ./bench/load agent-loop --binary /private/bin/gortex --scratch /private/results
+```
+
+Each cell starts a private daemon and one linked checkout. **1, 4, 8 and 32**
+concurrent MCP sessions edit distinct files, first in independent Go packages,
+then with a shared pricing helper and caller. Use `--agents 4 --topology shared
+--loops 2` for a smaller run. Fixture generation, boot and exact worktree admission
+are outside the measured workflow. All cells retain their repositories, stores,
+logs and raw replies under `--scratch`.
+
+Each agent explores once, then repeats editing context → impact → guarded edit →
+immediate symbol source → unstaged change detection → affected tests → diff review.
+`gortex_only_percent` counts offered loops that finish all required steps without
+native tools. Impact must prove the expected direct callers, and test discovery
+must find the fixture test. Change detection checks symbol membership in the
+cumulative unstaged diff, not which edit introduced it. Source and diff review
+must show the entire updated declaration, even in a capped diff. A partial risk
+walk (`review.diff_context` with `complete: false`) does not invalidate it.
+
+First-response accuracy counts only the first try of each logical step. A
+checkout still routing or a route moved before admission permits resending
+the same edit. Dispatcher busy replies permit resending a read or edit only
+with explicit non-delivery. Resends use bounded backoff within the original
+`--deadline`; an edit stops if another attempt as slow as the refusal plus
+backoff would not fit. Only a confirmed no-write refusal permits a native
+edit against the verified predecessor. Ambiguous writes are reconciled on
+disk, never replayed. A failed fallback leaves the loop incomplete. Product
+misses remain in the report; setup, cancellation, daemon crashes, forced
+shutdown and artifact failures fail the command.
+
+`report.json` and stdout contain per-cell metrics and per-loop outcomes.
+`attempts.jsonl` retains individual attempts. `route_moved_refusals` counts
+replies; `edits_with_route_moved`, `route_moved_edits_resent` and
+`route_moved_edits_recovered` count distinct edits. Recovery means an ACK
+after resending, not necessarily Gortex-only completion of the whole loop.
+
+ACK latency ends at the first correct `read.source` response, including exact
+projected source while relationships are pending. It includes RPC time and
+retry waits (`--poll` defaults to 50 ms for pending or stale reads). Each
+acknowledged edit reports source tries, RPC time and wait time. Percentiles
+exclude ACKs without a usable read; `ack_to_semantic_censored` counts them.
+
+Token counts cover MCP response text including retries and notes, not prompts
+or native tools. `tokens_per_completed_loop` includes recovered loops;
+`tokens_per_gortex_only_loop` excludes them. Unrelated publication time is a
+lower bound: reported barrier waits and actual retry delays when the complete
+pending list identifies only independent peers. In independent cells it also
+counts `view_building` retry delays between an exact view and the next local
+edit when a peer acknowledged pending publication after that exact view and
+before the blocked request. Missing measurements are not zeros.
+
 ## Primary contract freshness
 
 `--scenario contract-freshness` (never part of `all`) measures how long a
@@ -1192,6 +1257,41 @@ Raw frames may contain source or private paths: keep these reports private.
 Enabled healthy calls incur transient observation work; failure encoding occurs
 after the measured return timestamp. This option adds no RPC or retry and does
 not change request-plan identity, deadlines, pacing or success criteria.
+
+Standalone `run` also accepts `--retain-response-bodies`, for offline
+re-scoring of a recorded cell: listing the empty answers a run served, reading
+what an error body said, or picking requests to replay on an idle daemon. It
+defaults off and is for diagnosis only: a run with it on is never a gate run.
+When enabled, every workload `tools/call` attempt writes one JSON line to
+`<out>.bodies.jsonl` (the run JSON path with `.json` replaced). A line carries
+`seq` (also the attempt's `response_body_seq`), the JSON-RPC `wire_id` when the
+socket transport supplies it, the attempt's tool, role, `request_sha256`,
+agent, step, slot, retry, timing, outcome and code, the call's `arguments`,
+and the `result` with `result_bytes` and `result_sha256` of the bytes as
+received (the embedded JSON is compacted). A call without a result keeps its
+JSON-RPC error as `rpc_error`. A result is kept whole or not at all: one over
+1 MiB has status `oversize`, and one that is not valid JSON `invalid_json`;
+both keep only the byte count and hash. Arguments over 1 MiB are omitted the
+same way. `--response-body-limit-mib` (1..1024, default 64) caps the file;
+once a record would pass the cap, that record and every later one are counted
+as `cap_exhausted` and not written, so the file is always a whole prefix of
+the run. The report's `response_body_capture` block records the path, limits
+and counts, and a write failure makes the run incomplete. The record is built
+after the attempt's return time and outcome are fixed and adds no RPC, retry
+or request-plan change. Control and diagnostic calls (status, gauges, catalog
+probes) and the `smoke` and paired commands are not covered.
+
+The bodies file holds tool arguments and results, which can include source
+code and private paths. It is created owner-only (mode 0600 on POSIX), is
+refused rather than overwritten if it already exists, stays on the measuring
+host, and must never be attached to an issue or committed. Example, the empty
+successful `search_symbols` answers with the arguments to replay them:
+
+```sh
+jq -c 'select(.tool == "search.symbols" and .outcome == "success" and .status == "exact")
+  | select((.result.content[0].text | fromjson? | .total) == 0)
+  | {seq, arguments}' run.bodies.jsonl
+```
 
 Completed private stores/clones are removed by default while JSON, logs and
 profiles remain. This prevents earlier scenarios' retained stores from using

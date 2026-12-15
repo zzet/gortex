@@ -412,3 +412,33 @@ func assertNoStateFiles(t *testing.T, dir string) {
 		t.Errorf("expected no state files, found %d", len(entries))
 	}
 }
+
+// writesInDiffedRepo reports "can't tell" (ok=false), so the hook warns,
+// whenever it cannot rule out a write the diff would report.
+func TestWritesInDiffedRepoCantTell(t *testing.T) {
+	outside := filepath.Join(filepath.Dir(repoFixtureRoot), "elsewhere", "b.go")
+	inside := filepath.Join(repoFixtureRoot, "a.go")
+	cases := []struct {
+		name      string
+		session   string
+		writes    []string
+		truncated bool
+		repoRoot  string
+	}{
+		{name: "no session id", session: "", writes: []string{inside}, repoRoot: repoFixtureRoot},
+		{name: "relative repo_root", session: "w1", writes: []string{inside}, repoRoot: "repo"},
+		{name: "missing repo_root", session: "w2", writes: []string{inside}},
+		{name: "capped log, nothing under the root", session: "w3", writes: []string{outside}, truncated: true, repoRoot: repoFixtureRoot},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withSessionDir(t)
+			if tc.session != "" {
+				saveSessionState(tc.session, sessionState{WrittenPaths: tc.writes, WrittenPathsTruncated: tc.truncated})
+			}
+			if written, ok := writesInDiffedRepo(sessionScope{SessionID: tc.session}, &changeSet{RepoRoot: tc.repoRoot}); ok {
+				t.Errorf("ok = true (files %v), want can't tell", written.OwnedFiles)
+			}
+		})
+	}
+}
