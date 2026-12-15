@@ -39,7 +39,7 @@ func installStaleDaemonFixture(t *testing.T, daemonVer, binaryVer string) *stale
 	if err != nil {
 		t.Fatal(err)
 	}
-	serviceProgram = func() (string, bool) { return exe, serviceActive() }
+	serviceProgram = func() (serviceTarget, bool) { return serviceTarget{program: exe}, serviceActive() }
 	serviceRestart = func(io.Writer) error {
 		f.restarts.Add(1)
 		f.mu.Lock()

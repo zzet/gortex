@@ -61,6 +61,7 @@ func restoreSeams() {
 	stopStaleDaemon = stopDaemonForHandoff
 	serviceActive = defaultServiceActive
 	serviceProgram = defaultServiceProgram
+	launchdKickstart = defaultLaunchdKickstart
 	serviceConfigured = defaultServiceConfigured
 	serviceRestart = defaultServiceRestart
 }
@@ -69,10 +70,13 @@ func restoreSeams() {
 // dir per test so concurrent runs and prior fail-markers don't interfere.
 func isolateSpawnLock(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	prevServiceProgram := serviceProgram
+	serviceProgram = func() (serviceTarget, bool) { return serviceTarget{}, false }
 	prevServiceConfigured := serviceConfigured
 	serviceConfigured = func() bool { return false }
 	_ = os.Remove(daemon.SpawnFailMarkerPath())
 	t.Cleanup(func() {
+		serviceProgram = prevServiceProgram
 		serviceConfigured = prevServiceConfigured
 		_ = os.Remove(daemon.SpawnFailMarkerPath())
 		_ = os.Remove(daemon.SpawnLockPath())

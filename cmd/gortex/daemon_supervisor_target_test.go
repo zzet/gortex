@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,21 +19,26 @@ func TestEnsureDaemonPinnedService(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name  string
-		probe func() (string, bool)
+		probe func() (serviceTarget, bool)
 	}{
-		{"different program", func() (string, bool) { return old, true }},
-		{"unknown program", func() (string, bool) { return "", true }},
-		{"missing program", func() (string, bool) { return old + ".missing", true }},
-		{"launchd unreadable", func() (string, bool) {
+		{"different program", func() (serviceTarget, bool) { return serviceTarget{program: old}, true }},
+		{"unknown program", func() (serviceTarget, bool) { return serviceTarget{program: ""}, true }},
+		{"missing program", func() (serviceTarget, bool) { return serviceTarget{program: old + ".missing"}, true }},
+		{"launchd unreadable", func() (serviceTarget, bool) {
 			// A missing service in one domain says nothing about a domain we could not read.
 			script := newProbeScript(launchctlPrintNoService, launchctlNoSuchService, nil).
 				answer("gui/501/"+daemonServiceName, "", 1, nil)
-			return launchdHandoffTarget(501, script.probe)
+			return handoffTarget("darwin", 501, script.probe, nil)
 		}},
-		{"systemd unreachable", func() (string, bool) {
+		{"system-wide user unit", func() (serviceTarget, bool) {
+			return handoffTarget("linux", 501, nil, func() (string, error) {
+				return "ActiveState=active\nExecStart={ path=" + old + " ; argv[]=" + old + " daemon start ; }\n", nil
+			})
+		}},
+		{"systemd unreachable", func() (serviceTarget, bool) {
 			return systemdHandoffTarget("", errors.New("bus unavailable"))
 		}},
-		{"systemd activating", func() (string, bool) {
+		{"systemd activating", func() (serviceTarget, bool) {
 			return systemdHandoffTarget("ActiveState=activating\n", nil)
 		}},
 	} {
@@ -71,22 +77,43 @@ func TestEnsureDaemonPinnedService(t *testing.T) {
 func TestLoadedServiceProgram(t *testing.T) {
 	script := newProbeScript(launchctlPrintNoService, launchctlNoSuchService, nil).
 		answer("user/501/"+daemonServiceName, launchctlPrintRunning, 0, nil)
-	exe, ok := launchdHandoffTarget(501, script.probe)
-	if !ok || exe != "/opt/homebrew/bin/gortex" {
-		t.Fatalf("loaded launchd program = %q, loaded=%v", exe, ok)
+	exe, ok := handoffTarget("darwin", 501, script.probe, nil)
+	if !ok || exe.program != "/opt/homebrew/bin/gortex" {
+		t.Fatalf("loaded launchd program = %q, loaded=%v", exe.program, ok)
 	}
 	got, ok := systemdHandoffTarget("ExecStart={ path=/usr/local/bin/gortex ; argv[]=/usr/local/bin/gortex daemon start ; ignore_errors=no ; }\nActiveState=active\n", nil)
-	if !ok || got != "/usr/local/bin/gortex" || systemdProgram("not a program") != "" {
-		t.Fatalf("loaded systemd program = %q", got)
+	if !ok || got.program != "/usr/local/bin/gortex" || systemdProgram("not a program") != "" {
+		t.Fatalf("loaded systemd program = %q", got.program)
+	}
+}
+
+func TestEnsureDaemonRestartsVerifiedDomain(t *testing.T) {
+	f := installStaleDaemonFixture(t, "v0.64.12", "v0.64.13")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "user/501/" + daemonServiceName
+	script := newProbeScript(launchctlPrintNoService, launchctlNoSuchService, nil).
+		answer(path, "program = "+exe+"\n", 0, nil)
+	serviceProgram = func() (serviceTarget, bool) { return handoffTarget("darwin", 501, script.probe, nil) }
+	var restarted string
+	launchdKickstart = func(w io.Writer, target string) error {
+		restarted = target
+		return serviceRestart(w)
+	}
+	decision, _, err := ensureDaemonReadyWithError(true)
+	if err != nil || decision != daemonReady || restarted != path || f.restarts.Load() != 1 || f.stops.Load() != 0 || f.spawns.Load() != 0 {
+		t.Fatalf("restarted %q, want %q: decision=%v err=%v", restarted, path, decision, err)
 	}
 }
 
 func TestEnsureDaemonSupervisorAbsent(t *testing.T) {
-	for name, probe := range map[string]func() (string, bool){
-		"launchd absent": func() (string, bool) {
-			return launchdHandoffTarget(501, newProbeScript(launchctlPrintNoService, launchctlNoSuchService, nil).probe)
+	for name, probe := range map[string]func() (serviceTarget, bool){
+		"launchd absent": func() (serviceTarget, bool) {
+			return handoffTarget("darwin", 501, newProbeScript(launchctlPrintNoService, launchctlNoSuchService, nil).probe, nil)
 		},
-		"systemd inactive": func() (string, bool) {
+		"systemd inactive": func() (serviceTarget, bool) {
 			return systemdHandoffTarget("ActiveState=inactive\n", nil)
 		},
 	} {

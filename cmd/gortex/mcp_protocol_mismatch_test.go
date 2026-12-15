@@ -280,7 +280,7 @@ func TestRunMCPHandoffMismatchSurvivesUnavailableProxy(t *testing.T) {
 						}
 						return old
 					}
-					serviceActive = func() bool { return false }
+					serviceProgram = func() (serviceTarget, bool) { return serviceTarget{}, false }
 					stopStaleDaemon = func(identity daemonIdentity) error {
 						stoppedMismatch = identity.mismatch()
 						alive = false

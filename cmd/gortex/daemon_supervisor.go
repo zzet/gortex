@@ -36,6 +36,7 @@ var (
 	serviceConfigured = defaultServiceConfigured
 	serviceStop       = defaultServiceStop
 	serviceRestart    = defaultServiceRestart
+	launchdKickstart  = defaultLaunchdKickstart
 )
 
 // defaultServiceConfigured reports whether a user-level OS service unit
@@ -160,39 +161,34 @@ func defaultServiceActive() bool {
 
 const pinnedServiceRemedy = "if the service points to another binary, update the executable path, reload the service definition and start the new version"
 
-// Only confirmed absence permits automatic replacement outside the supervisor.
-func defaultServiceProgram() (program string, supervised bool) {
-	var path string
-	var err error
-	switch runtime.GOOS {
+type serviceTarget struct {
+	program     string
+	launchdPath string
+}
+
+func defaultServiceProgram() (serviceTarget, bool) {
+	return handoffTarget(runtime.GOOS, os.Getuid(), launchctlPrint, func() (string, error) {
+		out, err := exec.Command("systemctl", "--user", "show", "--property=ActiveState,ExecStart", daemonServiceName).Output()
+		return string(out), err
+	})
+}
+
+// A loaded unit can come from a system-wide user-unit directory, independent of the user's home.
+func handoffTarget(goos string, uid int, launchd launchdProbe, systemd func() (string, error)) (serviceTarget, bool) {
+	switch goos {
 	case "darwin":
-		path, err = launchdPlistPath()
+		state, lookup := loadedLaunchdService(uid, launchd)
+		return serviceTarget{program: state.Program, launchdPath: state.ServicePath}, lookup != launchdAbsent
 	case "linux":
-		path, err = systemdUnitPath()
+		return systemdHandoffTarget(systemd())
 	default:
-		return "", false
+		return serviceTarget{}, false
 	}
-	if err != nil {
-		return "", true
-	}
-	if _, err := os.Stat(path); err != nil {
-		return "", !os.IsNotExist(err)
-	}
-	if runtime.GOOS == "darwin" {
-		return launchdHandoffTarget(os.Getuid(), launchctlPrint)
-	}
-	out, err := exec.Command("systemctl", "--user", "show", "--property=ActiveState,ExecStart", daemonServiceName).Output()
-	return systemdHandoffTarget(string(out), err)
 }
 
-func launchdHandoffTarget(uid int, probe launchdProbe) (string, bool) {
-	state, lookup := loadedLaunchdService(uid, probe)
-	return state.Program, lookup != launchdAbsent
-}
-
-func systemdHandoffTarget(out string, err error) (string, bool) {
+func systemdHandoffTarget(out string, err error) (serviceTarget, bool) {
 	if err != nil {
-		return "", true
+		return serviceTarget{}, true
 	}
 	var program, state string
 	for line := range strings.SplitSeq(out, "\n") {
@@ -206,12 +202,20 @@ func systemdHandoffTarget(out string, err error) (string, bool) {
 	}
 	switch state {
 	case "active":
-		return program, true
+		return serviceTarget{program: program}, true
 	case "inactive", "failed":
-		return "", false
+		return serviceTarget{}, false
 	default:
-		return "", true
+		return serviceTarget{}, true
 	}
+}
+
+// A user-domain LaunchAgent can differ from the one registered in the GUI domain.
+func (target serviceTarget) restart(w io.Writer) error {
+	if target.launchdPath != "" {
+		return launchdKickstart(w, target.launchdPath)
+	}
+	return serviceRestart(w)
 }
 
 func systemdProgram(out string) string {
@@ -305,12 +309,19 @@ func defaultServiceRestart(w io.Writer) error {
 		}
 	case "darwin":
 		label := fmt.Sprintf("gui/%d/%s", os.Getuid(), daemonServiceName)
-		if err := runCmd(w, "launchctl", "kickstart", "-k", label); err != nil {
-			return fmt.Errorf("launchctl kickstart -k: %w", err)
+		if err := launchdKickstart(w, label); err != nil {
+			return err
 		}
 	default:
 		return fmt.Errorf("supervised restart not supported on %s", runtime.GOOS)
 	}
 	fmt.Fprintln(w, "[gortex daemon] restarted via service supervisor")
+	return nil
+}
+
+func defaultLaunchdKickstart(w io.Writer, servicePath string) error {
+	if err := runCmd(w, "launchctl", "kickstart", "-k", servicePath); err != nil {
+		return fmt.Errorf("launchctl kickstart -k: %w", err)
+	}
 	return nil
 }

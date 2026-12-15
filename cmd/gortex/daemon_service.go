@@ -480,10 +480,11 @@ func launchctlFailureDetail(out string) string {
 // launchdServiceState is the part of a `launchctl print` report a status line
 // needs.
 type launchdServiceState struct {
-	Program  string
-	State    string
-	PID      string
-	LastExit string
+	ServicePath string
+	Program     string
+	State       string
+	PID         string
+	LastExit    string
 }
 
 // parseLaunchctlPrint pulls those fields out of launchctl's nested, indented
@@ -537,10 +538,13 @@ func launchdServiceLoaded(uid int, probe launchdProbe) bool {
 func loadedLaunchdService(uid int, probe launchdProbe) (launchdServiceState, launchdLookup) {
 	result := launchdAbsent
 	for _, domain := range launchdDomains(uid) {
-		out, code, err := probe(domain + "/" + daemonServiceName)
+		servicePath := domain + "/" + daemonServiceName
+		out, code, err := probe(servicePath)
 		switch lookup, _ := classifyLaunchctlPrint(out, code, err); lookup {
 		case launchdFound:
-			return parseLaunchctlPrint(out), launchdFound
+			st := parseLaunchctlPrint(out)
+			st.ServicePath = servicePath
+			return st, launchdFound
 		case launchdUnreadable:
 			result = launchdUnreadable
 		}
