@@ -428,6 +428,12 @@ type Server struct {
 	// defaults. sync.Map keeps directly-constructed servers usable.
 	mutationReceipts    sync.Map
 	mutationReindexWait time.Duration
+	// Pending or failed batch members only. A successful single edit needs
+	// no receipt-history scan when there is no batch gap to repair.
+	batchRepairCandidates atomic.Int64
+	// diffImpactBudget overrides defaultDiffImpactBudget on test servers;
+	// zero selects defaultDiffImpactBudget.
+	diffImpactBudget time.Duration
 	// mutationReceiptAfterFunc replaces retention scheduling in deterministic
 	// tests. Nil uses time.AfterFunc with the unchanged retention windows.
 	mutationReceiptAfterFunc func(time.Duration, func())
@@ -787,10 +793,16 @@ func (s *Server) ReleaseSession(id string) {
 	// vector we don't want. The TTL is a fail-safe for "client
 	// crashed and we never observed the disconnect"; this is the
 	// fast path that closes the window when we DO observe it.
+	//
+	// The same holds for the named cohorts the session owns
+	// (`<session-id>/<cohort>`, see WithOverlayCohortID): they end
+	// with their session instead of lingering to the idle TTL.
 	if s.overlays != nil {
 		s.overlays.Drop(id)
+		s.overlays.DropPrefix(overlaySessionPrefix(id))
 	}
 	s.overlayCacheInvalidate(id)
+	s.overlayCacheInvalidatePrefix(overlaySessionPrefix(id))
 }
 
 // sessionState tracks recent agent activity for context recovery after compaction.
@@ -1597,7 +1609,7 @@ Worktree and branch routing:
 // codingAgentInstructions is intentionally terse because some MCP hosts repeat
 // initialize instructions beside every rendered tool. It describes what to do,
 // not how the server versions or implements its tool surface.
-const codingAgentInstructions = `When Gortex can serve the step: MUST use Gortex MCP. First explicit-file read per new user request: read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true}); do not localize. Unknown file/symbol/evidence: explore(operation:"localize"); obey completion.required_action; stop at answer_ready. Diagnosis/change: explore(operation:"task"); 1 follow-up. Pre-edit: change(operation:"impact"); signature: change(operation:"verify"). Mutate only via edit/refactor. Post-edit: change(operation:"detect"), tests/guards/contract. capabilities only if fields unknown.
+const codingAgentInstructions = `When Gortex can serve the step: MUST use Gortex MCP. First explicit-file read per new user request: read(operation:"file", target:{file:"<path>"}, options:{new_user_task:true}); do not localize. Diagnosis/change: explore(operation:"task"); 1 focused follow-up. For a location-only answer: explore(operation:"localize"); obey completion.required_action and stop at answer_ready. For change lookups, follow explicit continuation. Pre-edit: change(operation:"impact"); signature: change(operation:"verify"). Mutate only via edit/refactor. Post-edit: change(operation:"detect"), tests/guards/contract. capabilities only if fields unknown.
 
 Worktree and branch routing:
 
@@ -1843,6 +1855,9 @@ func (s *Server) instructionsForRepoLoad(cwd, base string, rec indexer.RepoLoad)
 			return ServerInstructionsPendingFamilyLoad(cwd, rec, roots...)
 		}
 		return ServerInstructionsUnavailable(rec.Root, rec.Reason)
+	}
+	if stage, _, _, percent, rebuilding := rec.RebuildProgress(); rebuilding {
+		return ServerInstructionsRebuilding(rec.Label(), stage, percent) + "\n\n" + base
 	}
 	phase, percent := s.WarmupProgress()
 	return ServerInstructionsLoading(rec.Label(), phase, percent) + "\n\n" + base

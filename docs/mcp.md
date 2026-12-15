@@ -399,14 +399,15 @@ After a daemon start, a repository is served once warmup registers it, which on 
 | State | When | `tools/call` | `initialize` instructions |
 |---|---|---|---|
 | loading | configured, warmup job queued or running | `repo_loading`, `retryable:true`, with `phase`, `percent`, `repo`, `repo_path` | a LOADING preamble ahead of the ordinary instructions |
+| rebuilding | configured, warmup is running a whole-repo re-track (forced, high churn, or resuming an interrupted one) | `repo_rebuilding`, `retryable:true`, with this repository's own `phase`, `percent`, `files_done`, `files_total` | a LOADING preamble with the rebuild's progress |
 | prefix collision | the configured root's prefix belongs to another root | `prefix_collision`, `retryable:false`, with `prefix`, `owner_path`, `owner_state` | owner-specific naming guidance |
 | failed | the warmup job ended without registering it | `repo_unavailable`, `retryable:false`, with `reason` | how to repair it |
 | missing | the configured path does not exist | `repo_unavailable`, `retryable:false` | how to repair it |
 | ready | registered | served normally | ordinary |
 
-While loading, `index_health` (also `workspace(operation:"index")`), `capabilities`, `tools_search` and the `subscribe_*` / `unsubscribe_*` tools answer; `index_health` lists only the caller's repository. `track_repository`, `index_repository` and `workspace_admin(operation:"track")` for the repository answer `{status:"already_configured", state:"loading"}`; once its load has failed they run normally, because tracking it again is the repair. Every other tool call, `resources/read` and `prompts/get` returns `repo_loading`, and mutations stay refused.
+While loading, `index_health` (also `workspace(operation:"index")`), `capabilities`, `tools_search` and the `subscribe_*` / `unsubscribe_*` tools answer; `index_health` lists only the caller's repository. `track_repository`, `index_repository` and `workspace_admin(operation:"track")` for the repository answer `{status:"already_configured", state:"loading"}`; once its load has failed they run normally, because tracking it again is the repair. Every other tool call, `resources/read` and `prompts/get` returns `repo_loading` (`repo_rebuilding` while rebuilding), and mutations stay refused.
 
-Tools start working **in place** when the repository registers: no reconnect is needed. The session's cached scope is dropped at registration, and a session whose `initialize` reported the repository as loading receives one `notifications/message` saying it is ready. A directory outside every configured repository still gets `repo_not_tracked`. The control-socket probe that hooks and the CLI pre-flight read reports the same per-repository `state` (`loading`, `ready`, `failed`, `missing`, `prefix_collision`), the hook lets native Read/Grep/Edit through for a loading repository instead of denying them, and the CLI maps `repo_loading` to "the daemon is still loading <repo>": on a terminal it waits up to `--loading-wait` (default 30 s), otherwise it exits with code 75 (`EX_TEMPFAIL`).
+Tools start working **in place** when the repository registers: no reconnect is needed. The session's cached scope is dropped at registration, and a session whose `initialize` reported the repository as loading receives one `notifications/message` saying it is ready. A directory outside every configured repository still gets `repo_not_tracked`. The control-socket probe that hooks and the CLI pre-flight read reports the same per-repository `state` (`loading`, `ready`, `failed`, `missing`, `prefix_collision`), the hook lets native Read/Grep/Edit through for a loading repository instead of denying them, and the CLI maps `repo_loading` to "the daemon is still loading <repo>" (and `repo_rebuilding` to "the daemon is rebuilding <repo>"): on a terminal it waits up to `--loading-wait` (default 30 s), otherwise it exits with code 75 (`EX_TEMPFAIL`).
 
 A known prefix collision takes precedence over loading guidance: re-tracking
 that configured root returns `prefix_collision`, never `already_configured`.
@@ -540,6 +541,14 @@ A real `safe_delete_symbol` (`dry_run:false`) does not count references while a 
 - **File re-index.** From the moment a re-index parks a file's incoming references until it has re-added the file's rows (one file, or a rename within one batch), a graph read can see the file half replaced. The delete takes its final reference count only while no file is in that window: it waits up to the relation wait (250 ms, or an earlier `wait_deadline`), and otherwise — or when such a window opens or closes during that count — refuses with `reason:"reindex_in_flight"`.
 - **References waiting to be bound again.** A re-index that changes a symbol (or replaces a Go module provider, or renames a JavaScript binding) parks the references bound to it on an unresolved placeholder until resolution binds them again, which for a watcher batch happens in a later catch-up. While a reference that was bound to the symbol, or to a cascade member, is still parked, the delete refuses with `reason:"references_pending_rebind"`, the parked count, and up to 20 of the parked call sites. Only references that were bound to that symbol count: an unresolved call that merely shares its name does not block the delete. The check also holds across a daemon restart that interrupts a re-index, because the parked edge keeps its previous target until resolution processes it. `force` overrides this check.
 
+An edit that names its target by symbol can arrive while an earlier edit of the same file is still publishing, when the file on disk declares the symbol but the graph does not hold it yet.
+
+- **`edit_symbol`, `move_symbol` and `batch_edit`'s `edit_symbol` op** resolve the target from the file's current contents and apply.
+- **`rename_symbol`, `safe_delete_symbol` and `inline_symbol`** also need the symbol's references, which are not published yet. They refuse with the retriable `symbol_edit_pending` error. The first group returns it too when the current contents cannot be read that way.
+- **The refusal writes nothing.** It names the earlier edit's `reindex_receipt` when one is known. In a batch, the failed item carries `error_code`, `retriable` and `reindex_receipt`, and the whole batch is aborted. Send it again with a new `transaction_id`: the same ID returns the aborted receipt.
+
+A symbol that the file does not declare still gets the plain `symbol not found`.
+
 `batch_edit`'s `move_file` and `delete_file` operate on a **whole file** of any language and rewrite nothing: no callers, no imports, no symbol analysis. They take a path selector, and source and destination must both resolve inside an indexed repository. A destination is never overwritten — an existing destination fails the transaction — and a symlink source or a destination path with any symlink component below the repository root is refused, so a lifecycle write cannot escape the repository. Optional `expected_sha256` pins the complete source bytes and fails the transaction on drift. The receipt records before/after digests per touched path, and a commit failure rolls every touched file back. Two batch paths that name one file are refused rather than given independent futures — a hard link, a case alias on a case-insensitive filesystem (which is what a case-only rename is), or a symlink and the file it points at. Two destinations that do not exist yet and whose names differ only by case or by Unicode normalisation (NFC versus NFD) — or that are the same name spelled through two paths to one directory — are refused on the same grounds, on every filesystem and even under a directory the batch would create: nothing on disk distinguishes them, so the batch cannot say which file was meant.
 
 `dry_run: true` writes nothing and returns the resolved plan. A lifecycle entry carries `resolved_path` and `source_state`; a `move_file` entry adds `resolved_destination` and `destination_state`. A path state is `{exists, kind, git, ignored}` plus `sha256` on a source that is a regular file — a destination never carries a digest. `git` is `tracked` / `untracked` / `ignored` / `absent` / `unknown` (git unavailable, not a repository, timed out, or a path git refuses to answer for, such as one that crosses a symlinked directory). A content edit is reported only when its path aliases another path in the batch, and then carries `resolved_path` and its status and nothing else. A lifecycle precondition, the destination guard, or the aliasing rule reports `status: "conflict: …"` spelled exactly like the abort it predicts; an argument failure reports `status: "failed: …"` — including an `edit_symbol` item whose file cannot be located because the request has no resolvable root or reads a committed tree, which the real run would refuse the same way; and the top-level `conflicts` counts both. Content edits are not checked against disk until the locked commit, so an absent path, a directory, or an `old_string` that is not there still reports `planned`.
@@ -672,6 +681,15 @@ resume recovery or publication without repeating the source writes. Pending
 publication is still tracked and can finish on its own. A `failed` publication
 is terminal for that transaction; repair it separately with
 `workspace_admin` operation `reindex`.
+
+Once a batch commits, it can return `disk_status=committed` and
+`graph_status=pending` even during daemon startup, before the watcher is ready.
+For canonical batches, full ACK gives graph admission and publication a shared
+wait budget, and local ACK does not wait for publication unless the request
+sets `require_fresh`. A request that sets it uses the freshness deadline as
+its budget. Checkout batches return after ticket admission without waiting
+for publication. Check the same transaction ID for the final verdict; do not
+resend to make a pending batch finish.
 
 `physical_evidence` and `disk_status` answer different questions and compose:
 the first attests *what bytes* are on disk, the second whether the write
@@ -837,6 +855,20 @@ the same definite absence: check `error_code` when the text is a JSON object,
 otherwise check the first line. `get_symbol` reports the same removal as
 non-error guidance (`condition:"symbol_not_found"`, `recoverable:true`), as it
 does for its plain miss.
+
+`batch_symbols` (and `read` with `operation:"symbols"`) keeps every failure on
+its own row so one missing or pending id never drops the rest of the batch.
+Both a plain miss and a pending-edit removal keep `"error":"symbol not found"`,
+`"error_code":"symbol_not_found"`, and `"retriable":false` (the row already
+carries `"id"`), so clients distinguish a confirmed removal by `"reason"`
+(`"removed by pending edit"`), `"suggested_tools"`
+(`["get_file_summary","search_symbols"]`), and optional `"did_you_mean"`.
+Transient per-row failures set `"retriable":true`: `"error_code":"file_view_pending"`
+(with `"reason":"projection_deferred"`) when that file's view was deferred, and
+`"error_code":"repo_loading"` while bulk query indexes are unavailable. When
+`include_source:true` encounters a deferred file on an existing symbol, that row
+keeps its metadata and sets `"source_state":"pending"` and
+`"source_reason":"external_write"` instead of `"source"`.
 
 CLI verbs (`gortex node`, `gortex call`) start the error message with the line
 `symbol not found: <id>` for both forms, in every output format. The plain
@@ -1139,7 +1171,7 @@ Editor extensions push in-flight (unsaved) buffers as **overlays**. Gortex compo
 | `overlay_drop_branch` | Delete a named branch — refuses to drop the active branch or the implicit `main` |
 | `compare_branches` | Run `find_usages` / `get_callers` / `get_call_chain` / `get_dependencies` / `get_dependents` against two branches and report each side plus the delta |
 
-HTTP transport mirrors the surface at `/v1/overlay/sessions/*`. The `/v1/tools/<name>` entry point resolves the caller's real session identity from `Mcp-Session-Id` (preferred) or `?session_id=` — this identity drives every per-session subsystem: tool-policy gating, token-stats accounting, notes/memory scoping, and so on. `X-Gortex-Overlay-Session`, when present, is a narrower, independent override that scopes *only* overlay state to a different cohort id than the caller's own session (e.g. a CI harness orchestrating several overlay scopes from one connection) — it never substitutes for the real session identity anywhere else. Overlays are bound to their cohort id; the synchronous drop-on-disconnect only fires for a cohort that matches its own MCP transport session (`ReleaseSession` drops by session id) — a cohort explicitly named via `X-Gortex-Overlay-Session` lives until the idle TTL regardless of the owning connection's lifetime. Idle TTL is a fail-safe (default 30 m, configurable via `GORTEX_OVERLAY_IDLE_TTL`); every tool call against a live overlay refreshes it.
+HTTP transport mirrors the surface at `/v1/overlay/sessions/*`. The `/v1/tools/<name>` entry point resolves the caller's real session identity from `Mcp-Session-Id` (preferred) or `?session_id=` — this identity drives every per-session subsystem: tool-policy gating, token-stats accounting, notes/memory scoping, and so on. `X-Gortex-Overlay-Session`, when present, names an overlay cohort *within* the caller's own session (e.g. a CI harness orchestrating several overlay scopes from one connection) and scopes *only* overlay state — it never substitutes for the real session identity anywhere else. The session id is the capability and the cohort is a name under it: cohort state is stored under `<session-id>/<cohort>`, so naming the same cohort from another session reaches a different, empty overlay, never the first session's. The header is refused unless the request also carries a session id the daemon minted and still holds: with no session id the response is HTTP 400 `overlay_cohort_requires_session`, and with an unknown, expired, or ended one it is HTTP 404 `overlay_cohort_session_unknown`; a refused request creates no session and no overlay state. A cohort name is 1–64 letters, digits, `.`, `_` or `-`, starting with a letter or digit; any other name, in particular one containing `/`, gets HTTP 400 `overlay_cohort_invalid`. (The `gortex mcp --server-api` surface mints no MCP sessions, so it refuses every cohort.) Without the header, overlay state binds to the bare session id exactly as before. When the MCP session ends, `ReleaseSession` drops its own overlay and every `<session-id>/*` cohort it owns. One caveat: a request that passed the session check just before the session ended can still recreate its overlay or cohort after the drop; that state then lives until the idle TTL. A session's `/v1` calls do not refresh the MCP session's own idle timeout, so a harness that drives only `/v1` sees its session (and with it its cohorts) expire after the MCP idle window and then gets HTTP 404 `overlay_cohort_session_unknown`; keep the `/mcp` session alive or open a new one. The `/v1/overlay/sessions/*` routes stay bound to a session id and take no cohort: an id containing `/` (including an escaped `%2F`) is refused with HTTP 400, as is `POST /v1/overlay/sessions` with such a `session_id`. The same holds for `pr_review_context`'s explicit `session_id`; to simulate on a cohort, name it with the header instead. Idle TTL is a fail-safe (default 30 m, configurable via `GORTEX_OVERLAY_IDLE_TTL`); every tool call against a live overlay refreshes it.
 
 ## Speculative execution
 

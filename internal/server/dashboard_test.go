@@ -110,6 +110,7 @@ func TestToolBackedEndpointsCarryTheCallersSessionScope(t *testing.T) {
 					return mcp.NewToolResultText(body), nil
 				})
 			h := NewHandler(srv, graph.New(), "0.0.1-test", zap.NewNop())
+			h.SetSessionLookup(func(id string) bool { return id == "session-7" })
 
 			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
 			req.Header.Set("Mcp-Session-Id", "session-7")
@@ -126,7 +127,7 @@ func TestToolBackedEndpointsCarryTheCallersSessionScope(t *testing.T) {
 				assert.Equal(t, "session-7", o.session, "%s call #%d lost the session id", tc.target, i)
 				assert.Equal(t, "/work/checkout", o.cwd,
 					"%s call #%d reached the view seam with no workspace boundary", tc.target, i)
-				assert.Equal(t, "cohort-3", o.cohort, "%s call #%d lost the overlay cohort", tc.target, i)
+				assert.Equal(t, "session-7/cohort-3", o.cohort, "%s call #%d lost the session-owned overlay cohort", tc.target, i)
 			}
 		})
 	}

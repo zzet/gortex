@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
@@ -501,6 +502,15 @@ func TestAtomicBatchCancellationBoundaries(t *testing.T) {
 	})
 }
 
+// batchDeadlineTestTimeout is the tool deadline of the deadline-order tests
+// below, which run in a synctest bubble. The bubble clock moves only when every
+// goroutine in it is durably blocked: running code and file I/O never move it,
+// but a timed wait inside the batch does, such as the Windows sharing-violation
+// retry of an atomic write (up to 3s while a scanner holds the file). Fake time
+// costs nothing, so the deadline sits well above that and fires once the handler
+// is parked on the test's barrier.
+const batchDeadlineTestTimeout = time.Minute
+
 func TestFacadeBatchDeadlineReconcilesByTransactionID(t *testing.T) {
 	for _, tc := range []struct {
 		name, blockedDisk, blockedGraph, finalDisk, finalGraph string
@@ -514,196 +524,272 @@ func TestFacadeBatchDeadlineReconcilesByTransactionID(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, root := setupTestServer(t)
 			t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
-			s.editAckMode = config.EditAckFull
-			s.ToolCallTimeout = 250 * time.Millisecond
-			var scheduled, writes atomic.Int64
-			s.watcher = mutationTestWatcher{scheduled: &scheduled, scheduleErr: errors.New("publication refused")}
-			entered, release := make(chan struct{}), make(chan struct{})
-			unblock := sync.OnceFunc(func() { close(release) })
-			defer unblock()
-			var barrier sync.Once
-			s.batchDurabilityOverride = &batchDurabilityOps{writeFile: func(path string, data []byte, mode os.FileMode) error {
-				if tc.block(path, data) {
-					barrier.Do(func() { close(entered); <-release })
+			// The process-wide idle-heap release outlives a request; inside the bubble it
+			// would be a goroutine left running when the bubble ends.
+			t.Setenv("GORTEX_DAEMON_MEMRELEASE", "0")
+			synctest.Test(t, func(t *testing.T) {
+				s, root := setupTestServer(t)
+				t.Cleanup(s.DrainBackground)
+				s.editAckMode = config.EditAckFull
+				s.ToolCallTimeout = batchDeadlineTestTimeout
+				var scheduled, writes atomic.Int64
+				s.watcher = mutationTestWatcher{scheduled: &scheduled, scheduleErr: errors.New("publication refused")}
+				entered, release := make(chan struct{}), make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				// A failure before the barrier opens must not leave the batch to resume
+				// after the fixture is gone: release it and wait for its outcome first.
+				t.Cleanup(func() {
+					unblock()
+					if state, ok := s.batchTransactions.Load(tc.name); ok {
+						<-state.(*batchTransactionState).done
+					}
+				})
+				var barrier sync.Once
+				var enteredAt time.Time
+				s.batchDurabilityOverride = &batchDurabilityOps{writeFile: func(path string, data []byte, mode os.FileMode) error {
+					if tc.block(path, data) {
+						barrier.Do(func() { enteredAt = time.Now(); close(entered); <-release })
+					}
+					return durableAtomicWriteFile(path, data, mode)
+				}}
+				s.batchWriteOverride = func(path string, data []byte, mode os.FileMode) error {
+					writes.Add(1)
+					return durableAtomicWriteFile(path, data, mode)
 				}
-				return durableAtomicWriteFile(path, data, mode)
-			}}
-			s.batchWriteOverride = func(path string, data []byte, mode os.FileMode) error {
-				writes.Add(1)
-				return durableAtomicWriteFile(path, data, mode)
-			}
-			a := writeAtomicBatchFixture(t, root, "deadline-a.txt", "before\n")
-			b := writeAtomicBatchFixture(t, root, "deadline-b.txt", "before\n")
-			args := map[string]any{
-				"operation": "batch", "options": map[string]any{"transaction_id": tc.name},
-				"changes": []any{
-					map[string]any{"op": "edit_file", "path": a, "old_string": "before", "new_string": "after"},
-					map[string]any{"op": "edit_file", "path": b, "old_string": "before", "new_string": "after"},
-				},
-			}
-			call := facadeFrameCaller(t, s, t.Context())
-			result := call(1, "edit", args)
-			require.True(t, result.IsError, toolResultText(result))
-			select {
-			case <-entered:
-			default:
-				t.Fatal("request did not reach the deadline barrier")
-			}
-			require.Contains(t, toolResultText(result), `batch_transaction={"transaction_id":"`+tc.name+`"}`)
-			require.Contains(t, toolResultText(result), "query change.receipt")
-			lookup := map[string]any{"operation": "receipt", "options": map[string]any{"transaction_id": tc.name}}
-			status := unmarshalResult(t, call(2, "change", lookup))
-			require.Equal(t, tc.name, status["transaction_id"])
-			require.Equal(t, tc.blockedDisk, status["disk_status"])
-			require.Equal(t, tc.blockedGraph, status["graph_status"])
-			require.Zero(t, scheduled.Load(), "status must not admit publication")
-			want, wantWrites := "before\n", int64(0)
-			if tc.finalDisk == "committed" {
-				want, wantWrites = "after\n", 2
-			}
-			require.Equal(t, want, readAtomicBatchFixture(t, a))
-			require.Equal(t, want, readAtomicBatchFixture(t, b))
-			unblock()
-			replay := unmarshalResult(t, call(3, "edit", args))
-			require.Equal(t, tc.finalDisk, replay["disk_status"])
-			require.Equal(t, tc.finalGraph, replay["graph_status"])
-			status = unmarshalResult(t, call(4, "change", lookup))
-			require.Equal(t, tc.finalGraph, status["graph_status"])
-			require.Equal(t, wantWrites, writes.Load(), "same-ID replay must not execute a second batch")
-			require.Equal(t, wantWrites, scheduled.Load(), "status and replay must not re-admit failed tickets")
+				a := writeAtomicBatchFixture(t, root, "deadline-a.txt", "before\n")
+				b := writeAtomicBatchFixture(t, root, "deadline-b.txt", "before\n")
+				args := map[string]any{
+					"operation": "batch", "options": map[string]any{"transaction_id": tc.name},
+					"changes": []any{
+						map[string]any{"op": "edit_file", "path": a, "old_string": "before", "new_string": "after"},
+						map[string]any{"op": "edit_file", "path": b, "old_string": "before", "new_string": "after"},
+					},
+				}
+				call := facadeFrameCaller(t, s, t.Context())
+				expiry := time.Now().Add(s.ToolCallTimeout)
+				result := call(1, "edit", args)
+				require.True(t, result.IsError, toolResultText(result))
+				select {
+				case <-entered:
+				default:
+					t.Fatal("request did not reach the deadline barrier")
+				}
+				require.True(t, enteredAt.Before(expiry), "barrier reached %v after the deadline", enteredAt.Sub(expiry))
+				require.Contains(t, toolResultText(result), `batch_transaction={"transaction_id":"`+tc.name+`"}`)
+				require.Contains(t, toolResultText(result), "query change.receipt")
+				lookup := map[string]any{"operation": "receipt", "options": map[string]any{"transaction_id": tc.name}}
+				status := unmarshalResult(t, call(2, "change", lookup))
+				require.Equal(t, tc.name, status["transaction_id"])
+				require.Equal(t, tc.blockedDisk, status["disk_status"])
+				require.Equal(t, tc.blockedGraph, status["graph_status"])
+				require.Zero(t, scheduled.Load(), "status must not admit publication")
+				want, wantWrites := "before\n", int64(0)
+				if tc.finalDisk == "committed" {
+					want, wantWrites = "after\n", 2
+				}
+				require.Equal(t, want, readAtomicBatchFixture(t, a))
+				require.Equal(t, want, readAtomicBatchFixture(t, b))
+				unblock()
+				replay := unmarshalResult(t, call(3, "edit", args))
+				require.Equal(t, tc.finalDisk, replay["disk_status"])
+				require.Equal(t, tc.finalGraph, replay["graph_status"])
+				status = unmarshalResult(t, call(4, "change", lookup))
+				require.Equal(t, tc.finalGraph, status["graph_status"])
+				require.Equal(t, wantWrites, writes.Load(), "same-ID replay must not execute a second batch")
+				require.Equal(t, wantWrites, scheduled.Load(), "status and replay must not re-admit failed tickets")
+			})
 		})
 	}
 }
 
 func TestFacadeBatchLostReplyAfterCompletionReplaysOriginal(t *testing.T) {
-	s, root := setupTestServer(t)
 	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
-	s.editAckMode = config.EditAckFull
-	s.ToolCallTimeout = 250 * time.Millisecond
-	s.watcher = mutationTestWatcher{}
-	path := writeAtomicBatchFixture(t, root, "lost-reply.txt", "before\n")
-	var writes atomic.Int64
-	s.batchWriteOverride = func(path string, data []byte, mode os.FileMode) error {
-		writes.Add(1)
-		return durableAtomicWriteFile(path, data, mode)
-	}
-	options := map[string]any{"transaction_id": "lost-reply"}
-	change := map[string]any{"op": "edit_file", "path": path, "old_string": "before", "new_string": "after"}
-	args := map[string]any{"operation": "batch", "options": options, "changes": []any{change}, "commit_evidence": "v1"}
-	req := mcpgo.CallToolRequest{}
-	req.Params.Name, req.Params.Arguments = "edit", args
-	completed, release, exited := make(chan *mcpgo.CallToolResult, 1), make(chan struct{}), make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(release) })
-	defer unblock()
-	result, err := s.runBoundToolHandler(t.Context(), req, func(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
-		defer close(exited)
-		reply, err := s.handleFacade(ctx, "edit", req)
-		completed <- reply
-		<-release
-		return reply, err
-	})
-	require.NoError(t, err)
-	require.True(t, result.IsError)
-	require.Contains(t, toolResultText(result), `batch_transaction={"transaction_id":"lost-reply"}`)
-	select {
-	case original := <-completed:
-		require.NotNil(t, original.Meta)
-		require.Contains(t, original.Meta.AdditionalFields, batchHandoffMeta)
-		if result.Meta != nil {
-			require.NotContains(t, result.Meta.AdditionalFields, batchHandoffMeta)
+	// The process-wide idle-heap release outlives a request; inside the bubble it
+	// would be a goroutine left running when the bubble ends.
+	t.Setenv("GORTEX_DAEMON_MEMRELEASE", "0")
+	synctest.Test(t, func(t *testing.T) {
+		s, root := setupTestServer(t)
+		t.Cleanup(s.DrainBackground)
+		s.editAckMode = config.EditAckFull
+		s.ToolCallTimeout = batchDeadlineTestTimeout
+		s.watcher = mutationTestWatcher{}
+		path := writeAtomicBatchFixture(t, root, "lost-reply.txt", "before\n")
+		var writes atomic.Int64
+		s.batchWriteOverride = func(path string, data []byte, mode os.FileMode) error {
+			writes.Add(1)
+			// The write takes fake time, so the original completes after it started.
+			time.Sleep(time.Millisecond)
+			return durableAtomicWriteFile(path, data, mode)
 		}
-	default:
-		t.Fatal("completion did not precede the lost reply")
-	}
-	unblock()
-	select {
-	case <-exited:
-	case <-time.After(time.Second):
-		t.Fatal("abandoned reply did not drain")
-	}
-	call := facadeFrameCaller(t, s, t.Context())
-	status := unmarshalResult(t, call(1, "change", map[string]any{"operation": "receipt", "options": options}))
-	require.Equal(t, "committed", status["disk_status"])
-	require.Equal(t, "fresh", status["graph_status"])
-	retried := call(2, "edit", args)
-	require.NotContains(t, retried.Meta.AdditionalFields, batchHandoffMeta)
-	replay := unmarshalResult(t, retried)
-	require.Equal(t, status["completed_at"], replay["completed_at"])
-	require.Equal(t, status["fingerprint"], replay["fingerprint"])
-	change["new_string"] = "different"
-	conflict := call(3, "edit", args)
-	require.True(t, conflict.IsError)
-	require.Contains(t, toolResultText(conflict), "different edit payload")
-	require.EqualValues(t, 1, writes.Load())
-	require.Equal(t, "after\n", readAtomicBatchFixture(t, path))
+		options := map[string]any{"transaction_id": "lost-reply"}
+		change := map[string]any{"op": "edit_file", "path": path, "old_string": "before", "new_string": "after"}
+		args := map[string]any{"operation": "batch", "options": options, "changes": []any{change}, "commit_evidence": "v1"}
+		req := mcpgo.CallToolRequest{}
+		req.Params.Name, req.Params.Arguments = "edit", args
+		completed, release, exited := make(chan *mcpgo.CallToolResult, 1), make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		// A failure before release must not leave the handler to resume after the
+		// fixture is gone: release it and wait for it to exit first. A busy refusal
+		// never starts it.
+		var started atomic.Bool
+		t.Cleanup(func() {
+			unblock()
+			if started.Load() {
+				<-exited
+			}
+		})
+		var doneAt, expiry time.Time
+		var doneErr error
+		result, err := s.runBoundToolHandler(t.Context(), req, func(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+			started.Store(true)
+			defer close(exited)
+			reply, err := s.handleFacade(ctx, "edit", req)
+			doneAt, doneErr = time.Now(), ctx.Err()
+			expiry, _ = ctx.Deadline()
+			completed <- reply
+			<-release
+			return reply, err
+		})
+		require.NoError(t, err)
+		require.True(t, result.IsError)
+		require.Contains(t, toolResultText(result), `batch_transaction={"transaction_id":"lost-reply"}`)
+		var originalCompletedAt any
+		select {
+		case original := <-completed:
+			require.NoError(t, doneErr, "the batch completed after its deadline")
+			require.True(t, doneAt.Before(expiry), "completion %v after the deadline", doneAt.Sub(expiry))
+			require.NotNil(t, original.Meta)
+			require.Contains(t, original.Meta.AdditionalFields, batchHandoffMeta)
+			if result.Meta != nil {
+				require.NotContains(t, result.Meta.AdditionalFields, batchHandoffMeta)
+			}
+			receipt := unmarshalResult(t, original)
+			stamp := func(key string) time.Time {
+				value, _ := receipt[key].(string)
+				at, err := time.Parse(time.RFC3339Nano, value)
+				require.NoError(t, err, key)
+				return at
+			}
+			require.True(t, stamp("completed_at").After(stamp("started_at")), "the original must complete after it started")
+			originalCompletedAt = receipt["completed_at"]
+		default:
+			t.Fatal("completion did not precede the lost reply")
+		}
+		unblock()
+		select {
+		case <-exited:
+		case <-time.After(time.Second):
+			t.Fatal("abandoned reply did not drain")
+		}
+		call := facadeFrameCaller(t, s, t.Context())
+		status := unmarshalResult(t, call(1, "change", map[string]any{"operation": "receipt", "options": options}))
+		require.Equal(t, "committed", status["disk_status"])
+		require.Equal(t, "fresh", status["graph_status"])
+		require.Equal(t, originalCompletedAt, status["completed_at"])
+		// A replay that re-stamped its completion would now differ from the original.
+		time.Sleep(time.Millisecond)
+		retried := call(2, "edit", args)
+		require.NotNil(t, retried.Meta, toolResultText(retried))
+		require.NotContains(t, retried.Meta.AdditionalFields, batchHandoffMeta)
+		replay := unmarshalResult(t, retried)
+		require.Equal(t, originalCompletedAt, replay["completed_at"])
+		require.Equal(t, status["fingerprint"], replay["fingerprint"])
+		change["new_string"] = "different"
+		conflict := call(3, "edit", args)
+		require.True(t, conflict.IsError)
+		require.Contains(t, toolResultText(conflict), "different edit payload")
+		require.EqualValues(t, 1, writes.Load())
+		require.Equal(t, "after\n", readAtomicBatchFixture(t, path))
+	})
 }
 
 func TestBatchGeneratedIDSurvivesDeadline(t *testing.T) {
 	for _, toolName := range []string{"edit", "batch_edit"} {
 		t.Run(toolName, func(t *testing.T) {
-			s, root := setupTestServer(t)
 			t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
-			s.editAckMode = config.EditAckFull
-			s.ToolCallTimeout = 250 * time.Millisecond
-			s.watcher = mutationTestWatcher{}
-			path := writeAtomicBatchFixture(t, root, "optional-id.txt", "before\n")
-			edits := []any{map[string]any{"op": "edit_file", "path": path, "old_string": "before", "new_string": "after"}}
-			req := mcpgo.CallToolRequest{}
-			req.Params.Name = toolName
-			args := map[string]any{"edits": edits}
-			apply := s.handleAtomicBatchEdit
-			if toolName == "edit" {
-				args = map[string]any{"operation": "batch", "changes": edits, "options": map[string]any{"transaction_id": " "}}
-				apply = func(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
-					return s.handleFacade(ctx, "edit", req)
+			// The process-wide idle-heap release outlives a request; inside the bubble it
+			// would be a goroutine left running when the bubble ends.
+			t.Setenv("GORTEX_DAEMON_MEMRELEASE", "0")
+			synctest.Test(t, func(t *testing.T) {
+				s, root := setupTestServer(t)
+				t.Cleanup(s.DrainBackground)
+				s.editAckMode = config.EditAckFull
+				s.ToolCallTimeout = batchDeadlineTestTimeout
+				s.watcher = mutationTestWatcher{}
+				path := writeAtomicBatchFixture(t, root, "optional-id.txt", "before\n")
+				edits := []any{map[string]any{"op": "edit_file", "path": path, "old_string": "before", "new_string": "after"}}
+				req := mcpgo.CallToolRequest{}
+				req.Params.Name = toolName
+				args := map[string]any{"edits": edits}
+				apply := s.handleAtomicBatchEdit
+				if toolName == "edit" {
+					args = map[string]any{"operation": "batch", "changes": edits, "options": map[string]any{"transaction_id": " "}}
+					apply = func(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+						return s.handleFacade(ctx, "edit", req)
+					}
 				}
-			}
-			req.Params.Arguments = args
-			type outcome struct {
-				result *mcpgo.CallToolResult
-				err    error
-			}
-			completed := make(chan outcome, 1)
-			release, exited := make(chan struct{}), make(chan struct{})
-			unblock := sync.OnceFunc(func() { close(release) })
-			defer unblock()
-			deadline, err := s.runBoundToolHandler(t.Context(), req, func(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
-				defer close(exited)
-				result, err := apply(ctx, req)
-				completed <- outcome{result, err}
-				<-release
-				return result, err
+				req.Params.Arguments = args
+				type outcome struct {
+					result *mcpgo.CallToolResult
+					err    error
+				}
+				completed := make(chan outcome, 1)
+				release, exited := make(chan struct{}), make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				// A failure before release must not leave the handler to resume after the
+				// fixture is gone: release it and wait for it to exit first. A busy refusal
+				// never starts it.
+				var started atomic.Bool
+				t.Cleanup(func() {
+					unblock()
+					if started.Load() {
+						<-exited
+					}
+				})
+				var doneAt, expiry time.Time
+				var doneErr error
+				deadline, err := s.runBoundToolHandler(t.Context(), req, func(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+					started.Store(true)
+					defer close(exited)
+					result, err := apply(ctx, req)
+					doneAt, doneErr = time.Now(), ctx.Err()
+					expiry, _ = ctx.Deadline()
+					completed <- outcome{result, err}
+					<-release
+					return result, err
+				})
+				require.NoError(t, err)
+				require.True(t, deadline.IsError, toolResultText(deadline))
+				var applied outcome
+				select {
+				case applied = <-completed:
+					require.NoError(t, doneErr, "the batch completed after its deadline")
+					require.True(t, doneAt.Before(expiry), "completion %v after the deadline", doneAt.Sub(expiry))
+				default:
+					t.Fatal("batch did not complete before the response barrier")
+				}
+				unblock()
+				select {
+				case <-exited:
+				case <-time.After(time.Second):
+					t.Fatal("abandoned reply did not drain")
+				}
+				require.NoError(t, applied.err)
+				require.False(t, applied.result.IsError, toolResultText(applied.result))
+				payload := unmarshalResult(t, applied.result)
+				id, _ := payload["transaction_id"].(string)
+				require.NotEmpty(t, id)
+				_, tail, ok := strings.Cut(toolResultText(deadline), "batch_transaction=")
+				require.True(t, ok)
+				var ref map[string]string
+				require.NoError(t, json.Unmarshal([]byte(tail), &ref))
+				require.Equal(t, id, ref["transaction_id"])
+				call := facadeFrameCaller(t, s, t.Context())
+				status := unmarshalResult(t, call(1, "change", map[string]any{"operation": "receipt", "options": map[string]any{"transaction_id": id}}))
+				require.Equal(t, "committed", status["disk_status"])
+				require.Equal(t, "after\n", readAtomicBatchFixture(t, path))
 			})
-			require.NoError(t, err)
-			require.True(t, deadline.IsError, toolResultText(deadline))
-			var applied outcome
-			select {
-			case applied = <-completed:
-			default:
-				t.Fatal("batch did not complete before the response barrier")
-			}
-			unblock()
-			select {
-			case <-exited:
-			case <-time.After(time.Second):
-				t.Fatal("abandoned reply did not drain")
-			}
-			require.NoError(t, applied.err)
-			require.False(t, applied.result.IsError, toolResultText(applied.result))
-			payload := unmarshalResult(t, applied.result)
-			id, _ := payload["transaction_id"].(string)
-			require.NotEmpty(t, id)
-			_, tail, ok := strings.Cut(toolResultText(deadline), "batch_transaction=")
-			require.True(t, ok)
-			var ref map[string]string
-			require.NoError(t, json.Unmarshal([]byte(tail), &ref))
-			require.Equal(t, id, ref["transaction_id"])
-			call := facadeFrameCaller(t, s, t.Context())
-			status := unmarshalResult(t, call(1, "change", map[string]any{"operation": "receipt", "options": map[string]any{"transaction_id": id}}))
-			require.Equal(t, "committed", status["disk_status"])
-			require.Equal(t, "after\n", readAtomicBatchFixture(t, path))
 		})
 	}
 }
@@ -747,11 +833,17 @@ func TestAtomicBatchTestServerJoinsSettlerBeforeCleanup(t *testing.T) {
 }
 
 func TestAtomicBatchPendingGraphReceiptCompletesWithoutDuplicateAdmission(t *testing.T) {
+	for _, mode := range []config.EditAckMode{config.EditAckLocal, config.EditAckFull} {
+		t.Run(string(mode), func(t *testing.T) { testPendingGraphReceipt(t, mode) })
+	}
+}
+
+func testPendingGraphReceipt(t *testing.T, mode config.EditAckMode) {
+	t.Helper()
 	done := make(chan indexer.MutationResult, 1)
 	var scheduled atomic.Int64
 	s := newAtomicBatchTestServer(t, mutationTestWatcher{scheduled: &scheduled, done: done, generation: 7})
-	s.editAckMode = config.EditAckFull
-	s.mutationReindexWait = 5 * time.Millisecond
+	s.editAckMode = mode
 	path := writeAtomicBatchFixture(t, t.TempDir(), "pending.txt", "old\n")
 	edits := []batchEditItem{atomicFileEdit(path, "old", "new")}
 	receipt, err := s.runBatchTransaction(context.Background(), edits, "pending-graph")
@@ -762,8 +854,14 @@ func TestAtomicBatchPendingGraphReceiptCompletesWithoutDuplicateAdmission(t *tes
 		t.Fatalf("pending receipt = %+v", receipt)
 	}
 
-	// The batch still owns the live ticket independently of the bounded lookup
-	// registry. Expiry alone cannot make tracked work need replay.
+	// A full ACK can return at its deadline just before the worker hands
+	// the tickets to the settler. Model expiry only after that handoff.
+	value, ok := s.batchTransactions.Load(receipt.TransactionID)
+	require.True(t, ok)
+	state := value.(*batchTransactionState)
+	require.Eventually(t, func() bool {
+		return state.snapshot().CompletedAt != nil && state.ownsPublication()
+	}, time.Second, time.Millisecond)
 	s.mutationReceipts.Delete(receipt.Files[0].ReindexReceipt)
 	stillOwned, err := s.batchTransactionStatus(t.Context(), "pending-graph")
 	require.NoError(t, err)

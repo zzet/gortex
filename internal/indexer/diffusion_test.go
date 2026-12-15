@@ -128,7 +128,7 @@ func TestDiffuseSimilarityEdges_Chain(t *testing.T) {
 				directPairs[canonicalPair(c[0], c[1])] = struct{}{}
 			}
 
-			dp, de := diffuseSimilarityEdges(g, tc.pairs, directPairs)
+			dp, de := diffuseSimilarityEdges(g, tc.pairs, directPairs, nil)
 			assert.Equal(t, len(tc.wantRelated), dp, "diffused pair count")
 			assert.Equal(t, 2*len(tc.wantRelated), de, "diffused edge count == 2·pairs")
 
@@ -214,7 +214,7 @@ func TestDiffuseSimilarityEdges_Deterministic(t *testing.T) {
 			canonicalPair("A", "D"): {},
 			canonicalPair("D", "C"): {},
 		}
-		dp, de := diffuseSimilarityEdges(g, pairs, direct)
+		dp, de := diffuseSimilarityEdges(g, pairs, direct, nil)
 		// Two non-clone relations surface: A–C (via B and D) and
 		// B–D (via A and C).
 		require.Equal(t, 2, dp, "A–C and B–D are the derived relations")
@@ -263,7 +263,7 @@ func TestDiffuseSimilarityEdges_PerNodeCapBounds(t *testing.T) {
 		direct[canonicalPair("hub", id)] = struct{}{}
 	}
 
-	dp, de := diffuseSimilarityEdges(g, pairs, direct)
+	dp, de := diffuseSimilarityEdges(g, pairs, direct, nil)
 	// The hub's neighbour list is capped to diffusionMaxNeighbors, so
 	// at most C(diffusionMaxNeighbors,2) spoke pairs can be derived.
 	wantMax := diffusionMaxNeighbors * (diffusionMaxNeighbors - 1) / 2
@@ -303,7 +303,7 @@ func TestDiffuseSimilarityEdges_GlobalCapBounds(t *testing.T) {
 	require.Greater(t, hubs*pairsPerHub, diffusionMaxPairs,
 		"test setup must derive more pairs than the global cap")
 
-	dp, de := diffuseSimilarityEdges(g, pairs, direct)
+	dp, de := diffuseSimilarityEdges(g, pairs, direct, nil)
 	assert.Equal(t, diffusionMaxPairs, dp,
 		"diffused pairs must be capped at diffusionMaxPairs")
 	assert.Equal(t, 2*diffusionMaxPairs, de)
@@ -358,7 +358,7 @@ func TestDetectClonesAndEmitEdges_DiffusionWiring(t *testing.T) {
 		Meta: map[string]any{cloneSigMetaKey: encAB},
 	})
 
-	stats, _ := detectClonesAndEmitEdgesWithBaselineCtx(context.Background(), g, "", 0)
+	stats, _ := detectClonesAndEmitEdgesWithBaselineCtx(context.Background(), g, "", 0, nil)
 	// A, B, C all share a signature: three direct clone pairs, so the
 	// only diffusable pairs are themselves direct clones — diffusion
 	// correctly emits nothing (partition invariant).
@@ -381,13 +381,13 @@ func TestDetectClonesAndEmitEdges_DiffusionWiring(t *testing.T) {
 		canonicalPair("A", "B"): {},
 		canonicalPair("B", "C"): {},
 	}
-	dp, de := diffuseSimilarityEdges(g2, chain, directOnly)
+	dp, de := diffuseSimilarityEdges(g2, chain, directOnly, nil)
 	assert.Equal(t, 1, dp, "A–C is the one diffused relation")
 	assert.Equal(t, 2, de)
 
 	// Idempotent: re-running the diffusion does not duplicate edges
 	// (graph.AddEdge dedupes by edge key).
-	diffuseSimilarityEdges(g2, chain, directOnly)
+	diffuseSimilarityEdges(g2, chain, directOnly, nil)
 	assert.Len(t, semanticallyRelatedEdges(g2), 2,
 		"second diffusion pass must not duplicate edges")
 }

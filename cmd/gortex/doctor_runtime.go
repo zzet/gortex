@@ -186,6 +186,10 @@ func doctorAgentProbes(home string) []agentProbe {
 		}},
 		{agent: hooks.AgentClaudeCode, run: func(since time.Time, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
 			state := claudecode.Inspect(home)
+			var stopDiagnosticsEnv *string
+			if value, ok := claudecode.UserSettingsEnv(home, hooks.StopDiagnosticsEnvVar); ok {
+				stopDiagnosticsEnv = &value
+			}
 			return buildAgentRuntime(agentRuntimeInput{
 				agent:      hooks.AgentClaudeCode,
 				hookEvents: claudecode.HookEvents,
@@ -198,7 +202,7 @@ func doctorAgentProbes(home string) []agentProbe {
 				// injections (its matcher only watches Gortex tools); the
 				// flag keeps Diagnose from warning on that steady state.
 				postToolUseDeny:    state.PostToolUseDenyPosture,
-				stopDiagnosticsOff: hooks.IsStopDiagnosticsOff(claudecode.UserSettingsEnv(home, hooks.StopDiagnosticsEnvVar)),
+				stopDiagnosticsEnv: stopDiagnosticsEnv,
 				adoption:           doctor.ScanClaudeSessions(doctor.ClaudeHome(), since, 10),
 			}, activity, now)
 		}},
@@ -365,7 +369,7 @@ type agentRuntimeInput struct {
 	hookEvents          []string
 	install             doctorAgentInstall
 	postToolUseDeny     bool
-	stopDiagnosticsOff  bool
+	stopDiagnosticsEnv  *string
 	requiresTrust       bool
 	trustRemedy         string
 	hooksDisabledRemedy string
@@ -391,11 +395,15 @@ func buildAgentRuntime(in agentRuntimeInput, activity hooks.EffectivenessSummary
 		Adoption:   in.adoption,
 	}
 	duplicateEvents, duplicateFiles := duplicateHookDeclarations(in.install.HookSources)
+	stopDiagnosticsOff := hooks.StopDiagnosticsDisabled()
+	if in.stopDiagnosticsEnv != nil {
+		stopDiagnosticsOff = hooks.IsStopDiagnosticsOff(*in.stopDiagnosticsEnv)
+	}
 	out.Findings = doctor.Diagnose(doctor.AgentHooks{
 		Agent:                  in.agent,
 		Configured:             in.install.Hooks,
 		PostToolUseDenyPosture: in.postToolUseDeny,
-		StopDiagnosticsOff:     in.stopDiagnosticsOff || hooks.StopDiagnosticsDisabled(),
+		StopDiagnosticsOff:     stopDiagnosticsOff,
 		RequiresTrust:          in.requiresTrust,
 		TrustRemedy:            in.trustRemedy,
 		HooksDisabled:          in.install.HooksDisabled,
