@@ -107,7 +107,7 @@ func TestRepositoryCleanupHoldOnlyCoversConfigRemovingCauses(t *testing.T) {
 		t.Run(test.cause, func(t *testing.T) {
 			state := &repositoryCleanupState{graphID: "graph", initialized: true, attemptDone: make(chan struct{}), waitReady: make(chan struct{})}
 			runtime := &repositoryCleanupRuntime{states: map[string]*repositoryCleanupState{"graph": state}, wake: make(chan struct{}, 1)}
-			lifecycle := &CheckoutLifecycle{repositoryCleanup: runtime, repositoryCleanupHeld: map[string]struct{}{"graph": {}}}
+			lifecycle := &CheckoutLifecycle{repositoryCleanup: runtime, repositoryCleanupHeld: map[string]string{"graph": "repo"}}
 			if _, err := (cleanupHooks{l: lifecycle}).BeginGraphCleanupAttempt(context.Background(), "graph", test.cause); err != nil {
 				t.Fatalf("begin attempt: %v", err)
 			}
