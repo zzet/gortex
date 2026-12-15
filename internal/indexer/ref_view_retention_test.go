@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -26,23 +27,20 @@ import (
 
 // Retention fixture.
 //
-// The sweep reads three things — the ref-view generations of a graph, the
-// views pointing at them, and its own clock — and offers what the bounds no
-// longer keep to the same guarded retire the coordinators use. So the fixture
-// writes exactly those rows and drives the pass directly: what a build
-// produced is irrelevant to which generation the bounds evict.
+// Seed the actual catalog, generation payloads and selectors, but install
+// row counters only when a test explicitly asks for indexed costs.
 
 const retentionGraphID = "graph-retention"
 
 type retentionFixture struct {
-	t         *testing.T
+	t         testing.TB
 	lifecycle *CheckoutLifecycle
 	store     *store_sqlite.Store
 	catalog   *store_sqlite.Catalog
 	now       time.Time
 }
 
-func newRetentionFixture(t *testing.T, bounds RefViewRetention) *retentionFixture {
+func newRetentionFixture(t testing.TB, bounds RefViewRetention) *retentionFixture {
 	t.Helper()
 	store := builderOpenStore(t, "retention")
 	now := time.Unix(1_000_000_000, 0)
@@ -63,8 +61,13 @@ func newRetentionFixture(t *testing.T, bounds RefViewRetention) *retentionFixtur
 	return f
 }
 
-// publishGeneration writes one ready ref-view generation. The publish measures
-// and records its payload size itself, which is the size the byte bound reads.
+func (f *retentionFixture) ensureRowCounters() {
+	f.t.Helper()
+	f.t.Setenv("GORTEX_SQLITE_ROW_COUNTERS", "1")
+	require.NoError(f.t, f.store.EnsureRowCounters(context.Background()))
+	require.True(f.t, f.store.RowCountersReady())
+}
+
 func (f *retentionFixture) publishGeneration(layerID string) int64 {
 	f.t.Helper()
 	return f.publishGenerationInGraph(retentionGraphID, layerID)
@@ -72,26 +75,43 @@ func (f *retentionFixture) publishGeneration(layerID string) int64 {
 
 func (f *retentionFixture) publishGenerationInGraph(graphID, layerID string) int64 {
 	f.t.Helper()
+	return f.publishLayer(graphID, layerID, CommitLayerGenerationKind, 0, 1)
+}
+
+func (f *retentionFixture) publishLayer(graphID, layerID, kind string, base int64, count int) int64 {
+	f.t.Helper()
 	ctx := context.Background()
+	owner := refViewOwnerKind
+	if kind == DedicatedBaseGenerationKind {
+		owner = checkoutLayerOwnerKind
+	}
 	generationID, handle, err := f.store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{
-		OwnerKind:      refViewOwnerKind,
-		GraphID:        graphID,
-		LayerID:        layerID,
-		GenerationKind: CommitLayerGenerationKind,
-		TreeOID:        "tree-" + layerID,
-		CreatedAt:      f.now.Unix(),
+		OwnerKind:        owner,
+		GraphID:          graphID,
+		LayerID:          layerID,
+		GenerationKind:   kind,
+		BaseGenerationID: base,
+		TreeOID:          "tree-" + layerID,
+		CreatedAt:        f.now.Unix(),
 	})
 	if err != nil {
 		f.t.Fatalf("BeginPayloadGeneration(%s): %v", layerID, err)
 	}
-	handle.AddBatch([]*graph.Node{{
-		ID: layerID + "/file.go", Kind: graph.KindFile, Name: "file.go",
-		FilePath: layerID + "/file.go", RepoPrefix: builderRepoPrefix, Language: "go",
-	}}, nil)
-	// The publish measures storage_bytes from the generation's file rows, so a
-	// fixture that wants the byte bound to see anything has to write them.
+	path := layerID + "/file.go"
+	nodes := []*graph.Node{{ID: path, Kind: graph.KindFile, Name: "file.go",
+		FilePath: path, RepoPrefix: builderRepoPrefix, Language: "go"}}
+	var edges []*graph.Edge
+	for i := 1; i < count; i++ {
+		name := fmt.Sprintf("F%d", i)
+		id := path + "::" + name
+		nodes = append(nodes, &graph.Node{ID: id, Kind: graph.KindFunction, Name: name,
+			FilePath: path, RepoPrefix: builderRepoPrefix, Language: "go"})
+		edges = append(edges, &graph.Edge{From: path, To: id, Kind: graph.EdgeCalls, FilePath: path})
+	}
+	handle.AddBatch(nodes, edges)
+	// Same source size, independent of the indexed payload.
 	if err := handle.SetFileMetas(builderRepoPrefix, []graph.FileMetaRow{{
-		FilePath: layerID + "/file.go", ContentHash: "hash-" + layerID, Size: 1024, NodeCount: 1,
+		FilePath: path, ContentHash: "hash-" + layerID, Size: 1024, NodeCount: count,
 	}}); err != nil {
 		f.t.Fatalf("SetFileMetas(%s): %v", layerID, err)
 	}
@@ -120,18 +140,28 @@ func (f *retentionFixture) beginGeneration(layerID string, createdAt time.Time) 
 	return generationID
 }
 
-// graphBytes sums the payload sizes the publishes recorded.
+func (f *retentionFixture) costs(ids ...int64) map[int64]store_sqlite.GenerationPayloadCost {
+	f.t.Helper()
+	batch, err := f.catalog.GenerationPayloadCosts(context.Background(), ids)
+	require.NoError(f.t, err)
+	require.Zero(f.t, batch.Missing)
+	require.Equal(f.t, store_sqlite.PayloadCostKnown, batch.Accounting)
+	return batch.Costs
+}
+
 func (f *retentionFixture) graphBytes() int64 {
 	f.t.Helper()
 	rows, err := f.catalog.ListViewGenerations(context.Background(), store_sqlite.ViewGenerationFilter{
-		GraphID: retentionGraphID,
+		GraphID: retentionGraphID, OwnerKind: refViewOwnerKind,
 	})
-	if err != nil {
-		f.t.Fatalf("ListViewGenerations: %v", err)
+	require.NoError(f.t, err)
+	ids := make([]int64, len(rows))
+	for i := range rows {
+		ids[i] = rows[i].GenerationID
 	}
 	var total int64
-	for _, row := range rows {
-		total += row.StorageBytes
+	for _, c := range f.costs(ids...) {
+		total += c.IndexedBytesEstimate
 	}
 	return total
 }
@@ -316,9 +346,8 @@ func TestRefViewRetentionNeverEvictsALeasedGeneration(t *testing.T) {
 	}
 }
 
-// TestRefViewRetentionHonoursTheByteBudget pins the third bound against the
-// sizes the publishes actually recorded: over budget, the least recently
-// selected generation goes even though the count and the window have room.
+// Over the indexed byte budget, the least recently selected generation
+// goes even though the count and the window have room.
 func TestRefViewRetentionHonoursTheByteBudget(t *testing.T) {
 	for _, pageSize := range []int{0, 2} {
 		t.Run(fmt.Sprintf("pageSize=%d", pageSize), func(t *testing.T) {
@@ -327,6 +356,7 @@ func TestRefViewRetentionHonoursTheByteBudget(t *testing.T) {
 				MaxCachedGenerations: 100,
 			})
 			f.lifecycle.refViewRetentionPageSize = pageSize
+			f.ensureRowCounters()
 			served := f.publishGeneration("served")
 			f.serve("served", served, f.now.Add(-time.Minute))
 			oldest := f.publishGeneration("oldest")
@@ -335,7 +365,7 @@ func TestRefViewRetentionHonoursTheByteBudget(t *testing.T) {
 
 			total := f.graphBytes()
 			if total <= 0 {
-				t.Fatalf("the publishes recorded no payload size (%d); the byte bound has nothing to read", total)
+				t.Fatalf("expected a positive indexed payload cost, got %d", total)
 			}
 			// A budget one byte under what the graph holds: exactly one generation has
 			// to go, and it must be the least recently selected one.
@@ -356,6 +386,212 @@ func TestRefViewRetentionHonoursTheByteBudget(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRefViewRetentionEqualSourceBytesDifferentIndexedCostAcrossPages(t *testing.T) {
+	f := newRetentionFixture(t, RefViewRetention{})
+	f.ensureRowCounters()
+	f.lifecycle.refViewRetentionPageSize = 2
+	// Both unpointed generations are on page two. At equal publication
+	// times the smaller ID must go first, regardless of inventory order.
+	dense := f.publishLayer(retentionGraphID, "dense", CommitLayerGenerationKind, 0, 8)
+	light := f.publishGeneration("light")
+	for _, name := range []string{"hot", "warm"} {
+		f.serve(name, f.publishGeneration(name), f.now)
+	}
+	cost := f.costs(dense, light)
+	require.EqualValues(t, 1024, cost[dense].SourceBytes)
+	require.Equal(t, cost[dense].SourceBytes, cost[light].SourceBytes)
+	require.Greater(t, cost[dense].IndexedBytesEstimate, cost[light].IndexedBytesEstimate)
+	f.lifecycle.refViewRetention.MaxBytesPerGraph = f.graphBytes() - cost[dense].IndexedBytesEstimate
+	before := viewmetrics.Read()
+	require.Equal(t, 1, f.lifecycle.sweepRefViewRetention(t.Context()))
+	require.EqualValues(t, 1, counterDeltaKey(before, viewmetrics.Read(), refViewByteEvictions))
+	live := f.liveGenerations()
+	require.False(t, live[dense])
+	require.True(t, live[light])
+	require.Equal(t, f.lifecycle.refViewRetention.MaxBytesPerGraph, f.graphBytes())
+}
+
+func TestRefViewRetentionOverBudgetProtectedEntryRecordedNotRecoverable(t *testing.T) {
+	ctx := t.Context()
+	f := newRetentionFixture(t, RefViewRetention{MaxBytesPerGraph: 1000})
+	f.ensureRowCounters()
+	hot := f.publishLayer(retentionGraphID, "hot", CommitLayerGenerationKind, 0, 8)
+	f.serve("hot", hot, f.now)
+	cold := f.publishGeneration("cold")
+	excess := f.costs(hot)[hot].IndexedBytesEstimate - f.lifecycle.refViewRetention.MaxBytesPerGraph
+	gauge := func() int64 { return viewmetrics.Read().Gauges[viewmetrics.RefViewProtectedOverBudgetBytes] }
+	t.Cleanup(func() { viewmetrics.SetGauge(viewmetrics.RefViewProtectedOverBudgetBytes, 0) })
+	require.Equal(t, 1, f.lifecycle.sweepRefViewRetention(ctx))
+	require.False(t, f.liveGenerations()[cold])
+	require.Equal(t, store_sqlite.ViewGenerationReady, f.costs(hot)[hot].State)
+	require.Equal(t, excess, gauge())
+	debt, err := f.lifecycle.RetirementBacklog(ctx)
+	require.NoError(t, err)
+	require.Zero(t, debt.Generations)
+
+	// A failed cost read must not clear a prior reading or disable count.
+	execRetainedTestSQL(t, f.store, `UPDATE generation_row_counts SET nodes='corrupt' WHERE view_gen=?`, hot)
+	next := f.publishGeneration("next")
+	// The failed price is on the older page. Earlier known bytes may
+	// not cause a partial sweep or overwrite the protected excess.
+	f.lifecycle.refViewRetentionPageSize = 1
+	require.Zero(t, f.lifecycle.sweepRefViewRetention(ctx))
+	require.True(t, f.liveGenerations()[next])
+	require.Equal(t, excess, gauge())
+	f.lifecycle.refViewRetention.MaxCachedGenerations = 1
+	f.lifecycle.queueRefViewRetirements(ctx)
+	require.Equal(t, map[int64]struct{}{next: {}}, f.lifecycle.owedRetirementSet())
+	require.Equal(t, excess, gauge())
+	empty := newRetentionFixture(t, RefViewRetention{})
+	empty.lifecycle.queueRefViewRetirements(ctx)
+	require.Zero(t, gauge())
+}
+
+func TestRefViewRetentionSharedParentDedicatedBaseAndConcurrentGuards(t *testing.T) {
+	for _, mode := range []string{"last-child", "lease", "reselection", "detach"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			f := newRetentionFixture(t, RefViewRetention{MaxBytesPerGraph: 1})
+			f.ensureRowCounters()
+			f.lifecycle.refViewRetentionPageSize = 2
+			base := f.publishLayer(retentionGraphID, "base", DedicatedBaseGenerationKind, 0, 50)
+			parent := f.publishLayer(retentionGraphID, "parent", CommitLayerGenerationKind, base, 8)
+			first := f.publishLayer(retentionGraphID, "first", CommitLayerGenerationKind, parent, 1)
+			last := f.publishLayer(retentionGraphID, "last", CommitLayerGenerationKind, parent, 1)
+			cost := f.costs(parent, first, last)
+			pin := cost[parent].IndexedBytesEstimate + cost[last].IndexedBytesEstimate
+			plan := func() refViewEvictionPlan {
+				inv, err := f.lifecycle.collectRefViewInventory(ctx)
+				require.NoError(t, err)
+				return f.lifecycle.planRefViewEvictions(inv[0])
+			}
+			switch mode {
+			case "last-child":
+				// Removing only the first tip still leaves the graph one
+				// byte over: the shared parent hasn't been released.
+				f.lifecycle.refViewRetention.MaxBytesPerGraph = pin - 1
+				p := plan()
+				require.Len(t, p.candidates, 2)
+				require.Equal(t, first, p.candidates[0].generationID)
+				require.Equal(t, last, p.candidates[1].generationID)
+				require.Equal(t, cost[parent].IndexedBytesEstimate, p.remaining.IndexedBytesEstimate)
+				// Neither the dedicated base nor two copies of the shared
+				// parent should force out the second tip at this exact cap.
+				f.lifecycle.refViewRetention.MaxBytesPerGraph = pin
+				require.Equal(t, 1, f.lifecycle.sweepRefViewRetention(ctx))
+				require.Equal(t, map[int64]bool{base: true, parent: true, last: true}, f.liveGenerations())
+				require.Equal(t, pin, f.graphBytes())
+				f.lifecycle.refViewRetention.MaxBytesPerGraph = cost[parent].IndexedBytesEstimate - 1
+				require.Equal(t, 2, f.lifecycle.sweepRefViewRetention(ctx))
+				require.Equal(t, map[int64]bool{base: true}, f.liveGenerations())
+				return
+			case "lease":
+				lease := f.lifecycle.leases.Acquire(last)
+				defer lease.Release()
+				require.Equal(t, 1, f.lifecycle.sweepRefViewRetention(ctx))
+				require.True(t, f.liveGenerations()[last])
+			case "reselection":
+				p := plan()
+				require.Len(t, p.candidates, 3)
+				require.Equal(t, parent, p.candidates[2].generationID)
+				f.serve("last", last, f.now) // wins after discovery, before release
+				f.lifecycle.applyRefViewEvictions(ctx, retentionGraphID, p, true)
+				require.Equal(t, map[int64]struct{}{first: {}}, f.lifecycle.owedRetirementSet())
+				require.Equal(t, store_sqlite.ViewGenerationReady, f.costs(last)[last].State)
+			case "detach":
+				t.Cleanup(func() { viewmetrics.SetGauge(viewmetrics.RefViewProtectedOverBudgetBytes, 0) })
+				f.serve("parent", parent, f.now.Add(-8*24*time.Hour))
+				f.serve("last", last, f.now)
+				before := viewmetrics.Read()
+				require.Equal(t, 1, f.lifecycle.sweepRefViewRetention(ctx))
+				_, found, err := f.catalog.GetRefView(ctx, "parent")
+				require.NoError(t, err)
+				require.False(t, found)
+				require.Equal(t, store_sqlite.ViewGenerationSuperseded, f.costs(parent)[parent].State)
+				require.Equal(t, pin-1, viewmetrics.Read().Gauges[viewmetrics.RefViewProtectedOverBudgetBytes])
+				require.Zero(t, counterDeltaKey(before, viewmetrics.Read(), viewmetrics.RefViewEvictedTotal+"{reason="+viewmetrics.EvictedStale+"}"))
+				f.lifecycle.queueRefViewRetirements(ctx)
+				require.Empty(t, f.lifecycle.owedRetirementSet())
+				require.Empty(t, plan().candidates)
+				return
+			}
+			require.Equal(t, store_sqlite.ViewGenerationReady, f.costs(parent)[parent].State)
+		})
+	}
+}
+
+func TestRefViewRetentionMissingAccountingDoesNotEvictOverBytes(t *testing.T) {
+	for _, mode := range []string{"pre-seed", "disabled", "drift"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Cleanup(func() { viewmetrics.SetGauge(viewmetrics.RefViewProtectedOverBudgetBytes, 0) })
+			t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off")
+			if mode == "disabled" {
+				t.Setenv("GORTEX_SQLITE_ROW_COUNTERS", "0")
+			}
+			ctx := t.Context()
+			f := newRetentionFixture(t, RefViewRetention{RetainInactive: time.Hour, MaxBytesPerGraph: 1})
+			unknown := f.publishGeneration("unknown")
+			hot := f.publishGeneration("hot")
+			f.serve("hot", hot, f.now)
+			want := store_sqlite.PayloadCostUnknown
+			if mode == "drift" {
+				f.ensureRowCounters()
+				execRetainedTestSQL(t, f.store, `UPDATE generation_row_counts SET nodes=-1 WHERE view_gen=?`, unknown)
+				want = store_sqlite.PayloadCostPartial
+			}
+			batch, err := f.catalog.GenerationPayloadCosts(ctx, []int64{unknown, hot})
+			require.NoError(t, err)
+			require.Equal(t, want, batch.Accounting)
+			before := viewmetrics.Read()
+			require.Zero(t, f.lifecycle.sweepRefViewRetention(ctx))
+			require.Zero(t, counterDeltaKey(before, viewmetrics.Read(), refViewByteEvictions))
+			if mode == "drift" {
+				// The known lower bound still justifies removing a known
+				// younger leaf. The older unknown one must be skipped.
+				known := f.publishGeneration("known")
+				require.Equal(t, 1, f.lifecycle.sweepRefViewRetention(ctx))
+				require.False(t, f.liveGenerations()[known])
+				require.EqualValues(t, 1, counterDeltaKey(before, viewmetrics.Read(), refViewByteEvictions))
+			}
+			f.lifecycle.refViewRetention.MaxCachedGenerations = 1
+			require.Equal(t, 1, f.lifecycle.sweepRefViewRetention(ctx))
+			require.False(t, f.liveGenerations()[unknown])
+			f.lifecycle.refViewRetention.MaxCachedGenerations = 10
+			f.serve("stale", f.publishGeneration("stale"), f.now.Add(-2*time.Hour))
+			require.Equal(t, 1, f.lifecycle.sweepRefViewRetention(ctx))
+			require.Equal(t, map[int64]bool{hot: true}, f.liveGenerations())
+			for _, reason := range []string{viewmetrics.EvictedOverCount, viewmetrics.EvictedStale} {
+				require.EqualValues(t, 1, counterDeltaKey(before, viewmetrics.Read(), viewmetrics.RefViewEvictedTotal+"{reason="+reason+"}"))
+			}
+		})
+	}
+}
+
+func TestRefViewRetentionBlocksBrokenChains(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	now := time.Unix(1_000_000_000, 0)
+	l := &CheckoutLifecycle{logger: zap.New(core), now: func() time.Time { return now }, refViewRetention: RefViewRetention{MaxBytesPerGraph: 1}.withDefaults()}
+	for _, cycle := range []bool{false, true} {
+		inv := refViewGraphInventory{graphID: retentionGraphID}
+		for id := int64(1); id <= graphview.MaxGenerationAncestryDepth+1; id++ {
+			inv.entries = append(inv.entries, refViewInventoryEntry{generationID: id, baseGenerationID: id - 1})
+		}
+		if cycle {
+			inv.entries = inv.entries[:2]
+			inv.entries[0].baseGenerationID = 2
+		}
+		inv.entries[0].refViewID = "fresh"
+		inv.entries[0].lastSelected = now.Unix()
+		inv.entries = append(inv.entries, refViewInventoryEntry{generationID: 1000})
+		inv.entries[0].priced, inv.entries[0].indexedBytes = true, 1000
+		p := l.planRefViewEvictions(inv)
+		require.Len(t, p.candidates, 1)
+		require.EqualValues(t, 1000, p.candidates[0].generationID)
+		require.False(t, p.overBudgetProtected)
+	}
+	require.Equal(t, 2, logs.Len())
 }
 
 // TestRefViewRetentionKeepsAnInFlightBuild pins the one thing the guarded
@@ -791,9 +1027,9 @@ func TestRefViewRetentionExactPageMultipleNewerInsertAndCancel(t *testing.T) {
 	var newerID int64
 	inventories, err := f.lifecycle.collectRefViewInventoryWith(
 		ctx, 2,
-		func(callCtx context.Context, filter store_sqlite.ViewGenerationFilter) ([]store_sqlite.ViewGeneration, error) {
+		func(callCtx context.Context, before int64, limit int) (store_sqlite.RefViewRetentionPage, error) {
 			genCalls++
-			rows, err := f.catalog.ListViewGenerations(callCtx, filter)
+			rows, err := f.catalog.ListRefViewRetentionPage(callCtx, before, limit)
 			if genCalls == 1 && err == nil {
 				newerID = f.publishGeneration("newer-mid-walk")
 			}
@@ -837,9 +1073,9 @@ func TestRefViewRetentionExactPageMultipleNewerInsertAndCancel(t *testing.T) {
 	cancelPtrCalls := 0
 	partial, err := f.lifecycle.collectRefViewInventoryWith(
 		cancelCtx, 2,
-		func(callCtx context.Context, filter store_sqlite.ViewGenerationFilter) ([]store_sqlite.ViewGeneration, error) {
+		func(callCtx context.Context, before int64, limit int) (store_sqlite.RefViewRetentionPage, error) {
 			cancelGenCalls++
-			return f.catalog.ListViewGenerations(callCtx, filter)
+			return f.catalog.ListRefViewRetentionPage(callCtx, before, limit)
 		},
 		func(callCtx context.Context, ids []int64) (map[int64]store_sqlite.RefViewPointer, error) {
 			cancelPtrCalls++
@@ -862,12 +1098,12 @@ func TestRefViewRetentionExactPageMultipleNewerInsertAndCancel(t *testing.T) {
 	errCalls := 0
 	partial, err = f.lifecycle.collectRefViewInventoryWith(
 		ctx, 2,
-		func(callCtx context.Context, filter store_sqlite.ViewGenerationFilter) ([]store_sqlite.ViewGeneration, error) {
+		func(callCtx context.Context, before int64, limit int) (store_sqlite.RefViewRetentionPage, error) {
 			errCalls++
 			if errCalls == 2 {
-				return nil, wantErr
+				return store_sqlite.RefViewRetentionPage{}, wantErr
 			}
-			return f.catalog.ListViewGenerations(callCtx, filter)
+			return f.catalog.ListRefViewRetentionPage(callCtx, before, limit)
 		},
 		f.catalog.ListRefViewPointersByGenerations,
 	)
@@ -900,7 +1136,7 @@ func TestRefViewRetentionExactPageMultipleNewerInsertAndCancel(t *testing.T) {
 		movePage := 0
 		movedInv, err := moveFixture.lifecycle.collectRefViewInventoryWith(
 			ctx, 2,
-			moveFixture.catalog.ListViewGenerations,
+			moveFixture.catalog.ListRefViewRetentionPage,
 			func(callCtx context.Context, ids []int64) (map[int64]store_sqlite.RefViewPointer, error) {
 				movePage++
 				ptrs, err := moveFixture.catalog.ListRefViewPointersByGenerations(callCtx, ids)
@@ -930,7 +1166,7 @@ func TestRefViewRetentionExactPageMultipleNewerInsertAndCancel(t *testing.T) {
 			t.Fatalf("%s: pointed entries = %d, want 1 (midGen=%d newGen=%d oldGen=%d)",
 				tc.name, pointedCount, midGen, newGen, oldGen)
 		}
-		evictions := moveFixture.lifecycle.refViewEvictions(movedInv[0])
+		evictions := moveFixture.lifecycle.planRefViewEvictions(movedInv[0]).candidates
 		if len(evictions) != 2 || evictions[0].generationID != midGen || evictions[1].generationID != newGen {
 			t.Fatalf("%s: evictions after deduplicating moved pointer = %+v, want [midGen=%d, newGen=%d]",
 				tc.name, evictions, midGen, newGen)
@@ -1141,63 +1377,24 @@ func TestRefViewRetentionReSelectionLiveBuildAndChildFence(t *testing.T) {
 	}
 }
 
-func benchSeedProtectedRefViews(b *testing.B, store *store_sqlite.Store, now time.Time, count int) *CheckoutLifecycle {
+func benchSeedProtectedRefViews(b *testing.B, count int) *CheckoutLifecycle {
 	b.Helper()
-	ctx := context.Background()
-	catalog := store.Catalog()
-	selected := now.Add(-time.Minute).Unix()
+	f := newRetentionFixture(b, RefViewRetention{})
+	f.ensureRowCounters()
 	for i := range count {
 		name := fmt.Sprintf("bench-%04d", i)
-		genID, _, err := store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{
-			OwnerKind:      refViewOwnerKind,
-			GraphID:        retentionGraphID,
-			LayerID:        name,
-			GenerationKind: CommitLayerGenerationKind,
-			TreeOID:        "tree-" + name,
-			CreatedAt:      now.Unix(),
-		})
-		if err != nil {
-			b.Fatalf("BeginPayloadGeneration(%s): %v", name, err)
-		}
-		if err := store.PublishPayloadGeneration(ctx, genID, now.Unix()); err != nil {
-			b.Fatalf("PublishPayloadGeneration(%s): %v", name, err)
-		}
-		if err := catalog.UpsertRefView(ctx, store_sqlite.RefView{
-			RefViewID:               name,
-			GraphID:                 retentionGraphID,
-			SelectorKind:            "git_ref",
-			SelectorValue:           "refs/heads/" + name,
-			EnrichmentProfile:       defaultEnrichmentProfile,
-			DesiredTree:             "tree-" + name,
-			ActiveGenerationID:      genID,
-			ActiveTree:              "tree-" + name,
-			DesiredBuildFingerprint: "fp-" + name,
-			ActiveBuildFingerprint:  "fp-" + name,
-			State:                   store_sqlite.RefViewReady,
-			ExactView:               true,
-			LastResolved:            selected,
-			LastSelected:            selected,
-		}); err != nil {
-			b.Fatalf("UpsertRefView(%s): %v", name, err)
-		}
+		f.serve(name, f.publishGeneration(name), f.now.Add(-time.Minute))
 	}
-	return &CheckoutLifecycle{
-		store:            store,
-		catalog:          catalog,
-		leases:           graphview.NewLeaseManager(),
-		logger:           zap.NewNop(),
-		now:              func() time.Time { return now },
-		refViewRetention: RefViewRetention{RetainInactive: 24 * time.Hour, MaxCachedGenerations: 32}.withDefaults(),
-	}
+	return f.lifecycle
 }
 
+const refViewByteEvictions = viewmetrics.RefViewEvictedTotal + "{reason=" + viewmetrics.EvictedOverBytes + "}"
+
 func BenchmarkRefViewRetentionSweep(b *testing.B) {
-	now := time.Unix(1_000_000_000, 0)
 	ctx := context.Background()
 
 	b.Run("SmallInventory_12", func(b *testing.B) {
-		store := builderOpenStore(b, "bench-small")
-		lifecycle := benchSeedProtectedRefViews(b, store, now, 12)
+		lifecycle := benchSeedProtectedRefViews(b, 12)
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
@@ -1207,14 +1404,42 @@ func BenchmarkRefViewRetentionSweep(b *testing.B) {
 		}
 	})
 
+	b.Run("MultiPage_1200_Eligible", func(b *testing.B) {
+		var ids [1200]int64
+		f := newRetentionFixture(b, RefViewRetention{MaxCachedGenerations: len(ids) + 1, MaxBytesPerGraph: 1})
+		f.ensureRowCounters()
+		for i := range ids {
+			ids[i] = f.publishGeneration(fmt.Sprintf("eligible-%04d", i))
+		}
+		// Time discovery, pricing and all 1200 heap pops every iteration,
+		// without measuring deletion or draining the inventory after op 1.
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			inv, err := f.lifecycle.collectRefViewInventory(ctx)
+			if err != nil || len(inv) != 1 {
+				b.Fatalf("inventory: graphs=%d err=%v", len(inv), err)
+			}
+			if inv[0].pricingFailed || len(inv[0].entries) != len(ids) {
+				b.Fatalf("pricing: generations=%d failed=%v", len(inv[0].entries), inv[0].pricingFailed)
+			}
+			candidates := f.lifecycle.planRefViewEvictions(inv[0]).candidates
+			if len(candidates) != len(ids) || candidates[0].generationID != ids[0] ||
+				candidates[len(ids)-1].generationID != ids[len(ids)-1] || candidates[len(ids)-1].reason != viewmetrics.EvictedOverBytes {
+				b.Fatalf("unexpected eviction order: %d candidates", len(candidates))
+			}
+		}
+	})
+
 	b.Run("MultiPage_1200_ConcurrentWriter", func(b *testing.B) {
-		store := builderOpenStore(b, "bench-multipage")
-		lifecycle := benchSeedProtectedRefViews(b, store, now, 1200)
-		catalog := store.Catalog()
+		lifecycle := benchSeedProtectedRefViews(b, 1200)
+		catalog := lifecycle.catalog
+		now := lifecycle.clock()
 		var (
 			commits       atomic.Int64
 			peakHeapInuse atomic.Uint64
 			stop          = make(chan struct{})
+			started       = make(chan struct{})
 			wg            sync.WaitGroup
 		)
 		wg.Add(2)
@@ -1228,16 +1453,22 @@ func BenchmarkRefViewRetentionSweep(b *testing.B) {
 				default:
 				}
 				ts++
-				if err := catalog.TouchRefViewSelection(ctx, store_sqlite.TouchRefViewSelectionRequest{
+				err := catalog.TouchRefViewSelection(ctx, store_sqlite.TouchRefViewSelectionRequest{
 					RefViewID:          "bench-0000",
 					ExpectedRouteEpoch: 0,
 					ActiveRef:          "refs/heads/bench-0000",
 					ActiveCommit:       "commit-bench",
 					LastResolved:       ts,
 					LastSelected:       ts,
-				}); err == nil {
-					commits.Add(1)
+				})
+				if ts == now.Unix()+1 {
+					close(started)
 				}
+				if err != nil {
+					b.Errorf("concurrent selection: %v", err)
+					return
+				}
+				commits.Add(1)
 			}
 		}()
 		go func() {
@@ -1259,6 +1490,7 @@ func BenchmarkRefViewRetentionSweep(b *testing.B) {
 				}
 			}
 		}()
+		<-started
 		b.ReportAllocs()
 		commits.Store(0)
 		peakHeapInuse.Store(0)
@@ -1285,76 +1517,7 @@ func BenchmarkRefViewRetentionSweep(b *testing.B) {
 	})
 
 	b.Run("WarmSelectorHit", func(b *testing.B) {
-		builderIsolateGit(b)
-		repo := builderTempDir(b, "refview-warm-bench")
-		builderGit(b, repo, "init", "--initial-branch=main")
-		builderWriteTree(b, repo, builderTreeA())
-		builderGit(b, repo, "add", "-A")
-		builderGit(b, repo, "commit", "-m", "A")
-		treeA := builderGit(b, repo, "rev-parse", "HEAD^{tree}")
-		commitA := builderGit(b, repo, "rev-parse", "HEAD^{commit}")
-		builderGit(b, repo, "update-ref", "refs/heads/warm", commitA)
-
-		store := builderOpenStore(b, "bench-warm")
-		builderIndex(b, store, repo)
-		catalog := store.Catalog()
-		graphID := GraphIDFor(builderRepoPrefix)
-		ts := time.Now().Unix()
-		if err := catalog.UpsertRepositoryFamily(ctx, store_sqlite.RepositoryFamily{
-			FamilyID:          "family-bench-warm",
-			CommonDirIdentity: filepath.Join(repo, ".git"),
-			State:             reconcile.FamilyStateReady,
-			CreatedAt:         ts,
-			LastSeen:          ts,
-		}); err != nil {
-			b.Fatalf("UpsertRepositoryFamily: %v", err)
-		}
-		if err := catalog.AllocateCheckout(ctx, store_sqlite.Checkout{
-			CheckoutID:     "checkout-bench-warm",
-			Incarnation:    "incarnation-bench-warm",
-			FamilyID:       "family-bench-warm",
-			RootPath:       repo,
-			GitDir:         filepath.Join(repo, ".git"),
-			AdminName:      "@main",
-			State:          store_sqlite.CheckoutStateReady,
-			DesiredMode:    store_sqlite.CheckoutModeDedicated,
-			EffectiveMode:  store_sqlite.CheckoutModeDedicated,
-			HeadRef:        "refs/heads/main",
-			HeadTree:       treeA,
-			LastAccessible: ts,
-			LastSeen:       ts,
-		}); err != nil {
-			b.Fatalf("AllocateCheckout: %v", err)
-		}
-		if err := catalog.UpsertDedicatedGraph(ctx, store_sqlite.DedicatedGraph{
-			GraphID:         graphID,
-			OwnerCheckoutID: "checkout-bench-warm",
-			RepoPrefix:      builderRepoPrefix,
-			FamilyID:        "family-bench-warm",
-			IsPrimaryBase:   true,
-			State:           reconcile.GraphStateReady,
-		}); err != nil {
-			b.Fatalf("UpsertDedicatedGraph: %v", err)
-		}
-		mgr, err := NewRefViewManager(RefViewManagerConfig{
-			Store:   store,
-			Builder: builderNewBuilder(store),
-			Config:  config.Default().Index,
-			Logger:  zap.NewNop(),
-		})
-		if err != nil {
-			b.Fatalf("NewRefViewManager: %v", err)
-		}
-		b.Cleanup(func() { _ = mgr.Close() })
-		req := RefViewRequest{
-			GraphID:       graphID,
-			SelectorKind:  gitstate.ViewSelectorGitRef,
-			SelectorValue: "refs/heads/warm",
-			RepoDir:       repo,
-			RepoPrefix:    builderRepoPrefix,
-			WorkspaceID:   builderRepoPrefix,
-			ProjectID:     builderRepoPrefix,
-		}
+		_, mgr, req := benchRefViewSelection(b)
 		first, err := mgr.EnsureRefView(ctx, req)
 		if err != nil || first.State != store_sqlite.RefViewReady {
 			b.Fatalf("warm EnsureRefView = (%+v, %v), want ready", first, err)
@@ -1368,4 +1531,161 @@ func BenchmarkRefViewRetentionSweep(b *testing.B) {
 			}
 		}
 	})
+}
+
+func benchRefViewSelection(b *testing.B) (*retentionFixture, *RefViewManager, RefViewRequest) {
+	ctx := context.Background()
+	builderIsolateGit(b)
+	repo := builderTempDir(b, "refview-warm-bench")
+	builderGit(b, repo, "init", "--initial-branch=main")
+	builderWriteTree(b, repo, builderTreeA())
+	builderGit(b, repo, "add", "-A")
+	builderGit(b, repo, "commit", "-m", "A")
+	treeA := builderGit(b, repo, "rev-parse", "HEAD^{tree}")
+	commitA := builderGit(b, repo, "rev-parse", "HEAD^{commit}")
+	builderGit(b, repo, "update-ref", "refs/heads/warm", commitA)
+
+	f := newRetentionFixture(b, RefViewRetention{})
+	f.now = time.Now()
+	store := f.store
+	builderIndex(b, store, repo)
+	f.ensureRowCounters()
+	catalog := store.Catalog()
+	graphID := GraphIDFor(builderRepoPrefix)
+	ts := time.Now().Unix()
+	if err := catalog.UpsertRepositoryFamily(ctx, store_sqlite.RepositoryFamily{
+		FamilyID:          "family-bench-warm",
+		CommonDirIdentity: filepath.Join(repo, ".git"),
+		State:             reconcile.FamilyStateReady,
+		CreatedAt:         ts,
+		LastSeen:          ts,
+	}); err != nil {
+		b.Fatalf("UpsertRepositoryFamily: %v", err)
+	}
+	if err := catalog.AllocateCheckout(ctx, store_sqlite.Checkout{
+		CheckoutID:     "checkout-bench-warm",
+		Incarnation:    "incarnation-bench-warm",
+		FamilyID:       "family-bench-warm",
+		RootPath:       repo,
+		GitDir:         filepath.Join(repo, ".git"),
+		AdminName:      "@main",
+		State:          store_sqlite.CheckoutStateReady,
+		DesiredMode:    store_sqlite.CheckoutModeDedicated,
+		EffectiveMode:  store_sqlite.CheckoutModeDedicated,
+		HeadRef:        "refs/heads/main",
+		HeadTree:       treeA,
+		LastAccessible: ts,
+		LastSeen:       ts,
+	}); err != nil {
+		b.Fatalf("AllocateCheckout: %v", err)
+	}
+	if err := catalog.UpsertDedicatedGraph(ctx, store_sqlite.DedicatedGraph{
+		GraphID:         graphID,
+		OwnerCheckoutID: "checkout-bench-warm",
+		RepoPrefix:      builderRepoPrefix,
+		FamilyID:        "family-bench-warm",
+		IsPrimaryBase:   true,
+		State:           reconcile.GraphStateReady,
+	}); err != nil {
+		b.Fatalf("UpsertDedicatedGraph: %v", err)
+	}
+	mgr, err := NewRefViewManager(RefViewManagerConfig{
+		Store:   store,
+		Builder: builderNewBuilder(store),
+		Config:  config.Default().Index,
+		Logger:  zap.NewNop(),
+	})
+	if err != nil {
+		b.Fatalf("NewRefViewManager: %v", err)
+	}
+	b.Cleanup(func() { _ = mgr.Close() })
+	req := RefViewRequest{
+		GraphID:       graphID,
+		SelectorKind:  gitstate.ViewSelectorGitRef,
+		SelectorValue: "refs/heads/warm",
+		RepoDir:       repo,
+		RepoPrefix:    builderRepoPrefix,
+		WorkspaceID:   builderRepoPrefix,
+		ProjectID:     builderRepoPrefix,
+	}
+	return f, mgr, req
+}
+
+func BenchmarkRefViewRetentionRepeatedSelectionTrace(b *testing.B) {
+	ctx := context.Background()
+	f, mgr, req := benchRefViewSelection(b)
+	selectView := func() RefViewResult {
+		res, err := mgr.EnsureRefView(ctx, req)
+		if err != nil || res.State != store_sqlite.RefViewReady {
+			b.Fatalf("EnsureRefView = (%+v, %v), want ready", res, err)
+		}
+		return res
+	}
+	// Both tips differ from the indexed base. Advance the same selector
+	// twice before timing so even a one-op run starts with an eligible tip.
+	var commits [2]string
+	var ids [2]int64
+	for i := range commits {
+		tree := builderTreeA()
+		tree["trace.go"] = fmt.Sprintf("package fixture\nfunc Trace%d() { Helper() }\n", i)
+		builderWriteTree(b, req.RepoDir, tree)
+		builderGit(b, req.RepoDir, "add", "-A")
+		builderGit(b, req.RepoDir, "commit", "-m", fmt.Sprintf("trace-%d", i))
+		commits[i] = builderGit(b, req.RepoDir, "rev-parse", "HEAD")
+		builderGit(b, req.RepoDir, "update-ref", req.SelectorValue, commits[i])
+		ids[i] = selectView().GenerationID
+	}
+	cost := f.costs(ids[:]...)
+	a, c := cost[ids[0]], cost[ids[1]]
+	limit := a.IndexedBytesEstimate + c.IndexedBytesEstimate - 1
+	require.Greater(b, limit, a.SourceBytes+c.SourceBytes)
+	require.GreaterOrEqual(b, limit, max(a.IndexedBytesEstimate, c.IndexedBytesEstimate))
+	f.lifecycle.refViewRetention.MaxBytesPerGraph = limit
+	f.lifecycle.refViewRetention.MaxCachedGenerations = b.N + 2
+	var hits, misses, retired, rebuilds int
+	var rebuildTime time.Duration
+	before := viewmetrics.Read()
+	mark := f.store.WriteMark()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		slot := i % 2
+		warm := selectView()
+		if warm.Built || warm.GenerationID != ids[1-slot] {
+			b.Fatalf("expected warm selector hit: %+v", warm)
+		}
+		hits++
+		retired += f.lifecycle.sweepRefViewRetention(ctx)
+		builderGit(b, req.RepoDir, "update-ref", req.SelectorValue, commits[slot])
+		start := time.Now()
+		res := selectView()
+		elapsed := time.Since(start)
+		if res.Resolved.CommitOID != commits[slot] {
+			b.Fatalf("selected %s, want %s", res.Resolved.CommitOID, commits[slot])
+		}
+		if res.Built {
+			misses++
+		}
+		if res.GenerationID != ids[slot] {
+			rebuilds++
+			rebuildTime += elapsed
+		}
+		ids[slot] = res.GenerationID
+	}
+	b.StopTimer()
+	io := f.store.WriteMark().Since(mark)
+	require.False(b, io.WALReset)
+	wantEvictions := b.N
+	require.Equal(b, wantEvictions, retired)
+	require.EqualValues(b, wantEvictions, counterDeltaKey(before, viewmetrics.Read(), refViewByteEvictions))
+	n := float64(b.N)
+	b.ReportMetric(float64(hits)/n, "warm_hits/op")
+	b.ReportMetric(float64(retired)/n, "eligible_evictions/op")
+	b.ReportMetric(float64(misses)/n, "misses/op")
+	b.ReportMetric(float64(rebuilds)/n, "rebuilds/op")
+	b.ReportMetric(float64(rebuildTime)/n, "rebuild_ns/op")
+	b.ReportMetric(float64(io.WALBytes())/n, "wal_bytes/op")
+	if mark.Available {
+		b.ReportMetric(float64(io.WALBytes()+io.WriterMainWriteBytes+io.OtherMainWriteBytes)/n, "write_bytes/op")
+	}
 }

@@ -185,11 +185,7 @@ func (c *Catalog) GenerationPayloadCosts(ctx context.Context, ids []int64) (Gene
 			return GenerationPayloadCostBatch{}, err
 		}
 		chunk := uniqueIDs[start:min(start+generationCostBatchSize, len(uniqueIDs))]
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
-			args[i] = id
-		}
-		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+		placeholders, args := generationIDArgs(chunk)
 		if err := c.scanGenerationCostChunk(ctx, pool, placeholders, args, out.Costs); err != nil {
 			return GenerationPayloadCostBatch{}, err
 		}
@@ -221,84 +217,80 @@ func (c *Catalog) scanGenerationCostChunk(
 	args []any,
 	dest map[int64]GenerationPayloadCost,
 ) error {
-	if c.store.RowCountersReady() {
-		query := `SELECT g.generation_id, g.state, g.storage_bytes, c.nodes, c.edges
- FROM view_generations g
- LEFT JOIN ` + rowCountsTable + ` c ON c.view_gen = g.generation_id
- WHERE g.generation_id IN (` + placeholders + `)`
-		rows, err := pool.QueryContext(ctx, query, args...)
-		if err == nil {
-			for rows.Next() {
-				var (
-					id           int64
-					state        ViewGenerationState
-					storageBytes int64
-					nodes, edges sql.NullInt64
-				)
-				if err := rows.Scan(&id, &state, &storageBytes, &nodes, &edges); err != nil {
-					_ = rows.Close()
-					return fmt.Errorf("generation payload costs: %w", err)
-				}
-				cost := GenerationPayloadCost{
-					GenerationID: id,
-					State:        state,
-					SourceBytes:  storageBytes,
-				}
-				switch {
-				case !nodes.Valid && !edges.Valid:
-					// Known zero maintained graph rows; sidecars may still exist.
-					cost.Accounting = PayloadCostKnown
-				case nodes.Valid && edges.Valid && nodes.Int64 >= 0 && edges.Int64 >= 0:
-					cost.Accounting = PayloadCostKnown
-					cost.Nodes = nodes.Int64
-					cost.Edges = edges.Int64
-					cost.IndexedBytesEstimate = EstimateIndexedPayloadBytes(nodes.Int64, edges.Int64)
-				default:
-					cost.Accounting = PayloadCostUnknown
-				}
-				dest[id] = cost
-			}
-			err = rows.Err()
-			_ = rows.Close()
-			if err != nil {
-				return fmt.Errorf("generation payload costs: %w", err)
-			}
-			return nil
-		}
-		if !isNoSuchTableErr(err) {
-			return fmt.Errorf("generation payload costs: %w", err)
-		}
-		c.store.rowCountersReady.Store(false)
-	}
-
-	query := `SELECT g.generation_id, g.state, g.storage_bytes
- FROM view_generations g
- WHERE g.generation_id IN (` + placeholders + `)`
-	rows, err := pool.QueryContext(ctx, query, args...)
+	rows, counted, err := c.queryGenerationCosts(ctx, pool, "g.generation_id, g.state", "view_generations g", " WHERE g.generation_id IN ("+placeholders+")", args)
 	if err != nil {
 		return fmt.Errorf("generation payload costs: %w", err)
 	}
+	defer rows.Close()
+	var id, sourceBytes int64
+	var state ViewGenerationState
+	var nodes, edges sql.NullInt64
+	destinations := []any{&id, &state, &sourceBytes, &nodes, &edges}
+	if !counted {
+		destinations = destinations[:3]
+	}
 	for rows.Next() {
-		var (
-			id           int64
-			state        ViewGenerationState
-			storageBytes int64
-		)
-		if err := rows.Scan(&id, &state, &storageBytes); err != nil {
-			_ = rows.Close()
+		if err := rows.Scan(destinations...); err != nil {
 			return fmt.Errorf("generation payload costs: %w", err)
 		}
-		dest[id] = GenerationPayloadCost{
-			GenerationID: id,
-			State:        state,
-			SourceBytes:  storageBytes,
-			Accounting:   PayloadCostUnknown,
-		}
+		dest[id] = generationPayloadCost(id, state, sourceBytes, counted, nodes, edges)
 	}
-	err = rows.Err()
-	_ = rows.Close()
-	if err != nil {
+	if err := rows.Err(); err != nil {
 		return fmt.Errorf("generation payload costs: %w", err)
 	}
 	return nil
+}
+
+func generationIDArgs(ids []int64) (string, []any) {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", len(ids)), ","), args
+}
+
+// Both the normal reader pool and a bounded multi-page read transaction.
+type generationCostQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+// queryGenerationCosts appends source bytes and, only when seeded, maintained
+// counters to a generation projection. A lost counter table invalidates the
+// readiness hint, not the catalog data in the rest of the projection.
+func (c *Catalog) queryGenerationCosts(ctx context.Context, pool generationCostQueryer, columns, from, where string, args []any) (*sql.Rows, bool, error) {
+	if c.store.RowCountersReady() {
+		rows, err := pool.QueryContext(ctx, `SELECT `+columns+`, g.storage_bytes, c.nodes, c.edges
+ FROM `+from+`
+ LEFT JOIN `+rowCountsTable+` c ON c.view_gen = g.generation_id`+where, args...)
+		if !isNoSuchTableErr(err) {
+			return rows, true, err
+		}
+		c.store.rowCountersReady.Store(false)
+	}
+	rows, err := pool.QueryContext(ctx, `SELECT `+columns+`, g.storage_bytes
+ FROM `+from+where, args...)
+	return rows, false, err
+}
+
+func generationPayloadCost(id int64, state ViewGenerationState, sourceBytes int64, counted bool, nodes, edges sql.NullInt64) GenerationPayloadCost {
+	cost := GenerationPayloadCost{
+		GenerationID: id,
+		State:        state,
+		SourceBytes:  sourceBytes,
+		Accounting:   PayloadCostUnknown,
+	}
+	if !counted {
+		return cost
+	}
+	switch {
+	case !nodes.Valid && !edges.Valid:
+		// No counter row means known zero graph rows; sidecars may remain.
+		cost.Accounting = PayloadCostKnown
+	case nodes.Valid && edges.Valid && nodes.Int64 >= 0 && edges.Int64 >= 0:
+		cost.Accounting = PayloadCostKnown
+		cost.Nodes = nodes.Int64
+		cost.Edges = edges.Int64
+		cost.IndexedBytesEstimate = EstimateIndexedPayloadBytes(nodes.Int64, edges.Int64)
+	}
+	return cost
 }

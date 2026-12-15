@@ -592,7 +592,7 @@ Retention of pinned ref views (branches, tags, commits), linked-worktree activat
 | --- | --- | --- | --- |
 | `views.retain_inactive` | `string` | `""` (built-in `168h`) | Go duration a generation survives after its view was last selected. |
 | `views.max_cached_generations` | `int` | `0` (built-in `32`) | Cached ref-view generations per graph. |
-| `views.max_bytes_per_graph` | `int64` | `0` (built-in 5 GiB) | Payload budget in bytes per graph. |
+| `views.max_bytes_per_graph` | `int64` | `0` (built-in 5 GiB) | Estimated SQLite indexed payload in bytes per graph, based on maintained node and edge counts, not source file sizes. |
 | `views.superseded_chain_retention` | `int` | `0` (built-in `2`) | Replaced dedicated base chains kept per graph; `< 0` keeps none. |
 | `views.lazy_worktree_activation` | `bool` | `false` | Keep linked worktrees discovered while the daemon runs dormant until a session or query selects them. Env: `GORTEX_WORKTREE_LAZY_ACTIVATION`. |
 | `views.coordinator_parking` | `string` | `""` (`on`) | `on` parks idle and over-cap linked-worktree coordinators; `off` keeps every coordinator and worktree text index live. |
@@ -600,6 +600,22 @@ Retention of pinned ref views (branches, tags, commits), linked-worktree activat
 | `views.max_live_coordinators` | `int` | `0` (derived) | Cap on live linked-worktree coordinators; past it the least recently used parkable one is parked. Honoured as written. |
 | `views.coordinator_memory_budget` | `int64` | `0` (derived) | Memory in bytes the live coordinators may use together; the cap is this divided by 512 MiB, clamped to 2–16. Zero takes half the daemon's memory limit. |
 | `views.idle_checkout_days` | `int` | unset (built-in `7`) | Days with no use and no uncommitted edit before a linked worktree's layers are released; the next use rebuilds them. `0` disables the release. Env: `GORTEX_IDLE_CHECKOUT_MINUTES`, `GORTEX_IDLE_CHECKOUT_DAYS` (override, in that order). |
+
+The separate `GORTEX_RETAINED_LAYERS_MAX_BYTES` limit for unrouted checkout
+layers uses the same estimate (default 256 MiB; `0` or `off` disables it).
+To avoid rebuilding on a quick switch back, checkout layers that just left
+an active route may exceed this target by up to 25% **in total** for 60
+seconds. The sweep evicts cold layers first and enforces the ceiling even
+on recently displaced layers. Count and age limits still apply. The gauge
+`views_retained_layer_grace_bytes` reports this temporary excess at the last
+sweep. Ref-view budgets don’t get this allowance.
+
+Both limits count shared ancestors once and exclude dedicated bases. Limits
+tuned for source bytes may now evict eligible entries sooner. The estimate
+is not disk space immediately recoverable. While counts are unavailable
+(during initial seeding or with `GORTEX_SQLITE_ROW_COUNTERS=0` or
+`GORTEX_SQLITE_LAZY_INDEXES=off` on a new store), byte limits alone cannot
+evict unpriced entries. Count and age limits still apply.
 
 ---
 

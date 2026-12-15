@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -10,8 +11,8 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -29,9 +30,8 @@ import (
 //     view nobody has selected since the window opened is still holding.
 //   - Count. Past the per-graph cap, candidates go least recently selected
 //     first, which is the order a cache evicts in.
-//   - Bytes. The publish step records each generation's payload size, so the
-//     per-graph budget is a sum over rows rather than a guess; the same
-//     oldest-first order decides who pays for it.
+//   - Bytes. Charge the indexed payload of each physical generation once.
+//     Only leaves can go: a surviving child still needs its parent's payload.
 //
 // Nothing here decides that a generation may go. Every candidate is offered to
 // the same guarded retire the coordinators use, so a routed, based-upon or
@@ -50,8 +50,11 @@ type RefViewRetention struct {
 	RetainInactive time.Duration
 	// MaxCachedGenerations caps how many ref-view generations one graph keeps.
 	MaxCachedGenerations int
-	// MaxBytesPerGraph caps the total recorded payload size of one graph's
-	// ref-view generations.
+	// MaxBytesPerGraph caps the relative SQLite indexed-payload estimate
+	// (store_sqlite.EstimateIndexedPayloadBytes: 2048 B/node + 1024 B/edge).
+	// Each physical ref-view generation, including ref-view ancestors, counts
+	// once per graph; shared dedicated bases are excluded. Limits tuned for
+	// raw source bytes may now evict inactive views sooner.
 	MaxBytesPerGraph int64
 }
 
@@ -84,32 +87,32 @@ func (r RefViewRetention) withDefaults() RefViewRetention {
 // refViewInventoryEntry is the compact per-generation snapshot retained across
 // discovery pages before retention policy evaluation.
 type refViewInventoryEntry struct {
-	generationID int64
-	state        store_sqlite.ViewGenerationState
-	storageBytes int64
-	createdAt    int64
-	publishedAt  int64
-	refViewID    string
-	routeEpoch   int64
-	lastSelected int64
+	generationID     int64
+	baseGenerationID int64
+	state            store_sqlite.ViewGenerationState
+	sourceBytes      int64
+	indexedBytes     int64
+	priced           bool
+	createdAt        int64
+	publishedAt      int64
+	refViewID        string
+	routeEpoch       int64
+	lastSelected     int64
 }
 
 // refViewGraphInventory holds one graph's complete non-in-flight ref-view
 // generation inventory across all catalog pages, including unpointed entries.
 type refViewGraphInventory struct {
-	graphID string
-	entries []refViewInventoryEntry
+	graphID       string
+	entries       []refViewInventoryEntry
+	pricingFailed bool
 }
 
 // refViewCandidate is one ref-view generation the sweep is deciding about.
 type refViewCandidate struct {
 	generationID int64
 	state        store_sqlite.ViewGenerationState
-	// selected is the clock the eviction order runs on: the last selection of
-	// the view this generation serves, or — for a generation no view points at
-	// any more — when it was published.
-	selected int64
-	bytes    int64
+	detachOnly   bool // forget a stale selector, not its child-pinned payload
 	// refViewID is the view still pointing at this generation, empty when
 	// nothing does. The pointer is a reference the guarded retire refuses on,
 	// so evicting the payload means forgetting the view first — which is
@@ -124,139 +127,112 @@ type refViewCandidate struct {
 	reason string
 }
 
-// collectRefViewInventory walks every ref-view generation page on the
-// background read pool and attaches active selector snapshots per page.
-// Each generation query bounds rows returned (<= 512) and each pointer query
-// bounds IDs looked up (<= 512); owner_kind is unindexed, so a page may scan
-// non-ref-view rows as the full table is walked.
+// The generation page already contains its indexed prices. Only pointer
+// snapshots need a separate lookup, after filtering out builds in flight.
 func (l *CheckoutLifecycle) collectRefViewInventory(ctx context.Context) ([]refViewGraphInventory, error) {
 	if l == nil || l.catalog == nil {
 		return nil, nil
 	}
-	inventory := l.catalog
-	if l.store != nil && ctx != nil {
-		inventory = l.store.WithReadContext(graph.WithBackgroundReadPool(ctx)).Catalog()
-	}
-	return l.collectRefViewInventoryWith(
-		ctx,
-		l.refViewRetentionPageSize,
-		inventory.ListViewGenerations,
-		inventory.ListRefViewPointersByGenerations,
-	)
+	inventory := retainedCostCatalog(l.store, l.catalog, ctx)
+	return l.collectRefViewInventoryWith(ctx, l.refViewRetentionPageSize, inventory.ListRefViewRetentionPage, inventory.ListRefViewPointersByGenerations)
 }
 
 func (l *CheckoutLifecycle) collectRefViewInventoryWith(
 	ctx context.Context,
 	pageSize int,
-	listGenerations func(context.Context, store_sqlite.ViewGenerationFilter) ([]store_sqlite.ViewGeneration, error),
+	listGenerations func(context.Context, int64, int) (store_sqlite.RefViewRetentionPage, error),
 	listPointers func(context.Context, []int64) (map[int64]store_sqlite.RefViewPointer, error),
 ) ([]refViewGraphInventory, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if pageSize <= 0 || pageSize > defaultRefViewRetentionPageSize {
 		pageSize = defaultRefViewRetentionPageSize
 	}
 	inFlightSince := l.clock().Add(-refViewBuildLiveness).Unix()
 	byGraph := map[string][]refViewInventoryEntry{}
-	var (
-		before       int64
-		pointerPages int
-	)
-	type pageRecord struct {
-		graphID string
-		entry   refViewInventoryEntry
-	}
+	var before int64
+	var pointerPages int
+	var ids []int64
+	var pricingErr error
 	for {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		rows, err := listGenerations(ctx, store_sqlite.ViewGenerationFilter{
-			OwnerKind:          refViewOwnerKind,
-			BeforeGenerationID: before,
-			Limit:              pageSize,
-		})
+		page, err := listGenerations(ctx, before, pageSize)
 		if err != nil {
 			return nil, err
 		}
-		if len(rows) == 0 {
+		if len(page.Rows) == 0 {
 			break
 		}
-		pageRecords := make([]pageRecord, 0, len(rows))
-		pageGenIDs := make([]int64, 0, len(rows))
-		for _, row := range rows {
-			if row.GraphID == "" || row.GenerationID <= 0 {
-				continue
-			}
-			if row.State == store_sqlite.ViewGenerationBuilding &&
-				(row.CreatedAt >= inFlightSince || (l.store != nil && l.store.PayloadBuildFlightActive(row.GenerationID))) {
-				// A build is writing this payload right now. Nothing references
-				// it and nothing leases it, so the guarded retire would accept
-				// it and seal it under its own builder — the janitor failing a
-				// build rather than bounding anything. It is not cached payload
-				// until it publishes, so it is not counted either. A building
-				// row past the liveness window with no active flight has no
-				// builder left behind it and stays a candidate.
-				continue
-			}
-			pageGenIDs = append(pageGenIDs, row.GenerationID)
-			pageRecords = append(pageRecords, pageRecord{
-				graphID: row.GraphID,
-				entry: refViewInventoryEntry{
-					generationID: row.GenerationID,
-					state:        row.State,
-					storageBytes: row.StorageBytes,
-					createdAt:    row.CreatedAt,
-					publishedAt:  row.PublishedAt,
-				},
-			})
+		if page.PricingError != nil {
+			pricingErr = page.PricingError
 		}
-		if len(pageGenIDs) > 0 {
-			if ctx != nil {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			pointers, err := listPointers(ctx, pageGenIDs)
-			if err != nil {
-				return nil, err
-			}
-			pointerPages++
-			for _, rec := range pageRecords {
-				if ptr, ok := pointers[rec.entry.generationID]; ok {
-					rec.entry.refViewID = ptr.RefViewID
-					rec.entry.routeEpoch = ptr.RouteEpoch
-					rec.entry.lastSelected = ptr.LastSelected
-				}
-				byGraph[rec.graphID] = append(byGraph[rec.graphID], rec.entry)
-			}
-		}
-		if len(rows) < pageSize {
-			break
-		}
-		nextBefore := rows[len(rows)-1].GenerationID
+		nextBefore := page.Rows[len(page.Rows)-1].GenerationID
 		if nextBefore <= 0 || (before > 0 && nextBefore >= before) {
 			return nil, fmt.Errorf("indexer: non-decreasing ref-view cursor %d -> %d", before, nextBefore)
 		}
 		before = nextBefore
+		ids = slices.Grow(ids[:0], len(page.Rows))
+		for i := range page.Rows {
+			r := &page.Rows[i]
+			if r.State == store_sqlite.ViewGenerationBuilding && (r.CreatedAt >= inFlightSince || (l.store != nil && l.store.PayloadBuildFlightActive(r.GenerationID))) {
+				// A live build has neither a pointer nor a lease to fence retirement.
+				r.GenerationID = 0
+				continue
+			}
+			ids = append(ids, r.GenerationID)
+		}
+		if len(ids) > 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			pointers, err := listPointers(ctx, ids)
+			if err != nil {
+				return nil, err
+			}
+			pointerPages++
+			for i := range page.Rows {
+				r := &page.Rows[i]
+				if r.GenerationID == 0 {
+					continue
+				}
+				p := pointers[r.GenerationID]
+				byGraph[r.GraphID] = append(byGraph[r.GraphID], refViewInventoryEntry{
+					generationID: r.GenerationID, baseGenerationID: r.BaseGenerationID, state: r.State,
+					sourceBytes: r.SourceBytes, indexedBytes: r.IndexedBytesEstimate, priced: r.Accounting == store_sqlite.PayloadCostKnown,
+					createdAt: r.CreatedAt, publishedAt: r.PublishedAt, refViewID: p.RefViewID, routeEpoch: p.RouteEpoch, lastSelected: p.LastSelected,
+				})
+			}
+		}
+		if len(page.Rows) < pageSize {
+			break
+		}
 	}
-	if len(byGraph) == 0 {
-		return nil, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	graphIDs := make([]string, 0, len(byGraph))
-	for graphID := range byGraph {
-		graphIDs = append(graphIDs, graphID)
+	if pricingErr != nil {
+		l.logger.Debug("checkout lifecycle: could not price ref view generations", zap.Error(pricingErr))
 	}
-	slices.Sort(graphIDs)
-	out := make([]refViewGraphInventory, 0, len(graphIDs))
-	for _, graphID := range graphIDs {
-		entries := byGraph[graphID]
+	var out []refViewGraphInventory
+	for graphID, entries := range byGraph {
 		if pointerPages > 1 {
 			dedupRefViewPointers(entries)
 		}
-		out = append(out, refViewGraphInventory{
-			graphID: graphID,
-			entries: entries,
-		})
+		// A failed price on any page disables byte-only eviction for the
+		// whole sweep, as it did with the single batched catalog read.
+		if pricingErr != nil {
+			for i := range entries {
+				entries[i].priced = false
+				entries[i].indexedBytes = 0
+			}
+		}
+		out = append(out, refViewGraphInventory{graphID: graphID, entries: entries, pricingFailed: pricingErr != nil})
+	}
+	if len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool { return out[i].graphID < out[j].graphID })
 	}
 	return out, nil
 }
@@ -339,40 +315,7 @@ func (l *CheckoutLifecycle) releaseRefViewCandidate(
 // sweepRefViewRetention collects the ref-view generations the bounds no longer
 // keep, and reports how many went.
 func (l *CheckoutLifecycle) sweepRefViewRetention(ctx context.Context) int {
-	if l == nil || l.store == nil || l.catalog == nil {
-		return 0
-	}
-	inventories, err := l.collectRefViewInventory(ctx)
-	if err != nil {
-		l.logger.Debug("checkout lifecycle: could not scan ref view generations", zap.Error(err))
-		return 0
-	}
-
-	retired := 0
-	for _, inv := range inventories {
-		for _, candidate := range l.refViewEvictions(inv) {
-			if ctx != nil && ctx.Err() != nil {
-				return retired
-			}
-			if !l.releaseRefViewCandidate(ctx, inv.graphID, candidate) {
-				continue
-			}
-			err := l.store.RetirePayloadGeneration(ctx, candidate.generationID, l.leases.InUse)
-			switch {
-			case err == nil, errors.Is(err, store_sqlite.ErrCatalogNotFound):
-				retired++
-				viewmetrics.Count(viewmetrics.RefViewEvictedTotal, candidate.reason)
-				viewmetrics.Count(viewmetrics.GenerationSweepCollectedTotal, viewmetrics.SweepRefView)
-			default:
-				// Leased, based-upon, or re-adopted between the two writes. The
-				// generation stays and the next sweep asks again.
-				l.logger.Debug("checkout lifecycle: ref view generation kept",
-					zap.String("graph", inv.graphID),
-					zap.Int64("generation", candidate.generationID), zap.Error(err))
-			}
-		}
-	}
-	return retired
+	return l.runRefViewRetention(ctx, false)
 }
 
 // queueRefViewRetirements applies the same retention decision as the
@@ -381,88 +324,265 @@ func (l *CheckoutLifecycle) sweepRefViewRetention(ctx context.Context) int {
 // retirement worker. The catalog transition is durable before the in-memory
 // queue is updated, so a restart can rediscover every accepted generation.
 func (l *CheckoutLifecycle) queueRefViewRetirements(ctx context.Context) {
+	l.runRefViewRetention(ctx, true)
+}
+
+func (l *CheckoutLifecycle) runRefViewRetention(ctx context.Context, deferred bool) int {
 	if l == nil || l.store == nil || l.catalog == nil {
-		return
+		return 0
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	inventories, err := l.collectRefViewInventory(ctx)
 	if err != nil {
 		l.logger.Debug("checkout lifecycle: could not scan ref view generations", zap.Error(err))
-		return
+		return 0
 	}
-
+	var failed bool
+	var excess int64
+	retired := 0
 	for _, inv := range inventories {
-		for _, candidate := range l.refViewEvictions(inv) {
-			if ctx != nil && ctx.Err() != nil {
-				return
+		if ctx.Err() != nil {
+			return retired
+		}
+		failed = failed || inv.pricingFailed
+		plan := l.planRefViewEvictions(inv)
+		if plan.overBudgetProtected {
+			excess = addSaturatingInt64(excess, plan.protectedOverBudgetBytes)
+			l.logger.Debug("checkout lifecycle: ref-view cache over budget due to protected views",
+				zap.String("graph", inv.graphID),
+				zap.Int64("protected_indexed_bytes", plan.protected.IndexedBytesEstimate),
+				zap.Int64("max_bytes", l.refViewRetention.MaxBytesPerGraph),
+				zap.Int64("over_budget_protected_bytes", plan.protectedOverBudgetBytes),
+				zap.String("accounting", string(plan.protected.Accounting)), zap.Bool("recoverable_now", false))
+		}
+		retired += l.applyRefViewEvictions(ctx, inv.graphID, plan, deferred)
+	}
+	if !failed && ctx.Err() == nil {
+		viewmetrics.SetGauge(viewmetrics.RefViewProtectedOverBudgetBytes, excess)
+	}
+	return retired
+}
+
+func (l *CheckoutLifecycle) applyRefViewEvictions(ctx context.Context, graphID string, plan refViewEvictionPlan, deferred bool) int {
+	keptAncestors := map[int64]bool{}
+	retired := 0
+	for _, candidate := range plan.candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		if candidate.detachOnly {
+			l.releaseRefViewCandidate(ctx, graphID, candidate)
+			continue
+		}
+		id := candidate.generationID
+		if keptAncestors[id] {
+			continue
+		}
+		released := l.releaseRefViewCandidate(ctx, graphID, candidate)
+		if released && !deferred {
+			err := l.store.RetirePayloadGeneration(ctx, id, l.leases.InUse)
+			if err != nil && !errors.Is(err, store_sqlite.ErrCatalogNotFound) {
+				l.logger.Debug("checkout lifecycle: ref view generation kept",
+					zap.String("graph", graphID), zap.Int64("generation", id), zap.Error(err))
+				released = false
 			}
-			if !l.releaseRefViewCandidate(ctx, inv.graphID, candidate) {
+		}
+		if !released {
+			// A refused child still pins the entire chain. Don't even mark
+			// its parents superseded on the strength of the stale plan.
+			for ; id > 0 && !keptAncestors[id]; id = plan.inScopeParent[id] {
+				keptAncestors[id] = true
+			}
+			continue
+		}
+		if deferred {
+			l.oweRetirement(id)
+		} else {
+			retired++
+			viewmetrics.Count(viewmetrics.GenerationSweepCollectedTotal, viewmetrics.SweepRefView)
+		}
+		viewmetrics.Count(viewmetrics.RefViewEvictedTotal, candidate.reason)
+	}
+	return retired
+}
+
+type refViewEvictionPlan struct {
+	candidates               []refViewCandidate
+	inScopeParent            map[int64]int64
+	protected, remaining     RetainedCostSummary
+	overBudgetProtected      bool
+	protectedOverBudgetBytes int64
+}
+
+// Validate before building any edges: a broken chain must not leave a
+// partially linked parent or inflate the protected budget. An absent parent
+// is outside this graph's inventory (in particular, a dedicated base).
+func blockedRefViewChains(byID map[int64]*refViewInventoryEntry) map[int64]bool {
+	var blocked map[int64]bool
+	var path [graphview.MaxGenerationAncestryDepth]int64
+	for _, entry := range byID {
+		if entry.baseGenerationID == 0 {
+			continue
+		}
+		chain := path[:0]
+		for e := entry; e != nil; e = byID[e.baseGenerationID] {
+			if len(chain) == len(path) || slices.Contains(chain, e.generationID) {
+				if blocked == nil {
+					blocked = make(map[int64]bool)
+				}
+				blocked[e.generationID] = true
+				for _, id := range chain {
+					blocked[id] = true
+				}
+				break
+			}
+			chain = append(chain, e.generationID)
+		}
+	}
+	return blocked
+}
+
+func (l *CheckoutLifecycle) planRefViewEvictions(inventory refViewGraphInventory) refViewEvictionPlan {
+	bounds := l.refViewRetention
+	cutoff := l.clock().Add(-bounds.RetainInactive).Unix()
+	byID := make(map[int64]*refViewInventoryEntry, len(inventory.entries))
+	for i := range inventory.entries {
+		e := &inventory.entries[i]
+		prev := byID[e.generationID]
+		if prev == nil || e.refViewID != "" && (prev.refViewID == "" || e.lastSelected > prev.lastSelected || e.lastSelected == prev.lastSelected && e.refViewID < prev.refViewID) {
+			byID[e.generationID] = e
+		}
+	}
+	blocked := blockedRefViewChains(byID)
+	if len(blocked) > 0 {
+		l.logger.Warn("checkout lifecycle: cyclic or too deep ref-view ancestry", zap.String("graph", inventory.graphID), zap.Int("blocked", len(blocked)))
+	}
+	var plan refViewEvictionPlan
+	children := map[int64]int{}
+	for id, e := range byID {
+		if p := e.baseGenerationID; p > 0 && byID[p] != nil && !blocked[id] && !blocked[p] {
+			if plan.inScopeParent == nil {
+				plan.inScopeParent = make(map[int64]int64)
+			}
+			plan.inScopeParent[id] = p
+			children[p]++
+		}
+	}
+	// Only ancestors need a pin set: each selector's own recency is on
+	// the entry. This avoids separate protected, eligible and survivor maps.
+	pinned := map[int64]bool{}
+	for id, p := range plan.inScopeParent {
+		if e := byID[id]; e.refViewID != "" && e.lastSelected >= cutoff {
+			for ; p > 0 && !pinned[p]; p = plan.inScopeParent[p] {
+				pinned[p] = true
+			}
+		}
+	}
+	protected := func(e *refViewInventoryEntry) bool {
+		return e.refViewID != "" && e.lastSelected >= cutoff || pinned[e.generationID]
+	}
+	var leaves refViewLeafHeap
+	plan.protected.Accounting = store_sqlite.PayloadCostKnown
+	var known int64
+	for id, e := range byID {
+		known = addSaturatingInt64(known, e.indexedBytes)
+		if blocked[id] {
+			continue
+		}
+		if protected(e) {
+			plan.protected.add(e.sourceBytes, e.indexedBytes, e.priced)
+		} else if children[id] == 0 {
+			leaves = append(leaves, e)
+		}
+	}
+	if limit := bounds.MaxBytesPerGraph; limit > 0 && plan.protected.IndexedBytesEstimate > limit {
+		plan.overBudgetProtected = true
+		plan.protectedOverBudgetBytes = plan.protected.IndexedBytesEstimate - limit
+	}
+	heap.Init(&leaves)
+evict:
+	for len(leaves) > 0 {
+		e := leaves[0]
+		id := e.generationID
+		var reason string
+		switch {
+		case e.selected() < cutoff:
+			reason = viewmetrics.EvictedStale
+		case len(byID) > bounds.MaxCachedGenerations:
+			reason = viewmetrics.EvictedOverCount
+		case bounds.MaxBytesPerGraph > 0 && known > bounds.MaxBytesPerGraph:
+			if !e.priced {
+				heap.Pop(&leaves)
 				continue
 			}
-			l.oweRetirement(candidate.generationID)
-			viewmetrics.Count(viewmetrics.RefViewEvictedTotal, candidate.reason)
+			reason = viewmetrics.EvictedOverBytes
+		default:
+			break evict
 		}
+		heap.Pop(&leaves)
+		plan.candidates = append(plan.candidates, e.candidate(reason))
+		delete(byID, id)
+		known -= min(known, e.indexedBytes)
+		// A parent pays its own cost until the last physical child and
+		// then the parent itself have both been selected.
+		if p := plan.inScopeParent[id]; p > 0 {
+			children[p]--
+			if children[p] == 0 && !protected(byID[p]) {
+				heap.Push(&leaves, byID[p])
+			}
+		}
+	}
+	// Only a surviving child can still pin a stale selector's payload.
+	detach := leaves[:0]
+	plan.remaining.Accounting = store_sqlite.PayloadCostKnown
+	for id, e := range byID {
+		plan.remaining.add(e.sourceBytes, e.indexedBytes, e.priced)
+		if !blocked[id] && e.refViewID != "" && e.lastSelected < cutoff {
+			detach = append(detach, e)
+		}
+	}
+	if len(detach) > 1 {
+		sort.Sort(detach)
+	}
+	for _, e := range detach {
+		candidate := e.candidate(viewmetrics.EvictedStale)
+		candidate.detachOnly = true
+		plan.candidates = append(plan.candidates, candidate)
+	}
+	return plan
+}
+
+func (e *refViewInventoryEntry) candidate(reason string) refViewCandidate {
+	return refViewCandidate{
+		generationID: e.generationID, state: e.state, refViewID: e.refViewID,
+		routeEpoch: e.routeEpoch, lastSelected: e.lastSelected, reason: reason,
 	}
 }
 
-// refViewEvictions decides which of one graph's ref-view generations the
-// bounds no longer keep, oldest selection first.
-func (l *CheckoutLifecycle) refViewEvictions(inventory refViewGraphInventory) []refViewCandidate {
-	cutoff := l.clock().Add(-l.refViewRetention.RetainInactive).Unix()
-	var (
-		candidates []refViewCandidate
-		total      int64
-		kept       int
-	)
-	for _, entry := range inventory.entries {
-		total += entry.storageBytes
-		if entry.refViewID != "" && entry.lastSelected >= cutoff {
-			// The view serving it was selected inside the window. It is what
-			// the next selection of that view answers with.
-			kept++
-			continue
-		}
-		candidate := refViewCandidate{
-			generationID: entry.generationID,
-			state:        entry.state,
-			selected:     entry.lastSelected,
-			bytes:        entry.storageBytes,
-			refViewID:    entry.refViewID,
-			routeEpoch:   entry.routeEpoch,
-			lastSelected: entry.lastSelected,
-		}
-		if entry.refViewID == "" {
-			candidate.selected = entry.publishedAt
-			if candidate.selected == 0 {
-				candidate.selected = entry.createdAt
-			}
-		}
-		candidates = append(candidates, candidate)
+func (e *refViewInventoryEntry) selected() int64 {
+	if e.refViewID != "" {
+		return e.lastSelected
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].selected != candidates[j].selected {
-			return candidates[i].selected < candidates[j].selected
-		}
-		return candidates[i].generationID < candidates[j].generationID
-	})
+	if e.publishedAt != 0 {
+		return e.publishedAt
+	}
+	return e.createdAt
+}
 
-	overCount := kept + len(candidates) - l.refViewRetention.MaxCachedGenerations
-	overBytes := total - l.refViewRetention.MaxBytesPerGraph
-	var out []refViewCandidate
-	for _, candidate := range candidates {
-		stale := candidate.selected < cutoff
-		switch {
-		case stale:
-			candidate.reason = viewmetrics.EvictedStale
-		case overCount > 0:
-			candidate.reason = viewmetrics.EvictedOverCount
-		case overBytes > 0:
-			candidate.reason = viewmetrics.EvictedOverBytes
-		default:
-			return out
-		}
-		out = append(out, candidate)
-		overCount--
-		overBytes -= candidate.bytes
-	}
-	return out
+type refViewLeafHeap []*refViewInventoryEntry
+
+func (h refViewLeafHeap) Len() int { return len(h) }
+func (h refViewLeafHeap) Less(i, j int) bool {
+	a, b := h[i].selected(), h[j].selected()
+	return a < b || a == b && h[i].generationID < h[j].generationID
+}
+func (h refViewLeafHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *refViewLeafHeap) Push(x any)   { *h = append(*h, x.(*refViewInventoryEntry)) }
+func (h *refViewLeafHeap) Pop() any {
+	n := len(*h) - 1
+	e := (*h)[n]
+	*h = (*h)[:n]
+	return e
 }

@@ -407,7 +407,8 @@ views:
   retain_inactive: 168h          # keep a generation this long after the last
                                  # selection of the view serving it (default 7 days)
   max_cached_generations: 32     # per-graph cap on cached ref-view generations
-  max_bytes_per_graph: 5368709120  # per-graph payload budget in bytes (default 5 GiB)
+  max_bytes_per_graph: 5368709120  # estimated indexed bytes per graph (default 5 GiB)
+                                   # source-byte limits may now evict eligible views sooner
   superseded_chain_retention: 2    # replaced base chains kept per graph so a revert
                                    # re-adopts instead of rebuilding (-1 keeps none)
   lazy_worktree_activation: false  # keep a runtime-discovered worktree dormant

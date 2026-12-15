@@ -575,8 +575,10 @@ type ViewsConfig struct {
 	// MaxCachedGenerations caps how many ref-view generations one graph
 	// keeps. Zero takes the shipped cap.
 	MaxCachedGenerations int `mapstructure:"max_cached_generations" yaml:"max_cached_generations,omitempty"`
-	// MaxBytesPerGraph caps the total recorded payload size, in bytes, of
-	// one graph's ref-view generations. Zero takes the shipped budget.
+	// MaxBytesPerGraph caps the estimated SQLite indexed payload of one
+	// graph's ref views in bytes (store_sqlite.EstimateIndexedPayloadBytes).
+	// Limits tuned for source bytes may evict eligible views sooner.
+	// Zero takes the shipped budget.
 	MaxBytesPerGraph int64 `mapstructure:"max_bytes_per_graph" yaml:"max_bytes_per_graph,omitempty"`
 	// SupersededChainRetention is how many replaced dedicated base chains per
 	// graph survive the retirement sweep, so a revert re-adopts a chain

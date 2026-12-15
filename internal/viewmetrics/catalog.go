@@ -248,6 +248,12 @@ const (
 	// RefViewEvictedTotal counts ref-view generations the retention bounds
 	// collected, by which bound decided it.
 	RefViewEvictedTotal = "views_ref_view_evicted_total"
+	// RefViewProtectedOverBudgetBytes sums per-graph excess indexed bytes
+	// pinned by recent selections and their ancestors, not retirement debt.
+	RefViewProtectedOverBudgetBytes = "views_ref_view_protected_over_budget_bytes"
+	// RetainedLayerGraceBytes is the indexed excess permitted for recently
+	// displaced checkout layers in the last completed retained-layer sweep.
+	RetainedLayerGraceBytes = "views_retained_layer_grace_bytes"
 
 	// MaterializationTotal counts attempts to turn a route or a ref-view
 	// generation into a readable view.
@@ -1029,6 +1035,9 @@ var catalog = map[string]spec{
 	RefViewEvictedTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelReason, values: []string{EvictedStale, EvictedOverCount, EvictedOverBytes}},
 	}},
+
+	RefViewProtectedOverBudgetBytes: {kind: kindGauge},
+	RetainedLayerGraceBytes:         {kind: kindGauge},
 
 	MaterializationTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelKind, values: []string{ViewWorktree, ViewRef}},

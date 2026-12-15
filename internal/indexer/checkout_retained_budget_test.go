@@ -2,7 +2,6 @@ package indexer
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"path/filepath"
 	"runtime"
@@ -104,6 +103,13 @@ func (f *retainedBudgetFixture) publishLayer(
 ) (int64, string) {
 	f.t.Helper()
 	f.ensureCheckout(checkoutID)
+	return f.publishLayerWithRows(checkoutID, kind, layerID, baseGenID, label, storageBytes, 0)
+}
+
+func (f *retainedBudgetFixture) publishLayerWithRows(
+	checkoutID, kind, layerID string, baseGenID int64, label string, storageBytes int64, count int,
+) (int64, string) {
+	f.t.Helper()
 	ctx := f.t.Context()
 	id, h, err := f.store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{
 		OwnerKind:        checkoutLayerOwnerKind,
@@ -116,7 +122,20 @@ func (f *retainedBudgetFixture) publishLayer(
 		CreatedAt:        f.now.Unix(),
 	})
 	require.NoError(f.t, err)
-	if storageBytes <= 0 {
+	if count > 0 {
+		path := "repo/" + label + ".go"
+		nodes := make([]*graph.Node, count)
+		edges := make([]*graph.Edge, 0, count-1)
+		for i := range nodes {
+			name := fmt.Sprintf("%s_%d", label, i)
+			nodes[i] = &graph.Node{ID: "repo::" + name, Name: name, Kind: graph.KindFunction, RepoPrefix: "repo", FilePath: path}
+			if i > 0 {
+				edges = append(edges, &graph.Edge{From: nodes[i-1].ID, To: nodes[i].ID, Kind: graph.EdgeCalls, FilePath: path})
+			}
+		}
+		require.NoError(f.t, h.AddBatchChecked(nodes, edges))
+		require.NoError(f.t, h.SetFileMetas("repo", []graph.FileMetaRow{{FilePath: path, Size: int(storageBytes), NodeCount: count}}))
+	} else if storageBytes <= 0 {
 		require.NoError(f.t, h.AddBatchChecked([]*graph.Node{{
 			ID:         "repo::" + label,
 			Name:       label,
@@ -126,7 +145,7 @@ func (f *retainedBudgetFixture) publishLayer(
 		}}, nil))
 	}
 	require.NoError(f.t, h.Close())
-	if storageBytes > 0 {
+	if storageBytes > 0 && count == 0 {
 		require.NoError(f.t, f.catalog.UpdateViewGenerationRollup(ctx, id, 1, 1, storageBytes))
 		require.NoError(f.t, f.catalog.PublishViewGeneration(ctx, id, f.now.Unix()))
 	} else {
@@ -1168,11 +1187,11 @@ func TestGlobalRetainedLayerCountAndByteBudgetsEvictOldestAcrossCoordinators(t *
 	})
 
 	t.Run("byte_cap", func(t *testing.T) {
-		isolateRetainedBudgetEnv(t, "0", "0", "1024")
 		clock := time.Date(2026, 6, 1, 13, 0, 0, 0, time.UTC)
 		nowFn := func() time.Time { return clock }
 		f := newRetainedBudgetFixture(t, clock)
 		ctx := t.Context()
+		f.ensureRowCounters()
 
 		l, gate := f.newGatedLifecycle(nowFn)
 		co1 := f.newCoordinator("co1", gate, nowFn)
@@ -1182,24 +1201,24 @@ func TestGlobalRetainedLayerCountAndByteBudgetsEvictOldestAcrossCoordinators(t *
 		l.coordinators["co2"] = co2
 		l.coordinators["co3"] = co3
 
-		r1, r1Key := f.publishLayer("co1", CommitLayerGenerationKind, commitLayerID("co1"), 0, "br1", 4096)
+		r1, r1Key := f.publishLayerWithRows("co1", CommitLayerGenerationKind, commitLayerID("co1"), 0, "br1", 4096, 12)
 		f.setRoute("co1", r1, 0, store_sqlite.RouteActive)
 		co1.retainCommit(ctx, r1Key, r1)
 		co1.rememberRoutedCommit(r1)
 
-		// Three unrouted layers totaling 600 + 600 + 400 = 1600 bytes (> 1024).
-		u1, u1Key := f.publishLayer("co1", CommitLayerGenerationKind, commitLayerID("co1"), 0, "u1", 600)
+		// Source bytes fit easily. Price the two newest payloads exactly.
+		u1, u1Key := f.publishLayerWithRows("co1", CommitLayerGenerationKind, commitLayerID("co1"), 0, "u1", 600, 4)
 		co1.retainCommit(ctx, u1Key, u1)
 		clock = clock.Add(10 * time.Second)
-		u2, u2Key := f.publishLayer("co2", CommitLayerGenerationKind, commitLayerID("co2"), 0, "u2", 600)
+		u2, u2Key := f.publishLayerWithRows("co2", CommitLayerGenerationKind, commitLayerID("co2"), 0, "u2", 600, 4)
 		co2.retainCommit(ctx, u2Key, u2)
 		clock = clock.Add(10 * time.Second)
-		u3, u3Key := f.publishLayer("co3", CommitLayerGenerationKind, commitLayerID("co3"), 0, "u3", 400)
+		u3, u3Key := f.publishLayerWithRows("co3", CommitLayerGenerationKind, commitLayerID("co3"), 0, "u3", 400, 2)
 		co3.retainCommit(ctx, u3Key, u3)
+		isolateRetainedBudgetEnv(t, "0", "0", fmt.Sprint(f.indexedBytes(u2, u3)))
 
 		sweepUntilSettled(t, l)
 
-		// Evicting u1 (600) brings unrouted total to 600 + 400 = 1000 <= 1024.
 		requireGenerationAbsent(t, f.store, u1)
 		requireCatalogGenerationPresent(t, f.store, u2)
 		requireCatalogGenerationPresent(t, f.store, u3)
@@ -1207,11 +1226,11 @@ func TestGlobalRetainedLayerCountAndByteBudgetsEvictOldestAcrossCoordinators(t *
 	})
 
 	t.Run("shared_commit_dedup", func(t *testing.T) {
-		isolateRetainedBudgetEnv(t, "0", "2", "1000")
 		clock := time.Date(2026, 6, 1, 14, 0, 0, 0, time.UTC)
 		nowFn := func() time.Time { return clock }
 		f := newRetainedBudgetFixture(t, clock)
 		ctx := t.Context()
+		f.ensureRowCounters()
 
 		l, gate := f.newGatedLifecycle(nowFn)
 		co1 := f.newCoordinator("co1", gate, nowFn)
@@ -1219,16 +1238,16 @@ func TestGlobalRetainedLayerCountAndByteBudgetsEvictOldestAcrossCoordinators(t *
 		l.coordinators["co1"] = co1
 		l.coordinators["co2"] = co2
 
-		// Shared commit (600 bytes) held by BOTH co1 and co2, plus one other unrouted
-		// layer (300 bytes). Unique count = 2 (<= 2), unique bytes = 900 (<= 1000).
-		shared, sharedKey := f.publishLayer("co1", CommitLayerGenerationKind, commitLayerID("co1"), 0, "shared-dedup", 600)
+		// Two holders of the same physical commit consume one slot and one payload.
+		shared, sharedKey := f.publishLayerWithRows("co1", CommitLayerGenerationKind, commitLayerID("co1"), 0, "shared-dedup", 600, 4)
 		co1.retainCommit(ctx, sharedKey, shared)
 		clock = clock.Add(5 * time.Second)
 		co2.retainCommit(ctx, sharedKey, shared)
 
 		clock = clock.Add(5 * time.Second)
-		other, otherKey := f.publishLayer("co2", CommitLayerGenerationKind, commitLayerID("co2"), 0, "other-dedup", 300)
+		other, otherKey := f.publishLayerWithRows("co2", CommitLayerGenerationKind, commitLayerID("co2"), 0, "other-dedup", 300, 2)
 		co2.retainCommit(ctx, otherKey, other)
+		isolateRetainedBudgetEnv(t, "0", "2", fmt.Sprint(f.indexedBytes(shared, other)))
 
 		retired, pending, err := l.SweepDeferredRetirements(ctx)
 		require.NoError(t, err)
@@ -1245,6 +1264,512 @@ func TestGlobalRetainedLayerCountAndByteBudgetsEvictOldestAcrossCoordinators(t *
 		requireGenerationAbsent(t, f.store, shared)
 		requireCatalogGenerationPresent(t, f.store, other)
 	})
+}
+
+func newCheckoutCostFixture(t testing.TB) (*retainedBudgetFixture, *CheckoutLifecycle, *CheckoutCoordinator) {
+	t.Helper()
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off")
+	f := newRetainedBudgetFixture(t, time.Unix(1_800_000_000, 0))
+	now := func() time.Time { return f.now }
+	l, gate := f.newGatedLifecycle(now)
+	c := f.newCoordinator("live", gate, now)
+	c.familyID = f.familyID
+	c.retain = 8
+	l.coordinators[c.checkoutID] = c
+	return f, l, c
+}
+
+func (f *retainedBudgetFixture) ensureRowCounters() {
+	f.t.Helper()
+	f.t.Setenv("GORTEX_SQLITE_ROW_COUNTERS", "1")
+	require.NoError(f.t, f.store.EnsureRowCounters(f.t.Context()))
+	require.True(f.t, f.store.RowCountersReady())
+}
+
+func (f *retainedBudgetFixture) indexedBytes(ids ...int64) int64 {
+	f.t.Helper()
+	batch, err := f.catalog.GenerationPayloadCosts(f.t.Context(), ids)
+	require.NoError(f.t, err)
+	require.Equal(f.t, len(ids), batch.Known)
+	var total int64
+	for _, cost := range batch.Costs {
+		total += cost.IndexedBytesEstimate
+	}
+	return total
+}
+
+func (f *retainedBudgetFixture) keepCommit(c *CheckoutCoordinator, base int64, label string, nodes int) int64 {
+	f.t.Helper()
+	id, key := f.publishLayerWithRows(c.checkoutID, CommitLayerGenerationKind, commitLayerID(c.checkoutID), base, label, 1024, nodes)
+	c.retainCommit(f.t.Context(), key, id)
+	return id
+}
+
+func TestRetainedBudgetEqualSourceBytesDifferentIndexedCostAndDedicatedBase(t *testing.T) {
+	f, l, c := newCheckoutCostFixture(t)
+	f.ensureRowCounters()
+	base, _ := f.publishLayerWithRows("owner-primary", DedicatedBaseGenerationKind, "", 0, "base", 1024, 50)
+	dense := f.keepCommit(c, base, "dense", 12)
+	light := f.keepCommit(c, base, "light", 2)
+	hot := f.keepCommit(c, 0, "hot", 20)
+	f.setRoute(c.checkoutID, hot, 0, store_sqlite.RouteActive)
+	isolateRetainedBudgetEnv(t, "0", "0", fmt.Sprint(f.indexedBytes(dense, light)))
+	require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), l.registeredCoordinators()))
+	require.Empty(t, l.owed, "neither the dedicated base nor the active route is chargeable")
+	t.Setenv("GORTEX_RETAINED_LAYERS_MAX_BYTES", fmt.Sprint(f.indexedBytes(light)))
+	require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), l.registeredCoordinators()))
+	require.Equal(t, map[int64]struct{}{dense: {}}, l.owed)
+	require.True(t, c.holdsRetainedOrRouted(light))
+	require.True(t, c.holdsRetainedOrRouted(hot))
+}
+
+func TestRetainedBudgetSharedParentUncachedAndRoutedExclusion(t *testing.T) {
+	for _, mode := range []string{"cached", "uncached_commit", "uncached_dirty"} {
+		t.Run(mode, func(t *testing.T) {
+			f, l, c := newCheckoutCostFixture(t)
+			f.ensureRowCounters()
+			var parent, first, last int64
+			if mode == "uncached_dirty" {
+				root := f.keepCommit(c, 0, "root", 2)
+				f.setRoute(c.checkoutID, root, 0, store_sqlite.RouteActive)
+				dirty := func(base int64, label string, nodes int) (int64, string) {
+					return f.publishLayerWithRows(c.checkoutID, DirtyLayerGenerationKind, dirtyLayerID(c.checkoutID), base, label, 1024, nodes)
+				}
+				parent, _ = dirty(root, "dirty", 12)
+				var key string
+				first, key = dirty(parent, "first", 2)
+				c.retainDirty(t.Context(), key, first)
+				last, key = dirty(parent, "last", 2)
+				c.retainDirty(t.Context(), key, last)
+			} else {
+				var key string
+				parent, key = f.publishLayerWithRows(c.checkoutID, CommitLayerGenerationKind, commitLayerID(c.checkoutID), 0, "parent", 1024, 12)
+				if mode == "cached" {
+					c.retainCommit(t.Context(), key, parent)
+				}
+				first = f.keepCommit(c, parent, "first", 2)
+				last = f.keepCommit(c, parent, "last", 2)
+			}
+			spare := f.keepCommit(c, 0, "spare", 2)
+			isolateRetainedBudgetEnv(t, "0", "0", fmt.Sprint(f.indexedBytes(parent, first, last, spare)))
+			require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), l.registeredCoordinators()))
+			require.Empty(t, l.owed, "shared parent must be priced only once")
+			// Crediting the parent on the first release would leave last; never
+			// crediting it would evict spare too. Cached parents need their own eviction.
+			t.Setenv("GORTEX_RETAINED_LAYERS_MAX_BYTES", fmt.Sprint(f.indexedBytes(last, spare)))
+			require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), l.registeredCoordinators()))
+			want := map[int64]struct{}{first: {}, last: {}}
+			if mode == "cached" {
+				want[parent] = struct{}{}
+			}
+			require.Equal(t, want, l.owed)
+			require.True(t, c.holdsRetainedOrRouted(spare))
+		})
+	}
+
+	for _, pin := range []string{"live", "dormant", "parked_route", "parked_cache"} {
+		t.Run(pin, func(t *testing.T) {
+			f, l, c := newCheckoutCostFixture(t)
+			f.ensureRowCounters()
+			base, _ := f.publishLayerWithRows(c.checkoutID, CommitLayerGenerationKind, commitLayerID(c.checkoutID), 0, "borrowed", 1024, 12)
+			shared, key := f.publishLayerWithRows(c.checkoutID, CommitLayerGenerationKind, commitLayerID(c.checkoutID), base, "shared", 1024, 12)
+			c.retainCommit(t.Context(), key, shared)
+			first := f.keepCommit(c, base, "first", 2)
+			last := f.keepCommit(c, base, "last", 2)
+			spare := f.keepCommit(c, 0, "spare", 2)
+			switch pin {
+			case "live":
+				f.setRoute(c.checkoutID, shared, 0, store_sqlite.RouteActive)
+			case "dormant":
+				c.familyID = "" // resolve the family from the catalog
+				f.setRoute("other", shared, 0, store_sqlite.RouteActive)
+			default:
+				layers := parkedCoordinatorLayers{routedCommit: shared}
+				if pin == "parked_cache" {
+					layers.routedCommit, _ = f.publishLayer("other", CommitLayerGenerationKind, commitLayerID("other"), 0, "other", 0)
+					layers.retained = []retainedCommitLayer{{key: key, generationID: shared}}
+					layers.retainedMeta = map[int64]retainedLayerMeta{shared: {lastUsedAt: f.now}}
+				}
+				f.setRoute("other", layers.routedCommit, 0, store_sqlite.RouteActive)
+				l.parked = map[string]*parkedCheckout{"other": {layers: layers}}
+			}
+			isolateRetainedBudgetEnv(t, "1h", "0", fmt.Sprint(f.indexedBytes(first, last, spare)))
+			require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), l.registeredCoordinators()))
+			require.Empty(t, l.owed, "neither shared nor its borrowed base belongs to this budget")
+			t.Setenv("GORTEX_RETAINED_LAYERS_MAX_BYTES", fmt.Sprint(f.indexedBytes(last, spare)))
+			require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), l.registeredCoordinators()))
+			require.Equal(t, map[int64]struct{}{first: {}}, l.owed)
+			require.True(t, c.holdsRetainedOrRouted(shared))
+		})
+	}
+}
+
+func TestRetainedBudgetDormantLeafAndParkedCache(t *testing.T) {
+	f, l, c := newCheckoutCostFixture(t)
+	f.ensureRowCounters()
+	routed := f.keepCommit(c, 0, "routed", 4)
+	parked, key := f.publishLayerWithRows(c.checkoutID, CommitLayerGenerationKind, commitLayerID(c.checkoutID), 0, "parked", 1024, 4)
+	c.retainCommit(t.Context(), key, parked)
+	cold := f.keepCommit(c, 0, "cold", 2)
+	f.setRoute("dormant", routed, 0, store_sqlite.RouteActive)
+	l.parked = map[string]*parkedCheckout{"sleeping": {layers: parkedCoordinatorLayers{
+		retained:     []retainedCommitLayer{{key: key, generationID: parked}},
+		retainedMeta: map[int64]retainedLayerMeta{parked: {lastUsedAt: f.now}},
+	}}}
+	limit := f.indexedBytes(cold)
+	isolateRetainedBudgetEnv(t, "1h", "0", fmt.Sprint(limit))
+	coords := l.registeredCoordinators()
+	require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), coords))
+	require.Empty(t, l.owed)
+	t.Setenv("GORTEX_RETAINED_LAYERS_MAX_BYTES", fmt.Sprint(limit-1))
+	require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), coords))
+	require.Equal(t, map[int64]struct{}{cold: {}}, l.owed)
+	require.True(t, c.holdsRetainedOrRouted(routed))
+	require.True(t, c.holdsRetainedOrRouted(parked))
+}
+
+func TestRetainedBudgetMissingAccountingAndRowCounterActivation(t *testing.T) {
+	t.Run("activation", func(t *testing.T) {
+		f, l, c := newCheckoutCostFixture(t)
+		isolateRetainedBudgetEnv(t, "1h", "0", "1")
+		expired := f.keepCommit(c, 0, "expired", 2)
+		f.now = f.now.Add(2 * time.Hour)
+		old := f.keepCommit(c, 0, "old", 2)
+		fresh := f.keepCommit(c, 0, "fresh", 2)
+		hot := f.keepCommit(c, 0, "hot", 2)
+		f.setRoute(c.checkoutID, hot, 0, store_sqlite.RouteActive)
+		coords := l.registeredCoordinators()
+		require.False(t, f.store.RowCountersReady())
+		require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), coords))
+		require.Equal(t, map[int64]struct{}{expired: {}}, l.owed, "TTL only")
+		t.Setenv("GORTEX_RETAINED_LAYERS_MAX", "1")
+		require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), coords))
+		require.Equal(t, map[int64]struct{}{expired: {}, old: {}}, l.owed, "count still enforced")
+		require.False(t, l.evictRetainedCoordinatorLayers(t.Context(), coords))
+		f.ensureRowCounters()
+		require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), coords))
+		require.Contains(t, l.owed, fresh)
+		require.NotContains(t, l.owed, hot)
+		require.False(t, l.evictRetainedCoordinatorLayers(t.Context(), coords), "bypass is one-shot")
+	})
+	for _, mode := range []string{"disabled", "all_routed", "negative_counter"} {
+		t.Run(mode, func(t *testing.T) {
+			f, l, c := newCheckoutCostFixture(t)
+			isolateRetainedBudgetEnv(t, "0", "0", "1")
+			id := f.keepCommit(c, 0, "keep", 2)
+			var known int64
+			switch mode {
+			case "disabled":
+				t.Setenv("GORTEX_RETAINED_LAYERS_MAX_BYTES", "off")
+			case "all_routed":
+				f.setRoute(c.checkoutID, id, 0, store_sqlite.RouteActive)
+			case "negative_counter":
+				known = f.keepCommit(c, 0, "known", 2)
+				f.ensureRowCounters()
+				execRetainedTestSQL(t, f.store, `UPDATE generation_row_counts SET nodes=-1 WHERE view_gen=?`, id)
+			}
+			coords := l.registeredCoordinators()
+			require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), coords))
+			require.True(t, c.holdsRetainedOrRouted(id))
+			if known != 0 {
+				require.Contains(t, l.owed, known, "known lower bound alone exceeds the cap")
+			} else {
+				f.ensureRowCounters()
+			}
+			require.False(t, l.evictRetainedCoordinatorLayers(t.Context(), coords), "no readiness bypass")
+		})
+	}
+}
+
+func TestRetainedBudgetSnapshotFollowsMovedSlots(t *testing.T) {
+	f, l, c := newCheckoutCostFixture(t)
+	f.ensureRowCounters()
+	stale := f.keepCommit(c, 0, "stale", 2)
+	c.rememberRoutedCommit(stale)
+	parent := f.keepCommit(c, 0, "borrowed", 2)
+	// Neither current slot is in the coordinator snapshot. The route alone
+	// must supply their shapes and protect the commit's cached ancestor.
+	commit, _ := f.publishLayerWithRows(c.checkoutID, CommitLayerGenerationKind, commitLayerID(c.checkoutID), parent, "moved", 100, 3)
+	dirty, _ := f.publishLayerWithRows(c.checkoutID, DirtyLayerGenerationKind, dirtyLayerID(c.checkoutID), commit, "edited", 100, 4)
+	f.setRoute(c.checkoutID, commit, dirty, store_sqlite.RouteActive)
+	f.setRoute("other", commit, 0, store_sqlite.RouteActive)
+	checkouts := []string{"missing", c.checkoutID, "other", c.checkoutID}
+	for len(checkouts) < 512 {
+		checkouts = append(checkouts, fmt.Sprintf("absent-%d", len(checkouts)))
+	}
+	checkouts = append(checkouts, "other")
+	for _, price := range []bool{false, true} {
+		snap, err := f.catalog.RetainedLayerSnapshot(t.Context(), checkouts, []int64{stale, parent, stale, 999999}, price)
+		require.NoError(t, err)
+		require.Equal(t, map[string]store_sqlite.RetainedLayerRoute{
+			c.checkoutID: {CommitGenerationID: commit, DirtyGenerationID: dirty}, "other": {CommitGenerationID: commit},
+		}, snap.Routes)
+		require.Len(t, snap.Layers, 4)
+		require.True(t, snap.Layers[parent].HasChildren)
+		require.Equal(t, store_sqlite.ViewGenerationReady, snap.Layers[dirty].State)
+		if price {
+			require.Equal(t, parent, snap.Layers[commit].BaseGenerationID)
+			require.Equal(t, commit, snap.Layers[dirty].BaseGenerationID)
+			require.Equal(t, f.indexedBytes(commit, dirty), snap.Layers[commit].Cost.IndexedBytesEstimate+snap.Layers[dirty].Cost.IndexedBytesEstimate)
+		}
+	}
+	isolateRetainedBudgetEnv(t, "0", "0", "1")
+	require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), l.registeredCoordinators()))
+	require.Equal(t, map[int64]struct{}{stale: {}}, l.owed)
+	require.True(t, c.holdsRetainedOrRouted(parent))
+	require.True(t, l.anyRegisteredCoordinatorRoutedHint(commit))
+	require.True(t, l.anyRegisteredCoordinatorRoutedHint(dirty))
+}
+
+func TestRetainedBudgetFlatSharedHolderExpiry(t *testing.T) {
+	f, l, c := newCheckoutCostFixture(t)
+	f.ensureRowCounters()
+	other := f.newCoordinator("second", l.buildGate(), func() time.Time { return f.now })
+	l.coordinators[other.checkoutID] = other
+	base, _ := f.publishLayerWithRows("owner-primary", DedicatedBaseGenerationKind, "", 0, "primary", 1024, 50)
+	id, key := f.publishLayerWithRows(c.checkoutID, CommitLayerGenerationKind, commitLayerID(c.checkoutID), base, "shared", 1024, 4)
+	c.retainCommit(t.Context(), key, id)
+	f.now = f.now.Add(time.Minute)
+	other.retainCommit(t.Context(), key, id)
+	isolateRetainedBudgetEnv(t, "2m", "1", fmt.Sprint(f.indexedBytes(id)))
+	coords := []*CheckoutCoordinator{other, c}
+	require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), coords))
+	require.True(t, c.holdsRetainedOrRouted(id))
+	require.True(t, other.holdsRetainedOrRouted(id))
+	f.now = f.now.Add(time.Minute)
+	require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), coords))
+	require.False(t, c.holdsRetainedOrRouted(id), "one expired holder cannot be masked by a newer one")
+	require.True(t, other.holdsRetainedOrRouted(id))
+	require.Empty(t, l.owed)
+	f.now = f.now.Add(time.Minute)
+	require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), coords))
+	require.Equal(t, map[int64]struct{}{id: {}}, l.owed)
+}
+
+func TestRetainedBudgetConcurrentRouteMoveAndResurrection(t *testing.T) {
+	f, l, c := newCheckoutCostFixture(t)
+	f.ensureRowCounters()
+	isolateRetainedBudgetEnv(t, "0", "0", "1")
+	parent := f.keepCommit(c, 0, "parent", 2)
+	mid, _ := f.publishLayerWithRows(c.checkoutID, CommitLayerGenerationKind, commitLayerID(c.checkoutID), parent, "mid", 1024, 2)
+	tip := f.keepCommit(c, mid, "tip", 2)
+	other := f.keepCommit(c, 0, "other", 2)
+	l.retainedSweep.beforeApply = func() {
+		f.setRoute(c.checkoutID, tip, 0, store_sqlite.RouteActive)
+		c.rememberRoutedCommit(tip)
+	}
+	require.True(t, l.evictRetainedCoordinatorLayers(t.Context(), l.registeredCoordinators()))
+	require.Equal(t, map[int64]struct{}{other: {}}, l.owed)
+	require.True(t, c.holdsRetainedOrRouted(parent))
+	require.True(t, c.holdsRetainedOrRouted(tip))
+}
+
+const retainedTraceBytes = int64(23552) // eight nodes, seven edges, one file
+
+func (f *retainedBudgetFixture) traceCommit(c *CheckoutCoordinator, base int64, label string) retainedCommitLayer {
+	id, key := f.publishLayerWithRows(c.checkoutID, CommitLayerGenerationKind, commitLayerID(c.checkoutID), base, label, 1024, 8)
+	c.retainCommit(f.t.Context(), key, id)
+	return retainedCommitLayer{key: key, generationID: id}
+}
+
+func (f *retainedBudgetFixture) routeTraceCommit(c *CheckoutCoordinator, id int64) {
+	require.NoError(f.t, f.catalog.UpsertCheckoutRoute(f.t.Context(), store_sqlite.CheckoutRoute{
+		CheckoutID: c.checkoutID, GraphID: f.graphID, CommitGenerationID: id, State: store_sqlite.RouteActive,
+	}))
+	c.rememberRoutedCommit(id)
+}
+
+func BenchmarkRetainedLayerBudgetSweep(b *testing.B) {
+	for _, tc := range []struct {
+		name, budget string
+		routedOnly   bool
+		afterSwitch  bool
+		wantEviction bool
+	}{
+		{name: "IdleAllRouted", budget: "1", routedOnly: true},
+		{name: "DueAllRouted", budget: "1", routedOnly: true},
+		{name: "UnroutedDefault"},
+		{name: "UnroutedUnderBudget", budget: fmt.Sprint(retainedTraceBytes)},
+		{name: "UnroutedOverBudget", budget: "1", wantEviction: true},
+		{name: "FreshSoftPressure", budget: fmt.Sprint(retainedTraceBytes - 1), afterSwitch: true},
+		{name: "FreshForcedPressure", budget: fmt.Sprint(retainedTraceBytes * 4 / 5), afterSwitch: true, wantEviction: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			f, l, c := newCheckoutCostFixture(b)
+			f.ensureRowCounters()
+			isolateRetainedBudgetEnv(b, "0", "0", tc.budget)
+			base, _ := f.publishLayerWithRows("owner-primary", DedicatedBaseGenerationKind, "", 0, "base", 1024, 50)
+			routed := f.traceCommit(c, base, "hot")
+			f.routeTraceCommit(c, routed.generationID)
+			require.Equal(b, retainedTraceBytes, f.indexedBytes(routed.generationID))
+			coords := l.registeredCoordinators()
+			idle := tc.name == "IdleAllRouted"
+			var standby retainedCommitLayer
+			if !tc.routedOnly {
+				standby = f.traceCommit(c, base, "old")
+			}
+			if !tc.afterSwitch {
+				// Steady sweeps, including the idle throttle, start after the first pass.
+				require.True(b, l.evictRetainedCoordinatorLayers(b.Context(), coords))
+			}
+			_, evicted := l.owed[standby.generationID]
+			b.ReportAllocs()
+			for b.Loop() {
+				if !idle {
+					f.now = f.now.Add(retainedLayerSweepEvery)
+				}
+				if evicted || tc.afterSwitch {
+					// Reuse the two published rows. Only the trace times route writes,
+					// real rebuilds and durable retirement.
+					b.StopTimer()
+					if evicted {
+						delete(l.owed, standby.generationID)
+						c.retainCommit(b.Context(), standby.key, standby.generationID)
+					}
+					if tc.afterSwitch {
+						routed, standby = standby, routed
+						f.routeTraceCommit(c, routed.generationID)
+					}
+					b.StartTimer()
+				}
+				if l.evictRetainedCoordinatorLayers(b.Context(), coords) == idle {
+					b.Fatal("unexpected sweep throttle")
+				}
+				if _, evicted = l.owed[standby.generationID]; evicted != tc.wantEviction {
+					b.Fatalf("standby eviction = %t, want %t", evicted, tc.wantEviction)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkRetainedLayerBranchSwitchTrace(b *testing.B) {
+	for _, tc := range []struct {
+		name, budget string
+		churn        bool
+		wantRebuilds int // previously visited branches per measured cycle
+	}{
+		{name: "Default"},
+		{name: "ExactFit", budget: fmt.Sprint(retainedTraceBytes)},
+		{name: "SoftPressure", budget: fmt.Sprint(retainedTraceBytes - 1)},
+		// One overlay exceeds even the 125% ceiling by one byte.
+		{name: "ForcedPressure", budget: fmt.Sprint(retainedTraceBytes * 4 / 5), wantRebuilds: 2},
+		// Two displaced overlays fit in the grace band, never three.
+		{name: "ColdChurn", budget: fmt.Sprint(2*retainedTraceBytes - 1), churn: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			benchmarkRetainedSwitchTrace(b, tc.budget, tc.churn, tc.wantRebuilds)
+		})
+	}
+}
+
+func benchmarkRetainedSwitchTrace(b *testing.B, budget string, churn bool, wantRebuilds int) {
+	// Keep the WAL-index fallback in a single incarnation across the trace.
+	b.Setenv("GORTEX_SQLITE_WAL_AUTOCHECKPOINT_PAGES", "0")
+	b.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "0")
+	f, l, c := newCheckoutCostFixture(b)
+	f.ensureRowCounters()
+	isolateRetainedBudgetEnv(b, "0", "0", budget)
+	base, _ := f.publishLayerWithRows("owner-primary", DedicatedBaseGenerationKind, "", 0, "base", 1024, 50)
+	primary, found, err := f.catalog.GetDedicatedGraph(b.Context(), f.graphID)
+	require.NoError(b, err)
+	require.True(b, found)
+	primary.IsPrimaryBase, primary.ActiveGenerationID = true, base
+	require.NoError(b, f.catalog.UpsertDedicatedGraph(b.Context(), primary))
+	a := f.traceCommit(c, base, "A")
+	other := f.traceCommit(c, base, "B")
+	require.Equal(b, retainedTraceBytes, f.indexedBytes(a.generationID))
+	require.Equal(b, retainedTraceBytes, f.indexedBytes(other.generationID))
+	f.routeTraceCommit(c, a.generationID)
+	sweepUntilSettled(b, l)
+	coords := l.registeredCoordinators()
+	type totals struct {
+		hits, rebuilt, coldBuilds, evictions, retired int
+		rebuildTime, coldBuildTime                    time.Duration
+	}
+	var measured totals
+	route := func(id int64) {
+		f.routeTraceCommit(c, id)
+		// Count actual drops, including an older cold branch rather than
+		// just the last displacement or unrelated durable retirement debt.
+		before := len(c.retained)
+		require.True(b, l.evictRetainedCoordinatorLayers(b.Context(), coords))
+		measured.evictions += before - len(c.retained)
+		if churn && len(c.retained) > 3 {
+			b.Fatalf("retained %d overlays, want at most one routed and two unrouted", len(c.retained))
+		}
+		measured.retired += sweepUntilSettled(b, l)
+	}
+	switchTo := func(label, key string) {
+		f.now = f.now.Add(retainedLayerSweepEvery)
+		id, hit := c.cachedCommit(b.Context(), key)
+		if hit {
+			measured.hits++
+		} else {
+			start := time.Now()
+			id = f.traceCommit(c, base, label).generationID
+			measured.rebuildTime += time.Since(start)
+			measured.rebuilt++
+		}
+		route(id)
+	}
+	var coldSerial int
+	var previousCold int64
+	cycle := func() {
+		if churn {
+			// A -> unique cold branch -> A -> B -> A. First visits are
+			// compulsory builds, not failures to reuse a hot branch.
+			coldSerial++
+			f.now = f.now.Add(retainedLayerSweepEvery)
+			start := time.Now()
+			cold := f.traceCommit(c, base, fmt.Sprintf("cold-%d", coldSerial))
+			measured.coldBuildTime += time.Since(start)
+			measured.coldBuilds++
+			route(cold.generationID)
+			if previousCold != 0 && c.holdsRetainedOrRouted(previousCold) {
+				b.Fatalf("previous cold branch %d survived the next cold checkout", previousCold)
+			}
+			previousCold = cold.generationID
+			switchTo("A", a.key)
+		}
+		switchTo("B", other.key)
+		switchTo("A", a.key)
+	}
+	// Initially B has never been routed and can be evicted even at soft
+	// pressure. Warm a full cycle, including the first cold visit if any.
+	cycle()
+	measured = totals{}
+	before := f.store.WriteMark()
+	b.ReportAllocs()
+	for b.Loop() {
+		cycle()
+	}
+	io := f.store.WriteMark().Since(before)
+	require.False(b, io.WALReset)
+	if churn {
+		require.Equal(b, b.N, measured.coldBuilds)
+		live, err := f.catalog.ListViewGenerations(b.Context(), store_sqlite.ViewGenerationFilter{CheckoutID: c.checkoutID})
+		require.NoError(b, err)
+		require.LessOrEqual(b, len(live), 3, "cold generations must also leave the catalog")
+	}
+	require.Equal(b, wantRebuilds*b.N, measured.rebuilt)
+	require.Equal(b, 2*b.N+measured.coldBuilds-measured.rebuilt, measured.hits)
+	require.Equal(b, measured.rebuilt+measured.coldBuilds, measured.evictions)
+	require.Equal(b, measured.evictions, measured.retired)
+	n := float64(b.N)
+	b.ReportMetric(float64(measured.hits)/n, "reuse_hits/op")
+	b.ReportMetric(float64(measured.evictions)/n, "eligible_evictions/op")
+	b.ReportMetric(float64(measured.retired)/n, "retired/op")
+	b.ReportMetric(float64(measured.rebuilt)/n, "rebuilds/op")
+	b.ReportMetric(float64(measured.rebuildTime.Nanoseconds())/n, "rebuild_ns/op")
+	if churn {
+		b.ReportMetric(float64(measured.coldBuilds)/n, "cold_builds/op")
+		b.ReportMetric(float64(measured.coldBuildTime.Nanoseconds())/n, "cold_build_ns/op")
+	}
+	b.ReportMetric(float64(io.WALBytes())/n, "wal_bytes/op")
+	b.ReportMetric(float64(io.WriterMainWriteBytes+io.OtherMainWriteBytes)/n, "main_bytes/op")
+	b.ReportMetric(float64(io.Rows.Total())/n, "rows_written/op")
+	b.ReportMetric(float64(io.Transactions)/n, "transactions/op")
 }
 
 func TestRetainedEvictionProtectsActiveDirtyChainAncestorsAndEvictsUnroutedChainsLeafFirst(t *testing.T) {
@@ -1429,19 +1954,7 @@ func TestRetainedEvictionProtectsActiveDirtyChainAncestorsAndEvictsUnroutedChain
 		// Cyclic chain fails closed with an error.
 		cyc1, _ := f.publishLayer("co-cyc", DirtyLayerGenerationKind, dirtyLayerID("co-cyc"), 0, "cyc1", 0)
 		cyc2, _ := f.publishLayer("co-cyc", DirtyLayerGenerationKind, dirtyLayerID("co-cyc"), cyc1, "cyc2", 0)
-		releaseGate, err := f.store.HoldWriteGate(ctx)
-		require.NoError(t, err)
-		func() {
-			defer releaseGate()
-			db, openErr := sql.Open("sqlite", f.store.Path())
-			require.NoError(t, openErr)
-			defer func() { require.NoError(t, db.Close()) }()
-			db.SetMaxOpenConns(1)
-			_, execErr := db.ExecContext(ctx, `PRAGMA busy_timeout = 5000`)
-			require.NoError(t, execErr)
-			_, execErr = db.ExecContext(ctx, `UPDATE view_generations SET base_generation_id=? WHERE generation_id=?`, cyc2, cyc1)
-			require.NoError(t, execErr)
-		}()
+		execRetainedTestSQL(t, f.store, `UPDATE view_generations SET base_generation_id=? WHERE generation_id=?`, cyc2, cyc1)
 		_, _, err = dirtyChainMembersWith(ctx, f.catalog, cyc2)
 		require.Error(t, err, "cyclic dirty chain must fail closed")
 	})
@@ -1485,19 +1998,20 @@ func TestRetainedEvictionProtectsActiveDirtyChainAncestorsAndEvictsUnroutedChain
 		// (b) Unrouted C2 -> C1 across coordinators: C2 evicts strictly before C1
 		// under TTL and tight count/byte budgets, and beforeApply touching C2 skips C1.
 		t.Run("unrouted_child_commit_evicts_before_parent_and_resurrects_parent", func(t *testing.T) {
-			isolateRetainedBudgetEnv(t, "0", "1", "600")
 			clock := time.Date(2026, 6, 1, 18, 0, 0, 0, time.UTC)
 			nowFn := func() time.Time { return clock }
 			f := newRetainedBudgetFixture(t, clock)
+			f.ensureRowCounters()
 			l, gate := f.newGatedLifecycle(nowFn)
 			coA := f.newCoordinator("A", gate, nowFn)
 			coB := f.newCoordinator("B", gate, nowFn)
 			l.coordinators["A"] = coA
 			l.coordinators["B"] = coB
 
-			// C1 is OLDER (T+0, 500 bytes); C2 sits on C1 and is NEWER (T+10s, 500 bytes).
-			c1, c1Key := f.publishLayer("A", CommitLayerGenerationKind, commitLayerID("A"), 0, "unrouted-c1", 500)
-			c2, c2Key := f.publishLayer("B", CommitLayerGenerationKind, commitLayerID("B"), c1, "unrouted-c2", 500)
+			// C1 is the older parent; only its indexed payload fits.
+			c1, c1Key := f.publishLayerWithRows("A", CommitLayerGenerationKind, commitLayerID("A"), 0, "unrouted-c1", 500, 2)
+			c2, c2Key := f.publishLayerWithRows("B", CommitLayerGenerationKind, commitLayerID("B"), c1, "unrouted-c2", 500, 2)
+			isolateRetainedBudgetEnv(t, "0", "1", fmt.Sprint(f.indexedBytes(c1)))
 			coA.retainCommit(ctx, c1Key, c1)
 			clock = clock.Add(10 * time.Second)
 			coB.retainCommit(ctx, c2Key, c2)
@@ -1507,7 +2021,7 @@ func TestRetainedEvictionProtectsActiveDirtyChainAncestorsAndEvictsUnroutedChain
 			require.Equal(t, 1, retired)
 			requireGenerationAbsent(t, f.store, c2)
 			requireCatalogGenerationPresent(t, f.store, c1)
-			require.True(t, coA.holdsRetainedOrRouted(c1), "parent C1 must remain after leaf C2 satisfies MAX=1 and 600B cap")
+			require.True(t, coA.holdsRetainedOrRouted(c1), "parent C1 must remain after leaf C2 satisfies MAX=1 and the indexed cap")
 			require.Zero(t, counterDeltaKey(beforeMetrics, viewmetrics.Read(), viewmetrics.GenerationRetireRefusedTotal+"{reason="+viewmetrics.RefusedBased+"}"))
 
 			// Re-seed C2 over C1 and test TTL + beforeApply resurrection of C2 skipping C1.
@@ -1634,9 +2148,10 @@ func TestRetainedEvictionProtectsActiveDirtyChainAncestorsAndEvictsUnroutedChain
 			l.coordinators["A"] = coA
 			l.coordinators["B"] = coB
 
-			c1, c1Key := f.publishLayer("A", CommitLayerGenerationKind, commitLayerID("A"), 0, "ugap-c1", 500)
-			c2, _ := f.publishLayer("B", CommitLayerGenerationKind, commitLayerID("B"), c1, "ugap-c2-uncached", 500)
-			c3, c3Key := f.publishLayer("B", CommitLayerGenerationKind, commitLayerID("B"), c2, "ugap-c3", 500)
+			f.ensureRowCounters()
+			c1, c1Key := f.publishLayerWithRows("A", CommitLayerGenerationKind, commitLayerID("A"), 0, "ugap-c1", 500, 2)
+			c2, _ := f.publishLayerWithRows("B", CommitLayerGenerationKind, commitLayerID("B"), c1, "ugap-c2-uncached", 500, 2)
+			c3, c3Key := f.publishLayerWithRows("B", CommitLayerGenerationKind, commitLayerID("B"), c2, "ugap-c3", 500, 2)
 
 			coA.retainCommit(ctx, c1Key, c1)
 			clock = clock.Add(8 * time.Minute)
@@ -1649,8 +2164,8 @@ func TestRetainedEvictionProtectsActiveDirtyChainAncestorsAndEvictsUnroutedChain
 			require.True(t, coA.holdsRetainedOrRouted(c1), "expired C1 must stay protected under fresh descendant C3 across uncached C2")
 			require.True(t, coB.holdsRetainedOrRouted(c3))
 
-			// Under tight count/byte budget (MAX=1, 600B, TTL=0): leaf C3 evicts before older parent C1.
-			isolateRetainedBudgetEnv(t, "0", "1", "600")
+			// Only the cached parent fits after releasing the leaf and its uncached base.
+			isolateRetainedBudgetEnv(t, "0", "1", fmt.Sprint(f.indexedBytes(c1)))
 			require.True(t, l.evictRetainedCoordinatorLayers(ctx, l.registeredCoordinators()))
 			require.False(t, coB.holdsRetainedOrRouted(c3), "leaf C3 must evict before ancestor C1 across uncached C2")
 			require.True(t, coA.holdsRetainedOrRouted(c1), "ancestor C1 must remain after leaf C3 satisfies budget")

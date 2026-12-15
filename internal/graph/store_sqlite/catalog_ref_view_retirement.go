@@ -7,6 +7,78 @@ import (
 	"strings"
 )
 
+// RefViewRetentionRow holds only what the janitor needs from a generation.
+// Fetching counters in this read keeps each price paired with its generation.
+type RefViewRetentionRow struct {
+	GenerationPayloadCost
+	GraphID                string
+	BaseGenerationID       int64
+	CreatedAt, PublishedAt int64
+}
+
+// RefViewRetentionPage has an exclusive descending generation cursor. A
+// counter read failure invalidates byte decisions but not count or TTL.
+type RefViewRetentionPage struct {
+	Rows         []RefViewRetentionRow
+	PricingError error
+}
+
+// ListRefViewRetentionPage omits full generation identities, build metadata
+// and shared dedicated bases. Like ListViewGenerations, zero starts at newest.
+func (c *Catalog) ListRefViewRetentionPage(ctx context.Context, before int64, limit int) (RefViewRetentionPage, error) {
+	var page RefViewRetentionPage
+	if before < 0 || limit < 0 {
+		return page, ErrCatalogInvalidValue
+	}
+	if limit == 0 || limit > maxViewGenerationListing {
+		limit = maxViewGenerationListing
+	}
+	const columns = `g.generation_id, g.state, g.graph_id, IFNULL(g.base_generation_id, 0), g.created_at, g.published_at`
+	where := ` WHERE g.owner_kind = 'ref_view' AND g.generation_kind <> 'dedicated' AND g.graph_id <> ''`
+	args := make([]any, 0, 2)
+	if before > 0 {
+		where += " AND g.generation_id < ?"
+		args = append(args, before)
+	}
+	where += " ORDER BY g.generation_id DESC LIMIT ?"
+	args = append(args, limit)
+	pool := c.store.readPool()
+	rows, counted, err := c.queryGenerationCosts(ctx, pool, columns, "view_generations g", where, args)
+	if err != nil && counted && ctx.Err() == nil {
+		page.PricingError = err
+		rows, err = pool.QueryContext(ctx, `SELECT `+columns+`, g.storage_bytes FROM view_generations g`+where, args...)
+		counted = false
+	}
+	if err != nil {
+		return page, err
+	}
+	defer rows.Close()
+	var r RefViewRetentionRow
+	var nodes, edges any
+	dest := []any{&r.GenerationID, &r.State, &r.GraphID, &r.BaseGenerationID, &r.CreatedAt, &r.PublishedAt, &r.SourceBytes, &nodes, &edges}
+	if !counted {
+		dest = dest[:len(dest)-2]
+	}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return RefViewRetentionPage{}, err
+		}
+		var n, e sql.NullInt64
+		if counted && page.PricingError == nil {
+			// Decode counters separately: malformed counters must not discard
+			// the rest of the inventory or erase the previous excess gauge.
+			if err := n.Scan(nodes); err != nil {
+				page.PricingError = err
+			} else if err := e.Scan(edges); err != nil {
+				page.PricingError = err
+			}
+		}
+		r.GenerationPayloadCost = generationPayloadCost(r.GenerationID, r.State, r.SourceBytes, counted && page.PricingError == nil, n, e)
+		page.Rows = append(page.Rows, r)
+	}
+	return page, rows.Err()
+}
+
 // RefViewPointer is the compact active-selector snapshot needed by retention
 // discovery and guarded selector release.
 type RefViewPointer struct {
