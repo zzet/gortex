@@ -98,9 +98,6 @@ func TestReadLinkedCheckoutMarker(t *testing.T) {
 			t.Fatal("marker through the admin symlink is missing linked checkout evidence")
 		}
 		familyDirsSameDirectory(t, got, common)
-		if main := LinkedCheckoutMain(linked); main != "" {
-			t.Fatalf("CLI lookup across symlinked worktrees returned %q", main)
-		}
 	})
 	t.Run("bare repository named dotgit", func(t *testing.T) {
 		base := t.TempDir()

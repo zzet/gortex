@@ -75,6 +75,29 @@ func TestReadDenyInForeignWorktreeNamesItsView(t *testing.T) {
 	}
 }
 
+func TestNativeReadSummaryUsesEmbeddedWorktreeView(t *testing.T) {
+	primary, worktree := worktreeFixture(t)
+	stubTrackedRepos(t, primary)
+	stubIndexedFile(t, true, 1)
+	want := hookFileQuery{root: worktree, path: filepath.Join("src", "new.py")}
+	prev := fileSummaryFn
+	t.Cleanup(func() { fileSummaryFn = prev })
+	fileSummaryFn = func(_, _ string, query *hookFileQuery) (*hookFileSummary, bool) {
+		if *query != want {
+			t.Errorf("summary query = %+v, want %+v", *query, want)
+			return nil, false
+		}
+		return &hookFileSummary{Symbols: []summaryNode{{Name: "new", StartLine: 1}}}, true
+	}
+
+	args := map[string]any{"file_path": filepath.Join(worktree, "src", "new.py")}
+	pre := enrich(HookInput{ToolName: "Read", CWD: primary, ToolInput: args}, 0)
+	post := postToolContext(postHookInput{ToolName: "Read", CWD: primary, ToolInput: args})
+	if !pre.deny || !strings.Contains(pre.reason, readOutlineHeader) || !strings.Contains(post, "1 indexed symbol(s)") {
+		t.Fatalf("missing worktree outline or footprint: pre=%q post=%q", pre.reason, post)
+	}
+}
+
 func TestReadAdvisoryForBranchNewWorktreeFileNamesItsView(t *testing.T) {
 	primary, worktree := worktreeFixture(t)
 	// Tracked, indexable, not in the graph: a file the branch just added.
@@ -387,6 +410,61 @@ func TestExternalLinkedWorktreeHookPosture(t *testing.T) {
 		result := enrich(HookInput{ToolName: "Read", CWD: f.target, ToolInput: map[string]any{"file_path": "a.go"}}, 0)
 		if result.deny || !result.readOnlyAllowance {
 			t.Fatalf("read-only checkout did not allow native access: %#v", result)
+		}
+	})
+}
+
+func TestExternalWorktreeEditAndWriteRedirects(t *testing.T) {
+	f := newLinkedCheckoutFixture(t)
+	stubTrackedRepos(t, f.primary)
+	st := indexedStatus(1)
+	st.MutationKnown = true
+	stubFileIndexScope(t, st)
+	sel := worktreeViewSelector(f.target)
+	for _, call := range []HookInput{
+		{ToolName: "Edit", CWD: f.target, ToolInput: map[string]any{"file_path": "a.go"}},
+		{ToolName: "Write", CWD: f.primary, ToolInput: map[string]any{"file_path": filepath.Join(f.target, "a.go")}},
+	} {
+		t.Run(call.ToolName, func(t *testing.T) {
+			withEditBlocking(t, false)
+			advice := enrich(call, 0)
+			if advice.deny || !strings.Contains(advice.context, sel) {
+				t.Errorf("want advisory with the worktree view, got %+v", advice)
+			}
+			withEditBlocking(t, true)
+			block := enrich(call, 0)
+			if !block.deny || !strings.Contains(block.reason, sel) || block.context != advice.context {
+				t.Errorf("want block with the same worktree advice, got %+v", block)
+			}
+			if strings.Contains(block.reason, "outside the tracked repos") || !strings.Contains(block.reason, editBlockingEnvVar) {
+				t.Errorf("misleading bypass hint for an automatic worktree: %q", block.reason)
+			}
+		})
+	}
+}
+
+func TestExternalWorktreeReadAdapters(t *testing.T) {
+	f := newLinkedCheckoutFixture(t)
+	stubTrackedRepos(t, f.primary)
+	stubIndexedFile(t, true, 1)
+	sel := worktreeViewSelector(f.target)
+	t.Run("Hermes", func(t *testing.T) {
+		data := mustJSON(t, hermesPreToolInput{
+			HookEventName: "pre_tool_call", ToolName: "read_file", CWD: f.target,
+			ToolInput: map[string]any{"path": "a.go"},
+		})
+		out := captureStdout(t, func() { runHermesPreToolCall(data, 0, ModeDeny) })
+		if d := decodeHermes(t, out); d.Action != "block" || !strings.Contains(d.Message, sel) {
+			t.Fatalf("want read_file redirected to the worktree view, got %+v", d)
+		}
+	})
+	t.Run("pi", func(t *testing.T) {
+		data := mustJSON(t, PiEvent{
+			Event: "tool_call", ToolName: "Read", CWD: f.target,
+			ToolInput: map[string]any{"file_path": "a.go"},
+		})
+		if d := handlePi(data, 0, ModeDeny); !d.Block || !strings.Contains(d.Reason, sel) {
+			t.Fatalf("want Read redirected to the worktree view, got %+v", d)
 		}
 	})
 }
