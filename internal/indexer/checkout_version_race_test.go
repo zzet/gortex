@@ -243,15 +243,17 @@ func runSaveDuringChainedDeltaParse(t *testing.T, tears bool) {
 			}
 		}
 		// The torn attempt's generation left building for failed and is
-		// owed a retirement, whichever arm tore it.
+		// owed a retirement, whichever arm tore it — unless it held no
+		// payload, in which case it was deleted inline instead.
 		generation, _ := fields["generation"].(int64)
-		if row, found := f.generation(generation); !found || row.State != store_sqlite.ViewGenerationFailed {
+		row, found := f.generation(generation)
+		if found && row.State != store_sqlite.ViewGenerationFailed {
 			t.Errorf("torn generation %d is %q, want failed", generation, row.State)
 		}
 		c.mu.Lock()
 		_, owed := c.backlog[generation]
 		c.mu.Unlock()
-		if !owed {
+		if found && !owed {
 			t.Errorf("torn generation %d is not owed a retirement", generation)
 		}
 		if tears && !strings.Contains(message, errFileVersionChanged.Error()) {

@@ -146,6 +146,28 @@ func (s *Store) JoinPayloadBuildFlight(
 	}
 }
 
+// FailIdlePayloadBuild fails a released building reservation only if no
+// physical writer has adopted it. Claim the same rendezvous as Join before
+// changing the catalog. A later join either observes the failed row or waits
+// on this claim and receives its refusal.
+func (s *Store) FailIdlePayloadBuild(ctx context.Context, generationID int64, reason string) (bool, error) {
+	if ctx == nil || s.coreless() || generationID <= baseViewGeneration {
+		return false, fmt.Errorf("%w: invalid payload reservation %d", ErrCatalogInvalidValue, generationID)
+	}
+	state := &payloadBuildFlightState{done: make(chan struct{})}
+	if _, loaded := s.payloadBuildFlights.LoadOrStore(generationID, state); loaded {
+		return false, nil
+	}
+	flight := &PayloadBuildFlight{core: s.storeCore, generationID: generationID, state: state, leader: true}
+	err := s.Catalog().FailViewGeneration(ctx, generationID, reason, ViewGenerationBuilding)
+	if err != nil {
+		flight.Complete(err)
+		return false, err
+	}
+	flight.Complete(fmt.Errorf("%w: %s", ErrCatalogStaleGuard, reason))
+	return true, nil
+}
+
 // Wait waits for the physical writer without transferring cancellation to it.
 // A canceled follower leaves the flight intact for the leader and other
 // followers.

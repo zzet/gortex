@@ -579,8 +579,10 @@ func (c *CheckoutCoordinator) reparentDirtyChain(
 	abandon := func(cause error) {
 		reason := generationFailureReason(ctx, cause, "carried-over working-tree generation abandoned before publication")
 		cleanupCtx := context.WithoutCancel(ctx)
-		for _, id := range built {
-			c.abandonCopiedGeneration(cleanupCtx, id, reason)
+		// Top first: a copy is the base of the one above it, and an empty
+		// copy can only be deleted once nothing sits on it.
+		for i := len(built) - 1; i >= 0; i-- {
+			c.abandonCopiedGeneration(cleanupCtx, built[i], reason)
 		}
 	}
 	parent := newCommit
@@ -634,8 +636,10 @@ func (c *CheckoutCoordinator) reparentDirtyChain(
 }
 
 // abandonCopiedGeneration gives up one generation a refused or failed
-// re-parent created: a building one is marked failed with its cause, a
-// published one superseded, and either is owed to the background sweep.
+// re-parent or chain fold created: a building one is marked failed with its
+// cause and deleted at once when the copy wrote nothing
+// (checkout_scratch_generation.go); a published one is superseded. Anything
+// left is owed to the background sweep.
 func (c *CheckoutCoordinator) abandonCopiedGeneration(ctx context.Context, generationID int64, reason string) {
 	if generationID <= 0 {
 		return
@@ -643,10 +647,13 @@ func (c *CheckoutCoordinator) abandonCopiedGeneration(ctx context.Context, gener
 	if strings.TrimSpace(reason) == "" {
 		reason = "copied working-tree generation abandoned before publication"
 	}
+	const why = "carried-over working-tree generation not routed"
 	err := c.catalog.FailViewGeneration(ctx, generationID, reason, store_sqlite.ViewGenerationBuilding)
 	if err != nil {
 		// Not building any more: it was published.
 		c.supersede(ctx, generationID)
+		c.deferRetire(generationID, why)
+		return
 	}
-	c.deferRetire(generationID, "carried-over working-tree generation not routed")
+	c.disposeUnpublished(ctx, generationID, false, why)
 }

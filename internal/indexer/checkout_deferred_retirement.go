@@ -553,6 +553,7 @@ func (l *CheckoutLifecycle) discoverDeferredRetirementsWithRetained(
 	}
 
 	abandonedBefore := l.clock().Add(-abandonedBuildingGrace).Unix()
+	kept := l.keptReservationSet()
 	scanState := func(state store_sqlite.ViewGenerationState, label string) error {
 		var cursor int64
 		for {
@@ -562,8 +563,10 @@ func (l *CheckoutLifecycle) discoverDeferredRetirementsWithRetained(
 				Limit:              pageSize,
 			})
 			for _, row := range rows {
-				if state == store_sqlite.ViewGenerationBuilding && !l.isAbandonedBuildingGeneration(row, abandonedBefore) {
-					continue
+				if state == store_sqlite.ViewGenerationBuilding {
+					if _, held := kept[row.GenerationID]; held || !l.isAbandonedBuildingGeneration(row, abandonedBefore) {
+						continue
+					}
 				}
 				collect(row)
 			}

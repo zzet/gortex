@@ -445,6 +445,15 @@ func (s *Store) payloadSweepSteps(generationID int64) []payloadSweepStep {
 // a false result then remains true through the empty steps. The final catalog
 // delete still rechecks every reference. An error never grants this shortcut.
 func (s *Store) payloadGenerationHasRows(ctx context.Context, generationID int64) (bool, error) {
+	query, args := payloadGenerationRowsProbe(generationID)
+	var present bool
+	err := s.db.QueryRowContext(ctx, query, args...).Scan(&present)
+	return present, err
+}
+
+// payloadGenerationRowsProbe is payloadGenerationHasRows' single EXISTS query,
+// for a caller that must run it inside its own transaction.
+func payloadGenerationRowsProbe(generationID int64) (string, []any) {
 	tables := []string{"analysis_generations"}
 	for _, docidMap := range generationFTSDocidMaps {
 		tables = append(tables, docidMap.ids)
@@ -462,9 +471,7 @@ func (s *Store) payloadGenerationHasRows(ctx context.Context, generationID int64
 		selects = append(selects, `SELECT 1 FROM "`+strings.ReplaceAll(table, `"`, `""`)+`" WHERE view_gen=?`)
 		args = append(args, generationID)
 	}
-	var present bool
-	err := s.db.QueryRowContext(ctx, "SELECT EXISTS("+strings.Join(selects, " UNION ALL ")+")", args...).Scan(&present)
-	return present, err
+	return "SELECT EXISTS(" + strings.Join(selects, " UNION ALL ") + ")", args
 }
 
 // sweepPayloadGeneration deletes every payload row a generation owns, in

@@ -110,11 +110,15 @@ type RetirementBacklog struct {
 	// LastRemovedAt is when the sweep last removed a generation (Unix
 	// seconds, 0 when it has not since the daemon started).
 	LastRemovedAt int64 `json:"last_removed_at"`
+	// RetainedScratch counts building reservations held for retry. The
+	// payload summary uses the same accounting as debt without adding to it.
+	RetainedScratch        int                    `json:"retained_scratch,omitempty"`
+	RetainedScratchPayload *RetirementDebtSummary `json:"retained_scratch_payload,omitempty"`
 }
 
 // Empty reports a backlog with nothing in it, which status omits.
 func (b RetirementBacklog) Empty() bool {
-	return b.Generations == 0 && b.Retiring == 0 && b.Parked == 0
+	return b.Generations == 0 && b.Retiring == 0 && b.Parked == 0 && b.RetainedScratch == 0
 }
 
 // viewGenerationStatusPageSize matches store_sqlite.maxViewGenerationListing so
@@ -208,15 +212,21 @@ func (l *CheckoutLifecycle) retirementBacklogFrom(
 	// path retired is not reported as parked work.
 	owed := l.owedRetirementSet()
 	parked := l.pruneAndSnapshotRetirementParked(owed)
+	kept := l.keptReservationSet()
 	abandonedBefore := now.Add(-abandonedBuildingGrace).Unix()
 
 	var (
 		debtRows               []store_sqlite.ViewGeneration
 		debtIDs                []int64
+		scratchIDs             []int64
 		seenDebt               map[int64]struct{}
 		hasUndiscoveredDurable bool
 	)
 	for _, row := range rows {
+		if _, held := kept[row.GenerationID]; held && row.State == store_sqlite.ViewGenerationBuilding {
+			scratchIDs = append(scratchIDs, row.GenerationID)
+			continue
+		}
 		_, isOwed := owed[row.GenerationID]
 		isDurableDebt := row.State == store_sqlite.ViewGenerationRetiring ||
 			row.State == store_sqlite.ViewGenerationFailed ||
@@ -241,7 +251,7 @@ func (l *CheckoutLifecycle) retirementBacklogFrom(
 		out.DebtAgeSeconds = now.Sub(time.Unix(0, since)).Seconds()
 	}
 	out.LastRemovedAt = l.deferredRetirementLastRemoved.Load()
-	if len(debtIDs) == 0 {
+	if len(debtIDs) == 0 && len(scratchIDs) == 0 {
 		return out
 	}
 
@@ -259,7 +269,32 @@ func (l *CheckoutLifecycle) retirementBacklogFrom(
 	if l.catalog == nil {
 		err = errNoCatalog
 	} else {
-		batch, err = l.catalog.GenerationPayloadCosts(ctx, debtIDs)
+		batch, err = l.catalog.GenerationPayloadCosts(ctx, append(debtIDs, scratchIDs...))
+	}
+	if len(scratchIDs) > 0 {
+		summary := RetirementDebtSummary{}
+		for _, id := range scratchIDs {
+			cost, ok := batch.Costs[id]
+			if err == nil && (!ok || cost.State != store_sqlite.ViewGenerationBuilding) {
+				continue
+			}
+			summary.Generations++
+			if cost.Accounting != store_sqlite.PayloadCostKnown {
+				summary.UnknownGenerations++
+				continue
+			}
+			summary.Nodes += cost.Nodes
+			summary.Edges += cost.Edges
+			summary.IndexedBytesEstimate += cost.IndexedBytesEstimate
+			if cost.Nodes == 0 && cost.Edges == 0 {
+				summary.GraphEmptyGenerations++
+			}
+		}
+		if summary.Generations > 0 {
+			summary.Accounting = summarizeDebtAccounting(summary.Generations, summary.UnknownGenerations)
+			out.RetainedScratch = summary.Generations
+			out.RetainedScratchPayload = &summary
+		}
 	}
 	if err != nil {
 		out.AccountingError = classifyDebtAccountingError(err)
@@ -271,7 +306,11 @@ func (l *CheckoutLifecycle) retirementBacklogFrom(
 		return out
 	}
 
-	for _, cost := range batch.Costs {
+	for _, id := range debtIDs {
+		cost, ok := batch.Costs[id]
+		if !ok {
+			continue
+		}
 		tallyRetirementDebtRow(&out, cost.GenerationID, cost.State, cost.SourceBytes,
 			cost.Nodes, cost.Edges, cost.IndexedBytesEstimate, cost.Accounting, splitKnown, parked)
 	}

@@ -52,6 +52,10 @@ func TestViewsStatusCarriesTheRetirementBacklog(t *testing.T) {
 				IndexedBytesEstimate: 1_433_600,
 				Accounting:           "known",
 			},
+			RetainedScratch: 1,
+			RetainedScratchPayload: &indexer.RetirementDebtSummary{
+				Generations: 1, UnknownGenerations: 1, Accounting: "unknown",
+			},
 			DebtAgeSeconds: 95.5,
 			LastRemovedAt:  1_800_000_123,
 		},
@@ -64,6 +68,10 @@ func TestViewsStatusCarriesTheRetirementBacklog(t *testing.T) {
 		BytesEstimate:  48 << 20,
 		DebtAgeSeconds: 95.5,
 		LastRemovedAt:  1_800_000_123,
+		RetainedScratch: 1,
+		RetainedScratchPayload: &daemon.RetirementDebtSummary{
+			Generations: 1, UnknownGenerations: 1, Accounting: "unknown",
+		},
 		RetirementBacklogAccounting: &daemon.RetirementBacklogAccounting{
 			Eligible:              intPtr(10),
 			SourceBytes:           48 << 20,
@@ -101,7 +109,7 @@ func TestViewsStatusCarriesTheRetirementBacklog(t *testing.T) {
 		`"eligible":10`, `"source_bytes":50331648`, `"nodes":1200`, `"edges":3400`,
 		`"indexed_bytes_estimate":5939200`, `"accounting":"known"`, `"split_accounting":"known"`,
 		`"graph_empty_generations":1`, `"unknown_generations":0`,
-		`"eligible_debt"`, `"parked_debt"`,
+		`"eligible_debt"`, `"parked_debt"`, `"retained_scratch":1`, `"retained_scratch_payload"`,
 	} {
 		require.Contains(t, string(body), key)
 	}

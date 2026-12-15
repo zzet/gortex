@@ -33,7 +33,8 @@ func (c *CheckoutCoordinator) retirementInUseContext(ctx context.Context, genera
 	if leased := c.inUse(); leased != nil && leased(generationID) {
 		return true
 	}
-	if !c.holdsRetainedOrRouted(generationID) {
+	retained, scratch := c.retirementHolds(generationID)
+	if !scratch && !retained {
 		return false
 	}
 	// Fail closed when no catalog/store handle is wired (unit test fixtures
@@ -51,7 +52,19 @@ func (c *CheckoutCoordinator) retirementInUseContext(ctx context.Context, genera
 	if err != nil {
 		return true
 	}
-	if found && servableGeneration(row.State) {
+	if scratch {
+		if found && row.State == store_sqlite.ViewGenerationBuilding {
+			return true
+		}
+		// A retirement fence or an adopter may have won before the hold was
+		// visible. Discard a hold on anything that can no longer be adopted.
+		c.mu.Lock()
+		if c.kept.id == generationID {
+			c.kept = keptReservation{}
+		}
+		c.mu.Unlock()
+	}
+	if found && servableGeneration(row.State) && retained {
 		return true
 	}
 	// Non-servable (retiring, failed, building) or missing rows can never be
@@ -65,8 +78,17 @@ func (c *CheckoutCoordinator) retirementInUseContext(ctx context.Context, genera
 // coordinator's reuse caches, routed dirty hint, or base pin. Standalone
 // compaction.preferred and routedCommit are deliberately excluded here.
 func (c *CheckoutCoordinator) holdsRetainedOrRouted(generationID int64) bool {
+	retained, _ := c.retirementHolds(generationID)
+	return retained
+}
+
+func (c *CheckoutCoordinator) retirementHolds(generationID int64) (retained, scratch bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.holdsRetainedOrRoutedLocked(generationID), c.kept.id == generationID
+}
+
+func (c *CheckoutCoordinator) holdsRetainedOrRoutedLocked(generationID int64) bool {
 	if c.basePinned == generationID || c.routedDirty == generationID {
 		return true
 	}

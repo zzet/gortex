@@ -2073,6 +2073,11 @@ func viewsRetirementBacklog(backlog *indexer.RetirementBacklog) *daemon.Retireme
 			accounting.ParkedDebt = &summary
 		}
 	}
+	var scratch *daemon.RetirementDebtSummary
+	if backlog.RetainedScratchPayload != nil {
+		summary := viewsRetirementDebtSummary(*backlog.RetainedScratchPayload)
+		scratch = &summary
+	}
 	return &daemon.RetirementBacklog{
 		Generations:                 backlog.Generations,
 		Retiring:                    backlog.Retiring,
@@ -2080,6 +2085,8 @@ func viewsRetirementBacklog(backlog *indexer.RetirementBacklog) *daemon.Retireme
 		BytesEstimate:               backlog.BytesEstimate,
 		DebtAgeSeconds:              backlog.DebtAgeSeconds,
 		LastRemovedAt:               backlog.LastRemovedAt,
+		RetainedScratch:             backlog.RetainedScratch,
+		RetainedScratchPayload:      scratch,
 		RetirementBacklogAccounting: accounting,
 	}
 }

@@ -1039,12 +1039,14 @@ type RetirementBacklogAccounting struct {
 // RetirementBacklog mirrors indexer.RetirementBacklog on the wire; the
 // controller translates.
 type RetirementBacklog struct {
-	Generations    int     `json:"generations"`
-	Retiring       int     `json:"retiring"`
-	Parked         int     `json:"parked"`
-	BytesEstimate  int64   `json:"bytes_estimate"`
-	DebtAgeSeconds float64 `json:"debt_age_s"`
-	LastRemovedAt  int64   `json:"last_removed_at"`
+	Generations            int                    `json:"generations"`
+	Retiring               int                    `json:"retiring"`
+	Parked                 int                    `json:"parked"`
+	BytesEstimate          int64                  `json:"bytes_estimate"`
+	DebtAgeSeconds         float64                `json:"debt_age_s"`
+	LastRemovedAt          int64                  `json:"last_removed_at"`
+	RetainedScratch        int                    `json:"retained_scratch,omitempty"`
+	RetainedScratchPayload *RetirementDebtSummary `json:"retained_scratch_payload,omitempty"`
 	*RetirementBacklogAccounting
 }
 
