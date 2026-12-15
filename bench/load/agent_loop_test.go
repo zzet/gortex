@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -144,6 +145,51 @@ func TestAgentLoopAttribution(t *testing.T) {
 	row["freshness"] = map[string]any{"exact": true, "checkout_id": "other"}
 	if got, _ := a.assess("read.source", 1, loopReply(t, row)); got != "wrong_view" {
 		t.Fatalf("credited another checkout: %s", got)
+	}
+}
+
+// Given the explore task answer for Quote01 in the JSON shape current builds
+// return and in the markdown shape older builds return, when the likely
+// targets rank the exact symbol id it is correct, and when only the prompt
+// echo, the answer draft or a neighbour names it, it is not.
+func TestAgentLoopExploreTaskRankedID(t *testing.T) {
+	a := loopAgent{repo: privateRepo{Prefix: "shared"}, target: loopTargetFor("shared", 1), checkout: "linked"}
+	idOf := func(t loopTarget) string { return a.repo.Prefix + "/" + t.file + "::" + t.name }
+	id, neighbour := idOf(a.target), idOf(loopTargetFor("shared", 0))
+	answer := func(draft []string, ranked ...string) map[string]any {
+		draftRows, targetRows := []any{}, []any{}
+		for _, id := range draft {
+			draftRows = append(draftRows, map[string]any{"id": id, "symbol": id[strings.LastIndex(id, ":")+1:], "evidence": "direct match"})
+		}
+		for i, id := range ranked {
+			targetRows = append(targetRows, map[string]any{"rank": i + 1, "id": id, "name": id[strings.LastIndex(id, ":")+1:], "kind": "function"})
+		}
+		return map[string]any{"task": "Adjust the fixed surcharge in Quote01 (" + id + ")", "answer_draft": draftRows, "targets": targetRows, "terminal": true}
+	}
+	markdown := func(lines ...string) json.RawMessage {
+		raw, err := json.Marshal(map[string]any{"content": []any{map[string]any{"type": "text", "text": strings.Join(lines, "\n")}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	for name, tc := range map[string]struct {
+		reply json.RawMessage
+		want  string
+	}{
+		"json ranks the target":         {loopReply(t, answer(nil, neighbour, id)), "correct"},
+		"json ranks a neighbour":        {loopReply(t, answer(nil, neighbour)), "target_not_ranked"},
+		"json drafts but does not rank": {loopReply(t, answer([]string{id}, neighbour)), "target_not_ranked"},
+		"json with no rows":             {loopReply(t, answer(nil)), "target_not_ranked"},
+		"markdown ranks the target": {markdown("Task: adjust Quote01 id: "+id,
+			"1. Quote00  function  ·  pricing/quote00.go:3  ·  id: "+neighbour,
+			"2. Quote01  function  ·  pricing/quote01.go:3  ·  id: `"+id+"`"), "correct"},
+		"markdown echo only": {markdown("Task: adjust Quote01 id: "+id,
+			"1. Quote00  function  ·  pricing/quote00.go:3  ·  id: "+neighbour), "target_not_ranked"},
+	} {
+		if got, _ := a.assess("explore.task", 1, tc.reply); got != tc.want {
+			t.Errorf("%s: %s, want %s", name, got, tc.want)
+		}
 	}
 }
 
