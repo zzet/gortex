@@ -69,7 +69,7 @@ func (s *mcpUntrackPurgeObserver) PurgeUncatalogedRepoWithRestubsContext(
 // Use the public tool dispatcher, including its abandonable-response wrapper.
 // A canceled reply alone is insufficient: the real handler and writer waiter
 // must leave before the retained gate is released.
-func TestMCPUntrackNonGitCancellationStopsParkedSQLitePurge(t *testing.T) {
+func TestMCPUntrackNonGitCancellationStopsParkedSQLiteAdmission(t *testing.T) {
 	t.Run("ordinary", func(t *testing.T) { testMCPUntrackParkedPurge(t, false) })
 	t.Run("canceled", func(t *testing.T) { testMCPUntrackParkedPurge(t, true) })
 }
@@ -205,17 +205,13 @@ func testMCPUntrackParkedPurge(t *testing.T, cancelRequest bool) {
 		wire, err := disp.Dispatch(ctx, notesSession, frame)
 		reply <- dispatchResult{wire, err}
 	}()
-	var entered mcpUntrackPurgeCall
-	select {
-	case entered = <-store.entered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("confirmed public untrack did not enter the actual purge")
-	}
-	require.Equal(t, "notes", entered.prefix)
 	require.Eventually(t, func() bool {
-		return janitorOwnedStackContains("(*Server).handleUntrackRepository", "(*Store).purgeRepoWithRestubsContext", "(*sqliteWriteGate).lockContext")
+		return janitorOwnedStackContains("(*Server).handleUntrackRepository", "(*Store).shouldDrainBaseRepoRows", "(*sqliteWriteGate).lockContext")
 	}, 2*time.Second, 5*time.Millisecond, "public tool never parked at the actual SQLite writer gate")
 	require.NotNil(t, raw.GetNode(notesID), "waiting for the writer must precede destructive SQL")
+	before, err := config.LoadGlobal(cfgPath)
+	require.NoError(t, err)
+	require.NotNil(t, before.FindRepoByPath(notes), "waiting for the writer must precede durable withdrawal")
 
 	probeCtx, probeCancel := context.WithTimeout(t.Context(), 2*time.Second)
 	sibling, err := disp.Dispatch(probeCtx, survivorSession, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_symbols","arguments":{"query":"CancellableUntrackSurvivor","format":"json"}}}`))
@@ -234,14 +230,9 @@ func testMCPUntrackParkedPurge(t *testing.T, cancelRequest bool) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("canceled MCP reply was not bounded")
 		}
-		select {
-		case <-store.finished:
-			require.Eventually(t, func() bool { return !actualInFlight() },
-				time.Second, 5*time.Millisecond, "canceled actual tool owner remained after its purge returned")
-		case <-time.After(time.Second):
-			t.Error("canceled actual purge remained parked after the public reply and before writer release")
-		}
-		assert.True(t, entered.contextual && entered.cancellable, "the tool must carry its lifetime to actual purge admission")
+		require.Eventually(t, func() bool { return !actualInFlight() },
+			5*time.Second, 5*time.Millisecond, "canceled tool did not release its writer wait before the gate reopened")
+		require.False(t, store.started.Load(), "cancellation before withdrawal must never reach the purge")
 	}
 	releaseWriter()
 	if !cancelRequest {
@@ -251,10 +242,20 @@ func testMCPUntrackParkedPurge(t *testing.T, cancelRequest bool) {
 			t.Fatal("ordinary confirmed untrack did not complete after writer release")
 		}
 	}
-	select {
-	case <-store.finished:
-	case <-time.After(5 * time.Second):
-		t.Fatal("owned purge did not join after writer release")
+	if !cancelRequest {
+		select {
+		case entered := <-store.entered:
+			require.Equal(t, "notes", entered.prefix)
+			require.True(t, entered.contextual && entered.cancellable,
+				"the reversible purge must carry the request lifetime")
+		case <-time.After(5 * time.Second):
+			t.Fatal("ordinary confirmed untrack did not enter the actual purge")
+		}
+		select {
+		case <-store.finished:
+		case <-time.After(5 * time.Second):
+			t.Fatal("owned purge did not join after writer release")
+		}
 	}
 	select {
 	case <-dispatchJoined:
@@ -274,8 +275,7 @@ func testMCPUntrackParkedPurge(t *testing.T, cancelRequest bool) {
 			errorText = got.err.Error()
 		}
 		require.Contains(t, strings.ToLower(errorText), "cancel")
-		t.Logf("cancellable=%t, purge result=%v, target payload preserved=%t", entered.cancellable, store.err, raw.GetNode(notesID) != nil)
-		assert.ErrorIs(t, store.err, context.Canceled)
+		assert.False(t, store.started.Load(), "writer release must not run a stale canceled purge")
 		assert.NotNil(t, raw.GetNode(notesID), "gate release must not run a stale canceled purge")
 		assert.NotNil(t, persisted.FindRepoByPath(notes), "canceled deletion must not persist a later untrack")
 		return
