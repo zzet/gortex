@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -388,11 +389,27 @@ describe("payment SSR", () => {
 		"output":    map[string]any{"format": "json"},
 	})
 	require.Equal(t, true, truncDetectResp["untracked_truncated"], "detect=%v", truncDetectResp)
-	require.Greater(t, truncDetectResp["untracked_total"], float64(1), "detect=%v", truncDetectResp)
+	require.Greater(t, truncDetectResp["untracked_at_least"], float64(1), "detect=%v", truncDetectResp)
 	require.Contains(t, toStringSlice(truncDetectResp["changed_files"]), untrackedRel)
 	for _, f := range toStringSlice(truncDetectResp["changed_files"]) {
 		require.False(t, strings.HasPrefix(f, "unignored_venv/"), "large unignored dir leaked into changed_files: %s", f)
 	}
+
+	// 4b-ii. When ONLY collapsed untracked content exists (0 expanded changed_files),
+	// summary must NOT report "no changes detected".
+	require.NoError(t, os.Remove(filepath.Join(repoRoot, filepath.FromSlash(untrackedRel))))
+	collapsedOnlyResp := callFacadeJSON(t, srv, ctx, 80, "change", map[string]any{
+		"operation": "detect",
+		"output":    map[string]any{"format": "json"},
+	})
+	require.Equal(t, true, collapsedOnlyResp["untracked_truncated"], "detect=%v", collapsedOnlyResp)
+	require.GreaterOrEqual(t, collapsedOnlyResp["untracked_at_least"], float64(1), "detect=%v", collapsedOnlyResp)
+	require.Empty(t, toStringSlice(collapsedOnlyResp["changed_files"]), "detect=%v", collapsedOnlyResp)
+	require.NotEqual(t, "no changes detected", collapsedOnlyResp["summary"], "detect=%v", collapsedOnlyResp)
+	require.Contains(t, collapsedOnlyResp["summary"], "untracked content present", "detect=%v", collapsedOnlyResp)
+	compactLine := compactDetectConsumer(collapsedOnlyResp, nil, nil, relationFreshness{})
+	require.Contains(t, compactLine, "untracked_truncated\ttrue\t")
+	require.Contains(t, compactLine, "untracked content present")
 
 	// 4c. Non-Vue file-targeted impact does not add type-only importing tests via IncludeFileImporterTestsContext.
 	typeOnlySpecRel := "app/stores/tests/account-types.spec.ts"
@@ -467,4 +484,16 @@ func toStringSlice(v any) []string {
 		}
 	}
 	return out
+}
+
+func TestDetectFreshnessKeysIncludesRenameOldAndNewExcludesUntracked(t *testing.T) {
+	diff := &analysis.DiffResult{
+		ChangedFiles: []string{"app/new.ts", "app/old.ts", "app/untracked.spec.ts"},
+		FileChanges: []analysis.FileChange{
+			{Path: "app/new.ts", PreviousPath: "app/old.ts", Kind: analysis.FileRenamed},
+			{Path: "app/untracked.spec.ts", Kind: analysis.FileAdded, Untracked: true},
+		},
+	}
+	keys := detectFreshnessKeys("fe", diff)
+	require.Equal(t, []string{"fe/app/new.ts", "fe/app/old.ts"}, keys)
 }

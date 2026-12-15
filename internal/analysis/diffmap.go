@@ -153,8 +153,11 @@ type DiffResult struct {
 	ChangedFiles       []string        `json:"changed_files"`
 	FileChanges        []FileChange    `json:"file_changes"`
 	UntrackedTruncated bool            `json:"untracked_truncated,omitempty"`
-	UntrackedTotal     int             `json:"untracked_total,omitempty"`
-	matchSpans         []MatchSpan
+	// UntrackedAtLeast is a lower bound on the number of non-ignored untracked
+	// entries when UntrackedTruncated is true; each unexpanded collapsed
+	// directory contributes at least 1.
+	UntrackedAtLeast int `json:"untracked_at_least,omitempty"`
+	matchSpans       []MatchSpan
 }
 
 // MapGitDiff parses git diff output and maps changed lines to symbols in the graph.
@@ -213,6 +216,13 @@ const (
 	// git ls-files; large trees abort after reading a handful of entries.
 	maxUntrackedDirScanEntries      = 64
 	maxUntrackedTotalDirScanEntries = 256
+
+	// maxUntrackedDirIgnoreChecks bounds lazy git check-ignore invocations
+	// when a collapsed directory hits its probe budget so ignored subtrees
+	// (such as a new folder containing node_modules/) can be pruned without
+	// spawning unbounded git subprocesses.
+	maxUntrackedDirIgnoreChecks   = 2
+	maxUntrackedTotalIgnoreChecks = 4
 )
 
 // readDirBounded reads at most limit+1 directory entries without enumerating
@@ -236,52 +246,300 @@ func readDirBounded(dir string, limit int) ([]os.DirEntry, bool, error) {
 	return entries, false, nil
 }
 
-// isSmallUntrackedDir performs a bounded BFS over rootDir to decide whether a
-// collapsed untracked directory is small enough to expand with git ls-files.
-// Symlinks and nested .git directories are skipped; returning small=false
-// indicates the directory exceeded either maxFiles or the scan-entry budget.
-func isSmallUntrackedDir(ctx context.Context, rootDir string, maxFiles int, totalScanBudget *int) (observedFiles int, small bool) {
+// gitCheckIgnored queries `git check-ignore -z --stdin` for repo-relative
+// paths (directories should carry a trailing "/" so directory-only ignore rules
+// match). Returns a set keyed by both raw and trailing-slash-trimmed paths, or
+// nil when none are ignored or on git error (fail-closed).
+func gitCheckIgnored(ctx context.Context, repoRoot string, relPaths []string) map[string]bool {
+	if len(relPaths) == 0 || ctx.Err() != nil {
+		return nil
+	}
+	var stdin, stdout, stderr bytes.Buffer
+	for _, p := range relPaths {
+		if p == "" {
+			continue
+		}
+		stdin.WriteString(p)
+		stdin.WriteByte(0)
+	}
+	if stdin.Len() == 0 {
+		return nil
+	}
+	err := gitcmd.RunCommand(
+		gitcmd.WithClass(ctx, gitcmd.Interactive),
+		repoRoot,
+		[]string{"check-ignore", "-z", "--stdin"},
+		func(cmd *exec.Cmd) {
+			cmd.Stdin = &stdin
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+		},
+	)
+	if err != nil {
+		// Exit code 1 means none of the paths are ignored; any other error
+		// fails closed so unprobed directories remain bounded.
+		return nil
+	}
+	if stdout.Len() == 0 {
+		return nil
+	}
+	ignored := make(map[string]bool)
+	for _, raw := range strings.Split(stdout.String(), "\x00") {
+		if raw == "" {
+			continue
+		}
+		ignored[raw] = true
+		ignored[strings.TrimSuffix(raw, "/")] = true
+	}
+	return ignored
+}
+
+func ancestorRelDirs(rootRel, curRel string) []string {
+	if curRel == "" || curRel == rootRel {
+		return nil
+	}
+	prefix := rootRel + "/"
+	if !strings.HasPrefix(curRel, prefix) {
+		return nil
+	}
+	parts := strings.Split(strings.TrimPrefix(curRel, prefix), "/")
+	out := make([]string, 0, len(parts))
+	acc := rootRel
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		acc = acc + "/" + part
+		out = append(out, acc)
+	}
+	return out
+}
+
+func relPathInSubtree(rel, prefix string) bool {
+	return rel == prefix || strings.HasPrefix(rel, prefix+"/")
+}
+
+type scannedDirRecord struct {
+	dir   string
+	count int
+}
+
+// isSmallUntrackedDir performs a bounded BFS over rootRel (repo-relative slash
+// path under repoRoot) to decide whether a collapsed untracked directory is
+// small enough to expand with git ls-files. Symlinks and nested .git
+// directories are skipped. On budget overflow, it lazily queries
+// `git check-ignore` on seen subdirectories (or files) so gitignored subtrees
+// such as node_modules/ inside a new folder are pruned and refunded without
+// walking large unignored trees.
+func isSmallUntrackedDir(ctx context.Context, repoRoot, rootRel string, maxFiles int, totalScanBudget, totalIgnoreChecks *int) (observedFiles int, small bool) {
 	if maxFiles <= 0 || totalScanBudget == nil || *totalScanBudget <= 0 {
 		return 0, false
 	}
-	queue := []string{rootDir}
+	queue := []string{rootRel}
 	dirEntriesScanned := 0
+	dirIgnoreChecks := 0
+	var countedFiles []string
+	var scannedRecords []scannedDirRecord
+	ignoredDirs := make(map[string]bool)
+	checkedNonIgnored := make(map[string]bool)
+
+	isIgnored := func(rel string) bool {
+		for ign := range ignoredDirs {
+			if relPathInSubtree(rel, ign) {
+				return true
+			}
+		}
+		return false
+	}
+
+	pruneIgnoredDirs := func(curRel string) bool {
+		if dirIgnoreChecks >= maxUntrackedDirIgnoreChecks || totalIgnoreChecks == nil || *totalIgnoreChecks <= 0 {
+			return false
+		}
+		seenCand := make(map[string]bool)
+		var candidates []string
+		addAncestors := func(rel string) {
+			for _, anc := range ancestorRelDirs(rootRel, rel) {
+				if seenCand[anc] || checkedNonIgnored[anc] || isIgnored(anc) {
+					continue
+				}
+				seenCand[anc] = true
+				candidates = append(candidates, anc)
+			}
+		}
+		addAncestors(curRel)
+		for _, rec := range scannedRecords {
+			addAncestors(rec.dir)
+		}
+		for _, q := range queue {
+			addAncestors(q)
+		}
+		if len(candidates) == 0 {
+			return false
+		}
+		query := make([]string, len(candidates))
+		for i, c := range candidates {
+			query[i] = c + "/"
+		}
+		dirIgnoreChecks++
+		*totalIgnoreChecks--
+		ignored := gitCheckIgnored(ctx, repoRoot, query)
+		var newlyIgnored []string
+		for _, c := range candidates {
+			if ignored[c] || ignored[c+"/"] {
+				if !isIgnored(c) {
+					ignoredDirs[c] = true
+					newlyIgnored = append(newlyIgnored, c)
+				}
+			} else {
+				checkedNonIgnored[c] = true
+			}
+		}
+		if len(newlyIgnored) == 0 {
+			return false
+		}
+		// Purge queued descendants, counted files, and refunded scan entries
+		// belonging to any newly pruned ignored subtree.
+		keptQueue := queue[:0]
+		for _, q := range queue {
+			if !isIgnored(q) {
+				keptQueue = append(keptQueue, q)
+			}
+		}
+		queue = keptQueue
+
+		keptFiles := countedFiles[:0]
+		for _, f := range countedFiles {
+			if !isIgnored(f) {
+				keptFiles = append(keptFiles, f)
+			}
+		}
+		countedFiles = keptFiles
+
+		keptRecords := scannedRecords[:0]
+		for _, rec := range scannedRecords {
+			if isIgnored(rec.dir) {
+				dirEntriesScanned -= rec.count
+				*totalScanBudget += rec.count
+				continue
+			}
+			keptRecords = append(keptRecords, rec)
+		}
+		scannedRecords = keptRecords
+		if dirEntriesScanned < 0 {
+			dirEntriesScanned = 0
+		}
+		return true
+	}
+
+	pruneIgnoredFiles := func() bool {
+		if dirIgnoreChecks >= maxUntrackedDirIgnoreChecks || totalIgnoreChecks == nil || *totalIgnoreChecks <= 0 {
+			return false
+		}
+		var query []string
+		for _, f := range countedFiles {
+			if !checkedNonIgnored[f] && !isIgnored(f) {
+				query = append(query, f)
+			}
+		}
+		if len(query) == 0 {
+			return false
+		}
+		dirIgnoreChecks++
+		*totalIgnoreChecks--
+		ignored := gitCheckIgnored(ctx, repoRoot, query)
+		removed := 0
+		keptFiles := countedFiles[:0]
+		for _, f := range countedFiles {
+			if ignored[f] {
+				removed++
+				continue
+			}
+			checkedNonIgnored[f] = true
+			keptFiles = append(keptFiles, f)
+		}
+		countedFiles = keptFiles
+		return removed > 0
+	}
+
 	for len(queue) > 0 {
 		if ctx.Err() != nil {
-			return observedFiles, false
+			return len(countedFiles), false
+		}
+		curRel := queue[0]
+		queue = queue[1:]
+		if isIgnored(curRel) {
+			continue
 		}
 		rem := min(maxUntrackedDirScanEntries-dirEntriesScanned, *totalScanBudget)
 		if rem <= 0 {
-			return max(1, observedFiles), false
+			if !pruneIgnoredDirs(curRel) {
+				return max(1, len(countedFiles)), false
+			}
+			if isIgnored(curRel) {
+				continue
+			}
+			rem = min(maxUntrackedDirScanEntries-dirEntriesScanned, *totalScanBudget)
+			if rem <= 0 {
+				return max(1, len(countedFiles)), false
+			}
 		}
-		dir := queue[0]
-		queue = queue[1:]
-		entries, more, err := readDirBounded(dir, rem)
+		osDir := filepath.Join(repoRoot, filepath.FromSlash(curRel))
+		entries, more, err := readDirBounded(osDir, rem)
 		if err != nil {
-			return observedFiles, false
+			return len(countedFiles), false
 		}
 		if more {
-			*totalScanBudget -= rem
-			return max(1, observedFiles), false
+			if !pruneIgnoredDirs(curRel) {
+				*totalScanBudget -= rem
+				return max(1, len(countedFiles)), false
+			}
+			if isIgnored(curRel) {
+				continue
+			}
+			rem2 := min(maxUntrackedDirScanEntries-dirEntriesScanned, *totalScanBudget)
+			if rem2 <= rem {
+				*totalScanBudget -= rem
+				return max(1, len(countedFiles)), false
+			}
+			entries, more, err = readDirBounded(osDir, rem2)
+			if err != nil {
+				return len(countedFiles), false
+			}
+			if more {
+				*totalScanBudget -= rem2
+				return max(1, len(countedFiles)), false
+			}
 		}
+		dirEntriesScanned += len(entries)
+		*totalScanBudget -= len(entries)
+		scannedRecords = append(scannedRecords, scannedDirRecord{dir: curRel, count: len(entries)})
 		for _, entry := range entries {
-			dirEntriesScanned++
-			*totalScanBudget--
 			name := entry.Name()
 			if name == ".git" || entry.Type()&os.ModeSymlink != 0 {
 				continue
 			}
-			if entry.IsDir() {
-				queue = append(queue, filepath.Join(dir, name))
+			childRel := path.Join(curRel, name)
+			if isIgnored(childRel) {
 				continue
 			}
-			observedFiles++
-			if observedFiles > maxFiles {
-				return observedFiles, false
+			if entry.IsDir() {
+				queue = append(queue, childRel)
+				continue
+			}
+			countedFiles = append(countedFiles, childRel)
+		}
+		if len(countedFiles) > maxFiles {
+			pruneIgnoredDirs(curRel)
+			if len(countedFiles) > maxFiles {
+				pruneIgnoredFiles()
+			}
+			if len(countedFiles) > maxFiles {
+				return len(countedFiles), false
 			}
 		}
 	}
-	return observedFiles, true
+	return len(countedFiles), true
 }
 
 // MapGitWorktreeChangesContext maps tracked git diff changes and, for
@@ -289,7 +547,7 @@ func isSmallUntrackedDir(ctx context.Context, rootDir string, maxFiles int, tota
 // untracked files. Git enumerates with --directory --no-empty-directory so
 // large unignored trees (.venv/, target/, build/) stay collapsed without a full
 // tree walk; only small collapsed directories are expanded, and lists exceeding
-// MaxUntrackedWorktreeFiles set UntrackedTruncated and UntrackedTotal.
+// MaxUntrackedWorktreeFiles set UntrackedTruncated and UntrackedAtLeast.
 func MapGitWorktreeChangesContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix, scope, baseRef string) (*DiffResult, error) {
 	diff, err := MapGitDiffContext(ctx, g, repoRoot, repoPrefix, scope, baseRef)
 	if err != nil || scope == "staged" || scope == "compare" {
@@ -357,32 +615,33 @@ func MapGitWorktreeChangesContext(ctx context.Context, g graph.Reader, repoRoot,
 	sort.Strings(collapsedDirs)
 
 	var kept []string
-	untrackedTotal := len(directFiles)
+	untrackedAtLeast := len(directFiles)
 	if len(directFiles) > MaxUntrackedWorktreeFiles {
 		kept = append(kept, directFiles[:MaxUntrackedWorktreeFiles]...)
 		diff.UntrackedTruncated = true
-		untrackedTotal += len(collapsedDirs)
+		untrackedAtLeast += len(collapsedDirs)
 	} else {
 		kept = append(kept, directFiles...)
 		if len(collapsedDirs) > 0 {
 			remaining := MaxUntrackedWorktreeFiles - len(kept)
 			if remaining <= 0 {
 				diff.UntrackedTruncated = true
-				untrackedTotal += len(collapsedDirs)
+				untrackedAtLeast += len(collapsedDirs)
 			} else {
 				probeBudget := remaining
 				scanBudget := maxUntrackedTotalDirScanEntries
+				ignoreCheckBudget := maxUntrackedTotalIgnoreChecks
 				var smallDirs []string
 				for _, dir := range collapsedDirs {
 					if probeBudget <= 0 || scanBudget <= 0 {
 						diff.UntrackedTruncated = true
-						untrackedTotal++
+						untrackedAtLeast++
 						continue
 					}
-					obs, small := isSmallUntrackedDir(gitCtx, filepath.Join(repoRoot, filepath.FromSlash(dir)), probeBudget, &scanBudget)
+					obs, small := isSmallUntrackedDir(gitCtx, repoRoot, dir, probeBudget, &scanBudget, &ignoreCheckBudget)
 					if !small {
 						diff.UntrackedTruncated = true
-						untrackedTotal += max(1, obs)
+						untrackedAtLeast += max(1, obs)
 						continue
 					}
 					smallDirs = append(smallDirs, dir+"/")
@@ -409,7 +668,7 @@ func MapGitWorktreeChangesContext(ctx context.Context, g graph.Reader, repoRoot,
 						expanded = append(expanded, clean)
 					}
 					sort.Strings(expanded)
-					untrackedTotal += len(expanded)
+					untrackedAtLeast += len(expanded)
 					room := MaxUntrackedWorktreeFiles - len(kept)
 					if len(expanded) > room {
 						kept = append(kept, expanded[:room]...)
@@ -422,7 +681,7 @@ func MapGitWorktreeChangesContext(ctx context.Context, g graph.Reader, repoRoot,
 		}
 	}
 	if diff.UntrackedTruncated {
-		diff.UntrackedTotal = untrackedTotal
+		diff.UntrackedAtLeast = untrackedAtLeast
 	}
 	if len(kept) == 0 {
 		return diff, nil
@@ -485,7 +744,7 @@ func JoinDiffSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix stri
 	}
 	if err == nil && res != nil {
 		res.UntrackedTruncated = diff.UntrackedTruncated
-		res.UntrackedTotal = diff.UntrackedTotal
+		res.UntrackedAtLeast = diff.UntrackedAtLeast
 	}
 	return res, err
 }

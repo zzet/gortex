@@ -1064,9 +1064,9 @@ func TestMapGitWorktreeChangesUntrackedCapAndDirectoryCollapse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !largeRes.UntrackedTruncated || largeRes.UntrackedTotal <= len(largeRes.ChangedFiles) {
-		t.Fatalf("expected truncation for large unignored dir: truncated=%v total=%d files=%v",
-			largeRes.UntrackedTruncated, largeRes.UntrackedTotal, largeRes.ChangedFiles)
+	if !largeRes.UntrackedTruncated || largeRes.UntrackedAtLeast <= len(largeRes.ChangedFiles) {
+		t.Fatalf("expected truncation for large unignored dir: truncated=%v at_least=%d files=%v",
+			largeRes.UntrackedTruncated, largeRes.UntrackedAtLeast, largeRes.ChangedFiles)
 	}
 	for _, f := range largeRes.ChangedFiles {
 		if strings.HasPrefix(f, "unignored_venv/") {
@@ -1080,15 +1080,15 @@ func TestMapGitWorktreeChangesUntrackedCapAndDirectoryCollapse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !joined.UntrackedTruncated || joined.UntrackedTotal != largeRes.UntrackedTotal {
+	if !joined.UntrackedTruncated || joined.UntrackedAtLeast != largeRes.UntrackedAtLeast {
 		t.Fatalf("JoinDiffSymbolsContext lost truncation metadata: got (%v, %d), want (%v, %d)",
-			joined.UntrackedTruncated, joined.UntrackedTotal, largeRes.UntrackedTruncated, largeRes.UntrackedTotal)
+			joined.UntrackedTruncated, joined.UntrackedAtLeast, largeRes.UntrackedTruncated, largeRes.UntrackedAtLeast)
 	}
 	if len(joined.ChangedSymbols) != 1 || !joined.ChangedSymbols[0].Untracked {
 		t.Fatalf("expected 1 Untracked ChangedSymbol, got %+v", joined.ChangedSymbols)
 	}
 
-	// Direct loose untracked files above MaxUntrackedWorktreeFiles are capped with exact total.
+	// Direct loose untracked files above MaxUntrackedWorktreeFiles are capped with exact lower bound.
 	if err := os.RemoveAll(filepath.Join(dir, "unignored_venv")); err != nil {
 		t.Fatal(err)
 	}
@@ -1108,13 +1108,71 @@ func TestMapGitWorktreeChangesUntrackedCapAndDirectoryCollapse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cappedRes.UntrackedTruncated || cappedRes.UntrackedTotal != looseTotal {
-		t.Fatalf("capped loose files: truncated=%v total=%d, want true/%d",
-			cappedRes.UntrackedTruncated, cappedRes.UntrackedTotal, looseTotal)
+	if !cappedRes.UntrackedTruncated || cappedRes.UntrackedAtLeast != looseTotal {
+		t.Fatalf("capped loose files: truncated=%v at_least=%d, want true/%d",
+			cappedRes.UntrackedTruncated, cappedRes.UntrackedAtLeast, looseTotal)
 	}
 	if len(cappedRes.ChangedFiles) != MaxUntrackedWorktreeFiles || len(cappedRes.FileChanges) != MaxUntrackedWorktreeFiles {
 		t.Fatalf("capped counts = files:%d changes:%d, want %d",
 			len(cappedRes.ChangedFiles), len(cappedRes.FileChanges), MaxUntrackedWorktreeFiles)
+	}
+}
+
+func TestMapGitWorktreeChangesNewFolderWithIgnoredNodeModules(t *testing.T) {
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("node_modules/\n*.log\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tracked.ts"), []byte("export const tracked = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".gitignore", "tracked.ts")
+	runGit("commit", "-m", "init")
+
+	// New untracked folder containing real source files plus a large gitignored
+	// node_modules/ tree (nested packages exceeding the raw 64-entry scan limit).
+	srcDir := filepath.Join(dir, "newfeat", "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "feature.ts"), []byte("export const feature = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "feature.spec.ts"), []byte("export const test = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, pkg := range []string{"pkg_a", "pkg_b", "pkg_c"} {
+		nmDir := filepath.Join(dir, "newfeat", "node_modules", pkg)
+		if err := os.MkdirAll(nmDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 40; i++ {
+			if err := os.WriteFile(filepath.Join(nmDir, fmt.Sprintf("f_%02d.js", i)), []byte("module.exports = 1;\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	res, err := MapGitWorktreeChangesContext(context.Background(), nil, dir, "", "unstaged", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.UntrackedTruncated {
+		t.Fatalf("new folder with ignored node_modules must not truncate: %+v", res)
+	}
+	want := []string{"newfeat/src/feature.spec.ts", "newfeat/src/feature.ts"}
+	if !reflect.DeepEqual(res.ChangedFiles, want) {
+		t.Fatalf("ChangedFiles = %v, want %v", res.ChangedFiles, want)
 	}
 }
 

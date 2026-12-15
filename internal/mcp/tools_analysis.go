@@ -336,15 +336,46 @@ func uniqueRepoPrefixesFromSteps(steps []analysis.Step) []string {
 // not report rather than concluding the working tree is clean.
 const detectUnobservedNote = "ignored files are not observed; staged and compare scopes read tracked git diff entries only"
 
-// detectEmptySymbolSummary distinguishes the two causes of an empty symbol set.
+// detectEmptySymbolSummary distinguishes the causes of an empty symbol set.
 // Files that carry no indexed symbol — docs, manifests, fixtures — and files
-// deleted or moved wholesale are real changes with a real blast radius, and
-// reporting them with the same sentence as a clean tree hides them.
-func detectEmptySymbolSummary(changedFiles int) string {
+// deleted or moved wholesale are real changes with a real blast radius, and a
+// collapsed untracked directory means untracked content exists even when zero
+// paths were expanded into changed_files.
+func detectEmptySymbolSummary(changedFiles int, untrackedTruncated bool) string {
 	if changedFiles == 0 {
+		if untrackedTruncated {
+			return "untracked content present (truncated/collapsed — see untracked_truncated)"
+		}
 		return "no changes detected"
 	}
 	return fmt.Sprintf("%d changed file(s), none mapping to indexed symbols — see changed_files and file_changes", changedFiles)
+}
+
+// detectFreshnessKeys returns the graph file keys that relation freshness
+// waits must cover for diff. It mirrors ChangedFiles (including both the old
+// and new paths of a tracked rename) while excluding untracked paths, which
+// are not part of tracked-commit publication and are projected on demand.
+func detectFreshnessKeys(repoPrefix string, diff *analysis.DiffResult) []string {
+	if diff == nil || len(diff.ChangedFiles) == 0 {
+		return nil
+	}
+	var untracked map[string]bool
+	for _, fc := range diff.FileChanges {
+		if fc.Untracked && fc.Path != "" {
+			if untracked == nil {
+				untracked = make(map[string]bool)
+			}
+			untracked[fc.Path] = true
+		}
+	}
+	keys := make([]string, 0, len(diff.ChangedFiles))
+	for _, file := range diff.ChangedFiles {
+		if untracked[file] {
+			continue
+		}
+		keys = append(keys, analysis.GraphKey(repoPrefix, file, analysis.RepoRelativePath))
+	}
+	return keys
 }
 
 func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -397,16 +428,9 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		if err != nil {
 			return detectDiffError(err, repoRoot), nil
 		}
-		// Keep untracked paths out of relation-freshness wait keys: untracked
-		// files are not part of tracked-commit publication and are projected
-		// on demand below within a bounded budget.
-		keys = make([]string, 0, len(files.FileChanges))
-		for _, fc := range files.FileChanges {
-			if fc.Untracked || fc.Path == "" {
-				continue
-			}
-			keys = append(keys, analysis.GraphKey(repoPrefix, fc.Path, analysis.RepoRelativePath))
-		}
+		// Keep untracked paths out of relation-freshness wait keys while
+		// preserving every tracked path (including both sides of a rename).
+		keys = detectFreshnessKeys(repoPrefix, files)
 		deadline = relationWaitDeadline(ctx, freshness)
 		if len(keys) > 0 {
 			label = s.awaitRelationFreshness(ctx, nil, keys, deadline)
@@ -480,7 +504,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	applyUntrackedTruncation := func(result map[string]any) map[string]any {
 		if diff != nil && diff.UntrackedTruncated {
 			result["untracked_truncated"] = true
-			result["untracked_total"] = diff.UntrackedTotal
+			result["untracked_at_least"] = diff.UntrackedAtLeast
 		}
 		return result
 	}
@@ -502,7 +526,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 			// An empty symbol set has two very different causes, and calling
 			// both of them "no changes" is what makes a delete-only or
 			// docs-only change look like a clean tree.
-			"summary": detectEmptySymbolSummary(len(changedFiles)),
+			"summary": detectEmptySymbolSummary(len(changedFiles), diff.UntrackedTruncated),
 			"note":    detectUnobservedNote,
 			// Echo the resolved scope so a caller can name the tree it got
 			// answered about. diffRepoScope prefers an explicit selector, then
