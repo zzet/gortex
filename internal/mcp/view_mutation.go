@@ -84,10 +84,18 @@ func (s *Server) prepareRoutedViewMutation(
 	// Concurrent disk motion can leave the same coherent route awaiting its
 	// publication; it needs the same pre-read recomposition. Target-content
 	// guards are evaluated only after admission against the reselected view.
-	// A route or disk that keeps moving is refused as before, and a HEAD
-	// change is refused by the lease's own pre-write sample.
-	for attempt := 0; attempt < 2 && (errors.Is(err, indexer.ErrCheckoutMutationRouteMoved) || errors.Is(err, indexer.ErrCheckoutMutationDiskMoved)); attempt++ {
+	// A route moved by a commit layer or base still publishing can outlast
+	// both: right after startup the base lands a few hundred milliseconds
+	// after the route, and a refresh that ran before it changes nothing. The
+	// third retry waits, bounded, for the checkout's route to pass admission's
+	// catalog checks again, then reselects. It runs also when the refresh
+	// could not complete. A route or disk that keeps moving is refused as
+	// before, and a HEAD change is refused by the lease's own pre-write sample.
+	for attempt := 0; attempt < 3 && (errors.Is(err, indexer.ErrCheckoutMutationRouteMoved) || errors.Is(err, indexer.ErrCheckoutMutationDiskMoved)); attempt++ {
 		if attempt == 1 && !s.awaitRouteRecomposition(ctx, view) {
+			attempt++ // A moved route may still settle; disk motion stops below.
+		}
+		if attempt == 2 && (!errors.Is(err, indexer.ErrCheckoutMutationRouteMoved) || !s.lifecycle.AwaitCheckoutRouteSettled(ctx, view.rider.CheckoutID)) {
 			break
 		}
 		reselected, retryErr := s.reselectMutationView(ctx, selector, policy, view)
@@ -144,7 +152,7 @@ func (s *Server) awaitRouteRecomposition(ctx context.Context, view *requestView)
 	resumeIntent := suspendSourceMutationWriteIntent(ctx)
 	defer resumeIntent()
 	return awaitRouteRecompositionTickets(ctx, func(ctx context.Context) (*indexer.CheckoutRefreshTicket, error) {
-		return s.lifecycle.RequestCheckoutRefresh(ctx, view.rider.CheckoutID, view.viewRoot)
+		return s.lifecycle.RequestCheckoutRefresh(indexer.WithEditRefreshDemand(ctx), view.rider.CheckoutID, view.viewRoot)
 	})
 }
 

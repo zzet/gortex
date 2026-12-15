@@ -16,7 +16,7 @@ gortex gain [flags]          Forward-looking per-call USD savings projection fro
 gortex context [flags]       Generate portable context briefing for a task
 gortex savings [flags]       Token-savings dashboard (Today / Last 7 days / All time + USD avoided)
 gortex status [flags]        Show index status (per-repo and per-project in multi-repo mode)
-gortex repos [--json]        List every tracked repo with git head-commit SHA, last-indexed time, and a freshness flag (MISSING when the path is gone)
+gortex repos [--json]        List every tracked repo with git head-commit SHA, last-indexed time, and a freshness flag (MISSING when the path is gone; recovering, passes pending or recovery stopped while interrupted work is outstanding, listed under work_outstanding in --json)
 gortex repos <sub>           families / explain-view / forget / reconcile / set-primary — worktree and checkout administration (see worktrees.md)
 gortex track <path>          Add a repository to the tracked workspace
 gortex untrack <path>        Remove a repository from the tracked workspace
@@ -52,15 +52,13 @@ gortex daemon start --detach --http-addr 127.0.0.1:7411 --log-level debug
                                     # --detach forwards every other flag to the background process,
                                     # so a detached start behaves like the same command without it
 gortex daemon status                # PID, uptime, memory, tracked repos, sessions, server roster, search backend, warmup + enrichment progress
-                                    # Answers while a track / reload / enrichment holds the daemon: the repo
-                                    # table is then the last one computed and the heading says so
-                                    # ("cached 45s ago — a track/reload is in progress"). Everything else —
-                                    # readiness, runtime, the view census — is live either way.
+                                    # Answers while a track / reload / enrichment holds the daemon, with live
+                                    # per-repo counts: the repo table is built without the controller lock.
 gortex daemon status --exact        # recount nodes/edges from the store instead of reading the counters the
                                     # indexer maintains, and repair any that have drifted. Proportional to the
                                     # whole corpus — tens of seconds on a large store — so it waits without a
-                                    # timeout, and waits for the busy daemon rather than serving the cached
-                                    # table. Routine status never scans.
+                                    # timeout, and waits for the busy daemon rather than serving a cached
+                                    # answer. Routine status never scans.
 gortex daemon stop                  # graceful shutdown; the graph store is already on disk
 gortex daemon restart               # stop + start
 gortex daemon reload                # re-read the global config AND every tracked repo's .gortex.yaml, pick up new/removed repos
@@ -178,7 +176,8 @@ gortex init --lsp-build-trust project   # turn build-running language servers on
 # `--no-daemon` is deprecated and does not bypass the opt-in.
 gortex mcp --index /path/to/repo --watch
 
-# Require the shared daemon even when embedded fallback is globally allowed.
+# Never use the embedded server, even when it is globally allowed; answer the
+# host until a daemon connects.
 gortex mcp --proxy
 ```
 

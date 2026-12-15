@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -114,11 +115,22 @@ func TestProcessIdentityRefusesUnknownAndChangedIncarnations(t *testing.T) {
 	if err := wait(); err != nil {
 		t.Fatalf("owned child did not exit normally: %v", err)
 	}
+	requireWaitedChildExited(t, child)
+}
+
+func requireWaitedChildExited(t *testing.T, child ProcessIdentity) {
+	t.Helper()
+	running, err := child.Running()
+	// Windows can still report the same creation time after Wait while
+	// another process handle is open. Running also checks the exit code.
+	if runtime.GOOS == "windows" && err == nil && !running {
+		return
+	}
+	if running || !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("reaped child must have explicit exited evidence: running=%v error=%v", running, err)
+	}
 	if same, _ := child.Matches(); same {
 		t.Fatal("reaped child still matches its captured identity")
-	}
-	if running, err := child.Running(); running || !errors.Is(err, os.ErrProcessDone) {
-		t.Fatalf("reaped child must have explicit exited evidence: running=%v error=%v", running, err)
 	}
 }
 
@@ -126,6 +138,19 @@ func TestProcessIdentitySignalsOnlyItsActualOwnedChild(t *testing.T) {
 	unrelated, closeUnrelated, waitUnrelated := identityChild(t)
 	for _, force := range []bool{false, true} {
 		child, _, wait := identityChild(t)
+		if runtime.GOOS == "windows" && force {
+			// Model a second observer keeping the process object alive past
+			// Wait. Leave the other iteration without an extra handle.
+			observer, err := os.FindProcess(child.PID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := observer.Release(); err != nil {
+					t.Error(err)
+				}
+			})
+		}
 		var err error
 		if force {
 			err = child.Kill()
@@ -138,11 +163,9 @@ func TestProcessIdentitySignalsOnlyItsActualOwnedChild(t *testing.T) {
 		if err := wait(); err == nil {
 			t.Fatal("terminated child unexpectedly exited successfully")
 		}
-		if same, _ := child.Matches(); same {
-			t.Fatal("signaled child was not actually reaped")
-		}
-		if same, err := unrelated.Matches(); err != nil || !same {
-			t.Fatalf("unrelated child changed: match=%v error=%v", same, err)
+		requireWaitedChildExited(t, child)
+		if running, err := unrelated.Running(); err != nil || !running {
+			t.Fatalf("unrelated child no longer running: running=%v error=%v", running, err)
 		}
 	}
 	if err := closeUnrelated(); err != nil {

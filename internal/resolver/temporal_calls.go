@@ -1748,7 +1748,16 @@ func buildConstDerefMap(g graph.Store, names []string) map[string]string {
 	// Ingesting them lets a Java invoker const-ref dispatch
 	// (`invoker.invokeAsync(Constants.X, …)`) deref X cross-language to the
 	// registered Go workflow / activity.
-	javaFieldVals := map[string]string{}
+	//
+	// Every value seen for a name is kept: a name declared with different
+	// values is ambiguous and ingest drops it, independent of visit order.
+	javaFieldVals := map[string]map[string]struct{}{}
+	addJavaVal := func(name, v string) {
+		if javaFieldVals[name] == nil {
+			javaFieldVals[name] = map[string]struct{}{}
+		}
+		javaFieldVals[name][v] = struct{}{}
+	}
 	resolveNames := func(want map[string]struct{}) {
 		uniq := make([]string, 0, len(want))
 		for n := range want {
@@ -1775,12 +1784,12 @@ func buildConstDerefMap(g graph.Store, names []string) map[string]string {
 					// derefs cross-language, just like the KindField case below.
 					if n.Language == "java" {
 						if v, ok := n.Meta["value"].(string); ok && v != "" {
-							javaFieldVals[name] = v
+							addJavaVal(name, v)
 						}
 					}
 				case n.Kind == graph.KindField && n.Language == "java":
 					if v, ok := n.Meta["value"].(string); ok && v != "" {
-						javaFieldVals[name] = v
+						addJavaVal(name, v)
 					}
 				}
 			}
@@ -1835,8 +1844,10 @@ func buildConstDerefMap(g graph.Store, names []string) map[string]string {
 	}
 	// Java string-constant fields share the SAME dereference index, with the
 	// same workspace-wide ambiguity rule as Go string constants.
-	for name, v := range javaFieldVals {
-		ingest(name, v)
+	for name, vals := range javaFieldVals {
+		for v := range vals {
+			ingest(name, v)
+		}
 	}
 
 	// Collapse alias chains against the literal map. A name's value joins its

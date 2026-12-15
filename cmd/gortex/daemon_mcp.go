@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -51,6 +52,17 @@ type mcpDispatcher struct {
 	// ready. Instructions cannot be refreshed after initialize; the message is
 	// the only in-session signal. Cleared on notify and in SessionEnded.
 	loadingSessions sync.Map
+}
+
+// cwdAdmissionState is the complete result of the shared MCP/REST cwd gate.
+// The response, when non-nil, is a JSON-RPC frame so the MCP path can return it
+// directly and the REST adapter can translate its transport envelope.
+type cwdAdmissionState struct {
+	admissionErr       error
+	pending            *repoPendingAdmission
+	terminalFamilyLoad []indexer.RepoLoad
+	untracked          bool
+	response           []byte
 }
 
 func newMCPDispatcher(srv *gortexmcp.Server, mi *indexer.MultiIndexer, logger *zap.Logger) *mcpDispatcher {
@@ -136,32 +148,14 @@ func (d *mcpDispatcher) Dispatch(ctx context.Context, sess *daemon.Session, fram
 	case daemon.RoleHook:
 		ctx = gortexmcp.WithHookRole(ctx)
 	}
-	reachable, admissionErr := d.cwdReachableChecked(ctx, cwd)
-	// A configured repository the registry does not hold yet is neither
-	// tracked nor untracked: it is loading, or its load ended without
-	// registering it. It gets its own answers below, never the untracked
-	// "run gortex track" ones.
-	var pending *repoPendingAdmission
-	if errors.As(admissionErr, &pending) {
-		admissionErr = nil
+	admission := d.admitCWD(ctx, sess, cwd, frame)
+	if admission.response != nil {
+		return admission.response, nil
 	}
-	var terminalFamilyLoad []indexer.RepoLoad
-	if pending != nil && pending.load.State.Unavailable() && agents.PendingAutomaticCheckout(cwd, d.familyRoots()) {
-		terminalFamilyLoad = []indexer.RepoLoad{pending.load}
-		pending = nil // still unadmitted; only the guidance/refusal classification changes
-	}
-	untracked := cwd != "" && !reachable && admissionErr == nil && pending == nil
-	if admissionErr != nil && !checkoutAdmissionMetadataMethod(peekFrameMethod(frame)) {
-		return checkoutAdmissionError(cwd, frame, admissionErr), nil
-	}
-	if cwd != "" && !reachable && admissionErr == nil && d.bootstrapTracksOwnFamilyRoot(cwd, frame) {
-		return d.familyDiscoveryRefusal(cwd, frame, "family_member"), nil
-	}
-	if pending != nil {
-		if refused := d.pendingRepoRefusal(sess, frame, pending); refused != nil {
-			return refused, nil
-		}
-	}
+	admissionErr := admission.admissionErr
+	pending := admission.pending
+	terminalFamilyLoad := admission.terminalFamilyLoad
+	untracked := admission.untracked
 	if untracked {
 		d.logUncoveredCWDOnce(sess)
 	}
@@ -269,6 +263,106 @@ func (d *mcpDispatcher) Dispatch(ctx context.Context, sess *daemon.Session, fram
 		d.notePendingRepoSession(sess, peekFrameMethod(frame), pending.load)
 	}
 	return out, nil
+}
+
+// admitCWD classifies one request before either transport can route or touch a
+// store. Both MCP and REST call this method so bootstrap exceptions and the
+// loading, checkout-family, admission-error and untracked refusal classes stay
+// identical.
+func (d *mcpDispatcher) admitCWD(ctx context.Context, sess *daemon.Session, cwd string, frame []byte) cwdAdmissionState {
+	reachable, admissionErr := d.cwdReachableChecked(ctx, cwd)
+	// A configured repository the registry does not hold yet is neither
+	// tracked nor untracked: it is loading, or its load ended without
+	// registering it. It gets its own answers below, never the untracked
+	// "run gortex track" ones.
+	var pending *repoPendingAdmission
+	if errors.As(admissionErr, &pending) {
+		admissionErr = nil
+	}
+	var terminalFamilyLoad []indexer.RepoLoad
+	if pending != nil && pending.load.State.Unavailable() && agents.PendingAutomaticCheckout(cwd, d.familyRoots()) {
+		terminalFamilyLoad = []indexer.RepoLoad{pending.load}
+		pending = nil // still unadmitted; only the guidance/refusal classification changes
+	}
+	untracked := cwd != "" && !reachable && admissionErr == nil && pending == nil
+	state := cwdAdmissionState{
+		admissionErr:       admissionErr,
+		pending:            pending,
+		terminalFamilyLoad: terminalFamilyLoad,
+		untracked:          untracked,
+	}
+	if admissionErr != nil && !checkoutAdmissionMetadataMethod(peekFrameMethod(frame)) {
+		state.response = checkoutAdmissionError(cwd, frame, admissionErr)
+		return state
+	}
+	if cwd != "" && !reachable && admissionErr == nil && d.bootstrapTracksOwnFamilyRoot(cwd, frame) {
+		state.response = d.familyDiscoveryRefusal(cwd, frame, "family_member")
+		return state
+	}
+	if pending != nil {
+		if response := d.pendingRepoRefusal(sess, frame, pending); response != nil {
+			state.response = response
+			return state
+		}
+	}
+	if untracked && peekFrameMethod(frame) == "tools/call" && !untrackedBootstrapCall(frame) {
+		state.response = d.notTrackedError(sess, frame)
+	}
+	return state
+}
+
+// restCWDAdmission adapts the shared JSON-RPC admission result to the legacy
+// REST response shape. A successful loading-only response (currently
+// index_health) keeps its normal 200 result; refusals become StructuredError.
+func (d *mcpDispatcher) restCWDAdmission(ctx context.Context, cwd, toolName string, arguments map[string]any) (int, []byte, bool) {
+	frame, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      toolName,
+			"arguments": arguments,
+		},
+	})
+	if err != nil {
+		return 0, nil, false
+	}
+	state := d.admitCWD(ctx, &daemon.Session{CWD: cwd}, cwd, frame)
+	if state.response == nil {
+		return 0, nil, false
+	}
+	var envelope struct {
+		Result json.RawMessage `json:"result"`
+		Error  *struct {
+			Message string         `json:"message"`
+			Data    map[string]any `json:"data"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(state.response, &envelope) != nil {
+		return 0, nil, false
+	}
+	if envelope.Error == nil {
+		return http.StatusOK, envelope.Result, true
+	}
+	data := envelope.Error.Data
+	code := gortexmcp.ErrorCode(fmt.Sprint(data["error_code"]))
+	retriable, _ := data["retryable"].(bool)
+	delete(data, "error_code")
+	delete(data, "retryable")
+	body, marshalErr := json.Marshal(gortexmcp.StructuredError{
+		ErrorCode: code,
+		Message:   envelope.Error.Message,
+		Retriable: retriable,
+		Data:      data,
+	})
+	if marshalErr != nil {
+		return 0, nil, false
+	}
+	status := http.StatusServiceUnavailable
+	if code == gortexmcp.ErrCodeRepoNotTracked {
+		status = http.StatusBadRequest
+	}
+	return status, body, true
 }
 
 // peekFrameClientCWD returns the client's current working directory from a
@@ -905,20 +999,18 @@ func (d *mcpDispatcher) notTrackedError(sess *daemon.Session, inbound []byte) []
 	}
 	_ = json.Unmarshal(inbound, &peek)
 
-	// Tool arguments cannot change session admission. Point callers to an
-	// explicit listing instead of enumerating unrelated repositories per error.
-	const recovery = "Use `gortex repos` to list tracked repositories, then reconnect MCP with its working directory inside the intended repository."
+	refusal := gortexmcp.RepoNotTrackedError(cwd)
+	data := map[string]any{"error_code": string(refusal.ErrorCode)}
+	for key, value := range refusal.Data {
+		data[key] = value
+	}
 	resp := map[string]any{
 		"jsonrpc": "2.0",
 		"id":      peek.ID,
 		"error": map[string]any{
 			"code":    -32000,
-			"message": fmt.Sprintf("repository not tracked: %s. %s", cwd, recovery),
-			"data": map[string]any{
-				"error_code": "repo_not_tracked",
-				"path":       cwd,
-				"suggestion": fmt.Sprintf("%s Alternatively, run `gortex track %s` to include this repo in the shared graph.", recovery, cwd),
-			},
+			"message": refusal.Message,
+			"data":    data,
 		},
 	}
 	out, _ := json.Marshal(resp)

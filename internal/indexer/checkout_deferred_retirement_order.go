@@ -2,7 +2,6 @@ package indexer
 
 import (
 	"context"
-	"sort"
 	"time"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -28,6 +27,9 @@ import (
 //     smallest recorded payload first, newest first among equals;
 //  4. the lifecycle cursor.
 //
+// One choice in four first offers a fenced last child with no counted graph
+// rows a chance to release its parent. The ordinary quantum must still prove
+// every population empty. The active cap and cursor always take precedence.
 // Every deferredRetirementCursorTurn-th choice, and the first choice after a
 // generation used up its cap, is the cursor's instead, so neither one large
 // generation nor a stream of small new ones can starve the rest.
@@ -35,6 +37,7 @@ import (
 const (
 	deferredRetirementActiveCap  = 30 * time.Second
 	deferredRetirementCursorTurn = 16
+	deferredRetirementFinishTurn = 4
 )
 
 // retirementShapes reads the candidates' shapes for one burst; nil when the
@@ -43,10 +46,32 @@ func (l *CheckoutLifecycle) retirementShapes(ctx context.Context, ordered []int6
 	if l.catalog == nil || len(ordered) == 0 {
 		return nil
 	}
+	// Between last-child choices an active generation already has priority.
+	// Reuse its immutable ranking hints for an unchanged queue, never its
+	// admission: every burst still takes the full retirement fence.
+	l.coordMu.Lock()
+	prior := l.deferredRetirementShapes
+	refresh := l.deferredRetirementActive == 0 || l.deferredRetirementPicks%deferredRetirementFinishTurn == 0
+	l.coordMu.Unlock()
+	if !refresh && len(prior) == len(ordered) {
+		same := true
+		for _, id := range ordered {
+			if _, ok := prior[id]; !ok {
+				same = false
+				break
+			}
+		}
+		if same {
+			return prior
+		}
+	}
 	shapes, err := l.catalog.RetirementCandidateShapes(ctx, ordered)
 	if err != nil {
 		return nil
 	}
+	l.coordMu.Lock()
+	l.deferredRetirementShapes = shapes
+	l.coordMu.Unlock()
 	return shapes
 }
 
@@ -61,6 +86,7 @@ func (l *CheckoutLifecycle) pickDeferredRetirement(
 	l.coordMu.Lock()
 	l.deferredRetirementPicks++
 	turn := l.deferredRetirementPicks%deferredRetirementCursorTurn == 0
+	finish := l.deferredRetirementPicks%deferredRetirementFinishTurn == 1
 	active, since := l.deferredRetirementActive, l.deferredRetirementActiveSince
 	capped := int64(0)
 	if active != 0 && now.Sub(since) >= deferredRetirementActiveCap {
@@ -69,9 +95,6 @@ func (l *CheckoutLifecycle) pickDeferredRetirement(
 		turn = true
 	}
 	l.coordMu.Unlock()
-	if active != 0 && !turn && containsGeneration(ordered, active) {
-		return active
-	}
 	if turn {
 		candidates := ordered
 		if capped != 0 && len(ordered) > 1 {
@@ -79,22 +102,31 @@ func (l *CheckoutLifecycle) pickDeferredRetirement(
 		}
 		return l.nextDeferredRetirement(candidates)
 	}
+	if finish {
+		for _, id := range ordered {
+			if shapes[id].FinishLastChild {
+				return id
+			}
+		}
+	}
+	if active != 0 && containsGeneration(ordered, active) {
+		return active
+	}
+	var leaf, smallest int64
 	for _, id := range ordered {
-		if shape, ok := shapes[id]; ok && shape.State == store_sqlite.ViewGenerationRetiring {
+		shape, ok := shapes[id]
+		if !ok {
+			continue
+		}
+		if shape.State == store_sqlite.ViewGenerationRetiring {
 			return id
 		}
-	}
-	leaves := make([]int64, 0, len(ordered))
-	for _, id := range ordered {
-		if shape, ok := shapes[id]; ok && !shape.HasChildren {
-			leaves = append(leaves, id)
+		if !shape.HasChildren && (leaf == 0 || shape.StorageBytes < smallest) {
+			leaf, smallest = id, shape.StorageBytes
 		}
 	}
-	if len(leaves) > 0 {
-		sort.SliceStable(leaves, func(i, j int) bool {
-			return shapes[leaves[i]].StorageBytes < shapes[leaves[j]].StorageBytes
-		})
-		return leaves[0]
+	if leaf != 0 {
+		return leaf
 	}
 	return l.nextDeferredRetirement(ordered)
 }
@@ -105,12 +137,14 @@ func (l *CheckoutLifecycle) pickDeferredRetirement(
 func (l *CheckoutLifecycle) noteDeferredRetirementServed(generationID int64, progressed, removed bool, now time.Time) {
 	l.coordMu.Lock()
 	defer l.coordMu.Unlock()
-	switch {
-	case progressed && !removed:
+	if progressed && !removed {
 		if l.deferredRetirementActive != generationID {
 			l.deferredRetirementActive, l.deferredRetirementActiveSince = generationID, now
 		}
-	case l.deferredRetirementActive == generationID:
+		return
+	}
+	l.deferredRetirementShapes = nil
+	if l.deferredRetirementActive == generationID {
 		l.deferredRetirementActive = 0
 	}
 }

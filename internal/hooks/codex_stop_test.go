@@ -90,3 +90,25 @@ func TestRunCodexStopFailsOpenWithoutFinalMessage(t *testing.T) {
 		t.Fatalf("Codex Stop without last_assistant_message must fail open: %q", out)
 	}
 }
+
+// The repeat gate covers the Codex Stop envelope too (systemMessage).
+func TestStopBriefingRepeatSuppressedInSystemMessageEnvelope(t *testing.T) {
+	withSessionDir(t)
+	srv := newScriptedFakeServer(t, func(tool string, _ int) string {
+		if tool == "detect_changes" {
+			return stopFooChanges
+		}
+		return ""
+	})
+	data := mustJSON(t, map[string]any{
+		"hook_event_name": "Stop", "session_id": "codex-repeat", "stop_hook_active": false,
+		"last_assistant_message": "", "cwd": t.TempDir(),
+	})
+	first := captureStdout(t, func() { runCodex(data, srv.port(t)) })
+	if payload := decodeHookOutput(t, first); payload.SystemMessage == "" {
+		t.Fatalf("first Codex Stop must carry the briefing: %s", first)
+	}
+	if second := captureStdout(t, func() { runCodex(data, srv.port(t)) }); second != "" {
+		t.Fatalf("Codex Stop repeated an unchanged report: %s", second)
+	}
+}

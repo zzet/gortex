@@ -66,6 +66,7 @@ func startMeasured(ctx context.Context, cmd *exec.Cmd) error {
 		return err
 	}
 	viewmetrics.Count(viewmetrics.GitSpawnTotal, string(ClassFromContext(ctx)))
+	countSpawn(ctx)
 	return nil
 }
 

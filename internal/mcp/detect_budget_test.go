@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -575,51 +574,4 @@ func TestDetectImpactBudgetExpiryIncomplete(t *testing.T) {
 	require.GreaterOrEqual(t, time.Since(started), detectImpactCap)
 	require.Equal(t, false, payload["complete"])
 	require.Equal(t, true, payload["truncated"])
-}
-
-// diff_context's per-file walks share one impact budget: the call does not
-// spend a fresh 3 s per file, and files the budget does not reach are UNKNOWN.
-func TestDiffContextBudgetHit(t *testing.T) {
-	f := newBudgetDetectFixture(t)
-	stubDetectImpact(t, blockedImpact(nil))
-	req := mcpgo.CallToolRequest{}
-	req.Params.Name = "diff_context"
-	req.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref", "format": "json"}
-	started := time.Now()
-	result, err := f.server.handleDiffContext(softDeadlineContext(t, 400*time.Millisecond), req)
-	require.NoError(t, err)
-	require.Less(t, time.Since(started), 400*time.Millisecond+300*time.Millisecond)
-	payload := lifecycleResultPayload(t, result)
-	require.Equal(t, false, payload["complete"])
-	require.Equal(t, true, payload["impact_truncated"])
-	files, _ := payload["files"].([]any)
-	require.Len(t, files, 3)
-	unknown := 0
-	for _, raw := range files {
-		if raw.(map[string]any)["risk"] == diffRiskUnknown {
-			unknown++
-		}
-	}
-	require.GreaterOrEqual(t, unknown, 2, "files past the shared budget were walked anyway: %v", files)
-}
-
-func TestPRContextBudgetHit(t *testing.T) {
-	f := newBudgetDetectFixture(t)
-	stubDetectImpact(t, blockedImpact(nil))
-	req := mcpgo.CallToolRequest{}
-	req.Params.Name = "pr_review_context"
-	req.Params.Arguments = map[string]any{"ids": "Alpha,Beta,Gamma", "sections": "diff_context", "verify": false, "audit_config": false, "format": "json"}
-	started := time.Now()
-	result, err := f.server.handlePRReviewContext(softDeadlineContext(t, 400*time.Millisecond), req)
-	require.NoError(t, err)
-	require.Less(t, time.Since(started), 400*time.Millisecond+300*time.Millisecond)
-	payload := lifecycleResultPayload(t, result)
-	require.Equal(t, true, payload["impact_truncated"])
-	symbols, _ := payload["diff_context"].([]any)
-	require.NotEmpty(t, symbols)
-	risks := make([]string, 0, len(symbols))
-	for _, raw := range symbols {
-		risks = append(risks, raw.(map[string]any)["risk"].(string))
-	}
-	require.Contains(t, strings.Join(risks, ","), diffRiskUnknown)
 }

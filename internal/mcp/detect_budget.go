@@ -10,8 +10,7 @@ import (
 	"github.com/zzet/gortex/internal/analysis"
 )
 
-// Phase budgets for the diff-to-impact tools (detect_changes, diff_context,
-// pr_review_context).
+// Phase budgets for detect_changes.
 //
 // Each phase used to carry its own fixed cap (git and lowering a shared 30 s,
 // impact 3 s, memberships the request lifetime), so their sum could run past
@@ -27,7 +26,7 @@ const (
 
 	detectGitCap      = 30 * time.Second
 	detectLowerCap    = 30 * time.Second
-	detectImpactCap   = 3 * time.Second
+	detectImpactCap   = defaultDiffImpactBudget
 	detectGitShare    = 0.40
 	detectLowerShare  = 0.25
 	detectImpactShare = 0.25

@@ -612,6 +612,46 @@ func TestPostToolUseSilenceUnderDenyPostureIsExpected(t *testing.T) {
 	assertNoFindingWith(t, findings, "nothing to say")
 }
 
+// TestStopSilenceWithDiagnosticsOffIsExpected is #2189: with the end-of-turn
+// briefing turned off the Stop hook runs and injects nothing by design. Without
+// the opt-out the same silence keeps its warning, and the opt-out excuses no
+// other event.
+func TestStopSilenceWithDiagnosticsOffIsExpected(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		event string
+		off   bool
+		want  Severity
+	}{
+		{"briefing off", "Stop", true, SeverityInfo},
+		{"briefing on", "Stop", false, SeverityWarn},
+		{"briefing off, another hook silent", "UserPromptSubmit", true, SeverityWarn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := codexAgent()
+			agent.Agent = "claude-code"
+			agent.Configured = map[string]int{"SessionStart": 1, tc.event: 1}
+			agent.StopDiagnosticsOff = tc.off
+
+			findings := Diagnose(agent, activity(map[string]hooks.EventActivity{
+				"SessionStart": {Runs: 4, Emitted: 4, DaemonKnown: 4, DaemonUp: 4},
+				tc.event:       {Runs: 9, Emitted: 0, DaemonKnown: 9, DaemonUp: 9},
+			}), Adoption{GortexCalls: 20, ShellCalls: 2}, time.Now())
+
+			got := findingWith(t, findings, tc.event+" ran 9 time(s) and injected context 0 times")
+			if got.Severity != tc.want {
+				t.Errorf("severity=%s want %s: %q", got.Severity, tc.want, got.Summary)
+			}
+			if tc.want == SeverityInfo {
+				if !strings.Contains(got.Summary, hooks.StopDiagnosticsEnvVar) {
+					t.Errorf("summary should name the setting so the reader learns why: %q", got.Summary)
+				}
+				assertNoFindingWith(t, findings, "nothing to say")
+			}
+		})
+	}
+}
+
 // TestPostToolUseNeverRunUnderDenyPostureIsExpected: under the deny posture
 // PostToolUse only watches Gortex tool calls, so when the window's
 // transcripts show none, zero runs beside running siblings is not a broken

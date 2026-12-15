@@ -144,11 +144,16 @@ func WithPathSampler(fn PathSamplerFunc) Option {
 	}
 }
 
-// WithHEADSampler replaces the HEAD sampler.
+// WithHEADSampler replaces the HEAD sampler. It decides HEAD in both modes:
+// a live sample of the working copy, and the from-listing sample a partial
+// inventory uses.
 func WithHEADSampler(fn HEADSamplerFunc) Option {
 	return func(r *Reconciler) {
 		if fn != nil {
 			r.sampleHEAD = fn
+			r.sampleListedHEAD = func(ctx context.Context, dir string, _ gitstate.WorktreeRecord) (gitstate.HEADState, error) {
+				return fn(ctx, dir)
+			}
 		}
 	}
 }
@@ -178,7 +183,9 @@ type Reconciler struct {
 	inventory  InventoryFunc
 	samplePath PathSamplerFunc
 	sampleHEAD HEADSamplerFunc
-	logger     *zap.Logger
+	// sampleListedHEAD pairs a listed record's commit with its tree.
+	sampleListedHEAD func(ctx context.Context, dir string, record gitstate.WorktreeRecord) (gitstate.HEADState, error)
+	logger           *zap.Logger
 }
 
 // New builds a Reconciler over a catalog handle.
@@ -201,6 +208,8 @@ func New(catalog *store_sqlite.Catalog, hooks CleanupHooks, cfg Config, opts ...
 		samplePath: gitstate.SamplePathEvidence,
 		sampleHEAD: gitstate.SampleHEAD,
 		logger:     zap.NewNop(),
+
+		sampleListedHEAD: gitstate.SampleListedHEAD,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -258,6 +267,12 @@ func (r *Reconciler) ReconcileFamilyCandidates(ctx context.Context, familyID str
 			break
 		}
 		inv, invErr = r.inventory(ctx, probeDir)
+		if err := refusePartialInventory(inv); err != nil {
+			// A partial inventory annotates one record; every other one would
+			// read as removed. Refuse the pass before it reads or writes any
+			// checkout, so no LastSeen, clock or evidence row moves.
+			return FamilyReport{}, err
+		}
 		invErr = ValidateInventory(inv, invErr, family.CommonDirIdentity)
 		if invErr == nil {
 			break
@@ -346,6 +361,11 @@ func (r *Reconciler) reconcileKnown(
 	existing store_sqlite.Checkout,
 	record *gitstate.WorktreeRecord,
 ) (CheckoutReport, error) {
+	// This is the one writer of LastSeen and both absence clocks; it must
+	// never act on a partial inventory, whoever built the pass.
+	if err := refusePartialInventory(pass.inventory); err != nil {
+		return CheckoutReport{}, err
+	}
 	root := existing.RootPath
 	if record != nil {
 		root = record.Path
@@ -793,7 +813,11 @@ func (r *Reconciler) observeNew(
 		LastAccessible: pass.now.Unix(),
 		LastSeen:       pass.now.Unix(),
 	}
-	checkout.HeadRef, checkout.HeadCommit, checkout.HeadTree, _ = r.headFor(ctx, record)
+	if pass.inventory != nil && pass.inventory.Partial {
+		checkout.HeadRef, checkout.HeadCommit, checkout.HeadTree, _ = r.listedHeadFor(ctx, record)
+	} else {
+		checkout.HeadRef, checkout.HeadCommit, checkout.HeadTree, _ = r.headFor(ctx, record)
+	}
 	if pass.beforeAllocate != nil {
 		if err := pass.beforeAllocate(); err != nil {
 			return entry, err
@@ -967,6 +991,36 @@ func (r *Reconciler) headFor(ctx context.Context, record *gitstate.WorktreeRecor
 		commit = state.CommitOID
 	}
 	return ref, commit, state.TreeOID, true
+}
+
+// listedHeadFor is headFor for a record from a partial inventory: ref and
+// commit are the listing's, and the tree is that commit's, sampled in one
+// Git call, so the three always describe one moment.
+func (r *Reconciler) listedHeadFor(ctx context.Context, record *gitstate.WorktreeRecord) (ref, commit, tree string, sampled bool) {
+	ref, commit = record.HEADRef, record.HEADOID
+	if !record.RootAccessible {
+		return ref, commit, "", false
+	}
+	state, err := r.sampleListedHEAD(ctx, record.Path, *record)
+	if err != nil {
+		return ref, commit, "", false
+	}
+	if state.Ref != "" {
+		ref = state.Ref
+	}
+	if state.CommitOID != "" {
+		commit = state.CommitOID
+	}
+	return ref, commit, state.TreeOID, true
+}
+
+// refusePartialInventory refuses an inventory that annotates only a selected
+// record wherever a whole-family inventory is required.
+func refusePartialInventory(inv *gitstate.FamilyInventory) error {
+	if inv != nil && inv.Partial {
+		return fmt.Errorf("reconcile: %w", gitstate.ErrPartialInventory)
+	}
+	return nil
 }
 
 // gitDirFor spells out a record's own git directory. The main worktree reads
