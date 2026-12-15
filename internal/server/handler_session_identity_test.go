@@ -76,6 +76,7 @@ func TestToolCall_OverlayHeaderDoesNotOverridePolicySession(t *testing.T) {
 	require.NotNil(t, srv.MCPServer().GetTool("find_clones"), "test setup: find_clones must be live before the policy is applied")
 
 	srv.NoteSessionToolPolicy("restricted", "facade-v1", "hide")
+	h.SetSessionLookup(func(id string) bool { return id == "restricted" })
 	// "overlay-open" intentionally gets no NoteSessionToolPolicy call —
 	// it is the permissive/default session a pre-fix bug would wrongly
 	// evaluate policy against.
@@ -102,11 +103,13 @@ func TestToolCall_OverlayHeaderDoesNotOverridePolicySession(t *testing.T) {
 // entirely and the negative test would still pass (the header would
 // simply be ignored). Pushes an overlay file under cohort
 // "overlay-open" via the real overlay_push tool while authenticating
-// as a different Mcp-Session-Id, then confirms the file landed under
-// the cohort id, not the caller's own session id.
+// as Mcp-Session-Id caller-session, then confirms the file landed
+// under the namespaced cohort key, not the caller's own session id
+// and not a bare, shareable cohort id.
 func TestToolCall_OverlayHeaderScopesOverlayState(t *testing.T) {
 	h, srv := realServerTestHandler(t)
 	srv.SetOverlayManager(daemon.NewOverlayManager(30 * time.Minute))
+	h.SetSessionLookup(func(id string) bool { return id == "caller-session" })
 
 	body := `{"arguments":{"path":"scratch.go","content":"package main\n"}}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/tools/overlay_push", strings.NewReader(body))
@@ -120,9 +123,12 @@ func TestToolCall_OverlayHeaderScopesOverlayState(t *testing.T) {
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 	require.False(t, resp.IsError, "overlay_push must succeed: %+v", resp)
 
-	files, err := srv.OverlayManager().Files("overlay-open")
-	require.NoError(t, err, "the push must land under the overlay-cohort id")
+	files, err := srv.OverlayManager().Files("caller-session/overlay-open")
+	require.NoError(t, err, "the push must land under <session-id>/<cohort>")
 	require.Contains(t, files, "scratch.go")
+
+	_, err = srv.OverlayManager().Files("overlay-open")
+	assert.Error(t, err, "the push must NOT land under a bare cohort id another session could name")
 
 	_, err = srv.OverlayManager().Files("caller-session")
 	assert.Error(t, err, "the push must NOT land under the caller's own session id")

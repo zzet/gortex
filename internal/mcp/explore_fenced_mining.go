@@ -30,32 +30,61 @@ const (
 // noise out-weigh the defect sentence; the anchor and literal lanes mine them
 // first, so a stack frame or snippet pasted into a report still names the
 // implementation it came from.
+func exploreHasCodeBlockSyntax(task string) bool {
+	return strings.Contains(task, "```") || strings.Contains(task, "~~~") ||
+		strings.Contains(task, "\n    ") || strings.Contains(task, "\n\t") ||
+		strings.HasPrefix(task, "    ") || strings.HasPrefix(task, "\t")
+}
+
+// exploreWalkTaskLines classifies each line of task as code-block or prose
+// using one shared fence/indent state machine, stopping early when visit
+// returns false.
+func exploreWalkTaskLines(task string, visit func(raw, trimmed string, isCode bool) bool) {
+	fenced := false
+	for _, raw := range strings.Split(task, "\n") {
+		trimmed := strings.TrimSpace(strings.TrimRight(raw, "\r"))
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			fenced = !fenced
+			continue
+		}
+		if !visit(raw, trimmed, fenced || exploreIndentedCodeLine(raw)) {
+			return
+		}
+	}
+}
+
+func exploreProseTextWithoutCodeBlocks(task string) string {
+	if !exploreHasCodeBlockSyntax(task) {
+		return task
+	}
+	var b strings.Builder
+	exploreWalkTaskLines(task, func(raw, _ string, isCode bool) bool {
+		if !isCode {
+			b.WriteString(raw)
+			b.WriteByte('\n')
+		}
+		return true
+	})
+	return b.String()
+}
+
 func exploreFencedCodeLines(task string) []string {
-	if !strings.Contains(task, "```") && !strings.Contains(task, "~~~") &&
-		!strings.Contains(task, "\n    ") && !strings.Contains(task, "\n\t") {
+	if !exploreHasCodeBlockSyntax(task) {
 		return nil
 	}
 	out := make([]string, 0, 16)
 	budget := exploreFencedMiningMaxRunes
-	fenced := false
-	for _, raw := range strings.Split(task, "\n") {
-		line := strings.TrimSpace(strings.TrimRight(raw, "\r"))
-		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
-			fenced = !fenced
-			continue
-		}
-		if line == "" || (!fenced && !exploreIndentedCodeLine(raw)) {
-			continue
+	exploreWalkTaskLines(task, func(_, line string, isCode bool) bool {
+		if !isCode || line == "" {
+			return true
 		}
 		if runes := []rune(line); len(runes) > budget {
 			line = string(runes[:budget])
 		}
 		budget -= utf8.RuneCountInString(line)
 		out = append(out, line)
-		if budget <= 0 {
-			break
-		}
-	}
+		return budget > 0
+	})
 	return out
 }
 
@@ -107,6 +136,13 @@ func exploreFencedRecallLiterals(task string) []string {
 		for _, match := range reInlineQuoted.FindAllString(line, -1) {
 			if inner := strings.TrimSpace(match[1 : len(match)-1]); inner != "" {
 				quoted = append(quoted, inner)
+			}
+		}
+		if strings.ContainsRune(line, '\'') {
+			for _, lit := range exploreSingleQuotedCodeLiterals(line, true) {
+				if inner := strings.TrimSpace(lit); inner != "" {
+					quoted = append(quoted, inner)
+				}
 			}
 		}
 		if message, ok := exploreFencedMessageLine(line); ok {

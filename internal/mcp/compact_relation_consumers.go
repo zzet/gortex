@@ -96,6 +96,9 @@ func compactDetectConsumer(payload map[string]any, files []string, symbols []ana
 	if complete, exists := payload["complete"].(bool); exists {
 		fmt.Fprintf(&b, "complete\t%t\n", complete)
 	}
+	if trunc, exists := payload["untracked_truncated"].(bool); exists && trunc {
+		fmt.Fprintf(&b, "untracked_truncated\ttrue\t%v\n", payload["untracked_at_least"])
+	}
 	for _, key := range []string{"risk", "summary", "note", "graph_status", "detail", "repo", "repo_root"} {
 		if value, exists := payload[key].(string); exists {
 			fmt.Fprintf(&b, "%s\t%q\n", key, value)
