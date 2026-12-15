@@ -94,6 +94,9 @@ func (s *Store) purgeRepoWithRestubsContext(ctx context.Context, prefix string, 
 			return false, err
 		}
 	} else {
+		if err := rejectBareOwnerPrefixRemoval(ctx, owner.tx, prefix); err != nil {
+			return false, err
+		}
 		ids, err = repoNodeIDsTxContext(ctx, owner.tx, prefix)
 		if err != nil {
 			return false, err

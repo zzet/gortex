@@ -104,6 +104,9 @@ func (s *Store) PurgeRepoContext(ctx context.Context, prefix string) (err error)
 	}
 	defer owner.finish(&err)
 	tx := owner.tx
+	if err := rejectBareOwnerPrefixRemoval(ctx, tx, prefix); err != nil {
+		return err
+	}
 
 	// Collect this repo's node IDs first for edge deletion. Vectors are removed
 	// below by repo_prefix so synthetic chunk rows are covered too. Edge deletion
@@ -137,10 +140,8 @@ func (s *Store) PurgeRepoContext(ctx context.Context, prefix string) (err error)
 // purgeRepositoryRowsTx removes nodes, incident edges, placeholder dataflow
 // and sidecars from all payload generations. The first result reports graph
 // changes even when no nodes remain. The second includes sidecar changes.
+// The caller must check the bare-owner guard before collecting ids.
 func purgeRepositoryRowsTx(ctx context.Context, tx *sql.Tx, prefix string, ids []string) (graphChanged, changed bool, err error) {
-	if err := rejectBareOwnerPrefixRemoval(ctx, tx, prefix); err != nil {
-		return false, false, err
-	}
 	if err := purgeRepoEdgesTxContext(ctx, tx, ids); err != nil {
 		return false, false, fmt.Errorf("store_sqlite: PurgeRepo edges: %w", err)
 	}
