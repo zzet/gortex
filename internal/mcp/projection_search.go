@@ -310,7 +310,10 @@ func (s *Server) bindPendingSearchTimed(ctx context.Context, spans *searchCallSp
 	clear(owned.storeBusyFiles)
 	owned.mu.Unlock()
 	ctx = context.WithValue(ctx, projectedSourceDeadlineKey{}, refreshDeadline)
-	rebindStart := time.Now()
+	var rebindStart time.Time
+	if spans != nil {
+		rebindStart = time.Now()
+	}
 	selected, err, _ = s.bindPendingSearchSnapshot(ctx, pendingFileProjections.snap.Load(), pendingSearchBindPass{deadline: refreshDeadline, rebound: true}, refresh)
 	if spans != nil {
 		spans.bindRebind = time.Since(rebindStart)
@@ -526,7 +529,10 @@ func (s *Server) bindPendingSearchSnapshot(ctx context.Context, snapshot *projec
 				refreshCtx, cancel = context.WithDeadline(ctx, refreshDeadline)
 				defer cancel() // initialized at most once for the entire selection
 			}
-			refreshStart := time.Now()
+			var refreshStart time.Time
+			if refresh != nil {
+				refreshStart = time.Now()
+			}
 			current, err := s.projectCurrentTrackedFile(refreshCtx, ctx, entry.absPath, entry.graphPath, rel)
 			if errors.Is(err, projectionSuperseded) {
 				if successor := checkedPendingSearchCOWSuccessor(refreshCtx, entry); successor != nil {
