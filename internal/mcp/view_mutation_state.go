@@ -197,7 +197,7 @@ func (s *Server) refreshCheckoutMutation(ctx context.Context, path string, state
 			outcome.Err = fmt.Errorf("%w: checkout file changed after disk commit before publication admission", indexer.ErrCheckoutRefreshSuperseded)
 			return outcome
 		}
-		receipt := s.trackCheckoutRefreshTicket(ticket)
+		receipt := s.trackSessionCheckoutRefreshTicket(ticket, SessionIDFromContext(ctx))
 		receipt.pinView(pin)
 		s.beginMutationPhases(record, interimKey, receipt, ticket)
 		return receipt.outcome(true)

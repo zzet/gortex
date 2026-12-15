@@ -42,7 +42,14 @@ func TestCheckoutPublicationRecordsServingCycleAndBackgroundRefusal(t *testing.T
 	}
 	cycle, completed := origin.Add(2*time.Millisecond), origin.Add(9*time.Millisecond)
 
-	owed := open("owed", 4)
+	// Two cycles at the serving cycle's instant did not owe the ticket: one ran
+	// before the record was bound, one stopped its range below the ticket.
+	// Neither was a try of it, so P is still the ticket's first.
+	owed := recorder.Begin("checkout", "owed", PublicationSourceMCPEdit, origin)
+	recorder.markCheckoutThroughAt("checkout", 3, PublicationCycleStarted, cycle)
+	owed.BindTicket(4)
+	recorder.markCheckoutThroughAt("checkout", 3, PublicationCycleStarted, cycle)
+	recorder.markCheckoutThroughAt("checkout", 4, PublicationCycleStarted, cycle)
 	owed.recordCheckoutPublication(4, cycle, completed)
 	window := owed.Snapshot().EditTimings().Window
 	p := window.PatchAccounting

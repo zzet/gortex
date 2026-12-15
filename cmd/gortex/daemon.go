@@ -2489,7 +2489,8 @@ func renderDaemonViews(w io.Writer, st daemon.StatusResponse) {
 		return
 	}
 	if v.Families == 0 && v.Coordinators == 0 && v.Leases == 0 &&
-		len(v.Counters) == 0 && len(v.CoordinatorStartFailures) == 0 && len(v.StorageFailures) == 0 {
+		len(v.Counters) == 0 && len(v.CoordinatorStartFailures) == 0 && len(v.StorageFailures) == 0 &&
+		v.RetirementBacklog == nil {
 		return
 	}
 	fmt.Fprintln(w, "\nviews:")
@@ -2506,6 +2507,9 @@ func renderDaemonViews(w io.Writer, st daemon.StatusResponse) {
 		if line := formatViewCounts(section.counts); line != "" {
 			fmt.Fprintf(w, "  %s: %s\n", section.label, line)
 		}
+	}
+	if rb := v.RetirementBacklog; rb != nil {
+		renderDaemonRetirementBacklog(w, rb)
 	}
 	if len(v.Counters) > 0 {
 		fmt.Fprintln(w, "  counters:")
@@ -2528,6 +2532,68 @@ func renderDaemonViews(w io.Writer, st daemon.StatusResponse) {
 		for _, f := range v.StorageFailures {
 			fmt.Fprintf(w, "    generation %d: %s\n", f.GenerationID, f.Reason)
 		}
+	}
+}
+
+func renderDaemonRetirementBacklog(w io.Writer, rb *daemon.RetirementBacklog) {
+	if rb.RetirementBacklogAccounting == nil || rb.Accounting == "" {
+		fmt.Fprintf(w, "  retirement backlog: generations=%d  parked=%d  retiring=%d  source=%s  indexed_est=unavailable\n",
+			rb.Generations, rb.Parked, rb.Retiring, formatBytes(nonNegative(rb.BytesEstimate)))
+		return
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "  retirement backlog: generations=%d", rb.Generations)
+	if rb.SplitAccounting == "unknown" || rb.Eligible == nil {
+		fmt.Fprintf(&b, "  split=unknown (pre-sweep)  retiring=%d  source=%s",
+			rb.Retiring, formatBytes(nonNegative(rb.SourceBytes)))
+	} else {
+		fmt.Fprintf(&b, "  eligible=%d  parked=%d  retiring=%d  source=%s",
+			*rb.Eligible, rb.Parked, rb.Retiring, formatBytes(nonNegative(rb.SourceBytes)))
+	}
+	switch rb.Accounting {
+	case "unknown":
+		if rb.AccountingError != "" {
+			fmt.Fprintf(&b, "  indexed_est=unknown (%s)  unknown=%d", rb.AccountingError, rb.UnknownGenerations)
+		} else {
+			fmt.Fprintf(&b, "  indexed_est=unknown  unknown=%d", rb.UnknownGenerations)
+		}
+	case "partial":
+		fmt.Fprintf(&b, "  indexed_est=%s (partial, unknown=%d)  nodes=%d  edges=%d",
+			formatBytes(nonNegative(derefInt64(rb.IndexedBytesEstimate))), rb.UnknownGenerations, derefInt64(rb.Nodes), derefInt64(rb.Edges))
+		if rb.GraphEmptyGenerations > 0 {
+			fmt.Fprintf(&b, "  graph_empty=%d", rb.GraphEmptyGenerations)
+		}
+	default:
+		fmt.Fprintf(&b, "  indexed_est=%s  nodes=%d  edges=%d",
+			formatBytes(nonNegative(derefInt64(rb.IndexedBytesEstimate))), derefInt64(rb.Nodes), derefInt64(rb.Edges))
+		if rb.GraphEmptyGenerations > 0 {
+			fmt.Fprintf(&b, "  graph_empty=%d", rb.GraphEmptyGenerations)
+		}
+	}
+	if rb.SplitAccounting != "unknown" && rb.Parked > 0 && rb.EligibleDebt != nil && rb.ParkedDebt != nil {
+		fmt.Fprintf(&b, "  eligible_indexed_est=%s  parked_indexed_est=%s",
+			formatDebtIndexedEstimate(*rb.EligibleDebt), formatDebtIndexedEstimate(*rb.ParkedDebt))
+	}
+	b.WriteByte('\n')
+	_, _ = io.WriteString(w, b.String())
+}
+
+func derefInt64(v *int64) int64 {
+	if v == nil {
+		return 0
+	}
+	return *v
+}
+
+func formatDebtIndexedEstimate(summary daemon.RetirementDebtSummary) string {
+	switch summary.Accounting {
+	case "unknown":
+		return "unknown"
+	case "partial":
+		return fmt.Sprintf("%s (partial, unknown=%d)",
+			formatBytes(nonNegative(derefInt64(summary.IndexedBytesEstimate))), summary.UnknownGenerations)
+	default:
+		return formatBytes(nonNegative(derefInt64(summary.IndexedBytesEstimate)))
 	}
 }
 

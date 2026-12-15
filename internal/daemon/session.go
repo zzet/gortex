@@ -685,9 +685,6 @@ func (r *SessionRegistry) All() []*Session {
 	return out
 }
 
-// newSessionID generates a short URL-safe identifier. 8 bytes of entropy
-// gives us 16 hex chars — collision-resistant enough for a per-user
-// single-process registry without bloating log lines.
 // StatusSessionID is the form of a session id that status output shows: a
 // stable short digest. A logical MCP session id or a Streamable HTTP session
 // id works as a bearer token, so the id itself never leaves the daemon.
@@ -699,8 +696,18 @@ func StatusSessionID(id string) string {
 	return "sess#" + hex.EncodeToString(sum[:5])
 }
 
+// newSessionID mints a session id from 16 bytes (128 bits) of crypto/rand.
+// A session id works as a bearer token — it owns the session's MCP state and
+// overlay cohorts — so it must be unguessable, matching the Streamable HTTP
+// transport's ids (internal/mcp/streamable/session.go).
+//
+// crypto/rand.Read does not return an error on supported platforms (since Go
+// 1.24 it crashes the program instead), but a failure must never degrade into
+// a short or predictable id, so it panics rather than continuing.
 func newSessionID() string {
-	var b [8]byte
-	_, _ = rand.Read(b[:])
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("daemon: crypto/rand failed while minting a session id: " + err.Error())
+	}
 	return "sess_" + hex.EncodeToString(b[:])
 }
