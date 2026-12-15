@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -11,16 +12,23 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
-// detectDiffRoot resolves the working tree detect_changes diffs, with the
-// same calls and in the same order as handleDetectChanges: the checkout of a
-// checkout-scoped request, else an explicit repo selector, the lone tracked
-// repo, or the session's cwd-bound repo, then the session scope check.
-// TestDetectChangesAnswersByDeadline pins that the two agree.
+// detectDiffRoot resolves the same tree for full and deadline-limited answers.
 func (s *Server) detectDiffRoot(ctx context.Context, req mcp.CallToolRequest) (repoRoot, repoPrefix string, err error) {
 	repoSelector := strings.TrimSpace(req.GetString("repo", ""))
+	if root := s.embeddedIndexRoot; root != "" {
+		// Git walks up to an enclosing repository when --index names a subdirectory.
+		if top := gitRepoRoot(root); top == "" || pathkey.CanonicalPath(top) != root {
+			return "", "", fmt.Errorf("embedded index must be a Git working tree root to detect changes")
+		}
+		if repoSelector != "" && (!filepath.IsAbs(repoSelector) || pathkey.CanonicalPath(repoSelector) != root) {
+			return "", "", fmt.Errorf("repo %q does not match the embedded index", repoSelector)
+		}
+		return root, "", nil
+	}
 	control := checkoutControlFromContext(ctx)
 	if control != nil && control.CheckoutScoped {
 		err = control.validateRepoSelector(repoSelector)

@@ -120,3 +120,33 @@ func TestDetectChangesLabelledPartialBeatsAnswerDeadline(t *testing.T) {
 	require.Equal(t, payload["repo_root"], stalled["repo_root"])
 	require.Equal(t, payload["repo"], stalled["repo"])
 }
+
+func TestEmbeddedDetectChanges(t *testing.T) {
+	mainRepo := initReviewDiffGitRepo(t, map[string]string{"source.go": "package demo\n", "dir/inside.go": "package dir\n"})
+	tree := filepath.Join(t.TempDir(), "linked")
+	gitInit(t, mainRepo, "worktree", "add", "-b", "feature", tree)
+	tree = resolvePath(t, tree)
+	require.NoError(t, os.WriteFile(filepath.Join(tree, "source.go"), []byte("package demo\nfunc Added() {}\n"), 0o644))
+
+	srv := critiqueTestServer(t)
+	srv.SetEmbeddedIndexRoot(tree)
+	for _, args := range []map[string]any{
+		{"format": "json"},
+		{"format": "json", "repo": tree, "answer_deadline": time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)},
+	} {
+		res, err := srv.handleDetectChanges(t.Context(), makeReq("detect_changes", args))
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(res))
+		payload := lifecycleResultPayload(t, res)
+		require.Equal(t, tree, payload["repo_root"])
+		require.Equal(t, []any{"source.go"}, payload["changed_files"])
+	}
+
+	for _, repo := range []string{mainRepo, ".", "unknown"} {
+		_, _, err := srv.detectDiffRoot(t.Context(), makeReq("detect_changes", map[string]any{"repo": repo}))
+		require.ErrorContains(t, err, "does not match")
+	}
+	srv.SetEmbeddedIndexRoot(filepath.Join(tree, "dir"))
+	_, _, err := srv.detectDiffRoot(t.Context(), makeReq("detect_changes", nil))
+	require.ErrorContains(t, err, "Git working tree root")
+}

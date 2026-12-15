@@ -584,6 +584,9 @@ func serveEmbeddedMCP(cmd *cobra.Command, logger *zap.Logger, start embeddedMCPS
 	// tell an embedded single-tree answer from a daemon-backed one, and
 	// neither can the agent reading the results.
 	srv.SetDegradedNote(embeddedModeNote(plan))
+	if !plan.Inferred {
+		srv.SetEmbeddedIndexRoot(plan.Index)
+	}
 
 	// Persist the resolved active project so the MCP server and
 	// set_active_project agree on the default scope.

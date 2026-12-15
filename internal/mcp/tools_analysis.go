@@ -354,25 +354,11 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	scope := req.GetString("scope", "unstaged")
 	baseRef := req.GetString("base_ref", "main")
 
-	// Resolve the working tree: explicit repo selector, lone tracked repo,
-	// or the session's cwd-bound repo. The "." fallback keeps the standalone
-	// (indexer-less) server working from its own cwd.
-	repoSelector := strings.TrimSpace(req.GetString("repo", ""))
-	control := checkoutControlFromContext(ctx)
-	var repoRoot, repoPrefix string
-	var rootErr error
-	if control != nil && control.CheckoutScoped {
-		rootErr = control.validateRepoSelector(repoSelector)
-		repoRoot, repoPrefix = control.Checkout.RootPath, control.RepoPrefix
-	} else {
-		repoRoot, repoPrefix, rootErr = s.resolveDiffRoot(ctx, repoSelector)
-	}
+	repoRoot, repoPrefix, rootErr := s.detectDiffRoot(ctx, req)
 	if rootErr != nil {
 		return mcp.NewToolResultError(rootErr.Error()), nil
 	}
-	if scopeErr := s.repoPrefixInSessionScope(ctx, repoPrefix, repoPrefix); scopeErr != nil {
-		return mcp.NewToolResultError(scopeErr.Error()), nil
-	}
+	control := checkoutControlFromContext(ctx)
 	checkoutScoped := control != nil && control.CheckoutScoped
 	var pending bool
 	var freshnessErr error

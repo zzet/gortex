@@ -132,9 +132,11 @@ func (sh *symbolHistory) All() map[string][]SymbolModification {
 
 // Server wraps the MCP server with Gortex-specific tools.
 type Server struct {
-	sharedIdentity   sharedServerIdentity
-	editAckMode      config.EditAckMode
-	editAckConfigErr error
+	// embeddedIndexRoot pins change detection to an explicit embedded --index.
+	embeddedIndexRoot string
+	sharedIdentity    sharedServerIdentity
+	editAckMode       config.EditAckMode
+	editAckConfigErr  error
 
 	// operatorRedactConfigSecrets / operatorReviewAllowPublic carry the
 	// operator's mcp.redact_config_secrets and review.post.allow_public.
@@ -1876,6 +1878,11 @@ func (s *Server) DegradedNote() string {
 	s.degradedMu.RLock()
 	defer s.degradedMu.RUnlock()
 	return s.degradedNote
+}
+
+// SetEmbeddedIndexRoot binds an embedded server to its explicit index before serving requests.
+func (s *Server) SetEmbeddedIndexRoot(root string) {
+	s.embeddedIndexRoot = root
 }
 
 // SetDegradedNote records a one-line explanation of a degraded operating
