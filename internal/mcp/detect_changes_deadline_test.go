@@ -218,6 +218,21 @@ func TestEmbeddedDetectChangesRejectsForeignGitIndex(t *testing.T) {
 		return res
 	}
 
+	for key, override := range map[string]string{
+		"GIT_DIR":              filepath.Join(mainRepo, ".git"),
+		"GIT_WORK_TREE":        mainRepo,
+		"GIT_COMMON_DIR":       filepath.Join(mainRepo, ".git"),
+		"GIT_OBJECT_DIRECTORY": filepath.Join(mainRepo, ".git", "objects"),
+	} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, override)
+			res := detect(t)
+			require.True(t, res.IsError)
+			require.Contains(t, toolResultText(res), key)
+			require.NotContains(t, toolResultText(res), "main_only.go")
+		})
+	}
+
 	t.Run("foreign index", func(t *testing.T) {
 		t.Setenv("GIT_INDEX_FILE", filepath.Join(mainRepo, ".git", "index"))
 		res := detect(t)

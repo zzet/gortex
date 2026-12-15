@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -367,6 +368,12 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	}
 	// Check for an enclosing repository only inside the cancellable run.
 	if s.embeddedIndexRoot != "" {
+		// A foreign Git directory can select its own index even when --show-toplevel matches.
+		for _, key := range []string{"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_NAMESPACE"} {
+			if _, set := os.LookupEnv(key); set {
+				return mcp.NewToolResultError("unset " + key + " before detecting changes in an explicit embedded index"), nil
+			}
+		}
 		if !embeddedIndexMatches(repoRoot) {
 			return mcp.NewToolResultError("GIT_INDEX_FILE must identify the embedded working tree's own index; unset it to use the default"), nil
 		}
