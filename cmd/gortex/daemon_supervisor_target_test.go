@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -141,6 +142,9 @@ func TestEnsureDaemonSupervisorAbsent(t *testing.T) {
 	for name, probe := range map[string]func() (serviceTarget, bool){
 		"launchd absent": func() (serviceTarget, bool) {
 			return handoffTarget("darwin", 501, newProbeScript(launchctlPrintNoService, launchctlNoSuchService, nil).probe, nil)
+		},
+		"systemctl missing": func() (serviceTarget, bool) {
+			return systemdHandoffTarget("", &exec.Error{Name: "systemctl", Err: exec.ErrNotFound})
 		},
 		"systemd inactive": func() (serviceTarget, bool) {
 			return systemdHandoffTarget("ActiveState=inactive\n", nil)

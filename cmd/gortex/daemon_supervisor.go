@@ -210,6 +210,9 @@ func handoffTarget(goos string, uid int, launchd launchdProbe, systemd func() (s
 }
 
 func systemdHandoffTarget(out string, err error) (serviceTarget, bool) {
+	if errors.Is(err, exec.ErrNotFound) {
+		return serviceTarget{}, false
+	}
 	if err != nil {
 		return serviceTarget{}, true
 	}
