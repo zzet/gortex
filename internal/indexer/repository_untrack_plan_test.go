@@ -38,6 +38,14 @@ func (c *countingUntrackStore) GetInEdgeIdentitiesByNodeIDsContext(ctx context.C
 	return identities, err
 }
 
+func (c *countingUntrackStore) GetCrossRepoGoInEdgesByNodeIDsContext(ctx context.Context, ids []string) (map[string][]*graph.Edge, error) {
+	edges, err := c.Store.GetCrossRepoGoInEdgesByNodeIDsContext(ctx, ids)
+	for _, incoming := range edges {
+		c.inEdgesRead += len(incoming)
+	}
+	return edges, err
+}
+
 // The Go removal plan keeps only cross-repository Go references that carry
 // an import path. A provider's own callers are deleted with it, so the plan
 // must not read them: on a large repository that read is most of the planning.

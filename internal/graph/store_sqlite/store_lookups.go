@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 
@@ -385,17 +386,35 @@ func (s *Store) GetOutEdgesByNodeIDsContext(ctx context.Context, ids []string, l
 }
 
 func (s *Store) GetInEdgesByNodeIDsContext(ctx context.Context, ids []string, limit int) (map[string][]*graph.Edge, bool, error) {
-	return s.boundedInEdgesByNodeIDs(ctx, ids, limit, false)
+	return s.boundedInEdgesByNodeIDs(ctx, ids, limit, false, "")
 }
 
 // GetInEdgesByNodeIDsWithMetaContext is GetInEdgesByNodeIDsContext with every
 // edge's metadata decoded, for a caller that filters the rows it reads on that
 // metadata. It costs one metadata decode per row.
 func (s *Store) GetInEdgesByNodeIDsWithMetaContext(ctx context.Context, ids []string, limit int) (map[string][]*graph.Edge, bool, error) {
-	return s.boundedInEdgesByNodeIDs(ctx, ids, limit, true)
+	return s.boundedInEdgesByNodeIDs(ctx, ids, limit, true, "")
 }
 
-func (s *Store) boundedInEdgesByNodeIDs(ctx context.Context, ids []string, limit int, withMeta bool) (map[string][]*graph.Edge, bool, error) {
+// crossRepoGoInEdgePredicate selects the incoming edges a Go provider removal
+// can park: cross-repository references from a .go site. LIKE is
+// case-insensitive for ASCII, so this is a superset of the caller's exact
+// suffix check, never a subset.
+const crossRepoGoInEdgePredicate = ` AND cross_repo = 1 AND file_path LIKE '%.go'`
+
+// GetCrossRepoGoInEdgesByNodeIDsContext returns every incoming cross-repository
+// edge from a .go site to ids, with metadata, and no others. A Go provider
+// removal parks only these; reading the provider's own callers too made its
+// planning scale with the repository's internal edges.
+func (s *Store) GetCrossRepoGoInEdgesByNodeIDsContext(ctx context.Context, ids []string) (map[string][]*graph.Edge, error) {
+	edges, truncated, err := s.boundedInEdgesByNodeIDs(ctx, ids, math.MaxInt-1, true, crossRepoGoInEdgePredicate)
+	if err == nil && truncated {
+		err = fmt.Errorf("store_sqlite: cross-repository incoming edge projection is incomplete")
+	}
+	return edges, err
+}
+
+func (s *Store) boundedInEdgesByNodeIDs(ctx context.Context, ids []string, limit int, withMeta bool, predicate string) (map[string][]*graph.Edge, bool, error) {
 	cols, scan := edgeColsLight, s.scanEdgeLight
 	if withMeta {
 		cols = lookupEdgeCols
@@ -421,7 +440,7 @@ func (s *Store) boundedInEdgesByNodeIDs(ctx context.Context, ids []string, limit
 		// remaining may be zero: fetch one proof row from later chunks so
 		// exactly-limit and greater-than-limit are distinguishable.
 		queryLimit := remaining + 1
-		q := `SELECT ` + cols + ` FROM edges WHERE to_id IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ? LIMIT ?`
+		q := `SELECT ` + cols + ` FROM edges WHERE to_id IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ?` + predicate + ` LIMIT ?`
 		args := toAnyArgs(chunk)
 		args = append(args, s.viewGen, queryLimit)
 		rows, err := s.db.QueryContext(ctx, q, args...)
