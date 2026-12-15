@@ -167,6 +167,20 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "prompt", // this model doesn't list response_format or structured_outputs in GET /v1/models
 		PromptProfile: "frontier",
 	},
+	// NotHoly (https://docs.notholy.com) serves abliterated open-weight
+	// models over the OpenAI Chat Completions API; model ids are bare (list:
+	// GET /v1/models, no key needed). The default model reasons at "low"
+	// unless told otherwise, and it lists "off", so "none" turns reasoning off
+	// and leaves the 192-token expand budget for the JSON. response_format is
+	// passed to the model as is, so the schema goes in the prompt.
+	"notholy": {
+		BaseURL:         "https://api.notholy.com/v1",
+		Model:           "notholy-vector",
+		APIKeyEnv:       "NOTHOLY_API_KEY",
+		SchemaMode:      "prompt",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
+	},
 	// Opper (https://docs.opper.ai) is an EU-hosted OpenAI-compatible
 	// gateway at /v3/compat (no /v1); model ids are bare pool names, and a
 	// "provider/model" id such as "azure/gpt-5.5" pins one route.
