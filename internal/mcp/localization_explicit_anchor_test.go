@@ -539,6 +539,29 @@ func TestExploreCitedFileCompletionAuthorityAndLongReportIsolation(t *testing.T)
 	require.True(t, exploreAnswerReady("Trace failure in src/payments.ts::capture", []exploreTarget{{node: unprefixedCapture, citedFile: true}}))
 	require.Equal(t, unprefixedCapture.ID, exploreLocalizationExplicitTarget("Trace failure in src/payments.ts::capture", []exploreTarget{{node: unprefixedCapture, citedFile: true}}))
 
+	// Non-cited bare-basename lookups (single-token, file:line, and concept tasks)
+	// must retain main's basename completion and explicit-target authority.
+	watcherNode := &graph.Node{
+		ID: "internal/indexer/watcher.go::Watcher.handleRename", Name: "handleRename",
+		QualName: "Watcher.handleRename", Kind: graph.KindMethod, FilePath: "internal/indexer/watcher.go",
+	}
+	toolsNode := &graph.Node{
+		ID: "internal/mcp/tools_explore.go::handleExplore", Name: "handleExplore",
+		QualName: "Server.handleExplore", Kind: graph.KindMethod, FilePath: "internal/mcp/tools_explore.go",
+	}
+	for _, tc := range []struct {
+		task string
+		node *graph.Node
+	}{
+		{task: "watcher.go", node: watcherNode},
+		{task: "tools_explore.go:120", node: toolsNode},
+		{task: "Why does watcher.go drop rename events", node: watcherNode},
+	} {
+		require.True(t, exploreAnswerReady(tc.task, []exploreTarget{{node: tc.node}}), tc.task)
+		require.Equal(t, tc.node.ID, exploreLocalizationExplicitTarget(tc.task, []exploreTarget{{node: tc.node}}), tc.task)
+		require.Equal(t, tc.node.ID, exploreLocalizationExactTarget(tc.task, []exploreTarget{{node: tc.node}}), tc.task)
+	}
+
 	// A nonexistent backticked path in a long report must not disable structural
 	// bodies or the bare-literal lane.
 	missingPathReport := "Session token validation rejects valid refresh requests under concurrent rotation.\n\n" +
@@ -659,6 +682,9 @@ func TestExploreQuotedRecallTermsSingleQuotedCodeLiterals(t *testing.T) {
 		{task: "Check why `index.vue`'s useLazyAsyncData('fetch-payments') fails", want: []string{"index.vue", "fetch-payments"}},
 		{task: "Config object { key: 'simple' } overrides default", want: []string{"simple"}},
 		{task: "Check keys ['fetch-payments', 'account-list'] in loader", want: []string{"fetch-payments", "account-list"}},
+		{task: "Check roles [user, 'admin'] in middleware", want: []string{"admin"}},
+		{task: "Check fallback [None, 'default'] value", want: []string{"default"}},
+		{task: "Check pair [f(x), 'fallback'] result", want: []string{"fallback"}},
 		{task: "Check why `\"` breaks useLazyAsyncData('fetch-payments')", want: []string{"fetch-payments"}},
 		{task: `Unexpected " before useLazyAsyncData('fetch-payments')`, want: []string{"fetch-payments"}},
 		{task: "Backticked key `'fetch-payments'` is stale", want: []string{"fetch-payments"}},

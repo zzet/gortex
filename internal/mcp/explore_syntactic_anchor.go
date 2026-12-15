@@ -851,9 +851,11 @@ func (s *Server) promoteExploreSourceRangeCandidates(
 				if selected == nil || selected.Node == nil {
 					continue
 				}
-				ownTerms := exploreCitedFileOwnTerms(rawFile, selected.Node)
-				localOverlap := exploreTermSetIntersectionCount(ownTerms, localTerms)
-				taskOverlap := exploreTermSetIntersectionCount(ownTerms, nonPathTerms)
+				pathTerms, symbolOnlyTerms := exploreCitedFileTerms(rawFile, selected.Node)
+				localOverlap := min(exploreTermSetIntersectionCount(pathTerms, localTerms), 1) +
+					exploreTermSetIntersectionCount(symbolOnlyTerms, localTerms)
+				taskOverlap := min(exploreTermSetIntersectionCount(pathTerms, nonPathTerms), 1) +
+					exploreTermSetIntersectionCount(symbolOnlyTerms, nonPathTerms)
 				relevant := shapedClass == rerank.QueryClassPath ||
 					len(nonPathTerms) <= 2 ||
 					(len(proseFiles) == 1 && len(nonPathTerms) <= 3) ||
@@ -969,7 +971,10 @@ done:
 		}
 	}
 	if strings.Contains(clause, " from ") {
-		for _, verb := range []string{" ported ", " copied ", " migrated ", " moved ", " adapted ", " borrowed "} {
+		for _, verb := range []string{
+			" ported ", " copied ", " migrated ", " moved ", " adapted ", " borrowed ",
+			" took ", " taken ", " derived ", " pulled ", " lifted ", " came ",
+		} {
 			if strings.Contains(clause, verb) {
 				return true
 			}
@@ -995,7 +1000,7 @@ func exploreCitedFileLocalSentence(prose string, start, end int) string {
 	sentStart := start
 	for sentStart > 0 && start-sentStart < 120 {
 		ch := prose[sentStart-1]
-		if ch == '\n' || ch == '\r' || ch == ';' || ch == '!' || ch == '?' ||
+		if ch == '\n' || ch == '\r' || ch == ';' || ch == '!' || ch == '?' || ch == '(' || ch == ')' ||
 			(ch == '.' && exploreSentenceBoundaryDot(prose, sentStart-1)) {
 			break
 		}
@@ -1004,7 +1009,7 @@ func exploreCitedFileLocalSentence(prose string, start, end int) string {
 	sentEnd := end
 	for sentEnd < len(prose) && sentEnd-end < 120 {
 		ch := prose[sentEnd]
-		if ch == '\n' || ch == '\r' || ch == ';' || ch == '!' || ch == '?' ||
+		if ch == '\n' || ch == '\r' || ch == ';' || ch == '!' || ch == '?' || ch == '(' || ch == ')' ||
 			(ch == '.' && exploreSentenceBoundaryDot(prose, sentEnd)) {
 			break
 		}
@@ -1078,7 +1083,11 @@ func (s *Server) exploreCitedFileGraphPaths(ctx context.Context, rawPath string,
 	}
 	singleRepo, unambiguous := s.resolveExploreSourceLiteralRepoPrefix("", scope)
 	if view := requestViewPathRoot(ctx); view.repoPrefix != "" && singleRepo == "" {
-		singleRepo = strings.TrimSuffix(strings.TrimSpace(view.repoPrefix), "/")
+		viewRepo := strings.TrimSuffix(strings.TrimSpace(view.repoPrefix), "/")
+		if len(scope.RepoAllow) == 0 || repoNarrowAdmits(scope.RepoAllow, viewRepo) {
+			singleRepo = viewRepo
+			unambiguous = true
+		}
 	}
 	var out []string
 	add := func(p string) {
@@ -1270,23 +1279,26 @@ func exploreScanCitedFileTextSignals(noPath, base string) (idents, standaloneIde
 	return idents, standaloneIdents, bareCalls, baseSymbols
 }
 
-func exploreCitedFileOwnTerms(rawFile string, node *graph.Node) map[string]struct{} {
-	terms := make(map[string]struct{}, 8)
+func exploreCitedFileTerms(rawFile string, node *graph.Node) (pathTerms, symbolOnlyTerms map[string]struct{}) {
+	pathTerms = make(map[string]struct{}, 6)
 	slash := strings.ReplaceAll(rawFile, "\\", "/")
 	if ext := filepath.Ext(slash); ext != "" {
 		slash = strings.TrimSuffix(slash, ext)
 	}
 	for term := range exploreTerminalTerms(slash) {
 		if _, generic := exploreCitedPathGenericSegments[term]; !generic {
-			terms[term] = struct{}{}
+			pathTerms[term] = struct{}{}
 		}
 	}
 	if node != nil {
+		symbolOnlyTerms = make(map[string]struct{}, 6)
 		for term := range exploreTerminalTerms(node.Name + " " + node.QualName) {
-			terms[term] = struct{}{}
+			if _, inPath := pathTerms[term]; !inPath {
+				symbolOnlyTerms[term] = struct{}{}
+			}
 		}
 	}
-	return terms
+	return pathTerms, symbolOnlyTerms
 }
 
 func exploreTermSetIntersectionCount(a, b map[string]struct{}) int {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
@@ -435,8 +436,44 @@ func TestPromoteExploreCitedFileIgnoresIncidentalAndReproducerMentions(t *testin
 			wantHead: f.other.Node.ID,
 		},
 		{
-			name:     "non_phrase_passing_mention",
-			task:     "Fix HTTP retry backoff timeout in scheduler; we took this from src/legacy/http_client.ts",
+			name:     "passing_took_from_semicolon",
+			task:     "Fix HTTP client retry timeout in scheduler; we took this from src/legacy/http_client.ts",
+			ordinary: []*rerank.Candidate{f.other},
+			wantHead: f.other.Node.ID,
+		},
+		{
+			name:     "passing_took_from_parens",
+			task:     "Fix HTTP client retry timeout in scheduler (we took this from src/legacy/http_client.ts)",
+			ordinary: []*rerank.Candidate{f.other},
+			wantHead: f.other.Node.ID,
+		},
+		{
+			name:     "passing_took_from_comma",
+			task:     "Fix HTTP client retry timeout in scheduler, we took this from src/legacy/http_client.ts",
+			ordinary: []*rerank.Candidate{f.other},
+			wantHead: f.other.Node.ID,
+		},
+		{
+			name:     "passing_took_from_inline",
+			task:     "The HTTP request helper we took from src/legacy/http_client.ts is fine.",
+			ordinary: []*rerank.Candidate{f.other},
+			wantHead: f.other.Node.ID,
+		},
+		{
+			name:     "non_phrase_path_cap_semicolon",
+			task:     "Fix HTTP client retry timeout in scheduler; background reference is src/legacy/http_client.ts",
+			ordinary: []*rerank.Candidate{f.other},
+			wantHead: f.other.Node.ID,
+		},
+		{
+			name:     "non_phrase_path_cap_parens",
+			task:     "Fix HTTP client retry timeout in scheduler (background reference: src/legacy/http_client.ts)",
+			ordinary: []*rerank.Candidate{f.other},
+			wantHead: f.other.Node.ID,
+		},
+		{
+			name:     "non_selected_symbols_do_not_satisfy_relevance",
+			task:     "Fix scheduler retry timeout; background reference is src/legacy/billing_export.ts",
 			ordinary: []*rerank.Candidate{f.other},
 			wantHead: f.other.Node.ID,
 		},
@@ -447,31 +484,35 @@ func TestPromoteExploreCitedFileIgnoresIncidentalAndReproducerMentions(t *testin
 			wantHead: f.other.Node.ID,
 		},
 	}
-	// Populate extra symbols in src/legacy/http_client.ts including one sharing a
-	// distant task term ("handleTimeout") so a passing mention outside the phrase
-	// list cannot pass relevance via 1-of-256 unrelated symbols.
-	extraLegacy := make([]*graph.Node, 0, 100)
-	extraLegacy = append(extraLegacy, &graph.Node{
-		ID: "frontend/src/legacy/http_client.ts::handleTimeout", Name: "handleTimeout",
-		Kind: graph.KindFunction, FilePath: "frontend/src/legacy/http_client.ts", RepoPrefix: "frontend", StartLine: 40, EndLine: 44,
-	})
-	for i := 0; i < 99; i++ {
-		extraLegacy = append(extraLegacy, &graph.Node{
-			ID: fmt.Sprintf("frontend/src/legacy/http_client.ts::helper%d", i), Name: fmt.Sprintf("helper%d", i),
-			Kind: graph.KindFunction, FilePath: "frontend/src/legacy/http_client.ts", RepoPrefix: "frontend", StartLine: 50 + i*2, EndLine: 51 + i*2,
+	// Populate non-selected symbols inside src/legacy/billing_export.ts whose names
+	// match task terms ("retry" + "timeout"), while exportInvoice (lines 1-25) stays
+	// the selected span owner, proving non-selected file symbols cannot pass relevance.
+	extraBilling := make([]*graph.Node, 0, 100)
+	extraBilling = append(extraBilling,
+		&graph.Node{
+			ID: "frontend/src/legacy/billing_export.ts::handleTimeout", Name: "handleTimeout",
+			Kind: graph.KindFunction, FilePath: "frontend/src/legacy/billing_export.ts", RepoPrefix: "frontend", StartLine: 40, EndLine: 44,
+		},
+		&graph.Node{
+			ID: "frontend/src/legacy/billing_export.ts::retryBackoff", Name: "retryBackoff",
+			Kind: graph.KindFunction, FilePath: "frontend/src/legacy/billing_export.ts", RepoPrefix: "frontend", StartLine: 46, EndLine: 50,
+		},
+	)
+	for i := 0; i < 98; i++ {
+		extraBilling = append(extraBilling, &graph.Node{
+			ID: fmt.Sprintf("frontend/src/legacy/billing_export.ts::helper%d", i), Name: fmt.Sprintf("helper%d", i),
+			Kind: graph.KindFunction, FilePath: "frontend/src/legacy/billing_export.ts", RepoPrefix: "frontend", StartLine: 52 + i*2, EndLine: 53 + i*2,
 		})
 	}
-	f.graph.AddBatch(extraLegacy, nil)
+	f.graph.AddBatch(extraBilling, nil)
 
 	for _, tc := range negatives {
 		t.Run(tc.name, func(t *testing.T) {
 			got := f.srv.promoteExploreSourceRangeCandidates(context.Background(), tc.task, tc.ordinary, f.graph, query.QueryOptions{})
 			require.Equal(t, tc.wantHead, got[0].Node.ID)
 			require.Zero(t, got[0].Signals[exploreCitedFileSignal])
-			if tc.name == "non_phrase_passing_mention" {
-				reserved, _ := reserveExploreConceptImplementation(tc.task, rerank.QueryClassConcept, got, 1)
-				require.Equal(t, tc.wantHead, reserved[0].Node.ID, "max_symbols=1 must not retain an unpromoted passing mention")
-			}
+			reserved, _ := reserveExploreConceptImplementation(tc.task, rerank.QueryClassConcept, got, 1)
+			require.Equal(t, tc.wantHead, reserved[0].Node.ID, "max_symbols=1 must not retain an unpromoted passing mention")
 		})
 	}
 
@@ -516,6 +557,26 @@ func TestPromoteExploreCitedFileMultiRepoIsolation(t *testing.T) {
 	onlyOneRepoTargets := []exploreTarget{{node: repoA, source: "export function capture() {}"}}
 	require.False(t, exploreAnswerReady("src/payments.ts", onlyOneRepoTargets))
 	require.Empty(t, exploreLocalizationExplicitTarget("Inspect src/payments.ts startup", onlyOneRepoTargets))
+
+	// A routed worktree view pins its repository unambiguously in a multi-repo
+	// workspace unless scope.RepoAllow explicitly excludes that repository.
+	routedCtx := withRequestView(context.Background(), &requestView{
+		viewRoot:     t.TempDir(),
+		materialized: &graphview.RepoView{ID: graphview.RepoViewID{RepoPrefix: "repo-a"}},
+	})
+	routedGot := multiSrv.promoteExploreSourceRangeCandidates(
+		routedCtx, "Inspect payment capture in src/payments.ts",
+		[]*rerank.Candidate{{Node: unrelated}}, multiG, ambiguousScope,
+	)
+	require.Equal(t, repoA.ID, routedGot[0].Node.ID)
+	require.Equal(t, float64(1), routedGot[0].Signals[exploreCitedFileSignal])
+
+	disjointScope := query.QueryOptions{RepoAllow: map[string]bool{"repo-b": true}}
+	disjointGot := multiSrv.promoteExploreSourceRangeCandidates(
+		routedCtx, "Inspect payment capture in src/payments.ts",
+		[]*rerank.Candidate{{Node: unrelated}}, multiG, disjointScope,
+	)
+	require.Equal(t, repoB.ID, disjointGot[0].Node.ID)
 
 	// Missing src/index.ts in a bare graph must not suffix-fallback to root index.ts.
 	bareGot := multiSrv.promoteExploreSourceRangeCandidates(

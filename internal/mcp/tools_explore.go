@@ -637,6 +637,10 @@ func exploreAnswerDraft(task string, targets []exploreTarget) []exploreDraftEntr
 		overlap, longest := exploreDraftTermOverlap(queryTerms, n)
 		_, allowRepoStrip := repoStripAuthorizedKeys[exploreDraftNodeKey(n)]
 		allowRepoStrip = allowRepoStrip && direct
+		// Draft ordering is presentation-only (never completion authority), so
+		// cited-file targets keep allowWholeFilePath=true here to stay near the
+		// top of the draft even on concept tasks where answer_ready withholds
+		// whole-file completion authority.
 		explicitAnchor := exploreLocalizationExplicitAnchorWithOptions(query, n, intent, allowRepoStrip, true) ||
 			exploreQualifiedSyntacticAnchorsMatchNode(qualifiedAnchors, n)
 		demotedFixture := exploreIsFixtureNode(n) && exploreLocalizationTestLaneNodeWithIntent(task, n, intent)
@@ -1515,8 +1519,8 @@ func exploreAnswerReady(task string, targets []exploreTarget) bool {
 	matchedNode := func(node *graph.Node) int { return matchedNodeFor(node, queryTerms) }
 	head := targets[0]
 	headMatches := matchedNode(head.node)
-	allowWholeFilePath := class == rerank.QueryClassPath
-	headAllow := head.citedFile && allowWholeFilePath
+	allowWholeFilePath := class == rerank.QueryClassPath || !head.citedFile
+	headAllow := head.citedFile && class == rerank.QueryClassPath
 	headExplicit := exploreLocalizationExplicitAnchorWithOptions(query, head.node, intent, headAllow, allowWholeFilePath)
 	strongSourceLiteral := head.sourceLiteral && head.sourceLiteralCallee && !head.exactContentAmbiguous
 	if class == rerank.QueryClassConcept && !headExplicit &&
@@ -1940,9 +1944,9 @@ func exploreLocalizationExplicitTarget(task string, targets []exploreTarget) str
 	if class == rerank.QueryClassConcept {
 		query = stripLeadingExploreDirective(query)
 	}
-	allowWholeFilePath := class == rerank.QueryClassPath
 	for _, target := range targets {
-		allow := target.citedFile && allowWholeFilePath
+		allowWholeFilePath := class == rerank.QueryClassPath || !target.citedFile
+		allow := target.citedFile && class == rerank.QueryClassPath
 		if target.node != nil && exploreLocalizationExplicitAnchorWithOptions(query, target.node, intent, allow, allowWholeFilePath) {
 			return target.node.ID
 		}
@@ -1965,9 +1969,9 @@ func exploreLocalizationExactTarget(task string, targets []exploreTarget) string
 	if class == rerank.QueryClassConcept {
 		query = stripLeadingExploreDirective(query)
 	}
-	allowWholeFilePath := class == rerank.QueryClassPath
 	for _, target := range targets {
-		allow := target.citedFile && allowWholeFilePath
+		allowWholeFilePath := class == rerank.QueryClassPath || !target.citedFile
+		allow := target.citedFile && class == rerank.QueryClassPath
 		if target.node != nil && exploreLocalizationExplicitAnchorWithOptions(query, target.node, intent, allow, allowWholeFilePath) {
 			return target.node.ID
 		}
@@ -6483,6 +6487,76 @@ func exploreHasClosingDoubleQuote(line string, start, backtickWidth int) bool {
 	return false
 }
 
+// exploreBracketStartsCodeArray distinguishes code subscripts and array
+// literals (`d['k']`, `['a', 'b']`, `[user, 'admin']`, `[f(x), 'y']`) from
+// multi-word prose brackets such as `[the docs, 'here']`.
+func exploreBracketStartsCodeArray(line string, openIdx int) bool {
+	if openIdx > 0 {
+		prevR, _ := utf8.DecodeLastRuneInString(line[:openIdx])
+		if unicode.IsLetter(prevR) || unicode.IsDigit(prevR) || strings.ContainsRune("_$)]", prevR) {
+			return true
+		}
+	}
+	start := openIdx + 1
+	for start < len(line) && (line[start] == ' ' || line[start] == '\t') {
+		start++
+	}
+	if start >= len(line) {
+		return false
+	}
+	switch line[start] {
+	case '\'', '"', '{', '[':
+		return true
+	}
+	if line[start] >= '0' && line[start] <= '9' {
+		return true
+	}
+	limit := min(len(line), start+64)
+	paren, sepIdx := 0, -1
+	for k := start; k < limit; k++ {
+		switch line[k] {
+		case '(':
+			paren++
+		case ')':
+			paren = max(0, paren-1)
+		case ',':
+			if paren == 0 {
+				sepIdx = k
+			}
+		case ']':
+			if paren == 0 {
+				return false
+			}
+		}
+		if sepIdx >= 0 {
+			break
+		}
+	}
+	if sepIdx <= start {
+		return false
+	}
+	elem := strings.TrimSpace(line[start:sepIdx])
+	if elem == "" {
+		return false
+	}
+	first, _ := utf8.DecodeRuneInString(elem)
+	if !unicode.IsLetter(first) && !strings.ContainsRune("_$!-+*&", first) {
+		return false
+	}
+	paren = 0
+	for _, r := range elem {
+		switch {
+		case r == '(':
+			paren++
+		case r == ')':
+			paren = max(0, paren-1)
+		case unicode.IsSpace(r) && paren == 0:
+			return false
+		}
+	}
+	return paren == 0
+}
+
 func exploreSingleQuotedCodeLiterals(text string, includeStandalone bool) []string {
 	if !strings.ContainsRune(text, '\'') {
 		return nil
@@ -6532,19 +6606,7 @@ func exploreSingleQuotedCodeLiterals(text string, includeStandalone bool) []stri
 					braceDepth = max(0, braceDepth-1)
 				case '[':
 					if bracketDepth < len(bracketIsCode) {
-						nextPos := i + 1
-						for nextPos < len(line) && (line[nextPos] == ' ' || line[nextPos] == '\t') {
-							nextPos++
-						}
-						prevTarget := false
-						if i > 0 {
-							prevR, _ := utf8.DecodeLastRuneInString(line[:i])
-							prevTarget = unicode.IsLetter(prevR) || unicode.IsDigit(prevR) || strings.ContainsRune("_$)]", prevR)
-						}
-						nextCode := nextPos < len(line) &&
-							(line[nextPos] == '\'' || line[nextPos] == '"' || line[nextPos] == '{' || line[nextPos] == '[' ||
-								(line[nextPos] >= '0' && line[nextPos] <= '9'))
-						bracketIsCode[bracketDepth] = prevTarget || nextCode
+						bracketIsCode[bracketDepth] = exploreBracketStartsCodeArray(line, i)
 					}
 					bracketDepth++
 				case ']':
