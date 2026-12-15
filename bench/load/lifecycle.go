@@ -222,6 +222,11 @@ func privateEnv(root, socket, gitConfig string) []string {
 		"GORTEX_DAEMON_SOCKET": socket, "GORTEX_DAEMON_PIDFILE": filepath.Join(root, "daemon.pid"), "GORTEX_DAEMON_LOGFILE": filepath.Join(root, "daemon.log"),
 		"GORTEX_DAEMON_PPROF_ADDR": "127.0.0.1:0", "GORTEX_TOOLS": "facade-v1", "GORTEX_TOOLS_MODE": "hide",
 		"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": gitConfig, "GIT_TERMINAL_PROMPT": "0",
+		// A commit past git's loose-object threshold starts detached auto
+		// maintenance, which packs and deletes loose objects while the next
+		// clone of that repository is still copying them.
+		"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false",
+		"GIT_CONFIG_KEY_1": "gc.auto", "GIT_CONFIG_VALUE_1": "0",
 	}
 	var env []string
 	for _, entry := range os.Environ() {

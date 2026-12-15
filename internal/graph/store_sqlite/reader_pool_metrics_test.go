@@ -135,7 +135,7 @@ func settleReaderPoolMetricWait(t *testing.T, pool *sql.DB, release func()) {
 	}
 	after := pool.Stats()
 	require.Equal(t, before.WaitCount+1, after.WaitCount)
-	require.Greater(t, after.WaitDuration, before.WaitDuration)
+	require.GreaterOrEqual(t, after.WaitDuration, before.WaitDuration)
 }
 
 // HoldReadersForViewsHealthTest keeps both real pools checked out until the

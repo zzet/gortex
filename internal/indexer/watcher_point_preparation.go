@@ -125,7 +125,7 @@ func (p *watcherPointPreparation) prepare(ctx context.Context) {
 		return
 	}
 	p.ctx, p.idx, p.before, p.policy, p.extractor = ctx, idx, before, policy, extractor
-	probe, ok, _ := idx.prepareFileDeltaWithPointAdmissionObserved(p.path, false, nil, p)
+	probe, ok, _ := idx.prepareFileDeltaWithPointAdmissionObserved(p.path, false, nil, p, nil)
 	if !ok {
 		return
 	} // original protected executor owns every failure/fallback write

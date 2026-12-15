@@ -333,6 +333,7 @@ type checkoutOutcome struct {
 	Preserved       []dependentPayload `json:"preserved"`
 	Blockers        []string           `json:"blockers"`
 	Demoted         bool               `json:"demoted"`
+	Pending         bool               `json:"pending"`
 	NodesRemoved    int                `json:"nodes_removed"`
 	EdgesRemoved    int                `json:"edges_removed"`
 	RevokedIntents  []string           `json:"revoked_intents"`

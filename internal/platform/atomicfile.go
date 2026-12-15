@@ -1,9 +1,27 @@
 package platform
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"time"
 )
+
+// ErrSharingViolation reports that a file replace or delete exhausted its
+// retry budget because another handle held the path open.
+var ErrSharingViolation = errors.New("sharing violation: file is held open by another handle")
+
+type transientFileErrorKind int
+
+const (
+	transientFileErrorNone transientFileErrorKind = iota
+	transientFileErrorSharing
+	transientFileErrorAccessDenied
+)
+
+func transientSharingError(err error) bool {
+	return classifyTransientFileError(err) != transientFileErrorNone
+}
 
 // ClaimMarkerSuffix is appended to a path to name the exclusive marker
 // ClaimFile and ConsumeFile create while they claim it. A directory sweeper
@@ -50,14 +68,49 @@ const (
 // ERROR_FILE_NOT_FOUND, which means another caller already moved it and no
 // amount of waiting brings it back.
 func ReplaceFile(oldpath, newpath string) error {
-	return retryTransientWithin(func() error { return os.Rename(oldpath, newpath) }, transientRetryBudget, transientRetryDelay, transientRetryMaxDelay)
+	return replaceFileWith(func() error { return os.Rename(oldpath, newpath) }, newpath, classifyTransientFileError, transientRetryBudget, transientRetryDelay, transientRetryMaxDelay)
+}
+
+func replaceFileWith(op func() error, newpath string, classify func(error) transientFileErrorKind, budget, delay, maxDelay time.Duration) error {
+	start := time.Now()
+	err := retryTransientWithinFunc(op, func(e error) bool { return classify(e) != transientFileErrorNone }, budget, delay, maxDelay)
+	if kind := classify(err); kind != transientFileErrorNone {
+		return wrapTransientFileError("rename", newpath, kind, err, time.Since(start))
+	}
+	return err
 }
 
 // RemoveFile deletes path, absorbing transient Windows sharing refusals caused
 // by readers that have not yet released their handle. On POSIX no error is
 // transient, so the remove runs exactly once.
 func RemoveFile(path string) error {
-	return retryTransientWithin(func() error { return os.Remove(path) }, transientRetryBudget, transientRetryDelay, transientRetryMaxDelay)
+	return removeFileWith(func() error { return os.Remove(path) }, path, classifyTransientFileError, transientRetryBudget, transientRetryDelay, transientRetryMaxDelay)
+}
+
+func removeFileWith(op func() error, path string, classify func(error) transientFileErrorKind, budget, delay, maxDelay time.Duration) error {
+	start := time.Now()
+	err := retryTransientWithinFunc(op, func(e error) bool { return classify(e) != transientFileErrorNone }, budget, delay, maxDelay)
+	if kind := classify(err); kind != transientFileErrorNone {
+		return wrapTransientFileError("remove", path, kind, err, time.Since(start))
+	}
+	return err
+}
+
+func wrapTransientFileError(op, path string, kind transientFileErrorKind, err error, waited time.Duration) error {
+	if err == nil {
+		return nil
+	}
+	rounded := waited.Round(time.Millisecond)
+	switch kind {
+	case transientFileErrorSharing:
+		return fmt.Errorf("%s %s failed due to %w (retried for %s): %w",
+			op, path, ErrSharingViolation, rounded, err)
+	case transientFileErrorAccessDenied:
+		return fmt.Errorf("%s %s failed: access denied after retrying for %s: the file may be held open, pending deletion, or read-only: %w",
+			op, path, rounded, err)
+	default:
+		return err
+	}
 }
 
 // ClaimFile grants exactly one caller the right to consume path and retires it
@@ -224,9 +277,13 @@ func removeFile(path string) error {
 // capped by the remaining budget. On POSIX no error is transient, so op runs
 // exactly once.
 func retryTransientWithin(op func() error, budget, delay, maxDelay time.Duration) error {
+	return retryTransientWithinFunc(op, transientSharingError, budget, delay, maxDelay)
+}
+
+func retryTransientWithinFunc(op func() error, isSharing func(error) bool, budget, delay, maxDelay time.Duration) error {
 	deadline := time.Now().Add(budget)
 	err := op()
-	for err != nil && transientSharingError(err) {
+	for err != nil && isSharing(err) {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			break

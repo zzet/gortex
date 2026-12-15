@@ -50,6 +50,13 @@ const (
 	// reconnect and no change to tracking configuration.
 	ErrCodeRepoLoading ErrorCode = "repo_loading"
 
+	// ErrCodeRepoRebuilding — the cwd belongs to a configured repository
+	// whose warmup is running a whole-repo re-track: its files were evicted
+	// and are being parsed again. Retryable, with that repository's own
+	// phase and percent; tools start working in place once the rebuild
+	// publishes. Re-tracking would only restart the rebuild.
+	ErrCodeRepoRebuilding ErrorCode = "repo_rebuilding"
+
 	// ErrCodeStoreBusy reports transient SQLite contention on a symbol search.
 	ErrCodeStoreBusy ErrorCode = "store_busy"
 
@@ -144,6 +151,22 @@ type StructuredError struct {
 	Message   string         `json:"message"`
 	Retriable bool           `json:"retriable,omitempty"`
 	Data      map[string]any `json:"data,omitempty"`
+}
+
+// RepoNotTrackedError returns the canonical refusal for a client-reported cwd
+// that is outside every tracked repository. Keeping the human-readable message
+// and recovery fields here lets MCP and REST expose the same contract while
+// retaining their transport-specific envelopes.
+func RepoNotTrackedError(cwd string) StructuredError {
+	const recovery = "Use `gortex repos` to list tracked repositories, then reconnect MCP with its working directory inside the intended repository."
+	return StructuredError{
+		ErrorCode: ErrCodeRepoNotTracked,
+		Message:   fmt.Sprintf("repository not tracked: %s. %s", cwd, recovery),
+		Data: map[string]any{
+			"path":       cwd,
+			"suggestion": fmt.Sprintf("%s Alternatively, run `gortex track %s` to include this repo in the shared graph.", recovery, cwd),
+		},
+	}
 }
 
 // NewStructuredErrorResult returns a CallToolResult whose IsError is
