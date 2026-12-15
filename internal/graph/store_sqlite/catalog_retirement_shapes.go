@@ -110,13 +110,15 @@ func (c *Catalog) RetainedLayerSnapshot(ctx context.Context, checkouts []string,
 	}
 	pool := c.store.readPool()
 	var reader generationCostQueryer = pool
+	var tx *sql.Tx
 	// Each checkout can contribute two generation IDs not present in ids.
 	if 2*len(checkouts)+len(ids) > retirementShapesBatch {
-		tx, err := pool.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		var err error
+		tx, err = pool.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		if err != nil {
 			return snapshot, err
 		}
-		defer tx.Rollback()
+		defer func() { _ = tx.Rollback() }()
 		reader = tx
 	}
 	snapshot.Routes = make(map[string]RetainedLayerRoute, len(checkouts))
@@ -128,6 +130,11 @@ func (c *Catalog) RetainedLayerSnapshot(ctx context.Context, checkouts []string,
 			return RetainedLayerSnapshot{}, fmt.Errorf("retained layer snapshot: %w", err)
 		}
 		checkouts, ids = checkouts[nc:], ids[ng:]
+	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return RetainedLayerSnapshot{}, fmt.Errorf("retained layer snapshot: %w", err)
+		}
 	}
 	return snapshot, nil
 }

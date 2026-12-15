@@ -111,8 +111,7 @@ func TestProjectRetainedCostMarginalParentPin(t *testing.T) {
 	tip, other := f.tip(parent, 1), f.tip(0, 8)
 	require.NoError(t, f.store.EnsureRowCounters(t.Context()))
 	req := RetainedCostProjectionRequest{Scope: f.ref, CurrentRoots: []int64{tip}, PinRoots: []int64{parent}}
-	p, err := ProjectRetainedCost(nil, f.cat, req)
-	require.NoError(t, err)
+	p := f.project(req)
 	require.Equal(t, p.Current, p.Projected)
 	require.Nil(t, p.NewlyPinnedIDs)
 	require.Zero(t, p.Marginal.Generations)
