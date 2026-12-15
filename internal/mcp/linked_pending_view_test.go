@@ -360,6 +360,12 @@ func TestLinkedPendingGraphReadRequiresProjectionBindingForExactness(t *testing.
 	require.False(t, projected.IsError, viewResultText(t, projected))
 	require.Contains(t, viewResultText(t, projected), linkedPendingID)
 
+	strict := guardE2ECall(t, f.srv, reader, 11, "search_symbols", map[string]any{
+		"query": "LifecycleBlocked", "debug": true, "format": "json", "require_exact": true,
+	})
+	require.True(t, strict.IsError)
+	require.Contains(t, viewResultText(t, strict), graphview.CodeViewBuilding)
+
 	blocker.unblock()
 	f.awaitMutation(t, f.worktree, edit.written)
 }

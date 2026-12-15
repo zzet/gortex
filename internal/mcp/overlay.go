@@ -448,6 +448,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				probe()
 			}
 		}
+		if view != nil && len(view.pendingGraphProjectionKeys) > 0 {
+			ctx = withRequestProjectionFacts(ctx)
+		}
 		res, hErr := s.invokeAcknowledgedLeaf(ctx, req, h)
 		// A refusal carries no answer to tear, so it stands. Audited reads
 		// with a projection allowance are checked later, once their own

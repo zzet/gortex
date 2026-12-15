@@ -8,11 +8,24 @@ import (
 
 // markWorktreeRouteBehind runs after the handler, when a refresh admitted
 // during the read is visible. The leased route still identifies the snapshot
-// that answered. Pending checkout projections have their own source checks.
+// that answered. Whole-checkout reads of a withdrawn route also need the
+// projection evidence selected by their handler; admission alone only proves
+// that the projections were available before the handler started.
 func (s *Server) markWorktreeRouteBehind(ctx context.Context, view *requestView) {
-	if view == nil || view.kind != requestViewKindWorktree || view.rider == nil ||
-		view.answerIdentity == nil || s.requestIsMutationFromContext(ctx) ||
-		!s.lifecycle.CheckoutRouteBehind(view.rider.CheckoutID, view.viewRoot, view.answerIdentity.sourceFingerprint) {
+	if view == nil || view.rider == nil {
+		return
+	}
+	switch view.kind {
+	case requestViewKindWorktree:
+		if view.answerIdentity == nil || s.requestIsMutationFromContext(ctx) ||
+			!s.lifecycle.CheckoutRouteBehind(view.rider.CheckoutID, view.viewRoot, view.answerIdentity.sourceFingerprint) {
+			return
+		}
+	case requestViewKindWorktreePending:
+		if boundPendingGraphProjections(ctx, view.pendingGraphProjectionKeys) {
+			return
+		}
+	default:
 		return
 	}
 	view.mu.Lock()
@@ -30,4 +43,25 @@ func (s *Server) markWorktreeRouteBehind(ctx context.Context, view *requestView)
 		outcome.fresh, outcome.reason = false, graphview.CodeViewBuilding
 		view.freshness = &outcome
 	}
+}
+
+// boundPendingGraphProjections checks only the handler's retained evidence.
+// A projection can retire after the view was pinned, while the pinned store
+// continues to serve the pre-edit bytes that projection masked.
+func boundPendingGraphProjections(ctx context.Context, keys []string) bool {
+	if len(keys) == 0 {
+		return true // Scoped file handlers check their target's current source.
+	}
+	facts, _ := ctx.Value(requestProjectionFactsKey{}).(*requestProjectionFacts)
+	if facts == nil {
+		return false
+	}
+	facts.mu.RLock()
+	defer facts.mu.RUnlock()
+	for _, key := range keys {
+		if facts.entries[key] == nil {
+			return false
+		}
+	}
+	return len(facts.deferredFiles) == 0
 }

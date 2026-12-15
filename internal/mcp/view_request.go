@@ -82,6 +82,9 @@ type requestView struct {
 	// core reader falls back to the base corpus.
 	checkoutRouteBuilding bool
 	checkoutRouteBehind   bool
+	// Whole-checkout pending reads must bind the projections that justified
+	// selection before their withdrawn stack can claim exactness.
+	pendingGraphProjectionKeys []string
 	// suppressBufferOverlay is set only for an unavailable checkout's
 	// primary-base fallback. Grace answers must exclude both persisted dirty
 	// state and session buffers; a normal cold-build fallback may still compose
