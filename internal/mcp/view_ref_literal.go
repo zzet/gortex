@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
@@ -19,8 +20,10 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 	}
 	files := view.files
 	idx := s.indexer
+	repos := []string{files.repoPrefix}
 	if s.multiIndexer != nil {
 		idx = s.multiIndexer.GetIndexer(files.repoPrefix)
+		repos = s.multiIndexer.RepoPrefixes()
 	}
 	if idx == nil || view.reader == nil {
 		return viewTextUnavailable(view, "no scoped reader or indexer is available for the committed tree"), nil
@@ -31,7 +34,10 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 	}
 	session, bound := s.sessionScopeOptions(ctx)
 	scope := queryOptionsForResolvedScope(resolved)
-	prefixes := expandPathPrefixesWithRepos(normalizePathPrefixes(paths), []string{files.repoPrefix})
+	shared, perRepo := splitPathFilterForRepos(paths, repos)
+	prefixes := append(shared, perRepo[files.repoPrefix]...)
+	// A different repo's qualified filters select no paths here. An empty remainder selects this entire repo.
+	filtered := (len(prefixes) > 0 || len(perRepo) > 0) && !slices.Contains(prefixes, "")
 	var usage sourceTextUsage
 	var bounded bool
 	matches := make([]enrichedTextMatch, 0)
@@ -42,7 +48,8 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 		if n == nil || n.RepoPrefix != files.repoPrefix || (bound && !session.ScopeAllows(n)) || !scope.ScopeAllows(n) {
 			continue
 		}
-		if len(prefixes) > 0 && !pathMatchesAnyPrefix(n.FilePath, prefixes) {
+		rel := repoRelativePath(n)
+		if filtered && !pathMatchesAnyPrefix(rel, prefixes) {
 			continue
 		}
 		maxBytes, err := usage.nextReadLimit()
@@ -50,7 +57,6 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 			bounded = true
 			break
 		}
-		rel := repoRelativePath(n)
 		data, _, err := tree.ReadRegularFile(ctx, rel, maxBytes)
 		if err != nil {
 			if errors.Is(err, source.ErrRegularFileTooLarge) {

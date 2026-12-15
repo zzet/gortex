@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -63,6 +65,7 @@ func TestRefLiteralSearchPreservesScopeAndRedaction(t *testing.T) {
 	}{
 		{"publicmarker", 1},
 		{"SyntheticFixture1", 0},
+		{"redacted", 0},
 		{"binarymarker", 0},
 		{"working-copy", 0},
 	} {
@@ -71,6 +74,30 @@ func TestRefLiteralSearchPreservesScopeAndRedaction(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, res.IsError, viewResultText(t, res))
 		require.Len(t, searchTextMatchPaths(t, res), tc.count, tc.query)
+	}
+}
+
+func TestRefLiteralSearchQualifiedPathSelectsOnlyOneFile(t *testing.T) {
+	stack := newRefStack(t)
+	require.NoError(t, os.Mkdir(filepath.Join(stack.repo, "repo"), 0755))
+	refWriteFiles(t, stack.repo, map[string]string{"repo/keep.go": "package nested\nfunc NestedMarker() {}\n"})
+	refGit(t, stack.repo, "add", "repo/keep.go")
+	refGit(t, stack.repo, "commit", "-m", "add a path starting with the repository prefix")
+	const ref = "refs/heads/main"
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	for _, tc := range []struct {
+		filter string
+		paths  []string
+	}{
+		{"repo/keep.go", nil},
+		{"repo/repo/keep.go", []string{"repo/repo/keep.go"}},
+		{"repo", []string{"repo/repo/keep.go"}},
+	} {
+		res, err := stack.call(t, "search_text", refSelector("git_ref", ref),
+			map[string]any{"query": "NestedMarker", "path": tc.filter, "limit": 1}, stack.srv.handleSearchText)
+		require.NoError(t, err)
+		require.False(t, res.IsError, viewResultText(t, res))
+		require.ElementsMatch(t, tc.paths, searchTextMatchPaths(t, res), tc.filter)
 	}
 }
 
