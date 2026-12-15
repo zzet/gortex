@@ -47,10 +47,7 @@ func assertNamesTextCapability(t *testing.T, res *mcplib.CallToolResult) {
 	}
 }
 
-// TestSearchTextRefusesACommitSelector keeps the refusal for the selector
-// with no working copy: there is nothing on disk holding that tree, so the
-// search is refused rather than answered out of the canonical checkout — whose
-// bytes would have matched.
+// A commit selector must never search the canonical checkout.
 func TestSearchTextRefusesACommitSelector(t *testing.T) {
 	stack := newRefStack(t)
 	stack.awaitRefViewReady(t, graphview.SelectorCommit, stack.featureCommit)
@@ -80,8 +77,7 @@ func TestSearchTextRefusesACommitSelector(t *testing.T) {
 	}
 }
 
-// A strict request still requires the trigram index. A bounded scan cannot
-// satisfy this stronger contract.
+// A bounded scan cannot satisfy a request for the trigram index.
 func TestSearchTextRefusalIsTheCapabilityEvaluationsRefusal(t *testing.T) {
 	stack := newRefStack(t)
 	stack.awaitRefViewReady(t, graphview.SelectorGitRef, "refs/heads/feature")

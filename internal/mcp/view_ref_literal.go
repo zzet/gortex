@@ -12,9 +12,7 @@ import (
 	"github.com/zzet/gortex/internal/indexer/source"
 )
 
-// A committed ref has no trigram index. Search only the file nodes selected by
-// its pinned reader, against the blobs of that same tree. Strict search.text
-// requests still require the index and are refused by the capability gate.
+// Read only blobs from the selected tree because no working copy holds this ref.
 func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, view *requestView, query string, limit, requestedLimit int, resolved ResolvedScope, paths []string) (*mcp.CallToolResult, error) {
 	if err := view.completeness().Evaluate([]graphview.CapabilityID{graphview.CapSyntaxGraph, graphview.CapSourceSnapshot}, nil); err != nil {
 		return mcp.NewToolResultError("search_text: " + err.Error()), nil

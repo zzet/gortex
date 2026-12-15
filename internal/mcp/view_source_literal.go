@@ -16,9 +16,7 @@ import (
 // that renamed or deleted a name the canonical checkout still holds then got
 // the canonical line back, attributed to the worktree's view and labelled
 // exact and fresh, while search_text through the same view correctly found
-// nothing. This secondary lookup requires an index. Only an explicit
-// literal search can opt into scanning a committed tree. Never fall through
-// to the canonical searchers.
+// nothing. Secondary lookups require the selected index and never fall back.
 //
 // Buffer overlays are not composed in: search_text through a view does not
 // compose them either, and the two lanes must report the same bytes.
