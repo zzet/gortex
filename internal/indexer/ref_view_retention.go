@@ -422,7 +422,13 @@ func (l *CheckoutLifecycle) applyRefViewRetention(ctx context.Context, retirePay
 				retired++
 				viewmetrics.Count(viewmetrics.GenerationSweepCollectedTotal, viewmetrics.SweepRefView)
 			} else {
-				l.oweRetirement(candidate.generationID)
+				// Rebuild the queue even after restart, but don't credit a retry
+				// or durable retirement debt still present in this inventory.
+				added := l.oweRetirement(candidate.generationID)
+				if added == 0 || candidate.state == store_sqlite.ViewGenerationSuperseded ||
+					candidate.state == store_sqlite.ViewGenerationRetiring {
+					return false
+				}
 			}
 			if candidate.refViewID == "" && candidate.reason != "" {
 				viewmetrics.Count(viewmetrics.RefViewEvictedTotal, candidate.reason)
@@ -433,7 +439,7 @@ func (l *CheckoutLifecycle) applyRefViewRetention(ctx context.Context, retirePay
 	return retired
 }
 
-// Charge each inventory row once. Only a successful handoff or collection
+// Charge each inventory row once. Only a fresh handoff or collection
 // relieves pressure; skipping a held payload or losing a guard does not.
 func (l *CheckoutLifecycle) refViewEvictions(ctx context.Context, inventory refViewGraphInventory, evict func(refViewCandidate) bool) {
 	cutoff := l.clock().Add(-l.refViewRetention.RetainInactive).Unix()

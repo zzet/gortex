@@ -533,6 +533,79 @@ func TestQueueRefViewRetirementIsDurableAndWaitsForLease(t *testing.T) {
 	}
 }
 
+func TestQueueRefViewRetirementBlockedAcrossSweeps(t *testing.T) {
+	for _, blocker := range []string{"lease", "wal"} {
+		for _, reason := range []string{viewmetrics.EvictedOverCount, viewmetrics.EvictedOverBytes} {
+			t.Run(blocker+"/"+reason, func(t *testing.T) {
+				f := newRetentionFixture(t, RefViewRetention{})
+				l := f.lifecycle
+				gate := NewViewBuildGate()
+				gate.Open()
+				l.SetBuildGate(gate)
+				p := f.publishGeneration("blocked")
+				q := f.failedGeneration("eligible")
+				if reason == viewmetrics.EvictedOverCount {
+					l.refViewRetention.MaxCachedGenerations = 1
+				} else {
+					l.refViewRetention.MaxBytesPerGraph = f.graphBytes() - 1
+				}
+				if blocker == "lease" {
+					lease := l.leases.Acquire(p)
+					defer lease.Release()
+				} else {
+					l.walBytes = func() int64 { return deferredRetirementWALPause + 1 }
+				}
+
+				// The first handoff covers the excess. Serve just that queue: a
+				// full worker discovery independently finds all failed builds.
+				l.queueRefViewRetirements(t.Context())
+				require.Equal(t, map[int64]struct{}{p: {}}, l.owedRetirementSet())
+				n, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{p}, nil, nil)
+				require.NoError(t, err)
+				require.Zero(t, n)
+				require.True(t, pending)
+				requireGenerationStateWithPayload(t, f.store, p, store_sqlite.ViewGenerationSuperseded)
+
+				// Re-offering P cannot relieve pressure again. Q must now be
+				// selected, and subsequent retries must not count it twice.
+				before := viewmetrics.Read()
+				l.queueRefViewRetirements(t.Context())
+				require.Equal(t, map[int64]struct{}{p: {}, q: {}}, l.owedRetirementSet())
+				requireGenerationStateWithPayload(t, f.store, p, store_sqlite.ViewGenerationSuperseded)
+				l.queueRefViewRetirements(t.Context())
+				require.EqualValues(t, 1, counterDeltaKey(before, viewmetrics.Read(), viewmetrics.RefViewEvictedTotal+"{reason="+reason+"}"))
+			})
+		}
+	}
+}
+
+func TestQueueRefViewRetirementExistingDebtStaysCharged(t *testing.T) {
+	for _, state := range []store_sqlite.ViewGenerationState{
+		store_sqlite.ViewGenerationFailed, store_sqlite.ViewGenerationSuperseded, store_sqlite.ViewGenerationRetiring,
+	} {
+		t.Run(string(state), func(t *testing.T) {
+			f := newRetentionFixture(t, RefViewRetention{MaxCachedGenerations: 1})
+			var p int64
+			if state == store_sqlite.ViewGenerationFailed {
+				p = f.failedGeneration("already-owed")
+				f.lifecycle.oweRetirement(p)
+			} else {
+				// After restart the durable state survives without a queue entry.
+				p = f.publishGeneration("recovered")
+				require.NoError(t, f.store.MarkPayloadGenerationSuperseded(t.Context(), p))
+				if state == store_sqlite.ViewGenerationRetiring {
+					require.NoError(t, f.catalog.BeginViewGenerationRetirement(t.Context(), p))
+				}
+				require.Empty(t, f.lifecycle.owedRetirementSet())
+			}
+			f.now = f.now.Add(time.Minute)
+			q := f.failedGeneration("eligible")
+			f.lifecycle.queueRefViewRetirements(t.Context())
+			require.Equal(t, map[int64]struct{}{p: {}, q: {}}, f.lifecycle.owedRetirementSet())
+		})
+	}
+}
+
 func TestQueueRefViewRetirementRejectsStalePointerCandidate(t *testing.T) {
 	f := newRetentionFixture(t, RefViewRetention{})
 	f.lifecycle.owed = map[int64]struct{}{}
