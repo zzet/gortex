@@ -359,30 +359,28 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	if rootErr != nil {
 		return mcp.NewToolResultError(rootErr.Error()), nil
 	}
+	control := checkoutControlFromContext(ctx)
+	checkoutScoped := control != nil && control.CheckoutScoped
+	var freshness requestFreshness
+	if !checkoutScoped {
+		// Capture the admitted deadline before Git discovery or diffing can outlast it.
+		freshness = takeRequestFreshness(&req)
+	}
 	// Check for an enclosing repository only inside the cancellable run.
 	if s.embeddedIndexRoot != "" {
 		if top := gitRepoRoot(ctx, repoRoot); top == "" || pathkey.CanonicalPath(top) != repoRoot {
 			return mcp.NewToolResultError("could not verify the embedded index as a Git working tree root"), nil
 		}
 	}
-	control := checkoutControlFromContext(ctx)
-	checkoutScoped := control != nil && control.CheckoutScoped
 	var pending bool
 	var freshnessErr error
 	var label relationFreshness
 	var diff *analysis.DiffResult
-	var freshness requestFreshness
 	var keys []string
 	var deadline time.Time
 	if checkoutScoped {
 		pending, freshnessErr = s.mutationFreshnessSummaryForRepos(ctx, repoPrefix)
 	} else {
-		// Read the freshness knobs before git runs. The middleware admitted
-		// a wait_deadline still in the future; one read after a slow diff can
-		// have passed by then, and a passed deadline no longer bounds the
-		// impact walk below, which would then wait its own 3 s budget at a
-		// held topology gate.
-		freshness = takeRequestFreshness(&req)
 		// Diff the files first: they are the relation scope the wait below
 		// is bounded to, so an edit elsewhere in the repository neither
 		// delays nor labels this answer.
