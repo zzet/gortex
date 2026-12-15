@@ -1278,6 +1278,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 				sort.Strings(ids)
 				normalized["ids"] = strings.Join(ids, ",")
 				delete(normalized, "path")
+				ctx = withImpactTargetFile(ctx, path)
 			}
 		}
 	}

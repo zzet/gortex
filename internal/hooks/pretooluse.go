@@ -561,10 +561,8 @@ func enrichWithProbe(input HookInput, port int, probe fileScopeProbe) enrichResu
 		return enrichTask(input.ToolInput, port)
 	case "Bash":
 		return enrichBashWithProbe(input.ToolInput, input.CWD, probe)
-	case "Edit":
-		return enrichEditWithProbe(input.ToolInput, input.CWD, probe)
-	case "Write":
-		return enrichWriteWithProbe(input.ToolInput, input.CWD, probe)
+	case "Edit", "Write":
+		return lookup.enrichNativeWrite(input.ToolName, input.ToolInput, input.CWD, probe)
 	case gortexReadFileTool, gortexEditingContextTool, gortexCompactReadTool:
 		return enrichGortexRead(input.ToolName, input.ToolInput)
 	default:
@@ -618,6 +616,7 @@ func (lookup *hookRepoLookup) enrichRead(toolInput map[string]any, cwd string, p
 		reason.WriteString("  - `read(operation:\"editing_context\", target:{file:\"<path>\"})` — full editing context\n")
 		reason.WriteString(gcxTip)
 		reason.WriteString(toolref.MCPRequiredLine())
+		reason.WriteString(noGortexToolsRestartTip)
 		// Naming the replacement tool without showing what the graph holds
 		// makes the caller spend its next turn asking for what the hook can
 		// already see. The outline is additive: with no answer the deny reads
@@ -656,6 +655,12 @@ func (lookup *hookRepoLookup) enrichRead(toolInput map[string]any, cwd string, p
 // compact-output option at the exact moment they are picking a tool call.
 // Public tools nest response shaping under output.
 const gcxTip = "  - For compact output, pass `output:{format:\"gcx\"}`.\n"
+
+// noGortexToolsRestartTip closes the hard Read deny. A session that was
+// already running when Gortex was installed never loaded its MCP tools, so
+// the redirect names tools it cannot call while the native Read stays
+// blocked; only a new session picks them up (#2405).
+const noGortexToolsRestartTip = "  - If no Gortex tools are available in this session at all, it likely started before Gortex was installed: ask the user to restart the session so it loads them.\n"
 
 // isNarrowRead returns true if the Read has offset+limit targeting a small range,
 // indicating the agent is reading a specific section for editing.
@@ -1869,11 +1874,7 @@ func editBlockingEnabled() bool {
 	return envGateEnabled(editBlockingEnvVar)
 }
 
-// writeRedirect renders the one answer every write door gives for a
-// mutation of indexed source: what was written, why the graph path is
-// different, and which operation to use instead. Edit, Write, and a shell
-// write share it so no door can drift into being the quiet one — the whole
-// failure this guards against is an agent finding the door that says nothing.
+// writeRedirect renders the standard advice for mutations of indexed source.
 func writeRedirect(subject string, alternatives ...string) enrichResult {
 	var body strings.Builder
 	body.WriteString(subject)
@@ -1881,10 +1882,15 @@ func writeRedirect(subject string, alternatives ...string) enrichResult {
 	for _, alternative := range alternatives {
 		fmt.Fprintf(&body, "  - %s\n", alternative)
 	}
-	body.WriteString("\n")
-	body.WriteString(toolref.MCPRequiredLine())
+	return writeRedirectResult(body.String(), "To bypass this redirect: unset GORTEX_HOOK_BLOCK_EDIT, or target a path outside the tracked repos.\n")
+}
 
-	advisory := "[Gortex] " + body.String()
+// writeRedirectResult applies the same opt-in blocking policy to standard
+// and worktree redirects. Edit, Write, and shell writes share it so no
+// door can drift into being the quiet one.
+func writeRedirectResult(body, hint string) enrichResult {
+	body += "\n" + toolref.MCPRequiredLine()
+	advisory := "[Gortex] " + body
 	if !editBlockingEnabled() {
 		return enrichResult{context: advisory}
 	}
@@ -1892,9 +1898,8 @@ func writeRedirect(subject string, alternatives ...string) enrichResult {
 	// a deny reads `context`, and handing it an empty string is how a blocking
 	// door ends up quieter than an advisory one.
 	return enrichResult{
-		deny: true,
-		reason: "[Gortex] BLOCKED: " + body.String() +
-			"To bypass this redirect: unset GORTEX_HOOK_BLOCK_EDIT, or target a path outside the tracked repos.\n",
+		deny:    true,
+		reason:  "[Gortex] BLOCKED: " + body + hint,
 		context: advisory,
 	}
 }
@@ -1920,28 +1925,7 @@ func enrichEdit(toolInput map[string]any, cwd string) enrichResult {
 }
 
 func enrichEditWithProbe(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
-	filePath, st := sourceTargetStatus(toolInput, cwd, probe)
-	if st.ReadOnly {
-		return readOnlyNativeAllowance(true)
-	}
-	if !st.Indexed {
-		return enrichResult{}
-	}
-	return writeRedirect(
-		fmt.Sprintf("Edit of %s (indexed source). Use Gortex MCP edit tools — they don't require a prior Read and update the graph atomically:", hookLabel(filePath)),
-		"choose `edit` operation `symbol`, `file`, or `batch`; for example `edit(operation:\"file\", target:{file:\"<path>\"})`",
-		"`refactor(operation:\"rename\")` for a coordinated rename",
-	)
-}
-
-// sourceTargetStatus retains refusal state without issuing a second coverage
-// probe. A path outside the graph is a new file with no redirect verdict.
-func sourceTargetStatus(toolInput map[string]any, cwd string, probe fileScopeProbe) (string, fileIndexStatus) {
-	filePath, ok := toolInput["file_path"].(string)
-	if !ok || filePath == "" || !looksLikeSourceFile(filePath) {
-		return "", fileIndexStatus{}
-	}
-	return filePath, probe(cwd, filePath)
+	return newHookRepoLookup().enrichNativeWrite("Edit", toolInput, cwd, probe)
 }
 
 // enrichWrite mirrors enrichEdit for whole-file Write. New files
@@ -1952,12 +1936,40 @@ func enrichWrite(toolInput map[string]any, cwd string) enrichResult {
 }
 
 func enrichWriteWithProbe(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
-	filePath, st := sourceTargetStatus(toolInput, cwd, probe)
+	return newHookRepoLookup().enrichNativeWrite("Write", toolInput, cwd, probe)
+}
+
+func (lookup *hookRepoLookup) enrichNativeWrite(tool string, toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
+	filePath, _ := toolInput["file_path"].(string)
+	if filePath == "" || !looksLikeSourceFile(filePath) {
+		return enrichResult{}
+	}
+	st := probe(cwd, filePath)
 	if st.ReadOnly {
 		return readOnlyNativeAllowance(true)
 	}
 	if !st.Indexed {
 		return enrichResult{}
+	}
+	if root := lookup.worktreeRemedyRoot(cwd, filePath); root != "" {
+		// A linked checkout can be in scope with only its primary configured.
+		// Show the supported file operation in the target's exact view.
+		operation := "file"
+		if tool == "Write" {
+			operation = "write"
+		}
+		var body strings.Builder
+		fmt.Fprintf(&body, "%s of %s (indexed source). %s require an exact worktree view.\n", tool, hookLabel(filePath), tool+"s")
+		body.WriteString(worktreeViewNote(root, st.View))
+		fmt.Fprintf(&body, "  - `edit(operation:%q, target:{file:\"<absolute path>\"}, %s)`\n", operation, worktreeViewSelector(root))
+		return writeRedirectResult(body.String(), "To return to advisory mode, unset GORTEX_HOOK_BLOCK_EDIT.\n")
+	}
+	if tool == "Edit" {
+		return writeRedirect(
+			fmt.Sprintf("Edit of %s (indexed source). Use Gortex MCP edit tools — they don't require a prior Read and update the graph atomically:", hookLabel(filePath)),
+			"choose `edit` operation `symbol`, `file`, or `batch`; for example `edit(operation:\"file\", target:{file:\"<path>\"})`",
+			"`refactor(operation:\"rename\")` for a coordinated rename",
+		)
 	}
 	return writeRedirect(
 		fmt.Sprintf("Write of %s (indexed source — would overwrite existing tracked file). Use:", hookLabel(filePath)),
