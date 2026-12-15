@@ -248,6 +248,9 @@ const (
 	// RefViewEvictedTotal counts ref-view generations the retention bounds
 	// collected, by which bound decided it.
 	RefViewEvictedTotal = "views_ref_view_evicted_total"
+	// RefViewDisplacementTotal separates retirement handoffs from payloads
+	// still held by another consumer. GenerationRetiredTotal counts deletion.
+	RefViewDisplacementTotal = "views_ref_view_displacement_total"
 
 	// MaterializationTotal counts attempts to turn a route or a ref-view
 	// generation into a readable view.
@@ -757,6 +760,12 @@ const (
 	RefViewFailed    = "failed"
 )
 
+// Ref-view disposition after a reference is lost or an orphan is found.
+const (
+	RefViewDisplaced       = "displaced"
+	RefViewHeldByReference = "held_by_reference"
+)
+
 // Ref-view eviction reasons: which retention bound decided it.
 const (
 	EvictedStale     = "stale"
@@ -1025,6 +1034,9 @@ var catalog = map[string]spec{
 			RefViewReady, RefViewAdopted, RefViewBuilding, RefViewDeferred,
 			RefViewCoalesced, RefViewReclaimed, RefViewFailed,
 		}},
+	}},
+	RefViewDisplacementTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelOutcome, values: []string{RefViewDisplaced, RefViewHeldByReference}},
 	}},
 	RefViewEvictedTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelReason, values: []string{EvictedStale, EvictedOverCount, EvictedOverBytes}},

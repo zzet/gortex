@@ -19,8 +19,8 @@ import (
 //
 // A ref view's generation is not owned by a checkout, so nothing takes it away
 // when a working copy goes: selecting a hundred branches leaves a hundred
-// payloads that only this pass will ever collect. Three bounds decide what
-// survives:
+// payloads. Recover unpointed ready and superseded generations first: a
+// selector cannot reuse them. Three bounds apply to the rest:
 //
 //   - Recency. The generation a view selected inside the retention window is
 //     serving is kept, however far over the other two bounds the graph is: it
@@ -118,9 +118,7 @@ type refViewCandidate struct {
 	refViewID    string
 	routeEpoch   int64
 	lastSelected int64
-	// reason is which of the three bounds decided this candidate: it aged out
-	// of the retention window, or it was over the count or byte budget. It is
-	// the eviction's class, and the only thing about it a metric may carry.
+	// reason names the retention bound, or is empty for displacement recovery.
 	reason string
 }
 
@@ -297,6 +295,10 @@ func (l *CheckoutLifecycle) releaseRefViewCandidate(
 	graphID string,
 	candidate refViewCandidate,
 ) bool {
+	if candidate.refViewID == "" && candidate.state != store_sqlite.ViewGenerationReady {
+		return true
+	}
+	activeBuildSince := max(int64(1), l.clock().Add(-refViewBuildLiveness).Unix())
 	if candidate.refViewID != "" {
 		if candidate.state != store_sqlite.ViewGenerationReady &&
 			candidate.state != store_sqlite.ViewGenerationSuperseded {
@@ -307,8 +309,7 @@ func (l *CheckoutLifecycle) releaseRefViewCandidate(
 				zap.String("state", string(candidate.state)))
 			return false
 		}
-		activeBuildSince := max(int64(1), l.clock().Add(-refViewBuildLiveness).Unix())
-		released, err := l.catalog.ReleaseRefViewGeneration(ctx, store_sqlite.ReleaseRefViewGenerationRequest{
+		outcome, err := l.catalog.ReleaseRefViewGeneration(ctx, store_sqlite.ReleaseRefViewGenerationRequest{
 			RefViewID:               candidate.refViewID,
 			GenerationID:            candidate.generationID,
 			ExpectedRouteEpoch:      candidate.routeEpoch,
@@ -321,19 +322,19 @@ func (l *CheckoutLifecycle) releaseRefViewCandidate(
 				zap.String("ref_view", candidate.refViewID), zap.Error(err))
 			return false
 		}
-		return released
+		return outcome.Released && outcome.Disposition == store_sqlite.RefViewGenerationDispositionSuperseded
 	}
-	if candidate.state == store_sqlite.ViewGenerationReady {
-		marked, err := l.catalog.MarkUnreferencedRefViewGenerationSuperseded(ctx, candidate.generationID)
-		if err != nil {
-			l.logger.Debug("checkout lifecycle: could not persist an unpointed ref view eviction",
-				zap.String("graph", graphID),
-				zap.Int64("generation", candidate.generationID), zap.Error(err))
-			return false
-		}
-		return marked
+	if l.store != nil && l.store.PayloadBuildFlightActive(candidate.generationID) {
+		return false
 	}
-	return true
+	disposition, err := l.catalog.MarkUnreferencedRefViewGenerationSuperseded(ctx, candidate.generationID, activeBuildSince)
+	if err != nil {
+		l.logger.Debug("checkout lifecycle: could not recover an unpointed ref view",
+			zap.String("graph", graphID),
+			zap.Int64("generation", candidate.generationID), zap.Error(err))
+		return false
+	}
+	return disposition == store_sqlite.RefViewGenerationDispositionSuperseded
 }
 
 // sweepRefViewRetention collects the ref-view generations the bounds no longer
@@ -361,7 +362,9 @@ func (l *CheckoutLifecycle) sweepRefViewRetention(ctx context.Context) int {
 			switch {
 			case err == nil, errors.Is(err, store_sqlite.ErrCatalogNotFound):
 				retired++
-				viewmetrics.Count(viewmetrics.RefViewEvictedTotal, candidate.reason)
+				if candidate.reason != "" {
+					viewmetrics.Count(viewmetrics.RefViewEvictedTotal, candidate.reason)
+				}
 				viewmetrics.Count(viewmetrics.GenerationSweepCollectedTotal, viewmetrics.SweepRefView)
 			default:
 				// Leased, based-upon, or re-adopted between the two writes. The
@@ -399,26 +402,29 @@ func (l *CheckoutLifecycle) queueRefViewRetirements(ctx context.Context) {
 				continue
 			}
 			l.oweRetirement(candidate.generationID)
-			viewmetrics.Count(viewmetrics.RefViewEvictedTotal, candidate.reason)
+			if candidate.reason != "" {
+				viewmetrics.Count(viewmetrics.RefViewEvictedTotal, candidate.reason)
+			}
 		}
 	}
 }
 
-// refViewEvictions decides which of one graph's ref-view generations the
-// bounds no longer keep, oldest selection first.
+// refViewEvictions returns unpointed payloads first, then bound-driven
+// evictions. Each group is ordered oldest first.
 func (l *CheckoutLifecycle) refViewEvictions(inventory refViewGraphInventory) []refViewCandidate {
 	cutoff := l.clock().Add(-l.refViewRetention.RetainInactive).Unix()
 	var (
+		recovered  []refViewCandidate
 		candidates []refViewCandidate
 		total      int64
 		kept       int
 	)
 	for _, entry := range inventory.entries {
-		total += entry.storageBytes
 		if entry.refViewID != "" && entry.lastSelected >= cutoff {
 			// The view serving it was selected inside the window. It is what
 			// the next selection of that view answers with.
 			kept++
+			total += entry.storageBytes
 			continue
 		}
 		candidate := refViewCandidate{
@@ -435,19 +441,33 @@ func (l *CheckoutLifecycle) refViewEvictions(inventory refViewGraphInventory) []
 			if candidate.selected == 0 {
 				candidate.selected = entry.createdAt
 			}
+			if entry.state == store_sqlite.ViewGenerationReady || entry.state == store_sqlite.ViewGenerationSuperseded {
+				if l.store == nil || !l.store.PayloadBuildFlightActive(entry.generationID) {
+					recovered = append(recovered, candidate)
+				}
+				continue
+			}
 		}
+		total += entry.storageBytes
 		candidates = append(candidates, candidate)
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].selected != candidates[j].selected {
-			return candidates[i].selected < candidates[j].selected
+	oldestFirst := func(rows []refViewCandidate) {
+		if len(rows) < 2 {
+			return
 		}
-		return candidates[i].generationID < candidates[j].generationID
-	})
+		sort.Slice(rows, func(i, j int) bool {
+			if rows[i].selected != rows[j].selected {
+				return rows[i].selected < rows[j].selected
+			}
+			return rows[i].generationID < rows[j].generationID
+		})
+	}
+	oldestFirst(recovered)
+	oldestFirst(candidates)
 
 	overCount := kept + len(candidates) - l.refViewRetention.MaxCachedGenerations
 	overBytes := total - l.refViewRetention.MaxBytesPerGraph
-	var out []refViewCandidate
+	out := recovered
 	for _, candidate := range candidates {
 		stale := candidate.selected < cutoff
 		switch {

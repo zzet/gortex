@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 
+	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -1030,6 +1032,114 @@ func TestCatalogRefViewDesireMovesTheEpochOnlyOnMovement(t *testing.T) {
 	}
 }
 
+func TestAdoptRefViewGenerationTargetedReleaseAndDisposition(t *testing.T) {
+	ctx := context.Background()
+	catalog := openCatalogStore(t).Catalog()
+	view := seedRefView(t, catalog, "rv-1", "graph-1")
+	// Both payloads are dedicated generations, with no other references.
+	a, b := seedBuildingGeneration(t, catalog, view.GraphID), seedBuildingGeneration(t, catalog, view.GraphID)
+	for _, id := range []int64{a, b} {
+		require.NoError(t, catalog.PublishViewGeneration(ctx, id, 600))
+	}
+
+	var mu sync.Mutex
+	var events []GenerationReferenceRelease
+	OnGenerationReferencesReleased(func(event GenerationReferenceRelease) {
+		mu.Lock()
+		events = append(events, event)
+		mu.Unlock()
+	})
+	t.Cleanup(func() { OnGenerationReferencesReleased(nil) })
+	checkEvents := func(want ...GenerationReferenceRelease) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		require.Equal(t, want, events)
+	}
+	for _, id := range []int64{a, a, b} {
+		outcome, err := catalog.AdoptRefViewGeneration(ctx, catalogAdmissionAdoptionRequest(view, id))
+		require.NoError(t, err)
+		view = readRefView(t, catalog, view.RefViewID)
+		require.Equal(t, id, view.ActiveGenerationID)
+		if id == a {
+			require.Equal(t, RefViewAdoptionOutcome{}, outcome)
+			checkEvents()
+		} else {
+			require.Equal(t, RefViewAdoptionOutcome{
+				DisplacedGenerationID: a, DisplacedDisposition: RefViewGenerationDispositionNone,
+			}, outcome)
+			checkEvents(GenerationReferenceRelease{Released: []int64{a}})
+		}
+	}
+	released, err := catalog.ReleaseRefViewGeneration(ctx, ReleaseRefViewGenerationRequest{
+		RefViewID: view.RefViewID, GenerationID: b, ExpectedRouteEpoch: view.RouteEpoch,
+		ExpectedLastSelected: view.LastSelected, ActiveBuildSince: 1, ExpectedGenerationState: ViewGenerationReady,
+	})
+	require.NoError(t, err)
+	require.Equal(t, ReleaseRefViewGenerationOutcome{Released: true, Disposition: RefViewGenerationDispositionNone}, released)
+	checkEvents(GenerationReferenceRelease{Released: []int64{a}}, GenerationReferenceRelease{Released: []int64{b}})
+	for _, id := range []int64{a, b} {
+		row, found, err := catalog.GetViewGeneration(ctx, id)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, ViewGenerationReady, row.State)
+	}
+}
+
+func TestRefViewDisplacementRechecksContractAttachment(t *testing.T) {
+	s := openCatalogStore(t)
+	ctx := t.Context()
+	core := reservedGeneration(t, s, "core-input")
+	h := s.AtGeneration(core)
+	state := attachmentState("displacement")
+	require.NoError(t, h.SetContractInputStateWithWorkContext(ctx, nil, state, nil))
+	publishContractCoreForTest(t, s, core)
+	id, payload, err := s.BeginPayloadGeneration(ctx, PayloadGenerationRequest{
+		OwnerKind: refViewGenerationOwnerKind, GenerationKind: "contract-attachment", LayerID: "ref-payload", CreatedAt: 1,
+	})
+	require.NoError(t, err)
+	require.NoError(t, payload.SetProducerState(ProducerCompleteness{Producer: "graph.contracts", State: ProducerStateComplete}))
+	require.NoError(t, h.PublishContractAttachmentContext(ctx, state, attachmentFor(state, id), nil, 1))
+	disposition, err := s.Catalog().MarkUnreferencedRefViewGenerationSuperseded(ctx, id, 1)
+	require.NoError(t, err)
+	require.Equal(t, RefViewGenerationDispositionHeldByReference, disposition)
+	require.NoError(t, s.RetirePayloadGeneration(ctx, core, nil))
+	disposition, err = s.Catalog().MarkUnreferencedRefViewGenerationSuperseded(ctx, id, 1)
+	require.NoError(t, err)
+	require.Equal(t, RefViewGenerationDispositionSuperseded, disposition)
+}
+
+func TestCatalogRefAdmissionAdoptClosingGraphs(t *testing.T) {
+	f, view, request := newCatalogAdmissionAdoptionFixture(t, true)
+	other := seedRefView(t, f.c, "other", "other-graph")
+	before := catalogAdmissionBuildSnapshotAt(t, f, request.BuildID)
+	_, found, err := f.c.BeginRepositoryCleanup(f.ctx, view.GraphID)
+	require.NoError(t, err)
+	require.True(t, found)
+
+	// A ready target in the same graph cannot bypass the closing fence.
+	request.GenerationID = f.dirty
+	_, err = f.c.AdoptRefViewGeneration(f.ctx, request)
+	require.ErrorIs(t, err, ErrCatalogGraphClosing)
+	require.Equal(t, view, readRefView(t, f.c, view.RefViewID))
+	require.Equal(t, before, catalogAdmissionBuildSnapshotAt(t, f, request.BuildID))
+
+	// A different selector graph must not hide a closing target graph.
+	_, err = f.c.AdoptRefViewGeneration(f.ctx, catalogAdmissionAdoptionRequest(other, f.dirty))
+	require.ErrorIs(t, err, ErrCatalogGraphClosing)
+	require.Equal(t, other, readRefView(t, f.c, other.RefViewID))
+}
+
+func TestRefViewBuildActiveProbeRidesPartialIndex(t *testing.T) {
+	plan := sqliteExplainPlan(t, openCatalogStore(t).db, supersedeRefViewSQL,
+		string(ViewGenerationSuperseded), 2, refViewGenerationOwnerKind, string(ViewGenerationReady),
+		2, 2, 2, 2, 2, 2, 2, 1, 1)
+	builds := strings.Index(plan, "ref_view_builds_single_inflight")
+	if builds < 0 || strings.Index(plan, "SEARCH rv ") < builds {
+		t.Fatalf("expected the in-flight partial index driving ref-view lookups:\n%s", plan)
+	}
+}
+
 // TestCatalogRefViewAdoptionRevalidates proves the publish-side compare-and-
 // set: a generation is adopted only while the epoch, the tree and the
 // fingerprint the build captured all still stand.
@@ -1070,7 +1180,7 @@ func TestCatalogRefViewAdoptionRevalidates(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := adopt
 			tc.mutate(&req)
-			if err := catalog.AdoptRefViewGeneration(ctx, req); !errors.Is(err, ErrCatalogStaleGuard) {
+			if _, err := catalog.AdoptRefViewGeneration(ctx, req); !errors.Is(err, ErrCatalogStaleGuard) {
 				t.Fatalf("adoption under %s = %v, want ErrCatalogStaleGuard", tc.name, err)
 			}
 			if view := readRefView(t, catalog, "rv-1"); view.ActiveGenerationID != 0 {
@@ -1079,7 +1189,7 @@ func TestCatalogRefViewAdoptionRevalidates(t *testing.T) {
 		})
 	}
 
-	if err := catalog.AdoptRefViewGeneration(ctx, adopt); err != nil {
+	if _, err := catalog.AdoptRefViewGeneration(ctx, adopt); err != nil {
 		t.Fatalf("adoption: %v", err)
 	}
 	view := readRefView(t, catalog, "rv-1")
@@ -1092,7 +1202,7 @@ func TestCatalogRefViewAdoptionRevalidates(t *testing.T) {
 
 	// A second adoption carrying the epoch the first one consumed is exactly
 	// the losing build, and it must not overwrite the winner.
-	if err := catalog.AdoptRefViewGeneration(ctx, adopt); !errors.Is(err, ErrCatalogStaleGuard) {
+	if _, err := catalog.AdoptRefViewGeneration(ctx, adopt); !errors.Is(err, ErrCatalogStaleGuard) {
 		t.Fatalf("replayed adoption = %v, want ErrCatalogStaleGuard", err)
 	}
 }
@@ -1147,7 +1257,7 @@ func TestCatalogRefViewAdoptionRefusesAReclaimedClaim(t *testing.T) {
 		LastResolved: 20, LastSelected: 20,
 		BuildID: "build-reaped", BuildToken: "token-reaped", LastProgress: 950,
 	}
-	if err := catalog.AdoptRefViewGeneration(ctx, adopt); !errors.Is(err, ErrCatalogStaleGuard) {
+	if _, err := catalog.AdoptRefViewGeneration(ctx, adopt); !errors.Is(err, ErrCatalogStaleGuard) {
 		t.Fatalf("adoption behind a reclaimed claim = %v, want ErrCatalogStaleGuard", err)
 	}
 	if view := readRefView(t, catalog, "rv-1"); view.ActiveGenerationID != 0 {
@@ -1159,7 +1269,7 @@ func TestCatalogRefViewAdoptionRefusesAReclaimedClaim(t *testing.T) {
 	moved := adopt
 	moved.BuildID, moved.BuildToken = "build-live", "token-live"
 	moved.ExpectedRouteEpoch = captured + 1
-	if err := catalog.AdoptRefViewGeneration(ctx, moved); !errors.Is(err, ErrCatalogStaleGuard) {
+	if _, err := catalog.AdoptRefViewGeneration(ctx, moved); !errors.Is(err, ErrCatalogStaleGuard) {
 		t.Fatalf("adoption at a lost epoch = %v, want ErrCatalogStaleGuard", err)
 	}
 	held, found, err := catalog.GetRefViewBuild(ctx, "build-live")
@@ -1171,7 +1281,7 @@ func TestCatalogRefViewAdoptionRefusesAReclaimedClaim(t *testing.T) {
 	}
 
 	adopt.BuildID, adopt.BuildToken = "build-live", "token-live"
-	if err := catalog.AdoptRefViewGeneration(ctx, adopt); err != nil {
+	if _, err := catalog.AdoptRefViewGeneration(ctx, adopt); err != nil {
 		t.Fatalf("adoption under the live claim: %v", err)
 	}
 	if view := readRefView(t, catalog, "rv-1"); view.ActiveGenerationID != generation {
@@ -1264,7 +1374,7 @@ func TestCatalogRefViewMetadataAndFailureLeaveTheActivePointer(t *testing.T) {
 		t.Fatalf("desire: %v", err)
 	}
 	epoch := readRefView(t, catalog, "rv-1").RouteEpoch
-	err = catalog.AdoptRefViewGeneration(ctx, AdoptRefViewGenerationRequest{
+	_, err = catalog.AdoptRefViewGeneration(ctx, AdoptRefViewGenerationRequest{
 		RefViewID: "rv-1", ExpectedRouteEpoch: epoch,
 		ExpectedDesiredTree: "t1", ExpectedDesiredBuildFingerprint: "fp-1",
 		GenerationID: generation, ActiveRef: "refs/heads/rv-1", ActiveCommit: "c1",
