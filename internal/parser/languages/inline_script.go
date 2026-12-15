@@ -31,11 +31,6 @@ func markupScriptLang(attrs []byte) (ts, tsx, setup bool) {
 	return ts, tsx, setup
 }
 
-func markupScriptAttributes(attrs []byte) (ts, setup bool) {
-	ts, _, setup = markupScriptLang(attrs)
-	return ts, setup
-}
-
 // tsxScriptExtractor routes `<script lang="tsx">` blocks through the TSX
 // grammar on TypeScriptExtractor while preserving the virtual `#script:<line>`
 // filePath and rebased symbol IDs.
