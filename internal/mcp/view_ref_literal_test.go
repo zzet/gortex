@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -75,6 +76,41 @@ func TestRefLiteralSearchPreservesScopeAndRedaction(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, res.IsError, viewResultText(t, res))
 		require.Len(t, searchTextMatchPaths(t, res), tc.count, tc.query)
+	}
+}
+
+func TestRefLiteralSearchSkipsLinksAndExcludedFiles(t *testing.T) {
+	stack := newRefStack(t)
+	refWriteFiles(t, stack.repo, map[string]string{
+		".gortex.yaml": "workspace: main-ws\nindex:\n  max_file_size: 128\n  content:\n    max_document_bytes: 4\n",
+		"guide.md":     "guide.md",
+		"large.go":     "package repo\n// guide.md" + strings.Repeat("x", 128),
+		"note.txt":     "guide.md",
+	})
+	stack.srv.configManager.LoadWorkspaceConfig(refTestPrefix, stack.repo)
+	refGit(t, stack.repo, "add", "-A")
+	// Stage a link to guide.md without requiring filesystem symlink privileges.
+	blob := refGit(t, stack.repo, "rev-parse", ":guide.md")
+	refGit(t, stack.repo, "update-index", "--add", "--cacheinfo", "120000,"+blob+",alias.md")
+	refGit(t, stack.repo, "commit", "-m", "add link and files over the configured limits")
+	const ref = "refs/heads/main"
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	for _, tc := range []struct {
+		filter string
+		paths  []string
+	}{
+		{"alias.md,guide.md,large.go,note.txt", []string{"repo/guide.md"}},
+		{"alias.md", nil},
+		{"large.go,note.txt", nil},
+	} {
+		res, err := stack.call(t, "search_text", refSelector("git_ref", ref),
+			map[string]any{"query": "guide.md", "path": tc.filter}, stack.srv.handleSearchText)
+		require.NoError(t, err)
+		require.False(t, res.IsError, viewResultText(t, res))
+		require.ElementsMatch(t, tc.paths, searchTextMatchPaths(t, res), tc.filter)
+		answer := refResultObject(t, res)
+		require.Equal(t, false, answer["incomplete"])
+		require.Equal(t, float64(len(tc.paths)), answer["source_evidence"].(map[string]any)["files_scanned"], tc.filter)
 	}
 }
 

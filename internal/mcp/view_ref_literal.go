@@ -50,6 +50,10 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 		if n == nil || n.RepoPrefix != files.repoPrefix || (bound && !session.ScopeAllows(n)) || !scope.ScopeAllows(n) {
 			continue
 		}
+		// The graph keeps metadata-only nodes for files outside the index's admission limits.
+		if n.Meta["skipped_due_to_size"] == true || n.Meta["skipped_due_to_content"] == true {
+			continue
+		}
 		rel := strings.TrimPrefix(filepath.ToSlash(n.FilePath), files.repoPrefix+"/")
 		if filtered && !pathMatchesAnyPrefix(rel, prefixes) {
 			continue
@@ -59,8 +63,11 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 			bounded = true
 			break
 		}
-		data, _, err := tree.ReadRegularFile(ctx, rel, maxBytes)
+		data, meta, err := tree.ReadRegularFile(ctx, rel, maxBytes)
 		if err != nil {
+			if meta.Symlink && errors.Is(err, source.ErrNotRegularFile) {
+				continue
+			}
 			if errors.Is(err, source.ErrRegularFileTooLarge) {
 				bounded = true
 				break
