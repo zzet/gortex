@@ -128,6 +128,33 @@ func TestPrepareDirtyFixtureBuildsTheDocumentedDirtyTree(t *testing.T) {
 	}
 }
 
+func TestDirtyFixtureCandidatesSkipTrackedSymlinks(t *testing.T) {
+	corpus := newFixtureCorpus(t, 1)
+	link := filepath.Join(corpus, "pkg", "candidate.go")
+	if err := os.Symlink("f00.go", link); err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if out, err := gitOutput(corpus, "add", "--", "pkg/candidate.go"); err != nil {
+		t.Fatalf("stage fixture link: %v: %s", err, out)
+	}
+
+	root, err := os.OpenRoot(corpus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	candidates, err := dirtyFixtureCandidates(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 1 || candidates[0] != "pkg/f00.go" {
+		t.Fatalf("candidates = %v, want only pkg/f00.go", candidates)
+	}
+}
+
 func TestPrepareDirtyFixtureRefusesASmallCorpus(t *testing.T) {
 	corpus := newFixtureCorpus(t, dirtyFixtureModified)
 	if fx, err := prepareDirtyFixture(corpus, 0); err == nil {

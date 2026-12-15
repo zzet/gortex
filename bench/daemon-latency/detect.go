@@ -71,56 +71,69 @@ func prepareDirtyFixture(repoRoot string, writers int) (*detectFixture, error) {
 		return nil, fmt.Errorf("temp dir: %w", err)
 	}
 	wt := filepath.Join(tmp, "wt")
-	removeAll := func() { _ = os.RemoveAll(tmp) }
 	if out, err := gitOutput(repoRoot, "worktree", "add", "--detach", wt, "HEAD"); err != nil {
-		removeAll()
+		if cleanupErr := os.RemoveAll(tmp); cleanupErr != nil {
+			fmt.Fprintf(os.Stderr, "daemon-latency: remove fixture temp dir %s: %v\n", tmp, cleanupErr)
+		}
 		return nil, fmt.Errorf("git worktree add: %w: %s", err, out)
 	}
 	fx := &detectFixture{root: wt}
 	fx.cleanup = func() {
-		_, _ = gitOutput(repoRoot, "worktree", "remove", "--force", wt)
-		removeAll()
-		_, _ = gitOutput(repoRoot, "worktree", "prune")
+		if out, err := gitOutput(repoRoot, "worktree", "remove", "--force", wt); err != nil {
+			fmt.Fprintf(os.Stderr, "daemon-latency: remove fixture worktree %s: %v: %s\n", wt, err, out)
+			return
+		}
+		if err := os.RemoveAll(tmp); err != nil {
+			fmt.Fprintf(os.Stderr, "daemon-latency: remove fixture temp dir %s: %v\n", tmp, err)
+		}
 	}
-
-	candidates, err := dirtyFixtureCandidates(wt)
-	if err != nil {
+	if err := fx.populate(writers); err != nil {
 		fx.cleanup()
 		return nil, err
-	}
-	need := dirtyFixtureModified + 1 + writers
-	if len(candidates) < need {
-		fx.cleanup()
-		return nil, fmt.Errorf("dirty fixture needs %d tracked non-test Go files with at least %d lines, corpus has %d",
-			need, dirtyFixtureMinLines, len(candidates))
-	}
-	for _, rel := range candidates[:dirtyFixtureModified] {
-		if err := insertFixtureHunks(filepath.Join(wt, filepath.FromSlash(rel))); err != nil {
-			fx.cleanup()
-			return nil, err
-		}
-		fx.modified = append(fx.modified, rel)
-	}
-	fx.deleted = candidates[dirtyFixtureModified]
-	if err := os.Remove(filepath.Join(wt, filepath.FromSlash(fx.deleted))); err != nil {
-		fx.cleanup()
-		return nil, fmt.Errorf("delete %s: %w", fx.deleted, err)
-	}
-	for i, rel := range candidates[dirtyFixtureModified+1 : need] {
-		abs := filepath.Join(wt, filepath.FromSlash(rel))
-		if err := appendLine(abs, writerToggle(i, 0)); err != nil {
-			fx.cleanup()
-			return nil, err
-		}
-		fx.writerFiles = append(fx.writerFiles, abs)
 	}
 	return fx, nil
 }
 
+func (fx *detectFixture) populate(writers int) error {
+	root, err := os.OpenRoot(fx.root)
+	if err != nil {
+		return fmt.Errorf("open fixture root: %w", err)
+	}
+	defer root.Close()
+
+	candidates, err := dirtyFixtureCandidates(root)
+	if err != nil {
+		return err
+	}
+	need := dirtyFixtureModified + 1 + writers
+	if len(candidates) < need {
+		return fmt.Errorf("dirty fixture needs %d tracked non-test Go files with at least %d lines, corpus has %d",
+			need, dirtyFixtureMinLines, len(candidates))
+	}
+	for _, rel := range candidates[:dirtyFixtureModified] {
+		if err := insertFixtureHunks(root, filepath.FromSlash(rel)); err != nil {
+			return err
+		}
+		fx.modified = append(fx.modified, rel)
+	}
+	fx.deleted = candidates[dirtyFixtureModified]
+	if err := root.Remove(filepath.FromSlash(fx.deleted)); err != nil {
+		return fmt.Errorf("delete %s: %w", fx.deleted, err)
+	}
+	for i, rel := range candidates[dirtyFixtureModified+1 : need] {
+		path := filepath.FromSlash(rel)
+		if err := appendLine(root, path, writerToggle(i, 0)); err != nil {
+			return err
+		}
+		fx.writerFiles = append(fx.writerFiles, filepath.Join(fx.root, path))
+	}
+	return nil
+}
+
 // dirtyFixtureCandidates lists tracked, non-test, non-generated Go files with
 // at least dirtyFixtureMinLines lines, sorted so every run picks the same set.
-func dirtyFixtureCandidates(root string) ([]string, error) {
-	out, err := gitOutput(root, "ls-files", "-z", "--", "*.go")
+func dirtyFixtureCandidates(root *os.Root) ([]string, error) {
+	out, err := gitOutput(root.Name(), "ls-files", "-z", "--", "*.go")
 	if err != nil {
 		return nil, fmt.Errorf("git ls-files: %w: %s", err, out)
 	}
@@ -129,7 +142,12 @@ func dirtyFixtureCandidates(root string) ([]string, error) {
 		if rel == "" || strings.HasSuffix(rel, "_test.go") || strings.Contains(rel, "testdata/") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		path := filepath.FromSlash(rel)
+		info, err := root.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		data, err := root.ReadFile(path)
 		if err != nil || bytes.Count(data, []byte("\n")) < dirtyFixtureMinLines ||
 			bytes.Contains(data, []byte("Code generated")) {
 			continue
@@ -142,8 +160,8 @@ func dirtyFixtureCandidates(root string) ([]string, error) {
 
 // insertFixtureHunks inserts one comment line before lines at 20/40/60/80% of
 // the file, which git reports as dirtyFixtureHunks separate hunks.
-func insertFixtureHunks(path string) error {
-	data, err := os.ReadFile(path)
+func insertFixtureHunks(root *os.Root, path string) error {
+	data, err := root.ReadFile(path)
 	if err != nil {
 		return err
 	}
@@ -157,11 +175,11 @@ func insertFixtureHunks(path string) error {
 		}
 		b.WriteString(line)
 	}
-	return os.WriteFile(path, []byte(b.String()), 0o644)
+	return root.WriteFile(path, []byte(b.String()), 0o644)
 }
 
-func appendLine(path, line string) error {
-	data, err := os.ReadFile(path)
+func appendLine(root *os.Root, path, line string) error {
+	data, err := root.ReadFile(path)
 	if err != nil {
 		return err
 	}
@@ -170,7 +188,7 @@ func appendLine(path, line string) error {
 	}
 	data = append(data, line...)
 	data = append(data, '\n')
-	return os.WriteFile(path, data, 0o644)
+	return root.WriteFile(path, data, 0o644)
 }
 
 func gitOutput(dir string, args ...string) (string, error) {
