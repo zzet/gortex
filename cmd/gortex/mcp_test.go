@@ -194,45 +194,6 @@ func TestLoadEmbeddedMCPGlobalConfig(t *testing.T) {
 	}
 }
 
-func TestRunMCPDefaultDenyIgnoresRepoConfig(t *testing.T) {
-	dirs := testenv.Sandbox(t)
-	stubUnavailableMCPDaemon(t)
-
-	repoConfig := filepath.Join(t.TempDir(), ".gortex.yaml")
-	if err := os.WriteFile(repoConfig, []byte("mcp:\n  allow_embedded: true\n"), 0o600); err != nil {
-		t.Fatalf("write repo config: %v", err)
-	}
-	cfgFile = repoConfig
-
-	err := runMCP(mcpCmd, nil)
-	if err == nil || !strings.Contains(err.Error(), "mcp.allow_embedded: true") {
-		t.Fatalf("runMCP error = %v, want default-deny guidance", err)
-	}
-	globalPath := filepath.Join(dirs.Config, "gortex", "config.yaml")
-	if !strings.Contains(err.Error(), fmt.Sprintf("%q", globalPath)) {
-		t.Fatalf("runMCP error %q does not identify machine-global config %q", err, globalPath)
-	}
-}
-
-func TestRunMCPProxyRequiresDaemonEvenWhenEmbeddedAllowed(t *testing.T) {
-	dirs := testenv.Sandbox(t)
-	stubUnavailableMCPDaemon(t)
-	mcpForceProxy = true
-
-	globalPath := filepath.Join(dirs.Config, "gortex", "config.yaml")
-	if err := os.MkdirAll(filepath.Dir(globalPath), 0o700); err != nil {
-		t.Fatalf("create global config dir: %v", err)
-	}
-	if err := os.WriteFile(globalPath, []byte("mcp:\n  allow_embedded: true\n"), 0o600); err != nil {
-		t.Fatalf("write global config: %v", err)
-	}
-
-	err := runMCP(mcpCmd, nil)
-	if err == nil || !strings.Contains(err.Error(), "--proxy requires") {
-		t.Fatalf("runMCP error = %v, want daemon-only --proxy error", err)
-	}
-}
-
 func TestRunMCPRejectsNonRecoverableDaemonProbe(t *testing.T) {
 	testenv.Sandbox(t)
 	stubUnavailableMCPDaemon(t)

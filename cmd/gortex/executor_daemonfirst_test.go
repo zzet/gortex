@@ -33,6 +33,7 @@ type stubDaemonServer struct {
 	mu               sync.Mutex
 	lastTool         string
 	lastArgs         map[string]any
+	lastMeta         map[string]any
 	lastMCPHandshake daemon.Handshake
 	mcpResult        json.RawMessage // raw result payload echoed in the content block
 	mcpToolError     bool            // sets isError on a normal tools/call result
@@ -216,6 +217,7 @@ func (s *stubDaemonServer) serveMCP(conn net.Conn, reader *bufio.Reader) {
 			Params struct {
 				Name      string         `json:"name"`
 				Arguments map[string]any `json:"arguments"`
+				Meta      map[string]any `json:"_meta"`
 			} `json:"params"`
 		}
 		if err := json.Unmarshal(line, &frame); err != nil {
@@ -224,6 +226,7 @@ func (s *stubDaemonServer) serveMCP(conn net.Conn, reader *bufio.Reader) {
 		s.mu.Lock()
 		s.lastTool = frame.Params.Name
 		s.lastArgs = frame.Params.Arguments
+		s.lastMeta = frame.Params.Meta
 		mcpErr := s.mcpError
 		result := s.mcpResult
 		toolError := s.mcpToolError

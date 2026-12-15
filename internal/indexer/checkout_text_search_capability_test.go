@@ -200,7 +200,7 @@ func TestGrepAnswersARouteThatNamesAWorkingTreeLayer(t *testing.T) {
 	worktreeWrite(t, f.worktree, "island.go",
 		"package fixture\n\nfunc Island() {\n\t// grep-path-marker\n}\n")
 
-	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
 	cycle := coordinatorReconcile(t, c)
 	if cycle.DirtyGenerationID == 0 {
 		t.Fatalf("the cycle routed no working-tree layer: %+v", cycle)
@@ -231,7 +231,7 @@ func TestGrepRefusesARouteWithNoWorkingTreeLayer(t *testing.T) {
 		"package fixture\n\nfunc Island() {\n\t// withdrawn-slot-marker\n}\n")
 
 	ctx := context.Background()
-	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
 	if cycle := coordinatorReconcile(t, c); cycle.DirtyGenerationID == 0 {
 		t.Fatalf("the cycle routed no working-tree layer: %+v", cycle)
 	}
@@ -289,7 +289,7 @@ func TestGrepRefusesAnUnroutedCheckout(t *testing.T) {
 
 	ctx := context.Background()
 	// No cycle is run, so the checkout has no route row at all.
-	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
 	if _, found, err := f.catalog.GetCheckoutRoute(ctx, f.checkoutID); err != nil || found {
 		t.Fatalf("the fixture checkout is already routed: found=%v err=%v", found, err)
 	}

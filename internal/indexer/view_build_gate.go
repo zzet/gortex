@@ -69,6 +69,7 @@ type viewBuildWaiter struct {
 	backgroundAgeCredit time.Duration
 	granted             bool
 	canceled            bool
+	retirement          bool
 	// admittedOnly waiters are dropped with revoked set, instead of parked,
 	// when their family's readiness is revoked while they queue.
 	admittedOnly bool
@@ -173,6 +174,9 @@ type ViewBuildGate struct {
 	background  []*viewBuildWaiter
 	// Avoid scanning ordinary Acquire queues which contain no demand signals.
 	promotableQueued int
+	// Only mixed background queues need to look past the FIFO head.
+	retirementQueued         int
+	lastBackgroundRetirement bool
 
 	interactiveBurst int
 	interactiveLimit int
@@ -210,6 +214,12 @@ type ViewBuildGate struct {
 	yieldClosed    bool
 	yieldRequests  uint64
 	yieldRefusals  uint64
+	// activeStarved marks a background tenure granted through the starvation
+	// path, ahead of eligible interactive waiters. Its first NoteYieldable
+	// arms nothing (starvedArmSkipped records that it was spent), so the
+	// holder completes at least one unit before it can be asked to yield.
+	activeStarved     bool
+	starvedArmSkipped bool
 }
 
 // maxViewBuildYields bounds how many times one piece of background work may
@@ -297,9 +307,12 @@ func (g *ViewBuildGate) Acquire(ctx context.Context, priority ViewBuildPriority)
 }
 
 // AcquirePromotable is Acquire with a coalesced demand signal. A signal promotes
-// a queued background waiter to the interactive tail; it never preempts an
-// active build. If the interactive queue is full, the waiter retains its
-// background place and promotion is retried as capacity becomes available.
+// a queued background waiter to the interactive tail. Once promoted, it asks a
+// background holder that armed a yield (NoteYieldable) to give the lane up at
+// its next safe point; it never interrupts a holder that armed none, withdrew
+// it, or has spent its yields. If the interactive queue is full, the waiter
+// retains its background place and promotion is retried as capacity becomes
+// available.
 // Demand is consumed under the gate mutex before admission decisions; queue
 // statistics may still classify it as background until that scheduling point.
 // The caller owns demand; a buffered channel of capacity one coalesces signals.
@@ -317,7 +330,7 @@ func (g *ViewBuildGate) AcquirePromotable(ctx context.Context, priority ViewBuil
 // order is arrival. rank must not block or take a lock that is held while
 // calling into the gate.
 func (g *ViewBuildGate) AcquireRanked(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64) (func(), error) {
-	return g.acquireRanked(ctx, priority, demand, rank, 0, "", false)
+	return g.acquireRanked(ctx, priority, demand, rank, nil, "", false)
 }
 
 // AcquireForFamily is Acquire for a build that belongs to a repository family.
@@ -331,7 +344,7 @@ func (g *ViewBuildGate) AcquireForFamily(ctx context.Context, priority ViewBuild
 
 // AcquireRankedForFamily is AcquireRanked with a family eligibility bypass.
 func (g *ViewBuildGate) AcquireRankedForFamily(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64, family string) (func(), error) {
-	return g.acquireRanked(ctx, priority, demand, rank, 0, family, false)
+	return g.acquireRanked(ctx, priority, demand, rank, nil, family, false)
 }
 
 // AcquireAdmittedForFamily is AcquireRankedForFamily for a caller that must
@@ -339,16 +352,16 @@ func (g *ViewBuildGate) AcquireRankedForFamily(ctx context.Context, priority Vie
 // family is not eligible now, or when its readiness is revoked while it queues
 // behind another build.
 func (g *ViewBuildGate) AcquireAdmittedForFamily(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64, family string) (func(), error) {
-	return g.acquireRanked(ctx, priority, demand, rank, 0, family, true)
+	return g.acquireRanked(ctx, priority, demand, rank, nil, family, true)
 }
 
 // acquireRetirement carries offered-debt age across bounded service turns.
-// It changes neither background FIFO nor the foreground burst guarantee.
+// It competes within the background queue, never as interactive demand.
 func (g *ViewBuildGate) acquireRetirement(ctx context.Context, debtAge time.Duration) (func(), error) {
-	return g.acquireRanked(ctx, ViewBuildBackground, nil, nil, debtAge, "", false)
+	return g.acquireRanked(ctx, ViewBuildBackground, nil, nil, &debtAge, "", false)
 }
 
-func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64, backgroundAgeCredit time.Duration, family string, admittedOnly bool) (func(), error) {
+func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64, retirementAge *time.Duration, family string, admittedOnly bool) (func(), error) {
 	if g == nil {
 		return func() {}, nil
 	}
@@ -362,12 +375,6 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 	promotionRequested := false
 
 	g.mu.Lock()
-	if priority != ViewBuildBackground || backgroundAgeCredit < 0 {
-		backgroundAgeCredit = 0
-	}
-	if backgroundAgeCredit > g.backgroundStarvation {
-		backgroundAgeCredit = g.backgroundStarvation
-	}
 	// Restore the invariant before evaluating the immediate path. Normally all
 	// state transitions already call grantNextLocked.
 	g.grantNextLocked()
@@ -404,7 +411,8 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 		g.active = true
 		g.activeSince, g.holder = time.Now(), nil
 		g.activePriority, g.yield, g.yieldClosed = priority, nil, false
-		g.recordPriorityLocked(priority)
+		g.activeStarved, g.starvedArmSkipped = false, false
+		g.recordPriorityLocked(priority, retirementAge != nil)
 		g.recordAdmittedLocked(priority)
 		g.mu.Unlock()
 		return g.releaseFunc(), nil
@@ -433,15 +441,19 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 	}
 
 	waiter := &viewBuildWaiter{
-		ready:               make(chan struct{}),
-		priority:            priority,
-		family:              family,
-		enqueuedAt:          time.Now(),
-		backgroundAgeCredit: backgroundAgeCredit,
-		demand:              demand,
-		promotionRequested:  promotionRequested,
-		rank:                rank,
-		admittedOnly:        admittedOnly,
+		ready:              make(chan struct{}),
+		priority:           priority,
+		family:             family,
+		enqueuedAt:         time.Now(),
+		demand:             demand,
+		promotionRequested: promotionRequested,
+		rank:               rank,
+		admittedOnly:       admittedOnly,
+	}
+	if retirementAge != nil {
+		waiter.retirement = true
+		waiter.backgroundAgeCredit = max(0, min(*retirementAge, g.backgroundStarvation))
+		g.retirementQueued++
 	}
 	if priority == ViewBuildInteractive {
 		g.interactive = append(g.interactive, waiter)
@@ -512,6 +524,7 @@ func (g *ViewBuildGate) release() {
 	g.active = false
 	g.activeSince, g.holder = time.Time{}, nil
 	g.yield, g.yieldClosed = nil, false
+	g.activeStarved, g.starvedArmSkipped = false, false
 	g.grantNextLocked()
 }
 
@@ -552,6 +565,13 @@ func (g *ViewBuildGate) NoteHolder(holder ViewBuildLaneHolder) func() {
 // not hold the lane, NoteYieldable arms nothing and returns a nil channel
 // (which never fires). withdraw disarms it (at the holder's commit point,
 // say, after which giving up would waste more than it saves).
+//
+// The first call in a tenure granted through the starvation path also arms
+// nothing: the holder completes at least that unit, and the call after its
+// commit point arms as usual. Holders that always pass yields=0 (checkout
+// cycles) are never capped by maxViewBuildYields, so this is what makes a
+// background build progress at least once per starvation period however fast
+// interactive demand arrives.
 func (g *ViewBuildGate) NoteYieldable(yields int) (yield <-chan struct{}, withdraw func()) {
 	if g == nil {
 		return nil, func() {}
@@ -559,6 +579,10 @@ func (g *ViewBuildGate) NoteYieldable(yields int) (yield <-chan struct{}, withdr
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.active || g.activePriority != ViewBuildBackground {
+		return nil, func() {}
+	}
+	if g.activeStarved && !g.starvedArmSkipped {
+		g.starvedArmSkipped = true
 		return nil, func() {}
 	}
 	if yields >= maxViewBuildYields {
@@ -614,20 +638,20 @@ func (g *ViewBuildGate) grantNextLocked() {
 		var waiter *viewBuildWaiter
 		interactive := g.eligibleCountLocked(g.interactive)
 		background := g.eligibleCountLocked(g.background)
-		switch {
-		case interactive > 0 && (background == 0 || g.interactiveBurst < maxInteractiveBuildBurst ||
-			g.backgroundHeadWithinStarvationLocked(now)):
-			// Interactive first. Queued background work overtakes only once
-			// a burst of interactive grants has passed AND it has waited
-			// past the starvation bound. Only eligible waiters compete; an
-			// ineligible one keeps its queue place until its family is ready.
+		// A background grant past eligible interactive waiters is the
+		// starvation path.
+		starved := false
+		if background > 0 && (interactive == 0 || g.interactiveBurst >= maxInteractiveBuildBurst) {
+			if i := g.nextBackgroundLocked(now, interactive > 0); i >= 0 {
+				waiter = g.takeBackgroundEligibleLocked(i)
+				starved = interactive > 0
+			}
+		}
+		if waiter == nil {
+			if interactive == 0 {
+				return
+			}
 			waiter = g.takeInteractiveLocked(now)
-		case background > 0:
-			waiter = g.takeBackgroundEligibleLocked()
-		case interactive > 0:
-			waiter = g.takeInteractiveLocked(now)
-		default:
-			return
 		}
 
 		g.recordDequeuedLocked(waiter)
@@ -635,10 +659,11 @@ func (g *ViewBuildGate) grantNextLocked() {
 			g.recordCanceledLocked(waiter.priority)
 			continue
 		}
-		g.recordPriorityLocked(waiter.priority)
+		g.recordPriorityLocked(waiter.priority, waiter.retirement)
 		g.active = true
 		g.activeSince, g.holder = time.Now(), nil
 		g.activePriority, g.yield, g.yieldClosed = waiter.priority, nil, false
+		g.activeStarved, g.starvedArmSkipped = starved && waiter.priority == ViewBuildBackground, false
 		waiter.granted = true
 		g.recordAdmittedLocked(waiter.priority)
 		close(waiter.ready)
@@ -717,28 +742,46 @@ func (g *ViewBuildGate) firstEligibleLocked(queue []*viewBuildWaiter) int {
 	return 0
 }
 
-// backgroundHeadWithinStarvationLocked reports whether the oldest eligible
-// background waiter has waited less than the starvation bound, so interactive
-// demand still goes first. An open latch reads the queue head as before.
-// Caller holds g.mu and guarantees an eligible background waiter exists.
-func (g *ViewBuildGate) backgroundHeadWithinStarvationLocked(now time.Time) bool {
-	head := g.background[g.firstEligibleLocked(g.background)]
-	return now.Sub(head.enqueuedAt)+head.backgroundAgeCredit < g.backgroundStarvation
+// nextBackgroundLocked selects a background turn, or -1 if an edit must
+// go first. Only the eligible FIFO head can use debt age against edits.
+// Alternate producers and aged retirement among those entitled to the turn.
+func (g *ViewBuildGate) nextBackgroundLocked(now time.Time, interactive bool) int {
+	head := g.firstEligibleLocked(g.background)
+	starved := func(i int) bool {
+		w := g.background[i]
+		wait := now.Sub(w.enqueuedAt)
+		if !interactive || i == head {
+			wait += w.backgroundAgeCredit
+		}
+		return wait >= g.backgroundStarvation
+	}
+	// Later waiters have no more actual wait than the head. If it cannot
+	// interrupt the interactive queue, none of them can.
+	if interactive && !starved(head) {
+		return -1
+	}
+	// Retirement is family-less and cannot run behind a closed latch.
+	if !g.open || g.retirementQueued == 0 || g.retirementQueued == len(g.background) {
+		return head
+	}
+	for i, w := range g.background {
+		if w.retirement == g.lastBackgroundRetirement {
+			continue
+		}
+		if (!interactive && !w.retirement) || starved(i) {
+			return i
+		}
+	}
+	return head
 }
 
-// takeBackgroundEligibleLocked removes and returns the oldest eligible
-// background waiter, preserving the order of every waiter left behind.
-// Caller holds g.mu and guarantees one exists.
-func (g *ViewBuildGate) takeBackgroundEligibleLocked() *viewBuildWaiter {
-	// Open latch: every waiter is eligible, so advance the head in constant
-	// time exactly as the original scheduler did. The copy below is only for
-	// the closed latch, where an ineligible head must keep its queue place.
-	if g.open {
+// Preserve FIFO among the remaining waiters, including parked families.
+func (g *ViewBuildGate) takeBackgroundEligibleLocked(i int) *viewBuildWaiter {
+	if i == 0 {
 		waiter := g.background[0]
 		g.background = g.background[1:]
 		return waiter
 	}
-	i := g.firstEligibleLocked(g.background)
 	waiter := g.background[i]
 	copy(g.background[i:], g.background[i+1:])
 	g.background[len(g.background)-1] = nil
@@ -783,7 +826,7 @@ func (g *ViewBuildGate) promoteDemandedLocked() {
 	g.background = kept
 }
 
-func (g *ViewBuildGate) recordPriorityLocked(priority ViewBuildPriority) {
+func (g *ViewBuildGate) recordPriorityLocked(priority ViewBuildPriority, retirement bool) {
 	if priority == ViewBuildInteractive {
 		if g.interactiveBurst < maxInteractiveBuildBurst {
 			g.interactiveBurst++
@@ -791,9 +834,13 @@ func (g *ViewBuildGate) recordPriorityLocked(priority ViewBuildPriority) {
 		return
 	}
 	g.interactiveBurst = 0
+	g.lastBackgroundRetirement = retirement
 }
 
 func (g *ViewBuildGate) recordDequeuedLocked(waiter *viewBuildWaiter) {
+	if waiter.retirement {
+		g.retirementQueued--
+	}
 	if waiter.priority == ViewBuildBackground && (waiter.demand != nil || waiter.promotionRequested) {
 		g.promotableQueued--
 	}
@@ -871,6 +918,15 @@ func removeViewBuildWaiter(queue []*viewBuildWaiter, target *viewBuildWaiter) []
 		return queue[:len(queue)-1]
 	}
 	return queue
+}
+
+// retirementDemand samples coalesced promotions at quantum boundaries, not
+// just on release. A background poll limits the hold but is not an edit.
+func (g *ViewBuildGate) retirementDemand() (interactive, background bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.promoteDemandedLocked()
+	return len(g.interactive) > 0, len(g.background) > 0
 }
 
 func (g *ViewBuildGate) Stats() ViewBuildGateStats {

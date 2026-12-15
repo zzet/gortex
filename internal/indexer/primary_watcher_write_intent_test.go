@@ -52,7 +52,11 @@ func TestPrimaryWatcherAnnouncesBeforeRepositoryLaneAndReleasesOnCancel(t *testi
 	idx.SetRepoPrefix("primary")
 	idx.rootPath = t.TempDir()
 	coordinator := idx.repositoryMutations()
-	<-coordinator.lane // An unrelated owner has the stable lane before admission.
+	// An unrelated owner has the stable lane before admission.
+	release, held := coordinator.tryExclusive(OutputEntryDeferredPasses)
+	if !held {
+		t.Fatal("could not hold the repository lane before watcher admission")
+	}
 	// A cold index may hold this lane while graph points at a temporary shadow.
 	// Queued watcher admission must announce the original durable store safely.
 	idx.graph = graph.New()
@@ -71,7 +75,7 @@ func TestPrimaryWatcherAnnouncesBeforeRepositoryLaneAndReleasesOnCancel(t *testi
 	cancel()
 	err := <-done
 	idx.graph = store
-	coordinator.lane <- struct{}{}
+	release()
 	coordinator.batchAdmissionHook = nil
 	if !errors.Is(err, context.Canceled) || bodyRan {
 		t.Fatalf("cancelled queued primary watcher: error=%v, body ran=%t", err, bodyRan)

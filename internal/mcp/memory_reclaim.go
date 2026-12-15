@@ -148,6 +148,13 @@ func releaseIdleHeapAfterQuiet(logger *zap.Logger, reason string, quiet time.Dur
 		before       runtime.MemStats
 	)
 	ran, trackerRetry := runtimeactivity.RunIfQuiet(quiet, func() {
+		// An edit whose publication is still pending (its call may have
+		// returned) or a burst of concurrent calls is interactive pressure:
+		// a full collection and scavenge would land on that work.
+		if busy, _ := runtimeactivity.InteractivePressure(); busy {
+			attemptRetry = defaultIdleReleaseDelay
+			return
+		}
 		runtime.ReadMemStats(&before)
 		candidate = heapIdleUnreleased(&before)
 		if candidate < idleReleaseMinBytes() {

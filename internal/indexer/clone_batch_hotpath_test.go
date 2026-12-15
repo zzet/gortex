@@ -74,7 +74,7 @@ func TestDetectClonesBatchesEndpointReadsAndEdgeWrites(t *testing.T) {
 	base.AddBatch(nodes, nil)
 	store := &cloneIOCountingStore{Store: base}
 
-	stats, _ := detectClonesAndEmitEdgesWithBaselineCtx(context.Background(), store, "", 0)
+	stats, _ := detectClonesAndEmitEdgesWithBaselineCtx(context.Background(), store, "", 0, nil)
 	if stats.Items != 3 || stats.Pairs != 3 || stats.Edges != 6 {
 		t.Fatalf("clone stats = items:%d pairs:%d edges:%d, want 3/3/6", stats.Items, stats.Pairs, stats.Edges)
 	}
@@ -120,7 +120,7 @@ func TestMaterializeClonePairsBoundsReadAndWriteBatches(t *testing.T) {
 	base.AddBatch(nodes, nil)
 	store := &cloneIOCountingStore{Store: base}
 
-	materialized, logicalEdges := materializeClonePairs(store, pairs, graph.EdgeSimilarTo, nil)
+	materialized, logicalEdges := materializeClonePairs(store, pairs, graph.EdgeSimilarTo, nil, nil)
 	if materialized != pairCount || logicalEdges != 2*pairCount {
 		t.Fatalf("materialized = %d pairs/%d edges, want %d/%d", materialized, logicalEdges, pairCount, 2*pairCount)
 	}
@@ -155,7 +155,7 @@ func TestCloneDiffusionBatchesEndpointReadsAndWrites(t *testing.T) {
 		canonicalPair("B", "C"): {},
 	}
 
-	diffusedPairs, diffusedEdges := diffuseSimilarityEdges(store, pairs, direct)
+	diffusedPairs, diffusedEdges := diffuseSimilarityEdges(store, pairs, direct, nil)
 	if diffusedPairs != 1 || diffusedEdges != 2 {
 		t.Fatalf("diffusion = %d pairs/%d edges, want 1/2", diffusedPairs, diffusedEdges)
 	}

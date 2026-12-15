@@ -15,7 +15,7 @@ import (
 func stubFileOutline(t *testing.T, summary *hookFileSummary, ok bool) {
 	t.Helper()
 	prev := fileSummaryFn
-	fileSummaryFn = func(string, string) (*hookFileSummary, bool) { return summary, ok }
+	fileSummaryFn = func(string, string, *hookFileQuery) (*hookFileSummary, bool) { return summary, ok }
 	t.Cleanup(func() { fileSummaryFn = prev })
 }
 
@@ -137,7 +137,7 @@ func TestReadDenyOutlineHeadIsBounded(t *testing.T) {
 	stubIndexedFile(t, true, len(symbols))
 	stubFileOutline(t, &hookFileSummary{Symbols: symbols}, true)
 
-	block := readOutlineEvidence("/repo", "internal/hooks/pretooluse.go")
+	block := readOutlineEvidence("/repo", "internal/hooks/pretooluse.go", hookFileQuery{})
 	if len(block) > denyEvidenceMaxBytes {
 		t.Fatalf("outline block is %d bytes, want <= %d", len(block), denyEvidenceMaxBytes)
 	}
@@ -175,7 +175,7 @@ func TestReadDenyWithoutDaemonMatchesBaselineMessage(t *testing.T) {
 func TestReadDenyOutlineGivesUpOnSlowDaemon(t *testing.T) {
 	stubIndexedFile(t, true, 7)
 	prev := fileSummaryFn
-	fileSummaryFn = func(string, string) (*hookFileSummary, bool) {
+	fileSummaryFn = func(string, string, *hookFileQuery) (*hookFileSummary, bool) {
 		time.Sleep(3 * time.Second)
 		return &hookFileSummary{Symbols: []summaryNode{{Name: "Parse", Kind: "function", StartLine: 12}}}, true
 	}
