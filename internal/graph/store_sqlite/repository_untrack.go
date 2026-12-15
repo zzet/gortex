@@ -99,12 +99,6 @@ func (s *Store) purgeRepoWithRestubsContext(ctx context.Context, prefix string, 
 			return false, err
 		}
 	}
-	invalidating := s.analysisGenerationPresent && (transfer != nil || len(ids) > 0)
-	if invalidating {
-		if err := invalidateAnalysisGenerationTxContext(ctx, owner.tx); err != nil {
-			return false, fmt.Errorf("store_sqlite: invalidate analysis for repository removal: %w", err)
-		}
-	}
 	var stats sqliteReindexSetStats
 	for _, mutations := range prepared {
 		chunkStats, err := s.applySQLiteReindexSetTx(ctx, owner.tx, mutations, &variableLimit, nil, false)
@@ -113,15 +107,22 @@ func (s *Store) purgeRepoWithRestubsContext(ctx context.Context, prefix string, 
 		}
 		stats.add(chunkStats)
 	}
-	var changed bool
+	var graphChanged, changed bool
 	if transfer != nil {
 		err = clearBareOwnerMutableRows(ctx, owner.tx, *transfer)
-		changed = true
+		graphChanged, changed = true, true
 	} else {
-		changed, err = purgeRepositoryRowsTx(ctx, owner.tx, prefix, ids)
+		graphChanged, changed, err = purgeRepositoryRowsTx(ctx, owner.tx, prefix, ids)
 	}
 	if err != nil {
 		return false, err
+	}
+	restubbed := stats.deletedRows > 0 || stats.insertedRows > 0
+	invalidating := s.analysisGenerationPresent && (graphChanged || restubbed)
+	if invalidating {
+		if err := invalidateAnalysisGenerationTxContext(ctx, owner.tx); err != nil {
+			return false, fmt.Errorf("store_sqlite: invalidate analysis for repository removal: %w", err)
+		}
 	}
 	if err := owner.commit(ctx); err != nil {
 		return false, err
@@ -130,12 +131,11 @@ func (s *Store) purgeRepoWithRestubsContext(ctx context.Context, prefix string, 
 		s.analysisGenerationPresent = false
 		s.analysisLatchRemaining = false
 	}
-	restubbed := stats.deletedRows > 0 || stats.insertedRows > 0
 	s.unresolvedInserts.Add(unresolved)
 	noteReindexWrites(stats)
 	s.noteEdgeEndpointRewriteLocked(restubbed)
 	if transfer == nil {
-		s.noteRepositoryPurgeCommitLocked(prefix, len(ids) > 0 || restubbed, changed || restubbed)
+		s.noteRepositoryPurgeCommitLocked(prefix, graphChanged || restubbed, changed || restubbed)
 	} else {
 		s.firstIndexDrainsMu.Lock()
 		delete(s.firstIndexDrains, prefix)
