@@ -81,6 +81,7 @@ type requestView struct {
 	// checkoutRouteBuilding belongs to the selected checkout even when its
 	// core reader falls back to the base corpus.
 	checkoutRouteBuilding bool
+	checkoutRouteBehind   bool
 	// suppressBufferOverlay is set only for an unavailable checkout's
 	// primary-base fallback. Grace answers must exclude both persisted dirty
 	// state and session buffers; a normal cold-build fallback may still compose
@@ -2666,6 +2667,9 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 	s.markBaseCorpusChange(view)
 	fields := viewRiderFields(view)
 	res = mergeFreshnessResultMeta(res, fields)
+	if view.checkoutRouteBehind {
+		res = renderFreshnessLine(res, fields)
+	}
 	text, ok := singleTextContent(res)
 	if !ok || text == "" {
 		return res
@@ -2777,6 +2781,9 @@ func viewRiderFields(view *requestView) map[string]any {
 	// epoch, its two generations and the fingerprint of the composed view
 	// (view_answer_identity.go). Omitted for every other view.
 	view.answerIdentity.riderFields(fields)
+	if view.checkoutRouteBehind {
+		relationFreshness{state: "pending", scope: "declarations"}.apply(fields)
+	}
 	// The base corpus moved while this request read it. Said as its own flag
 	// rather than only through the reason string, so a client can branch on it
 	// without parsing: exact:false with this set means "re-run for a coherent

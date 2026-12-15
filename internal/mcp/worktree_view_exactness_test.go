@@ -108,6 +108,8 @@ func TestReusedWorktreeReportsPendingAfterCommitSwitch(t *testing.T) {
 	answer := probeWorktreeSymbols(t, f, f.worktree, nil, oldSymbol, currentSymbol)
 	assert.Equal(t, false, answer.rider["exact"], "old symbol present: %t", answer.old)
 	assert.NotEmpty(t, answer.rider["degraded_capabilities"])
+	assert.Equal(t, "pending", answer.rider["graph_freshness"])
+	assert.Equal(t, "declarations", answer.rider["freshness_scope"])
 
 	pinned := probeWorktreeSymbols(t, f, f.worktree, commitView, oldSymbol, currentSymbol)
 	assert.True(t, pinned.old)
@@ -206,4 +208,32 @@ func TestFourWorktreesNeverServeAnAcknowledgedEditBurstAsOldExact(t *testing.T) 
 		assert.True(t, caughtUp.current, "checkout %d", i)
 		assert.Equal(t, true, caughtUp.rider["exact"], "checkout %d", i)
 	}
+}
+
+func TestWorktreeWithNewCommitAndSameTreeKeepsExactRouteAfterObservation(t *testing.T) {
+	linkedPendingEnv(t)
+	f := newRealCheckoutMutationFixture(t)
+	ctx := t.Context()
+	before, err := f.srv.lifecycle.ExplainView(ctx, f.worktree)
+	require.NoError(t, err)
+	require.NotNil(t, before.Route)
+	require.True(t, before.Route.Ready)
+
+	oldHead := checkoutMutationGit(t, f.worktree, "rev-parse", "HEAD")
+	oldTree := checkoutMutationGit(t, f.worktree, "rev-parse", "HEAD^{tree}")
+	checkoutMutationGit(t, f.worktree, "commit", "--allow-empty", "-m", "same tree")
+	require.NotEqual(t, oldHead, checkoutMutationGit(t, f.worktree, "rev-parse", "HEAD"))
+	require.Equal(t, oldTree, checkoutMutationGit(t, f.worktree, "rev-parse", "HEAD^{tree}"))
+
+	// Synchronous capture at admission installs the latest evidence. The
+	// same tree and uncommitted bytes still match the old generation.
+	_, err = f.srv.lifecycle.RequestCheckoutRefresh(ctx, f.checkoutID, f.worktree)
+	require.NoError(t, err)
+	after, err := f.srv.lifecycle.ExplainView(ctx, f.worktree)
+	require.NoError(t, err)
+	require.Equal(t, before.Route, after.Route)
+	answer := probeWorktreeSymbols(t, f, f.worktree, nil, "repo/edit.go::New", "repo/edit.go::Unwritten")
+	require.True(t, answer.old)
+	require.Equal(t, true, answer.rider["exact"])
+	require.NotEqual(t, "pending", answer.rider["graph_freshness"])
 }

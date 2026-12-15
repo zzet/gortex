@@ -34,6 +34,21 @@ func (h HeadEvidence) Usable() bool { return h.e.ok }
 // captured. Unusable evidence is never unchanged.
 func (h HeadEvidence) Unchanged() bool { return h.e.unchanged() }
 
+// ObservedRouteBehind reports evidence that a published fingerprint no longer
+// describes the working tree. A sampled fingerprint includes the HEAD tree
+// and the dirty bytes. If it still matches, the sampled HEAD files can show
+// that another checkout or commit has happened before the next Git sample.
+// It never takes a sample or waits for the sampling lease.
+func (s *DirtySampler) ObservedRouteBehind(fingerprint string) bool {
+	if s == nil || fingerprint == "" {
+		return false
+	}
+	s.mu.Lock()
+	observed, head := s.last.Fingerprint, s.lastHead
+	s.mu.Unlock()
+	return (observed != "" && observed != fingerprint) || (head.ok && !head.unchanged())
+}
+
 // headFileDetached reads the worktree's HEAD file without running git:
 // detached is true when it holds an object id, false when it is a symbolic
 // ref; known is false when the file cannot be read or holds neither (a
