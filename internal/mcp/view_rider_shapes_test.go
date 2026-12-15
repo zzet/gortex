@@ -2,11 +2,15 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
 	wire "github.com/gortexhq/gcx-go"
 	mcplib "github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graphview"
 )
 
 // The rider a routed request must be able to report, whatever wire format the
@@ -173,4 +177,22 @@ func TestRoutedJSONRiderAlsoRidesTheEnvelope(t *testing.T) {
 	if body["actual_view"] != envelope["actual_view"] {
 		t.Errorf("body actual_view = %v, envelope actual_view = %v", body["actual_view"], envelope["actual_view"])
 	}
+}
+
+func TestBehindWorktreeRiderKeepsJSONBody(t *testing.T) {
+	rider := graphview.NewViewRider(graphview.Selector{Kind: graphview.SelectorWorktree, CheckoutID: "linked"})
+	require.NoError(t, rider.MarkFallback(rider.RequestedView, graphview.CodeViewBuilding))
+	ctx := withRequestView(t.Context(), &requestView{rider: rider, checkoutRouteBehind: true})
+	reply := (&Server{}).attachViewRider(ctx, mcplib.NewToolResultText(`{"status":"applied","mutation_receipt":"saved"}`))
+
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal([]byte(viewResultText(t, reply)), &payload))
+	require.Equal(t, "applied", payload["status"])
+	require.Equal(t, "saved", payload["mutation_receipt"])
+	freshness, ok := payload["freshness"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, false, freshness["exact"])
+	require.Equal(t, "pending", freshness["graph_freshness"])
+	require.Equal(t, "declarations", freshness["freshness_scope"])
+	require.Equal(t, freshness, metaFreshness(t, reply))
 }
