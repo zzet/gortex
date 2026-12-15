@@ -142,7 +142,11 @@ func TestRunMCPMismatchNeverCreatesEmbeddedStore(t *testing.T) {
 				} else {
 					// Without the embedded opt-in the host has been told the
 					// server is up: it gets the mismatch answer, not an exit.
-					requireTestMCPMismatchRelay(t, tc.action, "protocol", "v0.64.12", "daemon ")
+					remedy := "reload the service definition"
+					if tc.action == "restart_mcp_host" {
+						remedy = "restart the MCP host"
+					}
+					requireTestMCPMismatchRelay(t, tc.action, "protocol", "v0.64.12", "daemon ", remedy)
 				}
 				if stops != 0 || spawns != 0 || !daemon.IsRunningAt(socket) {
 					t.Fatalf("refusal disturbed running daemon: stops=%d spawns=%d", stops, spawns)

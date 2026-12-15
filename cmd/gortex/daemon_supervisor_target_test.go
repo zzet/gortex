@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zzet/gortex/internal/daemon"
 )
@@ -71,6 +72,34 @@ func TestEnsureDaemonPinnedService(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestEnsureDaemonStalledSupervisor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the launchd and systemd probes use POSIX commands")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	for goos, command := range map[string]string{"darwin": "launchctl", "linux": "systemctl"} {
+		t.Run(goos, func(t *testing.T) {
+			path := filepath.Join(dir, command)
+			if err := os.WriteFile(path, []byte("#!/bin/sh\nexec /bin/sleep 10\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			f := installStaleDaemonFixture(t, "v0.64.12", "v0.64.13")
+			serviceProgram = func() (serviceTarget, bool) {
+				return probeServiceProgram(goos, 100*time.Millisecond)
+			}
+			started := time.Now()
+			decision, _, err := ensureDaemonReadyWithError(true)
+			if elapsed := time.Since(started); elapsed < 100*time.Millisecond || elapsed > 5*time.Second {
+				t.Fatalf("stalled %s probe took %s", command, elapsed)
+			}
+			if decision != daemonReady || err != nil || f.restarts.Load() != 0 || f.stops.Load() != 0 || f.spawns.Load() != 0 {
+				t.Fatalf("stalled probe changed daemon: decision=%v err=%v", decision, err)
+			}
+		})
 	}
 }
 

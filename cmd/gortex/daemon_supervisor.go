@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // Supervisor-aware stop / restart.
@@ -160,6 +162,7 @@ func defaultServiceActive() bool {
 }
 
 const pinnedServiceRemedy = "if the service points to another binary, update the executable path, reload the service definition and start the new version"
+const olderDaemonRemedy = pinnedServiceRemedy + ". Otherwise run `gortex daemon restart`"
 
 type serviceTarget struct {
 	program     string
@@ -167,10 +170,30 @@ type serviceTarget struct {
 }
 
 func defaultServiceProgram() (serviceTarget, bool) {
-	return handoffTarget(runtime.GOOS, os.Getuid(), launchctlPrint, func() (string, error) {
-		out, err := exec.Command("systemctl", "--user", "show", "--property=ActiveState,ExecStart", daemonServiceName).Output()
-		return string(out), err
+	return probeServiceProgram(runtime.GOOS, 2*time.Second)
+}
+
+// Both launchd domains share a deadline while the startup lock is held.
+func probeServiceProgram(goos string, timeout time.Duration) (serviceTarget, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return handoffTarget(goos, os.Getuid(), func(path string) (string, int, error) {
+		return launchctlPrintContext(ctx, path)
+	}, func() (string, error) {
+		return runServiceProbe(ctx, "systemctl", "--user", "show", "--property=ActiveState,ExecStart", daemonServiceName)
 	})
+}
+
+func runServiceProbe(ctx context.Context, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if _, bounded := ctx.Deadline(); bounded {
+		cmd.WaitDelay = 250 * time.Millisecond
+	}
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	return string(out), err
 }
 
 // A loaded unit can come from a system-wide user-unit directory, independent of the user's home.

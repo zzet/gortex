@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -427,15 +428,19 @@ func launchctlPrintArgs(servicePath string) []string {
 // is domain-explicit, unlike the legacy `launchctl list <label>`, which only
 // ever searches the caller's own domain.
 func launchctlPrint(servicePath string) (string, int, error) {
-	out, err := exec.Command("launchctl", launchctlPrintArgs(servicePath)...).CombinedOutput()
+	return launchctlPrintContext(context.Background(), servicePath)
+}
+
+func launchctlPrintContext(ctx context.Context, servicePath string) (string, int, error) {
+	out, err := runServiceProbe(ctx, "launchctl", launchctlPrintArgs(servicePath)...)
 	if err == nil {
-		return string(out), 0, nil
+		return out, 0, nil
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		return string(out), exitErr.ExitCode(), nil
+		return out, exitErr.ExitCode(), nil
 	}
-	return string(out), -1, err
+	return out, -1, err
 }
 
 // classifyLaunchctlPrint turns one probe result into a lookup outcome, plus a

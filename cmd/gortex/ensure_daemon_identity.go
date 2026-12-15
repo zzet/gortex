@@ -80,7 +80,7 @@ func daemonMismatchError(d daemonIdentity) error {
 	local := binaryVersion()
 	remedy := "use a binary matching the running daemon"
 	if d.olderThan(local) {
-		remedy = pinnedServiceRemedy + ". Otherwise run `gortex daemon restart`"
+		remedy = olderDaemonRemedy
 	} else if d.protocolKnown && d.protocol > daemon.ProtocolVersion {
 		remedy = "this CLI is older than the running daemon; use the matching binary"
 	} else if dv, de := semver.Parse(d.version); de == nil {
