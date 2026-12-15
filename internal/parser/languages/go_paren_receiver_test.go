@@ -25,6 +25,12 @@ func (t (*T)) O() {}
 func (t * (T)) P() {}
 func ((T)) Q() {}
 func (b *(Box[K])) R() {}
+func (t ( T ) ) S() {}
+func ( t * ( T ) ) U() {}
+func (t *((T))) V() {}
+func (_ ( *T )) W() {}
+func (b ( * Box[ K ] ) ) X() {}
+func (t /* a (note) */ *(T)) Y() {}
 `)
 	result, err := NewGoExtractor().Extract("p/file.go", src)
 	require.NoError(t, err)
@@ -40,6 +46,12 @@ func (b *(Box[K])) R() {}
 		{"p/file.go::T.P", "T", "t"},
 		{"p/file.go::T.Q", "T", ""},
 		{"p/file.go::Box[K].R", "Box", "b"},
+		{"p/file.go::T.S", "T", "t"},
+		{"p/file.go::T.U", "T", "t"},
+		{"p/file.go::T.V", "T", "t"},
+		{"p/file.go::T.W", "T", ""},
+		{"p/file.go::Box[K].X", "Box", "b"},
+		{"p/file.go::T.Y", "T", "t"},
 	} {
 		method := nodes[tc.id]
 		if !assert.NotNil(t, method, tc.id) {
@@ -74,7 +86,7 @@ type Customer struct {
 	Name string
 }
 
-func (*(Customer)) TableName() string { return "buyers" }
+func (c ( *(Customer) ) ) TableName() string { return "buyers" }
 `)
 	models := res.edgesByKind[graph.EdgeModelsTable]
 	require.Len(t, models, 1)
