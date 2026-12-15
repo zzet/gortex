@@ -386,7 +386,7 @@ func (c *realController) fileCoverageWithProbe(ctx context.Context, p daemon.Fil
 			return out, nil
 		}
 		if rec.State.Unavailable() {
-			out.RepoState, out.Repo = publicRepoState(rec.State), rec.Label()
+			out.RepoState, out.Repo, out.RetryStopped = publicRepoState(rec.State), rec.Label(), rec.RetryStopped
 			return out, nil
 		}
 		if !out.Tracked && (rec.State == indexer.RepoLoadIdentityPending || rec.State.Ready()) {
@@ -503,7 +503,7 @@ func (c *realController) dirCoverageWithProbe(ctx context.Context, p daemon.DirC
 			return out, nil
 		}
 		if rec.State.Unavailable() {
-			out.RepoState, out.Repo = publicRepoState(rec.State), rec.Label()
+			out.RepoState, out.Repo, out.RetryStopped = publicRepoState(rec.State), rec.Label(), rec.RetryStopped
 			return out, nil
 		}
 		if !out.Tracked && (rec.State == indexer.RepoLoadIdentityPending || rec.State.Ready()) {

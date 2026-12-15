@@ -182,19 +182,20 @@ func sessionStartStatusFromProbe(probe daemon.ProbeResponse) *daemon.StatusRespo
 	status.EnrichmentPartial = probe.EnrichmentPartial
 	for _, r := range probe.TrackedRepos {
 		status.TrackedRepos = append(status.TrackedRepos, daemon.TrackedRepoStatus{
-			Path:       r.Path,
-			Prefix:     r.Prefix,
-			Name:       r.Name,
-			Workspace:  r.Workspace,
-			Project:    r.Project,
-			Loading:    r.State == daemon.RepoStateLoading,
-			Unloaded:   r.State == daemon.RepoStateLoading || r.State == daemon.RepoStateFailed || r.State == daemon.RepoStateMissing || r.State == daemon.RepoStatePrefixCollision,
-			Missing:    r.State == daemon.RepoStateMissing,
-			LoadState:  unavailableLoadState(r.State),
-			LoadReason: r.StateReason,
-			ErrorCode:  r.ErrorCode,
-			OwnerPath:  r.OwnerPath,
-			OwnerState: r.OwnerState,
+			Path:         r.Path,
+			Prefix:       r.Prefix,
+			Name:         r.Name,
+			Workspace:    r.Workspace,
+			Project:      r.Project,
+			Loading:      r.State == daemon.RepoStateLoading,
+			Unloaded:     r.State == daemon.RepoStateLoading || r.State == daemon.RepoStateFailed || r.State == daemon.RepoStateMissing || r.State == daemon.RepoStatePrefixCollision,
+			Missing:      r.State == daemon.RepoStateMissing,
+			LoadState:    unavailableLoadState(r.State),
+			LoadReason:   r.StateReason,
+			RetryStopped: r.RetryStopped,
+			ErrorCode:    r.ErrorCode,
+			OwnerPath:    r.OwnerPath,
+			OwnerState:   r.OwnerState,
 		})
 	}
 	return status
@@ -539,6 +540,12 @@ func unavailableRepoCoverage(cwd string, repos []daemon.TrackedRepoStatus) strin
 	reason := hit.LoadReason
 	if reason == "" {
 		reason = "no reason recorded"
+	}
+	if hit.RetryStopped {
+		return fmt.Sprintf("⚠\ufe0f  **Gortex could not load repo `%s` for cwd `%s` (%s: %s).** "+
+			"Graph tools return `repo_unavailable` (not retryable); background retries have stopped for this failure. "+
+			"Native Read/Grep/Glob/Bash are allowed. Inspect `gortex repos explain-view` or `gortex doctor` for details.\n",
+			trackedRepoName(*hit), hookLabel(cwd), hit.LoadState, hookLabel(reason))
 	}
 	return fmt.Sprintf("⚠\ufe0f  **Gortex could not load repo `%s` for cwd `%s` (%s: %s).** "+
 		"Graph tools return `repo_unavailable` (not retryable) until the daemon's background retry loads it. "+

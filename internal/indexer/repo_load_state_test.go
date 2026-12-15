@@ -550,3 +550,30 @@ func TestPruneUnconfiguredRepoLoadsDropsRemovedUnavailableRecords(t *testing.T) 
 	assert.False(t, mi.PruneUnconfiguredRepoLoads([]config.RepoEntry{{Path: keptRoot, Name: "kept"}}),
 		"second prune with same config should be a no-op")
 }
+
+// ResolveRecoveredRepo must run under shared batch admission rather than taking
+// batchMutationGate exclusively, so an in-flight edit or watcher batch in an
+// unrelated repository never stalls behind a background recovery.
+func TestResolveRecoveredRepoDoesNotBlockBatchAdmission(t *testing.T) {
+	mi := newRepoLoadTestMulti(t)
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "main.go"), []byte("package a\nfunc A() {}\n"), 0o644))
+	_, err := mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: root, Name: "recovered"})
+	require.NoError(t, err)
+
+	// Hold the shared read side of batchMutationGate, as an edit in another
+	// repository does. Taking batchMutationGate.Lock() would deadlock here.
+	mi.batchMutationGate.RLock()
+	defer mi.batchMutationGate.RUnlock()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- mi.ResolveRecoveredRepo(t.Context(), "recovered")
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("ResolveRecoveredRepo blocked behind shared batchMutationGate.RLock")
+	}
+}

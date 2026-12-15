@@ -150,7 +150,7 @@ func retryUnavailableReposLoop(
 			return
 		case <-timer.C:
 		}
-		recovered := false
+		var recoveredPrefixes []string
 		for _, load := range restartableRepoLoads(ctx, state, logger, stopped) {
 			if ctx.Err() != nil {
 				return
@@ -188,16 +188,22 @@ func retryUnavailableReposLoop(
 				continue
 			}
 			delete(nonTransientFailures, load.root)
-			recovered = true
+			if rec.Prefix != "" {
+				recoveredPrefixes = append(recoveredPrefixes, rec.Prefix)
+			}
 			logger.Info("daemon: background retry recovered repository",
 				zap.String("path", load.root),
 				zap.String("repo", rec.Prefix),
 				zap.Int("attempt", attempt+1))
 			attachRecoveredRepoWatcher(ctx, state, controller, rec.Prefix, logger)
 		}
-		if recovered && ctx.Err() == nil {
-			if err := state.multiIndexer.RetryStartupResolve(ctx, false); err != nil && ctx.Err() == nil {
-				logger.Warn("daemon: resolve catch-up after recovered repository failed", zap.Error(err))
+		for _, prefix := range recoveredPrefixes {
+			if ctx.Err() != nil {
+				return
+			}
+			if err := state.multiIndexer.ResolveRecoveredRepo(ctx, prefix); err != nil && ctx.Err() == nil {
+				logger.Warn("daemon: resolve catch-up after recovered repository failed",
+					zap.String("repo", prefix), zap.Error(err))
 			}
 		}
 	}

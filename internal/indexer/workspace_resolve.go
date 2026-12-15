@@ -538,6 +538,44 @@ func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) er
 	return ctx.Err()
 }
 
+// ResolveRecoveredRepo refreshes cross-repo references, Go/npm consumers, and
+// contract bridges for one repository that recovered in the background after
+// startup. Unlike RetryStartupResolve, it runs under the recovered repository's
+// own topology mutation lane (shared batch admission) rather than holding
+// batchMutationGate exclusively, so edits and watcher batches in unrelated
+// repositories never wait on it.
+func (mi *MultiIndexer) ResolveRecoveredRepo(ctx context.Context, prefix string) error {
+	if mi == nil || prefix == "" {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	mi.mu.RLock()
+	idx := mi.indexers[prefix]
+	mi.mu.RUnlock()
+	if idx == nil {
+		return nil
+	}
+	return mi.coordinateRepositoryTopologyMutation(ctx, idx, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		files := graph.ReadRepoFilePaths(mi.graph, prefix, "", nil, nil)
+		if npmFiles := mi.npmConsumerFilesForRepoContext(ctx, prefix); len(npmFiles) > 0 {
+			files = append(files, npmFiles...)
+		}
+		if len(files) > 0 {
+			mi.runCrossRepoResolveFiles(files)
+		}
+		if err := mi.postPublishGoModules(ctx, idx, true); err != nil {
+			mi.logger.Warn("post-recovery Go module follow-up", zap.String("repo", prefix), zap.Error(err))
+		}
+		mi.ReconcileContractEdges()
+		return ctx.Err()
+	})
+}
+
 // runCrossRepoResolve runs the cross-repo resolver over the shared graph,
 // lifting references that span repo boundaries. When reconcileContracts is
 // true it also reconciles contract-bridge edges; the pre-enrichment resolve

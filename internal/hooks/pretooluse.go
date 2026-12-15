@@ -601,7 +601,7 @@ func (lookup *hookRepoLookup) enrichRead(toolInput map[string]any, cwd string, p
 		return enrichResult{context: repoLoadingNativeAllowance(st.LoadingRepo)}
 	}
 	if st.Unavailable {
-		return enrichResult{context: repoUnavailableNativeAllowance(st.LoadingRepo, st.UnavailableState)}
+		return enrichResult{context: repoUnavailableNativeAllowance(st.LoadingRepo, st.UnavailableState, st.RetryStopped)}
 	}
 	wtRoot := lookup.worktreeRemedyRoot(cwd, filePath)
 
@@ -1217,6 +1217,7 @@ type fileIndexStatus struct {
 	LoadingRepo      string
 	Unavailable      bool
 	UnavailableState string
+	RetryStopped     bool
 	ReadOnly         bool
 	MutationKnown    bool
 	MutationReason   string
@@ -1240,12 +1241,18 @@ func repoLoadingNativeAllowance(repo string) string {
 		"repo_rebuilding until it is ready, without re-tracking. Native reads are allowed until then.\n", hookLabel(repo))
 }
 
-func repoUnavailableNativeAllowance(repo, state string) string {
+func repoUnavailableNativeAllowance(repo, state string, retryStopped bool) string {
 	if state == daemon.RepoStatePrefixCollision {
 		if repo == "" {
 			return "[Gortex] This repository has a prefix collision with another tracked repository; graph tools return prefix_collision until its configured name is made unique and the daemon reloads. Native reads are allowed until then.\n"
 		}
 		return fmt.Sprintf("[Gortex] %s has a prefix collision with another tracked repository; graph tools return prefix_collision until its configured name is made unique and the daemon reloads. Native reads are allowed until then.\n", hookLabel(repo))
+	}
+	if retryStopped {
+		if repo == "" {
+			return fmt.Sprintf("[Gortex] This repository could not be loaded (%s); graph tools return repo_unavailable and background retries have stopped for this failure. Native reads are allowed. Inspect `gortex repos explain-view` or `gortex doctor` for details.\n", hookLabel(state))
+		}
+		return fmt.Sprintf("[Gortex] %s could not be loaded (%s); graph tools return repo_unavailable and background retries have stopped for this failure. Native reads are allowed. Inspect `gortex repos explain-view` or `gortex doctor` for details.\n", hookLabel(repo), hookLabel(state))
 	}
 	if repo == "" {
 		return fmt.Sprintf("[Gortex] This repository could not be loaded (%s); graph tools return repo_unavailable. Native reads are allowed until the daemon recovers it.\n", hookLabel(state))
@@ -1365,7 +1372,7 @@ func fileIndexStatusFromCoverage(result daemon.FileCoverageResult) fileIndexStat
 	if result.RepoState == daemon.RepoStateFailed || result.RepoState == daemon.RepoStateMissing || result.RepoState == daemon.RepoStatePrefixCollision {
 		// Persisted rows from a repository whose startup load failed or whose
 		// path is missing must never deny native reads while graph tools refuse.
-		st.ProbeOK, st.Unavailable, st.LoadingRepo, st.UnavailableState = true, true, result.Repo, result.RepoState
+		st.ProbeOK, st.Unavailable, st.LoadingRepo, st.UnavailableState, st.RetryStopped = true, true, result.Repo, result.RepoState, result.RetryStopped
 		return st
 	}
 	if result.View != nil && result.View.Kind == daemon.ProbeViewUnrouted {

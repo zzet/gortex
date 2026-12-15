@@ -173,6 +173,36 @@ func TestFailedRepoRetryBoundsNonTransientFailures(t *testing.T) {
 	assert.Equal(t, indexer.RepoLoadFailed, load.State)
 	assert.True(t, load.RetryStopped)
 	assert.NotContains(t, gortexmcp.RepoUnavailableSuggestion(load), "will retry")
+
+	// Daemon status, ControlProbe, FileCoverage, and DirCoverage must all carry
+	// RetryStopped=true so hooks stop promising a background retry.
+	ctrl := &realController{
+		graph:         f.g,
+		multiIndexer:  f.mi,
+		configManager: f.state.configManager,
+		logger:        zap.NewNop(),
+	}
+	st, err := ctrl.Status(t.Context())
+	require.NoError(t, err)
+	require.Len(t, st.TrackedRepos, 1)
+	assert.Equal(t, daemon.RepoStateFailed, st.TrackedRepos[0].LoadState)
+	assert.True(t, st.TrackedRepos[0].RetryStopped, "daemon status must carry RetryStopped")
+
+	probe, err := ctrl.Probe(t.Context())
+	require.NoError(t, err)
+	require.Len(t, probe.TrackedRepos, 1)
+	assert.Equal(t, daemon.RepoStateFailed, probe.TrackedRepos[0].State)
+	assert.True(t, probe.TrackedRepos[0].RetryStopped, "ControlProbe must carry RetryStopped")
+
+	fc, err := ctrl.FileCoverage(t.Context(), daemon.FileCoverageParams{Path: filepath.Join(repoPath, "main.go")})
+	require.NoError(t, err)
+	assert.Equal(t, daemon.RepoStateFailed, fc.RepoState)
+	assert.True(t, fc.RetryStopped, "FileCoverage must carry RetryStopped")
+
+	dc, err := ctrl.DirCoverage(t.Context(), daemon.DirCoverageParams{Path: repoPath})
+	require.NoError(t, err)
+	assert.Equal(t, daemon.RepoStateFailed, dc.RepoState)
+	assert.True(t, dc.RetryStopped, "DirCoverage must carry RetryStopped")
 }
 
 // Untracking a failed or missing repository removes it from configuration, so
@@ -235,4 +265,67 @@ func TestFailedRepoRetryRecoversMissingPathOnceRecreated(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, indexer.RepoLoadReady, load.State, "reason: %s", load.Reason)
 	assert.NotNil(t, f.mi.GetMetadata("repo"))
+}
+
+// Recovering a failed repository in the background resolves its references
+// under its own topology lane without holding global batch mutation admission,
+// so edits in an unrelated repository proceed and read back cleanly.
+func TestFailedRepoRetryRecoversAlongsideUnrelatedRepoEdits(t *testing.T) {
+	f := newWarmupWALRetryFixture(t, "healthy", "failing")
+	failingPath := f.repos["failing"]
+	healthyPath := f.repos["healthy"]
+
+	var mu sync.Mutex
+	failingCalls := 0
+	stubLoads(t, func(ctx context.Context, entry config.RepoEntry, call int, real func(context.Context) (string, error)) (string, error) {
+		if entry.Path == failingPath {
+			mu.Lock()
+			failingCalls++
+			n := failingCalls
+			mu.Unlock()
+			if n <= 2 {
+				return "reconcile", walRefusal(entry)
+			}
+		}
+		return real(ctx)
+	})
+
+	runWarmup(t, context.Background(), f)
+	load, ok := f.mi.RepoLoadFor(failingPath)
+	require.True(t, ok)
+	require.Equal(t, indexer.RepoLoadFailed, load.State)
+	require.NotNil(t, f.mi.GetMetadata("healthy"))
+
+	// Edit the unrelated healthy repository concurrently with failing's recovery.
+	editErrCh := make(chan error, 1)
+	go func() {
+		src := "package a\nfunc A() {}\nfunc EditedDuringRecovery() {}\n"
+		if err := os.WriteFile(filepath.Join(healthyPath, "main.go"), []byte(src), 0o644); err != nil {
+			editErrCh <- err
+			return
+		}
+		_, err := f.mi.IncrementalReindexRepo("healthy", []string{"main.go"})
+		editErrCh <- err
+	}()
+
+	ctrl := &realController{
+		graph:         f.g,
+		multiIndexer:  f.mi,
+		configManager: f.state.configManager,
+		logger:        zap.NewNop(),
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	retryUnavailableReposLoop(ctx, f.state, ctrl, zap.NewNop(), []time.Duration{5 * time.Millisecond})
+	require.NoError(t, ctx.Err())
+	require.NoError(t, <-editErrCh)
+
+	load, ok = f.mi.RepoLoadFor(failingPath)
+	require.True(t, ok)
+	assert.Equal(t, indexer.RepoLoadReady, load.State, "reason: %s", load.Reason)
+	assert.NotNil(t, f.mi.GetMetadata("failing"))
+	assert.NotNil(t, f.g.GetNode("healthy/main.go::EditedDuringRecovery"),
+		"edit in unrelated repository must commit and read back accurately")
+	assert.NotNil(t, f.g.GetNode("failing/main.go::A"),
+		"recovered repository must be indexed and queryable")
 }

@@ -991,6 +991,7 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 		if rec, ok := c.multiIndexer.RepoLoadFor(path); ok {
 			repo.State = publicRepoState(rec.State)
 			repo.StateReason = rec.Reason
+			repo.RetryStopped = rec.RetryStopped
 			if rec.ErrorCode == daemon.ErrPrefixCollision {
 				repo.State = daemon.RepoStatePrefixCollision
 				repo.ErrorCode, repo.OwnerPath, repo.OwnerState = rec.ErrorCode, rec.OwnerPath, rec.OwnerState
@@ -1220,7 +1221,7 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 			tracked[i].ErrorCode, tracked[i].OwnerPath, tracked[i].OwnerState = rec.ErrorCode, rec.OwnerPath, rec.OwnerState
 		case rec.State.Unavailable() && tracked[i].Unloaded:
 			tracked[i].Loading = false
-			tracked[i].LoadState, tracked[i].LoadReason = string(rec.State), rec.Reason
+			tracked[i].LoadState, tracked[i].LoadReason, tracked[i].RetryStopped = string(rec.State), rec.Reason, rec.RetryStopped
 		default:
 			if stage, done, total, percent, rebuilding := rec.RebuildProgress(); rebuilding {
 				tracked[i].Loading, tracked[i].Rebuilding = true, true
