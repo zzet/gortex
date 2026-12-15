@@ -129,6 +129,43 @@ func (mi *MultiIndexer) admitRepositoryTeardown(ctx context.Context) (func(chang
 	}
 }
 
+// admitRepositoryDrainChunk admits one chunk of a departing repository's
+// pre-commit drain. It is admitRepositoryTeardown scoped to the repository:
+// the batch gate's read side, or the warmup batch's writer side, plus a
+// topology writer for only the repositories coupled with prefix, held for one
+// chunk. Other repositories' patches wait for at most one chunk, not for the
+// whole removal. The drain only deletes rows, so the finish passes an empty
+// frontier: it invalidates the coupled records and learns no new coupling.
+func (mi *MultiIndexer) admitRepositoryDrainChunk(ctx context.Context, prefix string) (func(changed bool), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if mi.batchMutationGate.TryRLock() {
+			finishTopology := reach.BeginRepoTopologyMutation(mi.graph, prefix)
+			return func(changed bool) {
+				finishTopology(changed, []string{})
+				mi.batchMutationGate.RUnlock()
+			}, nil
+		}
+		finish, joined, err := mi.joinTopologyBatch(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if joined {
+			return finish, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
 func (mi *MultiIndexer) joinTopologyBatch(ctx context.Context) (func(changed bool), bool, error) {
 	batch := mi.topologyBatch.Load()
 	if batch == nil {
