@@ -37,8 +37,8 @@ func (s *Server) detectDiffRoot(ctx context.Context, req mcp.CallToolRequest) (r
 	return repoRoot, repoPrefix, nil
 }
 
-// detectByDeadlineRunKey marks the full run an answer_deadline call starts,
-// so that run does not start another.
+// detectByDeadlineRunKey carries the parsed deadline into the full run and
+// prevents that run from starting another deadline wrapper.
 type detectByDeadlineRunKey struct{}
 
 // detectAnswerDeadline is the caller's answer_deadline, or false when it sent
@@ -70,11 +70,14 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 	if !ok {
 		return nil, false
 	}
+	if callerDeadline, ok := ctx.Deadline(); ok && !deadline.Before(callerDeadline) {
+		return nil, false
+	}
 	repoRoot, repoPrefix, err := s.detectDiffRoot(ctx, req)
 	if err != nil {
 		return nil, false
 	}
-	runCtx, cancel := context.WithCancel(context.WithValue(ctx, detectByDeadlineRunKey{}, true))
+	runCtx, cancel := context.WithCancel(context.WithValue(ctx, detectByDeadlineRunKey{}, deadline))
 	defer cancel()
 	// A full run this answer leaves behind joins the request's view and
 	// repository holds and keeps its dispatch slot counted, as the deadline
@@ -121,6 +124,7 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 	case full := <-done:
 		return full, true
 	case <-timer.C:
+	case <-ctx.Done():
 	}
 	mu.Lock()
 	if !exited {
@@ -128,9 +132,12 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 		releaseDispatch = daemon.RetainMCPDispatchCompletion(ctx)
 	}
 	mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return mcp.NewToolResultError(err.Error()), true
+	}
 	pending := map[string]any{
 		"changed_symbols": []any{}, "changed_files": []string{}, "file_changes": []any{},
-		"files_pending": true, "risk": "UNKNOWN", "complete": false, "graph_status": "pending",
+		"files_pending": true, "risk": riskUnknown, "complete": false, "graph_status": "pending",
 		"summary": "the full answer was not ready by answer_deadline; this names the tree being diffed",
 		"scope":   req.GetString("scope", "unstaged"), "repo": repoPrefix, "repo_root": repoRoot,
 	}

@@ -609,7 +609,9 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 // failure, including one that ran out of budget, stays a tool error: a failed
 // `git diff` is not an empty diff.
 func (s *Server) detectGitDiff(ctx context.Context, budget *detectBudget, repoRoot, repoPrefix, scope, baseRef string) (*analysis.DiffResult, error) {
-	gitCtx, cancel := budget.phaseContext(ctx, detectGitCap, detectGitShare)
+	// Until Git gives us the file list, the explicit answer timer is the
+	// fallback. The caller deadline and the normal Git cap still bound Git.
+	gitCtx, cancel := detectPhaseContext(ctx, budget.gitSoft, detectGitCap, detectGitShare)
 	defer cancel()
 	started := time.Now()
 	files, err := detectGitDiffFn(gitCtx, repoRoot, repoPrefix, scope, baseRef)

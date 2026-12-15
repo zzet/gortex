@@ -7,6 +7,7 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -397,16 +398,55 @@ func TestDetectParentCancelExitsFast(t *testing.T) {
 	}
 }
 
+func TestDetectAnswerDeadlineSharesPhaseBudget(t *testing.T) {
+	f := newBudgetDetectFixture(t)
+	stubDetectImpact(t, blockedImpact(nil))
+	answer := time.Now().Add(2 * time.Second)
+	req := budgetDetectRequest(map[string]any{"answer_deadline": answer.Format(time.RFC3339Nano)})
+	result, err := f.server.handleDetectChanges(t.Context(), req)
+	require.NoError(t, err)
+	require.False(t, result.IsError, "%s", toolText(result))
+	payload := lifecycleResultPayload(t, result)
+	require.NotContains(t, payload, "files_pending")
+	require.NotEmpty(t, payload["changed_files"])
+	require.Contains(t, payload, "timings_ms")
+	require.Equal(t, false, payload["complete"])
+	require.Equal(t, true, payload["truncated"])
+}
+
+func TestDetectCallerDeadlinePrecedesAnswerDeadline(t *testing.T) {
+	f := newBudgetDetectFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	answer, ok := ctx.Deadline()
+	require.True(t, ok)
+	answer = answer.Add(time.Minute)
+	original := detectGitDiffFn
+	detectGitDiffFn = func(ctx context.Context, repoRoot, repoPrefix, scope, baseRef string) (*analysis.DiffResult, error) {
+		if ctx.Value(detectByDeadlineRunKey{}) != nil {
+			return nil, fmt.Errorf("a later answer deadline wrapped the caller's request")
+		}
+		return original(ctx, repoRoot, repoPrefix, scope, baseRef)
+	}
+	req := budgetDetectRequest(map[string]any{"answer_deadline": answer.Format(time.RFC3339Nano)})
+	result, err := f.server.handleDetectChanges(ctx, req)
+	require.NoError(t, err)
+	require.False(t, result.IsError, "%s", toolText(result))
+}
+
 // A git failure is a tool error and never reads as "no changes".
 func TestDetectGitFailureStaysToolError(t *testing.T) {
 	f := newBudgetDetectFixture(t)
 	detectGitDiffFn = func(ctx context.Context, repoRoot, repoPrefix, scope, baseRef string) (*analysis.DiffResult, error) {
 		return analysis.MapGitDiffContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
 	}
-	result, err := f.server.handleDetectChanges(context.Background(), budgetDetectRequest(map[string]any{"base_ref": "no-such-ref"}))
-	require.NoError(t, err)
-	require.True(t, result.IsError, "a failed git diff answered: %s", toolText(result))
-	require.NotContains(t, toolText(result), "no changes detected")
+	for _, answer := range []string{"", time.Now().Add(5 * time.Second).Format(time.RFC3339Nano)} {
+		req := budgetDetectRequest(map[string]any{"base_ref": "no-such-ref", "answer_deadline": answer})
+		result, err := f.server.handleDetectChanges(t.Context(), req)
+		require.NoError(t, err)
+		require.True(t, result.IsError, "a failed git diff answered: %s", toolText(result))
+		require.NotContains(t, toolText(result), "no changes detected")
+	}
 }
 
 // Envelope keys per arm. Each arm carries the keys it carried before plus the
