@@ -401,6 +401,9 @@
                       "request_sha256": {
                         "type": "string"
                       },
+                      "response_body_seq": {
+                        "type": "integer"
+                      },
                       "retry": {
                         "type": "integer"
                       },
@@ -2361,6 +2364,9 @@
                               },
                               "evidence_write_ms": {
                                 "type": "number"
+                              },
+                              "exact_claimed_incorrect": {
+                                "type": "integer"
                               },
                               "expected_refusals": {
                                 "type": "integer"
@@ -6008,6 +6014,9 @@
                                     "null"
                                   ]
                                 },
+                                "exact_claimed_incorrect": {
+                                  "type": "integer"
+                                },
                                 "measures": {
                                   "additionalProperties": {
                                     "additionalProperties": false,
@@ -6765,6 +6774,9 @@
                                       "object",
                                       "null"
                                     ]
+                                  },
+                                  "exact_claimed_incorrect": {
+                                    "type": "integer"
                                   },
                                   "measures": {
                                     "additionalProperties": {
@@ -8532,6 +8544,52 @@
           },
           "request_plan_sha256": {
             "type": "string"
+          },
+          "response_body_capture": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "cap_exhausted": {
+                    "type": "integer"
+                  },
+                  "max_body_bytes": {
+                    "type": "integer"
+                  },
+                  "max_total_bytes": {
+                    "type": "integer"
+                  },
+                  "oversize": {
+                    "type": "integer"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "write_error": {
+                    "type": "string"
+                  },
+                  "written": {
+                    "type": "integer"
+                  },
+                  "written_bytes": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "path",
+                  "max_body_bytes",
+                  "max_total_bytes",
+                  "written",
+                  "written_bytes",
+                  "oversize",
+                  "cap_exhausted"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "run_id": {
             "type": "string"

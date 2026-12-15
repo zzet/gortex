@@ -68,6 +68,7 @@ func addSASTFixtureFile(t *testing.T, g *graph.Graph, dir, name, lang, src strin
 		StartLine: 1,
 		EndLine:   500,
 	})
+	seedTestFileMeta(t, g, "", abs, src)
 	return abs
 }
 

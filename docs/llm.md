@@ -29,9 +29,9 @@ The backend is chosen by the `llm.provider` key. Every provider except `local` i
 
 ## Configuration
 
-The `llm:` block goes in `~/.gortex/config.yaml`. A repository's own `.gortex.yaml` — including one in the directory the daemon or `gortex mcp` starts in — is ignored for `llm:` (and for `embedding.provider` / `api_url` / `api_model`) unless `GORTEX_ALLOW_LOCAL_PROVIDERS=1` is set in the daemon's environment, so a cloned repository cannot choose which program runs or where your prompts and keys go. When that variable is set, repo-local values win per field and the global file fills the rest.
+The `llm:` block goes in `~/.gortex/config.yaml`. A tracked repository's own `.gortex.yaml` is never read for `llm:`. A `.gortex.yaml` in the directory the daemon or `gortex mcp` starts in is ignored for `llm:` (and for `embedding.provider` / `api_url` / `api_model`) unless `GORTEX_ALLOW_LOCAL_PROVIDERS=1` is set in the daemon's environment, so a cloned repository cannot choose which program runs or where your prompts and keys go. When that variable is set, repo-local values win per field and the global file fills the rest.
 
-> If you kept an `llm:` block in a repository's `.gortex.yaml`, move it to `~/.gortex/config.yaml`, or set `GORTEX_ALLOW_LOCAL_PROVIDERS=1` in the daemon's environment. The daemon logs a warning naming the settings it ignored.
+> If you kept an `llm:` block in a repository's `.gortex.yaml`, move it to `~/.gortex/config.yaml`. Setting `GORTEX_ALLOW_LOCAL_PROVIDERS=1` in the daemon's environment only helps for a file in the daemon's working directory. The daemon logs a warning naming the settings it ignored.
 
 Configure only the provider you use:
 
@@ -182,8 +182,10 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | Preset | Base URL | Default model | Key | Prompt tier |
 |--------|----------|---------------|-----|-------------|
 | `aigrow` | `https://aigrow.gg/v1` | `gpt-6.1-sol` | `AIGROW_API_KEY` | `frontier` |
+| `airub` | `https://api.airub.ru/v1` | `gpt-5.4-mini` | `AIRUB_API_KEY` | `frontier` |
 | `api-route` | `https://global.api-route.com/v1` | `gpt-6.1-sol` | `API_ROUTE_API_KEY` | `frontier` |
 | `atlara` | `https://api.atlara.ai/v1` | `deepseek/deepseek-v4-flash` | `ATLARA_API_KEY` | `frontier` |
+| `brocoding` | `https://brocod.ing/v1` | `deepseek-v4.1` | `BROCODING_API_KEY` | `frontier` |
 | `cheapaimodel` | `https://api.cheapaimodel.ai/v1` | `deepseek-v4-1-flash` | `CHEAPAIMODEL_API_KEY` | `frontier` |
 | `cheaperinference` | `https://api.cheaperinference.com/v1` | `gpt-5.4-mini` | `CHEAPER_INFERENCE_API_KEY` | `frontier` |
 | `cloudgpu` | `https://cloudgpu.app/v1` | `deepseek-v4.1-flash` | `CLOUDGPU_API_KEY` | `frontier` |

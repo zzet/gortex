@@ -179,6 +179,13 @@ func TestAtomicBatchResponseAndStatusExposeOnlyBoundedTimingReference(t *testing
 	require.Equal(t, id, duplicate["acknowledgement_receipt"])
 	result, err = s.handleMutationStatus(t.Context(), status)
 	require.Equal(t, timing["acknowledgement"], decodeAcknowledgementResult(t, result, err)["acknowledgement"])
+	// Local ACK can return before the settler replaces the manifest.
+	value, ok := s.batchTransactions.Load("wire-batch")
+	require.True(t, ok)
+	state := value.(*batchTransactionState)
+	require.Eventually(t, func() bool {
+		return state.snapshot().GraphStatus == "fresh"
+	}, time.Second, time.Millisecond)
 	manifest, err := os.ReadFile(batchManifestPath("wire-batch"))
 	require.NoError(t, err)
 	require.NotContains(t, string(manifest), id)
