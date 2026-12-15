@@ -671,7 +671,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	if view := requestViewFromContext(ctx); !useRegexp && view != nil && view.files != nil &&
 		view.rider != nil && view.rider.Exact && view.rider.ResolvedRef != "" {
-		return s.searchRefLiteral(ctx, req, view, query, limit, requestedLimit, resolved, pathFilter)
+		return s.searchRefLiteral(ctx, req, view, query, limit, requestedLimit, resolved, pathFilter, sourceTextUsage{})
 	}
 	pendingFiles, pendingErr := s.pendingTextFiles(ctx, resolved, pathFilter)
 	if pendingErr != nil {

@@ -818,7 +818,7 @@ const keptArtifactNote = "`gortex install` keeps an edited file, so delete it be
 // artifactMigrationHashes are the bodies earlier releases shipped for one
 // slash command or sub-agent whose current body is content.
 func artifactMigrationHashes(content, v060, preWorktree string) []string {
-	return []string{v060, preWorktree, skillpack.WorktreeV1BodyHash(content, profiles.WorktreeBranchRoutingPolicy)}
+	return append([]string{v060, preWorktree}, skillpack.WorktreeBodyHashes(content, profiles.WorktreeBranchRoutingPolicy)...)
 }
 
 // syncGlobalSlashCommands reconciles ~/.claude/commands/gortex-*.md with the

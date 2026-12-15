@@ -200,3 +200,39 @@ func TestRefLiteralSearchPreservesBackslashOnPOSIX(t *testing.T) {
 		}
 	}
 }
+
+func TestRefLiteralSearchReportsDecodedByteBound(t *testing.T) {
+	stack := newRefStack(t)
+	const ref = "refs/heads/main"
+	body := "package repo\n// " + strings.Repeat("中", 32) + "\n"
+	raw := string(utf16LEWithBOM(t, body))
+	require.Greater(t, len(body), len(raw))
+	refWriteFiles(t, stack.repo, map[string]string{"wide.go": raw})
+	refGit(t, stack.repo, "add", "wide.go")
+	refGit(t, stack.repo, "commit", "-m", "add UTF-16 source")
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	for _, tc := range []struct {
+		remaining  int64
+		incomplete bool
+		count      float64
+	}{
+		{int64(len(raw)), true, 0},
+		{int64(len(body)), false, 1},
+	} {
+		res, err := stack.call(t, "search_text", refSelector("git_ref", ref), map[string]any{"query": "中"}, func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+			usage := sourceTextUsage{bytes: sourceSearchMaxBytes - tc.remaining}
+			return stack.srv.searchRefLiteral(ctx, req, requestViewFromContext(ctx), "中", 10, 10, ResolvedScope{}, []string{"wide.go"}, usage)
+		})
+		require.NoError(t, err)
+		require.False(t, res.IsError, viewResultText(t, res))
+		answer := refResultObject(t, res)
+		require.Equal(t, tc.count, answer["count"])
+		require.Equal(t, tc.incomplete, answer["incomplete"])
+		evidence := answer["source_evidence"].(map[string]any)
+		require.Equal(t, !tc.incomplete, evidence["corpus_complete"])
+		require.Equal(t, tc.count, evidence["files_scanned"])
+		if tc.incomplete {
+			require.Equal(t, false, answer["count_is_exact"])
+		}
+	}
+}

@@ -100,7 +100,10 @@ func (s *Server) scanSourceSearchText(ctx context.Context, idx *indexer.Indexer,
 	if len(raw) == 0 || len(raw) > 64<<20 {
 		return nil, nil
 	}
-	source := idx.DecodeSourceSearchText(abs, raw)
+	return s.scanDecodedSourceText(ctx, abs, path, idx.DecodeSourceSearchText(abs, raw), query, expression, limit)
+}
+
+func (s *Server) scanDecodedSourceText(ctx context.Context, abs, path string, source []byte, query string, expression *regexp.Regexp, limit int) ([]enrichedTextMatch, error) {
 	if trigram.IsBinary(source) || len(source) > 64<<20 {
 		return nil, nil
 	}

@@ -16,7 +16,7 @@ import (
 )
 
 // Read only blobs from the selected tree because no working copy holds this ref.
-func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, view *requestView, query string, limit, requestedLimit int, resolved ResolvedScope, paths []string) (*mcp.CallToolResult, error) {
+func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, view *requestView, query string, limit, requestedLimit int, resolved ResolvedScope, paths []string, usage sourceTextUsage) (*mcp.CallToolResult, error) {
 	if err := view.completeness().Evaluate([]graphview.CapabilityID{graphview.CapSyntaxGraph, graphview.CapSourceSnapshot}, nil); err != nil {
 		return mcp.NewToolResultError("search_text: " + err.Error()), nil
 	}
@@ -40,7 +40,6 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 	prefixes := append(shared, perRepo[files.repoPrefix]...)
 	// A different repo's qualified filters select no paths here. An empty remainder selects this entire repo.
 	filtered := (len(prefixes) > 0 || len(perRepo) > 0) && !slices.Contains(prefixes, "")
-	var usage sourceTextUsage
 	var bounded bool
 	matches := make([]enrichedTextMatch, 0)
 	for n := range view.reader.NodesByKind(graph.KindFile) {
@@ -78,9 +77,15 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 			}
 			return mcp.NewToolResultError("search_text: committed scan incomplete: " + err.Error()), nil
 		}
+		// UTF-16 can expand beyond either the per-file ceiling or the remaining scan budget.
+		decoded := idx.DecodeSourceSearchText(rel, data)
+		if int64(len(decoded)) > maxBytes {
+			bounded = true
+			break
+		}
 		usage.files++
-		usage.bytes += int64(len(data))
-		hits, err := s.scanSourceSearchText(ctx, idx, rel, n.FilePath, data, query, nil, limit-len(matches))
+		usage.bytes += int64(max(len(data), len(decoded)))
+		hits, err := s.scanDecodedSourceText(ctx, rel, n.FilePath, decoded, query, nil, limit-len(matches))
 		if err != nil {
 			return nil, err
 		}
