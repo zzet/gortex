@@ -411,7 +411,7 @@ func receiverTypeFromMethodNode(n *sitter.Node, src []byte) string {
 		if typeNode == nil {
 			continue
 		}
-		text := strings.TrimSpace(typeNode.Content(src))
+		text := strings.TrimSpace(stripReceiverParens(typeNode.Content(src)))
 		text = strings.TrimPrefix(text, "*")
 		// Strip generic parameter list, e.g. `User[T]` → `User`.
 		if i := strings.Index(text, "["); i > 0 {

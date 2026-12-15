@@ -2811,16 +2811,22 @@ func extractGoParamTypes(paramList *sitter.Node, src []byte) typeEnv {
 	return out
 }
 
+// stripReceiverParens drops the optional parentheses Go allows around a
+// receiver type: "*(T)", "(*T)" and "(T)" name the same receiver as "*T" and
+// "T". Nothing else in a receiver type can contain a parenthesis.
+func stripReceiverParens(t string) string {
+	return strings.NewReplacer("(", "", ")", "").Replace(t)
+}
+
 // extractReceiverType extracts the type name from a Go receiver parameter list.
-// "(s *Server)" -> "Server", "(s Server)" -> "Server".
+// "(s *Server)" -> "Server", "(s Server)" -> "Server", "(s *(Server))" -> "Server".
 func extractReceiverType(receiver string) string {
 	receiver = strings.Trim(receiver, "()")
 	parts := splitReceiverFields(receiver)
 	if len(parts) == 0 {
 		return ""
 	}
-	typePart := parts[len(parts)-1]
-	typePart = strings.TrimPrefix(typePart, "*")
+	typePart := strings.TrimPrefix(stripReceiverParens(parts[len(parts)-1]), "*")
 	// Canonicalise formatting drift inside a type-argument list:
 	// `Indexed[K, V]` and `Indexed[K,V]` must mint the same identity.
 	if strings.ContainsRune(typePart, ' ') {
