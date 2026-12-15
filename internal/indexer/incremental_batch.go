@@ -2137,6 +2137,16 @@ func restubIncomingRefsFromViewWithFence(
 ) ([]*graph.Edge, []string, []string, error) {
 	evicted := structuralPriorIDs(stages)
 	reparsed := reparsedPaths(stages)
+	// An incoming dataflow source can be a placeholder with no node to
+	// evict. Its recording file still owns it and will re-extract it.
+	callerSurvives := func(edge *graph.Edge) bool {
+		if edge == nil {
+			return false
+		}
+		_, sourceEvicted := evicted[edge.From]
+		_, siteReparsed := reparsed[edge.FilePath]
+		return !sourceEvicted && !siteReparsed
+	}
 	if fenceBeforeWrite != nil && hasTrackedNpmIncoming(evicted, view.inByNode) {
 		if err := fenceBeforeWrite(); err != nil {
 			return nil, nil, nil, err
@@ -2206,10 +2216,7 @@ func restubIncomingRefsFromViewWithFence(
 				// the eviction deletes is the one a whole index holds.
 				if carryIntoParam(frontier, stage, node) {
 					for _, edge := range view.inByNode[node.ID] {
-						if edge == nil || !callerOwnedDataflowIn(edge.Kind) || graph.IsUnresolvedTarget(edge.To) {
-							continue
-						}
-						if _, sourceEvicted := evicted[edge.From]; sourceEvicted {
+						if !callerSurvives(edge) || !callerOwnedDataflowIn(edge.Kind) || graph.IsUnresolvedTarget(edge.To) {
 							continue
 						}
 						if _, duplicate := carriedSeen[edge]; !duplicate {
@@ -2222,7 +2229,7 @@ func restubIncomingRefsFromViewWithFence(
 					// go back to the owner (argOfIntoSurvivingOwner) for the
 					// affected-by pass to re-materialize.
 					for _, edge := range view.inByNode[node.ID] {
-						if _, sourceEvicted := evicted[edge.From]; edge == nil || sourceEvicted {
+						if !callerSurvives(edge) {
 							continue
 						}
 						if moved := argOfIntoSurvivingOwner(frontier, node, edge); moved != nil {
@@ -2341,7 +2348,7 @@ func restubIncomingRefsFromViewWithFence(
 					// contract survive, the row the eviction would delete is
 					// the row a whole index of the edited tree holds, and no
 					// pass of this save re-derives it: re-state it.
-					if _, sourceEvicted := evicted[edge.From]; !sourceEvicted && !restub && !graph.IsUnresolvedTarget(edge.To) {
+					if !restub && !graph.IsUnresolvedTarget(edge.To) && callerSurvives(edge) {
 						if _, duplicate := carriedSeen[edge]; !duplicate {
 							carriedSeen[edge] = struct{}{}
 							carried = append(carried, edge)
@@ -2421,12 +2428,16 @@ type refSiteStub struct {
 	isCall bool
 }
 
-// reparsedPaths is the set of graph paths the batch re-parses.
+// reparsedPaths lists the graph paths replaced by the batch, including any
+// legacy paths it is migrating to canonical spellings.
 func reparsedPaths(stages []*incrementalBatchStage) map[string]struct{} {
 	out := make(map[string]struct{}, len(stages))
 	for _, stage := range stages {
 		if stage != nil {
 			out[stage.graphPath] = struct{}{}
+			if stage.legacyPath != "" {
+				out[stage.legacyPath] = struct{}{}
+			}
 		}
 	}
 	return out
