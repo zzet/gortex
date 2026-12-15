@@ -153,7 +153,7 @@ describe("account store", () => {
 	// Intentionally omit tsconfig.json / .nuxt/tsconfig.json so Nuxt `~/` alias
 	// resolution exercises cachedFindVueNodesByNameInRepo.
 	writeVueFixtureFiles(t, repoRoot, map[string]string{
-		"package.json":                          `{"name":"ordering-frontend","private":true}` + "\n",
+		"package.json":                          `{"name":"vue-frontend","private":true}` + "\n",
 		"app/pages/payment/index.vue":           paymentVueInitial,
 		"app/pages/payment/tests/index.spec.ts": paymentSpec,
 		"app/stores/account.ts":                 accountStoreInitial,

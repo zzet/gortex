@@ -153,9 +153,10 @@ type DiffResult struct {
 	ChangedFiles       []string        `json:"changed_files"`
 	FileChanges        []FileChange    `json:"file_changes"`
 	UntrackedTruncated bool            `json:"untracked_truncated,omitempty"`
-	// UntrackedAtLeast is a lower bound on the number of non-ignored untracked
-	// entries when UntrackedTruncated is true; each unexpanded collapsed
-	// directory contributes at least 1.
+	// UntrackedAtLeast is a strict lower bound on the number of non-ignored
+	// untracked files when UntrackedTruncated is true; each unexpanded
+	// collapsed directory contributes 1 (git --no-empty-directory guarantees
+	// at least one non-ignored file inside it).
 	UntrackedAtLeast int `json:"untracked_at_least,omitempty"`
 	matchSpans       []MatchSpan
 }
@@ -487,6 +488,9 @@ func isSmallUntrackedDir(ctx context.Context, repoRoot, rootRel string, maxFiles
 		osDir := filepath.Join(repoRoot, filepath.FromSlash(curRel))
 		entries, more, err := readDirBounded(osDir, rem)
 		if err != nil {
+			if pruneIgnoredDirs(curRel) && isIgnored(curRel) {
+				continue
+			}
 			return len(countedFiles), false
 		}
 		if more {
@@ -641,7 +645,7 @@ func MapGitWorktreeChangesContext(ctx context.Context, g graph.Reader, repoRoot,
 					obs, small := isSmallUntrackedDir(gitCtx, repoRoot, dir, probeBudget, &scanBudget, &ignoreCheckBudget)
 					if !small {
 						diff.UntrackedTruncated = true
-						untrackedAtLeast += max(1, obs)
+						untrackedAtLeast++
 						continue
 					}
 					smallDirs = append(smallDirs, dir+"/")

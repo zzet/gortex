@@ -1176,6 +1176,204 @@ func TestMapGitWorktreeChangesNewFolderWithIgnoredNodeModules(t *testing.T) {
 	}
 }
 
+func TestMapGitWorktreeChangesIgnoreProbeEdgeCases(t *testing.T) {
+	initRepo := func(t *testing.T, gitignore string) string {
+		t.Helper()
+		dir := t.TempDir()
+		runGit := func(args ...string) {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		runGit("init")
+		runGit("config", "user.email", "test@example.com")
+		runGit("config", "user.name", "Test")
+		if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(gitignore), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "tracked.ts"), []byte("export const t = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", ".gitignore", "tracked.ts")
+		runGit("commit", "-m", "init")
+		return dir
+	}
+
+	t.Run("file_level_prune_recovers_remaining_file_budget", func(t *testing.T) {
+		dir := initRepo(t, "*.log\n")
+		// 40 direct root files leave probeBudget = 24. A new folder with 30
+		// ignored *.log files + 2 real .ts files fits in the 64-entry scan
+		// budget but exceeds probeBudget=24 until pruneIgnoredFiles runs.
+		for i := 0; i < 40; i++ {
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("root_%02d.ts", i)), []byte("export const r = 1;\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		logDir := filepath.Join(dir, "withlogs")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 30; i++ {
+			if err := os.WriteFile(filepath.Join(logDir, fmt.Sprintf("debug_%02d.log", i)), []byte("log\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, f := range []string{"a.ts", "b.ts"} {
+			if err := os.WriteFile(filepath.Join(logDir, f), []byte("export const x = 1;\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		res, err := MapGitWorktreeChangesContext(context.Background(), nil, dir, "", "unstaged", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.UntrackedTruncated {
+			t.Fatalf("expected file-level prune to keep folder un-truncated: %+v", res)
+		}
+		if len(res.ChangedFiles) != 42 {
+			t.Fatalf("len(ChangedFiles) = %d, want 42: %v", len(res.ChangedFiles), res.ChangedFiles)
+		}
+		foundA, foundB := false, false
+		for _, f := range res.ChangedFiles {
+			if strings.HasSuffix(f, ".log") {
+				t.Fatalf("ignored .log leaked into ChangedFiles: %s", f)
+			}
+			if f == "withlogs/a.ts" {
+				foundA = true
+			}
+			if f == "withlogs/b.ts" {
+				foundB = true
+			}
+		}
+		if !foundA || !foundB {
+			t.Fatalf("missing withlogs source files: foundA=%v foundB=%v", foundA, foundB)
+		}
+	})
+
+	t.Run("check_ignore_cap_bounds_many_folders_and_keeps_strict_lower_bound", func(t *testing.T) {
+		dir := initRepo(t, "node_modules/\n")
+		// 6 folders each contain 1 real file plus an 80-file ignored
+		// node_modules/ tree. Only the first maxUntrackedTotalIgnoreChecks (4)
+		// folders can spend a check-ignore call; the remaining 2 collapse cleanly
+		// and contribute 1 each so UntrackedAtLeast stays <= true count (6).
+		for i := 1; i <= 6; i++ {
+			srcDir := filepath.Join(dir, fmt.Sprintf("feat_%02d", i), "src")
+			nmDir := filepath.Join(dir, fmt.Sprintf("feat_%02d", i), "node_modules", "pkg")
+			if err := os.MkdirAll(srcDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(nmDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(srcDir, "index.ts"), []byte("export const ok = 1;\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for j := 0; j < 80; j++ {
+				if err := os.WriteFile(filepath.Join(nmDir, fmt.Sprintf("f_%02d.js", j)), []byte("x\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+
+		res, err := MapGitWorktreeChangesContext(context.Background(), nil, dir, "", "unstaged", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.UntrackedTruncated {
+			t.Fatalf("expected truncation once total check-ignore cap (%d) is exhausted: %+v", maxUntrackedTotalIgnoreChecks, res)
+		}
+		wantExpanded := []string{
+			"feat_01/src/index.ts",
+			"feat_02/src/index.ts",
+			"feat_03/src/index.ts",
+			"feat_04/src/index.ts",
+		}
+		if !reflect.DeepEqual(res.ChangedFiles, wantExpanded) {
+			t.Fatalf("ChangedFiles = %v, want %v", res.ChangedFiles, wantExpanded)
+		}
+		if res.UntrackedAtLeast != 6 {
+			t.Fatalf("UntrackedAtLeast = %d, want strict lower bound 6", res.UntrackedAtLeast)
+		}
+	})
+
+	t.Run("large_unignored_sibling_still_aborts_after_successful_prune", func(t *testing.T) {
+		dir := initRepo(t, "node_modules/\n")
+		for _, sub := range []string{"mixed/src", "mixed/node_modules", "mixed/vendor_unignored"} {
+			if err := os.MkdirAll(filepath.Join(dir, filepath.FromSlash(sub)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, "mixed", "src", "app.ts"), []byte("export const app = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 80; i++ {
+			if err := os.WriteFile(filepath.Join(dir, "mixed", "node_modules", fmt.Sprintf("nm_%02d.js", i)), []byte("x\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := 0; i < 100; i++ {
+			if err := os.WriteFile(filepath.Join(dir, "mixed", "vendor_unignored", fmt.Sprintf("v_%02d.js", i)), []byte("x\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		res, err := MapGitWorktreeChangesContext(context.Background(), nil, dir, "", "unstaged", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.UntrackedTruncated {
+			t.Fatalf("expected large unignored sibling to abort and truncate: %+v", res)
+		}
+		if len(res.ChangedFiles) != 0 {
+			t.Fatalf("expected collapsed mixed/ to emit 0 files, got %v", res.ChangedFiles)
+		}
+		if res.UntrackedAtLeast != 1 {
+			t.Fatalf("UntrackedAtLeast = %d, want 1", res.UntrackedAtLeast)
+		}
+	})
+
+	t.Run("unreadable_gitignored_subdir_is_pruned", func(t *testing.T) {
+		dir := initRepo(t, "pgdata/\n")
+		srcDir := filepath.Join(dir, "newsvc", "src")
+		pgDir := filepath.Join(dir, "newsvc", "pgdata")
+		if err := os.MkdirAll(srcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(pgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "server.ts"), []byte("export const srv = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pgDir, "PG_VERSION"), []byte("16\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(pgDir, 0o000); err != nil {
+			t.Skipf("chmod 000 unsupported: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(pgDir, 0o755) })
+		if f, err := os.Open(pgDir); err == nil {
+			_ = f.Close()
+			t.Skip("OS or privileges allow reading chmod 000 directory")
+		}
+
+		res, err := MapGitWorktreeChangesContext(context.Background(), nil, dir, "", "unstaged", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.UntrackedTruncated {
+			t.Fatalf("unreadable gitignored pgdata/ must be pruned without truncating newsvc/: %+v", res)
+		}
+		want := []string{"newsvc/src/server.ts"}
+		if !reflect.DeepEqual(res.ChangedFiles, want) {
+			t.Fatalf("ChangedFiles = %v, want %v", res.ChangedFiles, want)
+		}
+	})
+}
+
 func BenchmarkMapGitWorktreeChangesLargeUntrackedTree(b *testing.B) {
 	dir := b.TempDir()
 	runGit := func(args ...string) {
