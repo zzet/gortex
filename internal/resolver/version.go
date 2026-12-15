@@ -74,7 +74,10 @@ import (
 // the Temporal const deref map, as Go constants are.
 // Working-tree layers withdraw a stdlib stub (and its emptied module) whose last
 // reference the layer replaces, so stored layers carrying it must rebuild.
-const ResolutionSemanticsVersion = 21
+// JS/TS vue_import references bind to Vue SFC component nodes (including Nuxt ~/
+// and @/ aliases in the vue language scope), and store-factory EdgeCalls are
+// exempted from generic name resolution so SynthStoreFactory owns their binding.
+const ResolutionSemanticsVersion = 22
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

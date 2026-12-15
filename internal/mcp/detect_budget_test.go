@@ -398,6 +398,43 @@ func TestDetectParentCancelExitsFast(t *testing.T) {
 	}
 }
 
+func TestDetectLoweringComposesUntrackedTruncation(t *testing.T) {
+	f := newBudgetDetectFixture(t)
+	const added, blocked = "untracked-a.go", "untracked-b.go"
+	f.store.AddBatch([]*graph.Node{
+		{ID: "New", Name: "New", Kind: graph.KindFunction, FilePath: added, StartLine: 1, EndLine: 2},
+	}, nil)
+	f.use(&blockingFileLookupStore{Store: f.store, block: blocked})
+	stubDetectGitDiff(t, &analysis.DiffResult{
+		Hunks:        []analysis.DiffHunk{{FilePath: f.a, StartLine: 3, EndLine: 7}},
+		ChangedFiles: []string{f.a, added, blocked},
+		FileChanges: []analysis.FileChange{
+			{Path: f.a, Kind: analysis.FileModified},
+			{Path: added, Kind: analysis.FileAdded, Untracked: true},
+			{Path: blocked, Kind: analysis.FileAdded, Untracked: true},
+		},
+		UntrackedTruncated: true,
+		UntrackedAtLeast:   3,
+	})
+	req := budgetDetectRequest(map[string]any{
+		"scope":           "unstaged",
+		"answer_deadline": time.Now().Add(2 * time.Second).Format(time.RFC3339Nano),
+	})
+	result, err := f.server.handleDetectChanges(t.Context(), req)
+	require.NoError(t, err)
+	require.False(t, result.IsError, "%s", toolText(result))
+	payload := lifecycleResultPayload(t, result)
+	require.NotContains(t, payload, "files_pending")
+	require.Equal(t, []string{"Alpha", "New"}, symbolIDsOf(t, payload))
+	require.Equal(t, []any{f.a, added, blocked}, payload["changed_files"])
+	require.Equal(t, true, payload["untracked_truncated"])
+	require.Equal(t, float64(3), payload["untracked_at_least"])
+	require.Equal(t, true, payload["lowering_truncated"])
+	require.Equal(t, []any{blocked}, payload["unjoined_files"])
+	require.Equal(t, false, payload["complete"])
+	require.Equal(t, float64(1), payload["counts"].(map[string]any)["seed_symbols"])
+}
+
 func TestDetectAnswerDeadlineSharesPhaseBudget(t *testing.T) {
 	f := newBudgetDetectFixture(t)
 	stubDetectImpact(t, blockedImpact(nil))

@@ -134,11 +134,12 @@ func TestAudit_RemoteRoutedCallLogged(t *testing.T) {
 		t.Fatalf("want exactly one audit line, got %d", len(entries))
 	}
 	fields := entries[0].ContextMap()
-	for k, want := range map[string]string{"tool": "find_usages", "target_slug": "r2", "cwd": "/repo", "session_id": "sess-1"} {
+	for k, want := range map[string]string{"tool": "find_usages", "target_slug": "r2", "cwd": "/repo", "session_id": StatusSessionID("sess-1")} {
 		if fields[k] != want {
 			t.Errorf("audit field %q = %v, want %q", k, fields[k], want)
 		}
 	}
+	assertSessionIDRedacted(t, logs, "sess-1")
 }
 
 // envelope wraps a tool JSON payload in the MCP result envelope the local

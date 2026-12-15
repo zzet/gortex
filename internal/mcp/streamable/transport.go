@@ -343,7 +343,7 @@ func (t *Transport) handlePost(w http.ResponseWriter, r *http.Request) {
 		replyBytes, status, err := t.dispatchFrame(r, &state, frame)
 		if err != nil {
 			t.logger.Warn("streamable: dispatch failed",
-				zap.String("session_id", sessionID), zap.Error(err))
+				zap.String("session_id", daemon.StatusSessionID(sessionID)), zap.Error(err))
 			id, _ := peekJSONRPCID(frame)
 			replyBytes = jsonRPCErrorBytes(id, -32603, err.Error())
 		}

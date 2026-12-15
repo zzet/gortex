@@ -58,7 +58,7 @@ var detectPhases = []string{
 // cannot slow down through a store wrapper.
 var (
 	detectGitDiffFn = func(ctx context.Context, repoRoot, repoPrefix, scope, baseRef string) (*analysis.DiffResult, error) {
-		return analysis.MapGitDiffContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
+		return analysis.MapGitWorktreeChangesContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
 	}
 	detectImpactFn = analysis.AnalyzeImpactContext
 )
