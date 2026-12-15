@@ -140,6 +140,33 @@ func TestReadDenyKeepsStandardRemedyOutsideForeignWorktrees(t *testing.T) {
 	})
 }
 
+// A session that was already running when Gortex was installed never loaded
+// its MCP tools: the Read deny must not leave it with only tools it cannot
+// call (#2405).
+func TestReadDenyTellsSessionWithoutGortexToolsToRestart(t *testing.T) {
+	primary, worktree := worktreeFixture(t)
+	stubTrackedRepos(t, primary)
+	stubIndexedFile(t, true, 3)
+	stubFileOutline(t, nil, false)
+
+	for name, file := range map[string]string{
+		"session checkout": filepath.Join(primary, "src", "app.py"),
+		"linked worktree":  filepath.Join(worktree, "src", "new.py"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			result := enrichRead(map[string]any{"file_path": file}, primary)
+			if !result.deny {
+				t.Fatalf("indexed Read was not denied: %#v", result)
+			}
+			for _, want := range []string{"no Gortex tools are available in this session", "restart"} {
+				if !strings.Contains(result.reason, want) {
+					t.Fatalf("Read deny does not tell a session without Gortex tools to restart (missing %q): %q", want, result.reason)
+				}
+			}
+		})
+	}
+}
+
 func TestNativeReadSummaryPreservesLeadingSpace(t *testing.T) {
 	root := newLinkedCheckoutFixture(t).primary // a.go defines Target.
 	writeFixtureFile(t, filepath.Join(root, " a.go"), "package fixture\nfunc Other() {}\nfunc Extra() {}\n")

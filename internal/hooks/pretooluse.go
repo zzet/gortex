@@ -618,6 +618,7 @@ func (lookup *hookRepoLookup) enrichRead(toolInput map[string]any, cwd string, p
 		reason.WriteString("  - `read(operation:\"editing_context\", target:{file:\"<path>\"})` — full editing context\n")
 		reason.WriteString(gcxTip)
 		reason.WriteString(toolref.MCPRequiredLine())
+		reason.WriteString(noGortexToolsRestartTip)
 		// Naming the replacement tool without showing what the graph holds
 		// makes the caller spend its next turn asking for what the hook can
 		// already see. The outline is additive: with no answer the deny reads
@@ -656,6 +657,12 @@ func (lookup *hookRepoLookup) enrichRead(toolInput map[string]any, cwd string, p
 // compact-output option at the exact moment they are picking a tool call.
 // Public tools nest response shaping under output.
 const gcxTip = "  - For compact output, pass `output:{format:\"gcx\"}`.\n"
+
+// noGortexToolsRestartTip closes the hard Read deny. A session that was
+// already running when Gortex was installed never loaded its MCP tools, so
+// the redirect names tools it cannot call while the native Read stays
+// blocked; only a new session picks them up (#2405).
+const noGortexToolsRestartTip = "  - If no Gortex tools are available in this session at all, it likely started before Gortex was installed: ask the user to restart the session so it loads them.\n"
 
 // isNarrowRead returns true if the Read has offset+limit targeting a small range,
 // indicating the agent is reading a specific section for editing.
