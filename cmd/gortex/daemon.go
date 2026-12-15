@@ -686,6 +686,11 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		if state.overlays != nil {
 			v1.SetOverlayManager(state.overlays)
 		}
+		// An X-Gortex-Overlay-Session cohort is accepted only under a
+		// live session this daemon minted (socket or /mcp). GetByID
+		// neither creates nor refreshes a session.
+		sessions := srv.Sessions()
+		v1.SetSessionLookup(func(id string) bool { return sessions.GetByID(id) != nil })
 		if router != nil {
 			v1.SetRouter(router)
 		}
