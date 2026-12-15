@@ -61,12 +61,12 @@ func repositoryCleanupUntrackResult(out UntrackResult, err error) (UntrackResult
 // cause (BeginGraphCleanupAttempt). It returns how many graphs it holds.
 func (l *CheckoutLifecycle) holdRestoredRepositoryCleanups() int {
 	l.repositoryAdmissionMu.Lock()
-	graphIDs := make([]string, 0, len(l.repositoryClosing))
+	owners := make(map[string]string, len(l.repositoryClosing))
 	for graphID := range l.repositoryClosing {
-		graphIDs = append(graphIDs, graphID)
+		owners[graphID] = l.repositoryOwners[graphID].RepoPrefix
 	}
 	l.repositoryAdmissionMu.Unlock()
-	if len(graphIDs) == 0 {
+	if len(owners) == 0 {
 		return 0
 	}
 	l.repositoryCleanupMu.Lock()
@@ -75,12 +75,30 @@ func (l *CheckoutLifecycle) holdRestoredRepositoryCleanups() int {
 		return 0
 	}
 	if l.repositoryCleanupHeld == nil {
-		l.repositoryCleanupHeld = make(map[string]struct{}, len(graphIDs))
+		l.repositoryCleanupHeld = make(map[string]string, len(owners))
 	}
-	for _, graphID := range graphIDs {
-		l.repositoryCleanupHeld[graphID] = struct{}{}
+	for graphID, prefix := range owners {
+		l.repositoryCleanupHeld[graphID] = prefix
 	}
-	return len(graphIDs)
+	return len(owners)
+}
+
+// HeldRepositoryCleanupPrefixes returns the withdrawn repositories whose
+// physical cleanup is held until readiness. Other closed admissions still
+// participate in the daemon's configured-repository status accounting.
+func (l *CheckoutLifecycle) HeldRepositoryCleanupPrefixes() map[string]bool {
+	l.repositoryCleanupMu.Lock()
+	defer l.repositoryCleanupMu.Unlock()
+	if len(l.repositoryCleanupHeld) == 0 {
+		return nil
+	}
+	prefixes := make(map[string]bool, len(l.repositoryCleanupHeld))
+	for _, prefix := range l.repositoryCleanupHeld {
+		if prefix != "" {
+			prefixes[prefix] = true
+		}
+	}
+	return prefixes
 }
 
 func (l *CheckoutLifecycle) unholdRepositoryCleanup(graphID string) {

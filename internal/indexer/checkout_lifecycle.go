@@ -211,7 +211,7 @@ type CheckoutLifecycle struct {
 	// ReleaseHeldRepositoryCleanups; repositoryCleanupReleased records that
 	// the release happened, so a later Seed holds nothing. Both are guarded by
 	// repositoryCleanupMu.
-	repositoryCleanupHeld     map[string]struct{}
+	repositoryCleanupHeld     map[string]string
 	repositoryCleanupReleased bool
 	// buildingRecoveryCutoff is this lifecycle process's start. A building
 	// generation older than it cannot have been created by this process and is

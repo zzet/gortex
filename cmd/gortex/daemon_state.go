@@ -695,17 +695,12 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	// so orphan maintenance does not synchronously purge it during warmup.
 	var pendingCleanup map[string]bool
 	if state.lifecycle != nil {
-		configuredRepos = slices.DeleteFunc(configuredRepos, func(entry config.RepoEntry) bool {
-			prefix := indexer.EffectiveRepoPrefix(state.configManager, entry)
-			if prefix == "" || !state.lifecycle.RepositoryAdmissionClosed(prefix) {
-				return false
-			}
-			if pendingCleanup == nil {
-				pendingCleanup = make(map[string]bool)
-			}
-			pendingCleanup[prefix] = true
-			return true
-		})
+		pendingCleanup = state.lifecycle.HeldRepositoryCleanupPrefixes()
+		if len(pendingCleanup) > 0 {
+			configuredRepos = slices.DeleteFunc(configuredRepos, func(entry config.RepoEntry) bool {
+				return pendingCleanup[indexer.EffectiveRepoPrefix(state.configManager, entry)]
+			})
+		}
 	}
 	// Every configured entry reads as loading, including one that prefix
 	// resolution below skips; the settle loop after the job loop ends that one
