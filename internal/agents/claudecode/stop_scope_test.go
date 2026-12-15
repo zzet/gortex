@@ -2,6 +2,7 @@ package claudecode
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,11 +36,18 @@ func stderrOf(env agents.Env) string {
 	return env.Stderr.(interface{ String() string }).String()
 }
 
-// writeStop writes a settings file whose only hook is a Stop entry running
-// command.
-func writeStop(t *testing.T, path, command string) {
+// writeStop writes a settings file with one Stop entry containing the commands.
+func writeStop(t *testing.T, path string, commands ...string) {
 	t.Helper()
-	body := `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"` + command + `"}]}]}}`
+	hooks := make([]map[string]string, 0, len(commands))
+	for _, command := range commands {
+		hooks = append(hooks, map[string]string{"type": "command", "command": command})
+	}
+	encoded, err := json.Marshal(hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"hooks":{"Stop":[{"hooks":` + string(encoded) + `}]}}`
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -51,6 +59,12 @@ func writeStop(t *testing.T, path, command string) {
 // A bare "gortex hook" is a live declaration wherever the test runs; an
 // absolute path under the temp dir would read as ephemeral.
 const liveStopCommand = "gortex hook"
+
+func missingStopCommand(t *testing.T) string {
+	t.Helper()
+	missing := filepath.ToSlash(filepath.Join(t.TempDir(), "missing bin", "gortex"))
+	return shellSafeHookBinary(missing) + " hook"
+}
 
 func localSettings(env agents.Env) string {
 	return filepath.Join(env.Root, ".claude", "settings.local.json")
@@ -169,7 +183,7 @@ func TestInstallProjectHookWarnsForSharedProjectSettings(t *testing.T) {
 // either direction.
 func TestBrokenStopInOtherScopeIsNotADeclaration(t *testing.T) {
 	cases := map[string]string{
-		"missing binary":  "/nonexistent/dir/gortex hook",
+		"missing binary":  missingStopCommand(t),
 		"not gortex hook": "echo gortex",
 		"gortex no hook":  "gortex serve",
 	}
@@ -198,7 +212,7 @@ func TestBrokenStopInOtherScopeIsNotADeclaration(t *testing.T) {
 		t.Setenv("CLAUDE_CONFIG_DIR", "")
 		env, buf := agentstest.NewEnv(t)
 		env.Stderr = buf
-		writeStop(t, localSettings(env), "/nonexistent/dir/gortex hook")
+		writeStop(t, localSettings(env), missingStopCommand(t))
 		res := applyScope(t, env, agents.ModeGlobal)
 		if len(res.Warnings) != 0 {
 			t.Fatalf("warned about a broken project Stop: %v", res.Warnings)
@@ -276,12 +290,7 @@ func TestStopScopeWarningSkippedOnDryRun(t *testing.T) {
 // a single, live declaration.
 func TestScanSettingsHooksMixedStopEntry(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
-	body := `{"hooks":{"Stop":[{"hooks":[` +
-		`{"type":"command","command":"/nonexistent/dir/gortex hook"},` +
-		`{"type":"command","command":"gortex hook"}]}]}}`
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeStop(t, path, missingStopCommand(t), liveStopCommand)
 	scan := scanSettingsHooks(path)
 	if scan.counts["Stop"] != 1 || scan.liveStop != 1 {
 		t.Fatalf("counts=%v liveStop=%d, want one entry and one live Stop", scan.counts, scan.liveStop)
