@@ -160,8 +160,9 @@ func ConfigLeaf(path, body string) (string, int) {
 		out = replaceGroup(ppkPrivatePattern, out, 2, count)
 	}
 	if isKeyMaterialPath(base) && hits == 0 && looksLikeBareKeyMaterial(out) {
-		// Unarmored key material (base64 DER): withhold it all.
-		return Placeholder + "\n", 1
+		// Unarmored key material (base64 DER): withhold every non-empty line
+		// while keeping the file's line count so windowed offsets stay aligned.
+		return redactBareKeyMaterialLines(out), 1
 	}
 	out, n := redactFollowingLines(out, kubeSecretPattern.MatchString(out))
 	return out, hits + n
@@ -186,7 +187,18 @@ func looksLikeBareKeyMaterial(s string) bool {
 
 var base64LinePattern = regexp.MustCompile(`^[A-Za-z0-9+/]{16,}={0,2}$`)
 
-// replaceGroup replaces capture group g of every match of re with Placeholder.
+func redactBareKeyMaterialLines(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) != "" {
+			lines[i] = Placeholder
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// replaceGroup replaces capture group g of every match of re with Placeholder,
+// keeping a multi-line match's newline count so line numbers stay valid.
 func replaceGroup(re *regexp.Regexp, s string, g int, count func(int)) string {
 	return re.ReplaceAllStringFunc(s, func(m string) string {
 		idx := re.FindStringSubmatchIndex(m)
@@ -198,7 +210,7 @@ func replaceGroup(re *regexp.Regexp, s string, g int, count func(int)) string {
 			return m
 		}
 		count(1)
-		return m[:idx[2*g]] + Placeholder + m[idx[2*g+1]:]
+		return m[:idx[2*g]] + Placeholder + strings.Repeat("\n", strings.Count(value, "\n")) + m[idx[2*g+1]:]
 	})
 }
 

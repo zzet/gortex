@@ -616,3 +616,66 @@ func TestRedactAssignmentsLeavesNoSecretVisible(t *testing.T) {
 		}
 	}
 }
+
+// TestConfigLeafPreservesLineCountAcrossMultilineRedactions verifies that
+// multi-line redactions keep exact newline counts so windowed line offsets and
+// total_lines never drift from the file on disk.
+func TestConfigLeafPreservesLineCountAcrossMultilineRedactions(t *testing.T) {
+	cases := []struct {
+		name    string
+		path    string
+		in      string
+		secrets []string
+	}{
+		{
+			name:    "toml_triple_quoted_multiline_secret",
+			path:    "config.toml",
+			in:      "app = \"demo\"\napi_secret = \"\"\"\nline-one-secret-9911\nline-two-secret-9922\n\"\"\"\nport = 8080\n",
+			secrets: []string{"line-one-secret-9911", "line-two-secret-9922"},
+		},
+		{
+			name:    "putty_multiline_private_block",
+			path:    "id.ppk",
+			in:      "PuTTY-User-Key-File-2: ssh-rsa\nPrivate-Lines: 3\nAAAAPuttyLine1AAAA\nAAAAPuttyLine2AAAA\nAAAAPuttyLine3AAAA\nPrivate-MAC: deadbeef\n",
+			secrets: []string{"AAAAPuttyLine1AAAA", "AAAAPuttyLine2AAAA", "AAAAPuttyLine3AAAA"},
+		},
+		{
+			name:    "bare_multiline_der_key_file",
+			path:    "tls/server.key",
+			in:      "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC1\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC2\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC3\n",
+			secrets: []string{"AoIBAQC1", "AoIBAQC2", "AoIBAQC3"},
+		},
+		{
+			name:    "pem_private_key_block",
+			path:    "pkg/creds.go",
+			in:      "package creds\nconst k = `\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA_LINE_1\nMIIEpAIBAAKCAQEA_LINE_2\n-----END RSA PRIVATE KEY-----\n`\nconst ok = true\n",
+			secrets: []string{"MIIEpAIBAAKCAQEA_LINE_1", "MIIEpAIBAAKCAQEA_LINE_2"},
+		},
+		{
+			name:    "k8s_secret_yaml",
+			path:    "deploy/secret.yaml",
+			in:      "apiVersion: v1\nkind: Secret\nmetadata:\n  name: app\ndata:\n  db_password: c3VwZXJzZWNyZXRkYnBhc3N3b3Jk\nstringData:\n  api_token: plain-secret-token-7788\n",
+			secrets: []string{"c3VwZXJzZWNyZXRkYnBhc3N3b3Jk", "plain-secret-token-7788"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, hits := ConfigLeaf(tc.path, tc.in)
+			if hits == 0 {
+				t.Fatalf("expected redaction hits for %s", tc.name)
+			}
+			if gotNL, wantNL := strings.Count(out, "\n"), strings.Count(tc.in, "\n"); gotNL != wantNL {
+				t.Errorf("newline count drifted: got %d want %d\nout=%q", gotNL, wantNL, out)
+			}
+			for _, secret := range tc.secrets {
+				if strings.Contains(out, secret) {
+					t.Errorf("secret %q leaked in %q", secret, out)
+				}
+			}
+			if !strings.Contains(out, Placeholder) {
+				t.Errorf("expected placeholder %q in %q", Placeholder, out)
+			}
+		})
+	}
+}
