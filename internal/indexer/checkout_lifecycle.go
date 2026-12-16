@@ -1809,16 +1809,17 @@ func demotableNow(
 // ReloadResult counts what one configuration reload did.
 type ReloadResult struct {
 	Added int
-	// Removed counts entries retired from the tracked set, including one whose
-	// payload purge is still waiting for its readers and producers to drain.
+	// Removed counts entries retired from the tracked set.
 	Removed int
 	// Pending counts entries whose removal was recorded as an intent
-	// transition instead of being applied.
+	// transition instead of being applied, and retired entries whose payload
+	// purge is still waiting for its readers and producers to drain.
 	Pending int
 	// Refreshed is the number of tracked repositories whose per-repo config
 	// was re-read.
 	Refreshed int
-	// Errors lists registration and owner-transfer failures that did not abort the reload.
+	// Errors lists registration, owner-transfer, catalog-read and retirement
+	// failures that did not abort the reload.
 	Errors []string
 }
 
@@ -1933,6 +1934,7 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 		// after reload is not a removal request, so do not mint a retirement.
 		checkout, err := l.checkoutForPrefix(ctx, prefix)
 		if err != nil {
+			reloadErrs = append(reloadErrs, fmt.Errorf("read checkout of %s: %w", prefix, err))
 			l.logger.Warn("reload: read checkout failed",
 				zap.String("prefix", prefix), zap.Error(err))
 			continue
@@ -1940,6 +1942,7 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 		if checkout != nil {
 			intents, err := l.catalog.ListTrackingIntents(ctx, checkout.CheckoutID)
 			if err != nil {
+				reloadErrs = append(reloadErrs, fmt.Errorf("read tracking intents of %s: %w", prefix, err))
 				l.logger.Warn("reload: read tracking intents failed",
 					zap.String("prefix", prefix), zap.Error(err))
 				continue
@@ -1953,11 +1956,13 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 			// The checkout is withdrawn and its forget saga is journaled; a
 			// reader, or a producer the registration started, still owns
 			// payload, and the cleanup runtime finishes the purge once it
-			// drains — exactly the deferral Untrack reports as success.
-			out.Removed++
+			// drains. Until then the root is still being retired: the same
+			// deferral Untrack reports as Pending.
+			out.Pending++
 			continue
 		}
 		if err != nil {
+			reloadErrs = append(reloadErrs, fmt.Errorf("retire %s: %w", prefix, err))
 			l.logger.Warn("reload: retire failed",
 				zap.String("prefix", prefix), zap.Error(err))
 			continue
