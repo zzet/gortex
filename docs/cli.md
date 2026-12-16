@@ -175,6 +175,8 @@ gortex init --lsp-build-trust project   # turn build-running language servers on
 # Standalone mode requires `mcp.allow_embedded: true` in the user-level config.
 # `--no-daemon` is deprecated and does not bypass the opt-in.
 gortex mcp --index /path/to/repo --watch
+# Keep the embedded notebook in the user cache outside this checkout.
+gortex mcp --index /path/to/repo --private-notebook
 
 # Never use the embedded server, even when it is globally allowed; answer the
 # host until a daemon connects.
