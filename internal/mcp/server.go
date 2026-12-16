@@ -421,6 +421,10 @@ type Server struct {
 	// until InitSuppressions fires; the review flow tolerates a nil store.
 	suppressions *suppressionManager
 
+	// detectFlights single-flights identical concurrent detect_changes
+	// computations (detect_singleflight.go). The zero value is ready.
+	detectFlights detectFlightRegistry
+
 	// mutationReceipts tracks watcher tickets that outlive an edit response.
 	// Safety-critical graph consumers wait on these receipts before reading the
 	// graph, so a slow patch is explicit rather than a silent stale read. Test
