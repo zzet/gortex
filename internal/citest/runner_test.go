@@ -347,6 +347,39 @@ func TestRunnerRealFullVersusAffectedExecutionAndCoverage(t *testing.T) {
 		}
 	}
 }
+func TestRunnerRetainsFailingTestConsumer(t *testing.T) {
+	target := nativeTarget(t)
+	f := newFixture(t)
+	f.write("source/value.go", "package source\nfunc Value() int { return 42 }\n")
+	f.pkg("reader", "func Value() int { return 42 }", "TestReader")
+	f.write("reader/read_test.go", `package reader
+import ("testing"; "example.org/fixture/source")
+func TestReadsSource(t *testing.T) {
+	if source.Value() != 42 { t.Fatal("source contract changed") }
+}
+`)
+	f.pkg("client", "import _ \"example.org/fixture/reader\"\nfunc Value() int { return 42 }", "TestClient")
+	f.base = f.commit()
+	f.write("source/value.go", "package source\nfunc Value() int { return 41 }\n")
+	m := f.planWith(f.commit(), macOSLabel)
+	requireAffected(t, m)
+	if !slices.Equal(m.Packages[target], []string{"example.org/fixture/reader", "example.org/fixture/source"}) {
+		t.Fatalf("unexpected selection: %v", m.Packages[target])
+	}
+	report, err := RunPartition(t.Context(), RunOptions{
+		Root: f.root, Partition: "rest", SelectionFile: writeManifest(t, f, m), Target: target,
+		Windows: runtime.GOOS == "windows", Race: runtime.GOOS == "linux", Workers: 2, Env: fixtureEnv(), Output: io.Discard,
+	})
+	if !errors.Is(err, ErrTestsFailed) || !slices.ContainsFunc(report.Failures, func(e Evidence) bool {
+		return strings.Contains(e.Title, "reader TestReadsSource") && strings.Contains(e.Output, "source contract changed")
+	}) {
+		t.Fatalf("lost the test consumer failure: %v, evidence: %+v", err, report.Failures)
+	}
+	if _, ok := report.Durations["rest example.org/fixture/reader TestReader"]; !ok {
+		t.Fatal("an unrelated test in the selected package did not run")
+	}
+}
+
 func TestRunnerCorruptManifestFailsBeforeTestExecution(t *testing.T) {
 	f := newFixture(t)
 	m := f.plan(f.change("leaf/value.go"))

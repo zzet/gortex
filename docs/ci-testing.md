@@ -1,10 +1,17 @@
 # CI test selection
 
-Pull requests normally run every test in each affected Go package, including
-transitive reverse dependencies through ordinary imports, internal test imports,
-and external test imports. A test-only edit still selects its complete package
-and reverse dependents. This is a conservative package trial, not test-name
-selection. Pushes to `main`, the nightly run and manual `workflow_dispatch`
+Pull requests normally run every test in each affected Go package. Selection
+starts with the changed packages, including the owners of changed test files,
+and follows ordinary imports back to all transitive consumers. It also runs
+packages whose internal or external tests import anything in that set.
+
+For example, if B's tests import A and C imports B, changing A runs A and B
+but does not by itself select C. If B also depends on A in production, C runs
+too. When selection stops at a test import, it keeps the repository-wide
+source audits in `internal/graph` and `internal/daemon` on targets with selected
+packages. Those tests check source files directly, not just packages they import.
+
+Pushes to `main`, the nightly run and manual `workflow_dispatch`
 runs use the full cross-platform suite; see [Deep runs](#deep-runs) for the two
 pieces a plain push leaves to the nightly run. Manual runs also retain the
 extended parser stress gate.
@@ -148,9 +155,10 @@ selection. The manifest records that tested merge as its head and the verified
 first parent as its comparison base. NUL-delimited Git status records preserve
 unusual path names and rename pairs. It obtains `go list -json` metadata without `-test` for
 Linux amd64, macOS arm64 and Windows amd64, all with cgo enabled. Normal and race
-metadata are conservatively unioned. Traversal includes dependency nodes reached
-through test imports, including local replacement modules that connect two root
-packages. Discovery uses `-mod=readonly` and disposable copies of the module and
+metadata are conservatively unioned. Ordinary dependencies of test helpers,
+including local replacement modules, participate in the production traversal
+before direct test consumers are added. Discovery uses `-mod=readonly` and
+disposable copies of the module and
 checksum files, preserving relative replacements without modifying module inputs.
 It does not compile the dependency grammars for discovery.
 

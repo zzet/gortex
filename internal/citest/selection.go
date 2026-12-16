@@ -235,7 +235,8 @@ func ordinaryChange(c Change) error {
 type Graph struct {
 	Module        string
 	Census        map[string][]string
-	reverse       map[string]set
+	reverse       map[string]set // production imports, including dependencies of test helpers
+	testConsumers map[string]set // internal and external tests of root packages
 	owners        map[string]set
 	packageDirs   set
 	documentation set
@@ -321,7 +322,11 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 	if module == "" || strings.Contains(module, "\n") {
 		return g, fmt.Errorf("ambiguous module identity")
 	}
-	g = Graph{Module: module, Census: map[string][]string{}, reverse: map[string]set{}, owners: map[string]set{}, packageDirs: set{}}
+	g = Graph{
+		Module: module, Census: map[string][]string{},
+		reverse: map[string]set{}, testConsumers: map[string]set{},
+		owners: map[string]set{}, packageDirs: set{},
+	}
 	root, err := filepath.Abs(p.Root)
 	if err != nil {
 		return g, err
@@ -348,8 +353,11 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 			}
 			tests := set{}
 			for _, row := range rows {
-				for _, dep := range append(append([]string{}, row.TestImports...), row.XTestImports...) {
-					tests.add(dep)
+				for _, imports := range [][]string{row.TestImports, row.XTestImports} {
+					for _, dep := range imports {
+						tests.add(dep)
+						addEdge(g.testConsumers, dep, row.ImportPath)
+					}
 				}
 			}
 			depArgs := append(append([]string{}, listing...), "-deps", "-json", "./...")
@@ -395,9 +403,6 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 				own(row.CgoFiles, "<cgo>")
 				own(row.TestGoFiles, row.ImportPath)
 				own(row.XTestGoFiles, row.ImportPath)
-				for _, dep := range append(append([]string{}, row.TestImports...), row.XTestImports...) {
-					addEdge(g.reverse, dep, row.ImportPath)
-				}
 			}
 			current := census.sorted()
 			if previous != nil && !slices.Equal(previous, current) {
@@ -412,7 +417,7 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 
 var specialDirective = regexp.MustCompile(`(?m)^//(?:go:generate|go:embed| Code generated.*DO NOT EDIT)`)
 
-func (g Graph) Select(root string, changes []Change) ([]string, error) {
+func (g Graph) Select(root string, changes []Change) (map[string][]string, error) {
 	selected := set{}
 	for _, change := range changes {
 		if err := ordinaryChange(change); err != nil {
@@ -440,18 +445,45 @@ func (g Graph) Select(root string, changes []Change) ([]string, error) {
 			selected.add(name)
 		}
 	}
-	pending := selected.sorted()
-	for len(pending) > 0 {
-		node := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-		for dependent := range g.reverse[node] {
-			if !selected.has(dependent) {
-				selected.add(dependent)
-				pending = append(pending, dependent)
+	// Finish production propagation before adding test consumers. A package
+	// reached both ways must still propagate to its own importers.
+	production := make([]string, 0, len(selected))
+	for name := range selected {
+		production = append(production, name)
+	}
+	for i := 0; i < len(production); i++ {
+		for importer := range g.reverse[production[i]] {
+			if !selected.has(importer) {
+				selected.add(importer)
+				production = append(production, importer)
 			}
 		}
 	}
-	return selected.sorted(), nil
+	for _, name := range production {
+		for consumer := range g.testConsumers[name] {
+			selected.add(consumer)
+		}
+	}
+	// The graph and daemon tests scan repository sources without importing
+	// them. Keep those audits when cutting test edges, but never let an audit
+	// create a job on an otherwise empty target: that would mask the rescue
+	// of packages whose only supported target is macOS.
+	var audits []string
+	if len(selected) > len(production) {
+		audits = []string{g.Module + "/internal/graph", g.Module + "/internal/daemon"}
+	}
+	byTarget := make(map[string][]string, len(g.Census))
+	for target, names := range g.Census {
+		out := []string{}
+		includeAudits := len(audits) > 0 && slices.ContainsFunc(names, selected.has)
+		for _, name := range names {
+			if selected.has(name) || includeAudits && slices.Contains(audits, name) {
+				out = append(out, name)
+			}
+		}
+		byTarget[target] = out
+	}
+	return byTarget, nil
 }
 func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 	policy, err := LoadPolicy()
@@ -496,28 +528,24 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 				g.documentation, err = p.documentationInputs(ctx, event.Head, changes)
 			}
 			if err == nil {
-				var selected []string
+				var selected map[string][]string
 				selected, err = g.Select(p.Root, changes)
 				if err == nil {
 					m.Toolchain, err = p.exec(ctx, p.Env, "go", "env", "GOVERSION")
 					if err == nil {
 						m.Mode = "affected"
-						m.EmptyOK = len(selected) == 0
 						m.Module = g.Module
 						m.Census = g.Census
-						m.Packages = map[string][]string{}
-						sel := newSet(selected)
-						for target, names := range g.Census {
-							out := []string{}
-							for _, name := range names {
-								if sel.has(name) {
-									out = append(out, name)
-								}
+						m.Packages = selected
+						m.EmptyOK = true
+						for _, names := range selected {
+							if len(names) != 0 {
+								m.EmptyOK = false
+								break
 							}
-							m.Packages[target] = out
 						}
 						m.Matrix = policy.SelectedMatrix(m.Module, m.Packages)
-						m.Reason = "changed packages and transitive reverse test/import dependents"
+						m.Reason = "changed packages, transitive production importers, their test consumers and applicable source audits"
 						if m.EmptyOK {
 							m.Reason = "only verified ordinary documentation or no changed files; explicit empty package selection"
 						}

@@ -182,6 +182,83 @@ func TestSelectionReverseImportsTestsRacePlatformsAndReplaceBridge(t *testing.T)
 		t.Fatalf("module scratch leaked: %v", files)
 	}
 }
+func TestSelectionStopsAtTestImports(t *testing.T) {
+	f := newFixture(t)
+	f.pkg("blank", "func Value() int { return 42 }", "TestBlank")
+	f.write("blank/register_test.go", "package blank\nimport _ \"example.org/fixture/leaf\"\n")
+	f.write("leaf/reciprocal_test.go", "package leaf_test\nimport _ \"example.org/fixture/blank\"\n")
+	f.pkg("windows", "func Value() int { return 42 }", "TestWindows")
+	f.write("windows/only_windows_test.go", "package windows_test\nimport _ \"example.org/fixture/leaf\"\n")
+	// The fixture already covers external, race-only and replacement-module imports.
+	consumers := []string{"blank", "windows", "testconsumer", "raceconsumer", "helperconsumer"}
+	for _, pkg := range consumers {
+		f.pkg(pkg+"client", fmt.Sprintf("import _ %q\nfunc Value() int { return 42 }", "example.org/fixture/"+pkg), "TestClient")
+	}
+	f.pkg("internal/graph", "func Value() int { return 42 }", "TestGraphAudit")
+	f.pkg("internal/daemon", "func Value() int { return 42 }", "TestLogAudit")
+	f.pkg("daemonclient", "import _ \"example.org/fixture/internal/daemon\"\nfunc Value() int { return 42 }", "TestDaemonClient")
+	f.pkg("testclient", "func Value() int { return 42 }", "TestClient")
+	f.write("testclient/second_test.go", "package testclient\nimport _ \"example.org/fixture/blank\"\n")
+	f.base = f.commit()
+	m := f.plan(f.change("leaf/value.go"))
+	requireAffected(t, m)
+	for target, names := range m.Packages {
+		for _, pkg := range consumers {
+			owner := "example.org/fixture/" + pkg
+			if !slices.Contains(names, owner) || slices.Contains(names, owner+"client") {
+				t.Errorf("%s: expected %s but not its client: %v", target, owner, names)
+			}
+		}
+		if !slices.Contains(names, "example.org/fixture/internal/graph") || !slices.Contains(names, "example.org/fixture/internal/daemon") || slices.Contains(names, "example.org/fixture/daemonclient") {
+			t.Errorf("%s: source audits must run without propagating: %v", target, names)
+		}
+		if slices.Contains(names, "example.org/fixture/testclient") {
+			t.Errorf("%s: propagated through two test imports: %v", target, names)
+		}
+	}
+}
+
+func TestSelectionProductionPathWinsOverTestPath(t *testing.T) {
+	f := newFixture(t)
+	// testconsumer's external test imports leaf directly. Its library now
+	// reaches leaf by a longer path, through consumer.
+	f.write("testconsumer/bridge.go", "package testconsumer\nimport _ \"example.org/fixture/consumer\"\n")
+	f.pkg("client", "import _ \"example.org/fixture/testconsumer\"\nfunc Value() int { return 42 }", "TestClient")
+	f.commit()
+	g, err := f.planner.Discover(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := Change{"M", []string{"leaf/value.go"}}
+	bridge := Change{"M", []string{"consumer/value.go"}}
+	for _, changes := range [][]Change{{leaf}, {leaf, bridge}, {bridge, leaf}} {
+		selected, err := g.Select(f.root, changes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for target := range g.Census {
+			if !slices.Contains(selected[target], "example.org/fixture/client") {
+				t.Fatalf("%s %v: test import masked production propagation: %v", target, changes, selected[target])
+			}
+		}
+	}
+}
+
+func TestSelectionSourceAuditsCannotMaskMacOSOnlyPackages(t *testing.T) {
+	f := newFixture(t)
+	f.pkg("internal/graph", "func Value() int { return 42 }", "TestGraphAudit")
+	f.pkg("internal/daemon", "func Value() int { return 42 }", "TestLogAudit")
+	f.write("arm/value_arm64.go", "package arm\n")
+	f.write("client/value_arm64.go", "package client\n")
+	f.write("client/only_arm64_test.go", "package client\nimport _ \"example.org/fixture/arm\"\n")
+	f.base = f.commit()
+	m := f.plan(f.change("arm/value_arm64.go"))
+	requireAffected(t, m)
+	if !m.MacOS.Selected || !slices.Equal(m.Matrix.Include, []MatrixRow{{"macos-latest", "rest"}}) || !slices.Contains(m.Packages["macos-latest"], "example.org/fixture/client") {
+		t.Fatalf("source audits displaced the only runnable consumer: %+v", m)
+	}
+}
+
 func TestSelectionTestOnlyAndAddedPackage(t *testing.T) {
 	f := newFixture(t)
 	m := f.plan(f.change("consumer/value_test.go"))
