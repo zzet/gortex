@@ -47,6 +47,12 @@ var afterRecoveredRepoFinishHook func(ctx context.Context, rec indexer.RepoLoad)
 // attachRecoveredRepoWatcher runs for a recovered repository.
 var afterRecoveredRepoWatcherAttachHook func(prefix string)
 
+// resolveRecoveredRepoFn runs post-recovery cross-repository catch-up; tests
+// may override it to inject deterministic non-transient catch-up failures.
+var resolveRecoveredRepoFn = func(ctx context.Context, mi *indexer.MultiIndexer, prefix string) error {
+	return mi.ResolveRecoveredRepo(ctx, prefix)
+}
+
 // unavailableRepoLoad is one load the retry loop may run: the resolved entry
 // to load and the configured record it ends.
 type unavailableRepoLoad struct {
@@ -151,11 +157,13 @@ func pruneRemovedOrReplacedPendingResolve(state *daemonState, pendingResolve map
 	for root, pending := range pendingResolve {
 		cur := state.multiIndexer.GetIndexer(pending.prefix)
 		if cur == nil || (pending.indexer != nil && cur != pending.indexer) {
+			state.multiIndexer.UnbindRecoveryRelationsOwner(pending.prefix, pending.indexer)
 			pending.finishRelations()
 			delete(pendingResolve, root)
 			continue
 		}
 		if rec, ok := state.multiIndexer.RepoLoadFor(root); ok && !rec.State.Ready() {
+			state.multiIndexer.UnbindRecoveryRelationsOwner(pending.prefix, pending.indexer)
 			pending.finishRelations()
 			delete(pendingResolve, root)
 		}
@@ -233,9 +241,13 @@ func retryUnavailableReposLoop(
 			state.multiIndexer.FinishRepoLoad(load.root, err)
 			if ctx.Err() != nil {
 				// Release only if the load did not admit the repo as ready; a
-				// repo already marked ready with unpublished relations must
-				// keep relations pending.
+				// repo already marked ready with unpublished relations keeps
+				// relations pending and binds teardown to its live owner.
 				if rec, ok := state.multiIndexer.RepoLoadFor(load.root); !ok || !rec.State.Ready() {
+					finishRelations()
+				} else if rec.Prefix != "" {
+					state.multiIndexer.BindRecoveryRelationsOwner(rec.Prefix, state.multiIndexer.GetIndexer(rec.Prefix), finishRelations)
+				} else {
 					finishRelations()
 				}
 				return
@@ -268,12 +280,15 @@ func retryUnavailableReposLoop(
 			delete(nonTransientFailures, load.root)
 			if rec.Prefix != "" {
 				if prev := pendingResolve[load.root]; prev != nil {
+					state.multiIndexer.UnbindRecoveryRelationsOwner(prev.prefix, prev.indexer)
 					prev.finishRelations()
 				}
+				owner := state.multiIndexer.GetIndexer(rec.Prefix)
+				state.multiIndexer.BindRecoveryRelationsOwner(rec.Prefix, owner, finishRelations)
 				pendingResolve[load.root] = &pendingRecoveredRepo{
 					root:            load.root,
 					prefix:          rec.Prefix,
-					indexer:         state.multiIndexer.GetIndexer(rec.Prefix),
+					indexer:         owner,
 					finishRelations: finishRelations,
 				}
 				delete(catchupStopped, load.root)
@@ -306,7 +321,7 @@ func retryUnavailableReposLoop(
 			if pending == nil {
 				continue
 			}
-			err := state.multiIndexer.ResolveRecoveredRepo(ctx, pending.prefix)
+			err := resolveRecoveredRepoFn(ctx, state.multiIndexer, pending.prefix)
 			if ctx.Err() != nil {
 				return
 			}
@@ -325,9 +340,11 @@ func retryUnavailableReposLoop(
 					zap.Bool("retry_stopped", catchupStopped[root]),
 					zap.Error(err))
 				// Never clear pending relations when catch-up fails or a write
-				// is refused; the debt stays in pendingResolve for retry.
+				// is refused; the debt stays in pendingResolve for retry (and
+				// remains bound to the owner's teardown even once stopped).
 				continue
 			}
+			state.multiIndexer.UnbindRecoveryRelationsOwner(pending.prefix, pending.indexer)
 			pending.finishRelations()
 			delete(pendingResolve, root)
 			delete(nonTransientCatchupFailures, root)

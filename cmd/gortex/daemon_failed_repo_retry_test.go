@@ -1375,3 +1375,124 @@ func TestFailedRepoRetryClearsPendingDespiteUnrelatedGoModuleDebt(t *testing.T) 
 	}
 	assert.True(t, bound, "recovered repo's own consumer edge must be bound")
 }
+
+// Once a recovered repository's catch-up fails non-transiently enough times to
+// stop retrying and retryUnavailableReposLoop exits, relations must remain
+// pending — and then clear immediately when that repository is later untracked
+// or replaced, with no new recovery and no reattempt of the stopped write.
+func TestFailedRepoRetryStoppedCatchupClearsOnUntrackOrReplacement(t *testing.T) {
+	runCase := func(t *testing.T, action string) {
+		t.Helper()
+		f := newWarmupWALRetryFixture(t, "consumer", "failing")
+		t.Cleanup(func() { reach.AwaitFrontierReads(context.Background()) })
+
+		consumerPath := f.repos["consumer"]
+		failingPath := f.repos["failing"]
+		require.NoError(t, os.Remove(filepath.Join(consumerPath, "main.go")))
+		require.NoError(t, os.WriteFile(filepath.Join(consumerPath, "package.json"),
+			[]byte(`{"name":"app","dependencies":{"p":"^1"}}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(consumerPath, "app.ts"),
+			[]byte("export function consumerCaller() { const { exported } = require('p'); return exported(); }\n"), 0o644))
+		require.NoError(t, os.Remove(filepath.Join(failingPath, "main.go")))
+		require.NoError(t, os.WriteFile(filepath.Join(failingPath, "package.json"),
+			[]byte(`{"name":"p","exports":"./index.ts"}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(failingPath, "index.ts"),
+			[]byte("export function exported() { return 42; }\n"), 0o644))
+
+		reg := parser.NewRegistry()
+		reg.Register(languages.NewGoExtractor())
+		reg.Register(languages.NewTypeScriptExtractor())
+		require.NoError(t, f.mi.Close(context.Background()))
+		seedMI := indexer.NewMultiIndexer(f.g, reg, search.NewNull(), f.state.configManager, zap.NewNop())
+		_, err := seedMI.TrackRepoCtx(t.Context(), config.RepoEntry{Path: failingPath, Name: "failing", Workspace: "shared"})
+		require.NoError(t, err)
+		require.NoError(t, seedMI.Close(context.Background()))
+
+		entries := []config.RepoEntry{
+			{Path: consumerPath, Name: "consumer", Workspace: "shared"},
+			{Path: failingPath, Name: "failing", Workspace: "shared"},
+		}
+		f.state.configManager.Global().ReplaceRepos(entries)
+		f.mi = indexer.NewMultiIndexer(f.g, reg, search.NewNull(), f.state.configManager, zap.NewNop())
+		t.Cleanup(func() { require.NoError(t, f.mi.Close(context.Background())) })
+		f.state.multiIndexer = f.mi
+
+		var mu sync.Mutex
+		failingCalls := 0
+		stubLoads(t, func(ctx context.Context, entry config.RepoEntry, call int, real func(context.Context) (string, error)) (string, error) {
+			if entry.Path == failingPath {
+				mu.Lock()
+				failingCalls++
+				n := failingCalls
+				mu.Unlock()
+				if n <= 2 {
+					return "reconcile", walRefusal(entry)
+				}
+			}
+			return real(ctx)
+		})
+
+		runWarmup(t, context.Background(), f)
+		f.mi.CompleteStartupRelations()
+		require.False(t, f.mi.RelationsPending())
+
+		// Step 1: fail catch-up non-transiently until stopped.
+		var attempts atomic.Int32
+		prevResolve := resolveRecoveredRepoFn
+		resolveRecoveredRepoFn = func(ctx context.Context, mi *indexer.MultiIndexer, prefix string) error {
+			if prefix == "failing" {
+				attempts.Add(1)
+				return errors.New("injected non-transient catch-up failure")
+			}
+			return prevResolve(ctx, mi, prefix)
+		}
+		t.Cleanup(func() { resolveRecoveredRepoFn = prevResolve })
+
+		ctrl := &realController{
+			graph:         f.g,
+			multiIndexer:  f.mi,
+			configManager: f.state.configManager,
+			logger:        zap.NewNop(),
+		}
+		ctrl.ready.Store(true)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		retryUnavailableReposLoop(ctx, f.state, ctrl, zap.NewNop(), []time.Duration{5 * time.Millisecond})
+
+		// The loop exited after maxNonTransientRepoRetries non-transient
+		// failures, and relations stay pending on both MultiIndexer and Probe.
+		assert.Equal(t, int32(maxNonTransientRepoRetries), attempts.Load(),
+			"catch-up must stop after maxNonTransientRepoRetries non-transient failures")
+		assert.True(t, f.mi.RelationsPending(), "stopped catch-up debt must keep RelationsPending set")
+		probeStopped, err := ctrl.Probe(t.Context())
+		require.NoError(t, err)
+		assert.True(t, probeStopped.RelationsPending, "Probe must report RelationsPending=true while stopped debt is owned")
+
+		// Step 2: untrack or replace the repository with no recovery loop
+		// running and no reattempt of the stopped catch-up; pending must clear.
+		switch action {
+		case "untrack":
+			f.mi.UntrackRepo("failing")
+		case "replace":
+			_, err = f.mi.IndexRepo("failing")
+			require.NoError(t, err)
+		default:
+			t.Fatalf("unknown action %q", action)
+		}
+
+		assert.Equal(t, int32(maxNonTransientRepoRetries), attempts.Load(),
+			"untrack/replacement must clear stopped debt without reattempting catch-up")
+		assert.False(t, f.mi.RelationsPending(), "%s must clear stopped recovery relations debt", action)
+		probeCleared, err := ctrl.Probe(t.Context())
+		require.NoError(t, err)
+		assert.False(t, probeCleared.RelationsPending, "Probe must clear RelationsPending after %s", action)
+	}
+
+	t.Run("untrack clears stopped debt", func(t *testing.T) {
+		runCase(t, "untrack")
+	})
+	t.Run("replacement clears stopped debt", func(t *testing.T) {
+		runCase(t, "replace")
+	})
+}

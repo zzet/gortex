@@ -318,6 +318,71 @@ func (mi *MultiIndexer) BeginRecoveryRelations() func() {
 	}
 }
 
+type boundRecoveryRelations struct {
+	owner   *Indexer
+	release func()
+}
+
+// BindRecoveryRelationsOwner ties a pending recovery-relations release callback
+// to the live Indexer instance installed for prefix. If that owner is later
+// untracked or replaced (even after background catch-up retries have stopped),
+// release runs once immediately. If owner is already absent or replaced at bind
+// time, release runs immediately.
+func (mi *MultiIndexer) BindRecoveryRelationsOwner(prefix string, owner *Indexer, release func()) {
+	if mi == nil || release == nil {
+		return
+	}
+	if prefix == "" || owner == nil {
+		release()
+		return
+	}
+	mi.mu.Lock()
+	if mi.indexers[prefix] != owner {
+		mi.mu.Unlock()
+		release()
+		return
+	}
+	if mi.boundRecoveryRelations == nil {
+		mi.boundRecoveryRelations = make(map[string]*boundRecoveryRelations)
+	}
+	if prev := mi.boundRecoveryRelations[prefix]; prev != nil && prev.release != nil {
+		prev.release()
+	}
+	mi.boundRecoveryRelations[prefix] = &boundRecoveryRelations{owner: owner, release: release}
+	mi.mu.Unlock()
+}
+
+// UnbindRecoveryRelationsOwner detaches a previously bound owner cleanup
+// without invoking release (used when ResolveRecoveredRepo has already
+// published and the caller is releasing it directly).
+func (mi *MultiIndexer) UnbindRecoveryRelationsOwner(prefix string, owner *Indexer) {
+	if mi == nil || prefix == "" {
+		return
+	}
+	mi.mu.Lock()
+	if bound := mi.boundRecoveryRelations[prefix]; bound != nil && (owner == nil || bound.owner == owner) {
+		delete(mi.boundRecoveryRelations, prefix)
+	}
+	mi.mu.Unlock()
+}
+
+// releaseBoundRecoveryRelationsLocked releases any pending recovery-relations
+// debt owned by a previous Indexer for prefix when prefix is removed (newOwner
+// == nil) or replaced by a different Indexer. Caller holds mi.mu.
+func (mi *MultiIndexer) releaseBoundRecoveryRelationsLocked(prefix string, newOwner *Indexer) {
+	if mi == nil || mi.boundRecoveryRelations == nil {
+		return
+	}
+	bound := mi.boundRecoveryRelations[prefix]
+	if bound == nil || (newOwner != nil && bound.owner == newOwner) {
+		return
+	}
+	delete(mi.boundRecoveryRelations, prefix)
+	if bound.release != nil {
+		bound.release()
+	}
+}
+
 // TierState reads a ticket's live stamps; the ticket survives waiter removal.
 func (t *MutationTicket) TierState() MutationTierState {
 	if t == nil {
