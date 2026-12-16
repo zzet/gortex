@@ -18,40 +18,91 @@ func loopWorktreeRead(step string) bool {
 	return false
 }
 
-// A read can finish after the checkout has advanced beyond its leased graph.
-// This is not a substitution for another view (editProbeRiderPending). Only
-// poll if both freshness records identify our own worktree as still building.
-func (a *loopAgent) worktreeRead(raw json.RawMessage, step string, body map[string]any, exact bool) (map[string]any, bool) {
+// One logical step can see a refusal, a base fallback and several versions
+// of its own worktree. Pin the first incarnation offered, not the generation:
+// the latter is expected to change as publication catches up.
+type loopReadRecovery struct {
+	awaitingExact bool
+	incarnation   string
+}
+
+func (r *loopReadRecovery) sameIncarnation(meta, fresh map[string]any, correct bool) bool {
+	offered, hasMeta := meta["checkout_incarnation"]
+	other, hasBody := fresh["checkout_incarnation"]
+	if !hasMeta && !hasBody {
+		// An intervening refusal may have no rider. Recovery must still
+		// prove any incarnation observed before that refusal.
+		return !correct || r.incarnation == ""
+	}
+	incarnation, ok := offered.(string)
+	if !ok || strings.TrimSpace(incarnation) == "" || other != incarnation {
+		return false
+	}
+	if r.incarnation == "" {
+		r.incarnation = incarnation
+	}
+	return r.incarnation == incarnation
+}
+
+func loopWorktreeEvidence(f map[string]any, checkout string, exact bool) bool {
+	want := "worktree:" + checkout
+	if checkout == "" || f["requested_view"] != want || f["actual_view"] != want || f["checkout_id"] != checkout || f["exact"] != exact {
+		return false
+	}
+	if !exact {
+		return f["fallback_reason"] == "view_building" && f["graph_freshness"] == "pending" && f["complete"] == false
+	}
+	_, fallback := f["fallback_reason"]
+	state, hasState := f["graph_freshness"]
+	complete, hasComplete := f["complete"]
+	return !fallback && (!hasState || state == "fresh") && (!hasComplete || complete == true)
+}
+
+// A read can finish after the checkout advances beyond its leased graph.
+// This is not a substitution for another view (editProbeRiderPending).
+func (a *loopAgent) worktreeRead(attempt *loopAttempt, body map[string]any, recovery *loopReadRecovery) (string, map[string]any) {
+	pending := attempt.Outcome == "publication_pending" || attempt.Outcome == "view_building"
+	correct := attempt.Outcome == "correct"
+	if !pending && !correct && attempt.Outcome != "wrong_view" {
+		return attempt.Outcome, body
+	}
 	var envelope struct {
 		Meta struct {
 			Freshness map[string]any `json:"freshness"`
 		} `json:"_meta"`
 	}
-	if a.checkout == "" || json.Unmarshal(raw, &envelope) != nil {
-		return nil, false
+	if json.Unmarshal(attempt.Raw, &envelope) != nil {
+		return "wrong_view", nil
 	}
-	want := "worktree:" + a.checkout
-	matches := func(f map[string]any) bool {
-		if f["requested_view"] != want || f["actual_view"] != want || f["checkout_id"] != a.checkout || f["exact"] != exact {
-			return false
-		}
-		if exact {
-			return f["fallback_reason"] == nil && (f["graph_freshness"] == nil || f["graph_freshness"] == "fresh") && f["complete"] != false
-		}
-		return f["fallback_reason"] == "view_building" && f["graph_freshness"] == "pending" && f["complete"] == false
-	}
-	if !matches(envelope.Meta.Freshness) {
-		return nil, false
-	}
-	if body == nil {
+	if attempt.Outcome == "wrong_view" && body == nil {
 		var err error
-		body, err = decodeEditProbeOutput(raw, "json", step)
+		body, err = decodeEditProbeOutput(attempt.Raw, "json", attempt.Step)
 		if err != nil {
-			return nil, false
+			return "wrong_view", nil
 		}
 	}
+	meta := envelope.Meta.Freshness
 	fresh, _ := body["freshness"].(map[string]any)
-	return body, matches(fresh)
+	if !recovery.sameIncarnation(meta, fresh, correct) {
+		return "wrong_view", nil
+	}
+	if pending {
+		// Refusals and older pending replies may carry no identity at all.
+		// They still require exact evidence before crediting recovery.
+		recovery.awaitingExact = true
+		return attempt.Outcome, body
+	}
+	if correct && !recovery.awaitingExact {
+		return "correct", body
+	}
+	if !loopWorktreeEvidence(meta, a.checkout, correct) || !loopWorktreeEvidence(fresh, a.checkout, correct) {
+		return "wrong_view", nil
+	}
+	if correct {
+		return "correct", body
+	}
+	recovery.awaitingExact = true
+	return "publication_pending", body
 }
 
 // Only the subject of this agent's task is scored. A sibling's change can

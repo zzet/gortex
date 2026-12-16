@@ -974,8 +974,15 @@ When the checkout advances during a graph read, the reply can name the right
 worktree but still be inexact. For editing context, impact, change detection,
 affected tests and diff review, the loop polls within the original deadline
 when both the envelope and body mark that checkout pending with
-`view_building`. Recovery requires an exact answer for the same checkout that
-also passes the step's content checks. This never authorizes another edit.
+`view_building`. After any pending reply or publication refusal on those steps,
+recovery requires exact evidence in both records and a correct answer. If
+either record supplies a checkout incarnation, both must agree. The first
+observed incarnation must match on recovery; generations may advance. This
+never authorizes another edit.
+
+This changes when the loop uses native fallback and thus which later requests
+it makes. Compare product builds with the **same agent-loop harness revision**;
+do not pool or directly compare scores across this change.
 
 First-response accuracy counts only the first try of each logical step. A
 checkout still routing or a route moved before admission permits resending

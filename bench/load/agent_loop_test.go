@@ -304,49 +304,176 @@ func loopBehindRider() map[string]any {
 	return r
 }
 
-func TestAgentLoopWaitsForExactWorktreeRead(t *testing.T) {
-	for _, next := range []string{"exact", "missing_symbol", "unlabelled", "still_pending"} {
-		t.Run(next, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				a := loopAgent{checkout: linkedReadbackCheckout, repo: privateRepo{Prefix: "quotes"}, target: loopTargetFor("shared", 1), opts: loopOptions{Deadline: 125 * time.Millisecond, Poll: 50 * time.Millisecond}}
-				file := "quotes/" + a.target.file
-				symbol := map[string]any{"name": a.target.name, "id": file + "::" + a.target.name, "start_line": 3, "source": a.target.declaration(1)}
-				diff := map[string]any{"files": []any{map[string]any{"file_path": file, "symbols": []any{symbol}}}}
-				// Even the first, pending response contains the correct declaration.
-				behind := loopBehindRider()
-				pending := loopGraphReply(t, behind, behind, maps.Clone(diff))
-				exact := linkedReadbackExactRider()
-				client := &scriptedEditCaller{reply: func(ctx context.Context, n int) (json.RawMessage, error) {
-					if n == 0 || next == "still_pending" {
-						return pending, nil
-					}
-					switch next {
-					case "unlabelled":
-						return loopReply(t, diff), nil
-					case "missing_symbol":
-						return loopGraphReply(t, exact, exact, map[string]any{"files": []any{}}), nil
-					}
-					return loopGraphReply(t, exact, exact, diff), nil
-				}}
-				a.client = client
-				row := loopResult{Iteration: 1}
-				plan := a.plan(row.Iteration)
+// Run one logical graph step. Unexpected polls are failures, not extra
+// scripted successes. The last pending response can exhaust the deadline.
+func runLoopGraphRead(t *testing.T, step string, replies ...json.RawMessage) (loopResult, string, time.Duration) {
+	t.Helper()
+	var row loopResult
+	var outcome string
+	var elapsed time.Duration
+	synctest.Test(t, func(t *testing.T) {
+		client := &scriptedEditCaller{reply: func(_ context.Context, n int) (json.RawMessage, error) {
+			if n >= len(replies) {
+				t.Fatalf("unexpected poll %d for %s", n, step)
+			}
+			return replies[n], nil
+		}}
+		a := loopAgent{client: client, checkout: linkedReadbackCheckout, repo: privateRepo{Prefix: "quotes"}, target: loopTargetFor("independent", 0), opts: loopOptions{Deadline: 125 * time.Millisecond, Poll: 50 * time.Millisecond}}
+		row.Iteration = 1
+		for _, r := range a.plan(1) {
+			if r.name() == step {
 				start := time.Now()
-				_, outcome := a.step(t.Context(), &row, plan[len(plan)-1])
-				want := map[string]string{"exact": "correct", "missing_symbol": "missing_symbol", "unlabelled": "wrong_view", "still_pending": "publication_pending"}[next]
-				calls, elapsed := 2, a.opts.Poll
-				if next == "still_pending" {
-					calls, elapsed = 3, a.opts.Deadline
-				}
-				if outcome != want || client.calls != calls || time.Since(start) != elapsed {
-					t.Fatalf("got %s, %d calls in %v; want %s, %d in %v", outcome, client.calls, time.Since(start), want, calls, elapsed)
-				}
-				summary := summarizeLoops([]loopResult{row})
-				if row.attempts[0].Outcome != "publication_pending" || row.attempts[0].RetryWaitMS != 50 || summary.FirstCorrect != 0 || summary.Steps != 1 || summary.UnrelatedPublication.Value != nil {
-					t.Fatalf("lost first miss or misattributed wait: %+v", summary)
-				}
-			})
+				_, outcome = a.step(t.Context(), &row, r)
+				elapsed = time.Since(start)
+				return
+			}
+		}
+		t.Fatalf("no such step: %s", step)
+	})
+	return row, outcome, elapsed
+}
+
+func loopGraphBodies() map[string]map[string]any {
+	target := loopTargetFor("independent", 0)
+	file, test := "quotes/"+target.file, "quotes/"+target.test
+	symbol := map[string]any{"name": target.name, "id": file + "::" + target.name, "file_path": file, "start_line": 3, "source": target.declaration(1)}
+	caller := map[string]any{"file_path": test, "id": test + "::TestQuote00"}
+	return map[string]map[string]any{
+		"read.editing_context": {"defines": []any{symbol}},
+		"change.impact":        {"by_depth": map[string]any{"1": []any{caller}}},
+		"change.detect":        {"scope": "unstaged", "changed_files": []string{target.file}, "changed_symbols": []any{symbol}},
+		"change.tests":         {"test_targets": []any{map[string]any{"file": test, "functions": []string{"TestQuote00"}}}},
+		"review.diff_context":  {"files": []any{map[string]any{"file_path": file, "symbols": []any{symbol}}}},
+	}
+}
+
+func TestAgentLoopWaitsForExactWorktreeRead(t *testing.T) {
+	behind, exact := loopBehindRider(), linkedReadbackExactRider()
+	behind["checkout_incarnation"], behind["dirty_generation_id"] = "old", 7
+	exact["checkout_incarnation"], exact["dirty_generation_id"] = "old", 8
+	for step, body := range loopGraphBodies() {
+		t.Run(step, func(t *testing.T) {
+			// Even the first, pending response contains the expected content.
+			pending := loopGraphReply(t, behind, behind, maps.Clone(body))
+			answer := loopGraphReply(t, exact, exact, maps.Clone(body))
+			row, got, elapsed := runLoopGraphRead(t, step, pending, answer)
+			if got != "correct" || len(row.attempts) != 2 || elapsed != 50*time.Millisecond {
+				t.Fatalf("got %s, %d calls in %v", got, len(row.attempts), elapsed)
+			}
+			summary := summarizeLoops([]loopResult{row})
+			if row.attempts[0].Outcome != "publication_pending" || row.attempts[0].RetryWaitMS != 50 || summary.FirstCorrect != 0 || summary.Steps != 1 || summary.UnrelatedPublication.Value != nil {
+				t.Fatalf("lost first miss or misattributed wait: %+v", summary)
+			}
+			_, got, _ = runLoopGraphRead(t, step, pending, loopReply(t, body))
+			if got != "wrong_view" {
+				t.Fatalf("unlabelled answer credited: %s", got)
+			}
 		})
+	}
+	const step = "review.diff_context"
+	pending := loopGraphReply(t, behind, behind, loopGraphBodies()[step])
+	_, got, _ := runLoopGraphRead(t, step, pending, loopGraphReply(t, exact, exact, map[string]any{"files": []any{}}))
+	if got != "missing_symbol" {
+		t.Fatalf("wrong exact content: %s", got)
+	}
+	row, got, elapsed := runLoopGraphRead(t, step, pending, pending, pending)
+	if got != "publication_pending" || len(row.attempts) != 3 || elapsed != 125*time.Millisecond {
+		t.Fatalf("deadline reset: %s after %v (%d calls)", got, elapsed, len(row.attempts))
+	}
+}
+
+func TestAgentLoopPendingPathsRequireExactRecovery(t *testing.T) {
+	const step = "change.detect"
+	exact := linkedReadbackExactRider()
+	base := linkedReadbackPendingRider()
+	body := loopGraphBodies()[step]
+	answer := loopGraphReply(t, exact, exact, maps.Clone(body))
+	unlabelled := loopReply(t, body)
+	for name, pending := range map[string]json.RawMessage{
+		"unrouted":          loopRefusal(t, checkoutNotRoutedPrefix+linkedReadbackCheckout+checkoutNotRoutedSuffix),
+		"freshness refusal": loopRefusal(t, `{"error_code":"file_view_pending","message":"busy"}`),
+		"graph refusal":     loopRefusal(t, `{"error_code":"graph_pending","message":"busy"}`),
+		"base fallback":     loopGraphReply(t, base, base, map[string]any{}),
+		"source state":      loopReply(t, map[string]any{"source_state": "pending"}),
+		"answer freshness":  loopReply(t, map[string]any{"freshness": map[string]any{"graph_freshness": "pending"}}),
+		"graph status":      loopReply(t, map[string]any{"graph_status": "pending"}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			row, got, _ := runLoopGraphRead(t, step, pending, unlabelled)
+			if got != "wrong_view" || len(row.attempts) != 2 {
+				t.Fatalf("unlabelled recovery: %s (%d calls)", got, len(row.attempts))
+			}
+			_, got, _ = runLoopGraphRead(t, step, pending, answer)
+			if got != "correct" {
+				t.Fatalf("exact recovery refused: %s", got)
+			}
+		})
+	}
+}
+
+func TestAgentLoopWorktreeReadPinsIncarnation(t *testing.T) {
+	const step = "change.detect"
+	old, newer, missing := loopBehindRider(), loopBehindRider(), linkedReadbackExactRider()
+	old["checkout_incarnation"], newer["checkout_incarnation"] = "old", "new"
+	exact := linkedReadbackExactRider()
+	exact["checkout_incarnation"] = "new"
+	reply := func(r map[string]any) json.RawMessage { return loopGraphReply(t, r, r, loopGraphBodies()[step]) }
+	pending := reply(old)
+	refusal := loopRefusal(t, checkoutNotRoutedPrefix+linkedReadbackCheckout+checkoutNotRoutedSuffix)
+	legacy := linkedReadbackExactRider()
+	legacy["checkout_incarnation"] = "old"
+	for name, replies := range map[string][]json.RawMessage{
+		"recreated":             {pending, reply(exact)},
+		"pending changed":       {pending, reply(newer)},
+		"lost identity":         {pending, reply(missing)},
+		"refusal cannot reset":  {pending, refusal, reply(exact)},
+		"graph status pins too": {loopGraphReply(t, legacy, legacy, map[string]any{"graph_status": "pending"}), reply(exact)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			row, got, _ := runLoopGraphRead(t, step, replies...)
+			if got != "wrong_view" || len(row.attempts) != len(replies) {
+				t.Fatalf("changed checkout: %s (%d calls)", got, len(row.attempts))
+			}
+		})
+	}
+}
+
+func TestAgentLoopWorktreeReadRejectsMalformedEvidence(t *testing.T) {
+	const step = "change.detect"
+	for _, phase := range []string{"pending", "recovery"} {
+		for _, side := range []string{"body", "envelope"} {
+			for name, change := range map[string]func(map[string]any) map[string]any{
+				"missing record":            func(_ map[string]any) map[string]any { return nil },
+				"missing incarnation":       func(f map[string]any) map[string]any { delete(f, "checkout_incarnation"); return f },
+				"contradictory incarnation": func(f map[string]any) map[string]any { f["checkout_incarnation"] = "other"; return f },
+				"invalid incarnation":       func(f map[string]any) map[string]any { f["checkout_incarnation"] = 1; return f },
+				"invalid complete":          func(f map[string]any) map[string]any { f["complete"] = "true"; return f },
+				"invalid freshness":         func(f map[string]any) map[string]any { f["graph_freshness"] = nil; return f },
+			} {
+				t.Run(phase+"/"+side+"/"+name, func(t *testing.T) {
+					behind := loopBehindRider()
+					behind["checkout_incarnation"] = "old"
+					var replies []json.RawMessage
+					record := behind
+					if phase == "recovery" {
+						replies = append(replies, loopGraphReply(t, behind, behind, map[string]any{}))
+						record = linkedReadbackExactRider()
+						record["checkout_incarnation"] = "old"
+					}
+					meta, body := record, record
+					if side == "body" {
+						body = change(maps.Clone(record))
+					} else {
+						meta = change(maps.Clone(record))
+					}
+					replies = append(replies, loopGraphReply(t, meta, body, loopGraphBodies()[step]))
+					_, got, _ := runLoopGraphRead(t, step, replies...)
+					if got != "wrong_view" {
+						t.Fatalf("inconsistent evidence: %s", got)
+					}
+				})
+			}
+		}
 	}
 }
 
