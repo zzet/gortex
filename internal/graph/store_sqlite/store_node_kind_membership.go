@@ -25,6 +25,7 @@ func (s *Store) GetNodeIDsByKindsContext(ctx context.Context, ids []string, kind
 	if len(kindArgs) == 0 {
 		return result, nil
 	}
+	w := s.effectiveWithdrawn()
 	for start := 0; start < len(ids); start += lookupChunkSize {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -34,6 +35,11 @@ func (s *Store) GetNodeIDsByKindsContext(ctx context.Context, ids []string, kind
 		args := toAnyArgs(chunk)
 		args = append(args, s.viewGen)
 		args = append(args, kindArgs...)
+		if w != nil {
+			notIn, wArgs := w.notInSQL("repo_prefix")
+			q += ` AND ` + notIn
+			args = append(args, wArgs...)
+		}
 		rows, err := s.db.QueryContext(ctx, q, args...)
 		if err != nil {
 			return nil, fmt.Errorf("get node kind membership: %w", err)
@@ -99,8 +105,16 @@ func (s *Store) NodeIDsByKindsBoundedContext(ctx context.Context, kinds []graph.
 	if len(kindArgs) == 0 {
 		return nil, true, nil
 	}
-	q := `SELECT id FROM nodes INDEXED BY ` + nodesByKindIndexName + ` WHERE kind IN (` + inPlaceholders(len(kindArgs)) + `) AND view_gen = ? LIMIT ?`
-	args := append(kindArgs, s.viewGen, limit+1)
+	w := s.effectiveWithdrawn()
+	q := `SELECT id FROM nodes INDEXED BY ` + nodesByKindIndexName + ` WHERE kind IN (` + inPlaceholders(len(kindArgs)) + `) AND view_gen = ?`
+	args := append(kindArgs, s.viewGen)
+	if w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		q += ` AND ` + notIn
+		args = append(args, wArgs...)
+	}
+	q += ` LIMIT ?`
+	args = append(args, limit+1)
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		// A pinned statement fails to prepare without its index; that is the

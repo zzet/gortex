@@ -58,6 +58,13 @@ func scopedKindValues[T ~string](kinds []T) ([]string, bool) {
 // repository frontier. Each cursor is closed before rows are yielded, so a
 // synthesizer may safely write after (or even during) iteration.
 func (s *Store) NodesInScopeSeq(repoPrefixes, filePaths []string, kinds ...graph.NodeKind) iter.Seq[*graph.Node] {
+	if w := s.effectiveWithdrawn(); w != nil && len(repoPrefixes) > 0 {
+		var allExcluded bool
+		repoPrefixes, allExcluded = w.filterRepos(repoPrefixes)
+		if allExcluded && len(filePaths) == 0 {
+			return func(func(*graph.Node) bool) {}
+		}
+	}
 	kindValues, ok := scopedKindValues(kinds)
 	if !ok {
 		return func(func(*graph.Node) bool) {}
@@ -78,6 +85,13 @@ func (s *Store) NodesInScopeSeq(repoPrefixes, filePaths []string, kinds ...graph
 // NodesLightInScopeSeq is the candidate-census projection. It uses the same
 // keyset paging as NodesInScopeSeq but never reads Meta, docs, or signatures.
 func (s *Store) NodesLightInScopeSeq(repoPrefixes, filePaths []string) iter.Seq[*graph.Node] {
+	if w := s.effectiveWithdrawn(); w != nil && len(repoPrefixes) > 0 {
+		var allExcluded bool
+		repoPrefixes, allExcluded = w.filterRepos(repoPrefixes)
+		if allExcluded && len(filePaths) == 0 {
+			return func(func(*graph.Node) bool) {}
+		}
+	}
 	return func(yield func(*graph.Node) bool) {
 		query, args, ok := scopedNodeProjectionQuery(repoPrefixes, filePaths, "", lookupNodeSummaryCols, s.viewGen)
 		if !ok {
@@ -90,6 +104,13 @@ func (s *Store) NodesLightInScopeSeq(repoPrefixes, filePaths []string) iter.Seq[
 // NodesLightByKindsInScopeSeq preserves the full scoped cursor's kind and
 // placement predicates while excluding retrieval payloads from each row.
 func (s *Store) NodesLightByKindsInScopeSeq(repoPrefixes, filePaths []string, kinds ...graph.NodeKind) iter.Seq[*graph.Node] {
+	if w := s.effectiveWithdrawn(); w != nil && len(repoPrefixes) > 0 {
+		var allExcluded bool
+		repoPrefixes, allExcluded = w.filterRepos(repoPrefixes)
+		if allExcluded && len(filePaths) == 0 {
+			return func(func(*graph.Node) bool) {}
+		}
+	}
 	kindValues, ok := scopedKindValues(kinds)
 	if !ok {
 		return func(func(*graph.Node) bool) {}
@@ -127,6 +148,13 @@ const fileLocationProjectionSQL = `SELECT n.id, n.file_path, n.language, n.repo_
 // closed before the first yield. A census above fileLocationCensusCap, or a
 // read the covering index cannot serve, falls back to the summary cursor.
 func (s *Store) FileLocationsInScopeSeq(repoPrefixes []string) iter.Seq[*graph.Node] {
+	if w := s.effectiveWithdrawn(); w != nil && len(repoPrefixes) > 0 {
+		var allExcluded bool
+		repoPrefixes, allExcluded = w.filterRepos(repoPrefixes)
+		if allExcluded {
+			return func(func(*graph.Node) bool) {}
+		}
+	}
 	return func(yield func(*graph.Node) bool) {
 		nodes, ok := s.readFileLocations(repoPrefixes)
 		if !ok {
@@ -175,6 +203,7 @@ func (s *Store) readFileLocations(repoPrefixes []string) ([]*graph.Node, bool) {
 // streamScopedNodes drains one node cursor page by page. It reports false when
 // the consumer stopped the sequence, true when the cursor is exhausted.
 func (s *Store) streamScopedNodes(query string, args []any, summary bool, yield func(*graph.Node) bool) bool {
+	w := s.effectiveWithdrawn()
 	lastID := ""
 	for {
 		pageArgs := append(append([]any(nil), args...), lastID, scopedProjectionPage)
@@ -184,6 +213,7 @@ func (s *Store) streamScopedNodes(query string, args []any, summary bool, yield 
 			return false
 		}
 		page := make([]*graph.Node, 0, scopedProjectionPage)
+		rawCount := 0
 		for rows.Next() {
 			var node *graph.Node
 			var scanErr error
@@ -197,9 +227,13 @@ func (s *Store) streamScopedNodes(query string, args []any, summary bool, yield 
 				panicOnFatal(scanErr)
 				return false
 			}
+			rawCount++
 			if node != nil {
-				page = append(page, node)
 				lastID = node.ID
+				if w != nil && w.nodeExcluded(node) {
+					continue
+				}
+				page = append(page, node)
 			}
 		}
 		if rowsErr := rows.Err(); rowsErr != nil {
@@ -213,7 +247,7 @@ func (s *Store) streamScopedNodes(query string, args []any, summary bool, yield 
 				return false
 			}
 		}
-		if len(page) < scopedProjectionPage {
+		if rawCount < scopedProjectionPage {
 			return true
 		}
 	}
@@ -229,6 +263,13 @@ func (s *Store) streamScopedNodes(query string, args []any, summary bool, yield 
 func (s *Store) EdgesInScopeSeq(repoPrefixes, filePaths []string, kinds ...graph.EdgeKind) iter.Seq[graph.ScopedEdgeRow] {
 	if len(kinds) == 0 {
 		return func(func(graph.ScopedEdgeRow) bool) {}
+	}
+	if w := s.effectiveWithdrawn(); w != nil && len(repoPrefixes) > 0 {
+		var allExcluded bool
+		repoPrefixes, allExcluded = w.filterRepos(repoPrefixes)
+		if allExcluded && len(filePaths) == 0 {
+			return func(func(graph.ScopedEdgeRow) bool) {}
+		}
 	}
 	kindValues, ok := scopedKindValues(kinds)
 	if !ok {
@@ -413,7 +454,29 @@ func (s *Store) streamScopedEdgeRange(query string, args []any, after, end int64
 			}
 		}
 		endpoints := s.GetNodesByIDs(endpointIDs)
+		w := s.effectiveWithdrawn()
 		for _, edge := range page {
+			if w != nil {
+				if src := endpoints[edge.From]; src == nil && w.idExcludedFallback(edge.From) {
+					continue
+				}
+				if edge.To != "" {
+					if dst := endpoints[edge.To]; dst == nil && w.idExcludedFallback(edge.To) {
+						continue
+					}
+				}
+				// Also reject edges whose hydrated endpoints were hidden by GetNodesByIDs.
+				if endpoints[edge.From] == nil {
+					if raw := s.Unfiltered().GetNode(edge.From); raw != nil && w.nodeExcluded(raw) {
+						continue
+					}
+				}
+				if edge.To != "" && endpoints[edge.To] == nil {
+					if raw := s.Unfiltered().GetNode(edge.To); raw != nil && w.nodeExcluded(raw) {
+						continue
+					}
+				}
+			}
 			if !yield(graph.ScopedEdgeRow{
 				Edge: edge, Source: endpoints[edge.From], Target: endpoints[edge.To],
 			}) {

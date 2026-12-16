@@ -212,6 +212,11 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 			state.edgesRemoved = committed.edgesRemoved
 			state.payloadPurged = true
 			state.parkedGoCalls = committed.parkedGoCalls
+		} else {
+			// Withdraw from unscoped store reads before hiding the repository
+			// from MultiIndexer so no window exists between hiding and purge
+			// commit where unscoped reads still observe its rows.
+			state.releaseWithdrawal = graph.WithdrawRepoPrefix(mi.graph, repoPrefix)
 		}
 		if mi.pendingRepositoryUntracks == nil {
 			mi.pendingRepositoryUntracks = make(map[string]*repositoryUntrackState)
@@ -288,6 +293,10 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 				state.edgesRemoved = result.edgesRemoved
 				state.parkedGoCalls = result.parkedGoCalls
 				state.payloadPurged = true
+				if state.releaseWithdrawal != nil {
+					state.releaseWithdrawal()
+					state.releaseWithdrawal = nil
+				}
 				mi.clearPendingRetryForRepo(repoPrefix)
 				topologyChanged = true
 			}
@@ -359,7 +368,7 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 
 func (mi *MultiIndexer) goModuleAffectedByRepositoryUntrack(repoPrefix string) bool {
 	return mi.hasRepositoryUntrackModuleMetadata(repoPrefix) ||
-		len(graph.ReadRepoFilePaths(mi.graph, repoPrefix, "", []string{"go"}, nil)) > 0
+		len(graph.ReadRepoFilePaths(graph.UnfilteredStore(mi.graph), repoPrefix, "", []string{"go"}, nil)) > 0
 }
 
 func (mi *MultiIndexer) hasRepositoryUntrackModuleMetadata(repoPrefix string) bool {
@@ -417,15 +426,16 @@ func (mi *MultiIndexer) purgeRepositoryPayloadStorage(ctx context.Context, repoP
 	if store, ok := mi.graph.(*store_sqlite.Store); ok && store.ViewGeneration() == 0 {
 		result.parkedGoCalls, result.committed, err = purgeSQLiteRepositoryPayload(ctx, store, repoPrefix, false)
 	} else {
+		rawGraph := graph.UnfilteredStore(mi.graph)
 		// A refused npm binding write leaves the provider in place.
-		if err := restubTrackedNpmRepoIncoming(mi.graph, repoPrefix); err != nil {
+		if err := restubTrackedNpmRepoIncoming(rawGraph, repoPrefix); err != nil {
 			return result, err
 		}
-		result.parkedGoCalls = restubGoModuleRepoIncoming(mi.graph, repoPrefix)
-		if purger, ok := mi.graph.(interface{ PurgeRepo(string) error }); ok {
+		result.parkedGoCalls = restubGoModuleRepoIncoming(rawGraph, repoPrefix)
+		if purger, ok := rawGraph.(interface{ PurgeRepo(string) error }); ok {
 			err = purger.PurgeRepo(repoPrefix)
 		} else {
-			result.nodesRemoved, result.edgesRemoved, err = evictRepoAllGenerations(mi.graph, repoPrefix)
+			result.nodesRemoved, result.edgesRemoved, err = evictRepoAllGenerations(rawGraph, repoPrefix)
 			result.committed = err == nil
 			return result, err
 		}

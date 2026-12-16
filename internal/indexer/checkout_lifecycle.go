@@ -198,6 +198,7 @@ type CheckoutLifecycle struct {
 	bareOwnerAdmissions         map[string]*bareOwnerFence
 	repositoryOwners            map[string]graphview.RepositoryOwner
 	repositoryClosing           map[string]*graphview.RepositoryDrain
+	repositoryWithdrawn         map[string]func()
 	repositoryAdmissionsClosed  bool
 	dedicatedBaseCleanupRuntime DedicatedBaseCleanupRuntime
 	repositoryCleanupMu         sync.Mutex
@@ -3811,6 +3812,7 @@ func (l *CheckoutLifecycle) Close() error {
 	l.closeStartedRepositoryCoordinators()
 	l.coordinatorLeaseWG.Wait()
 	<-publishersDrained
+	l.releaseAllWithdrawnRepositories()
 	return errors.Join(errs...)
 }
 

@@ -161,6 +161,7 @@ func (s *Store) FindNodesByResolverNameScopes(scopes []graph.ResolverNameScope) 
 	if err != nil {
 		return nil, fmt.Errorf("sqlite resolver name scopes encode: %w", err)
 	}
+	w := s.effectiveWithdrawn()
 	rows, err := s.db.Query(resolverNameScopeQuery, resolverNameScopeArgs(payload, s.viewGen)...)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite resolver name scopes query: %w", err)
@@ -174,7 +175,7 @@ func (s *Store) FindNodesByResolverNameScopes(scopes []graph.ResolverNameScope) 
 		if scopeID < 0 || scopeID >= len(out) {
 			return nil, fmt.Errorf("sqlite resolver name scopes invalid scope id %d", scopeID)
 		}
-		if node == nil || slices.Contains(scopes[scopeID].ExcludeKinds, node.Kind) {
+		if node == nil || (w != nil && w.nodeExcluded(node)) || slices.Contains(scopes[scopeID].ExcludeKinds, node.Kind) {
 			continue
 		}
 		if out[scopeID] == nil {

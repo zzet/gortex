@@ -26,15 +26,26 @@ const edgeColsLight = `from_id, to_id, kind, file_path, line, confidence, confid
 // in edge id order. Meta is left nil; only the promoted fields
 // (origin/tier/confidence/confidence_label/cross_repo/line) are hydrated.
 func (s *Store) AllEdgesLight(kinds ...graph.EdgeKind) []*graph.Edge {
+	w := s.effectiveWithdrawn()
 	uniq, args := aggDedupeEdgeKinds(kinds)
 	if len(uniq) == 0 {
 		if len(kinds) > 0 {
 			return nil // caller passed only empty kinds — nothing matches
 		}
+		if w != nil {
+			edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+			return s.queryEdgesLightSQL(`SELECT `+edgeColsLight+` FROM edges WHERE view_gen = ? AND `+edgePred+` ORDER BY id`, append([]any{s.viewGen}, wArgs...)...)
+		}
 		return s.queryEdgesLightSQL(`SELECT `+edgeColsLight+` FROM edges WHERE view_gen = ? ORDER BY id`, s.viewGen)
 	}
 	if !s.analysisPaged {
 		params := append(args, s.viewGen)
+		if w != nil {
+			edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+			q := `SELECT ` + edgeColsLight + ` FROM edges WHERE kind IN (` +
+				inPlaceholders(len(args)) + `) AND view_gen = ? AND ` + edgePred + ` ORDER BY id`
+			return s.queryEdgesLightSQL(q, append(params, wArgs...)...)
+		}
 		if s.kindGenerationIndexPresent() {
 			q := `SELECT ` + edgeColsLight + ` FROM edges INDEXED BY ` + edgesByKindGenerationIndexName +
 				` WHERE kind IN (` + inPlaceholders(len(args)) + `) AND view_gen = ? ORDER BY id`

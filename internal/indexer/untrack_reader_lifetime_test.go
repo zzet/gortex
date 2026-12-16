@@ -69,7 +69,9 @@ func TestPublicUntrackKeepsAPinnedReadersCorpusUntilItCloses(t *testing.T) {
 	}
 	require.True(t, out.Pending, "untrack completed while a pinned reader still held the repository")
 
-	require.NotNil(t, f.store.GetNode(node.ID),
+	require.Nil(t, f.store.GetNode(node.ID),
+		"withdrawn repository must be excluded from unscoped reads while removal is pending")
+	require.NotNil(t, f.store.AllowingWithdrawn(prefix).GetNode(node.ID),
 		"public untrack purged a pinned reader's corpus out from under it")
 
 	releasePin()
@@ -142,11 +144,12 @@ func TestAPinnedUntrackDoesNotCoupleUnrelatedRepositories(t *testing.T) {
 		finishRepositoryCleanup(t, f.lc, other.Prefix)
 	}
 	require.Nil(t, f.store.GetNode(otherNode.ID), "the unrelated repository kept its payload")
-	require.NotNil(t, f.store.GetNode(heldNode.ID), "the held repository lost its pinned corpus")
+	require.Nil(t, f.store.GetNode(heldNode.ID), "the held repository must stay excluded from unscoped reads")
+	require.NotNil(t, f.store.AllowingWithdrawn(held.Prefix).GetNode(heldNode.ID), "the held repository lost its pinned corpus")
 
 	releasePin()
 	finishRepositoryCleanup(t, f.lc, held.Prefix)
-	require.Nil(t, f.store.GetNode(heldNode.ID))
+	require.Nil(t, f.store.Unfiltered().GetNode(heldNode.ID))
 }
 
 // TestACoordinatorHoldsItsRepositoryOwnerUntilItsLoopEnds is the worker half of

@@ -26,6 +26,9 @@ func (s *Store) AtGeneration(g int64) *Store {
 	if g == baseViewGeneration {
 		base := s.atBase()
 		base.readCtx, base.backgroundRead = s.readCtx, s.backgroundRead
+		if s.viewGen == baseViewGeneration {
+			base.ignoreWithdrawn, base.allowedWithdrawn = s.ignoreWithdrawn, s.allowedWithdrawn
+		}
 		return base
 	}
 	return &Store{

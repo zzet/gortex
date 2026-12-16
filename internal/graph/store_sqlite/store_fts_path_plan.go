@@ -25,6 +25,9 @@ SELECT repo FROM owners WHERE repo IS NOT NULL LIMIT ?`
 // docid-constrained MATCH with the same corpus-wide BM25. All phases share one
 // read snapshot, including owners that differ from the supplied FTS owner.
 func (s *Store) searchSymbolPathPointPlan(ctx context.Context, match string, repos, paths []string, limit int) ([]graph.SymbolHit, bool, error) {
+	if s.effectiveWithdrawn() != nil {
+		return nil, false, nil
+	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, true, err

@@ -179,8 +179,11 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 		ExcludeRepos: slices.Sorted(maps.Keys(excludes)),
 	}
 	// A cache key records resolved scope (rather than a potentially changed
-	// project configuration) and the request's view selector for the rider.
-	keyJSON, _ := json.Marshal([5]any{threeD, repos, kinds, excludes, requestViewCWD(r)})
+	// project configuration), the request's view selector for the rider, and
+	// the withdrawn-repository epoch so withdrawing a repository invalidates
+	// pre-withdrawal previews immediately.
+	withdrawnEpoch := graph.WithdrawnRepoEpoch(h.graph)
+	keyJSON, _ := json.Marshal([6]any{threeD, repos, kinds, excludes, requestViewCWD(r), withdrawnEpoch})
 	key := string(keyJSON)
 	var prefix string
 	if len(repos) == 1 {
@@ -267,7 +270,7 @@ func (h *Handler) handleGraphPreview(w http.ResponseWriter, r *http.Request, thr
 		return
 	}
 	*view = read.close()
-	changed := (hasRevision && revision.MutationRevision() != start) || (*view != nil && (*view).BaseChanged)
+	changed := (hasRevision && revision.MutationRevision() != start) || (*view != nil && (*view).BaseChanged) || graph.WithdrawnRepoEpoch(h.graph) != withdrawnEpoch
 	body, err := json.Marshal(snapshot)
 	if err != nil {
 		WriteJSONError(w, http.StatusInternalServerError, "Graph preview encoding failed")

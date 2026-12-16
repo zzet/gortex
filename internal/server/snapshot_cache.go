@@ -15,6 +15,7 @@ type snapshotFlight[T any] struct {
 	done       chan struct{}
 	cancel     context.CancelFunc
 	waiters    int
+	epoch      uint64
 	value      T
 	err        error
 	panicValue any
@@ -29,6 +30,7 @@ type snapshotCache[T any] struct {
 	mu        sync.Mutex
 	value     T
 	collected time.Time
+	epoch     uint64
 	flight    *snapshotFlight[T]
 	// joined, when set, is signalled each time a caller joins a flight. Tests
 	// use it to sequence callers without sleeping.
@@ -37,18 +39,31 @@ type snapshotCache[T any] struct {
 
 // get returns the cached value and its age, or the result of a shared
 // collection by load (age zero). label names the snapshot in errors.
-func (c *snapshotCache[T]) get(ctx context.Context, pin *graphview.BasePin, ttl time.Duration, label string, load func(context.Context) (T, error)) (T, time.Duration, error) {
+func (c *snapshotCache[T]) get(ctx context.Context, pin *graphview.BasePin, ttl time.Duration, epochFn func() uint64, label string, load func(context.Context) (T, error)) (T, time.Duration, error) {
 	var zero T
 	if err := ctx.Err(); err != nil {
 		return zero, 0, err
 	}
+	readEpoch := func() uint64 {
+		if epochFn == nil {
+			return 0
+		}
+		return epochFn()
+	}
+	epoch := readEpoch()
 	c.mu.Lock()
-	if !c.collected.IsZero() && time.Since(c.collected) < ttl {
+	if !c.collected.IsZero() && c.epoch == epoch && time.Since(c.collected) < ttl {
 		value, age := c.value, time.Since(c.collected)
 		c.mu.Unlock()
 		return value, age, nil
 	}
 	f := c.flight
+	if f != nil && f.epoch != epoch {
+		// Repository withdrawal state changed while an older flight was running;
+		// start a fresh collection so callers never observe a pre-withdrawal snapshot.
+		c.flight = nil
+		f = nil
+	}
 	if f == nil {
 		// Cancellation ends a wait, not necessarily the store read. Join the
 		// request's hold before launching work that can outlive every waiter.
@@ -58,7 +73,7 @@ func (c *snapshotCache[T]) get(ctx context.Context, pin *graphview.BasePin, ttl 
 			return zero, 0, errors.New(label + ": base pin already released")
 		}
 		queryCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-		f = &snapshotFlight[T]{done: make(chan struct{}), cancel: cancel}
+		f = &snapshotFlight[T]{done: make(chan struct{}), cancel: cancel, epoch: epoch}
 		c.flight = f
 		go func() {
 			defer cancel()
@@ -71,11 +86,12 @@ func (c *snapshotCache[T]) get(ctx context.Context, pin *graphview.BasePin, ttl 
 				defer func() { f.panicValue = recover() }()
 				value, err = load(queryCtx)
 			}()
+			endEpoch := readEpoch()
 			c.mu.Lock()
 			f.value, f.err = value, err
 			if c.flight == f {
-				if err == nil && f.panicValue == nil {
-					c.value, c.collected = value, time.Now()
+				if err == nil && f.panicValue == nil && endEpoch == f.epoch {
+					c.value, c.collected, c.epoch = value, time.Now(), f.epoch
 				}
 				c.flight = nil
 			}

@@ -147,6 +147,9 @@ func (s *Server) indexerForRel(graphPath string) (*indexer.Indexer, string) {
 		}
 		rel := graphPath
 		if p := s.indexer.RepoPrefix(); p != "" {
+			if graph.IsRepoWithdrawn(s.graph, p) {
+				return nil, ""
+			}
 			rel = strings.TrimPrefix(rel, p+"/")
 		}
 		return s.indexer, rel
@@ -156,7 +159,7 @@ func (s *Server) indexerForRel(graphPath string) (*indexer.Indexer, string) {
 		return nil, ""
 	}
 	owner, prefix := s.multiIndexer.IndexerForFile(abs)
-	if owner == nil {
+	if owner == nil || (prefix != "" && graph.IsRepoWithdrawn(s.graph, prefix)) {
 		return nil, ""
 	}
 	return owner, strings.TrimPrefix(graphPath, prefix+"/")
@@ -182,6 +185,9 @@ func (s *Server) pathIndexability(graphPath string) fileNotIndexedState {
 	}
 	rel := filepath.ToSlash(graphPath)
 	if prefix, stripped, ok := s.splitRepoPrefix(rel); ok {
+		if prefix != "" && graph.IsRepoWithdrawn(s.graph, prefix) {
+			return fileNotIndexedState{}
+		}
 		// The path names its own corpus, so one repo owns it. A vote would ask
 		// the others about a path spelled for this one, which they answer for
 		// a file of their own whenever the spelling collides.
@@ -197,6 +203,9 @@ func (s *Server) pathIndexability(graphPath string) fileNotIndexedState {
 	}
 	votes := make([]pathSkipVote, 0, 4)
 	for _, prefix := range s.multiIndexer.RepoPrefixes() {
+		if prefix != "" && graph.IsRepoWithdrawn(s.graph, prefix) {
+			continue
+		}
 		idx := s.multiIndexer.GetIndexer(prefix)
 		if idx == nil {
 			continue

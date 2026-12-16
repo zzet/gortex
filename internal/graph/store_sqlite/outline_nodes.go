@@ -15,6 +15,11 @@ func (s *Store) OutlineNodeIDsInScope(scope graph.NodeScope, ids []string) ([]st
 		return nil, nil
 	}
 	predicate, args := outlineScopePredicate(scope, "n")
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("n.repo_prefix")
+		predicate += ` AND ` + notIn
+		args = append(args, wArgs...)
+	}
 	// One primary-key seek per bounded candidate; only IDs cross the driver.
 	q := `SELECT n.id FROM json_each(?) AS wanted
 CROSS JOIN nodes n ON n.id = wanted.value AND n.view_gen = ? WHERE ` + predicate
@@ -40,6 +45,11 @@ func (s *Store) OutlineNodesByName(scope graph.NodeScope, name string) ([]*graph
 
 func (s *Store) outlineNodesByName(scope graph.NodeScope, name string) ([]*graph.Node, error) {
 	predicate, args := outlineScopePredicate(scope, "n")
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("n.repo_prefix")
+		predicate += ` AND ` + notIn
+		args = append(args, wArgs...)
+	}
 	// Match the old exact-name lookup's row order while applying visibility
 	// before full payload rows leave SQLite. The name index bounds candidates.
 	q := `SELECT ` + qualifiedNodeColumns("n", lookupNodeCols) + ` FROM nodes n INDEXED BY nodes_by_name

@@ -66,13 +66,14 @@ type RepoMetadata struct {
 // retries from repeating successful payload/vector phases and keeps the stable
 // mutation lane closed until every external side effect commits.
 type repositoryUntrackState struct {
-	retainAdmission bool
-	mu              sync.Mutex
-	metadata        *RepoMetadata
-	indexer         *Indexer
-	coordinator     *repositoryMutationCoordinator
-	contract        DerivedInvalidationPlan
-	finalize        func(*RepoMetadata) error
+	retainAdmission   bool
+	mu                sync.Mutex
+	metadata          *RepoMetadata
+	indexer           *Indexer
+	coordinator       *repositoryMutationCoordinator
+	contract          DerivedInvalidationPlan
+	finalize          func(*RepoMetadata) error
+	releaseWithdrawal func()
 
 	goModuleAffected bool
 	parkedGoCalls    []graph.EdgeIdentity
@@ -5090,6 +5091,13 @@ type grepRepoJob struct {
 	idx    *Indexer
 }
 
+func (mi *MultiIndexer) isRepoWithdrawn(prefix string) bool {
+	if mi == nil || prefix == "" {
+		return false
+	}
+	return graph.IsRepoWithdrawn(mi.graph, prefix)
+}
+
 func (mi *MultiIndexer) grepRepoJobs(repoAllow map[string]bool) []grepRepoJob {
 	if mi == nil {
 		return nil
@@ -5103,6 +5111,9 @@ func (mi *MultiIndexer) grepRepoJobs(repoAllow map[string]bool) []grepRepoJob {
 	jobs := make([]grepRepoJob, 0, capHint)
 	for prefix, idx := range mi.indexers {
 		if idx == nil {
+			continue
+		}
+		if mi.isRepoWithdrawn(prefix) {
 			continue
 		}
 		if repoAllow != nil && !repoAllow[prefix] {
@@ -5185,6 +5196,9 @@ func (mi *MultiIndexer) GrepTextForReposPaths(query string, repoAllow map[string
 		return nil
 	}
 	if prefix, ok := singleAllowedRepo(repoAllow); ok {
+		if mi.isRepoWithdrawn(prefix) {
+			return nil
+		}
 		idx := mi.GetIndexer(prefix)
 		if idx == nil {
 			return nil
@@ -5284,6 +5298,9 @@ func (mi *MultiIndexer) GrepRegexpForRepos(pattern, pathPrefix string, repoAllow
 		return nil, nil
 	}
 	if prefix, ok := singleAllowedRepo(repoAllow); ok {
+		if mi.isRepoWithdrawn(prefix) {
+			return nil, nil
+		}
 		idx := mi.GetIndexer(prefix)
 		if idx == nil {
 			return nil, nil
@@ -5326,6 +5343,9 @@ func (mi *MultiIndexer) GrepRegexpForReposPaths(pattern string, repoAllow map[st
 		return nil, nil
 	}
 	if prefix, ok := singleAllowedRepo(repoAllow); ok {
+		if mi.isRepoWithdrawn(prefix) {
+			return nil, nil
+		}
 		idx := mi.GetIndexer(prefix)
 		if idx == nil {
 			return nil, nil

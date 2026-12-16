@@ -147,13 +147,20 @@ func (s *Store) edgeKindPage(
 	       confidence, confidence_label, origin, tier, cross_repo,
 	       meta, resolve_terminal, resolve_terminal_reason, semantic_source
 	FROM edges NOT INDEXED
-	WHERE id > ? AND id <= ? AND kind IN (` + inPlaceholders(len(kinds)) + `) AND view_gen = ?
-	ORDER BY id
-	LIMIT ?`
+	WHERE id > ? AND id <= ? AND kind IN (` + inPlaceholders(len(kinds)) + `) AND view_gen = ?`
 	args := make([]any, 0, len(kinds)+4)
 	args = append(args, after, highWater)
 	args = append(args, toAnyArgs(kinds)...)
-	args = append(args, s.viewGen, limit)
+	args = append(args, s.viewGen)
+	if w := s.effectiveWithdrawn(); w != nil {
+		edgeCond, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		query += ` AND ` + edgeCond
+		args = append(args, wArgs...)
+	}
+	query += `
+	ORDER BY id
+	LIMIT ?`
+	args = append(args, limit)
 	rows, release, err := s.queryReadOrActiveBulk(context.Background(), query, args...)
 	if err != nil {
 		panicOnFatal(err)
@@ -269,9 +276,15 @@ func (s *Store) dataflowLightEdgesByNodeIDs(
 			index = "edges_by_to"
 		}
 		query := `SELECT ` + edgeColsLight + ` FROM edges INDEXED BY ` + index + ` WHERE ` + column + ` IN (` +
-			inPlaceholders(len(chunk)) + `) AND kind = ? AND view_gen = ? ORDER BY id`
+			inPlaceholders(len(chunk)) + `) AND kind = ? AND view_gen = ?`
 		args := toAnyArgs(chunk)
 		args = append(args, string(kind), s.viewGen)
+		if w := s.effectiveWithdrawn(); w != nil {
+			edgeCond, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+			query += ` AND ` + edgeCond
+			args = append(args, wArgs...)
+		}
+		query += ` ORDER BY id`
 		for _, edge := range s.queryDataflowLightActive(query, args...) {
 			out[key(edge)] = append(out[key(edge)], edge)
 		}

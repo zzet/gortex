@@ -154,13 +154,30 @@ func purgeSQLiteRepositoryPayload(ctx context.Context, store repositoryPayloadSQ
 	return replaceSQLiteRepositoryPayload(ctx, store, prefix, commit)
 }
 
+func unfilteredPayloadSQLite(store repositoryPayloadSQLite, prefix string) repositoryPayloadSQLite {
+	if store == nil || !graph.IsRepoWithdrawn(store, prefix) {
+		return store
+	}
+	if u, ok := store.(interface{ Unfiltered() *store_sqlite.Store }); ok {
+		if raw := u.Unfiltered(); raw != nil {
+			return raw
+		}
+	}
+	if u, ok := store.(graph.UnfilteredStoreReader); ok {
+		if raw, ok := u.UnfilteredStore().(repositoryPayloadSQLite); ok && raw != nil {
+			return raw
+		}
+	}
+	return store
+}
+
 // Park surviving consumers in the same transaction that replaces their provider's payload.
 func replaceSQLiteRepositoryPayload(ctx context.Context, store repositoryPayloadSQLite, prefix string, commit func(context.Context, string, store_sqlite.PayloadInputRevision, [][]graph.EdgeReindex) (bool, error)) (parked []graph.EdgeIdentity, committed bool, err error) {
 	witness, err := store.PayloadInputRevisionContext(ctx)
 	if err != nil {
 		return nil, false, err
 	}
-	plan := &repositoryUntrackRestubs{sqlite: store, ctx: ctx}
+	plan := &repositoryUntrackRestubs{sqlite: unfilteredPayloadSQLite(store, prefix), ctx: ctx}
 	if err := errors.Join(restubTrackedNpmRepoIncoming(plan, prefix), plan.err); err != nil {
 		return nil, false, fmt.Errorf("plan surviving npm references: %w", err)
 	}

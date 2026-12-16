@@ -6,6 +6,7 @@ import (
 	"iter"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -153,6 +154,14 @@ func (s *Store) DeadCodeCandidatesInScopeFiltered(kinds []graph.NodeKind, incomi
 }
 
 func (s *Store) deadCodeCandidatesInScopeFiltered(ctx context.Context, kinds []graph.NodeKind, incoming map[graph.NodeKind][]graph.EdgeKind, prefixes []string, scope *graph.NodeScope, filter graph.OutlineEdgeFilter, exclusions ...graph.DeadCodeCandidateExclusions) ([]*graph.Node, error) {
+	w := s.effectiveWithdrawn()
+	if w != nil && prefixes != nil {
+		kept, allExcluded := w.filterRepos(prefixes)
+		if allExcluded {
+			return nil, nil
+		}
+		prefixes = kept
+	}
 	repos := sortedDeadCodeRepos(prefixes)
 	if prefixes == nil {
 		repos = []string{""} // One global pass; no ownership predicate or argument.
@@ -175,21 +184,31 @@ func (s *Store) deadCodeCandidatesInScopeFiltered(ctx context.Context, kinds []g
 				_, scopeArgs = outlineScopePredicateWithWorkspace(*scope, "n", workspaceProven)
 				filterArgs = filterArgs[:len(filterArgs)-len(scopeArgs)]
 			}
+			var fromWArgs, nodeWArgs []any
+			if w != nil {
+				var fromPred, nodeNotIn string
+				fromPred, fromWArgs = w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
+				nodeNotIn, nodeWArgs = w.notInSQL("n.repo_prefix")
+				q = strings.Replace(q, ") FROM nodes AS n", " AND "+fromPred+") FROM nodes AS n", 1)
+				q = strings.Replace(q, " AND n.id > ?", " AND "+nodeNotIn+" AND n.id > ?", 1)
+			}
 			after := ""
 			for {
 				if err := ctx.Err(); err != nil {
 					return append(out, candidates...), err
 				}
-				args := make([]any, 0, len(allowed)+5)
+				args := make([]any, 0, len(allowed)+len(filterArgs)+len(fromWArgs)+len(scopeArgs)+len(nodeWArgs)+5)
 				for _, edgeKind := range allowed {
 					args = append(args, string(edgeKind))
 				}
 				args = append(args, filterArgs...)
+				args = append(args, fromWArgs...)
 				args = append(args, s.viewGen)
 				if prefixes != nil || workspaceBuckets != nil {
 					args = append(args, prefix)
 				}
 				args = append(args, scopeArgs...)
+				args = append(args, nodeWArgs...)
 				args = append(args, after, string(kind), deadCodePageSize)
 				dead, scanned, lastID, err := s.scanDeadCodeVerdictPage(ctx, q, args...)
 				if err != nil {

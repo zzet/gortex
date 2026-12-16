@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"cmp"
 	"slices"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -90,6 +91,11 @@ func (s *Store) findEdgesByIdentities(identities []graph.EdgeIdentity) (map[grap
 		args = append(args, s.viewGen)
 
 		query := exactEdgeIdentityQuery(keyCount)
+		if w := s.effectiveWithdrawn(); w != nil {
+			edgePred, wArgs := w.edgeNotWithdrawnSQL("e.from_id", "e.to_id", "e.view_gen")
+			query = strings.Replace(query, "\nORDER BY e.id", "\n  AND "+edgePred+"\nORDER BY e.id", 1)
+			args = append(args, wArgs...)
+		}
 
 		stats.Statements++
 		if keyCount > stats.MaxKeys {

@@ -59,6 +59,33 @@ func (s *Store) BFSContext(ctx context.Context, seeds []string, dir graph.Direct
 		return nil, nil
 	}
 
+	w := s.effectiveWithdrawn()
+	if w != nil {
+		// Exclude seeds belonging to withdrawn repositories before the seed-only
+		// fast path or recursive CTE.
+		filteredSeeds := make([]string, 0, len(uniqSeeds))
+		for _, sd := range uniqSeeds {
+			if n := s.GetNode(sd); n != nil {
+				// GetNode already excludes withdrawn nodes; if present, seed is live.
+				filteredSeeds = append(filteredSeeds, sd)
+				continue
+			}
+			// Node row absent (e.g. unresolved sentinel or drained row): fall back
+			// to syntactic prefix boundary check so withdrawn seeds don't enter.
+			if !w.idExcludedFallback(sd) {
+				// Also confirm the node wasn't simply hidden by GetNode above.
+				raw := s.Unfiltered().GetNode(sd)
+				if raw == nil || !w.nodeExcluded(raw) {
+					filteredSeeds = append(filteredSeeds, sd)
+				}
+			}
+		}
+		uniqSeeds = filteredSeeds
+		if len(uniqSeeds) == 0 {
+			return nil, nil
+		}
+	}
+
 	uniqKinds := anaDedupeEdgeKinds(kinds)
 
 	// Seed-only fast path: with no edge kinds to follow or a non-positive
@@ -88,6 +115,11 @@ func (s *Store) BFSContext(ctx context.Context, seeds []string, dir graph.Direct
 		args = append(args, string(k))
 	}
 	args = append(args, s.viewGen)
+	if w != nil {
+		notIn, wArgs := w.notInSQL("n.repo_prefix")
+		query = strings.Replace(query, " AND e.view_gen = ?\n", " AND e.view_gen = ? AND "+notIn+"\n", 1)
+		args = append(args, wArgs...)
+	}
 	if limit > 0 {
 		args = append(args, limit)
 	}

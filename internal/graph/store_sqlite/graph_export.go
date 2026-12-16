@@ -45,6 +45,15 @@ WHERE +e.to_id IN (SELECT id FROM scoped)`
 // no metadata. A visitor returning false stops the read without error. An
 // empty repository list reads nothing.
 func (s *Store) ReadScopedGraphExport(ctx context.Context, repos []string, node func(*graph.Node) bool, edge func(*graph.Edge) bool) error {
+	if w := s.effectiveWithdrawn(); w != nil {
+		filtered := make([]string, 0, len(repos))
+		for _, repo := range repos {
+			if !w.has(repo) {
+				filtered = append(filtered, repo)
+			}
+		}
+		repos = filtered
+	}
 	reposJSON, ok := projectionJSON(repos)
 	if !ok {
 		return nil

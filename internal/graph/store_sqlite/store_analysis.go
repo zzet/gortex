@@ -83,22 +83,47 @@ func (s *Store) DeadCodeCandidatesContext(ctx context.Context, allowedNodeKinds 
 	if len(allowedNodeKinds) == 0 {
 		return nil, nil
 	}
+	w := s.effectiveWithdrawn()
 	var out []*graph.Node
 	for _, nk := range allowedNodeKinds {
 		allowed := anaDedupeEdgeKinds(allowedInEdgeKinds[nk])
 		q := deadCodeVerdictPageSQL(len(allowed))
+		var fromWArgs, nodeWArgs []any
+		if w != nil {
+			var fromPred, nodeNotIn string
+			fromPred, fromWArgs = w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
+			nodeNotIn, nodeWArgs = w.notInSQL("n.repo_prefix")
+			q = strings.Replace(q, deadCodeNotOwnBindingSQL+")", deadCodeNotOwnBindingSQL+" AND "+fromPred+")", 1)
+			q = strings.Replace(q, " ORDER BY n.id LIMIT ?", " AND "+nodeNotIn+" ORDER BY n.id LIMIT ?", 1)
+		}
 		after := ""
 		for {
 			if err := ctx.Err(); err != nil {
 				return out, err
 			}
-			args := make([]any, 0, 4+len(allowed))
-			args = append(args, s.viewGen, after, string(nk))
-			for _, ek := range allowed {
-				args = append(args, string(ek))
+			var dead []string
+			var scanned int
+			var lastID string
+			var err error
+			if w != nil {
+				args := make([]any, 0, len(allowed)+len(fromWArgs)+len(nodeWArgs)+4)
+				for _, ek := range allowed {
+					args = append(args, string(ek))
+				}
+				args = append(args, fromWArgs...)
+				args = append(args, s.viewGen, after, string(nk))
+				args = append(args, nodeWArgs...)
+				args = append(args, deadCodePageSize)
+				dead, scanned, lastID, err = s.scanDeadCodeVerdictPage(ctx, q, args...)
+			} else {
+				args := make([]any, 0, 4+len(allowed))
+				args = append(args, s.viewGen, after, string(nk))
+				for _, ek := range allowed {
+					args = append(args, string(ek))
+				}
+				args = append(args, deadCodePageSize)
+				dead, scanned, lastID, err = s.deadCodeVerdictPage(ctx, q, args...)
 			}
-			args = append(args, deadCodePageSize)
-			dead, scanned, lastID, err := s.deadCodeVerdictPage(ctx, q, args...)
 			if err != nil {
 				return out, err
 			}
@@ -202,12 +227,20 @@ func reorderDeadCodeArgs(args []any) []any {
 // nodesByIDsOrdered reads the full rows of ids (sorted) on this handle's
 // generation, in id order, in one short read.
 func (s *Store) nodesByIDsOrdered(ctx context.Context, ids []string) ([]*graph.Node, error) {
+	w := s.effectiveWithdrawn()
 	var out []*graph.Node
 	for i := 0; i < len(ids); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(ids))
 		chunk := ids[i:end]
-		q := `SELECT ` + lookupNodeCols + ` FROM ` + nodesByIDSource + ` WHERE id IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ? ORDER BY id`
-		page, _, _, err := scanNodePage(ctx, s.readPool(), q, append(toAnyArgs(chunk), s.viewGen)...)
+		q := `SELECT ` + lookupNodeCols + ` FROM ` + nodesByIDSource + ` WHERE id IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ?`
+		args := append(toAnyArgs(chunk), s.viewGen)
+		if w != nil {
+			notIn, wArgs := w.notInSQL("repo_prefix")
+			q += ` AND ` + notIn
+			args = append(args, wArgs...)
+		}
+		q += ` ORDER BY id`
+		page, _, _, err := scanNodePage(ctx, s.readPool(), q, args...)
 		out = append(out, page...)
 		if err != nil {
 			return out, err

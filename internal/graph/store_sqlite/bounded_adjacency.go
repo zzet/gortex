@@ -284,16 +284,27 @@ func (s *Store) findEndpointEdgeIdentitiesBounded(
 		return graph.BoundedEdgeIdentityProjection{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	w := s.effectiveWithdrawn()
 	query := boundedIncomingAdjacencySQL(len(kindSet))
 	if outgoing {
 		query = boundedOutgoingAdjacencySQL(len(kindSet))
+	}
+	var wArgs []any
+	if w != nil {
+		var edgePred string
+		edgePred, wArgs = w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		query = strings.Replace(query, "\nLIMIT ?", " AND "+edgePred+"\nLIMIT ?", 1)
 	}
 	total := 0
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return graph.BoundedEdgeIdentityProjection{}, err
 		}
-		rows, queryErr := tx.QueryContext(ctx, query, boundedAdjacencyArgs([]any{id}, kindSet, s.viewGen, limit)...)
+		args := boundedAdjacencyArgs([]any{id}, kindSet, s.viewGen, limit)
+		if w != nil {
+			args = append(append(args[:len(args)-1], wArgs...), limit+1)
+		}
+		rows, queryErr := tx.QueryContext(ctx, query, args...)
 		if queryErr != nil {
 			return graph.BoundedEdgeIdentityProjection{}, queryErr
 		}
@@ -350,15 +361,24 @@ func (s *Store) FindOutgoingSiteEdgeIdentitiesBounded(
 		return graph.BoundedSiteEdgeIdentityProjection{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	w := s.effectiveWithdrawn()
 	query := boundedOutgoingSiteAdjacencySQL(len(kindSet))
+	var wArgs []any
+	if w != nil {
+		var edgePred string
+		edgePred, wArgs = w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		query = strings.Replace(query, "\nLIMIT ?", " AND "+edgePred+"\nLIMIT ?", 1)
+	}
 	total := 0
 	for _, site := range canonical {
 		if err := ctx.Err(); err != nil {
 			return graph.BoundedSiteEdgeIdentityProjection{}, err
 		}
-		rows, queryErr := tx.QueryContext(
-			ctx, query, boundedAdjacencyArgs([]any{site.From, site.Line}, kindSet, s.viewGen, limit)...,
-		)
+		args := boundedAdjacencyArgs([]any{site.From, site.Line}, kindSet, s.viewGen, limit)
+		if w != nil {
+			args = append(append(args[:len(args)-1], wArgs...), limit+1)
+		}
+		rows, queryErr := tx.QueryContext(ctx, query, args...)
 		if queryErr != nil {
 			return graph.BoundedSiteEdgeIdentityProjection{}, queryErr
 		}

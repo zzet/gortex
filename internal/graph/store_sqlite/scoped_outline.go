@@ -66,7 +66,16 @@ type outlineQuery struct {
 // the adjacency index is temporarily absent; otherwise SQLite can turn the IN
 // set into one identity-index seek per pair of scoped nodes.
 func outlineAggregateQuery(scope graph.NodeScope, generation int64, filter graph.OutlineEdgeFilter) outlineQuery {
+	return outlineAggregateQueryWithdrawn(scope, generation, filter, nil)
+}
+
+func outlineAggregateQueryWithdrawn(scope graph.NodeScope, generation int64, filter graph.OutlineEdgeFilter, w *withdrawnRepoSet) outlineQuery {
 	predicate, scopeArgs := outlineScopePredicate(scope, "n")
+	if w != nil {
+		notIn, wArgs := w.notInSQL("n.repo_prefix")
+		predicate += ` AND ` + notIn
+		scopeArgs = append(scopeArgs, wArgs...)
+	}
 	from := ` FROM nodes AS n`
 	if len(scope.RepoAllow) > 0 {
 		from += ` INDEXED BY nodes_by_repo`
@@ -97,6 +106,11 @@ func outlineAggregateQuery(scope graph.NodeScope, generation int64, filter graph
 	args = append(args, viaArgs...)
 
 	importFilter, importArgs := outlineEdgePredicate(filter, "source", "sc")
+	if w != nil {
+		fromPred, wArgs := w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
+		importFilter += ` AND ` + fromPred
+		importArgs = append(importArgs, wArgs...)
+	}
 	query += `SELECT 'import', COALESCE(NULLIF(sc.file_path, ''), sc.id) AS path, COUNT(*) FROM scoped AS sc
 		CROSS JOIN edges AS e INDEXED BY edges_by_to ON e.to_id = sc.id AND e.view_gen = ? AND e.kind = ? `
 	if len(filter.ExcludeNodeKinds) > 0 {
@@ -185,7 +199,7 @@ type outlineQueryer interface {
 // materialization; no metadata correction can race a separately counted total.
 func (s *Store) outlineCountsFrom(ctx context.Context, tx outlineQueryer, scope graph.NodeScope, filter graph.OutlineEdgeFilter) (graph.OutlineCounts, error) {
 	out := graph.OutlineCounts{ByLanguage: make(map[string]int)}
-	query := outlineAggregateQuery(scope, s.viewGen, filter)
+	query := outlineAggregateQueryWithdrawn(scope, s.viewGen, filter, s.effectiveWithdrawn())
 	if err := scanOutlineQuery(ctx, tx, query, func(rows *sql.Rows) error {
 		var section, key string
 		var count int

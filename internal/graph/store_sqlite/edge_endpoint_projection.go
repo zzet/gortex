@@ -87,16 +87,28 @@ func (s *Store) EdgeEndpointsRecordedAt(paths []string) []graph.EdgeEndpointRow 
 	if len(uniq) == 0 {
 		return nil
 	}
+	w := s.effectiveWithdrawn()
 	var out []graph.EdgeEndpointRow
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
 		chunk := uniq[i:end]
 		args := append(toAnyArgs(chunk), s.viewGen)
-		if rows, ok := s.queryByFileGeneration(edgeEndpointsRecordedAtPinnedPrefix+inPlaceholders(len(chunk))+recordedAtPinnedSuffix, args); ok {
+		if w == nil {
+			if rows, ok := s.queryByFileGeneration(edgeEndpointsRecordedAtPinnedPrefix+inPlaceholders(len(chunk))+recordedAtPinnedSuffix, args); ok {
+				out = s.appendEdgeEndpointRows(out, rows)
+				continue
+			}
+			q := edgeEndpointsRecordedAtPrefix + inPlaceholders(len(chunk)) + edgeEndpointsRecordedAtSuffix
+			out = s.appendEdgeEndpoints(out, q, args...)
+			continue
+		}
+		edgeCond, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		args = append(args, wArgs...)
+		if rows, ok := s.queryByFileGeneration(edgeEndpointsRecordedAtPinnedPrefix+inPlaceholders(len(chunk))+recordedAtPinnedSuffix+` AND `+edgeCond, args); ok {
 			out = s.appendEdgeEndpointRows(out, rows)
 			continue
 		}
-		q := edgeEndpointsRecordedAtPrefix + inPlaceholders(len(chunk)) + edgeEndpointsRecordedAtSuffix
+		q := edgeEndpointsRecordedAtPrefix + inPlaceholders(len(chunk)) + edgeEndpointsRecordedAtSuffix + ` AND ` + edgeCond
 		out = s.appendEdgeEndpoints(out, q, args...)
 	}
 	return out
@@ -114,6 +126,7 @@ func (s *Store) EdgeEndpointsFrom(ids []string, kinds []graph.EdgeKind) []graph.
 	if len(kinds) > 0 && len(kindArgs) == 0 {
 		return nil
 	}
+	w := s.effectiveWithdrawn()
 	var out []graph.EdgeEndpointRow
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
@@ -125,6 +138,11 @@ func (s *Store) EdgeEndpointsFrom(ids []string, kinds []graph.EdgeKind) []graph.
 		if len(kindArgs) > 0 {
 			q += ` AND kind IN (` + inPlaceholders(len(kindArgs)) + `)`
 			args = append(args, kindArgs...)
+		}
+		if w != nil {
+			edgeCond, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+			q += ` AND ` + edgeCond
+			args = append(args, wArgs...)
 		}
 		out = s.appendEdgeEndpoints(out, q, args...)
 	}
@@ -138,12 +156,19 @@ func (s *Store) NodeNamesByIDs(ids []string) map[string]string {
 	if len(uniq) == 0 {
 		return nil
 	}
+	w := s.effectiveWithdrawn()
 	out := make(map[string]string, len(uniq))
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
 		chunk := uniq[i:end]
 		q := nodeNamesByIDsPrefix + inPlaceholders(len(chunk)) + `) AND view_gen = ?`
-		rows, err := s.db.Query(q, append(toAnyArgs(chunk), s.viewGen)...)
+		args := append(toAnyArgs(chunk), s.viewGen)
+		if w != nil {
+			notIn, wArgs := w.notInSQL("repo_prefix")
+			q += ` AND ` + notIn
+			args = append(args, wArgs...)
+		}
+		rows, err := s.db.Query(q, args...)
 		if err != nil {
 			panicOnFatal(err)
 			return out
@@ -175,6 +200,7 @@ func (s *Store) OutEdgePathsFrom(ids []string) map[string][]string {
 	if len(uniq) == 0 {
 		return nil
 	}
+	w := s.effectiveWithdrawn()
 	out := make(map[string][]string)
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
@@ -183,6 +209,11 @@ func (s *Store) OutEdgePathsFrom(ids []string) map[string][]string {
 		args := make([]any, 0, 1+len(chunk))
 		args = append(args, s.viewGen)
 		args = append(args, toAnyArgs(chunk)...)
+		if w != nil {
+			edgeCond, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+			q += ` AND ` + edgeCond
+			args = append(args, wArgs...)
+		}
 		rows, err := s.db.Query(q, args...)
 		if err != nil {
 			panicOnFatal(err)

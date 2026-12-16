@@ -10,7 +10,16 @@ import (
 // The membership index probes one community at a time and EXISTS stops at its
 // first visible member. Node identity includes the selected payload generation.
 func outlineCommunitiesQuery(generationID, viewGen int64, scope graph.NodeScope, limit int, cursorID string) outlineQuery {
+	return outlineCommunitiesQueryWithdrawn(generationID, viewGen, scope, limit, cursorID, nil)
+}
+
+func outlineCommunitiesQueryWithdrawn(generationID, viewGen int64, scope graph.NodeScope, limit int, cursorID string, w *withdrawnRepoSet) outlineQuery {
 	predicate, scopeArgs := outlineScopePredicate(scope, "n")
+	if w != nil {
+		notIn, wArgs := w.notInSQL("n.repo_prefix")
+		predicate = `(` + predicate + `) AND ` + notIn
+		scopeArgs = append(scopeArgs, wArgs...)
+	}
 	query := `SELECT c.community_id, c.label, c.hub, c.parent_id, c.size, c.cohesion
 		FROM analysis_communities AS c
 		WHERE c.generation_id = ? AND c.community_id > ? AND EXISTS (
@@ -46,7 +55,7 @@ func (s *Store) ScopedAnalysisCommunitySummaries(generationID int64, scope graph
 	if err != nil {
 		return nil, "", err
 	}
-	query := outlineCommunitiesQuery(generationID, s.viewGen, scope, limit, cursorID)
+	query := outlineCommunitiesQueryWithdrawn(generationID, s.viewGen, scope, limit, cursorID, s.effectiveWithdrawn())
 	rows, err := tx.QueryContext(ctx, query.sql, query.args...)
 	if err != nil {
 		return nil, "", err

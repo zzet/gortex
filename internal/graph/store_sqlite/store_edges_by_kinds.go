@@ -1,6 +1,8 @@
 package store_sqlite
 
 import (
+	"strings"
+
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -63,15 +65,26 @@ func (s *Store) edgesByNodeIDsKinds(ids []string, kinds []graph.EdgeKind, outgoi
 		seenKinds[kind] = struct{}{}
 		kindArgs = append(kindArgs, string(kind))
 	}
+	w := s.effectiveWithdrawn()
 	out := make(map[string][]*graph.Edge, len(uniq))
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
 		chunk := uniq[i:end]
+		q := edgesByNodeIDsKindsQuery(outgoing, len(chunk), len(kindArgs))
 		args := make([]any, 0, len(chunk)+1+len(kindArgs))
 		args = append(args, toAnyArgs(chunk)...)
 		args = append(args, s.viewGen)
 		args = append(args, kindArgs...)
-		for _, e := range s.queryEdgesSQL(edgesByNodeIDsKindsQuery(outgoing, len(chunk), len(kindArgs)), args...) {
+		if w != nil {
+			edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+			if pos := strings.Index(q, " ORDER BY "); pos >= 0 {
+				q = q[:pos] + " AND " + edgePred + q[pos:]
+			} else {
+				q += " AND " + edgePred
+			}
+			args = append(args, wArgs...)
+		}
+		for _, e := range s.queryEdgesSQL(q, args...) {
 			if e == nil {
 				continue
 			}

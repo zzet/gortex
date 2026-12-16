@@ -664,6 +664,9 @@ func (s *Server) indexerForRepoPrefix(repoPrefix string) *indexer.Indexer {
 	if s == nil {
 		return nil
 	}
+	if repoPrefix != "" && graph.IsRepoWithdrawn(s.graph, repoPrefix) {
+		return nil
+	}
 	if s.multiIndexer != nil && repoPrefix != "" {
 		if idx := s.multiIndexer.GetIndexer(repoPrefix); idx != nil {
 			return idx
@@ -723,11 +726,17 @@ func (s *Server) resolveOverlayGraphPathForRequest(ctx context.Context, p, absPa
 // upstream).
 func (s *Server) pickIndexerForPath(absPath string) *indexer.Indexer {
 	if s.multiIndexer != nil {
-		if idx, _ := s.multiIndexer.IndexerForFile(absPath); idx != nil {
+		if idx, prefix := s.multiIndexer.IndexerForFile(absPath); idx != nil {
+			if prefix != "" && graph.IsRepoWithdrawn(s.graph, prefix) {
+				return nil
+			}
 			return idx
 		}
 	}
 	if s.indexer != nil {
+		if p := s.indexer.RepoPrefix(); p != "" && graph.IsRepoWithdrawn(s.graph, p) {
+			return nil
+		}
 		if root := s.indexer.RootPath(); root != "" {
 			if _, ok := relativeWithinRoot(root, absPath); ok {
 				return s.indexer

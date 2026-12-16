@@ -70,13 +70,15 @@ func TestUntrackRepositoryPayloadKeepsInboundAndAnalysisOnDeleteAbort(t *testing
 	_, _, err = mi.UntrackRepoChecked(t.Context(), "b")
 	require.ErrorContains(t, err, "fixture provider payload delete refused")
 
-	assert.NotNil(t, store.GetNode(goProvider))
-	assert.NotNil(t, store.GetNode(npmProvider))
+	raw := store.Unfiltered()
+	assert.Nil(t, store.GetNode(goProvider), "withdrawn provider must stay excluded from unscoped reads while delete rollback is pending")
+	assert.NotNil(t, raw.GetNode(goProvider))
+	assert.NotNil(t, raw.GetNode(npmProvider))
 	assert.NotNil(t, historical.GetNode(historicalProvider))
 	assert.Equal(t, mtimesBefore, store.LoadFileMtimes("b"))
-	assert.ElementsMatch(t, goBefore, store.GetOutEdges(goCaller), "rollback must preserve exact resolved Go edges and parallels")
-	assert.ElementsMatch(t, npmBefore, store.GetOutEdges(npmCaller), "rollback must preserve exact resolved npm calls and parallels")
-	assert.ElementsMatch(t, importsBefore, store.GetOutEdges(npmFile), "rollback must preserve exact npm import evidence")
+	assert.ElementsMatch(t, goBefore, raw.GetOutEdges(goCaller), "rollback must preserve exact resolved Go edges and parallels")
+	assert.ElementsMatch(t, npmBefore, raw.GetOutEdges(npmCaller), "rollback must preserve exact resolved npm calls and parallels")
+	assert.ElementsMatch(t, importsBefore, raw.GetOutEdges(npmFile), "rollback must preserve exact npm import evidence")
 	assert.Equal(t, revision, store.AnalysisMutationRevision(), "rollback cannot publish a graph revision")
 	header, found, err := store.LoadActiveAnalysisHeader(77)
 	require.NoError(t, err)
@@ -253,12 +255,15 @@ func TestDrainCancelBeforeUntrackFinalizesParkedGoCalls(t *testing.T) {
 		"releaseRepositoryGraph must invoke the yielding base drain for >900 base rows")
 
 	// Partial drain shrank "b" without touching the consumer's Go call edge or
-	// the target node "b/lib.go::Hello".
-	remaining := f.store.GetRepoNodes("b")
+	// the target node "b/lib.go::Hello", while unscoped reads exclude "b".
+	raw := f.store.Unfiltered()
+	assert.Empty(t, f.store.GetRepoNodes("b"))
+	assert.Nil(t, f.store.GetNode("b/lib.go::Hello"))
+	remaining := raw.GetRepoNodes("b")
 	require.NotEmpty(t, remaining)
 	require.Less(t, len(remaining), extraNodes)
-	require.NotNil(t, f.store.GetNode("b/lib.go::Hello"))
-	require.Equal(t, "b/lib.go::Hello", goModuleLifecycleCall(t, f.store).To,
+	require.NotNil(t, raw.GetNode("b/lib.go::Hello"))
+	require.Equal(t, "b/lib.go::Hello", goModuleLifecycleCall(t, raw).To,
 		"canceling mid-drain must not alter or park consumer Go calls")
 
 	// Stop and restart like a daemon crash: the untrack journal entry cannot
@@ -380,9 +385,12 @@ func TestAutomaticCleanupSkipsBaseDrainWhenConfigKept(t *testing.T) {
 
 	require.Zero(t, drainChunks.Load(),
 		"automatic cleanup that keeps configuration must not pre-drain base rows")
-	require.Equal(t, nodesBefore, len(f.store.GetRepoNodes("auto-kept")),
+	raw := f.store.Unfiltered()
+	require.Empty(t, f.store.GetRepoNodes("auto-kept"),
+		"withdrawn repository must stay excluded from unscoped reads after purge abort")
+	require.Equal(t, nodesBefore, len(raw.GetRepoNodes("auto-kept")),
 		"all base nodes must remain intact when atomic purge rolls back")
-	require.Len(t, f.store.GetOutEdges(nodes[0].ID), 1,
+	require.Len(t, raw.GetOutEdges(nodes[0].ID), 1,
 		"outgoing base edges must remain intact when drain is skipped")
 	require.Equal(t, mtimesBefore, f.store.LoadFileMtimes("auto-kept"))
 }

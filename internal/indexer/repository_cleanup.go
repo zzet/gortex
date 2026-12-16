@@ -632,6 +632,7 @@ func (l *CheckoutLifecycle) finalizeRepositoryCleanupState(ctx context.Context, 
 	}
 	delete(l.repositoryOwners, identity.GraphID)
 	delete(l.repositoryClosing, identity.GraphID)
+	l.releaseRepositoryWithdrawnLocked(identity.GraphID)
 	if len(l.repositoryOwners) == 0 {
 		l.repositoryOwners = nil
 	}

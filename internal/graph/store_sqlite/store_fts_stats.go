@@ -247,14 +247,27 @@ func (s *Store) SymbolFTSGenerationRows(ctx context.Context, generation int64, m
 	if limit <= 0 {
 		limit = 1000
 	}
+	w := s.effectiveWithdrawnFor(generation)
 	var q string
 	var args []any
 	if match == "" {
 		// No MATCH: the sidecar's (view_gen, fts_rowid) range drives the read
 		// and each document is one rowid seek, so the cost is the
 		// generation's own documents wherever its rowids lie.
-		q = symbolFTSGenerationSeekSQL
-		args = []any{generation, afterRowID, limit + 1}
+		if w == nil {
+			q = symbolFTSGenerationSeekSQL
+			args = []any{generation, afterRowID, limit + 1}
+		} else {
+			notIn, wArgs := w.notInSQL("m.repo_prefix")
+			q = `SELECT m.fts_rowid, symbol_fts.node_id, symbol_fts.repo_prefix, symbol_fts.tokens, d.sz
+  FROM symbol_fts_rowid m
+  JOIN symbol_fts ON symbol_fts.rowid = m.fts_rowid
+  LEFT JOIN symbol_fts_docsize d ON d.id = m.fts_rowid
+ WHERE m.view_gen = ? AND m.fts_rowid > ? AND ` + notIn + `
+ ORDER BY m.fts_rowid LIMIT ?`
+			args = append([]any{generation, afterRowID}, wArgs...)
+			args = append(args, limit+1)
+		}
 	} else {
 		q = `SELECT symbol_fts.rowid, symbol_fts.node_id, symbol_fts.repo_prefix, symbol_fts.tokens, d.sz
   FROM symbol_fts
@@ -262,7 +275,11 @@ func (s *Store) SymbolFTSGenerationRows(ctx context.Context, generation int64, m
   LEFT JOIN symbol_fts_docsize d ON d.id = symbol_fts.rowid
  WHERE symbol_fts.rowid > ? AND symbol_fts MATCH ?`
 		args = []any{generation, afterRowID, match}
-		if span, ok, serr := s.symbolFTSGenerationSpan(ctx, generation); serr == nil && ok && span.dense() {
+		if w != nil {
+			notIn, wArgs := w.notInSQL("m.repo_prefix")
+			q += " AND " + notIn
+			args = append(args, wArgs...)
+		} else if span, ok, serr := s.symbolFTSGenerationSpan(ctx, generation); serr == nil && ok && span.dense() {
 			q += ` AND symbol_fts.rowid BETWEEN ? AND ?`
 			args = append(args, span.lo, span.hi)
 		}
@@ -740,6 +757,11 @@ func (s *Store) SymbolFTSViewGenerationRows(ctx context.Context, generations []i
 		}
 		q += ` AND symbol_fts.rowid BETWEEN ? AND ?`
 		args = append(args, lo, hi)
+	}
+	if w := s.effectiveWithdrawnFor(baseViewGeneration); w != nil {
+		notIn, wArgs := w.notInSQL("m.repo_prefix")
+		q += ` AND (m.view_gen != 0 OR ` + notIn + `)`
+		args = append(args, wArgs...)
 	}
 	q += ` ORDER BY symbol_fts.rowid`
 	cur, err := s.db.QueryContext(ctx, q, args...)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 )
@@ -211,6 +212,7 @@ func (l *CheckoutLifecycle) restoreRepositoryAdmissionLocked(identity store_sqli
 		// owner tuple again would let a delayed callback close a replacement
 		// registration that reused the prefix/graph ID after finalization.
 		if drain := l.repositoryClosing[owner.GraphID]; drain != nil {
+			l.ensureRepositoryWithdrawnLocked(owner.GraphID, owner.RepoPrefix)
 			return l.leases.CloseRepositoryRegistration(drain.Registration())
 		}
 	}
@@ -224,8 +226,15 @@ func (l *CheckoutLifecycle) restoreRepositoryAdmissionLocked(identity store_sqli
 		l.repositoryOwners = make(map[string]graphview.RepositoryOwner)
 	}
 	l.repositoryOwners[owner.GraphID] = owner
+	// Withdraw from unscoped store reads before closing serving admission so
+	// no window exists where scoped reads are refused while unscoped reads
+	// still observe the departing repository.
+	createdWithdrawal := l.ensureRepositoryWithdrawnLocked(owner.GraphID, owner.RepoPrefix)
 	drain, err := l.leases.CloseRepositoryRegistration(registration)
 	if err != nil {
+		if createdWithdrawal {
+			l.releaseRepositoryWithdrawnLocked(owner.GraphID)
+		}
 		return nil, err
 	}
 	if l.repositoryClosing == nil {
@@ -233,6 +242,59 @@ func (l *CheckoutLifecycle) restoreRepositoryAdmissionLocked(identity store_sqli
 	}
 	l.repositoryClosing[owner.GraphID] = drain
 	return drain, nil
+}
+
+func (l *CheckoutLifecycle) withdrawalTarget() any {
+	if l == nil {
+		return nil
+	}
+	if l.mi != nil && l.mi.graph != nil {
+		return l.mi.graph
+	}
+	return l.store
+}
+
+func (l *CheckoutLifecycle) ensureRepositoryWithdrawnLocked(graphID, prefix string) bool {
+	if graphID == "" || prefix == "" {
+		return false
+	}
+	if l.repositoryWithdrawn != nil && l.repositoryWithdrawn[graphID] != nil {
+		return false
+	}
+	target := l.withdrawalTarget()
+	if target == nil {
+		return false
+	}
+	if l.repositoryWithdrawn == nil {
+		l.repositoryWithdrawn = make(map[string]func())
+	}
+	l.repositoryWithdrawn[graphID] = graph.WithdrawRepoPrefix(target, prefix)
+	return true
+}
+
+func (l *CheckoutLifecycle) releaseRepositoryWithdrawnLocked(graphID string) {
+	if l.repositoryWithdrawn == nil {
+		return
+	}
+	if release := l.repositoryWithdrawn[graphID]; release != nil {
+		release()
+		delete(l.repositoryWithdrawn, graphID)
+	}
+	if len(l.repositoryWithdrawn) == 0 {
+		l.repositoryWithdrawn = nil
+	}
+}
+
+func (l *CheckoutLifecycle) releaseAllWithdrawnRepositories() {
+	l.repositoryAdmissionMu.Lock()
+	defer l.repositoryAdmissionMu.Unlock()
+	for graphID, release := range l.repositoryWithdrawn {
+		if release != nil {
+			release()
+		}
+		delete(l.repositoryWithdrawn, graphID)
+	}
+	l.repositoryWithdrawn = nil
 }
 
 // RepositoryAdmissionClosed is a registry-only early refusal for Track and

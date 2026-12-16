@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/pathkey"
@@ -83,6 +84,9 @@ func (s *Server) pendingTextFiles(ctx context.Context, resolved ResolvedScope, p
 			continue
 		}
 		prefix := owner.RepoPrefix()
+		if prefix != "" && graph.IsRepoWithdrawn(s.graph, prefix) {
+			continue
+		}
 		path := filepath.ToSlash(relative)
 		if prefix != "" {
 			path = prefix + "/" + path
