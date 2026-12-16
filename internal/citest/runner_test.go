@@ -380,6 +380,40 @@ func TestReadsSource(t *testing.T) {
 	}
 }
 
+func TestRunnerRetainsCLIDocAuditAcrossTestImport(t *testing.T) {
+	target := nativeTarget(t)
+	f := newFixture(t)
+	f.write("internal/agents/agentstest/harness.go", "package agentstest\n")
+	f.pkg("adapter", "func Value() int { return 42 }", "TestAdapter")
+	f.write("adapter/harness_test.go", "package adapter\nimport _ \"example.org/fixture/internal/agents/agentstest\"\n")
+	f.pkg("cmd/gortex", "import _ \"example.org/fixture/adapter\"\nfunc Value() int { return 42 }", "TestCLI")
+	f.write("cmd/gortex/counts_test.go", `package gortex
+import ("os"; "testing")
+func TestAdapterCount(t *testing.T) {
+	data, err := os.ReadFile("../../docs/agents.md")
+	if err != nil { t.Fatal(err) }
+	if string(data) != "1 adapter" { t.Fatal("incorrect adapter count") }
+}
+`)
+	f.write("docs/agents.md", "1 adapter")
+	f.base = f.commit()
+	f.write("docs/agents.md", "2 adapters")
+	m := f.planWith(f.change("internal/agents/agentstest/harness.go"), macOSLabel)
+	requireAffected(t, m)
+	if !slices.Contains(m.Matrix.Include, MatrixRow{target, restCLIBenchPartition}) || !slices.Contains(m.Packages[target], "example.org/fixture/adapter") {
+		t.Fatalf("mixed change lost the CLI audit or direct test consumer: %+v", m)
+	}
+	report, err := RunPartition(t.Context(), RunOptions{
+		Root: f.root, Partition: restCLIBenchPartition, SelectionFile: writeManifest(t, f, m), Target: target,
+		Windows: runtime.GOOS == "windows", Race: runtime.GOOS == "linux", Workers: 2, Env: fixtureEnv(), Output: io.Discard,
+	})
+	if !errors.Is(err, ErrTestsFailed) || !slices.ContainsFunc(report.Failures, func(e Evidence) bool {
+		return strings.Contains(e.Title, "cmd/gortex TestAdapterCount") && strings.Contains(e.Output, "incorrect adapter count")
+	}) {
+		t.Fatalf("lost the CLI documentation failure: %v, evidence: %+v", err, report.Failures)
+	}
+}
+
 func TestRunnerCorruptManifestFailsBeforeTestExecution(t *testing.T) {
 	f := newFixture(t)
 	m := f.plan(f.change("leaf/value.go"))

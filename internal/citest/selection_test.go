@@ -244,8 +244,52 @@ func TestSelectionProductionPathWinsOverTestPath(t *testing.T) {
 	}
 }
 
+func TestSelectionCLIAuditInputs(t *testing.T) {
+	f := newFixture(t)
+	f.pkg("cmd/gortex", "func Value() int { return 42 }", "TestCLI")
+	f.pkg("internal/agents/agentstest", "func Value() int { return 42 }", "TestHelper")
+	f.pkg("internal/agents/agentstest/nested", "func Value() int { return 42 }", "TestNested")
+	f.pkg("client", "import _ \"example.org/fixture/cmd/gortex\"\nfunc Value() int { return 42 }", "TestClient")
+	f.write("docs/agents.md", "adapter count\n")
+	f.write("docs/skills.md", "other adapters\n")
+	f.write("docs/cli.md", "ordinary guide\n")
+	f.base = f.commit()
+	const cli = "example.org/fixture/cmd/gortex"
+	const helper = "example.org/fixture/internal/agents/agentstest"
+	for _, tc := range []struct {
+		path string
+		want []string
+	}{
+		{"docs/agents.md", []string{cli}},
+		{"docs/skills.md", []string{cli}},
+		{"docs/cli.md", []string{}},
+		{"internal/agents/agentstest/value.go", []string{cli, helper}},
+		{"internal/agents/agentstest/value_test.go", []string{helper}},
+		{"internal/agents/agentstest/nested/value.go", []string{helper + "/nested"}},
+	} {
+		f.git("reset", "--hard", f.base)
+		m := f.plan(f.change(tc.path))
+		requireAffected(t, m)
+		for _, target := range m.Targets {
+			if got := m.Packages[target.Runner]; !slices.Equal(got, tc.want) || m.EmptyOK != (len(tc.want) == 0) {
+				t.Errorf("%s on %s: got %v, empty=%t, want %v", tc.path, target.Runner, got, m.EmptyOK, tc.want)
+			}
+		}
+	}
+}
+
+func TestSelectionMissingCLIAuditFallsBackToFull(t *testing.T) {
+	f := newFixture(t)
+	f.write("docs/agents.md", "adapter count\n")
+	m := f.plan(f.commit())
+	if m.Mode != "full" || m.EmptyOK || !strings.Contains(m.Reason, "docs/agents.md") {
+		t.Fatalf("missing CLI audit silently skipped: %+v", m)
+	}
+}
+
 func TestSelectionSourceAuditsCannotMaskMacOSOnlyPackages(t *testing.T) {
 	f := newFixture(t)
+	f.pkg("cmd/gortex", "func Value() int { return 42 }", "TestCLI")
 	f.pkg("internal/graph", "func Value() int { return 42 }", "TestGraphAudit")
 	f.pkg("internal/daemon", "func Value() int { return 42 }", "TestLogAudit")
 	f.write("arm/value_arm64.go", "package arm\n")
@@ -256,6 +300,13 @@ func TestSelectionSourceAuditsCannotMaskMacOSOnlyPackages(t *testing.T) {
 	requireAffected(t, m)
 	if !m.MacOS.Selected || !slices.Equal(m.Matrix.Include, []MatrixRow{{"macos-latest", "rest"}}) || !slices.Contains(m.Packages["macos-latest"], "example.org/fixture/client") {
 		t.Fatalf("source audits displaced the only runnable consumer: %+v", m)
+	}
+	f.write("docs/skills.md", "other adapters\n")
+	mixed := f.plan(f.commit())
+	requireAffected(t, mixed)
+	want := []MatrixRow{{"macos-latest", "rest"}, {"macos-latest", restCLIBenchPartition}}
+	if !mixed.MacOS.Selected || !slices.Equal(mixed.Matrix.Include, want) || !slices.Contains(mixed.Packages["macos-latest"], "example.org/fixture/client") {
+		t.Fatalf("CLI audit displaced the only runnable consumer: %+v", mixed)
 	}
 }
 

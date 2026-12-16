@@ -417,13 +417,29 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 
 var specialDirective = regexp.MustCompile(`(?m)^//(?:go:generate|go:embed| Code generated.*DO NOT EDIT)`)
 
+// Match the files read by TestDocsAdapterCountMatchesRegistry and
+// TestDoctorProbesEveryAdapterThatExposesInspect. The root README already
+// requires full testing. The doctor scan visits one directory per adapter.
+func cliAuditInput(name string) bool {
+	switch name {
+	case "docs/agents.md", "docs/skills.md":
+		return true
+	}
+	rel, ok := strings.CutPrefix(name, "internal/agents/")
+	return ok && strings.Count(rel, "/") == 1 && strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, "_test.go")
+}
+
 func (g Graph) Select(root string, changes []Change) (map[string][]string, error) {
 	selected := set{}
+	var cliInput string
 	for _, change := range changes {
 		if err := ordinaryChange(change); err != nil {
 			return nil, err
 		}
 		path := change.Paths[0]
+		if cliInput == "" && cliAuditInput(path) {
+			cliInput = path
+		}
 		if ordinaryDocumentationPath(path) {
 			if err := g.validateDocumentation(root, path); err != nil {
 				return nil, err
@@ -464,18 +480,27 @@ func (g Graph) Select(root string, changes []Change) (map[string][]string, error
 			selected.add(consumer)
 		}
 	}
-	// The graph and daemon tests scan repository sources without importing
-	// them. Keep those audits when cutting test edges, but never let an audit
-	// create a job on an otherwise empty target: that would mask the rescue
-	// of packages whose only supported target is macOS.
+	// Repository-wide source audits can lose coverage at a test boundary.
+	// The CLI reads specific files directly, even on a docs-only change.
 	var audits []string
 	if len(selected) > len(production) {
 		audits = []string{g.Module + "/internal/graph", g.Module + "/internal/daemon"}
 	}
+	if cliInput != "" {
+		cli := g.Module + cliPackageSuffix
+		for target, names := range g.Census {
+			if _, ok := slices.BinarySearch(names, cli); !ok {
+				return nil, fmt.Errorf("missing CLI audit package on %s for %s", target, cliInput)
+			}
+		}
+		audits = append(audits, cli)
+	}
 	byTarget := make(map[string][]string, len(g.Census))
 	for target, names := range g.Census {
 		out := []string{}
-		includeAudits := len(audits) > 0 && slices.ContainsFunc(names, selected.has)
+		// With Go changes, an audit on an otherwise empty target could
+		// mask the rescue of packages that only build on macOS.
+		includeAudits := len(audits) > 0 && (len(selected) == 0 || slices.ContainsFunc(names, selected.has))
 		for _, name := range names {
 			if selected.has(name) || includeAudits && slices.Contains(audits, name) {
 				out = append(out, name)
