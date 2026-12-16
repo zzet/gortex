@@ -179,7 +179,7 @@ func TestCheckoutMutationRefusalByteHandoffSuccessClears(t *testing.T) {
 	if writeErr := os.WriteFile(filepath.Join(f.worktree, "helper.go"), original, 0o644); writeErr != nil {
 		t.Fatal(writeErr)
 	}
-	lease, admissionErr := l.BeginCheckoutByteHandoff(t.Context(), f.checkoutID, f.worktree, byteFixtureIncarnation(t, f))
+	lease, admissionErr := l.BeginCheckoutPhysicalMutation(t.Context(), f.checkoutID, f.worktree, byteFixtureIncarnation(t, f))
 	if admissionErr != nil {
 		t.Fatal(admissionErr)
 	}
