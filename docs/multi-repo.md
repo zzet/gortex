@@ -231,6 +231,16 @@ Launchers capture crashes and other output in `daemon.stderr.log`, in the same
 directory. Existing Unix and Windows installs that inherit `daemon.log` handles
 are redirected there automatically when rotation is enabled; no reinstall is
 needed for those installs.
+
+If a daemon disappears without a panic, check `daemon.stderr.log` for a
+`[gortex launcher] daemon exited` line matching its PID. A launcher that is
+still running (for example, an MCP client) records the exit code, signal when
+available, and on Windows the hexadecimal process status. An exit code alone
+does not identify who stopped the process. A short-lived launcher such as
+`daemon start --detach` normally exits first. On the next start the daemon
+warns if it finds runtime state left by a process known to be gone. The state
+update time is not the time of death.
+
 New Windows Task Scheduler logon tasks explicitly enable log capture: rotating
 JSON goes to `daemon.log`, and raw stdout/stderr and Go runtime panic output go
 to `daemon.stderr.log`. Reinstall an existing scheduled task with

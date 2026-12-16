@@ -206,6 +206,23 @@ func facadePublicCapabilitySchema(
 		putPath(path, facadePublicValueSchema(facadeSchemaPlaceholder(field, legacyProperties[field]), legacyProperties[field]))
 		addLegacyPath(field, path)
 	}
+	if (spec.Facade == "read" && spec.Operation == "file") || (spec.Facade == "search" && spec.Operation == "text") {
+		putPath(facadePublicPath{container: "output", field: "format"}, map[string]any{
+			"type":        "string",
+			"enum":        []string{"json", "text", "gcx", "toon"},
+			"description": "Output format: text (line-addressable default for coding agents), json, gcx, or toon.",
+		})
+		if spec.Facade == "search" && spec.Operation == "text" {
+			putPath(facadePublicPath{container: "output", field: "max_bytes"}, map[string]any{
+				"type":        "number",
+				"description": "Cap response size in bytes; 0 disables the display byte cap.",
+			})
+		}
+		putPath(facadePublicPath{container: "output", field: "max_tokens"}, map[string]any{
+			"type":        "number",
+			"description": tokenBudgetParamDescription,
+		})
+	}
 
 	markRequired := func(path facadePublicPath) {
 		if path.container == "" {

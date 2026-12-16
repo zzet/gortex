@@ -1019,6 +1019,10 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite schema: %w", err)
 	}
+	if err := ensureBareOwnerTargetIntent(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite bare owner journal: %w", err)
+	}
 	// Add the promoted node columns to databases created before they
 	// existed (CREATE TABLE IF NOT EXISTS won't alter an existing table).
 	// Must run before prepare(), whose node INSERT references the promoted
