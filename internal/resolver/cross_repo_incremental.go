@@ -188,18 +188,20 @@ func (cr *CrossRepoResolver) resolveMutationFrontiersBounded(resolutionFiles, ed
 				frontierSet[fp] = struct{}{}
 			}
 		}
-		if flushed, ok := cr.placeholderSrcIdx.flushMatchingDirectApplied(
+		flushed, ok := cr.placeholderSrcIdx.flushMatchingDirectApplied(
 			cr.graph,
 			func(rp graph.PlaceholderRepoint) bool {
 				_, ok := frontierSet[rp.FilePath]
 				return ok
 			},
 			cr.passReindexMaxWait,
-		); !ok {
+		)
+		if flushed > 0 {
+			stats.mutated = true
+		}
+		if !ok {
 			stats.WriteRefused = true
 			return stats, admission
-		} else if flushed > 0 {
-			stats.mutated = true
 		}
 	}
 

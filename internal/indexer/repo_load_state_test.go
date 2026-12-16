@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,7 +17,9 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/reach"
+	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/search"
 )
 
@@ -695,4 +698,214 @@ func TestResolveRecoveredRepoGuardsPublicationAndInvalidatesReach(t *testing.T) 
 	d1, _, _, hit, _ = reach.LookupCached(g, "provider/lib.go::SharedProviderFunc")
 	assert.True(t, hit, "no-op ResolveRecoveredRepo must not invalidate cached reach records")
 	assert.ElementsMatch(t, []string{"provider/lib.go::LocalCaller", "recovered/main.go::RecoveredCaller"}, reachIDs(d1))
+}
+
+type partialRefusingMemoryStore struct {
+	*graph.Graph
+	mu         sync.Mutex
+	refuseFunc func(call int, batch []graph.EdgeReindex) bool
+	calls      int
+	refused    int
+}
+
+func (s *partialRefusingMemoryStore) ReindexEdges(batch []graph.EdgeReindex) {
+	s.ReindexEdgesApplied(batch)
+}
+
+func (s *partialRefusingMemoryStore) ReindexEdgesApplied(batch []graph.EdgeReindex) bool {
+	return s.ReindexEdgesTryApplied(batch, 0)
+}
+
+func (s *partialRefusingMemoryStore) ReindexEdgesTryApplied(batch []graph.EdgeReindex, _ time.Duration) bool {
+	s.mu.Lock()
+	s.calls++
+	call := s.calls
+	refuse := s.refuseFunc != nil && s.refuseFunc(call, batch)
+	if refuse {
+		s.refused++
+		s.mu.Unlock()
+		return false
+	}
+	s.mu.Unlock()
+	s.Graph.ReindexEdges(batch)
+	return true
+}
+
+// ResolveRecoveredRepo must invalidate cached reachability records whenever a
+// pass commits partial writes before a later write refusal — both for deferred
+// placeholder repoints (first batch commits, next refused) and for npm restubs
+// (caller restub commits, import update refused).
+func TestResolveRecoveredRepoInvalidatesReachOnPartialWriteRefusal(t *testing.T) {
+	t.Run("deferred repoint partial batch refusal invalidates reach", func(t *testing.T) {
+		base := graph.New()
+		store := &partialRefusingMemoryStore{Graph: base}
+		cm, err := config.NewConfigManager("")
+		require.NoError(t, err)
+		mi := NewMultiIndexer(store, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+		t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+		t.Cleanup(func() { reach.AwaitFrontierReads(context.Background()) })
+
+		recoveredDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(recoveredDir, "main.go"),
+			[]byte("package recovered\nfunc Sink() {}\n"), 0o644))
+		_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: recoveredDir, Name: "recovered", Workspace: "shared"})
+		require.NoError(t, err)
+
+		const (
+			file  = "recovered/main.go"
+			total = 260 // > placeholderSourceReindexBatchSize (256) so flush spans 2 batches
+		)
+		repoints := make([]graph.PlaceholderRepoint, 0, total)
+		for i := range total {
+			oldFrom := fmt.Sprintf("unresolved::sym%d", i)
+			newFrom := fmt.Sprintf("recovered/main.go::Sym%d", i)
+			base.AddNode(&graph.Node{
+				ID:         newFrom,
+				Kind:       graph.KindFunction,
+				Name:       fmt.Sprintf("Sym%d", i),
+				FilePath:   file,
+				RepoPrefix: "recovered",
+			})
+			base.AddEdge(&graph.Edge{
+				From:     oldFrom,
+				To:       file + "::Sink",
+				Kind:     graph.EdgeValueFlow,
+				FilePath: file,
+				Line:     i + 10,
+			})
+			repoints = append(repoints, graph.PlaceholderRepoint{
+				OldFrom:    oldFrom,
+				FilePath:   file,
+				Line:       i + 10,
+				NewFrom:    newFrom,
+				RepoPrefix: "recovered",
+			})
+		}
+		mi.savePendingCrossRepoRepoints(resolver.CrossRepoRetryState{Repoints: repoints}, resolver.RetryBridgeSaveMeta{})
+
+		reach.BuildIndex(store)
+		d1, _, _, hit, _ := reach.LookupCached(store, file+"::Sink")
+		require.True(t, hit, "fixture must start from a cached reach record")
+		require.Empty(t, d1, "placeholder sources are not function nodes in reach tiers")
+
+		// Accept repoint batch 1 (256 rows), refuse repoint batch 2 (4 rows).
+		repointCalls := 0
+		store.refuseFunc = func(_ int, batch []graph.EdgeReindex) bool {
+			if len(batch) > 0 && batch[0].OldFrom != "" {
+				repointCalls++
+				return repointCalls == 2
+			}
+			return false
+		}
+
+		require.NoError(t, mi.ResolveRecoveredRepo(t.Context(), "recovered"))
+		assert.Equal(t, 1, store.refused, "second repoint batch must have been refused")
+
+		_, _, _, hit, _ = reach.LookupCached(store, file+"::Sink")
+		assert.False(t, hit, "committed first repoint batch must invalidate cached reach records despite second-batch refusal")
+
+		d1, _, _, hit, truncated := reach.LookupContext(t.Context(), store, file+"::Sink")
+		require.True(t, hit)
+		require.False(t, truncated)
+		assert.Contains(t, reachIDs(d1), "recovered/main.go::Sym0",
+			"fresh reach lookup must observe the committed first repoint batch")
+	})
+
+	t.Run("npm restub committed before import refusal invalidates reach", func(t *testing.T) {
+		base := graph.New()
+		store := &partialRefusingMemoryStore{Graph: base}
+		reg := newTestRegistry()
+		reg.Register(languages.NewTypeScriptExtractor())
+		cm, err := config.NewConfigManager("")
+		require.NoError(t, err)
+		mi := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+		t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+		t.Cleanup(func() { reach.AwaitFrontierReads(context.Background()) })
+
+		oldLibDir := t.TempDir()
+		newLibDir := t.TempDir()
+		appDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(oldLibDir, "package.json"), []byte(`{"name":"p","exports":"./index.ts"}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(oldLibDir, "index.ts"), []byte("export function f() { return 1; }\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(newLibDir, "package.json"), []byte(`{"name":"p","exports":"./index.ts"}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(newLibDir, "index.ts"), []byte("export function f() { return 2; }\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(appDir, "package.json"), []byte(`{"name":"app","dependencies":{"p":"^1"}}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(appDir, "app.ts"),
+			[]byte("import { f } from 'p';\nexport function run() { return f(); }\n"), 0o644))
+
+		// Track oldlib in an allowed fallback workspace ("fallback"), then app
+		// in "shared" with cross_workspace_deps so app binds to oldlib/index.ts::f.
+		_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: oldLibDir, Name: "oldlib", Workspace: "fallback"})
+		require.NoError(t, err)
+		appEntry := config.RepoEntry{
+			Path:      appDir,
+			Name:      "app",
+			Workspace: "shared",
+			CrossWorkspaceDeps: []config.CrossWorkspaceDep{
+				{Workspace: "fallback", Modules: []string{"p"}, Mode: "read-only"},
+			},
+		}
+		require.NoError(t, mi.configMgr.Global().AddRepo(appEntry))
+		_, err = mi.TrackRepoCtx(t.Context(), appEntry)
+		require.NoError(t, err)
+		// Run cross-repo resolve so app/app.ts binds its import + call to oldlib.
+		mi.runCrossRepoResolveFiles([]string{"app/app.ts"})
+
+		// Confirm app/app.ts::run calls oldlib/index.ts::f before newlib arrives.
+		reach.BuildIndex(store)
+		d1, _, _, hit, _ := reach.LookupCached(store, "oldlib/index.ts::f")
+		require.True(t, hit)
+		require.Equal(t, []string{"app/app.ts::run"}, reachIDs(d1))
+
+		// Track higher-priority same-workspace newlib while refusing app's
+		// restub during TrackRepoCtx (simulating contention during recovery load)
+		// so app/app.ts stays bound to oldlib until ResolveRecoveredRepo runs.
+		store.refuseFunc = func(_ int, batch []graph.EdgeReindex) bool {
+			for _, ri := range batch {
+				if ri.Edge != nil && ri.Edge.FilePath == "app/app.ts" {
+					return true
+				}
+			}
+			return false
+		}
+		_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: newLibDir, Name: "newlib", Workspace: "shared"})
+		store.refuseFunc = nil
+		store.mu.Lock()
+		store.refused = 0
+		store.mu.Unlock()
+		require.NoError(t, err)
+
+		// Refresh reach cache right before ResolveRecoveredRepo runs.
+		reach.BuildIndex(store)
+		d1, _, _, hit, _ = reach.LookupCached(store, "oldlib/index.ts::f")
+		require.True(t, hit)
+		require.Equal(t, []string{"app/app.ts::run"}, reachIDs(d1))
+
+		// Accept caller restub (EdgeCalls -> unresolved::f), refuse import update (EdgeImports -> newlib).
+		var restubAccepted bool
+		store.refuseFunc = func(_ int, batch []graph.EdgeReindex) bool {
+			for _, ri := range batch {
+				if ri.Edge != nil && ri.Edge.Kind == graph.EdgeCalls && graph.IsUnresolvedTarget(ri.Edge.To) {
+					restubAccepted = true
+					return false
+				}
+				if ri.Edge != nil && ri.Edge.Kind == graph.EdgeImports && ri.Edge.Meta[resolver.NpmImportSpecifierMeta] != nil {
+					return true
+				}
+			}
+			return false
+		}
+
+		require.NoError(t, mi.ResolveRecoveredRepo(t.Context(), "newlib"))
+		require.True(t, restubAccepted, "caller restub write must have committed")
+		assert.Equal(t, 1, store.refused, "npm import-edge update must have been refused")
+
+		_, _, _, hit, _ = reach.LookupCached(store, "oldlib/index.ts::f")
+		assert.False(t, hit, "committed caller restub must invalidate cached reach records despite refused import update")
+
+		d1, _, _, hit, truncated := reach.LookupContext(t.Context(), store, "oldlib/index.ts::f")
+		require.True(t, hit)
+		require.False(t, truncated)
+		assert.Empty(t, reachIDs(d1), "oldlib/index.ts::f must no longer report restubbed app/app.ts::run as a caller")
+	})
 }

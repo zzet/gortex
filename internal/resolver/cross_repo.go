@@ -1424,6 +1424,9 @@ func (cr *CrossRepoResolver) resolveScopedLocked(edges []*graph.Edge) *CrossRepo
 			stats.Unresolved += len(pending)
 			return stats
 		}
+		if len(importReindexBatch) > 0 {
+			stats.mutated = true
+		}
 		stats.Resolved += phase1Stats.Resolved
 		stats.Unresolved += phase1Stats.Unresolved
 		stats.CrossRepoEdges += phase1Stats.CrossRepoEdges
@@ -1469,6 +1472,9 @@ func (cr *CrossRepoResolver) resolveScopedLocked(edges []*graph.Edge) *CrossRepo
 			stats.WriteRefused = true
 			stats.Unresolved += len(restPending)
 			return stats
+		}
+		if len(restReindexBatch) > 0 {
+			stats.mutated = true
 		}
 		stats.Resolved += phase2Stats.Resolved
 		stats.Unresolved += phase2Stats.Unresolved
