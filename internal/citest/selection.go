@@ -237,8 +237,14 @@ type Graph struct {
 	Census        map[string][]string
 	reverse       map[string]set
 	owners        map[string]set
-	packageDirs   set
-	documentation set
+	packageDirs   map[string]packageDirectory
+	builds        int
+	documentation map[string]string // verified path to owning package; empty for unowned docs
+}
+
+type packageDirectory struct {
+	owner  string // empty if different import paths mapped to this directory
+	builds int
 }
 type goPackage struct {
 	ImportPath, Dir                                                                                                               string
@@ -247,6 +253,7 @@ type goPackage struct {
 	Error                                                                                                                         json.RawMessage
 	DepsErrors                                                                                                                    []json.RawMessage
 	Imports, TestImports, XTestImports, GoFiles, CgoFiles, TestGoFiles, XTestGoFiles, EmbedFiles, TestEmbedFiles, XTestEmbedFiles []string
+	TestEmbedPatterns, XTestEmbedPatterns                                                                                         []string
 }
 
 func decodePackages(text string) ([]goPackage, error) {
@@ -321,7 +328,7 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 	if module == "" || strings.Contains(module, "\n") {
 		return g, fmt.Errorf("ambiguous module identity")
 	}
-	g = Graph{Module: module, Census: map[string][]string{}, reverse: map[string]set{}, owners: map[string]set{}, packageDirs: set{}}
+	g = Graph{Module: module, Census: map[string][]string{}, reverse: map[string]set{}, owners: map[string]set{}, packageDirs: map[string]packageDirectory{}}
 	root, err := filepath.Abs(p.Root)
 	if err != nil {
 		return g, err
@@ -367,6 +374,7 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 					addEdge(g.reverse, dep, row.ImportPath)
 				}
 			}
+			g.builds++
 			census := set{}
 			for _, row := range rows {
 				if row.Module == nil || !row.Module.Main || census.has(row.ImportPath) {
@@ -381,7 +389,15 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 				if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 					return g, fmt.Errorf("package outside checkout")
 				}
-				g.packageDirs.add(filepath.ToSlash(relative))
+				key := filepath.ToSlash(relative)
+				pkg := g.packageDirs[key]
+				if pkg.builds == 0 {
+					pkg.owner = row.ImportPath
+				} else if pkg.owner != row.ImportPath {
+					pkg.owner = ""
+				}
+				pkg.builds++
+				g.packageDirs[key] = pkg
 				own := func(files []string, owner string) {
 					for _, file := range files {
 						addEdge(g.owners, filepath.ToSlash(filepath.Join(relative, file)), owner)
@@ -390,6 +406,9 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 				own(row.EmbedFiles, "<embed>")
 				own(row.TestEmbedFiles, "<embed>")
 				own(row.XTestEmbedFiles, "<embed>")
+				if row.testEmbedsReadme() {
+					own([]string{"README.md"}, "<embed>")
+				}
 				own(row.GoFiles, row.ImportPath)
 				own(row.CgoFiles, row.ImportPath)
 				own(row.CgoFiles, "<cgo>")
@@ -422,6 +441,9 @@ func (g Graph) Select(root string, changes []Change) ([]string, error) {
 		if ordinaryDocumentationPath(path) {
 			if err := g.validateDocumentation(root, path); err != nil {
 				return nil, err
+			}
+			if owner := g.documentation[path]; owner != "" {
+				selected.add(owner)
 			}
 			continue
 		}
@@ -493,7 +515,7 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 			var g Graph
 			g, err = p.Discover(ctx)
 			if err == nil {
-				g.documentation, err = p.documentationInputs(ctx, event.Head, changes)
+				g.documentation, err = p.documentationInputs(ctx, event.Head, changes, g)
 			}
 			if err == nil {
 				var selected []string
@@ -518,6 +540,12 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 						}
 						m.Matrix = policy.SelectedMatrix(m.Module, m.Packages)
 						m.Reason = "changed packages and transitive reverse test/import dependents"
+						for _, change := range changes {
+							name := change.Paths[0]
+							if owner := g.documentation[name]; owner != "" {
+								m.Reason += fmt.Sprintf("; %s owned by %s", name, owner)
+							}
+						}
 						if m.EmptyOK {
 							m.Reason = "only verified ordinary documentation or no changed files; explicit empty package selection"
 						}
