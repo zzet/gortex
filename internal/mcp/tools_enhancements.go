@@ -5553,7 +5553,7 @@ func (s *Server) handleCheckContracts(ctx context.Context, req mcp.CallToolReque
 		}
 		// Before the orphan block, which the Stop hook renders from.
 		if n := ignoredProviders + ignoredConsumers; n > 0 {
-			fmt.Fprintf(&b, "ignored orphans: %d (.gortex/contracts-ignore.yaml)\n", n)
+			fmt.Fprintf(&b, "ignored orphans: %d (contracts.ignore in .gortex.yaml)\n", n)
 		}
 		fmt.Fprintf(&b, "orphan providers: %d\n", len(result.OrphanProviders))
 		for _, o := range result.OrphanProviders {
@@ -5658,7 +5658,7 @@ func (s *Server) handleValidateContracts(ctx context.Context, req mcp.CallToolRe
 		fmt.Fprintf(&b, "issues: %d (breaking=%d warning=%d info=%d)\n",
 			summary["total"], summary["breaking"], summary["warning"], summary["info"])
 		if ignoredCount > 0 {
-			fmt.Fprintf(&b, "ignored orphans: %d (.gortex/contracts-ignore.yaml)\n", ignoredCount)
+			fmt.Fprintf(&b, "ignored orphans: %d (contracts.ignore in .gortex.yaml)\n", ignoredCount)
 		}
 		for _, is := range issues {
 			field := is.Field

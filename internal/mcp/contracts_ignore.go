@@ -1,21 +1,22 @@
 package mcp
 
 import (
-	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/contracts"
 )
 
-// contractOrphanIgnorer returns a check for whether a contract ID is listed in
-// the `.gortex/contracts-ignore.yaml` of the repository that owns it, so one
-// repo's list never hides another repo's orphans. Each repo's file is read at
-// most once per returned check, and afresh on the next request.
+// contractOrphanIgnorer returns a check for whether a contract ID is listed
+// under `contracts.ignore` in the .gortex.yaml of the repository that owns
+// it, so one repo's list never hides another repo's orphans. Lists come from
+// the config manager, which `gortex daemon reload` refreshes; each repo's list
+// is compiled at most once per returned check. Without a config manager
+// nothing is hidden.
 func (s *Server) contractOrphanIgnorer() func(repoPrefix, id string) bool {
 	lists := map[string]*contracts.IgnoreList{}
 	return func(repoPrefix, id string) bool {
 		l, seen := lists[repoPrefix]
 		if !seen {
-			if root := s.repoRootFor(repoPrefix); root != "" {
-				l = contracts.NewIgnoreList(config.LoadContractsIgnore(root))
+			if s.configManager != nil {
+				l = contracts.NewIgnoreList(s.configManager.GetRepoConfig(repoPrefix).Contracts.Ignore)
 			}
 			lists[repoPrefix] = l
 		}

@@ -30,22 +30,22 @@ An HTTP consumer targeting an external third-party host (a concrete public hostn
 
 ### Ignoring expected orphans
 
-Some orphans are expected, such as a call to a third-party API whose host arrives as a parameter, so Gortex can't tell it apart from a workspace service. List them per repository, by contract ID:
+Some orphans are expected, such as a call to a third-party API whose host arrives as a parameter, so Gortex can't tell it apart from a workspace service. List them by contract ID under `contracts.ignore` in the repository's own `.gortex.yaml`:
 
 ```yaml
-# .gortex/contracts-ignore.yaml  — commit this file to share it with the team
-ignore:
-  - "http::GET::/v1/orders"
-  - "http::*::/v2/**"
-  - "env::OPTIONAL_*"
+# .gortex.yaml at the repository root
+contracts:
+  ignore:
+    - "http::GET::/v1/orders"
+    - "http::*::/v2/**"
+    - "env::OPTIONAL_*"
 ```
 
 - A matching contract is left out of the orphan lists of `contracts check` and of the `orphan_consumer` / `orphan_provider` issues of `contracts validate`, so the Stop hook stops repeating it. It is still listed by `contracts list` and still pairs when a counterpart exists.
 - Each response reports how many orphans it hid, as `ignored` in its summary.
-- Globs match the whole ID: `*` and `?` stay within one `/` segment, `**` matches across segments.
+- Globs match the whole ID: `*` and `?` stay within one `/` segment, `**` matches across segments. An entry that can't be compiled is skipped.
 - A repository's list only applies to its own contracts.
-- The file is read on each request, so edits apply without a re-index. A missing or malformed file hides nothing.
-- If your `.gitignore` has `.gortex/`, change it to `.gortex/*` and add `!.gortex/contracts-ignore.yaml`: git can't re-include a file inside an ignored directory.
+- The list is read through the daemon's per-repository config, so `gortex daemon reload` applies an edit without a re-index. A missing key hides nothing; a malformed `.gortex.yaml` keeps its last good parse, as for every other key.
 
 ## Temporal edge taxonomy
 

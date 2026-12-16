@@ -23,6 +23,7 @@ Every file is parsed on top of the compiled-in defaults: omitting a key keeps it
 - [`index`](#index), except `index.grammars`, `index.extractor_plugins` and `index.fallback_chunkers`, which are daemon-only (see below)
 - [`watch`](#watch)
 - [`review`](#review)
+- [`contracts`](#contracts)
 - `mcp.tools` (deny entries and narrowing only), [`mcp.smart_context`](#mcp)
 - `semantic.skip_embed`, `semantic.skip_search`
 - `search.index_prose`
@@ -65,7 +66,7 @@ A tracked repository's `.gortex.yaml` goes through the same filter, but most of 
 
 ## Applying changes
 
-`gortex daemon reload` re-reads `~/.gortex/config.yaml` and every tracked repository's `.gortex.yaml`, pushes the refreshed `exclude` / `include` lists into each repository's live indexer, and re-evaluates workspace/project slugs. It also adds and removes tracked repositories to match `repos` in `~/.gortex/config.yaml`. Guard rules are read from the reloaded config on the next `check_guards` call, and the per-repository `review`, `mcp.tools` and `mcp.smart_context` settings take effect on the next tool call, because they are read through the config manager on every call. Other repository keys (`index.*`, `watch.*`) are not pushed into running indexers or watchers; run `gortex daemon restart` to apply them.
+`gortex daemon reload` re-reads `~/.gortex/config.yaml` and every tracked repository's `.gortex.yaml`, pushes the refreshed `exclude` / `include` lists into each repository's live indexer, and re-evaluates workspace/project slugs. It also adds and removes tracked repositories to match `repos` in `~/.gortex/config.yaml`. Guard rules are read from the reloaded config on the next `check_guards` call, and the per-repository `review`, `contracts`, `mcp.tools` and `mcp.smart_context` settings take effect on the next tool call, because they are read through the config manager on every call. Other repository keys (`index.*`, `watch.*`) are not pushed into running indexers or watchers; run `gortex daemon restart` to apply them.
 
 `gortex config exclude add` / `remove` trigger a reload automatically after writing the file.
 
@@ -612,6 +613,16 @@ When the daemon spends CPU on contract analysis of linked git worktrees. Daemon 
 | `contract_analysis.linked_policy` | `string` | `idle` | `idle`, `throttled` or `eager`. Env: `GORTEX_CONTRACT_LINKED_POLICY`. |
 | `contract_analysis.linked_idle_window` | `string` | `""` (built-in `5s`) | Go duration the daemon must be idle before a linked job starts under `idle`. |
 | `contract_analysis.linked_throttle_interval` | `string` | `""` (built-in `30s`) | Minimum Go duration between starts of one worktree's job under `throttled`. |
+
+---
+
+## `contracts`
+
+Per-repository contract settings, read from each tracked repository's own `.gortex.yaml`. See [contracts.md](contracts.md#ignoring-expected-orphans).
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `contracts.ignore` | `[]string` | `[]` | Contract-ID globs whose orphans `contracts check` and `contracts validate` leave out, for this repository's contracts only. Each response reports the number hidden as `ignored`. `*` and `?` stay within one `/` segment, `**` crosses segments; an entry that can't be compiled is skipped. |
 
 ---
 

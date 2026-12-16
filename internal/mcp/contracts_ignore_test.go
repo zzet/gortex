@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
@@ -27,9 +28,8 @@ func TestContractsIgnore_HidesOwnRepoOrphansOnly(t *testing.T) {
 	root := t.TempDir()
 	alpha := setupRepoWithHTTPProvider(t, root, "alpha-svc")
 	beta := setupRepoWithHTTPProvider(t, root, "beta-svc")
-	require.NoError(t, os.MkdirAll(filepath.Join(alpha, ".gortex"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(alpha, ".gortex", "contracts-ignore.yaml"),
-		[]byte("ignore:\n  - \"http::GET::/api/*\"\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(alpha, ".gortex.yaml"),
+		[]byte("contracts:\n  ignore:\n    - \"http::GET::/api/*\"\n"), 0o644))
 
 	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
 	gc := &config.GlobalConfig{Repos: []config.RepoEntry{
@@ -110,4 +110,36 @@ func TestContractsIgnore_HidesOwnRepoOrphansOnly(t *testing.T) {
 	res, err = srv.handleContracts(context.Background(), req)
 	require.NoError(t, err)
 	assert.Contains(t, extractTextFromContent(t, res.Content), "ignored orphans: 1 ")
+
+	// An edit applies after a config reload, with no re-index.
+	require.NoError(t, os.WriteFile(filepath.Join(alpha, ".gortex.yaml"), []byte("contracts: {}\n"), 0o644))
+	require.NoError(t, cm.Reload())
+	call("check", &check)
+	assert.Equal(t, 0, check.Summary["ignored"])
+}
+
+// Without a config manager there is no list to read: nothing is hidden and
+// the check still runs.
+func TestContractsIgnore_NoConfigManagerHidesNothing(t *testing.T) {
+	s := newInspectionsTestServer(t)
+	require.Nil(t, s.configManager)
+	reg := contracts.NewRegistry()
+	reg.Add(contracts.Contract{
+		ID: "http::GET::/orphan", Type: contracts.ContractType("http"),
+		Role: contracts.RoleProvider, FilePath: "p/handler.go", SymbolID: "p/handler.go::Orphan",
+	})
+	s.contractRegistry = reg
+
+	req := mcplib.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"action": "check"}
+	res, err := s.handleContracts(context.Background(), req)
+	require.NoError(t, err)
+	require.False(t, res.IsError)
+	var check struct {
+		OrphanProviders []any          `json:"orphan_providers"`
+		Summary         map[string]int `json:"summary"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(extractTextFromContent(t, res.Content)), &check))
+	assert.Len(t, check.OrphanProviders, 1)
+	assert.Equal(t, 0, check.Summary["ignored"])
 }

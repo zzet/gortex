@@ -6,7 +6,7 @@ import (
 )
 
 // IgnoreList matches contract IDs against the globs of one repository's
-// `.gortex/contracts-ignore.yaml`. It only decides which orphans go
+// `contracts.ignore` in its .gortex.yaml. It only decides which orphans go
 // unreported; extraction, matching and edges never consult it. A nil list
 // matches nothing.
 type IgnoreList struct {

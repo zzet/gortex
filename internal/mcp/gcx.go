@@ -1430,7 +1430,7 @@ func encodeContractsList(rows []contracts.Contract, total int, extraMeta ...stri
 
 // encodeContractsCheck emits three sections: matched pairs, orphan
 // providers, orphan consumers. Orphan sections reuse contractFields and
-// carry the number of orphans hidden by contracts-ignore.yaml as `ignored`.
+// carry the number of orphans hidden by contracts.ignore as `ignored`.
 func encodeContractsCheck(result contracts.MatchResult, ignoredProviders, ignoredConsumers int) ([]byte, error) {
 	var buf bytes.Buffer
 
