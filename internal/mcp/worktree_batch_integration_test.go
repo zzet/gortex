@@ -159,6 +159,9 @@ func TestWorktreeBatchFacadeGuardedTwoFileEdit(t *testing.T) {
 			payload := lifecycleResultPayload(t, written)
 			require.Equal(t, "committed", payload["status"])
 			require.Equal(t, "committed", payload["disk_status"])
+			freshness, _ := payload["freshness"].(map[string]any)
+			require.NotEqual(t, "declarations", freshness["freshness_scope"],
+				"a direct registered batch ACK must retain its mutation freshness")
 			state, retained := f.srv.batchTransactions.Load("guarded-two-file")
 			require.True(t, retained)
 			ack := f.srv.batchAcknowledgement(state.(*batchTransactionState))
