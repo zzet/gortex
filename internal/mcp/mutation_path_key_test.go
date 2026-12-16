@@ -67,6 +67,9 @@ func TestMutationPathLockSerializesAliasSpellings(t *testing.T) {
 func TestMutationPathsCheckEveryRequestedSpellingBeforeDeduplication(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "a.go")
+	// Stay on the fixture's volume so filepath.Rel succeeds on Windows when the
+	// checkout and %TEMP% live on different drives.
+	t.Chdir(t.TempDir())
 	cwd, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -74,6 +77,9 @@ func TestMutationPathsCheckEveryRequestedSpellingBeforeDeduplication(t *testing.
 	relative, err := filepath.Rel(cwd, path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if filepath.IsAbs(relative) {
+		t.Fatalf("expected relative path, got %q", relative)
 	}
 	if pathkey.MutationKey(relative) != pathkey.MutationKey(path) {
 		t.Fatal("test paths must name the same mutation key")

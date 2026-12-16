@@ -556,8 +556,15 @@ func (s *Server) requestAllowsGraceBaseFallback(req *mcp.CallToolRequest) bool {
 // kinds.
 func (s *Server) viewFacadeOperation(req *mcp.CallToolRequest) (facadeOperationSpec, bool) {
 	name := req.Params.Name
-	args := req.GetArguments()
-	operation := resolveFacadeOperationAlias(name, normalizeFacadeOperation(req.GetString("operation", "")))
+	return s.capabilityOperation(name, facadeCallOperation(name, req.GetArguments()))
+}
+
+// facadeCallOperation resolves the operation a facade call runs, the way
+// dispatch does: the named operation (normalized and aliased), else one
+// inferred from the arguments, else the facade's default.
+func facadeCallOperation(name string, args map[string]any) string {
+	named, _ := args["operation"].(string)
+	operation := resolveFacadeOperationAlias(name, normalizeFacadeOperation(named))
 	if name == "analyze" {
 		operation = requestedAnalyzeKind(args)
 		if operation == "" {
@@ -573,7 +580,7 @@ func (s *Server) viewFacadeOperation(req *mcp.CallToolRequest) (facadeOperationS
 	if name == "read" {
 		operation = normalizeFacadeReadOperation(operation, args)
 	}
-	return s.capabilityOperation(name, operation)
+	return operation
 }
 
 func graceFallbackSpecEligible(spec facadeOperationSpec) bool {
@@ -1126,24 +1133,27 @@ func (s *Server) recordRequestView(view *requestView, err error) {
 }
 
 // requestViewKindLabel is one value of the routing counter's view-kind
-// vocabulary, which viewmetrics declares as {base, worktree, ref} for
-// RequestServedTotal (internal/viewmetrics/catalog.go). The catalog accepts
-// whatever string it is handed, so the vocabulary is checked here instead:
-// only a label a producer can name below is allowed to reach the counter, and
-// anything else falls through to requestViewKind's inference rather than
-// shipping a series nobody declared.
+// vocabulary, which viewmetrics declares as {base, worktree, ref,
+// worktree_pending} for RequestServedTotal (internal/viewmetrics/catalog.go).
+// The catalog accepts whatever string it is handed, so the vocabulary is
+// checked here instead: only a label a producer can name below is allowed to
+// reach the counter, and anything else falls through to requestViewKind's
+// inference rather than shipping a series nobody declared.
 type requestViewKindLabel string
 
 const (
 	requestViewKindBase     requestViewKindLabel = viewmetrics.ViewBase
 	requestViewKindWorktree requestViewKindLabel = viewmetrics.ViewWorktree
 	requestViewKindRef      requestViewKindLabel = viewmetrics.ViewRef
+	// requestViewKindWorktreePending is a linked worktree read served from
+	// the working tree a checkout mutation withdrew (linked_pending_view.go).
+	requestViewKindWorktreePending requestViewKindLabel = viewmetrics.ViewWorktreePending
 )
 
 // declared reports whether this label is in the counter's vocabulary.
 func (k requestViewKindLabel) declared() bool {
 	switch k {
-	case requestViewKindBase, requestViewKindWorktree, requestViewKindRef:
+	case requestViewKindBase, requestViewKindWorktree, requestViewKindRef, requestViewKindWorktreePending:
 		return true
 	default:
 		return false
@@ -1271,6 +1281,15 @@ func (s *Server) viewForSessionCWD(ctx context.Context) (*requestView, error) {
 		if s.requestIsMutationFromContext(ctx) {
 			return nil, graphview.NewViewError(graphview.CodeViewBuilding,
 				fmt.Sprintf("checkout %q is not fully routed yet", checkout.CheckoutID))
+		}
+		// A checkout mutation's window: reads in the checkout see its
+		// acknowledged edits over the working tree the mutation withdrew.
+		pending, routeMoved := s.withdrawnRouteView(ctx, requested, checkout, route)
+		if pending != nil {
+			return pending, nil
+		}
+		if routeMoved {
+			return s.materializeRequestView(ctx, requested, checkout, false)
 		}
 		rider := graphview.NewViewRider(graphview.Selector{Kind: graphview.SelectorWorktree, CheckoutID: checkout.CheckoutID})
 		rider.GraphID = route.GraphID
@@ -2128,6 +2147,71 @@ func (r *baseGraphReader) SearchMutationRevision() (uint64, bool) {
 	return readerSearchMutationRevision(r.base)
 }
 
+// ReadConstantValueProjectionContext serves file-only metadata projection
+// narrowed to this view's repository so base-narrowed views verify file
+// revisions both directly and when wrapped inside OverlaidView.
+func (r *baseGraphReader) ReadConstantValueProjectionContext(
+	ctx context.Context,
+	ids []string,
+	files []graph.ConstantFileKey,
+) (graph.ConstantValueProjection, error) {
+	if len(ids) > 0 {
+		return graph.ConstantValueProjection{}, graph.ErrConstantProjectionUnsupported
+	}
+	checked, ok := r.base.(graph.ConstantValueProjectionReader)
+	if !ok {
+		return graph.ConstantValueProjection{}, graph.ErrConstantProjectionUnsupported
+	}
+	filtered := make([]graph.ConstantFileKey, 0, len(files))
+	for _, k := range files {
+		if r.ownsSearchRepo(k.RepoPrefix, k.FilePath) {
+			filtered = append(filtered, k)
+		}
+	}
+	p, err := checked.ReadConstantValueProjectionContext(ctx, nil, filtered)
+	if err != nil {
+		return graph.ConstantValueProjection{}, err
+	}
+	out := graph.ConstantValueProjection{Files: make(map[graph.ConstantFileKey]graph.FileMetaRow, len(p.Files))}
+	for k, row := range p.Files {
+		if r.ownsSearchRepo(k.RepoPrefix, k.FilePath) {
+			out.Files[k] = row
+		}
+	}
+	return out, nil
+}
+
+// FindFileNodesBounded narrows bounded per-file node projection to this view's
+// repository without forwarding BoundedExactNameReader.
+func (r *baseGraphReader) FindFileNodesBounded(
+	ctx context.Context,
+	filePath string,
+	scope graph.LocalizationNodeScope,
+	limit int,
+) (graph.BoundedNodeProjection, error) {
+	bounded, ok := r.base.(graph.BoundedFileNodeReader)
+	if !ok {
+		return graph.BoundedNodeProjection{}, graph.ErrBoundedLocalizationUnavailable
+	}
+	if len(scope.RepoAllow) > 0 && !scope.RepoAllow[r.repoPrefix] {
+		return graph.BoundedNodeProjection{}, nil
+	}
+	narrowed := scope
+	narrowed.RepoAllow = map[string]bool{r.repoPrefix: true}
+	page, err := bounded.FindFileNodesBounded(ctx, filePath, narrowed, limit)
+	if err != nil {
+		return graph.BoundedNodeProjection{}, err
+	}
+	kept := r.keep(page.Nodes)
+	if len(kept) != len(page.Nodes) {
+		page.Nodes = kept
+		if !page.Truncated {
+			page.Total = len(kept)
+		}
+	}
+	return page, nil
+}
+
 // Stats reports this repository's counters.
 //
 // The per-repo rollup answers it whenever the backend keeps one. When it does
@@ -2237,9 +2321,11 @@ func (r *baseGraphContentReader) AppendContent(string, []graph.ContentFTSItem) e
 func (r *baseGraphContentReader) BuildContentIndex() error { return errBaseGraphReadOnly }
 
 var (
-	_ graph.Reader          = (*baseGraphReader)(nil)
-	_ graph.Reader          = (*baseGraphContentReader)(nil)
-	_ graph.ContentSearcher = (*baseGraphContentReader)(nil)
+	_ graph.Reader                        = (*baseGraphReader)(nil)
+	_ graph.ConstantValueProjectionReader = (*baseGraphReader)(nil)
+	_ graph.BoundedFileNodeReader         = (*baseGraphReader)(nil)
+	_ graph.Reader                        = (*baseGraphContentReader)(nil)
+	_ graph.ContentSearcher               = (*baseGraphContentReader)(nil)
 )
 
 // materializeRequestView turns a routed checkout into the reader that answers
@@ -2319,7 +2405,16 @@ func (s *Server) materializeRequestView(
 	// must pass the same rule. A route that moved on to another ready state
 	// passes: it is a published state of this checkout, not a partial one.
 	if !view.ServesReadyRoute() {
+		pinned, _ := view.CheckoutMutationRoute()
 		view.Close()
+		// A cwd binding that lost the race to a checkout mutation may still
+		// read the working tree that mutation withdrew. A route that moved
+		// again here falls back rather than selecting once more.
+		if !strict {
+			if pending, _ := s.withdrawnRouteView(ctx, requested, checkout, pinned); pending != nil {
+				return pending, nil
+			}
+		}
 		s.activateSelectedCheckout(checkout.CheckoutID, "view requested but its route was withdrawn while materializing")
 		return viewFallback(strict, rider, graphview.NewViewError(graphview.CodeViewBuilding,
 			fmt.Sprintf("checkout %q is not fully routed yet", checkout.CheckoutID)))

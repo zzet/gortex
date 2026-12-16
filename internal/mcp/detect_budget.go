@@ -10,8 +10,7 @@ import (
 	"github.com/zzet/gortex/internal/analysis"
 )
 
-// Phase budgets for the diff-to-impact tools (detect_changes, diff_context,
-// pr_review_context).
+// Phase budgets for detect_changes.
 //
 // Each phase used to carry its own fixed cap (git and lowering a shared 30 s,
 // impact 3 s, memberships the request lifetime), so their sum could run past
@@ -27,7 +26,7 @@ const (
 
 	detectGitCap      = 30 * time.Second
 	detectLowerCap    = 30 * time.Second
-	detectImpactCap   = 3 * time.Second
+	detectImpactCap   = defaultDiffImpactBudget
 	detectGitShare    = 0.40
 	detectLowerShare  = 0.25
 	detectImpactShare = 0.25
@@ -59,13 +58,14 @@ var detectPhases = []string{
 // cannot slow down through a store wrapper.
 var (
 	detectGitDiffFn = func(ctx context.Context, repoRoot, repoPrefix, scope, baseRef string) (*analysis.DiffResult, error) {
-		return analysis.MapGitDiffContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
+		return analysis.MapGitWorktreeChangesContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
 	}
 	detectImpactFn = analysis.AnalyzeImpactContext
 )
 
 type detectBudget struct {
-	soft time.Time // zero: no request deadline
+	soft    time.Time // zero: no effective deadline
+	gitSoft time.Time // caller budget before the optional answer timer
 
 	mu      sync.Mutex
 	timings map[string]time.Duration
@@ -78,6 +78,14 @@ func newDetectBudget(ctx context.Context) *detectBudget {
 	if deadline, ok := ctx.Deadline(); ok {
 		b.soft = deadline.Add(-detectSerializeReserve)
 	}
+	b.gitSoft = b.soft
+	if answer, ok := ctx.Value(detectByDeadlineRunKey{}).(time.Time); ok {
+		reserve := min(detectSerializeReserve, max(time.Until(answer), 0)/4)
+		answerSoft := answer.Add(-reserve)
+		if b.soft.IsZero() || answerSoft.Before(b.soft) {
+			b.soft = answerSoft
+		}
+	}
 	return b
 }
 
@@ -85,8 +93,12 @@ func newDetectBudget(ctx context.Context) *detectBudget {
 // deadline). A limit <= 0 means the phase has no fixed cap. With neither a cap
 // nor a request deadline the phase is bounded by ctx alone.
 func (b *detectBudget) phaseContext(ctx context.Context, limit time.Duration, share float64) (context.Context, context.CancelFunc) {
-	if !b.soft.IsZero() {
-		remaining := max(time.Until(b.soft), 0)
+	return detectPhaseContext(ctx, b.soft, limit, share)
+}
+
+func detectPhaseContext(ctx context.Context, soft time.Time, limit time.Duration, share float64) (context.Context, context.CancelFunc) {
+	if !soft.IsZero() {
+		remaining := max(time.Until(soft), 0)
 		if part := time.Duration(float64(remaining) * share); limit <= 0 || part < limit {
 			limit = part
 		}

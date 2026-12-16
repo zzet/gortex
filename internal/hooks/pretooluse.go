@@ -260,7 +260,7 @@ func enforceLocalizationTerminalPreToolUse(input HookInput, started time.Time) b
 		return false
 	}
 	marker, marked := localizationTerminalMarkerFor(terminalTurn.Identity)
-	if !marked {
+	if !marked || localizationContinuationRequested(input) {
 		return false
 	}
 
@@ -540,29 +540,29 @@ func enrich(input HookInput, port int) enrichResult {
 }
 
 func enrichWithProbe(input HookInput, port int, probe fileScopeProbe) enrichResult {
-	// The configured registry bounds normal redirects. It does not enumerate
-	// automatic linked checkouts, so an outside-root candidate may still
-	// establish recovery from its exact file probe, without expanding ordinary
-	// enforcement. Gortex MCP calls are not repo-scoped by this gate.
-	if !isGortexMCPToolName(input.ToolName) &&
-		!hookCallTargetsTrackedRepo(input.ToolName, input.ToolInput, input.CWD) {
-		return outsideConfiguredReadOnlyRecovery(input, probe)
+	var lookup hookRepoLookup
+	// Native file and search tools also admit linked worktrees of configured repos.
+	// An outside-family candidate can still establish read-only recovery from
+	// its exact file probe. Gortex MCP calls have their own scoping.
+	if !isGortexMCPToolName(input.ToolName) {
+		lookup.repos = hookTrackedReposFn()
+		if !lookup.targetsTrackedRepo(input.ToolName, input.ToolInput, input.CWD) {
+			return lookup.outsideConfiguredReadOnlyRecovery(input, probe)
+		}
 	}
 	switch input.ToolName {
 	case "Read":
-		return enrichReadWithProbe(input.ToolInput, input.CWD, probe)
+		return lookup.enrichRead(input.ToolInput, input.CWD, probe)
 	case "Grep":
-		return enrichGrep(input.ToolInput, port, input.CWD)
+		return lookup.enrichGrep(input.ToolInput, input.CWD)
 	case "Glob":
-		return enrichGlob(input.ToolInput, input.CWD)
+		return lookup.enrichGlob(input.ToolInput, input.CWD)
 	case "Task":
 		return enrichTask(input.ToolInput, port)
 	case "Bash":
 		return enrichBashWithProbe(input.ToolInput, input.CWD, probe)
-	case "Edit":
-		return enrichEditWithProbe(input.ToolInput, input.CWD, probe)
-	case "Write":
-		return enrichWriteWithProbe(input.ToolInput, input.CWD, probe)
+	case "Edit", "Write":
+		return lookup.enrichNativeWrite(input.ToolName, input.ToolInput, input.CWD, probe)
 	case gortexReadFileTool, gortexEditingContextTool, gortexCompactReadTool:
 		return enrichGortexRead(input.ToolName, input.ToolInput)
 	default:
@@ -577,6 +577,10 @@ func enrichRead(toolInput map[string]any, cwd string) enrichResult {
 }
 
 func enrichReadWithProbe(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
+	return newHookRepoLookup().enrichRead(toolInput, cwd, probe)
+}
+
+func (lookup *hookRepoLookup) enrichRead(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
 	filePath, ok := toolInput["file_path"].(string)
 	if !ok || filePath == "" {
 		return enrichResult{}
@@ -594,16 +598,15 @@ func enrichReadWithProbe(toolInput map[string]any, cwd string, probe fileScopePr
 	if st.Loading {
 		return enrichResult{context: repoLoadingNativeAllowance(st.LoadingRepo)}
 	}
-	// A file in a linked worktree the session is not working in is served by
-	// that worktree's view, not the one graph tools default to (#820).
-	wtRoot := foreignWorktreeRoot(cwd, filePath)
+	wtRoot := lookup.worktreeRemedyRoot(cwd, filePath)
 
 	// If the file is indexed, BLOCK the read and provide graph alternatives.
 	if st.Indexed {
+		outline := readOutlineEvidence(cwd, filePath, lookup.fileSummaryQuery(cwd, filePath, wtRoot))
 		if wtRoot != "" {
 			return enrichResult{
 				deny:   true,
-				reason: worktreeReadDeny(filePath, wtRoot, st) + readOutlineEvidence(cwd, filePath),
+				reason: worktreeReadDeny(filePath, wtRoot, st) + outline,
 			}
 		}
 		var reason strings.Builder
@@ -613,11 +616,12 @@ func enrichReadWithProbe(toolInput map[string]any, cwd string, probe fileScopePr
 		reason.WriteString("  - `read(operation:\"editing_context\", target:{file:\"<path>\"})` — full editing context\n")
 		reason.WriteString(gcxTip)
 		reason.WriteString(toolref.MCPRequiredLine())
+		reason.WriteString(noGortexToolsRestartTip)
 		// Naming the replacement tool without showing what the graph holds
 		// makes the caller spend its next turn asking for what the hook can
 		// already see. The outline is additive: with no answer the deny reads
 		// exactly as it did before.
-		reason.WriteString(readOutlineEvidence(cwd, filePath))
+		reason.WriteString(outline)
 
 		return enrichResult{
 			deny:   true,
@@ -651,6 +655,12 @@ func enrichReadWithProbe(toolInput map[string]any, cwd string, probe fileScopePr
 // compact-output option at the exact moment they are picking a tool call.
 // Public tools nest response shaping under output.
 const gcxTip = "  - For compact output, pass `output:{format:\"gcx\"}`.\n"
+
+// noGortexToolsRestartTip closes the hard Read deny. A session that was
+// already running when Gortex was installed never loaded its MCP tools, so
+// the redirect names tools it cannot call while the native Read stays
+// blocked; only a new session picks them up (#2405).
+const noGortexToolsRestartTip = "  - If no Gortex tools are available in this session at all, it likely started before Gortex was installed: ask the user to restart the session so it loads them.\n"
 
 // isNarrowRead returns true if the Read has offset+limit targeting a small range,
 // indicating the agent is reading a specific section for editing.
@@ -723,29 +733,37 @@ func enrichGrep(toolInput map[string]any, _ int, cwdArg ...string) enrichResult 
 	if len(cwdArg) > 0 {
 		cwd = cwdArg[0]
 	}
+	return newHookRepoLookup().enrichGrep(toolInput, cwd)
+}
+
+func (lookup *hookRepoLookup) enrichGrep(toolInput map[string]any, cwd string) enrichResult {
 	pattern, _ := toolInput["pattern"].(string)
 	if pattern == "" {
 		return enrichResult{}
 	}
-	switch hookSearchScope(cwd, toolInput) {
-	case searchScopeNonSource:
+	verdict := lookup.searchScope(cwd, toolInput)
+	if verdict == searchScopeNonSource {
 		// The search is confined to docs or config. Neither the deny nor the
 		// "do not Grep indexed source" advisory is true of it, and the graph
 		// surface both point at has no answer for it either.
 		return enrichResult{}
-	case searchScopeIndexed:
+	}
+	scope, _ := toolInput["path"].(string)
+	root := lookup.worktreeRemedyRoot(cwd, scope)
+	if verdict == searchScopeIndexed {
 		reason := formatTrackedSearchDeny("Grep", pattern)
-		if scope, _ := toolInput["path"].(string); strings.TrimSpace(scope) != "" {
-			if root := foreignWorktreeRoot(cwd, scope); root != "" {
-				reason = worktreeSearchDeny("Grep", pattern, root)
-			}
+		if root != "" {
+			reason = worktreeSearchDeny("Grep", pattern, root)
 		}
 		return enrichResult{
 			deny:   true,
 			reason: reason,
 		}
 	}
-	return probeSymbolPattern("Grep", pattern, cwd, defaultGrepGuidance())
+	if root != "" {
+		cwd = root
+	}
+	return withWorktreeView(probeSymbolPattern("Grep", pattern, cwd, defaultGrepGuidance()), root)
 }
 
 // searchScopeVerdict is what a Grep/Glob scope resolves to. The three states
@@ -760,9 +778,9 @@ const (
 	searchScopeNonSource
 )
 
-// hookSearchScope classifies what a Grep/Glob call actually searches, from its
+// searchScope classifies what a Grep/Glob call actually searches, from its
 // `path` scope plus (for Grep) the `type` / `glob` filters that narrow it.
-func hookSearchScope(cwd string, toolInput map[string]any) searchScopeVerdict {
+func (lookup *hookRepoLookup) searchScope(cwd string, toolInput map[string]any) searchScopeVerdict {
 	if searchRestrictedToNonSource(toolInput) {
 		return searchScopeNonSource
 	}
@@ -800,8 +818,9 @@ func hookSearchScope(cwd string, toolInput map[string]any) searchScopeVerdict {
 		return searchScopeUnproven
 	}
 
-	// A directory scope. scopeTrackedFn reports whether it holds indexed
-	// source, and separately whether it could tell.
+	if scope == "" {
+		scope = cwd
+	}
 	hasSource, probeOK := scopeTrackedFn(cwd, scope)
 	switch {
 	case hasSource:
@@ -1133,8 +1152,8 @@ const readOutlineHeader = "\nSymbols indexed in this file:\n"
 // or "" when the daemon cannot answer inside readOutlineTimeout. Degrading to
 // "" rather than to a half-formatted section keeps the daemon-less deny byte
 // for byte what it has always been.
-func readOutlineEvidence(cwd, filePath string) string {
-	summary, ok := fileOutlineWithin(cwd, filePath, readOutlineTimeout)
+func readOutlineEvidence(cwd, filePath string, query hookFileQuery) string {
+	summary, ok := fileOutlineWithin(cwd, filePath, query, readOutlineTimeout)
 	if !ok || summary == nil {
 		return ""
 	}
@@ -1152,7 +1171,7 @@ func readOutlineEvidence(cwd, filePath string) string {
 // its own. daemonFileSummaryRaw's socket deadline is sized for the indexed
 // check that gates the deny; this call happens after that verdict, so it gets
 // a budget the caller never waits on.
-func fileOutlineWithin(cwd, filePath string, timeout time.Duration) (*hookFileSummary, bool) {
+func fileOutlineWithin(cwd, filePath string, query hookFileQuery, timeout time.Duration) (*hookFileSummary, bool) {
 	type outlineResult struct {
 		summary *hookFileSummary
 		ok      bool
@@ -1162,7 +1181,7 @@ func fileOutlineWithin(cwd, filePath string, timeout time.Duration) (*hookFileSu
 	probe := fileSummaryFn
 	done := make(chan outlineResult, 1)
 	go func() {
-		summary, ok := probe(cwd, filePath)
+		summary, ok := probe(cwd, filePath, &query)
 		done <- outlineResult{summary: summary, ok: ok}
 	}()
 	select {
@@ -1216,8 +1235,8 @@ func repoLoadingNativeAllowance(repo string) string {
 	if repo == "" {
 		return "[Gortex] Graph admission for this path is still resolving and is not yet established (repo_loading, identity_pending). Native tools are allowed while this temporary state resolves. Retry shortly without changing tracking configuration.\n"
 	}
-	return fmt.Sprintf("[Gortex] %s is still loading after a restart; graph tools return repo_loading until it is ready. "+
-		"Native reads are allowed until then.\n", hookLabel(repo))
+	return fmt.Sprintf("[Gortex] %s is still loading or being rebuilt after a restart; graph tools return repo_loading or "+
+		"repo_rebuilding until it is ready, without re-tracking. Native reads are allowed until then.\n", hookLabel(repo))
 }
 
 // noGraphAnswer reports whether a redirect to graph tools has nothing true to
@@ -1339,37 +1358,52 @@ func fileIndexStatusFromCoverage(result daemon.FileCoverageResult) fileIndexStat
 	return st
 }
 
-// daemonFileSummaryRaw resolves filePath to its tracked-repo root, asks the
-// daemon's get_file_summary tool over the AF_UNIX MCP channel, and returns
-// the raw tools/call response frame. ok=false on any failure (relative path
-// with no cwd, outside every tracked repo, daemon unreachable, socket error).
-// The graph keys files by their repo-relative path, so the absolute path is
-// resolved against its tracked-repo root and the root-relative path is what
-// gets queried (with the handshake CWD set to that root for scoping).
-//
-// Shared by the PreToolUse file-indexed probe (fileIndexedViaDaemon) and the
-// PostToolUse enrichment (fileSummaryViaDaemon) so both stay on the daemon
-// socket — the HTTP :8765 /api/graph/* API they used to hit was removed when
-// the web surface migrated to the daemon (#241).
-func daemonFileSummaryRaw(cwd, filePath string) ([]byte, bool) {
-	abs := filePath
-	if !filepath.IsAbs(abs) {
-		if cwd == "" {
-			return nil, false
-		}
-		abs = filepath.Join(cwd, abs)
-	}
+type hookFileQuery struct {
+	root string
+	path string
+}
 
-	root := repoRootForFile(abs)
+// fileSummaryQuery prepares the repo-relative path for get_file_summary.
+// When called after the scope gate, it reuses that event's family lookup.
+func (lookup *hookRepoLookup) fileSummaryQuery(cwd, filePath, viewRoot string) hookFileQuery {
+	// Match file_coverage: whitespace can be part of a nonblank filename.
+	if strings.TrimSpace(filePath) == "" {
+		return hookFileQuery{}
+	}
+	if !filepath.IsAbs(filePath) {
+		if !filepath.IsAbs(cwd) {
+			return hookFileQuery{}
+		}
+		filePath = filepath.Join(cwd, filePath)
+	}
+	abs := filepath.Clean(filePath)
+	_, root := lookup.resolve(abs)
 	if root == "" {
-		return nil, false // outside every tracked repo → not indexed
+		return hookFileQuery{}
+	}
+	if viewRoot != "" {
+		root = viewRoot
+	}
+	if checkout := lookup.checkouts[abs]; checkout.commonDir != "" && checkout.root == root {
+		abs = checkout.physicalPath
+	}
+	if !hasPathPrefix(abs, root) {
+		return hookFileQuery{}
 	}
 	rel, err := filepath.Rel(root, abs)
 	if err != nil {
+		return hookFileQuery{}
+	}
+	return hookFileQuery{root: root, path: rel}
+}
+
+// daemonFileSummaryRaw asks get_file_summary over the daemon's MCP socket.
+// The handshake CWD selects the checkout view.
+func daemonFileSummaryRaw(query hookFileQuery) ([]byte, bool) {
+	if query.root == "" {
 		return nil, false
 	}
-
-	client, err := daemon.Dial(hookMCPHandshake(root))
+	client, err := daemon.Dial(hookMCPHandshake(query.root))
 	if err != nil {
 		return nil, false
 	}
@@ -1382,7 +1416,7 @@ func daemonFileSummaryRaw(cwd, filePath string) ([]byte, bool) {
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name":      "get_file_summary",
-			"arguments": map[string]any{"path": rel, "format": "json"},
+			"arguments": map[string]any{"path": query.path, "format": "json"},
 		},
 	})
 	if err != nil {
@@ -1752,6 +1786,10 @@ func enrichGlob(toolInput map[string]any, cwdArg ...string) enrichResult {
 	if len(cwdArg) > 0 {
 		cwd = cwdArg[0]
 	}
+	return newHookRepoLookup().enrichGlob(toolInput, cwd)
+}
+
+func (lookup *hookRepoLookup) enrichGlob(toolInput map[string]any, cwd string) enrichResult {
 	pattern, ok := toolInput["pattern"].(string)
 	if !ok || pattern == "" {
 		return enrichResult{}
@@ -1760,24 +1798,32 @@ func enrichGlob(toolInput map[string]any, cwdArg ...string) enrichResult {
 		return enrichResult{}
 	}
 
-	switch hookSearchScope(cwd, toolInput) {
-	case searchScopeNonSource:
+	verdict := lookup.searchScope(cwd, toolInput)
+	if verdict == searchScopeNonSource {
 		// The enumeration is scoped to something that is not indexed source,
 		// so neither the deny nor the soft guidance below describes it.
 		return enrichResult{}
-	case searchScopeIndexed:
+	}
+	scope, _ := toolInput["path"].(string)
+	root := lookup.worktreeRemedyRoot(cwd, scope)
+	if verdict == searchScopeIndexed {
 		var b strings.Builder
 		fmt.Fprintf(&b, "[Gortex] BLOCKED: Glob `%s` targets indexed source. Use:\n", hookLabel(pattern))
-		b.WriteString("  - `explore(operation:\"outline\")` — repository/file outline\n")
-		b.WriteString("  - `search(operation:\"files\", query:\"<name>\")` — filename lookup\n")
-		b.WriteString("  - `search(operation:\"symbols\", query:\"<name>\")` — symbols with file paths\n")
-		b.WriteString("  - `read(operation:\"summary\", target:{file:\"<path>\"})` — a specific file overview\n")
+		view := ""
+		if root != "" {
+			b.WriteString(worktreeViewNote(root, nil))
+			view = ", " + worktreeViewSelector(root)
+		}
+		fmt.Fprintf(&b, "  - `explore(operation:\"outline\"%s)` — repository/file outline\n", view)
+		fmt.Fprintf(&b, "  - `search(operation:\"files\", query:\"<name>\"%s)` — filename lookup\n", view)
+		fmt.Fprintf(&b, "  - `search(operation:\"symbols\", query:\"<name>\"%s)` — symbols with file paths\n", view)
+		fmt.Fprintf(&b, "  - `read(operation:\"summary\", target:{file:\"<path>\"}%s)` — a specific file overview\n", view)
 		b.WriteString(gcxTip)
 		b.WriteString(toolref.MCPRequiredLine())
 		return enrichResult{deny: true, reason: b.String()}
 	}
 
-	return enrichResult{context: defaultGlobGuidance()}
+	return withWorktreeView(enrichResult{context: defaultGlobGuidance()}, root)
 }
 
 // defaultGlobGuidance is the soft-guidance message returned when a
@@ -1828,11 +1874,7 @@ func editBlockingEnabled() bool {
 	return envGateEnabled(editBlockingEnvVar)
 }
 
-// writeRedirect renders the one answer every write door gives for a
-// mutation of indexed source: what was written, why the graph path is
-// different, and which operation to use instead. Edit, Write, and a shell
-// write share it so no door can drift into being the quiet one — the whole
-// failure this guards against is an agent finding the door that says nothing.
+// writeRedirect renders the standard advice for mutations of indexed source.
 func writeRedirect(subject string, alternatives ...string) enrichResult {
 	var body strings.Builder
 	body.WriteString(subject)
@@ -1840,10 +1882,15 @@ func writeRedirect(subject string, alternatives ...string) enrichResult {
 	for _, alternative := range alternatives {
 		fmt.Fprintf(&body, "  - %s\n", alternative)
 	}
-	body.WriteString("\n")
-	body.WriteString(toolref.MCPRequiredLine())
+	return writeRedirectResult(body.String(), "To bypass this redirect: unset GORTEX_HOOK_BLOCK_EDIT, or target a path outside the tracked repos.\n")
+}
 
-	advisory := "[Gortex] " + body.String()
+// writeRedirectResult applies the same opt-in blocking policy to standard
+// and worktree redirects. Edit, Write, and shell writes share it so no
+// door can drift into being the quiet one.
+func writeRedirectResult(body, hint string) enrichResult {
+	body += "\n" + toolref.MCPRequiredLine()
+	advisory := "[Gortex] " + body
 	if !editBlockingEnabled() {
 		return enrichResult{context: advisory}
 	}
@@ -1851,9 +1898,8 @@ func writeRedirect(subject string, alternatives ...string) enrichResult {
 	// a deny reads `context`, and handing it an empty string is how a blocking
 	// door ends up quieter than an advisory one.
 	return enrichResult{
-		deny: true,
-		reason: "[Gortex] BLOCKED: " + body.String() +
-			"To bypass this redirect: unset GORTEX_HOOK_BLOCK_EDIT, or target a path outside the tracked repos.\n",
+		deny:    true,
+		reason:  "[Gortex] BLOCKED: " + body + hint,
 		context: advisory,
 	}
 }
@@ -1879,28 +1925,7 @@ func enrichEdit(toolInput map[string]any, cwd string) enrichResult {
 }
 
 func enrichEditWithProbe(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
-	filePath, st := sourceTargetStatus(toolInput, cwd, probe)
-	if st.ReadOnly {
-		return readOnlyNativeAllowance(true)
-	}
-	if !st.Indexed {
-		return enrichResult{}
-	}
-	return writeRedirect(
-		fmt.Sprintf("Edit of %s (indexed source). Use Gortex MCP edit tools — they don't require a prior Read and update the graph atomically:", hookLabel(filePath)),
-		"choose `edit` operation `symbol`, `file`, or `batch`; for example `edit(operation:\"file\", target:{file:\"<path>\"})`",
-		"`refactor(operation:\"rename\")` for a coordinated rename",
-	)
-}
-
-// sourceTargetStatus retains refusal state without issuing a second coverage
-// probe. A path outside the graph is a new file with no redirect verdict.
-func sourceTargetStatus(toolInput map[string]any, cwd string, probe fileScopeProbe) (string, fileIndexStatus) {
-	filePath, ok := toolInput["file_path"].(string)
-	if !ok || filePath == "" || !looksLikeSourceFile(filePath) {
-		return "", fileIndexStatus{}
-	}
-	return filePath, probe(cwd, filePath)
+	return newHookRepoLookup().enrichNativeWrite("Edit", toolInput, cwd, probe)
 }
 
 // enrichWrite mirrors enrichEdit for whole-file Write. New files
@@ -1911,12 +1936,40 @@ func enrichWrite(toolInput map[string]any, cwd string) enrichResult {
 }
 
 func enrichWriteWithProbe(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
-	filePath, st := sourceTargetStatus(toolInput, cwd, probe)
+	return newHookRepoLookup().enrichNativeWrite("Write", toolInput, cwd, probe)
+}
+
+func (lookup *hookRepoLookup) enrichNativeWrite(tool string, toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
+	filePath, _ := toolInput["file_path"].(string)
+	if filePath == "" || !looksLikeSourceFile(filePath) {
+		return enrichResult{}
+	}
+	st := probe(cwd, filePath)
 	if st.ReadOnly {
 		return readOnlyNativeAllowance(true)
 	}
 	if !st.Indexed {
 		return enrichResult{}
+	}
+	if root := lookup.worktreeRemedyRoot(cwd, filePath); root != "" {
+		// A linked checkout can be in scope with only its primary configured.
+		// Show the supported file operation in the target's exact view.
+		operation := "file"
+		if tool == "Write" {
+			operation = "write"
+		}
+		var body strings.Builder
+		fmt.Fprintf(&body, "%s of %s (indexed source). %s require an exact worktree view.\n", tool, hookLabel(filePath), tool+"s")
+		body.WriteString(worktreeViewNote(root, st.View))
+		fmt.Fprintf(&body, "  - `edit(operation:%q, target:{file:\"<absolute path>\"}, %s)`\n", operation, worktreeViewSelector(root))
+		return writeRedirectResult(body.String(), "To return to advisory mode, unset GORTEX_HOOK_BLOCK_EDIT.\n")
+	}
+	if tool == "Edit" {
+		return writeRedirect(
+			fmt.Sprintf("Edit of %s (indexed source). Use Gortex MCP edit tools — they don't require a prior Read and update the graph atomically:", hookLabel(filePath)),
+			"choose `edit` operation `symbol`, `file`, or `batch`; for example `edit(operation:\"file\", target:{file:\"<path>\"})`",
+			"`refactor(operation:\"rename\")` for a coordinated rename",
+		)
 	}
 	return writeRedirect(
 		fmt.Sprintf("Write of %s (indexed source — would overwrite existing tracked file). Use:", hookLabel(filePath)),

@@ -65,6 +65,10 @@ func TestMetadataReadRefusalEvidenceCapturesActualPredicate(t *testing.T) {
 	}
 }
 
+// metadataRefusalReadBudget widens the projection allowance of the request
+// whose leaf runs a real peer edit; production keeps projectedReadBudget.
+const metadataRefusalReadBudget = 30 * time.Second
+
 // Existing registered all/defer requests execute a real leaf and real peer
 // LOCALACK. This verifies opt-in evidence on the existing physical refusal;
 // it does not manufacture a same-byte failure or replay full-symbol effects.
@@ -118,8 +122,14 @@ func TestRegisteredMetadataReadRefusalEvidenceIsOptIn(t *testing.T) {
 				}
 				before, err := os.ReadFile(path)
 				require.NoError(t, err)
-				deadline := time.Now().Add(projectedReadBudget)
-				ctx := context.WithValue(base, projectedSourceDeadlineKey{}, deadline)
+				// The peer edit runs inside the leaf, so the projection window
+				// must outlast it on a loaded host. Widen the per-pass allowance
+				// through the package test override and inherit the same
+				// deadline, so the refusal below still comes from the owner
+				// change while the window is live, never from its expiry.
+				deadline := time.Now().Add(metadataRefusalReadBudget)
+				ctx := context.WithValue(base, projectedReadBudgetKey{}, metadataRefusalReadBudget)
+				ctx = context.WithValue(ctx, projectedSourceDeadlineKey{}, deadline)
 				result, err := externalVersionRegisteredCall(s, ctx, 20, tool, args)
 				require.NoError(t, err)
 				require.NotNil(t, selected, "the actual registered leaf must run")
@@ -129,12 +139,12 @@ func TestRegisteredMetadataReadRefusalEvidenceIsOptIn(t *testing.T) {
 				require.False(t, peer.IsError, resultText(peer))
 				require.Equal(t, "local", extractTextResult(t, peer)["ack_mode"])
 				require.ErrorIs(t, selectedErr, projectionSuperseded)
-				require.Positive(t, remaining, "the original150ms must still be live at the causal boundary")
+				require.Positive(t, remaining, "the projection window must still be live at the causal boundary")
 				after, err := os.ReadFile(path)
 				require.NoError(t, err)
 				require.NotEqual(t, before, after)
 				require.True(t, result.IsError)
-				t.Logf("REAL_METADATA_REFUSAL native_FTS=%d leaf_calls=%d remaining_original150=%s tool=%s physical_changed=true selected_facts_invalid=true flag=%q", fts, calls, remaining, tool, flag)
+				t.Logf("REAL_METADATA_REFUSAL native_FTS=%d leaf_calls=%d remaining_window=%s tool=%s physical_changed=true selected_facts_invalid=true flag=%q", fts, calls, remaining, tool, flag)
 				if flag != "1" {
 					if result.Meta != nil {
 						require.NotContains(t, result.Meta.AdditionalFields, "gortex_projection_refusal")
@@ -144,7 +154,7 @@ func TestRegisteredMetadataReadRefusalEvidenceIsOptIn(t *testing.T) {
 				require.NotNil(t, result.Meta)
 				evidence := result.Meta.AdditionalFields["gortex_projection_refusal"]
 				require.Equal(t, map[string]any{"stage": "response.decoration", "guard": "owner_before"}, evidence)
-				t.Logf("REAL_METADATA_REFUSAL native_FTS=%d leaf_calls=%d remaining_original150=%s tool=%s evidence=%v", fts, calls, remaining, tool, evidence)
+				t.Logf("REAL_METADATA_REFUSAL native_FTS=%d leaf_calls=%d remaining_window=%s tool=%s evidence=%v", fts, calls, remaining, tool, evidence)
 			})
 		}
 	}

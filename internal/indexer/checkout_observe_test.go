@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -307,8 +308,13 @@ func TestObserveCheckoutPathStuckFamilyLeavesOtherRequestsAlone(t *testing.T) {
 	if err != nil || tracked.CatalogErr != nil {
 		t.Fatalf("register other family: %v %v", err, tracked.CatalogErr)
 	}
-	stuck := filepath.Join(base, "stuck")
-	builderGit(t, primary, "worktree", "add", "-b", "stuck", stuck)
+	// Discovery is one entry per checkout root, so each request is its own
+	// worktree of the stuck family.
+	stuckWorktree := func(name string) string {
+		root := filepath.Join(base, "stuck-"+name)
+		builderGit(t, primary, "worktree", "add", "-q", "--detach", root)
+		return root
+	}
 	late := filepath.Join(base, "late")
 	builderGit(t, other, "worktree", "add", "-b", "late", late)
 	outside := []string{filepath.Join(base, "plain")}
@@ -339,10 +345,9 @@ func TestObserveCheckoutPathStuckFamilyLeavesOtherRequestsAlone(t *testing.T) {
 			}
 		}
 	}()
-	stuckRoot := pathkey.CanonicalExistingRoot(stuck)
 	var entered atomic.Int32
 	lc.observationInventory = func(ctx context.Context, path string) (*gitstate.FamilyInventory, error) {
-		if pathkey.HasPathPrefix(path, stuckRoot) {
+		if strings.HasPrefix(filepath.Base(path), "stuck-") {
 			lc.observationMu.Lock()
 			job := lc.observationJobs[path]
 			lc.observationMu.Unlock()
@@ -377,10 +382,7 @@ func TestObserveCheckoutPathStuckFamilyLeavesOtherRequestsAlone(t *testing.T) {
 	requests := make([]string, requestCount)
 	errs := make([]error, len(requests))
 	for i := range requests {
-		requests[i] = filepath.Join(stuck, fmt.Sprintf("request-%d", i))
-		if err := os.Mkdir(requests[i], 0o755); err != nil {
-			t.Fatal(err)
-		}
+		requests[i] = stuckWorktree(fmt.Sprintf("request-%d", i))
 	}
 	// Busy callers alone do not prove occupied slots: their 250ms budget
 	// also includes marker/catalog work before admission. Establish eight
@@ -459,13 +461,10 @@ func TestObserveCheckoutPathStuckFamilyLeavesOtherRequestsAlone(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	extra := filepath.Join(stuck, "extra")
-	if err := os.Mkdir(extra, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	extra := stuckWorktree("extra")
 	_, _, err = lc.ObserveCheckoutPath(t.Context(), extra)
 	var pending *CheckoutDiscoveryPendingError
-	if !errors.Is(err, ErrCheckoutMutationBusy) || !errors.As(err, &pending) || !pathkey.EqualPaths(pending.Root, stuckRoot) || pending.Family != familyID || pending.Reason != checkoutDiscoveryFamilyCapacity {
+	if !errors.Is(err, ErrCheckoutMutationBusy) || !errors.As(err, &pending) || !pathkey.EqualPaths(pending.Root, pathkey.CanonicalExistingRoot(extra)) || pending.Family != familyID || pending.Reason != checkoutDiscoveryFamilyCapacity {
 		t.Errorf("stuck family's new path: %v", err)
 	}
 	if _, _, err := lc.ObserveCheckoutPath(t.Context(), draining); !errors.Is(err, ErrCheckoutMutationBusy) || checkoutDiscoveryReason(err) != checkoutDiscoveryDraining {
@@ -530,10 +529,9 @@ func TestObserveCheckoutPathDeniedDiscoveriesLeaveFamilyCapacity(t *testing.T) {
 	builderGit(t, primary, "worktree", "add", "-b", "own", worktree)
 	denied := errors.New("outside authorized workspace")
 	for i := range checkoutObservationFamilyCapacity {
-		dir := filepath.Join(primary, fmt.Sprintf("denied-%d", i))
-		if err := os.Mkdir(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		// One entry per checkout root: each denied discovery is its own worktree.
+		dir := filepath.Join(filepath.Dir(primary), fmt.Sprintf("denied-%d", i))
+		builderGit(t, primary, "worktree", "add", "-q", "--detach", dir)
 		if _, found, err := observeCheckoutUntilSettled(t, lc, dir, func(string) error { return denied }); found || !errors.Is(err, denied) {
 			t.Fatalf("denied observation %d: found=%v err=%v", i, found, err)
 		}

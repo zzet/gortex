@@ -53,6 +53,8 @@ type Handler struct {
 	mcpServer     *mcpserver.MCPServer
 	graph         graph.Store
 	repoSnapshot  repoSnapshotCache
+	statsSnapshot statsSnapshotCache
+	graphDumpSlot chan struct{}
 	graphPreview  graphPreviewCache
 	version       string
 	logger        *zap.Logger
@@ -85,10 +87,73 @@ type Handler struct {
 	// (pinned:false) instead of implying a hold they do not have.
 	baseLeases BaseCorpusLeases
 
+	// readAdmission admits a direct store read the way a tool call is
+	// admitted (see SetDirectReadAdmission). Nil admits every read.
+	readAdmission DirectReadAdmission
+
+	// cwdAdmission applies the daemon's complete tracked-repository admission to
+	// an explicit cwd on /v1/tools calls. It may return either a structured
+	// refusal or a synthetic readiness response. Nil preserves standalone-server
+	// behavior.
+	cwdAdmission func(context.Context, string, string, map[string]any) (int, []byte, bool)
+
 	// promoteTool promotes a deferred tool on demand before a by-name
 	// dispatch (see SetToolPromoter). Nil leaves deferred tools unreachable
 	// until something else promotes them.
 	promoteTool func(ctx context.Context, name string) bool
+
+	// sessionKnown reports whether a session id names a live,
+	// server-minted MCP session (see SetSessionLookup). An overlay
+	// cohort is accepted only under such a session. Nil knows no
+	// session, so every cohort request is refused.
+	sessionKnown func(id string) bool
+}
+
+// SetSessionLookup wires the check that an `Mcp-Session-Id` /
+// `?session_id=` names a live MCP session the server minted. It gates
+// only X-Gortex-Overlay-Session: a cohort lives under its session
+// (`<session-id>/<cohort>`), so it must belong to a session that
+// exists. The lookup must not create or refresh a session. Requests
+// without the cohort header are unaffected.
+func (h *Handler) SetSessionLookup(fn func(id string) bool) { h.sessionKnown = fn }
+
+// attachOverlayCohort attaches the request's X-Gortex-Overlay-Session
+// cohort to ctx, or refuses the request when the cohort has no session
+// to own it: no session id at all (overlay_cohort_requires_session), or
+// one the server does not know — never minted, expired, or ended
+// (overlay_cohort_session_unknown). A cohort name that is not 1-64
+// letters, digits, ".", "_" or "-" (in particular one containing "/")
+// is refused with overlay_cohort_invalid. A refused request never reaches
+// tool dispatch, so it neither creates a session nor touches overlay
+// state. Without the header ctx is returned unchanged.
+func (h *Handler) attachOverlayCohort(ctx context.Context, w http.ResponseWriter, r *http.Request) (context.Context, bool) {
+	cohort := r.Header.Get("X-Gortex-Overlay-Session")
+	if cohort == "" {
+		return ctx, true
+	}
+	sid := requestSessionID(r)
+	if sid == "" {
+		WriteJSON(w, http.StatusBadRequest, gortexmcp.StructuredError{
+			ErrorCode: gortexmcp.ErrCodeOverlayCohortRequiresSession,
+			Message:   gortexmcp.ErrOverlayCohortRequiresSession.Error(),
+		})
+		return ctx, false
+	}
+	if err := gortexmcp.ValidateOverlayCohortName(cohort); err != nil {
+		WriteJSON(w, http.StatusBadRequest, gortexmcp.StructuredError{
+			ErrorCode: gortexmcp.ErrCodeOverlayCohortInvalid,
+			Message:   err.Error(),
+		})
+		return ctx, false
+	}
+	if h.sessionKnown == nil || !h.sessionKnown(sid) {
+		WriteJSON(w, http.StatusNotFound, gortexmcp.StructuredError{
+			ErrorCode: gortexmcp.ErrCodeOverlayCohortSessionUnknown,
+			Message:   "X-Gortex-Overlay-Session names a cohort under an unknown or expired MCP session; open a new session and retry with its id",
+		})
+		return ctx, false
+	}
+	return gortexmcp.WithOverlayCohortID(ctx, cohort), true
 }
 
 // NewHandler creates an HTTP handler that dispatches to MCP tools.
@@ -101,6 +166,8 @@ func NewHandler(mcpServer *mcpserver.MCPServer, g graph.Store, version string, l
 		mux:       http.NewServeMux(),
 		startTime: time.Now(),
 		activity:  newActivityBuffer(100),
+
+		graphDumpSlot: make(chan struct{}, 1),
 	}
 	h.registerRoutes()
 	return h
@@ -150,19 +217,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) registerRoutes() {
-	h.mux.HandleFunc("GET /v1/health", h.handleHealth)
+	// Endpoints that read the shared store directly take the same read
+	// admission a tool call takes. Health only holds it: liveness must
+	// answer while a repository is pending.
+	h.mux.HandleFunc("GET /v1/health", h.admitDirectRead(h.handleHealth, nil, false))
 	h.mux.HandleFunc("GET /v1/tools", h.handleListTools)
 	h.mux.HandleFunc("POST /v1/tools/", h.handleToolCall)
-	h.mux.HandleFunc("GET /v1/stats", h.handleStats)
-	h.mux.HandleFunc("GET /v1/graph", h.handleGetGraph)
-	h.mux.HandleFunc("GET /v1/graph/constellation", h.handleConstellation)
-	h.mux.HandleFunc("GET /v1/graph/3d", h.handleGraph3D)
-	h.mux.HandleFunc("GET /v1/subgraph", h.handleSubGraph)
+	h.mux.HandleFunc("GET /v1/stats", h.admitDirectRead(h.handleStats, nil, true))
+	h.mux.HandleFunc("GET /v1/graph", h.admitDirectRead(h.handleGetGraph, h.graphReadScope, true))
+	h.mux.HandleFunc("GET /v1/graph/constellation", h.admitDirectRead(h.handleConstellation, nil, true))
+	h.mux.HandleFunc("GET /v1/graph/3d", h.admitDirectRead(h.handleGraph3D, nil, true))
+	h.mux.HandleFunc("GET /v1/subgraph", h.admitDirectRead(h.handleSubGraph, nil, true))
 	h.mux.HandleFunc("GET /v1/events", h.handleEvents)
 	h.mux.HandleFunc("GET /v1/activity", h.handleActivity)
-	h.mux.HandleFunc("GET /v1/caveats", h.handleCaveats)
-	h.mux.HandleFunc("GET /v1/dashboard", h.handleDashboard)
-	h.mux.HandleFunc("GET /v1/repos", h.handleRepos)
+	h.mux.HandleFunc("GET /v1/caveats", h.admitDirectRead(h.handleCaveats, nil, true))
+	h.mux.HandleFunc("GET /v1/dashboard", h.admitDirectRead(h.handleDashboard, nil, true))
+	h.mux.HandleFunc("GET /v1/repos", h.admitDirectRead(h.handleRepos, nil, true))
 	h.mux.HandleFunc("GET /v1/processes", h.handleProcesses)
 	h.mux.HandleFunc("GET /v1/contracts", h.handleContracts)
 	h.mux.HandleFunc("GET /v1/contracts/validate", h.handleContractsValidate)
@@ -179,7 +249,7 @@ func (h *Handler) registerRoutes() {
 	// doesn't yet know which server owns a given workspace; the
 	// response lets the daemon's lookup path skip a roundtrip on every
 	// subsequent query against the workspace.
-	h.mux.HandleFunc("GET /v1/workspaces/{ws}/repos", h.handleWorkspaceRoster)
+	h.mux.HandleFunc("GET /v1/workspaces/{ws}/repos", h.admitDirectRead(h.handleWorkspaceRoster, nil, true))
 	// Editor overlay sessions. Clients register a session, push file
 	// overlays for in-flight edits, and the server merges them on top
 	// of the indexed graph for the duration of the session. The actual
@@ -205,6 +275,13 @@ func (h *Handler) SetOverlayManager(m *daemon.OverlayManager) { h.overlays = m }
 func (h *Handler) SetRouter(r *daemon.Router) {
 	h.router = r
 	h.decision = daemon.NewProxyDecision(func() *daemon.Router { return h.router })
+}
+
+// SetCWDAdmission wires the MCP dispatcher's tracked-repository admission into
+// the REST tool entrypoint. Requests that do not name a cwd bypass this check.
+// A handled result supplies its HTTP status and already-encoded JSON body.
+func (h *Handler) SetCWDAdmission(fn func(context.Context, string, string, map[string]any) (int, []byte, bool)) {
+	h.cwdAdmission = fn
 }
 
 // SetToolPromoter wires the promote-on-demand hook for deferred tools.
@@ -286,14 +363,29 @@ func (h *Handler) peekRouteContext(body []byte, r *http.Request) (scope, cwd str
 		}
 	}
 	if cwd == "" {
-		// HTTP clients without an explicit cwd in the body can pass
-		// it via header — matches the daemon's session-cwd plumbing.
-		// Streamable HTTP transport trims this same header at every
-		// read site; match that so a padded value doesn't silently
-		// become the session's workspace boundary.
-		cwd = strings.TrimSpace(r.Header.Get("X-Gortex-Cwd"))
+		cwd = requestViewCWD(r)
 	}
 	return scope, cwd
+}
+
+// peekToolArguments returns the argument object accepted by the REST tool
+// endpoint. Nested MCP-style arguments take precedence over the legacy flat
+// body, matching the routing context parser above.
+func peekToolArguments(body []byte) map[string]any {
+	var nested struct {
+		Arguments map[string]any `json:"arguments"`
+	}
+	if json.Unmarshal(body, &nested) != nil {
+		return nil
+	}
+	if nested.Arguments != nil {
+		return nested.Arguments
+	}
+	var flat map[string]any
+	if json.Unmarshal(body, &flat) != nil {
+		return nil
+	}
+	return flat
 }
 
 // requestViewCWD returns the workspace boundary this request names: the
@@ -337,21 +429,25 @@ func requestSessionID(r *http.Request) string {
 // those endpoints run the full view seam with nothing to resolve from, so
 // SelectorAuto has no binding and every answer comes from the base corpus no
 // matter which checkout the caller is in.
-func (h *Handler) requestToolContext(r *http.Request) context.Context {
+//
+// It returns false after writing the refusal when the request names an
+// overlay cohort it cannot own (see attachOverlayCohort).
+func (h *Handler) requestToolContext(w http.ResponseWriter, r *http.Request) (context.Context, bool) {
 	if r == nil {
-		return context.Background()
+		return context.Background(), true
 	}
 	ctx := r.Context()
 	if sid := requestSessionID(r); sid != "" {
 		ctx = gortexmcp.WithSessionID(ctx, sid)
 	}
-	if cohort := r.Header.Get("X-Gortex-Overlay-Session"); cohort != "" {
-		ctx = gortexmcp.WithOverlayCohortID(ctx, cohort)
+	ctx, ok := h.attachOverlayCohort(ctx, w, r)
+	if !ok {
+		return ctx, false
 	}
 	if cwd := requestViewCWD(r); cwd != "" {
 		ctx = gortexmcp.WithSessionCWD(ctx, cwd)
 	}
-	return ctx
+	return ctx, true
 }
 
 // --- base-corpus binding for the non-tool /v1 reads ---
@@ -547,12 +643,15 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// length of the response.
 	read := h.beginBaseRead(r, "", graphview.CapSyntaxGraph)
 	defer read.release()
-	stats := h.graph.Stats()
+	// Health reports only the totals. Stats() also builds per-kind and
+	// per-language histograms with a scan of the corpus, which turns every
+	// health poll into a full read on a large store; the counters are O(1).
+	nodes, edges := h.graph.NodeCount(), h.graph.EdgeCount()
 	resp := HealthResponse{
 		Status:         "ok",
-		Indexed:        stats.TotalNodes > 0,
-		Nodes:          stats.TotalNodes,
-		Edges:          stats.TotalEdges,
+		Indexed:        nodes > 0,
+		Nodes:          nodes,
+		Edges:          edges,
 		Version:        h.version,
 		UptimeSeconds:  time.Since(h.startTime).Seconds(),
 		SchemaVersion:  SchemaVersion,
@@ -663,10 +762,13 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request) {
 	// restricted Mcp-Session-Id with a permissive
 	// X-Gortex-Overlay-Session, since both fed the same context value.
 	//
-	// `X-Gortex-Overlay-Session` is a NARROWER, separate override: it
-	// lets a caller scope overlay state (only) to a cohort id that
-	// differs from their own session — e.g. a CI harness orchestrating
-	// several overlay scopes from one connection. It flows through
+	// `X-Gortex-Overlay-Session` is a NARROWER, separate selector: it
+	// names an overlay cohort WITHIN the caller's own session — e.g. a
+	// CI harness orchestrating several overlay scopes from one
+	// connection. Its state is keyed `<session-id>/<cohort>`, so the
+	// header can never reach another session's overlays, and it is
+	// refused unless the session id names a live MCP session
+	// (attachOverlayCohort). It flows through
 	// gortexmcp.WithOverlayCohortID, which only the overlay subsystem's
 	// own accessors consult (overlay.go::wrapToolHandler and friends);
 	// every other per-session subsystem keeps reading the real session
@@ -682,8 +784,9 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request) {
 	if sid := requestSessionID(r); sid != "" {
 		ctx = gortexmcp.WithSessionID(ctx, sid)
 	}
-	if cohort := r.Header.Get("X-Gortex-Overlay-Session"); cohort != "" {
-		ctx = gortexmcp.WithOverlayCohortID(ctx, cohort)
+	ctx, ok := h.attachOverlayCohort(ctx, w, r)
+	if !ok {
+		return
 	}
 
 	// Peek the body for `workspace` / `cwd` overrides. `cwd` is
@@ -694,6 +797,14 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request) {
 	// the session's workspace boundary from context otherwise sees
 	// nothing and enforces no boundary at all.
 	scope, cwd := h.peekRouteContext(body, r)
+	if cwd != "" && h.cwdAdmission != nil {
+		if status, response, handled := h.cwdAdmission(ctx, cwd, toolName, peekToolArguments(body)); handled {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(response)
+			return
+		}
+	}
 	if cwd != "" {
 		ctx = gortexmcp.WithSessionCWD(ctx, cwd)
 	}
@@ -1002,6 +1113,39 @@ type GraphResponse struct {
 	View *BaseScopedRider `json:"view,omitempty"`
 }
 
+// graphDumpNodeLimit and graphDumpEdgeLimit cap a /v1/graph response. The
+// handler materializes every selected row and encodes one JSON document in
+// memory, so past these sizes the bounded preview endpoints are the answer.
+// Variables so tests can exercise the guard on small fixtures.
+var (
+	graphDumpNodeLimit = 200_000
+	graphDumpEdgeLimit = 1_000_000
+)
+
+// graphExportReader is a store that can stream a repository-scoped export
+// from one snapshot without reading the rest of the corpus.
+type graphExportReader interface {
+	ReadScopedGraphExport(ctx context.Context, repos []string, node func(*graph.Node) bool, edge func(*graph.Edge) bool) error
+}
+
+func graphDumpTooLarge(w http.ResponseWriter, nodes, edges int) {
+	WriteJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf(
+		"Graph dump is too large (%d nodes, %d edges; limits %d/%d); use /v1/graph/constellation or /v1/graph/3d, optionally with repo= and kind= filters",
+		nodes, edges, graphDumpNodeLimit, graphDumpEdgeLimit))
+}
+
+func briefNode(n *graph.Node) *graph.Node {
+	return &graph.Node{
+		ID:         n.ID,
+		Kind:       n.Kind,
+		Name:       n.Name,
+		FilePath:   n.FilePath,
+		StartLine:  n.StartLine,
+		Language:   n.Language,
+		RepoPrefix: n.RepoPrefix,
+	}
+}
+
 func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 	project := strings.TrimSpace(r.URL.Query().Get("project"))
 	repo := strings.TrimSpace(r.URL.Query().Get("repo"))
@@ -1009,6 +1153,18 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 	allowedPrefixes, err := h.resolveRepoFilter(project, repo)
 	if err != nil {
 		WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// One dump at a time: two concurrent exports can jointly exceed the
+	// daemon's memory budget even when each is under the limit.
+	select {
+	case h.graphDumpSlot <- struct{}{}:
+		defer func() { <-h.graphDumpSlot }()
+	case <-r.Context().Done():
+		return
+	default:
+		WriteJSONError(w, http.StatusServiceUnavailable, "Another graph dump is running; retry shortly")
 		return
 	}
 
@@ -1023,6 +1179,37 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 		graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
 	defer read.release()
 
+	// This endpoint materializes every selected node and edge and buffers one
+	// JSON document, which on a large store is a multi-GB allocation that
+	// stalls the daemon. One size guard applies to every request, scoped or
+	// not, and over the limit the answer is a 413. The store's row counters
+	// size it (the scoped sum reads one counter row per repository). It runs
+	// under the pin because, until the counters are ready, the whole-store
+	// counts fall back to a count over the generation. A refused dump loads
+	// no nodes or edges.
+	if allowedPrefixes == nil {
+		if nodes, edges := h.graph.NodeCount(), h.graph.EdgeCount(); nodes > graphDumpNodeLimit || edges > graphDumpEdgeLimit {
+			graphDumpTooLarge(w, nodes, edges)
+			return
+		}
+	} else {
+		estimates := h.graph.AllRepoMemoryEstimates()
+		var nodes, edges int
+		for prefix := range allowedPrefixes {
+			nodes += estimates[prefix].NodeCount
+			edges += estimates[prefix].EdgeCount
+		}
+		if nodes > graphDumpNodeLimit || edges > graphDumpEdgeLimit {
+			graphDumpTooLarge(w, nodes, edges)
+			return
+		}
+	}
+
+	if exporter, ok := h.graph.(graphExportReader); ok && allowedPrefixes != nil {
+		h.writeScopedGraphExport(w, r, exporter, allowedPrefixes, read)
+		return
+	}
+
 	nodes := h.graph.AllNodes()
 	edges := h.graph.AllEdges()
 
@@ -1034,15 +1221,7 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		briefNodes = append(briefNodes, &graph.Node{
-			ID:         n.ID,
-			Kind:       n.Kind,
-			Name:       n.Name,
-			FilePath:   n.FilePath,
-			StartLine:  n.StartLine,
-			Language:   n.Language,
-			RepoPrefix: n.RepoPrefix,
-		})
+		briefNodes = append(briefNodes, briefNode(n))
 		keptIDs[n.ID] = struct{}{}
 	}
 
@@ -1073,6 +1252,54 @@ func (h *Handler) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 		Nodes: briefNodes,
 		Edges: filteredEdges,
 		Stats: stats,
+		View:  read.close(),
+	})
+}
+
+// writeScopedGraphExport answers a repository-scoped dump from the store's
+// one-snapshot export: only the scoped repositories' rows are read, and the
+// request's context cancels the read. The counters that admitted the request
+// can lag the rows, so the limits are enforced again while reading.
+func (h *Handler) writeScopedGraphExport(w http.ResponseWriter, r *http.Request, exporter graphExportReader, allowedPrefixes map[string]struct{}, read *baseRead) {
+	prefixes := make([]string, 0, len(allowedPrefixes))
+	for prefix := range allowedPrefixes {
+		prefixes = append(prefixes, prefix)
+	}
+	briefNodes := make([]*graph.Node, 0, 256)
+	edges := make([]*graph.Edge, 0, 1024)
+	overflow := false
+	err := exporter.ReadScopedGraphExport(r.Context(), prefixes,
+		func(n *graph.Node) bool {
+			if len(briefNodes) >= graphDumpNodeLimit {
+				overflow = true
+				return false
+			}
+			briefNodes = append(briefNodes, briefNode(n))
+			return true
+		},
+		func(e *graph.Edge) bool {
+			if len(edges) >= graphDumpEdgeLimit {
+				overflow = true
+				return false
+			}
+			edges = append(edges, e)
+			return true
+		})
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		h.logger.Warn("scoped graph dump read failed", zap.Error(err))
+		WriteJSONError(w, http.StatusInternalServerError, "Graph dump could not be read")
+		return
+	}
+	if overflow {
+		graphDumpTooLarge(w, len(briefNodes), len(edges))
+		return
+	}
+	WriteJSON(w, http.StatusOK, GraphResponse{
+		Nodes: briefNodes,
+		Edges: edges,
 		View:  read.close(),
 	})
 }

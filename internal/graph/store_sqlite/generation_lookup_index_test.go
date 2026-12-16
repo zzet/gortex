@@ -41,7 +41,7 @@ const generationLookupEdgeGenerationQuery = `SELECT id, meta FROM edges WHERE vi
 
 const generationLookupRepoProjectionQuery = repoLanguageFileCountsSQL
 
-const generationLookupRepoLanguageCountQuery = `SELECT COUNT(*) FROM nodes WHERE repo_prefix = ? AND language IN (?) AND kind <> ? AND kind <> ? AND view_gen = ?`
+var generationLookupRepoLanguageCountQuery = repoLanguageCountSQL(1)
 
 var generationLookupNamePlanQuery = `SELECT ` + lookupNodeCols + ` FROM nodes WHERE name = ? AND view_gen = ? ORDER BY id`
 var generationLookupFilePlanQuery = `SELECT ` + lookupNodeCols + ` FROM nodes WHERE file_path = ? AND view_gen = ? ORDER BY id`

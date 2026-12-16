@@ -105,6 +105,24 @@ func Inspect(home string) InstallState {
 	return state
 }
 
+// UserSettingsEnv looks up a string value in user-level settings.json's env
+// block. The boolean distinguishes an explicitly empty value from an unset
+// or invalid setting.
+func UserSettingsEnv(home, name string) (string, bool) {
+	data, err := os.ReadFile(userSettingsPath(home))
+	if err != nil {
+		return "", false
+	}
+	var settings struct {
+		Env map[string]any `json:"env"`
+	}
+	if json.Unmarshal(data, &settings) != nil {
+		return "", false
+	}
+	value, ok := settings.Env[name].(string)
+	return value, ok
+}
+
 // postToolUseMatcherWatchesNativeTools reports whether a PostToolUse matcher
 // includes the native read-shaped tools — the enrich posture, where
 // InstallHookWithMode joins CurrentPostToolUseMatcher into the localization

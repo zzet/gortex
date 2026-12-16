@@ -121,18 +121,24 @@ func (s *Server) handleSearchAST(ctx context.Context, req mcp.CallToolRequest) (
 	}
 	s.enrichASTMatchesContext(ctx, res.Matches)
 
+	withheld := 0
 	if minFanIn > 0 {
-		res.Matches = filterByMinFanIn(s.readerFor(ctx), res.Matches, minFanIn)
+		res.Matches, withheld = filterByMinFanIn(s.readerFor(ctx), res.Matches, minFanIn)
 		res.Total = len(res.Matches)
 	}
 
-	return s.respondJSONOrTOON(ctx, req, map[string]any{
+	resp := map[string]any{
 		"matches":      res.Matches,
 		"total":        res.Total,
 		"truncated":    res.Truncated,
 		"files_walked": res.FilesWalked,
 		"errors":       res.Errors,
-	})
+	}
+	if withheld > 0 {
+		resp["attribution_withheld"] = withheld
+		resp["complete"] = false
+	}
+	return s.respondJSONOrTOON(ctx, req, resp)
 }
 
 // buildASTTargets walks the graph's KindFile nodes once and assembles
@@ -206,17 +212,23 @@ func (s *Server) buildASTTargets(ctx context.Context, language, pathPrefix strin
 	return out, nil
 }
 
-// filterByMinFanIn drops matches whose enclosing symbol has fewer
-// than `min` incoming edges. Without an enclosing symbol, the
-// match is preserved (we'd otherwise silently swallow file-level
-// matches that legitimately have no caller graph).
-func filterByMinFanIn(g graph.Reader, matches []astquery.Match, min int) []astquery.Match {
+// filterByMinFanIn drops matches whose enclosing symbol has fewer than `min`
+// incoming edges, and also drops matches whose attribution was withheld
+// (returning that withheld count so the caller can disclose incomplete
+// filtering). Genuine top-level matches (`SymbolID == "" && !AttributionWithheld`)
+// are preserved so file-level matches without a caller graph are not swallowed.
+func filterByMinFanIn(g graph.Reader, matches []astquery.Match, min int) ([]astquery.Match, int) {
 	if g == nil || min <= 0 {
-		return matches
+		return matches, 0
 	}
 	cache := make(map[string]int, len(matches))
 	out := matches[:0]
+	withheld := 0
 	for _, m := range matches {
+		if m.AttributionWithheld {
+			withheld++
+			continue
+		}
 		if m.SymbolID == "" {
 			out = append(out, m)
 			continue
@@ -230,7 +242,7 @@ func filterByMinFanIn(g graph.Reader, matches []astquery.Match, min int) []astqu
 			out = append(out, m)
 		}
 	}
-	return out
+	return out, withheld
 }
 
 // boolArg returns (value, set) — set is false when the caller didn't

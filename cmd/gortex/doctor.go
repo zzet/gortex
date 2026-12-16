@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -111,6 +112,11 @@ type DoctorEnvironment struct {
 	DaemonVersion      string `json:"daemon_version,omitempty"`
 	DaemonError        string `json:"daemon_error,omitempty"`
 	VersionSkewWarning string `json:"version_skew_warning,omitempty"`
+	// ProxyLastEvent and ProxyLastAbnormalEvent are the newest entries of
+	// the `gortex mcp` event log: the newest of any kind, and the newest
+	// that was not a host closing its session.
+	ProxyLastEvent         *proxyEvent `json:"proxy_last_event,omitempty"`
+	ProxyLastAbnormalEvent *proxyEvent `json:"proxy_last_abnormal_event,omitempty"`
 }
 
 // DoctorAgentReport is one agent's slice of the doctor output.
@@ -228,6 +234,7 @@ func doctorExit(r doctorRuntime) error {
 func doctorEnvironment() DoctorEnvironment {
 	out := DoctorEnvironment{DaemonSocket: daemon.SocketPath()}
 	out.CLIVersion = canonicalVersion()
+	out.ProxyLastEvent, out.ProxyLastAbnormalEvent = readProxyEvents(defaultProxyEventLogPath())
 	if p, err := exec.LookPath("gortex"); err == nil {
 		out.BinaryOnPath = true
 		out.BinaryPath = p
@@ -368,7 +375,25 @@ func printDoctorEnvironment(w io.Writer, env DoctorEnvironment) {
 	} else {
 		fmt.Fprintf(w, "  %s daemon handshake: %s\n", glyphCross, env.DaemonError)
 	}
+	if env.ProxyLastEvent != nil {
+		fmt.Fprintf(w, "  %s last mcp proxy event: %s\n", glyphAbsent, formatProxyEvent(*env.ProxyLastEvent))
+	}
+	if env.ProxyLastAbnormalEvent != nil && env.ProxyLastAbnormalEvent != env.ProxyLastEvent {
+		fmt.Fprintf(w, "  %s last abnormal mcp proxy event: %s\n", glyphWarn, formatProxyEvent(*env.ProxyLastAbnormalEvent))
+	}
 	fmt.Fprintln(w)
+}
+
+// formatProxyEvent renders one event-log entry on a line.
+func formatProxyEvent(e proxyEvent) string {
+	line := e.At.Local().Format(time.RFC3339) + " " + e.Event + " (" + e.Cause + ")"
+	if e.ClientName != "" {
+		line += ", client " + e.ClientName
+	}
+	if e.DaemonVersion != "" {
+		line += ", daemon " + e.DaemonVersion
+	}
+	return line
 }
 
 // The doctor's status markers. The distinction between glyphAbsent and

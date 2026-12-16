@@ -7,11 +7,11 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -398,16 +398,92 @@ func TestDetectParentCancelExitsFast(t *testing.T) {
 	}
 }
 
+func TestDetectLoweringComposesUntrackedTruncation(t *testing.T) {
+	f := newBudgetDetectFixture(t)
+	const added, blocked = "untracked-a.go", "untracked-b.go"
+	f.store.AddBatch([]*graph.Node{
+		{ID: "New", Name: "New", Kind: graph.KindFunction, FilePath: added, StartLine: 1, EndLine: 2},
+	}, nil)
+	f.use(&blockingFileLookupStore{Store: f.store, block: blocked})
+	stubDetectGitDiff(t, &analysis.DiffResult{
+		Hunks:        []analysis.DiffHunk{{FilePath: f.a, StartLine: 3, EndLine: 7}},
+		ChangedFiles: []string{f.a, added, blocked},
+		FileChanges: []analysis.FileChange{
+			{Path: f.a, Kind: analysis.FileModified},
+			{Path: added, Kind: analysis.FileAdded, Untracked: true},
+			{Path: blocked, Kind: analysis.FileAdded, Untracked: true},
+		},
+		UntrackedTruncated: true,
+		UntrackedAtLeast:   3,
+	})
+	req := budgetDetectRequest(map[string]any{
+		"scope":           "unstaged",
+		"answer_deadline": time.Now().Add(2 * time.Second).Format(time.RFC3339Nano),
+	})
+	result, err := f.server.handleDetectChanges(t.Context(), req)
+	require.NoError(t, err)
+	require.False(t, result.IsError, "%s", toolText(result))
+	payload := lifecycleResultPayload(t, result)
+	require.NotContains(t, payload, "files_pending")
+	require.Equal(t, []string{"Alpha", "New"}, symbolIDsOf(t, payload))
+	require.Equal(t, []any{f.a, added, blocked}, payload["changed_files"])
+	require.Equal(t, true, payload["untracked_truncated"])
+	require.Equal(t, float64(3), payload["untracked_at_least"])
+	require.Equal(t, true, payload["lowering_truncated"])
+	require.Equal(t, []any{blocked}, payload["unjoined_files"])
+	require.Equal(t, false, payload["complete"])
+	require.Equal(t, float64(1), payload["counts"].(map[string]any)["seed_symbols"])
+}
+
+func TestDetectAnswerDeadlineSharesPhaseBudget(t *testing.T) {
+	f := newBudgetDetectFixture(t)
+	stubDetectImpact(t, blockedImpact(nil))
+	answer := time.Now().Add(2 * time.Second)
+	req := budgetDetectRequest(map[string]any{"answer_deadline": answer.Format(time.RFC3339Nano)})
+	result, err := f.server.handleDetectChanges(t.Context(), req)
+	require.NoError(t, err)
+	require.False(t, result.IsError, "%s", toolText(result))
+	payload := lifecycleResultPayload(t, result)
+	require.NotContains(t, payload, "files_pending")
+	require.NotEmpty(t, payload["changed_files"])
+	require.Contains(t, payload, "timings_ms")
+	require.Equal(t, false, payload["complete"])
+	require.Equal(t, true, payload["truncated"])
+}
+
+func TestDetectCallerDeadlinePrecedesAnswerDeadline(t *testing.T) {
+	f := newBudgetDetectFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	answer, ok := ctx.Deadline()
+	require.True(t, ok)
+	answer = answer.Add(time.Minute)
+	original := detectGitDiffFn
+	detectGitDiffFn = func(ctx context.Context, repoRoot, repoPrefix, scope, baseRef string) (*analysis.DiffResult, error) {
+		if ctx.Value(detectByDeadlineRunKey{}) != nil {
+			return nil, fmt.Errorf("a later answer deadline wrapped the caller's request")
+		}
+		return original(ctx, repoRoot, repoPrefix, scope, baseRef)
+	}
+	req := budgetDetectRequest(map[string]any{"answer_deadline": answer.Format(time.RFC3339Nano)})
+	result, err := f.server.handleDetectChanges(ctx, req)
+	require.NoError(t, err)
+	require.False(t, result.IsError, "%s", toolText(result))
+}
+
 // A git failure is a tool error and never reads as "no changes".
 func TestDetectGitFailureStaysToolError(t *testing.T) {
 	f := newBudgetDetectFixture(t)
 	detectGitDiffFn = func(ctx context.Context, repoRoot, repoPrefix, scope, baseRef string) (*analysis.DiffResult, error) {
 		return analysis.MapGitDiffContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
 	}
-	result, err := f.server.handleDetectChanges(context.Background(), budgetDetectRequest(map[string]any{"base_ref": "no-such-ref"}))
-	require.NoError(t, err)
-	require.True(t, result.IsError, "a failed git diff answered: %s", toolText(result))
-	require.NotContains(t, toolText(result), "no changes detected")
+	for _, answer := range []string{"", time.Now().Add(5 * time.Second).Format(time.RFC3339Nano)} {
+		req := budgetDetectRequest(map[string]any{"base_ref": "no-such-ref", "answer_deadline": answer})
+		result, err := f.server.handleDetectChanges(t.Context(), req)
+		require.NoError(t, err)
+		require.True(t, result.IsError, "a failed git diff answered: %s", toolText(result))
+		require.NotContains(t, toolText(result), "no changes detected")
+	}
 }
 
 // Envelope keys per arm. Each arm carries the keys it carried before plus the
@@ -575,51 +651,4 @@ func TestDetectImpactBudgetExpiryIncomplete(t *testing.T) {
 	require.GreaterOrEqual(t, time.Since(started), detectImpactCap)
 	require.Equal(t, false, payload["complete"])
 	require.Equal(t, true, payload["truncated"])
-}
-
-// diff_context's per-file walks share one impact budget: the call does not
-// spend a fresh 3 s per file, and files the budget does not reach are UNKNOWN.
-func TestDiffContextBudgetHit(t *testing.T) {
-	f := newBudgetDetectFixture(t)
-	stubDetectImpact(t, blockedImpact(nil))
-	req := mcpgo.CallToolRequest{}
-	req.Params.Name = "diff_context"
-	req.Params.Arguments = map[string]any{"scope": "compare", "base_ref": "base-ref", "format": "json"}
-	started := time.Now()
-	result, err := f.server.handleDiffContext(softDeadlineContext(t, 400*time.Millisecond), req)
-	require.NoError(t, err)
-	require.Less(t, time.Since(started), 400*time.Millisecond+300*time.Millisecond)
-	payload := lifecycleResultPayload(t, result)
-	require.Equal(t, false, payload["complete"])
-	require.Equal(t, true, payload["impact_truncated"])
-	files, _ := payload["files"].([]any)
-	require.Len(t, files, 3)
-	unknown := 0
-	for _, raw := range files {
-		if raw.(map[string]any)["risk"] == diffRiskUnknown {
-			unknown++
-		}
-	}
-	require.GreaterOrEqual(t, unknown, 2, "files past the shared budget were walked anyway: %v", files)
-}
-
-func TestPRContextBudgetHit(t *testing.T) {
-	f := newBudgetDetectFixture(t)
-	stubDetectImpact(t, blockedImpact(nil))
-	req := mcpgo.CallToolRequest{}
-	req.Params.Name = "pr_review_context"
-	req.Params.Arguments = map[string]any{"ids": "Alpha,Beta,Gamma", "sections": "diff_context", "verify": false, "audit_config": false, "format": "json"}
-	started := time.Now()
-	result, err := f.server.handlePRReviewContext(softDeadlineContext(t, 400*time.Millisecond), req)
-	require.NoError(t, err)
-	require.Less(t, time.Since(started), 400*time.Millisecond+300*time.Millisecond)
-	payload := lifecycleResultPayload(t, result)
-	require.Equal(t, true, payload["impact_truncated"])
-	symbols, _ := payload["diff_context"].([]any)
-	require.NotEmpty(t, symbols)
-	risks := make([]string, 0, len(symbols))
-	for _, raw := range symbols {
-		risks = append(risks, raw.(map[string]any)["risk"].(string))
-	}
-	require.Contains(t, strings.Join(risks, ","), diffRiskUnknown)
 }

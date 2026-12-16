@@ -83,6 +83,43 @@ func TestHealth_DefaultPosture(t *testing.T) {
 	}
 }
 
+// statsFailStore fails the test if anything calls Stats(): health must
+// answer from the node and edge counters, not the full stats scan.
+type statsFailStore struct {
+	graph.Store
+	t *testing.T
+}
+
+func (s statsFailStore) Stats() graph.GraphStats {
+	s.t.Helper()
+	s.t.Error("handleHealth called Stats(); it must read NodeCount/EdgeCount")
+	return s.Store.Stats()
+}
+
+// TestHealthAnswersFromCountersNotStats pins the health totals to the
+// counters. Stats() also builds per-kind and per-language histograms
+// with a corpus scan, so a revert to it would make every health poll a
+// full read on a large store.
+func TestHealthAnswersFromCountersNotStats(t *testing.T) {
+	store := statsFailStore{Store: seededGraph(t), t: t}
+	srv := mcpserver.NewMCPServer("gortex-test", "0.0.1-test", mcpserver.WithToolCapabilities(false))
+	h := NewHandler(srv, store, "0.0.1-test", zap.NewNop())
+
+	rec := httptest.NewRecorder()
+	h.handleHealth(rec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d", rec.Code)
+	}
+	var resp HealthResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp.Nodes != 2 || resp.Edges != 1 || !resp.Indexed {
+		t.Errorf("health = nodes %d, edges %d, indexed %v; want 2, 1, true",
+			resp.Nodes, resp.Edges, resp.Indexed)
+	}
+}
+
 func hasCap(caps []string, want string) bool {
 	for _, c := range caps {
 		if c == want {

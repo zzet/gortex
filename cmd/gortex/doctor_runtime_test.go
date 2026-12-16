@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/antigravity"
@@ -120,6 +121,59 @@ func TestDoctorProbeAgentNamesMatchTheHookWriter(t *testing.T) {
 	hooks.SetAgent("")
 	if got := hooks.ActiveAgent(); got != hooks.AgentClaudeCode {
 		t.Errorf("the empty --agent default records %q, want %q", got, hooks.AgentClaudeCode)
+	}
+}
+
+func TestDoctorClaudeStopDiagnosticsEnvPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		shell string
+		env   string
+		want  doctor.Severity
+	}{
+		{"settings enable", "off", `{"GORTEX_HOOK_STOP_DIAGNOSTICS":"on"}`, doctor.SeverityWarn},
+		{"settings disable", "on", `{"GORTEX_HOOK_STOP_DIAGNOSTICS":"off"}`, doctor.SeverityInfo},
+		{"settings empty", "off", `{"GORTEX_HOOK_STOP_DIAGNOSTICS":""}`, doctor.SeverityWarn},
+		{"settings missing key", "off", `{}`, doctor.SeverityInfo},
+		{"settings invalid value", "off", `{"GORTEX_HOOK_STOP_DIAGNOSTICS":false}`, doctor.SeverityInfo},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			testenv.SandboxAt(t, home)
+			t.Setenv("CLAUDE_CONFIG_DIR", "")
+			t.Setenv(hooks.StopDiagnosticsEnvVar, tc.shell)
+			path := filepath.Join(home, ".claude", "settings.json")
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			settings := `{"env":` + tc.env + `,"hooks":{"Stop":[{"hooks":[{"type":"command","command":"gortex hook"}]}]}}`
+			if err := os.WriteFile(path, []byte(settings), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			activity := hooks.EffectivenessSummary{
+				Present:    true,
+				WindowRows: 1,
+				Attributed: true,
+				ByAgent: map[string]map[string]hooks.EventActivity{
+					hooks.AgentClaudeCode: {"Stop": {Runs: 1}},
+				},
+			}
+			for _, probe := range doctorAgentProbes(home) {
+				if probe.agent != hooks.AgentClaudeCode {
+					continue
+				}
+				for _, finding := range probe.run(time.Time{}, activity, time.Now()).Findings {
+					if strings.HasPrefix(finding.Summary, "Stop ran 1 time(s) and injected context 0 times") {
+						if finding.Severity != tc.want {
+							t.Errorf("severity = %s, want %s: %s", finding.Severity, tc.want, finding.Summary)
+						}
+						return
+					}
+				}
+				t.Fatal("doctor did not report the silent Stop hook")
+			}
+			t.Fatal("doctor did not probe Claude Code")
+		})
 	}
 }
 
@@ -545,4 +599,36 @@ func TestDoctorRuntimeOhMyPiHooksDisabledRemedies(t *testing.T) {
 		}
 		t.Fatal("oh-my-pi not reported")
 	})
+}
+
+// A Codex MCP entry whose command an upgrade removed cannot start the server.
+// Doctor names the entry's state in the report, raises a blocker with the
+// reinstall remedy, and shows it in the install section.
+func TestDoctorReportsCodexMCPStanzaStatus(t *testing.T) {
+	home := t.TempDir()
+	testenv.SandboxAt(t, home)
+	config := filepath.Join(home, ".codex", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(config), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.ToSlash(filepath.Join(t.TempDir(), "removed", "gortex"))
+	body := "[mcp_servers.gortex]\ncommand = \"" + gone + "\"\nargs = [\"mcp\"]\n"
+	if err := os.WriteFile(config, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got := codexRuntime(t, collectRuntime(home, 7))
+
+	if got.Install.MCPStanza != codex.MCPStanzaStaleCommandMissing {
+		t.Fatalf("mcp_stanza = %q, want %q", got.Install.MCPStanza, codex.MCPStanzaStaleCommandMissing)
+	}
+	found := doctorFinding(t, got, "no longer exists")
+	if found.Severity != doctor.SeverityBlocker || !strings.Contains(found.Remedy, "gortex install --agents=codex") {
+		t.Fatalf("finding = %+v, want a blocker with the reinstall remedy", found)
+	}
+	var buf bytes.Buffer
+	printAgentRuntime(&buf, got, hooks.EffectivenessSummary{})
+	if !strings.Contains(buf.String(), "mcp server entry stale_command_missing") {
+		t.Fatalf("install section does not show the entry's state:\n%s", buf.String())
+	}
 }
