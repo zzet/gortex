@@ -385,6 +385,11 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				return mcp.NewToolResultError(err.Error()), nil
 			}
 		}
+		if legacyName == "graph_stats" {
+			if err := checkBareOwnerAggregate(ctx, bareFences, true); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+		}
 		if status := contractConsumerStatusFromContext(ctx); status != nil && status.mode == contractConsumerRequired && OverlayViewFromContext(ctx) != nil {
 			return mcp.NewToolResultError(graphview.NewViewError(graphview.CodeRequiredCapabilityIncomplete,
 				"accepted contract analysis does not certify unpublished editor buffers").Error()), nil
