@@ -2,6 +2,8 @@ package gitstate
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +35,114 @@ func (h HeadEvidence) Usable() bool { return h.e.ok }
 // Unchanged reports whether every HEAD-deciding file still has the identity
 // captured. Unusable evidence is never unchanged.
 func (h HeadEvidence) Unchanged() bool { return h.e.unchanged() }
+
+// ObservedRouteBehind reports evidence that a published fingerprint no longer
+// describes the working tree. A sampled fingerprint includes the HEAD tree
+// and the dirty bytes. If it still matches, the sampled HEAD files can show
+// that another checkout or commit has happened before the next Git sample.
+// It never takes a sample or waits for the sampling lease.
+func (s *DirtySampler) ObservedRouteBehind(fingerprint string) bool {
+	if s == nil || fingerprint == "" {
+		return false
+	}
+	s.mu.Lock()
+	last, head := s.last, s.lastHead
+	s.mu.Unlock()
+	if last.Fingerprint == "" {
+		return false
+	}
+	if last.Fingerprint != fingerprint {
+		return true
+	}
+	if head.ok {
+		return !head.unchanged()
+	}
+	return !s.routeHeadMatches(last)
+}
+
+// routeHeadMatches checks HEAD and the sampled branch in the files backend. An
+// unreadable or moving marker cannot establish that the route is current.
+func (s *DirtySampler) routeHeadMatches(last DirtySnapshot) bool {
+	if !isOID(last.HeadCommit) || isZeroOID(last.HeadCommit) {
+		return false
+	}
+	gitDir, commonDir, ok := s.gitDirs()
+	if !ok {
+		return false
+	}
+	headPath := filepath.Join(gitDir, "HEAD")
+	wantHead := last.HeadCommit
+	if last.HeadRef != "" {
+		ref := last.HeadRef
+		local := filepath.FromSlash(ref)
+		if _, err := os.Lstat(filepath.Join(commonDir, "reftable")); !errors.Is(err, fs.ErrNotExist) {
+			return false
+		}
+		if !strings.HasPrefix(ref, "refs/heads/") || strings.ContainsAny(ref, "\\:") ||
+			!filepath.IsLocal(local) || filepath.ToSlash(filepath.Clean(local)) != ref {
+			return false
+		}
+		wantHead = "ref: " + ref
+	}
+	for range 2 {
+		if marker := readWorktreeMarker(headPath); marker != wantHead {
+			return false
+		}
+		if last.HeadRef != "" && routeBranchOID(commonDir, last.HeadRef) != last.HeadCommit {
+			return false
+		}
+	}
+	return true
+}
+
+// routeBranchOID prefers the loose ref. A missing loose ref can be packed;
+// readWorktreeMarkerBytes bounds the packed lookup just like a HEAD lookup.
+func routeBranchOID(commonDir, ref string) string {
+	raw, err := readWorktreeMarkerBytes(filepath.Join(commonDir, filepath.FromSlash(ref)))
+	if err == nil {
+		return strings.TrimSpace(string(raw))
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return ""
+	}
+	raw, err = readWorktreeMarkerBytes(filepath.Join(commonDir, "packed-refs"))
+	if err != nil {
+		return ""
+	}
+	return routePackedRefOID(string(raw), ref)
+}
+
+func routePackedRefOID(contents, ref string) string {
+	var result string
+	previousOIDLength := 0
+	for line := range strings.SplitSeq(strings.TrimSuffix(contents, "\n"), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if strings.HasPrefix(line, "#") {
+			previousOIDLength = 0
+			continue
+		}
+		if peeled, ok := strings.CutPrefix(line, "^"); ok {
+			if len(peeled) != previousOIDLength || !isOID(peeled) || isZeroOID(peeled) {
+				return ""
+			}
+			previousOIDLength = 0
+			continue
+		}
+		oid, name, ok := strings.Cut(line, " ")
+		if !ok || !isOID(oid) || isZeroOID(oid) || !strings.HasPrefix(name, "refs/") ||
+			len(name) == len("refs/") || strings.ContainsAny(name, " \t\r\x00") {
+			return ""
+		}
+		previousOIDLength = len(oid)
+		if name == ref {
+			if result != "" {
+				return ""
+			}
+			result = oid
+		}
+	}
+	return result
+}
 
 // headFileDetached reads the worktree's HEAD file without running git:
 // detached is true when it holds an object id, false when it is a symbolic

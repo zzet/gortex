@@ -448,6 +448,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				probe()
 			}
 		}
+		if view != nil && len(view.pendingGraphProjectionKeys) > 0 {
+			ctx = withRequestProjectionFacts(ctx)
+		}
 		res, hErr := s.invokeAcknowledgedLeaf(ctx, req, h)
 		// A refusal carries no answer to tear, so it stands. Audited reads
 		// with a projection allowance are checked later, once their own
@@ -485,6 +488,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// exact:false + a fallback_reason to a caller that had asked never to
 		// receive one. See refuseWithdrawnExactness.
 		if hErr == nil {
+			s.markWorktreeRouteBehind(ctx, req.Params.Name, view)
 			if refused := s.refuseWithdrawnExactness(req.Params.Name, requireExactView, view); refused != nil {
 				noteFreshSymbolWithdrawal(ctx, view, res)
 				// A late refusal is still a call that RAN, unlike every other
@@ -1099,6 +1103,11 @@ func lateExactnessRefusalIsSafe(tool string) bool {
 // can pattern-match on a single substring across overlay-push and
 // plain-write paths: "re-read and resubmit".
 const errBaseSHADrift = "base_sha mismatch — re-read and resubmit"
+
+// errTargetFileChanged is returned when the target file changes on disk
+// between being read/inspected by edit_file or write_file (without a
+// caller-supplied base_sha) and the final guarded commit.
+const errTargetFileChanged = "file changed since it was read — re-read and resubmit"
 
 // gitBlobSHA computes the git blob SHA-1 of the given content. The
 // hash matches `git ls-files -s` / `git hash-object` output (i.e.
