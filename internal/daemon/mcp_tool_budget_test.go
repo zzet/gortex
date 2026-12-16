@@ -129,6 +129,50 @@ func TestLaunchRequestLongToolOutlivesDefaultBudget(t *testing.T) {
 	}
 }
 
+// The admin tool has a long lifetime, but a client cancellation must still
+// reach the in-flight call and return an unknown-delivery outcome.
+func TestLaunchRequestLongAdminStillHonorsClientCancellation(t *testing.T) {
+	const defaultBudget = 50 * time.Millisecond
+	t.Setenv(MCPLongToolCallTimeoutEnv, "5s")
+	for _, tool := range []string{"set_primary_checkout", "untrack_repository", "reconcile_checkouts"} {
+		t.Run(tool, func(t *testing.T) {
+			started := make(chan time.Duration, 1)
+			canceled := make(chan error, 1)
+			conn, reader, _ := startMCPConnectionTest(t, defaultBudget, func(ctx context.Context, _ []byte) ([]byte, error) {
+				deadline, _ := ctx.Deadline()
+				started <- time.Until(deadline)
+				<-ctx.Done()
+				canceled <- ctx.Err()
+				return nil, ctx.Err()
+			})
+			frame := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, tool)
+			writeMCPTestFrame(t, conn, frame)
+			select {
+			case remaining := <-started:
+				if remaining <= defaultBudget {
+					t.Fatalf("admin call has %s remaining, want more than %s", remaining, defaultBudget)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("admin call did not start")
+			}
+			writeMCPTestFrame(t, conn, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"test"}}`)
+			response := readMCPTestResponse(t, conn, reader)
+			if string(response.ID) != "1" || response.Error == nil || response.Error.Code != mcpRequestCancelledCode ||
+				response.Error.Data["delivery_unknown"] != true || response.Error.Data["retryable"] != false {
+				t.Fatalf("admin cancellation response = %#v", response)
+			}
+			select {
+			case err := <-canceled:
+				if err != context.Canceled {
+					t.Fatalf("admin dispatcher ended with %v, want cancellation", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("admin dispatcher did not observe cancellation")
+			}
+		})
+	}
+}
+
 func TestLaunchRequestFastToolKeepsDefaultBudget(t *testing.T) {
 	t.Setenv(MCPLongToolCallTimeoutEnv, "400ms")
 	conn, reader, _ := startMCPConnectionTest(t, 50*time.Millisecond, func(ctx context.Context, frame []byte) ([]byte, error) {
