@@ -181,6 +181,7 @@ func (s *Server) registerEnhancementTools() {
 			mcp.WithString("repo", mcp.Description("Filter results to a specific repository prefix")),
 			mcp.WithString("project", mcp.Description("Filter results to repositories in a specific project")),
 			mcp.WithString("ref", mcp.Description("Filter results to repositories with a specific reference tag")),
+			withScopeParams("scope", "workspace"),
 		),
 		s.handleWinnowSymbols,
 	)
@@ -275,6 +276,7 @@ func (s *Server) registerEnhancementTools() {
 			mcp.WithBoolean("compact", mcp.Description("One-line-per-contract text output")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed; truncation metadata rides on the response. Omit for no cap.")),
+			withScopeParams("scope", "workspace"),
 		),
 		s.handleContracts,
 	)
@@ -290,6 +292,7 @@ func (s *Server) registerEnhancementTools() {
 			mcp.WithString("ref", mcp.Description("Filter to repositories tagged with this ref")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed; truncation metadata rides on the response. Omit for no cap.")),
+			withScopeParams("scope", "workspace"),
 		),
 		s.handleAPIImpact,
 	)
@@ -320,6 +323,8 @@ func (s *Server) registerEnhancementTools() {
 			mcp.WithNumber("max_symbols", mcp.Description("Max symbols to include (default: 5)")),
 			mcp.WithString("format", mcp.Description("Output format: markdown (default) or json")),
 			mcp.WithNumber("token_budget", mcp.Description("Approximate token budget for output (default: 2000, max: 8000)")),
+			withSmartContextPackParams(),
+			withScopeParams("repo", "project", "ref", "workspace", "scope"),
 		),
 		s.handleExportContext,
 	)

@@ -42,6 +42,7 @@ func (s *Server) registerFindFilesTool() {
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) -- its repositories and paths narrow the matches. Ignored for repositories when an explicit repo / project / ref is also given.")),
 			mcp.WithNumber("limit", mcp.Description("Max files to return (default 50, capped at 500).")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (compact wire format), or toon.")),
+			withScopeParams("ref"),
 		),
 		s.handleFindFiles,
 	)

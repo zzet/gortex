@@ -55,8 +55,12 @@ func serializeToolsList(t *testing.T, preset, mode string) (int, []string) {
 // bounded `**` glob description landed on find_files / get_editing_context /
 // read_file (~194 bytes across the three). Measured core cost is 97440
 // bytes; the rounded margin stays below 1%.
+//
+// Re-based 97500 → 98200 when the tools that honour the scope keys and
+// compact declared them (#2289, ~625 bytes across core). Measured core cost
+// is 98104 bytes; the rounded margin stays below 1%.
 const (
-	corePresetBaselineBytes = 97500
+	corePresetBaselineBytes = 98200
 	fullPresetBaselineBytes = 289808
 )
 
@@ -101,7 +105,12 @@ const (
 // `allow_secrets` option (#635: a closed schema must declare every
 // key its handler reads). Measured cost is 30059 bytes; ~41 bytes of slack,
 // the rounded margin remains below 1%.
-const agentPresetByteCeiling = 30100
+//
+// Re-based 30100 → 30400 when the tools that honour the scope keys and
+// compact declared them (#2289), smart_context and search_text among the
+// agent tools. Measured cost is 30328 bytes; the rounded margin remains
+// below 1%.
+const agentPresetByteCeiling = 30400
 
 // localizationPresetByteCeiling is the hard budget for the diet
 // localization preset (the `localization` instruction profile's tool
@@ -131,7 +140,11 @@ const agentPresetByteCeiling = 30100
 // `allow_secrets` option (#635), the same shared tool the agent
 // surface carries. Measured cost is 21616 bytes; ~84 bytes of slack, the
 // rounded margin remains below 1%.
-const localizationPresetByteCeiling = 21700
+//
+// Re-based 21700 → 22050 for the same #2289 scope-key declarations on the
+// shared tools. Measured cost is 21985 bytes; the rounded margin remains
+// below 1%.
+const localizationPresetByteCeiling = 22050
 
 // TestToolsListByteCeilings is the permanent measurement gate: it prints the
 // cold tools/list byte cost of every preset and asserts the agent preset
