@@ -501,8 +501,9 @@ func deferredAliasWarmup(t *testing.T) (string, string, *MultiIndexer, *Indexer,
 	return root, configPath, mi, idx, store
 }
 
-// A save that overtakes deferred warmup restages only itself. Warmup keeps
-// its inputs and still certifies them once its shared resolve finishes.
+// A save that overtakes deferred warmup restages only itself. No shared
+// resolve has picked warmup up yet, so the save certifies; warmup keeps its
+// inputs and certifies them again once its shared resolve finishes.
 func TestTSConfigPathAlias_SaveOvertakingDeferredWarmupRestagesOnlyItself(t *testing.T) {
 	root, _, mi, idx, store := deferredAliasWarmup(t)
 
@@ -511,27 +512,75 @@ func TestTSConfigPathAlias_SaveOvertakingDeferredWarmupRestagesOnlyItself(t *tes
 	result, err := idx.IncrementalReindexPaths(root, []string{caller})
 	require.NoError(t, err)
 	require.Equal(t, 1, result.StaleFileCount, "a save overtaking warmup must restage only itself")
-	digest, err := store.TSAliasDigest("repo")
+	certified, err := store.TSAliasDigest("repo")
 	require.NoError(t, err)
-	require.Empty(t, digest, "warmup's shared resolve has not run yet")
+	require.NotEmpty(t, certified, "no shared resolve claimed warmup, so the save certifies")
 	idx.resolutionMu.Lock()
 	require.NotNil(t, idx.warmResolution, "the save must keep warmup's inputs pending")
 	idx.resolutionMu.Unlock()
+	require.NotNil(t, idx.activeResolution.Load(), "pending warmup keeps its inputs pinned")
 
 	require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
 	require.Equal(t, "repo/new/auth.ts::useRedirect", callTargetForName(t, store, "repo/pages/index.ts", "run"))
 	require.Equal(t, "repo/new/auth.ts::useRedirect", callTargetForName(t, store, "repo/pages/other.ts", "other"))
-	digest, err = store.TSAliasDigest("repo")
+	digest, err := store.TSAliasDigest("repo")
 	require.NoError(t, err)
-	require.NotEmpty(t, digest, "warmup must still certify its inputs")
+	require.Equal(t, certified, digest, "warmup must still certify its inputs")
 	idx.resolutionMu.Lock()
 	require.Nil(t, idx.warmResolution)
 	idx.resolutionMu.Unlock()
+	require.Nil(t, idx.activeResolution.Load())
 
 	bumpMtime(t, caller, "import { useRedirect } from '~/auth'\nexport function run() { return useRedirect() }\n")
 	result, err = idx.IncrementalReindexPaths(root, []string{caller})
 	require.NoError(t, err)
 	require.Equal(t, 1, result.StaleFileCount)
+}
+
+// A shared resolve that outlives the save overtaking its warmup certifies,
+// and binds against the inputs it certifies whatever the checkout holds by
+// then. The edit it did not see still rebinds every caller afterwards.
+func TestTSConfigPathAlias_OvertakenWarmupResolvesAgainstCertifiedInputs(t *testing.T) {
+	root, configPath, mi, idx, store := deferredAliasWarmup(t)
+
+	// Stand in for a shared resolve that has started and not bound yet.
+	mi.warmResolutionPasses(nil)
+	idx.resolutionMu.Lock()
+	certified := idx.warmResolution.inputs.digest
+	idx.resolutionMu.Unlock()
+
+	caller := filepath.Join(root, "pages/index.ts")
+	bumpMtime(t, caller, "import { useRedirect } from '~/auth'\nexport function run() { useRedirect(); return useRedirect() }\n")
+	result, err := idx.IncrementalReindexPaths(root, []string{caller})
+	require.NoError(t, err)
+	require.Equal(t, 1, result.StaleFileCount)
+	digest, err := store.TSAliasDigest("repo")
+	require.NoError(t, err)
+	require.Empty(t, digest, "the running shared resolve certifies, not the save")
+
+	// The checkout moves on before the resolve binds: another build of it picks
+	// the edit up, ahead of this repository's watcher batch.
+	writeFileMk(t, configPath, `{"compilerOptions":{"paths":{"~/*":["old/*"]}}}`)
+	_, err = checkoutResolutionInputs(root, nil, []string{configPath})
+	require.NoError(t, err)
+	require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
+	require.Equal(t, "repo/new/auth.ts::useRedirect", callTargetForName(t, store, "repo/pages/other.ts", "other"))
+	digest, err = store.TSAliasDigest("repo")
+	require.NoError(t, err)
+	require.Equal(t, certified, digest)
+	idx.resolutionMu.Lock()
+	require.Nil(t, idx.warmResolution)
+	idx.resolutionMu.Unlock()
+	require.Nil(t, idx.activeResolution.Load())
+
+	_, err = idx.IncrementalReindexPaths(root, []string{configPath})
+	require.NoError(t, err)
+	require.Equal(t, "repo/old/auth.ts::useRedirect", callTargetForName(t, store, "repo/pages/index.ts", "run"))
+	require.Equal(t, "repo/old/auth.ts::useRedirect", callTargetForName(t, store, "repo/pages/other.ts", "other"))
+	digest, err = store.TSAliasDigest("repo")
+	require.NoError(t, err)
+	require.NotEmpty(t, digest)
+	require.NotEqual(t, certified, digest)
 }
 
 // A shared resolve that finishes while an overtaking mutation still runs
@@ -561,6 +610,34 @@ func TestTSConfigPathAlias_WarmupResolvedDuringOvertakingSaveCertifiesAfterIt(t 
 	digest, err = store.TSAliasDigest("repo")
 	require.NoError(t, err)
 	require.NotEmpty(t, digest, "the save finishing last certifies")
+	idx.resolutionMu.Lock()
+	require.Nil(t, idx.warmResolution)
+	idx.resolutionMu.Unlock()
+}
+
+// A shared resolve that fails does not undo one that already completed under
+// the overtaking mutation: the save still restages only itself and certifies.
+func TestTSConfigPathAlias_FailedResolveKeepsCompletedOvertakenWarmup(t *testing.T) {
+	root, _, mi, idx, store := deferredAliasWarmup(t)
+
+	// Stand in for a save that has refreshed its inputs and not finished yet.
+	idx.resolutionMu.Lock()
+	idx.warmResolution.overtaken = true
+	idx.resolutionMu.Unlock()
+	require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
+	errResolve := errors.New("injected pending page failure")
+	mi.graph = failingResolveStore{Store: store, err: errResolve}
+	require.ErrorIs(t, mi.RunPreEnrichResolve(t.Context(), nil, nil), errResolve)
+	mi.graph = store
+
+	caller := filepath.Join(root, "pages/index.ts")
+	bumpMtime(t, caller, "import { useRedirect } from '~/auth'\nexport function run() { useRedirect(); return useRedirect() }\n")
+	result, err := idx.IncrementalReindexPaths(root, []string{caller})
+	require.NoError(t, err)
+	require.Equal(t, 1, result.StaleFileCount)
+	digest, err := store.TSAliasDigest("repo")
+	require.NoError(t, err)
+	require.NotEmpty(t, digest)
 	idx.resolutionMu.Lock()
 	require.Nil(t, idx.warmResolution)
 	idx.resolutionMu.Unlock()
