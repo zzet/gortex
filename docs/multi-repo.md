@@ -415,6 +415,12 @@ views:
                                    # discovery; startup inventory is always dormant)
   idle_coordinator_minutes: 120    # park an idle worktree's build loop (0 disables)
   idle_checkout_days: 7            # release an idle worktree's layers (0 disables)
+  coordinator_parking: on          # park idle worktree coordinators past the cap
+                                   # and bound checkout text indexes (off: keep all)
+  max_live_coordinators: 0         # live worktree coordinators (0: derive from
+                                   # the memory budget, clamped to 2..16)
+  coordinator_memory_budget: 0     # bytes the live coordinators may use together
+                                   # (0: half the daemon's memory limit)
 ```
 
 **Idle worktrees give back what they hold, in two steps.** A linked worktree
@@ -443,6 +449,22 @@ negative value keeps none, which lets the store shrink sooner at the cost of
 that rebuild; a larger value keeps more of them on disk. Language-server
 enrichment of a routed checkout has its own bounds — see
 [`semantic.checkout_lsp`](lsp.md#checkout-workspaces).
+
+**Live worktree coordinators are capped.** Each selected linked worktree runs a
+coordinator that keeps its view current. Past `max_live_coordinators`, the
+least recently used coordinator that is idle is parked, as described above,
+without waiting for `idle_coordinator_minutes`. A coordinator is idle
+when it has had no call for two minutes, has no build or edit in flight, and its
+view is fully routed. Parking stops its loop and file watcher and keeps its
+published view, so reads keep answering from it. The next call reactivates it,
+and a `search_text` waits up to five seconds for that. A new coordinator is
+never refused: when nothing is parkable, the daemon runs over the cap until
+something is. The per-worktree text indexes behind `search_text` are bounded
+the same way: one unused for 15 minutes is dropped, and past the cap of one
+more than the coordinator cap (at least four), the least recently used one
+that has not been searched in the last two minutes goes first. A dropped index
+is rebuilt on the next search. The status payload reports
+`views_coordinator_cap`, `views_coordinators` and `views_checkout_searchers`.
 
 **A view and a checkout at the same commit build separately.** That is by
 design, not a missed cache hit: a checkout's commit layer is keyed per checkout

@@ -72,6 +72,48 @@ export function load(path: string): string {
   return readFileSync(path, "utf8");
 }
 `,
+	"web/Sample.vue": `<template>
+  <section class="payment-page">
+    <PaymentCard />
+  </section>
+</template>
+
+<script setup lang="ts">
+import PaymentCard from "./PaymentCard.vue";
+
+// TODO: cache payment summary
+const LIMIT = 3;
+
+function formatAmount(cents: number): string {
+  return String(cents + LIMIT);
+}
+</script>
+`,
+	"web/Legacy.vue": `<template>
+  <div>{{ label }}</div>
+</template>
+
+<script>
+export const LEGACY_VERSION = 1;
+</script>
+
+<script setup lang="ts">
+const label = "ready";
+function refreshLabel(): string {
+  return label;
+}
+</script>
+`,
+	"web/Render.vue": `<script setup lang="tsx">
+function renderBadge(label: string) {
+  return <span class="badge">{label}</span>;
+}
+</script>
+
+<template>
+  <div>badge</div>
+</template>
+`,
 	"py/sample.py": `import os
 
 LIMIT = 3
@@ -318,4 +360,37 @@ func TestProjectSourceUnknownVerdictCannotCertifyClean(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, projection.ParseChecked)
 	require.Zero(t, projection.ParseErrors)
+}
+
+func TestProjectSourceVueMalformedScriptAndCanProjectPath(t *testing.T) {
+	idx := newProjectionTestIndexer(t, graph.New(), config.Default().Index)
+	root := t.TempDir()
+	idx.SetRootPath(root)
+
+	require.True(t, idx.CanProjectPath("app/pages/payment/index.vue"))
+	require.True(t, idx.CanProjectPath("app/pages/payment/tests/index.spec.ts"))
+	require.False(t, idx.CanProjectPath("README.md"))
+	require.False(t, idx.CanProjectPath("package.json"))
+	require.False(t, idx.CanProjectPath("missing/extensionless-script"))
+
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "ts_setup_syntax_error",
+			src:  "<template><div/></template>\n<script setup lang=\"ts\">\nfunction broken( {\n</script>\n",
+		},
+		{
+			name: "js_script_syntax_error",
+			src:  "<template><div/></template>\n<script>\nfunction broken( {\n</script>\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proj, err := idx.ProjectSource(context.Background(), filepath.Join(root, "Broken.vue"), []byte(tc.src))
+			require.NoError(t, err)
+			require.True(t, proj.ParseChecked)
+			require.Greater(t, proj.ParseErrors, 0)
+		})
+	}
 }

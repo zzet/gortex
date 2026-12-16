@@ -856,6 +856,20 @@ otherwise check the first line. `get_symbol` reports the same removal as
 non-error guidance (`condition:"symbol_not_found"`, `recoverable:true`), as it
 does for its plain miss.
 
+`batch_symbols` (and `read` with `operation:"symbols"`) keeps every failure on
+its own row so one missing or pending id never drops the rest of the batch.
+Both a plain miss and a pending-edit removal keep `"error":"symbol not found"`,
+`"error_code":"symbol_not_found"`, and `"retriable":false` (the row already
+carries `"id"`), so clients distinguish a confirmed removal by `"reason"`
+(`"removed by pending edit"`), `"suggested_tools"`
+(`["get_file_summary","search_symbols"]`), and optional `"did_you_mean"`.
+Transient per-row failures set `"retriable":true`: `"error_code":"file_view_pending"`
+(with `"reason":"projection_deferred"`) when that file's view was deferred, and
+`"error_code":"repo_loading"` while bulk query indexes are unavailable. When
+`include_source:true` encounters a deferred file on an existing symbol, that row
+keeps its metadata and sets `"source_state":"pending"` and
+`"source_reason":"external_write"` instead of `"source"`.
+
 CLI verbs (`gortex node`, `gortex call`) start the error message with the line
 `symbol not found: <id>` for both forms, in every output format. The plain
 form may add its ` — did you mean` suffix on that line; the typed form puts its
@@ -1157,7 +1171,7 @@ Editor extensions push in-flight (unsaved) buffers as **overlays**. Gortex compo
 | `overlay_drop_branch` | Delete a named branch — refuses to drop the active branch or the implicit `main` |
 | `compare_branches` | Run `find_usages` / `get_callers` / `get_call_chain` / `get_dependencies` / `get_dependents` against two branches and report each side plus the delta |
 
-HTTP transport mirrors the surface at `/v1/overlay/sessions/*`. The `/v1/tools/<name>` entry point resolves the caller's real session identity from `Mcp-Session-Id` (preferred) or `?session_id=` — this identity drives every per-session subsystem: tool-policy gating, token-stats accounting, notes/memory scoping, and so on. `X-Gortex-Overlay-Session`, when present, is a narrower, independent override that scopes *only* overlay state to a different cohort id than the caller's own session (e.g. a CI harness orchestrating several overlay scopes from one connection) — it never substitutes for the real session identity anywhere else. Overlays are bound to their cohort id; the synchronous drop-on-disconnect only fires for a cohort that matches its own MCP transport session (`ReleaseSession` drops by session id) — a cohort explicitly named via `X-Gortex-Overlay-Session` lives until the idle TTL regardless of the owning connection's lifetime. Idle TTL is a fail-safe (default 30 m, configurable via `GORTEX_OVERLAY_IDLE_TTL`); every tool call against a live overlay refreshes it.
+HTTP transport mirrors the surface at `/v1/overlay/sessions/*`. The `/v1/tools/<name>` entry point resolves the caller's real session identity from `Mcp-Session-Id` (preferred) or `?session_id=` — this identity drives every per-session subsystem: tool-policy gating, token-stats accounting, notes/memory scoping, and so on. `X-Gortex-Overlay-Session`, when present, names an overlay cohort *within* the caller's own session (e.g. a CI harness orchestrating several overlay scopes from one connection) and scopes *only* overlay state — it never substitutes for the real session identity anywhere else. The session id is the capability and the cohort is a name under it: cohort state is stored under `<session-id>/<cohort>`, so naming the same cohort from another session reaches a different, empty overlay, never the first session's. The header is refused unless the request also carries a session id the daemon minted and still holds: with no session id the response is HTTP 400 `overlay_cohort_requires_session`, and with an unknown, expired, or ended one it is HTTP 404 `overlay_cohort_session_unknown`; a refused request creates no session and no overlay state. A cohort name is 1–64 letters, digits, `.`, `_` or `-`, starting with a letter or digit; any other name, in particular one containing `/`, gets HTTP 400 `overlay_cohort_invalid`. (The `gortex mcp --server-api` surface mints no MCP sessions, so it refuses every cohort.) Without the header, overlay state binds to the bare session id exactly as before. When the MCP session ends, `ReleaseSession` drops its own overlay and every `<session-id>/*` cohort it owns. One caveat: a request that passed the session check just before the session ended can still recreate its overlay or cohort after the drop; that state then lives until the idle TTL. A session's `/v1` calls do not refresh the MCP session's own idle timeout, so a harness that drives only `/v1` sees its session (and with it its cohorts) expire after the MCP idle window and then gets HTTP 404 `overlay_cohort_session_unknown`; keep the `/mcp` session alive or open a new one. The `/v1/overlay/sessions/*` routes stay bound to a session id and take no cohort: an id containing `/` (including an escaped `%2F`) is refused with HTTP 400, as is `POST /v1/overlay/sessions` with such a `session_id`. The same holds for `pr_review_context`'s explicit `session_id`; to simulate on a cohort, name it with the header instead. Idle TTL is a fail-safe (default 30 m, configurable via `GORTEX_OVERLAY_IDLE_TTL`); every tool call against a live overlay refreshes it.
 
 ## Speculative execution
 

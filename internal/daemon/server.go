@@ -484,7 +484,7 @@ func (s *Server) runMaintenance() {
 					hook.SessionEnded(sd)
 				}
 				s.Logger.Info("daemon: swept dead session",
-					zap.String("session_id", sd.ID), zap.Int("client_pid", sd.ClientPID))
+					zap.String("session_id", StatusSessionID(sd.ID)), zap.Int("client_pid", sd.ClientPID))
 				if sd.Conn != nil {
 					s.untrackConn(sd.Conn)
 				}
@@ -675,7 +675,7 @@ func (s *Server) serveMCP(conn net.Conn, reader *bufio.Reader, sess *Session) {
 					outcome = "deadline"
 				}
 				s.Logger.Warn("daemon: mcp request lifetime ended",
-					zap.String("session_id", sess.ID),
+					zap.String("session_id", StatusSessionID(sess.ID)),
 					zap.String("outcome", outcome),
 					zap.Duration("deadline", s.mcpToolCallTimeout()),
 					zap.Error(ctxErr))
@@ -689,7 +689,7 @@ func (s *Server) serveMCP(conn net.Conn, reader *bufio.Reader, sess *Session) {
 				s.Logger.Debug("daemon: mcp dispatcher busy", fields...)
 			} else {
 				s.Logger.Warn("daemon: dispatch error",
-					zap.String("session_id", sess.ID), zap.Error(err))
+					zap.String("session_id", StatusSessionID(sess.ID)), zap.Error(err))
 			}
 		}
 		return reply, err
