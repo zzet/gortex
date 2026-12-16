@@ -1727,7 +1727,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 		}
 	}
 	defer c.gate.NoteHolder(ViewBuildLaneHolder{
-		Kind: "checkout_cycle", CheckoutID: c.checkoutID, Priority: viewBuildPriorityLabel(lanePriority),
+		Kind: "checkout_cycle", CheckoutID: c.checkoutID, Priority: viewBuildPriorityLabel(priority),
 		Root: c.root, Reason: reason,
 	})()
 	// A background cycle gives the lane up to an interactive build that
@@ -1765,7 +1765,6 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 					return false
 				}
 				importLane.promoted = false
-				importLane.interactiveHeld.Store(false)
 				release()
 				release = func() {}
 				return true
@@ -1778,22 +1777,12 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 					}
 					return ctx, err
 				}
-				resumedPriority := ViewBuildBackground
-				if c.gate.ActivePriority() == ViewBuildInteractive {
-					resumedPriority = ViewBuildInteractive
-				}
-				promoted := resumedPriority == ViewBuildInteractive
-				importLane.promoted = promoted
-				importLane.interactiveHeld.Store(promoted)
+				importLane.promoted = c.gate.ActivePriority() == ViewBuildInteractive
 				withdraw := c.gate.NoteHolder(ViewBuildLaneHolder{
 					Kind: "checkout_import_publication", CheckoutID: c.checkoutID,
-					Priority: viewBuildPriorityLabel(resumedPriority), Root: c.root, Reason: reason,
+					Priority: viewBuildPriorityLabel(ViewBuildBackground), Root: c.root, Reason: reason,
 				})
-				release = func() {
-					importLane.interactiveHeld.Store(false)
-					withdraw()
-					next()
-				}
+				release = func() { withdraw(); next() }
 				return ctx, nil
 			},
 			arm: func(ctx context.Context) error {
@@ -1804,7 +1793,6 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 			gate: c.gate,
 		}
 		ctx = context.WithValue(ctx, importBuildLaneKey{}, importLane)
-		ctx = store_sqlite.WithCheckoutWithdrawalLaneWhen(ctx, importLane.holdsInteractiveLane)
 	}
 	if priority == ViewBuildBackground {
 		ctx, treeMove = c.armTreeMoveAbort(ctx, cycleStarted)
@@ -1839,7 +1827,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 		c.reportCheckoutCycle(ctx, through, out)
 		return
 	}
-	if lanePriority == ViewBuildInteractive {
+	if priority == ViewBuildInteractive {
 		ctx = store_sqlite.WithCheckoutWithdrawalLane(ctx)
 	}
 	out := c.reconcile(ctx)

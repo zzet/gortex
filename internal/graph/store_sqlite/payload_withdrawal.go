@@ -64,29 +64,6 @@ func WithCheckoutWithdrawalLane(ctx context.Context) context.Context {
 	return context.WithValue(ctx, checkoutWithdrawalKey{}, true)
 }
 
-// WithCheckoutWithdrawalLaneWhen marks a cycle whose interactive lane
-// ownership can change across re-acquisition (for example, a background cycle
-// promoted by selection demand on reentry). fn is evaluated when a producer
-// waits on WAL headroom, so callers that discard a reenter context still see
-// the current lane ownership.
-func WithCheckoutWithdrawalLaneWhen(ctx context.Context, fn func() bool) context.Context {
-	return context.WithValue(ctx, checkoutWithdrawalKey{}, fn)
-}
-
-func ownsCheckoutWithdrawalLane(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	switch v := ctx.Value(checkoutWithdrawalKey{}).(type) {
-	case bool:
-		return v
-	case func() bool:
-		return v != nil && v()
-	default:
-		return false
-	}
-}
-
 const withdrawalReason = "private context withdrawal"
 
 // NewWithdrawalSession binds the build's existing syntax producer. Its

@@ -246,6 +246,7 @@ func TestCheckoutSelectionKeepsLaneThroughCommitFlipAndDirtySlot(t *testing.T) {
 	}
 	selDone := make(chan CheckoutCycle, 1)
 	var selDoneOnce sync.Once
+	var activePriority ViewBuildPriority
 	var holderPriority string
 	selCoord := f.coordinator(t, CheckoutCoordinatorConfig{
 		Gate:     gate,
@@ -261,6 +262,7 @@ func TestCheckoutSelectionKeepsLaneThroughCommitFlipAndDirtySlot(t *testing.T) {
 	})
 	f.checkoutID, f.worktree = savedID, savedWT
 	selCoord.cycleBarrier = func(context.Context) {
+		activePriority = gate.ActivePriority()
 		if h := gate.Stats().Holder; h != nil {
 			holderPriority = h.Priority
 		}
@@ -326,8 +328,11 @@ func TestCheckoutSelectionKeepsLaneThroughCommitFlipAndDirtySlot(t *testing.T) {
 	if cy.CommitGenerationID <= 0 || cy.DirtyGenerationID <= 0 {
 		t.Fatalf("promoted selection did not settle both slots: %+v", cy)
 	}
-	if holderPriority != "interactive" {
-		t.Fatalf("promoted selection holder priority = %q, want %q", holderPriority, "interactive")
+	if activePriority != ViewBuildInteractive {
+		t.Fatalf("promoted selection ActivePriority() = %v, want %v", activePriority, ViewBuildInteractive)
+	}
+	if holderPriority != "background" {
+		t.Fatalf("promoted selection holder priority = %q, want %q (not reported as an edit cycle)", holderPriority, "background")
 	}
 
 	// After the promoted selection completes, the queued background waiter
@@ -365,8 +370,10 @@ func TestCheckoutSelectionPromotedBeforeGrantStillAbortsOnTreeMove(t *testing.T)
 
 	building := make(chan struct{})
 	canceled := make(chan struct{})
+	var activePriority ViewBuildPriority
 	var holderPriority string
 	c, outcomes := startMotionCycle(t, gate, root, sampler, nil, func(ctx context.Context) {
+		activePriority = gate.ActivePriority()
 		if h := gate.Stats().Holder; h != nil {
 			holderPriority = h.Priority
 		}
@@ -385,8 +392,11 @@ func TestCheckoutSelectionPromotedBeforeGrantStillAbortsOnTreeMove(t *testing.T)
 	case <-time.After(3 * time.Second):
 		t.Fatal("promoted cycle was not admitted")
 	}
-	if holderPriority != "interactive" {
-		t.Fatalf("promoted holder priority = %q, want %q", holderPriority, "interactive")
+	if activePriority != ViewBuildInteractive {
+		t.Fatalf("promoted ActivePriority() = %v, want %v", activePriority, ViewBuildInteractive)
+	}
+	if holderPriority != "background" {
+		t.Fatalf("promoted holder priority = %q, want %q", holderPriority, "background")
 	}
 
 	c.noteFilesystemChange([]string{filepath.Join(root, "pkg", "new.go")})
@@ -402,12 +412,11 @@ func TestCheckoutSelectionPromotedBeforeGrantStillAbortsOnTreeMove(t *testing.T)
 }
 
 // TestCheckoutSelectionMidCyclePromotionAndBackgroundReset verifies that:
-//  1. When a detached background cycle is promoted on lane.reenter (even if
-//     the caller discards the returned context), lane.promoted and
-//     lane.holdsInteractiveLane() both flip to true.
+//  1. When a detached background cycle is promoted on lane.reenter,
+//     lane.promoted flips to true while ActivePriority() reports interactive
+//     and the declared holder priority stays background.
 //  2. If the lane is later released and re-acquired at background priority,
-//     lane.promoted and lane.holdsInteractiveLane() both reset to false and
-//     background yield is re-armed.
+//     lane.promoted resets to false and background yield is re-armed.
 func TestCheckoutSelectionMidCyclePromotionAndBackgroundReset(t *testing.T) {
 	gate := NewViewBuildGate()
 	gate.Open()
@@ -430,42 +439,41 @@ func TestCheckoutSelectionMidCyclePromotionAndBackgroundReset(t *testing.T) {
 			errCh <- fmt.Errorf("background cycle missing importBuildLane")
 			return
 		}
-		if lane.promoted || lane.holdsInteractiveLane() {
+		if lane.promoted {
 			errCh <- fmt.Errorf("initial background grant should not be promoted")
 			return
 		}
 
-		// Detach, trigger selection demand, and reenter while discarding the
-		// returned context (as fold beforePublish and preamble fallbacks do).
+		// Detach, trigger selection demand, and reenter.
 		lane.leave()
 		c.PrioritizeSelection()
 		if _, err := lane.reenter(cycleCtx, false); err != nil {
 			errCh <- fmt.Errorf("promoted reenter failed: %w", err)
 			return
 		}
-		if !lane.promoted || !lane.holdsInteractiveLane() {
-			errCh <- fmt.Errorf("after promoted reenter: promoted=%v interactiveHeld=%v, want true/true", lane.promoted, lane.holdsInteractiveLane())
+		if !lane.promoted || gate.ActivePriority() != ViewBuildInteractive {
+			errCh <- fmt.Errorf("after promoted reenter: promoted=%v activePriority=%v, want true/interactive", lane.promoted, gate.ActivePriority())
 			return
 		}
-		if h := gate.Stats().Holder; h == nil || h.Priority != "interactive" {
-			errCh <- fmt.Errorf("holder after promoted reenter = %+v, want interactive", h)
+		if h := gate.Stats().Holder; h == nil || h.Priority != "background" {
+			errCh <- fmt.Errorf("holder after promoted reenter = %+v, want background", h)
 			return
 		}
 
 		// Detach again and re-acquire at background (selection token was
-		// consumed): promoted and interactiveHeld must reset, and yieldable
-		// reentry must re-arm background yield.
+		// consumed): promoted must reset, and yieldable reentry must re-arm
+		// background yield.
 		lane.leave()
-		if lane.promoted || lane.holdsInteractiveLane() {
-			errCh <- fmt.Errorf("while detached: promoted=%v interactiveHeld=%v, want false/false", lane.promoted, lane.holdsInteractiveLane())
+		if lane.promoted {
+			errCh <- fmt.Errorf("while detached: promoted=%v, want false", lane.promoted)
 			return
 		}
 		if _, err := lane.reenter(cycleCtx, true); err != nil {
 			errCh <- fmt.Errorf("background reenter failed: %w", err)
 			return
 		}
-		if lane.promoted || lane.holdsInteractiveLane() {
-			errCh <- fmt.Errorf("after background reenter: promoted=%v interactiveHeld=%v, want false/false", lane.promoted, lane.holdsInteractiveLane())
+		if lane.promoted || gate.ActivePriority() != ViewBuildBackground {
+			errCh <- fmt.Errorf("after background reenter: promoted=%v activePriority=%v, want false/background", lane.promoted, gate.ActivePriority())
 			return
 		}
 		if h := gate.Stats().Holder; h == nil || h.Priority != "background" {
@@ -624,8 +632,8 @@ func TestCheckoutSelectionPromotedAtCommitFlipKeepsLaneIntoLargeDirtyBuild(t *te
 	if !dirtyBarrierCalled {
 		t.Fatal("dirtyBarrier was not called when the dirty build started")
 	}
-	if !dirtyActive || dirtyPriority != ViewBuildInteractive || dirtyHolderPriority != "interactive" {
-		t.Fatalf("dirty build lane state = active:%v priority:%v holder:%q, want active:true priority:interactive holder:\"interactive\"",
+	if !dirtyActive || dirtyPriority != ViewBuildInteractive || dirtyHolderPriority != "background" {
+		t.Fatalf("dirty build lane state = active:%v priority:%v holder:%q, want active:true priority:interactive holder:\"background\"",
 			dirtyActive, dirtyPriority, dirtyHolderPriority)
 	}
 }
