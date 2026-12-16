@@ -1500,9 +1500,9 @@ type TrackedRepoStatus struct {
 	Untracking      bool   `json:"untracking,omitempty"`
 	UntrackPhase    string `json:"untrack_phase,omitempty"`
 	UntrackRowsLeft *int   `json:"untrack_rows_left,omitempty"`
-	ErrorCode         string `json:"error_code,omitempty"`
-	OwnerPath         string `json:"owner_path,omitempty"`
-	OwnerState        string `json:"owner_state,omitempty"`
+	ErrorCode       string `json:"error_code,omitempty"`
+	OwnerPath       string `json:"owner_path,omitempty"`
+	OwnerState      string `json:"owner_state,omitempty"`
 	// State is RepoStateFailed for an unloaded repository whose load ended
 	// without registering it, with StateReason saying why. Empty otherwise.
 	State       string `json:"state,omitempty"`
