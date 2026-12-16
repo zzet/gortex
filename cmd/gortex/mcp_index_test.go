@@ -49,6 +49,24 @@ func TestResolveEmbeddedIndex(t *testing.T) {
 		assert.Empty(t, plan.Refusal)
 	})
 
+	t.Run("private notebook keeps the explicit index", func(t *testing.T) {
+		flag := mcpCmd.Flags().Lookup("private-notebook")
+		require.NotNil(t, flag)
+		require.Equal(t, "false", flag.DefValue)
+		old, changed := flag.Value.String(), flag.Changed
+		t.Cleanup(func() {
+			require.NoError(t, flag.Value.Set(old))
+			flag.Changed = changed
+		})
+		require.NoError(t, mcpCmd.Flags().Set("private-notebook", "true"))
+
+		plan := resolveEmbeddedIndex(repoA, parent, global)
+		assert.Equal(t, pathkey.CanonicalExistingRoot(repoA), plan.Index)
+		assert.Equal(t, cacheNotebook, plan.Notebook)
+		assert.False(t, plan.Inferred)
+		assert.Empty(t, plan.Refusal)
+	})
+
 	t.Run("a parent of tracked repos is refused, not crawled", func(t *testing.T) {
 		plan := resolveEmbeddedIndex("", parent, global)
 		assert.Empty(t, plan.Index,

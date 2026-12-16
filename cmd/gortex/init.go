@@ -539,8 +539,8 @@ func runInitHooksOnly(cmd *cobra.Command, absRoot string) error {
 	}
 
 	if selectedAgents[claudecode.Name] {
-		settingsPath := filepath.Join(absRoot, ".claude", "settings.local.json")
-		claudeAction, err := claudecode.InstallHookWithMode(cmd.ErrOrStderr(), settingsPath, initHookMode, opts)
+		home, _ := os.UserHomeDir()
+		claudeAction, err := claudecode.InstallProjectHook(cmd.ErrOrStderr(), absRoot, home, initHookMode, opts)
 		if err != nil {
 			return err
 		}

@@ -401,6 +401,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		lifecycle:     state.lifecycle,
 		buildGate:     viewBuilds,
 		logger:        logger,
+		health:        newHealthMonitor(cmd.Context(), state.graph, state.multiIndexer, logger),
 	}
 	if state.mcpServer != nil {
 		srv := state.mcpServer
@@ -676,6 +677,9 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		v1.SetCWDAdmission(disp.restCWDAdmission)
 		// Direct store reads wait out a bare-root owner transfer like tool calls do.
 		v1.SetDirectReadAdmission(state.mcpServer.AdmitDirectRead)
+		// One health source for /v1/health, /healthz and daemon status.
+		v1.SetHealthSource(controller.healthSnapshot)
+		streamH.SetHealthSource(controller.healthSnapshot)
 
 		if state.configManager != nil {
 			v1.SetConfigManager(state.configManager)
@@ -1916,6 +1920,7 @@ func renderDaemonStatusTo(w io.Writer, st daemon.StatusResponse, format string) 
 		return renderDaemonStatusJSON(w, st)
 	}
 	renderDaemonHeader(w, st)
+	renderDaemonHealth(w, st)
 	renderDaemonWorkspaces(w, st)
 	renderDaemonRepos(w, st)
 	renderDaemonViews(w, st)
@@ -2349,6 +2354,7 @@ func renderDaemonRepos(w io.Writer, st daemon.StatusResponse) {
 	renderMissingRepoWarning(w, rows)
 	renderEmptyIndexWarning(w, rows)
 	renderIndexFailureWarning(w, rows)
+	renderRepoLoadFailureWarning(w, rows)
 }
 
 // repoStateLabel names a tracked repo's inventory state for the status
@@ -2361,6 +2367,8 @@ func repoStateLabel(r daemon.TrackedRepoStatus) string {
 		return "MISSING"
 	case r.Rebuilding:
 		return fmt.Sprintf("rebuilding %d%%", r.RebuildPercent)
+	case r.State == daemon.RepoStateFailed:
+		return "FAILED"
 	case r.Loading:
 		return "loading"
 	case r.Unloaded:

@@ -47,6 +47,7 @@ type requestView struct {
 	sourceRepoPrefix          string
 	sourceGraphPending        bool
 	sourceDryRun              bool
+	physicalEditAuthority     bool
 	sourcePendingPaths        []string
 	linkedSymbolSource        *linkedSymbolSource
 	// reader is the composed routed stack. Nil means the base corpus serves,
@@ -306,6 +307,13 @@ func requestViewFromContext(ctx context.Context) *requestView {
 	}
 	v, _ := ctx.Value(requestViewCtxKey{}).(*requestView)
 	return v
+}
+
+func physicalEditRequestView(ctx context.Context) *requestView {
+	if view := requestViewFromContext(ctx); view != nil && view.physicalEditAuthority {
+		return view
+	}
+	return nil
 }
 
 // SetMaterializer wires the routed-view materializer built over the shared
@@ -2636,7 +2644,7 @@ func (s *Server) refuseRoutedViewMutation(ctx context.Context, tool string) *mcp
 			"%s: source edits require an exact live checkout; this request received a read-only fallback. Retry when the selected checkout is ready.",
 			graphview.CodeViewReadOnly))
 	}
-	if !view.readsOwnCheckout() || checkoutMutationFromContext(ctx) != nil || (view.sourceScope == "file" && view.sourceDryRun) {
+	if !view.readsOwnCheckout() || checkoutMutationFromContext(ctx) != nil || (view.physicalEditAuthority && view.sourceDryRun) {
 		return nil
 	}
 	return mcp.NewToolResultError(fmt.Sprintf(

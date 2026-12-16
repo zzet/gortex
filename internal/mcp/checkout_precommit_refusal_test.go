@@ -53,6 +53,7 @@ func TestCheckoutPrecommitRefusalRealSingleFileHandlers(t *testing.T) {
 				req.Params.Name = "edit_symbol"
 				req.Params.Arguments = map[string]any{
 					"id": "repo/edit.go::New", "old_source": "func New() {}", "new_source": "func Changed() {}",
+					"require_complete": true,
 				}
 				var err error
 				result, err = f.srv.wrapToolHandler(f.srv.handleEditSymbol)(ctx, req)

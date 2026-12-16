@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -942,16 +943,19 @@ type targetBeforeImageMode uint8
 
 const (
 	beforeImageUnchecked targetBeforeImageMode = iota
-	beforeImageSHA
+	beforeImageBytes
 	beforeImageAbsent
 )
 
-// targetBeforeImage pins the target file state observed by edit_file or
-// write_file before projection and Prepare so concurrent target modifications
-// (external writes or git checkout) cannot cause a silent lost update.
+// targetBeforeImage pins the target file bytes (or prior absence) observed by
+// edit_file, write_file, or edit_symbol under the path mutation lock. On
+// checkout mutations it is checked before Prepare withdraws an active route and
+// again immediately before the disk write; on primary writes it is checked once
+// immediately before the disk write so concurrent external modifications cannot
+// cause a silent lost update.
 type targetBeforeImage struct {
 	mode        targetBeforeImageMode
-	sha         string
+	raw         []byte
 	fromBaseSHA bool
 }
 
@@ -974,9 +978,9 @@ func (s *Server) verifyTargetBeforeImage(ctx context.Context, path string, expec
 		msg = errBaseSHADrift
 	}
 	switch expected.mode {
-	case beforeImageSHA:
+	case beforeImageBytes:
 		current, err := s.readFileWithinRepo(ctx, path)
-		if err != nil || gitBlobSHA(current) != expected.sha {
+		if err != nil || !bytes.Equal(current, expected.raw) {
 			return fmt.Errorf("%w: %s", errMutationNotApplied, msg)
 		}
 		return nil
@@ -1120,9 +1124,11 @@ func (s *Server) commitFileMutation(
 	if !remove && len(operations) == 1 {
 		beforeImage = operations[0].beforeImage
 	}
-	if err := s.verifyTargetBeforeImage(ctx, absPath, beforeImage); err != nil {
-		record.markNotApplied(err)
-		return record, err
+	if checkoutMutationFromContext(ctx) != nil {
+		if err := s.verifyTargetBeforeImage(ctx, absPath, beforeImage); err != nil {
+			record.markNotApplied(err)
+			return record, err
+		}
 	}
 	if err := prepareCheckoutMutation(ctx, absPath); err != nil {
 		record.markNotApplied(err)

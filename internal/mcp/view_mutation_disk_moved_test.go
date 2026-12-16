@@ -84,7 +84,7 @@ func TestEditAdmissionRecomposesDiskMotionBeforeReadingTarget(t *testing.T) {
 			}
 			req := mcplib.CallToolRequest{}
 			req.Params.Name = "edit_symbol"
-			req.Params.Arguments = map[string]any{"id": "repo/edit.go::New", "old_source": "func New() {}", "new_source": "func AfterConcurrentWrite() {}"}
+			req.Params.Arguments = map[string]any{"id": "repo/edit.go::New", "old_source": "func New() {}", "new_source": "func AfterConcurrentWrite() {}", "require_complete": true}
 			reqCtx := WithSessionCWD(WithSessionID(ctx, "disk-motion-recompose"), f.worktree)
 			result, err := f.srv.wrapToolHandler(f.srv.handleEditSymbol)(reqCtx, req)
 			require.NoError(t, err)

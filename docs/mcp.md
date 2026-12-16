@@ -44,6 +44,8 @@ Repository-local `.gortex.yaml` files cannot enable this machine-level permissio
 
 With the opt-in, daemon-unavailable launches—including `gortex mcp --index ...`—use a private temporary SQLite store that is removed on exit and rebuild the tree on every launch. `gortex mcp --proxy` never uses the embedded server, even with the opt-in. If the embedded server cannot be prepared, `gortex mcp` writes the reason to stderr and answers the host as it does without the opt-in.
 
+By default, an explicit `--index` stores the embedded notebook in the repository's `.gortex/` directory. Use `gortex mcp --index /path/to/repo --private-notebook` to keep the same index root and use the persistent user notebook cache instead. The daemon and embedded sessions with an inferred root also use this cache. The flag does not enable embedded mode or move existing entries.
+
 The embedded server is an agent session like any other MCP client: its working directory is the launch directory when that lies inside the indexed tree, caller-named paths stay confined to the indexed repository, and out-of-repository writes or `track_repository force` are refused. Use the `gortex` CLI against a running daemon for those.
 
 ## When the daemon is down or restarts
@@ -550,6 +552,14 @@ An edit that names its target by symbol can arrive while an earlier edit of the 
 - **The refusal writes nothing.** It names the earlier edit's `reindex_receipt` when one is known. In a batch, the failed item carries `error_code`, `retriable` and `reindex_receipt`, and the whole batch is aborted. Send it again with a new `transaction_id`: the same ID returns the aborted receipt.
 
 A symbol that the file does not declare still gets the plain `symbol not found`.
+
+On an automatic linked Git worktree, single-file `edit_symbol` (when called without `require_fresh`, `wait_deadline`, `require_complete`, non-source `capabilities`, editor buffer overlays, or `contract:` targets) verifies directly against the checkout's physical working copy instead of waiting on a pending worktree graph route:
+
+- **Canonical IDs and physical-only lookup.** Responses return canonical repo-prefixed `file` paths and `symbol` IDs, and `symbol not found` on that physical path omits fuzzy graph ID suggestions.
+- **Positional and embedded-script IDs.** Positional (`_L<n>`, `@<n>`, `@+<n>`, suffixed `doc:`), `#script:<line>`, and `TODO` symbol IDs remain editable when the indexed file bytes are unchanged, and fail closed with `symbol cannot be told apart from same-named declarations added or removed since the file was indexed` (or `symbol_edit_pending` when a pending receipt exists) once the file is cold or drifted on disk.
+- **Replaced worktree root on dry run.** `dry_run: true` on an automatic worktree whose root directory was replaced refuses with `view_read_only: checkout root was replaced`.
+- **Primary before-image guard.** `edit_symbol` commits on primary checkouts enforce the same pre-write before-image guard (`file changed since it was read — re-read and resubmit`, or `base_sha mismatch` when `base_sha` was supplied) as `edit_file` and `write_file`.
+- **Pending baseline delta reason.** On the first physical worktree edit (`edit_file`, `write_file`, or `edit_symbol`) before a pending file projection exists for that path, `file_view.delta_reason` reports `"baseline_graph_pending"` instead of comparing against the primary checkout's graph.
 
 `batch_edit`'s `move_file` and `delete_file` operate on a **whole file** of any language and rewrite nothing: no callers, no imports, no symbol analysis. They take a path selector, and source and destination must both resolve inside an indexed repository. A destination is never overwritten — an existing destination fails the transaction — and a symlink source or a destination path with any symlink component below the repository root is refused, so a lifecycle write cannot escape the repository. Optional `expected_sha256` pins the complete source bytes and fails the transaction on drift. The receipt records before/after digests per touched path, and a commit failure rolls every touched file back. Two batch paths that name one file are refused rather than given independent futures — a hard link, a case alias on a case-insensitive filesystem (which is what a case-only rename is), or a symlink and the file it points at. Two destinations that do not exist yet and whose names differ only by case or by Unicode normalisation (NFC versus NFD) — or that are the same name spelled through two paths to one directory — are refused on the same grounds, on every filesystem and even under a directory the batch would create: nothing on disk distinguishes them, so the batch cannot say which file was meant.
 

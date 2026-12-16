@@ -74,6 +74,9 @@ type realController struct {
 	// (SetBuildGate). Status reads its holder and queues; nil leaves the
 	// build-lane block out.
 	buildGate *indexer.ViewBuildGate
+	// health answers /v1/health, /healthz and the status health block. Nil
+	// in controllers built by hand; the status then omits the block.
+	health *healthMonitor
 
 	// Probe-only filesystem discovery is coalesced and bounded separately from
 	// the controller lock. A stalled mount must not pin a probe or grow workers.
@@ -1222,6 +1225,7 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 		case rec.State.Unavailable() && tracked[i].Unloaded:
 			tracked[i].Loading = false
 			tracked[i].LoadState, tracked[i].LoadReason, tracked[i].RetryStopped = string(rec.State), rec.Reason, rec.RetryStopped
+			markFailedRepoLoad(&tracked[i], rec)
 		default:
 			if stage, done, total, percent, rebuilding := rec.RebuildProgress(); rebuilding {
 				tracked[i].Loading, tracked[i].Rebuilding = true, true
@@ -1264,6 +1268,10 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	resp.WarmupIncompleteReason = loadString(&c.incompleteReason)
 	resp.EnrichmentPartial = loadString(&c.enrichmentPartial)
 	resp.WorkOutstanding = daemon.WorkOutstandingFor(g, trackedPrefixFilter(tracked))
+	if c.health != nil {
+		health := c.health.Snapshot()
+		resp.Health = &health
+	}
 	if c.multiIndexer != nil {
 		resp.RepositoryLanes = c.multiIndexer.RepositoryLanes()
 		topology := c.multiIndexer.ReachTopology()
