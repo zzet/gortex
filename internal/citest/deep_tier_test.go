@@ -92,6 +92,9 @@ func TestAffectedBenchChangeSelectsTheBenchHarness(t *testing.T) {
 	f.base = f.git("rev-parse", "HEAD")
 	m := f.plan(f.change("bench/load/value.go"))
 	requireAffected(t, m)
+	if m.Scope != ScopeStandard {
+		t.Fatalf("an importable library at the harness path waived product checks: %+v", m)
+	}
 	for _, target := range []string{"ubuntu-24.04", "windows-latest"} {
 		if !slices.Contains(m.Packages[target], "example.org/fixture/bench/load") {
 			t.Fatalf("%s did not select the changed bench package: %v", target, m.Packages[target])
@@ -101,6 +104,107 @@ func TestAffectedBenchChangeSelectsTheBenchHarness(t *testing.T) {
 		if !slices.Contains(m.Matrix.Include, MatrixRow{target, restCLIBenchPartition}) {
 			t.Fatalf("the %s CLI-and-bench job is missing: %v", target, m.Matrix.Include)
 		}
+	}
+}
+
+func newLoadClientFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := newFixture(t)
+	f.pkg("cmd/gortex", "func Value() int { return 42 }", "TestCLI")
+	// The client may link product libraries. The product cannot import main.
+	f.write("bench/load/agent_loop.go", `package main
+import "example.org/fixture/leaf"
+func main() {}
+func score() int { return leaf.Value() }
+`)
+	f.write("bench/load/agent_loop_test.go", `package main
+import "testing"
+func TestAgentLoop(t *testing.T) {
+	if score() != 42 { t.Fatal("incorrect agent-loop score") }
+}
+`)
+	f.write("bench/load/sibling_test.go", "package main\nimport \"testing\"\nfunc TestSibling(t *testing.T) { main() }\n")
+	f.base = f.commit()
+	return f
+}
+
+func TestLoadClientScopeRetainsBothNativeRows(t *testing.T) {
+	f := newLoadClientFixture(t)
+	f.write("bench/load/new.go", "package main\n")
+	f.write("bench/load/agent_loop.go", f.read("bench/load/agent_loop.go")+"\n// changed\n")
+	m := f.plan(f.change("bench/load/agent_loop_test.go"))
+	requireAffected(t, m)
+	want := []MatrixRow{{"ubuntu-24.04", restCLIBenchPartition}, {"windows-latest", restCLIBenchPartition}}
+	if m.Scope != ScopeBenchOnly || m.EmptyOK || m.Deep || m.MacOS.Selected || !slices.Equal(m.Matrix.Include, want) {
+		t.Fatalf("unexpected client plan: %+v", m)
+	}
+	target := f.useLinuxValidationTarget()
+	got, err := f.planner.Validate(t.Context(), m, target, m.Census[target])
+	if err != nil || !slices.Equal(got, []string{"example.org/fixture/bench/load"}) {
+		t.Fatalf("native selection %v, %v", got, err)
+	}
+	bad := m
+	bad.Scope = ScopeStandard
+	if bad.Seal() == m.SHA256 {
+		t.Fatal("scope is not sealed")
+	}
+	// Adding the product CLI would not change the partition names.
+	m.Packages[target] = append(m.Packages[target], "example.org/fixture/cmd/gortex")
+	m.SHA256 = m.Seal()
+	if _, err := f.planner.Validate(t.Context(), m, target, m.Census[target]); err == nil {
+		t.Fatal("a mixed package list kept the bench-only exemption")
+	}
+}
+
+func TestLoadClientScopeRejectsMixedOrUnverifiedInputs(t *testing.T) {
+	for _, tc := range []struct{ path, text string }{
+		{"leaf/value.go", "package leaf\nfunc Value() int { return 43 }\n"},
+		{"cmd/gortex/extra.go", "package gortex\n"},
+		{"bench/other/main.go", "package main\nfunc main() {}\n"},
+		{"bench/load/sub/main.go", "package main\nfunc main() {}\n"},
+		{"bench/load/testdata/input.json", "{}\n"},
+		{"bench/load/schema.go", "package main\n"},
+		{"bench/load/agent_loop_fixture.go", "package main\n"},
+		{"bench/load/README.md", "usage\n"},
+		{"docs/cli.md", "usage\n"},
+		{"bench/load/input_linux.go", "package main\n"},
+		{"bench/load/input_darwin_test.go", "package main\n"},
+		{"bench/load/constraint.go", "//go:build linux || windows || darwin\n\npackage main\n"},
+		{"bench/load/acceptance.go", "//go:build acceptance\n\npackage main\n"},
+		{"go.sum", "\n"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			t.Parallel()
+			f := newLoadClientFixture(t)
+			f.write(tc.path, tc.text)
+			m := f.plan(f.change("bench/load/agent_loop.go"))
+			if m.Scope != ScopeStandard {
+				t.Fatalf("%s waived product checks: %+v", tc.path, m)
+			}
+		})
+	}
+}
+
+func TestLoadClientScopeRequiresTestsAndHonorsOverrides(t *testing.T) {
+	f := newFixture(t)
+	f.write("bench/load/main.go", "package main\nfunc main() {}\n")
+	withoutTests := f.plan(f.commit())
+	requireAffected(t, withoutTests)
+	if withoutTests.Scope != ScopeStandard {
+		t.Fatal("a command without test files qualified")
+	}
+	f = newLoadClientFixture(t)
+	head := f.change("bench/load/agent_loop.go")
+	for _, label := range []string{macOSLabel, "ci:full"} {
+		m := f.planWith(head, label)
+		if m.Scope != ScopeStandard || !m.MacOS.Selected || (m.Mode == "full") != (label == "ci:full") {
+			t.Fatalf("%s ignored: %+v", label, m)
+		}
+	}
+	event := f.pullRequestEvent(head)
+	f.write("bench/load/agent_loop.go", "package main\nfunc main() {}\n")
+	if m, err := f.planner.Plan(t.Context(), event); err != nil || m.Scope != ScopeStandard {
+		t.Fatalf("dirty client qualified: %+v, %v", m, err)
 	}
 }
 

@@ -347,6 +347,38 @@ func TestRunnerRealFullVersusAffectedExecutionAndCoverage(t *testing.T) {
 		}
 	}
 }
+func TestRunnerBenchOnlyKeepsAgentLoopFailures(t *testing.T) {
+	target := nativeTarget(t)
+	f := newLoadClientFixture(t)
+	f.write("bench/load/agent_loop.go", "package main\nfunc main() {}\nfunc score() int { return 0 }\n")
+	event := f.pullRequestEvent(f.commit())
+	if runtime.GOOS == "darwin" {
+		event.Labels = []string{macOSLabel}
+	}
+	m, err := f.planner.Plan(t.Context(), event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "darwin" && m.Scope != ScopeBenchOnly {
+		t.Fatalf("did not exercise bench-only selection: %+v", m)
+	}
+	report, err := RunPartition(t.Context(), RunOptions{
+		Root: f.root, Partition: restCLIBenchPartition, Target: target, SelectionFile: writeManifest(t, f, m),
+		Race: runtime.GOOS == "linux", Windows: runtime.GOOS == "windows", Workers: 2, Env: fixtureEnv(), Output: io.Discard,
+	})
+	if !errors.Is(err, ErrTestsFailed) || !slices.ContainsFunc(report.Failures, func(e Evidence) bool {
+		return strings.Contains(e.Title, "bench/load TestAgentLoop") && strings.Contains(e.Output, "incorrect agent-loop score")
+	}) {
+		t.Fatalf("lost the agent-loop failure: %v, evidence: %+v", err, report.Failures)
+	}
+	if _, ok := report.Durations["rest example.org/fixture/bench/load TestSibling"]; !ok {
+		t.Fatal("the rest of the harness did not run")
+	}
+	if _, ok := report.Durations["rest example.org/fixture/cmd/gortex TestCLI"]; ok {
+		t.Fatal("the CLI shared a partition but was not selected")
+	}
+}
+
 func TestRunnerCorruptManifestFailsBeforeTestExecution(t *testing.T) {
 	f := newFixture(t)
 	m := f.plan(f.change("leaf/value.go"))

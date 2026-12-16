@@ -94,8 +94,8 @@ test partitions out of its matrix unless one of these holds:
 
 Pushes to `main`, the nightly run and manual runs always run the macOS test
 partitions; a plain push leaves out only the deep-only `indexer-race` job (see
-[Deep runs](#deep-runs)). The single macOS `build-native` compile job runs on
-every PR either way.
+[Deep runs](#deep-runs)). Standard PRs keep the macOS `build-native` compile
+job even when they omit macOS tests.
 
 `test-selection.json` records the decision as
 `macos: {selected, reason, label, matched_paths}`, and the job summary lists the
@@ -133,6 +133,33 @@ It requests the full suite for:
 - Missing comparison revisions, missing Git objects, failed/incomplete Go
   metadata, unsupported Go flags/workspaces/experiments, or differing normal and
   race-tagged package censuses.
+
+### Standalone load client changes
+
+The default job scope is `standard`. A verified PR can receive `bench-only`
+only if every change is an added or modified ordinary Go input to the
+`bench/load` command. The same client must own the files and have tests in
+all supported builds, with and without race detection. No other package may
+be selected. Importing product code from the harness does not make the
+product depend on the harness.
+
+This scope keeps the complete client tests in `rest-cli-bench` on Linux
+(with race detection) and Windows. Lint, formatting, module checks, edit-loop
+seeds and the separate security and performance workflows are unchanged.
+The product builds, CLI wiring smoke and unrelated parser/query/graph
+microbenchmarks are skipped. A green run does not certify performance or a
+change to scoring methodology.
+
+Changed platform-specific or build-tagged files, fixtures, schema and seed
+files, READMEs, other benchmarks, product changes and explicit platform or
+full-suite requests retain standard checks. Uncertain discovery still falls
+back to full testing. The scope and reason are sealed in `test-selection.json`
+and reported in the job summary. The result gate requires both native rows,
+successful tests and lint, and the exact skips. Use `ci:full` and rerun the
+whole workflow if an input was missed. To remove the exemption, restore
+standard scheduling and gate requirements together, leaving selection intact.
+
+### Comparison and package discovery
 
 `scripts/ci-select` (using the shared `internal/citest` package) selects changes
 relative to the first parent of the verified PR merge checkout. It verifies the
@@ -252,18 +279,18 @@ race detection and coverage. macOS/Windows retain native execution; whenever the
 indexer is selected on a pull request, or in any deep run, the independent macOS
 `indexer-race` job runs the watcher tests under race detection.
 
-A small Linux race smoke uses the existing production wiring tests
+For standard affected PRs, a small Linux race smoke uses the existing wiring tests
 `TestDaemon_EndToEnd_ToolHandlerCanReturnItsDispatchSlot` and
 `TestComposeWiresTheLeaseManagerIntoTheRESTSurface` to supplement imports with
-runtime handler/transport coverage. All-OS default builds remain enabled (Linux
-in the existing `build-onnx` job), along with static/tagged builds, complete lint,
-module tidiness, CGO flag checks, benchmarks and the separate security workflows.
+runtime handler/transport coverage. Standard CI retains all-OS default builds
+(Linux in `build-onnx`), static/tagged builds and PR microbenchmarks. All
+scopes keep complete lint, module tidiness and CGO flag checks.
 
 Only full-suite Linux coverage goes to Codecov. Affected-run coverage is kept in
 explicitly named `affected-coverage-*` artifacts and is never presented as
 whole-repository coverage. The stable **CI result** job checks the planner,
-planned test execution, smoke and unchanged build/lint gates, and rejects failed,
-cancelled, or unexpectedly skipped work. It does not replace separate security
+scope and expected job outcomes. It rejects missing or contradictory decisions,
+failed, cancelled, or unexpectedly skipped work. It does not replace separate security
 checks or change administrative rulesets.
 
 ## Validation and expected scope

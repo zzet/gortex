@@ -31,11 +31,21 @@ type PullRequest struct {
 	Number              int
 	Head, Base, BaseRef string
 }
+
+const (
+	manifestSchema  = 2
+	ScopeStandard   = "standard"
+	ScopeBenchOnly  = "bench-only"
+	BenchOnlyReason = "Only the standalone bench/load client changed; run its full package tests and lint."
+	loadClientDir   = "bench/load"
+)
+
 type Manifest struct {
 	Schema    int                 `json:"schema"`
 	Head      string              `json:"head"`
 	Base      string              `json:"base"`
 	Mode      string              `json:"mode"`
+	Scope     string              `json:"scope"`
 	Deep      bool                `json:"deep"`
 	Reason    string              `json:"reason"`
 	EmptyOK   bool                `json:"empty_ok"`
@@ -61,7 +71,7 @@ func DecodeManifest(data []byte) (Manifest, error) {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return m, err
 	}
-	keys := []string{"schema", "head", "base", "mode", "deep", "reason", "empty_ok", "toolchain", "module", "packages", "census", "targets", "matrix", "macos", "sha256"}
+	keys := []string{"schema", "head", "base", "mode", "scope", "deep", "reason", "empty_ok", "toolchain", "module", "packages", "census", "targets", "matrix", "macos", "sha256"}
 	if len(fields) != len(keys) {
 		return m, fmt.Errorf("incomplete test selection manifest")
 	}
@@ -239,14 +249,18 @@ type Graph struct {
 	owners        map[string]set
 	packageDirs   set
 	documentation set
+	loadFiles     map[string]int // number of target/race builds that include the file in the load command
+	builds        int
+	loadEmbed     bool
 }
 type goPackage struct {
-	ImportPath, Dir                                                                                                               string
+	ImportPath, Dir, Name                                                                                                         string
 	Module                                                                                                                        *struct{ Main bool }
 	Incomplete                                                                                                                    bool
 	Error                                                                                                                         json.RawMessage
 	DepsErrors                                                                                                                    []json.RawMessage
 	Imports, TestImports, XTestImports, GoFiles, CgoFiles, TestGoFiles, XTestGoFiles, EmbedFiles, TestEmbedFiles, XTestEmbedFiles []string
+	TestEmbedPatterns, XTestEmbedPatterns                                                                                         []string
 }
 
 func decodePackages(text string) ([]goPackage, error) {
@@ -367,6 +381,7 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 					addEdge(g.reverse, dep, row.ImportPath)
 				}
 			}
+			g.builds++
 			census := set{}
 			for _, row := range rows {
 				if row.Module == nil || !row.Module.Main || census.has(row.ImportPath) {
@@ -381,10 +396,24 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 				if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 					return g, fmt.Errorf("package outside checkout")
 				}
-				g.packageDirs.add(filepath.ToSlash(relative))
+				dirName := filepath.ToSlash(relative)
+				g.packageDirs.add(dirName)
+				// go list without -test can omit the resolved test embeds.
+				// Unresolved patterns in a possible reader preclude the waiver.
+				if (dirName == "." || dirName == "bench" || dirName == loadClientDir) && len(row.TestEmbedPatterns)+len(row.XTestEmbedPatterns) > 0 {
+					g.loadEmbed = true
+				}
+				load := dirName == loadClientDir && row.Name == "main" && row.ImportPath == module+"/"+loadClientDir && len(row.TestGoFiles)+len(row.XTestGoFiles) > 0
+				if load && g.loadFiles == nil {
+					g.loadFiles = make(map[string]int, len(row.GoFiles)+len(row.TestGoFiles)+len(row.XTestGoFiles))
+				}
 				own := func(files []string, owner string) {
 					for _, file := range files {
-						addEdge(g.owners, filepath.ToSlash(filepath.Join(relative, file)), owner)
+						name := filepath.ToSlash(filepath.Join(relative, file))
+						addEdge(g.owners, name, owner)
+						if load && owner == row.ImportPath {
+							g.loadFiles[name]++
+						}
 					}
 				}
 				own(row.EmbedFiles, "<embed>")
@@ -453,6 +482,55 @@ func (g Graph) Select(root string, changes []Change) ([]string, error) {
 	}
 	return selected.sorted(), nil
 }
+
+// Only the audited load command qualifies, not its dependencies or the rest
+// of bench/. Go fixture builders, schema definitions and gate seeds are shared
+// inputs even when they live next to the client.
+func (p *Planner) onlyLoadInputs(ctx context.Context, g Graph, m Manifest, changes []Change) bool {
+	if len(changes) == 0 || g.loadEmbed || !m.onlyLoadPackages() {
+		return false
+	}
+	for _, change := range changes {
+		name := change.Paths[0] // already checked by ordinaryChange and Select
+		base, ok := strings.CutPrefix(name, loadClientDir+"/")
+		if !ok || strings.Contains(base, "/") || !strings.HasSuffix(base, ".go") || g.loadFiles[name] != g.builds || len(g.owners[name]) != 1 {
+			return false
+		}
+		base = strings.ToLower(base)
+		for _, marker := range []string{"fixture", "schema", "golden", "seed"} {
+			if strings.Contains(base, marker) {
+				return false
+			}
+		}
+		if p.checkTrackedBlob(ctx, m.Head, name) != nil {
+			return false
+		}
+		// Check both sides: dropping a build tag is still a build change.
+		for _, old := range []bool{false, true} {
+			if old && change.Status == "A" {
+				continue
+			}
+			data, err := p.changedContent(ctx, m.Base, name, old)
+			if err != nil || buildConstraint(data) != nil || specialDirective.Match(data) {
+				return false
+			}
+		}
+	}
+	_, err := p.exec(ctx, p.Env, "git", "--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", m.Head, "--", loadClientDir)
+	return err == nil
+}
+
+func (m Manifest) onlyLoadPackages() bool {
+	pkg := m.Module + "/" + loadClientDir
+	for _, target := range m.Targets {
+		names := m.Packages[target.Runner]
+		if len(names) != 1 || names[0] != pkg {
+			return false
+		}
+	}
+	return len(m.Targets) > 0 && len(m.Packages) == len(m.Targets)
+}
+
 func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 	policy, err := LoadPolicy()
 	if err != nil {
@@ -461,7 +539,8 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 	// Every full plan is deep except a plain push to main, which leaves the
 	// deep-only work (the macOS watcher race job and the bench harness
 	// packages) to nightly, manual and ci:full runs.
-	m := Manifest{Schema: 1, Head: event.Head, Base: event.Base, Mode: "full", Deep: true, Packages: map[string][]string{}, Census: map[string][]string{}, Targets: policy.Targets, Matrix: policy.FullMatrix()}
+	m := Manifest{Schema: manifestSchema, Head: event.Head, Base: event.Base, Mode: "full", Scope: ScopeStandard, Deep: true, Packages: map[string][]string{}, Census: map[string][]string{}, Targets: policy.Targets, Matrix: policy.FullMatrix()}
+	var g Graph
 	var changes []Change
 	var comparisonBase string
 	changesKnown := false
@@ -490,7 +569,6 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 			}
 		}
 		if err == nil {
-			var g Graph
 			g, err = p.Discover(ctx)
 			if err == nil {
 				g.documentation, err = p.documentationInputs(ctx, event.Head, changes)
@@ -544,6 +622,10 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 		m.MacOS.Reason = "selected packages have test jobs only on macOS; " + m.MacOS.Reason
 		m.Matrix = planned
 	}
+	if m.Mode == "affected" && !m.MacOS.Selected && len(m.MacOS.Matched) == 0 && policy.loadTestJobs(m.Matrix) && p.onlyLoadInputs(ctx, g, m, changes) {
+		m.Scope = ScopeBenchOnly
+		m.Reason = BenchOnlyReason
+	}
 	if err := ctx.Err(); err != nil {
 		return Manifest{}, err
 	}
@@ -558,8 +640,14 @@ func (p *Planner) Validate(ctx context.Context, m Manifest, target string, packa
 	if m.SHA256 != m.Seal() {
 		return nil, fmt.Errorf("test selection integrity check failed")
 	}
-	if m.Schema != 1 || (m.Mode != "full" && m.Mode != "affected") || (m.Mode == "affected" && m.Deep) || m.Reason == "" || m.MacOS.Reason == "" {
+	if m.Schema != manifestSchema || (m.Mode != "full" && m.Mode != "affected") || (m.Mode == "affected" && m.Deep) || m.Reason == "" || m.MacOS.Reason == "" {
 		return nil, fmt.Errorf("invalid test selection manifest")
+	}
+	if !m.ValidJobScope() {
+		return nil, fmt.Errorf("invalid test selection scope")
+	}
+	if m.Scope == ScopeBenchOnly && !m.onlyLoadPackages() {
+		return nil, fmt.Errorf("bench-only scope requires exactly the load package on every target")
 	}
 	if !slices.Equal(m.Targets, policy.Targets) {
 		return nil, fmt.Errorf("selection policy does not match checkout")
@@ -641,9 +729,45 @@ func (p *Planner) Validate(ctx context.Context, m Manifest, target string, packa
 	}
 	return append([]string{}, m.Packages[target]...), nil
 }
+
+// The result gate receives the matrix, not the package census. Both native
+// runners also validate the exact package list in the sealed manifest.
+func (p Policy) loadTestJobs(matrix Matrix) bool {
+	if len(matrix.Include) != 2 {
+		return false
+	}
+	var linux, windows bool
+	for _, row := range matrix.Include {
+		if row.Partition != restCLIBenchPartition {
+			return false
+		}
+		switch p.targetGOOS(row.OS) {
+		case "linux":
+			linux = true
+		case "windows":
+			windows = true
+		}
+	}
+	return linux && windows
+}
+
+// ValidJobScope checks the same scheduling fields in the sealed manifest and
+// in the plan outputs consumed by CI result.
+func (m Manifest) ValidJobScope() bool {
+	switch m.Scope {
+	case ScopeStandard:
+		return strings.TrimSpace(m.Reason) != "" && m.Reason != BenchOnlyReason
+	case ScopeBenchOnly:
+		policy, err := LoadPolicy()
+		return err == nil && m.Reason == BenchOnlyReason && m.Mode == "affected" && !m.EmptyOK && !m.Deep && !m.MacOS.Selected && m.MacOS.Label == "" && len(m.MacOS.Matched) == 0 && policy.loadTestJobs(m.Matrix)
+	default:
+		return false
+	}
+}
+
 func (m Manifest) Summary() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "## Test selection\n\nMode: **%s**\n\n%s\n\nTest jobs: **%d**\n\n", m.Mode, m.Reason, len(m.Matrix.Include))
+	fmt.Fprintf(&b, "## Test selection\n\nMode: **%s**\n\nScope: **%s**\n\n%s\n\nTest jobs: **%d**\n\n", m.Mode, m.Scope, m.Reason, len(m.Matrix.Include))
 	if m.Mode == "full" {
 		deep := "included"
 		if !m.Deep {
@@ -682,6 +806,10 @@ func (m Manifest) Summary() string {
 	if len(m.MacOS.Matched) > 0 {
 		b.WriteByte('\n')
 	}
-	b.WriteString("Full lint, builds, the macOS build and security checks remain enabled.\nAffected-run coverage is partial and is not uploaded as whole-repository coverage.\n")
+	if m.Scope == ScopeBenchOnly {
+		b.WriteString("Product builds, CLI wiring smoke and microbenchmarks are skipped. The complete bench/load tests, lint and separate workflows remain enabled.\n")
+	} else {
+		b.WriteString("Full lint, builds, the macOS build and security checks remain enabled.\nAffected-run coverage is partial and is not uploaded as whole-repository coverage.\n")
+	}
 	return b.String()
 }
