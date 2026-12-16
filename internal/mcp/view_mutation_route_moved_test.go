@@ -48,6 +48,7 @@ func TestEditAdmissionToleratesARouteMovedAfterSelection(t *testing.T) {
 	req.Params.Name = "edit_symbol"
 	req.Params.Arguments = map[string]any{
 		"id": "repo/edit.go::New", "old_source": "func New() {}", "new_source": "func AdmittedAfterAMove() {}",
+		"require_complete": true,
 	}
 	reqCtx := WithSessionCWD(WithSessionID(context.Background(), "route-moved-after-selection"), cwd)
 	written, err := fixture.srv.wrapToolHandler(fixture.srv.handleEditSymbol)(reqCtx, req)
@@ -135,6 +136,7 @@ func TestEditFileWaitsAfterReadyRouteWithdrawn(t *testing.T) {
 	defer cancel()
 	written := guardE2ECall(t, fixture.srv, ctx, 2, "edit_symbol", map[string]any{
 		"id": "repo/edit.go::New", "old_source": "func New() {}", "new_source": "func EditedAfterRepublish() {}",
+		"require_complete": true,
 	})
 	fixture.srv.viewRouteGatePassed = nil
 	fixture.srv.mutationRouteWaitEntered = nil
