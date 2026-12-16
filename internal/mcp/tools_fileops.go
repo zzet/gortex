@@ -50,7 +50,8 @@ var errPathAmbiguousCheckout = errors.New("path exists in more than one active c
 // resolveFilePath turns a user-supplied path into the absolute filesystem
 // path the write should target. Accepts:
 //   - absolute paths (still confined: refused if outside every repo root)
-//   - repo-prefixed paths (e.g. "gortex/internal/foo.go" in multi-repo mode)
+//   - repo-prefixed paths (e.g. "gortex/internal/foo.go" in multi-repo mode),
+//     or, when the tracked root lacks the file, relative to the session directory
 //   - paths relative to the single indexer's root (single-repo mode only)
 //
 // Returns the absolute path, the repo-relative form for session
@@ -74,7 +75,10 @@ var errPathAmbiguousCheckout = errors.New("path exists in more than one active c
 //
 // ctx decides which checkout a resolved repo-relative path lands in: a request
 // routed to a worktree view reads that checkout's working copy, every other
-// request the canonical one. An absolute input names a location outright and is
+// request the canonical one. One exception: when a repo-prefixed path is
+// missing under the tracked root but names an existing file relative to the
+// session directory, that file is used, so reads and writes reach the sibling
+// checkout the caller named. An absolute input names a location outright and is
 // never moved between checkouts.
 func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, relPath string, err error) {
 	// Post-resolution confinement (the SECURITY.md "confined to indexed
