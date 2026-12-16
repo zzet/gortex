@@ -106,7 +106,7 @@ claude plugin marketplace add gortexhq/claude-plugin
 claude plugin install gortex@gortex
 ```
 
-The plugin covers Claude Code's MCP server, workflow skills, sub-agents and hooks. Running `gortex install` and `gortex init` for Claude Code as well registers Gortex twice, which duplicates them. To avoid that, pass `--agents-skip claude-code` to both. This also skips the `CLAUDE.md` blocks and the per-repo community skills under `.claude/skills/generated/`, which the plugin does not provide.
+The plugin covers Claude Code's MCP server, workflow skills, sub-agents and hooks. While it is enabled, `gortex install` (enabled in your user settings) and `gortex init` (enabled in your user or project settings) leave those to it and write only what a plugin cannot: the permission rule for the plugin's read-only tools, the `CLAUDE.md` blocks and the per-repo community skills under `.claude/skills/generated/`. `gortex doctor` reports a setup that registers Gortex twice. If you remove the plugin, run `gortex install` again to restore the user-level setup.
 
 The plugin's hooks run in the default `deny` posture. To pick another, set `GORTEX_HOOK_MODE` to `deny`, `enrich`, `consult-unlock` or `nudge` (the same postures as `gortex install --hook-mode`), for example in the `env` block of Claude Code's `settings.json`: `{ "env": { "GORTEX_HOOK_MODE": "enrich" } }`. An unrecognised value is ignored with a warning and the default applies. Only the plugin reads the variable: hooks written by `gortex install` keep the posture they were installed with.
 

@@ -127,12 +127,20 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 			output,
 		}
 	case "search":
-		opts = []mcpgo.ToolOption{operation, mcpgo.WithString("query"), options, output}
+		opts = []mcpgo.ToolOption{
+			operation,
+			mcpgo.WithString("query"),
+			mcpgo.WithObject("options",
+				mcpgo.Description("path,limit,repo,project,scope,regexp"),
+				mcpgo.AdditionalProperties(true),
+			),
+			output,
+		}
 	case "read":
 		opts = []mcpgo.ToolOption{
 			operation, target, freeObject("context", "Read window or source-context controls."),
 			mcpgo.WithObject("options",
-				mcpgo.Description("new_user_task=true only on the first read.file call for a new request."),
+				mcpgo.Description("read.file: offset,limit,max_chars,if_none_match; new_user_task=true"),
 				mcpgo.AdditionalProperties(true),
 			),
 			output,
@@ -198,6 +206,11 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 	opts = append(opts, output)
 	opts = append([]mcpgo.ToolOption{mcpgo.WithDescription(desc), annotation}, opts...)
 	tool := mcpgo.NewTool(name, opts...)
+	if name == "read" || name == "search" {
+		if outputSchema, ok := tool.InputSchema.Properties["output"].(map[string]any); ok {
+			outputSchema["description"] = "format,max_bytes"
+		}
+	}
 	if name == "read" {
 		if optionsSchema, ok := tool.InputSchema.Properties["options"].(map[string]any); ok {
 			optionsSchema["properties"] = map[string]any{
@@ -755,6 +768,27 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 		completion := terminal.finishReservedReadTokenWithDigest(localizationReadReservation, succeeded, currentEvidence, evidenceRecorded)
 		localizationReadReservation = 0
 		if succeeded {
+			if spec.Legacy == "search_text" || spec.Legacy == "read_file" {
+				fitReq := s.normalizeFacadeFitRequest(req)
+				if s.useTextReadFormat(ctx, fitReq) {
+					if budget := s.effectiveToolBudget(ctx, spec.Legacy, fitReq); budget > 0 {
+						if contractBytes, mErr := json.Marshal(localizationContractFor(completion)); mErr == nil {
+							if body, ok := singleTextContent(result); ok && body != "" && !json.Valid([]byte(strings.TrimSpace(body))) {
+								avail := budget - viewRiderReserveBytes(ctx) - 2 - len(contractBytes)
+								if avail <= 0 {
+									result = replaceFirstTextContent(result, collapseRenderedTextToZeroRows(body))
+								} else if len(body) > avail {
+									if trimmed, ok := s.trimRenderedTextWithRiders(ctx, fitReq, result, body, avail); ok {
+										result = replaceFirstTextContent(result, trimmed)
+									} else {
+										result = replaceFirstTextContent(result, collapseRenderedTextToZeroRows(body))
+									}
+								}
+							}
+						}
+					}
+				}
+			}
 			result = decorateLocalizationReadResult(result, completion)
 		} else {
 			result, err = decorateExhaustedLocalizationReadFailure(result, err, completion, spec)
@@ -1149,6 +1183,20 @@ func facadeBlockedByPolicy(spec facadeOperationSpec) *mcpgo.CallToolResult {
 	})
 }
 
+type facadeCallCtxKey struct{}
+
+func withFacadeCall(ctx context.Context, spec facadeOperationSpec) context.Context {
+	return context.WithValue(ctx, facadeCallCtxKey{}, spec)
+}
+
+func isFacadeCall(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	_, ok := ctx.Value(facadeCallCtxKey{}).(facadeOperationSpec)
+	return ok
+}
+
 func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest, spec facadeOperationSpec) (result *mcpgo.CallToolResult, err error) {
 	started := time.Now()
 	outcome := ""
@@ -1319,6 +1367,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, takeRequestFreshness(&forwarded)); refusal != nil {
 		return refusal, nil
 	}
+	ctx = withFacadeCall(ctx, spec)
 	ctx = withProjectedReadToolFacts(ctx, spec.Legacy)
 	ctx = s.captureToolFreshness(ctx)
 	ctx = withExplicitBudget(ctx, forwarded)
