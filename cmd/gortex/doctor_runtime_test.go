@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/antigravity"
 	"github.com/zzet/gortex/internal/agents/claudecode"
@@ -599,6 +601,295 @@ func TestDoctorRuntimeOhMyPiHooksDisabledRemedies(t *testing.T) {
 		}
 		t.Fatal("oh-my-pi not reported")
 	})
+}
+
+func TestDuplicateHookDeclarationsAcrossClaudeScopes(t *testing.T) {
+	events, files := duplicateHookDeclarations([]doctorHookSource{
+		{Path: "~/.claude/settings.json", Hooks: map[string]int{"Stop": 1, "PreToolUse": 1}, Total: 2},
+		{Path: ".claude/settings.local.json", Hooks: map[string]int{"Stop": 1}, Total: 1},
+	})
+	if len(events) != 1 || events[0] != "Stop" || len(files) != 2 {
+		t.Fatalf("events=%v files=%v, want Stop duplicated across two files", events, files)
+	}
+}
+
+func TestClaudeHookSourcesFromHomeCountsSettingsOnce(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	settings := filepath.Join(home, ".claude", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/bin/gortex hook"}]}]}}`
+	if err := os.WriteFile(settings, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(home)
+	sources := claudeHookSources(home)
+	if len(sources) != 1 {
+		t.Fatalf("sources = %+v, want the one settings file once", sources)
+	}
+	if events, _ := duplicateHookDeclarations(sources); len(events) != 0 {
+		t.Fatalf("single Stop reported as duplicate: %v", events)
+	}
+}
+
+func TestClaudeHookSourcesFlagsStopInBothScopes(t *testing.T) {
+	home, proj := t.TempDir(), t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	body := `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/bin/gortex hook"}]}]}}`
+	for _, p := range []string{
+		filepath.Join(home, ".claude", "settings.json"),
+		filepath.Join(proj, ".claude", "settings.local.json"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(proj)
+	events, files := duplicateHookDeclarations(claudeHookSources(home))
+	if len(events) != 1 || events[0] != "Stop" || len(files) != 2 {
+		t.Fatalf("events=%v files=%v, want Stop duplicated across two files", events, files)
+	}
+}
+
+func writeClaudeSettings(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const (
+	liveStopSettings   = `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"gortex hook"}]}]}}`
+	foreignStopSetting = `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo hook"}]}]}}`
+)
+
+// staleStopSettings returns a Stop hook whose binary is missing. The path is
+// built from a temp dir so it is absolute on every OS: a rooted path without a
+// drive letter is not absolute on Windows, so it would count as a live hook.
+// ToSlash keeps the JSON free of backslash escapes.
+func staleStopSettings(t *testing.T) string {
+	t.Helper()
+	missing := filepath.ToSlash(filepath.Join(t.TempDir(), "gone", "gortex"))
+	return `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"` + missing + ` hook"}]}]}}`
+}
+
+func claudeDoctorFindings(t *testing.T, home string) []doctor.Finding {
+	t.Helper()
+	probe := doctorAgentProbes(home)
+	for _, p := range probe {
+		if p.agent != hooks.AgentClaudeCode {
+			continue
+		}
+		report := p.run(time.Now().Add(-time.Hour), hooks.EffectivenessSummary{}, time.Now())
+		return report.Findings
+	}
+	t.Fatal("no claude-code probe")
+	return nil
+}
+
+func stopFindings(findings []doctor.Finding) []doctor.Finding {
+	var out []doctor.Finding
+	for _, f := range findings {
+		if strings.Contains(f.Summary, "Stop hook declared in both") {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// install and init write identical handlers for every event by design; the
+// generic duplicate finding must stay silent for Claude Code.
+func TestDoctorClaudeIdenticalHooksWithoutStopAreNotFlagged(t *testing.T) {
+	home, proj := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	for _, p := range []string{
+		filepath.Join(home, ".claude", "settings.json"),
+		filepath.Join(proj, ".claude", "settings.local.json"),
+	} {
+		writeClaudeSettings(t, p, `{"hooks":{`+
+			`"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"gortex hook"}]}],`+
+			`"SessionStart":[{"hooks":[{"type":"command","command":"gortex hook"}]}],`+
+			`"UserPromptSubmit":[{"hooks":[{"type":"command","command":"gortex hook"}]}]}}`)
+	}
+	t.Chdir(proj)
+	for _, f := range claudeDoctorFindings(t, home) {
+		if strings.Contains(f.Summary, "in both") || strings.Contains(f.Remedy, "consolidate user-layer") ||
+			strings.Contains(f.Summary, "same layer") {
+			t.Errorf("unexpected duplicate finding: %+v", f)
+		}
+	}
+}
+
+func TestDoctorClaudeStopInBothScopesIsOneFinding(t *testing.T) {
+	home, proj := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	user := filepath.Join(home, ".claude", "settings.json")
+	local := filepath.Join(proj, ".claude", "settings.local.json")
+	writeClaudeSettings(t, user, liveStopSettings)
+	writeClaudeSettings(t, local, liveStopSettings)
+	t.Chdir(proj)
+	findings := claudeDoctorFindings(t, home)
+	got := stopFindings(findings)
+	if len(got) != 1 {
+		t.Fatalf("Stop findings = %+v, want exactly one", got)
+	}
+	for _, want := range []string{user, local, "user and project scope"} {
+		if !strings.Contains(got[0].Summary, want) {
+			t.Errorf("summary %q does not mention %q", got[0].Summary, want)
+		}
+	}
+	if !strings.Contains(got[0].Remedy, "remove the Gortex Stop entry from one of those files") {
+		t.Errorf("remedy = %q", got[0].Remedy)
+	}
+	for _, f := range findings {
+		if strings.Contains(f.Summary, "same layer") || strings.Contains(f.Remedy, "consolidate user-layer") {
+			t.Errorf("Codex duplicate text leaked into Claude Code: %+v", f)
+		}
+	}
+}
+
+func TestDoctorClaudeStopFindingRedactsPaths(t *testing.T) {
+	home, proj := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	user := filepath.Join(home, ".claude", "settings.json")
+	local := filepath.Join(proj, ".claude", "settings.local.json")
+	writeClaudeSettings(t, user, liveStopSettings)
+	writeClaudeSettings(t, local, liveStopSettings)
+	t.Chdir(proj)
+
+	origPath, origRedact := doctorPath, doctorRedact
+	t.Cleanup(func() { doctorPath, doctorRedact = origPath, origRedact })
+	doctorRedact = true
+	doctorPath = func(p string) string {
+		p = strings.ReplaceAll(p, home, "<home>")
+		return strings.ReplaceAll(p, proj, "<repo>")
+	}
+
+	got := stopFindings(claudeDoctorFindings(t, home))
+	if len(got) != 1 {
+		t.Fatalf("Stop findings = %+v, want exactly one", got)
+	}
+	for _, leak := range []string{home, proj} {
+		if strings.Contains(got[0].Summary, leak) || strings.Contains(got[0].Remedy, leak) {
+			t.Errorf("finding exposes %q:\nsummary: %s\nremedy: %s", leak, got[0].Summary, got[0].Remedy)
+		}
+	}
+	if !strings.Contains(got[0].Summary, "<home>") || !strings.Contains(got[0].Summary, "<repo>") {
+		t.Errorf("summary %q lacks the redacted paths", got[0].Summary)
+	}
+}
+
+func TestDoctorClaudeStopInSharedProjectSettingsIsFlagged(t *testing.T) {
+	home, proj := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	writeClaudeSettings(t, filepath.Join(home, ".claude", "settings.json"), liveStopSettings)
+	writeClaudeSettings(t, filepath.Join(proj, ".claude", "settings.json"), liveStopSettings)
+	t.Chdir(proj)
+	if got := stopFindings(claudeDoctorFindings(t, home)); len(got) != 1 {
+		t.Fatalf("Stop findings = %+v, want one", got)
+	}
+}
+
+func TestDoctorClaudeBrokenStopIsNotADeclaration(t *testing.T) {
+	for name, broken := range map[string]func(*testing.T) string{
+		"missing binary": staleStopSettings,
+		"not gortex":     func(*testing.T) string { return foreignStopSetting },
+	} {
+		t.Run(name, func(t *testing.T) {
+			home, proj := t.TempDir(), t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
+			t.Setenv("CLAUDE_CONFIG_DIR", "")
+			writeClaudeSettings(t, filepath.Join(home, ".claude", "settings.json"), broken(t))
+			writeClaudeSettings(t, filepath.Join(proj, ".claude", "settings.local.json"), liveStopSettings)
+			t.Chdir(proj)
+			if got := stopFindings(claudeDoctorFindings(t, home)); len(got) != 0 {
+				t.Fatalf("Stop findings = %+v, want none", got)
+			}
+		})
+	}
+}
+
+// Hooks written with a quoted binary path are counted like any other.
+func TestDoctorClaudeCountsQuotedHookCommands(t *testing.T) {
+	home, proj := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	cmd := `'/home/Jane Doe/go/bin/gortex' hook`
+	writeClaudeSettings(t, filepath.Join(home, ".claude", "settings.json"),
+		`{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"`+cmd+`"}]}]}}`)
+	t.Chdir(proj)
+	sources := claudeHookSources(home)
+	if len(sources) != 1 || sources[0].Hooks["SessionStart"] != 1 {
+		t.Fatalf("sources = %+v, want the quoted SessionStart counted", sources)
+	}
+}
+
+func runClaudeInitHooksOnly(t *testing.T, home, proj string) string {
+	t.Helper()
+	savedAgents, savedSkip, savedMode, savedDry, savedForce := initAgents, initAgentsSkip, initHookMode, initDryRun, initForce
+	t.Cleanup(func() {
+		initAgents, initAgentsSkip, initHookMode, initDryRun, initForce = savedAgents, savedSkip, savedMode, savedDry, savedForce
+	})
+	initAgents, initAgentsSkip, initHookMode, initDryRun, initForce = "claude-code", "", "enrich", false, false
+	var stderr bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetErr(&stderr)
+	if err := runInitHooksOnly(cmd, proj); err != nil {
+		t.Fatal(err)
+	}
+	return stderr.String()
+}
+
+// init --hooks-only always installs Stop; with a Stop already in the user
+// settings it warns naming both files and removes nothing, including on a
+// re-run.
+func TestInitHooksOnlyKeepsStopAndWarnsWhenUserScopeHasOne(t *testing.T) {
+	home, proj := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir reads USERPROFILE on Windows
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	user := filepath.Join(home, ".claude", "settings.json")
+	writeClaudeSettings(t, user, liveStopSettings)
+	local := filepath.Join(proj, ".claude", "settings.local.json")
+
+	for run := 1; run <= 2; run++ {
+		out := runClaudeInitHooksOnly(t, home, proj)
+		for _, want := range []string{user, local, "remove the Gortex Stop entry"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("run %d: warning does not mention %q:\n%s", run, want, out)
+			}
+		}
+		data, err := os.ReadFile(local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(data), `"Stop"`) {
+			t.Fatalf("run %d: init --hooks-only left Stop out:\n%s", run, data)
+		}
+		if got, _ := os.ReadFile(user); string(got) != liveStopSettings {
+			t.Fatalf("run %d: user settings were modified:\n%s", run, got)
+		}
+	}
 }
 
 // A Codex MCP entry whose command an upgrade removed cannot start the server.
