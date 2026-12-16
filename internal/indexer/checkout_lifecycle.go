@@ -1621,6 +1621,9 @@ func (l *CheckoutLifecycle) applyUntrack(
 		return out, fmt.Errorf("indexer: unsupported untrack plan %q", preview.Plan)
 	}
 
+	if preview.Prefix == "" {
+		return out, nil
+	}
 	// Do not let the no-binding fallback bypass a still-owned cleanup lane.
 	// Prefix/owner reuse remains fenced through the enclosing saga journal
 	// and any demotion transition, not merely through graph-row deletion.

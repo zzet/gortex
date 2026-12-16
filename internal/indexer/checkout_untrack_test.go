@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // TestPreviewUntrackRejectsUnknownRelativeSelectorFromTrackedRoot reproduces
@@ -160,4 +162,153 @@ func TestUntrackAlreadyAutomaticWithRetainedBinding(t *testing.T) {
 	}))
 	_, err = f.lc.ApplyUntrack(ctx, automatic)
 	require.ErrorIs(t, err, store_sqlite.ErrCatalogStaleGuard, "a no-op preview must not apply after promotion")
+}
+
+// TestPreviewForgetTargetsNestedAutomaticWorktreeWithoutRetiringPrimary
+// reproduces the primary-closure data-loss bug: a linked worktree stored under
+// `<primary>/.worktrees/<name>` shares a lexical path prefix with its primary
+// repository. Explicit forget (while still on disk or during removal_grace)
+// must target only that automatic checkout, never resolve up to the primary
+// prefix, and fail closed once the worktree row itself is gone.
+func TestPreviewForgetTargetsNestedAutomaticWorktreeWithoutRetiringPrimary(t *testing.T) {
+	f := newLifecycleFixture(t)
+	defer f.close()
+	ctx := t.Context()
+
+	main := f.gitRepo("nested-primary")
+	nestedReady := filepath.Join(main, ".worktrees", "nested-ready")
+	nestedRemoved := filepath.Join(main, ".worktrees", "nested-removed")
+	runGit(t, main, "worktree", "add", "-q", "-b", "nested-ready", nestedReady)
+	runGit(t, main, "worktree", "add", "-q", "-b", "nested-removed", nestedRemoved)
+
+	tracked, err := f.lc.Register(ctx, config.RepoEntry{Path: main, Name: "nested-primary"}, TrackSourceCLI)
+	require.NoError(t, err)
+	require.NoError(t, tracked.CatalogErr)
+
+	_, err = f.lc.Sweep(ctx)
+	require.NoError(t, err)
+
+	checkouts, err := f.catalog.ListCheckouts(ctx, tracked.FamilyID)
+	require.NoError(t, err)
+	byRoot := map[string]store_sqlite.Checkout{}
+	for _, co := range checkouts {
+		byRoot[pathkey.IdentityKey(pathkey.CanonicalPath(co.RootPath))] = co
+	}
+	readyCO, ok := byRoot[pathkey.IdentityKey(pathkey.CanonicalPath(nestedReady))]
+	require.True(t, ok, "nested-ready checkout must be registered")
+	removedCO, ok := byRoot[pathkey.IdentityKey(pathkey.CanonicalPath(nestedRemoved))]
+	require.True(t, ok, "nested-removed checkout must be registered")
+	f.activateAndWait(readyCO.CheckoutID)
+	f.activateAndWait(removedCO.CheckoutID)
+
+	// Remove one nested worktree via git and reconcile so it enters removal_grace.
+	runGit(t, main, "worktree", "remove", "--force", nestedRemoved)
+	_, err = f.lc.ReconcileFamily(ctx, tracked.FamilyID)
+	require.NoError(t, err)
+
+	// PreviewUntrack must report already_automatic without touching the primary.
+	untrackRemovedPreview, err := f.lc.PreviewUntrack(ctx, nestedRemoved)
+	require.NoError(t, err)
+	assert.Equal(t, UntrackPlanAlreadyAutomatic, untrackRemovedPreview.Plan)
+	assert.Equal(t, removedCO.CheckoutID, untrackRemovedPreview.CheckoutID)
+	assert.False(t, untrackRemovedPreview.IsPrimary)
+
+	// PreviewForget + ApplyUntrack on the removed nested worktree must forget
+	// only removedCO, leaving main, nestedReady, and config.yaml intact.
+	forgetRemoved, err := f.lc.PreviewForget(ctx, nestedRemoved)
+	require.NoError(t, err)
+	assert.Equal(t, UntrackPlanForget, forgetRemoved.Plan)
+	assert.Equal(t, removedCO.CheckoutID, forgetRemoved.CheckoutID)
+	assert.False(t, forgetRemoved.IsPrimary)
+	assert.Empty(t, forgetRemoved.GraphID)
+	assert.Empty(t, forgetRemoved.Prefix)
+
+	resRemoved, err := f.lc.ApplyUntrack(ctx, forgetRemoved)
+	require.NoError(t, err)
+	assert.Equal(t, UntrackPlanForget, resRemoved.Plan)
+	assert.Equal(t, removedCO.CheckoutID, resRemoved.CheckoutID)
+	assert.False(t, resRemoved.Pending)
+
+	_, stillRemoved, err := f.catalog.GetCheckout(ctx, removedCO.CheckoutID)
+	require.NoError(t, err)
+	assert.False(t, stillRemoved, "forgotten worktree row must be removed")
+
+	// Retrying forget/untrack after the worktree row is gone must never climb to
+	// the parent primary repository.
+	_, err = f.lc.PreviewForget(ctx, nestedRemoved)
+	require.ErrorIs(t, err, ErrCheckoutNotTracked)
+	_, err = f.lc.PreviewUntrack(ctx, nestedRemoved)
+	require.ErrorIs(t, err, ErrCheckoutNotTracked)
+
+	// Hold an unrelated pending repository cleanup state to verify forgetting
+	// an automatic checkout (`preview.Prefix == ""`) does not match every
+	// pending cleanup via empty-prefix wildcard finalization.
+	runtime, err := f.lc.repositoryCleanupRuntime()
+	require.NoError(t, err)
+	runtime.mu.Lock()
+	runtime.states["unrelated-graph"] = &repositoryCleanupState{
+		graphID:     "unrelated-graph",
+		identity:    store_sqlite.RepositoryCleanupIdentity{GraphID: "unrelated-graph", RepoPrefix: "unrelated"},
+		attemptDone: make(chan struct{}),
+	}
+	runtime.mu.Unlock()
+	t.Cleanup(func() {
+		runtime.mu.Lock()
+		delete(runtime.states, "unrelated-graph")
+		runtime.mu.Unlock()
+	})
+
+	// PreviewForget + ApplyUntrack on a still-accessible automatic worktree
+	// also forgets only that worktree.
+	forgetReady, err := f.lc.PreviewForget(ctx, nestedReady)
+	require.NoError(t, err)
+	assert.Equal(t, UntrackPlanForget, forgetReady.Plan)
+	assert.Equal(t, readyCO.CheckoutID, forgetReady.CheckoutID)
+	assert.False(t, forgetReady.IsPrimary)
+	assert.True(t, forgetReady.Accessible)
+
+	resReady, err := f.lc.ApplyUntrack(ctx, forgetReady)
+	require.NoError(t, err)
+	assert.Equal(t, UntrackPlanForget, resReady.Plan)
+	assert.Equal(t, readyCO.CheckoutID, resReady.CheckoutID)
+	assert.False(t, resReady.Pending, "unrelated held cleanup must not block automatic checkout forget")
+
+	_, stillReady, err := f.catalog.GetCheckout(ctx, readyCO.CheckoutID)
+	require.NoError(t, err)
+	assert.False(t, stillReady)
+
+	// The primary checkout, graph, live metadata, and config entry must survive.
+	mainCO, found, err := f.catalog.GetCheckout(ctx, tracked.CheckoutID)
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, store_sqlite.CheckoutStateReady, mainCO.State)
+	primaryGraph, found, err := f.catalog.GetDedicatedGraph(ctx, tracked.GraphID)
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.True(t, primaryGraph.IsPrimaryBase)
+	assert.NotNil(t, f.mi.GetMetadata(tracked.Prefix))
+	assert.True(t, f.configLists(main))
+}
+
+func TestPreviewForgetTargetsExternalAutomaticWorktree(t *testing.T) {
+	f := newFamilyFixture(t, "ext-forget")
+	defer f.close()
+	ctx := t.Context()
+
+	forget, err := f.lc.PreviewForget(ctx, f.worktree)
+	require.NoError(t, err)
+	assert.Equal(t, UntrackPlanForget, forget.Plan)
+	assert.Equal(t, f.automatic.CheckoutID, forget.CheckoutID)
+	assert.False(t, forget.IsPrimary)
+
+	result, err := f.lc.ApplyUntrack(ctx, forget)
+	require.NoError(t, err)
+	assert.Equal(t, UntrackPlanForget, result.Plan)
+	assert.Equal(t, f.automatic.CheckoutID, result.CheckoutID)
+
+	_, found, err := f.catalog.GetCheckout(ctx, f.automatic.CheckoutID)
+	require.NoError(t, err)
+	assert.False(t, found)
+	assert.NotNil(t, f.mi.GetMetadata(f.mainPrefix))
+	assert.True(t, f.configLists(f.main))
 }

@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/reconcile"
 )
 
@@ -94,7 +96,7 @@ type UntrackPreview struct {
 // containment is accepted only for absolute paths, including paths whose
 // checkout is currently absent from the in-memory index but still has a
 // catalog identity.
-func (l *CheckoutLifecycle) resolveDestructivePrefix(ctx context.Context, pathOrPrefix string) (string, error) {
+func (l *CheckoutLifecycle) resolveDestructivePrefix(ctx context.Context, pathOrPrefix string, allowDescendant bool) (string, error) {
 	if l == nil || l.mi == nil || pathOrPrefix == "" {
 		return "", nil
 	}
@@ -114,6 +116,15 @@ func (l *CheckoutLifecycle) resolveDestructivePrefix(ctx context.Context, pathOr
 		return "", nil
 	}
 	if prefix := l.ResolvePrefix(pathOrPrefix); prefix != "" {
+		meta := l.mi.GetMetadata(prefix)
+		if meta == nil || !matchesCheckoutRoot(pathOrPrefix, meta.RootPath) {
+			if !allowDescendant {
+				return "", nil
+			}
+			if _, err := os.Stat(pathOrPrefix); err != nil {
+				return "", nil
+			}
+		}
 		return prefix, nil
 	}
 	if l.catalog == nil {
@@ -122,6 +133,14 @@ func (l *CheckoutLifecycle) resolveDestructivePrefix(ctx context.Context, pathOr
 	checkout, found, err := l.checkoutForPath(ctx, pathOrPrefix)
 	if err != nil || !found {
 		return "", err
+	}
+	if !matchesCheckoutRoot(pathOrPrefix, checkout.RootPath) {
+		if !allowDescendant {
+			return "", nil
+		}
+		if _, err := os.Stat(pathOrPrefix); err != nil {
+			return "", nil
+		}
 	}
 	graphs, err := l.catalog.ListDedicatedGraphs(ctx, checkout.FamilyID)
 	if err != nil {
@@ -133,6 +152,25 @@ func (l *CheckoutLifecycle) resolveDestructivePrefix(ctx context.Context, pathOr
 		}
 	}
 	return "", nil
+}
+
+func matchesCheckoutRoot(path, root string) bool {
+	if path == "" || root == "" {
+		return false
+	}
+	if sameCheckoutRoot(path, root) {
+		return true
+	}
+	cleanRoot := filepath.Clean(root)
+	if absRoot, err := filepath.Abs(root); err == nil {
+		cleanRoot = absRoot
+	}
+	for _, spelling := range pathSpellings(path) {
+		if pathkey.EqualPaths(spelling, cleanRoot) {
+			return true
+		}
+	}
+	return pathkey.EqualPaths(pathkey.CanonicalPath(path), pathkey.CanonicalPath(cleanRoot))
 }
 
 // PreviewUntrack decides what untracking one path or prefix would do, and
@@ -151,9 +189,11 @@ func (l *CheckoutLifecycle) previewUntrack(ctx context.Context, pathOrPrefix str
 		return UntrackPreview{}, errors.New("indexer: checkout lifecycle is not wired")
 	}
 	// After retirement there is no dedicated prefix to resolve. Recognize an
-	// exact automatic checkout root before resolving a containing repo; this
-	// read-only result must never turn into eviction of the parent corpus.
-	if !forget && l.catalog != nil && filepath.IsAbs(pathOrPrefix) {
+	// exact automatic checkout root before resolving a containing repo so
+	// neither untrack nor forget treats a nested worktree as an eviction or
+	// retirement of the parent corpus. PreviewForget rewrites the plan to
+	// UntrackPlanForget below.
+	if l.catalog != nil && filepath.IsAbs(pathOrPrefix) {
 		checkouts, err := l.catalog.CheckoutsByRootPaths(ctx, pathSpellings(pathOrPrefix))
 		if err != nil {
 			return UntrackPreview{}, err
@@ -172,7 +212,7 @@ func (l *CheckoutLifecycle) previewUntrack(ctx context.Context, pathOrPrefix str
 			}
 		}
 	}
-	prefix, err := l.resolveDestructivePrefix(ctx, pathOrPrefix)
+	prefix, err := l.resolveDestructivePrefix(ctx, pathOrPrefix, !forget)
 	if err != nil {
 		return UntrackPreview{}, err
 	}
