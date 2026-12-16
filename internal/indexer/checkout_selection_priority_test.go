@@ -508,6 +508,128 @@ func TestCheckoutSelectionMidCyclePromotionAndBackgroundReset(t *testing.T) {
 	awaitCheckoutSelectionStopped(t, c)
 }
 
+// TestCheckoutSelectionPromotedAtCommitFlipKeepsLaneIntoLargeDirtyBuild covers
+// the real commit -> prewarmRoute -> promoted resume -> large dirty build
+// transition (above importInteractivePaths). Once commit flip re-acquires the
+// lane at interactive priority, prepareImportPlan and BuildEditDelta must keep
+// the physical lane at interactive priority instead of detaching back into
+// off-lane background preparation.
+func TestCheckoutSelectionPromotedAtCommitFlipKeepsLaneIntoLargeDirtyBuild(t *testing.T) {
+	oldPaths := importInteractivePaths
+	importInteractivePaths = 2
+	t.Cleanup(func() { importInteractivePaths = oldPaths })
+
+	f := newCoordinatorFixtureWithTree(t, map[string]string{
+		"go.mod": "module example.com/seldirty\n\ngo 1.22\n",
+		"a.go":   "package seldirty\n\nfunc A() int { return 1 }\n",
+		"b.go":   "package seldirty\n\nfunc B() int { return 1 }\n",
+		"c.go":   "package seldirty\n\nfunc C() int { return 1 }\n",
+		"d.go":   "package seldirty\n\nfunc D() int { return 1 }\n",
+	})
+	gate := NewViewBuildGate()
+	gate.Open()
+
+	selWT := filepath.Join(filepath.Dir(f.primary), "sel-commit-dirty")
+	builderGit(t, f.primary, "worktree", "add", "-b", "sel-commit-dirty", selWT)
+	// Committed change triggers a commit-layer build and commit flip.
+	builderWriteFile(t, selWT, "a.go", "package seldirty\n\nfunc A() int { return 2 }\n")
+	builderGit(t, selWT, "add", "-A")
+	builderGit(t, selWT, "commit", "-q", "-m", "commit change")
+	// 3 dirty files (> importInteractivePaths == 2) trigger prepareImportPlan
+	// and BuildEditDelta after the commit flip.
+	builderWriteFile(t, selWT, "b.go", "package seldirty\n\nfunc B() int { return 2 }\n")
+	builderWriteFile(t, selWT, "c.go", "package seldirty\n\nfunc C() int { return 2 }\n")
+	builderWriteFile(t, selWT, "d.go", "package seldirty\n\nfunc D() int { return 2 }\n")
+
+	now := time.Now().Unix()
+	const selID = "checkout-sel-commit-dirty"
+	if err := f.catalog.AllocateCheckout(t.Context(), store_sqlite.Checkout{
+		CheckoutID:     selID,
+		Incarnation:    "incarnation-sel-commit-dirty",
+		FamilyID:       f.familyID,
+		RootPath:       selWT,
+		GitDir:         filepath.Join(f.primary, ".git", "worktrees", "sel-commit-dirty"),
+		AdminName:      "sel-commit-dirty",
+		State:          store_sqlite.CheckoutStateReady,
+		DesiredMode:    store_sqlite.CheckoutModeAutomatic,
+		EffectiveMode:  store_sqlite.CheckoutModeAutomatic,
+		HeadRef:        "refs/heads/sel-commit-dirty",
+		HeadTree:       f.treeA,
+		LastAccessible: now,
+		LastSeen:       now,
+	}); err != nil {
+		t.Fatalf("allocate checkout: %v", err)
+	}
+
+	var selCoord *CheckoutCoordinator
+	var prewarmOnce sync.Once
+	var prewarmCalled bool
+	var dirtyOnce sync.Once
+	var dirtyBarrierCalled bool
+	var dirtyActive bool
+	var dirtyPriority ViewBuildPriority
+	var dirtyHolderPriority string
+	cycleDoneCh := make(chan CheckoutCycle, 1)
+	var cycleDoneOnce sync.Once
+
+	savedID, savedWT := f.checkoutID, f.worktree
+	f.checkoutID, f.worktree = selID, selWT
+	selCoord = f.coordinator(t, CheckoutCoordinatorConfig{
+		Gate:     gate,
+		Debounce: 5 * time.Millisecond,
+		PrewarmRoute: func(ctx context.Context, generations []int64) {
+			prewarmOnce.Do(func() {
+				prewarmCalled = true
+				// The background commit flip just called lane.leave(). Select
+				// the checkout here so resumeImportBuildLane() promotes it to
+				// interactive right before the commit flip and dirty slot.
+				selCoord.PrioritizeSelection()
+			})
+		},
+		dirtyBarrier: func() {
+			dirtyOnce.Do(func() {
+				dirtyBarrierCalled = true
+				st := gate.Stats()
+				dirtyActive = st.Active
+				dirtyPriority = gate.ActivePriority()
+				if st.Holder != nil {
+					dirtyHolderPriority = st.Holder.Priority
+				}
+			})
+		},
+		cycleDone: func(cy CheckoutCycle) {
+			if cy.Err != nil || (cy.CommitGenerationID != 0 && cy.DirtyGenerationID != 0) {
+				cycleDoneOnce.Do(func() { cycleDoneCh <- cy })
+			}
+		},
+	})
+	f.checkoutID, f.worktree = savedID, savedWT
+
+	selCoord.Signal("start commit + large dirty")
+	select {
+	case cy := <-cycleDoneCh:
+		if cy.Err != nil {
+			t.Fatalf("cycle failed: %v", cy.Err)
+		}
+		if cy.CommitGenerationID <= 0 || cy.DirtyGenerationID <= 0 {
+			t.Fatalf("expected commit and dirty generations, got %+v", cy)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("commit + large dirty cycle timed out")
+	}
+
+	if !prewarmCalled {
+		t.Fatal("PrewarmRoute was not called during commit flip")
+	}
+	if !dirtyBarrierCalled {
+		t.Fatal("dirtyBarrier was not called when the dirty build started")
+	}
+	if !dirtyActive || dirtyPriority != ViewBuildInteractive || dirtyHolderPriority != "interactive" {
+		t.Fatalf("dirty build lane state = active:%v priority:%v holder:%q, want active:true priority:interactive holder:\"interactive\"",
+			dirtyActive, dirtyPriority, dirtyHolderPriority)
+	}
+}
+
 func TestCheckoutSelectionBeforeFirstCycleUsesInteractiveAdmission(t *testing.T) {
 	gate := newViewBuildGateWithLimits(2, 2)
 	gate.Open()

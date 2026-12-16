@@ -184,7 +184,7 @@ func (c *CheckoutCoordinator) prepareImportPreamble(ctx context.Context, sample 
 func (c *CheckoutCoordinator) prepareImportPlan(ctx context.Context, commit int64, sample gitstate.DirtySnapshot, route store_sqlite.CheckoutRoute) (func(), error) {
 	noop := func() {}
 	lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane)
-	if lane == nil || lane.gate == nil || c.builder == nil {
+	if lane == nil || lane.promoted || lane.gate == nil || c.builder == nil {
 		return noop, nil
 	}
 	decline := func() (func(), error) {
