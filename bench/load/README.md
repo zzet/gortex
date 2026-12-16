@@ -970,6 +970,13 @@ cumulative unstaged diff, not which edit introduced it. Source and diff review
 must show the entire updated declaration, even in a capped diff. A partial risk
 walk (`review.diff_context` with `complete: false`) does not invalidate it.
 
+When the checkout advances during a graph read, the reply can name the right
+worktree but still be inexact. For editing context, impact, change detection,
+affected tests and diff review, the loop polls within the original deadline
+when both the envelope and body mark that checkout pending with
+`view_building`. Recovery requires an exact answer for the same checkout that
+also passes the step's content checks. This never authorizes another edit.
+
 First-response accuracy counts only the first try of each logical step. A
 checkout still routing or a route moved before admission permits resending
 the same edit. Dispatcher busy replies permit resending a read or edit only

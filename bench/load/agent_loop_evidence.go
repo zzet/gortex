@@ -8,6 +8,52 @@ import (
 	"time"
 )
 
+// Only these steps request an explicit worktree and read its graph. Source
+// uses auto selection and can return an exact projection. Never poll a write.
+func loopWorktreeRead(step string) bool {
+	switch step {
+	case "read.editing_context", "change.impact", "change.detect", "change.tests", "review.diff_context":
+		return true
+	}
+	return false
+}
+
+// A read can finish after the checkout has advanced beyond its leased graph.
+// This is not a substitution for another view (editProbeRiderPending). Only
+// poll if both freshness records identify our own worktree as still building.
+func (a *loopAgent) worktreeRead(raw json.RawMessage, step string, body map[string]any, exact bool) (map[string]any, bool) {
+	var envelope struct {
+		Meta struct {
+			Freshness map[string]any `json:"freshness"`
+		} `json:"_meta"`
+	}
+	if a.checkout == "" || json.Unmarshal(raw, &envelope) != nil {
+		return nil, false
+	}
+	want := "worktree:" + a.checkout
+	matches := func(f map[string]any) bool {
+		if f["requested_view"] != want || f["actual_view"] != want || f["checkout_id"] != a.checkout || f["exact"] != exact {
+			return false
+		}
+		if exact {
+			return f["fallback_reason"] == nil && (f["graph_freshness"] == nil || f["graph_freshness"] == "fresh") && f["complete"] != false
+		}
+		return f["fallback_reason"] == "view_building" && f["graph_freshness"] == "pending" && f["complete"] == false
+	}
+	if !matches(envelope.Meta.Freshness) {
+		return nil, false
+	}
+	if body == nil {
+		var err error
+		body, err = decodeEditProbeOutput(raw, "json", step)
+		if err != nil {
+			return nil, false
+		}
+	}
+	fresh, _ := body["freshness"].(map[string]any)
+	return body, matches(fresh)
+}
+
 // Only the subject of this agent's task is scored. A sibling's change can
 // legitimately appear first (or disappear) in the shared unstaged diff.
 func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (string, map[string]any) {
@@ -47,6 +93,9 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 	var rider editProbeReadbackDisposition
 	rider.withRider(raw)
 	if editProbeRiderPending(&rider, a.checkout) {
+		if loopWorktreeRead(step) && rider.ActualView != "base" {
+			return "wrong_view", nil
+		}
 		body, _ := decodeEditProbeResult(raw)
 		return "publication_pending", body
 	}

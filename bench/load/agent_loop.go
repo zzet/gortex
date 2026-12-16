@@ -141,6 +141,7 @@ func (a *loopAgent) step(ctx context.Context, row *loopResult, r request) (time.
 	var resendAfter string
 	var backoff func(context.Context, time.Duration) error
 	resends := 0
+	awaitingExact := false
 	for n := 1; ; n++ {
 		attempt := loopAttempt{Agent: row.Agent, Iteration: row.Iteration, Step: r.name(), Try: n, Started: time.Now(), ResendAfter: resendAfter}
 		raw, err := a.client.call(stepCtx, "tools/call", params)
@@ -157,6 +158,19 @@ func (a *loopAgent) step(ctx context.Context, row *loopResult, r request) (time.
 			errors.As(err, &attempt.RPCError)
 		} else {
 			attempt.Outcome, body = a.assess(attempt.Step, row.Iteration, raw)
+			if attempt.Outcome == "wrong_view" && loopWorktreeRead(attempt.Step) {
+				if pending, ok := a.worktreeRead(raw, attempt.Step, body, false); ok {
+					attempt.Outcome, body = "publication_pending", pending
+					awaitingExact = true
+				}
+			}
+			// An unlabelled answer cannot prove recovery, even when its
+			// contents happen to pass the operation's correctness check.
+			if awaitingExact && attempt.Outcome == "correct" {
+				if _, ok := a.worktreeRead(raw, attempt.Step, body, true); !ok {
+					attempt.Outcome = "wrong_view"
+				}
+			}
 			if r.Tool == "edit" && attempt.Outcome == "correct" && body["graph_status"] == "pending" {
 				row.pendingACK = finished
 			}
