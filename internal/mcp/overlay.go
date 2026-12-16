@@ -97,7 +97,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 	// of this function) so it bounds the whole middleware chain, not just the
 	// leaf handler — the overlay build, the freshness sweep, and the response
 	// capture below all touch the graph and can block on the same locks.
-	return s.boundToolHandler(s.retryFreshSymbolSearch(s.retryProjectedSymbolSource(func(ctx context.Context, req mcp.CallToolRequest) (res *mcp.CallToolResult, retErr error) {
+	return s.boundToolHandler(s.retryFreshSymbolSearch(s.retryProjectedSymbolSource(retryFreshReadReplaced(func(ctx context.Context, req mcp.CallToolRequest) (res *mcp.CallToolResult, retErr error) {
 		ctx = s.withGuardRepoRoots(ctx)
 		if refusal := hookAnalyzeRefusal(ctx, req); refusal != nil {
 			return refusal, nil
@@ -113,7 +113,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			legacy, _ := s.legacyToolName(&request)
 			// Auditing a complete-response replay does not add a data-free
 			// pending response to symbol metadata or caller traversals.
-			if callerOwnsProjectionFacts || legacy == "get_symbol" || legacy == "get_callers" {
+			if callerOwnsProjectionFacts || legacy == "get_symbol" || legacy == "get_callers" || legacy == "get_call_chain" {
 				return nil, nil
 			}
 			pending, err := s.lateStormTransitionPending(selected, request, failure)
@@ -412,7 +412,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		}
 		indexer.StampPublicationPhase(ctx, indexer.PublicationHandlerStarted)
 		projectionTool := req.Params.Name
-		if legacyName == "get_file_summary" || legacyName == "get_callers" && auditedProjectionRead {
+		if legacyName == "get_file_summary" || (legacyName == "get_callers" || legacyName == "get_call_chain") && auditedProjectionRead {
 			// The normalized facade leaf and outer final validation must own
 			// the same attempt-local facts, not two unrelated context values.
 			projectionTool = legacyName
@@ -423,9 +423,44 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			defer releaseExplicitFreshness()
 		}
 		ctx = s.captureToolFreshness(ctx)
+		if legacyName == "diff_context" || req.Params.Name == "diff_context" {
+			ctx = withDiffContextTrimHint(ctx)
+		}
 		ctx = withExplicitBudget(ctx, req)
 		ctx, req = s.reserveToolFreshnessBudget(ctx, req.Params.Name, req)
+		// A fresh relation read reads only while no indexed file is half
+		// replaced, and is voided if a replacement began or ended during it
+		// (fresh_read_replace_guard.go).
+		var replaceGuard *freshReadGuard
+		var replaceIDs, replaceFiles []string
+		if freshReadReplaceGuarded(ctx, legacyName, req, freshness) {
+			_, replaceIDs, replaceFiles = freshnessTargets(legacyName, req)
+			guard, pending, waitErr := s.awaitQuietReplace(ctx, freshness.effectiveDeadline(time.Now(), ctx),
+				s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles))
+			if waitErr != nil {
+				return nil, waitErr
+			}
+			if pending != nil {
+				return pending, nil
+			}
+			replaceGuard = guard
+			if probe := freshReadReplaceProbe; probe != nil && replaceGuard != nil {
+				probe()
+			}
+		}
+		if view != nil && len(view.pendingGraphProjectionKeys) > 0 {
+			ctx = withRequestProjectionFacts(ctx)
+		}
 		res, hErr := s.invokeAcknowledgedLeaf(ctx, req, h)
+		// A refusal carries no answer to tear, so it stands. Audited reads
+		// with a projection allowance are checked later, once their own
+		// ownership checks have passed (below).
+		_, replaceAllowance := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
+		replaceAudited := auditedProjectionRead && replaceAllowance
+		if replaceGuard != nil && !replaceAudited && hErr == nil && (res == nil || !res.IsError) &&
+			replaceGuard.overlapped(s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles)) {
+			return nil, errFreshReadReplaced
+		}
 		if hErr == nil && res != nil && !res.IsError && lateExactnessRefusalIsSafe(req.Params.Name) {
 			if err := contractCoreReadError(ctx); err != nil {
 				res = s.metadataReadError(ctx, req, err)
@@ -453,6 +488,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// exact:false + a fallback_reason to a caller that had asked never to
 		// receive one. See refuseWithdrawnExactness.
 		if hErr == nil {
+			s.markWorktreeRouteBehind(ctx, req.Params.Name, view)
 			if refused := s.refuseWithdrawnExactness(req.Params.Name, requireExactView, view); refused != nil {
 				noteFreshSymbolWithdrawal(ctx, view, res)
 				// A late refusal is still a call that RAN, unlike every other
@@ -558,6 +594,14 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 					return nil, errProjectedSourceMoved
 				}
 				res = s.metadataReadError(ctx, req, annotateProjectionReadRefusal(projectionReadFinal, projectionOwnerLive, err))
+			} else if replaceGuard != nil && replaceAudited &&
+				replaceGuard.overlapped(s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles)) {
+				// The answer passed every ownership check but a replace window
+				// overlapped it: replay through the allowance, which also
+				// discards this attempt's accepted projections. The replay
+				// waits for the re-index under a projection window of its own.
+				rearmProjectedReadBudget(ctx)
+				return nil, errProjectedSourceMoved
 			} else {
 				res, hErr = s.commitFreshSymbolPage(ctx, res, req.Params.Name, view)
 			}
@@ -586,13 +630,19 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if hErr == nil {
 			res = s.maybeAttachMomentumNote(ctx, req.Params.Name, res)
 			res = separateExplicitJSONDiagnostics(req, res)
-			if _, reserved := ctx.Value(toolFreshnessBudgetKey{}).(int); reserved {
-				res = fitToolFreshnessBudget(ctx, req, res)
+			fitReq := s.normalizeFacadeFitRequest(req)
+			_, reserved := ctx.Value(toolFreshnessBudgetKey{}).(toolFreshnessBudget)
+			activeView := requestViewFromContext(ctx)
+			if activeView == nil {
+				activeView = view
+			}
+			if reserved || (activeView != nil && activeView.rider != nil && isRoutedPaginatedTool(fitReq.Params.Name)) {
+				res = fitToolFreshnessBudget(ctx, fitReq, res)
 			}
 			res = fitExplicitWrappedTextBudget(ctx, req, res)
 		}
 		return res, hErr
-	})))
+	}))))
 }
 
 // ExplicitJSONRequestedArgs reports whether args explicitly asks for JSON
