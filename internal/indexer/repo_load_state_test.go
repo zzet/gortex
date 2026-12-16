@@ -798,7 +798,7 @@ func TestResolveRecoveredRepoInvalidatesReachOnPartialWriteRefusal(t *testing.T)
 			return false
 		}
 
-		require.NoError(t, mi.ResolveRecoveredRepo(t.Context(), "recovered"))
+		require.ErrorIs(t, mi.ResolveRecoveredRepo(t.Context(), "recovered"), resolver.ErrReindexWriteRefused)
 		assert.Equal(t, 1, store.refused, "second repoint batch must have been refused")
 
 		_, _, _, hit, _ = reach.LookupCached(store, file+"::Sink")
@@ -896,7 +896,7 @@ func TestResolveRecoveredRepoInvalidatesReachOnPartialWriteRefusal(t *testing.T)
 			return false
 		}
 
-		require.NoError(t, mi.ResolveRecoveredRepo(t.Context(), "newlib"))
+		require.ErrorIs(t, mi.ResolveRecoveredRepo(t.Context(), "newlib"), resolver.ErrReindexWriteRefused)
 		require.True(t, restubAccepted, "caller restub write must have committed")
 		assert.Equal(t, 1, store.refused, "npm import-edge update must have been refused")
 
@@ -907,5 +907,67 @@ func TestResolveRecoveredRepoInvalidatesReachOnPartialWriteRefusal(t *testing.T)
 		require.True(t, hit)
 		require.False(t, truncated)
 		assert.Empty(t, reachIDs(d1), "oldlib/index.ts::f must no longer report restubbed app/app.ts::run as a caller")
+	})
+
+	t.Run("go module follow-up write refusal returns ErrReindexWriteRefused", func(t *testing.T) {
+		base := graph.New()
+		store := &partialRefusingMemoryStore{Graph: base}
+		cm, err := config.NewConfigManager("")
+		require.NoError(t, err)
+		mi := NewMultiIndexer(store, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+		t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+		t.Cleanup(func() { reach.AwaitFrontierReads(context.Background()) })
+
+		providerDir := t.TempDir()
+		consumerDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(providerDir, "go.mod"),
+			[]byte("module example.org/provider\n\ngo 1.24\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(providerDir, "lib.go"),
+			[]byte("package provider\n\nfunc Exported() int { return 42 }\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(consumerDir, "go.mod"),
+			[]byte("module example.org/consumer\n\ngo 1.24\n\nrequire example.org/provider v0.0.0\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(consumerDir, "main.go"),
+			[]byte("package consumer\n\nimport \"example.org/provider\"\n\nfunc Caller() int { return provider.Exported() }\n"), 0o644))
+
+		// Track consumer first while provider is absent so Caller holds a
+		// dep::example.org/provider::Exported terminal edge.
+		_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: consumerDir, Name: "consumer", Workspace: "shared"})
+		require.NoError(t, err)
+
+		// Track provider while refusing consumer's Go module rebind during
+		// TrackRepoCtx so the pending Go module catch-up lands in
+		// ResolveRecoveredRepo.
+		store.refuseFunc = func(_ int, batch []graph.EdgeReindex) bool {
+			for _, ri := range batch {
+				if ri.Edge != nil && ri.Edge.FilePath == "consumer/main.go" {
+					return true
+				}
+			}
+			return false
+		}
+		_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: providerDir, Name: "provider", Workspace: "shared"})
+		require.NoError(t, err)
+		store.mu.Lock()
+		store.refused = 0
+		store.mu.Unlock()
+
+		// Keep refusing consumer's Go module rebind during ResolveRecoveredRepo:
+		// the Go module follow-up drops the batch and ResolveRecoveredRepo must
+		// surface ErrReindexWriteRefused instead of nil.
+		require.ErrorIs(t, mi.ResolveRecoveredRepo(t.Context(), "provider"), resolver.ErrReindexWriteRefused)
+		assert.GreaterOrEqual(t, store.refused, 1, "Go module follow-up reindex write must have been refused")
+
+		// Clearing the refusal lets a subsequent ResolveRecoveredRepo bind the
+		// cross-repo Go call cleanly.
+		store.refuseFunc = nil
+		require.NoError(t, mi.ResolveRecoveredRepo(t.Context(), "provider"))
+		var bound bool
+		for _, e := range store.GetOutEdges("consumer/main.go::Caller") {
+			if e.To == "provider/lib.go::Exported" && e.Kind == graph.EdgeCalls {
+				bound = true
+				break
+			}
+		}
+		assert.True(t, bound, "cross-repo Go call edge must bind once refusal clears")
 	})
 }

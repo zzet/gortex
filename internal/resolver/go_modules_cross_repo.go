@@ -127,6 +127,7 @@ func (cr *CrossRepoResolver) retryGoModuleDeps(ctx context.Context, stats *Cross
 	}
 	var batch []graph.EdgeReindex
 	originals := make(map[graph.EdgeIdentity]*graph.Edge)
+	restoreByPtr := make(map[*graph.Edge]graph.Edge)
 	names := make(map[string][]*graph.Node)
 	imports := make(map[string]bool)
 	admitted := make(map[[3]string]bool)
@@ -138,6 +139,11 @@ func (cr *CrossRepoResolver) retryGoModuleDeps(ctx context.Context, stats *Cross
 				if cr.passReindexMaxWait > 0 && stats != nil {
 					stats.WriteRefused = true
 				}
+				for _, row := range batch {
+					if orig, ok := restoreByPtr[row.Edge]; ok {
+						*row.Edge = orig
+					}
+				}
 				if state.pending == nil {
 					state.pending = make(map[graph.EdgeIdentity]*graph.Edge)
 				}
@@ -145,6 +151,7 @@ func (cr *CrossRepoResolver) retryGoModuleDeps(ctx context.Context, stats *Cross
 			}
 			batch = nil
 			clear(originals)
+			clear(restoreByPtr)
 		}
 		clear(names)
 		clear(imports)
@@ -204,6 +211,9 @@ func (cr *CrossRepoResolver) retryGoModuleDeps(ctx context.Context, stats *Cross
 			original := *e
 			original.Meta = maps.Clone(e.Meta)
 			originals[graph.EdgeIdentityFor(e)] = &original
+			restored := original
+			restored.Meta = maps.Clone(e.Meta)
+			restoreByPtr[e] = restored
 			oldTo := e.To
 			bindGoModuleEdge(e, match, caller, cr.goModules[caller], cr.goModuleReplacements)
 			delete(e.Meta, "external_call")
@@ -373,6 +383,9 @@ func (cr *CrossRepoResolver) ResolveDeferredGoModuleEdgesChanged(edges []*graph.
 		cr.resolveGoModuleEdgesLocked(edges[start:end], stats)
 		cr.mu.Unlock()
 	}
+	if stats.WriteRefused {
+		return stats.Mutated(), ErrReindexWriteRefused
+	}
 	return stats.Mutated(), nil
 }
 
@@ -524,6 +537,9 @@ func (cr *CrossRepoResolver) RetryGoModuleDepsChanged(ctx context.Context) (bool
 	defer cr.mu.Unlock()
 	stats := &CrossRepoStats{ByRepo: make(map[string]int)}
 	err := cr.retryGoModuleDeps(ctx, stats)
+	if err == nil && stats.WriteRefused {
+		err = ErrReindexWriteRefused
+	}
 	return stats.Mutated(), err
 }
 
@@ -921,4 +937,15 @@ func (state *GoModuleDepRetry) Invalidate() {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	state.complete = false
+}
+
+// HasPending reports whether a dropped Go module reindex batch is still queued
+// for a later module retry pass.
+func (state *GoModuleDepRetry) HasPending() bool {
+	if state == nil {
+		return false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return len(state.pending) > 0
 }

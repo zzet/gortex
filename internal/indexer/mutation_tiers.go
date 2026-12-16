@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -293,9 +294,29 @@ func (mw *MultiWatcher) TierState(path string) MutationTierState {
 	return MutationTierState{}
 }
 
-// RelationsPending reports a restarted workspace's shared resolver boundary.
-// The early serving boundary can precede cross-repository reference binding.
-func (mi *MultiIndexer) RelationsPending() bool { return mi.relationsPending.Load() }
+// RelationsPending reports whether the workspace's shared cross-repository
+// resolver boundary has not yet published — either startup warmup resolution
+// or a background failed-repository recovery awaiting ResolveRecoveredRepo.
+func (mi *MultiIndexer) RelationsPending() bool {
+	return mi != nil && (mi.relationsPending.Load() || mi.recoveryRelationsPending.Load() > 0)
+}
+
+// BeginRecoveryRelations marks cross-repository relationships pending while a
+// failed repository is being reloaded and until ResolveRecoveredRepo publishes
+// cleanly (or the load itself fails without admitting the repository). The
+// returned finish func is idempotent.
+func (mi *MultiIndexer) BeginRecoveryRelations() func() {
+	if mi == nil {
+		return func() {}
+	}
+	mi.recoveryRelationsPending.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			mi.recoveryRelationsPending.Add(-1)
+		})
+	}
+}
 
 // TierState reads a ticket's live stamps; the ticket survives waiter removal.
 func (t *MutationTicket) TierState() MutationTierState {

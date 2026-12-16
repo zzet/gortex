@@ -596,9 +596,14 @@ func (mi *MultiIndexer) ResolveRecoveredRepo(ctx context.Context, prefix string)
 		finishTopologyMutation := mi.beginRepositoryTopologyMutation(ctx)
 		topologyChanged := false
 		defer func() { finishTopologyMutation(topologyChanged) }()
+		var resolveErr error
 		if len(files) > 0 {
-			if stats := mi.runCrossRepoResolveFiles(files); stats.Mutated() {
+			stats := mi.runCrossRepoResolveFiles(files)
+			if stats.Mutated() {
 				topologyChanged = true
+			}
+			if stats != nil && stats.WriteRefused {
+				resolveErr = errors.Join(resolveErr, resolver.ErrReindexWriteRefused)
 			}
 		}
 		mi.fireResolveRecoveredRepoHook("mid_publish", prefix)
@@ -608,6 +613,10 @@ func (mi *MultiIndexer) ResolveRecoveredRepo(ctx context.Context, prefix string)
 		goChanged, err := mi.postPublishGoModulesTracked(ctx, idx, true)
 		if err != nil {
 			mi.logger.Warn("post-recovery Go module follow-up", zap.String("repo", prefix), zap.Error(err))
+			resolveErr = errors.Join(resolveErr, err)
+		}
+		if mi.goModuleRetry.HasPending() {
+			resolveErr = errors.Join(resolveErr, resolver.ErrReindexWriteRefused)
 		}
 		if goChanged {
 			topologyChanged = true
@@ -615,7 +624,10 @@ func (mi *MultiIndexer) ResolveRecoveredRepo(ctx context.Context, prefix string)
 		if contractChanged, _ := mi.reconcileContractEdgesTracked(); contractChanged {
 			topologyChanged = true
 		}
-		return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return resolveErr
 	})
 }
 

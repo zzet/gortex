@@ -950,6 +950,7 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 	resp := daemon.ProbeResponse{
 		Ready:                  c.ready.Load(),
 		Enriched:               c.enriched.Load(),
+		RelationsPending:       c.multiIndexer != nil && c.multiIndexer.RelationsPending(),
 		WarmupIncomplete:       c.warmupIncomplete.Load(),
 		WarmupIncompleteReason: loadString(&c.incompleteReason),
 		EnrichmentPartial:      loadString(&c.enrichmentPartial),

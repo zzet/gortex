@@ -36,6 +36,11 @@ var unavailableRepoRetryDelays = []time.Duration{
 // and missing paths) keep retrying on the growing backoff schedule above.
 const maxNonTransientRepoRetries = 3
 
+// afterRecoveredRepoFinishHook is a test-only seam invoked immediately after
+// FinishRepoLoad marks a recovered repository ready, before its watcher is
+// attached or ResolveRecoveredRepo publishes cross-repository edges.
+var afterRecoveredRepoFinishHook func(ctx context.Context, rec indexer.RepoLoad)
+
 // unavailableRepoLoad is one load the retry loop may run: the resolved entry
 // to load and the configured record it ends.
 type unavailableRepoLoad struct {
@@ -150,7 +155,11 @@ func retryUnavailableReposLoop(
 			return
 		case <-timer.C:
 		}
-		var recoveredPrefixes []string
+		type pendingRecoveredRepo struct {
+			prefix          string
+			finishRelations func()
+		}
+		var recovered []pendingRecoveredRepo
 		for _, load := range restartableRepoLoads(ctx, state, logger, stopped) {
 			if ctx.Err() != nil {
 				return
@@ -158,9 +167,19 @@ func retryUnavailableReposLoop(
 			if !state.multiIndexer.RestartRepoLoad(load.root) {
 				continue
 			}
+			// Mark cross-repository relations pending BEFORE retryRepoLoad
+			// registers the repository ready so there is no gap between
+			// markRepoRegistered / FinishRepoLoad and ResolveRecoveredRepo.
+			finishRelations := state.multiIndexer.BeginRecoveryRelations()
 			panicked, err := retryRepoLoad(ctx, state, load.entry, logger)
 			state.multiIndexer.FinishRepoLoad(load.root, err)
 			if ctx.Err() != nil {
+				// Release only if the load did not admit the repo as ready; a
+				// repo already marked ready with unpublished relations must
+				// keep relations pending.
+				if rec, ok := state.multiIndexer.RepoLoadFor(load.root); !ok || !rec.State.Ready() {
+					finishRelations()
+				}
 				return
 			}
 			rec, _ := state.multiIndexer.RepoLoadFor(load.root)
@@ -179,6 +198,7 @@ func retryUnavailableReposLoop(
 				}
 			}
 			if !rec.State.Ready() {
+				finishRelations()
 				logger.Warn("daemon: background retry of unavailable repository failed",
 					zap.String("path", load.root),
 					zap.String("state", string(rec.State)),
@@ -189,7 +209,15 @@ func retryUnavailableReposLoop(
 			}
 			delete(nonTransientFailures, load.root)
 			if rec.Prefix != "" {
-				recoveredPrefixes = append(recoveredPrefixes, rec.Prefix)
+				recovered = append(recovered, pendingRecoveredRepo{
+					prefix:          rec.Prefix,
+					finishRelations: finishRelations,
+				})
+			} else {
+				finishRelations()
+			}
+			if afterRecoveredRepoFinishHook != nil {
+				afterRecoveredRepoFinishHook(ctx, rec)
 			}
 			logger.Info("daemon: background retry recovered repository",
 				zap.String("path", load.root),
@@ -197,14 +225,21 @@ func retryUnavailableReposLoop(
 				zap.Int("attempt", attempt+1))
 			attachRecoveredRepoWatcher(ctx, state, controller, rec.Prefix, logger)
 		}
-		for _, prefix := range recoveredPrefixes {
+		for i := range recovered {
 			if ctx.Err() != nil {
 				return
 			}
-			if err := state.multiIndexer.ResolveRecoveredRepo(ctx, prefix); err != nil && ctx.Err() == nil {
-				logger.Warn("daemon: resolve catch-up after recovered repository failed",
-					zap.String("repo", prefix), zap.Error(err))
+			prefix := recovered[i].prefix
+			if err := state.multiIndexer.ResolveRecoveredRepo(ctx, prefix); err != nil {
+				if ctx.Err() == nil {
+					logger.Warn("daemon: resolve catch-up after recovered repository failed",
+						zap.String("repo", prefix), zap.Error(err))
+				}
+				// Never clear pending relations when catch-up fails or a write
+				// is refused.
+				continue
 			}
+			recovered[i].finishRelations()
 		}
 	}
 }

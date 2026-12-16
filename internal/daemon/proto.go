@@ -327,6 +327,11 @@ type ProbeResponse struct {
 	// deciding whether to trust a graph answer wants Ready.
 	Ready    bool `json:"ready"`
 	Enriched bool `json:"enriched"`
+	// RelationsPending reports that cross-repository relationship publication
+	// is still in flight (either startup warmup resolution or a background
+	// failed-repository recovery awaiting ResolveRecoveredRepo). Current-file
+	// reads remain served, while relationship reads are not yet exact.
+	RelationsPending bool `json:"relations_pending,omitempty"`
 	// WarmupIncomplete reports a warmup whose startup resolve failed: Ready,
 	// but references may be incomplete until a retry of the failed catch-up
 	// succeeds (Enriched then follows). WarmupIncompleteReason is the short
