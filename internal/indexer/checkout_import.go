@@ -52,7 +52,7 @@ func (c *CheckoutCoordinator) foldImportChain(
 			releasePublished()
 		}
 	}()
-	if lane != nil && lane.gate != nil && c.builder != nil && commitGeneration > 0 {
+	if lane != nil && !lane.promoted && lane.gate != nil && c.builder != nil && commitGeneration > 0 {
 		// Catalog traversal and ancestry materialization can outlast a
 		// foreground request too. Release the physical lane before this
 		// read-only planning; the routed chain remains retained, and the
@@ -161,7 +161,7 @@ func (c *CheckoutCoordinator) importInProgress(ctx context.Context, parent int64
 // publication. The checkout cycle lock and existing ancestry/preparation
 // ownership remain. Every later fold mutation or route flip explicitly reenters.
 func (c *CheckoutCoordinator) releaseImportPublicationLane(ctx context.Context) {
-	if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane != nil {
+	if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane != nil && !lane.promoted {
 		lane.leave()
 		if c.importPublicationTailBarrier != nil {
 			c.importPublicationTailBarrier(ctx)

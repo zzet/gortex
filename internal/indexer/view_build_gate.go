@@ -570,6 +570,22 @@ func (g *ViewBuildGate) NoteHolder(holder ViewBuildLaneHolder) func() {
 	}
 }
 
+// ActivePriority reports the priority the current lane holder was granted at,
+// or ViewBuildBackground when the gate is nil or idle. A caller that holds the
+// lane can check it right after Acquire* returns to see whether a background
+// wait was promoted to interactive by demand before grant.
+func (g *ViewBuildGate) ActivePriority() ViewBuildPriority {
+	if g == nil {
+		return ViewBuildBackground
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.active {
+		return ViewBuildBackground
+	}
+	return g.activePriority
+}
+
 // NoteYieldable arms cooperative preemption for the background build holding
 // the lane: the returned channel is closed as soon as an interactive build
 // starts waiting (immediately, if one already is). The holder is expected to

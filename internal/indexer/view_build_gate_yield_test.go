@@ -234,9 +234,20 @@ func TestQueuedSelectionDemandPreemptsYieldableBackgroundHolder(t *testing.T) {
 	release()
 	select {
 	case r := <-admitted:
+		if got := g.ActivePriority(); got != ViewBuildInteractive {
+			r()
+			t.Fatalf("ActivePriority() after promotion = %v, want %v", got, ViewBuildInteractive)
+		}
 		r()
 	case <-time.After(3 * time.Second):
 		t.Fatal("the promoted waiter was not granted the lane after the holder yielded")
+	}
+	if got := g.ActivePriority(); got != ViewBuildBackground {
+		t.Fatalf("ActivePriority() when idle = %v, want %v", got, ViewBuildBackground)
+	}
+	var nilGate *ViewBuildGate
+	if got := nilGate.ActivePriority(); got != ViewBuildBackground {
+		t.Fatalf("nil ActivePriority() = %v, want %v", got, ViewBuildBackground)
 	}
 	if got := g.Stats(); got.AdmittedInteractive != 1 || got.YieldRequests != 1 {
 		t.Fatalf("stats = admitted interactive %d yield requests %d, want 1 and 1",

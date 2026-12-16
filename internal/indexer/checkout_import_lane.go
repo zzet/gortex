@@ -33,6 +33,7 @@ type importBuildLane struct {
 	resume             func(context.Context, bool) (context.Context, error)
 	arm                func(context.Context) error
 	detached           bool
+	promoted           bool
 	preparationRelease func()
 	preambleFence      func(context.Context) error
 }
@@ -73,7 +74,7 @@ func (l *importBuildLane) reenter(ctx context.Context, yieldable bool) (context.
 			return ctx, err
 		}
 	}
-	if yieldable && l.arm != nil {
+	if yieldable && !l.promoted && l.arm != nil {
 		if err := l.arm(ctx); err != nil {
 			return ctx, err
 		}

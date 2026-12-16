@@ -3,10 +3,12 @@ package indexer
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"go.uber.org/zap"
 )
 
@@ -180,6 +182,143 @@ func TestCheckoutSelectionPreemptsAYieldableBackgroundHolder(t *testing.T) {
 	awaitCheckoutSelectionName(t, entered, "selected")
 	cancelSelected()
 	awaitCheckoutSelectionStopped(t, selected)
+}
+
+// TestCheckoutSelectionKeepsLaneThroughCommitFlipAndDirtySlot guards against a
+// promoted background cycle dropping the physical build lane inside flip()
+// before prewarmRoute() and then stalling behind a competing background build
+// when resumeImportBuildLane() re-queues with an already-drained selection
+// demand token.
+func TestCheckoutSelectionKeepsLaneThroughCommitFlipAndDirtySlot(t *testing.T) {
+	f := newCoordinatorFixtureWithTree(t, map[string]string{
+		"go.mod": "module example.com/sel\n\ngo 1.22\n",
+		"a.go":   "package sel\n\nfunc A() int { return 1 }\n",
+	})
+	gate := NewViewBuildGate()
+	gate.Open()
+
+	// Create a linked worktree with a committed change so reconcile builds a
+	// commit generation, flips it, and then builds its working-tree slot.
+	selWT := filepath.Join(filepath.Dir(f.primary), "sel-keep-lane")
+	builderGit(t, f.primary, "worktree", "add", "-b", "sel-keep-lane", selWT)
+	builderWriteFile(t, selWT, "a.go", "package sel\n\nfunc A() int { return 2 }\n")
+	builderGit(t, selWT, "add", "-A")
+	builderGit(t, selWT, "commit", "-q", "-m", "sel change")
+	now := time.Now().Unix()
+	const selID = "checkout-sel-keep-lane"
+	if err := f.catalog.AllocateCheckout(t.Context(), store_sqlite.Checkout{
+		CheckoutID:     selID,
+		Incarnation:    "incarnation-sel-keep-lane",
+		FamilyID:       f.familyID,
+		RootPath:       selWT,
+		GitDir:         filepath.Join(f.primary, ".git", "worktrees", "sel-keep-lane"),
+		AdminName:      "sel-keep-lane",
+		State:          store_sqlite.CheckoutStateReady,
+		DesiredMode:    store_sqlite.CheckoutModeAutomatic,
+		EffectiveMode:  store_sqlite.CheckoutModeAutomatic,
+		HeadRef:        "refs/heads/sel-keep-lane",
+		HeadTree:       f.treeA,
+		LastAccessible: now,
+		LastSeen:       now,
+	}); err != nil {
+		t.Fatalf("allocate checkout: %v", err)
+	}
+
+	// Hold the lane with a yieldable background build while the selected
+	// checkout queues behind it.
+	holdRelease, err := gate.Acquire(t.Context(), ViewBuildBackground)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holdRelease()
+	yield, withdraw := gate.NoteYieldable(0)
+	defer withdraw()
+
+	savedID, savedWT := f.checkoutID, f.worktree
+	f.checkoutID, f.worktree = selID, selWT
+	selDone := make(chan CheckoutCycle, 1)
+	var selDoneOnce sync.Once
+	var holderPriority string
+	selCoord := f.coordinator(t, CheckoutCoordinatorConfig{
+		Gate:     gate,
+		Debounce: 5 * time.Millisecond,
+		cycleDone: func(cy CheckoutCycle) {
+			if cy.Err != nil || (!cy.Rescheduled && !cy.Deferred && cy.YieldedTo == "" && cy.CommitGenerationID != 0 && cy.DirtyGenerationID != 0) {
+				selDoneOnce.Do(func() { selDone <- cy })
+			}
+		},
+	})
+	f.checkoutID, f.worktree = savedID, savedWT
+	selCoord.cycleBarrier = func(context.Context) {
+		if h := gate.Stats().Holder; h != nil {
+			holderPriority = h.Priority
+		}
+	}
+
+	selCoord.Signal("queued before selection")
+	awaitCheckoutSelectionQueues(t, gate, 0, 1)
+
+	selCoord.PrioritizeSelection()
+	if !yieldFired(yield) {
+		t.Fatal("PrioritizeSelection did not ask the yieldable background holder for the lane")
+	}
+	awaitCheckoutSelectionQueues(t, gate, 1, 0)
+
+	// Queue a competing background holder behind the promoted selection. If
+	// flip() drops the lane mid-cycle, this waiter grabs it and blocks until
+	// releaseBlocker, deadlocking the promoted selection's resume.
+	blockerAcquired := make(chan struct{})
+	releaseBlocker := make(chan struct{})
+	blockerDone := make(chan struct{})
+	go func() {
+		defer close(blockerDone)
+		rel, err := gate.Acquire(t.Context(), ViewBuildBackground)
+		if err != nil {
+			return
+		}
+		defer rel()
+		close(blockerAcquired)
+		<-releaseBlocker
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-releaseBlocker:
+		default:
+			close(releaseBlocker)
+		}
+		<-blockerDone
+	})
+	awaitCheckoutSelectionQueues(t, gate, 1, 1)
+
+	// Yield the initial background holder so the promoted selection runs.
+	holdRelease()
+
+	select {
+	case cy := <-selDone:
+		if cy.Err != nil {
+			t.Fatalf("promoted selection cycle failed: %v", cy.Err)
+		}
+		if cy.CommitGenerationID <= 0 || cy.DirtyGenerationID <= 0 {
+			t.Fatalf("promoted selection did not settle both slots: %+v", cy)
+		}
+	case <-blockerAcquired:
+		t.Fatal("competing background waiter acquired the lane before the promoted selection finished its cycle")
+	case <-time.After(15 * time.Second):
+		t.Fatal("promoted selection timed out")
+	}
+	if holderPriority != "interactive" {
+		t.Fatalf("promoted selection holder priority = %q, want %q", holderPriority, "interactive")
+	}
+
+	// After the promoted selection completes, the queued background waiter
+	// must be granted the lane.
+	select {
+	case <-blockerAcquired:
+	case <-time.After(3 * time.Second):
+		t.Fatal("queued background waiter was not granted the lane after promoted selection finished")
+	}
+	close(releaseBlocker)
+	<-blockerDone
 }
 
 func TestCheckoutSelectionBeforeFirstCycleUsesInteractiveAdmission(t *testing.T) {
