@@ -89,6 +89,12 @@ func editProbeReadbackDispositionKind(kind string, raw json.RawMessage, payload 
 	}
 	out := &editProbeReadbackDisposition{Kind: editProbeReadbackAnswer}
 	out.FreshnessState, out.FreshnessReason, out.FreshnessComplete = editProbeAnswerFreshness(payload)
+	// A source answer can say it is pending in its own body (source_state)
+	// with no freshness label; that is a label too.
+	if state, _ := payload["source_state"].(string); out.FreshnessState == "" && state != "" {
+		out.FreshnessState = state
+		out.FreshnessReason, _ = payload["source_reason"].(string)
+	}
 	if nodes, ok := payload["nodes"].([]any); ok {
 		count := len(nodes)
 		out.NodeCount = &count
@@ -254,5 +260,36 @@ func (r *editProbeRuntime) attributeConcurrentCommits() {
 			back.ConcurrentCommits = editProbeCommitWitnessFor(s.step.Ordinal, targets[i], back.sent, back.received, r.origin, candidates)
 		}
 		s.mu.Unlock()
+	}
+}
+
+// markExactClaimedIncorrect counts the readback answers that were wrong while
+// claiming to be right: the rider says the answer is exact for the view that
+// was asked for, the payload carries no pending freshness label, and no other
+// edit committed to the same file while the read was in flight. Such an
+// answer is a stale read presented as current, so the record is marked
+// stale_claimed_fresh even though no explicit "fresh" state was sent. Run it
+// after attributeConcurrentCommits; an unattributed readback is skipped.
+func markExactClaimedIncorrect(record *editProbeRecord) {
+	for _, back := range record.Readbacks {
+		d := back.Disposition
+		if back.Correct || back.ObservationOnly || d == nil || d.Kind != editProbeReadbackAnswer {
+			continue
+		}
+		if d.Exact == nil || !*d.Exact || d.RequestedView == "" || d.ActualView != d.RequestedView {
+			continue
+		}
+		if d.FreshnessState != "" && d.FreshnessState != "fresh" {
+			continue // A labelled pending answer is honest about being behind.
+		}
+		if back.ConcurrentCommits == nil || back.ConcurrentCommits.State != "none_observed" {
+			continue
+		}
+		record.ExactClaimedIncorrect++
+		record.StaleClaimedFresh = true
+		reason := back.Kind + " readback incorrect while claiming an exact view"
+		if !slices.Contains(record.Errors, reason) {
+			record.Errors = append(record.Errors, reason)
+		}
 	}
 }

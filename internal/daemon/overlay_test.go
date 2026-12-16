@@ -268,3 +268,18 @@ func TestOverlayIdleTTLFromEnv(t *testing.T) {
 	t.Setenv("GORTEX_OVERLAY_IDLE_TTL", "")
 	require.Equal(t, DefaultOverlayIdleTTL, OverlayIdleTTLFromEnv(0))
 }
+
+func TestOverlayManager_DropPrefix(t *testing.T) {
+	m := NewOverlayManager(0)
+	for _, id := range []string{"sess-1", "sess-1/a", "sess-1/b", "sess-10/a"} {
+		require.NoError(t, m.RegisterWithID(id, ""))
+	}
+
+	dropped := m.DropPrefix("sess-1/")
+	require.ElementsMatch(t, []string{"sess-1/a", "sess-1/b"}, dropped)
+	require.True(t, m.Has("sess-1"), "DropPrefix leaves the bare session to Drop")
+	require.True(t, m.Has("sess-10/a"))
+	require.False(t, m.Has("sess-1/a"))
+	require.Nil(t, m.DropPrefix(""), "an empty prefix drops nothing")
+	require.True(t, m.Has("sess-1"))
+}

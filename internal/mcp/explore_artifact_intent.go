@@ -300,7 +300,7 @@ const (
 	exploreArtifactWordsSet   = "|artifact|artifacts|build|ci|configuration|config|coverage|deploy|deployment|environment|infra|infrastructure|manifest|package|pipeline|release|setting|settings|workflow|workflows|"
 	exploreArtifactPathsSet   = "|ci|coverage|deployment|manifest|pipeline|release|workflow|workflows|"
 	exploreSourceWordsSet     = "|callee|caller|class|constructor|function|handler|implementation|interface|method|parser|resolver|struct|symbol|trait|type|"
-	exploreSourceExtsSet      = "|.c|.cc|.cpp|.cs|.dart|.ex|.exs|.go|.h|.hpp|.java|.js|.jsx|.kt|.lua|.php|.py|.rb|.rs|.scala|.swift|.ts|.tsx|"
+	exploreSourceExtsSet      = "|.astro|.c|.cc|.cjs|.cpp|.cs|.cshtml|.cts|.dart|.ex|.exs|.go|.h|.hpp|.java|.js|.jsx|.kt|.lua|.mjs|.mts|.php|.py|.razor|.rb|.rs|.scala|.svelte|.swift|.ts|.tsx|.vue|"
 )
 
 func exploreInSet(set, value string) bool {

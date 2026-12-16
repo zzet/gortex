@@ -125,6 +125,7 @@ type editProbeRecord struct {
 	ExpectedRefusals            int                                  `json:"expected_refusals,omitempty"`
 	ProbeErrors                 int                                  `json:"probe_errors"`
 	StaleClaimedFresh           bool                                 `json:"stale_claimed_fresh"`
+	ExactClaimedIncorrect       int                                  `json:"exact_claimed_incorrect,omitempty"` // see markExactClaimedIncorrect
 	PrecommitFreshMismatches    int                                  `json:"precommit_fresh_mismatches_unassessed"`
 	GraphTerminal               bool                                 `json:"graph_terminal"`
 	GraphTerminalMS             *Metric                              `json:"t_graph_terminal_ms,omitempty"`
@@ -1996,6 +1997,7 @@ func (r *editProbeRuntime) finish() error {
 		}
 		record := s.record
 		s.mu.Unlock()
+		markExactClaimedIncorrect(&record)
 		invalidateSharedAccounting(&record, r.phase.EditProbe.SharedOwners, r.requireAccounting)
 		record.groupTimes()
 		record.EvidenceFoldedCalls = s.foldedRepeats()

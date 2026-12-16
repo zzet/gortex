@@ -34,7 +34,10 @@ type ToolFunc func(args map[string]any) (string, error)
 type Tool struct {
 	Name        string
 	Description string
-	Run         ToolFunc
+	// Params maps each argument name to its JSON Schema. It is handed to
+	// the provider so structured output can fill the args object.
+	Params map[string]any
+	Run    ToolFunc
 }
 
 // Step is one entry in the conversation transcript. Kind is "call",
@@ -106,6 +109,7 @@ func New(provider llm.Provider, tools []Tool, opts ...AgentOption) (*Agent, erro
 	reg[FinalAnswerTool] = Tool{
 		Name:        FinalAnswerTool,
 		Description: `Emit the final answer to the user and terminate. args: {"text": "<answer>"}.`,
+		Params:      stringParams("text"),
 		Run:         nil, // handled inline by Run()
 	}
 
@@ -116,7 +120,7 @@ func New(provider llm.Provider, tools []Tool, opts ...AgentOption) (*Agent, erro
 	sort.Strings(names)
 	specs := make([]llm.ToolSpec, len(names))
 	for i, n := range names {
-		specs[i] = llm.ToolSpec{Name: n, Description: reg[n].Description}
+		specs[i] = llm.ToolSpec{Name: n, Description: reg[n].Description, Params: reg[n].Params}
 	}
 
 	a := &Agent{provider: provider, tools: reg, names: names, specs: specs}

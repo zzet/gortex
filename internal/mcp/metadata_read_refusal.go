@@ -63,7 +63,7 @@ func (s *Server) typedProjectionReadRefusal(ctx context.Context, req mcplib.Call
 // wait deadline or freshness scope, and not a committed-tree read.
 func (s *Server) ordinaryCallerRead(ctx context.Context, req mcplib.CallToolRequest) bool {
 	legacy, known := s.legacyToolName(&req)
-	if !known || legacy != "get_callers" || requestReadsCommittedTree(ctx) {
+	if !known || (legacy != "get_callers" && legacy != "get_call_chain") || requestReadsCommittedTree(ctx) {
 		return false
 	}
 	freshness := takeRequestFreshness(&req)
