@@ -274,4 +274,53 @@ func TestReadFileWindow_MultilineSecretRedactionBoundsAndPerWindowBinary(t *test
 		assert.NotContains(t, uncappedBody, dataVal, "within cap, whole-file redaction must withhold Secret data entries")
 		assert.NotContains(t, uncappedBody, apiSecret)
 	})
+
+	t.Run("yaml_multiline_credential_key_above_window_is_redacted", func(t *testing.T) {
+		srv, dir := setupTestServer(t)
+		var yamlBuf strings.Builder
+		yamlBuf.WriteString("service:\n  db_password: |\n")
+		for i := 1; i <= 12; i++ {
+			fmt.Fprintf(&yamlBuf, "    secret-block-line-%02d-xyz987\n", i)
+		}
+		yamlBuf.WriteString("  port: 8080\n")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "app.yaml"), []byte(yamlBuf.String()), 0o644))
+
+		// Window starts deep inside the block scalar, well below `db_password: |`.
+		r := callTool(t, srv, "read_file", map[string]any{
+			"path":   "app.yaml",
+			"offset": 10,
+			"limit":  6,
+		})
+		m := extractTextResult(t, r)
+		body, _ := m["content"].(string)
+		assert.NotContains(t, body, "secret-block-line-")
+		assert.Contains(t, body, secretredact.Placeholder)
+		assert.Contains(t, body, "port: 8080")
+		assert.True(t, hasOmissionKind(m, "secrets_withheld"))
+	})
+
+	t.Run("plain_source_window_redacts_single_line_token_without_whole_file_context", func(t *testing.T) {
+		srv, dir := setupTestServer(t)
+		const tok = "ghp_0123456789abcdef0123456789abcdef0123"
+		var src strings.Builder
+		src.WriteString("package demo\n\n")
+		for i := 1; i <= 40; i++ {
+			fmt.Fprintf(&src, "const pad%02d = %d\n", i, i)
+		}
+		fmt.Fprintf(&src, "const leaked = %q\n", tok)
+		src.WriteString("const tail = true\n")
+		require.False(t, secretredact.NeedsWholeFileRedaction("demo.go", []byte(src.String()), false))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "demo.go"), []byte(src.String()), 0o644))
+
+		r := callTool(t, srv, "read_file", map[string]any{
+			"path":   "demo.go",
+			"offset": 42,
+			"limit":  4,
+		})
+		m := extractTextResult(t, r)
+		body, _ := m["content"].(string)
+		assert.NotContains(t, body, tok)
+		assert.Contains(t, body, secretredact.Placeholder)
+		assert.True(t, hasOmissionKind(m, "secrets_withheld"))
+	})
 }

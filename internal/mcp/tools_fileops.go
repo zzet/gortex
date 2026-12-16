@@ -26,6 +26,7 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/secretredact"
 	"github.com/zzet/gortex/internal/tokens"
 )
 
@@ -2043,16 +2044,24 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// are replaced.
 	//
 	// For windowed reads within the whole-file redaction size bound (and whose
-	// full buffer is non-binary), redact on the full buffer first so multi-line
-	// context above the window (e.g. a Kubernetes `kind: Secret` header or a
-	// PEM BEGIN marker) still applies, then slice the exact same line window.
-	// Binary detection (isBinary) stays per-window, so a text window after an
-	// early NUL byte still falls back to per-window redaction instead of being
-	// skipped, and multi-MB files stay O(window) instead of rescanning every page.
-	if !granted && !isBinary && !allowSecrets {
+	// full buffer is non-binary and may carry multi-line secret context), redact
+	// on the full buffer first so context above the window (e.g. a Kubernetes
+	// `kind: Secret` header, a PEM BEGIN marker, or a multi-line YAML/JSON
+	// credential key) still applies, then slice the exact same line window.
+	// Ordinary source and config files without multi-line markers stay on the
+	// per-window path with zero full-file string copy or regex scan. Binary
+	// detection (isBinary) stays per-window, so a text window after an early NUL
+	// byte still falls back to per-window redaction instead of being skipped,
+	// and multi-MB files stay O(window) instead of rescanning every page.
+	//
+	// !allowSecrets and redactConfigSecretsEnabled are intentional short-circuits
+	// before scanning or copying rawFull (maybeRedactConfigLeaf enforces both too).
+	if !granted && !isBinary && !allowSecrets && s.redactConfigSecretsEnabled(relPath) {
+		configLeaf := isConfigLeafContent(language, relPath, "")
 		if windowed && !bodiesElided && !salienceTruncated &&
 			int64(len(rawFull)) <= readFileWholeFileRedactionLimit() &&
-			!looksBinary(rawFull) {
+			!looksBinary(rawFull) &&
+			secretredact.NeedsWholeFileRedaction(relPath, rawFull, configLeaf) {
 			if redFull, did := s.maybeRedactConfigLeaf(language, relPath, allowSecrets, string(rawFull)); did {
 				redWin, _, _, _, _ := windowFileLines([]byte(redFull), windowOffset, windowLimit)
 				if !bytes.Equal(redWin, content) {
