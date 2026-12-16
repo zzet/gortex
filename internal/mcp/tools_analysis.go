@@ -653,9 +653,11 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 			len(budget.budgetHits()) == 0,
 		"truncated":   impact.Truncated,
 		"lower_bound": impact.LowerBound,
-		"reach_mode":  impact.ReachMode,
 		"enrichment":  enrichment.state,
 		"counts":      counts(impact.TotalAffected),
+	}
+	if impact.ReachMode != "" {
+		detectResult["reach_mode"] = impact.ReachMode
 	}
 	if len(impact.Boundaries) > 0 {
 		detectResult["boundaries"] = impact.Boundaries[:min(detectMaxBoundaries, len(impact.Boundaries))]
