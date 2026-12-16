@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -236,9 +237,11 @@ func TestPreviewForgetTargetsNestedAutomaticWorktreeWithoutRetiringPrimary(t *te
 	// Retrying forget/untrack after the worktree row is gone must never climb to
 	// the parent primary repository.
 	_, err = f.lc.PreviewForget(ctx, nestedRemoved)
-	require.ErrorIs(t, err, ErrCheckoutNotTracked)
+	require.ErrorIs(t, err, ErrCheckoutTargetNotRoot)
+	assert.False(t, errors.Is(err, ErrCheckoutNotTracked))
 	_, err = f.lc.PreviewUntrack(ctx, nestedRemoved)
-	require.ErrorIs(t, err, ErrCheckoutNotTracked)
+	require.ErrorIs(t, err, ErrCheckoutTargetNotRoot)
+	assert.False(t, errors.Is(err, ErrCheckoutNotTracked))
 
 	// Hold an unrelated pending repository cleanup state to verify forgetting
 	// an automatic checkout (`preview.Prefix == ""`) does not match every
@@ -342,10 +345,12 @@ func TestPreviewUntrackAndForgetRespectGitBoundaries(t *testing.T) {
 	for _, blocked := range []string{nestedGit, nestedSub, nestedFile, gitfileRepo, gitfileSub} {
 		_, err = f.lc.PreviewUntrack(ctx, blocked)
 		require.Errorf(t, err, "PreviewUntrack(%s) must reject separate git boundary", blocked)
-		require.ErrorIs(t, err, ErrCheckoutNotTracked)
+		require.ErrorIs(t, err, ErrCheckoutTargetNotRoot)
+		assert.False(t, errors.Is(err, ErrCheckoutNotTracked))
 		_, err = f.lc.PreviewForget(ctx, blocked)
 		require.Errorf(t, err, "PreviewForget(%s) must reject separate git boundary", blocked)
-		require.ErrorIs(t, err, ErrCheckoutNotTracked)
+		require.ErrorIs(t, err, ErrCheckoutTargetNotRoot)
+		assert.False(t, errors.Is(err, ErrCheckoutNotTracked))
 	}
 
 	// Symlinks escaping main or pointing into nested `.git` repos must fail closed.
@@ -359,7 +364,8 @@ func TestPreviewUntrackAndForgetRespectGitBoundaries(t *testing.T) {
 		for _, link := range []string{extLink, nestedDirLink, nestedFileLink} {
 			_, err = f.lc.PreviewUntrack(ctx, link)
 			require.Errorf(t, err, "PreviewUntrack(%s) must reject symlink across boundary", link)
-			require.ErrorIs(t, err, ErrCheckoutNotTracked)
+			require.ErrorIs(t, err, ErrCheckoutTargetNotRoot)
+			assert.False(t, errors.Is(err, ErrCheckoutNotTracked))
 		}
 	}
 
@@ -369,7 +375,8 @@ func TestPreviewUntrackAndForgetRespectGitBoundaries(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, tracked.CheckoutID, untrackSub.CheckoutID)
 	_, err = f.lc.PreviewForget(ctx, subDir)
-	require.ErrorIs(t, err, ErrCheckoutNotTracked)
+	require.ErrorIs(t, err, ErrCheckoutTargetNotRoot)
+	assert.False(t, errors.Is(err, ErrCheckoutNotTracked))
 
 	assert.False(t, matchesCheckoutRoot("", ""))
 	assert.False(t, matchesCheckoutRoot(main, ""))
@@ -471,4 +478,166 @@ func TestPreviewAndApplyUntrackUnboundDedicatedCheckoutEvictsLiveMetadata(t *tes
 	assert.False(t, found)
 	assert.Nil(t, f.mi.GetMetadata(tracked.Prefix), "live metadata must be evicted even without a DedicatedGraph row")
 	assert.False(t, f.configLists(f.worktree), "config entry must be removed")
+}
+
+func TestPreviewFailsClosedOnLiveAndCatalogPrefixMismatch(t *testing.T) {
+	t.Run("renamed live prefix at same root", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		defer f.close()
+		ctx := t.Context()
+
+		root := f.gitRepo("renamed-repo")
+		tracked, err := f.lc.Register(ctx, config.RepoEntry{Path: root, Name: "old-name"}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, tracked.CatalogErr)
+
+		// Simulate a rename where the repo is now loaded live under "new-name"
+		// while the catalog DedicatedGraph still holds "old-name".
+		f.mi.UntrackRepo("old-name")
+		_, err = f.mi.TrackRepo(config.RepoEntry{Path: root, Name: "new-name"})
+		require.NoError(t, err)
+
+		_, err = f.lc.PreviewUntrack(ctx, root)
+		require.ErrorIs(t, err, ErrUntrackBlocked)
+		_, err = f.lc.PreviewForget(ctx, root)
+		require.ErrorIs(t, err, ErrUntrackBlocked)
+		assert.NotNil(t, f.mi.GetMetadata("new-name"))
+	})
+
+	t.Run("old catalog prefix reused live by another repo", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		defer f.close()
+		ctx := t.Context()
+
+		rootA := f.gitRepo("repo-a")
+		trackedA, err := f.lc.Register(ctx, config.RepoEntry{Path: rootA, Name: "shared-prefix"}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, trackedA.CatalogErr)
+
+		// Unload rootA from MultiIndexer and load an unrelated repo under the
+		// old prefix; resolving rootA must refuse instead of targeting rootB.
+		f.mi.UntrackRepo("shared-prefix")
+		rootB := f.gitRepo("repo-b")
+		_, err = f.mi.TrackRepo(config.RepoEntry{Path: rootB, Name: "shared-prefix"})
+		require.NoError(t, err)
+
+		_, err = f.lc.PreviewUntrack(ctx, rootA)
+		require.ErrorIs(t, err, ErrUntrackBlocked)
+		_, err = f.lc.PreviewForget(ctx, rootA)
+		require.ErrorIs(t, err, ErrUntrackBlocked)
+		metaB := f.mi.GetMetadata("shared-prefix")
+		require.NotNil(t, metaB)
+		assert.True(t, matchesCheckoutRoot(metaB.RootPath, rootB))
+	})
+
+	t.Run("two catalog rows at one root", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		defer f.close()
+		ctx := t.Context()
+
+		root := f.gitRepo("dup-root")
+		tracked, err := f.lc.Register(ctx, config.RepoEntry{Path: root, Name: "dup-root"}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, tracked.CatalogErr)
+
+		// Insert an earlier-ordered stale family/checkout row pointing at the
+		// same root so checkoutForPath picks it first while tracked owns the
+		// live prefix.
+		require.NoError(t, f.catalog.UpsertRepositoryFamily(ctx, store_sqlite.RepositoryFamily{
+			FamilyID:          "000-stale-family",
+			CommonDirIdentity: filepath.Join(t.TempDir(), ".git"),
+			State:             "family_ready",
+		}))
+		require.NoError(t, f.catalog.UpsertCheckout(ctx, store_sqlite.Checkout{
+			CheckoutID:    "000-stale-checkout",
+			Incarnation:   "inc-stale",
+			FamilyID:      "000-stale-family",
+			RootPath:      pathkey.CanonicalPath(root),
+			AdminName:     "main",
+			State:         store_sqlite.CheckoutStateReady,
+			DesiredMode:   store_sqlite.CheckoutModeAutomatic,
+			EffectiveMode: store_sqlite.CheckoutModeAutomatic,
+		}))
+
+		_, err = f.lc.PreviewUntrack(ctx, root)
+		require.ErrorIs(t, err, ErrUntrackBlocked)
+		_, err = f.lc.PreviewForget(ctx, root)
+		require.ErrorIs(t, err, ErrUntrackBlocked)
+	})
+}
+
+func TestPreviewFailsClosedWhenLiveRepoEvictedBetweenResolveAndMetadata(t *testing.T) {
+	f := newLifecycleFixture(t)
+	defer f.close()
+	ctx := t.Context()
+
+	main := f.gitRepo("evict-race-main")
+	trackedMain, err := f.lc.Register(ctx, config.RepoEntry{Path: main, Name: "evict-race-main"}, TrackSourceCLI)
+	require.NoError(t, err)
+	require.NoError(t, trackedMain.CatalogErr)
+
+	liveNested := filepath.Join(main, "notes")
+	require.NoError(t, os.MkdirAll(liveNested, 0o755))
+	writeFile(t, filepath.Join(liveNested, "main.go"), "package notes\n")
+	_, err = f.mi.TrackRepo(config.RepoEntry{Path: liveNested, Name: "notes-live"})
+	require.NoError(t, err)
+
+	prevHook := resolveDestructiveAfterLivePrefixHook
+	resolveDestructiveAfterLivePrefixHook = func(prefix string) {
+		if prefix == "notes-live" {
+			f.mi.UntrackRepo("notes-live")
+		}
+	}
+	t.Cleanup(func() {
+		resolveDestructiveAfterLivePrefixHook = prevHook
+	})
+
+	// Evicting notes-live between ResolvePrefix and GetMetadata must fail
+	// closed instead of falling through to the enclosing primary catalog row.
+	_, err = f.lc.PreviewUntrack(ctx, liveNested)
+	require.ErrorIs(t, err, ErrCheckoutNotTracked)
+	assert.NotNil(t, f.mi.GetMetadata(trackedMain.Prefix))
+}
+
+func TestPreviewRefusesDedicatedCheckoutWithoutGraphOrLiveMetadata(t *testing.T) {
+	f := newFamilyFixture(t, "unloaded-dedicated")
+	defer f.close()
+	ctx := t.Context()
+
+	tracked, err := f.lc.Register(ctx, config.RepoEntry{Path: f.worktree}, TrackSourceCLI)
+	require.NoError(t, err)
+	require.NoError(t, tracked.CatalogErr)
+	require.True(t, f.configLists(f.worktree))
+
+	// Remove both the DedicatedGraph row and live metadata while keeping the
+	// dedicated catalog checkout row and config entry (e.g. a configured root
+	// that never loaded).
+	require.NoError(t, f.catalog.DeleteDedicatedGraph(ctx, tracked.GraphID))
+	f.mi.UntrackRepo(tracked.Prefix)
+	require.NoError(t, f.cm.Global().AddRepo(config.RepoEntry{Path: f.worktree}))
+	require.NoError(t, f.cm.Global().Save())
+	require.Nil(t, f.mi.GetMetadata(tracked.Prefix))
+	require.True(t, f.configLists(f.worktree))
+
+	_, err = f.lc.PreviewUntrack(ctx, f.worktree)
+	require.ErrorIs(t, err, ErrCheckoutNotTracked)
+	_, err = f.lc.PreviewForget(ctx, f.worktree)
+	require.ErrorIs(t, err, ErrCheckoutNotTracked)
+	assert.True(t, f.configLists(f.worktree))
+}
+
+func TestApplyUntrackEmptyPrefixStaleGuardUsesCheckoutRoot(t *testing.T) {
+	f := newFamilyFixture(t, "empty-prefix-label")
+	defer f.close()
+	ctx := t.Context()
+
+	preview, err := f.lc.PreviewForget(ctx, f.worktree)
+	require.NoError(t, err)
+	require.Empty(t, preview.Prefix)
+	require.NotEmpty(t, preview.Incarnation)
+
+	preview.Incarnation = "stale-incarnation"
+	_, err = f.lc.ApplyUntrack(ctx, preview)
+	require.ErrorIs(t, err, store_sqlite.ErrCatalogStaleGuard)
+	assert.Contains(t, err.Error(), f.automatic.RootPath)
 }

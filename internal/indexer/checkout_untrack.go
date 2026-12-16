@@ -48,6 +48,17 @@ const (
 // The error names the paths that can.
 var ErrUntrackBlocked = errors.New("indexer: this checkout cannot be untracked on its own")
 
+// ErrCheckoutTargetNotRoot reports a destructive target inside a tracked
+// repository that cannot be resolved up to an enclosing checkout root (for
+// example, `forget` of a subdirectory, `untrack` of a missing subpath, a path
+// behind a nested `.git` marker, or a symlink that escapes the repository).
+var ErrCheckoutTargetNotRoot = errors.New("indexer: path does not directly name a tracked checkout root")
+
+// resolveDestructiveAfterLivePrefixHook, when non-nil, is invoked in tests
+// between ResolvePrefix and GetMetadata in resolveDestructiveTarget to
+// deterministically exercise concurrent eviction.
+var resolveDestructiveAfterLivePrefixHook func(prefix string)
+
 // UntrackPreview is what an untrack of one path or prefix would do.
 //
 // It is the payload the CLI and the tool surface render before asking, and the
@@ -137,42 +148,108 @@ func (l *CheckoutLifecycle) resolveDestructiveTarget(ctx context.Context, pathOr
 	livePrefix := l.ResolvePrefix(pathOrPrefix)
 	liveRoot := ""
 	if livePrefix != "" {
-		if meta := l.mi.GetMetadata(livePrefix); meta != nil {
-			liveRoot = meta.RootPath
+		if hook := resolveDestructiveAfterLivePrefixHook; hook != nil {
+			hook(livePrefix)
 		}
+		meta := l.mi.GetMetadata(livePrefix)
+		if meta == nil || meta.RootPath == "" {
+			// Concurrent eviction cleared the live repository between
+			// ResolvePrefix and GetMetadata. Fail closed immediately rather
+			// than falling through to an ancestor catalog checkout.
+			return destructiveTarget{}, nil
+		}
+		liveRoot = meta.RootPath
 	}
 	// A deeper live uncataloged repository (for example, a nested repo whose
 	// catalog admission failed or a tracked non-git directory) must take
 	// precedence over an ancestor catalog checkout rather than being shadowed
-	// or misattributed to the parent. Require liveRoot != "" unconditionally so
-	// concurrent eviction between ResolvePrefix and GetMetadata fails closed.
-	useLive := livePrefix != "" && liveRoot != "" && (!hasCat || (pathkey.CanonicalHasPathPrefix(liveRoot, catCheckout.RootPath) &&
+	// or misattributed to the parent.
+	useLive := livePrefix != "" && (!hasCat || (pathkey.CanonicalHasPathPrefix(liveRoot, catCheckout.RootPath) &&
 		!matchesCheckoutRoot(liveRoot, catCheckout.RootPath)))
 	if useLive {
-		if !matchesCheckoutRoot(pathOrPrefix, liveRoot) && !descendantTargetAllowed(pathOrPrefix, liveRoot, allowDescendant) {
-			return destructiveTarget{}, nil
+		if !matchesCheckoutRoot(pathOrPrefix, liveRoot) {
+			if err := validateDescendantTarget(pathOrPrefix, liveRoot, allowDescendant); err != nil {
+				return destructiveTarget{}, err
+			}
 		}
 		checkout, err := l.checkoutForPrefix(ctx, livePrefix)
 		return destructiveTarget{prefix: livePrefix, checkout: checkout}, err
 	}
 	if hasCat {
-		if !matchesCheckoutRoot(pathOrPrefix, catCheckout.RootPath) && !descendantTargetAllowed(pathOrPrefix, catCheckout.RootPath, allowDescendant) {
-			return destructiveTarget{}, nil
+		if !matchesCheckoutRoot(pathOrPrefix, catCheckout.RootPath) {
+			if err := validateDescendantTarget(pathOrPrefix, catCheckout.RootPath, allowDescendant); err != nil {
+				return destructiveTarget{}, err
+			}
 		}
 		prefix, err := l.ownedPrefixOfCheckout(ctx, catCheckout.CheckoutID)
 		if err != nil {
 			return destructiveTarget{}, err
+		}
+		liveSameRoot := livePrefix != "" && matchesCheckoutRoot(liveRoot, catCheckout.RootPath)
+		if liveSameRoot {
+			if prefix != "" && prefix != livePrefix {
+				// Live metadata at this root is loaded under a different prefix
+				// than the catalog checkout's owned graph (for example after a
+				// rename or with two catalog rows sharing a root). Fail closed
+				// rather than cleaning up the old prefix or another repository.
+				return destructiveTarget{}, fmt.Errorf(
+					"%w: %s: live prefix %q conflicts with catalog prefix %q",
+					ErrUntrackBlocked, pathOrPrefix, livePrefix, prefix)
+			}
+			liveOwner, err := l.checkoutForPrefix(ctx, livePrefix)
+			if err != nil {
+				return destructiveTarget{}, err
+			}
+			if liveOwner != nil && liveOwner.CheckoutID != catCheckout.CheckoutID {
+				return destructiveTarget{}, fmt.Errorf(
+					"%w: %s: live prefix %q belongs to checkout %s, not %s",
+					ErrUntrackBlocked, pathOrPrefix, livePrefix, liveOwner.CheckoutID, catCheckout.CheckoutID)
+			}
 		}
 		// Preserve live-corpus fallback for dedicated checkouts whose catalog
 		// row exists without a DedicatedGraph row (e.g. failed bindDedicatedGraph
 		// or demotion in progress), matching only the checkout's own root so a
 		// nested automatic worktree never resolves to its parent primary.
 		if prefix == "" {
-			if livePrefix != "" && liveRoot != "" && matchesCheckoutRoot(liveRoot, catCheckout.RootPath) {
+			if liveSameRoot {
 				prefix = livePrefix
 			} else if reg := l.registeredPrefixForRoot(catCheckout.RootPath); reg != "" {
+				regOwner, err := l.checkoutForPrefix(ctx, reg)
+				if err != nil {
+					return destructiveTarget{}, err
+				}
+				if regOwner != nil && regOwner.CheckoutID != catCheckout.CheckoutID {
+					return destructiveTarget{}, fmt.Errorf(
+						"%w: %s: live prefix %q belongs to checkout %s, not %s",
+						ErrUntrackBlocked, pathOrPrefix, reg, regOwner.CheckoutID, catCheckout.CheckoutID)
+				}
 				prefix = reg
 			}
+		}
+		if prefix != "" {
+			if meta := l.mi.GetMetadata(prefix); meta != nil && !matchesCheckoutRoot(meta.RootPath, catCheckout.RootPath) {
+				// Another live repository now holds this prefix at a different
+				// root; fail closed instead of evicting that repository.
+				return destructiveTarget{}, fmt.Errorf(
+					"%w: %s: prefix %q is held live by %s",
+					ErrUntrackBlocked, pathOrPrefix, prefix, meta.RootPath)
+			}
+			owner, err := l.checkoutForPrefix(ctx, prefix)
+			if err != nil {
+				return destructiveTarget{}, err
+			}
+			if owner != nil && owner.CheckoutID != catCheckout.CheckoutID {
+				return destructiveTarget{}, fmt.Errorf(
+					"%w: %s: prefix %q belongs to checkout %s, not %s",
+					ErrUntrackBlocked, pathOrPrefix, prefix, owner.CheckoutID, catCheckout.CheckoutID)
+			}
+		} else if !isAutomaticModeCheckout(catCheckout) {
+			// A dedicated checkout with neither a DedicatedGraph row nor live
+			// metadata (for example, a configured root that never loaded) has
+			// no corpus prefix to clean up or evict; refuse it instead of
+			// producing an empty-prefix demote/forget plan that leaves config
+			// behind.
+			return destructiveTarget{}, nil
 		}
 		co := catCheckout
 		return destructiveTarget{prefix: prefix, checkout: &co}, nil
@@ -210,13 +287,14 @@ func matchesCheckoutRoot(path, root string) bool {
 	return pathkey.EqualPaths(pathkey.CanonicalPath(path), pathkey.CanonicalPath(cleanRoot))
 }
 
-func descendantTargetAllowed(path, root string, allowDescendant bool) bool {
+func validateDescendantTarget(path, root string, allowDescendant bool) error {
 	if !allowDescendant {
-		return false
+		return fmt.Errorf("%w: %s is inside %s; pass the checkout root or prefix directly",
+			ErrCheckoutTargetNotRoot, path, root)
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return false
+		return fmt.Errorf("%w: %s does not exist on disk", ErrCheckoutTargetNotRoot, path)
 	}
 	canonCur := pathkey.CanonicalPath(path)
 	if !info.IsDir() {
@@ -224,9 +302,14 @@ func descendantTargetAllowed(path, root string, allowDescendant bool) bool {
 	}
 	canonRoot := pathkey.CanonicalPath(root)
 	if !pathkey.HasPathPrefix(canonCur, canonRoot) {
-		return false
+		return fmt.Errorf("%w: %s resolves outside checkout root %s",
+			ErrCheckoutTargetNotRoot, path, root)
 	}
-	return !hasSeparateGitBoundary(canonCur, canonRoot)
+	if hasSeparateGitBoundary(canonCur, canonRoot) {
+		return fmt.Errorf("%w: %s crosses a separate .git boundary inside %s",
+			ErrCheckoutTargetNotRoot, path, root)
+	}
+	return nil
 }
 
 // hasSeparateGitBoundary reports whether canonical dir canonCur, at or below
@@ -421,9 +504,13 @@ func (l *CheckoutLifecycle) PreviewForget(ctx context.Context, pathOrPrefix stri
 	return preview, nil
 }
 
-func automaticUntrackTarget(checkout store_sqlite.Checkout) bool {
+func isAutomaticModeCheckout(checkout store_sqlite.Checkout) bool {
 	return checkout.DesiredMode == store_sqlite.CheckoutModeAutomatic &&
-		checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic &&
+		checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic
+}
+
+func automaticUntrackTarget(checkout store_sqlite.Checkout) bool {
+	return isAutomaticModeCheckout(checkout) &&
 		checkout.State != store_sqlite.CheckoutStateForgetting &&
 		checkout.State != store_sqlite.CheckoutStatePrimaryClosureRetiring
 }
@@ -528,8 +615,32 @@ func (l *CheckoutLifecycle) graphGenerations(ctx context.Context, graphID string
 	return out
 }
 
+// untrackTargetLabel names a checkout for error messages even when it has no
+// dedicated corpus prefix (such as an automatic worktree).
+func untrackTargetLabel(prefix string, checkout *store_sqlite.Checkout) string {
+	if prefix != "" {
+		return prefix
+	}
+	if checkout != nil {
+		if checkout.RootPath != "" {
+			return checkout.RootPath
+		}
+		if checkout.AdminName != "" {
+			return checkout.AdminName
+		}
+		if checkout.CheckoutID != "" {
+			return checkout.CheckoutID
+		}
+	}
+	return ""
+}
+
 // blockedUntrack renders a blocked preview as the error the caller gets.
 func blockedUntrack(preview UntrackPreview) error {
-	return fmt.Errorf("%w: %s: %s", ErrUntrackBlocked, preview.Prefix,
+	label := preview.Prefix
+	if label == "" {
+		label = preview.CheckoutID
+	}
+	return fmt.Errorf("%w: %s: %s", ErrUntrackBlocked, label,
 		strings.Join(preview.Blockers, "; "))
 }

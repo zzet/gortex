@@ -1523,7 +1523,7 @@ func (l *CheckoutLifecycle) applyUntrack(
 	if preview.Incarnation != "" && checkout.Incarnation != preview.Incarnation {
 		return out, fmt.Errorf(
 			"%w: checkout %s was re-keyed between the preview and the confirm; preview the untrack again",
-			store_sqlite.ErrCatalogStaleGuard, preview.Prefix)
+			store_sqlite.ErrCatalogStaleGuard, untrackTargetLabel(preview.Prefix, &checkout))
 	}
 
 	if preview.Plan == UntrackPlanAlreadyAutomatic || preview.Plan == UntrackPlanDemote && automaticUntrackTarget(checkout) {
@@ -1804,7 +1804,7 @@ func demotableNow(
 		return nil
 	}
 	blockers = append(blockers, "preview the untrack again to see what it would do now")
-	return fmt.Errorf("%w: %s: %s", ErrUntrackBlocked, prefix, strings.Join(blockers, "; "))
+	return fmt.Errorf("%w: %s: %s", ErrUntrackBlocked, untrackTargetLabel(prefix, &checkout), strings.Join(blockers, "; "))
 }
 
 // --- reload -------------------------------------------------------------

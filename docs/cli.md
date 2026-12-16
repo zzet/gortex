@@ -324,7 +324,10 @@ close the preview with the command that carries the same request through, so the
   and any blockers — an intent another tracking source still holds blocks it.
   Confirmed, it reports the revoked intents and the removed node and edge counts.
   It is the deliberate removal: unlike `gortex untrack` it never demotes the
-  checkout into its family's automatic lane.
+  checkout into its family's automatic lane. `forget` requires the checkout root
+  or prefix directly (it does not climb from subdirectories), and neither
+  `forget` nor `untrack` climbs from missing subpaths, paths across a nested
+  `.git` boundary, or symlinks that escape the repository.
 
 **`reconcile`** runs the pass the janitor runs on its own schedule: identities
 are confirmed or allocated, the availability and removal clocks move, and the
