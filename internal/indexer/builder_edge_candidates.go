@@ -21,19 +21,31 @@ func builderKeyOf(e *graph.Edge) builderEdgeKey {
 // One file, one direction. Keep original positions so duplicate edges can be
 // consumed separately, and the caller can share its taken bits across passes.
 type builderEdgeCandidates struct {
-	edges []*graph.Edge
-	head  map[builderEdgeKey]int
-	next  []int
+	edges   []*graph.Edge
+	taken   []bool
+	first   int
+	skipped int
+	head    map[builderEdgeKey]int
+	next    []int
 }
 
 func (c *builderEdgeCandidates) forEdge(want *graph.Edge) iter.Seq2[int, *graph.Edge] {
 	return func(yield func(int, *graph.Edge) bool) {
 		key := builderKeyOf(want)
-		// Avoid a map for short lists. Build lazily: a retained file may
-		// have no eligible provider edge and never issue a lookup.
-		if len(c.edges) <= 16 {
-			for i, e := range c.edges {
-				if builderKeyOf(e) == key && !yield(i, e) {
+		// Pay for an index only after scanning past several lists' worth
+		// of unrelated rows. A few early hits or one repeated key don't
+		// benefit from hashing the whole file.
+		if c.head == nil && (len(c.edges) <= 16 || c.skipped < 4*len(c.edges)) {
+			// Matches are never released, even between matching passes.
+			for c.first < len(c.edges) && c.taken[c.first] {
+				c.first++
+			}
+			for i := c.first; i < len(c.edges); i++ {
+				if c.taken[i] || builderKeyOf(c.edges[i]) != key {
+					c.skipped++
+					continue
+				}
+				if !yield(i, c.edges[i]) {
 					return
 				}
 			}
@@ -43,7 +55,7 @@ func (c *builderEdgeCandidates) forEdge(want *graph.Edge) iter.Seq2[int, *graph.
 			c.index()
 		}
 		for pos := c.head[key]; pos != 0; pos = c.next[pos-1] {
-			if !yield(pos-1, c.edges[pos-1]) {
+			if !c.taken[pos-1] && !yield(pos-1, c.edges[pos-1]) {
 				return
 			}
 		}

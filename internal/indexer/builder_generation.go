@@ -2282,7 +2282,7 @@ func (p *builderPathPayload) semanticCarryOver(
 	}
 	carriedEdges := p.edgesByPath[graphPath]
 	taken := make([]bool, len(carriedEdges))
-	candidates := builderEdgeCandidates{edges: carriedEdges}
+	candidates := builderEdgeCandidates{edges: carriedEdges, taken: taken}
 	baseAtPath := p.baseEdgesAt(graphPath, baseNodes, baseOutEdges, baseInEdges)
 	var rebound *builderReboundSites // built on the first provider edge the pass did not derive
 	for _, below := range baseAtPath {
@@ -2291,9 +2291,6 @@ func (p *builderPathPayload) semanticCarryOver(
 		}
 		found := false
 		for i, edge := range candidates.forEdge(below) {
-			if taken[i] {
-				continue
-			}
 			if builderEdgeEquivalent(edge, below) {
 				taken[i], found = true, true
 				break
@@ -2480,12 +2477,12 @@ func (p *builderPathPayload) matchesBase(
 	carriedEdges := p.edgesByPath[graphPath]
 	baseAtPath := p.baseEdgesAt(graphPath, baseNodes, baseOutEdges, baseInEdges)
 	matched := make([]bool, len(baseAtPath))
-	candidates := builderEdgeCandidates{edges: baseAtPath}
+	candidates := builderEdgeCandidates{edges: baseAtPath, taken: matched}
 	var leftover []*graph.Edge
 	for _, edge := range carriedEdges {
 		found := false
 		for i, candidate := range candidates.forEdge(edge) {
-			if matched[i] || !builderEdgeEquivalent(edge, candidate) {
+			if !builderEdgeEquivalent(edge, candidate) {
 				continue
 			}
 			matched[i], found = true, true
@@ -2502,7 +2499,7 @@ func (p *builderPathPayload) matchesBase(
 		for _, edge := range leftover {
 			found := false
 			for i, candidate := range candidates.forEdge(edge) {
-				if matched[i] || !builderEdgeEquivalentBelow(edge, candidate, changed, p.survivors) {
+				if !builderEdgeEquivalentBelow(edge, candidate, changed, p.survivors) {
 					continue
 				}
 				matched[i], found = true, true
@@ -2908,7 +2905,9 @@ func builderEdgeEquivalent(carried, base *graph.Edge) bool {
 	if carried == nil || base == nil {
 		return carried == base
 	}
-	return reflect.DeepEqual(*carried, *base)
+	// A provider-confirmed row often shares its key with an AST edge
+	// but has a different origin. Leave it for the provider pass.
+	return carried.Origin == base.Origin && reflect.DeepEqual(*carried, *base)
 }
 
 // builderSemanticEdgeBelow reports whether an edge of the layer below was

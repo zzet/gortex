@@ -133,6 +133,8 @@ func TestBuilderExactPassPrecedesProviderAndImportSubstitution(t *testing.T) {
 		carried = append(carried, &e)
 		base = append(base, &e)
 	}
+	// Force repeated scans before the unmatched import reaches the last pass.
+	slices.Reverse(base[3:])
 	p := newBuilderPathPayload(nodes, carried, map[string]struct{}{path: {}})
 	out := map[string][]*graph.Edge{use.ID: base}
 	// Taking the provider-equivalent row for ast first leaves no candidate
@@ -157,6 +159,79 @@ func denseProviderCalls(n int) (*builderPathPayload, []*graph.Node, map[string][
 		base[n-1-i] = &confirmed
 	}
 	return newBuilderPathPayload(nodes, carried, map[string]struct{}{path: {}}), nodes, map[string][]*graph.Edge{nodes[0].ID: base}
+}
+
+// Sparse files have a large haystack in both directions. matchesBase sees
+// only a few carried edges; carry-over sees only a few provider edges below.
+// First and last hits give the best and worst orderings for a direct scan.
+func BenchmarkBuilderEdgeShapes(b *testing.B) {
+	const n = 256
+	const file = "repo/caller.go"
+	nodes := []*graph.Node{{ID: file + "::Run", FilePath: file, Language: "go"}}
+	for _, tc := range []struct {
+		name                          string
+		start, count                  int
+		duplicate, exact, reverseMeta bool
+	}{
+		{name: "first1", count: 1},
+		{name: "last1", start: n - 1, count: 1},
+		{name: "first4", count: 4},
+		{name: "last4", start: n - 4, count: 4},
+		{name: "duplicateExact", count: n, duplicate: true, exact: true},
+		{name: "duplicateProvider", count: n, duplicate: true},
+		{name: "duplicateReverseMeta", count: n, duplicate: true, reverseMeta: true},
+	} {
+		var carried, base []*graph.Edge
+		for i := range n {
+			site := i
+			if tc.duplicate {
+				site = 0
+			}
+			e := graph.Edge{From: nodes[0].ID, To: fmt.Sprintf("repo/helper.go::Help%d", site), Kind: graph.EdgeCalls, FilePath: file, Line: site + 1}
+			below := e
+			if tc.reverseMeta {
+				e.Meta = map[string]any{"slot": i}
+				below.Meta = map[string]any{"slot": n - 1 - i}
+			}
+			if tc.exact {
+				semantic.ConfirmEdge(&e, "go-types")
+			}
+			carried = append(carried, &e)
+			if i >= tc.start && i < tc.start+tc.count {
+				semantic.ConfirmEdge(&below, "go-types")
+			}
+			base = append(base, &below)
+		}
+		b.Run("matchesBase/"+tc.name, func(b *testing.B) {
+			p := newBuilderPathPayload(nodes, carried[tc.start:tc.start+tc.count], map[string]struct{}{file: {}})
+			out := map[string][]*graph.Edge{nodes[0].ID: base}
+			if !tc.duplicate {
+				out[nodes[0].ID] = carried // exact hits at the selected positions
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				// Extra non-provider rows in a sparse base force retention.
+				if p.matchesBase(file, nodes, out, nil, nil) != tc.duplicate {
+					b.Fatal("wrong withdrawal")
+				}
+			}
+		})
+		b.Run("semanticCarryOver/"+tc.name, func(b *testing.B) {
+			p := newBuilderPathPayload(nodes, carried, map[string]struct{}{file: {}})
+			out := map[string][]*graph.Edge{nodes[0].ID: base}
+			want := tc.count
+			if tc.exact {
+				want = 0
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				r, a, _ := p.semanticCarryOver(file, nodes, out, nil, nil)
+				if len(r) != want || len(a) != want {
+					b.Fatal("wrong replacement count")
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkBuilderProviderEdges(b *testing.B) {
