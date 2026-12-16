@@ -1896,7 +1896,7 @@ func (s *Server) trimRenderedReadFile(ctx context.Context, req mcp.CallToolReque
 		retrieveFullLine := makeLateCall(lineNum, 1, true)
 		newNext := ""
 		followHint := "follow retrieve_full_line"
-		if lineNum < totalLines && !(reqLimit > 0 && lineNum >= reqEnd) {
+		if lineNum < totalLines && (reqLimit <= 0 || lineNum < reqEnd) {
 			newNext = makeLateCall(lineNum+1, lateNextLimit(lineNum), false)
 			followHint = "follow retrieve_full_line or next"
 		}
@@ -1940,7 +1940,7 @@ func (s *Server) trimRenderedReadFile(ctx context.Context, req mcp.CallToolReque
 		retrieveFullLine := makeLateCall(startLine, 1, true)
 		newNext := ""
 		followHint := "follow retrieve_full_line"
-		if startLine < totalLines && !(reqLimit > 0 && startLine >= reqEnd) {
+		if startLine < totalLines && (reqLimit <= 0 || startLine < reqEnd) {
 			newNext = makeLateCall(startLine+1, lateNextLimit(startLine), false)
 			followHint = "follow retrieve_full_line or next"
 		}
