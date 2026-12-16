@@ -56,12 +56,6 @@ their pinned data. New reads of the affected graph wait for recovery or report
 the reason they cannot proceed. Startup and reload resume an interrupted
 transfer after checking that the same checkout and configuration still exist.
 
-Some development builds created the schema 45 transfer journal before it
-recorded which tracking intent a transfer created. Opening such a store adds
-the missing column even if a later upgrade already advanced the schema
-version. Existing transfers retain their progress and take no ownership of
-pre-existing tracking intents.
-
 ## Source edits acknowledge locally by default
 
 The daemon's default `edit.ack` mode changes from `full` to `local`. An edit
