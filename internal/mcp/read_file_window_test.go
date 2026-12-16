@@ -1353,3 +1353,224 @@ func TestReadFileTextMode_BoundedRangeNextCarriesRemainingLimit(t *testing.T) {
 	require.Contains(t, lateNext, fmt.Sprintf("offset:%d", lateEnd+1))
 	require.Contains(t, lateNext, fmt.Sprintf("limit:%d", 149-lateEnd))
 }
+
+func TestCountSourceLinesZeroCopyEquivalence(t *testing.T) {
+	cases := []struct {
+		name               string
+		content            string
+		hasTrailingNewline bool
+		want               int
+	}{
+		{name: "empty", content: "", hasTrailingNewline: false, want: 0},
+		{name: "empty_trailing_flag", content: "", hasTrailingNewline: true, want: 0},
+		{name: "single_no_nl", content: "alpha", hasTrailingNewline: false, want: 1},
+		{name: "single_no_nl_trailing_flag", content: "alpha", hasTrailingNewline: true, want: 1},
+		{name: "single_with_nl_trailing_true", content: "alpha\n", hasTrailingNewline: true, want: 1},
+		{name: "single_with_nl_trailing_false", content: "alpha\n", hasTrailingNewline: false, want: 2},
+		{name: "only_nl_trailing_true", content: "\n", hasTrailingNewline: true, want: 1},
+		{name: "only_nl_trailing_false", content: "\n", hasTrailingNewline: false, want: 2},
+		{name: "crlf_two_lines", content: "one\r\ntwo\r\n", hasTrailingNewline: true, want: 2},
+		{name: "multi_no_trailing", content: "one\ntwo\nthree", hasTrailingNewline: false, want: 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, countSourceLines([]byte(tc.content), tc.hasTrailingNewline))
+		})
+	}
+	buf := []byte(strings.Repeat("line content here\n", 1000))
+	allocs := testing.AllocsPerRun(20, func() {
+		if countSourceLines(buf, true) != 1000 {
+			t.Fatal("unexpected line count")
+		}
+	})
+	require.Equal(t, float64(0), allocs, "countSourceLines must not copy or allocate")
+}
+
+func TestRenderFreshnessLine_MetaGatedToTextReadAndSearch(t *testing.T) {
+	pending := map[string]any{
+		"freshness_scope":    "file",
+		"graph_freshness":    "pending",
+		"pending_file_count": 1,
+	}
+	metaOnly := map[string]any{
+		"exact":       true,
+		"actual_view": "worktree:test",
+	}
+
+	// GCX response keeps header meta only and does not gain _meta.freshness.
+	gcxIn := mcplib.NewToolResultText("GCX1 tool=search_symbols fields=name\nfoo\n")
+	gcxOut := decorateResultWithFreshness(gcxIn, pending)
+	require.Nil(t, gcxOut.Meta, "GCX response must not gain duplicate _meta.freshness")
+	gcxBody, ok := singleTextContent(gcxOut)
+	require.True(t, ok)
+	require.Contains(t, gcxBody, "# file: pending (1 files)")
+
+	// TOON response gets its leading freshness line but does not gain _meta.freshness
+	// (even if its first key happens to be "path:").
+	for _, toonBody := range []string{
+		"matches[1]{name}:\n  foo\n",
+		"path: a.go\ntotal: 1\n",
+	} {
+		toonIn := mcplib.NewToolResultText(toonBody)
+		toonOut := decorateResultWithFreshness(toonIn, pending)
+		require.Nil(t, toonOut.Meta, "TOON response %q must not gain _meta.freshness", toonBody)
+		gotToon, ok := singleTextContent(toonOut)
+		require.True(t, ok)
+		require.True(t, strings.HasPrefix(gotToon, "file: pending (1 files)\n"))
+	}
+
+	// Rendered text-mode read_file gains _meta.freshness for both line-bearing and metadata-only riders.
+	readText := "path: a.go\nlines: 1-1/1\nbytes: 3/3\n---\nhi\n"
+	readOut := decorateResultWithFreshness(mcplib.NewToolResultText(readText), pending)
+	require.NotNil(t, readOut.Meta)
+	require.Contains(t, readOut.Meta.AdditionalFields, "freshness")
+	gotRead, ok := singleTextContent(readOut)
+	require.True(t, ok)
+	require.True(t, strings.HasPrefix(gotRead, "file: pending (1 files)\n"))
+
+	readMetaOnly := decorateResultWithFreshness(mcplib.NewToolResultText(readText), metaOnly)
+	require.NotNil(t, readMetaOnly.Meta)
+	require.Contains(t, readMetaOnly.Meta.AdditionalFields, "freshness")
+	gotMetaOnly, ok := singleTextContent(readMetaOnly)
+	require.True(t, ok)
+	require.Equal(t, readText, gotMetaOnly)
+
+	// Rendered text-mode search_text with a leading warming: rider still gains _meta.freshness.
+	searchText := "warming: index building\nquery: foo\nmatches: 1/1\n---\na.go:1 foo\n"
+	searchOut := decorateResultWithFreshness(mcplib.NewToolResultText(searchText), pending)
+	require.NotNil(t, searchOut.Meta)
+	require.Contains(t, searchOut.Meta.AdditionalFields, "freshness")
+	gotSearch, ok := singleTextContent(searchOut)
+	require.True(t, ok)
+	require.True(t, strings.HasPrefix(gotSearch, "file: pending (1 files)\nwarming: index building\n"))
+}
+
+func TestFitToolFreshnessBudget_NonTextRiderDetectionUnchanged(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	ctx := t.Context()
+
+	// Over-budget TOON response with declarations: pending (not file:/relations:/derived:)
+	// must pass through unchanged just like main.
+	toonBody := "declarations: pending (2 files)\nmatches[2]{name}:\n  " + strings.Repeat("alpha_", 30) + "\n"
+	toonReq := makeReq("search_symbols", map[string]any{"query": "alpha", "max_bytes": float64(64)})
+	toonOut := srv.fitToolFreshnessBudgetForServer(ctx, toonReq, mcplib.NewToolResultText(toonBody))
+	require.False(t, toonOut.IsError, "TOON declarations: rider must keep main pass-through behavior")
+	gotToon, ok := singleTextContent(toonOut)
+	require.True(t, ok)
+	require.Equal(t, toonBody, gotToon)
+
+	// Over-budget TOON response with file: pending retains main's labelled refusal.
+	toonFileBody := "file: pending (1 files)\nmatches[2]{name}:\n  " + strings.Repeat("alpha_", 30) + "\n"
+	toonFileOut := srv.fitToolFreshnessBudgetForServer(ctx, toonReq, mcplib.NewToolResultText(toonFileBody))
+	require.True(t, toonFileOut.IsError)
+	gotErr, ok := singleTextContent(toonFileOut)
+	require.True(t, ok)
+	require.Equal(t, "file: pending (1 files)", gotErr)
+
+	// Over-budget text-mode read_file with declarations: + view: riders trims cleanly inside budget.
+	var lines strings.Builder
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&lines, "line_%02d: %s\n", i, strings.Repeat("x", 40))
+	}
+	textBody := "declarations: pending (2 files)\nview: worktree:test (exact=false)\npath: sample.txt\nlines: 1-20/20\nbytes: 1000/1000\n---\n" + lines.String()
+	textReq := makeReq("read_file", map[string]any{"path": "sample.txt", "format": "text", "max_bytes": float64(420)})
+	textOut := srv.fitToolFreshnessBudgetForServer(ctx, textReq, mcplib.NewToolResultText(textBody))
+	require.False(t, textOut.IsError)
+	gotText, ok := singleTextContent(textOut)
+	require.True(t, ok)
+	require.LessOrEqual(t, len(gotText), 420)
+	require.True(t, strings.HasPrefix(gotText, "declarations: pending (2 files)\nview: worktree:test (exact=false)\n"))
+}
+
+func TestReadFileTextMode_BoundedSingleLineOverflowOmitsNext(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	var b strings.Builder
+	b.WriteString("line_01\nline_02\n")
+	b.WriteString("LONG_LINE_3_" + strings.Repeat("z", 15000) + "\n")
+	for i := 4; i <= 10; i++ {
+		fmt.Fprintf(&b, "line_%02d\n", i)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "single_long.txt"), []byte(b.String()), 0o644))
+
+	srv.NoteSessionClient("ag_single_bound", "antigravity-client", "1.0")
+	ctx := WithSessionID(t.Context(), "ag_single_bound")
+
+	// limit:1 on over-budget line 3 exhausts the requested range -> no next:.
+	res := callFacadeThroughMiddleware(t, srv, ctx, "read", map[string]any{
+		"operation": "file",
+		"target":    map[string]any{"file": "single_long.txt"},
+		"options":   map[string]any{"offset": 3, "limit": 1},
+		"output":    map[string]any{"max_bytes": 1200},
+	})
+	raw, hdr, _ := splitReadFileTextOutput(t, res)
+	require.LessOrEqual(t, len(raw), 1200)
+	require.Equal(t, "3-3/10 (line 3 truncated)", readHeaderField(hdr, "lines"))
+	require.NotEmpty(t, readHeaderField(hdr, "retrieve_full_line"))
+	require.Empty(t, readHeaderField(hdr, "next"), "single-line overflow with exhausted limit:1 must omit next:")
+	require.Contains(t, hdr, "follow retrieve_full_line")
+	require.NotContains(t, hdr, "follow retrieve_full_line or next")
+
+	// Late freshness trim of the already single-line-truncated limit:1 response keeps next: omitted.
+	const lateRider = "file: pending (1 files)\n"
+	lateReq := makeReq("read_file", map[string]any{
+		"path":      "single_long.txt",
+		"offset":    float64(3),
+		"limit":     float64(1),
+		"max_bytes": float64(len(raw)),
+	})
+	lateTrimmed := srv.fitToolFreshnessBudgetForServer(ctx, lateReq, replaceFirstTextContent(res, lateRider+raw))
+	_, lateHdr, _ := splitReadFileTextOutput(t, lateTrimmed)
+	require.NotEmpty(t, readHeaderField(lateHdr, "retrieve_full_line"))
+	require.Empty(t, readHeaderField(lateHdr, "next"))
+
+	// Late freshness trim degrading an initially fitting limit:1 line into single-line truncation also omits next:.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "medium_line.txt"), []byte("line1\n"+strings.Repeat("m", 400)+"\nline3\n"), 0o644))
+	fitRes := callFacadeThroughMiddleware(t, srv, ctx, "read", map[string]any{
+		"operation": "file",
+		"target":    map[string]any{"file": "medium_line.txt"},
+		"options":   map[string]any{"offset": 2, "limit": 1},
+		"output":    map[string]any{"max_bytes": 1200},
+	})
+	fitRaw, _, _ := splitReadFileTextOutput(t, fitRes)
+	degradeReq := makeReq("read_file", map[string]any{
+		"path":      "medium_line.txt",
+		"offset":    float64(2),
+		"limit":     float64(1),
+		"max_bytes": float64(len(fitRaw)),
+	})
+	degraded := srv.fitToolFreshnessBudgetForServer(ctx, degradeReq, replaceFirstTextContent(fitRes, lateRider+fitRaw))
+	_, degHdr, _ := splitReadFileTextOutput(t, degraded)
+	require.Equal(t, "2-2/3 (line 2 truncated)", readHeaderField(degHdr, "lines"))
+	require.NotEmpty(t, readHeaderField(degHdr, "retrieve_full_line"))
+	require.Empty(t, readHeaderField(degHdr, "next"))
+
+	// Control: limit:2 on over-budget line 3 still has line 4 remaining -> emit next: with offset:4, limit:1.
+	resTwo := callFacadeThroughMiddleware(t, srv, ctx, "read", map[string]any{
+		"operation": "file",
+		"target":    map[string]any{"file": "single_long.txt"},
+		"options":   map[string]any{"offset": 3, "limit": 2},
+		"output":    map[string]any{"max_bytes": 1200},
+	})
+	_, hdrTwo, _ := splitReadFileTextOutput(t, resTwo)
+	nextTwo := readHeaderField(hdrTwo, "next")
+	require.Contains(t, nextTwo, "offset:4")
+	require.Contains(t, nextTwo, "limit:1")
+}
+
+func TestReadFileTextMode_MaxCharsCutInsideLastLineMarksPartial(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "last_line_cut.txt"), []byte("line1\nline2\nline3_very_long_suffix\n"), 0o644))
+
+	srv.NoteSessionClient("ag_last_cut", "antigravity-client", "1.0")
+	ctx := WithSessionID(t.Context(), "ag_last_cut")
+
+	res := callFacadeThroughMiddleware(t, srv, ctx, "read", map[string]any{
+		"operation": "file",
+		"target":    map[string]any{"file": "last_line_cut.txt"},
+		"options":   map[string]any{"max_chars": 18},
+	})
+	_, hdr, body := splitReadFileTextOutput(t, res)
+	require.Equal(t, "1-3/3 (partial)", readHeaderField(hdr, "lines"))
+	require.Contains(t, hdr, "warning: [content_truncated]")
+	require.Equal(t, "line1\nline2\nline3_", body)
+}

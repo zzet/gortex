@@ -495,5 +495,5 @@ two tools support a dedicated line-addressable `text` view:
   agents (and explicit `format: "text"`). Pass `max_bytes: 0` (or
   `max_tokens: 0`) to disable the cap, `format: "json"` / `"gcx"` / `"toon"`
   to opt out, or `format: "text"` (including `gortex call --format text`) to
-  opt in from any client. See [`mcp.md`](mcp.md#line-addressable-text-view-read_file-and-search_text)
+  opt in from any client. See [`mcp.md`](mcp.md#line-addressable-text-view-readfile-and-searchtext)
   for header fields and continuation semantics.

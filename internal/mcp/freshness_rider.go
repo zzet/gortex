@@ -576,7 +576,9 @@ func freshnessLineText(fields map[string]any) string {
 }
 
 func renderFreshnessLine(res *mcp.CallToolResult, fields map[string]any) *mcp.CallToolResult {
-	res = mergeFreshnessResultMeta(res, fields)
+	if looksLikeRenderedTextReadOrSearch(res) {
+		res = mergeFreshnessResultMeta(res, fields)
+	}
 	line := freshnessLineText(fields)
 	if line == "" {
 		return res
@@ -1664,11 +1666,21 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 		}
 		return mcp.NewToolResultError("freshness exceeds max_bytes")
 	}
-	riderPrefix, rest := splitLeadingRiderPrefix(body)
+	isTextRead := strings.EqualFold(req.GetString("format", ""), "text") || textLineMode || tb.textLineMode
+	var riderPrefix, rest string
+	if isTextRead {
+		riderPrefix, rest = splitLeadingRiderPrefix(body)
+	} else if line, tail, hasNL := strings.Cut(body, "\n"); strings.HasPrefix(line, "file: ") || strings.HasPrefix(line, "relations: ") || strings.HasPrefix(line, "derived: ") {
+		if hasNL {
+			riderPrefix, rest = line+"\n", tail
+		} else {
+			riderPrefix = line
+		}
+	}
 	if riderPrefix == "" {
 		return res
 	}
-	if isCompact(req) || strings.EqualFold(req.GetString("format", ""), "text") || textLineMode || tb.textLineMode {
+	if isCompact(req) || isTextRead {
 		locContract := hasLocalizationContract(res)
 		if len(riderPrefix) > budget {
 			if locContract {
@@ -1682,7 +1694,7 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 			return replaceFirstTextContent(res, riderPrefix)
 		}
 		avail := max(0, budget-len(riderPrefix))
-		if textLineMode || tb.textLineMode || strings.EqualFold(req.GetString("format", ""), "text") {
+		if isTextRead {
 			if trimmed, ok := s.trimRenderedTextReadOrSearch(ctx, req, res, rest, avail, budget); ok {
 				return replaceFirstTextContent(res, riderPrefix+trimmed)
 			}

@@ -316,11 +316,11 @@ func countSourceLines(content []byte, hasTrailingNewline bool) int {
 	if len(content) == 0 {
 		return 0
 	}
-	lines := strings.Split(string(content), "\n")
-	if hasTrailingNewline && len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
+	n := bytes.Count(content, []byte("\n")) + 1
+	if hasTrailingNewline && content[len(content)-1] == '\n' {
+		n--
 	}
-	return len(lines)
+	return n
 }
 
 type readFileTextPhysicalMeta struct {
@@ -398,7 +398,7 @@ func formatReadFileTextHeader(h readFileTextHeaderSpec) string {
 			fmt.Fprintf(&b, "%d-%d/%d (%s; %d rendered lines)",
 				h.startLine, h.endLine, h.totalLines, qual, h.compressedRenderedLines)
 		}
-	case h.budgetWindowed || h.budgetTruncated || (h.maxCharsTruncated && h.endLine < h.totalLines):
+	case h.budgetWindowed || h.budgetTruncated || h.maxCharsTruncated:
 		fmt.Fprintf(&b, "%d-%d/%d (partial)", h.startLine, h.endLine, h.totalLines)
 	case h.windowed:
 		fmt.Fprintf(&b, "%d-%d/%d (windowed)", h.startLine, h.endLine, h.totalLines)
@@ -934,7 +934,8 @@ func fitReadFileTextWindow(in readFileTextFitInput) readFileTextFitOutput {
 	retrieveFullLine := formatReadFileCall(fullLineOpts)
 	nextCall := ""
 	followHint := "follow retrieve_full_line"
-	if lineNum < totalLines {
+	boundedRangeExhausted := in.windowed && in.requestedLimit > 0 && lineNum >= in.winEnd
+	if lineNum < totalLines && !boundedRangeExhausted {
 		nextOpts := baseCallOpts()
 		nextOpts.offset = lineNum + 1
 		nextOpts.limit = budgetNextLimit(lineNum)
@@ -1364,7 +1365,13 @@ func looksLikeRenderedTextReadOrSearch(res *mcp.CallToolResult) bool {
 		return false
 	}
 	_, rest := splitLeadingRiderPrefix(text)
-	return strings.HasPrefix(rest, "path: ") || strings.HasPrefix(rest, "query: ")
+	first, after, hasNL := strings.Cut(rest, "\n")
+	if !hasNL {
+		return false
+	}
+	second, _, _ := strings.Cut(after, "\n")
+	return (strings.HasPrefix(first, "path: ") && strings.HasPrefix(second, "lines: ")) ||
+		(strings.HasPrefix(first, "query: ") && strings.HasPrefix(second, "matches: "))
 }
 
 // collapseRenderedTextToZeroRows collapses a rendered read_file or search_text
@@ -1889,7 +1896,7 @@ func (s *Server) trimRenderedReadFile(ctx context.Context, req mcp.CallToolReque
 		retrieveFullLine := makeLateCall(lineNum, 1, true)
 		newNext := ""
 		followHint := "follow retrieve_full_line"
-		if lineNum < totalLines {
+		if lineNum < totalLines && !(reqLimit > 0 && lineNum >= reqEnd) {
 			newNext = makeLateCall(lineNum+1, lateNextLimit(lineNum), false)
 			followHint = "follow retrieve_full_line or next"
 		}
@@ -1933,7 +1940,7 @@ func (s *Server) trimRenderedReadFile(ctx context.Context, req mcp.CallToolReque
 		retrieveFullLine := makeLateCall(startLine, 1, true)
 		newNext := ""
 		followHint := "follow retrieve_full_line"
-		if startLine < totalLines {
+		if startLine < totalLines && !(reqLimit > 0 && startLine >= reqEnd) {
 			newNext = makeLateCall(startLine+1, lateNextLimit(startLine), false)
 			followHint = "follow retrieve_full_line or next"
 		}

@@ -1954,8 +1954,9 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	compressBodies := req.GetBool("compress_bodies", false)
 	keepSpec := req.GetString("keep", "")
 	fidelityGlobsSpec := req.GetString("fidelity_globs", "")
+	textMode := s.useTextReadFormat(ctx, req)
 	preTransformLines := 0
-	if !isBinary && !windowed {
+	if textMode && !isBinary && !windowed {
 		preTransformLines = countSourceLines(content, origHasTrailingNewline)
 	}
 	// Graph-dependent compression must use the same current file as its
@@ -2060,7 +2061,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 
 	maxChars := req.GetInt("max_chars", 0)
 	preMaxCharsLines := 0
-	if !windowed && maxChars > 0 {
+	if textMode && !isBinary && !windowed && maxChars > 0 {
 		preMaxCharsLines = countSourceLines(content, origHasTrailingNewline)
 	}
 	content, maxCharsTruncated := capReadFileContent(content, maxChars, isBinary)
@@ -2128,7 +2129,6 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		servedFrom = "view"
 	}
 
-	textMode := s.useTextReadFormat(ctx, req)
 	var (
 		precomputedDeps       []string
 		dependentsHeader      string
