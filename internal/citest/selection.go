@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -233,12 +234,19 @@ func ordinaryChange(c Change) error {
 }
 
 type Graph struct {
-	Module        string
-	Census        map[string][]string
-	reverse       map[string]set
-	owners        map[string]set
-	packageDirs   set
-	documentation set
+	Module      string
+	Census      map[string][]string
+	reverse     map[string]set
+	owners      map[string]goInput
+	testEmbeds  map[string]set
+	packageDirs set
+	tracked     set
+}
+
+// A zero input marks an embedded, cgo or inconsistently classified file.
+type goInput struct {
+	owner    string
+	testOnly bool
 }
 type goPackage struct {
 	ImportPath, Dir                                                                                                               string
@@ -247,6 +255,7 @@ type goPackage struct {
 	Error                                                                                                                         json.RawMessage
 	DepsErrors                                                                                                                    []json.RawMessage
 	Imports, TestImports, XTestImports, GoFiles, CgoFiles, TestGoFiles, XTestGoFiles, EmbedFiles, TestEmbedFiles, XTestEmbedFiles []string
+	TestEmbedPatterns, XTestEmbedPatterns                                                                                         []string
 }
 
 func decodePackages(text string) ([]goPackage, error) {
@@ -321,7 +330,10 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 	if module == "" || strings.Contains(module, "\n") {
 		return g, fmt.Errorf("ambiguous module identity")
 	}
-	g = Graph{Module: module, Census: map[string][]string{}, reverse: map[string]set{}, owners: map[string]set{}, packageDirs: set{}}
+	g = Graph{
+		Module: module, Census: map[string][]string{}, reverse: map[string]set{},
+		owners: map[string]goInput{}, testEmbeds: map[string]set{}, packageDirs: set{},
+	}
 	root, err := filepath.Abs(p.Root)
 	if err != nil {
 		return g, err
@@ -381,20 +393,31 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 				if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 					return g, fmt.Errorf("package outside checkout")
 				}
-				g.packageDirs.add(filepath.ToSlash(relative))
-				own := func(files []string, owner string) {
+				relative = filepath.ToSlash(relative)
+				g.packageDirs.add(relative)
+				own := func(files []string, input goInput) {
 					for _, file := range files {
-						addEdge(g.owners, filepath.ToSlash(filepath.Join(relative, file)), owner)
+						name := path.Join(relative, filepath.ToSlash(file))
+						if prior, ok := g.owners[name]; ok && prior != input {
+							g.owners[name] = goInput{}
+						} else {
+							g.owners[name] = input
+						}
 					}
 				}
-				own(row.EmbedFiles, "<embed>")
-				own(row.TestEmbedFiles, "<embed>")
-				own(row.XTestEmbedFiles, "<embed>")
-				own(row.GoFiles, row.ImportPath)
-				own(row.CgoFiles, row.ImportPath)
-				own(row.CgoFiles, "<cgo>")
-				own(row.TestGoFiles, row.ImportPath)
-				own(row.XTestGoFiles, row.ImportPath)
+				own(row.EmbedFiles, goInput{})
+				own(row.TestEmbedFiles, goInput{})
+				own(row.XTestEmbedFiles, goInput{})
+				own(row.CgoFiles, goInput{})
+				own(row.GoFiles, goInput{owner: row.ImportPath})
+				test := goInput{owner: row.ImportPath, testOnly: true}
+				own(row.TestGoFiles, test)
+				own(row.XTestGoFiles, test)
+				for _, patterns := range [][]string{row.TestEmbedPatterns, row.XTestEmbedPatterns} {
+					for _, pattern := range patterns {
+						addEdge(g.testEmbeds, relative, strings.TrimPrefix(pattern, "all:"))
+					}
+				}
 				for _, dep := range append(append([]string{}, row.TestImports...), row.XTestImports...) {
 					addEdge(g.reverse, dep, row.ImportPath)
 				}
@@ -412,8 +435,31 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 
 var specialDirective = regexp.MustCompile(`(?m)^//(?:go:generate|go:embed| Code generated.*DO NOT EDIT)`)
 
-func (g Graph) Select(root string, changes []Change) ([]string, error) {
-	selected := set{}
+// Without -test, go list reports test embed patterns but may omit the
+// resolved files. A pattern can match the file or a directory containing it.
+func (g Graph) embeddedByTest(name string) bool {
+	for dir, patterns := range g.testEmbeds {
+		rel := name
+		if dir != "." {
+			var ok bool
+			rel, ok = strings.CutPrefix(name, dir+"/")
+			if !ok {
+				continue
+			}
+		}
+		for ; rel != "."; rel = path.Dir(rel) {
+			for pattern := range patterns {
+				if match, err := path.Match(pattern, rel); err != nil || match {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (g Graph) Select(root string, changes []Change) (map[string][]string, error) {
+	selected, tests := set{}, set{}
 	for _, change := range changes {
 		if err := ordinaryChange(change); err != nil {
 			return nil, err
@@ -425,21 +471,32 @@ func (g Graph) Select(root string, changes []Change) ([]string, error) {
 			}
 			continue
 		}
-		owners := g.owners[path]
-		if len(owners) == 0 || owners.has("<cgo>") || owners.has("<embed>") {
-			return nil, fmt.Errorf("unmapped, unsupported build-tag, embedded, or cgo input: %s", path)
+		input := g.owners[path]
+		if input.owner == "" || input.testOnly != strings.HasSuffix(path, "_test.go") || g.embeddedByTest(path) {
+			return nil, fmt.Errorf("unmapped, inconsistent, unsupported build-tag, embedded, or cgo input: %s", path)
 		}
-		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(path)))
+		file := filepath.Join(root, filepath.FromSlash(path))
+		if input.testOnly {
+			info, err := os.Lstat(file)
+			if err != nil || !info.Mode().IsRegular() || !g.tracked.has(path) {
+				return nil, fmt.Errorf("test input is not a regular tracked file: %s", path)
+			}
+		}
+		data, err := os.ReadFile(file)
 		if err != nil {
 			return nil, err
 		}
 		if !utf8.Valid(data) || specialDirective.Match(data) {
 			return nil, fmt.Errorf("generated, embedded or invalid UTF-8 input: %s", path)
 		}
-		for name := range owners {
-			selected.add(name)
+		if input.testOnly {
+			tests.add(input.owner)
+		} else {
+			selected.add(input.owner)
 		}
 	}
+	// Never mark a test owner visited before production propagation: a
+	// production path to that same package still needs all its importers.
 	pending := selected.sorted()
 	for len(pending) > 0 {
 		node := pending[len(pending)-1]
@@ -451,7 +508,51 @@ func (g Graph) Select(root string, changes []Change) ([]string, error) {
 			}
 		}
 	}
-	return selected.sorted(), nil
+	for owner := range tests {
+		selected.add(owner)
+	}
+	// TestSchemaParityAudit reads _test.go files too. Preserve it when a
+	// test-only edit cuts off importers, but not for a self-import or when
+	// the production closure already covers every importer.
+	var audits []string
+	for owner := range tests {
+		for importer := range g.reverse[owner] {
+			if !selected.has(importer) {
+				audits = []string{g.Module + "/internal/graph"}
+				break
+			}
+		}
+		if len(audits) != 0 {
+			if g.tracked.has("docs/agents.md") || g.tracked.has("docs/skills.md") {
+				audits = append(audits, g.Module+cliPackageSuffix)
+			}
+			break
+		}
+	}
+	byTarget := make(map[string][]string, len(g.Census))
+	for target, names := range g.Census {
+		out := []string{}
+		// An audit alone must not hide a macOS-only package from planMatrix.
+		includeAudits := len(audits) > 0 && slices.ContainsFunc(names, selected.has)
+		if includeAudits {
+			for _, pkg := range audits {
+				if _, ok := slices.BinarySearch(names, pkg); !ok {
+					return nil, fmt.Errorf("missing source audit package %s on %s", pkg, target)
+				}
+			}
+		}
+		for _, name := range names {
+			if selected.has(name) || includeAudits && slices.Contains(audits, name) {
+				out = append(out, name)
+				delete(tests, name)
+			}
+		}
+		byTarget[target] = out
+	}
+	if len(tests) != 0 {
+		return nil, fmt.Errorf("test owner missing from package census: %s", tests.sorted()[0])
+	}
+	return byTarget, nil
 }
 func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 	policy, err := LoadPolicy()
@@ -493,31 +594,27 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 			var g Graph
 			g, err = p.Discover(ctx)
 			if err == nil {
-				g.documentation, err = p.documentationInputs(ctx, event.Head, changes)
+				g.tracked, err = p.trackedInputs(ctx, event.Head, changes)
 			}
 			if err == nil {
-				var selected []string
+				var selected map[string][]string
 				selected, err = g.Select(p.Root, changes)
 				if err == nil {
 					m.Toolchain, err = p.exec(ctx, p.Env, "go", "env", "GOVERSION")
 					if err == nil {
 						m.Mode = "affected"
-						m.EmptyOK = len(selected) == 0
 						m.Module = g.Module
 						m.Census = g.Census
-						m.Packages = map[string][]string{}
-						sel := newSet(selected)
-						for target, names := range g.Census {
-							out := []string{}
-							for _, name := range names {
-								if sel.has(name) {
-									out = append(out, name)
-								}
+						m.Packages = selected
+						m.EmptyOK = true
+						for _, names := range selected {
+							if len(names) != 0 {
+								m.EmptyOK = false
+								break
 							}
-							m.Packages[target] = out
 						}
 						m.Matrix = policy.SelectedMatrix(m.Module, m.Packages)
-						m.Reason = "changed packages and transitive reverse test/import dependents"
+						m.Reason = "production changes and their reverse dependencies, test-only owners and applicable source audits"
 						if m.EmptyOK {
 							m.Reason = "only verified ordinary documentation or no changed files; explicit empty package selection"
 						}

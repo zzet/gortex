@@ -26,11 +26,11 @@ func ordinaryDocumentationPath(name string) bool {
 // Git's mode remains authoritative on platforms checking out tracked symlinks
 // as ordinary files. Literal pathspecs and the exact returned name prevent a
 // wildcard-shaped name from qualifying some other checkout entry.
-func (p *Planner) documentationInputs(ctx context.Context, head string, changes []Change) (set, error) {
+func (p *Planner) trackedInputs(ctx context.Context, head string, changes []Change) (set, error) {
 	verified := set{}
 	for _, change := range changes {
 		name := change.Paths[0] // Plan has already checked ordinaryChange.
-		if !ordinaryDocumentationPath(name) {
+		if !ordinaryDocumentationPath(name) && !strings.HasSuffix(name, "_test.go") {
 			continue
 		}
 		out, err := p.exec(ctx, p.Env, "git", "--literal-pathspecs", "ls-tree", "-z", head, "--", name)
@@ -40,7 +40,7 @@ func (p *Planner) documentationInputs(ctx context.Context, head string, changes 
 		header, exact := strings.CutSuffix(out, "\t"+name+"\x00")
 		fields := strings.Fields(header)
 		if !exact || len(fields) != 3 || fields[0] != "100644" || fields[1] != "blob" || !commitSHA.MatchString(fields[2]) {
-			return nil, fmt.Errorf("documentation is not an ordinary tracked blob: %s", name)
+			return nil, fmt.Errorf("input is not an ordinary tracked blob: %s", name)
 		}
 		verified.add(name)
 	}
@@ -51,7 +51,7 @@ func (p *Planner) documentationInputs(ctx context.Context, head string, changes 
 // omitted. This checks the changed file's ancestors, never scans the source
 // tree or tries to infer arbitrary runtime file reads from Go source.
 func (g Graph) validateDocumentation(root, name string) error {
-	if !g.documentation.has(name) || g.packageDirs == nil || len(g.owners[name]) != 0 {
+	if _, owned := g.owners[name]; !g.tracked.has(name) || g.packageDirs == nil || owned {
 		return fmt.Errorf("documentation has unknown, embedded or build input ownership: %s", name)
 	}
 	root, err := filepath.Abs(root)

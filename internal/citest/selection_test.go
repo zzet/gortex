@@ -41,6 +41,7 @@ func newFixture(t *testing.T) *fixture {
 	f.pkg("internal/mcp", "import \"example.org/fixture/leaf\"\nfunc Value()int{return leaf.Value()}", "TestMCP")
 	f.pkg("internal/indexer", "func Value()int{return 42}", "TestIndexer")
 	f.write("internal/indexer/other_test.go", "package indexer\nimport \"testing\"\nfunc TestOtherIndexer(t *testing.T){}\nfunc TestWatchFixture(t *testing.T){}\n")
+	f.pkg("internal/graph", "func Value() int { return 42 }", "TestGraphAudit")
 	f.pkg("internal/graph/store_sqlite", "func Value()int{return 42}", "TestStore")
 	f.git("init", "-q", "-b", "main")
 	f.base = f.commit()
@@ -184,12 +185,21 @@ func TestSelectionReverseImportsTestsRacePlatformsAndReplaceBridge(t *testing.T)
 }
 func TestSelectionTestOnlyAndAddedPackage(t *testing.T) {
 	f := newFixture(t)
-	m := f.plan(f.change("consumer/value_test.go"))
+	head := f.change("consumer/value_test.go")
+	m := f.plan(head)
 	requireAffected(t, m)
-	want := []string{"example.org/fixture/consumer", "example.org/fixture/indirect"}
+	if full := f.planWith(head, "ci:full"); full.Mode != "full" || !full.Deep || !full.MacOS.Selected {
+		t.Fatalf("test-only change ignored ci:full: %+v", full)
+	}
+	f.git("reset", "--hard", f.base)
+	production := f.plan(f.change("consumer/value.go"))
+	requireAffected(t, production)
 	for _, target := range m.Targets {
-		if names := m.Packages[target.Runner]; !slices.Equal(names, want) {
+		if names := m.Packages[target.Runner]; !slices.Equal(names, []string{"example.org/fixture/consumer", "example.org/fixture/internal/graph"}) {
 			t.Fatalf("%s test-only selection %v", target.Runner, names)
+		}
+		if names := production.Packages[target.Runner]; !slices.Equal(names, []string{"example.org/fixture/consumer", "example.org/fixture/indirect"}) {
+			t.Fatalf("%s production selection %v", target.Runner, names)
 		}
 	}
 	f.git("reset", "--hard", f.base)
@@ -202,6 +212,141 @@ func TestSelectionTestOnlyAndAddedPackage(t *testing.T) {
 		}
 	}
 }
+func TestSelectionTestInputsUseSupportedMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name, file, source string
+		modify, macOS      bool
+	}{
+		{"internal", "new_test.go", "package leaf\n", false, false},
+		{"external", "new_test.go", "package leaf_test\n", false, false},
+		{"modify external", "external_test.go", "package leaf_test\n", true, false},
+		{"race", "race_test.go", "//go:build race\n\npackage leaf\n", false, false},
+		{"darwin", "only_darwin_test.go", "package leaf_test\n", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			name := "leaf/" + tc.file
+			if tc.modify {
+				f.write(name, tc.source)
+				f.base = f.commit()
+			}
+			f.write(name, tc.source+"import \"testing\"\nfunc TestAdded(t *testing.T) {}\n")
+			m := f.plan(f.commit())
+			requireAffected(t, m)
+			if hasMacJobs := len(macOSRows(m)) != 0; m.EmptyOK || m.MacOS.Selected != tc.macOS || hasMacJobs != tc.macOS {
+				t.Fatalf("wrong test target selection: %+v", m)
+			}
+			for _, target := range m.Targets {
+				if got := m.Packages[target.Runner]; !slices.Equal(got, []string{"example.org/fixture/internal/graph", "example.org/fixture/leaf"}) {
+					t.Fatalf("%s: expected owner and source audit, got %v", target.Runner, got)
+				}
+			}
+		})
+	}
+}
+
+func TestSelectionTestOwnersNeverBlockProductionPropagation(t *testing.T) {
+	f := newFixture(t)
+	f.write("leaf/external_test.go", "package leaf_test\n")
+	f.pkg("indexclient", "import _ \"example.org/fixture/internal/indexer\"\nfunc Value() int { return 42 }", "TestIndexClient")
+	f.base = f.commit()
+	f.write("leaf/external_test.go", "package leaf_test\n// changed\n")
+	m := f.plan(f.change("internal/indexer/value_test.go"))
+	requireAffected(t, m)
+	for _, target := range []string{"ubuntu-24.04", "windows-latest"} {
+		want := []string{"example.org/fixture/internal/graph", "example.org/fixture/internal/indexer", "example.org/fixture/leaf"}
+		if got := m.Packages[target]; !slices.Equal(got, want) {
+			t.Fatalf("%s: multiple test owners %v, want %v", target, got, want)
+		}
+		for _, partition := range []string{"indexer:1/2", "indexer:2/2"} {
+			if !slices.Contains(m.Matrix.Include, MatrixRow{target, partition}) {
+				t.Fatalf("missing %s %s: %v", target, partition, m.Matrix.Include)
+			}
+		}
+	}
+
+	g, err := f.planner.Discover(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTest := Change{"M", []string{"leaf/external_test.go"}}
+	consumerTest := Change{"M", []string{"consumer/value_test.go"}}
+	leaf := Change{"M", []string{"leaf/value.go"}}
+	g.tracked, err = f.planner.trackedInputs(t.Context(), m.Head, []Change{leafTest, consumerTest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, order := range [][]Change{{leafTest, consumerTest, leaf}, {leaf, consumerTest, leafTest}} {
+		selected, err := g.Select(f.root, order)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for target := range g.Census {
+			for _, pkg := range []string{"leaf", "consumer", "indirect", "testconsumer", "helperconsumer"} {
+				if !slices.Contains(selected[target], "example.org/fixture/"+pkg) {
+					t.Fatalf("%s lost %s with changes %v: %v", target, pkg, order, selected[target])
+				}
+			}
+		}
+	}
+	g.Census = nil
+	if _, err := g.Select(f.root, []Change{leafTest}); err == nil {
+		t.Fatal("missing census accepted an empty test selection")
+	}
+}
+
+func TestSelectionUnsafeTestInputsStayFull(t *testing.T) {
+	for _, kind := range []string{"unknown tag", "generated", "policy", "shared asset", "production embed", "internal embed", "external embed", "ambiguous owner", "missing audit"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			name := "consumer/value_test.go"
+			switch kind {
+			case "production embed", "internal embed", "external embed":
+				file, pkg, pattern := "assets.go", "root", "consumer/*_test.go"
+				if kind == "internal embed" {
+					file, pattern = "assets_test.go", "all:consumer"
+				}
+				if kind == "external embed" {
+					file, pkg = "assets_test.go", "root_test"
+				}
+				f.write("root.go", "package root\n")
+				f.write(file, "package "+pkg+"\nimport \"embed\"\n//go:embed "+pattern+"\nvar data embed.FS\n")
+				f.base = f.commit()
+			case "missing audit":
+				for _, file := range []string{"internal/graph/value.go", "internal/graph/value_test.go"} {
+					f.write(file, "//go:build !windows\n\n"+f.read(file))
+				}
+				f.base = f.commit()
+			case "ambiguous owner":
+				f.planner.command = func(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
+					data, err := metadataCommand(ctx, dir, env, args...)
+					if args[0] == "go" && envValue(env, "GOOS") == "windows" {
+						data = bytes.ReplaceAll(data, []byte("example.org/fixture/consumer"), []byte("example.org/fixture/other"))
+					}
+					return data, err
+				}
+			case "unknown tag":
+				f.write(name, "//go:build unsupported_fixture\n\n"+f.read(name))
+			case "generated":
+				f.write(name, "// Code generated by fixture. DO NOT EDIT.\n"+f.read(name))
+			case "policy":
+				f.write("internal/citest/check_test.go", "package citest\n")
+			case "shared asset":
+				f.write("consumer/testdata/input.json", "{}\n")
+			}
+			m := f.plan(f.change(name))
+			if m.Mode != "full" || m.EmptyOK || !m.Deep || len(m.Matrix.Include) != fullRows(t, m.MacOS.Selected) {
+				t.Fatalf("unsafe test input narrowed the selection: %+v", m)
+			}
+			if strings.Contains(kind, "embed") && !strings.Contains(m.Reason, "embedded") {
+				t.Fatalf("embed missed: %s", m.Reason)
+			}
+		})
+	}
+}
+
 func TestSelectionResourcesDependenciesAndCIAlwaysFull(t *testing.T) {
 	f := newFixture(t)
 	for _, path := range []string{"leaf/testdata/input.txt", "go.mod", "go.sum", "go.work", "go.work.sum", "internal/thirdparty/helper/go.mod", "internal/thirdparty/helper/go.sum", ".github/workflows/ci.yml", "scripts/ci_policy_test.go", ".github/check.go", "internal/citest/policy.go", "README.md", "unknown.data"} {

@@ -1,10 +1,14 @@
 # CI test selection
 
-Pull requests normally run every test in each affected Go package, including
-transitive reverse dependencies through ordinary imports, internal test imports,
-and external test imports. A test-only edit still selects its complete package
-and reverse dependents. This is a conservative package trial, not test-name
-selection. Pushes to `main`, the nightly run and manual `workflow_dispatch`
+Pull requests normally run every test in each affected Go package. Production
+changes select transitive reverse dependencies through ordinary imports,
+internal test imports and external test imports. A verified test-only edit
+selects its whole package, not its importers: an importer links the library
+without its test files. Changing both kinds of files keeps the complete
+production selection. Examples, fuzz seeds, race checks and shards still run
+under the same rules as other changes to the selected package.
+
+Pushes to `main`, the nightly run and manual `workflow_dispatch`
 runs use the full cross-platform suite; see [Deep runs](#deep-runs) for the two
 pieces a plain push leaves to the nightly run. Manual runs also retain the
 extended parser stress gate.
@@ -119,6 +123,18 @@ and no embedded, containing-package or nested-module input ownership. Unknown
 ownership remains full. A mixed Go/docs change keeps the same reverse dependency
 closure as the Go changes alone. Verified docs-only changes produce a sealed,
 explicit empty test selection; builds, lint, smoke and security remain enabled.
+
+The `_test.go` suffix alone is not enough. An added or modified regular tracked
+file must appear in `TestGoFiles` or `XTestGoFiles` with one consistent owner
+in the supported builds that include it. Unsupported, ambiguous, generated or
+embedded files and changes to shared fixtures still request full testing.
+Ordinary Go files in test helper packages still propagate to their consumers.
+
+When a test-only edit would omit importers, the selector keeps `internal/graph`
+on targets with selected packages: its schema parity check reads test sources
+across the repository. If the same change edits `docs/agents.md` or
+`docs/skills.md`, it also keeps the CLI's adapter-count check. Missing required
+audits trigger full testing. Neither audit propagates to further importers.
 
 It requests the full suite for:
 
@@ -284,9 +300,10 @@ and affected modes and compares the executed tests. Additional fixtures verify
 first-failure evidence, retry scope, cancellation and owned-child cleanup.
 Run these tests with `go test ./internal/citest ./scripts/ci-result`.
 
-Representative package/job selections on the implementation tree (203 root Go
-packages per target, when the full layout had 12 test jobs) are shown below. These counts describe planned work, not
-measured speedups; setup and compilation costs remain.
+Historical selections before test-only edits were separated from production
+changes (203 root Go packages per target, when the full layout had 12 jobs)
+are shown below. These counts describe planned work, not measured speedups;
+setup and compilation costs remain.
 
 | Changed input | Packages per OS | Test jobs / full 12 |
 | --- | ---: | ---: |
