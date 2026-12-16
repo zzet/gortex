@@ -1104,6 +1104,11 @@ func lateExactnessRefusalIsSafe(tool string) bool {
 // plain-write paths: "re-read and resubmit".
 const errBaseSHADrift = "base_sha mismatch — re-read and resubmit"
 
+// errTargetFileChanged is returned when the target file changes on disk
+// between being read/inspected by edit_file or write_file (without a
+// caller-supplied base_sha) and the final guarded commit.
+const errTargetFileChanged = "file changed since it was read — re-read and resubmit"
+
 // gitBlobSHA computes the git blob SHA-1 of the given content. The
 // hash matches `git ls-files -s` / `git hash-object` output (i.e.
 // sha1 of "blob <len>\0<content>"), so editors can pass the SHA they

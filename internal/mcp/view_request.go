@@ -46,6 +46,7 @@ type requestView struct {
 	sourceCheckoutIncarnation string
 	sourceRepoPrefix          string
 	sourceGraphPending        bool
+	sourceDryRun              bool
 	sourcePendingPaths        []string
 	linkedSymbolSource        *linkedSymbolSource
 	// reader is the composed routed stack. Nil means the base corpus serves,
@@ -2635,7 +2636,7 @@ func (s *Server) refuseRoutedViewMutation(ctx context.Context, tool string) *mcp
 			"%s: source edits require an exact live checkout; this request received a read-only fallback. Retry when the selected checkout is ready.",
 			graphview.CodeViewReadOnly))
 	}
-	if !view.readsOwnCheckout() || checkoutMutationFromContext(ctx) != nil {
+	if !view.readsOwnCheckout() || checkoutMutationFromContext(ctx) != nil || (view.sourceScope == "file" && view.sourceDryRun) {
 		return nil
 	}
 	return mcp.NewToolResultError(fmt.Sprintf(

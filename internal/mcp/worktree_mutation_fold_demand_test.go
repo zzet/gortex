@@ -203,7 +203,7 @@ func TestDefaultWorktreeMutationWaitingForRouteDoesNotBlockRequiredFold(t *testi
 		defer close(secondFinished)
 		req := mcplib.CallToolRequest{}
 		req.Params.Name, req.Params.Arguments = "edit", map[string]any{
-			"operation": "file", "target": map[string]any{"file": "repo/edit.go"},
+			"operation": "symbol", "target": map[string]any{"symbol": "repo/edit.go::FoldFirst"},
 			"match": "func FoldFirst() {}", "replacement": "func FoldSecond() {}",
 		}
 		result, callErr := tool.Handler(secondCtx, req)

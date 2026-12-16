@@ -465,6 +465,12 @@ type Server struct {
 	// regress unnoticed.
 	mutationPreCommitHook func(*mutationCommitRecord)
 
+	// mutationPostPrepareHook is a fault-injection seam, nil in production. It
+	// fires immediately after prepareCheckoutMutation returns and before the
+	// post-Prepare before-image guard and disk write, allowing tests to inject
+	// concurrent writes or git checkout motion inside the Prepare window.
+	mutationPostPrepareHook func(*mutationCommitRecord)
+
 	// outputPreWriteHook is a fault-injection seam, nil in production. It
 	// fires in writeOutputFile between the output tool's admission check and
 	// the write, the window in which a parent directory can be swapped for a

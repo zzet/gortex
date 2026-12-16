@@ -50,9 +50,9 @@ func TestWorktreeAdmissionRouteRebuildAcceptance(t *testing.T) {
 		go func() {
 			defer close(finished)
 			req := mcplib.CallToolRequest{}
-			req.Params.Name = "edit_file"
-			req.Params.Arguments = map[string]any{"path": "repo/edit.go", "old_string": "func " + first + "() {}", "new_string": "func " + second + "() {}"}
-			r, e := f.srv.wrapToolHandler(f.srv.handleEditFile)(ctx, req)
+			req.Params.Name = "edit_symbol"
+			req.Params.Arguments = map[string]any{"id": "repo/edit.go::" + first, "old_source": "func " + first + "() {}", "new_source": "func " + second + "() {}"}
+			r, e := f.srv.wrapToolHandler(f.srv.handleEditSymbol)(ctx, req)
 			if e != nil {
 				r = mcplib.NewToolResultError(e.Error())
 			}

@@ -114,6 +114,18 @@ func TestAnUndeclaredCommittedBaseLabelCollapses(t *testing.T) {
 	}, r.Snapshot().Counters)
 }
 
+func TestCheckoutByteHandoffSeriesAreDeclared(t *testing.T) {
+	r := viewmetrics.New()
+	r.Count(viewmetrics.CheckoutByteHandoffTotal, viewmetrics.ByteHandoffInterrupted)
+	r.Count(viewmetrics.CheckoutByteHandoffTotal, viewmetrics.ByteHandoffDemandDeferred)
+	r.Count(viewmetrics.CheckoutByteHandoffTotal, "unexpected")
+	require.Equal(t, map[string]int64{
+		"views_checkout_byte_handoff_total{event=interrupted}":     1,
+		"views_checkout_byte_handoff_total{event=demand_deferred}": 1,
+		"views_checkout_byte_handoff_total{event=other}":           1,
+	}, r.Snapshot().Counters)
+}
+
 // TestCommittedBaseSeriesRefuseTheWrongShape pins the other silent drop: the
 // catalog declares a kind and an arity, and a call that gets either wrong
 // records nothing at all rather than failing loudly. Both mistakes are one
