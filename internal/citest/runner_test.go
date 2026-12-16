@@ -336,7 +336,7 @@ func TestRunnerRealFullVersusAffectedExecutionAndCoverage(t *testing.T) {
 		}
 		executed[manifest.Mode] = seen
 	}
-	for _, name := range []string{"TestLeaf", "TestConsumer", "TestIndirect", "TestExternalImport", "TestHelperImport", "TestMCP", "TestRaceConsumer", "TestCLIFixture", "TestBenchFixture"} {
+	for _, name := range []string{"TestLeaf", "TestConsumer", "TestIndirect", "TestExternalImport", "TestHelperImport", "TestMCP", "TestRaceConsumer", "TestCLIFixture", "TestBenchFixture", "TestGraphAudit", "TestLogAudit"} {
 		if !executed["affected"].has(name) || !executed["full"].has(name) {
 			t.Fatalf("planned test not executed: %s %v", name, executed)
 		}
@@ -363,7 +363,8 @@ func TestReadsSource(t *testing.T) {
 	f.write("source/value.go", "package source\nfunc Value() int { return 41 }\n")
 	m := f.planWith(f.commit(), macOSLabel)
 	requireAffected(t, m)
-	if !slices.Equal(m.Packages[target], []string{"example.org/fixture/reader", "example.org/fixture/source"}) {
+	want := []string{"example.org/fixture/internal/daemon", "example.org/fixture/internal/graph", "example.org/fixture/reader", "example.org/fixture/source"}
+	if !slices.Equal(m.Packages[target], want) {
 		t.Fatalf("unexpected selection: %v", m.Packages[target])
 	}
 	report, err := RunPartition(t.Context(), RunOptions{

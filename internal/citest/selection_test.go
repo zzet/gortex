@@ -41,6 +41,8 @@ func newFixture(t *testing.T) *fixture {
 	f.pkg("internal/mcp", "import \"example.org/fixture/leaf\"\nfunc Value()int{return leaf.Value()}", "TestMCP")
 	f.pkg("internal/indexer", "func Value()int{return 42}", "TestIndexer")
 	f.write("internal/indexer/other_test.go", "package indexer\nimport \"testing\"\nfunc TestOtherIndexer(t *testing.T){}\nfunc TestWatchFixture(t *testing.T){}\n")
+	f.pkg("internal/graph", "func Value() int { return 42 }", "TestGraphAudit")
+	f.pkg("internal/daemon", "func Value() int { return 42 }", "TestLogAudit")
 	f.pkg("internal/graph/store_sqlite", "func Value()int{return 42}", "TestStore")
 	f.git("init", "-q", "-b", "main")
 	f.base = f.commit()
@@ -157,7 +159,7 @@ func TestSelectionReverseImportsTestsRacePlatformsAndReplaceBridge(t *testing.T)
 	original := f.read("go.mod")
 	m := f.plan(head)
 	requireAffected(t, m)
-	want := []string{"consumer", "helperconsumer", "indirect", "internal/mcp", "leaf", "platform", "raceconsumer", "testconsumer"}
+	want := []string{"consumer", "helperconsumer", "indirect", "internal/daemon", "internal/graph", "internal/mcp", "leaf", "platform", "raceconsumer", "testconsumer"}
 	for i := range want {
 		want[i] = "example.org/fixture/" + want[i]
 	}
@@ -194,8 +196,6 @@ func TestSelectionStopsAtTestImports(t *testing.T) {
 	for _, pkg := range consumers {
 		f.pkg(pkg+"client", fmt.Sprintf("import _ %q\nfunc Value() int { return 42 }", "example.org/fixture/"+pkg), "TestClient")
 	}
-	f.pkg("internal/graph", "func Value() int { return 42 }", "TestGraphAudit")
-	f.pkg("internal/daemon", "func Value() int { return 42 }", "TestLogAudit")
 	f.pkg("daemonclient", "import _ \"example.org/fixture/internal/daemon\"\nfunc Value() int { return 42 }", "TestDaemonClient")
 	f.pkg("testclient", "func Value() int { return 42 }", "TestClient")
 	f.write("testclient/second_test.go", "package testclient\nimport _ \"example.org/fixture/blank\"\n")
@@ -268,8 +268,22 @@ func TestSelectionCLIAuditInputs(t *testing.T) {
 		{"internal/agents/agentstest/nested/value.go", []string{helper + "/nested"}},
 	} {
 		f.git("reset", "--hard", f.base)
-		m := f.plan(f.change(tc.path))
+		head := f.change(tc.path)
+		m := f.plan(head)
 		requireAffected(t, m)
+		if tc.path == "docs/agents.md" || tc.path == "docs/skills.md" {
+			// Package eligibility on macOS does not schedule a macOS job.
+			want := []MatrixRow{{"ubuntu-24.04", restCLIBenchPartition}, {"windows-latest", restCLIBenchPartition}}
+			if m.MacOS.Selected || !slices.Equal(m.Matrix.Include, want) {
+				t.Errorf("%s: expected only Linux and Windows CLI jobs, got %+v", tc.path, m)
+			}
+			labelled := f.planWith(head, macOSLabel)
+			requireAffected(t, labelled)
+			want = slices.Insert(want, 1, MatrixRow{"macos-latest", restCLIBenchPartition})
+			if !labelled.MacOS.Selected || !slices.Equal(labelled.Matrix.Include, want) {
+				t.Errorf("%s: ci:macos did not add the macOS CLI job: %+v", tc.path, labelled)
+			}
+		}
 		for _, target := range m.Targets {
 			if got := m.Packages[target.Runner]; !slices.Equal(got, tc.want) || m.EmptyOK != (len(tc.want) == 0) {
 				t.Errorf("%s on %s: got %v, empty=%t, want %v", tc.path, target.Runner, got, m.EmptyOK, tc.want)
@@ -287,11 +301,35 @@ func TestSelectionMissingCLIAuditFallsBackToFull(t *testing.T) {
 	}
 }
 
+func TestSelectionMissingSourceAuditFallsBackToFull(t *testing.T) {
+	for _, pkg := range []string{"internal/graph", "internal/daemon"} {
+		t.Run(pkg, func(t *testing.T) {
+			f := newFixture(t)
+			// Only the Windows census lacks this package, in both build modes.
+			for _, file := range []string{pkg + "/value.go", pkg + "/value_test.go"} {
+				f.write(file, "//go:build !windows\n\n"+f.read(file))
+			}
+			f.base = f.commit()
+			m := f.plan(f.change("leaf/value.go"))
+			if m.Mode != "full" || !m.Deep || m.EmptyOK || len(m.Matrix.Include) != fullRows(t, false) || !strings.Contains(m.Reason, pkg) || !strings.Contains(m.Reason, "windows-latest") {
+				t.Fatalf("missing source audit did not trigger full selection: %+v", m)
+			}
+			// No test boundary is cut for this change, so no audit is required.
+			f.git("reset", "--hard", f.base)
+			requireAffected(t, f.plan(f.change("consumer/value.go")))
+		})
+	}
+}
+
 func TestSelectionSourceAuditsCannotMaskMacOSOnlyPackages(t *testing.T) {
 	f := newFixture(t)
 	f.pkg("cmd/gortex", "func Value() int { return 42 }", "TestCLI")
-	f.pkg("internal/graph", "func Value() int { return 42 }", "TestGraphAudit")
-	f.pkg("internal/daemon", "func Value() int { return 42 }", "TestLogAudit")
+	// Linux and Windows have no selected packages and need no audits.
+	for _, pkg := range []string{"internal/graph", "internal/daemon"} {
+		for _, file := range []string{pkg + "/value.go", pkg + "/value_test.go"} {
+			f.write(file, "//go:build arm64\n\n"+f.read(file))
+		}
+	}
 	f.write("arm/value_arm64.go", "package arm\n")
 	f.write("client/value_arm64.go", "package client\n")
 	f.write("client/only_arm64_test.go", "package client\nimport _ \"example.org/fixture/arm\"\n")

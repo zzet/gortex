@@ -10,12 +10,17 @@ but does not by itself select C. If B also depends on A in production, C runs
 too. When selection stops at a test import, it keeps the repository-wide
 source audits in `internal/graph` and `internal/daemon` on targets with selected
 packages. Those tests check source files directly, not just packages they import.
+If either audit package is missing from a target that needs it, the planner
+requests full testing and names the missing package and target.
 
 Two CLI tests also read files outside their package. Changes to non-test
 `internal/agents/*/*.go` files select `cmd/gortex` for the doctor registration
 check. Changes to `docs/agents.md` or `docs/skills.md` select it for the adapter
-count check, even on docs-only PRs. These checks do not propagate to further
-importers. On mixed PRs, audits only supplement targets with selected packages
+count check, even on docs-only PRs. For either document alone, the default test
+matrix runs `rest-cli-bench` on Linux and Windows. The manifest lists the CLI
+as eligible on macOS too, but only the final matrix schedules jobs; `ci:macos`
+adds the macOS row. These checks do not propagate to further importers.
+On mixed PRs, audits only supplement targets with selected packages
 so a macOS-only change still gets a macOS job.
 
 Pushes to `main`, the nightly run and manual `workflow_dispatch`

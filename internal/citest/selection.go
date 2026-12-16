@@ -482,27 +482,34 @@ func (g Graph) Select(root string, changes []Change) (map[string][]string, error
 	}
 	// Repository-wide source audits can lose coverage at a test boundary.
 	// The CLI reads specific files directly, even on a docs-only change.
-	var audits []string
+	var sourceAudits []string
 	if len(selected) > len(production) {
-		audits = []string{g.Module + "/internal/graph", g.Module + "/internal/daemon"}
+		sourceAudits = []string{g.Module + "/internal/graph", g.Module + "/internal/daemon"}
 	}
+	var cliAudit string
 	if cliInput != "" {
-		cli := g.Module + cliPackageSuffix
-		for target, names := range g.Census {
-			if _, ok := slices.BinarySearch(names, cli); !ok {
-				return nil, fmt.Errorf("missing CLI audit package on %s for %s", target, cliInput)
-			}
-		}
-		audits = append(audits, cli)
+		cliAudit = g.Module + cliPackageSuffix
 	}
 	byTarget := make(map[string][]string, len(g.Census))
 	for target, names := range g.Census {
-		out := []string{}
+		if cliAudit != "" {
+			if _, ok := slices.BinarySearch(names, cliAudit); !ok {
+				return nil, fmt.Errorf("missing CLI audit package on %s for %s", target, cliInput)
+			}
+		}
 		// With Go changes, an audit on an otherwise empty target could
 		// mask the rescue of packages that only build on macOS.
-		includeAudits := len(audits) > 0 && (len(selected) == 0 || slices.ContainsFunc(names, selected.has))
+		includeAudits := (len(sourceAudits) > 0 || cliAudit != "") && (len(selected) == 0 || slices.ContainsFunc(names, selected.has))
+		if includeAudits {
+			for _, pkg := range sourceAudits {
+				if _, ok := slices.BinarySearch(names, pkg); !ok {
+					return nil, fmt.Errorf("missing source audit package %s on %s", pkg, target)
+				}
+			}
+		}
+		out := []string{}
 		for _, name := range names {
-			if selected.has(name) || includeAudits && slices.Contains(audits, name) {
+			if selected.has(name) || includeAudits && (name == cliAudit || slices.Contains(sourceAudits, name)) {
 				out = append(out, name)
 			}
 		}
