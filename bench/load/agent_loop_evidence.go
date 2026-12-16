@@ -63,11 +63,13 @@ func loopWorktreeEvidence(f map[string]any, checkout string, exact bool) bool {
 func (a *loopAgent) worktreeRead(attempt *loopAttempt, body map[string]any, recovery *loopReadRecovery) (string, map[string]any) {
 	pending := attempt.Outcome == "publication_pending" || attempt.Outcome == "view_building"
 	correct := attempt.Outcome == "correct"
+	// stale_source retries a content mismatch, not a publication refusal.
 	if !pending && !correct && attempt.Outcome != "wrong_view" {
 		return attempt.Outcome, body
 	}
 	var envelope struct {
-		Meta struct {
+		IsError bool `json:"isError"`
+		Meta    struct {
 			Freshness map[string]any `json:"freshness"`
 		} `json:"_meta"`
 	}
@@ -81,8 +83,14 @@ func (a *loopAgent) worktreeRead(attempt *loopAttempt, body map[string]any, reco
 			return "wrong_view", nil
 		}
 	}
+	riderBody := body
+	if envelope.IsError {
+		// assess returns nested data for refusal accounting. Only the top-level
+		// JSON carries the view rider; plain-text refusals have none.
+		riderBody, _ = decodeEditProbeResult(attempt.Raw)
+	}
 	meta := envelope.Meta.Freshness
-	fresh, _ := body["freshness"].(map[string]any)
+	fresh, _ := riderBody["freshness"].(map[string]any)
 	if !recovery.sameIncarnation(meta, fresh, correct) {
 		return "wrong_view", nil
 	}

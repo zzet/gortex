@@ -286,8 +286,13 @@ func TestAgentLoopEditSymbolStep(t *testing.T) {
 func loopGraphReply(t *testing.T, meta, fresh map[string]any, body map[string]any) json.RawMessage {
 	t.Helper()
 	body["freshness"] = fresh
+	return loopWithRider(t, meta, loopReply(t, body))
+}
+
+func loopWithRider(t *testing.T, meta map[string]any, result json.RawMessage) json.RawMessage {
+	t.Helper()
 	var reply map[string]any
-	if err := json.Unmarshal(loopReply(t, body), &reply); err != nil {
+	if err := json.Unmarshal(result, &reply); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := json.Marshal(withLinkedReadbackRider(reply, meta))
@@ -408,6 +413,45 @@ func TestAgentLoopPendingPathsRequireExactRecovery(t *testing.T) {
 				t.Fatalf("exact recovery refused: %s", got)
 			}
 		})
+	}
+}
+
+func TestAgentLoopTypedPendingWithRider(t *testing.T) {
+	const step = "change.detect"
+	pending, exact := loopBehindRider(), linkedReadbackExactRider()
+	pending["checkout_incarnation"], exact["checkout_incarnation"] = "old", "old"
+	// The rider lists another lane. Only the nested refusal data describes
+	// the files blocking this request, so do not charge a peer wait.
+	pending["pending_files"], pending["pending_file_count"] = []string{"quotes/lane01/quote01.go"}, 1
+	message, err := json.Marshal(map[string]any{
+		"error_code": "file_view_pending", "message": "busy", "retriable": true,
+		"freshness": pending,
+		"data":      map[string]any{"pending_files": []string{"quotes/lane00/quote00.go"}, "pending_file_count": 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refusal := loopRefusal(t, string(message))
+	raw := loopWithRider(t, pending, refusal)
+	answer := loopGraphReply(t, exact, exact, loopGraphBodies()[step])
+	row, got, _ := runLoopGraphRead(t, step, raw, answer)
+	if got != "correct" || len(row.attempts) != 2 {
+		t.Fatalf("typed pending recovery: %s (%d calls)", got, len(row.attempts))
+	}
+	if first := row.attempts[0]; first.Outcome != "publication_pending" || first.RetryWaitMS != 50 || first.UnrelatedMS != nil {
+		t.Fatalf("pending refusal: %s, wait %v ms, unrelated %v", first.Outcome, first.RetryWaitMS, first.UnrelatedMS)
+	}
+
+	other := maps.Clone(pending)
+	other["checkout_incarnation"] = "new"
+	_, got, _ = runLoopGraphRead(t, step, loopWithRider(t, other, refusal))
+	if got != "wrong_view" {
+		t.Fatalf("contradictory refusal: %s", got)
+	}
+	exact["checkout_incarnation"] = "new"
+	_, got, _ = runLoopGraphRead(t, step, raw, loopGraphReply(t, exact, exact, loopGraphBodies()[step]))
+	if got != "wrong_view" {
+		t.Fatalf("recreated checkout: %s", got)
 	}
 }
 
