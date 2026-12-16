@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // unavailableRepoRetryDelays backs off background retries of configured
@@ -40,6 +42,10 @@ const maxNonTransientRepoRetries = 3
 // FinishRepoLoad marks a recovered repository ready, before its watcher is
 // attached or ResolveRecoveredRepo publishes cross-repository edges.
 var afterRecoveredRepoFinishHook func(ctx context.Context, rec indexer.RepoLoad)
+
+// afterRecoveredRepoWatcherAttachHook is a test-only seam invoked after
+// attachRecoveredRepoWatcher runs for a recovered repository.
+var afterRecoveredRepoWatcherAttachHook func(prefix string)
 
 // unavailableRepoLoad is one load the retry loop may run: the resolved entry
 // to load and the configured record it ends.
@@ -125,6 +131,50 @@ func hasUnavailableRepoLoads(state *daemonState, skip map[string]bool) bool {
 	return false
 }
 
+// pendingRecoveredRepo holds the cross-repository relation catch-up debt for
+// one recovered repository across retry ticks until ResolveRecoveredRepo
+// publishes cleanly or the repository is removed or replaced.
+type pendingRecoveredRepo struct {
+	root            string
+	prefix          string
+	indexer         *indexer.Indexer
+	finishRelations func()
+}
+
+// pruneRemovedOrReplacedPendingResolve clears relation debt once for any
+// recovered repository that has since been untracked, replaced by a different
+// Indexer instance, or reverted out of the Ready load state.
+func pruneRemovedOrReplacedPendingResolve(state *daemonState, pendingResolve map[string]*pendingRecoveredRepo) {
+	if state == nil || state.multiIndexer == nil {
+		return
+	}
+	for root, pending := range pendingResolve {
+		cur := state.multiIndexer.GetIndexer(pending.prefix)
+		if cur == nil || (pending.indexer != nil && cur != pending.indexer) {
+			pending.finishRelations()
+			delete(pendingResolve, root)
+			continue
+		}
+		if rec, ok := state.multiIndexer.RepoLoadFor(root); ok && !rec.State.Ready() {
+			pending.finishRelations()
+			delete(pendingResolve, root)
+		}
+	}
+}
+
+func hasActivePendingResolve(pendingResolve map[string]*pendingRecoveredRepo, stopped map[string]bool) bool {
+	for root := range pendingResolve {
+		if !stopped[root] {
+			return true
+		}
+	}
+	return false
+}
+
+func isTransientCatchupError(err error) bool {
+	return errors.Is(err, resolver.ErrReindexWriteRefused) || errors.Is(err, store_sqlite.ErrWarmupWALPressure)
+}
+
 // retryUnavailableReposLoop retries configured repositories whose load ended
 // failed or missing until each one loads, leaves configuration, can no longer
 // be retried, or ctx is canceled. Transient failures (WAL pressure and missing
@@ -132,6 +182,12 @@ func hasUnavailableRepoLoads(state *daemonState, skip map[string]bool) bool {
 // failures stop after maxNonTransientRepoRetries attempts, and a load that
 // panics stops immediately. Stopped loads are marked via
 // MarkRepoLoadRetryStopped so client guidance no longer promises a retry.
+//
+// When post-recovery catch-up (ResolveRecoveredRepo) fails or hits a refused
+// write, the repository stays ready without reloading or reattaching its
+// watcher while its relation debt stays pending and retries only
+// ResolveRecoveredRepo on the same bounded backoff until publication succeeds
+// or the repository is removed or replaced.
 func retryUnavailableReposLoop(
 	ctx context.Context,
 	state *daemonState,
@@ -147,7 +203,14 @@ func retryUnavailableReposLoop(
 	}
 	stopped := map[string]bool{}
 	nonTransientFailures := map[string]int{}
-	for attempt := 0; hasUnavailableRepoLoads(state, stopped); attempt++ {
+	pendingResolve := map[string]*pendingRecoveredRepo{}
+	catchupStopped := map[string]bool{}
+	nonTransientCatchupFailures := map[string]int{}
+	for attempt := 0; ; attempt++ {
+		pruneRemovedOrReplacedPendingResolve(state, pendingResolve)
+		if !hasUnavailableRepoLoads(state, stopped) && !hasActivePendingResolve(pendingResolve, catchupStopped) {
+			return
+		}
 		timer := time.NewTimer(delays[min(attempt, len(delays)-1)])
 		select {
 		case <-ctx.Done():
@@ -155,11 +218,6 @@ func retryUnavailableReposLoop(
 			return
 		case <-timer.C:
 		}
-		type pendingRecoveredRepo struct {
-			prefix          string
-			finishRelations func()
-		}
-		var recovered []pendingRecoveredRepo
 		for _, load := range restartableRepoLoads(ctx, state, logger, stopped) {
 			if ctx.Err() != nil {
 				return
@@ -209,10 +267,17 @@ func retryUnavailableReposLoop(
 			}
 			delete(nonTransientFailures, load.root)
 			if rec.Prefix != "" {
-				recovered = append(recovered, pendingRecoveredRepo{
+				if prev := pendingResolve[load.root]; prev != nil {
+					prev.finishRelations()
+				}
+				pendingResolve[load.root] = &pendingRecoveredRepo{
+					root:            load.root,
 					prefix:          rec.Prefix,
+					indexer:         state.multiIndexer.GetIndexer(rec.Prefix),
 					finishRelations: finishRelations,
-				})
+				}
+				delete(catchupStopped, load.root)
+				delete(nonTransientCatchupFailures, load.root)
 			} else {
 				finishRelations()
 			}
@@ -225,21 +290,48 @@ func retryUnavailableReposLoop(
 				zap.Int("attempt", attempt+1))
 			attachRecoveredRepoWatcher(ctx, state, controller, rec.Prefix, logger)
 		}
-		for i := range recovered {
+		pruneRemovedOrReplacedPendingResolve(state, pendingResolve)
+		roots := make([]string, 0, len(pendingResolve))
+		for root := range pendingResolve {
+			if !catchupStopped[root] {
+				roots = append(roots, root)
+			}
+		}
+		sort.Strings(roots)
+		for _, root := range roots {
 			if ctx.Err() != nil {
 				return
 			}
-			prefix := recovered[i].prefix
-			if err := state.multiIndexer.ResolveRecoveredRepo(ctx, prefix); err != nil {
-				if ctx.Err() == nil {
-					logger.Warn("daemon: resolve catch-up after recovered repository failed",
-						zap.String("repo", prefix), zap.Error(err))
-				}
-				// Never clear pending relations when catch-up fails or a write
-				// is refused.
+			pending := pendingResolve[root]
+			if pending == nil {
 				continue
 			}
-			recovered[i].finishRelations()
+			err := state.multiIndexer.ResolveRecoveredRepo(ctx, pending.prefix)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				if isTransientCatchupError(err) {
+					delete(nonTransientCatchupFailures, root)
+				} else {
+					nonTransientCatchupFailures[root]++
+					if nonTransientCatchupFailures[root] >= maxNonTransientRepoRetries {
+						catchupStopped[root] = true
+					}
+				}
+				logger.Warn("daemon: resolve catch-up after recovered repository failed",
+					zap.String("repo", pending.prefix),
+					zap.Int("attempt", attempt+1),
+					zap.Bool("retry_stopped", catchupStopped[root]),
+					zap.Error(err))
+				// Never clear pending relations when catch-up fails or a write
+				// is refused; the debt stays in pendingResolve for retry.
+				continue
+			}
+			pending.finishRelations()
+			delete(pendingResolve, root)
+			delete(nonTransientCatchupFailures, root)
+			delete(catchupStopped, root)
 		}
 	}
 }
@@ -286,5 +378,8 @@ func attachRecoveredRepoWatcher(ctx context.Context, state *daemonState, control
 	if err := live.AddRepoContext(ctx, prefix, watchCfg); err != nil {
 		logger.Warn("daemon: failed to attach watcher for recovered repository",
 			zap.String("repo", prefix), zap.Error(err))
+	}
+	if afterRecoveredRepoWatcherAttachHook != nil {
+		afterRecoveredRepoWatcherAttachHook(prefix)
 	}
 }

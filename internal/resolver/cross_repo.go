@@ -166,6 +166,7 @@ type CrossRepoResolver struct {
 	goModuleReplacements map[string][]GoModuleReplacement
 	goModuleRetry        *GoModuleDepRetry
 	goModuleRevision     uint64
+	goModuleScope        *goModuleScopeTracker
 	goModuleDemotedMu    sync.Mutex
 	goModuleDemotedFiles map[string]struct{}
 	goModuleSourceFiles  map[string]struct{}

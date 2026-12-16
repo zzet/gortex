@@ -893,11 +893,13 @@ func TestFailedRepoRetryKeepsRelationsPendingOnCatchupFailure(t *testing.T) {
 		f.mi.CompleteStartupRelations()
 		require.False(t, f.mi.RelationsPending())
 
-		// Refuse consumer rebind writes during recovery/catch-up. For Go
-		// modules, ReconcileRepoCtx also runs postPublishGoModules on reload,
-		// so arming the consumer-file refusal before the retry pass ensures
-		// the consumer rebind lands in ResolveRecoveredRepo's Go module
-		// follow-up while failing itself still loads ready.
+		// Refuse consumer rebind writes during recovery/catch-up. Wait until
+		// the loop has attempted catch-up #1 (refused) and entered catch-up #2,
+		// then verify Probe and MCP relations stay pending even after ctx
+		// cancellation stops the loop.
+		secondCatchup := make(chan struct{})
+		var secondOnce sync.Once
+		var catchups atomic.Int32
 		if goModules {
 			// Now add Exported to failing/main.go (with a newer mtime) so
 			// recovery reparses it and triggers the Go module follow-up into
@@ -909,14 +911,18 @@ func TestFailedRepoRetryKeepsRelationsPendingOnCatchupFailure(t *testing.T) {
 			require.NoError(t, os.Chtimes(failingMain, future, future))
 			refusing.refuseFile.Store("consumer/main.go")
 			refusing.refuse.Store(true)
-		} else {
-			restoreHook := f.mi.SetResolveRecoveredRepoHookForTest(func(phase, prefix string) {
-				if phase == "before_publish" && prefix == "failing" {
+		}
+		restoreHook := f.mi.SetResolveRecoveredRepoHookForTest(func(phase, prefix string) {
+			if phase == "before_publish" && prefix == "failing" {
+				if !goModules {
 					refusing.refuse.Store(true)
 				}
-			})
-			t.Cleanup(restoreHook)
-		}
+				if catchups.Add(1) == 2 {
+					secondOnce.Do(func() { close(secondCatchup) })
+				}
+			}
+		})
+		t.Cleanup(restoreHook)
 
 		ctrl := &realController{
 			graph:         refusing,
@@ -928,7 +934,19 @@ func TestFailedRepoRetryKeepsRelationsPendingOnCatchupFailure(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		defer cancel()
-		retryUnavailableReposLoop(ctx, f.state, ctrl, zap.NewNop(), []time.Duration{5 * time.Millisecond})
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			retryUnavailableReposLoop(ctx, f.state, ctrl, zap.NewNop(), []time.Duration{5 * time.Millisecond})
+		}()
+
+		select {
+		case <-secondCatchup:
+		case <-loopDone:
+			t.Fatal("retry loop exited while catch-up write was still refused")
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for second catch-up attempt: %v", ctx.Err())
+		}
 
 		require.GreaterOrEqual(t, refusing.calls.Load(), int32(1), "ResolveRecoveredRepo must have attempted and been refused a reindex write")
 		assert.True(t, f.mi.RelationsPending(), "refused catch-up must keep RelationsPending set")
@@ -959,6 +977,15 @@ func TestFailedRepoRetryKeepsRelationsPendingOnCatchupFailure(t *testing.T) {
 		require.True(t, ok, "relations.callers must stay pending after refused catch-up: %s", text)
 		assert.Equal(t, "pending", freshness["graph_freshness"])
 		assert.Equal(t, "relations", freshness["freshness_scope"])
+
+		// Canceling the loop while catch-up is still refused must not clear pending.
+		cancel()
+		select {
+		case <-loopDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("retry loop did not exit after cancel")
+		}
+		assert.True(t, f.mi.RelationsPending(), "canceling retry loop with refused catch-up must not clear RelationsPending")
 	}
 
 	t.Run("cross-repo write refusal", func(t *testing.T) {
@@ -967,4 +994,384 @@ func TestFailedRepoRetryKeepsRelationsPendingOnCatchupFailure(t *testing.T) {
 	t.Run("go module follow-up write refusal", func(t *testing.T) {
 		runCase(t, true)
 	})
+}
+
+// A transient write refusal during post-recovery catch-up must retry ONLY
+// ResolveRecoveredRepo on the next backoff tick (no reload, no second watcher
+// attach), keeping Probe and MCP relation reads pending until catch-up #2
+// publishes cleanly, and clearing exactly once on success or repo removal.
+func TestFailedRepoRetryRetriesFailedCatchupWithoutReloading(t *testing.T) {
+	setupFixture := func(t *testing.T) (
+		f *warmupWALRetryFixture,
+		refusing *refusingReindexStore,
+		ctrl *realController,
+		disp *mcpDispatcher,
+		failingPath string,
+		consumerPath string,
+		recoveryLoads *atomic.Int32,
+		watcherAttaches *atomic.Int32,
+	) {
+		t.Helper()
+		f = newWarmupWALRetryFixture(t, "consumer", "failing")
+		t.Cleanup(func() { reach.AwaitFrontierReads(context.Background()) })
+
+		consumerPath = f.repos["consumer"]
+		failingPath = f.repos["failing"]
+		require.NoError(t, os.Remove(filepath.Join(consumerPath, "main.go")))
+		require.NoError(t, os.WriteFile(filepath.Join(consumerPath, "package.json"),
+			[]byte(`{"name":"app","dependencies":{"p":"^1"}}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(consumerPath, "app.ts"),
+			[]byte("export function consumerCaller() { const { exported } = require('p'); return exported(); }\n"), 0o644))
+		require.NoError(t, os.Remove(filepath.Join(failingPath, "main.go")))
+		require.NoError(t, os.WriteFile(filepath.Join(failingPath, "package.json"),
+			[]byte(`{"name":"p","exports":"./index.ts"}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(failingPath, "index.ts"),
+			[]byte("export function exported() { return 42; }\nexport function localCaller() { return exported(); }\n"), 0o644))
+
+		reg := parser.NewRegistry()
+		reg.Register(languages.NewGoExtractor())
+		reg.Register(languages.NewTypeScriptExtractor())
+		require.NoError(t, f.mi.Close(context.Background()))
+
+		refusing = &refusingReindexStore{Store: f.g}
+		seedMI := indexer.NewMultiIndexer(refusing, reg, search.NewNull(), f.state.configManager, zap.NewNop())
+		_, err := seedMI.TrackRepoCtx(t.Context(), config.RepoEntry{Path: failingPath, Name: "failing", Workspace: "shared"})
+		require.NoError(t, err)
+		require.NoError(t, seedMI.Close(context.Background()))
+
+		entries := []config.RepoEntry{
+			{Path: consumerPath, Name: "consumer", Workspace: "shared"},
+			{Path: failingPath, Name: "failing", Workspace: "shared"},
+		}
+		f.state.configManager.Global().ReplaceRepos(entries)
+		f.mi = indexer.NewMultiIndexer(refusing, reg, search.NewNull(), f.state.configManager, zap.NewNop())
+		t.Cleanup(func() { require.NoError(t, f.mi.Close(context.Background())) })
+		f.state.multiIndexer = f.mi
+		f.state.graph = refusing
+
+		recoveryLoads = &atomic.Int32{}
+		watcherAttaches = &atomic.Int32{}
+
+		var mu sync.Mutex
+		failingCalls := 0
+		stubLoads(t, func(ctx context.Context, entry config.RepoEntry, call int, real func(context.Context) (string, error)) (string, error) {
+			if entry.Path == failingPath {
+				mu.Lock()
+				failingCalls++
+				n := failingCalls
+				mu.Unlock()
+				if n <= 2 {
+					return "reconcile", walRefusal(entry)
+				}
+				recoveryLoads.Add(1)
+			}
+			return real(ctx)
+		})
+
+		runWarmup(t, context.Background(), f)
+		f.mi.CompleteStartupRelations()
+		require.False(t, f.mi.RelationsPending())
+
+		ctrl = &realController{
+			graph:         refusing,
+			multiIndexer:  f.mi,
+			configManager: f.state.configManager,
+			logger:        zap.NewNop(),
+		}
+		ctrl.ready.Store(true)
+		mw, err := indexer.NewMultiWatcher(f.mi, map[string]config.WatchConfig{"consumer": config.Default().Watch}, zap.NewNop())
+		require.NoError(t, err)
+		require.NoError(t, ctrl.startAndAttachWatcher(t.Context(), mw))
+		t.Cleanup(func() {
+			ctrl.StopWatcher()
+			_ = mw.Stop()
+		})
+
+		prevAttachHook := afterRecoveredRepoWatcherAttachHook
+		afterRecoveredRepoWatcherAttachHook = func(prefix string) {
+			if prefix == "failing" {
+				watcherAttaches.Add(1)
+			}
+		}
+		t.Cleanup(func() { afterRecoveredRepoWatcherAttachHook = prevAttachHook })
+
+		srv := gortexmcp.NewServer(query.NewEngine(refusing), refusing, nil, nil, zap.NewNop(), nil, gortexmcp.MultiRepoOptions{
+			MultiIndexer: f.mi, ConfigManager: f.state.configManager,
+		})
+		srv.SetWatcher(mw)
+		disp = newMCPDispatcher(srv, f.mi, zap.NewNop())
+		return f, refusing, ctrl, disp, failingPath, consumerPath, recoveryLoads, watcherAttaches
+	}
+
+	t.Run("transient refusal then success", func(t *testing.T) {
+		f, refusing, ctrl, disp, failingPath, consumerPath, recoveryLoads, watcherAttaches := setupFixture(t)
+
+		var catchups atomic.Int32
+		secondEntered := make(chan struct{})
+		releaseSecond := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseSecond) }) }
+		t.Cleanup(release)
+
+		restoreHook := f.mi.SetResolveRecoveredRepoHookForTest(func(phase, prefix string) {
+			if phase != "before_publish" || prefix != "failing" {
+				return
+			}
+			switch catchups.Add(1) {
+			case 1:
+				// Refuse catch-up #1 deterministically.
+				refusing.refuse.Store(true)
+			case 2:
+				// Pause right before catch-up #2 so the test can sample Probe
+				// and MCP reads between the refused first catch-up and the
+				// succeeding second catch-up.
+				close(secondEntered)
+				<-releaseSecond
+				refusing.refuse.Store(false)
+			}
+		})
+		t.Cleanup(restoreHook)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			retryUnavailableReposLoop(ctx, f.state, ctrl, zap.NewNop(), []time.Duration{5 * time.Millisecond})
+		}()
+
+		select {
+		case <-secondEntered:
+		case <-loopDone:
+			t.Fatal("retry loop exited before second catch-up ran")
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for second catch-up: %v", ctx.Err())
+		}
+
+		// Between catch-up #1 (refused) and catch-up #2 (paused): relations
+		// stay pending on Probe and MCP, and neither load nor watcher attach
+		// ran a second time.
+		assert.Equal(t, int32(1), recoveryLoads.Load(), "recovered repo must not reload on catch-up retry")
+		assert.Equal(t, int32(1), watcherAttaches.Load(), "recovered repo watcher must not reattach on catch-up retry")
+		assert.Equal(t, int32(2), catchups.Load())
+		assert.GreaterOrEqual(t, refusing.calls.Load(), int32(1))
+
+		probeMid, err := ctrl.Probe(t.Context())
+		require.NoError(t, err)
+		assert.True(t, probeMid.RelationsPending, "Probe must stay pending before second catch-up succeeds")
+
+		callCallers := func(id int, cwd string) (map[string]any, string) {
+			t.Helper()
+			frame, frameErr := buildToolCallFrame(id, "relations", map[string]any{
+				"operation": "callers",
+				"target":    map[string]any{"symbol": "failing/index.ts::exported"},
+				"output":    map[string]any{"format": "json"},
+			})
+			require.NoError(t, frameErr)
+			reply := dispatchJSON(t, disp, &daemon.Session{ID: "catchup-retry", CWD: cwd}, string(frame))
+			result, ok := reply["result"].(map[string]any)
+			require.True(t, ok, "reply: %v", reply)
+			content, ok := result["content"].([]any)
+			require.True(t, ok && len(content) > 0, "reply: %v", reply)
+			text, _ := content[0].(map[string]any)["text"].(string)
+			var payload map[string]any
+			require.NoError(t, json.Unmarshal([]byte(text), &payload), "text: %s", text)
+			return payload, text
+		}
+
+		midPayload, midText := callCallers(41, failingPath)
+		midFreshness, ok := midPayload["freshness"].(map[string]any)
+		require.True(t, ok, "MCP relations.callers must report pending before second catch-up: %s", midText)
+		assert.Equal(t, "pending", midFreshness["graph_freshness"])
+		assert.Equal(t, "relations", midFreshness["freshness_scope"])
+
+		// Release catch-up #2 (with refusal cleared) and verify loop exits
+		// cleanly after exactly 1 load, 1 watcher attach, and 2 catch-ups.
+		release()
+		select {
+		case <-loopDone:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for retry loop after second catch-up: %v", ctx.Err())
+		}
+
+		assert.Equal(t, int32(1), recoveryLoads.Load(), "must reload exactly once")
+		assert.Equal(t, int32(1), watcherAttaches.Load(), "must attach watcher exactly once")
+		assert.Equal(t, int32(2), catchups.Load(), "must run exactly two catch-ups")
+		assert.False(t, f.mi.RelationsPending())
+
+		probeAfter, err := ctrl.Probe(t.Context())
+		require.NoError(t, err)
+		assert.False(t, probeAfter.RelationsPending, "Probe must clear RelationsPending after second catch-up succeeds")
+
+		for i, cwd := range []string{failingPath, consumerPath} {
+			afterPayload, afterText := callCallers(42+i, cwd)
+			assert.Nil(t, afterPayload["freshness"], "MCP relations.callers must clear pending after second catch-up: %s", afterText)
+			assert.Contains(t, afterText, "consumer/app.ts::consumerCaller")
+			assert.Contains(t, afterText, "failing/index.ts::localCaller")
+		}
+	})
+
+	t.Run("removed repo clears pending once", func(t *testing.T) {
+		f, refusing, ctrl, _, failingPath, consumerPath, recoveryLoads, watcherAttaches := setupFixture(t)
+
+		firstRefused := make(chan struct{})
+		var firstOnce sync.Once
+		restoreHook := f.mi.SetResolveRecoveredRepoHookForTest(func(phase, prefix string) {
+			if phase == "before_publish" && prefix == "failing" {
+				refusing.refuse.Store(true)
+			}
+			if phase == "mid_publish" && prefix == "failing" {
+				firstOnce.Do(func() { close(firstRefused) })
+			}
+		})
+		t.Cleanup(restoreHook)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			retryUnavailableReposLoop(ctx, f.state, ctrl, zap.NewNop(), []time.Duration{15 * time.Millisecond})
+		}()
+
+		select {
+		case <-firstRefused:
+		case <-loopDone:
+			t.Fatal("retry loop exited before first catch-up refusal")
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for first catch-up: %v", ctx.Err())
+		}
+
+		// Remove the recovered repository from config and MultiIndexer while
+		// its catch-up debt is pending; the next tick must clear pending once
+		// and exit cleanly.
+		f.state.configManager.Global().ReplaceRepos([]config.RepoEntry{
+			{Path: consumerPath, Name: "consumer", Workspace: "shared"},
+		})
+		f.mi.UntrackRepo("failing")
+		_ = failingPath
+
+		select {
+		case <-loopDone:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for retry loop to clear debt for removed repo: %v", ctx.Err())
+		}
+		assert.Equal(t, int32(1), recoveryLoads.Load())
+		assert.Equal(t, int32(1), watcherAttaches.Load())
+		assert.False(t, f.mi.RelationsPending(), "removing a recovered repo must clear its pending recovery relations")
+	})
+}
+
+// An unrelated Go-module refusal queued in GoModuleDepRetry must not prevent a
+// recovered repository whose own catch-up succeeds from clearing
+// RelationsPending on Probe and MCP reads.
+func TestFailedRepoRetryClearsPendingDespiteUnrelatedGoModuleDebt(t *testing.T) {
+	f := newWarmupWALRetryFixture(t, "otherconsumer", "otherprovider", "consumer", "failing")
+	t.Cleanup(func() { reach.AwaitFrontierReads(context.Background()) })
+
+	otherConsumerPath := f.repos["otherconsumer"]
+	otherProviderPath := f.repos["otherprovider"]
+	consumerPath := f.repos["consumer"]
+	failingPath := f.repos["failing"]
+
+	require.NoError(t, os.WriteFile(filepath.Join(otherProviderPath, "go.mod"),
+		[]byte("module example.org/otherprovider\n\ngo 1.24\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(otherProviderPath, "main.go"),
+		[]byte("package otherprovider\n\nfunc Other() int { return 7 }\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(otherConsumerPath, "go.mod"),
+		[]byte("module example.org/otherconsumer\n\ngo 1.24\n\nrequire example.org/otherprovider v0.0.0\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(otherConsumerPath, "main.go"),
+		[]byte("package otherconsumer\n\nimport \"example.org/otherprovider\"\n\nfunc OtherCaller() int { return otherprovider.Other() }\n"), 0o644))
+
+	require.NoError(t, os.WriteFile(filepath.Join(failingPath, "go.mod"),
+		[]byte("module example.org/failing\n\ngo 1.24\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(failingPath, "main.go"),
+		[]byte("package failing\n\nfunc Before() {}\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(consumerPath, "go.mod"),
+		[]byte("module example.org/consumer\n\ngo 1.24\n\nrequire example.org/failing v0.0.0\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(consumerPath, "main.go"),
+		[]byte("package consumer\n\nimport \"example.org/failing\"\n\nfunc ConsumerCaller() int { return failing.Exported() }\n"), 0o644))
+
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	require.NoError(t, f.mi.Close(context.Background()))
+
+	refusing := &refusingReindexStore{Store: f.g}
+	seedMI := indexer.NewMultiIndexer(refusing, reg, search.NewNull(), f.state.configManager, zap.NewNop())
+	_, err := seedMI.TrackRepoCtx(t.Context(), config.RepoEntry{Path: failingPath, Name: "failing", Workspace: "shared"})
+	require.NoError(t, err)
+	require.NoError(t, seedMI.Close(context.Background()))
+
+	entries := []config.RepoEntry{
+		{Path: otherConsumerPath, Name: "otherconsumer", Workspace: "shared"},
+		{Path: otherProviderPath, Name: "otherprovider", Workspace: "shared"},
+		{Path: consumerPath, Name: "consumer", Workspace: "shared"},
+		{Path: failingPath, Name: "failing", Workspace: "shared"},
+	}
+	f.state.configManager.Global().ReplaceRepos(entries)
+	f.mi = indexer.NewMultiIndexer(refusing, reg, search.NewNull(), f.state.configManager, zap.NewNop())
+	t.Cleanup(func() { require.NoError(t, f.mi.Close(context.Background())) })
+	f.state.multiIndexer = f.mi
+	f.state.graph = refusing
+
+	// Refuse ONLY otherconsumer/main.go throughout warmup and recovery so an
+	// unrelated Go-module refusal is queued and remains owed.
+	refusing.refuseFile.Store("otherconsumer/main.go")
+	refusing.refuse.Store(true)
+
+	var mu sync.Mutex
+	failingCalls := 0
+	stubLoads(t, func(ctx context.Context, entry config.RepoEntry, call int, real func(context.Context) (string, error)) (string, error) {
+		if entry.Path == failingPath {
+			mu.Lock()
+			failingCalls++
+			n := failingCalls
+			mu.Unlock()
+			if n <= 2 {
+				return "reconcile", walRefusal(entry)
+			}
+		}
+		return real(ctx)
+	})
+
+	runWarmup(t, context.Background(), f)
+	f.mi.CompleteStartupRelations()
+	require.False(t, f.mi.RelationsPending())
+
+	// Ensure unrelated Go-module refusal was actually queued during warmup /
+	// post-publish tracking of otherprovider.
+	require.GreaterOrEqual(t, refusing.calls.Load(), int32(1), "unrelated otherconsumer batch must have been refused")
+
+	// Add Exported to failing/main.go so recovery binds consumer -> failing.
+	failingMain := filepath.Join(failingPath, "main.go")
+	require.NoError(t, os.WriteFile(failingMain,
+		[]byte("package failing\n\nfunc Exported() int { return 42 }\n"), 0o644))
+	future := time.Now().Add(2 * time.Second)
+	require.NoError(t, os.Chtimes(failingMain, future, future))
+
+	ctrl := &realController{
+		graph:         refusing,
+		multiIndexer:  f.mi,
+		configManager: f.state.configManager,
+		logger:        zap.NewNop(),
+	}
+	ctrl.ready.Store(true)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	retryUnavailableReposLoop(ctx, f.state, ctrl, zap.NewNop(), []time.Duration{5 * time.Millisecond})
+
+	assert.False(t, f.mi.RelationsPending(), "unrelated Go-module debt must not keep recovered repo relations pending")
+	probe, err := ctrl.Probe(t.Context())
+	require.NoError(t, err)
+	assert.False(t, probe.RelationsPending, "Probe must clear RelationsPending despite unrelated Go-module debt")
+
+	var bound bool
+	for _, e := range refusing.GetOutEdges("consumer/main.go::ConsumerCaller") {
+		if e.To == "failing/main.go::Exported" && e.Kind == graph.EdgeCalls {
+			bound = true
+			break
+		}
+	}
+	assert.True(t, bound, "recovered repo's own consumer edge must be bound")
 }

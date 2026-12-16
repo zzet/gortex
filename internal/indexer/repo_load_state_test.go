@@ -970,4 +970,214 @@ func TestResolveRecoveredRepoInvalidatesReachOnPartialWriteRefusal(t *testing.T)
 		}
 		assert.True(t, bound, "cross-repo Go call edge must bind once refusal clears")
 	})
+
+	t.Run("unrelated queued Go-module refusal does not fail recovered publication", func(t *testing.T) {
+		base := graph.New()
+		store := &partialRefusingMemoryStore{Graph: base}
+		cm, err := config.NewConfigManager("")
+		require.NoError(t, err)
+		mi := NewMultiIndexer(store, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+		t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+		t.Cleanup(func() { reach.AwaitFrontierReads(context.Background()) })
+
+		otherProviderDir := t.TempDir()
+		otherConsumerDir := t.TempDir()
+		providerDir := t.TempDir()
+		consumerDir := t.TempDir()
+
+		require.NoError(t, os.WriteFile(filepath.Join(otherProviderDir, "go.mod"),
+			[]byte("module example.org/otherprovider\n\ngo 1.24\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(otherProviderDir, "lib.go"),
+			[]byte("package otherprovider\n\nfunc Other() int { return 7 }\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(otherConsumerDir, "go.mod"),
+			[]byte("module example.org/otherconsumer\n\ngo 1.24\n\nrequire example.org/otherprovider v0.0.0\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(otherConsumerDir, "main.go"),
+			[]byte("package otherconsumer\n\nimport \"example.org/otherprovider\"\n\nfunc OtherCaller() int { return otherprovider.Other() }\n"), 0o644))
+
+		require.NoError(t, os.WriteFile(filepath.Join(providerDir, "go.mod"),
+			[]byte("module example.org/provider\n\ngo 1.24\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(providerDir, "lib.go"),
+			[]byte("package provider\n\nfunc Exported() int { return 42 }\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(consumerDir, "go.mod"),
+			[]byte("module example.org/consumer\n\ngo 1.24\n\nrequire example.org/provider v0.0.0\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(consumerDir, "main.go"),
+			[]byte("package consumer\n\nimport \"example.org/provider\"\n\nfunc Caller() int { return provider.Exported() }\n"), 0o644))
+
+		// Track both consumers first so each holds an unbound Go module edge.
+		_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: otherConsumerDir, Name: "otherconsumer", Workspace: "shared"})
+		require.NoError(t, err)
+		_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: consumerDir, Name: "consumer", Workspace: "shared"})
+		require.NoError(t, err)
+
+		// Refuse ONLY otherconsumer/main.go while tracking otherprovider so
+		// unrelated Go-module debt stays queued in mi.goModuleRetry.
+		store.refuseFunc = func(_ int, batch []graph.EdgeReindex) bool {
+			for _, ri := range batch {
+				if ri.Edge != nil && ri.Edge.FilePath == "otherconsumer/main.go" {
+					return true
+				}
+			}
+			return false
+		}
+		_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: otherProviderDir, Name: "otherprovider", Workspace: "shared"})
+		require.NoError(t, err)
+		require.True(t, mi.goModuleRetry.HasPending(), "unrelated Go-module refusal must be queued")
+
+		// Track provider cleanly (while otherconsumer/main.go stays refused)
+		// and run ResolveRecoveredRepo("provider"). Because provider's own work
+		// commits, ResolveRecoveredRepo must succeed (nil) while leaving the
+		// unrelated otherconsumer debt queued.
+		_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: providerDir, Name: "provider", Workspace: "shared"})
+		require.NoError(t, err)
+		require.NoError(t, mi.ResolveRecoveredRepo(t.Context(), "provider"))
+
+		assert.True(t, mi.goModuleRetry.HasPending(), "unrelated queued Go-module debt must remain queued")
+		assert.False(t, mi.goModuleRetry.HasPendingForScope("provider", "example.org/provider"))
+		assert.True(t, mi.goModuleRetry.HasPendingForScope("otherconsumer", "example.org/otherconsumer"))
+
+		var bound bool
+		for _, e := range store.GetOutEdges("consumer/main.go::Caller") {
+			if e.To == "provider/lib.go::Exported" && e.Kind == graph.EdgeCalls {
+				bound = true
+				break
+			}
+		}
+		assert.True(t, bound, "recovered provider's own consumer edge must bind cleanly")
+	})
+}
+
+// Normal startup/track Go-module passes stay best-effort on a controlled
+// partial refusal: committed edges still finalize (including derived work and
+// subsequent repositories), while refused edges stay queued in GoModuleDepRetry
+// for later retry.
+func TestNormalStartupGoModulePartialRefusalFinalizesCommittedAndContinues(t *testing.T) {
+	base := graph.New()
+	store := &partialRefusingMemoryStore{Graph: base}
+	cm, err := config.NewConfigManager("")
+	require.NoError(t, err)
+	mi := NewMultiIndexer(store, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+	t.Cleanup(func() { reach.AwaitFrontierReads(context.Background()) })
+
+	providerDir := t.TempDir()
+	okConsumerDir := t.TempDir()
+	refusedConsumerDir := t.TempDir()
+	laterRepoDir := t.TempDir()
+
+	require.NoError(t, os.WriteFile(filepath.Join(providerDir, "go.mod"),
+		[]byte("module example.org/provider\n\ngo 1.24\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(providerDir, "lib.go"),
+		[]byte("package provider\n\nfunc Exported() int { return 42 }\n"), 0o644))
+
+	require.NoError(t, os.WriteFile(filepath.Join(okConsumerDir, "go.mod"),
+		[]byte("module example.org/okconsumer\n\ngo 1.24\n\nrequire example.org/provider v0.0.0\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(okConsumerDir, "main.go"),
+		[]byte("package okconsumer\n\nimport \"example.org/provider\"\n\nfunc OKCaller() int { return provider.Exported() }\n"), 0o644))
+
+	require.NoError(t, os.WriteFile(filepath.Join(refusedConsumerDir, "go.mod"),
+		[]byte("module example.org/refusedconsumer\n\ngo 1.24\n\nrequire example.org/provider v0.0.0\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(refusedConsumerDir, "main.go"),
+		[]byte("package refusedconsumer\n\nimport \"example.org/provider\"\n\nfunc RefusedCaller() int { return provider.Exported() }\n"), 0o644))
+
+	require.NoError(t, os.WriteFile(filepath.Join(laterRepoDir, "go.mod"),
+		[]byte("module example.org/later\n\ngo 1.24\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(laterRepoDir, "main.go"),
+		[]byte("package later\n\nfunc LaterFn() int { return 1 }\n"), 0o644))
+
+	// Track both consumers first while provider is absent.
+	_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: okConsumerDir, Name: "okconsumer", Workspace: "shared"})
+	require.NoError(t, err)
+	_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: refusedConsumerDir, Name: "refusedconsumer", Workspace: "shared"})
+	require.NoError(t, err)
+
+	// Refuse ONLY refusedconsumer/main.go during normal startup/track of
+	// provider; okconsumer/main.go must still commit and finalize, and
+	// TrackRepoCtx must NOT return ErrReindexWriteRefused.
+	store.refuseFunc = func(_ int, batch []graph.EdgeReindex) bool {
+		// Only refuse batches that contain refusedconsumer/main.go without
+		// okconsumer/main.go; if both appear in one batch, refuse the whole
+		// batch? Instead, inject deferred edges per-file below AND test
+		// TrackRepoCtx's normal best-effort path.
+		for _, ri := range batch {
+			if ri.Edge != nil && ri.Edge.FilePath == "refusedconsumer/main.go" {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Track provider normally — must succeed (best-effort) even when a
+	// Go-module batch is refused.
+	_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: providerDir, Name: "provider", Workspace: "shared"})
+	require.NoError(t, err, "normal TrackRepoCtx must stay best-effort on partial Go-module refusal")
+	require.GreaterOrEqual(t, store.refused, 1, "refusedconsumer batch must have been refused")
+	require.True(t, mi.goModuleRetry.HasPendingForScope("refusedconsumer", "example.org/refusedconsumer"))
+
+	// Now track a later repository with deferred Go-module edges (one chunk
+	// committed, one refused via ResolveDeferredGoModuleEdgesChanged) and
+	// verify normal startup continues and finalizes committed work.
+	_, err = mi.TrackRepoCtx(t.Context(), config.RepoEntry{Path: laterRepoDir, Name: "later", Workspace: "shared"})
+	require.NoError(t, err)
+	assert.NotNil(t, store.GetNode("later/main.go::LaterFn"), "subsequent repository indexing must continue unaffected")
+
+	// Also verify the cold-startup deferred-drain path
+	// (resolveDeferredGoModulesTracked) when a placeholder-source repoint is
+	// refused on one committed batch: ResolveDeferredGoModuleEdgesChanged must
+	// still return nil (best-effort) so synthesizeDeferredGoModuleCalls /
+	// finishGoModuleCalls / reconcileRetargetedTestCalls still execute on the
+	// committed edges.
+	okIdx := mi.GetIndexer("okconsumer")
+	require.NotNil(t, okIdx)
+	// Add a placeholder-source EdgeValueFlow so applyGoModuleReindexes invokes
+	// reconcilePlaceholderSourcesWithWindow on okconsumer/main.go.
+	base.AddEdge(&graph.Edge{
+		From:     "unresolved::Exported",
+		To:       "okconsumer/main.go::OKCaller",
+		Kind:     graph.EdgeValueFlow,
+		FilePath: "okconsumer/main.go",
+		Line:     5,
+	})
+	placeholderRefused := false
+	store.refuseFunc = func(_ int, batch []graph.EdgeReindex) bool {
+		for _, ri := range batch {
+			if ri.OldFrom != "" && ri.Edge != nil && ri.Edge.FilePath == "okconsumer/main.go" {
+				placeholderRefused = true
+				return true
+			}
+			if ri.Edge != nil && ri.Edge.FilePath == "refusedconsumer/main.go" {
+				return true
+			}
+		}
+		return false
+	}
+	cr := mi.newCrossRepoResolver()
+	okEdges := store.GetOutEdges("okconsumer/main.go::OKCaller")
+	okChanged, err := cr.ResolveDeferredGoModuleEdgesChanged(okEdges)
+	require.NoError(t, err, "ResolveDeferredGoModuleEdgesChanged must stay best-effort on placeholder-source refusal")
+	assert.True(t, placeholderRefused, "placeholder-source repoint must have been refused")
+	refusedEdges := store.GetOutEdges("refusedconsumer/main.go::RefusedCaller")
+	_, err = cr.ResolveDeferredGoModuleEdgesChanged(refusedEdges)
+	require.NoError(t, err, "ResolveDeferredGoModuleEdgesChanged must remain best-effort on batch refusal")
+	assert.True(t, okChanged || func() bool {
+		for _, e := range store.GetOutEdges("okconsumer/main.go::OKCaller") {
+			if e.To == "provider/lib.go::Exported" && e.Kind == graph.EdgeCalls {
+				return true
+			}
+		}
+		return false
+	}(), "committed okconsumer edge must bind even while placeholder repoint / refusedconsumer is refused")
+	assert.True(t, mi.goModuleRetry.HasPendingForScope("refusedconsumer", "example.org/refusedconsumer"))
+
+	// Clearing the refusal allows the queued refusedconsumer edge to bind.
+	store.refuseFunc = nil
+	_, err = mi.postPublishGoModulesTracked(t.Context(), mi.GetIndexer("provider"), true)
+	require.NoError(t, err)
+	var refusedBound bool
+	for _, e := range store.GetOutEdges("refusedconsumer/main.go::RefusedCaller") {
+		if e.To == "provider/lib.go::Exported" && e.Kind == graph.EdgeCalls {
+			refusedBound = true
+			break
+		}
+	}
+	assert.True(t, refusedBound, "queued refusedconsumer edge must bind once refusal clears")
 }

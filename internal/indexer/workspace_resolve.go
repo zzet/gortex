@@ -610,15 +610,15 @@ func (mi *MultiIndexer) ResolveRecoveredRepo(ctx context.Context, prefix string)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		goChanged, err := mi.postPublishGoModulesTracked(ctx, idx, true)
+		goRes, err := mi.postPublishGoModulesForRecovery(ctx, idx)
 		if err != nil {
 			mi.logger.Warn("post-recovery Go module follow-up", zap.String("repo", prefix), zap.Error(err))
 			resolveErr = errors.Join(resolveErr, err)
 		}
-		if mi.goModuleRetry.HasPending() {
+		if goRes.RefusedForScope || goRes.StillOwed {
 			resolveErr = errors.Join(resolveErr, resolver.ErrReindexWriteRefused)
 		}
-		if goChanged {
+		if goRes.Mutated {
 			topologyChanged = true
 		}
 		if contractChanged, _ := mi.reconcileContractEdgesTracked(); contractChanged {
@@ -1002,6 +1002,68 @@ func (mi *MultiIndexer) postPublishGoModulesTracked(ctx context.Context, idx *In
 		changed = true
 	}
 	return changed, nil
+}
+
+// postPublishGoModulesForRecovery runs the Go module follow-up for one
+// recovered repository, finalizing every subset that commits while reporting a
+// repository-scoped refusal/owed outcome to ResolveRecoveredRepo. Shared
+// startup/track callers stay on postPublishGoModulesTracked and keep their
+// best-effort behavior.
+func (mi *MultiIndexer) postPublishGoModulesForRecovery(ctx context.Context, idx *Indexer) (resolver.GoModulePassResult, error) {
+	var total resolver.GoModulePassResult
+	prefix := idx.repoPrefix
+
+	if edges := idx.resolver.TakeDeferredGoModuleEdges(); len(edges) > 0 {
+		cr := mi.newCrossRepoResolver()
+		res, err := cr.ResolveDeferredGoModuleEdgesForScope(edges, prefix)
+		total.Merge(res)
+		mi.synthesizeDeferredGoModuleCalls(idx, edges)
+		if idx.externalCallSynthesisEnabled() {
+			total.Mutated = true
+		}
+		if mi.finishGoModuleCalls(cr) {
+			total.Mutated = true
+		}
+		if retargeted := cr.TakeRetargetedTestCallFiles(); len(retargeted) > 0 {
+			mi.reconcileRetargetedTestCalls(retargeted)
+			total.Mutated = true
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+	if idx.deferResolve.Load() {
+		return total, nil // the batch's shared pass owns resolution
+	}
+	if mi.graph != nil && len(mi.graph.RepoPrefixes()) >= 2 && mi.trackedGoModules()[prefix] != "" {
+		cr := mi.newCrossRepoResolver()
+		res, err := cr.ResolveGoModuleIncomingForScope(prefix)
+		total.Merge(res)
+		if mi.finishGoModuleCalls(cr) {
+			total.Mutated = true
+		}
+		if retargeted := cr.TakeRetargetedTestCallFiles(); len(retargeted) > 0 {
+			mi.reconcileRetargetedTestCalls(retargeted)
+			total.Mutated = true
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+	cr := mi.newCrossRepoResolver()
+	res, err := cr.RetryGoModuleDepsForScope(ctx, prefix)
+	total.Merge(res)
+	if mi.finishGoModuleCalls(cr) {
+		total.Mutated = true
+	}
+	if retargeted := cr.TakeRetargetedTestCallFiles(); len(retargeted) > 0 {
+		mi.reconcileRetargetedTestCalls(retargeted)
+		total.Mutated = true
+	}
+	// Re-evaluate StillOwed after the final RetryGoModuleDepsForScope drain so
+	// an edge refused earlier and then bound here does not stay owed.
+	total.StillOwed = res.StillOwed
+	return total, err
 }
 
 func (mi *MultiIndexer) synthesizeDeferredGoModuleCalls(idx *Indexer, edges []*graph.Edge) {
