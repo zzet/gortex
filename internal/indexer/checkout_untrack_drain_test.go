@@ -101,6 +101,14 @@ func TestConfirmedUntrackKeepsExactFenceAfterDrainAndCommitRefusal(t *testing.T)
 	}}
 	f.mi.graph = barrier
 	entry, preview := registerDrainableUntrackRepo(t, f)
+	const survivor = "survivor"
+	survivorRoot := filepath.Join(f.dir, survivor)
+	require.NoError(t, os.Mkdir(survivorRoot, 0o700))
+	writeFile(t, filepath.Join(survivorRoot, "notes.go"), "package survivor\nfunc Kept() {}\n")
+	_, err := f.lc.Register(ctx, config.RepoEntry{Path: survivorRoot, Name: survivor}, TrackSourceMCP)
+	require.NoError(t, err)
+	survivorMeta := f.mi.GetMetadata(survivor)
+	require.NotNil(t, survivorMeta)
 	idx := f.mi.GetIndexer(preview.Prefix)
 	lane := idx.repositoryMutations()
 	var result UntrackResult
@@ -187,17 +195,65 @@ func TestConfirmedUntrackKeepsExactFenceAfterDrainAndCommitRefusal(t *testing.T)
 	require.Equal(t, "pending", phase)
 	require.Positive(t, remaining)
 
+	// A catalog checkout can appear without handing it the incumbent's
+	// closed lane. Observing it must refuse generic continuation before work.
+	const familyID, checkoutID = "retry-competitor-family", "retry-competitor-checkout"
+	gitDir := filepath.Join(entry.Path, ".git")
+	require.NoError(t, f.catalog.UpsertRepositoryFamily(ctx, store_sqlite.RepositoryFamily{
+		FamilyID: familyID, CommonDirIdentity: gitDir, State: "family_ready",
+	}))
+	require.NoError(t, f.catalog.UpsertCheckout(ctx, store_sqlite.Checkout{
+		CheckoutID: checkoutID, Incarnation: "retry-competitor-incarnation", FamilyID: familyID,
+		RootPath: entry.Path, GitDir: gitDir, AdminName: "main", State: store_sqlite.CheckoutStateReady,
+		DesiredMode: store_sqlite.CheckoutModeAutomatic, EffectiveMode: store_sqlite.CheckoutModeAutomatic,
+	}))
+	competitor, found, err := f.catalog.GetCheckout(ctx, checkoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	refused, err := f.lc.PreviewUntrack(ctx, entry.Path)
+	require.ErrorIs(t, err, errPrefixOwnerChanged)
+	require.Nil(t, refused.withdrawn)
+	require.Equal(t, 2, calls)
+	require.Same(t, state, f.mi.withdrawnUntrackFor(entry.Path))
+	require.Nil(t, f.cm.Global().FindRepoByPath(entry.Path))
+	stillPending, ok := f.mi.RepoLoadFor(entry.Path)
+	require.True(t, ok)
+	stillPhase, stillRemaining, ok := stillPending.UntrackProgress()
+	require.True(t, ok)
+	require.Equal(t, phase, stillPhase)
+	require.Equal(t, remaining, stillRemaining)
+	lane.mu.Lock()
+	stillHeld, stillClosed := lane.untrackAdmission, lane.closed
+	lane.mu.Unlock()
+	require.Same(t, held, stillHeld)
+	require.True(t, stillClosed)
+	current, found, err := f.catalog.GetCheckout(ctx, checkoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, competitor, current)
+
+	// Remove only the injected catalog row, then follow the generic MCP
+	// confirmation path with a fresh preview of the same durable incumbent.
+	require.NoError(t, f.catalog.DeleteCheckout(ctx, checkoutID))
 	retry, err := f.lc.PreviewUntrack(ctx, entry.Path)
 	require.NoError(t, err)
+	require.Equal(t, preview.Prefix, retry.Prefix)
+	require.Equal(t, UntrackPlanEvict, retry.Plan)
+	require.Empty(t, retry.CheckoutID)
+	require.Same(t, state, retry.withdrawn)
 	_, err = f.lc.RetryPendingUntrack(ctx, filepath.Join(entry.Path, "notes.go"))
 	require.ErrorIs(t, err, ErrCheckoutNotTracked)
-	result, err = f.lc.RetryPendingUntrack(ctx, entry.Path)
+	result, err = f.lc.ApplyConfirmedUntrack(ctx, retry)
 	require.NoError(t, err)
 	require.False(t, result.Pending)
+	require.Equal(t, preview.Prefix, result.Prefix)
 	require.Equal(t, 3, calls)
 	_, ok = f.mi.RepoLoadFor(entry.Path)
 	require.False(t, ok)
-	require.Empty(t, f.store.OrphanRepoPrefixes(nil))
+	require.Empty(t, f.store.OrphanRepoPrefixes([]string{survivor}))
+	require.Same(t, survivorMeta, f.mi.GetMetadata(survivor))
+	require.NotNil(t, f.cm.Global().FindRepoByPath(survivorRoot))
+	require.NotNil(t, f.store.GetNode("survivor/notes.go::Kept"))
 
 	fresh, err := f.lc.Register(ctx, entry, TrackSourceMCP)
 	require.NoError(t, err)
