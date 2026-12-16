@@ -974,11 +974,12 @@ When the checkout advances during a graph read, the reply can name the right
 worktree but still be inexact. For editing context, impact, change detection,
 affected tests and diff review, the loop polls within the original deadline
 when both the envelope and body mark that checkout pending with
-`view_building`. After any pending reply or publication refusal on those steps,
-recovery requires exact evidence in both records and a correct answer. If
-either record supplies a checkout incarnation, both must agree. The first
-observed incarnation must match on recovery; generations may advance. This
-never authorizes another edit.
+`view_building`. On these five steps, `source_state: pending` alone does not
+trigger a poll. The loop checks graph status and answer freshness instead.
+After a pending graph reply or publication refusal, recovery requires exact
+evidence in both records and a correct answer. If either record supplies a
+checkout incarnation, both must agree. The first observed incarnation must
+match on recovery; generations may advance. This never authorizes another edit.
 
 This changes when the loop uses native fallback and thus which later requests
 it makes. Compare product builds with the **same agent-loop harness revision**;

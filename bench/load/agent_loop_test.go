@@ -387,6 +387,20 @@ func TestAgentLoopWaitsForExactWorktreeRead(t *testing.T) {
 	}
 }
 
+func TestAgentLoopGraphReadDoesNotPollSourceState(t *testing.T) {
+	const step = "change.detect"
+	body := loopGraphBodies()[step]
+	body["source_state"] = "pending"
+	_, got, _ := runLoopGraphRead(t, step, loopReply(t, body))
+	if got != "correct" {
+		t.Fatalf("valid graph answer with pending source: %s", got)
+	}
+	_, got, _ = runLoopGraphRead(t, step, loopReply(t, map[string]any{"source_state": "pending"}))
+	if got != "missing_symbol" {
+		t.Fatalf("source state without a graph answer: %s", got)
+	}
+}
+
 func TestAgentLoopPendingPathsRequireExactRecovery(t *testing.T) {
 	const step = "change.detect"
 	exact := linkedReadbackExactRider()
@@ -399,7 +413,6 @@ func TestAgentLoopPendingPathsRequireExactRecovery(t *testing.T) {
 		"freshness refusal": loopRefusal(t, `{"error_code":"file_view_pending","message":"busy"}`),
 		"graph refusal":     loopRefusal(t, `{"error_code":"graph_pending","message":"busy"}`),
 		"base fallback":     loopGraphReply(t, base, base, map[string]any{}),
-		"source state":      loopReply(t, map[string]any{"source_state": "pending"}),
 		"answer freshness":  loopReply(t, map[string]any{"freshness": map[string]any{"graph_freshness": "pending"}}),
 		"graph status":      loopReply(t, map[string]any{"graph_status": "pending"}),
 	} {

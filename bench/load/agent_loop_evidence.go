@@ -152,6 +152,9 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 	var rider editProbeReadbackDisposition
 	rider.withRider(raw)
 	if step != "read.source" && editProbeRiderPending(&rider, a.checkout) {
+		if loopWorktreeRead(step) && rider.ActualView != "base" {
+			return "wrong_view", nil
+		}
 		body, _ := decodeEditProbeResult(raw)
 		return "publication_pending", body
 	}
