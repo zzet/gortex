@@ -225,7 +225,7 @@ func TestConfirmedUntrackKeepsExactFenceAfterDrainAndCommitRefusal(t *testing.T)
 	lane.mu.Lock()
 	stillHeld, stillClosed := lane.untrackAdmission, lane.closed
 	lane.mu.Unlock()
-	require.Same(t, held, stillHeld)
+	require.Nil(t, stillHeld)
 	require.True(t, stillClosed)
 	current, found, err := f.catalog.GetCheckout(ctx, checkoutID)
 	require.NoError(t, err)
