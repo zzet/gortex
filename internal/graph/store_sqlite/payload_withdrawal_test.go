@@ -265,8 +265,10 @@ func TestWithCheckoutWithdrawalLaneWhenDynamic(t *testing.T) {
 	active = false
 	require.False(t, ownsCheckoutWithdrawalLane(ctx))
 	require.True(t, ownsCheckoutWithdrawalLane(WithCheckoutWithdrawalLane(t.Context())))
+	require.False(t, ownsCheckoutWithdrawalLane(WithCheckoutWithdrawalLaneWhen(t.Context(), nil)))
 	require.False(t, ownsCheckoutWithdrawalLane(t.Context()))
-	require.False(t, ownsCheckoutWithdrawalLane(nil))
+	var nilCtx context.Context
+	require.False(t, ownsCheckoutWithdrawalLane(nilCtx))
 }
 
 // BenchmarkPayloadWithdrawal times the ready-to-publish tail over the same
