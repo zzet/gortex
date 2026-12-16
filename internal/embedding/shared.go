@@ -2,11 +2,15 @@ package embedding
 
 import (
 	"context"
-	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/platform"
 )
 
 // sharedStatic memoises a single process-wide StaticProvider. The baked
@@ -50,11 +54,12 @@ func EmbedTextFunc(p Provider) func(string) []float32 {
 }
 
 // sharedCode holds the process-wide code-embedding provider used by the
-// rerank's semantic-cosine channel: the bundled static code model (potion)
-// when its files resolve — explicit dir, exec-adjacent sidecar, per-user
-// models dir, or a checksum-verified first-use download — and the baked
-// GloVe word vectors otherwise, so an offline install without the sidecar
-// still gets a semantic channel.
+// rerank's semantic-cosine channel: the optional static code model
+// (minishlab/potion-code-16M-v2) when its files resolve locally (explicit
+// dir, exec-adjacent sidecar, or per-user models dir) or when download is
+// explicitly opted in (via search.rerank_embedder: true or enabled
+// embeddings), and the baked GloVe word vectors otherwise — so default
+// installs make no network request and still get a semantic channel.
 //
 // It is deliberately NOT a sync.Once. The potion matrix is tens of MiB and
 // a daemon that stops searching should not hold it for the rest of its
@@ -62,13 +67,27 @@ func EmbedTextFunc(p Provider) func(string) []float32 {
 // after an idle period, so the next search pays a reload instead of the
 // process paying rent forever.
 var (
-	sharedCodeMu     sync.Mutex
-	sharedCodeInst   Provider
-	sharedCodeLoaded bool
-	sharedCodeEnable = true
-	sharedCodeReaper bool
-	sharedCodeReady  atomic.Pointer[codeEmbedderReady]
+	sharedCodeMu             sync.Mutex
+	sharedCodeInst           Provider
+	sharedCodeLoaded         bool
+	sharedCodeEnable         = true
+	sharedCodeDownload       = false
+	sharedCodeDownloadReason string
+	sharedCodeReaper         bool
+	sharedCodeReady          atomic.Pointer[codeEmbedderReady]
+	sharedCodeLogger         atomic.Pointer[zap.Logger]
 )
+
+func init() { sharedCodeLogger.Store(zap.NewNop()) }
+
+// SetLogger installs the logger used by package embedding for model download
+// and fallback diagnostics. Passing nil restores the no-op logger.
+func SetLogger(l *zap.Logger) {
+	if l == nil {
+		l = zap.NewNop()
+	}
+	sharedCodeLogger.Store(l)
+}
 
 // Each publication is immutable. Refreshing usage replaces the snapshot,
 // allowing idle retirement to lose its CAS to a concurrent active reader.
@@ -84,8 +103,9 @@ const codeEmbedderIdleTTL = 30 * time.Minute
 
 // SetCodeEmbedderEnabled turns the rerank semantic-cosine channel on or
 // off process-wide, and drops an already-loaded model when turning it off.
-// The daemon calls this from its resolved configuration; the channel is on
-// by default, which is the historical behaviour.
+// The daemon calls ConfigureCodeEmbedder from its resolved configuration;
+// the channel stays on by default using baked GloVe vectors with no network
+// download unless opted in.
 func SetCodeEmbedderEnabled(enabled bool) {
 	sharedCodeMu.Lock()
 	defer sharedCodeMu.Unlock()
@@ -93,6 +113,52 @@ func SetCodeEmbedderEnabled(enabled bool) {
 	if !enabled {
 		// Clearing publication is the disable boundary for loaded-only readers.
 		// Already admitted requests retain their provider, as eager readers do.
+		sharedCodeReady.Store(nil)
+		sharedCodeInst = nil
+		sharedCodeLoaded = false
+	}
+}
+
+// SetCodeEmbedderDownloadAllowed controls whether SharedCodeEmbedder may
+// download minishlab/potion-code-16M-v2 from Hugging Face when no local
+// copy is installed. Defaults to false (no network request; falls back to
+// baked GloVe vectors). reason names why download was opted in (for example,
+// "search.rerank_embedder: true" or "embeddings enabled") and is included
+// in download and fallback logs.
+func SetCodeEmbedderDownloadAllowed(allowed bool, reason string) {
+	sharedCodeMu.Lock()
+	defer sharedCodeMu.Unlock()
+	setCodeEmbedderDownloadLocked(allowed, reason)
+}
+
+// ConfigureCodeEmbedder atomically updates whether the rerank semantic-cosine
+// channel is enabled and whether it may download minishlab/potion-code-16M-v2
+// from Hugging Face on first use.
+func ConfigureCodeEmbedder(enabled, downloadAllowed bool, downloadReason string) {
+	sharedCodeMu.Lock()
+	defer sharedCodeMu.Unlock()
+	sharedCodeEnable = enabled
+	if !enabled {
+		sharedCodeDownload = false
+		sharedCodeDownloadReason = ""
+		sharedCodeReady.Store(nil)
+		sharedCodeInst = nil
+		sharedCodeLoaded = false
+		return
+	}
+	setCodeEmbedderDownloadLocked(downloadAllowed, downloadReason)
+}
+
+func setCodeEmbedderDownloadLocked(allowed bool, reason string) {
+	if !allowed {
+		reason = ""
+	} else {
+		reason = strings.TrimSpace(reason)
+	}
+	changed := sharedCodeDownload != allowed
+	sharedCodeDownload = allowed
+	sharedCodeDownloadReason = reason
+	if changed {
 		sharedCodeReady.Store(nil)
 		sharedCodeInst = nil
 		sharedCodeLoaded = false
@@ -112,7 +178,7 @@ func SharedCodeEmbedder() Provider {
 		return nil
 	}
 	if !sharedCodeLoaded {
-		sharedCodeInst = buildCodeEmbedder()
+		sharedCodeInst = buildCodeEmbedderLocked()
 		sharedCodeLoaded = true
 		sharedCodeReady.Store(&codeEmbedderReady{provider: sharedCodeInst, usedAt: time.Now()})
 		startCodeEmbedderReaperLocked()
@@ -147,22 +213,60 @@ func refreshCodeEmbedderReady() Provider {
 	}
 }
 
-func buildCodeEmbedder() Provider {
-	if v := strings.TrimSpace(os.Getenv("GORTEX_POTION")); v == "0" || strings.EqualFold(v, "false") || strings.EqualFold(v, "off") {
+func buildCodeEmbedderLocked() Provider {
+	if isEnvFalse("GORTEX_POTION") {
 		return staticOrNil()
 	}
+	logger := sharedCodeLogger.Load()
 	dir := resolvePotionDir()
-	if dir == "" {
-		if d, err := downloadPotion(); err == nil {
-			dir = d
-		}
-	}
 	if dir != "" {
-		if p, err := NewPotionProviderFromDir(dir); err == nil {
+		p, err := NewPotionProviderFromDir(dir)
+		if err == nil {
 			return p
 		}
+		logger.Warn("embedding: failed to load local rerank model; falling back to baked GloVe vectors",
+			zap.String("model", potionModelRepo),
+			zap.String("dir", dir),
+			zap.Error(err))
+		return staticOrNil()
 	}
-	return staticOrNil()
+	if !sharedCodeDownload {
+		return staticOrNil()
+	}
+	reason := sharedCodeDownloadReason
+	if reason == "" {
+		reason = "rerank embedder download enabled"
+	}
+	if disabledReason := potionDownloadDisabledReason(); disabledReason != "" {
+		logger.Info("embedding: rerank model download skipped; falling back to baked GloVe vectors",
+			zap.String("model", potionModelRepo),
+			zap.String("reason", disabledReason),
+			zap.String("opt_in", reason))
+		return staticOrNil()
+	}
+	dest := filepath.Join(platform.ModelsDir(), potionModelName)
+	logger.Info("embedding: downloading rerank model",
+		zap.String("model", potionModelRepo),
+		zap.String("reason", reason),
+		zap.String("url", potionBaseURL),
+		zap.String("dest", dest))
+	d, err := downloadPotion()
+	if err != nil {
+		logger.Warn("embedding: rerank model download failed; falling back to baked GloVe vectors",
+			zap.String("model", potionModelRepo),
+			zap.String("reason", reason),
+			zap.Error(err))
+		return staticOrNil()
+	}
+	p, err := NewPotionProviderFromDir(d)
+	if err != nil {
+		logger.Warn("embedding: failed to load downloaded rerank model; falling back to baked GloVe vectors",
+			zap.String("model", potionModelRepo),
+			zap.String("dir", d),
+			zap.Error(err))
+		return staticOrNil()
+	}
+	return p
 }
 
 // startCodeEmbedderReaperLocked launches the idle reaper once. It drops

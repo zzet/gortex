@@ -5,6 +5,8 @@ import (
 	"os"
 	"strings"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/embedding"
 )
@@ -142,6 +144,16 @@ func buildConfiguredEmbedder(embCfg config.EmbeddingConfig, why string) (embeddi
 		desc = fmt.Sprintf("local (%s)", report.Chosen)
 	}
 	return p, fmt.Sprintf("%s — %s", desc, why), report, nil
+}
+
+// ConfigureCodeEmbedder applies the resolved rerank semantic-cosine policy
+// and logger to package embedding. Call after ResolveEmbedder so an unset
+// search.rerank_embedder only permits downloading minishlab/potion-code-16M-v2
+// when embeddings are enabled.
+func ConfigureCodeEmbedder(searchCfg config.SearchConfig, embeddingsEnabled bool, logger *zap.Logger) {
+	embedding.SetLogger(logger)
+	downloadAllowed, downloadReason := searchCfg.RerankEmbedderDownloadAllowed(embeddingsEnabled)
+	embedding.ConfigureCodeEmbedder(searchCfg.RerankEmbedderEnabled(), downloadAllowed, downloadReason)
 }
 
 // EmbeddingChunkOptions translates the chunking knobs of an

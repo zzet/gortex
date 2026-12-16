@@ -630,14 +630,8 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 			zap.String("hint", "see docs/semantic-search.md for embedding config placement"))
 	}
 
-	// Embeddings: explicit flag/env > `embedding:` config > default (on,
-	// static GloVe).
-	// The rerank semantic-cosine channel loads its own bundled model,
-	// separately from the vector-index embedder resolved just below, and
-	// used to do so with no way to say no. Honour the resolved config
-	// before anything can trigger the first search.
-	embedding.SetCodeEmbedderEnabled(conf.Search.RerankEmbedderEnabled())
-
+	// Embeddings: explicit flag/env > `embedding:` config > default (off
+	// unless a real local/api provider or explicit opt-in is configured).
 	embedder, embDesc, embReport, embErr := ResolveEmbedder(cfg.Embedder, conf)
 	// Probe API-backed providers up front so Dimensions() is truthful before
 	// we log it and before anything gates on the embedder width. An
@@ -684,6 +678,12 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 	default:
 		logger.Info("serverstack: embeddings disabled")
 	}
+	// Configure the rerank semantic-cosine channel after ResolveEmbedder so an
+	// unset search.rerank_embedder downloads minishlab/potion-code-16M-v2 only
+	// when embeddings are enabled (explicit search.rerank_embedder: true opts
+	// in independently; explicit false disables the channel even when
+	// embeddings are enabled).
+	ConfigureCodeEmbedder(conf.Search, embedder != nil, logger)
 	if embedder != nil {
 		idx.SetEmbedder(embedder)
 		idx.SetEmbeddingChunkOptions(EmbeddingChunkOptions(conf))

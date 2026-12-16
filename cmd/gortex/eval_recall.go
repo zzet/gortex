@@ -26,6 +26,7 @@ import (
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
+	"github.com/zzet/gortex/internal/serverstack"
 	"github.com/zzet/gortex/internal/tokens"
 )
 
@@ -124,12 +125,14 @@ func runEvalRecall(_ *cobra.Command, _ []string) error {
 	defer closeStore()
 	reg := parser.NewRegistry()
 	languages.RegisterAll(reg)
-	idx := indexer.New(g, reg, cfg.Index, newRecallLogger())
+	recallLogger := newRecallLogger()
+	idx := indexer.New(g, reg, cfg.Index, recallLogger)
 
 	embedder := chooseEmbedder()
 	if embedder != nil {
 		idx.SetEmbedder(embedder)
 	}
+	serverstack.ConfigureCodeEmbedder(cfg.Search, embedder != nil, recallLogger)
 
 	fmt.Fprintf(os.Stderr, "[gortex eval recall] indexing %s...\n", absIndex)
 	res, err := idx.Index(absIndex)

@@ -1636,14 +1636,22 @@ type SearchConfig struct {
 	// An empty value is treated as "split".
 	KeywordSoupRewrite string `mapstructure:"keyword_soup_rewrite" yaml:"keyword_soup_rewrite,omitempty"`
 
-	// RerankEmbedder controls the rerank semantic-cosine channel, which
-	// loads a bundled static code-embedding model into the daemon on the
-	// first search that reranks. The model is tens of MiB and is loaded
-	// regardless of the `embedding:` section — that section drives vector
-	// indexing, this one drives rerank scoring, and they are independent.
-	// On by default (a nil pointer means "on"). Set false on a
-	// memory-constrained daemon to give up natural-language rerank
-	// quality in exchange for the footprint.
+	// RerankEmbedder controls the rerank semantic-cosine channel and
+	// whether it may download the minishlab/potion-code-16M-v2 static
+	// code-embedding model from Hugging Face (~32 MB on first use; not
+	// bundled in the binary).
+	//
+	// Tri-state:
+	//   - unset (nil, default): the rerank semantic-cosine channel stays
+	//     active using the baked GloVe vectors (or an already-installed
+	//     local potion model) and makes no network request unless
+	//     embeddings are enabled, in which case potion-code-16M-v2 may
+	//     be downloaded on first use.
+	//   - true: explicitly opt into downloading and using
+	//     potion-code-16M-v2 even when embeddings are disabled.
+	//   - false: disable the rerank semantic-cosine channel completely
+	//     (never loads or downloads potion, even if embeddings are
+	//     enabled; use on memory-constrained machines).
 	RerankEmbedder *bool `mapstructure:"rerank_embedder" yaml:"rerank_embedder,omitempty"`
 
 	// EquivalenceClasses enables deterministic, LLM-free query
@@ -1713,10 +1721,35 @@ func (c SearchConfig) IndexProseEnabled() bool {
 }
 
 // RerankEmbedderEnabled reports whether the rerank semantic-cosine
-// channel may load its code-embedding model. Defaults to true — a nil
-// pointer is the unset state and means enabled.
+// channel is active. Defaults to true — a nil pointer keeps the channel
+// on (using baked GloVe vectors unless potion-code-16M-v2 is locally
+// installed or opted in for download). An explicit false disables the
+// channel completely.
 func (c SearchConfig) RerankEmbedderEnabled() bool {
 	return c.RerankEmbedder == nil || *c.RerankEmbedder
+}
+
+// RerankEmbedderDownloadAllowed reports whether the rerank semantic-cosine
+// channel may download minishlab/potion-code-16M-v2 from Hugging Face on
+// first use, along with the human-readable reason for logging.
+//
+// Precedence:
+//   - explicit search.rerank_embedder: false -> never download (even if
+//     embeddings are enabled).
+//   - explicit search.rerank_embedder: true  -> allowed ("search.rerank_embedder: true").
+//   - unset (nil)                            -> allowed only when embeddingsEnabled
+//     is true ("embeddings enabled"); otherwise false (no network request).
+func (c SearchConfig) RerankEmbedderDownloadAllowed(embeddingsEnabled bool) (bool, string) {
+	if c.RerankEmbedder != nil {
+		if !*c.RerankEmbedder {
+			return false, ""
+		}
+		return true, "search.rerank_embedder: true"
+	}
+	if embeddingsEnabled {
+		return true, "embeddings enabled"
+	}
+	return false, ""
 }
 
 // CosineRerankEnabled reports whether the post-rerank exact-cosine

@@ -19,6 +19,7 @@ import (
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/server"
+	"github.com/zzet/gortex/internal/serverstack"
 )
 
 var (
@@ -56,6 +57,7 @@ func runEvalServer(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
 	}
+	serverstack.ConfigureCodeEmbedder(cfg.Search, false, logger)
 
 	// Build the same graph/parser/indexer/query/MCP stack as serve.go.
 	g, closeStore, err := newEvalStore("server")
