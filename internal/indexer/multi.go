@@ -4479,6 +4479,7 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 		}
 		mi.indexers[prefix] = idx
 		mi.releaseBoundRecoveryRelationsLocked(prefix, idx)
+		recordRecoveryOwnerCapture(ctx, prefix, idx)
 		mi.setLiveContractWorkspace(prefix, idx.contractWorkspace)
 		mi.mu.Unlock()
 		installed = true
@@ -4821,6 +4822,7 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		}
 		mi.indexers[prefix] = idx
 		mi.releaseBoundRecoveryRelationsLocked(prefix, idx)
+		recordRecoveryOwnerCapture(ctx, prefix, idx)
 		mi.setLiveContractWorkspace(prefix, idx.contractWorkspace)
 		mi.mu.Unlock()
 		installed = true

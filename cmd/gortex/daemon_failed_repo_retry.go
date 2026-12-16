@@ -237,16 +237,17 @@ func retryUnavailableReposLoop(
 			// registers the repository ready so there is no gap between
 			// markRepoRegistered / FinishRepoLoad and ResolveRecoveredRepo.
 			finishRelations := state.multiIndexer.BeginRecoveryRelations()
-			panicked, err := retryRepoLoad(ctx, state, load.entry, logger)
+			owner, panicked, err := retryRepoLoad(ctx, state, load.entry, logger)
 			state.multiIndexer.FinishRepoLoad(load.root, err)
 			if ctx.Err() != nil {
 				// Release only if the load did not admit the repo as ready; a
-				// repo already marked ready with unpublished relations keeps
-				// relations pending and binds teardown to its live owner.
+				// repo already marked ready with unpublished relations binds
+				// teardown strictly to the exact owner this recovery installed
+				// (releasing immediately if a replacement already superseded it).
 				if rec, ok := state.multiIndexer.RepoLoadFor(load.root); !ok || !rec.State.Ready() {
 					finishRelations()
-				} else if rec.Prefix != "" {
-					state.multiIndexer.BindRecoveryRelationsOwner(rec.Prefix, state.multiIndexer.GetIndexer(rec.Prefix), finishRelations)
+				} else if rec.Prefix != "" && owner != nil {
+					state.multiIndexer.BindRecoveryRelationsOwner(rec.Prefix, owner, finishRelations)
 				} else {
 					finishRelations()
 				}
@@ -278,21 +279,28 @@ func retryUnavailableReposLoop(
 				continue
 			}
 			delete(nonTransientFailures, load.root)
-			if rec.Prefix != "" {
+			if rec.Prefix != "" && owner != nil {
 				if prev := pendingResolve[load.root]; prev != nil {
 					state.multiIndexer.UnbindRecoveryRelationsOwner(prev.prefix, prev.indexer)
 					prev.finishRelations()
 				}
-				owner := state.multiIndexer.GetIndexer(rec.Prefix)
-				state.multiIndexer.BindRecoveryRelationsOwner(rec.Prefix, owner, finishRelations)
-				pendingResolve[load.root] = &pendingRecoveredRepo{
-					root:            load.root,
-					prefix:          rec.Prefix,
-					indexer:         owner,
-					finishRelations: finishRelations,
+				if state.multiIndexer.BindRecoveryRelationsOwner(rec.Prefix, owner, finishRelations) {
+					pendingResolve[load.root] = &pendingRecoveredRepo{
+						root:            load.root,
+						prefix:          rec.Prefix,
+						indexer:         owner,
+						finishRelations: finishRelations,
+					}
+					delete(catchupStopped, load.root)
+					delete(nonTransientCatchupFailures, load.root)
+				} else {
+					// A same-prefix replacement already superseded owner before
+					// bind; BindRecoveryRelationsOwner released finishRelations.
+					delete(pendingResolve, load.root)
+					delete(catchupStopped, load.root)
+					delete(nonTransientCatchupFailures, load.root)
+					continue
 				}
-				delete(catchupStopped, load.root)
-				delete(nonTransientCatchupFailures, load.root)
 			} else {
 				finishRelations()
 			}
@@ -353,17 +361,19 @@ func retryUnavailableReposLoop(
 	}
 }
 
-// retryRepoLoad runs one load attempt. A panic is recovered into an error, as
-// warmup's per-repository guard does, so one repository cannot take the
-// daemon down from the retry goroutine.
-func retryRepoLoad(ctx context.Context, state *daemonState, entry config.RepoEntry, logger *zap.Logger) (panicked bool, err error) {
+// retryRepoLoad runs one load attempt and returns the exact Indexer installed
+// by that attempt (if any). A panic is recovered into an error, as warmup's
+// per-repository guard does, so one repository cannot take the daemon down
+// from the retry goroutine.
+func retryRepoLoad(ctx context.Context, state *daemonState, entry config.RepoEntry, logger *zap.Logger) (owner *indexer.Indexer, panicked bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			logger.Error("daemon: background retry panic recovered",
 				zap.String("path", entry.Path), zap.Any("panic", r))
-			panicked, err = true, fmt.Errorf("retry crashed while loading this repository: %v", r)
+			owner, panicked, err = nil, true, fmt.Errorf("retry crashed while loading this repository: %v", r)
 		}
 	}()
+	loadCtx, capturedOwner := indexer.WithRecoveryOwnerCapture(ctx)
 	var changed, files atomic.Int64
 	var unknown atomic.Bool
 	var prefixes sync.Map
@@ -374,8 +384,9 @@ func retryRepoLoad(ctx context.Context, state *daemonState, entry config.RepoEnt
 		prefixes: &prefixes,
 		frontier: newWarmupDeltaFrontier(),
 	}
-	_, err = warmupLoadRepo(ctx, accounting, state, entry, warmupPriorMtimes(state, entry, logger), false, logger)
-	return false, err
+	_, err = warmupLoadRepo(loadCtx, accounting, state, entry, warmupPriorMtimes(state, entry, logger), false, logger)
+	_, owner = capturedOwner()
+	return owner, false, err
 }
 
 func attachRecoveredRepoWatcher(ctx context.Context, state *daemonState, controller *realController, prefix string, logger *zap.Logger) {

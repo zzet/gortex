@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"context"
 	"path/filepath"
 	"sync"
 	"time"
@@ -323,24 +324,56 @@ type boundRecoveryRelations struct {
 	release func()
 }
 
+type recoveryOwnerCaptureKey struct{}
+
+type recoveryOwnerCapture struct {
+	mu     sync.Mutex
+	prefix string
+	owner  *Indexer
+}
+
+// WithRecoveryOwnerCapture attaches a one-shot capture slot to ctx so a
+// recovery TrackRepoCtx / ReconcileRepoCtx records the exact *Indexer it
+// installs under mi.mu at admission time.
+func WithRecoveryOwnerCapture(ctx context.Context) (context.Context, func() (prefix string, owner *Indexer)) {
+	capture := &recoveryOwnerCapture{}
+	return context.WithValue(ctx, recoveryOwnerCaptureKey{}, capture), func() (string, *Indexer) {
+		capture.mu.Lock()
+		defer capture.mu.Unlock()
+		return capture.prefix, capture.owner
+	}
+}
+
+func recordRecoveryOwnerCapture(ctx context.Context, prefix string, owner *Indexer) {
+	if ctx == nil {
+		return
+	}
+	if capture, ok := ctx.Value(recoveryOwnerCaptureKey{}).(*recoveryOwnerCapture); ok && capture != nil {
+		capture.mu.Lock()
+		capture.prefix = prefix
+		capture.owner = owner
+		capture.mu.Unlock()
+	}
+}
+
 // BindRecoveryRelationsOwner ties a pending recovery-relations release callback
-// to the live Indexer instance installed for prefix. If that owner is later
+// to the exact Indexer instance installed for prefix. If that owner is later
 // untracked or replaced (even after background catch-up retries have stopped),
 // release runs once immediately. If owner is already absent or replaced at bind
-// time, release runs immediately.
-func (mi *MultiIndexer) BindRecoveryRelationsOwner(prefix string, owner *Indexer, release func()) {
+// time, release runs immediately and BindRecoveryRelationsOwner returns false.
+func (mi *MultiIndexer) BindRecoveryRelationsOwner(prefix string, owner *Indexer, release func()) bool {
 	if mi == nil || release == nil {
-		return
+		return false
 	}
 	if prefix == "" || owner == nil {
 		release()
-		return
+		return false
 	}
 	mi.mu.Lock()
 	if mi.indexers[prefix] != owner {
 		mi.mu.Unlock()
 		release()
-		return
+		return false
 	}
 	if mi.boundRecoveryRelations == nil {
 		mi.boundRecoveryRelations = make(map[string]*boundRecoveryRelations)
@@ -350,6 +383,7 @@ func (mi *MultiIndexer) BindRecoveryRelationsOwner(prefix string, owner *Indexer
 	}
 	mi.boundRecoveryRelations[prefix] = &boundRecoveryRelations{owner: owner, release: release}
 	mi.mu.Unlock()
+	return true
 }
 
 // UnbindRecoveryRelationsOwner detaches a previously bound owner cleanup

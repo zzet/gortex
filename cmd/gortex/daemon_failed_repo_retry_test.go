@@ -1496,3 +1496,116 @@ func TestFailedRepoRetryStoppedCatchupClearsOnUntrackOrReplacement(t *testing.T)
 		runCase(t, "replace")
 	})
 }
+
+// If a same-prefix replacement installs between retryRepoLoad publishing its
+// Indexer and retryUnavailableReposLoop binding recovery debt (on either the
+// normal path or the ctx-cancel path), BindRecoveryRelationsOwner must detect
+// the superseded identity and release immediately rather than binding the old
+// recovery's debt to the replacement owner.
+func TestFailedRepoRetryReplacementBetweenPublishAndBindDoesNotBindNewOwner(t *testing.T) {
+	runCase := func(t *testing.T, cancelBeforeBind bool) {
+		t.Helper()
+		f := newWarmupWALRetryFixture(t, "consumer", "failing")
+		t.Cleanup(func() { reach.AwaitFrontierReads(context.Background()) })
+
+		consumerPath := f.repos["consumer"]
+		failingPath := f.repos["failing"]
+		require.NoError(t, os.WriteFile(filepath.Join(failingPath, "main.go"),
+			[]byte("package failing\n\nfunc Exported() int { return 42 }\n"), 0o644))
+
+		reg := parser.NewRegistry()
+		reg.Register(languages.NewGoExtractor())
+		require.NoError(t, f.mi.Close(context.Background()))
+		seedMI := indexer.NewMultiIndexer(f.g, reg, search.NewNull(), f.state.configManager, zap.NewNop())
+		_, err := seedMI.TrackRepoCtx(t.Context(), config.RepoEntry{Path: failingPath, Name: "failing", Workspace: "shared"})
+		require.NoError(t, err)
+		require.NoError(t, seedMI.Close(context.Background()))
+
+		entries := []config.RepoEntry{
+			{Path: consumerPath, Name: "consumer", Workspace: "shared"},
+			{Path: failingPath, Name: "failing", Workspace: "shared"},
+		}
+		f.state.configManager.Global().ReplaceRepos(entries)
+		f.mi = indexer.NewMultiIndexer(f.g, reg, search.NewNull(), f.state.configManager, zap.NewNop())
+		t.Cleanup(func() { require.NoError(t, f.mi.Close(context.Background())) })
+		f.state.multiIndexer = f.mi
+
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+
+		var (
+			mu           sync.Mutex
+			failingCalls int
+			publishedIdx *indexer.Indexer
+			replacedIdx  *indexer.Indexer
+		)
+		stubLoads(t, func(loadCtx context.Context, entry config.RepoEntry, call int, real func(context.Context) (string, error)) (string, error) {
+			if entry.Path == failingPath {
+				mu.Lock()
+				failingCalls++
+				n := failingCalls
+				mu.Unlock()
+				if n <= 2 {
+					return "reconcile", walRefusal(entry)
+				}
+				pathFn, loadErr := real(loadCtx)
+				if loadErr == nil {
+					// Recovery just installed publishedIdx under mi.mu. Replace
+					// the same prefix BEFORE retryRepoLoad returns to
+					// FinishRepoLoad / BindRecoveryRelationsOwner.
+					publishedIdx = f.mi.GetIndexer("failing")
+					_, repErr := f.mi.IndexRepo("failing")
+					require.NoError(t, repErr)
+					replacedIdx = f.mi.GetIndexer("failing")
+					require.NotNil(t, publishedIdx)
+					require.NotNil(t, replacedIdx)
+					require.NotSame(t, publishedIdx, replacedIdx)
+					if cancelBeforeBind {
+						cancel()
+					}
+				}
+				return pathFn, loadErr
+			}
+			return real(loadCtx)
+		})
+
+		runWarmup(t, context.Background(), f)
+		f.mi.CompleteStartupRelations()
+		require.False(t, f.mi.RelationsPending())
+
+		var catchupCalls atomic.Int32
+		prevResolve := resolveRecoveredRepoFn
+		resolveRecoveredRepoFn = func(rctx context.Context, mi *indexer.MultiIndexer, prefix string) error {
+			if prefix == "failing" {
+				catchupCalls.Add(1)
+			}
+			return prevResolve(rctx, mi, prefix)
+		}
+		t.Cleanup(func() { resolveRecoveredRepoFn = prevResolve })
+
+		ctrl := &realController{
+			graph:         f.g,
+			multiIndexer:  f.mi,
+			configManager: f.state.configManager,
+			logger:        zap.NewNop(),
+		}
+		ctrl.ready.Store(true)
+
+		retryUnavailableReposLoop(ctx, f.state, ctrl, zap.NewNop(), []time.Duration{5 * time.Millisecond})
+
+		require.NotNil(t, replacedIdx, "replacement must have installed between publish and bind")
+		assert.Same(t, replacedIdx, f.mi.GetIndexer("failing"), "replacement owner must stay live")
+		assert.Zero(t, catchupCalls.Load(), "superseded recovery must not run catch-up against replacement owner")
+		assert.False(t, f.mi.RelationsPending(), "old recovery debt must release immediately rather than binding to the replacement owner")
+		probe, err := ctrl.Probe(t.Context())
+		require.NoError(t, err)
+		assert.False(t, probe.RelationsPending, "Probe must report RelationsPending=false when old recovery was already superseded")
+	}
+
+	t.Run("normal path", func(t *testing.T) {
+		runCase(t, false)
+	})
+	t.Run("ctx cancel path", func(t *testing.T) {
+		runCase(t, true)
+	})
+}
