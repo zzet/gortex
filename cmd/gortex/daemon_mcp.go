@@ -242,7 +242,7 @@ func (d *mcpDispatcher) Dispatch(ctx context.Context, sess *daemon.Session, fram
 	out, err := json.Marshal(reply)
 	if err != nil {
 		d.logger.Warn("dispatch: marshal reply failed",
-			zap.String("session_id", sess.ID), zap.Error(err))
+			zap.String("session_id", daemon.StatusSessionID(sess.ID)), zap.Error(err))
 		return nil, fmt.Errorf("marshal reply: %w", err)
 	}
 	// For an untracked cwd, rewrite the surviving initialize response into
@@ -483,7 +483,7 @@ func (d *mcpDispatcher) SessionStarted(sess *daemon.Session, write func([]byte) 
 	}
 	if err := d.srv.ConnectSession(sess.ID, write); err != nil {
 		d.logger.Warn("daemon: notification session unavailable",
-			zap.String("session_id", sess.ID), zap.Error(err))
+			zap.String("session_id", daemon.StatusSessionID(sess.ID)), zap.Error(err))
 	}
 }
 
@@ -745,7 +745,7 @@ func (d *mcpDispatcher) logUncoveredCWDOnce(sess *daemon.Session) {
 		return
 	}
 	d.logger.Info("mcp session cwd is not covered by any tracked repo",
-		zap.String("session_id", sess.ID),
+		zap.String("session_id", daemon.StatusSessionID(sess.ID)),
 		zap.String("cwd", sess.EffectiveCWD()),
 		zap.Strings("tracked_roots", d.trackedRoots()))
 }
@@ -959,7 +959,7 @@ func (d *mcpDispatcher) maybeSnoopInitialize(sess *daemon.Session, frame []byte)
 		d.srv.NoteSessionClient(sess.ID, name, version)
 	}
 	d.logger.Info("daemon: identified MCP client",
-		zap.String("session_id", sess.ID),
+		zap.String("session_id", daemon.StatusSessionID(sess.ID)),
 		zap.String("client", name),
 		zap.String("version", version))
 }

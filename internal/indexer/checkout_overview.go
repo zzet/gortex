@@ -629,8 +629,7 @@ type ViewBinding struct {
 	// Composed reports that a composed checkout view answers rather than the
 	// base corpus on its own.
 	Composed bool `json:"composed"`
-	// Reason states why the base corpus answers, empty when a composed view
-	// does.
+	// Reason explains why the checkout's view is pending or unavailable.
 	Reason string `json:"reason,omitempty"`
 	// Chain is the binding steps in the order they were walked.
 	Chain []string `json:"chain"`
@@ -638,10 +637,9 @@ type ViewBinding struct {
 
 // ExplainView walks the binding chain for one filesystem path.
 //
-// Nothing is built and nothing is probed: every step reads a catalog row or
-// this process's coordinator registry, so the answer describes the daemon a
-// caller is actually talking to rather than one that would exist after a
-// reconciliation.
+// The catalog describes what is published. For a live automatic checkout,
+// existing coordinator evidence also indicates when the published route is
+// behind. This does not start a build or take a working-tree sample.
 func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewBinding, error) {
 	if l == nil {
 		return ViewBinding{}, fmt.Errorf("indexer: checkout lifecycle is not wired")
@@ -776,8 +774,33 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 		return applyUnavailable(out), nil
 	}
 	out.Composed = true
+	dirty, found, err := l.catalog.GetViewGeneration(ctx, route.DirtyGenerationID)
+	if err != nil {
+		return out, err
+	}
+	if found && l.CheckoutRouteBehind(checkout.CheckoutID, checkout.RootPath, dirty.LowerViewFingerprint) {
+		out.Route.State = string(store_sqlite.RoutePending)
+		out.Route.Ready = false
+		out.Reason = "the last published composed view is behind the checkout"
+		out.Chain = append(out.Chain, out.Reason)
+		return out, nil
+	}
 	out.Chain = append(out.Chain, "both layers are published: the composed checkout view answers")
 	return out, nil
+}
+
+// CheckoutRouteBehind compares a linked route's fingerprint with the live
+// coordinator's working-tree evidence. A dormant coordinator or an unknown
+// fingerprint supplies no evidence. The coordinator lock is released before
+// consulting the sampler and checking the recorded HEAD files.
+func (l *CheckoutLifecycle) CheckoutRouteBehind(checkoutID, root, fingerprint string) bool {
+	if l == nil || fingerprint == "" {
+		return false
+	}
+	l.coordMu.Lock()
+	c := l.coordinators[checkoutID]
+	l.coordMu.Unlock()
+	return c != nil && pathkey.EqualPaths(c.root, root) && c.sampler.ObservedRouteBehind(fingerprint)
 }
 
 // checkoutForPath finds the registered checkout a path sits in, preferring the

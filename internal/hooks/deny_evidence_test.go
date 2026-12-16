@@ -156,7 +156,7 @@ func baselineReadDeny(filePath string, symbolCount int) string {
 		"  - `read(target:{symbol:\"<id>\"})` — one symbol\n" +
 		"  - `read(target:{symbols:[\"<id>\"]})` — several symbols\n" +
 		"  - `read(operation:\"editing_context\", target:{file:\"<path>\"})` — full editing context\n" +
-		gcxTip + toolref.MCPRequiredLine()
+		gcxTip + toolref.MCPRequiredLine() + noGortexToolsRestartTip
 }
 
 func TestReadDenyWithoutDaemonMatchesBaselineMessage(t *testing.T) {
