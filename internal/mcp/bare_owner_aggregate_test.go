@@ -1,8 +1,10 @@
 package mcp
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,8 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -24,10 +28,33 @@ func TestSharedAggregatesRefusePendingBareOwner(t *testing.T) {
 	catalog := f.store.Catalog()
 	const prefix = "pending"
 	root := t.TempDir()
+	sourceRoot := filepath.Join(root, "source")
+	git := func(args ...string) {
+		t.Helper()
+		out, err := exec.CommandContext(ctx, "git", args...).CombinedOutput()
+		require.NoError(t, err, "%s", out)
+	}
+	git("init", "--quiet", "--initial-branch=main", sourceRoot)
+	require.NoError(t, os.WriteFile(filepath.Join(sourceRoot, "main.go"), []byte("package pending\nfunc PublishedOwner() {}\nfunc Caller() { PublishedOwner() }\n"), 0o644))
+	git("-C", sourceRoot, "add", "main.go")
+	git("-C", sourceRoot, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Seed owner")
 	bare := filepath.Join(root, "pending.git")
-	out, err := exec.CommandContext(ctx, "git", "init", "--bare", "--quiet", bare).CombinedOutput()
-	require.NoError(t, err, "%s", out)
+	git("clone", "--quiet", "--bare", sourceRoot, bare)
 	bare = pathkey.CanonicalExistingRoot(bare)
+	targetRoot := filepath.Join(root, "target")
+	git("-C", bare, "worktree", "add", "--quiet", targetRoot, "main")
+	targetRoot = pathkey.CanonicalExistingRoot(targetRoot)
+	targetGitDir := pathkey.CanonicalExistingRoot(filepath.Join(bare, "worktrees", "target"))
+	entry := config.RepoEntry{Path: bare, Name: prefix}
+	raw, err := json.Marshal(entry)
+	require.NoError(t, err)
+	rootID := gitstate.SamplePathEvidence(targetRoot).RootIdentity
+	adminID := gitstate.SamplePathEvidence(targetGitDir).RootIdentity
+	require.NotEmpty(t, rootID)
+	require.NotEmpty(t, adminID)
+	// Seed the durable startup journal with the real mapping witness. Recovery
+	// must keep the fence until the recorded configuration is restored.
+	revision := fmt.Sprintf("%x", sha256.Sum256([]byte(string(raw)+"\x00"+rootID+"\x00"+adminID)))
 	familyID, graphID := indexer.FamilyIDFor(bare), indexer.GraphIDFor(prefix)
 	bareowner.SeedPublished(t, f.store, bare, bare, familyID, graphID, prefix)
 
@@ -87,11 +114,11 @@ func TestSharedAggregatesRefusePendingBareOwner(t *testing.T) {
 	publication, found, err := catalog.DedicatedBasePublication(ctx, graphID)
 	require.NoError(t, err)
 	require.True(t, found)
-	// The catalog records a missing HEAD worktree. Recovery keeps the
-	// durable fence in place, including the stale graph's shared rows.
+	// Configuration is absent at startup, so the recorded target cannot
+	// reopen yet and the former shared rows are still present.
 	target := store_sqlite.Checkout{
 		CheckoutID: "recorded-target", Incarnation: "target-incarnation", FamilyID: familyID,
-		RootPath: filepath.Join(root, "target"), GitDir: filepath.Join(bare, "worktrees", "target"),
+		RootPath: targetRoot, GitDir: targetGitDir,
 		AdminName: "target", HeadRef: "refs/heads/main", State: store_sqlite.CheckoutStateReady,
 		DesiredMode: store_sqlite.CheckoutModeDedicated, EffectiveMode: store_sqlite.CheckoutModeDedicated,
 	}
@@ -101,11 +128,18 @@ func TestSharedAggregatesRefusePendingBareOwner(t *testing.T) {
 		Source:   store_sqlite.DedicatedBaseOwner{CheckoutID: source.CheckoutID, Incarnation: source.Incarnation},
 		Target:   store_sqlite.DedicatedBaseOwner{CheckoutID: target.CheckoutID, Incarnation: target.Incarnation},
 		BareRoot: bare, CommonDir: bare, TargetRoot: target.RootPath, TargetGitDir: target.GitDir,
-		TargetAdminName: target.AdminName, HeadRef: target.HeadRef, ConfigRevision: "previous-configuration",
+		TargetAdminName: target.AdminName, HeadRef: target.HeadRef, ConfigRevision: revision,
 	})
 	require.NoError(t, err)
+	runtime, err := indexer.NewDedicatedBaseRuntime(f.store, f.srv.lifecycle.ViewLeases())
+	require.NoError(t, err)
+	require.NoError(t, f.srv.lifecycle.SetDedicatedBaseCleanupRuntime(runtime))
+	publisher, err := indexer.NewInitialBasePublisher(f.srv.lifecycle)
+	require.NoError(t, err)
+	t.Cleanup(publisher.Close)
+
 	pending, err := f.srv.lifecycle.RecoverPublishedBareOwners(ctx)
-	require.Error(t, err)
+	require.ErrorContains(t, err, "configuration for pending is absent")
 	require.True(t, pending[prefix])
 	fences := f.srv.lifecycle.PendingBareOwnerTransitions()
 	require.Len(t, fences, 1)
@@ -145,4 +179,37 @@ func TestSharedAggregatesRefusePendingBareOwner(t *testing.T) {
 		require.False(t, got.IsError, "%+v", got)
 		checkCounts(t, viewResultText(t, got), primary)
 	})
+
+	t.Run("three aggregates reopen after publication", func(t *testing.T) {
+		require.NoError(t, f.srv.configManager.Global().AddRepo(entry))
+		require.NoError(t, f.srv.configManager.Global().Save())
+
+		pending, err := f.srv.lifecycle.RecoverPublishedBareOwners(t.Context())
+		require.NoError(t, err)
+		require.Empty(t, pending)
+		require.Empty(t, f.srv.lifecycle.PendingBareOwnerTransitions())
+		completed, found, err := catalog.BareOwnerTransition(t.Context(), graphID)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, store_sqlite.BareOwnerComplete, completed.Phase)
+		require.NotEmpty(t, completed.MutableReceipt)
+		require.Greater(t, completed.NewGenerationID, binding.ActiveGenerationID)
+		require.Nil(t, f.store.GetNode(from.ID))
+		require.NotEmpty(t, f.store.FindNodesByName("PublishedOwner"))
+
+		want := f.store.Stats()
+		contents, err := resource(t.Context(), resourceReq)
+		require.NoError(t, err)
+		require.Len(t, contents, 1)
+		checkCounts(t, contents[0].(mcp.TextResourceContents).Text, want)
+		stats, err := tool(t.Context(), makeReq("graph_stats", map[string]any{"format": "json"}))
+		require.NoError(t, err)
+		require.False(t, stats.IsError, "%+v", stats)
+		checkCounts(t, viewResultText(t, stats), want)
+		orientation, err := prompt(t.Context(), mcp.GetPromptRequest{})
+		require.NoError(t, err)
+		require.Contains(t, orientation.Messages[0].Content.(mcp.TextContent).Text,
+			fmt.Sprintf("**%d nodes, %d edges**", want.TotalNodes, want.TotalEdges))
+	})
+
 }
