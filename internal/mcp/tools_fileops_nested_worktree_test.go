@@ -53,10 +53,34 @@ func TestResolveFilePath_WorkspaceRelativeNestedWorktree(t *testing.T) {
 		require.Contains(t, extractTextFromContent(t, result.Content), "feature")
 	})
 
-	t.Run("missing file under both locations still fails", func(t *testing.T) {
+	t.Run("new file in the sibling checkout resolves to that checkout", func(t *testing.T) {
 		abs, _, err := srv.resolveFilePath(ctx, prefix+"/.worktrees/feature/absent.md")
 		require.NoError(t, err)
-		require.Equal(t, filepath.Join(root, ".worktrees", "feature", "absent.md"), abs)
+		require.Equal(t, resolvePath(t, feature)+"/absent.md", resolvePath(t, filepath.Dir(abs))+"/"+filepath.Base(abs))
+	})
+
+	t.Run("move inside the sibling checkout keeps both ends there", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(filepath.Join(feature, "move-src.md"), []byte("move\n"), 0o644))
+		t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
+		req := mcplib.CallToolRequest{}
+		req.Params.Name = "batch_edit"
+		req.Params.Arguments = map[string]any{"edits": []any{map[string]any{
+			"op":          "move_file",
+			"source":      prefix + "/.worktrees/feature/move-src.md",
+			"destination": prefix + "/.worktrees/feature/RENAMED.md",
+		}}}
+		res, err := srv.handleBatchEdit(ctx, req)
+		require.NoError(t, err)
+		require.False(t, res.IsError, "%+v", res.Content)
+		require.FileExists(t, filepath.Join(feature, "RENAMED.md"))
+		require.NoFileExists(t, filepath.Join(feature, "move-src.md"))
+		require.NoDirExists(t, filepath.Join(mainCheckout, ".worktrees"))
+	})
+
+	t.Run("path into the bare clone folder keeps the tracked root", func(t *testing.T) {
+		abs, _, err := srv.resolveFilePath(ctx, prefix+"/stray/README.md")
+		require.NoError(t, err)
+		require.Equal(t, filepath.Join(root, "stray", "README.md"), abs)
 	})
 
 	t.Run("path escaping the tracked root is still refused", func(t *testing.T) {
