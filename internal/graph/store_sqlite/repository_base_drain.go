@@ -70,7 +70,7 @@ func notifyBaseDrainChunk(prefix, phase string, count int) {
 // or failure mid-drain leaves every surviving consumer reference intact and
 // idempotent for the next retry without dropping parked Go calls.
 func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix string) error {
-	return s.DrainUnreferencedBaseRepoRowsGatedContext(ctx, prefix, nil, nil)
+	return s.drainUnreferencedBaseRepoRows(ctx, prefix, nil, nil, false)
 }
 
 // BaseDrainChunkGate admits one drain chunk. It runs before the chunk takes
@@ -83,10 +83,18 @@ type BaseDrainChunkGate func(ctx context.Context) (finish func(changed bool), er
 // SQLite write lock and topology gate.
 type BaseDrainProgress func(phase string, deleted int)
 
-// DrainUnreferencedBaseRepoRowsGatedContext admits each chunk through gate and
-// reports its committed work. A nil gate admits every chunk.
+// DrainUnreferencedBaseRepoRowsGatedContext drains an explicitly confirmed
+// untrack whose repository withdrawal is already durable. It admits each
+// chunk through gate and reports committed work. A nil gate admits every
+// chunk. Background retirement uses DrainUnreferencedBaseRepoRowsContext.
 func (s *Store) DrainUnreferencedBaseRepoRowsGatedContext(
 	ctx context.Context, prefix string, gate BaseDrainChunkGate, progress BaseDrainProgress,
+) error {
+	return s.drainUnreferencedBaseRepoRows(ctx, prefix, gate, progress, true)
+}
+
+func (s *Store) drainUnreferencedBaseRepoRows(
+	ctx context.Context, prefix string, gate BaseDrainChunkGate, progress BaseDrainProgress, confirmedUntrack bool,
 ) error {
 	if prefix == "" || s.viewGen != baseViewGeneration || s.bulkWindowOpen.Load() {
 		return nil
@@ -102,8 +110,7 @@ func (s *Store) DrainUnreferencedBaseRepoRowsGatedContext(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		s.yieldToEditWriters(ctx)
-		if err := s.awaitWALUnderCeiling(ctx, baseViewGeneration, &walEpisode); err != nil {
+		if err := s.prepareBaseDrainChunk(ctx, confirmedUntrack, &walEpisode); err != nil {
 			return err
 		}
 		nextAfter, deleted, stop, err := gatedBaseDrainStep(ctx, gate, func() (string, int, bool, error) {
@@ -130,8 +137,7 @@ func (s *Store) DrainUnreferencedBaseRepoRowsGatedContext(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		s.yieldToEditWriters(ctx)
-		if err := s.awaitWALUnderCeiling(ctx, baseViewGeneration, &walEpisode); err != nil {
+		if err := s.prepareBaseDrainChunk(ctx, confirmedUntrack, &walEpisode); err != nil {
 			return err
 		}
 		nextAfter, deleted, stop, err := gatedBaseDrainStep(ctx, gate, func() (string, int, bool, error) {
@@ -152,6 +158,39 @@ func (s *Store) DrainUnreferencedBaseRepoRowsGatedContext(
 		afterID = nextAfter
 	}
 	return nil
+}
+
+// prepareBaseDrainChunk holds no gate. A confirmed withdrawal yields to one
+// real queued writer after the WAL wait and before reach admission. A broad
+// announcement can span many transactions, so waiting for it to clear at
+// each boundary can repeatedly delay this explicitly requested cleanup.
+func (s *Store) prepareBaseDrainChunk(ctx context.Context, confirmedUntrack bool, episode *retirementWALEpisode) error {
+	if !confirmedUntrack {
+		s.yieldToEditWriters(ctx)
+		return s.awaitWALUnderCeiling(ctx, baseViewGeneration, episode)
+	}
+	if err := s.awaitWALUnderCeiling(ctx, baseViewGeneration, episode); err != nil {
+		return err
+	}
+	s.yieldConfirmedUntrackToQueuedWriter(ctx)
+	return ctx.Err()
+}
+
+func (s *Store) yieldConfirmedUntrackToQueuedWriter(ctx context.Context) {
+	if ctx.Err() != nil || s.coreless() {
+		return
+	}
+	grants := s.writeMu.queuedForegroundGrants.Load()
+	waiting := func() bool {
+		return s.writeMu.waiting() > 0 && s.writeMu.queuedForegroundGrants.Load() == grants
+	}
+	if !waiting() {
+		return
+	}
+	s.walReclaim.cycle.retirementEditYields.Add(1)
+	if !yieldToEditWritersWhile(ctx, waiting, retirementEditYieldMax) {
+		s.walReclaim.cycle.retirementEditYieldTimeouts.Add(1)
+	}
 }
 
 // BaseRepoRowsDrainableContext reports whether DrainUnreferencedBaseRepoRows*

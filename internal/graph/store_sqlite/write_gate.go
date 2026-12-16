@@ -21,6 +21,9 @@ type sqliteWriteGate struct {
 	// stage) watches it and yields as soon as a writer queues.
 	waiters        atomic.Int32
 	reclaimWaiters atomic.Int32 // maintenance queues are not foreground writer demand
+	// queuedForegroundGrants advances only when a parked foreground writer
+	// takes the token and still owns a live context.
+	queuedForegroundGrants atomic.Uint64
 	// holder is the current hold, recorded only while the hold watchdog runs.
 	holder atomic.Pointer[holdRecord]
 	// onRelease runs at every Unlock while the gate is still held (the
@@ -141,6 +144,9 @@ func (g *sqliteWriteGate) lockContext(ctx context.Context, foreground bool) erro
 		}
 		g.holder.Store(newHoldRecord())
 		g.attributeHold(owner)
+		if foreground {
+			g.queuedForegroundGrants.Add(1)
+		}
 		return nil
 	}
 }
