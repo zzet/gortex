@@ -1523,7 +1523,7 @@ func (l *CheckoutLifecycle) applyUntrack(
 	if preview.Incarnation != "" && checkout.Incarnation != preview.Incarnation {
 		return out, fmt.Errorf(
 			"%w: checkout %s was re-keyed between the preview and the confirm; preview the untrack again",
-			store_sqlite.ErrCatalogStaleGuard, preview.Prefix)
+			store_sqlite.ErrCatalogStaleGuard, untrackTargetLabel(preview.Prefix, &checkout))
 	}
 
 	if preview.Plan == UntrackPlanAlreadyAutomatic || preview.Plan == UntrackPlanDemote && automaticUntrackTarget(checkout) {
@@ -1621,6 +1621,9 @@ func (l *CheckoutLifecycle) applyUntrack(
 		return out, fmt.Errorf("indexer: unsupported untrack plan %q", preview.Plan)
 	}
 
+	if preview.Prefix == "" {
+		return out, nil
+	}
 	// Do not let the no-binding fallback bypass a still-owned cleanup lane.
 	// Prefix/owner reuse remains fenced through the enclosing saga journal
 	// and any demotion transition, not merely through graph-row deletion.
@@ -1801,7 +1804,7 @@ func demotableNow(
 		return nil
 	}
 	blockers = append(blockers, "preview the untrack again to see what it would do now")
-	return fmt.Errorf("%w: %s: %s", ErrUntrackBlocked, prefix, strings.Join(blockers, "; "))
+	return fmt.Errorf("%w: %s: %s", ErrUntrackBlocked, untrackTargetLabel(prefix, &checkout), strings.Join(blockers, "; "))
 }
 
 // --- reload -------------------------------------------------------------
