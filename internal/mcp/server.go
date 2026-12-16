@@ -465,6 +465,23 @@ type Server struct {
 	// regress unnoticed.
 	mutationPreCommitHook func(*mutationCommitRecord)
 
+	// mutationPostPrepareHook is a fault-injection seam, nil in production. It
+	// fires immediately after prepareCheckoutMutation returns and before the
+	// post-Prepare before-image guard and disk write, allowing tests to inject
+	// concurrent writes or git checkout motion inside the Prepare window.
+	mutationPostPrepareHook func(*mutationCommitRecord)
+
+	// physicalSymbolAfterPreverify is a fault-injection seam, nil in production.
+	// It fires in prepareByteEditAuthority immediately after preverifyPhysicalEditSymbol
+	// returns and before BeginCheckoutPhysicalMutation acquires cycleMu, allowing
+	// tests to mutate target bytes or checkout root evidence in that window.
+	physicalSymbolAfterPreverify func()
+
+	// physicalSymbolCacheHit is an observation seam, nil in production. It fires
+	// in handleEditSymbol when a pre-verified physical symbol span matches under
+	// the held path mutation lock.
+	physicalSymbolCacheHit func()
+
 	// outputPreWriteHook is a fault-injection seam, nil in production. It
 	// fires in writeOutputFile between the output tool's admission check and
 	// the write, the window in which a parent directory can be swapped for a
