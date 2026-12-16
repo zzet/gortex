@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"time"
 
@@ -196,6 +197,7 @@ func doctorAgentProbes(home string) []agentProbe {
 				install: doctorAgentInstall{
 					ConfigPath: state.ConfigPath, ConfigPresent: state.ConfigPresent,
 					MCPServer: state.MCPServer, Hooks: state.Hooks,
+					HookSources:      claudeHookSources(home),
 					InstructionsPath: state.InstructionsPath, InstructionsWired: state.InstructionsWired,
 				},
 				// Deny-posture installs never expect PostToolUse context
@@ -203,6 +205,7 @@ func doctorAgentProbes(home string) []agentProbe {
 				// flag keeps Diagnose from warning on that steady state.
 				postToolUseDeny:    state.PostToolUseDenyPosture,
 				stopDiagnosticsEnv: stopDiagnosticsEnv,
+				stopScopeSources:   claudeStopScopeSources(home),
 				adoption:           doctor.ScanClaudeSessions(doctor.ClaudeHome(), since, 10),
 			}, activity, now)
 		}},
@@ -331,6 +334,30 @@ func codexHookSources(state codex.InstallState) []doctorHookSource {
 	return out
 }
 
+// claudeHookSources lowers the user and current-project settings files into
+// the renderer's shape. Claude Code merges both scopes, so an event declared
+// in each (e.g. Stop installed by both `gortex install` and `gortex init`) runs
+// twice.
+func claudeHookSources(home string) []doctorHookSource {
+	root, _ := os.Getwd()
+	var out []doctorHookSource
+	for _, src := range claudecode.HookSources(home, root) {
+		out = append(out, doctorHookSource{Path: src.Path, Hooks: src.Hooks, Total: src.Total})
+	}
+	return out
+}
+
+// claudeStopScopeSources returns the settings files declaring a live Gortex
+// Stop hook when both the user and the current project scope do, else nil.
+func claudeStopScopeSources(home string) []string {
+	root, _ := os.Getwd()
+	user, project := claudecode.StopScopes(home, root)
+	if len(user) == 0 || len(project) == 0 {
+		return nil
+	}
+	return append(user, project...)
+}
+
 // duplicateHookDeclarations reports the lifecycle events declared in more than
 // one hook file, and the files that declare them.
 //
@@ -370,6 +397,7 @@ type agentRuntimeInput struct {
 	install             doctorAgentInstall
 	postToolUseDeny     bool
 	stopDiagnosticsEnv  *string
+	stopScopeSources    []string
 	requiresTrust       bool
 	trustRemedy         string
 	hooksDisabledRemedy string
@@ -386,6 +414,12 @@ func buildAgentRuntime(in agentRuntimeInput, activity hooks.EffectivenessSummary
 		for i := range in.install.HookSources {
 			in.install.HookSources[i].Path = doctorPath(in.install.HookSources[i].Path)
 		}
+		// A fresh slice: the caller's sources stay as built.
+		redacted := make([]string, len(in.stopScopeSources))
+		for i, p := range in.stopScopeSources {
+			redacted[i] = doctorPath(p)
+		}
+		in.stopScopeSources = redacted
 	}
 	out := doctorAgentRuntime{
 		Agent:      in.agent,
@@ -395,6 +429,10 @@ func buildAgentRuntime(in agentRuntimeInput, activity hooks.EffectivenessSummary
 		Adoption:   in.adoption,
 	}
 	duplicateEvents, duplicateFiles := duplicateHookDeclarations(in.install.HookSources)
+	if in.agent == hooks.AgentClaudeCode {
+		// Claude Code gets the Stop-specific check instead.
+		duplicateEvents, duplicateFiles = nil, nil
+	}
 	stopDiagnosticsOff := hooks.StopDiagnosticsDisabled()
 	if in.stopDiagnosticsEnv != nil {
 		stopDiagnosticsOff = hooks.IsStopDiagnosticsOff(*in.stopDiagnosticsEnv)
@@ -411,6 +449,7 @@ func buildAgentRuntime(in agentRuntimeInput, activity hooks.EffectivenessSummary
 		HooksMissingRemedy:     in.hooksMissingRemedy,
 		DuplicateHookEvents:    duplicateEvents,
 		DuplicateHookSources:   duplicateFiles,
+		StopHookSources:        in.stopScopeSources,
 		InstructionsPath:       in.install.InstructionsPath,
 		InstructionsWired:      in.install.InstructionsWired,
 		InstructionsShadowed:   in.install.ShadowedBy,
