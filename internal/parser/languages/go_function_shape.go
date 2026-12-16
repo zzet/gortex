@@ -283,15 +283,12 @@ func emitGoReceiverNode(ownerID string, defNode *sitter.Node, src []byte, filePa
 	if list == nil {
 		return "", ""
 	}
+	_, typeText := goReceiver(list, src)
+	typeName := canonicalizeGoTypeRef(typeText)
 	for i, _nc := 0, int(list.NamedChildCount()); i < _nc; i++ {
 		decl := list.NamedChild(i)
 		if decl == nil {
 			continue
-		}
-		typeNode := decl.ChildByFieldName("type")
-		typeName := ""
-		if typeNode != nil {
-			typeName = canonicalizeGoTypeRef(typeNode.Content(src))
 		}
 		for j, _nc := 0, int(decl.NamedChildCount()); j < _nc; j++ {
 			c := decl.NamedChild(j)
