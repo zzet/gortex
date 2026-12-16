@@ -119,7 +119,15 @@ func (l *CheckoutLifecycle) resolveDestructiveTarget(ctx context.Context, pathOr
 	}
 	if meta := l.mi.GetMetadata(pathOrPrefix); meta != nil {
 		checkout, err := l.checkoutForPrefix(ctx, pathOrPrefix)
-		return destructiveTarget{prefix: pathOrPrefix, checkout: checkout}, err
+		if err != nil {
+			return destructiveTarget{}, err
+		}
+		if checkout != nil && !matchesCheckoutRoot(meta.RootPath, checkout.RootPath) {
+			return destructiveTarget{}, fmt.Errorf(
+				"%w: %s: prefix %q is held live by %s",
+				ErrUntrackBlocked, pathOrPrefix, pathOrPrefix, meta.RootPath)
+		}
+		return destructiveTarget{prefix: pathOrPrefix, checkout: checkout}, nil
 	}
 	if l.catalog != nil {
 		graph, ok, err := l.catalog.GetDedicatedGraph(ctx, GraphIDFor(pathOrPrefix))

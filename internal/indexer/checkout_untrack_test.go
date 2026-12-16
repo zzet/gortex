@@ -411,6 +411,20 @@ func TestPreviewTargetsDeeperUncatalogedLiveRepoOverCatalogedAncestor(t *testing
 	assert.Equal(t, UntrackPlanEvict, forgetPreview.Plan)
 	assert.Equal(t, "notes-live", forgetPreview.Prefix)
 	assert.Empty(t, forgetPreview.CheckoutID)
+
+	// Passing the bare prefix for an uncataloged live repo (no checkout row)
+	// must continue to resolve to that prefix.
+	untrackByPrefix, err := f.lc.PreviewUntrack(ctx, "notes-live")
+	require.NoError(t, err)
+	assert.Equal(t, UntrackPlanEvict, untrackByPrefix.Plan)
+	assert.Equal(t, "notes-live", untrackByPrefix.Prefix)
+	assert.Empty(t, untrackByPrefix.CheckoutID)
+
+	forgetByPrefix, err := f.lc.PreviewForget(ctx, "notes-live")
+	require.NoError(t, err)
+	assert.Equal(t, UntrackPlanEvict, forgetByPrefix.Plan)
+	assert.Equal(t, "notes-live", forgetByPrefix.Prefix)
+	assert.Empty(t, forgetByPrefix.CheckoutID)
 }
 
 func TestPreviewUntrackUnmountedSymlinkAliasResolvesCatalogCheckout(t *testing.T) {
@@ -524,6 +538,10 @@ func TestPreviewFailsClosedOnLiveAndCatalogPrefixMismatch(t *testing.T) {
 		_, err = f.lc.PreviewUntrack(ctx, rootA)
 		require.ErrorIs(t, err, ErrUntrackBlocked)
 		_, err = f.lc.PreviewForget(ctx, rootA)
+		require.ErrorIs(t, err, ErrUntrackBlocked)
+		_, err = f.lc.PreviewUntrack(ctx, "shared-prefix")
+		require.ErrorIs(t, err, ErrUntrackBlocked)
+		_, err = f.lc.PreviewForget(ctx, "shared-prefix")
 		require.ErrorIs(t, err, ErrUntrackBlocked)
 		metaB := f.mi.GetMetadata("shared-prefix")
 		require.NotNil(t, metaB)
