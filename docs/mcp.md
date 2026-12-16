@@ -44,7 +44,7 @@ Repository-local `.gortex.yaml` files cannot enable this machine-level permissio
 
 With the opt-in, daemon-unavailable launches—including `gortex mcp --index ...`—use a private temporary SQLite store that is removed on exit and rebuild the tree on every launch. `gortex mcp --proxy` never uses the embedded server, even with the opt-in. If the embedded server cannot be prepared, `gortex mcp` writes the reason to stderr and answers the host as it does without the opt-in.
 
-By default, an explicit `--index` stores the embedded notebook in the repository's `.gortex/` directory. Use `gortex mcp --index /path/to/repo --private-notebook` to keep the same index root and use the persistent user notebook cache instead. The daemon and embedded sessions with an inferred root also use this cache. Notes saved there for one checkout can appear in sessions for other checkouts. The flag does not enable embedded mode or move existing entries.
+By default, an explicit `--index` stores the embedded notebook in the repository's `.gortex/` directory. Use `gortex mcp --index /path/to/repo --private-notebook` to keep the same index root and use the persistent user notebook cache instead. The daemon and embedded sessions with an inferred root also use this cache. Notebook entries saved there for one checkout can appear in sessions for other checkouts. The flag does not enable embedded mode or move existing entries.
 
 The embedded server is an agent session like any other MCP client: its working directory is the launch directory when that lies inside the indexed tree, caller-named paths stay confined to the indexed repository, and out-of-repository writes or `track_repository force` are refused. Use the `gortex` CLI against a running daemon for those.
 
