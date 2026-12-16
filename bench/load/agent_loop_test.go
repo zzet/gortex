@@ -324,8 +324,29 @@ func TestAgentLoopExactProjectionAndCappedDiff(t *testing.T) {
 		t.Fatalf("exact projected source rejected: %s", got)
 	}
 	pending := map[string]any{"id": row["id"], "freshness": fresh, "complete": false, "source_state": "pending", "source_reason": "external_write"}
-	if got, _ := a.assess("read.source", 1, loopReply(t, pending)); got != "publication_pending" {
-		t.Fatalf("ID-only external write response with a projection receipt scored as %s", got)
+	for _, exact := range []bool{true, false} {
+		fallback := ""
+		want := "wrong_view"
+		if !exact {
+			fallback, want = "source_body_pending", "publication_pending"
+		}
+		pendingFresh := map[string]any{
+			"requested_view": "auto", "actual_view": "worktree:linked",
+			"exact": exact, "fallback_reason": fallback, "graph_freshness": "pending", "checkout_id": "linked",
+		}
+		pending["freshness"] = pendingFresh
+		var pendingEnvelope map[string]any
+		if err := json.Unmarshal(loopReply(t, pending), &pendingEnvelope); err != nil {
+			t.Fatal(err)
+		}
+		pendingEnvelope["_meta"] = map[string]any{"freshness": pendingFresh}
+		raw, err := json.Marshal(pendingEnvelope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := a.assess("read.source", 1, raw); got != want {
+			t.Fatalf("exact=%t: pending source response scored as %s, want %s", exact, got, want)
+		}
 	}
 	fresh["readback_exact"] = false
 	if got, _ := a.assess("read.source", 1, loopReply(t, row)); got != "publication_pending" {
