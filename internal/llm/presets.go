@@ -175,7 +175,7 @@ var gatewayPresets = map[string]CustomProvider{
 	// passed to the model as is, so the schema goes in the prompt.
 	"notholy": {
 		BaseURL:         "https://api.notholy.com/v1",
-		Model:           "notholy-vector",
+		Model:           "notholy-vector-1214",
 		APIKeyEnv:       "NOTHOLY_API_KEY",
 		SchemaMode:      "prompt",
 		PromptProfile:   "frontier",
