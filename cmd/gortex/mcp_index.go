@@ -17,10 +17,7 @@ type embeddedIndexPlan struct {
 	// a directory the user never asked us to index is worse than no
 	// graph, because it silently answers with the wrong corpus.
 	Index string
-	// Notebook is the notebook store root. Repo-local (so entries travel
-	// with the repo and surface in PR reviews) only when the index root
-	// was the user's explicit choice; otherwise the machine-global cache,
-	// the same location the daemon uses.
+	// Inferred roots and --private-notebook keep the notebook outside the checkout.
 	Notebook string
 	// Inferred is true when Index was guessed from the launch cwd rather
 	// than passed as --index.
@@ -67,6 +64,9 @@ func resolveEmbeddedIndex(flagIndex, cwd string, global *config.GlobalConfig) em
 
 	if flagIndex != "" {
 		root := pathkey.CanonicalExistingRoot(flagIndex)
+		if mcpPrivateNotebook {
+			return embeddedIndexPlan{Index: root, Notebook: cacheNotebook}
+		}
 		return embeddedIndexPlan{Index: root, Notebook: root}
 	}
 	if cwd == "" {
