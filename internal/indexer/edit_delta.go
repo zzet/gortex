@@ -98,6 +98,10 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 	var reenter func(context.Context, bool) (context.Context, error)
 	var leave func()
 	req.PrePublish = func(ctx context.Context, generation int64) error {
+		if watcher, _ := ctx.Value(treeMoveCommitKey{}).(*backgroundLaneYield); watcher != nil &&
+			req.captureControlAbsences != nil {
+			req.captureControlAbsences(ctx)
+		}
 		if req.prePublishBarrier != nil {
 			req.prePublishBarrier()
 		}

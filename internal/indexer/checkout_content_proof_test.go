@@ -309,15 +309,23 @@ func TestASaveAfterTheParseIsPublishedAsTheBuildsSample(t *testing.T) {
 // is provable, while a deletion must still prevent the sampled publication.
 func TestWatcherMotionAfterDirtyBuildCaptureUsesPublicationFence(t *testing.T) {
 	requireTrustedChangeStampsUpFront(t)
-	for _, deleting := range []bool{false, true} {
-		name := "coherent save"
-		if deleting {
-			name = "observed delete"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, scenario := range []struct {
+		name     string
+		atomic   bool
+		deleting bool
+		control  bool
+	}{
+		{name: "coherent save"},
+		{name: "same-directory atomic replacement", atomic: true},
+		{name: "observed delete", deleting: true},
+		{name: "ignore control appears after atomic replacement", atomic: true, control: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
 			f := newCoordinatorFixture(t)
 			builder := builderNewBuilder(f.store)
 			builder.SetContractCoreRuntime(ContractCoreRuntimeHooks{})
+			core, logs := observer.New(zap.InfoLevel)
+			builder.Logger = zap.New(core)
 			gate := NewViewBuildGate()
 			gate.Open()
 			cycles := &motionFixtureCycles{}
@@ -334,13 +342,26 @@ func TestWatcherMotionAfterDirtyBuildCaptureUsesPublicationFence(t *testing.T) {
 					}
 					sample, _, _ := c.sampler.LatestSampleSince(edited)
 					var err error
-					if deleting {
+					const latest = "package fixture\nfunc LatestHelper() {}\n"
+					switch {
+					case scenario.deleting:
 						err = os.Remove(helper)
-					} else {
-						err = os.WriteFile(helper, []byte("package fixture\nfunc LatestHelper() {}\n"), 0o644)
+					case scenario.atomic:
+						tmp := helper + ".save"
+						err = os.WriteFile(tmp, []byte(latest), 0o644)
+						if err == nil {
+							err = os.Rename(tmp, helper)
+						}
+					default:
+						err = os.WriteFile(helper, []byte(latest), 0o644)
 					}
 					if err != nil {
 						t.Errorf("change captured input: %v", err)
+					}
+					if scenario.control {
+						if err := os.WriteFile(filepath.Join(f.worktree, ".gortexignore"), []byte("# new control input\n"), 0o644); err != nil {
+							t.Errorf("create ignore control: %v", err)
+						}
 					}
 					// Deliver an unrelated notification and then the observed
 					// save/delete, before the existing publication fence.
@@ -379,7 +400,7 @@ func TestWatcherMotionAfterDirtyBuildCaptureUsesPublicationFence(t *testing.T) {
 			node := func(id int64, symbol string) bool {
 				return f.store.AtGeneration(id).GetNode(builderRepoPrefix+"/helper.go::"+symbol) != nil
 			}
-			if !deleting && !node(latest, "LatestHelper") {
+			if !scenario.deleting && !node(latest, "LatestHelper") {
 				t.Fatalf("final generation %d lacks the newest helper bytes", latest)
 			}
 
@@ -399,7 +420,13 @@ func TestWatcherMotionAfterDirtyBuildCaptureUsesPublicationFence(t *testing.T) {
 					}
 				}
 			}
-			if deleting {
+			if scenario.control {
+				if sampled != 0 || restarts != 0 {
+					t.Fatalf("new ignore control must refute the captured payload at the fence: sample generation %d, watcher restarts %d", sampled, restarts)
+				}
+				return
+			}
+			if scenario.deleting {
 				if sampled != 0 || node(latest, "CapturedHelper") {
 					t.Fatalf("publication retained the deleted helper: sample generation %d, final generation %d", sampled, latest)
 				}
@@ -410,6 +437,19 @@ func TestWatcherMotionAfterDirtyBuildCaptureUsesPublicationFence(t *testing.T) {
 			}
 			if sampled == 0 || sampled == latest || !node(sampled, "CapturedHelper") || node(sampled, "LatestHelper") || restarts != 0 {
 				t.Fatalf("watcher hints discarded a coherent payload: sample generation %d, final generation %d, %d motion restarts, cycles %+v", sampled, latest, restarts, outcomes)
+			}
+			if scenario.atomic {
+				proofs := logs.FilterMessage("indexer: working-tree inputs confirmed by read set").
+					FilterField(zap.Int64("generation", sampled)).All()
+				if len(proofs) == 0 {
+					t.Fatalf("atomic replacement published generation %d without a content proof", sampled)
+				}
+				fields := proofs[0].ContextMap()
+				content, _ := fields["content_proven"].(int64)
+				absence, _ := fields["control_absences_confirmed"].(int64)
+				if content <= 0 || absence <= 0 {
+					t.Fatalf("atomic replacement did not exercise captured file and absence proofs: %+v", fields)
+				}
 			}
 		})
 	}
