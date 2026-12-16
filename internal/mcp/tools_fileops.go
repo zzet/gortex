@@ -26,6 +26,7 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/secretredact"
 	"github.com/zzet/gortex/internal/tokens"
 )
 
@@ -1525,6 +1526,19 @@ func (s *Server) attachFileDependents(ctx context.Context, result map[string]any
 	}
 }
 
+// maxReadFileWholeFileRedactionBytes bounds whole-file secret redaction on
+// windowed read_file calls so multi-MB lockfiles or state files fall back to
+// per-window redaction instead of rescanning the entire file on every page.
+var maxReadFileWholeFileRedactionBytes int64 = 1 << 20
+
+func readFileWholeFileRedactionLimit() int64 {
+	limit := maxReadFileWholeFileRedactionBytes
+	if maxConfigRedactionFileSize > 0 && (limit <= 0 || maxConfigRedactionFileSize < limit) {
+		limit = maxConfigRedactionFileSize
+	}
+	return limit
+}
+
 // windowFileLines slices content to the 1-based line window [offset,
 // offset+limit). offset <= 0 starts at line 1; limit <= 0 reads to EOF.
 // Returns the windowed bytes, whether a window was applied, and the
@@ -1930,10 +1944,13 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// the file's lines. This is the bounded-read path for large files — the
 	// salience/compress transforms below reshape a whole body, whereas a
 	// window is a plain "lines M..N" cut the caller asked for explicitly.
+	rawFull := content
+	windowOffset := req.GetInt("offset", 0)
+	windowLimit := req.GetInt("limit", 0)
 	windowed := false
 	var winStart, winEnd, winTotal int
-	if offset := req.GetInt("offset", 0); offset > 0 || req.GetInt("limit", 0) > 0 {
-		content, windowed, winStart, winEnd, winTotal = windowFileLines(content, offset, req.GetInt("limit", 0))
+	if windowOffset > 0 || windowLimit > 0 {
+		content, windowed, winStart, winEnd, winTotal = windowFileLines(content, windowOffset, windowLimit)
 	}
 
 	isBinary := looksBinary(content)
@@ -2025,8 +2042,34 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// Withhold secret-shaped values from config / data-leaf files unless the
 	// caller explicitly opts out. Keys stay readable; only secret-shaped values
 	// are replaced.
-	if !granted && !isBinary {
-		if red, did := s.maybeRedactConfigLeaf(language, relPath, allowSecrets, string(content)); did {
+	//
+	// For windowed reads within the whole-file redaction size bound (and whose
+	// full buffer is non-binary and may carry multi-line secret context), redact
+	// on the full buffer first so context above the window (e.g. a Kubernetes
+	// `kind: Secret` header, a PEM BEGIN marker, or a multi-line YAML/JSON
+	// credential key) still applies, then slice the exact same line window.
+	// Ordinary source and config files without multi-line markers stay on the
+	// per-window path with zero full-file string copy or regex scan. Binary
+	// detection (isBinary) stays per-window, so a text window after an early NUL
+	// byte still falls back to per-window redaction instead of being skipped,
+	// and multi-MB files stay O(window) instead of rescanning every page.
+	//
+	// !allowSecrets and redactConfigSecretsEnabled are intentional short-circuits
+	// before scanning or copying rawFull (maybeRedactConfigLeaf enforces both too).
+	if !granted && !isBinary && !allowSecrets && s.redactConfigSecretsEnabled(relPath) {
+		configLeaf := isConfigLeafContent(language, relPath, "")
+		if windowed && !bodiesElided && !salienceTruncated &&
+			int64(len(rawFull)) <= readFileWholeFileRedactionLimit() &&
+			!looksBinary(rawFull) &&
+			secretredact.NeedsWholeFileRedaction(relPath, rawFull, configLeaf) {
+			if redFull, did := s.maybeRedactConfigLeaf(language, relPath, allowSecrets, string(rawFull)); did {
+				redWin, _, _, _, _ := windowFileLines([]byte(redFull), windowOffset, windowLimit)
+				if !bytes.Equal(redWin, content) {
+					content = redWin
+					secretsRedacted = true
+				}
+			}
+		} else if red, did := s.maybeRedactConfigLeaf(language, relPath, allowSecrets, string(content)); did {
 			content = []byte(red)
 			secretsRedacted = true
 		}
