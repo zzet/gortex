@@ -323,7 +323,7 @@ func (s *Server) registerEnhancementTools() {
 			mcp.WithNumber("max_symbols", mcp.Description("Max symbols to include (default: 5)")),
 			mcp.WithString("format", mcp.Description("Output format: markdown (default) or json")),
 			mcp.WithNumber("token_budget", mcp.Description("Approximate token budget for output (default: 2000, max: 8000)")),
-			withSmartContextPackParams(),
+			withSmartContextPackParams(exportContextResultNote),
 			withScopeParams("repo", "project", "ref", "workspace", "scope"),
 		),
 		s.handleExportContext,
@@ -6500,3 +6500,8 @@ func (s *Server) enrichmentTargets(ctx context.Context, scope string) map[string
 	}
 	return s.collectRepoRoots(scope)
 }
+
+// exportContextResultNote qualifies the forwarded smart_context options whose
+// effect is a result field: export_context renders Markdown by default, so
+// those fields appear only with format: json.
+const exportContextResultNote = " These fields appear only with format: json."
