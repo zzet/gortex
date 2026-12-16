@@ -185,6 +185,9 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 		if !pathContainedIn(abs, root) {
 			return "", "", fmt.Errorf("%w: %q resolves to %q, outside repo root %q", errPathEscape, rawPath, abs, root)
 		}
+		if literal, ok := sessionRelativeExisting(ctx, rawPath, abs); ok {
+			return literal, s.repoRelative(literal), nil
+		}
 		// Re-root the write into the linked worktree the file belongs
 		// to when the resolved root is a main checkout that shares its
 		// index identity with one. relPath stays the repo-prefixed form
@@ -215,6 +218,30 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 	}
 
 	return "", "", fmt.Errorf("%w: no indexer is attached and path %q is not absolute", errPathUnresolved, rawPath)
+}
+
+// sessionRelativeExisting reads a repo-prefixed path as relative to the
+// session directory when the tracked root does not hold it. A bare clone's
+// tracked root is one checkout (for example web/.worktrees/main), so
+// "web/.worktrees/feature/README.md" typed from the workspace names the
+// feature checkout, not main/.worktrees/feature/README.md. Only an existing
+// file qualifies; the caller's confinement guard still applies.
+func sessionRelativeExisting(ctx context.Context, rawPath, rootJoined string) (string, bool) {
+	cwd := SessionCWDFromContext(ctx)
+	if cwd == "" {
+		return "", false
+	}
+	if _, err := os.Lstat(rootJoined); !errors.Is(err, os.ErrNotExist) {
+		return "", false
+	}
+	literal := filepath.Clean(filepath.Join(cwd, rawPath))
+	if !pathContainedIn(literal, cwd) {
+		return "", false
+	}
+	if _, err := os.Stat(literal); err != nil {
+		return "", false
+	}
+	return literal, true
 }
 
 // matchedRepoPrefix returns the longest repo prefix that prefixes rawPath
