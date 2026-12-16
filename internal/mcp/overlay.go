@@ -448,6 +448,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				probe()
 			}
 		}
+		if view != nil && len(view.pendingGraphProjectionKeys) > 0 {
+			ctx = withRequestProjectionFacts(ctx)
+		}
 		res, hErr := s.invokeAcknowledgedLeaf(ctx, req, h)
 		// A refusal carries no answer to tear, so it stands. Audited reads
 		// with a projection allowance are checked later, once their own
@@ -485,6 +488,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// exact:false + a fallback_reason to a caller that had asked never to
 		// receive one. See refuseWithdrawnExactness.
 		if hErr == nil {
+			s.markWorktreeRouteBehind(ctx, req.Params.Name, view)
 			if refused := s.refuseWithdrawnExactness(req.Params.Name, requireExactView, view); refused != nil {
 				noteFreshSymbolWithdrawal(ctx, view, res)
 				// A late refusal is still a call that RAN, unlike every other
