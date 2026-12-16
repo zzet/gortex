@@ -12,6 +12,8 @@ const (
 	GrepPatternSymbol
 )
 
+const minGrepSymbolLen = 3
+
 // symbolShaped matches a single identifier-shaped token. Dots and slashes are
 // permitted so qualified names like "pkg.Handler" or "pkg/Type" still qualify.
 var symbolShaped = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*([./][A-Za-z_][A-Za-z0-9_]*)*$`)
@@ -20,7 +22,7 @@ var symbolShaped = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*([./][A-Za-z_][A-Z
 // search_symbols probe. Non-symbol patterns (regex metachars, quoted strings,
 // numeric literals, multi-word prose, too short) fall through to vanilla Grep.
 func classifyGrepPattern(pattern string) GrepPatternClass {
-	if len(pattern) <= 2 {
+	if len(pattern) < minGrepSymbolLen {
 		return GrepPatternSkip
 	}
 	if !symbolShaped.MatchString(pattern) {

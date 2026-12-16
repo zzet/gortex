@@ -761,7 +761,7 @@ func (lookup *hookRepoLookup) enrichGrep(toolInput map[string]any, cwd string, m
 	scope, _ := toolInput["path"].(string)
 	root := lookup.worktreeRemedyRoot(cwd, scope)
 	if verdict == searchScopeIndexed && mode != ModeEnrich {
-		reason := formatTrackedSearchDeny("Grep", pattern)
+		const advice = "[Gortex] Grep allowed. For indexed source, `search` supports text and symbol lookups.\n"
 		if root != "" {
 			return enrichResult{
 				deny:        true,
@@ -881,7 +881,7 @@ const maxAlternationProbes = 5
 // probeSymbolPattern handles both native Grep and shell searches. A
 // search that yields no symbol evidence has nothing to add in enrich mode.
 func (mode Mode) probeSymbolPattern(tool, pattern, scope string) enrichResult {
-	if len(pattern) <= 2 {
+	if len(pattern) < minGrepSymbolLen {
 		return enrichResult{}
 	}
 	segments := splitAlternation(pattern)
@@ -893,7 +893,7 @@ func (mode Mode) probeSymbolPattern(tool, pattern, scope string) enrichResult {
 		// to probe and bound daemon round trips without copying the list.
 		probes := segments[:0]
 		for _, s := range segments {
-			if len(s) > 2 {
+			if len(s) >= minGrepSymbolLen {
 				probes = append(probes, s)
 				if len(probes) == maxAlternationProbes {
 					break
@@ -916,16 +916,16 @@ func (mode Mode) probeSymbolPattern(tool, pattern, scope string) enrichResult {
 		}
 	}
 
-	if mode == ModeEnrich {
-		if evidence := grepHitEvidence(hits); evidence != "" {
-			return enrichResult{context: "[Gortex] Matching indexed symbols:\n" + evidence}
-		}
-		return enrichResult{}
-	}
 	if len(hits) == 0 {
+		if mode == ModeEnrich {
+			return enrichResult{}
+		}
 		return enrichResult{context: defaultGrepGuidance()}
 	}
-	return enrichResult{deny: true, reason: formatGrepDeny(pattern, hits)}
+	if mode == ModeEnrich {
+		return enrichResult{context: grepHitAdvisory(grepHitEvidence(hits))}
+	}
+	return formatGrepDeny(pattern, hits)
 }
 
 func probeSinglePattern(tool, pattern, scope string) []grepSymbolHit {
@@ -1007,6 +1007,13 @@ func defaultGrepGuidance() string {
 	return b.String()
 }
 
+func grepHitAdvisory(evidence string) string {
+	if evidence == "" {
+		return ""
+	}
+	return "[Gortex] Search allowed. Matching indexed symbols:\n" + evidence
+}
+
 func formatGrepDeny(pattern string, hits []grepSymbolHit) enrichResult {
 	evidence := grepHitEvidence(hits)
 	var b strings.Builder
@@ -1020,7 +1027,7 @@ func formatGrepDeny(pattern string, hits []grepSymbolHit) enrichResult {
 	return enrichResult{
 		deny:        true,
 		reason:      b.String(),
-		onDowngrade: "[Gortex] Search allowed. Matching indexed symbols:\n" + evidence,
+		onDowngrade: grepHitAdvisory(evidence),
 	}
 }
 

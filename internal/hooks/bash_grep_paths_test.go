@@ -134,6 +134,23 @@ func TestOMPVirtualSearchScopes(t *testing.T) {
 	}
 }
 
+func TestShellSearchSkipsShortIdentifiers(t *testing.T) {
+	rec := stubProbe(t, []grepSymbolHit{{Name: "Parse", FilePath: "parser.go", Line: 7}}, nil)
+	for _, mode := range []Mode{ModeDeny, ModeEnrich} {
+		rec.calls = nil
+		for _, pattern := range []string{"DB", "ID"} {
+			got := mode.enrichBashWithProbe(map[string]any{"command": "rg " + pattern}, trackedFixtureRoot, queryFileIndexScope)
+			if got != (enrichResult{}) || len(rec.calls) != 0 {
+				t.Fatalf("%s: %q got %+v, probes %v", mode, pattern, got, rec.calls)
+			}
+		}
+		mode.enrichBashWithProbe(map[string]any{"command": `rg 'DB|Parse|ID'`}, trackedFixtureRoot, queryFileIndexScope)
+		if len(rec.calls) != 1 || rec.calls[0] != "Parse" {
+			t.Fatalf("%s: expected only Parse to be probed, got %v", mode, rec.calls)
+		}
+	}
+}
+
 func TestEnrichSearchOnlyReportsSymbolEvidence(t *testing.T) {
 	stubTrackedRepos(t, trackedFixtureRoot)
 	stubTrackedScope(t, true)
