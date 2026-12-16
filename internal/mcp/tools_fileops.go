@@ -1930,10 +1930,13 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// the file's lines. This is the bounded-read path for large files — the
 	// salience/compress transforms below reshape a whole body, whereas a
 	// window is a plain "lines M..N" cut the caller asked for explicitly.
+	origHasTrailingNewline := bytes.HasSuffix(content, []byte("\n"))
+	requestedOffset := req.GetInt("offset", 0)
+	requestedLimit := req.GetInt("limit", 0)
 	windowed := false
 	var winStart, winEnd, winTotal int
-	if offset := req.GetInt("offset", 0); offset > 0 || req.GetInt("limit", 0) > 0 {
-		content, windowed, winStart, winEnd, winTotal = windowFileLines(content, offset, req.GetInt("limit", 0))
+	if requestedOffset > 0 || requestedLimit > 0 {
+		content, windowed, winStart, winEnd, winTotal = windowFileLines(content, requestedOffset, requestedLimit)
 	}
 
 	isBinary := looksBinary(content)
@@ -1948,9 +1951,16 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	} else {
 		language = s.detectLanguageForPath(ctx, absPath, relPath)
 	}
+	compressBodies := req.GetBool("compress_bodies", false)
+	keepSpec := req.GetString("keep", "")
+	fidelityGlobsSpec := req.GetString("fidelity_globs", "")
+	preTransformLines := 0
+	if !isBinary && !windowed {
+		preTransformLines = countSourceLines(content, origHasTrailingNewline)
+	}
 	// Graph-dependent compression must use the same current file as its
 	// source bytes. Ordinary raw reads and unsupported eliders stay untouched.
-	if req.GetBool("compress_bodies", false) && req.GetString("keep", "") != "" && elide.IsSupported(language) && sourceRequestView(ctx) == nil && refViewFilesFor(ctx) == nil && !granted && !installedSkillPath(rawPath) {
+	if compressBodies && keepSpec != "" && elide.IsSupported(language) && sourceRequestView(ctx) == nil && refViewFilesFor(ctx) == nil && !granted && !installedSkillPath(rawPath) {
 		ctx, err = s.ensureProjected(ctx, []string{relPath})
 		if err != nil {
 			return s.metadataReadError(ctx, req, err), nil
@@ -1983,12 +1993,12 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		// request reader without fetching every symbol's unused adjacency.
 		fileSymbols = s.engineFor(ctx).Reader().GetFileNodes(relPath)
 	}
-	if !compressionPending && req.GetBool("compress_bodies", false) && language != "" && elide.IsSupported(language) {
+	if !compressionPending && compressBodies && language != "" && elide.IsSupported(language) {
 		symbols := fileSymbols
 		if compressionBound {
 			symbols = compressionSymbols // Never re-query ranges after their proof.
 		}
-		keepPred, resolved := resolveKeepPredicate(req.GetString("keep", ""), symbols)
+		keepPred, resolved := resolveKeepPredicate(keepSpec, symbols)
 		decide := fidelityDecideForPath(fidelityRules, relPath)
 		if out, eerr := elide.CompressWith(content, language, elide.Options{Keep: keepPred, Decide: decide}); eerr == nil && len(out) != len(content) {
 			content = out
@@ -2000,7 +2010,8 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// Salience truncation: collapse leaf-statement runs (and head-cut
 	// non-code files) when the file is still over the max_lines budget.
 	salienceTruncated := false
-	if maxLines := req.GetInt("max_lines", 0); maxLines > 0 {
+	maxLines := req.GetInt("max_lines", 0)
+	if maxLines > 0 {
 		if out, truncated, _ := elide.SalienceTruncate(content, language, maxLines); truncated {
 			content = out
 			salienceTruncated = true
@@ -2031,6 +2042,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 			secretsRedacted = true
 		}
 	}
+
 	// The digest's scope is the full disk buffer, so the secret-intent gate has
 	// to be judged on those bytes rather than on whatever survived into the
 	// response. Keying it off secretsRedacted let any transform that dropped the
@@ -2047,7 +2059,11 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	}
 
 	maxChars := req.GetInt("max_chars", 0)
-	content, contentTruncated := capReadFileContent(content, maxChars, isBinary)
+	preMaxCharsLines := 0
+	if !windowed && maxChars > 0 {
+		preMaxCharsLines = countSourceLines(content, origHasTrailingNewline)
+	}
+	content, maxCharsTruncated := capReadFileContent(content, maxChars, isBinary)
 
 	if view := sourceRequestView(ctx); view != nil {
 		if err := ctx.Err(); err != nil {
@@ -2060,6 +2076,149 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 			view.freshness.fresh = true
 		}
 	}
+
+	// Base non-window omission notes are computed ahead of text-mode windowing
+	// so fitReadFileTextWindow measures exact header bytes before slicing.
+	baseOmissions := pathOmissions(relPath)
+	if servedFromOverlay {
+		baseOmissions = append(baseOmissions, omission("overlay",
+			"served from an active editor-buffer overlay, not the file currently on disk"))
+	}
+	if isBinary {
+		baseOmissions = append(baseOmissions, omission("binary",
+			"file is binary — the content field holds raw bytes, not source text"))
+	}
+	if bodiesElided {
+		baseOmissions = append(baseOmissions, omission("compressed",
+			"function and method bodies replaced with elided stubs; signatures and structure kept"))
+	}
+	if salienceTruncated {
+		baseOmissions = append(baseOmissions, omission("truncated",
+			"oversized source reduced toward its control-flow skeleton; runs of leaf statements collapsed"))
+	}
+	if maxCharsTruncated {
+		baseOmissions = append(baseOmissions, omission("content_truncated",
+			fmt.Sprintf("content limited to max_chars=%d encoded bytes at a valid UTF-8 boundary", maxChars)))
+	}
+	if utf16Decoded {
+		baseOmissions = append(baseOmissions, utf16DecodedOmission())
+	}
+	var secretsOmission map[string]any
+	if secretsRedacted {
+		detail := "secret-shaped values in this config file were withheld; pass allow_secrets:true to read them"
+		if !grantConfigRedacted && !isConfigLeafContent(language, relPath, string(diskContent)) {
+			detail = "credential-shaped values (private keys, provider tokens) in this file were withheld; pass allow_secrets:true to read them"
+		}
+		secretsOmission = omission("secrets_withheld", detail)
+	}
+
+	var sourceEvidence map[string]any
+	if sourceRequestView(ctx) != nil {
+		source := "disk"
+		if servedFromOverlay {
+			source = "overlay"
+		}
+		sourceEvidence = map[string]any{"verified": true, "content_source": source, "byte_count": originalBytes}
+	}
+	servedFrom := ""
+	if servedFromOverlay {
+		servedFrom = "overlay"
+	}
+	if viewURI != "" {
+		servedFrom = "view"
+	}
+
+	textMode := s.useTextReadFormat(ctx, req)
+	var (
+		precomputedDeps       []string
+		dependentsHeader      string
+		budgetWindowed        bool
+		singleLineTruncated   bool
+		binaryBudgetTruncated bool
+		budgetTruncated       bool
+		budgetOmission        map[string]any
+		textWindowMeta        readFileTextFitOutput
+	)
+	if textMode {
+		if sourceRequestView(ctx) == nil {
+			precomputedDeps = s.fileDependents(ctx, relPath)
+			if len(precomputedDeps) > 0 {
+				dependentsHeader = fileDependentsNote(precomputedDeps)
+			}
+		}
+		fitOmissions := append([]map[string]any(nil), baseOmissions...)
+		if secretsOmission != nil {
+			fitOmissions = append(fitOmissions, secretsOmission)
+		}
+		var physMeta readFileTextPhysicalMeta
+		if physicalEvidenceRequested {
+			contentSource := "disk"
+			if servedFromOverlay {
+				contentSource = "overlay"
+			}
+			physMeta = readFileTextPhysicalMeta{
+				requested:       true,
+				resolvedPath:    physicalEvidence.resolvedPath,
+				byteCount:       physicalEvidence.byteCount,
+				contentSHA256:   physicalEvidence.contentSHA256,
+				contentSource:   contentSource,
+				symlinkResolved: physicalEvidence.symlinkResolved,
+				readAt:          readFileReadAtPlaceholder,
+			}
+		}
+		baseAltered := servedFromOverlay || isBinary || bodiesElided || salienceTruncated || secretsRedacted || maxCharsTruncated || utf16Decoded || !utf8.Valid(content)
+		budget := s.effectiveToolBudget(ctx, "read_file", req)
+		textWindowMeta = fitReadFileTextWindow(readFileTextFitInput{
+			relPath:                relPath,
+			language:               language,
+			content:                content,
+			originalBytes:          originalBytes,
+			origHasTrailingNewline: origHasTrailingNewline,
+			preTransformLines:      preTransformLines,
+			preMaxCharsLines:       preMaxCharsLines,
+			windowed:               windowed,
+			winStart:               winStart,
+			winEnd:                 winEnd,
+			winTotal:               winTotal,
+			requestedOffset:        requestedOffset,
+			requestedLimit:         requestedLimit,
+			compressBodies:         compressBodies,
+			keepSpec:               keepSpec,
+			maxLines:               maxLines,
+			maxChars:               maxChars,
+			fidelityGlobs:          fidelityGlobsSpec,
+			isBinary:               isBinary,
+			bodiesElided:           bodiesElided,
+			salienceTruncated:      salienceTruncated,
+			maxCharsTruncated:      maxCharsTruncated,
+			compressionPending:     compressionPending,
+			servedFrom:             servedFrom,
+			viewURI:                viewURI,
+			dependentsHeader:       dependentsHeader,
+			sourceEvidence:         sourceEvidence,
+			physical:               physMeta,
+			baseContentAltered:     baseAltered,
+			baseOmissions:          fitOmissions,
+			budget:                 budget,
+			displayBudget:          displayBudgetForNotice(ctx, budget),
+			viewReserve:            viewRiderReserveBytes(ctx),
+			facade:                 isFacadeCall(ctx),
+			allowSecrets:           allowSecrets,
+			explicitText:           s.explicitTextFormatOverride(ctx, req),
+			viewSelector:           explicitRequestViewSelector(ctx),
+		})
+		content = textWindowMeta.content
+		windowed = textWindowMeta.windowed
+		winStart = textWindowMeta.winStart
+		winEnd = textWindowMeta.winEnd
+		winTotal = textWindowMeta.winTotal
+		budgetWindowed = textWindowMeta.budgetWindowed
+		singleLineTruncated = textWindowMeta.singleLineTruncated
+		binaryBudgetTruncated = textWindowMeta.binaryBudgetTruncated
+		budgetTruncated = textWindowMeta.budgetTruncated
+		budgetOmission = textWindowMeta.budgetOmission
+	}
+
 	result := map[string]any{
 		"path":           relPath,
 		"language":       language,
@@ -2071,14 +2230,10 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		result["compression_state"] = "pending"
 		result["compression_reason"] = "source_projection_unavailable"
 	}
-	if sourceRequestView(ctx) != nil {
-		source := "disk"
-		if servedFromOverlay {
-			source = "overlay"
-		}
-		result["source_evidence"] = map[string]any{"verified": true, "content_source": source, "byte_count": originalBytes}
+	if sourceEvidence != nil {
+		result["source_evidence"] = sourceEvidence
 	}
-	if contentTruncated {
+	if maxCharsTruncated {
 		result["content_truncated"] = true
 		result["max_chars"] = maxChars
 	}
@@ -2112,7 +2267,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		}
 	}
 	if physicalEvidenceRequested {
-		contentAltered := servedFromOverlay || isBinary || bodiesElided || salienceTruncated || windowed || secretsRedacted || contentTruncated || utf16Decoded || !utf8.Valid(content)
+		contentAltered := servedFromOverlay || isBinary || bodiesElided || salienceTruncated || windowed || secretsRedacted || maxCharsTruncated || budgetWindowed || singleLineTruncated || binaryBudgetTruncated || budgetTruncated || utf16Decoded || !utf8.Valid(content)
 		contentSource := "disk"
 		if servedFromOverlay {
 			contentSource = "overlay"
@@ -2132,40 +2287,17 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 
 	// Omission notes: tell the model what the payload deliberately
 	// leaves out or reshapes, so it does not reason about absent code.
-	omissions := pathOmissions(relPath)
-	if servedFromOverlay {
-		omissions = append(omissions, omission("overlay",
-			"served from an active editor-buffer overlay, not the file currently on disk"))
-	}
-	if isBinary {
-		omissions = append(omissions, omission("binary",
-			"file is binary — the content field holds raw bytes, not source text"))
-	}
-	if bodiesElided {
-		omissions = append(omissions, omission("compressed",
-			"function and method bodies replaced with elided stubs; signatures and structure kept"))
-	}
-	if salienceTruncated {
-		omissions = append(omissions, omission("truncated",
-			"oversized source reduced toward its control-flow skeleton; runs of leaf statements collapsed"))
-	}
-	if contentTruncated {
-		omissions = append(omissions, omission("content_truncated",
-			fmt.Sprintf("content limited to max_chars=%d encoded bytes at a valid UTF-8 boundary", maxChars)))
-	}
-	if utf16Decoded {
-		omissions = append(omissions, utf16DecodedOmission())
-	}
-	if windowed {
+	omissions := make([]map[string]any, 0, len(baseOmissions)+2)
+	omissions = append(omissions, baseOmissions...)
+	if windowed && !budgetWindowed && !singleLineTruncated {
 		omissions = append(omissions, omission("windowed",
 			fmt.Sprintf("returned lines %d-%d of %d; the rest of the file was not included (offset/limit window)", winStart, winEnd, winTotal)))
 	}
-	if secretsRedacted {
-		detail := "secret-shaped values in this config file were withheld; pass allow_secrets:true to read them"
-		if !grantConfigRedacted && !isConfigLeafContent(language, relPath, string(diskContent)) {
-			detail = "credential-shaped values (private keys, provider tokens) in this file were withheld; pass allow_secrets:true to read them"
-		}
-		omissions = append(omissions, omission("secrets_withheld", detail))
+	if secretsOmission != nil {
+		omissions = append(omissions, secretsOmission)
+	}
+	if budgetOmission != nil {
+		omissions = append(omissions, budgetOmission)
 	}
 	if len(omissions) > 0 {
 		result["omissions"] = omissions
@@ -2192,7 +2324,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		contentStr := string(content)
 		returned := tokens.CachedCountInt64(contentStr)
 		fullFile := returned
-		if bodiesElided || salienceTruncated || windowed || contentTruncated {
+		if bodiesElided || salienceTruncated || windowed || maxCharsTruncated || budgetWindowed || singleLineTruncated || binaryBudgetTruncated || budgetTruncated {
 			fullFile = int64(tokens.EstimateFromSample(originalBytes, contentStr))
 		}
 		stats := s.tokenStatsFor(ctx)
@@ -2203,9 +2335,19 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	}
 
 	if sourceRequestView(ctx) == nil {
-		s.attachFileDependents(ctx, result, relPath)
+		if textMode {
+			if len(precomputedDeps) > 0 {
+				result["dependents"] = precomputedDeps
+				result["dependents_header"] = dependentsHeader
+			}
+		} else {
+			s.attachFileDependents(ctx, result, relPath)
+		}
 	}
 
+	if textMode {
+		return s.renderReadFileText(ctx, result, textWindowMeta), nil
+	}
 	if s.isTOON(ctx, req) {
 		return returnTOON(result)
 	}

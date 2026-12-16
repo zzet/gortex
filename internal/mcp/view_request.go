@@ -37,6 +37,8 @@ type requestViewCtxKey struct{}
 type requestView struct {
 	// The resolved view alone cannot distinguish automatic and explicit worktree selection.
 	selectedAutomatically     bool
+	requestedSelector         graphview.Selector
+	textReadResponse          bool
 	sourceFallback            *requestView
 	sourceRequestFreshness    requestFreshness
 	sourceCapabilities        capabilityRequest
@@ -693,6 +695,9 @@ func (s *Server) resolveRequestView(
 			view.close()
 			return nil, err
 		}
+	}
+	if view != nil && view.requestedSelector.Kind == "" {
+		view.requestedSelector = selector
 	}
 	s.pinRequestBaseCorpus(view, err)
 	s.recordRequestView(view, err)
@@ -2684,28 +2689,38 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 		return res
 	}
 	if view.checkoutRouteBehind && !json.Valid([]byte(text)) {
+		if view.textReadResponse && !res.IsError {
+			if line := formatViewRiderLine(fields); line != "" && !strings.HasPrefix(text, line+"\n") {
+				res = replaceFirstTextContent(res, line+"\n"+text)
+			}
+		}
 		return renderFreshnessLine(res, fields)
 	}
 	if body, isGCX := injectGCXHeaderMeta(text, fields); isGCX {
 		return rebuildTextResult(res, body)
 	}
 	var asObj map[string]any
-	if json.Unmarshal([]byte(text), &asObj) != nil {
-		return res
+	if json.Unmarshal([]byte(text), &asObj) == nil && asObj != nil {
+		rider, _ := asObj["freshness"].(map[string]any)
+		if rider == nil {
+			rider = make(map[string]any, len(fields))
+		}
+		for name, value := range fields {
+			rider[name] = value
+		}
+		asObj["freshness"] = rider
+		body, err := json.Marshal(asObj)
+		if err != nil {
+			return res
+		}
+		return rebuildTextResult(res, string(body))
 	}
-	rider, _ := asObj["freshness"].(map[string]any)
-	if rider == nil {
-		rider = make(map[string]any, len(fields))
+	if view.textReadResponse && !res.IsError {
+		if line := formatViewRiderLine(fields); line != "" && !strings.HasPrefix(text, line+"\n") {
+			return replaceFirstTextContent(res, line+"\n"+text)
+		}
 	}
-	for name, value := range fields {
-		rider[name] = value
-	}
-	asObj["freshness"] = rider
-	body, err := json.Marshal(asObj)
-	if err != nil {
-		return res
-	}
-	return rebuildTextResult(res, string(body))
+	return res
 }
 
 // baseChangedFallbackReason is the rider reason for an answer whose base

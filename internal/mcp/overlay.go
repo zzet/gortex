@@ -311,6 +311,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		}
 		if view != nil {
 			view.selectedAutomatically = selector.Kind == graphview.SelectorAuto
+			view.requestedSelector = selector
 			ctx = withRequestView(ctx, view)
 			defer view.close()
 		}
@@ -542,8 +543,21 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if hErr == nil {
 			res = ensureExplicitJSONPayload(ctx, req.Params.Name, req, res)
 		}
+		var isTextReadResp bool
 		if warming && hErr == nil {
-			res = decorateResultWithWarming(res, env)
+			fitReqForWarming := s.normalizeFacadeFitRequest(req)
+			activeWarmView := requestViewFromContext(ctx)
+			if activeWarmView == nil {
+				activeWarmView = view
+			}
+			isTextReadResp = res != nil && !res.IsError && ((activeWarmView != nil && activeWarmView.textReadResponse) ||
+				((fitReqForWarming.Params.Name == "read_file" || fitReqForWarming.Params.Name == "search_text") &&
+					s.useTextReadFormat(ctx, fitReqForWarming) && looksLikeRenderedTextReadOrSearch(res)))
+			if isTextReadResp {
+				res = decorateTextResultWithWarming(res, env)
+			} else {
+				res = decorateResultWithWarming(res, env)
+			}
 		}
 		// Inline freshness: when a file-reading tool returns content for a
 		// file that has changed on disk since it was indexed, attach a
@@ -636,8 +650,8 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			if activeView == nil {
 				activeView = view
 			}
-			if reserved || (activeView != nil && activeView.rider != nil && isRoutedPaginatedTool(fitReq.Params.Name)) {
-				res = fitToolFreshnessBudget(ctx, fitReq, res)
+			if reserved || (activeView != nil && activeView.rider != nil && (isRoutedPaginatedTool(fitReq.Params.Name) || activeView.textReadResponse)) || (warming && isTextReadResp) {
+				res = s.fitToolFreshnessBudgetForServer(ctx, fitReq, res)
 			}
 			res = fitExplicitWrappedTextBudget(ctx, req, res)
 		}
