@@ -274,6 +274,24 @@ retarget, inspect the file again and replace the YAML entry. Identity checks
 require creation-time and file ID metadata on macOS, Linux, or Windows.
 Filesystems without the required metadata cannot grant a file.
 
+## Repository inventory (`gortex repos`)
+
+`gortex repos` (and `gortex repos --json`) lists every repository registered in
+`~/.gortex/config.yaml` with its current git `HEAD` commit, the base-corpus
+`repo_index_state` row from the SQLite store, and any durable `work_outstanding`
+records (`recovering`, `passes pending`, `recovery stopped`).
+
+When a daemon is running, `gortex repos` also makes a best-effort daemon probe
+(`ControlProbe`) to read each repository's live `tracked_repos[].restamp_state`.
+If no daemon is reachable or the probe times out, the command falls back cleanly
+to the store rows alone. A repository whose workspace or project slug changed
+displays `restamping` while the background re-stamp/re-index is running or
+retrying (ahead of the re-track work record the re-stamp itself creates), or
+`restamp failed` once retries are exhausted (and emits `"restamp_state":
+"restamping" | "failed"` under `gortex repos --json`). A `restamp failed` state
+remains until the next `gortex daemon reload`, `gortex track`, `gortex untrack`,
+or `gortex daemon restart`.
+
 ## Worktrees and checkouts
 
 Checkout and worktree administration lives under **`gortex repos`** — there is no
@@ -292,14 +310,6 @@ so the CLI and an agent over MCP get the same answer from the same handler; see
 All five accept `--index` / `--repo <path>` (default `.`) to name the repository
 the daemon must track, and `--format text|json` (default `text`). The `--json`
 flag on the bare `gortex repos` table is unrelated and does not apply here.
-
-For the bare `gortex repos` table, the `FRESHNESS` column combines the base
-corpus `repo_index_state` row from the SQLite store with each repository's
-live `tracked_repos[].restamp_state` field from `gortex daemon status` (when a
-daemon is running). A repository whose workspace or project changed displays
-`restamping` while the background re-stamp/re-index is running or retrying, or
-`restamp failed` if retries were exhausted (and emits `"restamp_state":
-"restamping" | "failed"` under `gortex repos --json`).
 
 ```bash
 gortex repos families                              # every family the daemon tracks

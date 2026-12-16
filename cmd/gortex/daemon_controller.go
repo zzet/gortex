@@ -996,6 +996,9 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 				repo.ErrorCode, repo.OwnerPath, repo.OwnerState = rec.ErrorCode, rec.OwnerPath, rec.OwnerState
 			}
 		}
+		if c.multiIndexer != nil && repo.State != daemon.RepoStatePrefixCollision && repo.State != daemon.RepoStateMissing {
+			repo.RestampState = c.multiIndexer.SlugRestampState(repo.Prefix)
+		}
 		resp.TrackedRepos = append(resp.TrackedRepos, repo)
 	}
 	// Project-nested entries are tracked the same as top-level ones. Omitting
@@ -1259,7 +1262,9 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 		topology := c.multiIndexer.ReachTopology()
 		resp.ReachTopology = &topology
 		for i := range resp.TrackedRepos {
-			resp.TrackedRepos[i].RestampState = c.multiIndexer.SlugRestampState(resp.TrackedRepos[i].Prefix)
+			if !resp.TrackedRepos[i].Unloaded && !resp.TrackedRepos[i].Missing {
+				resp.TrackedRepos[i].RestampState = c.multiIndexer.SlugRestampState(resp.TrackedRepos[i].Prefix)
+			}
 		}
 	}
 	if g != nil {

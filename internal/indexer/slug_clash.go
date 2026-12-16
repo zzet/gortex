@@ -490,13 +490,18 @@ func (r *slugReconciler) state(prefix string) string {
 	if r.failed[prefix] {
 		return SlugRestampFailed
 	}
-	if r.pending[prefix] {
-		if r.running {
-			return SlugRestampPending
-		}
-		return SlugRestampFailed
+	if r.pending[prefix] && r.running {
+		return SlugRestampPending
 	}
 	return ""
+}
+
+func (r *slugReconciler) forget(prefix string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.pending, prefix)
+	delete(r.failed, prefix)
+	delete(r.verified, prefix)
 }
 
 func (r *slugReconciler) verifiedFor(prefix, grant string) bool {
@@ -550,14 +555,16 @@ func (mi *MultiIndexer) scheduleSlugReconcile() {
 		for attempt := 0; ; {
 			_, failed := mi.reconcileSlugAssignments()
 			r.mu.Lock()
-			retry := failed > 0 && attempt < 6
+			retry := len(failed) > 0 && attempt < 6
 			if !r.again && !retry {
-				if failed > 0 {
+				if len(failed) > 0 {
 					if r.failed == nil {
 						r.failed = map[string]bool{}
 					}
-					for prefix := range r.pending {
-						r.failed[prefix] = true
+					for _, prefix := range failed {
+						if r.pending[prefix] {
+							r.failed[prefix] = true
+						}
 					}
 				}
 				r.running = false
@@ -629,9 +636,9 @@ func (mi *MultiIndexer) ReconcileSlugAssignments() int {
 	return n
 }
 
-func (mi *MultiIndexer) reconcileSlugAssignments() (reindexed, failed int) {
+func (mi *MultiIndexer) reconcileSlugAssignments() (reindexed int, failed []string) {
 	if mi == nil || mi.configMgr == nil {
-		return 0, 0
+		return 0, nil
 	}
 	changed := mi.staleSlugRepos()
 	sort.Strings(changed)
@@ -643,10 +650,20 @@ func (mi *MultiIndexer) reconcileSlugAssignments() (reindexed, failed int) {
 	want := mi.liveRepoSlugs()
 	for _, prefix := range changed {
 		if _, err := mi.IndexRepo(prefix); err != nil {
-			failed++
+			// If the repo was untracked while this pass was running, drop its
+			// reconciler entries instead of counting the removal as a failure.
+			if mi.GetMetadata(prefix) == nil {
+				mi.slugRec.forget(prefix)
+				continue
+			}
+			failed = append(failed, prefix)
 			if mi.logger != nil {
 				mi.logger.Warn("re-indexing a repository after its workspace/project name changed failed; it will be retried", zap.String("repo", prefix), zap.Error(err))
 			}
+			continue
+		}
+		if mi.GetMetadata(prefix) == nil {
+			mi.slugRec.forget(prefix)
 			continue
 		}
 		mi.slugRec.markPending(prefix, false)

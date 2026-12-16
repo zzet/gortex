@@ -364,6 +364,13 @@ type ProbeRepo struct {
 	ErrorCode   string `json:"error_code,omitempty"`
 	OwnerPath   string `json:"owner_path,omitempty"`
 	OwnerState  string `json:"owner_state,omitempty"`
+	// RestampState reports an outstanding workspace/project re-stamp for this
+	// repository: "restamping" while a background re-stamp/re-index is running
+	// or queued for retry, "failed" when re-stamping failed without recovery,
+	// or empty when the repository's workspace/project stamps are current.
+	// Carried on ProbeRepo so `gortex repos` can read it via the cheap
+	// ControlProbe path without blocking behind an active re-index.
+	RestampState string `json:"restamp_state,omitempty"`
 }
 
 // Per-repo states a probe or coverage reply reports.
