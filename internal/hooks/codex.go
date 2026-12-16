@@ -455,7 +455,7 @@ func runCodexBashRewrite(data []byte, port int) {
 		return
 	}
 
-	result := applyMode(input, false, ModeEnrich, enrichWithProbe(input, port, probe))
+	result := applyMode(input, false, ModeEnrich, ModeEnrich.enrichWithProbe(input, port, probe))
 	if result.context == "" {
 		return
 	}

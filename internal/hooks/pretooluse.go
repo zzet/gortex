@@ -218,7 +218,7 @@ func runPreToolUseForHost(data []byte, gortexPort int, mode Mode, host preToolUs
 		return
 	}
 
-	result := applyMode(input, isGortexMCP, mode, enrich(input, gortexPort))
+	result := mode.evaluateToolCall(input, isGortexMCP, gortexPort)
 
 	if result.context == "" && !result.deny {
 		if updatedInput != nil {
@@ -536,10 +536,17 @@ func nudgeReason(guidance string) string {
 }
 
 func enrich(input HookInput, port int) enrichResult {
-	return enrichWithProbe(input, port, sessionFileScopeProbe(input.SessionID))
+	return ModeDeny.enrichWithProbe(input, port, sessionFileScopeProbe(input.SessionID))
 }
 
-func enrichWithProbe(input HookInput, port int, probe fileScopeProbe) enrichResult {
+// Search needs the posture before probing: a tracked scope is enough for
+// enforcement, but only concrete symbol hits are useful as enrichment.
+func (mode Mode) evaluateToolCall(input HookInput, isGortexMCP bool, port int) enrichResult {
+	result := mode.enrichWithProbe(input, port, sessionFileScopeProbe(input.SessionID))
+	return applyMode(input, isGortexMCP, mode, result)
+}
+
+func (mode Mode) enrichWithProbe(input HookInput, port int, probe fileScopeProbe) enrichResult {
 	var lookup hookRepoLookup
 	// Native file and search tools also admit linked worktrees of configured repos.
 	// An outside-family candidate can still establish read-only recovery from
@@ -554,13 +561,13 @@ func enrichWithProbe(input HookInput, port int, probe fileScopeProbe) enrichResu
 	case "Read":
 		return lookup.enrichRead(input.ToolInput, input.CWD, probe)
 	case "Grep":
-		return lookup.enrichGrep(input.ToolInput, input.CWD)
+		return lookup.enrichGrep(input.ToolInput, input.CWD, mode)
 	case "Glob":
 		return lookup.enrichGlob(input.ToolInput, input.CWD)
 	case "Task":
 		return enrichTask(input.ToolInput, port)
 	case "Bash":
-		return enrichBashWithProbe(input.ToolInput, input.CWD, probe)
+		return mode.enrichBashWithProbe(input.ToolInput, input.CWD, probe)
 	case "Edit", "Write":
 		return lookup.enrichNativeWrite(input.ToolName, input.ToolInput, input.CWD, probe)
 	case gortexReadFileTool, gortexEditingContextTool, gortexCompactReadTool:
@@ -733,10 +740,10 @@ func enrichGrep(toolInput map[string]any, _ int, cwdArg ...string) enrichResult 
 	if len(cwdArg) > 0 {
 		cwd = cwdArg[0]
 	}
-	return newHookRepoLookup().enrichGrep(toolInput, cwd)
+	return newHookRepoLookup().enrichGrep(toolInput, cwd, ModeDeny)
 }
 
-func (lookup *hookRepoLookup) enrichGrep(toolInput map[string]any, cwd string) enrichResult {
+func (lookup *hookRepoLookup) enrichGrep(toolInput map[string]any, cwd string, mode Mode) enrichResult {
 	pattern, _ := toolInput["pattern"].(string)
 	if pattern == "" {
 		return enrichResult{}
@@ -750,7 +757,7 @@ func (lookup *hookRepoLookup) enrichGrep(toolInput map[string]any, cwd string) e
 	}
 	scope, _ := toolInput["path"].(string)
 	root := lookup.worktreeRemedyRoot(cwd, scope)
-	if verdict == searchScopeIndexed {
+	if verdict == searchScopeIndexed && mode != ModeEnrich {
 		reason := formatTrackedSearchDeny("Grep", pattern)
 		if root != "" {
 			reason = worktreeSearchDeny("Grep", pattern, root)
@@ -763,7 +770,7 @@ func (lookup *hookRepoLookup) enrichGrep(toolInput map[string]any, cwd string) e
 	if root != "" {
 		cwd = root
 	}
-	return withWorktreeView(probeSymbolPattern("Grep", pattern, cwd, defaultGrepGuidance()), root)
+	return withWorktreeView(mode.probeSymbolPattern("Grep", pattern, cwd), root)
 }
 
 // searchScopeVerdict is what a Grep/Glob scope resolves to. The three states
@@ -787,6 +794,9 @@ func (lookup *hookRepoLookup) searchScope(cwd string, toolInput map[string]any) 
 
 	scope, _ := toolInput["path"].(string)
 	scope = strings.TrimSpace(scope)
+	if ompSearchResource(scope) {
+		return searchScopeNonSource
+	}
 	if scope != "" && scopeNamesFile(cwd, scope) {
 		// A search scoped to one non-source file is out of policy whatever the
 		// graph holds for it: grepping a README is a text search, not a
@@ -864,76 +874,60 @@ func formatTrackedSearchDeny(tool, query string) string {
 // alternation can't fan out into an unbounded number of daemon round-trips.
 const maxAlternationProbes = 5
 
-// probeSymbolPattern is the shared body of enrichGrep and the grep-/find-like
-// branches of enrichBash. Given a pattern, it gates on symbol-shape, probes
-// the daemon, and returns deny-with-hits or soft guidance. Telemetry is
-// attributed to the `tool` label so Grep- vs Bash-sourced probes stay
-// distinguishable in `hook-decisions.jsonl`.
-//
-// Alternation patterns (grep 'a|b|c') get split first: agents that wrap grep
-// in Bash — Codex especially — routinely batch several keywords behind `|`,
-// so the whole pattern is never a bare identifier even when the individual
-// alternatives are. Each identifier-shaped alternative is probed and the hits
-// aggregated; a pure-text alternation (phrases, hyphenated words) falls
-// through to guidance that points at search_text.
-func probeSymbolPattern(tool, pattern, scope, guidance string) enrichResult {
-	if pattern == "" {
+// probeSymbolPattern handles both native Grep and shell searches. A
+// search that yields no symbol evidence has nothing to add in enrich mode.
+func (mode Mode) probeSymbolPattern(tool, pattern, scope string) enrichResult {
+	if len(pattern) <= 2 {
 		return enrichResult{}
 	}
-
 	segments := splitAlternation(pattern)
+	var hits []grepSymbolHit
 	if len(segments) == 1 {
-		return probeSinglePattern(tool, segments[0], scope, guidance)
-	}
-
-	var symbolSegs []string
-	for _, s := range segments {
-		if classifyGrepPattern(s) == GrepPatternSymbol {
-			symbolSegs = append(symbolSegs, s)
-			if len(symbolSegs) >= maxAlternationProbes {
-				break
+		hits = probeSinglePattern(tool, pattern, scope)
+	} else {
+		// The entire list has been validated. Skip identifiers too short
+		// to probe and bound daemon round trips without copying the list.
+		probes := segments[:0]
+		for _, s := range segments {
+			if len(s) > 2 {
+				probes = append(probes, s)
+				if len(probes) == maxAlternationProbes {
+					break
+				}
+			}
+		}
+		if len(probes) == 0 {
+			logHookDecision(tool, pattern, DecisionSkippedNonSymbol, 0, 0)
+		} else {
+			start := time.Now()
+			var reached bool
+			hits, reached = probeSegments(probes, scope)
+			if reached {
+				decision := DecisionProbedMiss
+				if len(hits) > 0 {
+					decision = DecisionProbedHit
+				}
+				logHookDecision(tool, pattern, decision, len(hits), time.Since(start))
 			}
 		}
 	}
-	if len(symbolSegs) == 0 {
-		// Pure text search — phrases, hyphenated words, numeric literals.
-		// search_text (surfaced in the guidance) is the graph equivalent.
-		if len(pattern) > 2 {
-			logHookDecision(tool, pattern, DecisionSkippedNonSymbol, 0, 0)
-			return enrichResult{context: guidance}
+
+	if mode == ModeEnrich {
+		if evidence := grepHitEvidence(hits); evidence != "" {
+			return enrichResult{context: "[Gortex] Matching indexed symbols:\n" + evidence}
 		}
 		return enrichResult{}
 	}
-
-	start := time.Now()
-	hits, reached := probeSegments(symbolSegs, scope)
-	dur := time.Since(start)
 	if len(hits) == 0 {
-		// Only record a miss when the daemon actually answered — a fully
-		// unreachable daemon is "no signal", not a miss (matches the
-		// single-pattern path).
-		if reached {
-			logHookDecision(tool, pattern, DecisionProbedMiss, 0, dur)
-		}
-		return enrichResult{context: guidance}
+		return enrichResult{context: defaultGrepGuidance()}
 	}
-	logHookDecision(tool, pattern, DecisionProbedHit, len(hits), dur)
-	return enrichResult{
-		deny:   true,
-		reason: formatGrepDeny(pattern, hits),
-	}
+	return enrichResult{deny: true, reason: formatGrepDeny(pattern, hits)}
 }
 
-// probeSinglePattern gates a single (non-alternation) pattern on symbol-shape
-// and probes the daemon's search_symbols endpoint, returning deny-with-hits on
-// a match or soft guidance on miss/timeout/non-symbol.
-func probeSinglePattern(tool, pattern, scope, guidance string) enrichResult {
+func probeSinglePattern(tool, pattern, scope string) []grepSymbolHit {
 	if classifyGrepPattern(pattern) != GrepPatternSymbol {
-		if len(pattern) > 2 {
-			logHookDecision(tool, pattern, DecisionSkippedNonSymbol, 0, 0)
-			return enrichResult{context: guidance}
-		}
-		return enrichResult{}
+		logHookDecision(tool, pattern, DecisionSkippedNonSymbol, 0, 0)
+		return nil
 	}
 
 	start := time.Now()
@@ -942,26 +936,15 @@ func probeSinglePattern(tool, pattern, scope, guidance string) enrichResult {
 	switch {
 	case errors.Is(err, errProbeTimeout):
 		logHookDecision(tool, pattern, DecisionTimedOut, 0, dur)
-		return enrichResult{context: guidance}
 	case errors.Is(err, errDaemonUnreachable):
-		// No daemon = no signal. Don't pollute telemetry with infra noise.
-		return enrichResult{context: guidance}
-	case err != nil:
-		// Other transport/decode failure — treat as miss so we have a record.
+		// No daemon = no signal. Don't count an outage as a miss.
+	case err != nil || len(hits) == 0:
 		logHookDecision(tool, pattern, DecisionProbedMiss, 0, dur)
-		return enrichResult{context: guidance}
+	default:
+		logHookDecision(tool, pattern, DecisionProbedHit, len(hits), dur)
+		return hits
 	}
-
-	if len(hits) == 0 {
-		logHookDecision(tool, pattern, DecisionProbedMiss, 0, dur)
-		return enrichResult{context: guidance}
-	}
-
-	logHookDecision(tool, pattern, DecisionProbedHit, len(hits), dur)
-	return enrichResult{
-		deny:   true,
-		reason: formatGrepDeny(pattern, hits),
-	}
+	return nil
 }
 
 // probeSegments probes each alternation segment and returns the deduplicated
@@ -992,39 +975,19 @@ func probeSegments(segs []string, scope string) (hits []grepSymbolHit, reached b
 	return hits, reached
 }
 
-// splitAlternation splits a grep pattern on top-level '|' alternation so a
-// multi-keyword search like "place_edges|location_edge|normalize" can be
-// probed as individual identifiers. A backslash-escaped `\|` is kept literal
-// and does not split. Empty segments are dropped; a pattern with no usable
-// '|' returns a single-element slice (the fast path).
+// Split only complete lists of identifiers. An apparent identifier inside
+// a group or character class is not a standalone search alternative.
 func splitAlternation(pattern string) []string {
 	if !strings.Contains(pattern, "|") {
 		return []string{pattern}
 	}
 	var out []string
-	var cur strings.Builder
-	for i := 0; i < len(pattern); i++ {
-		c := pattern[i]
-		if c == '\\' && i+1 < len(pattern) {
-			cur.WriteByte(c)
-			cur.WriteByte(pattern[i+1])
-			i++
-			continue
+	for part := range strings.SplitSeq(pattern, "|") {
+		part = strings.TrimSpace(part)
+		if !symbolShaped.MatchString(part) {
+			return []string{pattern}
 		}
-		if c == '|' {
-			if seg := strings.TrimSpace(cur.String()); seg != "" {
-				out = append(out, seg)
-			}
-			cur.Reset()
-			continue
-		}
-		cur.WriteByte(c)
-	}
-	if seg := strings.TrimSpace(cur.String()); seg != "" {
-		out = append(out, seg)
-	}
-	if len(out) == 0 {
-		return []string{pattern}
+		out = append(out, part)
 	}
 	return out
 }
@@ -1490,15 +1453,15 @@ func repoRootForFile(abs string) string {
 // disruptive than a miss, so the classifier only flags primary
 // grep/rg/find-name/cat-source invocations and recognised write shapes.
 func enrichBash(toolInput map[string]any, cwd string) enrichResult {
-	return enrichBashWithProbe(toolInput, cwd, queryFileIndexScope)
+	return ModeDeny.enrichBashWithProbe(toolInput, cwd, queryFileIndexScope)
 }
 
-func enrichBashWithProbe(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
+func (mode Mode) enrichBashWithProbe(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
 	cmd, _ := toolInput["command"].(string)
 	if cmd == "" {
 		return enrichResult{}
 	}
-	return enrichBashCommand(cmd, cwd, probe, 0, time.Time{})
+	return mode.enrichBashCommand(cmd, cwd, probe, 0, time.Time{})
 }
 
 // maxBashCommand bounds shell scanning before the inline-Python budgets
@@ -1516,11 +1479,11 @@ const maxBashCommand = 256 << 10
 // analysis with its own budget, starting after command scanning. A zero deadline
 // gives each part its own; a nested command gets the deadline of the
 // command it is nested in.
-func enrichBashCommand(cmd, cwd string, probe fileScopeProbe, depth int, deadline time.Time) enrichResult {
+func (mode Mode) enrichBashCommand(cmd, cwd string, probe fileScopeProbe, depth int, deadline time.Time) enrichResult {
 	if len(cmd) > maxBashCommand {
 		return enrichResult{}
 	}
-	r := enrichBashShapes(cmd, cwd, probe, deadline)
+	r := mode.enrichBashShapes(cmd, cwd, probe, deadline)
 	if r.deny {
 		return r
 	}
@@ -1537,7 +1500,7 @@ func enrichBashCommand(cmd, cwd string, probe fileScopeProbe, depth int, deadlin
 	if depth == 0 {
 		nested = nestedCommands(shells, scripts, dirs, cwd)
 	}
-	r = enrichBashExtra(r, cwd, probe, deadline, scripts, shells, dirs, nested)
+	r = mode.enrichBashExtra(r, cwd, probe, deadline, scripts, shells, dirs, nested)
 	if depth > 0 {
 		return r
 	}
@@ -1549,7 +1512,7 @@ func enrichBashCommand(cmd, cwd string, probe fileScopeProbe, depth int, deadlin
 
 // enrichBashExtra answers what the shapes cannot see: os.open, scripts
 // behind a wrapper and the nested commands.
-func enrichBashExtra(r enrichResult, cwd string, probe fileScopeProbe, deadline time.Time, scripts []analyzedScript, shells []inlineScript, dirs commandDirs, nested []nestedCommand) enrichResult {
+func (mode Mode) enrichBashExtra(r enrichResult, cwd string, probe fileScopeProbe, deadline time.Time, scripts []analyzedScript, shells []inlineScript, dirs commandDirs, nested []nestedCommand) enrichResult {
 	if len(scripts) == 0 && len(shells) == 0 {
 		return r
 	}
@@ -1571,11 +1534,11 @@ func enrichBashExtra(r enrichResult, cwd string, probe fileScopeProbe, deadline 
 			r = w
 		}
 	}
-	return enrichNestedCommands(r, nested, probe, 0, deadline)
+	return mode.enrichNestedCommands(r, nested, probe, 0, deadline)
 }
 
 // enrichBashShapes answers the shell shapes and inline Python of a command.
-func enrichBashShapes(cmd, cwd string, probe fileScopeProbe, deadline time.Time) enrichResult {
+func (mode Mode) enrichBashShapes(cmd, cwd string, probe fileScopeProbe, deadline time.Time) enrichResult {
 	c := classifyBashCommand(cmd)
 	if c.Action == BashActionWriteSource {
 		if result, answered := enrichBashWrite(c, cwd); answered {
@@ -1594,8 +1557,7 @@ func enrichBashShapes(cmd, cwd string, probe fileScopeProbe, deadline time.Time)
 	// be trusted (searchOperandsUncertain).
 	trusted := !searchOperandsUncertain(cmd)
 	outsideGraph := func(next BashClassification) bool {
-		return next.Action == BashActionGrepLike && trusted &&
-			(bashSearchOutsideTrackedRepos(next.Paths, cwd) || bashSearchNonSource(next.Paths, cwd))
+		return next.Action == BashActionGrepLike && trusted && bashSearchOutsideGraph(next.Paths, cwd)
 	}
 	if outsideGraph(c) {
 		c = classifyBashReadCommandSkipping(cmd, outsideGraph)
@@ -1616,7 +1578,7 @@ func enrichBashShapes(cmd, cwd string, probe fileScopeProbe, deadline time.Time)
 	if pyAnswered && (py.deny || c.Action == BashActionPassthrough) {
 		return py
 	}
-	shell := enrichBashShellRead(c, cwd, probe)
+	shell := mode.enrichBashShellRead(c, cwd, probe)
 	if shell.deny || !pyAnswered {
 		return shell
 	}
@@ -1625,17 +1587,10 @@ func enrichBashShapes(cmd, cwd string, probe fileScopeProbe, deadline time.Time)
 
 // enrichBashShellRead answers the grep, find or source read a classified
 // Bash command leads with.
-func enrichBashShellRead(c BashClassification, cwd string, probe fileScopeProbe) enrichResult {
+func (mode Mode) enrichBashShellRead(c BashClassification, cwd string, probe fileScopeProbe) enrichResult {
 	switch c.Action {
-	case BashActionGrepLike:
-		return probeSymbolPattern("Bash", c.Pattern, cwd, defaultGrepGuidance())
-
-	case BashActionFindName:
-		// find -name values often include `*` globs; the classifier has
-		// already stripped wildcards, but the residue may still be
-		// non-symbol-shaped (e.g. ".go" from `-name "*.go"`) — let
-		// probeSymbolPattern decide.
-		return probeSymbolPattern("Bash", c.Pattern, cwd, defaultGrepGuidance())
+	case BashActionGrepLike, BashActionFindName:
+		return mode.probeSymbolPattern("Bash", c.Pattern, cwd)
 
 	case BashActionReadSource:
 		// Bash is the door an agent falls back to the moment Read denies, so

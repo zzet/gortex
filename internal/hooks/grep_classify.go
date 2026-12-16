@@ -14,7 +14,7 @@ const (
 
 // symbolShaped matches a single identifier-shaped token. Dots and slashes are
 // permitted so qualified names like "pkg.Handler" or "pkg/Type" still qualify.
-var symbolShaped = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_./]*$`)
+var symbolShaped = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*([./][A-Za-z_][A-Za-z0-9_]*)*$`)
 
 // classifyGrepPattern decides whether a pattern should trigger the
 // search_symbols probe. Non-symbol patterns (regex metachars, quoted strings,
