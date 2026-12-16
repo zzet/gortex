@@ -1429,8 +1429,9 @@ func encodeContractsList(rows []contracts.Contract, total int, extraMeta ...stri
 }
 
 // encodeContractsCheck emits three sections: matched pairs, orphan
-// providers, orphan consumers. Orphan sections reuse contractFields.
-func encodeContractsCheck(result contracts.MatchResult) ([]byte, error) {
+// providers, orphan consumers. Orphan sections reuse contractFields and
+// carry the number of orphans hidden by contracts-ignore.yaml as `ignored`.
+func encodeContractsCheck(result contracts.MatchResult, ignoredProviders, ignoredConsumers int) ([]byte, error) {
 	var buf bytes.Buffer
 
 	matchedFields := []string{
@@ -1456,6 +1457,7 @@ func encodeContractsCheck(result contracts.MatchResult) ([]byte, error) {
 
 	provEnc := newGCX(&buf, "contracts.check.orphan_providers", contractFields,
 		"count", fmt.Sprintf("%d", len(result.OrphanProviders)),
+		"ignored", fmt.Sprintf("%d", ignoredProviders),
 	)
 	for _, c := range result.OrphanProviders {
 		if err := writeContractRow(provEnc, c); err != nil {
@@ -1468,6 +1470,7 @@ func encodeContractsCheck(result contracts.MatchResult) ([]byte, error) {
 
 	consEnc := newGCX(&buf, "contracts.check.orphan_consumers", contractFields,
 		"count", fmt.Sprintf("%d", len(result.OrphanConsumers)),
+		"ignored", fmt.Sprintf("%d", ignoredConsumers),
 	)
 	for _, c := range result.OrphanConsumers {
 		if err := writeContractRow(consEnc, c); err != nil {

@@ -5524,6 +5524,10 @@ func (s *Server) handleCheckContracts(ctx context.Context, req mcp.CallToolReque
 	}
 
 	result := contracts.Match(reg)
+	ignored := s.contractOrphanIgnorer()
+	var ignoredProviders, ignoredConsumers int
+	result.OrphanProviders, ignoredProviders = withoutIgnoredOrphans(result.OrphanProviders, ignored)
+	result.OrphanConsumers, ignoredConsumers = withoutIgnoredOrphans(result.OrphanConsumers, ignored)
 
 	if isCompact(req) {
 		var b strings.Builder
@@ -5547,6 +5551,10 @@ func (s *Server) handleCheckContracts(ctx context.Context, req mcp.CallToolReque
 				consRepo, m.Consumer.FilePath, m.Consumer.Line,
 				cross)
 		}
+		// Before the orphan block, which the Stop hook renders from.
+		if n := ignoredProviders + ignoredConsumers; n > 0 {
+			fmt.Fprintf(&b, "ignored orphans: %d (.gortex/contracts-ignore.yaml)\n", n)
+		}
 		fmt.Fprintf(&b, "orphan providers: %d\n", len(result.OrphanProviders))
 		for _, o := range result.OrphanProviders {
 			repoLabel := o.RepoPrefix
@@ -5567,7 +5575,7 @@ func (s *Server) handleCheckContracts(ctx context.Context, req mcp.CallToolReque
 	}
 
 	if s.isGCX(ctx, req) {
-		res, err := s.gcxResponseWithBudget(req)(encodeContractsCheck(result))
+		res, err := s.gcxResponseWithBudget(req)(encodeContractsCheck(result, ignoredProviders, ignoredConsumers))
 		return withScopeResult(res, err, resolved)
 	}
 
@@ -5579,6 +5587,7 @@ func (s *Server) handleCheckContracts(ctx context.Context, req mcp.CallToolReque
 			"matched_pairs":    len(result.Matched),
 			"orphan_providers": len(result.OrphanProviders),
 			"orphan_consumers": len(result.OrphanConsumers),
+			"ignored":          ignoredProviders + ignoredConsumers,
 		},
 	}
 	return s.respondScopedJSONOrTOON(ctx, req, payload, resolved)
@@ -5619,9 +5628,20 @@ func (s *Server) handleValidateContracts(ctx context.Context, req mcp.CallToolRe
 	lookup := s.contractShapeLookup(ctx)
 
 	issues := contracts.Validate(reg, lookup)
+	ignored := s.contractOrphanIgnorer()
+	kept := issues[:0]
+	for _, is := range issues {
+		if (is.Kind == contracts.IssueOrphanConsumer && ignored(is.Consumer, is.ContractID)) ||
+			(is.Kind == contracts.IssueOrphanProvider && ignored(is.Provider, is.ContractID)) {
+			continue
+		}
+		kept = append(kept, is)
+	}
+	ignoredCount := len(issues) - len(kept)
+	issues = kept
 
 	// Severity rollup for easy at-a-glance counts.
-	summary := map[string]int{"breaking": 0, "warning": 0, "info": 0, "total": len(issues)}
+	summary := map[string]int{"breaking": 0, "warning": 0, "info": 0, "total": len(issues), "ignored": ignoredCount}
 	for _, is := range issues {
 		switch is.Severity {
 		case contracts.SeverityBreaking:
@@ -5637,6 +5657,9 @@ func (s *Server) handleValidateContracts(ctx context.Context, req mcp.CallToolRe
 		var b strings.Builder
 		fmt.Fprintf(&b, "issues: %d (breaking=%d warning=%d info=%d)\n",
 			summary["total"], summary["breaking"], summary["warning"], summary["info"])
+		if ignoredCount > 0 {
+			fmt.Fprintf(&b, "ignored orphans: %d (.gortex/contracts-ignore.yaml)\n", ignoredCount)
+		}
 		for _, is := range issues {
 			field := is.Field
 			if field == "" {
