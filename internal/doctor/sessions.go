@@ -20,6 +20,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/zzet/gortex/internal/hooks"
 )
 
 // shellTools are the Codex tool names that run a command. A read- or
@@ -202,6 +204,7 @@ func scanCodexRollout(path string) (rollupRow, bool) {
 				Name      string `json:"name"`
 				Namespace string `json:"namespace"`
 				Arguments string `json:"arguments"`
+				Input     string `json:"input"`
 				// session_meta
 				CWD        string `json:"cwd"`
 				CLIVersion string `json:"cli_version"`
@@ -241,6 +244,13 @@ func scanCodexRollout(path string) (rollupRow, bool) {
 			case shellTools[payload.Name]:
 				row.Shell++
 				if readLike.MatchString(payload.Arguments) {
+					row.ShellRead++
+				}
+			}
+		case payload.Type == "custom_tool_call" && payload.Namespace == "" && hooks.CodeModeExecTool(payload.Name):
+			for _, cmd := range hooks.CodeModeShellCommands(payload.Input) {
+				row.Shell++
+				if readLike.MatchString(cmd) {
 					row.ShellRead++
 				}
 			}

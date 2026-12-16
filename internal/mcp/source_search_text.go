@@ -39,7 +39,12 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 	files, err := s.sourceSearchSnapshot(ctx, view, pathFilter, resolved)
 	if err != nil {
 		if errors.Is(err, indexer.ErrSourceSearchBudget) {
-			return s.fallbackSourceSearch(ctx, req, view, s.handleSearchText)
+			return s.fallbackSourceSearch(ctx, req, view, func(fbCtx context.Context, fbReq mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				if fbView := requestViewFromContext(fbCtx); fbView != nil && view != nil && view.requestedSelector.Kind != "" {
+					fbView.requestedSelector = view.requestedSelector
+				}
+				return s.handleSearchText(fbCtx, fbReq)
+			})
 		}
 		return mcp.NewToolResultError("search_text: " + err.Error()), nil
 	}
@@ -92,7 +97,7 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 			resp["_limit_requested"] = requestedLimit
 		}
 	}
-	return s.respondScopedJSONOrTOON(ctx, req, resp, resolved)
+	return s.respondSearchText(ctx, req, resp, matches, resolved)
 }
 
 // Shared by the automatic source lane and canonical pending-file merge. Keep
