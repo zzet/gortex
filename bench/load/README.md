@@ -984,8 +984,11 @@ This changes when the loop uses native fallback and thus which later requests
 it makes. Compare product builds with the **same agent-loop harness revision**;
 do not pool or directly compare scores across this change.
 
-First-response accuracy counts only the first try of each logical step. A
-checkout still routing or a route moved before admission permits resending
+First-response accuracy counts only the first try of each logical step.
+An otherwise correct first reply scores `wrong_view` if only one record
+supplies `checkout_incarnation` or the two values disagree.
+
+A checkout still routing or a route moved before admission permits resending
 the same edit. Dispatcher busy replies permit resending a read or edit only
 with explicit non-delivery. Resends use bounded backoff within the original
 `--deadline`; an edit stops if another attempt as slow as the refusal plus
