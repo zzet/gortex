@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -93,5 +95,21 @@ func TestProxyAdd_PositionalURL(t *testing.T) {
 	}
 	if len(cfg.Server) != 1 || cfg.Server[0].Slug != "r3" || cfg.Server[0].URL != "https://r3.example:4747" {
 		t.Fatalf("proxy add did not persist the remote: %+v", cfg.Server)
+	}
+}
+
+func TestProxyStatusProbeAcceptsDegradedRemote(t *testing.T) {
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/health" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"degraded","indexed":true,"read_only":true,"capabilities":["subgraph"],"reasons":[{"code":"disk_low"}]}`))
+	}))
+	t.Cleanup(remote.Close)
+
+	reachable, advertised := probeRemote(daemon.ServerEntry{Slug: "degraded", URL: remote.URL})
+	if reachable != "yes" || advertised != "ro [subgraph]" {
+		t.Fatalf("proxy status degraded remote = (%q, %q), want (yes, ro [subgraph])", reachable, advertised)
 	}
 }
