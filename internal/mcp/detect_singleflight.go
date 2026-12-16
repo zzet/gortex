@@ -58,8 +58,8 @@ type detectFlight struct {
 	cancel  context.CancelFunc
 	done    chan struct{}
 	started time.Time
-	budget  *detectBudget // phase budgets sized by the starting caller's deadline
-	waiters int           // guarded by detectFlightRegistry.mu
+	budget  *detectBudget
+	waiters int // guarded by detectFlightRegistry.mu
 
 	comp *detectComputation // set before done closes
 	err  error
@@ -75,13 +75,17 @@ type detectFlightRegistry struct {
 
 // join returns the running flight for key, or registers a new one whose
 // caller is its leader and must start it.
-func (r *detectFlightRegistry) join(ctx context.Context, key detectFlightKey, budget *detectBudget) (*detectFlight, bool) {
+func (r *detectFlightRegistry) join(ctx context.Context, key detectFlightKey, budget *detectBudget) (*detectFlight, bool, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if f, ok := r.flights[key]; ok {
+		if f.waiters == 0 {
+			return f, false, true // cancelled worker still owns the key
+		}
 		f.waiters++
+		f.budget.extendFlight(budget.soft)
 		r.coalesced.Add(1)
-		return f, false
+		return f, false, false
 	}
 	flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	f := &detectFlight{
@@ -93,12 +97,12 @@ func (r *detectFlightRegistry) join(ctx context.Context, key detectFlightKey, bu
 	}
 	r.flights[key] = f
 	r.started.Add(1)
-	return f, true
+	return f, true, false
 }
 
 // leave removes one waiter. The last one to leave a running flight cancels
 // it, and a cancelled flight takes no new waiters.
-func (r *detectFlightRegistry) leave(key detectFlightKey, f *detectFlight) {
+func (r *detectFlightRegistry) leave(f *detectFlight) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	f.waiters--
@@ -110,52 +114,34 @@ func (r *detectFlightRegistry) leave(key detectFlightKey, f *detectFlight) {
 	default:
 		f.cancel()
 	}
-	if r.flights[key] == f {
-		delete(r.flights, key)
-	}
 }
 
 // finish publishes the flight's outcome and removes its entry.
 func (r *detectFlightRegistry) finish(key detectFlightKey, f *detectFlight, comp *detectComputation, err error) {
-	f.comp, f.err = comp, err
-	close(f.done)
-	f.cancel()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	f.comp, f.err = comp, err
 	if r.flights[key] == f {
 		delete(r.flights, key)
 	}
+	close(f.done)
+	f.cancel()
 }
 
-// await waits for the flight, the caller's cancel, or the point where the
-// caller must answer with what it has: half the serialization reserve before
-// its deadline, so a flight sized by the same deadline normally finishes
-// first. cut reports that last case.
-func (r *detectFlightRegistry) await(ctx context.Context, key detectFlightKey, f *detectFlight) (comp *detectComputation, cut bool, err error) {
-	var answerBy <-chan time.Time
-	if deadline, ok := ctx.Deadline(); ok {
-		timer := time.NewTimer(time.Until(deadline.Add(-detectSerializeReserve / 2)))
-		defer timer.Stop()
-		answerBy = timer.C
-	}
+// waitDetectFlight waits for a worker or for this caller's answer boundary.
+// A draining worker has no result for the retry that is waiting on its exit.
+func waitDetectFlight(ctx context.Context, f *detectFlight, answerBy <-chan time.Time) (cut bool, err error) {
 	select {
 	case <-f.done:
-		if callerCancelled(ctx) {
-			// A caller that gave up gets its context error, even when the
-			// computation finished in the same instant.
-			return nil, false, ctx.Err()
-		}
-		return f.comp, false, f.err
 	case <-ctx.Done():
-		r.leave(key, f)
-		if callerCancelled(ctx) {
-			return nil, false, ctx.Err()
-		}
-		return nil, true, nil
+		cut = true
 	case <-answerBy:
-		r.leave(key, f)
-		return nil, true, nil
+		cut = true
 	}
+	if callerCancelled(ctx) {
+		return false, ctx.Err()
+	}
+	return cut, nil
 }
 
 // size is the number of registered flights, for tests.
@@ -196,12 +182,14 @@ func (s *Server) detectCompute(ctx context.Context, budget *detectBudget, in det
 		return nil, err
 	}
 	comp := &detectComputation{diff: joined, unjoined: unjoined}
-	if len(joined.ChangedSymbols) == 0 {
-		return comp, nil
+	symbolIDs := make([]string, 0, len(joined.ChangedSymbols))
+	for _, cs := range joined.ChangedSymbols {
+		if !cs.Untracked {
+			symbolIDs = append(symbolIDs, cs.ID)
+		}
 	}
-	symbolIDs := make([]string, len(joined.ChangedSymbols))
-	for i, cs := range joined.ChangedSymbols {
-		symbolIDs[i] = cs.ID
+	if len(symbolIDs) == 0 {
+		return comp, nil
 	}
 	if in.canonical {
 		// The walk reads the changed symbols' callers, and an edit outside
@@ -225,33 +213,56 @@ func (s *Server) detectCompute(ctx context.Context, budget *detectBudget, in det
 // concurrent calls when the call is shareable. coalesced and age describe a
 // call that joined another's computation.
 func (s *Server) detectComputeShared(ctx context.Context, budget *detectBudget, key detectFlightKey, shareable bool, in detectComputeInput) (comp *detectComputation, coalesced bool, age time.Duration, err error) {
-	if !shareable {
+	// An explicit freshness policy belongs to one request. The detached
+	// worker only shares the default canonical freshness policy.
+	if !shareable || in.freshness.requireFresh || in.freshness.hasDeadline {
 		comp, err = s.detectCompute(ctx, budget, in)
 		return comp, false, 0, err
 	}
-	f, leader := s.detectFlights.join(ctx, key, budget)
-	if leader {
-		go s.runDetectFlight(key, f, in)
+	deadline := budget.flightWaitBy(ctx)
+	var answerBy <-chan time.Time
+	if !deadline.IsZero() {
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		answerBy = timer.C
 	}
-	comp, cut, err := s.detectFlights.await(ctx, key, f)
-	if !leader {
-		coalesced, age = true, time.Since(f.started)
-	}
-	if err != nil {
-		return nil, coalesced, age, err
-	}
-	if cut {
-		// This call's deadline came before the shared computation finished:
-		// answer with the diff and no symbols, labelled partial.
+	partial := func() *detectComputation {
 		budget.hit(detectPhaseLower)
 		return &detectComputation{
 			diff:     in.diff,
 			unjoined: append([]string(nil), in.diff.ChangedFiles...),
 			waitCut:  true,
-		}, coalesced, age, nil
+		}
 	}
-	budget.absorb(f.budget)
-	return comp, coalesced, age, nil
+	for {
+		if callerCancelled(ctx) {
+			return nil, false, 0, ctx.Err()
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return partial(), false, 0, nil
+		}
+		f, leader, draining := s.detectFlights.join(ctx, key, budget)
+		if leader {
+			go s.runDetectFlight(key, f, in)
+		}
+		cut, err := waitDetectFlight(ctx, f, answerBy)
+		if !draining {
+			s.detectFlights.leave(f)
+			if !leader {
+				coalesced, age = true, time.Since(f.started)
+			}
+		}
+		if err != nil {
+			return nil, coalesced, age, err
+		}
+		if cut {
+			return partial(), coalesced, age, nil
+		}
+		if !draining {
+			budget.absorb(f.budget)
+			return f.comp, coalesced, age, f.err
+		}
+	}
 }
 
 func (s *Server) runDetectFlight(key detectFlightKey, f *detectFlight, in detectComputeInput) {
@@ -267,6 +278,9 @@ func (s *Server) runDetectFlight(key detectFlightKey, f *detectFlight, in detect
 		}
 		s.detectFlights.finish(key, f, comp, err)
 	}()
+	// The ordinary canonical freshness wait has a fixed cap. It must not
+	// inherit the first caller's deadline while other callers remain.
+	in.deadline = relationWaitDeadline(f.ctx, in.freshness)
 	comp, err = s.detectCompute(f.ctx, f.budget, in)
 }
 

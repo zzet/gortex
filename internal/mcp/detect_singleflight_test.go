@@ -150,19 +150,22 @@ func TestDetectSingleFlightScopeIsolation(t *testing.T) {
 		}
 		var r detectFlightRegistry
 		budget := newDetectBudget(context.Background())
-		first, leader := r.join(context.Background(), base, budget)
+		first, leader, draining := r.join(context.Background(), base, budget)
+		require.False(t, draining)
 		require.True(t, leader)
 		keys := map[detectFlightKey]*detectFlight{base: first}
 		for name, vary := range variants {
 			key := base
 			vary(&key)
-			flight, leader := r.join(context.Background(), key, budget)
+			flight, leader, draining := r.join(context.Background(), key, budget)
+			require.False(t, draining)
 			require.True(t, leader, "%s did not start its own computation", name)
 			require.NotSame(t, first, flight, name)
 			keys[key] = flight
 		}
 		require.EqualValues(t, 1+len(variants), r.started.Load())
-		again, leader := r.join(context.Background(), base, budget)
+		again, leader, draining := r.join(context.Background(), base, budget)
+		require.False(t, draining)
 		require.False(t, leader)
 		require.Same(t, first, again)
 		for key, flight := range keys {
