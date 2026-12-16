@@ -795,9 +795,9 @@ type CheckoutCoordinator struct {
 	cycleSampleHook func(context.Context) error
 
 	// laneYields is how many background cycles in a row gave the build lane
-	// up to an interactive build (ViewBuildGate.NoteYieldable). A cycle that
-	// runs to an outcome resets it; past maxViewBuildYields the gate arms
-	// nothing and the background work runs to completion. Guarded by mu.
+	// up to an interactive build (ViewBuildGate.NoteYieldable). Checkout cycles
+	// always arm with count 0 (so maxViewBuildYields does not stop yielding);
+	// a cycle that runs to an outcome resets this counter. Guarded by mu.
 	laneYields int
 
 	// selectionDemand promotes a queued build independently of the debounce
@@ -1764,6 +1764,8 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 				if !laneYield.commit() {
 					return false
 				}
+				importLane.promoted = false
+				importLane.interactiveHeld.Store(false)
 				release()
 				release = func() {}
 				return true
@@ -1779,14 +1781,19 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 				resumedPriority := ViewBuildBackground
 				if c.gate.ActivePriority() == ViewBuildInteractive {
 					resumedPriority = ViewBuildInteractive
-					importLane.promoted = true
-					ctx = store_sqlite.WithCheckoutWithdrawalLane(ctx)
 				}
+				promoted := resumedPriority == ViewBuildInteractive
+				importLane.promoted = promoted
+				importLane.interactiveHeld.Store(promoted)
 				withdraw := c.gate.NoteHolder(ViewBuildLaneHolder{
 					Kind: "checkout_import_publication", CheckoutID: c.checkoutID,
 					Priority: viewBuildPriorityLabel(resumedPriority), Root: c.root, Reason: reason,
 				})
-				release = func() { withdraw(); next() }
+				release = func() {
+					importLane.interactiveHeld.Store(false)
+					withdraw()
+					next()
+				}
 				return ctx, nil
 			},
 			arm: func(ctx context.Context) error {
@@ -1797,6 +1804,9 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 			gate: c.gate,
 		}
 		ctx = context.WithValue(ctx, importBuildLaneKey{}, importLane)
+		ctx = store_sqlite.WithCheckoutWithdrawalLaneWhen(ctx, importLane.holdsInteractiveLane)
+	}
+	if priority == ViewBuildBackground {
 		ctx, treeMove = c.armTreeMoveAbort(ctx, cycleStarted)
 		defer c.disarmTreeMoveAbort(treeMove)
 	}

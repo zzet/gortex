@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -236,6 +237,13 @@ func TestCheckoutSelectionKeepsLaneThroughCommitFlipAndDirtySlot(t *testing.T) {
 
 	savedID, savedWT := f.checkoutID, f.worktree
 	f.checkoutID, f.worktree = selID, selWT
+	var orderMu sync.Mutex
+	var events []string
+	recordEvent := func(ev string) {
+		orderMu.Lock()
+		events = append(events, ev)
+		orderMu.Unlock()
+	}
 	selDone := make(chan CheckoutCycle, 1)
 	var selDoneOnce sync.Once
 	var holderPriority string
@@ -244,7 +252,10 @@ func TestCheckoutSelectionKeepsLaneThroughCommitFlipAndDirtySlot(t *testing.T) {
 		Debounce: 5 * time.Millisecond,
 		cycleDone: func(cy CheckoutCycle) {
 			if cy.Err != nil || (!cy.Rescheduled && !cy.Deferred && cy.YieldedTo == "" && cy.CommitGenerationID != 0 && cy.DirtyGenerationID != 0) {
-				selDoneOnce.Do(func() { selDone <- cy })
+				selDoneOnce.Do(func() {
+					recordEvent("sel_done")
+					selDone <- cy
+				})
 			}
 		},
 	})
@@ -277,6 +288,7 @@ func TestCheckoutSelectionKeepsLaneThroughCommitFlipAndDirtySlot(t *testing.T) {
 			return
 		}
 		defer rel()
+		recordEvent("blocker_acquired")
 		close(blockerAcquired)
 		<-releaseBlocker
 	}()
@@ -293,25 +305,33 @@ func TestCheckoutSelectionKeepsLaneThroughCommitFlipAndDirtySlot(t *testing.T) {
 	// Yield the initial background holder so the promoted selection runs.
 	holdRelease()
 
+	var cy CheckoutCycle
 	select {
-	case cy := <-selDone:
-		if cy.Err != nil {
-			t.Fatalf("promoted selection cycle failed: %v", cy.Err)
-		}
-		if cy.CommitGenerationID <= 0 || cy.DirtyGenerationID <= 0 {
-			t.Fatalf("promoted selection did not settle both slots: %+v", cy)
-		}
+	case cy = <-selDone:
 	case <-blockerAcquired:
-		t.Fatal("competing background waiter acquired the lane before the promoted selection finished its cycle")
+		// If selDone already fired and released the lane before we entered
+		// select, Go may pick blockerAcquired first. Confirm selDone is
+		// already ready rather than treating scheduler order as a failure.
+		select {
+		case cy = <-selDone:
+		case <-time.After(100 * time.Millisecond):
+			t.Fatal("competing background waiter acquired the lane before the promoted selection finished its cycle")
+		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("promoted selection timed out")
+	}
+	if cy.Err != nil {
+		t.Fatalf("promoted selection cycle failed: %v", cy.Err)
+	}
+	if cy.CommitGenerationID <= 0 || cy.DirtyGenerationID <= 0 {
+		t.Fatalf("promoted selection did not settle both slots: %+v", cy)
 	}
 	if holderPriority != "interactive" {
 		t.Fatalf("promoted selection holder priority = %q, want %q", holderPriority, "interactive")
 	}
 
 	// After the promoted selection completes, the queued background waiter
-	// must be granted the lane.
+	// must be granted the lane, strictly after sel_done was recorded.
 	select {
 	case <-blockerAcquired:
 	case <-time.After(3 * time.Second):
@@ -319,6 +339,173 @@ func TestCheckoutSelectionKeepsLaneThroughCommitFlipAndDirtySlot(t *testing.T) {
 	}
 	close(releaseBlocker)
 	<-blockerDone
+
+	orderMu.Lock()
+	gotOrder := slices.Clone(events)
+	orderMu.Unlock()
+	if !slices.Equal(gotOrder, []string{"sel_done", "blocker_acquired"}) {
+		t.Fatalf("event order = %v, want [sel_done blocker_acquired]", gotOrder)
+	}
+}
+
+// TestCheckoutSelectionPromotedBeforeGrantStillAbortsOnTreeMove verifies that
+// promoting a background cycle to interactive on the build lane keeps the
+// cycle's working-tree movement abort armed: the work is still a non-ticket
+// build of a working tree that may be moving.
+func TestCheckoutSelectionPromotedBeforeGrantStillAbortsOnTreeMove(t *testing.T) {
+	root, sampler := motionRepo(t)
+	gate := NewViewBuildGate()
+	gate.Open()
+
+	holdRelease, err := gate.Acquire(t.Context(), ViewBuildBackground)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holdRelease()
+
+	building := make(chan struct{})
+	canceled := make(chan struct{})
+	var holderPriority string
+	c, outcomes := startMotionCycle(t, gate, root, sampler, nil, func(ctx context.Context) {
+		if h := gate.Stats().Holder; h != nil {
+			holderPriority = h.Priority
+		}
+		close(building)
+		<-ctx.Done()
+		close(canceled)
+	})
+	awaitCheckoutSelectionQueues(t, gate, 0, 1)
+
+	c.PrioritizeSelection()
+	awaitCheckoutSelectionQueues(t, gate, 1, 0)
+	holdRelease()
+
+	select {
+	case <-building:
+	case <-time.After(3 * time.Second):
+		t.Fatal("promoted cycle was not admitted")
+	}
+	if holderPriority != "interactive" {
+		t.Fatalf("promoted holder priority = %q, want %q", holderPriority, "interactive")
+	}
+
+	c.noteFilesystemChange([]string{filepath.Join(root, "pkg", "new.go")})
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a change in a directory the promoted cycle reads did not abort it")
+	}
+	out := awaitMotionOutcome(t, outcomes)
+	if out.Err != nil || !out.Rescheduled || out.YieldedTo != treeMovedReason {
+		t.Fatalf("abandoned promoted cycle = %+v, want rescheduled with yielded_to=%s", out, treeMovedReason)
+	}
+}
+
+// TestCheckoutSelectionMidCyclePromotionAndBackgroundReset verifies that:
+//  1. When a detached background cycle is promoted on lane.reenter (even if
+//     the caller discards the returned context), lane.promoted and
+//     lane.holdsInteractiveLane() both flip to true.
+//  2. If the lane is later released and re-acquired at background priority,
+//     lane.promoted and lane.holdsInteractiveLane() both reset to false and
+//     background yield is re-armed.
+func TestCheckoutSelectionMidCyclePromotionAndBackgroundReset(t *testing.T) {
+	gate := NewViewBuildGate()
+	gate.Open()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	c := &CheckoutCoordinator{
+		checkoutID:     "mid-cycle-promote",
+		gate:           gate,
+		logger:         zap.NewNop(),
+		signal:         make(chan struct{}, 1),
+		done:           make(chan struct{}),
+		lifetime:       ctx,
+		cyclePreflight: func(context.Context) (CheckoutCycle, bool) { return CheckoutCycle{}, false },
+	}
+	errCh := make(chan error, 1)
+	c.cycleBarrier = func(cycleCtx context.Context) {
+		defer cancel()
+		lane, _ := cycleCtx.Value(importBuildLaneKey{}).(*importBuildLane)
+		if lane == nil {
+			errCh <- fmt.Errorf("background cycle missing importBuildLane")
+			return
+		}
+		if lane.promoted || lane.holdsInteractiveLane() {
+			errCh <- fmt.Errorf("initial background grant should not be promoted")
+			return
+		}
+
+		// Detach, trigger selection demand, and reenter while discarding the
+		// returned context (as fold beforePublish and preamble fallbacks do).
+		lane.leave()
+		c.PrioritizeSelection()
+		if _, err := lane.reenter(cycleCtx, false); err != nil {
+			errCh <- fmt.Errorf("promoted reenter failed: %w", err)
+			return
+		}
+		if !lane.promoted || !lane.holdsInteractiveLane() {
+			errCh <- fmt.Errorf("after promoted reenter: promoted=%v interactiveHeld=%v, want true/true", lane.promoted, lane.holdsInteractiveLane())
+			return
+		}
+		if h := gate.Stats().Holder; h == nil || h.Priority != "interactive" {
+			errCh <- fmt.Errorf("holder after promoted reenter = %+v, want interactive", h)
+			return
+		}
+
+		// Detach again and re-acquire at background (selection token was
+		// consumed): promoted and interactiveHeld must reset, and yieldable
+		// reentry must re-arm background yield.
+		lane.leave()
+		if lane.promoted || lane.holdsInteractiveLane() {
+			errCh <- fmt.Errorf("while detached: promoted=%v interactiveHeld=%v, want false/false", lane.promoted, lane.holdsInteractiveLane())
+			return
+		}
+		if _, err := lane.reenter(cycleCtx, true); err != nil {
+			errCh <- fmt.Errorf("background reenter failed: %w", err)
+			return
+		}
+		if lane.promoted || lane.holdsInteractiveLane() {
+			errCh <- fmt.Errorf("after background reenter: promoted=%v interactiveHeld=%v, want false/false", lane.promoted, lane.holdsInteractiveLane())
+			return
+		}
+		if h := gate.Stats().Holder; h == nil || h.Priority != "background" {
+			errCh <- fmt.Errorf("holder after background reenter = %+v, want background", h)
+			return
+		}
+
+		// Verify background yield was actually re-armed: an interactive
+		// waiter must cancel cycleCtx.
+		waitCtx, stopWait := context.WithCancel(t.Context())
+		defer stopWait()
+		go func() {
+			rel, err := gate.Acquire(waitCtx, ViewBuildInteractive)
+			if err == nil {
+				rel()
+			}
+		}()
+		select {
+		case <-cycleCtx.Done():
+			errCh <- nil
+		case <-time.After(3 * time.Second):
+			errCh <- fmt.Errorf("background yield was not re-armed after resetting promoted state")
+		}
+	}
+
+	go func() {
+		defer close(c.done)
+		c.cycle(ctx)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("mid-cycle promotion test timed out")
+	}
+	awaitCheckoutSelectionStopped(t, c)
 }
 
 func TestCheckoutSelectionBeforeFirstCycleUsesInteractiveAdmission(t *testing.T) {

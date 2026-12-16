@@ -109,11 +109,15 @@ func (c *CheckoutCoordinator) foldImportChain(
 				// The sealed payload is immutable; its catalog readback and
 				// copy-owner cleanup do not need the physical build lane. The
 				// ancestry/preparation pins remain held until the guarded flip.
+				// If beforePublish promoted this cycle to interactive, keep the
+				// physical lane through the flip instead of handing it back.
 				afterPublish: func(generationID int64) {
 					if c.leases != nil {
 						releasePublished = c.leases.Acquire(generationID).Release
 					}
-					lane.leave()
+					if !lane.promoted {
+						lane.leave()
+					}
 				},
 			})
 			copier = c.copyChainInSteps

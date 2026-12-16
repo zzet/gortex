@@ -192,7 +192,7 @@ func (s *Store) awaitWarmupWAL(ctx context.Context, maxWait time.Duration) error
 	}
 	s.warmupWALWaiters.Add(1)
 	defer s.warmupWALWaiters.Add(-1)
-	if own, _ := ctx.Value(checkoutWithdrawalKey{}).(bool); own {
+	if ownsCheckoutWithdrawalLane(ctx) {
 		s.walReclaim.cycle.withdrawalWaiting.Add(1)
 		defer s.walReclaim.cycle.withdrawalWaiting.Add(-1)
 	}

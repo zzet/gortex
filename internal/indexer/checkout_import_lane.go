@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -34,8 +35,13 @@ type importBuildLane struct {
 	arm                func(context.Context) error
 	detached           bool
 	promoted           bool
+	interactiveHeld    atomic.Bool
 	preparationRelease func()
 	preambleFence      func(context.Context) error
+}
+
+func (l *importBuildLane) holdsInteractiveLane() bool {
+	return l != nil && l.interactiveHeld.Load()
 }
 
 func (l *importBuildLane) begin(ctx context.Context) (func(), error) {

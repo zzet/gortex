@@ -256,6 +256,19 @@ func TestPayloadWithdrawalSharesWaitAcrossPhases(t *testing.T) {
 	require.Zero(t, s.warmupWALWaiters.Load())
 }
 
+func TestWithCheckoutWithdrawalLaneWhenDynamic(t *testing.T) {
+	active := false
+	ctx := WithCheckoutWithdrawalLaneWhen(t.Context(), func() bool { return active })
+	require.False(t, ownsCheckoutWithdrawalLane(ctx))
+	active = true
+	require.True(t, ownsCheckoutWithdrawalLane(ctx))
+	active = false
+	require.False(t, ownsCheckoutWithdrawalLane(ctx))
+	require.True(t, ownsCheckoutWithdrawalLane(WithCheckoutWithdrawalLane(t.Context())))
+	require.False(t, ownsCheckoutWithdrawalLane(t.Context()))
+	require.False(t, ownsCheckoutWithdrawalLane(nil))
+}
+
 // BenchmarkPayloadWithdrawal times the ready-to-publish tail over the same
 // already indexed snapshot. The reference does the former incident deletion,
 // exact cleanup and restore. Neither run times fixture creation or seeding.
