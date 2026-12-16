@@ -1644,14 +1644,15 @@ type SearchConfig struct {
 	// Tri-state:
 	//   - unset (nil, default): the rerank semantic-cosine channel stays
 	//     active using the baked GloVe vectors (or an already-installed
-	//     local potion model) and makes no network request unless
-	//     embeddings are enabled, in which case potion-code-16M-v2 may
-	//     be downloaded on first use.
+	//     local potion model) and makes no network request unless the
+	//     `local` embeddings provider is active (`embedding.provider: local`),
+	//     in which case potion-code-16M-v2 may be downloaded on first use
+	//     (`static` and `api` providers do not trigger a download).
 	//   - true: explicitly opt into downloading and using
-	//     potion-code-16M-v2 even when embeddings are disabled.
+	//     potion-code-16M-v2 regardless of `embedding.provider`.
 	//   - false: disable the rerank semantic-cosine channel completely
-	//     (never loads or downloads potion, even if embeddings are
-	//     enabled; use on memory-constrained machines).
+	//     (never loads or downloads potion, even when using the `local`
+	//     embeddings provider; use on memory-constrained machines).
 	RerankEmbedder *bool `mapstructure:"rerank_embedder" yaml:"rerank_embedder,omitempty"`
 
 	// EquivalenceClasses enables deterministic, LLM-free query
@@ -1734,20 +1735,20 @@ func (c SearchConfig) RerankEmbedderEnabled() bool {
 // first use, along with the human-readable reason for logging.
 //
 // Precedence:
-//   - explicit search.rerank_embedder: false -> never download (even if
-//     embeddings are enabled).
+//   - explicit search.rerank_embedder: false -> never download (even when
+//     using the local embeddings provider).
 //   - explicit search.rerank_embedder: true  -> allowed ("search.rerank_embedder: true").
-//   - unset (nil)                            -> allowed only when embeddingsEnabled
-//     is true ("embeddings enabled"); otherwise false (no network request).
-func (c SearchConfig) RerankEmbedderDownloadAllowed(embeddingsEnabled bool) (bool, string) {
+//   - unset (nil)                            -> allowed only when localEmbeddings
+//     is true ("local embeddings provider"); otherwise false (no network request).
+func (c SearchConfig) RerankEmbedderDownloadAllowed(localEmbeddings bool) (bool, string) {
 	if c.RerankEmbedder != nil {
 		if !*c.RerankEmbedder {
 			return false, ""
 		}
 		return true, "search.rerank_embedder: true"
 	}
-	if embeddingsEnabled {
-		return true, "embeddings enabled"
+	if localEmbeddings {
+		return true, "local embeddings provider"
 	}
 	return false, ""
 }

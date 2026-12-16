@@ -73,9 +73,9 @@ func TestSharedCodeEmbedder_OptInDownloadAndFailureLogging(t *testing.T) {
 			wantErrSubstr: "network unreachable",
 		},
 		{
-			name:          "embeddings_enabled_http_503",
-			optInReason:   "embeddings enabled",
-			wantReasonLog: "embeddings enabled",
+			name:          "local_embeddings_provider_http_503",
+			optInReason:   "local embeddings provider",
+			wantReasonLog: "local embeddings provider",
 			roundTrip: func(*http.Request) (*http.Response, error) {
 				return &http.Response{
 					StatusCode: http.StatusServiceUnavailable,
@@ -370,4 +370,34 @@ func TestIsTestExecutable_EmptyArgsAndSetLoggerNil(t *testing.T) {
 	}
 	SetLogger(nil)
 	sharedCodeLogger.Load().Info("nop logger must not panic")
+}
+
+func TestClearLogger_OnlyClearsMatchingLogger(t *testing.T) {
+	resetSharedCode(t)
+
+	core1, _ := observer.New(zapcore.InfoLevel)
+	core2, _ := observer.New(zapcore.InfoLevel)
+	l1 := zap.New(core1)
+	l2 := zap.New(core2)
+
+	SetLogger(l1)
+	SetLogger(l2)
+
+	// Clearing an older logger must not clobber the newer one.
+	ClearLogger(l1)
+	if got := sharedCodeLogger.Load(); got != l2 {
+		t.Fatalf("ClearLogger(older) clobbered newer logger: got %p, want %p", got, l2)
+	}
+
+	// Clearing nil is a no-op.
+	ClearLogger(nil)
+	if got := sharedCodeLogger.Load(); got != l2 {
+		t.Fatalf("ClearLogger(nil) changed logger: got %p, want %p", got, l2)
+	}
+
+	// Clearing the active logger restores nopCodeLogger.
+	ClearLogger(l2)
+	if got := sharedCodeLogger.Load(); got != nopCodeLogger {
+		t.Fatalf("ClearLogger(active) = %p, want nopCodeLogger %p", got, nopCodeLogger)
+	}
 }

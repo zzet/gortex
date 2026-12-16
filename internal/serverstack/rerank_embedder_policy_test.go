@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"go.uber.org/zap"
@@ -28,6 +29,8 @@ func TestNewSharedServer_RerankEmbedderDownloadPolicy(t *testing.T) {
 		name               string
 		rerankEmbedder     *bool
 		embeddingEnabled   *bool
+		embeddingProvider  string
+		embeddingAPIURL    string
 		embedderReq        EmbedderRequest
 		env                map[string]string
 		wantRequests       int
@@ -47,23 +50,64 @@ func TestNewSharedServer_RerankEmbedderDownloadPolicy(t *testing.T) {
 			wantDownloadReason: "search.rerank_embedder: true",
 		},
 		{
-			name:               "unset_rerank_embedder_with_embeddings_enabled_by_config",
-			embeddingEnabled:   &on,
-			wantRequests:       1,
-			wantDownloadReason: "embeddings enabled",
-		},
-		{
-			name:               "unset_rerank_embedder_with_embeddings_enabled_by_flag",
-			embedderReq:        EmbedderRequest{FlagChanged: true, FlagEnabled: true},
-			wantRequests:       1,
-			wantDownloadReason: "embeddings enabled",
-		},
-		{
-			name:             "explicit_rerank_embedder_false_with_embeddings_enabled",
-			rerankEmbedder:   &off,
+			name:             "unset_rerank_embedder_with_static_embeddings_enabled_by_config_no_download",
 			embeddingEnabled: &on,
 			wantRequests:     0,
-			wantNilProvider:  true,
+		},
+		{
+			name:         "unset_rerank_embedder_with_static_embeddings_enabled_by_flag_no_download",
+			embedderReq:  EmbedderRequest{FlagChanged: true, FlagEnabled: true},
+			wantRequests: 0,
+		},
+		{
+			name:              "unset_rerank_embedder_with_api_provider_no_download",
+			embeddingProvider: "api",
+			embeddingAPIURL:   "http://localhost:11434",
+			wantRequests:      0,
+		},
+		{
+			name:         "unset_rerank_embedder_with_api_flag_url_no_download",
+			embedderReq:  EmbedderRequest{FlagURL: "http://localhost:11434"},
+			wantRequests: 0,
+		},
+		{
+			name:              "unset_rerank_embedder_with_local_provider_overridden_by_api_url_no_download",
+			embeddingProvider: "local",
+			embedderReq:       EmbedderRequest{FlagURL: "http://localhost:11434"},
+			wantRequests:      0,
+		},
+		{
+			name:              "unset_rerank_embedder_with_local_provider_disabled_by_config_no_download",
+			embeddingEnabled:  &off,
+			embeddingProvider: "local",
+			wantRequests:      0,
+		},
+		{
+			name:               "unset_rerank_embedder_with_local_provider_allows_download",
+			embeddingProvider:  "local",
+			wantRequests:       1,
+			wantDownloadReason: "local embeddings provider",
+		},
+		{
+			name:               "unset_rerank_embedder_with_local_provider_and_flag_allows_download",
+			embeddingProvider:  "local",
+			embedderReq:        EmbedderRequest{FlagChanged: true, FlagEnabled: true},
+			wantRequests:       1,
+			wantDownloadReason: "local embeddings provider",
+		},
+		{
+			name:              "explicit_rerank_embedder_false_with_local_provider",
+			rerankEmbedder:    &off,
+			embeddingProvider: "local",
+			wantRequests:      0,
+			wantNilProvider:   true,
+		},
+		{
+			name:              "unset_rerank_embedder_with_local_provider_and_GORTEX_EMBEDDING_OFFLINE_1",
+			embeddingProvider: "local",
+			env:               map[string]string{"GORTEX_EMBEDDING_OFFLINE": "1"},
+			wantRequests:      0,
+			wantSkipSubstr:    "GORTEX_EMBEDDING_OFFLINE",
 		},
 		{
 			name:           "opt_in_with_GORTEX_POTION_DOWNLOAD_0",
@@ -107,9 +151,11 @@ func TestNewSharedServer_RerankEmbedderDownloadPolicy(t *testing.T) {
 			})
 			os.Args = []string{"/usr/local/bin/gortex"}
 
-			requests := 0
-			http.DefaultTransport = roundTripFunc(func(*http.Request) (*http.Response, error) {
-				requests++
+			var potionRequests atomic.Int32
+			http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL != nil && strings.Contains(req.URL.String(), "potion-code-16M-v2") {
+					potionRequests.Add(1)
+				}
 				return nil, errors.New("offline test sentinel")
 			})
 
@@ -121,6 +167,8 @@ func TestNewSharedServer_RerankEmbedderDownloadPolicy(t *testing.T) {
 			conf.Semantic.Enabled = false
 			conf.Search.RerankEmbedder = tc.rerankEmbedder
 			conf.Embedding.Enabled = tc.embeddingEnabled
+			conf.Embedding.Provider = tc.embeddingProvider
+			conf.Embedding.APIURL = tc.embeddingAPIURL
 
 			stack, err := NewSharedServer(SharedServerConfig{
 				Lifecycle:         LifecycleDaemon,
@@ -138,8 +186,8 @@ func TestNewSharedServer_RerankEmbedderDownloadPolicy(t *testing.T) {
 			t.Cleanup(func() { _ = stack.Close() })
 
 			p := embedding.SharedCodeEmbedder()
-			if requests != tc.wantRequests {
-				t.Fatalf("potion download requests = %d, want %d", requests, tc.wantRequests)
+			if got := int(potionRequests.Load()); got != tc.wantRequests {
+				t.Fatalf("potion download requests = %d, want %d", got, tc.wantRequests)
 			}
 			if tc.wantNilProvider {
 				if p != nil {
@@ -189,5 +237,80 @@ func TestNewSharedServer_RerankEmbedderDownloadPolicy(t *testing.T) {
 				t.Errorf("unexpected skip logs: %+v", skipLogs)
 			}
 		})
+	}
+}
+
+func TestSharedServerClose_ReleasesCodeEmbedderLoggerWithoutClobberingNewerServer(t *testing.T) {
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	t.Setenv("GORTEX_POTION", "")
+	t.Setenv("GORTEX_POTION_DIR", "")
+	t.Setenv("GORTEX_POTION_DOWNLOAD", "0")
+	t.Setenv("GORTEX_EMBEDDING_OFFLINE", "")
+
+	originalArgs := os.Args
+	t.Cleanup(func() {
+		os.Args = originalArgs
+		embedding.SetLogger(nil)
+		embedding.ConfigureCodeEmbedder(true, false, "")
+	})
+	os.Args = []string{"/usr/local/bin/gortex"}
+
+	newStack := func(sub string, logger *zap.Logger) *SharedServer {
+		t.Helper()
+		dir := filepath.Join(base, sub)
+		on := true
+		conf := config.Default()
+		conf.Semantic.Enabled = false
+		conf.Search.RerankEmbedder = &on
+		s, err := NewSharedServer(SharedServerConfig{
+			Lifecycle:         LifecycleOneshot,
+			BackendPath:       filepath.Join(dir, "store.sqlite"),
+			Config:            conf,
+			Global:            &config.GlobalConfig{},
+			Logger:            logger,
+			SavingsPath:       filepath.Join(dir, "savings.sqlite"),
+			SavingsLegacyJSON: filepath.Join(dir, "savings.json"),
+		})
+		if err != nil {
+			t.Fatalf("NewSharedServer(%s): %v", sub, err)
+		}
+		return s
+	}
+
+	core1, logs1 := observer.New(zapcore.InfoLevel)
+	core2, logs2 := observer.New(zapcore.InfoLevel)
+	s1 := newStack("s1", zap.New(core1))
+	s2 := newStack("s2", zap.New(core2))
+
+	// Closing s1 must not clear s2's active logger.
+	if err := s1.Close(); err != nil {
+		t.Fatalf("s1.Close: %v", err)
+	}
+	embedding.SetCodeEmbedderEnabled(false)
+	embedding.ConfigureCodeEmbedder(true, true, "search.rerank_embedder: true")
+	_ = embedding.SharedCodeEmbedder()
+	if n := logs2.FilterMessage("embedding: rerank model download skipped; falling back to baked GloVe vectors").Len(); n != 1 {
+		t.Fatalf("s2 logger after s1.Close received %d skip logs, want 1", n)
+	}
+	if n := logs1.FilterMessage("embedding: rerank model download skipped; falling back to baked GloVe vectors").Len(); n != 0 {
+		t.Fatalf("closed s1 logger received %d skip logs, want 0", n)
+	}
+
+	// Closing s2 clears its logger so subsequent embedding logs no longer hit s2.
+	if err := s2.Close(); err != nil {
+		t.Fatalf("s2.Close: %v", err)
+	}
+	embedding.SetCodeEmbedderEnabled(false)
+	embedding.ConfigureCodeEmbedder(true, true, "search.rerank_embedder: true")
+	_ = embedding.SharedCodeEmbedder()
+	if n := logs2.FilterMessage("embedding: rerank model download skipped; falling back to baked GloVe vectors").Len(); n != 1 {
+		t.Fatalf("closed s2 logger received additional skip logs: total=%d, want 1", n)
 	}
 }

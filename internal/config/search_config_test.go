@@ -77,60 +77,60 @@ func TestDefault_IndexProseOn(t *testing.T) {
 func TestSearchConfig_RerankEmbedderPolicy(t *testing.T) {
 	on, off := true, false
 	cases := []struct {
-		name              string
-		rerankEmbedder    *bool
-		embeddingsEnabled bool
-		wantEnabled       bool
-		wantDownload      bool
-		wantReason        string
+		name            string
+		rerankEmbedder  *bool
+		localEmbeddings bool
+		wantEnabled     bool
+		wantDownload    bool
+		wantReason      string
 	}{
 		{
-			name:              "unset_embeddings_disabled",
-			rerankEmbedder:    nil,
-			embeddingsEnabled: false,
-			wantEnabled:       true,
-			wantDownload:      false,
-			wantReason:        "",
+			name:            "unset_without_local_embeddings",
+			rerankEmbedder:  nil,
+			localEmbeddings: false,
+			wantEnabled:     true,
+			wantDownload:    false,
+			wantReason:      "",
 		},
 		{
-			name:              "unset_embeddings_enabled",
-			rerankEmbedder:    nil,
-			embeddingsEnabled: true,
-			wantEnabled:       true,
-			wantDownload:      true,
-			wantReason:        "embeddings enabled",
+			name:            "unset_with_local_embeddings",
+			rerankEmbedder:  nil,
+			localEmbeddings: true,
+			wantEnabled:     true,
+			wantDownload:    true,
+			wantReason:      "local embeddings provider",
 		},
 		{
-			name:              "true_embeddings_disabled",
-			rerankEmbedder:    &on,
-			embeddingsEnabled: false,
-			wantEnabled:       true,
-			wantDownload:      true,
-			wantReason:        "search.rerank_embedder: true",
+			name:            "true_without_local_embeddings",
+			rerankEmbedder:  &on,
+			localEmbeddings: false,
+			wantEnabled:     true,
+			wantDownload:    true,
+			wantReason:      "search.rerank_embedder: true",
 		},
 		{
-			name:              "true_embeddings_enabled",
-			rerankEmbedder:    &on,
-			embeddingsEnabled: true,
-			wantEnabled:       true,
-			wantDownload:      true,
-			wantReason:        "search.rerank_embedder: true",
+			name:            "true_with_local_embeddings",
+			rerankEmbedder:  &on,
+			localEmbeddings: true,
+			wantEnabled:     true,
+			wantDownload:    true,
+			wantReason:      "search.rerank_embedder: true",
 		},
 		{
-			name:              "false_embeddings_disabled",
-			rerankEmbedder:    &off,
-			embeddingsEnabled: false,
-			wantEnabled:       false,
-			wantDownload:      false,
-			wantReason:        "",
+			name:            "false_without_local_embeddings",
+			rerankEmbedder:  &off,
+			localEmbeddings: false,
+			wantEnabled:     false,
+			wantDownload:    false,
+			wantReason:      "",
 		},
 		{
-			name:              "false_embeddings_enabled",
-			rerankEmbedder:    &off,
-			embeddingsEnabled: true,
-			wantEnabled:       false,
-			wantDownload:      false,
-			wantReason:        "",
+			name:            "false_with_local_embeddings",
+			rerankEmbedder:  &off,
+			localEmbeddings: true,
+			wantEnabled:     false,
+			wantDownload:    false,
+			wantReason:      "",
 		},
 	}
 	for _, tc := range cases {
@@ -139,10 +139,10 @@ func TestSearchConfig_RerankEmbedderPolicy(t *testing.T) {
 			if got := sc.RerankEmbedderEnabled(); got != tc.wantEnabled {
 				t.Errorf("RerankEmbedderEnabled() = %v, want %v", got, tc.wantEnabled)
 			}
-			gotDownload, gotReason := sc.RerankEmbedderDownloadAllowed(tc.embeddingsEnabled)
+			gotDownload, gotReason := sc.RerankEmbedderDownloadAllowed(tc.localEmbeddings)
 			if gotDownload != tc.wantDownload || gotReason != tc.wantReason {
 				t.Errorf("RerankEmbedderDownloadAllowed(%v) = (%v, %q), want (%v, %q)",
-					tc.embeddingsEnabled, gotDownload, gotReason, tc.wantDownload, tc.wantReason)
+					tc.localEmbeddings, gotDownload, gotReason, tc.wantDownload, tc.wantReason)
 			}
 		})
 	}

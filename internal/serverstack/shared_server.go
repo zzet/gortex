@@ -632,7 +632,7 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 
 	// Embeddings: explicit flag/env > `embedding:` config > default (off
 	// unless a real local/api provider or explicit opt-in is configured).
-	embedder, embDesc, embReport, embErr := ResolveEmbedder(cfg.Embedder, conf)
+	embedder, embProvider, embDesc, embReport, embErr := resolveEmbedderWithProvider(cfg.Embedder, conf)
 	// Probe API-backed providers up front so Dimensions() is truthful before
 	// we log it and before anything gates on the embedder width. An
 	// APIProvider reports 0 until its first embed; without this the log reads
@@ -680,10 +680,14 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 	}
 	// Configure the rerank semantic-cosine channel after ResolveEmbedder so an
 	// unset search.rerank_embedder downloads minishlab/potion-code-16M-v2 only
-	// when embeddings are enabled (explicit search.rerank_embedder: true opts
-	// in independently; explicit false disables the channel even when
-	// embeddings are enabled).
-	ConfigureCodeEmbedder(conf.Search, embedder != nil, logger)
+	// when the resolved embeddings provider is `local` (explicit
+	// search.rerank_embedder: true opts in independently; explicit false
+	// disables the channel even when using the local embeddings provider).
+	ConfigureCodeEmbedder(conf.Search, embProvider == "local", logger)
+	s.addCleanup("code_embedder_logger", func() error {
+		embedding.ClearLogger(logger)
+		return nil
+	})
 	if embedder != nil {
 		idx.SetEmbedder(embedder)
 		idx.SetEmbeddingChunkOptions(EmbeddingChunkOptions(conf))

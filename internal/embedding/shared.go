@@ -57,9 +57,10 @@ func EmbedTextFunc(p Provider) func(string) []float32 {
 // rerank's semantic-cosine channel: the optional static code model
 // (minishlab/potion-code-16M-v2) when its files resolve locally (explicit
 // dir, exec-adjacent sidecar, or per-user models dir) or when download is
-// explicitly opted in (via search.rerank_embedder: true or enabled
-// embeddings), and the baked GloVe word vectors otherwise — so default
-// installs make no network request and still get a semantic channel.
+// explicitly opted in (via search.rerank_embedder: true or the local
+// embeddings provider), and the baked GloVe word vectors otherwise — so
+// default installs make no network request and still get a semantic
+// channel.
 //
 // It is deliberately NOT a sync.Once. The potion matrix is tens of MiB and
 // a daemon that stops searching should not hold it for the rest of its
@@ -75,18 +76,29 @@ var (
 	sharedCodeDownloadReason string
 	sharedCodeReaper         bool
 	sharedCodeReady          atomic.Pointer[codeEmbedderReady]
+	nopCodeLogger            = zap.NewNop()
 	sharedCodeLogger         atomic.Pointer[zap.Logger]
 )
 
-func init() { sharedCodeLogger.Store(zap.NewNop()) }
+func init() { sharedCodeLogger.Store(nopCodeLogger) }
 
 // SetLogger installs the logger used by package embedding for model download
 // and fallback diagnostics. Passing nil restores the no-op logger.
 func SetLogger(l *zap.Logger) {
 	if l == nil {
-		l = zap.NewNop()
+		l = nopCodeLogger
 	}
 	sharedCodeLogger.Store(l)
+}
+
+// ClearLogger restores the no-op logger if l is still the installed logger.
+// Comparing pointers ensures closing an older server stack does not clear a
+// newer server's logger in the same process.
+func ClearLogger(l *zap.Logger) {
+	if l == nil {
+		return
+	}
+	sharedCodeLogger.CompareAndSwap(l, nopCodeLogger)
 }
 
 // Each publication is immutable. Refreshing usage replaces the snapshot,
@@ -123,8 +135,8 @@ func SetCodeEmbedderEnabled(enabled bool) {
 // download minishlab/potion-code-16M-v2 from Hugging Face when no local
 // copy is installed. Defaults to false (no network request; falls back to
 // baked GloVe vectors). reason names why download was opted in (for example,
-// "search.rerank_embedder: true" or "embeddings enabled") and is included
-// in download and fallback logs.
+// "search.rerank_embedder: true" or "local embeddings provider") and is
+// included in download and fallback logs.
 func SetCodeEmbedderDownloadAllowed(allowed bool, reason string) {
 	sharedCodeMu.Lock()
 	defer sharedCodeMu.Unlock()

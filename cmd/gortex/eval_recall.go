@@ -128,11 +128,12 @@ func runEvalRecall(_ *cobra.Command, _ []string) error {
 	recallLogger := newRecallLogger()
 	idx := indexer.New(g, reg, cfg.Index, recallLogger)
 
-	embedder := chooseEmbedder()
+	embedder, localEmbeddings := chooseEmbedder()
 	if embedder != nil {
 		idx.SetEmbedder(embedder)
 	}
-	serverstack.ConfigureCodeEmbedder(cfg.Search, embedder != nil, recallLogger)
+	serverstack.ConfigureCodeEmbedder(cfg.Search, localEmbeddings, recallLogger)
+	defer embedding.ClearLogger(recallLogger)
 
 	fmt.Fprintf(os.Stderr, "[gortex eval recall] indexing %s...\n", absIndex)
 	res, err := idx.Index(absIndex)
@@ -358,43 +359,45 @@ func newRecallLogger() *zap.Logger {
 // chooseEmbedder honours --embeddings-url > --embedder > --embeddings > off.
 // Default with --embeddings is the best local provider (Hugot MiniLM-L6-v2
 // auto-downloads to ~/.gortex/models/ on first use). Users can force
-// static GloVe with --embedder static.
-func chooseEmbedder() embedding.Provider {
+// static GloVe with --embedder static. The second return value reports
+// whether a local embeddings provider was selected (as opposed to api,
+// static, or disabled).
+func chooseEmbedder() (embedding.Provider, bool) {
 	if evalRecallEmbeddingsURL != "" {
 		fmt.Fprintf(os.Stderr, "[gortex eval recall] embedder: API (%s)\n", evalRecallEmbeddingsURL)
-		return embedding.NewAPIProvider(evalRecallEmbeddingsURL, evalRecallModel)
+		return embedding.NewAPIProvider(evalRecallEmbeddingsURL, evalRecallModel), false
 	}
 	if !evalRecallEmbeddings {
-		return nil
+		return nil, false
 	}
 	switch evalRecallEmbedder {
 	case "static":
 		p, err := embedding.NewStaticProvider()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[gortex eval recall] static embedder failed: %v\n", err)
-			return nil
+			return nil, false
 		}
 		fmt.Fprintln(os.Stderr, "[gortex eval recall] embedder: static (GloVe)")
-		return p
+		return p, false
 	case "hugot":
 		p, err := embedding.NewHugotProvider()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[gortex eval recall] hugot failed: %v (semantic/RRF will be skipped)\n", err)
-			return nil
+			return nil, false
 		}
 		fmt.Fprintf(os.Stderr, "[gortex eval recall] embedder: hugot (dim=%d)\n", p.Dimensions())
-		return p
+		return p, true
 	case "auto", "":
 		p, err := embedding.NewLocalProvider()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[gortex eval recall] local embedder failed: %v (semantic/RRF will be skipped)\n", err)
-			return nil
+			return nil, false
 		}
 		fmt.Fprintf(os.Stderr, "[gortex eval recall] embedder: local (%T, dim=%d)\n", p, p.Dimensions())
-		return p
+		return p, true
 	default:
 		fmt.Fprintf(os.Stderr, "[gortex eval recall] unknown --embedder %q\n", evalRecallEmbedder)
-		return nil
+		return nil, false
 	}
 }
 

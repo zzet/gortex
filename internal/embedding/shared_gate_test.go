@@ -3,8 +3,6 @@ package embedding
 import (
 	"testing"
 	"time"
-
-	"go.uber.org/zap"
 )
 
 // resetSharedCode puts the process-wide singleton back to its initial
@@ -21,7 +19,7 @@ func resetSharedCode(t *testing.T) {
 		sharedCodeReaper = false
 		sharedCodeReady.Store(nil)
 		sharedCodeMu.Unlock()
-		sharedCodeLogger.Store(zap.NewNop())
+		SetLogger(nil)
 	}
 	restore()
 	t.Cleanup(restore)
