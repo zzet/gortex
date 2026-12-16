@@ -273,6 +273,11 @@ func TestConfirmedUntrackConfigWriteFailurePreservesWholeRepository(t *testing.T
 func TestWithdrawnUntrackShutdownDoesNotWaitForTopologyAdmission(t *testing.T) {
 	f := newLifecycleFixture(t)
 	t.Cleanup(f.close)
+	var wholePurgeCalled bool
+	f.mi.graph = &withdrawnUntrackStore{Store: f.store, refuse: func(context.Context) error {
+		wholePurgeCalled = true
+		return errInjectedRepositoryPurge
+	}}
 	entry, preview := registerDrainableUntrackRepo(t, f)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	t.Cleanup(cancel)
@@ -332,6 +337,10 @@ func TestWithdrawnUntrackShutdownDoesNotWaitForTopologyAdmission(t *testing.T) {
 	}
 	require.NoError(t, applyErr)
 	require.True(t, out.Pending)
+	require.False(t, wholePurgeCalled, "shutdown cancellation must not start a whole-payload fallback")
+	persisted, err := config.LoadGlobal(f.cfgPath)
+	require.NoError(t, err)
+	require.Nil(t, persisted.FindRepoByPath(entry.Path), "pending cleanup must retain durable withdrawal")
 	require.Nil(t, f.mi.GetMetadata(preview.Prefix))
 	load, ok := f.mi.RepoLoadFor(entry.Path)
 	require.True(t, ok)
