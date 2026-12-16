@@ -266,7 +266,7 @@ func hermesAdaptiveNudge(input hermesPreToolInput, isGortexTool bool, result enr
 		st.NonSymbolicStreak = 0
 		saveSessionState(input.SessionID, st)
 		logHookDecision(input.ToolName, "", DecisionNudged, 0, 0)
-		return enrichResult{deny: true, reason: nudgeReason(downgradeReason(result))}
+		return nudgeDeny(result)
 	}
 	saveSessionState(input.SessionID, st)
 	return enrichResult{}

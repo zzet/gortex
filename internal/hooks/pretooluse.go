@@ -2,6 +2,7 @@
 package hooks
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -58,11 +59,14 @@ type HookSpecificOutput struct {
 	UpdatedInput             map[string]any `json:"updatedInput,omitempty"`
 }
 
-// enrichResult carries both the context text and whether the call should be blocked.
+// enrichResult separates hard refusals from context for permitted calls.
 type enrichResult struct {
 	context string
 	deny    bool
 	reason  string
+	// Only enrich and unlocked consult turn a denial into this advisory.
+	// Unlike context, it stays silent below the adaptive-nudge threshold.
+	onDowngrade string
 	// Explicit checkout refusal must leave the native path open even when
 	// nudge would otherwise turn an advisory into a periodic deny.
 	readOnlyAllowance bool
@@ -425,17 +429,16 @@ func emitPreToolUse(output HookOutput) {
 	fmt.Print(string(out))
 }
 
-// downgradeReason picks the human text to surface when a deny is
-// softened to additionalContext. An advisory rendering of the same
-// message wins when the enrichment supplied one: the call is about to
-// proceed, so telling the agent it was BLOCKED and how to unset a flag
-// would be two false statements in one line. Shared by ModeEnrich and
-// ModeConsultUnlock.
+// A denial is never safe to use as additionalContext. Writes already
+// carry their normal advisory in context, even with edit blocking on.
 func downgradeReason(result enrichResult) string {
-	if result.context != "" {
-		return result.context
-	}
-	return result.reason
+	return cmp.Or(result.onDowngrade, result.context)
+}
+
+// A threshold nudge really does stop this call. Keep the original remedy,
+// preferring write advice without the edit-blocking bypass instructions.
+func nudgeDeny(result enrichResult) enrichResult {
+	return enrichResult{deny: true, reason: nudgeReason(cmp.Or(result.context, result.reason))}
 }
 
 // consultUnlockReason augments a hard deny reason with the one-line
@@ -505,10 +508,7 @@ func adaptiveNudge(input HookInput, isGortexMCP bool, result enrichResult) enric
 		st.NonSymbolicStreak = 0
 		saveSessionState(input.SessionID, st)
 		logHookDecision(input.ToolName, "", DecisionNudged, 0, 0)
-		return enrichResult{
-			deny:   true,
-			reason: nudgeReason(downgradeReason(result)),
-		}
+		return nudgeDeny(result)
 	}
 
 	// Below threshold — record the streak and let the call through
@@ -610,10 +610,12 @@ func (lookup *hookRepoLookup) enrichRead(toolInput map[string]any, cwd string, p
 	// If the file is indexed, BLOCK the read and provide graph alternatives.
 	if st.Indexed {
 		outline := readOutlineEvidence(cwd, filePath, lookup.fileSummaryQuery(cwd, filePath, wtRoot))
+		advice := fmt.Sprintf("[Gortex] Read allowed: %s (%d symbols indexed). For individual symbols, `read(target:{symbol:\"<id>\"})` is available.\n", hookLabel(filePath), st.Count)
 		if wtRoot != "" {
 			return enrichResult{
-				deny:   true,
-				reason: worktreeReadDeny(filePath, wtRoot, st) + outline,
+				deny:        true,
+				reason:      worktreeReadDeny(filePath, wtRoot, st) + outline,
+				onDowngrade: advice + worktreeViewNote(wtRoot, st.View) + outline,
 			}
 		}
 		var reason strings.Builder
@@ -631,8 +633,9 @@ func (lookup *hookRepoLookup) enrichRead(toolInput map[string]any, cwd string, p
 		reason.WriteString(outline)
 
 		return enrichResult{
-			deny:   true,
-			reason: reason.String(),
+			deny:        true,
+			reason:      reason.String(),
+			onDowngrade: advice + outline,
 		}
 	}
 
@@ -760,12 +763,13 @@ func (lookup *hookRepoLookup) enrichGrep(toolInput map[string]any, cwd string, m
 	if verdict == searchScopeIndexed && mode != ModeEnrich {
 		reason := formatTrackedSearchDeny("Grep", pattern)
 		if root != "" {
-			reason = worktreeSearchDeny("Grep", pattern, root)
+			return enrichResult{
+				deny:        true,
+				reason:      worktreeSearchDeny("Grep", pattern, root),
+				onDowngrade: advice + worktreeViewNote(root, nil),
+			}
 		}
-		return enrichResult{
-			deny:   true,
-			reason: reason,
-		}
+		return enrichResult{deny: true, reason: formatTrackedSearchDeny("Grep", pattern), onDowngrade: advice}
 	}
 	if root != "" {
 		cwd = root
@@ -1003,16 +1007,21 @@ func defaultGrepGuidance() string {
 	return b.String()
 }
 
-func formatGrepDeny(pattern string, hits []grepSymbolHit) string {
+func formatGrepDeny(pattern string, hits []grepSymbolHit) enrichResult {
+	evidence := grepHitEvidence(hits)
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Gortex] BLOCKED: \"%s\" matches %d indexed symbol(s). Use `search(operation:\"symbols\")` or `relations(operation:\"usages\")`:\n\n", hookLabel(pattern), len(hits))
-	b.WriteString(grepHitEvidence(hits))
+	b.WriteString(evidence)
 	b.WriteString("\n")
 	b.WriteString("Localizing a task rather than one symbol? `explore` returns the ranked neighborhood (symbols + source + call paths) in one call.\n")
 	b.WriteString(gcxTip)
 	b.WriteString(toolref.MCPRequiredLine())
 	b.WriteString("To force text search, add a regex metachar (e.g. \\b) or quote the pattern.")
-	return b.String()
+	return enrichResult{
+		deny:        true,
+		reason:      b.String(),
+		onDowngrade: "[Gortex] Search allowed. Matching indexed symbols:\n" + evidence,
+	}
 }
 
 // A deny that only names the replacement tool costs the caller a turn to
@@ -1585,6 +1594,8 @@ func (mode Mode) enrichBashShapes(cmd, cwd string, probe fileScopeProbe, deadlin
 	return py
 }
 
+const shellReadAdvice = "[Gortex] Shell read allowed. For indexed source, `read` can also return individual symbols or a file summary."
+
 // enrichBashShellRead answers the grep, find or source read a classified
 // Bash command leads with.
 func (mode Mode) enrichBashShellRead(c BashClassification, cwd string, probe fileScopeProbe) enrichResult {
@@ -1609,7 +1620,7 @@ func (mode Mode) enrichBashShellRead(c BashClassification, cwd string, probe fil
 			reason.WriteString("  - before editing: `read(operation:\"editing_context\", target:{file:\"<path>\"})`\n")
 			reason.WriteString(gcxTip)
 			reason.WriteString(toolref.MCPRequiredLine())
-			return enrichResult{deny: true, reason: reason.String()}
+			return enrichResult{deny: true, reason: reason.String(), onDowngrade: shellReadAdvice}
 		}
 		if st.noGraphAnswer() {
 			return enrichResult{}
@@ -1764,9 +1775,12 @@ func (lookup *hookRepoLookup) enrichGlob(toolInput map[string]any, cwd string) e
 	if verdict == searchScopeIndexed {
 		var b strings.Builder
 		fmt.Fprintf(&b, "[Gortex] BLOCKED: Glob `%s` targets indexed source. Use:\n", hookLabel(pattern))
+		advice := "[Gortex] Glob allowed. For indexed filenames, `search(operation:\"files\")` is also available.\n"
 		view := ""
 		if root != "" {
-			b.WriteString(worktreeViewNote(root, nil))
+			note := worktreeViewNote(root, nil)
+			b.WriteString(note)
+			advice += note
 			view = ", " + worktreeViewSelector(root)
 		}
 		fmt.Fprintf(&b, "  - `explore(operation:\"outline\"%s)` — repository/file outline\n", view)
@@ -1775,7 +1789,7 @@ func (lookup *hookRepoLookup) enrichGlob(toolInput map[string]any, cwd string) e
 		fmt.Fprintf(&b, "  - `read(operation:\"summary\", target:{file:\"<path>\"}%s)` — a specific file overview\n", view)
 		b.WriteString(gcxTip)
 		b.WriteString(toolref.MCPRequiredLine())
-		return enrichResult{deny: true, reason: b.String()}
+		return enrichResult{deny: true, reason: b.String(), onDowngrade: advice}
 	}
 
 	return withWorktreeView(enrichResult{context: defaultGlobGuidance()}, root)

@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/daemon"
@@ -121,6 +122,35 @@ func TestNormalizeOMPEvent(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestOhMyPiIndexedReadAdvisesWithoutClaimingABlock(t *testing.T) {
+	withDaemonReachable(t, true)
+	stubFileIndexScope(t, indexedStatus(14))
+	stubFileOutline(t, &hookFileSummary{Symbols: []summaryNode{
+		{Name: "runtimeConfig", Kind: "variable", StartLine: 24},
+	}}, true)
+	payload := []byte(`{"event":"tool_call","tool_name":"read","tool_input":{"path":"nuxt.config.ts"},"cwd":"/repo"}`)
+
+	allowed := handleOhMyPi(payload, 0, ModeEnrich)
+	if allowed.Block || allowed.Reason != "" {
+		t.Fatalf("enrich refused the native read: %+v", allowed)
+	}
+	for _, want := range []string{"Read allowed", "14 symbols indexed", "runtimeConfig — nuxt.config.ts:24"} {
+		if !strings.Contains(allowed.AdditionalContext, want) {
+			t.Errorf("missing %q in advisory: %q", want, allowed.AdditionalContext)
+		}
+	}
+	for _, unwanted := range []string{"BLOCKED", "Call `explore` first", "restart the session"} {
+		if strings.Contains(allowed.AdditionalContext, unwanted) {
+			t.Errorf("allowed read got a denial instruction: %q", allowed.AdditionalContext)
+		}
+	}
+
+	denied := handleOhMyPi(payload, 0, ModeDeny)
+	if !denied.Block || !strings.Contains(denied.Reason, "BLOCKED") || denied.AdditionalContext != "" {
+		t.Fatalf("deny mode lost the real refusal: %+v", denied)
 	}
 }
 
