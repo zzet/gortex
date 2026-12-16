@@ -42,9 +42,29 @@ func (p *Planner) documentationInputs(ctx context.Context, head string, changes 
 		if !exact || len(fields) != 3 || fields[0] != "100644" || fields[1] != "blob" || !commitSHA.MatchString(fields[2]) {
 			return nil, fmt.Errorf("documentation is not an ordinary tracked blob: %s", name)
 		}
+		// The path in the tested merge and the file validated below must
+		// describe the same input, not a dirty or untracked replacement.
+		if _, err := p.exec(ctx, p.Env, "git", "--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", head, "--", name); err != nil {
+			return nil, fmt.Errorf("cannot verify documentation against the tested merge: %s: %w", name, err)
+		}
 		verified.add(name)
 	}
 	return verified, nil
+}
+
+// Called only after Select has qualified each changed input against the
+// checkout and package graph. TestDocsAdapterCountMatchesRegistry reads the
+// two counted documents directly, outside Go import and embed metadata.
+func (g Graph) onlyProductIndependentDocs(changes []Change) bool {
+	if len(changes) == 0 || len(g.documentation) != len(changes) {
+		return false
+	}
+	for name := range g.documentation {
+		if !strings.HasPrefix(name, "docs/") || name == "docs/agents.md" || name == "docs/skills.md" {
+			return false
+		}
+	}
+	return true
 }
 
 // Only docs outside known or uncertain Go package/module ownership may be

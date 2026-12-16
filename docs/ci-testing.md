@@ -94,8 +94,8 @@ test partitions out of its matrix unless one of these holds:
 
 Pushes to `main`, the nightly run and manual runs always run the macOS test
 partitions; a plain push leaves out only the deep-only `indexer-race` job (see
-[Deep runs](#deep-runs)). The single macOS `build-native` compile job runs on
-every PR either way.
+[Deep runs](#deep-runs)). Standard PRs keep the macOS `build-native` compile
+job even when they omit macOS tests.
 
 `test-selection.json` records the decision as
 `macos: {selected, reason, label, matched_paths}`, and the job summary lists the
@@ -117,8 +117,8 @@ package appears in supported build metadata. Added or modified Markdown under
 paths, ordinary tracked file modes, regular UTF-8 text without symlink ancestors,
 and no embedded, containing-package or nested-module input ownership. Unknown
 ownership remains full. A mixed Go/docs change keeps the same reverse dependency
-closure as the Go changes alone. Verified docs-only changes produce a sealed,
-explicit empty test selection; builds, lint, smoke and security remain enabled.
+closure as the Go changes alone. A verified documentation-only change can also
+skip product jobs under the narrower rule below.
 
 It requests the full suite for:
 
@@ -133,6 +133,31 @@ It requests the full suite for:
 - Missing comparison revisions, missing Git objects, failed/incomplete Go
   metadata, unsupported Go flags/workspaces/experiments, or differing normal and
   race-tagged package censuses.
+
+### When documentation can skip product jobs
+
+The plan publishes a sealed `scope` and reason in `test-selection.json` and
+reports both in the job summary. The default is `standard`. Only a verified,
+**nonempty** PR diff made entirely of qualifying Markdown under `docs/` can
+receive `docs-only`. No packages or test rows may be selected. The CLI reads
+`docs/agents.md` and `docs/skills.md` to check adapter counts, so either file
+keeps standard checks. Root and package READMEs do not qualify. Neither do
+empty comparisons, mixed changes, incomplete PR metadata, Dependabot updates,
+`ci:macos`, `ci:full` or `CI_FULL_TESTS=true`.
+
+For `docs-only`, the plan still runs the selector, runner and result-gate
+fixtures and publishes the manifest. **CI result** requires that plan to
+succeed and the product jobs to be explicitly skipped: package tests, runtime
+smoke, native, static and tagged builds, lint (including edit-loop seeds), and
+microbenchmarks. Independent security and performance workflows keep their
+own triggers. For other changes the product jobs wait for the plan, then run
+under the usual event and test-selection rules.
+
+Use `ci:full` and rerun the entire workflow if a document has an unrecognized
+consumer. To roll back the exemption, restore standard scheduling and its
+result-gate requirements together; do not remove package selection.
+
+### Comparison and package discovery
 
 `scripts/ci-select` (using the shared `internal/citest` package) selects changes
 relative to the first parent of the verified PR merge checkout. It verifies the
@@ -159,8 +184,9 @@ in the job summary and uploads the manifest. Native jobs verify manifest
 integrity/completeness, exact checkout revision, toolchain, native
 GOOS/GOARCH/CGO context and package census before filtering. Planning uncertainty
 produces an explicit full plan; an unexpected planner failure blocks CI. A
-legitimate zero-package plan is explicit and still gets builds, lint and runtime
-smoke checks. It cannot substitute for a failed plan.
+legitimate zero-package plan is explicit. It still gets builds, lint and runtime
+smoke checks unless its scope is `docs-only`. It cannot substitute for a failed
+plan.
 
 ## Test build cache
 
@@ -252,18 +278,18 @@ race detection and coverage. macOS/Windows retain native execution; whenever the
 indexer is selected on a pull request, or in any deep run, the independent macOS
 `indexer-race` job runs the watcher tests under race detection.
 
-A small Linux race smoke uses the existing production wiring tests
+For standard affected PRs, a small Linux race smoke uses the existing production wiring tests
 `TestDaemon_EndToEnd_ToolHandlerCanReturnItsDispatchSlot` and
 `TestComposeWiresTheLeaseManagerIntoTheRESTSurface` to supplement imports with
-runtime handler/transport coverage. All-OS default builds remain enabled (Linux
-in the existing `build-onnx` job), along with static/tagged builds, complete lint,
-module tidiness, CGO flag checks, benchmarks and the separate security workflows.
+runtime handler/transport coverage. Standard CI retains all-OS default builds
+(Linux in `build-onnx`), static/tagged builds, complete lint, module tidiness,
+CGO flag checks and the PR benchmarks.
 
 Only full-suite Linux coverage goes to Codecov. Affected-run coverage is kept in
 explicitly named `affected-coverage-*` artifacts and is never presented as
 whole-repository coverage. The stable **CI result** job checks the planner,
-planned test execution, smoke and unchanged build/lint gates, and rejects failed,
-cancelled, or unexpectedly skipped work. It does not replace separate security
+scope and expected job outcomes. It rejects missing or contradictory decisions,
+failed, cancelled, or unexpectedly skipped work. It does not replace separate security
 checks or change administrative rulesets.
 
 ## Validation and expected scope

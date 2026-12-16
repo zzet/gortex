@@ -57,7 +57,7 @@ jobs:
 
   plan:
     # Label gate: on a label event, only ci:macos and ci:full do work. The
-    # test and smoke jobs need this job, so they skip with it.
+    # product jobs need the plan, so they skip with it.
     if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -68,6 +68,8 @@ jobs:
       has_tests: ${{ steps.select.outputs.has_tests }}
       empty_ok: ${{ steps.select.outputs.empty_ok }}
       macos: ${{ steps.select.outputs.macos }}
+      scope: ${{ steps.select.outputs.scope }}
+      reason_json: ${{ steps.select.outputs.reason_json }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -180,9 +182,9 @@ jobs:
           retention-days: 7
 
   build-native:
-    # build-onnx already builds default Linux; always build the other OSes.
-    # The macOS build runs on every PR, even when the macOS tests do not.
-    if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full'
+    # Standard CI builds Windows and macOS even when macOS tests are omitted.
+    needs: plan
+    if: needs.plan.outputs.scope != 'docs-only'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -197,7 +199,7 @@ jobs:
 
   smoke:
     needs: plan
-    if: needs.plan.outputs.mode == 'affected'
+    if: needs.plan.outputs.mode == 'affected' && needs.plan.outputs.scope != 'docs-only'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -225,7 +227,8 @@ jobs:
     # Ubuntu 24.04 uses the same GCC 13 generation as goreleaser-cross,
     # so it reproduces the same GLIBCXX floor the
     # dynamic build used to inherit — without pulling that multi-GB image.
-    if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full'
+    needs: plan
+    if: needs.plan.outputs.scope != 'docs-only'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -267,7 +270,8 @@ jobs:
           done
 
   lint:
-    if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full'
+    needs: plan
+    if: needs.plan.outputs.scope != 'docs-only'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -334,7 +338,8 @@ jobs:
           fi
 
   build-onnx:
-    if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full'
+    needs: plan
+    if: needs.plan.outputs.scope != 'docs-only'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -370,8 +375,9 @@ jobs:
         run: go build -tags embeddings_gomlx -o gortex-gomlx-noxla ./cmd/gortex/
 
   benchmark:
+    needs: plan
     runs-on: ubuntu-24.04
-    if: github.event_name == 'pull_request' && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full')
+    if: github.event_name == 'pull_request' && needs.plan.outputs.scope != 'docs-only'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -401,7 +407,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false # This small tool needs only the standard library.
-      - name: Require the planned tests and all unchanged CI gates
+      - name: Require the planned jobs and verify intentional skips
         if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full'
         env:
           CI_NEEDS: ${{ toJSON(needs) }}

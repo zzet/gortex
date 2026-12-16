@@ -17,7 +17,7 @@ func TestDocumentationMixedChangeRetainsGoClosure(t *testing.T) {
 	f.write("docs/cli.md", "# CLI\n\nOrdinary prose.\n")
 	mixed := f.plan(f.commit())
 	requireAffected(t, mixed)
-	if mixed.EmptyOK || !reflect.DeepEqual(mixed.Packages, goOnly.Packages) || !reflect.DeepEqual(mixed.Matrix, goOnly.Matrix) {
+	if mixed.Scope != ScopeStandard || mixed.EmptyOK || !reflect.DeepEqual(mixed.Packages, goOnly.Packages) || !reflect.DeepEqual(mixed.Matrix, goOnly.Matrix) {
 		t.Fatalf("documentation changed the Go closure: %+v", mixed)
 	}
 	mixed.EmptyOK = true
@@ -33,7 +33,7 @@ func TestDocumentationOnlySelectionIsExplicitSealedAndValidated(t *testing.T) {
 	f.write("docs/cli.md", "# CLI\n\nOrdinary prose.\n")
 	m := f.plan(f.commit())
 	requireAffected(t, m)
-	if !m.EmptyOK || len(m.Matrix.Include) != 0 || m.SHA256 != m.Seal() {
+	if m.Scope != ScopeDocsOnly || !m.EmptyOK || len(m.Matrix.Include) != 0 || m.SHA256 != m.Seal() {
 		t.Fatalf("documentation was not an explicit sealed empty selection: %+v", m)
 	}
 	for target, names := range m.Packages {
@@ -44,6 +44,17 @@ func TestDocumentationOnlySelectionIsExplicitSealedAndValidated(t *testing.T) {
 	target := f.useLinuxValidationTarget()
 	if selected, err := f.planner.Validate(t.Context(), m, target, m.Census[target]); err != nil || len(selected) != 0 {
 		t.Fatalf("verified empty selection refused: %v %v", selected, err)
+	}
+	for _, scope := range []string{"", "unknown", ScopeStandard} {
+		bad := m
+		bad.Scope = scope
+		if bad.SHA256 == bad.Seal() {
+			t.Fatalf("scope %q was not covered by the seal", scope)
+		}
+		bad.SHA256 = bad.Seal()
+		if _, err := f.planner.Validate(t.Context(), bad, target, bad.Census[target]); err == nil {
+			t.Fatalf("accepted contradictory scope %q", scope)
+		}
 	}
 	m.EmptyOK = false
 	m.SHA256 = m.Seal()
@@ -83,7 +94,7 @@ func TestDocumentationUnsafeOwnershipAndContentStayFull(t *testing.T) {
 				f.write("unknown.data", "unclassified input\n")
 			}
 			m := f.plan(f.commit())
-			if m.Mode != "full" || m.EmptyOK || len(m.Matrix.Include) != fullRows(t, false) {
+			if m.Scope != ScopeStandard || m.Mode != "full" || m.EmptyOK || len(m.Matrix.Include) != fullRows(t, false) {
 				t.Fatalf("unsafe documentation omitted: %+v", m)
 			}
 		})
@@ -112,7 +123,7 @@ func TestDocumentationTrackedSymlinkModeIsNotOrdinaryEvenWithRegularCheckout(t *
 		t.Fatalf("control must use a regular checkout file: %v", err)
 	}
 	m := f.plan(head)
-	if m.Mode != "full" || !strings.Contains(m.Reason, "tracked blob") {
+	if m.Scope != ScopeStandard || m.Mode != "full" || !strings.Contains(m.Reason, "tracked blob") {
 		t.Fatalf("Git symlink mode was ignored: %+v", m)
 	}
 }
@@ -142,7 +153,7 @@ func TestDocumentationOverridesAndUnsafeStatusesRemainFull(t *testing.T) {
 		if name == "main" {
 			want--
 		}
-		if err != nil || m.Mode != "full" || m.EmptyOK || m.Deep != (name != "main") || len(m.Matrix.Include) != want {
+		if err != nil || m.Scope != ScopeStandard || m.Mode != "full" || m.EmptyOK || m.Deep != (name != "main") || len(m.Matrix.Include) != want {
 			t.Fatalf("%s override ignored: %+v %v", name, m, err)
 		}
 	}
@@ -150,6 +161,36 @@ func TestDocumentationOverridesAndUnsafeStatusesRemainFull(t *testing.T) {
 		if ordinaryChange(change) == nil {
 			t.Fatalf("unsupported documentation status/path accepted: %+v", change)
 		}
+	}
+}
+
+func TestDocumentationScopeRequiresPositiveEvidence(t *testing.T) {
+	f := newFixture(t)
+	empty := f.plan(f.base)
+	requireAffected(t, empty)
+	if !empty.EmptyOK || empty.Scope != ScopeStandard {
+		t.Fatalf("empty comparison waived product jobs: %+v", empty)
+	}
+	for _, name := range []string{"docs/agents.md", "docs/skills.md"} {
+		f.git("reset", "--hard", f.base)
+		f.write("docs/cli.md", "ordinary prose\n")
+		f.write(name, "a document checked by the CLI\n")
+		if m := f.plan(f.commit()); m.Scope != ScopeStandard {
+			t.Fatalf("direct reader of %s ignored: %+v", name, m)
+		}
+	}
+	f.git("reset", "--hard", f.base)
+	f.write("docs/cli.md", "ordinary prose\n")
+	head := f.commit()
+	labelled := f.planWith(head, macOSLabel)
+	requireAffected(t, labelled)
+	if !labelled.MacOS.Selected || labelled.Scope != ScopeStandard {
+		t.Fatalf("platform request waived product jobs: %+v", labelled)
+	}
+	event := f.pullRequestEvent(head)
+	f.write("docs/cli.md", "uncommitted replacement\n")
+	if m, err := f.planner.Plan(t.Context(), event); err != nil || m.Mode != "full" || m.Scope != ScopeStandard {
+		t.Fatalf("dirty documentation qualified: %+v, %v", m, err)
 	}
 }
 
@@ -168,7 +209,19 @@ func TestDocumentationCLIEmitsExplicitEmptyResultGateInputs(t *testing.T) {
 		t.Fatalf("selection CLI: %v: %s", err, &stderr)
 	}
 	data, err := os.ReadFile(output)
-	if err != nil || !strings.Contains(string(data), "mode=affected\ndeep=false\nhas_tests=false\nempty_ok=true\nmacos=false\n") {
-		t.Fatalf("result gate did not receive explicit validated empty outputs: %q %v", data, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputs := map[string]string{}
+	for line := range strings.SplitSeq(strings.TrimSpace(string(data)), "\n") {
+		key, value, _ := strings.Cut(line, "=")
+		outputs[key] = value
+	}
+	var reason string
+	if outputs["mode"] != "affected" || outputs["scope"] != ScopeDocsOnly || outputs["deep"] != "false" || outputs["has_tests"] != "false" || outputs["empty_ok"] != "true" || outputs["macos"] != "false" || json.Unmarshal([]byte(outputs["reason_json"]), &reason) != nil || reason != DocsOnlyReason {
+		t.Fatalf("invalid documentation receipt: %q", data)
+	}
+	if !strings.Contains(stdout.String(), reason) || !strings.Contains(stdout.String(), "skipped") || strings.Contains(stdout.String(), "Full lint, builds") {
+		t.Fatalf("incorrect job summary: %s", &stdout)
 	}
 }
