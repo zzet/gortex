@@ -185,8 +185,10 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 		if !pathContainedIn(abs, root) {
 			return "", "", fmt.Errorf("%w: %q resolves to %q, outside repo root %q", errPathEscape, rawPath, abs, root)
 		}
-		if literal, ok := sessionRelativeExisting(ctx, rawPath, abs); ok {
-			return literal, s.repoRelative(literal), nil
+		if !requestViewPathRoot(ctx).serves(prefix) {
+			if literal, ok := sessionRelativeExisting(ctx, rawPath, abs); ok {
+				return literal, s.repoRelative(literal), nil
+			}
 		}
 		// Re-root the write into the linked worktree the file belongs
 		// to when the resolved root is a main checkout that shares its

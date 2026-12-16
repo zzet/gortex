@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,6 +42,26 @@ func TestResolveFilePath_WorkspaceRelativeNestedWorktree(t *testing.T) {
 		abs, _, err := srv.resolveFilePath(ctx, prefix+"/.worktrees/feature/README.md")
 		require.NoError(t, err)
 		require.Equal(t, resolvePath(t, filepath.Join(feature, "README.md")), resolvePath(t, abs))
+	})
+
+	t.Run("read tool returns the sibling checkout file", func(t *testing.T) {
+		req := mcplib.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"path": prefix + "/.worktrees/feature/README.md"}
+		result, err := srv.handleReadFile(ctx, req)
+		require.NoError(t, err)
+		require.False(t, result.IsError, "%+v", result.Content)
+		require.Contains(t, extractTextFromContent(t, result.Content), "feature")
+	})
+
+	t.Run("missing file under both locations still fails", func(t *testing.T) {
+		abs, _, err := srv.resolveFilePath(ctx, prefix+"/.worktrees/feature/absent.md")
+		require.NoError(t, err)
+		require.Equal(t, filepath.Join(root, ".worktrees", "feature", "absent.md"), abs)
+	})
+
+	t.Run("path escaping the tracked root is still refused", func(t *testing.T) {
+		_, _, err := srv.resolveFilePath(ctx, prefix+"/../../README.md")
+		require.ErrorIs(t, err, errPathEscape)
 	})
 
 	t.Run("file under the tracked root keeps the root", func(t *testing.T) {
