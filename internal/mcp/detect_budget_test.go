@@ -539,6 +539,18 @@ func TestDetectEnvelopeGoldenShapes(t *testing.T) {
 		require.Equal(t, float64(3), payload["counts"].(map[string]any)["files"])
 		require.Equal(t, !payload["lower_bound"].(bool), payload["complete"])
 	})
+	t.Run("impact-before-reach", func(t *testing.T) {
+		f := newBudgetDetectFixture(t)
+		stubDetectImpact(t, func(context.Context, graph.Reader, []string, *analysis.CommunityResult, *analysis.ProcessResult) *analysis.ImpactResult {
+			return &analysis.ImpactResult{Risk: analysis.RiskLow, Truncated: true, LowerBound: true}
+		})
+		payload := lifecycleResultPayload(t, callChangeTool(t, f.server.handleDetectChanges, "detect_changes",
+			budgetDetectRequest(nil).Params.Arguments.(map[string]any)))
+		require.NotContains(t, payload, "reach_mode")
+		require.Equal(t, true, payload["truncated"])
+		require.Equal(t, true, payload["lower_bound"])
+		require.Equal(t, false, payload["complete"])
+	})
 	t.Run("zero-symbol", func(t *testing.T) {
 		s, root := newRelationFixture(t)
 		writeUnindexed(t, root, "notes.txt", "notes\n")

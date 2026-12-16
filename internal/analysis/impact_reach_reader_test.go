@@ -98,3 +98,18 @@ func TestAnalyzeImpactReaderReachMissWalksLive(t *testing.T) {
 		t.Fatalf("depth 1 = %v, want the live walk's Direct and Hidden", got)
 	}
 }
+
+func TestAnalyzeImpactOmitsReachModeBeforeTraversal(t *testing.T) {
+	g := newHidingImpactGraph()
+	empty := AnalyzeImpactContext(t.Context(), g, nil, nil, nil)
+	if empty.ReachMode != "" {
+		t.Fatalf("no seeds: reach mode = %q", empty.ReachMode)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	canceled := AnalyzeImpactContext(ctx, g, []string{"a.go::Seed"}, nil, nil)
+	if canceled.ReachMode != "" || !canceled.Truncated {
+		t.Fatalf("canceled before traversal: reach mode = %q, truncated = %t", canceled.ReachMode, canceled.Truncated)
+	}
+}
