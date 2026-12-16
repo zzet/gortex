@@ -2654,6 +2654,19 @@ func (s *Server) refuseRoutedViewMutation(ctx context.Context, tool string) *mcp
 		graphview.CodeViewReadOnly, tool))
 }
 
+// markPendingSourceBody withdraws exactness for a reply without source bytes.
+func markPendingSourceBody(ctx context.Context) {
+	view := requestViewFromContext(ctx)
+	if view == nil || view.rider == nil {
+		return
+	}
+	view.mu.Lock()
+	defer view.mu.Unlock()
+	if view.rider.Exact {
+		_ = view.rider.MarkFallback(view.rider.ActualView, "source_body_pending")
+	}
+}
+
 // attachViewRider puts the view fields on the response, inside the freshness
 // block every view-relevant answer already carries. It is the same rider
 // channel, extended — a second block would let a client read one and miss the

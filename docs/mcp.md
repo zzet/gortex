@@ -1065,7 +1065,7 @@ Every view-aware response says which view answered, in the same `freshness` bloc
 | `requested_view` | the selector the caller sent, rendered as `kind` plus its payload — `auto`, `base:<graph-id>`, `worktree:<checkout-id>`, `git_ref:<ref>` or `git_ref:<graph-id>:<ref>` |
 | `actual_view` | what served the request — a selector string, or the view fingerprint when the server pinned one |
 | `exact` | whether `actual_view` is the view that was requested |
-| `fallback_reason` | why it is not; set exactly when `exact` is false |
+| `fallback_reason` | why it is not; set exactly when `exact` is false. `source_body_pending` means the selected view returned an incomplete source reply without source bytes. The view identity can stay the same. |
 | `view_fingerprint` | identity of the content that answered — the authority half of every `gortex-view://` URI in the same response |
 | `requested_ref` / `resolved_ref` / `resolved_commit` / `resolved_tree` | the ref or object id the selector named, and what it resolved to when the request was served (`resolved_ref` is empty for a `commit` selector) |
 | `build_token` | an in-progress build the caller can poll |

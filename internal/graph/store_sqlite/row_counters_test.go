@@ -96,6 +96,36 @@ func TestRowCountersSeedCountsAWriteAfterTheReleaseOnce(t *testing.T) {
 	requireCountersExact(t, s, 0)
 }
 
+func TestRowCountersSeedStorageFailureLeavesCountersUnreadyUntilRetry(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "off")
+	s, err := openPristine(t, filepath.Join(t.TempDir(), "seed.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	nodes, edges := rowCounterFixture("repo/a.go", 3)
+	s.AddBatch(nodes, edges)
+
+	// Refuse the final seed write after SQLite has staged the counter rows.
+	// The same transaction must roll back both the counts and the ready bit.
+	rowCountersAfterPinHook = func() {
+		_, err := s.writerDB.ExecContext(t.Context(), `CREATE TRIGGER test_fail_row_counter_seed
+			BEFORE UPDATE OF seeded ON generation_row_counts_state WHEN NEW.seeded = 1
+			BEGIN SELECT RAISE(ABORT, 'fixture row counter seed failure'); END`)
+		require.NoError(t, err)
+	}
+	t.Cleanup(func() { rowCountersAfterPinHook = nil })
+	require.ErrorContains(t, s.EnsureRowCounters(t.Context()), "fixture row counter seed failure")
+	rowCountersAfterPinHook = nil
+	require.False(t, s.RowCountersReady())
+	require.Zero(t, exactCount(t, s, rowCountsTable, 0))
+	require.Equal(t, len(nodes), s.NodeCount())
+	require.Equal(t, len(edges), s.EdgeCount())
+
+	_, err = s.writerDB.ExecContext(t.Context(), `DROP TRIGGER test_fail_row_counter_seed`)
+	require.NoError(t, err)
+	require.NoError(t, s.EnsureRowCounters(t.Context()))
+	requireCountersExact(t, s, 0)
+}
+
 // A drifted counter is reported, repaired by the snapshot's difference, and
 // NodeCount reads the counter (so a drift would be visible there).
 func TestRowCountersDriftIsReportedAndRepaired(t *testing.T) {
