@@ -602,6 +602,8 @@ func (mw *MultiWatcher) Start() error {
 		}
 	}
 	sort.Strings(prefixes)
+	const watcherStartConcurrency = 8
+	sem := make(chan struct{}, watcherStartConcurrency)
 	results := make([]startResult, len(prefixes))
 	var wg sync.WaitGroup
 	for i, prefix := range prefixes {
@@ -628,9 +630,12 @@ func (mw *MultiWatcher) Start() error {
 			continue
 		}
 
+		w.setStartupPeerCount(len(prefixes))
 		wg.Add(1)
 		go func(slot int, prefix string, w *Watcher, rootPath string) {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			if err := w.Start([]string{rootPath}); err != nil {
 				mw.logger.Warn("failed to start watcher for repo",
 					zap.String("prefix", prefix),
@@ -1262,6 +1267,42 @@ func (mw *MultiWatcher) WatchedRepos() (live, configured int) {
 		}
 	}
 	return live, len(mw.watchers)
+}
+
+// RepoWatchStatuses returns a lock-safe per-repository snapshot of live vs
+// adaptive-poller fallback vs failed watcher status for daemon status and
+// health reporting.
+func (mw *MultiWatcher) RepoWatchStatuses() map[string]RepoWatchStatus {
+	if mw == nil {
+		return nil
+	}
+	mw.mu.Lock()
+	watchers := make(map[string]*Watcher, len(mw.watchers))
+	for prefix, w := range mw.watchers {
+		if mw.started[prefix] && w != nil {
+			watchers[prefix] = w
+		}
+	}
+	failures := make(map[string]string, len(mw.startFailures))
+	for prefix, reason := range mw.startFailures {
+		failures[prefix] = reason
+	}
+	mw.mu.Unlock()
+
+	out := make(map[string]RepoWatchStatus, len(watchers)+len(failures))
+	for prefix, reason := range failures {
+		out[prefix] = RepoWatchStatus{
+			Prefix: prefix,
+			Mode:   WatchModeFailed,
+			Reason: reason,
+		}
+	}
+	for prefix, w := range watchers {
+		st := w.WatchStatus()
+		st.Prefix = prefix
+		out[prefix] = st
+	}
+	return out
 }
 
 // AddRepo creates and starts a watcher for a newly tracked repo.
