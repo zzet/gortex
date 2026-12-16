@@ -107,9 +107,9 @@ const (
 // the rounded margin remains below 1%.
 //
 // Re-based 30100 → 30400 when the tools that honour the scope keys and
-// compact declared them (#2289), smart_context and search_text among the
-// agent tools. Measured cost is 30328 bytes; the rounded margin remains
-// below 1%.
+// compact declared them (#2289), smart_context and find_implementations
+// among the agent tools. Measured cost is 30328 bytes; the rounded margin
+// remains below 1%.
 const agentPresetByteCeiling = 30400
 
 // localizationPresetByteCeiling is the hard budget for the diet
