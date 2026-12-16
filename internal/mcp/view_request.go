@@ -539,7 +539,7 @@ func (s *Server) requestViewPolicy(req *mcp.CallToolRequest, freshness requestFr
 // operations. Exact source/file reads, filesystem-backed search, LSP work, and
 // every write effect stay strict while the checkout is unavailable.
 func (s *Server) requestAllowsGraceBaseFallback(req *mcp.CallToolRequest) bool {
-	if s == nil || s.facades == nil || req == nil || requestTargetsFile(req) {
+	if s == nil || s.facades == nil || req == nil || s.requestTargetsFile(req) {
 		return false
 	}
 
@@ -626,7 +626,12 @@ func graceFallbackSpecEligible(spec facadeOperationSpec) bool {
 // they are lowered. The capability filter above catches known file engines;
 // this guard covers graph/analysis operations whose ordinary family default is
 // broader than one request's concrete target.
-func requestTargetsFile(req *mcp.CallToolRequest) bool {
+//
+// A legacy tool's key counts only when its schema declares it (#2289): a
+// closed tool's guard reports an undeclared file as ignored, so the middleware
+// must not act on it either. Facade calls keep every key, because a facade's
+// envelope is open by design.
+func (s *Server) requestTargetsFile(req *mcp.CallToolRequest) bool {
 	if req == nil {
 		return false
 	}
@@ -634,10 +639,21 @@ func requestTargetsFile(req *mcp.CallToolRequest) bool {
 	if !ok {
 		return false
 	}
-	if _, present := args["file"]; present {
+	honoured := func(key string) bool { return true }
+	if !isFacadeToolName(req.Params.Name) {
+		// An unknown schema keeps every key: honouring file only makes the
+		// call stricter.
+		if declared := s.toolParamNames(req.Params.Name); declared != nil {
+			honoured = declared.declares
+		}
+	}
+	if _, present := args["file"]; present && honoured("file") {
 		return true
 	}
 	for _, container := range []string{"target", "to", "source", "context"} {
+		if !honoured(container) {
+			continue
+		}
 		fields, _ := args[container].(map[string]any)
 		if _, present := fields["file"]; present {
 			return true
