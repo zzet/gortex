@@ -94,6 +94,33 @@ func TestResolveFilePath_WorkspaceRelativeNestedWorktree(t *testing.T) {
 		require.Equal(t, resolvePath(t, filepath.Join(mainCheckout, "lib.go")), resolvePath(t, abs))
 	})
 
+	t.Run("routed view keeps answering for its repository", func(t *testing.T) {
+		routed := WithSessionCWD(withRequestView(context.Background(), &requestView{
+			kind: requestViewKindWorktree, viewRoot: root,
+		}), workspace)
+		abs, _, err := srv.resolveFilePath(routed, prefix+"/.worktrees/feature/README.md")
+		require.NoError(t, err)
+		require.Equal(t, resolvePath(t, root), resolvePath(t, abs)[:len(resolvePath(t, root))])
+		require.NotContains(t, resolvePath(t, abs), resolvePath(t, feature))
+	})
+
+	t.Run("session directory inside the sibling keeps prefixed paths on the root", func(t *testing.T) {
+		inside := WithSessionCWD(context.Background(), feature)
+		abs, _, err := srv.resolveFilePath(inside, prefix+"/lib.go")
+		require.NoError(t, err)
+		require.Equal(t, resolvePath(t, filepath.Join(mainCheckout, "lib.go")), resolvePath(t, abs))
+	})
+
+	t.Run("worktree of another repository is not treated as a sibling", func(t *testing.T) {
+		other := filepath.Join(t.TempDir(), "other")
+		gitInitWorktreeRepo(t, other)
+		foreign := filepath.Join(repo, ".worktrees", "foreign")
+		gitInit(t, other, "worktree", "add", "-q", "-b", "foreign", foreign)
+		abs, _, err := srv.resolveFilePath(ctx, prefix+"/.worktrees/foreign/lib.go")
+		require.NoError(t, err)
+		require.Equal(t, filepath.Join(root, ".worktrees", "foreign", "lib.go"), abs)
+	})
+
 	t.Run("no session directory keeps the old resolution", func(t *testing.T) {
 		abs, _, err := srv.resolveFilePath(context.Background(), prefix+"/.worktrees/feature/README.md")
 		require.NoError(t, err)
