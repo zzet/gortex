@@ -268,6 +268,9 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 	if e == nil || !graph.IsUnresolvedTarget(e.To) || e.Meta[graph.JSLexicalBindingMeta] != nil {
 		return nil
 	}
+	if e.Meta != nil && (e.Meta["via"] == "store-factory" || e.Meta["ref_context"] == "vue_import") {
+		return nil
+	}
 	ambient := e.Meta[graph.JSAmbientShadowMeta]
 	if ambient != nil && ambient != graph.JSShadowModule {
 		return nil
@@ -649,6 +652,9 @@ func reusableResolvedEdge(e *graph.Edge) bool {
 	if e.Meta[graph.JSLexicalBindingMeta] != nil || e.Meta[graph.JSAmbientShadowMeta] != nil {
 		return false
 	}
+	if e.Meta != nil && (e.Meta["via"] == "store-factory" || e.Meta["ref_context"] == "vue_import") {
+		return false
+	}
 	return true
 }
 
@@ -679,6 +685,7 @@ func edgeReceiverType(e *graph.Edge) string {
 // an unresolved target has been replaced by a symbol ID.
 type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
+	storeBinding, refContext                          string
 	rustParentGlob                                    bool
 }
 
@@ -688,6 +695,8 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		rustPath:         stringMeta(e.Meta, "rust_path"),
 		rustReceiver:     stringMeta(e.Meta, "rust_recv"),
 		rustReceiverExpr: stringMeta(e.Meta, "rust_recv_expr"),
+		storeBinding:     stringMeta(e.Meta, "store_binding"),
+		refContext:       stringMeta(e.Meta, "ref_context"),
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 	}
 }
@@ -699,9 +708,9 @@ func (q bindingQualifier) reuseKey() string {
 	if q == (bindingQualifier{}) {
 		return ""
 	}
-	var scratch [96]byte
+	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}

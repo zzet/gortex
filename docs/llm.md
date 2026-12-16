@@ -29,9 +29,9 @@ The backend is chosen by the `llm.provider` key. Every provider except `local` i
 
 ## Configuration
 
-The `llm:` block goes in `~/.gortex/config.yaml`. A repository's own `.gortex.yaml` — including one in the directory the daemon or `gortex mcp` starts in — is ignored for `llm:` (and for `embedding.provider` / `api_url` / `api_model`) unless `GORTEX_ALLOW_LOCAL_PROVIDERS=1` is set in the daemon's environment, so a cloned repository cannot choose which program runs or where your prompts and keys go. When that variable is set, repo-local values win per field and the global file fills the rest.
+The `llm:` block goes in `~/.gortex/config.yaml`. A tracked repository's own `.gortex.yaml` is never read for `llm:`. A `.gortex.yaml` in the directory the daemon or `gortex mcp` starts in is ignored for `llm:` (and for `embedding.provider` / `api_url` / `api_model`) unless `GORTEX_ALLOW_LOCAL_PROVIDERS=1` is set in the daemon's environment, so a cloned repository cannot choose which program runs or where your prompts and keys go. When that variable is set, repo-local values win per field and the global file fills the rest.
 
-> If you kept an `llm:` block in a repository's `.gortex.yaml`, move it to `~/.gortex/config.yaml`, or set `GORTEX_ALLOW_LOCAL_PROVIDERS=1` in the daemon's environment. The daemon logs a warning naming the settings it ignored.
+> If you kept an `llm:` block in a repository's `.gortex.yaml`, move it to `~/.gortex/config.yaml`. Setting `GORTEX_ALLOW_LOCAL_PROVIDERS=1` in the daemon's environment only helps for a file in the daemon's working directory. The daemon logs a warning naming the settings it ignored.
 
 Configure only the provider you use:
 
@@ -185,14 +185,17 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `airub` | `https://api.airub.ru/v1` | `gpt-5.4-mini` | `AIRUB_API_KEY` | `frontier` |
 | `api-route` | `https://global.api-route.com/v1` | `gpt-6.1-sol` | `API_ROUTE_API_KEY` | `frontier` |
 | `atlara` | `https://api.atlara.ai/v1` | `deepseek/deepseek-v4-flash` | `ATLARA_API_KEY` | `frontier` |
+| `brocoding` | `https://brocod.ing/v1` | `deepseek-v4.1` | `BROCODING_API_KEY` | `frontier` |
 | `cheapaimodel` | `https://api.cheapaimodel.ai/v1` | `deepseek-v4-1-flash` | `CHEAPAIMODEL_API_KEY` | `frontier` |
 | `cheaperinference` | `https://api.cheaperinference.com/v1` | `gpt-5.4-mini` | `CHEAPER_INFERENCE_API_KEY` | `frontier` |
 | `cloudgpu` | `https://cloudgpu.app/v1` | `deepseek-v4.1-flash` | `CLOUDGPU_API_KEY` | `frontier` |
 | `impact-relay` | `https://api.impact-relay.com/v1` | `deepseek-v4.1-flash-free` | `IMPACT_RELAY_API_KEY` | `frontier` |
 | `infer` | `https://infer.flow7.org/v1` | `infer/gpt-6.1-terra:low-cost` | `INFER_API_KEY` | `frontier` |
+| `kunavo` | `https://api.kunavo.com/v1` | `claude-haiku-4-5` | `KUNAVO_API_KEY` | `frontier` |
 | `llm-buzz` | `https://api.llm.buzz/api/v1` | `openai/gpt-5.4-mini` | `LLM_BUZZ_API_KEY` | `frontier` |
 | `llmtr` | `https://llmtr.com/v1` | `qwen/qwen3.8-flash` | `LLMTR_API_KEY` | `frontier` |
 | `morse` | `https://inference.trymorse.ai/v1` | `deepseek-ai/deepseek-v4.1-flash-uncensored` | `MORSE_API_KEY` | `frontier` |
+| `notholy` | `https://api.notholy.com/v1` | `notholy-vector` | `NOTHOLY_API_KEY` | `frontier` |
 | `opper` | `https://api.opper.ai/v3/compat` | `gpt-6.1-terra` | `OPPER_API_KEY` | `frontier` |
 | `requesty` | `https://router.requesty.ai/v1` (EU: `https://router.eu.requesty.ai/v1`) | `openai/gpt-4o-mini` | `REQUESTY_API_KEY` | `frontier` |
 | `runcrate` | `https://api.runcrate.ai/v1` | `deepseek-ai/DeepSeek-V4.1-Flash` | `RUNCRATE_API_KEY` | `frontier` |
@@ -201,7 +204,9 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `uberllm` | `https://api.uberllm.dev/v1` | `deepseek/deepseek-v4-flash` | `UBERLLM_API_KEY` | `frontier` |
 | `worldrouter` | `https://inference-api.worldrouter.ai/v1` | `claude-sonnet-4-6:value-lite` | `WORLDROUTER_API_KEY` | `frontier` |
 
-The `cheapaimodel`, `impact-relay` and `teamorouter` presets also send `reasoning_effort: none`: their default models reason by default, and the reasoning can use up the small output budget of the `assist` passes before any JSON is written. Kimi models accept `none` too. GLM models always reason: with `none` they returned HTTP 400 or an empty answer, and with the default effort they used up the 192-token expand budget, so they are not a good fit for `assist`.
+The `kunavo` preset uses `schema_mode: prompt`. The tool-call response schema can leave the `args` object open, which [Claude structured outputs through Kunavo](https://kunavo.com/docs/chat#json-output) reject even with `strict: false`. Gortex puts the schema in the prompt and extracts JSON from the reply.
+
+The `cheapaimodel`, `impact-relay`, `notholy` and `teamorouter` presets also send `reasoning_effort: none`: their default models reason by default, and the reasoning can use up the small output budget of the `assist` passes before any JSON is written. Kimi models accept `none` too. GLM models always reason: with `none` they returned HTTP 400 or an empty answer, and with the default effort they used up the 192-token expand budget, so they are not a good fit for `assist`.
 
 When `llm.provider` names `X`, gortex resolves it in this order: a true built-in provider `X` → your custom provider `X` (global `providers.json`, the opt-in repo-local one, or inline `llm.custom.X`) → the preset `X`. Your own entry always wins over a same-named preset, as a whole — no preset field leaks into it. `GORTEX_LLM_MODEL` / `GORTEX_LLM_EFFORT` apply on top of whichever entry is resolved.
 

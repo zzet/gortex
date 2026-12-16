@@ -93,6 +93,9 @@ func (l *CheckoutLifecycle) GrepCheckout(ctx context.Context, q CheckoutTextQuer
 	if !describes {
 		return nil, false, nil
 	}
+	// Stamped before the searcher is prepared, so the searcher limits never
+	// take a just-built index for an unused one.
+	coordinator.noteTextUse(l.clock())
 	searcher, err := coordinator.textSearcher(ctx)
 	if err == errCheckoutTextUnavailable {
 		return nil, false, nil
@@ -517,6 +520,7 @@ func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry boo
 	state.corpus = corpus
 	state.manifest, state.hasManifest = manifest, hasManifest
 	c.textKey = key
+	c.textLive.Store(true)
 	return c.textIndex, nil
 }
 
@@ -790,6 +794,20 @@ func (c *CheckoutCoordinator) noteDirtyFingerprint(fingerprint string) {
 	c.mu.Unlock()
 }
 
+// noteTextUse records that a search used the checkout's searcher at now.
+func (c *CheckoutCoordinator) noteTextUse(now time.Time) {
+	if c == nil {
+		return
+	}
+	at := now.UnixNano()
+	for {
+		prev := c.textUsedAt.Load()
+		if prev >= at || c.textUsedAt.CompareAndSwap(prev, at) {
+			return
+		}
+	}
+}
+
 // dirtyKey is the working tree the searcher is keyed by: the fingerprint of
 // the last sample a cycle took, which covers the checkout's HEAD commit and
 // every path it differs from it by. A coordinator that has not run a cycle yet
@@ -817,13 +835,22 @@ func (c *CheckoutCoordinator) releaseTextSearcher() {
 			manifest:    state.manifest,
 			hasManifest: state.hasManifest,
 			configHash:  c.configHash,
+			usedAt:      c.textUsedAt.Load(),
 		})
 	}
+	c.dropTextIndexLocked()
+	c.textMu.Unlock()
+}
+
+// dropTextIndexLocked forgets the built index and the state it was keyed to,
+// keeping the counters. The next search rebuilds from first use. Callers hold
+// textMu.
+func (c *CheckoutCoordinator) dropTextIndexLocked() {
 	c.textIndex = nil
 	c.textKey = ""
 	stats, skip := c.textState.stats, c.textState.skipPatch
 	c.textState = checkoutTextState{stats: stats, skipPatch: skip}
-	c.textMu.Unlock()
+	c.textLive.Store(false)
 }
 
 // textCorpus is the repo-relative file set the checkout's working tree

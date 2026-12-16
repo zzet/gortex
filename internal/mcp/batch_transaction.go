@@ -1527,7 +1527,7 @@ func (s *Server) admitBatchGraphRefresh(observationCtx context.Context, absPath 
 				return mutationReindexOutcome{Err: err}
 			}
 			if ticket != nil {
-				receipt := s.trackMutationTicket(ticket)
+				receipt := s.trackSessionMutationTicket(ticket, SessionIDFromContext(observationCtx))
 				s.bindBatchFilePublication(record, receipt.outcome(true))
 				s.bindReadRepairAdmission(absPath, ticket.PublicationRecord, receipt)
 				return receipt.outcome(true)
@@ -1757,7 +1757,7 @@ func (s *Server) publishCanonicalBatchGraph(ctx context.Context, state *batchTra
 						outcomes[path] = mutationReindexOutcome{Err: err}
 						continue
 					}
-					tracked := s.trackMutationTicket(tickets[filepath.Clean(path)])
+					tracked := s.trackSessionMutationTicket(tickets[filepath.Clean(path)], SessionIDFromContext(ctx))
 					outcomes[path] = tracked.outcome(true)
 					s.bindBatchFilePublication(observations[path], outcomes[path])
 				}

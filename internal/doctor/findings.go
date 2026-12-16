@@ -106,6 +106,12 @@ type AgentHooks struct {
 	// alone would tell such a user to delete working hooks.
 	DuplicateHookEvents  []string
 	DuplicateHookSources []string
+	// StopHookSources lists the Claude Code settings files, across the user
+	// and project scopes, that declare a live Gortex Stop hook. It is set only
+	// when both scopes declare one: Claude Code merges the scopes, so Stop then
+	// runs twice. The other events are written identically by `gortex install`
+	// and `gortex init` by design and are not part of this check.
+	StopHookSources []string
 }
 
 // Diagnose turns the collected evidence into ordered findings, most
@@ -280,7 +286,8 @@ func Diagnose(agent AgentHooks, summary hooks.EffectivenessSummary, adoption Ado
 	// so that event's work happens twice and the user pays for it twice.
 	//
 	// Name the duplicated events so cleanup preserves distinct hooks.
-	if len(agent.DuplicateHookEvents) > 0 && len(agent.DuplicateHookSources) > 1 {
+	// Claude Code has its own check below: only Stop is flagged there.
+	if agent.Agent != hooks.AgentClaudeCode && len(agent.DuplicateHookEvents) > 0 && len(agent.DuplicateHookSources) > 1 {
 		events := strings.Join(agent.DuplicateHookEvents, " and ")
 		remedy := fmt.Sprintf("consolidate user-layer hook declarations into one file, keep one Gortex declaration of %s, and review moved hooks in `/hooks`", events)
 		add(SeverityWarn, remedy,
@@ -288,6 +295,13 @@ func Diagnose(agent AgentHooks, summary hooks.EffectivenessSummary, adoption Ado
 			agent.Agent,
 			events,
 			strings.Join(agent.DuplicateHookSources, " and "))
+	}
+
+	if agent.Agent == hooks.AgentClaudeCode && len(agent.StopHookSources) > 1 {
+		add(SeverityWarn,
+			"remove the Gortex Stop entry from one of those files (`gortex install` and `gortex init` each write it into their own file, so re-running either adds it back there)",
+			"Gortex Stop hook declared in both user and project scope (%s) — Claude Code runs both, so the end-of-turn diagnostics run twice.",
+			strings.Join(agent.StopHookSources, " and "))
 	}
 
 	if agent.InstructionsShadowed != "" {

@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
@@ -94,7 +97,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 	// of this function) so it bounds the whole middleware chain, not just the
 	// leaf handler — the overlay build, the freshness sweep, and the response
 	// capture below all touch the graph and can block on the same locks.
-	return s.boundToolHandler(s.retryFreshSymbolSearch(s.retryProjectedSymbolSource(func(ctx context.Context, req mcp.CallToolRequest) (res *mcp.CallToolResult, retErr error) {
+	return s.boundToolHandler(s.retryFreshSymbolSearch(s.retryProjectedSymbolSource(retryFreshReadReplaced(func(ctx context.Context, req mcp.CallToolRequest) (res *mcp.CallToolResult, retErr error) {
 		ctx = s.withGuardRepoRoots(ctx)
 		if refusal := hookAnalyzeRefusal(ctx, req); refusal != nil {
 			return refusal, nil
@@ -110,7 +113,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			legacy, _ := s.legacyToolName(&request)
 			// Auditing a complete-response replay does not add a data-free
 			// pending response to symbol metadata or caller traversals.
-			if callerOwnsProjectionFacts || legacy == "get_symbol" || legacy == "get_callers" {
+			if callerOwnsProjectionFacts || legacy == "get_symbol" || legacy == "get_callers" || legacy == "get_call_chain" {
 				return nil, nil
 			}
 			pending, err := s.lateStormTransitionPending(selected, request, failure)
@@ -288,7 +291,10 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			var viewErr error
 			view, viewErr = s.resolveSourceRequestView(ctx, selector, &req, legacyName, freshness, capabilities)
 			if view == nil && viewErr == nil {
-				view, viewErr = s.resolveRequestView(ctx, selector, s.requestViewPolicy(&req, freshness))
+				// Only this selection may serve a linked checkout's withdrawn
+				// working tree, and only to the reads that bind projections.
+				selectCtx := s.withLinkedPendingRead(ctx, &req, legacyName, freshness, capabilities)
+				view, viewErr = s.resolveRequestView(selectCtx, selector, s.requestViewPolicy(&req, freshness))
 			}
 			if viewErr != nil {
 				control := checkoutControlFromContext(ctx)
@@ -379,6 +385,11 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				return mcp.NewToolResultError(err.Error()), nil
 			}
 		}
+		if legacyName == "graph_stats" {
+			if err := checkBareOwnerAggregate(ctx, bareFences, true); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+		}
 		if status := contractConsumerStatusFromContext(ctx); status != nil && status.mode == contractConsumerRequired && OverlayViewFromContext(ctx) != nil {
 			return mcp.NewToolResultError(graphview.NewViewError(graphview.CodeRequiredCapabilityIncomplete,
 				"accepted contract analysis does not certify unpublished editor buffers").Error()), nil
@@ -406,7 +417,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		}
 		indexer.StampPublicationPhase(ctx, indexer.PublicationHandlerStarted)
 		projectionTool := req.Params.Name
-		if legacyName == "get_file_summary" || legacyName == "get_callers" && auditedProjectionRead {
+		if legacyName == "get_file_summary" || (legacyName == "get_callers" || legacyName == "get_call_chain") && auditedProjectionRead {
 			// The normalized facade leaf and outer final validation must own
 			// the same attempt-local facts, not two unrelated context values.
 			projectionTool = legacyName
@@ -417,8 +428,44 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			defer releaseExplicitFreshness()
 		}
 		ctx = s.captureToolFreshness(ctx)
+		if legacyName == "diff_context" || req.Params.Name == "diff_context" {
+			ctx = withDiffContextTrimHint(ctx)
+		}
+		ctx = withExplicitBudget(ctx, req)
 		ctx, req = s.reserveToolFreshnessBudget(ctx, req.Params.Name, req)
+		// A fresh relation read reads only while no indexed file is half
+		// replaced, and is voided if a replacement began or ended during it
+		// (fresh_read_replace_guard.go).
+		var replaceGuard *freshReadGuard
+		var replaceIDs, replaceFiles []string
+		if freshReadReplaceGuarded(ctx, legacyName, req, freshness) {
+			_, replaceIDs, replaceFiles = freshnessTargets(legacyName, req)
+			guard, pending, waitErr := s.awaitQuietReplace(ctx, freshness.effectiveDeadline(time.Now(), ctx),
+				s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles))
+			if waitErr != nil {
+				return nil, waitErr
+			}
+			if pending != nil {
+				return pending, nil
+			}
+			replaceGuard = guard
+			if probe := freshReadReplaceProbe; probe != nil && replaceGuard != nil {
+				probe()
+			}
+		}
+		if view != nil && len(view.pendingGraphProjectionKeys) > 0 {
+			ctx = withRequestProjectionFacts(ctx)
+		}
 		res, hErr := s.invokeAcknowledgedLeaf(ctx, req, h)
+		// A refusal carries no answer to tear, so it stands. Audited reads
+		// with a projection allowance are checked later, once their own
+		// ownership checks have passed (below).
+		_, replaceAllowance := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
+		replaceAudited := auditedProjectionRead && replaceAllowance
+		if replaceGuard != nil && !replaceAudited && hErr == nil && (res == nil || !res.IsError) &&
+			replaceGuard.overlapped(s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles)) {
+			return nil, errFreshReadReplaced
+		}
 		if hErr == nil && res != nil && !res.IsError && lateExactnessRefusalIsSafe(req.Params.Name) {
 			if err := contractCoreReadError(ctx); err != nil {
 				res = s.metadataReadError(ctx, req, err)
@@ -446,6 +493,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// exact:false + a fallback_reason to a caller that had asked never to
 		// receive one. See refuseWithdrawnExactness.
 		if hErr == nil {
+			s.markWorktreeRouteBehind(ctx, req.Params.Name, view)
 			if refused := s.refuseWithdrawnExactness(req.Params.Name, requireExactView, view); refused != nil {
 				noteFreshSymbolWithdrawal(ctx, view, res)
 				// A late refusal is still a call that RAN, unlike every other
@@ -495,6 +543,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		s.recorder.Record("mcp_tool_call", req.Params.Name)
 		if logQuery {
 			s.queryLog.record(s, ctx, req, res, hErr, qStart)
+		}
+		if hErr == nil {
+			res = ensureExplicitJSONPayload(ctx, req.Params.Name, req, res)
 		}
 		if warming && hErr == nil {
 			res = decorateResultWithWarming(res, env)
@@ -548,6 +599,14 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 					return nil, errProjectedSourceMoved
 				}
 				res = s.metadataReadError(ctx, req, annotateProjectionReadRefusal(projectionReadFinal, projectionOwnerLive, err))
+			} else if replaceGuard != nil && replaceAudited &&
+				replaceGuard.overlapped(s.freshReadDependencyFiles(ctx, replaceIDs, replaceFiles)) {
+				// The answer passed every ownership check but a replace window
+				// overlapped it: replay through the allowance, which also
+				// discards this attempt's accepted projections. The replay
+				// waits for the re-index under a projection window of its own.
+				rearmProjectedReadBudget(ctx)
+				return nil, errProjectedSourceMoved
 			} else {
 				res, hErr = s.commitFreshSymbolPage(ctx, res, req.Params.Name, view)
 			}
@@ -558,8 +617,12 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// is what keeps the unknown-option signal alive on the case it
 		// exists for: a drifted file mid-edit carrying both riders.
 		if hErr == nil {
-			res = s.attachPendingArgGuardRider(ctx, res)
-			res = attachBareOwnerExclusionNote(ctx, res)
+			if explicitJSONRequested(req) {
+				res = s.attachExplicitJSONCorrectnessSignals(ctx, res)
+			} else {
+				res = s.attachPendingArgGuardRider(ctx, res)
+				res = attachBareOwnerExclusionNote(ctx, res)
+			}
 		}
 		// Capture large successful responses into the session ring so
 		// the post-filter tools can re-cut them without re-querying.
@@ -571,12 +634,370 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// (momentum.go). No-op for non-read tools and error results.
 		if hErr == nil {
 			res = s.maybeAttachMomentumNote(ctx, req.Params.Name, res)
-			if _, reserved := ctx.Value(toolFreshnessBudgetKey{}).(int); reserved {
-				res = fitToolFreshnessBudget(ctx, req, res)
+			res = separateExplicitJSONDiagnostics(req, res)
+			fitReq := s.normalizeFacadeFitRequest(req)
+			_, reserved := ctx.Value(toolFreshnessBudgetKey{}).(toolFreshnessBudget)
+			activeView := requestViewFromContext(ctx)
+			if activeView == nil {
+				activeView = view
 			}
+			if reserved || (activeView != nil && activeView.rider != nil && isRoutedPaginatedTool(fitReq.Params.Name)) {
+				res = fitToolFreshnessBudget(ctx, fitReq, res)
+			}
+			res = fitExplicitWrappedTextBudget(ctx, req, res)
 		}
 		return res, hErr
-	})))
+	}))))
+}
+
+// ExplicitJSONRequestedArgs reports whether args explicitly asks for JSON
+// output without overriding it via compact: true. Facade calls resolve compact
+// and format across facade containers in normalizeFacadeArguments order;
+// legacy (non-facade) calls inspect top-level keys only.
+func ExplicitJSONRequestedArgs(args map[string]any, facade bool) bool {
+	if len(args) == 0 {
+		return false
+	}
+	var (
+		compact bool
+		format  string
+	)
+	apply := func(m map[string]any) {
+		if m == nil {
+			return
+		}
+		if v, ok := m["compact"].(bool); ok {
+			compact = v
+		}
+		if v, ok := m["format"].(string); ok {
+			format = v
+		}
+	}
+	if facade {
+		for _, key := range []string{"arguments", "options", "source", "context", "guard", "output"} {
+			if sub, ok := args[key].(map[string]any); ok {
+				apply(sub)
+			}
+		}
+	}
+	apply(args)
+	if compact {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(format), "json")
+}
+
+// MetaKeyDefaultFormat marks a tools/call params._meta envelope when the CLI
+// injected format:"json" from its flag/relay default rather than from an
+// explicit user request. Handlers that default to JSON still receive
+// format:"json", while explicit-JSON enforcement ignores the implicit default.
+const MetaKeyDefaultFormat = "gortex_default_format"
+
+func hasDefaultFormatMeta(req mcp.CallToolRequest) bool {
+	if req.Params.Meta == nil || len(req.Params.Meta.AdditionalFields) == 0 {
+		return false
+	}
+	v, _ := req.Params.Meta.AdditionalFields[MetaKeyDefaultFormat].(bool)
+	return v
+}
+
+func explicitJSONRequested(req mcp.CallToolRequest) bool {
+	if hasDefaultFormatMeta(req) {
+		return false
+	}
+	return ExplicitJSONRequestedArgs(req.GetArguments(), isFacadeToolName(req.Params.Name))
+}
+
+type explicitBudgetKey struct{}
+
+func explicitBudgetFromReq(req mcp.CallToolRequest) int {
+	// Resolve explicit max_bytes / max_tokens across top-level and facade output
+	// container so outer facade middleware sees output:{max_bytes:...} before
+	// reserveToolFreshnessBudget mutates req["max_bytes"].
+	if isFacadeToolName(req.Params.Name) {
+		if output, ok := req.GetArguments()["output"].(map[string]any); ok {
+			_, bytesInOut := output["max_bytes"]
+			_, tokensInOut := output["max_tokens"]
+			if bytesInOut || tokensInOut {
+				merged := maps.Clone(output)
+				if v, exists := req.GetArguments()["max_bytes"]; exists {
+					merged["max_bytes"] = v
+				}
+				if v, exists := req.GetArguments()["max_tokens"]; exists {
+					merged["max_tokens"] = v
+				}
+				probe := req
+				probe.Params.Arguments = merged
+				probe.Params.RawArguments = nil
+				req = probe
+			}
+		}
+	}
+	source, _ := resolveBudgetSource(req)
+	if source != budgetSourceBytes && source != budgetSourceTokens {
+		return 0
+	}
+	return effectiveBudget(req)
+}
+
+func withExplicitBudget(ctx context.Context, req mcp.CallToolRequest) context.Context {
+	return context.WithValue(ctx, explicitBudgetKey{}, explicitBudgetFromReq(req))
+}
+
+// explicitBudget returns the effective byte cap only when the caller
+// explicitly supplied max_bytes or max_tokens. Reads the pre-reservation cap
+// captured in ctx so reserveToolFreshnessBudget's temporary reduction does not
+// prematurely truncate or misclassify default-budget calls as explicit.
+func explicitBudget(ctx context.Context, req mcp.CallToolRequest) int {
+	if recorded, ok := ctx.Value(explicitBudgetKey{}).(int); ok {
+		return recorded
+	}
+	return explicitBudgetFromReq(req)
+}
+
+// ensureExplicitJSONPayload guarantees Content[0] is valid JSON on non-error
+// results when JSON was explicitly requested. When StructuredContent is already
+// present, it is marshaled directly instead of wrapping visible prose; prose-
+// only handlers fall back to {"tool":...,"format":"text","text":...} fitted to
+// any caller-supplied byte budget.
+func ensureExplicitJSONPayload(ctx context.Context, toolName string, req mcp.CallToolRequest, res *mcp.CallToolResult) *mcp.CallToolResult {
+	if res == nil || res.IsError || !explicitJSONRequested(req) {
+		return res
+	}
+	text, ok := singleTextContent(res)
+	if !ok || json.Valid([]byte(text)) {
+		return res
+	}
+	var body []byte
+	if res.StructuredContent != nil {
+		if raw, ok := res.StructuredContent.(json.RawMessage); ok && json.Valid(raw) {
+			body = raw
+		} else if encoded, err := json.Marshal(res.StructuredContent); err == nil && json.Valid(encoded) {
+			body = encoded
+		}
+	}
+	if len(body) == 0 {
+		envelope := map[string]any{
+			"tool":   toolName,
+			"format": "text",
+			"text":   text,
+		}
+		if budget := explicitBudget(ctx, req); budget > 0 {
+			if fitted, ok := fitWrappedTextJSON(envelope, budget); ok {
+				body = fitted
+			} else {
+				// Even an empty "text" value exceeds the caller's cap; emit
+				// the minimal truncated skeleton instead of the full untrimmed text.
+				envelope["text"] = ""
+				envelope[budgetTruncatedKey] = true
+				if minimal, err := json.Marshal(envelope); err == nil {
+					body = minimal
+				}
+			}
+		}
+		if len(body) == 0 {
+			encoded, err := json.Marshal(envelope)
+			if err != nil {
+				return res
+			}
+			body = encoded
+		}
+	}
+	out := *res
+	out.Content = append([]mcp.Content(nil), res.Content...)
+	out.Content[0] = mcp.NewTextContent(string(body))
+	return &out
+}
+
+// fitWrappedTextJSON trims the string "text" field of a {"format":"text",...}
+// JSON envelope so its marshaled bytes fit within budget without dropping the
+// entire answer. Returns (nil, false) when fields is not a text wrapper or even
+// an empty "text" value exceeds budget.
+func fitWrappedTextJSON(fields map[string]any, budget int) ([]byte, bool) {
+	if budget <= 0 || fields == nil {
+		return nil, false
+	}
+	if format, _ := fields["format"].(string); format != "text" {
+		return nil, false
+	}
+	rawText, ok := fields["text"].(string)
+	if !ok {
+		return nil, false
+	}
+	if encoded, err := json.Marshal(fields); err == nil && len(encoded) <= budget {
+		return encoded, true
+	}
+	cloned := maps.Clone(fields)
+	cloned[budgetTruncatedKey] = true
+	cloned["text"] = ""
+	emptyBytes, err := json.Marshal(cloned)
+	if err != nil || len(emptyBytes) > budget {
+		return nil, false
+	}
+	lo, hi := 0, len(rawText)
+	best := emptyBytes
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		for mid > lo && !utf8.RuneStart(rawText[mid]) {
+			mid--
+		}
+		if mid == lo {
+			break
+		}
+		cloned["text"] = rawText[:mid]
+		candidate, mErr := json.Marshal(cloned)
+		if mErr == nil && len(candidate) <= budget {
+			lo = mid
+			best = candidate
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best, true
+}
+
+// attachExplicitJSONCorrectnessSignals merges arg-guard ignored options and
+// bare-owner repository exclusions directly into the visible Content[0] JSON
+// payload so agents see incompleteness and ignored-option warnings even on
+// MCP hosts that never surface _meta.
+func (s *Server) attachExplicitJSONCorrectnessSignals(ctx context.Context, res *mcp.CallToolResult) *mcp.CallToolResult {
+	if res == nil || res.IsError {
+		return res
+	}
+	pending := pendingArgGuardRider(ctx)
+	hasIgnored := pending != nil && (pending.ignored != "" || pending.text != "")
+	excluded := bareOwnerExclusions(ctx)
+	if !hasIgnored && len(excluded) == 0 {
+		return res
+	}
+	text, ok := singleTextContent(res)
+	if !ok || !json.Valid([]byte(text)) {
+		// Defensive fallback if Content[0] is unexpectedly non-JSON.
+		res = s.attachPendingArgGuardRider(ctx, res)
+		return attachBareOwnerExclusionNote(ctx, res)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(text), &obj); err != nil || obj == nil {
+		var decoded any
+		if uErr := json.Unmarshal([]byte(text), &decoded); uErr != nil {
+			return res
+		}
+		obj = map[string]any{"results": decoded}
+	}
+	if hasIgnored {
+		if _, taken := obj["ignored_options"]; !taken {
+			if pending.ignored != "" {
+				obj["ignored_options"] = pending.ignored
+			} else {
+				obj["ignored_options"] = pending.text
+			}
+		}
+	}
+	if len(excluded) > 0 {
+		prefixes := make([]string, 0, len(excluded))
+		for _, fence := range excluded {
+			prefixes = append(prefixes, fence.Graph.RepoPrefix)
+		}
+		if _, taken := obj["incomplete"]; !taken {
+			obj["incomplete"] = true
+		}
+		if _, taken := obj["excluded_repositories"]; !taken {
+			obj["excluded_repositories"] = prefixes
+		}
+	}
+	body, err := json.Marshal(obj)
+	if err != nil {
+		return res
+	}
+	out := rebuildTextResult(res, string(body))
+	if hasIgnored && s.sanitizeInjection {
+		if hits := detectInjection(pending.text); len(hits) > 0 {
+			if out.Meta == nil || out.Meta.AdditionalFields["gortex_security"] == nil {
+				if out.Meta != nil {
+					cloned := &mcp.Meta{
+						ProgressToken:    out.Meta.ProgressToken,
+						AdditionalFields: maps.Clone(out.Meta.AdditionalFields),
+					}
+					out.Meta = cloned
+				}
+				annotateSecurityMeta(out, nil, hits)
+			}
+		}
+	}
+	return out
+}
+
+// fitExplicitWrappedTextBudget re-fits a wrapped {"format":"text",...} JSON
+// response if post-handler decorators (warming, freshness, correctness signals)
+// pushed it past a caller-supplied max_bytes / max_tokens cap.
+func fitExplicitWrappedTextBudget(ctx context.Context, req mcp.CallToolRequest, res *mcp.CallToolResult) *mcp.CallToolResult {
+	if res == nil || res.IsError || !explicitJSONRequested(req) {
+		return res
+	}
+	budget := explicitBudget(ctx, req)
+	if budget <= 0 {
+		return res
+	}
+	text, ok := singleTextContent(res)
+	if !ok || len(text) <= budget {
+		return res
+	}
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(text), &fields); err != nil || fields == nil {
+		return res
+	}
+	if wrapped, ok := fitWrappedTextJSON(fields, budget); ok {
+		return rebuildTextResult(res, string(wrapped))
+	}
+	return res
+}
+
+// separateExplicitJSONDiagnostics moves ephemeral appended diagnostic text
+// blocks (such as session momentum notes in Content[1:]) into _meta.diagnostics
+// on explicit-JSON responses so Content remains a single valid JSON block for
+// multi-block consumers.
+func separateExplicitJSONDiagnostics(req mcp.CallToolRequest, res *mcp.CallToolResult) *mcp.CallToolResult {
+	if res == nil || res.IsError || len(res.Content) <= 1 || !explicitJSONRequested(req) {
+		return res
+	}
+	kept := make([]mcp.Content, 0, len(res.Content))
+	kept = append(kept, res.Content[0])
+	var extracted []string
+	removed := false
+	for _, item := range res.Content[1:] {
+		if tc, ok := mcp.AsTextContent(item); ok {
+			removed = true
+			if strings.TrimSpace(tc.Text) != "" {
+				extracted = append(extracted, tc.Text)
+			}
+			continue
+		}
+		kept = append(kept, item)
+	}
+	if !removed {
+		return res
+	}
+	out := *res
+	out.Content = kept
+	res = &out
+	if len(extracted) > 0 {
+		var combined []string
+		if res.Meta != nil && res.Meta.AdditionalFields != nil {
+			switch prev := res.Meta.AdditionalFields["diagnostics"].(type) {
+			case []string:
+				combined = append(combined, prev...)
+			case []any:
+				for _, item := range prev {
+					if s, ok := item.(string); ok {
+						combined = append(combined, s)
+					}
+				}
+			}
+		}
+		combined = append(combined, extracted...)
+		res = mergeResultMeta(res, map[string]any{"diagnostics": combined})
+	}
+	return res
 }
 
 // refuseWithdrawnExactness is require_exact's post-handler half: it refuses an
@@ -687,6 +1108,11 @@ func lateExactnessRefusalIsSafe(tool string) bool {
 // can pattern-match on a single substring across overlay-push and
 // plain-write paths: "re-read and resubmit".
 const errBaseSHADrift = "base_sha mismatch — re-read and resubmit"
+
+// errTargetFileChanged is returned when the target file changes on disk
+// between being read/inspected by edit_file or write_file (without a
+// caller-supplied base_sha) and the final guarded commit.
+const errTargetFileChanged = "file changed since it was read — re-read and resubmit"
 
 // gitBlobSHA computes the git blob SHA-1 of the given content. The
 // hash matches `git ls-files -s` / `git hash-object` output (i.e.

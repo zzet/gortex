@@ -155,16 +155,17 @@ func (s *Store) AnnounceRefreshWALWait() func() {
 // acquiring the writer. Each withdrawal still checks again before writing.
 func (s *Store) RefreshWALReady() bool {
 	threshold, ceiling := s.walReclaimBounds()
-	return s.warmupWALReady(retirementWALMark(threshold, ceiling), ceiling)
+	mark := retirementWALMark(threshold, ceiling)
+	if mark <= 0 || s.dbPath == "" {
+		return true
+	}
+	return s.warmupWALReady(walFileSize(s.dbPath+"-wal"), mark, ceiling)
 }
 
-func (s *Store) warmupWALReady(mark, ceiling int64) bool {
-	return mark <= 0 || s.dbPath == "" || (s.retirementLogBytes() < mark && walFileSize(s.dbPath+"-wal") <= ceiling/2)
-}
-
-// AwaitWarmupWAL is the producer boundary for bounded startup-restage chunks.
-// It holds no writer or reader while the existing reclaim makes progress.
-// Unlike retirement's best-effort wait, refusal stops the next warmup chunk.
+// AwaitWarmupWAL guards bounded startup-restage and background generation
+// chunks. It holds no store lock while reclaim runs, even if the generation
+// keeps its bulk lease. Unlike retirement's best-effort wait, refusal stops
+// the next chunk.
 // A reset allocation below half the ceiling remains reusable; a logical reset
 // alone cannot admit a physical file that has consumed that chunk headroom.
 // This early pressure boundary is not an arbitrary-transaction byte quota.
@@ -180,7 +181,12 @@ func (s *Store) awaitWarmupWAL(ctx context.Context, maxWait time.Duration) error
 	}
 	threshold, ceiling := s.walReclaimBounds()
 	mark := retirementWALMark(threshold, ceiling)
-	ready := func() bool { return s.warmupWALReady(mark, ceiling) }
+	if mark <= 0 || s.dbPath == "" {
+		return nil
+	}
+	ready := func() bool {
+		return s.warmupWALReady(walFileSize(s.dbPath+"-wal"), mark, ceiling)
+	}
 	if ready() {
 		return nil
 	}
@@ -201,6 +207,12 @@ func (s *Store) awaitWarmupWAL(ctx context.Context, maxWait time.Duration) error
 		return ctx.Err()
 	}
 	return nil
+}
+
+// warmupWALReady is shared by producers and the reclaim loop: a valid
+// ceiling can require physical headroom before the live WAL reaches its mark.
+func (s *Store) warmupWALReady(fileBytes, mark, ceiling int64) bool {
+	return mark <= 0 || s.dbPath == "" || (fileBytes <= ceiling/2 && s.retirementLogBytes() < mark)
 }
 
 func (s *Store) waitForWALReclaim(ctx context.Context, maxWait time.Duration, ready func() bool) error {

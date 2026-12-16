@@ -77,17 +77,13 @@ const (
 	// checkpointYieldsToCycle: refused while the lane is held, cancelled when
 	// a cycle takes it.
 	checkpointYieldsToCycle checkpointCyclePolicy = iota
-	// checkpointIgnoresCycle: ignores the lane — the bounded-deferral PASSIVE,
-	// and a reclaim over the WAL ceiling (still under the writer-hold cap and
-	// the open-read gate).
+	// checkpointIgnoresCycle ignores the lane but not a generation lease.
 	checkpointIgnoresCycle
-	// checkpointOverridesLease: the reclaim over the WAL ceiling while a
-	// generation bulk window holds the checkpoint lease. It ignores the lease
-	// and the lane (never another attempt in flight), runs under the
-	// writer-hold cap, and is rate-limited (walReclaimLeaseOverrideSpacing).
+	// checkpointOverridesLease ignores a generation lease but still yields
+	// to the lane.
 	checkpointOverridesLease
-	// checkpointOverridesLeaseAndCycle: the lease override over the WAL hard
-	// cap, which also ignores the lane (see reclaimWALAttempt).
+	// checkpointOverridesLeaseAndCycle ignores both the lease and the lane
+	// for pressure or hard-cap attempts admitted at the bulk ceiling.
 	checkpointOverridesLeaseAndCycle
 )
 

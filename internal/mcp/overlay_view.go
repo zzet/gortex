@@ -1516,6 +1516,20 @@ func (s *Server) overlayCacheInvalidate(sessID string) {
 	s.overlayLayerCache.Delete(sessID)
 }
 
+// overlayCacheInvalidatePrefix drops every memoised overlay layer whose
+// store key starts with prefix — the cohorts a released session owned.
+func (s *Server) overlayCacheInvalidatePrefix(prefix string) {
+	if s == nil || prefix == "" {
+		return
+	}
+	s.overlayLayerCache.Range(func(k, _ any) bool {
+		if key, ok := k.(string); ok && strings.HasPrefix(key, prefix) {
+			s.overlayLayerCache.Delete(k)
+		}
+		return true
+	})
+}
+
 // Compile-time sanity: a sync.Mutex usage placeholder so future
 // linter-driven import pruning doesn't strip the package.
 var _ sync.Mutex

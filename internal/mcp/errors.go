@@ -109,6 +109,24 @@ const (
 	// registered (expired, dropped, or never existed).
 	ErrCodeOverlaySessionUnknown ErrorCode = "overlay_session_unknown"
 
+	// ErrCodeOverlayCohortRequiresSession — the request named an
+	// overlay cohort (X-Gortex-Overlay-Session) without a real MCP
+	// session id to own it. Cohorts live under their session; send
+	// Mcp-Session-Id (or ?session_id=) with the header.
+	ErrCodeOverlayCohortRequiresSession ErrorCode = "overlay_cohort_requires_session"
+
+	// ErrCodeOverlayCohortSessionUnknown — the request named an overlay
+	// cohort under a session id the server does not know (never minted,
+	// expired, or ended). The request is refused and no session is
+	// created; open a new MCP session and retry with its id.
+	ErrCodeOverlayCohortSessionUnknown ErrorCode = "overlay_cohort_session_unknown"
+
+	// ErrCodeOverlayCohortInvalid — the X-Gortex-Overlay-Session cohort
+	// name is not 1-64 letters, digits, ".", "_" or "-" starting with a
+	// letter or digit. In particular it may not contain "/", which
+	// separates a session id from its cohorts.
+	ErrCodeOverlayCohortInvalid ErrorCode = "overlay_cohort_invalid"
+
 	// ErrCodeInvalidArgument — the tool args failed validation.
 	// Generic catch-all so per-tool handlers don't have to invent
 	// their own code for "you passed nonsense".
@@ -151,6 +169,22 @@ type StructuredError struct {
 	Message   string         `json:"message"`
 	Retriable bool           `json:"retriable,omitempty"`
 	Data      map[string]any `json:"data,omitempty"`
+}
+
+// RepoNotTrackedError returns the canonical refusal for a client-reported cwd
+// that is outside every tracked repository. Keeping the human-readable message
+// and recovery fields here lets MCP and REST expose the same contract while
+// retaining their transport-specific envelopes.
+func RepoNotTrackedError(cwd string) StructuredError {
+	const recovery = "Use `gortex repos` to list tracked repositories, then reconnect MCP with its working directory inside the intended repository."
+	return StructuredError{
+		ErrorCode: ErrCodeRepoNotTracked,
+		Message:   fmt.Sprintf("repository not tracked: %s. %s", cwd, recovery),
+		Data: map[string]any{
+			"path":       cwd,
+			"suggestion": fmt.Sprintf("%s Alternatively, run `gortex track %s` to include this repo in the shared graph.", recovery, cwd),
+		},
+	}
 }
 
 // NewStructuredErrorResult returns a CallToolResult whose IsError is

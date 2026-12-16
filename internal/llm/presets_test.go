@@ -93,6 +93,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("infer preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(inf))
 	}
 
+	kunavo := Config{Provider: "kunavo"}
+	cp, ok = kunavo.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.kunavo.com/v1" || cp.Model != "claude-haiku-4-5" || cp.APIKeyEnv != "KUNAVO_API_KEY" || cp.SchemaMode != "prompt" || cp.ReasoningEffort != "" || ProfileFor(kunavo) != ProfileFrontier {
+		t.Errorf("kunavo preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(kunavo))
+	}
+
 	buzz := Config{Provider: "llm-buzz"}
 	cp, ok = buzz.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.llm.buzz/api/v1" || cp.Model != "openai/gpt-5.4-mini" || cp.APIKeyEnv != "LLM_BUZZ_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(buzz) != ProfileFrontier {
@@ -117,6 +123,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("morse preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(morse))
 	}
 
+	nh := Config{Provider: "notholy"}
+	cp, ok = nh.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.notholy.com/v1" || cp.Model != "notholy-vector" || cp.APIKeyEnv != "NOTHOLY_API_KEY" || cp.SchemaMode != "prompt" || cp.ReasoningEffort != "none" || ProfileFor(nh) != ProfileFrontier {
+		t.Errorf("notholy preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(nh))
+	}
+
 	opper := Config{Provider: "opper"}
 	cp, ok = opper.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.opper.ai/v3/compat" || cp.Model != "gpt-6.1-terra" || cp.APIKeyEnv != "OPPER_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(opper) != ProfileFrontier {
@@ -133,6 +145,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 	cp, ok = rc.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.runcrate.ai/v1" || cp.Model != "deepseek-ai/DeepSeek-V4.1-Flash" || cp.APIKeyEnv != "RUNCRATE_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(rc) != ProfileFrontier {
 		t.Errorf("runcrate preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(rc))
+	}
+
+	bro := Config{Provider: "brocoding"}
+	cp, ok = bro.ActiveCustom()
+	if !ok || cp.BaseURL != "https://brocod.ing/v1" || cp.Model != "deepseek-v4.1" || cp.APIKeyEnv != "BROCODING_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(bro) != ProfileFrontier {
+		t.Errorf("brocoding preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(bro))
 	}
 
 	cam := Config{Provider: "cheapaimodel"}

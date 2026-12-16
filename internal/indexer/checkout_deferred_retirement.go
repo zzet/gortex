@@ -16,7 +16,23 @@ const (
 	deferredRetirementDiscoveryTimeout = 5 * time.Second
 	deferredRetirementSliceBudget      = 2 * time.Second
 	deferredRetirementLockPoll         = 25 * time.Millisecond
+	abandonedBuildingGrace             = time.Minute
 )
+
+// isAbandonedBuildingGeneration reports whether a building catalog row has
+// aged past recovery/grace with no live build flight in this process.
+func (l *CheckoutLifecycle) isAbandonedBuildingGeneration(row store_sqlite.ViewGeneration, abandonedBefore int64) bool {
+	if row.State != store_sqlite.ViewGenerationBuilding {
+		return false
+	}
+	if row.CreatedAt >= l.buildingRecoveryCutoff && row.CreatedAt > abandonedBefore {
+		return false
+	}
+	if l.store != nil && l.store.PayloadBuildFlightActive(row.GenerationID) {
+		return false
+	}
+	return true
+}
 
 // SweepDeferredRetirements runs one resumable background cleanup slice. It
 // fairly selects one generation across live coordinator backlogs and durable
@@ -135,6 +151,9 @@ func (l *CheckoutLifecycle) SweepDeferredRetirements(ctx context.Context) (retir
 		owed = append(owed, generationID)
 	}
 	l.coordMu.Unlock()
+	if discoveryErr == nil {
+		l.deferredRetirementSwept.Store(true)
+	}
 
 	// Build one generation-ordered work list across coordinator backlogs and
 	// durable orphan/owed work. The lifecycle cursor provides fairness across
@@ -533,7 +552,6 @@ func (l *CheckoutLifecycle) discoverDeferredRetirementsWithRetained(
 		before = rows[len(rows)-1].GenerationID
 	}
 
-	const abandonedBuildingGrace = time.Minute
 	abandonedBefore := l.clock().Add(-abandonedBuildingGrace).Unix()
 	scanState := func(state store_sqlite.ViewGenerationState, label string) error {
 		var cursor int64
@@ -544,12 +562,7 @@ func (l *CheckoutLifecycle) discoverDeferredRetirementsWithRetained(
 				Limit:              pageSize,
 			})
 			for _, row := range rows {
-				if state == store_sqlite.ViewGenerationBuilding &&
-					row.CreatedAt >= l.buildingRecoveryCutoff &&
-					row.CreatedAt > abandonedBefore {
-					continue
-				}
-				if state == store_sqlite.ViewGenerationBuilding && l.store.PayloadBuildFlightActive(row.GenerationID) {
+				if state == store_sqlite.ViewGenerationBuilding && !l.isAbandonedBuildingGeneration(row, abandonedBefore) {
 					continue
 				}
 				collect(row)

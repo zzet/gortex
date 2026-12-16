@@ -617,3 +617,30 @@ func TestDartExtractor_FactoryChainReceiver(t *testing.T) {
 		t.Errorf("build() emitted %d times, want exactly 1 (no double-count)", seen["unresolved::*.build"])
 	}
 }
+
+// TestDartExtractor_ReportsSyntaxTheGrammarCannotParse pins the #2232
+// fallback: when the grammar can't parse a file, here an unclosed call, the
+// error node can swallow the class around it. The file must say so rather
+// than read as a clean parse with no symbols. The sample is invalid Dart, so
+// it stays broken under any grammar version, unlike a dot shorthand.
+func TestDartExtractor_ReportsSyntaxTheGrammarCannotParse(t *testing.T) {
+	e := NewDartExtractor()
+
+	result, err := e.Extract("broken.dart", []byte("final class X {\n  A get a => f(c;\n}\n"))
+	require.NoError(t, err)
+	assert.True(t, result.ParseChecked)
+	assert.Positive(t, result.ParseErrors)
+	files := nodesOfKind(result.Nodes, graph.KindFile)
+	require.Len(t, files, 1)
+	assert.Equal(t, "partial", files[0].Meta["parse_health"])
+
+	// The same class with the call closed parses cleanly.
+	result, err = e.Extract("closed.dart", []byte("final class X {\n  A get a => f(c);\n}\n"))
+	require.NoError(t, err)
+	assert.True(t, result.ParseChecked)
+	assert.Zero(t, result.ParseErrors)
+	files = nodesOfKind(result.Nodes, graph.KindFile)
+	require.Len(t, files, 1)
+	assert.NotContains(t, files[0].Meta, "parse_health")
+	require.Len(t, nodesOfKind(result.Nodes, graph.KindType), 1)
+}

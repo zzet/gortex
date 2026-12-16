@@ -63,6 +63,18 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Brocoding (https://brocod.ing/models) is a pay-as-you-go gateway for
+	// Claude, GPT, Gemini, DeepSeek, GLM, Kimi and other models over the
+	// OpenAI Chat Completions API; model ids are bare (list: GET /v1/models,
+	// needs the key). The default model answers the expand pass with JSON
+	// without a reasoning setting.
+	"brocoding": {
+		BaseURL:       "https://brocod.ing/v1",
+		Model:         "deepseek-v4.1",
+		APIKeyEnv:     "BROCODING_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
 	// cheapaimodel (https://cheapaimodel.ai/docs) serves DeepSeek, GLM,
 	// Kimi and Grok models over the OpenAI Chat Completions API; model ids
 	// are bare (list: https://cheapaimodel.ai/models). The default model
@@ -118,6 +130,15 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Kunavo (https://kunavo.com/docs/quickstart) uses bare model IDs.
+	// Prompt mode keeps open tool arguments out of Claude's response schema.
+	"kunavo": {
+		BaseURL:       "https://api.kunavo.com/v1",
+		Model:         "claude-haiku-4-5",
+		APIKeyEnv:     "KUNAVO_API_KEY",
+		SchemaMode:    "prompt",
+		PromptProfile: "frontier",
+	},
 	// llm.buzz (https://llm.buzz) is an OpenAI-compatible gateway; model
 	// ids carry a vendor prefix (list: GET /api/v1/models).
 	"llm-buzz": {
@@ -145,6 +166,20 @@ var gatewayPresets = map[string]CustomProvider{
 		APIKeyEnv:     "MORSE_API_KEY",
 		SchemaMode:    "prompt", // this model doesn't list response_format or structured_outputs in GET /v1/models
 		PromptProfile: "frontier",
+	},
+	// NotHoly (https://docs.notholy.com) serves abliterated open-weight
+	// models over the OpenAI Chat Completions API; model ids are bare (list:
+	// GET /v1/models, no key needed). The default model reasons at "low"
+	// unless told otherwise, and it lists "off", so "none" turns reasoning off
+	// and leaves the 192-token expand budget for the JSON. response_format is
+	// passed to the model as is, so the schema goes in the prompt.
+	"notholy": {
+		BaseURL:         "https://api.notholy.com/v1",
+		Model:           "notholy-vector",
+		APIKeyEnv:       "NOTHOLY_API_KEY",
+		SchemaMode:      "prompt",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
 	},
 	// Opper (https://docs.opper.ai) is an EU-hosted OpenAI-compatible
 	// gateway at /v3/compat (no /v1); model ids are bare pool names, and a

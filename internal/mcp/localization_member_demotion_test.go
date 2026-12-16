@@ -574,6 +574,7 @@ func TestIndexedSwiftMemberDemotionAppliesOnlyToTheLocalizePage(t *testing.T) {
 	const (
 		task     = "directory configuration detection is broken"
 		fieldID  = "swift-fixture/Sources/DirectoryConfiguration.swift::DirectoryConfiguration.root"
+		initID   = "swift-fixture/Sources/DirectoryConfiguration.swift::DirectoryConfiguration.<init>"
 		methodID = "swift-fixture/Sources/DirectoryConfiguration.swift::DirectoryConfiguration.detect"
 	)
 	server := newIndexedSwiftMemberDemotionServer(t)
@@ -597,29 +598,35 @@ func TestIndexedSwiftMemberDemotionAppliesOnlyToTheLocalizePage(t *testing.T) {
 	require.True(t, ok)
 	var envelope localizationExploreEnvelope
 	require.NoError(t, json.Unmarshal([]byte(localized.Text), &envelope))
-	fieldRank, methodRank := -1, -1
+	fieldRank, initRank, methodRank := -1, -1, -1
 	for index, evidence := range envelope.Evidence {
 		switch evidence.ID {
 		case fieldID:
 			fieldRank = index
+		case initID:
+			initRank = index
 		case methodID:
 			methodRank = index
 		}
 	}
 	require.GreaterOrEqual(t, methodRank, 0, "the sibling method stays in the window: %#v", envelope.Evidence)
+	require.GreaterOrEqual(t, initRank, 0, "the demoted constructor stays in the window: %#v", envelope.Evidence)
 	require.GreaterOrEqual(t, fieldRank, 0, "the demoted field stays in the window: %#v", envelope.Evidence)
+	require.Less(t, methodRank, initRank, "localization seats the sibling method ahead of the constructor: %#v", envelope.Evidence)
 	require.Less(t, methodRank, fieldRank, "localization seats the sibling method ahead of the field: %#v", envelope.Evidence)
 
-	// The non-localize lane keeps whatever order ranking produced, so this
-	// fixture's field — whose doc comment carries every task term — still leads
-	// its sibling method there.
+	// The non-localize lane keeps whatever order ranking produced without
+	// localization member demotion: the constructor still precedes detect
+	// there, while concept coverage already ranks methods ahead of fields.
 	plain, plainOK := call(false).Content[0].(mcpgo.TextContent)
 	require.True(t, plainOK)
 	plainField := strings.Index(plain.Text, "id: "+fieldID)
+	plainInit := strings.Index(plain.Text, "id: "+initID)
 	plainMethod := strings.Index(plain.Text, "id: "+methodID)
 	require.GreaterOrEqual(t, plainField, 0, "explore lists the ranked field: %s", plain.Text)
+	require.GreaterOrEqual(t, plainInit, 0, "explore lists the ranked constructor: %s", plain.Text)
 	require.GreaterOrEqual(t, plainMethod, 0, "explore lists the ranked method: %s", plain.Text)
-	require.Less(t, plainField, plainMethod, "the non-localize page is untouched by localization demotion: %s", plain.Text)
+	require.Less(t, plainInit, plainMethod, "the non-localize page is untouched by localization member demotion: %s", plain.Text)
 }
 
 func TestIndexedSwiftMemberDemotionKeepsAnEditableSiblingInATightWindow(t *testing.T) {

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/review"
 	"github.com/zzet/gortex/internal/semantic/lsp"
 	"github.com/zzet/gortex/internal/textsafe"
 )
@@ -435,23 +437,32 @@ func (s *Server) lowerDiffSource(ctx context.Context, req mcp.CallToolRequest) (
 	if rootErr != nil {
 		return nil, rootErr
 	}
-	diff, err := analysis.MapGitDiff(s.readerFor(ctx), repoRoot, repoPrefix, scope, base)
+	diff, err := analysis.MapGitWorktreeChangesContext(ctx, s.readerFor(ctx), repoRoot, repoPrefix, scope, base)
 	if err != nil {
 		return nil, err
 	}
 	ids := make([]string, 0, len(diff.ChangedSymbols))
+	impactSeedIDs := make([]string, 0, len(diff.ChangedSymbols))
 	changed := make([]changedSymbolRef, 0, len(diff.ChangedSymbols))
 	for _, cs := range diff.ChangedSymbols {
 		ids = append(ids, cs.ID)
+		if !cs.Untracked {
+			impactSeedIDs = append(impactSeedIDs, cs.ID)
+		}
 		changed = append(changed, changedSymbolRef{ID: cs.ID, Name: cs.Name, Kind: cs.Kind, File: cs.FilePath})
 	}
 	ids = dedupeStrings(ids)
+	impactSeedIDs = dedupeStrings(impactSeedIDs)
+	var impact *analysis.ImpactResult
+	if len(impactSeedIDs) > 0 {
+		impact = s.analyzeImpactLazy(ctx, impactSeedIDs)
+	}
 	return &prediction{
 		source:       "diff",
 		changed:      changed,
 		changedIDs:   ids,
 		nodes:        s.nodesForIDs(ctx, ids),
-		impact:       s.analyzeImpactLazy(ctx, ids),
+		impact:       impact,
 		touchedFiles: diff.ChangedFiles,
 		repoPrefixes: []string{repoPrefix},
 	}, nil
@@ -661,6 +672,20 @@ func verificationPathInRepo(file, repoPrefix string) bool {
 	return strings.HasPrefix(file, prefix+"/")
 }
 
+// errVerificationPathUnquotable: a package path with control characters is
+// never put into a command.
+var errVerificationPathUnquotable = errors.New("no verification command: a package path contains control characters")
+
+// verificationGraphPath is file's graph path: repo-local paths gain the prefix.
+func verificationGraphPath(file, repoPrefix string, graphQualified bool) string {
+	file = strings.TrimPrefix(strings.ReplaceAll(file, "\\", "/"), "./")
+	prefix := strings.Trim(strings.ReplaceAll(repoPrefix, "\\", "/"), "/")
+	if graphQualified || prefix == "" {
+		return file
+	}
+	return prefix + "/" + file
+}
+
 func verificationPackageDir(file, repoPrefix string, recursive, graphQualified bool) string {
 	dir := path.Dir(repoLocalVerificationPath(file, repoPrefix, graphQualified))
 	pkg := "."
@@ -673,9 +698,38 @@ func verificationPackageDir(file, repoPrefix string, recursive, graphQualified b
 	return pkg
 }
 
+// goPackageLocation places a Go file, named by its graph path, in the
+// checkout this request reads: the directory of the module that holds it and
+// the package directory relative to that module. A view with no working copy,
+// or a file under no go.mod, has no location.
+func (s *Server) goPackageLocation(ctx context.Context, graphPath string) (moduleDir, pkgDir string, ok bool) {
+	abs, err := s.resolveGraphPath(ctx, graphPath)
+	if err != nil {
+		return "", "", false
+	}
+	moduleDir = findGoModRoot(abs)
+	if moduleDir == "" {
+		return "", "", false
+	}
+	rel, err := filepath.Rel(moduleDir, filepath.Dir(abs))
+	if err != nil {
+		return "", "", false
+	}
+	return moduleDir, filepath.ToSlash(rel), true
+}
+
+// goPackageLocator binds goPackageLocation to one request.
+func (s *Server) goPackageLocator(ctx context.Context) review.GoPackageLocator {
+	return func(graphPath string) (string, string, bool) {
+		return s.goPackageLocation(ctx, graphPath)
+	}
+}
+
 // buildVerificationCommand synthesises the command that proves the change is
-// safe — drawn from the covering tests of the changed set.
-func buildVerificationCommand(p *prediction) (string, error) {
+// safe — drawn from the covering tests of the changed set. With a locator
+// that places every package on disk, each module's packages run from that
+// module's directory; otherwise they are relative to the repository root.
+func buildVerificationCommand(p *prediction, locate review.GoPackageLocator) (string, error) {
 	files := p.verificationFiles
 	if len(files) == 0 {
 		files = make([]verificationFile, 0, len(p.touchedFiles))
@@ -735,9 +789,19 @@ func buildVerificationCommand(p *prediction) (string, error) {
 		}
 		sort.Strings(ds)
 		if goChange {
+			graphPaths := make([]string, 0, len(testFiles))
+			for f, graphQualified := range testFiles {
+				graphPaths = append(graphPaths, verificationGraphPath(f, repoPrefix, graphQualified))
+			}
+			if pkgs, ok := review.LocateGoPackages(graphPaths, locate); ok {
+				if cmd, ok := review.GoModuleCommand("test -race", pkgs, false); ok {
+					return cmd, nil
+				}
+				return "", errVerificationPathUnquotable
+			}
 			words, ok := textsafe.ShellWords(ds...)
 			if !ok {
-				return "", fmt.Errorf("no verification command: a package path contains control characters")
+				return "", errVerificationPathUnquotable
 			}
 			return "go test -race " + words, nil
 		}
@@ -749,10 +813,20 @@ func buildVerificationCommand(p *prediction) (string, error) {
 	}
 
 	dirs := map[string]bool{}
+	var graphPaths []string
 	for _, file := range files {
 		if strings.HasSuffix(strings.ReplaceAll(file.path, "\\", "/"), ".go") {
 			dirs[verificationPackageDir(file.path, file.repoPrefix, true, false)] = true
+			graphPaths = append(graphPaths, verificationGraphPath(file.path, file.repoPrefix, false))
 		}
+	}
+	if pkgs, ok := review.LocateGoPackages(graphPaths, locate); ok {
+		build, buildOK := review.GoModuleCommand("build", pkgs, true)
+		test, testOK := review.GoModuleCommand("test -race", pkgs, true)
+		if !buildOK || !testOK {
+			return "", errVerificationPathUnquotable
+		}
+		return build + " && " + test, nil
 	}
 	ds := make([]string, 0, len(dirs))
 	for d := range dirs {
@@ -762,7 +836,7 @@ func buildVerificationCommand(p *prediction) (string, error) {
 	if len(ds) > 0 {
 		words, ok := textsafe.ShellWords(ds...)
 		if !ok {
-			return "", fmt.Errorf("no verification command: a package path contains control characters")
+			return "", errVerificationPathUnquotable
 		}
 		return "go build " + words + " && go test -race " + words, nil
 	}
@@ -864,7 +938,7 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 
 	inference := contractRustInference(p)
 	candidates, commands := s.rustTestCandidates(ctx, &inference)
-	verCmd, verificationErr := buildVerificationCommand(p)
+	verCmd, verificationErr := buildVerificationCommand(p, s.goPackageLocator(ctx))
 	if verificationErr != nil {
 		reasons = append(reasons, changeReason{
 			Family:     "verification",

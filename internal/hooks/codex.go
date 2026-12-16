@@ -579,9 +579,9 @@ func runCodexPostToolUse(data []byte, port int, mode CodexMode) {
 		return
 	}
 	if mode != CodexModeSuppress {
-		// runPostToolUse records its own run.
+		// Carry the original tool across the second decode.
 		recorded = true
-		runPostToolUse(normalized)
+		runPostToolUseWithOrigin(normalized, true)
 		return
 	}
 	daemonUp := daemonReachableFn()
@@ -589,6 +589,7 @@ func runCodexPostToolUse(data []byte, port int, mode CodexMode) {
 	// Same stand-down as runPostToolUse's own gate (#486): the follow-ups
 	// need daemon answers and point at tools an outage cannot serve.
 	if daemonUp {
+		input.fromBash = true
 		ctx = postToolContext(input)
 	}
 	emitted := ctx != ""
