@@ -641,6 +641,84 @@ func TestSimulationBoundedImplementors(t *testing.T) {
 	require.NotContains(t, fmt.Sprint(step.report()), "hidden")
 }
 
+func TestSimulationUnsupportedFileCoverage(t *testing.T) {
+	s := simulationSignatureServer(t, "n int", "1")
+	s.SetOverlayManager(daemon.NewOverlayManager(time.Minute))
+	s.memories = newMemoryManager("", "")
+	t.Setenv("GORTEX_RISK_GATE_MIN_CALLERS", "1")
+	ackRiskSymbols(t, s, "target.go::Target")
+	files := map[string]string{"LICENSE": "Example terms\n", "go.sum": "example.com/lib v1.0.0 h1:hash\n"}
+	for _, mixed := range []bool{false, true} {
+		if mixed {
+			files["target.go"] = "package p\n\nfunc Target(n string) {}\n"
+		}
+		edit := workspaceEditJSON(t, files)
+		out := unmarshalResult(t, callToolByName(t, s, t.Context(), "preview_edit", map[string]any{
+			"workspace_edit": edit, "diagnostics": false,
+		}))
+		require.Equal(t, true, out["complete"], "%v", out)
+		require.Contains(t, out["touched_files"], "LICENSE")
+		require.Contains(t, out["overlay_paths"], "go.sum")
+		if mixed {
+			requireSignatureImpact(t, out)
+		}
+		env := contractEnvelope(t, s, map[string]any{"source": "edit", "workspace_edit": edit, "risk_gate": true})
+		require.False(t, hasErrorRiskGate(env), "%+v", env.Reasons)
+		require.NotEqual(t, verdictRefuse, env.Verdict)
+	}
+
+	ctx := WithSessionID(t.Context(), "non-code")
+	out := unmarshalResult(t, callToolByName(t, s, ctx, "simulate_chain", map[string]any{
+		"steps": "[" + workspaceEditJSON(t, files) + "]", "diagnostics": false, "keep": true,
+	}))
+	require.Equal(t, true, out["complete"])
+	require.Equal(t, true, out["kept"])
+	kept, err := s.overlays.Files("non-code")
+	require.NoError(t, err)
+	for path, content := range files {
+		require.Equal(t, content, kept[path].Content)
+	}
+
+	// The same extension is not exempt if the old content was indexed.
+	s.graph.AddNode(&graph.Node{ID: "LICENSE::Prior", FilePath: "LICENSE", Name: "Prior", Kind: graph.KindFunction})
+	env := contractEnvelope(t, s, map[string]any{"source": "edit", "workspace_edit": workspaceEditJSON(t, files), "risk_gate": true})
+	require.Equal(t, verdictRefuse, env.Verdict)
+	require.True(t, hasErrorRiskGate(env))
+	require.Equal(t, false, env.Blast["complete"])
+}
+
+func TestSimulationUnsupportedFileRequiresCheckedAbsence(t *testing.T) {
+	s := simulationSignatureServer(t, "n int", "1")
+	for _, tc := range []struct {
+		name string
+		rows graph.BoundedNodeProjection
+		err  error
+	}{
+		{name: "read failure", err: errors.New("private projection failure")},
+		{name: "cut", rows: graph.BoundedNodeProjection{Truncated: true}},
+		{name: "indexed only in the selected checkout", rows: overlayLayerProjection(1, 1, "LICENSE")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selected := &overlayLayerTestStore{Store: s.graph}
+			selected.fileFn = func(context.Context, string, graph.LocalizationNodeScope, int) (graph.BoundedNodeProjection, error) {
+				return tc.rows, tc.err
+			}
+			ctx := withRequestView(t.Context(), &requestView{reader: selected})
+			res, err := s.handlePreviewEdit(ctx, makeReq("preview_edit", map[string]any{
+				"workspace_edit": buildSingleFileEdit("LICENSE", "Updated terms\n"), "diagnostics": false,
+			}))
+			require.NoError(t, err)
+			require.False(t, res.IsError, toolResultText(res))
+			out := unmarshalResult(t, res)
+			require.Equal(t, false, out["complete"])
+			require.Equal(t, false, out["impact"].(map[string]any)["assessed"])
+			require.NotContains(t, toolResultText(res), "private projection failure")
+			require.Len(t, selected.fileCalls, 1)
+			require.Equal(t, 1, selected.fileCalls[0].limit)
+		})
+	}
+}
+
 func TestSimulationUnmappedInheritedBuffer(t *testing.T) {
 	s, _ := setupContractMultiRepoServer(t, "api", "worker")
 	s.SetOverlayManager(daemon.NewOverlayManager(time.Minute))

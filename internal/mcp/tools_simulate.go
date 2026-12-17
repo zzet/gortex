@@ -526,7 +526,7 @@ func (s *Server) simulateSteps(ctx context.Context, edits []lsp.WorkspaceEdit, i
 			return nil, fmt.Errorf("step %d: overlay parse: %w", stepIdx, layerErr)
 		}
 		step.graphPaths = paths
-		if len(paths) < len(snap) || layer == nil || slices.ContainsFunc(paths, func(path string) bool { return !layer.HasFile(path) }) {
+		if len(paths) < len(snap) || layer == nil {
 			step.issues |= simulationCoverage
 		}
 		if err := s.fillStepImpact(ctx, &step, layer, before); err != nil {
@@ -873,6 +873,29 @@ func (step *simulationStep) diffSymbols(ctx context.Context, base graph.Reader, 
 	return removed
 }
 
+// A mapped buffer without an extractor isn't staged. It can only hide a
+// pre-edit target if the selected reader has an identity for that path.
+// A missing projection or an incomplete read cannot prove absence.
+func (s *Server) skippedSimulationFilesEmpty(ctx context.Context, paths []string, layer *graph.OverlayLayer) bool {
+	var reader graph.BoundedFileNodeReader
+	for _, path := range paths {
+		if layer.HasFile(path) {
+			continue
+		}
+		if reader == nil {
+			reader, _ = s.requestBaseReader(ctx).(graph.BoundedFileNodeReader)
+		}
+		if reader == nil || !filepath.IsLocal(path) {
+			return false
+		}
+		rows, err := reader.FindFileNodesBounded(ctx, path, graph.LocalizationNodeScope{}, 1)
+		if err != nil || rows.Truncated || rows.Total != 0 || len(rows.Nodes) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) fillStepImpact(ctx context.Context, step *simulationStep, layer *graph.OverlayLayer, before map[string]*graph.Node) error {
 	if layer == nil {
 		step.summary = "partial simulation: no covered paths"
@@ -881,6 +904,9 @@ func (s *Server) fillStepImpact(ctx context.Context, step *simulationStep, layer
 	impactCtx, cancel := withDiffImpactBudget(ctx, s.diffImpactBudgetCap())
 	defer cancel()
 	step.deadline, _ = impactCtx.Deadline()
+	if step.issues&simulationCoverage == 0 && !s.skippedSimulationFilesEmpty(impactCtx, step.graphPaths, layer) {
+		step.issues |= simulationCoverage
+	}
 	s.analyzeSimulationStep(impactCtx, step, layer, before)
 	// Only the parent can invalidate an otherwise valid snapshot.
 	return ctx.Err()
