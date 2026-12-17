@@ -11,6 +11,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
+	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
 // A member access whose receiver names a field, property or
@@ -27,18 +28,24 @@ import (
 // the `reads db S` rows are the field's own reads, which this step does
 // not touch.
 
-// memberAccessRows renders every read and write edge into an
-// `unresolved::*.<member>` stub as a sorted
+// memberAccessRows renders every read and write edge as a sorted
 // "<caller>:<line> <kind> <member> <receiver_type, or - when unstamped>"
 // row. Whatever else an edge carries - another meta key, a confidence, an
 // origin, a foreign file - is appended, so an edge that moved in any other
 // way fails the comparison.
 func memberAccessRows(edges []*graph.Edge, file string) string {
+	callerFile := file
+	if strings.HasSuffix(file, ".razor") || strings.HasSuffix(file, ".cshtml") {
+		callerFile += "#code"
+	}
 	var rows []string
 	for _, ed := range edges {
-		member, ok := strings.CutPrefix(ed.To, "unresolved::*.")
-		if !ok || (ed.Kind != graph.EdgeReads && ed.Kind != graph.EdgeWrites) {
+		if ed.Kind != graph.EdgeReads && ed.Kind != graph.EdgeWrites {
 			continue
+		}
+		member, ok := strings.CutPrefix(ed.To, "unresolved::*.")
+		if !ok {
+			member = fmt.Sprintf("unexpected target %q", ed.To)
 		}
 		stamp := "-"
 		var extra []string
@@ -50,7 +57,10 @@ func memberAccessRows(edges []*graph.Edge, file string) string {
 			extra = append(extra, fmt.Sprintf(" +%s=%v", k, v))
 		}
 		sort.Strings(extra)
-		_, caller, _ := strings.Cut(ed.From, "::")
+		caller, ok := strings.CutPrefix(ed.From, callerFile+"::")
+		if !ok {
+			caller = fmt.Sprintf("unexpected caller %q", ed.From)
+		}
 		row := fmt.Sprintf("%s:%d %s %s %s", caller, ed.Line, ed.Kind, member, stamp) +
 			strings.Join(extra, "")
 		if ed.FilePath != file || ed.Confidence != 0 || ed.Origin != "" {
@@ -123,10 +133,8 @@ public class OrderService {
 `
 
 // The injected-context shape: a method reads a property of the context it
-// holds in a field. The chained read used to be dropped as an
-// evidence-less inner link; it now exists and is typed, on the line its
-// expression starts. The field's own reads and the call edges are as they
-// were.
+// holds in a field. The chained read carries the field's type on the line
+// where the expression starts. Field reads and calls have separate edges.
 func TestCSharpExtractor_MemberReceiver_FieldReceiver(t *testing.T) {
 	runMemberReceiverCases(t, []memberReceiverCase{
 		{"injected context", memberReceiverInjectedContext,
@@ -205,6 +213,8 @@ record R(Ctx P) { object M() => P.Orders; }`,
 			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
 		{"explicit interface property alone", `class S : IHas { Other IHas.db => null; object M() => db.Orders; }`,
 			"S.M:1 reads Orders -; S.M:1 reads db S"},
+		{"positional record struct property", `record struct R(Ctx Db) { object M() => Db.Orders; }`,
+			"R.M:1 reads Db R; R.M:1 reads Orders Ctx"},
 	})
 }
 
@@ -302,6 +312,8 @@ func TestCSharpExtractor_MemberReceiver_Initializer(t *testing.T) {
     object L() { var x = db.Orders; return x; }
 }`,
 			"S.E:12 reads Orders Other; S.E:12 reads db S; S.G:11 reads Orders Other; S.G:11 reads db S; S.L:14 reads Orders Other; S.L:14 reads db S; S.M:13 reads Orders Other; S.M:13 reads db S; S.P:5 reads Orders Ctx; S.P:5 reads db S; S._f:4 reads Orders Ctx; S._f:4 reads db S; S._l:6 reads Orders Ctx; S._l:6 reads db S; S._ll:7 reads Orders Ctx; S._ll:7 reads db S; S._lp:8 reads Orders -; S._str:10 reads Orders -; S._str:10 reads s S"},
+		{"comment before initializer", `class S(Param db) { Field db = new(); int x /*units*/ = db.Orders; }`,
+			"S.x:1 reads Orders Param; S.x:1 reads db S"},
 		{"member that declines outside an initializer", `class S(Ctx db) { readonly string db = ""; object M() => db.Orders; }`,
 			"S.M:1 reads Orders -; S.M:1 reads db S"},
 		{"flattened params array parameter beside a field", `class S(params int[] db) { Ctx db; int a = db.Length; }`,
@@ -315,7 +327,39 @@ func TestCSharpExtractor_MemberReceiver_Initializer(t *testing.T) {
 			"S.F:3 reads Orders Ctx; S.P:2 reads Orders Ctx"},
 		{"static field named field in a property initializer", `class S { static Ctx field; object P { get; } = field.Orders; }`,
 			"S.P:1 reads Orders Ctx; S.P:1 reads field S"},
+		// A fixed-size buffer's size is no initializer: there is no `=`.
+		{"fixed-size buffer after a comment", `unsafe struct S(Other db) { static Ctx db; public fixed int data /*x*/ [nameof(db.Orders) == "Orders" ? 1 : 2]; }`,
+			"S.data:1 reads Orders Ctx; S.data:1 reads db S"},
 	})
+}
+
+// TestCSharpExtractor_MemberReceiver_InitializerSites checks sites that can emit no access edge.
+func TestCSharpExtractor_MemberReceiver_InitializerSites(t *testing.T) {
+	for _, tc := range []struct {
+		name, src string
+		want      []bool
+	}{
+		{"event field initializer", `class S(Ctx db) { event Func<object> Fired = () => db.Orders; object F = db.Orders; object M() => db.Orders; }`,
+			[]bool{true, true, false}},
+		{"fixed buffer size", `unsafe struct S(Other db) { static Ctx db; fixed int a[db.Length]; fixed int b /*x*/ [db.Length]; int c = db.Length, d[db.Length]; }`,
+			[]bool{false, false, true, false}},
+		// The grammar accepts both a size and an initializer on one declarator.
+		{"size before initializer", `unsafe struct S(Other db) { static Ctx db; fixed int a[db.Length] = db.Length; }`,
+			[]bool{false, true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree, err := parser.ParseFile([]byte(tc.src), NewCSharpExtractor().lang)
+			require.NoError(t, err)
+			defer tree.Close()
+			var got []bool
+			walkNodes(tree.RootNode(), func(n *sitter.Node) {
+				if n.Type() == "member_access_expression" {
+					got = append(got, csharpInMemberInitializer(n.ChildByFieldName("expression")))
+				}
+			})
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 // A name the member itself may introduce is never typed from the enclosing
@@ -334,16 +378,23 @@ func TestCSharpExtractor_MemberReceiver_Shadowing(t *testing.T) {
 			"S.M:1 reads Orders -"},
 		{"parameter", `class S { Ctx db; object M(Other db) { return db.Orders; } }`,
 			"S.M:1 reads Orders -"},
-		{"lambda parameter", `class S { Ctx db; object M() { return (Func<Other, object>)(db => db.Orders); } }`,
-			"S.M:1 reads Orders -"},
+		{"lambda parameter", `class S { Ctx db; object M() { return (Func<Other, object>)(db => (db.Orders,
+    this.db.Orders)); } }`,
+			"S.M:1 reads Orders -; S.M:2 reads Orders Ctx; S.M:2 reads db S"},
 		{"anonymous method parameter", `class S { Ctx db; object M() { return (Func<Other, object>)delegate(Other db) { return db.Orders; }; } }`,
 			"S.M:1 reads Orders -"},
 		{"local function parameter", `class S { Ctx db; object M() { object F(Other db) => db.Orders; return F(null); } }`,
 			"S.M:1 reads Orders -"},
 		{"foreach variable", `class S { Ctx db; void M(Other[] xs) { foreach (Other db in xs) { Use(db.Orders); } } }`,
 			"S.M:1 reads Orders -"},
-		{"pattern variable", `class S { Ctx db; object M(object o) { if (o is Other db) { return db.Orders; } return null; } }`,
-			"S.M:1 reads Orders -"},
+		{"explicit receiver in foreach", `class db { public static int Orders; } class S { Ctx db; int M(Other[] xs) { foreach (Other db in xs) { return this.db.Orders; } return 0; } }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		{"conditional access with a shadowing parameter", `class S { Ctx db; Ctx other; int N() => other.Count; (int?, int?) M(Other db) => (db?.Orders,
+    this.db?.Orders); }`,
+			"S.M:1 reads Orders -; S.M:2 reads Orders Ctx; S.M:2 reads db S; S.N:1 reads Count Ctx; S.N:1 reads other S"},
+		{"pattern variable", `class S { Ctx db; object M(object o) { if (o is Other db) { return (db.Orders,
+    this.db.Orders); } return null; } }`,
+			"S.M:1 reads Orders -; S.M:2 reads Orders Ctx; S.M:2 reads db S"},
 		{"catch variable", `class S { Ctx db; void M() { try { } catch (Other db) { Use(db.Orders); } } }`,
 			"S.M:1 reads Orders -"},
 		{"out variable", `class S { Ctx db; object M() { Make(out Other db); return db.Orders; } }`,
@@ -399,7 +450,482 @@ func TestCSharpExtractor_MemberReceiver_Shadowing(t *testing.T) {
 		{"type name in a deconstructing foreach's collection",
 			`class Catalog { } class S { void M() { foreach ((Other Catalog, int n) in Catalog.Pairs) { } } }`,
 			"S.M:1 reads Pairs Catalog"},
+		// A positional var pattern can parse as an invocation, a recursive
+		// pattern with a positional clause, or a declaration.
+		{"positional var pattern", `class S { Ctx db; Ctx other; int M(object p) { if (p is var (db, n)) return db.Orders + other.Count; return 0; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S"},
+		{"typed positional sibling", `class S { Ctx db; Ctx other; int M(((Other,int),int) p) => p is (var(db,n), int x) ? db.Orders :
+    this.db.Orders + other.Count; }`,
+			"S.M:1 reads Orders -; S.M:2 reads Count Ctx; S.M:2 reads Orders Ctx; S.M:2 reads db S; S.M:2 reads other S"},
+		{"pattern variable named and", `class S { Ctx and; int M(object o) => o is Other and is true ? and.Orders :
+    this.and.Orders; }`, "S.M:1 reads Orders -; S.M:1 reads and S; S.M:2 reads Orders Ctx; S.M:2 reads and S"},
+		{"pattern variable named or", `class S { Ctx or; int M(object o) => o is Other or is true ? or.Orders :
+    this.or.Orders; }`, "S.M:1 reads Orders -; S.M:1 reads or S; S.M:2 reads Orders Ctx; S.M:2 reads or S"},
+		{"pattern variable named not", `class S { Ctx not; int M(object o) => o is Other not is (true) ? @not.Orders :
+    this.not.Orders; }`, "S.M:1 reads Orders -; S.M:2 reads Orders Ctx; S.M:2 reads not S"},
+		{"ordinary and", `class S { Ctx and; int M() => and.Orders +
+    this.and.Orders; }`, "S.M:1 reads Orders -; S.M:1 reads and S; S.M:2 reads Orders Ctx; S.M:2 reads and S"},
+		{"ordinary or", `class S { Ctx or; int M() => or.Orders +
+    this.or.Orders; }`, "S.M:1 reads Orders -; S.M:1 reads or S; S.M:2 reads Orders Ctx; S.M:2 reads or S"},
+		{"escaped fields", `class S { Ctx and; int M() => @and.Orders + \u0061nd.Orders +
+    this.and.Orders; }`, "S.M:1 reads Orders -; S.M:1 reads Orders -; S.M:2 reads Orders Ctx; S.M:2 reads and S"},
+		{"verbatim local and", `class S { Ctx and; int M(object o) => o is Other and is (true) ? @and.Orders :
+    this.and.Orders; }`, "S.M:1 reads Orders -; S.M:2 reads Orders Ctx; S.M:2 reads and S"},
+		{"escaped local and", `class S { Ctx and; int M(object o) => o is Other and is (true) ? \u0061nd.Orders :
+    this.and.Orders; }`, "S.M:1 reads Orders -; S.M:2 reads Orders Ctx; S.M:2 reads and S"},
+		{"verbatim local or", `class S { Ctx or; int M(object o) => o is Other or is (true) ? @or.Orders :
+    this.or.Orders; }`, "S.M:1 reads Orders -; S.M:2 reads Orders Ctx; S.M:2 reads or S"},
+		{"field named not", `class S { Ctx not; Ctx other; int M() => not.Orders + other.Count; }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders Ctx; S.M:1 reads not S; S.M:1 reads other S"},
+		{"positional var pattern in a case label", `class S { Ctx db; Ctx other; int M(object p) { switch (p) { case var (db, n): return db.Orders + other.Count; } return 0; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S"},
+		{"positional var pattern in a switch arm", `class S { Ctx db; Ctx other; int M(object p) => p switch { var (db, n) => db.Orders + other.Count, _ => 0 }; }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S"},
+		{"positional var pattern after &&", `class S { Ctx db; Ctx other; int M(object p, bool c) { if (c && p is var (db, n)) return db.Orders + other.Count; return 0; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S"},
+		{"positional var pattern in a when clause", `class S { Ctx db; Ctx other; int M(object p) { switch (p) { case Other o when o is var (db, n): return db.Orders + other.Count; } return 0; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S"},
+		{"name nested in a positional var pattern", `class S { Ctx db; Ctx other; int M(object p) { if (p is var (n, (db, m))) return db.Orders + other.Count; return 0; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S"},
+		{"implicit type in parentheses", `class S { Ctx var; Ctx other; int A((Other, int) p) { if (p is (var (var, n))) return var.Orders + other.Count; return 0; } }`,
+			"S.A:1 reads Count Ctx; S.A:1 reads Orders -; S.A:1 reads other S; S.A:1 reads var S"},
+		{"implicit type in switch arm", `class S { Ctx var; Ctx other; int B((Other, int) p) => p switch { var (var, n) => var.Orders + other.Count }; }`,
+			"S.B:1 reads Count Ctx; S.B:1 reads Orders -; S.B:1 reads other S; S.B:1 reads var S"},
+		{"implicit type in case label", `class S { Ctx var; Ctx other; int C((Other, int) p) { switch (p) { case var (var, n): return var.Orders + other.Count; } return 0; } }`,
+			"S.C:1 reads Count Ctx; S.C:1 reads Orders -; S.C:1 reads other S; S.C:1 reads var S"},
+		{"implicit type before and", `class S { Ctx var; Ctx other; int D((Other, int) p) => p is var (var, n) and {} ? var.Orders + other.Count : 0; }`,
+			"S.D:1 reads Count Ctx; S.D:1 reads Orders -; S.D:1 reads other S; S.D:1 reads var S"},
+		{"predefined type in switch arm", `class S { Ctx @nint; Ctx other; int E((Other, int) p) => p switch { var (nint, n) => @nint.Orders + other.Count }; }`,
+			"S.E:1 reads @nint S; S.E:1 reads Count Ctx; S.E:1 reads Orders -; S.E:1 reads other S"},
+		{"parenthesized second name", `class S { Ctx db; Ctx other; int F((int, Other) p) { if (p is var (n, (db))) return db.Orders + other.Count; return 0; } }`,
+			"S.F:1 reads Count Ctx; S.F:1 reads Orders -; S.F:1 reads other S"},
+		{"parenthesized first name", `class S { Ctx db; Ctx other; int G((Other, int) p) { if (p is var ((db), n)) return db.Orders + other.Count; return 0; } }`,
+			"S.G:1 reads Count Ctx; S.G:1 reads Orders -; S.G:1 reads other S"},
+		{"second name", `class S { Ctx db; Ctx other; int M((int, Other) p) { if (p is var (n, db)) return db.Orders + other.Count; return 0; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S"},
+		{"nested second name", `class S { Ctx db; Ctx other; int M((int, (int, Other)) p) { if (p is var (n, (x, db))) return db.Orders + other.Count; return 0; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S"},
+		{"verbatim designation", `class S { Ctx db; Ctx other; int M((Other, int) p) { if (p is var (@db, n)) return db.Orders + other.Count; return 0; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads db S; S.M:1 reads other S"},
+		{"escaped nested designation", `class S { Ctx db; Ctx other; int M((int, (int, Other)) p) { if (p is var (n, (x, d\u0062))) return db.Orders + other.Count; return 0; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads db S; S.M:1 reads other S"},
+		{"nested positional clause", `class S { Ctx var; Ctx other; int M((int, (int, Other)) p) => p is var (n, (x, var)) and {} ? var.Orders + other.Count : 0; }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S; S.M:1 reads var S"},
+		{"tuple inside positional clause", `class S { Ctx db; Ctx other; int M((int, (int, Other)) p) => p switch { var (var, (n, db)) => db.Orders + other.Count }; int N() => other.Count; }`,
+			"S.M:1 reads Count -; S.M:1 reads Orders -; S.M:1 reads db S; S.M:1 reads other S; S.N:1 reads Count Ctx; S.N:1 reads other S"},
+		{"designation in property pattern", `class S { Ctx var; Ctx other; int M(Box p) => p is { X: var (var, n) } ? var.Orders + other.Count : 0; }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S; S.M:1 reads var S"},
+		{"designation in list pattern", `class S { Ctx @nuint; Ctx other; int M((Other, int)[] p) => p is [var (nuint, n)] ? @nuint.Orders + other.Count : 0; }`,
+			"S.M:1 reads @nuint S; S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S"},
+		{"designation in tuple pattern", `class S { Ctx var; Ctx other; int M((int, (Other, int)) p) => p is (1, var (var, n)) ? var.Orders + other.Count : 0; }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S; S.M:1 reads var S"},
+		{"parenthesized pattern inside positional clause", `class S { Ctx db; Ctx other; int M((int, Other) p) => p switch { var (var, (db)) => db.Orders + other.Count }; }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads db S; S.M:1 reads other S"},
+		{"nested declaration designation", `class S { Ctx db; Ctx other; int M(((Other,int),int) p) => p switch { var ((db, n), x) => db.Orders + other.Count }; }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S"},
+		{"nested var designation", `class S { Ctx db; Ctx other; int M(((Other,int),int) p) => p is var ((db, n), x) and {} ? db.Orders + other.Count : 0; }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S"},
+		{"unknown designation leaf", `class S { Ctx db; int M(object p) { if (p is var (x, 1)) return db.Orders; return 0; } int N() => db.Orders; }`,
+			"S.M:1 reads Orders -; S.M:1 reads db S; S.N:1 reads Orders Ctx; S.N:1 reads db S"},
+		{"unknown leaf in switch pattern", `class S { Ctx db; int M(object p) => p switch { var (x, 1) => db.Orders, _ => 0 }; int N() => db.Orders; }`,
+			"S.M:1 reads Orders -; S.M:1 reads db S; S.N:1 reads Orders Ctx; S.N:1 reads db S"},
+		{"unknown leaf in parenthesized pattern", `class S { Ctx db; int M(object p) => p is (var (x, 1)) ? db.Orders : 0; int N() => db.Orders; }`,
+			"S.M:1 reads Orders -; S.M:1 reads db S; S.N:1 reads Orders Ctx; S.N:1 reads db S"},
+		{"unknown positional leaf", `class S { Ctx db; int M(object p) => p switch { var (var, 1) => this.db.Orders }; }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		{"discard in declaration", `class S { Ctx db; int M(object p) => p switch { var (x, _) => db.Orders }; }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		{"discard in var pattern", `class S { Ctx db; int M(object p) => p is var (nint, _) and {} ? db.Orders : 0; }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		{"discard in case label", `class S { Ctx db; int M((int,int) p) { switch (p) { case var (n, _): return db.Orders; } } }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		{"discard beside competing type", `class Ctx { public string Orders; } class Db { public static int Orders; } class S { Ctx Db; string M((int,int) p) => p switch { var (_, n) => Db.Orders }; }`,
+			"S.M:1 reads Db S; S.M:1 reads Orders Ctx"},
+		{"identifier discard beside competing type", `class Ctx { public string Orders; } class _ { public static int Orders; } class S { Ctx _; string M((int,int) p) => p is var (_, n) ? _.Orders : null; }`,
+			"S.M:1 reads Orders Ctx"},
+		{"verbatim underscore designation", `class S { Ctx _; string M((Other,int) p) => p is var (@_, n) ? _.Orders : null; }`,
+			"S.M:1 reads Orders -; S.M:1 reads _ S"},
+		{"escaped underscore designation", `class S { Ctx _; string M((Other,int) p) => p is var (\u005f, n) ? _.Orders : null; }`,
+			"S.M:1 reads Orders -; S.M:1 reads _ S"},
+		{"comments inside designation", `class S { Ctx @db; Ctx other; int M((Other,int) p) { if (p is var ( /*a*/ db /*b*/, n)) return @db.Orders + other.Orders; return 0; } }`,
+			"S.M:1 reads @db S; S.M:1 reads Orders -; S.M:1 reads Orders Ctx; S.M:1 reads other S"},
+		{"other field beside known leaves", `class S { Ctx db; int M(object p) => p switch { var (var, nint) => db.Orders }; }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		{"repeated parentheses", `class S { Ctx db; Ctx other; int M((int, Other) p) { if (p is var (n, ((db)))) return db.Orders + other.Count; return 0; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S"},
+		{"tuple assignment to field", `class S { Ctx db; int M((Ctx, int) p, int n) { (db, n) = p; return db.Orders; } }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		// Not valid C#, a designation all the same.
+		{"implicit type under not", `class S { Ctx var; Ctx other; int M(object p) => p is not (var (var, n)) ? 0 : var.Orders + other.Count; }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S; S.M:1 reads var S"},
+		{"implicit type before or", `class S { Ctx var; Ctx other; int M(object p) => p is var (var, n) or {} ? var.Orders + other.Count : 0; }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S; S.M:1 reads var S"},
+		{"negated positional var pattern", `class S { Ctx db; Ctx other; int M(object p) { if (p is not var (db, n)) return 0; return db.Orders + other.Count; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads db S; S.M:1 reads other S"},
+		{"positional var pattern in an or pattern", `class S { Ctx db; Ctx other; int M(object p) { if (p is null or var (db, n)) return 0; return db.Orders + other.Count; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads db S; S.M:1 reads other S"},
+		{"call of var beside competing type", `class Ctx { public string Orders; } class Db { public static int Orders; } class S { Ctx Db; int var(int n) => n; string M() { var(1); return Db.Orders; } }`,
+			"S.M:1 reads Db S; S.M:1 reads Orders Ctx"},
+		{"call of var with literal after is", `class Ctx { public string Orders; } class Db { public static int Orders; } class S { Ctx Db; bool var(object x) => true; string M(int p) { if (p is 0 && var(1)) return Db.Orders; return null; } }`,
+			"S.M:1 reads Db S; S.M:1 reads Orders Ctx"},
+		{"call of var with field after is", `class Ctx { public string Orders; } class Db { public static int Orders; } class S { Ctx Db; bool var(object x) => true; string M(int p) { if (p is 0 && var(Db)) return Db.Orders; return null; } }`,
+			"S.M:1 reads Db S; S.M:1 reads Orders Ctx"},
+		{"argument of a call of var", `class S { Ctx db; object M() { Use(var(db, 1)); return db.Orders; } }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		{"call of var in switch result", `class S { Ctx db; int var(int n) => n; int M(int p) => p switch { 0 => var(1), _ => db.Orders }; }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		{"local deconstruction", `class S { Ctx db; object M() { var (db, n) = Make(); return db.Orders; } }`,
+			"S.M:1 reads Orders -"},
+		{"nested deconstruction", `class S { Ctx db; Ctx other; int M(((Other,int),int) p) { (var (db,n), int m) = p; return db.Orders + other.Count; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads db S; S.M:1 reads other S"},
+		{"nested deconstruction in foreach", `class S { Ctx db; Ctx other; int M(((Other,int),int)[] ps) { foreach ((var (db,n), int m) in ps) return db.Orders + other.Count +
+    this.db.Orders; return 0; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads other S; S.M:2 reads Orders Ctx; S.M:2 reads db S"},
+		{"tuple inside var target", `class S { Ctx db; Ctx other; int M((((Other,int),int),int) p) { (var((db,n),m), int j) = p; return db.Orders + other.Count +
+    this.db.Orders; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads db S; S.M:1 reads other S; S.M:2 reads Orders Ctx; S.M:2 reads db S"},
+		// A ref-returning method named var also looks like a designation.
+		{"ref return with literal", `class S { Ctx Db; int m; ref int var(int i) => ref m; int M() { (var(1), m) = (2, 3); return Db.Orders +
+    this.Db.Orders; } }`,
+			"S.M:1 reads Db S; S.M:1 reads Orders -; S.M:2 reads Db S; S.M:2 reads Orders Ctx"},
+		{"nested deconstruction with verbatim name", `class S { Ctx db; Ctx other; int M((((Other,int),int),int) p) { ((var (@db,n), int m), int k) = p; return db.Orders + other.Count; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads db S; S.M:1 reads other S"},
+		{"nested deconstruction with escaped name", `class S { Ctx db; Ctx other; int M(((Other,int),int)[] ps) { foreach ((var (d\u0062,n), int m) in ps) return db.Orders + other.Count; return 0; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Orders -; S.M:1 reads db S; S.M:1 reads other S"},
+		{"call of var in assigned tuple", `class Db { public static int Orders; } class S { Ctx Db; int var(Ctx k) => 1; int M() { (int a, int b) = (var(Db), 2); return Db.Orders; } }`,
+			"S.M:1 reads Db S; S.M:1 reads Orders Ctx"},
+		{"declaration pattern in a switch arm", `class S { Ctx db; object M(object p) => p switch { Other db => (db.Orders,
+    this.db.Orders), _ => null }; }`,
+			"S.M:1 reads Orders -; S.M:2 reads Orders Ctx; S.M:2 reads db S"},
+		{"declaration pattern in a case label", `class S { Ctx db; object M(object p) { switch (p) { case Other db: return (db.Orders,
+    this.db.Orders); } return null; } }`,
+			"S.M:1 reads Orders -; S.M:2 reads Orders Ctx; S.M:2 reads db S"},
+		{"var in a property pattern", `class S { Ctx db; object M(object p) { if (p is { X: var db }) return (db.Orders,
+    this.db.Orders); return null; } }`,
+			"S.M:1 reads Orders -; S.M:2 reads Orders Ctx; S.M:2 reads db S"},
+		{"var in a list pattern", `class S { Ctx db; object M(object[] p) { if (p is [var db, ..]) return (db.Orders,
+    this.db.Orders); return null; } }`,
+			"S.M:1 reads Orders -; S.M:2 reads Orders Ctx; S.M:2 reads db S"},
+		{"using statement variable", `class S { Ctx db; object M() { using (var db = Make()) { return db.Orders; } } }`,
+			"S.M:1 reads Orders -"},
+		{"for loop variable", `class S { Ctx db; void M() { for (var db = Make(); db != null; db = null) { Use(db.Orders); } } }`,
+			"S.M:1 reads Orders -"},
+		{"let clause variable", `class S { Ctx db; object M(Other[] xs) => from x in xs let db = x select db.Orders; }`,
+			"S.M:1 reads Orders -"},
+		{"implicit lambda with two parameters", `class S { Ctx db; object M() { return (Func<Other, int, object>)((db, x) => db.Orders); } }`,
+			"S.M:1 reads Orders -"},
 	})
+}
+
+func TestCSharpExtractor_MemberReceiver_AmbiguousPatterns(t *testing.T) {
+	const outside = "S.M:1 reads Orders -; S.M:1 reads db S; S.M:2 reads Count -; S.M:2 reads Orders Ctx; S.M:2 reads db S; S.M:2 reads other S"
+	runMemberReceiverCases(t, []memberReceiverCase{
+		{"nested qualified type", `class S { Ctx Models; bool M(P p) => p is P(Models.Inner.Orders(1)) && Models.Ready; bool N() => Models.Ready; }`,
+			"S.M:1 reads Models S; S.M:1 reads Ready -; S.N:1 reads Models S; S.N:1 reads Ready Ctx"},
+		{"typed positional pattern", `class S { Ctx db; Ctx other; int M(P p) => p is P(var(db,n), var x) ? db.Orders :
+    this.db.Orders + other.Count; }`, outside},
+		{"typed positional switch arm", `class S { Ctx db; Ctx other; int M(P p) => p switch { P(var(db,n), var x) => db.Orders +
+    this.db.Orders + other.Count, _ => 0 }; }`, outside},
+		{"tuple before conjunction", `class S { Ctx db; bool M(((Other,int),int) p) => p is (var(db,n), var x) && db.Orders == this.db.Orders; int N() => db.Orders; }`,
+			"S.M:1 reads Orders -; S.M:1 reads Orders -; S.M:1 reads db S; S.M:1 reads db S; S.N:1 reads Orders Ctx; S.N:1 reads db S"},
+		{"nested positional pattern", `class S { Ctx db; Ctx other; int M(((Other,int),int) p) => p is (var(db,n), var x) ? db.Orders :
+    this.db.Orders + other.Count; }`, outside},
+		{"parenthesized tuple argument", `class S { Ctx db; Ctx other; int M(((Other,int),int) p) => p is ((var(db,n)), var x) ? db.Orders :
+    this.db.Orders + other.Count; }`, outside},
+		{"nested positional pattern in switch arm", `class S { Ctx db; Ctx other; int M(((Other,int),int) p) => p switch { (var(db,n), var x) => db.Orders +
+    this.db.Orders + other.Count }; }`, outside},
+		{"nested positional pattern in case label", `class S { Ctx db; Ctx other; int M(((Other,int),int) p) { switch(p) { case (var(db,n), var x): return db.Orders +
+    this.db.Orders + other.Count; } } }`, outside},
+	})
+}
+
+func TestCSharpExtractor_MemberReceiver_AmbiguousExpressions(t *testing.T) {
+	// Separate lines distinguish the bare read from the explicit receiver.
+	const controls = "; S.M:2 reads Orders Ctx; S.M:2 reads db S; S.N:2 reads Orders Ctx; S.N:2 reads db S"
+	const count = "S.M:1 reads Count -" + controls
+	const orders = "S.M:1 reads Orders -; S.M:1 reads db S" + controls
+	runMemberReceiverCases(t, []memberReceiverCase{
+		{"pointer foreach", `class S { Ctx db; unsafe int M(Other*[] xs) { foreach (Other* db in xs) return db->Orders; return
+    this.db.Orders; } int N() => db.Orders; }`,
+			"S.M:1 reads Orders -" + controls},
+		{"qualified pointer foreach", `class S { Ctx Models; Ctx db; unsafe int M(Models.Orders*[] xs) { foreach (Models.Orders* item in xs) return db.Count; return
+    this.db.Orders; } int N() => db.Orders; }`,
+			"S.M:1 reads Count -; S.M:1 reads Models S; S.M:1 reads Orders -; S.M:1 reads db S" + controls},
+		{"await generic foreach", `class S { Ctx db; async Task<int> M(IAsyncEnumerable<List<Other>> xs) { await foreach (List<Other> db in xs) return db.Count; return
+    this.db.Orders; } int N() => db.Orders; }`, count},
+		{"ref generic foreach", `class S { Ctx db; int M(Span<List<Other>> xs) { foreach (ref List<Other> db in xs) return db.Count; return
+    this.db.Orders; } int N() => db.Orders; }`, count},
+		{"generic arguments split across property subpatterns", `class S { Ctx db; int M(Box p) => p is { X: A<Other,Other>(var(db,n), var j) } ? db.Orders :
+    this.db.Orders; int N() => db.Orders; }`, orders},
+		{"generic arguments split across list elements", `class S { Ctx db; int M(object[] p) => p is [A<Other,Other>(var(db,n), var j)] ? db.Orders :
+    this.db.Orders; int N() => db.Orders; }`, orders},
+		{"nested generic crossing the is pattern boundary", `class S { Ctx db; int M(object p) => p is A<A<A<A<A<D>>>> >(var(db,n), var j) ? db.Orders :
+    this.db.Orders; int N() => db.Orders; }`, orders},
+		{"generic array comparison outside the is expression", `class S { Ctx Models; Ctx db; bool M(object x) => x is P<Models.Orders>[] ? db.Ready :
+    this.db.Ready; }`,
+			"S.M:1 reads Models S; S.M:1 reads Orders -; S.M:1 reads Ready -; S.M:1 reads db S; S.M:2 reads Ready Ctx; S.M:2 reads db S"},
+		{"qualified generic local", `class S { Ctx db; int M(object p) => p is System.Collections.Generic.List<Row> db ? db.Count :
+    this.db.Orders; int N() => db.Orders; }`,
+			"S.M:1 reads Count -; S.M:1 reads List -; S.M:1 reads db S" + controls},
+		{"qualified generic type argument", `class S { Ctx Models; Ctx db; int M(object p) => p is A.B<Models.Orders> item ? 1 :
+    this.db.Orders; int N() => db.Orders; }`,
+			"S.M:1 reads B -; S.M:1 reads Models S; S.M:1 reads Orders -" + controls},
+		{"three segment generic local", `class S { Ctx db; int M(object p) => p is A.C.D<Row> db ? db.Count :
+    this.db.Orders; int N() => db.Orders; }`,
+			"S.M:1 reads Count -; S.M:1 reads D -; S.M:1 reads db S" + controls},
+		// In an if condition both comparisons sit inside the constant pattern.
+		{"qualified generic in if condition", `class S { Ctx db; int M(object p) { if (p is System.Collections.Generic.List<Row> rows) return db.Count; return 0; } }`,
+			"S.M:1 reads Count -; S.M:1 reads List -; S.M:1 reads db S"},
+		{"qualified declaration in if condition", `class S { Ctx db; int M(object p) { if (p is System.Collections.Generic.Dictionary<Row,Row> rows) return db.Count; return 0; } }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads db S"},
+		{"comparison after type test call", `class S { Ctx db; bool M(object p) => (p is X).ToString() == "True" && db.Ready; }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"type test before conjunction", `class S { Ctx db; bool M(object p) => p is X && db.Ready; }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"qualified positional pattern as call", `class S { Ctx db; int M(object p) => p is not null && p is A.C.D(var(db,n), var j) ? db.Orders :
+    this.db.Orders; int N() => db.Orders; }`, orders},
+		{"call on parenthesized type test", `class S { Ctx db; bool M(object p) => (p is X).Equals(db.Ready); }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"explicit access inside arithmetic pattern", `class S { Ctx db; bool M(int x) => x is 1 + 2 && this.db.Ready; bool N() => db.Ready; }`,
+			"S.M:1 reads Ready -; S.M:1 reads db S; S.N:1 reads Ready Ctx; S.N:1 reads db S"},
+		{"arithmetic in relational pattern", `class S { Ctx db; bool M(int x) => x is > 1 + 2 && db.Ready; bool N() => db.Ready; }`,
+			"S.M:1 reads Ready -; S.M:1 reads db S; S.N:1 reads Ready Ctx; S.N:1 reads db S"},
+		{"inequality after null pattern", `class S { Ctx db; bool M(object x) => x is null != db.Ready; }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"coalescing after null pattern", `class S { Ctx db; dynamic M(object x, dynamic f) => x is null == f ?? db.Ready; }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"negated arithmetic constant", `class S { Ctx db; bool M(int x) => x is -(1 + 2) && db.Ready; }`,
+			"S.M:1 reads Ready -; S.M:1 reads db S"},
+		{"type test on right of bitwise and", `class S { Ctx db; bool M(object x, bool flag) { bool b = flag & x is int; return b && db.Ready; } }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"comparison on right of conjunction", `class S { Ctx db; bool M(object x, int a, int b) => x is null && a < b && db.Ready; }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"comparison on right of disjunction", `class S { Ctx db; bool M(int x) => x is 1 || db.Count > 0; }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads db S"},
+		{"relational pattern on right of conjunction", `class S { Ctx db; bool M(int x) => x is 1 && db.Ready && x is > 1 + 2; }`,
+			"S.M:1 reads Ready -; S.M:1 reads db S"},
+		{"comparison chain outside patterns", `class S { Ctx db; bool M(Flag a, Flag b, Flag c, Flag d) => a < b <= c > d && db.Ready; }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"generic foreach with unrelated field", `class S { Ctx db; bool M(List<Other>[] a) { foreach (List<Other> item in a) return db.Ready; return
+    this.db.Ready; } }`,
+			"S.M:1 reads Ready -; S.M:1 reads db S; S.M:2 reads Ready Ctx; S.M:2 reads db S"},
+		{"simple typed foreach", `class S { Ctx db; int M(Other[] xs) { foreach (Other x in xs) return db.Orders; return 0; } }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		{"implicit tuple foreach", `class S { Ctx db; int M((int,int)[] ps) { foreach (var (a, b) in ps) return db.Orders; return 0; } }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		{"explicit tuple foreach", `class S { Ctx db; int M((int,int)[] ps) { foreach ((int a, int b) in ps) return db.Orders; return 0; } }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		{"member as foreach source", `class S { Ctx db; int M() { foreach (var x in db.Items) return db.Orders; return 0; } }`,
+			"S.M:1 reads Items Ctx; S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		{"generic foreach", `class S { Ctx db; int M(List<Other>[] a) { foreach (List<Other> db in a) return db.Count; return
+    this.db.Orders; } int N() => db.Orders; }`, count},
+		{"nested generic foreach", `class S { Ctx db; int M(List<List<Other>>[] a) { foreach (List<List<Other>> db in a) return db.Count; return
+    this.db.Orders; } int N() => db.Orders; }`, count},
+		{"qualified generic foreach", `class S { Ctx db; int M(System.Collections.Generic.List<Other>[] a) { foreach (System.Collections.Generic.List<Other> db in a) return db.Count; return
+    this.db.Orders; } int N() => db.Orders; }`,
+			"S.M:1 reads Count -; S.M:1 reads List -" + controls},
+		{"triple closing angle in foreach", `class S { Ctx db; int M(List<List<List<Other>>>[] a) { foreach (List<List<List<Other>>> db in a) return db.Count; return
+    this.db.Orders; } int N() => db.Orders; }`, count},
+		{"qualified type argument in array pattern", `class S { Ctx Models; Ctx db; bool M(object x) { if (x is P<Models.Orders>[]) return db.Ready; return
+    this.db.Ready; } bool N() => db.Ready; }`,
+			"S.M:1 reads Models S; S.M:1 reads Orders -; S.M:1 reads Ready -; S.M:1 reads db S; S.M:2 reads Ready Ctx; S.M:2 reads db S; S.N:2 reads Ready Ctx; S.N:2 reads db S"},
+		{"generic positional switch arm", `class S { Ctx db; int M(object p) => p switch { P<Other>(var(db,n), var k) => db.Orders, _ =>
+    this.db.Orders }; int N() => db.Orders; }`, orders},
+		{"generic declaration with guard", `class S { Ctx db; int M(object p) => p switch { (Other<Ctx> db) when db.Orders > 0 => 1, _ =>
+    this.db.Orders }; int N() => db.Orders; }`, orders},
+		{"double closing angle in positional pattern", `class S { Ctx db; int M(object x) { if (x is P<A<B<C<D<Other>>> >>(var(db,n), var k)) return db.Orders; return
+    this.db.Orders; } int N() => db.Orders; }`, orders},
+		{"is expression as function", `class S { Ctx db; int M(object a, P p) => a is not null && p is P(var(db,n), var k) ? db.Orders :
+    this.db.Orders; int N() => db.Orders; }`, orders},
+		{"is pattern expression as function", `class S { Ctx db; int M(P<Other> p) => p is P<Other>(var(db,n), _) ? db.Orders :
+    this.db.Orders; int N() => db.Orders; }`, orders},
+		{"separate comparisons", `class S { Ctx db; bool M(int a, int b, int c, int d) => a < b && c > d && db.Ready; }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"greater than", `class S { Ctx db; bool M(int a, int b) => a > b && db.Ready; }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"shift in comparison", `class S { Ctx db; bool M(int a, int b, int c) => a < b + 1 >> c && db.Ready; }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"relational range", `class S { Ctx db; bool M(int x) => x is > 1 and < 5 && db.Ready; }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"two type arguments in foreach", `class S { Ctx db; int M(Dictionary<int, Other>[] d) { foreach (Dictionary<int, Other> kv in d) return db.Orders; return 0; } }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		{"generic local shadows field", `class S { Ctx db; Ctx local; int M() { List<Other> local = Make(); return local.Count + db.Orders; } }`,
+			"S.M:1 reads Count List; S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		{"parenthesized type test", `class S { Ctx db; bool M(object p) => (p is P) && db.Ready; }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"type test in argument", `class S { Ctx db; int M(object p) => Use(p is P, db.Orders); }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		{"type test in function condition", `class S { Ctx db; int M(object p) => (p is P ? F : G)(db.Orders); }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
+		{"verbatim or after type test", `class S { Ctx or; int M(object o) => o is Other or is true ? @or.Orders :
+    this.or.Orders; }`,
+			"S.M:1 reads Orders -; S.M:2 reads Orders Ctx; S.M:2 reads or S"},
+		{"predefined relational head", `class S { Ctx db; int M(int p) { if (p is > int.MinValue) return db.Orders; return
+    this.db.Orders; } int N() => db.Orders; }`,
+			"S.M:1 reads MinValue -; S.M:1 reads Orders Ctx; S.M:1 reads db S" + controls},
+		{"var call in foreach source", `class S { Ctx db; int[] var(Ctx x) => null; int M() { foreach (var i in var(db)) return db.Orders; return
+    this.db.Orders; } }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S; S.M:2 reads Orders Ctx; S.M:2 reads db S"},
+	})
+}
+
+func TestCSharpExtractor_MemberReceiver_Nullable(t *testing.T) {
+	for _, typ := range []string{"Nullable<Status>", "@Nullable<Status>", "System.Nullable<Status>", "global::System.Nullable<Status>", "Lib::Nullable<Status>"} {
+		runMemberReceiverCases(t, []memberReceiverCase{
+			{typ, `using System; using Lib = System; class S { ` + typ + ` db; object M() => (db.Value, this.db.HasValue, db?.Orders, this.db?.Orders); Status other; object N() => other.Orders; }`,
+				"S.M:1 reads HasValue -; S.M:1 reads Orders -; S.M:1 reads Orders -; S.M:1 reads Value -; S.M:1 reads db S; S.M:1 reads db S; S.M:1 reads db S; S.N:1 reads Orders Status; S.N:1 reads other S"},
+		})
+	}
+	runMemberReceiverCases(t, []memberReceiverCase{
+		{"nullable method group and conditional field", `struct Status { public new int ToString; } class S { Status? db; System.Func<string> M() => db.ToString; int? N() => this.db?.ToString; }`,
+			"S.M:1 reads ToString -; S.M:1 reads db S; S.N:1 reads ToString Status; S.N:1 reads db S"},
+		{"object methods and explicit conditional value", `class S { Status? db; (System.Func<object,bool>, System.Func<int>, System.Func<System.Type>) M() => (this.db.Equals, db.GetHashCode, this.db.GetType); object N() => this.db?.Value; }`,
+			"S.M:1 reads Equals -; S.M:1 reads GetHashCode -; S.M:1 reads GetType -; S.M:1 reads db S; S.M:1 reads db S; S.M:1 reads db S; S.N:1 reads Value Status; S.N:1 reads db S"},
+		{"nullable member matching type name", `struct Status { public int Value; } class S { Status? Status; object M() => Status.Value; object N() => Status?.Value; }`,
+			"S.M:1 reads Status S; S.M:1 reads Value -; S.N:1 reads Status S; S.N:1 reads Value Status"},
+		{"nullable primary parameter", `class S(Status? db) { object M() => db.Value; object N() => db?.Value; }`,
+			"S.M:1 reads Value -; S.N:1 reads Value Status"},
+		{"user defined nullable generic", `class Nullable<T> { public int Orders; } class S { Nullable<Status> db; int M() => db.Orders; }`,
+			"S.M:1 reads Orders -; S.M:1 reads db S"},
+		{"nongeneric nullable name", `class S { Nullable db; object M() => db.Value; object N() => this.db?.Value; }`,
+			"S.M:1 reads Value Nullable; S.M:1 reads db S; S.N:1 reads Value Nullable; S.N:1 reads db S"},
+		{"plain and conditional value", `struct Status { public int Value { get; } public bool HasValue => true; } class S { Status? db; Status M() => db.Value; int? N() => db?.Value; }`,
+			"S.M:1 reads Value -; S.M:1 reads db S; S.N:1 reads Value Status; S.N:1 reads db S"},
+		{"explicit receiver", `class S { Status? db; object M() => this.db.HasValue; }`,
+			"S.M:1 reads HasValue -; S.M:1 reads db S"},
+		{"escaped value", `class S { Status? db; Status M() => db.\u0056alue; }`,
+			`S.M:1 reads \u0056alue -; S.M:1 reads db S`},
+		{"verbatim value", `class S { Status? db; object M() => db.@Value; }`,
+			"S.M:1 reads @Value -; S.M:1 reads db S"},
+		{"call", `class S { Status? db; object M() => db.GetValueOrDefault(); }`,
+			"S.M:1 reads db S"},
+		{"member", `class S { Status? db; object M() => db.GetValueOrDefault; }`,
+			"S.M:1 reads GetValueOrDefault -; S.M:1 reads db S"},
+		{"other member", `class S { Status? db; object M() => db.Other; }`,
+			"S.M:1 reads Other Status; S.M:1 reads db S"},
+		{"nonnullable value", `class S { Status db; object M() => db.Value; }`,
+			"S.M:1 reads Value Status; S.M:1 reads db S"},
+	})
+}
+
+// TestCSharpExtractor_MemberReceiver_PatternOperands distinguishes paths on
+// the matched object and qualified constants or types from instance reads.
+func TestCSharpExtractor_MemberReceiver_PatternOperands(t *testing.T) {
+	runMemberReceiverCases(t, []memberReceiverCase{
+		{"int maximum", `class S { Ctx db; bool M(int x) => x is int.MaxValue && db.Ready; }`,
+			"S.M:1 reads MaxValue -; S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"double NaN", `class S { Ctx db; bool M(double d) => d is double.NaN && db.Ready; }`,
+			"S.M:1 reads NaN -; S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"int minimum before or", `class S { Ctx db; bool M(int x) => x is int.MinValue or 0 && db.Ready; }`,
+			"S.M:1 reads MinValue -; S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"member chain rooted in conditional access", `class S { Ctx db; bool M(object x) => x is null || db.Items?.Child.Ready == true && db.Ready; }`,
+			"S.M:1 reads Child -; S.M:1 reads Items -; S.M:1 reads Ready -; S.M:1 reads Ready -; S.M:1 reads db S"},
+		{"-1", `class S { Ctx db; bool M(int x) => x is -1 && db.Ready; }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"default(int)", `class S { Ctx db; bool M(int x) => x is default(int) && db.Ready; }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"global::Kind.A", `class S { Ctx db; bool M(int x) => x is global::Kind.A && db.Ready; }`,
+			"S.M:1 reads A -; S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"K<Ctx>.A", `class S { Ctx db; bool M(int x) => x is K<Ctx>.A && db.Ready; }`,
+			"S.M:1 reads A -; S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"extended property", `class S { Ctx db; bool M(Box b) => b is { db.Orders: 1 } && db.Ready; }`,
+			"S.M:1 reads Orders -; S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"extended property in switch arm", `class S { Ctx db; bool M(Box b) => b switch { { db.Orders: 1 } => db.Ready, _ => false }; }`,
+			"S.M:1 reads Orders -; S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"extended property in case label", `class S { Ctx db; bool M(Box b) { switch (b) { case { db.Orders: 1 }: return db.Ready; } return false; } }`,
+			"S.M:1 reads Orders -; S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"extended property chain", `class S { Ctx db; bool M(Box b) => b is { db.Child.Orders: 1 } && db.Ready; }`,
+			"S.M:1 reads Orders -; S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"qualified type", `class S { Ctx Models; bool M(object x) => x is Models.Orders && Models.Count > 0; }`,
+			"S.M:1 reads Count Ctx; S.M:1 reads Models S; S.M:1 reads Orders -"},
+		{"qualified string", `class S { Ctx System; bool M(object x) => System.Ready && x is System.String; }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads String -; S.M:1 reads System S"},
+		{"nested namespace", `class S { Ctx System; bool M(object x) => System.Ready && x is System.Text.StringBuilder; }`,
+			"S.M:1 reads Ready Ctx; S.M:1 reads StringBuilder -; S.M:1 reads System S"},
+		{"qualified switch arm", `class S { Ctx Models; bool M(object x) => x switch { Models.Orders => Models.Ready, _ => false }; }`,
+			"S.M:1 reads Models S; S.M:1 reads Orders -; S.M:1 reads Ready Ctx"},
+		{"qualified case label", `class S { Ctx Models; bool M(object x) { switch (x) { case Models.Orders: return Models.Ready; } return false; } }`,
+			"S.M:1 reads Models S; S.M:1 reads Orders -; S.M:1 reads Ready Ctx"},
+		{"negated pattern", `class S { Ctx Models; bool M(object x) => x is not Models.Orders && Models.Ready; }`,
+			"S.M:1 reads Models S; S.M:1 reads Orders -; S.M:1 reads Ready Ctx"},
+		{"or pattern", `class S { Ctx Models; bool M(object x) => x is Models.Orders or null && Models.Ready; }`,
+			"S.M:1 reads Models S; S.M:1 reads Orders -; S.M:1 reads Ready Ctx"},
+		{"constant after colon", `class S { Ctx db; bool M(Box b) => b is { X: db.Max + 1 } && db.Ready; }`,
+			"S.M:1 reads Max -; S.M:1 reads Ready -; S.M:1 reads db S"},
+		{"relational pattern", `class S { Ctx db; bool M(int x) => x is > db.Max || db.Ready; }`,
+			"S.M:1 reads Max -; S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"comparison after pattern", `class S { Ctx db; bool M(int x) => x is > 1 and < 10 == db.Ready && db.Enabled; }`,
+			"S.M:1 reads Enabled Ctx; S.M:1 reads Ready Ctx; S.M:1 reads db S"},
+		{"cast operand", `class S { Ctx Kind; bool M(int x) => x is (int)Kind.A && Kind.Ready; }`,
+			"S.M:1 reads A -; S.M:1 reads Kind S; S.M:1 reads Ready Ctx"},
+		{"parenthesized cast operand", `class S { Ctx Kind; bool M(int x) => Kind.Ready && x is (int)(/*note*/ Kind.A); }`,
+			"S.M:1 reads A -; S.M:1 reads Kind S; S.M:1 reads Ready Ctx"},
+		{"parenthesized type", `class S { Ctx Models; bool M(object x) => Models.Ready && x is (Models.Orders); }`,
+			"S.M:1 reads Models S; S.M:1 reads Orders -; S.M:1 reads Ready Ctx"},
+		{"qualified head before conditional access", `class S { Ctx Models; bool M(object x) => x is Models.Orders && Models.Child?.Y == true; }`,
+			"S.M:1 reads Child Ctx; S.M:1 reads Models S; S.M:1 reads Orders -; S.M:1 reads Y -"},
+		{"qualified relational head before conditional", `class S { Ctx Kind; bool M(int x) => x is > Kind.A ? Kind.Ready : false; }`,
+			"S.M:1 reads A -; S.M:1 reads Kind S; S.M:1 reads Ready Ctx"},
+	})
+}
+
+func TestCSharpExtractor_MemberReceiver_PatternReads(t *testing.T) {
+	const service = `class Db { public static int Orders; } class S { Ctx Db; `
+	const orders = "S.M:1 reads Db S; S.M:1 reads Orders Ctx"
+	runMemberReceiverCases(t, []memberReceiverCase{
+		{"conditional access after pattern", service + `bool M(int x) => x is 1 && Db.Orders?.Y == true; }`,
+			"S.M:1 reads Db S; S.M:1 reads Orders Ctx; S.M:1 reads Y -"},
+		{"nameof in is pattern", service + `bool M(string x) => x is nameof(Db.Orders); }`, orders},
+		{"nameof in switch arm", service + `bool M(string x) => x switch { nameof(Db.Orders) => true, _ => false }; }`, orders},
+		{"nameof in case label", service + `bool M(string x) { switch(x) { case nameof(Db.Orders): return true; } return false; } }`, orders},
+		{"nameof after colon", service + `bool M(Box x) => x is { P: nameof(Db.Orders) }; }`, orders},
+		{"parenthesized nameof", service + `bool M(string x) => x is (nameof(Db.Orders)); }`, orders},
+		{"comparison after constant", service + `bool M(int x) => x is 1 < Db.Orders; }`,
+			"S.M:1 reads Db S; S.M:1 reads Orders Db"},
+	})
+
+	const fields = `class Db { public static bool Ready; public static int Max; } class S { Ctx Db; `
+	for _, recv := range []string{"Db", "this.Db"} {
+		runMemberReceiverCases(t, []memberReceiverCase{
+			{"relational with " + recv, fields + `bool M(int x) => x is < 5 ? ` + recv + `.Ready : false; }`,
+				"S.M:1 reads Db S; S.M:1 reads Ready Ctx"},
+			{"and with " + recv, fields + `bool M(int x) => x is > 1 and < 5 ? ` + recv + `.Ready : false; }`,
+				"S.M:1 reads Db S; S.M:1 reads Ready Ctx"},
+			{"negated with " + recv, fields + `bool M(int x) => x is not < 5 ? ` + recv + `.Ready : false; }`,
+				"S.M:1 reads Db S; S.M:1 reads Ready Ctx"},
+			{"or with " + recv, fields + `bool M(int x) => x is < 5 or > 9 ? ` + recv + `.Ready : false; }`,
+				"S.M:1 reads Db S; S.M:1 reads Ready Ctx"},
+			{"qualified constant with " + recv, `class K { public const int A = 5; } ` + fields + `bool M(int x) => x is > K.A ? ` + recv + `.Ready : false; }`,
+				"S.M:1 reads A K; S.M:1 reads Db S; S.M:1 reads Ready Ctx"},
+			{"comparison with " + recv, fields + `bool M(int x) => x is < 5 == ` + recv + `.Ready ? true : false; }`,
+				"S.M:1 reads Db S; S.M:1 reads Ready Ctx"},
+			{"length with " + recv, fields + `int M(string x) => x.Length is < 5 ? ` + recv + `.Max : 0; }`,
+				"S.M:1 reads Db S; S.M:1 reads Length -; S.M:1 reads Max Ctx"},
+		})
+	}
+}
+
+// TestCSharpExtractor_MemberReceiver_VarDesignation checks the designation
+// directly because the identifier walk also sees these names.
+func TestCSharpExtractor_MemberReceiver_VarDesignation(t *testing.T) {
+	for _, tc := range []struct{ kind, expr string }{
+		{"declaration_pattern", "p switch { var ((db, n), x) => db.Orders }"},
+		{"var_pattern", "p is var ((db, n), x) and {} ? db.Orders : 0"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			src := []byte("class S { int M(((Other,int),int) p) => " + tc.expr + "; }")
+			tree, err := parser.ParseFile(src, NewCSharpExtractor().lang)
+			require.NoError(t, err)
+			defer tree.Close()
+			names := map[string]bool{}
+			walkNodes(tree.RootNode(), func(n *sitter.Node) {
+				if n.Type() == tc.kind {
+					csharpDesignate(csharpVarDesignation(n, src), src, names)
+				}
+			})
+			assert.Equal(t, map[string]bool{"db": true, "n": true, "x": true}, names)
+		})
+	}
 }
 
 // A contextual keyword is a legal name, and the grammar spells such an
@@ -447,6 +973,12 @@ func TestCSharpExtractor_MemberReceiver_PlainUses(t *testing.T) {
 			"S.M:1 reads Orders Ctx"},
 		{"escaped member name", "class S { Ctx " + csharpEscapedD + "b; object M() => db.Orders; }",
 			"S.M:1 reads Orders Ctx"},
+		// A top-level local is looked up only after the class's own members.
+		{"top-level local beside a class", "var db = new Other();\nUse(db.Orders);\nclass S { Ctx db; object M() => db.Orders; }",
+			"S.M:3 reads Orders Ctx; S.M:3 reads db S"},
+		// An ordinary tuple argument is a use, nested or not.
+		{"tuple arguments", `class S { Ctx db; object M(int n, int x) { Use((db, 1)); Use((x, (db, n))); return db.Orders; } }`,
+			"S.M:1 reads Orders Ctx; S.M:1 reads db S"},
 	})
 }
 
@@ -550,6 +1082,35 @@ func TestCSharpExtractor_MemberReceiver_MemberBeforeType(t *testing.T) {
     int Chained() => Limits.Default.Off;
 }`,
 			"S.Chained:7 reads Default Limits; S.Chained:7 reads Off -; S.IsOff:5 reads Off Mode; S.Rank:6 reads Off Mode; S.current:4 reads Off Mode"},
+		// A member whose declared type declines takes the type-name guess
+		// away, also where that type ends in the member's own name: one file
+		// cannot tell whether the declared type is the type of that name it
+		// declares (Color Color) or another one.
+		{"qualified property type named like the property", `enum Status { Active } class S { Models.Status Status { get; } object M() => Status.Active; }`,
+			"S.M:1 reads Active -; S.M:1 reads Status S"},
+		{"alias-qualified field type named like the field", `enum Status { Active } class S { global::Models.Status Status; object M() => Status.Active; }`,
+			"S.M:1 reads Active -; S.M:1 reads Status S"},
+		{"this-qualified property whose qualified type is named like it", `enum Status { Active } class S { Models.Status Status { get; } object M() => this.Status.Active; }`,
+			"S.M:1 reads Active -; S.M:1 reads Status S"},
+		{"qualified primary parameter type named like the parameter", `enum Status { Active } class S(Models.Status Status) { object M() => Status.Active; }`,
+			"S.M:1 reads Active -"},
+		{"qualified type of another name", `enum Status { Active } class S { Models.Mode Status { get; } object M() => Status.Active; }`,
+			"S.M:1 reads Active -; S.M:1 reads Status S"},
+		{"using alias named like the field beside a type of that name",
+			`class Status { public object Orders; } namespace App { using Status = Models.Mode; class S { Status Status; object M() => Status.Orders; } }`,
+			"S.M:1 reads Orders -; S.M:1 reads Status S"},
+		{"using alias named like the field beside a type of that name in another namespace",
+			`namespace Decoy { class Status { public object Orders; } } namespace App { using Status = Models.Mode; class S { Status Status; object M() => Status.Orders; } }`,
+			"S.M:1 reads Orders -; S.M:1 reads Status S"},
+		{"qualified framework type beside a type of its name", `class Version { } class S { System.Version Version; object M() => Version.Major; }`,
+			"S.M:1 reads Major -; S.M:1 reads Version S"},
+		{"nullable alias-qualified type named like the field", `struct Status { public int Value { get; } } class S { global::Status? Status; object M() => Status.Value; }`,
+			"S.M:1 reads Status S; S.M:1 reads Value -"},
+		{"dynamic field beside a class named dynamic", `namespace Decoy { class @dynamic { public object Orders; } } class S { dynamic dynamic; object M() => dynamic.Orders; }`,
+			"S.M:1 reads Orders -; S.M:1 reads dynamic S"},
+		{"qualified type named like the property beside a type of that name in another namespace",
+			`namespace Decoy { enum Status { Active } } class S { Models.Status Status { get; } object M() => Status.Active; }`,
+			"S.M:1 reads Active -; S.M:1 reads Status S"},
 	})
 }
 
@@ -652,7 +1213,59 @@ func TestCSharpExtractor_MemberReceiver_ExcludedOwners(t *testing.T) {
 		{"field in an explicit interface getter after a field of the property's name",
 			`class S : I { Ctx field; int P; Other I.P { get { Use(field.Orders); return null; } } }`,
 			"S.P:1 reads Orders -; S.P:1 reads field S"},
+		{"value in an indexer's setter", `class S { Ctx value; object this[int i] { get => null; set { Use(value.Orders); } } }`,
+			"S.this[]:1 reads Orders -; S.this[]:1 reads value S"},
+		{"value in an event's accessors", `class S { Ctx value; event Handler E { add { Use(value.Orders); } remove { Use(value.Orders); } } }`,
+			"S.E:1 reads Orders -; S.E:1 reads Orders -; S.E:1 reads value S"},
+		// @value names the setter's parameter as value does.
+		{"verbatim value in a setter", `class S { Ctx value; object P { get => null; set { Use(@value.Orders); } } }`,
+			"S.P:1 reads Orders -"},
 	})
+}
+
+// TestCSharpExtractor_MemberReceiver_ExtensionBlock checks that the
+// extension block's members see the static class's own members, and its
+// receiver parameter hides one of the same name; value and field are an
+// accessor's own there as anywhere. No access edge comes out of an
+// extension member, so the member step's own answer is pinned, per access
+// in source order: the type it decides, or ? where it leaves the site to
+// the ladder.
+func TestCSharpExtractor_MemberReceiver_ExtensionBlock(t *testing.T) {
+	for _, c := range []memberReceiverCase{
+		{"static field", `static class E { static Ctx db; extension(Other o) { object P => db.Orders; object M() => db.Orders; } }`,
+			"Ctx Ctx"},
+		{"receiver parameter", `static class E { static Ctx db; extension(Other db) { object P => db.Orders; } }`,
+			"?"},
+		{"value in a property's setter", `static class E { static Ctx value; extension(Other o) { object P { get => null; set { Use(value.Orders); } } } }`,
+			"?"},
+		{"field in a property's getter", `static class E { static Ctx field; extension(Other o) { object P { get => field.Orders; } } }`,
+			"?"},
+		{"value in a setter and in a method", `static class E { static Ctx value; extension(Other o) { object P { set { Use(value.Orders); } } object M() => value.Orders; } }`,
+			"? Ctx"},
+		{"field in a getter and in a method", `static class E { static Ctx field; extension(Other o) { object P { get => field.Orders; } object M() => field.Orders; } }`,
+			"? Ctx"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			src := []byte(c.src)
+			tree, err := parser.ParseFile(src, NewCSharpExtractor().lang)
+			require.NoError(t, err)
+			defer tree.Close()
+			require.True(t, csharpMemberReceiversAllowed(tree.RootNode(), src))
+			r := &csharpMemberReceivers{src: src, filePath: "Svc.cs", result: &parser.ExtractionResult{}}
+			var got []string
+			walkNodes(tree.RootNode(), func(n *sitter.Node) {
+				if n.Type() != "member_access_expression" {
+					return
+				}
+				if typ, decided := r.receiverType(csharpDeferredAccess{node: n}); decided {
+					got = append(got, typ)
+				} else {
+					got = append(got, "?")
+				}
+			})
+			assert.Equal(t, c.want, strings.Join(got, " "), "source:\n%s", c.src)
+		})
+	}
 }
 
 // Verbatim spellings and their plain forms name the same member, the
@@ -690,53 +1303,113 @@ func TestCSharpExtractor_MemberReceiver_ConditionalCompilation(t *testing.T) {
 			"S.M:5 reads Orders -"},
 		{"directive on the first line after a byte-order mark", csharpBOM + "#if false\n#endif\nclass S { Ctx db; object M() => db.Orders; }",
 			"S.M:3 reads Orders -; S.M:3 reads db S"},
+		{"61 blanks between the hash and if", "class S(Ctx db) {\n#" + strings.Repeat(" ", 61) + "if false\n    Other db = null;\n#endif\n    object M() => db.Orders;\n}",
+			"S.M:5 reads Orders -"},
+		{"62 blanks between the hash and if", "class S(Ctx db) {\n#" + strings.Repeat(" ", 62) + "if false\n    Other db = null;\n#endif\n    object M() => db.Orders;\n}",
+			"S.M:5 reads Orders -"},
+		{"65 blanks and tabs between the hash and if", "class S(Ctx db) {\n#" + strings.Repeat(" \t", 32) + " if false\n    Other db = null;\n#endif\n    object M() => db.Orders;\n}",
+			"S.M:5 reads Orders -"},
 		// Text that only looks like a directive costs nothing.
 		{"directive text in a string and in comments", "class S {\n    const string Msg = \"#ifdef\"; // #if DEBUG\n    /*\n#if X\n    */\n    Ctx db;\n    object M() => db.Orders;\n}",
 			"S.M:7 reads Orders Ctx; S.M:7 reads db S"},
 	})
 }
 
-// The indexer blanks directive lines before this extractor parses a .cs
-// file and leaves CSharpBlankedDirectiveMark where each `#` stood. Such a
-// source yields the symbols it would with a space there, and is left to
-// the ladder that existed before, as the file it was made from is.
-func TestCSharpExtractor_MemberReceiver_BlankedDirectives(t *testing.T) {
-	blanked := func(src string, mark byte) string {
-		lines := strings.Split(src, "\n")
-		for i, line := range lines {
-			if strings.HasPrefix(line, "#") {
-				lines[i] = string(mark) + strings.Repeat(" ", len(line)-1)
-			}
-		}
-		return strings.Join(lines, "\n")
+func TestCSharpExtractor_MemberReceiver_ConditionalLine(t *testing.T) {
+	for _, line := range []string{"#iffy", "#elsewhere", "#elifdef"} {
+		t.Run(line, func(t *testing.T) {
+			_, conditional := csharpScanText([]byte(line))
+			assert.False(t, conditional)
+		})
 	}
-	const (
-		deadField  = "class S(Ctx db) {\n#if NEVER_DEFINED\n    Other db = null;\n#endif\n    object M() => db.Orders;\n}"
-		plainField = "class S {\n    Ctx db;\n#if DEBUG\n    int extra;\n#endif\n    object M() => db.Orders;\n}"
-	)
-	runMemberReceiverCases(t, []memberReceiverCase{
-		{"field under a blanked dead branch beside a primary parameter", blanked(deadField, CSharpBlankedDirectiveMark),
-			"S.M:5 reads Orders -; S.M:5 reads db S"},
-		{"plain field in a file with blanked directives", blanked(plainField, CSharpBlankedDirectiveMark),
-			"S.M:6 reads Orders -; S.M:6 reads db S"},
-		// The same bytes with a space for the mark are an ordinary file.
-		{"plain field beside lines of spaces", blanked(plainField, ' '),
-			"S.M:6 reads Orders Ctx; S.M:6 reads db S"},
-	})
+}
 
-	nodes := func(src string) []string {
-		result, err := NewCSharpExtractor().Extract("Svc.cs", []byte(src))
-		require.NoError(t, err)
-		var rows []string
-		for _, n := range result.Nodes {
-			rows = append(rows, fmt.Sprintf("%s %s %d-%d", n.Kind, n.ID, n.StartLine, n.EndLine))
-		}
-		sort.Strings(rows)
-		return rows
+// TestCSharpExtractor_MemberReceiver_UnmarkDirectives checks line matching and copy-on-write.
+func TestCSharpExtractor_MemberReceiver_UnmarkDirectives(t *testing.T) {
+	for _, tc := range []struct {
+		name, src, want string
+		marked          bool
+	}{
+		{"LF", "\f    \nX", "     \nX", true},
+		{"blanked CRLF", "X\r\n\f     \nY", "X\r\n      \nY", true},
+		{"tabs", "\t \f \t\n", "\t   \t\n", true},
+		{"EOF", "X\n  \f", "X\n   ", true},
+		{"consecutive", "\f\n\f\n", " \n \n", true},
+		{"mid-line", "A\fB", "A\fB", false},
+		{"string", "\"\f\"", "\"\f\"", false},
+		{"directive", "#\fif X\n", "#\fif X\n", false},
+		{"two on one line", "\f \t\f\n", "\f \t\f\n", false},
+		{"CR", "\f \r\n", "\f \r\n", false},
+		{"mixed", "\f\n#\fif X\n\f", " \n#\fif X\n ", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := []byte(tc.src)
+			out, marked := csharpUnmarkDirectives(src)
+			assert.Equal(t, tc.marked, marked)
+			assert.Equal(t, tc.want, string(out))
+			assert.Equal(t, tc.src, string(src))
+			if !marked {
+				assert.Same(t, &src[0], &out[0])
+			}
+		})
 	}
-	for _, src := range []string{deadField, plainField} {
-		assert.Equal(t, nodes(blanked(src, ' ')), nodes(blanked(src, CSharpBlankedDirectiveMark)),
-			"the mark is white space to the grammar:\n%s", src)
+	t.Run("fast path", func(t *testing.T) {
+		src := []byte("class C {}")
+		var out []byte
+		var marked bool
+		allocs := testing.AllocsPerRun(100, func() {
+			out, marked = csharpUnmarkDirectives(src)
+		})
+		assert.False(t, marked)
+		assert.Same(t, &src[0], &out[0])
+		assert.Zero(t, allocs)
+	})
+}
+
+// TestCSharpExtractor_MemberReceiver_FormFeed checks field text and receiver evidence in C# and Razor.
+func TestCSharpExtractor_MemberReceiver_FormFeed(t *testing.T) {
+	for _, tc := range []struct {
+		name, gap, wantGap string
+		typed              bool
+	}{
+		{"marked", "\n\t\f  \n", "\n\t   \n", false},
+		{"mixed", "\n\f    \n\f     \n\t\f\f \n", "\n     \n      \n\t\f\f \n", false},
+		{"spaces", "\n\t   \n", "\n\t   \n", true},
+		{"literal", "\f", "\f", false},
+	} {
+		members := "Ctx db;\nList<" + tc.gap + "Item> items;\nobject Read() => db.Orders;\n"
+		for _, host := range []struct {
+			file      string
+			extractor parser.Extractor
+			source    string
+		}{
+			{"S.cs", NewCSharpExtractor(), "class S {\n" + members + "}"},
+			{"Wrapper.cs", NewCSharpExtractor(), "class __RazorCode {\n" + members + "}"},
+			{"S.razor", NewRazorExtractor(), "@code {\n" + members + "}\n"},
+			{"S.cshtml", NewRazorExtractor(), "@functions {\n" + members + "}\n"},
+		} {
+			t.Run(tc.name+"/"+host.file, func(t *testing.T) {
+				src := []byte(host.source)
+				result, err := host.extractor.Extract(host.file, src)
+				require.NoError(t, err)
+				assert.Equal(t, host.source, string(src))
+				items := nodeByName(nodesOfKind(result.Nodes, graph.KindField), "items")
+				require.NotNil(t, items)
+				isCS := strings.HasSuffix(host.file, ".cs")
+				gap := tc.wantGap
+				if !isCS {
+					gap = tc.gap
+				}
+				assert.Equal(t, "List<"+gap+"Item>", items.Meta["field_type"])
+				reads := fieldEdgesTo(edgesOfKind(result.Edges, graph.EdgeReads), "Orders")
+				require.Len(t, reads, 1)
+				if tc.typed && isCS {
+					assert.Equal(t, "Ctx", reads[0].Meta["receiver_type"])
+				} else {
+					assert.NotContains(t, reads[0].Meta, "receiver_type")
+				}
+			})
+		}
 	}
 }
 
@@ -770,6 +1443,8 @@ func TestCSharpExtractor_MemberReceiver_UnusualWhitespace(t *testing.T) {
 			"S.M:2 reads Orders -; S.M:2 reads db S"},
 		{"form feed after the hash of a directive", "class S(Ctx db) {\n#\fif false\n    Other db;\n#endif\n    object M() => db.Orders;\n}",
 			"S.M:5 reads Orders -; S.M:5 reads db S"},
+		{"line of a form feed and spaces", "class S {\n    Ctx db;\n\f   \n    object M() => db.Orders;\n}",
+			"S.M:4 reads Orders -; S.M:4 reads db S"},
 		{"no-break space before a directive", "class S {\n    Ctx db;\n" + csharpNoBreakSpace + "#if false\n#endif\n    object M() => db.Orders;\n}",
 			"S.M:5 reads Orders -; S.M:5 reads db S"},
 		{"lone carriage returns as line breaks", "class S {\r    Ctx db;\r    object M() => db.Orders;\r}",

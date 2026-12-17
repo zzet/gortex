@@ -35,12 +35,10 @@ func (e preMemberReceiver) Extract(path string, src []byte) (*parser.ExtractionR
 	return res, nil
 }
 
-// An index written by the version-27 C# extractor holds the read of a
-// DbSet property through an injected context field without a receiver
-// type. The version bump must restage the unchanged files once, so the
-// stored read is typed without anyone touching the source. The Razor
-// files the C# extractor runs over restage with it; their reads are
-// extracted as before, without a receiver type.
+// TestIncrementalReindex_MemberReceiverBumpRestagesCSharp checks that the
+// extractor version bump restages unchanged C# and Razor files once. The
+// read through an injected context field gains a receiver type in C#.
+// Razor reads carry no receiver type.
 func TestIncrementalReindex_MemberReceiverBumpRestagesCSharp(t *testing.T) {
 	const members = `
     private readonly AppDbContext _db;
@@ -55,11 +53,14 @@ public class OrderService {`+members+`}
 `)
 	writeFile(t, filepath.Join(dir, "Orders.razor"), "@page \"/orders\"\n\n@code {"+members+"}\n")
 	writeFile(t, filepath.Join(dir, "Page.cshtml"), "@functions {"+members+"}\n")
+	writeFile(t, filepath.Join(dir, "control.go"), "package fixture\nfunc Keep() {}\n")
 	files := []string{"Svc.cs", "Orders.razor", "Page.cshtml"}
 
 	store := &indexStateStore{Store: graph.New()}
 	csharp, razor := languages.NewCSharpExtractor(), languages.NewRazorExtractor()
 	reg := parser.NewRegistry()
+	control := &countingParseExtractor{inner: languages.NewGoExtractor()}
+	reg.Register(control)
 	reg.Register(preMemberReceiver{csharp})
 	reg.Register(preMemberReceiver{razor})
 	idx := New(store, reg, config.IndexConfig{Workers: 1}, zap.NewNop())
@@ -67,6 +68,7 @@ public class OrderService {`+members+`}
 	idx.SetRootPath(dir)
 	_, err := idx.IndexCtx(testCtx(), dir)
 	require.NoError(t, err)
+	require.Positive(t, control.calls.Swap(0))
 
 	ordersRead := func(file string) *graph.Edge {
 		t.Helper()
@@ -84,12 +86,8 @@ public class OrderService {`+members+`}
 			"the seeded index holds the version-27 read of %s, without a receiver type", file)
 	}
 
-	stale, err := json.Marshal(map[string]int{
-		postExtractionPolicySnapshotKey: postExtractionPolicyVersion,
-		"csharp":                        27,
-	})
-	require.NoError(t, err)
-	store.st = graph.RepoIndexState{ExtractorVersions: string(stale)}
+	stale := snapshotJSON(t, map[string]int{"csharp": 27, "go": 12})
+	store.st = graph.RepoIndexState{ExtractorVersions: stale}
 	store.found = true
 	reg.Register(csharp)
 	reg.Register(razor)
@@ -114,4 +112,5 @@ public class OrderService {`+members+`}
 	res, err = idx.incrementalReindexPathsMode(dir, nil, incrementalPathMode{detectDeletions: true})
 	require.NoError(t, err)
 	assert.Zero(t, res.StaleFileCount, "the restage happens once")
+	assert.Zero(t, control.calls.Load(), "the C# bump must leave control.go untouched")
 }

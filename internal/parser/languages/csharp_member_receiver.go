@@ -2,6 +2,7 @@ package languages
 
 import (
 	"bytes"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -28,7 +29,7 @@ import (
 // stamped read at high confidence - so the step answers only where one
 // file can prove the name means the member:
 //
-//   - Nothing in the member that holds the site may introduce the name.
+//   - For a bare receiver, nothing in the member may introduce the name.
 //     The member's own syntax is read for that, not a scope index: every
 //     spelling of the name must sit where a simple name can only be used
 //     (csharpPlainUse). Anything else - a declaration form, or syntax this
@@ -70,8 +71,6 @@ type csharpOwnMembers struct {
 // source and its tree can be trusted to mean what this code reads from
 // them, so that a member may type a receiver at all. It refuses
 //
-//   - a Razor code block: the host's directives rename types and add
-//     members the block does not show;
 //   - a tree with an error or a missing node: recovery can drop the very
 //     declaration that hides a member;
 //   - text the language reads differently from this code: a formatting
@@ -84,11 +83,13 @@ type csharpOwnMembers struct {
 //
 // A leading byte-order mark is not part of the text.
 //
-// The indexer blanks directive lines before this extractor parses a .cs
-// file, so no directive is left to see there; CSharpBlankedDirectiveMark is
-// what such a file is refused by.
+// The indexer blanks conditional directive lines in .cs files and marks
+// each leading #, even in comments and verbatim strings. Raw extraction
+// judges directive-shaped lines by the tree. A user's lone form feed on
+// a line of spaces and tabs also reads as a mark outside Razor. A mark
+// disables the member step and reads as a space for all other extraction.
 func csharpMemberReceiversAllowed(root *sitter.Node, src []byte) bool {
-	if bytes.HasPrefix(src, []byte(razorCodeWrapPrefix)) || root.HasError() {
+	if root.HasError() {
 		return false
 	}
 	unusual, conditionalLine := csharpScanText(bytes.TrimPrefix(src, []byte("\xEF\xBB\xBF")))
@@ -108,13 +109,32 @@ func csharpMemberReceiversAllowed(root *sitter.Node, src []byte) bool {
 	return !directive
 }
 
-// CSharpBlankedDirectiveMark is the byte a pre-parse pass leaves where the
-// `#` of a conditional-compilation directive stood when it blanks that line.
-// A form feed is white space to the grammar, so the blanked source parses as
-// it would with a space there, and it is white space csharpScanText reports
-// as unusual, so a file that had such a directive types no receiver from
-// its own members however its bytes reach the extractor.
+// CSharpBlankedDirectiveMark replaces the leading # when the indexer
+// blanks a conditional directive line. The extractor skips member-based
+// receiver typing for the file and reads each mark as a space.
 const CSharpBlankedDirectiveMark = '\f'
+
+// csharpUnmarkDirectives replaces a lone form feed on a line of spaces
+// and tabs. Other form feeds belong to the source, including one between
+// # and a directive name, and reach csharpScanText unchanged.
+func csharpUnmarkDirectives(src []byte) (out []byte, marked bool) {
+	if bytes.IndexByte(src, CSharpBlankedDirectiveMark) < 0 {
+		return src, false
+	}
+	out = src
+	offset := 0
+	for line := range bytes.Lines(src) {
+		if token := bytes.Trim(line, " \t\n"); len(token) == 1 && token[0] == CSharpBlankedDirectiveMark {
+			if !marked {
+				out = bytes.Clone(src)
+				marked = true
+			}
+			out[offset+bytes.IndexByte(line, CSharpBlankedDirectiveMark)] = ' '
+		}
+		offset += len(line)
+	}
+	return out, marked
+}
 
 // csharpScanStops marks the bytes csharpScanText has to look at; every
 // other byte of a source is skipped by one table lookup.
@@ -157,7 +177,11 @@ func csharpScanText(src []byte) (unusual, conditionalLine bool) {
 			if start > 0 && src[start-1] != '\n' {
 				continue
 			}
-			rest := bytes.TrimLeft(src[i+1:min(len(src), i+64)], " \t")
+			j := i + 1
+			for j < len(src) && (src[j] == ' ' || src[j] == '\t') {
+				j++
+			}
+			rest := src[j:min(len(src), j+5)]
 			for _, keyword := range []string{"if", "elif", "else"} {
 				if after, ok := bytes.CutPrefix(rest, []byte(keyword)); ok && (len(after) == 0 || !csharpIsNameByte(after[0])) {
 					conditionalLine = true
@@ -258,21 +282,30 @@ func (r *csharpMemberReceivers) receiverType(a csharpDeferredAccess) (recvType s
 	}
 	name := csharpCanonBaseIdent(raw)
 	r.indexNodes()
-	member := csharpEnclosingMember(recv)
-	if csharpIsExcludedMember(member) {
+	member, decl := csharpSiteScope(recv, r.src)
+	if decl == nil || csharpIsExcludedMember(member) {
 		return "", false
 	}
-	own := r.ownMembers(recv)
+	own := r.ownMembers(decl)
 	if own == nil {
 		return "", false
 	}
-	if recv.Type() != "identifier" {
-		if t := own.members[name]; t != "" {
-			return t, true
-		}
-		return "", false
+	if recv.Type() == "identifier" {
+		recvType, decided = r.bareReceiverType(recv, member, own, raw, name)
+	} else {
+		recvType = own.members[name]
+		decided = recvType != ""
 	}
-	return r.bareReceiverType(recv, member, own, raw, name)
+	// A plain access on T? may bind to Nullable<T> itself. Conditional
+	// access looks up the member on T.
+	typ, nullable := strings.CutSuffix(recvType, "?")
+	if nullable && !a.conditional {
+		switch csharpCanonBaseIdent(a.name) {
+		case "Value", "HasValue", "GetValueOrDefault", "ToString", "Equals", "GetHashCode", "GetType":
+			return "", true
+		}
+	}
+	return typ, decided
 }
 
 // csharpEnclosingMember returns the member holding n: the child of its
@@ -283,6 +316,83 @@ func csharpEnclosingMember(n *sitter.Node) *sitter.Node {
 		member = p
 	}
 	return member
+}
+
+// csharpSiteScope finds the enclosing member and type in one walk.
+// Pattern operands that cannot read the instance have no such scope.
+func csharpSiteScope(n *sitter.Node, src []byte) (member, decl *sitter.Node) {
+	member = n
+	inMember := true
+	for p := n.Parent(); p != nil && (inMember || decl == nil); p = p.Parent() {
+		switch p.Type() {
+		case "subpattern":
+			// Only the path before the colon is a direct member access.
+			// Its root belongs to the matched object.
+			if member.Type() == "member_access_expression" {
+				return nil, nil
+			}
+		case "constant_pattern", "relational_pattern":
+			head := csharpPatternHead(p, src)
+			if head == nil || (head.StartByte() <= n.StartByte() && n.EndByte() <= head.EndByte()) {
+				return nil, nil
+			}
+		case "declaration_list":
+			inMember = false
+		case "class_declaration", "struct_declaration", "record_declaration", "interface_declaration":
+			decl = p
+		}
+		if inMember {
+			member = p
+		}
+	}
+	return member, decl
+}
+
+// csharpPatternHead excludes the leading constant or type from instance
+// reads and returns nil for a possible designation. Follow only the leading
+// operand, since in null && a < b the comparison is a separate use.
+func csharpPatternHead(pattern *sitter.Node, src []byte) *sitter.Node {
+	for head := firstNonCommentNamedChild(pattern); head != nil; {
+		switch head.Type() {
+		case "binary_expression":
+			if !csharpLogicalFold(head) {
+				return nil
+			}
+			head = head.ChildByFieldName("left")
+		case "conditional_expression", "conditional_access_expression":
+			head = head.ChildByFieldName("condition")
+		case "parenthesized_expression":
+			head = firstNonCommentNamedChild(head)
+		case "cast_expression":
+			head = head.ChildByFieldName("value")
+		case "invocation_expression":
+			if fn := head.ChildByFieldName("function"); fn != nil && fn.Type() == "identifier" && fn.Content(src) == "nameof" {
+				return fn
+			}
+			return nil
+		case "default_expression":
+			return head
+		case "prefix_unary_expression":
+			if operand := firstNonCommentNamedChild(head); operand != nil && strings.HasSuffix(operand.Type(), "_literal") {
+				return head
+			}
+			return nil
+		default:
+			if strings.HasSuffix(head.Type(), "_literal") {
+				return head
+			}
+			root := head
+			for root != nil && root.Type() == "member_access_expression" {
+				root = root.ChildByFieldName("expression")
+			}
+			if root != nil && (root.Type() == "identifier" || root.Type() == "generic_name" || root.Type() == "alias_qualified_name" ||
+				(head.Type() == "member_access_expression" && root.Type() == "predefined_type")) {
+				return head
+			}
+			return nil
+		}
+	}
+	return nil
 }
 
 // csharpIsExcludedMember reports whether member is an indexer or an event
@@ -314,16 +424,22 @@ func csharpInAccessorBody(n, property *sitter.Node) bool {
 // declares N and nothing in the member holding the site can introduce
 // that name. Every other site is left to the caller's ladder.
 func (r *csharpMemberReceivers) bareReceiverType(recv, member *sitter.Node, own *csharpOwnMembers, raw, name string) (string, bool) {
-	if member.Type() == "property_declaration" && (name == "value" || (raw == "field" && csharpInAccessorBody(recv, member))) {
+	// A pattern variable can parse as an anonymous operator token.
+	if name == "and" || name == "or" {
+		return "", false
+	}
+	if name == "value" || raw == "field" {
 		// Contextual keywords of an accessor: the implicit parameter of a
 		// setter, the synthesized backing field. In the other accessor,
 		// or spelled `@field`, the same text is a member; the site alone
 		// does not say which. `value` is left alone anywhere in a
-		// property; `field` is a plain name in its attributes and its
-		// initializer.
-		return "", false
+		// property. A property's attributes and initializer
+		// treat `field` as a plain name.
+		if property := csharpEnclosingProperty(recv); property != nil &&
+			(name == "value" || csharpInAccessorBody(recv, property)) {
+			return "", false
+		}
 	}
-	inInitializer := csharpInMemberInitializer(recv)
 	typ, isMember := own.members[name]
 	primary, isPrimary := own.primary[name]
 	if !isMember && !isPrimary {
@@ -333,7 +449,7 @@ func (r *csharpMemberReceivers) bareReceiverType(recv, member *sitter.Node, own 
 		return "", false
 	}
 	switch {
-	case isPrimary && inInitializer:
+	case isPrimary && csharpInMemberInitializer(recv):
 		// Inside an initializer the primary-constructor parameter hides
 		// a member of the same name; everywhere else the member wins.
 		return primary, true
@@ -346,6 +462,17 @@ func (r *csharpMemberReceivers) bareReceiverType(recv, member *sitter.Node, own 
 		return primary, true
 	}
 	return "", false
+}
+
+// csharpEnclosingProperty returns the property containing n, including
+// a property inside an extension block, or nil.
+func csharpEnclosingProperty(n *sitter.Node) *sitter.Node {
+	for cur := n.Parent(); cur != nil; cur = cur.Parent() {
+		if cur.Type() == "property_declaration" {
+			return cur
+		}
+	}
+	return nil
 }
 
 // guessNamesTypeParameter reports whether guess, the evidence the caller's
@@ -404,7 +531,8 @@ func csharpCanonTypeParamsAt(n *sitter.Node, src []byte) map[string]bool {
 // Scope is deliberately not modelled: one such spelling anywhere in the
 // member refuses every site of the name in it, so a binding form with an
 // unusual extent (an out variable in a lock expression, a query's first
-// source) cannot be misjudged. The member is read once.
+// source) cannot be misjudged. An unknown designation blocks every
+// bare receiver in the member.
 func (r *csharpMemberReceivers) introducedInMember(member *sitter.Node, name string) bool {
 	key := int(member.StartByte())
 	introduced, ok := r.introduced[key]
@@ -421,6 +549,40 @@ func (r *csharpMemberReceivers) introducedInMember(member *sitter.Node, name str
 				}
 			case "implicit_parameter":
 				// `x => ...`: the parameter is the node itself.
+			case "foreach_statement":
+				if c.ChildByFieldName("type") == nil && !csharpForeachTarget(c.ChildByFieldName("left"), r.src) {
+					introduced[csharpUnknownDesignation] = true
+				}
+				return
+			case "is_expression", "is_pattern_expression":
+				// A generic pattern can split into comparisons: (p is A).B < T > db.
+				p := c.Parent()
+				for p.Type() == "member_access_expression" && c.Equal(p.ChildByFieldName("expression")) {
+					c, p = p, p.Parent()
+				}
+				if p.Type() == "binary_expression" && c.Equal(p.ChildByFieldName("left")) && !csharpLogicalFold(p) {
+					introduced[csharpUnknownDesignation] = true
+				}
+				return
+			case "constant_pattern", "relational_pattern":
+				if csharpPatternHead(c, r.src) == nil {
+					introduced[csharpUnknownDesignation] = true
+				}
+				return
+			case "invocation_expression", "recursive_pattern", "declaration_pattern", "var_pattern":
+				if list := csharpVarDesignation(c, r.src); list != nil {
+					csharpDesignate(list, r.src, introduced)
+					return
+				}
+				// A positional pattern can parse as a call on (p is A).B.
+				fn := c.ChildByFieldName("function")
+				for fn != nil && fn.Type() == "member_access_expression" {
+					fn = fn.ChildByFieldName("expression")
+				}
+				if fn != nil && (fn.Type() == "is_expression" || fn.Type() == "is_pattern_expression") {
+					introduced[csharpUnknownDesignation] = true
+				}
+				return
 			default:
 				return
 			}
@@ -428,7 +590,33 @@ func (r *csharpMemberReceivers) introducedInMember(member *sitter.Node, name str
 		})
 		r.introduced[key] = introduced
 	}
-	return introduced[name]
+	return introduced[name] || introduced[csharpUnknownDesignation]
+}
+
+func csharpLogicalFold(n *sitter.Node) bool {
+	op := n.ChildByFieldName("operator")
+	return op != nil && slices.Contains([]string{"&&", "||", "==", "!=", "??"}, op.Type())
+}
+
+// csharpForeachTarget checks an untyped target for ambiguous declarations such as Other * db.
+func csharpForeachTarget(n *sitter.Node, src []byte) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Type() {
+	case "identifier", "declaration_expression", "discard", "comment":
+		return true
+	case "argument", "tuple_expression":
+		for i, nc := 0, int(n.NamedChildCount()); i < nc; i++ {
+			if !csharpForeachTarget(n.NamedChild(i), src) {
+				return false
+			}
+		}
+		return true
+	case "invocation_expression":
+		return csharpVarDesignation(n, src) != nil
+	}
+	return false
 }
 
 // csharpPlainUse reports whether identifier n sits where a simple name
@@ -478,6 +666,89 @@ func csharpPlainUse(n *sitter.Node) bool {
 	return false
 }
 
+// csharpVarDesignation finds positional var patterns and deconstructions.
+// The grammar can parse `p is var (a,b)` as a call on an is-expression
+// ending in var, even under `not` or `or`.
+func csharpVarDesignation(n *sitter.Node, src []byte) *sitter.Node {
+	switch n.Type() {
+	case "recursive_pattern", "declaration_pattern":
+		typ := n.ChildByFieldName("type")
+		if typ == nil || !bytes.Equal(src[typ.StartByte():typ.EndByte()], []byte("var")) {
+			return nil
+		}
+		if n.Type() == "recursive_pattern" {
+			return csharpFirstChildOfType(n, "positional_pattern_clause")
+		}
+		fallthrough
+	case "var_pattern":
+		return csharpFirstChildOfType(n, "parenthesized_variable_designation")
+	}
+	fn := n.ChildByFieldName("function")
+	if fn == nil {
+		return nil
+	}
+	if fn.Type() == "identifier" && bytes.Equal(src[fn.StartByte():fn.EndByte()], []byte("var")) {
+		// Treat var(...) in a deconstruction target as a designation,
+		// even if a ref-returning method has that name.
+		for child, p := n, n.Parent(); p != nil; child, p = p, p.Parent() {
+			switch p.Type() {
+			case "argument", "tuple_expression", "parenthesized_expression":
+				continue
+			case "assignment_expression", "foreach_statement":
+				if child.Equal(p.ChildByFieldName("left")) {
+					return n.ChildByFieldName("arguments")
+				}
+			}
+			return nil
+		}
+		return nil
+	}
+	if fn.Type() != "is_expression" && fn.Type() != "is_pattern_expression" {
+		return nil
+	}
+	for fn != nil {
+		if fn.Type() == "implicit_type" {
+			return n.ChildByFieldName("arguments")
+		}
+		nc := csharpNamedChildCount(fn)
+		if nc == 0 {
+			break
+		}
+		fn = fn.NamedChild(nc - 1)
+	}
+	return nil
+}
+
+// csharpUnknownDesignation marks a leaf that could introduce any name.
+const csharpUnknownDesignation = ""
+
+// csharpDesignate walks only the contents of a positional var designation.
+// The grammar can present the same name as an argument, a constant pattern
+// or a type pattern. An unrecognised leaf may introduce any name.
+func csharpDesignate(list *sitter.Node, src []byte, introduced map[string]bool) {
+	for i, nc := 0, csharpNamedChildCount(list); i < nc; i++ {
+		c := list.NamedChild(i)
+		if c == nil {
+			continue
+		}
+		switch c.Type() {
+		case "comment", "discard":
+			continue
+		case "identifier", "implicit_type", "predefined_type":
+			// Only a literal underscore is a discard. Escaped spellings bind a name.
+			if raw := c.Content(src); raw != "_" {
+				introduced[csharpCanonBaseIdent(raw)] = true
+			}
+		case "argument", "parenthesized_expression", "tuple_expression",
+			"subpattern", "constant_pattern", "type_pattern", "parenthesized_pattern",
+			"recursive_pattern", "positional_pattern_clause", "parenthesized_variable_designation":
+			csharpDesignate(c, src, introduced)
+		default:
+			introduced[csharpUnknownDesignation] = true
+		}
+	}
+}
+
 // csharpIsMemberOwnName reports whether identifier n is the declared name
 // of member itself - a method, property or event name, or a declarator of
 // the field declaration: the member, not a binding inside it
@@ -501,19 +772,10 @@ func csharpIsMemberOwnName(n, member *sitter.Node) bool {
 	return vd != nil && vd.Parent() != nil && vd.Parent().Equal(member)
 }
 
-// ownMembers returns the member index of the innermost type declaration
-// enclosing n, or nil when that declaration cannot speak: its type ID is
-// shared by a second declaration (namespace twins, nested twins, arity
-// twins, same-file partial parts) and the surviving node cannot say whose
-// members a site sees.
-func (r *csharpMemberReceivers) ownMembers(n *sitter.Node) *csharpOwnMembers {
-	var decl *sitter.Node
-	for p := n.Parent(); p != nil && decl == nil; p = p.Parent() {
-		switch p.Type() {
-		case "class_declaration", "struct_declaration", "record_declaration", "interface_declaration":
-			decl = p
-		}
-	}
+// ownMembers declines shared type IDs (namespace, nesting or arity
+// collisions and partial types). A single node cannot identify the
+// members visible at each site.
+func (r *csharpMemberReceivers) ownMembers(decl *sitter.Node) *csharpOwnMembers {
 	if decl == nil {
 		return nil
 	}
@@ -654,7 +916,8 @@ func csharpNamedChildCount(n *sitter.Node) int {
 // nothing about which type is meant), a using alias, and a type parameter
 // in scope at the declaration (open).
 func csharpDeclaredReceiverType(typ *sitter.Node, src []byte, aliases, open map[string]bool) string {
-	if typ != nil && typ.Type() == "nullable_type" {
+	nullable := typ != nil && typ.Type() == "nullable_type"
+	if nullable {
 		typ = typ.ChildByFieldName("type")
 	}
 	if typ == nil {
@@ -672,27 +935,43 @@ func csharpDeclaredReceiverType(typ *sitter.Node, src []byte, aliases, open map[
 		return ""
 	}
 	name := csharpCanonBaseIdent(nameNode.Content(src))
+	if typ.Type() == "generic_name" && name == "Nullable" {
+		return ""
+	}
 	// A lowercase first letter is var, dynamic, a keyword-like builtin or
 	// a name no convention calls a type; in any script, not only ASCII.
 	if first, _ := utf8.DecodeRuneInString(name); name == "" || aliases[name] || open[name] || unicode.IsLower(first) {
 		return ""
 	}
+	if nullable {
+		return name + "?"
+	}
 	return name
 }
 
 // csharpInMemberInitializer reports whether n sits in the initializer
-// expression of a field declarator or of a property - the expression
-// after `=`, lambdas inside it included. An accessor body, an expression
-// body and a method are not initializers.
+// expression of a field or event field declarator or of a property - the
+// expression after `=`, lambdas inside it included. An accessor body, an
+// expression body and a method are not initializers.
 func csharpInMemberInitializer(n *sitter.Node) bool {
 	for child, cur := n, n.Parent(); cur != nil; child, cur = cur, cur.Parent() {
 		switch cur.Type() {
 		case "variable_declarator":
-			if vd := cur.Parent(); vd == nil || vd.Parent() == nil || vd.Parent().Type() != "field_declaration" {
+			vd := cur.Parent()
+			if vd == nil || vd.Parent() == nil || (vd.Parent().Type() != "field_declaration" && vd.Parent().Type() != "event_field_declaration") {
 				continue // a local's declarator inside a lambda or a method
 			}
-			name := cur.ChildByFieldName("name")
-			return name == nil || !name.Equal(child)
+			// What follows the `=`: a fixed-size buffer's size is no
+			// initializer.
+			for k := 0; k < int(cur.ChildCount()); k++ {
+				switch c := cur.Child(k); {
+				case c.Equal(child):
+					return false
+				case c.Type() == "=":
+					return true
+				}
+			}
+			return false
 		case "property_declaration":
 			// The grammar hangs both `= expr` and `=> expr` off the value
 			// field; only the first is an initializer.

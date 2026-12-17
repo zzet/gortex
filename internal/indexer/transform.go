@@ -467,15 +467,13 @@ func blankCSharpPreprocDirectives(src []byte) []byte {
 	return csharpPreprocRe.ReplaceAllFunc(src, func(m []byte) []byte {
 		out := make([]byte, len(m))
 		for i, b := range m {
-			switch b {
-			case '\t':
+			if b == '\t' {
 				out[i] = '\t' // keep tab columns
-			case '#':
-				out[i] = languages.CSharpBlankedDirectiveMark
-			default:
+			} else {
 				out[i] = ' '
 			}
 		}
+		out[bytes.IndexByte(m, '#')] = languages.CSharpBlankedDirectiveMark
 		return out
 	})
 }

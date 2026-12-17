@@ -471,7 +471,14 @@ type csharpTypeUse struct {
 // rewrite, which would discard the grammar's handling on files that don't need
 // it and can unbalance braces when both branches are forced live.
 func (e *CSharpExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
-	res, _, err := e.extractCSharp(filePath, src)
+	src, marked := csharpUnmarkDirectives(src)
+	return e.extractWithDirectives(filePath, src, !marked)
+}
+
+// extractWithDirectives selects between the native and directive-blanked
+// parses. Only a complete, unmarked C# file can supply member types.
+func (e *CSharpExtractor) extractWithDirectives(filePath string, src []byte, asWritten bool) (*parser.ExtractionResult, error) {
+	res, _, err := e.extractCSharpSource(filePath, src, asWritten)
 	if err != nil {
 		return nil, err
 	}
@@ -512,9 +519,8 @@ func (e *CSharpExtractor) extractCSharp(filePath string, src []byte) (*parser.Ex
 	return e.extractCSharpSource(filePath, src, true)
 }
 
-// extractCSharpSource extracts one parse of src. asWritten is false for the
-// directive-blanked variant: its text is not the file's, so no member of it
-// may type a receiver (csharpMemberReceiversAllowed judges the file itself).
+// extractCSharpSource extracts one parse of src. asWritten is false for
+// a marked file's native parse, a directive-blanked parse or a Razor block.
 func (e *CSharpExtractor) extractCSharpSource(filePath string, src []byte, asWritten bool) (*parser.ExtractionResult, bool, error) {
 	tree, err := parser.ParseFile(src, e.lang)
 	if err != nil {

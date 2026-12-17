@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"bytes"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -60,7 +61,10 @@ public class Order { }
 public class AppDbContext : DbContext { public DbSet<Order> Orders { get; set; } }
 public class ArchiveContext : DbContext { public DbSet<Order> Orders { get; set; } }
 `)
-	sources := map[string]string{"DeadBranch.cs": deadBranch, "Conditional.cs": conditional, "Plain.cs": plain}
+	sources := map[string]string{
+		"DeadBranch.cs": deadBranch, "Conditional.cs": conditional, "Plain.cs": plain,
+		"Comment.cs": strings.Replace(plain, "class Plain", "/*\n#if DEBUG\n*/\nclass Comment", 1),
+	}
 	for name, src := range sources {
 		writeFile(t, filepath.Join(dir, name), src)
 	}
@@ -85,9 +89,9 @@ public class ArchiveContext : DbContext { public DbSet<Order> Orders { get; set;
 			require.Len(t, reads, 1, "%s: %s reads Orders once", pass, file)
 			return reads[0]
 		}
-		for _, file := range []string{"DeadBranch.cs", "Conditional.cs"} {
+		for _, file := range []string{"DeadBranch.cs", "Conditional.cs", "Comment.cs"} {
 			assert.NotContains(t, ordersRead(file).Meta, "receiver_type",
-				"%s: %s had a conditional-compilation directive", pass, file)
+				"%s: %s contains a directive-shaped line", pass, file)
 		}
 		read := ordersRead("Plain.cs")
 		assert.Equal(t, "AppDbContext", read.Meta["receiver_type"], pass)
@@ -110,4 +114,114 @@ public class ArchiveContext : DbContext { public DbSet<Order> Orders { get; set;
 	require.NoError(t, err)
 	assert.Equal(t, len(sources), res.StaleFileCount, "the changed files are re-extracted")
 	check("incremental reindex")
+}
+
+// csharpSpaceBlanker preserves tabs and blanks every other directive byte.
+type csharpSpaceBlanker struct{ csharpPreprocBlankTransform }
+
+func (csharpSpaceBlanker) rewrite(_ string, src []byte) []byte {
+	return csharpPreprocRe.ReplaceAllFunc(src, func(line []byte) []byte {
+		out := bytes.Repeat([]byte{' '}, len(line))
+		for i, b := range line {
+			if b == '\t' {
+				out[i] = b
+			}
+		}
+		return out
+	})
+}
+
+// TestIndex_CSharpMemberReceiverBlankedDirectiveSpans compares marked and space-blanked graphs.
+func TestIndex_CSharpMemberReceiverBlankedDirectiveSpans(t *testing.T) {
+	// Each | puts a pair of directive lines inside a source span.
+	const fixture = `using Lib.|Services;
+using Alias = Lib.|Types;
+namespace App.|Data;
+
+public class S(Ctx db) {
+    public object Read() => db.Records;
+    public object Call() => factory|.Debug.Orders.Find(1);
+    public Dictionary<string,|long> Map(List<|int> xs) => null;
+}
+
+public record Row(List<|Cell> Cells);
+public static class Extensions {
+    public static string Show(this (int,|long) pair) {
+        (int,|long) local = pair;
+        return local.ToString();
+    }
+}
+
+[Tags.|Tag("one",|"two", "three")]
+public class U : App.|Base<Arg> {
+    List<|Item> items;
+    List<|Order> Orders { get; set; }
+    Dictionary<string, List<|Value>> nested;
+    public List<|Product> Products { get; } = Make(|1, 2);
+    public event Action<|Message> Received;
+    public List<|Entry> this[List<|Key> keys] => null;
+    public delegate List<|Result> Convert(List<|Input> input);
+    public (int,|long) Pair() => default;
+    public void Run<T>() where T : IBox<|Bound> {
+        List<|Local> Get() => null;
+        Func<List<Part>, int> size = (List<|Part> parts) => 0;
+        var client = new X.|Y(); client.Execute();
+        services.AddScoped<IService<|Item>, Service>();
+    }
+}
+enum Flags { Both = 1 +|2 }
+
+public class Store : Microsoft.EntityFrameworkCore.|DbContext {
+    protected override void OnModelCreating(ModelBuilder builder) {
+        builder.Entity<Order>().ToTable(@"order|details");
+    }
+}
+`
+	source := strings.ReplaceAll(fixture, "|", "\n\t#if DEBUG // #\n#endif\n")
+	// Compare the graph at extraction, before the store adds fingerprints
+	// of the prepared bytes and the receiver evidence.
+	index := func(t *testing.T, src []byte, spaces bool) *parser.ExtractionResult {
+		t.Helper()
+		reg := parser.NewRegistry()
+		extractor := languages.NewCSharpExtractor()
+		reg.Register(extractor)
+		idx := New(graph.New(), reg, config.IndexConfig{Workers: 1}, zap.NewNop())
+		if spaces {
+			idx.transforms.prePass = []preParseTransform{csharpSpaceBlanker{}}
+		}
+		var result *parser.ExtractionResult
+		var err error
+		if bytes.Contains(src, []byte("\r\n")) {
+			// ExtractSource requires stable line endings. The normal index
+			// accepts a directive transform that blanks the CR too.
+			result, err = extractor.Extract("App.cs", idx.transforms.run("App.cs", src))
+		} else {
+			result, err = idx.ExtractSource(testCtx(), "App.cs", src)
+		}
+		require.NoError(t, err)
+		t.Cleanup(result.ReleaseTree)
+		return result
+	}
+
+	for name, eol := range map[string]string{"LF": "\n", "CRLF": "\r\n"} {
+		t.Run(name, func(t *testing.T) {
+			src := strings.ReplaceAll(source, "\n", eol)
+			want := index(t, []byte(src), true)
+			got := index(t, []byte(src), false)
+			require.NotEmpty(t, want.Nodes)
+			require.NotEmpty(t, want.Edges)
+			// Only the read through S's primary parameter gains receiver_type.
+			var stamped []*graph.Edge
+			for _, ed := range want.Edges {
+				if ed.From == "App.cs::S.Read" && ed.Kind == graph.EdgeReads && ed.To == "unresolved::*.Records" {
+					stamped = append(stamped, ed)
+				}
+			}
+			require.Len(t, stamped, 1)
+			require.Equal(t, map[string]any{"receiver_type": "Ctx"}, stamped[0].Meta)
+			stamped[0].Meta = nil
+			assert.ElementsMatch(t, want.Nodes, got.Nodes)
+			assert.ElementsMatch(t, want.Edges, got.Edges)
+		})
+	}
 }
