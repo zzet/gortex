@@ -245,15 +245,20 @@ const (
 	// RefViewSelectionTotal counts ref-view selections by what serving the
 	// selector took.
 	RefViewSelectionTotal = "views_ref_view_selection_total"
-	// RefViewEvictedTotal counts ref-view generations the retention bounds
-	// collected, by which bound decided it.
+	// RefViewEvictedTotal counts bound-driven evictions by reason. Detaching a
+	// selector counts even if its payload survives; without a selector, count
+	// the generation when it is retired or queued for retirement.
 	RefViewEvictedTotal = "views_ref_view_evicted_total"
 	// RefViewProtectedOverBudgetBytes sums per-graph excess indexed bytes
-	// pinned by recent selections and their ancestors, not retirement debt.
+	// protected by warm selectors, their ancestors or durable holds.
 	RefViewProtectedOverBudgetBytes = "views_ref_view_protected_over_budget_bytes"
 	// RetainedLayerGraceBytes is the indexed excess permitted for recently
 	// displaced checkout layers in the last completed retained-layer sweep.
 	RetainedLayerGraceBytes = "views_retained_layer_grace_bytes"
+	// RefViewDisplacementTotal counts selector moves that displace a payload
+	// and moves or detachments that leave it held by another reference.
+	// Recovery and child deletion are not selector events.
+	RefViewDisplacementTotal = "views_ref_view_displacement_total"
 
 	// MaterializationTotal counts attempts to turn a route or a ref-view
 	// generation into a readable view.
@@ -763,6 +768,12 @@ const (
 	RefViewFailed    = "failed"
 )
 
+// Ref-view payload disposition after a selector moves or is detached.
+const (
+	RefViewDisplaced       = "displaced"
+	RefViewHeldByReference = "held_by_reference"
+)
+
 // Ref-view eviction reasons: which retention bound decided it.
 const (
 	EvictedStale     = "stale"
@@ -1031,6 +1042,9 @@ var catalog = map[string]spec{
 			RefViewReady, RefViewAdopted, RefViewBuilding, RefViewDeferred,
 			RefViewCoalesced, RefViewReclaimed, RefViewFailed,
 		}},
+	}},
+	RefViewDisplacementTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelOutcome, values: []string{RefViewDisplaced, RefViewHeldByReference}},
 	}},
 	RefViewEvictedTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelReason, values: []string{EvictedStale, EvictedOverCount, EvictedOverBytes}},

@@ -45,9 +45,9 @@ func TestRefViewRetentionContinuesPastHeldLeaf(t *testing.T) {
 						require.NoError(t, err)
 					}
 					f.now = f.now.Add(time.Minute)
-					b := f.publishGeneration("B")
+					b := f.failedGeneration("B")
 					f.now = f.now.Add(time.Minute)
-					c := f.publishGeneration("C")
+					c := f.failedGeneration("C")
 					if reason == viewmetrics.EvictedOverCount {
 						f.lifecycle.refViewRetention.MaxCachedGenerations = 3
 					} else {
@@ -60,11 +60,11 @@ func TestRefViewRetentionContinuesPastHeldLeaf(t *testing.T) {
 					} else {
 						f.lifecycle.queueRefViewRetirements(t.Context())
 						require.Equal(t, map[int64]struct{}{b: {}}, f.lifecycle.owedRetirementSet())
-						require.Equal(t, store_sqlite.ViewGenerationSuperseded, f.costs(b)[b].State)
+						require.Equal(t, store_sqlite.ViewGenerationFailed, f.costs(b)[b].State)
 					}
 					rows := f.costs(parent, a, c)
 					require.Equal(t, store_sqlite.ViewGenerationReady, rows[parent].State)
-					require.Equal(t, store_sqlite.ViewGenerationReady, rows[c].State)
+					require.Equal(t, store_sqlite.ViewGenerationFailed, rows[c].State)
 					require.Positive(t, rows[a].IndexedBytesEstimate)
 					if hold == "child" {
 						require.Equal(t, store_sqlite.ViewGenerationReady, rows[a].State)
@@ -95,8 +95,8 @@ func TestRefViewRetentionGuardLostAfterInventory(t *testing.T) {
 				parent := f.publishGeneration("parent")
 				f.serve("parent", parent, f.now.Add(-8*24*time.Hour))
 				a := f.publishLayer(retentionGraphID, "A", CommitLayerGenerationKind, parent, 1)
-				b := f.publishGeneration("B")
-				c := f.publishGeneration("C")
+				b := f.failedGeneration("B")
+				c := f.failedGeneration("C")
 				if reason == viewmetrics.EvictedOverCount {
 					f.lifecycle.refViewRetention.MaxCachedGenerations = 3
 				} else {
@@ -116,13 +116,14 @@ func TestRefViewRetentionGuardLostAfterInventory(t *testing.T) {
 					require.False(t, f.liveGenerations()[b])
 				}
 				require.Equal(t, 3, result.remaining.Generations)
+				require.Equal(t, store_sqlite.ViewGenerationFailed, f.costs(c)[c].State)
 				for name, id := range map[string]int64{"parent": parent, "new-pointer": a} {
 					view, found, err := f.catalog.GetRefView(ctx, name)
 					require.NoError(t, err)
 					require.True(t, found)
 					require.Equal(t, id, view.ActiveGenerationID)
 				}
-				for _, cost := range f.costs(parent, a, c) {
+				for _, cost := range f.costs(parent, a) {
 					require.Equal(t, store_sqlite.ViewGenerationReady, cost.State)
 				}
 			})
@@ -139,7 +140,7 @@ func TestQueueRefViewRetirementCreditsOnlyFreshDebt(t *testing.T) {
 				l, ctx := f.lifecycle, t.Context()
 				first := f.publishGeneration("blocked")
 				f.now = f.now.Add(time.Minute)
-				next := f.publishGeneration("eligible")
+				next := f.failedGeneration("eligible")
 				if reason == viewmetrics.EvictedOverCount {
 					l.refViewRetention.MaxCachedGenerations = 1
 				} else {
@@ -175,7 +176,7 @@ func TestQueueRefViewRetirementCreditsOnlyFreshDebt(t *testing.T) {
 				before := viewmetrics.Read()
 				l.queueRefViewRetirements(ctx)
 				require.Equal(t, map[int64]struct{}{first: {}, next: {}}, l.owedRetirementSet())
-				require.Equal(t, store_sqlite.ViewGenerationSuperseded, f.costs(next)[next].State)
+				require.Equal(t, store_sqlite.ViewGenerationFailed, f.costs(next)[next].State)
 				l.queueRefViewRetirements(ctx)
 				require.EqualValues(t, 1, counterDeltaKey(before, viewmetrics.Read(), viewmetrics.RefViewEvictedTotal+"{reason="+reason+"}"))
 			})
@@ -188,7 +189,7 @@ func TestRefViewRetentionConcurrentRemovalIsNotOurCollection(t *testing.T) {
 	f := newRetentionFixture(t, RefViewRetention{MaxCachedGenerations: 1})
 	first := f.publishGeneration("first")
 	require.NoError(t, f.store.MarkPayloadGenerationSuperseded(ctx, first))
-	next := f.publishGeneration("next")
+	next := f.failedGeneration("next")
 	inv, err := f.lifecycle.collectRefViewInventory(ctx)
 	require.NoError(t, err)
 	require.NoError(t, f.store.RetirePayloadGeneration(ctx, first, f.lifecycle.leases.InUse))

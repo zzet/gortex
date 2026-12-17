@@ -18,27 +18,14 @@ import (
 
 // Ref-view retention.
 //
-// A ref view's generation is not owned by a checkout, so nothing takes it away
-// when a working copy goes: selecting a hundred branches leaves a hundred
-// payloads that only this pass will ever collect. Three bounds decide what
-// survives:
+// A recently selected view keeps its generation for the full retention
+// window, even above the count or indexed-byte limit. An unpointed ready
+// payload cannot serve a cache hit: offer it for recovery regardless of age,
+// before applying those limits oldest first. A remaining consumer keeps its
+// payload charged even if the corresponding selector was evicted.
 //
-//   - Recency. The generation a view selected inside the retention window is
-//     serving is kept, however far over the other two bounds the graph is: it
-//     is the answer the next selection of that view gives. Everything else is
-//     a candidate — a generation nothing points at any more, and the one a
-//     view nobody has selected since the window opened is still holding.
-//   - Count. Past the per-graph cap, candidates go least recently selected
-//     first, which is the order a cache evicts in.
-//   - Bytes. Charge the indexed payload of each physical generation once.
-//     Only leaves can go: a surviving child still needs its parent's payload.
-//
-// Nothing here decides that a generation may go. Every candidate is offered to
-// the same guarded retire the coordinators use, so a routed, based-upon or
-// leased generation is refused there and simply offered again next sweep. The
-// one thing that guard cannot catch is a generation still being built —
-// nothing references it yet and nothing leases it — so an in-flight build is
-// kept out of the candidate scan here instead.
+// Inventory reads can rule work out, not authorize it. Recheck selector and
+// generation guards on the writer and leave reader leases to retirement.
 
 // defaultRefViewRetentionPageSize matches store_sqlite.maxViewGenerationListing.
 const defaultRefViewRetentionPageSize = 512
@@ -87,6 +74,7 @@ func (r RefViewRetention) withDefaults() RefViewRetention {
 // refViewInventoryEntry is the compact per-generation snapshot retained across
 // discovery pages before retention policy evaluation.
 type refViewInventoryEntry struct {
+	held             bool
 	generationID     int64
 	baseGenerationID int64
 	state            store_sqlite.ViewGenerationState
@@ -121,20 +109,67 @@ type refViewCandidate struct {
 	refViewID    string
 	routeEpoch   int64
 	lastSelected int64
-	// reason is which of the three bounds decided this candidate: it aged out
-	// of the retention window, or it was over the count or byte budget. It is
-	// the eviction's class, and the only thing about it a metric may carry.
+	// reason is empty for recovery, which is not a budget eviction.
 	reason string
 }
 
-// The generation page already contains its indexed prices. Only pointer
-// snapshots need a separate lookup, after filtering out builds in flight.
+// Resolve cross-page selector moves before probing unpointed payloads.
+// The generation pages already include indexed prices.
 func (l *CheckoutLifecycle) collectRefViewInventory(ctx context.Context) ([]refViewGraphInventory, error) {
 	if l == nil || l.catalog == nil {
 		return nil, nil
 	}
 	inventory := retainedCostCatalog(l.store, l.catalog, ctx)
-	return l.collectRefViewInventoryWith(ctx, l.refViewRetentionPageSize, inventory.ListRefViewRetentionPage, inventory.ListRefViewPointersByGenerations)
+	inventories, err := l.collectRefViewInventoryWith(ctx, l.refViewRetentionPageSize, inventory.ListRefViewRetentionPage, inventory.ListRefViewPointersByGenerations)
+	if err != nil {
+		return nil, err
+	}
+	if err := l.markHeldRefViews(ctx, inventory, inventories); err != nil {
+		return nil, err
+	}
+	return inventories, nil
+}
+
+func (e refViewInventoryEntry) needsRecovery() bool {
+	return e.refViewID == "" && (e.state == store_sqlite.ViewGenerationReady || e.state == store_sqlite.ViewGenerationSuperseded)
+}
+
+// Probe only unpointed payloads. An observed hold defers recovery until the
+// next inventory; a miss never authorizes a write or physical deletion.
+func (l *CheckoutLifecycle) markHeldRefViews(ctx context.Context, catalog *store_sqlite.Catalog, inventories []refViewGraphInventory) error {
+	var ids []int64
+	var pending []*refViewInventoryEntry
+	flush := func() error {
+		activeSince := max(int64(1), l.clock().Add(-refViewBuildLiveness).Unix())
+		unheld, err := catalog.UnheldRefViewGenerations(ctx, ids, activeSince)
+		if err != nil {
+			return err
+		}
+		for _, entry := range pending {
+			entry.held = !unheld[entry.generationID]
+		}
+		ids, pending = ids[:0], pending[:0]
+		return nil
+	}
+	for _, inv := range inventories {
+		for i := range inv.entries {
+			entry := &inv.entries[i]
+			if !entry.needsRecovery() {
+				continue
+			}
+			ids = append(ids, entry.generationID)
+			pending = append(pending, entry)
+			if len(ids) == defaultRefViewRetentionPageSize {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if len(ids) != 0 {
+		return flush()
+	}
+	return nil
 }
 
 func (l *CheckoutLifecycle) collectRefViewInventoryWith(
@@ -273,6 +308,15 @@ func (l *CheckoutLifecycle) releaseRefViewCandidate(
 	graphID string,
 	candidate refViewCandidate,
 ) bool {
+	if candidate.refViewID == "" {
+		if l.store != nil && l.store.PayloadBuildFlightActive(candidate.generationID) {
+			return false
+		}
+		if candidate.state != store_sqlite.ViewGenerationReady {
+			return true
+		}
+	}
+	activeBuildSince := max(int64(1), l.clock().Add(-refViewBuildLiveness).Unix())
 	if candidate.refViewID != "" {
 		if candidate.state != store_sqlite.ViewGenerationReady &&
 			candidate.state != store_sqlite.ViewGenerationSuperseded {
@@ -283,8 +327,7 @@ func (l *CheckoutLifecycle) releaseRefViewCandidate(
 				zap.String("state", string(candidate.state)))
 			return false
 		}
-		activeBuildSince := max(int64(1), l.clock().Add(-refViewBuildLiveness).Unix())
-		released, err := l.catalog.ReleaseRefViewGeneration(ctx, store_sqlite.ReleaseRefViewGenerationRequest{
+		outcome, err := l.catalog.ReleaseRefViewGeneration(ctx, store_sqlite.ReleaseRefViewGenerationRequest{
 			RefViewID:               candidate.refViewID,
 			GenerationID:            candidate.generationID,
 			ExpectedRouteEpoch:      candidate.routeEpoch,
@@ -297,19 +340,19 @@ func (l *CheckoutLifecycle) releaseRefViewCandidate(
 				zap.String("ref_view", candidate.refViewID), zap.Error(err))
 			return false
 		}
-		return released
-	}
-	if candidate.state == store_sqlite.ViewGenerationReady {
-		marked, err := l.catalog.MarkUnreferencedRefViewGenerationSuperseded(ctx, candidate.generationID)
-		if err != nil {
-			l.logger.Debug("checkout lifecycle: could not persist an unpointed ref view eviction",
-				zap.String("graph", graphID),
-				zap.Int64("generation", candidate.generationID), zap.Error(err))
-			return false
+		if outcome.Released && candidate.reason != "" {
+			viewmetrics.Count(viewmetrics.RefViewEvictedTotal, candidate.reason)
 		}
-		return marked
+		return outcome.Released && outcome.Disposition == store_sqlite.RefViewGenerationDispositionSuperseded
 	}
-	return true
+	disposition, err := l.catalog.MarkUnreferencedRefViewGenerationSuperseded(ctx, candidate.generationID, activeBuildSince)
+	if err != nil {
+		l.logger.Debug("checkout lifecycle: could not recover an unpointed ref view",
+			zap.String("graph", graphID),
+			zap.Int64("generation", candidate.generationID), zap.Error(err))
+		return false
+	}
+	return disposition == store_sqlite.RefViewGenerationDispositionSuperseded
 }
 
 type refViewRetirementMode uint8
@@ -376,29 +419,12 @@ func (l *CheckoutLifecycle) runRefViewRetention(ctx context.Context, mode refVie
 // a fresh guarded handoff. A selector detach is not a payload release.
 func (l *CheckoutLifecycle) applyRefViewEvictions(ctx context.Context, inventory refViewGraphInventory, mode refViewRetirementMode) (int, refViewRetentionResult) {
 	retired := 0
-	var reader *store_sqlite.Catalog
 	result := l.refViewEvictions(ctx, inventory, func(candidate refViewCandidate) bool {
 		if !l.releaseRefViewCandidate(ctx, inventory.graphID, candidate) || candidate.detachOnly {
 			return false
 		}
 		id := candidate.generationID
 		if mode == queueRefViews {
-			// The unpointed ready transition already checked every holder
-			// in its writer transaction. A selector detach or an existing
-			// superseded row alone is not proof of a releasable payload.
-			if candidate.refViewID != "" || candidate.state != store_sqlite.ViewGenerationReady {
-				if reader == nil {
-					reader = retainedCostCatalog(l.store, l.catalog, ctx)
-				}
-				held, err := reader.ViewGenerationReferenced(ctx, id)
-				if err != nil {
-					l.logger.Debug("checkout lifecycle: could not check ref view holders", zap.Int64("generation", id), zap.Error(err))
-					return false
-				}
-				if held {
-					return false
-				}
-			}
 			// Rebuild the queue even after restart, but don't credit a retry
 			// or durable retirement debt still present in this inventory.
 			added := l.oweRetirement(id)
@@ -418,7 +444,9 @@ func (l *CheckoutLifecycle) applyRefViewEvictions(ctx context.Context, inventory
 			retired++
 			viewmetrics.Count(viewmetrics.GenerationSweepCollectedTotal, viewmetrics.SweepRefView)
 		}
-		viewmetrics.Count(viewmetrics.RefViewEvictedTotal, candidate.reason)
+		if candidate.refViewID == "" && candidate.reason != "" {
+			viewmetrics.Count(viewmetrics.RefViewEvictedTotal, candidate.reason)
+		}
 		return true
 	})
 	return retired, result
@@ -507,7 +535,9 @@ func (l *CheckoutLifecycle) refViewEvictions(ctx context.Context, inventory refV
 		if blocked[id] {
 			continue
 		}
-		if protected(e) {
+		// A parent is necessarily held by its children at discovery. Recheck
+		// the durable guard if the last child leaves during this sweep.
+		if protected(e) || e.held && children[id] == 0 {
 			result.protected.add(e.sourceBytes, e.indexedBytes, e.priced)
 		} else if children[id] == 0 {
 			leaves = append(leaves, e)
@@ -523,6 +553,7 @@ evict:
 		id := e.generationID
 		var reason string
 		switch {
+		case e.needsRecovery(): // unpointed recovery precedes budget eviction
 		case e.selected() < cutoff:
 			reason = viewmetrics.EvictedStale
 		case len(byID) > bounds.MaxCachedGenerations:
@@ -602,6 +633,9 @@ type refViewLeafHeap []*refViewInventoryEntry
 
 func (h refViewLeafHeap) Len() int { return len(h) }
 func (h refViewLeafHeap) Less(i, j int) bool {
+	if a, b := h[i].needsRecovery(), h[j].needsRecovery(); a != b {
+		return a
+	}
 	a, b := h[i].selected(), h[j].selected()
 	return a < b || a == b && h[i].generationID < h[j].generationID
 }
