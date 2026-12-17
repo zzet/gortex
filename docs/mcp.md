@@ -1146,6 +1146,10 @@ Selector and freshness behavior depends on whether the request needs source byte
 
 For dedicated/base graph reads, remove `require_fresh` (and its `wait_deadline`) to read the indexed graph. Selecting `base` alone does not make that graph working-copy fresh. The same consistency controls are accepted inside a facade request's `options` object. Scope, checkout accessibility, catalog failures, and primary readiness are checked before disclosing an unsupported worktree capability.
 
+For live source searches (`search.text` and lexical `search.symbols`), read `source_evidence.coverage` before treating zero matches as evidence of absence. `complete` means the search finished over a nonempty eligible scope (`corpus_complete:true`). `no_eligible_files` means nothing was searched; `excluded_by_policy` means the requested path spelling is excluded, **not** that the file exists. `limit_reached` and `partial` indicate an unfinished scan. `verified` describes snapshot bytes, not search completeness. `files_scanned` counts files actually searched, including declaration prefiltering; paging or trimming displayed rows does not shorten a completed scan. Separately granted files have their own `grant_evidence`.
+
+`search.files` searches indexed names and authorized file grants, not the filesystem. On a miss, `coverage:no_indexed_files` means no file names were available in scope. `query_path_excluded_by_policy:true` qualifies the literal repository-relative spelling of a name query, not all possible substring matches. Neither field proves a file exists or is missing on disk.
+
 Defaults that were not required are still evaluated and reported under `degraded_capabilities`. A request the base corpus serves is exempt: the base is a plain whole index with no producer rows to read.
 
 The capability vocabulary is closed — an unknown name is refused with `invalid_view_selector` rather than silently requiring nothing:
