@@ -496,6 +496,48 @@ func TestVerifyChanges_GoMethod(t *testing.T) {
 	}
 }
 
+func TestVerifyChanges_GoReceiver(t *testing.T) {
+	for _, tc := range []struct {
+		name, indexed, proposal, change string
+	}{
+		{"value to pointer", "func (s Server) M(x int)", "func (s *Server) M(x int)", "value to pointer"},
+		{"legacy generic pointer", "func ((s *(Server[K, V]))) M(int)", "func (v (Server[A, B])) M(x int)", "pointer to value"},
+		{"unnamed parenthesized", "func ((Server[T])) M(int)", "func ((*Server[T])) M(int)", "value to pointer"},
+		{"renamed receiver", "func (s (*Server)) M(int)", "func ((other *Server)) M(int)", ""},
+		{"different base", "func (s Server) M(int)", "func (s *Other) M(int)", ""},
+		{"omitted in proposal", "func (s *Server) M(int)", "func(int)", ""},
+		{"omitted in index", "M(int)", "func (s *Server) M(int)", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const id = "server.go::Server.M"
+			g := graph.New()
+			g.AddNode(&graph.Node{
+				ID: id, Name: "M", Kind: graph.KindMethod, Language: "go", FilePath: "server.go", StartLine: 10,
+				Meta: map[string]any{"signature": tc.indexed},
+			})
+			for _, caller := range []string{"first", "second"} {
+				g.AddNode(&graph.Node{ID: caller, Kind: graph.KindFunction})
+				g.AddEdge(&graph.Edge{From: caller, To: id, Kind: graph.EdgeCalls})
+			}
+			r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: id, NewSignature: tc.proposal}})
+			require.Empty(t, r.Errors)
+			require.Equal(t, 2, r.CheckedCallers)
+			if tc.change == "" {
+				require.True(t, r.Clean, "%+v", r.Violations)
+				return
+			}
+			require.False(t, r.Clean)
+			require.Len(t, r.Violations, 1)
+			v := r.Violations[0]
+			require.Equal(t, "receiver_change", v.Kind)
+			require.Equal(t, id, v.SymbolID)
+			require.Equal(t, "server.go", v.FilePath)
+			require.Equal(t, 10, v.Line)
+			require.Contains(t, v.Description, tc.change)
+		})
+	}
+}
+
 func TestVerifyChanges_GoParameterLists(t *testing.T) {
 	for _, tc := range []struct {
 		kind                              graph.NodeKind
