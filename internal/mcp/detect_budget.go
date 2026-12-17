@@ -151,9 +151,9 @@ func (b *detectBudget) budgetHits() []string {
 	return hits
 }
 
-// timingsMS renders every phase, zero for one that did not run. serialize is
-// the time since the last measured phase ended, taken just before the
-// response is marshalled.
+// timingsMS renders every phase, zero for one that did not run. serialize
+// measures time since the last measured phase ended. The response takes
+// its sample before rendering and the debug log takes one after rendering.
 func (b *detectBudget) timingsMS() map[string]int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()

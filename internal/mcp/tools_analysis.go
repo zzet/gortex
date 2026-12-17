@@ -461,16 +461,19 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 			label.apply(result)
 			budget.add(detectPhaseFreshness, label.waited)
 		}
-		timings := budget.timingsMS()
-		result["timings_ms"] = timings
-		s.logDetect(repoPrefix, scope, result, budget.budgetHits(), timings)
+		result["timings_ms"] = budget.timingsMS()
+		var res *mcp.CallToolResult
+		var err error
 		if isCompact(req) {
 			files, _ := result["changed_files"].([]string)
 			symbols, _ := result["changed_symbols"].([]analysis.ChangedSymbol)
-			return label.decorate(mcp.NewToolResultText(compactDetectConsumer(result, files, symbols, label))), nil
+			res = mcp.NewToolResultText(compactDetectConsumer(result, files, symbols, label))
+		} else {
+			res, err = s.respondJSONOrTOON(ctx, req, result)
 		}
-		res, err := s.respondJSONOrTOON(ctx, req, result)
-		return label.decorate(res), err
+		res = label.decorate(res)
+		s.logDetect(repoPrefix, scope, result, budget)
+		return res, err
 	}
 	reader := s.readerFor(ctx)
 	graphStatus, graphDetail := "ready", ""
@@ -711,18 +714,22 @@ func (s *Server) detectLower(ctx context.Context, budget *detectBudget, reader g
 }
 
 // logDetect writes one bounded debug line per detect call.
-func (s *Server) logDetect(repo, scope string, result map[string]any, hits []string, timings map[string]int64) {
+func (s *Server) logDetect(repo, scope string, result map[string]any, budget *detectBudget) {
 	if s.logger == nil {
 		return
 	}
-	s.logger.Debug("detect_changes answered",
-		zap.String("repo", repo),
-		zap.String("scope", scope),
-		zap.Any("complete", result["complete"]),
-		zap.Any("risk", result["risk"]),
-		zap.Any("counts", result["counts"]),
-		zap.Strings("budget_hits", hits),
-		zap.Any("timings_ms", timings))
+	if entry := s.logger.Check(zap.DebugLevel, "detect_changes answered"); entry != nil {
+		timings := budget.timingsMS()
+		entry.Write(
+			zap.String("repo", repo),
+			zap.String("scope", scope),
+			zap.Any("complete", result["complete"]),
+			zap.Any("risk", result["risk"]),
+			zap.Any("counts", result["counts"]),
+			zap.Strings("budget_hits", budget.budgetHits()),
+			zap.Any("timings_ms", timings),
+		)
+	}
 }
 
 // tryImpactAnalysisSnapshots reads optional cached enrichments without waiting

@@ -18,6 +18,8 @@ import (
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
@@ -483,6 +485,39 @@ func TestDetectGitFailureStaysToolError(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, result.IsError, "a failed git diff answered: %s", toolText(result))
 		require.NotContains(t, toolText(result), "no changes detected")
+	}
+}
+
+func TestDetectLogSamplesCompletedRender(t *testing.T) {
+	budget := newDetectBudget(context.Background())
+	public := budget.timingsMS()
+	publicSerialize := public[detectPhaseSerialize]
+	beforeLog := budget.timings[detectPhaseSerialize]
+	result := map[string]any{"timings_ms": public}
+
+	// Model work completed between the public response sample and the
+	// post-render log sample without waiting on the wall clock.
+	minimum := publicSerialize + 100
+	budget.lastEnd = time.Now().Add(-time.Duration(minimum) * time.Millisecond)
+	disabled, discarded := observer.New(zap.InfoLevel)
+	server := &Server{logger: zap.New(disabled)}
+	server.logDetect("repo", "compare", result, budget)
+	require.Empty(t, discarded.All())
+	require.Equal(t, beforeLog, budget.timings[detectPhaseSerialize])
+
+	debug, logs := observer.New(zap.DebugLevel)
+	server.logger = zap.New(debug)
+	server.logDetect("repo", "compare", result, budget)
+	entries := logs.FilterMessage("detect_changes answered").All()
+	require.Len(t, entries, 1)
+	logged, ok := entries[0].ContextMap()["timings_ms"].(map[string]int64)
+	require.True(t, ok)
+	require.GreaterOrEqual(t, logged[detectPhaseSerialize], minimum)
+	require.Equal(t, publicSerialize, public[detectPhaseSerialize])
+	for _, phase := range detectPhases {
+		if phase != detectPhaseSerialize {
+			require.Equal(t, public[phase], logged[phase])
+		}
 	}
 }
 
