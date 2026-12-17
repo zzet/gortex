@@ -6,11 +6,57 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
+
+	"github.com/zzet/gortex/internal/citest"
 )
 
 type ciNeed struct {
 	Result  string            `json:"result"`
 	Outputs map[string]string `json:"outputs,omitempty"`
+}
+
+// Validate the producer's decision before interpreting any skipped jobs. No
+// native test runner checks the manifest when the matrix is empty.
+func checkPlanOutputs(outputs map[string]string, event string) error {
+	for _, key := range []string{"deep", "has_tests", "empty_ok", "macos"} {
+		if outputs[key] != "true" && outputs[key] != "false" {
+			return fmt.Errorf("planning outputs are missing or invalid: %s", key)
+		}
+	}
+	var m citest.Manifest
+	m.Mode, m.Scope = outputs["mode"], outputs["scope"]
+	m.Deep, m.EmptyOK = outputs["deep"] == "true", outputs["empty_ok"] == "true"
+	m.MacOS.Selected = outputs["macos"] == "true"
+	if len(outputs) != 8 || (m.Mode != "full" && m.Mode != "affected") || json.Unmarshal([]byte(outputs["reason_json"]), &m.Reason) != nil {
+		return fmt.Errorf("planning outputs are missing or invalid")
+	}
+	if event != "pull_request" && !m.MacOS.Selected {
+		return fmt.Errorf("macOS test partitions must run for %s", event)
+	}
+	if (event == "schedule" || event == "workflow_dispatch") && (m.Mode != "full" || !m.Deep) {
+		return fmt.Errorf("the deep tier must run for %s", event)
+	}
+	hasTests := outputs["has_tests"] == "true"
+	if !hasTests && (m.Mode != "affected" || !m.EmptyOK) {
+		return fmt.Errorf("empty test selection was not explicitly validated")
+	}
+	if hasTests && m.EmptyOK {
+		return fmt.Errorf("nonempty test selection marked empty")
+	}
+	if m.Mode == "affected" && (event != "pull_request" || m.Deep) || m.Mode == "full" && event == "pull_request" && !m.Deep {
+		return fmt.Errorf("inconsistent test selection tier")
+	}
+	matrix := outputs["matrix"]
+	decoder := json.NewDecoder(strings.NewReader(matrix))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&m.Matrix); err != nil || m.Matrix.Include == nil || decoder.InputOffset() != int64(len(matrix)) || hasTests != (len(m.Matrix.Include) != 0) {
+		return fmt.Errorf("missing or inconsistent test matrix")
+	}
+	if !m.ValidJobScope() {
+		return fmt.Errorf("invalid test selection scope")
+	}
+	return nil
 }
 
 func checkCIResult(needs map[string]ciNeed, event string) error {
@@ -24,36 +70,28 @@ func checkCIResult(needs map[string]ciNeed, event string) error {
 		return err
 	}
 	outputs := needs["plan"].Outputs
-	mode, hasTests, macOS := outputs["mode"], outputs["has_tests"], outputs["macos"]
-	if (mode != "affected" && mode != "full") || (hasTests != "true" && hasTests != "false") || (macOS != "true" && macOS != "false") {
-		return fmt.Errorf("planning outputs are missing or invalid")
-	}
-	// Only a pull request may leave the macOS test partitions out. When they
-	// are selected, their rows are part of the test job's result below.
-	if event != "pull_request" && macOS != "true" {
-		return fmt.Errorf("macOS test partitions must run for %s", event)
-	}
-	// Nightly and manual runs are the deep tier: the work a plain push leaves
-	// out runs only there, so a plan that is not deep must not pass for them.
-	if (event == "schedule" || event == "workflow_dispatch") && (mode != "full" || outputs["deep"] != "true") {
-		return fmt.Errorf("the deep tier must run for %s", event)
-	}
-	if hasTests == "false" && (mode != "affected" || outputs["empty_ok"] != "true") {
-		return fmt.Errorf("empty test selection was not explicitly validated")
+	if err := checkPlanOutputs(outputs, event); err != nil {
+		return err
 	}
 	expected := map[string]string{
 		"test": "success", "smoke": "success", "build-native": "success",
 		"lint": "success", "build-linux-static": "success", "build-onnx": "success",
 		"benchmark": "skipped", "parser-stress": "skipped",
 	}
-	if hasTests == "false" {
+	if outputs["has_tests"] == "false" {
 		expected["test"] = "skipped"
 	}
-	if mode == "full" {
-		expected["smoke"] = "skipped"
-	}
-	if event == "pull_request" {
-		expected["benchmark"] = "success"
+	if outputs["scope"] == citest.ScopeDocsOnly {
+		for _, name := range []string{"smoke", "build-native", "lint", "build-linux-static", "build-onnx"} {
+			expected[name] = "skipped"
+		}
+	} else {
+		if outputs["mode"] == "full" {
+			expected["smoke"] = "skipped"
+		}
+		if event == "pull_request" {
+			expected["benchmark"] = "success"
+		}
 	}
 	if event == "workflow_dispatch" {
 		expected["parser-stress"] = "success"
