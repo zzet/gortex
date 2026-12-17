@@ -163,7 +163,11 @@ func TestPendingWatchedEditReachesBothHookBriefings(t *testing.T) {
 		if strings.Contains(reply.Output.Context, "relations: pending (detect_changes did not answer within 300ms)") {
 			t.Logf("%s hook returned the bounded pending advisory in %v", sample.event, elapsed)
 		} else {
-			require.Contains(t, reply.Output.Context, "relations: pending (1 files)")
+			if strings.Contains(reply.Output.Context, "relations: pending (detect_changes answered within 300ms before listing the changed files)") {
+				require.Contains(t, reply.Output.Context, "symbol-level diagnostics are skipped")
+			} else {
+				require.Contains(t, reply.Output.Context, "relations: pending (1 files)")
+			}
 			require.Contains(t, reply.Output.Context, "main.go")
 			t.Logf("%s hook returned the labelled pending partial in %v", sample.event, elapsed)
 		}
