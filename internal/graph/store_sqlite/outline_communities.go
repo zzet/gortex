@@ -2,6 +2,7 @@ package store_sqlite
 
 import (
 	"database/sql"
+	"strconv"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -15,19 +16,27 @@ func outlineCommunitiesQuery(generationID, viewGen int64, scope graph.NodeScope,
 
 func outlineCommunitiesQueryWithdrawn(generationID, viewGen int64, scope graph.NodeScope, limit int, cursorID string, w *withdrawnRepoSet) outlineQuery {
 	predicate, scopeArgs := outlineScopePredicate(scope, "n")
+	hubExpr := `c.hub`
+	var hubArgs []any
 	if w != nil {
+		hubPred, hArgs := w.edgeEndpointNotWithdrawnSQL("c.hub", strconv.FormatInt(viewGen, 10))
+		hubExpr = `CASE WHEN c.hub = '' OR (` + hubPred + `) THEN c.hub ELSE '' END`
+		hubArgs = hArgs
 		notIn, wArgs := w.notInSQL("n.repo_prefix")
 		predicate = `(` + predicate + `) AND ` + notIn
 		scopeArgs = append(scopeArgs, wArgs...)
 	}
-	query := `SELECT c.community_id, c.label, c.hub, c.parent_id, c.size, c.cohesion
+	query := `SELECT c.community_id, c.label, ` + hubExpr + `, c.parent_id, c.size, c.cohesion
 		FROM analysis_communities AS c
 		WHERE c.generation_id = ? AND c.community_id > ? AND EXISTS (
 			SELECT 1 FROM analysis_nodes AS a INDEXED BY analysis_nodes_by_community
 			CROSS JOIN nodes AS n ON n.id = a.node_id AND n.view_gen = ?
 			WHERE a.generation_id = c.generation_id AND a.community_id = c.community_id AND ` + predicate + `)
 		ORDER BY c.community_id LIMIT ?`
-	args := append([]any{generationID, cursorID, viewGen}, scopeArgs...)
+	args := make([]any, 0, len(hubArgs)+3+len(scopeArgs)+1)
+	args = append(args, hubArgs...)
+	args = append(args, generationID, cursorID, viewGen)
+	args = append(args, scopeArgs...)
 	return outlineQuery{sql: query, args: append(args, limit+1)}
 }
 

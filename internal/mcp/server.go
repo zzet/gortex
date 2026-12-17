@@ -2004,9 +2004,15 @@ func (s *Server) activeProjectName(scope cwdScope) string {
 
 // NewServer creates an MCP server with all Gortex tools registered.
 func NewServer(engine *query.Engine, g graph.Store, idx *indexer.Indexer, watcher *indexer.Watcher, logger *zap.Logger, guardRules []config.GuardRule, opts ...MultiRepoOptions) *Server {
+	filteredGraph := graph.WithWithdrawnRepoFilter(g)
+	if engine != nil {
+		if r := engine.Reader(); r != nil {
+			engine = engine.WithReader(graph.WithWithdrawnRepoFilterReader(r))
+		}
+	}
 	s := &Server{
 		engine:              engine,
-		graph:               g,
+		graph:               filteredGraph,
 		indexer:             idx,
 		logger:              logger,
 		session:             newSessionState(),
@@ -3199,13 +3205,15 @@ type communityCacheToken struct {
 	nodeCount        int
 	edgeCount        int
 	analysisRevision uint64
+	withdrawnEpoch   uint64
 }
 
 func (s *Server) currentCommunityToken() communityCacheToken {
 	token := communityCacheToken{
-		edgeIdentity: s.graph.EdgeIdentityRevisions(),
-		nodeCount:    s.graph.NodeCount(),
-		edgeCount:    s.graph.EdgeCount(),
+		edgeIdentity:   s.graph.EdgeIdentityRevisions(),
+		nodeCount:      s.graph.NodeCount(),
+		edgeCount:      s.graph.EdgeCount(),
+		withdrawnEpoch: graph.WithdrawnRepoEpoch(s.graph),
 	}
 	if writer, _ := s.analysisGenerationBackends(); writer != nil {
 		token.analysisRevision = writer.AnalysisMutationRevision()

@@ -31,6 +31,24 @@ func NewHybrid(text Backend, vector *VectorBackend, embedder embedding.Provider)
 	}
 }
 
+// AllowingWithdrawnRepos derives a HybridBackend whose text channel allows the
+// named withdrawn repository prefixes.
+func (h *HybridBackend) AllowingWithdrawnRepos(prefixes ...string) Backend {
+	if h == nil || len(prefixes) == 0 {
+		return h
+	}
+	nextText := AllowingWithdrawnBackend(h.text, prefixes...)
+	if nextText == h.text {
+		return h
+	}
+	return &HybridBackend{
+		text:     nextText,
+		vector:   h.vector,
+		embedder: h.embedder,
+		k:        h.k,
+	}
+}
+
 // Add forwards a symbol update to the text backend. Vector corpora are
 // prepared and published atomically by the indexer.
 func (h *HybridBackend) Add(id string, fields ...string) {

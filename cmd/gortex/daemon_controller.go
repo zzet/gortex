@@ -1111,7 +1111,7 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	// advisory counts and byte estimates intentionally remain zero. Once
 	// enriched, snapshot the graph handle under a brief lock and run the
 	// exact (store-memoised) estimates without holding the controller mutex.
-	g := c.graph // write-once at construction; see the field comment
+	g := graph.WithWithdrawnRepoFilter(c.graph) // write-once at construction; see the field comment
 	enriched := c.enriched.Load()
 	// A warmup that ended incomplete has stopped competing for the store
 	// just as an enriched one has, so its exact figures are as cheap to read.
@@ -2265,7 +2265,7 @@ func (c *realController) SearchSymbols(ctx context.Context, p daemon.SearchSymbo
 	// No mu: graph is write-once at construction (see the field comment), and
 	// this is the probe path a hook calls on a sub-second budget. Taking mu
 	// here is what made it wait out an in-flight reindex.
-	var g graph.Reader = c.graph
+	var g graph.Reader = graph.WithWithdrawnRepoFilterReader(c.graph)
 
 	if g == nil || p.Query == "" {
 		return daemon.SearchSymbolsResult{}, nil

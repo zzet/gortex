@@ -252,7 +252,7 @@ func (idx *Indexer) installVectorPlan(ctx context.Context, durable graph.Store, 
 				}
 				delegated := search.NewDelegatedVector(
 					dims,
-					&vectorSearcherDelegate{s: vectorSearcher},
+					newVectorSearcherDelegate(vectorSearcher),
 					stats.VectorCount,
 					stats.ChunkCount,
 				)
@@ -364,7 +364,7 @@ func (idx *Indexer) restoreDurableVectorBackend(ctx context.Context, durable gra
 		}
 		delegated := search.NewDelegatedVector(
 			stats.Dims,
-			&vectorSearcherDelegate{s: vectorSearcher},
+			newVectorSearcherDelegate(vectorSearcher),
 			stats.VectorCount,
 			stats.ChunkCount,
 		)
@@ -439,7 +439,7 @@ func (mi *MultiIndexer) publishVectorCorpusAfterRepoRemoval(
 	}
 	delegated := search.NewDelegatedVector(
 		publishedDims,
-		&vectorSearcherDelegate{s: vectorSearcher},
+		newVectorSearcherDelegate(vectorSearcher),
 		stats.VectorCount,
 		stats.ChunkCount,
 	)

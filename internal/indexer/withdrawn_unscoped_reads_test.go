@@ -276,8 +276,9 @@ func CallIntoApp() {}
 func (wf *withdrawnReadFixture) assertAppExcludedAndSiblingsVisible(t *testing.T, checkTrigram bool) {
 	t.Helper()
 	ctx := context.Background()
-	s := wf.store
-	eng := query.NewEngine(s)
+	s := wf.store.WithWithdrawnFilter()
+	// query.NewEngine opts into withdrawal filtering even when handed raw wf.store.
+	eng := query.NewEngine(wf.store)
 
 	assertNoAppNode := func(label string, nodes []*graph.Node) {
 		t.Helper()

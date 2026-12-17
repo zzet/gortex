@@ -25,13 +25,16 @@ func (s *Store) SharesSymbolSearchCore(other any) bool {
 	if !ok || s.coreless() || peer.coreless() || s.storeCore != peer.storeCore {
 		return false
 	}
-	if s.ignoreWithdrawn != peer.ignoreWithdrawn || len(s.allowedWithdrawn) != len(peer.allowedWithdrawn) {
+	if len(s.allowedWithdrawn) != len(peer.allowedWithdrawn) {
 		return false
 	}
 	for k := range s.allowedWithdrawn {
 		if _, exists := peer.allowedWithdrawn[k]; !exists {
 			return false
 		}
+	}
+	if s.filterWithdrawn != peer.filterWithdrawn && (s.registeredWithdrawn() != nil || peer.registeredWithdrawn() != nil) {
+		return false
 	}
 	return true
 }
@@ -303,12 +306,22 @@ func (s *Store) SymbolExactHitsViewGenerations(
 	return hitsByGeneration, unresolved, ctx.Err()
 }
 
-// SymbolSearchCoreKey names the open database core this handle searches: equal
-// for every handle over the same core, so a caller can keep one per-core
-// state (a ranker's match lists) across requests. nil for a coreless handle.
+type symbolSearchCoreKey struct {
+	core            *storeCore
+	filterWithdrawn bool
+}
+
+// SymbolSearchCoreKey names the open database core (and active withdrawal
+// filter mode when a withdrawal is in effect) so per-core caches share entries
+// across raw and serving handles in steady state while never mixing raw and
+// filtered reads during an active withdrawal. Returns nil for a coreless handle
+// or a handle with custom AllowingWithdrawn exemptions.
 func (s *Store) SymbolSearchCoreKey() any {
-	if s == nil || s.coreless() || s.ignoreWithdrawn || len(s.allowedWithdrawn) > 0 {
+	if s == nil || s.coreless() || len(s.allowedWithdrawn) > 0 {
 		return nil
+	}
+	if s.filterWithdrawn && s.registeredWithdrawn() != nil {
+		return symbolSearchCoreKey{core: s.storeCore, filterWithdrawn: true}
 	}
 	return s.storeCore
 }

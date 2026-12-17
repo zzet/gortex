@@ -11,8 +11,11 @@ import (
 var (
 	_ graph.RepoWithdrawalController     = (*Store)(nil)
 	_ graph.RepoWithdrawalObserver       = (*Store)(nil)
+	_ graph.WithdrawnRepoFilterer        = (*Store)(nil)
+	_ graph.WithdrawnRepoFilteredReader  = (*Store)(nil)
 	_ graph.UnfilteredStoreReader        = (*Store)(nil)
 	_ graph.WithdrawnReposAllowingReader = (*Store)(nil)
+	_ graph.WithdrawnReposAllowingStore  = (*Store)(nil)
 )
 
 type withdrawnRepoSet struct {
@@ -86,12 +89,25 @@ func (w *withdrawnRepoSet) notInSQL(col string) (string, []any) {
 // When the endpoint exists in nodes(id, view_gen), its authoritative
 // repo_prefix column decides membership (so unprefixed single-repo rows with
 // repo_prefix = ” whose file_path happens to start with "<prefix>/" are never
-// falsely excluded). When the endpoint node row is absent (e.g., already
-// drained during chunked removal or an unresolved/stdlib/builtin sentinel), it
-// falls back to exact "<prefix>/" and "<prefix>::" range bounds so prefix
+// falsely excluded, and non-path-prefixed contract nodes owned by the departing
+// repo are excluded accurately).
+//
+// When the endpoint node row is absent (e.g., already drained during chunked
+// removal or an unresolved/stdlib/builtin sentinel without a node row), only
+// the ID string is available; the COALESCE fallback matches exact "<prefix>/"
+// (ASCII '/'..<'0') and "<prefix>::" (ASCII ':'..<';') range bounds so prefix
 // collisions ("app" vs "app-v2") and external targets ("external-call::...")
-// stay exact.
+// stay exact. Note: an edge pointing at a non-path-prefixed node whose node row
+// was already deleted cannot be attributed to a repo by ID alone, so physical
+// removal drains incident edges alongside or before deleting such node rows.
 func (w *withdrawnRepoSet) edgeEndpointNotWithdrawnSQL(col, genExpr string) (string, []any) {
+	if genExpr == "view_gen" {
+		// Unqualified "view_gen" inside the correlated subquery against nodes _wn
+		// would resolve to _wn.view_gen (self-shadowing). Withdrawal filtering
+		// only applies to baseViewGeneration (0), so pin to literal 0 to let
+		// SQLite seek the (id, view_gen) primary key directly.
+		genExpr = "0"
+	}
 	var sb strings.Builder
 	args := make([]any, 0, len(w.list)*5)
 	sb.WriteString("COALESCE((SELECT COALESCE(_wn.repo_prefix, '') IN (")
@@ -137,9 +153,51 @@ func (w *withdrawnRepoSet) edgeNotWithdrawnSQL(fromCol, toCol, genExpr string) (
 	return "(" + fromSQL + " AND " + toSQL + ")", args
 }
 
-// WithdrawRepoPrefix marks prefix as withdrawn from unscoped base-corpus reads
+// filePathNotWithdrawnSQL returns a SQL predicate that is true iff file path
+// col does not belong to any withdrawn repository in genExpr. When a node with
+// that file_path exists in nodes, its authoritative repo_prefix decides; when
+// absent (already drained), exact "<prefix>/" range bounds decide.
+func (w *withdrawnRepoSet) filePathNotWithdrawnSQL(col, genExpr string) (string, []any) {
+	if genExpr == "view_gen" {
+		genExpr = "0"
+	}
+	var sb strings.Builder
+	args := make([]any, 0, len(w.list)*3)
+	sb.WriteString("COALESCE((SELECT COALESCE(_wn.repo_prefix, '') IN (")
+	for i, p := range w.list {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteByte('?')
+		args = append(args, p)
+	}
+	sb.WriteString(") FROM nodes _wn WHERE _wn.file_path = ")
+	sb.WriteString(col)
+	sb.WriteString(" AND _wn.view_gen = ")
+	sb.WriteString(genExpr)
+	sb.WriteString(" LIMIT 1), (")
+	for i, p := range w.list {
+		if i > 0 {
+			sb.WriteString(" OR ")
+		}
+		sb.WriteString("(")
+		sb.WriteString(col)
+		sb.WriteString(" >= ? AND ")
+		sb.WriteString(col)
+		sb.WriteString(" < ?)")
+		args = append(args, p+"/", p+"0")
+	}
+	sb.WriteString(")) = 0")
+	return sb.String(), args
+}
+
+// WithdrawRepoPrefix marks prefix as withdrawn from filtered base-corpus reads
 // until the returned release function is invoked. Withdrawals are refcounted
 // per prefix and the release function is idempotent.
+//
+// Withdrawing an empty prefix (an unprefixed single-repo repository) is an
+// intentional no-op: single-repo stores have no peer repositories to isolate
+// during removal, and empty repo_prefix is shared with unowned global rows.
 func (s *Store) WithdrawRepoPrefix(prefix string) func() {
 	if s.coreless() || prefix == "" {
 		return func() {}
@@ -186,19 +244,11 @@ func (s *Store) rebuildWithdrawnLocked() {
 	}
 }
 
-// effectiveWithdrawn returns the active withdrawn-prefix set for this handle,
-// or nil on the lock-free fast path when no base-corpus prefix is excluded.
-func (s *Store) effectiveWithdrawn() *withdrawnRepoSet {
+// registeredWithdrawn returns the store core's currently withdrawn prefixes
+// (minus any prefixes exempted on this handle via AllowingWithdrawn),
+// independent of whether SQL filtering is opted in on this handle.
+func (s *Store) registeredWithdrawn() *withdrawnRepoSet {
 	if s.coreless() {
-		return nil
-	}
-	return s.effectiveWithdrawnFor(s.viewGen)
-}
-
-// effectiveWithdrawnFor returns the active withdrawn-prefix set for an
-// explicit payload view generation (only baseViewGeneration is affected).
-func (s *Store) effectiveWithdrawnFor(viewGen int64) *withdrawnRepoSet {
-	if s.coreless() || viewGen != baseViewGeneration || s.ignoreWithdrawn {
 		return nil
 	}
 	w := s.withdrawn.Load()
@@ -227,16 +277,37 @@ func (s *Store) effectiveWithdrawnFor(viewGen int64) *withdrawnRepoSet {
 	return &withdrawnRepoSet{set: set, list: kept}
 }
 
-// IsRepoWithdrawn reports whether prefix is excluded on this handle.
+// effectiveWithdrawn returns the active withdrawn-prefix set for this handle,
+// or nil on the lock-free fast path when this handle is unfiltered or no
+// base-corpus prefix is excluded.
+func (s *Store) effectiveWithdrawn() *withdrawnRepoSet {
+	if s.coreless() {
+		return nil
+	}
+	return s.effectiveWithdrawnFor(s.viewGen)
+}
+
+// effectiveWithdrawnFor returns the active withdrawn-prefix set for an
+// explicit payload view generation (only baseViewGeneration on opt-in filtered
+// serving handles is affected).
+func (s *Store) effectiveWithdrawnFor(viewGen int64) *withdrawnRepoSet {
+	if s.coreless() || viewGen != baseViewGeneration || !s.filterWithdrawn {
+		return nil
+	}
+	return s.registeredWithdrawn()
+}
+
+// IsRepoWithdrawn reports whether prefix is currently withdrawn in this store
+// (respecting any AllowingWithdrawn exemptions on this handle).
 func (s *Store) IsRepoWithdrawn(prefix string) bool {
-	w := s.effectiveWithdrawn()
+	w := s.registeredWithdrawn()
 	return w != nil && w.has(prefix)
 }
 
 // WithdrawnRepoPrefixes returns the sorted list of withdrawn prefixes active
-// on this handle.
+// in this store (respecting any AllowingWithdrawn exemptions on this handle).
 func (s *Store) WithdrawnRepoPrefixes() []string {
-	w := s.effectiveWithdrawn()
+	w := s.registeredWithdrawn()
 	if w == nil {
 		return nil
 	}
@@ -252,6 +323,34 @@ func (s *Store) WithdrawnRepoEpoch() uint64 {
 	return s.withdrawnEpoch.Load()
 }
 
+// WithWithdrawnFilter returns a non-owning handle over the same store core
+// that excludes withdrawn repositories from base-corpus reads.
+func (s *Store) WithWithdrawnFilter() *Store {
+	if s.coreless() || s.filterWithdrawn {
+		return s
+	}
+	copyHandle := *s
+	copyHandle.ownsCore = false
+	copyHandle.filterWithdrawn = true
+	return &copyHandle
+}
+
+// IsWithdrawnFiltered reports whether this handle opts into withdrawn-repo
+// SQL filtering for base-corpus serving reads.
+func (s *Store) IsWithdrawnFiltered() bool {
+	return s != nil && s.filterWithdrawn
+}
+
+// WithWithdrawnRepoFilter implements graph.WithdrawnRepoFilterer.
+func (s *Store) WithWithdrawnRepoFilter() graph.Store {
+	return s.WithWithdrawnFilter()
+}
+
+// WithWithdrawnRepoFilterReader implements graph.WithdrawnRepoFilteredReader.
+func (s *Store) WithWithdrawnRepoFilterReader() graph.Reader {
+	return s.WithWithdrawnFilter()
+}
+
 // Unfiltered returns a non-owning handle over the same store that bypasses
 // withdrawn-prefix filtering. Reserved for internal teardown/restub planning
 // and physical-storage verification.
@@ -261,9 +360,21 @@ func (s *Store) Unfiltered() *Store {
 	}
 	copyHandle := *s
 	copyHandle.ownsCore = false
-	copyHandle.ignoreWithdrawn = true
+	copyHandle.filterWithdrawn = false
 	copyHandle.allowedWithdrawn = nil
 	return &copyHandle
+}
+
+// SharesCore reports whether s and other are handles over the same open
+// database core (ignoring handle-local options such as withdrawn filtering).
+func (s *Store) SharesCore(other *Store) bool {
+	return s != nil && other != nil && !s.coreless() && s.storeCore == other.storeCore
+}
+
+// HasAllowedWithdrawn reports whether this handle carries per-request
+// AllowingWithdrawn exemptions (admitted before withdrawal began).
+func (s *Store) HasAllowedWithdrawn() bool {
+	return s != nil && len(s.allowedWithdrawn) > 0
 }
 
 // UnfilteredStore implements graph.UnfilteredStoreReader.
@@ -299,5 +410,10 @@ func (s *Store) AllowingWithdrawn(prefixes ...string) *Store {
 
 // AllowingWithdrawnRepos implements graph.WithdrawnReposAllowingReader.
 func (s *Store) AllowingWithdrawnRepos(prefixes ...string) graph.Reader {
+	return s.AllowingWithdrawn(prefixes...)
+}
+
+// AllowingWithdrawnStore implements graph.WithdrawnReposAllowingStore.
+func (s *Store) AllowingWithdrawnStore(prefixes ...string) graph.Store {
 	return s.AllowingWithdrawn(prefixes...)
 }

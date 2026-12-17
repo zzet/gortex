@@ -69,10 +69,13 @@ func TestPublicUntrackKeepsAPinnedReadersCorpusUntilItCloses(t *testing.T) {
 	}
 	require.True(t, out.Pending, "untrack completed while a pinned reader still held the repository")
 
-	require.Nil(t, f.store.GetNode(node.ID),
-		"withdrawn repository must be excluded from unscoped reads while removal is pending")
-	require.NotNil(t, f.store.AllowingWithdrawn(prefix).GetNode(node.ID),
+	require.NotNil(t, f.store.GetNode(node.ID),
 		"public untrack purged a pinned reader's corpus out from under it")
+	serving := f.store.WithWithdrawnFilter()
+	require.Nil(t, serving.GetNode(node.ID),
+		"new serving readers admitted after withdrawal must not see the departing repository")
+	require.NotNil(t, serving.AllowingWithdrawn(prefix).GetNode(node.ID),
+		"pinned serving reader admitted before withdrawal must keep seeing the repository until it finishes")
 
 	releasePin()
 	finishRepositoryCleanup(t, f.lc, prefix)
@@ -144,12 +147,14 @@ func TestAPinnedUntrackDoesNotCoupleUnrelatedRepositories(t *testing.T) {
 		finishRepositoryCleanup(t, f.lc, other.Prefix)
 	}
 	require.Nil(t, f.store.GetNode(otherNode.ID), "the unrelated repository kept its payload")
-	require.Nil(t, f.store.GetNode(heldNode.ID), "the held repository must stay excluded from unscoped reads")
-	require.NotNil(t, f.store.AllowingWithdrawn(held.Prefix).GetNode(heldNode.ID), "the held repository lost its pinned corpus")
+	require.NotNil(t, f.store.GetNode(heldNode.ID), "the held repository lost its pinned corpus")
+	serving := f.store.WithWithdrawnFilter()
+	require.Nil(t, serving.GetNode(heldNode.ID), "new serving readers must not see the held withdrawn repository")
+	require.NotNil(t, serving.AllowingWithdrawn(held.Prefix).GetNode(heldNode.ID), "pinned serving reader must still see the held repository")
 
 	releasePin()
 	finishRepositoryCleanup(t, f.lc, held.Prefix)
-	require.Nil(t, f.store.Unfiltered().GetNode(heldNode.ID))
+	require.Nil(t, f.store.GetNode(heldNode.ID))
 }
 
 // TestACoordinatorHoldsItsRepositoryOwnerUntilItsLoopEnds is the worker half of

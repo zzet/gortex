@@ -458,6 +458,29 @@ func NewOverlaidView(base Reader, layer *OverlayLayer) *OverlaidView {
 	return &OverlaidView{base: base, layer: layer}
 }
 
+// AllowingWithdrawnRepos derives an OverlaidView over the same overlay layer(s)
+// whose underlying base reader allows the named withdrawn repository prefixes
+// (for serving requests admitted before withdrawal began).
+func (v *OverlaidView) AllowingWithdrawnRepos(prefixes ...string) Reader {
+	if v == nil || len(prefixes) == 0 {
+		return v
+	}
+	nextBase := AllowingWithdrawnReader(v.base, prefixes...)
+	if nextBase == v.base {
+		return v
+	}
+	clone := &OverlaidView{
+		base:  nextBase,
+		layer: v.layer,
+	}
+	if v.adjacencyBatch != nil {
+		b := *v.adjacencyBatch
+		b.base = nextBase
+		clone.adjacencyBatch = &b
+	}
+	return clone
+}
+
 // NewOverlaidViewWithLayer builds a view over any layer implementation.
 // Pass a nil layer for a pure pass-through — never a nil pointer of a
 // concrete layer type, which would read as a layer that covers nothing

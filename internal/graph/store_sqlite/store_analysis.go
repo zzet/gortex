@@ -261,7 +261,15 @@ func (s *Store) IfaceImplementsRows() []graph.IfaceImplementsRow {
 FROM edges e
 JOIN nodes n ON n.id = e.to_id AND n.view_gen = e.view_gen
 WHERE e.kind = ? AND n.kind = ? AND n.meta IS NOT NULL AND e.view_gen = ?`
-	rows, err := s.db.Query(q, string(graph.EdgeImplements), string(graph.KindInterface), s.viewGen)
+	args := []any{string(graph.EdgeImplements), string(graph.KindInterface), s.viewGen}
+	if w := s.effectiveWithdrawn(); w != nil {
+		nodeNotIn, nodeArgs := w.notInSQL("n.repo_prefix")
+		fromPred, fromArgs := w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
+		q += ` AND ` + nodeNotIn + ` AND ` + fromPred
+		args = append(args, nodeArgs...)
+		args = append(args, fromArgs...)
+	}
+	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil
 	}
@@ -327,6 +335,12 @@ func (s *Store) MemberMethodsByType() map[string][]graph.MemberMethodInfo {
 	if s.viewGen > baseViewGeneration {
 		q = generationMemberMethodsByTypeSQL
 		args = []any{s.viewGen, string(graph.EdgeMemberOf), string(graph.KindMethod)}
+	} else if w := s.effectiveWithdrawn(); w != nil {
+		nodeNotIn, nodeArgs := w.notInSQL("n.repo_prefix")
+		toPred, toArgs := w.edgeEndpointNotWithdrawnSQL("e.to_id", "e.view_gen")
+		q = strings.Replace(q, "\nORDER BY e.id", "\n  AND "+nodeNotIn+" AND "+toPred+"\nORDER BY e.id", 1)
+		args = append(args, nodeArgs...)
+		args = append(args, toArgs...)
 	}
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
@@ -381,14 +395,22 @@ JOIN nodes nf ON nf.id = e.from_id AND nf.view_gen = e.view_gen
 JOIN nodes nt ON nt.id = e.to_id AND nt.view_gen = e.view_gen
 WHERE e.kind IN (?,?,?)
   AND nf.kind IN (?,?) AND nt.kind IN (?,?)
-  AND e.view_gen = ?
-ORDER BY e.id`
-	rows, err := s.db.Query(q,
+  AND e.view_gen = ?`
+	args := []any{
 		string(graph.EdgeExtends), string(graph.EdgeImplements), string(graph.EdgeComposes),
 		string(graph.KindType), string(graph.KindInterface),
 		string(graph.KindType), string(graph.KindInterface),
 		s.viewGen,
-	)
+	}
+	if w := s.effectiveWithdrawn(); w != nil {
+		nfNotIn, nfArgs := w.notInSQL("nf.repo_prefix")
+		ntNotIn, ntArgs := w.notInSQL("nt.repo_prefix")
+		q += ` AND ` + nfNotIn + ` AND ` + ntNotIn
+		args = append(args, nfArgs...)
+		args = append(args, ntArgs...)
+	}
+	q += ` ORDER BY e.id`
+	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil
 	}
@@ -449,8 +471,14 @@ WHERE kind IN (?,?) AND start_line > 0 AND end_line > 0`
 		q += ` AND ` + pred
 		args = append(args, pargs...)
 	}
-	q += ` AND view_gen = ? ORDER BY id`
+	q += ` AND view_gen = ?`
 	args = append(args, s.viewGen)
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		q += ` AND ` + notIn
+		args = append(args, wArgs...)
+	}
+	q += ` ORDER BY id`
 	nodes := s.queryNodesSQL(q, args...)
 
 	var out []graph.ExtractCandidateRow
@@ -694,6 +722,7 @@ func (s *Store) crossRepoCandidates(baseKinds []graph.EdgeKind, repoPrefixes, ed
 	}
 	defer rows.Close()
 
+	w := s.effectiveWithdrawn()
 	var out []graph.CrossRepoCandidateRow
 	for rows.Next() {
 		var (
@@ -709,6 +738,9 @@ func (s *Store) crossRepoCandidates(baseKinds []graph.EdgeKind, repoPrefixes, ed
 		); err != nil {
 			panicOnFatal(err)
 			return nil
+		}
+		if w != nil && (w.has(fromRepo) || w.has(toRepo)) {
+			continue
 		}
 		e.CrossRepo = crossRepo != 0
 		edge := e
@@ -847,12 +879,18 @@ func (s *Store) ThrowerErrorSurface(pathPrefix string) []graph.ThrowerErrorRow {
 	// Pass 1: EdgeThrows aggregation (count + distinct targets), keyed by
 	// thrower. The first edge (by PK insertion order) seeds FilePath /
 	// Line; an empty edge file/line falls back to the thrower node.
+	w := s.effectiveWithdrawn()
 	tq := `SELECT from_id, to_id, file_path, line FROM edges WHERE kind = ? AND view_gen = ?`
 	targs := []any{string(graph.EdgeThrows), s.viewGen}
 	if pathPrefix != "" {
 		pred, pargs := pathPrefixPredicate("file_path", pathPrefix)
 		tq += ` AND ` + pred
 		targs = append(targs, pargs...)
+	}
+	if w != nil {
+		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		tq += ` AND ` + edgePred
+		targs = append(targs, wArgs...)
 	}
 	tq += ` ORDER BY id`
 	trows, err := s.db.Query(tq, targs...)
@@ -917,9 +955,15 @@ func (s *Store) ThrowerErrorSurface(pathPrefix string) []graph.ThrowerErrorRow {
 		mq := `SELECT n.name, n.meta
 FROM edges e
 JOIN nodes n ON n.id = e.to_id AND n.view_gen = e.view_gen
-WHERE e.from_id = ? AND e.kind = ? AND n.kind = ? AND n.meta IS NOT NULL AND e.view_gen = ?
-ORDER BY e.id`
-		mrows, err := s.db.Query(mq, id, string(graph.EdgeEmits), string(graph.KindString), s.viewGen)
+WHERE e.from_id = ? AND e.kind = ? AND n.kind = ? AND n.meta IS NOT NULL AND e.view_gen = ?`
+		margs := []any{id, string(graph.EdgeEmits), string(graph.KindString), s.viewGen}
+		if w != nil {
+			nodeNotIn, nodeArgs := w.notInSQL("n.repo_prefix")
+			mq += ` AND ` + nodeNotIn
+			margs = append(margs, nodeArgs...)
+		}
+		mq += ` ORDER BY e.id`
+		mrows, err := s.db.Query(mq, margs...)
 		if err != nil {
 			continue
 		}

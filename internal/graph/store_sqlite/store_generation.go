@@ -26,9 +26,7 @@ func (s *Store) AtGeneration(g int64) *Store {
 	if g == baseViewGeneration {
 		base := s.atBase()
 		base.readCtx, base.backgroundRead = s.readCtx, s.backgroundRead
-		if s.viewGen == baseViewGeneration {
-			base.ignoreWithdrawn, base.allowedWithdrawn = s.ignoreWithdrawn, s.allowedWithdrawn
-		}
+		base.filterWithdrawn, base.allowedWithdrawn = s.filterWithdrawn, s.allowedWithdrawn
 		return base
 	}
 	return &Store{
@@ -39,6 +37,8 @@ func (s *Store) AtGeneration(g int64) *Store {
 		seal:                     s.payloadSealFor(g),
 		resolveLane:              s.resolveLaneFor(g),
 		managedPayloadGeneration: s.managedPayloadGeneration && s.viewGen == g,
+		filterWithdrawn:          s.filterWithdrawn,
+		allowedWithdrawn:         s.allowedWithdrawn,
 	}
 }
 

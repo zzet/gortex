@@ -66,14 +66,18 @@ type RepoMetadata struct {
 // retries from repeating successful payload/vector phases and keeps the stable
 // mutation lane closed until every external side effect commits.
 type repositoryUntrackState struct {
-	retainAdmission   bool
-	mu                sync.Mutex
-	metadata          *RepoMetadata
-	indexer           *Indexer
-	coordinator       *repositoryMutationCoordinator
-	contract          DerivedInvalidationPlan
-	finalize          func(*RepoMetadata) error
-	releaseWithdrawal func()
+	retainAdmission bool
+	mu              sync.Mutex
+	metadata        *RepoMetadata
+	indexer         *Indexer
+	coordinator     *repositoryMutationCoordinator
+	contract        DerivedInvalidationPlan
+	finalize        func(*RepoMetadata) error
+	// releaseWithdrawal is stored atomically so MultiIndexer.Close can release
+	// any held withdrawal without acquiring state.mu (which untrackRepoWithOwner
+	// holds across purgeRepositoryPayloadStorage). The underlying release func
+	// is itself a sync.OnceFunc.
+	releaseWithdrawal atomic.Pointer[func()]
 
 	goModuleAffected bool
 	parkedGoCalls    []graph.EdgeIdentity
@@ -85,6 +89,26 @@ type repositoryUntrackState struct {
 	completed       bool
 	nodesRemoved    int
 	edgesRemoved    int
+}
+
+func (s *repositoryUntrackState) setWithdrawalRelease(release func()) {
+	if s == nil || release == nil {
+		return
+	}
+	s.releaseWithdrawal.Store(&release)
+}
+
+func (s *repositoryUntrackState) hasWithdrawal() bool {
+	return s != nil && s.releaseWithdrawal.Load() != nil
+}
+
+func (s *repositoryUntrackState) releaseRepoWithdrawal() {
+	if s == nil {
+		return
+	}
+	if fn := s.releaseWithdrawal.Swap(nil); fn != nil && *fn != nil {
+		(*fn)()
+	}
 }
 
 // MultiIndexer orchestrates indexing across multiple repositories.

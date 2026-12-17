@@ -198,7 +198,7 @@ type CheckoutLifecycle struct {
 	bareOwnerAdmissions         map[string]*bareOwnerFence
 	repositoryOwners            map[string]graphview.RepositoryOwner
 	repositoryClosing           map[string]*graphview.RepositoryDrain
-	repositoryWithdrawn         map[string]func()
+	repositoryWithdrawn         map[graphview.RepositoryOwner]func()
 	repositoryAdmissionsClosed  bool
 	dedicatedBaseCleanupRuntime DedicatedBaseCleanupRuntime
 	repositoryCleanupMu         sync.Mutex

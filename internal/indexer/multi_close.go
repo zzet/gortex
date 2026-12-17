@@ -80,12 +80,7 @@ func (mi *MultiIndexer) Close(ctx context.Context) error {
 	mi.mu.Unlock()
 
 	for _, state := range pendingStates {
-		state.mu.Lock()
-		if state.releaseWithdrawal != nil {
-			state.releaseWithdrawal()
-			state.releaseWithdrawal = nil
-		}
-		state.mu.Unlock()
+		state.releaseRepoWithdrawal()
 	}
 
 	for _, idx := range indexers {

@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"sort"
 
-	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/pathkey"
@@ -69,7 +68,7 @@ func (s *Server) pendingTextFiles(ctx context.Context, resolved ResolvedScope, p
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		owner := s.pickIndexerForPath(abs)
+		owner := s.pickIndexerForPathForCtx(ctx, abs)
 		if owner == nil {
 			continue
 		}
@@ -84,7 +83,7 @@ func (s *Server) pendingTextFiles(ctx context.Context, resolved ResolvedScope, p
 			continue
 		}
 		prefix := owner.RepoPrefix()
-		if prefix != "" && graph.IsRepoWithdrawn(s.graph, prefix) {
+		if s.isRepoWithdrawnForCtx(ctx, prefix) {
 			continue
 		}
 		path := filepath.ToSlash(relative)

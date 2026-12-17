@@ -398,13 +398,19 @@ func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID 
 			return err
 		}
 	}
+	owner := repositoryCleanupOwner(state.identity)
+	// Ensure this owner incarnation is withdrawn before touching base payload
+	// (e.g., when retrying an automatic cleanup after a prior verified rollback).
+	l.ensureRepositoryWithdrawn(owner)
 	// Pre-drain unreferenced base rows only for causes whose only continuation
 	// is completing the purge (ConfigRemovalAllowed). Automatic cleanups that
 	// keep configuration (reconcile_removal, reconcile_availability) can be
 	// refused on restart by refuseAutomaticCleanup if the checkout is retained,
 	// so their base rows must remain whole until the single atomic purge cut.
+	preDrained := false
 	if reconcile.ConfigRemovalAllowed(state.cause) {
 		if drainer, ok := l.mi.graph.(repositoryCleanupBaseDrainer); ok {
+			preDrained = true
 			if err := drainer.DrainUnreferencedBaseRepoRowsContext(ctx, state.identity.RepoPrefix); err != nil {
 				return err
 			}
@@ -412,11 +418,18 @@ func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID 
 	}
 	_ = l.detachWatcherContext(ctx, state.identity.RepoPrefix)
 	finalize := l.repositoryConfigFinalizer(state.identity.RootPath, state.cause)
-	_, _, err = l.mi.purgeRepoForCleanup(ctx, state.identity.RepoPrefix, finalize)
+	_, _, rollbackVerified, err := l.mi.purgeRepoForCleanupWithOutcome(ctx, state.identity.RepoPrefix, finalize)
 	if l.mi.GetMetadata(state.identity.RepoPrefix) == nil {
 		l.notifyTrackedSetChanged()
 	}
 	if err != nil {
+		// When no pre-drain ran and the atomic SQLite purge rolled back cleanly,
+		// the repository is whole on disk again: release its withdrawal for this
+		// owner incarnation so serving reads see it again. When pre-drain ran
+		// (retryable partial drain), keep it hidden until cleanup finishes.
+		if !preDrained && rollbackVerified {
+			l.releaseRepositoryWithdrawn(owner)
+		}
 		return err
 	}
 	if state.identity.RootPath != "" {
@@ -632,7 +645,7 @@ func (l *CheckoutLifecycle) finalizeRepositoryCleanupState(ctx context.Context, 
 	}
 	delete(l.repositoryOwners, identity.GraphID)
 	delete(l.repositoryClosing, identity.GraphID)
-	l.releaseRepositoryWithdrawnLocked(identity.GraphID)
+	l.releaseRepositoryWithdrawnLocked(repositoryCleanupOwner(identity))
 	if len(l.repositoryOwners) == 0 {
 		l.repositoryOwners = nil
 	}

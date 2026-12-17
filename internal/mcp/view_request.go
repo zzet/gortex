@@ -1581,6 +1581,17 @@ func newBaseGraphReader(reader graph.Reader, repoPrefix string) graph.Reader {
 	return scoped
 }
 
+func (r *baseGraphReader) AllowingWithdrawnRepos(prefixes ...string) graph.Reader {
+	if r == nil || len(prefixes) == 0 {
+		return r
+	}
+	next := graph.AllowingWithdrawnReader(r.base, prefixes...)
+	if next == r.base {
+		return r
+	}
+	return &baseGraphReader{base: next, repoPrefix: r.repoPrefix}
+}
+
 // inScope is the view's membership predicate.
 //
 // The repository a node was indexed under decides it. The file fallback covers
@@ -2294,6 +2305,17 @@ func (r *baseGraphReader) RepoStats() map[string]graph.GraphStats {
 type baseGraphContentReader struct {
 	*baseGraphReader
 	content graph.ContentSearcher
+}
+
+func (r *baseGraphContentReader) AllowingWithdrawnRepos(prefixes ...string) graph.Reader {
+	if r == nil || len(prefixes) == 0 {
+		return r
+	}
+	next := graph.AllowingWithdrawnReader(r.base, prefixes...)
+	if next == r.base {
+		return r
+	}
+	return newBaseGraphReader(next, r.repoPrefix)
 }
 
 // errBaseGraphReadOnly is what the content writers answer. A view is a read of

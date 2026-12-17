@@ -120,7 +120,12 @@ func (mi *MultiIndexer) beginRepositoryCleanupLane(prefix string) (*repositoryCl
 // closed MI continuation. A successful return permits graph deletion, not
 // retracking. Full saga completion authorizes finalization separately.
 func (mi *MultiIndexer) purgeRepoForCleanup(ctx context.Context, prefix string, finalize func(*RepoMetadata) error) (int, int, error) {
-	return mi.untrackRepoCheckedRetainingAdmission(ctx, prefix, true, finalize, true)
+	nodes, edges, _, err := mi.purgeRepoForCleanupWithOutcome(ctx, prefix, finalize)
+	return nodes, edges, err
+}
+
+func (mi *MultiIndexer) purgeRepoForCleanupWithOutcome(ctx context.Context, prefix string, finalize func(*RepoMetadata) error) (int, int, bool, error) {
+	return mi.untrackRepoWithOwnerOutcome(ctx, prefix, true, finalize, true, nil, nil, nil)
 }
 
 func (mi *MultiIndexer) finalizeRepositoryCleanupLane(lane *repositoryCleanupLane) error {

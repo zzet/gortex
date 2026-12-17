@@ -32,8 +32,9 @@ const (
 // Every handle over one store core and view generation, request-bound or not,
 // answers the kind predicate alike, so they share one entry.
 type contractCoreExclusionKey struct {
-	core       any
-	generation int64
+	core           any
+	generation     int64
+	withdrawnEpoch uint64
 }
 
 type contractCoreExclusionEntry struct {
@@ -85,7 +86,11 @@ func contractCoreExclusionSource(reader graph.Reader) (*store_sqlite.Store, cont
 	if !ok {
 		return nil, contractCoreExclusionKey{}, 0, false
 	}
-	return store, contractCoreExclusionKey{core: core, generation: store.ViewGeneration()}, revision, true
+	return store, contractCoreExclusionKey{
+		core:           core,
+		generation:     store.ViewGeneration(),
+		withdrawnEpoch: store.WithdrawnRepoEpoch(),
+	}, revision, true
 }
 
 // owned returns reader's contract-owned identity set when one is current at

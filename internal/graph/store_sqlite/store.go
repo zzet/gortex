@@ -714,10 +714,13 @@ type Store struct {
 	// shared core or another caller's ordinary store handle.
 	analysisWriteCtx context.Context
 
-	// ignoreWithdrawn bypasses base-corpus withdrawn-prefix filtering on this
-	// handle (Unfiltered). allowedWithdrawn exempts specific prefixes admitted
-	// before withdrawal began (AllowingWithdrawn).
-	ignoreWithdrawn  bool
+	// filterWithdrawn opts this handle into base-corpus withdrawn-prefix
+	// filtering (WithWithdrawnFilter). The owning handle returned by Open stays
+	// raw (filterWithdrawn == false) so indexers, resolvers, DeltaWriter, and
+	// teardown planners always read the complete physical graph.
+	// allowedWithdrawn exempts specific prefixes admitted before withdrawal
+	// began (AllowingWithdrawn).
+	filterWithdrawn  bool
 	allowedWithdrawn map[string]struct{}
 }
 

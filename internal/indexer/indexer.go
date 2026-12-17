@@ -1092,6 +1092,10 @@ type vectorSearcherDelegate struct {
 	s graph.VectorSearcher
 }
 
+func newVectorSearcherDelegate(s graph.VectorSearcher) *vectorSearcherDelegate {
+	return &vectorSearcherDelegate{s: graph.WithWithdrawnRepoFilterVectorSearcher(s)}
+}
+
 func (d *vectorSearcherDelegate) SimilarTo(vec []float32, limit int) ([]graph.VectorHit, error) {
 	if d == nil || d.s == nil {
 		return nil, nil

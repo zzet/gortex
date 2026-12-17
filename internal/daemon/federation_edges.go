@@ -37,7 +37,7 @@ func WireRemoteStitch(router *Router, mi *indexer.MultiIndexer, g graph.Store, c
 	prober := NewProxyEdgeProber(router.federator, remotes, timeout, logger)
 	mi.SetRemoteStitch(prober, cfg.MaxNodes())
 
-	hydrator := NewProxyHydrator(g, router.federator.clientFor, remotes,
+	hydrator := NewProxyHydrator(graph.WithWithdrawnRepoFilter(g), router.federator.clientFor, remotes,
 		cfg.TTL(), cfg.Depth(), cfg.MaxNodes(), timeout, logger)
 
 	// Subscribe to each subgraph-capable remote's event stream so a graph

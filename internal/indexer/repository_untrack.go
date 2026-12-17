@@ -87,14 +87,30 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 	stopOwnedWatcher func(),
 	committed *committedRepositoryUntrack,
 ) (nodesRemoved, edgesRemoved int, err error) {
+	nodesRemoved, edgesRemoved, _, err = mi.untrackRepoWithOwnerOutcome(
+		ctx, repoPrefix, force, finalize, retainAdmission, expected, stopOwnedWatcher, committed,
+	)
+	return nodesRemoved, edgesRemoved, err
+}
+
+func (mi *MultiIndexer) untrackRepoWithOwnerOutcome(
+	ctx context.Context,
+	repoPrefix string,
+	force bool,
+	finalize func(*RepoMetadata) error,
+	retainAdmission bool,
+	expected *prefixOwnerWitness,
+	stopOwnedWatcher func(),
+	committed *committedRepositoryUntrack,
+) (nodesRemoved, edgesRemoved int, rollbackVerified bool, err error) {
 	if repoPrefix == "" {
-		return 0, 0, fmt.Errorf("indexer: repository teardown refuses an empty prefix")
+		return 0, 0, false, fmt.Errorf("indexer: repository teardown refuses an empty prefix")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if committed == nil && mi.isClosed() {
-		return 0, 0, errMultiIndexerClosed
+		return 0, 0, false, errMultiIndexerClosed
 	}
 
 	// Reuse the continuation first. The lane it owns stayed closed when the
@@ -107,7 +123,7 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 	ownerErr := mi.validatePrefixCleanupOwnerLocked(repoPrefix, expected)
 	mi.mu.RUnlock()
 	if ownerErr != nil {
-		return 0, 0, ownerErr
+		return 0, 0, false, ownerErr
 	}
 
 	var coordinator *repositoryMutationCoordinator
@@ -125,32 +141,32 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 			state = mi.pendingRepositoryUntracks[repoPrefix]
 			mi.mu.RUnlock()
 			if state == nil {
-				return 0, 0, fmt.Errorf("indexer: repository teardown for %s was superseded", repoPrefix)
+				return 0, 0, false, fmt.Errorf("indexer: repository teardown for %s was superseded", repoPrefix)
 			}
 			coordinator = state.coordinator
 		}
 	} else {
 		if !force {
-			return 0, 0, nil
+			return 0, 0, false, nil
 		}
 		coordinator = mi.repositoryMutationCoordinator(repoPrefix)
 	}
 	if coordinator == nil {
-		return 0, 0, fmt.Errorf("indexer: repository teardown for %s has no mutation lane", repoPrefix)
+		return 0, 0, false, fmt.Errorf("indexer: repository teardown for %s has no mutation lane", repoPrefix)
 	}
 
 	// Admission closes before the registry is hidden. Waiting outside mi.mu
 	// lets the in-flight mutation tail finish without lock inversion.
 	if committed == nil {
 		if err := coordinator.closeAndWait(ctx); err != nil {
-			return 0, 0, fmt.Errorf("indexer: drain repository %s before teardown: %w", repoPrefix, err)
+			return 0, 0, false, fmt.Errorf("indexer: drain repository %s before teardown: %w", repoPrefix, err)
 		}
 	}
 	mi.mu.RLock()
 	ownerErr = mi.validatePrefixCleanupOwnerLocked(repoPrefix, expected)
 	mi.mu.RUnlock()
 	if ownerErr != nil {
-		return 0, 0, ownerErr
+		return 0, 0, false, ownerErr
 	}
 	// Deferred semantic enrichment runs outside the lane drained above.
 	// Withdraw it before the purge so it cannot write the repository back;
@@ -164,7 +180,7 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 	// continuation behind on cancellation.
 	finishTopologyMutation, err := mi.admitRepositoryTeardown(context.WithoutCancel(ctx))
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 	topologyChanged := false
 	defer func() { finishTopologyMutation(topologyChanged) }()
@@ -178,7 +194,7 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 	mi.mu.Lock()
 	if err := mi.validatePrefixCleanupOwnerLocked(repoPrefix, expected); err != nil {
 		mi.mu.Unlock()
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 	state = mi.pendingRepositoryUntracks[repoPrefix]
 	if state == nil {
@@ -186,12 +202,12 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 		idx := mi.indexers[repoPrefix]
 		if meta == nil && !force {
 			mi.mu.Unlock()
-			return 0, 0, nil
+			return 0, 0, false, nil
 		}
 		if mi.existingRepositoryMutationCoordinator(repoPrefix) != coordinator ||
 			(idx != nil && !idx.hasRepositoryMutationCoordinator(coordinator)) {
 			mi.mu.Unlock()
-			return 0, 0, fmt.Errorf("indexer: repository teardown for %s lost its mutation lane", repoPrefix)
+			return 0, 0, false, fmt.Errorf("indexer: repository teardown for %s lost its mutation lane", repoPrefix)
 		}
 		var contract DerivedInvalidationPlan
 		if committed != nil {
@@ -213,10 +229,10 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 			state.payloadPurged = true
 			state.parkedGoCalls = committed.parkedGoCalls
 		} else {
-			// Withdraw from unscoped store reads before hiding the repository
+			// Withdraw from unscoped serving reads before hiding the repository
 			// from MultiIndexer so no window exists between hiding and purge
-			// commit where unscoped reads still observe its rows.
-			state.releaseWithdrawal = graph.WithdrawRepoPrefix(mi.graph, repoPrefix)
+			// commit where serving reads still observe its rows.
+			state.setWithdrawalRelease(graph.WithdrawRepoPrefix(mi.graph, repoPrefix))
 		}
 		if mi.pendingRepositoryUntracks == nil {
 			mi.pendingRepositoryUntracks = make(map[string]*repositoryUntrackState)
@@ -264,9 +280,9 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 	}
 	if state.completed {
 		if err := mi.finalizeCompletedRepositoryUntrackConfig(repoPrefix, state, coordinator); err != nil {
-			return state.nodesRemoved, state.edgesRemoved, err
+			return state.nodesRemoved, state.edgesRemoved, false, err
 		}
-		return state.nodesRemoved, state.edgesRemoved, nil
+		return state.nodesRemoved, state.edgesRemoved, false, nil
 	}
 
 	if !state.indexerClosed {
@@ -284,6 +300,11 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 	// retry does not repeat a completed destructive scan.
 	refresh := func(sw *search.Swappable) error {
 		if !state.payloadPurged {
+			// Ensure the repository is withdrawn before attempting (or retrying
+			// after a prior verified rollback) the physical storage purge.
+			if !state.hasWithdrawal() {
+				state.setWithdrawalRelease(graph.WithdrawRepoPrefix(mi.graph, repoPrefix))
+			}
 			// Legacy teardown has already withdrawn the repository. Keep its
 			// existing owned lifetime until the reversible admission composes
 			// the request context with this storage cut.
@@ -293,12 +314,15 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 				state.edgesRemoved = result.edgesRemoved
 				state.parkedGoCalls = result.parkedGoCalls
 				state.payloadPurged = true
-				if state.releaseWithdrawal != nil {
-					state.releaseWithdrawal()
-					state.releaseWithdrawal = nil
-				}
+				state.releaseRepoWithdrawal()
 				mi.clearPendingRetryForRepo(repoPrefix)
 				topologyChanged = true
+			} else if purgeErr != nil && result.rollbackVerified {
+				// Atomic SQLite purge rolled back before commit with zero rows
+				// deleted; release withdrawal so serving reads see the intact
+				// repository again until/unless a retry runs.
+				rollbackVerified = true
+				state.releaseRepoWithdrawal()
 			}
 			if purgeErr != nil {
 				return purgeErr
@@ -324,12 +348,12 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 		err = refresh(nil)
 	}
 	if err != nil {
-		return state.nodesRemoved, state.edgesRemoved,
+		return state.nodesRemoved, state.edgesRemoved, rollbackVerified,
 			fmt.Errorf("indexer: authoritative cleanup for %s: %w", repoPrefix, err)
 	}
 
 	if err := finalizeConfig(); err != nil {
-		return state.nodesRemoved, state.edgesRemoved, err
+		return state.nodesRemoved, state.edgesRemoved, false, err
 	}
 	if !state.contract.Empty() {
 		mi.ReconcileContractEdgesForFrontier(state.contract)
@@ -352,18 +376,18 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 	// keeps this exact closed lane for lifecycle finalization.
 	state.completed = true
 	if state.retainAdmission || committed != nil {
-		return state.nodesRemoved, state.edgesRemoved, nil
+		return state.nodesRemoved, state.edgesRemoved, false, nil
 	}
 	retained, detached := mi.detachRepositoryUntrackContinuation(repoPrefix, state, coordinator, nil, nil)
 	if retained {
 		state.retainAdmission = true
-		return state.nodesRemoved, state.edgesRemoved, nil
+		return state.nodesRemoved, state.edgesRemoved, false, nil
 	}
 	if !detached {
-		return state.nodesRemoved, state.edgesRemoved,
+		return state.nodesRemoved, state.edgesRemoved, false,
 			fmt.Errorf("%w for %s", errRepositoryUntrackContinuationChanged, repoPrefix)
 	}
-	return state.nodesRemoved, state.edgesRemoved, nil
+	return state.nodesRemoved, state.edgesRemoved, false, nil
 }
 
 func (mi *MultiIndexer) goModuleAffectedByRepositoryUntrack(repoPrefix string) bool {
@@ -414,6 +438,7 @@ func (mi *MultiIndexer) finalizeCompletedRepositoryUntrackConfig(
 
 type repositoryPayloadRemoval struct {
 	committed                  bool
+	rollbackVerified           bool
 	nodesRemoved, edgesRemoved int
 	parkedGoCalls              []graph.EdgeIdentity
 }
@@ -425,6 +450,9 @@ type repositoryPayloadRemoval struct {
 func (mi *MultiIndexer) purgeRepositoryPayloadStorage(ctx context.Context, repoPrefix string, meta *RepoMetadata) (result repositoryPayloadRemoval, err error) {
 	if store, ok := mi.graph.(*store_sqlite.Store); ok && store.ViewGeneration() == 0 {
 		result.parkedGoCalls, result.committed, err = purgeSQLiteRepositoryPayload(ctx, store, repoPrefix, false)
+		if !result.committed && err != nil {
+			result.rollbackVerified = true
+		}
 	} else {
 		rawGraph := graph.UnfilteredStore(mi.graph)
 		// A refused npm binding write leaves the provider in place.

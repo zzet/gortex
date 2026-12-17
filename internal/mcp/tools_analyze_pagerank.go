@@ -31,6 +31,7 @@ import (
 
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 // pageRankRow is the per-symbol shape the analyzer returns.
@@ -185,13 +186,26 @@ func (s *Server) runPageRank(opts graph.PageRankOpts) ([]graph.PageRankHit, bool
 	return hits, true
 }
 
-// backendStore returns the underlying graph.Store the indexer
-// writes to — which is what implements the capability interfaces
-// (PageRanker, CommunityDetector, …). Falls back to s.graph when
-// no indexer is wired so test fixtures keep working.
+// backendStore returns a withdrawal-filtered view of the underlying
+// graph.Store the indexer writes to — which is what implements the capability
+// interfaces (PageRanker, CommunityDetector, …). Falls back to s.graph when
+// no indexer is wired so test fixtures keep working. When the indexer's store
+// shares the same SQLite core and generation as s.graph, s.graph itself is
+// returned to preserve pointer identity for durable outline-hotspot checks.
 func (s *Server) backendStore() graph.Store {
 	if s.indexer != nil {
-		return s.indexer.Graph()
+		if ig := s.indexer.Graph(); ig != nil {
+			if sg, ok := s.graph.(*store_sqlite.Store); ok {
+				if !sg.IsWithdrawnFiltered() {
+					return ig
+				}
+				if isg, ok := ig.(*store_sqlite.Store); ok && sg.SharesCore(isg) && sg.ViewGeneration() == isg.ViewGeneration() {
+					return s.graph
+				}
+				return graph.WithWithdrawnRepoFilter(ig)
+			}
+			return graph.WithWithdrawnRepoFilter(ig)
+		}
 	}
 	return s.graph
 }

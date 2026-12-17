@@ -134,8 +134,8 @@ func (f *interruptedUntrackFixture) requireHeld(why string) {
 	ids, err := f.catalog.ListRepositoryCleanupGenerations(ctx, f.goneGraph)
 	require.NoError(f.t, err, why)
 	require.Equal(f.t, []int64{f.generation}, ids, why)
-	require.Nil(f.t, f.store.GetNode(f.goneBase), why)
-	require.NotNil(f.t, f.store.Unfiltered().GetNode(f.goneBase), why)
+	require.NotNil(f.t, f.store.GetNode(f.goneBase), why)
+	require.Nil(f.t, f.store.WithWithdrawnFilter().GetNode(f.goneBase), why)
 	require.NotEmpty(f.t, f.journal(), why)
 	require.True(f.t, f.configLists(f.goneRoot), why)
 }
