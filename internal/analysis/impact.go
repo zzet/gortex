@@ -505,7 +505,7 @@ func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, s
 				if edge == nil {
 					continue
 				}
-				if edge.Kind == graph.EdgeDefines || edge.Kind == graph.EdgeMemberOf {
+				if !reach.ReachableEdge(edge.Kind) {
 					continue
 				}
 				if visited[edge.From] {
