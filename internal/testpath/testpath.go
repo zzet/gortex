@@ -42,7 +42,7 @@ var dirMarkers = []string{"__tests__", "tests", "test", "spec"}
 //	*_test.go                          (Go)
 //	*.test.{ts,tsx,js,jsx,mts,cts}     (TS/JS via Jest/Vitest convention)
 //	*.spec.{ts,tsx,js,jsx,mts,cts}     (TS/JS spec convention)
-//	test_*.py / *_test.py              (Python)
+//	test_* / *_test                    (Python, Nelua)
 //	*_test.dart                        (Dart)
 //	*_spec.rb / *_test.rb              (Ruby)
 //	*Test.java / *Tests.java           (JUnit / Spring)
@@ -83,7 +83,7 @@ func IsTestFile(path string) bool {
 		return strings.HasSuffix(stem, "_test")
 	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs":
 		return strings.HasSuffix(stem, ".test") || strings.HasSuffix(stem, ".spec")
-	case ".py":
+	case ".py", ".nelua":
 		return strings.HasPrefix(stem, "test_") || strings.HasSuffix(stem, "_test")
 	case ".dart":
 		return strings.HasSuffix(stem, "_test")

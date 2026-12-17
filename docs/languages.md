@@ -1,17 +1,17 @@
 # Supported Languages
 
-Gortex currently indexes **258 languages**. Each language has an extractor that
+Gortex currently indexes **275+ languages**. Each language has an extractor that
 walks the source, emits symbols (functions, methods, types, interfaces,
 variables) into the graph, and records `imports` / `calls` edges.
 
 Three engine tiers are used, in order of decreasing extraction depth:
 
-- **bespoke tree-sitter** (~31 languages) — full concrete syntax tree via a
-  vendored grammar with hand-tuned S-expression queries. Produces high-fidelity
+- **bespoke tree-sitter** (over 30 languages) — full concrete syntax tree via a
+  vendored grammar with syntax tree walks or S-expression queries. Produces high-fidelity
   symbols, resolved call edges, ORM/contract/dataflow extraction, and accurate
   node ranges. Languages: Go, TypeScript, JavaScript, Python, Rust, Java, C#,
   Kotlin, Swift, Scala, PHP, Ruby, Elixir, C, C++, Dart, OCaml, Lua, Bash, SQL,
-  HTML, CSS, Markdown, OrgMode, Protobuf, YAML, TOML, HCL, Dockerfile, Julia, MQL4/MQL5.
+  HTML, CSS, Markdown, OrgMode, Protobuf, YAML, TOML, HCL, Dockerfile, Julia, Nelua, MQL4/MQL5.
 - **regex** (~60 languages) — pattern-matched line scanning with indent / brace /
   keyword block heuristics. Captures top-level symbols and imports; call edges
   vary per language. Used where no upstream tree-sitter grammar is available
@@ -41,7 +41,7 @@ server matrix, install commands, lifecycle knobs, and config schema.
 | JVM, .NET, systems | 10 | Scala, Swift, PHP, Ruby, Groovy, F#, D, Zig, Vala, Objective-C |
 | Scripting & shell | 10 | Bash, PowerShell, Batch, Perl, Raku, Lua, Tcl, VimScript, AutoHotkey, CoffeeScript |
 | Functional | 8 | Haskell, OCaml, Elixir, Clojure, Erlang, Racket, Gleam, Emacs Lisp |
-| Systems / emerging | 9 | Nim, Crystal, Mojo, Odin, V, Hare, Carbon, ReScript, CeeSafe |
+| Systems / emerging | 10 | Nelua, Nim, Crystal, Mojo, Odin, V, Hare, Carbon, ReScript, CeeSafe |
 | Scientific & enterprise | 12 | Julia, R, MATLAB, Mathematica, SAS, Stata, Fortran, COBOL, Ada, Pascal, ABAP, Apex |
 | Mobile & game | 4 | Dart, GDScript, Verse, ActionScript |
 | Blockchain / smart contracts | 6 | Solidity, Move, Cairo, Noir, Tact, Ballerina |
@@ -57,7 +57,7 @@ server matrix, install commands, lifecycle knobs, and config schema.
 | Forest — DB / query | 8 | SPARQL, SurrealQL, PromQL, Kusto, SOQL, SOSL, PRQL, Turtle |
 | Forest — data / lockfiles / shells / configs | ~28 | TSV, PSV, textproto, .po, PGN, todo.txt, go.mod / go.sum / go.work, Fish, Nushell, jq, Awk, Elvish, gitconfig / gitattributes / gitcommit / gitignore, Hyprlang, nftables, passwd, PEM, PoE filter, Puppet, ssh_config, sxhkdrc, tmux |
 | Forest — misc | ~14 | DOT, gnuplot, GPG, Strace, VRL, Zeek, Ziggy + Schema, Starlark, SourcePawn, SCSS, RBS, OCamllex, DataWeave, USD, WIT |
-| **Total** | **258** | |
+| **Total** | **275+** | |
 
 ## Core programming — deep extraction
 
@@ -84,8 +84,38 @@ on interface nodes stores the expected method set for implementation matching.
 | Dart | Full | Full | Classes/Enums/Mixins/Extensions | Abstract interface | Full | Full | Full |
 | OCaml | Full | Full (class) | Types/Modules | Module types | open | Full | Full |
 | Lua | Full | Full (M.func/M:method) | - | - | require() | Full | Full |
+| Nelua | Named and bound | Dot and colon | Records, unions, enums, aliases | - | Literal require | Direct and member | Module bindings |
 | Julia | Full (long + short form, `where` syntax) | Full (qualified `Base.show`, operators) | Structs/abstract/primitive + fields | - | Full (`using`/`import`/`include`, selective lists incl. macros/operators) | Full (incl. broadcast, macro calls, `Vector{Int}` constructors) | `const` (with `member_of`) |
 | MQL4/MQL5 | Full | Full (in-body, receiver) | Classes/Structs/Enums | Full + Meta["methods"] | Full (`#include`) | Full (incl. templates) | `input`/`sinput`/`extern` (with `storage_class`) |
+
+### Nelua
+
+Nelua (`.nelua`) uses the [Nelua grammar](https://github.com/Spaceghost/nelua/tree/bf878dccbbd36331f99047ae9e4f366c8ad34b22/tools/tree-sitter-nelua).
+Gortex decodes literal `require` arguments without evaluating code.
+`require 'core.state'` looks for `core/state.nelua` or `core/state/init.nelua`.
+Relative paths start beside the importing file. In `tools/main.nelua`,
+`.peer` refers to `tools/peer.nelua` and `..core.state` refers to
+`core/state.nelua`. Gortex infers a library prefix only when both filename
+patterns together identify a single root within the repository.
+
+Gortex records fields, enum members, and named parameter and return types.
+The grammar also recognizes
+`#syntax` directives, compound assignments, lambdas, guard statements and
+Bend2 declarations. Gortex never runs the Nelua preprocessor. Names generated
+at compile time and code inside foreign-language strings may be absent.
+
+Gortex supports raw AST search, selective function body compression, and
+splitting long functions into chunks. The generated C tables ship with the
+binary. To check them against the pinned revision in [NOTICE](../NOTICE),
+run the following command from the repository root. Add `--write` to update
+the parser tables after changing grammar rules.
+
+```sh
+python3 scripts/regenerate-nelua-grammar.py /path/to/nelua --tree-sitter /path/to/tree-sitter-0.25.10
+```
+
+The Nelua scanner supports 32-bit and 64-bit targets and uses Tree-sitter's
+read-only deserialization buffer.
 
 ### Rust specifics
 

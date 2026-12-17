@@ -19,3 +19,6 @@
 # Never guess at these.
 *.png binary
 *.gz binary
+
+# Generated Tree-sitter parse tables. See scripts/regenerate-*-grammar.py.
+internal/parser/tsitter/*/parser.c linguist-generated=true -diff

@@ -381,6 +381,7 @@ type Resolver struct {
 	logger                      *zap.Logger
 	dirIndex                    map[string][]graph.FileNodeIdentity
 	lastDirIndex                map[string][]graph.FileNodeIdentity
+	neluaByBase                 map[string][]graph.FileNodeIdentity
 	buildPendingDirIndex        func()
 	// OnComputeDone, when set, fires once per ResolveAll immediately after
 	// the parallel compute loop has committed — BEFORE the deferred LSP
@@ -3408,10 +3409,12 @@ func (r *Resolver) scopedFiles() []string {
 //   - lastDirIndex keys on the last path component of that directory
 //     so an import of "logger" matches any file under .../logger/.
 func (r *Resolver) buildDirIndexes() {
+	r.neluaByBase = nil
 	r.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 		dir := filePathDir(file.FilePath)
+		r.indexNeluaModule(file)
 		r.dirIndex[dir] = append(r.dirIndex[dir], file)
 		last := lastPathComponent(dir)
 		if last != "" && last != dir {
@@ -3430,6 +3433,7 @@ func (r *Resolver) buildDirIndexes() {
 func (r *Resolver) clearDirIndexes() {
 	r.dirIndex = nil
 	r.lastDirIndex = nil
+	r.neluaByBase = nil
 	r.buildPendingDirIndex = nil
 	r.receiverTypeIdxByDir = nil
 }
@@ -5924,6 +5928,18 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	if isGodotResPlaceholder(e.To) {
 		// resolveGodotResPaths owns this one; see the note on the helper.
 		stats.Unresolved++
+		return
+	}
+	if isNeluaRequire(e) {
+		// Resolve before the call guard builds its import closure, including
+		// on incremental saves where no whole-graph Lua pass runs.
+		r.ensurePendingDirIndex()
+		if target := r.resolveNeluaRequire(e.From, r.callerRepoPrefix(e), importPath); target != "" {
+			e.To, e.Origin = target, graph.OriginASTResolved
+			stats.Resolved++
+		} else {
+			stats.Unresolved++
+		}
 		return
 	}
 	if isLuaRequireEdge(e) {

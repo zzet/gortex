@@ -12,6 +12,7 @@ import (
 	javalang "github.com/zzet/gortex/internal/parser/tsitter/java"
 	jslang "github.com/zzet/gortex/internal/parser/tsitter/javascript"
 	kotlinlang "github.com/zzet/gortex/internal/parser/tsitter/kotlin"
+	nelualang "github.com/zzet/gortex/internal/parser/tsitter/nelua"
 	phplang "github.com/zzet/gortex/internal/parser/tsitter/php"
 	pylang "github.com/zzet/gortex/internal/parser/tsitter/python"
 	rubylang "github.com/zzet/gortex/internal/parser/tsitter/ruby"
@@ -264,6 +265,10 @@ type chunkSpec struct {
 // the language has no splitter (the symbol is then embedded whole).
 func chunkSpecFor(language string) *chunkSpec {
 	switch strings.ToLower(language) {
+	case "nelua":
+		return &chunkSpec{grammar: nelualang.GetLanguage, findContainer: braceContainer(
+			containerSpec{decl: "function_body", body: "block"},
+		)}
 	case "go", "golang":
 		return &chunkSpec{
 			grammar: golang.GetLanguage,

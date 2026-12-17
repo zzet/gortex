@@ -39,6 +39,7 @@ import (
 	jslang "github.com/zzet/gortex/internal/parser/tsitter/javascript"
 	kotlinlang "github.com/zzet/gortex/internal/parser/tsitter/kotlin"
 	mqllang "github.com/zzet/gortex/internal/parser/tsitter/mql"
+	nelualang "github.com/zzet/gortex/internal/parser/tsitter/nelua"
 	phplang "github.com/zzet/gortex/internal/parser/tsitter/php"
 	pylang "github.com/zzet/gortex/internal/parser/tsitter/python"
 	rubylang "github.com/zzet/gortex/internal/parser/tsitter/ruby"
@@ -202,6 +203,7 @@ type stubStyle int
 
 const (
 	stubBrace  stubStyle = iota // { /* N lines elided */ }
+	stubNelua                   // --[[ N lines elided ]]
 	stubPython                  // ...  # N lines elided
 	stubRuby                    // # N lines elided
 	stubElixir                  // # N lines elided  (between `do` and `end`)
@@ -362,7 +364,20 @@ var (
 )
 
 func initSpecs() {
+	neluaBody := namedChildFinder("function_body")
+	neluaBlock := namedChildFinder("block")
 	specs = map[string]*languageSpec{
+		"nelua": {
+			grammarFn: nelualang.GetLanguage,
+			parents:   parents("function_declaration", "function_expression"),
+			findBody: func(node *sitter.Node) *sitter.Node {
+				if body := neluaBody(node); body != nil {
+					return neluaBlock(body)
+				}
+				return nil
+			},
+			style: stubNelua,
+		},
 		"go": {
 			grammarFn: golang.GetLanguage,
 			parents:   parents("function_declaration", "method_declaration"),
@@ -708,6 +723,9 @@ func collectRanges(root *sitter.Node, spec *languageSpec, src []byte, opts Optio
 			if eligible {
 				if body := spec.findBody(node); body != nil {
 					name := declName(node, src)
+					if spec.style == stubNelua {
+						_, name = nelualang.FunctionName(node, src)
+					}
 					switch opts.verdict(Decl{
 						Name:     name,
 						Kind:     kind,
@@ -761,6 +779,8 @@ func omitMarker(style stubStyle, name string) string {
 	switch style {
 	case stubPython, stubRuby, stubElixir:
 		prefix = "#"
+	case stubNelua:
+		prefix = "--"
 	}
 	if name == "" {
 		return prefix + " declaration omitted"
@@ -772,6 +792,10 @@ func renderStub(style stubStyle, body *sitter.Node, src []byte) (string, int) {
 	startRow := int(body.StartPoint().Row)
 	endRow := int(body.EndPoint().Row)
 	switch style {
+	case stubNelua:
+		// A block comment keeps the trailing end visible on one-line functions.
+		lines := max(endRow-startRow+1, 1)
+		return fmt.Sprintf("--[[ %d lines elided ]]", lines), lines
 	case stubBrace:
 		// {…} body: lines strictly between the opening and closing brace.
 		// Single-line body { foo } collapses to 1.

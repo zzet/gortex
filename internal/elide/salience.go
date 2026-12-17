@@ -267,6 +267,8 @@ func lineComment(lang string) string {
 	switch normalizeLang(lang) {
 	case "python", "ruby", "bash", "elixir":
 		return "#"
+	case "nelua":
+		return "--"
 	default:
 		return "//"
 	}
