@@ -4,19 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	maxConcurrentExpensiveAnalyses   = 1
 	analysisBusyRetryWithoutDeadline = 5 * time.Second
 )
 
 var (
-	errAnalysisBusy        = errors.New("expensive analysis already running")
-	errAnalysisWarmup      = errors.New("expensive analysis unavailable until daemon enrichment completes; retry after workspace readiness reaches a terminal phase (enrichment_complete or warmup_incomplete)")
-	expensiveAnalysisSlots = make(chan struct{}, maxConcurrentExpensiveAnalyses)
+	errAnalysisBusy   = errors.New("expensive analysis already running")
+	errAnalysisWarmup = errors.New("expensive analysis unavailable until daemon enrichment completes; retry after workspace readiness reaches a terminal phase (enrichment_complete or warmup_incomplete)")
+	runningAnalysis   atomic.Pointer[analysisHolder]
 )
 
 // expensiveAnalyzeKinds identifies operations that scan or materialize a
@@ -64,43 +63,34 @@ func (s *Server) acquireAnalyzeAdmission(ctx context.Context, kind string) (func
 	if s != nil && s.warmupSnapshot().enrichmentIncomplete() {
 		return nil, errAnalysisWarmup
 	}
-	select {
-	case expensiveAnalysisSlots <- struct{}{}:
-	default:
-		return nil, runningAnalysis.busyError()
+	holder := &analysisHolder{ctx: ctx, kind: kind, started: time.Now()}
+	for {
+		current := runningAnalysis.Load()
+		if current != nil && current.ctx.Err() == nil {
+			return nil, current.busyError()
+		}
+		// Cancellation callbacks can run after the next request arrives.
+		if runningAnalysis.CompareAndSwap(current, holder) {
+			break
+		}
 	}
-	runningAnalysis.record(ctx, kind)
-	release := sync.OnceFunc(func() { <-expensiveAnalysisSlots })
-	// A caller abandoned at its deadline frees the slot now; its bound reads stop on the same context.
+	release := func() { runningAnalysis.CompareAndSwap(holder, nil) }
 	stop := context.AfterFunc(ctx, release)
 	return func() { stop(); release() }, nil
 }
 
-// runningAnalysis describes the slot holder so a refused caller learns when to retry.
-var runningAnalysis analysisHolder
-
 type analysisHolder struct {
-	mu       sync.Mutex
-	kind     string
-	started  time.Time
-	deadline time.Time
-}
-
-func (h *analysisHolder) record(ctx context.Context, kind string) {
-	deadline, _ := ctx.Deadline()
-	h.mu.Lock()
-	h.kind, h.started, h.deadline = kind, time.Now(), deadline
-	h.mu.Unlock()
+	ctx     context.Context
+	kind    string
+	started time.Time
 }
 
 func (h *analysisHolder) busyError() error {
-	h.mu.Lock()
-	kind, started, deadline := h.kind, h.started, h.deadline
-	h.mu.Unlock()
+	deadline, _ := h.ctx.Deadline()
 	retry := analysisBusyRetryWithoutDeadline
 	if !deadline.IsZero() {
 		retry = max(time.Until(deadline), time.Second)
 	}
 	return fmt.Errorf("%w (%q, started %s ago); retry after %ds",
-		errAnalysisBusy, kind, time.Since(started).Round(time.Second), int((retry+time.Second-1)/time.Second))
+		errAnalysisBusy, h.kind, time.Since(h.started).Round(time.Second), int((retry+time.Second-1)/time.Second))
 }

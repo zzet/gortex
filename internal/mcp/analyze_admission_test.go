@@ -12,20 +12,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-func resetExpensiveAnalysisSlots(t *testing.T) {
-	t.Helper()
-	for {
-		select {
-		case <-expensiveAnalysisSlots:
-		default:
-			return
-		}
-	}
-}
-
 func TestAcquireAnalyzeAdmissionRejectsConcurrentExpensiveWork(t *testing.T) {
-	resetExpensiveAnalysisSlots(t)
-	t.Cleanup(func() { resetExpensiveAnalysisSlots(t) })
 
 	s := &Server{}
 	release, err := s.acquireAnalyzeAdmission(context.Background(), "dead_code")
@@ -40,8 +27,6 @@ func TestAcquireAnalyzeAdmissionRejectsConcurrentExpensiveWork(t *testing.T) {
 }
 
 func TestAcquireAnalyzeAdmissionDoesNotGateLightweightKinds(t *testing.T) {
-	resetExpensiveAnalysisSlots(t)
-	t.Cleanup(func() { resetExpensiveAnalysisSlots(t) })
 
 	s := &Server{}
 	release, err := s.acquireAnalyzeAdmission(context.Background(), "dead_code")
@@ -67,8 +52,6 @@ func TestAcquireAnalyzeAdmissionHonorsCancelledContext(t *testing.T) {
 }
 
 func TestAbandonedExpensiveAnalysisReleasesAdmission(t *testing.T) {
-	resetExpensiveAnalysisSlots(t)
-	t.Cleanup(func() { resetExpensiveAnalysisSlots(t) })
 
 	s := &Server{ToolCallTimeout: 50 * time.Millisecond}
 	scanFinished := make(chan struct{})
@@ -95,8 +78,6 @@ func TestAbandonedExpensiveAnalysisReleasesAdmission(t *testing.T) {
 }
 
 func TestAnalysisBusyReplyNamesARetryTime(t *testing.T) {
-	resetExpensiveAnalysisSlots(t)
-	t.Cleanup(func() { resetExpensiveAnalysisSlots(t) })
 
 	s := &Server{}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -133,8 +114,6 @@ func (s *cancellingScanStore) AllNodes() []*graph.Node {
 }
 
 func TestExpensiveAnalyzeBindsReadsAndRefusesACancelledScan(t *testing.T) {
-	resetExpensiveAnalysisSlots(t)
-	t.Cleanup(func() { resetExpensiveAnalysisSlots(t) })
 
 	srv, _ := setupTestServer(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -151,5 +130,29 @@ func TestExpensiveAnalyzeBindsReadsAndRefusesACancelledScan(t *testing.T) {
 	}
 	if !result.IsError || !strings.Contains(toolResultText(result), context.Canceled.Error()) {
 		t.Fatalf("result = %s; want a cancellation error, not a partial scan", toolResultText(result))
+	}
+}
+
+func TestCancelledHolderCannotReleaseSuccessor(t *testing.T) {
+	s := &Server{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first, err := s.acquireAnalyzeAdmission(ctx, "cycles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first()
+	cancel()
+	second, err := s.acquireAnalyzeAdmission(context.Background(), "wcc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second()
+	first()
+	if release, err := s.acquireAnalyzeAdmission(context.Background(), "cycles"); !errors.Is(err, errAnalysisBusy) {
+		if release != nil {
+			release()
+		}
+		t.Fatalf("late release lost the successor: %v", err)
 	}
 }
