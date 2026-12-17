@@ -383,10 +383,7 @@ func (s *Server) handleCheckGuards(ctx context.Context, req mcp.CallToolRequest)
 		return mcp.NewToolResultError("ids is required"), nil
 	}
 
-	ids := strings.Split(idsStr, ",")
-	for i := range ids {
-		ids[i] = strings.TrimSpace(ids[i])
-	}
+	ids := splitSymbolIDField(idsStr)
 
 	if !s.hasGuardRules(ids) && s.architecture.IsEmpty() {
 		// Honor compact here too. This branch used to return JSON regardless,
