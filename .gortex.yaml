@@ -8,7 +8,6 @@ index:
   exclude:
     - "vendor/**"
     - "node_modules/**"
-    - "**/*_test.go"
     - "dist/**"
     - "*.pb.go"
     - ".venv"
