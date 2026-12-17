@@ -118,8 +118,9 @@ func TierNode(kind graph.NodeKind, via graph.EdgeKind) bool {
 		(kind != graph.KindFile || via == graph.EdgeCalls)
 }
 
-// ReachableEdge excludes ownership and value movement before a row takes
-// a candidate slot, claims a representative, or extends the frontier.
+// ReachableEdge admits every symbol use and wiring such as imports. Both
+// live and indexed walks reject ownership and value movement before a row
+// takes a candidate slot, claims a representative, or extends the frontier.
 func ReachableEdge(k graph.EdgeKind) bool {
 	return k != graph.EdgeDefines && k != graph.EdgeMemberOf && k != graph.EdgeParamOf && !graph.IsDataflowKind(k)
 }

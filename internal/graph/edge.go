@@ -515,6 +515,16 @@ const (
 	EdgeCrossRepoMotivates EdgeKind = "cross_repo_motivates"
 )
 
+// IsDataflowKind identifies value movement, not a dependency of the
+// source on the destination. EdgeReturns is instead a type relationship.
+func IsDataflowKind(k EdgeKind) bool {
+	switch k {
+	case EdgeValueFlow, EdgeArgOf, EdgeReturnsTo:
+		return true
+	}
+	return false
+}
+
 // CrossRepoKindFor maps a base edge kind to its parallel cross-repo
 // variant. Only the call / type-hierarchy kinds named in M3 have a
 // variant; every other kind returns ok == false. The mapping is the
@@ -558,16 +568,6 @@ func BaseKindForCrossRepo(cr EdgeKind) (EdgeKind, bool) {
 // CrossRepoKindFor over every edge.
 func BaseKindsForCrossRepo() []EdgeKind {
 	return []EdgeKind{EdgeCalls, EdgeImplements, EdgeExtends, EdgeMotivates}
-}
-
-// IsDataflowKind identifies value movement, not a dependency of the
-// source on the destination. EdgeReturns is instead a type relationship.
-func IsDataflowKind(k EdgeKind) bool {
-	switch k {
-	case EdgeValueFlow, EdgeArgOf, EdgeReturnsTo:
-		return true
-	}
-	return false
 }
 
 type Edge struct {
