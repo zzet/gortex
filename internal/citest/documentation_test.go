@@ -2,10 +2,12 @@ package citest
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -60,6 +62,115 @@ func TestDocumentationOnlySelectionIsExplicitSealedAndValidated(t *testing.T) {
 	m.SHA256 = m.Seal()
 	if _, err := f.planner.Validate(t.Context(), m, target, m.Census[target]); err == nil {
 		t.Fatal("resealed empty selection without explicit approval accepted")
+	}
+}
+
+func TestAddedBenchmarkReadmeUnionsBothClosures(t *testing.T) {
+	f := newFixture(t)
+	f.pkg("bench/load", "func Value() int { return 42 }", "TestLoad")
+	f.pkg("client", "import \"example.org/fixture/bench/load\"\nfunc Value() int { return load.Value() }", "TestClient")
+	f.write("bench/load/fixture.txt", "unrelated\n")
+	f.write("bench/load/embed_test.go", "package load\nimport _ \"embed\"\n//go:embed *.txt\nvar fixture string\n")
+	f.base = f.commit()
+	goOnly := f.plan(f.change("leaf/value.go"))
+	requireAffected(t, goOnly)
+	f.write("bench/load/README.md", "new instructions\n")
+	f.write("docs/cli.md", "ordinary prose\n")
+	mixed := f.plan(f.commit())
+	requireAffected(t, mixed)
+	for _, target := range mixed.Targets {
+		want := append(slices.Clone(goOnly.Packages[target.Runner]), "example.org/fixture/bench/load", "example.org/fixture/client")
+		slices.Sort(want)
+		if got := mixed.Packages[target.Runner]; !slices.Equal(got, want) {
+			t.Fatalf("%s mixed closure = %v, want %v", target.Runner, got, want)
+		}
+	}
+}
+
+func TestBenchmarkReadmeUnsafeInputsStayFull(t *testing.T) {
+	const path = "bench/load/README.md"
+	for _, tc := range []struct{ name, reason string }{
+		{"embed", "embedded"}, {"test_embed", "embedded"}, {"external_race_embed", "embedded"},
+		{"missing_target", "consistent package owner"}, {"different_owner", "consistent package owner"},
+		{"nested_module", "consistent package owner"}, {"ancestor_package", "ancestor"},
+		{"invalid_utf8", "UTF-8"}, {"nul", "UTF-8"}, {"untracked_replacement", "tested merge"},
+		{"symlink", "tracked blob"}, {"executable", "tracked blob"}, {"rename", "fallback for R"},
+		{"schema", "bench/load/schema.json"}, {"dependency", "go.mod"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			if tc.name == "missing_target" {
+				f.write("bench/load/value_linux.go", "package load\n")
+			} else {
+				f.pkg("bench/load", "func Value() int { return 42 }", "TestLoad")
+			}
+			const embed = "import _ \"embed\"\n//go:embed README.md\nvar guide string\n"
+			switch tc.name {
+			case "embed":
+				f.write("bench/load/guide.go", "package load\n"+embed)
+			case "test_embed":
+				f.write("bench/load/guide_test.go", "package load\n"+embed)
+			case "external_race_embed":
+				f.write("bench/load/guide_test.go", "//go:build race\n\npackage load_test\n"+strings.Replace(embed, "README.md", "all:*.md", 1))
+			case "nested_module":
+				f.write("bench/load/go.mod", "module example.org/nested\n\ngo 1.22\n")
+			case "ancestor_package":
+				f.write("bench/ancestor.go", "package bench\n")
+			case "symlink":
+				f.git("config", "core.symlinks", "false")
+			}
+			// Add the symlink rather than changing file type: a T status would
+			// fall back before exercising the Git blob mode check.
+			if tc.name != "symlink" {
+				f.write(path, "original\n")
+			}
+			f.base = f.commit()
+			f.write(path, "updated\n")
+			switch tc.name {
+			case "different_owner":
+				// Simulate competing directory mappings in otherwise complete Go metadata.
+				f.planner.command = func(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
+					out, err := metadataCommand(ctx, dir, env, args...)
+					if args[0] == "go" && envValue(env, "GOOS") == "windows" {
+						out = bytes.ReplaceAll(out, []byte("example.org/fixture/bench/load"), []byte("example.org/fixture/bench/other"))
+					}
+					return out, err
+				}
+			case "invalid_utf8":
+				f.write(path, "invalid\xff\n")
+			case "nul":
+				f.write(path, "binary\x00text\n")
+			case "rename":
+				f.write(path, "original\n")
+				f.git("mv", path, "bench/load/guide.md")
+			case "schema":
+				f.write("bench/load/schema.json", "{}\n")
+			case "dependency":
+				f.write("go.mod", f.read("go.mod")+"\n")
+			}
+			f.git("add", "--all")
+			switch tc.name {
+			case "symlink":
+				blob := f.git("hash-object", "-w", "--no-filters", path)
+				f.git("update-index", "--cacheinfo", "120000,"+blob+","+path)
+			case "executable":
+				f.git("update-index", "--chmod=+x", path)
+			}
+			f.git("commit", "-qm", "change README")
+			event := f.pullRequestEvent(f.git("rev-parse", "HEAD"))
+			if tc.name == "untracked_replacement" {
+				f.git("rm", "--cached", path)
+				f.write(path, "untracked\n")
+			}
+			m, err := f.planner.Plan(t.Context(), event)
+			if err != nil || m.Mode != "full" || !m.Deep || m.EmptyOK || !strings.Contains(m.Reason, tc.reason) || len(m.Matrix.Include) != fullRows(t, m.MacOS.Selected) {
+				t.Fatalf("expected full fallback for %s: %+v %v", tc.name, m, err)
+			}
+			if tc.name != "schema" && tc.name != "dependency" && !strings.Contains(m.Reason, path) {
+				t.Fatalf("missing fallback path: %s", m.Reason)
+			}
+		})
 	}
 }
 
@@ -130,6 +241,9 @@ func TestDocumentationTrackedSymlinkModeIsNotOrdinaryEvenWithRegularCheckout(t *
 
 func TestDocumentationOverridesAndUnsafeStatusesRemainFull(t *testing.T) {
 	f := newFixture(t)
+	f.pkg("bench/load", "func Value() int { return 42 }", "TestLoad")
+	f.base = f.commit()
+	f.write("bench/load/README.md", "instructions\n")
 	f.write("docs/cli.md", "ordinary prose\n")
 	event := f.pullRequestEvent(f.commit())
 	for _, name := range []string{"main", "manual", "label", "override", "dependabot"} {
@@ -157,7 +271,14 @@ func TestDocumentationOverridesAndUnsafeStatusesRemainFull(t *testing.T) {
 			t.Fatalf("%s override ignored: %+v %v", name, m, err)
 		}
 	}
-	for _, change := range []Change{{"D", []string{"docs/cli.md"}}, {"R100", []string{"docs/cli.md", "docs/renamed.md"}}, {"A", []string{"docs/../README.md"}}, {"M", []string{"docs\\cli.md"}}} {
+	for _, change := range []Change{
+		{"D", []string{"docs/cli.md"}}, {"R100", []string{"docs/cli.md", "docs/renamed.md"}},
+		{"A", []string{"docs/../README.md"}}, {"M", []string{"docs\\cli.md"}},
+		{"D", []string{"bench/load/README.md"}}, {"C100", []string{"bench/perf/README.md", "bench/load/README.md"}},
+		{"M", []string{"bench/load/guide.md"}}, {"M", []string{"bench/load/readme.md"}},
+		{"A", []string{"bench/load/testdata/README.md"}}, {"A", []string{"bench/testdata/README.md"}},
+		{"A", []string{"bench/other/../load/README.md"}}, {"A", []string{"bench/unaudited/README.md"}},
+	} {
 		if ordinaryChange(change) == nil {
 			t.Fatalf("unsupported documentation status/path accepted: %+v", change)
 		}
@@ -166,17 +287,31 @@ func TestDocumentationOverridesAndUnsafeStatusesRemainFull(t *testing.T) {
 
 func TestDocumentationScopeRequiresPositiveEvidence(t *testing.T) {
 	f := newFixture(t)
+	f.pkg("cmd/gortex", "func Value() int { return 42 }", "TestCLI")
+	f.pkg("bench/load", "func Value() int { return 42 }", "TestLoad")
+	f.base = f.commit()
 	empty := f.plan(f.base)
 	requireAffected(t, empty)
 	if !empty.EmptyOK || empty.Scope != ScopeStandard {
 		t.Fatalf("empty comparison waived product jobs: %+v", empty)
 	}
-	for _, name := range []string{"docs/agents.md", "docs/skills.md"} {
+	for _, tc := range []struct{ name, owner string }{
+		{"docs/agents.md", "cmd/gortex"},
+		{"docs/skills.md", "cmd/gortex"},
+		{"bench/load/README.md", "bench/load"},
+	} {
 		f.git("reset", "--hard", f.base)
 		f.write("docs/cli.md", "ordinary prose\n")
-		f.write(name, "a document checked by the CLI\n")
-		if m := f.plan(f.commit()); m.Scope != ScopeStandard {
-			t.Fatalf("direct reader of %s ignored: %+v", name, m)
+		f.write(tc.name, "package input\n")
+		m := f.plan(f.commit())
+		requireAffected(t, m)
+		if m.Scope != ScopeStandard || m.EmptyOK {
+			t.Fatalf("%s waived product jobs: %+v", tc.name, m)
+		}
+		for _, target := range m.Targets {
+			if got := m.Packages[target.Runner]; !slices.Equal(got, []string{"example.org/fixture/" + tc.owner}) {
+				t.Errorf("%s on %s: selected %v, want only %s", tc.name, target.Runner, got, tc.owner)
+			}
 		}
 	}
 	f.git("reset", "--hard", f.base)

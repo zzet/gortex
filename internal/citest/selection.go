@@ -244,10 +244,17 @@ func ordinaryChange(c Change) error {
 type Graph struct {
 	Module        string
 	Census        map[string][]string
-	reverse       map[string]set
+	reverse       map[string]set // production imports, including dependencies of test helpers
+	testConsumers map[string]set // internal and external tests of root packages
 	owners        map[string]set
-	packageDirs   set
-	documentation set
+	packageDirs   map[string]packageDirectory
+	builds        int
+	documentation map[string]string // verified path to owning package; empty for unowned docs
+}
+
+type packageDirectory struct {
+	owner  string // empty if different import paths mapped to this directory
+	builds int
 }
 type goPackage struct {
 	ImportPath, Dir                                                                                                               string
@@ -256,6 +263,7 @@ type goPackage struct {
 	Error                                                                                                                         json.RawMessage
 	DepsErrors                                                                                                                    []json.RawMessage
 	Imports, TestImports, XTestImports, GoFiles, CgoFiles, TestGoFiles, XTestGoFiles, EmbedFiles, TestEmbedFiles, XTestEmbedFiles []string
+	TestEmbedPatterns, XTestEmbedPatterns                                                                                         []string
 }
 
 func decodePackages(text string) ([]goPackage, error) {
@@ -330,7 +338,11 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 	if module == "" || strings.Contains(module, "\n") {
 		return g, fmt.Errorf("ambiguous module identity")
 	}
-	g = Graph{Module: module, Census: map[string][]string{}, reverse: map[string]set{}, owners: map[string]set{}, packageDirs: set{}}
+	g = Graph{
+		Module: module, Census: map[string][]string{},
+		reverse: map[string]set{}, testConsumers: map[string]set{},
+		owners: map[string]set{}, packageDirs: map[string]packageDirectory{},
+	}
 	root, err := filepath.Abs(p.Root)
 	if err != nil {
 		return g, err
@@ -357,8 +369,11 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 			}
 			tests := set{}
 			for _, row := range rows {
-				for _, dep := range append(append([]string{}, row.TestImports...), row.XTestImports...) {
-					tests.add(dep)
+				for _, imports := range [][]string{row.TestImports, row.XTestImports} {
+					for _, dep := range imports {
+						tests.add(dep)
+						addEdge(g.testConsumers, dep, row.ImportPath)
+					}
 				}
 			}
 			depArgs := append(append([]string{}, listing...), "-deps", "-json", "./...")
@@ -376,6 +391,7 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 					addEdge(g.reverse, dep, row.ImportPath)
 				}
 			}
+			g.builds++
 			census := set{}
 			for _, row := range rows {
 				if row.Module == nil || !row.Module.Main || census.has(row.ImportPath) {
@@ -390,7 +406,15 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 				if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 					return g, fmt.Errorf("package outside checkout")
 				}
-				g.packageDirs.add(filepath.ToSlash(relative))
+				key := filepath.ToSlash(relative)
+				pkg := g.packageDirs[key]
+				if pkg.builds == 0 {
+					pkg.owner = row.ImportPath
+				} else if pkg.owner != row.ImportPath {
+					pkg.owner = ""
+				}
+				pkg.builds++
+				g.packageDirs[key] = pkg
 				own := func(files []string, owner string) {
 					for _, file := range files {
 						addEdge(g.owners, filepath.ToSlash(filepath.Join(relative, file)), owner)
@@ -399,14 +423,14 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 				own(row.EmbedFiles, "<embed>")
 				own(row.TestEmbedFiles, "<embed>")
 				own(row.XTestEmbedFiles, "<embed>")
+				if row.testEmbedsReadme() {
+					own([]string{"README.md"}, "<embed>")
+				}
 				own(row.GoFiles, row.ImportPath)
 				own(row.CgoFiles, row.ImportPath)
 				own(row.CgoFiles, "<cgo>")
 				own(row.TestGoFiles, row.ImportPath)
 				own(row.XTestGoFiles, row.ImportPath)
-				for _, dep := range append(append([]string{}, row.TestImports...), row.XTestImports...) {
-					addEdge(g.reverse, dep, row.ImportPath)
-				}
 			}
 			current := census.sorted()
 			if previous != nil && !slices.Equal(previous, current) {
@@ -421,16 +445,35 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 
 var specialDirective = regexp.MustCompile(`(?m)^//(?:go:generate|go:embed| Code generated.*DO NOT EDIT)`)
 
-func (g Graph) Select(root string, changes []Change) ([]string, error) {
+// Match the files read by TestDocsAdapterCountMatchesRegistry and
+// TestDoctorProbesEveryAdapterThatExposesInspect. The root README already
+// requires full testing. The doctor scan visits one directory per adapter.
+func cliAuditInput(name string) bool {
+	switch name {
+	case "docs/agents.md", "docs/skills.md":
+		return true
+	}
+	rel, ok := strings.CutPrefix(name, "internal/agents/")
+	return ok && strings.Count(rel, "/") == 1 && strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, "_test.go")
+}
+
+func (g Graph) Select(root string, changes []Change) (map[string][]string, error) {
 	selected := set{}
+	var cliInput string
 	for _, change := range changes {
 		if err := ordinaryChange(change); err != nil {
 			return nil, err
 		}
 		path := change.Paths[0]
+		if cliInput == "" && cliAuditInput(path) {
+			cliInput = path
+		}
 		if ordinaryDocumentationPath(path) {
 			if err := g.validateDocumentation(root, path); err != nil {
 				return nil, err
+			}
+			if owner := g.documentation[path]; owner != "" {
+				selected.add(owner)
 			}
 			continue
 		}
@@ -449,18 +492,61 @@ func (g Graph) Select(root string, changes []Change) ([]string, error) {
 			selected.add(name)
 		}
 	}
-	pending := selected.sorted()
-	for len(pending) > 0 {
-		node := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-		for dependent := range g.reverse[node] {
-			if !selected.has(dependent) {
-				selected.add(dependent)
-				pending = append(pending, dependent)
+	// Finish production propagation before adding test consumers. A package
+	// reached both ways must still propagate to its own importers.
+	production := make([]string, 0, len(selected))
+	for name := range selected {
+		production = append(production, name)
+	}
+	for i := 0; i < len(production); i++ {
+		for importer := range g.reverse[production[i]] {
+			if !selected.has(importer) {
+				selected.add(importer)
+				production = append(production, importer)
 			}
 		}
 	}
-	return selected.sorted(), nil
+	for _, name := range production {
+		for consumer := range g.testConsumers[name] {
+			selected.add(consumer)
+		}
+	}
+	// Repository-wide source audits can lose coverage at a test boundary.
+	// The CLI reads specific files directly, even on a docs-only change.
+	var sourceAudits []string
+	if len(selected) > len(production) {
+		sourceAudits = []string{g.Module + "/internal/graph", g.Module + "/internal/daemon"}
+	}
+	var cliAudit string
+	if cliInput != "" {
+		cliAudit = g.Module + cliPackageSuffix
+	}
+	byTarget := make(map[string][]string, len(g.Census))
+	for target, names := range g.Census {
+		if cliAudit != "" {
+			if _, ok := slices.BinarySearch(names, cliAudit); !ok {
+				return nil, fmt.Errorf("missing CLI audit package on %s for %s", target, cliInput)
+			}
+		}
+		// With Go changes, an audit on an otherwise empty target could
+		// mask the rescue of packages that only build on macOS.
+		includeAudits := (len(sourceAudits) > 0 || cliAudit != "") && (len(selected) == 0 || slices.ContainsFunc(names, selected.has))
+		if includeAudits {
+			for _, pkg := range sourceAudits {
+				if _, ok := slices.BinarySearch(names, pkg); !ok {
+					return nil, fmt.Errorf("missing source audit package %s on %s", pkg, target)
+				}
+			}
+		}
+		out := []string{}
+		for _, name := range names {
+			if selected.has(name) || includeAudits && (name == cliAudit || slices.Contains(sourceAudits, name)) {
+				out = append(out, name)
+			}
+		}
+		byTarget[target] = out
+	}
+	return byTarget, nil
 }
 func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 	policy, err := LoadPolicy()
@@ -503,31 +589,33 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 			var g Graph
 			g, err = p.Discover(ctx)
 			if err == nil {
-				g.documentation, err = p.documentationInputs(ctx, event.Head, changes)
+				g.documentation, err = p.documentationInputs(ctx, event.Head, changes, g)
 			}
 			if err == nil {
-				var selected []string
+				var selected map[string][]string
 				selected, err = g.Select(p.Root, changes)
 				if err == nil {
 					m.Toolchain, err = p.exec(ctx, p.Env, "go", "env", "GOVERSION")
 					if err == nil {
 						m.Mode = "affected"
-						m.EmptyOK = len(selected) == 0
 						m.Module = g.Module
 						m.Census = g.Census
-						m.Packages = map[string][]string{}
-						sel := newSet(selected)
-						for target, names := range g.Census {
-							out := []string{}
-							for _, name := range names {
-								if sel.has(name) {
-									out = append(out, name)
-								}
+						m.Packages = selected
+						m.EmptyOK = true
+						for _, names := range selected {
+							if len(names) != 0 {
+								m.EmptyOK = false
+								break
 							}
-							m.Packages[target] = out
 						}
 						m.Matrix = policy.SelectedMatrix(m.Module, m.Packages)
-						m.Reason = "changed packages and transitive reverse test/import dependents"
+						m.Reason = "changed packages, transitive production importers, their test consumers and applicable source audits"
+						for _, change := range changes {
+							name := change.Paths[0]
+							if owner := g.documentation[name]; owner != "" {
+								m.Reason += fmt.Sprintf("; %s owned by %s", name, owner)
+							}
+						}
 						if m.EmptyOK {
 							verifiedDocs = g.onlyProductIndependentDocs(changes)
 							m.Reason = "explicit empty package selection; standard CI checks still required"
