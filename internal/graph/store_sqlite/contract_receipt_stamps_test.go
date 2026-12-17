@@ -727,9 +727,27 @@ func TestMigrateSchemaAddsContractBoundaryUnacceptedIndex(t *testing.T) {
 		require.NoError(t, setUserVersion(db, previous))
 	})
 
-	migrated, err := Open(path)
+	var sawStarted, sawFinished bool
+	var indexPresentBeforeStep bool
+	migrated, err := Open(path, WithMigrationObserver(func(p MigrationProgress) {
+		if p.Version != contractBoundaryUnacceptedIndexSchemaVersion {
+			return
+		}
+		switch p.Phase {
+		case MigrationStarted:
+			sawStarted = true
+			ro, roErr := sql.Open("sqlite", sqliteDSN(path, "mode=ro"))
+			require.NoError(t, roErr)
+			indexPresentBeforeStep = indexNames(t, ro)["contract_boundary_receipt_unaccepted"]
+			_ = ro.Close()
+		case MigrationFinished:
+			sawFinished = true
+		}
+	}))
 	require.NoError(t, err)
-	defer migrated.Close()
+	require.True(t, sawStarted, "expected v%d MigrationStarted event", contractBoundaryUnacceptedIndexSchemaVersion)
+	require.True(t, sawFinished, "expected v%d MigrationFinished event", contractBoundaryUnacceptedIndexSchemaVersion)
+	require.False(t, indexPresentBeforeStep, "index must not be built by schemaSQL before v%d runs", contractBoundaryUnacceptedIndexSchemaVersion)
 	require.False(t, migrated.NeedsRebuild())
 	version, err := readUserVersion(migrated.db)
 	require.NoError(t, err)
@@ -744,4 +762,34 @@ func TestMigrateSchemaAddsContractBoundaryUnacceptedIndex(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.True(t, got.Accepted)
+	require.NoError(t, migrated.Close())
+
+	// Reopen check: no migration events fire and the index + receipts remain intact.
+	var reopenedEvents int
+	reopened, err := Open(path, WithMigrationObserver(func(MigrationProgress) {
+		reopenedEvents++
+	}))
+	require.NoError(t, err)
+	defer reopened.Close()
+	require.Zero(t, reopenedEvents)
+	require.True(t, indexNames(t, reopened.db)["contract_boundary_receipt_unaccepted"])
+
+	paths, err = reopened.UnacceptedContractBoundaryReceiptPathsContext(t.Context(), "repo", "")
+	require.NoError(t, err)
+	require.Equal(t, []string{unaccepted.FilePath}, paths)
+}
+
+func TestRebuildStoreCreatesContractBoundaryUnacceptedIndex(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rebuild.sqlite")
+	withRawDB(t, path, func(db *sql.DB) {
+		_, err := db.Exec(`CREATE TABLE nodes (id TEXT PRIMARY KEY)`)
+		require.NoError(t, err)
+		require.NoError(t, setUserVersion(db, 2))
+	})
+
+	rebuilt, err := Open(path, WithRebuild())
+	require.NoError(t, err)
+	defer rebuilt.Close()
+	require.True(t, rebuilt.wiped)
+	require.True(t, indexNames(t, rebuilt.db)["contract_boundary_receipt_unaccepted"])
 }

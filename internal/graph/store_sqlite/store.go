@@ -981,6 +981,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// An existing nodes/edges schema may already contain derived topology and
 	// must take the conservative rebuild path even when its current row count is
 	// zero; absence of both tables is the only safe fresh-store proof.
+	freshStore := false
 	if stored == 0 && plan.wipe && !isMemoryPath(path) {
 		existing, probeErr := hasGraphStoreTables(db)
 		if probeErr != nil {
@@ -989,6 +990,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		}
 		if !existing {
 			plan = schemaPlan{stamp: true}
+			freshStore = true
 		}
 	}
 	didWipe := false
@@ -1097,6 +1099,22 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	if err := createSidecarIndexes(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite sidecar index: %w", err)
+	}
+	if (freshStore || didWipe) && current >= contractBoundaryUnacceptedIndexSchemaVersion {
+		tx, err := db.Begin()
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite contract boundary index tx: %w", err)
+		}
+		if err := createContractBoundaryUnacceptedIndex(tx); err != nil {
+			_ = tx.Rollback()
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite contract boundary unaccepted index: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite contract boundary index commit: %w", err)
+		}
 	}
 	// Only a fully known transition whose every step explicitly preserves
 	// analysis can retain the active generation (e.g. the additive v41 index).
