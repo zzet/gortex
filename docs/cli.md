@@ -167,6 +167,8 @@ gortex init --no-skills                 # skip community-routing generation
 gortex init --skills-min-size 5 --skills-max 10   # tune the generator
 gortex init --hooks-only                # (re)install repo-local hooks only, skip everything else
 gortex init --no-hooks                  # full init but skip hook installation
+gortex init --team                      # enable the Claude Code plugin for the whole team: marketplace and plugin
+                                        # in the committed .claude/settings.json (see installation.md)
 gortex init --dry-run-intake --json     # inspect admitted/skipped corpus buckets; no parsing/storage/writes,
                                         # no raw paths or file contents in the report
 gortex init --lsp-build-trust project   # turn build-running language servers on for this repository

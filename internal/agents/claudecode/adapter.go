@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -139,11 +140,32 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 		return res, nil
 	}
 
+	// --team enables the plugin in the project's shared settings first, so
+	// the rest of this run already leaves the plugin's parts to it (#971).
+	teamPending := false
+	if env.TeamPlugin {
+		teamAction, notes, err := enableTeamPlugin(w, filepath.Join(env.Root, ".claude", "settings.json"), opts)
+		if err != nil {
+			return res, err
+		}
+		res.Files = append(res.Files, teamAction)
+		res.Warnings = append(res.Warnings, notes...)
+		teamPending = opts.DryRun && teamAction.Action != agents.ActionSkip
+	}
+
 	// An enabled gortex plugin already gives Claude Code the MCP server, the
 	// hooks, the skills and the sub-agents, so write only what a plugin cannot
 	// ship: the permission rule, the instruction blocks and the generated
 	// skills (#962).
 	plugin := enabledGortexPlugin(env.Home, env.Root)
+	if plugin == "" && teamPending {
+		// A dry run has not written the entry yet. It will enable the plugin
+		// unless the local settings, which come first, name it too.
+		local, _ := readSettings(filepath.Join(env.Root, ".claude", "settings.local.json"))["enabledPlugins"].(map[string]any)
+		if _, decided := local[teamPluginID]; !decided {
+			plugin = teamPluginID
+		}
+	}
 	if plugin != "" {
 		logf(w, "[gortex init] the %s Claude Code plugin is enabled; leaving the MCP server and hooks to it", plugin)
 		env.InstallHooks = false
@@ -716,6 +738,100 @@ func enabledGortexPlugin(home, projectRoot string) string {
 		}
 	}
 	return plugin
+}
+
+// teamPluginID is the plugin `gortex init --team` enables, and
+// teamMarketplaceRepo the GitHub repository its marketplace is published to.
+const (
+	teamPluginID        = pluginName + "@" + marketplaceName
+	teamMarketplaceRepo = "gortexhq/claude-plugin"
+)
+
+// enableTeamPlugin adds the gortex marketplace and its enabled plugin to the
+// project's shared settings, which Claude Code applies for everyone who
+// trusts the repository (#971). It only adds what is missing: a gortex
+// marketplace entry the file already has stays as it is, and with the plugin
+// turned off there, or a gortex plugin of another marketplace turned on,
+// nothing is added, since two enabled copies would load side by side. notes
+// says what was left alone. Settings the entries cannot be merged into are
+// left unchanged and returned as an error, where MergeJSON would replace a
+// file it cannot parse.
+func enableTeamPlugin(w io.Writer, settingsPath string, opts agents.ApplyOpts) (action agents.FileAction, notes []string, err error) {
+	if data, readErr := os.ReadFile(settingsPath); readErr == nil && strings.TrimSpace(string(data)) != "" {
+		if jsonErr := json.Unmarshal(data, &map[string]any{}); jsonErr != nil {
+			return action, nil, fmt.Errorf("--team: %s is not a JSON object (%v); it was left unchanged, fix it and run again", settingsPath, jsonErr)
+		}
+	}
+	market := map[string]any{
+		"source":     map[string]any{"source": "github", "repo": teamMarketplaceRepo},
+		"autoUpdate": true,
+	}
+	action, err = agents.MergeJSON(w, settingsPath, func(settings map[string]any, _ bool) (bool, error) {
+		// Claude Code ignores the alias once a file has both spellings.
+		marketsKey := "extraKnownMarketplaces"
+		if settings[marketsKey] == nil && settings["additionalMarketplaces"] != nil {
+			marketsKey = "additionalMarketplaces"
+		}
+		plugins, _ := settings["enabledPlugins"].(map[string]any)
+		markets, _ := settings[marketsKey].(map[string]any)
+		if (plugins == nil && settings["enabledPlugins"] != nil) || (markets == nil && settings[marketsKey] != nil) {
+			return false, fmt.Errorf("--team: enabledPlugins or %s in %s is not an object; the file was left unchanged, fix it and run again", marketsKey, settingsPath)
+		}
+
+		other := ""
+		for id, on := range plugins {
+			if id != teamPluginID && strings.HasPrefix(id, pluginName+"@") && on == true && (other == "" || id < other) {
+				other = id
+			}
+		}
+		switch on, set := plugins[teamPluginID]; {
+		case on == true:
+		case set:
+			notes = append(notes, fmt.Sprintf("%s sets %s to %v, so --team left the plugin off; set it to true there to enable it for the team", settingsPath, teamPluginID, on))
+			return false, nil
+		case other != "":
+			notes = append(notes, fmt.Sprintf("%s already enables %s, so --team did not add %s next to it; turn that one off there first to use the published plugin", settingsPath, other, teamPluginID))
+			return false, nil
+		}
+
+		changed := false
+		if markets == nil {
+			markets = map[string]any{}
+			settings[marketsKey] = markets
+		}
+		have, ownMarket := markets[marketplaceName]
+		if !ownMarket {
+			markets[marketplaceName] = market
+			changed = true
+		}
+		if plugins == nil {
+			plugins = map[string]any{}
+			settings["enabledPlugins"] = plugins
+		}
+		if plugins[teamPluginID] != true {
+			plugins[teamPluginID] = true
+			changed = true
+		}
+		// Said once, by the run that enables the plugin from the team's entry.
+		if changed && ownMarket && !reflect.DeepEqual(have, market) {
+			notes = append(notes, fmt.Sprintf("%s already has a %s marketplace entry of its own, which --team left as it is; the plugin and its updates come from that entry", settingsPath, marketplaceName))
+		}
+		return changed, nil
+	}, opts)
+	if err == nil && action.Action == agents.ActionSkip && len(notes) > 0 {
+		action.Reason = "existing gortex entries kept"
+	}
+	return action, notes, err
+}
+
+// TeamPluginEnabled returns the ID of the plugin `gortex init --team` enables
+// when projectRoot's shared settings enable it, or "".
+func TeamPluginEnabled(projectRoot string) string {
+	plugins, _ := readSettings(filepath.Join(projectRoot, ".claude", "settings.json"))["enabledPlugins"].(map[string]any)
+	if on, _ := plugins[teamPluginID].(bool); on {
+		return teamPluginID
+	}
+	return ""
 }
 
 // mcpToolPrefix is the prefix of Gortex's MCP tool names: Claude Code puts
