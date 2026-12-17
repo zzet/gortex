@@ -214,14 +214,14 @@ func (s *Server) handleSimulateChain(ctx context.Context, req mcp.CallToolReques
 
 	if keep {
 		sessID, keepErr := s.persistSimulationOverlay(ctx, sim)
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if keepErr != nil {
-			result["keep_error"] = keepErr.Error()
-		} else if sessID != "" {
+		if sessID != "" {
+			// The snapshot is committed. A late cancellation must not hide it.
 			result["kept"] = true
 			result["overlay_session_id"] = sessID
+		} else if err := ctx.Err(); err != nil {
+			return nil, err
+		} else if keepErr != nil {
+			result["keep_error"] = keepErr.Error()
 		}
 	}
 
@@ -1588,19 +1588,14 @@ func (s *Server) persistSimulationOverlay(ctx context.Context, sim *simulation) 
 	if sessID == "" {
 		return "", nil
 	}
-	// Idempotent register; matches handleOverlayPush's implicit-
-	// register fallback.
+	var registerWorkspace *string
 	if !s.overlays.Has(sessID) {
 		workspace, _, _ := s.sessionScope(ctx)
-		if err := s.overlays.RegisterWithID(sessID, workspace); err != nil {
-			return "", err
-		}
+		registerWorkspace = &workspace
 	}
 	final := sim.snapshots[len(sim.snapshots)-1]
-	for _, f := range final {
-		if err := s.overlays.Push(sessID, f, nil); err != nil {
-			return sessID, err
-		}
+	if err := s.overlays.PromoteSnapshot(ctx, sessID, final, registerWorkspace); err != nil {
+		return "", err
 	}
 	s.overlayCacheInvalidate(sessID)
 	return sessID, nil
