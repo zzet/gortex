@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
@@ -28,20 +27,6 @@ func benchmarkReadmeDir(name string) string {
 	return ""
 }
 
-// Without -test, go list reports test embed patterns but not their resolved
-// files. Only a direct match can embed this README: packages in any ancestor
-// directory already disqualify it. Treat invalid patterns as uncertain.
-func (p *goPackage) testEmbedsReadme() bool {
-	for _, patterns := range [][]string{p.TestEmbedPatterns, p.XTestEmbedPatterns} {
-		for _, pattern := range patterns {
-			if match, err := path.Match(strings.TrimPrefix(pattern, "all:"), "README.md"); err != nil || match {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func ordinaryDocumentationPath(name string) bool {
 	if benchmarkReadmeDir(name) != "" {
 		return true
@@ -60,6 +45,19 @@ func ordinaryDocumentationPath(name string) bool {
 // Git's mode remains authoritative on platforms checking out tracked symlinks
 // as ordinary files. Literal pathspecs and the exact returned name prevent a
 // wildcard-shaped name from qualifying some other checkout entry.
+func (p *Planner) checkTrackedBlob(ctx context.Context, head, name string) error {
+	out, err := p.exec(ctx, p.Env, "git", "--literal-pathspecs", "ls-tree", "-z", head, "--", name)
+	if err != nil {
+		return err
+	}
+	header, exact := strings.CutSuffix(out, "\t"+name+"\x00")
+	fields := strings.Fields(header)
+	if !exact || len(fields) != 3 || fields[0] != "100644" || fields[1] != "blob" || !commitSHA.MatchString(fields[2]) {
+		return fmt.Errorf("input is not an ordinary tracked blob: %s", name)
+	}
+	return nil
+}
+
 func (p *Planner) documentationInputs(ctx context.Context, head string, changes []Change, g Graph) (map[string]string, error) {
 	verified := map[string]string{}
 	for _, change := range changes {
@@ -67,14 +65,8 @@ func (p *Planner) documentationInputs(ctx context.Context, head string, changes 
 		if !ordinaryDocumentationPath(name) {
 			continue
 		}
-		out, err := p.exec(ctx, p.Env, "git", "--literal-pathspecs", "ls-tree", "-z", head, "--", name)
-		if err != nil {
+		if err := p.checkTrackedBlob(ctx, head, name); err != nil {
 			return nil, err
-		}
-		header, exact := strings.CutSuffix(out, "\t"+name+"\x00")
-		fields := strings.Fields(header)
-		if !exact || len(fields) != 3 || fields[0] != "100644" || fields[1] != "blob" || !commitSHA.MatchString(fields[2]) {
-			return nil, fmt.Errorf("documentation is not an ordinary tracked blob: %s", name)
 		}
 		// The path in the tested merge and the file validated below must
 		// describe the same input, not a dirty or untracked replacement.
@@ -112,7 +104,7 @@ func (g Graph) onlyProductIndependentDocs(changes []Change) bool {
 // including the containing directory of ordinary docs, must be unowned.
 func (g Graph) validateDocumentation(root, name string) error {
 	owner, verified := g.documentation[name]
-	if !verified || g.packageDirs == nil || len(g.owners[name]) != 0 {
+	if _, owned := g.owners[name]; !verified || g.packageDirs == nil || owned || g.embeddedByTest(name) {
 		return fmt.Errorf("documentation has unknown, embedded or build input ownership: %s", name)
 	}
 	root, err := filepath.Abs(root)

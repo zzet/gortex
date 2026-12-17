@@ -100,12 +100,13 @@ func TestAffectedBenchChangeSelectsTheBenchHarness(t *testing.T) {
 	if mixed.Deep || mixed.EmptyOK || !reflect.DeepEqual(mixed.Packages, goOnly.Packages) || !slices.Equal(mixed.Matrix.Include, goOnly.Matrix.Include) {
 		t.Fatalf("README changed the Go selection: Go=%+v mixed=%+v", goOnly, mixed)
 	}
-	if len(mixed.Matrix.Include) != 2 {
+	if len(mixed.Matrix.Include) != 4 {
 		t.Fatalf("unexpected bench jobs: %v", mixed.Matrix.Include)
 	}
 	for _, target := range []string{"ubuntu-24.04", "windows-latest"} {
-		if !slices.Equal(mixed.Packages[target], []string{"example.org/fixture/bench/load"}) || !slices.Contains(mixed.Matrix.Include, MatrixRow{target, restCLIBenchPartition}) {
-			t.Fatalf("%s should run only the bench harness: %+v", target, mixed)
+		want := []string{"example.org/fixture/bench/load", "example.org/fixture/internal/graph"}
+		if !slices.Equal(mixed.Packages[target], want) || !slices.Contains(mixed.Matrix.Include, MatrixRow{target, restCLIBenchPartition}) || !slices.Contains(mixed.Matrix.Include, MatrixRow{target, "rest"}) {
+			t.Fatalf("%s should run the bench harness and schema audit: %+v", target, mixed)
 		}
 	}
 	if !strings.Contains(mixed.Summary(), "bench/load/README.md owned by example.org/fixture/bench/load") {

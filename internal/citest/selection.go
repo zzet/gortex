@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -241,12 +242,20 @@ func ordinaryChange(c Change) error {
 	return nil
 }
 
+// A zero input marks an embedded, cgo or inconsistently classified file.
+type goInput struct {
+	owner    string
+	testOnly bool
+}
+
 type Graph struct {
 	Module        string
 	Census        map[string][]string
 	reverse       map[string]set // production imports, including dependencies of test helpers
 	testConsumers map[string]set // internal and external tests of root packages
-	owners        map[string]set
+	owners        map[string]goInput
+	testEmbeds    map[string]set
+	trackedTests  set
 	packageDirs   map[string]packageDirectory
 	builds        int
 	documentation map[string]string // verified path to owning package; empty for unowned docs
@@ -341,7 +350,7 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 	g = Graph{
 		Module: module, Census: map[string][]string{},
 		reverse: map[string]set{}, testConsumers: map[string]set{},
-		owners: map[string]set{}, packageDirs: map[string]packageDirectory{},
+		owners: map[string]goInput{}, testEmbeds: map[string]set{}, packageDirs: map[string]packageDirectory{},
 	}
 	root, err := filepath.Abs(p.Root)
 	if err != nil {
@@ -415,22 +424,29 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 				}
 				pkg.builds++
 				g.packageDirs[key] = pkg
-				own := func(files []string, owner string) {
+				own := func(files []string, input goInput) {
 					for _, file := range files {
-						addEdge(g.owners, filepath.ToSlash(filepath.Join(relative, file)), owner)
+						name := path.Join(key, filepath.ToSlash(file))
+						if prior, ok := g.owners[name]; ok && prior != input {
+							g.owners[name] = goInput{}
+						} else {
+							g.owners[name] = input
+						}
 					}
 				}
-				own(row.EmbedFiles, "<embed>")
-				own(row.TestEmbedFiles, "<embed>")
-				own(row.XTestEmbedFiles, "<embed>")
-				if row.testEmbedsReadme() {
-					own([]string{"README.md"}, "<embed>")
+				own(row.EmbedFiles, goInput{})
+				own(row.TestEmbedFiles, goInput{})
+				own(row.XTestEmbedFiles, goInput{})
+				own(row.CgoFiles, goInput{})
+				own(row.GoFiles, goInput{owner: row.ImportPath})
+				test := goInput{owner: row.ImportPath, testOnly: true}
+				own(row.TestGoFiles, test)
+				own(row.XTestGoFiles, test)
+				for _, patterns := range [][]string{row.TestEmbedPatterns, row.XTestEmbedPatterns} {
+					for _, pattern := range patterns {
+						addEdge(g.testEmbeds, key, strings.TrimPrefix(pattern, "all:"))
+					}
 				}
-				own(row.GoFiles, row.ImportPath)
-				own(row.CgoFiles, row.ImportPath)
-				own(row.CgoFiles, "<cgo>")
-				own(row.TestGoFiles, row.ImportPath)
-				own(row.XTestGoFiles, row.ImportPath)
 			}
 			current := census.sorted()
 			if previous != nil && !slices.Equal(previous, current) {
@@ -445,6 +461,29 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 
 var specialDirective = regexp.MustCompile(`(?m)^//(?:go:generate|go:embed| Code generated.*DO NOT EDIT)`)
 
+// Without -test, go list reports test embed patterns but may omit the
+// resolved files. A pattern can match the file or a directory containing it.
+func (g Graph) embeddedByTest(name string) bool {
+	for dir, patterns := range g.testEmbeds {
+		rel := name
+		if dir != "." {
+			var ok bool
+			rel, ok = strings.CutPrefix(name, dir+"/")
+			if !ok {
+				continue
+			}
+		}
+		for ; rel != "."; rel = path.Dir(rel) {
+			for pattern := range patterns {
+				if match, err := path.Match(pattern, rel); err != nil || match {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // Match the files read by TestDocsAdapterCountMatchesRegistry and
 // TestDoctorProbesEveryAdapterThatExposesInspect. The root README already
 // requires full testing. The doctor scan visits one directory per adapter.
@@ -458,7 +497,8 @@ func cliAuditInput(name string) bool {
 }
 
 func (g Graph) Select(root string, changes []Change) (map[string][]string, error) {
-	selected := set{}
+	selected, tests := set{}, set{}
+	hasGoInput := false
 	var cliInput string
 	for _, change := range changes {
 		if err := ordinaryChange(change); err != nil {
@@ -477,19 +517,29 @@ func (g Graph) Select(root string, changes []Change) (map[string][]string, error
 			}
 			continue
 		}
-		owners := g.owners[path]
-		if len(owners) == 0 || owners.has("<cgo>") || owners.has("<embed>") {
-			return nil, fmt.Errorf("unmapped, unsupported build-tag, embedded, or cgo input: %s", path)
+		hasGoInput = true
+		input := g.owners[path]
+		if input.owner == "" || input.testOnly != strings.HasSuffix(path, "_test.go") || g.embeddedByTest(path) {
+			return nil, fmt.Errorf("unmapped, inconsistent, unsupported build-tag, embedded, or cgo input: %s", path)
 		}
-		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(path)))
+		file := filepath.Join(root, filepath.FromSlash(path))
+		if input.testOnly {
+			info, err := os.Lstat(file)
+			if err != nil || !info.Mode().IsRegular() || !g.trackedTests.has(path) {
+				return nil, fmt.Errorf("test input is not a regular tracked file: %s", path)
+			}
+		}
+		data, err := os.ReadFile(file)
 		if err != nil {
 			return nil, err
 		}
 		if !utf8.Valid(data) || specialDirective.Match(data) {
 			return nil, fmt.Errorf("generated, embedded or invalid UTF-8 input: %s", path)
 		}
-		for name := range owners {
-			selected.add(name)
+		if input.testOnly {
+			tests.add(input.owner)
+		} else {
+			selected.add(input.owner)
 		}
 	}
 	// Finish production propagation before adding test consumers. A package
@@ -511,11 +561,16 @@ func (g Graph) Select(root string, changes []Change) (map[string][]string, error
 			selected.add(consumer)
 		}
 	}
-	// Repository-wide source audits can lose coverage at a test boundary.
-	// The CLI reads specific files directly, even on a docs-only change.
+	// TestSchemaParityAudit scans all Go files, including tests in packages
+	// with no importers. The daemon log audit only applies at a test boundary.
 	var sourceAudits []string
 	if len(selected) > len(production) {
 		sourceAudits = []string{g.Module + "/internal/graph", g.Module + "/internal/daemon"}
+	} else if hasGoInput {
+		sourceAudits = []string{g.Module + "/internal/graph"}
+	}
+	for owner := range tests {
+		selected.add(owner)
 	}
 	var cliAudit string
 	if cliInput != "" {
@@ -542,12 +597,32 @@ func (g Graph) Select(root string, changes []Change) (map[string][]string, error
 		for _, name := range names {
 			if selected.has(name) || includeAudits && (name == cliAudit || slices.Contains(sourceAudits, name)) {
 				out = append(out, name)
+				delete(tests, name)
 			}
 		}
 		byTarget[target] = out
 	}
+	if len(tests) != 0 {
+		return nil, fmt.Errorf("test owner missing from package census: %s", tests.sorted()[0])
+	}
 	return byTarget, nil
 }
+
+func (p *Planner) trackedTestInputs(ctx context.Context, head string, changes []Change) (set, error) {
+	verified := set{}
+	for _, change := range changes {
+		name := change.Paths[0]
+		if !strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		if err := p.checkTrackedBlob(ctx, head, name); err != nil {
+			return nil, err
+		}
+		verified.add(name)
+	}
+	return verified, nil
+}
+
 func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 	policy, err := LoadPolicy()
 	if err != nil {
@@ -592,6 +667,9 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 				g.documentation, err = p.documentationInputs(ctx, event.Head, changes, g)
 			}
 			if err == nil {
+				g.trackedTests, err = p.trackedTestInputs(ctx, event.Head, changes)
+			}
+			if err == nil {
 				var selected map[string][]string
 				selected, err = g.Select(p.Root, changes)
 				if err == nil {
@@ -609,7 +687,7 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 							}
 						}
 						m.Matrix = policy.SelectedMatrix(m.Module, m.Packages)
-						m.Reason = "changed packages, transitive production importers, their test consumers and applicable source audits"
+						m.Reason = "production changes, their importers and test consumers, test-only owners and applicable source audits"
 						for _, change := range changes {
 							name := change.Paths[0]
 							if owner := g.documentation[name]; owner != "" {
