@@ -971,3 +971,61 @@ func TestDetectChangesDeadlineOrdering(t *testing.T) {
 		t.Fatalf("want wait %v < answer_by %v < budget %v", detectChangesWait, detectChangesAnswerBy, detectChangesBudget)
 	}
 }
+
+// sessionOrphanFixture is a session that edited api.go, beside orphans in
+// files it did not touch.
+func sessionOrphanFixture(t *testing.T, session string) int {
+	t.Helper()
+	withSessionDir(t)
+	saveSessionState(session, sessionState{
+		WrittenPaths: []string{filepath.Join(repoFixtureRoot, "internal", "api.go")},
+	})
+	changes := mustJSON(t, map[string]any{
+		"changed_files":   []string{"internal/api.go", "internal/sibling.go"},
+		"changed_symbols": []map[string]string{{"id": "gortex/internal/api.go::Serve", "name": "Serve", "kind": "function"}},
+		"risk":            "LOW", "repo": "gortex", "repo_root": repoFixtureRoot,
+	})
+	srv := newFakeServer(map[string]string{
+		"detect_changes": string(changes),
+		"contracts": "matched: 0 pairs\norphan providers: 4\n" +
+			"  [gortex] http::GET::/api/mine gortex/internal/api.go:12\n" +
+			"  [gortex] http::GET::/api/sibling gortex/internal/sibling.go:3\n" +
+			"  [gortex] http::GET::/api/nested gortex/cmd/internal/api.go:7\n" +
+			"  [other] http::GET::/api/other other/internal/api.go:12\n" +
+			"orphan consumers: 1\n" +
+			"  [gortex] env::UNRELATED gortex/config.go:9\n",
+	})
+	t.Cleanup(srv.Close)
+	return portFromURL(t, srv.URL)
+}
+
+func requireOnlySessionOrphans(t *testing.T, briefing string) {
+	t.Helper()
+	if !strings.Contains(briefing, "orphan providers: 1\n") || !strings.Contains(briefing, "/api/mine") {
+		t.Errorf("the orphan in the session's own file must be reported:\n%s", briefing)
+	}
+	for _, foreign := range []string{"/api/sibling", "/api/nested", "/api/other", "env::UNRELATED", "orphan consumers"} {
+		if strings.Contains(briefing, foreign) {
+			t.Errorf("%q is outside the session's files:\n%s", foreign, briefing)
+		}
+	}
+}
+
+func TestPostTaskBriefing_ContractOrphansScopedToSessionFiles(t *testing.T) {
+	port := sessionOrphanFixture(t, "orphans-a")
+	report := buildPostTaskReport(port, sessionScope{SessionID: "orphans-a", CWD: repoFixtureRoot})
+	requireOnlySessionOrphans(t, report.Contracts)
+}
+
+func TestMutationBriefing_ContractOrphansScopedToSessionFiles(t *testing.T) {
+	port := sessionOrphanFixture(t, "orphans-b")
+	requireOnlySessionOrphans(t, buildMutationBriefing(port, sessionScope{SessionID: "orphans-b", CWD: repoFixtureRoot}))
+}
+
+func TestPostTaskBriefing_ContractSectionOmittedWhenSessionFilesHaveNoOrphans(t *testing.T) {
+	port := sessionOrphanFixture(t, "orphans-c")
+	attr := attribution{Attributed: true, OwnedFiles: []string{"internal/untouched.go"}}
+	if got := renderContractMismatches(port, attr, "gortex"); got != "" {
+		t.Errorf("expected no contract section, got:\n%s", got)
+	}
+}
