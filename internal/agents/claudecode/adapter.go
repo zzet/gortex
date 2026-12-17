@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -68,9 +69,12 @@ func (a *Adapter) Plan(env agents.Env) (*agents.Plan, error) {
 		// curated Gortex tool-usage skills both belong here: they're
 		// codebase-agnostic, so duplicating them into every repo is
 		// wasted disk and drift risk.
-		p.Files = append(p.Files, agents.FileAction{Path: userClaudeJSONPath(env.Home), Action: agents.ActionWouldMerge, Keys: []string{"mcpServers"}})
+		plugin := enabledGortexPlugin(env.Home, "")
+		if plugin == "" {
+			p.Files = append(p.Files, agents.FileAction{Path: userClaudeJSONPath(env.Home), Action: agents.ActionWouldMerge, Keys: []string{"mcpServers"}})
+		}
 		settingsKeys := []string{"permissions"}
-		if env.InstallHooks {
+		if env.InstallHooks && plugin == "" {
 			settingsKeys = append(settingsKeys, "hooks")
 		}
 		p.Files = append(p.Files, agents.FileAction{Path: userSettingsPath(env.Home), Action: agents.ActionWouldMerge, Keys: settingsKeys})
@@ -78,7 +82,7 @@ func (a *Adapter) Plan(env agents.Env) (*agents.Plan, error) {
 			p.Files = append(p.Files, agents.FileAction{Path: userClaudeMdPath(env.Home), Action: agents.ActionWouldMerge, Keys: []string{"gortex-rules-block"}})
 		}
 		configDir := userClaudeConfigDir(env.Home)
-		if configDir != "" {
+		if configDir != "" && plugin == "" {
 			for name := range GlobalSkills {
 				p.Files = append(p.Files, agents.FileAction{Path: filepath.Join(configDir, "skills", name, "SKILL.md"), Action: agents.ActionWouldCreate})
 			}
@@ -97,9 +101,12 @@ func (a *Adapter) Plan(env agents.Env) (*agents.Plan, error) {
 	// (installed by `gortex install`). Community routing is canonical
 	// in AGENTS.md; CLAUDE.md imports it and retains only --analyze
 	// content in its marker-guarded block.
-	p.Files = append(p.Files, agents.FileAction{Path: filepath.Join(env.Root, ".mcp.json"), Action: agents.ActionWouldCreate, Keys: []string{"mcpServers"}})
+	plugin := enabledGortexPlugin(env.Home, env.Root)
+	if plugin == "" {
+		p.Files = append(p.Files, agents.FileAction{Path: filepath.Join(env.Root, ".mcp.json"), Action: agents.ActionWouldCreate, Keys: []string{"mcpServers"}})
+	}
 	p.Files = append(p.Files, agents.FileAction{Path: filepath.Join(env.Root, ".claude", "settings.json"), Action: agents.ActionWouldMerge, Keys: []string{"permissions"}})
-	if env.InstallHooks {
+	if env.InstallHooks && plugin == "" {
 		p.Files = append(p.Files, agents.FileAction{Path: filepath.Join(env.Root, ".claude", "settings.local.json"), Action: agents.ActionWouldMerge, Keys: []string{"hooks"}})
 	}
 	if env.SkillsRouting != "" {
@@ -132,6 +139,17 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 		return res, nil
 	}
 
+	// An enabled gortex plugin already gives Claude Code the MCP server, the
+	// hooks, the skills and the sub-agents, so write only what a plugin cannot
+	// ship: the permission rule, the instruction blocks and the generated
+	// skills (#962).
+	plugin := enabledGortexPlugin(env.Home, env.Root)
+	if plugin != "" {
+		logf(w, "[gortex init] the %s Claude Code plugin is enabled; leaving the MCP server and hooks to it", plugin)
+		env.InstallHooks = false
+		res.Warnings = append(res.Warnings, pluginDuplicatesWarnings(env.Home, env.Root)...)
+	}
+
 	// 1. Project .mcp.json — create if absent, skip otherwise.
 	//
 	// If gortex is already registered at user scope (~/.claude.json), a
@@ -142,7 +160,9 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	// --force. (A pre-existing .mcp.json is left in place — we never
 	// delete it — but we warn so the user can resolve the duplication.)
 	mcpPath := filepath.Join(env.Root, ".mcp.json")
-	if !opts.Force && env.Home != "" && userScopeGortexRegistered(env.Home) && !pathExists(mcpPath) {
+	if plugin != "" {
+		res.Files = append(res.Files, agents.FileAction{Path: mcpPath, Action: agents.ActionSkip, Reason: "provided by the " + plugin + " plugin"})
+	} else if !opts.Force && env.Home != "" && userScopeGortexRegistered(env.Home) && !pathExists(mcpPath) {
 		logWarn(w, "gortex is already registered at user scope (%s); skipping project .mcp.json to avoid a Claude Code \"conflicting scopes\" warning. Re-run with --force to write it anyway (e.g. for teammates without a global install).", userClaudeJSONPath(env.Home))
 		res.Files = append(res.Files, agents.FileAction{Path: mcpPath, Action: agents.ActionSkip, Reason: "gortex already registered at user scope"})
 	} else {
@@ -157,7 +177,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	}
 
 	// 2. MCP permissions in .claude/settings.json — merge, not create.
-	permAction, err := installPermissions(w, filepath.Join(env.Root, ".claude", "settings.json"), opts)
+	permAction, err := installPermissions(w, filepath.Join(env.Root, ".claude", "settings.json"), mcpToolPrefix(plugin), opts)
 	if err != nil {
 		logWarn(w, "could not install permissions: %v", err)
 	}
@@ -174,7 +194,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 			res.Warnings = append(res.Warnings, stopWarn)
 		}
 		res.Files = append(res.Files, hookAction)
-	} else {
+	} else if plugin == "" {
 		logf(w, "[gortex init] skipping hook installation (--no-hooks)")
 	}
 
@@ -238,19 +258,35 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 		return fmt.Errorf("global mode requires a resolved home directory")
 	}
 
+	// An enabled gortex plugin already gives Claude Code the MCP server, the
+	// hooks, the skills and the sub-agents, so write only what a plugin cannot
+	// ship: the permission rule and the CLAUDE.md block (#962). Only the user
+	// settings count: a plugin enabled for one project leaves the others
+	// needing this setup.
+	plugin := enabledGortexPlugin(env.Home, "")
+	if plugin != "" {
+		logf(w, "[gortex install] the %s Claude Code plugin is enabled; leaving the MCP server, hooks, skills, slash commands and sub-agents to it", plugin)
+		env.InstallHooks = false
+		res.Warnings = append(res.Warnings, pluginDuplicatesWarnings(env.Home, "")...)
+	}
+
 	// 1. ~/.claude.json — MCP stanza pointing at `gortex mcp`.
 	mcpPath := userClaudeJSONPath(env.Home)
-	action, err := upsertGlobalMCPConfig(w, mcpPath, opts)
-	if err != nil {
-		return fmt.Errorf("global MCP config: %w", err)
+	if plugin != "" {
+		res.Files = append(res.Files, agents.FileAction{Path: mcpPath, Action: agents.ActionSkip, Reason: "provided by the " + plugin + " plugin"})
+	} else {
+		action, err := upsertGlobalMCPConfig(w, mcpPath, opts)
+		if err != nil {
+			return fmt.Errorf("global MCP config: %w", err)
+		}
+		res.Files = append(res.Files, action)
 	}
-	res.Files = append(res.Files, action)
 
 	// 2. ~/.claude/settings.json — user-level MCP permission allowlist.
 	// Mirrors the project-mode call so `mcp__gortex__*` is auto-allowed
 	// machine-wide; without this every Gortex tool call shows an
 	// approval prompt until the user adds the rule by hand.
-	permAction, err := installPermissions(w, userSettingsPath(env.Home), opts)
+	permAction, err := installPermissions(w, userSettingsPath(env.Home), mcpToolPrefix(plugin), opts)
 	if err != nil {
 		logWarn(w, "could not install global permissions: %v", err)
 	}
@@ -321,6 +357,12 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 			mdAction.Keys = []string{"gortex-rules-block"}
 		}
 		res.Files = append(res.Files, mdAction)
+	}
+
+	// The plugin ships the skills, which are also its slash commands, and
+	// the sub-agents.
+	if plugin != "" {
+		return nil
 	}
 
 	// 3. ~/.claude/skills/gortex-*/SKILL.md — curated tool-usage
@@ -491,9 +533,9 @@ func removeGlobalMCPConfig(w io.Writer, path string, opts agents.ApplyOpts) (age
 	}, opts)
 }
 
-// removeGlobalPermissions drops the mcp__gortex__* entry from
-// permissions.allow, pruning the allow list / permissions map when
-// removal leaves them empty. User-added allow entries survive.
+// removeGlobalPermissions drops the mcp__gortex__* and plugin-scoped
+// entries from permissions.allow, pruning the allow list / permissions map
+// when removal leaves them empty. User-added allow entries survive.
 func removeGlobalPermissions(w io.Writer, settingsPath string, opts agents.ApplyOpts) (agents.FileAction, error) {
 	return agents.MergeJSON(w, settingsPath, func(settings map[string]any, _ bool) (bool, error) {
 		perms, ok := settings["permissions"].(map[string]any)
@@ -507,7 +549,7 @@ func removeGlobalPermissions(w io.Writer, settingsPath string, opts agents.Apply
 		kept := make([]any, 0, len(allow))
 		removedAny := false
 		for _, entry := range allow {
-			if s, ok := entry.(string); ok && strings.Contains(s, "mcp__gortex__") {
+			if s, ok := entry.(string); ok && (strings.Contains(s, userMCPToolPrefix) || strings.HasPrefix(s, pluginMCPToolPrefix)) {
 				removedAny = true
 				continue
 			}
@@ -605,34 +647,164 @@ func fileContains(path, needle string) bool {
 }
 
 // settingsHaveGortex reports whether a settings file carries something
-// RemoveGlobal would strip: an mcp__gortex__ permission or a Gortex hook
+// RemoveGlobal would strip: a Gortex MCP permission or a Gortex hook
 // entry. User-owned entries that merely mention gortex do not count.
 func settingsHaveGortex(path string) bool {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return false
-	}
-	var settings map[string]any
-	if json.Unmarshal(data, &settings) != nil {
-		return false
-	}
+	settings := readSettings(path)
 	if perms, ok := settings["permissions"].(map[string]any); ok {
 		if allow, ok := perms["allow"].([]any); ok {
 			for _, entry := range allow {
-				if s, ok := entry.(string); ok && strings.Contains(s, "mcp__gortex__") {
+				if s, ok := entry.(string); ok && (strings.Contains(s, userMCPToolPrefix) || strings.HasPrefix(s, pluginMCPToolPrefix)) {
 					return true
 				}
 			}
 		}
 	}
-	if hooks, ok := settings["hooks"].(map[string]any); ok {
-		for event := range hooks {
-			if hasGortexHookEntry(hooks, event) {
-				return true
-			}
+	return settingsHaveGortexHooks(settings)
+}
+
+func settingsHaveGortexHooks(settings map[string]any) bool {
+	hooks, _ := settings["hooks"].(map[string]any)
+	for event := range hooks {
+		if hasGortexHookEntry(hooks, event) {
+			return true
 		}
 	}
 	return false
+}
+
+// readSettings returns the top-level object of a JSON settings file, or nil
+// when the file is missing or malformed.
+func readSettings(path string) map[string]any {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var settings map[string]any
+	if json.Unmarshal(data, &settings) != nil {
+		return nil
+	}
+	return settings
+}
+
+// enabledGortexPlugin returns the ID of the gortex@<marketplace> plugin
+// Claude Code has enabled, or "". Claude Code merges enabledPlugins with the
+// project's local settings first, then its shared settings, then the user
+// settings, so the first file that names a plugin decides it. An empty
+// projectRoot reads the user settings alone.
+func enabledGortexPlugin(home, projectRoot string) string {
+	var paths []string
+	if projectRoot != "" {
+		paths = append(paths, filepath.Join(projectRoot, ".claude", "settings.local.json"), filepath.Join(projectRoot, ".claude", "settings.json"))
+	}
+	if home != "" {
+		paths = append(paths, userSettingsPath(home))
+	}
+	enabled := map[string]bool{}
+	for _, path := range paths {
+		plugins, _ := readSettings(path)["enabledPlugins"].(map[string]any)
+		for id, value := range plugins {
+			if _, decided := enabled[id]; !decided && strings.HasPrefix(id, pluginName+"@") {
+				enabled[id], _ = value.(bool)
+			}
+		}
+	}
+	plugin := ""
+	for id, on := range enabled {
+		if on && (plugin == "" || id < plugin) {
+			plugin = id
+		}
+	}
+	return plugin
+}
+
+// mcpToolPrefix is the prefix of Gortex's MCP tool names: Claude Code puts
+// a plugin's tools under the plugin's name.
+func mcpToolPrefix(plugin string) string {
+	if plugin != "" {
+		return pluginMCPToolPrefix
+	}
+	return userMCPToolPrefix
+}
+
+// PluginDuplicates returns the ID of the enabled gortex plugin and the files
+// in which `gortex install` or `gortex init` registered what that plugin
+// also provides, so Claude Code loads both copies (#962). An empty
+// projectRoot checks the user-level setup alone.
+func PluginDuplicates(home, projectRoot string) (plugin string, paths []string) {
+	if home == "" {
+		return "", nil
+	}
+	plugin = enabledGortexPlugin(home, projectRoot)
+	if plugin == "" {
+		return "", nil
+	}
+	if userScopeGortexRegistered(home) {
+		paths = append(paths, userClaudeJSONPath(home))
+	}
+	if settingsHaveGortexHooks(readSettings(userSettingsPath(home))) {
+		paths = append(paths, userSettingsPath(home))
+	}
+	configDir := userClaudeConfigDir(home)
+	for dir, names := range map[string]map[string]string{"skills": GlobalSkills, "commands": SlashCommands, "agents": SubAgents} {
+		for name := range names {
+			if pathExists(filepath.Join(configDir, dir, name)) {
+				paths = append(paths, filepath.Join(configDir, dir))
+				break
+			}
+		}
+	}
+	if projectRoot != "" {
+		if mcpConfigHasGortex(filepath.Join(projectRoot, ".mcp.json")) {
+			paths = append(paths, filepath.Join(projectRoot, ".mcp.json"))
+		}
+		if local := filepath.Join(projectRoot, ".claude", "settings.local.json"); settingsHaveGortexHooks(readSettings(local)) {
+			paths = append(paths, local)
+		}
+	}
+	sort.Strings(paths)
+	return plugin, paths
+}
+
+// PluginDuplicatesRemedy says how to keep one copy of what PluginDuplicates
+// listed. `gortex install` reads only the user settings, so for a plugin
+// enabled in a project alone it would write the user-level copy again.
+func PluginDuplicatesRemedy(home, projectRoot, plugin string, paths []string) string {
+	userLevel := false
+	var projectFiles []string
+	for _, p := range paths {
+		rel, err := filepath.Rel(projectRoot, p)
+		if projectRoot != "" && err == nil && (rel == ".mcp.json" || rel == filepath.Join(".claude", "settings.local.json")) {
+			projectFiles = append(projectFiles, rel)
+		} else {
+			userLevel = true
+		}
+	}
+	remedy := fmt.Sprintf("keep one: `claude plugin disable %s`, or keep the plugin and ", plugin)
+	var steps []string
+	if enabledGortexPlugin(home, "") == "" {
+		remedy = fmt.Sprintf("the plugin is enabled for this project only, so keep one here: `claude plugin disable %s --scope local`, or keep the plugin and ", plugin)
+		if userLevel {
+			steps = append(steps, "remove the user-level setup with `gortex uninstall --global`, which affects every project")
+		}
+	} else if userLevel {
+		steps = append(steps, "run `gortex uninstall --global` then `gortex install`, which leaves the plugin's parts to it")
+	}
+	if len(projectFiles) > 0 {
+		steps = append(steps, "remove Gortex's entries from this project's "+strings.Join(projectFiles, " and ")+" by hand")
+	}
+	return remedy + strings.Join(steps, ", and ")
+}
+
+// pluginDuplicatesWarnings reports what an earlier run registered next to the
+// plugin: install and init skip those files but never remove them.
+func pluginDuplicatesWarnings(home, projectRoot string) []string {
+	plugin, paths := PluginDuplicates(home, projectRoot)
+	if len(paths) == 0 {
+		return nil
+	}
+	return []string{fmt.Sprintf("an earlier setup still registers Gortex in %s next to the %s plugin, so Claude Code loads it twice; %s",
+		strings.Join(paths, ", "), plugin, PluginDuplicatesRemedy(home, projectRoot, plugin, paths))}
 }
 
 func pathExists(path string) bool {
@@ -694,10 +866,10 @@ func hasProjectAgentsImport(content string) bool {
 }
 
 // installPermissions merges an {"permissions": {"allow":
-// ["mcp__gortex__*"]}} stanza into settings.json. Preserves any
-// user-added entries; short-circuits when a gortex rule is already
-// present.
-func installPermissions(w io.Writer, settingsPath string, opts agents.ApplyOpts) (agents.FileAction, error) {
+// ["mcp__gortex__*"]}} stanza into settings.json, with toolPrefix naming
+// the tools. Preserves any user-added entries; short-circuits when a
+// gortex rule is already present.
+func installPermissions(w io.Writer, settingsPath, toolPrefix string, opts agents.ApplyOpts) (agents.FileAction, error) {
 	return agents.MergeJSON(w, settingsPath, func(settings map[string]any, _ bool) (bool, error) {
 		if _, ok := settings["permissions"]; !ok {
 			settings["permissions"] = make(map[string]any)
@@ -711,7 +883,7 @@ func installPermissions(w io.Writer, settingsPath string, opts agents.ApplyOpts)
 		hasPreCompactWildcard := false
 		for _, entry := range allow {
 			s, ok := entry.(string)
-			if !ok || !strings.HasPrefix(s, "mcp__gortex__") {
+			if !ok || !strings.HasPrefix(s, toolPrefix) {
 				continue
 			}
 			hasGortexRule = true
@@ -738,7 +910,7 @@ func installPermissions(w io.Writer, settingsPath string, opts agents.ApplyOpts)
 			}
 		}
 		for _, tool := range agents.CompactMCPAutoApproveTools() {
-			permission := "mcp__gortex__" + tool
+			permission := toolPrefix + tool
 			if !seen[permission] {
 				allow = append(allow, permission)
 			}
@@ -765,6 +937,17 @@ func installPermissions(w io.Writer, settingsPath string, opts agents.ApplyOpts)
 // skill: Claude Code lists commands next to skills, so a pruned skill whose
 // command stayed behind would still show up in the model's skill list.
 func SyncGlobalSkills(w io.Writer, home string, allowed []string, opts agents.ApplyOpts) ([]agents.FileAction, error) {
+	// An enabled gortex plugin ships the skills: keep and prune the ones
+	// already here as before, but add none (#962).
+	if enabledGortexPlugin(home, "") != "" {
+		present := []string{}
+		for id := range GlobalSkills {
+			if (allowed == nil || slices.Contains(allowed, id)) && pathExists(filepath.Join(userClaudeConfigDir(home), "skills", id)) {
+				present = append(present, id)
+			}
+		}
+		allowed = present
+	}
 	// The two steps are independent: a failed skill write must not leave
 	// the otherwise writable command files out of date, so run both and
 	// report their errors separately.
@@ -961,19 +1144,12 @@ func upsertGlobalMCPConfig(w io.Writer, path string, opts agents.ApplyOpts) (age
 // file is treated as "not registered" — we only suppress the project
 // write on positive evidence of a user-scope entry.
 func userScopeGortexRegistered(home string) bool {
-	data, err := os.ReadFile(userClaudeJSONPath(home))
-	if err != nil {
-		return false
-	}
-	var root map[string]any
-	if err := json.Unmarshal(data, &root); err != nil {
-		return false
-	}
-	servers, ok := root["mcpServers"].(map[string]any)
-	if !ok {
-		return false
-	}
-	_, ok = servers["gortex"]
+	return mcpConfigHasGortex(userClaudeJSONPath(home))
+}
+
+func mcpConfigHasGortex(path string) bool {
+	servers, _ := readSettings(path)["mcpServers"].(map[string]any)
+	_, ok := servers["gortex"]
 	return ok
 }
 

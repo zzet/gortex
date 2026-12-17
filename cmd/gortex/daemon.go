@@ -284,6 +284,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	killpoint.ArmFromEnv(logger)
 	refreshInstructionProfilesOnStart(profiles.DefaultDir(), canonicalVersion(), logger, gc != nil && gc.Agents.AutoRefreshEnabled())
 	refreshAgentFilesOnStart(logger)
+	logPreviousDaemonState(logger)
 	startupReporter := newDaemonStartupReporter(logger)
 	defer startupReporter.Stop()
 
@@ -1249,11 +1250,7 @@ func spawnDetachedDaemonFor(childArgs []string, automatic bool) error {
 		_ = logFile.Close()
 		return fmt.Errorf("spawn daemon: %w", err)
 	}
-	// Don't block on the child — it's detached and inherits the log
-	// file handle. Reap it in a background goroutine so a crash during
-	// startup surfaces on `exited` instead of stalling the poll loop.
-	exited := make(chan error, 1)
-	go func() { exited <- child.Wait() }()
+	exited := watchDetachedDaemon(child, logFile, automatic)
 
 	emitDaemonStartBanner(os.Stderr)
 	sp := newDaemonSpawnSpinner(os.Stderr)
