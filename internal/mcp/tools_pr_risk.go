@@ -92,9 +92,11 @@ func prRiskPriorities(result analysis.PRRiskResult) []map[string]any {
 }
 
 func applyPRRiskStatus(payload map[string]any, result *analysis.PRRiskResult) {
+	payload["total_affected"] = result.TotalAffected
 	payload["incomplete"] = result.Incomplete
 	if result.UnverifiedParameterType {
 		payload["unverified_parameter_type"] = true
+		payload["inferred_count"] = result.InferredCount
 	}
 }
 
@@ -108,7 +110,6 @@ func prRiskPayload(result analysis.PRRiskResult, changedSymbols int) map[string]
 		"score":             result.Score,
 		"risk":              string(result.Risk),
 		"review_priorities": prRiskPriorities(result),
-		"total_affected":    result.TotalAffected,
 		"uncovered_symbols": result.UncoveredSymbols,
 		"community_span":    result.CommunitySpan,
 		"security_hits":     hits,

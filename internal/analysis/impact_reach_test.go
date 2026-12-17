@@ -33,9 +33,9 @@ func impactTestReader(t *testing.T, path string, g *graph.Graph, seeds []string)
 	case "published":
 		reach.BuildIndex(g)
 		for _, id := range seeds {
-			_, _, _, hit, truncated := reach.LookupCached(g, id)
+			_, _, _, hit, status := reach.LookupCached(g, id)
 			require.True(t, hit, "missing record for %s", id)
-			require.False(t, truncated)
+			require.False(t, status.Truncated)
 		}
 	case "filtered":
 		return &hidingImpactReader{Reader: g, store: g}
@@ -315,8 +315,8 @@ func benchmarkImpactPath(b *testing.B, path string) {
 			switch path {
 			case "published":
 				reach.BuildIndex(g)
-				_, _, _, hit, truncated := reach.LookupCached(g, "sink")
-				if !hit || truncated {
+				_, _, _, hit, status := reach.LookupCached(g, "sink")
+				if !hit || status.Truncated {
 					b.Fatal("published record unavailable")
 				}
 			case "live":

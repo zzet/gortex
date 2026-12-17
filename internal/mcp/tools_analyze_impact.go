@@ -83,32 +83,43 @@ type impactRow struct {
 	Community  float64 `json:"community"`
 
 	// Raw inputs behind the axes, for explainability.
-	PageRank        float64 `json:"pagerank"`
-	ReachCount      int     `json:"reach_count"`
-	ReachLowerBound bool    `json:"reach_lower_bound,omitempty"`
-	Cyclomatic      int     `json:"cyclomatic"`
-	CoChangeFiles   int     `json:"co_change_files"`
-	CommunitySpan   int     `json:"community_span"`
-	FanIn           int     `json:"fan_in"`
+	PageRank                float64 `json:"pagerank"`
+	ReachCount              int     `json:"reach_count"`
+	ReachLowerBound         bool    `json:"reach_lower_bound,omitempty"`
+	InferredCount           int     `json:"inferred_count,omitempty"`
+	UnverifiedParameterType bool    `json:"unverified_parameter_type,omitempty"`
+	Cyclomatic              int     `json:"cyclomatic"`
+	CoChangeFiles           int     `json:"co_change_files"`
+	CommunitySpan           int     `json:"community_span"`
+	FanIn                   int     `json:"fan_in"`
 
 	// Depth and Target are populated only for a target-scoped call:
 	// Target marks the symbol the caller asked about, Depth is the
 	// row's distance from it (1..3 dependent tiers). The repo-wide
 	// ranking has no target to measure from and omits both.
-	Depth  int  `json:"depth,omitempty"`
-	Target bool `json:"target,omitempty"`
+	Depth                 int    `json:"depth,omitempty"`
+	Target                bool   `json:"target,omitempty"`
+	ConfidenceLabel       string `json:"confidence_label,omitempty"`
+	InferredParameterType bool   `json:"inferred_parameter_type,omitempty"`
+}
+
+type impactTargetMember struct {
+	depth                 int
+	confidenceLabel       string
+	inferredParameterType bool
 }
 
 // impactTargetScope is the dependency closure behind a target-scoped
 // impact call: the seeds the caller named plus every transitive
 // dependent the graph knows about, keyed by BFS depth.
 type impactTargetScope struct {
-	Symbol  string         // resolved target.symbol, when a symbol was named
-	File    string         // target.file, when a file was named
-	Seeds   []string       // depth-0 symbols — always scored
-	Depth   map[string]int // closure member -> 0 (seed) .. 3
-	ByDepth map[int]int    // depth -> dependent count
-	Total   int            // dependents only, i.e. depth >= 1
+	Symbol        string   // resolved target.symbol, when a symbol was named
+	File          string   // target.file, when a file was named
+	Seeds         []string // depth-0 symbols — always scored
+	Members       map[string]impactTargetMember
+	ByDepth       map[int]int // depth -> dependent count
+	Total         int         // dependents only, i.e. depth >= 1
+	InferredCount int         // included in Total, never scored
 
 	// Keep the closure's reasons even when the selected reader cannot
 	// serve a published reach record for the ranking.
@@ -135,14 +146,6 @@ const zeroDependentsCaveat = "zero observed dependents is not proof of zero impa
 // is asked through change(impact) or analyze(impact).
 const impactClosureTimeout = 3 * time.Second
 
-func (t *impactTargetScope) isSeed(id string) bool {
-	if t == nil {
-		return false
-	}
-	depth, ok := t.Depth[id]
-	return ok && depth == 0
-}
-
 // label names the target for the compact and GCX headers.
 func (t *impactTargetScope) label() string {
 	switch {
@@ -163,8 +166,11 @@ func (t *impactTargetScope) summary() map[string]any {
 		return nil
 	}
 	out := map[string]any{
-		"seeds":      t.Seeds,
-		"dependents": t.Total,
+		"seeds":          t.Seeds,
+		"dependents":     t.Total,
+		"inferred_count": t.InferredCount,
+		"complete":       !t.Issues.incomplete(),
+		"truncated":      t.Issues&diffImpactTruncated != 0,
 		"dependents_by_depth": map[string]int{
 			"1": t.ByDepth[1], "2": t.ByDepth[2], "3": t.ByDepth[3],
 		},
@@ -176,10 +182,7 @@ func (t *impactTargetScope) summary() map[string]any {
 		out["file"] = t.File
 	}
 	t.Issues.applyLowerBound(out)
-	if t.Issues != 0 {
-		out["complete"] = false
-		out["truncated"] = t.Issues&diffImpactTruncated != 0
-	} else if t.Total == 0 {
+	if t.Total == 0 && !t.Issues.incomplete() {
 		out["zero_dependents_caveat"] = zeroDependentsCaveat
 	}
 	return out
@@ -191,6 +194,9 @@ func (t *impactTargetScope) compactSummary() string {
 	}
 	line := fmt.Sprintf("target %s  dependents=%d (d1=%d d2=%d d3=%d)",
 		t.label(), t.Total, t.ByDepth[1], t.ByDepth[2], t.ByDepth[3])
+	if t.InferredCount > 0 {
+		line += fmt.Sprintf("  inferred_count=%d", t.InferredCount)
+	}
 	switch {
 	case t.Issues != 0:
 		line += "  " + t.Issues.detail()
@@ -228,7 +234,7 @@ func (s *Server) resolveImpactTarget(ctx context.Context, symbol, file string) (
 	}
 
 	reader := s.readerFor(ctx)
-	scope := &impactTargetScope{Depth: map[string]int{}, ByDepth: map[int]int{}}
+	scope := &impactTargetScope{Members: make(map[string]impactTargetMember)}
 	if symbol != "" {
 		canonical, ambiguous := s.resolveFacadeSymbolShorthand(ctx, symbol)
 		if len(ambiguous) > 0 {
@@ -269,7 +275,7 @@ func (s *Server) resolveImpactTarget(ctx context.Context, symbol, file string) (
 		}
 	}
 	for _, id := range scope.Seeds {
-		scope.Depth[id] = 0
+		scope.Members[id] = impactTargetMember{}
 	}
 
 	// The closure comes from the analyzer the pre-edit safety gate
@@ -280,17 +286,15 @@ func (s *Server) resolveImpactTarget(ctx context.Context, symbol, file string) (
 	communities, processes := s.tryImpactAnalysisSnapshots()
 	if result := analysis.AnalyzeImpactContext(closureCtx, reader, scope.Seeds, communities, processes); result != nil {
 		scope.Issues = impactResultIssues(result)
-		for depth := 1; depth <= 3; depth++ {
-			for _, entry := range result.ByDepth[depth] {
-				if entry.ID == "" {
-					continue
+		scope.Total = result.TotalAffected
+		scope.InferredCount = result.InferredCount
+		scope.ByDepth = byDepthCounts(result.ByDepth)
+		for depth, tier := range result.ByDepth {
+			for _, entry := range tier {
+				scope.Members[entry.ID] = impactTargetMember{
+					depth: depth, confidenceLabel: entry.ConfidenceLabel,
+					inferredParameterType: entry.InferredParameterType,
 				}
-				if _, seen := scope.Depth[entry.ID]; seen {
-					continue
-				}
-				scope.Depth[entry.ID] = depth
-				scope.ByDepth[depth]++
-				scope.Total++
 			}
 		}
 	}
@@ -303,7 +307,8 @@ func (s *Server) resolveImpactTarget(ctx context.Context, symbol, file string) (
 // Target — target:{symbol} (or target:{file}) switches the call from
 // the repo-wide ranking to that symbol's blast radius: the target
 // itself at depth 0 plus its transitive dependents at depths 1..3,
-// ranked by composite score. The target row is always present and
+// ranked by composite score, then unscored inferred signatures by
+// depth and ID. The target row is always present and
 // always first; the response carries the closure width and whether it
 // is exact. An unresolvable target is a structured error, never a
 // silent fallback to the repo-wide ranking.
@@ -388,6 +393,7 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 	scoped := s.scopeNodes(ctx, all)
 	var unsupported []string
 	var candidateIDs []string
+	var inferred []*graph.Node
 	candidateSet := make(map[string]struct{})
 	for _, n := range scoped {
 		if n == nil {
@@ -399,15 +405,17 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 			}
 			continue
 		}
+		var member impactTargetMember
 		if target != nil {
-			if _, inClosure := target.Depth[n.ID]; !inClosure {
+			var inClosure bool
+			if member, inClosure = target.Members[n.ID]; !inClosure {
 				continue
 			}
 		}
 		// The named target is always scored. The filters below narrow the
 		// dependents around it; none of them may drop the symbol the
 		// question is about.
-		if !target.isSeed(n.ID) {
+		if target == nil || member.depth != 0 {
 			if allowedKinds != nil {
 				if _, ok := allowedKinds[n.Kind]; !ok {
 					continue
@@ -421,6 +429,14 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 					continue
 				}
 			}
+		}
+		// An inferred signature is a display row, not a scored candidate.
+		// Never read its neighbors or satisfy a score filter with a fake zero.
+		if member.inferredParameterType {
+			if minScore < 0 && maxScore < 0 {
+				inferred = append(inferred, n)
+			}
+			continue
 		}
 		candidateIDs = append(candidateIDs, n.ID)
 		candidateSet[n.ID] = struct{}{}
@@ -441,7 +457,7 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 	if err != nil {
 		return mcp.NewToolResultError("reading impact neighbors: " + err.Error()), nil
 	}
-	rows := make([]impactRow, 0, len(candidateIDs))
+	rows := make([]impactRow, 0, len(candidateIDs)+len(inferred))
 	for _, n := range scoped {
 		if n == nil {
 			continue
@@ -462,13 +478,17 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 		// accidental eager all-symbol reach build.
 		reachCount := fanIn[n.ID]
 		reachLowerBound := partial
+		var inferredCount int
+		var unverified bool
 		if base != nil {
-			d1, d2, d3, hit, bounded := reach.LookupCached(base, n.ID)
+			d1, d2, d3, hit, status := reach.LookupCached(base, n.ID)
 			if hit {
 				reachCount = max(reachCount, len(d1)+len(d2)+len(d3))
+				inferredCount = status.InferredCount()
+				unverified = inferredCount > 0 || status.AmbiguousOwner
 			}
 			// A failed cache read is not evidence of a small reach set.
-			reachLowerBound = reachLowerBound || bounded
+			reachLowerBound = reachLowerBound || status.Truncated
 		}
 		reachScore := saturate(float64(reachCount), impactReachK)
 
@@ -495,31 +515,40 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 				impactWeightCoChange + impactWeightCommunity)
 
 		row := impactRow{
-			ID:              n.ID,
-			Name:            n.Name,
-			Kind:            string(n.Kind),
-			File:            n.FilePath,
-			Line:            n.StartLine,
-			Score:           roundTo(composite, 2),
-			Risk:            impactRisk(composite),
-			Centrality:      roundTo(centrality, 2),
-			Reach:           roundTo(reachScore, 2),
-			Complexity:      roundTo(complexityScore, 2),
-			CoChange:        roundTo(coChangeScore, 2),
-			Community:       roundTo(communityScore, 2),
-			PageRank:        prVal,
-			ReachCount:      reachCount,
-			ReachLowerBound: reachLowerBound,
-			Cyclomatic:      cyc,
-			CoChangeFiles:   ccFiles,
-			CommunitySpan:   span,
-			FanIn:           fanIn[n.ID],
+			ID:                      n.ID,
+			Name:                    n.Name,
+			Kind:                    string(n.Kind),
+			File:                    n.FilePath,
+			Line:                    n.StartLine,
+			Score:                   roundTo(composite, 2),
+			Risk:                    impactRisk(composite),
+			Centrality:              roundTo(centrality, 2),
+			Reach:                   roundTo(reachScore, 2),
+			Complexity:              roundTo(complexityScore, 2),
+			CoChange:                roundTo(coChangeScore, 2),
+			Community:               roundTo(communityScore, 2),
+			PageRank:                prVal,
+			ReachCount:              reachCount,
+			ReachLowerBound:         reachLowerBound,
+			InferredCount:           inferredCount,
+			UnverifiedParameterType: unverified,
+			Cyclomatic:              cyc,
+			CoChangeFiles:           ccFiles,
+			CommunitySpan:           span,
+			FanIn:                   fanIn[n.ID],
 		}
 		if target != nil {
-			row.Depth = target.Depth[n.ID]
+			member := target.Members[n.ID]
+			row.Depth = member.depth
+			row.ConfidenceLabel = member.confidenceLabel
 			row.Target = row.Depth == 0
-			if row.Target && target.Issues.lowerBound() {
-				row.ReachLowerBound = true
+			if row.Target {
+				row.ReachLowerBound = row.ReachLowerBound || target.Issues.lowerBound()
+				// A multi-seed closure cannot attribute its count to each seed.
+				if len(target.Seeds) == 1 {
+					row.InferredCount = target.InferredCount
+					row.UnverifiedParameterType = target.Issues&diffImpactUnverifiedParameterType != 0
+				}
 			}
 		}
 		if row.ReachLowerBound && row.Risk == "LOW" {
@@ -553,6 +582,24 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 		return rows[i].ID < rows[j].ID
 	})
 
+	if len(inferred) > 0 {
+		sort.Slice(inferred, func(i, j int) bool {
+			a, b := inferred[i].ID, inferred[j].ID
+			if da, db := target.Members[a].depth, target.Members[b].depth; da != db {
+				return da < db
+			}
+			return a < b
+		})
+		for _, n := range inferred {
+			member := target.Members[n.ID]
+			rows = append(rows, impactRow{
+				ID: n.ID, Name: n.Name, Kind: string(n.Kind), File: n.FilePath, Line: n.StartLine,
+				Risk: "UNKNOWN", Depth: member.depth, ConfidenceLabel: member.confidenceLabel,
+				InferredParameterType: true,
+			})
+		}
+	}
+
 	total := len(rows)
 	truncated := false
 	if limit > 0 && len(rows) > limit {
@@ -574,10 +621,17 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 		}
 		for _, r := range rows {
 			if target != nil {
-				fmt.Fprintf(&b, "d%d %-8s %6.2f  %s:%d  %s\n", r.Depth, r.Risk, r.Score, r.File, r.Line, r.ID)
+				fmt.Fprintf(&b, "d%d ", r.Depth)
+			}
+			if r.InferredParameterType {
+				fmt.Fprintf(&b, "%s  %s:%d  %s (parameter type; callers not followed)\n", r.ConfidenceLabel, r.File, r.Line, r.ID)
 				continue
 			}
-			fmt.Fprintf(&b, "%-8s %6.2f  %s:%d  %s\n", r.Risk, r.Score, r.File, r.Line, r.ID)
+			fmt.Fprintf(&b, "%-8s %6.2f  %s:%d  %s", r.Risk, r.Score, r.File, r.Line, r.ID)
+			if r.UnverifiedParameterType {
+				fmt.Fprintf(&b, "  unverified_parameter_type inferred_count=%d", r.InferredCount)
+			}
+			b.WriteByte('\n')
 		}
 		if len(rows) == 0 {
 			b.WriteString("no symbols scored\n")

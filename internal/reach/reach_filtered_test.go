@@ -102,9 +102,9 @@ func TestLookupFilteredContextRequiresVisibleTypeAndOwnership(t *testing.T) {
 			FilePath: "ownership.go", Meta: map[string]any{"hide": "owner"}},
 	})
 	BuildIndex(store)
-	d1, d2, _, hit, truncated := LookupCached(store, "T")
-	if !hit || truncated || len(d1) != 1 || d1[0] != (Entry{ID: "seed", Conf: .74, Label: "INFERRED"}) || joinIDs(d2) != "caller" {
-		t.Fatalf("published signature: d1=%v d2=%v hit=%v truncated=%v", d1, d2, hit, truncated)
+	d1, d2, _, hit, published := LookupCached(store, "T")
+	if !hit || published.Incomplete() || len(d1) != 1 || d1[0] != (Entry{ID: "seed", Conf: .74, Label: "INFERRED"}) || joinIDs(d2) != "caller" {
+		t.Fatalf("published signature: d1=%v d2=%v hit=%v status=%+v", d1, d2, hit, published)
 	}
 
 	for _, hide := range []string{"type", "owner"} {
@@ -146,9 +146,9 @@ func TestBuildIndexImpactBindingsCannotDisplaceDependents(t *testing.T) {
 	}
 	g.AddNode(&graph.Node{ID: "elsewhere", Name: "Elsewhere", Kind: graph.KindFunction})
 	BuildIndex(g)
-	d1, d2, d3, hit, truncated := LookupCached(g, seed)
-	if !hit || truncated || len(d1) != 1 || d1[0] != (Entry{ID: ids[0], Conf: 1, Label: "EXTRACTED"}) || len(d2)+len(d3) != 0 {
-		t.Fatalf("published binding or expanded it: %v %v %v hit=%v truncated=%v", d1, d2, d3, hit, truncated)
+	d1, d2, d3, hit, status := LookupCached(g, seed)
+	if !hit || status.Incomplete() || len(d1) != 1 || d1[0] != (Entry{ID: ids[0], Conf: 1, Label: "EXTRACTED"}) || len(d2)+len(d3) != 0 {
+		t.Fatalf("published binding or expanded it: %v %v %v hit=%v status=%+v", d1, d2, d3, hit, status)
 	}
 }
 

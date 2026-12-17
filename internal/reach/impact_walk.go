@@ -7,16 +7,27 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// Status distinguishes a physical read limit from unresolved type evidence.
-// UnverifiedOwners is read-only, not a result tier: another seed may already
-// establish the same dependency, so callers must reconcile it before reporting.
+// MaxImpactEntriesPerTier bounds both the displayed tier and the terminal
+// evidence retained per depth in a published record.
+const MaxImpactEntriesPerTier = 50
+
+// Status separates traversal limits from terminal signature evidence. Inferred
+// IDs are read-only and disjoint from the walked tiers. A different seed can
+// still establish the same owner independently, possibly at a later depth.
 type Status struct {
-	Truncated        bool
-	UnverifiedOwners []string
+	Truncated      bool
+	AmbiguousOwner bool
+	Inferred       [3][]string
 }
 
+func (s Status) InferredCount() int {
+	return len(s.Inferred[0]) + len(s.Inferred[1]) + len(s.Inferred[2])
+}
+
+// Incomplete reports whether returning just the ordinary tiers would lose
+// evidence. Status-aware callers use Truncated to test the walk itself.
 func (s Status) Incomplete() bool {
-	return s.Truncated || len(s.UnverifiedOwners) != 0
+	return s.Truncated || s.AmbiguousOwner || s.InferredCount() != 0
 }
 
 // WalkImpactLive walks the selected reader once for all seeds, without
@@ -47,6 +58,7 @@ func impactEntry(id string, edge *graph.Edge) Entry {
 // hidden rows and ownership evidence, costs part of the scan allowance.
 func walkImpact(ctx context.Context, r graph.Reader, seeds []string, remaining int, keep EdgeFilter, consume func(int, []Entry) bool) Status {
 	var status Status
+	var inferredDepth map[string]int
 	// Presence means already walked. A true value marks a wiring-only file
 	// that can still be listed by a subsequent call without walking it twice.
 	visited := make(map[string]bool, len(seeds))
@@ -154,7 +166,12 @@ func walkImpact(ctx context.Context, r graph.Reader, seeds []string, remaining i
 						continue
 					}
 					if verdict != typeVerified || edge.Origin != graph.OriginASTInferred || edge.NameOnly || edge.Provisional {
-						status.UnverifiedOwners = append(status.UnverifiedOwners, owner)
+						if inferredDepth == nil {
+							inferredDepth = make(map[string]int)
+						}
+						if inferredDepth[owner] == 0 {
+							inferredDepth[owner] = depth
+						}
 						continue
 					}
 				}
@@ -169,14 +186,20 @@ func walkImpact(ctx context.Context, r graph.Reader, seeds []string, remaining i
 		}
 		current = next
 	}
-	// A later path, even at another depth, can settle an earlier sighting.
-	if len(status.UnverifiedOwners) != 0 {
-		unresolved := slices.DeleteFunc(status.UnverifiedOwners, func(id string) bool {
-			_, seen := visited[id]
-			return seen
-		})
-		slices.Sort(unresolved)
-		status.UnverifiedOwners = slices.Compact(unresolved)
+	// Reconcile before capping: a later real path takes its own depth and
+	// must not consume an inference slot or leave a spurious overflow.
+	for id, depth := range inferredDepth {
+		if _, seen := visited[id]; !seen {
+			status.Inferred[depth-1] = append(status.Inferred[depth-1], id)
+		}
+	}
+	for i, ids := range status.Inferred {
+		slices.Sort(ids)
+		if len(ids) > MaxImpactEntriesPerTier {
+			status.Truncated = true
+			// Don't retain the hub-sized backing array in Node.Meta.
+			status.Inferred[i] = slices.Clone(ids[:MaxImpactEntriesPerTier])
+		}
 	}
 	return status
 }
@@ -258,11 +281,8 @@ func signatureOwners(ctx context.Context, r graph.Reader, params []string, keep 
 				continue
 			}
 			if prev, ok := owners[e.From]; ok && prev != e.To {
-				// Only visible callables can contribute uncertainty.
-				if prev != "" {
-					status.UnverifiedOwners = append(status.UnverifiedOwners, prev)
-				}
-				status.UnverifiedOwners = append(status.UnverifiedOwners, e.To)
+				// Conflicting ownership is not evidence against either name.
+				status.AmbiguousOwner = true
 				owners[e.From] = ""
 			} else {
 				owners[e.From] = e.To

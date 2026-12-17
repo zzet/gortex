@@ -43,13 +43,16 @@ type apiImpactMismatch struct {
 }
 
 type apiImpactSummary struct {
-	DirectConsumers     int      `json:"direct_consumers"`
-	AffectedFlows       int      `json:"affected_flows"`
-	AffectedCallers     int      `json:"affected_callers"`
-	TestFilesToRun      []string `json:"test_files_to_run,omitempty"`
-	RiskLevel           string   `json:"risk_level"`
-	Warning             string   `json:"warning,omitempty"`
-	ContractRiskUpgrade string   `json:"contract_risk_upgrade,omitempty"`
+	DirectConsumers         int      `json:"direct_consumers"`
+	AffectedFlows           int      `json:"affected_flows"`
+	AffectedCallers         int      `json:"affected_callers"`
+	TotalAffected           int      `json:"total_affected"`
+	InferredCount           int      `json:"inferred_count,omitempty"`
+	UnverifiedParameterType bool     `json:"unverified_parameter_type,omitempty"`
+	TestFilesToRun          []string `json:"test_files_to_run,omitempty"`
+	RiskLevel               string   `json:"risk_level"`
+	Warning                 string   `json:"warning,omitempty"`
+	ContractRiskUpgrade     string   `json:"contract_risk_upgrade,omitempty"`
 }
 
 type apiImpactReport struct {
@@ -261,7 +264,10 @@ func (s *Server) buildAPIImpactReport(ctx context.Context, p contracts.Contract,
 	if impact != nil {
 		rep.ExecutionFlows = impact.AffectedProcesses
 		rep.ImpactSummary.AffectedFlows = len(impact.AffectedProcesses)
-		rep.ImpactSummary.AffectedCallers = impact.TotalAffected
+		rep.ImpactSummary.AffectedCallers = impact.ScoredTotal()
+		rep.ImpactSummary.TotalAffected = impact.TotalAffected
+		rep.ImpactSummary.InferredCount = impact.InferredCount
+		rep.ImpactSummary.UnverifiedParameterType = impact.UnverifiedParameterType
 		rep.ImpactSummary.TestFilesToRun = impact.TestFiles
 	}
 

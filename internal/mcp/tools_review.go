@@ -842,7 +842,7 @@ func (s *Server) reviewImpact(ctx context.Context, changed []analysis.ChangedSym
 	}
 	// A successful file match does not imply a complete impact walk.
 	if issues != 0 {
-		if checks.Impact.Status == review.CheckRan {
+		if issues.incomplete() && checks.Impact.Status == review.CheckRan {
 			checks.Impact.Status = review.CheckPartial
 		}
 		if checks.Impact.Reason != "" {
@@ -1529,6 +1529,10 @@ func reviewFileRiskPayload(risks []review.FileRisk) []map[string]any {
 			"affected":  fr.Affected,
 			"symbols":   fr.Symbols,
 			"uncovered": fr.Uncovered,
+		}
+		if fr.UnverifiedParameterType {
+			row["unverified_parameter_type"] = true
+			row["inferred_count"] = fr.InferredCount
 		}
 		if fr.RiskDriver != nil {
 			row["risk_driver"] = fr.RiskDriver

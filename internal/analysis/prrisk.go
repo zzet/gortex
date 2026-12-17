@@ -39,12 +39,13 @@ type PRRiskFactor struct {
 
 // PRRiskResult is the output of ScorePRRisk: a 0-100 composite with a coarse
 // RiskLevel, the per-axis factors (sorted highest-first), and the supporting
-// counts that fed the axes.
+// observed counts, including unscored parameter-type inferences.
 type PRRiskResult struct {
 	Score                   float64        `json:"score"`
 	Risk                    RiskLevel      `json:"risk"`
 	Factors                 []PRRiskFactor `json:"factors"`
 	TotalAffected           int            `json:"total_affected"`
+	InferredCount           int            `json:"inferred_count,omitempty"`
 	UncoveredSymbols        int            `json:"uncovered_symbols"`
 	CommunitySpan           int            `json:"community_span"`
 	SecurityHits            []string       `json:"security_hits"`
@@ -142,8 +143,8 @@ func ScorePRRiskContext(ctx context.Context, g graph.Reader, in PRRiskInput) PRR
 		result.Blast = &PRBlast{CallersByFile: make(map[string]map[string]bool)}
 	}
 
-	// Axis (a): blast-radius flow. AnalyzeImpact gives the total affected
-	// count and the d=1 direct-dependent count; both feed the flow score,
+	// Axis (a): blast-radius flow. Only structurally reached dependents
+	// feed the total and d=1 counts used in the flow score,
 	// floored by the structural assessRisk ladder so a heavily-depended-on
 	// change can never read as low-flow.
 	impact := &ImpactResult{}
@@ -151,8 +152,10 @@ func ScorePRRiskContext(ctx context.Context, g graph.Reader, in PRRiskInput) PRR
 		impact = AnalyzeImpactContext(ctx, g, ids, in.Communities, in.Processes)
 	}
 	result.UnverifiedParameterType = impact.UnverifiedParameterType
-	d1 := len(impact.ByDepth[1])
-	flowRaw := float64(impact.TotalAffected) + float64(d1)
+	result.InferredCount = impact.InferredCount
+	d1 := len(impact.ScoredAtDepth(1))
+	scored := impact.ScoredTotal()
+	flowRaw := float64(scored + d1)
 	flowScore := prSaturate(flowRaw, prFlowK)
 	if floor := riskFloorScore(impact.Risk); floor > flowScore {
 		flowScore = floor
@@ -238,8 +241,29 @@ func ScorePRRiskContext(ctx context.Context, g graph.Reader, in PRRiskInput) PRR
 		composite = securityFloor
 	}
 
+	flow := flowReason(scored, d1)
+	if impact.UnverifiedParameterType {
+		if scored == 0 {
+			flow = "no scored dependents"
+		}
+		flow += "; unverified_parameter_type: "
+		if impact.InferredCount > 0 {
+			flow += strconv.Itoa(impact.InferredCount) + " inferred from parameter types (not scored; callers not followed)"
+		} else {
+			flow += "unattributed signature evidence"
+		}
+	}
+	if graph.LowerBoundCaveat(impact.Boundaries) {
+		flow += "; unresolved dispatch may add callers"
+	}
+	if impact.Truncated {
+		flow += "; impact walk truncated"
+	}
+	if impact.LowerBound {
+		flow = "lower bound; " + flow
+	}
 	factors := []PRRiskFactor{
-		{Axis: "flow", Score: roundPR(flowScore), Reason: flowReason(impact.TotalAffected, d1)},
+		{Axis: "flow", Score: roundPR(flowScore), Reason: flow},
 		{Axis: "callers", Score: roundPR(callerScore), Reason: callerReason(maxFanIn)},
 		{Axis: "coverage", Score: roundPR(coverageScore), Reason: coverageReason(uncovered, considered)},
 		{Axis: "security", Score: roundPR(securityScore), Reason: securityReason(hits)},
@@ -257,10 +281,6 @@ func ScorePRRiskContext(ctx context.Context, g graph.Reader, in PRRiskInput) PRR
 			f.Reason = "coverage lookup incomplete"
 		case f.Axis == "callers" && directIncomplete:
 			f.Reason = "caller lookup incomplete; " + f.Reason
-		case f.Axis == "flow" && impact.UnverifiedParameterType:
-			f.Reason = "lower bound (unverified_parameter_type); " + f.Reason
-		case f.Axis == "flow" && (impact.Truncated || impact.LowerBound):
-			f.Reason = "lower bound; " + f.Reason
 		case changes.unresolved:
 			f.Reason = "some changed symbols could not be resolved; " + f.Reason
 		}
@@ -473,10 +493,7 @@ func securityReason(hits []string) string {
 }
 
 func communityReason(span int) string {
-	if span <= 1 {
-		return "change is community-local"
-	}
-	return "change spans " + formatCount(span, "community", "communities")
+	return formatCount(span, "known community", "known communities") + " among changed symbols"
 }
 
 func formatCount(n int, singular, plural string) string {
@@ -555,6 +572,7 @@ type ReviewReceipt struct {
 	MergeBlocker            bool            `json:"merge_blocker"`
 	BlockerReason           string          `json:"blocker_reason"`
 	AffectedCount           int             `json:"affected_count"`
+	InferredCount           int             `json:"inferred_count,omitempty"`
 	UncoveredCount          int             `json:"uncovered_count"`
 	CommunitySpan           int             `json:"community_span"`
 	SecurityFlagged         bool            `json:"security_flagged"`
@@ -594,6 +612,7 @@ func BuildReviewReceipt(result PRRiskResult, ci string, blocker bool, scrub bool
 		MergeBlocker:            blocked,
 		BlockerReason:           reason,
 		AffectedCount:           result.TotalAffected,
+		InferredCount:           result.InferredCount,
 		UncoveredCount:          result.UncoveredSymbols,
 		CommunitySpan:           result.CommunitySpan,
 		SecurityFlagged:         len(result.SecurityHits) > 0,

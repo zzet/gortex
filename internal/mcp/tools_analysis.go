@@ -559,6 +559,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			"affected_communities": []string{},
 			"test_files":           []string{},
 			"total_affected":       0,
+			"inferred_count":       0,
 			"note":                 detectUnobservedNote,
 			"scope":                scope,
 			"repo":                 repoPrefix,
@@ -776,9 +777,13 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		req.GetInt("offset", 0),
 		req.GetInt("limit", 100))
 
-	// Include per-repo grouping when cross-repo impact is detected.
-	if impact.CrossRepoImpact {
-		result["by_repo"] = impact.ByRepo
+	// Repo groups must not reveal rows omitted by summary_only or paging.
+	if page, ok := result["by_depth"].(map[int][]analysis.ImpactEntry); ok && impact.CrossRepoImpact {
+		byRepo := impact.ByRepo
+		if _, paged := result["by_depth_offset"]; paged {
+			byRepo = analysis.ImpactByRepo(page)
+		}
+		result["by_repo"] = byRepo
 	}
 
 	// Cross-community warning
@@ -787,10 +792,12 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		result["cross_community_warning"] = warning
 	} else {
 		result["cross_community_warning"] = nil
-		if len(impact.AffectedCommunities) == 1 && !impact.LowerBound {
-			result["community_note"] = "change is community-local"
-		} else if len(impact.AffectedCommunities) == 1 {
-			result["community_scope"] = "incomplete — the bounded impact result cannot prove community locality"
+		if len(impact.AffectedCommunities) == 1 {
+			if result["complete"] == true && knownImpactCommunities(ids, impact, communities) {
+				result["community_note"] = "change is community-local"
+			} else {
+				result["community_scope"] = "community locality is unknown — membership evidence is incomplete"
+			}
 		}
 	}
 
@@ -822,7 +829,7 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	if impact.TotalAffected == 0 {
 		var caveats []graph.ZeroImpactCaveat
 		var diagnosed bool
-		if result["complete"] == true {
+		if result["complete"] == true && !impact.UnverifiedParameterType {
 			caveats, diagnosed = graph.CaveatsForZeroImpactContext(walkCtx, impactReader, ids)
 		}
 		if len(caveats) > 0 {
@@ -849,8 +856,30 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	return label.decorate(res), err
 }
 
+// A single observed community proves locality only when every member is
+// accounted for. Inferred signatures are not part of community expansion.
+func knownImpactCommunities(ids []string, impact *analysis.ImpactResult, communities *analysis.CommunityResult) bool {
+	if impact.UnverifiedParameterType {
+		return false
+	}
+	for _, id := range ids {
+		if communities.NodeToComm[id] == "" {
+			return false
+		}
+	}
+	for _, tier := range impact.ByDepth {
+		for _, entry := range tier {
+			if communities.NodeToComm[entry.ID] == "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Apply before freshness can independently mark a response incomplete.
 func applyImpactStatus(result map[string]any, impact *analysis.ImpactResult) {
+	result["inferred_count"] = impact.InferredCount
 	result["complete"] = impactComplete(impact)
 	result["truncated"] = impact.Truncated
 	impactResultIssues(impact).applyLowerBound(result)

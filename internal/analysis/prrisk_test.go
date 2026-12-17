@@ -247,6 +247,59 @@ func TestPRRisk_StructuralAxesIgnoreBindingsAndReturnedHelpers(t *testing.T) {
 	require.Equal(t, 1, fan.Counts["Seed"])
 }
 
+func TestPRRisk_InferredSignaturesDoNotScoreOrCover(t *testing.T) {
+	const seed = "model.go::Request"
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: seed, Kind: graph.KindType, Name: "Request", FilePath: "model.go"})
+	in := PRRiskInput{SymbolIDs: []string{seed}, IncludeBlast: true}
+	baseline := ScorePRRisk(g, in)
+	for i := range 10 {
+		owner := "handler.go::Handle" + itoaTest(i)
+		arg := owner + "#param:r"
+		g.AddBatch([]*graph.Node{
+			{ID: owner, Name: "Handle", Kind: graph.KindFunction, FilePath: "handler.go"},
+			{ID: arg, Name: "r", Kind: graph.KindParam, FilePath: "handler.go", Meta: map[string]any{"type": "Request"}},
+		}, []*graph.Edge{
+			{From: arg, To: seed, Kind: graph.EdgeTypedAs, Origin: graph.OriginASTInferred, FilePath: "handler.go", Confidence: .8},
+			{From: arg, To: owner, Kind: graph.EdgeParamOf, Origin: graph.OriginASTResolved, FilePath: "handler.go", Confidence: 1},
+		})
+	}
+	g.AddNode(&graph.Node{ID: "test", Name: "TestHandle", Kind: graph.KindFunction, FilePath: "handler_test.go"})
+	g.AddEdge(&graph.Edge{From: "test", To: "handler.go::Handle0", Kind: graph.EdgeTests, Confidence: 1})
+	got := ScorePRRisk(g, in)
+	require.False(t, got.Incomplete)
+	require.True(t, got.UnverifiedParameterType)
+	require.Equal(t, 10, got.TotalAffected)
+	require.Equal(t, 10, got.InferredCount)
+	require.Equal(t, baseline.Score, got.Score)
+	require.Equal(t, baseline.Blast, got.Blast)
+	require.Equal(t, 1, got.UncoveredSymbols)
+	require.Equal(t, actionAddTests, BuildReviewReceipt(got, "", false, false).NextSafeAction)
+	flow, ok := factorByAxis(got.Factors, "flow")
+	require.True(t, ok)
+	require.Zero(t, flow.Score)
+	require.Contains(t, flow.Reason, "10 inferred")
+	require.Contains(t, flow.Reason, "callers not followed")
+	require.NotContains(t, flow.Reason, "lower bound")
+	community, ok := factorByAxis(got.Factors, "community")
+	require.True(t, ok)
+	require.NotContains(t, community.Reason, "local")
+
+	// Independent coverage and unresolved dispatch both survive the caveat.
+	g.AddEdge(&graph.Edge{From: "test", To: seed, Kind: graph.EdgeTests, Confidence: 1})
+	g.AddNode(&graph.Node{ID: "api", Name: "API", Kind: graph.KindInterface, FilePath: "api.go"})
+	g.AddEdge(&graph.Edge{From: seed, To: "api", Kind: graph.EdgeImplements, Confidence: 1})
+	partial := ScorePRRisk(g, in)
+	require.True(t, partial.Incomplete)
+	require.Zero(t, partial.UncoveredSymbols)
+	flow, ok = factorByAxis(partial.Factors, "flow")
+	require.True(t, ok)
+	require.Contains(t, flow.Reason, "lower bound")
+	require.Contains(t, flow.Reason, "dispatch")
+	require.Contains(t, flow.Reason, "10 inferred")
+	require.Equal(t, actionReviewImpact, BuildReviewReceipt(partial, "", false, false).NextSafeAction)
+}
+
 func TestPRRisk_StructuralFloorOnlyRaisesFlow(t *testing.T) {
 	g := fanInGraph(t, "Seed", "work.go", 10)
 	result := ScorePRRisk(g, PRRiskInput{SymbolIDs: []string{"Seed"}})

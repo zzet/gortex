@@ -156,20 +156,24 @@ func TestBuildVerificationCommand(t *testing.T) {
 	}
 }
 
-func TestChangeContractUnverifiedParameterTypeWarnsWithoutInventingCallers(t *testing.T) {
+func TestChangeContractInferredSignaturesDoNotRaiseRisk(t *testing.T) {
 	srv := &Server{}
 	p := &prediction{source: "symbols", impact: &analysis.ImpactResult{
-		Risk: analysis.RiskMedium, LowerBound: true, UnverifiedParameterType: true,
+		Risk: analysis.RiskLow, TotalAffected: 40, InferredCount: 40, UnverifiedParameterType: true,
 	}}
 	env := srv.assembleEnvelope(t.Context(), p, nil)
-	require.Equal(t, verdictWarn, env.Verdict)
-	require.Equal(t, "medium", env.Risk.Tier)
-	require.True(t, env.Risk.LowerBound)
+	require.Equal(t, verdictAllow, env.Verdict)
+	require.Equal(t, "low", env.Risk.Tier)
+	require.False(t, env.Risk.LowerBound)
+	require.Zero(t, env.Risk.Score)
 	require.Zero(t, env.Risk.BlastSize)
+	require.Equal(t, 40, env.Blast["total_affected"])
+	require.Equal(t, 40, env.Blast["inferred_count"])
 	require.Equal(t, true, env.Blast["unverified_parameter_type"])
-	require.Contains(t, env.StopCondition, "unverified parameter types")
+	require.NotContains(t, env.StopCondition, "unverified parameter types")
 	require.Len(t, env.Reasons, 1)
 	require.Equal(t, "unverified_parameter_type", env.Reasons[0].Family)
+	require.Equal(t, "info", env.Reasons[0].Severity)
 }
 
 func TestAssembleEnvelopeKeepsSingleRepoVerificationWithCrossRepoImpact(t *testing.T) {

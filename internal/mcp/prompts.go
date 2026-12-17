@@ -17,9 +17,31 @@ import (
 
 func writePromptImpactRisk(b *strings.Builder, impact *analysis.ImpactResult) {
 	fmt.Fprintf(b, "**Risk: %s**\n\n", impact.Risk)
-	if impact.LowerBound {
-		fmt.Fprintf(b, "%s\n\n", impactResultIssues(impact).detail())
+	if issues := impactResultIssues(impact); issues != 0 {
+		fmt.Fprintf(b, "%s\n\n", issues.detail())
 	}
+}
+
+func writePromptBlastRadius(b *strings.Builder, impact *analysis.ImpactResult) {
+	if len(impact.ByDepth) == 0 {
+		return
+	}
+	b.WriteString("### Blast Radius\n")
+	for i, label := range [...]string{"WILL BREAK", "LIKELY AFFECTED", "MAY NEED TESTING"} {
+		depth := i + 1
+		entries := impact.ByDepth[depth]
+		scored := impact.ScoredAtDepth(depth)
+		if len(scored) > 0 {
+			fmt.Fprintf(b, "\n**d=%d (%s):**\n", depth, label)
+		}
+		for j, entry := range entries {
+			if j == len(scored) {
+				fmt.Fprintf(b, "\n**d=%d (%d inferred from parameter types; callers not followed):**\n", depth, len(entries)-j)
+			}
+			fmt.Fprintf(b, "- `%s`\n", instructionLabel(entry.ID))
+		}
+	}
+	b.WriteByte('\n')
 }
 
 func (s *Server) registerPrompts() {
@@ -126,24 +148,8 @@ func (s *Server) handlePromptPreCommit(ctx context.Context, req mcp.GetPromptReq
 		fmt.Fprintf(&b, "- `%s` (%s)\n", instructionLabel(cs.ID), instructionLabel(cs.Kind))
 	}
 
-	if len(impact.ByDepth) > 0 {
-		b.WriteString("\n### Blast Radius\n")
-		for depth, entries := range impact.ByDepth {
-			var label string
-			switch depth {
-			case 1:
-				label = "WILL BREAK"
-			case 2:
-				label = "LIKELY AFFECTED"
-			default:
-				label = "MAY NEED TESTING"
-			}
-			fmt.Fprintf(&b, "\n**d=%d (%s):**\n", depth, label)
-			for _, entry := range entries {
-				fmt.Fprintf(&b, "- `%s`\n", instructionLabel(entry.ID))
-			}
-		}
-	}
+	b.WriteByte('\n')
+	writePromptBlastRadius(&b, impact)
 
 	testFiles := s.findTestFiles(ctx, symbolIDs)
 	if len(testFiles) > 0 {
@@ -310,25 +316,7 @@ func (s *Server) handlePromptSafeToChange(ctx context.Context, req mcp.GetPrompt
 	writePromptImpactRisk(&b, impact)
 	fmt.Fprintf(&b, "Symbols to change: %s\n\n", instructionLabel(strings.Join(validIDs, ", ")))
 
-	if len(impact.ByDepth) > 0 {
-		b.WriteString("### Blast Radius\n")
-		for depth, entries := range impact.ByDepth {
-			var label string
-			switch depth {
-			case 1:
-				label = "WILL BREAK"
-			case 2:
-				label = "LIKELY AFFECTED"
-			default:
-				label = "MAY NEED TESTING"
-			}
-			fmt.Fprintf(&b, "\n**d=%d (%s):**\n", depth, label)
-			for _, entry := range entries {
-				fmt.Fprintf(&b, "- `%s`\n", instructionLabel(entry.ID))
-			}
-		}
-		b.WriteString("\n")
-	}
+	writePromptBlastRadius(&b, impact)
 
 	b.WriteString("### Edit Order\n")
 	for _, id := range validIDs {

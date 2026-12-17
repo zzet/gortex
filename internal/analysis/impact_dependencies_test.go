@@ -209,9 +209,9 @@ func TestAnalyzeImpactPhysicalBudgetAndPublishedFloor(t *testing.T) {
 					r = liveImpactReader{g}
 				case "published":
 					reach.BuildIndex(g.Graph)
-					_, _, _, hit, truncated := reach.LookupCached(g.Graph, "sink")
+					_, _, _, hit, status := reach.LookupCached(g.Graph, "sink")
 					require.True(t, hit)
-					require.Equal(t, count > 5000, truncated)
+					require.Equal(t, count > 5000, status.Truncated)
 				}
 				got := AnalyzeImpact(r, []string{"sink"}, nil, nil)
 				if path == "published" {

@@ -90,9 +90,9 @@ func measuredImpactFixture(hub, published bool) (*Server, *measuredImpactStore) 
 
 func TestImpactCachedEmptyBoundsDiagnostics(t *testing.T) {
 	srv, store := measuredImpactFixture(false, true)
-	d1, d2, d3, hit, truncated := reach.LookupCached(store, measuredImpactSeed)
+	d1, d2, d3, hit, status := reach.LookupCached(store, measuredImpactSeed)
 	require.True(t, hit)
-	require.False(t, truncated)
+	require.False(t, status.Truncated)
 	require.Empty(t, d1)
 	require.Empty(t, d2)
 	require.Empty(t, d3)

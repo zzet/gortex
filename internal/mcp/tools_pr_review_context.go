@@ -111,6 +111,7 @@ type diffContextSymbol struct {
 type prReviewImpact struct {
 	Risk                    string `json:"risk"`
 	TotalAffected           int    `json:"total_affected"`
+	InferredCount           int    `json:"inferred_count,omitempty"`
 	Summary                 string `json:"summary,omitempty"`
 	LowerBound              bool   `json:"lower_bound,omitempty"`
 	Truncated               bool   `json:"truncated,omitempty"`
@@ -527,7 +528,7 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 			reFileRisk, reIssues := s.populatePRReviewSections(ctx, impactCtx, reader, curDiff, curIDs, nextImpactIDs, preVerify, wantVerify, wantDiffCtx, communities, processes, &recomputed)
 			mergeKnownFileRisk(knownFileRisk, reFileRisk)
 
-			if reIssues != 0 && recomputed.Impact != nil && recomputed.Impact.Risk != string(analysis.RiskCritical) &&
+			if reIssues.incomplete() && recomputed.Impact != nil && recomputed.Impact.Risk != string(analysis.RiskCritical) &&
 				shouldPreserveCriticalImpact(survivingFiles, knownFileRisk, prevCompositeCritical) {
 				applyCriticalImpactLowerBound(&recomputed, "blast radius CRITICAL (verified lower bound; recomputation incomplete: "+reIssues.reasons()+")")
 			}
@@ -709,6 +710,7 @@ func (s *Server) populatePRReviewSections(
 			out.Impact = &prReviewImpact{
 				Risk:                    string(imp.Risk),
 				TotalAffected:           imp.TotalAffected,
+				InferredCount:           imp.InferredCount,
 				Summary:                 imp.Summary,
 				LowerBound:              imp.LowerBound,
 				Truncated:               imp.Truncated,
@@ -716,12 +718,14 @@ func (s *Server) populatePRReviewSections(
 			}
 		}
 		gate := prReviewImpactGate(analysis.RiskLevel(out.Impact.Risk))
-		if issues != 0 {
+		if issues.incomplete() {
 			out.Complete = false
 			if gate.Status == prReviewPass {
 				gate.Status = prReviewWarn
 			}
-			gate.Detail += " (incomplete: " + issues.detail() + ")"
+		}
+		if issues != 0 {
+			gate.Detail += " (" + issues.note() + ")"
 		}
 		out.Gates = append(out.Gates, gate)
 	}
@@ -734,10 +738,12 @@ func (s *Server) populatePRReviewSections(
 		out.DiffContext = dcSyms
 		dcStatus := prReviewPass
 		dcDetail := detailf("%d changed symbol(s) across %d file(s)", len(out.DiffContext), len(diff.ChangedFiles))
-		if dcIssues != 0 {
+		if dcIssues.incomplete() {
 			out.Complete = false
 			dcStatus = prReviewWarn
-			dcDetail += " (incomplete: " + dcIssues.detail() + ")"
+		}
+		if dcIssues != 0 {
+			dcDetail += " (" + dcIssues.note() + ")"
 		}
 		out.Gates = append(out.Gates, reviewGate{
 			Name: "diff_context", Status: dcStatus, Detail: dcDetail,

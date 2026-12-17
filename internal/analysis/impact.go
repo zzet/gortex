@@ -3,6 +3,7 @@ package analysis
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -122,8 +123,8 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 	}
 
 	// Determine risk level
-	d1 := len(result.ByDepth[1])
-	d2 := len(result.ByDepth[2])
+	d1 := len(result.ScoredAtDepth(1))
+	d2 := len(result.ScoredAtDepth(2))
 	result.Risk = assessRisk(d1, d2)
 
 	// Find affected processes
@@ -135,7 +136,7 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 			}
 		}
 		for depth := 1; depth <= 3; depth++ {
-			for _, entry := range result.ByDepth[depth] {
+			for _, entry := range result.ScoredAtDepth(depth) {
 				for _, pid := range processes.NodeToProcs[entry.ID] {
 					procSet[pid] = true
 				}
@@ -156,7 +157,7 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 			}
 		}
 		for depth := 1; depth <= 3; depth++ {
-			for _, entry := range result.ByDepth[depth] {
+			for _, entry := range result.ScoredAtDepth(depth) {
 				if cid, ok := communities.NodeToComm[entry.ID]; ok {
 					commSet[cid] = true
 				}
@@ -215,7 +216,7 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 	boundaries, boundaryTruncated := graph.ImpactCallerBoundariesContext(ctx, g, symbolIDs, seedNodes)
 	result.Boundaries = boundaries
 	result.Truncated = result.Truncated || boundaryTruncated
-	result.LowerBound = result.Truncated || result.UnverifiedParameterType || graph.LowerBoundCaveat(result.Boundaries)
+	result.LowerBound = result.Truncated || graph.LowerBoundCaveat(result.Boundaries)
 	// A partial traversal is never a LOW-risk verdict. MEDIUM is the minimum
 	// conservative posture; observed direct/transitive fan-out can still raise
 	// it to HIGH or CRITICAL through assessRisk above.
@@ -227,19 +228,14 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 
 	// Group affected symbols by RepoPrefix and detect cross-repo impact.
 	repoSet := make(map[string]bool)
-	byRepo := make(map[string][]ImpactEntry)
+	byRepo := ImpactByRepo(result.ByDepth)
 	for _, id := range symbolIDs {
 		if n := seedNodes[id]; n != nil && n.RepoPrefix != "" {
 			repoSet[n.RepoPrefix] = true
 		}
 	}
-	for depth := 1; depth <= 3; depth++ {
-		for _, entry := range result.ByDepth[depth] {
-			if entry.RepoPrefix != "" {
-				repoSet[entry.RepoPrefix] = true
-				byRepo[entry.RepoPrefix] = append(byRepo[entry.RepoPrefix], entry)
-			}
-		}
+	for repo := range byRepo {
+		repoSet[repo] = true
 	}
 	if len(repoSet) > 1 {
 		result.CrossRepoImpact = true
@@ -247,6 +243,19 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 	}
 
 	return result
+}
+
+// ImpactByRepo groups exactly the supplied rows, including a partial page.
+func ImpactByRepo(byDepth map[int][]ImpactEntry) map[string][]ImpactEntry {
+	byRepo := make(map[string][]ImpactEntry)
+	for depth := 1; depth <= 3; depth++ {
+		for _, entry := range byDepth[depth] {
+			if entry.RepoPrefix != "" {
+				byRepo[entry.RepoPrefix] = append(byRepo[entry.RepoPrefix], entry)
+			}
+		}
+	}
+	return byRepo
 }
 
 // RefreshSummary renders the complete observed tiers, including any test
@@ -259,8 +268,10 @@ func (result *ImpactResult) RefreshSummary() {
 	if result.Truncated {
 		summary += " — lower bound: reach traversal or output budget was reached; more callers may exist"
 	}
-	if result.UnverifiedParameterType {
-		summary += " — lower bound: unverified parameter type; additional signature consumers may exist"
+	if result.InferredCount > 0 {
+		summary += fmt.Sprintf(" — %d inferred from parameter types; callers not followed", result.InferredCount)
+	} else if result.UnverifiedParameterType {
+		summary += " — unverified parameter type; no attributable owner shown"
 	}
 	if graph.LowerBoundCaveat(result.Boundaries) {
 		summary += fmt.Sprintf(
@@ -365,7 +376,7 @@ func IncludeFileImporterTestsContext(ctx context.Context, g graph.Reader, result
 	result.RefreshSummary()
 }
 
-const maxImpactEntriesPerTier = 50
+const maxImpactEntriesPerTier = reach.MaxImpactEntriesPerTier
 
 type impactNodesContextGetter interface {
 	GetNodesByIDsContext(context.Context, []string) (map[string]*graph.Node, error)
@@ -385,11 +396,12 @@ func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, s
 	status := reach.WalkImpactLive(ctx, g, symbolIDs, maxImpactEntriesPerTier+1, func(depth int, entries []reach.Entry) bool {
 		var tiers [3][]reach.Entry
 		tiers[depth-1] = entries
-		hydrateImpactTiers(ctx, g, result, tiers)
+		hydrateImpactTiers(ctx, g, result, tiers, reach.Status{})
 		return !result.Truncated
 	})
-	result.Truncated = result.Truncated || status.Truncated
-	result.UnverifiedParameterType = len(status.UnverifiedOwners) != 0
+	// A later tier can supersede an earlier inference, so append terminal
+	// rows only once the walk has settled every ordinary dependency.
+	hydrateImpactTiers(ctx, g, result, [3][]reach.Entry{}, status)
 }
 
 // impactReachReader is a request reader that hides part of a store's
@@ -434,18 +446,18 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 	if len(symbolIDs) == 1 {
 		seedID := symbolIDs[0]
 		d1, d2, d3, hit, status := lookup(ctx, seedID)
-		result.Truncated = status.Truncated
 		if !hit {
 			// Do not retry an interrupted read through the live path.
+			result.Truncated = status.Truncated
 			return status.Truncated
 		}
-		result.UnverifiedParameterType = len(status.UnverifiedOwners) != 0
-		hydrateImpactTiers(ctx, r, result, [3][]reach.Entry{d1, d2, d3})
+		hydrateImpactTiers(ctx, r, result, [3][]reach.Entry{d1, d2, d3}, status)
 		return true
 	}
 
 	perSeed := make([][3][]reach.Entry, len(symbolIDs))
-	var uncertain [][]string
+	var inferred [][3][]string
+	var merged reach.Status
 	for i, id := range symbolIDs {
 		d1, d2, d3, hit, status := lookup(ctx, id)
 		result.Truncated = result.Truncated || status.Truncated
@@ -455,8 +467,9 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 			}
 			return false
 		}
-		if len(status.UnverifiedOwners) != 0 {
-			uncertain = append(uncertain, status.UnverifiedOwners)
+		merged.AmbiguousOwner = merged.AmbiguousOwner || status.AmbiguousOwner
+		if status.InferredCount() != 0 {
+			inferred = append(inferred, status.Inferred)
 		}
 		perSeed[i] = [3][]reach.Entry{d1, d2, d3}
 	}
@@ -487,42 +500,53 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 		sort.Slice(tier, func(i, j int) bool { return tier[i].ID < tier[j].ID })
 		tiers[depth-1] = tier
 	}
-	// A different seed can name the owner or reach it independently. Do
-	// this after merging every tier, without mutating published records.
-	for _, owners := range uncertain {
-		for _, owner := range owners {
-			if _, resolved := seen[owner]; !resolved {
-				result.UnverifiedParameterType = true
-				break
+	// A seed or a real path at any depth wins over every inferred sighting.
+	// Merge the remaining unique IDs at their earliest depth, without
+	// modifying slices borrowed from the published records.
+	for i := range merged.Inferred {
+		for _, owners := range inferred {
+			for _, id := range owners[i] {
+				if _, known := seen[id]; !known {
+					seen[id] = struct{}{}
+					merged.Inferred[i] = append(merged.Inferred[i], id)
+				}
 			}
 		}
-		if result.UnverifiedParameterType {
-			break
-		}
+		slices.Sort(merged.Inferred[i])
 	}
-	hydrateImpactTiers(ctx, r, result, tiers)
+	hydrateImpactTiers(ctx, r, result, tiers, merged)
 	return true
 }
 
 // Bound each tier before fetching any bodies. The same selected reader
 // supplies the node and test metadata for live and precomputed entries.
-func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResult, tiers [3][]reach.Entry) {
+func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResult, tiers [3][]reach.Entry, status reach.Status) {
+	result.Truncated = result.Truncated || status.Truncated
+	result.UnverifiedParameterType = status.AmbiguousOwner || status.InferredCount() > 0
 	total := 0
 	for i, tier := range tiers {
 		if len(tier) > maxImpactEntriesPerTier {
 			result.Truncated = true
 			tiers[i] = tier[:maxImpactEntriesPerTier]
 		}
-		total += len(tiers[i])
+		// Live ordinary entries may already have been delivered. Neither
+		// duplicate parameters nor terminal users can displace them.
+		free := maxImpactEntriesPerTier - len(result.ByDepth[i+1]) - len(tiers[i])
+		if len(status.Inferred[i]) > free {
+			result.Truncated = true
+			status.Inferred[i] = status.Inferred[i][:free]
+		}
+		total += len(tiers[i]) + len(status.Inferred[i])
 	}
 	if total == 0 {
 		return
 	}
 	ids := make([]string, 0, total)
-	for _, tier := range tiers {
+	for i, tier := range tiers {
 		for _, entry := range tier {
 			ids = append(ids, entry.ID)
 		}
+		ids = append(ids, status.Inferred[i]...)
 	}
 	nodes, err := getImpactNodesContext(ctx, r, ids)
 	if err != nil {
@@ -530,30 +554,41 @@ func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResul
 		return
 	}
 	for i, tier := range tiers {
-		if len(tier) == 0 {
+		count := len(tier) + len(status.Inferred[i])
+		if count == 0 {
 			continue
 		}
-		out := make([]ImpactEntry, 0, len(tier))
-		for _, entry := range tier {
+		out := slices.Grow(result.ByDepth[i+1], count)
+		for j := range count {
 			if ctx.Err() != nil {
 				result.Truncated = true
 				break
+			}
+			inferred := j >= len(tier)
+			var entry reach.Entry
+			if inferred {
+				entry = reach.Entry{ID: status.Inferred[i][j-len(tier)], Label: "INFERRED"}
+			} else {
+				entry = tier[j]
 			}
 			n := nodes[entry.ID]
 			if n == nil || n.Kind == graph.KindImport || reach.IsImpactBinding(n.Kind) {
 				continue
 			}
 			out = append(out, ImpactEntry{
-				ID:              n.ID,
-				Name:            n.Name,
-				Kind:            string(n.Kind),
-				FilePath:        n.FilePath,
-				Line:            n.StartLine,
-				RepoPrefix:      n.RepoPrefix,
-				EdgeConfidence:  entry.Conf,
-				ConfidenceLabel: entry.Label,
+				ID:                    n.ID,
+				Name:                  n.Name,
+				Kind:                  string(n.Kind),
+				FilePath:              n.FilePath,
+				Line:                  n.StartLine,
+				RepoPrefix:            n.RepoPrefix,
+				EdgeConfidence:        entry.Conf,
+				ConfidenceLabel:       entry.Label,
+				InferredParameterType: inferred,
 			})
-			if graph.NodeIsTest(r, n) {
+			if inferred {
+				result.InferredCount++
+			} else if graph.NodeIsTest(r, n) {
 				result.TestFiles = append(result.TestFiles, n.FilePath)
 			}
 		}
@@ -568,7 +603,7 @@ func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResul
 func filterHeuristicEntries(entries []ImpactEntry) []ImpactEntry {
 	kept := entries[:0]
 	for _, e := range entries {
-		if e.EdgeConfidence == 0 && e.ConfidenceLabel == "INFERRED" {
+		if !e.InferredParameterType && e.EdgeConfidence == 0 && e.ConfidenceLabel == "INFERRED" {
 			continue
 		}
 		kept = append(kept, e)

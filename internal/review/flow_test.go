@@ -350,6 +350,27 @@ func TestRankFileRiskExplainsPromotionWithoutChangingTheVerdict(t *testing.T) {
 	require.Equal(t, VerdictBlock, computeVerdict(nil, unknown))
 }
 
+func TestRankFileRiskInferenceDoesNotChooseDriver(t *testing.T) {
+	const file = "app/model.go"
+	diff := &analysis.DiffResult{ChangedSymbols: []analysis.ChangedSymbol{
+		{ID: "a", FilePath: file}, {ID: "b", FilePath: file},
+	}}
+	entries := make([]analysis.ImpactEntry, 5)
+	inferred := analysis.ImpactEntry{ID: "tentative", InferredParameterType: true}
+	impact := map[string]*analysis.ImpactResult{
+		"a": {Risk: analysis.RiskHigh, TotalAffected: 7, InferredCount: 2, UnverifiedParameterType: true,
+			ByDepth: map[int][]analysis.ImpactEntry{1: append(entries, inferred), 2: {{ID: "deeper", InferredParameterType: true}}}},
+		"b": {Risk: analysis.RiskHigh, TotalAffected: 6,
+			ByDepth: map[int][]analysis.ImpactEntry{1: entries, 3: {{ID: "ordinary"}}}},
+	}
+	rows := rankFileRisk(diff, impact, nil, "", false)
+	require.Len(t, rows, 1)
+	require.Equal(t, 7, rows[0].Affected)
+	require.Equal(t, 2, rows[0].InferredCount)
+	require.True(t, rows[0].UnverifiedParameterType)
+	require.Equal(t, "b", rows[0].RiskDriver.ID, "only the wider scored reach breaks the tie")
+}
+
 func TestRankFileRiskDriverBreaksTiesDeterministically(t *testing.T) {
 	const file = "app/svc.go"
 	z := analysis.ChangedSymbol{ID: "z", FilePath: file}

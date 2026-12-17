@@ -38,6 +38,8 @@ func TestAnalyzeImpactVerifiedParameterTypes(t *testing.T) {
 			require.Equal(t, []string{"owner"}, idSet(got.ByDepth[1]))
 			require.Equal(t, .78, got.ByDepth[1][0].EdgeConfidence)
 			require.Equal(t, "INFERRED", got.ByDepth[1][0].ConfidenceLabel)
+			require.False(t, got.ByDepth[1][0].InferredParameterType)
+			require.Equal(t, 2, got.ScoredTotal())
 			require.Equal(t, []string{"caller"}, idSet(got.ByDepth[2]))
 			require.Equal(t, 2, got.TotalAffected)
 			require.Equal(t, RiskLow, got.Risk)
@@ -94,33 +96,42 @@ func TestAnalyzeImpactUnverifiedParameterType(t *testing.T) {
 			seeds := []string{"request"}
 			r := signatureReader(t, path, g, seeds)
 			got := AnalyzeImpact(r, seeds, nil, nil)
-			require.Zero(t, got.TotalAffected, "neither the owner nor its callers should be scored")
+			require.Equal(t, []string{"owner"}, idSet(got.ByDepth[1]))
+			require.Equal(t, "Handle", got.ByDepth[1][0].Name)
+			require.True(t, got.ByDepth[1][0].InferredParameterType)
+			require.Equal(t, "INFERRED", got.ByDepth[1][0].ConfidenceLabel)
+			require.Empty(t, got.ByDepth[2], "terminal evidence must not reach the caller")
+			require.Equal(t, 1, got.TotalAffected)
+			require.Equal(t, 1, got.InferredCount)
+			require.Zero(t, got.ScoredTotal())
+			require.Empty(t, got.ScoredAtDepth(1))
 			require.True(t, got.UnverifiedParameterType)
-			require.True(t, got.LowerBound)
+			require.False(t, got.LowerBound)
 			require.False(t, got.Truncated)
 			require.Empty(t, got.Boundaries)
-			require.Equal(t, RiskMedium, got.Risk)
-			require.Contains(t, got.Summary, "unverified parameter type")
+			require.Equal(t, RiskLow, got.Risk)
+			require.Contains(t, got.Summary, "1 inferred")
 			require.NotContains(t, got.Summary, "budget")
 			require.NotContains(t, got.Summary, "dispatch")
 			if path == "published" || path == "sqlite-published" {
 				store := r.(graph.Store)
-				_, _, _, hit, incomplete := reach.LookupCached(store, "request")
+				_, _, _, hit, cached := reach.LookupCached(store, "request")
 				require.True(t, hit)
-				require.True(t, incomplete)
+				require.False(t, cached.Truncated)
+				require.Equal(t, []string{"owner"}, cached.Inferred[0])
 				_, _, _, exact := reach.Lookup(store, "request")
 				require.False(t, exact)
 				_, _, _, hit, status := reach.LookupContext(t.Context(), store, "request")
 				require.True(t, hit)
-				require.Equal(t, reach.Status{UnverifiedOwners: []string{"owner"}}, status)
+				require.Equal(t, cached, status)
 				reach.ClearIndex(store)
-				require.NotContains(t, store.GetNode("request").Meta, reach.MetaReachUnverifiedOwners)
+				require.NotContains(t, store.GetNode("request").Meta, reach.MetaReachInferredD1)
 			}
 		})
 	}
 }
 
-func TestAnalyzeImpactAmbiguousSignatureIsNotADependency(t *testing.T) {
+func TestAnalyzeImpactOnlyNamesUnambiguousOwners(t *testing.T) {
 	for _, tc := range []struct {
 		name, origin string
 		confidence   float64
@@ -137,10 +148,17 @@ func TestAnalyzeImpactAmbiguousSignatureIsNotADependency(t *testing.T) {
 				}
 			}
 			got := AnalyzeImpact(g, []string{"request"}, nil, nil)
-			require.Zero(t, got.TotalAffected)
+			if tc.name == "ambiguous-owner" {
+				require.Zero(t, got.TotalAffected)
+				require.Zero(t, got.InferredCount)
+			} else {
+				require.Equal(t, []string{"owner"}, idSet(got.ByDepth[1]))
+				require.Equal(t, 1, got.InferredCount)
+			}
+			require.Zero(t, got.ScoredTotal())
 			require.True(t, got.UnverifiedParameterType)
-			require.False(t, got.Truncated)
-			require.Equal(t, RiskMedium, got.Risk)
+			require.False(t, got.LowerBound)
+			require.Equal(t, RiskLow, got.Risk)
 			require.Len(t, g.GetInEdges("request"), 2, "weak facts stay inspectable")
 		})
 	}
@@ -187,19 +205,26 @@ func TestAnalyzeImpactResolvesCompetingSignatureEvidence(t *testing.T) {
 				require.ElementsMatch(t, []string{"owner", "not-a-caller"}, idSet(got.ByDepth[1]))
 				require.Equal(t, []string{"caller"}, idSet(got.ByDepth[2]))
 				require.False(t, got.LowerBound)
+				require.False(t, got.UnverifiedParameterType)
+				require.Zero(t, got.InferredCount)
 			}
 			for _, seeds := range [][]string{{"request", "owner"}, {"owner", "request"}} {
 				got := AnalyzeImpact(r, seeds, nil, nil)
 				require.ElementsMatch(t, []string{"caller", "not-a-caller"}, idSet(got.ByDepth[1]))
 				require.False(t, got.LowerBound)
+				require.False(t, got.UnverifiedParameterType)
+				require.Zero(t, got.InferredCount)
 			}
 			for _, seeds := range [][]string{{"request"}, {"request", "unrelated"}, {"unrelated", "request"}} {
 				got := AnalyzeImpact(r, seeds, nil, nil)
-				require.Equal(t, []string{"not-a-caller"}, idSet(got.ByDepth[1]))
-				require.Equal(t, 1, got.TotalAffected)
+				require.Equal(t, []string{"not-a-caller"}, idSet(got.ScoredAtDepth(1)))
+				require.Len(t, got.ByDepth[1], 2)
+				require.Equal(t, "owner", got.ByDepth[1][1].ID)
+				require.Equal(t, 2, got.TotalAffected)
+				require.Equal(t, 1, got.InferredCount)
 				require.True(t, got.UnverifiedParameterType)
-				require.False(t, got.Truncated)
-				require.Equal(t, RiskMedium, got.Risk)
+				require.False(t, got.LowerBound)
+				require.Equal(t, RiskLow, got.Risk)
 			}
 		})
 	}
@@ -216,8 +241,96 @@ func TestAnalyzeImpactUnverifiedOwnerReachedLater(t *testing.T) {
 			require.Equal(t, []string{"not-a-caller"}, idSet(got.ByDepth[1]))
 			require.Equal(t, []string{"owner"}, idSet(got.ByDepth[2]))
 			require.Equal(t, []string{"caller"}, idSet(got.ByDepth[3]))
+			require.False(t, got.UnverifiedParameterType)
+			require.Zero(t, got.InferredCount)
 			require.False(t, got.LowerBound)
 		})
+	}
+}
+
+func TestAnalyzeImpactInferredDepthAndMembership(t *testing.T) {
+	for _, path := range []string{"live", "lazy", "filtered", "published", "sqlite-published"} {
+		t.Run(path, func(t *testing.T) {
+			g := impactSignatureGraph(graph.OriginASTInferred, .9)
+			g.AddBatch([]*graph.Node{
+				{ID: "root", Kind: graph.KindType, RepoPrefix: "core"},
+				{ID: "owner", Name: "Handle", Kind: graph.KindMethod, FilePath: "api_test.go", RepoPrefix: "consumer"},
+			}, []*graph.Edge{{From: "request", To: "root", Kind: graph.EdgeReferences, Confidence: 1}})
+			r := signatureReader(t, path, g, []string{"root", "request"})
+			comms := &CommunityResult{NodeToComm: map[string]string{"root": "core", "owner": "unconfirmed"}}
+			procs := &ProcessResult{NodeToProcs: map[string][]string{"owner": {"unconfirmed"}}}
+			got := AnalyzeImpact(r, []string{"root"}, comms, procs)
+			require.Equal(t, []string{"request"}, idSet(got.ByDepth[1]))
+			require.Equal(t, []string{"owner"}, idSet(got.ByDepth[2]))
+			require.Empty(t, got.ByDepth[3])
+			require.Equal(t, 1, got.InferredCount)
+			require.Empty(t, got.ScoredAtDepth(2))
+			require.Empty(t, got.TestFiles)
+			require.Empty(t, got.AffectedProcesses)
+			require.Equal(t, []string{"core"}, got.AffectedCommunities)
+			require.True(t, got.CrossRepoImpact)
+			require.Equal(t, got.ByDepth[2], got.ByRepo["consumer"])
+			for _, seeds := range [][]string{{"root", "request"}, {"request", "root"}} {
+				both := AnalyzeImpact(r, seeds, nil, nil)
+				require.Equal(t, []string{"owner"}, idSet(both.ByDepth[1]))
+				require.Equal(t, 1, both.TotalAffected)
+				require.Equal(t, 1, both.InferredCount)
+				require.False(t, both.LowerBound)
+			}
+		})
+	}
+}
+
+func TestAnalyzeImpactInferredTierLimit(t *testing.T) {
+	for _, count := range []int{49, 50, 51} {
+		for _, path := range []string{"live", "lazy", "published", "sqlite-published"} {
+			t.Run(fmt.Sprintf("%s/%d", path, count), func(t *testing.T) {
+				g := graph.New()
+				g.AddNode(&graph.Node{ID: "T", Name: "T", Kind: graph.KindType, FilePath: "types.ts"})
+				for i := count - 1; i >= 0; i-- {
+					owner := fmt.Sprintf("owner-%02d", i)
+					param := fmt.Sprintf("param-%02d", i)
+					g.AddBatch([]*graph.Node{
+						{ID: owner, Name: owner, Kind: graph.KindFunction, FilePath: "api.ts"},
+						{ID: param, Kind: graph.KindParam, FilePath: "api.ts"},
+					}, []*graph.Edge{
+						{From: param, To: "T", Kind: graph.EdgeTypedAs, Origin: graph.OriginASTInferred},
+						{From: param, To: owner, Kind: graph.EdgeParamOf},
+					})
+				}
+				seeds := []string{"T"}
+				r := signatureReader(t, path, g, seeds)
+				got := AnalyzeImpact(r, seeds, nil, nil)
+				kept := min(count, 50)
+				require.Len(t, got.ByDepth[1], kept)
+				require.Equal(t, kept, got.InferredCount)
+				require.Zero(t, got.ScoredTotal())
+				require.Equal(t, count > 50, got.Truncated)
+				require.Equal(t, got.Truncated, got.LowerBound)
+				wantRisk := RiskLow
+				if count > 50 {
+					wantRisk = RiskMedium
+				}
+				require.Equal(t, wantRisk, got.Risk)
+				for i, e := range got.ByDepth[1] {
+					require.Equal(t, fmt.Sprintf("owner-%02d", i), e.ID)
+					require.True(t, e.InferredParameterType)
+				}
+				if path == "published" || path == "sqlite-published" {
+					_, _, _, hit, cached := reach.LookupCached(r.(graph.Store), "T")
+					require.True(t, hit)
+					require.Equal(t, kept, cached.InferredCount())
+					require.Equal(t, count > 50, cached.Truncated)
+					require.Len(t, r.GetNode("T").Meta[reach.MetaReachInferredD1], kept)
+					if count > 50 {
+						// Seeding a retained ID cannot prove which other row was omitted.
+						both := AnalyzeImpact(r, []string{"owner-00", "T"}, nil, nil)
+						require.True(t, both.Truncated)
+						require.Equal(t, 49, both.InferredCount)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -233,6 +346,7 @@ func TestAnalyzeImpactSignatureCaveatPreservesObservedRiskAndTruncation(t *testi
 	require.True(t, got.UnverifiedParameterType)
 	require.Equal(t, RiskCritical, got.Risk)
 	require.Equal(t, maxImpactEntriesPerTier, got.TotalAffected)
+	require.Zero(t, got.InferredCount, "terminal rows do not displace structural consumers")
 	require.Contains(t, got.Summary, "unverified parameter type")
 	require.Contains(t, got.Summary, "budget")
 }

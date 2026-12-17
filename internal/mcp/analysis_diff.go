@@ -163,7 +163,7 @@ const (
 	diffImpactBindingsOnly
 )
 
-// A walk can have more than one reason for a lower bound. An unstarted
+// A walk can have informational evidence alongside blocking issues. An unstarted
 // walk has no observed count and is handled separately by the budget gate.
 func impactResultIssues(imp *analysis.ImpactResult) diffImpactIssues {
 	var issues diffImpactIssues
@@ -179,8 +179,12 @@ func impactResultIssues(imp *analysis.ImpactResult) diffImpactIssues {
 	return issues
 }
 
+func (issues diffImpactIssues) incomplete() bool {
+	return issues&^diffImpactUnverifiedParameterType != 0
+}
+
 func (issues diffImpactIssues) lowerBound() bool {
-	return issues&(diffImpactDispatch|diffImpactUnverifiedParameterType|diffImpactTruncated|diffImpactBudgetHit) != 0
+	return issues&(diffImpactDispatch|diffImpactTruncated|diffImpactBudgetHit) != 0
 }
 
 // Truncation belongs to the enclosing response: in diff_context it describes
@@ -197,6 +201,13 @@ func (issues diffImpactIssues) applyLowerBound(payload map[string]any) {
 	}
 }
 
+func (issues diffImpactIssues) note() string {
+	if issues.incomplete() {
+		return "incomplete: " + issues.detail()
+	}
+	return issues.detail()
+}
+
 func (issues diffImpactIssues) detail() string {
 	if issues.lowerBound() {
 		return "lower bound; " + issues.reasons()
@@ -210,7 +221,7 @@ func (issues diffImpactIssues) reasons() string {
 		reasons = append(reasons, "unresolved dispatch may add callers")
 	}
 	if issues&diffImpactUnverifiedParameterType != 0 {
-		reasons = append(reasons, "unverified_parameter_type: signature consumers may be missing")
+		reasons = append(reasons, "unverified_parameter_type: signature evidence only; callers not followed")
 	}
 	if issues&diffImpactTruncated != 0 {
 		reasons = append(reasons, "impact walk truncated")
@@ -256,7 +267,7 @@ func (s *Server) analyzeDiffImpact(ctx context.Context, symbolIDs []string) (*an
 	result := diffImpactContext(ctx, s.readerFor(ctx), symbolIDs, nil, nil)
 	ids := append([]string(nil), symbolIDs...)
 	for depth := 1; depth <= 3; depth++ {
-		for _, entry := range result.ByDepth[depth] {
+		for _, entry := range result.ScoredAtDepth(depth) {
 			ids = append(ids, entry.ID)
 		}
 	}

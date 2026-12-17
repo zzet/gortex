@@ -685,9 +685,9 @@ func buildTriagePrompt(ranked []map[string]any) string {
 			n, strings.TrimSpace(risk), score, strings.TrimSpace(title))
 		if r["incomplete"] == true {
 			b.WriteString(" | incomplete impact")
-			if r["unverified_parameter_type"] == true {
-				b.WriteString(" (unverified_parameter_type)")
-			}
+		}
+		if r["unverified_parameter_type"] == true {
+			fmt.Fprintf(&b, " | unverified_parameter_type: %v inferred (not scored; callers not followed)", r["inferred_count"])
 		}
 		if a := strings.TrimSpace(author); a != "" {
 			b.WriteString(" | by " + a)

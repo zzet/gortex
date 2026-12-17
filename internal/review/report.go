@@ -72,9 +72,11 @@ type FileRisk struct {
 	File     string `json:"file"`
 	Risk     string `json:"risk"`
 	Findings int    `json:"findings"`
-	// Affected is the widest blast radius among the file's changed symbols
-	// (total transitively affected symbols from the impact analysis).
-	Affected int `json:"affected,omitempty"`
+	// Affected is the widest displayed impact among changed symbols. InferredCount
+	// is its unscored portion. The caveat covers every change in the file.
+	Affected                int  `json:"affected,omitempty"`
+	InferredCount           int  `json:"inferred_count,omitempty"`
+	UnverifiedParameterType bool `json:"unverified_parameter_type,omitempty"`
 	// Symbols counts the changed symbols in this file with impact data;
 	// Uncovered counts how many of them have no covering test. A test
 	// file's own symbols are never counted as uncovered — they are the
@@ -91,7 +93,8 @@ type FileRisk struct {
 	UncoveredByKind map[string]int `json:"uncovered_by_kind,omitempty"`
 }
 
-// FileRiskDriver preserves the inputs to the existing risk score for one symbol.
+// FileRiskDriver preserves the scored direct and second-hop counts for the
+// driving symbol. Affected includes InferredCount for display.
 type FileRiskDriver struct {
 	ID                      string `json:"id"`
 	Kind                    string `json:"kind,omitempty"`
@@ -99,6 +102,7 @@ type FileRiskDriver struct {
 	Direct                  int    `json:"direct"`
 	SecondHop               int    `json:"second_hop"`
 	Affected                int    `json:"affected"`
+	InferredCount           int    `json:"inferred_count,omitempty"`
 	TestFileCount           int    `json:"test_file_count"`
 	LowerBound              bool   `json:"lower_bound,omitempty"`
 	Truncated               bool   `json:"truncated,omitempty"`
@@ -214,6 +218,8 @@ func rankFileRisk(diff *analysis.DiffResult, impact map[string]*analysis.ImpactR
 	findingCount := map[string]int{}
 	type coverage struct {
 		affected        int
+		inferred        int
+		unverified      bool
 		symbols         int
 		uncovered       int
 		driver          *FileRiskDriver
@@ -263,14 +269,17 @@ func rankFileRisk(diff *analysis.DiffResult, impact map[string]*analysis.ImpactR
 					cov = &coverage{}
 					coverByFile[file] = cov
 				}
-				if ir != nil && ir.TotalAffected > cov.affected {
-					cov.affected = ir.TotalAffected
+				if ir != nil {
+					cov.unverified = cov.unverified || ir.UnverifiedParameterType
+					if ir.TotalAffected > cov.affected || (ir.TotalAffected == cov.affected && ir.InferredCount < cov.inferred) {
+						cov.affected, cov.inferred = ir.TotalAffected, ir.InferredCount
+					}
 				}
 				if rank := riskRank(risk); ir != nil && rank >= riskRank(string(analysis.RiskHigh)) {
 					driver := FileRiskDriver{
 						ID: cs.ID, Kind: cs.Kind, Line: cs.Line,
-						Direct: len(ir.ByDepth[1]), SecondHop: len(ir.ByDepth[2]),
-						Affected: ir.TotalAffected, TestFileCount: len(ir.TestFiles),
+						Direct: len(ir.ScoredAtDepth(1)), SecondHop: len(ir.ScoredAtDepth(2)),
+						Affected: ir.TotalAffected, InferredCount: ir.InferredCount, TestFileCount: len(ir.TestFiles),
 						LowerBound: ir.LowerBound, Truncated: ir.Truncated,
 						UnverifiedParameterType: ir.UnverifiedParameterType,
 					}
@@ -330,6 +339,8 @@ func rankFileRisk(diff *analysis.DiffResult, impact map[string]*analysis.ImpactR
 		row := FileRisk{File: file, Risk: risk, Findings: findingCount[file]}
 		if cov := coverByFile[file]; cov != nil {
 			row.Affected = cov.affected
+			row.InferredCount = cov.inferred
+			row.UnverifiedParameterType = cov.unverified
 			row.Symbols = cov.symbols
 			row.Uncovered = cov.uncovered
 			row.RiskDriver = cov.driver
@@ -358,8 +369,8 @@ func strongerRiskDriver(a, b FileRiskDriver) bool {
 	if a.SecondHop != b.SecondHop {
 		return a.SecondHop > b.SecondHop
 	}
-	if a.Affected != b.Affected {
-		return a.Affected > b.Affected
+	if x, y := a.Affected-a.InferredCount, b.Affected-b.InferredCount; x != y {
+		return x > y
 	}
 	return a.ID < b.ID
 }

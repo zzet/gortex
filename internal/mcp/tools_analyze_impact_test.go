@@ -265,9 +265,9 @@ func TestAnalyzeImpact_CacheAndFanInExcludeBindings(t *testing.T) {
 	// The cold ranking must stop at direct fan-in, not start a lazy walk.
 	assertSeed(map[string]any{"kinds": "all"}, 1)
 	reach.BuildIndex(g)
-	_, _, _, hit, truncated := reach.LookupCached(g, "core.go::Seed")
+	_, _, _, hit, status := reach.LookupCached(g, "core.go::Seed")
 	require.True(t, hit)
-	require.False(t, truncated)
+	require.False(t, status.Truncated)
 	assertSeed(map[string]any{"kinds": "all"}, 2)
 	assertSeed(map[string]any{"id": "core.go::Seed"}, 2)
 }

@@ -3,6 +3,7 @@ package reach
 import (
 	"context"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -91,12 +92,32 @@ func TestReadCachedValidatesLegacySlicesAtomically(t *testing.T) {
 
 	n.ID = "seed"
 	for _, invalid := range []any{nil, true, []any{1}, []string{}, []string{""}, []string{"seed"}, []string{"caller"}, []string{"f", "f"}, []string{"z", "a"}} {
-		n.Meta[MetaReachUnverifiedOwners] = invalid
+		n.Meta[MetaReachInferredD1] = invalid
 		if _, _, _, _, ok := readCached(n, build); ok {
 			t.Fatalf("cache with invalid unverified owners %v was accepted", invalid)
 		}
 	}
-	delete(n.Meta, MetaReachUnverifiedOwners)
+	n.Meta[MetaReachInferredD1] = []string{"owner"}
+	n.Meta[MetaReachInferredD2] = []any{"owner"}
+	if _, _, _, _, ok := readCached(n, build); ok {
+		t.Fatal("duplicate signature owner in two tiers was accepted")
+	}
+	delete(n.Meta, MetaReachInferredD1)
+	delete(n.Meta, MetaReachInferredD2)
+	oversized := make([]string, MaxImpactEntriesPerTier+1)
+	for i := range oversized {
+		oversized[i] = strconv.Itoa(100 + i)
+	}
+	n.Meta[MetaReachInferredD3] = oversized
+	if _, _, _, _, ok := readCached(n, build); ok {
+		t.Fatal("oversized terminal tier accepted as complete")
+	}
+	delete(n.Meta, MetaReachInferredD3)
+	n.Meta[MetaReachAmbiguousOwner] = "false"
+	if _, _, _, _, ok := readCached(n, build); ok {
+		t.Fatal("malformed ambiguity flag accepted")
+	}
+	delete(n.Meta, MetaReachAmbiguousOwner)
 
 	// A present-but-short parallel array is an interrupted record, not an
 	// intentionally empty tier. Reject the entire record atomically.

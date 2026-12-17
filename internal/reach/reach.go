@@ -66,8 +66,13 @@ const (
 	// valid lower-bound evidence, but callers must not interpret their end as
 	// proof that no more dependents exist.
 	MetaReachTruncated = "reach_truncated"
-	// Only unresolved owners are stored. They are never traversed or scored.
-	MetaReachUnverifiedOwners = "reach_unverified_owners"
+	// Signature-only owners don't carry edge scores and never form a frontier.
+	MetaReachInferredD1     = "reach_inferred_d1"
+	MetaReachInferredD2     = "reach_inferred_d2"
+	MetaReachInferredD3     = "reach_inferred_d3"
+	MetaReachAmbiguousOwner = "reach_ambiguous_owner"
+	// Retire the unbounded list when replacing or clearing warm records.
+	obsoleteOwnersKey = "reach_unverified_owners"
 
 	// MetaReachBuild is a monotonic build-generation counter stamped
 	// on every node the indexer touched in the most recent reach pass.
@@ -89,11 +94,14 @@ const (
 	lockPoll       = 2 * time.Millisecond
 )
 
+var inferredKeys = [...]string{MetaReachInferredD1, MetaReachInferredD2, MetaReachInferredD3}
+
 var reachMetaKeys = [...]string{
 	MetaReachD1, MetaReachD2, MetaReachD3,
 	MetaReachD1Conf, MetaReachD2Conf, MetaReachD3Conf,
 	MetaReachD1Label, MetaReachD2Label, MetaReachD3Label,
-	MetaReachBuild, MetaReachComplete, MetaReachEpoch, MetaReachTruncated, MetaReachUnverifiedOwners,
+	MetaReachBuild, MetaReachComplete, MetaReachEpoch, MetaReachTruncated,
+	MetaReachInferredD1, MetaReachInferredD2, MetaReachInferredD3, MetaReachAmbiguousOwner, obsoleteOwnersKey,
 }
 
 // IsImpactBinding reports which implementation bindings neither count as
@@ -1162,6 +1170,7 @@ func cloneNodeWithMeta(n *graph.Node) *graph.Node {
 // Store until this function returns.
 func writeRecord(meta map[string]any, build uint64, tiers [3]tier, status Status) {
 	delete(meta, MetaReachComplete)
+	delete(meta, obsoleteOwnersKey)
 	setOrDeleteStrings(meta, MetaReachD1, tiers[0].IDs)
 	setOrDeleteStrings(meta, MetaReachD2, tiers[1].IDs)
 	setOrDeleteStrings(meta, MetaReachD3, tiers[2].IDs)
@@ -1176,7 +1185,14 @@ func writeRecord(meta map[string]any, build uint64, tiers [3]tier, status Status
 	meta[MetaReachBuild] = build
 	meta[MetaReachEpoch] = reachProcessEpoch
 	meta[MetaReachTruncated] = status.Truncated
-	setOrDeleteStrings(meta, MetaReachUnverifiedOwners, status.UnverifiedOwners)
+	for i, key := range inferredKeys {
+		setOrDeleteStrings(meta, key, status.Inferred[i])
+	}
+	if status.AmbiguousOwner {
+		meta[MetaReachAmbiguousOwner] = true
+	} else {
+		delete(meta, MetaReachAmbiguousOwner)
+	}
 	meta[MetaReachComplete] = true
 }
 
@@ -1276,9 +1292,7 @@ type Entry struct {
 // every symbol in the repository.
 func Lookup(g graph.Store, seedID string) (d1, d2, d3 []Entry, hit bool) {
 	d1, d2, d3, hit, status := LookupContext(context.Background(), g, seedID)
-	// The legacy API has no channel for lower-bound status. Never call a
-	// bounded record an exact cache hit; status-aware impact consumers use
-	// LookupContext below.
+	// This tier-only API cannot describe a cut or terminal evidence.
 	return d1, d2, d3, hit && !status.Incomplete()
 }
 
@@ -1286,28 +1300,26 @@ func Lookup(g graph.Store, seedID string) (d1, d2, d3 []Entry, hit bool) {
 // Whole-repository ranking calls this form: lazily expanding reach for every
 // candidate is an accidental eager index build and can issue hundreds of
 // thousands of SQLite queries. Missing records fail closed to the caller's
-// direct-fan-in fallback; incomplete covers both physical limits and
-// unresolved signatures, neither of which can certify an exact ranking.
-func LookupCached(g graph.Store, seedID string) (d1, d2, d3 []Entry, hit, incomplete bool) {
+// direct-fan-in fallback. The status has the same meaning as in LookupContext.
+func LookupCached(g graph.Store, seedID string) (d1, d2, d3 []Entry, hit bool, status Status) {
 	if g == nil {
-		return nil, nil, nil, false, false
+		return nil, nil, nil, false, Status{}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
 	defer cancel()
 	scope := seedScope(ctx, g, seedID)
 	releaseTopology, ok := beginTopologyRead(ctx, scope)
 	if !ok {
-		return nil, nil, nil, false, true
+		return nil, nil, nil, false, Status{Truncated: true}
 	}
 	unlock, ok := lockResolve(ctx, g)
 	if !ok {
 		releaseTopology()
-		return nil, nil, nil, false, true
+		return nil, nil, nil, false, Status{Truncated: true}
 	}
 	build := generation(scope)
 	mark := markFrontierReads(g)
 	n := g.GetNode(seedID)
-	var status Status
 	if n != nil && ImpactSeedKind(n.Kind) && !mark.pending {
 		d1, d2, d3, status, hit = readCached(n, build)
 	}
@@ -1320,9 +1332,9 @@ func LookupCached(g graph.Store, seedID string) (d1, d2, d3 []Entry, hit, incomp
 	releaseTopology()
 	if !stable {
 		lookupTruncated.Add(1)
-		return nil, nil, nil, false, true
+		return nil, nil, nil, false, Status{Truncated: true}
 	}
-	return d1, d2, d3, hit, status.Incomplete()
+	return d1, d2, d3, hit, status
 }
 
 type contextNodeGetter interface {
@@ -1490,10 +1502,18 @@ func readCached(n *graph.Node, currentBuild uint64) (d1, d2, d3 []Entry, status 
 			return nil, nil, nil, Status{}, false
 		}
 	}
-	if raw, present := n.Meta[MetaReachUnverifiedOwners]; present {
-		status.UnverifiedOwners, _, valid = safeStringSlice(raw)
-		if !valid || len(status.UnverifiedOwners) == 0 {
+	if raw, present := n.Meta[MetaReachAmbiguousOwner]; present {
+		if status.AmbiguousOwner, valid = raw.(bool); !valid {
 			return nil, nil, nil, Status{}, false
+		}
+	}
+	for i, key := range inferredKeys {
+		if raw, present := n.Meta[key]; present {
+			ids, _, ok := safeStringSlice(raw)
+			if !ok || len(ids) == 0 || len(ids) > MaxImpactEntriesPerTier {
+				return nil, nil, nil, Status{}, false
+			}
+			status.Inferred[i] = ids
 		}
 	}
 	if d1, valid = readTier(n.Meta, MetaReachD1, MetaReachD1Conf, MetaReachD1Label); !valid {
@@ -1505,7 +1525,7 @@ func readCached(n *graph.Node, currentBuild uint64) (d1, d2, d3 []Entry, status 
 	if d3, valid = readTier(n.Meta, MetaReachD3, MetaReachD3Conf, MetaReachD3Label); !valid {
 		return nil, nil, nil, Status{}, false
 	}
-	seen := make(map[string]bool, len(d1)+len(d2)+len(d3)+len(status.UnverifiedOwners))
+	seen := make(map[string]bool, len(d1)+len(d2)+len(d3)+status.InferredCount())
 	for _, entries := range [][]Entry{d1, d2, d3} {
 		for _, entry := range entries {
 			if entry.ID == "" || entry.ID == n.ID || seen[entry.ID] {
@@ -1514,9 +1534,12 @@ func readCached(n *graph.Node, currentBuild uint64) (d1, d2, d3 []Entry, status 
 			seen[entry.ID] = true
 		}
 	}
-	for i, id := range status.UnverifiedOwners {
-		if id == "" || id == n.ID || seen[id] || (i > 0 && id <= status.UnverifiedOwners[i-1]) {
-			return nil, nil, nil, Status{}, false
+	for _, ids := range status.Inferred {
+		for i, id := range ids {
+			if id == "" || id == n.ID || seen[id] || (i > 0 && id <= ids[i-1]) {
+				return nil, nil, nil, Status{}, false
+			}
+			seen[id] = true
 		}
 	}
 	return d1, d2, d3, status, true

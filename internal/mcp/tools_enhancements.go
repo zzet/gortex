@@ -3283,11 +3283,12 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	reader := verified.reader
 
 	var (
-		allGroups    []diffFileRefGroup
-		fileLang     map[string]string
-		communities  *analysis.CommunityResult
-		processes    *analysis.ProcessResult
-		impactIssues diffImpactIssues
+		allGroups      []diffFileRefGroup
+		fileLang       map[string]string
+		communities    *analysis.CommunityResult
+		processes      *analysis.ProcessResult
+		impactIssues   diffImpactIssues
+		inferredOwners map[string]struct{}
 	)
 
 	if len(diff.ChangedSymbols) > 0 {
@@ -3352,6 +3353,19 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 				impactIssues |= issues
 				if impact != nil {
 					risk = string(impact.Risk)
+					// Count distinct signatures across file walks, before paging.
+					if impact.InferredCount > 0 {
+						if inferredOwners == nil {
+							inferredOwners = make(map[string]struct{}, impact.InferredCount)
+						}
+						for _, entries := range impact.ByDepth {
+							for _, entry := range entries {
+								if entry.InferredParameterType {
+									inferredOwners[entry.ID] = struct{}{}
+								}
+							}
+						}
+					}
 				}
 			}
 
@@ -3452,7 +3466,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	// Fall back to timing-independent canonical path order otherwise, encoding
 	// the mode ("r:" vs "p:") in the cursor fingerprint so p:-mode continuation
 	// stays in path order even if a later call completes.
-	upfrontComplete := impactIssues == 0 && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
+	upfrontComplete := !impactIssues.incomplete() && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
 	var (
 		orderSig     string
 		orderMode    string
@@ -3771,9 +3785,12 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		if impactNote != "" {
 			payload["impact_note"] = impactNote
 			impactIssues.applyLowerBound(payload)
+			if impactIssues&diffImpactUnverifiedParameterType != 0 {
+				payload["inferred_count"] = len(inferredOwners)
+			}
 		}
 	}
-	if len(pageGroups) == 0 && (impactIssues == 0 || len(verified.unverifiedFiles) != 0 || verified.hasMalformed) {
+	if len(pageGroups) == 0 && (!impactIssues.incomplete() || len(verified.unverifiedFiles) != 0 || verified.hasMalformed) {
 		if len(verified.unverifiedFiles) == 0 && !verified.hasMalformed {
 			return s.respondJSONOrTOON(ctx, req, map[string]any{
 				"files":   []any{},
@@ -3789,7 +3806,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 					totalSymbols, omittedFiles, totalFiles, encodeResumeCursor(pageEnd, orderSig))
 			}
 			if impactNote != "" {
-				fmt.Fprintf(&b, "incomplete: %s\n", impactNote)
+				fmt.Fprintln(&b, impactIssues.note())
 			}
 			if len(verified.unverifiedFiles) > 0 {
 				fmt.Fprintf(&b, "incomplete: %d changed file(s) have unverified graph revision; symbol attribution withheld (%s)\n",
@@ -3827,7 +3844,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		return s.respondJSONOrTOON(ctx, req, payload)
 	}
 
-	complete := impactIssues == 0 && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
+	complete := !impactIssues.incomplete() && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
 
 	if compactMode {
 		truncated := pageEnd < totalSymbols
@@ -3844,7 +3861,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 				totalSymbols, omittedFiles, totalFiles, encodeResumeCursor(pageEnd, orderSig))
 		}
 		if impactNote != "" {
-			fmt.Fprintf(&b, "incomplete: %s\n", impactNote)
+			fmt.Fprintln(&b, impactIssues.note())
 		}
 		if len(verified.unverifiedFiles) > 0 {
 			fmt.Fprintf(&b, "incomplete: %d changed file(s) have unverified graph revision; symbol attribution withheld (%s)\n",

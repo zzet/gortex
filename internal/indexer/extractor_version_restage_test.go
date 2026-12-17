@@ -3,7 +3,10 @@ package indexer
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -12,14 +15,212 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/indexer/merkle"
 	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/search"
 )
+
+// beforeParameterEvidence writes the previous extractor output for the same
+// bytes the current extractor will see on restart. In the one-line Java class
+// the old line-based lookup attributed implements to its first method.
+type beforeParameterEvidence struct{ parser.Extractor }
+
+func (e beforeParameterEvidence) Extract(path string, src []byte) (*parser.ExtractionResult, error) {
+	r, err := e.Extractor.Extract(path, src)
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range r.Nodes {
+		delete(n.Meta, graph.MetaFileScopeType)
+		if n.Kind == graph.KindParam {
+			delete(n.Meta, graph.MetaParamTypeRefs)
+			delete(n.Meta, graph.MetaParamTypeImport)
+			delete(n.Meta, "optional")
+		}
+	}
+	for _, edge := range r.Edges {
+		if edge.Meta["ref_context"] == "inherit" {
+			edge.From += ".save"
+		}
+	}
+	return r, nil
+}
+
+func TestReconcileRestoresParameterEvidence(t *testing.T) {
+	oldVersions := map[string]int{
+		"go": 13, "python": 6, "java": 2, "typescript": 14, "vue": 3, "svelte": 2, "astro": 2,
+	}
+	files := map[string]string{
+		"model.go": `package local
+import "net/http"
+type Request struct{}
+func Remote(req *http.Request) {}
+`,
+		"model.py": `import vendor
+class PyItem:
+    pass
+
+def remote(value: vendor.PyItem):
+    pass
+`,
+		"Users.java": `interface Policy {}
+class Controller implements Policy { public void save(User value) {} }
+class User {}
+`,
+		"model.ts": "interface Patch {}\nfunction update(value?: Partial<Patch>) {}\n",
+		"V.vue": `<script lang="ts">
+interface VueItem {}
+function editVue(value?: VueItem[]) {}
+</script>`,
+		"S.svelte": `<script lang="ts">
+interface SvelteItem {}
+function editSvelte(value?: SvelteItem[]) {}
+</script>`,
+		"A.astro":      "---\ninterface AstroItem {}\nfunction editAstro(value?: AstroItem[]) {}\n---\n",
+		"unchanged.js": "export function unchanged() {}\n",
+	}
+	current, old := parser.NewRegistry(), parser.NewRegistry()
+	for _, e := range []parser.Extractor{
+		languages.NewGoExtractor(), languages.NewPythonExtractor(), languages.NewJavaExtractor(),
+		languages.NewTypeScriptExtractor(), languages.NewVueExtractor(), languages.NewSvelteExtractor(),
+		languages.NewAstroExtractor(), languages.NewJavaScriptExtractor(),
+	} {
+		current.Register(e)
+		if _, changed := oldVersions[e.Language()]; changed {
+			e = beforeParameterEvidence{e}
+		}
+		old.Register(e)
+	}
+	type evidence struct {
+		refs, imported, optional any
+		owner                    string
+	}
+	params := func(t *testing.T, store *store_sqlite.Store) map[string]evidence {
+		t.Helper()
+		out := make(map[string]evidence)
+		for file := range files {
+			for _, n := range store.GetFileNodes("fixture/" + file) {
+				if n.Kind != graph.KindParam {
+					continue
+				}
+				var owners []string
+				for _, e := range store.GetOutEdges(n.ID) {
+					if e.Kind == graph.EdgeParamOf {
+						owners = append(owners, e.To)
+					}
+				}
+				require.Len(t, owners, 1, n.ID)
+				require.NotContains(t, out, file, "fixture should have one parameter per affected file")
+				out[file] = evidence{n.Meta[graph.MetaParamTypeRefs], n.Meta[graph.MetaParamTypeImport], n.Meta["optional"], owners[0]}
+			}
+		}
+		return out
+	}
+	inheritance := func(store *store_sqlite.Store) []string {
+		var owners []string
+		for _, e := range store.GetInEdges("fixture/Users.java::Policy") {
+			if e.Kind == graph.EdgeReferences {
+				owners = append(owners, e.From)
+			}
+		}
+		return owners
+	}
+	index := func(t *testing.T, registry *parser.Registry) (*store_sqlite.Store, *MultiIndexer, config.RepoEntry, *config.ConfigManager) {
+		t.Helper()
+		entry := config.RepoEntry{Path: t.TempDir(), Name: "fixture"}
+		for file, body := range files {
+			writeFile(t, filepath.Join(entry.Path, file), body)
+		}
+		cm := newTestConfigManager(t)
+		cm.Global().ReplaceRepos([]config.RepoEntry{entry})
+		store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "store.sqlite"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+		idx := NewMultiIndexer(store, registry, search.NewNull(), cm, zap.NewNop())
+		_, err = idx.IndexAll()
+		require.NoError(t, err)
+		return store, idx, entry, cm
+	}
+	clean, _, _, _ := index(t, current)
+	want := params(t, clean)
+	require.Len(t, want, len(oldVersions))
+	require.Equal(t, "net/http", want["model.go"].imported)
+	require.Equal(t, map[string]any{"PyItem": false}, want["model.py"].refs)
+	require.Equal(t, map[string]any{"User": true}, want["Users.java"].refs)
+	for file, name := range map[string]string{"model.ts": "Patch", "V.vue": "VueItem", "S.svelte": "SvelteItem", "A.astro": "AstroItem"} {
+		require.Equal(t, true, want[file].optional, file)
+		require.Equal(t, map[string]any{name: true}, want[file].refs, file)
+	}
+	require.Equal(t, []string{"fixture/Users.java::Controller"}, inheritance(clean))
+	seeds := []string{"fixture/model.go::Request", "fixture/model.py::PyItem", "fixture/Users.java::User", "fixture/model.ts::Patch"}
+	impact := analysis.AnalyzeImpactContext(t.Context(), clean, seeds, nil, nil)
+	require.Equal(t, 2, impact.ScoredTotal(), impact.Summary)
+	require.Zero(t, impact.InferredCount, impact.Summary)
+
+	for _, mode := range []string{"0", "1"} {
+		t.Run("merkle="+mode, func(t *testing.T) {
+			t.Setenv("GORTEX_MERKLE", mode)
+			store, seed, entry, cm := index(t, old)
+			prior := seed.FileMtimes(entry.Name)
+			require.NotNil(t, store.GetNode("fixture/unchanged.js::unchanged"))
+			before := params(t, store)
+			require.Len(t, before, len(want))
+			for file, fresh := range want {
+				require.NotEqual(t, fresh, before[file], file)
+			}
+			require.Equal(t, []string{"fixture/Users.java::Controller.save"}, inheritance(store))
+			legacy := analysis.AnalyzeImpactContext(t.Context(), store, seeds, nil, nil)
+			require.Positive(t, legacy.InferredCount, legacy.Summary)
+			state, found, err := store.GetRepoIndexState(entry.Name)
+			require.NoError(t, err)
+			require.True(t, found)
+			state.ExtractorVersions = snapshotJSON(t, oldVersions)
+			if mode == "1" {
+				path := merkleTreeFile(entry.Path)
+				baseline, err := merkle.Load(path)
+				require.NoError(t, err)
+				tree := merkle.Build(entry.Path, slices.Collect(maps.Keys(files)), baseline, func(rel string) string {
+					lang := ExtractorLangForFile(rel)
+					if v, ok := oldVersions[lang]; ok {
+						policy, _, _ := strings.Cut(merkleSaltFor(rel), "|")
+						return policy + "|" + lang + "@" + strconv.Itoa(v)
+					}
+					return merkleSaltFor(rel)
+				})
+				require.NoError(t, tree.Save(path))
+				state.WorkspaceFP = tree.Root
+			}
+			require.NoError(t, store.SetRepoIndexState(state))
+			restart := func() *MultiIndexer {
+				return NewMultiIndexer(store, current, search.NewNull(), cm, zap.NewNop())
+			}
+			warm := restart()
+			result, err := warm.ReconcileRepoCtx(t.Context(), entry, prior)
+			require.NoError(t, err)
+			require.False(t, result.FullRetrack)
+			require.Equal(t, len(oldVersions), result.StaleFileCount, "unchanged JavaScript must not be re-extracted")
+			require.Equal(t, want, params(t, store))
+			require.Equal(t, inheritance(clean), inheritance(store))
+			got := analysis.AnalyzeImpactContext(t.Context(), store, seeds, nil, nil)
+			require.Equal(t, impact.ByDepth, got.ByDepth)
+			require.Equal(t, impact.Summary, got.Summary)
+			state, found, err = store.GetRepoIndexState(entry.Name)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Empty(t, ExtractorVersionStaleLangs(state.ExtractorVersions))
+			again, err := restart().ReconcileRepoCtx(t.Context(), entry, warm.FileMtimes(entry.Name))
+			require.NoError(t, err)
+			require.False(t, again.FullRetrack)
+			require.Zero(t, again.StaleFileCount)
+		})
+	}
+}
 
 // Seed the type-only payload produced by v2 for an exported C++ class.
 type preExportMacroCpp struct{ parser.Extractor }

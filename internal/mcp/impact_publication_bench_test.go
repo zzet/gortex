@@ -144,20 +144,22 @@ func BenchmarkReachBuildIndex(b *testing.B) {
 				if stats.NodesIndexed == 0 || stats.NodesIndexed != warm.NodesIndexed || stats.EntriesD1 != warm.EntriesD1 {
 					b.Fatalf("inconsistent publication: sample=%+v timed=%+v", warm, stats)
 				}
-				var direct, complete int
+				var direct, inferred, complete int
 				for _, id := range seeds {
-					d1, _, _, hit, lowerBound := reach.LookupCached(g, id)
+					d1, _, _, hit, status := reach.LookupCached(g, id)
 					if !hit || len(d1) == 0 {
 						b.Fatalf("missing published consumers for %s", id)
 					}
 					direct += len(d1)
-					if !lowerBound {
+					inferred += len(status.Inferred[0])
+					if !status.Truncated {
 						complete++
 					}
 				}
 				reads.report(b)
 				b.ReportMetric(float64(stats.NodesIndexed), "indexed/op")
 				b.ReportMetric(float64(direct)/float64(len(seeds)), "direct/root")
+				b.ReportMetric(float64(inferred)/float64(len(seeds)), "inferred/root")
 				b.ReportMetric(100*float64(complete)/float64(len(seeds)), "complete_%")
 			})
 		}
@@ -230,7 +232,8 @@ func BenchmarkImpactContract(b *testing.B) {
 					b.Fatalf("did not exercise the bound: rows=%d candidates=%d", reads.scanned, reads.candidates)
 				}
 				reads.report(b)
-				b.ReportMetric(float64(len(result.ByDepth[1])), "direct/root")
+				b.ReportMetric(float64(len(result.ScoredAtDepth(1))), "direct/root")
+				b.ReportMetric(float64(result.InferredCount), "inferred/root")
 				if result.LowerBound || result.Truncated {
 					b.ReportMetric(0, "complete_%")
 				} else {

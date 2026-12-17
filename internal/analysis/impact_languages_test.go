@@ -97,9 +97,9 @@ func RunSelect(p *Planner) error { return p.Plan(".", "README.md") }
 type signatureImpactWant struct {
 	seed        string
 	typedOwners []string // one occurrence per parameter
-	direct      []string
-	independent string // an additional reference from the callable itself
-	unverified  bool
+	direct      []string // ordinary, scored rows
+	inferred    []string // terminal signature users
+	independent string   // an additional reference from the callable itself
 	risk        RiskLevel
 }
 
@@ -133,14 +133,10 @@ func checkSignatureImpact(t *testing.T, g *graph.Graph, want signatureImpactWant
 	} else {
 		require.Equal(t, []string{want.independent}, independent)
 		// Isolate the typed_as path when the language also emits a direct
-		// owner reference. A view without that reference must still warn.
+		// owner reference. Without that reference only an inference remains.
 		r := &hidingImpactReader{Reader: g, store: g, hidden: want.independent}
 		got := AnalyzeImpactContext(t.Context(), r, []string{want.seed}, nil, nil)
-		require.Zero(t, got.TotalAffected, got.Summary)
-		require.True(t, got.UnverifiedParameterType, got.Summary)
-		require.True(t, got.LowerBound, got.Summary)
-		require.False(t, got.Truncated, got.Summary)
-		require.Equal(t, RiskMedium, got.Risk)
+		checkSignatureRows(t, got, signatureImpactWant{inferred: []string{want.independent}, risk: RiskLow})
 	}
 
 	seeds := []string{want.seed}
@@ -149,19 +145,36 @@ func checkSignatureImpact(t *testing.T, g *graph.Graph, want signatureImpactWant
 		t.Run(path, func(t *testing.T) {
 			r := signatureReader(t, path, g, seeds)
 			got := AnalyzeImpactContext(t.Context(), r, seeds, nil, nil)
-			require.ElementsMatch(t, want.direct, idSet(got.ByDepth[1]), got.Summary)
-			require.Equal(t, len(want.direct), got.TotalAffected, got.Summary)
-			require.Equal(t, want.unverified, got.UnverifiedParameterType, got.Summary)
-			require.Equal(t, want.unverified, got.LowerBound, got.Summary)
-			require.False(t, got.Truncated, got.Summary)
-			require.Empty(t, got.Boundaries, got.Summary)
-			require.Equal(t, want.risk, got.Risk, got.Summary)
-			if want.unverified {
-				require.Contains(t, got.Summary, "unverified parameter type")
-			} else {
-				require.NotContains(t, got.Summary, "lower bound")
-			}
+			checkSignatureRows(t, got, want)
 		})
+	}
+}
+
+func checkSignatureRows(t *testing.T, got *ImpactResult, want signatureImpactWant) {
+	t.Helper()
+	require.ElementsMatch(t, want.direct, idSet(got.ScoredAtDepth(1)), got.Summary)
+	require.Equal(t, len(want.direct), got.ScoredTotal(), got.Summary)
+	require.Equal(t, len(want.inferred), got.InferredCount, got.Summary)
+	require.Equal(t, len(want.direct)+len(want.inferred), got.TotalAffected, got.Summary)
+	require.Len(t, got.ByDepth[1], got.TotalAffected, got.Summary)
+	var inferred []string
+	for i, row := range got.ByDepth[1] {
+		require.Equal(t, i >= len(want.direct), row.InferredParameterType, row.ID)
+		if row.InferredParameterType {
+			require.Equal(t, "INFERRED", row.ConfidenceLabel, row.ID)
+			inferred = append(inferred, row.ID)
+		}
+	}
+	require.ElementsMatch(t, want.inferred, inferred, got.Summary)
+	require.True(t, slices.IsSorted(inferred), got.Summary)
+	require.Equal(t, len(want.inferred) > 0, got.UnverifiedParameterType, got.Summary)
+	require.False(t, got.LowerBound, got.Summary)
+	require.False(t, got.Truncated, got.Summary)
+	require.Empty(t, got.Boundaries, got.Summary)
+	require.Equal(t, want.risk, got.Risk, got.Summary)
+	require.NotContains(t, got.Summary, "lower bound")
+	if len(want.inferred) > 0 {
+		require.Contains(t, got.Summary, fmt.Sprintf("%d inferred", len(want.inferred)))
 	}
 }
 
@@ -197,19 +210,20 @@ class User {}
 }
 `, signatureImpactWant{
 			seed: "Nested.java::User", typedOwners: []string{"Nested.java::Outer.save"},
-			unverified: true, risk: RiskMedium,
+			inferred: []string{"Nested.java::Outer.save"}, risk: RiskLow,
 		}},
 		{"users.kt", `class User
 fun save(user: User) {}
 `, signatureImpactWant{
 			seed: "users.kt::User", typedOwners: []string{"users.kt::save"},
-			unverified: true, risk: RiskMedium,
+			inferred: []string{"users.kt::save"}, risk: RiskLow,
 		}},
 		{"Users.cs", `class User {}
 class Controller { public void Save(User value) {} }
+class Generic { public void Ignore<User>(User value) {} }
 `, signatureImpactWant{
-			seed: "Users.cs::User", typedOwners: []string{"Users.cs::Controller.Save"},
-			unverified: true, risk: RiskMedium,
+			seed: "Users.cs::User", typedOwners: []string{"Users.cs::Controller.Save", "Users.cs::Generic.Ignore"},
+			inferred: []string{"Users.cs::Controller.Save"}, risk: RiskLow,
 		}},
 		{"wrapped.ts", `import * as vendor from "vendor";
 export interface User { id: number }
@@ -229,7 +243,7 @@ class Box<User> { save(users: User[]) {} }
 function unknown(value: Partial<other.User>) {}
 `, signatureImpactWant{
 			seed: "qualified.ts::User", typedOwners: []string{"qualified.ts::unknown"},
-			unverified: true, risk: RiskMedium,
+			inferred: []string{"qualified.ts::unknown"}, risk: RiskLow,
 		}},
 		{"optional.py", `from typing import Optional
 class User:
@@ -245,7 +259,7 @@ def save(value: Optional[User]):
 fn save(value: Option<&User>) {}
 `, signatureImpactWant{
 			seed: "option.rs::User", typedOwners: []string{"option.rs::save"},
-			unverified: true, risk: RiskMedium,
+			inferred: []string{"option.rs::save"}, risk: RiskLow,
 		}},
 		{"plain.go", `package local
 type User struct{}
@@ -259,7 +273,7 @@ type User struct{}
 func Save(value *User) {}
 `, signatureImpactWant{
 			seed: "pointer.go::User", typedOwners: []string{"pointer.go::Save"},
-			unverified: true, risk: RiskMedium,
+			inferred: []string{"pointer.go::Save"}, risk: RiskLow,
 		}},
 		{"qualified.go", `package local
 import "net/http"
@@ -267,7 +281,7 @@ type Request struct{}
 func Serve(value *http.Request) {}
 `, signatureImpactWant{
 			seed: "qualified.go::Request", typedOwners: []string{"qualified.go::Serve"},
-			unverified: true, risk: RiskMedium,
+			risk: RiskLow,
 		}},
 	} {
 		t.Run(tc.file, func(t *testing.T) {
@@ -289,7 +303,66 @@ export function save(user: User) {}
 	})
 	checkSignatureImpact(t, g, signatureImpactWant{
 		seed: "model.ts::User", typedOwners: []string{"model.ts::local", "api.ts::save"},
-		direct: []string{"model.ts::local"}, unverified: true, risk: RiskMedium,
+		direct: []string{"model.ts::local"}, inferred: []string{"api.ts::save"}, risk: RiskLow,
+	})
+}
+
+func TestImpactFromSourceCrossFileParameterExclusions(t *testing.T) {
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewJavaExtractor())
+	reg.Register(languages.NewGoExtractor())
+	reg.Register(languages.NewTypeScriptExtractor())
+	t.Run("go", func(t *testing.T) {
+		g := indexImpactFiles(t, reg, map[string]string{
+			"model.go": "package local\ntype Request struct{}\n",
+			"handlers.go": `package local
+import web "net/http"
+func Handle(before, after *Request) {}
+func Call() { Handle(nil, nil) }
+func Remote(req *web.Request) {}
+func Shadow[Request any](req *Request) {}
+type Box[T any] struct{}
+func (b Box[Request]) Store(req *Request) {}
+`,
+		})
+		require.True(t, slices.ContainsFunc(g.GetInEdges("handlers.go::Handle"), func(e *graph.Edge) bool {
+			return e.Kind == graph.EdgeCalls && e.From == "handlers.go::Call"
+		}), "a real caller must not be followed from the inferred owner")
+		checkSignatureImpact(t, g, signatureImpactWant{
+			seed: "model.go::Request",
+			typedOwners: []string{"handlers.go::Handle", "handlers.go::Handle", "handlers.go::Remote",
+				"handlers.go::Shadow", "handlers.go::Box[Request].Store"},
+			inferred: []string{"handlers.go::Handle"}, risk: RiskLow,
+		})
+	})
+	t.Run("java", func(t *testing.T) {
+		g := indexImpactFiles(t, reg, map[string]string{
+			"User.java": "package local; class User {}\n",
+			"Controller.java": `package local;
+class Controller { void save(local.User value) {} }
+class Remote { void save(vendor.User value) {} }
+class Generic<User> { void save(User value) {} }
+`,
+		})
+		checkSignatureImpact(t, g, signatureImpactWant{
+			seed:        "User.java::User",
+			typedOwners: []string{"Controller.java::Controller.save", "Controller.java::Remote.save", "Controller.java::Generic.save"},
+			inferred:    []string{"Controller.java::Controller.save"}, risk: RiskLow,
+		})
+	})
+	t.Run("typescript", func(t *testing.T) {
+		g := indexImpactFiles(t, reg, map[string]string{
+			"model.ts": "export interface User { id: number }\n",
+			"api.ts": `import * as model from "./model";
+export function save(value: model.User) {}
+export function echo<User>(value: Partial<User>) {}
+class Box<User> { save(values: User[]) {} }
+`,
+		})
+		checkSignatureImpact(t, g, signatureImpactWant{
+			seed: "model.ts::User", typedOwners: []string{"api.ts::save", "api.ts::echo", "api.ts::Box.save"},
+			inferred: []string{"api.ts::save"}, risk: RiskLow,
+		})
 	})
 }
 
@@ -316,7 +389,7 @@ function shadow<User>(value: User) {}
 	legacy.AddBatch(nodes, indexed.AllEdges())
 	checkSignatureImpact(t, legacy, signatureImpactWant{
 		seed: "legacy.ts::User", typedOwners: []string{"legacy.ts::plain", "legacy.ts::wrapped", "legacy.ts::shadow"},
-		direct: []string{"legacy.ts::plain"}, unverified: true, risk: RiskMedium,
+		direct: []string{"legacy.ts::plain"}, inferred: []string{"legacy.ts::wrapped"}, risk: RiskLow,
 	})
 }
 
@@ -340,7 +413,7 @@ func TestImpactFromSourceThirtyControllers(t *testing.T) {
 			"User.java": "class User {}\n", "Controllers.java": controllers.String(),
 		})
 		checkSignatureImpact(t, g, signatureImpactWant{
-			seed: "User.java::User", typedOwners: owners, unverified: true, risk: RiskMedium,
+			seed: "User.java::User", typedOwners: owners, inferred: owners, risk: RiskLow,
 		})
 	})
 }
