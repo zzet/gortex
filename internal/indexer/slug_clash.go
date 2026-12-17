@@ -344,7 +344,65 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 		proj, _ := grant(c, "project", c.opProj, cp, projTaken)
 		out[c.prefix] = slugPair{ws: ws, proj: proj, workspaceConfigured: configured}
 	}
+	mi.warnDefaultGroupCollisions(cands, out)
 	return out
+}
+
+// warnDefaultGroupCollisions logs when an operator override gives a configured
+// repository the same workspace and project IDs as a repository in the default
+// group (one without workspace config). They remain separate analysis groups,
+// so the override is kept, but a contract with the same ID in both can produce
+// ambiguous contract-bridge IDs.
+func (mi *MultiIndexer) warnDefaultGroupCollisions(cands []*slugCandidate, grants map[string]slugPair) {
+	// Cheap exits first: this runs on every slug resolution, so the common
+	// case (no operator override, or warnings off) must not allocate.
+	if mi.logger == nil || !mi.logger.Core().Enabled(zap.WarnLevel) {
+		return
+	}
+	hasOverride := false
+	for _, c := range cands {
+		if c.opWS != "" {
+			hasOverride = true
+			break
+		}
+	}
+	if !hasOverride {
+		return
+	}
+	// Index the default group by (workspace, project) so only real collisions
+	// are visited.
+	defaults := map[[2]string][]*slugCandidate{}
+	for _, def := range cands {
+		if d := grants[def.prefix]; !d.workspaceConfigured {
+			defaults[[2]string{d.ws, d.proj}] = append(defaults[[2]string{d.ws, d.proj}], def)
+		}
+	}
+	if len(defaults) == 0 {
+		return
+	}
+	for _, cfgd := range cands {
+		g := grants[cfgd.prefix]
+		if cfgd.opWS == "" || !g.workspaceConfigured {
+			continue
+		}
+		for _, def := range defaults[[2]string{g.ws, g.proj}] {
+			// A checkout and its own unconfigured worktree are one repository.
+			if def.prefix == cfgd.prefix || (cfgd.family != "" && cfgd.family == def.family) {
+				continue
+			}
+			// Per daemon (MultiIndexer) lifetime, unbounded by design: the
+			// key set is limited by the number of colliding repo pairs. The
+			// roots are part of the key so a different repository tracked
+			// later under a reused prefix warns again.
+			key := strings.Join([]string{cfgd.prefix, cfgd.root, def.prefix, def.root, g.ws, g.proj}, "\x00")
+			if _, dup := mi.defaultGroupCollisionWarned.LoadOrStore(key, struct{}{}); dup {
+				continue
+			}
+			mi.logger.Warn("a workspace override puts a configured repository on the same workspace/project IDs as a repository in the default group; they stay separate analysis groups, but contract bridges between them may be ambiguous",
+				zap.String("configured_repo", cfgd.prefix), zap.String("default_group_repo", def.prefix),
+				zap.String("workspace", g.ws), zap.String("project", g.proj))
+		}
+	}
 }
 
 // gitFamily is the git common directory of root: the key every linked worktree
