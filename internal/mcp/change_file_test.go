@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -63,7 +64,19 @@ func TestChangeFileDetectScopesBeforeFreshnessAndImpact(t *testing.T) {
 	require.Equal(t, []any{"other.go"}, unrelated["changed_files"])
 	require.Equal(t, []any{"other.go"}, unrelated["pending_files"])
 	require.Equal(t, float64(0), unrelated["total_affected"])
-	for _, file := range []string{"namer.go", "absent.go", "*.go", ":(exclude)other.go"} {
+	clean := []string{"namer.go", "absent.go", "*.go", "tar[g]et.go"}
+	const exclude = ":(exclude)other.go"
+	if runtime.GOOS == "windows" {
+		// filepath.IsLocal rejects colons before Git sees the pathspec.
+		res := changeFileCall(t, s, "detect", exclude, map[string]any{"scope": "all"})
+		require.True(t, res.IsError, toolResultText(res))
+		var invalid StructuredError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(res)), &invalid))
+		require.Equal(t, ErrCodeInvalidArgument, invalid.ErrorCode)
+	} else {
+		clean = append(clean, exclude)
+	}
+	for _, file := range clean {
 		p := detect(file, "all")
 		require.Equal(t, file, p["target_file"])
 		require.Empty(t, p["changed_files"])
