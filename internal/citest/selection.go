@@ -682,6 +682,6 @@ func (m Manifest) Summary() string {
 	if len(m.MacOS.Matched) > 0 {
 		b.WriteByte('\n')
 	}
-	b.WriteString("Full lint, builds, the macOS build and security checks remain enabled.\nAffected-run coverage is partial and is not uploaded as whole-repository coverage.\n")
+	b.WriteString("Full lint, the Linux and Windows builds and security checks remain enabled; the macOS build runs with the macOS test partitions.\nAffected-run coverage is partial and is not uploaded as whole-repository coverage.\n")
 	return b.String()
 }

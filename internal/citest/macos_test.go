@@ -45,7 +45,7 @@ func TestMacOSPartitionsOmittedFromPRWithoutSensitivePathOrLabel(t *testing.T) {
 	f := newFixture(t)
 	m := f.plan(f.change("leaf/value.go"))
 	requireAffected(t, m)
-	if m.MacOS.Selected || len(macOSRows(m)) != 0 || len(m.MacOS.Matched) != 0 || !strings.Contains(m.MacOS.Reason, "no macOS-sensitive change") {
+	if m.MacOS.Selected || len(macOSRows(m)) != 0 || len(m.MacOS.Matched) != 0 || !strings.Contains(m.MacOS.Reason, macOSLabel) {
 		t.Fatalf("macOS partitions planned for an ordinary change: %+v %v", m.MacOS, m.Matrix)
 	}
 	if len(m.Matrix.Include) == 0 {
@@ -61,7 +61,9 @@ func TestMacOSPartitionsOmittedFromPRWithoutSensitivePathOrLabel(t *testing.T) {
 	}
 }
 
-func TestMacOSPartitionsSelectedForSensitiveChanges(t *testing.T) {
+// A macOS-sensitive change does not run macOS on its own: the plan names
+// the paths and suggests the label.
+func TestMacOSSensitiveChangesAreAdviceNotSelection(t *testing.T) {
 	for _, tc := range []struct {
 		name, path, text, rule string
 		full                   bool
@@ -78,8 +80,11 @@ func TestMacOSPartitionsSelectedForSensitiveChanges(t *testing.T) {
 			if tc.full != (m.Mode == "full") {
 				t.Fatalf("mode %s: %s", m.Mode, m.Reason)
 			}
-			if !m.MacOS.Selected || len(macOSRows(m)) == 0 || !slices.Contains(m.MacOS.Matched, MacOSMatch{Path: tc.path, Rule: tc.rule}) || !strings.Contains(m.MacOS.Reason, tc.rule) {
-				t.Fatalf("macOS-sensitive change did not select macOS: %+v %v", m.MacOS, m.Matrix)
+			if m.MacOS.Selected || len(macOSRows(m)) != 0 {
+				t.Fatalf("a macOS-sensitive change selected macOS without a label: %+v %v", m.MacOS, m.Matrix)
+			}
+			if !slices.Contains(m.MacOS.Matched, MacOSMatch{Path: tc.path, Rule: tc.rule}) || !strings.Contains(m.MacOS.Reason, tc.rule) || !strings.Contains(m.MacOS.Reason, "add the "+macOSLabel+" label") {
+				t.Fatalf("the plan does not name the macOS-sensitive change: %+v", m.MacOS)
 			}
 		})
 	}
@@ -93,8 +98,8 @@ func TestMacOSDeletedDarwinTaggedFileIsReadFromBase(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := f.plan(f.commit())
-	if !m.MacOS.Selected || !slices.Contains(m.MacOS.Matched, MacOSMatch{Path: "leaf/notify.go", Rule: "darwin build constraint"}) {
-		t.Fatalf("deleted darwin file did not select macOS: %+v", m.MacOS)
+	if m.MacOS.Selected || !slices.Contains(m.MacOS.Matched, MacOSMatch{Path: "leaf/notify.go", Rule: "darwin build constraint"}) {
+		t.Fatalf("deleted darwin file was not named: %+v", m.MacOS)
 	}
 }
 
@@ -232,8 +237,8 @@ func TestMacOSBlockCommentHeaderConstraintIsRead(t *testing.T) {
 	f := newFixture(t)
 	f.write("leaf/notify.go", "/*\nLicence text\nwithout star prefixes.\n*/\n\n//go:build darwin\n\npackage leaf\nfunc notify() int { return 42 }\n")
 	m := f.plan(f.commit())
-	if !m.MacOS.Selected || !slices.Contains(m.MacOS.Matched, MacOSMatch{Path: "leaf/notify.go", Rule: "darwin build constraint"}) {
-		t.Fatalf("darwin-only file behind a block comment did not select macOS: %+v", m.MacOS)
+	if m.MacOS.Selected || !slices.Contains(m.MacOS.Matched, MacOSMatch{Path: "leaf/notify.go", Rule: "darwin build constraint"}) {
+		t.Fatalf("darwin-only file behind a block comment was not named: %+v", m.MacOS)
 	}
 }
 
@@ -264,14 +269,14 @@ func TestMacOSChangeThatRemovesAFileFromTheDarwinBuild(t *testing.T) {
 				f.write(tc.path, tc.new)
 			}
 			m := f.plan(f.commit())
+			if m.MacOS.Selected || len(macOSRows(m)) != 0 {
+				t.Fatalf("macOS selected without a label: %+v", m.MacOS)
+			}
 			if tc.want == "" {
-				if m.MacOS.Selected || len(m.MacOS.Matched) != 0 {
-					t.Fatalf("macOS selected without a darwin build change: %+v", m.MacOS)
+				if len(m.MacOS.Matched) != 0 {
+					t.Fatalf("a change without a darwin build change was named: %+v", m.MacOS)
 				}
 				return
-			}
-			if !m.MacOS.Selected || len(macOSRows(m)) == 0 {
-				t.Fatalf("macOS not selected: %+v", m.MacOS)
 			}
 			found := false
 			for _, match := range m.MacOS.Matched {
@@ -284,7 +289,7 @@ func TestMacOSChangeThatRemovesAFileFromTheDarwinBuild(t *testing.T) {
 	}
 }
 
-func TestMacOSDeletedFileThatBuiltOnDarwinSelectsPartitions(t *testing.T) {
+func TestMacOSDeletedFileThatBuiltOnDarwinIsNamed(t *testing.T) {
 	f := newFixture(t)
 	f.write("leaf/notify.go", "//go:build darwin || linux\n\npackage leaf\nfunc notify() int { return 1 }\n")
 	f.base = f.commit()
@@ -292,8 +297,8 @@ func TestMacOSDeletedFileThatBuiltOnDarwinSelectsPartitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := f.plan(f.commit())
-	if !m.MacOS.Selected || !slices.Contains(m.MacOS.Matched, MacOSMatch{Path: "leaf/notify.go", Rule: "darwin build constraint"}) {
-		t.Fatalf("deleted darwin-built file did not select macOS: %+v", m.MacOS)
+	if m.MacOS.Selected || !slices.Contains(m.MacOS.Matched, MacOSMatch{Path: "leaf/notify.go", Rule: "darwin build constraint"}) {
+		t.Fatalf("deleted darwin-built file was not named: %+v", m.MacOS)
 	}
 }
 
@@ -336,5 +341,54 @@ func TestMacOSManifestWithoutTestJobsForSelectedPackagesIsRefused(t *testing.T) 
 	_, err = f.planner.Validate(t.Context(), bad, target, bad.Census[target])
 	if err == nil || !strings.Contains(err.Error(), "no test jobs") {
 		t.Fatalf("manifest whose packages have no test job accepted: %v", err)
+	}
+}
+
+// macOS runners are the scarcest: a pull request has no macOS rows unless it
+// asks for them. Pushes to main, nightly and manual runs, ci:full and
+// CI_FULL_TESTS keep them, so main keeps its macOS coverage.
+func TestMacOSRowsOnlyOnMainDeepRunsAndRequestedPullRequests(t *testing.T) {
+	f := newFixture(t)
+	ordinary := f.change("leaf/value.go")
+	f.git("reset", "--hard", f.base)
+	f.write(".github/workflows/ci.yml", "name: CI\n")
+	f.write("leaf/value_darwin.go", "package leaf\nfunc darwinOnly() int { return 42 }\n")
+	sensitive := f.commit()
+	pr := func(head string, edit func(*Event)) Event {
+		e := f.pullRequestEvent(head)
+		if edit != nil {
+			edit(&e)
+		}
+		return e
+	}
+	all := []string{"indexer:1/2", "indexer:2/2", "mcp", "store", "rest", "rest-cli-bench", darwinRacePartition}
+	for _, tc := range []struct {
+		name  string
+		event func() Event
+		want  []string
+	}{
+		{"default pull request", func() Event { return pr(ordinary, nil) }, nil},
+		// The workflow change also makes this a full-suite plan.
+		{"pull request with macOS-sensitive paths", func() Event { return pr(sensitive, nil) }, nil},
+		{"Dependabot pull request", func() Event { return pr(ordinary, func(e *Event) { e.Author = "dependabot[bot]" }) }, nil},
+		{"push to main", func() Event { return Event{Name: "push", Head: ordinary, Ref: "refs/heads/main"} }, all[:6]},
+		{"nightly", func() Event { return Event{Name: "schedule", Head: ordinary, Ref: "refs/heads/main"} }, all},
+		{"manual", func() Event { return Event{Name: "workflow_dispatch", Head: ordinary, Ref: "refs/heads/main"} }, all},
+		{"ci:full", func() Event { return pr(ordinary, func(e *Event) { e.Labels = []string{"ci:full"} }) }, all},
+		{"CI_FULL_TESTS", func() Event { return pr(ordinary, func(e *Event) { e.Full = true }) }, all},
+		{"ci:macos", func() Event { return pr(ordinary, func(e *Event) { e.Labels = []string{macOSLabel} }) }, []string{"mcp", "rest"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := f.planner.Plan(t.Context(), tc.event())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := macOSRows(m); !slices.Equal(got, tc.want) || m.MacOS.Selected != (len(tc.want) > 0) {
+				t.Fatalf("macOS rows %v (selected=%t: %s), want %v", got, m.MacOS.Selected, m.MacOS.Reason, tc.want)
+			}
+			if len(m.Matrix.Include) == len(macOSRows(m)) {
+				t.Fatalf("the Linux and Windows rows are gone: %v", m.Matrix.Include)
+			}
+		})
 	}
 }

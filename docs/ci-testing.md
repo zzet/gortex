@@ -8,7 +8,7 @@ selection. Pushes to `main`, the nightly run and manual `workflow_dispatch`
 runs use the full cross-platform suite; see [Deep runs](#deep-runs) for the two
 pieces a plain push leaves to the nightly run. Manual runs also retain the
 extended parser stress gate.
-Pull requests run the macOS test partitions only when they need them; see
+Pull requests run no macOS jobs unless they ask for them; see
 [macOS test partitions on pull requests](#macos-test-partitions-on-pull-requests).
 
 ## Deep runs
@@ -44,7 +44,7 @@ in `rest`.
 
 - Add the **`ci:full`** label to a PR. Adding or removing it starts a new CI run;
   the usual opened, synchronize and reopened events remain enabled. It also
-  runs the macOS test partitions.
+  runs the macOS test partitions and the macOS build.
 - Set the repository Actions variable **`CI_FULL_TESTS`** to **`true`** to roll
   all PRs back to full testing. The default when absent is selective PR testing.
   Remove it or set it to `false` to resume the trial.
@@ -63,45 +63,62 @@ No repository protection or security rules are changed by this trial.
 
 ## macOS test partitions on pull requests
 
-macOS runners are the scarcest in the pool, so a pull request leaves the macOS
-test partitions out of its matrix unless one of these holds:
+macOS runners are the scarcest in the pool, so a pull request runs no macOS
+job, neither the test partitions nor the macOS `build-native` build, unless
+it asks for them:
 
 - The PR has the **`ci:macos`** label. Adding or removing it starts a new CI run.
-- The PR changes a macOS-sensitive path:
-  - a Go file with a darwin file suffix (`_darwin.go`, `_darwin_arm64.go`,
-    `_darwin_test.go`);
-  - a Go file whose build constraint names `darwin`, or builds on macOS but not
-    on Linux (`unix && !linux`), read from the file's header so new files are
-    covered without a list. A change that removes a file from the darwin build
-    also counts: a rename such as `foo.go` to `foo_linux.go`, or a constraint
-    narrowed from `darwin || linux` to `linux`, judged on both the old and new
-    side the way `go/build` reads them (block-comment headers included);
-  - a Go file with a `"darwin"` runtime check or with `import "C"`;
-  - C, C++ and Objective-C sources outside `testdata/`;
-  - `internal/platform/`, `internal/pathkey/`, `internal/pathguard/` and
-    `internal/mcp/view_paths.go` (path identity, case folding and the macOS
-    `/tmp` and `/var` canonicalisation),
-    the file watcher (watcher, storm, realtime and poller sources in
-    `internal/indexer` and the vendored backends under
-    `internal/thirdparty/fswatcher` and `internal/thirdparty/fsnotify`), and the
-    daemon start, launch, lifecycle, socket and process-identity sources in
-    `internal/daemon` and `cmd/gortex` (including `ensure_daemon*`, `cli_daemon*`,
-    `daemon_stop_target*` and `runtime_state*`);
-  - `go.mod`, `go.sum`, `go.work` and `go.work.sum` at any depth;
-  - `.github/workflows/`, `scripts/ci-*/` and `internal/citest/`.
-- The PR asks for the full suite (`ci:full` or `CI_FULL_TESTS=true`), is a
-  Dependabot PR, or its changed paths cannot be determined.
+- The PR asks for the full suite: the **`ci:full`** label or
+  `CI_FULL_TESTS=true`.
+
+Nothing else selects macOS on a pull request. A PR that falls back to the full
+suite (a workflow, module or CI planner change, a Dependabot update, changed
+paths that cannot be determined) runs the full Linux and Windows suite
+without macOS. A default PR therefore never waits for a macOS runner, and the
+**CI result** gate passes without macOS rows.
 
 Pushes to `main`, the nightly run and manual runs always run the macOS test
-partitions; a plain push leaves out only the deep-only `indexer-race` job (see
-[Deep runs](#deep-runs)). The single macOS `build-native` compile job runs on
-every PR either way.
+partitions and the macOS build; a plain push leaves out only the deep-only
+`indexer-race` job (see [Deep runs](#deep-runs)). A macOS regression merged
+without the label shows up on `main`.
+
+The plan still checks a pull request's changed paths for macOS-sensitive ones
+and lists them in the job summary with a hint to add `ci:macos`. They do not
+select macOS on their own. A path is macOS-sensitive when it is:
+
+- a Go file with a darwin file suffix (`_darwin.go`, `_darwin_arm64.go`,
+  `_darwin_test.go`);
+- a Go file whose build constraint names `darwin`, or builds on macOS but not
+  on Linux (`unix && !linux`), read from the file's header so new files are
+  covered without a list. A change that removes a file from the darwin build
+  also counts: a rename such as `foo.go` to `foo_linux.go`, or a constraint
+  narrowed from `darwin || linux` to `linux`, judged on both the old and new
+  side the way `go/build` reads them (block-comment headers included);
+- a Go file with a `"darwin"` runtime check or with `import "C"`;
+- C, C++ and Objective-C sources outside `testdata/`;
+- `internal/platform/`, `internal/pathkey/`, `internal/pathguard/` and
+  `internal/mcp/view_paths.go` (path identity, case folding and the macOS
+  `/tmp` and `/var` canonicalisation),
+  the file watcher (watcher, storm, realtime and poller sources in
+  `internal/indexer` and the vendored backends under
+  `internal/thirdparty/fswatcher` and `internal/thirdparty/fsnotify`), and the
+  daemon start, launch, lifecycle, socket and process-identity sources in
+  `internal/daemon` and `cmd/gortex` (including `ensure_daemon*`, `cli_daemon*`,
+  `daemon_stop_target*` and `runtime_state*`);
+- `go.mod`, `go.sum`, `go.work` and `go.work.sum` at any depth;
+- `.github/workflows/`, `scripts/ci-*/` and `internal/citest/`.
+
+One case still selects macOS without a request: when every selected package
+builds only on macOS, the plan keeps the macOS rows, because no other job
+would test the change.
 
 `test-selection.json` records the decision as
 `macos: {selected, reason, label, matched_paths}`, and the job summary lists the
 matched paths. The **CI result** gate gets the decision as a plan output: an
 unselected macOS partition is not required, a selected one that fails fails the
-gate, and a run on any other event must have selected macOS.
+gate, and a run on any other event must have selected macOS. The
+`build-native` job waits for the plan and builds macOS only when it selected
+macOS.
 
 Labels other than `ci:macos` and `ci:full` still start a workflow run, because
 GitHub cannot filter label events by name. That run uses its own concurrency
@@ -184,7 +201,7 @@ about seven minutes and the rest of `rest` about 26, so sharing one budget left
 almost no room for a rerun.
 macOS `indexer-race` has its own budget for watcher race tests. The deep
 layout is 19 test jobs; a plain push to `main` runs 18 (no `indexer-race`),
-and a pull request that leaves macOS out runs at most 12.
+and a pull request without `ci:macos` or `ci:full` runs at most 12.
 `go run ./scripts/ci-test --check-workflow .github/workflows/ci.yml` checks that
 each target covers every group exactly once.
 
@@ -249,8 +266,9 @@ The dynamic matrix omits test partitions with no selected packages. Selected
 packages retain all their tests, examples and fuzz seeds, the existing census,
 batching, race/panic/crash handling, rerun rules and failure logs. Linux retains
 race detection and coverage. macOS/Windows retain native execution; whenever the
-indexer is selected on a pull request, or in any deep run, the independent macOS
-`indexer-race` job runs the watcher tests under race detection.
+indexer is selected on a pull request that runs macOS, or in any deep run, the
+independent macOS `indexer-race` job runs the watcher tests under race
+detection.
 
 A small Linux race smoke uses the existing production wiring tests
 `TestDaemon_EndToEnd_ToolHandlerCanReturnItsDispatchSlot` and

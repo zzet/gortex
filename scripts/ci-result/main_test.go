@@ -61,7 +61,9 @@ func TestCIResultGateAcceptsValidReceipts(t *testing.T) {
 		{name: "explicit empty PR", event: "pull_request",
 			outputs: map[string]string{"has_tests": "false", "empty_ok": "true"},
 			results: map[string]string{"test": "skipped"}},
-		{name: "full PR", event: "pull_request", outputs: map[string]string{"mode": "full"},
+		// A full PR (a workflow or module change, for one) has no macOS
+		// rows unless it asks for them.
+		{name: "full PR without macOS", event: "pull_request", outputs: map[string]string{"mode": "full"},
 			results: map[string]string{"smoke": "skipped"}},
 		{name: "full main", event: "push", outputs: map[string]string{"mode": "full", "macos": "true"},
 			results: map[string]string{"smoke": "skipped", "benchmark": "skipped"}},
@@ -187,6 +189,8 @@ func assertCIWorkflowWiring(t *testing.T, input string) {
 		// The test build cache: restored everywhere, saved only from main.
 		"uses: actions/cache/restore@", "uses: actions/cache/save@",
 		"github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')",
+		// The macOS build follows the plan's macOS decision.
+		"needs.plan.outputs.macos == 'true' && '[\"macos-latest\", \"windows-latest\"]' || '[\"windows-latest\"]'",
 	} {
 		if !strings.Contains(text, required) {
 			t.Errorf("workflow is missing required wiring %q", required)
