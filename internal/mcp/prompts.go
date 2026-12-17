@@ -15,6 +15,13 @@ import (
 	"github.com/zzet/gortex/internal/textsafe"
 )
 
+func writePromptImpactRisk(b *strings.Builder, impact *analysis.ImpactResult) {
+	fmt.Fprintf(b, "**Risk: %s**\n\n", impact.Risk)
+	if impact.LowerBound {
+		fmt.Fprintf(b, "%s\n\n", impactResultIssues(impact).detail())
+	}
+}
+
 func (s *Server) registerPrompts() {
 	s.addPrompt(
 		mcp.NewPrompt("pre_commit",
@@ -111,7 +118,7 @@ func (s *Server) handlePromptPreCommit(ctx context.Context, req mcp.GetPromptReq
 	}
 	impact := s.analyzeImpactLazy(ctx, symbolIDs)
 
-	fmt.Fprintf(&b, "**Risk: %s**\n\n", impact.Risk)
+	writePromptImpactRisk(&b, impact)
 	fmt.Fprintf(&b, "Changed: %d symbols in %d files\n\n", len(diff.ChangedSymbols), len(diff.ChangedFiles))
 
 	b.WriteString("### Changed Symbols\n")
@@ -300,7 +307,7 @@ func (s *Server) handlePromptSafeToChange(ctx context.Context, req mcp.GetPrompt
 
 	impact := s.analyzeImpactLazy(ctx, validIDs)
 
-	fmt.Fprintf(&b, "**Risk: %s**\n\n", impact.Risk)
+	writePromptImpactRisk(&b, impact)
 	fmt.Fprintf(&b, "Symbols to change: %s\n\n", instructionLabel(strings.Join(validIDs, ", ")))
 
 	if len(impact.ByDepth) > 0 {

@@ -2,23 +2,36 @@ package reach
 
 import (
 	"context"
-	"strings"
+	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
 )
+
+// Status distinguishes a physical read limit from unresolved type evidence.
+// UnverifiedOwners is read-only, not a result tier: another seed may already
+// establish the same dependency, so callers must reconcile it before reporting.
+type Status struct {
+	Truncated        bool
+	UnverifiedOwners []string
+}
+
+func (s Status) Incomplete() bool {
+	return s.Truncated || len(s.UnverifiedOwners) != 0
+}
 
 // WalkImpactLive walks the selected reader once for all seeds, without
 // consulting base-store records. Consume each tier before reading the next,
 // so a later deadline cannot erase already observed impact. Returning false
 // stops the walk with an incomplete result.
-func WalkImpactLive(ctx context.Context, r graph.Reader, seeds []string, candidateLimit int, consume func(int, []Entry) bool) bool {
+func WalkImpactLive(ctx context.Context, r graph.Reader, seeds []string, candidateLimit int, consume func(int, []Entry) bool) Status {
 	return walkImpact(ctx, r, seeds, candidateLimit, nil, consume)
 }
 
 // A source keeps its first eligible edge. Only files can be promoted by a
 // later call; only parameters can supply an indirect signature dependency.
 type impactCandidate struct {
-	first, call, typed *graph.Edge
+	first, call *graph.Edge
+	hasType     bool
 }
 
 func impactEntry(id string, edge *graph.Edge) Entry {
@@ -32,7 +45,8 @@ func impactEntry(id string, edge *graph.Edge) Entry {
 // walkImpact is the admission point for live, lazy, and published impact.
 // A visible incoming edge costs a candidate slot; every physical row, even
 // hidden rows and ownership evidence, costs part of the scan allowance.
-func walkImpact(ctx context.Context, r graph.Reader, seeds []string, remaining int, keep EdgeFilter, consume func(int, []Entry) bool) bool {
+func walkImpact(ctx context.Context, r graph.Reader, seeds []string, remaining int, keep EdgeFilter, consume func(int, []Entry) bool) Status {
+	var status Status
 	// Presence means already walked. A true value marks a wiring-only file
 	// that can still be listed by a subsequent call without walking it twice.
 	visited := make(map[string]bool, len(seeds))
@@ -46,13 +60,15 @@ func walkImpact(ctx context.Context, r graph.Reader, seeds []string, remaining i
 	scan := maxLookupEdges
 	for depth := 1; depth <= 3 && len(current) > 0; depth++ {
 		if ctx.Err() != nil || remaining <= 0 || scan <= 0 {
-			return true
+			status.Truncated = true
+			break
 		}
 		batch, err := graph.ReadImpactEdges(ctx, r, current, graph.ImpactEdgeQuery{
 			Accept: ReachableEdge, Limit: min(remaining, scan), ScanLimit: scan, WithMeta: keep != nil,
 		})
 		if err != nil {
-			return true
+			status.Truncated = true
+			break
 		}
 		scan -= batch.Scanned
 		rows := batch.Rows
@@ -61,6 +77,7 @@ func walkImpact(ctx context.Context, r graph.Reader, seeds []string, remaining i
 		}
 
 		var ids []string
+		var types []*graph.Edge
 		candidates := make(map[string]impactCandidate)
 		for _, target := range current {
 			remaining -= len(rows[target])
@@ -76,25 +93,23 @@ func walkImpact(ctx context.Context, r graph.Reader, seeds []string, remaining i
 				if c.call == nil && e.Kind == graph.EdgeCalls {
 					c.call = e
 				}
-				// Prefer the first verified type edge. Inferred candidates
-				// need independent evidence from the annotation below.
-				if e.Kind == graph.EdgeTypedAs && e.To == target && !e.NameOnly && !e.Provisional {
-					switch {
-					case e.Origin == graph.OriginLSPResolved && e.Confidence > 0 && (c.typed == nil || c.typed.Origin != graph.OriginLSPResolved):
-						c.typed = e
-					case e.Origin == graph.OriginASTInferred && c.typed == nil:
-						c.typed = e
-					}
+				// A parameter can have several type targets in this frontier.
+				// Don't let an inconclusive edge hide a later verified one.
+				if e.Kind == graph.EdgeTypedAs && e.To == target {
+					c.hasType = true
+					types = append(types, e)
 				}
 				candidates[e.From] = c
 			}
 		}
 		if len(ids) == 0 {
-			return batch.Truncated || ctx.Err() != nil
+			status.Truncated = batch.Truncated || ctx.Err() != nil
+			break
 		}
 		kinds, err := graph.GetNodeKindsByIDsContext(ctx, r, ids)
 		if err != nil {
-			return true
+			status.Truncated = true
+			break
 		}
 		// Compact the frontier in discovery order. Bindings stop, wiring
 		// and absent kind rows traverse only, ordinary consumers do both.
@@ -105,7 +120,7 @@ func walkImpact(ctx context.Context, r graph.Reader, seeds []string, remaining i
 			row, known := kinds[id]
 			c := candidates[id]
 			if IsImpactBinding(row.Kind) {
-				if row.Kind == graph.KindParam && c.typed != nil {
+				if row.Kind == graph.KindParam && c.hasType {
 					params = append(params, id)
 				}
 				continue
@@ -123,79 +138,79 @@ func walkImpact(ctx context.Context, r graph.Reader, seeds []string, remaining i
 			}
 		}
 		if len(params) > 0 {
-			owners, scanned, incomplete := signatureOwners(ctx, r, params, keep, scan)
+			owners, scanned, incomplete := signatureOwners(ctx, r, params, keep, scan, &status)
 			scan -= scanned
-			batch.Truncated = batch.Truncated || incomplete
-			var evidence []string
-			for _, param := range params {
-				owner := owners[param]
-				if _, seen := visited[owner]; owner != "" && !seen && candidates[param].typed.Origin == graph.OriginASTInferred {
-					evidence = append(evidence, param, owner, candidates[param].typed.To)
-				}
-			}
-			var nodes map[string]*graph.Node
-			if len(evidence) > 0 {
-				nodes, err = graph.GetNodesByIDsContext(ctx, r, evidence)
-				batch.Truncated = batch.Truncated || err != nil
-			}
-			// Direct owner references at this depth have already won.
-			for _, param := range params {
-				owner := owners[param]
-				if _, seen := visited[owner]; seen || owner == "" {
+			nodes, err := signatureEvidence(ctx, r, types, owners, visited)
+			batch.Truncated = batch.Truncated || incomplete || err != nil
+			// Direct references at this depth have already won.
+			for _, edge := range types {
+				owner := owners[edge.From]
+				if _, seen := visited[owner]; owner == "" || seen {
 					continue
 				}
-				typed := candidates[param].typed
-				if typed.Origin == graph.OriginASTInferred && !localParameterType(nodes[param], nodes[owner], nodes[typed.To]) {
-					continue
+				if !semanticParameterType(edge) {
+					verdict := localParameterType(nodes[edge.From], nodes[owner], nodes[edge.To])
+					if verdict == typeExcluded {
+						continue
+					}
+					if verdict != typeVerified || edge.Origin != graph.OriginASTInferred || edge.NameOnly || edge.Provisional {
+						status.UnverifiedOwners = append(status.UnverifiedOwners, owner)
+						continue
+					}
 				}
 				visited[owner] = false
 				next = append(next, owner)
-				tier = append(tier, impactEntry(owner, typed))
+				tier = append(tier, impactEntry(owner, edge))
 			}
 		}
-		if len(tier) > 0 && !consume(depth, tier) {
-			return true
-		}
-		if batch.Truncated || ctx.Err() != nil {
-			return true
+		if (len(tier) > 0 && !consume(depth, tier)) || batch.Truncated || ctx.Err() != nil {
+			status.Truncated = true
+			break
 		}
 		current = next
 	}
-	return false
+	// A later path, even at another depth, can settle an earlier sighting.
+	if len(status.UnverifiedOwners) != 0 {
+		unresolved := slices.DeleteFunc(status.UnverifiedOwners, func(id string) bool {
+			_, seen := visited[id]
+			return seen
+		})
+		slices.Sort(unresolved)
+		status.UnverifiedOwners = slices.Compact(unresolved)
+	}
+	return status
 }
 
-// localParameterType accepts a same-scope declaration only where the parser
-// retains the original annotation. A canonicalized name (e.g. Go's Request
-// for *http.Request) cannot distinguish an imported type from a local one.
-func localParameterType(param, owner, target *graph.Node) bool {
-	if param == nil || owner == nil || target == nil || target.Name == "" ||
-		(target.Kind != graph.KindType && target.Kind != graph.KindInterface) ||
-		param.FilePath == "" || param.FilePath != owner.FilePath || owner.FilePath != target.FilePath ||
-		owner.HasTypeParam(target.Name) {
-		return false
-	}
-	raw, _ := param.Meta["type"].(string)
-	switch param.Language {
-	case "typescript", "tsx", "python":
-		return raw == target.Name
-	case "rust":
-		ownerMod, _ := owner.Meta["scope_mod"].(string)
-		targetMod, _ := target.Meta["scope_mod"].(string)
-		if ownerMod != targetMod {
-			return false
+func semanticParameterType(e *graph.Edge) bool {
+	return e.Origin == graph.OriginLSPResolved && e.Confidence > 0 && !e.NameOnly && !e.Provisional
+}
+
+// Only inferred signatures need bodies. Fetch a shared type or owner once,
+// even for a hub with many parameters, and only through the selected reader.
+func signatureEvidence(ctx context.Context, r graph.Reader, types []*graph.Edge, owners map[string]string, visited map[string]bool) (map[string]*graph.Node, error) {
+	var ids []string
+	seen := make(map[string]bool)
+	for _, e := range types {
+		owner := owners[e.From]
+		if _, known := visited[owner]; owner == "" || known || semanticParameterType(e) {
+			continue
 		}
-		if ref, ok := strings.CutPrefix(raw, "&"); ok {
-			raw = strings.TrimPrefix(strings.TrimSpace(ref), "mut ")
+		for _, id := range [...]string{e.From, owner, e.To} {
+			if !seen[id] {
+				ids = append(ids, id)
+				seen[id] = true
+			}
 		}
-		return raw == target.Name
-	default:
-		return false
 	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return graph.GetNodesByIDsContext(ctx, r, ids)
 }
 
 // signatureOwners requires a single visible callable per parameter. A partial
 // adjacency cannot prove uniqueness; never expand a possibly ambiguous owner.
-func signatureOwners(ctx context.Context, r graph.Reader, params []string, keep EdgeFilter, scan int) (map[string]string, int, bool) {
+func signatureOwners(ctx context.Context, r graph.Reader, params []string, keep EdgeFilter, scan int, status *Status) (map[string]string, int, bool) {
 	if scan <= 0 {
 		return nil, 0, true
 	}
@@ -217,20 +232,14 @@ func signatureOwners(ctx context.Context, r graph.Reader, params []string, keep 
 		}
 		rows = keep(byOwner)
 	}
-	owners := make(map[string]string, len(params))
+	var ids []string
+	seen := make(map[string]bool)
 	for _, edges := range rows {
 		for _, e := range edges {
-			if prev, ok := owners[e.From]; ok && prev != e.To {
-				owners[e.From] = ""
-			} else {
-				owners[e.From] = e.To
+			if !seen[e.To] {
+				seen[e.To] = true
+				ids = append(ids, e.To)
 			}
-		}
-	}
-	var ids []string
-	for _, param := range params {
-		if id := owners[param]; id != "" {
-			ids = append(ids, id)
 		}
 	}
 	if len(ids) == 0 {
@@ -240,11 +249,24 @@ func signatureOwners(ctx context.Context, r graph.Reader, params []string, keep 
 	if err != nil {
 		return nil, batch.Scanned, true
 	}
-	for param, owner := range owners {
-		switch kinds[owner].Kind {
-		case graph.KindFunction, graph.KindMethod, graph.KindClosure:
-		default:
-			delete(owners, param)
+	owners := make(map[string]string, len(params))
+	for _, edges := range rows {
+		for _, e := range edges {
+			switch kinds[e.To].Kind {
+			case graph.KindFunction, graph.KindMethod, graph.KindClosure:
+			default:
+				continue
+			}
+			if prev, ok := owners[e.From]; ok && prev != e.To {
+				// Only visible callables can contribute uncertainty.
+				if prev != "" {
+					status.UnverifiedOwners = append(status.UnverifiedOwners, prev)
+				}
+				status.UnverifiedOwners = append(status.UnverifiedOwners, e.To)
+				owners[e.From] = ""
+			} else {
+				owners[e.From] = e.To
+			}
 		}
 	}
 	return owners, batch.Scanned, false

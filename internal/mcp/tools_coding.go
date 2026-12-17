@@ -53,7 +53,7 @@ func (s *Server) registerCodingTools() {
 
 	s.addTool(
 		mcp.NewTool("explain_change_impact",
-			mcp.WithDescription("Estimate the blast radius of changing declarations. Total affected includes direct dependents (depth 1) and indirect dependents (depths 2 and 3), counted once at the nearest depth. Locals and parameters are not dependents or supported targets; select their enclosing declaration. Includes affected processes and communities."),
+			mcp.WithDescription("Estimate the blast radius of changing declarations. Total affected includes direct dependents (depth 1) and indirect dependents (depths 2 and 3), counted once at the nearest depth. Locals and parameters are not dependents or supported targets; select their enclosing declaration. Verified parameter types count through the declaring callable. Unverified parameter types can make counts incomplete; aliases without a resolved type edge can be missed. Includes affected processes and communities."),
 			mcp.WithString("ids", mcp.Required(), mcp.Description("Comma-separated list of symbol IDs to modify")),
 			mcp.WithBoolean("summary_only", mcp.Description("Return only by_depth_counts (e.g. {1:3, 2:12}) and drop the per-depth row lists — the cheapest blast-radius shape when you only need the headline counts.")),
 			mcp.WithNumber("offset", mcp.Description("Skip this many affected rows (in depth order) before returning by_depth — pairs with limit to page a large blast radius.")),

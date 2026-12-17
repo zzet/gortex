@@ -285,6 +285,12 @@ func (s *Server) buildAPIImpactReport(ctx context.Context, p contracts.Contract,
 	if len(rep.Consumers) > 0 {
 		rep.ImpactSummary.Warning = fmt.Sprintf("changing the response shape of %s will affect %d consumer(s)", p.ID, len(rep.Consumers))
 	}
+	if impact != nil && impact.LowerBound {
+		if rep.ImpactSummary.Warning != "" {
+			rep.ImpactSummary.Warning += "; "
+		}
+		rep.ImpactSummary.Warning += "affected callers: " + impactResultIssues(impact).detail()
+	}
 	return rep
 }
 

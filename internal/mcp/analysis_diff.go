@@ -156,14 +156,49 @@ type diffImpactIssues uint8
 
 const (
 	diffImpactDispatch diffImpactIssues = 1 << iota
+	diffImpactUnverifiedParameterType
 	diffImpactTruncated
 	diffImpactBudgetHit
 	diffImpactSkipped
 	diffImpactBindingsOnly
 )
 
+// A walk can have more than one reason for a lower bound. An unstarted
+// walk has no observed count and is handled separately by the budget gate.
+func impactResultIssues(imp *analysis.ImpactResult) diffImpactIssues {
+	var issues diffImpactIssues
+	if graph.LowerBoundCaveat(imp.Boundaries) {
+		issues |= diffImpactDispatch
+	}
+	if imp.UnverifiedParameterType {
+		issues |= diffImpactUnverifiedParameterType
+	}
+	if imp.Truncated {
+		issues |= diffImpactTruncated
+	}
+	return issues
+}
+
+func (issues diffImpactIssues) lowerBound() bool {
+	return issues&(diffImpactDispatch|diffImpactUnverifiedParameterType|diffImpactTruncated|diffImpactBudgetHit) != 0
+}
+
+// Truncation belongs to the enclosing response: in diff_context it describes
+// the page, not the impact walk.
+func (issues diffImpactIssues) applyLowerBound(payload map[string]any) {
+	if issues.lowerBound() {
+		payload["lower_bound"] = true
+	}
+	if issues&diffImpactUnverifiedParameterType != 0 {
+		payload["unverified_parameter_type"] = true
+	}
+	if issues&diffImpactDispatch != 0 {
+		payload["unresolved_dispatch"] = true
+	}
+}
+
 func (issues diffImpactIssues) detail() string {
-	if issues&(diffImpactDispatch|diffImpactTruncated|diffImpactBudgetHit) != 0 {
+	if issues.lowerBound() {
 		return "lower bound; " + issues.reasons()
 	}
 	return issues.reasons()
@@ -173,6 +208,9 @@ func (issues diffImpactIssues) reasons() string {
 	var reasons []string
 	if issues&diffImpactDispatch != 0 {
 		reasons = append(reasons, "unresolved dispatch may add callers")
+	}
+	if issues&diffImpactUnverifiedParameterType != 0 {
+		reasons = append(reasons, "unverified_parameter_type: signature consumers may be missing")
 	}
 	if issues&diffImpactTruncated != 0 {
 		reasons = append(reasons, "impact walk truncated")
@@ -199,17 +237,9 @@ func diffImpactWithinBudget(walkCtx context.Context, reader graph.Reader, ids []
 		return nil, diffImpactSkipped
 	}
 	imp := analysis.AnalyzeImpactContext(walkCtx, reader, ids, communities, processes)
-	var issues diffImpactIssues
+	issues := impactResultIssues(imp)
 	if walkCtx.Err() != nil {
 		issues |= diffImpactBudgetHit
-	}
-	if !impactComplete(imp) {
-		if imp.Truncated {
-			issues |= diffImpactTruncated
-		}
-		if !imp.Truncated || graph.LowerBoundCaveat(imp.Boundaries) {
-			issues |= diffImpactDispatch
-		}
 	}
 	return imp, issues
 }

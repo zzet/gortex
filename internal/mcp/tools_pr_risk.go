@@ -91,23 +91,31 @@ func prRiskPriorities(result analysis.PRRiskResult) []map[string]any {
 	return priorities
 }
 
+func applyPRRiskStatus(payload map[string]any, result *analysis.PRRiskResult) {
+	payload["incomplete"] = result.Incomplete
+	if result.UnverifiedParameterType {
+		payload["unverified_parameter_type"] = true
+	}
+}
+
 // prRiskPayload reports raw inventory separately from structural counts.
 func prRiskPayload(result analysis.PRRiskResult, changedSymbols int) map[string]any {
 	hits := result.SecurityHits
 	if hits == nil {
 		hits = []string{}
 	}
-	return map[string]any{
+	payload := map[string]any{
 		"score":             result.Score,
 		"risk":              string(result.Risk),
 		"review_priorities": prRiskPriorities(result),
-		"incomplete":        result.Incomplete,
 		"total_affected":    result.TotalAffected,
 		"uncovered_symbols": result.UncoveredSymbols,
 		"community_span":    result.CommunitySpan,
 		"security_hits":     hits,
 		"changed_symbols":   changedSymbols,
 	}
+	applyPRRiskStatus(payload, &result)
+	return payload
 }
 
 // pickRepoRoot resolves a single working-tree root from the collected map. In

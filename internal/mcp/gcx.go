@@ -1121,8 +1121,15 @@ func encodeAnalyze(kind string, payload any) ([]byte, error) {
 			"count", fmt.Sprintf("%d", len(p.Rows)),
 		}
 		switch {
-		case p.Target.LowerBound || p.Target.Truncated:
-			meta = append(meta, "lower_bound", "true")
+		case p.Target.Issues != 0:
+			issues := p.Target.Issues
+			meta = append(meta, "lower_bound", "true", "complete", "false", "truncated", boolString(issues&diffImpactTruncated != 0))
+			if issues&diffImpactUnverifiedParameterType != 0 {
+				meta = append(meta, "unverified_parameter_type", "true")
+			}
+			if issues&diffImpactDispatch != 0 {
+				meta = append(meta, "unresolved_dispatch", "true")
+			}
 		case p.Target.Total == 0:
 			// Header values are single tokens, so the flag stands in for
 			// the sentence the JSON envelope spells out: an empty closure
@@ -1130,11 +1137,11 @@ func encodeAnalyze(kind string, payload any) ([]byte, error) {
 			meta = append(meta, "zero_dependents_unproven", "true")
 		}
 		enc := newGCX(&buf, "analyze.impact.target",
-			[]string{"depth", "risk", "score", "id", "name", "kind", "file", "line", "fan_in", "reach_count"},
+			[]string{"depth", "risk", "score", "id", "name", "kind", "file", "line", "fan_in", "reach_count", "reach_lower_bound"},
 			meta...,
 		)
 		for _, r := range p.Rows {
-			if err := enc.WriteRow(r.Depth, r.Risk, r.Score, r.ID, r.Name, r.Kind, r.File, r.Line, r.FanIn, r.ReachCount); err != nil {
+			if err := enc.WriteRow(r.Depth, r.Risk, r.Score, r.ID, r.Name, r.Kind, r.File, r.Line, r.FanIn, r.ReachCount, r.ReachLowerBound); err != nil {
 				return nil, err
 			}
 		}
@@ -1996,6 +2003,7 @@ func encodeChangeImpact(result map[string]any) ([]byte, error) {
 	complete, _ := result["complete"].(bool)
 	truncated, _ := result["truncated"].(bool)
 	lowerBound, _ := result["lower_bound"].(bool)
+	unverifiedParameterType, _ := result["unverified_parameter_type"].(bool)
 	zeroWarning, _ := result["zero_impact_warning"].(string)
 	counts, err := json.Marshal(result["by_depth_counts"])
 	if err != nil {
@@ -2013,7 +2021,7 @@ func encodeChangeImpact(result map[string]any) ([]byte, error) {
 	}
 	sumEnc := newGCX(&buf, "explain_change_impact.summary",
 		[]string{"risk", "summary", "total_affected", "cross_repo", "processes", "communities", "test_files", "warning", "note", "risk_upgrade",
-			"by_depth_counts", "complete", "truncated", "lower_bound", "zero_impact_warning"},
+			"by_depth_counts", "complete", "truncated", "lower_bound", "zero_impact_warning", "unverified_parameter_type"},
 		meta...,
 	)
 	if err := sumEnc.WriteRow(
@@ -2032,6 +2040,7 @@ func encodeChangeImpact(result map[string]any) ([]byte, error) {
 		boolString(truncated),
 		boolString(lowerBound),
 		zeroWarning,
+		boolString(unverifiedParameterType),
 	); err != nil {
 		return nil, err
 	}
@@ -2336,8 +2345,10 @@ func encodePRRisk(result map[string]any) ([]byte, error) {
 	changedSymbols, _ := result["changed_symbols"].(int)
 	hits, _ := result["security_hits"].([]string)
 
+	incomplete, _ := result["incomplete"].(bool)
+	unverifiedParameterType, _ := result["unverified_parameter_type"].(bool)
 	sumEnc := newGCX(&buf, "pr_risk.summary",
-		[]string{"score", "risk", "total_affected", "uncovered_symbols", "community_span", "changed_symbols", "security_hits"},
+		[]string{"score", "risk", "total_affected", "uncovered_symbols", "community_span", "changed_symbols", "security_hits", "incomplete", "unverified_parameter_type"},
 	)
 	if err := sumEnc.WriteRow(
 		roundFloat(score),
@@ -2347,6 +2358,8 @@ func encodePRRisk(result map[string]any) ([]byte, error) {
 		communitySpan,
 		changedSymbols,
 		strings.Join(hits, ","),
+		incomplete,
+		unverifiedParameterType,
 	); err != nil {
 		return nil, err
 	}
@@ -2519,6 +2532,17 @@ func encodeListPRs(result map[string]any) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// Carry the receipt's safety decision even if the budget drops detail rows.
+func reviewReceiptMeta(meta []string, result map[string]any) []string {
+	if receipt, ok := result["receipt"].(analysis.ReviewReceipt); ok && receipt.NextSafeAction != "" {
+		meta = append(meta, "next_safe_action", receipt.NextSafeAction)
+		if receipt.UnverifiedParameterType {
+			meta = append(meta, "unverified_parameter_type", "true")
+		}
+	}
+	return meta
+}
+
 // encodePRImpact encodes the get_pr_impact payload as GCX1: a one-row
 // summary, a review-priorities section, and a changed-symbols section.
 // The bulky blast map is omitted from the compact form — callers that
@@ -2533,11 +2557,14 @@ func encodePRImpact(result map[string]any) ([]byte, error) {
 	changedFiles, _ := result["changed_files"].([]string)
 	communities, _ := result["communities"].([]string)
 
+	incomplete, _ := result["incomplete"].(bool)
+	unverifiedParameterType, _ := result["unverified_parameter_type"].(bool)
 	sumEnc := newGCX(&buf, "get_pr_impact.summary",
-		[]string{"number", "risk", "score", "changed_files", "communities"},
+		[]string{"number", "risk", "score", "changed_files", "communities", "incomplete", "unverified_parameter_type"},
+		reviewReceiptMeta(nil, result)...,
 	)
 	if err := sumEnc.WriteRow(
-		number, risk, roundFloat(score), len(changedFiles), len(communities),
+		number, risk, roundFloat(score), len(changedFiles), len(communities), incomplete, unverifiedParameterType,
 	); err != nil {
 		return nil, err
 	}
@@ -2595,7 +2622,7 @@ func encodeTriagePRs(result map[string]any) ([]byte, error) {
 	}
 
 	rankEnc := newGCX(&buf, "triage_prs.ranked",
-		[]string{"number", "title", "author", "risk", "score"},
+		[]string{"number", "title", "author", "risk", "score", "incomplete", "unverified_parameter_type"},
 	)
 	if ranked, ok := result["ranked"].([]map[string]any); ok {
 		for _, r := range ranked {
@@ -2604,7 +2631,9 @@ func encodeTriagePRs(result map[string]any) ([]byte, error) {
 			author, _ := r["author"].(string)
 			risk, _ := r["risk"].(string)
 			score, _ := r["score"].(float64)
-			if err := rankEnc.WriteRow(number, title, author, risk, roundFloat(score)); err != nil {
+			incomplete, _ := r["incomplete"].(bool)
+			unverifiedParameterType, _ := r["unverified_parameter_type"].(bool)
+			if err := rankEnc.WriteRow(number, title, author, risk, roundFloat(score), incomplete, unverifiedParameterType); err != nil {
 				return nil, err
 			}
 		}
@@ -2830,12 +2859,12 @@ func writeReviewRiskEvidence(buf *bytes.Buffer, tool string, result map[string]a
 		}
 		if drivers == nil {
 			drivers = newGCX(buf, tool+".risk_driver", []string{
-				"file", "id", "kind", "line", "direct", "second_hop", "affected", "test_file_count", "lower_bound", "truncated",
+				"file", "id", "kind", "line", "direct", "second_hop", "affected", "test_file_count", "lower_bound", "truncated", "unverified_parameter_type",
 			})
 		}
 		file, _ := risk["file"].(string)
 		if err := drivers.WriteRow(file, driver.ID, driver.Kind, driver.Line, driver.Direct, driver.SecondHop,
-			driver.Affected, driver.TestFileCount, driver.LowerBound, driver.Truncated); err != nil {
+			driver.Affected, driver.TestFileCount, driver.LowerBound, driver.Truncated, driver.UnverifiedParameterType); err != nil {
 			return err
 		}
 		if budget > 0 && buf.Len() > budget {
@@ -2902,8 +2931,15 @@ func writeReviewRiskEvidence(buf *bytes.Buffer, tool string, result map[string]a
 func encodePRReviewContext(out prReviewContext) ([]byte, error) {
 	var buf bytes.Buffer
 
+	var meta []string
+	if out.Impact != nil && out.Impact.LowerBound {
+		meta = append(meta, "lower_bound", "true", "truncated", boolString(out.Impact.Truncated))
+		if out.Impact.UnverifiedParameterType {
+			meta = append(meta, "unverified_parameter_type", "true")
+		}
+	}
 	sumEnc := newGCX(&buf, "pr_review_context.summary",
-		[]string{"verdict", "changed_files", "changed_symbols", "complete"},
+		[]string{"verdict", "changed_files", "changed_symbols", "complete"}, meta...,
 	)
 	if err := sumEnc.WriteRow(out.Verdict, len(out.ChangedFiles), out.ChangedSymbols, out.Complete); err != nil {
 		return nil, err
@@ -3017,7 +3053,7 @@ func encodeReviewPack(result map[string]any, budget int) ([]byte, error) {
 	checks := extractReviewChecks(result)
 	sumEnc := newGCX(&buf, "review_pack.summary",
 		[]string{"verdict", "findings", "depth", "guard_violations", "contract_breaking", "verification_command", "summary"},
-		reviewChecksMetaKV(checks)...,
+		reviewReceiptMeta(reviewChecksMetaKV(checks), result)...,
 	)
 	if err := sumEnc.WriteRow(verdict, total, depth, len(guards), breaking, verCmd, summary); err != nil {
 		return nil, err

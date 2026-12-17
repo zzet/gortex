@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -66,45 +67,174 @@ func TestAnalyzeImpactDirectTypeReferenceWins(t *testing.T) {
 	}
 }
 
-func TestAnalyzeImpactAmbiguousSignatureIsNotADependency(t *testing.T) {
-	for _, path := range []string{"live", "lazy", "published", "sqlite"} {
+// Unlike impactTestReader, publication here can legitimately carry a floor.
+func signatureReader(t *testing.T, path string, g *graph.Graph, seeds []string) graph.Reader {
+	t.Helper()
+	var store graph.Store
+	switch path {
+	case "published":
+		store = g
+	case "sqlite-published":
+		store = impactTestReader(t, "sqlite", g, seeds).(graph.Store)
+	default:
+		return impactTestReader(t, path, g, seeds)
+	}
+	reach.BuildIndex(store)
+	for _, id := range seeds {
+		_, _, _, hit, _ := reach.LookupCached(store, id)
+		require.True(t, hit, "missing published record for %s", id)
+	}
+	return store
+}
+
+func TestAnalyzeImpactUnverifiedParameterType(t *testing.T) {
+	for _, path := range []string{"live", "lazy", "published", "filtered", "sqlite", "sqlite-published"} {
 		t.Run(path, func(t *testing.T) {
-			g := graph.New()
-			g.AddNode(&graph.Node{ID: "request", Name: "Request", Kind: graph.KindType, FilePath: "local.go"})
-			g.AddNode(&graph.Node{ID: "other", Name: "Other", Kind: graph.KindFunction})
-			for _, tc := range []struct {
-				name, origin string
-				confidence   float64
-			}{
-				{"missing", "", 1}, {"name", graph.OriginTextMatched, 1},
-				{"inferred", graph.OriginASTInferred, .98}, {"structural", graph.OriginASTResolved, 1},
-				{"no-confidence", graph.OriginLSPResolved, 0}, {"ambiguous-owner", graph.OriginLSPResolved, 1},
-				{"missing-owner", graph.OriginLSPResolved, 1}, {"invisible-owner", graph.OriginLSPResolved, 1},
-			} {
-				// The resolver has selected the local Request after dropping the qualifier.
-				param := tc.name + "#param:r"
-				g.AddNode(&graph.Node{ID: param, Name: "r", Kind: graph.KindParam, Meta: map[string]any{"type": "*http.Request"}})
-				g.AddEdge(&graph.Edge{From: param, To: "request", Kind: graph.EdgeTypedAs, Origin: tc.origin, Confidence: tc.confidence})
-				if tc.name != "invisible-owner" {
-					g.AddNode(&graph.Node{ID: tc.name, Name: tc.name, Kind: graph.KindFunction})
-				}
-				if tc.name != "missing-owner" {
-					g.AddEdge(&graph.Edge{From: param, To: tc.name, Kind: graph.EdgeParamOf, Origin: graph.OriginASTResolved, Confidence: 1})
-				}
-				if tc.name == "ambiguous-owner" {
-					g.AddEdge(&graph.Edge{From: param, To: "other", Kind: graph.EdgeParamOf, Confidence: 1})
-				}
-				g.AddEdge(&graph.Edge{From: "other", To: tc.name, Kind: graph.EdgeCalls, Confidence: 1})
-			}
+			g := impactSignatureGraph(graph.OriginASTInferred, .98)
 			seeds := []string{"request"}
-			r := impactTestReader(t, path, g, seeds)
+			r := signatureReader(t, path, g, seeds)
 			got := AnalyzeImpact(r, seeds, nil, nil)
-			require.Zero(t, got.TotalAffected, "%+v", got.ByDepth)
-			require.False(t, got.LowerBound)
-			require.Equal(t, RiskLow, got.Risk)
-			require.Len(t, r.GetInEdges("request"), 8, "the weak type facts must remain inspectable")
+			require.Zero(t, got.TotalAffected, "neither the owner nor its callers should be scored")
+			require.True(t, got.UnverifiedParameterType)
+			require.True(t, got.LowerBound)
+			require.False(t, got.Truncated)
+			require.Empty(t, got.Boundaries)
+			require.Equal(t, RiskMedium, got.Risk)
+			require.Contains(t, got.Summary, "unverified parameter type")
+			require.NotContains(t, got.Summary, "budget")
+			require.NotContains(t, got.Summary, "dispatch")
+			if path == "published" || path == "sqlite-published" {
+				store := r.(graph.Store)
+				_, _, _, hit, incomplete := reach.LookupCached(store, "request")
+				require.True(t, hit)
+				require.True(t, incomplete)
+				_, _, _, exact := reach.Lookup(store, "request")
+				require.False(t, exact)
+				_, _, _, hit, status := reach.LookupContext(t.Context(), store, "request")
+				require.True(t, hit)
+				require.Equal(t, reach.Status{UnverifiedOwners: []string{"owner"}}, status)
+				reach.ClearIndex(store)
+				require.NotContains(t, store.GetNode("request").Meta, reach.MetaReachUnverifiedOwners)
+			}
 		})
 	}
+}
+
+func TestAnalyzeImpactAmbiguousSignatureIsNotADependency(t *testing.T) {
+	for _, tc := range []struct {
+		name, origin string
+		confidence   float64
+	}{
+		{"missing-origin", "", 1}, {"name", graph.OriginTextMatched, 1},
+		{"structural", graph.OriginASTResolved, 1}, {"no-confidence", graph.OriginLSPResolved, 0},
+		{"ambiguous-owner", graph.OriginLSPResolved, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := impactSignatureGraph(tc.origin, tc.confidence)
+			if tc.name == "ambiguous-owner" {
+				for _, id := range []string{"first", "second"} {
+					g.AddEdge(&graph.Edge{From: id, To: "not-a-caller", Kind: graph.EdgeParamOf, Confidence: 1})
+				}
+			}
+			got := AnalyzeImpact(g, []string{"request"}, nil, nil)
+			require.Zero(t, got.TotalAffected)
+			require.True(t, got.UnverifiedParameterType)
+			require.False(t, got.Truncated)
+			require.Equal(t, RiskMedium, got.Risk)
+			require.Len(t, g.GetInEdges("request"), 2, "weak facts stay inspectable")
+		})
+	}
+}
+
+func TestAnalyzeImpactOnlyVisibleParameterOwnersContribute(t *testing.T) {
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		{ID: "request", Name: "Request", Kind: graph.KindType},
+		{ID: "p", Kind: graph.KindParam}, {ID: "unowned", Kind: graph.KindParam},
+	}, []*graph.Edge{
+		{From: "p", To: "request", Kind: graph.EdgeTypedAs, Origin: graph.OriginASTInferred},
+		{From: "unowned", To: "request", Kind: graph.EdgeTypedAs, Origin: graph.OriginASTInferred},
+		{From: "p", To: "absent", Kind: graph.EdgeParamOf},
+	})
+	got := AnalyzeImpact(g, []string{"request"}, nil, nil)
+	require.Zero(t, got.TotalAffected)
+	require.False(t, got.LowerBound)
+	require.Equal(t, RiskLow, got.Risk)
+
+	base := impactSignatureGraph(graph.OriginASTInferred, .9)
+	reach.BuildIndex(base)
+	layer := graph.NewOverlayLayer()
+	layer.MarkFile("api.go", true)
+	got = AnalyzeImpact(graph.NewOverlaidView(base, layer), []string{"request"}, nil, nil)
+	require.False(t, got.UnverifiedParameterType)
+	require.False(t, got.LowerBound)
+}
+
+func TestAnalyzeImpactResolvesCompetingSignatureEvidence(t *testing.T) {
+	for _, path := range []string{"live", "lazy", "published", "filtered", "sqlite", "sqlite-published"} {
+		t.Run(path, func(t *testing.T) {
+			g := impactSignatureGraph(graph.OriginASTInferred, .9)
+			g.AddBatch([]*graph.Node{
+				{ID: "verified", Name: "Verified", Kind: graph.KindType},
+				{ID: "unrelated", Name: "Other", Kind: graph.KindType},
+			}, []*graph.Edge{
+				{From: "first", To: "verified", Kind: graph.EdgeTypedAs, Origin: graph.OriginLSPResolved, Confidence: .95},
+				{From: "not-a-caller", To: "request", Kind: graph.EdgeReferences, Confidence: 1},
+			})
+			r := signatureReader(t, path, g, []string{"request", "verified", "owner", "unrelated"})
+			for _, seeds := range [][]string{{"request", "verified"}, {"verified", "request"}} {
+				got := AnalyzeImpact(r, seeds, nil, nil)
+				require.ElementsMatch(t, []string{"owner", "not-a-caller"}, idSet(got.ByDepth[1]))
+				require.Equal(t, []string{"caller"}, idSet(got.ByDepth[2]))
+				require.False(t, got.LowerBound)
+			}
+			for _, seeds := range [][]string{{"request", "owner"}, {"owner", "request"}} {
+				got := AnalyzeImpact(r, seeds, nil, nil)
+				require.ElementsMatch(t, []string{"caller", "not-a-caller"}, idSet(got.ByDepth[1]))
+				require.False(t, got.LowerBound)
+			}
+			for _, seeds := range [][]string{{"request"}, {"request", "unrelated"}, {"unrelated", "request"}} {
+				got := AnalyzeImpact(r, seeds, nil, nil)
+				require.Equal(t, []string{"not-a-caller"}, idSet(got.ByDepth[1]))
+				require.Equal(t, 1, got.TotalAffected)
+				require.True(t, got.UnverifiedParameterType)
+				require.False(t, got.Truncated)
+				require.Equal(t, RiskMedium, got.Risk)
+			}
+		})
+	}
+}
+
+func TestAnalyzeImpactUnverifiedOwnerReachedLater(t *testing.T) {
+	for _, path := range []string{"live", "lazy", "published", "filtered", "sqlite-published"} {
+		t.Run(path, func(t *testing.T) {
+			g := impactSignatureGraph(graph.OriginASTInferred, .9)
+			g.AddEdge(&graph.Edge{From: "not-a-caller", To: "request", Kind: graph.EdgeReferences, Confidence: 1})
+			g.AddEdge(&graph.Edge{From: "owner", To: "not-a-caller", Kind: graph.EdgeCalls, Confidence: 1})
+			seeds := []string{"request"}
+			got := AnalyzeImpact(signatureReader(t, path, g, seeds), seeds, nil, nil)
+			require.Equal(t, []string{"not-a-caller"}, idSet(got.ByDepth[1]))
+			require.Equal(t, []string{"owner"}, idSet(got.ByDepth[2]))
+			require.Equal(t, []string{"caller"}, idSet(got.ByDepth[3]))
+			require.False(t, got.LowerBound)
+		})
+	}
+}
+
+func TestAnalyzeImpactSignatureCaveatPreservesObservedRiskAndTruncation(t *testing.T) {
+	g := impactSignatureGraph(graph.OriginASTInferred, .8)
+	for i := range maxImpactEntriesPerTier + 1 {
+		id := fmt.Sprintf("consumer-%d", i)
+		g.AddNode(&graph.Node{ID: id, Kind: graph.KindFunction})
+		g.AddEdge(&graph.Edge{From: id, To: "request", Kind: graph.EdgeReferences, Confidence: 1})
+	}
+	got := AnalyzeImpact(g, []string{"request"}, nil, nil)
+	require.True(t, got.Truncated)
+	require.True(t, got.UnverifiedParameterType)
+	require.Equal(t, RiskCritical, got.Risk)
+	require.Equal(t, maxImpactEntriesPerTier, got.TotalAffected)
+	require.Contains(t, got.Summary, "unverified parameter type")
+	require.Contains(t, got.Summary, "budget")
 }
 
 // Simulate failure only while checking owners. An unfinished check is not

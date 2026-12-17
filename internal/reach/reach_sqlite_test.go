@@ -30,9 +30,9 @@ func TestLookupSQLiteRepeatedAndReloadedPreservesTopology(t *testing.T) {
 
 	assertLookup := func(store graph.Store) {
 		t.Helper()
-		d1, d2, d3, hit, truncated := LookupContext(context.Background(), store, "seed")
-		if !hit || truncated {
-			t.Fatalf("lookup status hit=%v truncated=%v, want exact hit", hit, truncated)
+		d1, d2, d3, hit, status := LookupContext(context.Background(), store, "seed")
+		if !hit || status.Incomplete() {
+			t.Fatalf("lookup hit=%v status=%+v, want exact hit", hit, status)
 		}
 		if got := joinIDs(d1); got != "direct" {
 			t.Fatalf("d1 = %q, want direct", got)
@@ -84,10 +84,19 @@ func TestReadCachedValidatesLegacySlicesAtomically(t *testing.T) {
 		MetaReachD1Conf:   []any{0.75},
 		MetaReachD1Label:  []any{"INFERRED"},
 	}}
-	d1, d2, d3, truncated, ok := readCached(n, build)
-	if !ok || truncated || len(d1) != 1 || d1[0].ID != "caller" || d1[0].Conf != 0.75 {
-		t.Fatalf("legacy cache decode = (%v,%v,%v truncated=%v ok=%v)", d1, d2, d3, truncated, ok)
+	d1, d2, d3, status, ok := readCached(n, build)
+	if !ok || status.Incomplete() || len(d1) != 1 || d1[0].ID != "caller" || d1[0].Conf != 0.75 {
+		t.Fatalf("legacy cache decode = (%v,%v,%v status=%+v ok=%v)", d1, d2, d3, status, ok)
 	}
+
+	n.ID = "seed"
+	for _, invalid := range []any{nil, true, []any{1}, []string{}, []string{""}, []string{"seed"}, []string{"caller"}, []string{"f", "f"}, []string{"z", "a"}} {
+		n.Meta[MetaReachUnverifiedOwners] = invalid
+		if _, _, _, _, ok := readCached(n, build); ok {
+			t.Fatalf("cache with invalid unverified owners %v was accepted", invalid)
+		}
+	}
+	delete(n.Meta, MetaReachUnverifiedOwners)
 
 	// A present-but-short parallel array is an interrupted record, not an
 	// intentionally empty tier. Reject the entire record atomically.
@@ -164,12 +173,12 @@ func TestLookupDoesNotWaitForSQLiteResolveMutex(t *testing.T) {
 	store.ResolveMutex().Lock()
 	defer store.ResolveMutex().Unlock()
 	started := time.Now()
-	d1, _, _, hit, truncated := LookupContext(t.Context(), store, "seed")
+	d1, _, _, hit, status := LookupContext(t.Context(), store, "seed")
 	if elapsed := time.Since(started); elapsed > lookupTimeout/3 {
 		t.Fatalf("lookup waited %s behind ResolveMutex", elapsed)
 	}
-	if !hit || truncated || joinIDs(d1) != "caller" {
-		t.Fatalf("d1=%v hit=%v truncated=%v, want the caller as an exact hit", d1, hit, truncated)
+	if !hit || status.Incomplete() || joinIDs(d1) != "caller" {
+		t.Fatalf("d1=%v hit=%v status=%+v, want the caller as an exact hit", d1, hit, status)
 	}
 }
 

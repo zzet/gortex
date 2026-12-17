@@ -29,10 +29,10 @@ func hideFrom(ids ...string) EdgeFilter {
 
 func TestLookupFilteredContextKeepingEveryEdgeMatchesLookupContext(t *testing.T) {
 	g, ids := newCallChain(t, 5)
-	want1, want2, want3, wantHit, wantTruncated := LookupContext(t.Context(), g, ids[4])
-	d1, d2, d3, hit, truncated := LookupFilteredContext(t.Context(), g, ids[4], keepAll)
-	if hit != wantHit || truncated != wantTruncated {
-		t.Fatalf("status hit=%v truncated=%v, want hit=%v truncated=%v", hit, truncated, wantHit, wantTruncated)
+	want1, want2, want3, wantHit, wantStatus := LookupContext(t.Context(), g, ids[4])
+	d1, d2, d3, hit, status := LookupFilteredContext(t.Context(), g, ids[4], keepAll)
+	if hit != wantHit || status.Incomplete() || wantStatus.Incomplete() {
+		t.Fatalf("hit=%v status=%+v, want hit=%v status=%+v", hit, status, wantHit, wantStatus)
 	}
 	for i, pair := range [][2][]Entry{{d1, want1}, {d2, want2}, {d3, want3}} {
 		if got, want := joinIDs(pair[0]), joinIDs(pair[1]); got != want {
@@ -44,9 +44,9 @@ func TestLookupFilteredContextKeepingEveryEdgeMatchesLookupContext(t *testing.T)
 func TestLookupFilteredContextStopsAtHiddenEdges(t *testing.T) {
 	g, ids := newCallChain(t, 5)
 	// fn-2 -> fn-3 is hidden, so nothing past fn-3 reaches the seed.
-	d1, d2, d3, hit, truncated := LookupFilteredContext(t.Context(), g, ids[4], hideFrom(ids[2]))
-	if !hit || truncated {
-		t.Fatalf("status hit=%v truncated=%v, want an exact hit", hit, truncated)
+	d1, d2, d3, hit, status := LookupFilteredContext(t.Context(), g, ids[4], hideFrom(ids[2]))
+	if !hit || status.Incomplete() {
+		t.Fatalf("hit=%v status=%+v, want an exact hit", hit, status)
 	}
 	if got := joinIDs(d1); got != ids[3] {
 		t.Fatalf("d1 = %q, want %q", got, ids[3])
@@ -78,9 +78,9 @@ func TestLookupFilteredContextNeverReadsAPublishedRecord(t *testing.T) {
 	if !hit || len(cached1)+len(cached2) != 0 {
 		t.Fatalf("control: LookupContext d1=%v d2=%v hit=%v, want the published empty record", cached1, cached2, hit)
 	}
-	d1, d2, _, hit, truncated := LookupFilteredContext(t.Context(), g, ids[2], keepAll)
-	if !hit || truncated {
-		t.Fatalf("status hit=%v truncated=%v, want an exact hit", hit, truncated)
+	d1, d2, _, hit, status := LookupFilteredContext(t.Context(), g, ids[2], keepAll)
+	if !hit || status.Incomplete() {
+		t.Fatalf("hit=%v status=%+v, want an exact hit", hit, status)
 	}
 	if got := joinIDs(d1); got != ids[1] {
 		t.Fatalf("d1 = %q, want %q; the published record was read", got, ids[1])
@@ -119,9 +119,9 @@ func TestLookupFilteredContextRequiresVisibleTypeAndOwnership(t *testing.T) {
 			}
 			return out
 		}
-		d1, d2, d3, hit, truncated := LookupFilteredContext(t.Context(), store, "T", keep)
-		if !hit || truncated || len(d1)+len(d2)+len(d3) != 0 {
-			t.Fatalf("hidden %s gave d1=%v d2=%v d3=%v hit=%v truncated=%v", hide, d1, d2, d3, hit, truncated)
+		d1, d2, d3, hit, status := LookupFilteredContext(t.Context(), store, "T", keep)
+		if !hit || status.Incomplete() || len(d1)+len(d2)+len(d3) != 0 {
+			t.Fatalf("hidden %s gave d1=%v d2=%v d3=%v hit=%v status=%+v", hide, d1, d2, d3, hit, status)
 		}
 	}
 
@@ -129,9 +129,9 @@ func TestLookupFilteredContextRequiresVisibleTypeAndOwnership(t *testing.T) {
 	layer := graph.NewOverlayLayer()
 	layer.MarkFile("ownership.go", true)
 	selected := graph.NewOverlaidView(store, layer)
-	d1, d2, d3, hit, truncated := LookupSelectedContext(t.Context(), store, "T", selected)
-	if !hit || truncated || len(d1)+len(d2)+len(d3) != 0 {
-		t.Fatalf("selected lookup exposed a base owner: %v %v %v hit=%v truncated=%v", d1, d2, d3, hit, truncated)
+	d1, d2, d3, hit, status := LookupSelectedContext(t.Context(), store, "T", selected)
+	if !hit || status.Incomplete() || len(d1)+len(d2)+len(d3) != 0 {
+		t.Fatalf("selected lookup exposed a base owner: %v %v %v hit=%v status=%+v", d1, d2, d3, hit, status)
 	}
 }
 
@@ -175,7 +175,7 @@ func TestLookupFilteredContextChargesHiddenRowsToTheBudget(t *testing.T) {
 	}
 	g.AddBatch(nodes, edges)
 
-	d1, d2, d3, hit, truncated := LookupFilteredContext(t.Context(), g, "seed", hideFrom(hidden...))
+	d1, d2, d3, hit, status := LookupFilteredContext(t.Context(), g, "seed", hideFrom(hidden...))
 	if !hit {
 		t.Fatal("expected a bounded hit")
 	}
@@ -185,7 +185,7 @@ func TestLookupFilteredContextChargesHiddenRowsToTheBudget(t *testing.T) {
 	if len(d2)+len(d3) != 0 {
 		t.Fatalf("d2=%v d3=%v, want the exhausted budget to stop the walk", d2, d3)
 	}
-	if !truncated {
+	if !status.Truncated {
 		t.Fatal("a walk stopped by the budget must report truncation")
 	}
 }

@@ -44,10 +44,11 @@ type ImpactResult struct {
 	TotalAffected       int                      `json:"total_affected"`
 	CrossRepoImpact     bool                     `json:"cross_repo_impact,omitempty"`
 	ByRepo              map[string][]ImpactEntry `json:"by_repo,omitempty"`
-	// LowerBound is set when the blast radius crosses a dynamic-dispatch /
-	// interface site the resolver could not bind: the true affected count is
-	// then a floor (">=TotalAffected, could be more"), not an exact number.
+	// LowerBound means the observed count is a floor, not an exact number.
 	LowerBound bool `json:"lower_bound,omitempty"`
+	// A visible parameter type could not be tied to a confirmed consumer.
+	// This is an evidence gap, independent of dispatch and traversal limits.
+	UnverifiedParameterType bool `json:"unverified_parameter_type,omitempty"`
 	// Truncated means traversal or response fan-out hit a safety budget.
 	// ByDepth and TotalAffected are then a lower bound, never proof that the
 	// omitted portion is empty.
@@ -197,7 +198,7 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 	boundaries, boundaryTruncated := graph.ImpactCallerBoundariesContext(ctx, g, symbolIDs, seedNodes)
 	result.Boundaries = boundaries
 	result.Truncated = result.Truncated || boundaryTruncated
-	result.LowerBound = result.Truncated || graph.LowerBoundCaveat(result.Boundaries)
+	result.LowerBound = result.Truncated || result.UnverifiedParameterType || graph.LowerBoundCaveat(result.Boundaries)
 	// A partial traversal is never a LOW-risk verdict. MEDIUM is the minimum
 	// conservative posture; observed direct/transitive fan-out can still raise
 	// it to HIGH or CRITICAL through assessRisk above.
@@ -240,6 +241,9 @@ func (result *ImpactResult) RefreshSummary() {
 		result.TotalAffected, formatCount(len(result.TestFiles), "test file", "test files"), result.Risk)
 	if result.Truncated {
 		summary += " — lower bound: reach traversal or output budget was reached; more callers may exist"
+	}
+	if result.UnverifiedParameterType {
+		summary += " — lower bound: unverified parameter type; additional signature consumers may exist"
 	}
 	if graph.LowerBoundCaveat(result.Boundaries) {
 		summary += fmt.Sprintf(
@@ -361,20 +365,21 @@ func getImpactNodesContext(ctx context.Context, g graph.Reader, ids []string) (m
 }
 
 func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, symbolIDs []string) {
-	truncated := reach.WalkImpactLive(ctx, g, symbolIDs, maxImpactEntriesPerTier+1, func(depth int, entries []reach.Entry) bool {
+	status := reach.WalkImpactLive(ctx, g, symbolIDs, maxImpactEntriesPerTier+1, func(depth int, entries []reach.Entry) bool {
 		var tiers [3][]reach.Entry
 		tiers[depth-1] = entries
 		hydrateImpactTiers(ctx, g, result, tiers)
 		return !result.Truncated
 	})
-	result.Truncated = result.Truncated || truncated
+	result.Truncated = result.Truncated || status.Truncated
+	result.UnverifiedParameterType = len(status.UnverifiedOwners) != 0
 }
 
 // impactReachReader is a request reader that hides part of a store's
 // adjacency yet can run the bounded reach traversal over the edges it shows.
 // hit=false sends impact to the live walk, as a store's miss does.
 type impactReachReader interface {
-	ImpactReachContext(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit, truncated bool)
+	ImpactReachContext(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status)
 }
 
 // fillImpactFromReach is the indexed fast path. Returns false if any seed
@@ -397,9 +402,9 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 	if len(symbolIDs) == 0 {
 		return true
 	}
-	var lookup func(context.Context, string) (d1, d2, d3 []reach.Entry, hit, truncated bool)
+	var lookup func(context.Context, string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status)
 	if g, ok := r.(graph.Store); ok {
-		lookup = func(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit, truncated bool) {
+		lookup = func(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status) {
 			return reach.LookupContext(ctx, g, seedID)
 		}
 	} else if filtered, ok := r.(impactReachReader); ok {
@@ -411,28 +416,30 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 	// neither the multi-seed merge nor another traversal for confidence.
 	if len(symbolIDs) == 1 {
 		seedID := symbolIDs[0]
-		d1, d2, d3, hit, truncated := lookup(ctx, seedID)
-		result.Truncated = result.Truncated || truncated
+		d1, d2, d3, hit, status := lookup(ctx, seedID)
+		result.Truncated = status.Truncated
 		if !hit {
-			if truncated {
-				// Do not retry an interrupted read through the live path.
-				return true
-			}
-			return false
+			// Do not retry an interrupted read through the live path.
+			return status.Truncated
 		}
+		result.UnverifiedParameterType = len(status.UnverifiedOwners) != 0
 		hydrateImpactTiers(ctx, r, result, [3][]reach.Entry{d1, d2, d3})
 		return true
 	}
 
 	perSeed := make([][3][]reach.Entry, len(symbolIDs))
+	var uncertain [][]string
 	for i, id := range symbolIDs {
-		d1, d2, d3, hit, truncated := lookup(ctx, id)
-		result.Truncated = result.Truncated || truncated
+		d1, d2, d3, hit, status := lookup(ctx, id)
+		result.Truncated = result.Truncated || status.Truncated
 		if !hit {
-			if truncated {
+			if status.Truncated {
 				continue
 			}
 			return false
+		}
+		if len(status.UnverifiedOwners) != 0 {
+			uncertain = append(uncertain, status.UnverifiedOwners)
 		}
 		perSeed[i] = [3][]reach.Entry{d1, d2, d3}
 	}
@@ -462,6 +469,19 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 		// build-time sort + makes the JSON payload diff-stable.
 		sort.Slice(tier, func(i, j int) bool { return tier[i].ID < tier[j].ID })
 		tiers[depth-1] = tier
+	}
+	// A different seed can name the owner or reach it independently. Do
+	// this after merging every tier, without mutating published records.
+	for _, owners := range uncertain {
+		for _, owner := range owners {
+			if _, resolved := seen[owner]; !resolved {
+				result.UnverifiedParameterType = true
+				break
+			}
+		}
+		if result.UnverifiedParameterType {
+			break
+		}
 	}
 	hydrateImpactTiers(ctx, r, result, tiers)
 	return true

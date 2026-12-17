@@ -263,10 +263,10 @@ func (r *contractCoreEdges) visibleImpactEdges(ctx context.Context, rows []*grap
 // ImpactReachContext uses store topology fences, but all edge and kind
 // evidence comes through the selected reader. Never reuse a base record.
 // A non-store selection (including overlays) walks the same masks live.
-func (r *contractCoreEdges) ImpactReachContext(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit, truncated bool) {
+func (r *contractCoreEdges) ImpactReachContext(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status) {
 	store, ok := r.Reader.(graph.Store)
 	if !ok {
-		return nil, nil, nil, false, false
+		return nil, nil, nil, false, reach.Status{}
 	}
 	return reach.LookupSelectedContext(ctx, store, seedID, r)
 }

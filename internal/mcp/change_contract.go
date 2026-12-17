@@ -869,6 +869,9 @@ func buildStopCondition(p *prediction, risk changeRisk, verCmd string) string {
 	if p.step != nil && len(p.step.brokenImplementors) > 0 {
 		parts = append(parts, fmt.Sprintf("the %d affected interface implementor(s) are reconciled", len(p.step.brokenImplementors)))
 	}
+	if p.impact != nil && p.impact.UnverifiedParameterType {
+		parts = append(parts, "unverified parameter types have been checked for additional consumers")
+	}
 	parts = append(parts, "no new tree-sitter parse errors are introduced")
 	if verCmd != "" {
 		parts = append(parts, fmt.Sprintf("`%s` exits 0", verCmd))
@@ -923,6 +926,16 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 			Severity:   "warn",
 			Message:    fmt.Sprintf("high change risk (score %d, blast %d) — review impact before landing", risk.Score, risk.BlastSize),
 			Confidence: 0.7,
+		})
+		verdict = escalate(verdict, verdictWarn)
+	}
+
+	if p.impact != nil && p.impact.UnverifiedParameterType {
+		reasons = append(reasons, changeReason{
+			Family:     "unverified_parameter_type",
+			Severity:   "warn",
+			Message:    "The blast radius is a lower bound: check unverified parameter types for additional consumers.",
+			Confidence: 1,
 		})
 		verdict = escalate(verdict, verdictWarn)
 	}
@@ -992,6 +1005,9 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 			"affected_processes":   p.impact.AffectedProcesses,
 			"test_files":           p.impact.TestFiles,
 			"lower_bound":          p.impact.LowerBound,
+		}
+		if p.impact.UnverifiedParameterType {
+			env.Blast["unverified_parameter_type"] = true
 		}
 	}
 	if env.ChangedSymbols == nil {

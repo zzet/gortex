@@ -41,14 +41,15 @@ type PRRiskFactor struct {
 // RiskLevel, the per-axis factors (sorted highest-first), and the supporting
 // counts that fed the axes.
 type PRRiskResult struct {
-	Score            float64        `json:"score"`
-	Risk             RiskLevel      `json:"risk"`
-	Factors          []PRRiskFactor `json:"factors"`
-	TotalAffected    int            `json:"total_affected"`
-	UncoveredSymbols int            `json:"uncovered_symbols"`
-	CommunitySpan    int            `json:"community_span"`
-	SecurityHits     []string       `json:"security_hits"`
-	Incomplete       bool           `json:"incomplete,omitempty"`
+	Score                   float64        `json:"score"`
+	Risk                    RiskLevel      `json:"risk"`
+	Factors                 []PRRiskFactor `json:"factors"`
+	TotalAffected           int            `json:"total_affected"`
+	UncoveredSymbols        int            `json:"uncovered_symbols"`
+	CommunitySpan           int            `json:"community_span"`
+	SecurityHits            []string       `json:"security_hits"`
+	Incomplete              bool           `json:"incomplete,omitempty"`
+	UnverifiedParameterType bool           `json:"unverified_parameter_type,omitempty"`
 
 	// Projections for the PR file and conflict tools, from the same structural
 	// inputs as the score. They never enter a privacy-safe receipt.
@@ -149,6 +150,7 @@ func ScorePRRiskContext(ctx context.Context, g graph.Reader, in PRRiskInput) PRR
 	if len(ids) != 0 {
 		impact = AnalyzeImpactContext(ctx, g, ids, in.Communities, in.Processes)
 	}
+	result.UnverifiedParameterType = impact.UnverifiedParameterType
 	d1 := len(impact.ByDepth[1])
 	flowRaw := float64(impact.TotalAffected) + float64(d1)
 	flowScore := prSaturate(flowRaw, prFlowK)
@@ -254,6 +256,8 @@ func ScorePRRiskContext(ctx context.Context, g graph.Reader, in PRRiskInput) PRR
 			f.Reason = "coverage lookup incomplete"
 		case f.Axis == "callers" && directErr != nil:
 			f.Reason = "caller lookup incomplete; " + f.Reason
+		case f.Axis == "flow" && impact.UnverifiedParameterType:
+			f.Reason = "lower bound (unverified_parameter_type); " + f.Reason
 		case f.Axis == "flow" && (impact.Truncated || impact.LowerBound):
 			f.Reason = "lower bound; " + f.Reason
 		case changes.unresolved:
@@ -544,16 +548,17 @@ type ReceiptFactor struct {
 // a fixed-vocabulary action/reason — never a file path, symbol ID, or email —
 // so (especially with scrub) it is safe to share across org boundaries.
 type ReviewReceipt struct {
-	ReceiptVersion  int             `json:"receipt_version"`
-	RiskTier        RiskLevel       `json:"risk_tier"`
-	NextSafeAction  string          `json:"next_safe_action"`
-	MergeBlocker    bool            `json:"merge_blocker"`
-	BlockerReason   string          `json:"blocker_reason"`
-	AffectedCount   int             `json:"affected_count"`
-	UncoveredCount  int             `json:"uncovered_count"`
-	CommunitySpan   int             `json:"community_span"`
-	SecurityFlagged bool            `json:"security_flagged"`
-	TopFactors      []ReceiptFactor `json:"top_factors"`
+	ReceiptVersion          int             `json:"receipt_version"`
+	RiskTier                RiskLevel       `json:"risk_tier"`
+	NextSafeAction          string          `json:"next_safe_action"`
+	MergeBlocker            bool            `json:"merge_blocker"`
+	BlockerReason           string          `json:"blocker_reason"`
+	AffectedCount           int             `json:"affected_count"`
+	UncoveredCount          int             `json:"uncovered_count"`
+	CommunitySpan           int             `json:"community_span"`
+	SecurityFlagged         bool            `json:"security_flagged"`
+	UnverifiedParameterType bool            `json:"unverified_parameter_type,omitempty"`
+	TopFactors              []ReceiptFactor `json:"top_factors"`
 }
 
 // BuildReviewReceipt projects an already-computed PR-risk result into a small,
@@ -582,16 +587,17 @@ func BuildReviewReceipt(result PRRiskResult, ci string, blocker bool, scrub bool
 	}
 
 	r := ReviewReceipt{
-		ReceiptVersion:  receiptVersion,
-		RiskTier:        result.Risk,
-		NextSafeAction:  nextSafeAction(result),
-		MergeBlocker:    blocked,
-		BlockerReason:   reason,
-		AffectedCount:   result.TotalAffected,
-		UncoveredCount:  result.UncoveredSymbols,
-		CommunitySpan:   result.CommunitySpan,
-		SecurityFlagged: len(result.SecurityHits) > 0,
-		TopFactors:      top,
+		ReceiptVersion:          receiptVersion,
+		RiskTier:                result.Risk,
+		NextSafeAction:          nextSafeAction(result),
+		MergeBlocker:            blocked,
+		BlockerReason:           reason,
+		AffectedCount:           result.TotalAffected,
+		UncoveredCount:          result.UncoveredSymbols,
+		CommunitySpan:           result.CommunitySpan,
+		SecurityFlagged:         len(result.SecurityHits) > 0,
+		UnverifiedParameterType: result.UnverifiedParameterType,
+		TopFactors:              top,
 	}
 
 	if scrub {

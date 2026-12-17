@@ -93,15 +93,16 @@ type FileRisk struct {
 
 // FileRiskDriver preserves the inputs to the existing risk score for one symbol.
 type FileRiskDriver struct {
-	ID            string `json:"id"`
-	Kind          string `json:"kind,omitempty"`
-	Line          int    `json:"line,omitempty"`
-	Direct        int    `json:"direct"`
-	SecondHop     int    `json:"second_hop"`
-	Affected      int    `json:"affected"`
-	TestFileCount int    `json:"test_file_count"`
-	LowerBound    bool   `json:"lower_bound,omitempty"`
-	Truncated     bool   `json:"truncated,omitempty"`
+	ID                      string `json:"id"`
+	Kind                    string `json:"kind,omitempty"`
+	Line                    int    `json:"line,omitempty"`
+	Direct                  int    `json:"direct"`
+	SecondHop               int    `json:"second_hop"`
+	Affected                int    `json:"affected"`
+	TestFileCount           int    `json:"test_file_count"`
+	LowerBound              bool   `json:"lower_bound,omitempty"`
+	Truncated               bool   `json:"truncated,omitempty"`
+	UnverifiedParameterType bool   `json:"unverified_parameter_type,omitempty"`
 }
 
 // ReviewStats records how the report was assembled: how many findings each
@@ -271,6 +272,7 @@ func rankFileRisk(diff *analysis.DiffResult, impact map[string]*analysis.ImpactR
 						Direct: len(ir.ByDepth[1]), SecondHop: len(ir.ByDepth[2]),
 						Affected: ir.TotalAffected, TestFileCount: len(ir.TestFiles),
 						LowerBound: ir.LowerBound, Truncated: ir.Truncated,
+						UnverifiedParameterType: ir.UnverifiedParameterType,
 					}
 					priorRank := riskRank(byFile[file])
 					if cov.driver == nil || rank > priorRank ||

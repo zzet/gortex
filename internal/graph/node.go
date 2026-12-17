@@ -21,6 +21,12 @@ const (
 	// Read by the semantic tier's stub admission guard (issue #731).
 	MetaOwnershipStartLine = "ownership_start_line"
 	MetaOwnershipEndLine   = "ownership_end_line"
+
+	// MetaParamTypeRefs maps names in a parameter annotation to same-file
+	// binding evidence. True names a unique file-scope type; false denotes
+	// a shadowing generic or a different qualified binding. A missing name
+	// is inconclusive, not a negative match.
+	MetaParamTypeRefs = "param_type_refs"
 )
 
 type NodeKind string

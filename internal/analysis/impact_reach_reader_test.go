@@ -23,10 +23,10 @@ func (r *hidingImpactReader) ReadImpactEdges(ctx context.Context, ids []string, 
 	return graph.ReadImpactEdges(ctx, r.Reader, ids, q)
 }
 
-func (r *hidingImpactReader) ImpactReachContext(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit, truncated bool) {
+func (r *hidingImpactReader) ImpactReachContext(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status) {
 	r.probes++
 	if r.miss {
-		return nil, nil, nil, false, false
+		return nil, nil, nil, false, reach.Status{}
 	}
 	return reach.LookupFilteredContext(ctx, r.store, seedID, func(rows map[string][]*graph.Edge) map[string][]*graph.Edge {
 		out := make(map[string][]*graph.Edge, len(rows))

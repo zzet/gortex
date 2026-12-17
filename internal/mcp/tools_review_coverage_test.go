@@ -38,7 +38,7 @@ func TestReviewGCXFileRiskEvidence(t *testing.T) {
 		{File: file, Risk: "CRITICAL", Affected: 42, Symbols: 3, Uncovered: 2,
 			RiskDriver: &review.FileRiskDriver{
 				ID: file + "::source", Kind: "variable", Line: 12, Direct: 10, SecondHop: 13,
-				Affected: 28, TestFileCount: 1, LowerBound: true, Truncated: true,
+				Affected: 28, TestFileCount: 1, LowerBound: true, Truncated: true, UnverifiedParameterType: true,
 			},
 			UncoveredByKind: map[string]int{"variable": 1, "method": 1}},
 		{File: "app/high.rs", Risk: "HIGH",
@@ -75,8 +75,8 @@ func TestReviewGCXFileRiskEvidence(t *testing.T) {
 			drivers := sections[len(tc.sections)]
 			require.Equal(t, tc.tool+".risk_driver", drivers.Header.Tool)
 			require.Equal(t, []map[string]string{
-				{"file": file, "id": file + "::source", "kind": "variable", "line": "12", "direct": "10", "second_hop": "13", "affected": "28", "test_file_count": "1", "lower_bound": "true", "truncated": "true"},
-				{"file": "app/high.rs", "id": "app/high.rs::target", "kind": "", "line": "0", "direct": "5", "second_hop": "0", "affected": "5", "test_file_count": "0", "lower_bound": "false", "truncated": "false"},
+				{"file": file, "id": file + "::source", "kind": "variable", "line": "12", "direct": "10", "second_hop": "13", "affected": "28", "test_file_count": "1", "lower_bound": "true", "truncated": "true", "unverified_parameter_type": "true"},
+				{"file": "app/high.rs", "id": "app/high.rs::target", "kind": "", "line": "0", "direct": "5", "second_hop": "0", "affected": "5", "test_file_count": "0", "lower_bound": "false", "truncated": "false", "unverified_parameter_type": "false"},
 			}, drivers.Rows)
 			uncovered := sections[len(tc.sections)+1]
 			require.Equal(t, tc.tool+".uncovered_by_kind", uncovered.Header.Tool)

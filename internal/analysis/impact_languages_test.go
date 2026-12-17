@@ -1,8 +1,12 @@
 package analysis
 
 import (
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -19,8 +23,15 @@ import (
 // missing edges.
 func indexImpactSource(t *testing.T, reg *parser.Registry, file, source string) *graph.Graph {
 	t.Helper()
+	return indexImpactFiles(t, reg, map[string]string{file: source})
+}
+
+func indexImpactFiles(t *testing.T, reg *parser.Registry, files map[string]string) *graph.Graph {
+	t.Helper()
 	root := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(root, file), []byte(source), 0o600))
+	for file, source := range files {
+		require.NoError(t, os.WriteFile(filepath.Join(root, file), []byte(source), 0o600))
+	}
 	g := graph.New()
 	idx := indexer.New(g, reg, config.IndexConfig{Workers: 1}, zap.NewNop())
 	_, err := idx.IndexCtx(t.Context(), root)
@@ -81,6 +92,257 @@ func RunSelect(p *Planner) error { return p.Plan(".", "README.md") }
 			require.Equal(t, RiskLow, batch.Risk)
 		})
 	}
+}
+
+type signatureImpactWant struct {
+	seed        string
+	typedOwners []string // one occurrence per parameter
+	direct      []string
+	independent string // an additional reference from the callable itself
+	unverified  bool
+	risk        RiskLevel
+}
+
+func checkSignatureImpact(t *testing.T, g *graph.Graph, want signatureImpactWant) {
+	t.Helper()
+	require.NotNil(t, g.GetNode(want.seed))
+	// Check the index, not just the answer: a missing type edge or a
+	// separate owner reference must not let a broken signature path pass.
+	var owners, independent []string
+	for _, e := range g.GetInEdges(want.seed) {
+		if slices.Contains(want.typedOwners, e.From) {
+			require.Equal(t, graph.EdgeReferences, e.Kind)
+			independent = append(independent, e.From)
+		}
+		if e.Kind != graph.EdgeTypedAs {
+			continue
+		}
+		param := g.GetNode(e.From)
+		require.NotNil(t, param)
+		require.Equal(t, graph.KindParam, param.Kind)
+		require.Equal(t, graph.OriginASTInferred, e.Origin)
+		for _, edge := range g.GetOutEdges(param.ID) {
+			if edge.Kind == graph.EdgeParamOf {
+				owners = append(owners, edge.To)
+			}
+		}
+	}
+	require.ElementsMatch(t, want.typedOwners, owners, "inferred typed_as → %s via param_of", want.seed)
+	if want.independent == "" {
+		require.Empty(t, independent)
+	} else {
+		require.Equal(t, []string{want.independent}, independent)
+		// Isolate the typed_as path when the language also emits a direct
+		// owner reference. A view without that reference must still warn.
+		r := &hidingImpactReader{Reader: g, store: g, hidden: want.independent}
+		got := AnalyzeImpactContext(t.Context(), r, []string{want.seed}, nil, nil)
+		require.Zero(t, got.TotalAffected, got.Summary)
+		require.True(t, got.UnverifiedParameterType, got.Summary)
+		require.True(t, got.LowerBound, got.Summary)
+		require.False(t, got.Truncated, got.Summary)
+		require.Equal(t, RiskMedium, got.Risk)
+	}
+
+	seeds := []string{want.seed}
+	// The in-memory publication must run last so earlier paths stay cold.
+	for _, path := range []string{"live", "lazy", "filtered", "sqlite", "sqlite-published", "published"} {
+		t.Run(path, func(t *testing.T) {
+			r := signatureReader(t, path, g, seeds)
+			got := AnalyzeImpactContext(t.Context(), r, seeds, nil, nil)
+			require.ElementsMatch(t, want.direct, idSet(got.ByDepth[1]), got.Summary)
+			require.Equal(t, len(want.direct), got.TotalAffected, got.Summary)
+			require.Equal(t, want.unverified, got.UnverifiedParameterType, got.Summary)
+			require.Equal(t, want.unverified, got.LowerBound, got.Summary)
+			require.False(t, got.Truncated, got.Summary)
+			require.Empty(t, got.Boundaries, got.Summary)
+			require.Equal(t, want.risk, got.Risk, got.Summary)
+			if want.unverified {
+				require.Contains(t, got.Summary, "unverified parameter type")
+			} else {
+				require.NotContains(t, got.Summary, "lower bound")
+			}
+		})
+	}
+}
+
+func TestImpactFromSourceParameterTypes(t *testing.T) {
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewJavaExtractor())
+	reg.Register(languages.NewKotlinExtractor())
+	reg.Register(languages.NewCSharpExtractor())
+	reg.Register(languages.NewTypeScriptExtractor())
+	reg.Register(languages.NewPythonExtractor())
+	reg.Register(languages.NewRustExtractor())
+	reg.Register(languages.NewGoExtractor())
+
+	for _, tc := range []struct {
+		file, source string
+		want         signatureImpactWant
+	}{
+		{"Users.java", `package local;
+class Controller { void save(User before, User after) {} }
+class Remote { void save(vendor.User value) {} }
+class Generic<User> { void save(User value) {} }
+class Method { <User> void save(User value) {} }
+class User {}
+`, signatureImpactWant{
+			seed: "Users.java::User",
+			typedOwners: []string{"Users.java::Controller.save", "Users.java::Controller.save",
+				"Users.java::Remote.save", "Users.java::Generic.save", "Users.java::Method.save"},
+			direct: []string{"Users.java::Controller.save"}, risk: RiskLow,
+		}},
+		{"Nested.java", `class Outer {
+  static class User {}
+  void save(User value) {}
+}
+`, signatureImpactWant{
+			seed: "Nested.java::User", typedOwners: []string{"Nested.java::Outer.save"},
+			unverified: true, risk: RiskMedium,
+		}},
+		{"users.kt", `class User
+fun save(user: User) {}
+`, signatureImpactWant{
+			seed: "users.kt::User", typedOwners: []string{"users.kt::save"},
+			unverified: true, risk: RiskMedium,
+		}},
+		{"Users.cs", `class User {}
+class Controller { public void Save(User value) {} }
+`, signatureImpactWant{
+			seed: "Users.cs::User", typedOwners: []string{"Users.cs::Controller.Save"},
+			unverified: true, risk: RiskMedium,
+		}},
+		{"wrapped.ts", `import * as vendor from "vendor";
+export interface User { id: number }
+function batch(...users: User[]) {}
+function nullable(user: User | null) {}
+function patch(user?: Partial<User>) {}
+function remote(user: vendor.User) {}
+function echo<User>(user: Partial<User>) {}
+class Box<User> { save(users: User[]) {} }
+`, signatureImpactWant{
+			seed: "wrapped.ts::User",
+			typedOwners: []string{"wrapped.ts::batch", "wrapped.ts::nullable", "wrapped.ts::patch",
+				"wrapped.ts::remote", "wrapped.ts::echo", "wrapped.ts::Box.save"},
+			direct: []string{"wrapped.ts::batch", "wrapped.ts::nullable", "wrapped.ts::patch"}, risk: RiskMedium,
+		}},
+		{"qualified.ts", `interface User { id: number }
+function unknown(value: Partial<other.User>) {}
+`, signatureImpactWant{
+			seed: "qualified.ts::User", typedOwners: []string{"qualified.ts::unknown"},
+			unverified: true, risk: RiskMedium,
+		}},
+		{"optional.py", `from typing import Optional
+class User:
+    pass
+
+def save(value: Optional[User]):
+    pass
+`, signatureImpactWant{
+			seed: "optional.py::User", typedOwners: []string{"optional.py::save"},
+			independent: "optional.py::save", direct: []string{"optional.py::save"}, risk: RiskLow,
+		}},
+		{"option.rs", `struct User;
+fn save(value: Option<&User>) {}
+`, signatureImpactWant{
+			seed: "option.rs::User", typedOwners: []string{"option.rs::save"},
+			unverified: true, risk: RiskMedium,
+		}},
+		{"plain.go", `package local
+type User struct{}
+func Save(value User) {}
+`, signatureImpactWant{
+			seed: "plain.go::User", typedOwners: []string{"plain.go::Save"},
+			independent: "plain.go::Save", direct: []string{"plain.go::Save"}, risk: RiskLow,
+		}},
+		{"pointer.go", `package local
+type User struct{}
+func Save(value *User) {}
+`, signatureImpactWant{
+			seed: "pointer.go::User", typedOwners: []string{"pointer.go::Save"},
+			unverified: true, risk: RiskMedium,
+		}},
+		{"qualified.go", `package local
+import "net/http"
+type Request struct{}
+func Serve(value *http.Request) {}
+`, signatureImpactWant{
+			seed: "qualified.go::Request", typedOwners: []string{"qualified.go::Serve"},
+			unverified: true, risk: RiskMedium,
+		}},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			checkSignatureImpact(t, indexImpactSource(t, reg, tc.file, tc.source), tc.want)
+		})
+	}
+}
+
+func TestImpactFromSourceImportedParameterType(t *testing.T) {
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewTypeScriptExtractor())
+	g := indexImpactFiles(t, reg, map[string]string{
+		"model.ts": `export interface User { id: number }
+function local(user: User) {}
+`,
+		"api.ts": `import { User } from "./model";
+export function save(user: User) {}
+`,
+	})
+	checkSignatureImpact(t, g, signatureImpactWant{
+		seed: "model.ts::User", typedOwners: []string{"model.ts::local", "api.ts::save"},
+		direct: []string{"model.ts::local"}, unverified: true, risk: RiskMedium,
+	})
+}
+
+func TestImpactFromSourceBeforeParameterEvidence(t *testing.T) {
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewTypeScriptExtractor())
+	indexed := indexImpactSource(t, reg, "legacy.ts", `interface User { id: number }
+function plain(value: User) {}
+function wrapped(value: User[]) {}
+function shadow<User>(value: User) {}
+`)
+	// Re-create a pre-upgrade graph: raw annotations and owner generics
+	// survive, but the syntax proof for the wrapped type is unavailable.
+	nodes := indexed.AllNodes()
+	for i, node := range nodes {
+		if _, ok := node.Meta[graph.MetaParamTypeRefs]; ok {
+			old := *node
+			old.Meta = maps.Clone(node.Meta)
+			delete(old.Meta, graph.MetaParamTypeRefs)
+			nodes[i] = &old
+		}
+	}
+	legacy := graph.New()
+	legacy.AddBatch(nodes, indexed.AllEdges())
+	checkSignatureImpact(t, legacy, signatureImpactWant{
+		seed: "legacy.ts::User", typedOwners: []string{"legacy.ts::plain", "legacy.ts::wrapped", "legacy.ts::shadow"},
+		direct: []string{"legacy.ts::plain"}, unverified: true, risk: RiskMedium,
+	})
+}
+
+func TestImpactFromSourceThirtyControllers(t *testing.T) {
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewJavaExtractor())
+	var controllers strings.Builder
+	var owners []string
+	for i := range 30 {
+		fmt.Fprintf(&controllers, "class Controller%d { void save(User value) {} }\n", i)
+		owners = append(owners, fmt.Sprintf("Controllers.java::Controller%d.save", i))
+	}
+	t.Run("same-file", func(t *testing.T) {
+		g := indexImpactSource(t, reg, "Controllers.java", "class User {}\n"+controllers.String())
+		checkSignatureImpact(t, g, signatureImpactWant{
+			seed: "Controllers.java::User", typedOwners: owners, direct: owners, risk: RiskCritical,
+		})
+	})
+	t.Run("cross-file", func(t *testing.T) {
+		g := indexImpactFiles(t, reg, map[string]string{
+			"User.java": "class User {}\n", "Controllers.java": controllers.String(),
+		})
+		checkSignatureImpact(t, g, signatureImpactWant{
+			seed: "User.java::User", typedOwners: owners, unverified: true, risk: RiskMedium,
+		})
+	})
 }
 
 func TestImpactFromSourceWithoutSemanticEnrichment(t *testing.T) {

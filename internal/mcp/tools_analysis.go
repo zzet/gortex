@@ -592,7 +592,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		"changed_symbols":      diff.ChangedSymbols,
 		"changed_files":        changedFiles,
 		"file_changes":         fileChanges,
-		"risk":                 impact.Risk,
+		"risk":                 string(impact.Risk),
 		"summary":              impact.Summary,
 		"by_depth":             impact.ByDepth,
 		"affected_processes":   impact.AffectedProcesses,
@@ -605,6 +605,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		"repo":      repoPrefix,
 		"repo_root": repoRoot,
 	})
+	applyImpactStatus(detectResult, impact)
 	applyImpactDepthPaging(detectResult, impact.ByDepth,
 		req.GetBool("summary_only", false),
 		req.GetInt("offset", 0),
@@ -756,8 +757,6 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	}
 
 	result := map[string]any{
-		"complete":             impactComplete(impact),
-		"truncated":            impact.Truncated,
 		"by_depth":             impact.ByDepth,
 		"affected_processes":   impact.AffectedProcesses,
 		"affected_communities": impact.AffectedCommunities,
@@ -766,6 +765,7 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		"cross_repo_impact":    impact.CrossRepoImpact,
 		"barrier_wait_ms":      label.waited.Milliseconds(),
 	}
+	applyImpactStatus(result, impact)
 	label.apply(result)
 
 	// GNX-3: by_depth_counts is the headline; the heavy by_depth rows are
@@ -779,17 +779,6 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	// Include per-repo grouping when cross-repo impact is detected.
 	if impact.CrossRepoImpact {
 		result["by_repo"] = impact.ByRepo
-	}
-
-	// Epistemic lower bound: the affected count is a floor when the blast
-	// radius crosses a dynamic-dispatch / interface site the resolver could
-	// not bind. Surface the flag + the boundary list so an agent knows
-	// ">=N, could be more" and can act on each named site.
-	if impact.LowerBound {
-		result["lower_bound"] = true
-	}
-	if len(impact.Boundaries) > 0 {
-		result["boundaries"] = impact.Boundaries
 	}
 
 	// Cross-community warning
@@ -818,7 +807,7 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		}
 		if ci != nil {
 			result["contract_impact"] = ci
-			if impact.Risk == analysis.RiskLow && ci.Breaking > 0 {
+			if ci.Breaking > 0 && (impact.Risk == analysis.RiskLow || impact.Risk == analysis.RiskMedium) {
 				impact.Risk = analysis.RiskHigh
 				impact.RefreshSummary()
 				result["contract_risk_upgrade"] = "risk raised to HIGH — type is a contract boundary with breaking drift"
@@ -840,7 +829,7 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 			result["zero_impact_caveat"] = caveats
 		}
 		if !diagnosed {
-			result["zero_impact_warning"] = "zero observed dependents is not proof of zero impact; extraction or resolution gaps may exist"
+			result["zero_impact_warning"] = zeroDependentsCaveat
 		}
 	}
 
@@ -858,6 +847,16 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		res, err = s.respondJSONOrTOON(ctx, req, result)
 	}
 	return label.decorate(res), err
+}
+
+// Apply before freshness can independently mark a response incomplete.
+func applyImpactStatus(result map[string]any, impact *analysis.ImpactResult) {
+	result["complete"] = impactComplete(impact)
+	result["truncated"] = impact.Truncated
+	impactResultIssues(impact).applyLowerBound(result)
+	if len(impact.Boundaries) > 0 {
+		result["boundaries"] = impact.Boundaries
+	}
 }
 
 func impactComplete(impact *analysis.ImpactResult) bool {

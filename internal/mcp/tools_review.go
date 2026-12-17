@@ -823,7 +823,7 @@ func (s *Server) coverageKnownForDiff(ctx context.Context, repoPrefix string, ch
 
 // reviewImpact builds the per-changed-symbol blast-radius map review.Run uses to
 // rank per-file risk. Implementation bindings remain in the diff only.
-func (s *Server) reviewImpact(ctx context.Context, changed []analysis.ChangedSymbol) map[string]*analysis.ImpactResult {
+func (s *Server) reviewImpact(ctx context.Context, changed []analysis.ChangedSymbol, checks *review.ReviewChecks) map[string]*analysis.ImpactResult {
 	if len(changed) == 0 {
 		return nil
 	}
@@ -831,11 +831,24 @@ func (s *Server) reviewImpact(ctx context.Context, changed []analysis.ChangedSym
 	processes := s.getProcesses()
 	reader := s.readerFor(ctx)
 	out := make(map[string]*analysis.ImpactResult)
+	var issues diffImpactIssues
 	for _, cs := range changed {
 		if cs.ID == "" || reach.IsImpactBinding(graph.NodeKind(cs.Kind)) || out[cs.ID] != nil {
 			continue
 		}
-		out[cs.ID] = diffImpactContext(ctx, reader, []string{cs.ID}, communities, processes)
+		imp := diffImpactContext(ctx, reader, []string{cs.ID}, communities, processes)
+		out[cs.ID] = imp
+		issues |= impactResultIssues(imp)
+	}
+	// A successful file match does not imply a complete impact walk.
+	if issues != 0 {
+		if checks.Impact.Status == review.CheckRan {
+			checks.Impact.Status = review.CheckPartial
+		}
+		if checks.Impact.Reason != "" {
+			checks.Impact.Reason += "; "
+		}
+		checks.Impact.Reason += issues.detail()
 	}
 	if len(out) == 0 {
 		return nil

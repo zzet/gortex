@@ -110,12 +110,9 @@ type impactTargetScope struct {
 	ByDepth map[int]int    // depth -> dependent count
 	Total   int            // dependents only, i.e. depth >= 1
 
-	// LowerBound and Truncated ride from the shared blast-radius
-	// analyzer. An unbound dispatch site or an exhausted traversal
-	// budget makes the closure a floor — never proof that nothing
-	// else depends on the target.
-	LowerBound bool
-	Truncated  bool
+	// Keep the closure's reasons even when the selected reader cannot
+	// serve a published reach record for the ranking.
+	Issues diffImpactIssues
 }
 
 // impactTargetPayload is the GCX payload for a target-scoped call. The
@@ -178,13 +175,11 @@ func (t *impactTargetScope) summary() map[string]any {
 	if t.File != "" {
 		out["file"] = t.File
 	}
-	if t.LowerBound {
-		out["lower_bound"] = true
-	}
-	if t.Truncated {
-		out["truncated"] = true
-	}
-	if t.Total == 0 && !t.LowerBound && !t.Truncated {
+	t.Issues.applyLowerBound(out)
+	if t.Issues != 0 {
+		out["complete"] = false
+		out["truncated"] = t.Issues&diffImpactTruncated != 0
+	} else if t.Total == 0 {
 		out["zero_dependents_caveat"] = zeroDependentsCaveat
 	}
 	return out
@@ -197,8 +192,8 @@ func (t *impactTargetScope) compactSummary() string {
 	line := fmt.Sprintf("target %s  dependents=%d (d1=%d d2=%d d3=%d)",
 		t.label(), t.Total, t.ByDepth[1], t.ByDepth[2], t.ByDepth[3])
 	switch {
-	case t.LowerBound || t.Truncated:
-		line += "  lower bound — more dependents may exist"
+	case t.Issues != 0:
+		line += "  " + t.Issues.detail()
 	case t.Total == 0:
 		line += "  " + zeroDependentsCaveat
 	}
@@ -284,8 +279,7 @@ func (s *Server) resolveImpactTarget(ctx context.Context, symbol, file string) (
 	defer cancel()
 	communities, processes := s.tryImpactAnalysisSnapshots()
 	if result := analysis.AnalyzeImpactContext(closureCtx, reader, scope.Seeds, communities, processes); result != nil {
-		scope.LowerBound = result.LowerBound
-		scope.Truncated = result.Truncated
+		scope.Issues = impactResultIssues(result)
 		for depth := 1; depth <= 3; depth++ {
 			for _, entry := range result.ByDepth[depth] {
 				if entry.ID == "" {
@@ -521,12 +515,15 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 			CommunitySpan:   span,
 			FanIn:           fanIn[n.ID],
 		}
-		if reachLowerBound && row.Risk == "LOW" {
-			row.Risk = "MEDIUM"
-		}
 		if target != nil {
 			row.Depth = target.Depth[n.ID]
 			row.Target = row.Depth == 0
+			if row.Target && target.Issues.lowerBound() {
+				row.ReachLowerBound = true
+			}
+		}
+		if row.ReachLowerBound && row.Risk == "LOW" {
+			row.Risk = "MEDIUM"
 		}
 		if !row.Target {
 			if minScore >= 0 && row.Score < minScore {

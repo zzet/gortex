@@ -109,9 +109,12 @@ type diffContextSymbol struct {
 // prReviewImpact is the composite blast-radius summary over the whole
 // changeset — the worst risk tier and the total affected count.
 type prReviewImpact struct {
-	Risk          string `json:"risk"`
-	TotalAffected int    `json:"total_affected"`
-	Summary       string `json:"summary,omitempty"`
+	Risk                    string `json:"risk"`
+	TotalAffected           int    `json:"total_affected"`
+	Summary                 string `json:"summary,omitempty"`
+	LowerBound              bool   `json:"lower_bound,omitempty"`
+	Truncated               bool   `json:"truncated,omitempty"`
+	UnverifiedParameterType bool   `json:"unverified_parameter_type,omitempty"`
 }
 
 // prReviewSimulation carries the simulation section. When the section could
@@ -315,6 +318,7 @@ func applyCriticalImpactLowerBound(out *prReviewContext, summary string) {
 		out.Impact = &prReviewImpact{}
 	}
 	out.Impact.Risk = string(analysis.RiskCritical)
+	out.Impact.LowerBound = true
 	out.Impact.Summary = summary
 	critGate := prReviewImpactGate(analysis.RiskCritical)
 	critGate.Detail = summary
@@ -699,9 +703,12 @@ func (s *Server) populatePRReviewSections(
 			out.Impact = &prReviewImpact{Risk: riskUnknown, Summary: issues.detail()}
 		} else {
 			out.Impact = &prReviewImpact{
-				Risk:          string(imp.Risk),
-				TotalAffected: imp.TotalAffected,
-				Summary:       imp.Summary,
+				Risk:                    string(imp.Risk),
+				TotalAffected:           imp.TotalAffected,
+				Summary:                 imp.Summary,
+				LowerBound:              imp.LowerBound,
+				Truncated:               imp.Truncated,
+				UnverifiedParameterType: imp.UnverifiedParameterType,
 			}
 		}
 		gate := prReviewImpactGate(analysis.RiskLevel(out.Impact.Risk))

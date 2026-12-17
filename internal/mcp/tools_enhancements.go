@@ -3767,6 +3767,12 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	}
 
 	impactNote := impactIssues.detail()
+	applyImpactNote := func(payload map[string]any) {
+		if impactNote != "" {
+			payload["impact_note"] = impactNote
+			impactIssues.applyLowerBound(payload)
+		}
+	}
 	if len(pageGroups) == 0 && (impactIssues == 0 || len(verified.unverifiedFiles) != 0 || verified.hasMalformed) {
 		if len(verified.unverifiedFiles) == 0 && !verified.hasMalformed {
 			return s.respondJSONOrTOON(ctx, req, map[string]any{
@@ -3811,9 +3817,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		if truncated {
 			payload["next_cursor"] = encodeResumeCursor(pageEnd, orderSig)
 		}
-		if impactNote != "" {
-			payload["impact_note"] = impactNote
-		}
+		applyImpactNote(payload)
 		if len(verified.unverifiedFiles) > 0 {
 			payload["unverified_files"] = verified.unverifiedFiles
 		}
@@ -3963,9 +3967,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			complete, sourceOmitted, budgetTruncated,
 			verified.unverifiedFiles, verified.hasMalformed,
 		)
-		if impactNote != "" {
-			payload["impact_note"] = impactNote
-		}
+		applyImpactNote(payload)
 		return payload
 	}
 

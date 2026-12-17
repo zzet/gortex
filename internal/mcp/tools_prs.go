@@ -417,8 +417,8 @@ func (s *Server) prImpactForNumber(ctx context.Context, number int, repoPrefix s
 		"changed_symbols":   changedSymbolsOut,
 		"communities":       result.CommunityIDs,
 		"blast":             blast,
-		"incomplete":        result.Incomplete,
 	}
+	applyPRRiskStatus(payload, &result)
 
 	if receipt {
 		rec := analysis.BuildReviewReceipt(result, "", false, scrub)
@@ -533,14 +533,15 @@ func (s *Server) handleTriagePRs(ctx context.Context, req mcp.CallToolRequest) (
 			return mcp.NewToolResultError(ferr.Error()), nil
 		}
 		_, _, impact := s.scorePRFiles(ctx, joinPrefix, files, communities, false)
-		ranked = append(ranked, map[string]any{
-			"number":     pr.Number,
-			"title":      pr.Title,
-			"author":     pr.Author,
-			"risk":       string(impact.Risk),
-			"score":      impact.Score,
-			"incomplete": impact.Incomplete,
-		})
+		row := map[string]any{
+			"number": pr.Number,
+			"title":  pr.Title,
+			"author": pr.Author,
+			"risk":   string(impact.Risk),
+			"score":  impact.Score,
+		}
+		applyPRRiskStatus(row, &impact)
+		ranked = append(ranked, row)
 	}
 
 	// Deterministic: score descending, PR number ascending on a tie. This
@@ -682,6 +683,12 @@ func buildTriagePrompt(ranked []map[string]any) string {
 		score, _ := r["score"].(float64)
 		fmt.Fprintf(&b, "PR %d | risk=%s score=%.1f | %s",
 			n, strings.TrimSpace(risk), score, strings.TrimSpace(title))
+		if r["incomplete"] == true {
+			b.WriteString(" | incomplete impact")
+			if r["unverified_parameter_type"] == true {
+				b.WriteString(" (unverified_parameter_type)")
+			}
+		}
 		if a := strings.TrimSpace(author); a != "" {
 			b.WriteString(" | by " + a)
 		}
