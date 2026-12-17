@@ -178,15 +178,49 @@ func MapGitDiff(g graph.Reader, repoRoot, repoPrefix, scope, baseRef string) (*D
 
 // MapGitDiffContext preserves the Git timeout inside the request lifetime.
 func MapGitDiffContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix, scope, baseRef string) (*DiffResult, error) {
+	return mapGitDiffContext(ctx, g, repoRoot, repoPrefix, scope, baseRef, "")
+}
+
+// MapGitFileChangesContext reports file-only metadata for one literal path
+// relative to repoRoot. As with MapGitWorktreeChangesContext, join symbols
+// only after the caller has checked freshness for the returned paths.
+func MapGitFileChangesContext(ctx context.Context, repoRoot, scope, baseRef, file string) (*DiffResult, error) {
+	if file == "" || file == "." || isUnsafeDiffPath(file) || cleanDiffPath(file) != file {
+		return nil, fmt.Errorf("invalid repository-relative file %q", file)
+	}
+	diff, err := mapGitDiffContext(ctx, nil, repoRoot, "", scope, baseRef, file)
+	if err != nil || len(diff.ChangedFiles) != 0 || scope == "staged" || scope == "compare" {
+		return diff, err
+	}
+	// Ask about the file itself, not the capped repo-wide untracked list:
+	// a named file can be inside an otherwise collapsed directory.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot,
+		"ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "-z", "--", ":(literal)"+file)
+	if err != nil {
+		return nil, gitDiffFailure(ctx, repoRoot, err)
+	}
+	if string(out) == file+"\x00" {
+		diff.ChangedFiles = []string{file}
+		diff.FileChanges = []FileChange{{Path: file, Kind: FileAdded, Untracked: true}}
+	}
+	return diff, nil
+}
+
+func mapGitDiffContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix, scope, baseRef, file string) (*DiffResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := gitcmd.ValidateRef(baseRef); err != nil {
 		return nil, err
 	}
-	args := buildDiffArgs(scope, baseRef)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	args := buildDiffArgs(scope, baseRef)
+	if file != "" {
+		args = append(args, "--", ":(literal)"+file)
+	}
 	// gitcmd runs `git -C repoRoot args...`; use Run (raw stdout, no trailing
 	// trim) so the parsed diff stays byte-identical to the pre-gitcmd output.
 	output, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot, args...)
@@ -199,10 +233,67 @@ func MapGitDiffContext(ctx context.Context, g graph.Reader, repoRoot, repoPrefix
 	}
 
 	parsed := ParseUnifiedDiff(string(output))
+	if file != "" {
+		// Git applies pathspecs before rename detection. A rename therefore
+		// looks like an add or a delete from either end. Only in that case
+		// consult rename metadata and request the patch for the pair.
+		for i := range parsed {
+			if parsed[i].Path() != file || (parsed[i].Kind != FileAdded && parsed[i].Kind != FileDeleted) {
+				continue
+			}
+			other, err := gitRenamePartner(ctx, repoRoot, scope, baseRef, file)
+			if err != nil {
+				return nil, err
+			}
+			if other != "" {
+				output, err = gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot, append(args, ":(literal)"+other)...)
+				if err != nil {
+					return nil, gitDiffFailure(ctx, repoRoot, err)
+				}
+				parsed = ParseUnifiedDiff(string(output))
+			}
+			break
+		}
+		// Even a literal directory pathspec can match descendants. Retain
+		// only the exact file record, before deriving hunks or match spans.
+		matched := parsed[:0]
+		for i := range parsed {
+			f := &parsed[i]
+			if f.Path() == file || (f.Kind == FileRenamed && f.OldPath == file) {
+				matched = append(matched, *f)
+			}
+		}
+		parsed = matched
+	}
 	hunks, files := ReportHunksAndChanges(parsed)
 	spans := MatchSpansFromParsed(parsed)
 	res, _, err := MapDiffSpansContext(ctx, g, repoPrefix, spans, hunks, files)
 	return res, err
+}
+
+func gitRenamePartner(ctx context.Context, root, scope, baseRef, file string) (string, error) {
+	args := append(buildDiffArgs(scope, baseRef), "--name-status", "--diff-filter=R", "-z")
+	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), root, args...)
+	if err != nil {
+		return "", gitDiffFailure(ctx, root, err)
+	}
+	// -z emits status, old path, new path as three NUL-delimited fields.
+	for len(out) > 0 {
+		_, rest, _ := bytes.Cut(out, []byte{0})
+		old, rest, _ := bytes.Cut(rest, []byte{0})
+		next, rest, ok := bytes.Cut(rest, []byte{0})
+		if !ok {
+			return "", errors.New("incomplete git rename record")
+		}
+		if string(old) == file && !isUnsafeDiffPath(string(next)) {
+			return string(next), nil
+		}
+		if string(next) == file && !isUnsafeDiffPath(string(old)) {
+			return string(old), nil
+		}
+		out = rest
+	}
+	return "", nil
 }
 
 const (

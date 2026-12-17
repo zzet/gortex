@@ -87,6 +87,64 @@ func TestCIResultGateAcceptsValidReceipts(t *testing.T) {
 	}
 }
 
+func documentationNeeds() map[string]ciNeed {
+	needs := affectedPRNeeds()
+	for name := range needs {
+		if name != "plan" {
+			needs[name] = ciNeed{Result: "skipped"}
+		}
+	}
+	out := needs["plan"].Outputs
+	reason, _ := json.Marshal(citest.DocsOnlyReason)
+	out["scope"], out["reason_json"] = citest.ScopeDocsOnly, string(reason)
+	out["has_tests"], out["empty_ok"], out["matrix"] = "false", "true", `{"include":[]}`
+	return needs
+}
+
+func TestCIResultRequiresExactDocsOnlyReceipt(t *testing.T) {
+	runCIGate(t, "pull_request", documentationNeeds(), "")
+	for key := range documentationNeeds()["plan"].Outputs {
+		needs := documentationNeeds()
+		delete(needs["plan"].Outputs, key)
+		if err := checkCIResult(needs, "pull_request"); err == nil {
+			t.Fatalf("accepted invalid %s in docs-only receipt", key)
+		}
+	}
+	for key, value := range map[string]string{
+		"scope": "unknown", "mode": "full", "deep": "true", "macos": "true", "has_tests": "true", "empty_ok": "false",
+		"reason_json": `"no changed files"`, "matrix": `{"include":[{"os":"ubuntu-24.04","partition":"rest"}]}`,
+	} {
+		t.Run(key, func(t *testing.T) {
+			needs := documentationNeeds()
+			needs["plan"].Outputs[key] = value
+			if err := checkCIResult(needs, "pull_request"); err == nil {
+				t.Fatalf("accepted invalid %s in docs-only receipt", key)
+			}
+		})
+	}
+	// Empty diffs also have zero rows. Changing just the scope must not
+	// convert their standard receipt into permission to skip product jobs.
+	empty := documentationNeeds()
+	empty["plan"].Outputs["reason_json"] = `"explicit empty package selection; standard CI checks still required"`
+	runCIGate(t, "pull_request", empty, "invalid test selection scope")
+	for _, event := range []string{"push", "schedule", "workflow_dispatch"} {
+		runCIGate(t, event, documentationNeeds(), "macOS test partitions must run")
+	}
+	for job := range documentationNeeds() {
+		needs := documentationNeeds()
+		delete(needs, job)
+		runCIGate(t, "pull_request", needs, job+" must be ")
+		for _, result := range []string{"failure", "cancelled", "success", "skipped"} {
+			needs := documentationNeeds()
+			if result == needs[job].Result {
+				continue
+			}
+			needs[job] = ciNeed{Result: result}
+			runCIGate(t, "pull_request", needs, job+" must be ")
+		}
+	}
+}
+
 func benchOnlyNeeds() map[string]ciNeed {
 	needs := affectedPRNeeds()
 	out := needs["plan"].Outputs
@@ -145,6 +203,18 @@ func TestCIResultRejectsContradictoryBenchScope(t *testing.T) {
 	out["has_tests"], out["empty_ok"], out["matrix"] = "false", "true", `{"include":[]}`
 	needs["test"] = ciNeed{Result: "skipped"}
 	runCIGate(t, "pull_request", needs, "invalid test selection scope")
+}
+
+func TestCIResultRejectsExchangedScopes(t *testing.T) {
+	for _, needs := range []map[string]ciNeed{documentationNeeds(), benchOnlyNeeds()} {
+		out := needs["plan"].Outputs
+		other := documentationNeeds()["plan"].Outputs
+		if out["scope"] == citest.ScopeDocsOnly {
+			other = benchOnlyNeeds()["plan"].Outputs
+		}
+		out["scope"], out["reason_json"] = other["scope"], other["reason_json"]
+		runCIGate(t, "pull_request", needs, "invalid test selection scope")
+	}
 }
 
 func TestCIResultGateRejectsFailedCancelledOrUnexpectedlySkippedJobs(t *testing.T) {

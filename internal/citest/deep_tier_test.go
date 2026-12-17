@@ -1,7 +1,9 @@
 package citest
 
 import (
+	"errors"
 	"io"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -88,22 +90,70 @@ func TestPlanDeepTierByEvent(t *testing.T) {
 func TestAffectedBenchChangeSelectsTheBenchHarness(t *testing.T) {
 	f := newFixture(t)
 	f.pkg("bench/load", "func Value() int { return 42 }", "TestBenchFixture")
-	f.commit()
-	f.base = f.git("rev-parse", "HEAD")
-	m := f.plan(f.change("bench/load/value.go"))
+	f.write("bench/load/README.md", "original\n")
+	f.base = f.commit()
+	goOnly := f.plan(f.change("bench/load/value.go"))
+	requireAffected(t, goOnly)
+	if goOnly.Scope != ScopeStandard {
+		t.Fatalf("an importable library at the harness path waived product checks: %+v", goOnly)
+	}
+	f.write("bench/load/README.md", "updated\n")
+	mixed := f.plan(f.commit())
+	requireAffected(t, mixed)
+	if mixed.Deep || mixed.EmptyOK || !reflect.DeepEqual(mixed.Packages, goOnly.Packages) || !slices.Equal(mixed.Matrix.Include, goOnly.Matrix.Include) {
+		t.Fatalf("README changed the Go selection: Go=%+v mixed=%+v", goOnly, mixed)
+	}
+	if len(mixed.Matrix.Include) != 2 {
+		t.Fatalf("unexpected bench jobs: %v", mixed.Matrix.Include)
+	}
+	for _, target := range []string{"ubuntu-24.04", "windows-latest"} {
+		if !slices.Equal(mixed.Packages[target], []string{"example.org/fixture/bench/load"}) || !slices.Contains(mixed.Matrix.Include, MatrixRow{target, restCLIBenchPartition}) {
+			t.Fatalf("%s should run only the bench harness: %+v", target, mixed)
+		}
+	}
+	if !strings.Contains(mixed.Summary(), "bench/load/README.md owned by example.org/fixture/bench/load") {
+		t.Fatalf("missing README ownership: %s", mixed.Summary())
+	}
+}
+
+func TestBenchmarkReadmeOnlyRunsFailingOwner(t *testing.T) {
+	target := nativeTarget(t)
+	f := newFixture(t)
+	f.pkg("bench/load", "func Value() int { return 42 }", "TestBenchFixture")
+	f.write("bench/load/readme_test.go", `package load
+import ("os"; "testing")
+func TestReadme(t *testing.T) {
+	data, err := os.ReadFile("README.md")
+	if err != nil { t.Fatal(err) }
+	if string(data) != "valid" { t.Fatal("invalid harness instructions") }
+}
+`)
+	f.write("bench/load/README.md", "valid")
+	f.base = f.commit()
+	f.write("bench/load/README.md", "broken")
+	event := f.pullRequestEvent(f.commit())
+	if runtime.GOOS == "darwin" {
+		event.Labels = []string{macOSLabel}
+	}
+	m, err := f.planner.Plan(t.Context(), event)
+	if err != nil {
+		t.Fatal(err)
+	}
 	requireAffected(t, m)
-	if m.Scope != ScopeStandard {
-		t.Fatalf("an importable library at the harness path waived product checks: %+v", m)
+	if m.EmptyOK || !slices.Contains(m.Matrix.Include, MatrixRow{target, restCLIBenchPartition}) {
+		t.Fatalf("README-only change lost its owner job: %+v", m)
 	}
-	for _, target := range []string{"ubuntu-24.04", "windows-latest"} {
-		if !slices.Contains(m.Packages[target], "example.org/fixture/bench/load") {
-			t.Fatalf("%s did not select the changed bench package: %v", target, m.Packages[target])
-		}
+	report, err := RunPartition(t.Context(), RunOptions{
+		Root: f.root, Partition: restCLIBenchPartition, SelectionFile: writeManifest(t, f, m), Target: target,
+		Race: runtime.GOOS == "linux", Windows: runtime.GOOS == "windows", Workers: 2, Env: fixtureEnv(), Output: io.Discard,
+	})
+	if !errors.Is(err, ErrTestsFailed) || !slices.ContainsFunc(report.Failures, func(e Evidence) bool {
+		return strings.Contains(e.Title, "example.org/fixture/bench/load TestReadme") && strings.Contains(e.Output, "invalid harness instructions")
+	}) {
+		t.Fatalf("lost the README failure: %v, evidence: %+v", err, report.Failures)
 	}
-	for _, target := range []string{"ubuntu-24.04", "windows-latest"} {
-		if !slices.Contains(m.Matrix.Include, MatrixRow{target, restCLIBenchPartition}) {
-			t.Fatalf("the %s CLI-and-bench job is missing: %v", target, m.Matrix.Include)
-		}
+	if _, ok := report.Durations["rest example.org/fixture/bench/load TestBenchFixture"]; !ok {
+		t.Fatal("the owner's other tests did not run")
 	}
 }
 
@@ -178,6 +228,9 @@ func TestLoadClientScopeRejectsMixedOrUnverifiedInputs(t *testing.T) {
 			f := newLoadClientFixture(t)
 			f.write(tc.path, tc.text)
 			m := f.plan(f.change("bench/load/agent_loop.go"))
+			if tc.path == "bench/load/README.md" || tc.path == "docs/cli.md" {
+				requireAffected(t, m)
+			}
 			if m.Scope != ScopeStandard {
 				t.Fatalf("%s waived product checks: %+v", tc.path, m)
 			}
@@ -205,6 +258,38 @@ func TestLoadClientScopeRequiresTestsAndHonorsOverrides(t *testing.T) {
 	f.write("bench/load/agent_loop.go", "package main\nfunc main() {}\n")
 	if m, err := f.planner.Plan(t.Context(), event); err != nil || m.Scope != ScopeStandard {
 		t.Fatalf("dirty client qualified: %+v, %v", m, err)
+	}
+}
+
+func TestRunnerBenchOnlyKeepsAgentLoopFailures(t *testing.T) {
+	target := nativeTarget(t)
+	f := newLoadClientFixture(t)
+	f.write("bench/load/agent_loop.go", "package main\nfunc main() {}\nfunc score() int { return 0 }\n")
+	event := f.pullRequestEvent(f.commit())
+	if runtime.GOOS == "darwin" {
+		event.Labels = []string{macOSLabel}
+	}
+	m, err := f.planner.Plan(t.Context(), event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "darwin" && m.Scope != ScopeBenchOnly {
+		t.Fatalf("did not exercise bench-only selection: %+v", m)
+	}
+	report, err := RunPartition(t.Context(), RunOptions{
+		Root: f.root, Partition: restCLIBenchPartition, Target: target, SelectionFile: writeManifest(t, f, m),
+		Race: runtime.GOOS == "linux", Windows: runtime.GOOS == "windows", Workers: 2, Env: fixtureEnv(), Output: io.Discard,
+	})
+	if !errors.Is(err, ErrTestsFailed) || !slices.ContainsFunc(report.Failures, func(e Evidence) bool {
+		return strings.Contains(e.Title, "bench/load TestAgentLoop") && strings.Contains(e.Output, "incorrect agent-loop score")
+	}) {
+		t.Fatalf("lost the agent-loop failure: %v, evidence: %+v", err, report.Failures)
+	}
+	if _, ok := report.Durations["rest example.org/fixture/bench/load TestSibling"]; !ok {
+		t.Fatal("the rest of the harness did not run")
+	}
+	if _, ok := report.Durations["rest example.org/fixture/cmd/gortex TestCLI"]; ok {
+		t.Fatal("the CLI shared a partition but was not selected")
 	}
 }
 

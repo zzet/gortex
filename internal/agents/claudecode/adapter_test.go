@@ -19,7 +19,7 @@ func TestInstallPermissionsMigratesWildcardButPreservesCustomPolicy(t *testing.T
 		if err := os.WriteFile(path, []byte(`{"permissions":{"allow":["mcp__gortex__*"]}}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := installPermissions(io.Discard, path, agents.ApplyOpts{}); err != nil {
+		if _, err := installPermissions(io.Discard, path, userMCPToolPrefix, agents.ApplyOpts{}); err != nil {
 			t.Fatal(err)
 		}
 		body, err := os.ReadFile(path)
@@ -37,7 +37,7 @@ func TestInstallPermissionsMigratesWildcardButPreservesCustomPolicy(t *testing.T
 		if err := os.WriteFile(path, []byte(`{"permissions":{"allow":["mcp__gortex__read"]}}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := installPermissions(io.Discard, path, agents.ApplyOpts{}); err != nil {
+		if _, err := installPermissions(io.Discard, path, userMCPToolPrefix, agents.ApplyOpts{}); err != nil {
 			t.Fatal(err)
 		}
 		body, err := os.ReadFile(path)
@@ -725,5 +725,486 @@ func TestRemoveGlobalCountsSettingsOnce(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(settings); !strings.Contains(string(b), "Bash(gortex status)") {
 		t.Errorf("user-owned entry was removed:\n%s", b)
+	}
+}
+
+const gortexPluginOn = `{"enabledPlugins":{"gortex@gortex":true}}`
+
+// pluginTestEnv is agentstest.NewEnv with $CLAUDE_CONFIG_DIR cleared, so these
+// tests write their settings under the temporary home and never over a
+// developer's real Claude Code settings.
+func pluginTestEnv(t *testing.T) agents.Env {
+	t.Helper()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	env, _ := agentstest.NewEnv(t)
+	return env
+}
+
+func writeSettingsFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeTestSettings writes the non-empty user, project and local settings.
+func writeTestSettings(t *testing.T, env agents.Env, user, project, local string) {
+	t.Helper()
+	for path, body := range map[string]string{
+		userSettingsPath(env.Home):                                user,
+		filepath.Join(env.Root, ".claude", "settings.json"):       project,
+		filepath.Join(env.Root, ".claude", "settings.local.json"): local,
+	} {
+		if body != "" {
+			writeSettingsFile(t, path, body)
+		}
+	}
+}
+
+// pluginOwnedFiles are the files the gortex plugin also provides, for the
+// scope env.Mode installs.
+func pluginOwnedFiles(env agents.Env) []string {
+	if env.Mode != agents.ModeGlobal {
+		return []string{filepath.Join(env.Root, ".mcp.json"), filepath.Join(env.Root, ".claude", "settings.local.json")}
+	}
+	files := []string{filepath.Join(env.Home, ".claude.json")}
+	for name := range GlobalSkills {
+		files = append(files, filepath.Join(env.Home, ".claude", "skills", name, "SKILL.md"))
+	}
+	for name := range SlashCommands {
+		files = append(files, filepath.Join(env.Home, ".claude", "commands", name))
+	}
+	for name := range SubAgents {
+		files = append(files, filepath.Join(env.Home, ".claude", "agents", name))
+	}
+	return files
+}
+
+func allowedPermissions(t *testing.T, path string) []string {
+	t.Helper()
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var settings struct {
+		Permissions struct {
+			Allow []string `json:"allow"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal(body, &settings); err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	return settings.Permissions.Allow
+}
+
+func hasGortexHooks(t *testing.T, path string) bool {
+	t.Helper()
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var settings map[string]any
+	if err := json.Unmarshal(body, &settings); err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	hooks, _ := settings["hooks"].(map[string]any)
+	for event := range hooks {
+		if hasGortexHookEntry(hooks, event) {
+			return true
+		}
+	}
+	return false
+}
+
+func assertOnlyPluginPermissions(t *testing.T, path string) {
+	t.Helper()
+	allow := allowedPermissions(t, path)
+	if len(allow) != len(agents.CompactMCPAutoApproveTools()) {
+		t.Errorf("%s allows %v, want one rule per read-only tool", path, allow)
+	}
+	for _, rule := range allow {
+		if !strings.HasPrefix(rule, pluginMCPToolPrefix) {
+			t.Errorf("%s allows %q, want only the plugin's tool names", path, rule)
+		}
+	}
+}
+
+// TestInstallLeavesPluginPartsToEnabledPlugin: with the gortex plugin enabled
+// in the user settings, `gortex install` writes only what a plugin cannot
+// ship (#962).
+func TestInstallLeavesPluginPartsToEnabledPlugin(t *testing.T) {
+	env := pluginTestEnv(t)
+	env.Mode = agents.ModeGlobal
+	env.InstallGlobalInstructions = true
+	settings := userSettingsPath(env.Home)
+	writeSettingsFile(t, settings, gortexPluginOn)
+
+	res, err := New().Apply(env, agents.ApplyOpts{})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if len(res.Warnings) != 0 {
+		t.Errorf("a fresh plugin-aware install warned: %v", res.Warnings)
+	}
+	for _, path := range pluginOwnedFiles(env) {
+		if _, err := os.Stat(path); err == nil {
+			t.Errorf("install wrote %s, which the plugin provides", path)
+		}
+	}
+	if hasGortexHooks(t, settings) {
+		t.Errorf("install wrote hooks the plugin provides into %s", settings)
+	}
+	assertOnlyPluginPermissions(t, settings)
+	if md, _ := os.ReadFile(userClaudeMdPath(env.Home)); !strings.Contains(string(md), agents.GlobalRulesStartMarker) {
+		t.Errorf("install skipped the CLAUDE.md block, which the plugin cannot ship:\n%s", md)
+	}
+	if b, _ := os.ReadFile(settings); !strings.Contains(string(b), `"gortex@gortex": true`) {
+		t.Errorf("install dropped the user's enabledPlugins entry:\n%s", b)
+	}
+
+	plan, err := New().Plan(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range plan.Files {
+		if f.Path == userClaudeJSONPath(env.Home) || slices.Contains(f.Keys, "hooks") || strings.Contains(f.Path, filepath.Join(".claude", "skills")) {
+			t.Errorf("plan lists %s %v, which the plugin provides", f.Path, f.Keys)
+		}
+	}
+
+	// Uninstall still takes back everything install wrote.
+	if _, failures := New().RemoveGlobal(env, agents.ApplyOpts{}); len(failures) != 0 {
+		t.Fatalf("RemoveGlobal failures: %v", failures)
+	}
+	if allow := allowedPermissions(t, settings); len(allow) != 0 {
+		t.Errorf("uninstall left permission rules %v", allow)
+	}
+}
+
+// TestInitLeavesPluginPartsToEnabledPlugin: `gortex init` skips the project
+// MCP server and hooks when the plugin is enabled in the user settings, the
+// project settings or the project's local settings, and still writes the
+// permission rule, the instruction blocks and the generated skills. The local
+// settings beat the user's, and a malformed file is read as naming nothing.
+func TestInitLeavesPluginPartsToEnabledPlugin(t *testing.T) {
+	for _, tc := range []struct{ name, user, project, local string }{
+		{name: "user", user: gortexPluginOn},
+		{name: "project", project: gortexPluginOn},
+		{name: "local", local: gortexPluginOn},
+		{name: "local beats user false", user: `{"enabledPlugins":{"gortex@gortex":false}}`, local: gortexPluginOn},
+		{name: "malformed user, local on", user: `{"enabledPlugins":`, local: gortexPluginOn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := pluginTestEnv(t)
+			writeTestSettings(t, env, tc.user, tc.project, tc.local)
+
+			if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(env.Root, ".mcp.json")); err == nil {
+				t.Error("init wrote .mcp.json, which the plugin provides")
+			}
+			if local := filepath.Join(env.Root, ".claude", "settings.local.json"); hasGortexHooks(t, local) {
+				t.Errorf("init wrote hooks the plugin provides into %s", local)
+			}
+			assertOnlyPluginPermissions(t, filepath.Join(env.Root, ".claude", "settings.json"))
+			for _, p := range []string{
+				filepath.Join(env.Root, "AGENTS.md"),
+				filepath.Join(env.Root, "CLAUDE.md"),
+				filepath.Join(env.Root, ".claude", "skills", "generated", env.GeneratedSkills[0].DirName, "SKILL.md"),
+			} {
+				if _, err := os.Stat(p); err != nil {
+					t.Errorf("init skipped %s, which the plugin cannot ship: %v", p, err)
+				}
+			}
+
+			plan, err := New().Plan(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range plan.Files {
+				if filepath.Base(f.Path) == ".mcp.json" || slices.Contains(f.Keys, "hooks") {
+					t.Errorf("plan lists %s %v, which the plugin provides", f.Path, f.Keys)
+				}
+			}
+		})
+	}
+}
+
+// TestPluginNotEnabledKeepsFullSetup: a disabled, absent or foreign plugin
+// entry changes nothing, a project that disables a plugin the user enabled
+// gets the full project setup, and a plugin enabled for one project does not
+// shrink the machine-wide install.
+func TestPluginNotEnabledKeepsFullSetup(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		user, project, local string
+		mode                 agents.Mode
+	}{
+		{name: "install, no settings", mode: agents.ModeGlobal},
+		{name: "install, entry false", user: `{"enabledPlugins":{"gortex@gortex":false}}`, mode: agents.ModeGlobal},
+		{name: "install, other plugin", user: `{"enabledPlugins":{"gortexx@gortex":true,"other@gortex":true}}`, mode: agents.ModeGlobal},
+		{name: "install, enabled for a project only", project: gortexPluginOn, mode: agents.ModeGlobal},
+		{name: "install, malformed settings", user: `{"enabledPlugins":{"gortex@gortex":true}`, mode: agents.ModeGlobal},
+		{name: "install, enabledPlugins is a list", user: `{"enabledPlugins":["gortex@gortex"]}`, mode: agents.ModeGlobal},
+		{name: "init, entry absent", user: `{"enabledPlugins":{}}`, mode: agents.ModeProject},
+		{name: "init, project disables it", user: gortexPluginOn, project: `{"enabledPlugins":{"gortex@gortex":false}}`, mode: agents.ModeProject},
+		{name: "init, local beats project", project: gortexPluginOn, local: `{"enabledPlugins":{"gortex@gortex":false}}`, mode: agents.ModeProject},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := pluginTestEnv(t)
+			env.Mode = tc.mode
+			writeTestSettings(t, env, tc.user, tc.project, tc.local)
+			if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			for _, path := range pluginOwnedFiles(env) {
+				if _, err := os.Stat(path); err != nil {
+					t.Errorf("missing %s: %v", path, err)
+				}
+			}
+			hooksPath := userSettingsPath(env.Home)
+			if tc.mode == agents.ModeProject {
+				hooksPath = filepath.Join(env.Root, ".claude", "settings.local.json")
+			}
+			if !hasGortexHooks(t, hooksPath) {
+				t.Errorf("no Gortex hooks in %s", hooksPath)
+			}
+		})
+	}
+}
+
+// TestInstallRestoresSetupAfterPluginRemoval: once the plugin is removed,
+// `gortex install` writes the user-level setup it left to the plugin.
+func TestInstallRestoresSetupAfterPluginRemoval(t *testing.T) {
+	env := pluginTestEnv(t)
+	env.Mode = agents.ModeGlobal
+	settings := userSettingsPath(env.Home)
+	writeSettingsFile(t, settings, gortexPluginOn)
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+		t.Fatalf("apply with plugin: %v", err)
+	}
+
+	// `claude plugin uninstall` drops the entry and leaves the rest.
+	body, err := os.ReadFile(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(body, &root); err != nil {
+		t.Fatal(err)
+	}
+	delete(root, "enabledPlugins")
+	body, err = json.Marshal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSettingsFile(t, settings, string(body))
+
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+		t.Fatalf("apply after removal: %v", err)
+	}
+	for _, path := range pluginOwnedFiles(env) {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("install did not restore %s: %v", path, err)
+		}
+	}
+	if !userScopeGortexRegistered(env.Home) {
+		t.Error("install did not restore the MCP server")
+	}
+	if !hasGortexHooks(t, settings) {
+		t.Errorf("install did not restore the hooks in %s", settings)
+	}
+	if allow := allowedPermissions(t, settings); !slices.Contains(allow, userMCPToolPrefix+"explore") {
+		t.Errorf("install did not restore the permission rule: %v", allow)
+	}
+}
+
+// TestPluginDuplicatesListsDoubleRegistration backs the doctor report: with
+// the plugin enabled, every file where install or init registered what the
+// plugin provides is listed, and nothing is listed once the setup leaves
+// those parts to the plugin or the plugin is off.
+func TestPluginDuplicatesListsDoubleRegistration(t *testing.T) {
+	env := pluginTestEnv(t)
+	global := env
+	global.Mode = agents.ModeGlobal
+	for _, e := range []agents.Env{global, env} {
+		if _, err := New().Apply(e, agents.ApplyOpts{Force: true}); err != nil {
+			t.Fatalf("apply: %v", err)
+		}
+	}
+	if plugin, dups := PluginDuplicates(env.Home, env.Root); plugin != "" || dups != nil {
+		t.Fatalf("plugin off: got %q %v, want nothing", plugin, dups)
+	}
+
+	enableUserPlugin(t, env)
+	settings := userSettingsPath(env.Home)
+	plugin, dups := PluginDuplicates(env.Home, env.Root)
+	if plugin != "gortex@gortex" {
+		t.Errorf("plugin = %q, want gortex@gortex", plugin)
+	}
+	want := []string{
+		userClaudeJSONPath(env.Home),
+		filepath.Join(env.Home, ".claude", "agents"),
+		filepath.Join(env.Home, ".claude", "commands"),
+		settings,
+		filepath.Join(env.Home, ".claude", "skills"),
+		filepath.Join(env.Root, ".claude", "settings.local.json"),
+		filepath.Join(env.Root, ".mcp.json"),
+	}
+	slices.Sort(want)
+	if !slices.Equal(dups, want) {
+		t.Errorf("duplicates = %v, want %v", dups, want)
+	}
+
+	fresh := pluginTestEnv(t)
+	writeSettingsFile(t, userSettingsPath(fresh.Home), gortexPluginOn)
+	freshGlobal := fresh
+	freshGlobal.Mode = agents.ModeGlobal
+	freshGlobal.InstallGlobalInstructions = true
+	for _, e := range []agents.Env{freshGlobal, fresh} {
+		if _, err := New().Apply(e, agents.ApplyOpts{}); err != nil {
+			t.Fatalf("apply: %v", err)
+		}
+	}
+	if _, dups := PluginDuplicates(fresh.Home, fresh.Root); len(dups) != 0 {
+		t.Errorf("a plugin-aware setup reports duplicates %v", dups)
+	}
+}
+
+// fullSetupThenPlugin runs install and init as before the plugin, then
+// enables the plugin in the user settings.
+func fullSetupThenPlugin(t *testing.T, env agents.Env) {
+	t.Helper()
+	global := env
+	global.Mode = agents.ModeGlobal
+	for _, e := range []agents.Env{global, env} {
+		if _, err := New().Apply(e, agents.ApplyOpts{}); err != nil {
+			t.Fatalf("apply: %v", err)
+		}
+	}
+	enableUserPlugin(t, env)
+}
+
+func enableUserPlugin(t *testing.T, env agents.Env) {
+	t.Helper()
+	settings := userSettingsPath(env.Home)
+	body, err := os.ReadFile(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSettingsFile(t, settings, strings.Replace(string(body), "{", `{"enabledPlugins":{"gortex@gortex":true},`, 1))
+}
+
+// TestPluginAwareRunWarnsAboutEarlierSetup: install and init leave a setup
+// written before the plugin in place, so they warn that Gortex is still
+// registered twice and say how to keep one copy.
+func TestPluginAwareRunWarnsAboutEarlierSetup(t *testing.T) {
+	for _, mode := range []agents.Mode{agents.ModeGlobal, agents.ModeProject} {
+		env := pluginTestEnv(t)
+		fullSetupThenPlugin(t, env)
+		env.Mode = mode
+		res, err := New().Apply(env, agents.ApplyOpts{})
+		if err != nil {
+			t.Fatalf("apply: %v", err)
+		}
+		if len(res.Warnings) != 1 {
+			t.Fatalf("mode %v: warnings = %v, want one about the earlier setup", mode, res.Warnings)
+		}
+		for _, want := range []string{userClaudeJSONPath(env.Home), "gortex uninstall --global", "claude plugin disable gortex@gortex"} {
+			if !strings.Contains(res.Warnings[0], want) {
+				t.Errorf("mode %v: warning does not mention %q: %s", mode, want, res.Warnings[0])
+			}
+		}
+		if !userScopeGortexRegistered(env.Home) {
+			t.Errorf("mode %v: the earlier MCP server was removed; install and init only skip", mode)
+		}
+	}
+}
+
+// TestPluginDuplicatesRemedyFollowsScope: the way to keep one copy depends on
+// where the plugin is enabled. `gortex install` reads only the user settings,
+// so for a plugin enabled in a project alone, re-running it would write the
+// duplicates again.
+func TestPluginDuplicatesRemedyFollowsScope(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		project        bool
+		projectFiles   bool
+		want, dontWant []string
+	}{
+		{name: "user plugin", want: []string{"`claude plugin disable gortex@gortex`", "`gortex uninstall --global` then `gortex install`"}, dontWant: []string{"--scope", "by hand"}},
+		{name: "project plugin", project: true, want: []string{"`claude plugin disable gortex@gortex --scope local`", "`gortex uninstall --global`", "every project"}, dontWant: []string{"`gortex install`", "by hand"}},
+		{name: "project files", projectFiles: true, want: []string{".mcp.json", ".claude/settings.local.json", "by hand"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := pluginTestEnv(t)
+			setup := env
+			if !tc.projectFiles {
+				setup.Mode = agents.ModeGlobal
+			}
+			if _, err := New().Apply(setup, agents.ApplyOpts{}); err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			if tc.project || tc.projectFiles {
+				writeSettingsFile(t, filepath.Join(env.Root, ".claude", "settings.json"), gortexPluginOn)
+			} else {
+				enableUserPlugin(t, env)
+			}
+			plugin, dups := PluginDuplicates(env.Home, env.Root)
+			if len(dups) == 0 {
+				t.Fatal("no duplicates to remedy")
+			}
+			remedy := PluginDuplicatesRemedy(env.Home, env.Root, plugin, dups)
+			for _, want := range tc.want {
+				if !strings.Contains(remedy, filepath.FromSlash(want)) {
+					t.Errorf("remedy does not mention %q: %s", want, remedy)
+				}
+			}
+			for _, bad := range tc.dontWant {
+				if strings.Contains(remedy, bad) {
+					t.Errorf("remedy mentions %q: %s", bad, remedy)
+				}
+			}
+		})
+	}
+}
+
+// TestInstructionsSwitchAddsNoSkillsWithPlugin: `gortex instructions switch`
+// syncs the user-level skills; with the plugin enabled it adds none, while
+// skills outside the new profile are still pruned.
+func TestInstructionsSwitchAddsNoSkillsWithPlugin(t *testing.T) {
+	fresh := pluginTestEnv(t)
+	writeSettingsFile(t, userSettingsPath(fresh.Home), gortexPluginOn)
+	if _, err := SyncGlobalSkills(nil, fresh.Home, nil, agents.ApplyOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, dups := PluginDuplicates(fresh.Home, ""); len(dups) != 0 {
+		t.Errorf("a switch with the plugin enabled added %v", dups)
+	}
+
+	// An earlier setup: a switch to a smaller profile still prunes it, and a
+	// skill of the new profile that is missing is not added back.
+	env := pluginTestEnv(t)
+	dir := filepath.Join(env.Home, ".claude")
+	fullSetupThenPlugin(t, env)
+	if err := os.RemoveAll(filepath.Join(dir, "skills", "gortex-explore")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SyncGlobalSkills(nil, env.Home, []string{"gortex-guide", "gortex-explore"}, agents.ApplyOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(dir, "skills", "gortex-guide", "SKILL.md"), filepath.Join(dir, "commands", "gortex-guide.md")} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("the switch removed %s, which is in the profile: %v", path, err)
+		}
+	}
+	for _, path := range []string{filepath.Join(dir, "skills", "gortex-explore"), filepath.Join(dir, "skills", "gortex-debug"), filepath.Join(dir, "commands", "gortex-debug.md")} {
+		if _, err := os.Stat(path); err == nil {
+			t.Errorf("the switch left or added %s", path)
+		}
 	}
 }

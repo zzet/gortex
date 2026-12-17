@@ -207,6 +207,7 @@ func (s *Server) registerCodingTools() {
 			mcp.WithString("new_name", mcp.Required(), mcp.Description("New name for the symbol")),
 			mcp.WithBoolean("dry_run", mcp.Description("Preview only: compute and verify every edit but write nothing. Returns status \"would_apply\" with the same edits and per-file new_sha the real call would produce. Default false — the call writes.")),
 			mcp.WithBoolean("allow_parse_errors", mcp.Description("Bypass the pre-write parse gate. By default a rename that would leave any affected file with new tree-sitter parse errors is refused before anything is written; set true to rename anyway.")),
+			withCompactParam(),
 		),
 		s.handleRenameSymbol,
 	)
@@ -217,20 +218,17 @@ func (s *Server) registerCodingTools() {
 			mcp.WithString("task", mcp.Required(), mcp.Description("Natural language description of what you want to do (e.g. 'add a new MCP tool called list_files')")),
 			mcp.WithString("entry_point", mcp.Description("Optional symbol ID or file path to start from")),
 			mcp.WithNumber("max_symbols", mcp.Description("Max symbols to include source for (default: 5)")),
-			mcp.WithString("fidelity", mcp.Description("Set to \"graded\" to add a context_manifest: focus symbols at full source, their caller/callee adjacency ring as elided signature stubs, and the keyword-match remainder as outline-only entries — all packed under one token budget. Default \"flat\" keeps the legacy relevant_symbols shape.")),
 			mcp.WithNumber("token_budget", mcp.Description("Token ceiling for the graded-fidelity manifest (default 8000). Entries are demoted full → compressed → outline as the budget fills. Ignored unless fidelity is \"graded\".")),
-			mcp.WithBoolean("estimate", mcp.Description("Dry-run: skip assembling the payload and return only a token-cost projection (projected_tokens plus per-tier counts) for the task at the chosen fidelity, so the caller can budget before fetching the real context.")),
-			mcp.WithString("if_none_match", mcp.Description("Pack-root etag from a previous smart_context response. When the recomputed pack root matches — nothing the pack covers has changed — the tool returns not_modified instead of resending the payload, turning a repeated call on an unchanged repo into a near-zero-token no-op.")),
-			mcp.WithString("delta_from", mcp.Description("Pack root (etag) of a prior smart_context pack the caller still holds. Instead of re-emitting the full pack, the tool returns a `pack_delta` block — symbols/files/edges added, removed, or changed vs that prior pack — so an incrementally-shifted working set re-delivers only the diff. When the delta is materially smaller than the full pack the bulky symbol lists are dropped (merge the delta into your held pack); the response's `etag` still identifies the full pack for the next delta_from. If the prior pack is no longer cached the full pack is returned with `pack_delta.available=false`.")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed; truncation metadata rides on the response. Omit for no cap.")),
 			mcp.WithString("repo", mcp.Description("Filter results to a specific repository prefix")),
 			mcp.WithString("project", mcp.Description("Filter results to repositories in a specific project")),
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — restricts results to that scope's repositories.")),
-			mcp.WithString("path", mcp.Description("Restrict the assembled context to one or more sub-paths (comma-separated) -- a monorepo-service slice. Anchored, slash-segment-boundary prefixes relative to the repo root. Unions with an inline path: clause in the task and a scope's saved paths.")),
 			mcp.WithBoolean("include_call_paths", mcp.Description("Opt in to the in-pack anchored call-paths section (off by default). Overrides the project's smart_context.in_pack config for this call.")),
 			mcp.WithBoolean("include_flows", mcp.Description("Opt in to the in-pack flow-spine and dynamic-boundary section (off by default). Overrides the project's smart_context.in_pack config for this call.")),
 			mcp.WithBoolean("include_confidence", mcp.Description("Opt in to the in-pack retrieval-confidence verdict (off by default). Overrides the project's smart_context.in_pack config for this call.")),
+			withSmartContextPackParams(""),
+			withScopeParams("ref", "workspace"),
 		),
 		s.handleSmartContext,
 	)
@@ -262,6 +260,7 @@ func (s *Server) registerCodingTools() {
 			mcp.WithString("project", mcp.Description("Narrow to the repositories in a project, clamped to the session workspace.")),
 			mcp.WithString("workspace", mcp.Description("Restrict to the active workspace slug; daemon sessions may only name their own workspace.")),
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — its repositories narrow the feed, clamped to the session workspace.")),
+			withScopeParams("ref"),
 		),
 		s.handleGetRecentChanges,
 	)
@@ -1628,10 +1627,7 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 		return mcp.NewToolResultError("ids is required"), nil
 	}
 
-	ids := strings.Split(idsStr, ",")
-	for i := range ids {
-		ids[i] = strings.TrimSpace(ids[i])
-	}
+	ids := splitSymbolIDField(idsStr)
 
 	depth := req.GetInt("depth", 3)
 
@@ -3552,4 +3548,27 @@ func extractPrefix(name string) string {
 		}
 	}
 	return name
+}
+
+// withSmartContextPackParams declares the smart_context options that
+// export_context also honours: handleExportContext forwards its whole request
+// to handleSmartContext, so both tools declare them from one definition.
+//
+// resultNote is appended to the options whose effect shows up as result
+// fields (projected_tokens, not_modified, pack_delta / etag). smart_context
+// passes "". export_context passes a note, because it renders Markdown by
+// default and those fields appear only with format: json.
+func withSmartContextPackParams(resultNote string) mcp.ToolOption {
+	opts := []mcp.ToolOption{
+		mcp.WithString("fidelity", mcp.Description("Set to \"graded\" to add a context_manifest: focus symbols at full source, their caller/callee adjacency ring as elided signature stubs, and the keyword-match remainder as outline-only entries — all packed under one token budget. Default \"flat\" keeps the legacy relevant_symbols shape.")),
+		mcp.WithBoolean("estimate", mcp.Description("Dry-run: skip assembling the payload and return only a token-cost projection (projected_tokens plus per-tier counts) for the task at the chosen fidelity, so the caller can budget before fetching the real context."+resultNote)),
+		mcp.WithString("if_none_match", mcp.Description("Pack-root etag from a previous smart_context response. When the recomputed pack root matches — nothing the pack covers has changed — the tool returns not_modified instead of resending the payload, turning a repeated call on an unchanged repo into a near-zero-token no-op."+resultNote)),
+		mcp.WithString("delta_from", mcp.Description("Pack root (etag) of a prior smart_context pack the caller still holds. Instead of re-emitting the full pack, the tool returns a `pack_delta` block — symbols/files/edges added, removed, or changed vs that prior pack — so an incrementally-shifted working set re-delivers only the diff. When the delta is materially smaller than the full pack the bulky symbol lists are dropped (merge the delta into your held pack); the response's `etag` still identifies the full pack for the next delta_from. If the prior pack is no longer cached the full pack is returned with `pack_delta.available=false`."+resultNote)),
+		mcp.WithString("path", mcp.Description("Restrict the assembled context to one or more sub-paths (comma-separated) -- a monorepo-service slice. Anchored, slash-segment-boundary prefixes relative to the repo root. Unions with an inline path: clause in the task and a scope's saved paths.")),
+	}
+	return func(t *mcp.Tool) {
+		for _, opt := range opts {
+			opt(t)
+		}
+	}
 }

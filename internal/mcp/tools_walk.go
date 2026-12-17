@@ -31,6 +31,7 @@ func (s *Server) registerWalkGraphTool() {
 			mcp.WithString("ref", mcp.Description("Filter results to repositories with a specific reference tag")),
 			mcp.WithString("workspace", mcp.Description("Workspace override. In workspace-bound sessions this must match the active workspace.")),
 			mcp.WithString("scope", mcp.Description("Saved scope name. Ignored for git diff scopes; explicit repo/project/ref filters take precedence.")),
+			withCompactParam(),
 		),
 		s.handleWalkGraph,
 	)

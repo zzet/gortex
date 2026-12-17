@@ -81,7 +81,10 @@ func checkCIResult(needs map[string]ciNeed, event string) error {
 	if outputs["has_tests"] == "false" {
 		expected["test"] = "skipped"
 	}
-	if outputs["scope"] == citest.ScopeBenchOnly {
+	if outputs["scope"] == citest.ScopeDocsOnly {
+		expected["lint"] = "skipped"
+	}
+	if outputs["scope"] == citest.ScopeDocsOnly || outputs["scope"] == citest.ScopeBenchOnly {
 		for _, name := range []string{"smoke", "build-native", "build-linux-static", "build-onnx"} {
 			expected[name] = "skipped"
 		}

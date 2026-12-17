@@ -35,7 +35,9 @@ type PullRequest struct {
 const (
 	manifestSchema  = 2
 	ScopeStandard   = "standard"
+	ScopeDocsOnly   = "docs-only"
 	ScopeBenchOnly  = "bench-only"
+	DocsOnlyReason  = "Every changed file is verified Markdown under docs/ with no product checks required."
 	BenchOnlyReason = "Only the standalone bench/load client changed; run its full package tests and lint."
 	loadClientDir   = "bench/load"
 )
@@ -245,13 +247,19 @@ func ordinaryChange(c Change) error {
 type Graph struct {
 	Module        string
 	Census        map[string][]string
-	reverse       map[string]set
+	reverse       map[string]set // production imports, including dependencies of test helpers
+	testConsumers map[string]set // internal and external tests of root packages
 	owners        map[string]set
-	packageDirs   set
-	documentation set
-	loadFiles     map[string]int // number of target/race builds that include the file in the load command
+	packageDirs   map[string]packageDirectory
 	builds        int
+	documentation map[string]string // verified path to owning package; empty for unowned docs
+	loadFiles     map[string]int    // builds containing this file in the load command
 	loadEmbed     bool
+}
+
+type packageDirectory struct {
+	owner  string // empty if different import paths mapped to this directory
+	builds int
 }
 type goPackage struct {
 	ImportPath, Dir, Name                                                                                                         string
@@ -291,6 +299,26 @@ func addEdge(edges map[string]set, from, to string) {
 	}
 	edges[from].add(to)
 }
+
+func (g *Graph) recordLoadInputs(dir string, row *goPackage) {
+	// Without -test, go list can omit the resolved test embeds. Any
+	// unresolved pattern in a possible reader precludes the exemption.
+	if (dir == "." || dir == "bench" || dir == loadClientDir) && len(row.TestEmbedPatterns)+len(row.XTestEmbedPatterns) > 0 {
+		g.loadEmbed = true
+	}
+	if dir != loadClientDir || row.Name != "main" || row.ImportPath != g.Module+"/"+loadClientDir || len(row.TestGoFiles)+len(row.XTestGoFiles) == 0 {
+		return
+	}
+	if g.loadFiles == nil {
+		g.loadFiles = make(map[string]int, len(row.GoFiles)+len(row.TestGoFiles)+len(row.XTestGoFiles))
+	}
+	for _, files := range [][]string{row.GoFiles, row.TestGoFiles, row.XTestGoFiles} {
+		for _, file := range files {
+			g.loadFiles[file]++
+		}
+	}
+}
+
 func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 	var g Graph
 	if envValue(baseEnv(p.Env), "GOFLAGS") != "" || envValue(baseEnv(p.Env), "GOEXPERIMENT") != "" || envValue(baseEnv(p.Env), "GOWORK") != "" && envValue(baseEnv(p.Env), "GOWORK") != "off" {
@@ -335,7 +363,11 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 	if module == "" || strings.Contains(module, "\n") {
 		return g, fmt.Errorf("ambiguous module identity")
 	}
-	g = Graph{Module: module, Census: map[string][]string{}, reverse: map[string]set{}, owners: map[string]set{}, packageDirs: set{}}
+	g = Graph{
+		Module: module, Census: map[string][]string{},
+		reverse: map[string]set{}, testConsumers: map[string]set{},
+		owners: map[string]set{}, packageDirs: map[string]packageDirectory{},
+	}
 	root, err := filepath.Abs(p.Root)
 	if err != nil {
 		return g, err
@@ -362,8 +394,11 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 			}
 			tests := set{}
 			for _, row := range rows {
-				for _, dep := range append(append([]string{}, row.TestImports...), row.XTestImports...) {
-					tests.add(dep)
+				for _, imports := range [][]string{row.TestImports, row.XTestImports} {
+					for _, dep := range imports {
+						tests.add(dep)
+						addEdge(g.testConsumers, dep, row.ImportPath)
+					}
 				}
 			}
 			depArgs := append(append([]string{}, listing...), "-deps", "-json", "./...")
@@ -396,37 +431,32 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 				if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 					return g, fmt.Errorf("package outside checkout")
 				}
-				dirName := filepath.ToSlash(relative)
-				g.packageDirs.add(dirName)
-				// go list without -test can omit the resolved test embeds.
-				// Unresolved patterns in a possible reader preclude the waiver.
-				if (dirName == "." || dirName == "bench" || dirName == loadClientDir) && len(row.TestEmbedPatterns)+len(row.XTestEmbedPatterns) > 0 {
-					g.loadEmbed = true
+				key := filepath.ToSlash(relative)
+				g.recordLoadInputs(key, &row)
+				pkg := g.packageDirs[key]
+				if pkg.builds == 0 {
+					pkg.owner = row.ImportPath
+				} else if pkg.owner != row.ImportPath {
+					pkg.owner = ""
 				}
-				load := dirName == loadClientDir && row.Name == "main" && row.ImportPath == module+"/"+loadClientDir && len(row.TestGoFiles)+len(row.XTestGoFiles) > 0
-				if load && g.loadFiles == nil {
-					g.loadFiles = make(map[string]int, len(row.GoFiles)+len(row.TestGoFiles)+len(row.XTestGoFiles))
-				}
+				pkg.builds++
+				g.packageDirs[key] = pkg
 				own := func(files []string, owner string) {
 					for _, file := range files {
-						name := filepath.ToSlash(filepath.Join(relative, file))
-						addEdge(g.owners, name, owner)
-						if load && owner == row.ImportPath {
-							g.loadFiles[name]++
-						}
+						addEdge(g.owners, filepath.ToSlash(filepath.Join(relative, file)), owner)
 					}
 				}
 				own(row.EmbedFiles, "<embed>")
 				own(row.TestEmbedFiles, "<embed>")
 				own(row.XTestEmbedFiles, "<embed>")
+				if row.testEmbedsReadme() {
+					own([]string{"README.md"}, "<embed>")
+				}
 				own(row.GoFiles, row.ImportPath)
 				own(row.CgoFiles, row.ImportPath)
 				own(row.CgoFiles, "<cgo>")
 				own(row.TestGoFiles, row.ImportPath)
 				own(row.XTestGoFiles, row.ImportPath)
-				for _, dep := range append(append([]string{}, row.TestImports...), row.XTestImports...) {
-					addEdge(g.reverse, dep, row.ImportPath)
-				}
 			}
 			current := census.sorted()
 			if previous != nil && !slices.Equal(previous, current) {
@@ -441,16 +471,35 @@ func (p *Planner) Discover(ctx context.Context) (Graph, error) {
 
 var specialDirective = regexp.MustCompile(`(?m)^//(?:go:generate|go:embed| Code generated.*DO NOT EDIT)`)
 
-func (g Graph) Select(root string, changes []Change) ([]string, error) {
+// Match the files read by TestDocsAdapterCountMatchesRegistry and
+// TestDoctorProbesEveryAdapterThatExposesInspect. The root README already
+// requires full testing. The doctor scan visits one directory per adapter.
+func cliAuditInput(name string) bool {
+	switch name {
+	case "docs/agents.md", "docs/skills.md":
+		return true
+	}
+	rel, ok := strings.CutPrefix(name, "internal/agents/")
+	return ok && strings.Count(rel, "/") == 1 && strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, "_test.go")
+}
+
+func (g Graph) Select(root string, changes []Change) (map[string][]string, error) {
 	selected := set{}
+	var cliInput string
 	for _, change := range changes {
 		if err := ordinaryChange(change); err != nil {
 			return nil, err
 		}
 		path := change.Paths[0]
+		if cliInput == "" && cliAuditInput(path) {
+			cliInput = path
+		}
 		if ordinaryDocumentationPath(path) {
 			if err := g.validateDocumentation(root, path); err != nil {
 				return nil, err
+			}
+			if owner := g.documentation[path]; owner != "" {
+				selected.add(owner)
 			}
 			continue
 		}
@@ -469,31 +518,183 @@ func (g Graph) Select(root string, changes []Change) ([]string, error) {
 			selected.add(name)
 		}
 	}
-	pending := selected.sorted()
-	for len(pending) > 0 {
-		node := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-		for dependent := range g.reverse[node] {
-			if !selected.has(dependent) {
-				selected.add(dependent)
-				pending = append(pending, dependent)
+	// Finish production propagation before adding test consumers. A package
+	// reached both ways must still propagate to its own importers.
+	production := make([]string, 0, len(selected))
+	for name := range selected {
+		production = append(production, name)
+	}
+	for i := 0; i < len(production); i++ {
+		for importer := range g.reverse[production[i]] {
+			if !selected.has(importer) {
+				selected.add(importer)
+				production = append(production, importer)
 			}
 		}
 	}
-	return selected.sorted(), nil
+	for _, name := range production {
+		for consumer := range g.testConsumers[name] {
+			selected.add(consumer)
+		}
+	}
+	// Repository-wide source audits can lose coverage at a test boundary.
+	// The CLI reads specific files directly, even on a docs-only change.
+	var sourceAudits []string
+	if len(selected) > len(production) {
+		sourceAudits = []string{g.Module + "/internal/graph", g.Module + "/internal/daemon"}
+	}
+	var cliAudit string
+	if cliInput != "" {
+		cliAudit = g.Module + cliPackageSuffix
+	}
+	byTarget := make(map[string][]string, len(g.Census))
+	for target, names := range g.Census {
+		if cliAudit != "" {
+			if _, ok := slices.BinarySearch(names, cliAudit); !ok {
+				return nil, fmt.Errorf("missing CLI audit package on %s for %s", target, cliInput)
+			}
+		}
+		// With Go changes, an audit on an otherwise empty target could
+		// mask the rescue of packages that only build on macOS.
+		includeAudits := (len(sourceAudits) > 0 || cliAudit != "") && (len(selected) == 0 || slices.ContainsFunc(names, selected.has))
+		if includeAudits {
+			for _, pkg := range sourceAudits {
+				if _, ok := slices.BinarySearch(names, pkg); !ok {
+					return nil, fmt.Errorf("missing source audit package %s on %s", pkg, target)
+				}
+			}
+		}
+		out := []string{}
+		for _, name := range names {
+			if selected.has(name) || includeAudits && (name == cliAudit || slices.Contains(sourceAudits, name)) {
+				out = append(out, name)
+			}
+		}
+		byTarget[target] = out
+	}
+	return byTarget, nil
+}
+func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
+	policy, err := LoadPolicy()
+	if err != nil {
+		return Manifest{}, err
+	}
+	// Every full plan is deep except a plain push to main, which leaves the
+	// deep-only work (the macOS watcher race job and the bench harness
+	// packages) to nightly, manual and ci:full runs.
+	m := Manifest{Schema: manifestSchema, Head: event.Head, Base: event.Base, Mode: "full", Scope: ScopeStandard, Deep: true, Packages: map[string][]string{}, Census: map[string][]string{}, Targets: policy.Targets, Matrix: policy.FullMatrix()}
+	var g Graph
+	var changes []Change
+	var comparisonBase string
+	changesKnown := false
+	verifiedDocs := false
+	switch {
+	case event.Name == "push" && !event.Full:
+		m.Deep = false
+		m.Reason = "full suite for push; the macOS watcher race job and bench harness tests run nightly, on manual runs and under ci:full"
+	case event.Name != "pull_request":
+		m.Reason = "full suite for " + event.Name
+	case event.Full || slices.Contains(event.Labels, "ci:full"):
+		m.Reason = "explicit full-suite override"
+	case event.Author == "dependabot[bot]":
+		m.Reason = "full suite for Dependabot dependency updates"
+	default:
+		comparisonBase, err = p.testedMergeBase(ctx, event)
+		if err == nil {
+			m.Base = comparisonBase
+			changes, err = p.Changes(ctx, comparisonBase, event.Head)
+			changesKnown = err == nil
+		}
+		if err == nil {
+			for _, c := range changes {
+				if err = ordinaryChange(c); err != nil {
+					break
+				}
+			}
+		}
+		if err == nil {
+			g, err = p.Discover(ctx)
+			if err == nil {
+				g.documentation, err = p.documentationInputs(ctx, event.Head, changes, g)
+			}
+			if err == nil {
+				var selected map[string][]string
+				selected, err = g.Select(p.Root, changes)
+				if err == nil {
+					m.Toolchain, err = p.exec(ctx, p.Env, "go", "env", "GOVERSION")
+					if err == nil {
+						m.Mode = "affected"
+						m.Module = g.Module
+						m.Census = g.Census
+						m.Packages = selected
+						m.EmptyOK = true
+						for _, names := range selected {
+							if len(names) != 0 {
+								m.EmptyOK = false
+								break
+							}
+						}
+						m.Matrix = policy.SelectedMatrix(m.Module, m.Packages)
+						m.Reason = "changed packages, transitive production importers, their test consumers and applicable source audits"
+						for _, change := range changes {
+							name := change.Paths[0]
+							if owner := g.documentation[name]; owner != "" {
+								m.Reason += fmt.Sprintf("; %s owned by %s", name, owner)
+							}
+						}
+						if m.EmptyOK {
+							verifiedDocs = g.onlyProductIndependentDocs(changes)
+							m.Reason = "explicit empty package selection; standard CI checks still required"
+						}
+					}
+				}
+			}
+		}
+		if err != nil {
+			m.Reason = err.Error()
+		}
+	}
+	if m.Mode == "affected" {
+		m.Deep = false
+	} else {
+		m.Matrix = policy.fullMatrixFor(m.Deep)
+	}
+	m.MacOS = p.planMacOS(ctx, event, comparisonBase, changes, changesKnown)
+	planned := m.Matrix
+	m.Matrix = policy.planMatrix(planned, m.MacOS.Selected)
+	if len(m.Matrix.Include) == 0 && len(planned.Include) > 0 {
+		// Every selected package builds only on macOS: running nothing would
+		// pass a change that no job tested.
+		m.MacOS.Selected = true
+		m.MacOS.Reason = "selected packages have test jobs only on macOS; " + m.MacOS.Reason
+		m.Matrix = planned
+	}
+	if verifiedDocs && !m.MacOS.Selected && len(m.Matrix.Include) == 0 {
+		m.Scope = ScopeDocsOnly
+		m.Reason = DocsOnlyReason
+	} else if m.Mode == "affected" && !m.MacOS.Selected && len(m.MacOS.Matched) == 0 && policy.loadTestJobs(m.Matrix) && p.onlyLoadInputs(ctx, &g, &m, changes) {
+		m.Scope = ScopeBenchOnly
+		m.Reason = BenchOnlyReason
+	}
+	if err := ctx.Err(); err != nil {
+		return Manifest{}, err
+	}
+	m.SHA256 = m.Seal()
+	return m, nil
 }
 
 // Only the audited load command qualifies, not its dependencies or the rest
 // of bench/. Go fixture builders, schema definitions and gate seeds are shared
 // inputs even when they live next to the client.
-func (p *Planner) onlyLoadInputs(ctx context.Context, g Graph, m Manifest, changes []Change) bool {
-	if len(changes) == 0 || g.loadEmbed || !m.onlyLoadPackages() {
+func (p *Planner) onlyLoadInputs(ctx context.Context, g *Graph, m *Manifest, changes []Change) bool {
+	pkg := g.packageDirs[loadClientDir]
+	if len(changes) == 0 || g.loadEmbed || pkg.owner != m.Module+"/"+loadClientDir || pkg.builds != g.builds || !m.onlyLoadPackages() {
 		return false
 	}
 	for _, change := range changes {
 		name := change.Paths[0] // already checked by ordinaryChange and Select
 		base, ok := strings.CutPrefix(name, loadClientDir+"/")
-		if !ok || strings.Contains(base, "/") || !strings.HasSuffix(base, ".go") || g.loadFiles[name] != g.builds || len(g.owners[name]) != 1 {
+		if !ok || strings.Contains(base, "/") || !strings.HasSuffix(base, ".go") || g.loadFiles[base] != g.builds {
 			return false
 		}
 		base = strings.ToLower(base)
@@ -531,107 +732,6 @@ func (m Manifest) onlyLoadPackages() bool {
 	return len(m.Targets) > 0 && len(m.Packages) == len(m.Targets)
 }
 
-func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
-	policy, err := LoadPolicy()
-	if err != nil {
-		return Manifest{}, err
-	}
-	// Every full plan is deep except a plain push to main, which leaves the
-	// deep-only work (the macOS watcher race job and the bench harness
-	// packages) to nightly, manual and ci:full runs.
-	m := Manifest{Schema: manifestSchema, Head: event.Head, Base: event.Base, Mode: "full", Scope: ScopeStandard, Deep: true, Packages: map[string][]string{}, Census: map[string][]string{}, Targets: policy.Targets, Matrix: policy.FullMatrix()}
-	var g Graph
-	var changes []Change
-	var comparisonBase string
-	changesKnown := false
-	switch {
-	case event.Name == "push" && !event.Full:
-		m.Deep = false
-		m.Reason = "full suite for push; the macOS watcher race job and bench harness tests run nightly, on manual runs and under ci:full"
-	case event.Name != "pull_request":
-		m.Reason = "full suite for " + event.Name
-	case event.Full || slices.Contains(event.Labels, "ci:full"):
-		m.Reason = "explicit full-suite override"
-	case event.Author == "dependabot[bot]":
-		m.Reason = "full suite for Dependabot dependency updates"
-	default:
-		comparisonBase, err = p.testedMergeBase(ctx, event)
-		if err == nil {
-			m.Base = comparisonBase
-			changes, err = p.Changes(ctx, comparisonBase, event.Head)
-			changesKnown = err == nil
-		}
-		if err == nil {
-			for _, c := range changes {
-				if err = ordinaryChange(c); err != nil {
-					break
-				}
-			}
-		}
-		if err == nil {
-			g, err = p.Discover(ctx)
-			if err == nil {
-				g.documentation, err = p.documentationInputs(ctx, event.Head, changes)
-			}
-			if err == nil {
-				var selected []string
-				selected, err = g.Select(p.Root, changes)
-				if err == nil {
-					m.Toolchain, err = p.exec(ctx, p.Env, "go", "env", "GOVERSION")
-					if err == nil {
-						m.Mode = "affected"
-						m.EmptyOK = len(selected) == 0
-						m.Module = g.Module
-						m.Census = g.Census
-						m.Packages = map[string][]string{}
-						sel := newSet(selected)
-						for target, names := range g.Census {
-							out := []string{}
-							for _, name := range names {
-								if sel.has(name) {
-									out = append(out, name)
-								}
-							}
-							m.Packages[target] = out
-						}
-						m.Matrix = policy.SelectedMatrix(m.Module, m.Packages)
-						m.Reason = "changed packages and transitive reverse test/import dependents"
-						if m.EmptyOK {
-							m.Reason = "only verified ordinary documentation or no changed files; explicit empty package selection"
-						}
-					}
-				}
-			}
-		}
-		if err != nil {
-			m.Reason = err.Error()
-		}
-	}
-	if m.Mode == "affected" {
-		m.Deep = false
-	} else {
-		m.Matrix = policy.fullMatrixFor(m.Deep)
-	}
-	m.MacOS = p.planMacOS(ctx, event, comparisonBase, changes, changesKnown)
-	planned := m.Matrix
-	m.Matrix = policy.planMatrix(planned, m.MacOS.Selected)
-	if len(m.Matrix.Include) == 0 && len(planned.Include) > 0 {
-		// Every selected package builds only on macOS: running nothing would
-		// pass a change that no job tested.
-		m.MacOS.Selected = true
-		m.MacOS.Reason = "selected packages have test jobs only on macOS; " + m.MacOS.Reason
-		m.Matrix = planned
-	}
-	if m.Mode == "affected" && !m.MacOS.Selected && len(m.MacOS.Matched) == 0 && policy.loadTestJobs(m.Matrix) && p.onlyLoadInputs(ctx, g, m, changes) {
-		m.Scope = ScopeBenchOnly
-		m.Reason = BenchOnlyReason
-	}
-	if err := ctx.Err(); err != nil {
-		return Manifest{}, err
-	}
-	m.SHA256 = m.Seal()
-	return m, nil
-}
 func (p *Planner) Validate(ctx context.Context, m Manifest, target string, packages []string) ([]string, error) {
 	policy, err := LoadPolicy()
 	if err != nil {
@@ -752,14 +852,16 @@ func (p Policy) loadTestJobs(matrix Matrix) bool {
 }
 
 // ValidJobScope checks the same scheduling fields in the sealed manifest and
-// in the plan outputs consumed by CI result.
+// in the plan outputs consumed by CI result. EmptyOK alone proves no scope.
 func (m Manifest) ValidJobScope() bool {
 	switch m.Scope {
 	case ScopeStandard:
-		return strings.TrimSpace(m.Reason) != "" && m.Reason != BenchOnlyReason
+		return strings.TrimSpace(m.Reason) != "" && m.Reason != DocsOnlyReason && m.Reason != BenchOnlyReason
 	case ScopeBenchOnly:
 		policy, err := LoadPolicy()
 		return err == nil && m.Reason == BenchOnlyReason && m.Mode == "affected" && !m.EmptyOK && !m.Deep && !m.MacOS.Selected && m.MacOS.Label == "" && len(m.MacOS.Matched) == 0 && policy.loadTestJobs(m.Matrix)
+	case ScopeDocsOnly:
+		return m.Reason == DocsOnlyReason && m.Mode == "affected" && m.EmptyOK && !m.Deep && !m.MacOS.Selected && len(m.Matrix.Include) == 0
 	default:
 		return false
 	}
@@ -806,9 +908,12 @@ func (m Manifest) Summary() string {
 	if len(m.MacOS.Matched) > 0 {
 		b.WriteByte('\n')
 	}
-	if m.Scope == ScopeBenchOnly {
+	switch m.Scope {
+	case ScopeBenchOnly:
 		b.WriteString("Product builds, CLI wiring smoke and microbenchmarks are skipped. The complete bench/load tests, lint and separate workflows remain enabled.\n")
-	} else {
+	case ScopeDocsOnly:
+		b.WriteString("Product builds, lint, runtime smoke and benchmarks are skipped. Planning, CI result and separate security checks remain enabled.\n")
+	default:
 		b.WriteString("Full lint, builds, the macOS build and security checks remain enabled.\nAffected-run coverage is partial and is not uploaded as whole-repository coverage.\n")
 	}
 	return b.String()

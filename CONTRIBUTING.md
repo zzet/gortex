@@ -125,6 +125,12 @@ go test -bench=. -benchmem ./internal/graph/
 
 ### What CI checks
 
+A PR containing only verified additions or edits to Markdown under `docs/`
+can skip product tests, builds, lint and benchmarks. Planning, its policy tests,
+**CI result** and separate security checks remain in place. The adapter-count
+documents (`docs/agents.md` and `docs/skills.md`), empty comparisons and changes
+with `ci:macos` or a full-suite override keep standard checks.
+
 A verified PR changing only ordinary Go files of the standalone `bench/load`
 client keeps full harness tests on Linux and Windows and all lint checks.
 It skips product builds, runtime smoke and unrelated microbenchmarks. See
@@ -133,7 +139,6 @@ for the eligibility rules. Use `ci:macos` or `ci:full` to request broader checks
 
 Standard PRs run the following checks
 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
-
 - affected complete packages on PRs, and the full test suite on main/manual
   runs, under `-race` with coverage on `ubuntu-24.04` and without `-race` on
   `macos-latest` and `windows-latest`, as up to four jobs per OS

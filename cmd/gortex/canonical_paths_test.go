@@ -30,7 +30,7 @@ func TestResolveEmbeddedIndexCanonicalizesExplicitAlias(t *testing.T) {
 	}
 	want = filepath.Clean(want)
 
-	plan := resolveEmbeddedIndex(aliasRoot, "", nil)
+	plan := resolveEmbeddedIndex(aliasRoot, "", false, nil)
 	if plan.Index != want {
 		t.Fatalf("index root = %q, want canonical %q", plan.Index, want)
 	}
