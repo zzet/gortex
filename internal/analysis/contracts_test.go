@@ -200,6 +200,7 @@ func genInterfaceGraph() *rapid.Generator[interfaceGraphResult] {
 			// Method on this implementor with the OLD signature
 			implMethodID := fmt.Sprintf("pkg/impl%d.go::ImplType%d.DoWork", i, i)
 			implMethodIDs[i] = implMethodID
+			implSig := fmt.Sprintf("func (t *ImplType%d) DoWork%s", i, strings.TrimPrefix(oldSig, "func"))
 			g.AddNode(&graph.Node{
 				ID:        implMethodID,
 				Kind:      graph.KindMethod,
@@ -208,7 +209,7 @@ func genInterfaceGraph() *rapid.Generator[interfaceGraphResult] {
 				StartLine: 5,
 				EndLine:   15,
 				Language:  "go",
-				Meta:      map[string]any{"signature": oldSig},
+				Meta:      map[string]any{"signature": implSig},
 			})
 			g.AddEdge(&graph.Edge{
 				From: implMethodID,
@@ -438,6 +439,115 @@ func TestPropertyContractViolation_InterfaceNoChange(t *testing.T) {
 			rt.Errorf("result should be clean when signature is unchanged, got %d violations", len(result.Violations))
 		}
 	})
+}
+
+func TestVerifyChanges_GoMethod(t *testing.T) {
+	const (
+		id       = "graph.go::Graph.Select"
+		direct   = "plan.go::Planner.Plan"
+		indirect = "run.go::RunSelect"
+		current  = "func (g Graph) Select(root string, changes []Change) ([]string, error)"
+		legacy   = "func ((g Graph)) Select(root string, changes []Change) ([]string, error)"
+	)
+	indexed, err := languages.NewGoExtractor().Extract("graph.go", []byte("package plan\n"+current+" { return nil, nil }"))
+	require.NoError(t, err)
+	g := graph.New()
+	for _, n := range indexed.Nodes {
+		g.AddNode(n)
+	}
+	method := g.GetNode(id)
+	require.NotNil(t, method)
+	require.Equal(t, current, method.Meta["signature"])
+	g.AddNode(&graph.Node{ID: direct, Kind: graph.KindMethod, Name: "Plan", Language: "go"})
+	g.AddNode(&graph.Node{ID: indirect, Kind: graph.KindFunction, Name: "RunSelect", Language: "go"})
+	g.AddEdge(&graph.Edge{From: direct, To: id, Kind: graph.EdgeCalls, Meta: map[string]any{graph.MetaReturnUsage: graph.ReturnUsageAssigned}})
+	g.AddEdge(&graph.Edge{From: indirect, To: direct, Kind: graph.EdgeCalls})
+	engine := query.NewEngine(g)
+	verify := func(t *testing.T, proposal string) *VerifyResult {
+		t.Helper()
+		r := VerifyChanges(g, engine, []SignatureChange{{SymbolID: id, NewSignature: proposal}})
+		require.Empty(t, r.Errors)
+		require.Equal(t, 1, r.CheckedCallers)
+		for _, v := range r.Violations {
+			require.Equal(t, direct, v.SymbolID)
+		}
+		return r
+	}
+
+	for _, stored := range []string{current, legacy} {
+		t.Run(stored, func(t *testing.T) {
+			method.Meta["signature"] = stored
+			r := verify(t, "func (g Graph) Select(root string, changes []Change) (map[string][]string, error)")
+			require.Empty(t, r.Violations)
+			require.Len(t, r.ReturnUsage, 1)
+			require.Equal(t, 1, r.ReturnUsage[0].Counts[graph.ReturnUsageAssigned])
+
+			r = verify(t, "func (g Graph) Select(root string, changes []Patch) ([]string, error)")
+			require.Len(t, r.Violations, 1)
+			require.Equal(t, "caller_mismatch", r.Violations[0].Kind)
+			require.Contains(t, r.Violations[0].Description, "parameter 2 type changed from []Change to []Patch")
+
+			r = verify(t, "func(root string) ([]string, error)")
+			require.Len(t, r.Violations, 2)
+			require.Contains(t, r.Violations[0].Description, "parameter count changed from 2 to 1")
+			require.Equal(t, "removed_param", r.Violations[1].Kind)
+			require.Contains(t, r.Violations[1].Description, "parameter 2 ([]Change) removed")
+		})
+	}
+}
+
+func TestVerifyChanges_GoParameterLists(t *testing.T) {
+	for _, tc := range []struct {
+		kind                              graph.NodeKind
+		name, indexed, proposal, mismatch string
+	}{
+		{
+			graph.KindMethod, "pointer receiver and grouped names",
+			"func ((p *Planner)) documentationInputs(root, file string, check func(Change, error) bool) []string",
+			"func (p *Planner) documentationInputs(root string, path string, check func(Change,error) bool) map[string][]string",
+			"",
+		},
+		{
+			graph.KindMethod, "nested type change with legacy proposal",
+			"func (p *Planner) documentationInputs(root, file string, check func(Change, error) bool) []string",
+			"func ((p *Planner)) documentationInputs(root, file string, check func(Patch, error) bool) []string",
+			"parameter 3 type changed from func(Change, error) bool to func(Patch, error) bool",
+		},
+		{
+			graph.KindMethod, "parenthesized generic receiver and unnamed arguments",
+			"func (b *(Box[K, V])) Put(K, Pair[K, V]) error",
+			"func(key K, pair Pair[K,V]) error",
+			"",
+		},
+		{
+			graph.KindMethod, "unnamed parenthesized receiver",
+			"func ((Graph)) Select() error",
+			"func (Graph) Select(string) error",
+			"parameter count changed from 0 to 1",
+		},
+		{
+			graph.KindFunction, "function returning a function",
+			"func Filter(int, string) func(string) bool",
+			"func(int, []byte) func(string) bool",
+			"parameter 2 type changed from string to []byte",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := graph.New()
+			g.AddNode(&graph.Node{ID: "target", Kind: tc.kind, Language: "go", Meta: map[string]any{"signature": tc.indexed}})
+			g.AddNode(&graph.Node{ID: "caller", Kind: graph.KindFunction})
+			g.AddEdge(&graph.Edge{From: "caller", To: "target", Kind: graph.EdgeCalls})
+			r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: "target", NewSignature: tc.proposal}})
+			require.Empty(t, r.Errors)
+			require.Equal(t, 1, r.CheckedCallers)
+			if tc.mismatch == "" {
+				require.Empty(t, r.Violations)
+			} else {
+				require.Len(t, r.Violations, 1)
+				require.Contains(t, r.Violations[0].Description, tc.mismatch)
+			}
+		})
+	}
 }
 
 // The indexed declaration is Nushell 35d699790; the proposal is the exact

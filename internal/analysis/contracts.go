@@ -2,6 +2,10 @@ package analysis
 
 import (
 	"fmt"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
 	"strconv"
 	"strings"
 
@@ -113,8 +117,8 @@ func (s *parsedSignature) sameParam(i int, other *parsedSignature) bool {
 	return s.Params[i] == other.Params[i]
 }
 
-// VerifyChanges checks proposed signature changes against all callers and interface
-// implementors, returning any contract violations found.
+// VerifyChanges checks parameter changes against direct callers and interface
+// implementors. It summarizes return usage, not return-type compatibility.
 func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChange) *VerifyResult {
 	result := &VerifyResult{}
 
@@ -143,7 +147,7 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		}
 
 		// Check callers for parameter mismatches
-		callerSG := engine.GetCallers(change.SymbolID, query.QueryOptions{Depth: 2, Limit: 500})
+		callerSG := engine.GetCallers(change.SymbolID, query.QueryOptions{Depth: 1, Limit: 500})
 		for _, callerNode := range callerSG.Nodes {
 			if callerNode.ID == change.SymbolID {
 				continue
@@ -233,9 +237,14 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 	return result
 }
 
-// contractSignature distinguishes a known empty Rust argument list from one
-// we couldn't verify. Other languages retain the existing Go-style parser.
+// contractSignature uses the same parameter rules for indexed declarations,
+// proposals and sibling implementors.
 func (r *VerifyResult) contractSignature(node *graph.Node, sig, side string) (parsedSignature, bool) {
+	if node.Language == "go" || (node.Language == "" && strings.HasPrefix(sig, "func")) {
+		if params, ok := goContractParams(sig); ok {
+			return parsedSignature{Params: params}, true
+		}
+	}
 	if node.Language != "rust" {
 		return parseSignature(sig), true
 	}
@@ -343,6 +352,41 @@ func findMemberMethods(g graph.Reader, typeID string) []*graph.Node {
 		}
 	}
 	return methods
+}
+
+// goContractParams parses the explicit arguments, including grouped names and
+// nested types. A leading parenthesized list can be either a receiver or the
+// arguments of an unnamed function type. Only a method name followed by another
+// list identifies a receiver. Skip it whole: older indexes stored ((r *T)),
+// which isn't a valid Go declaration, and ((T)) is a valid unnamed receiver.
+func goContractParams(sig string) ([]string, bool) {
+	sig = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(sig), "func"))
+	prefix := "package p\nfunc "
+	if strings.HasPrefix(sig, "(") {
+		_, rest := extractBalancedParens(sig)
+		if name, _, ok := strings.Cut(rest, "("); ok && token.IsIdentifier(strings.TrimSpace(name)) {
+			sig = rest
+		} else {
+			prefix += "_"
+		}
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "", prefix+sig, parser.SkipObjectResolution)
+	if err != nil {
+		return nil, false
+	}
+	fields := file.Decls[0].(*ast.FuncDecl).Type.Params
+	params := make([]string, 0, fields.NumFields())
+	for _, field := range fields.List {
+		var typ strings.Builder
+		if err := format.Node(&typ, fset, field.Type); err != nil {
+			return nil, false
+		}
+		for range max(1, len(field.Names)) {
+			params = append(params, typ.String())
+		}
+	}
+	return params, true
 }
 
 // parseSignature extracts parameter types and return types from a Go-style
