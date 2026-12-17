@@ -243,6 +243,45 @@ func TestAgentLoopSummaryRetainsFailuresAndFirstResponses(t *testing.T) {
 	}
 }
 
+// Given --edit-step symbol, each loop edits its target through edit.symbol
+// with the same before and after declarations, and the reply counts only when
+// it applied that symbol's file in the agent's checkout.
+func TestAgentLoopEditSymbolStep(t *testing.T) {
+	a := loopAgent{repo: privateRepo{Prefix: "quotes"}, target: loopTargetFor("independent", 0), checkout: "linked"}
+	edit := func(plan []request) request {
+		for _, r := range plan {
+			if r.Tool == "edit" {
+				return r
+			}
+		}
+		t.Fatal("plan has no edit step")
+		return request{}
+	}
+	if r := edit(a.plan(2)); r.name() != "edit.file" {
+		t.Fatalf("default edit step = %s, want edit.file", r.name())
+	}
+	a.opts.EditStep = "symbol"
+	r := edit(a.plan(2))
+	if target, _ := r.Arguments["target"].(map[string]any); r.name() != "edit.symbol" || target["symbol"] != a.target.file+"::"+a.target.name ||
+		r.Arguments["match"] != a.target.declaration(1) || r.Arguments["replacement"] != a.target.declaration(2) {
+		t.Fatalf("symbol edit step = %s %v", r.name(), r.Arguments)
+	}
+	applied := func(symbol string) json.RawMessage {
+		return loopReply(t, map[string]any{"file": "quotes/" + a.target.file, "symbol": symbol, "status": "applied", "disk_status": "committed",
+			"freshness": map[string]any{"checkout_id": "linked", "exact": true}})
+	}
+	if got, _ := a.assess("edit.symbol", 2, applied("quotes/"+a.target.file+"::"+a.target.name)); got != "correct" {
+		t.Fatalf("applied symbol edit: %s", got)
+	}
+	if got, _ := a.assess("edit.symbol", 2, applied("quotes/"+a.target.file+"::Other")); got != "unconfirmed_edit" {
+		t.Fatalf("edit of another symbol: %s", got)
+	}
+	refusal := json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"view_building: checkout \"linked\" is not fully routed yet"}]}`)
+	if got, _ := a.assess("edit.symbol", 2, refusal); got != "not_admitted:view_building" {
+		t.Fatalf("symbol edit pre-admission refusal: %s", got)
+	}
+}
+
 func TestAgentLoopPublishingCheckout(t *testing.T) {
 	a := loopAgent{checkout: "linked"}
 	refusal := json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"view_building: checkout \"linked\" is not fully routed yet"}]}`)
@@ -285,8 +324,29 @@ func TestAgentLoopExactProjectionAndCappedDiff(t *testing.T) {
 		t.Fatalf("exact projected source rejected: %s", got)
 	}
 	pending := map[string]any{"id": row["id"], "freshness": fresh, "complete": false, "source_state": "pending", "source_reason": "external_write"}
-	if got, _ := a.assess("read.source", 1, loopReply(t, pending)); got != "publication_pending" {
-		t.Fatalf("ID-only external write response with a projection receipt scored as %s", got)
+	for _, exact := range []bool{true, false} {
+		fallback := ""
+		want := "wrong_view"
+		if !exact {
+			fallback, want = "source_body_pending", "publication_pending"
+		}
+		pendingFresh := map[string]any{
+			"requested_view": "auto", "actual_view": "worktree:linked",
+			"exact": exact, "fallback_reason": fallback, "graph_freshness": "pending", "checkout_id": "linked",
+		}
+		pending["freshness"] = pendingFresh
+		var pendingEnvelope map[string]any
+		if err := json.Unmarshal(loopReply(t, pending), &pendingEnvelope); err != nil {
+			t.Fatal(err)
+		}
+		pendingEnvelope["_meta"] = map[string]any{"freshness": pendingFresh}
+		raw, err := json.Marshal(pendingEnvelope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := a.assess("read.source", 1, raw); got != want {
+			t.Fatalf("exact=%t: pending source response scored as %s, want %s", exact, got, want)
+		}
 	}
 	fresh["readback_exact"] = false
 	if got, _ := a.assess("read.source", 1, loopReply(t, row)); got != "publication_pending" {

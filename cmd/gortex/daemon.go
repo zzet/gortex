@@ -284,6 +284,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	killpoint.ArmFromEnv(logger)
 	refreshInstructionProfilesOnStart(profiles.DefaultDir(), canonicalVersion(), logger, gc != nil && gc.Agents.AutoRefreshEnabled())
 	refreshAgentFilesOnStart(logger)
+	logPreviousDaemonState(logger)
 	startupReporter := newDaemonStartupReporter(logger)
 	defer startupReporter.Stop()
 
@@ -401,6 +402,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		lifecycle:     state.lifecycle,
 		buildGate:     viewBuilds,
 		logger:        logger,
+		health:        newHealthMonitor(cmd.Context(), state.graph, state.multiIndexer, logger),
 	}
 	if state.mcpServer != nil {
 		srv := state.mcpServer
@@ -672,6 +674,9 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		v1.SetCWDAdmission(disp.restCWDAdmission)
 		// Direct store reads wait out a bare-root owner transfer like tool calls do.
 		v1.SetDirectReadAdmission(state.mcpServer.AdmitDirectRead)
+		// One health source for /v1/health, /healthz and daemon status.
+		v1.SetHealthSource(controller.healthSnapshot)
+		streamH.SetHealthSource(controller.healthSnapshot)
 
 		if state.configManager != nil {
 			v1.SetConfigManager(state.configManager)
@@ -682,6 +687,11 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		if state.overlays != nil {
 			v1.SetOverlayManager(state.overlays)
 		}
+		// An X-Gortex-Overlay-Session cohort is accepted only under a
+		// live session this daemon minted (socket or /mcp). GetByID
+		// neither creates nor refreshes a session.
+		sessions := srv.Sessions()
+		v1.SetSessionLookup(func(id string) bool { return sessions.GetByID(id) != nil })
 		if router != nil {
 			v1.SetRouter(router)
 		}
@@ -787,6 +797,10 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		defer func() {
 			runtimeactivity.End("warmup")
 			if ctx.Err() == nil {
+				// A warmup that never reached markReady still lets the
+				// untracks Seed held back finish (a repeat after markReady
+				// is a no-op).
+				state.lifecycle.ReleaseHeldRepositoryCleanups()
 				releaseMemoryToOS(logger, "warmup_complete")
 			}
 		}()
@@ -924,6 +938,11 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			state.mcpServer.MigrateSymbolAnchors(logger)
 			migrationStep()
 		}
+		// Seed held back the physical cleanup of any untrack the last stop
+		// interrupted; release it now that warmup's own base publications and
+		// migrations have settled (the deferred call on warmup exit also
+		// releases it if warmup ends early).
+		state.lifecycle.ReleaseHeldRepositoryCleanups()
 		compactionScheduled = scheduleDaemonCompactionWithGate(compactionTask, warmupTask, compactionGate, state, logger)
 		if warmup != nil && warmup.resolveErr != nil {
 			catchupTask.start(func(ctx context.Context) {
@@ -1218,11 +1237,7 @@ func spawnDetachedDaemonFor(childArgs []string, automatic bool) error {
 		_ = logFile.Close()
 		return fmt.Errorf("spawn daemon: %w", err)
 	}
-	// Don't block on the child — it's detached and inherits the log
-	// file handle. Reap it in a background goroutine so a crash during
-	// startup surfaces on `exited` instead of stalling the poll loop.
-	exited := make(chan error, 1)
-	go func() { exited <- child.Wait() }()
+	exited := watchDetachedDaemon(child, logFile, automatic)
 
 	emitDaemonStartBanner(os.Stderr)
 	sp := newDaemonSpawnSpinner(os.Stderr)
@@ -1889,6 +1904,7 @@ func renderDaemonStatusTo(w io.Writer, st daemon.StatusResponse, format string) 
 		return renderDaemonStatusJSON(w, st)
 	}
 	renderDaemonHeader(w, st)
+	renderDaemonHealth(w, st)
 	renderDaemonWorkspaces(w, st)
 	renderDaemonRepos(w, st)
 	renderDaemonViews(w, st)
@@ -2322,6 +2338,7 @@ func renderDaemonRepos(w io.Writer, st daemon.StatusResponse) {
 	renderMissingRepoWarning(w, rows)
 	renderEmptyIndexWarning(w, rows)
 	renderIndexFailureWarning(w, rows)
+	renderRepoLoadFailureWarning(w, rows)
 }
 
 // repoStateLabel names a tracked repo's inventory state for the status
@@ -2334,6 +2351,8 @@ func repoStateLabel(r daemon.TrackedRepoStatus) string {
 		return "MISSING"
 	case r.Rebuilding:
 		return fmt.Sprintf("rebuilding %d%%", r.RebuildPercent)
+	case r.State == daemon.RepoStateFailed:
+		return "FAILED"
 	case r.Loading:
 		return "loading"
 	case r.Unloaded:

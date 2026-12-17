@@ -465,6 +465,23 @@ type Server struct {
 	// regress unnoticed.
 	mutationPreCommitHook func(*mutationCommitRecord)
 
+	// mutationPostPrepareHook is a fault-injection seam, nil in production. It
+	// fires immediately after prepareCheckoutMutation returns and before the
+	// post-Prepare before-image guard and disk write, allowing tests to inject
+	// concurrent writes or git checkout motion inside the Prepare window.
+	mutationPostPrepareHook func(*mutationCommitRecord)
+
+	// physicalSymbolAfterPreverify is a fault-injection seam, nil in production.
+	// It fires in prepareByteEditAuthority immediately after preverifyPhysicalEditSymbol
+	// returns and before BeginCheckoutPhysicalMutation acquires cycleMu, allowing
+	// tests to mutate target bytes or checkout root evidence in that window.
+	physicalSymbolAfterPreverify func()
+
+	// physicalSymbolCacheHit is an observation seam, nil in production. It fires
+	// in handleEditSymbol when a pre-verified physical symbol span matches under
+	// the held path mutation lock.
+	physicalSymbolCacheHit func()
+
 	// outputPreWriteHook is a fault-injection seam, nil in production. It
 	// fires in writeOutputFile between the output tool's admission check and
 	// the write, the window in which a parent directory can be swapped for a
@@ -793,10 +810,16 @@ func (s *Server) ReleaseSession(id string) {
 	// vector we don't want. The TTL is a fail-safe for "client
 	// crashed and we never observed the disconnect"; this is the
 	// fast path that closes the window when we DO observe it.
+	//
+	// The same holds for the named cohorts the session owns
+	// (`<session-id>/<cohort>`, see WithOverlayCohortID): they end
+	// with their session instead of lingering to the idle TTL.
 	if s.overlays != nil {
 		s.overlays.Drop(id)
+		s.overlays.DropPrefix(overlaySessionPrefix(id))
 	}
 	s.overlayCacheInvalidate(id)
+	s.overlayCacheInvalidatePrefix(overlaySessionPrefix(id))
 }
 
 // sessionState tracks recent agent activity for context recovery after compaction.

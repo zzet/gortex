@@ -2,11 +2,15 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
 	wire "github.com/gortexhq/gcx-go"
 	mcplib "github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graphview"
 )
 
 // The rider a routed request must be able to report, whatever wire format the
@@ -173,4 +177,77 @@ func TestRoutedJSONRiderAlsoRidesTheEnvelope(t *testing.T) {
 	if body["actual_view"] != envelope["actual_view"] {
 		t.Errorf("body actual_view = %v, envelope actual_view = %v", body["actual_view"], envelope["actual_view"])
 	}
+}
+
+func TestBehindWorktreeRiderKeepsJSONBody(t *testing.T) {
+	rider := graphview.NewViewRider(graphview.Selector{Kind: graphview.SelectorWorktree, CheckoutID: "linked"})
+	require.NoError(t, rider.MarkFallback(rider.RequestedView, graphview.CodeViewBuilding))
+	ctx := withRequestView(t.Context(), &requestView{rider: rider, checkoutRouteBehind: true})
+	reply := (&Server{}).attachViewRider(ctx, mcplib.NewToolResultText(`{"status":"applied","mutation_receipt":"saved"}`))
+
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal([]byte(viewResultText(t, reply)), &payload))
+	require.Equal(t, "applied", payload["status"])
+	require.Equal(t, "saved", payload["mutation_receipt"])
+	freshness, ok := payload["freshness"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, false, freshness["exact"])
+	require.Equal(t, "pending", freshness["graph_freshness"])
+	require.Equal(t, "declarations", freshness["freshness_scope"])
+	envelope := metaFreshness(t, reply)
+	require.Equal(t, freshness["exact"], envelope["exact"])
+	require.Equal(t, freshness["graph_freshness"], envelope["graph_freshness"])
+	require.Equal(t, freshness["freshness_scope"], envelope["freshness_scope"])
+
+	text := (&Server{}).attachViewRider(ctx, mcplib.NewToolResultText("search matched one symbol"))
+	require.Equal(t, "declarations: pending (0 files)\nsearch matched one symbol", viewResultText(t, text))
+	require.Equal(t, "pending", metaFreshness(t, text)["graph_freshness"])
+}
+
+func TestBehindWorktreeRiderPreservesTextReadViewAndBudget(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	srv.NoteSessionClient("ag_behind_text", "antigravity-client", "1.0")
+	ctx := WithSessionID(t.Context(), "ag_behind_text")
+
+	rider := graphview.NewViewRider(graphview.Selector{Kind: graphview.SelectorWorktree, CheckoutID: "linked"})
+	require.NoError(t, rider.MarkFallback(rider.RequestedView, graphview.CodeViewBuilding))
+	ctx = withRequestView(ctx, &requestView{
+		rider:               rider,
+		checkoutRouteBehind: true,
+		textReadResponse:    true,
+	})
+
+	// Build a rendered read_file text response and attach the behind-worktree rider.
+	var body strings.Builder
+	for i := 1; i <= 30; i++ {
+		body.WriteString("line content padding 0123456789abcdef0123456789\n")
+	}
+	rendered := "path: pkg/a.go\nlines: 1-30/30\nbytes: 1440/1440\netag: 0123456789abcdef\n---\n" + body.String()
+	reply := srv.attachViewRider(ctx, mcplib.NewToolResultText(rendered))
+
+	out := viewResultText(t, reply)
+	lines := strings.Split(out, "\n")
+	require.GreaterOrEqual(t, len(lines), 4)
+	require.True(t, strings.HasPrefix(lines[0], "declarations: pending "), "line 1 must carry declarations pending rider, got: %q", lines[0])
+	require.True(t, strings.HasPrefix(lines[1], "view: requested=worktree:linked "), "line 2 must preserve visible view rider, got: %q", lines[1])
+	require.Contains(t, lines[1], "exact=false")
+	require.Contains(t, lines[1], "fallback_reason=view_building")
+	require.True(t, strings.HasPrefix(lines[2], "path: pkg/a.go"), "rendered read_file header must follow riders, got: %q", lines[2])
+	require.True(t, looksLikeRenderedTextReadOrSearch(reply))
+
+	envelope := metaFreshness(t, reply)
+	require.Equal(t, false, envelope["exact"])
+	require.Equal(t, "pending", envelope["graph_freshness"])
+	require.Equal(t, "declarations", envelope["freshness_scope"])
+
+	// Late budget fitting must recognize both declarations: and view: as leading
+	// riders and trim cleanly by lines instead of falling back to trimBudgetMarker.
+	tightBudget := len(out) - 100
+	req := makeReq("read_file", map[string]any{"path": "pkg/a.go", "max_bytes": float64(tightBudget)})
+	fitted := srv.fitToolFreshnessBudgetForServer(ctx, req, reply)
+	fittedText := viewResultText(t, fitted)
+	require.LessOrEqual(t, len(fittedText), tightBudget)
+	require.True(t, strings.HasPrefix(fittedText, lines[0]+"\n"+lines[1]+"\npath: pkg/a.go\n"))
+	require.NotContains(t, fittedText, trimBudgetMarker)
+	require.Contains(t, fittedText, "next: ")
 }

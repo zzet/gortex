@@ -407,7 +407,13 @@ func (input postHookInput) summaryQuery() func(string) hookFileQuery {
 	}
 	lookup := newHookRepoLookup()
 	return func(path string) hookFileQuery {
-		return lookup.fileSummaryQuery(input.CWD, path, "")
+		var viewRoot string
+		if input.ToolName == "Read" {
+			// Match the PreToolUse outline even when the configured primary
+			// contains the target worktree.
+			viewRoot = lookup.worktreeRemedyRoot(input.CWD, path)
+		}
+		return lookup.fileSummaryQuery(input.CWD, path, viewRoot)
 	}
 }
 

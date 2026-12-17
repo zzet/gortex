@@ -37,6 +37,8 @@ type requestViewCtxKey struct{}
 type requestView struct {
 	// The resolved view alone cannot distinguish automatic and explicit worktree selection.
 	selectedAutomatically     bool
+	requestedSelector         graphview.Selector
+	textReadResponse          bool
 	sourceFallback            *requestView
 	sourceRequestFreshness    requestFreshness
 	sourceCapabilities        capabilityRequest
@@ -46,6 +48,8 @@ type requestView struct {
 	sourceCheckoutIncarnation string
 	sourceRepoPrefix          string
 	sourceGraphPending        bool
+	sourceDryRun              bool
+	physicalEditAuthority     bool
 	sourcePendingPaths        []string
 	linkedSymbolSource        *linkedSymbolSource
 	// reader is the composed routed stack. Nil means the base corpus serves,
@@ -81,6 +85,10 @@ type requestView struct {
 	// checkoutRouteBuilding belongs to the selected checkout even when its
 	// core reader falls back to the base corpus.
 	checkoutRouteBuilding bool
+	checkoutRouteBehind   bool
+	// Whole-checkout pending reads must bind the projections that justified
+	// selection before their withdrawn stack can claim exactness.
+	pendingGraphProjectionKeys []string
 	// suppressBufferOverlay is set only for an unavailable checkout's
 	// primary-base fallback. Grace answers must exclude both persisted dirty
 	// state and session buffers; a normal cold-build fallback may still compose
@@ -301,6 +309,13 @@ func requestViewFromContext(ctx context.Context) *requestView {
 	}
 	v, _ := ctx.Value(requestViewCtxKey{}).(*requestView)
 	return v
+}
+
+func physicalEditRequestView(ctx context.Context) *requestView {
+	if view := requestViewFromContext(ctx); view != nil && view.physicalEditAuthority {
+		return view
+	}
+	return nil
 }
 
 // SetMaterializer wires the routed-view materializer built over the shared
@@ -680,6 +695,9 @@ func (s *Server) resolveRequestView(
 			view.close()
 			return nil, err
 		}
+	}
+	if view != nil && view.requestedSelector.Kind == "" {
+		view.requestedSelector = selector
 	}
 	s.pinRequestBaseCorpus(view, err)
 	s.recordRequestView(view, err)
@@ -2631,7 +2649,7 @@ func (s *Server) refuseRoutedViewMutation(ctx context.Context, tool string) *mcp
 			"%s: source edits require an exact live checkout; this request received a read-only fallback. Retry when the selected checkout is ready.",
 			graphview.CodeViewReadOnly))
 	}
-	if !view.readsOwnCheckout() || checkoutMutationFromContext(ctx) != nil {
+	if !view.readsOwnCheckout() || checkoutMutationFromContext(ctx) != nil || (view.physicalEditAuthority && view.sourceDryRun) {
 		return nil
 	}
 	return mcp.NewToolResultError(fmt.Sprintf(
@@ -2639,6 +2657,19 @@ func (s *Server) refuseRoutedViewMutation(ctx context.Context, tool string) *mcp
 			"Only file edits, file writes, symbol edits, and atomic batches are supported on an exact live worktree with an active checkout coordinator. "+
 			"Refactors and immutable ref views remain read-only through routed views.",
 		graphview.CodeViewReadOnly, tool))
+}
+
+// markPendingSourceBody withdraws exactness for a reply without source bytes.
+func markPendingSourceBody(ctx context.Context) {
+	view := requestViewFromContext(ctx)
+	if view == nil || view.rider == nil {
+		return
+	}
+	view.mu.Lock()
+	defer view.mu.Unlock()
+	if view.rider.Exact {
+		_ = view.rider.MarkFallback(view.rider.ActualView, "source_body_pending")
+	}
 }
 
 // attachViewRider puts the view fields on the response, inside the freshness
@@ -2670,26 +2701,39 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 	if !ok || text == "" {
 		return res
 	}
+	if view.checkoutRouteBehind && !json.Valid([]byte(text)) {
+		if view.textReadResponse && !res.IsError {
+			if line := formatViewRiderLine(fields); line != "" && !strings.HasPrefix(text, line+"\n") {
+				res = replaceFirstTextContent(res, line+"\n"+text)
+			}
+		}
+		return renderFreshnessLine(res, fields)
+	}
 	if body, isGCX := injectGCXHeaderMeta(text, fields); isGCX {
 		return rebuildTextResult(res, body)
 	}
 	var asObj map[string]any
-	if json.Unmarshal([]byte(text), &asObj) != nil {
-		return res
+	if json.Unmarshal([]byte(text), &asObj) == nil && asObj != nil {
+		rider, _ := asObj["freshness"].(map[string]any)
+		if rider == nil {
+			rider = make(map[string]any, len(fields))
+		}
+		for name, value := range fields {
+			rider[name] = value
+		}
+		asObj["freshness"] = rider
+		body, err := json.Marshal(asObj)
+		if err != nil {
+			return res
+		}
+		return rebuildTextResult(res, string(body))
 	}
-	rider, _ := asObj["freshness"].(map[string]any)
-	if rider == nil {
-		rider = make(map[string]any, len(fields))
+	if view.textReadResponse && !res.IsError {
+		if line := formatViewRiderLine(fields); line != "" && !strings.HasPrefix(text, line+"\n") {
+			return replaceFirstTextContent(res, line+"\n"+text)
+		}
 	}
-	for name, value := range fields {
-		rider[name] = value
-	}
-	asObj["freshness"] = rider
-	body, err := json.Marshal(asObj)
-	if err != nil {
-		return res
-	}
-	return rebuildTextResult(res, string(body))
+	return res
 }
 
 // baseChangedFallbackReason is the rider reason for an answer whose base
@@ -2777,6 +2821,9 @@ func viewRiderFields(view *requestView) map[string]any {
 	// epoch, its two generations and the fingerprint of the composed view
 	// (view_answer_identity.go). Omitted for every other view.
 	view.answerIdentity.riderFields(fields)
+	if view.checkoutRouteBehind {
+		relationFreshness{state: "pending", scope: "declarations"}.apply(fields)
+	}
 	// The base corpus moved while this request read it. Said as its own flag
 	// rather than only through the reason string, so a client can branch on it
 	// without parsing: exact:false with this set means "re-run for a coherent
