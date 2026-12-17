@@ -146,6 +146,27 @@ func TestScanCodexSessionsSurvivesGarbage(t *testing.T) {
 	}
 }
 
+func TestScanCodexSessionsCountsCodeModeShellCommands(t *testing.T) {
+	home := t.TempDir()
+	now := time.Now()
+	rollout(t, home, "2026/11/24", "rollout-exec.jsonl", []map[string]any{
+		call("mcp__gortex", "search", `{"operation":"symbols"}`),
+		{"type": "response_item", "payload": map[string]any{
+			"type": "custom_tool_call", "name": "exec",
+			"input": "await Promise.allSettled([\n" +
+				"tools.exec_command({cmd: \"rg TODO .\"}),\n" +
+				"tools.exec_command({cmd: \"sed -n '1,20p' internal/x.go\"}),\n" +
+				"tools.exec_command({cmd: \"go build ./...\"}),\n" +
+				"tools.exec_command({cmd: `rg ${q}`}),\n" +
+				"])\n// rg in a comment\n",
+		}},
+	}, now)
+	got := ScanCodexSessions(home, now.Add(-time.Hour), 10)
+	if got.GortexCalls != 1 || got.ShellCalls != 3 || got.ShellReads != 2 {
+		t.Fatalf("gortex=%d shell=%d reads=%d want 1/3/2", got.GortexCalls, got.ShellCalls, got.ShellReads)
+	}
+}
+
 func TestScanCodexSessionsMissingHome(t *testing.T) {
 	if got := ScanCodexSessions("", time.Now().Add(-time.Hour), 10); got.FilesFound != 0 {
 		t.Errorf("empty home should yield nothing, got %+v", got)
