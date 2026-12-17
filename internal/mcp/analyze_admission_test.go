@@ -3,10 +3,13 @@ package mcp
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 func resetExpensiveAnalysisSlots(t *testing.T) {
@@ -89,4 +92,64 @@ func TestAbandonedExpensiveAnalysisReleasesAdmission(t *testing.T) {
 		t.Fatalf("admission after the caller's deadline: %v", err)
 	}
 	release()
+}
+
+func TestAnalysisBusyReplyNamesARetryTime(t *testing.T) {
+	resetExpensiveAnalysisSlots(t)
+	t.Cleanup(func() { resetExpensiveAnalysisSlots(t) })
+
+	s := &Server{}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	release, err := s.acquireAnalyzeAdmission(ctx, "cycles")
+	if err != nil {
+		t.Fatalf("first admission: %v", err)
+	}
+	defer release()
+
+	_, err = s.acquireAnalyzeAdmission(context.Background(), "wcc")
+	if !errors.Is(err, errAnalysisBusy) {
+		t.Fatalf("second admission error = %v, want %v", err, errAnalysisBusy)
+	}
+	if !strings.Contains(err.Error(), `"cycles"`) || !strings.Contains(err.Error(), "retry after 30s") {
+		t.Fatalf("busy reply = %q; want the running kind and a retry time bounded by its deadline", err)
+	}
+}
+
+type cancellingScanStore struct {
+	graph.Store
+	cancel context.CancelFunc
+	bound  context.Context
+}
+
+func (s *cancellingScanStore) BindReadContext(ctx context.Context) graph.Reader {
+	s.bound = ctx
+	return s
+}
+
+func (s *cancellingScanStore) AllNodes() []*graph.Node {
+	s.cancel() // the caller's deadline fires mid-scan; a bound store returns what it read so far
+	return nil
+}
+
+func TestExpensiveAnalyzeBindsReadsAndRefusesACancelledScan(t *testing.T) {
+	resetExpensiveAnalysisSlots(t)
+	t.Cleanup(func() { resetExpensiveAnalysisSlots(t) })
+
+	srv, _ := setupTestServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := &cancellingScanStore{Store: srv.graph, cancel: cancel}
+	srv.graph = store
+
+	result, err := srv.handleAnalyze(ctx, makeReq("analyze", map[string]any{"kind": "drupal_hooks"}))
+	if err != nil {
+		t.Fatalf("handleAnalyze: %v", err)
+	}
+	if store.bound == nil {
+		t.Fatal("expensive analysis read through an unbound reader")
+	}
+	if !result.IsError || !strings.Contains(toolResultText(result), context.Canceled.Error()) {
+		t.Fatalf("result = %s; want a cancellation error, not a partial scan", toolResultText(result))
+	}
 }

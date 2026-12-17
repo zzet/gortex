@@ -60,7 +60,7 @@ type deadCodeReadBindingProbe struct {
 
 func (r *deadCodeReadBindingProbe) BindReadContext(ctx context.Context) graph.Reader {
 	*r.background = append(*r.background, graph.BackgroundReadPoolRequested(ctx))
-	return r.WithReadContext(ctx)
+	return &deadCodeReadBindingProbe{Store: r.WithReadContext(ctx), background: r.background}
 }
 
 func TestAnalyzeDeadCodeBindsSelectedReaderToBackgroundPool(t *testing.T) {
@@ -86,7 +86,7 @@ func TestAnalyzeDeadCodeBindsSelectedReaderToBackgroundPool(t *testing.T) {
 		require.Contains(t, output, "selected-only")
 		require.NotContains(t, output, "base-only")
 		require.NotContains(t, output, "foreign-only")
-		require.Equal(t, []bool{true}, background, "the live dead-code walk must bind its selected reader to the background pool")
+		require.Equal(t, []bool{false, true}, background, "analyze binds the request reader, then the live dead-code walk binds it to the background pool")
 	})
 
 	t.Run("ordinary caller", func(t *testing.T) {

@@ -29,7 +29,10 @@ func TestHotspotPreparationReadsCancelWhileWaitingForActualSQLConnection(t *test
 			}
 			return count, nil
 		},
-		"survivor_nodes": func(s *Store, _ int64) (int, error) { return len(s.GetNodesByIDs([]string{"r/A", "r/B"})), nil },
+		"all_nodes":       func(s *Store, _ int64) (int, error) { return len(s.AllNodes()), nil },
+		"all_nodes_light": func(s *Store, _ int64) (int, error) { return len(s.AllNodesLight()), nil },
+		"all_edges":       func(s *Store, _ int64) (int, error) { return len(s.AllEdges()), nil },
+		"survivor_nodes":  func(s *Store, _ int64) (int, error) { return len(s.GetNodesByIDs([]string{"r/A", "r/B"})), nil },
 		"community_summaries": func(s *Store, generation int64) (int, error) {
 			rows, _, err := s.ListAnalysisCommunitySummaries(generation, 8, "")
 			return len(rows), err

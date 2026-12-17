@@ -721,6 +721,10 @@ func (s *Server) handleAnalyze(ctx context.Context, req mcp.CallToolRequest) (*m
 		return mcp.NewToolResultError(admissionErr.Error()), nil
 	}
 	defer releaseAnalysis()
+	_, expensive := expensiveAnalyzeKinds[kind]
+	if expensive {
+		ctx = withBoundAnalysisReads(ctx)
+	}
 
 	// Uniform repo/project/workspace/scope narrowing, clamped to the
 	// session workspace. A few kinds own one of the uniform arg names as
@@ -913,6 +917,10 @@ func (s *Server) handleAnalyze(ctx context.Context, req mcp.CallToolRequest) (*m
 			return mcp.NewToolResultError("unknown analyze kind: " + kind + " (expected: " + analyzeKindsCSV() + ")"), nil
 		}
 	}()
+	if ctxErr := ctx.Err(); expensive && ctxErr != nil {
+		// Bound scans stop early on cancellation, so their result may be partial.
+		return mcp.NewToolResultError("analyze " + kind + ": " + ctxErr.Error()), nil
+	}
 
 	// Disclose when the caller asked to narrow (repo/project/scope) but
 	// the chosen kind does not repo-narrow its rows in v1 — it enumerates
