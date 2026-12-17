@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/zzet/gortex/internal/citest"
 )
 
 // This is one concrete, valid affected-PR receipt. Other scenarios alter the
@@ -19,6 +21,8 @@ func affectedPRNeeds() map[string]ciNeed {
 	return map[string]ciNeed{
 		"plan": {Result: "success", Outputs: map[string]string{
 			"mode": "affected", "has_tests": "true", "empty_ok": "false", "macos": "false",
+			"scope": "standard", "reason_json": `"changed packages"`, "deep": "false",
+			"matrix": `{"include":[{"os":"ubuntu-24.04","partition":"rest"}]}`,
 		}},
 		"test":               {Result: "success"},
 		"smoke":              {Result: "success"},
@@ -59,9 +63,9 @@ func TestCIResultGateAcceptsValidReceipts(t *testing.T) {
 		{name: "affected PR without macOS", event: "pull_request"},
 		{name: "affected PR with macOS", event: "pull_request", outputs: map[string]string{"macos": "true"}},
 		{name: "explicit empty PR", event: "pull_request",
-			outputs: map[string]string{"has_tests": "false", "empty_ok": "true"},
+			outputs: map[string]string{"has_tests": "false", "empty_ok": "true", "matrix": `{"include":[]}`},
 			results: map[string]string{"test": "skipped"}},
-		{name: "full PR", event: "pull_request", outputs: map[string]string{"mode": "full"},
+		{name: "full PR", event: "pull_request", outputs: map[string]string{"mode": "full", "deep": "true"},
 			results: map[string]string{"smoke": "skipped"}},
 		{name: "full main", event: "push", outputs: map[string]string{"mode": "full", "macos": "true"},
 			results: map[string]string{"smoke": "skipped", "benchmark": "skipped"}},
@@ -80,6 +84,64 @@ func TestCIResultGateAcceptsValidReceipts(t *testing.T) {
 			}
 			runCIGate(t, tc.event, needs, "")
 		})
+	}
+}
+
+func documentationNeeds() map[string]ciNeed {
+	needs := affectedPRNeeds()
+	for name := range needs {
+		if name != "plan" {
+			needs[name] = ciNeed{Result: "skipped"}
+		}
+	}
+	out := needs["plan"].Outputs
+	reason, _ := json.Marshal(citest.DocsOnlyReason)
+	out["scope"], out["reason_json"] = citest.ScopeDocsOnly, string(reason)
+	out["has_tests"], out["empty_ok"], out["matrix"] = "false", "true", `{"include":[]}`
+	return needs
+}
+
+func TestCIResultRequiresExactDocsOnlyReceipt(t *testing.T) {
+	runCIGate(t, "pull_request", documentationNeeds(), "")
+	for key := range documentationNeeds()["plan"].Outputs {
+		needs := documentationNeeds()
+		delete(needs["plan"].Outputs, key)
+		if err := checkCIResult(needs, "pull_request"); err == nil {
+			t.Fatalf("accepted invalid %s in docs-only receipt", key)
+		}
+	}
+	for key, value := range map[string]string{
+		"scope": "unknown", "mode": "full", "deep": "true", "macos": "true", "has_tests": "true", "empty_ok": "false",
+		"reason_json": `"no changed files"`, "matrix": `{"include":[{"os":"ubuntu-24.04","partition":"rest"}]}`,
+	} {
+		t.Run(key, func(t *testing.T) {
+			needs := documentationNeeds()
+			needs["plan"].Outputs[key] = value
+			if err := checkCIResult(needs, "pull_request"); err == nil {
+				t.Fatalf("accepted invalid %s in docs-only receipt", key)
+			}
+		})
+	}
+	// Empty diffs also have zero rows. Changing just the scope must not
+	// convert their standard receipt into permission to skip product jobs.
+	empty := documentationNeeds()
+	empty["plan"].Outputs["reason_json"] = `"explicit empty package selection; standard CI checks still required"`
+	runCIGate(t, "pull_request", empty, "invalid test selection scope")
+	for _, event := range []string{"push", "schedule", "workflow_dispatch"} {
+		runCIGate(t, event, documentationNeeds(), "macOS test partitions must run")
+	}
+	for job := range documentationNeeds() {
+		needs := documentationNeeds()
+		delete(needs, job)
+		runCIGate(t, "pull_request", needs, job+" must be ")
+		for _, result := range []string{"failure", "cancelled", "success", "skipped"} {
+			needs := documentationNeeds()
+			if result == needs[job].Result {
+				continue
+			}
+			needs[job] = ciNeed{Result: result}
+			runCIGate(t, "pull_request", needs, job+" must be ")
+		}
 	}
 }
 
@@ -137,7 +199,14 @@ func TestCIResultGateRejectsInvalidPlanningOutputs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			needs := affectedPRNeeds()
-			needs["plan"] = ciNeed{Result: "success", Outputs: tc.outputs}
+			if len(tc.outputs) == 0 {
+				needs["plan"] = ciNeed{Result: "success"}
+			} else {
+				maps.Copy(needs["plan"].Outputs, tc.outputs)
+				if _, ok := tc.outputs["macos"]; !ok {
+					delete(needs["plan"].Outputs, "macos")
+				}
+			}
 			if tc.outputs["has_tests"] == "false" {
 				needs["test"] = ciNeed{Result: "skipped"}
 			}

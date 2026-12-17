@@ -76,21 +76,36 @@ func (p *Planner) documentationInputs(ctx context.Context, head string, changes 
 		if !exact || len(fields) != 3 || fields[0] != "100644" || fields[1] != "blob" || !commitSHA.MatchString(fields[2]) {
 			return nil, fmt.Errorf("documentation is not an ordinary tracked blob: %s", name)
 		}
+		// The path in the tested merge and the file validated below must
+		// describe the same input, not a dirty or untracked replacement.
+		if _, err := p.exec(ctx, p.Env, "git", "--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", head, "--", name); err != nil {
+			return nil, fmt.Errorf("cannot verify documentation against the tested merge: %s: %w", name, err)
+		}
 		owner := ""
 		if dir := benchmarkReadmeDir(name); dir != "" {
 			pkg := g.packageDirs[dir]
 			if pkg.owner == "" || pkg.builds != g.builds {
 				return nil, fmt.Errorf("benchmark README has no consistent package owner across targets and race builds: %s", name)
 			}
-			// A blob in the merge tree alone doesn't rule out an untracked replacement.
-			if _, err := p.exec(ctx, p.Env, "git", "--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", head, "--", name); err != nil {
-				return nil, fmt.Errorf("cannot verify benchmark README against the tested merge: %s: %w", name, err)
-			}
 			owner = pkg.owner
 		}
 		verified[name] = owner
 	}
 	return verified, nil
+}
+
+// Called after Select has qualified every input. An owned README or a
+// document read directly by CLI tests cannot waive product jobs.
+func (g Graph) onlyProductIndependentDocs(changes []Change) bool {
+	if len(changes) == 0 || len(g.documentation) != len(changes) {
+		return false
+	}
+	for name, owner := range g.documentation {
+		if owner != "" || !strings.HasPrefix(name, "docs/") || cliAuditInput(name) {
+			return false
+		}
+	}
+	return true
 }
 
 // Only the verified README owner may contain Go files. All other ancestors,

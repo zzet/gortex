@@ -31,11 +31,20 @@ type PullRequest struct {
 	Number              int
 	Head, Base, BaseRef string
 }
+
+const (
+	manifestSchema = 2
+	ScopeStandard  = "standard"
+	ScopeDocsOnly  = "docs-only"
+	DocsOnlyReason = "Every changed file is verified Markdown under docs/ with no product checks required."
+)
+
 type Manifest struct {
 	Schema    int                 `json:"schema"`
 	Head      string              `json:"head"`
 	Base      string              `json:"base"`
 	Mode      string              `json:"mode"`
+	Scope     string              `json:"scope"`
 	Deep      bool                `json:"deep"`
 	Reason    string              `json:"reason"`
 	EmptyOK   bool                `json:"empty_ok"`
@@ -61,7 +70,7 @@ func DecodeManifest(data []byte) (Manifest, error) {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return m, err
 	}
-	keys := []string{"schema", "head", "base", "mode", "deep", "reason", "empty_ok", "toolchain", "module", "packages", "census", "targets", "matrix", "macos", "sha256"}
+	keys := []string{"schema", "head", "base", "mode", "scope", "deep", "reason", "empty_ok", "toolchain", "module", "packages", "census", "targets", "matrix", "macos", "sha256"}
 	if len(fields) != len(keys) {
 		return m, fmt.Errorf("incomplete test selection manifest")
 	}
@@ -547,10 +556,11 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 	// Every full plan is deep except a plain push to main, which leaves the
 	// deep-only work (the macOS watcher race job and the bench harness
 	// packages) to nightly, manual and ci:full runs.
-	m := Manifest{Schema: 1, Head: event.Head, Base: event.Base, Mode: "full", Deep: true, Packages: map[string][]string{}, Census: map[string][]string{}, Targets: policy.Targets, Matrix: policy.FullMatrix()}
+	m := Manifest{Schema: manifestSchema, Head: event.Head, Base: event.Base, Mode: "full", Scope: ScopeStandard, Deep: true, Packages: map[string][]string{}, Census: map[string][]string{}, Targets: policy.Targets, Matrix: policy.FullMatrix()}
 	var changes []Change
 	var comparisonBase string
 	changesKnown := false
+	verifiedDocs := false
 	switch {
 	case event.Name == "push" && !event.Full:
 		m.Deep = false
@@ -607,7 +617,8 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 							}
 						}
 						if m.EmptyOK {
-							m.Reason = "only verified ordinary documentation or no changed files; explicit empty package selection"
+							verifiedDocs = g.onlyProductIndependentDocs(changes)
+							m.Reason = "explicit empty package selection; standard CI checks still required"
 						}
 					}
 				}
@@ -632,6 +643,10 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 		m.MacOS.Reason = "selected packages have test jobs only on macOS; " + m.MacOS.Reason
 		m.Matrix = planned
 	}
+	if verifiedDocs && !m.MacOS.Selected && len(m.Matrix.Include) == 0 {
+		m.Scope = ScopeDocsOnly
+		m.Reason = DocsOnlyReason
+	}
 	if err := ctx.Err(); err != nil {
 		return Manifest{}, err
 	}
@@ -646,8 +661,11 @@ func (p *Planner) Validate(ctx context.Context, m Manifest, target string, packa
 	if m.SHA256 != m.Seal() {
 		return nil, fmt.Errorf("test selection integrity check failed")
 	}
-	if m.Schema != 1 || (m.Mode != "full" && m.Mode != "affected") || (m.Mode == "affected" && m.Deep) || m.Reason == "" || m.MacOS.Reason == "" {
+	if m.Schema != manifestSchema || (m.Mode != "full" && m.Mode != "affected") || (m.Mode == "affected" && m.Deep) || m.Reason == "" || m.MacOS.Reason == "" {
 		return nil, fmt.Errorf("invalid test selection manifest")
+	}
+	if !m.ValidJobScope() {
+		return nil, fmt.Errorf("invalid test selection scope")
 	}
 	if !slices.Equal(m.Targets, policy.Targets) {
 		return nil, fmt.Errorf("selection policy does not match checkout")
@@ -729,9 +747,23 @@ func (p *Planner) Validate(ctx context.Context, m Manifest, target string, packa
 	}
 	return append([]string{}, m.Packages[target]...), nil
 }
+
+// ValidJobScope checks the same scheduling fields in the sealed manifest and
+// in the plan outputs consumed by CI result. EmptyOK alone proves no scope.
+func (m Manifest) ValidJobScope() bool {
+	switch m.Scope {
+	case ScopeStandard:
+		return strings.TrimSpace(m.Reason) != "" && m.Reason != DocsOnlyReason
+	case ScopeDocsOnly:
+		return m.Reason == DocsOnlyReason && m.Mode == "affected" && m.EmptyOK && !m.Deep && !m.MacOS.Selected && len(m.Matrix.Include) == 0
+	default:
+		return false
+	}
+}
+
 func (m Manifest) Summary() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "## Test selection\n\nMode: **%s**\n\n%s\n\nTest jobs: **%d**\n\n", m.Mode, m.Reason, len(m.Matrix.Include))
+	fmt.Fprintf(&b, "## Test selection\n\nMode: **%s**\n\nScope: **%s**\n\n%s\n\nTest jobs: **%d**\n\n", m.Mode, m.Scope, m.Reason, len(m.Matrix.Include))
 	if m.Mode == "full" {
 		deep := "included"
 		if !m.Deep {
@@ -770,6 +802,10 @@ func (m Manifest) Summary() string {
 	if len(m.MacOS.Matched) > 0 {
 		b.WriteByte('\n')
 	}
-	b.WriteString("Full lint, builds, the macOS build and security checks remain enabled.\nAffected-run coverage is partial and is not uploaded as whole-repository coverage.\n")
+	if m.Scope == ScopeDocsOnly {
+		b.WriteString("Product builds, lint, runtime smoke and benchmarks are skipped. Planning, CI result and separate security checks remain enabled.\n")
+	} else {
+		b.WriteString("Full lint, builds, the macOS build and security checks remain enabled.\nAffected-run coverage is partial and is not uploaded as whole-repository coverage.\n")
+	}
 	return b.String()
 }
