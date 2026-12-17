@@ -360,11 +360,22 @@ All query commands support `--format text|json|dot` (DOT output for Graphviz vis
 
 ## Pull-request review
 
+GitHub credentials are checked in order: `GH_TOKEN`, `GITHUB_TOKEN`, then the
+GitHub CLI login only if you set `GORTEX_USE_GH_AUTH=1`. After `gh auth login`,
+use `$env:GORTEX_USE_GH_AUTH = '1'` in the current PowerShell session.
+`gortex prs` fetches the PR list from the CLI; `--triage` and `--conflicts` fetch in the daemon.
+A deep-dive or bundle can fetch files locally or delegate to the daemon.
+Start or restart the daemon with its own credentials under the same OS
+account with `gh` on `PATH`. Live `review --post` uses the daemon's credentials
+to write comments. See [GitHub authentication](actions/README.md#providing-a-github-token-to-the-daemon).
+
 ```bash
 # Triage the review queue — open PRs with CI rollup, review decision, age, and a
 # one-shot review-state label (DRAFT / BASE_MISMATCH / CHANGES_REQUESTED / APPROVED
-# / STALE / READY). Needs a GitHub token (GH_TOKEN / GITHUB_TOKEN).
+# / STALE / READY).
 gortex prs
+gortex prs --triage                     # rank open PRs by risk (daemon)
+gortex prs --conflicts                  # suggest a merge order (daemon)
 gortex prs --worktrees                  # flag PRs whose head branch is checked out locally
 gortex prs --base main --format json    # override the base branch; machine-readable output
 
