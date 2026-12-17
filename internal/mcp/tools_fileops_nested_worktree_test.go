@@ -125,3 +125,22 @@ func TestResolveFilePath_WorkspaceRelativeNestedWorktree(t *testing.T) {
 		require.Equal(t, filepath.Join(root, ".worktrees", "feature", "README.md"), abs)
 	})
 }
+
+func TestResolveFilePath_WorkspaceRelativeAlias(t *testing.T) {
+	srv, _ := newWorktreeMCPServer(t)
+	workspace := t.TempDir()
+	for name, prefix := range map[string]string{".ai": "ai-docs", "web": "web"} {
+		root := filepath.Join(workspace, name)
+		gitInitWorktreeRepo(t, root)
+		trackRepoPrefix(t, srv, map[string]any{"path": root, "name": prefix})
+	}
+	ctx := WithSessionCWD(context.Background(), workspace)
+	for _, file := range []string{"lib.go", "new.md"} {
+		abs, rel, err := srv.resolveFilePath(ctx, ".ai/"+file)
+		require.NoError(t, err)
+		require.Equal(t, filepath.Join(workspace, ".ai", file), abs)
+		require.Equal(t, "ai-docs/"+file, rel)
+	}
+	_, _, err := srv.resolveFilePath(ctx, "lib.go")
+	require.Error(t, err)
+}

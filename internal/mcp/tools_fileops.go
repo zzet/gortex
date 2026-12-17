@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -125,6 +126,18 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 					}
 				}
 				inferredRepos = filePathRepoScope{s.multiIndexer, prefixes}
+			}
+			// A workspace directory can have a different graph name, such as .ai and ai-docs.
+			if cwd := SessionCWDFromContext(ctx); filepath.IsAbs(cwd) && filepath.IsLocal(rawPath) {
+				literal := filepath.Join(cwd, rawPath)
+				repo := s.multiIndexer.RepoForFile(literal)
+				if repo != "" && slices.Contains(inferredRepos.RepoPrefixes(), repo) {
+					root, ok := inferredRepos.RepoRoot(repo)
+					if ok && root != cwd && pathContainedIn(root, cwd) && pathContainedIn(literal, root) {
+						abs, err := s.checkoutRootedPath(ctx, literal, root, repo, true)
+						return abs, s.repoRelative(literal), err
+					}
+				}
 			}
 			if soleRepo, root, ok := soleTrackedRepo(inferredRepos); ok {
 				abs := filepath.Clean(filepath.Join(root, rawPath))
