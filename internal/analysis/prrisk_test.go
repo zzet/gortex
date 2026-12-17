@@ -243,7 +243,8 @@ func TestPRRisk_StructuralAxesIgnoreBindingsAndReturnedHelpers(t *testing.T) {
 	require.Equal(t, want, ScorePRRisk(g, in))
 	fan, err := ImpactFanIn(t.Context(), g, []string{"Seed"})
 	require.NoError(t, err)
-	require.Equal(t, 1, fan["Seed"])
+	require.False(t, fan.Truncated)
+	require.Equal(t, 1, fan.Counts["Seed"])
 }
 
 func TestPRRisk_StructuralFloorOnlyRaisesFlow(t *testing.T) {
@@ -316,6 +317,33 @@ func TestPRRisk_UnknownSeedPreservesEvidenceAndUncertainty(t *testing.T) {
 	callers, ok := factorByAxis(result.Factors, "callers")
 	require.True(t, ok)
 	require.Equal(t, 11.11, callers.Score)
+	require.Equal(t, "review-impact", BuildReviewReceipt(result, "", false, false).NextSafeAction)
+}
+
+func TestPRRisk_PartialScanKeepsObservedCallersAndTests(t *testing.T) {
+	g := fanInGraph(t, "First", "work.go", 1)
+	g.AddNode(&graph.Node{ID: "Second", Name: "Second", Kind: graph.KindFunction, FilePath: "work.go"})
+	g.AddNode(&graph.Node{ID: "Test", Name: "Test", Kind: graph.KindFunction, FilePath: "work_test.go"})
+	g.AddEdge(&graph.Edge{From: "Test", To: "First", Kind: graph.EdgeTests})
+	// Neither target alone overflows. Together the first consumes the entire
+	// physical budget before the second target's covering test is reached.
+	for i := range ImpactNeighborLimit - 2 {
+		g.AddEdge(&graph.Edge{From: "work.go::caller0", To: "First", Kind: graph.EdgeValueFlow, Line: i + 1})
+	}
+	g.AddEdge(&graph.Edge{From: "Test", To: "Second", Kind: graph.EdgeTests})
+
+	result := ScorePRRisk(g, PRRiskInput{SymbolIDs: []string{"First", "Second"}, IncludeBlast: true})
+	require.True(t, result.Incomplete)
+	require.Zero(t, result.UncoveredSymbols)
+	require.Equal(t, []string{"Test"}, result.Blast.TestIDs)
+	require.True(t, result.Blast.CallersByFile["work.go"]["work.go::caller0"])
+	callers, ok := factorByAxis(result.Factors, "callers")
+	require.True(t, ok)
+	require.Positive(t, callers.Score)
+	require.Contains(t, callers.Reason, "incomplete")
+	coverage, ok := factorByAxis(result.Factors, "coverage")
+	require.True(t, ok)
+	require.Contains(t, coverage.Reason, "incomplete")
 	require.Equal(t, "review-impact", BuildReviewReceipt(result, "", false, false).NextSafeAction)
 }
 

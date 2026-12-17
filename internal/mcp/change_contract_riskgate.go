@@ -2,8 +2,10 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"time"
 
@@ -63,36 +65,58 @@ func riskGateCallerThreshold() int {
 	return riskGateCallerDefault
 }
 
-// riskGatedSymbols returns the changed symbols that require an ack.
-func (s *Server) riskGatedSymbols(ctx context.Context, p *prediction) ([]*graph.Node, error) {
-	if p == nil || len(p.nodes) == 0 {
+type riskGateTarget struct {
+	id          string
+	loadBearing bool
+	incomplete  bool
+}
+
+// PageRank is optional until analysis is published. A failed query against
+// a published generation, unlike an absent generation, must not clear a gate.
+func (s *Server) riskGateCentrality(ids []string) (map[string]bool, error) {
+	top, _, err := s.topAnalysisNodeMetrics(graph.AnalysisMetricPageRank, 1, nil)
+	if errors.Is(err, errAnalysisGenerationUnavailable) {
 		return nil, nil
 	}
-	fanIn, err := analysis.ImpactFanIn(ctx, s.readerFor(ctx), p.impactIDs)
+	if err != nil || len(top) == 0 || top[0].PageRank <= 0 {
+		return nil, err
+	}
+	metrics, err := s.analysisNodeMetricsBatched(ids)
 	if err != nil {
 		return nil, err
 	}
-	pageRank := make(map[string]float64, len(p.impactIDs))
-	if metrics, err := s.analysisNodeMetricsBatched(p.impactIDs); err == nil {
-		for _, metric := range metrics {
-			pageRank[metric.NodeID] = metric.PageRank
+	central := make(map[string]bool)
+	for _, metric := range metrics {
+		if metric.PageRank/top[0].PageRank >= riskGatePRThreshold {
+			central[metric.NodeID] = true
 		}
 	}
-	maxPR := s.topAnalysisMetricValue(graph.AnalysisMetricPageRank)
-	out := make([]*graph.Node, 0, len(p.nodes))
-	for _, node := range p.nodes {
-		if node == nil {
-			continue
-		}
-		gated := fanIn[node.ID] >= riskGateCallerThreshold()
-		if !gated && maxPR > 0 {
-			gated = pageRank[node.ID]/maxPR >= riskGatePRThreshold
-		}
-		if gated {
-			out = append(out, node)
+	return central, nil
+}
+
+// Use all structural IDs, not just resolved nodes: the shared scan can stop
+// before reaching a target, including a declaration missing from this view.
+func (s *Server) riskGatedSymbols(ctx context.Context, p *prediction) ([]riskGateTarget, error) {
+	if p == nil || len(p.impactIDs) == 0 {
+		return nil, ctx.Err()
+	}
+	fanIn, err := analysis.ImpactFanIn(ctx, s.readerFor(ctx), p.impactIDs)
+	if err != nil {
+		return nil, fmt.Errorf("caller fan-in: %w", err)
+	}
+	central, err := s.riskGateCentrality(p.impactIDs)
+	if err != nil {
+		return nil, fmt.Errorf("PageRank: %w", err)
+	}
+	threshold := riskGateCallerThreshold()
+	var out []riskGateTarget
+	for _, id := range p.impactIDs {
+		loadBearing := fanIn.Counts[id] >= threshold || central[id]
+		if loadBearing || fanIn.Truncated {
+			out = append(out, riskGateTarget{id: id, loadBearing: loadBearing, incomplete: fanIn.Truncated})
 		}
 	}
-	return out, nil
+	return out, ctx.Err()
 }
 
 // hasFreshAck reports whether a non-expired risk-ack memory exists for a symbol.
@@ -103,7 +127,8 @@ func (s *Server) hasFreshAck(id string) bool {
 	}
 	ttl := riskAckTTL()
 	for _, m := range store.Query(MemoryQueryFilter{Tag: riskAckTag, SymbolID: id}) {
-		if time.Since(m.UpdatedAt) < ttl {
+		// Memory queries also match incidental auto-links, not explicit acks.
+		if slices.Contains(m.SymbolIDs, id) && time.Since(m.UpdatedAt) < ttl {
 			return true
 		}
 	}
@@ -134,27 +159,29 @@ func (s *Server) recordRiskAck(id, author string, risk changeRisk) (string, erro
 func (s *Server) riskGateReasons(ctx context.Context, p *prediction, risk changeRisk) []changeReason {
 	gated, err := s.riskGatedSymbols(ctx, p)
 	if err != nil {
-		return []changeReason{{Family: "risk_gate", Severity: "error", Message: "Cannot determine caller fan-in for the risk gate: " + err.Error()}}
+		return []changeReason{{Family: "risk_gate", Severity: "error", Message: "Cannot evaluate the risk gate: " + err.Error()}}
 	}
-	var reasons []changeReason
-	for _, n := range gated {
-		if s.hasFreshAck(n.ID) {
-			reasons = append(reasons, changeReason{
-				Family:     "risk_gate",
-				Severity:   "info",
-				Message:    fmt.Sprintf("%s is risk-gated and has a fresh ack — cleared", n.Name),
-				Confidence: 1,
-				Symbol:     n.ID,
-			})
-			continue
+	reasons := make([]changeReason, 0, len(gated))
+	for _, target := range gated {
+		basis := "load-bearing"
+		if target.incomplete {
+			basis = "caller scan incomplete; fan-in is a lower bound"
+			if target.loadBearing {
+				basis = "load-bearing; " + basis
+			}
 		}
-		reasons = append(reasons, changeReason{
-			Family:     "risk_gate",
-			Severity:   "error",
-			Message:    fmt.Sprintf("%s is risk-gated (load-bearing) and has no fresh impact-review ack — acknowledge with `change_contract ack:true symbols:%s` (ack valid %s)", n.Name, n.ID, riskAckTTL()),
-			Confidence: 0.9,
-			Symbol:     n.ID,
-		})
+		r := changeReason{Family: "risk_gate", Symbol: target.id}
+		if s.hasFreshAck(target.id) {
+			r.Severity, r.Confidence = "info", 1
+			if target.incomplete {
+				r.Severity = "warn"
+			}
+			r.Message = fmt.Sprintf("%s is risk-gated (%s) and has a fresh ack — cleared", target.id, basis)
+		} else {
+			r.Severity, r.Confidence = "error", 0.9
+			r.Message = fmt.Sprintf("%s is risk-gated (%s) and has no fresh impact-review ack — acknowledge with `change_contract ack:true symbols:%s` (ack valid %s)", target.id, basis, target.id, riskAckTTL())
+		}
+		reasons = append(reasons, r)
 	}
 	return reasons
 }
@@ -164,14 +191,15 @@ func (s *Server) handleRiskAck(ctx context.Context, req mcp.CallToolRequest, p *
 	author := s.ackAuthor(ctx)
 	risk := s.scoreChangeRisk(p)
 
-	// Ack every changed symbol the caller named (an explicit acknowledgement
-	// of this change set), so a subsequent gated run on any of them clears.
 	ids := p.changedIDs
 	if len(ids) == 0 {
 		return mcp.NewToolResultError("change_contract ack: no changed symbols to acknowledge"), nil
 	}
 	acked := make([]string, 0, len(ids))
 	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if _, err := s.recordRiskAck(id, author, risk); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -182,7 +210,7 @@ func (s *Server) handleRiskAck(ctx context.Context, req mcp.CallToolRequest, p *
 		"acked":      acked,
 		"ttl":        riskAckTTL().String(),
 		"expires_at": time.Now().Add(riskAckTTL()).UTC().Format(time.RFC3339),
-		"note":       "Risk-gate acks recorded as development memories. A change_contract run with risk_gate:true now clears these symbols until the TTL elapses.",
+		"note":       "Risk-gate acks recorded as development memories. They clear only the ack requirement for these symbols until expiry. Incomplete scans still warn; failed reads and other guards still apply.",
 	})
 }
 

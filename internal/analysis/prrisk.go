@@ -183,6 +183,7 @@ func ScorePRRiskContext(ctx context.Context, g graph.Reader, in PRRiskInput) PRR
 	// at the changed symbol). Only code-bearing symbols are counted so a
 	// changed import/type-alias does not dilute the ratio.
 	direct, directErr := impactDirectInputs(ctx, g, ids, &changes, result.Blast)
+	directIncomplete := directErr != nil || direct.Truncated
 	covered, uncovered := 0, 0
 	for _, id := range ids {
 		if !isCodeSymbol(changes.kinds[id]) {
@@ -190,7 +191,7 @@ func ScorePRRiskContext(ctx context.Context, g graph.Reader, in PRRiskInput) PRR
 		}
 		if direct.covered[id] {
 			covered++
-		} else if directErr == nil {
+		} else if !directIncomplete {
 			// A partial prefix cannot establish absence of a covering test.
 			uncovered++
 		}
@@ -216,7 +217,7 @@ func ScorePRRiskContext(ctx context.Context, g graph.Reader, in PRRiskInput) PRR
 	// Axis (e): caller fan-in. The single most-called changed symbol drives
 	// this axis — a change to a hub is riskier than the blast-radius average.
 	maxFanIn := 0
-	for _, fi := range direct.fanIn {
+	for _, fi := range direct.Counts {
 		maxFanIn = max(maxFanIn, fi)
 	}
 	callerScore := prSaturate(float64(maxFanIn), prCallerK)
@@ -244,7 +245,7 @@ func ScorePRRiskContext(ctx context.Context, g graph.Reader, in PRRiskInput) PRR
 		{Axis: "security", Score: roundPR(securityScore), Reason: securityReason(hits)},
 		{Axis: "community", Score: roundPR(communityScore), Reason: communityReason(communitySpan)},
 	}
-	result.Incomplete = len(ids) == 0 || changes.unresolved || impact.Truncated || impact.LowerBound || directErr != nil
+	result.Incomplete = len(ids) == 0 || changes.unresolved || impact.Truncated || impact.LowerBound || directIncomplete
 	for i := range factors {
 		f := &factors[i]
 		switch {
@@ -252,9 +253,9 @@ func ScorePRRiskContext(ctx context.Context, g graph.Reader, in PRRiskInput) PRR
 			continue
 		case len(ids) == 0:
 			f.Reason = "not assessed: no structural symbols in the change"
-		case f.Axis == "coverage" && directErr != nil:
+		case f.Axis == "coverage" && directIncomplete:
 			f.Reason = "coverage lookup incomplete"
-		case f.Axis == "callers" && directErr != nil:
+		case f.Axis == "callers" && directIncomplete:
 			f.Reason = "caller lookup incomplete; " + f.Reason
 		case f.Axis == "flow" && impact.UnverifiedParameterType:
 			f.Reason = "lower bound (unverified_parameter_type); " + f.Reason

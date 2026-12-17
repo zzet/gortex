@@ -2,7 +2,6 @@ package analysis
 
 import (
 	"context"
-	"errors"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/reach"
@@ -32,16 +31,23 @@ func StructuralImpactIDs(ctx context.Context, r graph.Reader, ids []string) ([]s
 // aren't a second reach walk and don't consume the impact tier display cap.
 const ImpactNeighborLimit = 5000
 
-// ImpactFanIn counts distinct non-self callers and references to each structural
-// target. Unlike generic hotspot counts, binding sources are not callers.
-// A non-nil error means the counts are at most a partial observation.
-func ImpactFanIn(ctx context.Context, r graph.Reader, ids []string) (map[string]int, error) {
+// ImpactFanInResult holds distinct callers per structural target. The scan
+// budget is shared: when Truncated, every count (even an absent one) is a
+// lower bound, not proof that the target is below the gate threshold.
+type ImpactFanInResult struct {
+	Counts    map[string]int
+	Truncated bool
+}
+
+// ImpactFanIn counts distinct non-self callers and references, excluding
+// bindings. A failed read returns an error, not just a bounded prefix.
+func ImpactFanIn(ctx context.Context, r graph.Reader, ids []string) (ImpactFanInResult, error) {
 	direct, err := impactDirectInputs(ctx, r, ids, nil, nil)
-	return direct.fanIn, err
+	return direct.ImpactFanInResult, err
 }
 
 type impactDirect struct {
-	fanIn   map[string]int
+	ImpactFanInResult
 	covered map[string]bool
 }
 
@@ -70,7 +76,7 @@ func impactDirectInputs(ctx context.Context, r graph.Reader, ids []string, chang
 		if kindErr != nil {
 			return out, kindErr
 		}
-		out.fanIn = make(map[string]int, len(batch.Rows))
+		out.Counts = make(map[string]int, len(batch.Rows))
 		// Rows are grouped by target, so the last target seen for each
 		// source suffices to deduplicate call sites and references.
 		lastTarget := make(map[string]string)
@@ -101,7 +107,7 @@ func impactDirectInputs(ctx context.Context, r graph.Reader, ids []string, chang
 				case graph.EdgeCalls, graph.EdgeReferences:
 					if lastTarget[e.From] != id {
 						lastTarget[e.From] = id
-						out.fanIn[id]++
+						out.Counts[id]++
 					}
 				}
 				// Cross-service matches belong in the PR's caller grouping,
@@ -118,8 +124,6 @@ func impactDirectInputs(ctx context.Context, r graph.Reader, ids []string, chang
 	if err != nil {
 		return out, err
 	}
-	if batch.Truncated {
-		return out, errors.New("impact neighbor scan incomplete")
-	}
+	out.Truncated = batch.Truncated
 	return out, ctx.Err()
 }
