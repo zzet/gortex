@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -187,11 +188,20 @@ func doctorAgentProbes(home string) []agentProbe {
 		}},
 		{agent: hooks.AgentClaudeCode, run: func(since time.Time, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
 			state := claudecode.Inspect(home)
+			root, _ := os.Getwd()
+			plugin, duplicates := claudecode.PluginDuplicates(home, root)
+			if plugin != "" {
+				// `gortex install` leaves the hooks to an enabled plugin, so
+				// the plugin's hooks are the configured ones.
+				for _, event := range claudecode.HookEvents {
+					state.Hooks[event]++
+				}
+			}
 			var stopDiagnosticsEnv *string
 			if value, ok := claudecode.UserSettingsEnv(home, hooks.StopDiagnosticsEnvVar); ok {
 				stopDiagnosticsEnv = &value
 			}
-			return buildAgentRuntime(agentRuntimeInput{
+			report := buildAgentRuntime(agentRuntimeInput{
 				agent:      hooks.AgentClaudeCode,
 				hookEvents: claudecode.HookEvents,
 				install: doctorAgentInstall{
@@ -208,6 +218,10 @@ func doctorAgentProbes(home string) []agentProbe {
 				stopScopeSources:   claudeStopScopeSources(home),
 				adoption:           doctor.ScanClaudeSessions(doctor.ClaudeHome(), since, 10),
 			}, activity, now)
+			if finding, ok := claudePluginFinding(plugin, duplicates, claudecode.PluginDuplicatesRemedy(home, root, plugin, duplicates)); ok {
+				report.Findings = append(report.Findings, finding)
+			}
+			return report
 		}},
 		{agent: copilotcli.Name, run: func(since time.Time, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
 			state := copilotcli.Inspect(home)
@@ -322,6 +336,25 @@ func codexMCPStanzaFinding(stanza string) (doctor.Finding, bool) {
 		}, true
 	}
 	return doctor.Finding{}, false
+}
+
+// claudePluginFinding reports Gortex registered with Claude Code twice: by
+// the gortex plugin and, in the duplicates, by `gortex install` or
+// `gortex init` (#962).
+func claudePluginFinding(plugin string, duplicates []string, remedy string) (doctor.Finding, bool) {
+	if len(duplicates) == 0 {
+		return doctor.Finding{}, false
+	}
+	paths := make([]string, len(duplicates))
+	for i, p := range duplicates {
+		paths[i] = doctorPath(p)
+	}
+	return doctor.Finding{
+		Severity: doctor.SeverityWarn,
+		Summary: fmt.Sprintf("the %s Claude Code plugin is enabled and Gortex is also installed for Claude Code in %s, so Claude Code registers Gortex twice",
+			plugin, strings.Join(paths, ", ")),
+		Remedy: remedy,
+	}, true
 }
 
 // codexHookSources lowers the adapter's per-file hook breakdown into the

@@ -92,7 +92,7 @@ func (s *Server) registerAnalysisTools() {
 			mcp.WithString("project", mcp.Description("Restrict matches to repositories in a specific project.")),
 			mcp.WithString("workspace", mcp.Description("Restrict matches to the active workspace slug; daemon sessions may only name their own workspace.")),
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) -- its repositories and paths narrow the matches. Ignored for repositories when an explicit repo / project / ref is also given.")),
-			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
+			mcp.WithString("format", mcp.Description("Output format: json (default), text (line-addressable), gcx, or toon")),
 		),
 		s.handleSearchText,
 	)
