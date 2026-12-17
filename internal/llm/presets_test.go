@@ -87,6 +87,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("atlara preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(atl))
 	}
 
+	hop := Config{Provider: "hopscotch"}
+	cp, ok = hop.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.hopscotchlabs.ai/v1" || cp.Model != "anthropic/claude-haiku-5-5" || cp.APIKeyEnv != "HOPSCOTCH_API_KEY" || cp.SchemaMode != "prompt" || ProfileFor(hop) != ProfileFrontier {
+		t.Errorf("hopscotch preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(hop))
+	}
+
 	inf := Config{Provider: "infer"}
 	cp, ok = inf.ActiveCustom()
 	if !ok || cp.BaseURL != "https://infer.flow7.org/v1" || cp.Model != "infer/gpt-6.1-terra:low-cost" || cp.APIKeyEnv != "INFER_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(inf) != ProfileFrontier {
