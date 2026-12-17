@@ -24,16 +24,18 @@ func TestSourceSearchCoverage(t *testing.T) {
 	const query = "func Test|go:embed"
 	const target = "internal/citest/selection_test.go"
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "internal/citest"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "vendor"), 0o755))
 	for name, body := range map[string]string{
 		target:                  "package citest\nfunc TestPrivateSelection() {}\n",
 		"internal/citest/a.go":  "package citest\n//go:embed one\n//go:embed two\n",
 		"internal/citest/b.go":  "package citest\nfunc TestVisibleSelection() {}\n",
 		"internal/citest/no.go": "package citest\nfunc Selection() {}\n",
+		"vendor/hidden.go":      "package dep\nfunc TestPrivateSelection() {}\n",
 		"binary.go":             "a\x00b\x01func TestBinary",
 	} {
 		require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(body), 0o644))
 	}
-	srv.indexer.SetExcludePatterns([]string{"**/*_test.go"})
+	srv.indexer.SetExcludePatterns([]string{"**/*_test.go", "vendor/"})
 	ctx := withRequestView(t.Context(), &requestView{sourceScope: "text", viewRoot: root})
 	for _, tc := range []struct {
 		path, coverage string
@@ -42,6 +44,7 @@ func TestSourceSearchCoverage(t *testing.T) {
 		verified       bool
 	}{
 		{target, "excluded_by_policy", 10, 0, 0, false},
+		{"vendor", "excluded_by_policy", 10, 0, 0, false},
 		{"internal/citest/absent_test.go", "excluded_by_policy", 10, 0, 0, false},
 		{"internal/citest/absent.go", "no_eligible_files", 10, 0, 0, false},
 		{target + ",missing", "no_eligible_files", 10, 0, 0, false},
@@ -77,6 +80,33 @@ func TestSourceSearchCoverage(t *testing.T) {
 			require.Contains(t, text, fmt.Sprintf("corpus_complete=%t files_scanned=%d", tc.coverage == "complete", tc.scanned))
 			require.NotContains(t, text, "TestPrivateSelection")
 		})
+	}
+}
+
+func TestSourceSearchEmptyPythonPackage(t *testing.T) {
+	srv, root := setupTestServer(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "pkg/sub"), 0o755))
+	for _, path := range []string{"pkg/__init__.py", "pkg/sub/__init__.py"} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, path), nil, 0o644))
+	}
+	ctx := withRequestView(t.Context(), &requestView{sourceScope: "text", viewRoot: root})
+	res, err := srv.handleSearchText(ctx, makeReq("search_text", map[string]any{"path": "pkg", "query": "^$", "regexp": true}))
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	text := resultJSON(t, res)
+	require.Empty(t, text["matches"], "zero bytes do not form a blank line")
+
+	ctx = withRequestView(t.Context(), &requestView{sourceScope: "declarations", viewRoot: root})
+	res, err = srv.handleSearchSymbols(ctx, makeReq("search_symbols", map[string]any{"path": "pkg", "query": "MissingName"}))
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	symbols := resultJSON(t, res)
+	require.Empty(t, symbols["results"])
+	for _, answer := range []map[string]any{text, symbols} {
+		evidence := answer["source_evidence"].(map[string]any)
+		require.Equal(t, float64(2), evidence["files_scanned"])
+		require.Equal(t, "complete", evidence["coverage"])
+		require.Equal(t, true, evidence["corpus_complete"])
 	}
 }
 

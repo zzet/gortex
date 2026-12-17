@@ -40,6 +40,10 @@ func TestSourceSearchAppliesTheIndexExclusionRules(t *testing.T) {
 	require.NoError(t, err)
 	sort.Strings(files)
 	assert.Equal(t, []string{".claude/mcp.json", ".kiro/settings/mcp.json", "main.go", "sub/kept.go"}, files)
+	require.True(t, idx.SourceSearchPolicyExcludes(root, "vendor", nil), "a scope can denote an excluded directory")
+	require.False(t, idx.IsFlatExcluded(root, "vendor"), "a directory-only rule does not exclude a file with the same spelling")
+	require.False(t, idx.SourceSearchPolicyExcludes(root, ".claude", nil))
+	require.False(t, idx.SourceSearchPolicyExcludes(root, ".claude/mcp.json", nil))
 
 	for rel, want := range map[string]bool{
 		".claude/mcp.json":               true,
@@ -78,6 +82,7 @@ func TestSourceSearchPreservesIncludesWithExplicitPatterns(t *testing.T) {
 	files, err := idx.CurrentSourceSearchFiles(context.Background(), root, nil, nil, 0, patterns)
 	require.NoError(t, err)
 	require.Equal(t, []string{"main.go", "vendor/keep.go"}, files)
+	require.False(t, idx.SourceSearchPolicyExcludes(root, "vendor", patterns), "an anchored include opens its parent")
 	require.False(t, idx.SourceSearchPolicyExcludes(root, "vendor/keep.go", patterns), "an explicit include keeps the path eligible")
 	require.True(t, idx.SourceSearchPolicyExcludes(root, "dir/keep.go", patterns), "a blocked negation cannot reopen its excluded parent")
 	require.False(t, idx.SourceSearchPolicyExcludes(root, "vendor/blocked/keep.go", patterns), "a lexical hint cannot claim a per-folder ignore it did not read")

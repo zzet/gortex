@@ -110,7 +110,8 @@ func (idx *Indexer) HasDisallowedTransform(relPath, graphPath string) bool {
 // IsFlatExcluded reports whether relPath under root matches the indexer's flat
 // exclusion rules (strictly lexical: never probes disk).
 func (idx *Indexer) IsFlatExcluded(root, relPath string) bool {
-	return idx.SourceSearchPolicyExcludes(root, relPath, nil)
+	abs, ok := absWithinRoot(root, relPath)
+	return ok && idx != nil && (pathExclusionRules{flat: idx.excludeMatcher()}).match(abs, root, false)
 }
 
 // CoordinateSafeContentIdentity returns the persisted (ContentHash, Size) for

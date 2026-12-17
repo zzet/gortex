@@ -21,6 +21,16 @@ type sourceTextUsage struct {
 	partial bool
 }
 
+// beginScan counts eligible text files and reports whether there are lines
+// to search. Empty files are complete negatives, not a synthetic blank line.
+func (u *sourceTextUsage) beginScan(source []byte) bool {
+	if trigram.IsBinary(source) {
+		return false
+	}
+	u.scanned++
+	return len(source) != 0
+}
+
 func (u sourceTextUsage) nextReadLimit() (int64, error) {
 	if u.files >= sourceSearchMaxFiles {
 		return 0, fmt.Errorf("%w: admitted file bound", indexer.ErrSourceSearchBudget)
@@ -121,10 +131,9 @@ func (s *Server) scanSourceSearchText(ctx context.Context, idx *indexer.Indexer,
 		usage.partial = true
 		return nil, nil
 	}
-	if len(source) == 0 || trigram.IsBinary(source) {
+	if !usage.beginScan(source) {
 		return nil, nil
 	}
-	usage.scanned++
 	lang := s.detectLanguageForContent(abs, source[:min(512, len(source))])
 	content, _ := s.maybeRedactConfigLeaf(lang, path, false, string(source))
 	return scanSourceLines(ctx, path, content, fileRedaction{}, query, expression, limit)
