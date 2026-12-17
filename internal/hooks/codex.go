@@ -201,7 +201,7 @@ func runCodexBashHardDeny(data []byte, port int) {
 
 func codexBashPreToolResult(input HookInput, port int, mode CodexMode) enrichResult {
 	if mode != CodexModeDeny {
-		return applyMode(input, false, ModeEnrich, enrich(input, port))
+		return ModeEnrich.evaluateToolCall(input, false, port)
 	}
 	result := enrich(input, port)
 	command := fmt.Sprint(input.ToolInput["command"])
