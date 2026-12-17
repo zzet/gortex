@@ -459,11 +459,16 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			// it: warm those stacks again before an edit finds them cold.
 			lifecycle.RewarmEditDeltaStacks()
 		})
-		// Retirement deletes rows; return their pages to the filesystem once
-		// a burst drains, and continue a boot reclamation that hit its cap.
+		// Retirement deletes rows; return their pages to the filesystem once a
+		// burst drains, advance single bounded slices during a pending backlog,
+		// and continue a boot reclamation that hit its cap.
 		retirementWorker.SetHasPendingDrain(compactionGate.pendingReclaim.Load)
+		retirementWorker.SetHasPendingReclaim(compactionGate.pendingSlices.Load)
 		retirementWorker.SetOnDrain(func(ctx context.Context) bool {
 			return runDaemonPostDrainReclaim(ctx, compactionGate, state.graph, logger)
+		})
+		retirementWorker.SetOnPendingReclaim(func(ctx context.Context) bool {
+			return runDaemonPendingReclaim(ctx, compactionGate, state.graph, state.lifecycle, viewBuilds, logger)
 		})
 	}
 	defer retirementWorker.Stop()
