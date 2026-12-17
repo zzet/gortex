@@ -1009,7 +1009,9 @@ The in-graph coverage tools above (`analyze kind=coverage*`, `index_health` lang
 
 ## PR review
 
-A graph-grounded pull-request review surface. The forge-data tools self-serve PR data via the daemon's own forge client (needs `GH_TOKEN` / `GITHUB_TOKEN` in the daemon environment), or accept caller-supplied data to skip the network; all are read-only. The review gate is AST-grounded — the deterministic correctness rulepack runs over the changeset and a graph-grounding pass drops false positives, with an opt-in LLM fold-in. The CLI exposes the same surface as `gortex prs` / `gortex review` ([cli.md](cli.md#pull-request-review)).
+The `pr` tools read PR data using the daemon's `GH_TOKEN`, then `GITHUB_TOKEN`, then (only with `GORTEX_USE_GH_AUTH=1`) its GitHub CLI login. Run `gh auth login` and start or restart the daemon under the same OS account with `gh` on `PATH` or a trusted absolute `GORTEX_GH_PATH`. These are operator settings, not tool arguments. Authorized clients can also use those credentials to post comments through an explicit `publish_review` call (legacy `post_review`). Supply PRs and changed files to avoid GitHub and `gh` lookups; see [authentication and offline inputs](actions/README.md#providing-a-github-token-to-the-daemon).
+
+The review gate is AST-grounded — the deterministic correctness rulepack runs over the changeset and a graph-grounding pass drops false positives, with an opt-in LLM fold-in. The CLI exposes the same surface as `gortex prs` / `gortex review` ([cli.md](cli.md#pull-request-review)).
 
 | Tool | Description |
 |------|-------------|
