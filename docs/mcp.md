@@ -666,8 +666,8 @@ the durable transaction. The server allocates one if omitted and includes it in
 the success or `batch_transaction={...}` deadline response. Supply the ID
 before sending the edit if you need to recover from losing the entire reply.
 
-Clients can opt in with the tool argument `commit_evidence: "v1"` on `edit.batch`
-or `batch_edit`. Check the advertised enum first. Only the original committing
+Clients can request `commit_evidence: "v1"` or `commit_evidence: "v2"` on
+`edit.batch` or `batch_edit`. Check the advertised enum first. Only the original committing
 invocation receives `result._meta["gortex/commit_evidence"]`, even when graph
 publication is pending. **A deadline response carries no evidence**, even if
 the transaction subsequently commits. Previews, failures, rollback, status,
@@ -677,6 +677,8 @@ The envelope shares `version`, `transaction_id`, `disk_status` and, for linked
 worktrees, `checkout_id`, `checkout_incarnation` and `checkout_root` across its
 `files`. Each changed file has its resolved absolute `path`, `before_sha256` and
 `after_sha256` (empty for absence). No source text is returned in evidence.
+`version` echoes the requested version. In v2, optional `graph_status` mirrors
+the response at reply time. It is for display, not proof of the write.
 
 - `replacements` lists actual execution order, one entry per occurrence, including
   `replace_all`. `edit_index` indexes the original request array from zero. `offset`
@@ -691,6 +693,27 @@ worktrees, `checkout_id`, `checkout_incarnation` and `checkout_root` across its
   `replacement_limit` (1,024 occurrences per batch), or `missing_replacements`
   (the write committed but no replacement record was available). Skip these
   files unless you already have both verified images.
+
+For exact matches both versions use the request bytes verbatim. Version 1
+omits replacements for the entire file if any match needed line-ending
+normalization. In v2, each such `edit_file` or `edit_symbol` occurrence has
+an `eol` field. Exact occurrences never have it. To reverse a normalized match:
+
+1. Replace CRLF with LF **once** in both request fragments, preserving lone CRs.
+2. Restore each LF in the old fragment using `eol`: `lf` or `crlf` for a uniform
+   removed span, or `mixed` with `crlf_mask`. Only mixed spans have a mask.
+   Decode it as canonical padded standard Base64, one bit per LF, least
+   significant bit first in each byte. A set bit means CRLF; clear means LF.
+   The byte length is the LF count rounded up to whole bytes (eight LFs per
+   byte). Unused high bits are zero.
+3. Expand each LF in the new fragment to CRLF only if a strict majority of
+   the removed span's line endings were CRLF. Ties use LF. Check these actual
+   bytes against `inserted_bytes` and the file at `offset` before reversing.
+   Different occurrences of `replace_all` can have different lengths.
+
+If the original span cannot be reconstructed or the batch would exceed
+64 KiB of decoded masks, v2 reports `reason: "eol_normalized"` for the whole
+file instead of returning partial evidence.
 
 Query the original checkout with `change` operation `receipt` and
 `options.transaction_id`, or ask for batch status without edits. Neither lookup
