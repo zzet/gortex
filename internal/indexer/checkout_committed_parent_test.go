@@ -1139,6 +1139,55 @@ func TestCommittedParentDeclinesTruncationAndFallbackGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("yield_resumes_the_selected_parent_or_its_primary_fallback", func(t *testing.T) {
+		cfg := config.Default().Index
+		cfg.AffectedByReresolveMax = 4
+		f := newParityFixture(t, symmetricTree(6), cfg)
+		parent, root := f.addCheckout(t, "parent")
+		writeBranch(t, root, 16)
+		builderGit(t, root, "add", "-A")
+		builderGit(t, root, "commit", "-m", "parent")
+		p := parent.reconcile(ctx)
+		if p.Err != nil || !p.CommitBuilt {
+			t.Fatalf("parent reconcile: %+v", p)
+		}
+
+		for _, tc := range []struct {
+			name, path, body string
+			wantBase         int64
+		}{
+			{"borrowed", "leaf.go", "package sym\n\nfunc Leaf() int { return 1 }\n", p.CommitGenerationID},
+			{"fallback", "hub2.go", "package sym\n\nfunc Hub2(x, y int) int { return x + y }\n", f.anchor},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				child, root := f.addCheckout(t, tc.name)
+				writeBranch(t, root, 16)
+				builderWriteFile(t, root, tc.path, tc.body)
+				builderGit(t, root, "add", "-A")
+				builderGit(t, root, "commit", "-m", tc.name)
+
+				yieldCtx, cancel := context.WithCancelCause(ctx)
+				defer cancel(nil)
+				child.builder.commitStageReached = func(_ context.Context, stage commitBuildStage) {
+					if stage == commitStagePassDone {
+						cancel(errBackgroundLaneYield)
+					}
+				}
+				interrupted := child.reconcile(yieldCtx)
+				child.builder.commitStageReached = nil
+				rows := commitGenerationsForCheckout(t, f.catalog, child.checkoutID)
+				if !errors.Is(interrupted.Err, context.Canceled) || len(rows) != 1 ||
+					rows[0].State != store_sqlite.ViewGenerationBuilding || rows[0].BaseGenerationID != tc.wantBase {
+					t.Fatalf("interrupted build = %+v, generations = %+v, want suspended over %d", interrupted, rows, tc.wantBase)
+				}
+				out := child.reconcile(ctx)
+				if out.Err != nil || !out.CommitBuilt || out.CommitGenerationID != rows[0].GenerationID || out.BasePinned != (tc.wantBase != f.anchor) {
+					t.Fatalf("resumed build = %+v, want same generation %d over %d", out, rows[0].GenerationID, tc.wantBase)
+				}
+			})
+		}
+	})
+
 	t.Run("both_plans_truncate_publishes_truthful_incomplete", func(t *testing.T) {
 		cfg := config.Default().Index
 		cfg.AffectedByReresolveMax = 4

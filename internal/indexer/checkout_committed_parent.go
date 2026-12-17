@@ -22,6 +22,24 @@ import (
 // the catalog reference guard permits the borrowed parent to retire too.
 const maxCommittedParentDiffs = 8
 
+// A borrowed plan that truncates falls back to the primary. Retrying the
+// speculative parent first would discard the primary's suspended flight or
+// consume its WAL adoption permission before reaching that fallback again.
+// This only steers selection; the normal resume and publication guards apply.
+func (c *CheckoutCoordinator) pendingPrimaryCommit(primary primaryBase, targetTree string) bool {
+	if c.suspendedDeadline.Load() == 0 && c.walRetryCommitGen == 0 {
+		return false
+	}
+	key := generationIdentityKey(c.commitIdentity(primary, targetTree))
+	if c.walRetryCommitKey == key {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	f := c.suspendedCommit
+	return f != nil && f.base == primary && f.key == key
+}
+
 // Borrowing a sibling's branch is a startup optimization, not a reason to
 // keep undoing that branch after this checkout switches back to main. Only
 // reconsider borrowed parents when this checkout's own committed tree moves;
@@ -36,7 +54,7 @@ func (c *CheckoutCoordinator) preferPrimaryAfterCommitMove(
 	if err != nil || !found || row.TreeOID == targetTree {
 		return false, -1
 	}
-	if primary.treeOID == targetTree {
+	if primary.treeOID == targetTree || c.pendingPrimaryCommit(primary, targetTree) {
 		return true, -1
 	}
 	direct, err := diffTreeChanges(ctx, c.root, primary.treeOID, targetTree)
@@ -62,7 +80,7 @@ func (c *CheckoutCoordinator) chooseCommittedParentWithBudget(
 	ctx context.Context, base primaryBase, targetTree string,
 ) (primaryBase, func(), int, bool) {
 	if base.pinned || base.generationID <= 0 || !validGitOID(base.treeOID) || !validGitOID(targetTree) || base.treeOID == targetTree ||
-		c.releaseRequestedBasePin() == base.generationID {
+		c.releaseRequestedBasePin() == base.generationID || c.pendingPrimaryCommit(base, targetTree) {
 		return base, nil, -1, false
 	}
 	identity := c.commitIdentity(base, targetTree)
