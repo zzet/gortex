@@ -144,6 +144,17 @@ func (idx *Indexer) sourceSearchMatcher(patterns []string) *excludes.Matcher {
 	return idx.sourceSearchCompiled
 }
 
+// SourceSearchPolicyExcludes tests a spelling, not the existence of a file.
+// Use only the selected checkout's flat policy: loading per-directory ignores
+// for a caller-supplied path would probe directories the walk never admitted.
+func (idx *Indexer) SourceSearchPolicyExcludes(root, relPath string, patterns []string) bool {
+	if idx == nil {
+		return false
+	}
+	abs, ok := absWithinRoot(root, relPath)
+	return ok && sourceSearchExcluded(idx.sourceSearchMatcher(patterns), nil, root, abs, false)
+}
+
 // PendingSourceSearchPathFilter applies the source-search exclusion rules to
 // already committed pending paths. Parser/language/extraction limits do not
 // hide their current text when a graph projection was refused. The returned

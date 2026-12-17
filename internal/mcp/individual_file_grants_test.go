@@ -548,6 +548,13 @@ func TestIndividualFileGrantSourceEvidenceExcludesGrants(t *testing.T) {
 	require.True(t, ok, "%v", checkout)
 	require.Equal(t, map[string]any{"verified_per_file": true, "snapshot": false, "files_scanned": float64(1)}, got["grant_evidence"])
 
+	result, err = server.handleSearchText(ctx, makeReq("search_text", map[string]any{"query": "package main", "limit": 1}))
+	require.NoError(t, err)
+	require.False(t, result.IsError, toolResultText(result))
+	got = decodeFileOpsResult(t, result)
+	require.Equal(t, "limit_reached", got["source_evidence"].(map[string]any)["coverage"])
+	require.Equal(t, float64(0), got["grant_evidence"].(map[string]any)["files_scanned"], "grant verification after a full checkout page is not a search")
+
 	configureTestFileGrants(t, server, repo, "notes", nil)
 	result, err = server.handleSearchText(ctx, makeReq("search_text", map[string]any{"query": "granted evidence marker"}))
 	require.NoError(t, err)

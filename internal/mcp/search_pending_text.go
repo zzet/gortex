@@ -171,7 +171,7 @@ func (s *Server) scanPendingTextFilesWithProofs(ctx context.Context, files []pen
 		// Verify every owned file even after the output page fills. A later file's
 		// read refusal must not silently turn into a complete old-corpus answer.
 		if len(matches) < limit {
-			current, err := s.scanSourceSearchText(ctx, file.indexer, file.abs, file.path, raw, query, expression, limit-len(matches))
+			current, err := s.scanSourceSearchText(ctx, file.indexer, file.abs, file.path, raw, query, expression, limit-len(matches), usage)
 			if err != nil {
 				return nil, nil, nil, err
 			}

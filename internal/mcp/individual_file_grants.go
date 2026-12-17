@@ -322,6 +322,7 @@ func (s *Server) grantTextMatches(ctx context.Context, req mcp.CallToolRequest, 
 		if len(matches) >= limit || len(source) == 0 || trigram.IsBinary(source) {
 			continue
 		}
+		usage.scanned++
 		red, _ := grant.redact(s, source, false)
 		body := string(source)
 		rows, err := scanSourceLines(ctx, grant.node.FilePath, body, compareFileRedaction(body, red), query, expression, limit-len(matches))

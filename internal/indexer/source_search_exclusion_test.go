@@ -78,6 +78,9 @@ func TestSourceSearchPreservesIncludesWithExplicitPatterns(t *testing.T) {
 	files, err := idx.CurrentSourceSearchFiles(context.Background(), root, nil, nil, 0, patterns)
 	require.NoError(t, err)
 	require.Equal(t, []string{"main.go", "vendor/keep.go"}, files)
+	require.False(t, idx.SourceSearchPolicyExcludes(root, "vendor/keep.go", patterns), "an explicit include keeps the path eligible")
+	require.True(t, idx.SourceSearchPolicyExcludes(root, "dir/keep.go", patterns), "a blocked negation cannot reopen its excluded parent")
+	require.False(t, idx.SourceSearchPolicyExcludes(root, "vendor/blocked/keep.go", patterns), "a lexical hint cannot claim a per-folder ignore it did not read")
 	for rel, want := range map[string]bool{"vendor/keep.go": true, "vendor/blocked/keep.go": false, "dir/keep.go": false} {
 		require.Equal(t, want, idx.AdmitSourceSearchBuffer(context.Background(), root, filepath.Join(root, rel), []byte("package app\n"), patterns), rel)
 	}
