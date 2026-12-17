@@ -86,7 +86,7 @@ public class OrderService {`+members+`}
 			"the seeded index holds the version-27 read of %s, without a receiver type", file)
 	}
 
-	stale := snapshotJSON(t, map[string]int{"csharp": 27, "go": 12})
+	stale := snapshotJSON(t, map[string]int{"csharp": 27})
 	store.st = graph.RepoIndexState{ExtractorVersions: stale}
 	store.found = true
 	reg.Register(csharp)

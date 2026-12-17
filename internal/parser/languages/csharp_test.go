@@ -277,7 +277,7 @@ func TestCSharpConditionalRecoversSymbolsViaAdaptiveReparse(t *testing.T) {
 	t.Run("mark before raw directive", func(t *testing.T) {
 		mixed := strings.Replace(string(src), "void A() {}", "List<\n\f\nItem> items;\n    public int A() => items.Count;", 1)
 		e := NewCSharpExtractor()
-		native, _, err := e.extractCSharp("R.cs", []byte(strings.ReplaceAll(mixed, "\f", " ")))
+		native, _, err := e.extractCSharpSource("R.cs", []byte(strings.ReplaceAll(mixed, "\f", " ")), true)
 		require.NoError(t, err)
 		got, err := e.Extract("R.cs", []byte(mixed))
 		require.NoError(t, err)

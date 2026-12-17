@@ -514,11 +514,6 @@ func csharpSymbolCount(r *parser.ExtractionResult) int {
 	return n
 }
 
-// extractCSharp extracts one source exactly as it parses.
-func (e *CSharpExtractor) extractCSharp(filePath string, src []byte) (*parser.ExtractionResult, bool, error) {
-	return e.extractCSharpSource(filePath, src, true)
-}
-
 // extractCSharpSource extracts one parse of src. asWritten is false for
 // a marked file's native parse, a directive-blanked parse or a Razor block.
 func (e *CSharpExtractor) extractCSharpSource(filePath string, src []byte, asWritten bool) (*parser.ExtractionResult, bool, error) {

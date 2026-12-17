@@ -117,6 +117,8 @@ const CSharpBlankedDirectiveMark = '\f'
 // csharpUnmarkDirectives replaces a lone form feed on a line of spaces
 // and tabs. Other form feeds belong to the source, including one between
 // # and a directive name, and reach csharpScanText unchanged.
+// A lone form feed line of the source inside a string, comment or type also
+// becomes a space in captured metadata.
 func csharpUnmarkDirectives(src []byte) (out []byte, marked bool) {
 	if bytes.IndexByte(src, CSharpBlankedDirectiveMark) < 0 {
 		return src, false
@@ -229,6 +231,7 @@ type csharpMemberReceivers struct {
 	duplicates map[string]bool
 	decls      map[int]*csharpOwnMembers
 	introduced map[int]map[string]bool
+	heads      map[[2]uint32]*sitter.Node
 }
 
 // indexNodes records, once, which type IDs were declared more than once.
@@ -282,7 +285,7 @@ func (r *csharpMemberReceivers) receiverType(a csharpDeferredAccess) (recvType s
 	}
 	name := csharpCanonBaseIdent(raw)
 	r.indexNodes()
-	member, decl := csharpSiteScope(recv, r.src)
+	member, decl := r.siteScope(recv)
 	if decl == nil || csharpIsExcludedMember(member) {
 		return "", false
 	}
@@ -318,9 +321,9 @@ func csharpEnclosingMember(n *sitter.Node) *sitter.Node {
 	return member
 }
 
-// csharpSiteScope finds the enclosing member and type in one walk.
+// siteScope finds the enclosing member and type in one walk.
 // Pattern operands that cannot read the instance have no such scope.
-func csharpSiteScope(n *sitter.Node, src []byte) (member, decl *sitter.Node) {
+func (r *csharpMemberReceivers) siteScope(n *sitter.Node) (member, decl *sitter.Node) {
 	member = n
 	inMember := true
 	for p := n.Parent(); p != nil && (inMember || decl == nil); p = p.Parent() {
@@ -332,7 +335,7 @@ func csharpSiteScope(n *sitter.Node, src []byte) (member, decl *sitter.Node) {
 				return nil, nil
 			}
 		case "constant_pattern", "relational_pattern":
-			head := csharpPatternHead(p, src)
+			head := r.patternHead(p)
 			if head == nil || (head.StartByte() <= n.StartByte() && n.EndByte() <= head.EndByte()) {
 				return nil, nil
 			}
@@ -346,6 +349,21 @@ func csharpSiteScope(n *sitter.Node, src []byte) (member, decl *sitter.Node) {
 		}
 	}
 	return member, decl
+}
+
+// patternHead shares the leading operand walk across all sites in a pattern,
+// including when a possible designation gives no head.
+func (r *csharpMemberReceivers) patternHead(pattern *sitter.Node) *sitter.Node {
+	key := [2]uint32{pattern.StartByte(), pattern.EndByte()}
+	if head, ok := r.heads[key]; ok {
+		return head
+	}
+	if r.heads == nil {
+		r.heads = make(map[[2]uint32]*sitter.Node)
+	}
+	head := csharpPatternHead(pattern, r.src)
+	r.heads[key] = head
+	return head
 }
 
 // csharpPatternHead excludes the leading constant or type from instance
@@ -565,7 +583,7 @@ func (r *csharpMemberReceivers) introducedInMember(member *sitter.Node, name str
 				}
 				return
 			case "constant_pattern", "relational_pattern":
-				if csharpPatternHead(c, r.src) == nil {
+				if r.patternHead(c) == nil {
 					introduced[csharpUnknownDesignation] = true
 				}
 				return
