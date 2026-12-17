@@ -541,6 +541,19 @@ type Config struct {
 	// identity, and a scheduling choice must not invalidate what was
 	// published under another.
 	ContractAnalysis ContractAnalysisConfig `mapstructure:"contract_analysis" yaml:"contract_analysis,omitempty"`
+	// Contracts holds per-repository contract settings. It is read from
+	// each tracked repository's own .gortex.yaml, through the config
+	// manager, and applies to that repository's contracts only.
+	Contracts ContractsConfig `mapstructure:"contracts" yaml:"contracts,omitempty"`
+}
+
+// ContractsConfig is the `contracts:` block of a repository's .gortex.yaml.
+type ContractsConfig struct {
+	// Ignore lists contract-ID globs whose orphan reports the repository
+	// expects. A matching contract is left out of the orphans of
+	// `contracts check` and `contracts validate`, which report how many
+	// they hid. It never changes extraction, matching or edges.
+	Ignore []string `mapstructure:"ignore" yaml:"ignore,omitempty"`
 }
 
 // ContractAnalysisConfig is the `contract_analysis:` block. It decides when
