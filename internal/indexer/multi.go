@@ -320,8 +320,9 @@ type MultiIndexer struct {
 	semanticMgr *semantic.Manager
 
 	// defaultGroupCollisionWarned holds one entry per colliding repo pair
-	// ("cfgd\x00def\x00ws\x00proj") so the default-group collision warning
-	// is logged once per daemon; bounded by the number of colliding pairs.
+	// ("cfgd\x00cfgdRoot\x00def\x00defRoot\x00ws\x00proj") so the
+	// default-group collision warning is logged once per daemon; bounded by the
+	// number of colliding pairs.
 	defaultGroupCollisionWarned sync.Map
 }
 

@@ -354,7 +354,19 @@ func (mi *MultiIndexer) assignSlugs(self *slugCandidate, roots map[string]string
 // so the override is kept, but a contract with the same ID in both can produce
 // ambiguous contract-bridge IDs.
 func (mi *MultiIndexer) warnDefaultGroupCollisions(cands []*slugCandidate, grants map[string]slugPair) {
-	if mi.logger == nil {
+	// Cheap exits first: this runs on every slug resolution, so the common
+	// case (no operator override, or warnings off) must not allocate.
+	if mi.logger == nil || !mi.logger.Core().Enabled(zap.WarnLevel) {
+		return
+	}
+	hasOverride := false
+	for _, c := range cands {
+		if c.opWS != "" {
+			hasOverride = true
+			break
+		}
+	}
+	if !hasOverride {
 		return
 	}
 	// Index the default group by (workspace, project) so only real collisions
@@ -379,8 +391,11 @@ func (mi *MultiIndexer) warnDefaultGroupCollisions(cands []*slugCandidate, grant
 				continue
 			}
 			// Per daemon (MultiIndexer) lifetime, unbounded by design: the
-			// key set is limited by the number of colliding repo pairs.
-			if _, dup := mi.defaultGroupCollisionWarned.LoadOrStore(cfgd.prefix+"\x00"+def.prefix+"\x00"+g.ws+"\x00"+g.proj, struct{}{}); dup {
+			// key set is limited by the number of colliding repo pairs. The
+			// roots are part of the key so a different repository tracked
+			// later under a reused prefix warns again.
+			key := strings.Join([]string{cfgd.prefix, cfgd.root, def.prefix, def.root, g.ws, g.proj}, "\x00")
+			if _, dup := mi.defaultGroupCollisionWarned.LoadOrStore(key, struct{}{}); dup {
 				continue
 			}
 			mi.logger.Warn("a workspace override puts a configured repository on the same workspace/project IDs as a repository in the default group; they stay separate analysis groups, but contract bridges between them may be ambiguous",

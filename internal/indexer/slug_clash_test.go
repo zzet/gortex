@@ -499,6 +499,18 @@ func TestOverrideOnDefaultGroupIDsWarnsOnce(t *testing.T) {
 		t.Errorf("a configured checkout and its own worktree must not warn, got %d", n)
 	}
 
+	// A different repository tracked later under a reused prefix is a new
+	// collision and warns again; the same root re-resolved does not.
+	retrackDir := t.TempDir()
+	mi.mu.Lock()
+	mi.repos["dgc-default"] = &RepoMetadata{RepoPrefix: "dgc-default", RootPath: retrackDir}
+	mi.mu.Unlock()
+	mi.liveRepoSlugs()
+	mi.liveRepoSlugs()
+	if n := len(logs.FilterMessageSnippet("default group").All()); n != 2 {
+		t.Errorf("a new root under a reused prefix must warn again, once: got %d warnings in total", n)
+	}
+
 	// Distinct IDs: nothing to warn about.
 	core2, logs2 := observer.New(zap.WarnLevel)
 	global2 := fmt.Sprintf("repos:\n  - path: %q\n    name: dgn-configured\n    workspace: dgn-team\n    project: dgn-proj\n", cfgDir)
@@ -507,5 +519,35 @@ func TestOverrideOnDefaultGroupIDsWarnsOnce(t *testing.T) {
 	mi2.liveRepoSlugs()
 	if n := logs2.Len(); n != 0 {
 		t.Errorf("non-colliding configuration must not warn, got %d", n)
+	}
+}
+
+func TestDefaultGroupCollisionCheckExitsEarly(t *testing.T) {
+	cfgDir, defDir := t.TempDir(), t.TempDir()
+	repos := map[string]string{"dge-configured": cfgDir, "dge-default": defDir}
+	colliding := fmt.Sprintf("repos:\n  - path: %q\n    name: dge-configured\n    workspace: dge-default\n    project: dge-default\n", cfgDir)
+
+	// Warnings disabled: nothing is logged or recorded.
+	core, logs := observer.New(zap.ErrorLevel)
+	mi := slugClashMI(t, colliding, repos, nil)
+	mi.logger = zap.New(core)
+	mi.liveRepoSlugs()
+	if n := logs.Len(); n != 0 {
+		t.Errorf("a logger that drops warnings must not log, got %d", n)
+	}
+	recorded := 0
+	mi.defaultGroupCollisionWarned.Range(func(_, _ any) bool { recorded++; return true })
+	if recorded != 0 {
+		t.Errorf("a disabled warning must not be recorded as already logged, got %d entries", recorded)
+	}
+
+	// No operator override on any repository: nothing to compare.
+	core2, logs2 := observer.New(zap.WarnLevel)
+	plain := fmt.Sprintf("repos:\n  - path: %q\n    name: dge-configured\n", cfgDir)
+	mi2 := slugClashMI(t, plain, repos, nil)
+	mi2.logger = zap.New(core2)
+	mi2.liveRepoSlugs()
+	if n := logs2.Len(); n != 0 {
+		t.Errorf("no operator override means no warning, got %d", n)
 	}
 }
