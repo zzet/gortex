@@ -1628,10 +1628,7 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 		return mcp.NewToolResultError("ids is required"), nil
 	}
 
-	ids := strings.Split(idsStr, ",")
-	for i := range ids {
-		ids[i] = strings.TrimSpace(ids[i])
-	}
+	ids := splitSymbolIDField(idsStr)
 
 	depth := req.GetInt("depth", 3)
 
