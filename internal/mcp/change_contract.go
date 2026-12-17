@@ -260,21 +260,38 @@ func (s *Server) lowerEditSource(ctx context.Context, req mcp.CallToolRequest) (
 	for _, r := range step.symbolsRenamed {
 		ids = append(ids, r["from"], r["to"])
 	}
+	// Use the selected checkout's graph keys for both range ownership and
+	// verification, including when an editor supplied an absolute worktree URI.
+	fileEdits, err := s.groupEditByFileCtx(ctx, edit)
+	if err != nil {
+		return nil, err
+	}
+	for i, fe := range fileEdits {
+		if fe.absPath != "" {
+			fileEdits[i].overlayPath = s.resolveOverlayGraphPathForRequest(ctx, fe.overlayPath, fe.absPath)
+		}
+	}
 	// Edited ranges that did not add/remove a symbol still touch their
 	// enclosing symbol — lower the edit's ranges so a body change counts.
-	loweredEdit := s.lowerWorkspaceEditRanges(ctx, edit)
+	loweredEdit := s.lowerWorkspaceEditRanges(ctx, fileEdits)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if len(loweredEdit.saturated) > 0 {
 		return nil, saturatedRangeLoweringError(loweredEdit.saturated)
 	}
-	for _, h := range loweredEdit.hits {
-		ids = append(ids, h.ID)
+	// Only pre-edit declarations have callers. Keep additions and bindings
+	// in the raw inventory, and include changed owners even when the edited
+	// range falls outside the old declaration (e.g. a replacement insertion).
+	impactIDs := step.impactSeeds
+	if len(loweredEdit.hits) > 0 {
+		for _, h := range loweredEdit.hits {
+			impactIDs = append(impactIDs, h.ID)
+		}
+		impactIDs = dedupeStrings(impactIDs)
 	}
-	ids = dedupeStrings(ids)
+	ids = dedupeStrings(append(ids, impactIDs...))
 
-	impactIDs := step.impactIDs(ids)
 	nodes := s.nodesForIDs(ctx, impactIDs)
 	changed := make([]changedSymbolRef, 0, len(nodes)+len(step.bindings))
 	for _, n := range nodes {
@@ -287,9 +304,13 @@ func (s *Server) lowerEditSource(ctx context.Context, req mcp.CallToolRequest) (
 			}
 		}
 	}
-	verificationFiles, verr := s.workspaceEditVerificationFiles(ctx, edit)
+	verificationFiles, verr := s.workspaceEditVerificationFiles(ctx, fileEdits)
 	if verr != nil {
 		return nil, verr
+	}
+	impact := s.analyzeImpactLazy(ctx, impactIDs)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return &prediction{
 		source:            "edit",
@@ -298,7 +319,7 @@ func (s *Server) lowerEditSource(ctx context.Context, req mcp.CallToolRequest) (
 		impactIDs:         impactIDs,
 		nodes:             nodes,
 		step:              &step,
-		impact:            s.analyzeImpactLazy(ctx, impactIDs),
+		impact:            impact,
 		touchedFiles:      step.touchedFiles,
 		verificationFiles: verificationFiles,
 	}, nil
@@ -308,11 +329,7 @@ func (s *Server) lowerEditSource(ctx context.Context, req mcp.CallToolRequest) (
 // owner and one repository-local path. Verification command synthesis consumes
 // only this canonical form, never the caller's absolute, URI, or graph-qualified
 // spelling.
-func (s *Server) workspaceEditVerificationFiles(ctx context.Context, edit lsp.WorkspaceEdit) ([]verificationFile, error) {
-	fileEdits, err := s.groupEditByFile(edit)
-	if err != nil {
-		return nil, err
-	}
+func (s *Server) workspaceEditVerificationFiles(ctx context.Context, fileEdits []simulationFileEdit) ([]verificationFile, error) {
 	files := make([]verificationFile, 0, len(fileEdits))
 	for _, fe := range fileEdits {
 		_, rel, err := s.resolveFilePath(ctx, fe.overlayPath)
@@ -343,21 +360,13 @@ func (s *Server) workspaceEditVerificationFiles(ctx context.Context, edit lsp.Wo
 }
 
 // lowerWorkspaceEditRanges maps each TextEdit's range to its enclosing symbols.
-func (s *Server) lowerWorkspaceEditRanges(ctx context.Context, edit lsp.WorkspaceEdit) loweredRanges {
-	fileEdits, err := s.groupEditByFile(edit)
-	if err != nil {
-		return loweredRanges{}
-	}
+func (s *Server) lowerWorkspaceEditRanges(ctx context.Context, fileEdits []simulationFileEdit) loweredRanges {
 	var specs []rangeSpec
 	for _, fe := range fileEdits {
-		target := fe.absPath
-		if target == "" {
-			target = fe.overlayPath
-		}
 		for _, te := range fe.edits {
 			// LSP positions are 0-based; graph lines are 1-based.
 			specs = append(specs, rangeSpec{
-				File:      target,
+				File:      fe.overlayPath,
 				StartLine: te.Range.Start.Line + 1,
 				EndLine:   te.Range.End.Line + 1,
 			})
