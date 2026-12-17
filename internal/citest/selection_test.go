@@ -41,6 +41,8 @@ func newFixture(t *testing.T) *fixture {
 	f.pkg("internal/mcp", "import \"example.org/fixture/leaf\"\nfunc Value()int{return leaf.Value()}", "TestMCP")
 	f.pkg("internal/indexer", "func Value()int{return 42}", "TestIndexer")
 	f.write("internal/indexer/other_test.go", "package indexer\nimport \"testing\"\nfunc TestOtherIndexer(t *testing.T){}\nfunc TestWatchFixture(t *testing.T){}\n")
+	f.pkg("internal/graph", "func Value() int { return 42 }", "TestGraphAudit")
+	f.pkg("internal/daemon", "func Value() int { return 42 }", "TestLogAudit")
 	f.pkg("internal/graph/store_sqlite", "func Value()int{return 42}", "TestStore")
 	f.git("init", "-q", "-b", "main")
 	f.base = f.commit()
@@ -157,7 +159,7 @@ func TestSelectionReverseImportsTestsRacePlatformsAndReplaceBridge(t *testing.T)
 	original := f.read("go.mod")
 	m := f.plan(head)
 	requireAffected(t, m)
-	want := []string{"consumer", "helperconsumer", "indirect", "internal/mcp", "leaf", "platform", "raceconsumer", "testconsumer"}
+	want := []string{"consumer", "helperconsumer", "indirect", "internal/daemon", "internal/graph", "internal/mcp", "leaf", "platform", "raceconsumer", "testconsumer"}
 	for i := range want {
 		want[i] = "example.org/fixture/" + want[i]
 	}
@@ -182,6 +184,170 @@ func TestSelectionReverseImportsTestsRacePlatformsAndReplaceBridge(t *testing.T)
 		t.Fatalf("module scratch leaked: %v", files)
 	}
 }
+func TestSelectionStopsAtTestImports(t *testing.T) {
+	f := newFixture(t)
+	f.pkg("blank", "func Value() int { return 42 }", "TestBlank")
+	f.write("blank/register_test.go", "package blank\nimport _ \"example.org/fixture/leaf\"\n")
+	f.write("leaf/reciprocal_test.go", "package leaf_test\nimport _ \"example.org/fixture/blank\"\n")
+	f.pkg("windows", "func Value() int { return 42 }", "TestWindows")
+	f.write("windows/only_windows_test.go", "package windows_test\nimport _ \"example.org/fixture/leaf\"\n")
+	// The fixture already covers external, race-only and replacement-module imports.
+	consumers := []string{"blank", "windows", "testconsumer", "raceconsumer", "helperconsumer"}
+	for _, pkg := range consumers {
+		f.pkg(pkg+"client", fmt.Sprintf("import _ %q\nfunc Value() int { return 42 }", "example.org/fixture/"+pkg), "TestClient")
+	}
+	f.pkg("daemonclient", "import _ \"example.org/fixture/internal/daemon\"\nfunc Value() int { return 42 }", "TestDaemonClient")
+	f.pkg("testclient", "func Value() int { return 42 }", "TestClient")
+	f.write("testclient/second_test.go", "package testclient\nimport _ \"example.org/fixture/blank\"\n")
+	f.base = f.commit()
+	m := f.plan(f.change("leaf/value.go"))
+	requireAffected(t, m)
+	for target, names := range m.Packages {
+		for _, pkg := range consumers {
+			owner := "example.org/fixture/" + pkg
+			if !slices.Contains(names, owner) || slices.Contains(names, owner+"client") {
+				t.Errorf("%s: expected %s but not its client: %v", target, owner, names)
+			}
+		}
+		if !slices.Contains(names, "example.org/fixture/internal/graph") || !slices.Contains(names, "example.org/fixture/internal/daemon") || slices.Contains(names, "example.org/fixture/daemonclient") {
+			t.Errorf("%s: source audits must run without propagating: %v", target, names)
+		}
+		if slices.Contains(names, "example.org/fixture/testclient") {
+			t.Errorf("%s: propagated through two test imports: %v", target, names)
+		}
+	}
+}
+
+func TestSelectionProductionPathWinsOverTestPath(t *testing.T) {
+	f := newFixture(t)
+	// testconsumer's external test imports leaf directly. Its library now
+	// reaches leaf by a longer path, through consumer.
+	f.write("testconsumer/bridge.go", "package testconsumer\nimport _ \"example.org/fixture/consumer\"\n")
+	f.pkg("client", "import _ \"example.org/fixture/testconsumer\"\nfunc Value() int { return 42 }", "TestClient")
+	f.commit()
+	g, err := f.planner.Discover(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := Change{"M", []string{"leaf/value.go"}}
+	bridge := Change{"M", []string{"consumer/value.go"}}
+	for _, changes := range [][]Change{{leaf}, {leaf, bridge}, {bridge, leaf}} {
+		selected, err := g.Select(f.root, changes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for target := range g.Census {
+			if !slices.Contains(selected[target], "example.org/fixture/client") {
+				t.Fatalf("%s %v: test import masked production propagation: %v", target, changes, selected[target])
+			}
+		}
+	}
+}
+
+func TestSelectionCLIAuditInputs(t *testing.T) {
+	f := newFixture(t)
+	f.pkg("cmd/gortex", "func Value() int { return 42 }", "TestCLI")
+	f.pkg("internal/agents/agentstest", "func Value() int { return 42 }", "TestHelper")
+	f.pkg("internal/agents/agentstest/nested", "func Value() int { return 42 }", "TestNested")
+	f.pkg("client", "import _ \"example.org/fixture/cmd/gortex\"\nfunc Value() int { return 42 }", "TestClient")
+	f.write("docs/agents.md", "adapter count\n")
+	f.write("docs/skills.md", "other adapters\n")
+	f.write("docs/cli.md", "ordinary guide\n")
+	f.base = f.commit()
+	const cli = "example.org/fixture/cmd/gortex"
+	const helper = "example.org/fixture/internal/agents/agentstest"
+	for _, tc := range []struct {
+		path string
+		want []string
+	}{
+		{"docs/agents.md", []string{cli}},
+		{"docs/skills.md", []string{cli}},
+		{"docs/cli.md", []string{}},
+		{"internal/agents/agentstest/value.go", []string{cli, helper}},
+		{"internal/agents/agentstest/value_test.go", []string{helper}},
+		{"internal/agents/agentstest/nested/value.go", []string{helper + "/nested"}},
+	} {
+		f.git("reset", "--hard", f.base)
+		head := f.change(tc.path)
+		m := f.plan(head)
+		requireAffected(t, m)
+		if tc.path == "docs/agents.md" || tc.path == "docs/skills.md" {
+			// Package eligibility on macOS does not schedule a macOS job.
+			want := []MatrixRow{{"ubuntu-24.04", restCLIBenchPartition}, {"windows-latest", restCLIBenchPartition}}
+			if m.MacOS.Selected || !slices.Equal(m.Matrix.Include, want) {
+				t.Errorf("%s: expected only Linux and Windows CLI jobs, got %+v", tc.path, m)
+			}
+			labelled := f.planWith(head, macOSLabel)
+			requireAffected(t, labelled)
+			want = slices.Insert(want, 1, MatrixRow{"macos-latest", restCLIBenchPartition})
+			if !labelled.MacOS.Selected || !slices.Equal(labelled.Matrix.Include, want) {
+				t.Errorf("%s: ci:macos did not add the macOS CLI job: %+v", tc.path, labelled)
+			}
+		}
+		for _, target := range m.Targets {
+			if got := m.Packages[target.Runner]; !slices.Equal(got, tc.want) || m.EmptyOK != (len(tc.want) == 0) {
+				t.Errorf("%s on %s: got %v, empty=%t, want %v", tc.path, target.Runner, got, m.EmptyOK, tc.want)
+			}
+		}
+	}
+}
+
+func TestSelectionMissingCLIAuditFallsBackToFull(t *testing.T) {
+	f := newFixture(t)
+	f.write("docs/agents.md", "adapter count\n")
+	m := f.plan(f.commit())
+	if m.Mode != "full" || m.EmptyOK || !strings.Contains(m.Reason, "docs/agents.md") {
+		t.Fatalf("missing CLI audit silently skipped: %+v", m)
+	}
+}
+
+func TestSelectionMissingSourceAuditFallsBackToFull(t *testing.T) {
+	for _, pkg := range []string{"internal/graph", "internal/daemon"} {
+		t.Run(pkg, func(t *testing.T) {
+			f := newFixture(t)
+			// Only the Windows census lacks this package, in both build modes.
+			for _, file := range []string{pkg + "/value.go", pkg + "/value_test.go"} {
+				f.write(file, "//go:build !windows\n\n"+f.read(file))
+			}
+			f.base = f.commit()
+			m := f.plan(f.change("leaf/value.go"))
+			if m.Mode != "full" || !m.Deep || m.EmptyOK || len(m.Matrix.Include) != fullRows(t, false) || !strings.Contains(m.Reason, pkg) || !strings.Contains(m.Reason, "windows-latest") {
+				t.Fatalf("missing source audit did not trigger full selection: %+v", m)
+			}
+			// No test boundary is cut for this change, so no audit is required.
+			f.git("reset", "--hard", f.base)
+			requireAffected(t, f.plan(f.change("consumer/value.go")))
+		})
+	}
+}
+
+func TestSelectionSourceAuditsCannotMaskMacOSOnlyPackages(t *testing.T) {
+	f := newFixture(t)
+	f.pkg("cmd/gortex", "func Value() int { return 42 }", "TestCLI")
+	// Linux and Windows have no selected packages and need no audits.
+	for _, pkg := range []string{"internal/graph", "internal/daemon"} {
+		for _, file := range []string{pkg + "/value.go", pkg + "/value_test.go"} {
+			f.write(file, "//go:build arm64\n\n"+f.read(file))
+		}
+	}
+	f.write("arm/value_arm64.go", "package arm\n")
+	f.write("client/value_arm64.go", "package client\n")
+	f.write("client/only_arm64_test.go", "package client\nimport _ \"example.org/fixture/arm\"\n")
+	f.base = f.commit()
+	m := f.plan(f.change("arm/value_arm64.go"))
+	requireAffected(t, m)
+	if !m.MacOS.Selected || !slices.Equal(m.Matrix.Include, []MatrixRow{{"macos-latest", "rest"}}) || !slices.Contains(m.Packages["macos-latest"], "example.org/fixture/client") {
+		t.Fatalf("source audits displaced the only runnable consumer: %+v", m)
+	}
+	f.write("docs/skills.md", "other adapters\n")
+	mixed := f.plan(f.commit())
+	requireAffected(t, mixed)
+	want := []MatrixRow{{"macos-latest", "rest"}, {"macos-latest", restCLIBenchPartition}}
+	if !mixed.MacOS.Selected || !slices.Equal(mixed.Matrix.Include, want) || !slices.Contains(mixed.Packages["macos-latest"], "example.org/fixture/client") {
+		t.Fatalf("CLI audit displaced the only runnable consumer: %+v", mixed)
+	}
+}
+
 func TestSelectionTestOnlyAndAddedPackage(t *testing.T) {
 	f := newFixture(t)
 	m := f.plan(f.change("consumer/value_test.go"))

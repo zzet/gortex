@@ -1,10 +1,29 @@
 # CI test selection
 
-Pull requests normally run every test in each affected Go package, including
-transitive reverse dependencies through ordinary imports, internal test imports,
-and external test imports. A test-only edit still selects its complete package
-and reverse dependents. This is a conservative package trial, not test-name
-selection. Pushes to `main`, the nightly run and manual `workflow_dispatch`
+Pull requests normally run every test in each affected Go package. Selection
+starts with the changed packages, including the owners of changed test files,
+and follows ordinary imports back to all transitive consumers. It also runs
+packages whose internal or external tests import anything in that set.
+
+For example, if B's tests import A and C imports B, changing A runs A and B
+but does not by itself select C. If B also depends on A in production, C runs
+too. When selection stops at a test import, it keeps the repository-wide
+source audits in `internal/graph` and `internal/daemon` on targets with selected
+packages. Those tests check source files directly, not just packages they import.
+If either audit package is missing from a target that needs it, the planner
+requests full testing and names the missing package and target.
+
+Two CLI tests also read files outside their package. Changes to non-test
+`internal/agents/*/*.go` files select `cmd/gortex` for the doctor registration
+check. Changes to `docs/agents.md` or `docs/skills.md` select it for the adapter
+count check, even on docs-only PRs. For either document alone, the default test
+matrix runs `rest-cli-bench` on Linux and Windows. The manifest lists the CLI
+as eligible on macOS too, but only the final matrix schedules jobs; `ci:macos`
+adds the macOS row. These checks do not propagate to further importers.
+On mixed PRs, audits only supplement targets with selected packages
+so a macOS-only change still gets a macOS job.
+
+Pushes to `main`, the nightly run and manual `workflow_dispatch`
 runs use the full cross-platform suite; see [Deep runs](#deep-runs) for the two
 pieces a plain push leaves to the nightly run. Manual runs also retain the
 extended parser stress gate.
@@ -116,9 +135,10 @@ package appears in supported build metadata. Added or modified Markdown under
 `docs/` may be omitted from the Go closure only after qualification: canonical
 paths, ordinary tracked file modes, regular UTF-8 text without symlink ancestors,
 and no embedded, containing-package or nested-module input ownership. Unknown
-ownership remains full. A mixed Go/docs change keeps the same reverse dependency
-closure as the Go changes alone. Verified docs-only changes produce a sealed,
-explicit empty test selection; builds, lint, smoke and security remain enabled.
+ownership remains full. Except for the two adapter-count documents above,
+qualified Markdown adds no packages. Changes only to such documentation
+produce a sealed, explicit empty test selection; builds, lint, smoke and
+security remain enabled.
 
 An added or modified `bench/<package>/README.md` in an audited benchmark
 package (for example, `bench/load`) **selects that package** and its reverse
@@ -159,9 +179,10 @@ selection. The manifest records that tested merge as its head and the verified
 first parent as its comparison base. NUL-delimited Git status records preserve
 unusual path names and rename pairs. It obtains `go list -json` metadata without `-test` for
 Linux amd64, macOS arm64 and Windows amd64, all with cgo enabled. Normal and race
-metadata are conservatively unioned. Traversal includes dependency nodes reached
-through test imports, including local replacement modules that connect two root
-packages. Discovery uses `-mod=readonly` and disposable copies of the module and
+metadata are conservatively unioned. Ordinary dependencies of test helpers,
+including local replacement modules, participate in the production traversal
+before direct test consumers are added. Discovery uses `-mod=readonly` and
+disposable copies of the module and
 checksum files, preserving relative replacements without modifying module inputs.
 It does not compile the dependency grammars for discovery.
 
@@ -294,6 +315,19 @@ or malformed manifests. A fixture also runs the real partition runner in full
 and affected modes and compares the executed tests. Additional fixtures verify
 first-failure evidence, retry scope, cancellation and owned-child cleanup.
 Run these tests with `go test ./internal/citest ./scripts/ci-result`.
+
+### Checking for tests outside the import graph
+
+When changing selection or adding a cross-package check, search Go tests and
+helpers for module-root lookups, tree walks, globs, parent-relative reads and
+source parsing. Trace the paths back to the actual inputs; exclude temporary
+fixtures and distinguish benchmarks from tests run in CI. Compare each input's
+ordinary import closure and direct test consumers with the package that reads
+it. For example, the MCP hook-registration check reads hook sources, but MCP
+already tests against hooks directly. Repository-wide schema, staging-store and
+session-log checks have no such guarantee. Keep unrepresented readers in the
+selection and exercise the missing edge with a failing fixture. A source search
+cannot prove that every dynamic file dependency is covered.
 
 Representative package/job selections on the implementation tree (203 root Go
 packages per target, when the full layout had 12 test jobs) are shown below. These counts describe planned work, not
