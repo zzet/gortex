@@ -27,6 +27,9 @@ func (d paramTypeDecls) record(name *parser.CapturedNode) {
 // or an unqualified identifier seen in the annotation tree.
 func (d paramTypeDecls) bindParams(result *parser.ExtractionResult, imports map[string]string, pkg string) {
 	for _, n := range result.Nodes {
+		if n.Language == "java" && (n.Kind == graph.KindType || n.Kind == graph.KindInterface) && d[n.Name] {
+			n.Meta[graph.MetaFileScopeType] = true
+		}
 		if n.Kind != graph.KindParam {
 			continue
 		}

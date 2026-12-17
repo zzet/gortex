@@ -22,11 +22,17 @@ const (
 	MetaOwnershipStartLine = "ownership_start_line"
 	MetaOwnershipEndLine   = "ownership_end_line"
 
-	// MetaParamTypeRefs maps names in a parameter annotation to same-file
-	// binding evidence. True names a unique file-scope type; false denotes
-	// a shadowing generic or a different qualified binding. A missing name
-	// is inconclusive, not a negative match.
+	// MetaParamTypeRefs maps annotation names to binding evidence. True names
+	// a unique same-file type. False means a shadowing generic, or (for a
+	// qualified name) a different binding from the declaration in this file.
+	// A missing name is inconclusive, not a negative match.
 	MetaParamTypeRefs = "param_type_refs"
+	// MetaParamTypeImport preserves a Go parameter's package import, which
+	// normalization drops from the type name used by typed_as.
+	MetaParamTypeImport = "param_type_import"
+	// MetaFileScopeType distinguishes a unique top-level Java declaration
+	// from nested types whose graph IDs also use the unqualified name.
+	MetaFileScopeType = "file_scope_type"
 )
 
 type NodeKind string
