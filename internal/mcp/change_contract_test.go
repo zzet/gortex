@@ -156,6 +156,25 @@ func TestBuildVerificationCommand(t *testing.T) {
 	}
 }
 
+func TestChangeContractRiskFloorPreservesStrongerEvidence(t *testing.T) {
+	srv := &Server{}
+	for _, tc := range []struct {
+		risk       analysis.RiskLevel
+		lowerBound bool
+		want       string
+	}{
+		{riskUnknown, false, "medium"},
+		{analysis.RiskLow, true, "medium"},
+		{analysis.RiskHigh, true, "high"},
+		{analysis.RiskCritical, true, "high"},
+	} {
+		p := &prediction{impact: &analysis.ImpactResult{Risk: tc.risk, LowerBound: tc.lowerBound}}
+		got := srv.scoreChangeRisk(p)
+		require.Equal(t, tc.want, got.Tier, "risk=%s lower_bound=%v", tc.risk, tc.lowerBound)
+		require.Zero(t, got.Score, "a tier floor is not evidence of more callers")
+	}
+}
+
 func TestChangeContractInferredSignaturesDoNotRaiseRisk(t *testing.T) {
 	srv := &Server{}
 	p := &prediction{source: "symbols", impact: &analysis.ImpactResult{

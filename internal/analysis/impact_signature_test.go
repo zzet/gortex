@@ -268,8 +268,9 @@ func TestAnalyzeImpactInferredDepthAndMembership(t *testing.T) {
 			require.Empty(t, got.TestFiles)
 			require.Empty(t, got.AffectedProcesses)
 			require.Equal(t, []string{"core"}, got.AffectedCommunities)
-			require.True(t, got.CrossRepoImpact)
-			require.Equal(t, got.ByDepth[2], got.ByRepo["consumer"])
+			require.False(t, got.CrossRepoImpact)
+			require.Empty(t, got.ByRepo)
+			require.Equal(t, "consumer", got.ByDepth[2][0].RepoPrefix)
 			for _, seeds := range [][]string{{"root", "request"}, {"request", "root"}} {
 				both := AnalyzeImpact(r, seeds, nil, nil)
 				require.Equal(t, []string{"owner"}, idSet(both.ByDepth[1]))

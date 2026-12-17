@@ -226,20 +226,24 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 
 	result.RefreshSummary()
 
-	// Group affected symbols by RepoPrefix and detect cross-repo impact.
+	// Only structural evidence establishes a crossing. Once established,
+	// group every displayed row, including labeled terminal signatures.
 	repoSet := make(map[string]bool)
-	byRepo := ImpactByRepo(result.ByDepth)
 	for _, id := range symbolIDs {
 		if n := seedNodes[id]; n != nil && n.RepoPrefix != "" {
 			repoSet[n.RepoPrefix] = true
 		}
 	}
-	for repo := range byRepo {
-		repoSet[repo] = true
+	for depth := 1; depth <= 3 && len(repoSet) < 2; depth++ {
+		for _, entry := range result.ScoredAtDepth(depth) {
+			if entry.RepoPrefix != "" {
+				repoSet[entry.RepoPrefix] = true
+			}
+		}
 	}
 	if len(repoSet) > 1 {
 		result.CrossRepoImpact = true
-		result.ByRepo = byRepo
+		result.ByRepo = ImpactByRepo(result.ByDepth)
 	}
 
 	return result

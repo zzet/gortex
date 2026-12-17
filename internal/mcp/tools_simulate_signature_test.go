@@ -161,6 +161,29 @@ func TestChangeContractSignatureOutsideOriginalRanges(t *testing.T) {
 	require.Equal(t, 2, env.Risk.BlastSize)
 	require.Equal(t, []string{"caller_test.go"}, env.Blast["test_files"])
 	require.NotEqual(t, verdictRefuse, env.Verdict)
+
+	// With neither signature text nor ownership, this same edit has no
+	// remaining source of seeds. An unassessed blast is not a low risk.
+	target := *s.graph.GetNode("target.go::Target")
+	target.Meta = nil
+	s.graph.AddNode(&target)
+	require.True(t, s.graph.RemoveEdge("target.go::Target#param:n", target.ID, graph.EdgeParamOf))
+	p = lowerWorkspaceEditPrediction(t, s, edit)
+	require.Empty(t, p.impactIDs)
+	for _, gated := range []bool{false, true} {
+		p.riskGate = gated
+		env = s.assembleEnvelope(t.Context(), p, nil)
+		require.Equal(t, false, env.Blast["assessed"])
+		require.Equal(t, analysis.RiskLevel(riskUnknown), env.Blast["risk"])
+		require.NotContains(t, env.Blast, "total_affected")
+		require.True(t, env.Risk.LowerBound)
+		require.Equal(t, "medium", env.Risk.Tier)
+		if gated {
+			require.Equal(t, verdictRefuse, env.Verdict)
+		} else {
+			require.Equal(t, verdictWarn, env.Verdict)
+		}
+	}
 }
 
 func TestPreviewEditSignatureFreshness(t *testing.T) {

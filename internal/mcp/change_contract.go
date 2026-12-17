@@ -598,7 +598,7 @@ func (s *Server) scoreChangeRisk(p *prediction) changeRisk {
 	switch {
 	case score >= 67 || impactRisk == analysis.RiskHigh || impactRisk == analysis.RiskCritical:
 		tier = "high"
-	case score >= 34 || impactRisk == analysis.RiskMedium:
+	case score >= 34 || impactRisk == analysis.RiskMedium || impactRisk == riskUnknown || lowerBound:
 		tier = "medium"
 	}
 	return changeRisk{Score: score, Tier: tier, PageRank: maxPR, BlastSize: blast, LowerBound: lowerBound}

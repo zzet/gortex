@@ -265,12 +265,7 @@ func diffImpactContext(ctx context.Context, reader graph.Reader, ids []string, c
 
 func (s *Server) analyzeDiffImpact(ctx context.Context, symbolIDs []string) (*analysis.ImpactResult, error) {
 	result := diffImpactContext(ctx, s.readerFor(ctx), symbolIDs, nil, nil)
-	ids := append([]string(nil), symbolIDs...)
-	for depth := 1; depth <= 3; depth++ {
-		for _, entry := range result.ScoredAtDepth(depth) {
-			ids = append(ids, entry.ID)
-		}
-	}
+	ids := impactMembershipIDs(symbolIDs, result)
 	communities, processes, err := s.analysisMembershipsForNodes(ctx, ids)
 	if err != nil {
 		return nil, err

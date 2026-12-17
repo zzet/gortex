@@ -106,11 +106,13 @@ func TestImpactUnverifiedParameterWire(t *testing.T) {
 
 func TestImpactUnverifiedParameterPaging(t *testing.T) {
 	g := parameterImpactGraph()
+	seed := *g.GetNode(parameterImpactType)
+	seed.RepoPrefix = "model"
 	owner := *g.GetNode(parameterImpactOwner)
 	owner.RepoPrefix = "consumer"
 	ordinary := newTestNode("z.go::Use", "Use", graph.KindFunction, "z.go", 1)
 	ordinary.RepoPrefix = "provider"
-	g.AddBatch([]*graph.Node{&owner, ordinary}, []*graph.Edge{
+	g.AddBatch([]*graph.Node{&seed, &owner, ordinary}, []*graph.Edge{
 		{From: ordinary.ID, To: parameterImpactType, Kind: graph.EdgeReferences, Confidence: 1},
 	})
 	srv := reviewFamilyServer(t, g)
