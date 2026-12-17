@@ -131,6 +131,12 @@ can skip product tests, builds, lint and benchmarks. Planning, its policy tests,
 documents (`docs/agents.md` and `docs/skills.md`), empty comparisons and changes
 with `ci:macos` or a full-suite override keep standard checks.
 
+A verified PR changing only ordinary Go files of the standalone `bench/load`
+client keeps full harness tests on Linux and Windows and all lint checks.
+It skips product builds, runtime smoke and unrelated microbenchmarks. See
+[Standalone load client changes](docs/ci-testing.md#standalone-load-client-changes)
+for the eligibility rules. Use `ci:macos` or `ci:full` to request broader checks.
+
 Standard PRs run the following checks
 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
