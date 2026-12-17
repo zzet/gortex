@@ -80,6 +80,7 @@ type mutationWaiter struct {
 	sharedInvocation   *sharedSetInvocation
 	ticket             *MutationTicket
 	tool               bool
+	native             bool
 	done               chan MutationResult
 	publication        *PublicationPhaseRecord
 	schedulingEntered  time.Time
@@ -282,24 +283,22 @@ type Watcher struct {
 	stopAdmissionClosed      func()
 	startFailureBeforeSignal func()
 	// newBackend and startup/retry timing seams let tests drive Start's
-	// readiness wait, retry before fallback, and background promotion
-	// deterministically without multi-second sleeps. Zero/nil in production.
-	newBackend               func(...fswatcher.WatcherOpt) (fswatcher.Watcher, error)
-	newBackendWithReady      func(ready chan struct{}, opts ...fswatcher.WatcherOpt) (fswatcher.Watcher, error)
-	backendReadyTimeout      time.Duration
-	backendReadyAttempts     int
-	backendReadyRetryBackoff time.Duration
-	startupPeerCount         int
-	nativeRetryInitialDelay  time.Duration
-	nativeRetryMaxDelay      time.Duration
-	nativeRetryJitterFn      func(time.Duration) time.Duration
-	nativeRetryHook          func(attempt int, err error)
-	nativePromoteSem         chan struct{}
-	slowWatchMountFn         func(string) bool
-	confirmProbeWritten      func(string)
-	startupBarrierMode       startupBarrierKind
-	beforePromoteCommit      func()
-	afterPromoteCommit       func()
+	// readiness wait and background promotion deterministically without
+	// multi-second sleeps. Zero/nil in production.
+	newBackend              func(...fswatcher.WatcherOpt) (fswatcher.Watcher, error)
+	newBackendWithReady     func(ready chan struct{}, opts ...fswatcher.WatcherOpt) (fswatcher.Watcher, error)
+	backendReadyTimeout     time.Duration
+	pollerHeadSHATimeout    time.Duration
+	nativeRetryInitialDelay time.Duration
+	nativeRetryMaxDelay     time.Duration
+	nativeRetryJitterFn     func(time.Duration) time.Duration
+	nativeRetryHook         func(attempt int, err error)
+	nativePromoteSem        chan struct{}
+	slowWatchMountFn        func(string) bool
+	confirmProbeWritten     func(string)
+	startupBarrierMode      startupBarrierKind
+	beforePromoteCommit     func()
+	afterPromoteCommit      func()
 
 	// Storm-mode state. Guarded by stormMu so the hot per-file
 	// debounce path (mu) doesn't contend with rate-tracking.
@@ -460,28 +459,24 @@ func nextProbeBase(index int) string {
 
 // Startup barrier & background live-watcher promotion defaults.
 const (
-	// defaultStartupBarrierTimeout matches the 5s single-repo startup default
-	// when no override is configured.
+	// defaultStartupBarrierTimeout is the flat 5s initial startup readiness
+	// and ordering-barrier timeout when no override is configured. Initial
+	// Start never exceeds this bound even in large multi-repo installs; slow
+	// repositories fall back to the adaptive poller and use the scaled budget
+	// during background promotion instead.
 	defaultStartupBarrierTimeout = 5 * time.Second
 	// maxAdaptiveStartupBarrierTimeout caps the automatic load-scaled budget
-	// used when starting many repositories concurrently or watching a large tree.
+	// used during background live-watcher promotion.
 	maxAdaptiveStartupBarrierTimeout = 30 * time.Second
-	// adaptivePeerStep adds modest headroom per additional concurrently
-	// starting repository (22 repos -> 15.5s, 32 repos -> 20.5s, cap 30s).
+	// adaptivePeerStep adds modest headroom per additional concurrent
+	// promotion slot allowed by the shared promotion semaphore.
 	adaptivePeerStep = 500 * time.Millisecond
-	// adaptiveFileStep adds bounded headroom for large trees so a single large
-	// monorepo gets modest extra room without saturating the full ceiling.
+	// adaptiveFileStep adds bounded headroom for large trees during background
+	// promotion so a large monorepo gets modest extra room without saturating
+	// the ceiling.
 	adaptiveFileChunkSize = 10_000
 	adaptiveFileStep      = 1 * time.Second
 	maxAdaptiveFileBump   = 10 * time.Second
-	// backendReadyTimeoutDefault preserves the historical constant name as an
-	// alias of defaultStartupBarrierTimeout.
-	backendReadyTimeoutDefault = defaultStartupBarrierTimeout
-	// defaultBackendReadyAttempts controls how many startup attempts share the
-	// startup barrier budget on transient readiness timeout before falling back
-	// to the adaptive poller.
-	defaultBackendReadyAttempts     = 2
-	backendReadyRetryBackoffDefault = 200 * time.Millisecond
 
 	// Background promotion retry backoff after falling back to the poller.
 	defaultNativeRetryInitialDelay = 30 * time.Second
@@ -521,13 +516,13 @@ func startupBarrierTimeout() time.Duration {
 	return defaultStartupBarrierTimeout
 }
 
-// adaptiveStartupBarrierTimeout scales the default startup barrier budget for
-// concurrent multi-repo startup load and large repository trees when no
-// explicit override is configured.
-func adaptiveStartupBarrierTimeout(peerCount, fileCount int) time.Duration {
+// adaptivePromotionBarrierTimeout scales the background live-watcher promotion
+// budget for the promotion concurrency bound (semaphore width) and large
+// repository trees when no explicit override is configured.
+func adaptivePromotionBarrierTimeout(concurrency, fileCount int) time.Duration {
 	d := defaultStartupBarrierTimeout
-	if peerCount > 1 {
-		d += time.Duration(peerCount-1) * adaptivePeerStep
+	if concurrency > 1 {
+		d += time.Duration(concurrency-1) * adaptivePeerStep
 	}
 	if fileCount > 0 {
 		fileBump := time.Duration(fileCount/adaptiveFileChunkSize) * adaptiveFileStep
@@ -545,89 +540,79 @@ func adaptiveStartupBarrierTimeout(peerCount, fileCount int) time.Duration {
 	return d
 }
 
-// splitStartupAttemptBudgets partitions totalBudget across maxAttempts and
-// inter-attempt backoff so retrying a transient readiness timeout stays bounded
-// by totalBudget instead of multiplying worst-case startup latency.
-func splitStartupAttemptBudgets(totalBudget time.Duration, maxAttempts int, customBackoff time.Duration) ([]time.Duration, time.Duration) {
-	if maxAttempts <= 1 || totalBudget <= 0 {
-		return []time.Duration{totalBudget}, 0
+func (w *Watcher) promotionPeerCount() int {
+	if w.nativePromoteSem != nil {
+		if n := cap(w.nativePromoteSem); n > 0 {
+			return n
+		}
 	}
-	gaps := time.Duration(maxAttempts - 1)
-	backoff := backendReadyRetryBackoffDefault
-	if customBackoff > 0 {
-		backoff = customBackoff
-	} else if maxBackoff := totalBudget / (5 * gaps); backoff > maxBackoff {
-		backoff = maxBackoff
-	}
-	if maxBackoff := totalBudget / (2 * gaps); backoff > maxBackoff {
-		backoff = maxBackoff
-	}
-	if backoff < 0 {
-		backoff = 0
-	}
-	work := totalBudget - gaps*backoff
-	if work < time.Duration(maxAttempts) {
-		return []time.Duration{totalBudget}, 0
-	}
-	perAttempt := work / time.Duration(maxAttempts)
-	budgets := make([]time.Duration, maxAttempts)
-	for i := range budgets {
-		budgets[i] = perAttempt
-	}
-	budgets[maxAttempts-1] += work - perAttempt*time.Duration(maxAttempts)
-	return budgets, backoff
+	return 1
 }
 
-func (w *Watcher) setStartupPeerCount(peers int) {
-	w.backendMu.Lock()
-	w.startupPeerCount = peers
-	w.backendMu.Unlock()
-}
-
-func (w *Watcher) adaptiveBarrierBudget() time.Duration {
-	w.backendMu.Lock()
-	peers := w.startupPeerCount
-	w.backendMu.Unlock()
-	fileCount := 0
-	if w.indexer != nil {
-		w.indexer.mtimeMu.RLock()
-		fileCount = len(w.indexer.fileMtimes)
-		w.indexer.mtimeMu.RUnlock()
+func (w *Watcher) trackedFileCount() int {
+	idx := w.currentMutationIndexer()
+	if idx == nil {
+		idx = w.indexer
 	}
-	return adaptiveStartupBarrierTimeout(peers, fileCount)
+	if idx == nil {
+		return 0
+	}
+	idx.mtimeMu.RLock()
+	fileCount := len(idx.fileMtimes)
+	idx.mtimeMu.RUnlock()
+	return fileCount
 }
 
-func (w *Watcher) effectiveBackendReadyTimeout() time.Duration {
+func (w *Watcher) promotionAdaptiveBarrierBudget() time.Duration {
+	return adaptivePromotionBarrierTimeout(w.promotionPeerCount(), w.trackedFileCount())
+}
+
+func (w *Watcher) startupBackendReadyTimeout() time.Duration {
 	if w.backendReadyTimeout > 0 {
 		return w.backendReadyTimeout
 	}
 	if d, ok := startupBarrierTimeoutOverride(); ok {
 		// On Darwin, sub-second env overrides (such as "1ns" in marker-barrier
 		// tests) target the FSEvents ordering marker barrier rather than
-		// FSEventStreamCreate/Start itself; keep the adaptive floor for stream
+		// FSEventStreamCreate/Start itself; keep the 5s floor for stream
 		// creation while honoring all >=1s overrides for both phases.
 		if !w.usesDarwinMarkerBarrier() || d >= time.Second {
 			return d
 		}
 	}
-	return w.adaptiveBarrierBudget()
+	return defaultStartupBarrierTimeout
 }
 
-func (w *Watcher) effectiveMarkerBarrierTimeout() time.Duration {
+func (w *Watcher) startupMarkerBarrierTimeout() time.Duration {
 	if d, ok := startupBarrierTimeoutOverride(); ok {
 		return d
 	}
 	if w.backendReadyTimeout > 0 {
 		return w.backendReadyTimeout
 	}
-	return w.adaptiveBarrierBudget()
+	return defaultStartupBarrierTimeout
 }
 
-func (w *Watcher) effectiveReadyAttempts() int {
-	if w.backendReadyAttempts > 0 {
-		return w.backendReadyAttempts
+func (w *Watcher) promotionBackendReadyTimeout() time.Duration {
+	if w.backendReadyTimeout > 0 {
+		return w.backendReadyTimeout
 	}
-	return defaultBackendReadyAttempts
+	if d, ok := startupBarrierTimeoutOverride(); ok {
+		if !w.usesDarwinMarkerBarrier() || d >= time.Second {
+			return d
+		}
+	}
+	return w.promotionAdaptiveBarrierBudget()
+}
+
+func (w *Watcher) promotionMarkerBarrierTimeout() time.Duration {
+	if d, ok := startupBarrierTimeoutOverride(); ok {
+		return d
+	}
+	if w.backendReadyTimeout > 0 {
+		return w.backendReadyTimeout
+	}
+	return w.promotionAdaptiveBarrierBudget()
 }
 
 func (w *Watcher) usesDarwinMarkerBarrier() bool {
@@ -889,7 +874,6 @@ func (w *Watcher) startNativeAttempt(
 	readyTimeout, barrierTimeout time.Duration,
 	promoting bool,
 ) nativeStartOutcome {
-	attemptDeadline := time.Now().Add(readyTimeout)
 	ready := make(chan struct{})
 	// Own the events/dropped channels so the library never closes them on
 	// teardown. fswatcher's shutdown closes its events channel while its
@@ -1065,7 +1049,7 @@ func (w *Watcher) startNativeAttempt(
 	if w.usesDarwinMarkerBarrier() {
 		initialReplay, err := w.drainInitialReplayFrom(fsw, 150*time.Millisecond)
 		if err == nil {
-			err = w.reconcileInitialReplayThroughMarkersFrom(fsw, absPaths, barrierTimeout, initialReplay)
+			err = w.reconcileInitialReplayThroughMarkersFrom(fsw, absPaths, barrierTimeout, promoting, initialReplay)
 		}
 		if err != nil {
 			if errors.Is(err, errWatcherStopped) {
@@ -1091,17 +1075,9 @@ func (w *Watcher) startNativeAttempt(
 	} else {
 		// On Linux, fswatcher closes its ready channel as soon as the
 		// inotify FD is allocated, and initial watches may still be settling.
-		// Probe each path with a sentinel file within the attempt's remaining
-		// budget and wait for the resulting event before accepting the backend.
-		confirmBudget := time.Until(attemptDeadline)
-		if confirmBudget <= 0 {
-			out.abort()
-			return nativeStartOutcome{
-				kind: nativeStartTimedOut,
-				err:  fmt.Errorf("watcher: backend did not become ready within %s", readyTimeout),
-			}
-		}
-		buffered, overflow, err := w.confirmBackendWatchActive(fsw, absPaths, confirmBudget)
+		// Probe each path with a sentinel file using the full confirmation
+		// window (barrierTimeout) before accepting the backend.
+		buffered, overflow, err := w.confirmBackendWatchActive(fsw, absPaths, barrierTimeout)
 		if err != nil {
 			out.abort()
 			if errors.Is(err, errWatcherStopped) {
@@ -1176,69 +1152,33 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 		absPaths = append(absPaths, absPath)
 	}
 
-	readyTimeout := w.effectiveBackendReadyTimeout()
-	barrierTimeout := w.effectiveMarkerBarrierTimeout()
-	maxAttempts := w.effectiveReadyAttempts()
-	attemptBudgets, retryBackoff := splitStartupAttemptBudgets(readyTimeout, maxAttempts, w.backendReadyRetryBackoff)
-
-	var out nativeStartOutcome
-	for attemptIdx, attemptBudget := range attemptBudgets {
-		attempt := attemptIdx + 1
-		out = w.startNativeAttempt(absPaths, attemptBudget, barrierTimeout, false)
-		switch out.kind {
-		case nativeStartOK:
-			goto accepted
-		case nativeStartStopped:
-			return out.err
-		case nativeStartHardErr:
-			return out.err
-		case nativeStartExhausted:
-			// Watch / FD exhaustion is not a hard failure: keep Start succeeding,
-			// log a one-time operator warning, fall back to the adaptive poller,
-			// and periodically retry live watching in the background.
-			w.noteWatchDegraded(out.err)
-			w.enterPollerFallback(absPaths, true, "")
-			return nil
-		case nativeStartTimedOut:
-			if attempt < len(attemptBudgets) {
-				if w.logger != nil {
-					w.logger.Warn("watcher: backend did not become ready in time — retrying startup before poller fallback",
-						zap.Int("attempt", attempt),
-						zap.Int("max_attempts", len(attemptBudgets)),
-						zap.Duration("attempt_timeout", attemptBudget),
-						zap.Duration("total_budget", readyTimeout),
-						zap.Error(out.err))
-				}
-				if retryBackoff > 0 {
-					t := time.NewTimer(retryBackoff)
-					select {
-					case <-w.done:
-						if !t.Stop() {
-							select {
-							case <-t.C:
-							default:
-							}
-						}
-						return errWatcherStopped
-					case <-t.C:
-					}
-				}
-				continue
-			}
-			// Every startup attempt timed out under load or on an unresponsive
-			// mount. Degrade to the adaptive poller instead of failing Start,
-			// and keep retrying the live watcher in the background so the repo
-			// recovers automatically once load subsides.
-			w.markDegraded(
-				"the native file watcher did not become ready within "+readyTimeout.String()+" — live edits reach the graph only through the adaptive poller (retrying live watcher in background)",
-				"watcher: backend did not become ready in time — falling back to the adaptive poller",
-			)
-			w.enterPollerFallback(absPaths, true, "")
-			return nil
-		}
+	readyTimeout := w.startupBackendReadyTimeout()
+	barrierTimeout := w.startupMarkerBarrierTimeout()
+	out := w.startNativeAttempt(absPaths, readyTimeout, barrierTimeout, false)
+	switch out.kind {
+	case nativeStartOK:
+	case nativeStartStopped, nativeStartHardErr:
+		return out.err
+	case nativeStartExhausted:
+		// Watch / FD exhaustion is not a hard failure: keep Start succeeding,
+		// log a one-time operator warning, fall back to the adaptive poller,
+		// and periodically retry live watching in the background.
+		w.noteWatchDegraded(out.err)
+		w.enterPollerFallback(absPaths, true, "")
+		return nil
+	case nativeStartTimedOut:
+		// Startup timed out under load or on an unresponsive mount. Degrade to
+		// the adaptive poller within the flat startup bound instead of failing
+		// Start, and retry promoting to the live watcher in the background with
+		// the scaled promotion budget once load subsides.
+		w.markDegraded(
+			"the native file watcher did not become ready within "+readyTimeout.String()+" — live edits reach the graph only through the adaptive poller (retrying live watcher in background)",
+			"watcher: backend did not become ready in time — falling back to the adaptive poller",
+		)
+		w.enterPollerFallback(absPaths, true, "")
+		return nil
 	}
 
-accepted:
 	if out.partialCoverage {
 		w.noteWatchDegraded(syscall.ENOSPC)
 	} else if out.barrierIncomplete {
@@ -1343,44 +1283,14 @@ func (w *Watcher) enterPollerFallback(absPaths []string, retryable bool, fallbac
 	if discardPoller != nil {
 		discardPoller.Stop()
 	}
+
+	if retryable && len(absPaths) > 0 && w.startNativeRetryLoop(append([]string(nil), absPaths...)) {
+		return
+	}
 	w.publishWatchStatus()
-
-	if retryable && len(absPaths) > 0 {
-		w.startNativeRetryLoop(append([]string(nil), absPaths...))
-	}
 }
 
-func (w *Watcher) startNativeRetryLoop(absPaths []string) {
-	w.backendMu.Lock()
-	if w.retryLoopActive {
-		w.backendMu.Unlock()
-		return
-	}
-	w.mu.Lock()
-	if w.stopping {
-		w.mu.Unlock()
-		w.backendMu.Unlock()
-		return
-	}
-	w.fallbackRetryWG.Add(1)
-	w.mu.Unlock()
-	w.retryLoopActive = true
-	w.backendMu.Unlock()
-
-	go w.runNativeRetryLoop(absPaths)
-}
-
-func (w *Watcher) runNativeRetryLoop(absPaths []string) {
-	defer func() {
-		w.backendMu.Lock()
-		w.retryLoopActive = false
-		w.fallbackRetrying = false
-		w.fallbackNextRetry = time.Time{}
-		w.backendMu.Unlock()
-		w.publishWatchStatus()
-		w.fallbackRetryWG.Done()
-	}()
-
+func (w *Watcher) startNativeRetryLoop(absPaths []string) bool {
 	initialDelay := w.nativeRetryInitialDelay
 	if initialDelay <= 0 {
 		initialDelay = defaultNativeRetryInitialDelay
@@ -1392,20 +1302,64 @@ func (w *Watcher) runNativeRetryLoop(absPaths []string) {
 	if maxDelay < initialDelay {
 		maxDelay = initialDelay
 	}
+	firstWait := w.applyNativeRetryJitter(initialDelay)
+	if firstWait <= 0 {
+		firstWait = initialDelay
+	}
+	firstNextAt := time.Now().Add(firstWait)
+
+	w.backendMu.Lock()
+	if w.retryLoopActive {
+		w.backendMu.Unlock()
+		return false
+	}
+	w.mu.Lock()
+	if w.stopping {
+		w.mu.Unlock()
+		w.backendMu.Unlock()
+		return false
+	}
+	w.fallbackRetryWG.Add(1)
+	w.mu.Unlock()
+	w.retryLoopActive = true
+	w.fallbackRetrying = true
+	w.fallbackNextRetry = firstNextAt
+	w.backendMu.Unlock()
+
+	w.publishWatchStatus()
+	go w.runNativeRetryLoop(absPaths, initialDelay, maxDelay, firstWait)
+	return true
+}
+
+func (w *Watcher) runNativeRetryLoop(absPaths []string, initialDelay, maxDelay, firstWait time.Duration) {
+	defer func() {
+		w.backendMu.Lock()
+		w.retryLoopActive = false
+		w.fallbackRetrying = false
+		w.fallbackNextRetry = time.Time{}
+		w.backendMu.Unlock()
+		w.publishWatchStatus()
+		w.fallbackRetryWG.Done()
+	}()
 
 	delay := initialDelay
 	attempt := 0
 	for {
-		wait := w.applyNativeRetryJitter(delay)
-		if wait <= 0 {
-			wait = delay
+		var wait time.Duration
+		if attempt == 0 {
+			wait = firstWait
+		} else {
+			wait = w.applyNativeRetryJitter(delay)
+			if wait <= 0 {
+				wait = delay
+			}
+			nextAt := time.Now().Add(wait)
+			w.backendMu.Lock()
+			w.fallbackRetrying = true
+			w.fallbackNextRetry = nextAt
+			w.backendMu.Unlock()
+			w.publishWatchStatus()
 		}
-		nextAt := time.Now().Add(wait)
-		w.backendMu.Lock()
-		w.fallbackRetrying = true
-		w.fallbackNextRetry = nextAt
-		w.backendMu.Unlock()
-		w.publishWatchStatus()
 
 		timer := time.NewTimer(wait)
 		select {
@@ -1464,8 +1418,8 @@ func (w *Watcher) tryPromoteNative(absPaths []string) error {
 		}
 	}
 
-	readyTimeout := w.effectiveBackendReadyTimeout()
-	barrierTimeout := w.effectiveMarkerBarrierTimeout()
+	readyTimeout := w.promotionBackendReadyTimeout()
+	barrierTimeout := w.promotionMarkerBarrierTimeout()
 	out := w.startNativeAttempt(absPaths, readyTimeout, barrierTimeout, true)
 	if out.kind != nativeStartOK {
 		if out.kind == nativeStartStopped {
@@ -1526,12 +1480,15 @@ func (w *Watcher) tryPromoteNative(absPaths []string) error {
 		}
 	}
 
-	out.startupAccepted <- true
-	go w.loop()
 	if stopPoller != nil {
 		stopPoller.Stop()
 	}
+	// Clear the poller-fallback degraded state BEFORE accepting runtime
+	// watch-error reporting so an immediate failure of the promoted backend
+	// records its own degraded notice instead of being suppressed or cleared.
 	w.clearDegraded()
+	out.startupAccepted <- true
+	go w.loop()
 	if w.logger != nil {
 		w.logger.Info("watcher: live native file watcher recovered from adaptive poller fallback")
 	}
@@ -1761,13 +1718,14 @@ func (w *Watcher) reconcileInitialReplayThroughMarkers(
 	timeout time.Duration,
 	initialSets ...map[string]fswatcher.WatchEvent,
 ) error {
-	return w.reconcileInitialReplayThroughMarkersFrom(w.fsw, roots, timeout, initialSets...)
+	return w.reconcileInitialReplayThroughMarkersFrom(w.fsw, roots, timeout, false, initialSets...)
 }
 
 func (w *Watcher) reconcileInitialReplayThroughMarkersFrom(
 	fsw fswatcher.Watcher,
 	roots []string,
 	timeout time.Duration,
+	promoting bool,
 	initialSets ...map[string]fswatcher.WatchEvent,
 ) error {
 	if fsw == nil || len(roots) == 0 {
@@ -1953,12 +1911,36 @@ func (w *Watcher) reconcileInitialReplayThroughMarkersFrom(
 		return fmt.Errorf("%w: %w", errStartupBarrierIncomplete, err)
 	}
 	w.mu.Lock()
-	idle := len(w.pending) == 0 && len(w.pendingGeneration) == 0
+	var idle bool
+	if promoting {
+		// While promoting from poller fallback, active edits and poller-era
+		// mutations legitimately populate w.pending / w.pendingGeneration via
+		// non-native admission paths. Exclude them so active editing cannot
+		// starve Darwin promotion while still rejecting any native leftovers.
+		idle = !w.hasQueuedNativeMutationsLocked()
+	} else {
+		idle = len(w.pending) == 0 && len(w.pendingGeneration) == 0
+	}
 	w.mu.Unlock()
 	if !idle {
 		return fmt.Errorf("%w: left queued mutations", errStartupBarrierIncomplete)
 	}
 	return nil
+}
+
+func (w *Watcher) hasQueuedNativeMutationsLocked() bool {
+	for path := range w.pending {
+		gen := w.pendingGeneration[path]
+		if gen != 0 && w.mutationWaiters[path][gen].native {
+			return true
+		}
+	}
+	for path, gen := range w.pendingGeneration {
+		if gen != 0 && w.mutationWaiters[path][gen].native {
+			return true
+		}
+	}
+	return false
 }
 
 // describeOutstandingRoots renders the marker directories whose handshake never
@@ -3205,7 +3187,7 @@ func (w *Watcher) scheduleMutationEnteredEvent(path string, kind ChangeKind, rec
 		}
 		w.observedMutationGeneration[path] = generation
 	}
-	w.mutationWaiters[path][generation] = mutationWaiter{done: done, ticket: ticket, publication: ticket.PublicationRecord, schedulingEntered: entered, backgroundEligible: backgroundEligible, tool: tool}
+	w.mutationWaiters[path][generation] = mutationWaiter{done: done, ticket: ticket, publication: ticket.PublicationRecord, schedulingEntered: entered, backgroundEligible: backgroundEligible, tool: tool, native: native}
 	delay := time.Duration(w.config.DebounceMs) * time.Millisecond
 	if tool {
 		delay = 0
@@ -3775,7 +3757,7 @@ func (w *Watcher) recordInStormEvent(path string, kind ChangeKind, native bool) 
 		}
 		done := make(chan MutationResult, 1)
 		ticket := newMutationTierTicket(path, generation, done)
-		w.mutationWaiters[path][generation] = mutationWaiter{done: done, ticket: ticket}
+		w.mutationWaiters[path][generation] = mutationWaiter{done: done, ticket: ticket, native: native}
 		w.pendingGeneration[path] = generation
 		w.stormGenerations[path] = generation
 	}

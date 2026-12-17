@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -72,143 +73,388 @@ func attachAutoProbeDelivery(w *Watcher, active *atomic.Pointer[controllableBack
 
 func noJitter(d time.Duration) time.Duration { return d }
 
-// TestAdaptiveStartupBarrierTimeoutScaling pins the load-adaptive startup
-// barrier budget, verifies that a single large monorepo does not saturate the
-// ceiling, verifies splitStartupAttemptBudgets stays strictly bounded by
-// totalBudget, and verifies that MultiWatcher.Start counts only actually-
-// starting concurrent peers (not skipped repos).
-func TestAdaptiveStartupBarrierTimeoutScaling(t *testing.T) {
+// TestStartupAndPromotionBarrierTimeoutBudgets pins both halves of the timeout
+// policy:
+//   - Initial Start stays at a flat 5s default regardless of peer count or
+//     repository file count so a degraded repo never extends startup beyond
+//     main's 5s bound.
+//   - Background live-watcher promotion scales by the promotion semaphore width
+//     (2 in MultiWatcher, or custom semaphore capacity, or 1 standalone) plus
+//     bounded large-tree file headroom — never inflating by total startup peer
+//     count (e.g. 22 repos).
+//   - Explicit GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT overrides both startup
+//     and promotion verbatim.
+func TestStartupAndPromotionBarrierTimeoutBudgets(t *testing.T) {
 	assert.Equal(t, 5*time.Second, defaultStartupBarrierTimeout)
-	assert.Equal(t, defaultStartupBarrierTimeout, adaptiveStartupBarrierTimeout(1, 0))
-	assert.Equal(t, defaultStartupBarrierTimeout, adaptiveStartupBarrierTimeout(0, 100))
+	assert.Equal(t, defaultStartupBarrierTimeout, adaptivePromotionBarrierTimeout(1, 0))
+	assert.Equal(t, defaultStartupBarrierTimeout, adaptivePromotionBarrierTimeout(0, 100))
 
-	// A single large monorepo gets modest bounded headroom, never 60s.
-	assert.Equal(t, 10*time.Second, adaptiveStartupBarrierTimeout(1, 50_000))
-	assert.Equal(t, 15*time.Second, adaptiveStartupBarrierTimeout(1, 200_000))
+	// Semaphore width 2 (MultiWatcher default) adds one modest peer step (5.5s).
+	assert.Equal(t, 5500*time.Millisecond, adaptivePromotionBarrierTimeout(defaultWatcherPromoteConcurrency, 0))
+	// Large monorepos get bounded headroom during background promotion, never 60s.
+	assert.Equal(t, 10*time.Second, adaptivePromotionBarrierTimeout(1, 50_000))
+	assert.Equal(t, 10500*time.Millisecond, adaptivePromotionBarrierTimeout(defaultWatcherPromoteConcurrency, 50_000))
+	assert.Equal(t, 15*time.Second, adaptivePromotionBarrierTimeout(1, 200_000))
+	assert.Equal(t, 15500*time.Millisecond, adaptivePromotionBarrierTimeout(defaultWatcherPromoteConcurrency, 200_000))
+	assert.Equal(t, maxAdaptiveStartupBarrierTimeout, adaptivePromotionBarrierTimeout(100, 0))
 
-	// 8, 22, and 32 concurrent repos scale modestly and saturate at 30s.
-	assert.Equal(t, 8500*time.Millisecond, adaptiveStartupBarrierTimeout(8, 0))
-	d22 := adaptiveStartupBarrierTimeout(22, 0)
-	assert.Equal(t, 15500*time.Millisecond, d22)
-	assert.Equal(t, 20500*time.Millisecond, adaptiveStartupBarrierTimeout(32, 0))
-	assert.Equal(t, maxAdaptiveStartupBarrierTimeout, adaptiveStartupBarrierTimeout(100, 0))
-
-	// Explicit env override always wins over adaptive scaling.
+	// Standalone watcher with 50k indexed files:
+	//   - initial Start stays flat 5s,
+	//   - background promotion scales to 10s (concurrency 1 + 5s file bump).
 	idx := newTestIndexer(graph.New())
+	idx.mtimeMu.Lock()
+	for i := range 50_000 {
+		idx.fileMtimes[fmt.Sprintf("f%d.go", i)] = 1
+	}
+	idx.mtimeMu.Unlock()
+
 	w, err := NewWatcher(idx, config.WatchConfig{}, zap.NewNop())
 	require.NoError(t, err)
-	w.setStartupPeerCount(22)
-	assert.Equal(t, d22, w.effectiveBackendReadyTimeout())
+	assert.Equal(t, 5*time.Second, w.startupBackendReadyTimeout(),
+		"initial startup timeout must remain flat 5s even for large trees")
+	assert.Equal(t, 5*time.Second, w.startupMarkerBarrierTimeout(),
+		"initial startup marker barrier timeout must remain flat 5s")
+	assert.Equal(t, 1, w.promotionPeerCount())
+	assert.Equal(t, 10*time.Second, w.promotionBackendReadyTimeout())
+	assert.Equal(t, 10*time.Second, w.promotionMarkerBarrierTimeout())
 
+	// Attached to a MultiWatcher-sized promotion semaphore (cap 2): promotion
+	// uses the semaphore width (2), NOT the number of tracked repos (e.g. 22).
+	w.nativePromoteSem = make(chan struct{}, defaultWatcherPromoteConcurrency)
+	assert.Equal(t, defaultWatcherPromoteConcurrency, w.promotionPeerCount())
+	assert.Equal(t, 5*time.Second, w.startupBackendReadyTimeout())
+	assert.Equal(t, 10500*time.Millisecond, w.promotionBackendReadyTimeout())
+
+	// Custom semaphore capacity is respected dynamically.
+	w.nativePromoteSem = make(chan struct{}, 4)
+	assert.Equal(t, 4, w.promotionPeerCount())
+	assert.Equal(t, 11500*time.Millisecond, w.promotionBackendReadyTimeout())
+
+	// Explicit env override always wins over both flat startup and promotion scaling.
 	t.Setenv("GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT", "42s")
-	assert.Equal(t, 42*time.Second, w.effectiveBackendReadyTimeout())
-	assert.Equal(t, 42*time.Second, w.effectiveMarkerBarrierTimeout())
-
-	// splitStartupAttemptBudgets keeps total wall time equal to totalBudget.
-	for _, tc := range []struct {
-		budget   time.Duration
-		attempts int
-		custom   time.Duration
-	}{
-		{budget: 15500 * time.Millisecond, attempts: 2},
-		{budget: 5 * time.Second, attempts: 2},
-		{budget: 50 * time.Millisecond, attempts: 2},
-		{budget: 2 * time.Second, attempts: 2},
-		{budget: 50 * time.Millisecond, attempts: 1},
-		{budget: 1 * time.Nanosecond, attempts: 2},
-		{budget: 1 * time.Second, attempts: 3, custom: 100 * time.Millisecond},
-	} {
-		budgets, backoff := splitStartupAttemptBudgets(tc.budget, tc.attempts, tc.custom)
-		require.NotEmpty(t, budgets)
-		var total time.Duration
-		for _, b := range budgets {
-			assert.Positive(t, b)
-			total += b
-		}
-		total += time.Duration(len(budgets)-1) * backoff
-		assert.Equal(t, tc.budget, total, "budget=%s attempts=%d", tc.budget, tc.attempts)
-	}
-
-	// MultiWatcher.Start counts only actually-starting concurrent peers.
-	mw, _, repoADir, _ := setupMultiWatcherTest(t)
-	require.NoError(t, os.RemoveAll(repoADir))
-	mw.mu.Lock()
-	wb := mw.watchers["repo-b"]
-	var activeB atomic.Pointer[controllableBackend]
-	attachAutoProbeDelivery(wb, &activeB)
-	wb.newBackendWithReady = func(ready chan struct{}, _ ...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
-		b := newControllableBackend(func(ctx context.Context) error {
-			close(ready)
-			<-ctx.Done()
-			return ctx.Err()
-		})
-		activeB.Store(b)
-		return b, nil
-	}
-	mw.mu.Unlock()
-
-	require.NoError(t, mw.Start())
-	t.Cleanup(func() { _ = mw.Stop() })
-
-	wb.backendMu.Lock()
-	peers := wb.startupPeerCount
-	wb.backendMu.Unlock()
-	assert.Equal(t, 1, peers, "skipped inaccessible repos must not inflate startupPeerCount")
+	assert.Equal(t, 42*time.Second, w.startupBackendReadyTimeout())
+	assert.Equal(t, 42*time.Second, w.startupMarkerBarrierTimeout())
+	assert.Equal(t, 42*time.Second, w.promotionBackendReadyTimeout())
+	assert.Equal(t, 42*time.Second, w.promotionMarkerBarrierTimeout())
 }
 
-// TestWatcherStart_RetriesReadyTimeoutBeforePollerFallback proves in synctest
-// (deterministic, zero real fswatcher flake) that a transient startup readiness
-// timeout retries within the bounded budget before dropping to the poller:
-// attempt 1 times out, attempt 2 becomes ready and comes up live.
-func TestWatcherStart_RetriesReadyTimeoutBeforePollerFallback(t *testing.T) {
-	dir := canonicalTempRoot(t)
-	writeTestFile(t, filepath.Join(dir, "main.go"), "package sample\n\nfunc Initial() {}\n")
+// TestWatcherStart_FullWindowSingleAttemptAcrossPaths proves in synctest that
+// initial Start gives a single full startup attempt (never halving the 5s
+// window) across standalone Watcher.Start, MultiWatcher.Start, and
+// MultiWatcher.AddRepoContext:
+//   - a slow-but-healthy Linux repo taking 3.5s for ready + 2.5s for confirm
+//     (6s total, matching main's 5s+5s window) succeeds on attempt 1 without
+//     false poller fallback;
+//   - a slow-but-healthy Darwin repo taking 4s for ready succeeds on attempt 1.
+func TestWatcherStart_FullWindowSingleAttemptAcrossPaths(t *testing.T) {
+	t.Run("standalone_linux_slow_healthy", func(t *testing.T) {
+		dir := canonicalTempRoot(t)
+		writeTestFile(t, filepath.Join(dir, "main.go"), "package sample\n\nfunc SlowHealthy() {}\n")
+		idx := newTestIndexer(graph.New())
+		idx.SetRootPath(dir)
 
-	g := graph.New()
-	registry := parser.NewRegistry()
-	registry.Register(languages.NewGoExtractor())
-	idx := New(g, registry, config.Default().Index, zap.NewNop())
-	idx.search = search.NewNull()
-	_, err := idx.Index(dir)
-	require.NoError(t, err)
+		synctest.Test(t, func(t *testing.T) {
+			w, err := NewWatcher(idx, config.WatchConfig{Enabled: false, DebounceMs: 10}, zap.NewNop())
+			require.NoError(t, err)
+			w.startupBarrierMode = startupBarrierProbeConfirm
+			w.nativeRetryJitterFn = noJitter
 
-	synctest.Test(t, func(t *testing.T) {
-		w, err := NewWatcher(idx, config.WatchConfig{Enabled: false, DebounceMs: 10}, zap.NewNop())
-		require.NoError(t, err)
-		w.backendReadyTimeout = 500 * time.Millisecond
-
-		var attempts atomic.Int32
-		var active atomic.Pointer[controllableBackend]
-		attachAutoProbeDelivery(w, &active)
-		w.newBackendWithReady = func(ready chan struct{}, _ ...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
-			n := attempts.Add(1)
-			b := newControllableBackend(func(ctx context.Context) error {
-				if n == 2 {
-					close(ready)
+			var attempts atomic.Int32
+			var active atomic.Pointer[controllableBackend]
+			var confirmStart time.Time
+			w.confirmProbeWritten = func(probe string) {
+				if confirmStart.IsZero() {
+					confirmStart = time.Now()
 				}
-				<-ctx.Done()
-				return ctx.Err()
-			})
-			active.Store(b)
-			return b, nil
+				if time.Since(confirmStart) >= 2500*time.Millisecond {
+					if b := active.Load(); b != nil && b.IsRunning() {
+						b.events <- fswatcher.WatchEvent{
+							Path:  probe,
+							Types: []fswatcher.EventType{fswatcher.EventCreate},
+						}
+					}
+				}
+			}
+			w.newBackendWithReady = func(ready chan struct{}, _ ...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
+				attempts.Add(1)
+				b := newControllableBackend(func(ctx context.Context) error {
+					select {
+					case <-time.After(3500 * time.Millisecond):
+						close(ready)
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				})
+				active.Store(b)
+				return b, nil
+			}
+
+			require.NoError(t, w.Start([]string{dir}))
+			t.Cleanup(func() { _ = w.Stop() })
+
+			assert.Equal(t, int32(1), attempts.Load(), "Start must use one full startup attempt without splitting")
+			assert.Equal(t, WatchModeLive, w.WatchStatus().Mode)
+			assert.False(t, w.WatchStatus().PollerFallback)
+			assert.Empty(t, w.DegradedReason())
+			assert.Nil(t, w.poller)
+		})
+	})
+
+	t.Run("standalone_darwin_slow_healthy", func(t *testing.T) {
+		dir := canonicalTempRoot(t)
+		writeTestFile(t, filepath.Join(dir, "main.go"), "package sample\n\nfunc SlowDarwin() {}\n")
+		idx := newTestIndexer(graph.New())
+		idx.SetRootPath(dir)
+
+		synctest.Test(t, func(t *testing.T) {
+			w, err := NewWatcher(idx, config.WatchConfig{Enabled: false, DebounceMs: 10}, zap.NewNop())
+			require.NoError(t, err)
+			w.startupBarrierMode = startupBarrierDarwinMarkers
+			w.nativeRetryJitterFn = noJitter
+
+			var attempts atomic.Int32
+			var active atomic.Pointer[controllableBackend]
+			attachAutoProbeDelivery(w, &active)
+			w.newBackendWithReady = func(ready chan struct{}, _ ...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
+				attempts.Add(1)
+				b := newControllableBackend(func(ctx context.Context) error {
+					select {
+					case <-time.After(4 * time.Second):
+						close(ready)
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				})
+				active.Store(b)
+				return b, nil
+			}
+
+			require.NoError(t, w.Start([]string{dir}))
+			t.Cleanup(func() { _ = w.Stop() })
+
+			assert.Equal(t, int32(1), attempts.Load())
+			assert.Equal(t, WatchModeLive, w.WatchStatus().Mode)
+			assert.Empty(t, w.DegradedReason())
+		})
+	})
+
+	t.Run("multi_watcher_start_and_add_repo_context", func(t *testing.T) {
+		base := canonicalTempRoot(t)
+		repoADir := filepath.Join(base, "repo-a")
+		repoBDir := filepath.Join(base, "repo-b")
+		repoCDir := filepath.Join(base, "repo-c")
+		for _, pair := range []struct{ dir, sym string }{
+			{repoADir, "SymA"},
+			{repoBDir, "SymB"},
+			{repoCDir, "SymC"},
+		} {
+			require.NoError(t, os.MkdirAll(pair.dir, 0o755))
+			writeTestFile(t, filepath.Join(pair.dir, "main.go"), "package p\n\nfunc "+pair.sym+"() {}\n")
 		}
 
-		require.NoError(t, w.Start([]string{dir}))
-		t.Cleanup(func() { _ = w.Stop() })
+		g := graph.New()
+		reg := parser.NewRegistry()
+		reg.Register(languages.NewGoExtractor())
+		cm := newTestConfigManager(t)
+		cm.Global().ReplaceRepos([]config.RepoEntry{
+			{Path: repoADir, Name: "repo-a"},
+			{Path: repoBDir, Name: "repo-b"},
+		})
+		mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
+		_, err := mi.IndexAll()
+		require.NoError(t, err)
+		resC, err := mi.TrackRepoCtx(context.Background(), config.RepoEntry{Path: repoCDir, Name: "repo-c"})
+		require.NoError(t, err)
 
-		assert.Equal(t, int32(2), attempts.Load(), "Start must retry after initial readiness timeout")
-		assert.False(t, w.degradedNoFsnotify, "watcher must come up live after retry succeeds")
-		assert.Empty(t, w.DegradedReason(), "recovered startup must not remain degraded")
-		assert.Nil(t, w.poller, "fallback poller must not start when live retry succeeds with Enabled=false")
-		st := w.WatchStatus()
-		assert.Equal(t, WatchModeLive, st.Mode)
-		assert.False(t, st.PollerFallback)
+		synctest.Test(t, func(t *testing.T) {
+			mw, err := NewMultiWatcher(mi, map[string]config.WatchConfig{
+				"repo-a": {Enabled: false, DebounceMs: 10},
+				"repo-b": {Enabled: false, DebounceMs: 10},
+			}, zap.NewNop())
+			require.NoError(t, err)
+
+			wireSlowHealthy := func(w *Watcher, readyDelay time.Duration, attempts *atomic.Int32) {
+				w.startupBarrierMode = startupBarrierProbeConfirm
+				w.nativeRetryJitterFn = noJitter
+				var active atomic.Pointer[controllableBackend]
+				attachAutoProbeDelivery(w, &active)
+				w.newBackendWithReady = func(ready chan struct{}, _ ...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
+					attempts.Add(1)
+					b := newControllableBackend(func(ctx context.Context) error {
+						if readyDelay > 0 {
+							select {
+							case <-time.After(readyDelay):
+							case <-ctx.Done():
+								return ctx.Err()
+							}
+						}
+						close(ready)
+						<-ctx.Done()
+						return ctx.Err()
+					})
+					active.Store(b)
+					return b, nil
+				}
+			}
+
+			var attemptsA, attemptsB, attemptsC atomic.Int32
+			mw.mu.Lock()
+			wireSlowHealthy(mw.watchers["repo-a"], 3500*time.Millisecond, &attemptsA)
+			wireSlowHealthy(mw.watchers["repo-b"], 0, &attemptsB)
+			mw.onWatcherCreated = func(prefix string, w *Watcher) {
+				if prefix == resC.RepoPrefix {
+					wireSlowHealthy(w, 3500*time.Millisecond, &attemptsC)
+				}
+			}
+			mw.mu.Unlock()
+
+			require.NoError(t, mw.Start())
+			t.Cleanup(func() { _ = mw.Stop() })
+
+			require.NoError(t, mw.AddRepoContext(context.Background(), resC.RepoPrefix, config.WatchConfig{Enabled: false, DebounceMs: 10}))
+
+			assert.Equal(t, int32(1), attemptsA.Load())
+			assert.Equal(t, int32(1), attemptsB.Load())
+			assert.Equal(t, int32(1), attemptsC.Load())
+			statuses := mw.RepoWatchStatuses()
+			assert.Equal(t, WatchModeLive, statuses["repo-a"].Mode)
+			assert.Equal(t, WatchModeLive, statuses["repo-b"].Mode)
+			assert.Equal(t, WatchModeLive, statuses[resC.RepoPrefix].Mode)
+			assert.Empty(t, mw.DegradedReason())
+		})
+	})
+}
+
+// TestMultiWatcher_Degraded22RepoStartupStaysWithin5sAndPromotesWithScaledBudget
+// proves in synctest that when 1 of 22 repositories times out at startup:
+//   - MultiWatcher.Start finishes in exactly 5s (never inflating to 15.5s),
+//   - the 21 healthy repos come up live and the slow repo enters poller fallback,
+//   - background promotion uses the semaphore-bounded scaled budget (not 22 peers)
+//     and promotes a large repo requiring > 5s (e.g. 7s with 50k files) back to live.
+func TestMultiWatcher_Degraded22RepoStartupStaysWithin5sAndPromotesWithScaledBudget(t *testing.T) {
+	base := canonicalTempRoot(t)
+	g := graph.New()
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	cm := newTestConfigManager(t)
+
+	const totalRepos = 22
+	entries := make([]config.RepoEntry, totalRepos)
+	configs := make(map[string]config.WatchConfig, totalRepos)
+	for i := range totalRepos {
+		name := fmt.Sprintf("repo-%02d", i)
+		dir := filepath.Join(base, name)
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		writeTestFile(t, filepath.Join(dir, "main.go"), fmt.Sprintf("package p%d\n\nfunc F%d() {}\n", i, i))
+		entries[i] = config.RepoEntry{Path: dir, Name: name}
+		configs[name] = config.WatchConfig{Enabled: false, DebounceMs: 10}
+	}
+	cm.Global().ReplaceRepos(entries)
+	mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
+	_, err := mi.IndexAll()
+	require.NoError(t, err)
+
+	// Give repo-00 50k tracked files so its background promotion budget scales
+	// to 10.5s (concurrency 2 + 5s file bump) while initial startup stays flat 5s.
+	idx0 := mi.GetIndexer("repo-00")
+	require.NotNil(t, idx0)
+	idx0.mtimeMu.Lock()
+	for i := range 50_000 {
+		idx0.fileMtimes[fmt.Sprintf("gen/f%d.go", i)] = 1
+	}
+	idx0.mtimeMu.Unlock()
+
+	synctest.Test(t, func(t *testing.T) {
+		mw, err := NewMultiWatcher(mi, configs, zap.NewNop())
+		require.NoError(t, err)
+
+		promotedCh := make(chan error, 4)
+		var repo0Attempts atomic.Int32
+
+		mw.mu.Lock()
+		for prefix, w := range mw.watchers {
+			w.startupBarrierMode = startupBarrierProbeConfirm
+			w.nativeRetryJitterFn = noJitter
+			p := prefix
+			var active atomic.Pointer[controllableBackend]
+			attachAutoProbeDelivery(w, &active)
+			if p == "repo-00" {
+				w.nativeRetryInitialDelay = 1 * time.Second
+				w.nativeRetryMaxDelay = 2 * time.Second
+				w.nativeRetryHook = func(_ int, err error) { promotedCh <- err }
+				w.reconcileFn = func() {}
+			}
+			w.newBackendWithReady = func(ready chan struct{}, _ ...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
+				attempt := int32(1)
+				if p == "repo-00" {
+					attempt = repo0Attempts.Add(1)
+				}
+				b := newControllableBackend(func(ctx context.Context) error {
+					if p == "repo-00" {
+						// Always needs 7s: exceeds flat 5s startup bound, but
+						// succeeds under the 10.5s scaled promotion budget.
+						_ = attempt
+						select {
+						case <-time.After(7 * time.Second):
+							close(ready)
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					} else {
+						close(ready)
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				})
+				active.Store(b)
+				return b, nil
+			}
+		}
+		w0 := mw.watchers["repo-00"]
+		mw.mu.Unlock()
+
+		// Confirm promotion budget uses semaphore width (2), not 22 startup peers.
+		assert.Equal(t, 5*time.Second, w0.startupBackendReadyTimeout())
+		assert.Equal(t, 10500*time.Millisecond, w0.promotionBackendReadyTimeout())
+
+		startAt := time.Now()
+		require.NoError(t, mw.Start())
+		elapsed := time.Since(startAt)
+		t.Cleanup(func() { _ = mw.Stop() })
+
+		assert.Equal(t, 5*time.Second, elapsed,
+			"degraded startup across 22 repos must stay within main's flat 5s bound")
+		assert.Equal(t, int32(1), repo0Attempts.Load(),
+			"timed-out startup must make 1 full 5s attempt before poller fallback")
+
+		statuses := mw.RepoWatchStatuses()
+		require.Len(t, statuses, totalRepos)
+		assert.Equal(t, WatchModePoller, statuses["repo-00"].Mode)
+		assert.True(t, statuses["repo-00"].PollerFallback)
+		assert.True(t, statuses["repo-00"].Retrying)
+		assert.False(t, statuses["repo-00"].NextRetryAt.IsZero())
+		for i := 1; i < totalRepos; i++ {
+			assert.Equal(t, WatchModeLive, statuses[fmt.Sprintf("repo-%02d", i)].Mode)
+		}
+
+		// Background promotion runs with the scaled 10.5s budget -> 7s repo promotes!
+		require.NoError(t, <-promotedCh, "slow 7s repo must promote cleanly under scaled promotion budget")
+		synctest.Wait()
+
+		after := mw.RepoWatchStatuses()
+		assert.Equal(t, WatchModeLive, after["repo-00"].Mode)
+		assert.False(t, after["repo-00"].PollerFallback)
+		assert.Empty(t, mw.DegradedReason())
 	})
 }
 
 // TestWatcherStart_ReadyTimeoutHonorsStartupBarrierEnv proves that
-// GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT governs Start's total readiness budget
-// across attempts (bounded to 2s total, not 2*2s).
+// GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT governs Start's single full readiness
+// budget (bounded to 2s total, not split or multiplied).
 func TestWatcherStart_ReadyTimeoutHonorsStartupBarrierEnv(t *testing.T) {
 	dir := t.TempDir()
 	idx := newTestIndexer(graph.New())
@@ -234,8 +480,8 @@ func TestWatcherStart_ReadyTimeoutHonorsStartupBarrierEnv(t *testing.T) {
 		elapsed := time.Since(startAt)
 		t.Cleanup(func() { _ = w.Stop() })
 
-		assert.Equal(t, int32(2), attempts.Load(), "Start should make 2 attempts within the shared 2s budget")
-		assert.Equal(t, 2*time.Second, elapsed, "total startup wait must stay bounded to the 2s budget, not 2*2s")
+		assert.Equal(t, int32(1), attempts.Load(), "Start should make 1 full 2s attempt without halving the window")
+		assert.Equal(t, 2*time.Second, elapsed, "total startup wait must equal the 2s env budget")
 		reason := w.DegradedReason()
 		assert.Contains(t, reason, "did not become ready within 2s",
 			"GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT must govern the backend readiness timeout")
@@ -275,7 +521,6 @@ func TestWatcherStart_BackgroundRetryPromotesFromPollerToLive(t *testing.T) {
 		var active atomic.Pointer[controllableBackend]
 		attachAutoProbeDelivery(w, &active)
 		w.backendReadyTimeout = 100 * time.Millisecond
-		w.backendReadyAttempts = 1
 		w.nativeRetryInitialDelay = 500 * time.Millisecond
 		w.nativeRetryMaxDelay = 1 * time.Second
 		w.nativeRetryJitterFn = noJitter
@@ -390,7 +635,6 @@ func TestWatcherStart_BackgroundRetryKeepsOptInPollerWhenEnabled(t *testing.T) {
 		var active atomic.Pointer[controllableBackend]
 		attachAutoProbeDelivery(w, &active)
 		w.backendReadyTimeout = 100 * time.Millisecond
-		w.backendReadyAttempts = 1
 		w.nativeRetryInitialDelay = 200 * time.Millisecond
 		w.nativeRetryMaxDelay = 400 * time.Millisecond
 		w.nativeRetryJitterFn = noJitter
@@ -441,7 +685,6 @@ func TestWatcherStart_BackgroundRetryBackoffCapAndStopDuringRetry(t *testing.T) 
 		w, err := NewWatcher(idx, config.WatchConfig{Enabled: false}, zap.NewNop())
 		require.NoError(t, err)
 		w.backendReadyTimeout = 50 * time.Millisecond
-		w.backendReadyAttempts = 1
 		w.nativeRetryJitterFn = noJitter
 		w.newBackend = func(...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
 			return newControllableBackend(func(ctx context.Context) error {
@@ -534,7 +777,6 @@ func TestJitterRetryDelayAndSharedPromotionConcurrency(t *testing.T) {
 		w, err := NewWatcher(idx, config.WatchConfig{Enabled: false}, zap.NewNop())
 		require.NoError(t, err)
 		w.backendReadyTimeout = 5 * time.Second
-		w.backendReadyAttempts = 1
 		w.nativeRetryInitialDelay = 5 * time.Millisecond
 		w.nativeRetryMaxDelay = 50 * time.Millisecond
 		w.nativeRetryJitterFn = noJitter
@@ -605,7 +847,6 @@ func TestWatcherStopInterruptsInFlightPromotionAttempt(t *testing.T) {
 		w, err := NewWatcher(idx, config.WatchConfig{Enabled: false}, zap.NewNop())
 		require.NoError(t, err)
 		w.backendReadyTimeout = 50 * time.Millisecond
-		w.backendReadyAttempts = 1
 		w.nativeRetryInitialDelay = 100 * time.Millisecond
 		w.nativeRetryJitterFn = noJitter
 
@@ -650,7 +891,6 @@ func TestWatcherStopRacingInFlightPromotionCommit(t *testing.T) {
 				w, err := NewWatcher(idx, config.WatchConfig{Enabled: false, DebounceMs: 10}, zap.NewNop())
 				require.NoError(t, err)
 				w.backendReadyTimeout = 50 * time.Millisecond
-				w.backendReadyAttempts = 1
 				w.nativeRetryInitialDelay = 50 * time.Millisecond
 				w.nativeRetryMaxDelay = 100 * time.Millisecond
 				w.nativeRetryJitterFn = noJitter
@@ -714,7 +954,6 @@ func TestWatcherStopRacingInFlightPromotionCommit(t *testing.T) {
 			w, err := NewWatcher(idx, config.WatchConfig{Enabled: false, DebounceMs: 10}, zap.NewNop())
 			require.NoError(t, err)
 			w.backendReadyTimeout = 10 * time.Millisecond
-			w.backendReadyAttempts = 1
 			w.nativeRetryInitialDelay = 2 * time.Millisecond
 			w.nativeRetryMaxDelay = 5 * time.Millisecond
 			w.nativeRetryJitterFn = noJitter
@@ -763,7 +1002,6 @@ func TestWatcherStart_ENOSPCPromotionFullAndPartialCoverage(t *testing.T) {
 			require.NoError(t, err)
 			w.startupBarrierMode = startupBarrierProbeConfirm
 			w.backendReadyTimeout = 200 * time.Millisecond
-			w.backendReadyAttempts = 1
 			w.nativeRetryInitialDelay = 100 * time.Millisecond
 			w.nativeRetryMaxDelay = 200 * time.Millisecond
 			w.nativeRetryJitterFn = noJitter
@@ -898,7 +1136,6 @@ func TestWatcherStart_LinuxProbeNeverDeliveredFallsBackAndRetries(t *testing.T) 
 		require.NoError(t, err)
 		w.startupBarrierMode = startupBarrierProbeConfirm
 		w.backendReadyTimeout = 400 * time.Millisecond
-		w.backendReadyAttempts = 2
 		w.nativeRetryInitialDelay = 200 * time.Millisecond
 		w.nativeRetryMaxDelay = 400 * time.Millisecond
 		w.nativeRetryJitterFn = noJitter
@@ -935,9 +1172,9 @@ func TestWatcherStart_LinuxProbeNeverDeliveredFallsBackAndRetries(t *testing.T) 
 		elapsed := time.Since(startAt)
 		t.Cleanup(func() { _ = w.Stop() })
 
-		assert.Equal(t, int32(2), attempts.Load())
-		assert.LessOrEqual(t, elapsed, 450*time.Millisecond,
-			"Linux ready-but-no-probe timeout must stay bounded to total startup budget")
+		assert.Equal(t, int32(1), attempts.Load())
+		assert.Equal(t, 400*time.Millisecond, elapsed,
+			"Linux ready-but-no-probe timeout must stay bounded to startup budget")
 		st := w.WatchStatus()
 		assert.Equal(t, WatchModePoller, st.Mode)
 		assert.True(t, st.PollerFallback)
@@ -986,7 +1223,6 @@ func TestWatcherConfirmationReplayPreservesEventOrder(t *testing.T) {
 			require.NoError(t, err)
 			w.startupBarrierMode = startupBarrierProbeConfirm
 			w.backendReadyTimeout = 200 * time.Millisecond
-			w.backendReadyAttempts = 1
 			w.nativeRetryInitialDelay = 50 * time.Millisecond
 			w.nativeRetryMaxDelay = 100 * time.Millisecond
 			w.nativeRetryJitterFn = noJitter
@@ -1107,8 +1343,41 @@ func TestWatcherStart_PermanentSlowMountNotFallback(t *testing.T) {
 	assert.True(t, hasPoller, "adaptive poller must run on slow-watch mount")
 }
 
-// TestMultiWatcher_PartialFallbackReportsRecoversAndUntracks verifies with
-// deterministic fake backends that:
+// setupTwoRepoMultiIndexer builds a two-repo MultiIndexer and watch configs
+// outside a synctest bubble so callers can construct MultiWatcher inside
+// synctest.Test and have mw.done and all per-repo w.done belong to the bubble.
+func setupTwoRepoMultiIndexer(t *testing.T) (*MultiIndexer, map[string]config.WatchConfig) {
+	t.Helper()
+	base := canonicalTempRoot(t)
+	repoADir := filepath.Join(base, "repo-a")
+	repoBDir := filepath.Join(base, "repo-b")
+	require.NoError(t, os.MkdirAll(repoADir, 0o755))
+	require.NoError(t, os.MkdirAll(repoBDir, 0o755))
+	writeTestFile(t, filepath.Join(repoADir, "main.go"), "package a\n\nfunc HelloA() {}\n")
+	writeTestFile(t, filepath.Join(repoBDir, "main.go"), "package b\n\nfunc HelloB() {}\n")
+
+	g := graph.New()
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	cm := newTestConfigManager(t)
+	cm.Global().ReplaceRepos([]config.RepoEntry{
+		{Path: repoADir, Name: "repo-a"},
+		{Path: repoBDir, Name: "repo-b"},
+	})
+	mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
+	_, err := mi.IndexAll()
+	require.NoError(t, err)
+
+	configs := map[string]config.WatchConfig{
+		"repo-a": {Enabled: false, DebounceMs: 10},
+		"repo-b": {Enabled: false, DebounceMs: 10},
+	}
+	return mi, configs
+}
+
+// TestMultiWatcher_PartialFallbackReportsRecoversAndUntracks verifies inside
+// synctest (virtual clock + deterministic fake backends, zero wall-clock flake
+// under -race) that:
 //   - RepoWatchStatuses separates poller fallback from live repos,
 //   - OnDegraded pushes recovery ("") only once EVERY degraded repo recovers
 //     (when 2 repos degrade and 1 recovers, it pushes the remaining degraded
@@ -1116,193 +1385,602 @@ func TestWatcherStart_PermanentSlowMountNotFallback(t *testing.T) {
 //   - RemoveRepo during active poller fallback cleans up without disturbing
 //     sibling repos.
 func TestMultiWatcher_PartialFallbackReportsRecoversAndUntracks(t *testing.T) {
-	mw, _, _, _ := setupMultiWatcherTest(t)
+	t.Run("partial_fallback_and_recovery", func(t *testing.T) {
+		mi, configs := setupTwoRepoMultiIndexer(t)
+		synctest.Test(t, func(t *testing.T) {
+			mw, err := NewMultiWatcher(mi, configs, zap.NewNop())
+			require.NoError(t, err)
 
-	var allowRepoA, allowRepoB atomic.Bool
-	var activeA, activeB atomic.Pointer[controllableBackend]
-	mw.mu.Lock()
-	wa := mw.watchers["repo-a"]
-	wb := mw.watchers["repo-b"]
-	for _, pair := range []struct {
-		w      *Watcher
-		allow  *atomic.Bool
-		active *atomic.Pointer[controllableBackend]
-	}{
-		{wa, &allowRepoA, &activeA},
-		{wb, &allowRepoB, &activeB},
-	} {
-		w := pair.w
-		allow := pair.allow
-		active := pair.active
-		w.backendReadyTimeout = 30 * time.Millisecond
-		w.backendReadyAttempts = 1
-		w.nativeRetryInitialDelay = 20 * time.Millisecond
-		w.nativeRetryMaxDelay = 40 * time.Millisecond
-		w.nativeRetryJitterFn = noJitter
-		attachAutoProbeDelivery(w, active)
-		w.newBackendWithReady = func(ready chan struct{}, _ ...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
-			b := newControllableBackend(func(ctx context.Context) error {
-				if allow.Load() {
-					close(ready)
+			var allowRepoA, allowRepoB atomic.Bool
+			var activeA, activeB atomic.Pointer[controllableBackend]
+			retryACh := make(chan error, 8)
+			mw.mu.Lock()
+			for _, pair := range []struct {
+				w      *Watcher
+				allow  *atomic.Bool
+				active *atomic.Pointer[controllableBackend]
+				hook   func(int, error)
+			}{
+				{mw.watchers["repo-a"], &allowRepoA, &activeA, func(_ int, err error) { retryACh <- err }},
+				{mw.watchers["repo-b"], &allowRepoB, &activeB, nil},
+			} {
+				w := pair.w
+				allow := pair.allow
+				active := pair.active
+				w.backendReadyTimeout = 500 * time.Millisecond
+				w.nativeRetryInitialDelay = 1 * time.Second
+				w.nativeRetryMaxDelay = 2 * time.Second
+				w.nativeRetryJitterFn = noJitter
+				w.nativeRetryHook = pair.hook
+				attachAutoProbeDelivery(w, active)
+				w.newBackendWithReady = func(ready chan struct{}, _ ...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
+					b := newControllableBackend(func(ctx context.Context) error {
+						if allow.Load() {
+							close(ready)
+						}
+						<-ctx.Done()
+						return ctx.Err()
+					})
+					active.Store(b)
+					return b, nil
 				}
-				<-ctx.Done()
-				return ctx.Err()
+			}
+			mw.mu.Unlock()
+
+			// Start with repo-a timing out and repo-b live.
+			allowRepoB.Store(true)
+			require.NoError(t, mw.Start())
+			t.Cleanup(func() { _ = mw.Stop() })
+
+			degradedCh := make(chan string, 16)
+			mw.OnDegraded(func(reason string) {
+				degradedCh <- reason
 			})
-			active.Store(b)
-			return b, nil
-		}
-	}
-	mw.mu.Unlock()
 
-	// Start with repo-a failing and repo-b live first.
-	allowRepoB.Store(true)
-	require.NoError(t, mw.Start())
-	t.Cleanup(func() { _ = mw.Stop() })
+			// Registration replays repo-a's startup degradation.
+			require.Contains(t, <-degradedCh, "repo-a")
 
-	degradedCh := make(chan string, 16)
-	mw.OnDegraded(func(reason string) {
-		degradedCh <- reason
-	})
+			statuses := mw.RepoWatchStatuses()
+			require.Len(t, statuses, 2)
+			assert.Equal(t, WatchModePoller, statuses["repo-a"].Mode)
+			assert.True(t, statuses["repo-a"].PollerFallback)
+			assert.True(t, statuses["repo-a"].Retrying)
+			assert.False(t, statuses["repo-a"].NextRetryAt.IsZero())
+			assert.NotEmpty(t, statuses["repo-a"].Reason)
+			assert.Equal(t, WatchModeLive, statuses["repo-b"].Mode)
+			assert.False(t, statuses["repo-b"].PollerFallback)
+			assert.Contains(t, mw.DegradedReason(), "repo-a")
 
-	// Registration replays repo-a's startup degradation.
-	require.NotEmpty(t, <-degradedCh)
+			// Promote repo-a back to live watching -> subscriber receives "" recovery.
+			allowRepoA.Store(true)
+			require.NoError(t, <-retryACh)
+			synctest.Wait()
 
-	statuses := mw.RepoWatchStatuses()
-	require.Len(t, statuses, 2)
-	assert.Equal(t, WatchModePoller, statuses["repo-a"].Mode)
-	assert.True(t, statuses["repo-a"].PollerFallback)
-	assert.NotEmpty(t, statuses["repo-a"].Reason)
-	assert.Equal(t, WatchModeLive, statuses["repo-b"].Mode)
-	assert.False(t, statuses["repo-b"].PollerFallback)
-	assert.Contains(t, mw.DegradedReason(), "repo-a")
+			st := mw.RepoWatchStatuses()
+			assert.Equal(t, WatchModeLive, st["repo-a"].Mode)
+			assert.False(t, st["repo-a"].PollerFallback)
+			assert.Empty(t, mw.DegradedReason())
 
-	// Promote repo-a back to live watching -> subscriber receives "" recovery.
-	allowRepoA.Store(true)
-	require.Eventually(t, func() bool {
-		st := mw.RepoWatchStatuses()
-		return st["repo-a"].Mode == WatchModeLive && !st["repo-a"].PollerFallback && mw.DegradedReason() == ""
-	}, 5*time.Second, 10*time.Millisecond, "repo-a must promote to live and clear MultiWatcher degradation")
-
-	select {
-	case recovered := <-degradedCh:
-		assert.Empty(t, recovered, "MultiWatcher.OnDegraded must push empty string once all repos recover")
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for MultiWatcher.OnDegraded recovery push")
-	}
-
-	// Verify RemoveRepo during active poller fallback + pending retry cleans up.
-	mw2, _, _, _ := setupMultiWatcherTest(t)
-	var activeB2 atomic.Pointer[controllableBackend]
-	mw2.mu.Lock()
-	wa2 := mw2.watchers["repo-a"]
-	wb2 := mw2.watchers["repo-b"]
-	wa2.backendReadyTimeout = 20 * time.Millisecond
-	wa2.backendReadyAttempts = 1
-	wa2.nativeRetryInitialDelay = 10 * time.Second
-	wa2.nativeRetryJitterFn = noJitter
-	wa2.newBackend = func(...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
-		return newControllableBackend(func(ctx context.Context) error {
-			<-ctx.Done()
-			return ctx.Err()
-		}), nil
-	}
-	attachAutoProbeDelivery(wb2, &activeB2)
-	wb2.newBackendWithReady = func(ready chan struct{}, _ ...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
-		b := newControllableBackend(func(ctx context.Context) error {
-			close(ready)
-			<-ctx.Done()
-			return ctx.Err()
+			select {
+			case recovered := <-degradedCh:
+				assert.Empty(t, recovered, "MultiWatcher.OnDegraded must push empty string once all repos recover")
+			default:
+				t.Fatal("expected immediate MultiWatcher.OnDegraded recovery push")
+			}
 		})
-		activeB2.Store(b)
-		return b, nil
-	}
-	mw2.mu.Unlock()
-
-	require.NoError(t, mw2.Start())
-	t.Cleanup(func() { _ = mw2.Stop() })
-	require.True(t, mw2.RepoWatchStatuses()["repo-a"].PollerFallback)
-
-	require.NoError(t, mw2.RemoveRepo("repo-a"))
-	afterRemove := mw2.RepoWatchStatuses()
-	_, exists := afterRemove["repo-a"]
-	assert.False(t, exists, "removed repo must disappear from RepoWatchStatuses")
-	assert.Equal(t, WatchModeLive, afterRemove["repo-b"].Mode)
-
-	// When BOTH repos are degraded and repo-a promotes first, OnDegraded must
-	// keep reporting repo-b's remaining reason (not empty string); only once
-	// repo-b promotes too does it push "".
-	mw3, _, _, _ := setupMultiWatcherTest(t)
-	var allow3A, allow3B atomic.Bool
-	var active3A, active3B atomic.Pointer[controllableBackend]
-	mw3.mu.Lock()
-	for _, pair := range []struct {
-		w      *Watcher
-		allow  *atomic.Bool
-		active *atomic.Pointer[controllableBackend]
-	}{
-		{mw3.watchers["repo-a"], &allow3A, &active3A},
-		{mw3.watchers["repo-b"], &allow3B, &active3B},
-	} {
-		w := pair.w
-		allow := pair.allow
-		active := pair.active
-		w.backendReadyTimeout = 20 * time.Millisecond
-		w.backendReadyAttempts = 1
-		w.nativeRetryInitialDelay = 20 * time.Millisecond
-		w.nativeRetryMaxDelay = 40 * time.Millisecond
-		w.nativeRetryJitterFn = noJitter
-		attachAutoProbeDelivery(w, active)
-		w.newBackendWithReady = func(ready chan struct{}, _ ...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
-			b := newControllableBackend(func(ctx context.Context) error {
-				if allow.Load() {
-					close(ready)
-				}
-				<-ctx.Done()
-				return ctx.Err()
-			})
-			active.Store(b)
-			return b, nil
-		}
-	}
-	mw3.mu.Unlock()
-
-	require.NoError(t, mw3.Start())
-	t.Cleanup(func() { _ = mw3.Stop() })
-
-	var notifMu sync.Mutex
-	var notifs []string
-	mw3.OnDegraded(func(reason string) {
-		notifMu.Lock()
-		notifs = append(notifs, reason)
-		notifMu.Unlock()
 	})
-	notifMu.Lock()
-	notifs = nil
-	notifMu.Unlock()
 
-	allow3A.Store(true)
-	require.Eventually(t, func() bool {
-		return mw3.RepoWatchStatuses()["repo-a"].Mode == WatchModeLive
-	}, 5*time.Second, 10*time.Millisecond)
-	require.Eventually(t, func() bool {
-		notifMu.Lock()
-		defer notifMu.Unlock()
-		return len(notifs) >= 1
-	}, 2*time.Second, 10*time.Millisecond)
-	notifMu.Lock()
-	afterA := append([]string(nil), notifs...)
-	notifMu.Unlock()
-	for _, msg := range afterA {
-		assert.NotEmpty(t, msg, "must not push full recovery while repo-b is still degraded")
-		assert.Contains(t, msg, "repo-b")
+	t.Run("remove_repo_during_poller_fallback", func(t *testing.T) {
+		mi, configs := setupTwoRepoMultiIndexer(t)
+		synctest.Test(t, func(t *testing.T) {
+			mw, err := NewMultiWatcher(mi, configs, zap.NewNop())
+			require.NoError(t, err)
+
+			var activeB atomic.Pointer[controllableBackend]
+			mw.mu.Lock()
+			wa := mw.watchers["repo-a"]
+			wb := mw.watchers["repo-b"]
+			wa.backendReadyTimeout = 200 * time.Millisecond
+			wa.nativeRetryInitialDelay = 10 * time.Second
+			wa.nativeRetryJitterFn = noJitter
+			wa.newBackend = func(...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
+				return newControllableBackend(func(ctx context.Context) error {
+					<-ctx.Done()
+					return ctx.Err()
+				}), nil
+			}
+			attachAutoProbeDelivery(wb, &activeB)
+			wb.newBackendWithReady = func(ready chan struct{}, _ ...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
+				b := newControllableBackend(func(ctx context.Context) error {
+					close(ready)
+					<-ctx.Done()
+					return ctx.Err()
+				})
+				activeB.Store(b)
+				return b, nil
+			}
+			mw.mu.Unlock()
+
+			require.NoError(t, mw.Start())
+			t.Cleanup(func() { _ = mw.Stop() })
+			require.True(t, mw.RepoWatchStatuses()["repo-a"].PollerFallback)
+
+			require.NoError(t, mw.RemoveRepo("repo-a"))
+			afterRemove := mw.RepoWatchStatuses()
+			_, exists := afterRemove["repo-a"]
+			assert.False(t, exists, "removed repo must disappear from RepoWatchStatuses")
+			assert.Equal(t, WatchModeLive, afterRemove["repo-b"].Mode)
+		})
+	})
+
+	t.Run("two_degraded_repos_recover_sequentially", func(t *testing.T) {
+		mi, configs := setupTwoRepoMultiIndexer(t)
+		synctest.Test(t, func(t *testing.T) {
+			mw, err := NewMultiWatcher(mi, configs, zap.NewNop())
+			require.NoError(t, err)
+
+			var allowA, allowB atomic.Bool
+			var activeA, activeB atomic.Pointer[controllableBackend]
+			retryA := make(chan error, 8)
+			retryB := make(chan error, 8)
+			mw.mu.Lock()
+			for _, pair := range []struct {
+				w      *Watcher
+				allow  *atomic.Bool
+				active *atomic.Pointer[controllableBackend]
+				delay  time.Duration
+				ch     chan error
+			}{
+				{mw.watchers["repo-a"], &allowA, &activeA, 1 * time.Second, retryA},
+				{mw.watchers["repo-b"], &allowB, &activeB, 5 * time.Second, retryB},
+			} {
+				w := pair.w
+				allow := pair.allow
+				active := pair.active
+				ch := pair.ch
+				w.backendReadyTimeout = 200 * time.Millisecond
+				w.nativeRetryInitialDelay = pair.delay
+				w.nativeRetryMaxDelay = pair.delay
+				w.nativeRetryJitterFn = noJitter
+				w.nativeRetryHook = func(_ int, err error) { ch <- err }
+				attachAutoProbeDelivery(w, active)
+				w.newBackendWithReady = func(ready chan struct{}, _ ...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
+					b := newControllableBackend(func(ctx context.Context) error {
+						if allow.Load() {
+							close(ready)
+						}
+						<-ctx.Done()
+						return ctx.Err()
+					})
+					active.Store(b)
+					return b, nil
+				}
+			}
+			mw.mu.Unlock()
+
+			require.NoError(t, mw.Start())
+			t.Cleanup(func() { _ = mw.Stop() })
+
+			var notifMu sync.Mutex
+			var notifs []string
+			mw.OnDegraded(func(reason string) {
+				notifMu.Lock()
+				notifs = append(notifs, reason)
+				notifMu.Unlock()
+			})
+			notifMu.Lock()
+			notifs = nil
+			notifMu.Unlock()
+
+			// repo-a promotes at t=1s while repo-b is still on poller fallback.
+			allowA.Store(true)
+			require.NoError(t, <-retryA)
+			synctest.Wait()
+
+			assert.Equal(t, WatchModeLive, mw.RepoWatchStatuses()["repo-a"].Mode)
+			notifMu.Lock()
+			afterA := append([]string(nil), notifs...)
+			notifMu.Unlock()
+			require.NotEmpty(t, afterA)
+			for _, msg := range afterA {
+				assert.NotEmpty(t, msg, "must not push full recovery while repo-b is still degraded")
+				assert.Contains(t, msg, "repo-b")
+			}
+
+			// repo-b promotes at t=5s -> now OnDegraded pushes "".
+			allowB.Store(true)
+			require.NoError(t, <-retryB)
+			synctest.Wait()
+
+			notifMu.Lock()
+			finalNotif := ""
+			if len(notifs) > 0 {
+				finalNotif = notifs[len(notifs)-1]
+			}
+			notifMu.Unlock()
+			assert.Empty(t, finalNotif, "must push empty recovery reason once all degraded repos recover")
+		})
+	})
+}
+
+// TestMultiWatcher_ConcurrentRecoveryAndDegradationNeverClearsReadiness
+// deterministically reproduces and guards the race where repo-a recovers while
+// repo-b degrades concurrently:
+//   - Subtest 1 pauses repo-a inside OnDegraded("") while repo-b calls
+//     markDegraded; serialized aggregate reads guarantee the final pushed
+//     readiness state reflects repo-b's degradation instead of being cleared.
+//   - Subtest 2 runs concurrent recovery/degradation races under -race across
+//     many iterations and asserts the final pushed state always matches the
+//     true degraded state.
+func TestMultiWatcher_ConcurrentRecoveryAndDegradationNeverClearsReadiness(t *testing.T) {
+	t.Run("interleaved_recovery_then_concurrent_degrade", func(t *testing.T) {
+		mi, configs := setupTwoRepoMultiIndexer(t)
+		mw, err := NewMultiWatcher(mi, configs, zap.NewNop())
+		require.NoError(t, err)
+
+		var allowA, allowB atomic.Bool
+		allowB.Store(true)
+		var activeA, activeB atomic.Pointer[controllableBackend]
+		mw.mu.Lock()
+		for _, pair := range []struct {
+			w      *Watcher
+			allow  *atomic.Bool
+			active *atomic.Pointer[controllableBackend]
+		}{
+			{mw.watchers["repo-a"], &allowA, &activeA},
+			{mw.watchers["repo-b"], &allowB, &activeB},
+		} {
+			w := pair.w
+			allow := pair.allow
+			active := pair.active
+			w.startupBarrierMode = startupBarrierProbeConfirm
+			w.backendReadyTimeout = 50 * time.Millisecond
+			w.nativeRetryInitialDelay = 10 * time.Minute
+			w.nativeRetryJitterFn = noJitter
+			attachAutoProbeDelivery(w, active)
+			w.newBackendWithReady = func(ready chan struct{}, _ ...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
+				b := newControllableBackend(func(ctx context.Context) error {
+					if allow.Load() {
+						close(ready)
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				})
+				active.Store(b)
+				return b, nil
+			}
+		}
+		wa := mw.watchers["repo-a"]
+		wb := mw.watchers["repo-b"]
+		mw.mu.Unlock()
+
+		require.NoError(t, mw.Start())
+		t.Cleanup(func() { _ = mw.Stop() })
+
+		var stateMu sync.Mutex
+		pushedDegraded := ""
+		aEnteredClear := make(chan struct{})
+		releaseAClear := make(chan struct{})
+		var pausedOnce sync.Once
+
+		mw.OnDegraded(func(reason string) {
+			if reason == "" {
+				pausedOnce.Do(func() {
+					close(aEnteredClear)
+					<-releaseAClear
+				})
+			}
+			stateMu.Lock()
+			pushedDegraded = reason
+			stateMu.Unlock()
+		})
+
+		aDone := make(chan struct{})
+		go func() {
+			defer close(aDone)
+			wa.clearDegraded()
+		}()
+		<-aEnteredClear
+
+		bDone := make(chan struct{})
+		go func() {
+			defer close(bDone)
+			wb.markDegraded("repo-b backend died", "test log")
+		}()
+		// Wait briefly for B to publish its degraded status snapshot and enter
+		// the callback path before unblocking A's recovery push.
+		require.Eventually(t, func() bool {
+			return mw.RepoWatchStatuses()["repo-b"].Reason != ""
+		}, time.Second, time.Millisecond)
+		close(releaseAClear)
+
+		<-aDone
+		<-bDone
+
+		stateMu.Lock()
+		finalState := pushedDegraded
+		stateMu.Unlock()
+		assert.Contains(t, finalState, "repo-b",
+			"stale recovery callback from repo-a must never leave readiness cleared while repo-b is degraded")
+	})
+
+	t.Run("concurrent_stress", func(t *testing.T) {
+		mi, configs := setupTwoRepoMultiIndexer(t)
+		mw, err := NewMultiWatcher(mi, configs, zap.NewNop())
+		require.NoError(t, err)
+
+		var activeA, activeB atomic.Pointer[controllableBackend]
+		mw.mu.Lock()
+		for _, pair := range []struct {
+			w      *Watcher
+			active *atomic.Pointer[controllableBackend]
+		}{
+			{mw.watchers["repo-a"], &activeA},
+			{mw.watchers["repo-b"], &activeB},
+		} {
+			w := pair.w
+			active := pair.active
+			w.startupBarrierMode = startupBarrierProbeConfirm
+			attachAutoProbeDelivery(w, active)
+			w.newBackendWithReady = func(ready chan struct{}, _ ...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
+				b := newControllableBackend(func(ctx context.Context) error {
+					close(ready)
+					<-ctx.Done()
+					return ctx.Err()
+				})
+				active.Store(b)
+				return b, nil
+			}
+		}
+		wa := mw.watchers["repo-a"]
+		wb := mw.watchers["repo-b"]
+		mw.mu.Unlock()
+
+		require.NoError(t, mw.Start())
+		t.Cleanup(func() { _ = mw.Stop() })
+
+		var stateMu sync.Mutex
+		pushed := ""
+		mw.OnDegraded(func(reason string) {
+			stateMu.Lock()
+			pushed = reason
+			stateMu.Unlock()
+		})
+
+		for i := range 25 {
+			wa.markDegraded(fmt.Sprintf("repo-a degraded %d", i), "test")
+			wb.clearDegraded()
+
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				wa.clearDegraded()
+			}()
+			go func() {
+				defer wg.Done()
+				wb.markDegraded(fmt.Sprintf("repo-b degraded %d", i), "test")
+			}()
+			wg.Wait()
+
+			stateMu.Lock()
+			got := pushed
+			stateMu.Unlock()
+			require.Contains(t, got, "repo-b",
+				"iteration %d: final pushed readiness must report repo-b degradation, got %q", i, got)
+		}
+	})
+}
+
+// TestWatcherPromotion_DarwinSucceedsDuringActiveQueuedMutations proves in
+// synctest (running cross-platform via startupBarrierDarwinMarkers) that active
+// poller-era edits (EnqueueFileMutation, EnqueueToolMutation, and
+// EnqueueFileMutations) in w.pending / w.pendingGeneration do NOT starve Darwin
+// background promotion, while initial Start still enforces the strict idle check.
+func TestWatcherPromotion_DarwinSucceedsDuringActiveQueuedMutations(t *testing.T) {
+	t.Run("promotion_ignores_non_native_pending_mutations", func(t *testing.T) {
+		dir := canonicalTempRoot(t)
+		fileA := filepath.Join(dir, "a.go")
+		fileB := filepath.Join(dir, "b.go")
+		writeTestFile(t, fileA, "package sample\n\nfunc BeforeA() {}\n")
+		writeTestFile(t, fileB, "package sample\n\nfunc BeforeB() {}\n")
+
+		g := graph.New()
+		registry := parser.NewRegistry()
+		registry.Register(languages.NewGoExtractor())
+		idx := New(g, registry, config.Default().Index, zap.NewNop())
+		idx.search = search.NewNull()
+		_, err := idx.Index(dir)
+		require.NoError(t, err)
+
+		synctest.Test(t, func(t *testing.T) {
+			w, err := NewWatcher(idx, config.WatchConfig{Enabled: false, DebounceMs: 250}, zap.NewNop())
+			require.NoError(t, err)
+			w.startupBarrierMode = startupBarrierDarwinMarkers
+			w.backendReadyTimeout = 200 * time.Millisecond
+			w.nativeRetryInitialDelay = 200 * time.Millisecond
+			w.nativeRetryMaxDelay = 400 * time.Millisecond
+			w.nativeRetryJitterFn = noJitter
+
+			var allowLive atomic.Bool
+			var active atomic.Pointer[controllableBackend]
+			var fileTicket, toolTicket *MutationTicket
+			w.initialReplayProbeWritten = func(marker string) {
+				// Actively enqueue non-native edits while the Darwin promotion
+				// barrier is running so w.pending and w.pendingGeneration are
+				// both non-empty when the barrier completes.
+				writeTestFile(t, fileA, "package sample\n\nfunc EditedViaFileMutation() {}\n")
+				var enqErr error
+				fileTicket, enqErr = w.EnqueueFileMutation(context.Background(), fileA)
+				require.NoError(t, enqErr)
+
+				writeTestFile(t, fileB, "package sample\n\nfunc EditedViaToolMutation() {}\n")
+				toolTicket, enqErr = w.EnqueueToolMutation(context.Background(), fileB)
+				require.NoError(t, enqErr)
+
+				if b := active.Load(); b != nil {
+					b.events <- fswatcher.WatchEvent{
+						Path:  marker,
+						Types: []fswatcher.EventType{fswatcher.EventCreate, fswatcher.EventRemove},
+					}
+				}
+			}
+			w.newBackendWithReady = func(ready chan struct{}, _ ...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
+				b := newControllableBackend(func(ctx context.Context) error {
+					if allowLive.Load() {
+						close(ready)
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				})
+				active.Store(b)
+				return b, nil
+			}
+
+			retryCh := make(chan error, 4)
+			w.nativeRetryHook = func(_ int, err error) { retryCh <- err }
+
+			require.NoError(t, w.Start([]string{dir}))
+			t.Cleanup(func() { _ = w.Stop() })
+			require.Equal(t, WatchModePoller, w.WatchStatus().Mode)
+
+			allowLive.Store(true)
+			require.NoError(t, <-retryCh,
+				"Darwin promotion must succeed on attempt 1 even while poller-era edits inhabit w.pending")
+			synctest.Wait()
+
+			assert.Equal(t, WatchModeLive, w.WatchStatus().Mode)
+			assert.False(t, w.WatchStatus().PollerFallback)
+			assert.Empty(t, w.DegradedReason())
+
+			require.NotNil(t, fileTicket)
+			require.NotNil(t, toolTicket)
+			resA := <-fileTicket.Done
+			resB := <-toolTicket.Done
+			require.NoError(t, resA.Err)
+			require.NoError(t, resB.Err)
+			synctest.Wait()
+
+			assert.NotEmpty(t, g.FindNodesByName("EditedViaFileMutation"))
+			assert.NotEmpty(t, g.FindNodesByName("EditedViaToolMutation"))
+		})
+	})
+
+	t.Run("initial_start_still_rejects_queued_mutations", func(t *testing.T) {
+		dir := canonicalTempRoot(t)
+		filePath := filepath.Join(dir, "main.go")
+		writeTestFile(t, filePath, "package sample\n\nfunc Init() {}\n")
+
+		g := graph.New()
+		registry := parser.NewRegistry()
+		registry.Register(languages.NewGoExtractor())
+		idx := New(g, registry, config.Default().Index, zap.NewNop())
+		idx.search = search.NewNull()
+		_, err := idx.Index(dir)
+		require.NoError(t, err)
+
+		w, err := NewWatcher(idx, config.WatchConfig{Enabled: false, DebounceMs: 500}, zap.NewNop())
+		require.NoError(t, err)
+		fake := newStartupBarrierFakeWatcher()
+		w.fsw = fake
+		w.initialReplayProbeWritten = func(marker string) {
+			_, enqErr := w.EnqueueFileMutation(context.Background(), filePath)
+			require.NoError(t, enqErr)
+			fake.events <- fswatcher.WatchEvent{
+				Path:  marker,
+				Types: []fswatcher.EventType{fswatcher.EventCreate},
+			}
+		}
+
+		err = w.reconcileInitialReplayThroughMarkers([]string{dir}, time.Second)
+		require.ErrorIs(t, err, errStartupBarrierIncomplete)
+		require.ErrorContains(t, err, "left queued mutations")
+		w.degradedNoFsnotify = true
+		require.NoError(t, w.Stop())
+	})
+
+	t.Run("promotion_distinguishes_non_native_set_vs_native_mutation", func(t *testing.T) {
+		dir := canonicalTempRoot(t)
+		fileA := filepath.Join(dir, "a.go")
+		fileB := filepath.Join(dir, "b.go")
+		writeTestFile(t, fileA, "package sample\n\nfunc A() {}\n")
+		writeTestFile(t, fileB, "package sample\n\nfunc B() {}\n")
+
+		g := graph.New()
+		registry := parser.NewRegistry()
+		registry.Register(languages.NewGoExtractor())
+		idx := New(g, registry, config.Default().Index, zap.NewNop())
+		idx.search = search.NewNull()
+		_, err := idx.Index(dir)
+		require.NoError(t, err)
+
+		// 1. Multi-file EnqueueFileMutations (non-native storm set) must NOT block promotion.
+		w, err := NewWatcher(idx, config.WatchConfig{Enabled: false, DebounceMs: 500}, zap.NewNop())
+		require.NoError(t, err)
+		fake := newStartupBarrierFakeWatcher()
+		blockStorm := make(chan struct{})
+		w.stormBeforeLock = func() { <-blockStorm }
+		w.initialReplayProbeWritten = func(marker string) {
+			_, enqErr := w.EnqueueFileMutations(context.Background(), []string{fileA, fileB})
+			require.NoError(t, enqErr)
+			fake.events <- fswatcher.WatchEvent{
+				Path:  marker,
+				Types: []fswatcher.EventType{fswatcher.EventCreate},
+			}
+		}
+		err = w.reconcileInitialReplayThroughMarkersFrom(fake, []string{dir}, time.Second, true)
+		require.NoError(t, err, "non-native multi-file EnqueueFileMutations must not block Darwin promotion")
+		close(blockStorm)
+		w.degradedNoFsnotify = true
+		require.NoError(t, w.Stop())
+
+		// 2. Native-originated queued mutation MUST still be caught even during promotion.
+		w2, err := NewWatcher(idx, config.WatchConfig{Enabled: false, DebounceMs: 500}, zap.NewNop())
+		require.NoError(t, err)
+		fake2 := newStartupBarrierFakeWatcher()
+		w2.initialReplayProbeWritten = func(marker string) {
+			w2.scheduleNativeEvent(fileA, ChangeModified)
+			fake2.events <- fswatcher.WatchEvent{
+				Path:  marker,
+				Types: []fswatcher.EventType{fswatcher.EventCreate},
+			}
+		}
+		err = w2.reconcileInitialReplayThroughMarkersFrom(fake2, []string{dir}, time.Second, true)
+		require.ErrorIs(t, err, errStartupBarrierIncomplete)
+		require.ErrorContains(t, err, "left queued mutations")
+		w2.degradedNoFsnotify = true
+		require.NoError(t, w2.Stop())
+	})
+}
+
+// TestNewPoller_BoundsHungGitRevParse verifies that newPoller bounds `git
+// rev-parse HEAD` with a context timeout (default 2–5s) so a hung git
+// subprocess can never block poller creation indefinitely.
+func TestNewPoller_BoundsHungGitRevParse(t *testing.T) {
+	assert.GreaterOrEqual(t, defaultPollerHeadSHATimeout, 2*time.Second)
+	assert.LessOrEqual(t, defaultPollerHeadSHATimeout, 5*time.Second)
+
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fake git binary")
 	}
+	binDir := t.TempDir()
+	fakeGit := filepath.Join(binDir, "git")
+	require.NoError(t, os.WriteFile(fakeGit, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	allow3B.Store(true)
-	require.Eventually(t, func() bool {
-		notifMu.Lock()
-		defer notifMu.Unlock()
-		return len(notifs) > 0 && notifs[len(notifs)-1] == ""
-	}, 5*time.Second, 10*time.Millisecond, "must push empty recovery reason once all degraded repos recover")
+	dir := t.TempDir()
+	idx := newTestIndexer(graph.New())
+	idx.SetRootPath(dir)
+	w, err := NewWatcher(idx, config.WatchConfig{Enabled: false}, zap.NewNop())
+	require.NoError(t, err)
+	w.pollerHeadSHATimeout = 100 * time.Millisecond
+
+	start := time.Now()
+	p := newPoller(w, idx, zap.NewNop())
+	elapsed := time.Since(start)
+	require.NotNil(t, p)
+	assert.Empty(t, p.lastSHA, "timed-out git rev-parse should leave lastSHA empty")
+	assert.Less(t, elapsed, 2*time.Second, "newPoller must abort hung git rev-parse at the context timeout (took %s)", elapsed)
 }
 
 // TestMultiWatcher_RepoWatchStatusesNonBlockingDuringBlockedStart proves that

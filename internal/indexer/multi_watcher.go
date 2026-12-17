@@ -153,7 +153,11 @@ type MultiWatcher struct {
 	// degradedCb is fanned out to every per-repo Watcher (and re-applied at
 	// AddRepo) so a watcher entering a degraded state — inotify / FD
 	// exhaustion — pushes a single health notice through the daemon.
+	// degradedNotifyMu serializes aggregate degraded/recovery pushes so a
+	// stale recovery callback from one repo can never overwrite a newer
+	// degradation from another repo.
 	degradedCb       func(reason string)
+	degradedNotifyMu sync.Mutex
 	worktreeChangeCb WorktreeChangeCallback
 
 	// Lock-free per-repo watch status snapshot for health and status probes.
@@ -679,10 +683,8 @@ func (mw *MultiWatcher) Start() error {
 		})
 	}
 
-	peerCount := len(launchable)
 	var wg sync.WaitGroup
 	for _, entry := range launchable {
-		entry.w.setStartupPeerCount(peerCount)
 		wg.Add(1)
 		go func(item launchEntry) {
 			defer wg.Done()
@@ -1168,20 +1170,26 @@ func (mw *MultiWatcher) OnDegraded(cb func(reason string)) {
 
 func (mw *MultiWatcher) repoDegradedCallback(prefix string) func(reason string) {
 	return func(reason string) {
+		mw.degradedNotifyMu.Lock()
+		defer mw.degradedNotifyMu.Unlock()
+
 		mw.callbackMu.Lock()
 		cb := mw.degradedCb
 		mw.callbackMu.Unlock()
 		if cb == nil {
 			return
 		}
-		if reason != "" {
-			cb(reason)
+		// Always derive the pushed state from the latest aggregate snapshot
+		// while holding degradedNotifyMu. Every watcher publishes its status
+		// snapshot before invoking OnDegraded, so serializing the read+push
+		// guarantees that a stale recovery callback from one repo can never
+		// clear readiness after another repo degraded.
+		if snap := mw.watchStatusesSnap.Load(); snap != nil {
+			cb(degradedReasonFromSnap(*snap))
 			return
 		}
-		// This repo cleared its degraded state. If another repo is still
-		// degraded, report the remaining reason; otherwise push recovery ("").
-		if remaining := mw.degradedReasonFromSnapshot(); remaining != "" {
-			cb(remaining)
+		if reason != "" {
+			cb(qualifyRepoReason(prefix, reason))
 			return
 		}
 		cb("")
@@ -1415,25 +1423,24 @@ func (mw *MultiWatcher) rebuildWatchStatusesLocked() {
 	mw.watchStatusesSnap.Store(&out)
 }
 
-func (mw *MultiWatcher) degradedReasonFromSnapshot() string {
-	snap := mw.watchStatusesSnap.Load()
-	if snap == nil || len(*snap) == 0 {
+func degradedReasonFromSnap(snap map[string]RepoWatchStatus) string {
+	if len(snap) == 0 {
 		return ""
 	}
-	prefixes := make([]string, 0, len(*snap))
-	for prefix := range *snap {
+	prefixes := make([]string, 0, len(snap))
+	for prefix := range snap {
 		prefixes = append(prefixes, prefix)
 	}
 	sort.Strings(prefixes)
 	for _, prefix := range prefixes {
-		st := (*snap)[prefix]
+		st := snap[prefix]
 		if st.Mode == WatchModeFailed {
 			return qualifyRepoReason(prefix,
 				"the file watcher failed to start — edits are not reaching the graph until the daemon restarts ("+st.Reason+")")
 		}
 	}
 	for _, prefix := range prefixes {
-		st := (*snap)[prefix]
+		st := snap[prefix]
 		if st.Mode == WatchModePollerPermanent {
 			continue
 		}
