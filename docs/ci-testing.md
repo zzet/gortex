@@ -140,6 +140,17 @@ qualified Markdown adds no packages. Changes only to such documentation
 produce a sealed, explicit empty test selection; builds, lint, smoke and
 security remain enabled.
 
+An added or modified `bench/<package>/README.md` in an audited benchmark
+package (for example, `bench/load`) **selects that package** and its reverse
+dependents, even when only the README changes. The summary names the owner.
+The tracked text and ancestor checks still apply. The containing directory must
+have one root-module owner across all supported OS and race builds, and no
+production, test or external-test embed may use the README. A new benchmark
+directory needs a check for readers outside the import graph before it can
+qualify. Other Markdown under `bench/` and unknown inputs such as a schema
+still force full testing. To recover from a missed reader, use `ci:full` and
+rerun the whole workflow, then remove the directory from eligibility.
+
 It requests the full suite for:
 
 - Deleted/renamed/copied files, including both old and new paths. It does not
