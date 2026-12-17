@@ -1175,8 +1175,8 @@ func (s *Server) renderSearchText(ctx context.Context, req mcp.CallToolRequest, 
 		if len(sourceEvidence) > 0 {
 			verified, _ := sourceEvidence["verified"].(bool)
 			complete, _ := sourceEvidence["corpus_complete"].(bool)
-			fmt.Fprintf(&b, "source_evidence: verified=%t corpus_complete=%t files_scanned=%d\n",
-				verified, complete, intFromAny(sourceEvidence["files_scanned"]))
+			fmt.Fprintf(&b, "source_evidence: verified=%t corpus_complete=%t files_scanned=%d coverage=%s\n",
+				verified, complete, intFromAny(sourceEvidence["files_scanned"]), sourceEvidence["coverage"])
 		}
 		if len(grantEvidence) > 0 {
 			verified, _ := grantEvidence["verified_per_file"].(bool)

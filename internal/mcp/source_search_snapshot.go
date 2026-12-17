@@ -31,6 +31,32 @@ type sourceSearchFile struct {
 
 type sourceSearchRead func(string, int64) ([]byte, physicalReadEvidence, error)
 
+type sourceSearchCorpus struct {
+	files    []sourceSearchFile
+	bytes    int64
+	excluded bool
+}
+
+// Verification covers snapshot bytes. Only a nonempty, finished search of
+// eligible files can turn a zero result into evidence of absence.
+func (c *sourceSearchCorpus) evidence(scanned int, incomplete string) map[string]any {
+	coverage := incomplete
+	if coverage == "" {
+		switch {
+		case c.excluded:
+			coverage = "excluded_by_policy"
+		case scanned == 0:
+			coverage = "no_eligible_files"
+		default:
+			coverage = "complete"
+		}
+	}
+	return map[string]any{
+		"verified": len(c.files) > 0, "files_scanned": scanned,
+		"corpus_complete": coverage == "complete", "coverage": coverage,
+	}
+}
+
 func (s *Server) sourceSearchIndexer(view *requestView) *indexer.Indexer {
 	if s.multiIndexer != nil {
 		return s.multiIndexer.GetIndexer(view.sourceRepoPrefix)
@@ -63,11 +89,11 @@ func (s *Server) validateSourceCheckoutIdentity(ctx context.Context, view *reque
 // files and overlay additions/tombstones. It never treats old postings or a
 // list of returned hits as a completeness proof. A moving scope retries inside
 // the original absolute budget; resource/read errors make no complete claim.
-func (s *Server) sourceSearchSnapshot(ctx context.Context, view *requestView, pathFilters []string, resolved ResolvedScope) ([]sourceSearchFile, error) {
+func (s *Server) sourceSearchSnapshot(ctx context.Context, view *requestView, pathFilters []string, resolved ResolvedScope) (*sourceSearchCorpus, error) {
 	return s.sourceSearchSnapshotWithReader(ctx, view, pathFilters, resolved, readPhysicalFileEvidenceBounded)
 }
 
-func (s *Server) sourceSearchSnapshotWithReader(ctx context.Context, view *requestView, pathFilters []string, resolved ResolvedScope, read sourceSearchRead) ([]sourceSearchFile, error) {
+func (s *Server) sourceSearchSnapshotWithReader(ctx context.Context, view *requestView, pathFilters []string, resolved ResolvedScope, read sourceSearchRead) (*sourceSearchCorpus, error) {
 	idx := s.sourceSearchIndexer(view)
 	if idx == nil {
 		return nil, fmt.Errorf("source search has no owning indexer")
@@ -78,7 +104,17 @@ func (s *Server) sourceSearchSnapshotWithReader(ctx context.Context, view *reque
 	if (resolved.WorkspaceID != "" && resolved.WorkspaceID != idx.WorkspaceID()) || (resolved.ProjectID != "" && resolved.ProjectID != idx.ProjectID()) {
 		return nil, fmt.Errorf("source search domain is outside the selected checkout")
 	}
-	prefixes := expandPathPrefixesWithRepos(normalizePathPrefixes(pathFilters), []string{view.sourceRepoPrefix})
+	normalized := normalizePathPrefixes(pathFilters)
+	// A union of prefixes is not evidence that any single exclusion accounts
+	// for the whole scope. Absolute paths can also refer to separate grants.
+	var target string
+	if len(pathFilters) == 1 && len(normalized) == 1 && len(normalized[0]) <= maxGlobBytes && filepath.IsLocal(pathFilters[0]) {
+		target = strings.TrimPrefix(normalized[0], view.sourceRepoPrefix+"/")
+		if filepath.ToSlash(filepath.Clean(target)) != target {
+			target = ""
+		}
+	}
+	prefixes := expandPathPrefixesWithRepos(normalized, []string{view.sourceRepoPrefix})
 	allow := func(rel string) bool {
 		path := rel
 		if view.sourceRepoPrefix != "" {
@@ -108,9 +144,9 @@ func (s *Server) sourceSearchSnapshotWithReader(ctx context.Context, view *reque
 	scanCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	for {
-		files, err := s.sampleSourceSearchSnapshot(scanCtx, view, idx, allow, allowDir, read)
+		corpus, err := s.sampleSourceSearchSnapshot(scanCtx, view, idx, allow, allowDir, target, read)
 		if !errors.Is(err, errSourceSnapshotMoved) {
-			return files, err
+			return corpus, err
 		}
 		if err := waitFreshnessRetry(scanCtx, deadline); err != nil {
 			return nil, err
@@ -118,11 +154,14 @@ func (s *Server) sourceSearchSnapshotWithReader(ctx context.Context, view *reque
 	}
 }
 
-func (s *Server) sourceSearchInventory(ctx context.Context, view *requestView, idx *indexer.Indexer, allow, allowDir func(string) bool) ([]string, map[string]sourceSearchFile, error) {
-	var patterns []string
-	if s.configManager != nil {
-		patterns = s.configManager.EffectiveExcludeForRoot(view.sourceRepoPrefix, view.viewRoot)
+func (s *Server) sourceSearchPatterns(view *requestView) []string {
+	if s.configManager == nil {
+		return nil
 	}
+	return s.configManager.EffectiveExcludeForRoot(view.sourceRepoPrefix, view.viewRoot)
+}
+
+func (s *Server) sourceSearchInventory(ctx context.Context, view *requestView, idx *indexer.Indexer, allow, allowDir func(string) bool, patterns []string) ([]string, map[string]sourceSearchFile, error) {
 	paths, err := idx.CurrentSourceSearchFiles(ctx, view.viewRoot, allow, allowDir, sourceSearchMaxFiles, patterns)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -185,8 +224,8 @@ func (s *Server) sourceSearchInventory(ctx context.Context, view *requestView, i
 	return paths, overlays, nil
 }
 
-func (s *Server) sampleSourceSearchSnapshot(ctx context.Context, view *requestView, idx *indexer.Indexer, allow, allowDir func(string) bool, read sourceSearchRead) ([]sourceSearchFile, error) {
-	paths, overlays, err := s.sourceSearchInventory(ctx, view, idx, allow, allowDir)
+func (s *Server) sampleSourceSearchSnapshot(ctx context.Context, view *requestView, idx *indexer.Indexer, allow, allowDir func(string) bool, target string, read sourceSearchRead) (*sourceSearchCorpus, error) {
+	paths, overlays, err := s.sourceSearchInventory(ctx, view, idx, allow, allowDir, s.sourceSearchPatterns(view))
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +269,8 @@ func (s *Server) sampleSourceSearchSnapshot(ctx context.Context, view *requestVi
 		}
 		files = append(files, file)
 	}
-	after, _, err := s.sourceSearchInventory(ctx, view, idx, allow, allowDir)
+	patterns := s.sourceSearchPatterns(view)
+	after, _, err := s.sourceSearchInventory(ctx, view, idx, allow, allowDir, patterns)
 	if err != nil {
 		return nil, err
 	}
@@ -258,7 +298,10 @@ func (s *Server) sampleSourceSearchSnapshot(ctx context.Context, view *requestVi
 	if err := s.validateSourceCheckoutIdentity(ctx, view); err != nil {
 		return nil, err
 	}
-	return files, nil
+	return &sourceSearchCorpus{
+		files: files, bytes: int64(total),
+		excluded: len(files) == 0 && target != "" && idx.SourceSearchPolicyExcludes(view.viewRoot, target, patterns),
+	}, nil
 }
 
 func sourceSearchGraphPath(view *requestView, path string) string {
