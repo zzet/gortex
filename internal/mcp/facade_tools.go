@@ -21,28 +21,31 @@ import (
 	"github.com/zzet/gortex/internal/telemetry"
 )
 
+const batchSchemaExample = `domain:"edit",operation:"batch",detail:"schema"`
+
+// Catalogs that show only the first line still need the operation and argument names.
 var facadeDescriptions = map[string]string{
 	"explore":         "Investigate or locate code.",
-	"search":          "Search code and artifacts.",
-	"read":            "Read files, symbols, or context.",
-	"relations":       "Query symbol relationships.",
-	"trace":           "Trace graph or data flow.",
+	"search":          "Search code/artifacts. text: literal by default; options.regexp:true for regex. files: filenames.",
+	"read":            "Read files/symbols/context.",
+	"relations":       "Symbol relationships.",
+	"trace":           "Trace graph/data flow.",
 	"analyze":         "Analyze the code graph.",
 	"ask":             "Ask the research agent.",
-	"change":          "Assess a code change.",
-	"edit":            "Apply guarded edits.",
-	"refactor":        "Apply semantic refactors.",
+	"change":          "Assess changes.",
+	"edit":            `Guarded edits. batch changes:[{op:"edit_file",path,old_string,new_string}].`,
+	"refactor":        "Semantic refactors.",
 	"review":          "Build or critique reviews.",
 	"publish_review":  "Publish a forge review.",
-	"pr":              "Inspect pull requests.",
-	"recall":          "Read notes and memories.",
-	"remember":        "Persist notes and memories.",
-	"workspace":       "Inspect workspace state.",
-	"workspace_admin": "Change workspace state.",
-	"session":         "Change session state.",
-	"overlay":         "Change overlay state.",
-	"response":        "Inspect buffered output.",
-	"capabilities":    "List operations or exact schemas.",
+	"pr":              "Inspect PRs.",
+	"recall":          "Read notes/memories.",
+	"remember":        "Save notes/memories.",
+	"workspace":       "Inspect workspace.",
+	"workspace_admin": "Update workspace.",
+	"session":         "Update session.",
+	"overlay":         "Update overlay.",
+	"response":        "Read buffered output.",
+	"capabilities":    "List ops. Schema: " + batchSchemaExample + ".",
 }
 
 func boolPointer(v bool) *bool { return &v }
@@ -121,7 +124,7 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 			mcpgo.WithString("task", mcpgo.Description("Task or question.")),
 			mcpgo.WithString("path"),
 			mcpgo.WithObject("options",
-				mcpgo.Description("new_user_task=true only on the first call for a new user request."),
+				mcpgo.Description("new_user_task=true only on first call per user request."),
 				mcpgo.AdditionalProperties(true),
 			),
 			output,
@@ -149,7 +152,7 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 		opts = []mcpgo.ToolOption{operation, freeObject("target", "Primary file or symbol target."), freeObject("to", "Optional destination target."), options, output}
 	case "analyze":
 		opts = []mcpgo.ToolOption{
-			mcpgo.WithString("kind", mcpgo.Description("Kind; omit to list kinds.")),
+			mcpgo.WithString("kind", mcpgo.Description("Omit to list kinds.")),
 			freeObject("target", "Optional analysis target."), options, output,
 		}
 	case "ask":
@@ -172,7 +175,7 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 			// each op with its exact field list — optional fields marked `?` —
 			// keeps expected_sha256 and replace_all discoverable without a
 			// capabilities round trip.
-			mcpgo.WithArray("changes", mcpgo.Description("Batch items by op: edit_file{path,old_string,new_string,replace_all?}, edit_symbol{id,old_source,new_source}. move_file{source,destination,expected_sha256?} and delete_file{path,expected_sha256?} act on whole files."), mcpgo.Items(map[string]any{"type": "object", "additionalProperties": true})),
+			mcpgo.WithArray("changes", mcpgo.Description("By op: edit_file{path,old_string,new_string,replace_all?}, edit_symbol{id,old_source,new_source}. Whole files: move_file{source,destination,expected_sha256?}, delete_file{path,expected_sha256?}."), mcpgo.Items(map[string]any{"type": "object", "additionalProperties": true})),
 			mcpgo.WithBoolean("dry_run"), batchEvidenceOption(), options, output,
 		}
 	case "refactor":
@@ -187,14 +190,14 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 		opts = []mcpgo.ToolOption{operation, freeObject("arguments", "Operation arguments.")}
 	case "session":
 		opts = []mcpgo.ToolOption{
-			mcpgo.WithString("operation", mcpgo.Description("Operation; subscribe/unsubscribe require channel.")),
-			mcpgo.WithString("channel", mcpgo.Description("daemon_health, diagnostics, graph_invalidated, stale_refs, or workspace_readiness")),
+			mcpgo.WithString("operation", mcpgo.Description("subscribe/unsubscribe need channel.")),
+			mcpgo.WithString("channel", mcpgo.Description("daemon_health,diagnostics,graph_invalidated,stale_refs,workspace_readiness")),
 			freeObject("arguments", "Optional session arguments."),
 		}
 	case "capabilities":
 		opts = []mcpgo.ToolOption{
-			mcpgo.WithString("domain", mcpgo.Description("Tool name; omit to list domains.")),
-			mcpgo.WithString("operation", mcpgo.Description("Operation; omit to list domain.")),
+			mcpgo.WithString("domain", mcpgo.Description("Omit to list domains.")),
+			mcpgo.WithString("operation", mcpgo.Description("Omit to list operations.")),
 			mcpgo.WithString("detail", mcpgo.Description("summary or schema")),
 		}
 	default:
@@ -216,7 +219,7 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 			optionsSchema["properties"] = map[string]any{
 				"new_user_task": map[string]any{
 					"type":        "boolean",
-					"description": "True only for the first read.file call caused by a new user request.",
+					"description": "Only on first read.file per user request.",
 				},
 			}
 		}
@@ -228,7 +231,7 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 		targetSchema["minProperties"] = 1
 		targetSchema["maxProperties"] = 1
 		if name == "read" {
-			targetSchema["description"] = "Choose exactly one selector: symbol for one source symbol, symbols for a batch, or file for file content."
+			targetSchema["description"] = "Use exactly one selector: symbol for one source symbol, symbols for batch, file for content."
 		}
 	}
 	discriminator := "operation"
@@ -654,7 +657,7 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 		}
 		result := NewStructuredErrorResult(StructuredError{
 			ErrorCode: ErrCodeInvalidArgument,
-			Message:   fmt.Sprintf("unknown %s operation %q", facade, operation),
+			Message:   s.unknownFacadeOperationMessage(ctx, facade, operation),
 			Data:      map[string]any{"facade": facade, "operation": operation, "valid_operations": valid},
 		})
 		// Never put the caller-provided operation in telemetry. All unresolved
@@ -1113,6 +1116,16 @@ func refuseFacadeOpField(facade string, input map[string]any) *mcpgo.CallToolRes
 		Message:   fmt.Sprintf("unknown field %q; %s takes its %s as %q", "op", facade, noun, field),
 		Data:      map[string]any{"field": "op", "suggested_field": field, "facade": facade},
 	})
+}
+
+func (s *Server) unknownFacadeOperationMessage(ctx context.Context, facade, operation string) string {
+	message := fmt.Sprintf("unknown %s operation %q", facade, operation)
+	if facade == "workspace" && (operation == "list_files" || operation == "files") {
+		if spec, ok := s.capabilityOperation("search", "files"); ok && !s.facadeOperationBlocked(ctx, spec) {
+			message += `; for filenames use search(operation:"files",query:"main.go")`
+		}
+	}
+	return message
 }
 
 func defaultFacadeOperation(facade string) string {
@@ -1862,6 +1875,13 @@ func (s *Server) validateFacadeInput(spec facadeOperationSpec, input map[string]
 func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map[string]any) *mcpgo.CallToolResult {
 	canonicalPath := s.facadePublicRepositoryField(spec)
 	return forEachFacadeRequestField(input, func(containerName, field, path string, value any) *mcpgo.CallToolResult {
+		if spec.Legacy == "search_text" && field == "regex" {
+			return NewStructuredErrorResult(StructuredError{
+				ErrorCode: ErrCodeInvalidArgument,
+				Message:   fmt.Sprintf("unknown field %q; search.text is literal by default, use options.regexp:true for regex", path),
+				Data:      map[string]any{"field": path, "suggested_field": "options.regexp"},
+			})
+		}
 		if !facadeRepositorySelectorLike(field) {
 			return nil
 		}
@@ -2834,6 +2854,15 @@ func (s *Server) handleCapabilities(ctx context.Context, req mcpgo.CallToolReque
 		outcome = facadeOutcomeInvalidArgument
 		return refused, nil
 	}
+	if _, present := req.GetArguments()["query"]; present {
+		telemetryOperation = "unknown"
+		outcome = facadeOutcomeInvalidArgument
+		return NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeInvalidArgument,
+			Message:   `unknown field "query"; use capabilities(` + batchSchemaExample + ")",
+			Data:      map[string]any{"field": "query", "suggested_field": "domain"},
+		}), nil
+	}
 	domain := normalizeFacadeOperation(req.GetString("domain", ""))
 	operation := normalizeFacadeOperation(req.GetString("operation", ""))
 	detail := normalizeFacadeOperation(req.GetString("detail", "summary"))
@@ -2864,7 +2893,7 @@ func (s *Server) handleCapabilities(ctx context.Context, req mcpgo.CallToolReque
 			telemetryOperation = "unknown"
 			outcome = facadeOutcomeInvalidOperation
 			return NewStructuredErrorResult(StructuredError{
-				ErrorCode: ErrCodeInvalidArgument, Message: fmt.Sprintf("unknown %s operation %q", domain, operation),
+				ErrorCode: ErrCodeInvalidArgument, Message: s.unknownFacadeOperationMessage(ctx, domain, operation),
 			}), nil
 		}
 		return mcpgo.NewToolResultJSON(s.sessionFacadeCapability(ctx, spec, detail == "schema"))
