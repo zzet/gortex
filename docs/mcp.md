@@ -169,15 +169,27 @@ GORTEX_TOOLS=compact gortex mcp
 With that surface, the client receives all 21 names in its first `tools/list`: `explore`, `search`, `read`, `relations`, `trace`, `analyze`, `ask`, `change`, `review`, `pr`, `recall`, `workspace`, `response`, `capabilities`, `edit`, `refactor`, `remember`, `workspace_admin`, `overlay`, `session`, and `publish_review`. They are static for the session—there is no `tools_search` promotion or `tools/list_changed` dependency. `capabilities` discovers operation schemas, not additional tool names. Session-lifetime controls use `session`, for example `{"operation":"subscribe","channel":"diagnostics"}`; durable workspace changes remain under `workspace_admin`.
 
 ```jsonc
+// Search file names with search.files, not workspace.list_files.
+{"name":"search","arguments":{"operation":"files","query":"server.go"}}
+
+// text matches a literal substring by default. Opt in for regex alternation.
+{"name":"search","arguments":{"operation":"text","query":"foo|bar"}}
+{"name":"search","arguments":{"operation":"text","query":"foo|bar","options":{"regexp":true}}}
+
 // Read a source file.
 {"name":"read","arguments":{"target":{"file":"internal/mcp/server.go"}}}
 
 // Preview a file edit; omit dry_run (or set false) to apply it.
 {"name":"edit","arguments":{"target":{"file":"internal/mcp/server.go"},"match":"old text","replacement":"new text","dry_run":true}}
 
-// Fetch the exact schema for a read operation.
-{"name":"capabilities","arguments":{"domain":"read","operation":"file","detail":"schema"}}
+// Preview a batch. Each change uses its own op and fields, not match/replacement.
+{"name":"edit","arguments":{"operation":"batch","changes":[{"op":"edit_file","path":"internal/mcp/server.go","old_string":"old text","new_string":"new text"}],"dry_run":true}}
+
+// Ask for the exact schema and request_shape examples by domain and operation, not query.
+{"name":"capabilities","arguments":{"domain":"edit","operation":"batch","detail":"schema"}}
 ```
+
+In the default coding-agent text view, a literal miss such as `foo|bar` may include a hint about `options.regexp:true`. The search never retries as a regex. Setting `options.regexp:false` or choosing an explicit output format suppresses the hint.
 
 The compact surface delegates to the existing handlers. Existing `agent`, `core`, `full`, and specialist presets retain their legacy schemas; the CLI, HTTP routes, and legacy MCP names remain compatible. Names shared by both surfaces (such as `explore`, `analyze`, and `review`) advertise the compact schema only in a compact session. See the [compact MCP surface specification](mcp-facade-v1.md) for effects, schemas, migration, and acceptance gates.
 
