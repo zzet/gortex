@@ -1031,6 +1031,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 				// Label the answer pending as projectionTransitionPendingResult
 				// does, so a client reading the freshness object does not take
 				// the view's exactness for current source.
+				markPendingSourceBody(ctx)
 				freshness := map[string]any{}
 				relationFreshness{state: "pending", scope: "file", files: []string{node.FilePath}, fileReason: "external_write"}.apply(freshness)
 				return s.respondJSONOrTOON(ctx, req, map[string]any{"id": node.ID, "source_state": "pending", "source_reason": "external_write", "complete": false, "freshness": freshness})

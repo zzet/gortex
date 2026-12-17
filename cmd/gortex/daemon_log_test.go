@@ -2,20 +2,107 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/daemon"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 )
+
+func TestDetachedDaemonExitChild(t *testing.T) {
+	path := os.Getenv("GORTEX_TEST_DAEMON_EXIT_STATE")
+	if path == "" {
+		t.Skip("subprocess helper")
+	}
+	t.Setenv("GORTEX_DAEMON_STATEFILE", path)
+	require.NoError(t, daemon.WriteRuntimeState(daemon.RuntimeState{
+		StartupPhase: daemon.StartupServing, StartupStartedAt: time.Now().UnixMilli(), BackendPath: "private-store",
+	}))
+	fmt.Println("ready")
+	_, err := io.Copy(io.Discard, os.Stdin)
+	require.NoError(t, err)
+	daemon.RemoveRuntimeState()
+}
+
+func TestDetachedDaemonExitDiagnostics(t *testing.T) {
+	for _, mode := range []string{"clean", "killed"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("GORTEX_DAEMON_STATEFILE", filepath.Join(dir, "daemon.state.json"))
+			path := filepath.Join(dir, "daemon.stderr.log")
+			logFile, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = logFile.Close() })
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDetachedDaemonExitChild$", "--", "private-argument")
+			cmd.Env = append(os.Environ(), "GORTEX_TEST_DAEMON_EXIT_STATE="+daemon.RuntimeStatePath())
+			cmd.Stderr = logFile
+			stdin, err := cmd.StdinPipe()
+			require.NoError(t, err)
+			stdout, err := cmd.StdoutPipe()
+			require.NoError(t, err)
+			require.NoError(t, cmd.Start())
+			ready := make([]byte, len("ready\n"))
+			_, err = io.ReadFull(stdout, ready)
+			exited := watchDetachedDaemon(cmd, logFile, true)
+			require.NoError(t, err)
+			require.Equal(t, "ready\n", string(ready))
+			core, logs := observer.New(zap.WarnLevel)
+			logger := zap.New(core)
+			logPreviousDaemonState(logger)
+			require.Zero(t, logs.Len(), "live daemon mistaken for a prior exit")
+			if mode == "killed" {
+				require.NoError(t, cmd.Process.Kill())
+			} else {
+				require.NoError(t, stdin.Close())
+			}
+			waitErr := <-exited
+			_, more := <-exited // The watcher has flushed its final line and closed the log.
+			require.False(t, more)
+			require.NoError(t, ctx.Err())
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			line := string(data)
+			require.Contains(t, line, fmt.Sprintf("daemon exited pid=%d ", cmd.Process.Pid))
+			require.NotContains(t, line, "private-argument")
+			logPreviousDaemonState(logger)
+			if mode == "clean" {
+				require.NoError(t, waitErr)
+				require.Contains(t, line, "exit_code=0 ")
+				require.Zero(t, logs.Len())
+				return
+			}
+			var exitErr *exec.ExitError
+			require.ErrorAs(t, waitErr, &exitErr)
+			if runtime.GOOS == "windows" {
+				require.Contains(t, line, "exit_code=1 windows_status=0x00000001")
+			} else {
+				require.Contains(t, line, "signal: killed")
+			}
+			require.Equal(t, 1, logs.Len())
+			fields := logs.All()[0].ContextMap()
+			require.EqualValues(t, cmd.Process.Pid, fields["previous_pid"])
+			require.Equal(t, "serving", fields["previous_phase"])
+			require.NotContains(t, fmt.Sprint(fields), "private-store")
+		})
+	}
+}
 
 func TestDaemonStartServiceLogFlagHidden(t *testing.T) {
 	flag := daemonStartCmd.Flags().Lookup("service-log")

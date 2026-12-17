@@ -18,6 +18,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/viewmetrics"
@@ -408,37 +409,70 @@ func retainedLeaseNote(retained *requestViewPin) string {
 // no rider to report a fallback on — so the base corpus answers exactly as it
 // did before, which is the availability posture bootstrap resources are read
 // under. The lease is closed on that path too.
-func requestScoped[Req, Res any](s *Server, h func(context.Context, Req) (Res, error)) func(context.Context, Req) (Res, error) {
-	overlaid := overlayPrepared(s, h)
+func requestScoped[Req, Res any](s *Server, stats, orientation bool, h func(context.Context, Req) (Res, error)) func(context.Context, Req) (Res, error) {
 	return func(ctx context.Context, req Req) (Res, error) {
 		// A resource read and a prompt fetch are serving requests too, and
 		// they read the same repositories a tool call does — including on the
 		// base-corpus path below, where no view is resolved at all. Admitted
 		// for the request's lifetime on the same terms as the tool middleware.
-		scope := s.acquireServingRepositoryScope()
+		var scope *graphview.RepositoryReadLease
+		var fences []store_sqlite.BareOwnerTransition
+		var zero Res
+		selector := graphview.Selector{Kind: graphview.SelectorAuto}
+		if stats || orientation {
+			var err error
+			scope, fences, err = s.acquireBareOwnerReadScope(ctx)
+			if err != nil {
+				return zero, err
+			}
+		} else {
+			scope = s.acquireServingRepositoryScope()
+		}
 		ctx = withRequestRepositoryScope(ctx, scope)
 		defer scope.Release()
-		view, err := s.resolveRequestView(ctx,
-			graphview.Selector{Kind: graphview.SelectorAuto}, requestViewPolicy{})
+		if len(fences) != 0 {
+			var aggregate mcp.CallToolRequest
+			aggregate.Params.Name = "graph_stats"
+			excluded, err := s.checkBareOwnerSelection(ctx, selector, aggregate, fences)
+			if err != nil {
+				return zero, err
+			}
+			ctx = withBareOwnerExclusions(ctx, excluded)
+		}
+		view, err := s.resolveRequestView(ctx, selector, requestViewPolicy{})
 		if err != nil {
 			view.close()
-			noteRetainedRequest(ctx, nil, scope)
-			return overlaid(ctx, req)
+			if len(fences) != 0 {
+				return zero, err
+			}
+			view = nil
 		}
-		if view == nil {
-			noteRetainedRequest(ctx, nil, scope)
-			return overlaid(ctx, req)
+		if view != nil {
+			ctx = withRequestView(ctx, view)
+			defer view.close()
 		}
-		ctx = withRequestView(ctx, view)
-		// Same reason as the tool path: an abandoned or cancelled handler
-		// keeps reading through this view and inside these repositories, so
-		// the firewall joins both rather than leaving a silent pin.
+		// Native reads can outlive a cancelled caller. Retain the actual
+		// view and the same admission snapshot through handler teardown.
 		noteRetainedRequest(ctx, view, scope)
-		defer view.close()
+		if len(fences) != 0 {
+			if err := checkBareOwnerAggregate(ctx, fences, stats); err != nil {
+				return zero, err
+			}
+			checked := func(prepared context.Context, req Req) (Res, error) {
+				if err := checkBareOwnerAggregate(prepared, fences, stats); err != nil {
+					return zero, err
+				}
+				return h(prepared, req)
+			}
+			if view.acceptsBufferOverlay() {
+				return overlayPrepared(s, checked)(ctx, req)
+			}
+			return h(ctx, req)
+		}
 		if !view.acceptsBufferOverlay() {
 			return h(ctx, req)
 		}
-		return overlaid(ctx, req)
+		return overlayPrepared(s, h)(ctx, req)
 	}
 }
 
@@ -674,7 +708,7 @@ func (s *Server) addPrompt(prompt mcp.Prompt, handler mcpserver.PromptHandlerFun
 }
 
 func (s *Server) boundResourceHandler(uri string, h mcpserver.ResourceHandlerFunc) mcpserver.ResourceHandlerFunc {
-	bounded := boundHandler(s, "resource", uri, requestScoped(s, (func(context.Context, mcp.ReadResourceRequest) ([]mcp.ResourceContents, error))(h)),
+	bounded := boundHandler(s, "resource", uri, requestScoped(s, uri == "gortex://stats", false, (func(context.Context, mcp.ReadResourceRequest) ([]mcp.ResourceContents, error))(h)),
 		func(stuck int64, timeout time.Duration) ([]mcp.ResourceContents, error) {
 			return nil, errors.New(busyMessage("resource reads", stuck, timeout))
 		},
@@ -705,7 +739,7 @@ func (s *Server) boundResourceHandler(uri string, h mcpserver.ResourceHandlerFun
 }
 
 func (s *Server) boundPromptHandler(name string, h mcpserver.PromptHandlerFunc) mcpserver.PromptHandlerFunc {
-	bounded := boundHandler(s, "prompt", name, requestScoped(s, (func(context.Context, mcp.GetPromptRequest) (*mcp.GetPromptResult, error))(h)),
+	bounded := boundHandler(s, "prompt", name, requestScoped(s, false, name == "orientation", (func(context.Context, mcp.GetPromptRequest) (*mcp.GetPromptResult, error))(h)),
 		func(stuck int64, timeout time.Duration) (*mcp.GetPromptResult, error) {
 			return nil, errors.New(busyMessage("prompt requests", stuck, timeout))
 		},
