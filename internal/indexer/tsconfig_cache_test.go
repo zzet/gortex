@@ -690,6 +690,131 @@ func TestTSConfigPathAlias_ConfigEditOvertakingDeferredWarmupRebindsCallers(t *t
 	require.Equal(t, certified, digest)
 }
 
+// warmRestartReconcile stands in for a daemon restart: a new MultiIndexer over
+// the same store reconciles the repository, in warmup's deferred batch, against
+// the mtimes the old one recorded. The old one finishes warmup's deferred
+// passes first; a restart that finds them owed re-tracks the repository. The
+// caller ends the batch.
+func warmRestartReconcile(t *testing.T, root string, mi *MultiIndexer, store *store_sqlite.Store) (*MultiIndexer, *IndexResult) {
+	t.Helper()
+	mi.RunDeferredPassesAllResult(t.Context())
+	prior := mi.FileMtimes("repo")
+	require.NoError(t, mi.Close(t.Context()))
+	invalidateResolutionInputs(root)
+	restarted := NewMultiIndexer(store, mi.registry, search.NewNull(), mi.configMgr, zap.NewNop())
+	restarted.BeginParallelBatch()
+	result, err := restarted.ReconcileRepoCtx(t.Context(), config.RepoEntry{Path: root, Name: "repo"}, prior)
+	require.NoError(t, err)
+	require.False(t, result.FullRetrack, "fixture must stay on the incremental warm route")
+	return restarted, result
+}
+
+// Whichever of the overtaking save and warmup's shared resolve finishes last
+// writes the certificate. A restart finds it and restages nothing.
+func TestTSConfigPathAlias_WarmRestartAfterOvertakenWarmupRestagesNothing(t *testing.T) {
+	overtake := func(t *testing.T, root string, idx *Indexer) {
+		t.Helper()
+		caller := filepath.Join(root, "pages/index.ts")
+		bumpMtime(t, caller, "import { useRedirect } from '~/auth'\nexport function run() { useRedirect(); return useRedirect() }\n")
+		result, err := idx.IncrementalReindexPaths(root, []string{caller})
+		require.NoError(t, err)
+		require.Equal(t, 1, result.StaleFileCount)
+	}
+	for name, finish := range map[string]func(*testing.T, string, *MultiIndexer, *Indexer){
+		"save certifies, warmup resolves after it": func(t *testing.T, root string, mi *MultiIndexer, idx *Indexer) {
+			overtake(t, root, idx)
+			require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
+		},
+		"running shared resolve certifies": func(t *testing.T, root string, mi *MultiIndexer, idx *Indexer) {
+			mi.warmResolutionPasses(nil)
+			overtake(t, root, idx)
+			require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
+		},
+		"save finishing last certifies": func(t *testing.T, root string, mi *MultiIndexer, idx *Indexer) {
+			idx.resolutionMu.Lock()
+			idx.warmResolution.overtaken = true
+			idx.resolutionMu.Unlock()
+			require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
+			overtake(t, root, idx)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, _, mi, idx, store := deferredAliasWarmup(t)
+			finish(t, root, mi, idx)
+			certified, err := store.TSAliasDigest("repo")
+			require.NoError(t, err)
+			require.NotEmpty(t, certified)
+			require.False(t, idx.warmupPending())
+
+			restarted, result := warmRestartReconcile(t, root, mi, store)
+			defer restarted.ResetBatch()
+			require.Zero(t, result.StaleFileCount, "a restart after an overtaken warmup must restage nothing")
+			require.Zero(t, result.DeletedFileCount)
+			require.False(t, restarted.GetIndexer("repo").warmupPending())
+			require.Equal(t, "repo/new/auth.ts::useRedirect", callTargetForName(t, store, "repo/pages/index.ts", "run"))
+			require.Equal(t, "repo/new/auth.ts::useRedirect", callTargetForName(t, store, "repo/pages/other.ts", "other"))
+			digest, err := store.TSAliasDigest("repo")
+			require.NoError(t, err)
+			require.Equal(t, certified, digest)
+		})
+	}
+}
+
+// A warm pass that replaces a pending one takes over what the shared resolve
+// still owes it: a deferred full build keeps the whole graph owed, and an
+// exact frontier is merged into the new one. A reconcile builds its own
+// Indexer, so the second pass is finished directly here.
+func TestTSConfigPathAlias_WarmPassCarriesPendingFrontier(t *testing.T) {
+	pending := func(t *testing.T, idx *Indexer) resolutionCompletion {
+		t.Helper()
+		idx.resolutionMu.Lock()
+		defer idx.resolutionMu.Unlock()
+		require.NotNil(t, idx.warmResolution)
+		return *idx.warmResolution
+	}
+	finishWarm := func(t *testing.T, idx *Indexer, frontier ...string) {
+		t.Helper()
+		require.NoError(t, idx.finishResolutionPass(resolutionCompletion{
+			inputs: pending(t, idx).inputs, success: true, warm: true, frontier: frontier,
+		}))
+	}
+	requireBound := func(t *testing.T, mi *MultiIndexer, store *store_sqlite.Store) {
+		t.Helper()
+		require.Equal(t, "repo/new/auth.ts::useRedirect", callTargetForName(t, store, "repo/pages/index.ts", "run"))
+		require.Equal(t, "repo/new/auth.ts::useRedirect", callTargetForName(t, store, "repo/pages/other.ts", "other"))
+		digest, err := store.TSAliasDigest("repo")
+		require.NoError(t, err)
+		require.NotEmpty(t, digest)
+		require.False(t, mi.GetIndexer("repo").warmupPending())
+	}
+
+	t.Run("deferred full build stays whole", func(t *testing.T) {
+		_, _, mi, idx, store := deferredAliasWarmup(t)
+		finishWarm(t, idx, "repo/pages/other.ts")
+		require.Nil(t, pending(t, idx).frontier, "the full build's resolve is still owed")
+
+		require.NoError(t, mi.RunPreEnrichResolveFiles(t.Context(), nil, nil))
+		requireBound(t, mi, store)
+	})
+
+	t.Run("exact frontiers merge", func(t *testing.T) {
+		root, _, mi, _, store := deferredAliasWarmup(t)
+		require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
+		bumpMtime(t, filepath.Join(root, "pages/index.ts"), "import { useRedirect } from '~/auth'\nexport function run() { useRedirect(); return useRedirect() }\n")
+		restarted, result := warmRestartReconcile(t, root, mi, store)
+		defer restarted.ResetBatch()
+		require.Equal(t, 1, result.StaleFileCount)
+		idx := restarted.GetIndexer("repo")
+		require.Equal(t, []string{"repo/pages/index.ts"}, pending(t, idx).frontier)
+
+		finishWarm(t, idx, "repo/pages/other.ts")
+		require.Equal(t, []string{"repo/pages/index.ts", "repo/pages/other.ts"}, pending(t, idx).frontier)
+
+		require.NoError(t, restarted.RunPreEnrichResolveFiles(t.Context(), nil, nil))
+		requireBound(t, restarted, store)
+	})
+}
+
 func TestTSConfigPathAlias_TrackRepoPublishesMetadataOnRefusedFullResolveWrite(t *testing.T) {
 	t.Setenv("GORTEX_SHADOW_MAX_FILES", "0")
 	root := t.TempDir()
