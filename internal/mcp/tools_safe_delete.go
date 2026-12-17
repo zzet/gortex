@@ -113,10 +113,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		return mcp.NewToolResultError(externalRefusal(node, id, "symbol has no line range: "+id)), nil
 	}
 
-	// Safety check: referencing edges. We keep the four edge kinds
-	// that signal actual code-level use; structural edges like
-	// EdgeDefines / EdgeMemberOf are skipped (they don't represent
-	// "someone calls this").
+	// Structural edges like defines and member_of do not block deletion.
 	refs := collectReferencingEdges(g, id)
 	// A call that an edit added and the graph has not read yet blocks the
 	// delete like a graph reference does: a provisional reference here, a
@@ -731,7 +728,7 @@ func collectCascadeCandidates(g graph.Reader, inClosure map[string]bool) []strin
 	out := []string{}
 	for from := range inClosure {
 		for _, e := range g.GetOutEdges(from) {
-			if !isReferencingEdgeKind(e.Kind) {
+			if !graph.IsSymbolUse(e.Kind) {
 				continue
 			}
 			if seen[e.To] || inClosure[e.To] {
@@ -759,7 +756,7 @@ func candidateQualifies(g graph.Reader, cn *graph.Node, inClosure map[string]boo
 	closureCallers := map[string]bool{}
 	hasAnyIn := false
 	for _, e := range g.GetInEdges(cn.ID) {
-		if !isReferencingEdgeKind(e.Kind) {
+		if !graph.IsSymbolUse(e.Kind) {
 			continue
 		}
 		hasAnyIn = true
@@ -839,15 +836,12 @@ func workspaceKey(n *graph.Node) string {
 	return n.RepoPrefix
 }
 
-// collectReferencingEdges returns every in-edge to id whose kind
-// represents real use (someone calls, implements, extends, or
-// references this symbol). Structural edges (defines, member_of)
-// are excluded because they don't block a delete.
+// collectReferencingEdges returns the distinct use sites that block deletion.
 func collectReferencingEdges(g graph.Reader, id string) []safeDeleteReference {
 	out := make([]safeDeleteReference, 0)
 	seen := map[string]bool{}
 	for _, e := range g.GetInEdges(id) {
-		if !isReferencingEdgeKind(e.Kind) {
+		if !graph.IsSymbolUse(e.Kind) {
 			continue
 		}
 		key := fmt.Sprintf("%s|%s|%s|%d", e.From, e.Kind, e.FilePath, e.Line)
@@ -865,23 +859,6 @@ func collectReferencingEdges(g graph.Reader, id string) []safeDeleteReference {
 		out = append(out, row)
 	}
 	return out
-}
-
-// isReferencingEdgeKind reports whether an in-edge of this kind
-// counts as "real use" that should block a delete.
-func isReferencingEdgeKind(k graph.EdgeKind) bool {
-	switch k {
-	case graph.EdgeCalls,
-		graph.EdgeImplements,
-		graph.EdgeExtends,
-		graph.EdgeReferences,
-		graph.EdgeInstantiates,
-		graph.EdgeCrossRepoCalls,
-		graph.EdgeCrossRepoImplements,
-		graph.EdgeCrossRepoExtends:
-		return true
-	}
-	return false
 }
 
 // isCommentLine recognises every block- and line-comment leader the

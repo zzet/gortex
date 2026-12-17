@@ -236,3 +236,45 @@ func TestCollectReferencingEdges_FiltersStructuralEdges(t *testing.T) {
 	assert.Equal(t, "calls", refs[0].Kind)
 	assert.Equal(t, "b", refs[0].FromID)
 }
+
+func TestAnnotationOnlyUses(t *testing.T) {
+	const target = "main.go::Config"
+	for _, tc := range []struct {
+		name   string
+		source string
+		kind   graph.NodeKind
+		edge   graph.EdgeKind
+	}{
+		{"parameter", "run#param:config@0", graph.KindParam, graph.EdgeTypedAs},
+		{"return", "load", graph.KindFunction, graph.EdgeReturns},
+		{"field", "Server.Config", graph.KindField, graph.EdgeTypedAs},
+		{"variable", "settings", graph.KindVariable, graph.EdgeTypedAs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := setupTestServer(t)
+			from := "main.go::" + tc.source
+			s.graph.AddNode(&graph.Node{ID: from, Name: tc.source, Kind: tc.kind, FilePath: "main.go"})
+			s.graph.AddEdge(&graph.Edge{From: from, To: target, Kind: tc.edge})
+
+			del := callSafeDelete(t, s, map[string]any{"id": target, "dry_run": true})
+			assert.Equal(t, "rejected_has_references", del["status"])
+			assert.EqualValues(t, 1, del["reference_count"])
+			assert.Len(t, del["references"], 1)
+
+			refs := callEditHandlerJSON(t, s.handleCheckReferences, map[string]any{"symbol_id": target})
+			assert.Equal(t, true, refs["referenced"])
+			assert.EqualValues(t, 1, refs["total_references"])
+			assert.EqualValues(t, 1, refs["by_kind"].(map[string]any)[string(tc.edge)])
+
+			deps := callEditHandlerJSON(t, s.handleGetDependents, map[string]any{"id": target, "depth": 1, "format": "json"})
+			assert.Len(t, deps["edges"], 1, "%v", deps)
+
+			impact := callEditHandlerJSON(t, s.handleEnhancedChangeImpact, map[string]any{"ids": target})
+			assert.Contains(t, impact["summary"], "1 direct dependents")
+			direct := impact["by_depth"].(map[string]any)["1"]
+			if assert.Len(t, direct, 1) {
+				assert.Equal(t, from, direct.([]any)[0].(map[string]any)["id"])
+			}
+		})
+	}
+}

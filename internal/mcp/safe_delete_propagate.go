@@ -54,7 +54,7 @@ func (s *Server) buildPropagationPlanForPhase(ctx context.Context, g graph.Reade
 	var plan []callerPatch
 	seen := make(map[string]int)
 	for _, edge := range g.GetInEdges(target.ID) {
-		if !isReferencingEdgeKind(edge.Kind) {
+		if !graph.IsSymbolUse(edge.Kind) {
 			continue
 		}
 		patch := callerPatch{File: edge.FilePath, Line: edge.Line, Action: "manual", Reason: "reference has no verified isolated source occurrence", from: edge.From, target: edge.To, kind: edge.Kind}
