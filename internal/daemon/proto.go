@@ -1508,9 +1508,11 @@ type TrackedRepoStatus struct {
 	UnreadableFiles  int    `json:"unreadable_files,omitempty"`
 	IndexDegraded    bool   `json:"index_degraded,omitempty"`
 	// File watcher liveness for this repository. WatchMode is "live", "poller",
-	// or "failed" when a watcher is attached. WatcherFallback is true while the
-	// adaptive poller is covering for an unavailable native watcher and clears
-	// once background retry promotes the repository back to live watching.
+	// "poller_permanent", or "failed" when a watcher is attached.
+	// WatcherFallback is true while the adaptive poller is covering for a
+	// temporarily unavailable native watcher and clears once background retry
+	// promotes the repository back to live watching. Permanent slow-mount
+	// pollers ("poller_permanent") leave WatcherFallback false.
 	WatchMode                string `json:"watch_mode,omitempty"`
 	WatcherFallback          bool   `json:"watcher_fallback,omitempty"`
 	WatcherFallbackReason    string `json:"watcher_fallback_reason,omitempty"`

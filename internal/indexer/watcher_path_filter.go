@@ -19,10 +19,7 @@ import (
 // chain here too, so a removed ignore rule cannot keep hiding future events.
 // Unchanged policy reuses the compiled matcher; only a policy change schedules
 // the existing coalesced reconcile.
-type watcherExcludeFilter struct {
-	w        *Watcher
-	rewrites []rootRewrite
-}
+type watcherExcludeFilter struct{ w *Watcher }
 
 // ShouldInclude reports whether the backend should deliver an event for
 // path. A watcher with no matcher includes everything.
@@ -45,7 +42,6 @@ func (f *watcherExcludeFilter) ShouldInclude(path string) bool {
 		return true
 	}
 	root := f.w.indexer.rootPath
-	path = f.w.normalizeBackendEventPathWith(path, f.rewrites)
 	if root == "" {
 		return !m.MatchRelEither(path)
 	}
@@ -81,7 +77,7 @@ func (f *watcherExcludeFilter) ShouldSkipDir(path string) bool {
 	if m == nil {
 		return false
 	}
-	path = filepath.Clean(f.w.normalizeBackendEventPathWith(path, f.rewrites))
+	path = filepath.Clean(path)
 	rel := path
 	if root := f.w.indexer.rootPath; root != "" {
 		var err error

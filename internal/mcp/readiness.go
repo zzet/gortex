@@ -72,6 +72,10 @@ func (b *readinessBroadcaster) publishOver(build func(prior map[string]any) map[
 	}
 	b.mu.Lock()
 	out := build(b.state)
+	if out == nil {
+		b.mu.Unlock()
+		return
+	}
 	out["ts"] = time.Now().UTC().Format(time.RFC3339Nano)
 	hash := hashPayload(out)
 	if b.lastHash == hash {
@@ -275,6 +279,38 @@ func watchDegradedOverWarmup(prior, degraded map[string]any) map[string]any {
 	}
 	for k, v := range degraded {
 		out[k] = v
+	}
+	return out
+}
+
+// ClearWatchDegraded transitions readiness out of `degraded` back to the
+// warmup phase it was raised over once live file watching recovers, pushing
+// the update to subscribed sessions immediately. No-op when the current phase
+// is not `degraded`.
+func (s *Server) ClearWatchDegraded() {
+	if s == nil || s.readinessBroadcaster == nil {
+		return
+	}
+	s.readinessBroadcaster.publishOver(func(prior map[string]any) map[string]any {
+		return clearWatchDegradedOverWarmup(prior)
+	})
+}
+
+func clearWatchDegradedOverWarmup(prior map[string]any) map[string]any {
+	if prior == nil {
+		return nil
+	}
+	if phase, _ := prior["phase"].(string); phase != readinessPhaseWatchDegraded {
+		return nil
+	}
+	out := copyPayload(prior)
+	delete(out, "ts")
+	delete(out, "watch_degraded")
+	if wp, _ := out["warmup_phase"].(string); wp != "" {
+		out["phase"] = wp
+		delete(out, "warmup_phase")
+	} else {
+		out["phase"] = "ready"
 	}
 	return out
 }

@@ -291,3 +291,118 @@ func TestControllerStatusWiresLiveMultiWatcherStatusAndHealth(t *testing.T) {
 	assert.Equal(t, "live", st.TrackedRepos[0].WatchMode)
 	assert.False(t, st.TrackedRepos[0].WatcherFallback)
 }
+
+func TestPermanentSlowMountStatusAndHealthNotDegraded(t *testing.T) {
+	clock := newFakeHealthClock()
+	m := newTestHealthMonitor(clock)
+	m.dir = ""
+
+	statuses := map[string]indexer.RepoWatchStatus{
+		"wsl-repo": {
+			Prefix:         "wsl-repo",
+			Mode:           indexer.WatchModePollerPermanent,
+			PollerFallback: false,
+			Reason:         "slow mount detected — live edits reach the graph through the adaptive poller",
+			FallbackSince:  clock.t,
+			Retrying:       false,
+		},
+		"local-repo": {
+			Prefix: "local-repo",
+			Mode:   indexer.WatchModeLive,
+		},
+	}
+	m.setWatchStatuses(func() map[string]indexer.RepoWatchStatus { return statuses })
+
+	// Permanent slow-mount poller must NOT trigger degraded health or
+	// watcher_poller_fallback, even after terminal dwell.
+	snap := m.Snapshot()
+	assert.Equal(t, daemon.HealthStatusOK, snap.Status)
+	assert.Empty(t, snap.Reasons)
+	assert.False(t, snap.Unavailable)
+	clock.advance(2 * healthTerminalDwell)
+	snap = m.Snapshot()
+	assert.Equal(t, daemon.HealthStatusOK, snap.Status)
+	assert.Empty(t, snap.Reasons)
+
+	// Daemon status must record watch_mode="poller_permanent" without flagging
+	// WatcherFallback or printing "(retrying live watcher)".
+	st := daemon.StatusResponse{
+		Version:            "v0.65.0",
+		PID:                1234,
+		Ready:              true,
+		EnrichmentComplete: true,
+		Health:             &snap,
+		TrackedRepos: []daemon.TrackedRepoStatus{
+			{Prefix: "wsl-repo", Path: "/mnt/c/work/wsl-repo", Files: 30, Nodes: 80, Edges: 120},
+			{Prefix: "local-repo", Path: "/work/local-repo", Files: 15, Nodes: 40, Edges: 60},
+		},
+	}
+	applyWatcherStatus(&st, statuses)
+
+	assert.Equal(t, 0, st.WatcherFallbackRepos)
+	assert.Equal(t, string(indexer.WatchModePollerPermanent), st.TrackedRepos[0].WatchMode)
+	assert.False(t, st.TrackedRepos[0].WatcherFallback)
+	assert.Empty(t, st.TrackedRepos[0].WatcherFallbackReason)
+	assert.Zero(t, st.TrackedRepos[0].WatcherRetryCount)
+	assert.Zero(t, st.TrackedRepos[0].WatcherNextRetryUnix)
+	assert.Equal(t, "ok", repoStateLabel(st.TrackedRepos[0]))
+	assert.Empty(t, repoItemState(st.TrackedRepos[0]))
+	assert.NotContains(t, repoStatusSuffix(st.TrackedRepos[0]), "poller fallback")
+
+	var out bytes.Buffer
+	require.NoError(t, renderDaemonStatusTo(&out, st, "text"))
+	text := out.String()
+	assert.NotContains(t, text, "retrying live watcher")
+	assert.NotContains(t, text, "adaptive poller fallback")
+	assert.NotContains(t, text, "POLLER")
+	assert.NotContains(t, text, "degraded")
+
+	out.Reset()
+	require.NoError(t, renderDaemonStatusTo(&out, st, "json"))
+	var decoded daemon.StatusResponse
+	require.NoError(t, json.Unmarshal(out.Bytes(), &decoded))
+	assert.Equal(t, 0, decoded.WatcherFallbackRepos)
+	assert.Equal(t, "poller_permanent", decoded.TrackedRepos[0].WatchMode)
+	assert.False(t, decoded.TrackedRepos[0].WatcherFallback)
+}
+
+func TestHealthMonitorSnapshotNonBlockingWhileMultiWatcherStarts(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	repoA := filepath.Join(dir, "repo-a")
+	require.NoError(t, os.MkdirAll(repoA, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(repoA, "main.go"), []byte("package a\n\nfunc Hello() {}\n"), 0o644))
+
+	g := graph.New()
+	cm, err := config.NewConfigManager(filepath.Join(dir, "config.yaml"))
+	require.NoError(t, err)
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	mi := indexer.NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
+	t.Cleanup(func() { _ = mi.Close(context.Background()) })
+	res, err := mi.TrackRepoCtx(context.Background(), config.RepoEntry{Path: repoA})
+	require.NoError(t, err)
+
+	mw, err := indexer.NewMultiWatcher(mi, map[string]config.WatchConfig{
+		res.RepoPrefix: {Enabled: false, DebounceMs: 10},
+	}, zap.NewNop())
+	require.NoError(t, err)
+
+	m := newHealthMonitor(context.Background(), g, mi, zap.NewNop())
+	m.dir = ""
+	m.setWatchStatuses(mw.RepoWatchStatuses)
+
+	startDone := make(chan error, 1)
+	go func() { startDone <- mw.Start() }()
+
+	for range 10 {
+		t0 := time.Now()
+		_ = m.Snapshot()
+		assert.Less(t, time.Since(t0), 50*time.Millisecond)
+	}
+	require.NoError(t, <-startDone)
+	t.Cleanup(func() { _ = mw.Stop() })
+
+	snap := m.Snapshot()
+	assert.Equal(t, daemon.HealthStatusOK, snap.Status)
+}

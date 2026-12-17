@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -197,10 +198,13 @@ type Watcher struct {
 	fallbackRetrying   bool
 	retryLoopActive    bool
 	fallbackRetryWG    sync.WaitGroup
-	// backendRootRewrites maps Darwin resolved watch roots (e.g. /private/var/...)
-	// back to the caller-supplied watch root (e.g. /var/folders/... or a symlink).
-	backendRootRewrites atomic.Pointer[[]rootRewrite]
-	excludes            *excludes.Matcher
+	// Lock-free watch status snapshot for health and status probes.
+	// statusMu serializes snapshot rebuilds without ever being held while
+	// holding backendMu or degradedMu, or across callbacks/I/O.
+	statusMu       sync.Mutex
+	statusSnap     atomic.Pointer[RepoWatchStatus]
+	statusChangeCb atomic.Pointer[func()]
+	excludes       *excludes.Matcher
 	// currentExcludePatterns is installed by MultiWatcher for its configured
 	// repository. ConfigManager returns immutable, shared policy snapshots.
 	currentExcludePatterns     func() []string
@@ -281,13 +285,21 @@ type Watcher struct {
 	// readiness wait, retry before fallback, and background promotion
 	// deterministically without multi-second sleeps. Zero/nil in production.
 	newBackend               func(...fswatcher.WatcherOpt) (fswatcher.Watcher, error)
+	newBackendWithReady      func(ready chan struct{}, opts ...fswatcher.WatcherOpt) (fswatcher.Watcher, error)
 	backendReadyTimeout      time.Duration
 	backendReadyAttempts     int
 	backendReadyRetryBackoff time.Duration
 	startupPeerCount         int
 	nativeRetryInitialDelay  time.Duration
 	nativeRetryMaxDelay      time.Duration
+	nativeRetryJitterFn      func(time.Duration) time.Duration
 	nativeRetryHook          func(attempt int, err error)
+	nativePromoteSem         chan struct{}
+	slowWatchMountFn         func(string) bool
+	confirmProbeWritten      func(string)
+	startupBarrierMode       startupBarrierKind
+	beforePromoteCommit      func()
+	afterPromoteCommit       func()
 
 	// Storm-mode state. Guarded by stormMu so the hot per-file
 	// debounce path (mu) doesn't contend with rate-tracking.
@@ -414,9 +426,18 @@ var (
 type WatchMode string
 
 const (
-	WatchModeLive   WatchMode = "live"
-	WatchModePoller WatchMode = "poller"
-	WatchModeFailed WatchMode = "failed"
+	WatchModeLive            WatchMode = "live"
+	WatchModePoller          WatchMode = "poller"
+	WatchModePollerPermanent WatchMode = "poller_permanent"
+	WatchModeFailed          WatchMode = "failed"
+)
+
+type startupBarrierKind uint8
+
+const (
+	startupBarrierPlatformDefault startupBarrierKind = iota
+	startupBarrierDarwinMarkers
+	startupBarrierProbeConfirm
 )
 
 // RepoWatchStatus summarizes the live-vs-poller state of one repository's watcher.
@@ -431,11 +452,6 @@ type RepoWatchStatus struct {
 	Retrying       bool      `json:"retrying,omitempty"`
 }
 
-type rootRewrite struct {
-	from string
-	to   string
-}
-
 var watcherProbeSeq atomic.Uint64
 
 func nextProbeBase(index int) string {
@@ -444,19 +460,28 @@ func nextProbeBase(index int) string {
 
 // Startup barrier & background live-watcher promotion defaults.
 const (
-	// defaultStartupBarrierTimeout bounds watcher startup readiness and the
-	// Darwin startup marker barrier when no override is configured.
-	defaultStartupBarrierTimeout = 15 * time.Second
+	// defaultStartupBarrierTimeout matches the 5s single-repo startup default
+	// when no override is configured.
+	defaultStartupBarrierTimeout = 5 * time.Second
 	// maxAdaptiveStartupBarrierTimeout caps the automatic load-scaled budget
 	// used when starting many repositories concurrently or watching a large tree.
-	maxAdaptiveStartupBarrierTimeout = 60 * time.Second
+	maxAdaptiveStartupBarrierTimeout = 30 * time.Second
+	// adaptivePeerStep adds modest headroom per additional concurrently
+	// starting repository (22 repos -> 15.5s, 32 repos -> 20.5s, cap 30s).
+	adaptivePeerStep = 500 * time.Millisecond
+	// adaptiveFileStep adds bounded headroom for large trees so a single large
+	// monorepo gets modest extra room without saturating the full ceiling.
+	adaptiveFileChunkSize = 10_000
+	adaptiveFileStep      = 1 * time.Second
+	maxAdaptiveFileBump   = 10 * time.Second
 	// backendReadyTimeoutDefault preserves the historical constant name as an
 	// alias of defaultStartupBarrierTimeout.
 	backendReadyTimeoutDefault = defaultStartupBarrierTimeout
-	// defaultBackendReadyAttempts controls how many startup attempts Start makes
-	// on transient readiness timeout before falling back to the adaptive poller.
+	// defaultBackendReadyAttempts controls how many startup attempts share the
+	// startup barrier budget on transient readiness timeout before falling back
+	// to the adaptive poller.
 	defaultBackendReadyAttempts     = 2
-	backendReadyRetryBackoffDefault = 250 * time.Millisecond
+	backendReadyRetryBackoffDefault = 200 * time.Millisecond
 
 	// Background promotion retry backoff after falling back to the poller.
 	defaultNativeRetryInitialDelay = 30 * time.Second
@@ -502,10 +527,14 @@ func startupBarrierTimeout() time.Duration {
 func adaptiveStartupBarrierTimeout(peerCount, fileCount int) time.Duration {
 	d := defaultStartupBarrierTimeout
 	if peerCount > 1 {
-		d += time.Duration(peerCount-1) * 2 * time.Second
+		d += time.Duration(peerCount-1) * adaptivePeerStep
 	}
 	if fileCount > 0 {
-		d += time.Duration(fileCount/5000) * 5 * time.Second
+		fileBump := time.Duration(fileCount/adaptiveFileChunkSize) * adaptiveFileStep
+		if fileBump > maxAdaptiveFileBump {
+			fileBump = maxAdaptiveFileBump
+		}
+		d += fileBump
 	}
 	if d < defaultStartupBarrierTimeout {
 		return defaultStartupBarrierTimeout
@@ -514,6 +543,39 @@ func adaptiveStartupBarrierTimeout(peerCount, fileCount int) time.Duration {
 		return maxAdaptiveStartupBarrierTimeout
 	}
 	return d
+}
+
+// splitStartupAttemptBudgets partitions totalBudget across maxAttempts and
+// inter-attempt backoff so retrying a transient readiness timeout stays bounded
+// by totalBudget instead of multiplying worst-case startup latency.
+func splitStartupAttemptBudgets(totalBudget time.Duration, maxAttempts int, customBackoff time.Duration) ([]time.Duration, time.Duration) {
+	if maxAttempts <= 1 || totalBudget <= 0 {
+		return []time.Duration{totalBudget}, 0
+	}
+	gaps := time.Duration(maxAttempts - 1)
+	backoff := backendReadyRetryBackoffDefault
+	if customBackoff > 0 {
+		backoff = customBackoff
+	} else if maxBackoff := totalBudget / (5 * gaps); backoff > maxBackoff {
+		backoff = maxBackoff
+	}
+	if maxBackoff := totalBudget / (2 * gaps); backoff > maxBackoff {
+		backoff = maxBackoff
+	}
+	if backoff < 0 {
+		backoff = 0
+	}
+	work := totalBudget - gaps*backoff
+	if work < time.Duration(maxAttempts) {
+		return []time.Duration{totalBudget}, 0
+	}
+	perAttempt := work / time.Duration(maxAttempts)
+	budgets := make([]time.Duration, maxAttempts)
+	for i := range budgets {
+		budgets[i] = perAttempt
+	}
+	budgets[maxAttempts-1] += work - perAttempt*time.Duration(maxAttempts)
+	return budgets, backoff
 }
 
 func (w *Watcher) setStartupPeerCount(peers int) {
@@ -544,7 +606,7 @@ func (w *Watcher) effectiveBackendReadyTimeout() time.Duration {
 		// tests) target the FSEvents ordering marker barrier rather than
 		// FSEventStreamCreate/Start itself; keep the adaptive floor for stream
 		// creation while honoring all >=1s overrides for both phases.
-		if runtime.GOOS != "darwin" || d >= time.Second {
+		if !w.usesDarwinMarkerBarrier() || d >= time.Second {
 			return d
 		}
 	}
@@ -568,15 +630,22 @@ func (w *Watcher) effectiveReadyAttempts() int {
 	return defaultBackendReadyAttempts
 }
 
-func (w *Watcher) effectiveReadyRetryBackoff(readyTimeout time.Duration) time.Duration {
-	if w.backendReadyRetryBackoff > 0 {
-		return w.backendReadyRetryBackoff
+func (w *Watcher) usesDarwinMarkerBarrier() bool {
+	switch w.startupBarrierMode {
+	case startupBarrierDarwinMarkers:
+		return true
+	case startupBarrierProbeConfirm:
+		return false
+	default:
+		return runtime.GOOS == "darwin"
 	}
-	backoff := backendReadyRetryBackoffDefault
-	if half := readyTimeout / 2; half < backoff {
-		backoff = half
+}
+
+func (w *Watcher) isSlowWatchMount(path string) bool {
+	if w.slowWatchMountFn != nil {
+		return w.slowWatchMountFn(path)
 	}
-	return backoff
+	return slowWatchMount(path)
 }
 
 func nextRetryDelay(delay, maxDelay time.Duration) time.Duration {
@@ -587,6 +656,42 @@ func nextRetryDelay(delay, maxDelay time.Duration) time.Duration {
 		return maxDelay
 	}
 	return delay * 2
+}
+
+// jitterRetryDelay spreads background promotion wakeups uniformly across
+// [0.8*d, 1.2*d] (±20%) so repositories that fell back together do not retry
+// as a synchronized herd.
+func jitterRetryDelay(d time.Duration) time.Duration {
+	if d <= 0 {
+		return d
+	}
+	span := d / 5
+	if span <= 0 {
+		return d
+	}
+	offset := time.Duration(rand.Int64N(2*int64(span)+1)) - span
+	return d + offset
+}
+
+func (w *Watcher) applyNativeRetryJitter(d time.Duration) time.Duration {
+	if w.nativeRetryJitterFn != nil {
+		return w.nativeRetryJitterFn(d)
+	}
+	return jitterRetryDelay(d)
+}
+
+func (w *Watcher) isStopping() bool {
+	w.mu.Lock()
+	stopping := w.stopping
+	w.mu.Unlock()
+	return stopping
+}
+
+func backendPartialCount(fsw fswatcher.Watcher) int64 {
+	if fsw == nil {
+		return 0
+	}
+	return fsw.Stats().EventsPartial
 }
 
 // probeMarker is the substring embedded in handshake-probe filenames
@@ -753,10 +858,10 @@ type nativeStartOutcome struct {
 	err               error
 	fsw               fswatcher.Watcher
 	cancel            context.CancelFunc
-	rewrites          []rootRewrite
 	startupAccepted   chan bool
 	barrierIncomplete bool
 	barrierErr        error
+	partialCoverage   bool
 	bufferedEvents    []fswatcher.WatchEvent
 	bufferedOverflow  bool
 }
@@ -784,6 +889,7 @@ func (w *Watcher) startNativeAttempt(
 	readyTimeout, barrierTimeout time.Duration,
 	promoting bool,
 ) nativeStartOutcome {
+	attemptDeadline := time.Now().Add(readyTimeout)
 	ready := make(chan struct{})
 	// Own the events/dropped channels so the library never closes them on
 	// teardown. fswatcher's shutdown closes its events channel while its
@@ -799,22 +905,6 @@ func (w *Watcher) startNativeAttempt(
 	droppedSize := max(fswatcher.DefaultBufferSize/fswatcher.MaxDroppedBufferRatio, fswatcher.MinDroppedBuffer)
 	fswEvents := make(chan fswatcher.WatchEvent, fswatcher.DefaultBufferSize)
 	fswDropped := make(chan fswatcher.WatchEvent, droppedSize)
-
-	rewrites := make([]rootRewrite, 0, len(absPaths))
-	watchPaths := make([]string, 0, len(absPaths))
-	for _, absPath := range absPaths {
-		registered := backendWatchPath(absPath)
-		watchPaths = append(watchPaths, registered)
-		cleanReg := filepath.Clean(registered)
-		cleanAbs := filepath.Clean(absPath)
-		if cleanReg != cleanAbs {
-			rewrites = append(rewrites, rootRewrite{from: cleanReg, to: cleanAbs})
-		}
-	}
-	// Match the most specific resolved root first.
-	sort.Slice(rewrites, func(i, j int) bool {
-		return len(rewrites[i].from) > len(rewrites[j].from)
-	})
 
 	opts := []fswatcher.WatcherOpt{
 		// Disable fswatcher's internal debouncer. Its mergeEvents path
@@ -834,8 +924,8 @@ func (w *Watcher) startNativeAttempt(
 		// send-on-closed-channel race.
 		fswatcher.WithCustomChannels(fswEvents, fswDropped),
 	}
-	filter := &watcherExcludeFilter{w: w, rewrites: rewrites}
-	for _, wp := range watchPaths {
+	filter := &watcherExcludeFilter{w: w}
+	for _, absPath := range absPaths {
 		// Hand the backend our exclude matcher so events under ignored
 		// trees — .git, node_modules, vendor, target — are dropped at the
 		// source instead of crossing the event channel, the aggregator and
@@ -847,14 +937,21 @@ func (w *Watcher) startNativeAttempt(
 		// consulting the filter (fswatcher watcher_linux_inotify.go), and
 		// the filter is applied only on the event path. Cutting the watch
 		// count needs a change upstream.
-		opts = append(opts, fswatcher.WithPath(wp, fswatcher.WithPathFilter(filter)))
+		opts = append(opts, fswatcher.WithPath(backendWatchPath(absPath), fswatcher.WithPathFilter(filter)))
 	}
 
-	newBackend := fswatcher.New
-	if w.newBackend != nil {
-		newBackend = w.newBackend
+	var (
+		fsw fswatcher.Watcher
+		err error
+	)
+	switch {
+	case w.newBackendWithReady != nil:
+		fsw, err = w.newBackendWithReady(ready, opts...)
+	case w.newBackend != nil:
+		fsw, err = w.newBackend(opts...)
+	default:
+		fsw, err = fswatcher.New(opts...)
 	}
-	fsw, err := newBackend(opts...)
 	if err != nil {
 		return nativeStartOutcome{kind: nativeStartHardErr, err: err}
 	}
@@ -867,7 +964,6 @@ func (w *Watcher) startNativeAttempt(
 	out := nativeStartOutcome{
 		fsw:             fsw,
 		cancel:          cancel,
-		rewrites:        rewrites,
 		startupAccepted: startupAccepted,
 	}
 
@@ -945,15 +1041,31 @@ func (w *Watcher) startNativeAttempt(
 		}
 	}
 
+	// On Linux, inotify_add_watch can succeed on the root directory while
+	// hitting ENOSPC on subdirectories (recording EventsPartial > 0 instead of
+	// failing Watch). Never treat a partially covered candidate as a clean
+	// promotion recovery — abort it so we release its watches and keep the
+	// actionable fs.inotify.max_user_watches degraded warning intact.
+	if partial := backendPartialCount(fsw); partial > 0 {
+		if promoting {
+			out.abort()
+			return nativeStartOutcome{
+				kind: nativeStartExhausted,
+				err:  fmt.Errorf("watcher: inotify watch limit reached on %d subdirectories: %w", partial, syscall.ENOSPC),
+			}
+		}
+		out.partialCoverage = true
+	}
+
 	// FSEvents reports its stream as "started" before its startup replay has
 	// drained. Synthetic exists events and genuine writes are indistinguishable,
 	// so collect (never discard) the quiet-window prefix, then merge it with the
 	// ordered marker tail. Persisted file receipts remove unchanged replay paths
 	// in one batch query; genuine writes are reconciled before Start returns.
-	if runtime.GOOS == "darwin" {
-		initialReplay, err := w.drainInitialReplayFrom(fsw, 150*time.Millisecond, rewrites)
+	if w.usesDarwinMarkerBarrier() {
+		initialReplay, err := w.drainInitialReplayFrom(fsw, 150*time.Millisecond)
 		if err == nil {
-			err = w.reconcileInitialReplayThroughMarkersFrom(fsw, absPaths, barrierTimeout, rewrites, initialReplay)
+			err = w.reconcileInitialReplayThroughMarkersFrom(fsw, absPaths, barrierTimeout, initialReplay)
 		}
 		if err != nil {
 			if errors.Is(err, errWatcherStopped) {
@@ -979,15 +1091,33 @@ func (w *Watcher) startNativeAttempt(
 	} else {
 		// On Linux, fswatcher closes its ready channel as soon as the
 		// inotify FD is allocated, and initial watches may still be settling.
-		// Probe each path with a sentinel file and wait for the resulting
-		// event before accepting the native backend.
-		buffered, overflow, err := w.confirmBackendWatchActive(fsw, absPaths, readyTimeout)
+		// Probe each path with a sentinel file within the attempt's remaining
+		// budget and wait for the resulting event before accepting the backend.
+		confirmBudget := time.Until(attemptDeadline)
+		if confirmBudget <= 0 {
+			out.abort()
+			return nativeStartOutcome{
+				kind: nativeStartTimedOut,
+				err:  fmt.Errorf("watcher: backend did not become ready within %s", readyTimeout),
+			}
+		}
+		buffered, overflow, err := w.confirmBackendWatchActive(fsw, absPaths, confirmBudget)
 		if err != nil {
 			out.abort()
 			if errors.Is(err, errWatcherStopped) {
 				return nativeStartOutcome{kind: nativeStartStopped, err: errWatcherStopped}
 			}
 			return nativeStartOutcome{kind: nativeStartTimedOut, err: err}
+		}
+		if partial := backendPartialCount(fsw); partial > 0 {
+			if promoting {
+				out.abort()
+				return nativeStartOutcome{
+					kind: nativeStartExhausted,
+					err:  fmt.Errorf("watcher: inotify watch limit reached on %d subdirectories: %w", partial, syscall.ENOSPC),
+				}
+			}
+			out.partialCoverage = true
 		}
 		out.bufferedEvents = buffered
 		out.bufferedOverflow = overflow
@@ -1028,9 +1158,9 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 	if abs, err := filepath.Abs(probe); err == nil {
 		probe = abs
 	}
-	if slowWatchMount(probe) {
+	if w.isSlowWatchMount(probe) {
 		if w.logger != nil {
-			w.logger.Warn("watcher: slow mount detected — disabling native fsnotify, using adaptive poller fallback",
+			w.logger.Warn("watcher: slow mount detected — disabling native fsnotify, using adaptive poller",
 				zap.String("path", probe))
 		}
 		w.enterPollerFallback(nil, false, "slow mount detected — live edits reach the graph through the adaptive poller")
@@ -1049,11 +1179,12 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 	readyTimeout := w.effectiveBackendReadyTimeout()
 	barrierTimeout := w.effectiveMarkerBarrierTimeout()
 	maxAttempts := w.effectiveReadyAttempts()
-	retryBackoff := w.effectiveReadyRetryBackoff(readyTimeout)
+	attemptBudgets, retryBackoff := splitStartupAttemptBudgets(readyTimeout, maxAttempts, w.backendReadyRetryBackoff)
 
 	var out nativeStartOutcome
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		out = w.startNativeAttempt(absPaths, readyTimeout, barrierTimeout, false)
+	for attemptIdx, attemptBudget := range attemptBudgets {
+		attempt := attemptIdx + 1
+		out = w.startNativeAttempt(absPaths, attemptBudget, barrierTimeout, false)
 		switch out.kind {
 		case nativeStartOK:
 			goto accepted
@@ -1069,12 +1200,13 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 			w.enterPollerFallback(absPaths, true, "")
 			return nil
 		case nativeStartTimedOut:
-			if attempt < maxAttempts {
+			if attempt < len(attemptBudgets) {
 				if w.logger != nil {
 					w.logger.Warn("watcher: backend did not become ready in time — retrying startup before poller fallback",
 						zap.Int("attempt", attempt),
-						zap.Int("max_attempts", maxAttempts),
-						zap.Duration("timeout", readyTimeout),
+						zap.Int("max_attempts", len(attemptBudgets)),
+						zap.Duration("attempt_timeout", attemptBudget),
+						zap.Duration("total_budget", readyTimeout),
 						zap.Error(out.err))
 				}
 				if retryBackoff > 0 {
@@ -1107,7 +1239,9 @@ func (w *Watcher) Start(paths []string) (retErr error) {
 	}
 
 accepted:
-	if out.barrierIncomplete {
+	if out.partialCoverage {
+		w.noteWatchDegraded(syscall.ENOSPC)
+	} else if out.barrierIncomplete {
 		w.markDegraded(
 			"file watcher started without its startup ordering barrier — edits made during daemon startup may be missing until the next reindex (the adaptive poller covers ongoing changes)",
 			"watcher: startup marker barrier incomplete — continuing with the adaptive poller rather than leaving the repository unwatched",
@@ -1115,10 +1249,25 @@ accepted:
 		)
 	}
 
+	// Construct and start the adaptive poller OUTSIDE backendMu so git
+	// rev-parse never blocks status readers or backend lock transitions.
+	var poller *Poller
+	if w.config.Enabled || out.barrierIncomplete || out.partialCoverage {
+		poller = newPoller(w, w.indexer, w.logger)
+		poller.Start()
+	}
+
 	w.backendMu.Lock()
+	if w.isStopping() {
+		w.backendMu.Unlock()
+		out.abort()
+		if poller != nil {
+			poller.Stop()
+		}
+		return errWatcherStopped
+	}
 	w.fsw = out.fsw
 	w.fsCancel = out.cancel
-	w.storeBackendRootRewrites(out.rewrites)
 	w.degradedNoFsnotify = false
 	w.fallbackPollerOnly = false
 	w.fallbackPermanent = false
@@ -1127,24 +1276,24 @@ accepted:
 	w.fallbackNextRetry = time.Time{}
 	w.fallbackRetrying = false
 	w.loopStarted = true
-	// Launch the adaptive-interval poller alongside the fsnotify backend when
-	// explicitly opted in, or unconditionally when the Darwin startup barrier
-	// was incomplete so the advertised poller safety net is actually running.
-	if w.config.Enabled || out.barrierIncomplete {
-		w.poller = newPoller(w, w.indexer, w.logger)
-		w.poller.Start()
+	if poller != nil {
+		w.poller = poller
 	}
 	w.backendMu.Unlock()
+	w.publishWatchStatus()
 
-	loopLaunched = true
-	out.startupAccepted <- true
-	go w.loop()
+	// Replay buffered confirmation events BEFORE starting loop() so older
+	// buffered events are always handled strictly before newer live events.
 	for _, ev := range out.bufferedEvents {
 		w.handleEvent(ev)
 	}
 	if out.bufferedOverflow {
 		w.triggerOverflowReconcile("startup-confirm-overflow")
 	}
+
+	loopLaunched = true
+	out.startupAccepted <- true
+	go w.loop()
 	return nil
 }
 
@@ -1154,6 +1303,19 @@ accepted:
 // native watching once the backend can come up cleanly.
 func (w *Watcher) enterPollerFallback(absPaths []string, retryable bool, fallbackReason string) {
 	w.backendMu.Lock()
+	needPoller := w.poller == nil
+	w.backendMu.Unlock()
+
+	// Construct and start the poller OUTSIDE backendMu so git rev-parse
+	// never holds backendMu.
+	var candidatePoller *Poller
+	if needPoller {
+		candidatePoller = newPoller(w, w.indexer, w.logger)
+		candidatePoller.Start()
+	}
+
+	w.backendMu.Lock()
+	stopping := w.isStopping()
 	w.degradedNoFsnotify = true
 	w.fallbackPollerOnly = true
 	w.fallbackPermanent = !retryable
@@ -1163,15 +1325,25 @@ func (w *Watcher) enterPollerFallback(absPaths []string, retryable bool, fallbac
 	if w.fallbackSince.IsZero() {
 		w.fallbackSince = time.Now()
 	}
-	if w.fsw != nil {
-		w.fsw.Close()
-		w.fsw = nil
-	}
-	if w.poller == nil {
-		w.poller = newPoller(w, w.indexer, w.logger)
-		w.poller.Start()
+	oldFsw := w.fsw
+	w.fsw = nil
+	var discardPoller *Poller
+	if candidatePoller != nil {
+		if !stopping && w.poller == nil {
+			w.poller = candidatePoller
+		} else {
+			discardPoller = candidatePoller
+		}
 	}
 	w.backendMu.Unlock()
+
+	if oldFsw != nil {
+		oldFsw.Close()
+	}
+	if discardPoller != nil {
+		discardPoller.Stop()
+	}
+	w.publishWatchStatus()
 
 	if retryable && len(absPaths) > 0 {
 		w.startNativeRetryLoop(append([]string(nil), absPaths...))
@@ -1205,6 +1377,7 @@ func (w *Watcher) runNativeRetryLoop(absPaths []string) {
 		w.fallbackRetrying = false
 		w.fallbackNextRetry = time.Time{}
 		w.backendMu.Unlock()
+		w.publishWatchStatus()
 		w.fallbackRetryWG.Done()
 	}()
 
@@ -1223,13 +1396,18 @@ func (w *Watcher) runNativeRetryLoop(absPaths []string) {
 	delay := initialDelay
 	attempt := 0
 	for {
-		nextAt := time.Now().Add(delay)
+		wait := w.applyNativeRetryJitter(delay)
+		if wait <= 0 {
+			wait = delay
+		}
+		nextAt := time.Now().Add(wait)
 		w.backendMu.Lock()
 		w.fallbackRetrying = true
 		w.fallbackNextRetry = nextAt
 		w.backendMu.Unlock()
+		w.publishWatchStatus()
 
-		timer := time.NewTimer(delay)
+		timer := time.NewTimer(wait)
 		select {
 		case <-w.done:
 			if !timer.Stop() {
@@ -1247,6 +1425,7 @@ func (w *Watcher) runNativeRetryLoop(absPaths []string) {
 		w.fallbackRetryCount = attempt
 		w.fallbackNextRetry = time.Time{}
 		w.backendMu.Unlock()
+		w.publishWatchStatus()
 
 		err := w.tryPromoteNative(absPaths)
 		if errors.Is(err, errWatcherStopped) {
@@ -1276,6 +1455,15 @@ func (w *Watcher) tryPromoteNative(absPaths []string) error {
 	default:
 	}
 
+	if w.nativePromoteSem != nil {
+		select {
+		case w.nativePromoteSem <- struct{}{}:
+			defer func() { <-w.nativePromoteSem }()
+		case <-w.done:
+			return errWatcherStopped
+		}
+	}
+
 	readyTimeout := w.effectiveBackendReadyTimeout()
 	barrierTimeout := w.effectiveMarkerBarrierTimeout()
 	out := w.startNativeAttempt(absPaths, readyTimeout, barrierTimeout, true)
@@ -1283,17 +1471,21 @@ func (w *Watcher) tryPromoteNative(absPaths []string) error {
 		if out.kind == nativeStartStopped {
 			return errWatcherStopped
 		}
+		if out.kind == nativeStartExhausted {
+			w.noteWatchDegraded(out.err)
+		}
 		if out.err != nil {
 			return out.err
 		}
 		return errors.New("watcher: native promotion attempt did not become ready")
 	}
 
+	if w.beforePromoteCommit != nil {
+		w.beforePromoteCommit()
+	}
+
 	w.backendMu.Lock()
-	w.mu.Lock()
-	stopping := w.stopping
-	w.mu.Unlock()
-	if stopping {
+	if w.isStopping() {
 		w.backendMu.Unlock()
 		out.abort()
 		return errWatcherStopped
@@ -1306,7 +1498,6 @@ func (w *Watcher) tryPromoteNative(absPaths []string) error {
 	}
 	w.fsw = out.fsw
 	w.fsCancel = out.cancel
-	w.storeBackendRootRewrites(out.rewrites)
 	w.degradedNoFsnotify = false
 	w.fallbackPollerOnly = false
 	w.fallbackPermanent = false
@@ -1317,14 +1508,26 @@ func (w *Watcher) tryPromoteNative(absPaths []string) error {
 	w.loopStarted = true
 	w.backendMu.Unlock()
 
+	if w.afterPromoteCommit != nil {
+		w.afterPromoteCommit()
+	}
+
+	// Replay buffered confirmation events BEFORE starting loop() so older
+	// buffered events are always handled strictly before newer live events.
+	if !w.isStopping() {
+		for _, ev := range out.bufferedEvents {
+			if w.isStopping() {
+				break
+			}
+			w.handleEvent(ev)
+		}
+		if out.bufferedOverflow && !w.isStopping() {
+			w.triggerOverflowReconcile("watcher-promoted-overflow")
+		}
+	}
+
 	out.startupAccepted <- true
 	go w.loop()
-	for _, ev := range out.bufferedEvents {
-		w.handleEvent(ev)
-	}
-	if out.bufferedOverflow {
-		w.triggerOverflowReconcile("watcher-promoted-overflow")
-	}
 	if stopPoller != nil {
 		stopPoller.Stop()
 	}
@@ -1334,8 +1537,8 @@ func (w *Watcher) tryPromoteNative(absPaths []string) error {
 	}
 	// Catch up any edits that landed while waiting on the adaptive poller tick
 	// now that the live native stream is covering every future change.
-	if w.indexer != nil && w.indexer.rootPath != "" {
-		w.triggerOverflowReconcile("watcher-promoted")
+	if !w.isStopping() && w.indexer != nil && w.indexer.rootPath != "" {
+		w.triggerFullTreeReconcile("watcher-promoted", true)
 	}
 	return nil
 }
@@ -1378,6 +1581,9 @@ func (w *Watcher) confirmBackendWatchActive(
 				break
 			}
 			probes[probeBase] = struct{}{}
+			if w.confirmProbeWritten != nil {
+				w.confirmProbeWritten(probe)
+			}
 
 			wait := probeStep
 			if rem := time.Until(deadline); rem < wait {
@@ -1452,7 +1658,7 @@ func (w *Watcher) confirmBackendWatchActive(
 // drainInitialReplay reads from the watcher's current backend until `window`
 // of quiet has elapsed with no further events.
 func (w *Watcher) drainInitialReplay(window time.Duration) (map[string]fswatcher.WatchEvent, error) {
-	return w.drainInitialReplayFrom(w.fsw, window, w.loadBackendRootRewrites())
+	return w.drainInitialReplayFrom(w.fsw, window)
 }
 
 // drainInitialReplayFrom reads from fsw's events channel until `window` of
@@ -1463,7 +1669,6 @@ func (w *Watcher) drainInitialReplay(window time.Duration) (map[string]fswatcher
 func (w *Watcher) drainInitialReplayFrom(
 	fsw fswatcher.Watcher,
 	window time.Duration,
-	rewrites []rootRewrite,
 ) (map[string]fswatcher.WatchEvent, error) {
 	if fsw == nil {
 		return nil, nil
@@ -1484,7 +1689,7 @@ func (w *Watcher) drainInitialReplayFrom(
 			if !ok {
 				return nil, errors.New("watcher: event stream closed during startup replay drain")
 			}
-			if err := w.mergeInitialReplayEventWith(deferred, event, rewrites); err != nil {
+			if err := w.mergeInitialReplayEvent(deferred, event); err != nil {
 				return nil, err
 			}
 			if !t.Stop() {
@@ -1507,20 +1712,12 @@ func (w *Watcher) drainInitialReplayFrom(
 }
 
 func (w *Watcher) mergeInitialReplayEvent(events map[string]fswatcher.WatchEvent, event fswatcher.WatchEvent) error {
-	return w.mergeInitialReplayEventWith(events, event, w.loadBackendRootRewrites())
-}
-
-func (w *Watcher) mergeInitialReplayEventWith(
-	events map[string]fswatcher.WatchEvent,
-	event fswatcher.WatchEvent,
-	rewrites []rootRewrite,
-) error {
 	for _, eventType := range event.Types {
 		if eventType == fswatcher.EventOverflow {
 			return errors.New("watcher: event stream overflowed during startup replay barrier")
 		}
 	}
-	path := filepath.Clean(w.normalizeBackendEventPathWith(event.Path, rewrites))
+	path := filepath.Clean(normalizeEventPath(event.Path, w.indexer.rootPath))
 	if path == "." || isProbeMarkerPath(path) {
 		return nil
 	}
@@ -1564,14 +1761,13 @@ func (w *Watcher) reconcileInitialReplayThroughMarkers(
 	timeout time.Duration,
 	initialSets ...map[string]fswatcher.WatchEvent,
 ) error {
-	return w.reconcileInitialReplayThroughMarkersFrom(w.fsw, roots, timeout, w.loadBackendRootRewrites(), initialSets...)
+	return w.reconcileInitialReplayThroughMarkersFrom(w.fsw, roots, timeout, initialSets...)
 }
 
 func (w *Watcher) reconcileInitialReplayThroughMarkersFrom(
 	fsw fswatcher.Watcher,
 	roots []string,
 	timeout time.Duration,
-	rewrites []rootRewrite,
 	initialSets ...map[string]fswatcher.WatchEvent,
 ) error {
 	if fsw == nil || len(roots) == 0 {
@@ -1715,7 +1911,7 @@ func (w *Watcher) reconcileInitialReplayThroughMarkersFrom(
 			if isProbeMarkerPath(event.Path) {
 				continue
 			}
-			if err := w.mergeInitialReplayEventWith(deferred, event, rewrites); err != nil {
+			if err := w.mergeInitialReplayEvent(deferred, event); err != nil {
 				return fmt.Errorf("%w: %w", errStartupBarrierIncomplete, err)
 			}
 		case _, ok := <-droppedCh:
@@ -2160,6 +2356,7 @@ func (w *Watcher) markDegraded(reason, logMsg string, cause ...error) bool {
 	w.degradedLogged = true
 	cb := w.degradedCb
 	w.degradedMu.Unlock()
+	w.publishWatchStatus()
 	if first {
 		if w.logger != nil {
 			fields := make([]zap.Field, 0, 1)
@@ -2178,28 +2375,49 @@ func (w *Watcher) markDegraded(reason, logMsg string, cause ...error) bool {
 }
 
 // clearDegraded clears any recorded watcher-degradation state after a
-// background retry promotes the watcher back to live native watching.
+// background retry promotes the watcher back to live native watching,
+// republishes the lock-free watch status snapshot, and notifies the registered
+// degraded callback with "" so subscribers transition out of degraded state
+// immediately without waiting for a poll.
 func (w *Watcher) clearDegraded() {
 	w.degradedMu.Lock()
+	wasDegraded := w.degradedReason != ""
 	w.degradedReason = ""
 	w.degradedLogged = false
+	cb := w.degradedCb
 	w.degradedMu.Unlock()
+	w.publishWatchStatus()
+	if wasDegraded && cb != nil && !w.isStopping() {
+		cb("")
+	}
 }
 
-// WatchStatus returns a lock-safe snapshot of whether this watcher is running
-// live on its native backend or in adaptive-poller fallback mode.
-func (w *Watcher) WatchStatus() RepoWatchStatus {
-	w.backendMu.Lock()
-	pollerOnly := w.fallbackPollerOnly
-	fallbackReason := w.fallbackReason
-	since := w.fallbackSince
-	retryCount := w.fallbackRetryCount
-	nextRetry := w.fallbackNextRetry
-	retrying := w.fallbackRetrying
-	w.backendMu.Unlock()
+func (w *Watcher) setStatusChangeCallback(cb func()) {
+	if cb == nil {
+		w.statusChangeCb.Store(nil)
+		return
+	}
+	w.statusChangeCb.Store(&cb)
+}
 
-	degraded := w.DegradedReason()
+func buildWatchStatus(
+	pollerOnly, permanent bool,
+	fallbackReason, degraded string,
+	since time.Time,
+	retryCount int,
+	nextRetry time.Time,
+	retrying bool,
+) RepoWatchStatus {
 	if pollerOnly {
+		if permanent {
+			return RepoWatchStatus{
+				Mode:           WatchModePollerPermanent,
+				PollerFallback: false,
+				Reason:         fallbackReason,
+				FallbackSince:  since,
+				Retrying:       false,
+			}
+		}
 		reason := degraded
 		if reason == "" {
 			reason = fallbackReason
@@ -2220,8 +2438,55 @@ func (w *Watcher) WatchStatus() RepoWatchStatus {
 	}
 }
 
+// publishWatchStatus rebuilds and atomically publishes the watcher's current
+// RepoWatchStatus snapshot, then notifies any parent MultiWatcher so its
+// lock-free aggregate snapshot reflects the transition immediately.
+// Must never be called while holding backendMu or degradedMu.
+func (w *Watcher) publishWatchStatus() {
+	w.statusMu.Lock()
+	w.backendMu.Lock()
+	pollerOnly := w.fallbackPollerOnly
+	permanent := w.fallbackPermanent
+	fallbackReason := w.fallbackReason
+	since := w.fallbackSince
+	retryCount := w.fallbackRetryCount
+	nextRetry := w.fallbackNextRetry
+	retrying := w.fallbackRetrying
+	w.backendMu.Unlock()
+
+	w.degradedMu.RLock()
+	degraded := w.degradedReason
+	w.degradedMu.RUnlock()
+
+	snap := buildWatchStatus(pollerOnly, permanent, fallbackReason, degraded, since, retryCount, nextRetry, retrying)
+	w.statusSnap.Store(&snap)
+	w.statusMu.Unlock()
+
+	if cb := w.statusChangeCb.Load(); cb != nil && *cb != nil {
+		(*cb)()
+	}
+}
+
+// WatchStatus returns a lock-free snapshot of whether this watcher is running
+// live on its native backend, in adaptive-poller fallback mode, or on a
+// permanent slow-mount poller.
+func (w *Watcher) WatchStatus() RepoWatchStatus {
+	if w == nil {
+		return RepoWatchStatus{}
+	}
+	if snap := w.statusSnap.Load(); snap != nil {
+		return *snap
+	}
+	return RepoWatchStatus{Mode: WatchModeLive}
+}
+
 func (w *Watcher) loop() {
 	defer w.signalStopped()
+	select {
+	case <-w.done:
+		return
+	default:
+	}
 	w.backendMu.Lock()
 	fsw := w.fsw
 	w.backendMu.Unlock()
@@ -2234,6 +2499,11 @@ func (w *Watcher) loop() {
 	eventsCh := fsw.Events()
 	droppedCh := fsw.Dropped()
 	for {
+		select {
+		case <-w.done:
+			return
+		default:
+		}
 		select {
 		case <-w.done:
 			return
@@ -2323,6 +2593,10 @@ func (w *Watcher) beginReconcileWork() bool {
 // observes it after the current walk and runs one follow-up. Best-effort and
 // logged — the event loop is never blocked.
 func (w *Watcher) triggerOverflowReconcile(reason string) {
+	w.triggerFullTreeReconcile(reason, false)
+}
+
+func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 	if !w.beginReconcileWork() {
 		return
 	}
@@ -2336,9 +2610,15 @@ func (w *Watcher) triggerOverflowReconcile(reason string) {
 	w.reconcileMu.Unlock()
 
 	if w.logger != nil {
-		w.logger.Warn("watcher: event signal lost — scheduling full-tree reconcile",
-			zap.String("reason", reason),
-			zap.String("root", w.indexer.rootPath))
+		if expected {
+			w.logger.Info("watcher: live watcher promoted — scheduling catch-up reconcile",
+				zap.String("reason", reason),
+				zap.String("root", w.indexer.rootPath))
+		} else {
+			w.logger.Warn("watcher: event signal lost — scheduling full-tree reconcile",
+				zap.String("reason", reason),
+				zap.String("root", w.indexer.rootPath))
+		}
 	}
 
 	go func() {
@@ -2531,7 +2811,7 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 		}
 	}
 
-	path := w.normalizeBackendEventPath(event.Path)
+	path := normalizeEventPath(event.Path, w.indexer.rootPath)
 	// Guarded edits use atomic temp files in the watched directory. They are
 	// implementation artifacts, not source changes; indexing them duplicates
 	// the subsequent target-file patch and can monopolize the serialized queue.
@@ -4593,45 +4873,6 @@ func (w *Watcher) snapshotSymbols(graphKey string) []*graph.Node {
 //     is belt-and-braces, but it also keeps the debounce/batch maps
 //     (keyed on this path directly) free of accidental NFD/NFC
 //     duplicates for the same file.
-func (w *Watcher) storeBackendRootRewrites(rewrites []rootRewrite) {
-	if len(rewrites) == 0 {
-		w.backendRootRewrites.Store(nil)
-		return
-	}
-	cp := append([]rootRewrite(nil), rewrites...)
-	w.backendRootRewrites.Store(&cp)
-}
-
-func (w *Watcher) loadBackendRootRewrites() []rootRewrite {
-	if p := w.backendRootRewrites.Load(); p != nil {
-		return *p
-	}
-	return nil
-}
-
-func (w *Watcher) normalizeBackendEventPath(path string) string {
-	return w.normalizeBackendEventPathWith(path, w.loadBackendRootRewrites())
-}
-
-func (w *Watcher) normalizeBackendEventPathWith(path string, rewrites []rootRewrite) string {
-	path = pathkey.Normalize(path)
-	for _, rw := range rewrites {
-		if path == rw.from {
-			path = rw.to
-			break
-		}
-		if strings.HasPrefix(path, rw.from+string(filepath.Separator)) {
-			path = rw.to + path[len(rw.from):]
-			break
-		}
-	}
-	root := ""
-	if w != nil && w.indexer != nil {
-		root = w.indexer.rootPath
-	}
-	return normalizeEventPath(path, root)
-}
-
 func normalizeEventPath(path, rootPath string) string {
 	path = pathkey.Normalize(path)
 	if runtime.GOOS != "darwin" {
@@ -4647,8 +4888,7 @@ func normalizeEventPath(path, rootPath string) string {
 		return path
 	}
 	stripped := path[len("/private"):]
-	cleanRoot := filepath.Clean(rootPath)
-	if stripped != cleanRoot && !strings.HasPrefix(stripped, cleanRoot+string(filepath.Separator)) {
+	if !strings.HasPrefix(stripped, rootPath) {
 		// Different prefix entirely — leave the canonical form alone.
 		return path
 	}
