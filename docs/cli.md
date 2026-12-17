@@ -16,7 +16,7 @@ gortex gain [flags]          Forward-looking per-call USD savings projection fro
 gortex context [flags]       Generate portable context briefing for a task
 gortex savings [flags]       Token-savings dashboard (Today / Last 7 days / All time + USD avoided)
 gortex status [flags]        Show index status (per-repo and per-project in multi-repo mode)
-gortex repos [--json]        List every tracked repo with git head-commit SHA, last-indexed time, and a freshness flag (MISSING when the path is gone; recovering, passes pending or recovery stopped while interrupted work is outstanding, listed under work_outstanding in --json)
+gortex repos [--json]        List every tracked repo with git head-commit SHA, last-indexed time, and a freshness flag (MISSING when the path is gone; recovering, passes pending or recovery stopped while interrupted work is outstanding, listed under work_outstanding in --json; restamping / restamp failed during a workspace/project re-stamp)
 gortex repos <sub>           families / explain-view / forget / reconcile / set-primary — worktree and checkout administration (see worktrees.md)
 gortex track <path>          Add a repository to the tracked workspace
 gortex untrack <path>        Remove a repository from the tracked workspace
@@ -275,6 +275,24 @@ After a rename, replacement (including an editor's atomic save), or symlink
 retarget, inspect the file again and replace the YAML entry. Identity checks
 require creation-time and file ID metadata on macOS, Linux, or Windows.
 Filesystems without the required metadata cannot grant a file.
+
+## Repository inventory (`gortex repos`)
+
+`gortex repos` (and `gortex repos --json`) lists every repository registered in
+`~/.gortex/config.yaml` with its current git `HEAD` commit, the base-corpus
+`repo_index_state` row from the SQLite store, and any durable `work_outstanding`
+records (`recovering`, `passes pending`, `recovery stopped`).
+
+When a daemon is running, `gortex repos` also makes a best-effort daemon probe
+(`ControlProbe`) to read each repository's live `tracked_repos[].restamp_state`.
+If no daemon is reachable or the probe times out, the command falls back cleanly
+to the store rows alone. A repository whose workspace or project slug changed
+displays `restamping` while the background re-stamp/re-index is running or
+retrying (ahead of the re-track work record the re-stamp itself creates), or
+`restamp failed` once retries are exhausted (and emits `"restamp_state":
+"restamping" | "failed"` under `gortex repos --json`). A `restamp failed` state
+remains until the next `gortex daemon reload`, `gortex track`, `gortex untrack`,
+or `gortex daemon restart`.
 
 ## Worktrees and checkouts
 
