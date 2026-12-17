@@ -222,6 +222,185 @@ func TestRiskGatePageRankProvesRiskOnPartialScan(t *testing.T) {
 	require.Contains(t, msg, "lower bound")
 }
 
+// Fail only optional reads. Keep the published generation, adjacency, and
+// visibility behavior of the real store for the rest of the contract.
+type riskGateMetricsStore struct {
+	*store_sqlite.Store
+	topErr      error
+	failPageFor string
+	onTop       func()
+}
+
+func (s *riskGateMetricsStore) TopAnalysisNodeMetrics(generationID int64, metric graph.AnalysisMetric, limit int, cursor *graph.AnalysisMetricCursor) ([]graph.AnalysisNodeMetric, *graph.AnalysisMetricCursor, error) {
+	if s.onTop != nil {
+		s.onTop()
+	}
+	if s.topErr != nil {
+		return nil, nil, s.topErr
+	}
+	return s.Store.TopAnalysisNodeMetrics(generationID, metric, limit, cursor)
+}
+
+func (s *riskGateMetricsStore) AnalysisNodeMetrics(generationID int64, ids []string) ([]graph.AnalysisNodeMetric, error) {
+	if slices.Contains(ids, s.failPageFor) {
+		return nil, errors.New("failed metrics page")
+	}
+	return s.Store.AnalysisNodeMetrics(generationID, ids)
+}
+
+func riskGateMetricsServer(t *testing.T) (*Server, *riskGateMetricsStore, string) {
+	t.Helper()
+	t.Setenv("GORTEX_RISK_GATE", "")
+	t.Setenv("GORTEX_RISK_GATE_MIN_CALLERS", "2")
+	t.Setenv("GORTEX_RISK_ACK_TTL", "1h")
+	srv, store := newEmptySQLiteBackedServer(t)
+	srv.memories = newMemoryManager("", "")
+	addRiskGateRows(store, "Hub", graph.EdgeCalls, 2, 2)
+	addRiskGateRows(store, "Low", graph.EdgeCalls, 1, 1)
+	srv.analysisMu.Lock()
+	metrics := srv.populateAnalysisLocked()
+	srv.analysisMu.Unlock()
+	require.NoError(t, metrics.cacheSaveErr)
+	wrapped := &riskGateMetricsStore{Store: store.ViewScopedAnalysis()}
+	srv.indexer = nil
+	srv.graph = wrapped
+	top, _, err := srv.topAnalysisNodeMetrics(graph.AnalysisMetricPageRank, 1, nil)
+	require.NoError(t, err)
+	require.Len(t, top, 1)
+	require.Positive(t, top[0].PageRank)
+	return srv, wrapped, top[0].NodeID
+}
+
+func TestRiskGatePageRankTopFailureAckLifecycle(t *testing.T) {
+	srv, store, _ := riskGateMetricsServer(t)
+	// Even this sentinel is a failed query once a receipt was obtained.
+	store.topErr = fmt.Errorf("private backend detail: %w", errAnalysisGenerationUnavailable)
+	srv.memories.store.Entries = []persistence.MemoryEntry{
+		{Tags: []string{riskAckTag}, SymbolIDs: []string{"Low"}, UpdatedAt: time.Now().Add(-2 * time.Hour)},
+		{Tags: []string{riskAckTag}, SymbolIDs: []string{"Other"}, AutoLinks: []string{"Gone"}, UpdatedAt: time.Now()},
+	}
+	args := map[string]any{"source": "symbols", "symbols": "Hub,Low,Gone"}
+	env := contractEnvelope(t, srv, args)
+	require.Positive(t, env.Risk.PageRank, "an unavailable maximum does not erase raw scores")
+	require.False(t, hasErrorRiskGate(env))
+
+	args["risk_gate"] = true
+	env = contractEnvelope(t, srv, args)
+	require.Equal(t, verdictRefuse, env.Verdict)
+	require.False(t, env.Risk.LowerBound)
+	for _, id := range []string{"Hub", "Low", "Gone"} {
+		msg := requireRiskGateReason(t, env.Reasons, id, "error")
+		require.Contains(t, msg, "PageRank")
+		require.Contains(t, msg, "ack:true")
+		require.NotContains(t, msg, "private backend detail")
+		require.NotContains(t, msg, "caller scan")
+		require.Equal(t, id == "Hub", strings.Contains(msg, "load-bearing"), msg)
+	}
+
+	ackRiskSymbols(t, srv, "Hub")
+	env = contractEnvelope(t, srv, args)
+	require.Equal(t, verdictRefuse, env.Verdict)
+	requireRiskGateReason(t, env.Reasons, "Hub", "warn")
+	requireRiskGateReason(t, env.Reasons, "Low", "error")
+	requireRiskGateReason(t, env.Reasons, "Gone", "error")
+
+	ackRiskSymbols(t, srv, "Low", "Gone")
+	env = contractEnvelope(t, srv, args)
+	require.Equal(t, verdictWarn, env.Verdict)
+	for _, id := range []string{"Hub", "Low", "Gone"} {
+		msg := requireRiskGateReason(t, env.Reasons, id, "warn")
+		require.Contains(t, msg, "PageRank")
+		require.NotContains(t, msg, "lower bound")
+	}
+
+	srv.guardRules = []config.GuardRule{{Kind: "co-change", Source: "src", Target: "tests", Severity: "error", Message: "tests required"}}
+	env = contractEnvelope(t, srv, args)
+	require.Equal(t, verdictRefuse, env.Verdict)
+	require.False(t, hasErrorRiskGate(env))
+	require.True(t, slices.ContainsFunc(env.Reasons, func(r changeReason) bool {
+		return r.Family == "co_change" && r.Severity == "error"
+	}), "missing blocking guard: %+v", env.Reasons)
+}
+
+func TestRiskGatePageRankLaterPageFailure(t *testing.T) {
+	srv, store, topID := riskGateMetricsServer(t)
+	store.failPageFor = "Unresolved"
+	ids := make([]string, analysisGenerationQueryMax)
+	ids[0] = topID
+	for i := 1; i < len(ids); i++ {
+		ids[i] = fmt.Sprintf("Other%d", i)
+	}
+	ids = append(ids, "Unresolved", "Gone")
+	p := &prediction{impactIDs: ids, riskGate: true}
+	selected := graph.New()
+	addRiskGateRows(selected, "Unresolved", graph.EdgeCalls, 2, 2)
+	ctx := withRequestView(t.Context(), &requestView{reader: selected})
+	reasons := srv.riskGateReasons(ctx, p, changeRisk{})
+	require.Len(t, reasons, 3, "a failed second page must not gate a completed first page")
+	require.Contains(t, requireRiskGateReason(t, reasons, topID, "error"), "load-bearing")
+	for _, id := range []string{"Unresolved", "Gone"} {
+		msg := requireRiskGateReason(t, reasons, id, "error")
+		require.Contains(t, msg, "PageRank")
+		require.Equal(t, id == "Unresolved", strings.Contains(msg, "load-bearing"), msg)
+		require.NotContains(t, msg, "lower bound")
+	}
+	ackRiskSymbols(t, srv, topID, "Unresolved", "Gone")
+	reasons = srv.riskGateReasons(ctx, p, changeRisk{})
+	requireRiskGateReason(t, reasons, topID, "info")
+	for _, id := range []string{"Unresolved", "Gone"} {
+		require.Contains(t, requireRiskGateReason(t, reasons, id, "warn"), "PageRank")
+	}
+}
+
+func TestRiskGatePageRankFailureAndScanOverflow(t *testing.T) {
+	srv, store, topID := riskGateMetricsServer(t)
+	store.failPageFor = topID
+	selected := graph.New()
+	addRiskGateRows(selected, topID, graph.EdgeValueFlow, analysis.ImpactNeighborLimit+1, 1)
+	ctx := withRequestView(t.Context(), &requestView{reader: selected})
+	p := &prediction{impactIDs: []string{topID}, riskGate: true}
+	for _, severity := range []string{"error", "warn"} {
+		if severity == "warn" {
+			ackRiskSymbols(t, srv, topID)
+		}
+		msg := requireRiskGateReason(t, srv.riskGateReasons(ctx, p, changeRisk{}), topID, severity)
+		require.Contains(t, msg, "load-bearing", "the top row proved the threshold independently")
+		require.Contains(t, msg, "lower bound")
+		require.Contains(t, msg, "PageRank")
+	}
+}
+
+func TestRiskGatePageRankSingleGeneration(t *testing.T) {
+	srv, store, topID := riskGateMetricsServer(t)
+	t.Setenv("GORTEX_RISK_GATE_MIN_CALLERS", "3")
+	// Withdraw the receipt while the captured generation is still readable.
+	store.onTop = func() {
+		srv.analysisMu.Lock()
+		srv.analysisGenerationReady = false
+		srv.analysisMu.Unlock()
+	}
+	args := map[string]any{"source": "symbols", "symbols": topID, "risk_gate": true}
+	env := contractEnvelope(t, srv, args)
+	require.Positive(t, env.Risk.PageRank)
+	require.Contains(t, requireRiskGateReason(t, env.Reasons, topID, "error"), "load-bearing")
+	env = contractEnvelope(t, srv, args)
+	require.Zero(t, env.Risk.PageRank)
+	require.False(t, hasErrorRiskGate(env), "a missing generation is optional on the next request")
+}
+
+func TestRiskGatePageRankCancellationRefusesFreshAck(t *testing.T) {
+	srv, store, topID := riskGateMetricsServer(t)
+	ackRiskSymbols(t, srv, topID)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store.onTop = cancel
+	store.topErr = context.Canceled
+	p := &prediction{impactIDs: []string{topID}, riskGate: true}
+	msg := requireRiskGateReason(t, srv.riskGateReasons(ctx, p, changeRisk{}), "", "error")
+	require.Contains(t, msg, context.Canceled.Error())
+	require.NotContains(t, msg, "ack:true")
+}
+
 type failingRiskGateMask struct {
 	*graph.Graph
 	err error

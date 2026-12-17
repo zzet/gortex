@@ -140,6 +140,7 @@ type prediction struct {
 	changed           []changedSymbolRef
 	changedIDs        []string // raw inventory for guards and freshness
 	impactIDs         []string // structural seeds for blast radius and centrality
+	centrality        *riskGateCentrality
 	nodes             []*graph.Node
 	step              *simulationStep
 	impact            *analysis.ImpactResult
@@ -586,18 +587,8 @@ func (s *Server) scoreChangeRisk(p *prediction) changeRisk {
 		lowerBound = p.impact.LowerBound
 		impactRisk = p.impact.Risk
 	}
-	var maxPR float64
-	if metrics, err := s.analysisNodeMetricsBatched(p.impactIDs); err == nil {
-		for _, metric := range metrics {
-			if metric.PageRank > maxPR {
-				maxPR = metric.PageRank
-			}
-		}
-	}
-	prNorm := 0.0
-	if globalMax := s.topAnalysisMetricValue(graph.AnalysisMetricPageRank); globalMax > 0 {
-		prNorm = maxPR / globalMax
-	}
+	centrality := s.changeCentrality(p)
+	maxPR, prNorm := centrality.maxPR, centrality.normalized()
 	score := int(100 * (0.6*saturate(float64(blast), 30) + 0.4*prNorm))
 	if score > 100 {
 		score = 100

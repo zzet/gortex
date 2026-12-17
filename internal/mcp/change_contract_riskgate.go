@@ -2,11 +2,11 @@ package mcp
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	mcp "github.com/mark3labs/mcp-go/mcp"
@@ -66,32 +66,75 @@ func riskGateCallerThreshold() int {
 }
 
 type riskGateTarget struct {
-	id          string
-	loadBearing bool
-	incomplete  bool
+	id                string
+	loadBearing       bool
+	fanInTruncated    bool
+	centralityUnknown bool
 }
 
-// PageRank is optional until analysis is published. A failed query against
-// a published generation, unlike an absent generation, must not clear a gate.
-func (s *Server) riskGateCentrality(ids []string) (map[string]bool, error) {
-	top, _, err := s.topAnalysisNodeMetrics(graph.AnalysisMetricPageRank, 1, nil)
-	if errors.Is(err, errAnalysisGenerationUnavailable) {
-		return nil, nil
+type riskGateCentrality struct {
+	maxPR, globalMax float64
+	central          map[string]bool
+	unknownFrom      int // first impact ID without a reliable comparison after a read failure
+}
+
+func (c *riskGateCentrality) normalized() float64 {
+	if c.globalMax <= 0 {
+		return 0
 	}
-	if err != nil || len(top) == 0 || top[0].PageRank <= 0 {
-		return nil, err
+	return c.maxPR / c.globalMax
+}
+
+func (c *riskGateCentrality) observe(metric graph.AnalysisNodeMetric) {
+	c.maxPR = max(c.maxPR, metric.PageRank)
+	if c.globalMax > 0 && metric.PageRank/c.globalMax >= riskGatePRThreshold {
+		if c.central == nil {
+			c.central = make(map[string]bool)
+		}
+		c.central[metric.NodeID] = true
 	}
-	metrics, err := s.analysisNodeMetricsBatched(ids)
+}
+
+// Share one generation and its read failures between scoring and the gate.
+// A missing generation is optional; a failed comparison on a published one
+// requires review. The prediction already contains unique structural IDs.
+func (s *Server) changeCentrality(p *prediction) *riskGateCentrality {
+	if p.centrality != nil {
+		return p.centrality
+	}
+	ids := p.impactIDs
+	c := &riskGateCentrality{unknownFrom: len(ids)}
+	p.centrality = c
+	if len(ids) == 0 {
+		return c
+	}
+	query, header, ok := s.activeAnalysisQuery()
+	if !ok {
+		return c
+	}
+	top, _, err := query.TopAnalysisNodeMetrics(header.GenerationID, graph.AnalysisMetricPageRank, 1, nil)
 	if err != nil {
-		return nil, err
+		// The raw maximum still belongs in the score, but no comparison is safe.
+		c.unknownFrom = 0
+	} else if len(top) != 0 {
+		c.globalMax = top[0].PageRank
 	}
-	central := make(map[string]bool)
-	for _, metric := range metrics {
-		if metric.PageRank/top[0].PageRank >= riskGatePRThreshold {
-			central[metric.NodeID] = true
+	for start := 0; start < len(ids); start += analysisGenerationQueryMax {
+		end := min(start+analysisGenerationQueryMax, len(ids))
+		page, err := query.AnalysisNodeMetrics(header.GenerationID, ids[start:end])
+		if err != nil {
+			c.unknownFrom = min(c.unknownFrom, start)
+			// The top row itself can prove risk even on an unread page.
+			if c.globalMax > 0 && slices.Contains(ids[start:], top[0].NodeID) {
+				c.observe(top[0])
+			}
+			break
+		}
+		for _, metric := range page {
+			c.observe(metric)
 		}
 	}
-	return central, nil
+	return c
 }
 
 // Use all structural IDs, not just resolved nodes: the shared scan can stop
@@ -104,16 +147,19 @@ func (s *Server) riskGatedSymbols(ctx context.Context, p *prediction) ([]riskGat
 	if err != nil {
 		return nil, fmt.Errorf("caller fan-in: %w", err)
 	}
-	central, err := s.riskGateCentrality(p.impactIDs)
-	if err != nil {
-		return nil, fmt.Errorf("PageRank: %w", err)
+	centrality := s.changeCentrality(p)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	threshold := riskGateCallerThreshold()
 	var out []riskGateTarget
-	for _, id := range p.impactIDs {
-		loadBearing := fanIn.Counts[id] >= threshold || central[id]
-		if loadBearing || fanIn.Truncated {
-			out = append(out, riskGateTarget{id: id, loadBearing: loadBearing, incomplete: fanIn.Truncated})
+	for i, id := range p.impactIDs {
+		loadBearing := fanIn.Counts[id] >= threshold || centrality.central[id]
+		unknown := i >= centrality.unknownFrom
+		if loadBearing || fanIn.Truncated || unknown {
+			out = append(out, riskGateTarget{
+				id: id, loadBearing: loadBearing, fanInTruncated: fanIn.Truncated, centralityUnknown: unknown,
+			})
 		}
 	}
 	return out, ctx.Err()
@@ -154,8 +200,7 @@ func (s *Server) recordRiskAck(id, author string, risk changeRisk) (string, erro
 	})
 }
 
-// riskGateReasons checks each gated symbol for a fresh ack and returns refuse
-// reasons for those lacking one.
+// A fresh ack clears the per-symbol requirement, not uncertainty in the evidence.
 func (s *Server) riskGateReasons(ctx context.Context, p *prediction, risk changeRisk) []changeReason {
 	gated, err := s.riskGatedSymbols(ctx, p)
 	if err != nil {
@@ -163,17 +208,21 @@ func (s *Server) riskGateReasons(ctx context.Context, p *prediction, risk change
 	}
 	reasons := make([]changeReason, 0, len(gated))
 	for _, target := range gated {
-		basis := "load-bearing"
-		if target.incomplete {
-			basis = "caller scan incomplete; fan-in is a lower bound"
-			if target.loadBearing {
-				basis = "load-bearing; " + basis
-			}
+		parts := make([]string, 0, 3)
+		if target.loadBearing {
+			parts = append(parts, "load-bearing")
 		}
+		if target.fanInTruncated {
+			parts = append(parts, "caller scan incomplete; fan-in is a lower bound")
+		}
+		if target.centralityUnknown {
+			parts = append(parts, "PageRank metrics read failed")
+		}
+		basis := strings.Join(parts, "; ")
 		r := changeReason{Family: "risk_gate", Symbol: target.id}
 		if s.hasFreshAck(target.id) {
 			r.Severity, r.Confidence = "info", 1
-			if target.incomplete {
+			if target.fanInTruncated || target.centralityUnknown {
 				r.Severity = "warn"
 			}
 			r.Message = fmt.Sprintf("%s is risk-gated (%s) and has a fresh ack — cleared", target.id, basis)
@@ -210,7 +259,7 @@ func (s *Server) handleRiskAck(ctx context.Context, req mcp.CallToolRequest, p *
 		"acked":      acked,
 		"ttl":        riskAckTTL().String(),
 		"expires_at": time.Now().Add(riskAckTTL()).UTC().Format(time.RFC3339),
-		"note":       "Risk-gate acks recorded as development memories. They clear only the ack requirement for these symbols until expiry. Incomplete scans still warn; failed reads and other guards still apply.",
+		"note":       "Risk-gate acks recorded as development memories. They clear only the ack requirement for these symbols until expiry. Incomplete caller scans and failed PageRank reads still warn. Cancellation, required graph or visibility failures, and other blocking guards still prevent clearance.",
 	})
 }
 
