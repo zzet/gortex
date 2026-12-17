@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -152,9 +154,62 @@ func TestGHAuthCancellation(t *testing.T) {
 	}
 }
 
+func TestGHAuthPinnedPath(t *testing.T) {
+	calls := installTestGH(t)
+	gh, err := exec.LookPath("gh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A usable gh on PATH must not mask a broken operator pin.
+	for _, pin := range []string{filepath.Base(gh), filepath.Join(t.TempDir(), "missing"), filepath.Dir(gh)} {
+		t.Setenv("GORTEX_GH_PATH", pin)
+		if Available(t.Context()) || calls() != "" {
+			t.Fatal("invalid pin fell back to PATH")
+		}
+	}
+
+	// Simulate a dotfiles checkout or Homebrew prefix with a bin/gh symlink.
+	prefix := t.TempDir()
+	bin := filepath.Join(prefix, "bin")
+	for _, dir := range []string{bin, filepath.Join(prefix, ".git")} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pin := filepath.Join(bin, filepath.Base(gh))
+	target := pin
+	if runtime.GOOS != "windows" {
+		target = filepath.Join(prefix, "Cellar", "gh", "bin", "gh")
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, pin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Rename(gh, target); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("GORTEX_GH_PATH", "")
+	if Available(t.Context()) || calls() != "" {
+		t.Fatal("PATH discovery trusted a checkout-local gh")
+	}
+	t.Setenv("GORTEX_GH_PATH", pin)
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("GORTEX_USE_GH_AUTH", "")
+	if Available(t.Context()) || calls() != "" {
+		t.Fatal("pin enabled GitHub CLI authentication without opt-in")
+	}
+	t.Setenv("GORTEX_USE_GH_AUTH", "1")
+	if !Available(t.Context()) || calls() != "github.com\n" {
+		t.Fatal("trusted gh under a Git prefix was not used")
+	}
+}
+
 func TestGHAuthUnsafeTargets(t *testing.T) {
 	calls := installTestGH(t)
-	for _, api := range []string{"http://ghe.example/api/v3", "https://user:pass@ghe.example", "ghe.example/api/v3", "https://%zz", "https:///api/v3", "https://ghe.example?x=1", "https://other.github.com", "https://github.com:8443"} {
+	for _, api := range []string{"http://ghe.example/api/v3", "https://user:pass@ghe.example", "ghe.example/api/v3", "https://%zz", "https:///api/v3", "https://ghe.example?x=1", "https://other.github.com", "https://github.com:8443", "https://api.tenant.ghe.com"} {
 		t.Setenv("GITHUB_API_URL", api)
 		if Available(t.Context()) {
 			t.Error("unsafe API URL accepted")

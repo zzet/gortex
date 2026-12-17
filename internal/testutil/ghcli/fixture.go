@@ -28,7 +28,7 @@ func Install(t *testing.T) func() string {
 	}
 	t.Setenv("PATH", bin)
 	t.Setenv("GH_CONFIG_DIR", config)
-	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GITHUB_API_URL"} {
+	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GITHUB_API_URL", "GORTEX_GH_PATH"} {
 		t.Setenv(key, "")
 	}
 	t.Setenv("GORTEX_USE_GH_AUTH", "1")

@@ -362,11 +362,13 @@ All query commands support `--format text|json|dot` (DOT output for Graphviz vis
 
 GitHub credentials are checked in order: `GH_TOKEN`, `GITHUB_TOKEN`, then the
 GitHub CLI login only if you set `GORTEX_USE_GH_AUTH=1`. After `gh auth login`,
-use `$env:GORTEX_USE_GH_AUTH = '1'` in the current PowerShell session.
+use `export GORTEX_USE_GH_AUTH=1` in Bash or Zsh, or `$env:GORTEX_USE_GH_AUTH = '1'` in PowerShell.
 `gortex prs` fetches the PR list from the CLI; `--triage` and `--conflicts` fetch in the daemon.
 A deep-dive or bundle can fetch files locally or delegate to the daemon.
 Start or restart the daemon with its own credentials under the same OS
-account with `gh` on `PATH`. Live `review --post` uses the daemon's credentials
+account with `gh` on `PATH`. For trusted installations inside a Git checkout,
+set `GORTEX_GH_PATH` to the absolute executable path before starting the daemon.
+Live `review --post` uses the daemon's credentials
 to write comments. See [GitHub authentication](actions/README.md#providing-a-github-token-to-the-daemon).
 
 ```bash

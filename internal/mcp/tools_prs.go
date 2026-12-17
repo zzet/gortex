@@ -176,7 +176,7 @@ func (s *Server) registerPRTools() {
 	)
 }
 
-const daemonForgeAuthHint = "set GH_TOKEN (or GITHUB_TOKEN) in the daemon environment, or run gh auth login and restart the daemon with GORTEX_USE_GH_AUTH=1"
+const daemonForgeAuthHint = "set GH_TOKEN (or GITHUB_TOKEN) in the daemon environment, or run gh auth login and restart the daemon with GORTEX_USE_GH_AUTH=1; if already enabled, check daemon stderr for gh path or host refusals"
 
 // forgeUnavailablePayload is the typed degradation returned when no token
 // is resolvable and the caller supplied no data.

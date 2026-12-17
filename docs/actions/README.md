@@ -26,24 +26,47 @@ The process fetching PR data uses the first available credential:
 3. **Only with `GORTEX_USE_GH_AUTH=1`**, the GitHub CLI (`gh`) login for the
    target host. Leave the setting unset to keep environment-token-only access.
 
-The daemon uses **its own environment**, not the calling shell's. To reuse a
-login without copying a token, run the following in PowerShell (current
-session only). Skip the login step if you're already signed in:
+The daemon uses **its own environment**, not the calling shell's. Run
+`gh auth login` if you aren't already signed in. Then opt in from the shell
+that starts the daemon.
+
+In Bash or Zsh:
+
+```bash
+export GORTEX_USE_GH_AUTH=1
+gortex daemon start --detach   # or: gortex daemon restart
+```
+
+In PowerShell:
 
 ```powershell
-gh auth login
 $env:GORTEX_USE_GH_AUTH = '1'
 gortex daemon start --detach   # or: gortex daemon restart
 ```
 
-Start or restart the daemon under the same OS account, with a trusted `gh`
-on its `PATH` and access to that account's credential store. For a managed
-service, set the variable in the service environment and restart the service.
-Changing a shell variable does not update a running daemon. Neither a repo's
-`.gortex.yaml` nor an MCP argument can opt in.
+Use the same OS account and credential store as the CLI. For a managed
+service, set the variables in the service environment and restart it.
+Neither repository configuration nor MCP arguments can enable this lookup
+or select an executable.
+
+By default, Gortex rejects `gh` found on `PATH` if the executable or its
+symlink target is inside a Git checkout. This includes Homebrew prefixes
+and some dotfiles layouts. For a trusted installation, set an absolute path
+**before** starting or restarting the daemon, for example:
+
+```bash
+export GORTEX_GH_PATH=/opt/homebrew/bin/gh
+```
+
+The pin trusts that path and its symlink target. Do not point it at a
+location an untrusted repository can modify. It still requires
+`GORTEX_USE_GH_AUTH=1`. An invalid pin never falls back to `PATH`.
+Check daemon stderr for refusal reasons.
 
 For GitHub Enterprise, sign in with `gh auth login --hostname HOST` for the
 host selected by `GITHUB_API_URL` or `GH_HOST`. The same precedence applies.
+For data-residency API hosts such as `api.<tenant>.ghe.com`, use `GH_TOKEN`
+or `GITHUB_TOKEN` instead. CLI lookup is disabled for these subdomains.
 
 **Access:** clients allowed to call the daemon's forge tools can use the
 account's GitHub permissions. PR reads don't post anything. Explicit live
@@ -61,7 +84,7 @@ each tool degrades gracefully instead of failing:
 
 ```json
 { "error": "forge unavailable",
-  "hint": "set GH_TOKEN (or GITHUB_TOKEN) in the daemon environment, or run gh auth login and restart the daemon with GORTEX_USE_GH_AUTH=1" }
+  "hint": "set GH_TOKEN (or GITHUB_TOKEN) in the daemon environment, or run gh auth login and restart the daemon with GORTEX_USE_GH_AUTH=1; if already enabled, check daemon stderr for gh path or host refusals" }
 ```
 
 A GitHub rate-limit is surfaced as a typed degradation carrying the

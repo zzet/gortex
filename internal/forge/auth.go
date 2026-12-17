@@ -3,6 +3,7 @@ package forge
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -69,6 +70,7 @@ func resolveClient(ctx context.Context) (*github.Client, error) {
 	base, host := enterpriseBase()
 	if tok == "" {
 		if host == "" {
+			fmt.Fprintln(os.Stderr, "gortex: warning: refusing GitHub CLI authentication for an unsupported API host; use GH_TOKEN or GITHUB_TOKEN")
 			return nil, ErrNotAuthenticated
 		}
 		tok = ghAuthToken(ctx, host)
@@ -115,25 +117,41 @@ func ghAuthHost(u *url.URL) string {
 	return strings.ToLower(u.Host)
 }
 
-// Only invoke a PATH-installed executable. Check both the PATH spelling
-// and the resolved target, including linked worktrees (.git files).
-func ghExecutable() string {
-	name := "gh"
-	if runtime.GOOS == "windows" {
-		name = "gh.exe"
+// An operator pin trusts the executable and its symlink target, even under
+// a checkout such as Homebrew's prefix. Never fall back to PATH on a bad pin.
+// Keep refusal reasons safe for stderr: no paths or underlying OS errors.
+func ghExecutable() (string, error) {
+	path := os.Getenv("GORTEX_GH_PATH")
+	pinned := path != ""
+	if !pinned {
+		name := "gh"
+		if runtime.GOOS == "windows" {
+			name = "gh.exe"
+		}
+		var err error
+		path, err = exec.LookPath(name)
+		if err != nil {
+			return "", errors.New("no trusted gh found on PATH; install gh or set GORTEX_GH_PATH")
+		}
 	}
-	path, err := exec.LookPath(name)
-	if err != nil || !filepath.IsAbs(path) || inCheckout(path) {
-		return ""
+	if !filepath.IsAbs(path) {
+		return "", errors.New("gh must have an absolute path; check GORTEX_GH_PATH")
 	}
 	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil || resolved != path && inCheckout(resolved) {
-		return ""
+	if err != nil {
+		return "", errors.New("cannot resolve gh executable; check GORTEX_GH_PATH or PATH")
 	}
 	if runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(resolved), ".exe") {
-		return ""
+		return "", errors.New("gh must resolve to an .exe on Windows")
 	}
-	return resolved
+	if pinned {
+		if _, err := exec.LookPath(resolved); err != nil {
+			return "", errors.New("GORTEX_GH_PATH does not point to an executable")
+		}
+	} else if inCheckout(path) || resolved != path && inCheckout(resolved) {
+		return "", errors.New("refusing gh from a Git checkout on PATH; set GORTEX_GH_PATH to a trusted absolute executable path")
+	}
+	return resolved, nil
 }
 
 func inCheckout(path string) bool {
@@ -162,8 +180,9 @@ func (out *tokenOutput) Write(p []byte) (int, error) {
 var bearerToken = regexp.MustCompile("^[a-zA-Z0-9._~+/-]+=*$")
 
 func ghAuthToken(ctx context.Context, host string) string {
-	path := ghExecutable()
-	if path == "" {
+	path, err := ghExecutable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gortex: warning: GitHub CLI authentication unavailable:", err)
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -184,6 +203,9 @@ func ghAuthToken(ctx context.Context, host string) string {
 	cmd.WaitDelay = 250 * time.Millisecond
 	tree := platform.NewProcessTree(cmd)
 	if err := tree.Start(); err != nil {
+		if ctx.Err() == nil {
+			fmt.Fprintln(os.Stderr, "gortex: warning: could not start gh; check GORTEX_GH_PATH and executable permissions")
+		}
 		return ""
 	}
 	defer tree.Close()
