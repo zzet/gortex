@@ -950,6 +950,7 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 	resp := daemon.ProbeResponse{
 		Ready:                  c.ready.Load(),
 		Enriched:               c.enriched.Load(),
+		RelationsPending:       c.multiIndexer != nil && c.multiIndexer.RelationsPending(),
 		WarmupIncomplete:       c.warmupIncomplete.Load(),
 		WarmupIncompleteReason: loadString(&c.incompleteReason),
 		EnrichmentPartial:      loadString(&c.enrichmentPartial),
@@ -994,6 +995,7 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 		if rec, ok := c.multiIndexer.RepoLoadFor(path); ok {
 			repo.State = publicRepoState(rec.State)
 			repo.StateReason = rec.Reason
+			repo.RetryStopped = rec.RetryStopped
 			if rec.ErrorCode == daemon.ErrPrefixCollision {
 				repo.State = daemon.RepoStatePrefixCollision
 				repo.ErrorCode, repo.OwnerPath, repo.OwnerState = rec.ErrorCode, rec.OwnerPath, rec.OwnerState
@@ -1217,15 +1219,23 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	tracked := append(table.tracked, reconcileUnloadedRepos(configRepos, repoMissing, table.tracked, ready)...)
 	for i := range tracked {
 		rec, ok := c.multiIndexer.RepoLoadFor(tracked[i].Path)
-		if ok && rec.ErrorCode == daemon.ErrPrefixCollision {
+		if !ok {
+			continue
+		}
+		switch {
+		case rec.ErrorCode == daemon.ErrPrefixCollision:
 			tracked[i].Unloaded, tracked[i].Loading = true, false
 			tracked[i].ErrorCode, tracked[i].OwnerPath, tracked[i].OwnerState = rec.ErrorCode, rec.OwnerPath, rec.OwnerState
-		} else if stage, done, total, percent, rebuilding := rec.RebuildProgress(); ok && rebuilding {
-			tracked[i].Loading, tracked[i].Rebuilding = true, true
-			tracked[i].RebuildPhase, tracked[i].RebuildPercent = stage, percent
-			tracked[i].RebuildFilesDone, tracked[i].RebuildFilesTotal = done, total
-		} else if ok {
+		case rec.State.Unavailable() && tracked[i].Unloaded:
+			tracked[i].Loading = false
+			tracked[i].LoadState, tracked[i].LoadReason, tracked[i].RetryStopped = string(rec.State), rec.Reason, rec.RetryStopped
 			markFailedRepoLoad(&tracked[i], rec)
+		default:
+			if stage, done, total, percent, rebuilding := rec.RebuildProgress(); rebuilding {
+				tracked[i].Loading, tracked[i].Rebuilding = true, true
+				tracked[i].RebuildPhase, tracked[i].RebuildPercent = stage, percent
+				tracked[i].RebuildFilesDone, tracked[i].RebuildFilesTotal = done, total
+			}
 		}
 	}
 
