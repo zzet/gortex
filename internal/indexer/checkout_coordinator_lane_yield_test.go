@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // startLaneYieldCycle runs one background coordinator cycle through the real
@@ -265,4 +267,33 @@ func TestBackgroundLaneYieldCommitAndFireExclude(t *testing.T) {
 	}
 	y.close()
 	reachBuildCommitPoint(ctx)
+}
+
+func TestBackgroundYieldLogReportsActualPolicy(t *testing.T) {
+	core, logs := observer.New(zapcore.InfoLevel)
+	c := &CheckoutCoordinator{
+		checkoutID: "yield-log",
+		logger:     zap.New(core),
+		signal:     make(chan struct{}, 1),
+		lifetime:   t.Context(),
+		laneYields: maxViewBuildYields + 2,
+	}
+	out := c.yieldedCycle(t.Context(), CheckoutCycle{Err: context.Canceled}, cycleAdmission{})
+	if out.Err != nil || !out.Rescheduled || out.YieldedTo != laneYieldedToInteractive {
+		t.Fatalf("yieldedCycle = %+v, want rescheduled yield without error", out)
+	}
+	entries := logs.FilterMessage("checkout coordinator: background build yielded to interactive demand").All()
+	if len(entries) != 1 {
+		t.Fatalf("yield log entries = %d, want 1", len(entries))
+	}
+	fields := entries[0].ContextMap()
+	if got := fields["yield_policy"]; got != "always_preemptible" {
+		t.Fatalf("yield_policy = %v, want always_preemptible", got)
+	}
+	if _, leaked := fields["max_yields"]; leaked {
+		t.Fatalf("yield log unexpectedly emitted stale max_yields field: %+v", fields)
+	}
+	if got := fields["consecutive_yields"]; got != int64(maxViewBuildYields+3) {
+		t.Fatalf("consecutive_yields = %v, want %d", got, maxViewBuildYields+3)
+	}
 }

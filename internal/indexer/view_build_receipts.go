@@ -219,6 +219,8 @@ func (a *buildAttempt) failed(generation int64, cause error) {
 	// can contain paths or source). The full reason stays on the generation.
 	label := checkoutCycleFailureClass(cause)
 	switch {
+	case errors.Is(cause, errBackgroundLaneYield):
+		label = laneYieldedToInteractive
 	case errors.Is(cause, errByteMutationHandoff):
 		label = "source_mutation"
 	case errors.Is(cause, errCommitTargetMoved):

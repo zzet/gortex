@@ -2055,14 +2055,62 @@ func viewsRetirementBacklog(backlog *indexer.RetirementBacklog) *daemon.Retireme
 	if backlog == nil {
 		return nil
 	}
-	return &daemon.RetirementBacklog{
-		Generations:    backlog.Generations,
-		Retiring:       backlog.Retiring,
-		Parked:         backlog.Parked,
-		BytesEstimate:  backlog.BytesEstimate,
-		DebtAgeSeconds: backlog.DebtAgeSeconds,
-		LastRemovedAt:  backlog.LastRemovedAt,
+	accounting := &daemon.RetirementBacklogAccounting{
+		SourceBytes:           backlog.SourceBytes,
+		Accounting:            backlog.Accounting,
+		AccountingError:       backlog.AccountingError,
+		SplitAccounting:       backlog.SplitAccounting,
+		GraphEmptyGenerations: backlog.GraphEmptyGenerations,
+		UnknownGenerations:    backlog.UnknownGenerations,
 	}
+	if backlog.Accounting != "unknown" {
+		nodes := backlog.Nodes
+		edges := backlog.Edges
+		indexed := backlog.IndexedBytesEstimate
+		accounting.Nodes = &nodes
+		accounting.Edges = &edges
+		accounting.IndexedBytesEstimate = &indexed
+	}
+	if backlog.SplitAccounting != "unknown" {
+		eligible := backlog.Eligible
+		accounting.Eligible = &eligible
+		if backlog.EligibleDebt != nil {
+			summary := viewsRetirementDebtSummary(*backlog.EligibleDebt)
+			accounting.EligibleDebt = &summary
+		}
+		if backlog.ParkedDebt != nil {
+			summary := viewsRetirementDebtSummary(*backlog.ParkedDebt)
+			accounting.ParkedDebt = &summary
+		}
+	}
+	return &daemon.RetirementBacklog{
+		Generations:                 backlog.Generations,
+		Retiring:                    backlog.Retiring,
+		Parked:                      backlog.Parked,
+		BytesEstimate:               backlog.BytesEstimate,
+		DebtAgeSeconds:              backlog.DebtAgeSeconds,
+		LastRemovedAt:               backlog.LastRemovedAt,
+		RetirementBacklogAccounting: accounting,
+	}
+}
+
+func viewsRetirementDebtSummary(summary indexer.RetirementDebtSummary) daemon.RetirementDebtSummary {
+	out := daemon.RetirementDebtSummary{
+		Generations:           summary.Generations,
+		GraphEmptyGenerations: summary.GraphEmptyGenerations,
+		UnknownGenerations:    summary.UnknownGenerations,
+		SourceBytes:           summary.SourceBytes,
+		Accounting:            summary.Accounting,
+	}
+	if summary.Accounting != "unknown" {
+		nodes := summary.Nodes
+		edges := summary.Edges
+		indexed := summary.IndexedBytesEstimate
+		out.Nodes = &nodes
+		out.Edges = &edges
+		out.IndexedBytesEstimate = &indexed
+	}
+	return out
 }
 
 // viewsPublicationStalls translates the coordinators' non-publishing runs onto

@@ -150,13 +150,15 @@ func TestUserSettingsEnv(t *testing.T) {
 		name     string
 		settings string
 		want     string
+		wantSet  bool
 	}{
-		{"set", `{"env":{"GORTEX_X":"off","OTHER":1}}`, "off"},
-		{"another variable", `{"env":{"OTHER":"off"}}`, ""},
-		{"not a string", `{"env":{"GORTEX_X":0}}`, ""},
-		{"no env block", `{"hooks":{}}`, ""},
-		{"broken file", `{"env":`, ""},
-		{"no file", "", ""},
+		{"set", `{"env":{"GORTEX_X":"off","OTHER":1}}`, "off", true},
+		{"empty string", `{"env":{"GORTEX_X":""}}`, "", true},
+		{"another variable", `{"env":{"OTHER":"off"}}`, "", false},
+		{"not a string", `{"env":{"GORTEX_X":0}}`, "", false},
+		{"no env block", `{"hooks":{}}`, "", false},
+		{"broken file", `{"env":`, "", false},
+		{"no file", "", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, _ := agentstest.NewEnv(t)
@@ -169,8 +171,8 @@ func TestUserSettingsEnv(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if got := UserSettingsEnv(env.Home, "GORTEX_X"); got != tc.want {
-				t.Errorf("UserSettingsEnv=%q want %q", got, tc.want)
+			if got, set := UserSettingsEnv(env.Home, "GORTEX_X"); got != tc.want || set != tc.wantSet {
+				t.Errorf("UserSettingsEnv=(%q, %t) want (%q, %t)", got, set, tc.want, tc.wantSet)
 			}
 		})
 	}

@@ -391,11 +391,9 @@ func (l *CheckoutLifecycle) retirementParkedCount() int {
 	return l.pruneRetirementParked(l.owedRetirementSet())
 }
 
-// pruneRetirementParked forgets every park outside owed and returns how many
-// are left.
-func (l *CheckoutLifecycle) pruneRetirementParked(owed map[int64]struct{}) int {
-	l.coordMu.Lock()
-	defer l.coordMu.Unlock()
+// pruneRetirementParkedLocked forgets every park outside owed and refreshes the
+// exported parked gauge. Caller must hold l.coordMu.
+func (l *CheckoutLifecycle) pruneRetirementParkedLocked(owed map[int64]struct{}) {
 	for generationID := range l.retirementParked {
 		if _, ok := owed[generationID]; !ok {
 			delete(l.retirementParked, generationID)
@@ -407,7 +405,31 @@ func (l *CheckoutLifecycle) pruneRetirementParked(owed map[int64]struct{}) int {
 		}
 	}
 	deferredRetirementParked.Store(int64(len(l.retirementParked)))
+}
+
+// pruneRetirementParked forgets every park outside owed and returns how many
+// are left.
+func (l *CheckoutLifecycle) pruneRetirementParked(owed map[int64]struct{}) int {
+	l.coordMu.Lock()
+	defer l.coordMu.Unlock()
+	l.pruneRetirementParkedLocked(owed)
 	return len(l.retirementParked)
+}
+
+// pruneAndSnapshotRetirementParked forgets every park outside owed and returns
+// a snapshot of the surviving parked generation IDs (nil when none are parked).
+func (l *CheckoutLifecycle) pruneAndSnapshotRetirementParked(owed map[int64]struct{}) map[int64]struct{} {
+	l.coordMu.Lock()
+	defer l.coordMu.Unlock()
+	l.pruneRetirementParkedLocked(owed)
+	if len(l.retirementParked) == 0 {
+		return nil
+	}
+	parked := make(map[int64]struct{}, len(l.retirementParked))
+	for generationID := range l.retirementParked {
+		parked[generationID] = struct{}{}
+	}
+	return parked
 }
 
 // owedRetirementSet is every generation owed a retirement: the lifecycle's
