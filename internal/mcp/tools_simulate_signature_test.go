@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/semantic/lsp"
 )
 
@@ -266,25 +268,417 @@ func TestPreviewEditUnverifiedParameterType(t *testing.T) {
 
 func TestSimulationIncompleteParameterOwnership(t *testing.T) {
 	const param = "target.go::Target#param:n"
-	for _, scenario := range []string{"ambiguous", "overflow"} {
+	for _, scenario := range []string{"missing", "non-callable", "ambiguous", "overflow", "base overflow"} {
 		t.Run(scenario, func(t *testing.T) {
 			s := simulationSignatureServer(t, "n int", "1")
-			if scenario == "ambiguous" {
+			switch scenario {
+			case "missing", "non-callable":
+				require.True(t, s.graph.RemoveEdge(param, "target.go::Target", graph.EdgeParamOf))
+				if scenario == "non-callable" {
+					s.graph.AddEdge(&graph.Edge{From: param, To: param, Kind: graph.EdgeParamOf})
+				}
+			case "ambiguous":
 				s.graph.AddEdge(&graph.Edge{From: param, To: "caller.go::Caller", Kind: graph.EdgeParamOf})
-			} else {
-				// Leave just one row for the simulated side. Neither batch
-				// alone overflows, but they must share a physical scan limit.
+			default:
+				// No independent signature: the only proof of Target must
+				// come from a completed parameter batch.
+				target := *s.graph.GetNode("target.go::Target")
+				target.Meta = nil
+				s.graph.AddNode(&target)
+				// Leave just one row for the simulated side, or cut the
+				// first batch even though its owner row was already seen.
 				filler := analysis.ImpactNeighborLimit - len(s.graph.GetOutEdges(param)) - 1
+				if scenario == "base overflow" {
+					filler += 2
+				}
 				for i := range filler {
 					s.graph.AddEdge(&graph.Edge{From: param, To: fmt.Sprintf("target.go::Value%d", i), Kind: graph.EdgeReads})
 				}
 			}
 			raw := buildSingleFileEdit("target.go", "package p\n\nfunc Target(other int) {}\n")
 			res := callToolByName(t, s, t.Context(), "preview_edit", map[string]any{"workspace_edit": raw, "diagnostics": false})
-			require.True(t, res.IsError, toolResultText(res))
-			require.Contains(t, toolResultText(res), "parameter ownership")
+			require.False(t, res.IsError, toolResultText(res))
+			out := unmarshalResult(t, res)
+			require.Equal(t, []any{param}, out["symbols_removed"])
+			impact := out["impact"].(map[string]any)
+			if scenario == "base overflow" {
+				require.Equal(t, false, impact["assessed"])
+				require.NotContains(t, impact, "total_affected")
+			} else {
+				requireSignatureImpact(t, out)
+			}
+			for _, result := range []map[string]any{out, impact} {
+				require.Equal(t, false, result["complete"])
+				require.Equal(t, true, result["lower_bound"])
+				require.Equal(t, strings.Contains(scenario, "overflow"), result["truncated"])
+				require.Contains(t, fmt.Sprint(result["incomplete_reasons"]), "parameter ownership")
+			}
 		})
 	}
+}
+
+func TestSimulationPartialOwnershipAcrossFiles(t *testing.T) {
+	s, _ := setupMoveInlineRepo(t, map[string]string{
+		"a.go":   "package p\nfunc A(n int) {}\n",
+		"b.go":   "package p\nfunc B(n int) {}\n",
+		"use.go": "package p\nfunc UseA() { A(1) }\nfunc UseB() { B(1) }\n",
+	})
+	s.indexer.ResolveAll()
+	for _, id := range []string{"a.go::A", "b.go::B"} {
+		n := *s.graph.GetNode(id)
+		n.Meta = nil // isolate parameter evidence from declaration text
+		s.graph.AddNode(&n)
+	}
+	s.graph.AddEdge(&graph.Edge{From: "b.go::B#param:n", To: "a.go::A", Kind: graph.EdgeParamOf})
+	raw := workspaceEditJSON(t, map[string]string{
+		"a.go": "package p\nfunc A(n string) {}\n",
+		"b.go": "package p\nfunc B(n string) {}\n",
+	})
+	res := callToolByName(t, s, t.Context(), "preview_edit", map[string]any{"workspace_edit": raw, "diagnostics": false})
+	require.False(t, res.IsError, toolResultText(res))
+	out := unmarshalResult(t, res)
+	require.Equal(t, false, out["complete"])
+	require.Equal(t, false, out["truncated"])
+	impact := out["impact"].(map[string]any)
+	require.Equal(t, float64(1), impact["total_affected"])
+	require.Equal(t, "use.go::UseA", impact["by_depth"].(map[string]any)["1"].([]any)[0].(map[string]any)["id"])
+}
+
+// Reject a second base projection. The staged membership is authoritative,
+// even when a later metadata query returns only a subset of the bodies.
+type simulationInventoryGap struct {
+	*graph.Graph
+	read bool
+}
+
+func (g *simulationInventoryGap) FindFileNodesBounded(ctx context.Context, path string, scope graph.LocalizationNodeScope, limit int) (graph.BoundedNodeProjection, error) {
+	if g.read {
+		return graph.BoundedNodeProjection{}, errors.New("unexpected second projection")
+	}
+	g.read = true
+	return g.Graph.FindFileNodesBounded(ctx, path, scope, limit)
+}
+
+func (g *simulationInventoryGap) GetNodesByIDsContext(_ context.Context, ids []string) (map[string]*graph.Node, error) {
+	nodes := g.GetNodesByIDs(ids)
+	if nodes["target.go::Target"] != nil {
+		delete(nodes, "target.go::Target")
+		delete(nodes, "target.go::Target#param:n")
+		return nodes, errors.New("private storage failure")
+	}
+	return nodes, nil
+}
+
+func TestSimulationPartialInventory(t *testing.T) {
+	s := simulationSignatureServer(t, "n int", "1")
+	s.graph.AddNode(&graph.Node{ID: "target.go::Gone", FilePath: "target.go", Kind: graph.KindFunction, Name: "Gone"})
+	s.graph.AddEdge(&graph.Edge{From: "caller.go::Caller", To: "target.go::Gone", Kind: graph.EdgeCalls, Confidence: 1})
+	s.graph = &simulationInventoryGap{Graph: s.graph.(*graph.Graph)}
+	res := callToolByName(t, s, t.Context(), "preview_edit", map[string]any{
+		"workspace_edit": buildSingleFileEdit("target.go", "package p\n\nfunc Target(n string) {}\n"), "diagnostics": false,
+	})
+	require.False(t, res.IsError, toolResultText(res))
+	require.NotContains(t, toolResultText(res), "private storage")
+	out := unmarshalResult(t, res)
+	require.Equal(t, false, out["complete"])
+	require.Equal(t, false, out["truncated"])
+	require.Empty(t, out["symbols_added"])
+	require.Empty(t, out["symbols_renamed"])
+	require.Equal(t, []any{"target.go::Gone"}, out["symbols_removed"])
+	require.Equal(t, "target.go::Gone", out["broken_callers"].([]any)[0].(map[string]any)["target_id"])
+	requireSignatureImpact(t, out)
+}
+
+func TestSimulationPartialHighRiskPreview(t *testing.T) {
+	s := simulationSignatureServer(t, "n int", "1")
+	s.graph = &simulationInventoryGap{Graph: s.graph.(*graph.Graph)}
+	const id = "target.go::Target"
+	diff := &analysis.DiffResult{ChangedSymbols: []analysis.ChangedSymbol{{ID: id}}}
+	rows := make([]analysis.ImpactEntry, highRiskD1Threshold)
+	rows[len(rows)-1].InferredParameterType = true
+	impact := map[string]*analysis.ImpactResult{id: {ByDepth: map[int][]analysis.ImpactEntry{1: rows}, InferredCount: 1}}
+	previews, err := s.highRiskPreviews(t.Context(), diff, impact)
+	require.NoError(t, err)
+	require.Empty(t, previews)
+	rows[len(rows)-1].InferredParameterType = false
+	impact[id].InferredCount = 0
+	previews, err = s.highRiskPreviews(t.Context(), diff, impact)
+	require.NoError(t, err)
+	require.Len(t, previews, 1)
+	require.False(t, previews[0].Complete)
+	require.True(t, previews[0].LowerBound)
+	require.Contains(t, previews[0].Summary, "partial")
+}
+
+func TestSimulationPartialConsumers(t *testing.T) {
+	s := simulationSignatureServer(t, "n int", "1")
+	const target = "target.go::Target"
+	require.True(t, s.graph.RemoveEdge(target+"#param:n", target, graph.EdgeParamOf))
+	edit := buildSingleFileEdit("target.go", "package p\n\nfunc Target(n string) {}\n")
+	p := lowerWorkspaceEditPrediction(t, s, edit)
+	require.Contains(t, p.changedIDs, target)
+	require.True(t, p.impact.LowerBound)
+	require.False(t, p.impact.Truncated)
+	require.Equal(t, 2, p.impact.TotalAffected)
+	env := s.assembleEnvelope(t.Context(), p, nil)
+	require.Equal(t, verdictWarn, env.Verdict)
+	require.Equal(t, false, env.Blast["complete"])
+	require.Contains(t, fmt.Sprint(env.Reasons), "parameter ownership")
+	p.riskGate = true
+	env = s.assembleEnvelope(t.Context(), p, nil)
+	require.Equal(t, verdictRefuse, env.Verdict)
+	require.Contains(t, fmt.Sprint(env.Reasons), "required risk-gate targets")
+
+	for _, tc := range []struct{ edit, want string }{
+		{edit, prReviewWarn},
+		{buildSingleFileEdit("target.go", "package p\n"), prReviewBlock},
+	} {
+		sim, gate, err := s.buildPRReviewSimulation(t.Context(), makeReq("pr_review_context", map[string]any{
+			"session_id": "simulation-review", "edits": "[" + tc.edit + "]",
+		}))
+		require.NoError(t, err)
+		require.True(t, sim.Ran)
+		require.False(t, sim.Complete)
+		require.Equal(t, false, sim.Steps[0]["complete"])
+		require.Equal(t, true, sim.Cumulative["lower_bound"])
+		require.Equal(t, tc.want, gate.Status)
+	}
+}
+
+func TestSimulationPartialKeepAndUndo(t *testing.T) {
+	s := simulationSignatureServer(t, "n int", "1")
+	s.SetOverlayManager(daemon.NewOverlayManager(time.Minute))
+	const session = "simulation-keep"
+	ctx := WithSessionID(t.Context(), session)
+	s.graph.AddEdge(&graph.Edge{From: "target.go::Target#param:n", To: "caller.go::Caller", Kind: graph.EdgeParamOf})
+	for i, typ := range []string{"string", "int"} {
+		content := "package p\n\nfunc Target(n " + typ + ") {}\n"
+		res := callToolByName(t, s, ctx, "simulate_chain", map[string]any{
+			"steps":           "[" + buildSingleFileEdit("target.go", content) + "]",
+			"inherit_overlay": true, "keep": true, "diagnostics": true,
+		})
+		require.False(t, res.IsError, toolResultText(res))
+		out := unmarshalResult(t, res)
+		require.Equal(t, true, out["kept"])
+		require.Equal(t, i == 1, out["complete"])
+		step := out["steps"].([]any)[0].(map[string]any)
+		require.Contains(t, step, "diagnostics_summary")
+		if i == 0 {
+			requireSignatureImpact(t, step)
+		} else {
+			require.Nil(t, step["impact"])
+		}
+		files, err := s.overlays.Files(session)
+		require.NoError(t, err)
+		require.Len(t, files, 1)
+		require.Equal(t, content, files["target.go"].Content)
+	}
+}
+
+func TestSimulationStopPromotesReportedSnapshot(t *testing.T) {
+	s := simulationSignatureServer(t, "n int", "1")
+	s.SetOverlayManager(daemon.NewOverlayManager(time.Minute))
+	first := "package p\n\nfunc Target(n string) {}\n"
+	edits := []lsp.WorkspaceEdit{
+		fullFileSimulationEdit("target.go", first),
+		fullFileSimulationEdit("later.go", "package p\nfunc Later() {}\n"),
+	}
+	for _, stop := range []bool{true, false} {
+		session := fmt.Sprintf("stop-%v", stop)
+		ctx := WithSessionID(t.Context(), session)
+		report := simulationChainReport{
+			stopOnError: stop, stoppedAt: -1,
+			diagnose: func(_ *simulation, i int) []map[string]any {
+				if i != 0 {
+					return nil
+				}
+				return []map[string]any{{"diagnostics": []map[string]any{{"severity": 1}}}}
+			},
+		}
+		sim, err := s.simulateSteps(ctx, edits, false, &report)
+		require.NoError(t, err)
+		id, err := s.persistSimulationOverlay(ctx, sim)
+		require.NoError(t, err)
+		require.Equal(t, session, id)
+		files, err := s.overlays.Files(session)
+		require.NoError(t, err)
+		if stop {
+			require.Equal(t, 0, report.stoppedAt)
+			require.Len(t, report.steps, 1)
+			require.Equal(t, []string{"target.go"}, sim.cumulative["files_touched"])
+			require.Len(t, files, 1)
+			require.Equal(t, first, files["target.go"].Content)
+		} else {
+			require.Equal(t, -1, report.stoppedAt)
+			require.Len(t, files, 2)
+			require.Contains(t, sim.cumulative["symbols_added"], "later.go::Later")
+		}
+	}
+}
+
+// End just the analysis context at a specific read. No timers or sleeps.
+type simulationPhaseStore struct {
+	*graph.Graph
+	phase string
+	stop  context.CancelFunc
+}
+
+func (g *simulationPhaseStore) GetNodesByIDsContext(ctx context.Context, ids []string) (map[string]*graph.Node, error) {
+	if g.phase == "inventory" {
+		g.stop()
+		return nil, ctx.Err()
+	}
+	return g.GetNodesByIDs(ids), nil
+}
+
+func (g *simulationPhaseStore) BFSContext(ctx context.Context, seeds []string, dir graph.Direction, kinds []graph.EdgeKind, depth, limit int) ([]graph.BFSHop, error) {
+	if g.phase == "caller" && seeds[0] == "f.go::B" {
+		g.stop()
+		return nil, ctx.Err()
+	}
+	return g.BFS(seeds, dir, kinds, depth, limit)
+}
+
+func (g *simulationPhaseStore) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	if q.Accept != nil && (g.phase == "owners" && q.Outgoing && q.Accept(graph.EdgeParamOf) ||
+		g.phase == "implementors" && !q.Outgoing && q.Accept(graph.EdgeImplements) && !q.Accept(graph.EdgeCalls) ||
+		g.phase == "impact" && !q.Outgoing && q.Accept(graph.EdgeCalls)) {
+		g.stop()
+	}
+	return g.Graph.ReadImpactEdges(ctx, ids, q)
+}
+
+func TestSimulationBudgetRetainsCompletedChecks(t *testing.T) {
+	for _, phase := range []string{"before", "inventory", "owners", "caller", "implementors", "impact"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			g := &simulationPhaseStore{Graph: graph.New(), phase: phase, stop: stop}
+			a := &graph.Node{ID: "f.go::A", FilePath: "f.go", Name: "A", Kind: graph.KindFunction}
+			b := &graph.Node{ID: "f.go::B", FilePath: "f.go", Name: "B", Kind: graph.KindMethod}
+			param := &graph.Node{ID: "f.go::A#param:n", FilePath: "f.go", Name: "n", Kind: graph.KindParam}
+			caller := &graph.Node{ID: "c.go::Caller", FilePath: "c.go", Name: "Caller", Kind: graph.KindFunction}
+			g.AddBatch([]*graph.Node{a, b, param, caller}, []*graph.Edge{
+				{From: param.ID, To: a.ID, Kind: graph.EdgeParamOf},
+				{From: caller.ID, To: a.ID, Kind: graph.EdgeCalls},
+				{From: caller.ID, To: b.ID, Kind: graph.EdgeCalls},
+				{From: caller.ID, To: b.ID, Kind: graph.EdgeImplements},
+			})
+			s := &Server{graph: g, engine: query.NewEngine(g)}
+			step := simulationStep{}
+			if phase == "before" {
+				stop()
+			}
+			s.analyzeSimulationStep(ctx, &step, graph.NewOverlayLayer(), map[string]*graph.Node{a.ID: a, b.ID: b, param.ID: param})
+			require.Equal(t, []string{a.ID, b.ID}, step.impactSeeds)
+			result := step.report()
+			require.Equal(t, true, result["lower_bound"])
+			require.Equal(t, true, result["truncated"])
+			require.Equal(t, false, result["complete"])
+			require.Contains(t, result["summary"], "deadline")
+			require.Equal(t, phase == "impact", result["impact"].(map[string]any)["assessed"])
+			switch phase {
+			case "caller":
+				require.Len(t, step.brokenCallers, 1)
+				require.Equal(t, a.ID, step.brokenCallers[0]["target_id"])
+			case "implementors":
+				require.Len(t, step.brokenCallers, 2)
+			case "impact":
+				require.Len(t, step.brokenImplementors, 1)
+				require.Equal(t, caller.ID, step.brokenImplementors[0]["implementor_id"])
+			}
+		})
+	}
+}
+
+func TestSimulationBoundedImplementors(t *testing.T) {
+	g := graph.New()
+	target := &graph.Node{ID: "api.go::Run", Name: "Run", Kind: graph.KindMethod}
+	visible := &graph.Node{ID: "impl.go::Run", Name: "Run", Kind: graph.KindMethod}
+	g.AddBatch([]*graph.Node{target, visible}, []*graph.Edge{
+		{From: visible.ID, To: target.ID, Kind: graph.EdgeImplements},
+		{From: "hidden", To: target.ID, Kind: graph.EdgeImplements},
+	})
+	for i := range analysis.ImpactNeighborLimit {
+		g.AddEdge(&graph.Edge{From: fmt.Sprintf("reader%d", i), To: target.ID, Kind: graph.EdgeReads})
+	}
+	var step simulationStep
+	step.checkImplementors(t.Context(), g, []string{target.ID}, map[string]*graph.Node{target.ID: target})
+	require.Len(t, step.brokenImplementors, 1)
+	require.Equal(t, visible.ID, step.brokenImplementors[0]["implementor_id"])
+	require.True(t, step.issues.truncated())
+	require.NotContains(t, fmt.Sprint(step.report()), "hidden")
+}
+
+func TestSimulationUnmappedInheritedBuffer(t *testing.T) {
+	s, _ := setupContractMultiRepoServer(t, "api", "worker")
+	s.SetOverlayManager(daemon.NewOverlayManager(time.Minute))
+	const session = "unmapped"
+	require.NoError(t, s.overlays.RegisterWithID(session, ""))
+	require.NoError(t, s.overlays.Push(session, daemon.OverlayFile{Path: "unmapped/file.go", Content: "package elsewhere\n"}, nil))
+	res, err := s.handleSimulateChain(WithSessionID(t.Context(), session), makeReq("simulate_chain", map[string]any{
+		"steps":           "[" + buildSingleFileEdit("api/new.go", "package main\nfunc Added() {}\n") + "]",
+		"inherit_overlay": true, "diagnostics": false, "keep": true,
+	}))
+	require.NoError(t, err)
+	require.False(t, res.IsError, toolResultText(res))
+	out := unmarshalResult(t, res)
+	require.Equal(t, true, out["kept"])
+	require.Equal(t, false, out["complete"])
+	require.Equal(t, false, out["truncated"])
+	require.Contains(t, out["cumulative"].(map[string]any)["symbols_added"], "api/new.go::Added")
+}
+
+func TestSimulationInvalidBuffersCannotBeKept(t *testing.T) {
+	s, _, _, _ := setupOverlayServer(t)
+	const session = "invalid-buffer"
+	ctx := WithSessionID(t.Context(), session)
+	require.NoError(t, s.overlays.RegisterWithID(session, ""))
+	outside := filepath.Join(t.TempDir(), "outside.go")
+	good := buildSingleFileEdit("target.go", "package main\nfunc Added() {}\n")
+	for _, bad := range []string{
+		buildSingleFileEdit(outside, ""), buildSingleFileEdit("file://%zz", ""),
+		buildSingleFileEdit("untitled://scratch", ""),
+		`{"changes":{"new.go":[{"range":{"start":{"line":-1},"end":{"line":0}},"newText":"package p"}]}}`,
+	} {
+		res, err := s.handleSimulateChain(ctx, makeReq("simulate_chain", map[string]any{
+			"steps": "[" + good + "," + bad + "]", "diagnostics": false, "keep": true,
+		}))
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		files, err := s.overlays.Files(session)
+		require.NoError(t, err)
+		require.Empty(t, files)
+	}
+	require.NoError(t, s.overlays.Push(session, daemon.OverlayFile{Path: outside, Content: "package other\n"}, nil))
+	res, err := s.handleSimulateChain(ctx, makeReq("simulate_chain", map[string]any{
+		"steps": "[" + good + "]", "inherit_overlay": true, "diagnostics": false, "keep": true,
+	}))
+	require.NoError(t, err)
+	require.True(t, res.IsError)
+	files, err := s.overlays.Files(session)
+	require.NoError(t, err)
+	require.NotContains(t, files, "target.go")
+}
+
+func TestSimulationCallerCutKeepsBreakage(t *testing.T) {
+	s := simulationSignatureServer(t, "n int", "1")
+	for i := range 205 {
+		id := fmt.Sprintf("use.go::Caller%d", i)
+		s.graph.AddNode(&graph.Node{ID: id, Name: id, FilePath: "use.go", Kind: graph.KindFunction})
+		s.graph.AddEdge(&graph.Edge{From: id, To: "target.go::Target", Kind: graph.EdgeCalls, Confidence: 1})
+	}
+	res, err := s.handlePreviewEdit(t.Context(), makeReq("preview_edit", map[string]any{
+		"workspace_edit": buildSingleFileEdit("target.go", "package p\n"), "diagnostics": false,
+	}))
+	require.NoError(t, err)
+	require.False(t, res.IsError, toolResultText(res))
+	out := unmarshalResult(t, res)
+	broken := out["broken_callers"].([]any)
+	require.NotEmpty(t, broken)
+	require.LessOrEqual(t, len(broken), 200)
+	require.Equal(t, true, out["truncated"])
+	require.Contains(t, fmt.Sprint(out["incomplete_reasons"]), "broken caller")
 }
 
 type cancelParameterReadStore struct {

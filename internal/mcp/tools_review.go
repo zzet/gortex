@@ -1069,10 +1069,14 @@ type reviewEnvelope struct {
 // the impact rollup the simulation produced from a no-op rewrite of the symbol's
 // own range.
 type reviewPreview struct {
-	SymbolID           string `json:"symbol_id"`
-	BrokenCallers      int    `json:"broken_callers"`
-	BrokenImplementors int    `json:"broken_implementors"`
-	Summary            string `json:"summary"`
+	SymbolID           string   `json:"symbol_id"`
+	BrokenCallers      int      `json:"broken_callers"`
+	BrokenImplementors int      `json:"broken_implementors"`
+	Complete           bool     `json:"complete"`
+	LowerBound         bool     `json:"lower_bound,omitempty"`
+	Truncated          bool     `json:"truncated"`
+	IncompleteReasons  []string `json:"incomplete_reasons,omitempty"`
+	Summary            string   `json:"summary"`
 }
 
 // highRiskD1Threshold is the direct-dependent (depth-1) count at or above which a
@@ -1348,7 +1352,7 @@ func (s *Server) highRiskPreviews(ctx context.Context, diff *analysis.DiffResult
 			return nil, err
 		}
 		ir := impact[cs.ID]
-		if ir == nil || len(ir.ByDepth[1]) < highRiskD1Threshold {
+		if ir == nil || len(ir.ScoredAtDepth(1)) < highRiskD1Threshold {
 			continue
 		}
 		edit, ok := s.identityEditForSymbol(ctx, cs.ID)
@@ -1370,6 +1374,10 @@ func (s *Server) highRiskPreviews(ctx context.Context, diff *analysis.DiffResult
 			SymbolID:           cs.ID,
 			BrokenCallers:      len(step.brokenCallers),
 			BrokenImplementors: len(step.brokenImplementors),
+			Complete:           step.issues == 0,
+			LowerBound:         step.issues != 0,
+			Truncated:          step.issues.truncated(),
+			IncompleteReasons:  step.issues.reasons(),
 			Summary:            step.summary,
 		})
 	}
@@ -1385,13 +1393,12 @@ func (s *Server) identityEditForSymbol(ctx context.Context, id string) (lsp.Work
 	if requestReadsCommittedTree(ctx) {
 		return lsp.WorkspaceEdit{}, false
 	}
-	// Base read on purpose: this range is the "before" side the simulation
-	// is compared against.
-	n := s.graph.GetNode(id)
+	// The identity edit must use the same declaration and bytes as the simulation.
+	n := s.overlayBaseReaderFor(ctx).GetNode(id)
 	if n == nil || n.StartLine <= 0 || n.FilePath == "" {
 		return lsp.WorkspaceEdit{}, false
 	}
-	abs, err := s.resolveOverlayAbsPath(n.FilePath)
+	abs, err := s.resolveOverlayRequestAbsPath(ctx, n.FilePath)
 	if err != nil || abs == "" {
 		return lsp.WorkspaceEdit{}, false
 	}
@@ -1566,6 +1573,10 @@ func reviewPackPayload(env reviewEnvelope) map[string]any {
 			"symbol_id":           p.SymbolID,
 			"broken_callers":      p.BrokenCallers,
 			"broken_implementors": p.BrokenImplementors,
+			"complete":            p.Complete,
+			"lower_bound":         p.LowerBound,
+			"truncated":           p.Truncated,
+			"incomplete_reasons":  p.IncompleteReasons,
 			"summary":             p.Summary,
 		})
 	}

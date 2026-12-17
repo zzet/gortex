@@ -23,14 +23,15 @@ const (
 
 // ImpactEntry is a symbol affected at a specific depth.
 type ImpactEntry struct {
-	ID              string  `json:"id"`
-	Name            string  `json:"name"`
-	Kind            string  `json:"kind"`
-	FilePath        string  `json:"file_path"`
-	Line            int     `json:"start_line"`
-	RepoPrefix      string  `json:"repo_prefix,omitempty"`
-	EdgeConfidence  float64 `json:"edge_confidence,omitempty"`
-	ConfidenceLabel string  `json:"confidence_label,omitempty"`
+	ID                    string  `json:"id"`
+	Name                  string  `json:"name"`
+	Kind                  string  `json:"kind"`
+	FilePath              string  `json:"file_path"`
+	Line                  int     `json:"start_line"`
+	RepoPrefix            string  `json:"repo_prefix,omitempty"`
+	EdgeConfidence        float64 `json:"edge_confidence,omitempty"`
+	ConfidenceLabel       string  `json:"confidence_label,omitempty"`
+	InferredParameterType bool    `json:"inferred_parameter_type,omitempty"`
 }
 
 // ImpactResult is the output of risk-tiered impact analysis.
@@ -46,8 +47,9 @@ type ImpactResult struct {
 	ByRepo              map[string][]ImpactEntry `json:"by_repo,omitempty"`
 	// LowerBound means the observed count is a floor, not an exact number.
 	LowerBound bool `json:"lower_bound,omitempty"`
-	// A visible parameter type could not be tied to a confirmed consumer.
-	// This is an evidence gap, independent of dispatch and traversal limits.
+	// InferredCount is included in TotalAffected but not in risk or coverage.
+	InferredCount int `json:"inferred_count,omitempty"`
+	// Includes visible signatures whose owner could not be disambiguated.
 	UnverifiedParameterType bool `json:"unverified_parameter_type,omitempty"`
 	// Truncated means traversal or response fan-out hit a safety budget.
 	// ByDepth and TotalAffected are then a lower bound, never proof that the
@@ -57,6 +59,21 @@ type ImpactResult struct {
 	// floor, so an agent can act on them (e.g. find_implementations on the
 	// interface). Omitted when empty.
 	Boundaries []graph.EpistemicBoundary `json:"boundaries,omitempty"`
+}
+
+// ScoredAtDepth excludes the terminal signature rows appended after ordinary
+// dependencies. Confidence labels alone cannot distinguish the two.
+func (result *ImpactResult) ScoredAtDepth(depth int) []ImpactEntry {
+	rows := result.ByDepth[depth]
+	for len(rows) > 0 && rows[len(rows)-1].InferredParameterType {
+		rows = rows[:len(rows)-1]
+	}
+	return rows
+}
+
+// ScoredTotal is the structural blast radius, independent of display paging.
+func (result *ImpactResult) ScoredTotal() int {
+	return result.TotalAffected - result.InferredCount
 }
 
 // AnalyzeImpact performs depth-tiered blast radius analysis on a set of symbols.

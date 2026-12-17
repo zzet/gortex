@@ -308,10 +308,30 @@ func (s *Server) lowerEditSource(ctx context.Context, req mcp.CallToolRequest) (
 	if verr != nil {
 		return nil, verr
 	}
-	impact := s.analyzeImpactLazy(ctx, impactIDs)
+	// Range lowering can add body-only targets. Use only the remaining step
+	// budget, without losing a successful walk if the second one expires.
+	impact := step.impact
+	if !step.deadline.IsZero() && (len(impactIDs) > 0 || step.issues == 0) {
+		walkCtx, cancel := context.WithDeadline(ctx, step.deadline)
+		if walkCtx.Err() == nil {
+			graded := s.analyzeImpactLazy(walkCtx, impactIDs)
+			step.issues.observeImpact(graded)
+			if walkCtx.Err() == nil || impact == nil {
+				impact = graded
+			}
+		}
+		if walkCtx.Err() != nil {
+			step.issues |= simulationBudget
+		}
+		cancel()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if impact == nil {
+		impact = &analysis.ImpactResult{Risk: riskUnknown}
+	}
+	step.issues.markImpact(impact)
 	return &prediction{
 		source:            "edit",
 		changed:           changed,
@@ -872,6 +892,9 @@ func buildVerificationCommand(p *prediction, locate review.GoPackageLocator) (st
 // change is safe to land — the one field with no pre-existing source.
 func buildStopCondition(p *prediction, risk changeRisk, verCmd string) string {
 	var parts []string
+	if p.step != nil && p.step.issues != 0 {
+		parts = append(parts, "the incomplete simulation checks have been resolved")
+	}
 	if p.step != nil && len(p.step.brokenCallers) > 0 {
 		parts = append(parts, fmt.Sprintf("the %d broken caller(s) are updated to the new signature", len(p.step.brokenCallers)))
 	}
@@ -910,6 +933,18 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 		verdict = escalate(verdict, verdictForSeverity(sev))
 	}
 
+	if p.step != nil && p.step.issues != 0 {
+		r := changeReason{
+			Family: "simulation_incomplete", Severity: "warn", Confidence: 1,
+			Message: "Partial simulation: " + strings.Join(p.step.issues.reasons(), "; "),
+		}
+		if p.riskGate && p.step.issues.unknownTargets() {
+			r.Family, r.Severity = "risk_gate", "error"
+			r.Message += ". Cannot determine all required risk-gate targets."
+		}
+		reasons = append(reasons, r)
+		verdict = escalate(verdict, verdictForSeverity(r.Severity))
+	}
 	if p.step != nil && len(p.step.brokenCallers) > 0 {
 		reasons = append(reasons, changeReason{
 			Family:     "broken_callers",
@@ -1017,6 +1052,17 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 		}
 		if p.impact.UnverifiedParameterType {
 			env.Blast["unverified_parameter_type"] = true
+		}
+	}
+	if p.step != nil && p.step.issues != 0 {
+		if env.Blast == nil {
+			env.Blast = make(map[string]any)
+		}
+		p.step.issues.apply(env.Blast)
+		assessed := p.impact != nil && p.impact.Risk != riskUnknown
+		env.Blast["assessed"] = assessed
+		if !assessed {
+			delete(env.Blast, "total_affected")
 		}
 	}
 	if env.ChangedSymbols == nil {

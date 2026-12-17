@@ -123,6 +123,7 @@ type prReviewImpact struct {
 // than a panic or a silent drop.
 type prReviewSimulation struct {
 	Ran            bool             `json:"ran"`
+	Complete       bool             `json:"complete"`
 	Note           string           `json:"note,omitempty"`
 	SessionID      string           `json:"session_id,omitempty"`
 	TotalSteps     int              `json:"total_steps,omitempty"`
@@ -604,6 +605,9 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 			return nil, simErr
 		}
 		out.Simulation = sim
+		if sim.Ran && !sim.Complete {
+			out.Complete = false
+		}
 		out.Gates = append(out.Gates, gate)
 	}
 
@@ -975,13 +979,15 @@ func (s *Server) buildPRReviewSimulation(ctx context.Context, req mcp.CallToolRe
 	steps := make([]map[string]any, 0, len(sim.steps))
 	brokenAny := false
 	for i, step := range sim.steps {
-		steps = append(steps, map[string]any{
+		entry := map[string]any{
 			"index":               i,
 			"touched_files":       step.touchedFiles,
 			"broken_callers":      step.brokenCallers,
 			"broken_implementors": step.brokenImplementors,
 			"summary":             step.summary,
-		})
+		}
+		step.issues.apply(entry)
+		steps = append(steps, entry)
 		if len(step.brokenCallers) > 0 || len(step.brokenImplementors) > 0 {
 			brokenAny = true
 		}
@@ -989,6 +995,7 @@ func (s *Server) buildPRReviewSimulation(ctx context.Context, req mcp.CallToolRe
 
 	out := &prReviewSimulation{
 		Ran:            true,
+		Complete:       sim.issues == 0,
 		SessionID:      sessionID,
 		TotalSteps:     len(sim.steps),
 		Steps:          steps,
@@ -1000,6 +1007,9 @@ func (s *Server) buildPRReviewSimulation(ctx context.Context, req mcp.CallToolRe
 	if brokenAny {
 		status = prReviewBlock
 		detail = detailf("%d step(s) introduce broken callers / implementors", len(sim.steps))
+	} else if sim.issues != 0 {
+		status = prReviewWarn
+		detail = "partial simulation: " + strings.Join(sim.issues.reasons(), "; ")
 	}
 	return out, reviewGate{Name: "simulate_chain", Status: status, Detail: detail}, nil
 }

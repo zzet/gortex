@@ -1235,7 +1235,9 @@ Built on the same shadow-graph substrate, `preview_edit` and `simulate_chain` an
 | Tool | Description |
 |------|-------------|
 | `preview_edit` | Single-shot WorkspaceEdit → impact report. Optional `diagnostics: false` skips the LSP round-trip. `inherit_overlay: true` layers on top of the caller's current overlay |
-| `simulate_chain` | Ordered sequence of WorkspaceEdits applied in order with per-step impact + cumulative rollup + per-step diagnostics delta. `stop_on_error: true` (default) aborts on the first new ERROR-severity diagnostic. `keep: true` promotes the final simulated state into a real overlay session bound to the caller |
+| `simulate_chain` | Ordered sequence of WorkspaceEdits with per-step impact, cumulative rollup and per-step diagnostics delta. `stop_on_error: true` (default) stops on the first new ERROR-severity diagnostic. `keep: true` promotes the last reported step into a real overlay session bound to the caller |
+
+For a valid edit, incomplete analysis does not discard observed breakage, diagnostics or the simulated overlay. Check `complete` and `incomplete_reasons` before treating empty results as safe. A partial impact reports `lower_bound: true`; `assessed: false` means no impact count was established. Invalid edits, unsafe paths, inconsistent overlay construction and request cancellation still stop the simulation.
 
 ## MCP resources (18)
 
