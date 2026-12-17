@@ -848,7 +848,8 @@ func renderContractMismatches(port int, attr attribution, repoPrefix string) str
 	}
 	lines = lines[orphanStart:]
 	if attr.Attributed {
-		if lines = orphansInFiles(lines, attr.OwnedFiles, repoPrefix); len(lines) == 0 {
+		files := slices.Concat(attr.OwnedFiles, attr.OtherRepoFiles)
+		if lines = orphansInFiles(lines, files, repoPrefix); len(lines) == 0 {
 			return ""
 		}
 	}
@@ -858,7 +859,8 @@ func renderContractMismatches(port int, attr attribution, repoPrefix string) str
 // orphansInFiles keeps the rows of a compact orphan block declared in one of
 // files, under recounted headers; a list left empty loses its header too. A row
 // reads `  [repo] <contract id> <path>:<line>`, where the path carries the repo
-// prefix in multi-repo mode while files never do.
+// prefix in multi-repo mode. Files of the diffed repo, the one at repoPrefix, never
+// do; files of other repos always do.
 func orphansInFiles(lines, files []string, repoPrefix string) []string {
 	var out, rows []string
 	label := ""

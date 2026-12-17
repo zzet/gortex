@@ -1029,3 +1029,39 @@ func TestPostTaskBriefing_ContractSectionOmittedWhenSessionFilesHaveNoOrphans(t 
 		t.Errorf("expected no contract section, got:\n%s", got)
 	}
 }
+
+// A session can edit files in a second tracked repo, which detect_changes does
+// not diff. Orphans in those files are the session's too.
+func TestPostTaskBriefing_ContractOrphansInSecondRepo(t *testing.T) {
+	otherFile := filepath.Join(otherFixtureRoot, "internal", "api.go")
+	for _, tc := range []struct {
+		name, written string
+		want          bool
+	}{
+		{"absolute path", otherFile, true},
+		{"symbol id", "other/internal/api.go::Serve", true},
+		{"repo-prefixed path", "other/internal/api.go", true},
+		{"another file", filepath.Join(otherFixtureRoot, "internal", "clean.go"), false},
+		{"same path in an untracked repo", filepath.Join(untrackedFixtureRoot, "internal", "api.go"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			port := sessionOrphanFixture(t, "orphans-d")
+			withTrackedRepos(t,
+				daemon.TrackedRepoStatus{Path: repoFixtureRoot, Prefix: "gortex"},
+				daemon.TrackedRepoStatus{Path: otherFixtureRoot, Prefix: "other"})
+			saveSessionState("orphans-d", sessionState{
+				WrittenPaths: []string{filepath.Join(repoFixtureRoot, "internal", "api.go"), tc.written},
+			})
+			got := buildPostTaskReport(port, sessionScope{SessionID: "orphans-d", CWD: repoFixtureRoot}).Contracts
+			if !strings.Contains(got, "/api/mine") {
+				t.Errorf("the orphan in the diffed repo must still be reported:\n%s", got)
+			}
+			if strings.Contains(got, "/api/other") != tc.want {
+				t.Errorf("orphan in the second repo reported: %v, want %v\n%s", !tc.want, tc.want, got)
+			}
+			if strings.Contains(got, "/api/sibling") || strings.Contains(got, "env::UNRELATED") {
+				t.Errorf("orphans outside the session's files must stay out:\n%s", got)
+			}
+		})
+	}
+}
