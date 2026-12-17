@@ -9,9 +9,10 @@ files keeps the full production selection.
 
 For example, if B's tests import A and C imports B, changing A runs A and B
 but does not by itself select C. If B also depends on A in production, C runs
-too. When selection stops at a test import, it keeps the repository-wide
-source audits in `internal/graph` and `internal/daemon` on targets with selected
-packages. Those tests check source files directly, not just packages they import.
+too. Every Go change selects `internal/graph` on targets with selected packages:
+`TestSchemaParityAudit` scans all Go sources, including test files in packages
+with no importers. When selection stops at a test import it also keeps the
+`internal/daemon` source audit. Neither audit propagates to further importers.
 If either audit package is missing from a target that needs it, the planner
 requests full testing and names the missing package and target.
 
@@ -158,12 +159,7 @@ in the supported builds that include it. Unsupported, ambiguous, generated or
 embedded files and changes to shared fixtures still request full testing.
 Ordinary Go files in test helper packages still propagate to their consumers.
 
-When a test-only edit would omit importers, the selector keeps `internal/graph`
-on targets with selected packages: its schema parity check reads test sources
-across the repository. Missing required audits trigger full testing.
-The audits do not propagate to further importers.
-
-It requests the full suite for:
+The selector requests the full suite for:
 
 - Deleted/renamed/copied files, including both old and new paths. It does not
   infer old dependencies from a head-only graph.

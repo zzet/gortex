@@ -263,9 +263,9 @@ func TestSelectionCLIAuditInputs(t *testing.T) {
 		{"docs/agents.md", []string{cli}},
 		{"docs/skills.md", []string{cli}},
 		{"docs/cli.md", []string{}},
-		{"internal/agents/agentstest/value.go", []string{cli, helper}},
-		{"internal/agents/agentstest/value_test.go", []string{helper}},
-		{"internal/agents/agentstest/nested/value.go", []string{helper + "/nested"}},
+		{"internal/agents/agentstest/value.go", []string{cli, helper, "example.org/fixture/internal/graph"}},
+		{"internal/agents/agentstest/value_test.go", []string{helper, "example.org/fixture/internal/graph"}},
+		{"internal/agents/agentstest/nested/value.go", []string{helper + "/nested", "example.org/fixture/internal/graph"}},
 	} {
 		f.git("reset", "--hard", f.base)
 		head := f.change(tc.path)
@@ -314,9 +314,14 @@ func TestSelectionMissingSourceAuditFallsBackToFull(t *testing.T) {
 			if m.Mode != "full" || !m.Deep || m.EmptyOK || len(m.Matrix.Include) != fullRows(t, false) || !strings.Contains(m.Reason, pkg) || !strings.Contains(m.Reason, "windows-latest") {
 				t.Fatalf("missing source audit did not trigger full selection: %+v", m)
 			}
-			// No test boundary is cut for this change, so no audit is required.
+			// Even without a test-import cut, the graph audit is mandatory.
 			f.git("reset", "--hard", f.base)
-			requireAffected(t, f.plan(f.change("consumer/value.go")))
+			plain := f.plan(f.change("consumer/value.go"))
+			if pkg == "internal/daemon" {
+				requireAffected(t, plain)
+			} else if plain.Mode != "full" || !strings.Contains(plain.Reason, pkg) || !strings.Contains(plain.Reason, "windows-latest") {
+				t.Fatalf("missing graph audit did not trigger full selection: %+v", plain)
+			}
 		})
 	}
 }
@@ -363,7 +368,7 @@ func TestSelectionTestOnlyAndAddedPackage(t *testing.T) {
 		if names := m.Packages[target.Runner]; !slices.Equal(names, []string{"example.org/fixture/consumer", "example.org/fixture/internal/graph"}) {
 			t.Fatalf("%s test-only selection %v", target.Runner, names)
 		}
-		if names := production.Packages[target.Runner]; !slices.Equal(names, []string{"example.org/fixture/consumer", "example.org/fixture/indirect"}) {
+		if names := production.Packages[target.Runner]; !slices.Equal(names, []string{"example.org/fixture/consumer", "example.org/fixture/indirect", "example.org/fixture/internal/graph"}) {
 			t.Fatalf("%s production selection %v", target.Runner, names)
 		}
 	}
@@ -372,11 +377,29 @@ func TestSelectionTestOnlyAndAddedPackage(t *testing.T) {
 	m = f.plan(f.commit())
 	requireAffected(t, m)
 	for _, target := range m.Targets {
-		if names := m.Packages[target.Runner]; !slices.Equal(names, []string{"example.org/fixture/newpkg"}) {
+		if names := m.Packages[target.Runner]; !slices.Equal(names, []string{"example.org/fixture/internal/graph", "example.org/fixture/newpkg"}) {
 			t.Fatalf("%s added-package selection %v", target.Runner, names)
 		}
 	}
 }
+func TestSelectionUnimportedCLIEditKeepsSchemaAudit(t *testing.T) {
+	f := newFixture(t)
+	f.pkg("cmd/gortex", "func Value() int { return 42 }", "TestCLI")
+	f.pkg("graphclient", "import _ \"example.org/fixture/internal/graph\"\nfunc Value() int { return 42 }", "TestGraphClient")
+	f.base = f.commit()
+	for _, file := range []string{"cmd/gortex/value_test.go", "cmd/gortex/value.go"} {
+		f.git("reset", "--hard", f.base)
+		m := f.plan(f.change(file))
+		requireAffected(t, m)
+		for _, target := range m.Targets {
+			want := []string{"example.org/fixture/cmd/gortex", "example.org/fixture/internal/graph"}
+			if got := m.Packages[target.Runner]; !slices.Equal(got, want) {
+				t.Fatalf("%s on %s: got %v, want %v", file, target.Runner, got, want)
+			}
+		}
+	}
+}
+
 func TestSelectionTestOnlyEditWithTestConsumerAndCountedDocs(t *testing.T) {
 	f := newFixture(t)
 	f.pkg("cmd/gortex", "func Value() int { return 42 }", "TestCLI")

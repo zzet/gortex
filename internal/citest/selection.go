@@ -498,6 +498,7 @@ func cliAuditInput(name string) bool {
 
 func (g Graph) Select(root string, changes []Change) (map[string][]string, error) {
 	selected, tests := set{}, set{}
+	hasGoInput := false
 	var cliInput string
 	for _, change := range changes {
 		if err := ordinaryChange(change); err != nil {
@@ -516,6 +517,7 @@ func (g Graph) Select(root string, changes []Change) (map[string][]string, error
 			}
 			continue
 		}
+		hasGoInput = true
 		input := g.owners[path]
 		if input.owner == "" || input.testOnly != strings.HasSuffix(path, "_test.go") || g.embeddedByTest(path) {
 			return nil, fmt.Errorf("unmapped, inconsistent, unsupported build-tag, embedded, or cgo input: %s", path)
@@ -559,18 +561,16 @@ func (g Graph) Select(root string, changes []Change) (map[string][]string, error
 			selected.add(consumer)
 		}
 	}
-	// Compute test-import cuts before adding the changed tests themselves.
-	// Test-only edits can also bypass the graph schema audit, which reads
-	// test sources directly. The daemon log audit only reads production Go.
-	cutTestImport := len(selected) > len(production)
+	// TestSchemaParityAudit scans all Go files, including tests in packages
+	// with no importers. The daemon log audit only applies at a test boundary.
+	var sourceAudits []string
+	if len(selected) > len(production) {
+		sourceAudits = []string{g.Module + "/internal/graph", g.Module + "/internal/daemon"}
+	} else if hasGoInput {
+		sourceAudits = []string{g.Module + "/internal/graph"}
+	}
 	for owner := range tests {
 		selected.add(owner)
-	}
-	var sourceAudits []string
-	if cutTestImport {
-		sourceAudits = []string{g.Module + "/internal/graph", g.Module + "/internal/daemon"}
-	} else if g.skipsTestOwnerImporters(tests, selected) {
-		sourceAudits = []string{g.Module + "/internal/graph"}
 	}
 	var cliAudit string
 	if cliInput != "" {
@@ -606,19 +606,6 @@ func (g Graph) Select(root string, changes []Change) (map[string][]string, error
 		return nil, fmt.Errorf("test owner missing from package census: %s", tests.sorted()[0])
 	}
 	return byTarget, nil
-}
-
-func (g Graph) skipsTestOwnerImporters(tests, selected set) bool {
-	for owner := range tests {
-		for _, importers := range []set{g.reverse[owner], g.testConsumers[owner]} {
-			for importer := range importers {
-				if !selected.has(importer) {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }
 
 func (p *Planner) trackedTestInputs(ctx context.Context, head string, changes []Change) (set, error) {
