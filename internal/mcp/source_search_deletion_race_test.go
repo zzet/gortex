@@ -47,13 +47,13 @@ func TestSourceSearchSnapshotRetriesWrappedDeletion(t *testing.T) {
 				}
 				return content, evidence, err
 			}
-			files, err := stack.srv.sourceSearchSnapshotWithReader(ctx, view, []string{"retry"}, ResolvedScope{}, read)
+			corpus, err := stack.srv.sourceSearchSnapshotWithReader(ctx, view, []string{"retry"}, ResolvedScope{}, read)
 			require.NoError(t, err)
 			require.ErrorIs(t, missing, os.ErrNotExist)
 			require.False(t, os.IsNotExist(missing), "the real reader wraps the PathError")
-			require.Len(t, files, 1)
-			require.Equal(t, "retry/a.go", files[0].path)
-			require.Equal(t, after, files[0].content, "retry must resample earlier files, not omit only the disappeared path")
+			require.Len(t, corpus.files, 1)
+			require.Equal(t, "retry/a.go", corpus.files[0].path)
+			require.Equal(t, after, corpus.files[0].content, "retry must resample earlier files, not omit only the disappeared path")
 			require.GreaterOrEqual(t, survivorReads, 3)
 			var req mcplib.CallToolRequest
 			req.Params.Arguments = map[string]any{"query": "Needle", "path": "retry"}
