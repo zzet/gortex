@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
@@ -444,5 +446,108 @@ func TestOperatorWorkspaceForCWDIgnoresRepoLocalGrants(t *testing.T) {
 	}
 	if ws, _, ok := mi.OperatorWorkspaceForCWD(b); !ok || ws != "ops-ws" {
 		t.Errorf("an operator-assigned workspace routes: %q %v", ws, ok)
+	}
+}
+
+func TestOverrideOnDefaultGroupIDsWarnsOnce(t *testing.T) {
+	cfgDir, defDir := t.TempDir(), t.TempDir()
+	global := fmt.Sprintf("repos:\n  - path: %q\n    name: dgc-configured\n    workspace: dgc-default\n    project: dgc-default\n", cfgDir)
+	repos := map[string]string{"dgc-configured": cfgDir, "dgc-default": defDir}
+	core, logs := observer.New(zap.WarnLevel)
+
+	mi := slugClashMI(t, global, repos, nil)
+	mi.logger = zap.New(core)
+	mi.liveRepoSlugs()
+	mi.liveRepoSlugs() // a second resolution must not log again
+	entries := logs.FilterMessageSnippet("default group").All()
+	if len(entries) != 1 {
+		t.Fatalf("want exactly one warning, got %d", len(entries))
+	}
+	if !strings.Contains(entries[0].Message, "contract bridges") || !strings.Contains(entries[0].Message, "ambiguous") {
+		t.Errorf("warning must say contract bridges may be ambiguous: %q", entries[0].Message)
+	}
+	f := entries[0].ContextMap()
+	if f["configured_repo"] != "dgc-configured" || f["default_group_repo"] != "dgc-default" ||
+		f["workspace"] != "dgc-default" || f["project"] != "dgc-default" {
+		t.Errorf("warning must name both repos and the shared IDs: %v", f)
+	}
+
+	// A configured checkout and its own unconfigured worktree share a family.
+	root := t.TempDir()
+	main, wt := filepath.Join(root, "main"), filepath.Join(root, "dgc-wt")
+	admin := filepath.Join(main, ".git", "worktrees", "dgc-wt")
+	for _, d := range []string{admin, wt} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for p, c := range map[string]string{
+		filepath.Join(admin, "commondir"): "../..\n",
+		filepath.Join(admin, "gitdir"):    filepath.Join(wt, ".git") + "\n",
+		filepath.Join(wt, ".git"):         "gitdir: " + admin + "\n",
+	} {
+		if err := os.WriteFile(p, []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	global3 := fmt.Sprintf("repos:\n  - path: %q\n    name: dgw-main\n    workspace: dgc-wt\n    project: dgc-wt\n", main)
+	core3, logs3 := observer.New(zap.WarnLevel)
+	mi3 := slugClashMI(t, global3, map[string]string{"dgw-main": main, "dgc-wt": wt}, nil)
+	mi3.logger = zap.New(core3)
+	mi3.liveRepoSlugs()
+	if n := logs3.Len(); n != 0 {
+		t.Errorf("a configured checkout and its own worktree must not warn, got %d", n)
+	}
+
+	// A different repository tracked later under a reused prefix is a new
+	// collision and warns again; the same root re-resolved does not.
+	retrackDir := t.TempDir()
+	mi.mu.Lock()
+	mi.repos["dgc-default"] = &RepoMetadata{RepoPrefix: "dgc-default", RootPath: retrackDir}
+	mi.mu.Unlock()
+	mi.liveRepoSlugs()
+	mi.liveRepoSlugs()
+	if n := len(logs.FilterMessageSnippet("default group").All()); n != 2 {
+		t.Errorf("a new root under a reused prefix must warn again, once: got %d warnings in total", n)
+	}
+
+	// Distinct IDs: nothing to warn about.
+	core2, logs2 := observer.New(zap.WarnLevel)
+	global2 := fmt.Sprintf("repos:\n  - path: %q\n    name: dgn-configured\n    workspace: dgn-team\n    project: dgn-proj\n", cfgDir)
+	mi2 := slugClashMI(t, global2, map[string]string{"dgn-configured": cfgDir, "dgn-default": defDir}, nil)
+	mi2.logger = zap.New(core2)
+	mi2.liveRepoSlugs()
+	if n := logs2.Len(); n != 0 {
+		t.Errorf("non-colliding configuration must not warn, got %d", n)
+	}
+}
+
+func TestDefaultGroupCollisionCheckExitsEarly(t *testing.T) {
+	cfgDir, defDir := t.TempDir(), t.TempDir()
+	repos := map[string]string{"dge-configured": cfgDir, "dge-default": defDir}
+	colliding := fmt.Sprintf("repos:\n  - path: %q\n    name: dge-configured\n    workspace: dge-default\n    project: dge-default\n", cfgDir)
+
+	// Warnings disabled: nothing is logged or recorded.
+	core, logs := observer.New(zap.ErrorLevel)
+	mi := slugClashMI(t, colliding, repos, nil)
+	mi.logger = zap.New(core)
+	mi.liveRepoSlugs()
+	if n := logs.Len(); n != 0 {
+		t.Errorf("a logger that drops warnings must not log, got %d", n)
+	}
+	recorded := 0
+	mi.defaultGroupCollisionWarned.Range(func(_, _ any) bool { recorded++; return true })
+	if recorded != 0 {
+		t.Errorf("a disabled warning must not be recorded as already logged, got %d entries", recorded)
+	}
+
+	// No operator override on any repository: nothing to compare.
+	core2, logs2 := observer.New(zap.WarnLevel)
+	plain := fmt.Sprintf("repos:\n  - path: %q\n    name: dge-configured\n", cfgDir)
+	mi2 := slugClashMI(t, plain, repos, nil)
+	mi2.logger = zap.New(core2)
+	mi2.liveRepoSlugs()
+	if n := logs2.Len(); n != 0 {
+		t.Errorf("no operator override means no warning, got %d", n)
 	}
 }
