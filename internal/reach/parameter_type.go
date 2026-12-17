@@ -45,11 +45,18 @@ func localParameterType(param, owner, target *graph.Node) parameterTypeVerdict {
 			return typeUncertain
 		}
 		if imp, ok := param.Meta[graph.MetaParamTypeImport].(string); ok {
-			// An imported selector cannot denote a declaration in this Go
-			// package. An external test package can import its own directory.
-			if imp != "" && (sameFile || (target.Language == "go" && target.FilePath != "" &&
-				owner.RepoPrefix == target.RepoPrefix && !strings.HasSuffix(owner.FilePath, "_test.go") &&
-				path.Dir(owner.FilePath) == path.Dir(target.FilePath))) {
+			if imp == "" {
+				return typeUncertain
+			}
+			if sameFile {
+				return typeExcluded
+			}
+			// An import cannot refer to this package, but a generator or
+			// external test can import the package in its own directory.
+			pkg, _ := param.Meta[graph.MetaGoPackage].(string)
+			if pkg != "" && target.Meta[graph.MetaGoPackage] == pkg && target.Language == "go" &&
+				target.FilePath != "" && owner.RepoPrefix == target.RepoPrefix &&
+				path.Dir(owner.FilePath) == path.Dir(target.FilePath) {
 				return typeExcluded
 			}
 			return typeUncertain

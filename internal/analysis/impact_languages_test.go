@@ -366,6 +366,57 @@ class Box<User> { save(values: User[]) {} }
 	})
 }
 
+func TestImpactFromSourceGoPackageEvidence(t *testing.T) {
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	g := indexImpactFiles(t, reg, map[string]string{
+		"go.mod":   "module example.com/foo\n",
+		"model.go": "package foo\ntype User struct{}\n",
+		"remote.go": `package foo
+import "os/user"
+func Remote(u *user.User) {}
+`,
+		"generate.go": `//go:build ignore
+
+package main
+import "example.com/foo"
+func Generate(u *foo.User) {}
+func main() {}
+`,
+		"external_test.go": `package foo_test
+import "example.com/foo"
+func Check(u *foo.User) {}
+`,
+	})
+	legacy := withoutImpactNodeMeta(g, graph.MetaGoPackage)
+	want := signatureImpactWant{
+		seed:        "model.go::User",
+		typedOwners: []string{"remote.go::Remote", "generate.go::Generate", "external_test.go::Check"},
+		inferred:    []string{"generate.go::Generate", "external_test.go::Check"}, risk: RiskLow,
+	}
+	checkSignatureImpact(t, g, want)
+	t.Run("legacy", func(t *testing.T) {
+		// Without package clauses even Remote cannot be ruled out.
+		want.inferred = want.typedOwners
+		checkSignatureImpact(t, legacy, want)
+	})
+}
+
+func withoutImpactNodeMeta(indexed *graph.Graph, key string) *graph.Graph {
+	nodes := indexed.AllNodes()
+	for i, node := range nodes {
+		if _, ok := node.Meta[key]; ok {
+			old := *node
+			old.Meta = maps.Clone(node.Meta)
+			delete(old.Meta, key)
+			nodes[i] = &old
+		}
+	}
+	legacy := graph.New()
+	legacy.AddBatch(nodes, indexed.AllEdges())
+	return legacy
+}
+
 func TestImpactFromSourceBeforeParameterEvidence(t *testing.T) {
 	reg := parser.NewRegistry()
 	reg.Register(languages.NewTypeScriptExtractor())
@@ -374,19 +425,8 @@ function plain(value: User) {}
 function wrapped(value: User[]) {}
 function shadow<User>(value: User) {}
 `)
-	// Re-create a pre-upgrade graph: raw annotations and owner generics
-	// survive, but the syntax proof for the wrapped type is unavailable.
-	nodes := indexed.AllNodes()
-	for i, node := range nodes {
-		if _, ok := node.Meta[graph.MetaParamTypeRefs]; ok {
-			old := *node
-			old.Meta = maps.Clone(node.Meta)
-			delete(old.Meta, graph.MetaParamTypeRefs)
-			nodes[i] = &old
-		}
-	}
-	legacy := graph.New()
-	legacy.AddBatch(nodes, indexed.AllEdges())
+	// Raw annotations and owner generics survive, but syntax proof for the wrapped type is unavailable.
+	legacy := withoutImpactNodeMeta(indexed, graph.MetaParamTypeRefs)
 	checkSignatureImpact(t, legacy, signatureImpactWant{
 		seed: "legacy.ts::User", typedOwners: []string{"legacy.ts::plain", "legacy.ts::wrapped", "legacy.ts::shadow"},
 		direct: []string{"legacy.ts::plain"}, inferred: []string{"legacy.ts::wrapped"}, risk: RiskLow,
