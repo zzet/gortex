@@ -13,8 +13,8 @@ func TestSplitAlternation(t *testing.T) {
 		{"foo", []string{"foo"}},
 		{"place_edges|location_edge|normalize", []string{"place_edges", "location_edge", "normalize"}},
 		{"a | b | c", []string{"a", "b", "c"}},
-		{"foo|", []string{"foo"}},
-		{"|foo", []string{"foo"}},
+		{"foo|", []string{"foo|"}},
+		{"|foo", []string{"|foo"}},
 		{`a\|b`, []string{`a\|b`}}, // escaped pipe stays literal → single segment
 		{"||", []string{"||"}},     // degenerate: no usable segments → whole pattern
 	}
@@ -53,19 +53,18 @@ func TestEnrichGrep_Alternation_ProbesEachSegment(t *testing.T) {
 	}
 }
 
-// TestEnrichGrep_Alternation_MixedProbesOnlySymbolSegments verifies that only
-// the identifier-shaped alternatives are probed — hyphenated / spaced keywords
-// are skipped.
-func TestEnrichGrep_Alternation_MixedProbesOnlySymbolSegments(t *testing.T) {
-	hits := []grepSymbolHit{{Name: "entity_links", Kind: "type", FilePath: "internal/e.go", Line: 9}}
-	rec := stubProbe(t, hits, nil)
-
-	result := enrichGrep(map[string]any{"pattern": "ai-redesign|entity_links|world-map"}, 0)
-	if !result.deny {
-		t.Fatalf("expected deny when one segment is a real symbol, got %q", result.context)
-	}
-	if len(rec.calls) != 1 || rec.calls[0] != "entity_links" {
-		t.Errorf("expected only the identifier segment probed, got %v", rec.calls)
+func TestCompoundPatternsDoNotProbeIdentifierFragments(t *testing.T) {
+	rec := stubProbe(t, []grepSymbolHit{{Name: "entity_links", FilePath: "a.go", Line: 9}}, nil)
+	for _, pattern := range []string{
+		`ai-redesign|entity_links|world-map`,
+		`i-(lucide|heroicons|simple-icons|ph|mdi|tabler)-[a-z0-9-]+`,
+		`[a|entity_links|b]`, `^foo|entity_links|bar$`, `foo\|bar|entity_links`,
+		`one|two|three|four|five|entity_links.*`, `one||two`,
+	} {
+		result := enrichGrep(map[string]any{"pattern": pattern}, 0)
+		if result.deny || len(rec.calls) != 0 {
+			t.Fatalf("pattern %q triggered a symbol redirect: %+v, probes %v", pattern, result, rec.calls)
+		}
 	}
 }
 

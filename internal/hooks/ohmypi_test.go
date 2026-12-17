@@ -154,6 +154,41 @@ func TestOhMyPiIndexedReadAdvisesWithoutClaimingABlock(t *testing.T) {
 	}
 }
 
+func TestOhMyPiConsultUnlockSearch(t *testing.T) {
+	withSessionDir(t)
+	withDaemonReachable(t, true)
+	stubTrackedRepos(t, trackedFixtureRoot)
+	stubTrackedScope(t, true)
+	probe := stubProbe(t, []grepSymbolHit{{Name: "Parse", FilePath: "parser.go", Line: 7}}, nil)
+	call := func(mode Mode, name string, input map[string]any) BridgeDecision {
+		return handleOhMyPi(mustJSON(t, BridgeEvent{
+			Event: "tool_call", SessionID: "consult-search", CWD: trackedFixtureRoot,
+			ToolName: name, ToolInput: input,
+		}), 0, mode)
+	}
+
+	grep := map[string]any{"pattern": "Parse"}
+	if got := call(ModeConsultUnlock, "grep", grep); !got.Block || !strings.Contains(got.Reason, "consult-unlock") {
+		t.Fatalf("tracked Grep before consultation: %+v", got)
+	}
+	call(ModeConsultUnlock, "mcp__gortex_explore", map[string]any{"operation": "task", "task": "Find Parse"})
+	got := call(ModeConsultUnlock, "grep", grep)
+	if got.Block || got.Reason != "" || !strings.Contains(got.AdditionalContext, "Grep allowed") ||
+		strings.Contains(got.AdditionalContext, "BLOCKED") || len(probe.calls) != 0 {
+		t.Fatalf("expected tracked-scope advice after consultation, got %+v, probes %v", got, probe.calls)
+	}
+
+	// A shell search uses the symbol probe even in consult-unlock. Its
+	// softened result should be the same evidence as a direct enrichment.
+	shell := map[string]any{"command": "rg Parse"}
+	unlocked := call(ModeConsultUnlock, "bash", shell)
+	enriched := call(ModeEnrich, "bash", shell)
+	if unlocked != enriched || enriched.Block || enriched.Reason != "" ||
+		!strings.Contains(enriched.AdditionalContext, "Parse — parser.go:7") || strings.Contains(enriched.AdditionalContext, "BLOCKED") {
+		t.Fatalf("inconsistent search advice: consult-unlock=%+v enrich=%+v", unlocked, enriched)
+	}
+}
+
 func TestHandleOhMyPi_FailsOpenAndRoutesValidEvent(t *testing.T) {
 	if got := handleOhMyPi([]byte("{bad"), 0, ModeDeny); got != (BridgeDecision{}) {
 		t.Fatalf("expected empty decision on invalid JSON, got %+v", got)

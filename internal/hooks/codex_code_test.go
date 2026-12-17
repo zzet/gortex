@@ -4,7 +4,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestCodeModeShellCommands(t *testing.T) {
@@ -36,15 +35,34 @@ func codeModePayload(tool, script string) []byte {
 }
 
 func TestRunCodexCodeModeReusesBashHandling(t *testing.T) {
-	oldProbe := grepProbe
-	grepProbe = func(string, string, time.Duration) ([]grepSymbolHit, error) { return nil, errDaemonUnreachable }
-	t.Cleanup(func() { grepProbe = oldProbe })
+	withDaemonReachable(t, true)
+	script := `tools.exec_command({cmd: "rg Foo"})`
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"miss", nil},
+		{"probe unavailable", errDaemonUnreachable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubProbe(t, nil, tc.err)
+			if out := captureStdout(t, func() { runCodex(codexBashPayload("rg Foo"), 0) }); out != "" {
+				t.Fatalf("Bash emitted guidance without evidence: %s", out)
+			}
+			for _, tool := range []string{"exec", "code_mode_exec"} {
+				if out := captureStdout(t, func() { runCodex(codeModePayload(tool, script), 0) }); out != "" {
+					t.Fatalf("%s emitted guidance without evidence: %s", tool, out)
+				}
+			}
+		})
+	}
+
+	stubProbe(t, []grepSymbolHit{{Name: "Foo", FilePath: "internal/a.go", Line: 7}}, nil)
 	bash := captureStdout(t, func() { runCodex(codexBashPayload("rg Foo"), 0) })
 	want := decodeHookOutput(t, bash).HookSpecificOutput
-	if want == nil || want.AdditionalContext == "" {
-		t.Fatalf("bash guidance missing: %s", bash)
+	if want == nil || want.PermissionDecision != "" || !strings.Contains(want.AdditionalContext, "Foo — internal/a.go:7") {
+		t.Fatalf("missing Bash symbol evidence: %s", bash)
 	}
-	script := `tools.exec_command({cmd: "rg Foo"})`
 	for _, tool := range []string{"exec", "code_mode_exec"} {
 		out := captureStdout(t, func() { runCodex(codeModePayload(tool, script), 0) })
 		hso := decodeHookOutput(t, out).HookSpecificOutput

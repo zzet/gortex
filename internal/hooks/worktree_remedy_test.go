@@ -217,7 +217,7 @@ func TestNativeReadSummaryPreservesLeadingSpace(t *testing.T) {
 
 			args := map[string]any{"file_path": tc.path}
 			probes := 0
-			pre := enrichWithProbe(HookInput{ToolName: "Read", CWD: root, ToolInput: args}, 0, func(cwd, path string) fileIndexStatus {
+			pre := ModeDeny.enrichWithProbe(HookInput{ToolName: "Read", CWD: root, ToolInput: args}, 0, func(cwd, path string) fileIndexStatus {
 				probes++
 				if cwd != root || path != tc.path {
 					t.Errorf("coverage key = (%q, %q), want (%q, %q)", cwd, path, root, tc.path)
