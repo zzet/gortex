@@ -192,9 +192,9 @@ result-gate requirements together; do not remove package selection.
 A verified PR can receive `bench-only`
 only if every change is an added or modified ordinary Go input to the
 `bench/load` command. The same client must own the files and have tests in
-all supported builds, with and without race detection. No other package may
-be selected. Importing product code from the harness does not make the
-product depend on the harness.
+all supported builds, with and without race detection. The only other allowed
+package is the repository-wide `internal/graph` schema audit. When selected,
+it requires both native `rest` rows. A change to graph itself never qualifies.
 
 This scope keeps the complete client tests in `rest-cli-bench` on Linux
 (with race detection) and Windows. Lint, formatting, module checks, edit-loop
@@ -203,9 +203,11 @@ The product builds, CLI wiring smoke and unrelated parser/query/graph
 microbenchmarks are skipped. A green run does not certify performance or a
 change to scoring methodology.
 
-Changed platform-specific or build-tagged files, fixtures, schema and seed
-files, package READMEs, other benchmarks, product changes and platform or
-full-suite requests retain standard checks. Uncertain discovery still falls
+Report writers are inputs to `bench/check-budgets` without a Go import, so
+filenames containing `report` retain standard checks. The same applies to
+platform-specific or build-tagged files, fixtures, schemas, seeds, golden files,
+package READMEs, other benchmarks, product changes and platform or full-suite
+requests. Uncertain discovery still falls
 back to full testing. The scope and reason are sealed in `test-selection.json`
 and reported in the job summary. The result gate requires both native rows,
 successful tests and lint, and the exact skips. Use `ci:full` and rerun the

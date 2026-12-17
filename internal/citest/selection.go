@@ -33,13 +33,14 @@ type PullRequest struct {
 }
 
 const (
-	manifestSchema  = 2
-	ScopeStandard   = "standard"
-	ScopeDocsOnly   = "docs-only"
-	ScopeBenchOnly  = "bench-only"
-	DocsOnlyReason  = "Every changed file is verified Markdown under docs/ with no product checks required."
-	BenchOnlyReason = "Only the standalone bench/load client changed; run its full package tests and lint."
-	loadClientDir   = "bench/load"
+	manifestSchema   = 2
+	ScopeStandard    = "standard"
+	ScopeDocsOnly    = "docs-only"
+	ScopeBenchOnly   = "bench-only"
+	DocsOnlyReason   = "Every changed file is verified Markdown under docs/ with no product checks required."
+	BenchOnlyReason  = "Only the standalone bench/load client changed; run its full package tests and lint."
+	BenchAuditReason = "Only the standalone bench/load client changed; run its full package tests, graph schema audit and lint."
+	loadClientDir    = "bench/load"
 )
 
 type Manifest struct {
@@ -672,9 +673,15 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 	if verifiedDocs && !m.MacOS.Selected && len(m.Matrix.Include) == 0 {
 		m.Scope = ScopeDocsOnly
 		m.Reason = DocsOnlyReason
-	} else if m.Mode == "affected" && !m.MacOS.Selected && len(m.MacOS.Matched) == 0 && policy.loadTestJobs(m.Matrix) && p.onlyLoadInputs(ctx, &g, &m, changes) {
-		m.Scope = ScopeBenchOnly
-		m.Reason = BenchOnlyReason
+	} else if m.Mode == "affected" && !m.MacOS.Selected && len(m.MacOS.Matched) == 0 {
+		audit := slices.Contains(m.Packages[policy.Targets[0].Runner], m.Module+"/internal/graph")
+		if policy.loadTestJobs(m.Matrix, audit) && m.onlyLoadPackages(audit) && p.onlyLoadInputs(ctx, &g, &m, changes) {
+			m.Scope = ScopeBenchOnly
+			m.Reason = BenchOnlyReason
+			if audit {
+				m.Reason = BenchAuditReason
+			}
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return Manifest{}, err
@@ -688,7 +695,7 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 // inputs even when they live next to the client.
 func (p *Planner) onlyLoadInputs(ctx context.Context, g *Graph, m *Manifest, changes []Change) bool {
 	pkg := g.packageDirs[loadClientDir]
-	if len(changes) == 0 || g.loadEmbed || pkg.owner != m.Module+"/"+loadClientDir || pkg.builds != g.builds || !m.onlyLoadPackages() {
+	if len(changes) == 0 || g.loadEmbed || pkg.owner != m.Module+"/"+loadClientDir || pkg.builds != g.builds {
 		return false
 	}
 	for _, change := range changes {
@@ -698,7 +705,8 @@ func (p *Planner) onlyLoadInputs(ctx context.Context, g *Graph, m *Manifest, cha
 			return false
 		}
 		base = strings.ToLower(base)
-		for _, marker := range []string{"fixture", "schema", "golden", "seed"} {
+		// check-budgets consumes report formats without importing this command.
+		for _, marker := range []string{"fixture", "schema", "golden", "seed", "report"} {
 			if strings.Contains(base, marker) {
 				return false
 			}
@@ -721,11 +729,15 @@ func (p *Planner) onlyLoadInputs(ctx context.Context, g *Graph, m *Manifest, cha
 	return err == nil
 }
 
-func (m Manifest) onlyLoadPackages() bool {
-	pkg := m.Module + "/" + loadClientDir
+// TestSchemaParityAudit can add internal/graph as a terminal source reader.
+// This does not authorize an edit to graph: onlyLoadInputs still checks every path.
+func (m Manifest) onlyLoadPackages(audit bool) bool {
+	want := []string{m.Module + "/" + loadClientDir}
+	if audit {
+		want = append(want, m.Module+"/internal/graph")
+	}
 	for _, target := range m.Targets {
-		names := m.Packages[target.Runner]
-		if len(names) != 1 || names[0] != pkg {
+		if !slices.Equal(m.Packages[target.Runner], want) {
 			return false
 		}
 	}
@@ -746,8 +758,8 @@ func (p *Planner) Validate(ctx context.Context, m Manifest, target string, packa
 	if !m.ValidJobScope() {
 		return nil, fmt.Errorf("invalid test selection scope")
 	}
-	if m.Scope == ScopeBenchOnly && !m.onlyLoadPackages() {
-		return nil, fmt.Errorf("bench-only scope requires exactly the load package on every target")
+	if m.Scope == ScopeBenchOnly && !m.onlyLoadPackages(m.Reason == BenchAuditReason) {
+		return nil, fmt.Errorf("bench-only packages do not match the required client and audits")
 	}
 	if !slices.Equal(m.Targets, policy.Targets) {
 		return nil, fmt.Errorf("selection policy does not match checkout")
@@ -832,13 +844,20 @@ func (p *Planner) Validate(ctx context.Context, m Manifest, target string, packa
 
 // The result gate receives the matrix, not the package census. Both native
 // runners also validate the exact package list in the sealed manifest.
-func (p Policy) loadTestJobs(matrix Matrix) bool {
-	if len(matrix.Include) != 2 {
+func (p Policy) loadTestJobs(matrix Matrix, audit bool) bool {
+	want := 2
+	if audit {
+		want = 4
+	}
+	if len(matrix.Include) != want {
 		return false
 	}
 	var linux, windows bool
 	for _, row := range matrix.Include {
 		if row.Partition != restCLIBenchPartition {
+			continue
+		}
+		if audit && !slices.Contains(matrix.Include, MatrixRow{row.OS, "rest"}) {
 			return false
 		}
 		switch p.targetGOOS(row.OS) {
@@ -856,10 +875,13 @@ func (p Policy) loadTestJobs(matrix Matrix) bool {
 func (m Manifest) ValidJobScope() bool {
 	switch m.Scope {
 	case ScopeStandard:
-		return strings.TrimSpace(m.Reason) != "" && m.Reason != DocsOnlyReason && m.Reason != BenchOnlyReason
+		return strings.TrimSpace(m.Reason) != "" && m.Reason != DocsOnlyReason && m.Reason != BenchOnlyReason && m.Reason != BenchAuditReason
 	case ScopeBenchOnly:
+		if m.Reason != BenchOnlyReason && m.Reason != BenchAuditReason {
+			return false
+		}
 		policy, err := LoadPolicy()
-		return err == nil && m.Reason == BenchOnlyReason && m.Mode == "affected" && !m.EmptyOK && !m.Deep && !m.MacOS.Selected && m.MacOS.Label == "" && len(m.MacOS.Matched) == 0 && policy.loadTestJobs(m.Matrix)
+		return err == nil && m.Mode == "affected" && !m.EmptyOK && !m.Deep && !m.MacOS.Selected && m.MacOS.Label == "" && len(m.MacOS.Matched) == 0 && policy.loadTestJobs(m.Matrix, m.Reason == BenchAuditReason)
 	case ScopeDocsOnly:
 		return m.Reason == DocsOnlyReason && m.Mode == "affected" && m.EmptyOK && !m.Deep && !m.MacOS.Selected && len(m.Matrix.Include) == 0
 	default:

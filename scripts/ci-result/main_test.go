@@ -174,6 +174,18 @@ func TestCIResultRequiresBenchTestsAndLint(t *testing.T) {
 	}
 }
 
+func TestCIResultRequiresBothSchemaAuditRowsWhenPlanned(t *testing.T) {
+	needs := benchOnlyNeeds()
+	out := needs["plan"].Outputs
+	reason, _ := json.Marshal(citest.BenchAuditReason)
+	out["reason_json"] = string(reason)
+	runCIGate(t, "pull_request", needs, "invalid test selection scope")
+	out["matrix"] = `{"include":[{"os":"ubuntu-24.04","partition":"rest"},{"os":"ubuntu-24.04","partition":"rest-cli-bench"},{"os":"windows-latest","partition":"rest"},{"os":"windows-latest","partition":"rest-cli-bench"}]}`
+	runCIGate(t, "pull_request", needs, "")
+	out["matrix"] = strings.Replace(out["matrix"], "windows-latest", "ubuntu-24.04", 1)
+	runCIGate(t, "pull_request", needs, "invalid test selection scope")
+}
+
 func TestCIResultRejectsContradictoryBenchScope(t *testing.T) {
 	for key := range benchOnlyNeeds()["plan"].Outputs {
 		needs := benchOnlyNeeds()

@@ -139,6 +139,7 @@ for the eligibility rules. Use `ci:macos` or `ci:full` to request broader checks
 
 Standard PRs run the following checks
 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+
 - affected complete packages on PRs, and the full test suite on main/manual
   runs, under `-race` with coverage on `ubuntu-24.04` and without `-race` on
   `macos-latest` and `windows-latest`, as up to four jobs per OS
