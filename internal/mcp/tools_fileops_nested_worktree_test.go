@@ -10,9 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A bare clone tracks one checkout (web/.worktrees/main) as its root. A path
-// typed relative to the workspace that names a sibling checkout must read that
-// checkout, not a missing file under main.
+// A bare clone tracks web/.worktrees/main as its root; a workspace-relative path into a sibling must reach that sibling.
 func TestResolveFilePath_WorkspaceRelativeNestedWorktree(t *testing.T) {
 	srv, _ := newWorktreeMCPServer(t)
 	workspace := t.TempDir()
