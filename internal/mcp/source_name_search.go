@@ -145,7 +145,7 @@ func (s *Server) handleSourceSearchSymbols(ctx context.Context, req mcp.CallTool
 		"source_evidence": map[string]any{"verified": true, "corpus_complete": true, "files_scanned": len(files), "files_parsed": parsed},
 	}
 	if end < len(nodes) {
-		response["next_cursor"] = encodeCursor(end)
+		response["next_cursor"] = encodeTaggedCursor(end, "source")
 	}
 	if err := s.validateSourceCheckoutIdentity(ctx, view); err != nil {
 		return mcp.NewToolResultError("search_symbols: " + err.Error()), nil

@@ -82,7 +82,7 @@ func (s *Server) admitSourceMutationFrontier(ctx context.Context, targets []sour
 				for i, path := range paths {
 					ticket := tickets[filepath.Clean(path)]
 					pin := handoffRequestView(ctx, viewmetrics.HandoffFileMutation)
-					receipt := s.trackMutationTicket(ticket)
+					receipt := s.trackSessionMutationTicket(ticket, SessionIDFromContext(ctx))
 					receipt.pinView(pin)
 					s.bindReadRepairAdmission(path, ticket.PublicationRecord, receipt)
 					admissions[i].receipt = receipt

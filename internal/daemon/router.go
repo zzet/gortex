@@ -213,7 +213,7 @@ func (r *Router) RouteToolCall(ctx context.Context, toolName string, body []byte
 		zap.String("tool", toolName),
 		zap.String("target_slug", slug),
 		zap.String("cwd", route.Cwd),
-		zap.String("session_id", route.SessionID))
+		zap.String("session_id", StatusSessionID(route.SessionID)))
 	enabled := route.EnabledRemotes
 	if enabled == nil {
 		// Caller didn't pre-compute; fall back to the router's own

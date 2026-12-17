@@ -1029,7 +1029,13 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 				return nil, err
 			}
 			if errors.Is(err, errProjectedSourceDeferred) {
-				return s.respondJSONOrTOON(ctx, req, map[string]any{"id": node.ID, "source_state": "pending", "source_reason": "external_write", "complete": false})
+				// Label the answer pending as projectionTransitionPendingResult
+				// does, so a client reading the freshness object does not take
+				// the view's exactness for current source.
+				markPendingSourceBody(ctx)
+				freshness := map[string]any{}
+				relationFreshness{state: "pending", scope: "file", files: []string{node.FilePath}, fileReason: "external_write"}.apply(freshness)
+				return s.respondJSONOrTOON(ctx, req, map[string]any{"id": node.ID, "source_state": "pending", "source_reason": "external_write", "complete": false, "freshness": freshness})
 			}
 			return mcp.NewToolResultError(fmt.Sprintf("could not read source: %v", err)), nil
 		}
@@ -1292,6 +1298,27 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError("ids is required"), nil
 	}
 
+	var files []string
+	seenFiles := make(map[string]bool, len(ids))
+	for i, id := range ids {
+		id = s.resolveSymbolID(ctx, id)
+		ids[i] = id
+		if file, _, ok := strings.Cut(id, "::"); ok && file != "" && !seenFiles[file] {
+			seenFiles[file] = true
+			files = append(files, file)
+		}
+	}
+	if len(files) > 0 {
+		var err error
+		ctx, err = s.ensureProjected(ctx, files)
+		if err != nil {
+			if errors.Is(err, errProjectedSourceMoved) {
+				return nil, err
+			}
+			return s.metadataReadError(ctx, req, err), nil
+		}
+	}
+
 	includeSource := false
 	if v, ok := req.GetArguments()["include_source"].(bool); ok {
 		includeSource = v
@@ -1303,16 +1330,55 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 
 	var results []map[string]any
 	var pending []pendingSavings
+	removalScope := s.sessionResolvedScope(ctx)
+	removalCache := make(pendingRemovalProofCache)
 	for _, id := range ids {
 		node := s.engineFor(ctx).GetSymbol(id)
 		// A node outside the session's workspace is reported as a
 		// miss — identical to a genuinely absent ID so the boundary
 		// stays opaque.
 		if node == nil || !s.nodeInSessionScope(ctx, node) {
-			results = append(results, map[string]any{
-				"id":    id,
-				"error": "symbol not found",
-			})
+			if s.BulkQueryIndexesUnavailable() {
+				results = append(results, map[string]any{
+					"id":         id,
+					"error":      "Query indexes are being built or repaired; retry in this session without reconnecting or changing tracking.",
+					"error_code": string(ErrCodeRepoLoading),
+					"retriable":  true,
+				})
+				continue
+			}
+			if node != nil {
+				results = append(results, plainBatchSymbolMissRow(id))
+				continue
+			}
+			removed, err := s.removedByPendingProjectionCached(ctx, id, removalScope, removalCache)
+			if errors.Is(err, errProjectedSourceMoved) {
+				return nil, err
+			}
+			if err != nil {
+				results = append(results, map[string]any{
+					"id":         id,
+					"error":      err.Error(),
+					"error_code": string(ErrCodeFileViewPending),
+					"retriable":  true,
+				})
+				continue
+			}
+			if removed {
+				results = append(results, s.removedProjectedSymbolRow(ctx, id))
+				continue
+			}
+			if s.isPendingSourceMiss(ctx, id) {
+				results = append(results, map[string]any{
+					"id":         id,
+					"error":      "source file view is pending for this read",
+					"error_code": string(ErrCodeFileViewPending),
+					"retriable":  true,
+					"reason":     "projection_deferred",
+				})
+				continue
+			}
+			results = append(results, plainBatchSymbolMissRow(id))
 			continue
 		}
 
@@ -1365,7 +1431,16 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 		// Source code (optional).
 		if includeSource && node.StartLine > 0 && node.EndLine > 0 {
 			if absPath, err := s.resolveNodePath(ctx, node); err == nil {
-				if ns, err := s.readNodeSource(ctx, node, absPath); err == nil {
+				ns, err := s.readNodeSource(ctx, node, absPath)
+				if err != nil {
+					if errors.Is(err, errProjectedSourceMoved) {
+						return nil, err
+					}
+					if errors.Is(err, errProjectedSourceDeferred) {
+						entry["source_state"] = "pending"
+						entry["source_reason"] = "external_write"
+					}
+				} else {
 					source, fromLine, totalFileChars, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, contextLines)
 					entry["start_line"], entry["end_line"] = ns.startLine, ns.endLine
 					if red, did := s.maybeRedactNodeSource(node, req.GetBool("allow_secrets", false), source); did {
@@ -1397,7 +1472,9 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 	if ifNoneMatch := req.GetString("if_none_match", ""); ifNoneMatch != "" && ifNoneMatch == etag {
 		return notModifiedResult(etag), nil
 	}
-	s.recordPendingSavings(ctx, pending)
+	afterFreshSymbolAcceptance(ctx, func() {
+		s.recordPendingSavings(ctx, pending)
+	})
 	batchResult["etag"] = etag
 
 	if s.isGCX(ctx, req) {
@@ -3180,7 +3257,17 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 
 func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	s.noteAcknowledgementParser(ctx, "not_applicable_text_splice")
-	id, err := s.symbolIDArg(ctx, req)
+	physicalView := physicalEditRequestView(ctx)
+	var (
+		id    string
+		rawID string
+		err   error
+	)
+	if physicalView != nil {
+		rawID, err = req.RequireString("id")
+	} else {
+		id, err = s.symbolIDArg(ctx, req)
+	}
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}
@@ -3208,31 +3295,53 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		return mcp.NewToolResultError("old_source and new_source are identical"), nil
 	}
 
-	node := s.engineFor(ctx).GetSymbol(id)
-	if node == nil {
-		var receipt string
-		var waitErr error
-		node, receipt, waitErr = s.pendingSymbolTarget(ctx, id)
-		if waitErr != nil {
-			return mutationLockToolResult("edit", waitErr), nil
+	var (
+		node     *graph.Node
+		target   physicalSymbolTarget
+		absPath  string
+		filePath string
+	)
+	if physicalView != nil {
+		var pathErr error
+		target, pathErr = s.resolvePhysicalSymbolPath(ctx, physicalView, rawID)
+		if pathErr != nil {
+			if errors.Is(pathErr, errPhysicalSymbolNotFound) {
+				return mcp.NewToolResultError("symbol not found: " + rawID), nil
+			}
+			return mcp.NewToolResultError(pathErr.Error()), nil
 		}
-		if receipt != "" {
-			return symbolEditPendingResult(id, receipt), nil
+		id = target.canonicalID
+		absPath = target.absPath
+		filePath = target.graphPath
+	} else {
+		node = s.engineFor(ctx).GetSymbol(id)
+		if node == nil {
+			var receipt string
+			var waitErr error
+			node, receipt, waitErr = s.pendingSymbolTarget(ctx, id)
+			if waitErr != nil {
+				return mutationLockToolResult("edit", waitErr), nil
+			}
+			if receipt != "" {
+				return symbolEditPendingResult(id, receipt), nil
+			}
 		}
-	}
-	if node == nil {
-		return mcp.NewToolResultError("symbol not found: " + id + s.suggestSymbolIDs(ctx, id)), nil
+		if node == nil {
+			return mcp.NewToolResultError("symbol not found: " + id + s.suggestSymbolIDs(ctx, id)), nil
+		}
+
+		if node.StartLine == 0 || node.EndLine == 0 {
+			return mcp.NewToolResultError(externalRefusal(node, id, "symbol has no line range: "+id)), nil
+		}
+
+		// Resolve file path.
+		absPath, err = s.resolveNodePath(ctx, node)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		filePath = node.FilePath
 	}
 
-	if node.StartLine == 0 || node.EndLine == 0 {
-		return mcp.NewToolResultError(externalRefusal(node, id, "symbol has no line range: "+id)), nil
-	}
-
-	// Resolve file path.
-	absPath, err := s.resolveNodePath(ctx, node)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
 	ctx, releaseMutation, lockErr := acquireMutationPath(ctx, absPath)
 	if lockErr != nil {
 		return mutationLockToolResult("edit", lockErr), nil
@@ -3256,6 +3365,9 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	// content we splice into.
 	content, err := s.readFileWithinRepo(ctx, absPath)
 	if err != nil {
+		if physicalView != nil && errors.Is(err, os.ErrNotExist) {
+			return mcp.NewToolResultError("symbol not found: " + id), nil
+		}
 		return mcp.NewToolResultError(fmt.Sprintf("could not read file: %v", err)), nil
 	}
 	// Refuse before any match attempt: a UTF-16 file's failure mode below
@@ -3263,7 +3375,7 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	// get_symbol_source — which serves the decoded text — a loop with no
 	// exit (#846).
 	if indexer.LooksUTF16Source(content) {
-		return mcp.NewToolResultError(refuseUTF16Edit("edit_symbol", node.FilePath).Error()), nil
+		return mcp.NewToolResultError(refuseUTF16Edit("edit_symbol", filePath).Error()), nil
 	}
 	if baseSHA != "" && gitBlobSHA(content) != baseSHA {
 		return mcp.NewToolResultError(errBaseSHADrift), nil
@@ -3271,21 +3383,50 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	// Before anything is written, so a withheld receipt never leaves a
 	// half-applied edit behind.
 	if evidenceRequested {
-		if err := s.guardMutationEvidenceIntent(s.detectLanguageForPath(ctx, absPath, node.FilePath), node.FilePath, content); err != nil {
+		if err := s.guardMutationEvidenceIntent(s.detectLanguageForPath(ctx, absPath, filePath), filePath, content); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 	}
 
-	start, end, locateErr := s.symbolLinesUnderLock(ctx, node, absPath, content)
-	if locateErr != nil {
-		if receipt := s.pendingLocateReceipt(ctx, node, absPath, locateErr); receipt != "" {
-			return symbolEditPendingResult(id, receipt), nil
+	var start, end int
+	if physicalView != nil {
+		var (
+			verified  physicalSymbolResolution
+			verifyErr error
+		)
+		if pre := preverifiedPhysicalSymbolFromContext(ctx); pre != nil && pre.matches(target, content) {
+			if s.physicalSymbolCacheHit != nil {
+				s.physicalSymbolCacheHit()
+			}
+			verified = pre.verified
+		} else {
+			verified, verifyErr = s.verifyPhysicalEditSymbol(ctx, physicalView, target, content)
 		}
-		return mcp.NewToolResultError(locateErr.Error()), nil
+		if verifyErr != nil {
+			if errors.Is(verifyErr, errPhysicalSymbolNotFound) {
+				return mcp.NewToolResultError("symbol not found: " + id), nil
+			}
+			return mcp.NewToolResultError(verifyErr.Error()), nil
+		}
+		if verified.pendingReceipt != "" {
+			return symbolEditPendingResult(id, verified.pendingReceipt), nil
+		}
+		node = verified.node
+		start = verified.startLine
+		end = verified.endLine
+	} else {
+		var locateErr error
+		start, end, locateErr = s.symbolLinesUnderLock(ctx, node, absPath, content)
+		if locateErr != nil {
+			if receipt := s.pendingLocateReceipt(ctx, node, absPath, locateErr); receipt != "" {
+				return symbolEditPendingResult(id, receipt), nil
+			}
+			return mcp.NewToolResultError(locateErr.Error()), nil
+		}
+		resolved := *node
+		resolved.StartLine, resolved.EndLine = start, end
+		node = &resolved
 	}
-	resolved := *node
-	resolved.StartLine, resolved.EndLine = start, end
-	node = &resolved
 	fileStr := string(content)
 	edit, locateErr := locateSymbolEdit(fileStr, start, end, oldSource)
 	if locateErr != nil {
@@ -3312,6 +3453,11 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	newContentBytes := []byte(newContent)
 
 	if dryRun {
+		if physicalView != nil && physicalView.sourceDryRun {
+			if err := s.validateSourceCheckoutIdentity(ctx, physicalView); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+		}
 		// Validate everything but skip the write; return a unified-diff
 		// preview so the caller can review the change before committing.
 		preview := map[string]any{
@@ -3336,7 +3482,14 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	if info, statErr := os.Stat(absPath); statErr == nil {
 		perm = info.Mode().Perm()
 	}
-	commit, writeErr := s.commitFileMutation(ctx, "edit_symbol", mutationID, fingerprint, node.FilePath, absPath, newContentBytes, perm)
+	commit, writeErr := s.commitFileMutation(ctx, "edit_symbol", mutationID, fingerprint, node.FilePath, absPath, newContentBytes, perm, sourceMutationOperation{
+		kind: sourceWrite,
+		beforeImage: targetBeforeImage{
+			mode:        beforeImageBytes,
+			raw:         content,
+			fromBaseSHA: baseSHA != "",
+		},
+	})
 	defer commit.finishResponseWait()
 	if writeErr != nil {
 		if errors.Is(writeErr, errMutationNotApplied) {

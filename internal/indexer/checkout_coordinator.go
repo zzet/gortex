@@ -500,8 +500,6 @@ type CheckoutCoordinator struct {
 	byteMu           sync.Mutex
 	byteAttempt      *byteMutationAttempt
 	byteDemand       int
-	byteAnchorMu     sync.Mutex
-	byteAnchor       *checkoutByteAnchor
 
 	// racyHeal tracks the start-time index refresh (checkout_racy_index.go).
 	racyHeal racyHealState
@@ -752,6 +750,11 @@ type CheckoutCoordinator struct {
 	textOwner       checkoutTextOwner
 	textIncoming    atomic.Pointer[checkoutTextSnapshot]
 	textDestination atomic.Pointer[checkoutTextRestart]
+	// textUsedAt is when a search last used the searcher (unix nanoseconds,
+	// 0 for never) and textLive whether one is built. The searcher limits
+	// read both without textMu (checkout_text_limits.go).
+	textUsedAt atomic.Int64
+	textLive   atomic.Bool
 
 	cycleDone func(CheckoutCycle)
 	// prewarm loads the view reader's masks for a stack a flip will route
@@ -1193,7 +1196,6 @@ func (c *CheckoutCoordinator) CloseContext(ctx context.Context) error {
 		if err := c.waitSourceMutations(ctx); err != nil {
 			return err
 		}
-		c.closeByteAnchor()
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -1301,7 +1303,13 @@ func (c *CheckoutCoordinator) run() {
 			}
 			c.setRefreshWALPaused(false)
 		}
-		c.cycle(lifetime)
+		if c.cycle(lifetime) && pollTimer != nil {
+			// The previous poll may already be due after the WAL wait. Start
+			// the backed-off interval at the pause, not at the last poll.
+			pollDelay = c.failedCyclePollDelay()
+			stopTimer(pollTimer)
+			pollTimer.Reset(pollDelay)
+		}
 		if c.refreshWALPaused {
 			refuseRefresh()
 			return
@@ -1486,6 +1494,24 @@ func (c *CheckoutCoordinator) deferCycle() {
 	}
 }
 
+// deferByteDemandCycle records a cycle held back while physical single-file
+// mutations hold byteDemand. Work resumes once the final physical demand
+// reservation drains (wakeAfterPhysicalDemand).
+func (c *CheckoutCoordinator) deferByteDemandCycle() {
+	c.mu.Lock()
+	reason := c.reason
+	c.mu.Unlock()
+	viewmetrics.Count(viewmetrics.CoordinatorCycleTotal, viewmetrics.OutcomeDeferred)
+	viewmetrics.Count(viewmetrics.CheckoutByteHandoffTotal, viewmetrics.ByteHandoffDemandDeferred)
+	if c.logger != nil {
+		c.logger.Debug("checkout coordinator: build deferred by active physical byte mutation demand",
+			zap.String("checkout", c.checkoutID), zap.String("reason", reason))
+	}
+	if c.cycleDone != nil {
+		c.cycleDone(CheckoutCycle{Deferred: true, YieldedTo: "byte_demand"})
+	}
+}
+
 // stopTimer stops a timer and drains a callback that already fired, so a
 // following Reset arms a window that is empty.
 func stopTimer(t *time.Timer) {
@@ -1497,14 +1523,15 @@ func stopTimer(t *time.Timer) {
 	}
 }
 
-// cycle runs one reconcile pass and reports it.
-func (c *CheckoutCoordinator) cycle(ctx context.Context) {
+// cycle runs one reconcile pass and reports it. It reports a WAL pause to
+// the loop so the next background poll waits out its backoff.
+func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ctx, finishByteAttempt, admittedByteAttempt := c.beginByteMutationAttempt(ctx)
 	if !admittedByteAttempt {
-		c.deferCycle()
+		c.deferByteDemandCycle()
 		return
 	}
 	defer finishByteAttempt()
@@ -1833,6 +1860,13 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) {
 		out = c.treeMovedCycle(out, admission, "sample")
 	case workingTreeMovedWhileSampling(out.Err):
 		out = c.sampleMovedTicketCycle(out, admission)
+	case priority == ViewBuildBackground && ctx.Err() == nil && errors.Is(out.Err, store_sqlite.ErrWarmupWALPressure):
+		c.resetBackgroundLaneYields()
+		c.logger.Info("checkout coordinator: background build paused for WAL headroom",
+			zap.String("checkout", c.checkoutID), zap.Error(out.Err))
+		out.Err, out.Rescheduled, out.rescheduledBy = nil, true, stallReasonWALPressure
+		viewmetrics.Count(viewmetrics.CoordinatorCycleTotal, viewmetrics.OutcomeRescheduled)
+		walPaused = true
 	case priority == ViewBuildBackground:
 		c.resetBackgroundLaneYields()
 		// A failed cycle keeps the motion backoff, or a checkout whose builds
@@ -1879,16 +1913,18 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) {
 			zap.Bool("recomposed", out.Recomposed))
 	}
 	c.reportCheckoutCycle(ctx, through, out)
+	return walPaused
 }
 
-// noteCycleFailure extends the run of failed cycles the poll backs off by, or
-// ends it when a cycle settles or builds without an error. A cycle that was
-// canceled, deferred, or gave the lane up (a yield or a tree move, which clear
-// the error they rescheduled over) says nothing about the checkout and leaves
+// noteCycleFailure extends the poll backoff for failures and WAL pauses, or
+// ends it when a cycle settles or builds successfully. WAL pauses still report
+// a reschedule, not a failure. Cancellations, deferrals and lane yields leave
 // the run as it is.
 func (c *CheckoutCoordinator) noteCycleFailure(out CheckoutCycle) {
 	switch {
 	case out.YieldedTo != "" || out.Deferred:
+	case out.rescheduledBy == stallReasonWALPressure:
+		c.failedCycles.Add(1)
 	case out.Err == nil:
 		c.failedCycles.Store(0)
 	case !errors.Is(out.Err, context.Canceled):
@@ -1897,8 +1933,8 @@ func (c *CheckoutCoordinator) noteCycleFailure(out CheckoutCycle) {
 }
 
 // failedCyclePollDelay is the wait before the next poll: the poll interval,
-// doubled for every consecutive failed cycle up to maxCheckoutPollBackoff (or
-// the interval, if longer). A failure that repeats on unchanged input would
+// doubled for every consecutive failure or WAL pause up to
+// maxCheckoutPollBackoff (or the interval, if longer). A blocked build would
 // otherwise re-enter the mutation lane every interval (#1458); a cycle that
 // succeeds, whatever woke it, resets the wait.
 func (c *CheckoutCoordinator) failedCyclePollDelay() time.Duration {
@@ -3543,7 +3579,6 @@ func (c *CheckoutCoordinator) moveCommitSlot(
 	route *store_sqlite.CheckoutRoute,
 	generationID int64,
 ) error {
-	_ = c.captureByteAnchor(ctx, *route)
 	if route.DirtyGenerationID <= 0 {
 		return c.flip(ctx, route, store_sqlite.RouteSlotCommit, generationID)
 	}
@@ -3587,9 +3622,6 @@ func (c *CheckoutCoordinator) moveCommitSlot(
 // or a slot-at-a-time flip from another surface. The rebuild that follows
 // would serve that pair for its whole duration, so the slot goes first.
 func (c *CheckoutCoordinator) clearDirtySlot(ctx context.Context, route *store_sqlite.CheckoutRoute) error {
-	// Acceleration is optional; an uncertain anchor leaves byte edits on the
-	// ordinary route path. Capture before the active route loses its reference.
-	_ = c.captureByteAnchor(ctx, *route)
 	var admissionErr error
 	ctx, admissionErr = resumeImportBuildLane(ctx, false)
 	if admissionErr != nil {
@@ -5018,7 +5050,6 @@ func (c *CheckoutCoordinator) DrainRetirements() []int64 {
 	if c == nil {
 		return nil
 	}
-	c.closeByteAnchor()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := make([]int64, 0, len(c.backlog)+len(c.retained)+len(c.retainedDirty)+1)
@@ -5054,7 +5085,6 @@ func (c *CheckoutCoordinator) takeParkedLayers() (parkedCoordinatorLayers, []int
 	if c == nil {
 		return parkedCoordinatorLayers{}, nil
 	}
-	c.closeByteAnchor()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	backlog := make([]int64, 0, len(c.backlog))

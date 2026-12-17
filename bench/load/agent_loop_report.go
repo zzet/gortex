@@ -100,7 +100,7 @@ func (c *loopCell) attributePeerWaits() {
 		for j := range row.attempts {
 			a := &row.attempts[j]
 			switch {
-			case a.Step == "edit.file":
+			case loopEditStep(a.Step):
 				next = len(acks) // own publication may now be blocking
 			case !a.exactAt.IsZero():
 				next = sort.Search(len(acks), func(i int) bool { return acks[i].After(a.exactAt) })
@@ -145,7 +145,7 @@ func summarizeLoops(rows []loopResult) *loopSummary {
 		// A loop has one logical edit, even if the route moves repeatedly.
 		routeMoved, routeResent, editResent := false, false, false
 		for _, a := range row.attempts {
-			if a.Step == "edit.file" {
+			if loopEditStep(a.Step) {
 				if a.Outcome == "not_admitted:route_moved" {
 					s.RouteRefusals++
 					routeMoved = true

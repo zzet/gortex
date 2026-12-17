@@ -41,25 +41,29 @@ func movePrecommitHEAD(t *testing.T, f *realCheckoutMutationFixture) {
 }
 
 func TestCheckoutPrecommitRefusalRealSingleFileHandlers(t *testing.T) {
-	for _, tool := range []string{"edit_file", "write_file"} {
+	for _, tool := range []string{"edit_symbol", "edit_file_require_fresh"} {
 		t.Run(tool, func(t *testing.T) {
 			f := heldPrecommitFixture(t)
 			beforeIndex := checkoutMutationGit(t, f.worktree, "ls-files", "--stage")
 			f.srv.mutationPreCommitHook = func(*mutationCommitRecord) { movePrecommitHEAD(t, f) }
 			var result *mcplib.CallToolResult
-			if tool == "edit_file" {
-				// No byte-admission guard: exercise the graph-routed lease.
+			if tool == "edit_symbol" {
+				ctx := WithSessionCWD(WithSessionID(t.Context(), "precommit-edit-symbol"), f.worktree)
+				req := mcplib.CallToolRequest{}
+				req.Params.Name = "edit_symbol"
+				req.Params.Arguments = map[string]any{
+					"id": "repo/edit.go::New", "old_source": "func New() {}", "new_source": "func Changed() {}",
+					"require_complete": true,
+				}
+				var err error
+				result, err = f.srv.wrapToolHandler(f.srv.handleEditSymbol)(ctx, req)
+				require.NoError(t, err)
+			} else {
+				// Explicit require_fresh retains the graph-routed mutation lease.
 				result = f.edit(t, f.worktree, map[string]any{
 					"path": "edit.go", "old_string": "func New() {}", "new_string": "func Changed() {}",
+					"require_fresh": true,
 				})
-			} else {
-				// Whole-file write takes the source-only byte-admission path.
-				ctx := WithSessionCWD(WithSessionID(t.Context(), "precommit-byte-write"), f.worktree)
-				var err error
-				result, err = f.srv.wrapToolHandler(f.srv.handleWriteFile)(ctx, writeFileRequest(map[string]any{
-					"path": "edit.go", "content": "package repo\n\nfunc Changed() {}\n",
-				}))
-				require.NoError(t, err)
 			}
 			require.True(t, result.IsError, resultText(result))
 			text := resultText(result)

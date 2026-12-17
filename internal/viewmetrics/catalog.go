@@ -47,10 +47,34 @@ const (
 	// FamilyInventorySeconds is how long enumerating one checkout family's
 	// worktrees took, split by whether git answered.
 	FamilyInventorySeconds = "views_family_inventory_seconds"
-	// FamilyDiscoveryLagSeconds is how long a checkout existed before a
-	// reconciliation pass first observed it — the staleness window between a
-	// worktree being created and the daemon knowing about it.
+	// FamilyDiscoveryLagSeconds is the gap between observations of a known
+	// checkout: how long a reconciliation pass found since the last one wrote
+	// it. A first sighting records nothing here; see
+	// CheckoutFirstSightingSeconds.
 	FamilyDiscoveryLagSeconds = "views_family_discovery_lag_seconds"
+
+	// First-request checkout discovery. One entry per checkout root proves a
+	// new worktree, waits for an authorized request, and allocates its
+	// identity.
+	//
+	// CheckoutObservationSeconds is how long one entry ran from its first
+	// request to its outcome.
+	CheckoutObservationSeconds = "views_checkout_observation_seconds"
+	// CheckoutObservationRestartsTotal counts entries that ended on positive
+	// invalidation and so must start over; retryable failures never count.
+	CheckoutObservationRestartsTotal = "views_checkout_observation_restarts_total"
+	// CheckoutObservationGitSpawnsTotal counts the Git processes entries
+	// started; divided by CheckoutObservationJobsTotal it is the spawn cost
+	// of one discovery.
+	CheckoutObservationGitSpawnsTotal = "views_checkout_observation_git_spawns_total"
+	// CheckoutObservationJobsTotal counts entries started.
+	CheckoutObservationJobsTotal = "views_checkout_observation_jobs_total"
+	// CheckoutObservationResumesTotal counts requests that joined an entry
+	// still in progress: discovery work continued across requests.
+	CheckoutObservationResumesTotal = "views_checkout_observation_resumes_total"
+	// CheckoutFirstSightingSeconds is how long a new worktree waited, from the
+	// first request in it, until its identity was allocated.
+	CheckoutFirstSightingSeconds = "views_checkout_first_sighting_seconds"
 	// Families is how many checkout families the last sweep reconciled.
 	Families = "views_families"
 
@@ -68,6 +92,9 @@ const (
 	CoordinatorCycleTotal = "views_coordinator_cycle_total"
 	// CheckoutRefreshWALTotal counts coalesced interactive refresh attempts, not tickets or writes.
 	CheckoutRefreshWALTotal = "views_checkout_refresh_wal_total"
+	// CheckoutByteHandoffTotal counts checkout coordinator cycles interrupted or
+	// deferred by physical single-file byte mutations.
+	CheckoutByteHandoffTotal = "views_checkout_byte_handoff_total"
 	// CoordinatorBuildSeconds is how long one slot's build took.
 	CoordinatorBuildSeconds = "views_coordinator_build_seconds"
 	// ViewBuildAdmissionTotal counts admissions by priority and terminal outcome.
@@ -89,14 +116,31 @@ const (
 	MutationRouteWaitSeconds      = "views_mutation_route_wait_seconds"
 	MutationRouteWaitBucketsTotal = "views_mutation_route_wait_buckets_total"
 
+	// ReplaceWindowFileLookupTotal counts the store reads a re-index makes to
+	// learn which files its structural-replace window covers, by the site
+	// that made one. A structural batch takes them from the prior view it
+	// already loaded and makes none.
+	ReplaceWindowFileLookupTotal = "views_replace_window_file_lookup_total"
+	// FreshReadReplaceTotal counts require_fresh relation reads that met a
+	// structural-replace window over a file their answer depends on: waited
+	// for one to close, replayed an answer one voided, or refused after the
+	// replay or the wait ran out.
+	FreshReadReplaceTotal = "views_fresh_read_replace_total"
+
 	// RepositoryLaneWaitSeconds is how long a blocking admission waited for a
 	// repository's mutation lane, and RepositoryLaneHoldSeconds how long each
-	// tenant then held it, both by lane class. Their _buckets_total series are
-	// the histograms the status payload reads each p95 off.
+	// tenant then held it, both by lane class: the class the tenant was
+	// admitted at, not its holder name. Their _buckets_total series are the
+	// histograms the status payload reads each p95 off.
 	RepositoryLaneWaitSeconds      = "views_repository_lane_wait_seconds"
 	RepositoryLaneWaitBucketsTotal = "views_repository_lane_wait_buckets_total"
 	RepositoryLaneHoldSeconds      = "views_repository_lane_hold_seconds"
 	RepositoryLaneHoldBucketsTotal = "views_repository_lane_hold_buckets_total"
+	// RepositoryLanePriorityTotal counts lane grants the priority rule
+	// decided: bypass, an interactive waiter granted ahead of at least one
+	// queued background waiter; aged, the one grant a background waiter gets
+	// after waiting past the aging bound while interactive waiters queue.
+	RepositoryLanePriorityTotal = "views_repository_lane_priority_total"
 	// Coordinators is how many checkout coordinators the registry holds. A
 	// coordinator a transition is driving a rebuild with is running and not
 	// registered; the administrative surfaces count those, this level does not.
@@ -119,6 +163,11 @@ const (
 	// CheckoutUseWritesTotal counts persisted last-use rows; writes are
 	// coalesced to at most one per checkout per minute.
 	CheckoutUseWritesTotal = "views_checkout_use_writes_total"
+	// CoordinatorCap is the live-coordinator cap the lifecycle resolved from
+	// views.max_live_coordinators or the coordinator memory budget. Read
+	// against Coordinators it is the overshoot: admission never waits for
+	// room, so a level above the cap means nothing was parkable.
+	CoordinatorCap = "views_coordinator_cap"
 
 	// GenerationPublishedTotal, GenerationSupersededTotal and
 	// GenerationRetiredTotal are the payload generation lifecycle, by who
@@ -245,6 +294,11 @@ const (
 	CheckoutSearcherInvalidatedTotal = "views_checkout_searcher_invalidated_total"
 	// CheckoutSearcherRebuildTotal breaks successful full builds down by reason.
 	CheckoutSearcherRebuildTotal = "views_checkout_searcher_rebuild_total"
+	// CheckoutSearchers is how many per-checkout trigram indexes the process
+	// holds, and CheckoutSearcherReleasesTotal how many were dropped by the
+	// idle limit or the searcher cap, by which one.
+	CheckoutSearchers             = "views_checkout_searchers"
+	CheckoutSearcherReleasesTotal = "views_checkout_searcher_releases_total"
 
 	// LSPWorkspaceTotal counts admissions to the per-checkout language-server
 	// workspace cap, by what the admission did.
@@ -404,8 +458,12 @@ const (
 )
 
 // Why a coordinator was parked: no use and no uncommitted edit for the idle
-// interval.
-const ParkReasonIdle = "idle"
+// interval, or the least recently used idle coordinator past the
+// live-coordinator cap.
+const (
+	ParkReasonIdle = "idle"
+	ParkReasonCap  = "cap"
+)
 
 // Linked-checkout contract scheduling policies: start a linked worktree's job
 // only once the daemon is idle, at most one at a time and spaced, or at once.
@@ -550,6 +608,12 @@ const (
 	RefreshWALRetry   = "retry"
 )
 
+// Physical byte-mutation handoff events on a checkout coordinator.
+const (
+	ByteHandoffInterrupted    = "interrupted"
+	ByteHandoffDemandDeferred = "demand_deferred"
+)
+
 // Coordinator cycle outcomes.
 const (
 	OutcomeBuiltCommit   = "built_commit"
@@ -588,12 +652,35 @@ const (
 	RouteWaitError     = "error"
 )
 
-// Repository lane classes. Interactive is the point patch every primary edit
-// takes; background is every other tenant — coalesced reconciles, deferred
-// passes, topology, enrichment and janitors.
+// Sites that read the store for a replace window's files: a single-file
+// re-index, and a delete-then-add rename batch.
+const (
+	ReplaceWindowSiteIndexFile   = "index_file"
+	ReplaceWindowSiteRenameBatch = "rename_batch"
+)
+
+// Fresh-read replace outcomes.
+const (
+	FreshReadReplaceWaited   = "waited"
+	FreshReadReplaceReplayed = "replayed"
+	FreshReadReplaceRefused  = "refused"
+)
+
+// Repository lane classes: the class a tenant was admitted at. Interactive
+// is work an edit waits on — the point patch, or the coalesced set, of a
+// generation an MCP edit ticket owns, and a reconcile pass carrying a source
+// edit. Background is every other tenant: external file events, directory
+// scans, coalesced reconciles, deferred passes, Git finalize, contract
+// baseline and repair, topology, enrichment and janitors.
 const (
 	LaneClassInteractive = "interactive"
 	LaneClassBackground  = "background"
+)
+
+// Repository lane priority outcomes (RepositoryLanePriorityTotal).
+const (
+	LanePriorityBypass = "bypass"
+	LanePriorityAged   = "aged"
 )
 
 // Build slots.
@@ -707,6 +794,16 @@ const (
 	OutcomeError = "error"
 )
 
+// How a first-request discovery entry ended: an identity found, nothing to
+// discover, a stale proof, cancellation, or another error.
+const (
+	ObservationOutcomeFound    = "found"
+	ObservationOutcomeNone     = "none"
+	ObservationOutcomeStale    = "stale"
+	ObservationOutcomeCanceled = "canceled"
+	ObservationOutcomeError    = "error"
+)
+
 // Probe answer exactness.
 const (
 	AnswerExact    = "exact"
@@ -725,6 +822,13 @@ const (
 	WorkspaceReused   = "reused"
 	WorkspaceEvicted  = "evicted"
 	WorkspaceStarved  = "starved"
+)
+
+// Checkout searcher release reasons: unused past the idle limit, or the least
+// recently used one past the searcher cap.
+const (
+	SearcherReleaseIdle = "idle"
+	SearcherReleaseCap  = "cap"
 )
 
 // ViewErrorCodes is the fallback-reason vocabulary: the stable wire codes
@@ -795,6 +899,15 @@ var catalog = map[string]spec{
 	FamilyDiscoveryLagSeconds: {kind: kindDuration},
 	Families:                  {kind: kindGauge},
 
+	CheckoutObservationSeconds: {kind: kindDuration, labels: []labelSpec{
+		{name: LabelOutcome, values: []string{ObservationOutcomeFound, ObservationOutcomeNone, ObservationOutcomeStale, ObservationOutcomeCanceled, ObservationOutcomeError}},
+	}},
+	CheckoutObservationRestartsTotal:  {kind: kindCounter},
+	CheckoutObservationGitSpawnsTotal: {kind: kindCounter},
+	CheckoutObservationJobsTotal:      {kind: kindCounter},
+	CheckoutObservationResumesTotal:   {kind: kindCounter},
+	CheckoutFirstSightingSeconds:      {kind: kindDuration},
+
 	CheckoutTransitionTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelFrom, values: checkoutStates},
 		{name: LabelTo, values: checkoutStates},
@@ -816,6 +929,9 @@ var catalog = map[string]spec{
 	CheckoutRefreshWALTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelEvent, values: []string{RefreshWALRefused, RefreshWALRetry}},
 	}},
+	CheckoutByteHandoffTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelEvent, values: []string{ByteHandoffInterrupted, ByteHandoffDemandDeferred}},
+	}},
 	CoordinatorBuildSeconds: {kind: kindDuration, labels: []labelSpec{
 		{name: LabelSlot, values: []string{SlotCommit, SlotDirty}},
 	}},
@@ -836,22 +952,32 @@ var catalog = map[string]spec{
 	}},
 	MutationRouteWaitSeconds:      {kind: kindDuration, histogram: MutationRouteWaitBucketsTotal},
 	MutationRouteWaitBucketsTotal: {kind: kindCounter, labels: []labelSpec{waitBucketLabel}},
+	ReplaceWindowFileLookupTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: "site", values: []string{ReplaceWindowSiteIndexFile, ReplaceWindowSiteRenameBatch}},
+	}},
+	FreshReadReplaceTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelOutcome, values: []string{FreshReadReplaceWaited, FreshReadReplaceReplayed, FreshReadReplaceRefused}},
+	}},
 
 	RepositoryLaneWaitSeconds:      {kind: kindDuration, labels: []labelSpec{laneClassLabel}, histogram: RepositoryLaneWaitBucketsTotal},
 	RepositoryLaneWaitBucketsTotal: {kind: kindCounter, labels: []labelSpec{laneClassLabel, waitBucketLabel}},
 	RepositoryLaneHoldSeconds:      {kind: kindDuration, labels: []labelSpec{laneClassLabel}, histogram: RepositoryLaneHoldBucketsTotal},
 	RepositoryLaneHoldBucketsTotal: {kind: kindCounter, labels: []labelSpec{laneClassLabel, waitBucketLabel}},
+	RepositoryLanePriorityTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelOutcome, values: []string{LanePriorityBypass, LanePriorityAged}},
+	}},
 
 	Coordinators:                {kind: kindGauge},
 	CheckoutSearcherParkedBytes: {kind: kindGauge},
 	CoordinatorParksTotal: {kind: kindCounter, labels: []labelSpec{
-		{name: LabelReason, values: []string{ParkReasonIdle}},
+		{name: LabelReason, values: []string{ParkReasonIdle, ParkReasonCap}},
 	}},
 	CheckoutsParked:        {kind: kindGauge},
 	CheckoutUnparkedTotal:  {kind: kindCounter},
 	IdleScanRunsTotal:      {kind: kindCounter},
 	IdleScanSamplesTotal:   {kind: kindCounter},
 	CheckoutUseWritesTotal: {kind: kindCounter},
+	CoordinatorCap:         {kind: kindGauge},
 
 	GenerationPublishedTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelOwner, values: []string{OwnerCheckout, OwnerRefView}},
@@ -955,6 +1081,10 @@ var catalog = map[string]spec{
 			CheckoutRebuildFirstUse, CheckoutRebuildCommitMoved, CheckoutRebuildCommitMovedAlias,
 			CheckoutRebuildCommitMovedLarge, CheckoutRebuildNoManifest,
 		}},
+	}},
+	CheckoutSearchers: {kind: kindGauge},
+	CheckoutSearcherReleasesTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelReason, values: []string{SearcherReleaseIdle, SearcherReleaseCap}},
 	}},
 
 	LSPWorkspaceTotal: {kind: kindCounter, labels: []labelSpec{

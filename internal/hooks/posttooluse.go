@@ -3,6 +3,7 @@ package hooks
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -26,6 +27,10 @@ type postHookInput struct {
 	// Absent from Codex payloads, which therefore fall back to the labeled
 	// whole-tree briefing.
 	SessionID string `json:"session_id"`
+
+	// Codex normalizes some Bash results to native tool shapes. Only the
+	// dispatcher can set their origin, even after a second JSON decode.
+	fromBash bool
 }
 
 // runPostToolUse parses the PostToolUse payload and appends graph
@@ -49,11 +54,16 @@ type postHookInput struct {
 // was removed when the web surface migrated to the daemon, so these
 // lookups silently returned nothing regardless of configuration (#241).
 func runPostToolUse(data []byte) {
+	runPostToolUseWithOrigin(data, false)
+}
+
+func runPostToolUseWithOrigin(data []byte, fromBash bool) {
 	started := time.Now()
 	var input postHookInput
 	if err := json.Unmarshal(data, &input); err != nil {
 		return
 	}
+	input.fromBash = fromBash
 	if input.HookEventName != "PostToolUse" {
 		return
 	}
@@ -161,6 +171,7 @@ func postGrep(input postHookInput) string {
 	}
 
 	const maxLookup = 5
+	prepare := input.summaryQuery()
 	// Cache summaries (including misses, cached as nil) so repeated hits
 	// in the same file don't re-dial the daemon.
 	cache := make(map[string]*hookFileSummary)
@@ -171,7 +182,8 @@ func postGrep(input postHookInput) string {
 		}
 		summary, seen := cache[h.path]
 		if !seen {
-			summary, _ = fileSummaryFn(input.CWD, h.path)
+			query := prepare(h.path)
+			summary, _ = fileSummaryFn(input.CWD, h.path, &query)
 			cache[h.path] = summary
 		}
 		if summary == nil {
@@ -219,10 +231,12 @@ func postGlob(input postHookInput) string {
 		symbols int
 	}
 	const maxFiles = 8
+	prepare := input.summaryQuery()
 	indexed := make([]fileSummary, 0, maxFiles)
 	unindexed := 0
 	for _, p := range paths {
-		summary, ok := fileSummaryFn(input.CWD, p)
+		query := prepare(p)
+		summary, ok := fileSummaryFn(input.CWD, p, &query)
 		if !ok || summary == nil || len(summary.Symbols) == 0 {
 			unindexed++
 			continue
@@ -260,7 +274,9 @@ func postRead(input postHookInput) string {
 	if filePath == "" {
 		return ""
 	}
-	summary, ok := fileSummaryFn(input.CWD, filePath)
+	prepare := input.summaryQuery()
+	query := prepare(filePath)
+	summary, ok := fileSummaryFn(input.CWD, filePath, &query)
 	if !ok || summary == nil || len(summary.Symbols) == 0 {
 		return ""
 	}
@@ -380,12 +396,52 @@ type hookFileSummary struct {
 // genuinely not indexed; callers treat all three the same (no enrichment).
 var fileSummaryFn = fileSummaryViaDaemon
 
-// fileSummaryViaDaemon fetches get_file_summary for filePath over the
-// daemon socket and parses out the definition symbols + importer count.
-// Shares daemonFileSummaryRaw (dial + path resolution + frame exchange)
-// with the PreToolUse file-indexed probe so both stay on one transport.
-func fileSummaryViaDaemon(cwd, filePath string) (*hookFileSummary, bool) {
-	resp, ok := daemonFileSummaryRaw(cwd, filePath)
+// summaryQuery selects the path policy once per parsed result. Native
+// batches share one lookup. Reclassified Bash hits use configured roots
+// only and refresh the registry for each uncached path.
+func (input postHookInput) summaryQuery() func(string) hookFileQuery {
+	if input.fromBash {
+		return func(path string) hookFileQuery {
+			return bashFileSummaryQuery(input.CWD, path)
+		}
+	}
+	lookup := newHookRepoLookup()
+	return func(path string) hookFileQuery {
+		var viewRoot string
+		if input.ToolName == "Read" {
+			// Match the PreToolUse outline even when the configured primary
+			// contains the target worktree.
+			viewRoot = lookup.worktreeRemedyRoot(input.CWD, path)
+		}
+		return lookup.fileSummaryQuery(input.CWD, path, viewRoot)
+	}
+}
+
+func bashFileSummaryQuery(cwd, filePath string) hookFileQuery {
+	abs := filePath
+	if !filepath.IsAbs(abs) {
+		if cwd == "" {
+			return hookFileQuery{}
+		}
+		abs = filepath.Join(cwd, abs)
+	}
+	root := repoRootForFile(abs)
+	if root == "" {
+		return hookFileQuery{}
+	}
+	rel, err := filepath.Rel(root, abs)
+	if err != nil {
+		return hookFileQuery{}
+	}
+	return hookFileQuery{root: root, path: rel}
+}
+
+// fileSummaryViaDaemon only sends queries prepared by the caller.
+func fileSummaryViaDaemon(_, _ string, query *hookFileQuery) (*hookFileSummary, bool) {
+	if query == nil {
+		return nil, false
+	}
+	resp, ok := daemonFileSummaryRaw(*query)
 	if !ok {
 		return nil, false
 	}

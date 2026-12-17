@@ -91,10 +91,73 @@ type Handler struct {
 	// admitted (see SetDirectReadAdmission). Nil admits every read.
 	readAdmission DirectReadAdmission
 
+	// cwdAdmission applies the daemon's complete tracked-repository admission to
+	// an explicit cwd on /v1/tools calls. It may return either a structured
+	// refusal or a synthetic readiness response. Nil preserves standalone-server
+	// behavior.
+	cwdAdmission func(context.Context, string, string, map[string]any) (int, []byte, bool)
+
 	// promoteTool promotes a deferred tool on demand before a by-name
 	// dispatch (see SetToolPromoter). Nil leaves deferred tools unreachable
 	// until something else promotes them.
 	promoteTool func(ctx context.Context, name string) bool
+
+	// healthSource reports why the daemon is not fully healthy (see
+	// SetHealthSource). Nil reports "ok", as before.
+	healthSource func() daemon.HealthSnapshot
+
+	// sessionKnown reports whether a session id names a live,
+	// server-minted MCP session (see SetSessionLookup). An overlay
+	// cohort is accepted only under such a session. Nil knows no
+	// session, so every cohort request is refused.
+	sessionKnown func(id string) bool
+}
+
+// SetSessionLookup wires the check that an `Mcp-Session-Id` /
+// `?session_id=` names a live MCP session the server minted. It gates
+// only X-Gortex-Overlay-Session: a cohort lives under its session
+// (`<session-id>/<cohort>`), so it must belong to a session that
+// exists. The lookup must not create or refresh a session. Requests
+// without the cohort header are unaffected.
+func (h *Handler) SetSessionLookup(fn func(id string) bool) { h.sessionKnown = fn }
+
+// attachOverlayCohort attaches the request's X-Gortex-Overlay-Session
+// cohort to ctx, or refuses the request when the cohort has no session
+// to own it: no session id at all (overlay_cohort_requires_session), or
+// one the server does not know — never minted, expired, or ended
+// (overlay_cohort_session_unknown). A cohort name that is not 1-64
+// letters, digits, ".", "_" or "-" (in particular one containing "/")
+// is refused with overlay_cohort_invalid. A refused request never reaches
+// tool dispatch, so it neither creates a session nor touches overlay
+// state. Without the header ctx is returned unchanged.
+func (h *Handler) attachOverlayCohort(ctx context.Context, w http.ResponseWriter, r *http.Request) (context.Context, bool) {
+	cohort := r.Header.Get("X-Gortex-Overlay-Session")
+	if cohort == "" {
+		return ctx, true
+	}
+	sid := requestSessionID(r)
+	if sid == "" {
+		WriteJSON(w, http.StatusBadRequest, gortexmcp.StructuredError{
+			ErrorCode: gortexmcp.ErrCodeOverlayCohortRequiresSession,
+			Message:   gortexmcp.ErrOverlayCohortRequiresSession.Error(),
+		})
+		return ctx, false
+	}
+	if err := gortexmcp.ValidateOverlayCohortName(cohort); err != nil {
+		WriteJSON(w, http.StatusBadRequest, gortexmcp.StructuredError{
+			ErrorCode: gortexmcp.ErrCodeOverlayCohortInvalid,
+			Message:   err.Error(),
+		})
+		return ctx, false
+	}
+	if h.sessionKnown == nil || !h.sessionKnown(sid) {
+		WriteJSON(w, http.StatusNotFound, gortexmcp.StructuredError{
+			ErrorCode: gortexmcp.ErrCodeOverlayCohortSessionUnknown,
+			Message:   "X-Gortex-Overlay-Session names a cohort under an unknown or expired MCP session; open a new session and retry with its id",
+		})
+		return ctx, false
+	}
+	return gortexmcp.WithOverlayCohortID(ctx, cohort), true
 }
 
 // NewHandler creates an HTTP handler that dispatches to MCP tools.
@@ -218,6 +281,13 @@ func (h *Handler) SetRouter(r *daemon.Router) {
 	h.decision = daemon.NewProxyDecision(func() *daemon.Router { return h.router })
 }
 
+// SetCWDAdmission wires the MCP dispatcher's tracked-repository admission into
+// the REST tool entrypoint. Requests that do not name a cwd bypass this check.
+// A handled result supplies its HTTP status and already-encoded JSON body.
+func (h *Handler) SetCWDAdmission(fn func(context.Context, string, string, map[string]any) (int, []byte, bool)) {
+	h.cwdAdmission = fn
+}
+
 // SetToolPromoter wires the promote-on-demand hook for deferred tools.
 // Under the defer-mode tool surface (the `core` default) most tools live
 // in a lazy catalog and are unknown to the MCP server until promoted, so
@@ -297,14 +367,29 @@ func (h *Handler) peekRouteContext(body []byte, r *http.Request) (scope, cwd str
 		}
 	}
 	if cwd == "" {
-		// HTTP clients without an explicit cwd in the body can pass
-		// it via header — matches the daemon's session-cwd plumbing.
-		// Streamable HTTP transport trims this same header at every
-		// read site; match that so a padded value doesn't silently
-		// become the session's workspace boundary.
-		cwd = strings.TrimSpace(r.Header.Get("X-Gortex-Cwd"))
+		cwd = requestViewCWD(r)
 	}
 	return scope, cwd
+}
+
+// peekToolArguments returns the argument object accepted by the REST tool
+// endpoint. Nested MCP-style arguments take precedence over the legacy flat
+// body, matching the routing context parser above.
+func peekToolArguments(body []byte) map[string]any {
+	var nested struct {
+		Arguments map[string]any `json:"arguments"`
+	}
+	if json.Unmarshal(body, &nested) != nil {
+		return nil
+	}
+	if nested.Arguments != nil {
+		return nested.Arguments
+	}
+	var flat map[string]any
+	if json.Unmarshal(body, &flat) != nil {
+		return nil
+	}
+	return flat
 }
 
 // requestViewCWD returns the workspace boundary this request names: the
@@ -348,21 +433,25 @@ func requestSessionID(r *http.Request) string {
 // those endpoints run the full view seam with nothing to resolve from, so
 // SelectorAuto has no binding and every answer comes from the base corpus no
 // matter which checkout the caller is in.
-func (h *Handler) requestToolContext(r *http.Request) context.Context {
+//
+// It returns false after writing the refusal when the request names an
+// overlay cohort it cannot own (see attachOverlayCohort).
+func (h *Handler) requestToolContext(w http.ResponseWriter, r *http.Request) (context.Context, bool) {
 	if r == nil {
-		return context.Background()
+		return context.Background(), true
 	}
 	ctx := r.Context()
 	if sid := requestSessionID(r); sid != "" {
 		ctx = gortexmcp.WithSessionID(ctx, sid)
 	}
-	if cohort := r.Header.Get("X-Gortex-Overlay-Session"); cohort != "" {
-		ctx = gortexmcp.WithOverlayCohortID(ctx, cohort)
+	ctx, ok := h.attachOverlayCohort(ctx, w, r)
+	if !ok {
+		return ctx, false
 	}
 	if cwd := requestViewCWD(r); cwd != "" {
 		ctx = gortexmcp.WithSessionCWD(ctx, cwd)
 	}
-	return ctx
+	return ctx, true
 }
 
 // --- base-corpus binding for the non-tool /v1 reads ---
@@ -547,6 +636,10 @@ type HealthResponse struct {
 	ReadOnly       bool                         `json:"read_only"`
 	Capabilities   []string                     `json:"capabilities,omitempty"`
 	GraphIntegrity *daemon.GraphIntegrityStatus `json:"graph_integrity,omitempty"`
+	// Reasons explain a "degraded" status: a configured repository that
+	// failed to load, low disk on the store's volume, and so on. Absent when
+	// the status is "ok".
+	Reasons []daemon.HealthReason `json:"reasons,omitempty"`
 	// View is the base-scoped rider, present when the caller named a view
 	// this endpoint cannot serve, or when the corpus moved under the read.
 	View *BaseScopedRider `json:"view,omitempty"`
@@ -575,6 +668,16 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Capabilities:   h.advertisedCapabilities(),
 		GraphIntegrity: daemon.GraphIntegrityStatusFor(h.graph),
 	}
+	// A degraded daemon still answers 200: federation peers treat any other
+	// status as an unreachable remote, and a daemon that is short of disk or
+	// failed one repository still serves the others. The source is
+	// query-free, like the counters above.
+	if h.healthSource != nil {
+		if snap := h.healthSource(); len(snap.Reasons) > 0 {
+			resp.Status = daemon.HealthStatusDegraded
+			resp.Reasons = snap.Reasons
+		}
+	}
 	resp.View = read.close()
 	WriteJSON(w, http.StatusOK, resp)
 }
@@ -599,6 +702,11 @@ func (h *Handler) SetReadOnly(ro bool) { h.readOnly = ro }
 
 // SetCapabilities overrides the advertised federation capability set.
 func (h *Handler) SetCapabilities(caps []string) { h.capabilities = caps }
+
+// SetHealthSource wires the daemon's health reasons into /v1/health. The
+// source must be cheap and query-free: health is polled. Nil (or never
+// calling it) reports "ok".
+func (h *Handler) SetHealthSource(source func() daemon.HealthSnapshot) { h.healthSource = source }
 
 // SetStartTimeForTest overrides the instant /v1/health reports uptime
 // from. It exists so a test in a package that embeds this handler (see
@@ -677,10 +785,13 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request) {
 	// restricted Mcp-Session-Id with a permissive
 	// X-Gortex-Overlay-Session, since both fed the same context value.
 	//
-	// `X-Gortex-Overlay-Session` is a NARROWER, separate override: it
-	// lets a caller scope overlay state (only) to a cohort id that
-	// differs from their own session — e.g. a CI harness orchestrating
-	// several overlay scopes from one connection. It flows through
+	// `X-Gortex-Overlay-Session` is a NARROWER, separate selector: it
+	// names an overlay cohort WITHIN the caller's own session — e.g. a
+	// CI harness orchestrating several overlay scopes from one
+	// connection. Its state is keyed `<session-id>/<cohort>`, so the
+	// header can never reach another session's overlays, and it is
+	// refused unless the session id names a live MCP session
+	// (attachOverlayCohort). It flows through
 	// gortexmcp.WithOverlayCohortID, which only the overlay subsystem's
 	// own accessors consult (overlay.go::wrapToolHandler and friends);
 	// every other per-session subsystem keeps reading the real session
@@ -696,8 +807,9 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request) {
 	if sid := requestSessionID(r); sid != "" {
 		ctx = gortexmcp.WithSessionID(ctx, sid)
 	}
-	if cohort := r.Header.Get("X-Gortex-Overlay-Session"); cohort != "" {
-		ctx = gortexmcp.WithOverlayCohortID(ctx, cohort)
+	ctx, ok := h.attachOverlayCohort(ctx, w, r)
+	if !ok {
+		return
 	}
 
 	// Peek the body for `workspace` / `cwd` overrides. `cwd` is
@@ -708,6 +820,14 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request) {
 	// the session's workspace boundary from context otherwise sees
 	// nothing and enforces no boundary at all.
 	scope, cwd := h.peekRouteContext(body, r)
+	if cwd != "" && h.cwdAdmission != nil {
+		if status, response, handled := h.cwdAdmission(ctx, cwd, toolName, peekToolArguments(body)); handled {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(response)
+			return
+		}
+	}
 	if cwd != "" {
 		ctx = gortexmcp.WithSessionCWD(ctx, cwd)
 	}

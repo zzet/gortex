@@ -126,6 +126,8 @@ func runCodex(data []byte, port int, selected ...CodexMode) {
 		default:
 			runPreToolUseForHost(data, port, ModeEnrich, preToolUseCodex)
 		}
+	case peek.HookEventName == "PreToolUse" && CodeModeExecTool(peek.ToolName):
+		runCodexCodeMode(data, port, mode)
 	case peek.HookEventName == "PreToolUse" && codexLocalizationPreToolUseTool(peek.ToolName):
 		runCodexLocalizationPreToolUse(data, mode)
 	case peek.HookEventName == "PostToolUse" && (peek.ToolName == "Bash" || peek.ToolName == "apply_patch" || localizationNavigationTool(peek.ToolName) || gortexMutationHookName(peek.ToolName)):
@@ -182,22 +184,7 @@ func runCodexBashHardDeny(data []byte, port int) {
 		return
 	}
 
-	result := enrich(input, port)
-	classification := classifyBashCommand(fmt.Sprint(input.ToolInput["command"]))
-	searchShape := classification.Action == BashActionGrepLike || classification.Action == BashActionFindName
-	workspaceScoped := !searchShape || bashSearchTargetsWorkspace(fmt.Sprint(input.ToolInput["command"]), input.CWD, classification.Action)
-	if result.deny && searchShape && !workspaceScoped {
-		// A graph hit does not prove an explicitly external grep/find target is
-		// indexed. Keep the reminder but never block that command.
-		result = enrichResult{context: defaultGrepGuidance()}
-	}
-	if !result.deny && workspaceScoped &&
-		classification.Action == BashActionGrepLike && result.context != "" &&
-		codexTextSearchHitFn(port, classification.Pattern) {
-		result.deny = true
-		result.reason = "[Gortex] BLOCKED by opt-in Codex deny posture. Use the public MCP search/relations operations instead of a raw source search.\n" + result.context
-		result.context = ""
-	}
+	result := codexBashPreToolResult(input, port, CodexModeDeny)
 	if result.context == "" && !result.deny {
 		return
 	}
@@ -210,6 +197,30 @@ func runCodexBashHardDeny(data []byte, port int) {
 	}
 	emitted = true
 	emitPreToolUse(HookOutput{HookSpecificOutput: hso})
+}
+
+func codexBashPreToolResult(input HookInput, port int, mode CodexMode) enrichResult {
+	if mode != CodexModeDeny {
+		return applyMode(input, false, ModeEnrich, enrich(input, port))
+	}
+	result := enrich(input, port)
+	command := fmt.Sprint(input.ToolInput["command"])
+	classification := classifyBashCommand(command)
+	searchShape := classification.Action == BashActionGrepLike || classification.Action == BashActionFindName
+	workspaceScoped := !searchShape || bashSearchTargetsWorkspace(command, input.CWD, classification.Action)
+	if result.deny && searchShape && !workspaceScoped {
+		// A graph hit does not prove an explicitly external grep/find target is
+		// indexed. Keep the reminder but never block that command.
+		result = enrichResult{context: defaultGrepGuidance()}
+	}
+	if !result.deny && workspaceScoped &&
+		classification.Action == BashActionGrepLike && result.context != "" &&
+		codexTextSearchHitFn(port, classification.Pattern) {
+		result.deny = true
+		result.reason = "[Gortex] BLOCKED by opt-in Codex deny posture. Use the public MCP search/relations operations instead of a raw source search.\n" + result.context
+		result.context = ""
+	}
+	return result
 }
 
 // codexTextSearchHitFn confirms that a raw regex/literal search actually has
@@ -579,9 +590,9 @@ func runCodexPostToolUse(data []byte, port int, mode CodexMode) {
 		return
 	}
 	if mode != CodexModeSuppress {
-		// runPostToolUse records its own run.
+		// Carry the original tool across the second decode.
 		recorded = true
-		runPostToolUse(normalized)
+		runPostToolUseWithOrigin(normalized, true)
 		return
 	}
 	daemonUp := daemonReachableFn()
@@ -589,6 +600,7 @@ func runCodexPostToolUse(data []byte, port int, mode CodexMode) {
 	// Same stand-down as runPostToolUse's own gate (#486): the follow-ups
 	// need daemon answers and point at tools an outage cannot serve.
 	if daemonUp {
+		input.fromBash = true
 		ctx = postToolContext(input)
 	}
 	emitted := ctx != ""

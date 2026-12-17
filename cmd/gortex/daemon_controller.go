@@ -74,6 +74,9 @@ type realController struct {
 	// (SetBuildGate). Status reads its holder and queues; nil leaves the
 	// build-lane block out.
 	buildGate *indexer.ViewBuildGate
+	// health answers /v1/health, /healthz and the status health block. Nil
+	// in controllers built by hand; the status then omits the block.
+	health *healthMonitor
 
 	// Probe-only filesystem discovery is coalesced and bounded separately from
 	// the controller lock. A stalled mount must not pin a probe or grow workers.
@@ -1218,6 +1221,8 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 			tracked[i].Loading, tracked[i].Rebuilding = true, true
 			tracked[i].RebuildPhase, tracked[i].RebuildPercent = stage, percent
 			tracked[i].RebuildFilesDone, tracked[i].RebuildFilesTotal = done, total
+		} else if ok {
+			markFailedRepoLoad(&tracked[i], rec)
 		}
 	}
 
@@ -1254,6 +1259,10 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	resp.WarmupIncompleteReason = loadString(&c.incompleteReason)
 	resp.EnrichmentPartial = loadString(&c.enrichmentPartial)
 	resp.WorkOutstanding = daemon.WorkOutstandingFor(g, trackedPrefixFilter(tracked))
+	if c.health != nil {
+		health := c.health.Snapshot()
+		resp.Health = &health
+	}
 	if c.multiIndexer != nil {
 		resp.RepositoryLanes = c.multiIndexer.RepositoryLanes()
 		topology := c.multiIndexer.ReachTopology()
@@ -2045,14 +2054,62 @@ func viewsRetirementBacklog(backlog *indexer.RetirementBacklog) *daemon.Retireme
 	if backlog == nil {
 		return nil
 	}
-	return &daemon.RetirementBacklog{
-		Generations:    backlog.Generations,
-		Retiring:       backlog.Retiring,
-		Parked:         backlog.Parked,
-		BytesEstimate:  backlog.BytesEstimate,
-		DebtAgeSeconds: backlog.DebtAgeSeconds,
-		LastRemovedAt:  backlog.LastRemovedAt,
+	accounting := &daemon.RetirementBacklogAccounting{
+		SourceBytes:           backlog.SourceBytes,
+		Accounting:            backlog.Accounting,
+		AccountingError:       backlog.AccountingError,
+		SplitAccounting:       backlog.SplitAccounting,
+		GraphEmptyGenerations: backlog.GraphEmptyGenerations,
+		UnknownGenerations:    backlog.UnknownGenerations,
 	}
+	if backlog.Accounting != "unknown" {
+		nodes := backlog.Nodes
+		edges := backlog.Edges
+		indexed := backlog.IndexedBytesEstimate
+		accounting.Nodes = &nodes
+		accounting.Edges = &edges
+		accounting.IndexedBytesEstimate = &indexed
+	}
+	if backlog.SplitAccounting != "unknown" {
+		eligible := backlog.Eligible
+		accounting.Eligible = &eligible
+		if backlog.EligibleDebt != nil {
+			summary := viewsRetirementDebtSummary(*backlog.EligibleDebt)
+			accounting.EligibleDebt = &summary
+		}
+		if backlog.ParkedDebt != nil {
+			summary := viewsRetirementDebtSummary(*backlog.ParkedDebt)
+			accounting.ParkedDebt = &summary
+		}
+	}
+	return &daemon.RetirementBacklog{
+		Generations:                 backlog.Generations,
+		Retiring:                    backlog.Retiring,
+		Parked:                      backlog.Parked,
+		BytesEstimate:               backlog.BytesEstimate,
+		DebtAgeSeconds:              backlog.DebtAgeSeconds,
+		LastRemovedAt:               backlog.LastRemovedAt,
+		RetirementBacklogAccounting: accounting,
+	}
+}
+
+func viewsRetirementDebtSummary(summary indexer.RetirementDebtSummary) daemon.RetirementDebtSummary {
+	out := daemon.RetirementDebtSummary{
+		Generations:           summary.Generations,
+		GraphEmptyGenerations: summary.GraphEmptyGenerations,
+		UnknownGenerations:    summary.UnknownGenerations,
+		SourceBytes:           summary.SourceBytes,
+		Accounting:            summary.Accounting,
+	}
+	if summary.Accounting != "unknown" {
+		nodes := summary.Nodes
+		edges := summary.Edges
+		indexed := summary.IndexedBytesEstimate
+		out.Nodes = &nodes
+		out.Edges = &edges
+		out.IndexedBytesEstimate = &indexed
+	}
+	return out
 }
 
 // viewsPublicationStalls translates the coordinators' non-publishing runs onto
