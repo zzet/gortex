@@ -45,7 +45,7 @@ type embeddedIndexPlan struct {
 //
 // Resolution order:
 //
-//  1. An explicit --index always wins, verbatim. The user named it.
+//  1. An explicit --index always wins, canonicalized. The user named it.
 //  2. A cwd that is unsafe to index at all (filesystem root, drive root,
 //     home directory) yields no index. This replaces the ad-hoc
 //     ambiguous-cwd check with the shared safety gate every other index
@@ -57,14 +57,13 @@ type embeddedIndexPlan struct {
 //  4. Otherwise the cwd is the index — the case the fallback exists for,
 //     where a user with no daemon opens their project directly.
 //
-// The notebook goes repo-local only under (1). An inferred root is a
-// guess, and a guess must not leave files behind in the user's tree.
-func resolveEmbeddedIndex(flagIndex, cwd string, global *config.GlobalConfig) embeddedIndexPlan {
+// Only an explicit --index without --private-notebook writes a repository notebook.
+func resolveEmbeddedIndex(flagIndex, cwd string, privateNotebook bool, global *config.GlobalConfig) embeddedIndexPlan {
 	cacheNotebook := filepath.Join(platform.DataDir(), "notebook-cache")
 
 	if flagIndex != "" {
 		root := pathkey.CanonicalExistingRoot(flagIndex)
-		if mcpPrivateNotebook {
+		if privateNotebook {
 			return embeddedIndexPlan{Index: root, Notebook: cacheNotebook}
 		}
 		return embeddedIndexPlan{Index: root, Notebook: root}

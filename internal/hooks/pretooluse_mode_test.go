@@ -65,6 +65,36 @@ func TestRunPreToolUse_EnrichModeDowngradesDeny(t *testing.T) {
 	})
 }
 
+func TestEnrichIndexedSearchAndShellGuidance(t *testing.T) {
+	stubFileIndexScope(t, indexedStatus(3))
+	stubTrackedScope(t, true)
+	stubProbe(t, []grepSymbolHit{{Name: "Parse", FilePath: "a.go", Line: 12}}, nil)
+
+	for _, tc := range []struct {
+		name, tool, key, value, want string
+	}{
+		{"grep", "Grep", "pattern", "needle", "`search`"},
+		{"glob", "Glob", "pattern", "**/*.go", `search(operation:"files")`},
+		{"shell read", "Bash", "command", "cat a.go", "`read`"},
+		{"symbol hit", "Bash", "command", "rg Parse", "Parse — a.go:12"},
+		{"alternation", "Bash", "command", "rg 'Parse|Emit'", "Parse — a.go:12"},
+		{"script read", "Bash", "command", `python3 -c "print(open('a.go').read())"`, "`read`"},
+		{"script walk", "Bash", "command", walkScript("import os\nfor root, _, files in os.walk('.'):\n    for f in files:\n        print(open(os.path.join(root, f)).read())"), "`search`"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := HookInput{ToolName: tc.tool, CWD: "/repo", ToolInput: map[string]any{tc.key: tc.value}}
+			raw := enrich(input, 0)
+			if !raw.deny || !strings.Contains(raw.reason, "BLOCKED") {
+				t.Fatalf("expected a hard redirect before applying mode, got %+v", raw)
+			}
+			got := applyMode(input, false, ModeEnrich, raw)
+			if got.deny || strings.Contains(got.context, "BLOCKED") || !strings.Contains(got.context, tc.want) {
+				t.Fatalf("expected advisory with %q, got %+v", tc.want, got)
+			}
+		})
+	}
+}
+
 // TestRunPreToolUse_EnrichModePreservesSoftContext makes sure non-deny
 // soft guidance (the "PREFER graph tools" tip on unindexed source) is
 // unchanged in ModeEnrich — only deny responses are downgraded.
@@ -199,8 +229,8 @@ func TestRunPreToolUse_ConsultUnlock_AllowsAfterConsult(t *testing.T) {
 	if dec.HookSpecificOutput.PermissionDecision == "deny" {
 		t.Errorf("after consult the deny must be downgraded, got: %+v", dec.HookSpecificOutput)
 	}
-	if dec.HookSpecificOutput.AdditionalContext == "" {
-		t.Error("downgraded result should still surface the graph guidance as additionalContext")
+	if advice := dec.HookSpecificOutput.AdditionalContext; !strings.Contains(advice, "Read allowed") || strings.Contains(advice, "BLOCKED") {
+		t.Errorf("an unlocked read must get advice, not a refusal: %q", advice)
 	}
 }
 
@@ -281,6 +311,9 @@ func TestRunPreToolUse_AdaptiveNudge_FiresOncePerBurst(t *testing.T) {
 			dec.HookSpecificOutput.PermissionDecision)
 	}
 	reason := dec.HookSpecificOutput.PermissionDecisionReason
+	if strings.Contains(reason, "Read allowed") {
+		t.Errorf("threshold nudge told the agent the refused read was allowed: %q", reason)
+	}
 	if !strings.Contains(reason, "fires once") {
 		t.Errorf("nudge reason should note it fires once, got:\n%s", reason)
 	}

@@ -261,6 +261,17 @@ func TestFacadeCompactDescriptionsAndOperationSchemasAdvertiseTextAndControls(t 
 	for _, tool := range listed.Result.Tools {
 		byName[tool.Name] = tool
 	}
+	// Some catalogs (including OMP) display only the first description line.
+	for name, tokens := range map[string][]string{
+		"search":       {"text", "literal by default", "options.regexp:true", "files", "filenames"},
+		"edit":         {"batch", "changes:[", `op:"edit_file"`, "path", "old_string", "new_string"},
+		"capabilities": {`domain:"edit"`, `operation:"batch"`, `detail:"schema"`},
+	} {
+		first, _, _ := strings.Cut(byName[name].Description, "\n")
+		for _, token := range tokens {
+			require.Contains(t, first, token, "%s hides %q from first-line catalogs", name, token)
+		}
+	}
 	readTool, ok := byName["read"]
 	require.True(t, ok, "compact tools/list missing read")
 	readOpts := readTool.InputSchema.Properties["options"].(map[string]any)

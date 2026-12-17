@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -25,10 +26,11 @@ import (
 // the reference implementations). No transformer, no positional limit —
 // a 50-candidate rerank batch embeds in well under a millisecond.
 //
-// The bundled model is minishlab/potion-code-16M-v2 (MIT): 256-dim
-// vectors over a ~63.5k-token code-mined vocabulary, distilled from a
-// code-retrieval teacher. It replaces the older averaged word-vector
-// channel for the rerank's semantic-cosine signal.
+// The optional static code model is minishlab/potion-code-16M-v2 (MIT):
+// 256-dim vectors over a ~63.5k-token code-mined vocabulary, distilled
+// from a code-retrieval teacher. When opted in or locally installed, it
+// upgrades the rerank semantic-cosine signal from the baked GloVe word
+// vectors.
 type PotionProvider struct {
 	tok *wordPieceTokenizer
 	// mat is the row-major [vocab][dims] embedding matrix kept in the
@@ -46,8 +48,9 @@ type PotionProvider struct {
 // artifacts the loader accepts; a mismatched download is discarded.
 const (
 	potionModelName = "potion-code-16M-v2"
+	potionModelRepo = "minishlab/" + potionModelName
 	potionRevision  = "d3daf3e31f36d78f75913030b8bdf4a505d5b833"
-	potionBaseURL   = "https://huggingface.co/minishlab/" + potionModelName + "/resolve/" + potionRevision
+	potionBaseURL   = "https://huggingface.co/" + potionModelRepo + "/resolve/" + potionRevision
 
 	potionWeightsFile   = "model.safetensors"
 	potionTokenizerFile = "tokenizer.json"
@@ -245,19 +248,45 @@ func hasPotionFiles(dir string) bool {
 	return true
 }
 
-// downloadPotion fetches the pinned model revision into the per-user
-// models dir, verifying each file's SHA-256 before moving it into
-// place. Returns the directory on success. Disabled entirely when
-// GORTEX_POTION_DOWNLOAD=0 (offline installs ship the sidecar instead).
-func downloadPotion() (string, error) {
-	if v := strings.TrimSpace(os.Getenv("GORTEX_POTION_DOWNLOAD")); v == "0" || strings.EqualFold(v, "false") || strings.EqualFold(v, "off") {
-		return "", fmt.Errorf("model download disabled by GORTEX_POTION_DOWNLOAD")
+func isEnvFalse(name string) bool {
+	v := strings.TrimSpace(os.Getenv(name))
+	return v == "0" || strings.EqualFold(v, "false") || strings.EqualFold(v, "off")
+}
+
+func isTestExecutable(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	return strings.HasSuffix(args[0], ".test") || strings.HasSuffix(args[0], ".test.exe")
+}
+
+// potionDownloadDisabledReason returns a non-empty explanation when an
+// opted-in potion download is blocked by environment configuration or the
+// test-binary guard.
+func potionDownloadDisabledReason() string {
+	if isEnvFalse("GORTEX_POTION_DOWNLOAD") {
+		return "model download disabled by GORTEX_POTION_DOWNLOAD"
+	}
+	if embeddingDownloadsDisabled() {
+		return fmt.Sprintf("model download disabled by %s", embeddingOfflineEnv)
 	}
 	// Test binaries never reach the network: a `go test` run that
 	// exercises a search path must stay hermetic and fall back to the
 	// baked vectors instead of pulling 32MB mid-suite.
-	if strings.HasSuffix(os.Args[0], ".test") || strings.HasSuffix(os.Args[0], ".test.exe") {
-		return "", fmt.Errorf("model download disabled in test binaries")
+	if isTestExecutable(os.Args) {
+		return "model download disabled in test binaries"
+	}
+	return ""
+}
+
+// downloadPotion fetches the pinned model revision into the per-user
+// models dir, verifying each file's SHA-256 before moving it into
+// place. Returns the directory on success. Disabled entirely when
+// GORTEX_POTION_DOWNLOAD=0 or GORTEX_EMBEDDING_OFFLINE=1 (offline
+// installs ship the sidecar instead).
+func downloadPotion() (string, error) {
+	if reason := potionDownloadDisabledReason(); reason != "" {
+		return "", errors.New(reason)
 	}
 	dir := filepath.Join(platform.ModelsDir(), potionModelName)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
