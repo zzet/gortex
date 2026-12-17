@@ -85,6 +85,11 @@ func TestFacadeCallsShareLegacyBudget(t *testing.T) {
 		{"analyze", map[string]any{"kind": "retrieval_log"}, daemon.MCPToolBudgetDefault},
 		{"review", map[string]any{"operation": "critique"}, daemon.MCPToolBudgetLong},
 		{"review", map[string]any{"operation": "diff_context"}, daemon.MCPToolBudgetDefault},
+		{"review", map[string]any{"operation": "pack", "options": map[string]any{"use_llm": true}}, daemon.MCPToolBudgetLong},
+		{"review", map[string]any{"operation": "pack", "options": map[string]any{"use_llm": true}, "use_llm": false}, daemon.MCPToolBudgetDefault},
+		{"search_symbols", map[string]any{"assist": "deep"}, daemon.MCPToolBudgetLong},
+		{"search", map[string]any{"operation": "symbols", "options": map[string]any{"assist": "deep"}}, daemon.MCPToolBudgetDefault},
+		{"search", map[string]any{"operation": "symbols", "kind": "dead_code", "use_llm": true}, daemon.MCPToolBudgetDefault},
 	}
 	for _, tc := range cases {
 		assert.Equal(t, tc.want, srv.ToolBudget(tc.name, tc.args), "%s %v", tc.name, tc.args)
