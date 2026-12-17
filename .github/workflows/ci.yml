@@ -184,7 +184,7 @@ jobs:
   build-native:
     # Standard CI builds Windows and macOS even when macOS tests are omitted.
     needs: plan
-    if: needs.plan.outputs.scope != 'docs-only'
+    if: needs.plan.outputs.scope != 'docs-only' && needs.plan.outputs.scope != 'bench-only'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -199,7 +199,7 @@ jobs:
 
   smoke:
     needs: plan
-    if: needs.plan.outputs.mode == 'affected' && needs.plan.outputs.scope != 'docs-only'
+    if: needs.plan.outputs.mode == 'affected' && needs.plan.outputs.scope != 'docs-only' && needs.plan.outputs.scope != 'bench-only'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -228,7 +228,7 @@ jobs:
     # so it reproduces the same GLIBCXX floor the
     # dynamic build used to inherit — without pulling that multi-GB image.
     needs: plan
-    if: needs.plan.outputs.scope != 'docs-only'
+    if: needs.plan.outputs.scope != 'docs-only' && needs.plan.outputs.scope != 'bench-only'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -339,7 +339,7 @@ jobs:
 
   build-onnx:
     needs: plan
-    if: needs.plan.outputs.scope != 'docs-only'
+    if: needs.plan.outputs.scope != 'docs-only' && needs.plan.outputs.scope != 'bench-only'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -377,7 +377,7 @@ jobs:
   benchmark:
     needs: plan
     runs-on: ubuntu-24.04
-    if: github.event_name == 'pull_request' && needs.plan.outputs.scope != 'docs-only'
+    if: github.event_name == 'pull_request' && needs.plan.outputs.scope != 'docs-only' && needs.plan.outputs.scope != 'bench-only'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
