@@ -616,3 +616,209 @@ func TestRedactAssignmentsLeavesNoSecretVisible(t *testing.T) {
 		}
 	}
 }
+
+// TestConfigLeafPreservesLineCountAcrossMultilineRedactions verifies that
+// multi-line redactions keep exact newline counts so windowed line offsets and
+// total_lines never drift from the file on disk.
+func TestConfigLeafPreservesLineCountAcrossMultilineRedactions(t *testing.T) {
+	cases := []struct {
+		name    string
+		path    string
+		in      string
+		secrets []string
+	}{
+		{
+			name:    "toml_triple_quoted_multiline_secret",
+			path:    "config.toml",
+			in:      "app = \"demo\"\napi_secret = \"\"\"\nline-one-secret-9911\nline-two-secret-9922\n\"\"\"\nport = 8080\n",
+			secrets: []string{"line-one-secret-9911", "line-two-secret-9922"},
+		},
+		{
+			name:    "putty_multiline_private_block",
+			path:    "id.ppk",
+			in:      "PuTTY-User-Key-File-2: ssh-rsa\nPrivate-Lines: 3\nAAAAPuttyLine1AAAA\nAAAAPuttyLine2AAAA\nAAAAPuttyLine3AAAA\nPrivate-MAC: deadbeef\n",
+			secrets: []string{"AAAAPuttyLine1AAAA", "AAAAPuttyLine2AAAA", "AAAAPuttyLine3AAAA"},
+		},
+		{
+			name:    "bare_multiline_der_key_file",
+			path:    "tls/server.key",
+			in:      "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC1\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC2\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC3\n",
+			secrets: []string{"AoIBAQC1", "AoIBAQC2", "AoIBAQC3"},
+		},
+		{
+			name:    "pem_private_key_block",
+			path:    "pkg/creds.go",
+			in:      "package creds\nconst k = `\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA_LINE_1\nMIIEpAIBAAKCAQEA_LINE_2\n-----END RSA PRIVATE KEY-----\n`\nconst ok = true\n",
+			secrets: []string{"MIIEpAIBAAKCAQEA_LINE_1", "MIIEpAIBAAKCAQEA_LINE_2"},
+		},
+		{
+			name:    "k8s_secret_yaml",
+			path:    "deploy/secret.yaml",
+			in:      "apiVersion: v1\nkind: Secret\nmetadata:\n  name: app\ndata:\n  db_password: c3VwZXJzZWNyZXRkYnBhc3N3b3Jk\nstringData:\n  api_token: plain-secret-token-7788\n",
+			secrets: []string{"c3VwZXJzZWNyZXRkYnBhc3N3b3Jk", "plain-secret-token-7788"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, hits := ConfigLeaf(tc.path, tc.in)
+			if hits == 0 {
+				t.Fatalf("expected redaction hits for %s", tc.name)
+			}
+			if gotNL, wantNL := strings.Count(out, "\n"), strings.Count(tc.in, "\n"); gotNL != wantNL {
+				t.Errorf("newline count drifted: got %d want %d\nout=%q", gotNL, wantNL, out)
+			}
+			for _, secret := range tc.secrets {
+				if strings.Contains(out, secret) {
+					t.Errorf("secret %q leaked in %q", secret, out)
+				}
+			}
+			if !strings.Contains(out, Placeholder) {
+				t.Errorf("expected placeholder %q in %q", Placeholder, out)
+			}
+		})
+	}
+}
+
+func TestNeedsWholeFileRedaction(t *testing.T) {
+	cases := []struct {
+		name       string
+		path       string
+		configLeaf bool
+		body       string
+		want       bool
+	}{
+		{
+			name:       "plain_go_source_single_line_token",
+			path:       "pkg/auth.go",
+			configLeaf: false,
+			body:       "package auth\nconst tok = \"ghp_0123456789abcdef0123456789abcdef0123\"\nconst dsn = \"postgres://u:pass@host/db\"\n",
+			want:       false,
+		},
+		{
+			name:       "plain_go_source_with_pem_block",
+			path:       "pkg/creds.go",
+			configLeaf: false,
+			body:       "package creds\nconst k = `\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\n`\n",
+			want:       true,
+		},
+		{
+			name:       "plain_text_with_pgp_block",
+			path:       "notes.txt",
+			configLeaf: false,
+			body:       "header\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nbody\n-----END PGP PRIVATE KEY BLOCK-----\n",
+			want:       true,
+		},
+		{
+			name:       "dotenv_single_line_only",
+			path:       ".env",
+			configLeaf: true,
+			body:       "APP_ENV=prod\nDB_PASSWORD=SuperSecretValue123\nAPI_KEY=plain_value\n",
+			want:       false,
+		},
+		{
+			name:       "benign_json_no_credential_blocks",
+			path:       "package-lock.json",
+			configLeaf: true,
+			body:       "{\n  \"name\": \"app\",\n  \"max_tokens\": 4096,\n  \"dependencies\": {\n    \"foo\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n",
+			want:       false,
+		},
+		{
+			name:       "k8s_configmap_not_secret",
+			path:       "deploy/cm.yaml",
+			configLeaf: true,
+			body:       "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app\ndata:\n  host: db.internal\n",
+			want:       false,
+		},
+		{
+			name:       "k8s_secret_manifest",
+			path:       "deploy/secret.yaml",
+			configLeaf: true,
+			body:       "apiVersion: v1\nkind: Secret\nmetadata:\n  name: app\ndata:\n  opaque: c2VjcmV0\n",
+			want:       true,
+		},
+		{
+			name:       "yaml_block_scalar_credential",
+			path:       "config/app.yaml",
+			configLeaf: true,
+			body:       "service:\n  db_password: |\n    line1-secret\n    line2-secret\n",
+			want:       true,
+		},
+		{
+			name:       "json_nested_credentials_object",
+			path:       "config/settings.json",
+			configLeaf: true,
+			body:       "{\n  \"credentials\": {\n    \"user\": \"admin\",\n    \"val\": \"hunter2\"\n  }\n}\n",
+			want:       true,
+		},
+		{
+			name:       "yaml_credential_list",
+			path:       "config/keys.yaml",
+			configLeaf: true,
+			body:       "api_keys:\n  - first-key-value\n  - second-key-value\n",
+			want:       true,
+		},
+		{
+			name:       "toml_triple_quoted_value",
+			path:       "config/app.toml",
+			configLeaf: true,
+			body:       "api_secret = \"\"\"\nline1\nline2\n\"\"\"\n",
+			want:       true,
+		},
+		{
+			name:       "putty_key_marker",
+			path:       "config/ssh.conf",
+			configLeaf: true,
+			body:       "PuTTY-User-Key-File-2: ssh-rsa\nPrivate-Lines: 1\nAAAA\nPrivate-MAC: deadbeef\n",
+			want:       true,
+		},
+		{
+			name:       "key_material_path_bare_der",
+			path:       "tls/server.key",
+			configLeaf: true,
+			body:       "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC1\n",
+			want:       true,
+		},
+		{
+			name:       "netrc_path",
+			path:       ".netrc",
+			configLeaf: true,
+			body:       "machine api.example.com\nlogin bot\npassword\nSuperSecretToken99\n",
+			want:       true,
+		},
+		{
+			name:       "tfstate_path",
+			path:       "infra/terraform.tfstate",
+			configLeaf: true,
+			body:       "{\"resources\": []}\n",
+			want:       true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NeedsWholeFileRedaction(tc.path, []byte(tc.body), tc.configLeaf)
+			if got != tc.want {
+				t.Fatalf("NeedsWholeFileRedaction(%q, configLeaf=%v) = %v, want %v", tc.path, tc.configLeaf, got, tc.want)
+			}
+		})
+	}
+
+	largeGo := []byte(strings.Repeat("func f(x int) int { return x + 1 }\n", 30000))
+	if allocs := testing.AllocsPerRun(20, func() {
+		if NeedsWholeFileRedaction("pkg/large.go", largeGo, false) {
+			t.Fatal("unexpected true on plain Go source")
+		}
+	}); allocs != 0 {
+		t.Fatalf("plain Go source scan allocated %v times, want 0", allocs)
+	}
+
+	largeJSON := []byte("{\n" + strings.Repeat("  \"item\": {\n    \"version\": \"1.0.0\"\n  },\n", 10000) + "  \"done\": true\n}\n")
+	if allocs := testing.AllocsPerRun(20, func() {
+		if NeedsWholeFileRedaction("package-lock.json", largeJSON, true) {
+			t.Fatal("unexpected true on benign JSON")
+		}
+	}); allocs != 0 {
+		t.Fatalf("benign JSON scan allocated %v times, want 0", allocs)
+	}
+}

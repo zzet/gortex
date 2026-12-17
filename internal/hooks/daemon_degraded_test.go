@@ -118,7 +118,7 @@ func TestPreToolUseTerminalDenyStaysLiveDuringOutage(t *testing.T) {
 
 func TestPostToolUseDaemonDownSuppressesFollowUps(t *testing.T) {
 	oldSummary := fileSummaryFn
-	fileSummaryFn = func(_, _ string) (*hookFileSummary, bool) {
+	fileSummaryFn = func(_, _ string, _ *hookFileQuery) (*hookFileSummary, bool) {
 		return &hookFileSummary{
 			Symbols:    []summaryNode{{Name: "Foo", Kind: "function", StartLine: 1, EndLine: 20}},
 			Dependents: 2,
@@ -448,7 +448,7 @@ func TestPreToolUseDaemonDownSkipsNudgeUnderAutoApprove(t *testing.T) {
 
 func TestCodexPostToolUseSuppressDaemonDownStaysSilent(t *testing.T) {
 	oldSummary := fileSummaryFn
-	fileSummaryFn = func(_, _ string) (*hookFileSummary, bool) {
+	fileSummaryFn = func(_, _ string, _ *hookFileQuery) (*hookFileSummary, bool) {
 		return &hookFileSummary{
 			Symbols: []summaryNode{{Name: "Foo", Kind: "function", StartLine: 1, EndLine: 20}},
 		}, true

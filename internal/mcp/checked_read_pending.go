@@ -163,6 +163,9 @@ func (s *Server) projectionTransitionPendingResult(ctx context.Context, req mcpl
 	if err != nil {
 		return nil, err
 	}
+	if legacy == "get_symbol_source" {
+		markPendingSourceBody(ctx)
+	}
 	result = s.attachViewRider(ctx, result)
 	result = s.attachCheckoutControlScope(ctx, result)
 	return result, nil

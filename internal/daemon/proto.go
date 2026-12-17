@@ -425,6 +425,9 @@ type StatusResponse struct {
 	// rendering an unasked zero as a real one is the same class of mistake as
 	// reading a timed-out status as "nothing is tracked".
 	CountsUnknown bool `json:"counts_unknown,omitempty"`
+	// Health is the daemon's health as /v1/health and /healthz report it:
+	// ok or degraded, with the reasons. Nil from a daemon that predates it.
+	Health *HealthSnapshot `json:"health,omitempty"`
 	// AggregateBusy marks a response whose configured servers, LSP router,
 	// enrichment progress and tool surface did not come from this pass: the
 	// controller mutex was held by a long-running track / reload / enrichment
@@ -970,7 +973,7 @@ type ViewsStatus struct {
 	// owed generations, how many are fenced and part-swept, how many wait
 	// parked on a reference, their recorded size, the age of the eligible
 	// debt and when a generation was last removed. Absent when nothing is
-	// owed, parked or retiring.
+	// owed, parked, retiring, failed or abandoned-building.
 	RetirementBacklog *RetirementBacklog `json:"retirement_backlog,omitempty"`
 	// Counters is the view-lifecycle metric registry flattened to series key
 	// and value, zero-valued series omitted. Every label in a key comes from
@@ -1000,6 +1003,42 @@ type StorageFailure struct {
 	Reason string `json:"reason"`
 }
 
+// RetirementDebtSummary mirrors indexer.RetirementDebtSummary on the wire.
+// Nodes, Edges, and IndexedBytesEstimate are omitted when Accounting is
+// "unknown" and explicitly encoded as 0 when Accounting is "known" and empty.
+type RetirementDebtSummary struct {
+	Generations           int    `json:"generations"`
+	GraphEmptyGenerations int    `json:"graph_empty_generations"`
+	UnknownGenerations    int    `json:"unknown_generations"`
+	SourceBytes           int64  `json:"source_bytes"`
+	Nodes                 *int64 `json:"nodes,omitempty"`
+	Edges                 *int64 `json:"edges,omitempty"`
+	IndexedBytesEstimate  *int64 `json:"indexed_bytes_estimate,omitempty"`
+	Accounting            string `json:"accounting"`
+}
+
+// RetirementBacklogAccounting holds the indexed-payload accounting fields
+// embedded on RetirementBacklog. Kept behind an optional pointer so decoding a
+// legacy 6-field payload from an older daemon leaves it nil rather than
+// fabricating zero accounting on JSON re-encode or text rendering.
+// Nodes, Edges, and IndexedBytesEstimate are omitted when Accounting is
+// "unknown"; Eligible, EligibleDebt, and ParkedDebt are omitted when
+// SplitAccounting is "unknown" (pre-sweep durable debt right after restart).
+type RetirementBacklogAccounting struct {
+	Eligible              *int                   `json:"eligible,omitempty"`
+	SourceBytes           int64                  `json:"source_bytes"`
+	Nodes                 *int64                 `json:"nodes,omitempty"`
+	Edges                 *int64                 `json:"edges,omitempty"`
+	IndexedBytesEstimate  *int64                 `json:"indexed_bytes_estimate,omitempty"`
+	Accounting            string                 `json:"accounting"`
+	AccountingError       string                 `json:"accounting_error,omitempty"`
+	SplitAccounting       string                 `json:"split_accounting,omitempty"`
+	GraphEmptyGenerations int                    `json:"graph_empty_generations"`
+	UnknownGenerations    int                    `json:"unknown_generations"`
+	EligibleDebt          *RetirementDebtSummary `json:"eligible_debt,omitempty"`
+	ParkedDebt            *RetirementDebtSummary `json:"parked_debt,omitempty"`
+}
+
 // RetirementBacklog mirrors indexer.RetirementBacklog on the wire; the
 // controller translates.
 type RetirementBacklog struct {
@@ -1009,6 +1048,7 @@ type RetirementBacklog struct {
 	BytesEstimate  int64   `json:"bytes_estimate"`
 	DebtAgeSeconds float64 `json:"debt_age_s"`
 	LastRemovedAt  int64   `json:"last_removed_at"`
+	*RetirementBacklogAccounting
 }
 
 // PublicationStall is one checkout's run of cycles that published nothing. It
@@ -1454,6 +1494,10 @@ type TrackedRepoStatus struct {
 	ErrorCode         string `json:"error_code,omitempty"`
 	OwnerPath         string `json:"owner_path,omitempty"`
 	OwnerState        string `json:"owner_state,omitempty"`
+	// State is RepoStateFailed for an unloaded repository whose load ended
+	// without registering it, with StateReason saying why. Empty otherwise.
+	State       string `json:"state,omitempty"`
+	StateReason string `json:"state_reason,omitempty"`
 	// File indexing health includes unresolved failures and ledger read errors.
 	IndexHealthError string `json:"index_health_error,omitempty"`
 	FailedFiles      int    `json:"failed_files,omitempty"`

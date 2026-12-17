@@ -28,6 +28,59 @@ type RemoteHealth struct {
 	APIVersion    int      `json:"api_version"`
 	ReadOnly      *bool    `json:"read_only"`
 	Capabilities  []string `json:"capabilities,omitempty"`
+	// Reasons explain a status other than "ok". A remote that predates the
+	// field sends none; a degraded remote still answers 200, so a caller
+	// that reads only the error and the capabilities keeps working.
+	Reasons []HealthReason `json:"reasons,omitempty"`
+}
+
+// Health statuses. /v1/health reports ok or degraded and always answers 200;
+// unavailable is /healthz's body when it answers 503.
+const (
+	HealthStatusOK          = "ok"
+	HealthStatusDegraded    = "degraded"
+	HealthStatusUnavailable = "unavailable"
+)
+
+// Health reason codes.
+const (
+	// HealthReasonRepoFailed: a configured repository's load ended without
+	// registering it, so the daemon holds no index for it. Terminal.
+	HealthReasonRepoFailed = "repo_failed"
+	// HealthReasonRepoPrefixCollision: a configured repository was skipped
+	// because its prefix belongs to another root. A configuration problem,
+	// not a failure of the daemon, so it is never terminal.
+	HealthReasonRepoPrefixCollision = "repo_prefix_collision"
+	// HealthReasonDiskLow: free space on the store's volume is below the
+	// low-disk threshold. Terminal.
+	HealthReasonDiskLow = "disk_low"
+	// HealthReasonRecoveryStopped: automatic recovery of an interrupted
+	// repository index stopped after its attempt bound; queries over it may
+	// be incomplete until it is indexed again.
+	HealthReasonRecoveryStopped = "recovery_stopped"
+)
+
+// HealthReason is one reason a daemon is not fully healthy.
+type HealthReason struct {
+	Code string `json:"code"`
+	// Prefix names the repository the reason is about, when there is one.
+	Prefix  string `json:"prefix,omitempty"`
+	Message string `json:"message,omitempty"`
+	// SinceUnix is when the condition began.
+	SinceUnix int64 `json:"since_unix,omitempty"`
+	// Terminal reasons are the ones /healthz answers 503 for once they have
+	// held for the dwell.
+	Terminal bool `json:"terminal,omitempty"`
+}
+
+// HealthSnapshot is the daemon's health at one moment: what /v1/health,
+// /healthz and daemon status report.
+type HealthSnapshot struct {
+	Status  string         `json:"status"`
+	Reasons []HealthReason `json:"reasons,omitempty"`
+	// Unavailable is set once a terminal reason has held for the dwell:
+	// /healthz then answers 503.
+	Unavailable bool `json:"unavailable,omitempty"`
 }
 
 // EffectiveReadOnly reports whether the remote must be treated as

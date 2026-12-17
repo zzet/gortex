@@ -4430,7 +4430,7 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 		if err := checkConfigured(prefix, absPath); err != nil {
 			return err
 		}
-		if err := mi.checkTrackStoreSpace(ctx); err != nil {
+		if err := mi.checkTrackStoreSpace(ctx, idx, absPath, content); err != nil {
 			return err
 		}
 		finishRecovery, recoveryErr := idx.trackRecoveryStart(ctx)
@@ -4504,9 +4504,8 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 	return result, nil
 }
 
-// awaitWarmupWAL is a restored indexer's warmup write boundary. A package
-// variable only so the in-package cases can inject a refusal; production never
-// assigns it.
+// awaitWarmupWAL is the WAL boundary for warmup and durable drains. Tests
+// inject a refusal here without having to pin a real reader for 30 seconds.
 var awaitWarmupWAL = (*store_sqlite.Store).AwaitWarmupWAL
 
 // ReconcileRepoCtx registers a repo that already has nodes in the graph
