@@ -20,6 +20,7 @@ import (
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/llm"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/review"
 	"github.com/zzet/gortex/internal/semantic/lsp"
 	"github.com/zzet/gortex/internal/testpath"
@@ -821,21 +822,20 @@ func (s *Server) coverageKnownForDiff(ctx context.Context, repoPrefix string, ch
 }
 
 // reviewImpact builds the per-changed-symbol blast-radius map review.Run uses to
-// rank per-file risk. A symbol whose impact analysis is empty is omitted.
+// rank per-file risk. Implementation bindings remain in the diff only.
 func (s *Server) reviewImpact(ctx context.Context, changed []analysis.ChangedSymbol) map[string]*analysis.ImpactResult {
 	if len(changed) == 0 {
 		return nil
 	}
 	communities := s.getCommunities()
 	processes := s.getProcesses()
-	out := make(map[string]*analysis.ImpactResult, len(changed))
+	reader := s.readerFor(ctx)
+	out := make(map[string]*analysis.ImpactResult)
 	for _, cs := range changed {
-		if cs.ID == "" {
+		if cs.ID == "" || reach.IsImpactBinding(graph.NodeKind(cs.Kind)) || out[cs.ID] != nil {
 			continue
 		}
-		if ir := analysis.AnalyzeImpact(s.readerFor(ctx), []string{cs.ID}, communities, processes); ir != nil {
-			out[cs.ID] = ir
-		}
+		out[cs.ID] = diffImpactContext(ctx, reader, []string{cs.ID}, communities, processes)
 	}
 	if len(out) == 0 {
 		return nil
@@ -1125,13 +1125,9 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 
 	diff := prep.diff
 	impact := prep.impact
-	var ids []string
+	var ids, impactIDs []string
 	if diff != nil && prep.repoAllowed {
-		for _, cs := range diff.ChangedSymbols {
-			if cs.ID != "" {
-				ids = append(ids, cs.ID)
-			}
-		}
+		ids, impactIDs = reviewSymbolIDs(diff.ChangedSymbols)
 	}
 
 	// Impacted test targets → the concrete verification command, and the
@@ -1140,7 +1136,7 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 	// symbols for this change: whatever the repo-wide probe concludes, the
 	// envelope must never pair these files with a summary claiming there
 	// are none.
-	testTargets := s.reviewTestTargets(ctx, ids)
+	testTargets := s.reviewTestTargets(ctx, impactIDs)
 
 	ruleRoot := ""
 	if prep.diskReadAllowed {
@@ -1258,7 +1254,7 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 
 // classifyChangedSymbols stamps a change class + impact-risk tier on every
 // changed symbol. The class is graph-grounded on the symbol's diff-hunk text;
-// the risk tier is the symbol's AnalyzeImpact tier (LOW when no impact entry).
+// locals and parameters have no structural score, not a LOW score.
 func (s *Server) classifyChangedSymbols(ctx context.Context, diff *analysis.DiffResult, view *review.ChangeView, impact map[string]*analysis.ImpactResult) []classifiedSymbol {
 	if diff == nil {
 		return []classifiedSymbol{}
@@ -1268,10 +1264,10 @@ func (s *Server) classifyChangedSymbols(ctx context.Context, diff *analysis.Diff
 	for _, cs := range diff.ChangedSymbols {
 		hunk := review.SymbolHunk(reader, view, cs)
 		risk := string(analysis.RiskLow)
-		if impact != nil {
-			if ir := impact[cs.ID]; ir != nil && ir.Risk != "" {
-				risk = string(ir.Risk)
-			}
+		if reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
+			risk = riskUnknown
+		} else if ir := impact[cs.ID]; ir != nil && ir.Risk != "" {
+			risk = string(ir.Risk)
 		}
 		out = append(out, classifiedSymbol{
 			ID:    cs.ID,
@@ -1420,22 +1416,14 @@ func (s *Server) identityEditForSymbol(ctx context.Context, id string) (lsp.Work
 // privacy-safe receipt. A contract break or guard violation flags the
 // out-of-band hard blocker so the receipt's merge_blocker reflects the gates.
 func (s *Server) reviewReceipt(ctx context.Context, ids []string, diff *analysis.DiffResult, ci *contractImpact, guards []analysis.GuardViolation, scrub bool) analysis.ReviewReceipt {
-	var changedFiles []string
+	in := analysis.PRRiskInput{SymbolIDs: ids, Communities: s.getCommunities(), Processes: s.getProcesses()}
 	if diff != nil {
-		changedFiles = diff.ChangedFiles
+		// Security scans the original inventory, even when a binding is
+		// absent from the reader and cannot be resolved by ID.
+		in.ChangedSymbols = diff.ChangedSymbols
+		in.ChangedFiles = diff.ChangedFiles
 	}
-	communities := s.getCommunities()
-	var nodeToComm map[string]string
-	if communities != nil {
-		nodeToComm = communities.NodeToComm
-	}
-	result := analysis.ScorePRRisk(s.readerFor(ctx), analysis.PRRiskInput{
-		SymbolIDs:    ids,
-		ChangedFiles: changedFiles,
-		NodeToComm:   nodeToComm,
-		Communities:  communities,
-		Processes:    s.getProcesses(),
-	})
+	result := analysis.ScorePRRiskContext(ctx, s.readerFor(ctx), in)
 	blocker := (ci != nil && ci.Breaking > 0) || len(guards) > 0
 	return analysis.BuildReviewReceipt(result, "NONE", blocker, scrub)
 }

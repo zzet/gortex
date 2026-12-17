@@ -1,6 +1,7 @@
 package reach
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"testing"
@@ -203,6 +204,10 @@ func TestTierNode(t *testing.T) {
 	}{
 		{graph.KindFunction, graph.EdgeCalls, true},
 		{graph.KindFunction, graph.EdgeReferences, true},
+		{graph.KindParam, graph.EdgeTypedAs, false},
+		{graph.KindLocal, graph.EdgeCalls, false},
+		{graph.KindVariable, graph.EdgeTypedAs, true},
+		{graph.KindClosure, graph.EdgeCalls, true},
 		{graph.KindFile, graph.EdgeCalls, true},
 		{graph.KindFile, graph.EdgeReferences, false},
 		{graph.KindFile, graph.EdgeImports, false},
@@ -216,13 +221,7 @@ func TestTierNode(t *testing.T) {
 	}
 }
 
-// TestLookup_LazyComputesOnFirstMiss asserts that Lookup is self-
-// populating: a seed that has never been precomputed (no eager
-// BuildIndex run) still returns a hit, having run the BFS on demand
-// and stamped the result for subsequent lookups. The behaviour
-// switched from "fall back to live walk via consumer fallback" to
-// "compute and cache transparently inside Lookup" when the eager
-// pass was retired from the cold-index hot path.
+// A lazy hit computes the same tiers as a published one without writing.
 func TestLookup_LazyComputesOnFirstMiss(t *testing.T) {
 	g, ids := newCallChain(t, 3)
 	// Deliberately skip BuildIndex — lazy Lookup must still answer.
@@ -387,6 +386,10 @@ type countingBatchStore struct {
 	mu      sync.Mutex
 	batches int
 	maxRows int
+}
+
+func (s *countingBatchStore) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	return graph.ReadImpactEdges(ctx, s.Store, ids, q)
 }
 
 func (s *countingBatchStore) AddBatch(nodes []*graph.Node, edges []*graph.Edge) {

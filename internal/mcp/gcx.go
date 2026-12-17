@@ -1993,13 +1993,27 @@ func encodeChangeImpact(result map[string]any) ([]byte, error) {
 	warning, _ := result["cross_community_warning"].(string)
 	communityNote, _ := result["community_note"].(string)
 	contractRiskUpgrade, _ := result["contract_risk_upgrade"].(string)
+	complete, _ := result["complete"].(bool)
+	truncated, _ := result["truncated"].(bool)
+	lowerBound, _ := result["lower_bound"].(bool)
+	zeroWarning, _ := result["zero_impact_warning"].(string)
+	counts, err := json.Marshal(result["by_depth_counts"])
+	if err != nil {
+		return nil, err
+	}
 
 	var meta []string
 	if waited, ok := result["barrier_wait_ms"].(int64); ok {
 		meta = append(meta, "barrier_wait_ms", strconv.FormatInt(waited, 10))
 	}
+	if offset, ok := result["by_depth_offset"].(int); ok {
+		returned, _ := result["by_depth_returned"].(int)
+		more, _ := result["by_depth_truncated"].(bool)
+		meta = append(meta, "by_depth_offset", strconv.Itoa(offset), "by_depth_returned", strconv.Itoa(returned), "by_depth_truncated", boolString(more))
+	}
 	sumEnc := newGCX(&buf, "explain_change_impact.summary",
-		[]string{"risk", "summary", "total_affected", "cross_repo", "processes", "communities", "test_files", "warning", "note", "risk_upgrade"},
+		[]string{"risk", "summary", "total_affected", "cross_repo", "processes", "communities", "test_files", "warning", "note", "risk_upgrade",
+			"by_depth_counts", "complete", "truncated", "lower_bound", "zero_impact_warning"},
 		meta...,
 	)
 	if err := sumEnc.WriteRow(
@@ -2013,6 +2027,11 @@ func encodeChangeImpact(result map[string]any) ([]byte, error) {
 		warning,
 		communityNote,
 		contractRiskUpgrade,
+		string(counts),
+		boolString(complete),
+		boolString(truncated),
+		boolString(lowerBound),
+		zeroWarning,
 	); err != nil {
 		return nil, err
 	}
@@ -2024,7 +2043,6 @@ func encodeChangeImpact(result map[string]any) ([]byte, error) {
 	// rows section. We carry depth + repo so consumers can regroup.
 	entryFields := []string{"depth", "repo", "id", "name", "kind", "path", "line", "edge_confidence", "confidence_label"}
 	entryEnc := newGCX(&buf, "explain_change_impact.entries", entryFields)
-	totalRows := 0
 	if byDepth, ok := result["by_depth"].(map[int][]analysis.ImpactEntry); ok {
 		// Sort depths so output is deterministic.
 		depths := make([]int, 0, len(byDepth))
@@ -2047,7 +2065,6 @@ func encodeChangeImpact(result map[string]any) ([]byte, error) {
 				); err != nil {
 					return nil, err
 				}
-				totalRows++
 			}
 		}
 	}
@@ -2083,16 +2100,13 @@ func encodeChangeImpact(result map[string]any) ([]byte, error) {
 		}
 	}
 
-	// boundaries — the epistemic lower-bound diagnosis. Emitted only when the
-	// blast radius crossed a dynamic-dispatch / interface site, so results
-	// with none keep their existing wire bytes. The section's presence (and
-	// its lower_bound meta flag) signals the count is a floor.
+	// Named dispatch sites supplement the summary's lower-bound flag;
+	// a failed or incomplete scan need not have found a name.
 	if boundaries, ok := result["boundaries"].([]graph.EpistemicBoundary); ok && len(boundaries) > 0 {
-		lb, _ := result["lower_bound"].(bool)
 		bEnc := newGCX(&buf, "explain_change_impact.boundaries",
 			[]string{"seed_id", "seed_name", "target", "edge_kind", "reason", "direction"},
 			"count", fmt.Sprintf("%d", len(boundaries)),
-			"lower_bound", boolString(lb),
+			"lower_bound", boolString(lowerBound),
 		)
 		for _, b := range boundaries {
 			if err := bEnc.WriteRow(b.SeedID, b.SeedName, b.Target, b.EdgeKind, string(b.Reason), b.Direction); err != nil {

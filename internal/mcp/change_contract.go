@@ -14,6 +14,7 @@ import (
 
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/review"
 	"github.com/zzet/gortex/internal/semantic/lsp"
 	"github.com/zzet/gortex/internal/textsafe"
@@ -137,7 +138,8 @@ type prediction struct {
 	lens              string
 	riskGate          bool
 	changed           []changedSymbolRef
-	changedIDs        []string
+	changedIDs        []string // raw inventory for guards and freshness
+	impactIDs         []string // structural seeds for blast radius and centrality
 	nodes             []*graph.Node
 	step              *simulationStep
 	impact            *analysis.ImpactResult
@@ -256,12 +258,7 @@ func (s *Server) lowerEditSource(ctx context.Context, req mcp.CallToolRequest) (
 	ids := append([]string{}, step.symbolsAdded...)
 	ids = append(ids, step.symbolsRemoved...)
 	for _, r := range step.symbolsRenamed {
-		if v := r["old"]; v != "" {
-			ids = append(ids, v)
-		}
-		if v := r["new"]; v != "" {
-			ids = append(ids, v)
-		}
+		ids = append(ids, r["from"], r["to"])
 	}
 	// Edited ranges that did not add/remove a symbol still touch their
 	// enclosing symbol — lower the edit's ranges so a body change counts.
@@ -277,10 +274,18 @@ func (s *Server) lowerEditSource(ctx context.Context, req mcp.CallToolRequest) (
 	}
 	ids = dedupeStrings(ids)
 
-	nodes := s.nodesForIDs(ctx, ids)
-	changed := make([]changedSymbolRef, 0, len(nodes))
+	impactIDs := step.impactIDs(ids)
+	nodes := s.nodesForIDs(ctx, impactIDs)
+	changed := make([]changedSymbolRef, 0, len(nodes)+len(step.bindings))
 	for _, n := range nodes {
 		changed = append(changed, refFromNode(n))
+	}
+	if len(step.bindings) != 0 {
+		for _, id := range ids {
+			if binding, ok := step.bindings[id]; ok {
+				changed = append(changed, binding)
+			}
+		}
 	}
 	verificationFiles, verr := s.workspaceEditVerificationFiles(ctx, edit)
 	if verr != nil {
@@ -290,9 +295,10 @@ func (s *Server) lowerEditSource(ctx context.Context, req mcp.CallToolRequest) (
 		source:            "edit",
 		changed:           changed,
 		changedIDs:        ids,
+		impactIDs:         impactIDs,
 		nodes:             nodes,
 		step:              &step,
-		impact:            s.analyzeImpactLazy(ctx, ids),
+		impact:            s.analyzeImpactLazy(ctx, impactIDs),
 		touchedFiles:      step.touchedFiles,
 		verificationFiles: verificationFiles,
 	}, nil
@@ -393,6 +399,7 @@ func (s *Server) lowerRangeSource(ctx context.Context, req mcp.CallToolRequest) 
 		source:            "ranges",
 		changed:           changed,
 		changedIDs:        ids,
+		impactIDs:         ids,
 		nodes:             nodes,
 		impact:            s.analyzeImpactLazy(ctx, ids),
 		touchedFiles:      dedupeStrings(files),
@@ -409,14 +416,22 @@ func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest)
 	nodes := s.nodesForIDs(ctx, ids)
 	changed := make([]changedSymbolRef, 0, len(nodes))
 	files := make([]string, 0, len(nodes))
+	var bindings []string
 	for _, n := range nodes {
+		if reach.IsImpactBinding(n.Kind) {
+			bindings = append(bindings, n.ID)
+		}
 		changed = append(changed, refFromNode(n))
 		files = append(files, n.FilePath)
+	}
+	if len(bindings) != 0 {
+		return nil, errors.New(bindingImpactMessage(bindings))
 	}
 	return &prediction{
 		source:            "symbols",
 		changed:           changed,
 		changedIDs:        ids,
+		impactIDs:         ids,
 		nodes:             nodes,
 		impact:            s.analyzeImpactLazy(ctx, ids),
 		touchedFiles:      dedupeStrings(files),
@@ -446,7 +461,7 @@ func (s *Server) lowerDiffSource(ctx context.Context, req mcp.CallToolRequest) (
 	changed := make([]changedSymbolRef, 0, len(diff.ChangedSymbols))
 	for _, cs := range diff.ChangedSymbols {
 		ids = append(ids, cs.ID)
-		if !cs.Untracked {
+		if !cs.Untracked && !reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
 			impactSeedIDs = append(impactSeedIDs, cs.ID)
 		}
 		changed = append(changed, changedSymbolRef{ID: cs.ID, Name: cs.Name, Kind: cs.Kind, File: cs.FilePath})
@@ -461,7 +476,8 @@ func (s *Server) lowerDiffSource(ctx context.Context, req mcp.CallToolRequest) (
 		source:       "diff",
 		changed:      changed,
 		changedIDs:   ids,
-		nodes:        s.nodesForIDs(ctx, ids),
+		impactIDs:    impactSeedIDs,
+		nodes:        s.nodesForIDs(ctx, impactSeedIDs),
 		impact:       impact,
 		touchedFiles: diff.ChangedFiles,
 		repoPrefixes: []string{repoPrefix},
@@ -542,7 +558,7 @@ func (s *Server) scoreChangeRisk(p *prediction) changeRisk {
 		impactRisk = p.impact.Risk
 	}
 	var maxPR float64
-	if metrics, err := s.analysisNodeMetricsBatched(p.changedIDs); err == nil {
+	if metrics, err := s.analysisNodeMetricsBatched(p.impactIDs); err == nil {
 		for _, metric := range metrics {
 			if metric.PageRank > maxPR {
 				maxPR = metric.PageRank

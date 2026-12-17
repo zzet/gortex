@@ -5,7 +5,9 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/analysis"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphpath"
+	"github.com/zzet/gortex/internal/reach"
 )
 
 // CheckState reports whether a deterministic review check executed completely,
@@ -225,10 +227,24 @@ func rankFileRisk(diff *analysis.DiffResult, impact map[string]*analysis.ImpactR
 	}
 
 	if diff != nil {
+		seen := make(map[string]bool)
 		for _, cs := range diff.ChangedSymbols {
 			file := fromGraphKey(cs.FilePath)
 			if file == "" {
 				continue
+			}
+			if reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
+				// Keep the file even when a binding is its only inventory row.
+				if _, ok := byFile[file]; !ok {
+					byFile[file] = ""
+				}
+				continue
+			}
+			if cs.ID != "" {
+				if seen[cs.ID] {
+					continue
+				}
+				seen[cs.ID] = true
 			}
 			risk := string(analysis.RiskLow)
 			if impact != nil {

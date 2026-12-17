@@ -13,6 +13,10 @@ type panicOnAddNodeStore struct {
 	graph.Store
 }
 
+func (s panicOnAddNodeStore) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	return graph.ReadImpactEdges(ctx, s.Store, ids, q)
+}
+
 func (panicOnAddNodeStore) AddNode(*graph.Node) {
 	panic("LookupContext must not write reach metadata through AddNode")
 }

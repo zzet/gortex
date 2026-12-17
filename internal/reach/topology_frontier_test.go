@@ -74,14 +74,14 @@ func (s *frontierStore) RepoCouplingPairsForFiles(ctx context.Context, files []s
 	return s.Store.RepoCouplingPairsForFiles(ctx, files)
 }
 
-func (s *frontierStore) GetInEdgesByNodeIDsContext(ctx context.Context, ids []string, limit int) (map[string][]*graph.Edge, bool, error) {
-	if slices.Contains(ids, s.seed) {
+func (s *frontierStore) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	if !q.Outgoing && slices.Contains(ids, s.seed) {
 		s.walks.Add(1)
 		if s.midWalk != nil {
 			s.walked.Do(s.midWalk)
 		}
 	}
-	return s.Store.GetInEdgesByNodeIDsContext(ctx, ids, limit)
+	return s.Store.ReadImpactEdges(ctx, ids, q)
 }
 
 // parkFrontierOfB runs a mutation of b that binds an edge from b into a and

@@ -11,6 +11,7 @@ import (
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/textsafe"
 )
 
@@ -99,9 +100,14 @@ func (s *Server) handlePromptPreCommit(ctx context.Context, req mcp.GetPromptReq
 		return promptResult("Pre-commit review: no symbols affected", b.String()), nil
 	}
 
-	symbolIDs := make([]string, len(diff.ChangedSymbols))
-	for i, cs := range diff.ChangedSymbols {
-		symbolIDs[i] = cs.ID
+	symbolIDs := make([]string, 0, len(diff.ChangedSymbols))
+	for _, cs := range diff.ChangedSymbols {
+		if !reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
+			symbolIDs = append(symbolIDs, cs.ID)
+		}
+	}
+	if len(symbolIDs) == 0 {
+		return promptResult("Pre-commit review: unscored", "Only local bindings changed; select the enclosing declarations to assess impact."), nil
 	}
 	impact := s.analyzeImpactLazy(ctx, symbolIDs)
 
@@ -266,13 +272,20 @@ func (s *Server) handlePromptSafeToChange(ctx context.Context, req mcp.GetPrompt
 
 	// A symbol outside the session's workspace is treated as not found
 	// — the prompt must not reveal cross-workspace symbols.
-	var validIDs, notFound []string
+	var validIDs, notFound, bindings []string
 	for _, id := range ids {
-		if n := s.engineFor(ctx).GetSymbol(id); n != nil && s.nodeInSessionScope(ctx, n) {
-			validIDs = append(validIDs, id)
-		} else {
+		n := s.engineFor(ctx).GetSymbol(id)
+		switch {
+		case n == nil || !s.nodeInSessionScope(ctx, n):
 			notFound = append(notFound, id)
+		case reach.IsImpactBinding(n.Kind):
+			bindings = append(bindings, id)
+		default:
+			validIDs = append(validIDs, id)
 		}
+	}
+	if len(bindings) != 0 {
+		return promptError(bindingImpactMessage(bindings)), nil
 	}
 
 	var b strings.Builder

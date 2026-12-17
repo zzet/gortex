@@ -1,10 +1,14 @@
 package analysis
 
 import (
+	"context"
 	"sort"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/reach"
 )
 
 // fanInGraph builds a hub symbol with `callers` inbound call edges plus a
@@ -164,6 +168,167 @@ func TestScorePRRisk_UncoveredCounted(t *testing.T) {
 	if res.UncoveredSymbols != 1 {
 		t.Fatalf("expected exactly 1 uncovered symbol, got %d", res.UncoveredSymbols)
 	}
+}
+
+func TestStructuralImpactIDsRetainUnknownAndNonCacheableSymbols(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "one", Kind: graph.KindParam})
+	g.AddNode(&graph.Node{ID: "two", Kind: graph.KindLocal})
+	g.AddNode(&graph.Node{ID: "module", Kind: graph.KindFile})
+	ids := []string{"one", "module", "gone#local:x", "two", "", "module", "gone#local:x"}
+	got, err := StructuralImpactIDs(t.Context(), g, ids)
+	require.NoError(t, err)
+	require.Equal(t, []string{"module", "gone#local:x"}, got)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = StructuralImpactIDs(ctx, g, ids)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestPRRisk_StructuralAxesIgnoreBindingsAndReturnedHelpers(t *testing.T) {
+	// Keep the declaration, call chain and covering test fixed. The same
+	// direct consumer calls and references Seed, and also exercises it.
+	g := graph.New()
+	node := func(id string, kind graph.NodeKind) {
+		g.AddNode(&graph.Node{ID: id, Name: id, Kind: kind, FilePath: "work.go"})
+	}
+	edge := func(from, to string, kind graph.EdgeKind) {
+		g.AddEdge(&graph.Edge{From: from, To: to, Kind: kind, Confidence: 1})
+	}
+	for _, id := range []string{"Seed", "Caller", "Middle", "Outer"} {
+		node(id, graph.KindFunction)
+	}
+	edge("Caller", "Seed", graph.EdgeCalls)
+	edge("Caller", "Seed", graph.EdgeReferences)
+	edge("Caller", "Seed", graph.EdgeTests)
+	edge("Middle", "Caller", graph.EdgeCalls)
+	edge("Outer", "Middle", graph.EdgeCalls)
+	in := PRRiskInput{SymbolIDs: []string{"Seed"}, NodeToComm: map[string]string{"Seed": "core"}}
+	want := ScorePRRisk(g, in)
+	require.False(t, want.Incomplete)
+	require.Equal(t, 3, want.TotalAffected)
+	for axis, expected := range map[string]float64{"flow": 25, "callers": 11.11, "community": 25, "coverage": 0, "security": 0} {
+		f, ok := factorByAxis(want.Factors, axis)
+		require.True(t, ok)
+		require.Equal(t, expected, f.Score, axis)
+	}
+	for i := range 40 {
+		id := "v" + itoaTest(i)
+		if i < 28 {
+			node(id, graph.KindLocal)
+			edge(id, "Seed", graph.EdgeMemberOf)
+			edge(id, "Seed", graph.EdgeReferences)
+		} else {
+			node(id, graph.KindParam)
+			edge(id, "Seed", graph.EdgeParamOf)
+			edge(id, "Seed", graph.EdgeCalls)
+		}
+		in.NodeToComm[id] = id
+		in.SymbolIDs = append(in.SymbolIDs, id)
+	}
+	in.SymbolIDs = append(in.SymbolIDs, "Seed", "v2")
+	for _, id := range []string{"Producer", "Other"} {
+		node(id, graph.KindFunction)
+		edge(id, "Seed", graph.EdgeValueFlow)
+		for i := range 12 {
+			caller := id + itoaTest(i)
+			node(caller, graph.KindFunction)
+			edge(caller, id, graph.EdgeCalls)
+			edge(caller, "v2", graph.EdgeReferences)
+		}
+	}
+	require.Equal(t, want, ScorePRRisk(g, in))
+	reach.BuildIndex(g)
+	require.Equal(t, want, ScorePRRisk(g, in))
+	fan, err := ImpactFanIn(t.Context(), g, []string{"Seed"})
+	require.NoError(t, err)
+	require.Equal(t, 1, fan["Seed"])
+}
+
+func TestPRRisk_StructuralFloorOnlyRaisesFlow(t *testing.T) {
+	g := fanInGraph(t, "Seed", "work.go", 10)
+	result := ScorePRRisk(g, PRRiskInput{SymbolIDs: []string{"Seed"}})
+	flow, ok := factorByAxis(result.Factors, "flow")
+	require.True(t, ok)
+	require.Equal(t, 80.0, flow.Score, "critical structural threshold")
+	require.Equal(t, RiskMedium, result.Risk, "the weighted PR score is not itself floored by structural risk")
+}
+
+func TestPRRisk_BindingSecurityAndReceipt(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "binding", Kind: graph.KindLocal, Name: "token", FilePath: "work.go"})
+	g.AddNode(&graph.Node{ID: "arg", Kind: graph.KindParam, Name: "size", FilePath: "work.go"})
+	g.AddNode(&graph.Node{ID: "caller", Kind: graph.KindFunction, Name: "Read", FilePath: "work.go"})
+	g.AddEdge(&graph.Edge{From: "caller", To: "binding", Kind: graph.EdgeCalls})
+	g.AddEdge(&graph.Edge{From: "caller", To: "arg", Kind: graph.EdgeReferences})
+
+	for _, tt := range []struct {
+		name     string
+		in       PRRiskInput
+		wantHits []string
+	}{
+		{"neutral", PRRiskInput{SymbolIDs: []string{"arg"}}, nil},
+		{"name", PRRiskInput{SymbolIDs: []string{"binding"}}, []string{"token"}},
+		{"path", PRRiskInput{SymbolIDs: []string{"arg"}, ChangedFiles: []string{"auth/check.go"}}, []string{"auth"}},
+		{"not in base", PRRiskInput{ChangedSymbols: []ChangedSymbol{
+			{ID: "new", Kind: string(graph.KindLocal), Name: "token"},
+		}, SymbolIDs: []string{"new"}}, []string{"token"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.in.NodeToComm = map[string]string{"binding": "aux", "arg": "params", "new": "added"}
+			result := ScorePRRisk(g, tt.in)
+			require.True(t, result.Incomplete)
+			require.Equal(t, tt.wantHits, result.SecurityHits)
+			for _, f := range result.Factors {
+				if f.Axis != "security" {
+					require.Zero(t, f.Score, f.Axis)
+					require.Contains(t, f.Reason, "not assessed")
+				}
+			}
+			rec := BuildReviewReceipt(result, "SUCCESS", false, true)
+			require.Zero(t, rec.AffectedCount)
+			require.Zero(t, rec.UncoveredCount)
+			require.Zero(t, rec.CommunitySpan)
+			if len(tt.wantHits) != 0 {
+				require.Equal(t, RiskHigh, rec.RiskTier)
+				require.True(t, rec.SecurityFlagged)
+				require.Equal(t, "review-security", rec.NextSafeAction)
+			} else {
+				require.False(t, rec.SecurityFlagged)
+				require.Equal(t, "review-impact", rec.NextSafeAction)
+			}
+		})
+	}
+	// The independently flagged binding does not outrank a real coverage gap.
+	res := ScorePRRisk(g, PRRiskInput{SymbolIDs: []string{"caller", "binding"}})
+	require.Equal(t, 1, res.UncoveredSymbols)
+	require.Equal(t, "add-tests", BuildReviewReceipt(res, "", false, false).NextSafeAction)
+}
+
+func TestPRRisk_UnknownSeedPreservesEvidenceAndUncertainty(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "caller", Kind: graph.KindFunction, Name: "Read", FilePath: "work.go"})
+	g.AddEdge(&graph.Edge{From: "caller", To: "gone", Kind: graph.EdgeReferences, Confidence: 1})
+	result := ScorePRRisk(g, PRRiskInput{SymbolIDs: []string{"gone", "gone"}})
+	require.True(t, result.Incomplete)
+	require.Equal(t, 1, result.TotalAffected)
+	callers, ok := factorByAxis(result.Factors, "callers")
+	require.True(t, ok)
+	require.Equal(t, 11.11, callers.Score)
+	require.Equal(t, "review-impact", BuildReviewReceipt(result, "", false, false).NextSafeAction)
+}
+
+func TestPRRisk_CancelledCoverageDoesNotInventMissingTests(t *testing.T) {
+	g := graph.New()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	result := ScorePRRiskContext(ctx, g, PRRiskInput{ChangedSymbols: []ChangedSymbol{
+		{ID: "target", Name: "VerifyToken", Kind: string(graph.KindFunction)},
+	}})
+	require.True(t, result.Incomplete)
+	require.Zero(t, result.UncoveredSymbols)
+	require.Equal(t, "review-security", BuildReviewReceipt(result, "", false, false).NextSafeAction)
 }
 
 func TestSecurityKeywordHits(t *testing.T) {

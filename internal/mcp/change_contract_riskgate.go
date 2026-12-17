@@ -9,6 +9,7 @@ import (
 
 	mcp "github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/persistence"
 )
@@ -63,19 +64,16 @@ func riskGateCallerThreshold() int {
 }
 
 // riskGatedSymbols returns the changed symbols that require an ack.
-func (s *Server) riskGatedSymbols(ctx context.Context, p *prediction) []*graph.Node {
+func (s *Server) riskGatedSymbols(ctx context.Context, p *prediction) ([]*graph.Node, error) {
 	if p == nil || len(p.nodes) == 0 {
-		return nil
+		return nil, nil
 	}
-	fanIn, _ := computeFanInOut(s.readerFor(ctx), p.nodes)
-	ids := make([]string, 0, len(p.nodes))
-	for _, node := range p.nodes {
-		if node != nil {
-			ids = append(ids, node.ID)
-		}
+	fanIn, err := analysis.ImpactFanIn(ctx, s.readerFor(ctx), p.impactIDs)
+	if err != nil {
+		return nil, err
 	}
-	pageRank := make(map[string]float64, len(ids))
-	if metrics, err := s.analysisNodeMetricsBatched(ids); err == nil {
+	pageRank := make(map[string]float64, len(p.impactIDs))
+	if metrics, err := s.analysisNodeMetricsBatched(p.impactIDs); err == nil {
 		for _, metric := range metrics {
 			pageRank[metric.NodeID] = metric.PageRank
 		}
@@ -94,7 +92,7 @@ func (s *Server) riskGatedSymbols(ctx context.Context, p *prediction) []*graph.N
 			out = append(out, node)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // hasFreshAck reports whether a non-expired risk-ack memory exists for a symbol.
@@ -134,8 +132,12 @@ func (s *Server) recordRiskAck(id, author string, risk changeRisk) (string, erro
 // riskGateReasons checks each gated symbol for a fresh ack and returns refuse
 // reasons for those lacking one.
 func (s *Server) riskGateReasons(ctx context.Context, p *prediction, risk changeRisk) []changeReason {
+	gated, err := s.riskGatedSymbols(ctx, p)
+	if err != nil {
+		return []changeReason{{Family: "risk_gate", Severity: "error", Message: "Cannot determine caller fan-in for the risk gate: " + err.Error()}}
+	}
 	var reasons []changeReason
-	for _, n := range s.riskGatedSymbols(ctx, p) {
+	for _, n := range gated {
 		if s.hasFreshAck(n.ID) {
 			reasons = append(reasons, changeReason{
 				Family:     "risk_gate",

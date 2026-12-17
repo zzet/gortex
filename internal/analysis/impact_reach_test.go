@@ -1,84 +1,103 @@
 package analysis
 
 import (
+	"context"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/reach"
 )
 
-// TestAnalyzeImpact_FastPathMatchesLiveWalk asserts the precomputed
-// reach index produces the same per-depth ID set as the live BFS on
-// every seed in the fixture graph — the contract that lets
-// AnalyzeImpact switch implementations transparently.
-func TestAnalyzeImpact_FastPathMatchesLiveWalk(t *testing.T) {
-	g := buildTestGraph()
-
-	seeds := []string{
-		"auth.go::ValidateToken",
-		"auth.go::ParseClaims",
-		"db.go::QueryUser",
-		"handler.go::HandleLogin",
-	}
-	for _, seed := range seeds {
-		t.Run(seed, func(t *testing.T) {
-			// Live walk first — no index built yet.
-			reach.ClearIndex(g)
-			live := AnalyzeImpact(g, []string{seed}, nil, nil)
-
-			// Fast path — rebuild the index and call again.
-			reach.BuildIndex(g)
-			fast := AnalyzeImpact(g, []string{seed}, nil, nil)
-
-			for d := 1; d <= 3; d++ {
-				if a, b := idSet(live.ByDepth[d]), idSet(fast.ByDepth[d]); !setsEqual(a, b) {
-					t.Errorf("depth=%d ID set mismatch\n  live: %v\n  fast: %v", d, a, b)
+// A missing stamp on an indexable symbol exercises lazy reach, not live
+// traversal. Each path gets its own graph, and only the published one has
+// persistent records.
+func impactTestReader(t *testing.T, path string, g *graph.Graph, seeds []string) graph.Reader {
+	t.Helper()
+	switch path {
+	case "live":
+		return liveImpactReader{g}
+	case "lazy":
+		t.Cleanup(func() {
+			for _, id := range seeds {
+				if _, stamped := g.GetNode(id).Meta[reach.MetaReachBuild]; stamped {
+					t.Errorf("lazy lookup persisted %q", id)
 				}
 			}
-			if live.TotalAffected != fast.TotalAffected {
-				t.Errorf("TotalAffected mismatch live=%d fast=%d", live.TotalAffected, fast.TotalAffected)
-			}
-			if live.Risk != fast.Risk {
-				t.Errorf("Risk mismatch live=%s fast=%s", live.Risk, fast.Risk)
-			}
 		})
+	case "published":
+		reach.BuildIndex(g)
+		for _, id := range seeds {
+			_, _, _, hit, truncated := reach.LookupCached(g, id)
+			require.True(t, hit, "missing record for %s", id)
+			require.False(t, truncated)
+		}
+	case "filtered":
+		return &hidingImpactReader{Reader: g, store: g}
+	case "sqlite":
+		store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "impact.db"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+		store.AddBatch(g.AllNodes(), g.AllEdges())
+		return store
+	default:
+		t.Fatalf("unknown path %q", path)
 	}
+	return g
 }
 
-// TestAnalyzeImpact_FastPathMultipleSeeds asserts the precomputed
-// path correctly unions reach across multiple seeds and excludes
-// seed IDs / lower-tier IDs from higher tiers — matching the live
-// walk's BFS-visited semantics.
-func TestAnalyzeImpact_FastPathMultipleSeeds(t *testing.T) {
-	g := buildTestGraph()
-	reach.BuildIndex(g)
-
-	seeds := []string{"auth.go::ValidateToken", "db.go::QueryUser"}
-	live := AnalyzeImpact(g, seeds, nil, nil)
-
-	reach.BuildIndex(g)
-	fast := AnalyzeImpact(g, seeds, nil, nil)
-
-	for d := 1; d <= 3; d++ {
-		if a, b := idSet(live.ByDepth[d]), idSet(fast.ByDepth[d]); !setsEqual(a, b) {
-			t.Errorf("multi-seed depth=%d mismatch\n  live: %v\n  fast: %v", d, a, b)
+func TestAnalyzeImpact_FastPathMatchesLiveWalk(t *testing.T) {
+	for seed, direct := range map[string][]string{
+		"auth.go::ValidateToken":  {"handler.go::HandleLogin", "handler.go::HandleLogout"},
+		"auth.go::ParseClaims":    {"auth.go::ValidateToken"},
+		"db.go::QueryUser":        {"handler.go::HandleLogin"},
+		"handler.go::HandleLogin": {"main.go::main"},
+	} {
+		for _, path := range []string{"live", "lazy", "published"} {
+			t.Run(seed+"/"+path, func(t *testing.T) {
+				seeds := []string{seed}
+				got := AnalyzeImpact(impactTestReader(t, path, buildTestGraph(), seeds), seeds, nil, nil)
+				require.Equal(t, direct, idSet(got.ByDepth[1]))
+				// The fixture's confidence-zero calls are direct evidence only.
+				require.Equal(t, len(direct), got.TotalAffected)
+				require.Equal(t, assessRisk(len(direct), 0), got.Risk)
+				require.False(t, got.LowerBound)
+				require.False(t, got.Truncated)
+				for _, e := range got.ByDepth[1] {
+					require.Zero(t, e.EdgeConfidence)
+					require.Equal(t, "INFERRED", e.ConfidenceLabel)
+				}
+			})
 		}
 	}
 }
 
-// TestAnalyzeImpact_FastPathFallback asserts that when one of the
-// seeds lacks a reach stamp, AnalyzeImpact falls back to the live
-// walk and still returns correct results.
+func TestAnalyzeImpact_FastPathMultipleSeeds(t *testing.T) {
+	const validate, query = "auth.go::ValidateToken", "db.go::QueryUser"
+	for _, path := range []string{"live", "lazy", "published"} {
+		t.Run(path, func(t *testing.T) {
+			seeds := []string{validate, query}
+			got := AnalyzeImpact(impactTestReader(t, path, buildTestGraph(), seeds), seeds, nil, nil)
+			require.Equal(t, []string{"handler.go::HandleLogin", "handler.go::HandleLogout"}, idSet(got.ByDepth[1]))
+			require.Equal(t, 2, got.TotalAffected)
+			require.Equal(t, RiskMedium, got.Risk)
+			require.False(t, got.LowerBound)
+		})
+	}
+}
+
+// A closure is not indexable, so this miss really does require live walking.
 func TestAnalyzeImpact_FastPathFallback(t *testing.T) {
 	g := buildTestGraph()
 	reach.BuildIndex(g)
 
-	// Add a brand-new symbol without rebuilding the index.
 	g.AddNode(&graph.Node{
-		ID: "new.go::Fresh", Kind: graph.KindFunction, Name: "Fresh",
+		ID: "new.go::Fresh", Kind: graph.KindClosure, Name: "Fresh",
 		FilePath: "new.go",
 	})
 	g.AddEdge(&graph.Edge{
@@ -86,21 +105,9 @@ func TestAnalyzeImpact_FastPathFallback(t *testing.T) {
 		Kind: graph.EdgeCalls, Confidence: 1,
 	})
 
-	// The new seed has no reach_build stamp — fallback should kick in
-	// and the live walk should find ValidateToken at d1.
 	result := AnalyzeImpact(g, []string{"new.go::Fresh"}, nil, nil)
-	if len(result.ByDepth[1]) == 0 {
-		t.Fatalf("fallback must reach ValidateToken at d1; got %v", result.ByDepth)
-	}
-	foundValidate := false
-	for _, e := range result.ByDepth[1] {
-		if e.ID == "auth.go::ValidateToken" {
-			foundValidate = true
-		}
-	}
-	if !foundValidate {
-		t.Errorf("expected ValidateToken in d1; got %v", result.ByDepth[1])
-	}
+	require.Equal(t, []string{"auth.go::ValidateToken"}, idSet(result.ByDepth[1]))
+	require.False(t, result.LowerBound)
 }
 
 // TestAnalyzeImpact_ReachKeysPersistAcrossLookups asserts that the
@@ -118,7 +125,7 @@ func TestAnalyzeImpact_ReachKeysPersistAcrossLookups(t *testing.T) {
 		t.Errorf("AnalyzeImpact must not bump the reach generation counter")
 	}
 	// Stamps must still be present.
-	if _, _, _, hit := reach.Lookup(g, "auth.go::ValidateToken"); !hit {
+	if _, _, _, hit, _ := reach.LookupCached(g, "auth.go::ValidateToken"); !hit {
 		t.Error("reach stamps must persist across repeated AnalyzeImpact calls")
 	}
 }
@@ -133,6 +140,7 @@ func TestAnalyzeImpact_IncompleteReachRecordNeverLooksSafe(t *testing.T) {
 	g := newFanInChain(18)
 	const seed = "sink"
 
+	reach.BuildIndex(g)
 	first := AnalyzeImpact(g, []string{seed}, nil, nil)
 	if first.TotalAffected != 18 || first.Risk == RiskLow {
 		t.Fatalf("fixture must establish a non-trivial impact; got risk=%s affected=%d", first.Risk, first.TotalAffected)
@@ -152,8 +160,11 @@ func TestAnalyzeImpact_IncompleteReachRecordNeverLooksSafe(t *testing.T) {
 	}
 	// This was the unsafe publication order: the current generation was
 	// visible while reach_d1/d2/d3 had not been written yet.
-	partial.Meta[reach.MetaReachBuild] = reach.BuildCounter()
+	partial.Meta[reach.MetaReachBuild] = n.Meta[reach.MetaReachBuild]
+	partial.Meta[reach.MetaReachEpoch] = n.Meta[reach.MetaReachEpoch]
 	g.AddNode(&partial)
+	_, _, _, hit, _ := reach.LookupCached(g, seed)
+	require.False(t, hit, "a missing completion marker must invalidate the record")
 
 	second := AnalyzeImpact(g, []string{seed}, nil, nil)
 	if second.TotalAffected != first.TotalAffected || second.Risk != first.Risk {
@@ -192,10 +203,8 @@ func setsEqual(a, b []string) bool {
 // The absolute ceiling is deliberately loose enough for noisy CI runners
 // (where wall-time can be 10x slower than a developer laptop) but catches a
 // regression that makes either path non-interactive. The relative ratio is
-// logged as a diagnostic, not gated: stripReachIndex makes only the first
-// iteration cold because Lookup immediately rebuilds its lazy cache, so the
-// two long loops mostly measure identical indexed work and GC/scheduler noise
-// can swing their ratio substantially.
+// logged as a diagnostic, not gated: the live candidate window is smaller
+// than the number of callers in a published record.
 func TestAnalyzeImpact_FastPathSubMillisecond(t *testing.T) {
 	if testing.Short() {
 		t.Skip("perf gate skipped under -short")
@@ -219,7 +228,7 @@ func TestAnalyzeImpact_FastPathSubMillisecond(t *testing.T) {
 
 	// Fast path (uses the reach index).
 	startFast := time.Now()
-	for i := 0; i < iters; i++ {
+	for i := range iters {
 		r := AnalyzeImpact(g, []string{seed}, nil, nil)
 		if r.TotalAffected == 0 {
 			t.Fatalf("expected fan-in fixture to surface callers; iter=%d", i)
@@ -227,32 +236,17 @@ func TestAnalyzeImpact_FastPathSubMillisecond(t *testing.T) {
 	}
 	avgFast := time.Since(startFast) / iters
 
-	// Live walk on the same graph — drops the reach index temporarily
-	// to force the fallback path. We restore it afterwards so any
-	// subsequent test in this package sees a hot index.
-	stripReachIndex(g)
+	live := liveImpactReader{newFanInChain(1000)}
 	startLive := time.Now()
-	for i := 0; i < iters; i++ {
-		r := AnalyzeImpact(g, []string{seed}, nil, nil)
+	for i := range iters {
+		r := AnalyzeImpact(live, []string{seed}, nil, nil)
 		if r.TotalAffected == 0 {
 			t.Fatalf("live walk failed to surface callers; iter=%d", i)
 		}
 	}
 	avgLive := time.Since(startLive) / iters
-	reach.BuildIndex(g)
 
 	const absoluteCeiling = 15 * time.Millisecond
-	// The reach live walk (compute) now batches its whole-BFS-level
-	// edge + node fetches into GetInEdgesByNodeIDs / GetNodesByIDs
-	// instead of issuing one GetInEdges + one GetNode per node. On the
-	// in-memory backend those batched reads are nearly as cheap as the
-	// precomputed fast path (both are then dominated by the identical
-	// per-entry GetNode rendering in fillImpactFromReach), so the old
-	// ~1.8x relative speedup no longer holds here — it collapses to
-	// ~1.0x. The precompute's large win is now realised on disk
-	// backends (SQLite), where each per-node query the batching
-	// eliminates is a disk round-trip, not a map read.
-	//
 	speedup := float64(avgLive) / float64(avgFast)
 	t.Logf("AnalyzeImpact on 1000-caller fan-in: fast=%v live=%v speedup=%.2fx (over %d iters)",
 		avgFast, avgLive, speedup, iters)
@@ -262,23 +256,6 @@ func TestAnalyzeImpact_FastPathSubMillisecond(t *testing.T) {
 	}
 	if avgLive > absoluteCeiling {
 		t.Errorf("live-walk AnalyzeImpact too slow: avg=%v (absolute ceiling=%v)", avgLive, absoluteCeiling)
-	}
-}
-
-// stripReachIndex removes every Meta key BuildIndex stamps so the
-// next AnalyzeImpact call must take the live-walk fallback. Used by
-// the perf gate to measure both paths on the same fixture without
-// re-importing meta key names.
-func stripReachIndex(g *graph.Graph) {
-	for _, n := range g.AllNodes() {
-		if n == nil || n.Meta == nil {
-			continue
-		}
-		for k := range n.Meta {
-			if len(k) >= len("reach_") && k[:6] == "reach_" {
-				delete(n.Meta, k)
-			}
-		}
 	}
 }
 
@@ -295,51 +272,85 @@ func newFanInChain(n int) *graph.Graph {
 	return g
 }
 
-// BenchmarkAnalyzeImpact_FastPath measures fast-path latency on a
-// fan-in of 1000 callers; useful as a perf baseline before
-// optimising or rewriting the reach lookup.
-func BenchmarkAnalyzeImpact_FastPath(b *testing.B) {
-	g := newFanInChain(1000)
-	reach.BuildIndex(g)
-	b.ResetTimer()
-	for b.Loop() {
-		AnalyzeImpact(g, []string{"sink"}, nil, nil)
-	}
+type measuredImpactGraph struct {
+	*graph.Graph
+	scanned, returned, batches               int
+	dispatchRows, dispatchBatches, cancelled int
 }
 
-// BenchmarkAnalyzeImpact_LiveWalk measures the legacy live-walk path
-// on the same fixture; comparing the two benchmarks shows the speedup.
-func BenchmarkAnalyzeImpact_LiveWalk(b *testing.B) {
-	g := newFanInChain(1000)
-	reach.ClearIndex(g)
-	b.ResetTimer()
-	for b.Loop() {
-		AnalyzeImpact(g, []string{"sink"}, nil, nil)
+func (g *measuredImpactGraph) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	batch, err := graph.ReadImpactEdges(ctx, g.Graph, ids, q)
+	if ctx.Err() != nil {
+		g.cancelled++
+	}
+	if q.Outgoing && q.Accept != nil && q.Accept(graph.EdgeImplements) {
+		g.dispatchRows += batch.Scanned
+		g.dispatchBatches++
+	} else {
+		g.scanned += batch.Scanned
+		g.batches++
+		for _, rows := range batch.Rows {
+			g.returned += len(rows)
+		}
+	}
+	return batch, err
+}
+
+func BenchmarkAnalyzeImpact_FastPath(b *testing.B) { benchmarkImpactPath(b, "published") }
+func BenchmarkAnalyzeImpact_Lazy(b *testing.B)     { benchmarkImpactPath(b, "lazy") }
+func BenchmarkAnalyzeImpact_LiveWalk(b *testing.B) { benchmarkImpactPath(b, "live") }
+
+func benchmarkImpactPath(b *testing.B, path string) {
+	for _, fixture := range []string{"hub", "noisy_leaf"} {
+		b.Run(fixture, func(b *testing.B) {
+			var g *graph.Graph
+			if fixture == "hub" {
+				g = newFanInChain(1000)
+			} else {
+				g = newFanInChain(0)
+				addImpactNoise(g, "sink")
+			}
+			measured := &measuredImpactGraph{Graph: g}
+			var r graph.Reader = measured
+			switch path {
+			case "published":
+				reach.BuildIndex(g)
+				_, _, _, hit, truncated := reach.LookupCached(g, "sink")
+				if !hit || truncated {
+					b.Fatal("published record unavailable")
+				}
+			case "live":
+				r = liveImpactReader{measured}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				AnalyzeImpact(r, []string{"sink"}, nil, nil)
+			}
+			if path == "published" && measured.batches > 0 {
+				b.Fatal("hot lookup repeated traversal")
+			}
+			b.ReportMetric(float64(measured.scanned)/float64(b.N), "raw_rows/op")
+			b.ReportMetric(float64(measured.returned)/float64(b.N), "candidates/op")
+			b.ReportMetric(float64(measured.batches)/float64(b.N), "batches/op")
+			b.ReportMetric(float64(measured.dispatchRows)/float64(b.N), "dispatch_rows/op")
+			b.ReportMetric(float64(measured.dispatchBatches)/float64(b.N), "dispatch_batches/op")
+			b.ReportMetric(float64(measured.cancelled)/float64(b.N), "canceled/op")
+		})
 	}
 }
 
 func TestAnalyzeImpactCountsInlineRustTest(t *testing.T) {
-	g := graph.New()
 	const seed = "repro/src/lib.rs::Store.load"
 	const test = "repro/src/checks.rs::inline_load"
-	g.AddNode(&graph.Node{ID: seed, Kind: graph.KindMethod, Name: "load", FilePath: "repro/src/lib.rs", Language: "rust"})
-	g.AddNode(&graph.Node{ID: test, Kind: graph.KindFunction, Name: "inline_load", FilePath: "repro/src/checks.rs", Language: "rust", Meta: map[string]any{"is_test": true}})
-	g.AddEdge(&graph.Edge{From: test, To: seed, Kind: graph.EdgeCalls, Confidence: 1})
-
-	t.Run("live", func(t *testing.T) {
-		got := AnalyzeImpact(g, []string{seed}, nil, nil)
-		if !setsEqual(got.TestFiles, []string{"repro/src/checks.rs"}) {
-			t.Fatalf("test files = %v", got.TestFiles)
-		}
-	})
-	t.Run("cached", func(t *testing.T) {
-		reach.BuildIndex(g)
-		result := &ImpactResult{ByDepth: make(map[int][]ImpactEntry)}
-		if !fillImpactFromReach(t.Context(), g, result, []string{seed}) {
-			t.Fatal("expected cached reachability")
-		}
-		if !setsEqual(result.TestFiles, []string{"repro/src/checks.rs"}) {
-			t.Fatalf("test files = %v", result.TestFiles)
-		}
-	})
+	for _, path := range []string{"live", "lazy", "published"} {
+		t.Run(path, func(t *testing.T) {
+			g := graph.New()
+			g.AddNode(&graph.Node{ID: seed, Kind: graph.KindMethod, Name: "load", FilePath: "repro/src/lib.rs", Language: "rust"})
+			g.AddNode(&graph.Node{ID: test, Kind: graph.KindFunction, Name: "inline_load", FilePath: "repro/src/checks.rs", Language: "rust", Meta: map[string]any{"is_test": true}})
+			g.AddEdge(&graph.Edge{From: test, To: seed, Kind: graph.EdgeCalls, Confidence: 1})
+			seeds := []string{seed}
+			got := AnalyzeImpact(impactTestReader(t, path, g, seeds), seeds, nil, nil)
+			require.Equal(t, []string{"repro/src/checks.rs"}, got.TestFiles)
+		})
+	}
 }

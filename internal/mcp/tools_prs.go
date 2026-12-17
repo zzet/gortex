@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -351,6 +352,26 @@ func (s *Server) handleGetPRImpact(ctx context.Context, req mcp.CallToolRequest)
 	return s.respondJSONOrTOON(ctx, req, payload)
 }
 
+// scorePRFiles joins once and keeps the raw nodes for inventory. All other
+// consumers use the structural projections returned by the scorer.
+func (s *Server) scorePRFiles(ctx context.Context, repoPrefix string, files []string, communities *analysis.CommunityResult, blast bool) ([]string, []*graph.Node, analysis.PRRiskResult) {
+	changedFiles, nodes := s.changedSymbolsForFiles(ctx, repoPrefix, files)
+	changes := make([]analysis.ChangedSymbol, 0, len(nodes))
+	for _, n := range nodes {
+		changes = append(changes, analysis.ChangedSymbol{
+			ID: n.ID, Name: n.Name, Kind: string(n.Kind), FilePath: n.FilePath,
+		})
+	}
+	result := analysis.ScorePRRiskContext(ctx, s.readerFor(ctx), analysis.PRRiskInput{
+		ChangedSymbols: changes,
+		ChangedFiles:   changedFiles,
+		Communities:    communities,
+		Processes:      s.getProcesses(),
+		IncludeBlast:   blast,
+	})
+	return changedFiles, nodes, result
+}
+
 // prImpactForNumber builds the get_pr_impact payload for one PR from its
 // changed file set: file→symbol join, PR-risk score, and community / blast
 // grouping. receipt adds a privacy-safe review receipt projected from the
@@ -358,50 +379,24 @@ func (s *Server) handleGetPRImpact(ctx context.Context, req mcp.CallToolRequest)
 // repoPrefix anchors the file→symbol join in multi-repo mode (see
 // prJoinPrefix).
 func (s *Server) prImpactForNumber(ctx context.Context, number int, repoPrefix string, files []string, receipt, scrub bool) map[string]any {
-	changedFiles, changedSymbolNodes := s.changedSymbolsForFiles(ctx, repoPrefix, files)
-	symbolIDs := make([]string, 0, len(changedSymbolNodes))
-	for _, n := range changedSymbolNodes {
-		symbolIDs = append(symbolIDs, n.ID)
-	}
+	changedFiles, changedSymbolNodes, result := s.scorePRFiles(ctx, repoPrefix, files, s.getCommunities(), true)
+	sort.Strings(changedFiles)
 
-	communities := s.getCommunities()
-	var nodeToComm map[string]string
-	if communities != nil {
-		nodeToComm = communities.NodeToComm
-	}
-
-	result := analysis.ScorePRRisk(s.readerFor(ctx), analysis.PRRiskInput{
-		SymbolIDs:    symbolIDs,
-		ChangedFiles: changedFiles,
-		NodeToComm:   nodeToComm,
-		Communities:  communities,
-		Processes:    s.getProcesses(),
-	})
-
-	priorities := make([]map[string]any, 0, len(result.Factors))
-	for _, f := range result.Factors {
-		priorities = append(priorities, map[string]any{
-			"axis":   f.Axis,
-			"score":  f.Score,
-			"reason": f.Reason,
-		})
-	}
-
-	// Community grouping: the distinct communities the changed symbols span.
-	commSet := map[string]bool{}
-	for _, id := range symbolIDs {
-		if cid, ok := nodeToComm[id]; ok && cid != "" {
-			commSet[cid] = true
+	var blast map[string]any
+	if b := result.Blast; b != nil {
+		var testers map[string]*graph.Node
+		if len(b.TestIDs) > 0 {
+			var err error
+			testers, err = graph.GetNodesByIDsContext(ctx, s.readerFor(ctx), b.TestIDs)
+			if err != nil {
+				result.Incomplete = true
+			}
+		}
+		blast = formatBlastRadius(b.CallersByFile, maps.Values(testers))
+		if result.Incomplete {
+			blast["warning"] = "incomplete impact assessment; observed callers and tests may be partial"
 		}
 	}
-	commList := make([]string, 0, len(commSet))
-	for c := range commSet {
-		commList = append(commList, c)
-	}
-	sort.Strings(commList)
-
-	changedFilesOut := append([]string(nil), changedFiles...)
-	sort.Strings(changedFilesOut)
 
 	changedSymbolsOut := make([]map[string]any, 0, len(changedSymbolNodes))
 	for _, n := range changedSymbolNodes {
@@ -417,11 +412,12 @@ func (s *Server) prImpactForNumber(ctx context.Context, number int, repoPrefix s
 		"number":            number,
 		"risk":              string(result.Risk),
 		"score":             result.Score,
-		"review_priorities": priorities,
-		"changed_files":     changedFilesOut,
+		"review_priorities": prRiskPriorities(result),
+		"changed_files":     changedFiles,
 		"changed_symbols":   changedSymbolsOut,
-		"communities":       commList,
-		"blast":             s.buildBlastRadius(ctx, changedSymbolNodes),
+		"communities":       result.CommunityIDs,
+		"blast":             blast,
+		"incomplete":        result.Incomplete,
 	}
 
 	if receipt {
@@ -526,6 +522,7 @@ func (s *Server) handleTriagePRs(ctx context.Context, req mcp.CallToolRequest) (
 	}
 
 	joinPrefix := s.prJoinPrefix(ctx, repo)
+	communities := s.getCommunities()
 	ranked := make([]map[string]any, 0, len(prs))
 	for _, pr := range prs {
 		files, degraded, ferr := s.resolvePRFiles(ctx, repo, pr, filesByNumber)
@@ -535,13 +532,14 @@ func (s *Server) handleTriagePRs(ctx context.Context, req mcp.CallToolRequest) (
 		if ferr != nil {
 			return mcp.NewToolResultError(ferr.Error()), nil
 		}
-		impact := s.prImpactForNumber(ctx, pr.Number, joinPrefix, files, false, false)
+		_, _, impact := s.scorePRFiles(ctx, joinPrefix, files, communities, false)
 		ranked = append(ranked, map[string]any{
-			"number": pr.Number,
-			"title":  pr.Title,
-			"author": pr.Author,
-			"risk":   impact["risk"],
-			"score":  impact["score"],
+			"number":     pr.Number,
+			"title":      pr.Title,
+			"author":     pr.Author,
+			"risk":       string(impact.Risk),
+			"score":      impact.Score,
+			"incomplete": impact.Incomplete,
 		})
 	}
 

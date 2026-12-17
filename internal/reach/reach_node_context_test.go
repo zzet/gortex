@@ -64,6 +64,10 @@ type kindProjectionStore struct {
 	projected int
 }
 
+func (s *kindProjectionStore) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	return graph.ReadImpactEdges(ctx, s.Store, ids, q)
+}
+
 func (s *kindProjectionStore) GetNodeKindsByIDsContext(_ context.Context, ids []string) (map[string]graph.NodeKindRow, error) {
 	s.projected++
 	out := make(map[string]graph.NodeKindRow)
@@ -110,6 +114,10 @@ func TestComputeClassifiesReachedNodesFromTheKindProjection(t *testing.T) {
 
 type blockingContextNodesStore struct {
 	graph.Store
+}
+
+func (s *blockingContextNodesStore) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	return graph.ReadImpactEdges(ctx, s.Store, ids, q)
 }
 
 func (s *blockingContextNodesStore) GetNodesByIDsContext(ctx context.Context, _ []string) (map[string]*graph.Node, error) {

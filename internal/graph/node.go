@@ -507,6 +507,36 @@ type Node struct {
 	FetchedAt time.Time `json:"fetched_at,omitempty"`
 }
 
+// HasTypeParam recognizes generic parameters in both parser and decoded
+// metadata, including unconstrained parameters with no trait bounds.
+func (n *Node) HasTypeParam(name string) bool {
+	if name == "" {
+		return false
+	}
+	switch entries := n.Meta["type_params"].(type) {
+	case []map[string]string:
+		for _, entry := range entries {
+			if entry["name"] == name {
+				return true
+			}
+		}
+	case []any:
+		for _, raw := range entries {
+			switch entry := raw.(type) {
+			case map[string]any:
+				if entry["name"] == name {
+					return true
+				}
+			case map[string]string:
+				if entry["name"] == name {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // IsReExportNode reports whether n is a barrel re-export binding — a node
 // minted at an `export { X } from './mod'` site that forwards another module's
 // declaration under the exported (post-alias) name. Marked with

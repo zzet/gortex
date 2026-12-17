@@ -11,6 +11,7 @@ import (
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/astquery"
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // sampleDiff is a tiny unified diff with two added lines the relocation phase can
@@ -262,6 +263,35 @@ func TestRankFileRiskNormalizesRepoPrefix(t *testing.T) {
 	require.Equal(t, "app/a.go", rows[0].File)
 	require.Equal(t, string(analysis.RiskCritical), rows[0].Risk)
 	require.Equal(t, "app/b.go", rows[1].File)
+}
+
+func TestRankFileRiskExcludesBindingsFromDriversAndCoverage(t *testing.T) {
+	const file = "repo/app/run.go"
+	owner := analysis.ChangedSymbol{ID: "Run", Kind: string(graph.KindFunction), FilePath: file}
+	diff := &analysis.DiffResult{ChangedSymbols: []analysis.ChangedSymbol{owner}}
+	impact := map[string]*analysis.ImpactResult{
+		owner.ID: {Risk: analysis.RiskHigh, TotalAffected: 5, TestFiles: []string{"app/run_test.go"}},
+		"local":  {Risk: analysis.RiskCritical, TotalAffected: 42},
+	}
+	baseline := rankFileRisk(diff, impact, nil, "repo", true)
+	diff.ChangedSymbols = append(diff.ChangedSymbols,
+		analysis.ChangedSymbol{ID: "local", Kind: string(graph.KindLocal), FilePath: file},
+		analysis.ChangedSymbol{ID: "param", Kind: string(graph.KindParam), FilePath: file},
+		owner,
+		analysis.ChangedSymbol{ID: "other", Kind: string(graph.KindLocal), FilePath: "repo/app/other.go"},
+	)
+	rows := rankFileRisk(diff, impact, nil, "repo", true)
+	require.Len(t, rows, 2)
+	require.Equal(t, baseline[0], rows[0])
+	require.Equal(t, "HIGH", rows[0].Risk)
+	require.Equal(t, owner.ID, rows[0].RiskDriver.ID)
+	require.Equal(t, 1, rows[0].Symbols)
+	require.Zero(t, rows[0].Uncovered)
+	require.Equal(t, "app/other.go", rows[1].File)
+	require.Zero(t, rows[1].Symbols)
+	require.Zero(t, rows[1].Uncovered)
+	require.Nil(t, rows[1].RiskDriver)
+	require.Equal(t, VerdictReview, computeVerdict(nil, rows))
 }
 
 // TestRankFileRiskCoverageEvidence pins the per-file coverage rollup: the

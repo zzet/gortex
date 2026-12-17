@@ -1375,7 +1375,10 @@ func (r *selectiveLateDriftReader) readReviewFileVersions(ctx context.Context, k
 	return filtered, true
 }
 
-func (r *selectiveLateDriftReader) GetInEdgesByNodeIDsContext(ctx context.Context, ids []string, limit int) (map[string][]*graph.Edge, bool, error) {
+func (r *selectiveLateDriftReader) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	if q.Outgoing {
+		return graph.ReadImpactEdges(ctx, r.Reader, ids, q)
+	}
 	if r.onFirstImpact != nil {
 		r.firstImpactOnce.Do(r.onFirstImpact)
 	}
@@ -1385,27 +1388,15 @@ func (r *selectiveLateDriftReader) GetInEdgesByNodeIDsContext(ctx context.Contex
 		if r.stallOnRecomputeCall > 0 && rc >= r.stallOnRecomputeCall {
 			r.stalled.Store(true)
 			<-ctx.Done()
-			return nil, true, ctx.Err()
+			return graph.ImpactEdgeBatch{Truncated: true}, ctx.Err()
 		}
 	}
 	if r.stallAt > 0 && n >= r.stallAt {
 		r.stalled.Store(true)
 		<-ctx.Done()
-		return nil, true, ctx.Err()
+		return graph.ImpactEdgeBatch{Truncated: true}, ctx.Err()
 	}
-	all := r.GetInEdgesByNodeIDs(ids)
-	out := make(map[string][]*graph.Edge, len(all))
-	count := 0
-	for _, id := range ids {
-		for _, edge := range all[id] {
-			if count >= limit {
-				return out, true, nil
-			}
-			out[id] = append(out[id], edge)
-			count++
-		}
-	}
-	return out, false, nil
+	return graph.ReadImpactEdges(ctx, r.Reader, ids, q)
 }
 
 func TestPRReviewContextPreservesBlockOnPartialLateDrift(t *testing.T) {

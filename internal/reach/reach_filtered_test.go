@@ -90,6 +90,68 @@ func TestLookupFilteredContextNeverReadsAPublishedRecord(t *testing.T) {
 	}
 }
 
+func TestLookupFilteredContextRequiresVisibleTypeAndOwnership(t *testing.T) {
+	store := openSeedAndCaller(t)
+	store.AddBatch([]*graph.Node{
+		{ID: "T", Name: "T", Kind: graph.KindType, FilePath: "type.go"},
+		{ID: "arg", Name: "x", Kind: graph.KindParam, FilePath: "api.go"},
+	}, []*graph.Edge{
+		{From: "arg", To: "T", Kind: graph.EdgeTypedAs, Origin: graph.OriginLSPResolved, Confidence: .74,
+			FilePath: "api.go", Meta: map[string]any{"hide": "type"}},
+		{From: "arg", To: "seed", Kind: graph.EdgeParamOf, Confidence: 1,
+			FilePath: "ownership.go", Meta: map[string]any{"hide": "owner"}},
+	})
+	BuildIndex(store)
+	d1, d2, _, hit, truncated := LookupCached(store, "T")
+	if !hit || truncated || len(d1) != 1 || d1[0] != (Entry{ID: "seed", Conf: .74, Label: "INFERRED"}) || joinIDs(d2) != "caller" {
+		t.Fatalf("published signature: d1=%v d2=%v hit=%v truncated=%v", d1, d2, hit, truncated)
+	}
+
+	for _, hide := range []string{"type", "owner"} {
+		keep := func(rows map[string][]*graph.Edge) map[string][]*graph.Edge {
+			out := make(map[string][]*graph.Edge)
+			for id, edges := range rows {
+				for _, e := range edges {
+					if e.Meta["hide"] != hide {
+						out[id] = append(out[id], e)
+					}
+				}
+			}
+			return out
+		}
+		d1, d2, d3, hit, truncated := LookupFilteredContext(t.Context(), store, "T", keep)
+		if !hit || truncated || len(d1)+len(d2)+len(d3) != 0 {
+			t.Fatalf("hidden %s gave d1=%v d2=%v d3=%v hit=%v truncated=%v", hide, d1, d2, d3, hit, truncated)
+		}
+	}
+
+	// Only the ownership evidence is masked; the type edge remains visible.
+	layer := graph.NewOverlayLayer()
+	layer.MarkFile("ownership.go", true)
+	selected := graph.NewOverlaidView(store, layer)
+	d1, d2, d3, hit, truncated := LookupSelectedContext(t.Context(), store, "T", selected)
+	if !hit || truncated || len(d1)+len(d2)+len(d3) != 0 {
+		t.Fatalf("selected lookup exposed a base owner: %v %v %v hit=%v truncated=%v", d1, d2, d3, hit, truncated)
+	}
+}
+
+func TestBuildIndexImpactBindingsCannotDisplaceDependents(t *testing.T) {
+	g, ids := newCallChain(t, 2)
+	seed := ids[1]
+	for i := range 60 {
+		id := "binding-" + iToA(i)
+		g.AddNode(&graph.Node{ID: id, Name: "x", Kind: graph.KindLocal})
+		g.AddEdge(&graph.Edge{From: id, To: seed, Kind: graph.EdgeReferences, Confidence: 1})
+		g.AddEdge(&graph.Edge{From: "elsewhere", To: id, Kind: graph.EdgeCalls, Confidence: 1})
+	}
+	g.AddNode(&graph.Node{ID: "elsewhere", Name: "Elsewhere", Kind: graph.KindFunction})
+	BuildIndex(g)
+	d1, d2, d3, hit, truncated := LookupCached(g, seed)
+	if !hit || truncated || len(d1) != 1 || d1[0] != (Entry{ID: ids[0], Conf: 1, Label: "EXTRACTED"}) || len(d2)+len(d3) != 0 {
+		t.Fatalf("published binding or expanded it: %v %v %v hit=%v truncated=%v", d1, d2, d3, hit, truncated)
+	}
+}
+
 // The edge budget is charged for every row read, visible or not: hidden rows
 // that exhaust it end the traversal as a lower bound instead of letting it
 // read further.

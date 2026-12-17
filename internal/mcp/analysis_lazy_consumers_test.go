@@ -26,11 +26,14 @@ func TestNormalAnalysisConsumersDoNotMaterializeWholeGraphMaps(t *testing.T) {
 	}
 	prediction := &prediction{
 		changedIDs: []string{id},
+		impactIDs:  []string{id},
 		nodes:      server.nodesForIDs(context.Background(), []string{id}),
 		impact:     impact,
 	}
 	_ = server.scoreChangeRisk(prediction)
-	_ = server.riskGatedSymbols(context.Background(), prediction)
+	if _, err := server.riskGatedSymbols(context.Background(), prediction); err != nil {
+		t.Fatal(err)
+	}
 	assertNoMaterializedAnalysis(t, server)
 
 	node := store.GetNode(id)

@@ -19,6 +19,10 @@ type hidingImpactReader struct {
 	probes int
 }
 
+func (r *hidingImpactReader) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	return graph.ReadImpactEdges(ctx, r.Reader, ids, q)
+}
+
 func (r *hidingImpactReader) ImpactReachContext(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit, truncated bool) {
 	r.probes++
 	if r.miss {

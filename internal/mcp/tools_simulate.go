@@ -48,6 +48,7 @@ import (
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/lspuri"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/semantic/lsp"
 )
 
@@ -321,11 +322,34 @@ type simulationStep struct {
 	symbolsAdded       []string
 	symbolsRemoved     []string
 	symbolsRenamed     []map[string]string
+	bindings           map[string]changedSymbolRef
 	brokenCallers      []map[string]any
 	brokenImplementors []map[string]any
 	impact             map[string]any
 	testTargets        []string
 	summary            string
+}
+
+// Remember the kind before the speculative view goes away. An added binding
+// has no base node, just like an unknown ID that we must not silently drop.
+func (step *simulationStep) recordBinding(n *graph.Node) {
+	if step.bindings == nil {
+		step.bindings = make(map[string]changedSymbolRef)
+	}
+	step.bindings[n.ID] = refFromNode(n)
+}
+
+func (step *simulationStep) impactIDs(ids []string) []string {
+	if len(step.bindings) == 0 {
+		return ids
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if _, binding := step.bindings[id]; !binding {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // buildSimulation runs the full chain of edits and returns the
@@ -646,6 +670,11 @@ func (s *Server) fillStepImpact(ctx context.Context, step *simulationStep, layer
 			if _, ok := overlayByID[id]; ok {
 				continue // survived intact (same ID)
 			}
+			if reach.IsImpactBinding(n.Kind) {
+				step.recordBinding(n)
+				removedSet[id] = struct{}{}
+				continue
+			}
 			// Try to spot a rename: same (kind, signature) under a
 			// different name in overlay nodes for this file. Costs
 			// O(overlay) per missing-base node; bounded by file
@@ -712,10 +741,11 @@ func (s *Server) fillStepImpact(ctx context.Context, step *simulationStep, layer
 			if isRenameTarget {
 				continue
 			}
-			// Filter out structural noise: param / field / closure
-			// nodes generally aren't useful as "added" highlights.
-			if n.Kind == graph.KindParam || n.Kind == graph.KindField || n.Kind == graph.KindImport || n.Kind == graph.KindFile {
+			if n.Kind == graph.KindField || n.Kind == graph.KindImport || n.Kind == graph.KindFile {
 				continue
+			}
+			if reach.IsImpactBinding(n.Kind) {
+				step.recordBinding(n)
 			}
 			addedSet[id] = struct{}{}
 		}
@@ -761,7 +791,8 @@ func (s *Server) fillStepImpact(ctx context.Context, step *simulationStep, layer
 	// union of removed + renamed-from IDs because those are the
 	// most likely contract breakers; added IDs don't have a base
 	// dependency surface to walk.
-	seedIDs := append([]string{}, step.symbolsRemoved...)
+	seedIDs := step.impactIDs(step.symbolsRemoved)
+	seedIDs = slices.Clip(seedIDs)
 	for _, ren := range step.symbolsRenamed {
 		seedIDs = append(seedIDs, ren["from"])
 	}

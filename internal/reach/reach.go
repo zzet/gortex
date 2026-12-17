@@ -4,13 +4,12 @@
 // SafeToChange / PreCommit, diff_context) answer in O(seeds × reach)
 // map lookups instead of a live BFS.
 //
-// The package depends only on internal/graph; it is imported by the
-// indexer (build site) and the analysis package (consumer) so the
-// import graph stays acyclic — analysis already imports indexer in
-// its bench tests.
+// Both the indexer and analysis consume this package. The live walk and
+// reach records share the same admission policy and traversal.
 package reach
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -95,28 +94,24 @@ var reachMetaKeys = [...]string{
 	MetaReachBuild, MetaReachComplete, MetaReachEpoch, MetaReachTruncated,
 }
 
+// IsImpactBinding reports which implementation bindings neither count as
+// structural changes nor serve as intermediate dependents.
+func IsImpactBinding(k graph.NodeKind) bool { return graph.IsBindingKind(k) }
+
 // TierNode reports whether a node reached through an edge of kind via belongs
 // in an impact tier. File and import nodes are wiring and are walked through
 // without being listed, with one exception: a file reached by a `calls` edge
 // is a module-level caller (code at the top of a script or module), so it is
 // listed like any calling function. AnalyzeImpact applies the same rule.
 func TierNode(kind graph.NodeKind, via graph.EdgeKind) bool {
-	switch kind {
-	case graph.KindImport:
-		return false
-	case graph.KindFile:
-		return via == graph.EdgeCalls
-	}
-	return true
+	return !IsImpactBinding(kind) && kind != graph.KindImport &&
+		(kind != graph.KindFile || via == graph.EdgeCalls)
 }
 
-// ReachableEdge returns true when an edge participates in the impact
-// graph. Mirrors AnalyzeImpact's filter exactly so the precomputed
-// sets and the live walk agree on membership. Exported so the
-// AnalyzeImpact live-walk path can share the same filter and tests
-// can assert filter parity across the two code paths.
+// ReachableEdge excludes ownership and value movement before a row takes
+// a candidate slot, claims a representative, or extends the frontier.
 func ReachableEdge(k graph.EdgeKind) bool {
-	return k != graph.EdgeDefines && k != graph.EdgeMemberOf
+	return k != graph.EdgeDefines && k != graph.EdgeMemberOf && k != graph.EdgeParamOf && !graph.IsDataflowKind(k)
 }
 
 // ImpactSeedKind returns true for node kinds that are sensible impact
@@ -1182,222 +1177,34 @@ func writeRecord(meta map[string]any, build uint64, tiers [3]tier, truncated boo
 	meta[MetaReachComplete] = true
 }
 
-// compute walks incoming edges from seed up to depth 3 and returns
-// per-depth tiers carrying every ID encountered plus the
-// representative in-edge's confidence + label. Each ID appears in at
-// most one tier (BFS visited set is shared across depths). Edges are
-// filtered with ReachableEdge so the result matches AnalyzeImpact;
-// file / import nodes are walked through for fan-out but excluded
-// from the tier slices, except a file reached by a call (TierNode).
-//
-// A non-nil keep narrows each level's bounded read to the edges a caller's
-// reader shows; that read carries each edge's metadata so keep can inspect it.
-// The edge budget is charged for the rows read before keep runs, so a hidden
-// edge still bounds I/O and can only make the result a lower bound sooner.
-func compute(ctx context.Context, g graph.Store, seedID string, keep EdgeFilter) ([3]tier, bool) {
+// compute builds the parallel arrays only for publication, outside the
+// topology lock. Lazy lookups return the admitted entries directly.
+func compute(ctx context.Context, g graph.Reader, seedID string, keep EdgeFilter) ([3]tier, bool) {
+	entries, truncated := computeEntries(ctx, g, seedID, keep)
 	var result [3]tier
-	truncated := false
-	edgesRemaining := maxLookupEdges
-	visited := map[string]struct{}{seedID: {}}
-	// unlistedFiles holds files walked as wiring at an earlier depth. A call
-	// from one of them at a later depth still lists it there, as a
-	// module-level caller, without walking it again.
-	unlistedFiles := make(map[string]struct{})
-	current := []string{seedID}
-	for depth := 1; depth <= 3 && len(current) > 0; depth++ {
-		if ctx.Err() != nil || edgesRemaining <= 0 {
-			truncated = true
-			break
+	for i, rows := range entries {
+		if len(rows) == 0 {
+			continue
 		}
-		// Batch the whole BFS level's incoming-edge fetch into one
-		// backend round-trip. The per-node g.GetInEdges(id) form issued
-		// one query per node on disk backends — an
-		// O(reachable-nodes) query storm that turned a single
-		// AnalyzeImpact live walk into a multi-minute (timeout) call on
-		// a disk backend. GetInEdgesByNodeIDs collapses it to one query per depth.
-		inEdges, limited, err := getInEdgesBounded(ctx, g, current, edgesRemaining, keep != nil)
-		if err != nil {
-			truncated = true
-			break
+		t := &result[i]
+		t.IDs = make([]string, len(rows))
+		t.Conf = make([]float64, len(rows))
+		t.Labels = make([]string, len(rows))
+		for j, row := range rows {
+			t.IDs[j], t.Conf[j], t.Labels[j] = row.ID, row.Conf, row.Label
 		}
-		edgesRemaining -= edgeCount(inEdges)
-		if keep != nil {
-			inEdges = keep(inEdges)
-		}
-
-		// First pass: discover this level's new From-nodes in
-		// deterministic (current-order, edge-order) order, recording the
-		// representative in-edge for each. The first edge stays the
-		// representative; the first call edge is kept on the side and
-		// replaces it only when the kind pass finds a file.
-		type cand struct {
-			from     string
-			conf     float64
-			kind     graph.EdgeKind
-			hasCall  bool
-			callConf float64
-		}
-		var next []string
-		var cands []cand
-		// levelCand indexes this level's candidates so a file first reached
-		// through another edge kind is still a module-level caller when one of
-		// its edges into this level is a call.
-		levelCand := make(map[string]int)
-		for _, id := range current {
-			for _, e := range inEdges[id] {
-				if ctx.Err() != nil {
-					truncated = true
-					break
-				}
-				if !ReachableEdge(e.Kind) {
-					continue
-				}
-				if _, seen := visited[e.From]; seen {
-					if e.Kind != graph.EdgeCalls {
-						continue
-					}
-					if i, ok := levelCand[e.From]; ok {
-						if !cands[i].hasCall {
-							cands[i].hasCall, cands[i].callConf = true, e.Confidence
-						}
-						continue
-					}
-					if _, ok := unlistedFiles[e.From]; ok {
-						delete(unlistedFiles, e.From)
-						levelCand[e.From] = len(cands)
-						cands = append(cands, cand{from: e.From, conf: e.Confidence, kind: e.Kind,
-							hasCall: true, callConf: e.Confidence})
-					}
-					continue
-				}
-				visited[e.From] = struct{}{}
-				next = append(next, e.From)
-				levelCand[e.From] = len(cands)
-				isCall := e.Kind == graph.EdgeCalls
-				cands = append(cands, cand{from: e.From, conf: e.Confidence, kind: e.Kind,
-					hasCall: isCall, callConf: e.Confidence})
-			}
-		}
-
-		// Batch the node-kind lookups too — the original called
-		// g.GetNode(e.From) once per discovered node (a second per-node
-		// query storm on disk backends). Only presence and kind decide a
-		// tier, so the kind projection answers without decoding node
-		// bodies. File / import nodes are still walked through for
-		// fan-out (they stay in `next`); TierNode keeps them out of the
-		// result tiers unless a file is a module-level caller.
-		ids := make([]string, len(cands))
-		for i := range cands {
-			ids[i] = cands[i].from
-		}
-		kinds, nodeErr := graph.GetNodeKindsByIDsContext(ctx, g, ids)
-		if nodeErr != nil {
-			truncated = true
-			break
-		}
-		slot := depth - 1
-		for _, c := range cands {
-			row, ok := kinds[c.from]
-			if !ok {
-				continue
-			}
-			conf, via := c.conf, c.kind
-			if row.Kind == graph.KindFile && c.hasCall {
-				conf, via = c.callConf, graph.EdgeCalls
-			}
-			if !TierNode(row.Kind, via) {
-				if row.Kind == graph.KindFile {
-					unlistedFiles[c.from] = struct{}{}
-				}
-				continue
-			}
-			result[slot].IDs = append(result[slot].IDs, c.from)
-			result[slot].Conf = append(result[slot].Conf, conf)
-			result[slot].Labels = append(result[slot].Labels,
-				graph.ConfidenceLabelFor(via, conf))
-		}
-		current = next
-		if limited {
-			truncated = true
-			break
-		}
-	}
-	for i := range result {
-		sortTierByID(&result[i])
 	}
 	return result, truncated
 }
 
-type boundedIncomingEdgeReader interface {
-	GetInEdgesByNodeIDsContext(context.Context, []string, int) (map[string][]*graph.Edge, bool, error)
-}
-
-// boundedIncomingMetaEdgeReader is the bounded read whose edges keep their
-// metadata; the plain bounded read may leave it out.
-type boundedIncomingMetaEdgeReader interface {
-	GetInEdgesByNodeIDsWithMetaContext(context.Context, []string, int) (map[string][]*graph.Edge, bool, error)
-}
-
-// getInEdgesBounded reads at most limit incoming edges of ids. withMeta asks
-// for edges that carry their metadata; the unbounded fallback always does.
-func getInEdgesBounded(ctx context.Context, g graph.Store, ids []string, limit int, withMeta bool) (map[string][]*graph.Edge, bool, error) {
-	if withMeta {
-		if reader, ok := g.(boundedIncomingMetaEdgeReader); ok {
-			return reader.GetInEdgesByNodeIDsWithMetaContext(ctx, ids, limit)
-		}
-	} else if reader, ok := g.(boundedIncomingEdgeReader); ok {
-		return reader.GetInEdgesByNodeIDsContext(ctx, ids, limit)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, true, err
-	}
-	all := g.GetInEdgesByNodeIDs(ids)
-	out := make(map[string][]*graph.Edge, len(all))
-	count := 0
-	for _, id := range ids {
-		for _, edge := range all[id] {
-			if count >= limit {
-				return out, true, nil
-			}
-			out[id] = append(out[id], edge)
-			count++
-		}
-	}
-	return out, false, nil
-}
-
-func edgeCount(byNode map[string][]*graph.Edge) int {
-	total := 0
-	for _, edges := range byNode {
-		total += len(edges)
-	}
-	return total
-}
-
-// sortTierByID sorts a tier's parallel arrays in lock-step by ID so
-// repeated builds produce identical snapshots and consumers can
-// binary-search for membership.
-func sortTierByID(t *tier) {
-	n := len(t.IDs)
-	if n <= 1 {
-		return
-	}
-	idx := make([]int, n)
-	for i := range idx {
-		idx[i] = i
-	}
-	sort.Slice(idx, func(a, b int) bool { return t.IDs[idx[a]] < t.IDs[idx[b]] })
-	ids := make([]string, n)
-	conf := make([]float64, n)
-	labels := make([]string, n)
-	for newPos, oldPos := range idx {
-		ids[newPos] = t.IDs[oldPos]
-		conf[newPos] = t.Conf[oldPos]
-		labels[newPos] = t.Labels[oldPos]
-	}
-	t.IDs = ids
-	t.Conf = conf
-	t.Labels = labels
+func computeEntries(ctx context.Context, g graph.Reader, seedID string, keep EdgeFilter) ([3][]Entry, bool) {
+	var result [3][]Entry
+	truncated := walkImpact(ctx, g, []string{seedID}, maxLookupEdges, keep, func(depth int, rows []Entry) bool {
+		slices.SortFunc(rows, func(a, b Entry) int { return cmp.Compare(a.ID, b.ID) })
+		result[depth-1] = rows
+		return true
+	})
+	return result, truncated
 }
 
 // ClearIndex removes reach_d* and reach_build entries from every node
@@ -1523,7 +1330,7 @@ type contextNodeGetter interface {
 	GetNodeContext(context.Context, string) (*graph.Node, error)
 }
 
-func getNodeContext(ctx context.Context, g graph.Store, id string) (*graph.Node, error) {
+func getNodeContext(ctx context.Context, g graph.Reader, id string) (*graph.Node, error) {
 	if getter, ok := g.(contextNodeGetter); ok {
 		return getter.GetNodeContext(ctx, id)
 	}
@@ -1534,7 +1341,7 @@ func getNodeContext(ctx context.Context, g graph.Store, id string) (*graph.Node,
 }
 
 func LookupContext(parent context.Context, g graph.Store, seedID string) (d1, d2, d3 []Entry, hit, truncated bool) {
-	return lookupContext(parent, g, seedID, nil)
+	return lookupContext(parent, g, seedID, nil, nil)
 }
 
 // EdgeFilter narrows one breadth-first level's incoming edges, keyed by the
@@ -1547,10 +1354,20 @@ type EdgeFilter func(map[string][]*graph.Edge) map[string][]*graph.Edge
 // ones included. The edge budget still counts every row read. A nil keep makes
 // it LookupContext.
 func LookupFilteredContext(parent context.Context, g graph.Store, seedID string, keep EdgeFilter) (d1, d2, d3 []Entry, hit, truncated bool) {
-	return lookupContext(parent, g, seedID, keep)
+	return lookupContext(parent, g, seedID, nil, keep)
 }
 
-func lookupContext(parent context.Context, g graph.Store, seedID string, keep EdgeFilter) (d1, d2, d3 []Entry, hit, truncated bool) {
+// LookupSelectedContext coordinates with the store's topology while walking
+// a request reader that masks its edges. The selected reader checks visibility
+// under the traversal deadline; a base reach record cannot answer this query.
+func LookupSelectedContext(parent context.Context, g graph.Store, seedID string, selected graph.Reader) (d1, d2, d3 []Entry, hit, truncated bool) {
+	if selected == nil {
+		return nil, nil, nil, false, true
+	}
+	return lookupContext(parent, g, seedID, selected, nil)
+}
+
+func lookupContext(parent context.Context, g graph.Store, seedID string, selected graph.Reader, keep EdgeFilter) (d1, d2, d3 []Entry, hit, truncated bool) {
 	if g == nil {
 		return nil, nil, nil, false, false
 	}
@@ -1560,7 +1377,11 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, keep Ed
 	ctx, cancel := context.WithTimeout(parent, lookupTimeout)
 	defer cancel()
 
-	scope := seedScope(ctx, g, seedID)
+	reader := selected
+	if reader == nil {
+		reader = g
+	}
+	scope := seedScope(ctx, reader, seedID)
 	for retried := false; ; retried = true {
 		releaseTopology, ok := observedTopologyRead(ctx, scope)
 		if !ok {
@@ -1573,7 +1394,7 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, keep Ed
 		}
 		currentBuild := generation(scope)
 		mark := markFrontierReads(g)
-		n, nodeErr := getNodeContext(ctx, g, seedID)
+		n, nodeErr := getNodeContext(ctx, reader, seedID)
 		if nodeErr != nil {
 			unlock()
 			releaseTopology()
@@ -1587,7 +1408,7 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, keep Ed
 		// A published record describes unfiltered adjacency, so a filtered
 		// lookup always computes, as does any lookup while a frontier read is
 		// pending.
-		if keep == nil && !mark.pending {
+		if selected == nil && keep == nil && !mark.pending {
 			if d1, d2, d3, cachedTruncated, cached := readCached(n, currentBuild); cached && currentBuild == generation(scope) && !mark.crossed(g) {
 				unlock()
 				releaseTopology()
@@ -1609,9 +1430,9 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, keep Ed
 		// topology change crossed is retried once; a second crossing returns
 		// what it read marked truncated, rather than chasing a repository that
 		// keeps changing until the deadline.
-		tiers, traversalTruncated := compute(ctx, g, seedID, keep)
+		tiers, traversalTruncated := computeEntries(ctx, reader, seedID, keep)
 		if ctx.Err() != nil {
-			return entriesForTier(tiers[0]), entriesForTier(tiers[1]), entriesForTier(tiers[2]), true, true
+			return tiers[0], tiers[1], tiers[2], true, true
 		}
 		crossed := currentBuild != generation(scope)
 		if !crossed && mark.crossed(g) {
@@ -1626,7 +1447,7 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, keep Ed
 			lookupTruncated.Add(1)
 			traversalTruncated = true
 		}
-		return entriesForTier(tiers[0]), entriesForTier(tiers[1]), entriesForTier(tiers[2]), true, traversalTruncated
+		return tiers[0], tiers[1], tiers[2], true, traversalTruncated
 	}
 }
 
@@ -1634,7 +1455,7 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, keep Ed
 // repository, or the whole graph for a seed no repository owns or that is
 // missing. It only routes the lookup, so it reads the metadata-free projection
 // outside any gate; the lookup reads the seed itself under the gate.
-func seedScope(ctx context.Context, g graph.Store, seedID string) []string {
+func seedScope(ctx context.Context, g graph.Reader, seedID string) []string {
 	rows, err := graph.GetNodeKindsByIDsContext(ctx, g, []string{seedID})
 	if err != nil || rows[seedID].RepoPrefix == "" {
 		return nil
@@ -1648,23 +1469,6 @@ func nodeScope(n *graph.Node) []string {
 		return nil
 	}
 	return []string{n.RepoPrefix}
-}
-
-func entriesForTier(t tier) []Entry {
-	if len(t.IDs) == 0 {
-		return nil
-	}
-	out := make([]Entry, len(t.IDs))
-	for i, id := range t.IDs {
-		out[i].ID = id
-		if i < len(t.Conf) {
-			out[i].Conf = t.Conf[i]
-		}
-		if i < len(t.Labels) {
-			out[i].Label = t.Labels[i]
-		}
-	}
-	return out
 }
 
 // readCached reads the stamped reach tiers off n.Meta when the stamp
@@ -1721,7 +1525,7 @@ func readCached(n *graph.Node, currentBuild uint64) (d1, d2, d3 []Entry, truncat
 	seen := make(map[string]struct{}, len(d1)+len(d2)+len(d3))
 	for _, entries := range [][]Entry{d1, d2, d3} {
 		for _, entry := range entries {
-			if entry.ID == "" {
+			if entry.ID == "" || entry.ID == n.ID {
 				return nil, nil, nil, false, false
 			}
 			if _, duplicate := seen[entry.ID]; duplicate {

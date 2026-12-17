@@ -560,6 +560,16 @@ func BaseKindsForCrossRepo() []EdgeKind {
 	return []EdgeKind{EdgeCalls, EdgeImplements, EdgeExtends, EdgeMotivates}
 }
 
+// IsDataflowKind identifies value movement, not a dependency of the
+// source on the destination. EdgeReturns is instead a type relationship.
+func IsDataflowKind(k EdgeKind) bool {
+	switch k {
+	case EdgeValueFlow, EdgeArgOf, EdgeReturnsTo:
+		return true
+	}
+	return false
+}
+
 type Edge struct {
 	From     string   `json:"from"`
 	To       string   `json:"to"`

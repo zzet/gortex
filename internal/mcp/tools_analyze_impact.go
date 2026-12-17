@@ -251,6 +251,9 @@ func (s *Server) resolveImpactTarget(ctx context.Context, symbol, file string) (
 				Data:      map[string]any{"field": "target.symbol", "symbol": symbol},
 			})
 		}
+		if reach.IsImpactBinding(node.Kind) {
+			return nil, unsupportedBindingImpactResult([]string{node.ID})
+		}
 		scope.Symbol = node.ID
 		scope.Seeds = []string{node.ID}
 	} else {
@@ -316,7 +319,7 @@ func (s *Server) resolveImpactTarget(ctx context.Context, symbol, file string) (
 //     (a fixed symbol set, no closure walk).
 //   - path_prefix — keep only symbols whose file path starts here.
 //   - kinds       — comma-separated (default function,method); "all"
-//     keeps every kind.
+//     keeps every non-binding kind.
 //   - min_score / max_score — composite-score band filter.
 //   - limit       — cap rows (default 100); total reports the
 //     pre-truncation count.
@@ -378,11 +381,28 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 	// this, the analyzer paid for an unfiltered AllEdges()
 	// materialisation per call -- ~500k edges over cgo on the gortex
 	// workspace, the bulk of the wall-clock cost on a disk backend.
-	scoped := s.scopedNodes(ctx)
-	candidateIDs := make([]string, 0, len(scoped))
-	candidateSet := make(map[string]struct{}, len(scoped))
+	reader := s.readerFor(ctx)
+	all := reader.AllNodes()
+	// A neighbour can be outside the ranking's ID, kind or session scope.
+	// Capture its kind from the existing batch, before narrowing candidates.
+	bindings := make(map[string]bool)
+	for _, n := range all {
+		if n != nil && reach.IsImpactBinding(n.Kind) {
+			bindings[n.ID] = true
+		}
+	}
+	scoped := s.scopeNodes(ctx, all)
+	var unsupported []string
+	var candidateIDs []string
+	candidateSet := make(map[string]struct{})
 	for _, n := range scoped {
 		if n == nil {
+			continue
+		}
+		if bindings[n.ID] {
+			if _, named := idFilter[n.ID]; named && target == nil {
+				unsupported = append(unsupported, n.ID)
+			}
 			continue
 		}
 		if target != nil {
@@ -412,76 +432,21 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 		candidateSet[n.ID] = struct{}{}
 	}
 
-	// fan-in: uses the NodeFanAggregator capability when the
-	// backend supports it (one bulk query per direction over the
-	// candidate id set) and falls back to a per-kind EdgesByKind
-	// stream otherwise. fanOutKinds is empty -- impact only reads
-	// fan-in.
-	reader := s.readerFor(ctx)
-	// The published reach index is built over the base corpus and keyed off
-	// base node metadata, so it is consulted only when this request reads the
-	// base graph itself. Under a request overlay or a routed view the fan-in
-	// collected here through the request's own reader is the depth-1 stand-in,
-	// exactly as it is when no reach record has been published.
-	baseReach := baseReachUsable(ctx)
-	fanIn, _ := analysis.CollectFanCounts(reader, candidateIDs,
-		[]graph.EdgeKind{graph.EdgeCalls, graph.EdgeReferences},
-		nil,
-	)
-
-	// neighborComms[n] = set of distinct communities of n's call /
-	// reference neighbours (both directions). Streamed via
-	// EdgesByKind per kind so neither backend pays for an
-	// unfiltered AllEdges walk; the per-kind MATCH on disk backends
-	// is the same plan EdgesByKind feeds every other analyzer.
-	// Membership is restricted to candidate ids -- a node outside
-	// the result set has nowhere to receive a span count.
-	neighborComms := map[string]map[string]struct{}{}
-	addComm := func(node, comm string) {
-		if comm == "" {
-			return
-		}
-		if _, ok := candidateSet[node]; !ok {
-			return
-		}
-		set := neighborComms[node]
-		if set == nil {
-			set = map[string]struct{}{}
-			neighborComms[node] = set
-		}
-		set[comm] = struct{}{}
-	}
-	if target != nil {
-		// A target closure is a handful of symbols: two batched edge
-		// fetches over the candidate set beat streaming every call and
-		// reference edge in the graph. addComm already ignores
-		// non-candidates, so either endpoint may be the candidate.
-		for _, byNode := range []map[string][]*graph.Edge{
-			reader.GetInEdgesByNodeIDs(candidateIDs),
-			reader.GetOutEdgesByNodeIDs(candidateIDs),
-		} {
-			for _, edges := range byNode {
-				for _, e := range edges {
-					if e == nil || (e.Kind != graph.EdgeCalls && e.Kind != graph.EdgeReferences) {
-						continue
-					}
-					addComm(e.From, nodeToComm[e.To])
-					addComm(e.To, nodeToComm[e.From])
-				}
-			}
-		}
-	} else {
-		for _, kind := range []graph.EdgeKind{graph.EdgeCalls, graph.EdgeReferences} {
-			for e := range reader.EdgesByKind(kind) {
-				if e == nil {
-					continue
-				}
-				addComm(e.From, nodeToComm[e.To])
-				addComm(e.To, nodeToComm[e.From])
-			}
-		}
+	if len(unsupported) > 0 {
+		sort.Strings(unsupported)
+		return unsupportedBindingImpactResult(unsupported), nil
 	}
 
+	// Only the selected, unfiltered base store can consume its published
+	// records. Never bypass a contract mask, projection or routed view.
+	base, _ := reader.(graph.Store)
+	if OverlayViewFromContext(ctx) != nil || requestViewFromContext(ctx).routed() {
+		base = nil
+	}
+	fanIn, neighborComms, partial, err := impactRankingNeighbors(ctx, reader, candidateIDs, candidateSet, bindings, nodeToComm, target != nil)
+	if err != nil {
+		return mcp.NewToolResultError("reading impact neighbors: " + err.Error()), nil
+	}
 	rows := make([]impactRow, 0, len(candidateIDs))
 	for _, n := range scoped {
 		if n == nil {
@@ -502,16 +467,14 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 		// invoking lazy BFS once per candidate turns a ranking call into an
 		// accidental eager all-symbol reach build.
 		reachCount := fanIn[n.ID]
-		reachLowerBound := false
-		if d1, d2, d3, hit, bounded := s.impactReachCached(baseReach, n.ID); hit {
-			observed := len(d1) + len(d2) + len(d3)
-			if observed > reachCount {
-				reachCount = observed
+		reachLowerBound := partial
+		if base != nil {
+			d1, d2, d3, hit, bounded := reach.LookupCached(base, n.ID)
+			if hit {
+				reachCount = max(reachCount, len(d1)+len(d2)+len(d3))
 			}
-			reachLowerBound = bounded
-		} else if bounded {
-			// Lock/cancellation failure is not evidence of a small reach set.
-			reachLowerBound = true
+			// A failed cache read is not evidence of a small reach set.
+			reachLowerBound = reachLowerBound || bounded
 		}
 		reachScore := saturate(float64(reachCount), impactReachK)
 
@@ -647,26 +610,72 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 	return s.respondJSONOrTOON(ctx, req, resp)
 }
 
-// baseReachUsable reports whether this request may consult the published reach
-// index at all. The records are built and stamped on the base store's nodes,
-// so only a request that reads the base graph itself describes the corpus they
-// were built over: an overlay carries the caller's unsaved edits, and a routed
-// view answers about a checkout the base index never saw. Either way the
-// records belong to a different corpus than the one the caller asked about.
-func baseReachUsable(ctx context.Context) bool {
-	return OverlayViewFromContext(ctx) == nil && !requestViewFromContext(ctx).routed()
-}
-
-// impactReachCached reads an already-published transitive reach record for one
-// candidate, and only for a request the records describe. Reporting a miss
-// instead sends the caller back to the fan-in the request's own reader
-// produced, which is the same depth-1 stand-in used whenever no record has
-// been published.
-func (s *Server) impactReachCached(usable bool, id string) (d1, d2, d3 []reach.Entry, hit, truncated bool) {
-	if !usable {
-		return nil, nil, nil, false, false
+// impactRankingNeighbors folds distinct callers into the existing community
+// edge pass. Generic fan counts cannot distinguish a binding source. Do not
+// launch a reach lookup or a kind query per ranked candidate.
+func impactRankingNeighbors(ctx context.Context, reader graph.Reader, ids []string, candidates map[string]struct{}, bindings map[string]bool, communities map[string]string, targeted bool) (map[string]int, map[string]map[string]struct{}, bool, error) {
+	fanIn := make(map[string]int)
+	spans := make(map[string]map[string]struct{})
+	addCommunity := func(id, neighbor string) {
+		comm := communities[neighbor]
+		if comm == "" {
+			return
+		}
+		if spans[id] == nil {
+			spans[id] = make(map[string]struct{})
+		}
+		spans[id][comm] = struct{}{}
 	}
-	return reach.LookupCached(s.graph, id)
+	seen := make(map[[2]string]struct{})
+	visit := func(e *graph.Edge) {
+		if e == nil || e.From == "" || e.From == e.To || bindings[e.From] || bindings[e.To] {
+			return
+		}
+		if _, ok := candidates[e.To]; ok {
+			pair := [2]string{e.From, e.To}
+			if _, duplicate := seen[pair]; !duplicate {
+				seen[pair] = struct{}{}
+				fanIn[e.To]++
+				addCommunity(e.To, e.From)
+			}
+		}
+		if _, ok := candidates[e.From]; ok {
+			addCommunity(e.From, e.To)
+		}
+	}
+	partial := false
+	if len(ids) == 0 {
+		return fanIn, spans, false, ctx.Err()
+	}
+	if targeted {
+		// A target closure needs only the two directions of its own
+		// adjacency, not every call and reference in the repository.
+		for _, outgoing := range []bool{false, true} {
+			batch, err := graph.ReadImpactEdges(ctx, reader, ids, graph.ImpactEdgeQuery{
+				Outgoing: outgoing, Limit: analysis.ImpactNeighborLimit, ScanLimit: analysis.ImpactNeighborLimit,
+				Accept: func(k graph.EdgeKind) bool { return k == graph.EdgeCalls || k == graph.EdgeReferences },
+			})
+			if err != nil {
+				return nil, nil, false, err
+			}
+			partial = partial || batch.Truncated
+			for _, edges := range batch.Rows {
+				for _, e := range edges {
+					visit(e)
+				}
+			}
+		}
+	} else {
+		for _, kind := range []graph.EdgeKind{graph.EdgeCalls, graph.EdgeReferences} {
+			for e := range reader.EdgesByKind(kind) {
+				if err := ctx.Err(); err != nil {
+					return nil, nil, false, err
+				}
+				visit(e)
+			}
+		}
+	}
+	return fanIn, spans, partial, ctx.Err()
 }
 
 // saturate maps a non-negative raw value onto 0..100 with a

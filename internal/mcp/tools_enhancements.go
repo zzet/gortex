@@ -35,6 +35,7 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/persistence"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/secretredact"
 	"github.com/zzet/gortex/internal/semantic"
 	"github.com/zzet/gortex/internal/tokens"
@@ -3282,12 +3283,11 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	reader := verified.reader
 
 	var (
-		allGroups      []diffFileRefGroup
-		fileLang       map[string]string
-		communities    *analysis.CommunityResult
-		processes      *analysis.ProcessResult
-		impactComplete = true
-		hasUnknown     bool
+		allGroups    []diffFileRefGroup
+		fileLang     map[string]string
+		communities  *analysis.CommunityResult
+		processes    *analysis.ProcessResult
+		impactIssues diffImpactIssues
 	)
 
 	if len(diff.ChangedSymbols) > 0 {
@@ -3302,7 +3302,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			if err := ctx.Err(); err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
-			if kind := graph.NodeKind(cs.Kind); kind == graph.KindParam || kind == graph.KindLocal {
+			if reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
 				continue
 			}
 			node := reader.GetNode(cs.ID)
@@ -3342,20 +3342,15 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			refs := fileMap[fp]
 			risk := riskUnknown
 			if impactCtx.Err() != nil {
-				impactComplete = false
-				hasUnknown = true
+				impactIssues |= diffImpactSkipped
 			} else {
 				symbolIDs := make([]string, len(refs))
 				for i, ref := range refs {
 					symbolIDs[i] = ref.cs.ID
 				}
-				impact, walkComplete := diffImpactWithinBudget(impactCtx, reader, symbolIDs, communities, processes)
-				if !walkComplete {
-					impactComplete = false
-				}
-				if impact == nil {
-					hasUnknown = true
-				} else {
+				impact, issues := diffImpactWithinBudget(impactCtx, reader, symbolIDs, communities, processes)
+				impactIssues |= issues
+				if impact != nil {
 					risk = string(impact.Risk)
 				}
 			}
@@ -3457,7 +3452,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 	// Fall back to timing-independent canonical path order otherwise, encoding
 	// the mode ("r:" vs "p:") in the cursor fingerprint so p:-mode continuation
 	// stays in path order even if a later call completes.
-	upfrontComplete := impactComplete && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
+	upfrontComplete := impactIssues == 0 && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
 	var (
 		orderSig     string
 		orderMode    string
@@ -3771,7 +3766,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	if len(pageGroups) == 0 {
+	impactNote := impactIssues.detail()
+	if len(pageGroups) == 0 && (impactIssues == 0 || len(verified.unverifiedFiles) != 0 || verified.hasMalformed) {
 		if len(verified.unverifiedFiles) == 0 && !verified.hasMalformed {
 			return s.respondJSONOrTOON(ctx, req, map[string]any{
 				"files":   []any{},
@@ -3785,6 +3781,9 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			if truncated {
 				fmt.Fprintf(&b, "... truncated (%d total symbols, %d of %d files omitted, next_cursor=%s)\n",
 					totalSymbols, omittedFiles, totalFiles, encodeResumeCursor(pageEnd, orderSig))
+			}
+			if impactNote != "" {
+				fmt.Fprintf(&b, "incomplete: %s\n", impactNote)
 			}
 			if len(verified.unverifiedFiles) > 0 {
 				fmt.Fprintf(&b, "incomplete: %d changed file(s) have unverified graph revision; symbol attribution withheld (%s)\n",
@@ -3812,6 +3811,9 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		if truncated {
 			payload["next_cursor"] = encodeResumeCursor(pageEnd, orderSig)
 		}
+		if impactNote != "" {
+			payload["impact_note"] = impactNote
+		}
 		if len(verified.unverifiedFiles) > 0 {
 			payload["unverified_files"] = verified.unverifiedFiles
 		}
@@ -3821,7 +3823,7 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 		return s.respondJSONOrTOON(ctx, req, payload)
 	}
 
-	complete := impactComplete && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
+	complete := impactIssues == 0 && len(verified.unverifiedFiles) == 0 && !verified.hasMalformed
 
 	if compactMode {
 		truncated := pageEnd < totalSymbols
@@ -3837,10 +3839,8 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 			fmt.Fprintf(&b, "... truncated (%d total symbols, %d of %d files omitted, next_cursor=%s)\n",
 				totalSymbols, omittedFiles, totalFiles, encodeResumeCursor(pageEnd, orderSig))
 		}
-		if hasUnknown {
-			b.WriteString("incomplete: impact budget exhausted; unscored files marked UNKNOWN\n")
-		} else if !impactComplete {
-			b.WriteString("incomplete: impact walk truncated; partial risks are lower bounds\n")
+		if impactNote != "" {
+			fmt.Fprintf(&b, "incomplete: %s\n", impactNote)
 		}
 		if len(verified.unverifiedFiles) > 0 {
 			fmt.Fprintf(&b, "incomplete: %d changed file(s) have unverified graph revision; symbol attribution withheld (%s)\n",
@@ -3958,11 +3958,15 @@ func (s *Server) handleDiffContext(ctx context.Context, req mcp.CallToolRequest)
 
 	buildPayload := func(gs []diffFileGroup, kept int, sourceOmitted, budgetTruncated bool) map[string]any {
 		omittedFiles := countDiffOmittedFilesAfter(activeAllGroups, offset, gs, droppedHydration)
-		return buildDiffContextPayload(
+		payload := buildDiffContextPayload(
 			gs, nextOffsetForKept(kept), totalSymbols, totalFiles, omittedFiles, orderSig,
 			complete, sourceOmitted, budgetTruncated,
 			verified.unverifiedFiles, verified.hasMalformed,
 		)
+		if impactNote != "" {
+			payload["impact_note"] = impactNote
+		}
+		return payload
 	}
 
 	var payload map[string]any
