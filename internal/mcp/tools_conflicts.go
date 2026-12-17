@@ -36,7 +36,7 @@ type ConflictGroup struct {
 func (s *Server) registerConflictsPRTool() {
 	s.addTool(
 		mcp.NewTool("conflicts_prs",
-			mcp.WithDescription("Surface merge-order conflict risk across a repository's open pull requests. Maps each open PR's changed files to the symbols they define, to the graph communities those symbols live in, then reports the communities touched by MORE THAN ONE open PR — the merge-order hotspots where landing PRs in the wrong order is most likely to collide. Each cluster carries the colliding PR numbers, the community size, a suggested safe merge order (lowest-risk PR first), and a conflict-risk score; clusters are ranked highest-risk first. The daemon self-serves the PR list and per-PR files via its forge client (needs GH_TOKEN / GITHUB_TOKEN); pass `prs` and/or `files` to supply already-fetched data and skip the fan-out. Use to plan a merge train that minimises rebases."),
+			mcp.WithDescription("Surface merge-order conflict risk across a repository's open pull requests. Maps each open PR's changed files to the symbols they define, to the graph communities those symbols live in, then reports the communities touched by MORE THAN ONE open PR — the merge-order hotspots where landing PRs in the wrong order is most likely to collide. Each cluster carries the colliding PR numbers, the community size, a suggested safe merge order (lowest-risk PR first), and a conflict-risk score; clusters are ranked highest-risk first. The daemon uses GH_TOKEN, GITHUB_TOKEN or opt-in gh auth; pass `prs` and `files` to skip GitHub fetches. Use to plan a merge train that minimises rebases."),
 			mcp.WithString("repo", mcp.Description("Repository prefix to resolve the working tree (multi-repo mode).")),
 			mcp.WithNumber("limit", mcp.Description("Cap the number of open PRs considered (default 20).")),
 			mcp.WithString("prs", mcp.Description("JSON array of already-fetched forge.PR objects to consider instead of listing via the forge.")),
@@ -72,12 +72,13 @@ func (s *Server) handleConflictsPRs(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
+	forgeCtx := forge.WithAuthCache(ctx)
 	if !prsSupplied {
-		if !forge.Available(ctx) && len(filesByNumber) == 0 {
+		if len(filesByNumber) == 0 && !forge.Available(forgeCtx) {
 			return s.respondJSONOrTOON(ctx, req, forgeUnavailablePayload())
 		}
 		repoRoot, _ := s.diffRepoScope(ctx, repo)
-		fetched, ferr := forgeList(ctx, repoRoot, forge.ListOpts{State: "open", Limit: limit, WithCI: true})
+		fetched, ferr := forgeList(forgeCtx, repoRoot, forge.ListOpts{State: "open", Limit: limit, WithCI: true})
 		if ferr != nil {
 			if errors.Is(ferr, forge.ErrRateLimited) {
 				return s.respondJSONOrTOON(ctx, req, rateLimitedPayload(ferr))
@@ -111,7 +112,7 @@ func (s *Server) handleConflictsPRs(ctx context.Context, req mcp.CallToolRequest
 	prCommunities := map[int][]string{}
 	prRisk := map[int]float64{}
 	for _, pr := range prs {
-		files, degraded, ferr := s.resolvePRFiles(ctx, repo, pr, filesByNumber)
+		files, degraded, ferr := s.resolvePRFiles(forgeCtx, repo, pr, filesByNumber)
 		if degraded != nil {
 			return s.respondJSONOrTOON(ctx, req, degraded)
 		}

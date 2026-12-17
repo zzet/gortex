@@ -45,7 +45,8 @@ deterministic correctness rulepack always runs; pass --use-llm to additionally
 fold in LLM-found findings (requires a configured LLM provider).
 
 Requires a running daemon that tracks the repo. Use --format json for the
-structured report.`,
+structured report. Live --post uses the daemon's GitHub credentials:
+GH_TOKEN, GITHUB_TOKEN, or a gh login with GORTEX_USE_GH_AUTH=1.`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: runReview,
 }

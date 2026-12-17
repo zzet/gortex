@@ -10,6 +10,17 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
+func TestReachableEdgeIncludesSymbolUses(t *testing.T) {
+	for _, kind := range graph.BaseSymbolUseKinds() {
+		if !ReachableEdge(kind) {
+			t.Errorf("impact excludes symbol use %q", kind)
+		}
+		if parallel, ok := graph.CrossRepoKindFor(kind); ok && !ReachableEdge(parallel) {
+			t.Errorf("impact excludes parallel symbol use %q", parallel)
+		}
+	}
+}
+
 // joinIDs flattens a tier's IDs into a comma-separated string for
 // quick equality assertions.
 func joinIDs(entries []Entry) string {

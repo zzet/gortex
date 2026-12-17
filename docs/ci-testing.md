@@ -180,12 +180,39 @@ fixtures and publishes the manifest. **CI result** requires that plan to
 succeed and the product jobs to be explicitly skipped: package tests, runtime
 smoke, native, static and tagged builds, lint (including edit-loop seeds), and
 microbenchmarks. Independent security and performance workflows keep their
-own triggers. For other changes the product jobs wait for the plan, then run
+own triggers. For standard changes the product jobs wait for the plan, then run
 under the usual event and test-selection rules.
 
 Use `ci:full` and rerun the entire workflow if a document has an unrecognized
 consumer. To roll back the exemption, restore standard scheduling and its
 result-gate requirements together; do not remove package selection.
+
+### Standalone load client changes
+
+A verified PR can receive `bench-only`
+only if every change is an added or modified ordinary Go input to the
+`bench/load` command. The same client must own the files and have tests in
+all supported builds, with and without race detection. The only other allowed
+package is the repository-wide `internal/graph` schema audit. When selected,
+it requires both native `rest` rows. A change to graph itself never qualifies.
+
+This scope keeps the complete client tests in `rest-cli-bench` on Linux
+(with race detection) and Windows. Lint, formatting, module checks, edit-loop
+seeds and the separate security and performance workflows are unchanged.
+The product builds, CLI wiring smoke and unrelated parser/query/graph
+microbenchmarks are skipped. A green run does not certify performance or a
+change to scoring methodology.
+
+Report writers are inputs to `bench/check-budgets` without a Go import, so
+filenames containing `report` retain standard checks. The same applies to
+platform-specific or build-tagged files, fixtures, schemas, seeds, golden files,
+package READMEs, other benchmarks, product changes and platform or full-suite
+requests. Uncertain discovery still falls
+back to full testing. The scope and reason are sealed in `test-selection.json`
+and reported in the job summary. The result gate requires both native rows,
+successful tests and lint, and the exact skips. Use `ci:full` and rerun the
+whole workflow if an input was missed. To remove the exemption, restore
+standard scheduling and gate requirements together, leaving selection intact.
 
 ### Comparison and package discovery
 

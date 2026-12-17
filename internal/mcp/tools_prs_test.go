@@ -16,6 +16,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/llm/svc"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/testutil/ghcli"
 )
 
 // prToolsTestServer builds a server over a synthetic graph: a security-
@@ -451,12 +452,56 @@ func TestTriagePRs_SecondRunHitsCacheNoRefetch(t *testing.T) {
 	require.Equal(t, 2, out2.Ranked[0].Number, "the higher-risk PR ranks first on the cached run")
 }
 
+// Simulate a keyring lookup at both preflight and fetch without contacting
+// GitHub. A request shares its lookup across all PRs, never across requests.
+func TestPRTools_GHAuthPerRequest(t *testing.T) {
+	srv, id, _ := reviewerTestServer(t)
+	calls := ghcli.Install(t)
+	byNumber := map[string]any{"number": float64(1)}
+	supplied := map[string]any{"prs": `[{"number":1}]`, "files": `{"1":[]}`}
+	for _, tc := range []struct {
+		name            string
+		handle          func(context.Context, mcplib.CallToolRequest) (*mcplib.CallToolResult, error)
+		online, offline map[string]any
+	}{
+		{"list_prs", srv.handleListPRs, nil, map[string]any{"prs": "[]"}},
+		{"get_pr_impact", srv.handleGetPRImpact, byNumber, map[string]any{"number": float64(1), "files": "[]"}},
+		{"triage_prs", srv.handleTriagePRs, nil, supplied},
+		{"conflicts_prs", srv.handleConflictsPRs, map[string]any{"prs": `[{"number":3},{"number":4}]`}, supplied},
+		{"suggest_reviewers", srv.handleSuggestReviewers, byNumber, map[string]any{"ids": id}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := calls()
+			withSeams(t, func(ctx context.Context, _ string, _ forge.ListOpts) ([]forge.PR, error) {
+				require.True(t, forge.Available(ctx))
+				return []forge.PR{{Number: 1}, {Number: 2}}, nil
+			}, func(ctx context.Context, _ string, _ int) ([]string, error) {
+				require.True(t, forge.Available(ctx))
+				return []string{"pkg/auth/login.go"}, nil
+			})
+			run := func(args map[string]any) {
+				t.Helper()
+				res := callPRTool(t, srv, tc.name, tc.handle, args)
+				require.False(t, res.IsError)
+				var payload struct{ Error string }
+				unmarshalPRResult(t, res, &payload)
+				require.Empty(t, payload.Error)
+			}
+			run(tc.offline)
+			require.Equal(t, before, calls(), "offline input must not invoke gh")
+			run(tc.online)
+			require.Equal(t, before+"github.com\n", calls(), "expected a single gh lookup")
+		})
+	}
+}
+
 // --- forge-unavailable: no token, no supplied data -------------------------
 
 func TestPRTools_ForgeUnavailable(t *testing.T) {
 	// Strip any token from the environment so forge.Available == false.
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GORTEX_USE_GH_AUTH", "")
 	t.Setenv("GH_ENTERPRISE_TOKEN", "")
 
 	srv, _ := prToolsTestServer(t)
@@ -486,6 +531,7 @@ func TestPRTools_ForgeUnavailable(t *testing.T) {
 			unmarshalPRResult(t, res, &out)
 			require.Equal(t, "forge unavailable", out.Error)
 			require.Contains(t, out.Hint, "GH_TOKEN")
+			require.Contains(t, out.Hint, "GORTEX_USE_GH_AUTH=1")
 		})
 	}
 	require.False(t, seamHit, "an unavailable forge must short-circuit before the seam")

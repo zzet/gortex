@@ -1,5 +1,7 @@
 package graph
 
+import "slices"
+
 type EdgeKind string
 
 const (
@@ -568,6 +570,26 @@ func BaseKindForCrossRepo(cr EdgeKind) (EdgeKind, bool) {
 // CrossRepoKindFor over every edge.
 func BaseKindsForCrossRepo() []EdgeKind {
 	return []EdgeKind{EdgeCalls, EdgeImplements, EdgeExtends, EdgeMotivates}
+}
+
+var baseSymbolUseKinds = [...]EdgeKind{
+	EdgeCalls, EdgeImplements, EdgeExtends, EdgeReferences,
+	EdgeInstantiates, EdgeTypedAs, EdgeReturns,
+}
+
+// BaseSymbolUseKinds returns the code-level uses of a symbol, excluding
+// parallel cross-repo edges so traversals can follow each relation once.
+func BaseSymbolUseKinds() []EdgeKind {
+	return slices.Clone(baseSymbolUseKinds[:])
+}
+
+// IsSymbolUse reports whether an edge represents a use that blocks deletion,
+// including the cross-repo forms of the same relations.
+func IsSymbolUse(k EdgeKind) bool {
+	if base, ok := BaseKindForCrossRepo(k); ok {
+		k = base
+	}
+	return slices.Contains(baseSymbolUseKinds[:], k)
 }
 
 type Edge struct {
