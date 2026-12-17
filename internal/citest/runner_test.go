@@ -336,7 +336,7 @@ func TestRunnerRealFullVersusAffectedExecutionAndCoverage(t *testing.T) {
 		}
 		executed[manifest.Mode] = seen
 	}
-	for _, name := range []string{"TestLeaf", "TestConsumer", "TestIndirect", "TestExternalImport", "TestHelperImport", "TestMCP", "TestRaceConsumer", "TestCLIFixture", "TestBenchFixture"} {
+	for _, name := range []string{"TestLeaf", "TestConsumer", "TestIndirect", "TestExternalImport", "TestHelperImport", "TestMCP", "TestRaceConsumer", "TestCLIFixture", "TestBenchFixture", "TestGraphAudit", "TestLogAudit"} {
 		if !executed["affected"].has(name) || !executed["full"].has(name) {
 			t.Fatalf("planned test not executed: %s %v", name, executed)
 		}
@@ -347,6 +347,74 @@ func TestRunnerRealFullVersusAffectedExecutionAndCoverage(t *testing.T) {
 		}
 	}
 }
+func TestRunnerRetainsFailingTestConsumer(t *testing.T) {
+	target := nativeTarget(t)
+	f := newFixture(t)
+	f.write("source/value.go", "package source\nfunc Value() int { return 42 }\n")
+	f.pkg("reader", "func Value() int { return 42 }", "TestReader")
+	f.write("reader/read_test.go", `package reader
+import ("testing"; "example.org/fixture/source")
+func TestReadsSource(t *testing.T) {
+	if source.Value() != 42 { t.Fatal("source contract changed") }
+}
+`)
+	f.pkg("client", "import _ \"example.org/fixture/reader\"\nfunc Value() int { return 42 }", "TestClient")
+	f.base = f.commit()
+	f.write("source/value.go", "package source\nfunc Value() int { return 41 }\n")
+	m := f.planWith(f.commit(), macOSLabel)
+	requireAffected(t, m)
+	want := []string{"example.org/fixture/internal/daemon", "example.org/fixture/internal/graph", "example.org/fixture/reader", "example.org/fixture/source"}
+	if !slices.Equal(m.Packages[target], want) {
+		t.Fatalf("unexpected selection: %v", m.Packages[target])
+	}
+	report, err := RunPartition(t.Context(), RunOptions{
+		Root: f.root, Partition: "rest", SelectionFile: writeManifest(t, f, m), Target: target,
+		Windows: runtime.GOOS == "windows", Race: runtime.GOOS == "linux", Workers: 2, Env: fixtureEnv(), Output: io.Discard,
+	})
+	if !errors.Is(err, ErrTestsFailed) || !slices.ContainsFunc(report.Failures, func(e Evidence) bool {
+		return strings.Contains(e.Title, "reader TestReadsSource") && strings.Contains(e.Output, "source contract changed")
+	}) {
+		t.Fatalf("lost the test consumer failure: %v, evidence: %+v", err, report.Failures)
+	}
+	if _, ok := report.Durations["rest example.org/fixture/reader TestReader"]; !ok {
+		t.Fatal("an unrelated test in the selected package did not run")
+	}
+}
+
+func TestRunnerRetainsCLIDocAuditAcrossTestImport(t *testing.T) {
+	target := nativeTarget(t)
+	f := newFixture(t)
+	f.write("internal/agents/agentstest/harness.go", "package agentstest\n")
+	f.pkg("adapter", "func Value() int { return 42 }", "TestAdapter")
+	f.write("adapter/harness_test.go", "package adapter\nimport _ \"example.org/fixture/internal/agents/agentstest\"\n")
+	f.pkg("cmd/gortex", "import _ \"example.org/fixture/adapter\"\nfunc Value() int { return 42 }", "TestCLI")
+	f.write("cmd/gortex/counts_test.go", `package gortex
+import ("os"; "testing")
+func TestAdapterCount(t *testing.T) {
+	data, err := os.ReadFile("../../docs/agents.md")
+	if err != nil { t.Fatal(err) }
+	if string(data) != "1 adapter" { t.Fatal("incorrect adapter count") }
+}
+`)
+	f.write("docs/agents.md", "1 adapter")
+	f.base = f.commit()
+	f.write("docs/agents.md", "2 adapters")
+	m := f.planWith(f.change("internal/agents/agentstest/harness.go"), macOSLabel)
+	requireAffected(t, m)
+	if !slices.Contains(m.Matrix.Include, MatrixRow{target, restCLIBenchPartition}) || !slices.Contains(m.Packages[target], "example.org/fixture/adapter") {
+		t.Fatalf("mixed change lost the CLI audit or direct test consumer: %+v", m)
+	}
+	report, err := RunPartition(t.Context(), RunOptions{
+		Root: f.root, Partition: restCLIBenchPartition, SelectionFile: writeManifest(t, f, m), Target: target,
+		Windows: runtime.GOOS == "windows", Race: runtime.GOOS == "linux", Workers: 2, Env: fixtureEnv(), Output: io.Discard,
+	})
+	if !errors.Is(err, ErrTestsFailed) || !slices.ContainsFunc(report.Failures, func(e Evidence) bool {
+		return strings.Contains(e.Title, "cmd/gortex TestAdapterCount") && strings.Contains(e.Output, "incorrect adapter count")
+	}) {
+		t.Fatalf("lost the CLI documentation failure: %v, evidence: %+v", err, report.Failures)
+	}
+}
+
 func TestRunnerTestOnlyEditRetainsFailingSibling(t *testing.T) {
 	target := nativeTarget(t)
 	f := newFixture(t)

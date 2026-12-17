@@ -1,12 +1,29 @@
 # CI test selection
 
-Pull requests normally run every test in each affected Go package. Production
-changes select transitive reverse dependencies through ordinary imports,
-internal test imports and external test imports. A verified test-only edit
-selects its whole package, not its importers: an importer links the library
-without its test files. Changing both kinds of files keeps the complete
-production selection. Examples, fuzz seeds, race checks and shards still run
-under the same rules as other changes to the selected package.
+Pull requests normally run every test in each affected Go package. Selection
+follows ordinary imports from changed production packages back to all
+transitive consumers. It also runs packages whose internal or external tests
+import anything in that set. Verified test-only edits select the complete
+owning package without making it a changed library. Changing both kinds of
+files keeps the full production selection.
+
+For example, if B's tests import A and C imports B, changing A runs A and B
+but does not by itself select C. If B also depends on A in production, C runs
+too. When selection stops at a test import, it keeps the repository-wide
+source audits in `internal/graph` and `internal/daemon` on targets with selected
+packages. Those tests check source files directly, not just packages they import.
+If either audit package is missing from a target that needs it, the planner
+requests full testing and names the missing package and target.
+
+Two CLI tests also read files outside their package. Changes to non-test
+`internal/agents/*/*.go` files select `cmd/gortex` for the doctor registration
+check. Changes to `docs/agents.md` or `docs/skills.md` select it for the adapter
+count check, even on docs-only PRs. For either document alone, the default test
+matrix runs `rest-cli-bench` on Linux and Windows. The manifest lists the CLI
+as eligible on macOS too, but only the final matrix schedules jobs; `ci:macos`
+adds the macOS row. These checks do not propagate to further importers.
+On mixed PRs, audits only supplement targets with selected packages
+so a macOS-only change still gets a macOS job.
 
 Pushes to `main`, the nightly run and manual `workflow_dispatch`
 runs use the full cross-platform suite; see [Deep runs](#deep-runs) for the two
@@ -98,8 +115,8 @@ test partitions out of its matrix unless one of these holds:
 
 Pushes to `main`, the nightly run and manual runs always run the macOS test
 partitions; a plain push leaves out only the deep-only `indexer-race` job (see
-[Deep runs](#deep-runs)). The single macOS `build-native` compile job runs on
-every PR either way.
+[Deep runs](#deep-runs)). Standard PRs keep the macOS `build-native` compile
+job even when they omit macOS tests.
 
 `test-selection.json` records the decision as
 `macos: {selected, reason, label, matched_paths}`, and the job summary lists the
@@ -120,9 +137,20 @@ package appears in supported build metadata. Added or modified Markdown under
 `docs/` may be omitted from the Go closure only after qualification: canonical
 paths, ordinary tracked file modes, regular UTF-8 text without symlink ancestors,
 and no embedded, containing-package or nested-module input ownership. Unknown
-ownership remains full. A mixed Go/docs change keeps the same reverse dependency
-closure as the Go changes alone. Verified docs-only changes produce a sealed,
-explicit empty test selection; builds, lint, smoke and security remain enabled.
+ownership remains full. Except for the two adapter-count documents above,
+qualified Markdown under `docs/` adds no packages to a mixed change. Changes
+only to such documentation can skip product jobs under the narrower rule below.
+
+An added or modified `bench/<package>/README.md` in an audited benchmark
+package (for example, `bench/load`) **selects that package** and its reverse
+dependents, even when only the README changes. The summary names the owner.
+The tracked text and ancestor checks still apply. The containing directory must
+have one root-module owner across all supported OS and race builds, and no
+production, test or external-test embed may use the README. A new benchmark
+directory needs a check for readers outside the import graph before it can
+qualify. Other Markdown under `bench/` and unknown inputs such as a schema
+still force full testing. To recover from a missed reader, use `ci:full` and
+rerun the whole workflow, then remove the directory from eligibility.
 
 The `_test.go` suffix alone is not enough. An added or modified regular tracked
 file must appear in `TestGoFiles` or `XTestGoFiles` with one consistent owner
@@ -132,9 +160,8 @@ Ordinary Go files in test helper packages still propagate to their consumers.
 
 When a test-only edit would omit importers, the selector keeps `internal/graph`
 on targets with selected packages: its schema parity check reads test sources
-across the repository. If the same change edits `docs/agents.md` or
-`docs/skills.md`, it also keeps the CLI's adapter-count check. Missing required
-audits trigger full testing. Neither audit propagates to further importers.
+across the repository. Missing required audits trigger full testing.
+The audits do not propagate to further importers.
 
 It requests the full suite for:
 
@@ -150,6 +177,31 @@ It requests the full suite for:
   metadata, unsupported Go flags/workspaces/experiments, or differing normal and
   race-tagged package censuses.
 
+### When documentation can skip product jobs
+
+The plan publishes a sealed `scope` and reason in `test-selection.json` and
+reports both in the job summary. The default is `standard`. Only a verified,
+**nonempty** PR diff made entirely of qualifying Markdown under `docs/` can
+receive `docs-only`. No packages or test rows may be selected. The CLI reads
+`docs/agents.md` and `docs/skills.md` to check adapter counts, so either file
+keeps standard checks. Root and package READMEs do not qualify. Neither do
+empty comparisons, mixed changes, incomplete PR metadata, Dependabot updates,
+`ci:macos`, `ci:full` or `CI_FULL_TESTS=true`.
+
+For `docs-only`, the plan still runs the selector, runner and result-gate
+fixtures and publishes the manifest. **CI result** requires that plan to
+succeed and the product jobs to be explicitly skipped: package tests, runtime
+smoke, native, static and tagged builds, lint (including edit-loop seeds), and
+microbenchmarks. Independent security and performance workflows keep their
+own triggers. For other changes the product jobs wait for the plan, then run
+under the usual event and test-selection rules.
+
+Use `ci:full` and rerun the entire workflow if a document has an unrecognized
+consumer. To roll back the exemption, restore standard scheduling and its
+result-gate requirements together; do not remove package selection.
+
+### Comparison and package discovery
+
 `scripts/ci-select` (using the shared `internal/citest` package) selects changes
 relative to the first parent of the verified PR merge checkout. It verifies the
 `refs/pull/<number>/merge` event identity, the exact checkout revision, two merge
@@ -164,9 +216,10 @@ selection. The manifest records that tested merge as its head and the verified
 first parent as its comparison base. NUL-delimited Git status records preserve
 unusual path names and rename pairs. It obtains `go list -json` metadata without `-test` for
 Linux amd64, macOS arm64 and Windows amd64, all with cgo enabled. Normal and race
-metadata are conservatively unioned. Traversal includes dependency nodes reached
-through test imports, including local replacement modules that connect two root
-packages. Discovery uses `-mod=readonly` and disposable copies of the module and
+metadata are conservatively unioned. Ordinary dependencies of test helpers,
+including local replacement modules, participate in the production traversal
+before direct test consumers are added. Discovery uses `-mod=readonly` and
+disposable copies of the module and
 checksum files, preserving relative replacements without modifying module inputs.
 It does not compile the dependency grammars for discovery.
 
@@ -175,8 +228,9 @@ in the job summary and uploads the manifest. Native jobs verify manifest
 integrity/completeness, exact checkout revision, toolchain, native
 GOOS/GOARCH/CGO context and package census before filtering. Planning uncertainty
 produces an explicit full plan; an unexpected planner failure blocks CI. A
-legitimate zero-package plan is explicit and still gets builds, lint and runtime
-smoke checks. It cannot substitute for a failed plan.
+legitimate zero-package plan is explicit. It still gets builds, lint and runtime
+smoke checks unless its scope is `docs-only`. It cannot substitute for a failed
+plan.
 
 ## Test build cache
 
@@ -268,18 +322,18 @@ race detection and coverage. macOS/Windows retain native execution; whenever the
 indexer is selected on a pull request, or in any deep run, the independent macOS
 `indexer-race` job runs the watcher tests under race detection.
 
-A small Linux race smoke uses the existing production wiring tests
+For standard affected PRs, a small Linux race smoke uses the existing production wiring tests
 `TestDaemon_EndToEnd_ToolHandlerCanReturnItsDispatchSlot` and
 `TestComposeWiresTheLeaseManagerIntoTheRESTSurface` to supplement imports with
-runtime handler/transport coverage. All-OS default builds remain enabled (Linux
-in the existing `build-onnx` job), along with static/tagged builds, complete lint,
-module tidiness, CGO flag checks, benchmarks and the separate security workflows.
+runtime handler/transport coverage. Standard CI retains all-OS default builds
+(Linux in `build-onnx`), static/tagged builds, complete lint, module tidiness,
+CGO flag checks and the PR benchmarks.
 
 Only full-suite Linux coverage goes to Codecov. Affected-run coverage is kept in
 explicitly named `affected-coverage-*` artifacts and is never presented as
 whole-repository coverage. The stable **CI result** job checks the planner,
-planned test execution, smoke and unchanged build/lint gates, and rejects failed,
-cancelled, or unexpectedly skipped work. It does not replace separate security
+scope and expected job outcomes. It rejects missing or contradictory decisions,
+failed, cancelled, or unexpectedly skipped work. It does not replace separate security
 checks or change administrative rulesets.
 
 ## Validation and expected scope
@@ -299,6 +353,19 @@ or malformed manifests. A fixture also runs the real partition runner in full
 and affected modes and compares the executed tests. Additional fixtures verify
 first-failure evidence, retry scope, cancellation and owned-child cleanup.
 Run these tests with `go test ./internal/citest ./scripts/ci-result`.
+
+### Checking for tests outside the import graph
+
+When changing selection or adding a cross-package check, search Go tests and
+helpers for module-root lookups, tree walks, globs, parent-relative reads and
+source parsing. Trace the paths back to the actual inputs; exclude temporary
+fixtures and distinguish benchmarks from tests run in CI. Compare each input's
+ordinary import closure and direct test consumers with the package that reads
+it. For example, the MCP hook-registration check reads hook sources, but MCP
+already tests against hooks directly. Repository-wide schema, staging-store and
+session-log checks have no such guarantee. Keep unrepresented readers in the
+selection and exercise the missing edge with a failing fixture. A source search
+cannot prove that every dynamic file dependency is covered.
 
 Historical selections before test-only edits were separated from production
 changes (203 root Go packages per target, when the full layout had 12 jobs)

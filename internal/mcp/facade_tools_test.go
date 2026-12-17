@@ -146,6 +146,53 @@ func TestCompactToolsListIsStaticAndBudgeted(t *testing.T) {
 	require.True(t, foundRead, "runtime tools/list omitted read")
 }
 
+func TestFacadeDiscoveryCorrections(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	call := facadeFrameCaller(t, srv, WithSessionID(t.Context(), "discovery"))
+	refusal := func(id int, tool string, args map[string]any) StructuredError {
+		t.Helper()
+		result := call(id, tool, args)
+		require.True(t, result.IsError, toolResultText(result))
+		var out StructuredError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(result)), &out))
+		require.Equal(t, ErrCodeInvalidArgument, out.ErrorCode)
+		return out
+	}
+
+	wrongTool := refusal(2, "workspace", map[string]any{"operation": "list_files"})
+	require.Contains(t, wrongTool.Message, `search(operation:"files"`)
+	require.Contains(t, wrongTool.Data, "valid_operations")
+	files := call(3, "search", map[string]any{"operation": "files", "query": "main.go"})
+	require.False(t, files.IsError, toolResultText(files))
+	var found findFilesResult
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(files)), &found))
+	require.NotEmpty(t, found.Files)
+	require.Equal(t, "main.go", found.Files[0].Path)
+
+	wrongField := refusal(4, "capabilities", map[string]any{"query": "edit.batch"})
+	require.Equal(t, "query", wrongField.Data["field"])
+	require.Contains(t, wrongField.Message, `capabilities(domain:"edit",operation:"batch",detail:"schema")`)
+	schema := call(5, "capabilities", map[string]any{"domain": "edit", "operation": "batch", "detail": "schema"})
+	require.False(t, schema.IsError, toolResultText(schema))
+	var capability map[string]any
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(schema)), &capability))
+	require.Contains(t, capability, "input_schema")
+	shape, ok := capability["request_shape"].(map[string]any)
+	require.True(t, ok)
+	require.NotEmpty(t, shape["changes"])
+
+	wrongMode := refusal(6, "search", map[string]any{
+		"operation": "text", "query": "foo|bar", "options": map[string]any{"regex": true},
+	})
+	require.Equal(t, "options.regex", wrongMode.Data["field"])
+	require.Equal(t, "options.regexp", wrongMode.Data["suggested_field"])
+	require.Contains(t, wrongMode.Message, "options.regexp:true")
+
+	srv.toolPolicyOperatorDeny = map[string]bool{"find_files": true}
+	blocked := refusal(7, "workspace", map[string]any{"operation": "list_files"})
+	require.NotContains(t, blocked.Message, "search(", "do not recommend a blocked tool")
+}
+
 func TestFacadeSchemasAcceptUniversalCLIOutput(t *testing.T) {
 	for _, name := range facadeToolNames() {
 		tool := facadeToolDefinition(name)

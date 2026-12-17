@@ -11,7 +11,26 @@ import (
 	"unicode/utf8"
 )
 
+// Only admit directories audited for readers outside the Go import graph.
+// A new bench package needs that review even if go list finds an owner.
+func benchmarkReadmeDir(name string) string {
+	dir, ok := strings.CutSuffix(name, "/README.md")
+	if !ok {
+		return ""
+	}
+	switch dir {
+	case "bench/baselines", "bench/check-budgets", "bench/daemon-latency",
+		"bench/daemon-mcp-replay", "bench/index-perf", "bench/load", "bench/perf",
+		"bench/receiptproof", "bench/release-gate", "bench/token-efficiency", "bench/wire-format":
+		return dir
+	}
+	return ""
+}
+
 func ordinaryDocumentationPath(name string) bool {
+	if benchmarkReadmeDir(name) != "" {
+		return true
+	}
 	if !strings.HasPrefix(name, "docs/") || !strings.HasSuffix(name, ".md") || strings.ContainsAny(name, "\\\x00\t\r\n:") || filepath.ToSlash(filepath.Clean(filepath.FromSlash(name))) != name {
 		return false
 	}
@@ -26,32 +45,66 @@ func ordinaryDocumentationPath(name string) bool {
 // Git's mode remains authoritative on platforms checking out tracked symlinks
 // as ordinary files. Literal pathspecs and the exact returned name prevent a
 // wildcard-shaped name from qualifying some other checkout entry.
-func (p *Planner) trackedInputs(ctx context.Context, head string, changes []Change) (set, error) {
-	verified := set{}
+func (p *Planner) checkTrackedBlob(ctx context.Context, head, name string) error {
+	out, err := p.exec(ctx, p.Env, "git", "--literal-pathspecs", "ls-tree", "-z", head, "--", name)
+	if err != nil {
+		return err
+	}
+	header, exact := strings.CutSuffix(out, "\t"+name+"\x00")
+	fields := strings.Fields(header)
+	if !exact || len(fields) != 3 || fields[0] != "100644" || fields[1] != "blob" || !commitSHA.MatchString(fields[2]) {
+		return fmt.Errorf("input is not an ordinary tracked blob: %s", name)
+	}
+	return nil
+}
+
+func (p *Planner) documentationInputs(ctx context.Context, head string, changes []Change, g Graph) (map[string]string, error) {
+	verified := map[string]string{}
 	for _, change := range changes {
 		name := change.Paths[0] // Plan has already checked ordinaryChange.
-		if !ordinaryDocumentationPath(name) && !strings.HasSuffix(name, "_test.go") {
+		if !ordinaryDocumentationPath(name) {
 			continue
 		}
-		out, err := p.exec(ctx, p.Env, "git", "--literal-pathspecs", "ls-tree", "-z", head, "--", name)
-		if err != nil {
+		if err := p.checkTrackedBlob(ctx, head, name); err != nil {
 			return nil, err
 		}
-		header, exact := strings.CutSuffix(out, "\t"+name+"\x00")
-		fields := strings.Fields(header)
-		if !exact || len(fields) != 3 || fields[0] != "100644" || fields[1] != "blob" || !commitSHA.MatchString(fields[2]) {
-			return nil, fmt.Errorf("input is not an ordinary tracked blob: %s", name)
+		// The path in the tested merge and the file validated below must
+		// describe the same input, not a dirty or untracked replacement.
+		if _, err := p.exec(ctx, p.Env, "git", "--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", head, "--", name); err != nil {
+			return nil, fmt.Errorf("cannot verify documentation against the tested merge: %s: %w", name, err)
 		}
-		verified.add(name)
+		owner := ""
+		if dir := benchmarkReadmeDir(name); dir != "" {
+			pkg := g.packageDirs[dir]
+			if pkg.owner == "" || pkg.builds != g.builds {
+				return nil, fmt.Errorf("benchmark README has no consistent package owner across targets and race builds: %s", name)
+			}
+			owner = pkg.owner
+		}
+		verified[name] = owner
 	}
 	return verified, nil
 }
 
-// Only docs outside known or uncertain Go package/module ownership may be
-// omitted. This checks the changed file's ancestors, never scans the source
-// tree or tries to infer arbitrary runtime file reads from Go source.
+// Called after Select has qualified every input. An owned README or a
+// document read directly by CLI tests cannot waive product jobs.
+func (g Graph) onlyProductIndependentDocs(changes []Change) bool {
+	if len(changes) == 0 || len(g.documentation) != len(changes) {
+		return false
+	}
+	for name, owner := range g.documentation {
+		if owner != "" || !strings.HasPrefix(name, "docs/") || cliAuditInput(name) {
+			return false
+		}
+	}
+	return true
+}
+
+// Only the verified README owner may contain Go files. All other ancestors,
+// including the containing directory of ordinary docs, must be unowned.
 func (g Graph) validateDocumentation(root, name string) error {
-	if _, owned := g.owners[name]; !g.tracked.has(name) || g.packageDirs == nil || owned {
+	owner, verified := g.documentation[name]
+	if _, owned := g.owners[name]; !verified || g.packageDirs == nil || owned || g.embeddedByTest(name) {
 		return fmt.Errorf("documentation has unknown, embedded or build input ownership: %s", name)
 	}
 	root, err := filepath.Abs(root)
@@ -74,7 +127,8 @@ func (g Graph) validateDocumentation(root, name string) error {
 		}
 		dir := filepath.Join(root, rel)
 		info, err := os.Lstat(dir)
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || g.packageDirs.has(filepath.ToSlash(rel)) {
+		ownerDir := owner != "" && i == len(parts)-1
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !ownerDir && g.packageDirs[filepath.ToSlash(rel)].builds != 0 {
 			return fmt.Errorf("documentation has unsupported ancestor/package ownership: %s", name)
 		}
 		checked = append(checked, struct {
@@ -87,7 +141,7 @@ func (g Graph) validateDocumentation(root, name string) error {
 		}
 		for _, entry := range entries {
 			input := entry.Name()
-			if strings.HasSuffix(input, ".go") || i > 0 && (input == "go.mod" || input == "go.sum" || input == "go.work" || input == "go.work.sum") {
+			if !ownerDir && strings.HasSuffix(input, ".go") || i > 0 && (input == "go.mod" || input == "go.sum" || input == "go.work" || input == "go.work.sum") {
 				return fmt.Errorf("documentation has uncertain package/module inputs: %s", name)
 			}
 		}

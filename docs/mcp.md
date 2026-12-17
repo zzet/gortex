@@ -44,7 +44,7 @@ Repository-local `.gortex.yaml` files cannot enable this machine-level permissio
 
 With the opt-in, daemon-unavailable launches—including `gortex mcp --index ...`—use a private temporary SQLite store that is removed on exit and rebuild the tree on every launch. `gortex mcp --proxy` never uses the embedded server, even with the opt-in. If the embedded server cannot be prepared, `gortex mcp` writes the reason to stderr and answers the host as it does without the opt-in.
 
-By default, an explicit `--index` stores the embedded notebook in the repository's `.gortex/` directory. Use `gortex mcp --index /path/to/repo --private-notebook` to keep the same index root and use the persistent user notebook cache instead. The daemon and embedded sessions with an inferred root also use this cache. The flag does not enable embedded mode or move existing entries.
+By default, an explicit `--index` stores the embedded notebook in the repository's `.gortex/` directory. Use `gortex mcp --index /path/to/repo --private-notebook` to keep the same index root and use the persistent user notebook cache instead. The daemon and embedded sessions with an inferred root also use this cache. Notebook entries saved there for one checkout can appear in sessions for other checkouts. The flag does not enable embedded mode or move existing entries.
 
 The embedded server is an agent session like any other MCP client: its working directory is the launch directory when that lies inside the indexed tree, caller-named paths stay confined to the indexed repository, and out-of-repository writes or `track_repository force` are refused. Use the `gortex` CLI against a running daemon for those.
 
@@ -169,15 +169,27 @@ GORTEX_TOOLS=compact gortex mcp
 With that surface, the client receives all 21 names in its first `tools/list`: `explore`, `search`, `read`, `relations`, `trace`, `analyze`, `ask`, `change`, `review`, `pr`, `recall`, `workspace`, `response`, `capabilities`, `edit`, `refactor`, `remember`, `workspace_admin`, `overlay`, `session`, and `publish_review`. They are static for the session—there is no `tools_search` promotion or `tools/list_changed` dependency. `capabilities` discovers operation schemas, not additional tool names. Session-lifetime controls use `session`, for example `{"operation":"subscribe","channel":"diagnostics"}`; durable workspace changes remain under `workspace_admin`.
 
 ```jsonc
+// Search file names with search.files, not workspace.list_files.
+{"name":"search","arguments":{"operation":"files","query":"server.go"}}
+
+// text matches a literal substring by default. Opt in for regex alternation.
+{"name":"search","arguments":{"operation":"text","query":"foo|bar"}}
+{"name":"search","arguments":{"operation":"text","query":"foo|bar","options":{"regexp":true}}}
+
 // Read a source file.
 {"name":"read","arguments":{"target":{"file":"internal/mcp/server.go"}}}
 
 // Preview a file edit; omit dry_run (or set false) to apply it.
 {"name":"edit","arguments":{"target":{"file":"internal/mcp/server.go"},"match":"old text","replacement":"new text","dry_run":true}}
 
-// Fetch the exact schema for a read operation.
-{"name":"capabilities","arguments":{"domain":"read","operation":"file","detail":"schema"}}
+// Preview a batch. Each change uses its own op and fields, not match/replacement.
+{"name":"edit","arguments":{"operation":"batch","changes":[{"op":"edit_file","path":"internal/mcp/server.go","old_string":"old text","new_string":"new text"}],"dry_run":true}}
+
+// Ask for the exact schema and request_shape examples by domain and operation, not query.
+{"name":"capabilities","arguments":{"domain":"edit","operation":"batch","detail":"schema"}}
 ```
+
+In the default coding-agent text view, a literal miss such as `foo|bar` may include a hint about `options.regexp:true`. The search never retries as a regex. Setting `options.regexp:false` or choosing an explicit output format suppresses the hint.
 
 The compact surface delegates to the existing handlers. Existing `agent`, `core`, `full`, and specialist presets retain their legacy schemas; the CLI, HTTP routes, and legacy MCP names remain compatible. Names shared by both surfaces (such as `explore`, `analyze`, and `review`) advertise the compact schema only in a compact session. See the [compact MCP surface specification](mcp-facade-v1.md) for effects, schemas, migration, and acceptance gates.
 
@@ -227,7 +239,16 @@ Eight built-in presets:
 
 For legacy presets, `tool_profile` and `tools_search` are always kept. The compact surface uses `capabilities` instead and is closed: it always contains exactly its 21 public tools, so `allow` / `deny` deltas are ignored for `facade-v1`. Select a legacy or custom surface when per-tool deltas are required.
 
-**Client-aware default.** With no higher-precedence selection, every MCP client connection gets the compact 21-tool surface in `hide` mode. `clientInfo.name` is informational and does not select the surface: an empty name gets the same tools as a named client. Only internal session-less callers (the HTTP dashboard and `/v1` REST routes) retain the server default. Client identity and wire format are separate: an unknown named client still gets the compact tools but remains on JSON unless it is independently GCX-capable. `GORTEX_TOOLS` always overrides. The `gortex mcp` proxy forwards its `GORTEX_TOOLS` / `--tools` to the daemon in the handshake, so a client's preset applies over the shared daemon (it can both narrow and widen the surface, not just subtract).
+**Client-aware default.** With no higher-precedence selection, every MCP client connection gets the compact 21-tool surface in `hide` mode. `clientInfo.name` is informational and does not select the surface: an empty name gets the same tools as a named client. Only internal session-less callers (the HTTP dashboard and `/v1` REST routes) retain the server default. Client identity and wire format are separate: an unknown named client still gets the compact tools but remains on JSON unless it is independently GCX-capable (or requests `format: "text"` explicitly on `read_file` / `search_text`). `GORTEX_TOOLS` always overrides. The `gortex mcp` proxy forwards its `GORTEX_TOOLS` / `--tools` to the daemon in the handshake, so a client's preset applies over the shared daemon (it can both narrow and widen the surface, not just subtract).
+
+### Line-addressable text view (`read.file` and `search.text`)
+
+When `format` is omitted, recognized coding-agent MCP sessions (`knownAgentClients`, `antigravity` / `antigravity-client`, and `codex-mcp-client`) receive a multiline, line-addressable `text` view for `read(operation:"file")` (`read_file`) and `search(operation:"text")` (`search_text`) instead of single-line JSON or TOON. Every other tool keeps its existing format negotiation (`defaultFormatForClient`), and unknown clients, CLI `gortex call`, hooks, and session-less `/v1` HTTP routes stay on JSON by default.
+
+- **Default display budgets:** `9,000` bytes for `antigravity` / `antigravity-client` (leaving headroom under Antigravity CLI's ~10 KB spill threshold) and `40,000` bytes for other coding agents and explicit `format: "text"`. Pass `output: { max_bytes: 0 }` (or `max_bytes: 0` / `max_tokens: 0`) to disable the display cap.
+- **`read.file` layout:** Short key-value header (`path`, `lines`, `bytes`, `etag`, optional provenance/warnings, and `next:` / `retrieve_full_line:` / `retrieve_full:` hints) followed by `---` and literal source lines (1 source line per output line, no JSON/HTML escaping). Following `next:` reproduces exact source windows; when budget truncation splits a bounded `offset`+`limit` read, `next:` carries the remaining limit so continuation stops at the requested end (and single-line overflow omits `next:` once that range is exhausted). A single over-budget line returns a UTF-8-safe prefix plus `retrieve_full_line:` (`max_bytes: 0`) and, when lines remain in range, `next:`. On budget-truncated transformed or binary reads, `retrieve_full:` repeats the same request (preserving read/transform options) with `max_bytes: 0` to disable the display budget.
+- **`search.text` layout:** Short header (`query`, `matches`, optional `scope` / `warning`) followed by `---` and one `<path>:<line> [<symbol>] <text>` row per line. Byte-budget truncation is reported separately from match-`limit` truncation (`matches: <shown>/<total>` vs `<shown>/<total>+`); oversized rows in multi-match overflows are capped per row with an exact `inspect full line:` hint so one minified line does not hide later matches.
+- **Opting out and opting in:** Pass `output: { format: "json" }` (or `"gcx"` / `"toon"`) on any client to restore JSON or TOON. Pass `output: { format: "text" }` (or `format: "text"`, including `gortex call --format text`) on any client to opt into the line-addressable text view explicitly. `capabilities(detail:"schema")` advertises `output.format` (`["json", "text", "gcx", "toon"]`), `output.max_bytes`, and `output.max_tokens` for `read.file` and `search.text`.
 
 **Instruction profiles.** The machine's active instruction profile (`gortex instructions switch <core|localization|full>` — see [`cli.md`](cli.md#gortex-instructions--instruction-profiles)) can carry a tool preset; sessions pick it up between the forwarded spec and the client-aware default. Full precedence: **forwarded spec (`GORTEX_TOOLS` / `--tools`) > operator-pinned `mcp.tools` config > active instruction profile > client-aware default > server default**. The operator's policy is a ceiling for every agent session, a forwarded spec and the client-aware default included: its `deny` entries are never published, offered by `tools_search`, or callable, in `defer` mode as well as `hide`, and a compact-surface operation that dispatches to a denied tool is refused (and reported unavailable by `capabilities`); when it is restrictive (`hide` mode or the `readonly` preset), a session can only narrow it. A repository's own deny entries and narrowing form a second ceiling for the sessions working in that repository only. The `gortex` CLI's own sessions declare the operator role and are not capped; Gortex's hooks declare a hook role with a fixed, read-mostly tool allowlist (feedback recording is its one write), exempt from the ceilings but not from deny entries (see [SECURITY.md](../SECURITY.md#how-a-session-is-classified)).
 
@@ -657,8 +678,8 @@ the durable transaction. The server allocates one if omitted and includes it in
 the success or `batch_transaction={...}` deadline response. Supply the ID
 before sending the edit if you need to recover from losing the entire reply.
 
-Clients can opt in with the tool argument `commit_evidence: "v1"` on `edit.batch`
-or `batch_edit`. Check the advertised enum first. Only the original committing
+Clients can request `commit_evidence: "v1"` or `commit_evidence: "v2"` on
+`edit.batch` or `batch_edit`. Check the advertised enum first. Only the original committing
 invocation receives `result._meta["gortex/commit_evidence"]`, even when graph
 publication is pending. **A deadline response carries no evidence**, even if
 the transaction subsequently commits. Previews, failures, rollback, status,
@@ -668,6 +689,8 @@ The envelope shares `version`, `transaction_id`, `disk_status` and, for linked
 worktrees, `checkout_id`, `checkout_incarnation` and `checkout_root` across its
 `files`. Each changed file has its resolved absolute `path`, `before_sha256` and
 `after_sha256` (empty for absence). No source text is returned in evidence.
+`version` echoes the requested version. In v2, optional `graph_status` mirrors
+the response at reply time. It is for display, not proof of the write.
 
 - `replacements` lists actual execution order, one entry per occurrence, including
   `replace_all`. `edit_index` indexes the original request array from zero. `offset`
@@ -682,6 +705,27 @@ worktrees, `checkout_id`, `checkout_incarnation` and `checkout_root` across its
   `replacement_limit` (1,024 occurrences per batch), or `missing_replacements`
   (the write committed but no replacement record was available). Skip these
   files unless you already have both verified images.
+
+For exact matches both versions use the request bytes verbatim. Version 1
+omits replacements for the entire file if any match needed line-ending
+normalization. In v2, each such `edit_file` or `edit_symbol` occurrence has
+an `eol` field. Exact occurrences never have it. To reverse a normalized match:
+
+1. Replace CRLF with LF **once** in both request fragments, preserving lone CRs.
+2. Restore each LF in the old fragment using `eol`: `lf` or `crlf` for a uniform
+   removed span, or `mixed` with `crlf_mask`. Only mixed spans have a mask.
+   Decode it as canonical padded standard Base64, one bit per LF, least
+   significant bit first in each byte. A set bit means CRLF; clear means LF.
+   The byte length is the LF count rounded up to whole bytes (eight LFs per
+   byte). Unused high bits are zero.
+3. Expand each LF in the new fragment to CRLF only if a strict majority of
+   the removed span's line endings were CRLF. Ties use LF. Check these actual
+   bytes against `inserted_bytes` and the file at `offset` before reversing.
+   Different occurrences of `replace_all` can have different lengths.
+
+If the original span cannot be reconstructed or the batch would exceed
+64 KiB of decoded masks, v2 reports `reason: "eol_normalized"` for the whole
+file instead of returning partial evidence.
 
 Query the original checkout with `change` operation `receipt` and
 `options.transaction_id`, or ask for batch status without edits. Neither lookup
@@ -917,7 +961,7 @@ Gortex captures every large tool response into a bounded per-session ring; these
 |------|-------------|
 | `get_communities` | Functional clusters (Louvain). Without `id`: list all. With `id`: members and cohesion for one community. Members and files are clamped to the session workspace; the partition is global, so a `repo`/`project`/`scope` narrowing is widened to the workspace and the response discloses it |
 | `get_processes` | Discovered execution flows. Without `id`: list all. With `id`: step-by-step trace. Clamped to the session workspace and narrowed further by `repo`/`project`/`scope` — out-of-scope steps are excised by subtree so the surviving chain keeps its real call shape |
-| `detect_changes` | Git diff mapped to affected symbols, plus a file-level view (`changed_files` / `file_changes` with added/modified/deleted/renamed) that stays populated for changes carrying no indexed symbol. Untracked and ignored files are not observed — every scope reads `git diff`. When Git cannot discover a repository from a plain folder, detect answers `not_a_git_repository` with a hint to `change(operation:"ranges")`, which reads the graph. |
+| `detect_changes` | Git diff mapped to affected symbols, plus a file-level view (`changed_files` / `file_changes` with added/modified/deleted/renamed) that stays populated for changes carrying no indexed symbol. Optional `path` (`change.detect` → `target.file`) selects one file, including both sides of a rename. `unstaged` and `all` include non-ignored untracked files; `staged` and `compare` use tracked diff entries only. When Git cannot discover a repository from a plain folder, detect answers `not_a_git_repository` with a hint to `change(operation:"ranges")`, which reads the graph. |
 | `index_repository` | Index or re-index a repository path |
 | `reindex_repository` | Incrementally re-index a tracked repository — whole-root, or scoped to an optional `paths` subset. Multi-repo aware |
 | `contracts` | API contracts. `action: "list"` (default): detected HTTP/gRPC/GraphQL/topics/WebSocket/env/OpenAPI. `action: "check"`: orphan providers/consumers |
@@ -1058,7 +1102,7 @@ The view is resolved before the session's overlay is prepared, so pushed editor 
 
 ### Freshness rider
 
-Every view-aware response says which view answered, in the same `freshness` block file-drift provenance already uses. It always rides on the response envelope's `_meta`, and is additionally merged into the payload where the wire format has a home for it — into a JSON object's own `freshness`, or into a GCX header's meta channel — so a client that reads only the payload still sees it. Shapes with no structural home (TOON, the one-line text form, a diagram) carry it on the envelope alone. An empty field is omitted.
+Every view-aware response says which view answered, in the same `freshness` block file-drift provenance already uses. It always rides on the response envelope's `_meta`, and is additionally merged into the payload where the wire format has a home for it — into a JSON object's own `freshness`, into a GCX header's meta channel, or as a leading `view:` header line on line-addressable `text` `read_file`/`search_text` responses (preceded by `declarations: pending (N files)` when a worktree route is behind) — so a client that reads only the payload still sees it. Shapes with no structural home (TOON, other plain-text responses, diagrams) carry it on the envelope alone. An empty field is omitted.
 
 | Field | Meaning |
 |---|---|

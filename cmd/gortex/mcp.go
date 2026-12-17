@@ -296,7 +296,7 @@ func prepareEmbeddedMCP(ctx context.Context, configPath, flagIndex string, logge
 	if cwdErr != nil {
 		launchCWD = ""
 	}
-	plan := resolveEmbeddedIndex(flagIndex, launchCWD, global)
+	plan := resolveEmbeddedIndex(flagIndex, launchCWD, mcpPrivateNotebook, global)
 	// The chosen root is checked as a served root, and so is the worktree a
 	// bare root maps to. The launch directory counts only when it is that
 	// root (an inferred index): a refused one serves nothing, and a host that

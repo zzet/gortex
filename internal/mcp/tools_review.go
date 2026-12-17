@@ -80,6 +80,7 @@ func (s *Server) registerReviewTools() {
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed first; truncation metadata rides on the response. Omit for no cap.")),
 			mcp.WithNumber("max_tokens", mcp.Description("Token budget for the response and the internal review pack handed to the LLM.")),
+			withScopeParams("project", "ref", "workspace"),
 		),
 		s.handleReviewPack,
 	)
@@ -123,6 +124,7 @@ func (s *Server) registerReviewTools() {
 			mcp.WithBoolean("dry_run", mcp.Description("Build and return the would-post (already-redacted) payloads without any network call. Default: false.")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx, or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. Omit for no cap.")),
+			withScopeParams("project", "ref", "workspace"),
 		),
 		s.handlePostReview,
 	)

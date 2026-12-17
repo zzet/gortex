@@ -54,6 +54,20 @@ func createBareOwnerTransitions(tx *sql.Tx) error {
 	return err
 }
 
+// A pre-release v45 journal lacked staged intents. Later opens could advance the version without altering the table.
+func ensureBareOwnerTargetIntent(db *sql.DB) error {
+	columns, err := nonGeneratedColumns(db, "bare_owner_transitions")
+	if err != nil {
+		return err
+	}
+	const legacy = "graph_id,repo_prefix,source_id,transition_id,observation,phase,reason,operator_required,mutable_receipt,new_generation_id"
+	if strings.Join(columns, ",") != legacy {
+		return nil
+	}
+	_, err = db.Exec(`ALTER TABLE bare_owner_transitions ADD COLUMN staged_target_intent TEXT NOT NULL DEFAULT ''`)
+	return err
+}
+
 // BareOwnerObservation combines the verified Git/config mapping with the catalog snapshot it authorizes.
 type BareOwnerObservation struct {
 	Graph                                     DedicatedGraph
