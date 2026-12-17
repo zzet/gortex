@@ -114,7 +114,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 	}
 
 	// Structural edges like defines and member_of do not block deletion.
-	refs := collectReferencingEdges(g, id)
+	refs := collectReferencingEdges(g, node)
 	// A call that an edit added and the graph has not read yet blocks the
 	// delete like a graph reference does: a provisional reference here, a
 	// manual patch in propagate mode. The same snapshot labels the answer.
@@ -398,7 +398,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 	}
 	currentGaps := s.laggingMutationReceipts(ctx)
 	currentProvisional := s.provisionalSites(g, currentGaps, currentNode)
-	currentRefs := collectReferencingEdges(g, id)
+	currentRefs := collectReferencingEdges(g, currentNode)
 	for _, site := range currentProvisional {
 		currentRefs = append(currentRefs, safeDeleteReference{Kind: "provisional", FilePath: site.File, Line: site.Line})
 	}
@@ -836,11 +836,20 @@ func workspaceKey(n *graph.Node) string {
 	return n.RepoPrefix
 }
 
+// A use disappears with the declaration only when its entire source span
+// is known to be inside it. Relative paths can repeat across repositories.
+func insideDeleteSpan(target, from *graph.Node) bool {
+	return target.FilePath != "" && from.FilePath == target.FilePath &&
+		from.RepoPrefix == target.RepoPrefix && workspaceKey(from) == workspaceKey(target) &&
+		target.StartLine > 0 && from.StartLine >= target.StartLine &&
+		from.EndLine >= from.StartLine && from.EndLine <= target.EndLine
+}
+
 // collectReferencingEdges returns the distinct use sites that block deletion.
-func collectReferencingEdges(g graph.Reader, id string) []safeDeleteReference {
+func collectReferencingEdges(g graph.Reader, target *graph.Node) []safeDeleteReference {
 	out := make([]safeDeleteReference, 0)
 	seen := map[string]bool{}
-	for _, e := range g.GetInEdges(id) {
+	for _, e := range g.GetInEdges(target.ID) {
 		if !graph.IsSymbolUse(e.Kind) {
 			continue
 		}
@@ -851,6 +860,9 @@ func collectReferencingEdges(g graph.Reader, id string) []safeDeleteReference {
 		seen[key] = true
 		row := safeDeleteReference{FromID: e.From, Kind: string(e.Kind), Line: e.Line, FilePath: e.FilePath}
 		if from := g.GetNode(e.From); from != nil {
+			if insideDeleteSpan(target, from) {
+				continue
+			}
 			row.FromName = from.Name
 			if row.FilePath == "" {
 				row.FilePath = from.FilePath

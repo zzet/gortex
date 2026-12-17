@@ -60,6 +60,9 @@ func (s *Server) buildPropagationPlanForPhase(ctx context.Context, g graph.Reade
 		patch := callerPatch{File: edge.FilePath, Line: edge.Line, Action: "manual", Reason: "reference has no verified isolated source occurrence", from: edge.From, target: edge.To, kind: edge.Kind}
 		caller := g.GetNode(edge.From)
 		if caller != nil {
+			if insideDeleteSpan(target, caller) {
+				continue
+			}
 			patch.CallerName = caller.Name
 			if patch.File == "" {
 				patch.File = caller.FilePath
