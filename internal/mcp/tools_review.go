@@ -80,6 +80,7 @@ func (s *Server) registerReviewTools() {
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed first; truncation metadata rides on the response. Omit for no cap.")),
 			mcp.WithNumber("max_tokens", mcp.Description("Token budget for the response and the internal review pack handed to the LLM.")),
+			withScopeParams("project", "ref", "workspace"),
 		),
 		s.handleReviewPack,
 	)
@@ -123,6 +124,7 @@ func (s *Server) registerReviewTools() {
 			mcp.WithBoolean("dry_run", mcp.Description("Build and return the would-post (already-redacted) payloads without any network call. Default: false.")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx, or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. Omit for no cap.")),
+			withScopeParams("project", "ref", "workspace"),
 		),
 		s.handlePostReview,
 	)
@@ -635,9 +637,14 @@ func (s *Server) handleReview(ctx context.Context, req mcp.CallToolRequest) (*mc
 // on PK miss), reads each file once through a repository-rooted descriptor,
 // and runs all review detectors in single-parse RunBundle passes.
 func (s *Server) reviewRulepackMatches(ctx context.Context, changedFiles []string, domain analysis.PathDomain, repoPrefix string, allowedRepos map[string]bool) []astquery.Match {
+	kept, _ := s.reviewRulepackMatchesDetailed(ctx, changedFiles, domain, repoPrefix, allowedRepos)
+	return kept
+}
+
+func (s *Server) reviewRulepackMatchesDetailed(ctx context.Context, changedFiles []string, domain analysis.PathDomain, repoPrefix string, allowedRepos map[string]bool) ([]astquery.Match, int) {
 	collected := s.runReviewRulepackChangedFiles(ctx, changedFiles, domain, repoPrefix, allowedRepos)
 	if len(collected) == 0 {
-		return nil
+		return nil, 0
 	}
 
 	// Graph-grounding post-pass: drop the N+1 / check-then-act rows the resolved
@@ -646,11 +653,11 @@ func (s *Server) reviewRulepackMatches(ctx context.Context, changedFiles []strin
 	// post-match enrichment must precede it; path rewriting still happens only
 	// after the surviving rows are known.
 	s.enrichASTMatchesContext(ctx, collected)
-	kept := review.GroundReviewMatches(s.readerFor(ctx), collected)
+	kept, withheld := review.GroundReviewMatchesDetailed(s.readerFor(ctx), collected)
 	for i := range kept {
 		kept[i].File = reviewRepoRelPath(kept[i].File, repoPrefix)
 	}
-	return kept
+	return kept, withheld
 }
 
 // reviewChangedGraphPaths maps a changeset's file paths onto the vocabulary the
@@ -1194,7 +1201,7 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 	changeView := prep.changeView
 	changedSyms := s.classifyChangedSymbols(ctx, diff, changeView, impact)
 
-	verCmd := review.VerificationCommand(testTargets, reviewPackLang(diff))
+	verCmd := review.VerificationCommand(testTargets, reviewPackLang(diff), s.goPackageLocator(ctx))
 
 	// Cost bound: run a speculative preview_edit for the high-risk (d=1-heavy)
 	// changed symbols only — skipped when disk reads are disallowed (e.g. git_ref).

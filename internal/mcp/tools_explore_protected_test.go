@@ -129,9 +129,9 @@ func TestReserveExploreConceptImplementationPrioritizesBehavioralLeadOverDiagnos
 		ID: "repo/state.go::ObservedState", Name: "ObservedState", Kind: graph.KindField,
 	}}
 	primary := &rerank.Candidate{Node: &graph.Node{
-		ID:       "repo/search.go::SearchWorker.search_input_path_diagnostic_version",
-		Name:     "search_input_path_diagnostic_version",
-		QualName: "SearchWorker.search_input_path_diagnostic_version",
+		ID:       "repo/search.go::SearchWorker.search_input_path_diagnostic_version_report",
+		Name:     "search_input_path_diagnostic_version_report",
+		QualName: "SearchWorker.search_input_path_diagnostic_version_report",
 		FilePath: "repo/search.go", Kind: graph.KindMethod,
 	}}
 	diagnostic := &rerank.Candidate{Node: &graph.Node{

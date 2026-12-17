@@ -184,62 +184,156 @@ func TestCheckoutRefreshDeferralAndTimeoutRemainPending(t *testing.T) {
 	}
 }
 
+// A ticket whose first cycle ended without serving it (deferred at lane
+// admission, rescheduled because the tree moved under its sample, or failed
+// with a retryable error) is carried: the cycle that serves it is not its
+// first try, so the receipt records no P and B reads no_accepted_witness. That
+// holds whether the cycles start a tick apart or in the same tick, as they can
+// on a clock that steps in ticks, however many cycles carried the ticket, and
+// when a later request raises the serving cycle's range above it. Each case
+// runs in a bubble, whose clock moves only when the test sleeps. A ticket
+// served by its first cycle keeps that cycle's P, its first try, on the same
+// clock, even when its record was open through a cycle that served another
+// ticket.
 func TestCheckoutRefreshCarriedTicketDoesNotReportFinalCycleAsFirstTry(t *testing.T) {
-	f := newCoordinatorFixture(t)
-	gate := newViewBuildGateWithLimits(0, defaultBackgroundViewBuildQueueLimit)
-	gate.Open()
-	c := f.coordinator(t, CheckoutCoordinatorConfig{Gate: gate, Debounce: time.Hour, debounceDemand: true})
-	if out := c.reconcile(t.Context()); out.Err != nil || out.DirtyGenerationID == 0 {
-		t.Fatalf("initial reconcile: %+v", out)
-	}
-	l := &CheckoutLifecycle{catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+	for _, tc := range []struct {
+		name    string
+		first   []string      // how each cycle before the serving one ended; none when the first served the ticket
+		gap     time.Duration // how far the clock moves between the ticket's first cycle and the serving one
+		later   bool          // a fresh request is admitted after the ticket's first cycle, before the serving one
+		foreign bool          // the record is open, unbound, through a cycle serving another ticket
+	}{
+		{name: "deferred cycle a tick earlier", first: []string{"deferred"}, gap: windowsClockTick},
+		{name: "deferred cycle in the same tick, a later request joining the serving one", first: []string{"deferred"}, later: true},
+		{name: "rescheduled cycle a tick earlier", first: []string{"rescheduled"}, gap: windowsClockTick},
+		{name: "rescheduled cycle in the same tick", first: []string{"rescheduled"}},
+		{name: "deferred, rescheduled and retried cycles in the same tick", first: []string{"deferred", "rescheduled", "retried"}},
+		{name: "served by its first cycle, after a cycle serving another ticket", foreign: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCoordinatorFixture(t)
+			synctest.Test(t, func(t *testing.T) {
+				gate := newViewBuildGateWithLimits(0, defaultBackgroundViewBuildQueueLimit)
+				gate.Open()
+				c := f.coordinator(t, CheckoutCoordinatorConfig{Gate: gate, Debounce: time.Hour, debounceDemand: true})
+				if out := c.reconcile(t.Context()); out.Err != nil || out.DirtyGenerationID == 0 {
+					t.Fatalf("initial reconcile: %+v", out)
+				}
+				l := &CheckoutLifecycle{catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
 
-	origin := time.Now()
-	record := DefaultPublicationPhases().Begin(f.checkoutID, fmt.Sprintf("carried-edit-%d", origin.UnixNano()), PublicationSourceMCPEdit, origin)
-	m, err := l.BeginCheckoutMutation(t.Context(), f.checkoutID, f.worktree, f.route().RouteEpoch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Prepare(t.Context()); err != nil {
-		m.Close()
-		t.Fatal(err)
-	}
-	builderWriteFile(t, f.worktree, "helper.go", "package fixture\nfunc CarriedHelper() {}\n")
-	ticket, err := m.EnqueueRefresh(WithPublicationRecord(t.Context(), record), filepath.Join(f.worktree, "helper.go"))
-	if err != nil {
-		m.Close()
-		t.Fatal(err)
-	}
-	m.Close()
+				origin := time.Now()
+				// The key names this run's own worktree: every bubble's clock
+				// starts at the same instant, and the recorder is the daemon's.
+				record := DefaultPublicationPhases().Begin(f.checkoutID, "carried-edit-"+f.worktree, PublicationSourceMCPEdit, origin)
+				if tc.foreign {
+					other, err := l.RequestBoundCheckoutRefresh(t.Context(), f.checkoutID, f.worktree)
+					if err != nil {
+						t.Fatal(err)
+					}
+					c.cycle(t.Context())
+					if result := awaitCheckoutRefresh(t, other); result.Err != nil {
+						t.Fatalf("the other ticket's cycle did not serve it: %+v", result)
+					}
+				}
+				m, err := l.BeginCheckoutMutation(t.Context(), f.checkoutID, f.worktree, f.route().RouteEpoch)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := m.Prepare(t.Context()); err != nil {
+					m.Close()
+					t.Fatal(err)
+				}
+				builderWriteFile(t, f.worktree, "helper.go", "package fixture\nfunc CarriedHelper() {}\n")
+				// The ticket is queued a tick after the write: a sample that started
+				// at the instant asked from is reused, and Prepare's, taken before
+				// the write, would not hold the edit.
+				time.Sleep(windowsClockTick)
+				ticket, err := m.EnqueueRefresh(WithPublicationRecord(t.Context(), record), filepath.Join(f.worktree, "helper.go"))
+				if err != nil {
+					m.Close()
+					t.Fatal(err)
+				}
+				m.Close()
 
-	blocker, err := gate.Acquire(t.Context(), ViewBuildBackground)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer blocker()
-	var outcomes []CheckoutCycle
-	c.cycleDone = func(out CheckoutCycle) { outcomes = append(outcomes, out) }
-	c.cycle(t.Context())
-	assertCheckoutRefreshPending(t, ticket)
-	if len(outcomes) != 1 || !outcomes[0].Deferred {
-		t.Fatalf("first cycle outcomes = %+v, want one deferred cycle", outcomes)
-	}
-	if _, found := phaseOffsets(record.Snapshot())[PublicationCycleStarted]; !found {
-		t.Fatalf("the deferred cycle did not mark cycle_started: %+v", record.Snapshot().Phases)
-	}
+				var outcomes []CheckoutCycle
+				c.cycleDone = func(out CheckoutCycle) { outcomes = append(outcomes, out) }
+				for i, how := range tc.first {
+					switch how {
+					case "deferred":
+						blocker, err := gate.Acquire(t.Context(), ViewBuildBackground)
+						if err != nil {
+							t.Fatal(err)
+						}
+						c.cycle(t.Context())
+						blocker()
+					case "rescheduled":
+						moved := fmt.Errorf("gitstate: fingerprint dirty content in %s: %w: %w", f.worktree, gitstate.ErrDirtyUnavailable,
+							fmt.Errorf("dirty path %q changed while sampling: %w", "helper.go", gitstate.ErrDirtyMoved))
+						c.cycleSampleHook = func(context.Context) error { return moved }
+						c.cycle(t.Context())
+						c.cycleSampleHook = nil
+					case "retried":
+						busy := fmt.Errorf("checkout cycle: %w", ErrViewBuildQueueFull)
+						c.cycleSampleHook = func(context.Context) error { return busy }
+						c.cycle(t.Context())
+						c.cycleSampleHook = nil
+					}
+					assertCheckoutRefreshPending(t, ticket)
+					if len(outcomes) != i+1 || outcomes[i].Deferred != (how == "deferred") || outcomes[i].Rescheduled != (how == "rescheduled") ||
+						(how == "retried" && outcomes[i].Err == nil) {
+						t.Fatalf("cycle %d outcomes = %+v, want a %s cycle", i+1, outcomes, how)
+					}
+					if _, found := phaseOffsets(record.Snapshot())[PublicationCycleStarted]; !found {
+						t.Fatalf("the %s cycle did not mark cycle_started: %+v", how, record.Snapshot().Phases)
+					}
+				}
+				time.Sleep(tc.gap)
+				var later *CheckoutRefreshTicket
+				if tc.later {
+					if later, err = l.RequestBoundCheckoutRefresh(t.Context(), f.checkoutID, f.worktree); err != nil {
+						t.Fatal(err)
+					}
+					if later.Ticket.Generation <= ticket.Ticket.Generation {
+						t.Fatalf("the later request's ticket %d is not above the edit's %d", later.Ticket.Generation, ticket.Ticket.Generation)
+					}
+				}
 
-	blocker()
-	c.cycle(t.Context())
-	result := awaitCheckoutRefresh(t, ticket)
-	if result.Err != nil || !result.Reindexed {
-		t.Fatalf("carried ticket did not publish: %+v", result)
+				c.cycle(t.Context())
+				result := awaitCheckoutRefresh(t, ticket)
+				if result.Err != nil || !result.Reindexed {
+					t.Fatalf("ticket did not publish: %+v", result)
+				}
+				if later != nil {
+					if result := awaitCheckoutRefresh(t, later); result.Err != nil {
+						t.Fatalf("the later request was not served with the edit: %+v", result)
+					}
+				}
+				snapshot := record.Snapshot()
+				firstStarted := origin.Add(time.Duration(phaseOffsets(snapshot)[PublicationCycleStarted]))
+				served := outcomes[len(outcomes)-1].cycleStarted
+				if gap := served.Sub(firstStarted); gap != tc.gap {
+					t.Fatalf("the serving cycle started %v after the ticket's first cycle, want %v", gap, tc.gap)
+				}
+				window := snapshot.EditTimings().Window
+				if len(tc.first) == 0 {
+					if why := owedCycleWindowRefusal(snapshot); why != "" {
+						t.Fatalf("the first cycle's P was refused: %s; window %+v, phases %+v", why, window, snapshot.Phases)
+					}
+					if p := window.PatchAccounting; p.AttemptRetry != 0 || p.AttemptTicket != ticket.Ticket.Generation {
+						t.Fatalf("the first cycle's P is attempt %d retry %d, want the ticket's first try: attempt %d retry 0",
+							p.AttemptTicket, p.AttemptRetry, ticket.Ticket.Generation)
+					}
+					requireCheckoutBackgroundRefusal(t, tc.name, record, ticket.Ticket.Generation, "physical_window_retained")
+					return
+				}
+				if window.PatchWallMS != nil || window.PatchAccounting != nil {
+					t.Fatalf("a ticket carried from %v cycles %v before the serving one was reported as a first-try P: accounting %+v, phases %+v",
+						tc.first, tc.gap, window.PatchAccounting, snapshot.Phases)
+				}
+				requireCheckoutBackgroundRefusal(t, tc.name, record, ticket.Ticket.Generation, "no_accepted_witness")
+			})
+		})
 	}
-	snapshot := record.Snapshot()
-	window := snapshot.EditTimings().Window
-	if window.PatchWallMS != nil || window.PatchAccounting != nil {
-		t.Fatalf("the completing cycle was reported as a first-try P: %+v", window)
-	}
-	requireCheckoutBackgroundRefusal(t, "carried ticket", record, ticket.Ticket.Generation, "no_accepted_witness")
 }
 
 type checkoutRefreshTestCodedError int
@@ -386,6 +480,96 @@ func TestCheckoutRefreshWALPublicationResetsBackoffWithLateTicket(t *testing.T) 
 		require.NoError(t, next.Err)
 		require.Equal(t, 300*time.Millisecond, time.Since(start), "late ticket inherited the previous publication's delay")
 	})
+}
+
+// Four refusals grow the clock to 2.4 s (next retry at 4.5 s). A ticket that
+// arrives at 2.2 s is answered by the next cycle:
+//   - a background ticket waits for the clock, even with headroom back;
+//   - an edit runs at once when headroom is back;
+//   - an edit under a pinned WAL is retried within 1 s, and its cycle runs at
+//     the first retry after headroom returns;
+//   - a background ticket under a pinned WAL keeps doubling the clock.
+func TestCheckoutRefreshWALBackoffAnswersWaitingEdit(t *testing.T) {
+	const ms = time.Millisecond
+	for _, tc := range []struct {
+		name         string
+		edit         bool
+		unpinAt      time.Duration   // WAL over the mark from the late ticket until then; 0 never pinned
+		wantChecks   []time.Duration // headroom checks from the late ticket on
+		wantAnswered time.Duration
+	}{
+		{name: "background_with_headroom", wantChecks: []time.Duration{4500 * ms}, wantAnswered: 4500 * ms},
+		{name: "edit_with_headroom", edit: true, wantChecks: []time.Duration{2200 * ms, 2200 * ms}, wantAnswered: 2200 * ms},
+		{name: "edit_under_pinned_wal", edit: true, unpinAt: 3500 * ms, wantChecks: []time.Duration{2200 * ms, 3200 * ms, 4200 * ms}, wantAnswered: 4200 * ms},
+		{name: "background_under_pinned_wal", unpinAt: 5000 * ms, wantChecks: []time.Duration{4500 * ms, 9300 * ms}, wantAnswered: 9300 * ms},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				terminal := errors.New("answered")
+				refused := fmt.Errorf("%w: %w", store_sqlite.ErrWarmupWALPressure, context.DeadlineExceeded)
+				var mu sync.Mutex
+				var attempts []time.Duration
+				var checks []time.Duration
+				var late atomic.Bool
+				var pinned atomic.Bool
+				start := time.Now()
+				c := &CheckoutCoordinator{checkoutID: "wal-edit-" + tc.name, root: ".", lifetime: t.Context(), quiet: 10 * ms,
+					signal: make(chan struct{}, 1), demand: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
+				c.announceWrite = func() func() { return func() {} }
+				c.refreshWALReadyCheck = func() bool {
+					if late.Load() {
+						mu.Lock()
+						checks = append(checks, time.Since(start))
+						mu.Unlock()
+					}
+					return !pinned.Load()
+				}
+				c.cyclePreflight = func(context.Context) (CheckoutCycle, bool) {
+					mu.Lock()
+					attempts = append(attempts, time.Since(start))
+					n := len(attempts)
+					mu.Unlock()
+					if n <= 4 {
+						return CheckoutCycle{Err: refused}, true
+					}
+					return CheckoutCycle{Err: terminal}, true
+				}
+				enqueue := func(edit bool) *CheckoutRefreshTicket {
+					done := make(chan MutationResult, 1)
+					r := &checkoutRefreshRequest{ticket: &CheckoutRefreshTicket{Ticket: &MutationTicket{Done: done}}, done: done, interactiveEdit: edit}
+					ticket, err := c.enqueueCheckoutRefresh(r, false)
+					require.NoError(t, err)
+					synctest.Wait()
+					return ticket
+				}
+				go c.run()
+				defer c.Close()
+				first := enqueue(false)
+				time.Sleep(time.Until(start.Add(2200 * ms)))
+				synctest.Wait()
+				mu.Lock()
+				require.Equal(t, []time.Duration{0, 300 * ms, 900 * ms, 2100 * ms}, attempts, "refusals before the late ticket")
+				mu.Unlock()
+				pinned.Store(tc.unpinAt > 0)
+				late.Store(true)
+				second := enqueue(tc.edit)
+				if tc.unpinAt > 0 {
+					time.Sleep(time.Until(start.Add(tc.unpinAt)))
+					pinned.Store(false)
+				}
+				for _, ticket := range []*CheckoutRefreshTicket{second, first} {
+					got := awaitCheckoutRefresh(t, ticket)
+					require.ErrorIs(t, got.Err, terminal)
+				}
+				require.Equal(t, tc.wantAnswered, time.Since(start), "late ticket answered")
+				mu.Lock()
+				defer mu.Unlock()
+				require.Equal(t, tc.wantAnswered, attempts[len(attempts)-1], "answering cycle")
+				require.Len(t, attempts, 5, "retries under a pinned WAL entered a cycle")
+				require.Equal(t, tc.wantChecks, checks, "headroom checks")
+			})
+		})
+	}
 }
 
 // Force the sparse manifest path. Once it has written real payload, pin the

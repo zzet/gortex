@@ -74,6 +74,9 @@ type realController struct {
 	// (SetBuildGate). Status reads its holder and queues; nil leaves the
 	// build-lane block out.
 	buildGate *indexer.ViewBuildGate
+	// health answers /v1/health, /healthz and the status health block. Nil
+	// in controllers built by hand; the status then omits the block.
+	health *healthMonitor
 
 	// Probe-only filesystem discovery is coalesced and bounded separately from
 	// the controller lock. A stalled mount must not pin a probe or grow workers.
@@ -947,6 +950,7 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 	resp := daemon.ProbeResponse{
 		Ready:                  c.ready.Load(),
 		Enriched:               c.enriched.Load(),
+		RelationsPending:       c.multiIndexer != nil && c.multiIndexer.RelationsPending(),
 		WarmupIncomplete:       c.warmupIncomplete.Load(),
 		WarmupIncompleteReason: loadString(&c.incompleteReason),
 		EnrichmentPartial:      loadString(&c.enrichmentPartial),
@@ -991,10 +995,14 @@ func (c *realController) Probe(ctx context.Context) (daemon.ProbeResponse, error
 		if rec, ok := c.multiIndexer.RepoLoadFor(path); ok {
 			repo.State = publicRepoState(rec.State)
 			repo.StateReason = rec.Reason
+			repo.RetryStopped = rec.RetryStopped
 			if rec.ErrorCode == daemon.ErrPrefixCollision {
 				repo.State = daemon.RepoStatePrefixCollision
 				repo.ErrorCode, repo.OwnerPath, repo.OwnerState = rec.ErrorCode, rec.OwnerPath, rec.OwnerState
 			}
+		}
+		if c.multiIndexer != nil && repo.State != daemon.RepoStatePrefixCollision && repo.State != daemon.RepoStateMissing {
+			repo.RestampState = c.multiIndexer.SlugRestampState(repo.Prefix)
 		}
 		resp.TrackedRepos = append(resp.TrackedRepos, repo)
 	}
@@ -1211,13 +1219,23 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	tracked := append(table.tracked, reconcileUnloadedRepos(configRepos, repoMissing, table.tracked, ready)...)
 	for i := range tracked {
 		rec, ok := c.multiIndexer.RepoLoadFor(tracked[i].Path)
-		if ok && rec.ErrorCode == daemon.ErrPrefixCollision {
+		if !ok {
+			continue
+		}
+		switch {
+		case rec.ErrorCode == daemon.ErrPrefixCollision:
 			tracked[i].Unloaded, tracked[i].Loading = true, false
 			tracked[i].ErrorCode, tracked[i].OwnerPath, tracked[i].OwnerState = rec.ErrorCode, rec.OwnerPath, rec.OwnerState
-		} else if stage, done, total, percent, rebuilding := rec.RebuildProgress(); ok && rebuilding {
-			tracked[i].Loading, tracked[i].Rebuilding = true, true
-			tracked[i].RebuildPhase, tracked[i].RebuildPercent = stage, percent
-			tracked[i].RebuildFilesDone, tracked[i].RebuildFilesTotal = done, total
+		case rec.State.Unavailable() && tracked[i].Unloaded:
+			tracked[i].Loading = false
+			tracked[i].LoadState, tracked[i].LoadReason, tracked[i].RetryStopped = string(rec.State), rec.Reason, rec.RetryStopped
+			markFailedRepoLoad(&tracked[i], rec)
+		default:
+			if stage, done, total, percent, rebuilding := rec.RebuildProgress(); rebuilding {
+				tracked[i].Loading, tracked[i].Rebuilding = true, true
+				tracked[i].RebuildPhase, tracked[i].RebuildPercent = stage, percent
+				tracked[i].RebuildFilesDone, tracked[i].RebuildFilesTotal = done, total
+			}
 		}
 	}
 
@@ -1254,10 +1272,19 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	resp.WarmupIncompleteReason = loadString(&c.incompleteReason)
 	resp.EnrichmentPartial = loadString(&c.enrichmentPartial)
 	resp.WorkOutstanding = daemon.WorkOutstandingFor(g, trackedPrefixFilter(tracked))
+	if c.health != nil {
+		health := c.health.Snapshot()
+		resp.Health = &health
+	}
 	if c.multiIndexer != nil {
 		resp.RepositoryLanes = c.multiIndexer.RepositoryLanes()
 		topology := c.multiIndexer.ReachTopology()
 		resp.ReachTopology = &topology
+		for i := range resp.TrackedRepos {
+			if !resp.TrackedRepos[i].Unloaded && !resp.TrackedRepos[i].Missing {
+				resp.TrackedRepos[i].RestampState = c.multiIndexer.SlugRestampState(resp.TrackedRepos[i].Prefix)
+			}
+		}
 	}
 	if g != nil {
 		applyIndexFailureStatus(&resp, func(prefix string) (int, int, error) {
@@ -2045,14 +2072,62 @@ func viewsRetirementBacklog(backlog *indexer.RetirementBacklog) *daemon.Retireme
 	if backlog == nil {
 		return nil
 	}
-	return &daemon.RetirementBacklog{
-		Generations:    backlog.Generations,
-		Retiring:       backlog.Retiring,
-		Parked:         backlog.Parked,
-		BytesEstimate:  backlog.BytesEstimate,
-		DebtAgeSeconds: backlog.DebtAgeSeconds,
-		LastRemovedAt:  backlog.LastRemovedAt,
+	accounting := &daemon.RetirementBacklogAccounting{
+		SourceBytes:           backlog.SourceBytes,
+		Accounting:            backlog.Accounting,
+		AccountingError:       backlog.AccountingError,
+		SplitAccounting:       backlog.SplitAccounting,
+		GraphEmptyGenerations: backlog.GraphEmptyGenerations,
+		UnknownGenerations:    backlog.UnknownGenerations,
 	}
+	if backlog.Accounting != "unknown" {
+		nodes := backlog.Nodes
+		edges := backlog.Edges
+		indexed := backlog.IndexedBytesEstimate
+		accounting.Nodes = &nodes
+		accounting.Edges = &edges
+		accounting.IndexedBytesEstimate = &indexed
+	}
+	if backlog.SplitAccounting != "unknown" {
+		eligible := backlog.Eligible
+		accounting.Eligible = &eligible
+		if backlog.EligibleDebt != nil {
+			summary := viewsRetirementDebtSummary(*backlog.EligibleDebt)
+			accounting.EligibleDebt = &summary
+		}
+		if backlog.ParkedDebt != nil {
+			summary := viewsRetirementDebtSummary(*backlog.ParkedDebt)
+			accounting.ParkedDebt = &summary
+		}
+	}
+	return &daemon.RetirementBacklog{
+		Generations:                 backlog.Generations,
+		Retiring:                    backlog.Retiring,
+		Parked:                      backlog.Parked,
+		BytesEstimate:               backlog.BytesEstimate,
+		DebtAgeSeconds:              backlog.DebtAgeSeconds,
+		LastRemovedAt:               backlog.LastRemovedAt,
+		RetirementBacklogAccounting: accounting,
+	}
+}
+
+func viewsRetirementDebtSummary(summary indexer.RetirementDebtSummary) daemon.RetirementDebtSummary {
+	out := daemon.RetirementDebtSummary{
+		Generations:           summary.Generations,
+		GraphEmptyGenerations: summary.GraphEmptyGenerations,
+		UnknownGenerations:    summary.UnknownGenerations,
+		SourceBytes:           summary.SourceBytes,
+		Accounting:            summary.Accounting,
+	}
+	if summary.Accounting != "unknown" {
+		nodes := summary.Nodes
+		edges := summary.Edges
+		indexed := summary.IndexedBytesEstimate
+		out.Nodes = &nodes
+		out.Edges = &edges
+		out.IndexedBytesEstimate = &indexed
+	}
+	return out
 }
 
 // viewsPublicationStalls translates the coordinators' non-publishing runs onto

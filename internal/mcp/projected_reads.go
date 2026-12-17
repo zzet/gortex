@@ -67,7 +67,7 @@ func auditedSourceProjectionMismatch(ctx context.Context, err error) bool {
 	if errors.Is(err, projectionSuperseded) {
 		return true
 	}
-	return (allowance.tool == "" || allowance.tool == "get_symbol_source") && errors.Is(err, errProjectionExternalWrite)
+	return (allowance.tool == "" || allowance.tool == "get_symbol_source" || allowance.tool == "batch_symbols") && errors.Is(err, errProjectionExternalWrite)
 }
 
 // Each request retains only the immutable file layers it actually checked in
@@ -210,7 +210,7 @@ func (s *Server) ensureProjected(ctx context.Context, paths []string) (context.C
 	}
 	if guard, err := requestProjectionStageRefusal(ctx, projectionReadSelection); err != nil {
 		allowance, _ := ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
-		if allowance != nil && allowance.afterFreshness && allowance.tool == "get_callers" &&
+		if allowance != nil && allowance.afterFreshness && (allowance.tool == "get_callers" || allowance.tool == "get_call_chain") &&
 			(guard == projectionOwnerAbsentBefore || guard == projectionOwnerAbsentAfter) && retryAfterCheckedProjectionChange(ctx) {
 			return ctx, errProjectedSourceMoved
 		}
@@ -669,7 +669,7 @@ func requestProjectionStageRefusal(ctx context.Context, stage projectionReadStag
 
 func withProjectedReadToolFacts(ctx context.Context, name string) context.Context {
 	switch name {
-	case "get_symbol", "get_symbol_source", "get_file_summary", "get_editing_context", "get_cfg", "search_symbols", "read_file", "get_callers", "get_call_chain":
+	case "get_symbol", "get_symbol_source", "batch_symbols", "get_file_summary", "get_editing_context", "get_cfg", "search_symbols", "read_file", "get_callers", "get_call_chain":
 		return withRequestProjectionFacts(ctx)
 	default:
 		return ctx
@@ -776,6 +776,9 @@ func projectedFileVisibility(ctx context.Context, base graph.Reader, entry *proj
 	}
 	layer := graph.NewOverlayLayer()
 	layer.MarkFile(entry.graphPath, false)
+	if meta, ok := entry.layer.FileMeta(entry.repoPrefix, entry.graphPath); ok {
+		layer.SetFileMeta(entry.repoPrefix, entry.graphPath, meta)
+	}
 	for _, node := range entry.layer.FileNodes(entry.graphPath) {
 		layer.AddNode(entry.graphPath, node)
 	}

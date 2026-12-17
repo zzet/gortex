@@ -182,17 +182,20 @@ func sessionStartStatusFromProbe(probe daemon.ProbeResponse) *daemon.StatusRespo
 	status.EnrichmentPartial = probe.EnrichmentPartial
 	for _, r := range probe.TrackedRepos {
 		status.TrackedRepos = append(status.TrackedRepos, daemon.TrackedRepoStatus{
-			Path:       r.Path,
-			Prefix:     r.Prefix,
-			Name:       r.Name,
-			Workspace:  r.Workspace,
-			Project:    r.Project,
-			Loading:    r.State == daemon.RepoStateLoading,
-			Unloaded:   r.State == daemon.RepoStateLoading || r.State == daemon.RepoStateFailed || r.State == daemon.RepoStateMissing || r.State == daemon.RepoStatePrefixCollision,
-			Missing:    r.State == daemon.RepoStateMissing,
-			ErrorCode:  r.ErrorCode,
-			OwnerPath:  r.OwnerPath,
-			OwnerState: r.OwnerState,
+			Path:         r.Path,
+			Prefix:       r.Prefix,
+			Name:         r.Name,
+			Workspace:    r.Workspace,
+			Project:      r.Project,
+			Loading:      r.State == daemon.RepoStateLoading,
+			Unloaded:     r.State == daemon.RepoStateLoading || r.State == daemon.RepoStateFailed || r.State == daemon.RepoStateMissing || r.State == daemon.RepoStatePrefixCollision,
+			Missing:      r.State == daemon.RepoStateMissing,
+			LoadState:    unavailableLoadState(r.State),
+			LoadReason:   r.StateReason,
+			RetryStopped: r.RetryStopped,
+			ErrorCode:    r.ErrorCode,
+			OwnerPath:    r.OwnerPath,
+			OwnerState:   r.OwnerState,
 		})
 	}
 	return status
@@ -338,6 +341,9 @@ func renderLeanReadiness(cwd string, s *daemon.StatusResponse) string {
 		if collision := prefixCollisionCoverage(abs, s.TrackedRepos); collision != "" {
 			return line + "\n\n" + collision
 		}
+		if unavailable := unavailableRepoCoverage(abs, s.TrackedRepos); unavailable != "" {
+			return line + "\n\n" + unavailable
+		}
 		if exact, _ := classifyCwd(abs, s.TrackedRepos); exact != nil {
 			return fmt.Sprintf("%s cwd tracked as `%s` — enforcement active.\n", line, trackedRepoName(*exact))
 		}
@@ -402,6 +408,9 @@ func renderCwdCoverage(cwd string, s *daemon.StatusResponse) string {
 	}
 	if collision := prefixCollisionCoverage(abs, s.TrackedRepos); collision != "" {
 		return collision
+	}
+	if unavailable := unavailableRepoCoverage(abs, s.TrackedRepos); unavailable != "" {
+		return unavailable
 	}
 
 	exact, contained := classifyCwd(abs, s.TrackedRepos)
@@ -479,6 +488,69 @@ func prefixCollisionCoverage(cwd string, repos []daemon.TrackedRepoStatus) strin
 		remedy = fmt.Sprintf("The owner no longer exists; inspect `gortex untrack %s` for that owner before retrying.", textsafe.ShellArg(collision.OwnerPath, "<owner path>"))
 	}
 	return fmt.Sprintf("Gortex cannot admit `%s`: prefix_collision for `%s`, owned by `%s`. %s Native file reads and edits remain available.\n", hookLabel(collision.Path), hookLabel(collision.Prefix), hookLabel(collision.OwnerPath), remedy)
+}
+
+// unavailableLoadState keeps a probe state only when it is a load that ended
+// failed or missing.
+func unavailableLoadState(state string) string {
+	if state == daemon.RepoStateFailed || state == daemon.RepoStateMissing {
+		return state
+	}
+	return ""
+}
+
+// unavailableRepoCoverage explains a cwd whose repository's load ended failed
+// or missing: cwd is in that repository (and no deeper live one), or in a
+// checkout of its Git family when no live family member could serve it. It
+// returns "" for any other cwd.
+func unavailableRepoCoverage(cwd string, repos []daemon.TrackedRepoStatus) string {
+	var deepest *daemon.TrackedRepoStatus
+	var unavailableRoots, liveRoots []string
+	for i := range repos {
+		rec := &repos[i]
+		if rec.LoadState != "" {
+			unavailableRoots = append(unavailableRoots, rec.Path)
+		} else if !rec.Unloaded || rec.Loading {
+			liveRoots = append(liveRoots, rec.Path)
+		}
+		if (pathkey.EqualPaths(cwd, rec.Path) || hasPathPrefix(cwd, rec.Path)) &&
+			(deepest == nil || len(rec.Path) > len(deepest.Path)) {
+			deepest = rec
+		}
+	}
+	if len(unavailableRoots) == 0 {
+		return ""
+	}
+	hit := deepest
+	if hit == nil {
+		if _, live := agents.AutomaticCheckoutFamily(cwd, liveRoots); live != "" {
+			return ""
+		}
+		_, root := agents.AutomaticCheckoutFamily(cwd, unavailableRoots)
+		for i := range repos {
+			if root != "" && repos[i].LoadState != "" && pathkey.EqualPaths(repos[i].Path, root) {
+				hit = &repos[i]
+				break
+			}
+		}
+	}
+	if hit == nil || hit.LoadState == "" {
+		return ""
+	}
+	reason := hit.LoadReason
+	if reason == "" {
+		reason = "no reason recorded"
+	}
+	if hit.RetryStopped {
+		return fmt.Sprintf("⚠\ufe0f  **Gortex could not load repo `%s` for cwd `%s` (%s: %s).** "+
+			"Graph tools return `repo_unavailable` (not retryable); background retries have stopped for this failure. "+
+			"Native Read/Grep/Glob/Bash are allowed. Inspect `gortex repos explain-view` or `gortex doctor` for details.\n",
+			trackedRepoName(*hit), hookLabel(cwd), hit.LoadState, hookLabel(reason))
+	}
+	return fmt.Sprintf("⚠\ufe0f  **Gortex could not load repo `%s` for cwd `%s` (%s: %s).** "+
+		"Graph tools return `repo_unavailable` (not retryable) until the daemon's background retry loads it. "+
+		"Native Read/Grep/Glob/Bash are allowed meanwhile. Do not run `gortex track`.\n",
+		trackedRepoName(*hit), hookLabel(cwd), hit.LoadState, hookLabel(reason))
 }
 
 // trackedRepoName labels a tracked repo for display. The daemon leaves Name

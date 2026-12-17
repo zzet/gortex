@@ -299,3 +299,148 @@ func TestGCXResponseWithBudget_MaxTokensTrimAndDecorate(t *testing.T) {
 	assert.Contains(t, tc.Text, "max_tokens=200")
 	assert.Contains(t, tc.Text, "truncated_by_tokens=true")
 }
+
+func TestUseTextReadFormatNegotiation(t *testing.T) {
+	srv, _ := setupTestServer(t)
+
+	// defaultFormatForClient stays unchanged for antigravity-client and
+	// codex-mcp-client (JSON default for non-read_file/search_text tools) while
+	// known GCX agents keep "gcx".
+	assert.Equal(t, "", defaultFormatForClient("antigravity-client"))
+	assert.Equal(t, "", defaultFormatForClient("antigravity"))
+	assert.Equal(t, "", defaultFormatForClient("codex-mcp-client"))
+	assert.Equal(t, "gcx", defaultFormatForClient("claude-code"))
+
+	agentClients := []string{
+		"antigravity-client",
+		"antigravity",
+		"antigravity-client/1.2.3",
+		"Antigravity-Client",
+		"claude-code",
+		"codex",
+		"codex-mcp-client",
+		"codex-mcp-client/0.114.0",
+		"Claude Code 1.4",
+		"cursor",
+		"vscode",
+		"zed",
+		"omp-coding-agent",
+		"pi",
+	}
+	for i, client := range agentClients {
+		t.Run("agent_default_"+client, func(t *testing.T) {
+			sessID := "text_agent_" + strings.ReplaceAll(client, " ", "_") + "_" + string(rune('a'+i))
+			srv.NoteSessionClient(sessID, client, "1.0")
+			ctx := WithSessionID(context.Background(), sessID)
+
+			req := mcp.CallToolRequest{}
+			req.Params.Arguments = map[string]any{}
+			assert.True(t, srv.useTextReadFormat(ctx, req), "omitted format must default to text for %q", client)
+			assert.False(t, srv.explicitTextFormatOverride(ctx, req))
+
+			// Whitespace-only format falls through to session default.
+			wsReq := mcp.CallToolRequest{}
+			wsReq.Params.Arguments = map[string]any{"format": "   "}
+			assert.True(t, srv.useTextReadFormat(ctx, wsReq), "whitespace format must fall through to session default for %q", client)
+
+			// Explicit overrides win in every direction.
+			for _, override := range []string{"json", "JSON", "gcx", "toon"} {
+				oReq := mcp.CallToolRequest{}
+				oReq.Params.Arguments = map[string]any{"format": override}
+				assert.False(t, srv.useTextReadFormat(ctx, oReq), "explicit format=%q must override text default", override)
+			}
+			explicitTextReq := mcp.CallToolRequest{}
+			explicitTextReq.Params.Arguments = map[string]any{"format": "TEXT"}
+			assert.True(t, srv.useTextReadFormat(ctx, explicitTextReq))
+			assert.False(t, srv.explicitTextFormatOverride(ctx, explicitTextReq),
+				"sessions that default to text do not need explicit format propagation")
+		})
+	}
+
+	unknownClients := []string{"", "some-editor", "Claude Desktop", "not-codex", "not-codex-mcp-client", "windsurf", "not-antigravity"}
+	for i, client := range unknownClients {
+		t.Run("unknown_default_"+client, func(t *testing.T) {
+			ctx := context.Background()
+			if client != "" {
+				sessID := "text_unknown_" + string(rune('a'+i))
+				srv.NoteSessionClient(sessID, client, "1.0")
+				ctx = WithSessionID(ctx, sessID)
+			}
+			req := mcp.CallToolRequest{}
+			req.Params.Arguments = map[string]any{}
+			assert.False(t, srv.useTextReadFormat(ctx, req), "unknown client %q must keep JSON default", client)
+
+			wsReq := mcp.CallToolRequest{}
+			wsReq.Params.Arguments = map[string]any{"format": "   "}
+			assert.False(t, srv.useTextReadFormat(ctx, wsReq))
+
+			textReq := mcp.CallToolRequest{}
+			textReq.Params.Arguments = map[string]any{"format": "text"}
+			assert.True(t, srv.useTextReadFormat(ctx, textReq), "explicit format=text must work on unknown client %q", client)
+			assert.True(t, srv.explicitTextFormatOverride(ctx, textReq),
+				"explicit format=text on unknown client %q must propagate on continuation hints", client)
+		})
+	}
+}
+
+func TestDefaultTextReadBudgetPerClient(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	srv.NoteSessionClient("sess_ag", "antigravity-client", "1.0")
+	srv.NoteSessionClient("sess_ag_short", "antigravity", "1.0")
+	srv.NoteSessionClient("sess_cc", "claude-code", "1.0")
+	srv.NoteSessionClient("sess_codex", "codex-mcp-client", "0.114.0")
+	srv.NoteSessionClient("sess_unknown", "some-editor", "1.0")
+
+	ctxAG := WithSessionID(context.Background(), "sess_ag")
+	ctxAGShort := WithSessionID(context.Background(), "sess_ag_short")
+	ctxCC := WithSessionID(context.Background(), "sess_cc")
+	ctxCodex := WithSessionID(context.Background(), "sess_codex")
+	ctxUnknown := WithSessionID(context.Background(), "sess_unknown")
+
+	emptyReq := mcp.CallToolRequest{}
+	emptyReq.Params.Arguments = map[string]any{}
+
+	assert.Equal(t, antigravityTextMaxBytes, srv.defaultTextReadBudget(ctxAG))
+	assert.Equal(t, antigravityTextMaxBytes, srv.defaultTextReadBudget(ctxAGShort))
+	assert.Equal(t, defaultMaxBytes, srv.defaultTextReadBudget(ctxCC))
+	assert.Equal(t, defaultMaxBytes, srv.defaultTextReadBudget(ctxCodex))
+	assert.Equal(t, defaultMaxBytes, srv.defaultTextReadBudget(ctxUnknown))
+
+	// Default budgets for read_file & search_text.
+	assert.Equal(t, antigravityTextMaxBytes, srv.effectiveToolBudget(ctxAG, "read_file", emptyReq))
+	assert.Equal(t, antigravityTextMaxBytes, srv.effectiveToolBudget(ctxAG, "search_text", emptyReq))
+	assert.Equal(t, defaultMaxBytes, srv.effectiveToolBudget(ctxCC, "read_file", emptyReq))
+	assert.Equal(t, defaultMaxBytes, srv.effectiveToolBudget(ctxCC, "search_text", emptyReq))
+	assert.Equal(t, defaultMaxBytes, srv.effectiveToolBudget(ctxCodex, "read_file", emptyReq))
+	assert.Equal(t, defaultMaxBytes, srv.effectiveToolBudget(ctxCodex, "search_text", emptyReq))
+	// Non-text-read tools keep defaultMaxBytes even on antigravity-client.
+	assert.Equal(t, defaultMaxBytes, srv.effectiveToolBudget(ctxAG, "search_symbols", emptyReq))
+
+	// Explicit format:"text" on unknown client uses defaultMaxBytes.
+	explicitTextReq := mcp.CallToolRequest{}
+	explicitTextReq.Params.Arguments = map[string]any{"format": "text"}
+	assert.Equal(t, defaultMaxBytes, srv.effectiveToolBudget(ctxUnknown, "read_file", explicitTextReq))
+
+	// Explicit max_bytes: 0 or max_tokens: 0 disables the cap.
+	optOutBytes := mcp.CallToolRequest{}
+	optOutBytes.Params.Arguments = map[string]any{"max_bytes": float64(0)}
+	assert.Equal(t, 0, srv.effectiveToolBudget(ctxAG, "read_file", optOutBytes))
+	assert.Equal(t, 0, srv.effectiveToolBudget(ctxCC, "search_text", optOutBytes))
+
+	optOutTokens := mcp.CallToolRequest{}
+	optOutTokens.Params.Arguments = map[string]any{"max_tokens": float64(0)}
+	assert.Equal(t, 0, srv.effectiveToolBudget(ctxAG, "read_file", optOutTokens))
+
+	// Explicit positive cap overrides client default in both directions.
+	tightReq := mcp.CallToolRequest{}
+	tightReq.Params.Arguments = map[string]any{"max_bytes": float64(2500)}
+	assert.Equal(t, 2500, srv.effectiveToolBudget(ctxAG, "read_file", tightReq))
+
+	wideReq := mcp.CallToolRequest{}
+	wideReq.Params.Arguments = map[string]any{"max_bytes": float64(20000)}
+	assert.Equal(t, 20000, srv.effectiveToolBudget(ctxAG, "read_file", wideReq))
+
+	tokReq := mcp.CallToolRequest{}
+	tokReq.Params.Arguments = map[string]any{"max_tokens": float64(1000)}
+	assert.Equal(t, tokensToBytes(1000), srv.effectiveToolBudget(ctxAG, "search_text", tokReq))
+}

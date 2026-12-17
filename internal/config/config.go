@@ -541,6 +541,19 @@ type Config struct {
 	// identity, and a scheduling choice must not invalidate what was
 	// published under another.
 	ContractAnalysis ContractAnalysisConfig `mapstructure:"contract_analysis" yaml:"contract_analysis,omitempty"`
+	// Contracts holds per-repository contract settings. It is read from
+	// each tracked repository's own .gortex.yaml, through the config
+	// manager, and applies to that repository's contracts only.
+	Contracts ContractsConfig `mapstructure:"contracts" yaml:"contracts,omitempty"`
+}
+
+// ContractsConfig is the `contracts:` block of a repository's .gortex.yaml.
+type ContractsConfig struct {
+	// Ignore lists contract-ID globs whose orphan reports the repository
+	// expects. A matching contract is left out of the orphans of
+	// `contracts check` and `contracts validate`, which report how many
+	// they hid. It never changes extraction, matching or edges.
+	Ignore []string `mapstructure:"ignore" yaml:"ignore,omitempty"`
 }
 
 // ContractAnalysisConfig is the `contract_analysis:` block. It decides when
@@ -590,6 +603,18 @@ type ViewsConfig struct {
 	// worktree add` after the daemon is up builds its view eagerly on
 	// discovery. The GORTEX_WORKTREE_LAZY_ACTIVATION env var overrides it.
 	LazyWorktreeActivation bool `mapstructure:"lazy_worktree_activation" yaml:"lazy_worktree_activation,omitempty"`
+	// MaxLiveCoordinators caps how many linked-worktree coordinators stay
+	// live at once; past it the least recently used idle one is parked.
+	// Zero derives the cap from CoordinatorMemoryBudget.
+	MaxLiveCoordinators int `mapstructure:"max_live_coordinators" yaml:"max_live_coordinators,omitempty"`
+	// CoordinatorMemoryBudget is the memory, in bytes, the live coordinators
+	// may use together; the cap is this divided by one coordinator's
+	// estimated cost. Zero derives it from the daemon's memory limit.
+	CoordinatorMemoryBudget int64 `mapstructure:"coordinator_memory_budget" yaml:"coordinator_memory_budget,omitempty"`
+	// CoordinatorParking is "on" (the default when empty) or "off". Off keeps
+	// every coordinator and every checkout text index live, as before the cap
+	// existed.
+	CoordinatorParking string `mapstructure:"coordinator_parking" yaml:"coordinator_parking,omitempty"`
 	// IdleCoordinatorMinutes parks a linked worktree's build loop after this
 	// many minutes with no use and no uncommitted edit: the loop and its
 	// watcher stop, while the route, the reuse caches and the language servers
@@ -602,6 +627,21 @@ type ViewsConfig struct {
 	// GORTEX_IDLE_CHECKOUT_MINUTES and GORTEX_IDLE_CHECKOUT_DAYS env vars
 	// override it, in that order.
 	IdleCheckoutDays *int `mapstructure:"idle_checkout_days" yaml:"idle_checkout_days,omitempty"`
+}
+
+// CoordinatorParkingSetting parses CoordinatorParking. Empty, on, true, yes
+// and 1 enable parking; off, false, no and 0 disable it (a YAML boolean false
+// decodes to "0" through the config loader's weak typing). Any other value
+// keeps parking on and reports recognized=false so the caller can warn.
+func (v ViewsConfig) CoordinatorParkingSetting() (enabled, recognized bool) {
+	switch strings.ToLower(strings.TrimSpace(v.CoordinatorParking)) {
+	case "", "on", "true", "yes", "1":
+		return true, true
+	case "off", "false", "no", "0":
+		return false, true
+	default:
+		return true, false
+	}
 }
 
 // RetainInactiveDuration parses RetainInactive. An empty or malformed value
@@ -1609,14 +1649,23 @@ type SearchConfig struct {
 	// An empty value is treated as "split".
 	KeywordSoupRewrite string `mapstructure:"keyword_soup_rewrite" yaml:"keyword_soup_rewrite,omitempty"`
 
-	// RerankEmbedder controls the rerank semantic-cosine channel, which
-	// loads a bundled static code-embedding model into the daemon on the
-	// first search that reranks. The model is tens of MiB and is loaded
-	// regardless of the `embedding:` section — that section drives vector
-	// indexing, this one drives rerank scoring, and they are independent.
-	// On by default (a nil pointer means "on"). Set false on a
-	// memory-constrained daemon to give up natural-language rerank
-	// quality in exchange for the footprint.
+	// RerankEmbedder controls the rerank semantic-cosine channel and
+	// whether it may download the minishlab/potion-code-16M-v2 static
+	// code-embedding model from Hugging Face (~32 MB on first use; not
+	// bundled in the binary).
+	//
+	// Tri-state:
+	//   - unset (nil, default): the rerank semantic-cosine channel stays
+	//     active using the baked GloVe vectors (or an already-installed
+	//     local potion model) and makes no network request unless the
+	//     `local` embeddings provider is active (`embedding.provider: local`),
+	//     in which case potion-code-16M-v2 may be downloaded on first use
+	//     (`static` and `api` providers do not trigger a download).
+	//   - true: explicitly opt into downloading and using
+	//     potion-code-16M-v2 regardless of `embedding.provider`.
+	//   - false: disable the rerank semantic-cosine channel completely
+	//     (never loads or downloads potion, even when using the `local`
+	//     embeddings provider; use on memory-constrained machines).
 	RerankEmbedder *bool `mapstructure:"rerank_embedder" yaml:"rerank_embedder,omitempty"`
 
 	// EquivalenceClasses enables deterministic, LLM-free query
@@ -1686,10 +1735,35 @@ func (c SearchConfig) IndexProseEnabled() bool {
 }
 
 // RerankEmbedderEnabled reports whether the rerank semantic-cosine
-// channel may load its code-embedding model. Defaults to true — a nil
-// pointer is the unset state and means enabled.
+// channel is active. Defaults to true — a nil pointer keeps the channel
+// on (using baked GloVe vectors unless potion-code-16M-v2 is locally
+// installed or opted in for download). An explicit false disables the
+// channel completely.
 func (c SearchConfig) RerankEmbedderEnabled() bool {
 	return c.RerankEmbedder == nil || *c.RerankEmbedder
+}
+
+// RerankEmbedderDownloadAllowed reports whether the rerank semantic-cosine
+// channel may download minishlab/potion-code-16M-v2 from Hugging Face on
+// first use, along with the human-readable reason for logging.
+//
+// Precedence:
+//   - explicit search.rerank_embedder: false -> never download (even when
+//     using the local embeddings provider).
+//   - explicit search.rerank_embedder: true  -> allowed ("search.rerank_embedder: true").
+//   - unset (nil)                            -> allowed only when localEmbeddings
+//     is true ("local embeddings provider"); otherwise false (no network request).
+func (c SearchConfig) RerankEmbedderDownloadAllowed(localEmbeddings bool) (bool, string) {
+	if c.RerankEmbedder != nil {
+		if !*c.RerankEmbedder {
+			return false, ""
+		}
+		return true, "search.rerank_embedder: true"
+	}
+	if localEmbeddings {
+		return true, "local embeddings provider"
+	}
+	return false, ""
 }
 
 // CosineRerankEnabled reports whether the post-rerank exact-cosine

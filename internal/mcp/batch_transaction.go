@@ -943,7 +943,7 @@ func applyBatchFileToContent(plan *plannedBatchEdit, content []byte, evidence *b
 		return nil, matches.normalized, fmt.Errorf("old_string and new_string are identical after line-ending normalization")
 	}
 	if evidence != nil {
-		evidence.record(plan, matches, 0, len(edit.NewString), fileStr)
+		evidence.record(plan, matches, 0, fileStr, edit.OldString, edit.NewString)
 	}
 	return newContent, matches.normalized, nil
 }
@@ -1013,7 +1013,7 @@ func applyBatchSymbolToContent(plan *plannedBatchEdit, content []byte, evidence 
 		return nil, regionMatches.normalized, fmt.Errorf("old_source and new_source are identical after line-ending normalization")
 	}
 	if evidence != nil {
-		evidence.record(plan, regionMatches, symbolStart, len(effectiveNew), fileStr)
+		evidence.record(plan, regionMatches, symbolStart, fileStr[symbolStart:], edit.OldSource, edit.NewSource)
 	}
 	return []byte(newContent), regionMatches.normalized, nil
 }
@@ -1527,7 +1527,7 @@ func (s *Server) admitBatchGraphRefresh(observationCtx context.Context, absPath 
 				return mutationReindexOutcome{Err: err}
 			}
 			if ticket != nil {
-				receipt := s.trackMutationTicket(ticket)
+				receipt := s.trackSessionMutationTicket(ticket, SessionIDFromContext(observationCtx))
 				s.bindBatchFilePublication(record, receipt.outcome(true))
 				s.bindReadRepairAdmission(absPath, ticket.PublicationRecord, receipt)
 				return receipt.outcome(true)
@@ -1757,7 +1757,7 @@ func (s *Server) publishCanonicalBatchGraph(ctx context.Context, state *batchTra
 						outcomes[path] = mutationReindexOutcome{Err: err}
 						continue
 					}
-					tracked := s.trackMutationTicket(tickets[filepath.Clean(path)])
+					tracked := s.trackSessionMutationTicket(tickets[filepath.Clean(path)], SessionIDFromContext(ctx))
 					outcomes[path] = tracked.outcome(true)
 					s.bindBatchFilePublication(observations[path], outcomes[path])
 				}
@@ -1915,8 +1915,11 @@ func (s *Server) finishBatchTransaction(state *batchTransactionState, receipt ba
 
 func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
-	if v, present := args["commit_evidence"]; present && v != batchHandoffVersion {
-		return NewStructuredErrorResult(StructuredError{ErrorCode: ErrCodeInvalidArgument, Message: "unsupported commit_evidence version", Data: map[string]any{"field": "commit_evidence", "accepted_values": []string{batchHandoffVersion}}}), nil
+	if v, present := args["commit_evidence"]; present && v != batchHandoffV1 && v != batchHandoffV2 {
+		return NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeInvalidArgument, Message: "unsupported commit_evidence version",
+			Data: map[string]any{"field": "commit_evidence", "accepted_values": []string{batchHandoffV1, batchHandoffV2}},
+		}), nil
 	}
 	transactionID := batchRequestID(args)
 	if batchStatusRequest(args) {
@@ -1992,6 +1995,10 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 	receipt, err := s.runBatchTransaction(ctx, edits, batchExecutionID(ctx, args))
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
+	}
+	// Capture precedes graph publication; report the same status as the final reply.
+	if handoff != nil && handoff.data != nil && handoff.version == batchHandoffV2 {
+		handoff.data.GraphStatus = receipt.GraphStatus
 	}
 	response := s.batchProjectionResponse(receipt)
 	if isCompact(req) {

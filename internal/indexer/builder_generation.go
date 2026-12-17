@@ -766,9 +766,11 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		// a retry cannot re-adopt payload the failed writer left behind.
 		published := false
 		defer func() {
-			// A claimed full snapshot cancelled by shutdown keeps its
-			// reservation for the next start (builder_dedicated_claimed_resume.go).
-			if !published && !keepsReservationOnCancel(ctx) {
+			// A WAL-refused drain leaves a Building reservation for the same
+			// input to adopt and re-derive. Claimed shutdown keeps its reservation
+			// for the next start (builder_dedicated_claimed_resume.go).
+			retryReservation := req.Identity.LayerID != "" && errors.Is(physicalErr, store_sqlite.ErrWarmupWALPressure)
+			if !published && !keepsReservationOnCancel(ctx) && !retryReservation {
 				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), generationAbandonTimeout)
 				defer cancel()
 				cause := physicalErr
@@ -795,6 +797,11 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 			if closeErr == nil {
 				return
 			}
+			if errors.Is(physicalErr, store_sqlite.ErrWarmupWALPressure) {
+				// Do not retry next to a bulk window that could not close.
+				physicalErr = fmt.Errorf("drain stopped (%v), but bulk close failed: %w", physicalErr, closeErr)
+				return
+			}
 			if physicalErr != nil {
 				b.Logger.Warn("close generation bulk load after a failed sparse build",
 					zap.Int64("generation", generationID), zap.Error(closeErr))
@@ -803,8 +810,19 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 			physicalErr = closeErr
 		}()
 		passClock := newPhaseClock(&report.PassSteps)
-		if err := window.openSettling(ctx); err != nil {
-			return err
+		// A layer with no file to index, no file to delete, and no recovered
+		// payload writes no node, edge, mask, or tombstone rows — only layer
+		// metadata — so it has no use for the bulk window's cache shape.
+		// Opening one would still take the store's pinned writer and
+		// checkpoint lease, and wait out (or fail on) another build's open or
+		// a running checkpoint. Deletion-only layers still write delete masks
+		// and orphaned pathless-stub tombstones proportional to the deletion,
+		// and a prepared build learns its plan inside prepare, so both keep
+		// the window.
+		if prepare != nil || adopted || len(plan.indexed) > 0 || len(plan.deleted) > 0 {
+			if err := window.openSettling(ctx); err != nil {
+				return err
+			}
 		}
 		passClock.lap("window_open")
 		if prepare != nil {

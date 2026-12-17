@@ -338,6 +338,68 @@ func (c *Context) SeedEdgeCaches(inEdges, outEdges map[string][]*graph.Edge, pre
 // in its debug log without grepping internal state.
 func (c *Context) CachePreSeeded() bool { return c.cachePreSeeded }
 
+// CandidateStructuralClusterCounts returns, for each node ID in eligible, the
+// number of distinct OTHER node IDs in eligible directly connected to it via
+// structural graph edges already cached by Prepare. Connectivity is recorded
+// symmetrically between both endpoints so one-sided cache entries (for example
+// bare-literal additions or one-sided SeedEdgeCaches) still count both peers.
+// Returns nil when eligible has fewer than two members or no edge caches are
+// populated.
+func (c *Context) CandidateStructuralClusterCounts(eligible map[string]struct{}) map[string]int {
+	if c == nil || len(eligible) < 2 || (len(c.outEdgeCache) == 0 && len(c.inEdgeCache) == 0) {
+		return nil
+	}
+	peersByID := make(map[string]map[string]struct{}, len(eligible))
+	link := func(a, b string) {
+		if a == "" || b == "" || a == b {
+			return
+		}
+		if _, ok := eligible[b]; !ok {
+			return
+		}
+		if peersByID[a] == nil {
+			peersByID[a] = make(map[string]struct{}, 4)
+		}
+		peersByID[a][b] = struct{}{}
+		if peersByID[b] == nil {
+			peersByID[b] = make(map[string]struct{}, 4)
+		}
+		peersByID[b][a] = struct{}{}
+	}
+	for id := range eligible {
+		for _, e := range c.outEdgeCache[id] {
+			if isStructuralClusterEdge(e) {
+				link(id, e.To)
+			}
+		}
+		for _, e := range c.inEdgeCache[id] {
+			if isStructuralClusterEdge(e) {
+				link(id, e.From)
+			}
+		}
+	}
+	counts := make(map[string]int, len(peersByID))
+	for id, peers := range peersByID {
+		counts[id] = len(peers)
+	}
+	return counts
+}
+
+func isStructuralClusterEdge(e *graph.Edge) bool {
+	if e == nil {
+		return false
+	}
+	switch e.Kind {
+	case graph.EdgeCalls, graph.EdgeReferences, graph.EdgeReads, graph.EdgeWrites,
+		graph.EdgeInstantiates, graph.EdgeImplements, graph.EdgeExtends,
+		graph.EdgeMemberOf, graph.EdgeDefines, graph.EdgeImports,
+		graph.EdgeReturns, graph.EdgeTypedAs:
+		return true
+	default:
+		return false
+	}
+}
+
 // CentralityTelemetry returns the receipt from the most recent Prepare call.
 func (c *Context) CentralityTelemetry() CentralityResult { return c.centralityReceipt }
 

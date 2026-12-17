@@ -448,7 +448,7 @@ func (s *Server) provisionalSites(g graph.Reader, gaps []*mutationReceipt, node 
 	names := []string{identifierName(node.Name)}
 	known := make(map[string]bool)
 	for _, e := range g.GetInEdges(node.ID) {
-		if caller := g.GetNode(e.From); caller != nil && isReferencingEdgeKind(e.Kind) {
+		if caller := g.GetNode(e.From); caller != nil && graph.IsSymbolUse(e.Kind) {
 			known[fmt.Sprintf("%s:%d", caller.FilePath, e.Line)] = true
 		}
 	}

@@ -515,24 +515,48 @@ func returnTOON(payload any) (*mcp.CallToolResult, error) {
 // the full result in one shot (transport spill if oversized).
 func (s *Server) respondJSONOrTOON(ctx context.Context, req mcp.CallToolRequest, payload any) (*mcp.CallToolResult, error) {
 	payload = applyFieldsFilter(payload, parseFields(req.GetString("fields", "")))
-	if budget := effectiveBudget(req); budget > 0 {
+	asTOON := s.isTOON(ctx, req) || s.isGCX(ctx, req)
+	fullBudget := effectiveBudget(req)
+	fitCap := fullBudget
+	if fitCap > 0 && isRoutedPaginatedTool(req.Params.Name) {
+		if viewReserve := routedViewJSONReserve(ctx, asTOON); viewReserve > 0 {
+			fitCap = max(1, fitCap-viewReserve)
+		}
+	}
+	if fitCap > 0 {
 		// The token-budget decoration lands after the fit; reserve its
 		// bytes so the decorated payload stays in cap. A budget the
 		// reserve itself cannot fit inside drops the decoration instead
 		// of letting it become the bytes that break the contract.
 		reserve := tokenBudgetDecorationReserve(req)
-		decorate := reserve == 0 || reserve < budget
-		if reserve > 0 && decorate {
-			budget -= reserve
-		}
-		var trimmed bool
-		if shape, ok := degradeShapes[req.Params.Name]; ok {
-			payload, trimmed = applyDegradationObserved(payload, shape, budget, symbolBudgetRetainer(ctx, req))
+		decorate := reserve == 0 || reserve < fitCap
+		if listKey := offsetCursorListKey(ctx, req); listKey != "" {
+			payload = shedTopLevelPendingFiles(payload, fitCap, asTOON)
+			payload, _ = fitOffsetPaginatedPayload(ctx, payload, req, listKey, decodeCursor(req.GetString("cursor", "")), fitCap, degradeShapes[req.Params.Name].MetaStrip, decorate, asTOON)
 		} else {
-			payload, trimmed = applySymbolObservedBudget(payload, budget, symbolBudgetRetainer(ctx, req))
-		}
-		if trimmed && decorate {
-			payload = decorateTokenBudgetJSON(payload, req)
+			innerBudget := fitCap
+			if reserve > 0 && decorate {
+				innerBudget -= reserve
+			}
+			if innerBudget > 0 {
+				payload = shedTopLevelPendingFiles(payload, innerBudget, asTOON)
+			}
+			var trimmed bool
+			if shape, ok := degradeShapes[req.Params.Name]; ok {
+				payload, trimmed = applyDegradationObserved(payload, shape, innerBudget, symbolBudgetRetainer(ctx, req))
+			} else {
+				payload, trimmed = applySymbolObservedBudget(payload, innerBudget, symbolBudgetRetainer(ctx, req))
+			}
+			if trimmed && symbolBudgetRetainer(ctx, req) != nil {
+				if m, ok := payload.(map[string]any); ok {
+					if _, capped := m["_max_returned_results"]; capped {
+						m["truncated"] = true
+					}
+				}
+			}
+			if decorate {
+				payload = decorateTokenBudgetJSONWithContext(ctx, payload, req)
+			}
 		}
 	}
 	// TOON is the right fallback whenever the caller (or the
@@ -549,7 +573,7 @@ func (s *Server) respondJSONOrTOON(ctx context.Context, req mcp.CallToolRequest,
 	//
 	// Plain JSON is still the answer when neither toon nor gcx was
 	// requested (unknown clients, explicit `format=json`).
-	if s.isTOON(ctx, req) || s.isGCX(ctx, req) {
+	if asTOON {
 		return returnTOON(payload)
 	}
 	return mcp.NewToolResultJSON(payload)
@@ -1196,6 +1220,7 @@ func (s *Server) registerCoreTools() {
 			mcp.WithString("cursor", mcp.Description("Opaque pagination cursor returned in `next_cursor` from a previous call. Pass it back to fetch the next page. Omit for the first page.")),
 			mcp.WithBoolean("paginate", mcp.Description("When true, the server caps each page at the project default budget and returns `next_cursor` for any tail. Implies the caller will follow `next_cursor` to walk the rest. Default false (full result inline; transport spills to disk if oversized).")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed and `_truncated_by_budget` plus `_max_returned_<key>` / `_original_count_<key>` flags ride on the response. Omit for no cap.")),
+			mcp.WithNumber("max_tokens", mcp.Description(tokenBudgetParamDescription)),
 			mcp.WithString("fields", mcp.Description("Comma-separated list of fields to keep on each result (e.g. \"id,name,line\"). Drops the rest to save tokens.")),
 			mcp.WithBoolean("compact", mcp.Description("Return one-line-per-result text instead of JSON objects (saves 50-70% tokens)")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format — round-trippable, ~40% fewer tokens), or toon")),
@@ -1331,6 +1356,7 @@ func (s *Server) registerCoreTools() {
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — restricts results to that scope's repositories. Ignored when an explicit repo / project / ref is also given.")),
 			mcp.WithString("min_tier", mcp.Description(minTierParamDescription)),
 			mcp.WithBoolean("include_speculative", mcp.Description(includeSpeculativeParamDescription)),
+			withCompactParam(),
 		),
 		s.handleFindImplementations,
 	)
@@ -1349,6 +1375,7 @@ func (s *Server) registerCoreTools() {
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — restricts results to that scope's repositories. Ignored when an explicit repo / project / ref is also given.")),
 			mcp.WithString("min_tier", mcp.Description(minTierParamDescription)),
 			mcp.WithBoolean("include_speculative", mcp.Description(includeSpeculativeParamDescription)),
+			withCompactParam(),
 		),
 		s.handleFindOverrides,
 	)
@@ -1369,6 +1396,7 @@ func (s *Server) registerCoreTools() {
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — restricts results to that scope's repositories. Ignored when an explicit repo / project / ref is also given.")),
 			mcp.WithString("min_tier", mcp.Description(minTierParamDescription)),
 			mcp.WithBoolean("include_speculative", mcp.Description(includeSpeculativeParamDescription)),
+			withCompactParam(),
 		),
 		s.handleGetClassHierarchy,
 	)
@@ -1796,7 +1824,10 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 		return s.handleSourceSearchSymbols(ctx, req, view, fq.Text, fq, resolved)
 	}
 	limit := req.GetInt("limit", 20)
-	offset := decodeCursor(req.GetString("cursor", ""))
+	offset, cursorTag := decodeTaggedCursor(req.GetString("cursor", ""))
+	if cursorTag == "source" {
+		return mcp.NewToolResultError("search_symbols cursor invalidated: index publication completed and ranking switched from lexical source search to graph ranking; restart without cursor"), nil
+	}
 
 	sess, _ := ctx.Value(symbolPageOwnerKey{}).(*sessionState)
 	if sess == nil {
@@ -2857,6 +2888,14 @@ func (s *Server) handleGetFileSummary(ctx context.Context, req mcp.CallToolReque
 				sg = definitions
 			}
 		}
+		if len(sg.Nodes) == 0 && errors.Is(storeErr, context.DeadlineExceeded) {
+			// The projection of this file was deferred, so no rescue above
+			// could prove its bytes. Serve the last published definitions,
+			// as an unbusy read does, under the same pending label.
+			if published := s.deferredSummaryDefinitions(ctx, s.readerFor(ctx), fp); published != nil {
+				sg = published
+			}
+		}
 	} else if storeErr != nil {
 		if errors.Is(storeErr, graph.ErrContractProjectionStale) {
 			if s.metadataReadRetryScope(req) && retryAfterCheckedProjectionChange(ctx) {
@@ -3039,6 +3078,9 @@ func (s *Server) handleGetCallChain(ctx context.Context, req mcp.CallToolRequest
 	var bindErr error
 	ctx, bindErr = s.bindPendingRelationReads(ctx)
 	if bindErr != nil {
+		if errors.Is(bindErr, errProjectedSourceMoved) {
+			return nil, bindErr
+		}
 		return s.metadataReadError(ctx, req, bindErr), nil
 	}
 	id, err := s.symbolIDArg(ctx, req)

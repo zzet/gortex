@@ -477,25 +477,7 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 			EagerLSP:          EagerLSPEnabled(conf.Semantic),
 		}
 		for _, pc := range conf.Semantic.Providers {
-			out := semantic.ProviderConfig{
-				Name:      pc.Name,
-				Languages: pc.Languages,
-				Command:   pc.Command,
-				Args:      pc.Args,
-				Env:       pc.Env,
-				Mode:      pc.Mode,
-				Daemon:    pc.Daemon,
-				Priority:  pc.Priority,
-				Enabled:   pc.Enabled,
-			}
-			if pc.Connect != nil {
-				out.Connect = &semantic.ConnectConfig{
-					Network:       pc.Connect.Network,
-					Address:       pc.Connect.Address,
-					FallbackSpawn: pc.Connect.FallbackSpawn,
-				}
-			}
-			semCfg.Providers = append(semCfg.Providers, out)
+			semCfg.Providers = append(semCfg.Providers, semanticProviderConfig(pc))
 		}
 		semMgr = semantic.NewManager(semCfg, logger)
 		// Own it immediately, including constructor-error cleanup. The stack
@@ -648,15 +630,9 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 			zap.String("hint", "see docs/semantic-search.md for embedding config placement"))
 	}
 
-	// Embeddings: explicit flag/env > `embedding:` config > default (on,
-	// static GloVe).
-	// The rerank semantic-cosine channel loads its own bundled model,
-	// separately from the vector-index embedder resolved just below, and
-	// used to do so with no way to say no. Honour the resolved config
-	// before anything can trigger the first search.
-	embedding.SetCodeEmbedderEnabled(conf.Search.RerankEmbedderEnabled())
-
-	embedder, embDesc, embReport, embErr := ResolveEmbedder(cfg.Embedder, conf)
+	// Embeddings: explicit flag/env > `embedding:` config > default (off
+	// unless a real local/api provider or explicit opt-in is configured).
+	embedder, embProvider, embDesc, embReport, embErr := resolveEmbedderWithProvider(cfg.Embedder, conf)
 	// Probe API-backed providers up front so Dimensions() is truthful before
 	// we log it and before anything gates on the embedder width. An
 	// APIProvider reports 0 until its first embed; without this the log reads
@@ -702,6 +678,16 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 	default:
 		logger.Info("serverstack: embeddings disabled")
 	}
+	// Configure the rerank semantic-cosine channel after ResolveEmbedder so an
+	// unset search.rerank_embedder downloads minishlab/potion-code-16M-v2 only
+	// when the resolved embeddings provider is `local` (explicit
+	// search.rerank_embedder: true opts in independently; explicit false
+	// disables the channel even when using the local embeddings provider).
+	ConfigureCodeEmbedder(conf.Search, embProvider == "local", logger)
+	s.addCleanup("code_embedder_logger", func() error {
+		embedding.ClearLogger(logger)
+		return nil
+	})
 	if embedder != nil {
 		idx.SetEmbedder(embedder)
 		idx.SetEmbeddingChunkOptions(EmbeddingChunkOptions(conf))
@@ -759,12 +745,14 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 			logger.Warn("serverstack: views.retain_inactive is not a positive duration; using the shipped window",
 				zap.String("value", conf.Views.RetainInactive))
 		}
+		coordinators := coordinatorLimits(conf.Views, logger)
 		lifecycle, lerr := indexer.NewCheckoutLifecycle(indexer.CheckoutLifecycleConfig{
 			MultiIndexer:  mi,
 			ConfigManager: cm,
 			Graph:         g,
 			Logger:        logger,
 			LazyWorktrees: conf.Views.LazyWorktreeActivation,
+			Coordinators:  coordinators,
 			// A linked worktree's plain save wakes its coordinator.
 			WatchCheckouts: true,
 			RefViews: indexer.RefViewRetention{
@@ -1093,4 +1081,54 @@ func EagerLSPEnabled(sem config.SemanticConfig) bool {
 		return v == "1" || strings.EqualFold(v, "true")
 	}
 	return sem.EagerLSP
+}
+
+// coordinatorLimits parses the views block's coordinator keys once, at the
+// stack boundary. Parking is on unless views.coordinator_parking says off;
+// an unrecognised switch value or a negative bound is logged and treated as
+// unset.
+func coordinatorLimits(views config.ViewsConfig, logger *zap.Logger) indexer.CoordinatorLimits {
+	parking, recognized := views.CoordinatorParkingSetting()
+	if !recognized {
+		logger.Warn("serverstack: views.coordinator_parking is neither on nor off; parking stays on",
+			zap.String("value", views.CoordinatorParking))
+	}
+	limits := indexer.CoordinatorLimits{Parking: parking, MaxLive: views.MaxLiveCoordinators, MemoryBudget: views.CoordinatorMemoryBudget}
+	if limits.MaxLive < 0 {
+		logger.Warn("serverstack: views.max_live_coordinators is negative; deriving the cap",
+			zap.Int("value", views.MaxLiveCoordinators))
+		limits.MaxLive = 0
+	}
+	if limits.MemoryBudget < 0 {
+		logger.Warn("serverstack: views.coordinator_memory_budget is negative; deriving the budget",
+			zap.Int64("value", views.CoordinatorMemoryBudget))
+		limits.MemoryBudget = 0
+	}
+	return limits
+}
+
+// semanticProviderConfig copies one configured semantic provider into the
+// semantic layer's ProviderConfig, field for field, including max_parallel,
+// which the daemon-mode LSP registration reads from the copy.
+func semanticProviderConfig(pc config.SemanticProviderConfig) semantic.ProviderConfig {
+	out := semantic.ProviderConfig{
+		Name:        pc.Name,
+		Languages:   pc.Languages,
+		Command:     pc.Command,
+		Args:        pc.Args,
+		Env:         pc.Env,
+		Mode:        pc.Mode,
+		Daemon:      pc.Daemon,
+		MaxParallel: pc.MaxParallel,
+		Priority:    pc.Priority,
+		Enabled:     pc.Enabled,
+	}
+	if pc.Connect != nil {
+		out.Connect = &semantic.ConnectConfig{
+			Network:       pc.Connect.Network,
+			Address:       pc.Connect.Address,
+			FallbackSpawn: pc.Connect.FallbackSpawn,
+		}
+	}
+	return out
 }

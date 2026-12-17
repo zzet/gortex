@@ -38,10 +38,10 @@ func TestResolveEmbeddedIndex(t *testing.T) {
 	}
 	cacheNotebook := filepath.Join(platform.DataDir(), "notebook-cache")
 
-	t.Run("explicit --index always wins and keeps the repo-local notebook", func(t *testing.T) {
+	t.Run("explicit --index keeps the repo-local notebook by default", func(t *testing.T) {
 		// The notebook is committed to git so it travels with the repo.
 		// That is right only when the user named the tree.
-		plan := resolveEmbeddedIndex(repoA, parent, global)
+		plan := resolveEmbeddedIndex(repoA, parent, false, global)
 		canonicalRepoA := pathkey.CanonicalExistingRoot(repoA)
 		assert.Equal(t, canonicalRepoA, plan.Index)
 		assert.Equal(t, canonicalRepoA, plan.Notebook)
@@ -49,8 +49,25 @@ func TestResolveEmbeddedIndex(t *testing.T) {
 		assert.Empty(t, plan.Refusal)
 	})
 
+	t.Run("private notebook keeps the explicit index", func(t *testing.T) {
+		flag := mcpCmd.Flags().Lookup("private-notebook")
+		require.NotNil(t, flag)
+		require.Equal(t, "false", flag.DefValue)
+
+		plan := resolveEmbeddedIndex(repoA, parent, true, global)
+		assert.Equal(t, pathkey.CanonicalExistingRoot(repoA), plan.Index)
+		assert.Equal(t, cacheNotebook, plan.Notebook)
+		assert.False(t, plan.Inferred)
+		assert.Empty(t, plan.Refusal)
+
+		// The cache is one store per user, so every checkout shares it.
+		other := resolveEmbeddedIndex(repoB, parent, true, global)
+		assert.Equal(t, pathkey.CanonicalExistingRoot(repoB), other.Index)
+		assert.Equal(t, plan.Notebook, other.Notebook)
+	})
+
 	t.Run("a parent of tracked repos is refused, not crawled", func(t *testing.T) {
-		plan := resolveEmbeddedIndex("", parent, global)
+		plan := resolveEmbeddedIndex("", parent, false, global)
 		assert.Empty(t, plan.Index,
 			"indexing the parent would build a second, unscoped copy of every child")
 		assert.NotEmpty(t, plan.Refusal)
@@ -61,7 +78,7 @@ func TestResolveEmbeddedIndex(t *testing.T) {
 
 	t.Run("a tracked repo used as the cwd is indexed, not refused", func(t *testing.T) {
 		// repoA contains no tracked repo BELOW it; it is one itself.
-		plan := resolveEmbeddedIndex("", repoA, global)
+		plan := resolveEmbeddedIndex("", repoA, false, global)
 		assert.Equal(t, repoA, plan.Index)
 		assert.True(t, plan.Inferred)
 		assert.Empty(t, plan.Refusal)
@@ -71,7 +88,7 @@ func TestResolveEmbeddedIndex(t *testing.T) {
 		// The case the inference exists for: no daemon, user opens their
 		// project. Regressing this returns an empty graph, which reads
 		// to the user as "gortex is broken".
-		plan := resolveEmbeddedIndex("", plain, global)
+		plan := resolveEmbeddedIndex("", plain, false, global)
 		assert.Equal(t, plain, plan.Index)
 		assert.True(t, plan.Inferred)
 		assert.Equal(t, cacheNotebook, plan.Notebook)
@@ -81,20 +98,20 @@ func TestResolveEmbeddedIndex(t *testing.T) {
 		home, err := os.UserHomeDir()
 		require.NoError(t, err)
 		for _, cwd := range []string{string(filepath.Separator), home} {
-			plan := resolveEmbeddedIndex("", cwd, global)
+			plan := resolveEmbeddedIndex("", cwd, false, global)
 			assert.Empty(t, plan.Index, "must refuse to index %s", cwd)
 			assert.NotEmpty(t, plan.Refusal, "refusal for %s must be explained", cwd)
 		}
 	})
 
 	t.Run("an empty cwd yields no index", func(t *testing.T) {
-		plan := resolveEmbeddedIndex("", "", global)
+		plan := resolveEmbeddedIndex("", "", false, global)
 		assert.Empty(t, plan.Index)
 		assert.NotEmpty(t, plan.Refusal)
 	})
 
 	t.Run("no config known degrades to indexing the cwd", func(t *testing.T) {
-		plan := resolveEmbeddedIndex("", parent, nil)
+		plan := resolveEmbeddedIndex("", parent, false, nil)
 		assert.Equal(t, parent, plan.Index,
 			"with no tracked-repo list there is nothing to protect; keep serving the cwd")
 	})
@@ -145,7 +162,7 @@ func TestEmbeddedFallback_LeavesNoGortexDirInLaunchCWD(t *testing.T) {
 	require.NoError(t, os.MkdirAll(repoA, 0o755))
 	global := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: repoA}}}
 
-	plan := resolveEmbeddedIndex("", parent, global)
+	plan := resolveEmbeddedIndex("", parent, false, global)
 	require.NotEqual(t, parent, plan.Notebook,
 		"the notebook root must never be an inferred launch cwd")
 	require.NotEqual(t, parent, plan.Index)
