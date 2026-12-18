@@ -1,13 +1,17 @@
 package main
 
 import (
+	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // Supervisor-aware stop / restart.
@@ -30,9 +34,11 @@ import (
 // launchd.
 var (
 	serviceActive     = defaultServiceActive
+	serviceProgram    = defaultServiceProgram
 	serviceConfigured = defaultServiceConfigured
 	serviceStop       = defaultServiceStop
 	serviceRestart    = defaultServiceRestart
+	launchdKickstart  = defaultLaunchdKickstart
 )
 
 // defaultServiceConfigured reports whether a user-level OS service unit
@@ -155,6 +161,150 @@ func defaultServiceActive() bool {
 	}
 }
 
+const pinnedServiceRemedy = "if the service points to another binary, update the executable path, reload the service definition and start the new version"
+const olderDaemonRemedy = pinnedServiceRemedy + ". Otherwise run `gortex daemon restart`"
+
+type serviceTarget struct {
+	pid         string
+	program     string
+	launchdPath string
+}
+
+func defaultServiceProgram() (serviceTarget, bool) {
+	return probeServiceProgram(runtime.GOOS, 2*time.Second)
+}
+
+// Both launchd domains share a deadline while the startup lock is held.
+func probeServiceProgram(goos string, timeout time.Duration) (serviceTarget, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return handoffTarget(goos, os.Getuid(), func(path string) (string, int, error) {
+		return launchctlPrintContext(ctx, path)
+	}, func() (string, error) {
+		return runServiceProbe(ctx, "systemctl", "--user", "show", "--property=ActiveState,MainPID,ExecStart", daemonServiceName)
+	})
+}
+
+func runServiceProbe(ctx context.Context, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if _, bounded := ctx.Deadline(); bounded {
+		cmd.WaitDelay = 250 * time.Millisecond
+	}
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	return string(out), err
+}
+
+// A loaded unit can come from a system-wide user-unit directory, independent of the user's home.
+func handoffTarget(goos string, uid int, launchd launchdProbe, systemd func() (string, error)) (serviceTarget, bool) {
+	switch goos {
+	case "darwin":
+		state, lookup := loadedLaunchdService(uid, launchd)
+		return serviceTarget{program: state.Program, pid: state.PID, launchdPath: state.ServicePath}, lookup != launchdAbsent
+	case "linux":
+		return systemdHandoffTarget(systemd())
+	default:
+		return serviceTarget{}, false
+	}
+}
+
+func systemdHandoffTarget(out string, err error) (serviceTarget, bool) {
+	if errors.Is(err, exec.ErrNotFound) {
+		return serviceTarget{}, false
+	}
+	if err != nil {
+		return serviceTarget{}, true
+	}
+	var program, state, pid string
+	for line := range strings.SplitSeq(out, "\n") {
+		key, value, _ := strings.Cut(line, "=")
+		switch key {
+		case "ActiveState":
+			state = value
+		case "MainPID":
+			pid = value
+		case "ExecStart":
+			program = systemdProgram(value)
+		}
+	}
+	switch state {
+	case "active":
+		return serviceTarget{program: program, pid: pid}, true
+	case "inactive", "failed":
+		return serviceTarget{}, false
+	default:
+		return serviceTarget{}, true
+	}
+}
+
+// A user-domain LaunchAgent can differ from the one registered in the GUI domain.
+func (target serviceTarget) restart(w io.Writer) error {
+	if target.launchdPath != "" {
+		return launchdKickstart(w, target.launchdPath)
+	}
+	return serviceRestart(w)
+}
+
+func systemdProgram(out string) string {
+	fields, ok := strings.CutPrefix(strings.TrimSpace(out), "{ path=")
+	if !ok {
+		return ""
+	}
+	path, _, ok := strings.Cut(fields, " ; argv[]=")
+	if !ok {
+		return ""
+	}
+	return path
+}
+
+// Never run the service executable to discover its version: even a version query can refresh agent files.
+func serviceRunsCLI(program string) bool {
+	exe, err := os.Executable()
+	return err == nil && sameServiceBinary(exe, program)
+}
+
+func sameServiceBinary(exe, program string) bool {
+	if !filepath.IsAbs(program) {
+		return false
+	}
+	// A copied binary can match byte for byte and still lack execute permission.
+	if runtime.GOOS != "windows" {
+		if _, err := exec.LookPath(program); err != nil {
+			return false
+		}
+	}
+	local, err := os.Stat(exe)
+	if err != nil || !local.Mode().IsRegular() {
+		return false
+	}
+	target, err := os.Stat(program)
+	if err != nil || !target.Mode().IsRegular() || target.Size() != local.Size() {
+		return false
+	}
+	if os.SameFile(local, target) {
+		return true
+	}
+	// A supervisor may point at a copy of the upgraded executable.
+	digest := func(path string) (string, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = f.Close() }()
+		h := sha256.New()
+		_, err = io.Copy(h, f)
+		return string(h.Sum(nil)), err
+	}
+	a, err := digest(exe)
+	if err != nil {
+		return false
+	}
+	b, err := digest(program)
+	return err == nil && a == b
+}
+
 // defaultServiceStop stops the daemon via its supervisor so it stays down — the
 // unit remains installed/enabled and comes back at next login or an explicit
 // `daemon start`.
@@ -188,12 +338,19 @@ func defaultServiceRestart(w io.Writer) error {
 		}
 	case "darwin":
 		label := fmt.Sprintf("gui/%d/%s", os.Getuid(), daemonServiceName)
-		if err := runCmd(w, "launchctl", "kickstart", "-k", label); err != nil {
-			return fmt.Errorf("launchctl kickstart -k: %w", err)
+		if err := launchdKickstart(w, label); err != nil {
+			return err
 		}
 	default:
 		return fmt.Errorf("supervised restart not supported on %s", runtime.GOOS)
 	}
 	fmt.Fprintln(w, "[gortex daemon] restarted via service supervisor")
+	return nil
+}
+
+func defaultLaunchdKickstart(w io.Writer, servicePath string) error {
+	if err := runCmd(w, "launchctl", "kickstart", "-k", servicePath); err != nil {
+		return fmt.Errorf("launchctl kickstart -k: %w", err)
+	}
 	return nil
 }
