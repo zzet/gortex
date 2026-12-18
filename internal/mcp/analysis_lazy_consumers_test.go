@@ -4,8 +4,55 @@ import (
 	"context"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/analysis"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/search/rerank"
 )
+
+func TestLazyImpactMembershipsExcludeInferredOwners(t *testing.T) {
+	// Two disjoint call trees have different published communities and
+	// processes. The selected view adds a structural and a terminal user.
+	store, _ := buildAnalysisCacheTestGraph(t, 0)
+	t.Cleanup(func() { _ = store.Close() })
+	const direct = "direct.go::Use"
+	store.AddBatch([]*graph.Node{
+		{ID: direct, Name: "Use", Kind: graph.KindFunction, FilePath: "direct.go", Language: "go"},
+		{ID: "entry.go::Entry", Name: "Entry", Kind: graph.KindFunction, FilePath: "entry.go", Language: "go"},
+		{ID: parameterImpactOwner, Name: "Handle", Kind: graph.KindFunction, FilePath: "handler.go", Language: "go"},
+		{ID: "other.go::Other", Name: "Other", Kind: graph.KindFunction, FilePath: "other.go", Language: "go"},
+	}, []*graph.Edge{
+		{From: "entry.go::Entry", To: direct, Kind: graph.EdgeCalls, FilePath: "entry.go", Line: 2},
+		{From: "other.go::Other", To: parameterImpactOwner, Kind: graph.EdgeCalls, FilePath: "other.go", Line: 2},
+	})
+	s, metrics := populateAnalysisForTest(store)
+	require.NoError(t, metrics.cacheSaveErr)
+	communities, processes := s.communities.NodeToComm, s.processes.NodeToProcs
+	require.NotEmpty(t, communities[direct])
+	require.NotEmpty(t, communities[parameterImpactOwner])
+	require.NotEqual(t, communities[direct], communities[parameterImpactOwner])
+	require.NotEmpty(t, processes[direct])
+	require.NotEmpty(t, processes[parameterImpactOwner])
+	require.NotEqual(t, processes[direct], processes[parameterImpactOwner])
+	require.True(t, s.releaseTransientAnalysisIfIdle())
+
+	selected := parameterImpactGraph()
+	selected.AddNode(store.GetNode(direct))
+	selected.AddEdge(&graph.Edge{From: direct, To: parameterImpactType, Kind: graph.EdgeReferences, Confidence: 1})
+	ctx := withRequestView(t.Context(), &requestView{reader: selected})
+	seeds := []string{parameterImpactType}
+	lazy := s.analyzeImpactLazy(ctx, seeds)
+	diff, err := s.analyzeDiffImpact(ctx, seeds)
+	require.NoError(t, err)
+	for _, got := range []*analysis.ImpactResult{lazy, diff} {
+		require.Equal(t, 2, got.TotalAffected)
+		require.Equal(t, 1, got.InferredCount)
+		require.Equal(t, []string{communities[direct]}, got.AffectedCommunities)
+		require.ElementsMatch(t, processes[direct], got.AffectedProcesses)
+	}
+	assertNoMaterializedAnalysis(t, s)
+}
 
 func TestNormalAnalysisConsumersDoNotMaterializeWholeGraphMaps(t *testing.T) {
 	store, _ := buildAnalysisCacheTestGraph(t, 80)
@@ -26,11 +73,14 @@ func TestNormalAnalysisConsumersDoNotMaterializeWholeGraphMaps(t *testing.T) {
 	}
 	prediction := &prediction{
 		changedIDs: []string{id},
+		impactIDs:  []string{id},
 		nodes:      server.nodesForIDs(context.Background(), []string{id}),
 		impact:     impact,
 	}
 	_ = server.scoreChangeRisk(prediction)
-	_ = server.riskGatedSymbols(context.Background(), prediction)
+	if _, err := server.riskGatedSymbols(context.Background(), prediction); err != nil {
+		t.Fatal(err)
+	}
 	assertNoMaterializedAnalysis(t, server)
 
 	node := store.GetNode(id)

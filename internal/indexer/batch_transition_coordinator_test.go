@@ -222,8 +222,14 @@ func TestQueuedMutationReappliesModeAfterTransition(t *testing.T) {
 	mi.ResetBatch()
 }
 
-type blockingBatchCheckpointStore struct {
+// Keep bounded reads available while intercepting the publication gates.
+type topologyTestStore interface {
 	graph.Store
+	graph.ImpactEdgeReader
+}
+
+type blockingBatchCheckpointStore struct {
+	topologyTestStore
 	entered chan struct{}
 	release <-chan struct{}
 	once    sync.Once
@@ -238,9 +244,9 @@ func (s *blockingBatchCheckpointStore) CheckpointWAL() error {
 func TestEndBatchHoldsTransitionGateThroughGlobalPass(t *testing.T) {
 	releaseCheckpoint := make(chan struct{})
 	store := &blockingBatchCheckpointStore{
-		Store:   graph.New(),
-		entered: make(chan struct{}),
-		release: releaseCheckpoint,
+		topologyTestStore: graph.New(),
+		entered:           make(chan struct{}),
+		release:           releaseCheckpoint,
 	}
 	mi := newBatchTransitionTestMulti(store)
 	store.AddNode(&graph.Node{ID: "sink", Kind: graph.KindFunction, Name: "sink", FilePath: "sink.go"})
@@ -310,7 +316,7 @@ func TestEndBatchHoldsTransitionGateThroughGlobalPass(t *testing.T) {
 }
 
 type blockingBatchPurgeStore struct {
-	graph.Store
+	topologyTestStore
 	entered chan struct{}
 	release <-chan struct{}
 	once    sync.Once
@@ -325,9 +331,9 @@ func (s *blockingBatchPurgeStore) PurgeRepo(string) error {
 func TestUntrackTeardownBlocksReachLookup(t *testing.T) {
 	releasePurge := make(chan struct{})
 	store := &blockingBatchPurgeStore{
-		Store:   graph.New(),
-		entered: make(chan struct{}),
-		release: releasePurge,
+		topologyTestStore: graph.New(),
+		entered:           make(chan struct{}),
+		release:           releasePurge,
 	}
 	mi := newBatchTransitionTestMulti(store)
 	store.AddNode(&graph.Node{ID: "sink", Kind: graph.KindFunction, Name: "sink", FilePath: "sink.go"})
