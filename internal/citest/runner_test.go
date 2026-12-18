@@ -415,6 +415,37 @@ func TestAdapterCount(t *testing.T) {
 	}
 }
 
+func TestRunnerTestOnlyEditRetainsFailingSibling(t *testing.T) {
+	target := nativeTarget(t)
+	f := newFixture(t)
+	f.write("consumer/helper_test.go", "package consumer\nconst wantValue = 42\n")
+	f.write("consumer/sibling_test.go", `package consumer
+import "testing"
+func TestSibling(t *testing.T) {
+	if Value() != wantValue { t.Fatal("shared test expectation changed") }
+}
+`)
+	f.base = f.commit()
+	f.write("consumer/helper_test.go", "package consumer\nconst wantValue = 41\n")
+	m := f.planWith(f.commit(), macOSLabel)
+	requireAffected(t, m)
+	report, err := RunPartition(t.Context(), RunOptions{
+		Root: f.root, Partition: "rest", SelectionFile: writeManifest(t, f, m), Target: target,
+		Windows: runtime.GOOS == "windows", Race: runtime.GOOS == "linux", Workers: 2, Env: fixtureEnv(), Output: io.Discard,
+	})
+	if !errors.Is(err, ErrTestsFailed) || !slices.ContainsFunc(report.Failures, func(e Evidence) bool {
+		return strings.Contains(e.Title, "consumer TestSibling") && strings.Contains(e.Output, "shared test expectation changed")
+	}) {
+		t.Fatalf("lost the unchanged sibling's failure: %v, evidence: %+v", err, report.Failures)
+	}
+	if _, ok := report.Durations["rest example.org/fixture/indirect TestIndirect"]; ok {
+		t.Fatal("an importer ran solely because its dependency's test changed")
+	}
+	if _, ok := report.Durations["rest example.org/fixture/internal/graph TestGraphAudit"]; !ok {
+		t.Fatal("the source audit did not run")
+	}
+}
+
 func TestRunnerCorruptManifestFailsBeforeTestExecution(t *testing.T) {
 	f := newFixture(t)
 	m := f.plan(f.change("leaf/value.go"))

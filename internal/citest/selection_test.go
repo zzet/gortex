@@ -263,9 +263,9 @@ func TestSelectionCLIAuditInputs(t *testing.T) {
 		{"docs/agents.md", []string{cli}},
 		{"docs/skills.md", []string{cli}},
 		{"docs/cli.md", []string{}},
-		{"internal/agents/agentstest/value.go", []string{cli, helper}},
-		{"internal/agents/agentstest/value_test.go", []string{helper}},
-		{"internal/agents/agentstest/nested/value.go", []string{helper + "/nested"}},
+		{"internal/agents/agentstest/value.go", []string{cli, helper, "example.org/fixture/internal/graph"}},
+		{"internal/agents/agentstest/value_test.go", []string{helper, "example.org/fixture/internal/graph"}},
+		{"internal/agents/agentstest/nested/value.go", []string{helper + "/nested", "example.org/fixture/internal/graph"}},
 	} {
 		f.git("reset", "--hard", f.base)
 		head := f.change(tc.path)
@@ -314,9 +314,14 @@ func TestSelectionMissingSourceAuditFallsBackToFull(t *testing.T) {
 			if m.Mode != "full" || !m.Deep || m.EmptyOK || len(m.Matrix.Include) != fullRows(t, false) || !strings.Contains(m.Reason, pkg) || !strings.Contains(m.Reason, "windows-latest") {
 				t.Fatalf("missing source audit did not trigger full selection: %+v", m)
 			}
-			// No test boundary is cut for this change, so no audit is required.
+			// Even without a test-import cut, the graph audit is mandatory.
 			f.git("reset", "--hard", f.base)
-			requireAffected(t, f.plan(f.change("consumer/value.go")))
+			plain := f.plan(f.change("consumer/value.go"))
+			if pkg == "internal/daemon" {
+				requireAffected(t, plain)
+			} else if plain.Mode != "full" || !strings.Contains(plain.Reason, pkg) || !strings.Contains(plain.Reason, "windows-latest") {
+				t.Fatalf("missing graph audit did not trigger full selection: %+v", plain)
+			}
 		})
 	}
 }
@@ -350,12 +355,21 @@ func TestSelectionSourceAuditsCannotMaskMacOSOnlyPackages(t *testing.T) {
 
 func TestSelectionTestOnlyAndAddedPackage(t *testing.T) {
 	f := newFixture(t)
-	m := f.plan(f.change("consumer/value_test.go"))
+	head := f.change("consumer/value_test.go")
+	m := f.plan(head)
 	requireAffected(t, m)
-	want := []string{"example.org/fixture/consumer", "example.org/fixture/indirect"}
+	if full := f.planWith(head, "ci:full"); full.Mode != "full" || !full.Deep || !full.MacOS.Selected {
+		t.Fatalf("test-only change ignored ci:full: %+v", full)
+	}
+	f.git("reset", "--hard", f.base)
+	production := f.plan(f.change("consumer/value.go"))
+	requireAffected(t, production)
 	for _, target := range m.Targets {
-		if names := m.Packages[target.Runner]; !slices.Equal(names, want) {
+		if names := m.Packages[target.Runner]; !slices.Equal(names, []string{"example.org/fixture/consumer", "example.org/fixture/internal/graph"}) {
 			t.Fatalf("%s test-only selection %v", target.Runner, names)
+		}
+		if names := production.Packages[target.Runner]; !slices.Equal(names, []string{"example.org/fixture/consumer", "example.org/fixture/indirect", "example.org/fixture/internal/graph"}) {
+			t.Fatalf("%s production selection %v", target.Runner, names)
 		}
 	}
 	f.git("reset", "--hard", f.base)
@@ -363,11 +377,180 @@ func TestSelectionTestOnlyAndAddedPackage(t *testing.T) {
 	m = f.plan(f.commit())
 	requireAffected(t, m)
 	for _, target := range m.Targets {
-		if names := m.Packages[target.Runner]; !slices.Equal(names, []string{"example.org/fixture/newpkg"}) {
+		if names := m.Packages[target.Runner]; !slices.Equal(names, []string{"example.org/fixture/internal/graph", "example.org/fixture/newpkg"}) {
 			t.Fatalf("%s added-package selection %v", target.Runner, names)
 		}
 	}
 }
+func TestSelectionUnimportedCLIEditKeepsSchemaAudit(t *testing.T) {
+	f := newFixture(t)
+	f.pkg("cmd/gortex", "func Value() int { return 42 }", "TestCLI")
+	f.pkg("graphclient", "import _ \"example.org/fixture/internal/graph\"\nfunc Value() int { return 42 }", "TestGraphClient")
+	f.base = f.commit()
+	for _, file := range []string{"cmd/gortex/value_test.go", "cmd/gortex/value.go"} {
+		f.git("reset", "--hard", f.base)
+		m := f.plan(f.change(file))
+		requireAffected(t, m)
+		for _, target := range m.Targets {
+			want := []string{"example.org/fixture/cmd/gortex", "example.org/fixture/internal/graph"}
+			if got := m.Packages[target.Runner]; !slices.Equal(got, want) {
+				t.Fatalf("%s on %s: got %v, want %v", file, target.Runner, got, want)
+			}
+		}
+	}
+}
+
+func TestSelectionTestOnlyEditWithTestConsumerAndCountedDocs(t *testing.T) {
+	f := newFixture(t)
+	f.pkg("cmd/gortex", "func Value() int { return 42 }", "TestCLI")
+	f.write("reader/only_test.go", "package reader\nimport _ \"example.org/fixture/helperconsumer\"\n")
+	f.base = f.commit()
+	f.write("docs/agents.md", "adapter count\n")
+	m := f.plan(f.change("helperconsumer/value_test.go"))
+	requireAffected(t, m)
+	want := []string{"example.org/fixture/cmd/gortex", "example.org/fixture/helperconsumer", "example.org/fixture/internal/graph"}
+	for _, target := range m.Targets {
+		if got := m.Packages[target.Runner]; m.Scope != ScopeStandard || !slices.Equal(got, want) {
+			t.Fatalf("%s: expected the test owner and both audits, got %v (%s)", target.Runner, got, m.Scope)
+		}
+	}
+}
+
+func TestSelectionTestInputsUseSupportedMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name, file, source string
+		modify, macOS      bool
+	}{
+		{"internal", "new_test.go", "package leaf\n", false, false},
+		{"external", "new_test.go", "package leaf_test\n", false, false},
+		{"modify external", "external_test.go", "package leaf_test\n", true, false},
+		{"race", "race_test.go", "//go:build race\n\npackage leaf\n", false, false},
+		{"darwin", "only_darwin_test.go", "package leaf_test\n", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			name := "leaf/" + tc.file
+			if tc.modify {
+				f.write(name, tc.source)
+				f.base = f.commit()
+			}
+			f.write(name, tc.source+"import \"testing\"\nfunc TestAdded(t *testing.T) {}\n")
+			m := f.plan(f.commit())
+			requireAffected(t, m)
+			if hasMacJobs := len(macOSRows(m)) != 0; m.EmptyOK || m.MacOS.Selected != tc.macOS || hasMacJobs != tc.macOS {
+				t.Fatalf("wrong test target selection: %+v", m)
+			}
+			for _, target := range m.Targets {
+				if got := m.Packages[target.Runner]; !slices.Equal(got, []string{"example.org/fixture/internal/graph", "example.org/fixture/leaf"}) {
+					t.Fatalf("%s: expected owner and source audit, got %v", target.Runner, got)
+				}
+			}
+		})
+	}
+}
+
+func TestSelectionTestOwnersNeverBlockProductionPropagation(t *testing.T) {
+	f := newFixture(t)
+	f.write("leaf/external_test.go", "package leaf_test\n")
+	f.pkg("indexclient", "import _ \"example.org/fixture/internal/indexer\"\nfunc Value() int { return 42 }", "TestIndexClient")
+	f.base = f.commit()
+	f.write("leaf/external_test.go", "package leaf_test\n// changed\n")
+	m := f.plan(f.change("internal/indexer/value_test.go"))
+	requireAffected(t, m)
+	for _, target := range []string{"ubuntu-24.04", "windows-latest"} {
+		want := []string{"example.org/fixture/internal/graph", "example.org/fixture/internal/indexer", "example.org/fixture/leaf"}
+		if got := m.Packages[target]; !slices.Equal(got, want) {
+			t.Fatalf("%s: multiple test owners %v, want %v", target, got, want)
+		}
+		for _, partition := range []string{"indexer:1/2", "indexer:2/2"} {
+			if !slices.Contains(m.Matrix.Include, MatrixRow{target, partition}) {
+				t.Fatalf("missing %s %s: %v", target, partition, m.Matrix.Include)
+			}
+		}
+	}
+
+	g, err := f.planner.Discover(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTest := Change{"M", []string{"leaf/external_test.go"}}
+	consumerTest := Change{"M", []string{"consumer/value_test.go"}}
+	leaf := Change{"M", []string{"leaf/value.go"}}
+	g.trackedTests, err = f.planner.trackedTestInputs(t.Context(), m.Head, []Change{leafTest, consumerTest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, order := range [][]Change{{leafTest, consumerTest, leaf}, {leaf, consumerTest, leafTest}} {
+		selected, err := g.Select(f.root, order)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for target := range g.Census {
+			for _, pkg := range []string{"leaf", "consumer", "indirect", "testconsumer", "helperconsumer"} {
+				if !slices.Contains(selected[target], "example.org/fixture/"+pkg) {
+					t.Fatalf("%s lost %s with changes %v: %v", target, pkg, order, selected[target])
+				}
+			}
+		}
+	}
+	g.Census = nil
+	if _, err := g.Select(f.root, []Change{leafTest}); err == nil {
+		t.Fatal("missing census accepted an empty test selection")
+	}
+}
+
+func TestSelectionUnsafeTestInputsStayFull(t *testing.T) {
+	for _, kind := range []string{"unknown tag", "generated", "policy", "shared asset", "production embed", "internal embed", "external embed", "ambiguous owner", "missing audit"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			name := "consumer/value_test.go"
+			switch kind {
+			case "production embed", "internal embed", "external embed":
+				file, pkg, pattern := "assets.go", "root", "consumer/*_test.go"
+				if kind == "internal embed" {
+					file, pattern = "assets_test.go", "all:consumer"
+				}
+				if kind == "external embed" {
+					file, pkg = "assets_test.go", "root_test"
+				}
+				f.write("root.go", "package root\n")
+				f.write(file, "package "+pkg+"\nimport \"embed\"\n//go:embed "+pattern+"\nvar data embed.FS\n")
+				f.base = f.commit()
+			case "missing audit":
+				for _, file := range []string{"internal/graph/value.go", "internal/graph/value_test.go"} {
+					f.write(file, "//go:build !windows\n\n"+f.read(file))
+				}
+				f.base = f.commit()
+			case "ambiguous owner":
+				f.planner.command = func(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
+					data, err := metadataCommand(ctx, dir, env, args...)
+					if args[0] == "go" && envValue(env, "GOOS") == "windows" {
+						data = bytes.ReplaceAll(data, []byte("example.org/fixture/consumer"), []byte("example.org/fixture/other"))
+					}
+					return data, err
+				}
+			case "unknown tag":
+				f.write(name, "//go:build unsupported_fixture\n\n"+f.read(name))
+			case "generated":
+				f.write(name, "// Code generated by fixture. DO NOT EDIT.\n"+f.read(name))
+			case "policy":
+				f.write("internal/citest/check_test.go", "package citest\n")
+			case "shared asset":
+				f.write("consumer/testdata/input.json", "{}\n")
+			}
+			m := f.plan(f.change(name))
+			if m.Mode != "full" || m.EmptyOK || !m.Deep || len(m.Matrix.Include) != fullRows(t, m.MacOS.Selected) {
+				t.Fatalf("unsafe test input narrowed the selection: %+v", m)
+			}
+			if strings.Contains(kind, "embed") && !strings.Contains(m.Reason, "embedded") {
+				t.Fatalf("embed missed: %s", m.Reason)
+			}
+		})
+	}
+}
+
 func TestSelectionResourcesDependenciesAndCIAlwaysFull(t *testing.T) {
 	f := newFixture(t)
 	for _, path := range []string{"leaf/testdata/input.txt", "go.mod", "go.sum", "go.work", "go.work.sum", "internal/thirdparty/helper/go.mod", "internal/thirdparty/helper/go.sum", ".github/workflows/ci.yml", "scripts/ci_policy_test.go", ".github/check.go", "internal/citest/policy.go", "README.md", "unknown.data"} {

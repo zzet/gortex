@@ -1,15 +1,18 @@
 # CI test selection
 
 Pull requests normally run every test in each affected Go package. Selection
-starts with the changed packages, including the owners of changed test files,
-and follows ordinary imports back to all transitive consumers. It also runs
-packages whose internal or external tests import anything in that set.
+follows ordinary imports from changed production packages back to all
+transitive consumers. It also runs packages whose internal or external tests
+import anything in that set. Verified test-only edits select the complete
+owning package without making it a changed library. Changing both kinds of
+files keeps the full production selection.
 
 For example, if B's tests import A and C imports B, changing A runs A and B
 but does not by itself select C. If B also depends on A in production, C runs
-too. When selection stops at a test import, it keeps the repository-wide
-source audits in `internal/graph` and `internal/daemon` on targets with selected
-packages. Those tests check source files directly, not just packages they import.
+too. Every Go change selects `internal/graph` on targets with selected packages:
+`TestSchemaParityAudit` scans all Go sources, including test files in packages
+with no importers. When selection stops at a test import it also keeps the
+`internal/daemon` source audit. Neither audit propagates to further importers.
 If either audit package is missing from a target that needs it, the planner
 requests full testing and names the missing package and target.
 
@@ -150,7 +153,13 @@ qualify. Other Markdown under `bench/` and unknown inputs such as a schema
 still force full testing. To recover from a missed reader, use `ci:full` and
 rerun the whole workflow, then remove the directory from eligibility.
 
-It requests the full suite for:
+The `_test.go` suffix alone is not enough. An added or modified regular tracked
+file must appear in `TestGoFiles` or `XTestGoFiles` with one consistent owner
+in the supported builds that include it. Unsupported, ambiguous, generated or
+embedded files and changes to shared fixtures still request full testing.
+Ordinary Go files in test helper packages still propagate to their consumers.
+
+The selector requests the full suite for:
 
 - Deleted/renamed/copied files, including both old and new paths. It does not
   infer old dependencies from a head-only graph.
@@ -381,9 +390,10 @@ session-log checks have no such guarantee. Keep unrepresented readers in the
 selection and exercise the missing edge with a failing fixture. A source search
 cannot prove that every dynamic file dependency is covered.
 
-Representative package/job selections on the implementation tree (203 root Go
-packages per target, when the full layout had 12 test jobs) are shown below. These counts describe planned work, not
-measured speedups; setup and compilation costs remain.
+Historical selections before test-only edits were separated from production
+changes (203 root Go packages per target, when the full layout had 12 jobs)
+are shown below. These counts describe planned work, not measured speedups;
+setup and compilation costs remain.
 
 | Changed input | Packages per OS | Test jobs / full 12 |
 | --- | ---: | ---: |
