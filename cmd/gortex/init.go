@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -80,6 +81,10 @@ var (
 	// initLSPBuildTrust is the --lsp-build-trust choice ("" leaves the
 	// user's setting as it is).
 	initLSPBuildTrust string
+
+	// initTeam is --team: enable the Claude Code plugin for everyone in the
+	// repository, through the project's shared settings.
+	initTeam bool
 )
 
 var initCmd = &cobra.Command{
@@ -121,6 +126,9 @@ func init() {
 		"language servers that run the project's build code (Swift, C#, Kotlin, Ruby, Zig, OCaml, Lua, Haskell, Elixir, pyrefly): "+
 			"'off' (the default), 'project' (on for this repository) or 'global' (on everywhere). Any agent with Gortex access "+
 			"can make these servers run code as you. Recorded in your user config; unset leaves it unchanged")
+	initCmd.Flags().BoolVar(&initTeam, "team", false,
+		"enable the Gortex Claude Code plugin for the whole team: add the gortex marketplace and the enabled plugin to the "+
+			"committed .claude/settings.json. It only adds what is missing; a gortex entry the file already has is left as it is")
 
 	rootCmd.AddCommand(initCmd)
 }
@@ -185,6 +193,9 @@ func runInit(cmd *cobra.Command, args []string) (err error) {
 	if initLSPBuildTrust != "" && !validLSPBuildTrustMode(initLSPBuildTrust) {
 		return fmt.Errorf("--lsp-build-trust: want off, project or global, got %q", initLSPBuildTrust)
 	}
+	if initTeam && initHooksOnly {
+		return fmt.Errorf("--team cannot be combined with --hooks-only: the plugin it enables brings its own hooks")
+	}
 	if initNoHooks {
 		initInstallHooks = false
 	}
@@ -236,6 +247,9 @@ func runInit(cmd *cobra.Command, args []string) (err error) {
 	if err != nil {
 		return err
 	}
+	if initTeam && !slices.ContainsFunc(selected, func(a agents.Adapter) bool { return a.Name() == claudecode.Name }) {
+		return fmt.Errorf("--team enables the Claude Code plugin, but %s is not among the selected agents", claudecode.Name)
+	}
 
 	// A repo .gortex.yaml that fails to parse, or carries unknown keys
 	// (at any depth), is silently reduced to defaults — the exact moment
@@ -277,9 +291,10 @@ func runInit(cmd *cobra.Command, args []string) (err error) {
 	// them so the user can debug. env.Stderr is captured AFTER the swap so
 	// adapters write into the buffer too.
 	var (
-		chatter bytes.Buffer
-		results []*agents.Result
-		opts    agents.ApplyOpts
+		chatter   bytes.Buffer
+		results   []*agents.Result
+		opts      agents.ApplyOpts
+		teamSteps []string
 	)
 	captured := prog.Enabled()
 	if captured {
@@ -294,6 +309,7 @@ func runInit(cmd *cobra.Command, args []string) (err error) {
 		Mode:         agents.ModeProject,
 		InstallHooks: initInstallHooks,
 		HookMode:     initHookMode,
+		TeamPlugin:   initTeam,
 		AnalyzeRepo:  initAnalyze,
 		Stderr:       cmd.ErrOrStderr(),
 	}
@@ -316,7 +332,7 @@ func runInit(cmd *cobra.Command, args []string) (err error) {
 			}
 		}
 		if err == nil {
-			emitHumanSummary(realStderr, results, opts)
+			emitHumanSummary(realStderr, results, opts, teamSteps...)
 		}
 	}()
 
@@ -403,6 +419,14 @@ func runInit(cmd *cobra.Command, args []string) (err error) {
 	// adapter still returns a Result (Detected: false, nothing written),
 	// and counting it claimed setup that never happened.
 	prog.StageDone(stageAdapters, fmt.Sprintf("%d adapter(s) configured", countConfigured(results)))
+
+	// Enabling a plugin in the shared settings does not install it: say what
+	// everyone, the person running init included, still runs.
+	if initTeam {
+		if plugin := claudecode.TeamPluginEnabled(absRoot); plugin != "" {
+			teamSteps = []string{fmt.Sprintf("commit .claude/settings.json; you and each collaborator then trust the folder in Claude Code and run `claude plugin install %s --scope project` once per clone", plugin)}
+		}
+	}
 
 	// Always update Gortex's own global config so the daemon picks
 	// up this repo next time it starts (harmless when no daemon).
@@ -706,13 +730,14 @@ func emitJSONReport(w io.Writer, results []*agents.Result, opts agents.ApplyOpts
 	return enc.Encode(payload)
 }
 
-// emitHumanSummary prints the per-agent file counts to stderr.
-func emitHumanSummary(w io.Writer, results []*agents.Result, opts agents.ApplyOpts) {
-	emitAgentSummary(w, results, opts, []string{
+// emitHumanSummary prints the per-agent file counts to stderr, with
+// extraSteps after the usual next steps.
+func emitHumanSummary(w io.Writer, results []*agents.Result, opts agents.ApplyOpts, extraSteps ...string) {
+	emitAgentSummary(w, results, opts, append([]string{
 		"if this first init ran inside an active editor/agent session, start a new session so the host loads the generated MCP config; no separate MCP enablement is normally required, though host trust or admin policy may still require approval",
 		"commit the generated files your team relies on (.mcp.json, .claude/, .cursor/, CLAUDE.md, and other adapter outputs)",
 		"run `gortex install` once per machine to wire user-level integration",
-	})
+	}, extraSteps...))
 }
 
 // ensureProjectMarker creates `.gortex/` at the repo root to hold the

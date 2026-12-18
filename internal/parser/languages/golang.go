@@ -2800,7 +2800,7 @@ func buildFuncSignature(name string, params, result *parser.CapturedNode) string
 }
 
 func buildMethodSignature(receiver, name string, params, result *parser.CapturedNode) string {
-	sig := fmt.Sprintf("func (%s) %s%s", receiver, name, captureText(params))
+	sig := fmt.Sprintf("func %s %s%s", receiver, name, captureText(params))
 	if result != nil && result.Text != "" {
 		sig += " " + result.Text
 	}

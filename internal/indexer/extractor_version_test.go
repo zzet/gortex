@@ -3,6 +3,7 @@ package indexer
 import (
 	"encoding/json"
 	"reflect"
+	"strconv"
 	"testing"
 )
 
@@ -346,7 +347,7 @@ func TestStaleLangsDetection(t *testing.T) {
 			"Model.java":   policySalt + "|java@3",
 			"Client.kt":    policySalt + "|kotlin@3",
 			"app.dart":     policySalt + "|dart@3",
-			"Client.swift": policySalt + "|swift@3",
+			"Client.swift": policySalt + "|swift@4",
 			"Client.scala": policySalt + "|scala@3",
 			"index.htm":    policySalt + "|html@2",
 		} {
@@ -354,12 +355,15 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("model.go"), policySalt+"|go@14"; got != want {
+		if got := ExtractorVersionStaleLangs(snapshotJSON(t, map[string]int{"go": 13})); !reflect.DeepEqual(got, []string{"go"}) {
+			t.Errorf("stored doubled method receivers must restage only Go: %v", got)
+		}
+		if got, want := merkleSaltFor("model.go"), policySalt+"|go@"+strconv.Itoa(extractorVersions["go"]); got != want {
 			t.Errorf("Go extractor salt = %q, want %q", got, want)
 		}
 
 		for _, path := range []string{"src/Handler.cs", "Views/Page.razor", "Views/Page.cshtml"} {
-			want := policySalt + "|csharp@27"
+			want := policySalt + "|csharp@28"
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("C# extractor salt for %s = %q, want %q", path, got, want)
 			}

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
@@ -26,20 +25,6 @@ func benchmarkReadmeDir(name string) string {
 		return dir
 	}
 	return ""
-}
-
-// Without -test, go list reports test embed patterns but not their resolved
-// files. Only a direct match can embed this README: packages in any ancestor
-// directory already disqualify it. Treat invalid patterns as uncertain.
-func (p *goPackage) testEmbedsReadme() bool {
-	for _, patterns := range [][]string{p.TestEmbedPatterns, p.XTestEmbedPatterns} {
-		for _, pattern := range patterns {
-			if match, err := path.Match(strings.TrimPrefix(pattern, "all:"), "README.md"); err != nil || match {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func ordinaryDocumentationPath(name string) bool {
@@ -119,7 +104,7 @@ func (g Graph) onlyProductIndependentDocs(changes []Change) bool {
 // including the containing directory of ordinary docs, must be unowned.
 func (g Graph) validateDocumentation(root, name string) error {
 	owner, verified := g.documentation[name]
-	if !verified || g.packageDirs == nil || len(g.owners[name]) != 0 {
+	if _, owned := g.owners[name]; !verified || g.packageDirs == nil || owned || g.embeddedByTest(name) {
 		return fmt.Errorf("documentation has unknown, embedded or build input ownership: %s", name)
 	}
 	root, err := filepath.Abs(root)
