@@ -532,10 +532,14 @@ func (s *Server) buildSimulation(ctx context.Context, edits []lsp.WorkspaceEdit,
 // that keeps the two sides in step, and it says what it means rather than
 // re-deriving the layer build's capability probe here.
 func (s *Server) simulationBaseReader(ctx context.Context) graph.Reader {
+	var base graph.Reader = s.graph
 	if view := requestViewFromContext(ctx); view.readsOwnCheckout() {
-		return view.reader
+		base = view.reader
 	}
-	return s.graph
+	if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
+		base = graph.AllowingWithdrawnReader(base, allowed...)
+	}
+	return base
 }
 
 // simulationLSPAnchorPath is the spelling of a simulated file that the

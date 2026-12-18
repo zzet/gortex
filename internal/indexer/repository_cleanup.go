@@ -417,6 +417,9 @@ func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID 
 		l.notifyTrackedSetChanged()
 	}
 	if err != nil {
+		// Keep the repository continuously withdrawn across rollback retries
+		// rather than flapping visibility back open and bumping WithdrawnRepoEpoch
+		// twice per retry. Finalization (or lifecycle Close) releases the hold.
 		return err
 	}
 	if state.identity.RootPath != "" {
@@ -633,6 +636,7 @@ func (l *CheckoutLifecycle) finalizeRepositoryCleanupState(ctx context.Context, 
 	}
 	delete(l.repositoryOwners, identity.GraphID)
 	delete(l.repositoryClosing, identity.GraphID)
+	l.releaseRepositoryWithdrawnLocked(repositoryCleanupOwner(identity))
 	if len(l.repositoryOwners) == 0 {
 		l.repositoryOwners = nil
 	}

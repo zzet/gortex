@@ -42,7 +42,7 @@ func (s *Server) pendingTextFiles(ctx context.Context, resolved ResolvedScope, p
 	}
 	paths := make(map[string]struct{}, len(entries)+len(records))
 	for _, entry := range entries {
-		owner := s.pickIndexerForPath(entry.absPath)
+		owner := s.pickIndexerForPathForCtx(ctx, entry.absPath)
 		if owner == nil || owner.RepoPrefix() != entry.repoPrefix {
 			continue
 		}
@@ -68,7 +68,7 @@ func (s *Server) pendingTextFiles(ctx context.Context, resolved ResolvedScope, p
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		owner := s.pickIndexerForPath(abs)
+		owner := s.pickIndexerForPathForCtx(ctx, abs)
 		if owner == nil {
 			continue
 		}
@@ -83,6 +83,9 @@ func (s *Server) pendingTextFiles(ctx context.Context, resolved ResolvedScope, p
 			continue
 		}
 		prefix := owner.RepoPrefix()
+		if s.isRepoWithdrawnForCtx(ctx, prefix) {
+			continue
+		}
 		path := filepath.ToSlash(relative)
 		if prefix != "" {
 			path = prefix + "/" + path

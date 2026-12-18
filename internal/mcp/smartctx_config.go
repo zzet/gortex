@@ -52,7 +52,7 @@ func (s *Server) attachInPackSections(ctx context.Context, result map[string]any
 		// The annotation follows the engine, not its output: "no call path
 		// between these symbols" is a claim about the base corpus the
 		// traversal ran over just as much as a path is.
-		cp := s.inPackCallPaths(symbols)
+		cp := s.inPackCallPaths(ctx, symbols)
 		annotateBaseScoped(ctx, graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
 		if len(cp) > 0 {
 			block["call_paths"] = cp
@@ -464,8 +464,9 @@ func (s *Server) flowSpine(ctx context.Context, focus string, maxDepth int) (spi
 // first pack symbol) is the anchor and the rest are roots, so each row shows how
 // another pack symbol reaches the focus over the call graph. Returns nil when
 // fewer than two symbols are in the pack or none reach the focus.
-func (s *Server) inPackCallPaths(symbols []*graph.Node) []map[string]any {
-	if s.graph == nil || len(symbols) < 2 {
+func (s *Server) inPackCallPaths(ctx context.Context, symbols []*graph.Node) []map[string]any {
+	base := s.requestBaseStore(ctx)
+	if base == nil || len(symbols) < 2 {
 		return nil
 	}
 	anchor := symbols[0].ID
@@ -479,7 +480,7 @@ func (s *Server) inPackCallPaths(symbols []*graph.Node) []map[string]any {
 	// paths are computed over the base corpus even when the request carries
 	// an overlay or a routed view; the caller attaching the section annotates
 	// the response for a view.
-	anchored := callpath.New(s.graph).PathsToAnchor(roots, anchor, callpath.Options{MaxDepth: 8})
+	anchored := callpath.New(base).PathsToAnchor(roots, anchor, callpath.Options{MaxDepth: 8})
 	if len(anchored) == 0 {
 		return nil
 	}

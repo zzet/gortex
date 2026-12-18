@@ -1,6 +1,8 @@
 package store_sqlite
 
-import "github.com/zzet/gortex/internal/graph"
+import (
+	"github.com/zzet/gortex/internal/graph"
+)
 
 // edgeKindPages pages one kind's edges of a BindAnalysisPages handle's
 // generation by edge id. Each page is its own statement and its cursor closes
@@ -90,16 +92,33 @@ func edgeKindPageSQL(cols, hint string, generationFirst bool) string {
 // page reads the rows of kind after after, handing each to scan. It returns
 // the last id read and how many rows were read.
 func (p *edgeKindPages) page(kind graph.EdgeKind, cols string, after int64, scan func(*analysisEdgePageScanner) error) (int64, int, error) {
+	w := p.s.effectiveWithdrawn()
+	q := edgeKindPageSQL(cols, p.hint, p.generationFirst)
 	args := []any{p.s.viewGen, string(kind), after, p.high, analysisProjectionPageSize}
-	rows, err := p.s.db.Query(edgeKindPageSQL(cols, p.hint, p.generationFirst), args...)
+	if w != nil {
+		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		q = spliceWithdrawnSQL(q, " ORDER BY id LIMIT ?", " AND "+edgePred+" ORDER BY id LIMIT ?")
+		args = append(append([]any{p.s.viewGen, string(kind), after, p.high}, wArgs...), analysisProjectionPageSize)
+	}
+	rows, err := p.s.db.Query(q, args...)
 	if isNoSuchIndexErr(err) && p.hint == edgesByKindGenerationIndexName {
 		p.s.forgetKindGenerationIndex()
 		p.hint = p.fallbackHint(p.s.edgeGenerationIndexPresent())
-		rows, err = p.s.db.Query(edgeKindPageSQL(cols, p.hint, p.generationFirst), args...)
+		q = edgeKindPageSQL(cols, p.hint, p.generationFirst)
+		if w != nil {
+			edgePred, _ := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+			q = spliceWithdrawnSQL(q, " ORDER BY id LIMIT ?", " AND "+edgePred+" ORDER BY id LIMIT ?")
+		}
+		rows, err = p.s.db.Query(q, args...)
 	}
 	if isNoSuchIndexErr(err) && p.hint != "" {
 		p.hint = ""
-		rows, err = p.s.db.Query(edgeKindPageSQL(cols, p.hint, p.generationFirst), args...)
+		q = edgeKindPageSQL(cols, p.hint, p.generationFirst)
+		if w != nil {
+			edgePred, _ := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+			q = spliceWithdrawnSQL(q, " ORDER BY id LIMIT ?", " AND "+edgePred+" ORDER BY id LIMIT ?")
+		}
+		rows, err = p.s.db.Query(q, args...)
 	}
 	if err != nil {
 		return after, 0, err

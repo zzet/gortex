@@ -230,7 +230,21 @@ func (s *Server) symbolPageIdentity(ctx context.Context, req mcplib.CallToolRequ
 			args[key] = value
 		}
 	}
-	identity := map[string]any{"args": args, "scope": scope, "cwd": SessionCWDFromContext(ctx), "view": requestOverlayViewCacheKey(ctx), "gcx": s.isGCX(ctx, req), "toon": s.isTOON(ctx, req), "compact": isCompact(req)}
+	identity := map[string]any{
+		"args":            args,
+		"scope":           scope,
+		"cwd":             SessionCWDFromContext(ctx),
+		"view":            requestOverlayViewCacheKey(ctx),
+		"gcx":             s.isGCX(ctx, req),
+		"toon":            s.isTOON(ctx, req),
+		"compact":         isCompact(req),
+		"withdrawn_epoch": graph.WithdrawnRepoEpoch(s.graph),
+	}
+	if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
+		sortedAllowed := slices.Clone(allowed)
+		slices.Sort(sortedAllowed)
+		identity["allowed_withdrawn"] = sortedAllowed
+	}
 	if snapshot, ok := overlayRequestSnapshotFromContext(ctx); ok {
 		identity["overlay"] = hashOverlayFiles(snapshot.files)
 	} else if OverlayViewFromContext(ctx) != nil {

@@ -66,6 +66,9 @@ func (s *Store) ProjectImportAdjacency(filePaths []string) (map[string][]string,
 	if len(filePaths) == 0 {
 		return nil, true
 	}
+	if s.effectiveWithdrawn() != nil {
+		return nil, false
+	}
 	seen := make(map[string]struct{}, len(filePaths))
 	paths := make([]string, 0, len(filePaths))
 	for _, path := range filePaths {

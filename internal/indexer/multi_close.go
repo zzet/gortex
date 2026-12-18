@@ -71,7 +71,17 @@ func (mi *MultiIndexer) Close(ctx context.Context) error {
 		indexers = append(indexers, idx)
 	}
 	mi.indexers = make(map[string]*Indexer)
+	var pendingStates []*repositoryUntrackState
+	for _, state := range mi.pendingRepositoryUntracks {
+		if state != nil {
+			pendingStates = append(pendingStates, state)
+		}
+	}
 	mi.mu.Unlock()
+
+	for _, state := range pendingStates {
+		state.closeRepoWithdrawal()
+	}
 
 	for _, idx := range indexers {
 		idx.Close()

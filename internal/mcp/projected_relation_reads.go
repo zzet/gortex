@@ -35,7 +35,7 @@ func (s *Server) bindPendingRelationReads(ctx context.Context) (context.Context,
 		if err := ctx.Err(); err != nil {
 			return ctx, err
 		}
-		idx, rel := s.indexerForRel(entry.graphPath)
+		idx, rel := s.indexerForRelCtx(ctx, entry.graphPath)
 		if idx == nil || idx.RepoPrefix() != entry.repoPrefix {
 			continue
 		}

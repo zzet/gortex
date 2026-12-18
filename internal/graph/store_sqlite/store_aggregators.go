@@ -89,8 +89,15 @@ func (s *Store) InEdgeCountsByKind(kinds []graph.EdgeKind) map[string]int {
 	if len(args) == 0 {
 		return nil
 	}
-	q := `SELECT to_id, COUNT(*) FROM edges WHERE kind IN (` + inPlaceholders(len(args)) + `) AND view_gen = ? GROUP BY to_id`
-	rows, err := s.db.Query(q, append(args, s.viewGen)...)
+	q := `SELECT to_id, COUNT(*) FROM edges WHERE kind IN (` + inPlaceholders(len(args)) + `) AND view_gen = ?`
+	qArgs := append(args, s.viewGen)
+	if w := s.effectiveWithdrawn(); w != nil {
+		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		q += ` AND ` + edgePred
+		qArgs = append(qArgs, wArgs...)
+	}
+	q += ` GROUP BY to_id`
+	rows, err := s.db.Query(q, qArgs...)
 	panicOnFatal(err)
 	if rows == nil {
 		// swallowed teardown-race error: read returns empty (see panicOnFatal)
@@ -116,8 +123,15 @@ func (s *Store) NodeIDsByKinds(kinds []graph.NodeKind) []string {
 	if len(args) == 0 {
 		return nil
 	}
-	q := `SELECT id FROM nodes WHERE kind IN (` + inPlaceholders(len(args)) + `) AND view_gen = ? ORDER BY id`
-	rows, err := s.db.QueryContext(ctx, q, append(args, s.viewGen)...)
+	q := `SELECT id FROM nodes WHERE kind IN (` + inPlaceholders(len(args)) + `) AND view_gen = ?`
+	qArgs := append(args, s.viewGen)
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		q += ` AND ` + notIn
+		qArgs = append(qArgs, wArgs...)
+	}
+	q += ` ORDER BY id`
+	rows, err := s.db.QueryContext(ctx, q, qArgs...)
 	analysisProjectionReadError(ctx, err)
 	if rows == nil {
 		// swallowed teardown-race error: read returns empty (see panicOnFatal)
@@ -137,7 +151,15 @@ func (s *Store) NodeIDsByKinds(kinds []graph.NodeKind) []string {
 // EdgeKindCounts returns one entry per distinct edge kind with its
 // occurrence count across the whole graph.
 func (s *Store) EdgeKindCounts() map[graph.EdgeKind]int {
-	rows, err := s.db.Query(`SELECT kind, COUNT(*) FROM edges WHERE view_gen = ? GROUP BY kind`, s.viewGen)
+	q := `SELECT kind, COUNT(*) FROM edges WHERE view_gen = ?`
+	qArgs := []any{s.viewGen}
+	if w := s.effectiveWithdrawn(); w != nil {
+		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		q += ` AND ` + edgePred
+		qArgs = append(qArgs, wArgs...)
+	}
+	q += ` GROUP BY kind`
+	rows, err := s.db.Query(q, qArgs...)
 	panicOnFatal(err)
 	if rows == nil {
 		// swallowed teardown-race error: read returns empty (see panicOnFatal)
@@ -163,16 +185,33 @@ func (s *Store) NodeDegreeByKinds(kinds []graph.NodeKind, pathPrefix string) []g
 	if len(kindArgs) == 0 {
 		return nil
 	}
+	w := s.effectiveWithdrawn()
+	var inPred, outPred string
+	var inWArgs, outWArgs []any
+	if w != nil {
+		inPred, inWArgs = w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
+		inPred = " AND " + inPred
+		outPred, outWArgs = w.edgeEndpointNotWithdrawnSQL("e.to_id", "e.view_gen")
+		outPred = " AND " + outPred
+	}
 	// Bind order follows placeholder order: the two degree subqueries, then
 	// the kind IN-list, then the node-side generation, then the path prefix.
-	args := []any{s.viewGen, s.viewGen}
+	args := []any{s.viewGen}
+	args = append(args, inWArgs...)
+	args = append(args, s.viewGen)
+	args = append(args, outWArgs...)
 	args = append(args, kindArgs...)
 	args = append(args, s.viewGen)
 	q := `SELECT n.id,
-		(SELECT COUNT(*) FROM edges e WHERE e.to_id = n.id AND e.view_gen = ?) AS in_count,
-		(SELECT COUNT(*) FROM edges e WHERE e.from_id = n.id AND e.view_gen = ?) AS out_count
+		(SELECT COUNT(*) FROM edges e WHERE e.to_id = n.id AND e.view_gen = ?` + inPred + `) AS in_count,
+		(SELECT COUNT(*) FROM edges e WHERE e.from_id = n.id AND e.view_gen = ?` + outPred + `) AS out_count
 	FROM nodes n
 	WHERE n.kind IN (` + inPlaceholders(len(kindArgs)) + `) AND n.view_gen = ?`
+	if w != nil {
+		notIn, wArgs := w.notInSQL("n.repo_prefix")
+		q += ` AND ` + notIn
+		args = append(args, wArgs...)
+	}
 	if pathPrefix != "" {
 		pred, pargs := pathPrefixPredicate("n.file_path", pathPrefix)
 		q += ` AND ` + pred
@@ -287,6 +326,13 @@ func (s *Store) FileImportCounts(scope []string) []graph.FileImportCountRow {
 		FROM edges e JOIN nodes n ON e.to_id = n.id AND n.view_gen = e.view_gen
 		WHERE e.kind = ? AND e.view_gen = ?`
 	args := []any{string(graph.EdgeImports), s.viewGen}
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, nArgs := w.notInSQL("n.repo_prefix")
+		fromPred, fArgs := w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
+		base += ` AND ` + notIn + ` AND ` + fromPred
+		args = append(args, nArgs...)
+		args = append(args, fArgs...)
+	}
 	fileToCount := make(map[string]int)
 	if scope == nil {
 		q := base + ` GROUP BY path`
@@ -339,13 +385,21 @@ func (s *Store) InDegreeForNodes(ids []string) map[string]int {
 	if len(uniq) == 0 {
 		return nil
 	}
+	w := s.effectiveWithdrawn()
 	out := make(map[string]int)
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
 		chunk := uniq[i:end]
 		q := `SELECT to_id, COUNT(*) FROM edges WHERE to_id IN (` +
-			inPlaceholders(len(chunk)) + `) AND view_gen = ? GROUP BY to_id`
-		rows, err := s.db.Query(q, append(toAnyArgs(chunk), s.viewGen)...)
+			inPlaceholders(len(chunk)) + `) AND view_gen = ?`
+		args := append(toAnyArgs(chunk), s.viewGen)
+		if w != nil {
+			edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+			q += ` AND ` + edgePred
+			args = append(args, wArgs...)
+		}
+		q += ` GROUP BY to_id`
+		rows, err := s.db.Query(q, args...)
 		panicOnFatal(err)
 		if rows == nil {
 			// swallowed teardown-race error: read returns empty (see panicOnFatal)
@@ -368,6 +422,7 @@ func (s *Store) InDegreeForNodes(ids []string) map[string]int {
 // graph.BaseKindForCrossRepo recognises; the count is reported under
 // the base kind.
 func (s *Store) CrossRepoEdgeCounts() []graph.CrossRepoEdgeRow {
+	w := s.effectiveWithdrawn()
 	q := `SELECT e.kind, nf.repo_prefix, nt.repo_prefix, COUNT(*)
 		FROM edges e
 		JOIN nodes nf ON e.from_id = nf.id AND nf.view_gen = e.view_gen
@@ -394,6 +449,9 @@ func (s *Store) CrossRepoEdgeCounts() []graph.CrossRepoEdgeRow {
 		var kind, from, to string
 		var n int
 		panicOnFatal(rows.Scan(&kind, &from, &to, &n))
+		if w != nil && (w.has(from) || w.has(to)) {
+			continue
+		}
 		ek := graph.EdgeKind(kind)
 		if _, ok := graph.BaseKindForCrossRepo(ek); !ok {
 			continue
@@ -421,9 +479,17 @@ func (s *Store) FileImporters(filePath string) []graph.FileImporterRow {
 		FROM edges e
 		JOIN nodes nt ON e.to_id = nt.id AND nt.view_gen = e.view_gen
 		JOIN nodes nf ON e.from_id = nf.id AND nf.view_gen = e.view_gen
-		WHERE e.kind = ? AND (nt.file_path = ? OR nt.id = ?) AND e.view_gen = ?
-		ORDER BY nf.file_path`
-	rows, err := s.db.Query(q, string(graph.EdgeImports), filePath, filePath, s.viewGen)
+		WHERE e.kind = ? AND (nt.file_path = ? OR nt.id = ?) AND e.view_gen = ?`
+	args := []any{string(graph.EdgeImports), filePath, filePath, s.viewGen}
+	if w := s.effectiveWithdrawn(); w != nil {
+		nfPred, nfArgs := w.notInSQL("nf.repo_prefix")
+		ntPred, ntArgs := w.notInSQL("nt.repo_prefix")
+		q += ` AND ` + nfPred + ` AND ` + ntPred
+		args = append(args, nfArgs...)
+		args = append(args, ntArgs...)
+	}
+	q += ` ORDER BY nf.file_path`
+	rows, err := s.db.Query(q, args...)
 	panicOnFatal(err)
 	if rows == nil {
 		// swallowed teardown-race error: read returns empty (see panicOnFatal)
@@ -469,6 +535,11 @@ func (s *Store) FileSymbolNamesByPaths(paths []string, kinds []graph.NodeKind) [
 		// columns as nodes_by_file and was taken, a range per path.
 		q := `SELECT DISTINCT n.file_path, n.name FROM json_each(?) AS p CROSS JOIN nodes AS n
  WHERE n.file_path = p.value AND n.view_gen = ? AND +n.kind IN (` + inPlaceholders(len(kindArgs)) + `)`
+		if w := s.effectiveWithdrawn(); w != nil {
+			notIn, wArgs := w.notInSQL("n.repo_prefix")
+			q += ` AND ` + notIn
+			args = append(args, wArgs...)
+		}
 		if observe := nameLookupSQLObserver; observe != nil {
 			observe(q)
 		}
@@ -504,8 +575,15 @@ func (s *Store) EdgesByKinds(kinds []graph.EdgeKind) iter.Seq[*graph.Edge] {
 			return
 		}
 		q := `SELECT ` + lookupEdgeCols + ` FROM edges WHERE kind IN (` +
-			inPlaceholders(len(args)) + `) AND view_gen = ? ORDER BY id`
-		for _, e := range s.queryEdgesSQL(q, append(args, s.viewGen)...) {
+			inPlaceholders(len(args)) + `) AND view_gen = ?`
+		qArgs := append(args, s.viewGen)
+		if w := s.effectiveWithdrawn(); w != nil {
+			edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+			q += ` AND ` + edgePred
+			qArgs = append(qArgs, wArgs...)
+		}
+		q += ` ORDER BY id`
+		for _, e := range s.queryEdgesSQL(q, qArgs...) {
 			if e == nil {
 				continue
 			}
@@ -532,9 +610,15 @@ const externalCallTargetPredicate = `(to_id GLOB 'dep::*' OR to_id GLOB 'externa
 func (s *Store) ExternalCallCandidateEdges() []*graph.Edge {
 	q := `SELECT ` + lookupEdgeCols + ` FROM edges
 		WHERE kind IN ('calls','references') AND ` + externalCallTargetPredicate + `
-		  AND view_gen = ?
-		ORDER BY id`
-	return s.queryEdgesSQL(q, s.viewGen)
+		  AND view_gen = ?`
+	args := []any{s.viewGen}
+	if w := s.effectiveWithdrawn(); w != nil {
+		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		q += ` AND ` + edgePred
+		args = append(args, wArgs...)
+	}
+	q += ` ORDER BY id`
+	return s.queryEdgesSQL(q, args...)
 }
 
 // ExternalCallCandidateEdgesSeq uses the same partial-index predicate as the
@@ -575,10 +659,17 @@ func (s *Store) externalCallCandidatePage(kind graph.EdgeKind, after, highWater 
 	page := graph.UnresolvedEdgePage{NextID: after}
 	// With LIMIT, SQLite can prefer the full rowid range even after ANALYZE.
 	// Pin the existing partial index so sparse external terminals stay cheap.
-	rows, err := s.db.Query(`SELECT id, `+lookupEdgeCols+` FROM edges INDEXED BY edges_external
+	q := `SELECT id, ` + lookupEdgeCols + ` FROM edges INDEXED BY edges_external
 		WHERE view_gen = ? AND id > ? AND id <= ?
-		AND kind = ? AND `+externalCallTargetPredicate+`
-		ORDER BY id LIMIT 512`, s.viewGen, after, highWater, kind)
+		AND kind = ? AND ` + externalCallTargetPredicate
+	args := []any{s.viewGen, after, highWater, kind}
+	if w := s.effectiveWithdrawn(); w != nil {
+		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		q += ` AND ` + edgePred
+		args = append(args, wArgs...)
+	}
+	q += ` ORDER BY id LIMIT 512`
+	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return page, err
 	}
@@ -614,6 +705,11 @@ func (s *Store) DistinctExternalTargets(kinds []graph.EdgeKind, fileSuffix strin
 	if fileSuffix != "" {
 		q += ` AND substr(file_path, -length(?)) = ?`
 		args = append(args, fileSuffix, fileSuffix)
+	}
+	if w := s.effectiveWithdrawn(); w != nil {
+		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		q += ` AND ` + edgePred
+		args = append(args, wArgs...)
 	}
 	rows, err := s.db.Query(q+` ORDER BY to_id`, args...)
 	panicOnFatal(err)
@@ -659,14 +755,24 @@ func (s *Store) NodesByKindsContext(ctx context.Context, kinds []graph.NodeKind)
 	if len(args) == 0 {
 		return nil, nil
 	}
+	w := s.effectiveWithdrawn()
 	q := nodesByKindsPageSQL(len(args))
+	var wArgs []any
+	if w != nil {
+		var notIn string
+		notIn, wArgs = w.notInSQL("repo_prefix")
+		q = spliceWithdrawnSQL(q, " ORDER BY id LIMIT ?", " AND "+notIn+" ORDER BY id LIMIT ?")
+	}
 	var out []*graph.Node
 	after := ""
 	for {
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
-		page, scanned, lastID, err := scanNodePage(ctx, s.db, q, append(append([]any{s.viewGen, after}, args...), nodesByKindsPageSize)...)
+		pageArgs := append([]any{s.viewGen, after}, args...)
+		pageArgs = append(pageArgs, wArgs...)
+		pageArgs = append(pageArgs, nodesByKindsPageSize)
+		page, scanned, lastID, err := scanNodePage(ctx, s.db, q, pageArgs...)
 		out = append(out, page...)
 		if err != nil {
 			return out, err
@@ -754,6 +860,13 @@ func (s *Store) EdgeAdjacencyForKinds(edgeKinds []graph.EdgeKind, nodeKinds []gr
 			AND nf.kind IN (` + inPlaceholders(len(nArgs)) + `)
 			AND nt.kind IN (` + inPlaceholders(len(nArgs)) + `)
 			AND e.view_gen = ?`
+		if w := s.effectiveWithdrawn(); w != nil {
+			nfPred, nfArgs := w.notInSQL("nf.repo_prefix")
+			ntPred, ntArgs := w.notInSQL("nt.repo_prefix")
+			q += ` AND ` + nfPred + ` AND ` + ntPred
+			args = append(args, nfArgs...)
+			args = append(args, ntArgs...)
+		}
 		rows, err := s.db.QueryContext(ctx, q, args...)
 		analysisProjectionReadError(ctx, err)
 		if rows == nil {
@@ -780,6 +893,15 @@ func (s *Store) NodeDegreeCounts(ids []string, usageKinds []graph.EdgeKind) []gr
 		return nil
 	}
 	_, usageArgs := aggDedupeEdgeKinds(usageKinds)
+	w := s.effectiveWithdrawn()
+	var inPred, outPred string
+	var inWArgs, outWArgs []any
+	if w != nil {
+		inPred, inWArgs = w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
+		inPred = " AND " + inPred
+		outPred, outWArgs = w.edgeEndpointNotWithdrawnSQL("e.to_id", "e.view_gen")
+		outPred = " AND " + outPred
+	}
 	out := make([]graph.NodeDegreeRow, 0, len(uniq))
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
@@ -789,21 +911,30 @@ func (s *Store) NodeDegreeCounts(ids []string, usageKinds []graph.EdgeKind) []gr
 		var usageInline []any
 		if len(usageArgs) > 0 {
 			usageExpr = `(SELECT COUNT(*) FROM edges e WHERE e.to_id = n.id AND e.kind IN (` +
-				inPlaceholders(len(usageArgs)) + `) AND e.view_gen = ?)`
+				inPlaceholders(len(usageArgs)) + `) AND e.view_gen = ?` + inPred + `)`
 			usageInline = append(append([]any(nil), usageArgs...), s.viewGen)
+			usageInline = append(usageInline, inWArgs...)
 		}
 		q := `SELECT n.id,
-			(SELECT COUNT(*) FROM edges e WHERE e.to_id = n.id AND e.view_gen = ?) AS in_count,
-			(SELECT COUNT(*) FROM edges e WHERE e.from_id = n.id AND e.view_gen = ?) AS out_count,
+			(SELECT COUNT(*) FROM edges e WHERE e.to_id = n.id AND e.view_gen = ?` + inPred + `) AS in_count,
+			(SELECT COUNT(*) FROM edges e WHERE e.from_id = n.id AND e.view_gen = ?` + outPred + `) AS out_count,
 			` + usageExpr + ` AS usage_in
 		FROM nodes n
 		WHERE n.id IN (` + inPlaceholders(len(chunk)) + `) AND n.view_gen = ?`
 		// Bind order matches placeholder order: the two degree subqueries,
 		// the usage subquery, the id IN-list, then the node-side generation.
-		args := []any{s.viewGen, s.viewGen}
+		args := []any{s.viewGen}
+		args = append(args, inWArgs...)
+		args = append(args, s.viewGen)
+		args = append(args, outWArgs...)
 		args = append(args, usageInline...)
 		args = append(args, toAnyArgs(chunk)...)
 		args = append(args, s.viewGen)
+		if w != nil {
+			notIn, wArgs := w.notInSQL("n.repo_prefix")
+			q += ` AND ` + notIn
+			args = append(args, wArgs...)
+		}
 		rows, err := s.db.Query(q, args...)
 		panicOnFatal(err)
 		if rows == nil {
@@ -832,6 +963,15 @@ func (s *Store) NodeFanCounts(ids []string, fanInKinds, fanOutKinds []graph.Edge
 	}
 	_, inArgs := aggDedupeEdgeKinds(fanInKinds)
 	_, outArgs := aggDedupeEdgeKinds(fanOutKinds)
+	w := s.effectiveWithdrawn()
+	var inPred, outPred string
+	var inWArgs, outWArgs []any
+	if w != nil {
+		inPred, inWArgs = w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
+		inPred = " AND " + inPred
+		outPred, outWArgs = w.edgeEndpointNotWithdrawnSQL("e.to_id", "e.view_gen")
+		outPred = " AND " + outPred
+	}
 	out := make([]graph.NodeFanRow, 0, len(uniq))
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
@@ -841,15 +981,17 @@ func (s *Store) NodeFanCounts(ids []string, fanInKinds, fanOutKinds []graph.Edge
 		var inInline []any
 		if len(inArgs) > 0 {
 			fanInExpr = `(SELECT COUNT(*) FROM edges e WHERE e.to_id = n.id AND e.kind IN (` +
-				inPlaceholders(len(inArgs)) + `) AND e.view_gen = ?)`
+				inPlaceholders(len(inArgs)) + `) AND e.view_gen = ?` + inPred + `)`
 			inInline = append(append([]any(nil), inArgs...), s.viewGen)
+			inInline = append(inInline, inWArgs...)
 		}
 		fanOutExpr := `0`
 		var outInline []any
 		if len(outArgs) > 0 {
 			fanOutExpr = `(SELECT COUNT(*) FROM edges e WHERE e.from_id = n.id AND e.kind IN (` +
-				inPlaceholders(len(outArgs)) + `) AND e.view_gen = ?)`
+				inPlaceholders(len(outArgs)) + `) AND e.view_gen = ?` + outPred + `)`
 			outInline = append(append([]any(nil), outArgs...), s.viewGen)
+			outInline = append(outInline, outWArgs...)
 		}
 		q := `SELECT n.id, ` + fanInExpr + ` AS fan_in, ` + fanOutExpr + ` AS fan_out
 		FROM nodes n
@@ -860,6 +1002,11 @@ func (s *Store) NodeFanCounts(ids []string, fanInKinds, fanOutKinds []graph.Edge
 		args = append(args, outInline...)
 		args = append(args, toAnyArgs(chunk)...)
 		args = append(args, s.viewGen)
+		if w != nil {
+			notIn, wArgs := w.notInSQL("n.repo_prefix")
+			q += ` AND ` + notIn
+			args = append(args, wArgs...)
+		}
 		rows, err := s.db.QueryContext(ctx, q, args...)
 		analysisProjectionReadError(ctx, err)
 		if rows == nil {
@@ -890,7 +1037,13 @@ func (s *Store) CommunityCrossingsByKind(kinds []graph.EdgeKind, nodeToComm map[
 		return nil
 	}
 	q := `SELECT from_id, to_id FROM edges WHERE kind IN (` + inPlaceholders(len(args)) + `) AND view_gen = ?`
-	rows, err := s.db.QueryContext(ctx, q, append(args, s.viewGen)...)
+	qArgs := append(args, s.viewGen)
+	if w := s.effectiveWithdrawn(); w != nil {
+		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		q += ` AND ` + edgePred
+		qArgs = append(qArgs, wArgs...)
+	}
+	rows, err := s.db.QueryContext(ctx, q, qArgs...)
 	analysisProjectionReadError(ctx, err)
 	if rows == nil {
 		// swallowed teardown-race error: read returns empty (see panicOnFatal)

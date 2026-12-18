@@ -41,7 +41,35 @@ type SymbolSearcherBackend struct {
 // the underlying SymbolSearcher alive — Close on this adapter is
 // a no-op and never touches the wrapped store.
 func NewSymbolSearcherBackend(s graph.SymbolSearcher) *SymbolSearcherBackend {
-	return &SymbolSearcherBackend{s: s}
+	return &SymbolSearcherBackend{s: graph.WithWithdrawnRepoFilterSymbolSearcher(s)}
+}
+
+// AllowingWithdrawnBackend derives a Backend that still reads the named
+// withdrawn repository prefixes when supported, or b unchanged otherwise.
+// Used by serving requests admitted before withdrawal began.
+func AllowingWithdrawnBackend(b Backend, prefixes ...string) Backend {
+	if b == nil || len(prefixes) == 0 {
+		return b
+	}
+	if a, ok := b.(interface{ AllowingWithdrawnRepos(...string) Backend }); ok {
+		if allowed := a.AllowingWithdrawnRepos(prefixes...); allowed != nil {
+			return allowed
+		}
+	}
+	return b
+}
+
+// AllowingWithdrawnRepos derives a SymbolSearcherBackend whose underlying
+// searcher allows the named withdrawn prefixes.
+func (b *SymbolSearcherBackend) AllowingWithdrawnRepos(prefixes ...string) Backend {
+	if b == nil || b.s == nil || len(prefixes) == 0 {
+		return b
+	}
+	allowed := graph.AllowingWithdrawnSymbolSearcher(b.s, prefixes...)
+	if allowed == b.s {
+		return b
+	}
+	return &SymbolSearcherBackend{s: allowed}
 }
 
 // SymbolBundle re-exports graph.SymbolBundle so callers (the query

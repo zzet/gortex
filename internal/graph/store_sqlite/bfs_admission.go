@@ -179,6 +179,11 @@ func (s *Store) BFSAdmissionFilteredContext(ctx context.Context, request graph.B
 	if _, _, supported := graph.BFSAdmissionBudgets(request); !supported || request.Direction != graph.DirectionForward && request.Direction != graph.DirectionBackward {
 		return graph.BFSAdmissionSnapshot{}, false, nil
 	}
+	if s.effectiveWithdrawn() != nil {
+		// Fall back to the standard point-read BFS path while a repository is
+		// withdrawn so every node and edge read applies the withdrawn filter.
+		return graph.BFSAdmissionSnapshot{}, false, nil
+	}
 	request.Kinds = anaDedupeEdgeKinds(request.Kinds)
 	if len(request.Kinds) == 0 {
 		return graph.BFSAdmissionSnapshot{}, false, nil

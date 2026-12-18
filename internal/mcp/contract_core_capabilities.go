@@ -64,3 +64,22 @@ func (r *contractCoreEdges) BindReadContext(ctx context.Context) graph.Reader {
 		exclusions:  r.exclusions,
 	})
 }
+
+// AllowingWithdrawnRepos derives the same contract-core wrapper variant over a
+// selected reader that allows the named withdrawn repository prefixes.
+func (r *contractCoreEdges) AllowingWithdrawnRepos(prefixes ...string) graph.Reader {
+	if r == nil || len(prefixes) == 0 {
+		return r
+	}
+	next := graph.AllowingWithdrawnReader(r.Reader, prefixes...)
+	if next == r.Reader {
+		return r
+	}
+	return wrapContractCoreEdges(&contractCoreEdges{
+		Reader:      next,
+		ctx:         r.ctx,
+		contractIDs: r.contractIDs,
+		edgeTiming:  r.edgeTiming,
+		exclusions:  r.exclusions,
+	})
+}

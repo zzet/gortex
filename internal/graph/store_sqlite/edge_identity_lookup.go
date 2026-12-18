@@ -63,14 +63,27 @@ func (s *Store) findEdgesByIdentities(identities []graph.EdgeIdentity) (map[grap
 	// the result map.
 	slices.SortFunc(unique, compareEdgeIdentityLookupKey)
 
+	w := s.effectiveWithdrawn()
+	var (
+		edgePred string
+		wArgs    []any
+	)
+	if w != nil {
+		edgePred, wArgs = w.edgeNotWithdrawnSQL("e.from_id", "e.to_id", "e.view_gen")
+	}
+
 	variableLimit := s.edgeIdentityVariableLimit()
 	for start := 0; start < len(unique); {
-		maxRows := batchRowsForVariableLimit(variableLimit, exactEdgeIdentityParamsPerRow, exactEdgeIdentityMaxRows)
+		// Reserve the SQL variables consumed by the withdrawal predicate before
+		// computing batch size so multiple withdrawn prefixes never push a batch
+		// past SQLite's variable limit or permanently shrink batchVariableLimit.
+		effectiveLimit := variableLimit - len(wArgs)
+		maxRows := batchRowsForVariableLimit(effectiveLimit, exactEdgeIdentityParamsPerRow, exactEdgeIdentityMaxRows)
 		if remaining := len(unique) - start; maxRows > remaining {
 			maxRows = remaining
 		}
 
-		args := make([]any, 0, maxRows*exactEdgeIdentityParamsPerRow)
+		args := make([]any, 0, maxRows*exactEdgeIdentityParamsPerRow+1+len(wArgs))
 		boundBytes := 0
 		keyCount := 0
 		for keyCount < maxRows {
@@ -90,6 +103,10 @@ func (s *Store) findEdgesByIdentities(identities []graph.EdgeIdentity) (map[grap
 		args = append(args, s.viewGen)
 
 		query := exactEdgeIdentityQuery(keyCount)
+		if w != nil {
+			query = spliceWithdrawnSQL(query, "\nORDER BY e.id", "\n  AND "+edgePred+"\nORDER BY e.id")
+			args = append(args, wArgs...)
+		}
 
 		stats.Statements++
 		if keyCount > stats.MaxKeys {
@@ -102,8 +119,11 @@ func (s *Store) findEdgesByIdentities(identities []graph.EdgeIdentity) (map[grap
 		rows, err := s.db.Query(query, args...)
 		if tooManySQLVariables(err) && keyCount > 1 {
 			stats.Retries++
-			lowerBatchVariableLimit(&variableLimit, exactEdgeIdentityParamsPerRow, keyCount)
-			s.rememberEdgeIdentityVariableLimit(variableLimit)
+			lowerBatchVariableLimit(&effectiveLimit, exactEdgeIdentityParamsPerRow, keyCount)
+			variableLimit = effectiveLimit + len(wArgs)
+			if w == nil {
+				s.rememberEdgeIdentityVariableLimit(variableLimit)
+			}
 			continue
 		}
 		if err != nil {

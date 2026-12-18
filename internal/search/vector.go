@@ -1,6 +1,7 @@
 package search
 
 import (
+	"reflect"
 	"sync"
 
 	"github.com/coder/hnsw"
@@ -75,6 +76,50 @@ func NewDelegatedVector(dims int, delegate VectorDelegate, vectorCount, chunkCou
 		delegate:           delegate,
 		delegateCount:      vectorCount,
 		delegateChunkCount: chunkCount,
+	}
+}
+
+// AllowingWithdrawnRepos derives a delegated VectorBackend whose durable
+// delegate allows the named withdrawn repository prefixes. In-process HNSW
+// backends do not apply withdrawal filtering and are returned unchanged.
+func (v *VectorBackend) AllowingWithdrawnRepos(prefixes ...string) *VectorBackend {
+	if v == nil || len(prefixes) == 0 {
+		return v
+	}
+	v.mu.RLock()
+	d := v.delegate
+	count := v.delegateCount
+	chunks := v.delegateChunkCount
+	dims := v.dims
+	v.mu.RUnlock()
+	if d == nil {
+		return v
+	}
+	nextDelegate := d
+	switch typed := d.(type) {
+	case graph.VectorSearcher:
+		if allowed := graph.AllowingWithdrawnVectorSearcher(typed, prefixes...); allowed != nil {
+			nextDelegate = allowed
+		}
+	case interface {
+		AllowingWithdrawnRepos(...string) VectorDelegate
+	}:
+		if allowed := typed.AllowingWithdrawnRepos(prefixes...); allowed != nil && reflect.TypeOf(d) == reflect.TypeOf(allowed) {
+			nextDelegate = allowed
+		}
+	case graph.WithdrawnReposAllowingReader:
+		if allowed, ok := typed.AllowingWithdrawnRepos(prefixes...).(VectorDelegate); ok && allowed != nil && reflect.TypeOf(d) == reflect.TypeOf(allowed) {
+			nextDelegate = allowed
+		}
+	}
+	if nextDelegate == d {
+		return v
+	}
+	return &VectorBackend{
+		dims:               dims,
+		delegate:           nextDelegate,
+		delegateCount:      count,
+		delegateChunkCount: chunks,
 	}
 }
 

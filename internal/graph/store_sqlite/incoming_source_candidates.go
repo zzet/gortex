@@ -38,12 +38,43 @@ func (s *Store) ReadIncomingSourceCandidates(ctx context.Context, targetIDs []st
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	w := s.effectiveWithdrawn()
 	inspected := 0
 	for _, target := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		rows, err := tx.QueryContext(ctx, readIncomingSourceCandidatesSQL, target, kind, s.viewGen, graph.MaxIncomingSourceCandidateRows-inspected+1)
+		if w != nil {
+			var targetRepo string
+			err := tx.QueryRowContext(ctx, `SELECT repo_prefix FROM nodes WHERE id = ? AND view_gen = ?`, target, s.viewGen).Scan(&targetRepo)
+			if err == nil {
+				if w.has(targetRepo) {
+					continue
+				}
+			} else if err == sql.ErrNoRows {
+				if w.idExcludedFallback(target) {
+					continue
+				}
+			} else {
+				return nil, err
+			}
+		}
+		var (
+			rows *sql.Rows
+			err  error
+		)
+		if w == nil {
+			rows, err = tx.QueryContext(ctx, readIncomingSourceCandidatesSQL, target, kind, s.viewGen, graph.MaxIncomingSourceCandidateRows-inspected+1)
+		} else {
+			fromCond, wArgs := w.edgeEndpointNotWithdrawnSQL("from_id", "view_gen")
+			q := `SELECT from_id, file_path
+FROM edges INDEXED BY edges_by_to
+WHERE to_id = ? AND kind = ? AND from_id <> '' AND view_gen = ? AND ` + fromCond + `
+LIMIT ?`
+			args := append([]any{target, kind, s.viewGen}, wArgs...)
+			args = append(args, graph.MaxIncomingSourceCandidateRows-inspected+1)
+			rows, err = tx.QueryContext(ctx, q, args...)
+		}
 		if err != nil {
 			return nil, err
 		}

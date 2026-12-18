@@ -22,7 +22,24 @@ func (s *Store) SymbolSearchViewGeneration() int64 {
 // pointer or path equality cannot establish that they are safe to batch.
 func (s *Store) SharesSymbolSearchCore(other any) bool {
 	peer, ok := other.(*Store)
-	return ok && !s.coreless() && !peer.coreless() && s.storeCore == peer.storeCore
+	if !ok || s.coreless() || peer.coreless() || s.storeCore != peer.storeCore {
+		return false
+	}
+	if s.viewGen != baseViewGeneration && peer.viewGen != baseViewGeneration {
+		return true
+	}
+	if len(s.allowedWithdrawn) != len(peer.allowedWithdrawn) {
+		return false
+	}
+	for k := range s.allowedWithdrawn {
+		if _, exists := peer.allowedWithdrawn[k]; !exists {
+			return false
+		}
+	}
+	if s.filterWithdrawn != peer.filterWithdrawn && (s.registeredWithdrawn() != nil || peer.registeredWithdrawn() != nil) {
+		return false
+	}
+	return true
 }
 
 // symbolFTSStreamObserver, when set by a test, is told which generations a
@@ -78,6 +95,7 @@ func (s *Store) searchSymbolsViewGenerations(
 	if limit <= 0 {
 		limit = 20
 	}
+	baseWithdrawn := s.effectiveWithdrawnFor(baseViewGeneration)
 	hitsByGeneration, unresolved, err := s.SymbolExactHitsViewGenerations(ctx, query, repoAllow, viewGens, limit)
 	if err != nil {
 		return nil, err
@@ -103,6 +121,10 @@ func (s *Store) searchSymbolsViewGenerations(
 	// unbounded rank stream below. See symbolFTSSpanFraction.
 	streamed := unresolved[:0:0]
 	for _, generation := range unresolved {
+		if generation == baseViewGeneration && baseWithdrawn != nil {
+			streamed = append(streamed, generation)
+			continue
+		}
 		span, measured, err := s.symbolFTSGenerationSpan(ctx, generation)
 		if err != nil {
 			return nil, err
@@ -145,6 +167,11 @@ func (s *Store) searchSymbolsViewGenerations(
 		for _, repo := range repoAllow {
 			args = append(args, repo)
 		}
+	}
+	if baseWithdrawn != nil {
+		notIn, wArgs := baseWithdrawn.notInSQL("symbol_fts_rowid.repo_prefix")
+		q = spliceWithdrawnSQL(q, " ORDER BY ", " AND (symbol_fts_rowid.view_gen != 0 OR "+notIn+") ORDER BY ")
+		args = append(args, wArgs...)
 	}
 
 	rows, err := s.db.QueryContext(ctx, q, args...)
@@ -282,12 +309,21 @@ func (s *Store) SymbolExactHitsViewGenerations(
 	return hitsByGeneration, unresolved, ctx.Err()
 }
 
-// SymbolSearchCoreKey names the open database core this handle searches: equal
-// for every handle over the same core, so a caller can keep one per-core
-// state (a ranker's match lists) across requests. nil for a coreless handle.
+// SymbolSearchCoreKey names the open database core for per-core symbol-FTS
+// rankers. Derived-generation handles (viewGen > 0) and unfiltered handles are
+// never affected by base-corpus withdrawal filtering and always keep the raw
+// core key so routed view searches reuse the warmed, retirement-evicted ranker.
+// Base-generation filtered handles return nil while any non-allowed prefix is
+// withdrawn or custom AllowingWithdrawn exemptions are active, avoiding a cold
+// un-evicted ranker and never mixing filtered and unfiltered base rows.
 func (s *Store) SymbolSearchCoreKey() any {
 	if s == nil || s.coreless() {
 		return nil
+	}
+	if s.viewGen == baseViewGeneration && s.filterWithdrawn {
+		if len(s.allowedWithdrawn) > 0 || s.effectiveWithdrawn() != nil {
+			return nil
+		}
 	}
 	return s.storeCore
 }

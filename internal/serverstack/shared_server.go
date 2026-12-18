@@ -916,7 +916,7 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 			leases = graphview.NewLeaseManager()
 		}
 		srv.SetMaterializer(&graphview.Materializer{
-			Store:   store,
+			Store:   store.WithWithdrawnFilter(),
 			Catalog: store.Catalog(),
 			Leases:  leases,
 			Logger:  logger,

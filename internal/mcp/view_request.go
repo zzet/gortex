@@ -1621,6 +1621,17 @@ func newBaseGraphReader(reader graph.Reader, repoPrefix string) graph.Reader {
 	return scoped
 }
 
+func (r *baseGraphReader) AllowingWithdrawnRepos(prefixes ...string) graph.Reader {
+	if r == nil || len(prefixes) == 0 {
+		return r
+	}
+	next := graph.AllowingWithdrawnReader(r.base, prefixes...)
+	if next == r.base {
+		return r
+	}
+	return &baseGraphReader{base: next, repoPrefix: r.repoPrefix}
+}
+
 // inScope is the view's membership predicate.
 //
 // The repository a node was indexed under decides it. The file fallback covers
@@ -2336,6 +2347,17 @@ type baseGraphContentReader struct {
 	content graph.ContentSearcher
 }
 
+func (r *baseGraphContentReader) AllowingWithdrawnRepos(prefixes ...string) graph.Reader {
+	if r == nil || len(prefixes) == 0 {
+		return r
+	}
+	next := graph.AllowingWithdrawnReader(r.base, prefixes...)
+	if next == r.base {
+		return r
+	}
+	return newBaseGraphReader(next, r.repoPrefix)
+}
+
 // errBaseGraphReadOnly is what the content writers answer. A view is a read of
 // the corpus; the corpus is written by whoever indexed it.
 var errBaseGraphReadOnly = errors.New("a base-scoped view reads the indexed corpus and cannot write to it")
@@ -2519,7 +2541,7 @@ func (s *Server) viewFamilies(ctx context.Context) []string {
 	if s.graph == nil {
 		return nil
 	}
-	prefixes := s.graph.RepoPrefixes()
+	prefixes := s.requestBaseStore(ctx).RepoPrefixes()
 	seen := make(map[string]bool, len(prefixes))
 	out := make([]string, 0, len(prefixes))
 	for _, prefix := range prefixes {

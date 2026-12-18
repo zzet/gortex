@@ -263,7 +263,7 @@ func TestSmartContextAdaptive(t *testing.T) {
 		t.Fatalf("small-repo MaxCallPaths = %d, want 3", got)
 	}
 
-	cps := s.inPackCallPaths(roots)
+	cps := s.inPackCallPaths(t.Context(), roots)
 	if len(cps) != 3 {
 		t.Errorf("call_paths should be capped to 3 by the small-repo budget, got %d", len(cps))
 	}

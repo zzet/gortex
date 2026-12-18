@@ -80,6 +80,7 @@ func (s *Store) visitExactNamesPage(ctx context.Context, payload string, yield f
 }
 
 func (s *Store) visitExactNamesQuery(ctx context.Context, query string, args []any, yield func(*graph.Node) bool) (stopped bool, err error) {
+	w := s.effectiveWithdrawn()
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return false, err
@@ -96,6 +97,9 @@ func (s *Store) visitExactNamesQuery(ctx context.Context, query string, args []a
 		node, scanErr := scanNodeCursor(rows)
 		if scanErr != nil {
 			return false, scanErr
+		}
+		if w != nil && w.nodeExcluded(node) {
+			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return false, err

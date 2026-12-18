@@ -755,18 +755,22 @@ var testLangByExt = map[string]string{
 // probing for hardcoded fragments instead reported "the index carries no
 // test symbols" over a graph full of them. Every `tests` edge originates at
 // a stamped symbol, so scanning nodes covers the edge evidence too.
-func (s *Server) testLangsIndexed(repoPrefix string) map[string]bool {
-	if v, ok := s.testIndexProbe.Load(repoPrefix); ok {
-		return v.(map[string]bool)
+func (s *Server) testLangsIndexed(ctx context.Context, repoPrefix string) map[string]bool {
+	bypassCache := len(s.requestAllowedWithdrawnPrefixes(ctx)) > 0 || len(graph.WithdrawnRepoPrefixes(s.graph)) > 0
+	if !bypassCache {
+		if v, ok := s.testIndexProbe.Load(repoPrefix); ok {
+			return v.(map[string]bool)
+		}
 	}
 	// The probe is a per-repo cache shared by every session, so it scans the
 	// base corpus even when the calling request carries an overlay: reading
 	// one session's buffers here would answer every other session from them.
+	base := s.requestBaseStore(ctx)
 	var nodes []*graph.Node
 	if repoPrefix != "" {
-		nodes = s.graph.GetRepoNodes(repoPrefix)
+		nodes = base.GetRepoNodes(repoPrefix)
 	} else {
-		nodes = s.graph.AllNodes()
+		nodes = base.AllNodes()
 	}
 	langs := map[string]bool{}
 	for _, n := range nodes {
@@ -777,7 +781,9 @@ func (s *Server) testLangsIndexed(repoPrefix string) map[string]bool {
 			langs[lang] = true
 		}
 	}
-	s.testIndexProbe.Store(repoPrefix, langs)
+	if !bypassCache {
+		s.testIndexProbe.Store(repoPrefix, langs)
+	}
 	return langs
 }
 
@@ -810,7 +816,7 @@ func (s *Server) coverageKnownForDiff(ctx context.Context, repoPrefix string, ch
 	if len(needed) == 0 {
 		return false
 	}
-	langs := s.testLangsIndexed(repoPrefix)
+	langs := s.testLangsIndexed(ctx, repoPrefix)
 	annotateBaseScoped(ctx, graphview.CapSyntaxGraph)
 	for lang := range needed {
 		if !langs[lang] {
@@ -1378,7 +1384,7 @@ func (s *Server) identityEditForSymbol(ctx context.Context, id string) (lsp.Work
 	}
 	// Base read on purpose: this range is the "before" side the simulation
 	// is compared against.
-	n := s.graph.GetNode(id)
+	n := s.requestBaseStore(ctx).GetNode(id)
 	if n == nil || n.StartLine <= 0 || n.FilePath == "" {
 		return lsp.WorkspaceEdit{}, false
 	}

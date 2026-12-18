@@ -6,7 +6,19 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/zzet/gortex/internal/graphview"
 )
+
+type admittedReadPrefixesKey struct{}
+
+func admittedReadPrefixesFromContext(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	prefixes, _ := ctx.Value(admittedReadPrefixesKey{}).([]string)
+	return prefixes
+}
 
 // DirectReadAdmission admits one direct store read the way the tool surface
 // admits a tool call. The read holds release until its response is written,
@@ -35,7 +47,11 @@ func (h *Handler) admitDirectRead(next http.HandlerFunc, scope func(*http.Reques
 			next(w, r)
 			return
 		}
-		release, pending, err := h.readAdmission(r.Context())
+		var admittedPrefixes []string
+		admitCtx := graphview.WithAdmittedRepoPrefixesSink(r.Context(), func(prefixes []string) {
+			admittedPrefixes = prefixes
+		})
+		release, pending, err := h.readAdmission(admitCtx)
 		if err != nil {
 			if !refuse {
 				next(w, r)
@@ -61,6 +77,9 @@ func (h *Handler) admitDirectRead(next http.HandlerFunc, scope func(*http.Reques
 				WriteJSONError(w, http.StatusServiceUnavailable, reason.Error())
 				return
 			}
+		}
+		if len(admittedPrefixes) > 0 {
+			r = r.WithContext(context.WithValue(r.Context(), admittedReadPrefixesKey{}, admittedPrefixes))
 		}
 		next(aw, r)
 	}

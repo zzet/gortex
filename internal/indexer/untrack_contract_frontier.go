@@ -7,6 +7,9 @@ import "github.com/zzet/gortex/internal/graph"
 // bridge edges may be owned by a surviving repository, so the removed contract
 // IDs alone are not enough; include every bridge that points at them.
 func (mi *MultiIndexer) contractInvalidationPlanForRepo(idx *Indexer) DerivedInvalidationPlan {
+	// mi.graph is the raw store handle (withdrawal filtering is opt-in on
+	// serving handles), so contract teardown sees incoming EdgeBridges even
+	// after lifecycle admission has withdrawn the departing repository.
 	plan, _ := contractUntrackFrontier(idx, func(ids []string) ([]string, error) {
 		incoming := mi.graph.GetInEdgesByNodeIDs(ids)
 		var bridges []string

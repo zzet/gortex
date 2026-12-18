@@ -210,6 +210,9 @@ var symbolFTSRangeQueryObserver func(generation int64, ranges []symbolFTSRowidRa
 // mutable, and bounds read outside the ranking transaction could omit a
 // document written in between.
 func (s *Store) searchSymbolFTSRangePlan(ctx context.Context, match string, generation int64, repoAllow []string, limit int) ([]graph.SymbolHit, bool, error) {
+	if s.effectiveWithdrawnFor(generation) != nil {
+		return nil, false, nil
+	}
 	// A table that holds no other generation's document has no run to cut
 	// out, so a single-generation store keeps the unbounded plan without
 	// opening the ranking snapshot. The check reads outside that snapshot: a

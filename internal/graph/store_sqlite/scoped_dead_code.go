@@ -153,6 +153,14 @@ func (s *Store) DeadCodeCandidatesInScopeFiltered(kinds []graph.NodeKind, incomi
 }
 
 func (s *Store) deadCodeCandidatesInScopeFiltered(ctx context.Context, kinds []graph.NodeKind, incoming map[graph.NodeKind][]graph.EdgeKind, prefixes []string, scope *graph.NodeScope, filter graph.OutlineEdgeFilter, exclusions ...graph.DeadCodeCandidateExclusions) ([]*graph.Node, error) {
+	w := s.effectiveWithdrawn()
+	if w != nil && prefixes != nil {
+		kept, allExcluded := w.filterRepos(prefixes)
+		if allExcluded {
+			return nil, nil
+		}
+		prefixes = kept
+	}
 	repos := sortedDeadCodeRepos(prefixes)
 	if prefixes == nil {
 		repos = []string{""} // One global pass; no ownership predicate or argument.
@@ -175,21 +183,31 @@ func (s *Store) deadCodeCandidatesInScopeFiltered(ctx context.Context, kinds []g
 				_, scopeArgs = outlineScopePredicateWithWorkspace(*scope, "n", workspaceProven)
 				filterArgs = filterArgs[:len(filterArgs)-len(scopeArgs)]
 			}
+			var fromWArgs, nodeWArgs []any
+			if w != nil {
+				var fromPred, nodeNotIn string
+				fromPred, fromWArgs = w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
+				nodeNotIn, nodeWArgs = w.notInSQL("n.repo_prefix")
+				q = spliceWithdrawnSQL(q, ") FROM nodes AS n", " AND "+fromPred+") FROM nodes AS n")
+				q = spliceWithdrawnSQL(q, " AND n.id > ?", " AND "+nodeNotIn+" AND n.id > ?")
+			}
 			after := ""
 			for {
 				if err := ctx.Err(); err != nil {
 					return append(out, candidates...), err
 				}
-				args := make([]any, 0, len(allowed)+5)
+				args := make([]any, 0, len(allowed)+len(filterArgs)+len(fromWArgs)+len(scopeArgs)+len(nodeWArgs)+5)
 				for _, edgeKind := range allowed {
 					args = append(args, string(edgeKind))
 				}
 				args = append(args, filterArgs...)
+				args = append(args, fromWArgs...)
 				args = append(args, s.viewGen)
 				if prefixes != nil || workspaceBuckets != nil {
 					args = append(args, prefix)
 				}
 				args = append(args, scopeArgs...)
+				args = append(args, nodeWArgs...)
 				args = append(args, after, string(kind), deadCodePageSize)
 				dead, scanned, lastID, err := s.scanDeadCodeVerdictPage(ctx, q, args...)
 				if err != nil {
@@ -230,9 +248,16 @@ func (s *Store) IfaceImplementsRowsInReposFiltered(prefixes []string, filter gra
 }
 
 func (s *Store) ifaceImplementsRowsInReposFiltered(ctx context.Context, prefixes []string, filter graph.OutlineEdgeFilter) ([]graph.IfaceImplementsRow, error) {
+	w := s.effectiveWithdrawn()
 	repos := sortedDeadCodeRepos(prefixes)
 	if prefixes == nil {
 		repos = []string{""}
+	} else if w != nil {
+		var allExcluded bool
+		repos, allExcluded = w.filterRepos(repos)
+		if allExcluded {
+			return nil, nil
+		}
 	}
 	var out []graph.IfaceImplementsRow
 	for _, prefix := range repos {
@@ -245,6 +270,13 @@ LEFT JOIN nodes implementing ON implementing.id = e.from_id AND implementing.vie
 JOIN nodes n ON n.id = e.to_id AND n.view_gen = e.view_gen
 WHERE e.kind = ? AND n.kind = ? AND n.meta IS NOT NULL AND e.view_gen = ?`
 			args = []any{string(graph.EdgeImplements), string(graph.KindInterface), s.viewGen}
+			if w != nil {
+				nodeNotIn, nodeArgs := w.notInSQL("n.repo_prefix")
+				fromPred, fromArgs := w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
+				q += ` AND ` + nodeNotIn + ` AND ` + fromPred
+				args = append(args, nodeArgs...)
+				args = append(args, fromArgs...)
+			}
 		} else {
 			q = `SELECT e.from_id, n.id, n.meta
 FROM nodes AS implementing INDEXED BY nodes_by_repo
@@ -252,6 +284,11 @@ CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_id = implementing.id AND e
 JOIN nodes n ON n.id = e.to_id AND n.view_gen = e.view_gen
 WHERE implementing.view_gen = ? AND implementing.repo_prefix = ? AND n.kind = ? AND n.meta IS NOT NULL`
 			args = []any{string(graph.EdgeImplements), s.viewGen, prefix, string(graph.KindInterface)}
+			if w != nil {
+				nodeNotIn, nodeArgs := w.notInSQL("n.repo_prefix")
+				q += ` AND ` + nodeNotIn
+				args = append(args, nodeArgs...)
+			}
 		}
 		edgeSQL, edgeArgs := outlineEdgePredicate(filter, "implementing", "n")
 		viaSQL, viaArgs := outlineViaPredicate(filter.ExcludeVia)
@@ -272,9 +309,15 @@ WHERE implementing.view_gen = ? AND implementing.repo_prefix = ? AND n.kind = ? 
 
 func (s *Store) NodesByKindInScope(kind graph.NodeKind, prefixes []string, scope graph.NodeScope) iter.Seq[*graph.Node] {
 	return func(yield func(*graph.Node) bool) {
+		w := s.effectiveWithdrawn()
 		// File metadata is needed for framework-entrypoint exclusions. Filter
 		// in SQL before decoding it, retaining the exact selected generation.
 		predicate, scopeArgs := outlineScopePredicate(scope, "n")
+		if w != nil && prefixes == nil {
+			notIn, wArgs := w.notInSQL("n.repo_prefix")
+			predicate = `(` + predicate + `) AND ` + notIn
+			scopeArgs = append(scopeArgs, wArgs...)
+		}
 		buckets := deadCodeWorkspaceBuckets(&scope, prefixes)
 		q := `SELECT ` + lookupNodeCols + ` FROM nodes n`
 		if buckets != nil {
@@ -285,6 +328,13 @@ func (s *Store) NodesByKindInScope(kind graph.NodeKind, prefixes []string, scope
 				return
 			}
 			buckets = sortedDeadCodeRepos(prefixes)
+			if w != nil {
+				var allExcluded bool
+				buckets, allExcluded = w.filterRepos(buckets)
+				if allExcluded {
+					return
+				}
+			}
 			q += ` INDEXED BY nodes_by_repo`
 		}
 		q += ` WHERE n.view_gen = ? AND ` + predicate
@@ -328,8 +378,16 @@ func (s *Store) NodesByKindInRepos(kind graph.NodeKind, prefixes []string) iter.
 		return s.NodesByKind(kind)
 	}
 	return func(yield func(*graph.Node) bool) {
+		repos := sortedDeadCodeRepos(prefixes)
+		if w := s.effectiveWithdrawn(); w != nil {
+			var allExcluded bool
+			repos, allExcluded = w.filterRepos(repos)
+			if allExcluded {
+				return
+			}
+		}
 		ctx := s.readContext()
-		for _, prefix := range sortedDeadCodeRepos(prefixes) {
+		for _, prefix := range repos {
 			after := ""
 			for {
 				page, scanned, lastID, err := scanNodePage(ctx, s.db, deadCodeScopedFilesPageSQL, s.viewGen, prefix, after, string(kind), deadCodePageSize)

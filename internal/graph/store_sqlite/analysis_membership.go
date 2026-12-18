@@ -38,13 +38,20 @@ func (s *Store) AnalysisMembershipsContext(ctx context.Context, generationID int
 	for _, id := range ids {
 		args = append(args, id)
 	}
-	rows, err := tx.QueryContext(ctx, `
+	q := `
 		SELECT n.node_id, n.community_id, s.process_id
 		FROM analysis_nodes n
 		LEFT JOIN analysis_process_steps s
 		  ON s.generation_id = n.generation_id AND s.node_rowid = n.id
-		WHERE n.generation_id = ? AND n.node_id IN (`+analysisPlaceholders(len(ids))+`)
-		ORDER BY n.node_id, s.process_id, s.ordinal`, args...)
+		WHERE n.generation_id = ? AND n.node_id IN (` + analysisPlaceholders(len(ids)) + `)`
+	if w := s.effectiveWithdrawn(); w != nil {
+		nodePred, wArgs := w.edgeEndpointNotWithdrawnSQL("n.node_id", "0")
+		q += ` AND ` + nodePred
+		args = append(args, wArgs...)
+	}
+	q += `
+		ORDER BY n.node_id, s.process_id, s.ordinal`
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

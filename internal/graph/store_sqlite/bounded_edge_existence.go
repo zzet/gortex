@@ -126,6 +126,7 @@ func (s *Store) FindExistingEdgeEndpoints(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	w := s.effectiveWithdrawn()
 	for start := 0; start < len(keys); start += lookupChunkSize {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -140,7 +141,13 @@ func (s *Store) FindExistingEdgeEndpoints(
 			args = append(args, endpoint.From, endpoint.To, string(endpoint.Kind))
 		}
 		args = append(args, s.viewGen)
-		rows, queryErr := tx.QueryContext(ctx, boundedEdgeExistenceQuery(len(chunk)), args...)
+		q := boundedEdgeExistenceQuery(len(chunk))
+		if w != nil {
+			edgePred, wArgs := w.edgeNotWithdrawnSQL("edges.from_id", "edges.to_id", "edges.view_gen")
+			q = spliceWithdrawnSQL(q, "\n    LIMIT 1", "\n      AND "+edgePred+"\n    LIMIT 1")
+			args = append(args, wArgs...)
+		}
+		rows, queryErr := tx.QueryContext(ctx, q, args...)
 		if queryErr != nil {
 			return nil, queryErr
 		}

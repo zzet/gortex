@@ -91,6 +91,13 @@ type storeCore struct {
 	// global FTS state and mutable base ownership revision.
 	baseFTSPages symbolFTSPageCache
 
+	// withdrawn tracks base-corpus repositories that are being removed and must
+	// be excluded from unscoped reads until their rows are purged.
+	withdrawnMu     sync.Mutex
+	withdrawnCounts map[string]int
+	withdrawn       atomic.Pointer[withdrawnRepoSet]
+	withdrawnEpoch  atomic.Uint64
+
 	// Test-only overrides of fixed real-time budgets. Zero means the
 	// production constant; tests set them before the store does any work.
 	// See retirementQuantum, walPressureHold and walLaneHoldCap.
@@ -706,6 +713,15 @@ type Store struct {
 	// analysisWriteCtx belongs only to a non-owning bound handle, never the
 	// shared core or another caller's ordinary store handle.
 	analysisWriteCtx context.Context
+
+	// filterWithdrawn opts this handle into base-corpus withdrawn-prefix
+	// filtering (WithWithdrawnFilter). The owning handle returned by Open stays
+	// raw (filterWithdrawn == false) so indexers, resolvers, DeltaWriter, and
+	// teardown planners always read the complete physical graph.
+	// allowedWithdrawn exempts specific prefixes admitted before withdrawal
+	// began (AllowingWithdrawn).
+	filterWithdrawn  bool
+	allowedWithdrawn map[string]struct{}
 }
 
 // WithReadContext returns a handle over the same generation whose paged
@@ -3254,12 +3270,30 @@ func (s *Store) GetNode(id string) *graph.Node {
 		panicOnFatal(err)
 		return nil
 	}
+	if w := s.effectiveWithdrawn(); w != nil && w.nodeExcluded(n) {
+		return nil
+	}
 	return n
 }
 
 func (s *Store) GetNodeByQualName(qualName string) *graph.Node {
 	if qualName == "" {
 		return nil
+	}
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		q := `SELECT ` + lookupNodeCols + ` FROM nodes WHERE qual_name = ? AND qual_name <> '' AND view_gen = ? AND ` + notIn + ` ORDER BY id LIMIT 1`
+		args := append([]any{qualName, s.viewGen}, wArgs...)
+		row := s.db.QueryRow(q, args...)
+		n, err := scanNode(row)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			panicOnFatal(err)
+			return nil
+		}
+		return n
 	}
 	row := s.stmtGetNodeByQual.QueryRow(qualName, s.viewGen)
 	n, err := scanNode(row)
@@ -3278,6 +3312,9 @@ func (s *Store) FindNodesByName(name string) []*graph.Node {
 }
 
 func (s *Store) FindNodesByNameInRepo(name, repoPrefix string) []*graph.Node {
+	if w := s.effectiveWithdrawn(); w != nil && w.has(repoPrefix) {
+		return nil
+	}
 	return s.queryNodes(s.stmtFindByNameInRepo, name, repoPrefix, s.viewGen)
 }
 
@@ -3293,11 +3330,17 @@ func (s *Store) GetFileNodesContext(ctx context.Context, filePath string) []*gra
 }
 
 func (s *Store) GetRepoNodes(repoPrefix string) []*graph.Node {
+	if w := s.effectiveWithdrawn(); w != nil && w.has(repoPrefix) {
+		return nil
+	}
 	return s.queryNodes(s.stmtRepoNodes, repoPrefix, s.viewGen)
 }
 
 func (s *Store) GetRepoNodesByLanguage(repoPrefix, language string) []*graph.Node {
 	if language == "" {
+		return nil
+	}
+	if w := s.effectiveWithdrawn(); w != nil && w.has(repoPrefix) {
 		return nil
 	}
 	return s.queryNodesSQL(
@@ -3319,6 +3362,7 @@ func (s *Store) queryNodes(stmt *sql.Stmt, args ...any) []*graph.Node {
 }
 
 func (s *Store) queryNodesContext(ctx context.Context, stmt *sql.Stmt, args ...any) []*graph.Node {
+	w := s.effectiveWithdrawn()
 	rows, err := stmt.QueryContext(ctx, args...)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -3338,6 +3382,9 @@ func (s *Store) queryNodesContext(ctx context.Context, stmt *sql.Stmt, args ...a
 			panicOnFatal(err)
 			return out
 		}
+		if w != nil && w.nodeExcluded(n) {
+			continue
+		}
 		out = append(out, n)
 	}
 	if err := rows.Err(); err != nil && ctx.Err() == nil {
@@ -3356,6 +3403,11 @@ func (s *Store) queryNodesContext(ctx context.Context, stmt *sql.Stmt, args ...a
 // `IS NOT 'content'` keeps every node whose data_class is absent or carries
 // any other value. An empty repoPrefix spans all repos.
 func (s *Store) GetRepoNonContentNodes(repoPrefix string) []*graph.Node {
+	if repoPrefix != "" {
+		if w := s.effectiveWithdrawn(); w != nil && w.has(repoPrefix) {
+			return nil
+		}
+	}
 	const filter = `COALESCE(data_class, CASE WHEN json_valid(CAST(meta AS TEXT)) THEN json_extract(CAST(meta AS TEXT), '$.data_class') END) IS NOT 'content'`
 	if repoPrefix == "" {
 		return s.scanNodeQuery(`SELECT `+lookupNodeCols+` FROM nodes WHERE `+filter+` AND view_gen = ?`, s.viewGen)
@@ -3367,7 +3419,14 @@ func (s *Store) GetRepoNonContentNodes(repoPrefix string) []*graph.Node {
 // projection only. Whole-graph analyses avoid both the opaque metadata blob and
 // promoted docs/signatures, so returned nodes always have nil Meta.
 func (s *Store) AllNodesLight() []*graph.Node {
-	rows, err := s.db.Query(`SELECT `+lookupNodeSummaryCols+` FROM nodes WHERE view_gen = ?`, s.viewGen)
+	q := `SELECT ` + lookupNodeSummaryCols + ` FROM nodes WHERE view_gen = ?`
+	args := []any{s.viewGen}
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		q += ` AND ` + notIn
+		args = append(args, wArgs...)
+	}
+	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		panicOnFatal(err)
 		return nil
@@ -3392,6 +3451,9 @@ func (s *Store) AllNodesLight() []*graph.Node {
 // only need promoted structural fields. This keeps an already-enriched repo's
 // metadata blobs out of the driver and decoder hot path.
 func (s *Store) GetRepoNodesLight(repoPrefix string) []*graph.Node {
+	if w := s.effectiveWithdrawn(); w != nil && w.has(repoPrefix) {
+		return nil
+	}
 	rows, err := s.db.Query(`SELECT `+lookupNodeColsLight+` FROM nodes WHERE repo_prefix = ? AND view_gen = ?`, repoPrefix, s.viewGen)
 	if err != nil {
 		panicOnFatal(err)
@@ -3417,6 +3479,7 @@ func (s *Store) GetRepoNodesLight(repoPrefix string) []*graph.Node {
 // scans its rows into nodes — for the few non-hot enumerations that need a
 // WHERE clause the prepared statements don't cover.
 func (s *Store) scanNodeQuery(query string, args ...any) []*graph.Node {
+	w := s.effectiveWithdrawn()
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		panicOnFatal(err)
@@ -3430,6 +3493,9 @@ func (s *Store) scanNodeQuery(query string, args ...any) []*graph.Node {
 			panicOnFatal(err)
 			return out
 		}
+		if w != nil && w.nodeExcluded(n) {
+			continue
+		}
 		out = append(out, n)
 	}
 	// A driver failure part-way through ends the cursor exactly like a clean
@@ -3442,6 +3508,12 @@ func (s *Store) scanNodeQuery(query string, args ...any) []*graph.Node {
 }
 
 func (s *Store) GetOutEdges(nodeID string) []*graph.Edge {
+	if w := s.effectiveWithdrawn(); w != nil {
+		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		q := `SELECT ` + lookupEdgeCols + ` FROM edges WHERE from_id = ? AND view_gen = ? AND ` + edgePred + ` ORDER BY line, id`
+		args := append([]any{nodeID, s.viewGen}, wArgs...)
+		return s.queryEdgesSQL(q, args...)
+	}
 	return s.queryEdges(s.stmtOutEdges, nodeID, s.viewGen)
 }
 
@@ -3454,7 +3526,15 @@ func (s *Store) GetOutEdges(nodeID string) []*graph.Edge {
 // dominant share of resolve cost on a large graph.
 func (s *Store) EdgeExists(from, to string, kind graph.EdgeKind, filePath string, line int) bool {
 	var one int
-	err := s.stmtEdgeExists.QueryRow(from, to, string(kind), filePath, line, s.viewGen).Scan(&one)
+	var err error
+	if w := s.effectiveWithdrawn(); w != nil {
+		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		q := `SELECT 1 FROM edges WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ? AND ` + edgePred + ` LIMIT 1`
+		args := append([]any{from, to, string(kind), filePath, line, s.viewGen}, wArgs...)
+		err = s.db.QueryRow(q, args...).Scan(&one)
+	} else {
+		err = s.stmtEdgeExists.QueryRow(from, to, string(kind), filePath, line, s.viewGen).Scan(&one)
+	}
 	if err == sql.ErrNoRows {
 		return false
 	}
@@ -3466,6 +3546,12 @@ func (s *Store) EdgeExists(from, to string, kind graph.EdgeKind, filePath string
 }
 
 func (s *Store) GetInEdges(nodeID string) []*graph.Edge {
+	if w := s.effectiveWithdrawn(); w != nil {
+		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		q := `SELECT ` + lookupEdgeCols + ` FROM edges WHERE to_id = ? AND view_gen = ? AND ` + edgePred + ` ORDER BY kind, id`
+		args := append([]any{nodeID, s.viewGen}, wArgs...)
+		return s.queryEdgesSQL(q, args...)
+	}
 	return s.queryEdges(s.stmtInEdges, nodeID, s.viewGen)
 }
 
@@ -3491,6 +3577,7 @@ func (s *Store) GetOutEdgesForNodes(ids []string) map[string][]*graph.Edge {
 		seen[id] = struct{}{}
 		uniq = append(uniq, id)
 	}
+	w := s.effectiveWithdrawn()
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
 		chunk := uniq[i:end]
@@ -3502,6 +3589,11 @@ func (s *Store) GetOutEdgesForNodes(ids []string) map[string][]*graph.Edge {
 		}
 		args = append(args, s.viewGen)
 		q := `SELECT ` + lookupEdgeCols + ` FROM edges WHERE from_id IN (` + strings.Join(ph, ",") + `) AND view_gen = ?`
+		if w != nil {
+			edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+			q += ` AND ` + edgePred
+			args = append(args, wArgs...)
+		}
 		for _, e := range s.queryEdgesSQL(q, args...) {
 			out[e.From] = append(out[e.From], e)
 		}
@@ -3510,6 +3602,12 @@ func (s *Store) GetOutEdgesForNodes(ids []string) map[string][]*graph.Edge {
 }
 
 func (s *Store) AllEdges() []*graph.Edge {
+	if w := s.effectiveWithdrawn(); w != nil {
+		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		q := `SELECT ` + lookupEdgeCols + ` FROM edges WHERE view_gen = ? AND ` + edgePred
+		args := append([]any{s.viewGen}, wArgs...)
+		return s.queryEdgesSQL(q, args...)
+	}
 	stmt := s.stmtAllEdges
 	if s.viewGen > baseViewGeneration {
 		stmt = s.stmtGenerationAllEdges
@@ -3527,6 +3625,18 @@ func (s *Store) AllEdges() []*graph.Edge {
 func (s *Store) GetRepoEdges(repoPrefix string) []*graph.Edge {
 	if repoPrefix == "" {
 		return nil
+	}
+	if w := s.effectiveWithdrawn(); w != nil {
+		if w.has(repoPrefix) {
+			return nil
+		}
+		toPred, wArgs := w.edgeEndpointNotWithdrawnSQL("e.to_id", "e.view_gen")
+		q := `SELECT ` + lookupQualifiedEdgeCols + `
+		   FROM edges e
+		   JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen
+		  WHERE n.repo_prefix = ? AND e.view_gen = ? AND ` + toPred
+		args := append([]any{repoPrefix, s.viewGen}, wArgs...)
+		return s.queryEdgesSQL(q, args...)
 	}
 	return s.queryEdges(s.stmtRepoEdges, repoPrefix, s.viewGen)
 }
@@ -3562,6 +3672,15 @@ func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
 // -- counts and stats -----------------------------------------------------
 
 func (s *Store) NodeCount() int {
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM nodes WHERE view_gen = ? AND `+notIn, append([]any{s.viewGen}, wArgs...)...).Scan(&n); err != nil {
+			panicOnFatal(err)
+			return 0
+		}
+		return n
+	}
 	if n, ok := s.countFromCounters("nodes"); ok {
 		return n
 	}
@@ -3578,6 +3697,15 @@ func (s *Store) NodeCount() int {
 }
 
 func (s *Store) EdgeCount() int {
+	if w := s.effectiveWithdrawn(); w != nil {
+		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM edges WHERE view_gen = ? AND `+edgePred, append([]any{s.viewGen}, wArgs...)...).Scan(&n); err != nil {
+			panicOnFatal(err)
+			return 0
+		}
+		return n
+	}
 	if n, ok := s.countFromCounters("edges"); ok {
 		return n
 	}
@@ -3598,19 +3726,32 @@ func (s *Store) Stats() graph.GraphStats {
 		ByKind:     map[string]int{},
 		ByLanguage: map[string]int{},
 	}
+	w := s.effectiveWithdrawn()
 	// The transaction-maintained physical row counters include derived writes
 	// and unowned nodes. Repo index-state counts describe an earlier index pass.
-	nodes, edges, ok, err := s.countsFromRowCountersContext(context.Background())
-	if err != nil {
-		panicOnFatal(err)
-		return st
+	var nodes, edges int
+	var ok bool
+	if w == nil {
+		var err error
+		nodes, edges, ok, err = s.countsFromRowCountersContext(context.Background())
+		if err != nil {
+			panicOnFatal(err)
+			return st
+		}
 	}
 	if !ok {
 		nodes, edges = s.NodeCount(), s.EdgeCount()
 	}
 	st.TotalNodes, st.TotalEdges = nodes, edges
 
-	rows, err := s.stmtStatsByKind.Query(s.viewGen)
+	var rows *sql.Rows
+	var err error
+	if w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		rows, err = s.db.Query(`SELECT kind, COUNT(*) FROM nodes WHERE view_gen = ? AND `+notIn+` GROUP BY kind`, append([]any{s.viewGen}, wArgs...)...)
+	} else {
+		rows, err = s.stmtStatsByKind.Query(s.viewGen)
+	}
 	if err != nil {
 		panicOnFatal(err)
 		return st
@@ -3635,7 +3776,12 @@ func (s *Store) Stats() graph.GraphStats {
 	}
 	_ = rows.Close()
 
-	rows, err = s.stmtStatsByLanguage.Query(s.viewGen)
+	if w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		rows, err = s.db.Query(`SELECT language, COUNT(*) FROM nodes WHERE view_gen = ? AND `+notIn+` GROUP BY language`, append([]any{s.viewGen}, wArgs...)...)
+	} else {
+		rows, err = s.stmtStatsByLanguage.Query(s.viewGen)
+	}
 	if err != nil {
 		panicOnFatal(err)
 		return st
@@ -3668,6 +3814,7 @@ func (s *Store) RepoStats() map[string]graph.GraphStats {
 // RepoStatsContext aggregates authoritative rows under the request's lifetime.
 // Partial results are never published as a successful snapshot.
 func (s *Store) RepoStatsContext(ctx context.Context) (map[string]graph.GraphStats, error) {
+	w := s.effectiveWithdrawn()
 	out := map[string]graph.GraphStats{}
 	rows, err := s.stmtRepoStatsNodes.QueryContext(ctx, s.viewGen)
 	if err != nil {
@@ -3679,6 +3826,9 @@ func (s *Store) RepoStatsContext(ctx context.Context) (map[string]graph.GraphSta
 		if err := rows.Scan(&repo, &kind, &lang, &n); err != nil {
 			_ = rows.Close()
 			return nil, err
+		}
+		if w != nil && w.has(repo) {
+			continue
 		}
 		st, ok := out[repo]
 		if !ok {
@@ -3695,7 +3845,21 @@ func (s *Store) RepoStatsContext(ctx context.Context) (map[string]graph.GraphSta
 	}
 	_ = rows.Close()
 
-	rows, err = s.repoEdgeCountsStmt(ctx).QueryContext(ctx, s.viewGen)
+	if w != nil {
+		notIn, nArgs := w.notInSQL("n.repo_prefix")
+		toPred, tArgs := w.edgeEndpointNotWithdrawnSQL("e.to_id", "e.view_gen")
+		q := `SELECT n.repo_prefix, COUNT(*)
+		  FROM edges e JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen
+		 WHERE n.repo_prefix <> '' AND e.view_gen = ? AND ` + notIn + ` AND ` + toPred + `
+		 GROUP BY n.repo_prefix`
+		args := make([]any, 0, 1+len(nArgs)+len(tArgs))
+		args = append(args, s.viewGen)
+		args = append(args, nArgs...)
+		args = append(args, tArgs...)
+		rows, err = s.db.QueryContext(ctx, q, args...)
+	} else {
+		rows, err = s.repoEdgeCountsStmt(ctx).QueryContext(ctx, s.viewGen)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -3705,6 +3869,9 @@ func (s *Store) RepoStatsContext(ctx context.Context) (map[string]graph.GraphSta
 		if err := rows.Scan(&repo, &n); err != nil {
 			_ = rows.Close()
 			return nil, err
+		}
+		if w != nil && w.has(repo) {
+			continue
 		}
 		st, ok := out[repo]
 		if !ok {
@@ -3722,6 +3889,7 @@ func (s *Store) RepoStatsContext(ctx context.Context) (map[string]graph.GraphSta
 }
 
 func (s *Store) RepoPrefixes() []string {
+	w := s.effectiveWithdrawn()
 	rows, err := s.stmtRepoPrefixes.Query(s.viewGen)
 	if err != nil {
 		panicOnFatal(err)
@@ -3734,6 +3902,9 @@ func (s *Store) RepoPrefixes() []string {
 		if err := rows.Scan(&p); err != nil {
 			panicOnFatal(err)
 			return out
+		}
+		if w != nil && w.has(p) {
+			continue
 		}
 		out = append(out, p)
 	}
@@ -3805,12 +3976,23 @@ const (
 
 func (s *Store) RepoMemoryEstimate(repoPrefix string) graph.RepoMemoryEstimate {
 	var est graph.RepoMemoryEstimate
+	w := s.effectiveWithdrawn()
+	if w != nil && w.has(repoPrefix) {
+		return est
+	}
 	var n, e int
 	if err := s.stmtRepoNodeCount.QueryRow(repoPrefix, s.viewGen).Scan(&n); err != nil {
 		panicOnFatal(err)
 		return est
 	}
-	if err := s.stmtRepoEdgeCount.QueryRow(repoPrefix, s.viewGen).Scan(&e); err != nil {
+	if w != nil {
+		toPred, wArgs := w.edgeEndpointNotWithdrawnSQL("e.to_id", "e.view_gen")
+		q := `SELECT COUNT(*) FROM edges e JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen WHERE n.repo_prefix = ? AND e.view_gen = ? AND ` + toPred
+		if err := s.db.QueryRow(q, append([]any{repoPrefix, s.viewGen}, wArgs...)...).Scan(&e); err != nil {
+			panicOnFatal(err)
+			return est
+		}
+	} else if err := s.stmtRepoEdgeCount.QueryRow(repoPrefix, s.viewGen).Scan(&e); err != nil {
 		panicOnFatal(err)
 		return est
 	}
@@ -3843,6 +4025,7 @@ func (s *Store) RepoMemoryEstimate(repoPrefix string) graph.RepoMemoryEstimate {
 // which is a tracked repo and neither of which the per-repo status table
 // renders.
 func (s *Store) AllRepoMemoryEstimates() map[string]graph.RepoMemoryEstimate {
+	w := s.effectiveWithdrawn()
 	out := map[string]graph.RepoMemoryEstimate{}
 	rows, err := s.stmtAllRepoStateCounts.Query(s.viewGen)
 	if err != nil {
@@ -3856,6 +4039,9 @@ func (s *Store) AllRepoMemoryEstimates() map[string]graph.RepoMemoryEstimate {
 			_ = rows.Close()
 			panicOnFatal(err)
 			return out
+		}
+		if w != nil && w.has(repo) {
+			continue
 		}
 		out[repo] = repoMemEstimateFor(nodeCount, edgeCount)
 	}
@@ -3930,19 +4116,68 @@ func (s *Store) repoEdgeCountsStmt(ctx context.Context) *sql.Stmt {
 // count is not a stale answer, it is a wrong one, so a scan that cannot
 // finish returns the context error instead of a short map.
 func (s *Store) ScanRepoMemoryEstimates(ctx context.Context) (map[string]graph.RepoMemoryEstimate, error) {
+	w := s.effectiveWithdrawn()
 	nodes, err := s.scanRepoCounts(ctx, s.stmtAllRepoCountsNodes)
 	if err != nil {
 		return nil, err
 	}
-	edges, err := s.scanRepoCounts(ctx, s.repoEdgeCountsStmt(ctx))
-	if err != nil {
-		return nil, err
+	var edges map[string]int
+	if w != nil {
+		notIn, nArgs := w.notInSQL("n.repo_prefix")
+		toPred, tArgs := w.edgeEndpointNotWithdrawnSQL("e.to_id", "e.view_gen")
+		q := `SELECT n.repo_prefix, COUNT(*)
+		  FROM edges e JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen
+		 WHERE n.repo_prefix <> '' AND e.view_gen = ? AND ` + notIn + ` AND ` + toPred + `
+		 GROUP BY n.repo_prefix`
+		args := make([]any, 0, 1+len(nArgs)+len(tArgs))
+		args = append(args, s.viewGen)
+		args = append(args, nArgs...)
+		args = append(args, tArgs...)
+		rows, qErr := s.db.QueryContext(ctx, q, args...)
+		if qErr != nil {
+			if ctx.Err() == nil {
+				panicOnFatal(qErr)
+			}
+			return nil, qErr
+		}
+		edges = map[string]int{}
+		for rows.Next() {
+			var repo string
+			var n int
+			if scanErr := rows.Scan(&repo, &n); scanErr != nil {
+				_ = rows.Close()
+				if ctx.Err() == nil {
+					panicOnFatal(scanErr)
+				}
+				return nil, scanErr
+			}
+			edges[repo] = n
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			if ctx.Err() == nil {
+				panicOnFatal(rErr)
+			}
+			return nil, rErr
+		}
+		_ = rows.Close()
+	} else {
+		edges, err = s.scanRepoCounts(ctx, s.repoEdgeCountsStmt(ctx))
+		if err != nil {
+			return nil, err
+		}
 	}
 	out := make(map[string]graph.RepoMemoryEstimate, len(nodes))
 	for repo, n := range nodes {
+		if w != nil && w.has(repo) {
+			continue
+		}
 		out[repo] = repoMemEstimateFor(n, edges[repo])
 	}
 	for repo, e := range edges {
+		if w != nil && w.has(repo) {
+			continue
+		}
 		if _, ok := nodes[repo]; !ok {
 			out[repo] = repoMemEstimateFor(0, e)
 		}
@@ -4102,6 +4337,17 @@ func (s *Store) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
 		}
 	}
 	return func(yield func(*graph.Edge) bool) {
+		if w := s.effectiveWithdrawn(); w != nil {
+			edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+			q := `SELECT ` + lookupEdgeCols + ` FROM edges WHERE kind = ? AND view_gen = ? AND ` + edgePred
+			args := append([]any{string(kind), s.viewGen}, wArgs...)
+			for _, e := range s.queryEdgesSQL(q, args...) {
+				if !yield(e) {
+					return
+				}
+			}
+			return
+		}
 		if s.kindGenerationIndexPresent() {
 			out, err := s.queryEdgesSQLChecked(kindGenerationEdgesByKindSQL, string(kind), s.viewGen)
 			if isNoSuchIndexErr(err) {
@@ -4248,6 +4494,7 @@ func (s *Store) scanEdgeRowsContext(rows *sql.Rows) ([]*graph.Edge, error) {
 // queryNodesSQL is the node-shaped sibling of queryEdgesSQL, with the same
 // error contract.
 func (s *Store) queryNodesSQL(q string, args ...any) []*graph.Node {
+	w := s.effectiveWithdrawn()
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		panicOnFatal(err)
@@ -4261,7 +4508,7 @@ func (s *Store) queryNodesSQL(q string, args ...any) []*graph.Node {
 			panicOnFatal(err)
 			return out
 		}
-		if n == nil {
+		if n == nil || (w != nil && w.nodeExcluded(n)) {
 			continue
 		}
 		out = append(out, n)

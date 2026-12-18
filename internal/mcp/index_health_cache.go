@@ -8,21 +8,23 @@ import (
 	"time"
 
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/graph"
 )
 
 const indexHealthSnapshotTTL = 30 * time.Second
 
 type indexHealthCache struct {
-	mu         sync.RWMutex
-	payload    map[string]any
-	updatedAt  time.Time
-	refreshing bool
+	mu             sync.RWMutex
+	payload        map[string]any
+	updatedAt      time.Time
+	withdrawnEpoch uint64
+	refreshing     bool
 }
 
 func (s *Server) indexHealthSnapshot() (map[string]any, time.Time, bool) {
 	s.indexHealth.mu.RLock()
 	defer s.indexHealth.mu.RUnlock()
-	if s.indexHealth.payload == nil {
+	if s.indexHealth.payload == nil || s.indexHealth.withdrawnEpoch != graph.WithdrawnRepoEpoch(s.graph) {
 		return nil, time.Time{}, s.indexHealth.refreshing
 	}
 	return s.indexHealth.payload, s.indexHealth.updatedAt, s.indexHealth.refreshing
@@ -38,13 +40,15 @@ func (s *Server) refreshIndexHealthInBackground() {
 	s.indexHealth.mu.Unlock()
 
 	go func() {
+		epoch := graph.WithdrawnRepoEpoch(s.graph)
 		payload, err := s.buildIndexHealthBasePayloadCtx(context.Background())
 		s.indexHealth.mu.Lock()
 		defer s.indexHealth.mu.Unlock()
 		s.indexHealth.refreshing = false
-		if err == nil && payload != nil {
+		if err == nil && payload != nil && graph.WithdrawnRepoEpoch(s.graph) == epoch {
 			s.indexHealth.payload = payload
 			s.indexHealth.updatedAt = time.Now()
+			s.indexHealth.withdrawnEpoch = epoch
 		}
 	}()
 }

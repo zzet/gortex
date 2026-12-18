@@ -27,16 +27,24 @@ func (s *Store) RecordedEdgesAt(paths []string) []*graph.Edge {
 	if len(uniq) == 0 {
 		return nil
 	}
+	w := s.effectiveWithdrawn()
 	var out []*graph.Edge
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
 		chunk := uniq[i:end]
 		args := append(toAnyArgs(chunk), s.viewGen)
-		if rows, ok := s.queryByFileGeneration(recordedEdgesAtPinnedPrefix+inPlaceholders(len(chunk))+recordedAtPinnedSuffix, args); ok {
-			out = append(out, s.scanEdgeRows(rows)...)
-			continue
+		if w == nil {
+			if rows, ok := s.queryByFileGeneration(recordedEdgesAtPinnedPrefix+inPlaceholders(len(chunk))+recordedAtPinnedSuffix, args); ok {
+				out = append(out, s.scanEdgeRows(rows)...)
+				continue
+			}
 		}
 		q := recordedEdgesAtPrefix + inPlaceholders(len(chunk)) + recordedEdgesAtSuffix
+		if w != nil {
+			edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+			q += ` AND ` + edgePred
+			args = append(args, wArgs...)
+		}
 		out = append(out, s.queryEdgesSQL(q, args...)...)
 	}
 	return out

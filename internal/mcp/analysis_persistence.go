@@ -167,8 +167,10 @@ func (s *Server) populateAnalysisContext(ctx context.Context, takeLock, backgrou
 		metrics.yields, metrics.yielded = 0, 0
 
 		// Header-only warm start: normalized rows and dense algorithm blobs stay
-		// in SQLite until a bounded consumer asks for them.
-		if generationBacked {
+		// in SQLite until a bounded consumer asks for them. Skip warm-start
+		// while any repository is transiently withdrawn so pre-withdrawal
+		// persisted analysis is not treated as current for the filtered corpus.
+		if generationBacked && len(graph.WithdrawnRepoPrefixes(s.graph)) == 0 {
 			started := time.Now()
 			header, found, err := generationQuery.LoadActiveAnalysisHeader(analysisGenerationFormatVersion)
 			metrics.cacheLoad = time.Since(started)
@@ -178,7 +180,7 @@ func (s *Server) populateAnalysisContext(ctx context.Context, takeLock, backgrou
 				}
 			} else if found {
 				sourceToken := s.currentCommunityToken()
-				if sourceToken.analysisRevision != header.GraphRevision {
+				if sourceToken.analysisRevision != header.GraphRevision || len(graph.WithdrawnRepoPrefixes(s.graph)) > 0 {
 					lastMetrics = metrics
 					continue
 				}
@@ -199,7 +201,12 @@ func (s *Server) populateAnalysisContext(ctx context.Context, takeLock, backgrou
 					s.hotspotsOwned = false
 					s.analysisEpoch++
 				}
-				if generationWriter.CommitAnalysisSnapshot(header.GraphRevision, locked(installHeader)) {
+				if generationWriter.CommitAnalysisSnapshot(header.GraphRevision, locked(func() {
+					if graph.WithdrawnRepoEpoch(s.graph) != sourceToken.withdrawnEpoch || len(graph.WithdrawnRepoPrefixes(s.graph)) > 0 {
+						return
+					}
+					installHeader()
+				})) && graph.WithdrawnRepoEpoch(s.graph) == sourceToken.withdrawnEpoch {
 					metrics.cacheHit = true
 					return finish(metrics)
 				}
@@ -340,7 +347,12 @@ func (s *Server) populateAnalysisContext(ctx context.Context, takeLock, backgrou
 		collect()
 		var generationHeader graph.AnalysisGenerationHeader
 		generationReady := false
-		if generationBacked {
+		withdrawnAtSave := len(graph.WithdrawnRepoPrefixes(s.graph)) > 0
+		if graph.WithdrawnRepoEpoch(s.graph) != sourceToken.withdrawnEpoch {
+			lastMetrics = metrics
+			continue
+		}
+		if generationBacked && !withdrawnAtSave {
 			started = time.Now()
 			storedHeader, stored, err := persistAnalysisGenerationContext(ctx, generationWriter, expectedRevision, candidate)
 			metrics.cacheSave = time.Since(started)
@@ -361,7 +373,11 @@ func (s *Server) populateAnalysisContext(ctx context.Context, takeLock, backgrou
 		if ctx.Err() != nil {
 			return finish(metrics)
 		}
+		installCommitted := false
 		install := func() {
+			if graph.WithdrawnRepoEpoch(s.graph) != sourceToken.withdrawnEpoch {
+				return
+			}
 			s.communities = candidate.communities
 			s.leidenCache = candidate.leiden
 			s.processes = candidate.processes
@@ -385,21 +401,22 @@ func (s *Server) populateAnalysisContext(ctx context.Context, takeLock, backgrou
 			// analysed generation permanently uncacheable. When the two agree
 			// (every unrouted deployment) analysisGenerationStore() returns
 			// the backend unchanged and this is the behaviour it always had.
-			if sink, ok := s.analysisGenerationStore().(graph.BundleFingerprintSink); ok && candidate.leiden != nil {
+			if sink, ok := s.analysisGenerationStore().(graph.BundleFingerprintSink); ok && candidate.leiden != nil && !withdrawnAtSave {
 				sink.SetBundleFingerprints(candidate.leiden.PackageFingerprints())
 			}
 			s.hotspots = nil
 			s.hotspotsReady = false
 			s.hotspotsOwned = false
 			s.analysisEpoch++
+			installCommitted = true
 		}
 
 		installed := false
 		if generationWriter != nil {
-			installed = generationWriter.CommitAnalysisSnapshot(expectedRevision, locked(install))
+			installed = generationWriter.CommitAnalysisSnapshot(expectedRevision, locked(install)) && installCommitted
 		} else if sourceToken == s.currentCommunityToken() {
 			locked(install)()
-			installed = true
+			installed = installCommitted
 		}
 		if installed {
 			return finish(metrics)

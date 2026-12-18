@@ -9,6 +9,17 @@ import (
 )
 
 func (s *Store) nodeCountContext(ctx context.Context) (int, error) {
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		var n int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM nodes WHERE view_gen = ? AND `+notIn, append([]any{s.viewGen}, wArgs...)...).Scan(&n); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return 0, ctxErr
+			}
+			return 0, err
+		}
+		return n, ctx.Err()
+	}
 	stmt := s.stmtNodeCount
 	if s.viewGen > baseViewGeneration {
 		stmt = s.stmtGenerationNodeCount
@@ -27,6 +38,17 @@ func (s *Store) nodeCountContext(ctx context.Context) (int, error) {
 }
 
 func (s *Store) edgeCountContext(ctx context.Context) (int, error) {
+	if w := s.effectiveWithdrawn(); w != nil {
+		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		var n int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM edges WHERE view_gen = ? AND `+edgePred, append([]any{s.viewGen}, wArgs...)...).Scan(&n); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return 0, ctxErr
+			}
+			return 0, err
+		}
+		return n, ctx.Err()
+	}
 	stmt := s.stmtEdgeCount
 	if s.viewGen > baseViewGeneration {
 		stmt = s.stmtGenerationEdgeCount
@@ -48,7 +70,7 @@ func (s *Store) edgeCountContext(ctx context.Context) (int, error) {
 // generation. Installation/seeding remains background work; unavailable
 // counters use the original exact queries rather than stale index-state sums.
 func (s *Store) countsFromRowCountersContext(ctx context.Context) (nodes, edges int, ok bool, err error) {
-	if !s.rowCountersReady.Load() {
+	if s.effectiveWithdrawn() != nil || !s.rowCountersReady.Load() {
 		return 0, 0, false, nil
 	}
 	err = s.db.QueryRowContext(ctx, `SELECT nodes, edges FROM `+rowCountsTable+` WHERE view_gen = ?`, s.viewGen).Scan(&nodes, &edges)
@@ -124,6 +146,45 @@ func (s *Store) StatsContext(ctx context.Context) (graph.GraphStats, error) {
 		}
 	}
 	st.TotalNodes, st.TotalEdges = nodes, edges
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("repo_prefix")
+		qArgs := append([]any{s.viewGen}, wArgs...)
+		scanFiltered := func(col string, put func(string, int)) error {
+			rows, qErr := s.db.QueryContext(ctx, `SELECT `+col+`, COUNT(*) FROM nodes WHERE view_gen = ? AND `+notIn+` GROUP BY `+col, qArgs...)
+			if qErr != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				return qErr
+			}
+			defer rows.Close()
+			for rows.Next() {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				var key string
+				var n int
+				if scanErr := rows.Scan(&key, &n); scanErr != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return ctxErr
+					}
+					return scanErr
+				}
+				put(key, n)
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return rows.Err()
+		}
+		if err := scanFiltered("kind", func(key string, n int) { st.ByKind[key] = n }); err != nil {
+			return graph.GraphStats{}, err
+		}
+		if err := scanFiltered("language", func(key string, n int) { st.ByLanguage[key] = n }); err != nil {
+			return graph.GraphStats{}, err
+		}
+		return st, ctx.Err()
+	}
 	if err := s.scanStatsRowsContext(ctx, s.stmtStatsByKind, func(key string, n int) { st.ByKind[key] = n }); err != nil {
 		return graph.GraphStats{}, err
 	}

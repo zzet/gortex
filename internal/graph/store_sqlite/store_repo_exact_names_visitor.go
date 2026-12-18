@@ -24,6 +24,9 @@ func (s *Store) VisitNodesByNamesInRepoContext(ctx context.Context, names []stri
 	if yield == nil || len(names) == 0 {
 		return nil
 	}
+	if w := s.effectiveWithdrawn(); w != nil && w.has(repo) {
+		return nil
+	}
 	seen := make(map[string]struct{}, len(names))
 	uniq := make([]string, 0, len(names))
 	rawNames := false

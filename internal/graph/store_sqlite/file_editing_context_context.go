@@ -85,12 +85,20 @@ func (r *editingContextSQLReader) nodes(column string, keys []string) []*graph.N
 	if r.scope.err != nil {
 		return nil
 	}
+	w := r.store.effectiveWithdrawn()
 	var result []*graph.Node
 	keys = dedupeNonEmpty(keys)
 	for start := 0; start < len(keys); start += lookupChunkSize {
 		chunk := keys[start:min(start+lookupChunkSize, len(keys))]
-		args := append(toAnyArgs(chunk), r.store.viewGen, r.scope.budget+1)
-		query := `SELECT ` + lookupNodeCols + ` FROM nodes WHERE ` + column + ` IN (` + inPlaceholders(len(chunk)) + `) AND view_gen=? LIMIT ?`
+		args := append(toAnyArgs(chunk), r.store.viewGen)
+		query := `SELECT ` + lookupNodeCols + ` FROM nodes WHERE ` + column + ` IN (` + inPlaceholders(len(chunk)) + `) AND view_gen=?`
+		if w != nil {
+			notIn, wArgs := w.notInSQL("repo_prefix")
+			query += ` AND ` + notIn
+			args = append(args, wArgs...)
+		}
+		query += ` LIMIT ?`
+		args = append(args, r.scope.budget+1)
 		rows, err := r.store.contractProjectionNodes(r.ctx, r.scope.tx, query, args, &r.scope.budget)
 		if err != nil {
 			r.scope.err = err
@@ -140,12 +148,20 @@ func (r *editingContextSQLReader) edges(column string, ids []string) map[string]
 	if r.scope.err != nil {
 		return nil
 	}
+	w := r.store.effectiveWithdrawn()
 	out := make(map[string][]*graph.Edge)
 	ids = dedupeNonEmpty(ids)
 	for start := 0; start < len(ids); start += lookupChunkSize {
 		chunk := ids[start:min(start+lookupChunkSize, len(ids))]
-		args := append(toAnyArgs(chunk), r.store.viewGen, r.scope.budget+1)
-		query := `SELECT COALESCE(n.repo_prefix,''), ` + contractProjectionEdgeColumns() + ` FROM edges AS e LEFT JOIN nodes AS n ON n.id=e.from_id AND n.view_gen=e.view_gen WHERE e.` + column + ` IN (` + inPlaceholders(len(chunk)) + `) AND e.view_gen=? LIMIT ?`
+		args := append(toAnyArgs(chunk), r.store.viewGen)
+		query := `SELECT COALESCE(n.repo_prefix,''), ` + contractProjectionEdgeColumns() + ` FROM edges AS e LEFT JOIN nodes AS n ON n.id=e.from_id AND n.view_gen=e.view_gen WHERE e.` + column + ` IN (` + inPlaceholders(len(chunk)) + `) AND e.view_gen=?`
+		if w != nil {
+			edgeCond, wArgs := w.edgeNotWithdrawnSQL("e.from_id", "e.to_id", "e.view_gen")
+			query += ` AND ` + edgeCond
+			args = append(args, wArgs...)
+		}
+		query += ` LIMIT ?`
+		args = append(args, r.scope.budget+1)
 		rows, err := r.store.contractProjectionEdges(r.ctx, r.scope.tx, query, args, &r.scope.budget)
 		if err != nil {
 			r.scope.err = err

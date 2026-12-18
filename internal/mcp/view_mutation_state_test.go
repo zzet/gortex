@@ -333,7 +333,7 @@ func TestCheckoutMutationReindexUsesLease(t *testing.T) {
 		t.Fatalf("selected refresh = %+v, called=%v", outcome, refreshed)
 	}
 	resp := map[string]any{}
-	s.attachMutationFreshness(resp, "file.go", path, outcome)
+	s.attachMutationFreshness(ctx, resp, "file.go", path, outcome)
 	if resp["graph_status"] != mutationGraphFresh {
 		t.Fatalf("freshness = %v", resp)
 	}

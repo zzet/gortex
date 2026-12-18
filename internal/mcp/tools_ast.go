@@ -166,7 +166,7 @@ func (s *Server) buildASTTargets(ctx context.Context, language, pathPrefix strin
 	// duplicating the predicate set across both call sites.
 	// Base read on purpose: these nodes only supply absolute paths, and the
 	// engine re-parses each file from disk anyway.
-	for n := range s.graph.NodesByKind(graph.KindFile) {
+	for n := range s.requestBaseStore(ctx).NodesByKind(graph.KindFile) {
 		if n == nil {
 			continue
 		}

@@ -69,8 +69,9 @@ func (h *Handler) handleSubGraph(w http.ResponseWriter, r *http.Request) {
 	read := h.beginBaseRead(r, "",
 		graphview.CapSyntaxGraph, graphview.CapResolutionLocal, graphview.CapIncomingEdges)
 	defer read.release()
+	store, _ := h.storeFor(r, read)
 
-	root := h.graph.GetNode(id)
+	root := store.GetNode(id)
 	if root == nil {
 		WriteJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q not found", id))
 		return
@@ -99,7 +100,7 @@ func (h *Handler) handleSubGraph(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 		visited[nid] = true
-		if n := h.graph.GetNode(nid); n != nil {
+		if n := store.GetNode(nid); n != nil {
 			nodes = append(nodes, n)
 		}
 		return true
@@ -109,7 +110,7 @@ func (h *Handler) handleSubGraph(w http.ResponseWriter, r *http.Request) {
 	for d := 0; d < depth && !truncated; d++ {
 		var next []string
 		for _, nid := range frontier {
-			for _, e := range h.graph.GetOutEdges(nid) {
+			for _, e := range store.GetOutEdges(nid) {
 				addEdge(e)
 				if !visited[e.To] {
 					if !addNode(e.To) {
@@ -121,7 +122,7 @@ func (h *Handler) handleSubGraph(w http.ResponseWriter, r *http.Request) {
 			if truncated {
 				break
 			}
-			for _, e := range h.graph.GetInEdges(nid) {
+			for _, e := range store.GetInEdges(nid) {
 				addEdge(e)
 				if !visited[e.From] {
 					if !addNode(e.From) {

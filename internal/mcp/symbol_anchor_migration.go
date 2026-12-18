@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // MigrateSymbolAnchors carries stored symbol anchors across the repo-prefix
@@ -66,8 +68,12 @@ func (s *Server) MigrateSymbolAnchors(logger *zap.Logger) {
 //     distinguishes them.
 //   - anything else is left exactly as stored.
 func (s *Server) symbolAnchorRewriter(prefixes []string) func(string) string {
+	// One-time irreversible rewrite of stored user anchors: always read raw
+	// unfiltered rows so a temporarily withdrawn repository never hides a
+	// colliding symbol and turns an ambiguous anchor into a wrong rewrite.
+	raw := graph.UnfilteredStore(s.graph)
 	return func(oldID string) string {
-		if oldID == "" || s.graph.GetNode(oldID) != nil {
+		if oldID == "" || raw.GetNode(oldID) != nil {
 			return ""
 		}
 		match := ""
@@ -76,7 +82,7 @@ func (s *Server) symbolAnchorRewriter(prefixes []string) func(string) string {
 				continue
 			}
 			candidate := p + "/" + oldID
-			if s.graph.GetNode(candidate) == nil {
+			if raw.GetNode(candidate) == nil {
 				continue
 			}
 			if match != "" {
@@ -93,7 +99,7 @@ func (s *Server) trackedRepoPrefixes() []string {
 	if s.multiIndexer != nil {
 		return s.multiIndexer.RepoPrefixes()
 	}
-	if lister, ok := s.graph.(interface{ RepoPrefixes() []string }); ok {
+	if lister, ok := graph.UnfilteredStore(s.graph).(interface{ RepoPrefixes() []string }); ok {
 		return lister.RepoPrefixes()
 	}
 	return nil

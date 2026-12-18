@@ -2922,7 +2922,7 @@ func (s *Server) handleGetFileSummary(ctx context.Context, req mcp.CallToolReque
 		// exclude rule, a language with no extractor, or the size cap all mean
 		// no graph tool can answer for this path, so the guidance names
 		// read_file rather than locators with zero rows for it.
-		return fileNotIndexedGuidance(fp, s.pathIndexability(fp)), nil
+		return fileNotIndexedGuidance(fp, s.pathIndexabilityCtx(ctx, fp)), nil
 	}
 
 	// Apply repo/project/ref filter.

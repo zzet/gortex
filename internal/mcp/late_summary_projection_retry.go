@@ -65,7 +65,7 @@ func (s *Server) retryAfterLateFileReadProjectionChange(ctx context.Context, req
 	if err != nil || graphPathKey(graphPath) != entry.graphPath || pathkey.MutationKey(abs) != entry.key {
 		return false
 	}
-	idx, rel := s.indexerForRel(entry.graphPath)
+	idx, rel := s.indexerForRelCtx(ctx, entry.graphPath)
 	if idx == nil || !available() {
 		return false
 	}
@@ -104,7 +104,7 @@ func (s *Server) retryAfterSummaryCanonicalToolCommit(ctx context.Context, proof
 	if !newer {
 		return false
 	}
-	idx, rel := s.indexerForRel(proof.graphPath)
+	idx, rel := s.indexerForRelCtx(ctx, proof.graphPath)
 	if idx != proof.indexer || !available() {
 		return false
 	}

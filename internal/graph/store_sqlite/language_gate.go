@@ -34,13 +34,34 @@ func (s *Store) HasLanguage(lang string) bool {
 	if lang == "" {
 		return false
 	}
+	q := hasLanguageSQL
+	args := []any{lang, s.viewGen}
+	if w := s.effectiveWithdrawn(); w != nil {
+		notIn, wArgs := w.notInSQL("rp")
+		q = `
+WITH RECURSIVE repo_prefixes(rp) AS (
+    SELECT MIN(repo_prefix) FROM nodes
+    UNION ALL
+    SELECT (SELECT MIN(repo_prefix) FROM nodes WHERE repo_prefix > rp)
+    FROM repo_prefixes WHERE rp IS NOT NULL
+)
+SELECT 1 FROM repo_prefixes
+WHERE rp IS NOT NULL
+  AND ` + notIn + `
+  AND EXISTS (
+      SELECT 1 FROM nodes INDEXED BY nodes_by_repo_language_name
+      WHERE repo_prefix = rp AND language = ? AND name <> '' AND view_gen = ?
+  )
+LIMIT 1`
+		args = append(wArgs, lang, s.viewGen)
+	}
 	var one int
-	err := s.db.QueryRow(hasLanguageSQL, lang, s.viewGen).Scan(&one)
+	err := s.db.QueryRow(q, args...).Scan(&one)
 	// Bulk ingestion can defer this dense index. Preserve the previous read
 	// behavior in that state rather than making an index hint a new fatal error.
 	if err != nil && strings.Contains(err.Error(), "no such index: nodes_by_repo_language_name") {
-		fallback := strings.Replace(hasLanguageSQL, " INDEXED BY nodes_by_repo_language_name", "", 1)
-		err = s.db.QueryRow(fallback, lang, s.viewGen).Scan(&one)
+		fallback := strings.Replace(q, " INDEXED BY nodes_by_repo_language_name", "", 1)
+		err = s.db.QueryRow(fallback, args...).Scan(&one)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return false
@@ -77,8 +98,14 @@ LIMIT 1`
 // which previously always fell back to NodesByKind + an in-Go filter.
 func (s *Store) NodesByKindLang(kind graph.NodeKind, lang string) iter.Seq[*graph.Node] {
 	return func(yield func(*graph.Node) bool) {
-		out := s.queryNodesSQL(`SELECT `+lookupNodeCols+` FROM nodes WHERE kind = ? AND language = ? AND view_gen = ?`,
-			string(kind), lang, s.viewGen)
+		q := `SELECT ` + lookupNodeCols + ` FROM nodes WHERE kind = ? AND language = ? AND view_gen = ?`
+		args := []any{string(kind), lang, s.viewGen}
+		if w := s.effectiveWithdrawn(); w != nil {
+			notIn, wArgs := w.notInSQL("repo_prefix")
+			q += ` AND ` + notIn
+			args = append(args, wArgs...)
+		}
+		out := s.queryNodesSQL(q, args...)
 		for _, n := range out {
 			if !yield(n) {
 				return

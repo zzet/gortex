@@ -109,7 +109,8 @@ func graphPreviewNodePredicate(scope graph.PreviewScope) (string, []any) {
 // the maintained row counters when ready, falling back to indexed exact counts
 // in the same transaction snapshot.
 func (s *Store) readPreviewCountsTx(ctx context.Context, tx *sql.Tx) (nodes, edges int, err error) {
-	if s.rowCountersReady.Load() {
+	w := s.effectiveWithdrawn()
+	if w == nil && s.rowCountersReady.Load() {
 		err = tx.QueryRowContext(ctx, `SELECT nodes, edges FROM `+rowCountsTable+` WHERE view_gen = ?`, s.viewGen).Scan(&nodes, &edges)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return 0, 0, ctxErr
@@ -127,17 +128,26 @@ func (s *Store) readPreviewCountsTx(ctx context.Context, tx *sql.Tx) (nodes, edg
 	}
 	nodeSQL := `SELECT COUNT(*) FROM nodes WHERE view_gen = ?`
 	edgeSQL := `SELECT COUNT(*) FROM edges WHERE view_gen = ?`
+	nodeArgs := []any{s.viewGen}
+	edgeArgs := []any{s.viewGen}
 	if s.viewGen > baseViewGeneration {
 		nodeSQL = generationNodeCountSQL
 		edgeSQL = generationEdgeCountSQL
+	} else if w != nil {
+		notIn, nArgs := w.notInSQL("repo_prefix")
+		nodeSQL += ` AND ` + notIn
+		nodeArgs = append(nodeArgs, nArgs...)
+		edgePred, eArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		edgeSQL += ` AND ` + edgePred
+		edgeArgs = append(edgeArgs, eArgs...)
 	}
-	if err := tx.QueryRowContext(ctx, nodeSQL, s.viewGen).Scan(&nodes); err != nil {
+	if err := tx.QueryRowContext(ctx, nodeSQL, nodeArgs...).Scan(&nodes); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return 0, 0, ctxErr
 		}
 		return 0, 0, err
 	}
-	if err := tx.QueryRowContext(ctx, edgeSQL, s.viewGen).Scan(&edges); err != nil {
+	if err := tx.QueryRowContext(ctx, edgeSQL, edgeArgs...).Scan(&edges); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return 0, 0, ctxErr
 		}
@@ -256,6 +266,22 @@ func (s *Store) ReadGraphPreviewTop(ctx context.Context, scope graph.PreviewScop
 		return previewErr(err)
 	}
 	size(totalNodes, totalEdges)
+	if w := s.effectiveWithdrawn(); w != nil {
+		if len(scope.Repos) > 0 {
+			kept, allExcluded := w.filterRepos(scope.Repos)
+			if allExcluded {
+				return nil
+			}
+			scope.Repos = kept
+		}
+		merged := append([]string(nil), scope.ExcludeRepos...)
+		for _, p := range w.list {
+			if !slices.Contains(merged, p) {
+				merged = append(merged, p)
+			}
+		}
+		scope.ExcludeRepos = merged
+	}
 	nodeWhere, nodeArgs := graphPreviewNodePredicate(scope)
 	// A scoped filter's visible-node set feeds both ranking legs; build it once
 	// as a keyed temp table on the ranking connection (disk-backed temp store)

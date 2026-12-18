@@ -739,10 +739,34 @@ func searchViewGenerations(ctx context.Context, batcher contextViewGenerationSym
 	if hits == nil {
 		hits = make(map[int64][]graph.SymbolHit, len(viewGens))
 	}
-	ranked, declined, err := ranker.RankGenerations(ctx, rest, query, nil, limit)
-	if err != nil {
-		return nil, classifyOptimizedSymbolRead(ctx, batcher, err)
+	// Generation 0 is mutable and subject to per-handle withdrawal filtering
+	// and AllowingWithdrawn exemptions, whereas the shared per-core FTSRanker
+	// may hold an unfiltered source handle. Route generation 0 directly through
+	// batcher whenever any repository is withdrawn while keeping derived
+	// generations on the warm shared ranker.
+	rankerGens := rest
+	var baseDeclined []int64
+	if len(graph.WithdrawnRepoPrefixes(batcher)) > 0 {
+		rankerGens = make([]int64, 0, len(rest))
+		for _, generation := range rest {
+			if generation == 0 {
+				baseDeclined = append(baseDeclined, generation)
+			} else {
+				rankerGens = append(rankerGens, generation)
+			}
+		}
 	}
+	var (
+		ranked   map[int64][]graph.SymbolHit
+		declined []int64
+	)
+	if len(rankerGens) > 0 {
+		ranked, declined, err = ranker.RankGenerations(ctx, rankerGens, query, nil, limit)
+		if err != nil {
+			return nil, classifyOptimizedSymbolRead(ctx, batcher, err)
+		}
+	}
+	declined = append(declined, baseDeclined...)
 	for generation, generationHits := range ranked {
 		ftsRankedGenerations.Add(1)
 		hits[generation] = generationHits
