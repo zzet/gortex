@@ -32,6 +32,39 @@ func TestSwiftExtractor_GenericCallEmitsEdge(t *testing.T) {
 		"a generic initializer is recorded like its non-generic spelling")
 }
 
+func TestSwiftExtractor_DottedGenericCallWithArguments(t *testing.T) {
+	src := []byte(`func run() {
+  Namespace.Box<Int>(value: 1)
+  Namespace.Box<Int>(1)
+  A.B.Box<Int>(value: 1)
+  obj.doThing<Int>(x: 1)
+  obj.doThing<Int>()
+  lowerGeneric<Int>(x: 1)
+  Namespace.Box < Int > (value: makeValue())
+  obj.doThing(x: 1)
+  obj.a < x && obj.b > (1)
+  obj.a > x < (1)
+  obj.a < x >
+    (1)
+}
+`)
+	res, err := NewSwiftExtractor().Extract("demo.swift", src)
+	require.NoError(t, err)
+	byLine := genericCallTargets(res)
+
+	for _, line := range []int{2, 3, 4} {
+		assert.Equal(t, []string{"unresolved::*.Box"}, byLine[line], "line %d", line)
+	}
+	assert.Equal(t, []string{"unresolved::*.doThing"}, byLine[5])
+	assert.Equal(t, []string{"unresolved::*.doThing"}, byLine[6])
+	assert.Equal(t, []string{"unresolved::lowerGeneric"}, byLine[7])
+	assert.ElementsMatch(t, []string{"unresolved::*.Box", "unresolved::makeValue"}, byLine[8])
+	assert.Equal(t, []string{"unresolved::*.doThing"}, byLine[9])
+	assert.Empty(t, byLine[10], "ordinary comparisons")
+	assert.Empty(t, byLine[11], "reversed comparison operators")
+	assert.Empty(t, byLine[12], "a tuple on the next line is not a call")
+}
+
 // Swift's member-call branch was gated to factory chains on the belief that
 // the bare-identifier pattern covered ordinary obj.method(). It does not:
 // that pattern needs a simple_identifier as a DIRECT child of the call, and
