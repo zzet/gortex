@@ -54,6 +54,45 @@ func TestInstallPermissionsMigratesWildcardButPreservesCustomPolicy(t *testing.T
 	})
 }
 
+// TestInstallPermissionsLeavesMalformedPermissions: a permissions value that
+// is not an object, or an allow that is not a list, panicked the merge. The
+// file is left as it is and the error names it; null is an absent value, as
+// it is for the whole file.
+func TestInstallPermissionsLeavesMalformedPermissions(t *testing.T) {
+	for _, before := range []string{`{"permissions":"x"}`, `{"permissions":["x"]}`,
+		`{"permissions":{"allow":"x"}}`, `{"permissions":{"allow":{"x":true}}}`} {
+		t.Run(before, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "settings.json")
+			if err := os.WriteFile(path, []byte(before), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for _, dryRun := range []bool{true, false} {
+				if _, err := installPermissions(io.Discard, path, userMCPToolPrefix, agents.ApplyOpts{DryRun: dryRun}); err == nil || !strings.Contains(err.Error(), path) {
+					t.Errorf("dry run %v: error = %v, want one naming %s", dryRun, err, path)
+				}
+			}
+			if after, _ := os.ReadFile(path); string(after) != before {
+				t.Errorf("%s was rewritten to %s", path, after)
+			}
+		})
+	}
+	for _, before := range []string{`{"permissions":null}`, `{"permissions":{"allow":null}}`} {
+		t.Run(before, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "settings.json")
+			if err := os.WriteFile(path, []byte(before), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := installPermissions(io.Discard, path, userMCPToolPrefix, agents.ApplyOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			body, _ := os.ReadFile(path)
+			if !strings.Contains(string(body), userMCPToolPrefix+"read") {
+				t.Errorf("the rule was not merged into %s: %s", path, body)
+			}
+		})
+	}
+}
+
 // TestClaudeCodeProjectModeCreatesCanonicalArtifacts is the
 // acceptance test for the most important adapter. It asserts that
 // a fresh project gets:
@@ -1420,10 +1459,12 @@ func TestInitTeamUsesMarketplaceAlias(t *testing.T) {
 
 // TestInitTeamLeavesUnmergeableSettings: --team stops before writing anything
 // when the shared settings are not a JSON object, or one of the two sections
-// is not, instead of replacing what it cannot merge into.
+// is not, instead of replacing what it cannot merge into. It stops the same
+// way when the permissions the run adds its rule to later cannot take it.
 func TestInitTeamLeavesUnmergeableSettings(t *testing.T) {
 	for _, before := range []string{`{"permissions":`, `{"model": "opus",}`, `[]`, `"text"`,
-		`{"enabledPlugins":["gortex@gortex"]}`, `{"extraKnownMarketplaces":"gortex"}`} {
+		`{"enabledPlugins":["gortex@gortex"]}`, `{"extraKnownMarketplaces":"gortex"}`,
+		`{"permissions":"x"}`, `{"permissions":{"allow":"x"}}`} {
 		t.Run(before, func(t *testing.T) {
 			env := teamTestEnv(t)
 			settings := filepath.Join(env.Root, ".claude", "settings.json")
@@ -1446,24 +1487,30 @@ func TestInitTeamLeavesUnmergeableSettings(t *testing.T) {
 	}
 }
 
-// TestInitTeamDryRunMatchesRun: a dry run writes nothing and reports the
-// .mcp.json the real run leaves to the plugin as skipped. When the plugin
-// stays off, in the project's local settings or because the shared settings
-// keep it off, the dry run plans the full setup the run writes.
+// TestInitTeamDryRunMatchesRun: a dry run writes nothing and plans what the
+// run then does. What --team commits follows the shared settings alone: with
+// the plugin on there, .mcp.json is left to it and the permission rule names
+// its tools, and with the plugin kept off there the run writes both for the
+// MCP server. The runner's local and user settings decide only the local
+// hooks, whether they turn the plugin off or turn one on.
 func TestInitTeamDryRunMatchesRun(t *testing.T) {
 	const off = `{"enabledPlugins":{"gortex@gortex":false}}`
 	for _, tc := range []struct {
-		name, project, local string
-		team, mcp            agents.ActionKind
+		name, user, project, local string
+		team, mcp                  agents.ActionKind
+		hooks                      bool
 	}{
 		{name: "plugin on", team: agents.ActionWouldCreate, mcp: agents.ActionSkip},
-		{name: "off in local settings", local: off, team: agents.ActionWouldCreate, mcp: agents.ActionWouldCreate},
-		{name: "kept off in shared settings", project: off, team: agents.ActionSkip, mcp: agents.ActionWouldCreate},
+		{name: "off in local settings", local: off, team: agents.ActionWouldCreate, mcp: agents.ActionSkip, hooks: true},
+		{name: "kept off in shared settings", project: off, team: agents.ActionSkip, mcp: agents.ActionWouldCreate, hooks: true},
+		{name: "kept off in shared settings, on in local settings", project: off, local: gortexPluginOn, team: agents.ActionSkip, mcp: agents.ActionWouldCreate},
+		{name: "kept off in shared settings, another on in user settings", user: `{"enabledPlugins":{"gortex@acme":true}}`, project: off, team: agents.ActionSkip, mcp: agents.ActionWouldCreate},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := teamTestEnv(t)
-			writeTestSettings(t, env, "", tc.project, tc.local)
+			writeTestSettings(t, env, tc.user, tc.project, tc.local)
 			settings := filepath.Join(env.Root, ".claude", "settings.json")
+			local := filepath.Join(env.Root, ".claude", "settings.local.json")
 			mcp := filepath.Join(env.Root, ".mcp.json")
 
 			res, err := New().Apply(env, agents.ApplyOpts{DryRun: true})
@@ -1488,12 +1535,31 @@ func TestInitTeamDryRunMatchesRun(t *testing.T) {
 				t.Errorf("dry run plans %s for settings.json and %s for .mcp.json, want %s and %s",
 					planned[settings], planned[mcp], tc.team, tc.mcp)
 			}
+			if _, hooks := planned[local]; hooks != tc.hooks {
+				t.Errorf("dry run plans hooks in %s: %v, want %v", local, hooks, tc.hooks)
+			}
 
 			if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
 				t.Fatalf("apply: %v", err)
 			}
 			if _, err := os.Stat(mcp); (err == nil) != (tc.mcp == agents.ActionWouldCreate) {
 				t.Errorf("the dry run planned %s for .mcp.json, but the run disagreed: %v", tc.mcp, err)
+			}
+			prefix := userMCPToolPrefix
+			if tc.mcp == agents.ActionSkip {
+				prefix = pluginMCPToolPrefix
+			}
+			allow := allowedPermissions(t, settings)
+			if len(allow) != len(agents.CompactMCPAutoApproveTools()) {
+				t.Errorf("%s allows %v, want one rule per read-only tool", settings, allow)
+			}
+			for _, rule := range allow {
+				if !strings.HasPrefix(rule, prefix) {
+					t.Errorf("%s allows %q, want the %s tool names the shared settings call for", settings, rule, prefix)
+				}
+			}
+			if hooks := hasGortexHooks(t, local); hooks != tc.hooks {
+				t.Errorf("hooks in %s: %v, want %v", local, hooks, tc.hooks)
 			}
 		})
 	}

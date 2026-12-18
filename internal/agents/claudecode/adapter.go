@@ -142,9 +142,15 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 
 	// --team enables the plugin in the project's shared settings first, so
 	// the rest of this run already leaves the plugin's parts to it (#971).
+	sharedSettings := filepath.Join(env.Root, ".claude", "settings.json")
 	teamPending := false
 	if env.TeamPlugin {
-		teamAction, notes, err := enableTeamPlugin(w, filepath.Join(env.Root, ".claude", "settings.json"), opts)
+		// The permission rule goes into the same file later in this run, so
+		// stop before the team entries are written when it cannot be added.
+		if _, _, err := permissionsAllow(readSettings(sharedSettings), sharedSettings); err != nil {
+			return res, fmt.Errorf("--team: %w", err)
+		}
+		teamAction, notes, err := enableTeamPlugin(w, sharedSettings, opts)
 		if err != nil {
 			return res, err
 		}
@@ -166,8 +172,23 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 			plugin = teamPluginID
 		}
 	}
+	// --team sets the repository up for everyone who clones it, so what it
+	// commits, .mcp.json and the permission rule in the shared settings,
+	// follows the shared settings alone. The runner's local and user settings
+	// decide only the local hooks.
+	sharedPlugin := plugin
+	if env.TeamPlugin {
+		sharedPlugin = gortexPluginEnabledIn(sharedSettings)
+		if sharedPlugin == "" && teamPending {
+			sharedPlugin = teamPluginID
+		}
+	}
 	if plugin != "" {
-		logf(w, "[gortex init] the %s Claude Code plugin is enabled; leaving the MCP server and hooks to it", plugin)
+		left := "the MCP server and hooks"
+		if sharedPlugin == "" {
+			left = "the hooks"
+		}
+		logf(w, "[gortex init] the %s Claude Code plugin is enabled; leaving %s to it", plugin, left)
 		env.InstallHooks = false
 		res.Warnings = append(res.Warnings, pluginDuplicatesWarnings(env.Home, env.Root)...)
 	}
@@ -182,8 +203,8 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	// --force. (A pre-existing .mcp.json is left in place — we never
 	// delete it — but we warn so the user can resolve the duplication.)
 	mcpPath := filepath.Join(env.Root, ".mcp.json")
-	if plugin != "" {
-		res.Files = append(res.Files, agents.FileAction{Path: mcpPath, Action: agents.ActionSkip, Reason: "provided by the " + plugin + " plugin"})
+	if sharedPlugin != "" {
+		res.Files = append(res.Files, agents.FileAction{Path: mcpPath, Action: agents.ActionSkip, Reason: "provided by the " + sharedPlugin + " plugin"})
 	} else if !opts.Force && env.Home != "" && userScopeGortexRegistered(env.Home) && !pathExists(mcpPath) {
 		logWarn(w, "gortex is already registered at user scope (%s); skipping project .mcp.json to avoid a Claude Code \"conflicting scopes\" warning. Re-run with --force to write it anyway (e.g. for teammates without a global install).", userClaudeJSONPath(env.Home))
 		res.Files = append(res.Files, agents.FileAction{Path: mcpPath, Action: agents.ActionSkip, Reason: "gortex already registered at user scope"})
@@ -199,7 +220,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	}
 
 	// 2. MCP permissions in .claude/settings.json — merge, not create.
-	permAction, err := installPermissions(w, filepath.Join(env.Root, ".claude", "settings.json"), mcpToolPrefix(plugin), opts)
+	permAction, err := installPermissions(w, sharedSettings, mcpToolPrefix(sharedPlugin), opts)
 	if err != nil {
 		logWarn(w, "could not install permissions: %v", err)
 	}
@@ -722,6 +743,12 @@ func enabledGortexPlugin(home, projectRoot string) string {
 	if home != "" {
 		paths = append(paths, userSettingsPath(home))
 	}
+	return gortexPluginEnabledIn(paths...)
+}
+
+// gortexPluginEnabledIn is enabledGortexPlugin for the settings files at
+// paths, listed in Claude Code's order of precedence.
+func gortexPluginEnabledIn(paths ...string) string {
 	enabled := map[string]bool{}
 	for _, path := range paths {
 		plugins, _ := readSettings(path)["enabledPlugins"].(map[string]any)
@@ -981,20 +1008,33 @@ func hasProjectAgentsImport(content string) bool {
 	return false
 }
 
+// permissionsAllow returns the permissions object of settings and its allow
+// list, each nil when absent or null, or an error when either is of another
+// type.
+func permissionsAllow(settings map[string]any, settingsPath string) (perms map[string]any, allow []any, err error) {
+	perms, _ = settings["permissions"].(map[string]any)
+	allow, _ = perms["allow"].([]any)
+	if (perms == nil && settings["permissions"] != nil) || (allow == nil && perms["allow"] != nil) {
+		return nil, nil, fmt.Errorf("permissions in %s is not an object, or its allow is not a list; the file was left unchanged, fix it and run again", settingsPath)
+	}
+	return perms, allow, nil
+}
+
 // installPermissions merges an {"permissions": {"allow":
 // ["mcp__gortex__*"]}} stanza into settings.json, with toolPrefix naming
 // the tools. Preserves any user-added entries; short-circuits when a
-// gortex rule is already present.
+// gortex rule is already present. Settings whose permissions the rule cannot
+// be merged into are left unchanged and returned as an error.
 func installPermissions(w io.Writer, settingsPath, toolPrefix string, opts agents.ApplyOpts) (agents.FileAction, error) {
 	return agents.MergeJSON(w, settingsPath, func(settings map[string]any, _ bool) (bool, error) {
-		if _, ok := settings["permissions"]; !ok {
-			settings["permissions"] = make(map[string]any)
+		perms, allow, err := permissionsAllow(settings, settingsPath)
+		if err != nil {
+			return false, err
 		}
-		perms := settings["permissions"].(map[string]any)
-		if _, ok := perms["allow"]; !ok {
-			perms["allow"] = []any{}
+		if perms == nil {
+			perms = make(map[string]any)
+			settings["permissions"] = perms
 		}
-		allow := perms["allow"].([]any)
 		hasGortexRule := false
 		hasPreCompactWildcard := false
 		for _, entry := range allow {
