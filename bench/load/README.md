@@ -970,8 +970,26 @@ cumulative unstaged diff, not which edit introduced it. Source and diff review
 must show the entire updated declaration, even in a capped diff. A partial risk
 walk (`review.diff_context` with `complete: false`) does not invalidate it.
 
-First-response accuracy counts only the first try of each logical step. A
-checkout still routing or a route moved before admission permits resending
+When the checkout advances during a graph read, the reply can name the right
+worktree but still be inexact. For editing context, impact, change detection,
+affected tests and diff review, the loop polls within the original deadline
+when both the envelope and body mark that checkout pending with
+`view_building`. On these five steps, `source_state: pending` alone does not
+trigger a poll. The loop checks graph status and answer freshness instead.
+After a pending graph reply or publication refusal, recovery requires exact
+evidence in both records and a correct answer. If either record supplies a
+checkout incarnation, both must agree. The first observed incarnation must
+match on recovery; generations may advance. This never authorizes another edit.
+
+This changes when the loop uses native fallback and thus which later requests
+it makes. Compare product builds with the **same agent-loop harness revision**;
+do not pool or directly compare scores across this change.
+
+First-response accuracy counts only the first try of each logical step.
+An otherwise correct first reply scores `wrong_view` if only one record
+supplies `checkout_incarnation` or the two values disagree.
+
+A checkout still routing or a route moved before admission permits resending
 the same edit. Dispatcher busy replies permit resending a read or edit only
 with explicit non-delivery. Resends use bounded backoff within the original
 `--deadline`; an edit stops if another attempt as slow as the refusal plus

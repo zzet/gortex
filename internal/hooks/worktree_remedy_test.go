@@ -217,7 +217,7 @@ func TestNativeReadSummaryPreservesLeadingSpace(t *testing.T) {
 
 			args := map[string]any{"file_path": tc.path}
 			probes := 0
-			pre := enrichWithProbe(HookInput{ToolName: "Read", CWD: root, ToolInput: args}, 0, func(cwd, path string) fileIndexStatus {
+			pre := ModeDeny.enrichWithProbe(HookInput{ToolName: "Read", CWD: root, ToolInput: args}, 0, func(cwd, path string) fileIndexStatus {
 				probes++
 				if cwd != root || path != tc.path {
 					t.Errorf("coverage key = (%q, %q), want (%q, %q)", cwd, path, root, tc.path)
@@ -414,7 +414,7 @@ func TestExternalLinkedWorktreeHookPosture(t *testing.T) {
 				}
 			}
 			advisory := applyMode(tc.call, false, ModeEnrich, result)
-			if advisory.deny || !strings.Contains(advisory.context, worktreeViewSelector(f.target)) {
+			if advisory.deny || strings.Contains(advisory.context, "BLOCKED") || !strings.Contains(advisory.context, worktreeViewSelector(f.target)) {
 				t.Fatalf("enrich posture did not advise using the linked checkout's view: %#v", advisory)
 			}
 		})
@@ -428,6 +428,10 @@ func TestExternalLinkedWorktreeHookPosture(t *testing.T) {
 		}
 		if !result.deny || !strings.Contains(result.reason, worktreeViewSelector(f.target)) {
 			t.Fatalf("symbol fallback did not deny with the linked checkout's view: %#v", result)
+		}
+		advice := applyMode(HookInput{ToolName: "Grep"}, false, ModeEnrich, result)
+		if advice.deny || strings.Contains(advice.context, "BLOCKED") || !strings.Contains(advice.context, worktreeViewSelector(f.target)) || !strings.Contains(advice.context, "Target — a.go:2") {
+			t.Fatalf("symbol advice lost the hit or its worktree view: %#v", advice)
 		}
 	})
 	t.Run("read-only checkout", func(t *testing.T) {

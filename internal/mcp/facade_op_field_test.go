@@ -18,6 +18,7 @@ func TestFacadeRefusesTopLevelOpField(t *testing.T) {
 	// operation that does slip through away from GitHub and the real home.
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GORTEX_USE_GH_AUTH", "")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)

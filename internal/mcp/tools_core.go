@@ -1356,6 +1356,7 @@ func (s *Server) registerCoreTools() {
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — restricts results to that scope's repositories. Ignored when an explicit repo / project / ref is also given.")),
 			mcp.WithString("min_tier", mcp.Description(minTierParamDescription)),
 			mcp.WithBoolean("include_speculative", mcp.Description(includeSpeculativeParamDescription)),
+			withCompactParam(),
 		),
 		s.handleFindImplementations,
 	)
@@ -1374,6 +1375,7 @@ func (s *Server) registerCoreTools() {
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — restricts results to that scope's repositories. Ignored when an explicit repo / project / ref is also given.")),
 			mcp.WithString("min_tier", mcp.Description(minTierParamDescription)),
 			mcp.WithBoolean("include_speculative", mcp.Description(includeSpeculativeParamDescription)),
+			withCompactParam(),
 		),
 		s.handleFindOverrides,
 	)
@@ -1394,6 +1396,7 @@ func (s *Server) registerCoreTools() {
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — restricts results to that scope's repositories. Ignored when an explicit repo / project / ref is also given.")),
 			mcp.WithString("min_tier", mcp.Description(minTierParamDescription)),
 			mcp.WithBoolean("include_speculative", mcp.Description(includeSpeculativeParamDescription)),
+			withCompactParam(),
 		),
 		s.handleGetClassHierarchy,
 	)

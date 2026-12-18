@@ -352,9 +352,21 @@ Detect a working-tree change independently of how it was applied:
 ```json
 {
   "operation": "detect",
-  "source": {"base": "HEAD"}
+  "target": {"file": "internal/mcp/server.go"},
+  "source": {"scope": "all"}
 }
 ```
+
+Omit `target` to inspect the whole diff. With `target.file`, only the named
+file seeds symbol and impact analysis. Use a repository-relative path, a
+repository-prefixed path or an absolute path inside the selected checkout.
+Either name of a Git rename selects the pair. `target_file` echoes the
+repository-relative selection, even when no change was observed for that
+file. Empty file lists do not imply a clean checkout.
+
+`unstaged` (default) and `all` include non-ignored untracked files. `staged`
+and `compare` only include tracked changes; use `options.base_ref` for the
+comparison base (default `main`) and `options.repo` to select a repository.
 
 Ask for the impact of one known symbol with the same selector shape used by
 `read` and `relations`:
@@ -369,6 +381,12 @@ Ask for the impact of one known symbol with the same selector shape used by
 `target.symbols` is the batch form. `change` translates both forms to the
 captured impact handler's identifier list; callers do not need to know its
 legacy `options.ids` spelling.
+
+`impact`, `guards`, and `tests` also accept `target.file` in place of symbol
+IDs. These operations use the file's indexed definitions, not only the
+changed lines. A file without indexed symbols returns `file_not_indexed`;
+it never falls back to the whole diff. For only the changed definitions,
+pass the symbol IDs returned by `detect`.
 
 The `change` facade applies equally to mutations made through `edit`, `refactor`, `apply_patch`, an IDE, or another tool. After mutation, run `detect` and use its symbol IDs with `tests`, `guards`, and `contract`. Run `verify` before a signature mutation with the proposed signature. Use `capabilities` when an exact operation schema is needed.
 

@@ -440,7 +440,7 @@ func TestEncodeContractsCheck_EmitsThreeSections(t *testing.T) {
 		OrphanProviders: []contracts.Contract{orphanProv},
 		OrphanConsumers: []contracts.Contract{orphanCons},
 	}
-	payload, err := encodeContractsCheck(result)
+	payload, err := encodeContractsCheck(result, 1, 2)
 	require.NoError(t, err)
 
 	dec := wire.NewDecoder(strings.NewReader(string(payload)))
@@ -460,6 +460,7 @@ func TestEncodeContractsCheck_EmitsThreeSections(t *testing.T) {
 	h2, err := dec.NextSection()
 	require.NoError(t, err)
 	require.Equal(t, "contracts.check.orphan_providers", h2.Tool)
+	require.Equal(t, "1", h2.Meta["ignored"])
 	orphans, err := dec.All()
 	require.NoError(t, err)
 	require.Len(t, orphans, 1)
@@ -469,6 +470,7 @@ func TestEncodeContractsCheck_EmitsThreeSections(t *testing.T) {
 	h3, err := dec.NextSection()
 	require.NoError(t, err)
 	require.Equal(t, "contracts.check.orphan_consumers", h3.Tool)
+	require.Equal(t, "2", h3.Meta["ignored"])
 	cons, err := dec.All()
 	require.NoError(t, err)
 	require.Len(t, cons, 1)
