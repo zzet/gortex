@@ -327,7 +327,7 @@ jobs:
         with:
           version: v2.14.0
           args: --timeout=15m
-          # The action saves in its post-job step, after the remaining checks.
+          # Let PRs restore the lint cache without saving a PR-scoped entry on a miss.
           skip-save-cache: ${{ env.CI_CACHE_WRITE != 'true' || job.status != 'success' }}
 
       # Formatting is checked on new code only, so files that are already
