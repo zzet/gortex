@@ -2,6 +2,7 @@ package secretredact
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -287,6 +288,113 @@ func TestURLPasswordsStrict(t *testing.T) {
 	// The broad config-file form keeps its reach.
 	if _, hits := URLPasswords("http://host:8080/x@y"); hits != 1 {
 		t.Error("config-file pattern must stay broad")
+	}
+}
+
+// TestValuePatternGuardsParity checks that every cheap literal guard is a
+// necessary condition for its regex: guarded and unguarded redaction must
+// produce identical output and hit counts on matches, benign text and mixed
+// case forms. The regex, keep predicate and replacement stay authoritative.
+func TestValuePatternGuardsParity(t *testing.T) {
+	samples := []string{
+		"",
+		"package main\nfunc helper() { println(\"ordinary source\") }\n",
+		"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n",
+		"-----BEGIN PGP PRIVATE KEY BLOCK-----\nhQEMA\n-----END PGP PRIVATE KEY BLOCK-----\n",
+		"aws = AKIA2E0A8F3B244C9986 and docs AKIAIOSFODNN7EXAMPLE\n",
+		"token := \"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"\ngho_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n",
+		"pat = github_pat_11ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUV\n",
+		"gitlab = glpat-abcdefghijklmnopqrstuvwx\n",
+		"openai = sk-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789\nproject = sk-proj-abcdefghijklmnopqrstuvwxyz\n",
+		"css = .sk-cube-grid { }\n",
+		"stripe = sk_live_abcdefghijklmnopqrst\nrestricted = rk_live_abcdefghijklmnopqrst\n",
+		"slack = xoxb-1234567890-abcdefghij\nwebhook = https://hooks.slack.com/services/T12345678/B12345678/abcdef123456\n",
+		"npm = npm_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij\n",
+		"sendgrid = SG.abcdefghijklmnop.abcdefghijklmnop\n",
+		"Authorization: bEaReR abcdef0123456789\n",
+		"authorization: bAsIc dXNlcjpwYXNzd29yZA==\n",
+		"jwt = eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U\n",
+		"google = AIzaSyA-1234567890abcdefghijklmnopqrstu\n",
+		"plain bearer prose and the basic idea, no credentials\n",
+		"mixed: GHP_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 GH_PAT_lowercase\n",
+	}
+	unguard := func(patterns []valuePattern) []valuePattern {
+		out := make([]valuePattern, len(patterns))
+		for i, p := range patterns {
+			p.guard = nil
+			out[i] = p
+		}
+		return out
+	}
+	for name, patterns := range map[string][]valuePattern{
+		"source": sourceValuePatterns,
+		"config": configValuePatterns,
+	} {
+		plain := unguard(patterns)
+		for _, sample := range samples {
+			wantText, wantHits := applyValuePatterns(sample, plain)
+			gotText, gotHits := applyValuePatterns(sample, patterns)
+			if gotText != wantText || gotHits != wantHits {
+				t.Errorf("%s guard changed redaction for %q:\n got %d %q\nwant %d %q",
+					name, sample, gotHits, gotText, wantHits, wantText)
+			}
+			for i := range patterns {
+				singlePlain := []valuePattern{plain[i]}
+				singleGuarded := []valuePattern{patterns[i]}
+				wp, wh := applyValuePatterns(sample, singlePlain)
+				gp, gh := applyValuePatterns(sample, singleGuarded)
+				if gp != wp || gh != wh {
+					t.Errorf("%s pattern %d guard changed redaction for %q: got %d %q, want %d %q",
+						name, i, sample, gh, gp, wh, wp)
+				}
+			}
+		}
+	}
+}
+
+// TestURLPasswordGuardsParity keeps the :// and @ guards necessary for both
+// URL matchers, including bodies that contain one token but not the other.
+func TestURLPasswordGuardsParity(t *testing.T) {
+	samples := []string{
+		"plain prose with no URL",
+		"mailto:user@example.com",
+		"https://example.com/path",
+		"http://host:8080/x@y",
+		"see https://github.com/zzet/gortex",
+		"postgres://app:S3cr3tPw@db:5432/app",
+		"redis://:hunter2@cache:6379",
+		"https://bot:xy@git.example.com/r.git",
+		"postgres://u:p@ss@word@db/x",
+		"amqp://u:pw1234@münchen.example/x",
+		"http://host:8080/x@y and https://example.com:8443/docs",
+	}
+	unguarded := func(body string, re *regexp.Regexp) (string, int) {
+		hits := 0
+		out := re.ReplaceAllStringFunc(body, func(m string) string {
+			sub := re.FindStringSubmatch(m)
+			if len(sub) < 3 || sub[2] == Placeholder || LooksLikePlaceholder(sub[2]) {
+				return m
+			}
+			hits++
+			return sub[1] + Placeholder + m[len(sub[1])+len(sub[2]):]
+		})
+		return out, hits
+	}
+	for _, sample := range samples {
+		for name, tc := range map[string]struct {
+			re  *regexp.Regexp
+			got func(string) (string, int)
+		}{
+			"broad":  {urlCredentialPattern, URLPasswords},
+			"strict": {urlCredentialStrictPattern, URLPasswordsStrict},
+		} {
+			wantText, wantHits := unguarded(sample, tc.re)
+			gotText, gotHits := tc.got(sample)
+			if gotText != wantText || gotHits != wantHits {
+				t.Errorf("%s guard changed redaction for %q: got %d %q, want %d %q",
+					name, sample, gotHits, gotText, wantHits, wantText)
+			}
+		}
 	}
 }
 
