@@ -668,6 +668,9 @@ func TestSelectionMainManualOverridesDependabotAndExplicitEmpty(t *testing.T) {
 		if err != nil || m.Mode != "full" || m.Deep != deep || !m.MacOS.Selected || len(m.Matrix.Include) != want {
 			t.Fatalf("override %+v: %+v %v", event, m, err)
 		}
+		if (m.Benchmark.Action == "run") != (event.Name == "pull_request") || !m.ValidBenchmark() {
+			t.Fatalf("%s: unexpected benchmark decision %+v", event.Name, m.Benchmark)
+		}
 	}
 	f.base = head
 	m, err := f.planner.Plan(t.Context(), f.pullRequestEvent(head))
@@ -675,7 +678,7 @@ func TestSelectionMainManualOverridesDependabotAndExplicitEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireAffected(t, m)
-	if !m.EmptyOK || len(m.Matrix.Include) != 0 || m.MacOS.Selected {
+	if !m.EmptyOK || len(m.Matrix.Include) != 0 || m.MacOS.Selected || m.Benchmark.Action != "run" {
 		t.Fatal(m)
 	}
 }
