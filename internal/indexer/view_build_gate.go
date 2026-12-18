@@ -307,14 +307,15 @@ func (g *ViewBuildGate) Acquire(ctx context.Context, priority ViewBuildPriority)
 }
 
 // AcquirePromotable is Acquire with a coalesced demand signal. A signal promotes
-// a queued background waiter to the interactive tail. Once promoted, it asks a
-// background holder that armed a yield (NoteYieldable) to give the lane up at
-// its next safe point; it never interrupts a holder that armed none, withdrew
-// it, or has spent its yields. If the interactive queue is full, the waiter
-// retains its background place and promotion is retried as capacity becomes
-// available.
-// Demand is consumed under the gate mutex before admission decisions; queue
-// statistics may still classify it as background until that scheduling point.
+// a queued background waiter to the interactive tail and, once consumed by
+// PromoteDemanded or the next scheduling point, asks a background holder that
+// armed a yield (NoteYieldable) to give the lane up at its next safe point; it
+// never interrupts a holder that armed none, withdrew it, or has spent its
+// yields. If the interactive queue is full, the waiter retains its background
+// place and promotion is retried as capacity becomes available.
+// Demand is consumed under the gate mutex when PromoteDemanded runs or before
+// admission decisions; without PromoteDemanded, queue statistics may still
+// classify it as background until that scheduling point.
 // The caller owns demand; a buffered channel of capacity one coalesces signals.
 func (g *ViewBuildGate) AcquirePromotable(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}) (func(), error) {
 	return g.AcquireRanked(ctx, priority, demand, nil)
@@ -510,6 +511,23 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 	}
 }
 
+// PromoteDemanded applies demand that arrived while its waiter was already
+// queued. A background waiter's demand channel is otherwise read only when the
+// lane changes hands (grantNextLocked), so a selected checkout's queued build
+// would stay in the background queue, and the background build holding the
+// lane would not be asked to yield, until that holder finished on its own.
+// Here a waiter whose demand is ready joins the interactive queue at once, and
+// an armed background holder is asked to yield (NoteYieldable). The demand
+// channels are read under g.mu, as grantNextLocked reads them.
+func (g *ViewBuildGate) PromoteDemanded() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.grantNextLocked()
+	g.mu.Unlock()
+}
+
 func (g *ViewBuildGate) releaseFunc() func() {
 	var once sync.Once
 	return func() { once.Do(g.release) }
@@ -550,6 +568,22 @@ func (g *ViewBuildGate) NoteHolder(holder ViewBuildLaneHolder) func() {
 		}
 		g.mu.Unlock()
 	}
+}
+
+// ActivePriority reports the priority the current lane holder was granted at,
+// or ViewBuildBackground when the gate is nil or idle. A caller that holds the
+// lane can check it right after Acquire* returns to see whether a background
+// wait was promoted to interactive by demand before grant.
+func (g *ViewBuildGate) ActivePriority() ViewBuildPriority {
+	if g == nil {
+		return ViewBuildBackground
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.active {
+		return ViewBuildBackground
+	}
+	return g.activePriority
 }
 
 // NoteYieldable arms cooperative preemption for the background build holding

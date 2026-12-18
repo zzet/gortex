@@ -793,9 +793,9 @@ type CheckoutCoordinator struct {
 	cycleSampleHook func(context.Context) error
 
 	// laneYields is how many background cycles in a row gave the build lane
-	// up to an interactive build (ViewBuildGate.NoteYieldable). A cycle that
-	// runs to an outcome resets it; past maxViewBuildYields the gate arms
-	// nothing and the background work runs to completion. Guarded by mu.
+	// up to an interactive build (ViewBuildGate.NoteYieldable). Checkout cycles
+	// always arm with count 0 (so maxViewBuildYields does not stop yielding);
+	// a cycle that runs to an outcome resets this counter. Guarded by mu.
 	laneYields int
 
 	// selectionDemand promotes a queued build independently of the debounce
@@ -854,9 +854,15 @@ func (c *CheckoutCoordinator) selectionRequests() chan struct{} {
 	return c.selectionDemand
 }
 
-// PrioritizeSelection promotes queued work without cancelling an active build
-// or resetting the quiet window. A repeated request contributes at most one
-// buffered demand token; it does not schedule another reconcile cycle.
+// PrioritizeSelection promotes this checkout's queued work without cancelling
+// its own active build or resetting the quiet window. A repeated request
+// contributes at most one buffered demand token; it does not schedule another
+// reconcile cycle.
+//
+// A cycle of this checkout already queued for the lane is promoted now, not
+// when the lane next changes hands, and a yieldable background build holding
+// the lane is asked to give it up at its next safe point
+// (ViewBuildGate.PromoteDemanded).
 func (c *CheckoutCoordinator) PrioritizeSelection() {
 	if c == nil {
 		return
@@ -869,6 +875,7 @@ func (c *CheckoutCoordinator) PrioritizeSelection() {
 	case c.selectionRequests() <- struct{}{}:
 	default:
 	}
+	c.gate.PromoteDemanded()
 }
 
 // retainedCommitLayer is one commit generation kept for re-routing, keyed by
@@ -1713,6 +1720,16 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 		return
 	}
 	defer func() { release() }()
+	// A background wait may have been promoted to interactive on the gate
+	// before it was granted (PrioritizeSelection / PromoteDemanded). Carry
+	// that granted priority into lane ownership so a promoted selection keeps
+	// the lane through flip() and prewarmRoute() instead of detaching back to
+	// background priority with its one-shot selection token already drained.
+	lanePriority := priority
+	if c.gate.ActivePriority() == ViewBuildInteractive {
+		lanePriority = ViewBuildInteractive
+		earlyImport = false
+	}
 	admission := cycleAdmission{
 		Preflight: preflightDone.Sub(preflightStarted),
 		CycleLock: laneQueued.Sub(preflightDone),
@@ -1738,10 +1755,10 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	// reports a change to a path it reads (checkout_motion.go), up to the
 	// same commit point.
 	var treeMove *backgroundLaneYield
-	if priority == ViewBuildBackground && c.importAdmissionBarrier != nil {
+	if lanePriority == ViewBuildBackground && c.importAdmissionBarrier != nil {
 		c.importAdmissionBarrier(ctx)
 	}
-	if priority == ViewBuildBackground {
+	if lanePriority == ViewBuildBackground {
 		// Always armed: a background cycle gives the lane up to every
 		// interactive build, however often it has yielded. Its work is
 		// bounded so it still completes between edits (a large working tree
@@ -1756,11 +1773,13 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 			ctx, laneYield = armBackgroundLaneYield(ctx, c.gate, 0)
 		}
 		defer laneYield.close()
-		ctx = context.WithValue(ctx, importBuildLaneKey{}, &importBuildLane{
+		var importLane *importBuildLane
+		importLane = &importBuildLane{
 			detach: func() bool {
 				if !laneYield.commit() {
 					return false
 				}
+				importLane.promoted = false
 				release()
 				release = func() {}
 				return true
@@ -1773,6 +1792,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 					}
 					return ctx, err
 				}
+				importLane.promoted = c.gate.ActivePriority() == ViewBuildInteractive
 				withdraw := c.gate.NoteHolder(ViewBuildLaneHolder{
 					Kind: "checkout_import_publication", CheckoutID: c.checkoutID,
 					Priority: viewBuildPriorityLabel(ViewBuildBackground), Root: c.root, Reason: reason,
@@ -1786,7 +1806,10 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 				return err
 			},
 			gate: c.gate,
-		})
+		}
+		ctx = context.WithValue(ctx, importBuildLaneKey{}, importLane)
+	}
+	if priority == ViewBuildBackground {
 		ctx, treeMove = c.armTreeMoveAbort(ctx, cycleStarted)
 		defer c.disarmTreeMoveAbort(treeMove)
 	}
@@ -4223,7 +4246,7 @@ func (c *CheckoutCoordinator) flip(
 	// Warming an already sealed generation is read-only and may outlast an
 	// interactive request. An import retains its checkout/preparation ownership
 	// but gives back the physical lane until the guarded route mutation below.
-	if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane != nil {
+	if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane != nil && !lane.promoted {
 		if c.leases != nil {
 			pin := c.leases.Acquire(generationID)
 			defer pin.Release()
