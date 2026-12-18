@@ -215,11 +215,54 @@ var additionalExtractorLangs = map[string][]string{
 	".h": {"cpp", "objc"},
 }
 
+// trackedExtractorLangs holds the languages extractorSaltExtLang maps to,
+// which are the languages that carry an extractor version.
+var trackedExtractorLangs = func() map[string]bool {
+	out := make(map[string]bool, len(extractorSaltExtLang))
+	for _, lang := range extractorSaltExtLang {
+		out[lang] = true
+	}
+	return out
+}()
+
+// transformedExtractorLang returns the version-tracked language a transform
+// rule's as_language re-types rel to, or "" when rel keeps its own language.
+// It follows effectiveLanguage's order: a path the registry recognizes keeps
+// its native language, so only an unrecognized one is re-typed. Without this,
+// a bump of that language would restage the native files and leave the
+// re-typed ones on the old extraction (#2526).
+func (idx *Indexer) transformedExtractorLang(rel string) string {
+	if idx == nil || idx.transforms == nil {
+		return ""
+	}
+	if extractorSaltExtLang[extractorVersionExtension(rel)] != "" {
+		return ""
+	}
+	if idx.registry != nil {
+		if _, ok := idx.registry.DetectLanguage(rel); ok {
+			return ""
+		}
+	}
+	if lang := idx.transforms.languageFor(rel); trackedExtractorLangs[lang] {
+		return lang
+	}
+	return ""
+}
+
+// extractorLangsForPath returns the language whose extractor produced rel's
+// payload, plus any other a content probe may have picked instead.
+func (idx *Indexer) extractorLangsForPath(rel string) (primary string, others []string) {
+	if lang := idx.transformedExtractorLang(rel); lang != "" {
+		return lang, nil
+	}
+	ext := extractorVersionExtension(rel)
+	return extractorSaltExtLang[ext], additionalExtractorLangs[ext]
+}
+
 // StaleExtractorLangsForFile narrows the repository's stale extractors to
 // those that could have produced the payload stored for rel.
 func (idx *Indexer) StaleExtractorLangsForFile(rel, versions string) []string {
-	ext := extractorVersionExtension(rel)
-	primary := extractorSaltExtLang[ext]
+	primary, others := idx.extractorLangsForPath(rel)
 	if primary == "" {
 		return nil
 	}
@@ -227,7 +270,6 @@ func (idx *Indexer) StaleExtractorLangsForFile(rel, versions string) []string {
 	if len(stale) == 0 {
 		return nil
 	}
-	others := additionalExtractorLangs[ext]
 	canExtract := func(lang string) bool { return lang == primary || slices.Contains(others, lang) }
 	stale = slices.DeleteFunc(stale, func(lang string) bool { return !canExtract(lang) })
 	if len(stale) == 0 || len(others) == 0 {
@@ -254,14 +296,27 @@ func extractorVersionForLang(lang string) int {
 	return 1
 }
 
-// merkleSaltFor returns the Merkle leaf salt for a repo-relative path. Every
-// mapped source language carries the global post-extraction policy epoch; a
-// bumped language additionally carries its extractor version, and a file
-// several extractors may own carries each bumped one's. An unmapped extension
-// remains content-only and therefore has no salt.
+// merkleSaltFor returns the Merkle leaf salt for a repo-relative path whose
+// language comes from its extension. Every mapped source language carries the
+// global post-extraction policy epoch; a bumped language additionally carries
+// its extractor version, and a file several extractors may own carries each
+// bumped one's. An unmapped extension remains content-only and therefore has
+// no salt.
 func merkleSaltFor(rel string) string {
 	ext := extractorVersionExtension(rel)
-	lang := extractorSaltExtLang[ext]
+	return merkleSaltForLangs(extractorSaltExtLang[ext], additionalExtractorLangs[ext])
+}
+
+// merkleLeafSalt is merkleSaltFor for the language the indexer extracts rel
+// as, so a file a transform re-types carries that language's version.
+func (idx *Indexer) merkleLeafSalt(rel string) string {
+	if lang := idx.transformedExtractorLang(rel); lang != "" {
+		return merkleSaltForLangs(lang, nil)
+	}
+	return merkleSaltFor(rel)
+}
+
+func merkleSaltForLangs(lang string, others []string) string {
 	if lang == "" {
 		return ""
 	}
@@ -272,7 +327,7 @@ func merkleSaltFor(rel string) string {
 		}
 	}
 	addVersion(lang)
-	for _, other := range additionalExtractorLangs[ext] {
+	for _, other := range others {
 		addVersion(other)
 	}
 	return salt
@@ -353,6 +408,38 @@ func staleLangsBetween(stored, current map[string]int) []string {
 	return stale
 }
 
+// carryStaleExtractorVersions returns the versions a freshness write records
+// when the pass did not restage every stale language: the running binary's
+// snapshot, except that each language stale against storedJSON keeps its
+// stored version (or stays unrecorded), and so does a stale policy epoch. The
+// result is stale in exactly the languages storedJSON is. With no parseable
+// baseline nothing is stale, so the current snapshot is returned.
+func carryStaleExtractorVersions(storedJSON string) string {
+	current := extractorVersionsSnapshot()
+	var stored map[string]int
+	if s := strings.TrimSpace(storedJSON); s != "" {
+		if err := json.Unmarshal([]byte(s), &stored); err != nil {
+			stored = nil
+		}
+	}
+	if len(stored) > 0 {
+		for _, lang := range staleLangsBetween(stored, current) {
+			if v, ok := stored[lang]; ok {
+				current[lang] = v
+			} else {
+				delete(current, lang)
+			}
+		}
+		if v, ok := stored[postExtractionPolicySnapshotKey]; !ok {
+			delete(current, postExtractionPolicySnapshotKey)
+		} else if v != current[postExtractionPolicySnapshotKey] {
+			current[postExtractionPolicySnapshotKey] = v
+		}
+	}
+	encoded, _ := json.Marshal(current)
+	return string(encoded)
+}
+
 // restateLangsBetween returns the stale languages whose stored version is
 // below their extractorRestateVersions entry. A language the stored snapshot
 // never recorded carries the implicit baseline version 1.
@@ -424,15 +511,15 @@ func (idx *Indexer) extractorVersionStaleLangSets() (stale, restate map[string]s
 }
 
 // extractorLangStale reports whether rel may belong to a language in set.
-func extractorLangStale(set map[string]struct{}, rel string) bool {
+func (idx *Indexer) extractorLangStale(set map[string]struct{}, rel string) bool {
 	if len(set) == 0 {
 		return false
 	}
-	ext := extractorVersionExtension(rel)
-	if _, ok := set[extractorSaltExtLang[ext]]; ok {
+	primary, others := idx.extractorLangsForPath(rel)
+	if _, ok := set[primary]; ok {
 		return true
 	}
-	for _, lang := range additionalExtractorLangs[ext] {
+	for _, lang := range others {
 		if _, ok := set[lang]; ok {
 			return true
 		}
