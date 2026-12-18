@@ -282,7 +282,9 @@ func bindGoModuleEdge(e *graph.Edge, match *graph.Node, proven bool, callerRepo,
 	switch {
 	case proven && !e.CrossRepo:
 		e.Confidence = 0.9
-		e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
+		// Keep the same wire shape as the clean-index import-evidence path:
+		// confidence 0.9 and ast_resolved, without a stale extracted label.
+		e.ConfidenceLabel = ""
 		e.Origin = graph.OriginASTResolved
 	case e.CrossRepo:
 		e.Confidence = 0.6
