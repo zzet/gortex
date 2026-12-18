@@ -83,6 +83,12 @@ gortex untrack backend
 gortex status
 ```
 
+`gortex daemon reload` reports pending repository changes and prints each
+repository error on stderr when the daemon supplies these details. An accepted
+reload still exits successfully. A pending removal can leave a repository
+accessible, so check `gortex status` before relying on the removal. A rejected
+reload or an invalid reply returns an error.
+
 Untracking a linked checkout that is already automatic reports that no index
 rows were removed. It does not restart cleanup of a former dedicated graph.
 
