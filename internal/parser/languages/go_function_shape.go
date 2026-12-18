@@ -281,7 +281,8 @@ func emitGoParamNodes(ownerID string, paramsCap *parser.CapturedNode, src []byte
 }
 
 // Follow only the declared type, never qualifiers in array lengths or type
-// arguments. The alias must actually be bound by an import in this file.
+// arguments. The bool records a syntactic qualifier, even if its alias
+// has no known import path. An unqualified type has no import key at all.
 func goParamTypeImport(n *sitter.Node, src []byte, name string, imports map[string]string) (string, bool) {
 	for n != nil {
 		switch n.Type() {

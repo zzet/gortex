@@ -38,6 +38,7 @@ func (e beforeParameterEvidence) Extract(path string, src []byte) (*parser.Extra
 	}
 	for _, n := range r.Nodes {
 		delete(n.Meta, graph.MetaFileScopeType)
+		delete(n.Meta, graph.MetaGoPackage)
 		if n.Kind == graph.KindParam {
 			delete(n.Meta, graph.MetaParamTypeRefs)
 			delete(n.Meta, graph.MetaParamTypeImport)
@@ -54,7 +55,7 @@ func (e beforeParameterEvidence) Extract(path string, src []byte) (*parser.Extra
 
 func TestReconcileRestoresParameterEvidence(t *testing.T) {
 	oldVersions := map[string]int{
-		"go": 13, "python": 6, "java": 2, "typescript": 14, "vue": 3, "svelte": 2, "astro": 2,
+		"go": 14, "python": 6, "java": 2, "typescript": 14, "vue": 3, "svelte": 2, "astro": 2,
 	}
 	files := map[string]string{
 		"model.go": `package local
@@ -98,8 +99,8 @@ function editSvelte(value?: SvelteItem[]) {}
 		old.Register(e)
 	}
 	type evidence struct {
-		refs, imported, optional any
-		owner                    string
+		refs, imported, optional, goPackage any
+		owner                               string
 	}
 	params := func(t *testing.T, store *store_sqlite.Store) map[string]evidence {
 		t.Helper()
@@ -117,7 +118,7 @@ function editSvelte(value?: SvelteItem[]) {}
 				}
 				require.Len(t, owners, 1, n.ID)
 				require.NotContains(t, out, file, "fixture should have one parameter per affected file")
-				out[file] = evidence{n.Meta[graph.MetaParamTypeRefs], n.Meta[graph.MetaParamTypeImport], n.Meta["optional"], owners[0]}
+				out[file] = evidence{n.Meta[graph.MetaParamTypeRefs], n.Meta[graph.MetaParamTypeImport], n.Meta["optional"], n.Meta[graph.MetaGoPackage], owners[0]}
 			}
 		}
 		return out
@@ -151,6 +152,7 @@ function editSvelte(value?: SvelteItem[]) {}
 	want := params(t, clean)
 	require.Len(t, want, len(oldVersions))
 	require.Equal(t, "net/http", want["model.go"].imported)
+	require.Equal(t, "local", want["model.go"].goPackage)
 	require.Equal(t, map[string]any{"PyItem": false}, want["model.py"].refs)
 	require.Equal(t, map[string]any{"User": true}, want["Users.java"].refs)
 	for file, name := range map[string]string{"model.ts": "Patch", "V.vue": "VueItem", "S.svelte": "SvelteItem", "A.astro": "AstroItem"} {
