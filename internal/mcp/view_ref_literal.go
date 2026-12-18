@@ -42,7 +42,11 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 	filtered := (len(prefixes) > 0 || len(perRepo) > 0) && !slices.Contains(prefixes, "")
 	var bounded bool
 	matches := make([]enrichedTextMatch, 0)
-	for n := range view.reader.NodesByKind(graph.KindFile) {
+	// The graph yields nodes in map order; scan by path so a bounded answer repeats.
+	fileNodes := slices.SortedFunc(view.reader.NodesByKind(graph.KindFile), func(a, b *graph.Node) int {
+		return strings.Compare(a.FilePath, b.FilePath)
+	})
+	for _, n := range fileNodes {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

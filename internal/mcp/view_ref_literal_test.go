@@ -50,6 +50,25 @@ func TestRefLiteralSearch(t *testing.T) {
 	}
 }
 
+func TestRefLiteralSearchBoundedAnswerRepeats(t *testing.T) {
+	stack := newRefStack(t)
+	const ref = "refs/remotes/origin/feature"
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, ref)
+	var first []string
+	for range 20 {
+		res, err := stack.call(t, "search_text", refSelector("git_ref", ref),
+			map[string]any{"query": "func ", "limit": 1}, stack.srv.handleSearchText)
+		require.NoError(t, err)
+		require.False(t, res.IsError, viewResultText(t, res))
+		paths := searchTextMatchPaths(t, res)
+		require.Len(t, paths, 1)
+		if first == nil {
+			first = paths
+		}
+		require.Equal(t, first, paths)
+	}
+}
+
 func TestRefLiteralSearchPreservesScopeAndRedaction(t *testing.T) {
 	stack := newRefStack(t)
 	refWriteFiles(t, stack.repo, map[string]string{
