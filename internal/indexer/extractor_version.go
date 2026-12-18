@@ -51,7 +51,7 @@ var extractorVersions = map[string]int{
 	"thrift":     2,                                      // fallback namespace selection orders scopes instead of depending on map iteration
 	"elixir":     2,                                      // Phoenix plug and HEEx component edges are emitted in a stable order
 	"ruby":       3,                                      // HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order)
-	"swift":      3,                                      // HTTP consumers record host/external metadata and skip unresolved dynamic root calls (was: generic calls and ordinary member calls emit call edges)
+	"swift":      4,                                      // dotted generic calls with value arguments emit call edges (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls)
 	"java":       2,                                      // HTTP client consumers record host/external metadata and skip unresolved dynamic root calls
 	"kotlin":     3,                                      // HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: a class's or object's bare supertypes and `by` delegations emit declared implements edges)
 	"dart":       3,                                      // HTTP consumers record host/external metadata and skip unresolved dynamic root calls (was: a type's `implements` clause emits declared implements edges)
