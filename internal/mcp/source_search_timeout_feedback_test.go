@@ -473,7 +473,10 @@ func TestSourceSearchTimeoutGrantScopeIsolation(t *testing.T) {
 		stack, grantPath := newFixture(t, savedScope)
 		grant, err := config.InspectFileGrant(grantPath)
 		require.NoError(t, err)
-		deadline := time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)
+		// Keep the explicit deadline below the tool's transport ceiling so
+		// freshness reports the same fixed timestamp on both calls instead of
+		// a per-call clamped instant that can cross a second boundary.
+		deadline := time.Now().Add(30 * time.Second).UTC().Format(time.RFC3339Nano)
 		for _, strict := range []bool{false, true} {
 			args := map[string]any{}
 			for k, v := range extra {

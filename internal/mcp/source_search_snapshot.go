@@ -174,11 +174,25 @@ func (s *Server) sourceSearchDeadline(now time.Time, ctx context.Context, view *
 	if view != nil && view.freshness != nil && !view.freshness.deadline.IsZero() {
 		return view.freshness.deadline
 	}
-	var freshness requestFreshness
-	if view != nil {
-		freshness = view.sourceRequestFreshness
+	if ctx != nil {
+		if deadline, ok := ctx.Value(freshSymbolDeadlineKey{}).(time.Time); ok && !deadline.IsZero() {
+			return deadline
+		}
 	}
-	return freshness.effectiveDeadline(now, ctx)
+	deadline := now.Add(freshnessDefaultWait)
+	if view != nil && view.sourceRequestFreshness.hasDeadline {
+		deadline = view.sourceRequestFreshness.deadline
+	}
+	// The freshness wait helper reserves transportDeadlineMargin for the
+	// response. A source scan does not consult that wait; clamping its
+	// ceiling by the margin turns a short caller deadline into an already
+	// expired scan.
+	if ctx != nil {
+		if bound, ok := ctx.Deadline(); ok && bound.Before(deadline) {
+			deadline = bound
+		}
+	}
+	return deadline
 }
 
 // sourceSearchSnapshot proves the complete admitted path scope, including new
