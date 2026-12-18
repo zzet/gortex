@@ -179,17 +179,10 @@ type reviewPayloadCLI struct {
 		Category string `json:"category"`
 		Source   string `json:"source"`
 	} `json:"comments"`
-	FileRisk []struct {
-		File      string `json:"file"`
-		Risk      string `json:"risk"`
-		Findings  int    `json:"findings"`
-		Affected  int    `json:"affected"`
-		Symbols   int    `json:"symbols"`
-		Uncovered int    `json:"uncovered"`
-	} `json:"file_risk"`
-	Depth  string               `json:"depth"`
-	Checks *review.ReviewChecks `json:"checks"`
-	Cost   *struct {
+	FileRisk []review.FileRisk    `json:"file_risk"`
+	Depth    string               `json:"depth"`
+	Checks   *review.ReviewChecks `json:"checks"`
+	Cost     *struct {
 		InputTokens      int     `json:"input_tokens"`
 		OutputTokens     int     `json:"output_tokens"`
 		CacheReadTokens  int     `json:"cache_read_tokens"`
@@ -205,14 +198,14 @@ type reviewPayloadCLI struct {
 // reviewReportFromPayload reconstructs the canonical review.ReviewReport from the
 // daemon's wire payload so the CLI can drive review.RenderSummary — the single
 // source of truth for both the human and agent renderings. The wire uses
-// `comments` for the findings and `risk` strings for the per-file ranking; this
-// rebuilds the Finding / FileRisk / CostBreakdown shapes the renderer consumes.
+// `comments` for findings; the file risk rows already match the report.
 func reviewReportFromPayload(p reviewPayloadCLI) *review.ReviewReport {
 	report := &review.ReviewReport{
-		Verdict: review.Verdict(p.Verdict),
-		Summary: p.Summary,
-		Depth:   p.Depth,
-		Checks:  p.Checks,
+		Verdict:  review.Verdict(p.Verdict),
+		Summary:  p.Summary,
+		Depth:    p.Depth,
+		Checks:   p.Checks,
+		FileRisk: p.FileRisk,
 	}
 	if report.Verdict == "" {
 		report.Verdict = review.VerdictApprove
@@ -226,16 +219,6 @@ func reviewReportFromPayload(p reviewPayloadCLI) *review.ReviewReport {
 			Rule:     c.Rule,
 			Category: c.Category,
 			Source:   c.Source,
-		})
-	}
-	for _, fr := range p.FileRisk {
-		report.FileRisk = append(report.FileRisk, review.FileRisk{
-			File:      fr.File,
-			Risk:      fr.Risk,
-			Findings:  fr.Findings,
-			Affected:  fr.Affected,
-			Symbols:   fr.Symbols,
-			Uncovered: fr.Uncovered,
 		})
 	}
 	if p.Cost != nil {

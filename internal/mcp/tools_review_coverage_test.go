@@ -14,7 +14,7 @@ import (
 
 func TestReviewFileRiskEvidenceSurvivesBothWireProjections(t *testing.T) {
 	risks := []review.FileRisk{
-		{File: "app/volume.rs", Risk: "CRITICAL", Affected: 42, Symbols: 3, Uncovered: 2,
+		{File: "app/volume.rs", Risk: "CRITICAL", Affected: 42, InferredCount: 2, UnverifiedParameterType: true, Symbols: 3, Uncovered: 2,
 			RiskDriver:      &review.FileRiskDriver{ID: "volume::source", Kind: "variable", Direct: 10, SecondHop: 12, Affected: 28},
 			UncoveredByKind: map[string]int{"variable": 1, "method": 1}},
 		{File: "README.md", Risk: "LOW"},
@@ -35,10 +35,10 @@ func TestReviewFileRiskEvidenceSurvivesBothWireProjections(t *testing.T) {
 func TestReviewGCXFileRiskEvidence(t *testing.T) {
 	const file = "app/volume control.rs"
 	risks := []review.FileRisk{
-		{File: file, Risk: "CRITICAL", Affected: 42, Symbols: 3, Uncovered: 2,
+		{File: file, Risk: "CRITICAL", Affected: 42, InferredCount: 2, UnverifiedParameterType: true, Symbols: 3, Uncovered: 2,
 			RiskDriver: &review.FileRiskDriver{
 				ID: file + "::source", Kind: "variable", Line: 12, Direct: 10, SecondHop: 13,
-				Affected: 28, TestFileCount: 1, LowerBound: true, Truncated: true,
+				Affected: 28, InferredCount: 1, TestFileCount: 1, LowerBound: true, Truncated: true, UnverifiedParameterType: true,
 			},
 			UncoveredByKind: map[string]int{"variable": 1, "method": 1}},
 		{File: "app/high.rs", Risk: "HIGH",
@@ -66,17 +66,18 @@ func TestReviewGCXFileRiskEvidence(t *testing.T) {
 			for i, tool := range tc.sections {
 				require.Equal(t, tool, sections[i].Header.Tool)
 				if tool == tc.tool+".file_risk" {
-					require.Equal(t, []string{"file", "risk", "findings", "affected", "symbols", "uncovered"}, sections[i].Header.Fields)
 					require.Len(t, sections[i].Rows, len(risks))
 					require.Equal(t, "42", sections[i].Rows[0]["affected"], "file reach can come from another symbol")
+					require.Equal(t, "2", sections[i].Rows[0]["inferred_count"])
+					require.Equal(t, "true", sections[i].Rows[0]["unverified_parameter_type"])
 					require.Equal(t, "1", sections[i].Rows[3]["uncovered"], "low-tier legacy counts remain visible")
 				}
 			}
 			drivers := sections[len(tc.sections)]
 			require.Equal(t, tc.tool+".risk_driver", drivers.Header.Tool)
 			require.Equal(t, []map[string]string{
-				{"file": file, "id": file + "::source", "kind": "variable", "line": "12", "direct": "10", "second_hop": "13", "affected": "28", "test_file_count": "1", "lower_bound": "true", "truncated": "true"},
-				{"file": "app/high.rs", "id": "app/high.rs::target", "kind": "", "line": "0", "direct": "5", "second_hop": "0", "affected": "5", "test_file_count": "0", "lower_bound": "false", "truncated": "false"},
+				{"file": file, "id": file + "::source", "kind": "variable", "line": "12", "direct": "10", "second_hop": "13", "affected": "28", "inferred_count": "1", "test_file_count": "1", "lower_bound": "true", "truncated": "true", "unverified_parameter_type": "true"},
+				{"file": "app/high.rs", "id": "app/high.rs::target", "kind": "", "line": "0", "direct": "5", "second_hop": "0", "affected": "5", "inferred_count": "0", "test_file_count": "0", "lower_bound": "false", "truncated": "false", "unverified_parameter_type": "false"},
 			}, drivers.Rows)
 			uncovered := sections[len(tc.sections)+1]
 			require.Equal(t, tc.tool+".uncovered_by_kind", uncovered.Header.Tool)

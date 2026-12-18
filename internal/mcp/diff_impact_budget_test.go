@@ -23,8 +23,8 @@ import (
 	"github.com/zzet/gortex/internal/query"
 )
 
-// slowImpactReader wraps a graph.Reader without implementing graph.Store so
-// AnalyzeImpactContext runs fillImpactLive and hits GetInEdgesByNodeIDsContext.
+// slowImpactReader forces a live walk and stalls incoming batches only.
+// Dispatch checks still read the selected graph without a synthetic delay.
 // When stallAt > 0, calls before stallAt return immediately and calls at or
 // after stallAt block until ctx expires. Otherwise each call sleeps for delay
 // (honoring ctx cancellation).
@@ -39,38 +39,26 @@ func (r *slowImpactReader) readReviewFileVersions(ctx context.Context, keys []gr
 	return readSelectedReviewFileVersions(ctx, r.Reader, keys)
 }
 
-func (r *slowImpactReader) GetInEdgesByNodeIDsContext(ctx context.Context, ids []string, limit int) (map[string][]*graph.Edge, bool, error) {
+func (r *slowImpactReader) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	if q.Outgoing {
+		return graph.ReadImpactEdges(ctx, r.Reader, ids, q)
+	}
 	n := r.calls.Add(1)
 	if r.stallAt > 0 {
 		if n >= r.stallAt {
 			<-ctx.Done()
-			return nil, true, ctx.Err()
+			return graph.ImpactEdgeBatch{Truncated: true}, ctx.Err()
 		}
 	} else if r.delay > 0 {
 		timer := time.NewTimer(r.delay)
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
-			return nil, true, ctx.Err()
+			return graph.ImpactEdgeBatch{Truncated: true}, ctx.Err()
 		case <-timer.C:
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, true, err
-	}
-	all := r.GetInEdgesByNodeIDs(ids)
-	out := make(map[string][]*graph.Edge, len(all))
-	count := 0
-	for _, id := range ids {
-		for _, edge := range all[id] {
-			if count >= limit {
-				return out, true, nil
-			}
-			out[id] = append(out[id], edge)
-			count++
-		}
-	}
-	return out, false, nil
+	return graph.ReadImpactEdges(ctx, r.Reader, ids, q)
 }
 
 func initDiffBudgetRepo(t *testing.T) (string, func(args ...string), func(rel, src string)) {
@@ -428,6 +416,149 @@ func TestDiffContextAndPRReviewContextShareOneImpactBudget(t *testing.T) {
 	})
 }
 
+func TestPRReviewContextDispatchOnlyImpact(t *testing.T) {
+	const method = "pkg/view.go::View.Render"
+	const iface = "pkg/api.go::Renderer"
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: method, Name: "Render", Kind: graph.KindMethod, FilePath: "pkg/view.go"})
+	g.AddNode(&graph.Node{ID: iface, Name: "Renderer", Kind: graph.KindInterface, FilePath: "pkg/api.go"})
+	g.AddEdge(&graph.Edge{From: method, To: iface, Kind: graph.EdgeImplements})
+	ids := []string{method}
+	for i := range 10 {
+		name := fmt.Sprintf("arg%d", i)
+		id := method + "#param:" + name
+		g.AddNode(&graph.Node{ID: id, Name: name, Kind: graph.KindParam, FilePath: "pkg/view.go"})
+		g.AddEdge(&graph.Edge{From: id, To: method, Kind: graph.EdgeParamOf})
+		ids = append(ids, id)
+	}
+	// A consumer of the binding is not a consumer of the method, even when
+	// both are in the change inventory.
+	g.AddNode(&graph.Node{ID: "other", Name: "Other", Kind: graph.KindFunction, FilePath: "pkg/other.go"})
+	g.AddEdge(&graph.Edge{From: "other", To: ids[1], Kind: graph.EdgeReferences})
+	srv := reviewFamilyServer(t, g)
+	for _, tc := range []struct {
+		name     string
+		ids      []string
+		sections string
+	}{
+		{"only impact can warn", ids[:1], "verify"},
+		{"mixed changes with per-file risk", ids, "diff_context"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := map[string]any{"ids": strings.Join(tc.ids, ","), "sections": tc.sections, "verify": false, "format": "json"}
+			res := callPRReviewContext(t, srv, t.Context(), args)
+			out := decodePRReviewFull(t, res)
+			require.Equal(t, false, resultJSON(t, res)["complete"])
+			require.Equal(t, prReviewWarn, out.Verdict)
+			require.Equal(t, len(tc.ids), out.ChangedSymbols)
+			require.NotNil(t, out.Impact)
+			require.Equal(t, "MEDIUM", out.Impact.Risk)
+			require.Zero(t, out.Impact.TotalAffected)
+			require.Contains(t, out.Impact.Summary, "dispatch")
+			gates := make(map[string]reviewGate)
+			for _, gate := range out.Gates {
+				gates[gate.Name] = gate
+				if gate.Name != "impact" && gate.Name != "diff_context" {
+					require.Equal(t, prReviewPass, gate.Status, gate.Detail)
+				}
+			}
+			wantWarnings := []string{"impact"}
+			if tc.sections == "diff_context" {
+				wantWarnings = append(wantWarnings, "diff_context")
+				require.Len(t, out.DiffContext, len(tc.ids))
+				for _, sym := range out.DiffContext {
+					require.Equal(t, "MEDIUM", sym.Risk, "file risk for %s", sym.ID)
+				}
+			}
+			for _, name := range wantWarnings {
+				gate := gates[name]
+				require.Equal(t, prReviewWarn, gate.Status)
+				require.Contains(t, gate.Detail, "lower bound")
+				require.Contains(t, gate.Detail, "dispatch")
+				require.NotContains(t, gate.Detail, "truncated")
+				require.NotContains(t, gate.Detail, "budget")
+			}
+
+			args["format"] = "gcx"
+			gcx := callPRReviewContext(t, srv, t.Context(), args)
+			require.False(t, gcx.IsError, toolText(gcx))
+			sections := gcxSections(t, toolText(gcx))
+			require.GreaterOrEqual(t, len(sections), 2)
+			require.Equal(t, "pr_review_context.summary", sections[0].Header.Tool)
+			require.Len(t, sections[0].Rows, 1)
+			require.Equal(t, "false", sections[0].Rows[0]["complete"])
+			require.Equal(t, prReviewWarn, sections[0].Rows[0]["verdict"])
+			require.Equal(t, "pr_review_context.gates", sections[1].Header.Tool)
+			for _, name := range wantWarnings {
+				require.Contains(t, sections[1].Rows, map[string]string{
+					"name": name, "status": prReviewWarn, "detail": gates[name].Detail,
+				})
+			}
+		})
+	}
+
+	t.Run("a binding alone is unscored rather than a timed out walk", func(t *testing.T) {
+		out := decodePRReviewFull(t, callPRReviewContext(t, srv, t.Context(), map[string]any{
+			"ids": ids[1], "sections": "diff_context",
+		}))
+		require.False(t, out.Complete)
+		require.Equal(t, prReviewWarn, out.Verdict)
+		require.NotNil(t, out.Impact)
+		require.Equal(t, "UNKNOWN", out.Impact.Risk)
+		require.Contains(t, out.Impact.Summary, "parameters")
+		require.NotContains(t, out.Impact.Summary, "budget")
+		require.Len(t, out.DiffContext, 1)
+		require.Equal(t, "UNKNOWN", out.DiffContext[0].Risk)
+	})
+}
+
+func TestPRReviewContextPreservesMissingImpactSeed(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "caller", Name: "Caller", Kind: graph.KindFunction, FilePath: "pkg/caller.go"})
+	g.AddEdge(&graph.Edge{From: "caller", To: "deleted", Kind: graph.EdgeCalls})
+	out := decodePRReviewFull(t, callPRReviewContext(t, reviewFamilyServer(t, g), t.Context(), map[string]any{
+		"ids": "deleted,deleted", "sections": "diff_context",
+	}))
+	require.Equal(t, 1, out.ChangedSymbols)
+	require.NotNil(t, out.Impact)
+	require.Equal(t, 1, out.Impact.TotalAffected)
+	require.False(t, out.Complete)
+	require.Equal(t, prReviewWarn, out.Verdict)
+	status, ok := attrGateStatus(out, "diff_attribution")
+	require.True(t, ok)
+	require.Equal(t, prReviewWarn, status)
+}
+
+func TestDiffImpactDispatchPerFileReason(t *testing.T) {
+	srv, g, _ := indexSingleRepoServer(t, manyEditedFunctionsRepo(t, 1), config.Default().Index)
+	const id = "pkg/quote00.go::Quote00"
+	g.AddNode(&graph.Node{ID: "QuoteAPI", Name: "QuoteAPI", Kind: graph.KindInterface, FilePath: "pkg/api.go"})
+	g.AddEdge(&graph.Edge{From: id, To: "QuoteAPI", Kind: graph.EdgeImplements})
+	args := map[string]any{"scope": "compare", "base_ref": "base-ref", "format": "json"}
+	res, err := srv.handleDiffContext(t.Context(), makeReq("diff_context", args))
+	require.NoError(t, err)
+	require.False(t, res.IsError, toolText(res))
+	var out struct {
+		Files      []diffFileGroup `json:"files"`
+		Complete   *bool           `json:"complete"`
+		ImpactNote string          `json:"impact_note"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(toolText(res)), &out))
+	requireCompleteFalse(t, out.Complete)
+	require.Len(t, out.Files, 1)
+	require.Equal(t, "MEDIUM", out.Files[0].Risk)
+	require.Len(t, out.Files[0].Symbols, 1)
+	require.Equal(t, id, out.Files[0].Symbols[0].ID)
+	require.Contains(t, out.ImpactNote, "dispatch")
+	require.NotContains(t, out.ImpactNote, "budget")
+	require.NotContains(t, out.ImpactNote, "truncated")
+	args["compact"] = true
+	compact, err := srv.handleDiffContext(t.Context(), makeReq("diff_context", args))
+	require.NoError(t, err)
+	require.False(t, compact.IsError)
+	require.Contains(t, toolText(compact), "incomplete: "+out.ImpactNote)
+}
+
 func TestDiffImpactTruncationOver50DirectCallersReportsIncomplete(t *testing.T) {
 	dir := hubDiffRepo(t, 55)
 
@@ -495,6 +626,8 @@ func TestDiffImpactTruncationOver50DirectCallersReportsIncomplete(t *testing.T) 
 			gates[gate.Name] = gate
 		}
 		require.Equal(t, prReviewBlock, gates["impact"].Status)
+		require.Contains(t, gates["impact"].Detail, "truncated")
+		require.NotContains(t, gates["impact"].Detail, "budget exhausted")
 		require.Equal(t, prReviewWarn, gates["diff_context"].Status, "truncated diff_context walk must gate WARN")
 		require.Contains(t, gates["diff_context"].Detail, "truncated")
 
@@ -519,13 +652,12 @@ func TestDiffImpactTruncationOver50DirectCallersReportsIncomplete(t *testing.T) 
 
 func TestCutCompositeWalkKeepsPartialRiskAndReportsIncomplete(t *testing.T) {
 	cases := []struct {
-		name               string
-		callers            int
-		wantRisk           string
-		wantGate           string
-		wantIncompleteNote bool
+		name     string
+		callers  int
+		wantRisk string
+		wantGate string
 	}{
-		{name: "MEDIUM floor raises impact gate to WARN when cut at depth 2", callers: 2, wantRisk: "MEDIUM", wantGate: prReviewWarn, wantIncompleteNote: true},
+		{name: "MEDIUM floor raises impact gate to WARN when cut at depth 2", callers: 2, wantRisk: "MEDIUM", wantGate: prReviewWarn},
 		{name: "HIGH kept when cut at depth 2", callers: 5, wantRisk: "HIGH", wantGate: prReviewWarn},
 		{name: "CRITICAL kept as BLOCK when cut at depth 2", callers: 10, wantRisk: "CRITICAL", wantGate: prReviewBlock},
 	}
@@ -584,9 +716,8 @@ func TestCutCompositeWalkKeepsPartialRiskAndReportsIncomplete(t *testing.T) {
 				gates[gate.Name] = gate
 			}
 			require.Equal(t, tc.wantGate, gates["impact"].Status)
-			if tc.wantIncompleteNote {
-				require.Contains(t, gates["impact"].Detail, "incomplete: lower bound")
-			}
+			require.Contains(t, gates["impact"].Detail, "incomplete: lower bound")
+			require.Contains(t, gates["impact"].Detail, "impact budget exhausted")
 
 			slow.calls.Store(0)
 			gcxReq := mcplib.CallToolRequest{}

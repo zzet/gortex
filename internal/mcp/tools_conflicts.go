@@ -9,7 +9,6 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 
-	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/forge"
 )
 
@@ -100,10 +99,8 @@ func (s *Server) handleConflictsPRs(ctx context.Context, req mcp.CallToolRequest
 	}
 
 	communities := s.getCommunities()
-	var nodeToComm map[string]string
 	commSizes := map[string]int{}
 	if communities != nil {
-		nodeToComm = communities.NodeToComm
 		for _, c := range communities.Communities {
 			commSizes[c.ID] = c.Size
 		}
@@ -123,31 +120,8 @@ func (s *Server) handleConflictsPRs(ctx context.Context, req mcp.CallToolRequest
 			return mcp.NewToolResultError(ferr.Error()), nil
 		}
 
-		changedFiles, changedSymbolNodes := s.changedSymbolsForFiles(ctx, joinPrefix, files)
-		symbolIDs := make([]string, 0, len(changedSymbolNodes))
-		for _, n := range changedSymbolNodes {
-			symbolIDs = append(symbolIDs, n.ID)
-		}
-
-		commSet := map[string]bool{}
-		for _, id := range symbolIDs {
-			if cid, ok := nodeToComm[id]; ok && cid != "" {
-				commSet[cid] = true
-			}
-		}
-		comms := make([]string, 0, len(commSet))
-		for c := range commSet {
-			comms = append(comms, c)
-		}
-		prCommunities[pr.Number] = comms
-
-		result := analysis.ScorePRRisk(s.readerFor(ctx), analysis.PRRiskInput{
-			SymbolIDs:    symbolIDs,
-			ChangedFiles: changedFiles,
-			NodeToComm:   nodeToComm,
-			Communities:  communities,
-			Processes:    s.getProcesses(),
-		})
+		_, _, result := s.scorePRFiles(ctx, joinPrefix, files, communities, false)
+		prCommunities[pr.Number] = result.CommunityIDs
 		prRisk[pr.Number] = result.Score
 	}
 
