@@ -1296,6 +1296,18 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 	if !ok {
 		return mcp.NewToolResultError("ids is required"), nil
 	}
+	// allow_secrets serves withheld values verbatim, so only a JSON boolean
+	// turns it on: GetBool would also take the string "true" (#2289). An
+	// explicit null counts as absent, because clients send null for unset
+	// optional parameters, and it never turns secrets on.
+	allowSecrets := false
+	if raw, present := req.GetArguments()["allow_secrets"]; present && raw != nil {
+		value, isBool := raw.(bool)
+		if !isBool {
+			return mcp.NewToolResultError("allow_secrets must be a boolean"), nil
+		}
+		allowSecrets = value
+	}
 
 	var files []string
 	seenFiles := make(map[string]bool, len(ids))
@@ -1442,7 +1454,7 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 				} else {
 					source, fromLine, totalFileChars, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, contextLines)
 					entry["start_line"], entry["end_line"] = ns.startLine, ns.endLine
-					if red, did := s.maybeRedactNodeSource(node, req.GetBool("allow_secrets", false), source); did {
+					if red, did := s.maybeRedactNodeSource(node, allowSecrets, source); did {
 						source = red
 					}
 					entry["source"] = source
