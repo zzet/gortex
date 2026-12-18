@@ -273,7 +273,7 @@ func TestInertSelectorsFailClosedAcrossFacades(t *testing.T) {
 			name: "change_detect_target",
 			tool: "change",
 			arguments: map[string]any{
-				"operation": "detect", "target": map[string]any{"file": "main.go"},
+				"operation": "detect", "target": map[string]any{"symbol": helperID},
 			},
 		},
 	}

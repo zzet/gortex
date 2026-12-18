@@ -231,7 +231,7 @@ func TestReconcileRepoIndexState_RefreshesPlannerStats(t *testing.T) {
 	}
 	store.AddBatch(nodes, nil)
 
-	idx.reconcileRepoIndexState(context.Background(), dir)
+	idx.reconcileRepoIndexState(context.Background(), dir, false)
 
 	after := plannerHealth(t, store)
 	require.Greater(t, after.Refreshes, before.Refreshes,

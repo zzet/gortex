@@ -1056,6 +1056,19 @@ func formatSearchTextMatchRow(m enrichedTextMatch) string {
 	return fmt.Sprintf("%s:%d %s", p, m.Line, text)
 }
 
+// Suggest regex only for a likely word|word alternation, not an escaped
+// pipe, a character class, a shell pipeline or a logical OR. Never retry it.
+func suggestSearchRegexp(req mcp.CallToolRequest, query string) bool {
+	i := strings.IndexByte(query, '|')
+	if i <= 0 || i+1 == len(query) || !isIdentByte(query[i-1]) || !isIdentByte(query[i+1]) || strings.ContainsAny(query, "[]") {
+		return false
+	}
+	args := req.GetArguments()
+	_, explicitFormat := args["format"]
+	_, explicitMode := args["regexp"]
+	return !explicitFormat && !explicitMode
+}
+
 func (s *Server) renderSearchText(ctx context.Context, req mcp.CallToolRequest, resp map[string]any, matches []enrichedTextMatch, resolved ResolvedScope) (string, int) {
 	budget := s.effectiveToolBudget(ctx, "search_text", req)
 	displayBudget := displayBudgetForNotice(ctx, budget)
@@ -1162,14 +1175,18 @@ func (s *Server) renderSearchText(ctx context.Context, req mcp.CallToolRequest, 
 		if len(sourceEvidence) > 0 {
 			verified, _ := sourceEvidence["verified"].(bool)
 			complete, _ := sourceEvidence["corpus_complete"].(bool)
-			fmt.Fprintf(&b, "source_evidence: verified=%t corpus_complete=%t files_scanned=%d\n",
-				verified, complete, intFromAny(sourceEvidence["files_scanned"]))
+			fmt.Fprintf(&b, "source_evidence: verified=%t corpus_complete=%t files_scanned=%d coverage=%s\n",
+				verified, complete, intFromAny(sourceEvidence["files_scanned"]), sourceEvidence["coverage"])
 		}
 		if len(grantEvidence) > 0 {
 			verified, _ := grantEvidence["verified_per_file"].(bool)
 			snapshot, _ := grantEvidence["snapshot"].(bool)
 			fmt.Fprintf(&b, "grant_evidence: verified_per_file=%t snapshot=%t files_scanned=%d\n",
 				verified, snapshot, intFromAny(grantEvidence["files_scanned"]))
+		}
+		const hint = "hint: text is literal; for regex use options.regexp:true\n"
+		if total == 0 && facade && !limitTruncated && (fitBudget <= 0 || b.Len()+len(hint) <= fitBudget) && suggestSearchRegexp(req, query) {
+			b.WriteString(hint)
 		}
 		return b.String()
 	}

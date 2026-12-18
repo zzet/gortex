@@ -1095,8 +1095,7 @@ func prReviewContractGate(c *contractImpact) reviewGate {
 	return g
 }
 
-// prReviewVerifyGate flags any contract violation (broken caller / implementor)
-// as BLOCK.
+// prReviewVerifyGate flags any signature violation as BLOCK.
 func prReviewVerifyGate(r *analysis.VerifyResult) reviewGate {
 	g := reviewGate{Name: "verify_change", Status: prReviewPass}
 	if r != nil && len(r.Violations) == 0 && len(r.Errors) != 0 {
@@ -1105,11 +1104,11 @@ func prReviewVerifyGate(r *analysis.VerifyResult) reviewGate {
 		return g
 	}
 	if r == nil || len(r.Violations) == 0 {
-		g.Detail = "no broken callers or implementors"
+		g.Detail = "no signature violations"
 		return g
 	}
 	g.Status = prReviewBlock
-	g.Detail = detailf("%d broken caller(s) / implementor(s)", len(r.Violations))
+	g.Detail = detailf("%d signature violation(s)", len(r.Violations))
 	return g
 }
 

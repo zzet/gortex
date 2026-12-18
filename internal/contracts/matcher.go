@@ -168,8 +168,7 @@ func Match(reg *Registry) MatchResult {
 	joinRPCCanonical(&result)
 	joinTRPCCanonical(&result)
 
-	// Test code is dropped from the orphan lists only after both joins, so
-	// it still pairs exactly as before.
+	// Dropped only after the joins, so a contract in a test file still pairs.
 	result.OrphanProviders = slices.DeleteFunc(result.OrphanProviders, isTestContract)
 	result.OrphanConsumers = slices.DeleteFunc(result.OrphanConsumers, isTestContract)
 
@@ -183,6 +182,20 @@ func Match(reg *Registry) MatchResult {
 	return result
 }
 
+// isTestContract reports whether a contract is declared in a test file or under
+// testdata/, e.g. a route on an httptest mux that fakes a third-party API. Such
+// contracts still pair and appear in Registry listings (`contracts list`), but
+// test code serves and sends no real traffic, so they are omitted from orphan
+// reports. The repo prefix is dropped first: a repository named `spec` is not
+// test code.
+func isTestContract(c Contract) bool {
+	path := strings.ReplaceAll(c.FilePath, `\`, "/")
+	if c.RepoPrefix != "" {
+		path = strings.TrimPrefix(path, c.RepoPrefix+"/")
+	}
+	return testpath.IsTestFile(path) || strings.Contains("/"+path, "/testdata/")
+}
+
 // isExternalConsumer reports whether a consumer carries external-host metadata
 // (`meta["external"] == true`). Match and Validate additionally check whether
 // that host pairs with any workspace provider; only hosts that never pair with
@@ -194,25 +207,6 @@ func isExternalConsumer(c Contract) bool {
 	}
 	ext, _ := c.Meta["external"].(bool)
 	return ext
-}
-
-// isTestContract reports whether a contract was extracted from test code: a
-// file the shared test predicate recognises (`_test.go`, `*.spec.ts`, `tests/`,
-// ...) or a fixture the indexer stamped is_test (testdata/, bench and JS
-// fixtures). An httptest fake's routes are not a surface the repo exposes, so
-// test contracts are omitted from orphan reports in Match and Validate while
-// still pairing in Matched and appearing in Registry listings.
-func isTestContract(c Contract) bool {
-	if isTest, _ := c.Meta["is_test"].(bool); isTest {
-		return true
-	}
-	// FilePath carries the repo prefix; a repo tracked as "spec" or "tests"
-	// must not read as a test directory.
-	path := c.FilePath
-	if c.RepoPrefix != "" {
-		path = strings.TrimPrefix(path, c.RepoPrefix+"/")
-	}
-	return testpath.IsTestFile(path)
 }
 
 // compareContracts orders contracts by ID, then by where they are declared.

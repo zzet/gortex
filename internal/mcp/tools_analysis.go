@@ -39,6 +39,7 @@ func (s *Server) registerAnalysisTools() {
 			mcp.WithString("project", mcp.Description("Narrow to the repositories in a project. Clamped and widened to the session workspace like repo.")),
 			mcp.WithString("workspace", mcp.Description("Restrict to the active workspace slug; daemon sessions may only name their own workspace.")),
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope). Clamped and widened to the session workspace like repo.")),
+			withScopeParams("ref"),
 		),
 		s.handleGetCommunities,
 	)
@@ -53,20 +54,23 @@ func (s *Server) registerAnalysisTools() {
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — its repositories narrow the flows, clamped to the session workspace.")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes; truncation metadata rides on the response.")),
+			withScopeParams("ref"),
 		),
 		s.handleGetProcesses,
 	)
 
 	s.addTool(
 		mcp.NewTool("detect_changes",
-			mcp.WithDescription("Maps uncommitted git changes to symbols in the graph and runs blast radius analysis. The key pre-commit review tool. changed_files and file_changes are the file-granular view (added/modified/deleted/renamed/untracked) and stay populated for changes that carry no indexed symbol, so an empty changed_symbols never means 'nothing changed'. Ignored files are not observed; staged and compare scopes read tracked git diff entries only."),
+			mcp.WithDescription("Map Git changes to symbols and analyze impact. Check changed_files and file_changes even when changed_symbols is empty. Ignored files are excluded; only unstaged and all include untracked files."),
 			mcp.WithString("scope", mcp.Description("unstaged (default), staged, all, or compare")),
+			mcp.WithString("path", mcp.Description("One literal file in the selected working tree (either path of a rename).")),
 			mcp.WithString("base_ref", mcp.Description("Branch/commit for compare scope (default: main)")),
 			mcp.WithString("repo", mcp.Description("Repository prefix or path (multi-repo mode); defaults to the lone tracked repo or the session's cwd-bound repo")),
 			mcp.WithBoolean("summary_only", mcp.Description("Return only by_depth_counts and drop the per-depth row lists — the cheapest blast-radius shape.")),
 			mcp.WithNumber("offset", mcp.Description("Skip this many affected rows (depth order) before returning by_depth — pairs with limit to page a large blast radius.")),
 			mcp.WithNumber("limit", mcp.Description("Max affected rows to return in by_depth (default 100). by_depth_counts always reports the full per-depth totals.")),
 			mcp.WithString("answer_deadline", mcp.Description("Opt-in RFC3339 deadline: past it, return a partial (complete:false, files_pending:true) and cancel. Set after wait_deadline.")),
+			withCompactParam(),
 		),
 		s.handleDetectChanges,
 	)
@@ -92,6 +96,7 @@ func (s *Server) registerAnalysisTools() {
 			mcp.WithString("workspace", mcp.Description("Restrict matches to the active workspace slug; daemon sessions may only name their own workspace.")),
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) -- its repositories and paths narrow the matches. Ignored for repositories when an explicit repo / project / ref is also given.")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), text (line-addressable), gcx, or toon")),
+			withScopeParams("ref"),
 		),
 		s.handleSearchText,
 	)
@@ -379,36 +384,25 @@ func detectFreshnessKeys(repoPrefix string, diff *analysis.DiffResult) []string 
 }
 
 func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if result, answered := s.detectChangesByDeadline(ctx, req); answered {
+	target, err := s.resolveDetectTarget(ctx, req)
+	if err != nil {
+		return NewStructuredErrorResult(StructuredError{ErrorCode: ErrCodeInvalidArgument, Message: err.Error()}), nil
+	}
+	if result, answered := s.detectChangesByDeadline(ctx, req, target); answered {
 		return result, nil
 	}
+	return s.detectChanges(ctx, req, target)
+}
+
+func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, target detectTarget) (*mcp.CallToolResult, error) {
 	scope := req.GetString("scope", "unstaged")
 	baseRef := req.GetString("base_ref", "main")
-
-	// Resolve the working tree: explicit repo selector, lone tracked repo,
-	// or the session's cwd-bound repo. The "." fallback keeps the standalone
-	// (indexer-less) server working from its own cwd.
-	repoSelector := strings.TrimSpace(req.GetString("repo", ""))
+	repoRoot, repoPrefix := target.root, target.prefix
 	control := checkoutControlFromContext(ctx)
-	var repoRoot, repoPrefix string
-	var rootErr error
-	if control != nil && control.CheckoutScoped {
-		rootErr = control.validateRepoSelector(repoSelector)
-		repoRoot, repoPrefix = control.Checkout.RootPath, control.RepoPrefix
-	} else {
-		repoRoot, repoPrefix, rootErr = s.resolveDiffRoot(ctx, repoSelector)
-	}
-	if rootErr != nil {
-		return mcp.NewToolResultError(rootErr.Error()), nil
-	}
-	if scopeErr := s.repoPrefixInSessionScope(ctx, repoPrefix, repoPrefix); scopeErr != nil {
-		return mcp.NewToolResultError(scopeErr.Error()), nil
-	}
 	checkoutScoped := control != nil && control.CheckoutScoped
 	var pending bool
 	var freshnessErr error
 	var label relationFreshness
-	var diff *analysis.DiffResult
 	var freshness requestFreshness
 	var keys []string
 	var deadline time.Time
@@ -421,16 +415,23 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		// impact walk below, which would then wait its own 3 s budget at a
 		// held topology gate.
 		freshness = takeRequestFreshness(&req)
-		// Diff the files first: they are the relation scope the wait below
-		// is bounded to, so an edit elsewhere in the repository neither
-		// delays nor labels this answer.
-		files, err := analysis.MapGitWorktreeChangesContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
-		if err != nil {
-			return detectDiffError(err, repoRoot), nil
-		}
+	}
+	// Select files before freshness, projection, symbol lowering and impact.
+	// Even a checkout whose graph is pending can answer at file granularity.
+	var diff *analysis.DiffResult
+	var err error
+	if target.file != "" {
+		diff, err = analysis.MapGitFileChangesContext(ctx, repoRoot, scope, baseRef, target.file)
+	} else {
+		diff, err = analysis.MapGitWorktreeChangesContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
+	}
+	if err != nil {
+		return detectDiffError(err, repoRoot), nil
+	}
+	if !checkoutScoped {
 		// Keep untracked paths out of relation-freshness wait keys while
 		// preserving every tracked path (including both sides of a rename).
-		keys = detectFreshnessKeys(repoPrefix, files)
+		keys = detectFreshnessKeys(repoPrefix, diff)
 		deadline = relationWaitDeadline(ctx, freshness)
 		if len(keys) > 0 {
 			label = s.awaitRelationFreshness(ctx, nil, keys, deadline)
@@ -438,9 +439,11 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 				return label.requireFreshError(), nil
 			}
 		}
-		diff = files
 	}
 	respond := func(result map[string]any) (*mcp.CallToolResult, error) {
+		if target.file != "" {
+			result["target_file"] = target.file
+		}
 		if !checkoutScoped {
 			result["barrier_wait_ms"] = label.waited.Milliseconds()
 			label.apply(result)
@@ -475,13 +478,6 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		reader = nil
 	}
 
-	var err error
-	if diff == nil {
-		diff, err = analysis.MapGitWorktreeChangesContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
-		if err != nil {
-			return detectDiffError(err, repoRoot), nil
-		}
-	}
 	if graphStatus == "ready" {
 		ctx, reader = s.projectUntrackedDetectFiles(ctx, reader, repoPrefix, diff.FileChanges)
 		diff, err = analysis.JoinDiffSymbolsContext(ctx, reader, repoPrefix, diff)
@@ -518,6 +514,10 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	}
 
 	if len(diff.ChangedSymbols) == 0 {
+		summary := detectEmptySymbolSummary(len(changedFiles), diff.UntrackedTruncated)
+		if target.file != "" && len(changedFiles) == 0 {
+			summary = fmt.Sprintf("no changes detected for %q in this scope", target.file)
+		}
 		return respond(applyUntrackedTruncation(map[string]any{
 			"changed_symbols": []any{},
 			"changed_files":   changedFiles,
@@ -526,7 +526,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 			// An empty symbol set has two very different causes, and calling
 			// both of them "no changes" is what makes a delete-only or
 			// docs-only change look like a clean tree.
-			"summary": detectEmptySymbolSummary(len(changedFiles), diff.UntrackedTruncated),
+			"summary": summary,
 			"note":    detectUnobservedNote,
 			// Echo the resolved scope so a caller can name the tree it got
 			// answered about. diffRepoScope prefers an explicit selector, then
@@ -720,10 +720,7 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		return mcp.NewToolResultError("ids is required"), nil
 	}
 
-	ids := strings.Split(idsStr, ",")
-	for i := range ids {
-		ids[i] = strings.TrimSpace(ids[i])
-	}
+	ids := splitSymbolIDField(idsStr)
 
 	// Wait briefly for the edits these symbols' relations depend on, then
 	// answer; whatever is still lagging is labelled, not refused.

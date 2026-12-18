@@ -1977,6 +1977,12 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 			out.Removed++
 		}
 	}
+	// A failed or missing repository never entered AllMetadata, so the loop
+	// above cannot see its removal. Drop its unavailable load record once its
+	// root leaves configuration so sessions stop seeing repo_unavailable.
+	if l.mi.PruneUnconfiguredRepoLoads(configured) {
+		l.notifyTrackedSetChanged()
+	}
 	for _, err := range reloadErrs {
 		out.Errors = append(out.Errors, err.Error())
 	}
@@ -4099,10 +4105,11 @@ func (l *CheckoutLifecycle) orphanedGenerations(
 	var beforeGenerationID int64
 	for {
 		rows, scanErr := l.catalog.ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{
-			States:             []store_sqlite.ViewGenerationState{store_sqlite.ViewGenerationReady},
-			MissingGraph:       true,
-			BeforeGenerationID: beforeGenerationID,
-			Limit:              orphanedGraphPageSize,
+			States:                  []store_sqlite.ViewGenerationState{store_sqlite.ViewGenerationReady},
+			MissingGraph:            true,
+			ExcludeContractAttached: true,
+			BeforeGenerationID:      beforeGenerationID,
+			Limit:                   orphanedGraphPageSize,
 		})
 		if scanErr != nil {
 			l.logger.Debug("checkout lifecycle: could not scan deleted-graph generations", zap.Error(scanErr))

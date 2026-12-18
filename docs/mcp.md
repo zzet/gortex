@@ -44,7 +44,7 @@ Repository-local `.gortex.yaml` files cannot enable this machine-level permissio
 
 With the opt-in, daemon-unavailable launches—including `gortex mcp --index ...`—use a private temporary SQLite store that is removed on exit and rebuild the tree on every launch. `gortex mcp --proxy` never uses the embedded server, even with the opt-in. If the embedded server cannot be prepared, `gortex mcp` writes the reason to stderr and answers the host as it does without the opt-in.
 
-By default, an explicit `--index` stores the embedded notebook in the repository's `.gortex/` directory. Use `gortex mcp --index /path/to/repo --private-notebook` to keep the same index root and use the persistent user notebook cache instead. The daemon and embedded sessions with an inferred root also use this cache. The flag does not enable embedded mode or move existing entries.
+By default, an explicit `--index` stores the embedded notebook in the repository's `.gortex/` directory. Use `gortex mcp --index /path/to/repo --private-notebook` to keep the same index root and use the persistent user notebook cache instead. The daemon and embedded sessions with an inferred root also use this cache. Notebook entries saved there for one checkout can appear in sessions for other checkouts. The flag does not enable embedded mode or move existing entries.
 
 The embedded server is an agent session like any other MCP client: its working directory is the launch directory when that lies inside the indexed tree, caller-named paths stay confined to the indexed repository, and out-of-repository writes or `track_repository force` are refused. Use the `gortex` CLI against a running daemon for those.
 
@@ -169,15 +169,27 @@ GORTEX_TOOLS=compact gortex mcp
 With that surface, the client receives all 21 names in its first `tools/list`: `explore`, `search`, `read`, `relations`, `trace`, `analyze`, `ask`, `change`, `review`, `pr`, `recall`, `workspace`, `response`, `capabilities`, `edit`, `refactor`, `remember`, `workspace_admin`, `overlay`, `session`, and `publish_review`. They are static for the session—there is no `tools_search` promotion or `tools/list_changed` dependency. `capabilities` discovers operation schemas, not additional tool names. Session-lifetime controls use `session`, for example `{"operation":"subscribe","channel":"diagnostics"}`; durable workspace changes remain under `workspace_admin`.
 
 ```jsonc
+// Search file names with search.files, not workspace.list_files.
+{"name":"search","arguments":{"operation":"files","query":"server.go"}}
+
+// text matches a literal substring by default. Opt in for regex alternation.
+{"name":"search","arguments":{"operation":"text","query":"foo|bar"}}
+{"name":"search","arguments":{"operation":"text","query":"foo|bar","options":{"regexp":true}}}
+
 // Read a source file.
 {"name":"read","arguments":{"target":{"file":"internal/mcp/server.go"}}}
 
 // Preview a file edit; omit dry_run (or set false) to apply it.
 {"name":"edit","arguments":{"target":{"file":"internal/mcp/server.go"},"match":"old text","replacement":"new text","dry_run":true}}
 
-// Fetch the exact schema for a read operation.
-{"name":"capabilities","arguments":{"domain":"read","operation":"file","detail":"schema"}}
+// Preview a batch. Each change uses its own op and fields, not match/replacement.
+{"name":"edit","arguments":{"operation":"batch","changes":[{"op":"edit_file","path":"internal/mcp/server.go","old_string":"old text","new_string":"new text"}],"dry_run":true}}
+
+// Ask for the exact schema and request_shape examples by domain and operation, not query.
+{"name":"capabilities","arguments":{"domain":"edit","operation":"batch","detail":"schema"}}
 ```
+
+In the default coding-agent text view, a literal miss such as `foo|bar` may include a hint about `options.regexp:true`. The search never retries as a regex. Setting `options.regexp:false` or choosing an explicit output format suppresses the hint.
 
 The compact surface delegates to the existing handlers. Existing `agent`, `core`, `full`, and specialist presets retain their legacy schemas; the CLI, HTTP routes, and legacy MCP names remain compatible. Names shared by both surfaces (such as `explore`, `analyze`, and `review`) advertise the compact schema only in a compact session. See the [compact MCP surface specification](mcp-facade-v1.md) for effects, schemas, migration, and acceptance gates.
 
@@ -409,16 +421,18 @@ After a daemon start, a repository is served once warmup registers it, which on 
 
 | State | When | `tools/call` | `initialize` instructions |
 |---|---|---|---|
-| loading | configured, warmup job queued or running | `repo_loading`, `retryable:true`, with `phase`, `percent`, `repo`, `repo_path` | a LOADING preamble ahead of the ordinary instructions |
+| loading | configured, warmup job queued or running (or a background retry attempt is in flight) | `repo_loading`, `retryable:true`, with `phase`, `percent`, `repo`, `repo_path` | a LOADING preamble ahead of the ordinary instructions |
 | rebuilding | configured, warmup is running a whole-repo re-track (forced, high churn, or resuming an interrupted one) | `repo_rebuilding`, `retryable:true`, with this repository's own `phase`, `percent`, `files_done`, `files_total` | a LOADING preamble with the rebuild's progress |
-| prefix collision | the configured root's prefix belongs to another root | `prefix_collision`, `retryable:false`, with `prefix`, `owner_path`, `owner_state` | owner-specific naming guidance |
-| failed | the warmup job ended without registering it | `repo_unavailable`, `retryable:false`, with `reason` | how to repair it |
-| missing | the configured path does not exist | `repo_unavailable`, `retryable:false` | how to repair it |
+| prefix collision | the configured root's prefix belongs to another root | `prefix_collision`, `retryable:false`, with `prefix`, `owner_path`, `owner_state` | owner-specific naming guidance (never retried automatically; native reads allowed) |
+| failed | the warmup job ended without registering it | `repo_unavailable`, `retryable:false`, with `reason` | failure reason, native-read allowance, and whether background retries are still scheduled |
+| missing | the configured path does not exist | `repo_unavailable`, `retryable:false` | restore-or-untrack guidance and native-read allowance (retried once the path returns) |
 | ready | registered | served normally | ordinary |
 
-While loading, `index_health` (also `workspace(operation:"index")`), `capabilities`, `tools_search` and the `subscribe_*` / `unsubscribe_*` tools answer; `index_health` lists only the caller's repository. `track_repository`, `index_repository` and `workspace_admin(operation:"track")` for the repository answer `{status:"already_configured", state:"loading"}`; once its load has failed they run normally, because tracking it again is the repair. Every other tool call, `resources/read` and `prompts/get` returns `repo_loading` (`repo_rebuilding` while rebuilding), and mutations stay refused.
+While loading or unavailable, `index_health` (also `workspace(operation:"index")`), `explain_view`, `capabilities`, `tools_search` and the `subscribe_*` / `unsubscribe_*` tools answer; `index_health` lists only the caller's repository. `track_repository`, `index_repository` and `workspace_admin(operation:"track")` for a loading repository answer `{status:"already_configured", state:"loading"}`; once its load has failed they run normally for manual repair. Every other tool call, `resources/read` and `prompts/get` returns `repo_loading` (`repo_rebuilding` while rebuilding) or `repo_unavailable` / `prefix_collision` (while failed, missing, or colliding), and mutations stay refused.
 
-Tools start working **in place** when the repository registers: no reconnect is needed. The session's cached scope is dropped at registration, and a session whose `initialize` reported the repository as loading receives one `notifications/message` saying it is ready. A directory outside every configured repository still gets `repo_not_tracked`. The control-socket probe that hooks and the CLI pre-flight read reports the same per-repository `state` (`loading`, `ready`, `failed`, `missing`, `prefix_collision`), the hook lets native Read/Grep/Edit through for a loading repository instead of denying them, and the CLI maps `repo_loading` to "the daemon is still loading <repo>" (and `repo_rebuilding` to "the daemon is rebuilding <repo>"): on a terminal it waits up to `--loading-wait` (default 30 s), otherwise it exits with code 75 (`EX_TEMPFAIL`).
+For failed or missing configured repositories (prefix collisions excepted), the daemon runs a background retry loop after warmup: transient causes (WAL pressure and missing paths once the directory exists again) retry on a growing backoff schedule (`5s`, `15s`, `30s`, `60s`, `2m`, `5m`, `10m`), while other failures stop after 3 attempts (and a panicked load stops immediately). Removing the repository from configuration stops retrying it. While an attempt is running, the repository temporarily moves back to `loading` (tools return `repo_loading` and new sessions get the LOADING preamble) before ending `ready` or returning to `repo_unavailable`; once retries stop, the guidance no longer promises another automatic retry.
+
+Tools start working **in place** when the repository registers: no reconnect is needed. The session's cached scope is dropped at registration, and a session whose `initialize` reported the repository as loading receives one `notifications/message` saying it is ready. A directory outside every configured repository still gets `repo_not_tracked`. The control-socket probe that hooks and the CLI pre-flight read reports the same per-repository `state` (`loading`, `ready`, `failed`, `missing`, `prefix_collision`), the hook lets native Read/Grep/Edit through for `loading`, `failed`, `missing`, and `prefix_collision` repositories instead of denying them (never trapping an agent with both graph tools and native reads refused), and the CLI maps `repo_loading` to "the daemon is still loading <repo>" (and `repo_rebuilding` to "the daemon is rebuilding <repo>"): on a terminal it waits up to `--loading-wait` (default 30 s), otherwise it exits with code 75 (`EX_TEMPFAIL`).
 
 A known prefix collision takes precedence over loading guidance: re-tracking
 that configured root returns `prefix_collision`, never `already_configured`.
@@ -666,8 +680,8 @@ the durable transaction. The server allocates one if omitted and includes it in
 the success or `batch_transaction={...}` deadline response. Supply the ID
 before sending the edit if you need to recover from losing the entire reply.
 
-Clients can opt in with the tool argument `commit_evidence: "v1"` on `edit.batch`
-or `batch_edit`. Check the advertised enum first. Only the original committing
+Clients can request `commit_evidence: "v1"` or `commit_evidence: "v2"` on
+`edit.batch` or `batch_edit`. Check the advertised enum first. Only the original committing
 invocation receives `result._meta["gortex/commit_evidence"]`, even when graph
 publication is pending. **A deadline response carries no evidence**, even if
 the transaction subsequently commits. Previews, failures, rollback, status,
@@ -677,6 +691,8 @@ The envelope shares `version`, `transaction_id`, `disk_status` and, for linked
 worktrees, `checkout_id`, `checkout_incarnation` and `checkout_root` across its
 `files`. Each changed file has its resolved absolute `path`, `before_sha256` and
 `after_sha256` (empty for absence). No source text is returned in evidence.
+`version` echoes the requested version. In v2, optional `graph_status` mirrors
+the response at reply time. It is for display, not proof of the write.
 
 - `replacements` lists actual execution order, one entry per occurrence, including
   `replace_all`. `edit_index` indexes the original request array from zero. `offset`
@@ -691,6 +707,27 @@ worktrees, `checkout_id`, `checkout_incarnation` and `checkout_root` across its
   `replacement_limit` (1,024 occurrences per batch), or `missing_replacements`
   (the write committed but no replacement record was available). Skip these
   files unless you already have both verified images.
+
+For exact matches both versions use the request bytes verbatim. Version 1
+omits replacements for the entire file if any match needed line-ending
+normalization. In v2, each such `edit_file` or `edit_symbol` occurrence has
+an `eol` field. Exact occurrences never have it. To reverse a normalized match:
+
+1. Replace CRLF with LF **once** in both request fragments, preserving lone CRs.
+2. Restore each LF in the old fragment using `eol`: `lf` or `crlf` for a uniform
+   removed span, or `mixed` with `crlf_mask`. Only mixed spans have a mask.
+   Decode it as canonical padded standard Base64, one bit per LF, least
+   significant bit first in each byte. A set bit means CRLF; clear means LF.
+   The byte length is the LF count rounded up to whole bytes (eight LFs per
+   byte). Unused high bits are zero.
+3. Expand each LF in the new fragment to CRLF only if a strict majority of
+   the removed span's line endings were CRLF. Ties use LF. Check these actual
+   bytes against `inserted_bytes` and the file at `offset` before reversing.
+   Different occurrences of `replace_all` can have different lengths.
+
+If the original span cannot be reconstructed or the batch would exceed
+64 KiB of decoded masks, v2 reports `reason: "eol_normalized"` for the whole
+file instead of returning partial evidence.
 
 Query the original checkout with `change` operation `receipt` and
 `options.transaction_id`, or ask for batch status without edits. Neither lookup
@@ -926,7 +963,7 @@ Gortex captures every large tool response into a bounded per-session ring; these
 |------|-------------|
 | `get_communities` | Functional clusters (Louvain). Without `id`: list all. With `id`: members and cohesion for one community. Members and files are clamped to the session workspace; the partition is global, so a `repo`/`project`/`scope` narrowing is widened to the workspace and the response discloses it |
 | `get_processes` | Discovered execution flows. Without `id`: list all. With `id`: step-by-step trace. Clamped to the session workspace and narrowed further by `repo`/`project`/`scope` — out-of-scope steps are excised by subtree so the surviving chain keeps its real call shape |
-| `detect_changes` | Git diff mapped to affected symbols, plus a file-level view (`changed_files` / `file_changes` with added/modified/deleted/renamed) that stays populated for changes carrying no indexed symbol. Untracked and ignored files are not observed — every scope reads `git diff`. When Git cannot discover a repository from a plain folder, detect answers `not_a_git_repository` with a hint to `change(operation:"ranges")`, which reads the graph. |
+| `detect_changes` | Git diff mapped to affected symbols, plus a file-level view (`changed_files` / `file_changes` with added/modified/deleted/renamed) that stays populated for changes carrying no indexed symbol. Optional `path` (`change.detect` → `target.file`) selects one file, including both sides of a rename. `unstaged` and `all` include non-ignored untracked files; `staged` and `compare` use tracked diff entries only. When Git cannot discover a repository from a plain folder, detect answers `not_a_git_repository` with a hint to `change(operation:"ranges")`, which reads the graph. |
 | `index_repository` | Index or re-index a repository path |
 | `reindex_repository` | Incrementally re-index a tracked repository — whole-root, or scoped to an optional `paths` subset. Multi-repo aware |
 | `contracts` | API contracts. `action: "list"` (default): detected HTTP/gRPC/GraphQL/topics/WebSocket/env/OpenAPI. `action: "check"`: orphan providers/consumers |
@@ -972,7 +1009,9 @@ The in-graph coverage tools above (`analyze kind=coverage*`, `index_health` lang
 
 ## PR review
 
-A graph-grounded pull-request review surface. The forge-data tools self-serve PR data via the daemon's own forge client (needs `GH_TOKEN` / `GITHUB_TOKEN` in the daemon environment), or accept caller-supplied data to skip the network; all are read-only. The review gate is AST-grounded — the deterministic correctness rulepack runs over the changeset and a graph-grounding pass drops false positives, with an opt-in LLM fold-in. The CLI exposes the same surface as `gortex prs` / `gortex review` ([cli.md](cli.md#pull-request-review)).
+The `pr` tools read PR data using the daemon's `GH_TOKEN`, then `GITHUB_TOKEN`, then (only with `GORTEX_USE_GH_AUTH=1`) its GitHub CLI login. Run `gh auth login` and start or restart the daemon under the same OS account with `gh` on `PATH` or a trusted absolute `GORTEX_GH_PATH`. These are operator settings, not tool arguments. Authorized clients can also use those credentials to post comments through an explicit `publish_review` call (legacy `post_review`). Supply PRs and changed files to avoid GitHub and `gh` lookups; see [authentication and offline inputs](actions/README.md#providing-a-github-token-to-the-daemon).
+
+The review gate is AST-grounded — the deterministic correctness rulepack runs over the changeset and a graph-grounding pass drops false positives, with an opt-in LLM fold-in. The CLI exposes the same surface as `gortex prs` / `gortex review` ([cli.md](cli.md#pull-request-review)).
 
 | Tool | Description |
 |------|-------------|
@@ -1108,6 +1147,10 @@ Selector and freshness behavior depends on whether the request needs source byte
 | File read with a nonempty `context.keep`, or explicit graph capability requirements | With strict freshness | Uses graph selection and freshness rules above; a dedicated checkout's unsupported graph request remains `capability_unavailable`. |
 
 For dedicated/base graph reads, remove `require_fresh` (and its `wait_deadline`) to read the indexed graph. Selecting `base` alone does not make that graph working-copy fresh. The same consistency controls are accepted inside a facade request's `options` object. Scope, checkout accessibility, catalog failures, and primary readiness are checked before disclosing an unsupported worktree capability.
+
+For live source searches (`search.text` and lexical `search.symbols`), read `source_evidence.coverage` before treating zero matches as evidence of absence. `complete` means the search finished over a nonempty eligible scope (`corpus_complete:true`). `no_eligible_files` means nothing was searched; `excluded_by_policy` means the requested path spelling is excluded, **not** that the file exists. `limit_reached` and `partial` indicate an unfinished scan. `verified` describes snapshot bytes, not search completeness. `files_scanned` counts files actually searched, including declaration prefiltering; paging or trimming displayed rows does not shorten a completed scan. Separately granted files have their own `grant_evidence`.
+
+`search.files` searches indexed names and authorized file grants, not the filesystem. On a miss, `coverage:no_indexed_files` means no file names were available in scope. `query_path_excluded_by_policy:true` qualifies the literal repository-relative spelling of a name query, not all possible substring matches. Neither field proves a file exists or is missing on disk.
 
 Defaults that were not required are still evaluated and reported under `degraded_capabilities`. A request the base corpus serves is exempt: the base is a plain whole index with no producer rows to read.
 

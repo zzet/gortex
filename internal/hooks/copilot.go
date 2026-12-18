@@ -335,7 +335,7 @@ func copilotPreToolUse(in copilotInput, port int, mode Mode) (string, int) {
 	// mandates Gortex MCP tools; while the daemon cannot serve them, blocking
 	// a call and pointing at them deadlocks the agent.
 	if daemonUp {
-		if result := applyMode(input, isGortexTool, mode, enrich(input, port)); result.deny {
+		if result := mode.evaluateToolCall(input, isGortexTool, port); result.deny {
 			out = marshalCopilot(copilotPreToolUseResponse{
 				PermissionDecision:       "deny",
 				PermissionDecisionReason: result.reason,

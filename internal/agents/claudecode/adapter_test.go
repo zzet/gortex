@@ -2,15 +2,19 @@ package claudecode
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/agentstest"
+	"github.com/zzet/gortex/internal/testenv"
 )
 
 func TestInstallPermissionsMigratesWildcardButPreservesCustomPolicy(t *testing.T) {
@@ -48,6 +52,45 @@ func TestInstallPermissionsMigratesWildcardButPreservesCustomPolicy(t *testing.T
 			t.Fatalf("custom permission list was widened: %s", body)
 		}
 	})
+}
+
+// TestInstallPermissionsLeavesMalformedPermissions: a permissions value that
+// is not an object, or an allow that is not a list, panicked the merge. The
+// file is left as it is and the error names it; null is an absent value, as
+// it is for the whole file.
+func TestInstallPermissionsLeavesMalformedPermissions(t *testing.T) {
+	for _, before := range []string{`{"permissions":"x"}`, `{"permissions":["x"]}`,
+		`{"permissions":{"allow":"x"}}`, `{"permissions":{"allow":{"x":true}}}`} {
+		t.Run(before, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "settings.json")
+			if err := os.WriteFile(path, []byte(before), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for _, dryRun := range []bool{true, false} {
+				if _, err := installPermissions(io.Discard, path, userMCPToolPrefix, agents.ApplyOpts{DryRun: dryRun}); err == nil || !strings.Contains(err.Error(), path) {
+					t.Errorf("dry run %v: error = %v, want one naming %s", dryRun, err, path)
+				}
+			}
+			if after, _ := os.ReadFile(path); string(after) != before {
+				t.Errorf("%s was rewritten to %s", path, after)
+			}
+		})
+	}
+	for _, before := range []string{`{"permissions":null}`, `{"permissions":{"allow":null}}`} {
+		t.Run(before, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "settings.json")
+			if err := os.WriteFile(path, []byte(before), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := installPermissions(io.Discard, path, userMCPToolPrefix, agents.ApplyOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			body, _ := os.ReadFile(path)
+			if !strings.Contains(string(body), userMCPToolPrefix+"read") {
+				t.Errorf("the rule was not merged into %s: %s", path, body)
+			}
+		})
+	}
 }
 
 // TestClaudeCodeProjectModeCreatesCanonicalArtifacts is the
@@ -1206,5 +1249,318 @@ func TestInstructionsSwitchAddsNoSkillsWithPlugin(t *testing.T) {
 		if _, err := os.Stat(path); err == nil {
 			t.Errorf("the switch left or added %s", path)
 		}
+	}
+}
+
+// teamBlock is what `gortex init --team` merges into the project's shared
+// settings (#971).
+const teamBlock = `{
+  "extraKnownMarketplaces": {
+    "gortex": {
+      "source": { "source": "github", "repo": "gortexhq/claude-plugin" },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": { "gortex@gortex": true }
+}`
+
+// teamTestEnv is pluginTestEnv for `gortex init --team`, with the user's home
+// directory under the temporary home as well.
+func teamTestEnv(t *testing.T) agents.Env {
+	t.Helper()
+	env := pluginTestEnv(t)
+	testenv.SetHome(t, env.Home)
+	env.TeamPlugin = true
+	return env
+}
+
+// settingsObject parses a settings file body; an empty or `null` body is an
+// empty object.
+func settingsObject(t *testing.T, body string) map[string]any {
+	t.Helper()
+	object := map[string]any{}
+	if strings.TrimSpace(body) != "" {
+		if err := json.Unmarshal([]byte(body), &object); err != nil {
+			t.Fatalf("parse %s: %v", body, err)
+		}
+	}
+	if object == nil {
+		object = map[string]any{}
+	}
+	return object
+}
+
+// TestInitTeamEnablesPluginInSharedSettings: `gortex init --team` adds the
+// gortex marketplace and the enabled plugin to the project's settings.json,
+// whether the file is missing, empty or already carries a team's settings,
+// and changes nothing else in it. The same run leaves the MCP server and the
+// hooks to the plugin (#962), and a second run changes nothing.
+func TestInitTeamEnablesPluginInSharedSettings(t *testing.T) {
+	for _, tc := range []struct{ name, before string }{
+		{name: "missing"},
+		{name: "empty", before: "\n"},
+		{name: "null", before: "null"},
+		{name: "team settings", before: `{
+  "model": "claude-sonnet-5",
+  "permissions": {"allow": ["Bash(make test)"], "deny": ["Read(./.env)"]},
+  "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "./lint.sh"}]}]},
+  "extraKnownMarketplaces": {"acme": {"source": {"source": "git", "url": "https://git.example.com/acme.git"}}},
+  "enabledPlugins": {"fmt@acme": true, "gortex@acme": false},
+  "cleanupPeriodDays": 7
+}`},
+		{name: "marketplace already there", before: `{"extraKnownMarketplaces":{"gortex":{"source":{"source":"github","repo":"gortexhq/claude-plugin"},"autoUpdate":true}}}`},
+		{name: "plugin already on", before: gortexPluginOn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := teamTestEnv(t)
+			settings := filepath.Join(env.Root, ".claude", "settings.json")
+			if tc.before != "" {
+				writeSettingsFile(t, settings, tc.before)
+			}
+
+			// The merge alone: the file is what it was, plus the two entries.
+			if _, notes, err := enableTeamPlugin(io.Discard, settings, agents.ApplyOpts{}); err != nil || len(notes) != 0 {
+				t.Fatalf("enableTeamPlugin: notes %v, err %v", notes, err)
+			}
+			want := settingsObject(t, tc.before)
+			for key, entries := range settingsObject(t, teamBlock) {
+				section, _ := want[key].(map[string]any)
+				if section == nil {
+					section = map[string]any{}
+					want[key] = section
+				}
+				maps.Copy(section, entries.(map[string]any))
+			}
+			merged, err := os.ReadFile(settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := settingsObject(t, string(merged)); !reflect.DeepEqual(got, want) {
+				t.Errorf("settings.json = %v, want %v", got, want)
+			}
+
+			res, err := New().Apply(env, agents.ApplyOpts{})
+			if err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			if len(res.Warnings) != 0 {
+				t.Errorf("warnings: %v", res.Warnings)
+			}
+			if _, err := os.Stat(filepath.Join(env.Root, ".mcp.json")); err == nil {
+				t.Error("init wrote .mcp.json next to the plugin it enabled")
+			}
+			if local := filepath.Join(env.Root, ".claude", "settings.local.json"); hasGortexHooks(t, local) {
+				t.Errorf("init wrote hooks into %s next to the plugin it enabled", local)
+			}
+			for _, rule := range allowedPermissions(t, settings) {
+				if strings.HasPrefix(rule, userMCPToolPrefix) {
+					t.Errorf("permission rule %q names the MCP server the plugin replaces", rule)
+				}
+			}
+
+			written, _ := os.ReadFile(settings)
+			res, err = New().Apply(env, agents.ApplyOpts{})
+			if err != nil {
+				t.Fatalf("second apply: %v", err)
+			}
+			for _, f := range res.Files {
+				if f.Path == settings && f.Action != agents.ActionSkip {
+					t.Errorf("second run: %s %s", f.Action, f.Path)
+				}
+			}
+			if again, _ := os.ReadFile(settings); string(again) != string(written) {
+				t.Errorf("second run rewrote %s:\n%s\nwas:\n%s", settings, again, written)
+			}
+		})
+	}
+}
+
+// TestInitTeamLeavesExistingEntries: --team only adds what is missing. A
+// gortex marketplace entry the file already has stays as it is and the plugin
+// is enabled from it, which init says once. With the plugin turned off in the
+// shared settings, or a gortex plugin of another marketplace turned on, --team
+// adds nothing and says so on every run; --force changes none of this.
+func TestInitTeamLeavesExistingEntries(t *testing.T) {
+	const acme = `"acme":{"source":{"source":"git","url":"https://git.example.com/acme.git"}}`
+	for _, tc := range []struct {
+		name, before, note string
+		enables, mcp       bool
+	}{
+		{name: "same repository, no autoUpdate", enables: true, note: "marketplace entry of its own",
+			before: `{"extraKnownMarketplaces":{"gortex":{"source":{"source":"github","repo":"gortexhq/claude-plugin"}}}}`},
+		{name: "auto-update off", enables: true, note: "marketplace entry of its own",
+			before: `{"extraKnownMarketplaces":{"gortex":{"source":{"source":"github","repo":"gortexhq/claude-plugin"},"autoUpdate":false}}}`},
+		{name: "a mirror", enables: true, note: "marketplace entry of its own",
+			before: `{"extraKnownMarketplaces":{"gortex":{"source":{"source":"git","url":"https://git.example.com/gortex.git","ref":"v1"}}}}`},
+		{name: "plugin off", mcp: true, note: "gortex@gortex to false",
+			before: `{"enabledPlugins":{"gortex@gortex":false}}`},
+		{name: "another marketplace's plugin on", note: "already enables gortex@acme",
+			before: `{"extraKnownMarketplaces":{` + acme + `},"enabledPlugins":{"gortex@acme":true}}`},
+	} {
+		for _, force := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, force %v", tc.name, force), func(t *testing.T) {
+				env := teamTestEnv(t)
+				settings := filepath.Join(env.Root, ".claude", "settings.json")
+				writeSettingsFile(t, settings, tc.before)
+				want := settingsObject(t, tc.before)
+				if tc.enables {
+					want["enabledPlugins"] = map[string]any{"gortex@gortex": true}
+				}
+
+				res, err := New().Apply(env, agents.ApplyOpts{Force: force})
+				if err != nil {
+					t.Fatalf("apply: %v", err)
+				}
+				if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], tc.note) {
+					t.Errorf("warnings = %q, want one containing %q", res.Warnings, tc.note)
+				}
+				written, _ := os.ReadFile(settings)
+				got := settingsObject(t, string(written))
+				delete(got, "permissions")
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("settings.json = %v, want %v", got, want)
+				}
+				if _, err := os.Stat(filepath.Join(env.Root, ".mcp.json")); (err == nil) != tc.mcp {
+					t.Errorf(".mcp.json written: %v, want %v", err == nil, tc.mcp)
+				}
+
+				res, err = New().Apply(env, agents.ApplyOpts{Force: force})
+				if err != nil {
+					t.Fatalf("second apply: %v", err)
+				}
+				wantAgain := 1
+				if tc.enables {
+					wantAgain = 0
+				}
+				if len(res.Warnings) != wantAgain {
+					t.Errorf("second run: %d warnings %q, want %d", len(res.Warnings), res.Warnings, wantAgain)
+				}
+			})
+		}
+	}
+}
+
+// TestInitTeamUsesMarketplaceAlias: Claude Code ignores additionalMarketplaces
+// once the same file also has extraKnownMarketplaces, so in a file that uses
+// the alias the gortex entry joins it.
+func TestInitTeamUsesMarketplaceAlias(t *testing.T) {
+	settings := filepath.Join(t.TempDir(), "settings.json")
+	writeSettingsFile(t, settings, `{"additionalMarketplaces":{"acme":{"source":{"source":"git","url":"https://git.example.com/acme.git"}}}}`)
+	if _, _, err := enableTeamPlugin(io.Discard, settings, agents.ApplyOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	written, _ := os.ReadFile(settings)
+	after := settingsObject(t, string(written))
+	markets, _ := after["additionalMarketplaces"].(map[string]any)
+	if _, canonical := after["extraKnownMarketplaces"]; canonical || markets["acme"] == nil || markets["gortex"] == nil {
+		t.Errorf("the gortex marketplace did not join the alias:\n%s", written)
+	}
+}
+
+// TestInitTeamLeavesUnmergeableSettings: --team stops before writing anything
+// when the shared settings are not a JSON object, or one of the two sections
+// is not, instead of replacing what it cannot merge into. It stops the same
+// way when the permissions the run adds its rule to later cannot take it.
+func TestInitTeamLeavesUnmergeableSettings(t *testing.T) {
+	for _, before := range []string{`{"permissions":`, `{"model": "opus",}`, `[]`, `"text"`,
+		`{"enabledPlugins":["gortex@gortex"]}`, `{"extraKnownMarketplaces":"gortex"}`,
+		`{"permissions":"x"}`, `{"permissions":{"allow":"x"}}`} {
+		t.Run(before, func(t *testing.T) {
+			env := teamTestEnv(t)
+			settings := filepath.Join(env.Root, ".claude", "settings.json")
+			writeSettingsFile(t, settings, before)
+
+			if _, err := New().Apply(env, agents.ApplyOpts{}); err == nil || !strings.Contains(err.Error(), settings) {
+				t.Errorf("apply error = %v, want one naming %s", err, settings)
+			}
+			if after, _ := os.ReadFile(settings); string(after) != before {
+				t.Errorf("%s was rewritten to %s", settings, after)
+			}
+			entries, err := os.ReadDir(env.Root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if names, _ := os.ReadDir(filepath.Join(env.Root, ".claude")); len(entries) != 1 || len(names) != 1 {
+				t.Errorf("init wrote next to the settings it could not merge into: %v, %v", entries, names)
+			}
+		})
+	}
+}
+
+// TestInitTeamDryRunMatchesRun: a dry run writes nothing and plans what the
+// run then does. What --team commits follows the shared settings alone: with
+// the plugin on there, .mcp.json is left to it and the permission rule names
+// its tools, and with the plugin kept off there the run writes both for the
+// MCP server. The runner's local and user settings decide only the local
+// hooks, whether they turn the plugin off or turn one on.
+func TestInitTeamDryRunMatchesRun(t *testing.T) {
+	const off = `{"enabledPlugins":{"gortex@gortex":false}}`
+	for _, tc := range []struct {
+		name, user, project, local string
+		team, mcp                  agents.ActionKind
+		hooks                      bool
+	}{
+		{name: "plugin on", team: agents.ActionWouldCreate, mcp: agents.ActionSkip},
+		{name: "off in local settings", local: off, team: agents.ActionWouldCreate, mcp: agents.ActionSkip, hooks: true},
+		{name: "kept off in shared settings", project: off, team: agents.ActionSkip, mcp: agents.ActionWouldCreate, hooks: true},
+		{name: "kept off in shared settings, on in local settings", project: off, local: gortexPluginOn, team: agents.ActionSkip, mcp: agents.ActionWouldCreate},
+		{name: "kept off in shared settings, another on in user settings", user: `{"enabledPlugins":{"gortex@acme":true}}`, project: off, team: agents.ActionSkip, mcp: agents.ActionWouldCreate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := teamTestEnv(t)
+			writeTestSettings(t, env, tc.user, tc.project, tc.local)
+			settings := filepath.Join(env.Root, ".claude", "settings.json")
+			local := filepath.Join(env.Root, ".claude", "settings.local.json")
+			mcp := filepath.Join(env.Root, ".mcp.json")
+
+			res, err := New().Apply(env, agents.ApplyOpts{DryRun: true})
+			if err != nil {
+				t.Fatalf("dry run: %v", err)
+			}
+			if after, _ := os.ReadFile(settings); string(after) != tc.project {
+				t.Errorf("dry run wrote %s: %s", settings, after)
+			}
+			for _, path := range []string{mcp, filepath.Join(env.Root, "CLAUDE.md")} {
+				if _, err := os.Stat(path); err == nil {
+					t.Errorf("dry run wrote %s", path)
+				}
+			}
+			planned := map[string]agents.ActionKind{}
+			for _, f := range res.Files {
+				if _, seen := planned[f.Path]; !seen {
+					planned[f.Path] = f.Action
+				}
+			}
+			if planned[settings] != tc.team || planned[mcp] != tc.mcp {
+				t.Errorf("dry run plans %s for settings.json and %s for .mcp.json, want %s and %s",
+					planned[settings], planned[mcp], tc.team, tc.mcp)
+			}
+			if _, hooks := planned[local]; hooks != tc.hooks {
+				t.Errorf("dry run plans hooks in %s: %v, want %v", local, hooks, tc.hooks)
+			}
+
+			if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			if _, err := os.Stat(mcp); (err == nil) != (tc.mcp == agents.ActionWouldCreate) {
+				t.Errorf("the dry run planned %s for .mcp.json, but the run disagreed: %v", tc.mcp, err)
+			}
+			prefix := userMCPToolPrefix
+			if tc.mcp == agents.ActionSkip {
+				prefix = pluginMCPToolPrefix
+			}
+			allow := allowedPermissions(t, settings)
+			if len(allow) != len(agents.CompactMCPAutoApproveTools()) {
+				t.Errorf("%s allows %v, want one rule per read-only tool", settings, allow)
+			}
+			for _, rule := range allow {
+				if !strings.HasPrefix(rule, prefix) {
+					t.Errorf("%s allows %q, want the %s tool names the shared settings call for", settings, rule, prefix)
+				}
+			}
+			if hooks := hasGortexHooks(t, local); hooks != tc.hooks {
+				t.Errorf("hooks in %s: %v, want %v", local, hooks, tc.hooks)
+			}
+		})
 	}
 }
