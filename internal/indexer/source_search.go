@@ -144,6 +144,24 @@ func (idx *Indexer) sourceSearchMatcher(patterns []string) *excludes.Matcher {
 	return idx.sourceSearchCompiled
 }
 
+// SourceSearchPolicyExcludes tests a spelling, not the existence of a file.
+// Use only the selected checkout's flat policy: loading per-directory ignores
+// for a caller-supplied path would probe directories the walk never admitted.
+func (idx *Indexer) SourceSearchPolicyExcludes(root, relPath string, patterns []string) bool {
+	abs, ok := absWithinRoot(root, relPath)
+	if !ok || idx == nil {
+		return false
+	}
+	matcher := idx.sourceSearchMatcher(patterns)
+	// Agent config exceptions distinguish allowed folders from allowed files.
+	if excludes.InAgentConfigDir(relPath) {
+		return sourceSearchExcluded(matcher, nil, root, abs, excludes.IsAgentConfigMCPDir(relPath))
+	}
+	// A scope can name a directory even without a trailing slash. Unlike a
+	// watcher deciding whether to suppress an event, either rule is relevant.
+	return sourceSearchExcluded(matcher, nil, root, abs, false) || sourceSearchExcluded(matcher, nil, root, abs, true)
+}
+
 // PendingSourceSearchPathFilter applies the source-search exclusion rules to
 // already committed pending paths. Parser/language/extraction limits do not
 // hide their current text when a graph projection was refused. The returned

@@ -61,6 +61,31 @@ func (p *parkedCoordinatorLayers) generations() []int64 {
 	return append(out, p.routedCommit, p.routedDirty)
 }
 
+func (p *parkedCoordinatorLayers) withinRetainedTTL(id int64, now time.Time, ttl time.Duration) bool {
+	if ttl <= 0 {
+		return true
+	}
+	meta, known := p.retainedMeta[id]
+	return !known || meta.lastUsedAt.IsZero() || now.Sub(meta.lastUsedAt) <= ttl
+}
+
+func (p *parkedCoordinatorLayers) retainsCached(generationID int64, now time.Time, ttl time.Duration) bool {
+	if p == nil || generationID <= 0 {
+		return false
+	}
+	for _, entry := range p.retained {
+		if entry.generationID == generationID && p.withinRetainedTTL(entry.generationID, now, ttl) {
+			return true
+		}
+	}
+	for _, entry := range p.retainedDirty {
+		if entry.generationID == generationID && p.withinRetainedTTL(entry.generationID, now, ttl) {
+			return true
+		}
+	}
+	return false
+}
+
 // protected lists the generations the retirement sweep must not discover
 // while the layers are parked: the routed hints always, and a cached layer as
 // long as a live coordinator would still keep it (the retained-layer TTL,
@@ -70,21 +95,14 @@ func (p *parkedCoordinatorLayers) protected(now time.Time, ttl time.Duration) []
 	if p == nil {
 		return nil
 	}
-	keep := func(id int64) bool {
-		if ttl <= 0 {
-			return true
-		}
-		meta, known := p.retainedMeta[id]
-		return !known || meta.lastUsedAt.IsZero() || now.Sub(meta.lastUsedAt) <= ttl
-	}
 	out := make([]int64, 0, len(p.retained)+len(p.retainedDirty)+2)
 	for _, entry := range p.retained {
-		if keep(entry.generationID) {
+		if p.withinRetainedTTL(entry.generationID, now, ttl) {
 			out = append(out, entry.generationID)
 		}
 	}
 	for _, entry := range p.retainedDirty {
-		if keep(entry.generationID) {
+		if p.withinRetainedTTL(entry.generationID, now, ttl) {
 			out = append(out, entry.generationID)
 		}
 	}
@@ -352,6 +370,27 @@ func (l *CheckoutLifecycle) addParkedRetained(retained map[int64]struct{}, now t
 		}
 	}
 	return retained
+}
+
+// anyParkedCheckoutRetains reports whether any parked checkout holds
+// generationID in a TTL-valid reuse cache or, when allowRouted is true, in its
+// routed slot hints.
+func (l *CheckoutLifecycle) anyParkedCheckoutRetains(generationID int64, now time.Time, allowRouted bool) bool {
+	if l == nil || generationID <= 0 {
+		return false
+	}
+	ttl := retainedLayerTTL()
+	l.coordMu.Lock()
+	defer l.coordMu.Unlock()
+	for _, record := range l.parked {
+		if allowRouted && (record.layers.routedCommit == generationID || record.layers.routedDirty == generationID) {
+			return true
+		}
+		if record.layers.retainsCached(generationID, now, ttl) {
+			return true
+		}
+	}
+	return false
 }
 
 // The park loop.

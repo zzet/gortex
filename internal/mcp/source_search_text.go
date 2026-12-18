@@ -13,8 +13,22 @@ import (
 )
 
 type sourceTextUsage struct {
+	// Resource accounting includes verified buffers even after a full page.
 	files int
 	bytes int64
+
+	scanned int
+	partial bool
+}
+
+// beginScan counts eligible text files and reports whether there are lines
+// to search. Empty files are complete negatives, not a synthetic blank line.
+func (u *sourceTextUsage) beginScan(source []byte) bool {
+	if trigram.IsBinary(source) {
+		return false
+	}
+	u.scanned++
+	return len(source) != 0
 }
 
 func (u sourceTextUsage) nextReadLimit() (int64, error) {
@@ -36,25 +50,29 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 			return mcp.NewToolResultError("search_text: invalid regexp: " + err.Error()), nil
 		}
 	}
-	files, err := s.sourceSearchSnapshot(ctx, view, pathFilter, resolved)
+	corpus, err := s.sourceSearchSnapshot(ctx, view, pathFilter, resolved)
 	if err != nil {
 		if errors.Is(err, indexer.ErrSourceSearchBudget) {
-			return s.fallbackSourceSearch(ctx, req, view, s.handleSearchText)
+			return s.fallbackSourceSearch(ctx, req, view, func(fbCtx context.Context, fbReq mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				if fbView := requestViewFromContext(fbCtx); fbView != nil && view != nil && view.requestedSelector.Kind != "" {
+					fbView.requestedSelector = view.requestedSelector
+				}
+				return s.handleSearchText(fbCtx, fbReq)
+			})
 		}
 		return mcp.NewToolResultError("search_text: " + err.Error()), nil
 	}
 	matches := make([]enrichedTextMatch, 0)
 	idx := s.sourceSearchIndexer(view)
-	usage := sourceTextUsage{files: len(files)}
-	for _, file := range files {
-		usage.bytes += int64(len(file.content))
+	usage := sourceTextUsage{files: len(corpus.files), bytes: corpus.bytes}
+	for _, file := range corpus.files {
 		if len(matches) >= limit {
-			continue
+			break
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		current, err := s.scanSourceSearchText(ctx, idx, file.abs, sourceSearchGraphPath(view, file.path), file.content, query, expression, limit-len(matches))
+		current, err := s.scanSourceSearchText(ctx, idx, file.abs, sourceSearchGraphPath(view, file.path), file.content, query, expression, limit-len(matches), &usage)
 		if err != nil {
 			return nil, err
 		}
@@ -63,7 +81,13 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	checkoutFiles := usage.files
+	checkoutScanned := usage.scanned
+	incomplete := ""
+	if len(matches) >= limit {
+		incomplete = "limit_reached"
+	} else if usage.partial {
+		incomplete = "partial"
+	}
 	grantMatches, err := s.grantTextMatches(ctx, req, resolved, pathFilter, query, useRegexp, limit-len(matches), &usage)
 	if err != nil {
 		return mcp.NewToolResultError("search_text: " + err.Error()), nil
@@ -77,11 +101,11 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 	}
 	resp := map[string]any{
 		"query": query, "matches": matches, "count": len(matches), "symbols_enriched": false,
-		"source_evidence": map[string]any{"verified": true, "corpus_complete": true, "files_scanned": checkoutFiles},
+		"source_evidence": corpus.evidence(checkoutScanned, incomplete),
 	}
 	// Each grant is verified on its own, so the checkout snapshot claim does not cover grant matches.
-	if grantFiles := usage.files - checkoutFiles; grantFiles > 0 {
-		resp["grant_evidence"] = map[string]any{"verified_per_file": true, "snapshot": false, "files_scanned": grantFiles}
+	if usage.files > len(corpus.files) {
+		resp["grant_evidence"] = map[string]any{"verified_per_file": true, "snapshot": false, "files_scanned": usage.scanned - checkoutScanned}
 	}
 	if len(matches) >= limit {
 		resp["_truncated_by_limit"] = true
@@ -92,17 +116,22 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 			resp["_limit_requested"] = requestedLimit
 		}
 	}
-	return s.respondScopedJSONOrTOON(ctx, req, resp, resolved)
+	return s.respondSearchText(ctx, req, resp, matches, resolved)
 }
 
 // Shared by the automatic source lane and canonical pending-file merge. Keep
 // the byte decoder, binary guard, redaction and line semantics identical.
-func (s *Server) scanSourceSearchText(ctx context.Context, idx *indexer.Indexer, abs, path string, raw []byte, query string, expression *regexp.Regexp, limit int) ([]enrichedTextMatch, error) {
-	if len(raw) == 0 || len(raw) > 64<<20 {
+func (s *Server) scanSourceSearchText(ctx context.Context, idx *indexer.Indexer, abs, path string, raw []byte, query string, expression *regexp.Regexp, limit int, usage *sourceTextUsage) ([]enrichedTextMatch, error) {
+	if len(raw) > 64<<20 {
+		usage.partial = true
 		return nil, nil
 	}
 	source := idx.DecodeSourceSearchText(abs, raw)
-	if trigram.IsBinary(source) || len(source) > 64<<20 {
+	if len(source) > 64<<20 {
+		usage.partial = true
+		return nil, nil
+	}
+	if !usage.beginScan(source) {
 		return nil, nil
 	}
 	lang := s.detectLanguageForContent(abs, source[:min(512, len(source))])

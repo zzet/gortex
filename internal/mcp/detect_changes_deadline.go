@@ -17,32 +17,6 @@ import (
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
-// detectDiffRoot resolves the same tree for full and deadline-limited answers.
-func (s *Server) detectDiffRoot(ctx context.Context, req mcp.CallToolRequest) (repoRoot, repoPrefix string, err error) {
-	repoSelector := req.GetString("repo", "")
-	if root := s.embeddedIndexRoot; root != "" {
-		if repoSelector != "" && !sameEmbeddedDiffRoot(root, repoSelector) {
-			return "", "", fmt.Errorf("repo %q does not match the embedded index", repoSelector)
-		}
-		return root, "", nil
-	}
-	repoSelector = strings.TrimSpace(repoSelector)
-	control := checkoutControlFromContext(ctx)
-	if control != nil && control.CheckoutScoped {
-		err = control.validateRepoSelector(repoSelector)
-		repoRoot, repoPrefix = control.Checkout.RootPath, control.RepoPrefix
-	} else {
-		repoRoot, repoPrefix, err = s.resolveDiffRoot(ctx, repoSelector)
-	}
-	if err != nil {
-		return "", "", err
-	}
-	if err = s.repoPrefixInSessionScope(ctx, repoPrefix, repoPrefix); err != nil {
-		return "", "", err
-	}
-	return repoRoot, repoPrefix, nil
-}
-
 func sameEmbeddedDiffRoot(root, candidate string) bool {
 	if !filepath.IsAbs(candidate) {
 		return false
@@ -79,10 +53,6 @@ func embeddedIndexMatches(root string) bool {
 	return err == nil && os.SameFile(want, actual)
 }
 
-// detectByDeadlineRunKey marks the full run an answer_deadline call starts,
-// so that run does not start another.
-type detectByDeadlineRunKey struct{}
-
 // detectAnswerDeadline is the caller's answer_deadline, or false when it sent
 // none or one that is not a future RFC3339 time.
 func detectAnswerDeadline(req mcp.CallToolRequest) (time.Time, bool) {
@@ -102,21 +72,13 @@ func detectAnswerDeadline(req mcp.CallToolRequest) (time.Time, bool) {
 // the full answer (labelled partials included) is not ready by then, the
 // caller still learns which tree is being diffed and can tell whether any of
 // its writes lie there, instead of getting no answer at all. answered is false
-// when the caller did not ask, or when the tree does not resolve; the handler
-// then answers as usual.
-func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRequest) (result *mcp.CallToolResult, answered bool) {
-	if ctx.Value(detectByDeadlineRunKey{}) != nil {
-		return nil, false
-	}
+// when the caller did not ask. Both answers use the same resolved target.
+func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRequest, target detectTarget) (result *mcp.CallToolResult, answered bool) {
 	deadline, ok := detectAnswerDeadline(req)
 	if !ok {
 		return nil, false
 	}
-	repoRoot, repoPrefix, err := s.detectDiffRoot(ctx, req)
-	if err != nil {
-		return nil, false
-	}
-	runCtx, cancel := context.WithCancel(context.WithValue(ctx, detectByDeadlineRunKey{}, true))
+	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// A full run this answer leaves behind joins the request's view and
 	// repository holds and keeps its dispatch slot counted, as the deadline
@@ -151,7 +113,7 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 				done <- mcp.NewToolResultError(fmt.Sprintf("detect_changes: %v", r))
 			}
 		}()
-		full, err := s.handleDetectChanges(runCtx, req)
+		full, err := s.detectChanges(runCtx, req, target)
 		if err != nil {
 			full = mcp.NewToolResultError(err.Error())
 		}
@@ -174,7 +136,10 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 		"changed_symbols": []any{}, "changed_files": []string{}, "file_changes": []any{},
 		"files_pending": true, "risk": "UNKNOWN", "complete": false, "graph_status": "pending",
 		"summary": "the full answer was not ready by answer_deadline; this names the tree being diffed",
-		"scope":   req.GetString("scope", "unstaged"), "repo": repoPrefix, "repo_root": repoRoot,
+		"scope":   req.GetString("scope", "unstaged"), "repo": target.prefix, "repo_root": target.root,
+	}
+	if target.file != "" {
+		pending["target_file"] = target.file
 	}
 	if isCompact(req) {
 		return mcp.NewToolResultText(compactDetectConsumer(pending, nil, nil, relationFreshness{})), true

@@ -207,6 +207,7 @@ func (s *Server) registerCodingTools() {
 			mcp.WithString("new_name", mcp.Required(), mcp.Description("New name for the symbol")),
 			mcp.WithBoolean("dry_run", mcp.Description("Preview only: compute and verify every edit but write nothing. Returns status \"would_apply\" with the same edits and per-file new_sha the real call would produce. Default false — the call writes.")),
 			mcp.WithBoolean("allow_parse_errors", mcp.Description("Bypass the pre-write parse gate. By default a rename that would leave any affected file with new tree-sitter parse errors is refused before anything is written; set true to rename anyway.")),
+			withCompactParam(),
 		),
 		s.handleRenameSymbol,
 	)
@@ -217,20 +218,17 @@ func (s *Server) registerCodingTools() {
 			mcp.WithString("task", mcp.Required(), mcp.Description("Natural language description of what you want to do (e.g. 'add a new MCP tool called list_files')")),
 			mcp.WithString("entry_point", mcp.Description("Optional symbol ID or file path to start from")),
 			mcp.WithNumber("max_symbols", mcp.Description("Max symbols to include source for (default: 5)")),
-			mcp.WithString("fidelity", mcp.Description("Set to \"graded\" to add a context_manifest: focus symbols at full source, their caller/callee adjacency ring as elided signature stubs, and the keyword-match remainder as outline-only entries — all packed under one token budget. Default \"flat\" keeps the legacy relevant_symbols shape.")),
 			mcp.WithNumber("token_budget", mcp.Description("Token ceiling for the graded-fidelity manifest (default 8000). Entries are demoted full → compressed → outline as the budget fills. Ignored unless fidelity is \"graded\".")),
-			mcp.WithBoolean("estimate", mcp.Description("Dry-run: skip assembling the payload and return only a token-cost projection (projected_tokens plus per-tier counts) for the task at the chosen fidelity, so the caller can budget before fetching the real context.")),
-			mcp.WithString("if_none_match", mcp.Description("Pack-root etag from a previous smart_context response. When the recomputed pack root matches — nothing the pack covers has changed — the tool returns not_modified instead of resending the payload, turning a repeated call on an unchanged repo into a near-zero-token no-op.")),
-			mcp.WithString("delta_from", mcp.Description("Pack root (etag) of a prior smart_context pack the caller still holds. Instead of re-emitting the full pack, the tool returns a `pack_delta` block — symbols/files/edges added, removed, or changed vs that prior pack — so an incrementally-shifted working set re-delivers only the diff. When the delta is materially smaller than the full pack the bulky symbol lists are dropped (merge the delta into your held pack); the response's `etag` still identifies the full pack for the next delta_from. If the prior pack is no longer cached the full pack is returned with `pack_delta.available=false`.")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed; truncation metadata rides on the response. Omit for no cap.")),
 			mcp.WithString("repo", mcp.Description("Filter results to a specific repository prefix")),
 			mcp.WithString("project", mcp.Description("Filter results to repositories in a specific project")),
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — restricts results to that scope's repositories.")),
-			mcp.WithString("path", mcp.Description("Restrict the assembled context to one or more sub-paths (comma-separated) -- a monorepo-service slice. Anchored, slash-segment-boundary prefixes relative to the repo root. Unions with an inline path: clause in the task and a scope's saved paths.")),
 			mcp.WithBoolean("include_call_paths", mcp.Description("Opt in to the in-pack anchored call-paths section (off by default). Overrides the project's smart_context.in_pack config for this call.")),
 			mcp.WithBoolean("include_flows", mcp.Description("Opt in to the in-pack flow-spine and dynamic-boundary section (off by default). Overrides the project's smart_context.in_pack config for this call.")),
 			mcp.WithBoolean("include_confidence", mcp.Description("Opt in to the in-pack retrieval-confidence verdict (off by default). Overrides the project's smart_context.in_pack config for this call.")),
+			withSmartContextPackParams(""),
+			withScopeParams("ref", "workspace"),
 		),
 		s.handleSmartContext,
 	)
@@ -262,6 +260,7 @@ func (s *Server) registerCodingTools() {
 			mcp.WithString("project", mcp.Description("Narrow to the repositories in a project, clamped to the session workspace.")),
 			mcp.WithString("workspace", mcp.Description("Restrict to the active workspace slug; daemon sessions may only name their own workspace.")),
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — its repositories narrow the feed, clamped to the session workspace.")),
+			withScopeParams("ref"),
 		),
 		s.handleGetRecentChanges,
 	)
@@ -1032,6 +1031,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 				// Label the answer pending as projectionTransitionPendingResult
 				// does, so a client reading the freshness object does not take
 				// the view's exactness for current source.
+				markPendingSourceBody(ctx)
 				freshness := map[string]any{}
 				relationFreshness{state: "pending", scope: "file", files: []string{node.FilePath}, fileReason: "external_write"}.apply(freshness)
 				return s.respondJSONOrTOON(ctx, req, map[string]any{"id": node.ID, "source_state": "pending", "source_reason": "external_write", "complete": false, "freshness": freshness})
@@ -1296,6 +1296,18 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 	if !ok {
 		return mcp.NewToolResultError("ids is required"), nil
 	}
+	// allow_secrets serves withheld values verbatim, so only a JSON boolean
+	// turns it on: GetBool would also take the string "true" (#2289). An
+	// explicit null counts as absent, because clients send null for unset
+	// optional parameters, and it never turns secrets on.
+	allowSecrets := false
+	if raw, present := req.GetArguments()["allow_secrets"]; present && raw != nil {
+		value, isBool := raw.(bool)
+		if !isBool {
+			return mcp.NewToolResultError("allow_secrets must be a boolean"), nil
+		}
+		allowSecrets = value
+	}
 
 	var files []string
 	seenFiles := make(map[string]bool, len(ids))
@@ -1442,7 +1454,7 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 				} else {
 					source, fromLine, totalFileChars, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, contextLines)
 					entry["start_line"], entry["end_line"] = ns.startLine, ns.endLine
-					if red, did := s.maybeRedactNodeSource(node, req.GetBool("allow_secrets", false), source); did {
+					if red, did := s.maybeRedactNodeSource(node, allowSecrets, source); did {
 						source = red
 					}
 					entry["source"] = source
@@ -1627,10 +1639,7 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 		return mcp.NewToolResultError("ids is required"), nil
 	}
 
-	ids := strings.Split(idsStr, ",")
-	for i := range ids {
-		ids[i] = strings.TrimSpace(ids[i])
-	}
+	ids := splitSymbolIDField(idsStr)
 
 	depth := req.GetInt("depth", 3)
 
@@ -3233,7 +3242,17 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 
 func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	s.noteAcknowledgementParser(ctx, "not_applicable_text_splice")
-	id, err := s.symbolIDArg(ctx, req)
+	physicalView := physicalEditRequestView(ctx)
+	var (
+		id    string
+		rawID string
+		err   error
+	)
+	if physicalView != nil {
+		rawID, err = req.RequireString("id")
+	} else {
+		id, err = s.symbolIDArg(ctx, req)
+	}
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}
@@ -3260,31 +3279,53 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		return mcp.NewToolResultError("old_source and new_source are identical"), nil
 	}
 
-	node := s.engineFor(ctx).GetSymbol(id)
-	if node == nil {
-		var receipt string
-		var waitErr error
-		node, receipt, waitErr = s.pendingSymbolTarget(ctx, id)
-		if waitErr != nil {
-			return mcp.NewToolResultError(mutationLockError("edit", waitErr)), nil
+	var (
+		node     *graph.Node
+		target   physicalSymbolTarget
+		absPath  string
+		filePath string
+	)
+	if physicalView != nil {
+		var pathErr error
+		target, pathErr = s.resolvePhysicalSymbolPath(ctx, physicalView, rawID)
+		if pathErr != nil {
+			if errors.Is(pathErr, errPhysicalSymbolNotFound) {
+				return mcp.NewToolResultError("symbol not found: " + rawID), nil
+			}
+			return mcp.NewToolResultError(pathErr.Error()), nil
 		}
-		if receipt != "" {
-			return symbolEditPendingResult(id, receipt), nil
+		id = target.canonicalID
+		absPath = target.absPath
+		filePath = target.graphPath
+	} else {
+		node = s.engineFor(ctx).GetSymbol(id)
+		if node == nil {
+			var receipt string
+			var waitErr error
+			node, receipt, waitErr = s.pendingSymbolTarget(ctx, id)
+			if waitErr != nil {
+				return mcp.NewToolResultError(mutationLockError("edit", waitErr)), nil
+			}
+			if receipt != "" {
+				return symbolEditPendingResult(id, receipt), nil
+			}
 		}
-	}
-	if node == nil {
-		return mcp.NewToolResultError("symbol not found: " + id + s.suggestSymbolIDs(ctx, id)), nil
+		if node == nil {
+			return mcp.NewToolResultError("symbol not found: " + id + s.suggestSymbolIDs(ctx, id)), nil
+		}
+
+		if node.StartLine == 0 || node.EndLine == 0 {
+			return mcp.NewToolResultError(externalRefusal(node, id, "symbol has no line range: "+id)), nil
+		}
+
+		// Resolve file path.
+		absPath, err = s.resolveNodePath(ctx, node)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		filePath = node.FilePath
 	}
 
-	if node.StartLine == 0 || node.EndLine == 0 {
-		return mcp.NewToolResultError(externalRefusal(node, id, "symbol has no line range: "+id)), nil
-	}
-
-	// Resolve file path.
-	absPath, err := s.resolveNodePath(ctx, node)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
 	ctx, releaseMutation, lockErr := acquireMutationPath(ctx, absPath)
 	if lockErr != nil {
 		return mcp.NewToolResultError(mutationLockError("edit", lockErr)), nil
@@ -3308,6 +3349,9 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	// content we splice into.
 	content, err := s.readFileWithinRepo(ctx, absPath)
 	if err != nil {
+		if physicalView != nil && errors.Is(err, os.ErrNotExist) {
+			return mcp.NewToolResultError("symbol not found: " + id), nil
+		}
 		return mcp.NewToolResultError(fmt.Sprintf("could not read file: %v", err)), nil
 	}
 	// Refuse before any match attempt: a UTF-16 file's failure mode below
@@ -3315,7 +3359,7 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	// get_symbol_source — which serves the decoded text — a loop with no
 	// exit (#846).
 	if indexer.LooksUTF16Source(content) {
-		return mcp.NewToolResultError(refuseUTF16Edit("edit_symbol", node.FilePath).Error()), nil
+		return mcp.NewToolResultError(refuseUTF16Edit("edit_symbol", filePath).Error()), nil
 	}
 	if baseSHA != "" && gitBlobSHA(content) != baseSHA {
 		return mcp.NewToolResultError(errBaseSHADrift), nil
@@ -3323,21 +3367,50 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	// Before anything is written, so a withheld receipt never leaves a
 	// half-applied edit behind.
 	if evidenceRequested {
-		if err := s.guardMutationEvidenceIntent(s.detectLanguageForPath(ctx, absPath, node.FilePath), node.FilePath, content); err != nil {
+		if err := s.guardMutationEvidenceIntent(s.detectLanguageForPath(ctx, absPath, filePath), filePath, content); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 	}
 
-	start, end, locateErr := s.symbolLinesUnderLock(ctx, node, absPath, content)
-	if locateErr != nil {
-		if receipt := s.pendingLocateReceipt(ctx, node, absPath, locateErr); receipt != "" {
-			return symbolEditPendingResult(id, receipt), nil
+	var start, end int
+	if physicalView != nil {
+		var (
+			verified  physicalSymbolResolution
+			verifyErr error
+		)
+		if pre := preverifiedPhysicalSymbolFromContext(ctx); pre != nil && pre.matches(target, content) {
+			if s.physicalSymbolCacheHit != nil {
+				s.physicalSymbolCacheHit()
+			}
+			verified = pre.verified
+		} else {
+			verified, verifyErr = s.verifyPhysicalEditSymbol(ctx, physicalView, target, content)
 		}
-		return mcp.NewToolResultError(locateErr.Error()), nil
+		if verifyErr != nil {
+			if errors.Is(verifyErr, errPhysicalSymbolNotFound) {
+				return mcp.NewToolResultError("symbol not found: " + id), nil
+			}
+			return mcp.NewToolResultError(verifyErr.Error()), nil
+		}
+		if verified.pendingReceipt != "" {
+			return symbolEditPendingResult(id, verified.pendingReceipt), nil
+		}
+		node = verified.node
+		start = verified.startLine
+		end = verified.endLine
+	} else {
+		var locateErr error
+		start, end, locateErr = s.symbolLinesUnderLock(ctx, node, absPath, content)
+		if locateErr != nil {
+			if receipt := s.pendingLocateReceipt(ctx, node, absPath, locateErr); receipt != "" {
+				return symbolEditPendingResult(id, receipt), nil
+			}
+			return mcp.NewToolResultError(locateErr.Error()), nil
+		}
+		resolved := *node
+		resolved.StartLine, resolved.EndLine = start, end
+		node = &resolved
 	}
-	resolved := *node
-	resolved.StartLine, resolved.EndLine = start, end
-	node = &resolved
 	fileStr := string(content)
 	edit, locateErr := locateSymbolEdit(fileStr, start, end, oldSource)
 	if locateErr != nil {
@@ -3364,6 +3437,11 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	newContentBytes := []byte(newContent)
 
 	if dryRun {
+		if physicalView != nil && physicalView.sourceDryRun {
+			if err := s.validateSourceCheckoutIdentity(ctx, physicalView); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+		}
 		// Validate everything but skip the write; return a unified-diff
 		// preview so the caller can review the change before committing.
 		preview := map[string]any{
@@ -3388,7 +3466,14 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	if info, statErr := os.Stat(absPath); statErr == nil {
 		perm = info.Mode().Perm()
 	}
-	commit, writeErr := s.commitFileMutation(ctx, "edit_symbol", mutationID, fingerprint, node.FilePath, absPath, newContentBytes, perm)
+	commit, writeErr := s.commitFileMutation(ctx, "edit_symbol", mutationID, fingerprint, node.FilePath, absPath, newContentBytes, perm, sourceMutationOperation{
+		kind: sourceWrite,
+		beforeImage: targetBeforeImage{
+			mode:        beforeImageBytes,
+			raw:         content,
+			fromBaseSHA: baseSHA != "",
+		},
+	})
 	defer commit.finishResponseWait()
 	if writeErr != nil {
 		if errors.Is(writeErr, errMutationNotApplied) {
@@ -3475,4 +3560,27 @@ func extractPrefix(name string) string {
 		}
 	}
 	return name
+}
+
+// withSmartContextPackParams declares the smart_context options that
+// export_context also honours: handleExportContext forwards its whole request
+// to handleSmartContext, so both tools declare them from one definition.
+//
+// resultNote is appended to the options whose effect shows up as result
+// fields (projected_tokens, not_modified, pack_delta / etag). smart_context
+// passes "". export_context passes a note, because it renders Markdown by
+// default and those fields appear only with format: json.
+func withSmartContextPackParams(resultNote string) mcp.ToolOption {
+	opts := []mcp.ToolOption{
+		mcp.WithString("fidelity", mcp.Description("Set to \"graded\" to add a context_manifest: focus symbols at full source, their caller/callee adjacency ring as elided signature stubs, and the keyword-match remainder as outline-only entries — all packed under one token budget. Default \"flat\" keeps the legacy relevant_symbols shape.")),
+		mcp.WithBoolean("estimate", mcp.Description("Dry-run: skip assembling the payload and return only a token-cost projection (projected_tokens plus per-tier counts) for the task at the chosen fidelity, so the caller can budget before fetching the real context."+resultNote)),
+		mcp.WithString("if_none_match", mcp.Description("Pack-root etag from a previous smart_context response. When the recomputed pack root matches — nothing the pack covers has changed — the tool returns not_modified instead of resending the payload, turning a repeated call on an unchanged repo into a near-zero-token no-op."+resultNote)),
+		mcp.WithString("delta_from", mcp.Description("Pack root (etag) of a prior smart_context pack the caller still holds. Instead of re-emitting the full pack, the tool returns a `pack_delta` block — symbols/files/edges added, removed, or changed vs that prior pack — so an incrementally-shifted working set re-delivers only the diff. When the delta is materially smaller than the full pack the bulky symbol lists are dropped (merge the delta into your held pack); the response's `etag` still identifies the full pack for the next delta_from. If the prior pack is no longer cached the full pack is returned with `pack_delta.available=false`."+resultNote)),
+		mcp.WithString("path", mcp.Description("Restrict the assembled context to one or more sub-paths (comma-separated) -- a monorepo-service slice. Anchored, slash-segment-boundary prefixes relative to the repo root. Unions with an inline path: clause in the task and a scope's saved paths.")),
+	}
+	return func(t *mcp.Tool) {
+		for _, opt := range opts {
+			opt(t)
+		}
+	}
 }

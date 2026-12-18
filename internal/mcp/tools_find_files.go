@@ -42,6 +42,7 @@ func (s *Server) registerFindFilesTool() {
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) -- its repositories and paths narrow the matches. Ignored for repositories when an explicit repo / project / ref is also given.")),
 			mcp.WithNumber("limit", mcp.Description("Max files to return (default 50, capped at 500).")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (compact wire format), or toon.")),
+			withScopeParams("ref"),
 		),
 		s.handleFindFiles,
 	)
@@ -192,9 +193,7 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 		if len(pathFilter) > 0 && !pathMatchesAnyPrefix(rel, pathFilter) {
 			continue
 		}
-		if debug {
-			pathAccepted++
-		}
+		pathAccepted++
 		base := path.Base(rel)
 
 		score := 0
@@ -252,17 +251,57 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 	if debug {
 		phase = time.Now()
 	}
-	result, err := s.respondScopedJSONOrTOON(ctx, req, map[string]any{
+	response := map[string]any{
 		"query":     query,
 		"glob":      glob,
 		"files":     hits,
 		"count":     len(hits),
 		"truncated": total > len(hits),
-	}, resolved)
+	}
+	if total == 0 {
+		response["scope_note"] = "No matching indexed or granted files in scope; this does not prove absence on disk."
+		if pathAccepted == 0 {
+			response["coverage"] = "no_indexed_files"
+		}
+		if glob == "" && !fuzzy && len(pathFilter) == 0 && s.fileQueryExcluded(ctx, resolved, query) {
+			response["query_path_excluded_by_policy"] = true
+			response["scope_note"] = "No matching indexed or granted files in scope. As a repository-relative path the query is excluded by index policy; file existence was not checked."
+		}
+	}
+	result, err := s.respondScopedJSONOrTOON(ctx, req, response, resolved)
 	if debug {
 		responseMS = float64(time.Since(phase)) / float64(time.Millisecond)
 	}
 	return result, err
+}
+
+// A filename query is a substring, not an exact path. Qualify only its
+// literal spelling against one known index policy, never probe for a miss.
+func (s *Server) fileQueryExcluded(ctx context.Context, scope ResolvedScope, query string) bool {
+	if len(query) > maxGlobBytes || path.IsAbs(query) || path.Clean(query) != query || strings.ContainsAny(query, `\*?[]`) {
+		return false
+	}
+	view := requestViewFromContext(ctx)
+	if view != nil && (viewReadsCommittedTree(view) || (view.rider != nil && !view.rider.Exact)) {
+		return false
+	}
+	idx := s.indexer
+	if s.multiIndexer != nil {
+		if len(scope.RepoAllow) != 1 {
+			return false
+		}
+		for prefix := range scope.RepoAllow {
+			idx = s.multiIndexer.GetIndexer(prefix)
+		}
+	}
+	if idx == nil || (view != nil && view.viewRoot != "" && view.viewRoot != idx.RootPath()) {
+		return false
+	}
+	owner := &graph.Node{RepoPrefix: idx.RepoPrefix(), WorkspaceID: idx.WorkspaceID(), ProjectID: idx.ProjectID()}
+	if !resolvedScopeAllowsNode(scope, owner) || !s.nodeInSessionScope(ctx, owner) {
+		return false
+	}
+	return idx.IsFlatExcluded(idx.RootPath(), query)
 }
 
 // scoreFilenameMatch ranks how well query matches a file's basename or

@@ -32,7 +32,7 @@ func enrichGortexRead(toolName string, toolInput map[string]any) enrichResult {
 		return enrichResult{}
 	}
 	if gortexForceCompressEnabled() {
-		return enrichResult{deny: true, reason: msg}
+		return enrichResult{deny: true, reason: msg, onDowngrade: msg}
 	}
 	return enrichResult{context: msg}
 }

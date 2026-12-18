@@ -23,6 +23,7 @@ Every file is parsed on top of the compiled-in defaults: omitting a key keeps it
 - [`index`](#index), except `index.grammars`, `index.extractor_plugins` and `index.fallback_chunkers`, which are daemon-only (see below)
 - [`watch`](#watch)
 - [`review`](#review)
+- [`contracts`](#contracts)
 - `mcp.tools` (deny entries and narrowing only), [`mcp.smart_context`](#mcp)
 - `semantic.skip_embed`, `semantic.skip_search`
 - `search.index_prose`
@@ -65,7 +66,7 @@ A tracked repository's `.gortex.yaml` goes through the same filter, but most of 
 
 ## Applying changes
 
-`gortex daemon reload` re-reads `~/.gortex/config.yaml` and every tracked repository's `.gortex.yaml`, pushes the refreshed `exclude` / `include` lists into each repository's live indexer, and re-evaluates workspace/project slugs. It also adds and removes tracked repositories to match `repos` in `~/.gortex/config.yaml`. Guard rules are read from the reloaded config on the next `check_guards` call, and the per-repository `review`, `mcp.tools` and `mcp.smart_context` settings take effect on the next tool call, because they are read through the config manager on every call. Other repository keys (`index.*`, `watch.*`) are not pushed into running indexers or watchers; run `gortex daemon restart` to apply them.
+`gortex daemon reload` re-reads `~/.gortex/config.yaml` and every tracked repository's `.gortex.yaml`, pushes the refreshed `exclude` / `include` lists into each repository's live indexer, and re-evaluates workspace/project slugs. It also adds and removes tracked repositories to match `repos` in `~/.gortex/config.yaml`. Guard rules are read from the reloaded config on the next `check_guards` call, and the per-repository `review`, `contracts`, `mcp.tools` and `mcp.smart_context` settings take effect on the next tool call, because they are read through the config manager on every call. Other repository keys (`index.*`, `watch.*`) are not pushed into running indexers or watchers; run `gortex daemon restart` to apply them.
 
 `gortex config exclude add` / `remove` trigger a reload automatically after writing the file.
 
@@ -463,7 +464,7 @@ Tunes `search_symbols` / `winnow_symbols`. See [semantic-search.md](semantic-sea
 | --- | --- | --- | --- |
 | `search.weights` | `map[string]float64` | built-in | Per-signal rerank weights; `0` disables a signal. Signals: `bm25`, `semantic`, `semantic_cosine`, `fan_in`, `hits`, `fan_out`, `churn`, `co_change`, `community`, `minhash`, `api_signature`, `type_signature`, `recency`, `feedback`, `file_coherence`, `path_penalty`, `definition_bias`, `source_bias`, `provenance`, `proximity`, `overload`. |
 | `search.keyword_soup_rewrite` | `string` | `split` | Handling of boolean/OR-soup queries: `split` (BM25 OR-merge plus a `query_advice` nudge), `nudge` (nudge only) or `off`. |
-| `search.rerank_embedder` | `bool` | `true` | Load the bundled static code-embedding model for rerank scoring, independent of `embedding:`. Set `false` on memory-constrained machines. |
+| `search.rerank_embedder` | `bool` | unset | Controls the rerank semantic-cosine channel and on-demand download of `minishlab/potion-code-16M-v2` (~32 MB from Hugging Face; not bundled in the binary). Unset: uses the baked GloVe vectors (or an already-installed local `potion-code-16M-v2` model) with no network request unless using the `local` embeddings provider (`embedding.provider: local`), in which case `potion-code-16M-v2` downloads on first use (`static` and `api` providers do not trigger a download). `true`: opt into downloading and using `potion-code-16M-v2` regardless of `embedding.provider`. `false`: disable the rerank semantic-cosine channel completely (no potion load or download even when using the `local` embeddings provider; use on memory-constrained machines). See also `GORTEX_POTION=0` and `GORTEX_POTION_DOWNLOAD=0`. |
 | `search.equivalence_classes` | `bool` | `true` | Deterministic synonym expansion from curated and repository-mined concept classes. |
 | `search.equivalence_extra` | `map[string][]string` | `{}` | Extra synonym classes (label → member words); a label naming a curated word extends that class. |
 | `search.index_prose` | `bool` | `true` | Feed Markdown prose-section (`doc`) nodes into BM25 search (`corpus: "docs"` / `"all"`). |
@@ -612,6 +613,16 @@ When the daemon spends CPU on contract analysis of linked git worktrees. Daemon 
 | `contract_analysis.linked_policy` | `string` | `idle` | `idle`, `throttled` or `eager`. Env: `GORTEX_CONTRACT_LINKED_POLICY`. |
 | `contract_analysis.linked_idle_window` | `string` | `""` (built-in `5s`) | Go duration the daemon must be idle before a linked job starts under `idle`. |
 | `contract_analysis.linked_throttle_interval` | `string` | `""` (built-in `30s`) | Minimum Go duration between starts of one worktree's job under `throttled`. |
+
+---
+
+## `contracts`
+
+Per-repository contract settings, read from each tracked repository's own `.gortex.yaml`. See [contracts.md](contracts.md#ignoring-expected-orphans).
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `contracts.ignore` | `[]string` | `[]` | Contract-ID globs whose orphans `contracts check` and `contracts validate` leave out, for this repository's contracts only. Each response reports the number hidden as `ignored`. `*` and `?` stay within one `/` segment, `**` crosses segments; an entry that can't be compiled is skipped. |
 
 ---
 

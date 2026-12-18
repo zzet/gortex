@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -46,8 +47,13 @@ func TestProxyToolCtxForwardsTheCallersViewIdentity(t *testing.T) {
 	if s.cwd != "/work/checkout" {
 		t.Fatalf("X-Gortex-Cwd = %q, want the trimmed caller cwd", s.cwd)
 	}
-	if s.session != "session-7" {
-		t.Fatalf("Mcp-Session-Id = %q, want session-7", s.session)
+	// The remote sees a per-remote stand-in for the session, never the
+	// local id itself.
+	if want := RemoteSessionID("r2", srv.URL, "session-7"); s.session != want {
+		t.Fatalf("Mcp-Session-Id = %q, want the derived %q", s.session, want)
+	}
+	if strings.Contains(s.session, "session-7") {
+		t.Fatalf("Mcp-Session-Id %q carries the local session id", s.session)
 	}
 	if s.auth != "Bearer tok" {
 		t.Fatalf("Authorization = %q; the identity headers must not displace auth", s.auth)
@@ -246,5 +252,32 @@ func TestBodyCompletionAddsNoSessionIdentity(t *testing.T) {
 	}
 	if <-got {
 		t.Fatal("body completion invented a session id")
+	}
+}
+
+// TestRemoteSessionIDIsPerRemoteAndStable: one local session maps to one
+// stable id per remote, different remotes see unrelated ids, and the local id
+// is not recoverable from what is sent.
+func TestRemoteSessionIDIsPerRemoteAndStable(t *testing.T) {
+	const local = "0123456789abcdef0123456789abcdef"
+	a1 := RemoteSessionID("r1", "https://r1.example", local)
+	a2 := RemoteSessionID("r1", "https://r1.example", local)
+	if a1 != a2 {
+		t.Fatalf("not stable for one remote: %q vs %q", a1, a2)
+	}
+	if b := RemoteSessionID("r2", "https://r2.example", local); b == a1 {
+		t.Fatalf("two remotes see the same id %q", b)
+	}
+	if c := RemoteSessionID("r1", "https://other.example", local); c == a1 {
+		t.Fatalf("same slug at a different URL sees the same id %q", c)
+	}
+	if o := RemoteSessionID("r1", "https://r1.example", local+"x"); o == a1 {
+		t.Fatalf("two local sessions map to the same remote id %q", o)
+	}
+	if strings.Contains(a1, local) || a1 == StatusSessionID(local) {
+		t.Fatalf("derived id %q leaks the local id or its status digest", a1)
+	}
+	if got := RemoteSessionID("r1", "https://r1.example", ""); got != "" {
+		t.Fatalf("empty local id must forward nothing, got %q", got)
 	}
 }

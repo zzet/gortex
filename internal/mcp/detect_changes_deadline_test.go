@@ -144,7 +144,7 @@ func TestEmbeddedDetectChanges(t *testing.T) {
 	}
 
 	for _, repo := range []string{mainRepo, ".", "unknown"} {
-		_, _, err := srv.detectDiffRoot(t.Context(), makeReq("detect_changes", map[string]any{"repo": repo}))
+		_, err := srv.resolveDetectTarget(t.Context(), makeReq("detect_changes", map[string]any{"repo": repo}))
 		require.ErrorContains(t, err, "does not match")
 	}
 	t.Run("stalled Git discovery", func(t *testing.T) {
@@ -183,7 +183,7 @@ func TestEmbeddedDetectChangesPreservesDirectoryNames(t *testing.T) {
 	}
 	srv := critiqueTestServer(t)
 	srv.SetEmbeddedIndexRoot(plain)
-	_, _, err := srv.detectDiffRoot(t.Context(), makeReq("detect_changes", map[string]any{"repo": spaced}))
+	_, err := srv.resolveDetectTarget(t.Context(), makeReq("detect_changes", map[string]any{"repo": spaced}))
 	require.ErrorContains(t, err, "does not match")
 
 	alias := filepath.Join(parent, "alias")

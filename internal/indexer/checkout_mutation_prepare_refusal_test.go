@@ -85,7 +85,7 @@ func TestCheckoutMutationPrepareRefusalCarriesProofWithoutPublishing(t *testing.
 func TestCheckoutMutationPrepareRefusalRejectsJoinedCancellationAndTransient(t *testing.T) {
 	f, _, l, _, _, err := latePrepareRefusal(t)
 	ioFailure := &checkoutMutationSampleFailure{err: fmt.Errorf("%w: sample checkout: %w", ErrCheckoutMutationStale, os.ErrPermission)}
-	for _, excluded := range []error{context.Canceled, context.DeadlineExceeded, ErrCheckoutMutationBusy, ErrCheckoutMutationPending, ErrCheckoutByteAnchorUnavailable, ioFailure} {
+	for _, excluded := range []error{context.Canceled, context.DeadlineExceeded, ErrCheckoutMutationBusy, ErrCheckoutMutationPending, ErrCheckoutMutationRouteRetired, ioFailure} {
 		if l.RecordCheckoutMutationRefusal(t.Context(), errors.Join(err, excluded)) {
 			t.Fatalf("joined %v authorized fallback", excluded)
 		}
