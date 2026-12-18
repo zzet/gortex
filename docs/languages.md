@@ -1,15 +1,15 @@
 # Supported Languages
 
-Gortex currently indexes **258 languages**. Each language has an extractor that
+Gortex currently indexes **275+ languages**. Each language has an extractor that
 walks the source, emits symbols (functions, methods, types, interfaces,
 variables) into the graph, and records `imports` / `calls` edges.
 
 Three engine tiers are used, in order of decreasing extraction depth:
 
-- **bespoke tree-sitter** (~31 languages) — full concrete syntax tree via a
-  vendored grammar with hand-tuned S-expression queries. Produces high-fidelity
+- **bespoke tree-sitter** (over 30 languages) — full concrete syntax tree via a
+  vendored grammar with syntax tree walks or S-expression queries. Produces high-fidelity
   symbols, resolved call edges, ORM/contract/dataflow extraction, and accurate
-  node ranges. Languages: Go, TypeScript, JavaScript, Python, Rust, Java, C#,
+  node ranges. Languages: Go, TypeScript, JavaScript, Imba, Python, Rust, Java, C#,
   Kotlin, Swift, Scala, PHP, Ruby, Elixir, C, C++, Dart, OCaml, Lua, Bash, SQL,
   HTML, CSS, Markdown, OrgMode, Protobuf, YAML, TOML, HCL, Dockerfile, Julia, MQL4/MQL5.
 - **regex** (~60 languages) — pattern-matched line scanning with indent / brace /
@@ -39,7 +39,7 @@ server matrix, install commands, lifecycle knobs, and config schema.
 |---|---|---|
 | Core programming | 11 | Go, TypeScript, JavaScript, Python, Rust, Java, C#, C, C++, Kotlin, MQL4/MQL5 |
 | JVM, .NET, systems | 10 | Scala, Swift, PHP, Ruby, Groovy, F#, D, Zig, Vala, Objective-C |
-| Scripting & shell | 10 | Bash, PowerShell, Batch, Perl, Raku, Lua, Tcl, VimScript, AutoHotkey, CoffeeScript |
+| Scripting & shell | 11 | Imba, Bash, PowerShell, Batch, Perl, Raku, Lua, Tcl, VimScript, AutoHotkey, CoffeeScript |
 | Functional | 8 | Haskell, OCaml, Elixir, Clojure, Erlang, Racket, Gleam, Emacs Lisp |
 | Systems / emerging | 9 | Nim, Crystal, Mojo, Odin, V, Hare, Carbon, ReScript, CeeSafe |
 | Scientific & enterprise | 12 | Julia, R, MATLAB, Mathematica, SAS, Stata, Fortran, COBOL, Ada, Pascal, ABAP, Apex |
@@ -57,7 +57,7 @@ server matrix, install commands, lifecycle knobs, and config schema.
 | Forest — DB / query | 8 | SPARQL, SurrealQL, PromQL, Kusto, SOQL, SOSL, PRQL, Turtle |
 | Forest — data / lockfiles / shells / configs | ~28 | TSV, PSV, textproto, .po, PGN, todo.txt, go.mod / go.sum / go.work, Fish, Nushell, jq, Awk, Elvish, gitconfig / gitattributes / gitcommit / gitignore, Hyprlang, nftables, passwd, PEM, PoE filter, Puppet, ssh_config, sxhkdrc, tmux |
 | Forest — misc | ~14 | DOT, gnuplot, GPG, Strace, VRL, Zeek, Ziggy + Schema, Starlark, SourcePawn, SCSS, RBS, OCamllex, DataWeave, USD, WIT |
-| **Total** | **258** | |
+| **Total** | **275+** | |
 
 ## Core programming — deep extraction
 
@@ -68,6 +68,7 @@ on interface nodes stores the expected method set for implementation matching.
 |----------|-----------|-------------------|-------|------------|---------|-------|-----------|
 | Go | Full | Full (receiver) | Full | Full + Meta["methods"] | Full | Full | Full |
 | TypeScript | Full | Full | Full | Full + Meta["methods"] | Full | Full | Full |
+| Imba | def and bound do | Methods, accessors | Classes, tags, mixins | - | ES modules | Explicit, bang and parenless | Module bindings |
 | JavaScript | Full | Full | Full | - | Full | Full | Full |
 | Python | Full | Full | Full | - | Full | Full | Partial |
 | Rust | Full (+ `extern` blocks) | Full (impl blocks) | Structs/Enums/Unions/Aliases | Full + Meta["methods"] | Full (+ `extern crate`) | Full (+ macro bodies) | Consts/Statics |
@@ -194,6 +195,46 @@ Normal Vue `<script>` blocks can export or re-export names; `<script setup>`
 locals are not module exports. A watcher rechecks fallback bindings when a
 preferred tsconfig target appears. If that target is a declaration file,
 an exported `declare function` signature can be the call target.
+
+### Imba
+
+Imba (`.imba` and `.imba2`) uses the [Imba grammar](https://github.com/imba/tree-sitter-imba/tree/19185dc5137c8fffe356bcada4b5d52cee5922c3).
+Imba accepts both tabs and spaces for indentation. Gortex treats tags as
+types with fields and methods. A lowercase tag such as `<widget>` refers
+to a custom tag when `tag widget` is declared in the same file, even if
+the declaration comes later. Indented `do` functions support selective
+body compression and splitting on statement boundaries. The extractor
+records `@save()` and `@save!` as calls on `self` and distinguishes
+these expressions from decorators.
+
+Imports use the JavaScript module resolver, including named aliases and
+the emitted `.js` path of an Imba file. Parameters and local bindings
+can shadow imported names, including `require`. Gortex does not invoke
+the Imba compiler.
+
+An indexed JavaScript file normally wins. When code generation detection
+is enabled, an Imba import of `./profile.js` can resolve to its sibling
+`profile.imba` if the JavaScript header says
+`// Generated from native Imba; edit profile.imba.` This applies only to
+matching file names in the same directory. Existing JavaScript files pick
+up this marker when they change or the repository is reindexed.
+
+Gortex supports raw AST search, selective function body compression, and
+splitting long functions into chunks. The generated C tables ship with the
+binary. To check them against the pinned revision in [NOTICE](../NOTICE),
+run the following command from the repository root. Add `--write` to update
+the parser tables after changing grammar rules.
+
+```sh
+python3 scripts/regenerate-imba-grammar.py /path/to/tree-sitter-imba --tree-sitter /path/to/tree-sitter-0.19.5
+```
+
+The Imba scanner supports LF and CRLF, counts spaces on space-indented
+lines and preserves 16-bit indentation levels. It treats padding after tabs
+as content and recognizes callback blocks that end next to a closing
+parenthesis. When running Imba's upstream corpus in the Tree-sitter CLI, use a temporary
+scanner copy with default symbol visibility so the CLI can load its external
+functions.
 
 ### Nuxt app auto-imports
 

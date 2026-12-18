@@ -1523,7 +1523,7 @@ func (r *Resolver) tryResolveExplicitImport(e *graph.Edge, name string, stats *R
 			return
 		}
 		src.moduleStemAny = any(graph.JSModuleStem(stem))
-		if target := probeJSTSFile(r.requireGetNode, stem); target != nil {
+		if target := probeJSTSImportFile(r.requireGetNode, jsTSImportCallerFile(src.edge), stem); target != nil {
 			src.file = target.ID
 			src.fileNode = target
 		}
@@ -1580,7 +1580,7 @@ func (r *Resolver) jsBindingStem(e *graph.Edge) string {
 // to importedFileOf(e).
 func (r *Resolver) jsBindingSourceWithNode(e *graph.Edge) (stem, file string, fileNode *graph.Node, bare bool) {
 	if stem = r.expandJSBindingStem(e); stem != "" {
-		if target := probeJSTSFile(r.requireGetNode, stem); target != nil {
+		if target := probeJSTSImportFile(r.requireGetNode, jsTSImportCallerFile(e), stem); target != nil {
 			return stem, target.ID, target, false
 		}
 		return stem, "", nil, false

@@ -9,6 +9,7 @@ import (
 	clang "github.com/zzet/gortex/internal/parser/tsitter/c"
 	cpplang "github.com/zzet/gortex/internal/parser/tsitter/cpp"
 	golang "github.com/zzet/gortex/internal/parser/tsitter/golang"
+	imbalang "github.com/zzet/gortex/internal/parser/tsitter/imba"
 	javalang "github.com/zzet/gortex/internal/parser/tsitter/java"
 	jslang "github.com/zzet/gortex/internal/parser/tsitter/javascript"
 	kotlinlang "github.com/zzet/gortex/internal/parser/tsitter/kotlin"
@@ -183,11 +184,18 @@ func unwrapStatementList(container *sitter.Node) *sitter.Node {
 // a container node (statements of a block, field declarations of a
 // field list). Anonymous tokens (braces, commas) are skipped.
 func topLevelChildRanges(container *sitter.Node) []byteRange {
+	var start uint32
+	if container.Type() == "arrow_function" {
+		// Keep Imba's do parameters in the header of the first window.
+		if body := container.ChildByFieldName("body"); body != nil {
+			start = body.StartByte()
+		}
+	}
 	n := int(container.NamedChildCount())
 	ranges := make([]byteRange, 0, n)
 	for i := 0; i < n; i++ {
 		c := container.NamedChild(i)
-		if c == nil {
+		if c == nil || c.StartByte() < start {
 			continue
 		}
 		ranges = append(ranges, byteRange{start: c.StartByte(), end: c.EndByte()})
@@ -286,6 +294,8 @@ func chunkSpecFor(language string) *chunkSpec {
 			grammar:       tsxlang.GetLanguage,
 			findContainer: tsLikeContainer,
 		}
+	case "imba":
+		return &chunkSpec{grammar: imbalang.GetLanguage, findContainer: imbaContainer}
 	case "javascript", "js", "jsx":
 		return &chunkSpec{
 			grammar:       jslang.GetLanguage,
@@ -353,6 +363,24 @@ func chunkSpecFor(language string) *chunkSpec {
 	default:
 		return nil
 	}
+}
+
+// Imba's indented do blocks have no named statement_block wrapper.
+func imbaContainer(root *sitter.Node) *sitter.Node {
+	var found *sitter.Node
+	walkNodes(root, func(n *sitter.Node) bool {
+		if found != nil {
+			return false
+		}
+		switch n.Type() {
+		case "function_declaration", "method_definition", "getter", "setter", "arrow_function":
+			found = imbalang.Body(n)
+		case "class_declaration", "tag_declaration", "mixin_declaration":
+			found = n.ChildByFieldName("body")
+		}
+		return found == nil
+	})
+	return found
 }
 
 // rubyContainer finds the splittable container in a parsed Ruby span: a
