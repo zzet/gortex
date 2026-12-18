@@ -486,18 +486,28 @@ func linkedFullAcknowledgementMatches(ack, status map[string]any, tool, mutation
 	return committedFileAcknowledgementMatches(ack, status, tool, mutationID, "full")
 }
 
-// The ACK and its retained receipt name the same applied, committed and
-// unreplayed edit.file mutation under one ACK policy, with the same receipt,
-// commit and bytes.
+// Bind the ACK to its exact single-file operation and retained receipt.
+// Only edit.file also qualifies under the linked full ACK rule.
 func committedFileAcknowledgementMatches(ack, status map[string]any, tool, mutationID, ackMode string) bool {
-	if tool != "edit.file" || mutationID == "" || ack["status"] != "applied" ||
+	var producer, outcome string
+	switch {
+	case tool == "edit.file":
+		producer, outcome = "edit_file", "applied"
+	case ackMode == "local" && tool == "edit.symbol":
+		producer, outcome = "edit_symbol", "applied"
+	case ackMode == "local" && tool == "edit.write":
+		producer, outcome = "write_file", "overwritten"
+	default:
+		return false
+	}
+	if mutationID == "" || ack["status"] != outcome ||
 		ack["ack_mode"] != ackMode || ack["disk_status"] != "committed" || ack["mutation_id"] != mutationID {
 		return false
 	}
 	if replayed, present := ack["replayed"]; present && replayed != false {
 		return false
 	}
-	if status["found"] != true || status["tool"] != "edit_file" || status["ack_mode"] != ackMode ||
+	if status["found"] != true || status["tool"] != producer || status["ack_mode"] != ackMode ||
 		status["disk_status"] != "committed" || status["mutation_id"] != mutationID {
 		return false
 	}
