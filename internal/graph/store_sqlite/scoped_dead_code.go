@@ -6,7 +6,6 @@ import (
 	"iter"
 	"slices"
 	"sort"
-	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -189,8 +188,8 @@ func (s *Store) deadCodeCandidatesInScopeFiltered(ctx context.Context, kinds []g
 				var fromPred, nodeNotIn string
 				fromPred, fromWArgs = w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
 				nodeNotIn, nodeWArgs = w.notInSQL("n.repo_prefix")
-				q = strings.Replace(q, ") FROM nodes AS n", " AND "+fromPred+") FROM nodes AS n", 1)
-				q = strings.Replace(q, " AND n.id > ?", " AND "+nodeNotIn+" AND n.id > ?", 1)
+				q = spliceWithdrawnSQL(q, ") FROM nodes AS n", " AND "+fromPred+") FROM nodes AS n")
+				q = spliceWithdrawnSQL(q, " AND n.id > ?", " AND "+nodeNotIn+" AND n.id > ?")
 			}
 			after := ""
 			for {

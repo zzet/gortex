@@ -61,7 +61,7 @@ func (s *Server) handleExportGraph(ctx context.Context, req mcp.CallToolRequest)
 	// rendered from the base corpus even when the request carries an overlay
 	// view. A routed view never reaches here: the export writes files, so the
 	// mutation gate refuses it before the handler runs.
-	g := s.graph
+	g := s.requestBaseStore(ctx)
 	if g == nil {
 		return mcp.NewToolResultError("export: graph is not initialised"), nil
 	}

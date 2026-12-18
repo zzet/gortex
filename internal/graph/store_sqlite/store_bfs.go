@@ -117,7 +117,7 @@ func (s *Store) BFSContext(ctx context.Context, seeds []string, dir graph.Direct
 	args = append(args, s.viewGen)
 	if w != nil {
 		notIn, wArgs := w.notInSQL("n.repo_prefix")
-		query = strings.Replace(query, " AND e.view_gen = ?\n", " AND e.view_gen = ? AND "+notIn+"\n", 1)
+		query = spliceWithdrawnSQL(query, " AND e.view_gen = ?\n", " AND e.view_gen = ? AND "+notIn+"\n")
 		args = append(args, wArgs...)
 	}
 	if limit > 0 {

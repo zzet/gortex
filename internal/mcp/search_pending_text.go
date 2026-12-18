@@ -42,7 +42,7 @@ func (s *Server) pendingTextFiles(ctx context.Context, resolved ResolvedScope, p
 	}
 	paths := make(map[string]struct{}, len(entries)+len(records))
 	for _, entry := range entries {
-		owner := s.pickIndexerForPath(entry.absPath)
+		owner := s.pickIndexerForPathForCtx(ctx, entry.absPath)
 		if owner == nil || owner.RepoPrefix() != entry.repoPrefix {
 			continue
 		}

@@ -135,7 +135,7 @@ func (s *Server) fileGrants(ctx context.Context, req mcp.CallToolRequest, scope 
 func (s *Server) grantTargetRepository(ctx context.Context, grant config.FileGrant, scope ResolvedScope, allowed map[string]bool, bound bool) (string, string) {
 	root := requestViewPathRoot(ctx).root
 	if root == "" {
-		owner := s.pickIndexerForPath(grant.Target)
+		owner := s.pickIndexerForPathForCtx(ctx, grant.Target)
 		if owner == nil || (bound && !allowed[owner.RepoPrefix()]) {
 			return "", ""
 		}

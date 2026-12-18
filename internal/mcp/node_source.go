@@ -43,7 +43,7 @@ func (e *symbolProjectionAmbiguity) Unwrap() error { return e.error }
 // bytes are parsed once and the symbol is located again, so a range read from
 // one version of a file is never applied to another.
 func (s *Server) nodeLinesIn(ctx context.Context, node *graph.Node, content []byte) (int, int, error) {
-	owner, rel := s.indexerForRel(node.FilePath)
+	owner, rel := s.indexerForRelCtx(ctx, node.FilePath)
 	if owner == nil || rel == "" {
 		return 0, 0, fmt.Errorf("no indexer owns %s", node.FilePath)
 	}
@@ -153,7 +153,7 @@ func (s *Server) readNodeSource(ctx context.Context, node *graph.Node, absPath s
 	if content, ok := s.overlayContentFor(ctx, absPath); ok {
 		return nodeSource{content: content, startLine: node.StartLine, endLine: node.EndLine}, nil
 	}
-	owner, _ := s.indexerForRel(node.FilePath)
+	owner, _ := s.indexerForRelCtx(ctx, node.FilePath)
 	if owner == nil {
 		return nodeSource{}, fmt.Errorf("no indexer owns %s", node.FilePath)
 	}
@@ -349,7 +349,7 @@ func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *grap
 		}
 		return &resolved, "", nil
 	}
-	owner, _ := s.indexerForRel(graphPath)
+	owner, _ := s.indexerForRelCtx(lockCtx, graphPath)
 	if owner == nil {
 		return nil, "", nil
 	}

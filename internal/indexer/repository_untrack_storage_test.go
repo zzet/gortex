@@ -73,14 +73,14 @@ func TestUntrackRepositoryPayloadKeepsInboundAndAnalysisOnDeleteAbort(t *testing
 	assert.NotNil(t, store.GetNode(goProvider))
 	assert.NotNil(t, store.GetNode(npmProvider))
 	serving := store.WithWithdrawnFilter()
-	assert.NotNil(t, serving.GetNode(goProvider), "verified delete rollback must restore serving visibility")
-	assert.NotNil(t, serving.GetNode(npmProvider), "verified delete rollback must restore serving visibility")
+	assert.Nil(t, serving.GetNode(goProvider), "rollback retry must keep repo withdrawn on serving reads without visibility flapping")
+	assert.Nil(t, serving.GetNode(npmProvider), "rollback retry must keep repo withdrawn on serving reads without visibility flapping")
 	assert.NotNil(t, historical.GetNode(historicalProvider))
 	assert.Equal(t, mtimesBefore, store.LoadFileMtimes("b"))
 	assert.ElementsMatch(t, goBefore, store.GetOutEdges(goCaller), "rollback must preserve exact resolved Go edges and parallels")
 	assert.ElementsMatch(t, npmBefore, store.GetOutEdges(npmCaller), "rollback must preserve exact resolved npm calls and parallels")
 	assert.ElementsMatch(t, importsBefore, store.GetOutEdges(npmFile), "rollback must preserve exact npm import evidence")
-	assert.ElementsMatch(t, goBefore, serving.GetOutEdges(goCaller), "serving handle must see restored edges after verified rollback")
+	assert.Empty(t, serving.GetOutEdges(goCaller), "serving handle must keep hiding edges to withdrawn repo across rollback retries")
 	assert.Equal(t, revision, store.AnalysisMutationRevision(), "rollback cannot publish a graph revision")
 	header, found, err := store.LoadActiveAnalysisHeader(77)
 	require.NoError(t, err)
@@ -393,9 +393,9 @@ func TestAutomaticCleanupSkipsBaseDrainWhenConfigKept(t *testing.T) {
 	require.Len(t, f.store.GetOutEdges(nodes[0].ID), 1,
 		"outgoing base edges must remain intact when drain is skipped")
 	serving := f.store.WithWithdrawnFilter()
-	require.Equal(t, nodesBefore, len(serving.GetRepoNodes("auto-kept")),
-		"verified atomic purge rollback must restore serving visibility when drain was skipped")
-	require.Len(t, serving.GetOutEdges(nodes[0].ID), 1,
-		"serving handle must see outgoing edges again after verified rollback")
+	require.Empty(t, serving.GetRepoNodes("auto-kept"),
+		"rollback retry must keep repo withdrawn on serving reads instead of flapping visibility")
+	require.Empty(t, serving.GetOutEdges(nodes[0].ID),
+		"serving handle must keep hiding outgoing edges across rollback retries")
 	require.Equal(t, mtimesBefore, f.store.LoadFileMtimes("auto-kept"))
 }

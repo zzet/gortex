@@ -252,7 +252,7 @@ func (s *Server) replayCoverageGaps(ctx context.Context, radius map[string]int, 
 		ids = append(ids, id)
 	}
 	nodeByID := s.readerFor(ctx).GetNodesByIDs(ids)
-	covRows := s.coverageByID()
+	covRows := s.coverageByIDContext(ctx)
 	rows := make([]replayCoverageRow, 0)
 	for id := range radius {
 		n := nodeByID[id]

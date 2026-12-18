@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/reconcile"
 )
 
 // TestLifecycleUntrackContractBridgeCleanupWhileWithdrawn verifies that on the
@@ -107,7 +109,7 @@ func TestMultiIndexerCloseDoesNotStallOnPendingUntrackStateLock(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		f.mi.Close(context.Background())
+		_ = f.mi.Close(context.Background())
 		close(done)
 	}()
 
@@ -162,4 +164,120 @@ func TestOwnerIncarnationWithdrawalIsolation(t *testing.T) {
 	// Releasing owner2 clears the prefix cleanly.
 	f.lc.releaseRepositoryWithdrawn(owner2)
 	assert.False(t, f.store.IsRepoWithdrawn("app"))
+}
+
+// TestRollbackRetriesKeepRepoWithdrawnWithoutEpochFlapping verifies that
+// rollback failures during teardown retry loops (both MultiIndexer and
+// CheckoutLifecycle) keep the departing repo continuously withdrawn without
+// flapping visibility back open or bumping WithdrawnRepoEpoch twice per retry.
+func TestRollbackRetriesKeepRepoWithdrawnWithoutEpochFlapping(t *testing.T) {
+	f := newLifecycleFixture(t)
+	t.Cleanup(f.close)
+	ctx := context.Background()
+
+	appRoot := f.gitRepo("flap-repo")
+	require.NoError(t, os.WriteFile(filepath.Join(appRoot, "main.go"), []byte("package flap\nfunc StayHidden() {}\n"), 0o644))
+	reg, err := f.lc.Register(ctx, config.RepoEntry{Path: appRoot, Name: "flap-repo"}, TrackSourceCLI)
+	require.NoError(t, err)
+	require.NoError(t, reg.CatalogErr)
+
+	// Abort deletes on flap-repo so the atomic purge rolls back twice before succeeding.
+	db, err := sql.Open("sqlite", f.store.Path())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	_, err = db.ExecContext(ctx, `CREATE TRIGGER test_flap_abort
+		BEFORE DELETE ON nodes WHEN OLD.repo_prefix = 'flap-repo'
+		BEGIN SELECT RAISE(ABORT, 'transient purge rollback'); END`)
+	require.NoError(t, err)
+
+	// Use automatic cleanup cause (no pre-drain) so rollback path in
+	// releaseRepositoryGraph + untrackRepoWithOwner is exercised.
+	finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+	require.NoError(t, err)
+	defer finish()
+
+	f.lc.repositoryCleanupMu.Lock()
+	rt := f.lc.repositoryCleanup
+	f.lc.repositoryCleanupMu.Unlock()
+	require.NotNil(t, rt)
+	rt.mu.Lock()
+	st := rt.states[reg.GraphID]
+	rt.mu.Unlock()
+	require.NotNil(t, st)
+	select {
+	case <-st.waitReady:
+	case <-time.After(10 * time.Second):
+		t.Fatal("cleanup producers never drained")
+	}
+
+	require.True(t, f.store.IsRepoWithdrawn("flap-repo"))
+	epochAfterBegin := f.store.WithdrawnRepoEpoch()
+	serving := f.store.WithWithdrawnFilter()
+
+	// Attempt 1 rolls back: repo must remain hidden and epoch must not flap.
+	err = f.lc.releaseRepositoryGraph(ctx, reg.GraphID)
+	require.ErrorContains(t, err, "transient purge rollback")
+	assert.True(t, f.store.IsRepoWithdrawn("flap-repo"), "rollback retry 1 must keep repo withdrawn")
+	assert.Empty(t, serving.GetRepoNodes("flap-repo"), "serving reads must not see visibility flap after rollback 1")
+	assert.Equal(t, epochAfterBegin, f.store.WithdrawnRepoEpoch(), "rollback retry 1 must not bump WithdrawnRepoEpoch")
+
+	// Attempt 2 rolls back again: still hidden, still same epoch.
+	err = f.lc.releaseRepositoryGraph(ctx, reg.GraphID)
+	require.ErrorContains(t, err, "transient purge rollback")
+	assert.True(t, f.store.IsRepoWithdrawn("flap-repo"), "rollback retry 2 must keep repo withdrawn")
+	assert.Empty(t, serving.GetRepoNodes("flap-repo"), "serving reads must not see visibility flap after rollback 2")
+	assert.Equal(t, epochAfterBegin, f.store.WithdrawnRepoEpoch(), "rollback retry 2 must not bump WithdrawnRepoEpoch")
+
+	// Drop the abort trigger: retry 3 succeeds cleanly.
+	_, err = db.ExecContext(ctx, `DROP TRIGGER test_flap_abort`)
+	require.NoError(t, err)
+	require.NoError(t, f.lc.releaseRepositoryGraph(ctx, reg.GraphID))
+}
+
+// TestPurgeRetryAfterMultiIndexerCloseCannotLeaveDanglingWithdrawal verifies
+// that a purge retry (or racing withdrawal acquisition) after MultiIndexer.Close
+// cannot re-withdraw a prefix with nothing left to release it.
+func TestPurgeRetryAfterMultiIndexerCloseCannotLeaveDanglingWithdrawal(t *testing.T) {
+	f := newLifecycleFixture(t)
+	t.Cleanup(f.close)
+	ctx := context.Background()
+
+	appRoot := f.gitRepo("post-close-repo")
+	require.NoError(t, os.WriteFile(filepath.Join(appRoot, "main.go"), []byte("package postclose\nfunc Fn() {}\n"), 0o644))
+	reg, err := f.lc.Register(ctx, config.RepoEntry{Path: appRoot, Name: "post-close-repo"}, TrackSourceCLI)
+	require.NoError(t, err)
+	require.NoError(t, reg.CatalogErr)
+
+	// Inject a rollback failure so untrack leaves a pending state in MultiIndexer.
+	db, err := sql.Open("sqlite", f.store.Path())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	_, err = db.ExecContext(ctx, `CREATE TRIGGER test_post_close_abort
+		BEFORE DELETE ON nodes WHEN OLD.repo_prefix = 'post-close-repo'
+		BEGIN SELECT RAISE(ABORT, 'abort before close'); END`)
+	require.NoError(t, err)
+
+	_, _, err = f.mi.UntrackRepoChecked(ctx, "post-close-repo")
+	require.ErrorContains(t, err, "abort before close")
+
+	// Grab the pending state before Close.
+	f.mi.mu.RLock()
+	pending := f.mi.pendingRepositoryUntracks["post-close-repo"]
+	f.mi.mu.RUnlock()
+	require.NotNil(t, pending)
+
+	// Close MultiIndexer — must release the withdrawal.
+	require.NoError(t, f.mi.Close(ctx))
+	require.False(t, f.store.IsRepoWithdrawn("post-close-repo"))
+
+	// A late/racing setWithdrawalRelease on the closed pending state must NOT
+	// leave a dangling withdrawal behind.
+	pending.setWithdrawalRelease(graph.WithdrawRepoPrefix(f.store, "post-close-repo"))
+	assert.False(t, f.store.IsRepoWithdrawn("post-close-repo"),
+		"post-Close withdrawal acquisition on pending untrack state must immediately release and never dangle")
+
+	// A retry call after Close must fail closed without withdrawing.
+	_, _, err = f.mi.UntrackRepoChecked(ctx, "post-close-repo")
+	require.ErrorIs(t, err, errMultiIndexerClosed)
+	assert.False(t, f.store.IsRepoWithdrawn("post-close-repo"))
 }

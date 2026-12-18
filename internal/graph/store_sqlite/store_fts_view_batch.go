@@ -25,6 +25,9 @@ func (s *Store) SharesSymbolSearchCore(other any) bool {
 	if !ok || s.coreless() || peer.coreless() || s.storeCore != peer.storeCore {
 		return false
 	}
+	if s.viewGen != baseViewGeneration && peer.viewGen != baseViewGeneration {
+		return true
+	}
 	if len(s.allowedWithdrawn) != len(peer.allowedWithdrawn) {
 		return false
 	}
@@ -167,7 +170,7 @@ func (s *Store) searchSymbolsViewGenerations(
 	}
 	if baseWithdrawn != nil {
 		notIn, wArgs := baseWithdrawn.notInSQL("symbol_fts_rowid.repo_prefix")
-		q = strings.Replace(q, " ORDER BY ", " AND (symbol_fts_rowid.view_gen != 0 OR "+notIn+") ORDER BY ", 1)
+		q = spliceWithdrawnSQL(q, " ORDER BY ", " AND (symbol_fts_rowid.view_gen != 0 OR "+notIn+") ORDER BY ")
 		args = append(args, wArgs...)
 	}
 
@@ -306,22 +309,21 @@ func (s *Store) SymbolExactHitsViewGenerations(
 	return hitsByGeneration, unresolved, ctx.Err()
 }
 
-type symbolSearchCoreKey struct {
-	core            *storeCore
-	filterWithdrawn bool
-}
-
-// SymbolSearchCoreKey names the open database core (and active withdrawal
-// filter mode when a withdrawal is in effect) so per-core caches share entries
-// across raw and serving handles in steady state while never mixing raw and
-// filtered reads during an active withdrawal. Returns nil for a coreless handle
-// or a handle with custom AllowingWithdrawn exemptions.
+// SymbolSearchCoreKey names the open database core for per-core symbol-FTS
+// rankers. Derived-generation handles (viewGen > 0) and unfiltered handles are
+// never affected by base-corpus withdrawal filtering and always keep the raw
+// core key so routed view searches reuse the warmed, retirement-evicted ranker.
+// Base-generation filtered handles return nil while any non-allowed prefix is
+// withdrawn or custom AllowingWithdrawn exemptions are active, avoiding a cold
+// un-evicted ranker and never mixing filtered and unfiltered base rows.
 func (s *Store) SymbolSearchCoreKey() any {
-	if s == nil || s.coreless() || len(s.allowedWithdrawn) > 0 {
+	if s == nil || s.coreless() {
 		return nil
 	}
-	if s.filterWithdrawn && s.registeredWithdrawn() != nil {
-		return symbolSearchCoreKey{core: s.storeCore, filterWithdrawn: true}
+	if s.viewGen == baseViewGeneration && s.filterWithdrawn {
+		if len(s.allowedWithdrawn) > 0 || s.effectiveWithdrawn() != nil {
+			return nil
+		}
 	}
 	return s.storeCore
 }

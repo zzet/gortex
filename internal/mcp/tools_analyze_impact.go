@@ -503,7 +503,7 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 		// accidental eager all-symbol reach build.
 		reachCount := fanIn[n.ID]
 		reachLowerBound := false
-		if d1, d2, d3, hit, bounded := s.impactReachCached(baseReach, n.ID); hit {
+		if d1, d2, d3, hit, bounded := s.impactReachCached(ctx, baseReach, n.ID); hit {
 			observed := len(d1) + len(d2) + len(d3)
 			if observed > reachCount {
 				reachCount = observed
@@ -662,11 +662,11 @@ func baseReachUsable(ctx context.Context) bool {
 // instead sends the caller back to the fan-in the request's own reader
 // produced, which is the same depth-1 stand-in used whenever no record has
 // been published.
-func (s *Server) impactReachCached(usable bool, id string) (d1, d2, d3 []reach.Entry, hit, truncated bool) {
+func (s *Server) impactReachCached(ctx context.Context, usable bool, id string) (d1, d2, d3 []reach.Entry, hit, truncated bool) {
 	if !usable {
 		return nil, nil, nil, false, false
 	}
-	return reach.LookupCached(s.graph, id)
+	return reach.LookupCached(s.requestBaseStore(ctx), id)
 }
 
 // saturate maps a non-negative raw value onto 0..100 with a

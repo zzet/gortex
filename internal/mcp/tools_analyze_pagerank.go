@@ -76,7 +76,7 @@ func (s *Server) handleAnalyzePageRank(ctx context.Context, req mcp.CallToolRequ
 		prLimit = 0
 	}
 
-	hits, fullGraphBurst := s.runPageRank(graph.PageRankOpts{
+	hits, fullGraphBurst := s.runPageRank(ctx, graph.PageRankOpts{
 		NodeKinds:     nodeKinds,
 		DampingFactor: damping,
 		MaxIterations: maxIter,
@@ -148,8 +148,8 @@ func (s *Server) handleAnalyzePageRank(ctx context.Context, req mcp.CallToolRequ
 // runPageRank picks the engine-native PageRanker when the
 // backing store implements it, otherwise falls back to the
 // in-process power iteration.
-func (s *Server) runPageRank(opts graph.PageRankOpts) ([]graph.PageRankHit, bool) {
-	if store := s.backendStore(); store != nil {
+func (s *Server) runPageRank(ctx context.Context, opts graph.PageRankOpts) ([]graph.PageRankHit, bool) {
+	if store := s.backendStoreFor(ctx); store != nil {
 		if pr, ok := store.(graph.PageRanker); ok {
 			hits, err := pr.PageRank(opts)
 			if err == nil {
@@ -167,14 +167,15 @@ func (s *Server) runPageRank(opts graph.PageRankOpts) ([]graph.PageRankHit, bool
 	// iteration constants — so opts.DampingFactor / MaxIterations
 	// / Tolerance are silently ignored on the fallback path. The
 	// NodeKinds filter is honoured by post-filtering the result.
-	res := analysis.ComputePageRank(s.graph)
+	base := s.requestBaseStore(ctx)
+	res := analysis.ComputePageRank(base)
 	if res == nil || len(res.Scores) == 0 {
 		return nil, true
 	}
 	allow := makeKindAllow(opts.NodeKinds)
 	hits := make([]graph.PageRankHit, 0, len(res.Scores))
 	for id, rank := range res.Scores {
-		if !allow(s.graph.GetNode(id)) {
+		if !allow(base.GetNode(id)) {
 			continue
 		}
 		hits = append(hits, graph.PageRankHit{NodeID: id, Rank: rank})
@@ -208,6 +209,17 @@ func (s *Server) backendStore() graph.Store {
 		}
 	}
 	return s.graph
+}
+
+func (s *Server) backendStoreFor(ctx context.Context) graph.Store {
+	store := s.backendStore()
+	if store == nil {
+		return nil
+	}
+	if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
+		return graph.AllowingWithdrawnStore(store, allowed...)
+	}
+	return store
 }
 
 // parseKindFilter parses a comma-separated list of graph node
@@ -332,9 +344,9 @@ func (s *Server) handleAnalyzeLouvain(ctx context.Context, req mcp.CallToolReque
 // either way (analysis.DetectCommunitiesLouvainBackend threads
 // the engine-native partition through the same post-processing).
 func (s *Server) runLouvain(ctx context.Context) *analysis.CommunityResult {
-	if store := s.backendStore(); store != nil {
+	if store := s.backendStoreFor(ctx); store != nil {
 		if cd, ok := store.(graph.CommunityDetector); ok {
-			if r := analysis.DetectCommunitiesLouvainBackend(s.graph, cd); r != nil {
+			if r := analysis.DetectCommunitiesLouvainBackend(s.requestBaseStore(ctx), cd); r != nil {
 				return r
 			}
 			// Engine-native error path falls through to the

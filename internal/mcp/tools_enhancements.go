@@ -2686,7 +2686,7 @@ func (s *Server) handleFindHotspots(ctx context.Context, req mcp.CallToolRequest
 	if threshold == 0 {
 		entries = s.getHotspots()
 	} else {
-		entries = analysis.FindHotspots(graph.BindReadContext(s.graph, ctx), s.getCommunities(), threshold)
+		entries = analysis.FindHotspots(graph.BindReadContext(s.requestBaseStore(ctx), ctx), s.getCommunities(), threshold)
 	}
 
 	// K17: optional novelty / directional reranking modes. Default
@@ -2704,7 +2704,7 @@ func (s *Server) handleFindHotspots(ctx context.Context, req mcp.CallToolRequest
 		if direction == "" {
 			direction = "adds"
 		}
-		entries = rerankHotspots(entries, s.graph, mode, direction, windowDays)
+		entries = rerankHotspots(entries, s.requestBaseStore(ctx), mode, direction, windowDays)
 	}
 
 	// hotspots reads s.graph directly, bypassing the scoped-node
@@ -4073,10 +4073,24 @@ func (s *Server) handleIndexHealth(ctx context.Context, req mcp.CallToolRequest)
 		return mcp.NewToolResultError("index_health was cancelled before it finished: " + err.Error()), nil
 	}
 
-	result, updatedAt, refreshing := s.indexHealthSnapshot()
-	if result == nil || s.indexHealthNeedsRefresh(updatedAt) {
-		s.refreshIndexHealthInBackground()
+	var (
+		result     map[string]any
+		updatedAt  time.Time
+		refreshing bool
+	)
+	if len(s.requestAllowedWithdrawnPrefixes(ctx)) > 0 {
+		var buildErr error
+		result, buildErr = s.buildIndexHealthBasePayloadCtx(ctx)
+		if buildErr != nil {
+			return mcp.NewToolResultError("index_health failed: " + buildErr.Error()), nil
+		}
+		updatedAt = time.Now()
+	} else {
 		result, updatedAt, refreshing = s.indexHealthSnapshot()
+		if result == nil || s.indexHealthNeedsRefresh(updatedAt) {
+			s.refreshIndexHealthInBackground()
+			result, updatedAt, refreshing = s.indexHealthSnapshot()
+		}
 	}
 	if result != nil {
 		// Stamped on the same terms as the resource below, so the PAYLOAD the
@@ -4176,7 +4190,8 @@ func (s *Server) buildIndexHealthBasePayloadCtx(ctx context.Context) (map[string
 	// twice — once for the totalDetected fallback and again below — which on a
 	// large graph doubled the most expensive read in the function for no
 	// additional information.
-	stats := s.graph.Stats()
+	base := s.requestBaseStore(ctx)
+	stats := base.Stats()
 
 	// When totalDetected is 0 (e.g., graph restored from cache without a full re-index),
 	// fall back to counting file nodes in the graph.
@@ -4229,7 +4244,7 @@ func (s *Server) buildIndexHealthBasePayloadCtx(ctx context.Context) (map[string
 	orphans := graph.OrphanDiagnostics{}
 	checkPath := s.newPathLivenessProbe()
 	scanned = 0
-	for n := range s.graph.NodesByKind(graph.KindFile) {
+	for n := range base.NodesByKind(graph.KindFile) {
 		if scanned%healthScanCancelStride == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -4271,7 +4286,7 @@ func (s *Server) buildIndexHealthBasePayloadCtx(ctx context.Context) (map[string
 	// Per-file rollup from the files sidecar (when the backend records it):
 	// the files that failed to parse, with their error locations + node
 	// counts. Bounded so a pathological repo can't bloat the payload.
-	filesWithErrors, indexedFileCount := s.buildIndexHealthFileRollup(repoPrefixes)
+	filesWithErrors, indexedFileCount := s.buildIndexHealthFileRollup(ctx, repoPrefixes)
 
 	// Density plausibility: even a trivial source file yields a file node
 	// plus at least one symbol, so a populated graph averaging barely more
@@ -4290,7 +4305,7 @@ func (s *Server) buildIndexHealthBasePayloadCtx(ctx context.Context) (map[string
 	// unprefixed copies of the same code answers every repo-scoped read with
 	// half its contents — while every other signal in this payload stays
 	// green. Nothing else here can see that, so it gets its own block.
-	prefixAudit, prefixAuditOK := graph.ReadPrefixDiagnostics(s.graph, 3)
+	prefixAudit, prefixAuditOK := graph.ReadPrefixDiagnostics(base, 3)
 
 	lastIndexTime := s.indexer.LastIndexTime()
 	lastIndexStr := ""
@@ -4795,8 +4810,8 @@ func (s *Server) missingTrackedRepoPaths() []string {
 // and returns the files that recorded parse errors — each with its error
 // locations + node count — plus the total indexed-file count. The error list
 // is bounded so a badly-broken repo can't bloat the index_health payload.
-func (s *Server) buildIndexHealthFileRollup(repoPrefixes map[string]struct{}) (filesWithErrors []map[string]any, indexedFileCount int) {
-	reader, ok := s.graph.(graph.FileMetaReader)
+func (s *Server) buildIndexHealthFileRollup(ctx context.Context, repoPrefixes map[string]struct{}) (filesWithErrors []map[string]any, indexedFileCount int) {
+	reader, ok := s.requestBaseStore(ctx).(graph.FileMetaReader)
 	if !ok {
 		return nil, 0
 	}
@@ -6058,7 +6073,7 @@ func (s *Server) handleAuditAgentConfig(ctx context.Context, req mcp.CallToolReq
 	// The audit scans config files on disk against the indexed corpus, so its
 	// stale-ref verdicts are computed over the base corpus even when the
 	// request carries an overlay or a routed view, and say so under one.
-	report := audit.AuditConfined(s.graph, root, files, s.auditMayStat(ctx))
+	report := audit.AuditConfined(s.requestBaseStore(ctx), root, files, s.auditMayStat(ctx))
 	annotateBaseScoped(ctx, graphview.CapSyntaxGraph)
 
 	if isCompact(req) {
@@ -6115,8 +6130,8 @@ func (s *Server) auditMayStat(ctx context.Context) func(abs string) bool {
 // coverageByID batch-loads the coverage sidecar off the base store.
 // Handlers that must honour the caller's buffers pass their request
 // reader to coverageRowsByID instead.
-func (s *Server) coverageByID() map[string]graph.CoverageEnrichment {
-	return coverageRowsByID(s.graph)
+func (s *Server) coverageByIDContext(ctx context.Context) map[string]graph.CoverageEnrichment {
+	return coverageRowsByID(s.requestBaseStore(ctx))
 }
 
 // coverageRowsByID batch-loads the coverage sidecar (change A) into an

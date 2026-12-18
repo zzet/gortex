@@ -263,7 +263,7 @@ func (l *CheckoutLifecycle) withdrawalTarget() any {
 // intentional no-op: single-repo stores have no peer repositories to isolate
 // during teardown, and empty repo_prefix is shared with unowned global rows.
 func (l *CheckoutLifecycle) ensureRepositoryWithdrawnLocked(owner graphview.RepositoryOwner) bool {
-	if owner.GraphID == "" || owner.RepoPrefix == "" {
+	if owner.GraphID == "" || owner.RepoPrefix == "" || l.repositoryAdmissionsClosed {
 		return false
 	}
 	if l.repositoryWithdrawn != nil && l.repositoryWithdrawn[owner] != nil {

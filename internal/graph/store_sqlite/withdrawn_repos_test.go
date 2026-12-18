@@ -489,9 +489,11 @@ func TestWithdrawnRepoRefcountingDerivedGenerationAndAllowingHandle(t *testing.T
 	assert.Nil(t, allowAlpha.SymbolSearchCoreKey())
 	assert.False(t, serving.SharesSymbolSearchCore(allowAlpha))
 
-	// Raw and filtered handles do not share a symbol-search cache key.
+	// Raw and filtered base handles do not share a symbol-search cache key during
+	// an active withdrawal; derived generations keep the raw core key.
 	assert.NotNil(t, store.SymbolSearchCoreKey())
-	assert.NotNil(t, serving.SymbolSearchCoreKey())
+	assert.Nil(t, serving.SymbolSearchCoreKey())
+	assert.Equal(t, store.SymbolSearchCoreKey(), serving.AtGeneration(1).SymbolSearchCoreKey())
 	assert.False(t, serving.SharesSymbolSearchCore(store))
 	assert.NotEqual(t, store.SymbolSearchCoreKey(), serving.SymbolSearchCoreKey())
 	assert.NotNil(t, serving.Unfiltered().GetNode("alpha/a.go::A"))

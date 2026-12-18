@@ -152,7 +152,7 @@ func (s *Store) ScanRepoCapabilityEdges(
 	if w != nil {
 		nodeNotIn, nodeArgs := w.notInSQL("n.repo_prefix")
 		targetPred, targetArgs := w.edgeEndpointNotWithdrawnSQL("e.to_id", "e.view_gen")
-		query = strings.Replace(query, "\nORDER BY e.id\nLIMIT ?", "\n  AND "+nodeNotIn+"\n  AND "+targetPred+"\nORDER BY e.id\nLIMIT ?", 1)
+		query = spliceWithdrawnSQL(query, "\nORDER BY e.id\nLIMIT ?", "\n  AND "+nodeNotIn+"\n  AND "+targetPred+"\nORDER BY e.id\nLIMIT ?")
 		wArgs = append(nodeArgs, targetArgs...)
 	}
 

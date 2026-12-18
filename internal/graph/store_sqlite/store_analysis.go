@@ -93,8 +93,8 @@ func (s *Store) DeadCodeCandidatesContext(ctx context.Context, allowedNodeKinds 
 			var fromPred, nodeNotIn string
 			fromPred, fromWArgs = w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
 			nodeNotIn, nodeWArgs = w.notInSQL("n.repo_prefix")
-			q = strings.Replace(q, deadCodeNotOwnBindingSQL+")", deadCodeNotOwnBindingSQL+" AND "+fromPred+")", 1)
-			q = strings.Replace(q, " ORDER BY n.id LIMIT ?", " AND "+nodeNotIn+" ORDER BY n.id LIMIT ?", 1)
+			q = spliceWithdrawnSQL(q, deadCodeNotOwnBindingSQL+")", deadCodeNotOwnBindingSQL+" AND "+fromPred+")")
+			q = spliceWithdrawnSQL(q, " ORDER BY n.id LIMIT ?", " AND "+nodeNotIn+" ORDER BY n.id LIMIT ?")
 		}
 		after := ""
 		for {
@@ -338,7 +338,7 @@ func (s *Store) MemberMethodsByType() map[string][]graph.MemberMethodInfo {
 	} else if w := s.effectiveWithdrawn(); w != nil {
 		nodeNotIn, nodeArgs := w.notInSQL("n.repo_prefix")
 		toPred, toArgs := w.edgeEndpointNotWithdrawnSQL("e.to_id", "e.view_gen")
-		q = strings.Replace(q, "\nORDER BY e.id", "\n  AND "+nodeNotIn+" AND "+toPred+"\nORDER BY e.id", 1)
+		q = spliceWithdrawnSQL(q, "\nORDER BY e.id", "\n  AND "+nodeNotIn+" AND "+toPred+"\nORDER BY e.id")
 		args = append(args, nodeArgs...)
 		args = append(args, toArgs...)
 	}

@@ -3,7 +3,6 @@ package store_sqlite
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 
@@ -597,12 +596,17 @@ func TestWithdrawnRepoStringsReplaceSplicesInjectPredicate(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			spliced := strings.Replace(tc.base, tc.needle, tc.inject, 1)
+			spliced := spliceWithdrawnSQL(tc.base, tc.needle, tc.inject)
 			require.NotEqual(t, tc.base, spliced, "withdrawal splice needle %q did not match %s", tc.needle, tc.name)
 			assert.Contains(t, spliced, tc.inject, "spliced query %s must contain withdrawal predicate", tc.name)
 			assert.Contains(t, spliced, "repo_prefix", "spliced query %s must reference repo_prefix", tc.name)
 		})
 	}
+
+	// Verify spliceWithdrawnSQL panics loudly if a future SQL edit breaks an anchor.
+	assert.PanicsWithValue(t, `store_sqlite: missing withdrawn-repo SQL anchor "MISSING_ANCHOR" in query: SELECT 1`, func() {
+		_ = spliceWithdrawnSQL("SELECT 1", "MISSING_ANCHOR", "REPLACEMENT")
+	})
 
 	// Verify empty prefix withdrawal is an intentional no-op.
 	store := openWithdrawnTestStore(t)
@@ -612,5 +616,74 @@ func TestWithdrawnRepoStringsReplaceSplicesInjectPredicate(t *testing.T) {
 	assert.Empty(t, store.WithdrawnRepoPrefixes())
 	rel()
 	assert.Equal(t, epBefore, store.WithdrawnRepoEpoch())
-	_ = slices.Clone([]string(nil))
+}
+
+// TestSymbolFTSCorpusStampAgreesAfterWithdrawalEnds verifies that
+// symbolFTSCorpusStamp checks whether any non-allowed prefix is currently
+// withdrawn rather than checking withdrawnEpoch != 0, so after the first
+// untrack completes, filtered and raw stamps agree again.
+func TestSymbolFTSCorpusStampAgreesAfterWithdrawalEnds(t *testing.T) {
+	store := openWithdrawnTestStore(t)
+	require.NoError(t, store.AddBatchChecked([]*graph.Node{
+		{ID: "alpha/a.go::A", Name: "A", Kind: graph.KindFunction, FilePath: "alpha/a.go", RepoPrefix: "alpha"},
+		{ID: "beta/b.go::B", Name: "B", Kind: graph.KindFunction, FilePath: "beta/b.go", RepoPrefix: "beta"},
+	}, nil))
+	require.NoError(t, store.BulkUpsertSymbolFTS("alpha", []graph.SymbolFTSItem{{NodeID: "alpha/a.go::A", Tokens: "A alpha"}}))
+	require.NoError(t, store.BulkUpsertSymbolFTS("beta", []graph.SymbolFTSItem{{NodeID: "beta/b.go::B", Tokens: "B beta"}}))
+
+	serving := store.WithWithdrawnFilter()
+	rawBefore := store.symbolFTSCorpusStamp()
+	assert.Equal(t, rawBefore, serving.symbolFTSCorpusStamp(), "at 0 withdrawn, raw and filtered stamps must agree")
+
+	release := store.WithdrawRepoPrefix("alpha")
+	// While alpha is actively withdrawn: filtered stamp differs from raw,
+	// while AllowingWithdrawn("alpha") agrees with raw.
+	assert.NotEqual(t, store.symbolFTSCorpusStamp(), serving.symbolFTSCorpusStamp(),
+		"while alpha is withdrawn, filtered base stamp must differ from raw stamp")
+	assert.Equal(t, store.symbolFTSCorpusStamp(), serving.AllowingWithdrawn("alpha").symbolFTSCorpusStamp(),
+		"AllowingWithdrawn covering all withdrawn prefixes must agree with raw stamp")
+	release()
+
+	// After the first untrack finishes (epoch > 0, 0 currently withdrawn),
+	// filtered and raw stamps must agree again.
+	require.Greater(t, store.WithdrawnRepoEpoch(), uint64(0))
+	assert.Equal(t, store.symbolFTSCorpusStamp(), serving.symbolFTSCorpusStamp(),
+		"after withdrawal ends (epoch > 0, 0 withdrawn), filtered and raw corpus stamps must agree again")
+}
+
+// TestSymbolSearchCoreKeyKeepsRawKeyForDerivedGenerations verifies that
+// derived-generation handles (viewGen > 0) keep the raw core key even while a
+// base-corpus withdrawal is active, avoiding a cold un-evicted FTSRanker per
+// view search, while filtered base-generation handles return nil during an
+// active withdrawal instead of allocating a second leaked ranker key.
+func TestSymbolSearchCoreKeyKeepsRawKeyForDerivedGenerations(t *testing.T) {
+	store := openWithdrawnTestStore(t)
+	serving := store.WithWithdrawnFilter()
+	derivedRaw := store.AtGeneration(1)
+	derivedServing := serving.AtGeneration(1)
+
+	rawKey := store.SymbolSearchCoreKey()
+	require.NotNil(t, rawKey)
+	assert.Equal(t, rawKey, serving.SymbolSearchCoreKey())
+	assert.Equal(t, rawKey, derivedRaw.SymbolSearchCoreKey())
+	assert.Equal(t, rawKey, derivedServing.SymbolSearchCoreKey())
+
+	release := store.WithdrawRepoPrefix("alpha")
+	// Derived generations are never withdrawal-filtered; they must keep rawKey.
+	assert.Equal(t, rawKey, derivedRaw.SymbolSearchCoreKey())
+	assert.Equal(t, rawKey, derivedServing.SymbolSearchCoreKey(),
+		"derived-generation filtered handles must keep the raw core key during active withdrawals")
+	assert.Equal(t, rawKey, derivedServing.AllowingWithdrawn("alpha").SymbolSearchCoreKey(),
+		"derived-generation allowing handles must keep the raw core key during active withdrawals")
+	// Filtered base handle returns nil during active withdrawal so no second
+	// un-evicted FTSRanker is allocated in the global ftsRankers map.
+	assert.Nil(t, serving.SymbolSearchCoreKey(),
+		"filtered base handle must return nil during active withdrawal rather than allocating an un-evicted ranker key")
+	assert.Equal(t, rawKey, store.SymbolSearchCoreKey(),
+		"raw unfiltered handle must keep rawKey during active withdrawal")
+	release()
+
+	// Once nothing is withdrawn, filtered base handle shares rawKey again.
+	assert.Equal(t, rawKey, serving.SymbolSearchCoreKey(),
+		"filtered base handle must share rawKey again once withdrawal ends")
 }

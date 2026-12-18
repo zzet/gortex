@@ -73,11 +73,12 @@ type repositoryUntrackState struct {
 	coordinator     *repositoryMutationCoordinator
 	contract        DerivedInvalidationPlan
 	finalize        func(*RepoMetadata) error
-	// releaseWithdrawal is stored atomically so MultiIndexer.Close can release
-	// any held withdrawal without acquiring state.mu (which untrackRepoWithOwner
-	// holds across purgeRepositoryPayloadStorage). The underlying release func
-	// is itself a sync.OnceFunc.
-	releaseWithdrawal atomic.Pointer[func()]
+	// withdrawalMu guards releaseWithdrawal independently of state.mu so
+	// MultiIndexer.Close can release and seal any held withdrawal without
+	// blocking on an in-flight purgeRepositoryPayloadStorage holding state.mu.
+	withdrawalMu      sync.Mutex
+	withdrawalClosed  bool
+	releaseWithdrawal func()
 
 	goModuleAffected bool
 	parkedGoCalls    []graph.EdgeIdentity
@@ -95,19 +96,40 @@ func (s *repositoryUntrackState) setWithdrawalRelease(release func()) {
 	if s == nil || release == nil {
 		return
 	}
-	s.releaseWithdrawal.Store(&release)
-}
-
-func (s *repositoryUntrackState) hasWithdrawal() bool {
-	return s != nil && s.releaseWithdrawal.Load() != nil
+	s.withdrawalMu.Lock()
+	if s.withdrawalClosed || s.releaseWithdrawal != nil {
+		s.withdrawalMu.Unlock()
+		release()
+		return
+	}
+	s.releaseWithdrawal = release
+	s.withdrawalMu.Unlock()
 }
 
 func (s *repositoryUntrackState) releaseRepoWithdrawal() {
 	if s == nil {
 		return
 	}
-	if fn := s.releaseWithdrawal.Swap(nil); fn != nil && *fn != nil {
-		(*fn)()
+	s.withdrawalMu.Lock()
+	fn := s.releaseWithdrawal
+	s.releaseWithdrawal = nil
+	s.withdrawalMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (s *repositoryUntrackState) closeRepoWithdrawal() {
+	if s == nil {
+		return
+	}
+	s.withdrawalMu.Lock()
+	s.withdrawalClosed = true
+	fn := s.releaseWithdrawal
+	s.releaseWithdrawal = nil
+	s.withdrawalMu.Unlock()
+	if fn != nil {
+		fn()
 	}
 }
 

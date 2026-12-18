@@ -136,7 +136,7 @@ func (s *Server) handleAnalyzeTemporalVerify(ctx context.Context, req mcp.CallTo
 	}
 	verifier := analyzer.NewCachingVerifier(inner, provider.Name(), cachePath)
 	src := newServerSourceProvider(ctx, s)
-	report := resolver.VerifyTemporalEdges(ctx, s.graph, src, verifier)
+	report := resolver.VerifyTemporalEdges(ctx, s.requestBaseStore(ctx), src, verifier)
 	if err := verifier.Flush(); err != nil && s.logger != nil {
 		s.logger.Warn("temporal_verify: verdict cache flush failed", zap.Error(err))
 	}

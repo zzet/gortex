@@ -137,7 +137,7 @@ func (s *Server) acceptedPropagationSource(ctx context.Context, reader graph.Rea
 		return raw, false
 	}
 	prefix := caller.RepoPrefix
-	if owner, _ := s.indexerForRel(caller.FilePath); owner != nil {
+	if owner, _ := s.indexerForRelCtx(ctx, caller.FilePath); owner != nil {
 		prefix = owner.RepoPrefix()
 	}
 	key := graph.ConstantFileKey{RepoPrefix: prefix, FilePath: caller.FilePath}

@@ -112,7 +112,7 @@ func (s *Server) handleAnalyzeFixesHistory(ctx context.Context, req mcp.CallTool
 		rows = append(rows, &fixRow{
 			File:       file,
 			FixCommits: n,
-			Symbols:    s.symbolNamesInFile(file),
+			Symbols:    s.symbolNamesInFile(ctx, file),
 			Recent:     recent[file],
 		})
 	}
@@ -154,8 +154,8 @@ func (s *Server) handleAnalyzeFixesHistory(ctx context.Context, req mcp.CallTool
 
 // symbolNamesInFile returns the sorted, de-duplicated names of the
 // function / method / type symbols defined in filePath.
-func (s *Server) symbolNamesInFile(filePath string) []string {
-	return fileSymbolNames(s.graph, filePath)
+func (s *Server) symbolNamesInFile(ctx context.Context, filePath string) []string {
+	return fileSymbolNames(s.requestBaseStore(ctx), filePath)
 }
 
 // fileSymbolNames is the reader-parameterised body behind

@@ -57,7 +57,7 @@ func (s *Server) resolvePendingLinkedSymbolSource(ctx context.Context, selector 
 		return nil
 	}
 	checkout := control.Checkout
-	owner, rel := s.indexerForRel(file)
+	owner, rel := s.indexerForRelCtx(ctx, file)
 	if owner == nil || owner.RepoPrefix() != control.RepoPrefix {
 		return nil
 	}

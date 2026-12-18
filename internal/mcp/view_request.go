@@ -2501,7 +2501,7 @@ func (s *Server) viewFamilies(ctx context.Context) []string {
 	if s.graph == nil {
 		return nil
 	}
-	prefixes := s.graph.RepoPrefixes()
+	prefixes := s.requestBaseStore(ctx).RepoPrefixes()
 	seen := make(map[string]bool, len(prefixes))
 	out := make([]string, 0, len(prefixes))
 	for _, prefix := range prefixes {

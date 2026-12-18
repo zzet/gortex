@@ -248,6 +248,20 @@ func AllowingWithdrawnSymbolSearcher(s SymbolSearcher, prefixes ...string) Symbo
 	return s
 }
 
+// AllowingWithdrawnVectorSearcher returns a VectorSearcher that allows reads of
+// the specified withdrawn prefixes when supported, or s unchanged otherwise.
+func AllowingWithdrawnVectorSearcher(s VectorSearcher, prefixes ...string) VectorSearcher {
+	if s == nil || len(prefixes) == 0 {
+		return s
+	}
+	if a, ok := s.(WithdrawnReposAllowingReader); ok {
+		if allowed, ok := a.AllowingWithdrawnRepos(prefixes...).(VectorSearcher); ok && allowed != nil && sameConcreteType(s, allowed) {
+			return allowed
+		}
+	}
+	return s
+}
+
 // IDHasRepoPrefix reports whether a graph node or sentinel ID syntactically
 // belongs to repoPrefix on a path ("<prefix>/...") or sentinel ("<prefix>::...")
 // boundary. Used only as a fallback when no hydrated node row exists; whenever

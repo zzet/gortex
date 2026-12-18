@@ -293,7 +293,7 @@ func (s *Store) findEndpointEdgeIdentitiesBounded(
 	if w != nil {
 		var edgePred string
 		edgePred, wArgs = w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
-		query = strings.Replace(query, "\nLIMIT ?", " AND "+edgePred+"\nLIMIT ?", 1)
+		query = spliceWithdrawnSQL(query, "\nLIMIT ?", " AND "+edgePred+"\nLIMIT ?")
 	}
 	total := 0
 	for _, id := range ids {
@@ -367,7 +367,7 @@ func (s *Store) FindOutgoingSiteEdgeIdentitiesBounded(
 	if w != nil {
 		var edgePred string
 		edgePred, wArgs = w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
-		query = strings.Replace(query, "\nLIMIT ?", " AND "+edgePred+"\nLIMIT ?", 1)
+		query = spliceWithdrawnSQL(query, "\nLIMIT ?", " AND "+edgePred+"\nLIMIT ?")
 	}
 	total := 0
 	for _, site := range canonical {

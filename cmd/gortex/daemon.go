@@ -25,6 +25,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/gitcmd"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/killpoint"
 	"github.com/zzet/gortex/internal/llm/conversationlog"
@@ -395,6 +396,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 
 	controller := &realController{
 		graph:         state.graph,
+		servingGraph:  graph.WithWithdrawnRepoFilter(state.graph),
 		indexer:       state.indexer,
 		multiIndexer:  state.multiIndexer,
 		configManager: state.configManager,

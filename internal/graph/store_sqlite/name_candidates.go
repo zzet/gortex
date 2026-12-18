@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"sort"
-	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -120,7 +119,7 @@ func (s *Store) findNodesByNameContainingFilteredContext(ctx context.Context, su
 	q, args := nameCandidateSQL(s.viewGen, substr, filter)
 	if w != nil {
 		notIn, wArgs := w.notInSQL("repo_prefix")
-		q = strings.Replace(q, " ORDER BY id", " AND "+notIn+" ORDER BY id", 1)
+		q = spliceWithdrawnSQL(q, " ORDER BY id", " AND "+notIn+" ORDER BY id")
 		args = append(args, wArgs...)
 	}
 	if filter.Accept == nil && limit > 0 {

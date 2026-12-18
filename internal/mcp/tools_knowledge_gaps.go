@@ -330,7 +330,7 @@ func (s *Server) collectUntestedHotspots(ctx context.Context, scoped []*graph.No
 	}
 
 	out := make([]gapUntestedHotspot, 0)
-	covRows := s.coverageByID()
+	covRows := s.coverageByIDContext(ctx)
 	for _, c := range candidates {
 		// A "hotspot" with zero callers isn't a hotspot — drop it.
 		// Disconnected functions are already covered by the

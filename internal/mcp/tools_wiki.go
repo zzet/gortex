@@ -86,7 +86,7 @@ func (s *Server) handleGenerateWiki(ctx context.Context, req mcp.CallToolRequest
 	// …and again at the write itself, on the resolved parent, writing there.
 	opts.ResolveWrite = func(absPath string) (string, error) { return s.agentOutputTarget(ctx, absPath) }
 
-	g := s.graph
+	g := s.requestBaseStore(ctx)
 	if g == nil {
 		return mcp.NewToolResultError("wiki: graph is not initialised"), nil
 	}

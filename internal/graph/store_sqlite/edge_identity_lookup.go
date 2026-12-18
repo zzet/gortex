@@ -3,7 +3,6 @@ package store_sqlite
 import (
 	"cmp"
 	"slices"
-	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -105,7 +104,7 @@ func (s *Store) findEdgesByIdentities(identities []graph.EdgeIdentity) (map[grap
 
 		query := exactEdgeIdentityQuery(keyCount)
 		if w != nil {
-			query = strings.Replace(query, "\nORDER BY e.id", "\n  AND "+edgePred+"\nORDER BY e.id", 1)
+			query = spliceWithdrawnSQL(query, "\nORDER BY e.id", "\n  AND "+edgePred+"\nORDER BY e.id")
 			args = append(args, wArgs...)
 		}
 

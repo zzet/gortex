@@ -2,6 +2,7 @@ package store_sqlite
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -29,6 +30,35 @@ func (w *withdrawnRepoSet) has(prefix string) bool {
 	}
 	_, ok := w.set[prefix]
 	return ok
+}
+
+// cacheKey returns a deterministic, collision-free string naming the exact set
+// of prefixes in w, or "" when w is empty.
+func (w *withdrawnRepoSet) cacheKey() string {
+	if w == nil || len(w.list) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for i, p := range w.list {
+		if i > 0 {
+			sb.WriteByte(';')
+		}
+		sb.WriteString(strconv.Itoa(len(p)))
+		sb.WriteByte(':')
+		sb.WriteString(p)
+	}
+	return sb.String()
+}
+
+// spliceWithdrawnSQL replaces the first occurrence of anchor in query with
+// replacement and panics loudly if anchor is missing, preventing a future SQL
+// edit from silently dropping a withdrawn-repository predicate.
+func spliceWithdrawnSQL(query, anchor, replacement string) string {
+	idx := strings.Index(query, anchor)
+	if idx < 0 {
+		panic("store_sqlite: missing withdrawn-repo SQL anchor " + strconv.Quote(anchor) + " in query: " + query)
+	}
+	return query[:idx] + replacement + query[idx+len(anchor):]
 }
 
 func (w *withdrawnRepoSet) nodeExcluded(n *graph.Node) bool {
@@ -369,6 +399,25 @@ func (s *Store) Unfiltered() *Store {
 // database core (ignoring handle-local options such as withdrawn filtering).
 func (s *Store) SharesCore(other *Store) bool {
 	return s != nil && other != nil && !s.coreless() && s.storeCore == other.storeCore
+}
+
+// StoreCoreKey returns a comparable identity for the open database core
+// independent of handle-local withdrawal filtering or allowances, or nil for a
+// coreless handle. Callers caching filtered results MUST partition by
+// EffectiveWithdrawnKey alongside this core key.
+func (s *Store) StoreCoreKey() any {
+	if s == nil || s.coreless() {
+		return nil
+	}
+	return s.storeCore
+}
+
+// EffectiveWithdrawnKey returns a deterministic key describing the exact set
+// of repository prefixes currently excluded by this handle, or "" when this
+// handle excludes no prefixes (steady state, raw handle, derived generation, or
+// all currently withdrawn prefixes allowed via AllowingWithdrawn).
+func (s *Store) EffectiveWithdrawnKey() string {
+	return s.effectiveWithdrawn().cacheKey()
 }
 
 // HasAllowedWithdrawn reports whether this handle carries per-request

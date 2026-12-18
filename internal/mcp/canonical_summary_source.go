@@ -93,7 +93,7 @@ func (s *Server) summaryDefinitionsAfterMetadataTimeout(ctx context.Context, gra
 	if projection == nil {
 		return nil
 	}
-	current, rel := s.indexerForRel(graphPath)
+	current, rel := s.indexerForRelCtx(ctx, graphPath)
 	if current != idx {
 		return nil
 	}
@@ -167,7 +167,7 @@ func (s *Server) canonicalSummarySelectionHolds(ctx context.Context, graphPath s
 	if ctx.Err() != nil || !pendingFileProjections.ownerAbsentSince(proof.registry, proof.key) {
 		return nil, false
 	}
-	idx, rel := s.indexerForRel(graphPath)
+	idx, rel := s.indexerForRelCtx(ctx, graphPath)
 	if idx != proof.indexer || !idx.IsTracked(rel) {
 		return nil, false
 	}

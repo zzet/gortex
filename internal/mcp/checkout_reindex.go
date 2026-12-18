@@ -36,6 +36,6 @@ func (s *Server) handleCheckoutControlReindex(ctx context.Context, req mcp.CallT
 		// validated recovery hints, not a claim that a partial result was built.
 		payload["requested_paths"] = paths
 	}
-	s.attachMutationFreshness(payload, "", "", outcome)
+	s.attachMutationFreshness(ctx, payload, "", "", outcome)
 	return s.respondJSONOrTOON(ctx, req, payload)
 }

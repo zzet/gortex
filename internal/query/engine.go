@@ -180,6 +180,24 @@ func (e *Engine) WithAllowedWithdrawnRepos(prefixes ...string) *Engine {
 			return search.AllowingWithdrawnBackend(prev(), allowed...)
 		}
 	}
+	if len(e.viewLayers) > 0 {
+		var layersCopy []ViewLayerSource
+		for i, layer := range e.viewLayers {
+			if layer.Search == nil {
+				continue
+			}
+			next := search.AllowingWithdrawnBackend(layer.Search, prefixes...)
+			if next != layer.Search {
+				if layersCopy == nil {
+					layersCopy = slices.Clone(e.viewLayers)
+				}
+				layersCopy[i].Search = next
+			}
+		}
+		if layersCopy != nil {
+			clone.viewLayers = layersCopy
+		}
+	}
 	return &clone
 }
 

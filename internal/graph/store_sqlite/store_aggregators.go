@@ -761,7 +761,7 @@ func (s *Store) NodesByKindsContext(ctx context.Context, kinds []graph.NodeKind)
 	if w != nil {
 		var notIn string
 		notIn, wArgs = w.notInSQL("repo_prefix")
-		q = strings.Replace(q, " ORDER BY id LIMIT ?", " AND "+notIn+" ORDER BY id LIMIT ?", 1)
+		q = spliceWithdrawnSQL(q, " ORDER BY id LIMIT ?", " AND "+notIn+" ORDER BY id LIMIT ?")
 	}
 	var out []*graph.Node
 	after := ""

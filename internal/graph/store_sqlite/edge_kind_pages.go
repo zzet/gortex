@@ -1,8 +1,6 @@
 package store_sqlite
 
 import (
-	"strings"
-
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -99,7 +97,7 @@ func (p *edgeKindPages) page(kind graph.EdgeKind, cols string, after int64, scan
 	args := []any{p.s.viewGen, string(kind), after, p.high, analysisProjectionPageSize}
 	if w != nil {
 		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
-		q = strings.Replace(q, " ORDER BY id LIMIT ?", " AND "+edgePred+" ORDER BY id LIMIT ?", 1)
+		q = spliceWithdrawnSQL(q, " ORDER BY id LIMIT ?", " AND "+edgePred+" ORDER BY id LIMIT ?")
 		args = append(append([]any{p.s.viewGen, string(kind), after, p.high}, wArgs...), analysisProjectionPageSize)
 	}
 	rows, err := p.s.db.Query(q, args...)
@@ -109,7 +107,7 @@ func (p *edgeKindPages) page(kind graph.EdgeKind, cols string, after int64, scan
 		q = edgeKindPageSQL(cols, p.hint, p.generationFirst)
 		if w != nil {
 			edgePred, _ := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
-			q = strings.Replace(q, " ORDER BY id LIMIT ?", " AND "+edgePred+" ORDER BY id LIMIT ?", 1)
+			q = spliceWithdrawnSQL(q, " ORDER BY id LIMIT ?", " AND "+edgePred+" ORDER BY id LIMIT ?")
 		}
 		rows, err = p.s.db.Query(q, args...)
 	}
@@ -118,7 +116,7 @@ func (p *edgeKindPages) page(kind graph.EdgeKind, cols string, after int64, scan
 		q = edgeKindPageSQL(cols, p.hint, p.generationFirst)
 		if w != nil {
 			edgePred, _ := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
-			q = strings.Replace(q, " ORDER BY id LIMIT ?", " AND "+edgePred+" ORDER BY id LIMIT ?", 1)
+			q = spliceWithdrawnSQL(q, " ORDER BY id LIMIT ?", " AND "+edgePred+" ORDER BY id LIMIT ?")
 		}
 		rows, err = p.s.db.Query(q, args...)
 	}

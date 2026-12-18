@@ -629,7 +629,7 @@ func (s *Store) getEdgeCandidates(ctx context.Context, endpoints []graph.EdgeEnd
 		q := edgeCandidatesEndpointQuery(len(chunk))
 		if w != nil {
 			edgePred, wArgs := w.edgeNotWithdrawnSQL("e.from_id", "e.to_id", "e.view_gen")
-			q = strings.Replace(q, "ORDER BY ", "AND "+edgePred+"\n\t       ORDER BY ", 1)
+			q = spliceWithdrawnSQL(q, "ORDER BY ", "AND "+edgePred+"\n\t       ORDER BY ")
 			args = append(args, wArgs...)
 		}
 		if err := collect("endpoint", q, args, addEndpoint); err != nil {

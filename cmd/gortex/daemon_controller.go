@@ -54,10 +54,17 @@ type realController struct {
 	// Mutating operations still take mu; they serialise indexer work, not
 	// this pointer. If this field ever becomes reassignable, it needs an
 	// atomic — not mu — for the same reason multiWatcher already uses one.
-	graph         graph.Store
-	indexer       *indexer.Indexer
-	multiIndexer  *indexer.MultiIndexer
-	configManager *config.ConfigManager
+	graph graph.Store
+	// servingGraph is the non-owning withdrawal-filtered handle derived once at
+	// controller construction for Status and hook probe reads. When a test
+	// constructs a realController literal without setting servingGraph,
+	// servingGraphOnce derives it lazily once without per-call Store copies.
+	servingGraph         graph.Store
+	servingGraphOnce     sync.Once
+	servingGraphFallback graph.Store
+	indexer              *indexer.Indexer
+	multiIndexer         *indexer.MultiIndexer
+	configManager        *config.ConfigManager
 	// lifecycle owns every checkout lifecycle side effect. It is the same
 	// instance the MCP tools drive, so a track over the control socket and a
 	// track over MCP leave identical state behind. Nil only in tests that
@@ -1082,6 +1089,26 @@ func (c *realController) StatusExact(ctx context.Context) (daemon.StatusResponse
 	return resp, err
 }
 
+// servingStore returns the pre-derived withdrawal-filtered graph handle hoisted
+// at controller construction, avoiding a per-call Store struct copy on Status
+// and hook probe hot paths. Test fixtures that build a realController literal
+// without setting servingGraph lazily derive it once.
+func (c *realController) servingStore() graph.Store {
+	if c == nil {
+		return nil
+	}
+	if c.servingGraph != nil {
+		return c.servingGraph
+	}
+	if c.graph == nil {
+		return nil
+	}
+	c.servingGraphOnce.Do(func() {
+		c.servingGraphFallback = graph.WithWithdrawnRepoFilter(c.graph)
+	})
+	return c.servingGraphFallback
+}
+
 // Status answers within the caller's budget even while the controller mutex
 // is held. See status: the aggregate half may be served from the last
 // successful pass, marked as such on the response.
@@ -1111,7 +1138,7 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	// advisory counts and byte estimates intentionally remain zero. Once
 	// enriched, snapshot the graph handle under a brief lock and run the
 	// exact (store-memoised) estimates without holding the controller mutex.
-	g := graph.WithWithdrawnRepoFilter(c.graph) // write-once at construction; see the field comment
+	g := c.servingStore() // hoisted at construction; see the field comment
 	enriched := c.enriched.Load()
 	// A warmup that ended incomplete has stopped competing for the store
 	// just as an enriched one has, so its exact figures are as cheap to read.
@@ -2262,10 +2289,10 @@ func (c *realController) SearchSymbols(ctx context.Context, p daemon.SearchSymbo
 		return daemon.SearchSymbolsResult{}, err
 	}
 
-	// No mu: graph is write-once at construction (see the field comment), and
-	// this is the probe path a hook calls on a sub-second budget. Taking mu
+	// No mu: servingStore is hoisted at construction (see the field comment),
+	// and this is the probe path a hook calls on a sub-second budget. Taking mu
 	// here is what made it wait out an in-flight reindex.
-	var g graph.Reader = graph.WithWithdrawnRepoFilterReader(c.graph)
+	var g graph.Reader = c.servingStore()
 
 	if g == nil || p.Query == "" {
 		return daemon.SearchSymbolsResult{}, nil

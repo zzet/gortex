@@ -138,7 +138,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 			if primaryOutcome.Err != nil {
 				result["reindex_error"] = primaryOutcome.Err.Error()
 			}
-			s.attachMutationFreshness(result, node.FilePath, primaryAbs, primaryOutcome)
+			s.attachMutationFreshness(ctx, result, node.FilePath, primaryAbs, primaryOutcome)
 			attachMutationCommit(result, primaryCommit)
 		}
 		label := s.labelRelations(ctx, gaps, []string{id}, nil)

@@ -201,9 +201,26 @@ func (s *Server) isRepoWithdrawnForCtx(ctx context.Context, prefix string) bool 
 	return !slices.Contains(s.requestAllowedWithdrawnPrefixes(ctx), prefix)
 }
 
+// requestBaseStore returns s.graph with any per-request withdrawn-repo
+// allowances applied (for serving requests admitted before withdrawal began).
+// Fast path: when no repository is currently withdrawn, returns s.graph
+// unchanged without allocating.
+func (s *Server) requestBaseStore(ctx context.Context) graph.Store {
+	if s == nil || s.graph == nil {
+		return nil
+	}
+	if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
+		return graph.AllowingWithdrawnStore(s.graph, allowed...)
+	}
+	return s.graph
+}
+
 func (s *Server) readerFor(ctx context.Context) graph.Reader {
 	if status := contractConsumerStatusFromContext(ctx); status != nil && status.navigate {
 		if reader, err := contractAnalysisFromContext(ctx).composedReader(ctx, s.requestBaseReader(ctx)); err == nil {
+			if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
+				reader = graph.AllowingWithdrawnReader(reader, allowed...)
+			}
 			return reader
 		}
 		return graph.NewOverlaidViewWithLayer(nil, nil) // The sticky checked error is refused by middleware.
@@ -394,14 +411,14 @@ func requestOverlayViewCacheKey(ctx context.Context) string {
 func (s *Server) overlayBaseReaderFor(ctx context.Context) graph.Reader {
 	reader := s.requestBaseReader(ctx)
 	if reader == nil {
-		return s.graph
+		return s.requestBaseStore(ctx)
 	}
 	_, boundedFile := reader.(graph.BoundedFileNodeReader)
 	_, boundedName := reader.(graph.BoundedExactNameReader)
 	if boundedFile && boundedName {
 		return reader
 	}
-	return s.graph
+	return s.requestBaseStore(ctx)
 }
 
 func (s *Server) snapshotOverlayRequestForCtx(ctx context.Context) (*overlayRequestSnapshot, error) {
@@ -534,7 +551,7 @@ func (s *Server) canonicalizeOverlayRequestSnapshot(ctx context.Context, snapsho
 		// that checkout, which is deliberately not a registered indexer root.
 		// Ownership, workspace admission and the graph spelling are still the
 		// owning repository's to state, so ask it through the canonical root.
-		owner := s.pickIndexerForPath(s.overlayOwnerAbsPath(ctx, absPath))
+		owner := s.pickIndexerForPathForCtx(ctx, s.overlayOwnerAbsPath(ctx, absPath))
 		if absPath == "" || owner == nil {
 			return fmt.Errorf("overlay path %q is outside the registered workspace", rawPath)
 		}
@@ -780,14 +797,10 @@ func (s *Server) resolveOverlayGraphPathForRequest(ctx context.Context, p, absPa
 	return s.resolveOverlayGraphPath(p, absPath)
 }
 
-// pickIndexerForPath chooses the per-repo Indexer (multi-repo) or
-// the single Indexer (single-repo) that owns absPath. Returns nil
-// when no Indexer owns the path (the overlay is silently skipped
-// upstream).
-func (s *Server) pickIndexerForPath(absPath string) *indexer.Indexer {
-	return s.pickIndexerForPathForCtx(context.Background(), absPath)
-}
-
+// pickIndexerForPathForCtx chooses the per-repo Indexer (multi-repo) or
+// the single Indexer (single-repo) that owns absPath, honoring ctx's
+// pre-withdrawal repository allowance. Returns nil when no Indexer owns the
+// path or its repository is withdrawn for ctx.
 func (s *Server) pickIndexerForPathForCtx(ctx context.Context, absPath string) *indexer.Indexer {
 	if s.multiIndexer != nil {
 		if idx, prefix := s.multiIndexer.IndexerForFile(absPath); idx != nil {
@@ -892,7 +905,7 @@ func (s *Server) constructOverlayLayer(ctx context.Context, files []daemon.Overl
 			continue
 		}
 
-		idx := s.pickIndexerForPath(ownerAbs)
+		idx := s.pickIndexerForPathForCtx(ctx, ownerAbs)
 		if idx == nil {
 			continue
 		}

@@ -67,7 +67,7 @@ func (s *Server) handleAnalyzeClusters(ctx context.Context, req mcp.CallToolRequ
 			// edge projection, which a request view does not provide, so the
 			// partition is computed over the base corpus even when the call
 			// carries an overlay or a routed view.
-			cr = analysis.DetectCommunitiesLeidenWith(s.graph, analysis.LeidenOptions{Resolution: resolution})
+			cr = analysis.DetectCommunitiesLeidenWith(s.requestBaseStore(ctx), analysis.LeidenOptions{Resolution: resolution})
 			fullGraphBurst = true
 		}
 		// Both Leiden arms partition the base corpus — the cached one is a

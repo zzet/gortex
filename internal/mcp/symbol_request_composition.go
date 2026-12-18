@@ -76,6 +76,9 @@ func (s *Server) prepareSymbolRequestReader(ctx context.Context) context.Context
 	if view.routed() {
 		base = view.reader
 	}
+	if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
+		base = graph.AllowingWithdrawnReader(base, allowed...)
+	}
 	if !sameSymbolReaderBase(base, base) {
 		return ctx
 	}

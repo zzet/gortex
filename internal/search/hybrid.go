@@ -31,19 +31,20 @@ func NewHybrid(text Backend, vector *VectorBackend, embedder embedding.Provider)
 	}
 }
 
-// AllowingWithdrawnRepos derives a HybridBackend whose text channel allows the
-// named withdrawn repository prefixes.
+// AllowingWithdrawnRepos derives a HybridBackend whose text and vector
+// channels allow the named withdrawn repository prefixes.
 func (h *HybridBackend) AllowingWithdrawnRepos(prefixes ...string) Backend {
 	if h == nil || len(prefixes) == 0 {
 		return h
 	}
 	nextText := AllowingWithdrawnBackend(h.text, prefixes...)
-	if nextText == h.text {
+	nextVector := h.vector.AllowingWithdrawnRepos(prefixes...)
+	if nextText == h.text && nextVector == h.vector {
 		return h
 	}
 	return &HybridBackend{
 		text:     nextText,
-		vector:   h.vector,
+		vector:   nextVector,
 		embedder: h.embedder,
 		k:        h.k,
 	}

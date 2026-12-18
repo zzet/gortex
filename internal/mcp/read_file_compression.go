@@ -15,7 +15,7 @@ import (
 // accepted source metadata and complete nodes from the SAME selected reader.
 // Unknown evidence retains the safe uncompressed response; no base fallback.
 func (s *Server) readFileCompressionSymbols(ctx context.Context, absPath, graphPath string, content []byte) ([]*graph.Node, bool) {
-	idx, _ := s.indexerForRel(graphPath)
+	idx, _ := s.indexerForRelCtx(ctx, graphPath)
 	if idx == nil {
 		return nil, false
 	}

@@ -144,7 +144,7 @@ func (s *Store) FindExistingEdgeEndpoints(
 		q := boundedEdgeExistenceQuery(len(chunk))
 		if w != nil {
 			edgePred, wArgs := w.edgeNotWithdrawnSQL("edges.from_id", "edges.to_id", "edges.view_gen")
-			q = strings.Replace(q, "\n    LIMIT 1", "\n      AND "+edgePred+"\n    LIMIT 1", 1)
+			q = spliceWithdrawnSQL(q, "\n    LIMIT 1", "\n      AND "+edgePred+"\n    LIMIT 1")
 			args = append(args, wArgs...)
 		}
 		rows, queryErr := tx.QueryContext(ctx, q, args...)
