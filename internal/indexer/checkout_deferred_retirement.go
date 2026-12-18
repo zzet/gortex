@@ -586,10 +586,11 @@ func (l *CheckoutLifecycle) discoverDeferredRetirementsWithRetained(
 	before = 0
 	for {
 		rows, scanErr := list(ctx, store_sqlite.ViewGenerationFilter{
-			States:             []store_sqlite.ViewGenerationState{store_sqlite.ViewGenerationReady},
-			MissingGraph:       true,
-			BeforeGenerationID: before,
-			Limit:              pageSize,
+			States:                  []store_sqlite.ViewGenerationState{store_sqlite.ViewGenerationReady},
+			MissingGraph:            true,
+			ExcludeContractAttached: true,
+			BeforeGenerationID:      before,
+			Limit:                   pageSize,
 		})
 		for _, row := range rows {
 			collect(row)
