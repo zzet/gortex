@@ -119,14 +119,16 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 	return s.respondSearchText(ctx, req, resp, matches, resolved)
 }
 
-// Shared by the automatic source lane and canonical pending-file merge. Keep
-// the byte decoder, binary guard, redaction and line semantics identical.
+// Share decoding, binary exclusion and redaction across source, pending-file and committed scans.
 func (s *Server) scanSourceSearchText(ctx context.Context, idx *indexer.Indexer, abs, path string, raw []byte, query string, expression *regexp.Regexp, limit int, usage *sourceTextUsage) ([]enrichedTextMatch, error) {
 	if len(raw) > 64<<20 {
 		usage.partial = true
 		return nil, nil
 	}
-	source := idx.DecodeSourceSearchText(abs, raw)
+	return s.scanDecodedSourceText(ctx, abs, path, idx.DecodeSourceSearchText(abs, raw), query, expression, limit, usage)
+}
+
+func (s *Server) scanDecodedSourceText(ctx context.Context, abs, path string, source []byte, query string, expression *regexp.Regexp, limit int, usage *sourceTextUsage) ([]enrichedTextMatch, error) {
 	if len(source) > 64<<20 {
 		usage.partial = true
 		return nil, nil
@@ -135,8 +137,9 @@ func (s *Server) scanSourceSearchText(ctx context.Context, idx *indexer.Indexer,
 		return nil, nil
 	}
 	lang := s.detectLanguageForContent(abs, source[:min(512, len(source))])
-	content, _ := s.maybeRedactConfigLeaf(lang, path, false, string(source))
-	return scanSourceLines(ctx, path, content, fileRedaction{}, query, expression, limit)
+	body := string(source)
+	red := s.redactForRead(lang, path, body)
+	return scanSourceLines(ctx, path, body, compareFileRedaction(body, red), query, expression, limit)
 }
 
 func scanSourceLines(ctx context.Context, path, content string, redaction fileRedaction, query string, expression *regexp.Regexp, limit int) ([]enrichedTextMatch, error) {

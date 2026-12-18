@@ -47,15 +47,12 @@ func assertNamesTextCapability(t *testing.T, res *mcplib.CallToolResult) {
 	}
 }
 
-// TestSearchTextRefusesAViewOfACommittedTree is the defining claim for a view
-// with no working copy: there is nothing on disk holding that tree, so the
-// search is refused rather than answered out of the canonical checkout — whose
-// bytes would have matched.
-func TestSearchTextRefusesAViewOfACommittedTree(t *testing.T) {
+// A commit selector must never search the canonical checkout.
+func TestSearchTextRefusesACommitSelector(t *testing.T) {
 	stack := newRefStack(t)
-	stack.awaitRefViewReady(t, graphview.SelectorGitRef, "refs/heads/feature")
+	stack.awaitRefViewReady(t, graphview.SelectorCommit, stack.featureCommit)
 
-	res, err := stack.call(t, "search_text", refSelector("git_ref", "refs/heads/feature"),
+	res, err := stack.call(t, "search_text", refSelector("commit", stack.featureCommit),
 		map[string]any{"query": "func Keeper"}, stack.srv.handleSearchText)
 	if err != nil {
 		t.Fatalf("search through the ref view: %v", err)
@@ -80,10 +77,7 @@ func TestSearchTextRefusesAViewOfACommittedTree(t *testing.T) {
 	}
 }
 
-// TestSearchTextRefusalIsTheCapabilityEvaluationsRefusal pins the one source of
-// truth: a caller that required search.text is refused by the capability gate
-// before the handler runs, and a caller that required nothing is refused by the
-// handler — with the same code, naming the same capability.
+// A bounded scan cannot satisfy a request for the trigram index.
 func TestSearchTextRefusalIsTheCapabilityEvaluationsRefusal(t *testing.T) {
 	stack := newRefStack(t)
 	stack.awaitRefViewReady(t, graphview.SelectorGitRef, "refs/heads/feature")
