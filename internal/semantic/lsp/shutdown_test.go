@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -21,6 +22,17 @@ import (
 // runShutdownHelper is executed only by the actual portable child fixture.
 // Modes differ in protocol cooperation, not parent-side synthetic exit state.
 func runShutdownHelper(t *testing.T, mode string) {
+	switch mode {
+	case helperLSPInitBarrier, helperLSPIgnore, helperLSPNoRead:
+		// These fixtures exercise graceful-stop budget exhaustion and forced
+		// reaping (SIGKILL on Unix); cooperative TERM handling is covered
+		// separately in shutdown_term_unix_test.go. Ignore TERM before
+		// publishing any ready/barrier marker so stopChild cannot terminate
+		// the child early inside its TERM grace window.
+		if sig := ownedChildTermSignal(); sig != nil {
+			signal.Ignore(sig)
+		}
+	}
 	if ready := os.Getenv(helperReadyEnv); ready != "" {
 		if err := os.WriteFile(ready, []byte(fmt.Sprint(os.Getpid())), 0o600); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -32,15 +44,18 @@ func runShutdownHelper(t *testing.T, mode string) {
 			time.Sleep(time.Hour)
 		}
 	}
-	trace, err := os.OpenFile(os.Getenv(helperTranscriptEnv), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
-	}
-	defer func() { _ = trace.Close() }()
-	var transcript io.Writer = trace
-	if entered := os.Getenv(helperExitSyncStallEnv); entered != "" {
-		transcript = &exitSyncStallTranscript{File: trace, entered: entered}
+	var transcript io.Writer = io.Discard
+	if tracePath := os.Getenv(helperTranscriptEnv); tracePath != "" {
+		trace, err := os.OpenFile(tracePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		defer func() { _ = trace.Close() }()
+		transcript = trace
+		if entered := os.Getenv(helperExitSyncStallEnv); entered != "" {
+			transcript = &exitSyncStallTranscript{File: trace, entered: entered}
+		}
 	}
 	in := bufio.NewReader(os.Stdin)
 	for {
@@ -134,6 +149,21 @@ func awaitClientShutdown(t *testing.T, c *Client) error {
 	}
 }
 
+// assertChildEscalatedToKill verifies that shutdown exhausted its graceful stop
+// budget (including the Unix TERM grace window) and actually killed and reaped
+// this exact child rather than terminating it early on SIGTERM.
+func assertChildEscalatedToKill(t *testing.T, tr *SpawnTransport, closeErr error) {
+	t.Helper()
+	require.ErrorIs(t, closeErr, errLSPStopBudget)
+	require.NotNil(t, tr.cmd)
+	require.NotNil(t, tr.cmd.Process)
+	require.ErrorContains(t, closeErr, fmt.Sprintf("owned child pid %d", tr.cmd.Process.Pid))
+	require.NotNil(t, tr.cmd.ProcessState, "completion must include actual child Wait")
+	require.Equal(t, tr.cmd.Process.Pid, tr.cmd.ProcessState.Pid())
+	require.False(t, tr.cmd.ProcessState.Success())
+	assertChildKilledByPlatformSignal(t, tr.cmd.ProcessState)
+}
+
 func TestClientShutdownSendsGracefulFramesAndReapsOnceForConcurrentCallers(t *testing.T) {
 	c, tr, trace := shutdownClientFixture(t, helperLSPGraceful)
 	require.NoError(t, c.Call("test/ping", nil, nil)) // Real child has entered its protocol loop.
@@ -179,10 +209,8 @@ func TestClientShutdownIgnoredProtocolReapsOnlyItsExactChild(t *testing.T) {
 	t.Logf("independent fixture child pid=%d", other.cmd.Process.Pid)
 	t.Cleanup(func() { _ = other.Stop() })
 	first := awaitClientShutdown(t, c)
-	require.ErrorIs(t, first, errLSPStopBudget)
+	assertChildEscalatedToKill(t, tr, first)
 	require.Same(t, first, c.Shutdown(), "later caller must retain the actual cached outcome")
-	require.NotNil(t, tr.cmd.ProcessState)
-	require.False(t, tr.cmd.ProcessState.Success(), "ignored shutdown should require actual child escalation")
 	reply := make(chan error, 1)
 	go func() {
 		if _, err := io.WriteString(in, "unrelated-still-live\n"); err != nil {
@@ -245,9 +273,10 @@ func TestClientShutdownInterruptsAnActualBlockedPipeWriter(t *testing.T) {
 	go func() { shutdown <- c.Shutdown() }()
 	require.Eventually(t, func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.closing }, 3*time.Second, time.Millisecond)
 	require.Error(t, c.Notify("test/new-work", nil), "closing admission must not queue behind old pipe write")
+	var shutdownErr error
 	select {
-	case err := <-shutdown:
-		require.ErrorIs(t, err, errLSPStopBudget)
+	case shutdownErr = <-shutdown:
+		require.ErrorIs(t, shutdownErr, errLSPStopBudget)
 	case <-time.After(3 * time.Second):
 		t.Fatal("shutdown remained behind a blocked pipe writer")
 	}
@@ -257,7 +286,7 @@ func TestClientShutdownInterruptsAnActualBlockedPipeWriter(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("actual blocked writer outlived shutdown")
 	}
-	require.NotNil(t, tr.cmd.ProcessState)
+	assertChildEscalatedToKill(t, tr, shutdownErr)
 	select {
 	case <-writer.returned:
 	default:
