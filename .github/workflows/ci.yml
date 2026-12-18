@@ -70,6 +70,8 @@ jobs:
       macos: ${{ steps.select.outputs.macos }}
       scope: ${{ steps.select.outputs.scope }}
       reason_json: ${{ steps.select.outputs.reason_json }}
+      benchmark: ${{ steps.select.outputs.benchmark }}
+      benchmark_reason: ${{ steps.select.outputs.benchmark_reason }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -377,7 +379,7 @@ jobs:
   benchmark:
     needs: plan
     runs-on: ubuntu-24.04
-    if: github.event_name == 'pull_request' && needs.plan.outputs.scope != 'docs-only' && needs.plan.outputs.scope != 'bench-only'
+    if: github.event_name == 'pull_request' && needs.plan.outputs.benchmark == 'run'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -386,7 +388,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Run benchmarks
-        run: go test -run '^$' -bench=. -benchmem -count=1 -benchtime=1x -timeout=20m ./internal/parser/languages/ ./internal/query/ ./internal/graph/
+        run: go run ./scripts/ci-test --benchmark
 
   ci-result:
     # A label unrelated to CI starts a run in which every other job skips.

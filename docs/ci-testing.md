@@ -223,6 +223,32 @@ successful tests and lint, and the exact skips. Use `ci:full` and rerun the
 whole workflow if an input was missed. To remove the exemption, restore
 standard scheduling and gate requirements together, leaving selection intact.
 
+### PR microbenchmarks
+
+The `benchmark` job runs one iteration of every benchmark in
+`internal/parser/languages`, `internal/query` and `internal/graph` together.
+Run it locally with `go run ./scripts/ci-test --benchmark`. It is not a
+performance measurement or a release gate.
+
+On a standard affected PR, CI can omit this job only for verified test-only
+edits outside those packages. The Linux package census must cover every
+benchmark package. The graph schema audit still runs in the test matrix;
+it is not itself a benchmark input. Changes to graph's own tests, any other
+benchmark package, shared code or test helpers keep the whole command.
+
+Query benchmarks index the checkout itself, not just imported packages.
+Even unrelated production Go and Markdown can change their input. The
+audited `.gortex.yaml` excludes `**/*_test.go`; recheck that exclusion and
+any overriding includes before accepting a new configuration for skips.
+An unrecognized configuration, changed build constraints, an empty diff,
+macOS selection or a full PR keeps the job. The `docs-only` and `bench-only`
+exemptions above take precedence. Non-PR events still omit the job.
+
+The summary and sealed manifest record the decision and reason. **CI result**
+requires exactly success or an authorized skip. If in doubt, use `ci:full`
+and rerun the whole workflow. To roll back, restore the standard PR job and
+the corresponding result requirement together.
+
 ### Comparison and package discovery
 
 `scripts/ci-select` (using the shared `internal/citest` package) selects changes
@@ -350,7 +376,7 @@ For standard affected PRs, a small Linux race smoke uses the existing production
 `TestComposeWiresTheLeaseManagerIntoTheRESTSurface` to supplement imports with
 runtime handler/transport coverage. Standard CI retains all-OS default builds
 (Linux in `build-onnx`), static/tagged builds, complete lint, module tidiness,
-CGO flag checks and the PR benchmarks.
+CGO flag checks and [input-dependent PR microbenchmarks](#pr-microbenchmarks).
 
 Only full-suite Linux coverage goes to Codecov. Affected-run coverage is kept in
 explicitly named `affected-coverage-*` artifacts and is never presented as

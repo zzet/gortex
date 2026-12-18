@@ -22,6 +22,7 @@ func affectedPRNeeds() map[string]ciNeed {
 		"plan": {Result: "success", Outputs: map[string]string{
 			"mode": "affected", "has_tests": "true", "empty_ok": "false", "macos": "false",
 			"scope": "standard", "reason_json": `"changed packages"`, "deep": "false",
+			"benchmark": "run", "benchmark_reason": citest.BenchmarkRequiredReason,
 			"matrix": `{"include":[{"os":"ubuntu-24.04","partition":"rest"}]}`,
 		}},
 		"test":               {Result: "success"},
@@ -67,11 +68,11 @@ func TestCIResultGateAcceptsValidReceipts(t *testing.T) {
 			results: map[string]string{"test": "skipped"}},
 		{name: "full PR", event: "pull_request", outputs: map[string]string{"mode": "full", "deep": "true"},
 			results: map[string]string{"smoke": "skipped"}},
-		{name: "full main", event: "push", outputs: map[string]string{"mode": "full", "macos": "true"},
+		{name: "full main", event: "push", outputs: map[string]string{"mode": "full", "macos": "true", "benchmark": "skip", "benchmark_reason": citest.BenchmarkNonPRReason},
 			results: map[string]string{"smoke": "skipped", "benchmark": "skipped"}},
-		{name: "full manual", event: "workflow_dispatch", outputs: map[string]string{"mode": "full", "macos": "true", "deep": "true"},
+		{name: "full manual", event: "workflow_dispatch", outputs: map[string]string{"mode": "full", "macos": "true", "deep": "true", "benchmark": "skip", "benchmark_reason": citest.BenchmarkNonPRReason},
 			results: map[string]string{"smoke": "skipped", "benchmark": "skipped", "parser-stress": "success"}},
-		{name: "full nightly", event: "schedule", outputs: map[string]string{"mode": "full", "macos": "true", "deep": "true"},
+		{name: "full nightly", event: "schedule", outputs: map[string]string{"mode": "full", "macos": "true", "deep": "true", "benchmark": "skip", "benchmark_reason": citest.BenchmarkNonPRReason},
 			results: map[string]string{"smoke": "skipped", "benchmark": "skipped"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -97,6 +98,7 @@ func documentationNeeds() map[string]ciNeed {
 	out := needs["plan"].Outputs
 	reason, _ := json.Marshal(citest.DocsOnlyReason)
 	out["scope"], out["reason_json"] = citest.ScopeDocsOnly, string(reason)
+	out["benchmark"], out["benchmark_reason"] = "skip", citest.BenchmarkScopeReason
 	out["has_tests"], out["empty_ok"], out["matrix"] = "false", "true", `{"include":[]}`
 	return needs
 }
@@ -150,6 +152,7 @@ func benchOnlyNeeds() map[string]ciNeed {
 	out := needs["plan"].Outputs
 	reason, _ := json.Marshal(citest.BenchOnlyReason)
 	out["scope"], out["reason_json"] = citest.ScopeBenchOnly, string(reason)
+	out["benchmark"], out["benchmark_reason"] = "skip", citest.BenchmarkScopeReason
 	out["matrix"] = `{"include":[{"os":"ubuntu-24.04","partition":"rest-cli-bench"},{"os":"windows-latest","partition":"rest-cli-bench"}]}`
 	for _, job := range []string{"smoke", "benchmark", "build-native", "build-linux-static", "build-onnx"} {
 		needs[job] = ciNeed{Result: "skipped"}
@@ -227,6 +230,46 @@ func TestCIResultRejectsExchangedScopes(t *testing.T) {
 		out["scope"], out["reason_json"] = other["scope"], other["reason_json"]
 		runCIGate(t, "pull_request", needs, "invalid test selection scope")
 	}
+}
+
+func TestCIResultRequiresExactMicrobenchmarkDecision(t *testing.T) {
+	unrelated := func() map[string]ciNeed {
+		needs := affectedPRNeeds()
+		out := needs["plan"].Outputs
+		out["benchmark"], out["benchmark_reason"] = "skip", citest.BenchmarkUnrelatedReason
+		needs["benchmark"] = ciNeed{Result: "skipped"}
+		return needs
+	}
+	runCIGate(t, "pull_request", unrelated(), "")
+	for _, result := range []string{"success", "failure", "cancelled", ""} {
+		needs := unrelated()
+		needs["benchmark"] = ciNeed{Result: result}
+		runCIGate(t, "pull_request", needs, "benchmark must be skipped")
+	}
+	for _, key := range []string{"benchmark", "benchmark_reason"} {
+		needs := unrelated()
+		delete(needs["plan"].Outputs, key)
+		runCIGate(t, "pull_request", needs, "planning outputs are missing or invalid")
+	}
+	for _, overrides := range []map[string]string{
+		{"benchmark": "run"}, {"benchmark": "optional"}, {"benchmark_reason": ""},
+		{"benchmark_reason": citest.BenchmarkRequiredReason}, {"benchmark_reason": citest.BenchmarkScopeReason},
+		{"mode": "full", "deep": "true"}, {"macos": "true"},
+		{"matrix": `{"include":[{"os":"windows-latest","partition":"rest"}]}`},
+		{"has_tests": "false", "empty_ok": "true", "matrix": `{"include":[]}`},
+	} {
+		needs := unrelated()
+		maps.Copy(needs["plan"].Outputs, overrides)
+		runCIGate(t, "pull_request", needs, "invalid microbenchmark decision")
+	}
+	for _, needs := range []map[string]ciNeed{documentationNeeds(), benchOnlyNeeds()} {
+		needs["plan"].Outputs["benchmark_reason"] = citest.BenchmarkUnrelatedReason
+		runCIGate(t, "pull_request", needs, "invalid microbenchmark decision")
+	}
+	needs := affectedPRNeeds()
+	needs["plan"].Outputs["benchmark"] = "skip"
+	needs["benchmark"] = ciNeed{Result: "skipped"}
+	runCIGate(t, "pull_request", needs, "invalid microbenchmark decision")
 }
 
 func TestCIResultGateRejectsFailedCancelledOrUnexpectedlySkippedJobs(t *testing.T) {
