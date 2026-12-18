@@ -487,6 +487,69 @@ func TestSearchText_Regexp(t *testing.T) {
 	require.True(t, bad.IsError)
 }
 
+func TestFacadeSearchTextLiteralAlternation(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	const body = "package main\nfunc HandleAlpha() {}\nfunc HandleBeta() {}\n// left|right\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "handlers.go"), []byte(body), 0o644))
+	_, err := srv.indexer.Index(dir)
+	require.NoError(t, err)
+	srv.NoteSessionClient("search-modes", "omp-coding-agent", "1.0")
+	ctx := WithSessionID(t.Context(), "search-modes")
+	search := func(query string, options, output map[string]any) string {
+		t.Helper()
+		args := map[string]any{"operation": "text", "query": query}
+		if options != nil {
+			args["options"] = options
+		}
+		if output != nil {
+			args["output"] = output
+		}
+		res := callFacadeThroughMiddleware(t, srv, ctx, "search", args)
+		require.False(t, res.IsError, toolResultText(res))
+		return toolResultText(res)
+	}
+
+	const query = "HandleAlpha|HandleBeta"
+	const hint = "options.regexp:true"
+	miss := search(query, nil, nil)
+	require.Contains(t, miss, "matches: 0")
+	require.Contains(t, miss, hint)
+	require.NotContains(t, miss, "handlers.go:", "a hint must not retry the query as regex")
+	regex := map[string]any{"regexp": true}
+	hits := search(query, regex, nil)
+	require.Contains(t, hits, "matches: 2")
+	require.Contains(t, hits, "handlers.go:2")
+	require.Contains(t, hits, "handlers.go:3")
+	require.NotContains(t, hits, hint)
+	literal := search("left|right", nil, nil)
+	require.Contains(t, literal, "handlers.go:4")
+	require.NotContains(t, literal, hint)
+
+	for _, text := range []string{
+		search(query, map[string]any{"regexp": false}, nil),
+		search("MissingOne|MissingTwo", regex, nil),
+		search("MissingOne", nil, nil),
+		search("a || b", nil, nil),
+		search(`a\|b`, nil, nil),
+		search("[a|b]", nil, nil),
+		search(query, nil, map[string]any{"max_bytes": 80}),
+		search(query, nil, map[string]any{"format": "text"}),
+	} {
+		require.Contains(t, text, "matches: 0")
+		require.NotContains(t, text, hint)
+	}
+	for _, format := range []string{"json", "gcx", "toon"} {
+		text := search(query, nil, map[string]any{"format": format})
+		require.NotContains(t, text, hint)
+		if format == "json" {
+			var result map[string]any
+			require.NoError(t, json.Unmarshal([]byte(text), &result))
+			require.EqualValues(t, 0, result["count"])
+			require.Empty(t, result["matches"])
+		}
+	}
+}
+
 // A repo-scoped search_text greps only the scoped repository and attributes
 // each hit through point reads of its own file, so repositories sharing the
 // marker, the file path and the enclosing symbol's name change neither the

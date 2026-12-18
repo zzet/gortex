@@ -302,6 +302,19 @@ The primary integration, split across the two commands.
 - `.claude/skills/generated/<DirName>/SKILL.md` — one per detected
   community, regenerated each run so the content tracks the graph
 
+**Stop hook in two scopes.** `gortex init` always writes its hooks, Stop
+included, to `.claude/settings.local.json`. Claude Code merges user and
+project settings and runs every declaration, so a Gortex Stop hook already in
+`~/.claude/settings.json` or the project's `.claude/settings.json` means Stop
+runs twice. `gortex init` and `gortex install` warn about this, naming both
+files; they neither skip Stop nor delete any entry. To run Stop once, remove
+the Gortex Stop entry from one of the two files (re-running either command
+writes it back into its own file). `gortex doctor` reads the user and project
+settings of the agent and reports a Gortex Stop declared in both scopes. The
+other events are written identically by both commands by design and are not
+flagged. A Stop whose command is not a `gortex hook`, or whose binary no
+longer exists, does not count as declared.
+
 Hooks installed today: **PreToolUse**, **PostToolUse**, **Stop**,
 **SessionStart**, **UserPromptSubmit**, **SubagentStart**,
 **SubagentStop**.

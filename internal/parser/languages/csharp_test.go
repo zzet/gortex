@@ -273,6 +273,21 @@ func TestCSharpConditionalRecoversSymbolsViaAdaptiveReparse(t *testing.T) {
 	assert.True(t, names["D"], "class D should be recovered by the adaptive re-parse; got %v", names)
 	assert.True(t, names["B"], "method B should be recovered by the adaptive re-parse; got %v", names)
 	assert.True(t, names["A"], "method A must still be present; got %v", names)
+
+	t.Run("mark before raw directive", func(t *testing.T) {
+		mixed := strings.Replace(string(src), "void A() {}", "List<\n\f\nItem> items;\n    public int A() => items.Count;", 1)
+		e := NewCSharpExtractor()
+		native, _, err := e.extractCSharpSource("R.cs", []byte(strings.ReplaceAll(mixed, "\f", " ")), true)
+		require.NoError(t, err)
+		got, err := e.Extract("R.cs", []byte(mixed))
+		require.NoError(t, err)
+		require.Greater(t, csharpSymbolCount(got), csharpSymbolCount(native))
+		assert.True(t, csharpSymbolNames(got)["B"])
+		fields := nodesOfKind(got.Nodes, graph.KindField)
+		require.Len(t, fields, 1)
+		assert.Equal(t, "List<\n \nItem>", fields[0].Meta["field_type"])
+		assert.Equal(t, "C.A:5 reads Count -; C.A:5 reads items C", memberAccessRows(got.Edges, "R.cs"))
+	})
 }
 
 // TestCSharpConditionalKeepsAllBranchMethods proves the native tree-sitter

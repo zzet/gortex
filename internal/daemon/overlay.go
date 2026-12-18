@@ -6,6 +6,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -551,6 +552,26 @@ func (m *OverlayManager) Drop(sessionID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.sessions, sessionID)
+}
+
+// DropPrefix drops every session whose id starts with prefix and
+// returns the dropped ids. Used to end the overlay cohorts an MCP
+// session owns (`<session-id>/<cohort>`) together with the session.
+// An empty prefix drops nothing.
+func (m *OverlayManager) DropPrefix(prefix string) []string {
+	if prefix == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var dropped []string
+	for id := range m.sessions {
+		if strings.HasPrefix(id, prefix) {
+			delete(m.sessions, id)
+			dropped = append(dropped, id)
+		}
+	}
+	return dropped
 }
 
 // Files returns a snapshot of every overlay attached to a session's

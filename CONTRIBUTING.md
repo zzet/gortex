@@ -125,7 +125,19 @@ go test -bench=. -benchmem ./internal/graph/
 
 ### What CI checks
 
-Your PR has to get past all of these
+A PR containing only verified additions or edits to Markdown under `docs/`
+can skip product tests, builds, lint and benchmarks. Planning, its policy tests,
+**CI result** and separate security checks remain in place. The adapter-count
+documents (`docs/agents.md` and `docs/skills.md`), empty comparisons and changes
+with `ci:macos` or a full-suite override keep standard checks.
+
+A verified PR changing only ordinary Go files of the standalone `bench/load`
+client keeps full harness tests on Linux and Windows and all lint checks.
+It skips product builds, runtime smoke and unrelated microbenchmarks. See
+[Standalone load client changes](docs/ci-testing.md#standalone-load-client-changes)
+for the eligibility rules. Use `ci:macos` or `ci:full` to request broader checks.
+
+Standard PRs run the following checks
 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
 - affected complete packages on PRs, and the full test suite on main/manual
@@ -150,7 +162,7 @@ On pull requests the macOS test partitions run only when the PR changes a
 macOS-sensitive path (darwin-specific or cgo Go files, `internal/platform`,
 path keys, the file watcher, daemon start and socket code, native sources,
 `go.mod`/`go.sum`, or the CI workflows and scripts) or carries the `ci:macos`
-label. The macOS build runs on every PR, and pushes to `main` always run the
+label. The macOS build runs on every standard PR, and pushes to `main` always run the
 macOS test partitions. A plain push to `main` leaves the macOS watcher race job
 and the bench harness tests to the nightly run; `ci:full`, manual runs and the
 nightly run include them. Other labels do not start CI work.

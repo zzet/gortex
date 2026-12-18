@@ -653,10 +653,14 @@ func redactAssignments(body string, code, env, under bool) (string, int) {
 			bound(lineEnd)
 			bound(end)
 		}
-		// withhold replaces the value and goes on after it.
+		// withhold replaces the value and goes on after it, keeping the
+		// matched value's newline count so line numbers stay valid.
 		withhold := func() {
 			out.WriteString(body[copied:start])
 			out.WriteString(Placeholder)
+			if nl := strings.Count(body[start:end], "\n"); nl > 0 {
+				out.WriteString(strings.Repeat("\n", nl))
+			}
 			copied, pos, fresh = end, end, false
 			if quoted {
 				pos = idx[1]

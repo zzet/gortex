@@ -20,6 +20,7 @@ import (
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 const (
@@ -64,8 +65,9 @@ type checkoutRefreshRequest struct {
 	// lease's admission sample; a require_fresh ticket binds nothing more.
 	bindAtCompletion bool
 	// headUnbound marks a ticket whose admission pinned no HEAD (a
-	// require_fresh ticket admitted without a sample): the completion sample's
-	// fingerprint, which covers HEAD's tree, is the whole check.
+	// require_fresh ticket admitted without a sample, or a physical-only edit
+	// lease): the completion sample's fingerprint (plus contentHash for edit
+	// leases) validates the published state without rejecting unrelated HEAD motion.
 	headUnbound bool
 	// admittedAt is when the ticket joined the waiters.
 	admittedAt time.Time
@@ -122,10 +124,11 @@ func (m *CheckoutMutation) EnqueueRefresh(ctx context.Context, path string) (*Ch
 	if err := m.validateCheckout(ctx); err != nil {
 		return nil, err
 	}
-	// The prepared lease already pins checkout identity and HEAD. Bind only
-	// the committed file here; sampling the entire working copy belongs to
-	// the coordinator after this reserved ticket owns publication. A slow
-	// sampler must never strand a committed write before ticket admission.
+	// The prepared lease already pins checkout identity (and HEAD for routed
+	// leases; physical-only leases leave HEAD unbound). Bind only the committed
+	// file here; sampling the entire working copy belongs to the coordinator
+	// after this reserved ticket owns publication. A slow sampler must never
+	// strand a committed write before ticket admission.
 	canonical, hash, err := checkoutRefreshFileHash(ctx, m.checkout.RootPath, m.rootInfo, path)
 	if err != nil {
 		return nil, err
@@ -144,13 +147,15 @@ func (m *CheckoutMutation) EnqueueRefresh(ctx context.Context, path string) (*Ch
 
 // committedRefreshRequest transfers the prepared lease's authority to a
 // completion-bound ticket. The coordinator must publish a sample begun after
-// admission, with this HEAD and these bytes, before completing it successfully.
+// admission covering the checkout identity and committed bytes (plus the pinned
+// HEAD for routed leases; physical-only leases set headUnbound: m.physicalOnly)
+// before completing it successfully.
 func (m *CheckoutMutation) committedRefreshRequest(ctx context.Context, path string) *checkoutRefreshRequest {
 	done := make(chan MutationResult, 1)
 	return &checkoutRefreshRequest{
 		checkout: m.checkout, rootInfo: m.rootInfo,
 		headRef: m.headRef, headCommit: m.headCommit, headTree: m.headTree,
-		bindAtCompletion: true, record: publicationRecordFrom(ctx), done: done,
+		bindAtCompletion: true, headUnbound: m.physicalOnly, record: publicationRecordFrom(ctx), done: done,
 		interactiveEdit: true,
 		ticket: &CheckoutRefreshTicket{
 			CheckoutID: m.checkout.CheckoutID, Incarnation: m.checkout.Incarnation,
@@ -482,14 +487,11 @@ func (c *CheckoutCoordinator) reportCheckoutCycle(ctx context.Context, through u
 	if a, _ := ctx.Value(byteMutationAttemptKey{}).(*byteMutationAttempt); a != nil {
 		out = a.outcome(out)
 	}
-	if out.Err == nil && !out.Rescheduled && !out.Deferred && out.DirtyGenerationID > 0 {
-		c.byteAnchorMu.Lock()
-		hasAnchor := c.byteAnchor != nil
-		c.byteAnchorMu.Unlock()
-		if hasAnchor {
-			if route, found, err := c.catalog.GetCheckoutRoute(ctx, c.checkoutID); err == nil && found && route.State == store_sqlite.RouteActive && route.CommitGenerationID == out.CommitGenerationID && route.DirtyGenerationID == out.DirtyGenerationID {
-				_ = c.captureByteAnchor(ctx, route)
-			}
+	if out.Rescheduled && out.YieldedTo == "byte_mutation" {
+		viewmetrics.Count(viewmetrics.CheckoutByteHandoffTotal, viewmetrics.ByteHandoffInterrupted)
+		if c.logger != nil {
+			c.logger.Debug("checkout coordinator: uncommitted cycle interrupted by physical byte mutation",
+				zap.String("checkout", c.checkoutID))
 		}
 	}
 	c.completeCheckoutRefreshTickets(ctx, through, out)

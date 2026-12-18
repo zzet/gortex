@@ -84,7 +84,7 @@ func LinkedCheckoutMain(dir string) string {
 	// A bare repository named `.git` (`git clone --bare <url> repo/.git`) is
 	// still bare: `repo/` beside it is nobody's working copy.
 	if err != nil || filepath.Base(common) != ".git" || IsBareGitDir(common) ||
-		!pathkey.SamePathIdentity(filepath.Dir(admin), filepath.Join(common, "worktrees")) {
+		!sameMarkerDirectory(filepath.Dir(admin), filepath.Join(common, "worktrees")) {
 		return ""
 	}
 	backlink := readWorktreeMarker(filepath.Join(admin, "gitdir"))

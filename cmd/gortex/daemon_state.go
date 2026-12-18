@@ -688,18 +688,27 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		}
 	}
 	configuredRepos := state.configManager.Global().ReposSnapshot()
+	// A repository whose interrupted untrack Seed is holding back still sits in
+	// the configuration file until the post-ready release removes it. Skip it
+	// before ExpectRepos and before loading so it is never recorded as a failed
+	// load in this process; keep its prefix in the orphan-scan known set below
+	// so orphan maintenance does not synchronously purge it during warmup.
+	var pendingCleanup map[string]bool
+	if state.lifecycle != nil {
+		pendingCleanup = state.lifecycle.HeldRepositoryCleanupPrefixes()
+		if len(pendingCleanup) > 0 {
+			configuredRepos = slices.DeleteFunc(configuredRepos, func(entry config.RepoEntry) bool {
+				return pendingCleanup[indexer.EffectiveRepoPrefix(state.configManager, entry)]
+			})
+		}
+	}
 	// Every configured entry reads as loading, including one that prefix
 	// resolution below skips; the settle loop after the job loop ends that one
 	// as failed with the prefix's owner. Re-announced after the duplicate heal
 	// above, which can drop a second spelling of one directory the boot-time
 	// announcement still held.
 	state.multiIndexer.ExpectRepos(configuredRepos)
-	repos := state.multiIndexer.ResolveConfiguredRepos(ctx, configuredRepos)
-	if len(protected) != 0 {
-		repos = slices.DeleteFunc(repos, func(entry config.RepoEntry) bool {
-			return protected[indexer.EffectiveRepoPrefix(state.configManager, entry)]
-		})
-	}
+	repos := resolveLoadableRepos(ctx, state, configuredRepos, protected)
 
 	// Purge orphaned repo prefixes BEFORE the warmup loop re-registers the
 	// tracked repos, while the store still reflects the prior run's state. A
@@ -725,6 +734,9 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			// A rejected collision still names a configured prefix, not an orphan.
 			known := warmupKnownPrefixes(state.configManager, state.multiIndexer, state.configManager.Global().ReposSnapshot(), repos)
 			for prefix := range protected {
+				known = append(known, prefix)
+			}
+			for prefix := range pendingCleanup {
 				known = append(known, prefix)
 			}
 			orphans := orphaner.OrphanRepoPrefixes(known)
@@ -2023,4 +2035,18 @@ func warmupKnownPrefixes(cm *config.ConfigManager, mi *indexer.MultiIndexer, con
 		add(entry)
 	}
 	return known
+}
+
+// resolveLoadableRepos is the set of configured entries a load may run for:
+// one root per prefix, bare roots mapped to their HEAD worktree, and prefixes
+// still held by a pending bare-root owner left out. Warmup and the background
+// retry of failed repositories both load from it.
+func resolveLoadableRepos(ctx context.Context, state *daemonState, configured []config.RepoEntry, protected map[string]bool) []config.RepoEntry {
+	repos := state.multiIndexer.ResolveConfiguredRepos(ctx, configured)
+	if len(protected) != 0 {
+		repos = slices.DeleteFunc(repos, func(entry config.RepoEntry) bool {
+			return protected[indexer.EffectiveRepoPrefix(state.configManager, entry)]
+		})
+	}
+	return repos
 }

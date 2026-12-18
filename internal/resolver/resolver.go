@@ -5495,12 +5495,15 @@ func releaseResolverClone(clone *graph.Edge) {
 // calls edge itself refuses). The tests layer follows its calls edge; the
 // resolver never binds it.
 func resolutionExempt(e *graph.Edge) bool {
-	return e != nil && e.Kind == graph.EdgeTests
+	return e != nil && (e.Kind == graph.EdgeTests || (e.Kind == graph.EdgeCalls && e.Meta != nil && e.Meta["via"] == storeFactoryVia))
 }
 
 func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string, changed bool) {
 	oldTo = e.To
 	if resolutionExempt(e) {
+		if stats != nil && graph.IsUnresolvedTarget(e.To) {
+			stats.Unresolved++
+		}
 		return oldTo, false
 	}
 	// Resolution processes the edge now, whichever path binds it or leaves
@@ -5657,7 +5660,7 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		// function/method passes would miss because they only accept
 		// method/function candidates.
 		r.resolveTokenRef(e, target, stats)
-	case e.Kind == graph.EdgeReferences && strings.HasSuffix(e.FilePath, ".vue") && e.Meta["template"] == true:
+	case e.Kind == graph.EdgeReferences && ((strings.HasSuffix(e.FilePath, ".vue") && e.Meta["template"] == true) || e.Meta["ref_context"] == "vue_import"):
 		if !r.resolveVueTemplateImport(e, target, stats) {
 			r.resolveTypeOrFunc(e, target, stats)
 		}

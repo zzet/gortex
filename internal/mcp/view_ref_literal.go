@@ -85,7 +85,7 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 		}
 		usage.files++
 		usage.bytes += int64(max(len(data), len(decoded)))
-		hits, err := s.scanDecodedSourceText(ctx, rel, n.FilePath, decoded, query, nil, limit-len(matches))
+		hits, err := s.scanDecodedSourceText(ctx, rel, n.FilePath, decoded, query, nil, limit-len(matches), &usage)
 		if err != nil {
 			return nil, err
 		}
@@ -108,5 +108,5 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 	} else if len(matches) >= limit {
 		stampLimitTruncation(resp, requestedLimit, limit, searchTextTruncationNote)
 	}
-	return s.respondScopedJSONOrTOON(ctx, req, resp, resolved)
+	return s.respondSearchText(ctx, req, resp, matches, resolved)
 }

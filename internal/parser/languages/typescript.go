@@ -185,6 +185,17 @@ type deferredTypeUse struct {
 
 func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
 	lang, qAll := e.grammarFor(filePath)
+	return e.extractWithGrammar(filePath, src, lang, qAll)
+}
+
+// ExtractTSX extracts src using the TSX grammar regardless of filePath's
+// extension, so embedded `<script lang="tsx">` blocks keep their virtual
+// `#script:<line>` path while parsing JSX cleanly.
+func (e *TypeScriptExtractor) ExtractTSX(filePath string, src []byte) (*parser.ExtractionResult, error) {
+	return e.extractWithGrammar(filePath, src, e.tsxLang, e.tsxQAll)
+}
+
+func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, lang *sitter.Language, qAll *parser.PreparedQuery) (*parser.ExtractionResult, error) {
 	tree, err := parser.ParseFile(src, lang)
 	if err != nil {
 		return nil, err
@@ -701,6 +712,7 @@ func (e *TypeScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	captureVuexDispatch(result, root, filePath, src)
 	captureExpressInlineHandlers(result, root, filePath, src)
 	captureReactContextRefs(result, root, filePath, src)
+	captureVueSFCImportRefs(result, root, filePath, fileID, src)
 	return result, nil
 }
 

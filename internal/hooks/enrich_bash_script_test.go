@@ -325,7 +325,7 @@ func TestEnrichBash_InlinePythonExtraAnalysisBudget(t *testing.T) {
 	// The whole policy, under a deadline that a slow (-race) build cannot
 	// miss.
 	cmd := "python3 - <<'EOF'\n" + code + "\nEOF"
-	r := enrichBashCommand(cmd, "/repo", queryFileIndexScope, 0, time.Now().Add(time.Minute))
+	r := ModeDeny.enrichBashCommand(cmd, "/repo", queryFileIndexScope, 0, time.Now().Add(time.Minute))
 	if !r.deny || !strings.Contains(r.reason, "reads indexed source") {
 		t.Errorf("want the Read deny, got %+v", r)
 	}
@@ -356,7 +356,7 @@ func TestEnrichBash_InlinePythonReadOnlyCheckout(t *testing.T) {
 		`python3 -c "print(open('a.go').read())"`,
 		`python3 -c "p='a.go'; s=open(p).read(); open(p,'w').write(s)"`,
 	} {
-		r := enrichBashWithProbe(map[string]any{"command": cmd}, "/repo", readOnly)
+		r := ModeDeny.enrichBashWithProbe(map[string]any{"command": cmd}, "/repo", readOnly)
 		if r.deny || !r.readOnlyAllowance {
 			t.Errorf("%s: want the read-only allowance, got %+v", cmd, r)
 		}
@@ -422,7 +422,7 @@ func TestEnrichBash_InlinePythonInheritedDeadline(t *testing.T) {
 			// When the same command is inspected repeatedly with that deadline,
 			// then Python and nested commands stay silent without probing.
 			for range 2 {
-				r := enrichBashCommand(tc.command, "/repo", probe, 0, time.Unix(1, 0))
+				r := ModeDeny.enrichBashCommand(tc.command, "/repo", probe, 0, time.Unix(1, 0))
 				switch {
 				case tc.wantShellRead:
 					if !r.deny || !strings.Contains(r.reason, "Bash `cat a.go` reads indexed source") {
@@ -476,14 +476,14 @@ func TestEnrichBash_InlinePythonIsBounded(t *testing.T) {
 				return indexedStatus(12)
 			}
 			stubFileIndexScopeBy(t, probe)
-			want := enrichBashWithProbe(map[string]any{"command": command}, "/repo", probe)
+			want := ModeDeny.enrichBashWithProbe(map[string]any{"command": command}, "/repo", probe)
 			if want == (enrichResult{}) || probes != 1 {
 				t.Fatalf("small command: result = %+v, probes = %d; want an indexed answer and one probe", want, probes)
 			}
 			for _, size := range []int{maxBashCommand - 1, maxBashCommand, maxBashCommand + 1, maxBashCommand + 1, len(command)} {
 				probes = 0
 				cmd := command + strings.Repeat(" ", size-len(command))
-				r := enrichBashWithProbe(map[string]any{"command": cmd}, "/repo", probe)
+				r := ModeDeny.enrichBashWithProbe(map[string]any{"command": cmd}, "/repo", probe)
 				switch {
 				case size > maxBashCommand:
 					if r != (enrichResult{}) || probes != 0 {
@@ -504,7 +504,7 @@ func TestEnrichBash_InlinePythonIsBounded(t *testing.T) {
 			probes++
 			return indexedStatus(12)
 		}
-		if r := enrichBashWithProbe(map[string]any{"command": cmd}, "/repo", probe); r != (enrichResult{}) || probes != 0 {
+		if r := ModeDeny.enrichBashWithProbe(map[string]any{"command": cmd}, "/repo", probe); r != (enrichResult{}) || probes != 0 {
 			t.Fatalf("%d-byte command: result = %+v, probes = %d; want no opinion and no probes", len(cmd), r, probes)
 		}
 	})

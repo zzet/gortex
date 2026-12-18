@@ -902,7 +902,28 @@ func (s *Server) buildPRReviewSimulation(ctx context.Context, req mcp.CallToolRe
 	}
 
 	sessionID := strings.TrimSpace(req.GetString("session_id", ""))
+	if err := ValidateOverlaySessionID(sessionID); err != nil {
+		// An explicit id is used as the overlay store key verbatim, so it
+		// must not reach a cohort (`<session-id>/<cohort>`) directly. A
+		// caller simulates on its own cohort via X-Gortex-Overlay-Session.
+		return &prReviewSimulation{
+			Ran: false, GraphUntouched: true,
+			Note: "simulation section skipped: " + err.Error(),
+		}, reviewGate{
+			Name: "simulate_chain", Status: prReviewWarn,
+			Detail: "skipped: " + string(ErrCodeInvalidArgument),
+		}, nil
+	}
 	if sessionID == "" {
+		if err := OverlayCohortError(ctx); err != nil {
+			return &prReviewSimulation{
+				Ran: false, GraphUntouched: true,
+				Note: "simulation section skipped: " + err.Error(),
+			}, reviewGate{
+				Name: "simulate_chain", Status: prReviewWarn,
+				Detail: "skipped: " + string(OverlayCohortErrorCode(err)),
+			}, nil
+		}
 		sessionID = OverlayCohortIDFromContext(ctx)
 	}
 	if sessionID == "" {
@@ -928,8 +949,9 @@ func (s *Server) buildPRReviewSimulation(ctx context.Context, req mcp.CallToolRe
 
 	// Run the chain on top of the named session's overlay. buildSimulation
 	// reads the overlay cohort via the request context, so thread the
-	// explicit session id onto the context it consumes.
-	simCtx := WithOverlayCohortID(ctx, sessionID)
+	// resolved overlay store key onto the context it consumes verbatim
+	// (it is already namespaced when it came from a cohort).
+	simCtx := withOverlayStoreKey(ctx, sessionID)
 	sim, simErr := s.buildSimulation(simCtx, edits, true)
 	if simErr != nil {
 		if ctxErr := requestContextError(simCtx, simErr); ctxErr != nil {
@@ -1073,8 +1095,7 @@ func prReviewContractGate(c *contractImpact) reviewGate {
 	return g
 }
 
-// prReviewVerifyGate flags any contract violation (broken caller / implementor)
-// as BLOCK.
+// prReviewVerifyGate flags any signature violation as BLOCK.
 func prReviewVerifyGate(r *analysis.VerifyResult) reviewGate {
 	g := reviewGate{Name: "verify_change", Status: prReviewPass}
 	if r != nil && len(r.Violations) == 0 && len(r.Errors) != 0 {
@@ -1083,11 +1104,11 @@ func prReviewVerifyGate(r *analysis.VerifyResult) reviewGate {
 		return g
 	}
 	if r == nil || len(r.Violations) == 0 {
-		g.Detail = "no broken callers or implementors"
+		g.Detail = "no signature violations"
 		return g
 	}
 	g.Status = prReviewBlock
-	g.Detail = detailf("%d broken caller(s) / implementor(s)", len(r.Violations))
+	g.Detail = detailf("%d signature violation(s)", len(r.Violations))
 	return g
 }
 
