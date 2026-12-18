@@ -231,8 +231,99 @@ func TestCollectReferencingEdges_FiltersStructuralEdges(t *testing.T) {
 	g.AddEdge(&graph.Edge{From: "b", To: "a", Kind: graph.EdgeCalls})
 	g.AddEdge(&graph.Edge{From: "file", To: "a", Kind: graph.EdgeDefines})
 
-	refs := collectReferencingEdges(g, "a")
+	refs := collectReferencingEdges(g, g.GetNode("a"))
 	require.Len(t, refs, 1)
 	assert.Equal(t, "calls", refs[0].Kind)
 	assert.Equal(t, "b", refs[0].FromID)
+}
+
+func TestAnnotationOnlyUses(t *testing.T) {
+	const target = "main.go::Config"
+	for _, tc := range []struct {
+		name   string
+		source string
+		kind   graph.NodeKind
+		edge   graph.EdgeKind
+	}{
+		{"parameter", "run#param:config@0", graph.KindParam, graph.EdgeTypedAs},
+		{"return", "load", graph.KindFunction, graph.EdgeReturns},
+		{"field", "Server.Config", graph.KindField, graph.EdgeTypedAs},
+		{"variable", "settings", graph.KindVariable, graph.EdgeTypedAs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := setupTestServer(t)
+			from := "main.go::" + tc.source
+			s.graph.AddNode(&graph.Node{ID: from, Name: tc.source, Kind: tc.kind, FilePath: "main.go"})
+			s.graph.AddEdge(&graph.Edge{From: from, To: target, Kind: tc.edge})
+
+			del := callSafeDelete(t, s, map[string]any{"id": target, "dry_run": true})
+			assert.Equal(t, "rejected_has_references", del["status"])
+			assert.EqualValues(t, 1, del["reference_count"])
+			assert.Len(t, del["references"], 1)
+
+			refs := callEditHandlerJSON(t, s.handleCheckReferences, map[string]any{"symbol_id": target})
+			assert.Equal(t, true, refs["referenced"])
+			assert.EqualValues(t, 1, refs["total_references"])
+			assert.EqualValues(t, 1, refs["by_kind"].(map[string]any)[string(tc.edge)])
+
+			deps := callEditHandlerJSON(t, s.handleGetDependents, map[string]any{"id": target, "depth": 1, "format": "json"})
+			assert.Len(t, deps["edges"], 1, "%v", deps)
+
+			impact := callEditHandlerJSON(t, s.handleEnhancedChangeImpact, map[string]any{"ids": target})
+			assert.Contains(t, impact["summary"], "1 direct dependents")
+			direct := impact["by_depth"].(map[string]any)["1"]
+			if assert.Len(t, direct, 1) {
+				assert.Equal(t, from, direct.([]any)[0].(map[string]any)["id"])
+			}
+		})
+	}
+}
+
+func moneyDeleteFixture(t *testing.T, outside bool) *Server {
+	t.Helper()
+	s, dir := setupTestServer(t)
+	src := "class Money:\n    def add(self, other: \"Money\") -> \"Money\": ...\n"
+	if outside {
+		src += "\nbalance: Money\n"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "money.py"), []byte(src), 0o644))
+
+	const target = "money.py::Money"
+	const method = "money.py::Money.add"
+	const param = method + "#param:other@1"
+	s.graph.AddNode(&graph.Node{ID: target, Name: "Money", Kind: graph.KindType, FilePath: "money.py", StartLine: 1, EndLine: 2})
+	s.graph.AddNode(&graph.Node{ID: method, Name: "add", Kind: graph.KindMethod, FilePath: "money.py", StartLine: 2, EndLine: 2})
+	s.graph.AddNode(&graph.Node{ID: param, Name: "other", Kind: graph.KindParam, FilePath: "money.py", StartLine: 2, EndLine: 2})
+	s.graph.AddEdge(&graph.Edge{From: param, To: target, Kind: graph.EdgeTypedAs, Line: 2})
+	s.graph.AddEdge(&graph.Edge{From: method, To: target, Kind: graph.EdgeReturns, Line: 2})
+	if outside {
+		const balance = "money.py::balance"
+		s.graph.AddNode(&graph.Node{ID: balance, Name: "balance", Kind: graph.KindVariable, FilePath: "money.py", StartLine: 4, EndLine: 4})
+		s.graph.AddEdge(&graph.Edge{From: balance, To: target, Kind: graph.EdgeTypedAs, Line: 4})
+	}
+	return s
+}
+
+func TestSafeDelete_SelfAnnotations(t *testing.T) {
+	s := moneyDeleteFixture(t, false)
+	out := callSafeDelete(t, s, map[string]any{"id": "money.py::Money", "dry_run": true})
+	assert.Equal(t, "preview", out["status"], "%v", out)
+	assert.EqualValues(t, 0, out["reference_count"])
+
+	refs := callEditHandlerJSON(t, s.handleCheckReferences, map[string]any{"symbol_id": "money.py::Money"})
+	assert.EqualValues(t, 2, refs["total_references"])
+}
+
+func TestSafeDelete_SelfAnnotationsWithOutsideUse(t *testing.T) {
+	s := moneyDeleteFixture(t, true)
+	out := callSafeDelete(t, s, map[string]any{"id": "money.py::Money", "dry_run": true})
+	assert.Equal(t, "rejected_has_references", out["status"])
+	assert.EqualValues(t, 1, out["reference_count"])
+	require.Len(t, out["references"], 1)
+	ref := out["references"].([]any)[0].(map[string]any)
+	assert.Equal(t, "money.py::balance", ref["from_id"])
+	assert.Equal(t, "typed_as", ref["kind"])
+
+	plan := callSafeDelete(t, s, map[string]any{"id": "money.py::Money", "dry_run": true, "propagate": true})
+	assert.Len(t, plan["caller_patches"], 1)
 }

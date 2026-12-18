@@ -92,10 +92,12 @@ type MultiIndexer struct {
 	// eviction and the end of its rebuild (structural_replace_gate.go). The
 	// rebuild runs on a fresh per-repository Indexer that is not installed
 	// yet, so its own gates are not visible to readers.
-	repositoryReindex   repositoryReindexGate
-	graph               graph.Store
-	relationsPending    atomic.Bool // restart batch has not published its shared resolver tail
-	contractCoreRuntime atomic.Pointer[ContractCoreRuntimeHooks]
+	repositoryReindex        repositoryReindexGate
+	graph                    graph.Store
+	relationsPending         atomic.Bool                        // restart batch has not published its shared resolver tail
+	recoveryRelationsPending atomic.Int32                       // recovered failed repos awaiting ResolveRecoveredRepo publication
+	boundRecoveryRelations   map[string]*boundRecoveryRelations // guarded by mu; releases pending debt on untrack or replacement
+	contractCoreRuntime      atomic.Pointer[ContractCoreRuntimeHooks]
 	// contractSources caches the accepted bytes each journal fingerprinted,
 	// by source fingerprint, for contract analysis reads.
 	contractSources      *contractAcceptedSourceCache
@@ -238,6 +240,11 @@ type MultiIndexer struct {
 	// pass self-consistent without widening mi.mu's scope.
 	reconcileMu sync.Mutex
 
+	// resolveRecoveredRepoHook is installed only by tests via
+	// SetResolveRecoveredRepoHookForTest to pause ResolveRecoveredRepo at
+	// deterministic phase boundaries ("before_publish", "mid_publish").
+	resolveRecoveredRepoHook atomic.Pointer[func(phase, prefix string)]
+
 	// stitchProber / proxyBudget wire the cross-daemon proxy-edge feature:
 	// when set by the daemon entry point (flag on), every CrossRepoResolver
 	// this MultiIndexer builds mints proxy edges to remote-owned symbols
@@ -318,6 +325,12 @@ type MultiIndexer struct {
 	// cause of "enrich:0" in daemon mode. Set by the daemon via
 	// SetSemanticManager before TrackRepo.
 	semanticMgr *semantic.Manager
+
+	// defaultGroupCollisionWarned holds one entry per colliding repo pair
+	// ("cfgd\x00cfgdRoot\x00def\x00defRoot\x00ws\x00proj") so the
+	// default-group collision warning is logged once per daemon; bounded by the
+	// number of colliding pairs.
+	defaultGroupCollisionWarned sync.Map
 }
 
 // SetEmbedder installs the embedding provider every per-repo indexer
@@ -3680,6 +3693,7 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	// new one shares its fence, so a later untrack withdraws both passes.
 	idx.inheritDeferredEnrichFence(oldIdx)
 	mi.indexers[repoPrefix] = idx
+	mi.releaseBoundRecoveryRelationsLocked(repoPrefix, idx)
 	mi.setLiveContractWorkspace(repoPrefix, idx.contractWorkspace)
 	mi.mu.Unlock()
 	installed = true
@@ -4430,7 +4444,7 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 		if err := checkConfigured(prefix, absPath); err != nil {
 			return err
 		}
-		if err := mi.checkTrackStoreSpace(ctx); err != nil {
+		if err := mi.checkTrackStoreSpace(ctx, idx, absPath, content); err != nil {
 			return err
 		}
 		finishRecovery, recoveryErr := idx.trackRecoveryStart(ctx)
@@ -4470,6 +4484,8 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 			IsWorktree: isWorktree,
 		}
 		mi.indexers[prefix] = idx
+		mi.releaseBoundRecoveryRelationsLocked(prefix, idx)
+		recordRecoveryOwnerCapture(ctx, prefix, idx)
 		mi.setLiveContractWorkspace(prefix, idx.contractWorkspace)
 		mi.mu.Unlock()
 		installed = true
@@ -4811,6 +4827,8 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			IsWorktree: isWorktree,
 		}
 		mi.indexers[prefix] = idx
+		mi.releaseBoundRecoveryRelationsLocked(prefix, idx)
+		recordRecoveryOwnerCapture(ctx, prefix, idx)
 		mi.setLiveContractWorkspace(prefix, idx.contractWorkspace)
 		mi.mu.Unlock()
 		installed = true
@@ -5831,8 +5849,13 @@ func (mi *MultiIndexer) wrapperSourceReader() contracts.SourceReader {
 // via the `contracts check` tool and traversals stop at each service's
 // boundary.
 func (mi *MultiIndexer) ReconcileContractEdges() int {
+	_, added := mi.reconcileContractEdgesTracked()
+	return added
+}
+
+func (mi *MultiIndexer) reconcileContractEdgesTracked() (changed bool, added int) {
 	if mi.contractCoreRuntime.Load() != nil {
-		return 0
+		return false, 0
 	}
 	// Serialise the whole pass: the evict-then-mint of EdgeMatches, topic
 	// edges, and the bridge subgraph spans many non-atomic store writes,
@@ -5842,7 +5865,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 
 	g := mi.Graph()
 	if g == nil {
-		return 0
+		return false, 0
 	}
 
 	// reconcileMu excludes other reconciles; it says nothing about a resolve.
@@ -5857,7 +5880,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 
 	// Replace the three derived edge generations with one backend delete. The
 	// old collect+RemoveEdge loops opened one SQLite mutation per relationship.
-	graph.EvictEdgesByKinds(g, []graph.EdgeKind{
+	evicted := graph.EvictEdgesByKinds(g, []graph.EdgeKind{
 		graph.EdgeMatches,
 		graph.EdgeProducesTopic,
 		graph.EdgeConsumesTopic,
@@ -5865,7 +5888,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 
 	merged := mi.MergedContractRegistry()
 	if merged == nil {
-		return 0
+		return evicted > 0, 0
 	}
 
 	// Inline HTTP wrapper callers (T2.4). Codebases that route every
@@ -5976,7 +5999,6 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 	contracts.BindProviderSymbols(merged, g)
 
 	result := contracts.Match(merged)
-	added := 0
 	// Track which topic nodes we've already materialised so the loop
 	// emits one node per (broker, topic) bucket even when a topic has
 	// fan-out across many consumers. The dedupe key is the topic
@@ -6028,7 +6050,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 	// the participating contract nodes. The pass evicts the previous
 	// bridge generation internally, so it stays idempotent across
 	// reconciles and drops bridges whose contracts disappeared.
-	MaterializeContractBridges(g, result.Matched)
+	bridges := MaterializeContractBridges(g, result.Matched)
 
 	// Topic nodes whose producer and consumer edges all evaporated
 	// since the previous reconcile remain in the graph as leaf
@@ -6038,7 +6060,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 	// neighbors). Worth revisiting if topic churn ever bloats the
 	// graph; in the meantime we lean on EvictRepo / EvictFile to
 	// reclaim memory when a whole repo's topic vocabulary changes.
-	return added
+	return evicted > 0 || len(reconcileEdges) > 0 || bridges > 0, added
 }
 
 // appendTopicEdges stages one topic match into the reconciliation generation.

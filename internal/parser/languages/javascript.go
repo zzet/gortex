@@ -129,7 +129,8 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	defer tree.Close()
 
 	root := tree.RootNode()
-	result := &parser.ExtractionResult{}
+	checked, parseErrors := parser.ParseErrorVerdict(root)
+	result := &parser.ExtractionResult{ParseChecked: checked, ParseErrors: parseErrors}
 
 	fileNode := &graph.Node{
 		ID: filePath, Kind: graph.KindFile, Name: filePath,
@@ -516,6 +517,7 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	captureVuexDispatch(result, root, filePath, src)
 	captureExpressInlineHandlers(result, root, filePath, src)
 	captureReactContextRefs(result, root, filePath, src)
+	captureVueSFCImportRefs(result, root, filePath, fileID, src)
 	return result, nil
 }
 

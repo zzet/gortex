@@ -8,6 +8,111 @@ import (
 	"time"
 )
 
+// Only these steps request an explicit worktree and read its graph. Source
+// uses auto selection and can return an exact projection. Never poll a write.
+func loopWorktreeRead(step string) bool {
+	switch step {
+	case "read.editing_context", "change.impact", "change.detect", "change.tests", "review.diff_context":
+		return true
+	}
+	return false
+}
+
+// One logical step can see a refusal, a base fallback and several versions
+// of its own worktree. Pin the first incarnation offered, not the generation:
+// the latter is expected to change as publication catches up.
+type loopReadRecovery struct {
+	awaitingExact bool
+	incarnation   string
+}
+
+func (r *loopReadRecovery) sameIncarnation(meta, fresh map[string]any, correct bool) bool {
+	offered, hasMeta := meta["checkout_incarnation"]
+	other, hasBody := fresh["checkout_incarnation"]
+	if !hasMeta && !hasBody {
+		// An intervening refusal may have no rider. Recovery must still
+		// prove any incarnation observed before that refusal.
+		return !correct || r.incarnation == ""
+	}
+	incarnation, ok := offered.(string)
+	if !ok || strings.TrimSpace(incarnation) == "" || other != incarnation {
+		return false
+	}
+	if r.incarnation == "" {
+		r.incarnation = incarnation
+	}
+	return r.incarnation == incarnation
+}
+
+func loopWorktreeEvidence(f map[string]any, checkout string, exact bool) bool {
+	want := "worktree:" + checkout
+	if checkout == "" || f["requested_view"] != want || f["actual_view"] != want || f["checkout_id"] != checkout || f["exact"] != exact {
+		return false
+	}
+	if !exact {
+		return f["fallback_reason"] == "view_building" && f["graph_freshness"] == "pending" && f["complete"] == false
+	}
+	_, fallback := f["fallback_reason"]
+	state, hasState := f["graph_freshness"]
+	complete, hasComplete := f["complete"]
+	return !fallback && (!hasState || state == "fresh") && (!hasComplete || complete == true)
+}
+
+// A read can finish after the checkout advances beyond its leased graph.
+// This is not a substitution for another view (editProbeRiderPending).
+func (a *loopAgent) worktreeRead(attempt *loopAttempt, body map[string]any, recovery *loopReadRecovery) (string, map[string]any) {
+	pending := attempt.Outcome == "publication_pending" || attempt.Outcome == "view_building"
+	correct := attempt.Outcome == "correct"
+	// stale_source retries a content mismatch, not a publication refusal.
+	if !pending && !correct && attempt.Outcome != "wrong_view" {
+		return attempt.Outcome, body
+	}
+	var envelope struct {
+		IsError bool `json:"isError"`
+		Meta    struct {
+			Freshness map[string]any `json:"freshness"`
+		} `json:"_meta"`
+	}
+	if json.Unmarshal(attempt.Raw, &envelope) != nil {
+		return "wrong_view", nil
+	}
+	if attempt.Outcome == "wrong_view" && body == nil {
+		var err error
+		body, err = decodeEditProbeOutput(attempt.Raw, "json", attempt.Step)
+		if err != nil {
+			return "wrong_view", nil
+		}
+	}
+	riderBody := body
+	if envelope.IsError {
+		// assess returns nested data for refusal accounting. Only the top-level
+		// JSON carries the view rider; plain-text refusals have none.
+		riderBody, _ = decodeEditProbeResult(attempt.Raw)
+	}
+	meta := envelope.Meta.Freshness
+	fresh, _ := riderBody["freshness"].(map[string]any)
+	if !recovery.sameIncarnation(meta, fresh, correct) {
+		return "wrong_view", nil
+	}
+	if pending {
+		// Refusals and older pending replies may carry no identity at all.
+		// They still require exact evidence before crediting recovery.
+		recovery.awaitingExact = true
+		return attempt.Outcome, body
+	}
+	if correct && !recovery.awaitingExact {
+		return "correct", body
+	}
+	if !loopWorktreeEvidence(meta, a.checkout, correct) || !loopWorktreeEvidence(fresh, a.checkout, correct) {
+		return "wrong_view", nil
+	}
+	if correct {
+		return "correct", body
+	}
+	recovery.awaitingExact = true
+	return "publication_pending", body
+}
+
 // Only the subject of this agent's task is scored. A sibling's change can
 // legitimately appear first (or disappear) in the shared unstaged diff.
 func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (string, map[string]any) {
@@ -18,7 +123,7 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 			return "tool_error", nil
 		}
 		refusal := Attempt{Outcome: "error", Code: remote.Code, Error: remote.Error(), ErrorData: remote.Data}
-		if step == "edit.file" {
+		if loopEditStep(step) {
 			switch editProbeTransientCheckoutRefusal(remote.Message) {
 			case "view_read_only":
 				return "not_admitted:route_moved", nil
@@ -29,7 +134,7 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 				return "not_admitted:" + code, nil
 			}
 		}
-		if step == "edit.file" && strings.HasPrefix(remote.Message, "edit cancelled before the disk commit — nothing was written and the file is unchanged (disk_status=not_applied, receipt=commit-") {
+		if loopEditStep(step) && strings.HasPrefix(remote.Message, "edit cancelled before the disk commit — nothing was written and the file is unchanged (disk_status=not_applied, receipt=commit-") {
 			return "not_applied", nil
 		}
 		code := editProbeRefusalCode(refusal)
@@ -46,12 +151,15 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 	}
 	var rider editProbeReadbackDisposition
 	rider.withRider(raw)
-	if editProbeRiderPending(&rider, a.checkout) {
+	if step != "read.source" && editProbeRiderPending(&rider, a.checkout) {
+		if loopWorktreeRead(step) && rider.ActualView != "base" {
+			return "wrong_view", nil
+		}
 		body, _ := decodeEditProbeResult(raw)
 		return "publication_pending", body
 	}
 	autoSource := step == "read.source" && rider.RequestedView == "auto" && rider.ActualView == "worktree:"+a.checkout && rider.Exact != nil && *rider.Exact
-	if rider.Exact != nil && !autoSource && !editProbeRiderExact(&rider, a.checkout) {
+	if step != "read.source" && rider.Exact != nil && !autoSource && !editProbeRiderExact(&rider, a.checkout) {
 		return "wrong_view", nil
 	}
 	t := a.target
@@ -70,21 +178,44 @@ func (a *loopAgent) assess(step string, iteration int, raw json.RawMessage) (str
 		return "invalid_payload", nil
 	}
 	fresh, _ := body["freshness"].(map[string]any)
+	if step == "read.source" {
+		routePending := editProbeRiderPending(&rider, a.checkout)
+		if body["source_state"] == "pending" {
+			requested := "worktree:" + a.checkout
+			bodyPending := rider.Exact != nil && !*rider.Exact &&
+				(rider.RequestedView == "auto" || rider.RequestedView == requested) &&
+				rider.ActualView == requested && rider.FallbackReason == "source_body_pending"
+			if (bodyPending || routePending) && body["complete"] == false &&
+				fresh["exact"] == false && fresh["fallback_reason"] == rider.FallbackReason {
+				return "publication_pending", body
+			}
+			return "wrong_view", body
+		}
+		if routePending {
+			return "publication_pending", body
+		}
+		if rider.Exact != nil && !autoSource && !editProbeRiderExact(&rider, a.checkout) {
+			return "wrong_view", body
+		}
+	}
 	if fresh["exact"] == false || fresh["checkout_id"] != nil && fresh["checkout_id"] != a.checkout {
 		return "wrong_view", body
 	}
-	if step == "edit.file" {
+	if loopEditStep(step) {
+		// edit.file reports the path and its one replacement; edit.symbol
+		// reports the file and the symbol it replaced.
 		path, _ := body["path"].(string)
-		if body["status"] != "applied" || body["replacements"] != json.Number("1") || !editProbeFixturePath(path, t.file) ||
+		applied := body["replacements"] == json.Number("1")
+		if step == "edit.symbol" {
+			path, _ = body["file"].(string)
+			symbol, _ := body["symbol"].(string)
+			applied = strings.HasSuffix(symbol, t.file+"::"+t.name)
+		}
+		if body["status"] != "applied" || !applied || !editProbeFixturePath(path, t.file) ||
 			fresh["checkout_id"] != a.checkout || fresh["exact"] != true || body["disk_status"] != "committed" {
 			return "unconfirmed_edit", body
 		}
 		return "correct", body // graph publication is measured after physical ACK
-	}
-	// A projection receipt can outlive the source it covered after an
-	// external write. A pending ID-only response has no declaration to score.
-	if body["source_state"] == "pending" {
-		return "publication_pending", body
 	}
 	if step == "read.source" && fresh["exact"] == true && fresh["checkout_id"] == a.checkout && fresh["file_view"] == "projected" && fresh["readback_exact"] == true {
 		// Exact file-local source is usable while relationships are pending.

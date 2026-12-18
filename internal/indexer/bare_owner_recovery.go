@@ -647,6 +647,7 @@ func (l *CheckoutLifecycle) rebuildBareOwnerMutable(ctx context.Context, m *stor
 	idx := l.mi.indexers[prefix]
 	delete(l.mi.repos, prefix)
 	delete(l.mi.indexers, prefix)
+	l.mi.releaseBoundRecoveryRelationsLocked(prefix, nil)
 	l.mi.mu.Unlock()
 	if meta != nil {
 		l.mi.forgetRepoLoad(meta.RootPath)

@@ -1000,3 +1000,134 @@ func TestCLIDefaultFormatMetaPreservesMainStdoutForLegacyTools(t *testing.T) {
 		require.NotEmpty(t, env.Targets)
 	})
 }
+
+func TestReadFileAndSearchTextExplicitFormatsAndUnknownClientsPreserved(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	fixturePath := "markup.vue"
+	fixtureBody := "<template><div attr=\"x\">&amp;</div></template>\n<script>const ok = a < b && c > d;</script>\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, fixturePath), []byte(fixtureBody), 0o644))
+	_, err := srv.indexer.Index(dir)
+	require.NoError(t, err)
+
+	for _, client := range []string{"antigravity-client", "claude-code"} {
+		t.Run("explicit_overrides_"+client, func(t *testing.T) {
+			sessID := "explicit_" + client
+			srv.NoteSessionClient(sessID, client, "1.0")
+			ctx := WithSessionID(t.Context(), sessID)
+
+			// Explicit output:{format:"json"} on read.file -> valid single-block JSON with Go HTML escaping.
+			readJSON := callFacadeThroughMiddleware(t, srv, ctx, "read", map[string]any{
+				"operation": "file",
+				"target":    map[string]any{"file": fixturePath},
+				"output":    map[string]any{"format": "json"},
+			})
+			require.False(t, readJSON.IsError, toolResultText(readJSON))
+			require.Len(t, readJSON.Content, 1)
+			readJSONText, ok := singleTextContent(readJSON)
+			require.True(t, ok)
+			require.True(t, json.Valid([]byte(readJSONText)), "expected JSON, got:\n%s", readJSONText)
+			require.Contains(t, readJSONText, `\u003c`, "explicit JSON must preserve Go default HTML escaping")
+			var readObj map[string]any
+			require.NoError(t, json.Unmarshal([]byte(readJSONText), &readObj))
+			require.Equal(t, fixtureBody, readObj["content"])
+			require.Equal(t, fixturePath, readObj["path"])
+			require.NotEmpty(t, readObj["etag"])
+
+			// Explicit output:{format:"json"} on search.text -> valid single-block JSON with Go HTML escaping.
+			searchJSON := callFacadeThroughMiddleware(t, srv, ctx, "search", map[string]any{
+				"operation": "text",
+				"query":     "<template>",
+				"output":    map[string]any{"format": "json"},
+			})
+			require.False(t, searchJSON.IsError, toolResultText(searchJSON))
+			require.Len(t, searchJSON.Content, 1)
+			searchJSONText, ok := singleTextContent(searchJSON)
+			require.True(t, ok)
+			require.True(t, json.Valid([]byte(searchJSONText)), "expected JSON, got:\n%s", searchJSONText)
+			require.Contains(t, searchJSONText, `\u003c`)
+			var searchObj map[string]any
+			require.NoError(t, json.Unmarshal([]byte(searchJSONText), &searchObj))
+			require.EqualValues(t, 1, searchObj["count"])
+			matches, ok := searchObj["matches"].([]any)
+			require.True(t, ok)
+			require.Len(t, matches, 1)
+
+			// Explicit output:{format:"toon"} and output:{format:"gcx"} stay on TOON.
+			for _, fmtName := range []string{"toon", "gcx"} {
+				rRes := callFacadeThroughMiddleware(t, srv, ctx, "read", map[string]any{
+					"operation": "file",
+					"target":    map[string]any{"file": fixturePath},
+					"output":    map[string]any{"format": fmtName},
+				})
+				require.False(t, rRes.IsError, toolResultText(rRes))
+				rText, ok := singleTextContent(rRes)
+				require.True(t, ok)
+				require.False(t, json.Valid([]byte(rText)), "explicit %s must not return JSON", fmtName)
+				require.NotContains(t, rText, "\n---\n", "explicit %s must stay on TOON, not line-text view", fmtName)
+				require.Contains(t, rText, "content:")
+
+				sRes := callFacadeThroughMiddleware(t, srv, ctx, "search", map[string]any{
+					"operation": "text",
+					"query":     "<template>",
+					"output":    map[string]any{"format": fmtName},
+				})
+				require.False(t, sRes.IsError, toolResultText(sRes))
+				sText, ok := singleTextContent(sRes)
+				require.True(t, ok)
+				require.False(t, json.Valid([]byte(sText)), "explicit %s must not return JSON", fmtName)
+				require.NotContains(t, sText, "\n---\n", "explicit %s must stay on TOON, not line-text view", fmtName)
+				require.Contains(t, sText, "matches[")
+			}
+		})
+	}
+
+	for i, client := range []string{"some-editor", "Claude Desktop", ""} {
+		name := client
+		if name == "" {
+			name = "unnamed"
+		}
+		t.Run("unknown_client_json_default_"+name, func(t *testing.T) {
+			ctx := t.Context()
+			var rRes, sRes *mcp.CallToolResult
+			if client != "" {
+				sessID := fmt.Sprintf("unknown_%d", i)
+				srv.NoteSessionClient(sessID, client, "1.0")
+				ctx = WithSessionID(ctx, sessID)
+				rRes = callFacadeThroughMiddleware(t, srv, ctx, "read", map[string]any{
+					"operation": "file",
+					"target":    map[string]any{"file": fixturePath},
+				})
+				sRes = callFacadeThroughMiddleware(t, srv, ctx, "search", map[string]any{
+					"operation": "text",
+					"query":     "<template>",
+				})
+			} else {
+				// Unnamed sessions stay on the legacy surface and call legacy tools directly.
+				rHandler := srv.wrapToolHandler(srv.handleReadFile)
+				var callErr error
+				rRes, callErr = rHandler(ctx, makeReq("read_file", map[string]any{"path": fixturePath}))
+				require.NoError(t, callErr)
+				sHandler := srv.wrapToolHandler(srv.handleSearchText)
+				sRes, callErr = sHandler(ctx, makeReq("search_text", map[string]any{"query": "<template>"}))
+				require.NoError(t, callErr)
+			}
+			require.False(t, rRes.IsError, toolResultText(rRes))
+			rText, ok := singleTextContent(rRes)
+			require.True(t, ok)
+			require.True(t, json.Valid([]byte(rText)), "unknown client %q read.file must stay JSON, got:\n%s", name, rText)
+			var readObj map[string]any
+			require.NoError(t, json.Unmarshal([]byte(rText), &readObj))
+			require.Equal(t, fixtureBody, readObj["content"])
+
+			require.False(t, sRes.IsError, toolResultText(sRes))
+			sText, ok := singleTextContent(sRes)
+			require.True(t, ok)
+			require.True(t, json.Valid([]byte(sText)), "unknown client %q search.text must stay JSON, got:\n%s", name, sText)
+			var searchObj map[string]any
+			require.NoError(t, json.Unmarshal([]byte(sText), &searchObj))
+			require.EqualValues(t, 1, searchObj["count"])
+			_, hasMatches := searchObj["matches"].([]any)
+			require.True(t, hasMatches)
+		})
+	}
+}

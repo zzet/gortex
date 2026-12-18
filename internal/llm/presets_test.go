@@ -87,10 +87,22 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("atlara preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(atl))
 	}
 
+	hop := Config{Provider: "hopscotch"}
+	cp, ok = hop.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.hopscotchlabs.ai/v1" || cp.Model != "anthropic/claude-haiku-5-5" || cp.APIKeyEnv != "HOPSCOTCH_API_KEY" || cp.SchemaMode != "prompt" || ProfileFor(hop) != ProfileFrontier {
+		t.Errorf("hopscotch preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(hop))
+	}
+
 	inf := Config{Provider: "infer"}
 	cp, ok = inf.ActiveCustom()
 	if !ok || cp.BaseURL != "https://infer.flow7.org/v1" || cp.Model != "infer/gpt-6.1-terra:low-cost" || cp.APIKeyEnv != "INFER_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(inf) != ProfileFrontier {
 		t.Errorf("infer preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(inf))
+	}
+
+	kunavo := Config{Provider: "kunavo"}
+	cp, ok = kunavo.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.kunavo.com/v1" || cp.Model != "claude-haiku-4-5" || cp.APIKeyEnv != "KUNAVO_API_KEY" || cp.SchemaMode != "prompt" || cp.ReasoningEffort != "" || ProfileFor(kunavo) != ProfileFrontier {
+		t.Errorf("kunavo preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(kunavo))
 	}
 
 	buzz := Config{Provider: "llm-buzz"}
@@ -115,6 +127,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 	cp, ok = morse.ActiveCustom()
 	if !ok || cp.BaseURL != "https://inference.trymorse.ai/v1" || cp.Model != "deepseek-ai/deepseek-v4.1-flash-uncensored" || cp.APIKeyEnv != "MORSE_API_KEY" || cp.SchemaMode != "prompt" || ProfileFor(morse) != ProfileFrontier {
 		t.Errorf("morse preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(morse))
+	}
+
+	nh := Config{Provider: "notholy"}
+	cp, ok = nh.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.notholy.com/v1" || cp.Model != "notholy-vector-1214" || cp.APIKeyEnv != "NOTHOLY_API_KEY" || cp.SchemaMode != "prompt" || cp.ReasoningEffort != "none" || ProfileFor(nh) != ProfileFrontier {
+		t.Errorf("notholy preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(nh))
 	}
 
 	opper := Config{Provider: "opper"}

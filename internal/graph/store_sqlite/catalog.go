@@ -1945,6 +1945,9 @@ func (c *Catalog) ListViewGenerations(ctx context.Context, filter ViewGeneration
 			`SELECT 1 FROM dedicated_graphs WHERE dedicated_graphs.graph_id = view_generations.graph_id`+
 			`)`)
 	}
+	if filter.ExcludeContractAttached {
+		clauses = append(clauses, `NOT (generation_kind = 'contract_analysis' AND `+contractAttachmentReferenceCorrelatedSQL+`)`)
+	}
 	if filter.BeforeGenerationID > 0 {
 		clauses = append(clauses, `generation_id < ?`)
 		args = append(args, filter.BeforeGenerationID)

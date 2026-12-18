@@ -2,8 +2,9 @@
 // wraps the official go-github SDK behind a small set of free functions
 // — ListPRs, ViewPR, PRFiles, DiffPR, PostReviewComments, Available —
 // every one taking (ctx, repoDir, …). Each constructs an internal
-// ghClient that resolves the GitHub token (GH_TOKEN → GITHUB_TOKEN) and
-// the owner/name slug from the indexed repo identity (falling back to
+// ghClient that uses a token from the environment or an explicitly
+// enabled GitHub CLI login. The owner/name slug comes from the indexed
+// repo identity (falling back to
 // `git remote get-url origin` through gitcmd).
 //
 // The consumed surface is the free functions, not a method set: callers
@@ -30,9 +31,8 @@ import (
 // callTimeout bounds every network round-trip a forge call makes.
 const callTimeout = 30 * time.Second
 
-// ErrNotAuthenticated is returned when no GitHub token is resolvable
-// from the environment.
-var ErrNotAuthenticated = errors.New("no GitHub token: set GH_TOKEN (or GITHUB_TOKEN)")
+// ErrNotAuthenticated is returned when no enabled source provides a token.
+var ErrNotAuthenticated = errors.New("no GitHub token: set GH_TOKEN (or GITHUB_TOKEN), or run gh auth login and set GORTEX_USE_GH_AUTH=1")
 
 // ErrRateLimited is returned when GitHub answers with a rate-limit /
 // abuse-rate-limit error. The underlying *github.RateLimitError /
@@ -168,8 +168,9 @@ func PostReviewComments(ctx context.Context, repoDir string, num int, comments [
 	return c.PostReviewComments(ctx, num, comments)
 }
 
-// Available reports whether a GitHub token (GH_TOKEN or GITHUB_TOKEN) is
-// resolvable from the environment.
+// Available reports whether forge can authenticate. Use WithAuthCache to
+// share this lookup with subsequent forge calls in the same operation.
 func Available(ctx context.Context) bool {
-	return resolveToken() != ""
+	_, err := authenticatedClient(ctx)
+	return err == nil
 }

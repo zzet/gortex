@@ -437,23 +437,32 @@ func (s *Server) lowerDiffSource(ctx context.Context, req mcp.CallToolRequest) (
 	if rootErr != nil {
 		return nil, rootErr
 	}
-	diff, err := analysis.MapGitDiff(s.readerFor(ctx), repoRoot, repoPrefix, scope, base)
+	diff, err := analysis.MapGitWorktreeChangesContext(ctx, s.readerFor(ctx), repoRoot, repoPrefix, scope, base)
 	if err != nil {
 		return nil, err
 	}
 	ids := make([]string, 0, len(diff.ChangedSymbols))
+	impactSeedIDs := make([]string, 0, len(diff.ChangedSymbols))
 	changed := make([]changedSymbolRef, 0, len(diff.ChangedSymbols))
 	for _, cs := range diff.ChangedSymbols {
 		ids = append(ids, cs.ID)
+		if !cs.Untracked {
+			impactSeedIDs = append(impactSeedIDs, cs.ID)
+		}
 		changed = append(changed, changedSymbolRef{ID: cs.ID, Name: cs.Name, Kind: cs.Kind, File: cs.FilePath})
 	}
 	ids = dedupeStrings(ids)
+	impactSeedIDs = dedupeStrings(impactSeedIDs)
+	var impact *analysis.ImpactResult
+	if len(impactSeedIDs) > 0 {
+		impact = s.analyzeImpactLazy(ctx, impactSeedIDs)
+	}
 	return &prediction{
 		source:       "diff",
 		changed:      changed,
 		changedIDs:   ids,
 		nodes:        s.nodesForIDs(ctx, ids),
-		impact:       s.analyzeImpactLazy(ctx, ids),
+		impact:       impact,
 		touchedFiles: diff.ChangedFiles,
 		repoPrefixes: []string{repoPrefix},
 	}, nil

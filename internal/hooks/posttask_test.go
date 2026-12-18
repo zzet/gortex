@@ -971,3 +971,97 @@ func TestDetectChangesDeadlineOrdering(t *testing.T) {
 		t.Fatalf("want wait %v < answer_by %v < budget %v", detectChangesWait, detectChangesAnswerBy, detectChangesBudget)
 	}
 }
+
+// sessionOrphanFixture is a session that edited api.go, beside orphans in
+// files it did not touch.
+func sessionOrphanFixture(t *testing.T, session string) int {
+	t.Helper()
+	withSessionDir(t)
+	saveSessionState(session, sessionState{
+		WrittenPaths: []string{filepath.Join(repoFixtureRoot, "internal", "api.go")},
+	})
+	changes := mustJSON(t, map[string]any{
+		"changed_files":   []string{"internal/api.go", "internal/sibling.go"},
+		"changed_symbols": []map[string]string{{"id": "gortex/internal/api.go::Serve", "name": "Serve", "kind": "function"}},
+		"risk":            "LOW", "repo": "gortex", "repo_root": repoFixtureRoot,
+	})
+	srv := newFakeServer(map[string]string{
+		"detect_changes": string(changes),
+		"contracts": "matched: 0 pairs\norphan providers: 4\n" +
+			"  [gortex] http::GET::/api/mine gortex/internal/api.go:12\n" +
+			"  [gortex] http::GET::/api/sibling gortex/internal/sibling.go:3\n" +
+			"  [gortex] http::GET::/api/nested gortex/cmd/internal/api.go:7\n" +
+			"  [other] http::GET::/api/other other/internal/api.go:12\n" +
+			"orphan consumers: 1\n" +
+			"  [gortex] env::UNRELATED gortex/config.go:9\n",
+	})
+	t.Cleanup(srv.Close)
+	return portFromURL(t, srv.URL)
+}
+
+func requireOnlySessionOrphans(t *testing.T, briefing string) {
+	t.Helper()
+	if !strings.Contains(briefing, "orphan providers: 1\n") || !strings.Contains(briefing, "/api/mine") {
+		t.Errorf("the orphan in the session's own file must be reported:\n%s", briefing)
+	}
+	for _, foreign := range []string{"/api/sibling", "/api/nested", "/api/other", "env::UNRELATED", "orphan consumers"} {
+		if strings.Contains(briefing, foreign) {
+			t.Errorf("%q is outside the session's files:\n%s", foreign, briefing)
+		}
+	}
+}
+
+func TestPostTaskBriefing_ContractOrphansScopedToSessionFiles(t *testing.T) {
+	port := sessionOrphanFixture(t, "orphans-a")
+	report := buildPostTaskReport(port, sessionScope{SessionID: "orphans-a", CWD: repoFixtureRoot})
+	requireOnlySessionOrphans(t, report.Contracts)
+}
+
+func TestMutationBriefing_ContractOrphansScopedToSessionFiles(t *testing.T) {
+	port := sessionOrphanFixture(t, "orphans-b")
+	requireOnlySessionOrphans(t, buildMutationBriefing(port, sessionScope{SessionID: "orphans-b", CWD: repoFixtureRoot}))
+}
+
+func TestPostTaskBriefing_ContractSectionOmittedWhenSessionFilesHaveNoOrphans(t *testing.T) {
+	port := sessionOrphanFixture(t, "orphans-c")
+	attr := attribution{Attributed: true, OwnedFiles: []string{"internal/untouched.go"}}
+	if got := renderContractMismatches(port, attr, "gortex"); got != "" {
+		t.Errorf("expected no contract section, got:\n%s", got)
+	}
+}
+
+// A session can edit files in a second tracked repo, which detect_changes does
+// not diff. Orphans in those files are the session's too.
+func TestPostTaskBriefing_ContractOrphansInSecondRepo(t *testing.T) {
+	otherFile := filepath.Join(otherFixtureRoot, "internal", "api.go")
+	for _, tc := range []struct {
+		name, written string
+		want          bool
+	}{
+		{"absolute path", otherFile, true},
+		{"symbol id", "other/internal/api.go::Serve", true},
+		{"repo-prefixed path", "other/internal/api.go", true},
+		{"another file", filepath.Join(otherFixtureRoot, "internal", "clean.go"), false},
+		{"same path in an untracked repo", filepath.Join(untrackedFixtureRoot, "internal", "api.go"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			port := sessionOrphanFixture(t, "orphans-d")
+			withTrackedRepos(t,
+				daemon.TrackedRepoStatus{Path: repoFixtureRoot, Prefix: "gortex"},
+				daemon.TrackedRepoStatus{Path: otherFixtureRoot, Prefix: "other"})
+			saveSessionState("orphans-d", sessionState{
+				WrittenPaths: []string{filepath.Join(repoFixtureRoot, "internal", "api.go"), tc.written},
+			})
+			got := buildPostTaskReport(port, sessionScope{SessionID: "orphans-d", CWD: repoFixtureRoot}).Contracts
+			if !strings.Contains(got, "/api/mine") {
+				t.Errorf("the orphan in the diffed repo must still be reported:\n%s", got)
+			}
+			if strings.Contains(got, "/api/other") != tc.want {
+				t.Errorf("orphan in the second repo reported: %v, want %v\n%s", !tc.want, tc.want, got)
+			}
+			if strings.Contains(got, "/api/sibling") || strings.Contains(got, "env::UNRELATED") {
+				t.Errorf("orphans outside the session's files must stay out:\n%s", got)
+			}
+		})
+	}
+}

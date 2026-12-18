@@ -774,9 +774,11 @@ func TestCheckoutLifecycleReloadDiff(t *testing.T) {
 
 	// Both worktrees are live non-primary checkouts of a family that has a
 	// ready primary, so dropping them from the config retires them — even one
-	// whose payload a reader still holds. The registration's own producers
-	// can hold a payload the same way on a loaded machine, so either worktree
-	// may have its purge deferred; the pin makes that certain for one of them.
+	// whose payload a reader still holds. That one's purge waits for the
+	// reader, so it is reported pending rather than removed. The
+	// registration's own producers can hold a payload the same way on a
+	// loaded machine, so either worktree may have its purge deferred; the pin
+	// makes that certain for one of them.
 	pin := f.lc.ViewLeases().AcquireBaseCorpus("reload-held")
 	defer pin.Release() // An early failure must not leave Close waiting on the reader.
 	require.True(t, pin.OwnerPinned(), "the serving pin carries no repository owner")
@@ -785,8 +787,10 @@ func TestCheckoutLifecycleReloadDiff(t *testing.T) {
 	require.NoError(t, gc.Save())
 	removed, err := f.lc.ApplyReload(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, 2, removed.Removed)
-	assert.Equal(t, 0, removed.Pending)
+	assert.Equal(t, 2, removed.Removed+removed.Pending)
+	assert.GreaterOrEqual(t, removed.Pending, 1,
+		"a retirement whose purge still waits for a reader was reported as finished")
+	assert.Empty(t, removed.Errors)
 	require.NotNil(t, f.mi.GetMetadata("reload-held"),
 		"the purge did not wait for the pinned reader, so this step proves nothing about a deferred cleanup")
 	// A deferred worktree stays listed until its purge lands, but its removal

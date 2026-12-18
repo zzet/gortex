@@ -116,7 +116,8 @@ func (s *Server) withdrawnRouteView(
 	if !found || withdrawn.Route != route || withdrawn.Incarnation != checkout.Incarnation {
 		return nil, false
 	}
-	if len(s.mutationCommits.liveLinkedProjections(checkout.CheckoutID, checkout.Incarnation)) == 0 {
+	projections := s.mutationCommits.liveLinkedProjections(checkout.CheckoutID, checkout.Incarnation)
+	if len(projections) == 0 {
 		return nil, false
 	}
 	materialized, err := s.materializer.MaterializeWithdrawnCheckout(ctx, checkout.CheckoutID, route, withdrawn.DirtyGenerationID)
@@ -146,6 +147,13 @@ func (s *Server) withdrawnRouteView(
 		rider:          rider,
 		viewRoot:       checkout.RootPath,
 		answerIdentity: s.worktreeAnswerIdentity(ctx, checkout, materialized),
+	}
+	switch linkedPendingReadTool(ctx) {
+	case "search_symbols", "get_callers", "get_call_chain":
+		view.pendingGraphProjectionKeys = make([]string, 0, len(projections))
+		for _, projection := range projections {
+			view.pendingGraphProjectionKeys = append(view.pendingGraphProjectionKeys, projection.key)
+		}
 	}
 	view.bindSources(materialized.GenerationSources(), s.graph)
 	return view, false
