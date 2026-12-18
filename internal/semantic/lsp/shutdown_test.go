@@ -44,7 +44,7 @@ func runShutdownHelper(t *testing.T, mode string) {
 			time.Sleep(time.Hour)
 		}
 	}
-	var transcript io.Writer = io.Discard
+	transcript := io.Discard
 	if tracePath := os.Getenv(helperTranscriptEnv); tracePath != "" {
 		trace, err := os.OpenFile(tracePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
