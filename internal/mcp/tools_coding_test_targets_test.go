@@ -135,6 +135,11 @@ func TestGetTestTargets_CompactNoTargets(t *testing.T) {
 // lone-tracked-repo → session cwd, so a cwd-derived label can name a repo the
 // diff never touched.
 func TestDetectChanges_EchoesMeasuredScope(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "README.md"), []byte("scope\n"), 0o644))
+	initCleanGitRepo(t, dir)
+	t.Chdir(dir)
+
 	g := graph.New()
 	s := &Server{
 		graph:   g,

@@ -2,6 +2,7 @@
 package hooks
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -58,11 +59,14 @@ type HookSpecificOutput struct {
 	UpdatedInput             map[string]any `json:"updatedInput,omitempty"`
 }
 
-// enrichResult carries both the context text and whether the call should be blocked.
+// enrichResult separates hard refusals from context for permitted calls.
 type enrichResult struct {
 	context string
 	deny    bool
 	reason  string
+	// Only enrich and unlocked consult turn a denial into this advisory.
+	// Unlike context, it stays silent below the adaptive-nudge threshold.
+	onDowngrade string
 	// Explicit checkout refusal must leave the native path open even when
 	// nudge would otherwise turn an advisory into a periodic deny.
 	readOnlyAllowance bool
@@ -218,7 +222,7 @@ func runPreToolUseForHost(data []byte, gortexPort int, mode Mode, host preToolUs
 		return
 	}
 
-	result := applyMode(input, isGortexMCP, mode, enrich(input, gortexPort))
+	result := mode.evaluateToolCall(input, isGortexMCP, gortexPort)
 
 	if result.context == "" && !result.deny {
 		if updatedInput != nil {
@@ -425,17 +429,16 @@ func emitPreToolUse(output HookOutput) {
 	fmt.Print(string(out))
 }
 
-// downgradeReason picks the human text to surface when a deny is
-// softened to additionalContext. An advisory rendering of the same
-// message wins when the enrichment supplied one: the call is about to
-// proceed, so telling the agent it was BLOCKED and how to unset a flag
-// would be two false statements in one line. Shared by ModeEnrich and
-// ModeConsultUnlock.
+// A denial is never safe to use as additionalContext. Writes already
+// carry their normal advisory in context, even with edit blocking on.
 func downgradeReason(result enrichResult) string {
-	if result.context != "" {
-		return result.context
-	}
-	return result.reason
+	return cmp.Or(result.onDowngrade, result.context)
+}
+
+// A threshold nudge really does stop this call. Keep the original remedy,
+// preferring write advice without the edit-blocking bypass instructions.
+func nudgeDeny(result enrichResult) enrichResult {
+	return enrichResult{deny: true, reason: nudgeReason(cmp.Or(result.context, result.reason))}
 }
 
 // consultUnlockReason augments a hard deny reason with the one-line
@@ -505,10 +508,7 @@ func adaptiveNudge(input HookInput, isGortexMCP bool, result enrichResult) enric
 		st.NonSymbolicStreak = 0
 		saveSessionState(input.SessionID, st)
 		logHookDecision(input.ToolName, "", DecisionNudged, 0, 0)
-		return enrichResult{
-			deny:   true,
-			reason: nudgeReason(downgradeReason(result)),
-		}
+		return nudgeDeny(result)
 	}
 
 	// Below threshold — record the streak and let the call through
@@ -536,10 +536,17 @@ func nudgeReason(guidance string) string {
 }
 
 func enrich(input HookInput, port int) enrichResult {
-	return enrichWithProbe(input, port, sessionFileScopeProbe(input.SessionID))
+	return ModeDeny.enrichWithProbe(input, port, sessionFileScopeProbe(input.SessionID))
 }
 
-func enrichWithProbe(input HookInput, port int, probe fileScopeProbe) enrichResult {
+// Search needs the posture before probing: a tracked scope is enough for
+// enforcement, but only concrete symbol hits are useful as enrichment.
+func (mode Mode) evaluateToolCall(input HookInput, isGortexMCP bool, port int) enrichResult {
+	result := mode.enrichWithProbe(input, port, sessionFileScopeProbe(input.SessionID))
+	return applyMode(input, isGortexMCP, mode, result)
+}
+
+func (mode Mode) enrichWithProbe(input HookInput, port int, probe fileScopeProbe) enrichResult {
 	var lookup hookRepoLookup
 	// Native file and search tools also admit linked worktrees of configured repos.
 	// An outside-family candidate can still establish read-only recovery from
@@ -554,17 +561,15 @@ func enrichWithProbe(input HookInput, port int, probe fileScopeProbe) enrichResu
 	case "Read":
 		return lookup.enrichRead(input.ToolInput, input.CWD, probe)
 	case "Grep":
-		return lookup.enrichGrep(input.ToolInput, input.CWD)
+		return lookup.enrichGrep(input.ToolInput, input.CWD, mode)
 	case "Glob":
 		return lookup.enrichGlob(input.ToolInput, input.CWD)
 	case "Task":
 		return enrichTask(input.ToolInput, port)
 	case "Bash":
-		return enrichBashWithProbe(input.ToolInput, input.CWD, probe)
-	case "Edit":
-		return enrichEditWithProbe(input.ToolInput, input.CWD, probe)
-	case "Write":
-		return enrichWriteWithProbe(input.ToolInput, input.CWD, probe)
+		return mode.enrichBashWithProbe(input.ToolInput, input.CWD, probe)
+	case "Edit", "Write":
+		return lookup.enrichNativeWrite(input.ToolName, input.ToolInput, input.CWD, probe)
 	case gortexReadFileTool, gortexEditingContextTool, gortexCompactReadTool:
 		return enrichGortexRead(input.ToolName, input.ToolInput)
 	default:
@@ -600,15 +605,20 @@ func (lookup *hookRepoLookup) enrichRead(toolInput map[string]any, cwd string, p
 	if st.Loading {
 		return enrichResult{context: repoLoadingNativeAllowance(st.LoadingRepo)}
 	}
+	if st.Unavailable {
+		return enrichResult{context: repoUnavailableNativeAllowance(st.LoadingRepo, st.UnavailableState, st.RetryStopped)}
+	}
 	wtRoot := lookup.worktreeRemedyRoot(cwd, filePath)
 
 	// If the file is indexed, BLOCK the read and provide graph alternatives.
 	if st.Indexed {
 		outline := readOutlineEvidence(cwd, filePath, lookup.fileSummaryQuery(cwd, filePath, wtRoot))
+		advice := fmt.Sprintf("[Gortex] Read allowed: %s (%d symbols indexed). For individual symbols, `read(target:{symbol:\"<id>\"})` is available.\n", hookLabel(filePath), st.Count)
 		if wtRoot != "" {
 			return enrichResult{
-				deny:   true,
-				reason: worktreeReadDeny(filePath, wtRoot, st) + outline,
+				deny:        true,
+				reason:      worktreeReadDeny(filePath, wtRoot, st) + outline,
+				onDowngrade: advice + worktreeViewNote(wtRoot, st.View) + outline,
 			}
 		}
 		var reason strings.Builder
@@ -618,6 +628,7 @@ func (lookup *hookRepoLookup) enrichRead(toolInput map[string]any, cwd string, p
 		reason.WriteString("  - `read(operation:\"editing_context\", target:{file:\"<path>\"})` — full editing context\n")
 		reason.WriteString(gcxTip)
 		reason.WriteString(toolref.MCPRequiredLine())
+		reason.WriteString(noGortexToolsRestartTip)
 		// Naming the replacement tool without showing what the graph holds
 		// makes the caller spend its next turn asking for what the hook can
 		// already see. The outline is additive: with no answer the deny reads
@@ -625,8 +636,9 @@ func (lookup *hookRepoLookup) enrichRead(toolInput map[string]any, cwd string, p
 		reason.WriteString(outline)
 
 		return enrichResult{
-			deny:   true,
-			reason: reason.String(),
+			deny:        true,
+			reason:      reason.String(),
+			onDowngrade: advice + outline,
 		}
 	}
 
@@ -656,6 +668,12 @@ func (lookup *hookRepoLookup) enrichRead(toolInput map[string]any, cwd string, p
 // compact-output option at the exact moment they are picking a tool call.
 // Public tools nest response shaping under output.
 const gcxTip = "  - For compact output, pass `output:{format:\"gcx\"}`.\n"
+
+// noGortexToolsRestartTip closes the hard Read deny. A session that was
+// already running when Gortex was installed never loaded its MCP tools, so
+// the redirect names tools it cannot call while the native Read stays
+// blocked; only a new session picks them up (#2405).
+const noGortexToolsRestartTip = "  - If no Gortex tools are available in this session at all, it likely started before Gortex was installed: ask the user to restart the session so it loads them.\n"
 
 // isNarrowRead returns true if the Read has offset+limit targeting a small range,
 // indicating the agent is reading a specific section for editing.
@@ -728,10 +746,10 @@ func enrichGrep(toolInput map[string]any, _ int, cwdArg ...string) enrichResult 
 	if len(cwdArg) > 0 {
 		cwd = cwdArg[0]
 	}
-	return newHookRepoLookup().enrichGrep(toolInput, cwd)
+	return newHookRepoLookup().enrichGrep(toolInput, cwd, ModeDeny)
 }
 
-func (lookup *hookRepoLookup) enrichGrep(toolInput map[string]any, cwd string) enrichResult {
+func (lookup *hookRepoLookup) enrichGrep(toolInput map[string]any, cwd string, mode Mode) enrichResult {
 	pattern, _ := toolInput["pattern"].(string)
 	if pattern == "" {
 		return enrichResult{}
@@ -745,20 +763,21 @@ func (lookup *hookRepoLookup) enrichGrep(toolInput map[string]any, cwd string) e
 	}
 	scope, _ := toolInput["path"].(string)
 	root := lookup.worktreeRemedyRoot(cwd, scope)
-	if verdict == searchScopeIndexed {
-		reason := formatTrackedSearchDeny("Grep", pattern)
+	if verdict == searchScopeIndexed && mode != ModeEnrich {
+		const advice = "[Gortex] Grep allowed. For indexed source, `search` supports text and symbol lookups.\n"
 		if root != "" {
-			reason = worktreeSearchDeny("Grep", pattern, root)
+			return enrichResult{
+				deny:        true,
+				reason:      worktreeSearchDeny("Grep", pattern, root),
+				onDowngrade: advice + worktreeViewNote(root, nil),
+			}
 		}
-		return enrichResult{
-			deny:   true,
-			reason: reason,
-		}
+		return enrichResult{deny: true, reason: formatTrackedSearchDeny("Grep", pattern), onDowngrade: advice}
 	}
 	if root != "" {
 		cwd = root
 	}
-	return withWorktreeView(probeSymbolPattern("Grep", pattern, cwd, defaultGrepGuidance()), root)
+	return withWorktreeView(mode.probeSymbolPattern("Grep", pattern, cwd), root)
 }
 
 // searchScopeVerdict is what a Grep/Glob scope resolves to. The three states
@@ -782,6 +801,9 @@ func (lookup *hookRepoLookup) searchScope(cwd string, toolInput map[string]any) 
 
 	scope, _ := toolInput["path"].(string)
 	scope = strings.TrimSpace(scope)
+	if ompSearchResource(scope) {
+		return searchScopeNonSource
+	}
 	if scope != "" && scopeNamesFile(cwd, scope) {
 		// A search scoped to one non-source file is out of policy whatever the
 		// graph holds for it: grepping a README is a text search, not a
@@ -791,8 +813,9 @@ func (lookup *hookRepoLookup) searchScope(cwd string, toolInput map[string]any) 
 		}
 		st := queryFileIndexScope(cwd, scope)
 		switch {
-		case st.Loading:
-			// Its repository is loading: the graph cannot answer this search.
+		case st.Loading || st.Unavailable:
+			// Its repository is loading or failed to load: the graph cannot
+			// answer this search.
 			return searchScopeNonSource
 		case st.Indexed:
 			return searchScopeIndexed
@@ -859,76 +882,60 @@ func formatTrackedSearchDeny(tool, query string) string {
 // alternation can't fan out into an unbounded number of daemon round-trips.
 const maxAlternationProbes = 5
 
-// probeSymbolPattern is the shared body of enrichGrep and the grep-/find-like
-// branches of enrichBash. Given a pattern, it gates on symbol-shape, probes
-// the daemon, and returns deny-with-hits or soft guidance. Telemetry is
-// attributed to the `tool` label so Grep- vs Bash-sourced probes stay
-// distinguishable in `hook-decisions.jsonl`.
-//
-// Alternation patterns (grep 'a|b|c') get split first: agents that wrap grep
-// in Bash — Codex especially — routinely batch several keywords behind `|`,
-// so the whole pattern is never a bare identifier even when the individual
-// alternatives are. Each identifier-shaped alternative is probed and the hits
-// aggregated; a pure-text alternation (phrases, hyphenated words) falls
-// through to guidance that points at search_text.
-func probeSymbolPattern(tool, pattern, scope, guidance string) enrichResult {
-	if pattern == "" {
+// probeSymbolPattern handles both native Grep and shell searches. A
+// search that yields no symbol evidence has nothing to add in enrich mode.
+func (mode Mode) probeSymbolPattern(tool, pattern, scope string) enrichResult {
+	if len(pattern) < minGrepSymbolLen {
 		return enrichResult{}
 	}
-
 	segments := splitAlternation(pattern)
+	var hits []grepSymbolHit
 	if len(segments) == 1 {
-		return probeSinglePattern(tool, segments[0], scope, guidance)
-	}
-
-	var symbolSegs []string
-	for _, s := range segments {
-		if classifyGrepPattern(s) == GrepPatternSymbol {
-			symbolSegs = append(symbolSegs, s)
-			if len(symbolSegs) >= maxAlternationProbes {
-				break
+		hits = probeSinglePattern(tool, pattern, scope)
+	} else {
+		// The entire list has been validated. Skip identifiers too short
+		// to probe and bound daemon round trips without copying the list.
+		probes := segments[:0]
+		for _, s := range segments {
+			if len(s) >= minGrepSymbolLen {
+				probes = append(probes, s)
+				if len(probes) == maxAlternationProbes {
+					break
+				}
+			}
+		}
+		if len(probes) == 0 {
+			logHookDecision(tool, pattern, DecisionSkippedNonSymbol, 0, 0)
+		} else {
+			start := time.Now()
+			var reached bool
+			hits, reached = probeSegments(probes, scope)
+			if reached {
+				decision := DecisionProbedMiss
+				if len(hits) > 0 {
+					decision = DecisionProbedHit
+				}
+				logHookDecision(tool, pattern, decision, len(hits), time.Since(start))
 			}
 		}
 	}
-	if len(symbolSegs) == 0 {
-		// Pure text search — phrases, hyphenated words, numeric literals.
-		// search_text (surfaced in the guidance) is the graph equivalent.
-		if len(pattern) > 2 {
-			logHookDecision(tool, pattern, DecisionSkippedNonSymbol, 0, 0)
-			return enrichResult{context: guidance}
-		}
-		return enrichResult{}
-	}
 
-	start := time.Now()
-	hits, reached := probeSegments(symbolSegs, scope)
-	dur := time.Since(start)
 	if len(hits) == 0 {
-		// Only record a miss when the daemon actually answered — a fully
-		// unreachable daemon is "no signal", not a miss (matches the
-		// single-pattern path).
-		if reached {
-			logHookDecision(tool, pattern, DecisionProbedMiss, 0, dur)
+		if mode == ModeEnrich {
+			return enrichResult{}
 		}
-		return enrichResult{context: guidance}
+		return enrichResult{context: defaultGrepGuidance()}
 	}
-	logHookDecision(tool, pattern, DecisionProbedHit, len(hits), dur)
-	return enrichResult{
-		deny:   true,
-		reason: formatGrepDeny(pattern, hits),
+	if mode == ModeEnrich {
+		return enrichResult{context: grepHitAdvisory(grepHitEvidence(hits))}
 	}
+	return formatGrepDeny(pattern, hits)
 }
 
-// probeSinglePattern gates a single (non-alternation) pattern on symbol-shape
-// and probes the daemon's search_symbols endpoint, returning deny-with-hits on
-// a match or soft guidance on miss/timeout/non-symbol.
-func probeSinglePattern(tool, pattern, scope, guidance string) enrichResult {
+func probeSinglePattern(tool, pattern, scope string) []grepSymbolHit {
 	if classifyGrepPattern(pattern) != GrepPatternSymbol {
-		if len(pattern) > 2 {
-			logHookDecision(tool, pattern, DecisionSkippedNonSymbol, 0, 0)
-			return enrichResult{context: guidance}
-		}
-		return enrichResult{}
+		logHookDecision(tool, pattern, DecisionSkippedNonSymbol, 0, 0)
+		return nil
 	}
 
 	start := time.Now()
@@ -937,26 +944,15 @@ func probeSinglePattern(tool, pattern, scope, guidance string) enrichResult {
 	switch {
 	case errors.Is(err, errProbeTimeout):
 		logHookDecision(tool, pattern, DecisionTimedOut, 0, dur)
-		return enrichResult{context: guidance}
 	case errors.Is(err, errDaemonUnreachable):
-		// No daemon = no signal. Don't pollute telemetry with infra noise.
-		return enrichResult{context: guidance}
-	case err != nil:
-		// Other transport/decode failure — treat as miss so we have a record.
+		// No daemon = no signal. Don't count an outage as a miss.
+	case err != nil || len(hits) == 0:
 		logHookDecision(tool, pattern, DecisionProbedMiss, 0, dur)
-		return enrichResult{context: guidance}
+	default:
+		logHookDecision(tool, pattern, DecisionProbedHit, len(hits), dur)
+		return hits
 	}
-
-	if len(hits) == 0 {
-		logHookDecision(tool, pattern, DecisionProbedMiss, 0, dur)
-		return enrichResult{context: guidance}
-	}
-
-	logHookDecision(tool, pattern, DecisionProbedHit, len(hits), dur)
-	return enrichResult{
-		deny:   true,
-		reason: formatGrepDeny(pattern, hits),
-	}
+	return nil
 }
 
 // probeSegments probes each alternation segment and returns the deduplicated
@@ -987,39 +983,19 @@ func probeSegments(segs []string, scope string) (hits []grepSymbolHit, reached b
 	return hits, reached
 }
 
-// splitAlternation splits a grep pattern on top-level '|' alternation so a
-// multi-keyword search like "place_edges|location_edge|normalize" can be
-// probed as individual identifiers. A backslash-escaped `\|` is kept literal
-// and does not split. Empty segments are dropped; a pattern with no usable
-// '|' returns a single-element slice (the fast path).
+// Split only complete lists of identifiers. An apparent identifier inside
+// a group or character class is not a standalone search alternative.
 func splitAlternation(pattern string) []string {
 	if !strings.Contains(pattern, "|") {
 		return []string{pattern}
 	}
 	var out []string
-	var cur strings.Builder
-	for i := 0; i < len(pattern); i++ {
-		c := pattern[i]
-		if c == '\\' && i+1 < len(pattern) {
-			cur.WriteByte(c)
-			cur.WriteByte(pattern[i+1])
-			i++
-			continue
+	for part := range strings.SplitSeq(pattern, "|") {
+		part = strings.TrimSpace(part)
+		if !symbolShaped.MatchString(part) {
+			return []string{pattern}
 		}
-		if c == '|' {
-			if seg := strings.TrimSpace(cur.String()); seg != "" {
-				out = append(out, seg)
-			}
-			cur.Reset()
-			continue
-		}
-		cur.WriteByte(c)
-	}
-	if seg := strings.TrimSpace(cur.String()); seg != "" {
-		out = append(out, seg)
-	}
-	if len(out) == 0 {
-		return []string{pattern}
+		out = append(out, part)
 	}
 	return out
 }
@@ -1035,16 +1011,28 @@ func defaultGrepGuidance() string {
 	return b.String()
 }
 
-func formatGrepDeny(pattern string, hits []grepSymbolHit) string {
+func grepHitAdvisory(evidence string) string {
+	if evidence == "" {
+		return ""
+	}
+	return "[Gortex] Search allowed. Matching indexed symbols:\n" + evidence
+}
+
+func formatGrepDeny(pattern string, hits []grepSymbolHit) enrichResult {
+	evidence := grepHitEvidence(hits)
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Gortex] BLOCKED: \"%s\" matches %d indexed symbol(s). Use `search(operation:\"symbols\")` or `relations(operation:\"usages\")`:\n\n", hookLabel(pattern), len(hits))
-	b.WriteString(grepHitEvidence(hits))
+	b.WriteString(evidence)
 	b.WriteString("\n")
 	b.WriteString("Localizing a task rather than one symbol? `explore` returns the ranked neighborhood (symbols + source + call paths) in one call.\n")
 	b.WriteString(gcxTip)
 	b.WriteString(toolref.MCPRequiredLine())
 	b.WriteString("To force text search, add a regex metachar (e.g. \\b) or quote the pattern.")
-	return b.String()
+	return enrichResult{
+		deny:        true,
+		reason:      b.String(),
+		onDowngrade: grepHitAdvisory(evidence),
+	}
 }
 
 // A deny that only names the replacement tool costs the caller a turn to
@@ -1209,11 +1197,14 @@ type fileIndexStatus struct {
 	// a loading repository is never denied a native tool, whatever its
 	// persisted rows say, or the agent has no read path at all. The deny
 	// resumes once the repository is ready. LoadingRepo names it.
-	Loading        bool
-	LoadingRepo    string
-	ReadOnly       bool
-	MutationKnown  bool
-	MutationReason string
+	Loading          bool
+	LoadingRepo      string
+	Unavailable      bool
+	UnavailableState string
+	RetryStopped     bool
+	ReadOnly         bool
+	MutationKnown    bool
+	MutationReason   string
 }
 
 func readOnlyNativeAllowance(writing bool) enrichResult {
@@ -1234,6 +1225,25 @@ func repoLoadingNativeAllowance(repo string) string {
 		"repo_rebuilding until it is ready, without re-tracking. Native reads are allowed until then.\n", hookLabel(repo))
 }
 
+func repoUnavailableNativeAllowance(repo, state string, retryStopped bool) string {
+	if state == daemon.RepoStatePrefixCollision {
+		if repo == "" {
+			return "[Gortex] This repository has a prefix collision with another tracked repository; graph tools return prefix_collision until its configured name is made unique and the daemon reloads. Native reads are allowed until then.\n"
+		}
+		return fmt.Sprintf("[Gortex] %s has a prefix collision with another tracked repository; graph tools return prefix_collision until its configured name is made unique and the daemon reloads. Native reads are allowed until then.\n", hookLabel(repo))
+	}
+	if retryStopped {
+		if repo == "" {
+			return fmt.Sprintf("[Gortex] This repository could not be loaded (%s); graph tools return repo_unavailable and background retries have stopped for this failure. Native reads are allowed. Inspect `gortex repos explain-view` or `gortex doctor` for details.\n", hookLabel(state))
+		}
+		return fmt.Sprintf("[Gortex] %s could not be loaded (%s); graph tools return repo_unavailable and background retries have stopped for this failure. Native reads are allowed. Inspect `gortex repos explain-view` or `gortex doctor` for details.\n", hookLabel(repo), hookLabel(state))
+	}
+	if repo == "" {
+		return fmt.Sprintf("[Gortex] This repository could not be loaded (%s); graph tools return repo_unavailable. Native reads are allowed until the daemon recovers it.\n", hookLabel(state))
+	}
+	return fmt.Sprintf("[Gortex] %s could not be loaded (%s); graph tools return repo_unavailable. Native reads are allowed until the daemon recovers it.\n", hookLabel(repo), hookLabel(state))
+}
+
 // noGraphAnswer reports whether a redirect to graph tools has nothing true to
 // say. READ-shaped doors only (Read, Bash cat/head/tail) — they redirect to
 // symbol lookups; the search doors answer for symbol-free files too.
@@ -1241,7 +1251,7 @@ func (st fileIndexStatus) noGraphAnswer() bool {
 	switch {
 	case st.ReadOnly:
 		return true
-	case st.Loading:
+	case st.Loading || st.Unavailable:
 		// The graph has an answer, but not for this session yet: a redirect
 		// to tools that refuse with repo_loading says nothing true.
 		return true
@@ -1341,6 +1351,15 @@ func fileIndexStatusFromCoverage(result daemon.FileCoverageResult) fileIndexStat
 		// Coverage read from a loading repository's persisted rows is not a
 		// reason to deny: report it as loading, never as indexed.
 		st.ProbeOK, st.Loading, st.LoadingRepo = true, true, result.Repo
+		return st
+	}
+	if result.RepoState == daemon.RepoStateFailed || result.RepoState == daemon.RepoStateMissing || result.RepoState == daemon.RepoStatePrefixCollision {
+		// Persisted rows from a repository whose startup load failed or whose
+		// path is missing must never deny native reads while graph tools refuse.
+		st.ProbeOK, st.Unavailable, st.LoadingRepo, st.UnavailableState, st.RetryStopped = true, true, result.Repo, result.RepoState, result.RetryStopped
+		return st
+	}
+	if result.View != nil && result.View.Kind == daemon.ProbeViewUnrouted {
 		return st
 	}
 	if !st.ProbeOK {
@@ -1485,15 +1504,15 @@ func repoRootForFile(abs string) string {
 // disruptive than a miss, so the classifier only flags primary
 // grep/rg/find-name/cat-source invocations and recognised write shapes.
 func enrichBash(toolInput map[string]any, cwd string) enrichResult {
-	return enrichBashWithProbe(toolInput, cwd, queryFileIndexScope)
+	return ModeDeny.enrichBashWithProbe(toolInput, cwd, queryFileIndexScope)
 }
 
-func enrichBashWithProbe(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
+func (mode Mode) enrichBashWithProbe(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
 	cmd, _ := toolInput["command"].(string)
 	if cmd == "" {
 		return enrichResult{}
 	}
-	return enrichBashCommand(cmd, cwd, probe, 0, time.Time{})
+	return mode.enrichBashCommand(cmd, cwd, probe, 0, time.Time{})
 }
 
 // maxBashCommand bounds shell scanning before the inline-Python budgets
@@ -1511,11 +1530,11 @@ const maxBashCommand = 256 << 10
 // analysis with its own budget, starting after command scanning. A zero deadline
 // gives each part its own; a nested command gets the deadline of the
 // command it is nested in.
-func enrichBashCommand(cmd, cwd string, probe fileScopeProbe, depth int, deadline time.Time) enrichResult {
+func (mode Mode) enrichBashCommand(cmd, cwd string, probe fileScopeProbe, depth int, deadline time.Time) enrichResult {
 	if len(cmd) > maxBashCommand {
 		return enrichResult{}
 	}
-	r := enrichBashShapes(cmd, cwd, probe, deadline)
+	r := mode.enrichBashShapes(cmd, cwd, probe, deadline)
 	if r.deny {
 		return r
 	}
@@ -1532,7 +1551,7 @@ func enrichBashCommand(cmd, cwd string, probe fileScopeProbe, depth int, deadlin
 	if depth == 0 {
 		nested = nestedCommands(shells, scripts, dirs, cwd)
 	}
-	r = enrichBashExtra(r, cwd, probe, deadline, scripts, shells, dirs, nested)
+	r = mode.enrichBashExtra(r, cwd, probe, deadline, scripts, shells, dirs, nested)
 	if depth > 0 {
 		return r
 	}
@@ -1544,7 +1563,7 @@ func enrichBashCommand(cmd, cwd string, probe fileScopeProbe, depth int, deadlin
 
 // enrichBashExtra answers what the shapes cannot see: os.open, scripts
 // behind a wrapper and the nested commands.
-func enrichBashExtra(r enrichResult, cwd string, probe fileScopeProbe, deadline time.Time, scripts []analyzedScript, shells []inlineScript, dirs commandDirs, nested []nestedCommand) enrichResult {
+func (mode Mode) enrichBashExtra(r enrichResult, cwd string, probe fileScopeProbe, deadline time.Time, scripts []analyzedScript, shells []inlineScript, dirs commandDirs, nested []nestedCommand) enrichResult {
 	if len(scripts) == 0 && len(shells) == 0 {
 		return r
 	}
@@ -1566,11 +1585,11 @@ func enrichBashExtra(r enrichResult, cwd string, probe fileScopeProbe, deadline 
 			r = w
 		}
 	}
-	return enrichNestedCommands(r, nested, probe, 0, deadline)
+	return mode.enrichNestedCommands(r, nested, probe, 0, deadline)
 }
 
 // enrichBashShapes answers the shell shapes and inline Python of a command.
-func enrichBashShapes(cmd, cwd string, probe fileScopeProbe, deadline time.Time) enrichResult {
+func (mode Mode) enrichBashShapes(cmd, cwd string, probe fileScopeProbe, deadline time.Time) enrichResult {
 	c := classifyBashCommand(cmd)
 	if c.Action == BashActionWriteSource {
 		if result, answered := enrichBashWrite(c, cwd); answered {
@@ -1589,8 +1608,7 @@ func enrichBashShapes(cmd, cwd string, probe fileScopeProbe, deadline time.Time)
 	// be trusted (searchOperandsUncertain).
 	trusted := !searchOperandsUncertain(cmd)
 	outsideGraph := func(next BashClassification) bool {
-		return next.Action == BashActionGrepLike && trusted &&
-			(bashSearchOutsideTrackedRepos(next.Paths, cwd) || bashSearchNonSource(next.Paths, cwd))
+		return next.Action == BashActionGrepLike && trusted && bashSearchOutsideGraph(next.Paths, cwd)
 	}
 	if outsideGraph(c) {
 		c = classifyBashReadCommandSkipping(cmd, outsideGraph)
@@ -1611,26 +1629,21 @@ func enrichBashShapes(cmd, cwd string, probe fileScopeProbe, deadline time.Time)
 	if pyAnswered && (py.deny || c.Action == BashActionPassthrough) {
 		return py
 	}
-	shell := enrichBashShellRead(c, cwd, probe)
+	shell := mode.enrichBashShellRead(c, cwd, probe)
 	if shell.deny || !pyAnswered {
 		return shell
 	}
 	return py
 }
 
+const shellReadAdvice = "[Gortex] Shell read allowed. For indexed source, `read` can also return individual symbols or a file summary."
+
 // enrichBashShellRead answers the grep, find or source read a classified
 // Bash command leads with.
-func enrichBashShellRead(c BashClassification, cwd string, probe fileScopeProbe) enrichResult {
+func (mode Mode) enrichBashShellRead(c BashClassification, cwd string, probe fileScopeProbe) enrichResult {
 	switch c.Action {
-	case BashActionGrepLike:
-		return probeSymbolPattern("Bash", c.Pattern, cwd, defaultGrepGuidance())
-
-	case BashActionFindName:
-		// find -name values often include `*` globs; the classifier has
-		// already stripped wildcards, but the residue may still be
-		// non-symbol-shaped (e.g. ".go" from `-name "*.go"`) — let
-		// probeSymbolPattern decide.
-		return probeSymbolPattern("Bash", c.Pattern, cwd, defaultGrepGuidance())
+	case BashActionGrepLike, BashActionFindName:
+		return mode.probeSymbolPattern("Bash", c.Pattern, cwd)
 
 	case BashActionReadSource:
 		// Bash is the door an agent falls back to the moment Read denies, so
@@ -1649,7 +1662,7 @@ func enrichBashShellRead(c BashClassification, cwd string, probe fileScopeProbe)
 			reason.WriteString("  - before editing: `read(operation:\"editing_context\", target:{file:\"<path>\"})`\n")
 			reason.WriteString(gcxTip)
 			reason.WriteString(toolref.MCPRequiredLine())
-			return enrichResult{deny: true, reason: reason.String()}
+			return enrichResult{deny: true, reason: reason.String(), onDowngrade: shellReadAdvice}
 		}
 		if st.noGraphAnswer() {
 			return enrichResult{}
@@ -1759,9 +1772,12 @@ var dirCoverageFn = dirCoverageViaDaemon
 // Only a completed walk that claimed nothing proves a scope holds no source.
 // From the graph alone a scope mid-walk looks exactly like an excluded one.
 func scopeTrackedFromCoverage(result daemon.DirCoverageResult) (hasSource, probeOK bool) {
-	if result.RepoState == daemon.RepoStateLoading || result.RepoState == daemon.RepoStateIdentityPending {
-		// A loading repository's scope holds nothing the graph will answer
-		// for yet, whatever its persisted rows say (see fileIndexStatus).
+	switch result.RepoState {
+	case daemon.RepoStateLoading, daemon.RepoStateIdentityPending,
+		daemon.RepoStateFailed, daemon.RepoStateMissing, daemon.RepoStatePrefixCollision:
+		// A loading or unavailable repository's scope holds nothing the graph
+		// will answer for, whatever its persisted rows say (see
+		// fileIndexStatus).
 		return false, true
 	}
 	if !result.Answered {
@@ -1804,9 +1820,12 @@ func (lookup *hookRepoLookup) enrichGlob(toolInput map[string]any, cwd string) e
 	if verdict == searchScopeIndexed {
 		var b strings.Builder
 		fmt.Fprintf(&b, "[Gortex] BLOCKED: Glob `%s` targets indexed source. Use:\n", hookLabel(pattern))
+		advice := "[Gortex] Glob allowed. For indexed filenames, `search(operation:\"files\")` is also available.\n"
 		view := ""
 		if root != "" {
-			b.WriteString(worktreeViewNote(root, nil))
+			note := worktreeViewNote(root, nil)
+			b.WriteString(note)
+			advice += note
 			view = ", " + worktreeViewSelector(root)
 		}
 		fmt.Fprintf(&b, "  - `explore(operation:\"outline\"%s)` — repository/file outline\n", view)
@@ -1815,7 +1834,7 @@ func (lookup *hookRepoLookup) enrichGlob(toolInput map[string]any, cwd string) e
 		fmt.Fprintf(&b, "  - `read(operation:\"summary\", target:{file:\"<path>\"}%s)` — a specific file overview\n", view)
 		b.WriteString(gcxTip)
 		b.WriteString(toolref.MCPRequiredLine())
-		return enrichResult{deny: true, reason: b.String()}
+		return enrichResult{deny: true, reason: b.String(), onDowngrade: advice}
 	}
 
 	return withWorktreeView(enrichResult{context: defaultGlobGuidance()}, root)
@@ -1869,11 +1888,7 @@ func editBlockingEnabled() bool {
 	return envGateEnabled(editBlockingEnvVar)
 }
 
-// writeRedirect renders the one answer every write door gives for a
-// mutation of indexed source: what was written, why the graph path is
-// different, and which operation to use instead. Edit, Write, and a shell
-// write share it so no door can drift into being the quiet one — the whole
-// failure this guards against is an agent finding the door that says nothing.
+// writeRedirect renders the standard advice for mutations of indexed source.
 func writeRedirect(subject string, alternatives ...string) enrichResult {
 	var body strings.Builder
 	body.WriteString(subject)
@@ -1881,10 +1896,15 @@ func writeRedirect(subject string, alternatives ...string) enrichResult {
 	for _, alternative := range alternatives {
 		fmt.Fprintf(&body, "  - %s\n", alternative)
 	}
-	body.WriteString("\n")
-	body.WriteString(toolref.MCPRequiredLine())
+	return writeRedirectResult(body.String(), "To bypass this redirect: unset GORTEX_HOOK_BLOCK_EDIT, or target a path outside the tracked repos.\n")
+}
 
-	advisory := "[Gortex] " + body.String()
+// writeRedirectResult applies the same opt-in blocking policy to standard
+// and worktree redirects. Edit, Write, and shell writes share it so no
+// door can drift into being the quiet one.
+func writeRedirectResult(body, hint string) enrichResult {
+	body += "\n" + toolref.MCPRequiredLine()
+	advisory := "[Gortex] " + body
 	if !editBlockingEnabled() {
 		return enrichResult{context: advisory}
 	}
@@ -1892,9 +1912,8 @@ func writeRedirect(subject string, alternatives ...string) enrichResult {
 	// a deny reads `context`, and handing it an empty string is how a blocking
 	// door ends up quieter than an advisory one.
 	return enrichResult{
-		deny: true,
-		reason: "[Gortex] BLOCKED: " + body.String() +
-			"To bypass this redirect: unset GORTEX_HOOK_BLOCK_EDIT, or target a path outside the tracked repos.\n",
+		deny:    true,
+		reason:  "[Gortex] BLOCKED: " + body + hint,
 		context: advisory,
 	}
 }
@@ -1920,28 +1939,7 @@ func enrichEdit(toolInput map[string]any, cwd string) enrichResult {
 }
 
 func enrichEditWithProbe(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
-	filePath, st := sourceTargetStatus(toolInput, cwd, probe)
-	if st.ReadOnly {
-		return readOnlyNativeAllowance(true)
-	}
-	if !st.Indexed {
-		return enrichResult{}
-	}
-	return writeRedirect(
-		fmt.Sprintf("Edit of %s (indexed source). Use Gortex MCP edit tools — they don't require a prior Read and update the graph atomically:", hookLabel(filePath)),
-		"choose `edit` operation `symbol`, `file`, or `batch`; for example `edit(operation:\"file\", target:{file:\"<path>\"})`",
-		"`refactor(operation:\"rename\")` for a coordinated rename",
-	)
-}
-
-// sourceTargetStatus retains refusal state without issuing a second coverage
-// probe. A path outside the graph is a new file with no redirect verdict.
-func sourceTargetStatus(toolInput map[string]any, cwd string, probe fileScopeProbe) (string, fileIndexStatus) {
-	filePath, ok := toolInput["file_path"].(string)
-	if !ok || filePath == "" || !looksLikeSourceFile(filePath) {
-		return "", fileIndexStatus{}
-	}
-	return filePath, probe(cwd, filePath)
+	return newHookRepoLookup().enrichNativeWrite("Edit", toolInput, cwd, probe)
 }
 
 // enrichWrite mirrors enrichEdit for whole-file Write. New files
@@ -1952,12 +1950,40 @@ func enrichWrite(toolInput map[string]any, cwd string) enrichResult {
 }
 
 func enrichWriteWithProbe(toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
-	filePath, st := sourceTargetStatus(toolInput, cwd, probe)
+	return newHookRepoLookup().enrichNativeWrite("Write", toolInput, cwd, probe)
+}
+
+func (lookup *hookRepoLookup) enrichNativeWrite(tool string, toolInput map[string]any, cwd string, probe fileScopeProbe) enrichResult {
+	filePath, _ := toolInput["file_path"].(string)
+	if filePath == "" || !looksLikeSourceFile(filePath) {
+		return enrichResult{}
+	}
+	st := probe(cwd, filePath)
 	if st.ReadOnly {
 		return readOnlyNativeAllowance(true)
 	}
 	if !st.Indexed {
 		return enrichResult{}
+	}
+	if root := lookup.worktreeRemedyRoot(cwd, filePath); root != "" {
+		// A linked checkout can be in scope with only its primary configured.
+		// Show the supported file operation in the target's exact view.
+		operation := "file"
+		if tool == "Write" {
+			operation = "write"
+		}
+		var body strings.Builder
+		fmt.Fprintf(&body, "%s of %s (indexed source). %s require an exact worktree view.\n", tool, hookLabel(filePath), tool+"s")
+		body.WriteString(worktreeViewNote(root, st.View))
+		fmt.Fprintf(&body, "  - `edit(operation:%q, target:{file:\"<absolute path>\"}, %s)`\n", operation, worktreeViewSelector(root))
+		return writeRedirectResult(body.String(), "To return to advisory mode, unset GORTEX_HOOK_BLOCK_EDIT.\n")
+	}
+	if tool == "Edit" {
+		return writeRedirect(
+			fmt.Sprintf("Edit of %s (indexed source). Use Gortex MCP edit tools — they don't require a prior Read and update the graph atomically:", hookLabel(filePath)),
+			"choose `edit` operation `symbol`, `file`, or `batch`; for example `edit(operation:\"file\", target:{file:\"<path>\"})`",
+			"`refactor(operation:\"rename\")` for a coordinated rename",
+		)
 	}
 	return writeRedirect(
 		fmt.Sprintf("Write of %s (indexed source — would overwrite existing tracked file). Use:", hookLabel(filePath)),

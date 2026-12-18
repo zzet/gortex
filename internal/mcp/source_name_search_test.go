@@ -66,6 +66,50 @@ func TestSourceNameSearchPendingUsesCurrentDeclarations(t *testing.T) {
 	require.Empty(t, answer.Results, "disk deletion must remove the current declaration")
 }
 
+func TestSourceNameSearchCoverage(t *testing.T) {
+	srv, root := setupTestServer(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "hidden_test.go"), []byte("package main\nfunc TestHidden() {}\n"), 0o644))
+	srv.indexer.SetExcludePatterns([]string{"**/*_test.go"})
+	ctx := withRequestView(t.Context(), &requestView{sourceScope: "declarations", viewRoot: root})
+	for _, tc := range []struct {
+		path, coverage string
+		scanned        int
+	}{
+		{"main.go", "complete", 1},
+		{"absent.go", "no_eligible_files", 0},
+		{"hidden_test.go", "excluded_by_policy", 0},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			res, err := srv.handleSearchSymbols(ctx, makeReq("search_symbols", map[string]any{"query": "TestHidden", "path": tc.path}))
+			require.NoError(t, err)
+			require.False(t, res.IsError, viewResultText(t, res))
+			got := resultJSON(t, res)
+			require.Empty(t, got["results"])
+			evidence := got["source_evidence"].(map[string]any)
+			require.Equal(t, tc.coverage, evidence["coverage"])
+			require.Equal(t, tc.coverage == "complete", evidence["corpus_complete"])
+			require.Equal(t, float64(tc.scanned), evidence["files_scanned"])
+			require.Equal(t, float64(0), evidence["files_parsed"])
+		})
+	}
+}
+
+func TestSourceNameSearchPaginationKeepsCompletedCoverage(t *testing.T) {
+	srv, root := setupTestServer(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "other.go"), []byte("package main\nfunc helperTwo() {}\n"), 0o644))
+	ctx := withRequestView(t.Context(), &requestView{sourceScope: "declarations", viewRoot: root})
+	res, err := srv.handleSearchSymbols(ctx, makeReq("search_symbols", map[string]any{"query": "helper", "limit": 1}))
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	got := resultJSON(t, res)
+	require.Equal(t, true, got["truncated"])
+	require.NotEmpty(t, got["next_cursor"])
+	evidence := got["source_evidence"].(map[string]any)
+	require.Equal(t, float64(2), evidence["files_scanned"])
+	require.Equal(t, true, evidence["corpus_complete"])
+	require.Equal(t, "complete", evidence["coverage"])
+}
+
 func TestSourceNameSearchQualifiedNamePrefilter(t *testing.T) {
 	srv, root := setupTestServer(t)
 	require.NoError(t, os.WriteFile(filepath.Join(root, "client.go"), []byte("\xef\xbb\xbfpackage main\ntype Client struct{}\nfunc (c Client) Send() {}\n"), 0644))

@@ -217,8 +217,8 @@ func TestPRsList_NoTokenHint(t *testing.T) {
 	if called {
 		t.Error("forge list must not be called when no token is available")
 	}
-	if !strings.Contains(out, "GH_TOKEN") {
-		t.Errorf("no-token hint must name GH_TOKEN, got: %q", out)
+	if !strings.Contains(out, "GH_TOKEN") || !strings.Contains(out, "GORTEX_USE_GH_AUTH=1") {
+		t.Errorf("no-token hint must explain both GitHub authentication options, got: %q", out)
 	}
 }
 

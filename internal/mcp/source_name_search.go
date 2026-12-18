@@ -20,7 +20,8 @@ func (s *Server) handleSourceSearchSymbols(ctx context.Context, req mcp.CallTool
 		ctx, cancel = context.WithDeadline(ctx, view.freshness.deadline)
 		defer cancel()
 	}
-	files, err := s.sourceSearchSnapshot(ctx, view, s.resolvePathFilter(req, fq), resolved)
+	paths := s.resolvePathFilter(req, fq)
+	corpus, err := s.sourceSearchSnapshot(ctx, view, paths, resolved)
 	if err != nil {
 		if errors.Is(err, indexer.ErrSourceSearchBudget) {
 			return s.fallbackSourceSearch(ctx, req, view, s.handleSearchSymbols)
@@ -34,8 +35,8 @@ func (s *Server) handleSourceSearchSymbols(ctx context.Context, req mcp.CallTool
 		prefilter = prefilter[at+1:]
 	}
 	nodes := make([]*graph.Node, 0)
-	parsed := 0
-	for _, file := range files {
+	scanned, parsed := 0, 0
+	for _, file := range corpus.files {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -50,6 +51,7 @@ func (s *Server) handleSourceSearchSymbols(ctx context.Context, req mcp.CallTool
 		if !ok {
 			continue
 		}
+		scanned++
 		raw := string(source)
 		escapedIdentifierPossible := extractor.Language() != "go" && (strings.Contains(raw, "\\u") || strings.Contains(raw, "\\U"))
 		if prefilter != "" && !escapedIdentifierPossible && !strings.Contains(strings.ToLower(raw), prefilter) {
@@ -98,7 +100,7 @@ func (s *Server) handleSourceSearchSymbols(ctx context.Context, req mcp.CallTool
 		nodes = applyFlavorFilter(nodes, flavor)
 	}
 	nodes = filterNodesByCorpus(nodes, corpusCode)
-	if paths := s.resolvePathFilter(req, fq); len(paths) > 0 {
+	if len(paths) > 0 {
 		nodes = applyPathFilter(nodes, paths)
 	}
 	// Parameters and locals carry the name they bind, so a bare name matches
@@ -139,10 +141,13 @@ func (s *Server) handleSourceSearchSymbols(ctx context.Context, req mcp.CallTool
 	for _, node := range s.withAbsPaths(ctx, nodes[offset:end]) {
 		results = append(results, node.Brief())
 	}
+	// Pagination limits returned rows, not the declaration scan.
+	evidence := corpus.evidence(scanned, "")
+	evidence["files_parsed"] = parsed
 	response := map[string]any{
 		"results": results, "total": len(nodes), "truncated": end < len(nodes),
 		"ranking": "lexical_name", "query_class": "symbol",
-		"source_evidence": map[string]any{"verified": true, "corpus_complete": true, "files_scanned": len(files), "files_parsed": parsed},
+		"source_evidence": evidence,
 	}
 	if end < len(nodes) {
 		response["next_cursor"] = encodeTaggedCursor(end, "source")

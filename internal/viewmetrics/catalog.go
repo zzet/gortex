@@ -92,6 +92,9 @@ const (
 	CoordinatorCycleTotal = "views_coordinator_cycle_total"
 	// CheckoutRefreshWALTotal counts coalesced interactive refresh attempts, not tickets or writes.
 	CheckoutRefreshWALTotal = "views_checkout_refresh_wal_total"
+	// CheckoutByteHandoffTotal counts checkout coordinator cycles interrupted or
+	// deferred by physical single-file byte mutations.
+	CheckoutByteHandoffTotal = "views_checkout_byte_handoff_total"
 	// CoordinatorBuildSeconds is how long one slot's build took.
 	CoordinatorBuildSeconds = "views_coordinator_build_seconds"
 	// ViewBuildAdmissionTotal counts admissions by priority and terminal outcome.
@@ -610,6 +613,12 @@ const (
 	RefreshWALRetry   = "retry"
 )
 
+// Physical byte-mutation handoff events on a checkout coordinator.
+const (
+	ByteHandoffInterrupted    = "interrupted"
+	ByteHandoffDemandDeferred = "demand_deferred"
+)
+
 // Coordinator cycle outcomes.
 const (
 	OutcomeBuiltCommit   = "built_commit"
@@ -930,6 +939,9 @@ var catalog = map[string]spec{
 	}},
 	CheckoutRefreshWALTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelEvent, values: []string{RefreshWALRefused, RefreshWALRetry}},
+	}},
+	CheckoutByteHandoffTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelEvent, values: []string{ByteHandoffInterrupted, ByteHandoffDemandDeferred}},
 	}},
 	CoordinatorBuildSeconds: {kind: kindDuration, labels: []labelSpec{
 		{name: LabelSlot, values: []string{SlotCommit, SlotDirty}},

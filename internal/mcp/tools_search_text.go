@@ -851,7 +851,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 		resp["scope_note"] = scopeZeroNote(resolved, -1)
 	}
 	stampIndexFileFailureWarning(resp, s.indexFileFailureWarning(ctx, resolved, pathFilter))
-	return s.respondScopedJSONOrTOON(ctx, req, resp, resolved)
+	return s.respondSearchText(ctx, req, resp, enriched, resolved)
 }
 
 // searchTextDefaultMaxLimit is the ceiling `limit` is clamped to. It has been

@@ -131,6 +131,7 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 		}
 	} else {
 		if !force {
+			mi.slugRec.forget(repoPrefix)
 			return 0, 0, nil
 		}
 		coordinator = mi.repositoryMutationCoordinator(repoPrefix)
@@ -186,6 +187,7 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 		idx := mi.indexers[repoPrefix]
 		if meta == nil && !force {
 			mi.mu.Unlock()
+			mi.slugRec.forget(repoPrefix)
 			return 0, 0, nil
 		}
 		if mi.existingRepositoryMutationCoordinator(repoPrefix) != coordinator ||
@@ -220,11 +222,13 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 		if meta != nil {
 			delete(mi.repos, repoPrefix)
 			delete(mi.indexers, repoPrefix)
+			mi.releaseBoundRecoveryRelationsLocked(repoPrefix, nil)
 			topologyChanged = true
 		}
 		mi.markRemovedContractWorkspace(repoPrefix)
 	}
 	mi.mu.Unlock()
+	mi.slugRec.forget(repoPrefix)
 	if committed != nil {
 		mi.clearPendingRetryForRepo(repoPrefix)
 	}

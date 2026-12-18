@@ -767,3 +767,47 @@ func TestDiagnose_HooksMissingRemedyOverride(t *testing.T) {
 		t.Fatalf("remedy=%q want %q", got.Remedy, "omp plugin install github:gortexhq/ohmypi")
 	}
 }
+
+func claudeAgent() AgentHooks {
+	return AgentHooks{
+		Agent:             hooks.AgentClaudeCode,
+		Configured:        map[string]int{"SessionStart": 2, "PreToolUse": 2, "Stop": 2},
+		InstructionsPath:  "/home/u/.claude/CLAUDE.md",
+		InstructionsWired: true,
+	}
+}
+
+// TestClaudeStopInBothScopesIsOneSpecificFinding — Claude Code reports only
+// Stop, in its own words; the layer-merge text written for Codex never shows.
+func TestClaudeStopInBothScopesIsOneSpecificFinding(t *testing.T) {
+	agent := claudeAgent()
+	agent.DuplicateHookEvents = []string{"SessionStart", "Stop"}
+	agent.DuplicateHookSources = []string{"/home/u/.claude/settings.json", "/p/.claude/settings.local.json"}
+	agent.StopHookSources = agent.DuplicateHookSources
+
+	findings := Diagnose(agent, activity(nil), Adoption{}, time.Now())
+	got := findingWith(t, findings, "Stop hook declared in both user and project scope")
+	if got.Severity != SeverityWarn {
+		t.Errorf("severity=%s want WARN", got.Severity)
+	}
+	for _, want := range []string{"/home/u/.claude/settings.json", "/p/.claude/settings.local.json"} {
+		if !strings.Contains(got.Summary, want) {
+			t.Errorf("summary should name %q: %q", want, got.Summary)
+		}
+	}
+	if !strings.Contains(got.Remedy, "remove the Gortex Stop entry from one of those files") {
+		t.Errorf("remedy = %q", got.Remedy)
+	}
+	assertNoFindingWith(t, findings, "same layer")
+	assertNoFindingWith(t, findings, "declares SessionStart")
+}
+
+func TestClaudeWithoutStopScopeDuplicateHasNoFinding(t *testing.T) {
+	agent := claudeAgent()
+	agent.DuplicateHookEvents = []string{"SessionStart", "PreToolUse"}
+	agent.DuplicateHookSources = []string{"/home/u/.claude/settings.json", "/p/.claude/settings.local.json"}
+
+	findings := Diagnose(agent, activity(nil), Adoption{}, time.Now())
+	assertNoFindingWith(t, findings, "in both")
+	assertNoFindingWith(t, findings, "same layer")
+}

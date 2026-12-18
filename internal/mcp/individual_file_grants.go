@@ -19,7 +19,6 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/pathkey"
-	"github.com/zzet/gortex/internal/search/trigram"
 	"github.com/zzet/gortex/internal/secretredact"
 )
 
@@ -319,7 +318,7 @@ func (s *Server) grantTextMatches(ctx context.Context, req mcp.CallToolRequest, 
 		if len(source) > 64<<20 {
 			return nil, fmt.Errorf("%w: decoded grant byte bound", indexer.ErrSourceSearchBudget)
 		}
-		if len(matches) >= limit || len(source) == 0 || trigram.IsBinary(source) {
+		if len(matches) >= limit || !usage.beginScan(source) {
 			continue
 		}
 		red, _ := grant.redact(s, source, false)

@@ -139,6 +139,9 @@ func (s *Server) fileViewBaseline(ctx context.Context, prepared *preparedFilePro
 		}
 		return nil, false, "baseline_replaced"
 	}
+	if sourceRequestView(ctx) != nil {
+		return nil, false, "baseline_graph_pending"
+	}
 	reader := s.readerFor(ctx)
 	inventory, ok := reader.(graph.ConstantValueProjectionReader)
 	if !ok {
