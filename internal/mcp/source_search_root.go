@@ -47,6 +47,31 @@ func withSourceSearchHook(ctx context.Context, hook sourceSearchHook) context.Co
 	return context.WithValue(ctx, sourceSearchHookKey{}, hook)
 }
 
+// Deterministic tests can configure the opened root's pendingTextRoot lstat /
+// openRoot seams and cancel a phase without waiting for wall-clock deadlines.
+type sourceSearchRootHookKey struct{}
+
+func withSourceSearchRootHook(ctx context.Context, hook func(*sourceSearchRoot)) context.Context {
+	if hook == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, sourceSearchRootHookKey{}, hook)
+}
+
+type sourceSearchPhaseControls struct {
+	Scan, Finalize, Publish                   context.Context
+	CancelScan, CancelFinalize, CancelPublish context.CancelFunc
+}
+
+type sourceSearchPhaseHookKey struct{}
+
+func withSourceSearchPhaseHook(ctx context.Context, hook func(sourceSearchPhaseControls)) context.Context {
+	if hook == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, sourceSearchPhaseHookKey{}, hook)
+}
+
 func runSourceSearchHook(ctx context.Context, stage sourceSearchStage, target string) error {
 	hook, _ := ctx.Value(sourceSearchHookKey{}).(sourceSearchHook)
 	if hook == nil {
@@ -227,6 +252,16 @@ func sourceSearchMovedError(err error) bool {
 	return errors.Is(err, errPhysicalFileMoved) || errors.Is(err, os.ErrNotExist)
 }
 
+// sourceSearchAliasWithinRoot reports whether a symlink-resolved path is
+// strictly beneath the checkout root. It keeps main's case-sensitive lexical
+// containment, which pathWithinFold cannot provide on Darwin; resolved paths
+// are already cleaned by pathguard.EvalLinks.
+func sourceSearchAliasWithinRoot(canonical, resolved string) bool {
+	resolved = filepath.Clean(resolved)
+	canonical = filepath.Clean(canonical)
+	return resolved != canonical && pathContainedIn(resolved, canonical)
+}
+
 // readProvisional performs the one initial read of a physical checkout file.
 // The returned bytes and proof are provisional until verify succeeds.
 func (r *sourceSearchRoot) readProvisional(ctx context.Context, rel string, expectedSize, maxBytes int64) ([]byte, sourceSearchProof, error) {
@@ -387,7 +422,7 @@ func (r *sourceSearchRoot) readAliasProvisional(ctx context.Context, relOS strin
 	if err != nil {
 		return nil, sourceSearchProof{}, err
 	}
-	if !pathWithinFold(r.canonical, resolvedBefore) || filepath.Clean(resolvedBefore) == filepath.Clean(r.canonical) {
+	if !sourceSearchAliasWithinRoot(r.canonical, resolvedBefore) {
 		return nil, sourceSearchProof{}, fmt.Errorf("source search resolved path escapes selected checkout")
 	}
 	f, err := openPhysicalEvidenceFile(abs)
@@ -434,7 +469,7 @@ func (r *sourceSearchRoot) readAliasProvisional(ctx context.Context, relOS strin
 	if err != nil {
 		return nil, sourceSearchProof{}, err
 	}
-	if !pathWithinFold(r.canonical, resolvedAfter) || filepath.Clean(resolvedAfter) == filepath.Clean(r.canonical) {
+	if !sourceSearchAliasWithinRoot(r.canonical, resolvedAfter) {
 		return nil, sourceSearchProof{}, fmt.Errorf("source search resolved path escapes selected checkout")
 	}
 	if filepath.Clean(resolvedBefore) != filepath.Clean(resolvedAfter) || !samePhysicalFileVersion(after, pathInfo) {
@@ -579,7 +614,7 @@ func (r *sourceSearchRoot) verifyAlias(ctx context.Context, relOS string, proof 
 	if err != nil {
 		return err
 	}
-	if !pathWithinFold(r.canonical, resolvedBefore) || filepath.Clean(resolvedBefore) == filepath.Clean(r.canonical) {
+	if !sourceSearchAliasWithinRoot(r.canonical, resolvedBefore) {
 		return fmt.Errorf("source search resolved path escapes selected checkout")
 	}
 	if filepath.Clean(resolvedBefore) != filepath.Clean(proof.resolvedPath) {
@@ -605,7 +640,7 @@ func (r *sourceSearchRoot) verifyAlias(ctx context.Context, relOS string, proof 
 	if err != nil {
 		return err
 	}
-	if !pathWithinFold(r.canonical, resolvedAfter) || filepath.Clean(resolvedAfter) == filepath.Clean(r.canonical) {
+	if !sourceSearchAliasWithinRoot(r.canonical, resolvedAfter) {
 		return fmt.Errorf("source search resolved path escapes selected checkout")
 	}
 	if filepath.Clean(resolvedAfter) != filepath.Clean(proof.resolvedPath) || !samePhysicalFileVersion(proof.info, pathInfo) {

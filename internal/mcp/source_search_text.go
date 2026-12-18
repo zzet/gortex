@@ -106,6 +106,13 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 	publishCtx, cancelPublish := context.WithDeadline(ctx, deadline)
 	defer cancelPublish()
 
+	if hook, _ := ctx.Value(sourceSearchPhaseHookKey{}).(func(sourceSearchPhaseControls)); hook != nil {
+		hook(sourceSearchPhaseControls{
+			Scan: scanCtx, Finalize: finalizeCtx, Publish: publishCtx,
+			CancelScan: cancelScan, CancelFinalize: cancelFinalize, CancelPublish: cancelPublish,
+		})
+	}
+
 	domain, err := s.sourceSearchDomainFor(view, pathFilter, resolved)
 	if err != nil {
 		return mcp.NewToolResultError("search_text: " + err.Error()), nil
@@ -185,13 +192,19 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 			resp["partial_note"] = fmt.Sprintf("coverage is partial (%s); returned matches are a verified prefix, not a complete result", outcome.partialReason)
 		}
 	} else if grantOutcome.interrupted {
-		if len(matches) == 0 {
-			resp["partial_note"] = fmt.Sprintf("grant coverage is partial (%s); zero matches does not establish absence", grantOutcome.partialReason)
+		if grantOutcome.sawGrant {
+			if len(matches) == 0 {
+				resp["partial_note"] = fmt.Sprintf("grant coverage is partial (%s); zero matches does not establish absence", grantOutcome.partialReason)
+			} else {
+				resp["partial_note"] = fmt.Sprintf("grant coverage is partial (%s); returned grant matches are a verified prefix", grantOutcome.partialReason)
+			}
+		} else if len(matches) == 0 {
+			resp["partial_note"] = fmt.Sprintf("grant coverage is incomplete (%s); grant eligibility was not fully checked, so zero matches does not establish absence", grantOutcome.partialReason)
 		} else {
-			resp["partial_note"] = fmt.Sprintf("grant coverage is partial (%s); returned grant matches are a verified prefix", grantOutcome.partialReason)
+			resp["partial_note"] = fmt.Sprintf("grant coverage is incomplete (%s); grant eligibility was not fully checked", grantOutcome.partialReason)
 		}
 	}
-	grantEvidencePresent := usage.files > outcome.effectiveFiles || (grantOutcome.interrupted && (grantOutcome.sawGrant || s.hasConfiguredFileGrants()))
+	grantEvidencePresent := usage.files > outcome.effectiveFiles || (grantOutcome.interrupted && grantOutcome.sawGrant)
 	if grantEvidencePresent {
 		grantEvidence := map[string]any{
 			"verified_per_file": true,
@@ -267,6 +280,9 @@ func (s *Server) sourceSearchTextAttempt(parent, scanCtx, finalizeCtx context.Co
 	root, err := s.openSourceSearchRoot(parent, view)
 	if err != nil {
 		return nil, err
+	}
+	if hook, _ := parent.Value(sourceSearchRootHookKey{}).(func(*sourceSearchRoot)); hook != nil {
+		hook(root)
 	}
 	outcome, attemptErr := s.sourceSearchTextAttemptWithRoot(parent, scanCtx, finalizeCtx, root, view, domain, query, expression, limit)
 	if outcome != nil {
@@ -425,7 +441,7 @@ func (s *Server) sourceSearchTextAttemptWithRoot(parent, scanCtx, finalizeCtx co
 		var rows []enrichedTextMatch
 		fileLimitReached := false
 		if len(source) > 0 {
-			body, redaction := s.sourceSearchTextForRedaction(abs, graphPath, source)
+			body, redaction := s.prepareSourceSearchText(abs, graphPath, source, expression)
 			var scanErr error
 			rows, fileLimitReached, scanErr = scanSourceLinesStreaming(scanCtx, graphPath, body, redaction, query, expression, limit-totalMatches)
 			if scanErr != nil {
@@ -645,21 +661,26 @@ func (s *Server) scanSourceSearchText(ctx context.Context, idx *indexer.Indexer,
 }
 
 func (s *Server) scanDecodedSourceLines(ctx context.Context, abs, path string, source []byte, query string, expression *regexp.Regexp, limit int) ([]enrichedTextMatch, error) {
-	body, redaction := s.sourceSearchTextForRedaction(abs, path, source)
+	body, redaction := s.prepareSourceSearchText(abs, path, source, expression)
 	return scanSourceLines(ctx, path, body, redaction, query, expression, limit)
 }
 
-// sourceSearchTextForRedaction preserves the raw physical text and records the
-// per-line redaction, so literal matches outside withheld placeholders can be
-// served while placeholder-only or regex probes on a redacted line stay
-// unsupported. Whole-file config redaction still runs before matching.
-func (s *Server) sourceSearchTextForRedaction(abs, path string, source []byte) (string, fileRedaction) {
+// prepareSourceSearchText is the one redaction preparation used by the live
+// checkout lane and canonical pending-file lane. Regex searches match the
+// whole-file-redacted text, as main did, so a sanitized line can still answer
+// a pattern that reads it and cannot confirm a withheld value. Literal
+// searches scan raw bytes with the per-line redaction map so placeholder-only
+// and withheld-value probes stay unsupported.
+func (s *Server) prepareSourceSearchText(abs, path string, source []byte, expression *regexp.Regexp) (string, fileRedaction) {
 	if len(source) == 0 {
 		return "", fileRedaction{}
 	}
 	body := string(source)
 	lang := s.detectLanguageForContent(abs, source[:min(512, len(source))])
 	red, _ := s.maybeRedactConfigLeaf(lang, path, false, body)
+	if expression != nil {
+		return red, fileRedaction{}
+	}
 	return body, compareFileRedaction(body, red)
 }
 

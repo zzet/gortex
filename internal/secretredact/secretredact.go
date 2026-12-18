@@ -47,43 +47,34 @@ func guardContains(needles ...string) func(string) bool {
 }
 
 // containsFoldASCIIString reports whether s contains lowerNeedle ignoring
-// ASCII case. lowerNeedle must be lower-case ASCII.
+// ASCII case. lowerNeedle must be lower-case ASCII. One forward pass with a
+// bounded compare at each candidate is linear for fixed guards and allocates
+// no lower-case copy.
 func containsFoldASCIIString(s, lowerNeedle string) bool {
 	n := len(lowerNeedle)
 	if n == 0 {
 		return true
 	}
-	if n > len(s) {
+	if len(s) < n {
 		return false
 	}
-	firstLower := lowerNeedle[0]
-	firstUpper := firstLower
+	first := lowerNeedle[0]
+	firstUpper := first
 	if firstUpper >= 'a' && firstUpper <= 'z' {
 		firstUpper -= 'a' - 'A'
 	}
-	for {
-		a := strings.IndexByte(s, firstLower)
-		b := strings.IndexByte(s, firstUpper)
-		idx := -1
-		switch {
-		case a < 0:
-			idx = b
-		case b < 0:
-			idx = a
-		default:
-			idx = min(a, b)
+	for i := 0; i <= len(s)-n; i++ {
+		c := s[i]
+		if c != first && c != firstUpper {
+			continue
 		}
-		if idx < 0 || len(s)-idx < n {
-			return false
-		}
-		s = s[idx:]
 		match := true
-		for i := range n {
-			c := s[i]
+		for j := 1; j < n; j++ {
+			c = s[i+j]
 			if c >= 'A' && c <= 'Z' {
 				c += 'a' - 'A'
 			}
-			if c != lowerNeedle[i] {
+			if c != lowerNeedle[j] {
 				match = false
 				break
 			}
@@ -91,12 +82,15 @@ func containsFoldASCIIString(s, lowerNeedle string) bool {
 		if match {
 			return true
 		}
-		s = s[1:]
 	}
+	return false
 }
 
-// guardContainsFold builds a case-insensitive ASCII guard for a regex written
-// with (?i).
+// guardContainsFold builds an ASCII case-folding guard for a regex written
+// with (?i). Go's (?i) uses Unicode simple folding, so the guard is a
+// necessary condition only when needle has no ASCII letter with a non-ASCII
+// simple-fold equivalent (s/ſ, k/K). Guards for such regexes must use a
+// containing literal without those letters: authorization, not basic.
 func guardContainsFold(needle string) func(string) bool {
 	return func(body string) bool { return containsFoldASCIIString(body, needle) }
 }
@@ -151,7 +145,7 @@ var configValuePatterns = []valuePattern{
 	{re: regexp.MustCompile(`(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]{12,}`), guard: guardContainsFold("bearer"), keep: func(m string) bool {
 		return !strings.ContainsAny(m[6:], "0123456789")
 	}},
-	{re: regexp.MustCompile(`(?i)\bauthorization["']?[ \t]*[:=][ \t]*["']?basic[ \t]+[A-Za-z0-9+/=]{8,}`), guard: guardContainsFold("basic")},
+	{re: regexp.MustCompile(`(?i)\bauthorization["']?[ \t]*[:=][ \t]*["']?basic[ \t]+[A-Za-z0-9+/=]{8,}`), guard: guardContainsFold("authorization")},
 }
 
 // applyValuePatterns replaces every match of patterns with Placeholder,
@@ -422,6 +416,25 @@ func URLPasswordsStrict(body string) (string, int) {
 	return replaceURLPasswords(body, urlCredentialStrictPattern)
 }
 
+// redactURLKeys withholds a long userinfo-only DSN key. The :// and @ checks
+// are necessary conditions for urlKeyUserPattern; both contain no case-
+// foldable letters, so ASCII strings.Contains is safe here.
+func redactURLKeys(body string) (string, int) {
+	if !strings.Contains(body, "://") || !strings.Contains(body, "@") {
+		return body, 0
+	}
+	hits := 0
+	out := urlKeyUserPattern.ReplaceAllStringFunc(body, func(m string) string {
+		sub := urlKeyUserPattern.FindStringSubmatch(m)
+		if len(sub) < 3 || LooksLikePlaceholder(sub[2]) {
+			return m
+		}
+		hits++
+		return sub[1] + Placeholder + "@"
+	})
+	return out, hits
+}
+
 func replaceURLPasswords(body string, re *regexp.Regexp) (string, int) {
 	if !strings.Contains(body, "://") || !strings.Contains(body, "@") {
 		return body, 0
@@ -473,16 +486,8 @@ func redact(body string, code, env bool) (string, int) {
 	hits += more
 	out, more = URLPasswords(out)
 	hits += more
-	if strings.Contains(out, "://") && strings.Contains(out, "@") {
-		out = urlKeyUserPattern.ReplaceAllStringFunc(out, func(m string) string {
-			sub := urlKeyUserPattern.FindStringSubmatch(m)
-			if len(sub) < 3 || LooksLikePlaceholder(sub[2]) {
-				return m
-			}
-			hits++
-			return sub[1] + Placeholder + "@"
-		})
-	}
+	out, more = redactURLKeys(out)
+	hits += more
 	n := 0
 	out, n = redactAssignments(out, code, env, false)
 	return out, hits + n

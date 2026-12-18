@@ -371,16 +371,21 @@ func redactFollowingLines(s string, kubeSecret bool) (string, int) {
 		// manifest; a ConfigMap's data is ordinary configuration. (A
 		// Secret's data entries served one at a time are handled by the
 		// node-aware read sink.)
+		line, _ := strings.CutSuffix(lines[i], "\r")
 		indent, data := "", false
-		if m := yamlKeyOnlyPattern.FindStringSubmatch(lines[i]); m != nil && KeyIsCredential(m[2]) {
+		if m := yamlKeyOnlyPattern.FindStringSubmatch(line); m != nil && KeyIsCredential(m[2]) {
 			indent = m[1]
-		} else if m := yamlDataPattern.FindStringSubmatch(lines[i]); kubeSecret && m != nil {
+		} else if m := yamlDataPattern.FindStringSubmatch(line); kubeSecret && m != nil {
 			indent, data = m[1], true
 		} else {
 			continue
 		}
 		for j := i + 1; j < len(lines); j++ {
-			line := lines[j]
+			line, hadCR := strings.CutSuffix(lines[j], "\r")
+			cr := ""
+			if hadCR {
+				cr = "\r"
+			}
 			trimmed := strings.TrimSpace(line)
 			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 				continue
@@ -408,7 +413,7 @@ func redactFollowingLines(s string, kubeSecret bool) (string, int) {
 				}
 				if anyKeyAssignPattern.MatchString(body) || structuredValue(body) {
 					red, n := redactAssignments(body, false, false, true)
-					lines[j] = lineIndent + marker + red
+					lines[j] = lineIndent + marker + red + cr
 					hits += n
 					continue
 				}
@@ -422,7 +427,7 @@ func redactFollowingLines(s string, kubeSecret bool) (string, int) {
 			if value == "" || value == Placeholder || IsNonSecretValue(value) {
 				continue
 			}
-			lines[j] = e[1] + e[2] + Placeholder
+			lines[j] = e[1] + e[2] + Placeholder + cr
 			hits++
 		}
 	}

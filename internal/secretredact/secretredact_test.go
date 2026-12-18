@@ -313,6 +313,10 @@ func TestValuePatternGuardsParity(t *testing.T) {
 		"sendgrid = SG.abcdefghijklmnop.abcdefghijklmnop\n",
 		"Authorization: bEaReR abcdef0123456789\n",
 		"authorization: bAsIc dXNlcjpwYXNzd29yZA==\n",
+		"AUTHORIZATION: BASIC dXNlcjpwYXNzd29yZA==\n",
+		"Authorization: Baſic dXNlcjpwYXNzd29yZA==\n",
+		"aUtHoRiZaTiOn: bAsIc KelvinToken12345\n",
+		"Bearer KelvinToken12345\n",
 		"jwt = eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U\n",
 		"google = AIzaSyA-1234567890abcdefghijklmnopqrstu\n",
 		"plain bearer prose and the basic idea, no credentials\n",
@@ -349,6 +353,51 @@ func TestValuePatternGuardsParity(t *testing.T) {
 				}
 			}
 		}
+	}
+	for _, sample := range []string{
+		"Authorization: Baſic dXNlcjpwYXNzd29yZA==\n",
+		"aUtHoRiZaTiOn: bAsIc KelvinToken12345\n",
+	} {
+		out, hits := applyValuePatterns(sample, configValuePatterns)
+		if hits != 1 || !strings.Contains(out, Placeholder) ||
+			strings.Contains(out, "dXNlcjpwYXNzd29yZA==") ||
+			strings.Contains(out, "KelvinToken12345") {
+			t.Errorf("guard/pattern failed to withhold credential in %q: %d %q", sample, hits, out)
+		}
+	}
+}
+
+func TestContainsFoldASCIIStringIsASCIIOnly(t *testing.T) {
+	if !containsFoldASCIIString("xxAuThOrIzAtIoNyy", "authorization") {
+		t.Fatal("mixed-case ASCII guard did not match")
+	}
+	if containsFoldASCIIString("Baſic", "basic") {
+		t.Fatal("ASCII guard must not fold U+017F")
+	}
+	if containsFoldASCIIString("Key", "key") {
+		t.Fatal("ASCII guard must not fold U+212A")
+	}
+	if containsFoldASCIIString(strings.Repeat("aA", 1<<16), "authorization") {
+		t.Fatal("adversarial repeated input unexpectedly matched")
+	}
+}
+
+func BenchmarkGuardContainsFoldAdversarial(b *testing.B) {
+	guard := guardContainsFold("authorization")
+	for _, n := range []int{1 << 10, 1 << 16, 1 << 20} {
+		b.Run(fmt.Sprintf("bytes=%d", n), func(b *testing.B) {
+			body := strings.Repeat("aA", n/2) + "x"
+			if guard(body) {
+				b.Fatal("unexpected guard match")
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if guard(body) {
+					b.Fatal("unexpected guard match")
+				}
+			}
+		})
 	}
 }
 
@@ -396,6 +445,52 @@ func TestURLPasswordGuardsParity(t *testing.T) {
 			}
 		}
 	}
+
+	t.Run("url key userinfo guard", func(t *testing.T) {
+		long := strings.Repeat("A", 32)
+		other := strings.Repeat("B", 32)
+		cases := []struct {
+			name string
+			body string
+			hits int
+		}{
+			{"valid long key", "https://" + long + "@o1.ingest.sentry.io/1", 1},
+			{"missing @", "https://" + long + ".o1.ingest.sentry.io/1", 0},
+			{"missing ://", "https:" + long + "@o1.ingest.sentry.io/1", 0},
+			{"short userinfo", "https://short@host/x", 0},
+			{"placeholder userinfo", "https://your-api-key-here@host/x", 0},
+			{"multiple urls", "https://" + long + "@a.example/x https://" + other + "@b.example/y", 2},
+		}
+		unguardedKey := func(body string) (string, int) {
+			hits := 0
+			out := urlKeyUserPattern.ReplaceAllStringFunc(body, func(m string) string {
+				sub := urlKeyUserPattern.FindStringSubmatch(m)
+				if len(sub) < 3 || LooksLikePlaceholder(sub[2]) {
+					return m
+				}
+				hits++
+				return sub[1] + Placeholder + "@"
+			})
+			return out, hits
+		}
+		for _, tc := range cases {
+			wantText, wantHits := unguardedKey(tc.body)
+			gotText, gotHits := redactURLKeys(tc.body)
+			if gotText != wantText || gotHits != wantHits {
+				t.Errorf("%s: guard changed redaction for %q: got %d %q, want %d %q",
+					tc.name, tc.body, gotHits, gotText, wantHits, wantText)
+			}
+			if gotHits != tc.hits {
+				t.Errorf("%s: hits = %d, want %d for %q", tc.name, gotHits, tc.hits, tc.body)
+			}
+			if tc.hits > 0 {
+				red, hits := Secrets(tc.body)
+				if hits != tc.hits || !strings.Contains(red, Placeholder) || strings.Contains(red, long) || strings.Contains(red, other) {
+					t.Errorf("%s: Secrets = %d %q, want %d redacted and withheld", tc.name, hits, red, tc.hits)
+				}
+			}
+		}
+	})
 }
 
 // TestConfigLeafKeepsStructureUnderCredentialKeys: an object or a list of

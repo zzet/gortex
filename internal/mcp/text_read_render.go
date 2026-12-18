@@ -1156,6 +1156,11 @@ func (s *Server) renderSearchText(ctx context.Context, req mcp.CallToolRequest, 
 				partialNotes = append(partialNotes, fmt.Sprintf("grant coverage partial: %s; count_is_exact=false", reason))
 			}
 		}
+		if len(partialNotes) == 0 {
+			if note, _ := resp["partial_note"].(string); note != "" {
+				partialNotes = append(partialNotes, sanitizeSingleLine(note))
+			}
+		}
 		partialHeader := strings.Join(partialNotes, "; ")
 
 		var countLine string
