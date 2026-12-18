@@ -1634,6 +1634,12 @@ func (r *editProbeRuntime) finishEditAfterACK(ctx, callCtx context.Context, s *e
 						s.mu.Unlock()
 						break // Foreign terminal/accounting fields cannot settle this edit.
 					}
+					if status["mutation_id"] != step.MutationID {
+						s.mu.Lock()
+						s.record.Errors = append(s.record.Errors, "status mutation identity mismatch")
+						s.mu.Unlock()
+						break
+					}
 					countedNoWait := editProbeCountedNoWait(body, status, r.plan.Tool, step.MutationID, s.record.CheckoutID)
 					accounting := r.accountingForStatus(callCtx, status, receipt, r.plan.Tool, countedNoWait)
 					s.mu.Lock()
@@ -1667,12 +1673,6 @@ func (r *editProbeRuntime) finishEditAfterACK(ctx, callCtx context.Context, s *e
 					}
 					s.mu.Unlock()
 					if terminal && status["graph_status"] != "fresh" {
-						break
-					}
-					if status["mutation_id"] != step.MutationID {
-						s.mu.Lock()
-						s.record.Errors = append(s.record.Errors, "status mutation identity mismatch")
-						s.mu.Unlock()
 						break
 					}
 					coverage := consumersDone && r.gateModeComplete(step)

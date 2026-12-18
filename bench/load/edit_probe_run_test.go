@@ -236,26 +236,6 @@ func TestEditProbeEditsAndOwnReadbacksUseTheirFixedEditorConnection(t *testing.T
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(unblock)
-	socket := startStub(t, func(frame stubFrame) (any, *rpcError) {
-		if frame.Method != "tools/call" {
-			return stubContent(map[string]any{}), nil
-		}
-		mu.Lock()
-		frames[frame.Connection] = append(frames[frame.Connection], frame)
-		mu.Unlock()
-		if frame.Params["name"] == "edit" {
-			edited <- frame.Connection
-			if frame.Connection == 1 {
-				// Editor 0's ACK stays blocked until both later editors sent.
-				select {
-				case <-release:
-				case <-ctx.Done():
-				}
-			}
-			return stubContent(map[string]any{"mutation_receipt": "commit-test"}), nil
-		}
-		return stubContent(map[string]any{}), nil
-	})
 	corpus := editProbeCorpus()
 	full, err := makeEditProbeTrafficPlan(corpus, 7, 100, editors)
 	if err != nil {
@@ -274,6 +254,33 @@ func TestEditProbeEditsAndOwnReadbacksUseTheirFixedEditorConnection(t *testing.T
 			}
 		}
 	}
+	socket := startStub(t, func(frame stubFrame) (any, *rpcError) {
+		if frame.Method != "tools/call" {
+			return stubContent(map[string]any{}), nil
+		}
+		mu.Lock()
+		frames[frame.Connection] = append(frames[frame.Connection], frame)
+		mu.Unlock()
+		if frame.Params["name"] == "edit" {
+			edited <- frame.Connection
+			if frame.Connection == 1 {
+				// Editor 0's ACK stays blocked until both later editors sent.
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}
+			return stubContent(map[string]any{"mutation_receipt": "commit-test"}), nil
+		}
+		if frame.Params["name"] == "change" {
+			args, _ := frame.Params["arguments"].(map[string]any)
+			i := frame.Connection - editors - 1
+			if args["operation"] == "receipt" && i >= 0 && i < len(plan.Steps) {
+				return stubContent(map[string]any{"mutation_id": plan.Steps[i].MutationID, "graph_status": "pending", "graph_status_terminal": false}), nil
+			}
+		}
+		return stubContent(map[string]any{}), nil
+	})
 	var sessions []*socketClient // editors on connections 1..3, probers on 4..6
 	for range 2 * editors {
 		client, err := openMCP(ctx, socket, "")
