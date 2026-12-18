@@ -386,10 +386,12 @@ func TestParkedCheckoutSearchReactivatesWithoutRebuild(t *testing.T) {
 		"an unchanged tree reuses the parked searcher")
 	assert.Equal(t, built, viewmetrics.Read().Counters[viewmetrics.CheckoutSearcherBuiltTotal])
 
+	// A coordinator stopped with its route kept leaves a routed checkout
+	// with no coordinator, which a search starts too.
 	f.lc.dropCoordinator(id)
 	require.False(t, f.lc.checkoutParked(id))
 	matches, served, err = f.lc.GrepCheckout(ctx, query)
 	require.NoError(t, err)
-	assert.False(t, served, "a dropped checkout that is not parked keeps today's answer")
-	assert.Empty(t, matches)
+	assert.True(t, served, "a dropped checkout that kept its route is started by the search")
+	assert.Equal(t, first, matches)
 }
