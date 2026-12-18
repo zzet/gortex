@@ -683,6 +683,11 @@ func TestRunnerRerunBlockedBeforeLaunchCostsNothing(t *testing.T) {
 				if len(j.retries) != 1 || j.retries[0].started || j.retries[0].elapsed != 0 || j.retries[0].outcome != reason || len(j.flaky) != 0 {
 					t.Fatalf("charged an unstarted retry: %+v", j.retries)
 				}
+				var summary strings.Builder
+				j.reportRetries(&summary)
+				if !strings.Contains(summary.String(), "0.000s, processes: 0, not started: 1") || !strings.Contains(summary.String(), reason) {
+					t.Fatalf("lost blocked retry: %s", summary.String())
+				}
 			})
 		}
 	}
@@ -698,7 +703,7 @@ func TestRunnerReportRetainsFirstFailureUnicodeAndSummary(t *testing.T) {
 	if err := j.report(); err != nil {
 		t.Fatal(err)
 	}
-	for _, text := range []string{"first failure: ошибка", raceReport, "::warning title=Flaky test::", "::error title=Test failed::", "0.000s, processes: 0, not started: 0"} {
+	for _, text := range []string{"first failure: ошибка", raceReport, "::warning title=Flaky test::", "::error title=Test failed::"} {
 		if !strings.Contains(out.String(), text) {
 			t.Errorf("report lost %q", text)
 		}
@@ -706,6 +711,9 @@ func TestRunnerReportRetainsFirstFailureUnicodeAndSummary(t *testing.T) {
 	data, err := os.ReadFile(summary)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "Isolated reruns") || bytes.Contains(data, []byte("Isolated reruns")) {
+		t.Fatal("empty rerun section in log or summary")
 	}
 	if !strings.Contains(string(data), "### Flaky") || !strings.Contains(string(data), "### Failed") || strings.Contains(string(data), "`group Test0`") || !strings.Contains(string(data), "`group Test20`") {
 		t.Fatal("summary lost failures/slowest20")

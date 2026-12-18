@@ -44,6 +44,9 @@ func (j *job) recordRetry(a retryAttempt, passed bool) {
 }
 
 func (j *job) reportRetries(summary *strings.Builder) {
+	if len(j.retries) == 0 {
+		return
+	}
 	var total time.Duration
 	processes := 0
 	for _, a := range j.retries {
@@ -55,9 +58,6 @@ func (j *job) reportRetries(summary *strings.Builder) {
 	heading := fmt.Sprintf("Isolated reruns (%s): %.3fs, processes: %d, not started: %d", j.partition, total.Seconds(), processes, len(j.retries)-processes)
 	j.printf("\n%s\n", heading)
 	fmt.Fprintf(summary, "\n### %s\n", heading)
-	if len(j.retries) == 0 {
-		return
-	}
 	slices.SortStableFunc(j.retries, func(a, b retryAttempt) int {
 		return cmp.Compare(b.elapsed, a.elapsed)
 	})

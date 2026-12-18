@@ -332,9 +332,10 @@ globals, environment or files) passes when it reruns alone, so it shows up as
 flaky rather than as a failure. Treat a recurring flaky title as a bug: its
 first-attempt output names the batch it failed in.
 
-**Isolated reruns** in the job summary shows the partition's total rerun
-processes and elapsed time, then the ten most expensive attempts. The job log
-lists every attempt. Each row identifies a single test, a whole batch by its
+The **Isolated reruns** section appears only when a partition attempts a
+retry, even if it cannot start. It shows the total number of rerun processes,
+elapsed time and the ten most expensive attempts. The job log lists every
+attempt. Each row identifies a single test, a whole batch by its
 original log tag, or a whole package by its rerun log tag. Time includes process
 startup and, for a package, any build work in `go test`. The budget left is
 measured when the process finishes. A cancelled process counts up to its exit;
