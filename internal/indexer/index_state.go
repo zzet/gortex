@@ -42,7 +42,22 @@ func (idx *Indexer) indexStateTarget(diskTarget graph.Store) graph.Store {
 // RepoIndexStateWriter, so the write is skipped — exactly like the file-mtime
 // ledger.
 func (idx *Indexer) persistRepoIndexState(diskTarget graph.Store, rootAbs, workspaceFP string, nodes, edges int) {
-	idx.writeRepoIndexState(diskTarget, rootAbs, workspaceFP, nodes, edges, false)
+	idx.writeRepoIndexState(diskTarget, rootAbs, workspaceFP, nodes, edges, func() (graph.RepoIndexState, bool, error) {
+		r, ok := graph.Store(idx.graph).(graph.RepoIndexStateReader)
+		if !ok {
+			return graph.RepoIndexState{}, false, nil
+		}
+		return r.GetRepoIndexState(idx.repoPrefix)
+	})
+}
+
+// persistRepoIndexStateOver is persistRepoIndexState for a write whose
+// previous state the caller already read elsewhere than idx.graph: an edit
+// delta's generation carries the stale versions of the view it was built over.
+func (idx *Indexer) persistRepoIndexStateOver(prev graph.RepoIndexState, found bool, diskTarget graph.Store, rootAbs, workspaceFP string, nodes, edges int) {
+	idx.writeRepoIndexState(diskTarget, rootAbs, workspaceFP, nodes, edges, func() (graph.RepoIndexState, bool, error) {
+		return prev, found, nil
+	})
 }
 
 // persistFullRepoIndexState is persistRepoIndexState after the running binary
@@ -50,32 +65,29 @@ func (idx *Indexer) persistRepoIndexState(diskTarget graph.Store, rootAbs, works
 // after the drain succeeds, or a whole-root pass that restaged every stale
 // language — so it records the current version of every extractor.
 func (idx *Indexer) persistFullRepoIndexState(diskTarget graph.Store, rootAbs, workspaceFP string, nodes, edges int) {
-	idx.writeRepoIndexState(diskTarget, rootAbs, workspaceFP, nodes, edges, true)
+	idx.writeRepoIndexState(diskTarget, rootAbs, workspaceFP, nodes, edges, nil)
 }
 
-func (idx *Indexer) writeRepoIndexState(diskTarget graph.Store, rootAbs, workspaceFP string, nodes, edges int, versionsApplied bool) {
+// writeRepoIndexState records the freshness row. A nil prior records the
+// running binary's extractor versions; otherwise each language stale in the
+// state prior returns keeps its stored version.
+func (idx *Indexer) writeRepoIndexState(diskTarget graph.Store, rootAbs, workspaceFP string, nodes, edges int, prior func() (graph.RepoIndexState, bool, error)) {
 	target := idx.indexStateTarget(diskTarget)
 	w, ok := target.(graph.RepoIndexStateWriter)
 	if !ok {
 		return
 	}
 	st := idx.repoIndexStateFor(rootAbs, workspaceFP, nodes, edges)
-	if !versionsApplied {
-		r, ok := target.(graph.RepoIndexStateReader)
-		if !ok {
-			r, ok = graph.Store(idx.graph).(graph.RepoIndexStateReader)
+	if prior != nil {
+		prev, found, err := prior()
+		if err != nil {
+			// Stamping the current versions could hide a pending restage.
+			idx.logger.Warn("read repo index state failed; skipping the freshness write",
+				zap.String("repo", idx.repoPrefix), zap.Error(err))
+			return
 		}
-		if ok {
-			prev, found, err := r.GetRepoIndexState(idx.repoPrefix)
-			if err != nil {
-				// Stamping the current versions could hide a pending restage.
-				idx.logger.Warn("read repo index state failed; skipping the freshness write",
-					zap.String("repo", idx.repoPrefix), zap.Error(err))
-				return
-			}
-			if found {
-				st.ExtractorVersions = carryStaleExtractorVersions(prev.ExtractorVersions)
-			}
+		if found {
+			st.ExtractorVersions = carryStaleExtractorVersions(prev.ExtractorVersions)
 		}
 	}
 	if err := w.SetRepoIndexState(st); err != nil {
@@ -184,7 +196,11 @@ func (idx *Indexer) reconcileRepoIndexState(ctx context.Context, rootAbs string,
 		}
 	}
 	nodes, edges := idx.repoNodeEdgeCount()
-	idx.writeRepoIndexState(nil, rootAbs, prevFP, nodes, edges, versionsApplied)
+	if versionsApplied {
+		idx.persistFullRepoIndexState(nil, rootAbs, prevFP, nodes, edges)
+	} else {
+		idx.persistRepoIndexState(nil, rootAbs, prevFP, nodes, edges)
+	}
 	// The per-commit / HEAD-move incremental path — git-watcher and poller
 	// both land here — reaches none of the other freshness call sites: it
 	// never drains a shadow and never runs the full pass that ends at the
