@@ -53,6 +53,8 @@ type job struct {
 	race, windows   bool
 	workers         int
 	cliPackage      string
+	partition       string
+	retries         []retryAttempt
 	deadline        time.Time
 	stdout          io.Writer
 	mu, outputMu    sync.Mutex
@@ -122,8 +124,11 @@ func (j *job) workerEnv(slot int) ([]string, error) {
 	}
 	return withEnv(j.env, values), nil
 }
-func (j *job) run(args []string, slot int, tag, dir string) (processResult, error) {
+func (j *job) run(args []string, slot int, tag, dir string, attempt *retryAttempt) (processResult, error) {
 	if j.runOverride != nil {
+		if attempt != nil {
+			defer attempt.finish(time.Now(), j.deadline)
+		}
 		return j.runOverride(args, slot, tag, dir)
 	}
 	path := filepath.Join(j.scratch, "logs", tag+".log")
@@ -148,7 +153,14 @@ func (j *job) run(args []string, slot int, tag, dir string) (processResult, erro
 	cmd.Env = env
 	cmd.Stdout = log
 	cmd.Stderr = log
+	var start time.Time
+	if attempt != nil {
+		start = time.Now()
+	}
 	runErr := cmd.Run()
+	if attempt != nil && cmd.Process != nil {
+		attempt.finish(start, j.deadline)
+	}
 	code := 0
 	if runErr != nil {
 		code = -1
@@ -166,7 +178,7 @@ func (j *job) run(args []string, slot int, tag, dir string) (processResult, erro
 	data, readErr := os.ReadFile(path)
 	return processResult{code, strings.ToValidUTF8(string(data), "\uFFFD")}, errors.Join(closeErr, readErr)
 }
-func (j *job) execute(binary, dir string, names []string, slot int, tag string) (processResult, map[string]testResult, error) {
+func (j *job) execute(binary, dir string, names []string, slot int, tag string, attempt *retryAttempt) (processResult, map[string]testResult, error) {
 	left, err := j.remaining()
 	if err != nil {
 		out := timeoutReport + ": " + err.Error()
@@ -176,7 +188,7 @@ func (j *job) execute(binary, dir string, names []string, slot int, tag string) 
 	if j.race {
 		args = append(args, "-test.coverprofile", j.profile(tag))
 	}
-	r, err := j.run(args, slot, tag, dir)
+	r, err := j.run(args, slot, tag, dir, attempt)
 	return r, parseResults(r.output), err
 }
 
@@ -244,7 +256,7 @@ func (j *job) batchFailure(label, tag string, names []string, results map[string
 }
 func (j *job) runBatch(label, binary, dir string, names []string, slot int, tag string) (*retryBatch, error) {
 	started := time.Now()
-	r, results, err := j.execute(binary, dir, names, slot, tag)
+	r, results, err := j.execute(binary, dir, names, slot, tag, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -267,7 +279,7 @@ const maxSoloReruns = 5
 // pool has drained. When named tests account for the failure, each of them
 // reruns alone; a test that passes alone is reported as flaky with the first
 // attempt's output. Otherwise the whole batch reruns alone.
-func (j *job) rerunBatches(label, binary, dir string, retries []*retryBatch) error {
+func (j *job) rerunBatches(label, pkg, binary, dir string, retries []*retryBatch) error {
 	for _, retry := range retries {
 		if retry == nil {
 			continue
@@ -280,11 +292,14 @@ func (j *job) rerunBatches(label, binary, dir string, retries []*retryBatch) err
 			for i, name := range retry.failed {
 				tag := fmt.Sprintf("%s-rerun-%d", retry.tag, i)
 				names := []string{name}
-				r, results, err := j.execute(binary, dir, names, 0, tag)
+				attempt := retryAttempt{scope: "test", pkg: pkg, target: name}
+				r, results, err := j.execute(binary, dir, names, 0, tag, &attempt)
+				ok := err == nil && clean(r, names, results)
+				j.recordRetry(attempt, ok)
 				if err != nil {
 					return err
 				}
-				if clean(r, names, results) {
+				if ok {
 					passed = append(passed, name)
 				} else {
 					j.batchFailure(label, tag, names, results, r)
@@ -295,11 +310,14 @@ func (j *job) rerunBatches(label, binary, dir string, retries []*retryBatch) err
 			}
 			continue
 		}
-		r, results, err := j.execute(binary, dir, retry.names, 0, retry.tag+"-rerun")
+		attempt := retryAttempt{scope: "batch", pkg: pkg, target: retry.tag}
+		r, results, err := j.execute(binary, dir, retry.names, 0, retry.tag+"-rerun", &attempt)
+		ok := err == nil && clean(r, retry.names, results)
+		j.recordRetry(attempt, ok)
 		if err != nil {
 			return err
 		}
-		if clean(r, retry.names, results) {
+		if ok {
 			failed := []string{}
 			for name, result := range parseResults(retry.first) {
 				if result.status == "FAIL" {
@@ -337,7 +355,7 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 		args = append(args, coverFlags...)
 	}
 	args = append(args, pkg)
-	r, err := j.run(args, 0, group+suffix+"-build", j.root)
+	r, err := j.run(args, 0, group+suffix+"-build", j.root, nil)
 	if err != nil {
 		return err
 	}
@@ -345,7 +363,7 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 		j.fail("compile "+pkg, r.output)
 		return fmt.Errorf("compile %s failed", pkg)
 	}
-	r, err = j.run([]string{binary, "-test.list", "."}, 0, group+suffix+"-census", dir)
+	r, err = j.run([]string{binary, "-test.list", "."}, 0, group+suffix+"-census", dir, nil)
 	if err != nil {
 		return err
 	}
@@ -419,13 +437,13 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 			return err
 		}
 	}
-	if err := j.rerunBatches(label, binary, dir, retries); err != nil {
+	if err := j.rerunBatches(label, pkg, binary, dir, retries); err != nil {
 		return err
 	}
 	j.printf("%s: done in %.0fs\n", label, time.Since(started).Seconds())
 	return nil
 }
-func (j *job) goTest(packages []string, parallel int, tag string, slot int) (processResult, testEvents, error) {
+func (j *job) goTest(packages []string, parallel int, tag string, slot int, attempt *retryAttempt) (processResult, testEvents, error) {
 	left, err := j.remaining()
 	if err != nil {
 		return processResult{}, testEvents{}, err
@@ -436,7 +454,7 @@ func (j *job) goTest(packages []string, parallel int, tag string, slot int) (pro
 		args = append(args, coverFlags...)
 		args = append(args, "-coverprofile", j.profile(tag))
 	}
-	r, err := j.run(append(args, packages...), slot, tag, j.root)
+	r, err := j.run(append(args, packages...), slot, tag, j.root, attempt)
 	return r, parseEvents(r.output), err
 }
 func failedTests(events testEvents, pkg string) []string {
@@ -503,7 +521,7 @@ func (j *job) runRest(packages []string) error {
 
 func (j *job) runRestGroup(packages []string, slot int, tag string) error {
 	started := time.Now()
-	r, events, err := j.goTest(packages, j.workers, tag, slot)
+	r, events, err := j.goTest(packages, j.workers, tag, slot, nil)
 	if err != nil {
 		return err
 	}
@@ -543,8 +561,10 @@ func (j *job) runRestGroup(packages []string, slot int, tag string) error {
 		if tag != "rest" {
 			retryTag = tag + "-" + retryTag
 		}
-		r, events, err := j.goTest([]string{retry.pkg}, 1, retryTag, slot)
+		attempt := retryAttempt{scope: "package", pkg: retry.pkg, target: retryTag}
+		r, events, err := j.goTest([]string{retry.pkg}, 1, retryTag, slot, &attempt)
 		if err != nil {
+			j.recordRetry(attempt, false)
 			return err
 		}
 		text := eventEvidence(events, retry.pkg, r.output)
@@ -552,7 +572,9 @@ func (j *job) runRestGroup(packages []string, slot int, tag string) error {
 		if unattributed != "" {
 			j.fail("rest unattributed hard failure", unattributed)
 		}
-		if r.code == 0 && events.packages[retry.pkg].status == "pass" && len(failedTests(events, retry.pkg)) == 0 && !hardFailure(events.packageOutput[retry.pkg]) && unattributed == "" {
+		ok := r.code == 0 && events.packages[retry.pkg].status == "pass" && len(failedTests(events, retry.pkg)) == 0 && !hardFailure(events.packageOutput[retry.pkg]) && unattributed == ""
+		j.recordRetry(attempt, ok)
+		if ok {
 			j.markFlaky(strings.TrimSpace("rest "+retry.pkg+" "+strings.Join(retry.failed, " ")), retry.first)
 		} else {
 			j.packageFailure(retry.pkg, events, text)
@@ -698,6 +720,7 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 		return report, err
 	}
 	j.cliPackage = module + cliPackageSuffix
+	j.partition = opts.Partition
 	defer func() {
 		report = Report{j.scratch, j.failures, j.flaky, j.durations}
 		err = errors.Join(err, j.report())
