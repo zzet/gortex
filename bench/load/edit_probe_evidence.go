@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"maps"
 	"math"
@@ -15,8 +16,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 )
 
 type editProbeOracle struct {
@@ -262,30 +261,22 @@ func editProbeCorrect(oracle string, body map[string]any, c Corpus, step editPro
 	}
 }
 
-// editProbeGoTextDeclares reports whether one text-search line holds
-// "func <marker>" with an identifier boundary on each side. A plain substring
-// match also accepts any longer name that starts with the marker, such as the
-// <marker>Before declaration a rename starts from, so the pre-edit line would
-// count as the edit already being visible.
+// editProbeGoTextDeclares matches the func keyword and the exact marker
+// identifier, skipping comments and literals that start on the search line.
+// A longer name such as <marker>Before must not count as a completed rename.
 func editProbeGoTextDeclares(text, marker string) bool {
-	needle := "func " + marker
-	for from := 0; ; {
-		at := strings.Index(text[from:], needle)
-		if at < 0 {
-			return false
-		}
-		start, end := from+at, from+at+len(needle)
-		before, _ := utf8.DecodeLastRuneInString(text[:start])
-		after, _ := utf8.DecodeRuneInString(text[end:])
-		if !editProbeGoIdentifierRune(before) && !editProbeGoIdentifierRune(after) {
+	file := token.NewFileSet().AddFile("", -1, len(text))
+	var scan scanner.Scanner
+	// A search line can be a fragment. Keep scanner diagnostics off stderr.
+	scan.Init(file, []byte(text), func(token.Position, string) {}, 0)
+	afterFunc := false
+	for _, tok, lit := scan.Scan(); tok != token.EOF; _, tok, lit = scan.Scan() {
+		if afterFunc && tok == token.IDENT && lit == marker {
 			return true
 		}
-		from = start + 1
+		afterFunc = tok == token.FUNC
 	}
-}
-
-func editProbeGoIdentifierRune(r rune) bool {
-	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+	return false
 }
 
 // Compact rows prove presence only: the marker, or from the marker's call
