@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -106,7 +107,7 @@ func TestCIResultRequiresExactDocsOnlyReceipt(t *testing.T) {
 	for key := range documentationNeeds()["plan"].Outputs {
 		needs := documentationNeeds()
 		delete(needs["plan"].Outputs, key)
-		if err := checkCIResult(needs, "pull_request"); err == nil {
+		if err := checkCIResult(needs, "pull_request", nil, io.Discard); err == nil {
 			t.Fatalf("accepted invalid %s in docs-only receipt", key)
 		}
 	}
@@ -117,7 +118,7 @@ func TestCIResultRequiresExactDocsOnlyReceipt(t *testing.T) {
 		t.Run(key, func(t *testing.T) {
 			needs := documentationNeeds()
 			needs["plan"].Outputs[key] = value
-			if err := checkCIResult(needs, "pull_request"); err == nil {
+			if err := checkCIResult(needs, "pull_request", nil, io.Discard); err == nil {
 				t.Fatalf("accepted invalid %s in docs-only receipt", key)
 			}
 		})
@@ -190,7 +191,7 @@ func TestCIResultRejectsContradictoryBenchScope(t *testing.T) {
 	for key := range benchOnlyNeeds()["plan"].Outputs {
 		needs := benchOnlyNeeds()
 		delete(needs["plan"].Outputs, key)
-		if err := checkCIResult(needs, "pull_request"); err == nil {
+		if err := checkCIResult(needs, "pull_request", nil, io.Discard); err == nil {
 			t.Errorf("missing %s allowed a skip", key)
 		}
 	}
@@ -200,7 +201,7 @@ func TestCIResultRejectsContradictoryBenchScope(t *testing.T) {
 	} {
 		needs := benchOnlyNeeds()
 		needs["plan"].Outputs[key] = value
-		if err := checkCIResult(needs, "pull_request"); err == nil {
+		if err := checkCIResult(needs, "pull_request", nil, io.Discard); err == nil {
 			t.Errorf("invalid %s allowed a skip", key)
 		}
 	}
