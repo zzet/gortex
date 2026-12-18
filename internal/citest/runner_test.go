@@ -679,3 +679,106 @@ func TestRunnerIndexerShardsRunEachCensusTestOnce(t *testing.T) {
 		}
 	}
 }
+
+// shardFile is a test file for file shard k.
+func shardFile(k int, body string) string {
+	return fmt.Sprintf("//go:build !gortex_indexer_sharded || gortex_indexer_shard%d\n\npackage indexer\n\n%s", k, body)
+}
+
+func writeTestFiles(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// The scan finds the shard tags, counts the untagged test files this platform
+// compiles, and lists their top-level funcs. Tags for another partition count
+// fail.
+func TestReadFileShardsFindsTheShardsAndTheUntaggedTests(t *testing.T) {
+	files := map[string]string{
+		"helpers_shared_test.go": "package indexer\n\nfunc TestUntagged(t *testing.T) {}\n\nfunc helper() {}\n\ntype fixture struct{}\n\nfunc (fixture) TestMethod() {}\n",
+		"external_test.go":       "package indexer_test\n\nfunc TestExternal(t *testing.T) {}\n",
+		"ignored_test.go":        "//go:build ignore\n\npackage indexer\n\nfunc TestIgnored(t *testing.T) {}\n",
+		"one_test.go":            shardFile(1, "func TestOne(t *testing.T) {}\n"),
+		"two_test.go":            "// A comment before the constraint.\n\n" + shardFile(2, "func TestTwo(t *testing.T) {}\n"),
+	}
+	layout, err := readFileShards(writeTestFiles(t, files), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := slices.Sorted(maps.Keys(layout.names))
+	if !layout.sharded || layout.untagged != 2 || !slices.Equal(names, []string{"TestExternal", "TestIgnored", "TestUntagged", "helper"}) {
+		t.Fatalf("got sharded=%t untagged=%d names=%v", layout.sharded, layout.untagged, names)
+	}
+	if layout, err := readFileShards(writeTestFiles(t, map[string]string{"plain_test.go": files["helpers_shared_test.go"]}), 2); err != nil || layout.sharded {
+		t.Fatalf("a package without file shards: %+v %v", layout, err)
+	}
+	if _, err := readFileShards(writeTestFiles(t, files), 3); err == nil || !strings.Contains(err.Error(), "not for the 3-way partition") {
+		t.Fatalf("two file shards under a 3-way partition: %v", err)
+	}
+	files["three_test.go"] = shardFile(3, "func TestThree(t *testing.T) {}\n")
+	if _, err := readFileShards(writeTestFiles(t, files), 2); err == nil || !strings.Contains(err.Error(), "three_test.go is tagged gortex_indexer_shard3, outside the 2-way partition") {
+		t.Fatalf("a shard 3 file under a 2-way partition: %v", err)
+	}
+}
+
+// Each file shard builds with its own tags, race flags included, into its own
+// binary, and runs every test that binary has, except that the second shard
+// leaves the untagged files' tests to the first. Every test runs once.
+func TestRunnerIndexerFileShardsRunEachCompiledTestOnce(t *testing.T) {
+	dir := writeTestFiles(t, map[string]string{
+		"helpers_shared_test.go": "package indexer\n\nfunc TestUntagged(t *testing.T) {}\n",
+		"one_test.go":            shardFile(1, "func TestOne(t *testing.T) {}\n"),
+		"two_test.go":            shardFile(2, "func TestTwo(t *testing.T) {}\n\nfunc TestTwoMore(t *testing.T) {}\n"),
+	})
+	compiled := [][]string{{"TestOne", "TestUntagged"}, {"TestTwo", "TestTwoMore", "TestUntagged"}}
+	seen := map[string]int{}
+	binaries := []string{}
+	var mu sync.Mutex // fakeJob runs two workers
+	for shard := 0; shard < 2; shard++ {
+		j, _ := fakeJob(t, nil)
+		j.runOverride = func(args []string, _ int, _, _ string) (processResult, error) {
+			if slices.Contains(args, "-c") {
+				tags := fmt.Sprintf("-tags=gortex_indexer_sharded,gortex_indexer_shard%d", shard+1)
+				for _, flag := range append([]string{tags}, raceFlags...) {
+					if !slices.Contains(args, flag) {
+						t.Fatalf("shard %d build lost %s: %v", shard+1, flag, args)
+					}
+				}
+				binaries = append(binaries, args[slices.Index(args, "-o")+1])
+				return processResult{0, ""}, nil
+			}
+			if slices.Contains(args, "-test.list") {
+				return processResult{0, strings.Join(compiled[shard], "\n") + "\nBenchmarkNotRun\n"}, nil
+			}
+			re := regexp.MustCompile(args[slices.Index(args, "-test.run")+1])
+			var out strings.Builder
+			for _, name := range compiled[shard] {
+				if re.MatchString(name) {
+					mu.Lock()
+					seen[name]++
+					mu.Unlock()
+					fmt.Fprintf(&out, "--- PASS: %s (0.01s)\n", name)
+				}
+			}
+			return processResult{0, out.String()}, nil
+		}
+		if err := j.runPackage("indexer", "example.org/gortex/internal/indexer", Partition{Group: "indexer", Shard: shard, Count: 2}, dir, true, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(j.failures) != 0 {
+			t.Fatalf("shard %d failed: %+v", shard+1, j.failures)
+		}
+	}
+	if !maps.Equal(seen, map[string]int{"TestOne": 1, "TestTwo": 1, "TestTwoMore": 1, "TestUntagged": 1}) {
+		t.Fatalf("tests ran %v", seen)
+	}
+	if len(binaries) != 2 || filepath.Base(binaries[0]) == filepath.Base(binaries[1]) {
+		t.Fatalf("shard binaries share a name: %v", binaries)
+	}
+}

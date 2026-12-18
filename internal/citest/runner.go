@@ -5,13 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/build"
+	"go/build/constraint"
+	"go/parser"
+	"go/token"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -318,6 +325,99 @@ func (j *job) rerunBatches(label, binary, dir string, retries []*retryBatch) err
 	}
 	return nil
 }
+
+// A package can split its in-package test files into file shards: a file for
+// shard k carries //go:build !gortex_indexer_sharded || gortex_indexer_shard<k>.
+// A shard build sets the first tag and its own shard tag, so it compiles only
+// the untagged test files and its own; a build without tags compiles them all.
+const (
+	shardedTag     = "gortex_indexer_sharded"
+	shardTagPrefix = "gortex_indexer_shard"
+)
+
+// fileShards is what a cheap scan of a package's test files finds.
+type fileShards struct {
+	sharded  bool
+	untagged int             // untagged test files compiled into every shard here
+	names    map[string]bool // top-level funcs of the untagged test files
+}
+
+// readFileShards scans dir's test files for the shard constraint. A shard tag
+// outside 1..count, or a shard without files, means the files were split for
+// another partition count.
+func readFileShards(dir string, count int) (fileShards, error) {
+	paths, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
+	if err != nil {
+		return fileShards{}, err
+	}
+	layout := fileShards{names: map[string]bool{}}
+	found := map[int]bool{}
+	fset := token.NewFileSet()
+	for _, path := range paths {
+		header, err := parser.ParseFile(fset, path, nil, parser.PackageClauseOnly|parser.ParseComments)
+		if err != nil {
+			return fileShards{}, err
+		}
+		tags := []string{}
+		for _, group := range header.Comments {
+			for _, c := range group.List {
+				if expr, err := constraint.Parse(c.Text); err == nil && c.Pos() < header.Package {
+					tags = append(tags, buildTags(expr)...)
+				}
+			}
+		}
+		if slices.Contains(tags, shardedTag) {
+			layout.sharded = true
+			for _, tag := range tags {
+				rest, ok := strings.CutPrefix(tag, shardTagPrefix)
+				if k, err := strconv.Atoi(rest); ok && err == nil {
+					if k < 1 || k > count {
+						return fileShards{}, fmt.Errorf("%s is tagged %s, outside the %d-way partition", filepath.Base(path), tag, count)
+					}
+					found[k] = true
+				}
+			}
+			continue
+		}
+		if match, err := build.Default.MatchFile(dir, filepath.Base(path)); err == nil && match {
+			layout.untagged++
+		}
+		file, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		if err != nil {
+			return fileShards{}, err
+		}
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil {
+				layout.names[fn.Name.Name] = true
+			}
+		}
+	}
+	if layout.sharded && len(found) != count {
+		return fileShards{}, fmt.Errorf("%s: test files are split for shards %v, not for the %d-way partition", dir, slices.Sorted(maps.Keys(found)), count)
+	}
+	return layout, nil
+}
+
+// buildTags lists the tags a build constraint names.
+func buildTags(expr constraint.Expr) []string {
+	switch e := expr.(type) {
+	case *constraint.TagExpr:
+		return []string{e.Tag}
+	case *constraint.NotExpr:
+		return buildTags(e.X)
+	case *constraint.AndExpr:
+		return append(buildTags(e.X), buildTags(e.Y)...)
+	case *constraint.OrExpr:
+		return append(buildTags(e.X), buildTags(e.Y)...)
+	}
+	return nil
+}
+
+// runPackage builds and runs one shard of a large package. A package split
+// into file shards builds just this shard's files and runs every test the
+// binary has, except that shards after the first skip the tests of the
+// untagged files, which the first shard runs. Other packages build every test
+// and split the tests by name.
 func (j *job) runPackage(group, pkg string, part Partition, dir string, race bool, selectNames *regexp.Regexp) error {
 	started := time.Now()
 	suffix := ""
@@ -328,8 +428,23 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 	if j.windows {
 		ext += ".exe"
 	}
-	binary := filepath.Join(j.scratch, group+suffix+ext)
+	layout := fileShards{}
+	if part.Count > 1 {
+		var err error
+		if layout, err = readFileShards(dir, part.Count); err != nil {
+			j.fail("file shards "+pkg, err.Error())
+			return err
+		}
+	}
+	name := group + suffix
+	if layout.sharded {
+		name += fmt.Sprintf("-shard%d", part.Shard+1)
+	}
+	binary := filepath.Join(j.scratch, name+ext)
 	args := []string{"go", "test", "-c", "-o", binary}
+	if layout.sharded {
+		args = append(args, fmt.Sprintf("-tags=%s,%s%d", shardedTag, shardTagPrefix, part.Shard+1))
+	}
 	if race {
 		args = append(args, raceFlags...)
 	}
@@ -337,7 +452,7 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 		args = append(args, coverFlags...)
 	}
 	args = append(args, pkg)
-	r, err := j.run(args, 0, group+suffix+"-build", j.root)
+	r, err := j.run(args, 0, name+"-build", j.root)
 	if err != nil {
 		return err
 	}
@@ -345,7 +460,7 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 		j.fail("compile "+pkg, r.output)
 		return fmt.Errorf("compile %s failed", pkg)
 	}
-	r, err = j.run([]string{binary, "-test.list", "."}, 0, group+suffix+"-census", dir)
+	r, err = j.run([]string{binary, "-test.list", "."}, 0, name+"-census", dir)
 	if err != nil {
 		return err
 	}
@@ -371,7 +486,15 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 	if err != nil {
 		return err
 	}
-	batches, err := planBatches(names, part.Shard, part.Count, 8*j.workers, weights)
+	shard, count, files := part.Shard, part.Count, ""
+	if layout.sharded {
+		if part.Shard > 0 {
+			names = slices.DeleteFunc(names, func(test string) bool { return layout.names[test] })
+		}
+		shard, count = 0, 1
+		files = fmt.Sprintf("; file shard, %d untagged test files in every shard", layout.untagged)
+	}
+	batches, err := planBatches(names, shard, count, 8*j.workers, weights)
 	if err != nil {
 		return err
 	}
@@ -395,7 +518,7 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 		}
 		planned += ")"
 	}
-	j.printf("%s: %s runs %d tests%s in %d batches on %d workers (built in %.0fs)\n", label, pkg, total, planned, len(batches), j.workers, time.Since(started).Seconds())
+	j.printf("%s: %s runs %d tests%s in %d batches on %d workers (built in %.0fs%s)\n", label, pkg, total, planned, len(batches), j.workers, time.Since(started).Seconds(), files)
 	retries := make([]*retryBatch, len(batches))
 	errs := make([]error, len(batches))
 	indices := make(chan int)

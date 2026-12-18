@@ -281,16 +281,53 @@ and a pull request that leaves macOS out runs at most 12.
 `go run ./scripts/ci-test --check-workflow .github/workflows/ci.yml` checks that
 each target covers every group exactly once.
 
+## Indexer file shards
+
+Compiling `internal/indexer` together with all of its in-package tests peaks
+at about 5.6 GB in one compiler process, which swaps on the 7 GB macOS
+runners. Its test files are therefore split between the two shards, and each
+shard compiles only its own half, which peaks at about 4.4 GB. A file for
+shard k starts with:
+
+```go
+//go:build !gortex_indexer_sharded || gortex_indexer_shard<k>
+```
+
+The `indexer:<k>/2` job builds with
+`-tags gortex_indexer_sharded,gortex_indexer_shard<k>`: the package, every
+untagged test file and the files tagged for shard k. It runs every test in that
+binary, except that shard 2 skips the tests defined in untagged files, which
+shard 1 runs. A build without the tags, such as a plain
+`go test ./internal/indexer` or the macOS `indexer-race` job, still compiles
+and runs every test. The job log line ends with `file shard, N untagged test
+files in every shard`. Files tagged for a shard outside the partition count,
+or a shard without files, fail the job before it builds.
+
+- A new test file in `internal/indexer` works untagged: it compiles into both
+  shards and its tests run in shard 1. Tag it for one shard to keep the shards
+  lean.
+- A declaration that another test file uses must live in an untagged file,
+  normally `<base>_shared_test.go` next to `<base>_test.go`. The same holds for
+  `init`, `TestMain` and package variables initialized by a call, which both
+  shards need. Otherwise the other shard's build fails with `undefined: <name>`.
+  Check both shards with
+  `go vet -tags gortex_indexer_sharded,gortex_indexer_shard<k> ./internal/indexer`.
+- Files with their own build constraint (`linux`, `windows`, `race`,
+  `performance` and so on) or a GOOS/GOARCH file name suffix stay untagged.
+
+The files were assigned greedily by the duration table below. Packages
+without file shards split their tests by name instead.
+
 ## Shard balance
 
-Both indexer shards plan the same split by measured time, not by test count.
+Shards split by name plan the same split by measured time, not by test count.
 `internal/citest/durations.json` holds each indexer test's measured seconds
 (the median of the CI observations the table was made from). The runner deals
 the tests longest first, each to the shard with the least time so far, then
 splits each shard into batches the same way and hands the longest batch out
 first. The split uses whole milliseconds and the same checked-in table on
 every OS, so on each target the two shards run every compiled test exactly
-once. A test the table does not know, such as one added since the table was
+once. The indexer's file shards use the table only for their batches. A test the table does not know, such as one added since the table was
 made, weighs the table's mean for its package. Packages the table does not
 cover (`mcp`, `store`) keep batches of equal test count. Each job log prints
 the shard's planned time: `runs N tests (Ss by the duration table)`.
