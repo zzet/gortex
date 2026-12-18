@@ -85,3 +85,37 @@ func TestMatch_RepoNamedLikeTestDirKeepsOrphans(t *testing.T) {
 		t.Fatalf("expected the provider to stay an orphan, got %+v", res.OrphanProviders)
 	}
 }
+
+// Fixture paths like bench/fixtures/ and __fixtures__/ match no test-file
+// convention, so the is_test stamp the indexer puts on their contracts is what
+// keeps them out of the orphan reports.
+func TestMatch_StampedFixtureContractsAreNotOrphans(t *testing.T) {
+	reg := NewRegistry()
+	for _, c := range []Contract{
+		{
+			ID: "http::GET::/bench/users", Role: RoleProvider, FilePath: "bench/fixtures/go-http/server.go",
+			Meta: map[string]any{"is_test": true, "test_source": "bench_fixtures"},
+		},
+		{
+			ID: "http::GET::/fixture/orders", Role: RoleConsumer, FilePath: "web/src/__fixtures__/orders.ts",
+			Meta: map[string]any{"is_test": true, "test_source": "js_fixtures"},
+		},
+		{ID: "http::GET::/unused", Role: RoleProvider, FilePath: "api/server.go"},
+	} {
+		c.Type = ContractHTTP
+		reg.Add(c)
+	}
+
+	res := Match(reg)
+	if len(res.OrphanProviders) != 1 || res.OrphanProviders[0].ID != "http::GET::/unused" {
+		t.Errorf("expected only the production provider as orphan, got %+v", res.OrphanProviders)
+	}
+	if len(res.OrphanConsumers) != 0 {
+		t.Errorf("expected no orphan consumers, got %+v", res.OrphanConsumers)
+	}
+
+	issues := Validate(reg, nil)
+	if len(issues) != 1 || issues[0].ContractID != "http::GET::/unused" {
+		t.Errorf("expected Validate to report only the production orphan, got %+v", issues)
+	}
+}

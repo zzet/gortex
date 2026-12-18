@@ -183,12 +183,16 @@ func Match(reg *Registry) MatchResult {
 }
 
 // isTestContract reports whether a contract is declared in a test file or under
-// testdata/, e.g. a route on an httptest mux that fakes a third-party API. Such
-// contracts still pair and appear in Registry listings (`contracts list`), but
-// test code serves and sends no real traffic, so they are omitted from orphan
-// reports. The repo prefix is dropped first: a repository named `spec` is not
-// test code.
+// testdata/, e.g. a route on an httptest mux that fakes a third-party API, or
+// comes from a fixture the indexer stamped is_test (bench/fixtures/,
+// __fixtures__/). Such contracts still pair and appear in Registry listings
+// (`contracts list`), but test code serves and sends no real traffic, so they
+// are omitted from orphan reports. The repo prefix is dropped first: a
+// repository named `spec` is not test code.
 func isTestContract(c Contract) bool {
+	if isTest, _ := c.Meta["is_test"].(bool); isTest {
+		return true
+	}
 	path := strings.ReplaceAll(c.FilePath, `\`, "/")
 	if c.RepoPrefix != "" {
 		path = strings.TrimPrefix(path, c.RepoPrefix+"/")
