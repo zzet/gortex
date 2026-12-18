@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -74,8 +75,21 @@ func TestRunnerBatchRerunsOnlyTheFailedTestsEachAlone(t *testing.T) {
 		if err != nil || retry == nil {
 			t.Fatalf("missing retry: %v", err)
 		}
-		if err := j.rerunBatches("indexer:1/1", "fixture.test", ".", []*retryBatch{retry}); err != nil {
+		if err := j.rerunBatches("indexer:1/1", "example.org/m/indexer", "fixture.test", ".", []*retryBatch{retry}); err != nil {
 			t.Fatal(err)
+		}
+		if len(j.retries) != 2 {
+			t.Fatalf("expected one retry per failed test: %+v", j.retries)
+		}
+		for i, name := range []string{"TestB", "TestD"} {
+			a := j.retries[i]
+			want := "fail"
+			if len(tc.flaky) != 0 && strings.Contains(tc.flaky[0], name) {
+				want = "pass"
+			}
+			if !a.started || a.scope != "test" || a.pkg != "example.org/m/indexer" || a.target != name || a.outcome != want {
+				t.Fatalf("retry for %s: %+v, want %s", name, a, want)
+			}
 		}
 		patterns := runPatterns(t, *calls)
 		for i, want := range [][]string{names, {"TestB"}, {"TestD"}} {
@@ -122,8 +136,11 @@ func TestRunnerManyFailuresRerunTheWholeBatchOnce(t *testing.T) {
 	if err != nil || retry == nil {
 		t.Fatalf("missing retry: %v", err)
 	}
-	if err := j.rerunBatches("indexer:1/1", "fixture.test", ".", []*retryBatch{retry}); err != nil {
+	if err := j.rerunBatches("indexer:1/1", "example.org/m/indexer", "fixture.test", ".", []*retryBatch{retry}); err != nil {
 		t.Fatal(err)
+	}
+	if len(j.retries) != 1 || j.retries[0].scope != "batch" || j.retries[0].target != "b" || j.retries[0].outcome != "pass" {
+		t.Fatalf("whole batch must cost one process, not one per failed name: %+v", j.retries)
 	}
 	patterns := runPatterns(t, *calls)
 	if len(patterns) != 2 {
@@ -147,7 +164,7 @@ func TestRunnerUnattributedBatchFailureRerunsWholeBatch(t *testing.T) {
 		if err != nil || retry == nil {
 			t.Fatalf("missing retry: %v", err)
 		}
-		if err := j.rerunBatches("indexer:1/1", "fixture.test", ".", []*retryBatch{retry}); err != nil {
+		if err := j.rerunBatches("indexer:1/1", "example.org/m/indexer", "fixture.test", ".", []*retryBatch{retry}); err != nil {
 			t.Fatal(err)
 		}
 		if len(j.failures) != 0 || len(j.flaky) != 1 || j.flaky[0].Output != initial.output {
@@ -170,7 +187,7 @@ func TestRunnerBatchRetryFailureMissingResultOrContradictionFails(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := j.rerunBatches("indexer:1/1", "fixture.test", ".", []*retryBatch{retry}); err != nil {
+		if err := j.rerunBatches("indexer:1/1", "example.org/m/indexer", "fixture.test", ".", []*retryBatch{retry}); err != nil {
 			t.Fatal(err)
 		}
 		if len(j.failures) == 0 || len(j.flaky) != 0 {
@@ -183,7 +200,7 @@ func TestRunnerHardBatchFailuresNeverRetryEvenExitZero(t *testing.T) {
 		for _, code := range []int{0, 2} {
 			j, _ := fakeJob(t, []processResult{{code, report + "\n--- FAIL: TestB (0.2s)\n--- PASS: TestA (0.1s)\n"}})
 			retry, err := j.runBatch("indexer:1/1", "fixture.test", ".", []string{"TestA", "TestB"}, 0, "b")
-			if err != nil || retry != nil || len(j.failures) == 0 || len(j.flaky) > 0 {
+			if err != nil || retry != nil || len(j.failures) == 0 || len(j.flaky) > 0 || len(j.retries) != 0 {
 				t.Fatalf("hard failure retried or passed: %v", err)
 			}
 		}
@@ -577,6 +594,105 @@ func TestRunnerWorkflowRowsSupportDynamicAndLegacyLayouts(t *testing.T) {
 	}
 }
 
+func TestRunnerRerunSummaryCountsProcessTimeNotTestEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var packages []string
+		var first []map[string]any
+		var reruns []processResult
+		for i := 1; i <= 11; i++ {
+			pkg := fmt.Sprintf("example.org/p%d", i)
+			packages = append(packages, pkg)
+			for _, name := range []string{"TestA", "TestB", ""} {
+				first = append(first, map[string]any{"Package": pkg, "Action": "fail", "Test": name})
+			}
+			reruns = append(reruns, jsonRun(t, 0,
+				map[string]any{"Package": pkg, "Action": "pass", "Test": "TestA", "Elapsed": 99},
+				map[string]any{"Package": pkg, "Action": "pass", "Test": "TestB", "Elapsed": 99},
+				map[string]any{"Package": pkg, "Action": "pass", "Elapsed": 99}))
+		}
+		j, calls := fakeJob(t, append([]processResult{jsonRun(t, 1, first...)}, reruns...))
+		j.partition = "rest-cli-bench"
+		j.deadline = time.Now().Add(100 * time.Second)
+		run := j.runOverride
+		j.runOverride = func(args []string, slot int, tag, dir string) (processResult, error) {
+			// First pass takes 10s; the eleven package reruns take 1s through 11s.
+			seconds := len(*calls)
+			if seconds == 0 {
+				seconds = 10
+			}
+			time.Sleep(time.Duration(seconds) * time.Second)
+			return run(args, slot, tag, dir)
+		}
+		var log bytes.Buffer
+		j.stdout = &log
+		path := filepath.Join(t.TempDir(), "summary")
+		j.env = withEnv(j.env, map[string]string{"GITHUB_STEP_SUMMARY": path})
+		if err := j.runRest(packages); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.report(); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		summary := string(data)
+		if !strings.Contains(summary, "Isolated reruns (rest-cli-bench): 66.000s, processes: 11, not started: 0") ||
+			!strings.Contains(summary, "| 11.000 | 24.000 | package | `example.org/p11` | `rerun-10-p11` | pass |\n| 10.000 |") ||
+			strings.Count(summary, "| package | `") != 10 || strings.Contains(summary, "rerun-0-p1") || !strings.Contains(log.String(), "rerun-0-p1: pass") {
+			t.Fatalf("incorrect process totals, budget or ranking:\n%s\n%s", summary, &log)
+		}
+	})
+}
+
+func TestRunnerRerunBlockedBeforeLaunchCostsNothing(t *testing.T) {
+	for _, reason := range []string{"budget exhausted", "cancelled"} {
+		for _, scope := range []string{"test", "package"} {
+			t.Run(scope+"/"+reason, func(t *testing.T) {
+				first := processResult{1, "--- FAIL: TestA (1.0s)\n"}
+				if scope == "package" {
+					first = jsonRun(t, 1, map[string]any{"Action": "fail"})
+				}
+				j, _ := fakeJob(t, []processResult{first})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				j.ctx = ctx
+				run := j.runOverride
+				j.runOverride = func(args []string, slot int, tag, dir string) (processResult, error) {
+					if reason == "cancelled" {
+						cancel()
+					} else {
+						j.deadline = time.Now().Add(-time.Second)
+					}
+					return run(args, slot, tag, dir)
+				}
+				if scope == "package" {
+					if err := j.runRest([]string{"example.org/m/p"}); err == nil {
+						t.Fatal("package retry lost its budget or cancellation error")
+					}
+				} else {
+					retry, err := j.runBatch("mcp", "fixture.test", ".", []string{"TestA"}, 0, "b")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := j.rerunBatches("mcp", "example.org/m/p", "fixture.test", ".", []*retryBatch{retry}); err != nil || len(j.failures) != 1 || !strings.Contains(j.failures[0].Output, timeoutReport) {
+						t.Fatalf("lost hard failure: %v %+v", err, j.failures)
+					}
+				}
+				if len(j.retries) != 1 || j.retries[0].started || j.retries[0].elapsed != 0 || j.retries[0].outcome != reason || len(j.flaky) != 0 {
+					t.Fatalf("charged an unstarted retry: %+v", j.retries)
+				}
+				var summary strings.Builder
+				j.reportRetries(&summary)
+				if !strings.Contains(summary.String(), "0.000s, processes: 0, not started: 1") || !strings.Contains(summary.String(), reason) {
+					t.Fatalf("lost blocked retry: %s", summary.String())
+				}
+			})
+		}
+	}
+}
+
 func TestRunnerReportRetainsFirstFailureUnicodeAndSummary(t *testing.T) {
 	var out bytes.Buffer
 	summary := filepath.Join(t.TempDir(), "summary")
@@ -595,6 +711,9 @@ func TestRunnerReportRetainsFirstFailureUnicodeAndSummary(t *testing.T) {
 	data, err := os.ReadFile(summary)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "Isolated reruns") || bytes.Contains(data, []byte("Isolated reruns")) {
+		t.Fatal("empty rerun section in log or summary")
 	}
 	if !strings.Contains(string(data), "### Flaky") || !strings.Contains(string(data), "### Failed") || strings.Contains(string(data), "`group Test0`") || !strings.Contains(string(data), "`group Test20`") {
 		t.Fatal("summary lost failures/slowest20")

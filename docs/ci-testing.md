@@ -332,6 +332,20 @@ globals, environment or files) passes when it reruns alone, so it shows up as
 flaky rather than as a failure. Treat a recurring flaky title as a bug: its
 first-attempt output names the batch it failed in.
 
+The **Isolated reruns** section appears only when a partition attempts a
+retry, even if it cannot start. It shows the total number of rerun processes,
+elapsed time and the ten most expensive attempts. The job log lists every
+attempt. Each row identifies a single test, a whole batch by its
+original log tag, or a whole package by its rerun log tag. Time includes process
+startup and, for a package, any build work in `go test`. The budget left is
+measured when the process finishes. A cancelled process counts up to its exit;
+an attempt blocked before launch costs zero. Neither first attempts nor the
+individual test durations inside a rerun are added to the total.
+
+Use these costs to prioritize investigation. Passing alone does not establish
+whether the defect is in the test or the product. Reverting the reporting change
+leaves retry policy, deadlines and the CI result gate unchanged.
+
 The job log line `runs N tests (Xs by the duration table; M tests not in it)`
 says how many tests the table does not know yet; regenerate the table when M
 grows.
