@@ -118,5 +118,10 @@ func RunSelect(ctx context.Context, root string, args, env []string, stdout, std
 	if err != nil {
 		return err
 	}
-	return appendFile(envValue(env, "GITHUB_OUTPUT"), fmt.Sprintf("mode=%s\ndeep=%t\nhas_tests=%t\nempty_ok=%t\nmacos=%t\nmatrix=%s\n", m.Mode, m.Deep, len(m.Matrix.Include) > 0, m.EmptyOK, m.MacOS.Selected, matrix))
+	// Full-fallback reasons can contain arbitrary Git paths, including newlines.
+	reason, err := json.Marshal(m.Reason)
+	if err != nil {
+		return err
+	}
+	return appendFile(envValue(env, "GITHUB_OUTPUT"), fmt.Sprintf("mode=%s\ndeep=%t\nhas_tests=%t\nempty_ok=%t\nmacos=%t\nscope=%s\nreason_json=%s\nmatrix=%s\n", m.Mode, m.Deep, len(m.Matrix.Include) > 0, m.EmptyOK, m.MacOS.Selected, m.Scope, reason, matrix))
 }

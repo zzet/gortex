@@ -224,6 +224,7 @@ func TestConflictsPRs_DisjointPRsNoCluster(t *testing.T) {
 func TestConflictsPRs_ForgeUnavailable(t *testing.T) {
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GORTEX_USE_GH_AUTH", "")
 	t.Setenv("GH_ENTERPRISE_TOKEN", "")
 
 	srv, _, _ := conflictsTestServer(t)

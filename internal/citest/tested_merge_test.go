@@ -81,7 +81,7 @@ func TestSelectionUsesVerifiedTestedMergeBaseAndMergedDependencies(t *testing.T)
 	if err != nil || len(changes) != 1 || !slices.Equal(changes[0].Paths, []string{"leaf/value.go"}) {
 		t.Fatalf("PR-only change set = %v, %v", changes, err)
 	}
-	want := []string{"consumer", "helperconsumer", "indirect", "internal/indexer", "internal/mcp", "leaf", "mainconsumer", "platform", "raceconsumer", "testconsumer"}
+	want := []string{"consumer", "helperconsumer", "indirect", "internal/daemon", "internal/graph", "internal/indexer", "internal/mcp", "leaf", "mainconsumer", "platform", "raceconsumer", "testconsumer"}
 	for i := range want {
 		want[i] = "example.org/fixture/" + want[i]
 	}

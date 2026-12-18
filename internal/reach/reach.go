@@ -110,11 +110,9 @@ func TierNode(kind graph.NodeKind, via graph.EdgeKind) bool {
 	return true
 }
 
-// ReachableEdge returns true when an edge participates in the impact
-// graph. Mirrors AnalyzeImpact's filter exactly so the precomputed
-// sets and the live walk agree on membership. Exported so the
-// AnalyzeImpact live-walk path can share the same filter and tests
-// can assert filter parity across the two code paths.
+// ReachableEdge is shared by the live impact walk and the reach index.
+// Impact follows all symbol uses plus wiring such as imports and data flow.
+// Only declaration and membership edges stop the walk.
 func ReachableEdge(k graph.EdgeKind) bool {
 	return k != graph.EdgeDefines && k != graph.EdgeMemberOf
 }

@@ -221,6 +221,7 @@ func TestPostReviewComments(t *testing.T) {
 func TestNewGHClient_NoToken(t *testing.T) {
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GORTEX_USE_GH_AUTH", "")
 	_, err := newGHClient(context.Background(), ".")
 	if !errors.Is(err, ErrNotAuthenticated) {
 		t.Fatalf("err = %v, want ErrNotAuthenticated", err)
@@ -230,6 +231,7 @@ func TestNewGHClient_NoToken(t *testing.T) {
 func TestAvailable(t *testing.T) {
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GORTEX_USE_GH_AUTH", "")
 	if Available(context.Background()) {
 		t.Errorf("Available = true with no token")
 	}
@@ -317,20 +319,20 @@ func TestOwnerRepoFrom(t *testing.T) {
 func TestEnterpriseBase(t *testing.T) {
 	t.Setenv("GITHUB_API_URL", "")
 	t.Setenv("GH_HOST", "")
-	if got := enterpriseBase(); got != "" {
+	if got, _ := enterpriseBase(); got != "" {
 		t.Errorf("enterpriseBase with no env = %q, want empty", got)
 	}
 	t.Setenv("GITHUB_API_URL", "https://github.com/api/v3")
-	if got := enterpriseBase(); got != "" {
+	if got, _ := enterpriseBase(); got != "" {
 		t.Errorf("public github.com must not be enterprise: %q", got)
 	}
 	t.Setenv("GITHUB_API_URL", "https://ghe.corp.example/api/v3")
-	if got := enterpriseBase(); got != "https://ghe.corp.example/api/v3/" {
+	if got, _ := enterpriseBase(); got != "https://ghe.corp.example/api/v3/" {
 		t.Errorf("enterpriseBase = %q", got)
 	}
 	t.Setenv("GITHUB_API_URL", "")
 	t.Setenv("GH_HOST", "ghe.corp.example")
-	if got := enterpriseBase(); got != "https://ghe.corp.example/api/v3/" {
+	if got, _ := enterpriseBase(); got != "https://ghe.corp.example/api/v3/" {
 		t.Errorf("enterpriseBase from GH_HOST = %q", got)
 	}
 }
