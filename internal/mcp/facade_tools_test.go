@@ -109,12 +109,14 @@ func TestCompactToolsListIsStaticAndBudgeted(t *testing.T) {
 	require.NotNil(t, reply)
 	raw, err := json.Marshal(reply)
 	require.NoError(t, err)
-	t.Logf("compact tools/list: %d bytes", len(raw))
+	const ceiling = 15_000
+	headroom := ceiling - len(raw)
+	t.Logf("compact tools/list: headroom=%d bytes=%d  (ceiling %d)", headroom, len(raw), ceiling)
 	serialized := strings.ToLower(string(raw))
 	require.NotContains(t, serialized, "facade-v1")
 	require.NotContains(t, serialized, "facade")
-	require.LessOrEqual(t, len(raw), 15_000,
-		"facade-v1 tools/list is %d bytes; compact the facade schemas before raising the ceiling", len(raw))
+	require.LessOrEqual(t, len(raw), ceiling,
+		"facade-v1 tools/list is %d bytes, over the %d ceiling: headroom %d bytes; compact the facade schemas before raising the ceiling", len(raw), ceiling, headroom)
 
 	var parsed struct {
 		Result struct {

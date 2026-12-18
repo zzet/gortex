@@ -147,25 +147,32 @@ const agentPresetByteCeiling = 30400
 const localizationPresetByteCeiling = 22050
 
 // TestToolsListByteCeilings is the permanent measurement gate: it prints the
-// cold tools/list byte cost of every preset and asserts the agent preset
-// stays inside its ceiling while core and full shrink below their pre-diet
-// baselines.
+// cold tools/list byte headroom of every preset (the bytes it can still grow
+// by before this test fails) and asserts the agent preset stays inside its
+// ceiling while core and full shrink below their pre-diet baselines.
 func TestToolsListByteCeilings(t *testing.T) {
 	agentBytes, agentNames := serializeToolsList(t, "agent", "defer")
 	coreBytes, _ := serializeToolsList(t, "core", "defer")
 	fullBytes, _ := serializeToolsList(t, "full", "")
 	locBytes, locNames := serializeToolsList(t, "localization", "defer")
 
-	t.Logf("tools/list byte cost per preset (cold):")
-	t.Logf("  agent  mode=defer tools=%-3d bytes=%d  (ceiling %d)", len(agentNames), agentBytes, agentPresetByteCeiling)
-	t.Logf("  loc    mode=defer tools=%-3d bytes=%d  (ceiling %d)", len(locNames), locBytes, localizationPresetByteCeiling)
-	t.Logf("  core   mode=defer          bytes=%d  (baseline %d)", coreBytes, corePresetBaselineBytes)
-	t.Logf("  full                       bytes=%d  (baseline %d)", fullBytes, fullPresetBaselineBytes)
+	agentHeadroom := agentPresetByteCeiling - agentBytes
+	locHeadroom := localizationPresetByteCeiling - locBytes
+	// core and full must stay strictly below their baselines, so the last
+	// byte before the baseline is the largest size that passes.
+	coreHeadroom := corePresetBaselineBytes - 1 - coreBytes
+	fullHeadroom := fullPresetBaselineBytes - 1 - fullBytes
+
+	t.Logf("tools/list byte headroom per preset (cold):")
+	t.Logf("  agent  mode=defer tools=%-3d headroom=%-6d bytes=%d  (ceiling %d)", len(agentNames), agentHeadroom, agentBytes, agentPresetByteCeiling)
+	t.Logf("  loc    mode=defer tools=%-3d headroom=%-6d bytes=%d  (ceiling %d)", len(locNames), locHeadroom, locBytes, localizationPresetByteCeiling)
+	t.Logf("  core   mode=defer           headroom=%-6d bytes=%d  (below baseline %d)", coreHeadroom, coreBytes, corePresetBaselineBytes)
+	t.Logf("  full                        headroom=%-6d bytes=%d  (below baseline %d)", fullHeadroom, fullBytes, fullPresetBaselineBytes)
 
 	require.LessOrEqualf(t, agentBytes, agentPresetByteCeiling,
-		"agent preset cold tools/list is %d bytes, over the %d ceiling", agentBytes, agentPresetByteCeiling)
+		"agent preset cold tools/list is %d bytes, over the %d ceiling: headroom %d bytes", agentBytes, agentPresetByteCeiling, agentHeadroom)
 	require.LessOrEqualf(t, locBytes, localizationPresetByteCeiling,
-		"localization preset cold tools/list is %d bytes, over the %d ceiling", locBytes, localizationPresetByteCeiling)
+		"localization preset cold tools/list is %d bytes, over the %d ceiling: headroom %d bytes", locBytes, localizationPresetByteCeiling, locHeadroom)
 	require.Lessf(t, locBytes, agentBytes,
 		"localization (%d bytes) must stay leaner than the agent floor (%d bytes)", locBytes, agentBytes)
 
@@ -177,9 +184,9 @@ func TestToolsListByteCeilings(t *testing.T) {
 	require.True(t, locSet[LazyToolsSearchName], "tools_search must survive every preset")
 	require.False(t, locSet["edit_file"], "the localization surface is read-only")
 	require.Lessf(t, coreBytes, corePresetBaselineBytes,
-		"core preset must shrink below its pre-diet baseline (%d), got %d", corePresetBaselineBytes, coreBytes)
+		"core preset must shrink below its pre-diet baseline (%d), got %d: headroom %d bytes", corePresetBaselineBytes, coreBytes, coreHeadroom)
 	require.Lessf(t, fullBytes, fullPresetBaselineBytes,
-		"full preset must shrink below its pre-diet baseline (%d), got %d", fullPresetBaselineBytes, fullBytes)
+		"full preset must shrink below its pre-diet baseline (%d), got %d: headroom %d bytes", fullPresetBaselineBytes, fullBytes, fullHeadroom)
 
 	// The agent surface is well-formed: the discovery + introspection tools
 	// are always present, and a workhorse floor tool ships eagerly.
