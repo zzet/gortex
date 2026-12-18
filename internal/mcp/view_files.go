@@ -147,7 +147,9 @@ func (f *refViewFiles) open(ctx context.Context) (*source.GitTreeSource, error) 
 	}
 	if !f.opened {
 		f.opened = true
-		f.tree, f.openErr = source.NewGitTreeSource(gitcmd.WithClass(ctx, gitcmd.Interactive), f.repoDir, f.treeOID)
+		// Mount submodules exactly as the generation's builders did, so every
+		// path the view's graph names can be read back through it.
+		f.tree, f.openErr = source.NewGitTreeSource(gitcmd.WithClass(ctx, gitcmd.Interactive), f.repoDir, f.treeOID, source.WithSubmodules(f.repoDir))
 		if f.openErr != nil && errors.Is(f.openErr, source.ErrObjectMissing) {
 			f.withdrawLocked()
 			f.openErr = graphview.WrapViewError(graphview.CodeSourceObjectMissing,
