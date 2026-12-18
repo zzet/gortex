@@ -281,14 +281,35 @@ legitimate zero-package plan is explicit. It still gets builds, lint and runtime
 smoke checks unless its scope is `docs-only`. It cannot substitute for a failed
 plan.
 
-## Test build cache
+## Go caches
+
+In `ci.yml`, pull requests (including forks) and manual runs restore caches
+but never save them. A miss runs the same commands from scratch. Only pushes
+and scheduled runs on `main` can populate caches. Other workflows have their
+own policies.
+
+- `plan` saves a small `go-plan-` cache, separate from product builds. The
+  final `CI result` tool uses no cache.
+- `build-native` saves `go-build-` on Windows and macOS. `build-linux-static`
+  saves it on Linux, where lint, tagged builds and microbenchmarks also
+  restore it. Build tags share one archive; Go checks individual build inputs.
+- Both keys include OS, architecture, the running Go version and a hash of
+  `go.mod` and `go.sum`. Only a successful producer saves on a miss. The
+  linter's own cache uses its action's refresh interval and the same trusted
+  runs; the PR formatting pass does not manage a second cache.
+
+The race smoke and manual parser stress jobs read the Linux `go-test-`
+cache without refreshing it.
 
 Test jobs restore one Go build and module cache per OS. Only `main` saves it:
 the `mcp` job, which compiles the most test code on every OS, saves a new entry
 on the first push or nightly run of each day (key: OS, architecture, Go
 version, `go.sum` hash and UTC date). A run that was cancelled or never reached
 the test step does not save. Pull requests restore it and never save their own,
-so PR entries cannot evict `main`'s cache.
+so these jobs do not compete with `main` for cache space.
+
+If cold builds regress, revert the affected cache steps in `ci.yml` and
+their policy check. A full test selection does not change cache behavior.
 
 ## Test partitions
 
