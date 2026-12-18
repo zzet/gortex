@@ -2,11 +2,19 @@ package mcp
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/query"
 )
 
 // #2289: the typo matcher must not turn one scope selector into another. A
@@ -63,19 +71,49 @@ func TestRequestTargetsFileWithoutFileAllocatesNothing(t *testing.T) {
 }
 
 // #2289: allow_secrets serves withheld values verbatim, so batch_symbols turns
-// it on only for a JSON boolean, never for the string "true".
+// it on only for a JSON boolean, never for the string "true". An explicit null
+// counts as absent (clients send null for unset optional parameters), so it is
+// accepted and the value stays withheld.
 func TestBatchSymbolsAllowSecretsMustBeBoolean(t *testing.T) {
-	srv, _ := setupTestServer(t)
+	dir := t.TempDir()
+	const secret = "YamlSecretValue123"
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "config"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config", "app.yaml"), []byte("db:\n  password: "+secret+"\n  host: localhost\n"), 0o644))
+	g := graph.New()
+	idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+	t.Cleanup(idx.Close)
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
+	srv.RunAnalysis()
+
+	var ids []string
+	for _, n := range g.AllNodes() {
+		if strings.HasSuffix(filepath.ToSlash(n.FilePath), "config/app.yaml") {
+			ids = append(ids, n.ID)
+		}
+	}
+	require.NotEmpty(t, ids, "the yaml config is indexed")
+	call := func(value any) *mcplib.CallToolResult {
+		return callTool(t, srv, "batch_symbols", map[string]any{
+			"ids": strings.Join(ids, ","), "include_source": true, "allow_secrets": value,
+		})
+	}
 
 	for _, value := range []any{"true", 1, "yes"} {
-		res := callTool(t, srv, "batch_symbols", map[string]any{"ids": "main.go::main", "allow_secrets": value})
+		res := call(value)
 		require.True(t, res.IsError, "allow_secrets %#v must be refused", value)
 		require.Contains(t, guardResultText(res), "allow_secrets must be a boolean")
 	}
-	for _, value := range []any{true, false} {
-		res := callTool(t, srv, "batch_symbols", map[string]any{"ids": "main.go::main", "allow_secrets": value})
-		require.False(t, res.IsError, "allow_secrets %v is a boolean: %s", value, guardResultText(res))
+	for _, value := range []any{nil, false} {
+		res := call(value)
+		require.False(t, res.IsError, "allow_secrets %v is accepted: %s", value, guardResultText(res))
+		require.NotContains(t, guardResultText(res), secret, "allow_secrets %v keeps the value withheld", value)
 	}
+	res := call(true)
+	require.False(t, res.IsError, guardResultText(res))
+	require.Contains(t, guardResultText(res), secret, "allow_secrets true serves the value")
 }
 
 // #2289: trace.graph lowers to graph_query without running graph_query's

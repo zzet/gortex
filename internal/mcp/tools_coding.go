@@ -1297,7 +1297,9 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError("ids is required"), nil
 	}
 	// allow_secrets serves withheld values verbatim, so only a JSON boolean
-	// turns it on: GetBool would also take the string "true" (#2289).
+	// turns it on: GetBool would also take the string "true" (#2289). An
+	// explicit null counts as absent, because clients send null for unset
+	// optional parameters, and it never turns secrets on.
 	allowSecrets := false
 	if raw, present := req.GetArguments()["allow_secrets"]; present && raw != nil {
 		value, isBool := raw.(bool)
