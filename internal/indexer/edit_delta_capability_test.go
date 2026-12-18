@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -13,9 +15,6 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 )
-
-// Legacy file repair is a write on the composed delta, never a base-store fallback.
-var _ graph.FileIdentityBatchEvicter = (*graph.DeltaWriter)(nil)
 
 // The DeltaWriter capability checklist.
 //

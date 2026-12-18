@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -36,10 +38,6 @@ func TestContractJournalLogsBeginAndAcceptBrackets(t *testing.T) {
 	require.Equal(t, []any{"fixture/value.go"}, begin[0].ContextMap()["paths"])
 	require.Equal(t, []any{"fixture/value.go"}, accept[0].ContextMap()["paths"])
 	require.True(t, begin[0].Time.Compare(accept[0].Time) <= 0)
-}
-
-func contractCounter(key string) int64 {
-	return viewmetrics.Default().Snapshot().Counters[key]
 }
 
 // TestContractAnalysisCountsRequestsAndJobs pins the job and request series

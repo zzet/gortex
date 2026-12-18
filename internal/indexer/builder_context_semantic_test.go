@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -527,17 +529,6 @@ func TestSameNameCallsOnOneLineKeepAnAmbiguousProviderBinding(t *testing.T) {
 			}
 		})
 	}
-}
-
-// builderCallTargets maps each target from's calls reach to the call's origin.
-func builderCallTargets(reader graph.Reader, from string) map[string]string {
-	out := map[string]string{}
-	for _, e := range reader.GetOutEdges(from) {
-		if e.Kind == graph.EdgeCalls {
-			out[e.To] = e.Origin
-		}
-	}
-	return out
 }
 
 // builderUseRunCalls maps the receiver type of each Run method Use calls to

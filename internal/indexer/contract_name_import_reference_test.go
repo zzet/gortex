@@ -1,7 +1,8 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
-	"context"
 	"fmt"
 	"testing"
 
@@ -10,32 +11,6 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
-// The selected production visitor is synchronous/read-only. This observer
-// reads private scratch to witness page boundaries; it never reenters evidence
-// or writes derived rows during a visit. Those rows arise between lookups.
-type namePageObservedReader struct {
-	graph.Reader
-	before func(int, *graph.Node)
-	finish func()
-}
-
-func (r *namePageObservedReader) VisitNodesByNameContext(ctx context.Context, name string, yield func(*graph.Node) bool) error {
-	return r.VisitNodesByNamesContext(ctx, []string{name}, yield)
-}
-func (r *namePageObservedReader) VisitNodesByNamesContext(ctx context.Context, names []string, yield func(*graph.Node) bool) error {
-	ordinal := 0
-	err := graph.VisitNodesByNamesContext(ctx, r.Reader, names, func(n *graph.Node) bool {
-		ordinal++
-		if r.before != nil {
-			r.before(ordinal, n)
-		}
-		return yield(n)
-	})
-	if r.finish != nil {
-		r.finish()
-	}
-	return err
-}
 func TestContractNameImportPagesPreserveSelectedRows(t *testing.T) {
 	s := newFTSStore(t)
 	require.NoError(t, s.AddBatchChecked([]*graph.Node{{ID: "a/old.go::Match", Name: "Match", Kind: graph.KindFunction, FilePath: "a/old.go", RepoPrefix: "a"}, {ID: "outside/f.go::Match", Name: "Match", Kind: graph.KindFunction, FilePath: "outside/f.go", RepoPrefix: "outside"}}, nil))

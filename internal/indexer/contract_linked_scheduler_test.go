@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -11,19 +13,6 @@ import (
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
-
-func linkedSchedulerInputs(repos []string, key string) *graphview.SelectedContractInputs {
-	inputs := schedulerInputs(repos, key)
-	inputs.State.CheckoutID = "wt"
-	return inputs
-}
-
-func scheduleLinkedProbe(t *testing.T, p *schedulerProbe, key string, source *ContractCaptureSource) ContractScheduleResult {
-	t.Helper()
-	result, err := p.c.Schedule(t.Context(), ContractScheduleRequest{Actor: NewContractActor("wt", []string{"r"}), Key: graph.ContractAttachmentKey{RepoPrefix: "r", CheckoutID: "wt"}, Inputs: linkedSchedulerInputs([]string{"r"}, key), Source: source})
-	require.NoError(t, err)
-	return result
-}
 
 func TestContractSchedulerLinkedContinuationReacquiresWithoutRetainingSource(t *testing.T) {
 	p := newSchedulerProbe(t, nil)
