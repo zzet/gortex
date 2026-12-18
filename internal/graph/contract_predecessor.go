@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 )
 
 // ErrContractPredecessorRetired is reserved for known historical attachment or
@@ -121,6 +122,18 @@ func ComposeContractInputStateWithPrevious(repo, checkout string, witnesses []Co
 		return ContractInputState{}, err
 	}
 	return ComposeContractInputState(repo, checkout, previous)
+}
+
+// ContractCohortPersistKey names one actor's persisted published cohort: its
+// checkout plus the canonical sorted, deduplicated repository set. The key is
+// deterministic across restarts so a reopened daemon can find the cohort a
+// previous process published. indexer.ContractActor builds identity with the
+// same canonicalization; keep the two in lockstep.
+func ContractCohortPersistKey(checkout string, repos []string) string {
+	sorted := slices.Clone(repos)
+	sort.Strings(sorted)
+	sorted = slices.Compact(sorted)
+	return checkout + "\x00" + strings.Join(sorted, "\x00")
 }
 
 // ValidateSingleMovedContractWitnesses requires the exact physical ancestry.
