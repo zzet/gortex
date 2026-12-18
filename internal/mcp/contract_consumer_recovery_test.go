@@ -214,6 +214,42 @@ func TestContractPersistedCohortServesRestartAndMultiMove(t *testing.T) {
 	}
 }
 
+func TestContractRestartMissingCohortRefusesMultiMove(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store.sqlite")
+	repos := []string{"b", "repo"}
+	key := graph.ContractCohortPersistKey("", repos)
+	original, closeOriginal := persistentConsumerFixture(t, path)
+	original.publish(t, nil, "", "/published")
+	proof := persistConsumerCohort(t, original)
+
+	// Simulate stopping before the queued save commits. Remove only the
+	// discovery row: the published attachments must survive the restart.
+	row, err := original.store.LatestContractPublishedCohortContext(ctx, key)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	require.NoError(t, original.store.DeleteContractPublishedCohortIfUnchangedContext(ctx, row))
+	closeOriginal()
+
+	f, _ := persistentConsumerFixture(t, path)
+	absentRecoveryRuntime(t, f)
+	row, err = f.store.LatestContractPublishedCohortContext(ctx, key)
+	require.NoError(t, err)
+	require.Nil(t, row)
+	for _, target := range proof.Targets {
+		header, err := f.store.GetContractAttachmentContext(ctx, target.Key)
+		require.NoError(t, err)
+		require.NotNil(t, header)
+		require.Equal(t, target.PayloadGeneration, header.PayloadGeneration)
+	}
+	moveConsumerInput(t, f, "repo-new")
+	moveCompanionInput(t, f, "b-new")
+	binding, recovered, err := f.srv.openContractPredecessorBinding(ctx, nil, "", repos, indexer.NewContractActor("", repos))
+	require.ErrorIs(t, err, graph.ErrContractProjectionIncomplete)
+	require.Nil(t, binding)
+	require.Nil(t, recovered)
+}
+
 // An overlay-selected cohort carries a not-found witness for the companion's
 // overlay layer (Found=false, Accepted=false). While that absence is unchanged
 // the slot is provenance, not a move: the persisted cohort must still serve.
