@@ -639,27 +639,37 @@ func (s *Server) requestTargetsFile(req *mcp.CallToolRequest) bool {
 	if !ok {
 		return false
 	}
-	honoured := func(key string) bool { return true }
-	if !isFacadeToolName(req.Params.Name) {
-		// An unknown schema keeps every key: honouring file only makes the
-		// call stricter.
-		if declared := s.toolParamNames(req.Params.Name); declared != nil {
-			honoured = declared.declares
-		}
+	// The usual request carries no file at all, so presence is checked first
+	// and the schema is consulted only for a key that is actually there.
+	legacy := !isFacadeToolName(req.Params.Name)
+	honoured := func(key string) bool {
+		return !legacy || s.toolHonoursKey(req.Params.Name, key)
 	}
 	if _, present := args["file"]; present && honoured("file") {
 		return true
 	}
 	for _, container := range []string{"target", "to", "source", "context"} {
-		if !honoured(container) {
-			continue
-		}
 		fields, _ := args[container].(map[string]any)
-		if _, present := fields["file"]; present {
+		if _, present := fields["file"]; present && honoured(container) {
 			return true
 		}
 	}
 	return false
+}
+
+// toolHonoursKey reports whether the named tool's schema declares key, looking
+// up that one property. An unknown or empty schema honours every key: acting
+// on file only makes a call stricter.
+func (s *Server) toolHonoursKey(tool, key string) bool {
+	if s == nil || s.mcpServer == nil {
+		return true
+	}
+	st := s.mcpServer.GetTool(tool)
+	if st == nil || len(st.Tool.InputSchema.Properties) == 0 {
+		return true
+	}
+	_, declared := st.Tool.InputSchema.Properties[key]
+	return declared
 }
 
 // resolveRequestView decides what this request reads through.

@@ -47,6 +47,21 @@ func TestRequestTargetsFileHonoursOnlyDeclaredKeys(t *testing.T) {
 		"a facade selector still targets a file")
 }
 
+// The middleware runs on every call, and most requests carry no file: that
+// path must not look up the tool's schema, so it allocates nothing.
+func TestRequestTargetsFileWithoutFileAllocatesNothing(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	req := mcplib.CallToolRequest{}
+	req.Params.Name = "search_symbols"
+	req.Params.Arguments = map[string]any{"query": "helper", "limit": 5}
+	allocs := testing.AllocsPerRun(100, func() {
+		if srv.requestTargetsFile(&req) {
+			t.Fatal("a request without file targets no file")
+		}
+	})
+	require.Zero(t, allocs)
+}
+
 // #2289: allow_secrets serves withheld values verbatim, so batch_symbols turns
 // it on only for a JSON boolean, never for the string "true".
 func TestBatchSymbolsAllowSecretsMustBeBoolean(t *testing.T) {
