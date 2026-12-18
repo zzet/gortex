@@ -48,13 +48,19 @@ const NameOnlyCandidateCap = 200
 const nameOnlyRepoNarrowMax = 4
 
 // NameOnlyCandidates is the result of a name-only lookup: the total
-// number of unbound call sites naming the symbol, and up to
-// NameOnlyCandidateCap of them projected as edges pointing at the symbol.
+// number of scoped unbound call sites naming the symbol, the count of rows
+// eligible for explicit expansion after row predicates (Matched), and up to
+// NameOnlyCandidateCap projected edges/nodes. Both counts stay exact past the
+// row cap.
 type NameOnlyCandidates struct {
-	Total     int
-	Truncated bool // candidate row cap cut eligible rows; Total stays exact
+	Total     int // Scoped candidates before usage-row predicates.
+	Matched   int // Eligible expansion rows before the projection cap.
+	Truncated bool
 	Edges     []*graph.Edge
 	Nodes     []*graph.Node
+
+	matchedFilePaths []string
+	matchedTestRefs  int
 }
 
 // NameOnlyOptions controls a name-only candidate lookup. IncludeRows=false is
@@ -116,6 +122,7 @@ func (e *Engine) FindNameOnlyCandidatesWithOptions(node *graph.Node, bound []*gr
 			seen[key] = struct{}{}
 			if !needSource {
 				out.Total++
+				out.Matched++
 				continue
 			}
 			candidates = append(candidates, edge)
@@ -146,6 +153,7 @@ func (e *Engine) FindNameOnlyCandidatesWithOptions(node *graph.Node, bound []*gr
 	var nodes map[string]*graph.Node
 	if no.IncludeRows {
 		nodes = make(map[string]*graph.Node, len(fromIDs))
+		out.matchedFilePaths = make([]string, 0, len(candidates))
 	}
 	for _, edge := range candidates {
 		from := fromByID[edge.From]
@@ -157,10 +165,16 @@ func (e *Engine) FindNameOnlyCandidatesWithOptions(node *graph.Node, bound []*gr
 		}
 		out.Total++
 		if !no.IncludeRows {
+			out.Matched++
 			continue
 		}
 		if no.Match != nil && !no.Match(edge, from) {
 			continue
+		}
+		out.Matched++
+		out.matchedFilePaths = append(out.matchedFilePaths, usageEdgeFile(edge, from))
+		if e.isTestSource(from) {
+			out.matchedTestRefs++
 		}
 		if len(out.Edges) >= NameOnlyCandidateCap {
 			out.Truncated = true
@@ -222,8 +236,12 @@ func (sg *SubGraph) AttachNameOnlyCandidates(c NameOnlyCandidates, include bool)
 		return
 	}
 	sg.AddNameOnlyCandidateRows(c)
+	extra := c.Matched - len(c.Edges)
+	if extra < 0 {
+		extra = 0
+	}
 	sg.TotalNodes = len(sg.Nodes)
-	sg.TotalEdges = len(sg.Edges)
+	sg.TotalEdges = len(sg.Edges) + extra
 }
 
 // AddNameOnlyCandidateRows merges already-projected candidate rows and their
@@ -250,6 +268,56 @@ func (sg *SubGraph) AddNameOnlyCandidateRows(c NameOnlyCandidates) {
 		sg.Nodes = append(sg.Nodes, n)
 	}
 	sg.Edges = append(sg.Edges, c.Edges...)
+}
+
+func usageEdgeFile(e *graph.Edge, from *graph.Node) string {
+	if e != nil && e.FilePath != "" {
+		return e.FilePath
+	}
+	if from != nil && from.FilePath != "" {
+		return from.FilePath
+	}
+	return "(unknown)"
+}
+
+// UsageSummaryWithNameOnlyCandidates computes the completeness rollup over
+// the selected bound rows plus every eligible matched candidate, including
+// candidates omitted by the projection cap. Bound rows are the non-NameOnly
+// edges in sg; candidates are accounted from c.Matched and its aggregated
+// file/test metadata.
+func UsageSummaryWithNameOnlyCandidates(sg *SubGraph, g graph.NodeGetter, c NameOnlyCandidates) *UsageSummary {
+	if sg == nil {
+		return nil
+	}
+	nodeByID := make(map[string]*graph.Node, len(sg.Nodes))
+	for _, n := range sg.Nodes {
+		if n != nil {
+			nodeByID[n.ID] = n
+		}
+	}
+	files := make(map[string]struct{}, len(sg.Edges)+len(c.matchedFilePaths))
+	refs := 0
+	testRefs := 0
+	for _, e := range sg.Edges {
+		if e == nil || e.NameOnly {
+			continue
+		}
+		refs++
+		from := nodeByID[e.From]
+		files[usageEdgeFile(e, from)] = struct{}{}
+		if graph.NodeIsTest(g, from) {
+			testRefs++
+		}
+	}
+	refs += c.Matched
+	for _, file := range c.matchedFilePaths {
+		files[file] = struct{}{}
+	}
+	testRefs += c.matchedTestRefs
+	if refs == 0 {
+		return nil
+	}
+	return &UsageSummary{NRefs: refs, NFiles: len(files), NTestRefs: testRefs}
 }
 
 // projectNameOnlyEdge copies edge with its target rewritten to targetID

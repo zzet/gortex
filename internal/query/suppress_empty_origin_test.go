@@ -8,14 +8,15 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// An unstamped zero-confidence call is name-only evidence (EffectiveOrigin
-// backfills to text_matched), not an implicit resolver-verified binding. A
-// confirmed caller therefore hides it and counts it in BOTH the total hidden
-// counter and the text-only subset.
-func TestAdaptiveSelection_UnstampedZeroConfidenceIsTextEvidence(t *testing.T) {
+// An unstamped zero-confidence call is indistinguishable from the archived
+// false Planner.Validate edge and from a genuine legacy binding: keep it,
+// sort it last, and never count it as a known name match. Only the explicit
+// text_matched row is suppressed beside confirmed evidence.
+func TestAdaptiveSelection_UnstampedZeroConfidenceIsIndeterminate(t *testing.T) {
 	unstamped := &graph.Edge{From: "c.go::legacy", To: "b.go::Target", Kind: graph.EdgeCalls}
 	require.Equal(t, graph.OriginTextMatched, unstamped.EffectiveOrigin(),
 		"precondition: a zero-confidence call edge displays as text_matched")
+	require.True(t, unstamped.IsIndeterminateUsageEvidence())
 
 	sg := suppressSubGraph(
 		&graph.Edge{From: "a.go::strong", To: "b.go::Target", Kind: graph.EdgeCalls, Origin: graph.OriginLSPResolved},
@@ -24,33 +25,49 @@ func TestAdaptiveSelection_UnstampedZeroConfidenceIsTextEvidence(t *testing.T) {
 	)
 	sg.SuppressRedundantTextMatches()
 
-	require.Len(t, sg.Edges, 1)
-	require.Equal(t, "a.go::strong", sg.Edges[0].From)
-	assert.Equal(t, 2, sg.HeuristicSuppressed)
-	assert.Equal(t, 2, sg.TextMatchedSuppressed)
+	require.Len(t, sg.Edges, 2)
+	assert.Equal(t, "a.go::strong", sg.Edges[0].From)
+	assert.Equal(t, "c.go::legacy", sg.Edges[1].From)
+	assert.Empty(t, unstamped.Origin, "selection must not mutate the borrowed edge")
+	assert.Equal(t, 1, sg.HeuristicSuppressed)
+	assert.Equal(t, 1, sg.TextMatchedSuppressed)
+
+	SortEdgesForPage(sg.Edges)
+	assert.Equal(t, []string{"a.go::strong", "c.go::legacy"},
+		[]string{sg.Edges[0].From, sg.Edges[1].From},
+		"indeterminate legacy bindings sort last")
+
+	expanded := suppressSubGraph(
+		&graph.Edge{From: "a.go::strong", To: "b.go::Target", Kind: graph.EdgeCalls, Origin: graph.OriginLSPResolved},
+		&graph.Edge{From: "c.go::legacy", To: "b.go::Target", Kind: graph.EdgeCalls},
+		&graph.Edge{From: "d.go::noise", To: "b.go::Target", Kind: graph.EdgeCalls, Origin: graph.OriginTextMatched},
+	)
+	expanded.ApplyUsageSelection(graph.OriginTextMatched)
+	assert.Len(t, expanded.Edges, 3, "explicit text_matched reaches effective text rows, including indeterminate ones")
+	assert.Zero(t, expanded.HeuristicSuppressed)
 }
 
-// Inferred-only evidence keeps the inferred rows and withholds the weaker
-// name-only rows; the hidden count is total, while text_matched_suppressed is
-// its normalized text-only subset.
-func TestAdaptiveSelection_InferredOnlyHidesText(t *testing.T) {
+// Inferred-only evidence keeps inferred and indeterminate rows and hides only
+// known name-only rows.
+func TestAdaptiveSelection_InferredOnlyHidesKnownText(t *testing.T) {
 	sg := suppressSubGraph(
 		&graph.Edge{From: "a.go::inferred", To: "b.go::Target", Kind: graph.EdgeCalls, Origin: graph.OriginASTInferred},
 		&graph.Edge{From: "b.go::text1", To: "b.go::Target", Kind: graph.EdgeCalls, Origin: graph.OriginTextMatched},
-		&graph.Edge{From: "c.go::text2", To: "b.go::Target", Kind: graph.EdgeCalls},
+		&graph.Edge{From: "c.go::legacy", To: "b.go::Target", Kind: graph.EdgeCalls},
 	)
 	sg.SuppressRedundantTextMatches()
 
-	require.Len(t, sg.Edges, 1)
+	require.Len(t, sg.Edges, 2)
 	assert.Equal(t, "a.go::inferred", sg.Edges[0].From)
-	assert.Equal(t, 2, sg.HeuristicSuppressed)
-	assert.Equal(t, 2, sg.TextMatchedSuppressed)
+	assert.Equal(t, "c.go::legacy", sg.Edges[1].From)
+	assert.Equal(t, 1, sg.HeuristicSuppressed)
+	assert.Equal(t, 1, sg.TextMatchedSuppressed)
 }
 
-// The mixed five-row contract from the plan: one LSP caller, one inferred
-// call, one explicit text match, one unstamped zero-confidence call and one
-// distinct placeholder (placeholder counting lives in the candidate path).
-// Default selection keeps the LSP row and withholds the three bound rows.
+// The mixed contract: one LSP caller, one inferred call, one explicit text
+// match, one unstamped zero-confidence call and one distinct placeholder.
+// Default selection keeps LSP, inferred and indeterminate rows (in that
+// order) and withholds only the known name match.
 func TestAdaptiveSelection_PlanExample(t *testing.T) {
 	newEdges := func() []*graph.Edge {
 		return []*graph.Edge{
@@ -63,10 +80,12 @@ func TestAdaptiveSelection_PlanExample(t *testing.T) {
 	sg := suppressSubGraph(newEdges()...)
 	sg.SuppressRedundantTextMatches()
 
-	require.Len(t, sg.Edges, 1)
-	assert.Equal(t, "lsp.go::Strong", sg.Edges[0].From)
-	assert.Equal(t, 3, sg.HeuristicSuppressed)
-	assert.Equal(t, 2, sg.TextMatchedSuppressed)
+	SortEdgesForPage(sg.Edges)
+	require.Len(t, sg.Edges, 3)
+	assert.Equal(t, []string{"lsp.go::Strong", "inf.go::Inferred", "raw.go::Unstamped"},
+		[]string{sg.Edges[0].From, sg.Edges[1].From, sg.Edges[2].From})
+	assert.Equal(t, 1, sg.HeuristicSuppressed)
+	assert.Equal(t, 1, sg.TextMatchedSuppressed)
 
 	// Explicit text expansion bypasses adaptive selection and restores all
 	// bound rows; it does not count them as suppressed.
@@ -77,27 +96,44 @@ func TestAdaptiveSelection_PlanExample(t *testing.T) {
 	assert.Zero(t, expanded.TextMatchedSuppressed)
 }
 
-// EffectiveOrigin backfills semantic_source to LSP and structural kinds to
-// ast_resolved. Both are confirmed and must hide text evidence.
-func TestAdaptiveSelection_BackfilledConfirmedEvidence(t *testing.T) {
+// EffectiveOrigin backfills semantic_source to LSP, structural kinds to
+// ast_resolved, and confidence >= 0.5 to inferred. All corroborate enough to
+// hide known text while leaving indeterminate rows alone.
+func TestAdaptiveSelection_BackfilledEvidence(t *testing.T) {
+	knownText := func() *graph.Edge {
+		return &graph.Edge{From: "c.go::text", To: "b.go::Target", Kind: graph.EdgeCalls, Origin: graph.OriginTextMatched}
+	}
 	t.Run("semantic_source", func(t *testing.T) {
 		semantic := &graph.Edge{
 			From: "a.go::typed", To: "b.go::Target", Kind: graph.EdgeCalls,
 			Meta: map[string]any{"semantic_source": "gopls"},
 		}
 		require.Equal(t, graph.OriginLSPResolved, semantic.EffectiveOrigin())
-		sg := suppressSubGraph(semantic, &graph.Edge{From: "c.go::text", To: "b.go::Target", Kind: graph.EdgeCalls, Origin: graph.OriginTextMatched})
+		indeterminate := &graph.Edge{From: "d.go::legacy", To: "b.go::Target", Kind: graph.EdgeCalls}
+		sg := suppressSubGraph(semantic, knownText(), indeterminate)
 		sg.SuppressRedundantTextMatches()
-		require.Len(t, sg.Edges, 1)
+		require.Len(t, sg.Edges, 2)
+		assert.Equal(t, "a.go::typed", sg.Edges[0].From)
+		assert.Equal(t, "d.go::legacy", sg.Edges[1].From)
 		assert.Equal(t, 1, sg.HeuristicSuppressed)
 		assert.Equal(t, 1, sg.TextMatchedSuppressed)
 	})
 	t.Run("structural", func(t *testing.T) {
 		structural := &graph.Edge{From: "a.go::use", To: "b.go::Target", Kind: graph.EdgeImports}
 		require.Equal(t, graph.OriginASTResolved, structural.EffectiveOrigin())
-		sg := suppressSubGraph(structural, &graph.Edge{From: "c.go::text", To: "b.go::Target", Kind: graph.EdgeCalls})
+		sg := suppressSubGraph(structural, knownText())
 		sg.SuppressRedundantTextMatches()
 		require.Len(t, sg.Edges, 1)
+		assert.Equal(t, 1, sg.HeuristicSuppressed)
+		assert.Equal(t, 1, sg.TextMatchedSuppressed)
+	})
+	t.Run("confidence_backfill", func(t *testing.T) {
+		inferred := &graph.Edge{From: "a.go::typed", To: "b.go::Target", Kind: graph.EdgeCalls, Confidence: 0.7}
+		require.Equal(t, graph.OriginASTInferred, inferred.EffectiveOrigin())
+		sg := suppressSubGraph(inferred, knownText())
+		sg.SuppressRedundantTextMatches()
+		require.Len(t, sg.Edges, 1)
+		assert.Equal(t, "a.go::typed", sg.Edges[0].From)
 		assert.Equal(t, 1, sg.HeuristicSuppressed)
 		assert.Equal(t, 1, sg.TextMatchedSuppressed)
 	})
@@ -138,6 +174,13 @@ func TestAdaptiveSelection_ExplicitFloorsAndUnknownOrigins(t *testing.T) {
 	require.NotNil(t, onlyUnknown.TierFiltered)
 	assert.Equal(t, 1, onlyUnknown.TierFiltered.EdgesBelowMinTier)
 	assert.Equal(t, "mystery_origin", onlyUnknown.TierFiltered.MaxAvailableTier)
+
+	// A known text row beside an unknown origin has no corroborated evidence:
+	// the adaptive default leaves both intact.
+	sg := suppressSubGraph(unknown, &graph.Edge{From: "t.go::Text", To: "b.go::Target", Kind: graph.EdgeCalls, Origin: graph.OriginTextMatched})
+	sg.SuppressRedundantTextMatches()
+	assert.Len(t, sg.Edges, 2)
+	assert.Zero(t, sg.HeuristicSuppressed)
 }
 
 // Speculation is independent of adaptive selection: speculative rows never
@@ -151,14 +194,14 @@ func TestAdaptiveSelection_SpeculationIsIndependent(t *testing.T) {
 			Meta:   map[string]any{graph.MetaSpeculative: true},
 		}
 	}
-	// Speculative-only does not create a floor.
+	// Speculative-only does not corroborate or trigger suppression.
 	sg := suppressSubGraph(mkSpec())
 	sg.SuppressRedundantTextMatches()
 	assert.Len(t, sg.Edges, 1)
 	assert.Zero(t, sg.HeuristicSuppressed)
 
-	// With a confirmed row, text is hidden but speculative is retained and
-	// not counted.
+	// With a confirmed row, known text is hidden but speculative is retained
+	// and not counted.
 	sg = suppressSubGraph(
 		mkSpec(),
 		&graph.Edge{From: "lsp.go::Strong", To: "b.go::Target", Kind: graph.EdgeCalls, Origin: graph.OriginLSPResolved},

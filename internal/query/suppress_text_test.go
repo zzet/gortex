@@ -33,7 +33,7 @@ func suppressNodeIDs(sg *SubGraph) []string {
 	return ids
 }
 
-func TestSuppressRedundantTextMatches_DropsWeakerWhenConfirmedExists(t *testing.T) {
+func TestSuppressRedundantTextMatches_KeepsConfirmedAndInferred(t *testing.T) {
 	sg := suppressSubGraph(
 		&graph.Edge{From: "a.go::caller", To: "b.go::T.Get", Kind: graph.EdgeCalls, Origin: graph.OriginLSPResolved},
 		&graph.Edge{From: "e.go::heuristic", To: "b.go::T.Get", Kind: graph.EdgeCalls, Origin: graph.OriginASTInferred},
@@ -42,10 +42,11 @@ func TestSuppressRedundantTextMatches_DropsWeakerWhenConfirmedExists(t *testing.
 	)
 	sg.SuppressRedundantTextMatches()
 
-	require.Len(t, sg.Edges, 1)
+	require.Len(t, sg.Edges, 2)
 	assert.Equal(t, "a.go::caller", sg.Edges[0].From)
-	assert.Equal(t, 3, sg.HeuristicSuppressed, "inferred and both text rows are hidden")
-	assert.Equal(t, 2, sg.TextMatchedSuppressed, "text-only normalized subset")
+	assert.Equal(t, "e.go::heuristic", sg.Edges[1].From)
+	assert.Equal(t, 2, sg.HeuristicSuppressed, "only both known text rows are hidden")
+	assert.Equal(t, 2, sg.TextMatchedSuppressed, "known name-match subset")
 }
 
 func TestSuppressRedundantTextMatches_KeepsTextWhenOnlyEvidence(t *testing.T) {

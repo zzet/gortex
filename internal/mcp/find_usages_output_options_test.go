@@ -312,9 +312,9 @@ func TestFindUsages_TestLabelsMatchTheFilter(t *testing.T) {
 	for _, n := range []*graph.Node{target, prod, testFile, testParam} {
 		g.AddNode(n)
 	}
-	g.AddEdge(&graph.Edge{From: prod.ID, To: target.ID, Kind: graph.EdgeCalls, FilePath: "src/Consumer.cs", Line: 14, Origin: graph.OriginASTResolved, Confidence: 0.9})
-	g.AddEdge(&graph.Edge{From: testFile.ID, To: target.ID, Kind: graph.EdgeImports, FilePath: testFile.FilePath, Line: 1, Origin: graph.OriginASTResolved, Confidence: 0.9})
-	g.AddEdge(&graph.Edge{From: testParam.ID, To: target.ID, Kind: graph.EdgeReferences, FilePath: testParam.FilePath, Line: 20, Origin: graph.OriginASTResolved, Confidence: 0.9})
+	g.AddEdge(&graph.Edge{From: prod.ID, To: target.ID, Kind: graph.EdgeCalls, FilePath: "src/Consumer.cs", Line: 14})
+	g.AddEdge(&graph.Edge{From: testFile.ID, To: target.ID, Kind: graph.EdgeImports, FilePath: testFile.FilePath, Line: 1})
+	g.AddEdge(&graph.Edge{From: testParam.ID, To: target.ID, Kind: graph.EdgeReferences, FilePath: testParam.FilePath, Line: 20})
 	eng := query.NewEngine(g)
 	eng.SetSearch(search.NewNull())
 	srv := NewServer(eng, g, nil, nil, zap.NewNop(), nil)
@@ -329,14 +329,20 @@ func TestFindUsages_TestLabelsMatchTheFilter(t *testing.T) {
 		"n_test_refs must count the unstamped test-path rows the filter would drop")
 
 	gcx := findUsagesText(t, srv, map[string]any{"id": target.ID, "format": "gcx"})
-	for _, line := range strings.Split(gcx, "\n") {
-		if strings.HasPrefix(line, testParam.ID+"\t") || strings.HasPrefix(line, testFile.ID+"\t") {
-			require.Contains(t, line, "\ttrue", "test-path rows must carry from_is_test=true: %s", line)
-		}
-		if strings.HasPrefix(line, prod.ID+"\t") {
-			require.NotContains(t, line, "\ttrue", "the production row must stay from_is_test=false: %s", line)
+	var usageRows []map[string]string
+	for _, section := range gcxSections(t, gcx) {
+		if section.Header.Tool == "find_usages" {
+			usageRows = section.Rows
 		}
 	}
+	require.Len(t, usageRows, 3)
+	seenTestFlags := map[string]string{}
+	for _, row := range usageRows {
+		seenTestFlags[row["from"]] = row["from_is_test"]
+	}
+	require.Equal(t, "true", seenTestFlags[testParam.ID], "test-path param row must carry from_is_test=true")
+	require.Equal(t, "true", seenTestFlags[testFile.ID], "test-path file row must carry from_is_test=true")
+	require.Equal(t, "false", seenTestFlags[prod.ID], "the production row must stay from_is_test=false")
 }
 
 // TestFindUsages_OverlayOwnerClassifiesChildren pins that the output

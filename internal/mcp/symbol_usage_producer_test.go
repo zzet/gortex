@@ -36,9 +36,9 @@ func findNodeByNameKind(g graph.Store, name string, kind graph.NodeKind) *graph.
 }
 
 // The Rust scope pass stamps its own earned tiers: a receiver-resolved call
-// is ast_resolved and a module-path call is ast_inferred. Beside an LSP
-// caller, adaptive selection keeps the resolved receiver by default and
-// recovers the inferred site on explicit expansion.
+// is ast_resolved and a module-path call is ast_inferred. Inferred evidence
+// is real type evidence and survives beside an LSP caller in the default
+// answer.
 func TestFindUsages_RustScopeEvidenceBesideLSPSite(t *testing.T) {
 	g := rustProducerGraph(t, map[string]string{
 		"lib.rs": `
@@ -99,25 +99,64 @@ fn module_caller() {
 
 	helperResp := decodeJSONResult(t, callTool(t, srv, "find_usages", map[string]any{"id": helper.ID}))
 	helperEdges := edgeRowsOf(t, helperResp)
-	require.Len(t, helperEdges, 1)
+	require.Len(t, helperEdges, 2, "inferred module-path evidence survives beside LSP evidence")
 	assert.Equal(t, "lsp.rs::LspHelper", helperEdges[0]["from"])
-	assert.EqualValues(t, 1, helperResp["heuristic_suppressed"], "inferred module path is counted as hidden")
+	assert.Equal(t, graph.OriginLSPResolved, helperEdges[0]["origin"])
+	assert.Equal(t, graph.OriginASTInferred, helperEdges[1]["origin"])
+	assert.Nil(t, helperEdges[1]["origin_unstamped"], "backfilled inferred evidence is not indeterminate")
+	assert.Nil(t, helperResp["heuristic_suppressed"])
 	assert.Nil(t, helperResp["text_matched_suppressed"])
 	_, hasCaveat := helperResp["caveat"]
 	assert.False(t, hasCaveat, "inferred-only evidence is not bare-name weakness")
+}
 
-	expanded := decodeJSONResult(t, callTool(t, srv, "find_usages", map[string]any{
-		"id": helper.ID, "min_tier": graph.OriginTextMatched,
-	}))
-	expandedEdges := edgeRowsOf(t, expanded)
-	require.Len(t, expandedEdges, 2, "expansion recovers the inferred module-path site")
-	foundInferred := false
-	for _, e := range expandedEdges {
-		if e["origin"] == graph.OriginASTInferred {
-			foundInferred = true
+// A real cross-directory Go exact-receiver field binding resolves as
+// ast_inferred at confidence 0.85 and must survive beside an LSP caller in
+// the default find_usages answer.
+func TestFindUsages_GoCrossDirectoryFieldBindingSurvivesBesideLSP(t *testing.T) {
+	g := graph.New()
+	field := &graph.Node{
+		ID: "other/defs.go::Config.Lane", Kind: graph.KindField, Name: "Lane",
+		FilePath: "other/defs.go", Language: "go", Meta: map[string]any{"receiver": "Config"},
+	}
+	caller := &graph.Node{
+		ID: "app/main.go::run", Kind: graph.KindFunction, Name: "run",
+		FilePath: "app/main.go", Language: "go",
+	}
+	lspCaller := &graph.Node{
+		ID: "lsp/use.go::LspUse", Kind: graph.KindFunction, Name: "LspUse",
+		FilePath: "lsp/use.go", Language: "go",
+	}
+	g.AddBatch([]*graph.Node{field, caller, lspCaller}, []*graph.Edge{
+		{
+			From: caller.ID, To: "unresolved::*.Lane", Kind: graph.EdgeReads,
+			FilePath: "app/main.go", Line: 4, Meta: map[string]any{"receiver_type": "Config"},
+		},
+	})
+	resolver.New(g).ResolveAll()
+	var fieldEdge *graph.Edge
+	for _, e := range g.GetOutEdges(caller.ID) {
+		if e.Kind == graph.EdgeReads {
+			fieldEdge = e
 		}
 	}
-	assert.True(t, foundInferred)
+	require.NotNil(t, fieldEdge)
+	require.Equal(t, field.ID, fieldEdge.To, "exact receiver type must bind the cross-directory field")
+	require.Equal(t, 0.85, fieldEdge.Confidence)
+	require.Empty(t, fieldEdge.Origin, "the resolver leaves origin unstamped and relies on confidence backfill")
+	g.AddEdge(&graph.Edge{
+		From: lspCaller.ID, To: field.ID, Kind: graph.EdgeReads,
+		FilePath: lspCaller.FilePath, Line: 2, Origin: graph.OriginLSPResolved, Confidence: 1,
+	})
+
+	resp := decodeJSONResult(t, callTool(t, adaptiveServer(t, g), "find_usages", map[string]any{"id": field.ID}))
+	edges := edgeRowsOf(t, resp)
+	require.Len(t, edges, 2)
+	assert.Equal(t, []string{lspCaller.ID, caller.ID}, edgeFromOrder(edges))
+	assert.Equal(t, graph.OriginLSPResolved, edges[0]["origin"])
+	assert.Equal(t, graph.OriginASTInferred, edges[1]["origin"])
+	assert.Nil(t, edges[1]["origin_unstamped"])
+	assert.Nil(t, resp["heuristic_suppressed"])
 }
 
 // A real Go exact-selector resolution survives SQLite persistence and a

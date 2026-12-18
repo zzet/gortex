@@ -158,7 +158,9 @@ func TestFindNameOnlyCandidates_CapsRowsButNotCount(t *testing.T) {
 
 	got := eng.FindNameOnlyCandidates(target, nil, QueryOptions{})
 	assert.Equal(t, NameOnlyCandidateCap+37, got.Total)
+	assert.Equal(t, NameOnlyCandidateCap+37, got.Matched)
 	assert.Len(t, got.Edges, NameOnlyCandidateCap)
+	assert.True(t, got.Truncated)
 }
 
 // TestFindNameOnlyCandidates_ScopeFilterShrinksTheCount pins that an
@@ -316,6 +318,7 @@ func TestFindNameOnlyCandidatesWithOptions_CountOnlySkipsMaterialization(t *test
 
 	counted := eng.FindNameOnlyCandidatesWithOptions(target, nil, QueryOptions{}, NameOnlyOptions{IncludeRows: false})
 	assert.Equal(t, 5, counted.Total)
+	assert.Equal(t, 5, counted.Matched)
 	assert.Empty(t, counted.Edges)
 	assert.Empty(t, counted.Nodes)
 	assert.Zero(t, spy.nodeReads, "unscoped count-only lookup must not read source nodes")
@@ -324,6 +327,7 @@ func TestFindNameOnlyCandidatesWithOptions_CountOnlySkipsMaterialization(t *test
 		RepoAllow: map[string]bool{"svcA": true},
 	}, NameOnlyOptions{IncludeRows: false})
 	assert.Equal(t, 3, counted.Total)
+	assert.Equal(t, 3, counted.Matched)
 	assert.Empty(t, counted.Edges)
 	assert.Empty(t, counted.Nodes)
 	assert.Equal(t, 1, spy.nodeReads, "a scoped count-only lookup keeps one batched source lookup")
@@ -360,6 +364,7 @@ func TestFindNameOnlyCandidatesWithOptions_PredicateBeforeCapAndPartialCut(t *te
 	}
 	got := eng.FindNameOnlyCandidatesWithOptions(target, nil, QueryOptions{}, NameOnlyOptions{IncludeRows: true, Match: match})
 	assert.Equal(t, total, got.Total, "the scoped count is independent of row predicates")
+	assert.Equal(t, 5, got.Matched, "matched counts eligible expansion rows before the cap")
 	assert.Len(t, got.Edges, 5, "matching sites past the first 200 must survive the cap")
 	assert.False(t, got.Truncated)
 
@@ -370,6 +375,7 @@ func TestFindNameOnlyCandidatesWithOptions_PredicateBeforeCapAndPartialCut(t *te
 		Match:       func(*graph.Edge, *graph.Node) bool { return true },
 	})
 	assert.Equal(t, total, all.Total)
+	assert.Equal(t, total, all.Matched)
 	assert.Len(t, all.Edges, NameOnlyCandidateCap)
 	assert.True(t, all.Truncated)
 
@@ -380,7 +386,39 @@ func TestFindNameOnlyCandidatesWithOptions_PredicateBeforeCapAndPartialCut(t *te
 		Match:       func(*graph.Edge, *graph.Node) bool { return false },
 	})
 	assert.Equal(t, total, none.Total)
+	assert.Zero(t, none.Matched)
 	assert.Empty(t, none.Edges)
 	assert.Empty(t, none.Nodes)
 	assert.False(t, none.Truncated)
+}
+
+// The projection cap boundary is exact: 199 and 200 matched rows are complete
+// (not truncated), while 201 matched rows keep 200 and mark the cut. Total
+// stays independent of row predicates and matchedFiles covers the whole
+// matched set, including rows omitted by the cap.
+func TestFindNameOnlyCandidates_MatchedCapBoundaries(t *testing.T) {
+	target := &graph.Node{ID: "a/target.go::Target", Kind: graph.KindFunction, Name: "Target", FilePath: "a/target.go"}
+	for _, count := range []int{199, 200, 201} {
+		t.Run(fmt.Sprintf("%d", count), func(t *testing.T) {
+			g := graph.New()
+			g.AddNode(target)
+			for i := range count {
+				file := fmt.Sprintf("a/caller%03d.go", i)
+				g.AddNode(&graph.Node{ID: file + "::run", Kind: graph.KindFunction, Name: "run", FilePath: file})
+				g.AddEdge(&graph.Edge{From: file + "::run", To: "unresolved::Target", Kind: graph.EdgeCalls, FilePath: file, Line: 3})
+			}
+			eng := NewEngine(g)
+			got := eng.FindNameOnlyCandidates(target, nil, QueryOptions{})
+			assert.Equal(t, count, got.Total)
+			assert.Equal(t, count, got.Matched)
+			if count > NameOnlyCandidateCap {
+				assert.Len(t, got.Edges, NameOnlyCandidateCap)
+				assert.True(t, got.Truncated)
+			} else {
+				assert.Len(t, got.Edges, count)
+				assert.False(t, got.Truncated)
+			}
+			assert.Len(t, got.matchedFilePaths, count)
+		})
+	}
 }

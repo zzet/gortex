@@ -29,12 +29,13 @@ const minTierParamDescription = "Filter edges by minimum confidence tier: " +
 	"lsp_resolved (compiler-verified), lsp_dispatch (interface→impl via semantic " +
 	"provider), ast_resolved (tree-sitter direct match), ast_inferred (type " +
 	"heuristic), text_matched (name-only). For find_usages / get_callers, omitting " +
-	"min_tier applies adaptive selection: confirmed origins (ast_resolved+) hide " +
-	"ast_inferred and weaker; ast_inferred hides name-only matches; hidden bound " +
-	"rows are counted in heuristic_suppressed (text_matched_suppressed is its " +
-	"text-only subset). min_tier:\"text_matched\" expands possible matches and up " +
-	"to 200 projected name_only rows; an explicit floor bypasses adaptive " +
-	"selection. Use lsp_resolved for high-stakes refactors."
+	"min_tier applies adaptive selection: resolved and inferred rows are kept " +
+	"strongest first; known text_matched rows are hidden when inferred or stronger " +
+	"evidence exists and counted in heuristic_suppressed (text_matched_suppressed " +
+	"is its known-name-match subset); unstamped legacy rows stay last with " +
+	"origin_unstamped:true. Use ast_resolved for confirmed-only results, or " +
+	"min_tier:\"text_matched\" to expand known matches and up to 200 projected " +
+	"name_only rows; an explicit floor bypasses adaptive selection."
 
 const includeSpeculativeParamDescription = "Include best-guess speculative " +
 	"dynamic-dispatch edges (computed-member calls like obj[name](), getattr, " +
@@ -88,14 +89,15 @@ type toonNodeRow struct {
 
 // toonEdgeRow is a TOON-optimized flat representation of a graph edge.
 type toonEdgeRow struct {
-	From       string  `toon:"from"`
-	To         string  `toon:"to"`
-	Kind       string  `toon:"kind"`
-	Origin     string  `toon:"origin,omitempty"`
-	Tier       string  `toon:"tier,omitempty"`
-	Confidence float64 `toon:"confidence"`
-	Label      string  `toon:"label"`
-	NameOnly   bool    `toon:"name_only,omitempty"`
+	From            string  `toon:"from"`
+	To              string  `toon:"to"`
+	Kind            string  `toon:"kind"`
+	Origin          string  `toon:"origin,omitempty"`
+	OriginUnstamped bool    `toon:"origin_unstamped,omitempty"`
+	Tier            string  `toon:"tier,omitempty"`
+	Confidence      float64 `toon:"confidence"`
+	Label           string  `toon:"label"`
+	NameOnly        bool    `toon:"name_only,omitempty"`
 }
 
 // toonCallerNoteRow is a TOON-optimized flat representation of one
@@ -139,6 +141,7 @@ type toonSubGraphResult struct {
 	HeuristicSuppressed   int                       `toon:"heuristic_suppressed,omitempty"`
 	TextMatchedSuppressed int                       `toon:"text_matched_suppressed,omitempty"`
 	NameOnlyCandidates    int                       `toon:"name_only_candidates,omitempty"`
+	CountsLowerBound      bool                      `toon:"counts_lower_bound,omitempty"`
 	SuppressionCaveat     string                    `toon:"suppression_caveat,omitempty"`
 	RelatedTools          string                    `toon:"related_tools,omitempty"`
 	CallerNotes           []toonCallerNoteRow       `toon:"caller_notes,omitempty"`
@@ -592,14 +595,15 @@ func subGraphToTOON(sg *query.SubGraph, g graph.NodeGetter) string {
 			tier = graph.ResolvedBy(e.Origin)
 		}
 		edgeRows = append(edgeRows, toonEdgeRow{
-			From:       e.From,
-			To:         e.To,
-			Kind:       string(e.Kind),
-			Origin:     e.Origin,
-			Tier:       tier,
-			Confidence: e.Confidence,
-			Label:      label,
-			NameOnly:   e.NameOnly,
+			From:            e.From,
+			To:              e.To,
+			Kind:            string(e.Kind),
+			Origin:          e.Origin,
+			OriginUnstamped: e.OriginUnstamped,
+			Tier:            tier,
+			Confidence:      e.Confidence,
+			Label:           label,
+			NameOnly:        e.NameOnly,
 		})
 	}
 	nodeRows := nodesToTOONRows(sg.Nodes)
@@ -624,6 +628,7 @@ func subGraphToTOON(sg *query.SubGraph, g graph.NodeGetter) string {
 		HeuristicSuppressed:   sg.HeuristicSuppressed,
 		TextMatchedSuppressed: sg.TextMatchedSuppressed,
 		NameOnlyCandidates:    sg.NameOnlyCandidates,
+		CountsLowerBound:      sg.CountsLowerBound,
 		SuppressionCaveat:     sg.SuppressionCaveat,
 		RelatedTools:          sg.RelatedTools,
 		CallerNotes:           callerNotesToTOONRows(sg.CallerNotes),
@@ -1072,6 +1077,9 @@ func applyEdgeDisplay(e *graph.Edge) {
 	if e == nil {
 		return
 	}
+	if e.IsIndeterminateUsageEvidence() {
+		e.OriginUnstamped = true
+	}
 	origin := e.EffectiveOrigin()
 	if query.IsSpeculativeUsageEdge(e) {
 		origin = graph.OriginSpeculative
@@ -1164,9 +1172,9 @@ func compactSubGraph(sg *query.SubGraph) string {
 	}
 	if sg.HeuristicSuppressed > 0 || sg.NameOnlyCandidates > 0 {
 		if sg.HeuristicSuppressed > 0 {
-			fmt.Fprintf(&b, "hidden: %d weaker matches", sg.HeuristicSuppressed)
+			fmt.Fprintf(&b, "hidden: %d omitted by adaptive selection", sg.HeuristicSuppressed)
 			if sg.TextMatchedSuppressed > 0 {
-				fmt.Fprintf(&b, " (%d text_matched)", sg.TextMatchedSuppressed)
+				fmt.Fprintf(&b, " (%d known text_matched)", sg.TextMatchedSuppressed)
 			}
 			fmt.Fprintf(&b, "; pass min_tier:\"text_matched\" to expand")
 		} else {
@@ -1176,6 +1184,18 @@ func compactSubGraph(sg *query.SubGraph) string {
 			fmt.Fprintf(&b, "; %d unbound name-only candidates", sg.NameOnlyCandidates)
 		}
 		b.WriteByte('\n')
+	}
+	unstamped := 0
+	for _, e := range sg.Edges {
+		if e != nil && e.OriginUnstamped {
+			unstamped++
+		}
+	}
+	if unstamped > 0 {
+		fmt.Fprintf(&b, "unverified: %d unstamped legacy binding(s) (origin_unstamped)\n", unstamped)
+	}
+	if sg.CountsLowerBound {
+		b.WriteString("counts_lower_bound: true\n")
 	}
 	// Append edge confidence distribution.
 	if len(sg.Edges) > 0 {
@@ -3209,6 +3229,9 @@ func (s *Server) handleGetCallers(ctx context.Context, req mcp.CallToolRequest) 
 	s.confirmSymbolRefsOnDemand(ctx, node)
 	s.hydrateProxyTargets(ctx, id)
 	sg := eng.GetCallers(id, opts)
+	if node != nil {
+		sg.SeedID = id
+	}
 	sg = filterSubGraphByResolvedScope(sg, resolved)
 
 	expandCandidates := minTier == graph.OriginTextMatched && node != nil
@@ -3235,8 +3258,20 @@ func (s *Server) handleGetCallers(ctx context.Context, req mcp.CallToolRequest) 
 		}
 	}
 	// Counts describe the admitted caller graph after provenance selection
-	// and reachability pruning; a traversal limit's Truncated marker stays.
-	sg.TotalEdges = len(sg.Edges)
+	// and reachability pruning; expanded candidates omitted by the 200-row
+	// projection cap still contribute to total_edges. A traversal limit's
+	// Truncated marker stays independent.
+	selectedCandidates := 0
+	for _, e := range sg.Edges {
+		if e != nil && e.NameOnly {
+			selectedCandidates++
+		}
+	}
+	totalEdges := len(sg.Edges)
+	if expandCandidates && cands.Matched > selectedCandidates {
+		totalEdges += cands.Matched - selectedCandidates
+	}
+	sg.TotalEdges = totalEdges
 	sg.TotalNodes = len(sg.Nodes)
 	direct := make([]*graph.Edge, 0, len(sg.Edges))
 	for _, e := range sg.Edges {
@@ -3552,8 +3587,8 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 	}
 
 	// Apply the request's row predicates and speculative exclusion before
-	// choosing the provenance floor: a stronger row the caller filtered away
-	// must not hide the rows that survive the filter.
+	// adaptive selection: a stronger row the caller filtered away must not
+	// hide the rows that survive the filter.
 	if rowFilter != nil {
 		filterUsageEdgesByRowFilter(getter, sg, rowFilter)
 	}
@@ -3571,7 +3606,19 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 
 	pruneUsageNodes(sg, id)
 	// Refresh totals on the selected set before pagination, even uncapped.
-	sg.TotalEdges = len(sg.Edges)
+	// Explicit candidate expansion counts every eligible match before the
+	// 200-row projection cap, not just the rows that fit in Edges.
+	selectedCandidates := 0
+	for _, e := range sg.Edges {
+		if e != nil && e.NameOnly {
+			selectedCandidates++
+		}
+	}
+	totalEdges := len(sg.Edges)
+	if expandCandidates && cands.Matched > selectedCandidates {
+		totalEdges += cands.Matched - selectedCandidates
+	}
+	sg.TotalEdges = totalEdges
 	sg.TotalNodes = len(sg.Nodes)
 	if len(sg.Edges) == 0 && sg.TierFiltered == nil {
 		// A tier_filtered emptiness is not "no usages" — FilterByMinTier
@@ -3594,8 +3641,13 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	// Completeness rollup (n_refs / n_files / n_test_refs) over the selected
 	// set, computed before the page cut so the summary describes the whole
-	// selected answer.
-	sg.UsageSummary = query.UsageSummaryOf(sg, getter)
+	// selected answer. Expanded candidate summaries include matches omitted
+	// by the 200-row projection cap.
+	if expandCandidates {
+		sg.UsageSummary = query.UsageSummaryWithNameOnlyCandidates(sg, getter, cands)
+	} else {
+		sg.UsageSummary = query.UsageSummaryOf(sg, getter)
+	}
 	// Proactive discovery cue: when the target is dispatch-heavy, point at
 	// find_implementations (once per session). Additive — the only response
 	// content the diet adds.
@@ -3658,7 +3710,7 @@ type usageResponse struct {
 // re-parsed-but-not-re-enriched window (see suppressionMayBeStale) — so a
 // hidden-but-real usage is diagnosable instead of silently dropped. No-op when
 // nothing was hidden or the file is not stale; the heuristic_suppressed count
-// carries the total hidden floor in every response either way.
+// carries the total hidden count in every response either way.
 func (s *Server) attachSuppressionCaveat(ctx context.Context, sg *query.SubGraph, id string) {
 	if sg == nil || sg.HeuristicSuppressed == 0 {
 		return
@@ -3914,6 +3966,7 @@ func groupUsagesByFile(sg *query.SubGraph) map[string]any {
 			Context:         e.Context,
 			ReturnUsage:     e.ReturnUsage,
 			Origin:          e.Origin,
+			OriginUnstamped: e.OriginUnstamped,
 			Tier:            e.Tier,
 			ConfidenceLabel: e.ConfidenceLabel,
 			NameOnly:        e.NameOnly,
@@ -3955,6 +4008,9 @@ func groupUsagesByFile(sg *query.SubGraph) map[string]any {
 	}
 	if sg.NameOnlyCandidates > 0 {
 		grouped["name_only_candidates"] = sg.NameOnlyCandidates
+	}
+	if sg.CountsLowerBound {
+		grouped["counts_lower_bound"] = true
 	}
 	if sg.Caveat != nil {
 		grouped["caveat"] = sg.Caveat

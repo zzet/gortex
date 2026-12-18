@@ -6427,13 +6427,18 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		// ast_resolved rather than leaving it to backfill to the name-only
 		// tier that find_usages suppresses by default. This is what keeps a
 		// freshly-added same-file call site (the common edit) visible instead
-		// of silently hidden. Two same-name same-file definitions (a func and
-		// a method sharing a name) stay untagged so suppression can still drop
-		// the ambiguous pick. Only genuine call edges are promoted; bare-value
-		// reads (cobra RunE wire-ups) keep the heuristic tier.
-		if sameFileCount == 1 && e.Kind == graph.EdgeCalls && e.Origin == "" {
-			e.Origin = graph.OriginASTResolved
-			e.Confidence = 0.9
+		// of silently hidden. When the resolver knows the pick was ambiguous
+		// (multiple same-name same-file definitions) or the edge is a
+		// bare-value read rather than a call, stamp it explicitly as
+		// text_matched so it stays a known suppressible name match instead of
+		// masquerading as an indeterminate legacy binding.
+		if e.Origin == "" {
+			if sameFileCount == 1 && e.Kind == graph.EdgeCalls {
+				e.Origin = graph.OriginASTResolved
+				e.Confidence = 0.9
+			} else {
+				e.Origin = graph.OriginTextMatched
+			}
 		}
 		stats.Resolved++
 		return
@@ -6460,10 +6465,12 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// same-package function/method carries this name, a bare-name call to the
 	// sole same-package definition is structurally unambiguous, so stamp it
 	// ast_resolved (same rationale as the same-file pick above). Multiple
-	// same-name same-package candidates stay untagged so redundant-text
-	// suppression can still drop them. Method-name fan-out (x.Get()) never
-	// reaches here — it resolves in resolveMethodCall and stays text_matched,
-	// preserving that precision guard.
+	// same-name same-package candidates are explicitly stamped text_matched:
+	// the resolver knows it made an ambiguous name-only choice, so adaptive
+	// selection can drop it as a known name match when corroborated evidence
+	// exists. Method-name fan-out (x.Get()) never reaches here — it resolves
+	// in resolveMethodCall and stays text_matched, preserving that precision
+	// guard.
 	callerDir := r.dirFor(e.FilePath)
 	var samePkg *graph.Node
 	samePkgCount := 0
@@ -6481,9 +6488,13 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	}
 	if samePkg != nil {
 		e.To = samePkg.ID
-		if samePkgCount == 1 && e.Kind == graph.EdgeCalls && e.Origin == "" {
-			e.Origin = graph.OriginASTResolved
-			e.Confidence = 0.9
+		if e.Origin == "" {
+			if samePkgCount == 1 && e.Kind == graph.EdgeCalls {
+				e.Origin = graph.OriginASTResolved
+				e.Confidence = 0.9
+			} else {
+				e.Origin = graph.OriginTextMatched
+			}
 		}
 		stats.Resolved++
 		return
@@ -6493,8 +6504,9 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// name-only guess (no directory/import evidence), so tag it text_matched
 	// — the weakest tier — so the redundant-text suppression drops it when a
 	// language server later confirms the real target, and the cross-package
-	// guard can revert it when unreachable. Same-file / same-directory picks
-	// above stay untagged (structural locality evidence) and survive.
+	// guard can revert it when unreachable. Same-file / same-directory
+	// picks above are already stamped ast_resolved (unique call) or
+	// text_matched (ambiguous/non-call).
 	for _, c := range candidates {
 		if csharpMember && isCSharpExtension(c) {
 			continue

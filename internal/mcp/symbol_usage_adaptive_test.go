@@ -66,66 +66,93 @@ func edgeRowsOf(t *testing.T, resp map[string]any) []map[string]any {
 	return out
 }
 
+func edgeFromOrder(rows []map[string]any) []string {
+	out := make([]string, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, fmt.Sprint(row["from"]))
+	}
+	return out
+}
+
 func TestFindUsages_AdaptivePolicyExampleAndFormats(t *testing.T) {
 	g, targetID := adaptiveExampleStore(t)
 	srv := adaptiveServer(t, g)
 
 	def := decodeJSONResult(t, callTool(t, srv, "find_usages", map[string]any{"id": targetID}))
 	edges := edgeRowsOf(t, def)
-	require.Len(t, edges, 1)
-	assert.Equal(t, "pkg/strong.go::Strong", edges[0]["from"])
+	require.Len(t, edges, 3)
+	assert.Equal(t, []string{"pkg/strong.go::Strong", "pkg/inferred.go::Inferred", "pkg/raw.go::Raw"}, edgeFromOrder(edges))
 	assert.Equal(t, graph.OriginLSPResolved, edges[0]["origin"])
-	assert.EqualValues(t, 3, def["heuristic_suppressed"])
-	assert.EqualValues(t, 2, def["text_matched_suppressed"])
+	assert.Equal(t, graph.OriginASTInferred, edges[1]["origin"])
+	assert.Equal(t, graph.OriginTextMatched, edges[2]["origin"])
+	assert.Equal(t, true, edges[2]["origin_unstamped"], "unstamped legacy binding must stay identifiable on the wire")
+	assert.Equal(t, "heuristic", edges[2]["tier"])
+	assert.EqualValues(t, 1, def["heuristic_suppressed"])
+	assert.EqualValues(t, 1, def["text_matched_suppressed"])
 	assert.EqualValues(t, 1, def["name_only_candidates"])
-	for _, hidden := range []string{"pkg/inferred.go::Inferred", "pkg/text.go::Text", "pkg/raw.go::Raw"} {
-		assert.NotContains(t, fmt.Sprint(def["nodes"]), hidden, "hidden caller node leaked: %s", hidden)
+	for _, hidden := range []string{"pkg/text.go::Text", "pkg/candidate.go::Candidate"} {
+		assert.NotContains(t, fmt.Sprint(def["nodes"]), hidden, "hidden row leaked: %s", hidden)
 	}
+	_, hasCaveat := def["caveat"]
+	assert.False(t, hasCaveat, "resolved readings mean the result is not all-name-match weak")
 
-	// Compact / GCX / TOON carry counts and the expansion cue.
+	// Compact / GCX / TOON carry counts, the uncertainty marker and the expansion cue.
 	compact := findUsagesText(t, srv, map[string]any{"id": targetID, "compact": true})
-	assert.Contains(t, compact, "hidden: 3 weaker matches (2 text_matched)")
+	assert.Contains(t, compact, "hidden: 1 omitted by adaptive selection (1 known text_matched)")
 	assert.Contains(t, compact, "1 unbound name-only candidates")
-	assert.NotContains(t, compact, "Inferred")
+	assert.Contains(t, compact, "unverified: 1 unstamped legacy binding(s) (origin_unstamped)")
+	assert.NotContains(t, compact, "pkg/text.go")
+	assert.Contains(t, compact, "Inferred pkg/inferred.go")
+	assert.Contains(t, compact, "Raw pkg/raw.go")
 
 	gcx := findUsagesText(t, srv, map[string]any{"id": targetID, "format": "gcx"})
-	for _, want := range []string{"heuristic_suppressed=3", "text_matched_suppressed=2", "name_only_candidates=1"} {
+	for _, want := range []string{"heuristic_suppressed=1", "text_matched_suppressed=1", "name_only_candidates=1", "origin_unstamped"} {
 		assert.Contains(t, gcx, want)
 	}
-	assert.NotContains(t, gcx, "pkg/inferred.go::Inferred")
+	assert.Contains(t, gcx, "pkg/inferred.go::Inferred")
+	assert.Contains(t, gcx, "pkg/raw.go::Raw")
+	assert.NotContains(t, gcx, "pkg/text.go::Text")
 
 	toon := findUsagesText(t, srv, map[string]any{"id": targetID, "format": "toon"})
-	for _, want := range []string{"heuristic_suppressed: 3", "text_matched_suppressed: 2", "name_only_candidates: 1"} {
+	for _, want := range []string{"heuristic_suppressed: 1", "text_matched_suppressed: 1", "name_only_candidates: 1", "origin_unstamped: true"} {
 		assert.Contains(t, toon, want)
 	}
 
 	// Explicit text expansion returns all bound rows plus the projected
 	// candidate row, with no suppression counters.
 	expanded := decodeJSONResult(t, callTool(t, srv, "find_usages", map[string]any{
-		"id": targetID, "min_tier": graph.OriginTextMatched, "limit": 0,
+		"id": targetID, "min_tier": graph.OriginTextMatched, "limit": 0, "max_bytes": 0,
 	}))
 	expandedEdges := edgeRowsOf(t, expanded)
 	require.Len(t, expandedEdges, 5)
 	nameOnly := 0
+	rawMarked := 0
 	for _, e := range expandedEdges {
 		if e["name_only"] == true {
 			nameOnly++
 			assert.Equal(t, graph.OriginTextMatched, e["origin"])
 			assert.Equal(t, targetID, e["to"])
 		}
+		if e["from"] == "pkg/raw.go::Raw" {
+			rawMarked++
+			assert.EqualValues(t, true, e["origin_unstamped"])
+		}
 	}
 	assert.Equal(t, 1, nameOnly)
+	assert.Equal(t, 1, rawMarked)
 	assert.Nil(t, expanded["heuristic_suppressed"])
 	assert.Nil(t, expanded["text_matched_suppressed"])
 	assert.EqualValues(t, 1, expanded["name_only_candidates"])
+	assert.EqualValues(t, 5, expanded["total_edges"])
 
-	// Grouped expansion carries the row marker and evidence fields.
+	// Grouped output carries the row marker and the unstamped distinction.
 	grouped := decodeJSONResult(t, callTool(t, srv, "find_usages", map[string]any{
 		"id": targetID, "min_tier": graph.OriginTextMatched, "group_by": "file",
 	}))
 	groups, _ := grouped["groups"].([]any)
 	require.NotEmpty(t, groups)
 	foundCandidate := false
+	foundRaw := false
 	for _, rawGroup := range groups {
 		gm := rawGroup.(map[string]any)
 		for _, rawUse := range gm["uses"].([]any) {
@@ -136,9 +163,14 @@ func TestFindUsages_AdaptivePolicyExampleAndFormats(t *testing.T) {
 				assert.Equal(t, "heuristic", u["tier"])
 				assert.NotEmpty(t, u["confidence_label"])
 			}
+			if u["symbol_id"] == "pkg/raw.go::Raw" {
+				foundRaw = true
+				assert.EqualValues(t, true, u["origin_unstamped"], "grouped wire must preserve unstamped uncertainty")
+			}
 		}
 	}
 	assert.True(t, foundCandidate, "grouped expansion must carry the projected candidate row")
+	assert.True(t, foundRaw, "grouped expansion must carry the unstamped row")
 }
 
 func TestRelationsFacade_AdaptiveSelection(t *testing.T) {
@@ -150,17 +182,24 @@ func TestRelationsFacade_AdaptiveSelection(t *testing.T) {
 		res := call(10+i, "relations", map[string]any{
 			"operation": op,
 			"target":    map[string]any{"symbol": targetID},
-			"options":   map[string]any{"limit": 0},
+			"options":   map[string]any{"limit": 0, "max_bytes": 0},
 			"output":    map[string]any{"format": "json"},
 		})
 		require.False(t, res.IsError, toolResultText(res))
 		var resp map[string]any
 		require.NoError(t, json.Unmarshal([]byte(toolResultText(res)), &resp))
 		edges := edgeRowsOf(t, resp)
-		require.Len(t, edges, 1, "%s must apply adaptive selection", op)
-		assert.EqualValues(t, 3, resp["heuristic_suppressed"], op)
-		assert.EqualValues(t, 2, resp["text_matched_suppressed"], op)
+		require.Len(t, edges, 3, "%s must apply the revised adaptive selection", op)
+		assert.EqualValues(t, 1, resp["heuristic_suppressed"], op)
+		assert.EqualValues(t, 1, resp["text_matched_suppressed"], op)
 		assert.EqualValues(t, 1, resp["name_only_candidates"], op)
+		foundUnstamped := false
+		for _, e := range edges {
+			if e["origin_unstamped"] == true {
+				foundUnstamped = true
+			}
+		}
+		assert.True(t, foundUnstamped, "%s must expose indeterminate legacy bindings", op)
 	}
 }
 
@@ -170,23 +209,54 @@ func TestGetCallers_AdaptivePolicyExample(t *testing.T) {
 
 	def := decodeJSONResult(t, callTool(t, srv, "get_callers", map[string]any{"id": targetID}))
 	edges := edgeRowsOf(t, def)
-	require.Len(t, edges, 1)
-	assert.Equal(t, "pkg/strong.go::Strong", edges[0]["from"])
-	assert.EqualValues(t, 3, def["heuristic_suppressed"])
-	assert.EqualValues(t, 2, def["text_matched_suppressed"])
+	require.Len(t, edges, 3)
+	assert.Equal(t, []string{"pkg/strong.go::Strong", "pkg/inferred.go::Inferred", "pkg/raw.go::Raw"}, edgeFromOrder(edges))
+	assert.Equal(t, targetID, def["seed_id"])
+	assert.EqualValues(t, 1, def["heuristic_suppressed"])
+	assert.EqualValues(t, 1, def["text_matched_suppressed"])
 	assert.EqualValues(t, 1, def["name_only_candidates"])
 
 	expanded := decodeJSONResult(t, callTool(t, srv, "get_callers", map[string]any{
-		"id": targetID, "min_tier": graph.OriginTextMatched, "limit": 0,
+		"id": targetID, "min_tier": graph.OriginTextMatched, "limit": 0, "max_bytes": 0,
 	}))
 	require.Len(t, edgeRowsOf(t, expanded), 5)
 	assert.EqualValues(t, 1, expanded["name_only_candidates"])
+	assert.EqualValues(t, 5, expanded["total_edges"])
 
 	gcx := findUsagesTextForTool(t, srv, "get_callers", map[string]any{"id": targetID, "format": "gcx"})
-	for _, want := range []string{"heuristic_suppressed=3", "text_matched_suppressed=2", "name_only_candidates=1"} {
+	for _, want := range []string{"heuristic_suppressed=1", "text_matched_suppressed=1", "name_only_candidates=1", "origin_unstamped"} {
 		assert.Contains(t, gcx, want)
 	}
-	assert.Contains(t, gcx, "name_only")
+	assert.Contains(t, gcx, "pkg/inferred.go::Inferred")
+
+	expandedGCX := findUsagesTextForTool(t, srv, "get_callers", map[string]any{
+		"id": targetID, "min_tier": graph.OriginTextMatched, "limit": 0, "max_bytes": 0, "format": "gcx",
+	})
+	assert.Contains(t, expandedGCX, "count=5")
+	assert.Contains(t, expandedGCX, "origin_unstamped")
+}
+
+func TestGetCallers_ExpandedCandidateCapGCXTotal(t *testing.T) {
+	g := graph.New()
+	const target = "pkg/target.go::Target"
+	g.AddNode(&graph.Node{ID: target, Kind: graph.KindFunction, Name: "Target", FilePath: "pkg/target.go"})
+	for i := range 2 {
+		file := fmt.Sprintf("pkg/bound%03d.go", i)
+		addCallerNode(g, file+"::Use", file, 1)
+		g.AddEdge(&graph.Edge{From: file + "::Use", To: target, Kind: graph.EdgeCalls, FilePath: file, Line: 2, Origin: graph.OriginLSPResolved})
+	}
+	for i := range 300 {
+		file := fmt.Sprintf("pkg/cand%03d.go", i)
+		addCallerNode(g, file+"::Use", file, 1)
+		g.AddEdge(&graph.Edge{From: file + "::Use", To: "unresolved::Target", Kind: graph.EdgeCalls, FilePath: file, Line: 2})
+	}
+	srv := adaptiveServer(t, g)
+	gcx := findUsagesTextForTool(t, srv, "get_callers", map[string]any{
+		"id": target, "min_tier": graph.OriginTextMatched, "limit": 0, "max_bytes": 0, "format": "gcx",
+	})
+	assert.Contains(t, gcx, "count=202", "200 projected candidates + 2 bound callers")
+	assert.Contains(t, gcx, "total_edges=302", "GCX caller pre-cap total includes omitted candidates")
+	assert.Contains(t, gcx, "truncated=true")
 }
 
 func findUsagesTextForTool(t *testing.T, srv *Server, tool string, args map[string]any) string {
@@ -211,9 +281,9 @@ func findUsagesTextForTool(t *testing.T, srv *Server, tool string, args map[stri
 	return res.Content[0].(mcplib.TextContent).Text
 }
 
-// The strongest row must be filtered before choosing the adaptive floor: a
+// The strongest row must be filtered before choosing adaptive selection: a
 // row the caller filtered away cannot hide the weaker rows that survive.
-func TestFindUsages_RowFiltersRunBeforeAdaptiveFloor(t *testing.T) {
+func TestFindUsages_RowFiltersRunBeforeAdaptiveSelection(t *testing.T) {
 	t.Run("return_usage", func(t *testing.T) {
 		g := graph.New()
 		const target = "pkg/target.go::Target"
@@ -333,6 +403,7 @@ func TestFindUsages_CandidateDedupeRunsAgainstAllBoundSites(t *testing.T) {
 	srv := adaptiveServer(t, g)
 
 	def := decodeJSONResult(t, callTool(t, srv, "find_usages", map[string]any{"id": target}))
+	assert.EqualValues(t, 1, def["heuristic_suppressed"])
 	if def["name_only_candidates"] != nil {
 		assert.EqualValues(t, 0, def["name_only_candidates"], "the hidden bound site is still a bound site")
 	}
@@ -364,7 +435,7 @@ func TestFindUsages_InferredOnlyHasNoWeakCaveat(t *testing.T) {
 	assert.False(t, hasCaveat, "ast_inferred is real type evidence, not a bare name")
 }
 
-func TestFindUsages_SuppressionCaveatUsesTotalHiddenCount(t *testing.T) {
+func TestGetCallers_SuppressionCaveatUsesTotalHiddenCount(t *testing.T) {
 	g := graph.New()
 	const target = "pkg/target.go::Target"
 	g.AddNode(&graph.Node{
@@ -373,49 +444,49 @@ func TestFindUsages_SuppressionCaveatUsesTotalHiddenCount(t *testing.T) {
 	})
 	g.AddNode(&graph.Node{ID: "pkg/target.go", Kind: graph.KindFile, Name: "target.go", FilePath: "pkg/target.go", Meta: map[string]any{graph.MetaReparsePendingEnrichment: true}})
 	addCallerNode(g, "pkg/strong.go::Strong", "pkg/strong.go", 1)
-	addCallerNode(g, "pkg/inferred.go::Inferred", "pkg/inferred.go", 1)
 	addCallerNode(g, "pkg/text.go::Text", "pkg/text.go", 1)
+	addCallerNode(g, "pkg/upstream.go::Upstream", "pkg/upstream.go", 1)
 	g.AddBatch(nil, []*graph.Edge{
 		{From: "pkg/strong.go::Strong", To: target, Kind: graph.EdgeCalls, FilePath: "pkg/strong.go", Line: 2, Origin: graph.OriginLSPResolved},
-		{From: "pkg/inferred.go::Inferred", To: target, Kind: graph.EdgeCalls, FilePath: "pkg/inferred.go", Line: 2, Origin: graph.OriginASTInferred},
 		{From: "pkg/text.go::Text", To: target, Kind: graph.EdgeCalls, FilePath: "pkg/text.go", Line: 2, Origin: graph.OriginTextMatched},
+		{From: "pkg/upstream.go::Upstream", To: "pkg/text.go::Text", Kind: graph.EdgeCalls, FilePath: "pkg/upstream.go", Line: 2, Origin: graph.OriginLSPResolved},
 	})
-	resp := decodeJSONResult(t, callTool(t, adaptiveServer(t, g), "find_usages", map[string]any{"id": target}))
-	assert.EqualValues(t, 2, resp["heuristic_suppressed"])
+	resp := decodeJSONResult(t, callTool(t, adaptiveServer(t, g), "get_callers", map[string]any{"id": target}))
+	assert.EqualValues(t, 2, resp["heuristic_suppressed"], "direct suppressed text plus disconnected descendant")
 	assert.EqualValues(t, 1, resp["text_matched_suppressed"])
 	caveat, _ := resp["suppression_caveat"].(string)
 	require.NotEmpty(t, caveat)
 	assert.Contains(t, caveat, "2 candidate", "rider must use the total hidden count, not the text-only subset")
 }
 
-func TestGetCallers_TwoHopDirectSeedFloorAndReachability(t *testing.T) {
+func TestGetCallers_PerCalleeEvidenceAndDisconnectedTotals(t *testing.T) {
 	g := graph.New()
 	const target = "pkg/target.go::Target"
 	g.AddNode(&graph.Node{ID: target, Kind: graph.KindFunction, Name: "Target", FilePath: "pkg/target.go"})
-	addCallerNode(g, "pkg/a.go::A", "pkg/a.go", 1)
-	addCallerNode(g, "pkg/b.go::B", "pkg/b.go", 1)
-	addCallerNode(g, "pkg/c.go::C", "pkg/c.go", 1)
+	for _, id := range []string{"pkg/a.go::A", "pkg/b.go::B", "pkg/c.go::C"} {
+		addCallerNode(g, id, strings.Split(id, "::")[0], 1)
+	}
 	g.AddBatch(nil, []*graph.Edge{
 		{From: "pkg/a.go::A", To: "pkg/b.go::B", Kind: graph.EdgeCalls, FilePath: "pkg/a.go", Line: 2, Origin: graph.OriginLSPResolved},
 		{From: "pkg/b.go::B", To: target, Kind: graph.EdgeCalls, FilePath: "pkg/b.go", Line: 2, Origin: graph.OriginTextMatched},
 	})
 	srv := adaptiveServer(t, g)
 	weakPath := decodeJSONResult(t, callTool(t, srv, "get_callers", map[string]any{"id": target}))
-	require.Len(t, edgeRowsOf(t, weakPath), 2, "strong A->B must not suppress weak B->target")
+	require.Len(t, edgeRowsOf(t, weakPath), 2, "strong A->B must not suppress B->target, the only evidence for Target")
 	assert.Contains(t, fmt.Sprint(weakPath["nodes"]), "pkg/a.go::A")
 	caveat, ok := weakPath["caveat"].(map[string]any)
 	require.True(t, ok, "direct callers are all weak; warning must be judged on seed-incoming edges")
 	assert.Equal(t, string(graph.ZeroEdgeCoverageIncomplete), caveat["class"])
 
-	// Add a confirmed direct caller: B->target is displaced and the
-	// disconnected A->B row disappears without being counted as hidden.
+	// Add a confirmed direct caller: B->target is suppressed, and the
+	// disconnected A->B row is also omitted and counted in the total.
 	g.AddBatch(nil, []*graph.Edge{
 		{From: "pkg/c.go::C", To: target, Kind: graph.EdgeCalls, FilePath: "pkg/c.go", Line: 2, Origin: graph.OriginLSPResolved},
 	})
 	srv = adaptiveServer(t, g)
 	displaced := decodeJSONResult(t, callTool(t, srv, "get_callers", map[string]any{"id": target}))
 	require.Len(t, edgeRowsOf(t, displaced), 1)
-	assert.EqualValues(t, 1, displaced["heuristic_suppressed"], "only the evidence-rejected direct edge counts")
+	assert.EqualValues(t, 2, displaced["heuristic_suppressed"], "suppressed direct edge (1) plus disconnected descendant (1)")
 	assert.EqualValues(t, 1, displaced["text_matched_suppressed"])
 	assert.Contains(t, fmt.Sprint(displaced["nodes"]), "pkg/c.go::C")
 	assert.NotContains(t, fmt.Sprint(displaced["nodes"]), "pkg/a.go::A")
@@ -448,6 +519,101 @@ func TestGetCallers_LimitedWalkCountsDescribeAdmittedGraph(t *testing.T) {
 	assert.EqualValues(t, 1, resp["total_edges"])
 }
 
+// Candidate totals acceptance matrix: pre-cap matched counts feed total_edges
+// and usage_summary.n_refs while name_only_candidates remains the scoped
+// pre-filter total.
+func TestFindUsages_CandidateCapTotalsAcceptance(t *testing.T) {
+	build := func(boundCount, candidateCount, matching int) (*Server, string) {
+		g := graph.New()
+		const target = "pkg/target.go::Target"
+		g.AddNode(&graph.Node{ID: target, Kind: graph.KindFunction, Name: "Target", FilePath: "pkg/target.go"})
+		for i := range boundCount {
+			file := fmt.Sprintf("pkg/bound%03d.go", i)
+			addCallerNode(g, file+"::Use", file, 1)
+			g.AddEdge(&graph.Edge{From: file + "::Use", To: target, Kind: graph.EdgeCalls, FilePath: file, Line: 2, Origin: graph.OriginLSPResolved})
+		}
+		for i := range candidateCount {
+			file := fmt.Sprintf("pkg/cand%03d.go", i)
+			addCallerNode(g, file+"::Use", file, 1)
+			usage := graph.ReturnUsageDiscarded
+			if i < matching {
+				usage = graph.ReturnUsageAssigned
+			}
+			g.AddEdge(&graph.Edge{
+				From: file + "::Use", To: "unresolved::Target", Kind: graph.EdgeCalls,
+				FilePath: file, Line: 2, Meta: map[string]any{graph.MetaReturnUsage: usage},
+			})
+		}
+		return adaptiveServer(t, g), target
+	}
+	call := func(t *testing.T, srv *Server, args map[string]any) map[string]any {
+		t.Helper()
+		base := map[string]any{"limit": 0, "max_bytes": 0}
+		for k, v := range args {
+			base[k] = v
+		}
+		return decodeJSONResult(t, callTool(t, srv, "find_usages", base))
+	}
+	summaryNRefs := func(resp map[string]any) int {
+		s, _ := resp["usage_summary"].(map[string]any)
+		return int(s["n_refs"].(float64))
+	}
+
+	t.Run("2 bound + 300 candidates default", func(t *testing.T) {
+		srv, target := build(2, 300, 0)
+		resp := call(t, srv, map[string]any{"id": target, "limit": 50})
+		assert.Len(t, edgeRowsOf(t, resp), 2)
+		assert.EqualValues(t, 2, resp["total_edges"])
+		assert.EqualValues(t, 300, resp["name_only_candidates"])
+		assert.NotEqual(t, true, resp["truncated"])
+		assert.Equal(t, 2, summaryNRefs(resp))
+	})
+
+	t.Run("2 bound + 300 candidates expanded limit 0", func(t *testing.T) {
+		srv, target := build(2, 300, 0)
+		resp := call(t, srv, map[string]any{"id": target, "min_tier": graph.OriginTextMatched})
+		assert.Len(t, edgeRowsOf(t, resp), 202)
+		assert.EqualValues(t, 302, resp["total_edges"])
+		assert.EqualValues(t, 302, summaryNRefs(resp))
+		assert.EqualValues(t, 300, resp["name_only_candidates"])
+		assert.Equal(t, true, resp["truncated"])
+	})
+
+	t.Run("2 bound + 300 candidates expanded limit 50", func(t *testing.T) {
+		srv, target := build(2, 300, 0)
+		resp := call(t, srv, map[string]any{"id": target, "min_tier": graph.OriginTextMatched, "limit": 50})
+		assert.Len(t, edgeRowsOf(t, resp), 50)
+		assert.EqualValues(t, 302, resp["total_edges"])
+		assert.EqualValues(t, 302, summaryNRefs(resp))
+		assert.EqualValues(t, 300, resp["name_only_candidates"])
+		assert.Equal(t, true, resp["truncated"])
+	})
+
+	t.Run("201 candidates only 5 match filter", func(t *testing.T) {
+		srv, target := build(0, 201, 5)
+		resp := call(t, srv, map[string]any{
+			"id": target, "min_tier": graph.OriginTextMatched, "return_usage": graph.ReturnUsageAssigned,
+		})
+		assert.Len(t, edgeRowsOf(t, resp), 5)
+		assert.EqualValues(t, 5, resp["total_edges"])
+		assert.EqualValues(t, 5, summaryNRefs(resp))
+		assert.EqualValues(t, 201, resp["name_only_candidates"])
+		assert.NotEqual(t, true, resp["truncated"])
+	})
+
+	t.Run("exactly 200 matching candidates", func(t *testing.T) {
+		srv, target := build(0, 200, 200)
+		resp := call(t, srv, map[string]any{
+			"id": target, "min_tier": graph.OriginTextMatched, "return_usage": graph.ReturnUsageAssigned,
+		})
+		assert.Len(t, edgeRowsOf(t, resp), 200)
+		assert.EqualValues(t, 200, resp["total_edges"])
+		assert.EqualValues(t, 200, summaryNRefs(resp))
+		assert.EqualValues(t, 200, resp["name_only_candidates"])
+		assert.NotEqual(t, true, resp["truncated"])
+	})
+}
+
 func TestFindUsages_CandidateCapBeyond200AndPartialCut(t *testing.T) {
 	g := graph.New()
 	const target = "pkg/target.go::Target"
@@ -473,18 +639,31 @@ func TestFindUsages_CandidateCapBeyond200AndPartialCut(t *testing.T) {
 		"return_usage": graph.ReturnUsageAssigned, "limit": 0, "max_bytes": 0,
 	}))
 	assert.EqualValues(t, 201, matched["name_only_candidates"])
+	assert.EqualValues(t, 5, matched["total_edges"])
 	rows := edgeRowsOf(t, matched)
 	require.Len(t, rows, 5)
 	assert.NotEqual(t, true, matched["truncated"], "only 5 rows matched, so the row cap did not cut")
 
-	// Unfiltered expansion hits the 200-row candidate cap: count exact, cut
-	// reported as partial even with limit:0 (which removes only the page cap).
+	// Unfiltered expansion hits the 200-row candidate cap: count and pre-cap
+	// total stay exact, and the cut is reported even with limit:0.
 	all := decodeJSONResult(t, callTool(t, srv, "find_usages", map[string]any{
 		"id": target, "min_tier": graph.OriginTextMatched, "limit": 0, "max_bytes": 0,
 	}))
 	assert.EqualValues(t, 201, all["name_only_candidates"])
+	assert.EqualValues(t, 201, all["total_edges"])
 	assert.Len(t, edgeRowsOf(t, all), 200)
 	assert.Equal(t, true, all["truncated"])
+
+	gcx := findUsagesText(t, srv, map[string]any{
+		"id": target, "min_tier": graph.OriginTextMatched, "limit": 0, "max_bytes": 0, "format": "gcx",
+	})
+	assert.Contains(t, gcx, "total_edges=201")
+	assert.Contains(t, gcx, "truncated=true")
+
+	compact := findUsagesText(t, srv, map[string]any{
+		"id": target, "min_tier": graph.OriginTextMatched, "limit": 0, "max_bytes": 0, "compact": true,
+	})
+	assert.Contains(t, compact, "edges: 200 of 201 total")
 }
 
 func TestFindUsages_FiltersReportedAsTierCaveat(t *testing.T) {
@@ -525,6 +704,17 @@ func TestFindUsages_ReadIsolationOnMemoryGraph(t *testing.T) {
 	g.AddBatch(nil, []*graph.Edge{strong, unstamped, placeholder})
 	srv := adaptiveServer(t, g)
 
+	// The response copy carries origin_unstamped without touching the store.
+	def := decodeJSONResult(t, callTool(t, srv, "find_usages", map[string]any{"id": target}))
+	foundRaw := false
+	for _, row := range edgeRowsOf(t, def) {
+		if row["from"] == unstamped.From {
+			foundRaw = true
+			assert.EqualValues(t, true, row["origin_unstamped"])
+		}
+	}
+	require.True(t, foundRaw, "unstamped legacy row must survive default selection")
+
 	// Concurrent alternating expanded/default queries exercise the shared
 	// store edges under the race detector.
 	var wg sync.WaitGroup
@@ -561,6 +751,7 @@ func TestFindUsages_ReadIsolationOnMemoryGraph(t *testing.T) {
 			assert.Len(t, e.Meta, 2, "no display writes into borrowed Meta")
 		case unstamped.From:
 			assert.Empty(t, e.Origin)
+			assert.False(t, e.OriginUnstamped, "origin_unstamped is a wire-only response marker")
 			assert.Empty(t, e.ConfidenceLabel)
 			assert.Empty(t, e.Context)
 			assert.Empty(t, e.ReturnUsage)
