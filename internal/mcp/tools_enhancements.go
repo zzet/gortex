@@ -44,7 +44,7 @@ func (s *Server) registerEnhancementTools() {
 	// verify_change
 	s.addTool(
 		mcp.NewTool("verify_change",
-			mcp.WithDescription("Given proposed signature changes, checks all callers and interface implementors for contract violations. Use before refactoring to catch breaking changes."),
+			mcp.WithDescription("Checks parameters against direct callers and implementors. Flags Go pointer/value receiver changes. Reports return usage, not type compatibility."),
 			mcp.WithString("changes", mcp.Required(), mcp.Description("JSON array of {symbol_id, new_signature} objects")),
 			mcp.WithBoolean("compact", mcp.Description("One-line-per-violation text output")),
 		),
