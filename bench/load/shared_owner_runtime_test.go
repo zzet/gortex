@@ -76,15 +76,27 @@ func TestSharedRuntimeLeavesPointAccountingUnchanged(t *testing.T) {
 }
 
 func TestEditProbeLocalFileACKWaitRequiresOwnedCountedEvidence(t *testing.T) {
-	for _, name := range []string{"bound", "refusal", "replayed", "full", "foreign receipt", "foreign mutation", "foreign commit", "foreign content", "missing count", "missing P/B"} {
+	for _, edit := range []struct{ tool, producer, outcome string }{
+		{"edit.file", "edit_file", "applied"},
+		{"edit.symbol", "edit_symbol", "applied"},
+		{"edit.write", "write_file", "overwritten"},
+	} {
+		t.Run(edit.tool, func(t *testing.T) {
+			testLocalACKWait(t, edit.tool, edit.producer, edit.outcome)
+		})
+	}
+}
+
+func testLocalACKWait(t *testing.T, tool, producer, outcome string) {
+	for _, name := range []string{"bound", "foreign tool", "refusal", "replayed", "full", "foreign receipt", "foreign mutation", "foreign commit", "foreign content", "missing count", "missing P/B"} {
 		t.Run(name, func(t *testing.T) {
 			ack := map[string]any{
-				"status": "applied", "disk_status": "committed", "ack_mode": "local",
+				"status": outcome, "disk_status": "committed", "ack_mode": "local",
 				"mutation_id": "mutation-a", "mutation_receipt": "receipt-a",
 				"commit_seq": json.Number("2"), "content_sha256": "content-a",
 			}
 			status := editProbeAccountingFixture()
-			status["found"], status["tool"] = true, "edit_file"
+			status["found"], status["tool"] = true, producer
 			for _, field := range []string{"disk_status", "ack_mode", "mutation_id", "commit_seq", "content_sha256"} {
 				status[field] = ack[field]
 			}
@@ -96,7 +108,21 @@ func TestEditProbeLocalFileACKWaitRequiresOwnedCountedEvidence(t *testing.T) {
 			window["counts"] = map[string]any{"reindex_wait": map[string]any{
 				"started": json.Number("1"), "completed": json.Number("1"), "not_applicable": json.Number("1"),
 			}}
+			if tool == "edit.symbol" {
+				window["caller_response_ready_ms"] = json.Number("6")
+				window["parse_scope"] = "not_applicable_text_splice"
+				window["phase_states"].(map[string]any)["parse"] = "not_applicable"
+				window["observed_execution_ms"].(map[string]any)["parse"] = nil
+			}
 			switch name {
+			case "foreign tool":
+				for _, other := range []string{"edit_file", "edit_symbol", "write_file"} {
+					status["tool"] = other
+					if other != producer && editProbeCountedNoWait(ack, status, tool, "mutation-a", "") {
+						t.Fatalf("accepted a receipt from %s", other)
+					}
+				}
+				return
 			case "refusal":
 				ack["status"] = "refused"
 			case "replayed":
@@ -118,8 +144,8 @@ func TestEditProbeLocalFileACKWaitRequiresOwnedCountedEvidence(t *testing.T) {
 				delete(status, "requested_background")
 			}
 			runtime := &editProbeRuntime{}
-			owned := localFileAcknowledgementMatches(ack, status, "edit.file", "mutation-a")
-			got := runtime.accountingForStatus(t.Context(), status, "receipt-a", "edit.file", owned)
+			owned := editProbeCountedNoWait(ack, status, tool, "mutation-a", "")
+			got := runtime.accountingForStatus(t.Context(), status, "receipt-a", tool, owned)
 			missingWait := slices.Contains(got.Reasons, "missing applicable A phase reindex_wait")
 			if missingWait != (name != "bound" && name != "missing P/B") {
 				t.Fatalf("unexpected wait disposition: %+v", got)
