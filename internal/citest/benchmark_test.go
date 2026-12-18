@@ -11,9 +11,15 @@ import (
 	"testing"
 )
 
+func TestBenchmarkQueryCorpusExcludesTests(t *testing.T) {
+	if !queryExcludesTests(filepath.Join("..", "..")) {
+		t.Fatal(".gortex.yaml changed: re-audit the **/*_test.go exclusion and include overrides, then update the hash in queryExcludesTests")
+	}
+}
+
 func newBenchmarkFixture(t *testing.T) *fixture {
 	t.Helper()
-	f := newLoadClientFixture(t)
+	f := newFixture(t)
 	config, err := os.ReadFile(filepath.Join("..", "..", ".gortex.yaml"))
 	if err != nil {
 		t.Fatal(err)
@@ -33,6 +39,7 @@ func BenchmarkQuery(b *testing.B) { if helper.Value() != 42 { b.Fatal("bad input
 }
 
 func TestBenchmarkRetainsAffectedRootsAndRuntimeInputs(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		path, selected string
 	}{
@@ -44,6 +51,7 @@ func TestBenchmarkRetainsAffectedRootsAndRuntimeInputs(t *testing.T) {
 		{"internal/mcp/value.go", "internal/mcp"}, // query corpus, not an import
 	} {
 		t.Run(tc.path, func(t *testing.T) {
+			t.Parallel()
 			f := newBenchmarkFixture(t)
 			// With two owners even a graph edit might look like just an audit.
 			f.write("consumer/value_test.go", f.read("consumer/value_test.go")+"\n// changed\n")
@@ -57,6 +65,7 @@ func TestBenchmarkRetainsAffectedRootsAndRuntimeInputs(t *testing.T) {
 }
 
 func TestBenchmarkOnlySkipsVerifiedUnrelatedTests(t *testing.T) {
+	t.Parallel()
 	f := newBenchmarkFixture(t)
 	event := f.pullRequestEvent(f.change("leaf/value_test.go"))
 	body, err := json.Marshal(eventPayload(event))
@@ -73,7 +82,7 @@ func TestBenchmarkOnlySkipsVerifiedUnrelatedTests(t *testing.T) {
 		t.Fatal(err)
 	}
 	if m.Scope != ScopeStandard || m.Benchmark != benchmarkUnrelated || !strings.Contains(stdout.String(), m.Benchmark.Reason) || !strings.Contains(f.read("outputs"), "benchmark=skip\nbenchmark_reason="+m.Benchmark.Reason+"\n") {
-		t.Fatalf("missing skip evidence: %+v\n%s", m.Benchmark, &stdout)
+		t.Fatalf("expected a verified test-only skip, got %s: %s\n%s", m.Benchmark.Action, m.Benchmark.Reason, &stdout)
 	}
 	target := f.useLinuxValidationTarget()
 	got, err := f.planner.Validate(t.Context(), m, target, m.Census[target])
@@ -104,8 +113,10 @@ func TestBenchmarkOnlySkipsVerifiedUnrelatedTests(t *testing.T) {
 }
 
 func TestBenchmarkUncertainInputsKeepTheJob(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"missing root", "different query corpus", "dropped build tag", "added build tag", "mixed markdown", "unknown resource"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			f := newBenchmarkFixture(t)
 			const test = "leaf/value_test.go"
 			switch kind {
@@ -131,11 +142,15 @@ func TestBenchmarkUncertainInputsKeepTheJob(t *testing.T) {
 			if m.Benchmark.Action != "run" || (m.Mode == "full") != (kind == "unknown resource") {
 				t.Fatalf("%s: %s, %+v", m.Mode, m.Reason, m.Benchmark)
 			}
+			if kind == "different query corpus" && !strings.Contains(m.Summary(), ".gortex.yaml") {
+				t.Fatalf("summary did not explain the changed query corpus: %s", m.Summary())
+			}
 		})
 	}
 }
 
 func TestBenchmarkCommandRunsEveryRootAndPropagatesFailure(t *testing.T) {
+	t.Parallel()
 	f := newBenchmarkFixture(t)
 	for _, suffix := range benchmarkRoots {
 		dir := strings.TrimPrefix(suffix, "/")

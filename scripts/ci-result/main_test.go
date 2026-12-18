@@ -62,6 +62,7 @@ func TestCIResultGateAcceptsValidReceipts(t *testing.T) {
 		results     map[string]string
 	}{
 		{name: "affected PR without macOS", event: "pull_request"},
+		{name: "unverified query corpus", event: "pull_request", outputs: map[string]string{"benchmark_reason": citest.BenchmarkConfigReason}},
 		{name: "affected PR with macOS", event: "pull_request", outputs: map[string]string{"macos": "true"}},
 		{name: "explicit empty PR", event: "pull_request",
 			outputs: map[string]string{"has_tests": "false", "empty_ok": "true", "matrix": `{"include":[]}`},
@@ -253,7 +254,8 @@ func TestCIResultRequiresExactMicrobenchmarkDecision(t *testing.T) {
 	}
 	for _, overrides := range []map[string]string{
 		{"benchmark": "run"}, {"benchmark": "optional"}, {"benchmark_reason": ""},
-		{"benchmark_reason": citest.BenchmarkRequiredReason}, {"benchmark_reason": citest.BenchmarkScopeReason},
+		{"benchmark_reason": citest.BenchmarkRequiredReason}, {"benchmark_reason": citest.BenchmarkConfigReason},
+		{"benchmark_reason": citest.BenchmarkScopeReason},
 		{"mode": "full", "deep": "true"}, {"macos": "true"},
 		{"matrix": `{"include":[{"os":"windows-latest","partition":"rest"}]}`},
 		{"has_tests": "false", "empty_ok": "true", "matrix": `{"include":[]}`},

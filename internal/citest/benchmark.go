@@ -22,6 +22,7 @@ type BenchmarkPlan struct {
 
 const (
 	BenchmarkRequiredReason  = "Benchmark inputs changed or could not be ruled out."
+	BenchmarkConfigReason    = "Query corpus configuration (.gortex.yaml) changed or could not be verified."
 	BenchmarkUnrelatedReason = "Only tests outside the benchmark packages changed; the query corpus excludes them."
 	BenchmarkScopeReason     = "The verified job scope exempts microbenchmarks."
 	BenchmarkNonPRReason     = "Microbenchmarks run only on pull requests."
@@ -29,6 +30,7 @@ const (
 
 var (
 	benchmarkRequired  = BenchmarkPlan{"run", BenchmarkRequiredReason}
+	benchmarkConfig    = BenchmarkPlan{"run", BenchmarkConfigReason}
 	benchmarkUnrelated = BenchmarkPlan{"skip", BenchmarkUnrelatedReason}
 	benchmarkExempt    = BenchmarkPlan{"skip", BenchmarkScopeReason}
 	benchmarkNonPR     = BenchmarkPlan{"skip", BenchmarkNonPRReason}
@@ -50,7 +52,7 @@ func (m *Manifest) ValidBenchmark() bool {
 	if m.Event != "pull_request" && m.Mode != "full" {
 		return false
 	}
-	if m.Benchmark != benchmarkUnrelated {
+	if m.Benchmark != benchmarkUnrelated && m.Benchmark != benchmarkConfig {
 		return m.Benchmark == m.defaultBenchmark()
 	}
 	if m.Event != "pull_request" || m.Scope != ScopeStandard || m.Mode != "affected" || m.Deep || m.EmptyOK || m.MacOS.Selected {
@@ -103,7 +105,7 @@ func (p *Planner) planBenchmark(ctx context.Context, m *Manifest, g *Graph, chan
 		}
 	}
 	if !queryExcludesTests(p.Root) {
-		return benchmarkRequired
+		return benchmarkConfig
 	}
 	return benchmarkUnrelated
 }
