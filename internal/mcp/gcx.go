@@ -599,8 +599,14 @@ func encodeFindUsages(sg *query.SubGraph, g graph.NodeGetter) ([]byte, error) {
 	}
 	meta = append(meta, zeroEdgeCaveatMeta(sg.Caveat)...)
 	meta = append(meta, tierFilteredCaveatMeta(sg.TierFiltered)...)
+	if sg.HeuristicSuppressed > 0 {
+		meta = append(meta, "heuristic_suppressed", fmt.Sprintf("%d", sg.HeuristicSuppressed))
+	}
 	if sg.TextMatchedSuppressed > 0 {
 		meta = append(meta, "text_matched_suppressed", fmt.Sprintf("%d", sg.TextMatchedSuppressed))
+	}
+	if sg.NameOnlyCandidates > 0 {
+		meta = append(meta, "name_only_candidates", fmt.Sprintf("%d", sg.NameOnlyCandidates))
 	}
 	if s := sg.UsageSummary; s != nil {
 		// Completeness rollup, same three numbers as the JSON / TOON
@@ -614,7 +620,7 @@ func encodeFindUsages(sg *query.SubGraph, g graph.NodeGetter) ([]byte, error) {
 		)
 	}
 	enc := newGCX(&buf, "find_usages",
-		[]string{"from", "to", "edge_kind", "context", "return_usage", "origin", "tier", "confidence", "from_name", "from_path", "from_line", "from_is_test", "from_test_role", "from_test_runner", "from_type_flavor", "from_ui_component"},
+		[]string{"from", "to", "edge_kind", "context", "return_usage", "origin", "tier", "confidence", "name_only", "from_name", "from_path", "from_line", "from_is_test", "from_test_role", "from_test_runner", "from_type_flavor", "from_ui_component"},
 		meta...,
 	)
 	nodeIdx := indexNodes(sg.Nodes)
@@ -644,7 +650,7 @@ func encodeFindUsages(sg *query.SubGraph, g graph.NodeGetter) ([]byte, error) {
 		}
 		ftf, fuc := usageFromFlavor(g, e.From, fn)
 		if err := enc.WriteRow(
-			e.From, e.To, string(e.Kind), e.Context, e.ReturnUsage, e.Origin, tier, e.Confidence,
+			e.From, e.To, string(e.Kind), e.Context, e.ReturnUsage, e.Origin, tier, e.Confidence, e.NameOnly,
 			fname, fpath, fline, graph.NodeIsTest(g, fn), nodeTestRole(fn), nodeTestRunner(fn), ftf, fuc,
 		); err != nil {
 			return nil, err
@@ -706,8 +712,15 @@ func encodeSubGraph(tool string, sg *query.SubGraph, g graph.NodeGetter) ([]byte
 	}
 	edgeMeta := []string{"count", fmt.Sprintf("%d", len(sg.Edges))}
 	edgeMeta = append(edgeMeta, zeroEdgeCaveatMeta(sg.Caveat)...)
+	edgeMeta = append(edgeMeta, tierFilteredCaveatMeta(sg.TierFiltered)...)
+	if sg.HeuristicSuppressed > 0 {
+		edgeMeta = append(edgeMeta, "heuristic_suppressed", fmt.Sprintf("%d", sg.HeuristicSuppressed))
+	}
 	if sg.TextMatchedSuppressed > 0 {
 		edgeMeta = append(edgeMeta, "text_matched_suppressed", fmt.Sprintf("%d", sg.TextMatchedSuppressed))
+	}
+	if sg.NameOnlyCandidates > 0 {
+		edgeMeta = append(edgeMeta, "name_only_candidates", fmt.Sprintf("%d", sg.NameOnlyCandidates))
 	}
 	edgeEnc := newGCX(&buf, tool+".edges",
 		// line + file_path on the edge let the caller distinguish two
@@ -715,7 +728,7 @@ func encodeSubGraph(tool string, sg *query.SubGraph, g graph.NodeGetter) ([]byte
 		// walk_graph / get_callers / get_call_chain etc. surfaced
 		// duplicate-looking rows that an agent couldn't tell apart and
 		// couldn't jump to.
-		[]string{"from", "to", "kind", "origin", "tier", "via", "confidence", "label", "line", "file_path"},
+		[]string{"from", "to", "kind", "origin", "tier", "via", "confidence", "label", "name_only", "line", "file_path"},
 		edgeMeta...,
 	)
 	for _, e := range sg.Edges {
@@ -733,7 +746,7 @@ func encodeSubGraph(tool string, sg *query.SubGraph, g graph.NodeGetter) ([]byte
 				via = graph.ViaLabelFor(v)
 			}
 		}
-		if err := edgeEnc.WriteRow(e.From, e.To, string(e.Kind), e.Origin, tier, via, e.Confidence, label, e.Line, e.FilePath); err != nil {
+		if err := edgeEnc.WriteRow(e.From, e.To, string(e.Kind), e.Origin, tier, via, e.Confidence, label, e.NameOnly, e.Line, e.FilePath); err != nil {
 			return nil, err
 		}
 	}

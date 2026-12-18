@@ -51,9 +51,20 @@ const nameOnlyRepoNarrowMax = 4
 // number of unbound call sites naming the symbol, and up to
 // NameOnlyCandidateCap of them projected as edges pointing at the symbol.
 type NameOnlyCandidates struct {
-	Total int
-	Edges []*graph.Edge
-	Nodes []*graph.Node
+	Total     int
+	Truncated bool // candidate row cap cut eligible rows; Total stays exact
+	Edges     []*graph.Edge
+	Nodes     []*graph.Node
+}
+
+// NameOnlyOptions controls a name-only candidate lookup. IncludeRows=false is
+// the count-only fast path: it skips sorting, projection, metadata copies and
+// node materialization unless scope/test filtering needs source lookups.
+// Match, when set, filters emitted rows by requested usage predicates without
+// changing Total (which stays independent of usage row filters).
+type NameOnlyOptions struct {
+	IncludeRows bool
+	Match       func(e *graph.Edge, from *graph.Node) bool
 }
 
 // FindNameOnlyCandidates returns the unbound call sites naming node.
@@ -65,6 +76,13 @@ type NameOnlyCandidates struct {
 // mutated — stamped at the text_matched tier with Meta["name_only"] so
 // no consumer can mistake one for a resolved binding.
 func (e *Engine) FindNameOnlyCandidates(node *graph.Node, bound []*graph.Edge, opts QueryOptions) NameOnlyCandidates {
+	return e.FindNameOnlyCandidatesWithOptions(node, bound, opts, NameOnlyOptions{IncludeRows: true})
+}
+
+// FindNameOnlyCandidatesWithOptions is FindNameOnlyCandidates with explicit
+// row-materialization and row-predicate controls shared by find_usages and
+// get_callers.
+func (e *Engine) FindNameOnlyCandidatesWithOptions(node *graph.Node, bound []*graph.Edge, opts QueryOptions, no NameOnlyOptions) NameOnlyCandidates {
 	var out NameOnlyCandidates
 	if e == nil || node == nil {
 		return out
@@ -75,8 +93,12 @@ func (e *Engine) FindNameOnlyCandidates(node *graph.Node, bound []*graph.Edge, o
 			seen[callSiteKeyOf(b)] = struct{}{}
 		}
 	}
-	fromIDs := make([]string, 0, 32)
+	needSource := opts.hasScopeFilter() || opts.ExcludeTests || no.IncludeRows
 	var candidates []*graph.Edge
+	var fromIDs []string
+	if needSource {
+		fromIDs = make([]string, 0, 32)
+	}
 	// One batched reverse lookup for all four placeholder shapes — on a
 	// disk backend the per-id form would be four query round-trips on the
 	// find_usages / get_callers hot path.
@@ -92,42 +114,56 @@ func (e *Engine) FindNameOnlyCandidates(node *graph.Node, bound []*graph.Edge, o
 				continue
 			}
 			seen[key] = struct{}{}
+			if !needSource {
+				out.Total++
+				continue
+			}
 			candidates = append(candidates, edge)
 			fromIDs = append(fromIDs, edge.From)
 		}
 	}
+	if !needSource {
+		return out
+	}
 	if len(candidates) == 0 {
 		return out
 	}
-	// Deterministic order — GetInEdges across several placeholders has no
-	// inherent ordering, and the cap below must not slice an arbitrary
-	// subset differently on each call.
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].FilePath != candidates[j].FilePath {
-			return candidates[i].FilePath < candidates[j].FilePath
-		}
-		if candidates[i].Line != candidates[j].Line {
-			return candidates[i].Line < candidates[j].Line
-		}
-		return candidates[i].From < candidates[j].From
-	})
-	out.Total = len(candidates)
-
-	// Scope filtering needs the source node, and the response needs it as
-	// a row — one batched lookup covers both.
+	if no.IncludeRows {
+		// Deterministic order — GetInEdges across several placeholders has no
+		// inherent ordering, and the cap below must not slice an arbitrary
+		// subset differently on each call.
+		sort.SliceStable(candidates, func(i, j int) bool {
+			if candidates[i].FilePath != candidates[j].FilePath {
+				return candidates[i].FilePath < candidates[j].FilePath
+			}
+			if candidates[i].Line != candidates[j].Line {
+				return candidates[i].Line < candidates[j].Line
+			}
+			return candidates[i].From < candidates[j].From
+		})
+	}
 	fromByID := e.g.GetNodesByIDs(fromIDs)
-	nodes := make(map[string]*graph.Node, len(fromIDs))
+	var nodes map[string]*graph.Node
+	if no.IncludeRows {
+		nodes = make(map[string]*graph.Node, len(fromIDs))
+	}
 	for _, edge := range candidates {
 		from := fromByID[edge.From]
 		if opts.hasScopeFilter() && (from == nil || !opts.ScopeAllows(from)) {
-			out.Total--
 			continue
 		}
 		if opts.ExcludeTests && e.isTestSource(from) {
-			out.Total--
+			continue
+		}
+		out.Total++
+		if !no.IncludeRows {
+			continue
+		}
+		if no.Match != nil && !no.Match(edge, from) {
 			continue
 		}
 		if len(out.Edges) >= NameOnlyCandidateCap {
+			out.Truncated = true
 			continue
 		}
 		out.Edges = append(out.Edges, projectNameOnlyEdge(edge, node.ID))
@@ -135,10 +171,12 @@ func (e *Engine) FindNameOnlyCandidates(node *graph.Node, bound []*graph.Edge, o
 			nodes[from.ID] = from
 		}
 	}
-	for _, n := range nodes {
-		out.Nodes = append(out.Nodes, n)
+	if no.IncludeRows {
+		for _, n := range nodes {
+			out.Nodes = append(out.Nodes, n)
+		}
+		sort.Slice(out.Nodes, func(i, j int) bool { return out.Nodes[i].ID < out.Nodes[j].ID })
 	}
-	sort.Slice(out.Nodes, func(i, j int) bool { return out.Nodes[i].ID < out.Nodes[j].ID })
 	return out
 }
 
@@ -183,11 +221,28 @@ func (sg *SubGraph) AttachNameOnlyCandidates(c NameOnlyCandidates, include bool)
 	if !include {
 		return
 	}
+	sg.AddNameOnlyCandidateRows(c)
+	sg.TotalNodes = len(sg.Nodes)
+	sg.TotalEdges = len(sg.Edges)
+}
+
+// AddNameOnlyCandidateRows merges already-projected candidate rows and their
+// source nodes into sg without touching totals. Callers refresh totals after
+// the full selection/pruning step.
+func (sg *SubGraph) AddNameOnlyCandidateRows(c NameOnlyCandidates) {
+	if sg == nil || len(c.Edges) == 0 {
+		return
+	}
 	have := make(map[string]struct{}, len(sg.Nodes))
 	for _, n := range sg.Nodes {
-		have[n.ID] = struct{}{}
+		if n != nil {
+			have[n.ID] = struct{}{}
+		}
 	}
 	for _, n := range c.Nodes {
+		if n == nil {
+			continue
+		}
 		if _, dup := have[n.ID]; dup {
 			continue
 		}
@@ -195,8 +250,6 @@ func (sg *SubGraph) AttachNameOnlyCandidates(c NameOnlyCandidates, include bool)
 		sg.Nodes = append(sg.Nodes, n)
 	}
 	sg.Edges = append(sg.Edges, c.Edges...)
-	sg.TotalNodes = len(sg.Nodes)
-	sg.TotalEdges = len(sg.Edges)
 }
 
 // projectNameOnlyEdge copies edge with its target rewritten to targetID

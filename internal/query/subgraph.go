@@ -19,10 +19,15 @@ type SubGraph struct {
 	TotalNodes int           `json:"total_nodes"`
 	TotalEdges int           `json:"total_edges"`
 	Truncated  bool          `json:"truncated"`
-	// TextMatchedSuppressed counts name-only (text_matched) edges dropped
-	// by the adaptive default: once the result carries resolver-verified
-	// evidence for the symbol, the name-only fan-out is redundant noise.
-	// Zero — and omitted — when nothing was suppressed. Re-run with
+	// HeuristicSuppressed counts bound rows hidden by the adaptive default:
+	// confirmed evidence (ast_resolved or better) hides ast_inferred and
+	// weaker; ast_inferred hides name-only matches. Speculative edges are
+	// outside this decision. Zero — and omitted — when nothing was hidden.
+	HeuristicSuppressed int `json:"heuristic_suppressed,omitempty"`
+	// TextMatchedSuppressed is the normalized text_matched subset of
+	// HeuristicSuppressed — not a second count to add. It counts rows whose
+	// effective origin is text_matched (including unstamped zero-confidence
+	// edges), so older consumers keep their meaning. Re-run with
 	// min_tier:"text_matched" to include the hidden rows.
 	TextMatchedSuppressed int `json:"text_matched_suppressed,omitempty"`
 	// NameOnlyCandidates counts call sites that name this symbol but never
@@ -352,12 +357,15 @@ func (sg *SubGraph) FilterByMinTier(minTier string) {
 	if minTier == "" || sg == nil {
 		return
 	}
-	kept := make([]*graph.Edge, 0, len(sg.Edges))
+	kept := sg.Edges[:0]
 	dropped := 0
 	maxDroppedRank := -1
 	maxDroppedOrigin := ""
 	for _, e := range sg.Edges {
-		origin := effectiveOrigin(e)
+		if e == nil {
+			continue
+		}
+		origin := edgePolicyOrigin(e)
 		if graph.MeetsMinTier(origin, minTier) {
 			kept = append(kept, e)
 			continue
@@ -392,7 +400,7 @@ func (sg *SubGraph) FilterByMinTier(minTier string) {
 func SortEdgesForPage(edges []*graph.Edge) {
 	sort.SliceStable(edges, func(i, j int) bool {
 		a, b := edges[i], edges[j]
-		ar, br := graph.OriginRank(effectiveOrigin(a)), graph.OriginRank(effectiveOrigin(b))
+		ar, br := graph.OriginRank(edgePolicyOrigin(a)), graph.OriginRank(edgePolicyOrigin(b))
 		if ar != br {
 			return ar > br
 		}
@@ -457,85 +465,375 @@ func UsageSummaryOf(sg *SubGraph, g graph.NodeGetter) *UsageSummary {
 	return &UsageSummary{NRefs: len(sg.Edges), NFiles: len(files), NTestRefs: testRefs}
 }
 
-// effectiveOrigin returns the edge's origin tier, backfilled for edges
-// produced before Origin existed (or by providers not yet stamping it).
-func effectiveOrigin(e *graph.Edge) string {
-	if e.Origin != "" {
-		return e.Origin
-	}
-	src, _ := e.Meta["semantic_source"].(string)
-	return graph.DefaultOriginFor(e.Kind, e.Confidence, src)
+// IsSpeculativeUsageEdge reports whether an edge belongs to the opt-in
+// speculative layer. The Meta marker is authoritative locally; the explicit
+// speculative origin keeps the distinction across JSON/federation where Meta
+// is not serialized.
+func IsSpeculativeUsageEdge(e *graph.Edge) bool {
+	return e != nil && (e.IsSpeculative() || e.EffectiveOrigin() == graph.OriginSpeculative)
 }
 
-// SuppressRedundantTextMatches drops text_matched edges when the result
-// also carries resolver-verified evidence (ast_inferred or better): once a
-// symbol has real resolved references, the name-only fan-out — every
-// same-named token in the repo — buries them. When text matches are the
-// ONLY evidence they are all kept, so recall through dynamic code paths
-// never regresses. Orphaned nodes are pruned; the drop count lands in
-// TextMatchedSuppressed. Callers apply this only when the user did not
-// pass an explicit min_tier.
-func (sg *SubGraph) SuppressRedundantTextMatches() {
-	if sg == nil || len(sg.Edges) == 0 {
-		return
+// edgePolicyOrigin returns the tier used for ordering and explicit floors.
+// Speculative evidence ranks below text_matched even when a producer left a
+// stronger raw Origin beside the speculative Meta marker.
+func edgePolicyOrigin(e *graph.Edge) string {
+	if IsSpeculativeUsageEdge(e) {
+		return graph.OriginSpeculative
 	}
-	textRank := graph.OriginRank(graph.OriginTextMatched)
-	stronger := false
-	for _, e := range sg.Edges {
-		if graph.OriginRank(effectiveOrigin(e)) > textRank {
-			stronger = true
-			break
+	return e.EffectiveOrigin()
+}
+
+// AdaptiveUsageOriginFloor returns the adaptive minimum origin tier for a
+// bound usage edge set, or "" when no adaptive suppression applies. Any
+// confirmed origin (ast_resolved or better) selects confirmed; otherwise any
+// ast_inferred row selects inferred; text-only and speculative rows never
+// trigger suppression. Speculative edges are ignored entirely.
+func AdaptiveUsageOriginFloor(edges []*graph.Edge) string {
+	return adaptiveUsageOriginFloor(edges, "")
+}
+
+func adaptiveUsageOriginFloor(edges []*graph.Edge, directTo string) string {
+	inferred := false
+	for _, e := range edges {
+		if e == nil || IsSpeculativeUsageEdge(e) || (directTo != "" && e.To != directTo) {
+			continue
+		}
+		origin := e.EffectiveOrigin()
+		if graph.OriginRank(origin) >= graph.OriginRank(graph.OriginASTResolved) {
+			return graph.OriginASTResolved
+		}
+		if origin == graph.OriginASTInferred {
+			inferred = true
 		}
 	}
-	if !stronger {
-		return
+	if inferred {
+		return graph.OriginASTInferred
 	}
-	kept := make([]*graph.Edge, 0, len(sg.Edges))
-	dropped := 0
-	for _, e := range sg.Edges {
-		// Drop exactly the text_matched tier. Untagged edges (rank 0)
-		// stay: they predate origin stamping and carry unknown — not
-		// low — confidence.
-		if e.Origin == graph.OriginTextMatched {
-			dropped++
+	return ""
+}
+
+// CompactUsageEdgesByOriginFloor compacts edges in place to those meeting
+// floor, returning the surviving slice and omission counts. Speculative edges
+// are retained outside the adaptive decision and never counted as hidden.
+// textHidden is the normalized text_matched subset of hidden.
+func CompactUsageEdgesByOriginFloor(edges []*graph.Edge, floor string) (kept []*graph.Edge, hidden, textHidden int) {
+	if floor == "" {
+		return edges, 0, 0
+	}
+	floorRank := graph.OriginRank(floor)
+	kept = edges[:0]
+	for _, e := range edges {
+		if e == nil {
+			continue
+		}
+		if IsSpeculativeUsageEdge(e) {
+			kept = append(kept, e)
+			continue
+		}
+		origin := e.EffectiveOrigin()
+		if graph.OriginRank(origin) < floorRank {
+			hidden++
+			if origin == graph.OriginTextMatched {
+				textHidden++
+			}
 			continue
 		}
 		kept = append(kept, e)
 	}
-	if dropped == 0 {
-		return
-	}
-	sg.Edges = kept
-	sg.TextMatchedSuppressed = dropped
-	referenced := make(map[string]struct{}, len(kept)*2)
-	for _, e := range kept {
-		referenced[e.From] = struct{}{}
-		referenced[e.To] = struct{}{}
-	}
-	nodes := make([]*graph.Node, 0, len(sg.Nodes))
-	for _, n := range sg.Nodes {
-		if _, ok := referenced[n.ID]; ok {
-			nodes = append(nodes, n)
-		}
-	}
-	sg.Nodes = nodes
+	return kept, hidden, textHidden
 }
 
-// FilterSpeculative drops best-guess speculative edges (Meta[speculative]=true)
-// unless include is true. Called with include=false by default on every
-// edge-returning query, so speculative dynamic-dispatch edges never pollute a
-// default result — they are opt-in only.
+// ApplyUsageSelection applies either the explicit min_tier floor or the
+// adaptive default to an already-filtered usage edge set. Explicit min_tier
+// bypasses adaptive selection; an empty min_tier picks the strongest available
+// evidence floor. Speculative edges must already be excluded or explicitly
+// included; they are outside the adaptive decision.
+func (sg *SubGraph) ApplyUsageSelection(minTier string) {
+	if sg == nil {
+		return
+	}
+	if minTier != "" {
+		sg.FilterByMinTier(minTier)
+		return
+	}
+	sg.SuppressRedundantTextMatches()
+}
+
+// SuppressionCaveatMessage returns the rider text for bound rows hidden by
+// adaptive selection when the target may be pending re-enrichment.
+func SuppressionCaveatMessage(hidden int) string {
+	return fmt.Sprintf(
+		"%d candidate usage(s) hidden pending re-verification; "+
+			"pass min_tier:\"text_matched\" to see them",
+		hidden)
+}
+
+// SuppressRedundantTextMatches applies the adaptive default (no explicit
+// min_tier). Confirmed evidence hides ast_inferred and weaker; inferred-only
+// evidence hides name-only matches; text-only evidence is kept intact.
+func (sg *SubGraph) SuppressRedundantTextMatches() {
+	if sg == nil || len(sg.Edges) == 0 {
+		return
+	}
+	floor := AdaptiveUsageOriginFloor(sg.Edges)
+	if floor == "" {
+		return
+	}
+	kept, hidden, textHidden := CompactUsageEdgesByOriginFloor(sg.Edges, floor)
+	sg.Edges = kept
+	if hidden > 0 {
+		sg.HeuristicSuppressed += hidden
+		sg.TextMatchedSuppressed += textHidden
+	}
+}
+
+// FilterSpeculative drops best-guess speculative edges (Meta[speculative]=true
+// or an explicit speculative origin) unless include is true. Called with
+// include=false by default on every edge-returning query, so speculative
+// dynamic-dispatch edges never pollute a default result — they are opt-in only.
 func (sg *SubGraph) FilterSpeculative(include bool) {
 	if include || sg == nil {
 		return
 	}
 	kept := sg.Edges[:0]
 	for _, e := range sg.Edges {
-		if !e.IsSpeculative() {
+		if !IsSpeculativeUsageEdge(e) {
 			kept = append(kept, e)
 		}
 	}
 	sg.Edges = kept
+}
+
+// SelectCallerGraph applies the usage provenance policy to a reverse caller
+// graph rooted at seedID. An explicit minTier filters every edge; the adaptive
+// default chooses its floor from direct incoming edges to the seed only, then
+// applies it to the admitted graph. Either way only edges on a surviving path
+// reaching the seed are kept, and callers are ordered direct-first, strongest
+// first within a hop. It returns newly hidden adaptive edge counts without
+// mutating the caller's suppression counters.
+func SelectCallerGraph(sg *SubGraph, seedID, explicitMinTier string, includeSpeculative bool) (hidden, textHidden int) {
+	if sg == nil {
+		return 0, 0
+	}
+	if !includeSpeculative {
+		sg.FilterSpeculative(false)
+	}
+	if explicitMinTier != "" {
+		below, maxOrigin := countUsageEdgesBelowMinTier(sg.Edges, explicitMinTier)
+		sg.FilterByMinTier(explicitMinTier)
+		PruneCallerGraphToSeed(sg, seedID)
+		if len(sg.Edges) == 0 && sg.TierFiltered == nil && below > 0 {
+			sg.TierFiltered = &graph.TierFilteredCaveat{
+				Class:             graph.TierFilteredClass,
+				EdgesBelowMinTier: below,
+				MaxAvailableTier:  maxOrigin,
+			}
+		}
+		OrderCallerGraph(sg, seedID)
+		return 0, 0
+	}
+	floor := adaptiveUsageOriginFloor(sg.Edges, seedID)
+	if floor != "" {
+		kept, h, th := CompactUsageEdgesByOriginFloor(sg.Edges, floor)
+		sg.Edges = kept
+		hidden, textHidden = h, th
+	}
+	PruneCallerGraphToSeed(sg, seedID)
+	OrderCallerGraph(sg, seedID)
+	return hidden, textHidden
+}
+
+func countUsageEdgesBelowMinTier(edges []*graph.Edge, minTier string) (dropped int, maxOrigin string) {
+	maxRank := -1
+	for _, e := range edges {
+		if e == nil {
+			continue
+		}
+		origin := edgePolicyOrigin(e)
+		if graph.MeetsMinTier(origin, minTier) {
+			continue
+		}
+		dropped++
+		if r := graph.OriginRank(origin); r > maxRank {
+			maxRank = r
+			maxOrigin = origin
+		}
+	}
+	return dropped, maxOrigin
+}
+
+// PruneCallerGraphToSeed keeps only nodes and edges on a directed path that
+// reaches seedID (edges point caller -> callee). Orphan nodes and their caller
+// notes are dropped; the seed node is always retained.
+func PruneCallerGraphToSeed(sg *SubGraph, seedID string) {
+	if sg == nil {
+		return
+	}
+	byTo := make(map[string][]*graph.Edge, len(sg.Nodes))
+	for _, e := range sg.Edges {
+		if e == nil {
+			continue
+		}
+		byTo[e.To] = append(byTo[e.To], e)
+	}
+	reachable := map[string]bool{seedID: true}
+	queue := []string{seedID}
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		for _, e := range byTo[cur] {
+			if e.From == "" || reachable[e.From] {
+				continue
+			}
+			reachable[e.From] = true
+			queue = append(queue, e.From)
+		}
+	}
+	keptEdges := sg.Edges[:0]
+	for _, e := range sg.Edges {
+		if e != nil && reachable[e.From] && reachable[e.To] {
+			keptEdges = append(keptEdges, e)
+		}
+	}
+	sg.Edges = keptEdges
+	keptNodes := sg.Nodes[:0]
+	for _, n := range sg.Nodes {
+		if n != nil && reachable[n.ID] {
+			keptNodes = append(keptNodes, n)
+		}
+	}
+	sg.Nodes = keptNodes
+	for id := range sg.CallerNotes {
+		if !reachable[id] {
+			delete(sg.CallerNotes, id)
+		}
+	}
+	if len(sg.CallerNotes) == 0 {
+		sg.CallerNotes = nil
+	}
+}
+
+func callerNodeHops(edges []*graph.Edge, seedID string) map[string]int {
+	byTo := make(map[string][]*graph.Edge, len(edges))
+	for _, e := range edges {
+		if e != nil {
+			byTo[e.To] = append(byTo[e.To], e)
+		}
+	}
+	hops := map[string]int{seedID: 0}
+	queue := []string{seedID}
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		nextHop := hops[cur] + 1
+		for _, e := range byTo[cur] {
+			if e.From == "" {
+				continue
+			}
+			if _, seen := hops[e.From]; seen {
+				continue
+			}
+			hops[e.From] = nextHop
+			queue = append(queue, e.From)
+		}
+	}
+	return hops
+}
+
+// OrderCallerGraph orders direct callers first and strongest evidence first
+// within a hop. Nodes sort [seed, hop1, hop2, ...], and edges sort by the
+// caller's hop before falling back to SortEdgesForPage's evidence order.
+func OrderCallerGraph(sg *SubGraph, seedID string) {
+	if sg == nil {
+		return
+	}
+	hops := callerNodeHops(sg.Edges, seedID)
+	type evidence struct {
+		rank       int
+		confidence float64
+		labelRank  int
+	}
+	better := func(a, b evidence) bool {
+		if a.rank != b.rank {
+			return a.rank > b.rank
+		}
+		if a.confidence != b.confidence {
+			return a.confidence > b.confidence
+		}
+		return a.labelRank > b.labelRank
+	}
+	best := make(map[string]evidence, len(sg.Nodes))
+	for _, e := range sg.Edges {
+		if e == nil {
+			continue
+		}
+		fromHop, ok := hops[e.From]
+		if !ok {
+			continue
+		}
+		if toHop, ok := hops[e.To]; ok && toHop >= fromHop {
+			continue
+		}
+		ev := evidence{
+			rank:       graph.OriginRank(edgePolicyOrigin(e)),
+			confidence: e.Confidence,
+			labelRank:  graph.ConfidenceLabelRank(e.ConfidenceLabel),
+		}
+		if cur, ok := best[e.From]; !ok || better(ev, cur) {
+			best[e.From] = ev
+		}
+	}
+	sort.SliceStable(sg.Nodes, func(i, j int) bool {
+		a, b := sg.Nodes[i], sg.Nodes[j]
+		if a == nil || b == nil {
+			return a != nil
+		}
+		if a.ID == seedID {
+			return b.ID != seedID
+		}
+		if b.ID == seedID {
+			return false
+		}
+		ah, aok := hops[a.ID]
+		bh, bok := hops[b.ID]
+		if aok != bok {
+			return aok
+		}
+		if ah != bh {
+			return ah < bh
+		}
+		ae, be := best[a.ID], best[b.ID]
+		if ae.rank != be.rank {
+			return ae.rank > be.rank
+		}
+		if ae.confidence != be.confidence {
+			return ae.confidence > be.confidence
+		}
+		if ae.labelRank != be.labelRank {
+			return ae.labelRank > be.labelRank
+		}
+		if a.FilePath != b.FilePath {
+			return a.FilePath < b.FilePath
+		}
+		if a.StartLine != b.StartLine {
+			return a.StartLine < b.StartLine
+		}
+		return a.ID < b.ID
+	})
+	SortEdgesForPage(sg.Edges)
+	sort.SliceStable(sg.Edges, func(i, j int) bool {
+		a, b := sg.Edges[i], sg.Edges[j]
+		if a == nil || b == nil {
+			return a != nil
+		}
+		ah, aok := hops[a.From]
+		bh, bok := hops[b.From]
+		if aok != bok {
+			return aok
+		}
+		if ah != bh {
+			return ah < bh
+		}
+		return false
+	})
 }
 
 // ToDot returns a Graphviz DOT representation of the subgraph.

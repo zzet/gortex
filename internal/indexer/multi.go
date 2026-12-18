@@ -3379,7 +3379,30 @@ func (idx *Indexer) installGoResolverContext() {
 	if mi == nil {
 		return
 	}
-	idx.resolver.SetGoModuleLookup(mi.trackedGoModules)
+	idx.resolver.SetGoModuleLookup(func() map[string]string {
+		modules := mi.trackedGoModules()
+		// Cold tracking resolves before the repo publishes its metadata or
+		// config entry, so trackedGoModules cannot see this repo's own go.mod
+		// yet. Supply the root identity from the checkout being indexed so an
+		// exact own-module selector earns its proven tier on first resolution,
+		// instead of falling through to a loose directory suffix match.
+		if idx.rootPath == "" || idx.repoPrefix == "" {
+			return modules
+		}
+		if _, known := modules[idx.repoPrefix]; known {
+			return modules
+		}
+		own := readGoModModule(idx.rootPath)
+		if own == "" {
+			return modules
+		}
+		merged := maps.Clone(modules)
+		if merged == nil {
+			merged = make(map[string]string, 1)
+		}
+		merged[idx.repoPrefix] = own
+		return merged
+	})
 	idx.resolver.SetGoModuleReplacementLookup(func() map[string][]resolver.GoModuleReplacement {
 		replacements := mi.trackedGoModuleReplacements()
 		if idx.rootPath == "" || mi.GetMetadata(idx.repoPrefix) != nil {

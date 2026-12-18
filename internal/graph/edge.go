@@ -981,11 +981,19 @@ func (e *Edge) EffectiveOrigin() string {
 	if e == nil {
 		return OriginASTResolved
 	}
-	if e.Origin != "" {
-		return e.Origin
+	return EffectiveOriginFor(e.Kind, e.Origin, e.Confidence, e.Meta)
+}
+
+// EffectiveOriginFor returns the provenance tier for explicit edge fields
+// using the same backfill rule as Edge.EffectiveOrigin. Callers that compare
+// or restore provenance without mutating a live Edge use this to avoid
+// duplicating the semantic_source/confidence fallback.
+func EffectiveOriginFor(kind EdgeKind, origin string, confidence float64, meta map[string]any) string {
+	if origin != "" {
+		return origin
 	}
-	sem, _ := e.Meta["semantic_source"].(string)
-	return DefaultOriginFor(e.Kind, e.Confidence, sem)
+	sem, _ := meta["semantic_source"].(string)
+	return DefaultOriginFor(kind, confidence, sem)
 }
 
 // ProvenanceWeight returns the centrality weight for an edge based on

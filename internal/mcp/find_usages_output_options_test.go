@@ -110,16 +110,18 @@ func TestFindUsages_LimitKeepsStrongestEvidence(t *testing.T) {
 	g := graph.New()
 	hot := &graph.Node{ID: "pkg/hot.go::Hot", Kind: graph.KindFunction, Name: "Hot", FilePath: "pkg/hot.go", StartLine: 1}
 	g.AddNode(hot)
-	// Weak rows first in insertion order, strong rows last.
+	// Lower confirmed rank first in insertion order, higher confirmed rank
+	// last. Both ranks survive adaptive selection, so the cap's ordering is
+	// genuinely exercised instead of starting from an already-filtered set.
 	for i := 0; i < 4; i++ {
-		file := fmt.Sprintf("pkg/weak%d.go", i)
-		caller := &graph.Node{ID: file + "::Weak", Kind: graph.KindFunction, Name: "Weak", FilePath: file, StartLine: 3}
-		g.AddNode(caller)
-		g.AddEdge(&graph.Edge{From: caller.ID, To: hot.ID, Kind: graph.EdgeCalls, FilePath: file, Line: 5, Origin: graph.OriginASTInferred, Confidence: 0.6})
-	}
-	for i := 0; i < 2; i++ {
 		file := fmt.Sprintf("pkg/strong%d.go", i)
 		caller := &graph.Node{ID: file + "::Strong", Kind: graph.KindFunction, Name: "Strong", FilePath: file, StartLine: 3}
+		g.AddNode(caller)
+		g.AddEdge(&graph.Edge{From: caller.ID, To: hot.ID, Kind: graph.EdgeCalls, FilePath: file, Line: 5, Origin: graph.OriginASTResolved, Confidence: 0.9})
+	}
+	for i := 0; i < 2; i++ {
+		file := fmt.Sprintf("pkg/top%d.go", i)
+		caller := &graph.Node{ID: file + "::Top", Kind: graph.KindFunction, Name: "Top", FilePath: file, StartLine: 3}
 		g.AddNode(caller)
 		g.AddEdge(&graph.Edge{From: caller.ID, To: hot.ID, Kind: graph.EdgeCalls, FilePath: file, Line: 5, Origin: graph.OriginLSPResolved, Confidence: 1.0})
 	}
@@ -198,15 +200,15 @@ func TestFindUsages_LimitOrdersReExportUnion(t *testing.T) {
 	canon := &graph.Node{ID: "src/middleware.ts::persist", Kind: graph.KindFunction, Name: "persist", FilePath: "src/middleware.ts", StartLine: 10}
 	g.AddNode(facade)
 	g.AddNode(canon)
-	g.AddEdge(&graph.Edge{From: facade.ID, To: canon.ID, Kind: graph.EdgeReExports, FilePath: "src/index.ts", Line: 1})
-	// Facade's own direct refs are weak; the canonical's usages are
-	// lsp_resolved. The merge appends the canonical set second, so an
-	// unsorted cut would keep the weak facade rows.
+	g.AddEdge(&graph.Edge{From: facade.ID, To: canon.ID, Kind: graph.EdgeReExports, FilePath: "src/index.ts", Line: 1, Origin: graph.OriginASTResolved, Confidence: 0.9})
+	// Facade's own direct refs are a lower confirmed rank; the canonical's
+	// usages are lsp_resolved. The merge appends the canonical set second,
+	// so an unsorted cut would keep the facade rows.
 	for i := 0; i < 2; i++ {
 		file := fmt.Sprintf("src/facadeuse%d.ts", i)
 		caller := &graph.Node{ID: file + "::useFacade", Kind: graph.KindFunction, Name: "useFacade", FilePath: file, StartLine: 3}
 		g.AddNode(caller)
-		g.AddEdge(&graph.Edge{From: caller.ID, To: facade.ID, Kind: graph.EdgeImports, FilePath: file, Line: 1, Origin: graph.OriginASTInferred, Confidence: 0.6})
+		g.AddEdge(&graph.Edge{From: caller.ID, To: facade.ID, Kind: graph.EdgeImports, FilePath: file, Line: 1, Origin: graph.OriginASTResolved, Confidence: 0.9})
 	}
 	for i := 0; i < 4; i++ {
 		file := fmt.Sprintf("src/canonuse%d.ts", i)
@@ -310,9 +312,9 @@ func TestFindUsages_TestLabelsMatchTheFilter(t *testing.T) {
 	for _, n := range []*graph.Node{target, prod, testFile, testParam} {
 		g.AddNode(n)
 	}
-	g.AddEdge(&graph.Edge{From: prod.ID, To: target.ID, Kind: graph.EdgeCalls, FilePath: "src/Consumer.cs", Line: 14})
-	g.AddEdge(&graph.Edge{From: testFile.ID, To: target.ID, Kind: graph.EdgeImports, FilePath: testFile.FilePath, Line: 1})
-	g.AddEdge(&graph.Edge{From: testParam.ID, To: target.ID, Kind: graph.EdgeReferences, FilePath: testParam.FilePath, Line: 20})
+	g.AddEdge(&graph.Edge{From: prod.ID, To: target.ID, Kind: graph.EdgeCalls, FilePath: "src/Consumer.cs", Line: 14, Origin: graph.OriginASTResolved, Confidence: 0.9})
+	g.AddEdge(&graph.Edge{From: testFile.ID, To: target.ID, Kind: graph.EdgeImports, FilePath: testFile.FilePath, Line: 1, Origin: graph.OriginASTResolved, Confidence: 0.9})
+	g.AddEdge(&graph.Edge{From: testParam.ID, To: target.ID, Kind: graph.EdgeReferences, FilePath: testParam.FilePath, Line: 20, Origin: graph.OriginASTResolved, Confidence: 0.9})
 	eng := query.NewEngine(g)
 	eng.SetSearch(search.NewNull())
 	srv := NewServer(eng, g, nil, nil, zap.NewNop(), nil)

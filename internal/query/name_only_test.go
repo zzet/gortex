@@ -276,3 +276,111 @@ func TestAttachNameOnlyCandidates_CountAlwaysRowsOnlyOnOptIn(t *testing.T) {
 	assert.Equal(t, len(sg.Edges), sg.TotalEdges)
 	assert.Equal(t, len(sg.Nodes), sg.TotalNodes)
 }
+
+type nodeReadCountingStore struct {
+	*graph.Graph
+	nodeReads int
+}
+
+func (s *nodeReadCountingStore) GetNodesByIDs(ids []string) map[string]*graph.Node {
+	s.nodeReads++
+	return s.Graph.GetNodesByIDs(ids)
+}
+
+// Count-only lookups skip sorting, projection, metadata copies and node
+// materialization when no scope/test filter needs source nodes. A scope filter
+// still batches the source lookup it needs, but returns no rows or nodes.
+func TestFindNameOnlyCandidatesWithOptions_CountOnlySkipsMaterialization(t *testing.T) {
+	g := graph.New()
+	target := &graph.Node{
+		ID: "svcA/lib/util.go::Helper", Kind: graph.KindFunction, Name: "Helper",
+		FilePath: "svcA/lib/util.go", RepoPrefix: "svcA",
+	}
+	g.AddNode(target)
+	for i := range 5 {
+		repo := "svcA"
+		if i >= 3 {
+			repo = "svcB"
+		}
+		file := fmt.Sprintf("%s/app/main%d.go", repo, i)
+		g.AddNode(&graph.Node{
+			ID: file + "::run", Kind: graph.KindFunction, Name: "run",
+			FilePath: file, RepoPrefix: repo,
+		})
+		g.AddEdge(&graph.Edge{
+			From: file + "::run", To: "unresolved::Helper", Kind: graph.EdgeCalls, FilePath: file, Line: 3,
+		})
+	}
+	spy := &nodeReadCountingStore{Graph: g}
+	eng := NewEngine(spy)
+
+	counted := eng.FindNameOnlyCandidatesWithOptions(target, nil, QueryOptions{}, NameOnlyOptions{IncludeRows: false})
+	assert.Equal(t, 5, counted.Total)
+	assert.Empty(t, counted.Edges)
+	assert.Empty(t, counted.Nodes)
+	assert.Zero(t, spy.nodeReads, "unscoped count-only lookup must not read source nodes")
+
+	counted = eng.FindNameOnlyCandidatesWithOptions(target, nil, QueryOptions{
+		RepoAllow: map[string]bool{"svcA": true},
+	}, NameOnlyOptions{IncludeRows: false})
+	assert.Equal(t, 3, counted.Total)
+	assert.Empty(t, counted.Edges)
+	assert.Empty(t, counted.Nodes)
+	assert.Equal(t, 1, spy.nodeReads, "a scoped count-only lookup keeps one batched source lookup")
+}
+
+// Row predicates are applied before the deterministic candidate cap, so a
+// matching candidate beyond the first 200 sorted sites is still reachable.
+func TestFindNameOnlyCandidatesWithOptions_PredicateBeforeCapAndPartialCut(t *testing.T) {
+	g := graph.New()
+	target := &graph.Node{
+		ID: "src/data/Techs.gd::get_tech", Kind: graph.KindFunction, Name: "get_tech",
+		FilePath: "src/data/Techs.gd", Language: "gdscript",
+	}
+	g.AddNode(target)
+	total := NameOnlyCandidateCap + 5
+	for i := range total {
+		file := fmt.Sprintf("src/systems/Research%03d.gd", i)
+		g.AddNode(&graph.Node{
+			ID: file + "::run", Kind: graph.KindFunction, Name: "run",
+			FilePath: file, Language: "gdscript",
+		})
+		meta := map[string]any{graph.MetaReturnUsage: graph.ReturnUsageDiscarded}
+		if i >= NameOnlyCandidateCap {
+			meta[graph.MetaReturnUsage] = graph.ReturnUsageAssigned
+		}
+		g.AddEdge(&graph.Edge{
+			From: file + "::run", To: "unresolved::*.get_tech", Kind: graph.EdgeCalls,
+			FilePath: file, Line: 40 + i, Meta: meta,
+		})
+	}
+	eng := NewEngine(g)
+	match := func(e *graph.Edge, _ *graph.Node) bool {
+		return graph.ReturnUsageOf(e) == graph.ReturnUsageAssigned
+	}
+	got := eng.FindNameOnlyCandidatesWithOptions(target, nil, QueryOptions{}, NameOnlyOptions{IncludeRows: true, Match: match})
+	assert.Equal(t, total, got.Total, "the scoped count is independent of row predicates")
+	assert.Len(t, got.Edges, 5, "matching sites past the first 200 must survive the cap")
+	assert.False(t, got.Truncated)
+
+	// Predicate matching every site hits the row cap and reports the cut while
+	// the count stays exact.
+	all := eng.FindNameOnlyCandidatesWithOptions(target, nil, QueryOptions{}, NameOnlyOptions{
+		IncludeRows: true,
+		Match:       func(*graph.Edge, *graph.Node) bool { return true },
+	})
+	assert.Equal(t, total, all.Total)
+	assert.Len(t, all.Edges, NameOnlyCandidateCap)
+	assert.True(t, all.Truncated)
+
+	// A predicate that rejects everything leaves the count intact and emits no
+	// rows.
+	none := eng.FindNameOnlyCandidatesWithOptions(target, nil, QueryOptions{}, NameOnlyOptions{
+		IncludeRows: true,
+		Match:       func(*graph.Edge, *graph.Node) bool { return false },
+	})
+	assert.Equal(t, total, none.Total)
+	assert.Empty(t, none.Edges)
+	assert.Empty(t, none.Nodes)
+	assert.False(t, none.Truncated)
+}

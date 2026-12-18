@@ -103,3 +103,45 @@ func TestFederator_RemoteTierFilteredSurvivesMerge(t *testing.T) {
 		t.Errorf("edges_below_min_tier must keep the peer's floor, got %v", tf["edges_below_min_tier"])
 	}
 }
+
+// TestFederator_MergedSuppressionWarningUsesHiddenFloorAndConfirmedSummary
+// pins the merged warning and summary contract: hidden identities are not
+// transmitted, so the warning reports the hidden-count floor (max of peer
+// counts and newly observed merge omissions), and a weak-only peer's n_refs
+// never floors a summary built over confirmed rows.
+func TestFederator_MergedSuppressionWarningUsesHiddenFloorAndConfirmedSummary(t *testing.T) {
+	localJSON := `{
+		"nodes":[{"id":"pkg/hot.go::Hot"},{"id":"l/weak.go::Weak"}],
+		"edges":[{"from":"l/weak.go::Weak","to":"pkg/hot.go::Hot","kind":"calls","file_path":"l/weak.go","line":5,"origin":"text_matched"}],
+		"total_nodes":2,"total_edges":7,"truncated":true,
+		"heuristic_suppressed":3,"text_matched_suppressed":2,
+		"suppression_caveat":"3 candidate usage(s) hidden pending re-verification; pass min_tier:\"text_matched\" to see them",
+		"usage_summary":{"n_refs":7,"n_files":7,"n_test_refs":0}}`
+	remoteJSON := `{
+		"nodes":[{"id":"pkg/hot.go::Hot"},{"id":"r/confirmed.go::Confirmed"}],
+		"edges":[{"from":"r/confirmed.go::Confirmed","to":"pkg/hot.go::Hot","kind":"calls","file_path":"r/confirmed.go","line":9,"origin":"lsp_resolved","confidence_label":"EXTRACTED"}],
+		"total_nodes":2,"total_edges":1,"truncated":false,
+		"usage_summary":{"n_refs":1,"n_files":1,"n_test_refs":0}}`
+	remote := fakeRemote(t, fakeRemoteOpts{indexed: true, toolJSON: remoteJSON})
+	out := testFederator().Augment(context.Background(), "find_usages",
+		productionBody(`{"id":"pkg/hot.go::Hot","limit":50}`), envelope(localJSON),
+		[]ServerEntry{{Slug: "r2", URL: remote.URL}})
+	m := decodeFederated(t, out)
+	if got, _ := m["heuristic_suppressed"].(float64); int(got) != 3 {
+		t.Errorf("hidden-count floor must be the max peer/merge count (3), got %v", m["heuristic_suppressed"])
+	}
+	if got, _ := m["text_matched_suppressed"].(float64); int(got) != 2 {
+		t.Errorf("text-only subset floor got %v", m["text_matched_suppressed"])
+	}
+	caveat, _ := m["suppression_caveat"].(string)
+	if caveat == "" || caveat[:1] != "3" {
+		t.Errorf("merged suppression warning must use the total hidden count floor, got %q", caveat)
+	}
+	summary, _ := m["usage_summary"].(map[string]any)
+	if got, _ := summary["n_refs"].(float64); int(got) != 1 {
+		t.Errorf("weak-only peer summary must not floor confirmed rows, got %v", summary)
+	}
+	if got, _ := m["total_edges"].(float64); int(got) != 1 {
+		t.Errorf("weak-only peer total_edges must not floor confirmed rows, got %v", m["total_edges"])
+	}
+}

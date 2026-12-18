@@ -264,7 +264,9 @@ func TestGoModuleSameRepoIncremental(t *testing.T) {
 			// #806 preserves an unchanged local definition through a body save.
 			assert.Equal(t, "local/pkg/lib.go::Hello", calls()[0].To)
 			assert.False(t, calls()[0].CrossRepo)
-			assert.Zero(t, calls()[0].Confidence)
+			assert.Equal(t, graph.OriginASTResolved, calls()[0].Origin,
+				"unchanged exact own-module binding keeps its proven tier through a body save")
+			assert.Equal(t, 0.9, calls()[0].Confidence)
 		})
 	}
 }
