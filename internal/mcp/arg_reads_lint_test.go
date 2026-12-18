@@ -93,10 +93,9 @@ package mcp
 //   - Reads by the dispatch middleware and the wrappers around a handler
 //     (wrapToolHandlerMode and what it calls, reconcileToolParams, the facade
 //     lowering path): no handler reaches them, so a key they honour on a
-//     closed tool raises no row. requestTargetsFile is one: it reads file on
-//     every call and turns off the removal-grace fallback, which get_callers,
-//     find_usages and get_dependencies honour with no row; search_symbols has
-//     its row only because a name merge happens to reach it.
+//     closed tool raises no row. requestTargetsFile reads file on every call,
+//     but on a legacy tool it acts only on a key the schema declares, so it is
+//     in argReadSkippedDecls.
 //   - Non-literal keys (argReadMaxNonLiteral): a computed key on an accessor,
 //     an index read or a forwarder call (a variable, a conversion such as
 //     string(k), a constant of another package such as otherpkg.Key), and a
@@ -186,9 +185,7 @@ var argReadBaseline = []argReadBaselineRow{
 	{"read_file", "scope", "fileGrants", 1, argReadReal, whyFileGrants},
 	{"read_file", "scope", "resolveScopeForRequest", 1, argReadReal, whyFileGrants},
 	{"read_file", "workspace", "resolveScopeForRequest", 1, argReadReal, whyFileGrants},
-	{"search_symbols", "file", "requestTargetsFile", 1, argReadReal, whyTargetsFileGrace},
 	{"search_symbols", "operation", "capabilityToolName", 1, argReadOverApprox, whyFacadeOperation},
-	{"search_text", "file", "requestTargetsFile", 1, argReadOverApprox, whyTargetsFileInert},
 	{"search_text", "operation", "capabilityToolName", 1, argReadOverApprox, whyFacadeOperation},
 	{"workspace_info", "repo", "handleWorkspaceInfo", 1, argReadDeliberate, "read only to refuse it: workspace_info returns an error when repo is passed with a " +
 		"non-null value; repo: null is accepted"},
@@ -200,12 +197,7 @@ const (
 	whyFileGrants        = "fileGrant -> fileGrants resolves scope from this request when file grants are configured"
 	whyOptionsEnvelope   = "reads the facade options envelope (compress_bodies) on the legacy tool; whether that is tolerance or accident needs a maintainer decision (#2289)"
 	whyOtherToolBranch   = "shared switch on the tool name; this tool's case returns before the read"
-	whyTargetsFileGrace  = "the dispatch middleware (wrapToolHandlerMode -> requestViewPolicy -> requestAllowsGraceBaseFallback) " +
-		"calls requestTargetsFile on every call: file present turns off the removal-grace base fallback for this grace-eligible " +
-		"tool, so the call fails strict; the walk reaches it only through the requestViewPolicy type / method name merge"
-	whyTargetsFileInert = "requestTargetsFile runs in the dispatch middleware on every call, but search_text is never " +
-		"grace-eligible, so its answer changes nothing; sent alone, file is renamed to path by reconcileToolParams before the guard"
-	whyFacadeOperation = "shared helper resolving a facade operation; on a non-facade tool name the lookup finds nothing whatever operation says"
+	whyFacadeOperation   = "shared helper resolving a facade operation; on a non-facade tool name the lookup finds nothing whatever operation says"
 )
 
 // argReadSkippedDecls are function declarations whose reads the scan ignores,
@@ -213,6 +205,8 @@ const (
 var argReadSkippedDecls = map[string]string{
 	"queryLogger.record": "reached only through the name merge (its callers are the dispatch middleware); " +
 		"its operation / kind reads sit behind isFacadeToolName, and a closed tool is never a facade name",
+	"Server.requestTargetsFile": "dispatch middleware; on a legacy tool it acts on file (or a container) only when the " +
+		"schema declares it (#2289), so an undeclared file changes nothing",
 }
 
 // argReadExemptKey reports whether every closed tool accepts key without
@@ -1295,7 +1289,7 @@ const (
 	// callee's reads are not attributed to the tool.
 	argReadMaxOnward = 44
 	// argReadBaselineRows is len(argReadBaseline), pinned.
-	argReadBaselineRows = 21
+	argReadBaselineRows = 19
 	// argReadMinScanned is the fewest closed tools the walk may cover.
 	argReadMinScanned = 150
 )
