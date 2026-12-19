@@ -54,6 +54,8 @@ type toolsState struct {
 	// Measure freshness from probe start, independently of retention mtime.
 	// Old records without a timestamp must be revalidated.
 	AbsentSince time.Time `json:"absent_since,omitzero"`
+	// UnknownSince distinguishes an unanswered probe from pending or present.
+	UnknownSince time.Time `json:"unknown_since,omitzero"`
 	// ToolsAbsentNotified records that the tools-absent stand-down notice
 	// already fired for this session, so it fires once per session rather
 	// than once per tool call (see toolsAbsentNoticeOnce).
@@ -246,10 +248,11 @@ func workspacePathsOverlap(a, b string) bool {
 	return pathWithinWorkspace(a, b) || pathWithinWorkspace(b, a)
 }
 
-// Only confirmed absence permits a repeat RPC, once toolsAbsentTTL elapses.
-// Pending, present and unanswered reservations last until eviction (24h
-// inactivity, 128 records). Failed reservations issue no RPC. Each new
-// reservation gets a fresh ID so an older reply cannot commit.
+// Re-probe after toolsAbsentTTL on confirmed absence or an unanswered probe.
+// Only confirmed absence stands enforcement down. Pending and present
+// reservations last until eviction (24h inactivity, 128 records). Failed
+// reservations issue no RPC. Each new reservation gets a fresh ID so an
+// older reply cannot commit.
 // Release the tools lock before the RPC
 // (its timeout exceeds sessionStateLockWait). Concurrent denies stay enforced
 // while the answer is pending. An observation during the RPC always wins.
@@ -266,10 +269,15 @@ func sessionToolsAbsent(sessionID, cwd string) bool {
 				return false
 			}
 		} else if st.ProbeID != "" {
-			return false
+			if st.UnknownSince.IsZero() {
+				return false // pending or present
+			}
+			if age := time.Since(st.UnknownSince); age >= 0 && age < toolsAbsentTTL {
+				return false
+			}
 		}
 		probeID = rand.Text()
-		// Retire stale absence before unlocking, preserving notice deduplication.
+		// Retire the stale result before unlocking, preserving notice deduplication.
 		*st = toolsState{ProbeID: probeID, ToolsAbsentNotified: st.ToolsAbsentNotified}
 		return true
 	})
@@ -278,17 +286,26 @@ func sessionToolsAbsent(sessionID, cwd string) bool {
 	}
 	started := time.Now()
 	present, known := toolsRegisteredProbeFn(cwd)
-	if !known || present {
+	if known && present {
 		return false
 	}
-	return updateToolsState(sessionID, func(st *toolsState) bool {
-		if st.GortexMCPSeen || st.ProbeID != probeID || time.Since(started) >= toolsAbsentTTL {
+	committed := updateToolsState(sessionID, func(st *toolsState) bool {
+		if st.GortexMCPSeen || st.ProbeID != probeID {
+			return false
+		}
+		if !known {
+			st.UnknownSince = started
+			return true
+		}
+		if time.Since(started) >= toolsAbsentTTL {
 			return false
 		}
 		st.ToolsAbsent = true
 		st.AbsentSince = started
+		st.UnknownSince = time.Time{}
 		return true
 	})
+	return known && committed
 }
 
 func toolsAbsentNoticeOnce(sessionID string) string {

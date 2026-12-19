@@ -156,6 +156,36 @@ func TestSessionToolsProbeOnce(t *testing.T) {
 	}
 }
 
+func TestSessionToolsProbeRetriesUnknownAfterTTL(t *testing.T) {
+	withSessionDir(t)
+	old := toolsRegisteredProbeFn
+	t.Cleanup(func() { toolsRegisteredProbeFn = old })
+	calls := 0
+	toolsRegisteredProbeFn = func(string) (bool, bool) {
+		calls++
+		return false, calls > 1
+	}
+
+	const id = "unanswered"
+	for range 2 {
+		if sessionToolsAbsent(id, repoFixtureRoot) || calls != 1 {
+			t.Fatalf("expected one unanswered probe and continued enforcement, calls = %d", calls)
+		}
+	}
+	if !updateToolsState(id, func(st *toolsState) bool {
+		if st.UnknownSince.IsZero() {
+			t.Fatal("unanswered probe did not record its start time")
+		}
+		st.UnknownSince = time.Now().Add(-toolsAbsentTTL)
+		return true
+	}) {
+		t.Fatal("could not expire unanswered probe")
+	}
+	if !sessionToolsAbsent(id, repoFixtureRoot) || calls != 2 {
+		t.Fatalf("expected confirmed absence on retry, calls = %d", calls)
+	}
+}
+
 func TestSessionToolsProbeConcurrentObservation(t *testing.T) {
 	t.Setenv(hookSessionDirEnvVar, t.TempDir())
 	old := toolsRegisteredProbeFn
@@ -484,7 +514,9 @@ func TestSessionToolsProbeEvictedReservation(t *testing.T) {
 		}
 		return false, true
 	}
-	if sessionToolsAbsent("shared", repoFixtureRoot) || sessionToolsAbsent("shared", repoFixtureRoot) || calls != 2 {
+	first := sessionToolsAbsent("shared", repoFixtureRoot)
+	second := sessionToolsAbsent("shared", repoFixtureRoot)
+	if first || second || calls != 2 {
 		t.Fatalf("stale response replaced newer evidence, calls = %d", calls)
 	}
 }
