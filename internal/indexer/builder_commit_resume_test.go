@@ -2058,6 +2058,67 @@ func TestCommitBuildWALPressureStaysSeparateFromPrioritySuspension(t *testing.T)
 	})
 }
 
+func TestCommitBuildDefersBeforePassWithoutWALHeadroom(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "8")
+	baseTree, targetTree := admissionTreePair(2)
+	f := newCommitResumeFixture(t, baseTree, nil)
+	builderWriteTree(t, f.worktree, targetTree)
+	builderGit(t, f.worktree, "add", "-A")
+	builderGit(t, f.worktree, "commit", "-m", "target")
+
+	// Pin a real read snapshot so the first poll cannot race a WAL reset.
+	raw := parityOpenRaw(t, f.store)
+	_, err := raw.Exec("CREATE TABLE pressure(payload BLOB)")
+	require.NoError(t, err)
+	pin, err := raw.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer func() { _ = pin.Rollback() }()
+	var rows int
+	require.NoError(t, pin.QueryRow("SELECT count(*) FROM pressure").Scan(&rows))
+	_, err = raw.Exec("INSERT INTO pressure VALUES (zeroblob(9 << 20))")
+	require.NoError(t, err)
+	require.False(t, f.store.RefreshWALReady())
+
+	outcomes := make(chan CheckoutCycle, 8)
+	c := f.newCoordinator(t, CheckoutCoordinatorConfig{
+		Debounce: 10 * time.Millisecond, PollInterval: 100 * time.Millisecond,
+		cycleDone: func(out CheckoutCycle) {
+			select {
+			case outcomes <- out:
+			default:
+			}
+		},
+	})
+	c.Signal("changed checkout")
+	out := awaitLaneYieldOutcome(t, outcomes)
+	require.NoError(t, out.Err)
+	require.True(t, out.Rescheduled)
+	require.Equal(t, stallReasonWALPressure, out.rescheduledBy)
+	require.Empty(t, commitGenerationsForCheckout(t, f.catalog, f.checkoutID),
+		"no commit generation may be reserved before WAL headroom")
+	require.Zero(t, c.suspendedDeadline.Load())
+
+	// No ticket, manual checkpoint, write or second signal: reclaim and the
+	// backed-off poll must bring the checkout to publication on their own.
+	require.NoError(t, pin.Rollback())
+	deadline := time.After(15 * time.Second)
+	for {
+		select {
+		case out := <-outcomes:
+			require.NoError(t, out.Err)
+			if out.rescheduledBy == stallReasonWALPressure {
+				continue
+			}
+			require.True(t, out.CommitBuilt)
+			require.Equal(t, out.CommitGenerationID, f.route().CommitGenerationID)
+			require.Len(t, commitGenerationsForCheckout(t, f.catalog, f.checkoutID), 1)
+			return
+		case <-deadline:
+			t.Fatal("background checkout did not publish after the reader released the WAL")
+		}
+	}
+}
+
 func TestCommitBuildYieldDuringPassAbandonsSafely(t *testing.T) {
 	baseTree, targetTree := admissionTreePair(2)
 
