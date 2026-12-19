@@ -1,7 +1,8 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,15 +18,6 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
 )
-
-type findFilesResult struct {
-	Files []struct {
-		Path     string `json:"path"`
-		Language string `json:"language"`
-		ID       string `json:"id"`
-	} `json:"files"`
-	Count int `json:"count"`
-}
 
 func setupFindFilesServer(t *testing.T) *Server {
 	t.Helper()
@@ -47,14 +39,6 @@ func setupFindFilesServer(t *testing.T) *Server {
 	require.NoError(t, err)
 	eng := query.NewEngine(g)
 	return NewServer(eng, g, idx, nil, zap.NewNop(), nil)
-}
-
-func decodeFindFiles(t *testing.T, res *mcplib.CallToolResult) findFilesResult {
-	t.Helper()
-	require.False(t, res.IsError)
-	var out findFilesResult
-	require.NoError(t, json.Unmarshal([]byte(res.Content[0].(mcplib.TextContent).Text), &out))
-	return out
 }
 
 func TestFindFiles_ByName(t *testing.T) {

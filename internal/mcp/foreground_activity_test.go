@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -5,8 +7,6 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
-
-	"github.com/zzet/gortex/internal/runtimeactivity"
 )
 
 func TestForegroundMCPToolCallActivityNested(t *testing.T) {
@@ -90,8 +90,4 @@ func TestForegroundMCPToolCallActivityHeldUntilWorkerExit(t *testing.T) {
 	if foregroundMCPToolCallActiveForTest() {
 		t.Fatal("activity remained after the worker and end hook completed")
 	}
-}
-
-func foregroundMCPToolCallActiveForTest() bool {
-	return runtimeactivity.Current().ByKind["mcp"] > 0
 }

@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -62,13 +64,6 @@ func TestContractCoreEdgesClassifyEndpointKindsWithoutFullNodes(t *testing.T) {
 	}
 	require.Equal(t, 1, sqlEdges)
 	require.Zero(t, spy.fullReads)
-}
-
-func installContractCoreKindTestRuntime(t *testing.T, srv *Server) {
-	t.Helper()
-	// An ordinary core request never schedules or waits on contract work.
-	installForbiddenContractRuntime(t, srv)
-	require.NotNil(t, srv.contractAnalysisRuntime)
 }
 
 func TestContractCoreKindReadFailureRefusesHandlerAnswer(t *testing.T) {
