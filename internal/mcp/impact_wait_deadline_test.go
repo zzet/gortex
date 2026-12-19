@@ -37,6 +37,7 @@ func TestChangeToolsAnswerByWaitDeadlineWhileTopologyGateHeld(t *testing.T) {
 		args["format"] = "json"
 		payload := lifecycleResultPayload(t, callChangeTool(t, s.handleDetectChanges, "detect_changes", args))
 		delete(payload, "barrier_wait_ms")
+		delete(payload, "timings_ms") // phase timings measure the run, not the answer
 		return payload
 	}
 
