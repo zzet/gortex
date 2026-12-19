@@ -97,12 +97,12 @@ func (s *Server) buildContextManifest(ctx context.Context, focus, outlineCandida
 
 	base := func(n *graph.Node) map[string]any {
 		e := map[string]any{
-			"id":         n.ID,
-			"kind":       string(n.Kind),
-			"name":       n.Name,
-			"file_path":  n.FilePath,
-			"language":   n.Language,
-			"start_line": n.StartLine,
+			"id":            n.ID,
+			"kind":          string(n.Kind),
+			"name":          n.Name,
+			"file_path":     n.FilePath,
+			"language":      n.Language,
+			"start_line":    n.StartLine,
 			"relation":      "",
 			"distance":      0,
 			"compressed":    false,

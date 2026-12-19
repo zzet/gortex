@@ -3,9 +3,9 @@ package languages
 import (
 	"testing"
 
-	"github.com/zzet/gortex/internal/graph"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // hasFlavorNode reports whether any node carries Meta["type_flavor"]==flavor.

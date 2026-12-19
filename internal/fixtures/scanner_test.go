@@ -46,9 +46,9 @@ func TestTestContractSource(t *testing.T) {
 		// Production paths return "" (no tag).
 		{"src/parser.go", ""},
 		{"internal/contracts/http.go", ""},
-		{"bench/runner.go", ""},                     // not bench/fixtures/
-		{"app/fixtures/seed.sql", ""},               // bare fixtures/, not bench-prefixed
-		{"src/__fixturesx__/foo.ts", ""},            // not a whole segment
+		{"bench/runner.go", ""},          // not bench/fixtures/
+		{"app/fixtures/seed.sql", ""},    // bare fixtures/, not bench-prefixed
+		{"src/__fixturesx__/foo.ts", ""}, // not a whole segment
 		{"", ""},
 	}
 	for _, tc := range cases {

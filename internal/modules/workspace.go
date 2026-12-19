@@ -130,7 +130,7 @@ func ParsePnpmWorkspaceYAML(source []byte) []string {
 		return nil
 	}
 	var (
-		patterns  []string
+		patterns   []string
 		inPackages bool
 	)
 	for _, raw := range strings.Split(string(source), "\n") {

@@ -23,15 +23,15 @@ import (
 // Matching tiers (returned in [0, 1]):
 //
 //   - 1.0  candidate is a definition kind AND its name matches the
-//          query case-insensitively (Exact)
+//     query case-insensitively (Exact)
 //   - 0.6  candidate is a definition kind AND its file stem matches
-//          the query case-insensitively (Stem) — useful when the
-//          query is "FooBar" and `FooBar.go` defines a related type
+//     the query case-insensitively (Stem) — useful when the
+//     query is "FooBar" and `FooBar.go` defines a related type
 //   - 0.4  candidate is a definition kind AND its name shares the
-//          first 4+ chars of the query (case-insensitive Prefix) —
-//          weakest tier, handles abbreviations
+//     first 4+ chars of the query (case-insensitive Prefix) —
+//     weakest tier, handles abbreviations
 //   - 0.0  none of the above (NL query, or a non-definition node, or
-//          name/path mismatch)
+//     name/path mismatch)
 //
 // The pipeline weight scales how strongly the signal pushes
 // definitions to the top. At weight 0.6 + tier 1.0 the boost is

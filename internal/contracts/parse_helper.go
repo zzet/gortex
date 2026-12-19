@@ -3,8 +3,8 @@ package contracts
 import (
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
-	"github.com/zzet/gortex/internal/parser/tsitter/hcl"
 	gosrc "github.com/zzet/gortex/internal/parser/tsitter/golang"
+	"github.com/zzet/gortex/internal/parser/tsitter/hcl"
 )
 
 // ParseTreeForLang produces a fresh ParseTree for src using the

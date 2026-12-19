@@ -80,15 +80,22 @@ func TestLeidenReachableNodes(t *testing.T) {
 // every community in a synthetic dense graph.
 func TestLeidenConnectednessGuarantee(t *testing.T) {
 	g := graph.New()
-	add := func(id string) { g.AddNode(&graph.Node{ID: id, Name: id, Kind: graph.KindFunction, FilePath: id + ".go"}) }
+	add := func(id string) {
+		g.AddNode(&graph.Node{ID: id, Name: id, Kind: graph.KindFunction, FilePath: id + ".go"})
+	}
 	call := func(from, to string) { g.AddEdge(&graph.Edge{From: from, To: to, Kind: graph.EdgeCalls}) }
 	// Two dense triangles + bridge node
 	for _, id := range []string{"a1", "a2", "a3", "b1", "b2", "b3", "x"} {
 		add(id)
 	}
-	call("a1", "a2"); call("a2", "a3"); call("a3", "a1")
-	call("b1", "b2"); call("b2", "b3"); call("b3", "b1")
-	call("x", "a1"); call("x", "b1")
+	call("a1", "a2")
+	call("a2", "a3")
+	call("a3", "a1")
+	call("b1", "b2")
+	call("b2", "b3")
+	call("b3", "b1")
+	call("x", "a1")
+	call("x", "b1")
 
 	res := DetectCommunitiesLeiden(g)
 

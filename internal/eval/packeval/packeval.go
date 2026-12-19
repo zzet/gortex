@@ -29,7 +29,7 @@ type RankedProvider func(query string, limit int) []packstrategy.Item
 // Metrics holds the standard retrieval-precision numbers for one slice
 // of cases.
 type Metrics struct {
-	Cases       int     `json:"cases"`
+	Cases        int     `json:"cases"`
 	PrecisionAtK float64 `json:"precision_at_k"`
 	RecallAtK    float64 `json:"recall_at_k"`
 	MRR          float64 `json:"mrr"`
@@ -37,11 +37,11 @@ type Metrics struct {
 
 // StrategyResult aggregates a strategy's run over the whole fixture.
 type StrategyResult struct {
-	Strategy     string                 `json:"strategy"`
-	Overall      Metrics                `json:"overall"`
+	Strategy     string                  `json:"strategy"`
+	Overall      Metrics                 `json:"overall"`
 	PerTier      map[recall.Tier]Metrics `json:"per_tier"`
-	MeanSelected float64                `json:"mean_selected"`   // avg symbols packed
-	MeanTokens   float64                `json:"mean_tokens"`     // avg tokens packed
+	MeanSelected float64                 `json:"mean_selected"` // avg symbols packed
+	MeanTokens   float64                 `json:"mean_tokens"`   // avg tokens packed
 }
 
 // Report bundles the sweep.

@@ -227,17 +227,17 @@ func (d *Dashboard) finishAll(err error) {
 
 // View renders the dashboard as it stands. Layout:
 //
-//	  ● ● ●     gortex init           00:08 elapsed
-//	 ●  · ·  ●  Indexing repository
-//	 ●  · ●  ●
-//	 ●  · ·  ●  ✓  Discover files          1,338 files
-//	  ● ● ●     ✓  Parse Go                  728 files
-//	            ⠋  Parse TypeScript         92/267
-//	            ◌  Build call graph
-//	            ◌  Generate skills
-//	            ◌  Configure adapters
+//	 ● ● ●     gortex init           00:08 elapsed
+//	●  · ·  ●  Indexing repository
+//	●  · ●  ●
+//	●  · ·  ●  ✓  Discover files          1,338 files
+//	 ● ● ●     ✓  Parse Go                  728 files
+//	           ⠋  Parse TypeScript         92/267
+//	           ◌  Build call graph
+//	           ◌  Generate skills
+//	           ◌  Configure adapters
 //
-//	           nodes 18,432  ·  edges 142,876
+//	          nodes 18,432  ·  edges 142,876
 func (d *Dashboard) View() string {
 	mesh := progress.MeshLogo(d.tick)
 
