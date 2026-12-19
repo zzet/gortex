@@ -323,9 +323,12 @@ func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *grap
 	if err != nil {
 		return nil, "", nil
 	}
-	lockCtx, release, err := acquireMutationPath(ctx, absPath)
+	release, err := acquireMutationPathRead(ctx, absPath)
 	if err != nil {
-		return nil, "", ctx.Err()
+		if ctx.Err() != nil || errors.Is(err, errMutationLockBusy) {
+			return nil, "", err
+		}
+		return nil, "", nil
 	}
 	defer release()
 	if live := s.readerFor(ctx).GetNode(id); live != nil {
@@ -344,7 +347,7 @@ func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *grap
 		if resolved.RepoPrefix == "" {
 			resolved.RepoPrefix = entry.repoPrefix
 		}
-		if resolved.FilePath != graphPath || resolved.RepoPrefix != entry.repoPrefix || !s.nodeInSessionScope(lockCtx, &resolved) {
+		if resolved.FilePath != graphPath || resolved.RepoPrefix != entry.repoPrefix || !s.nodeInSessionScope(ctx, &resolved) {
 			return nil, "", nil
 		}
 		return &resolved, "", nil
@@ -353,7 +356,7 @@ func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *grap
 	if owner == nil {
 		return nil, "", nil
 	}
-	return nil, s.pendingPathReceipt(lockCtx, &graph.Node{ID: id, FilePath: graphPath, RepoPrefix: owner.RepoPrefix()}, absPath), nil
+	return nil, s.pendingPathReceipt(ctx, &graph.Node{ID: id, FilePath: graphPath, RepoPrefix: owner.RepoPrefix()}, absPath), nil
 }
 
 // pendingReferenceTarget resolves the target of a refactor that also needs
@@ -364,7 +367,7 @@ func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *grap
 func (s *Server) pendingReferenceTarget(ctx context.Context, id, op string) (*graph.Node, *mcp.CallToolResult) {
 	node, receipt, waitErr := s.pendingSymbolTarget(ctx, id)
 	if waitErr != nil {
-		return nil, mcp.NewToolResultError(mutationLockError(op, waitErr))
+		return nil, mutationLockToolResult(op, waitErr)
 	}
 	if receipt != "" {
 		return nil, symbolEditPendingResult(id, receipt)

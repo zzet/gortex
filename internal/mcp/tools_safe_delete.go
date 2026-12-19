@@ -127,6 +127,8 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 	var primaryAbs string
 	var primaryCommit *mutationCommitRecord
 	var primaryOutcome mutationReindexOutcome
+	var committedWrites []committedSourceMutation
+	var writeCtx context.Context
 	respond := func(result map[string]any) (*mcp.CallToolResult, error) {
 		if finishWrites != nil {
 			finishWrites()
@@ -137,6 +139,19 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 			}
 			s.attachMutationFreshness(result, node.FilePath, primaryAbs, primaryOutcome)
 			attachMutationCommit(result, primaryCommit)
+		}
+		if writeCtx != nil && len(committedWrites) > 0 {
+			if forcedErr := mutationLockForcedErr(writeCtx); forcedErr != nil {
+				applied := appliedMutationLabels(committedWrites)
+				result["follow_up_abandoned"] = true
+				result["applied_files"] = applied
+				if result["status"] == "deleted" {
+					result["status"] = "applied_followup_abandoned"
+				}
+				if _, hasErr := result["error"]; !hasErr {
+					result["error"] = multiFilePostWriteForcedMessage("safe_delete_symbol", applied, forcedErr)
+				}
+			}
 		}
 		label := s.labelRelations(ctx, gaps, []string{id}, nil)
 		label.apply(result)
@@ -360,11 +375,16 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 			paths = append(paths, patch.abs)
 		}
 	}
+	ctx = s.withMutationLockMeta(ctx, "safe_delete_symbol", "")
 	ctx, releasePaths, lockErr := acquireMutationPaths(ctx, paths)
 	if lockErr != nil {
+		if busy := mutationLockBusyResult("delete", lockErr); busy != nil {
+			return busy, nil
+		}
 		return mcp.NewToolResultError("lock delete frontier: " + lockErr.Error()), nil
 	}
 	defer releasePaths()
+	writeCtx = ctx
 	primaryAbs = absPath
 	primaryKey := pathkey.MutationKey(absPath)
 	var writes []committedSourceMutation
@@ -375,9 +395,13 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		}
 		finished = true
 		final, outcomes := s.completeCommittedSourceMutations(ctx, writes, releasePaths)
+		committedWrites = final
 		for i, write := range final {
 			if write.target.key == primaryKey {
-				primaryCommit, primaryOutcome = write.record, outcomes[i]
+				primaryCommit = write.record
+				if i < len(outcomes) {
+					primaryOutcome = outcomes[i]
+				}
 			}
 		}
 	}
@@ -472,8 +496,20 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		// Surface only source effects whose physical commit succeeded.
+		deletedSet := make(map[string]struct{}, len(deletedIDs))
+		for _, deletedID := range deletedIDs {
+			deletedSet[deletedID] = struct{}{}
+		}
+		var notDeleted []string
+		for _, item := range pending {
+			if _, ok := deletedSet[item.node.ID]; !ok {
+				notDeleted = append(notDeleted, item.node.ID)
+			}
+		}
 		result["status"] = "partial_failure"
 		result["cascade_deleted"] = deletedIDs
+		result["not_deleted"] = notDeleted
+		result["applied_files"] = appliedMutationLabels(writes)
 		result["error"] = err.Error()
 		result["patches_applied"], result["patches_failed"] = appliedPatches, failedPatches
 		return respond(result)

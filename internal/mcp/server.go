@@ -465,6 +465,12 @@ type Server struct {
 	// regress unnoticed.
 	mutationPreCommitHook func(*mutationCommitRecord)
 
+	// mutationWriteHook is a fault-injection seam, nil in production. When set,
+	// commitFileMutation invokes it instead of agents.AtomicWriteFile inside
+	// the disk-commit span so tests can stall a real write while the lock is
+	// pinned.
+	mutationWriteHook func(path string, data []byte, perm os.FileMode) error
+
 	// mutationPostPrepareHook is a fault-injection seam, nil in production. It
 	// fires immediately after prepareCheckoutMutation returns and before the
 	// post-Prepare before-image guard and disk write, allowing tests to inject
