@@ -30,9 +30,9 @@ const sharedParamLegend = `Shared parameters (recur across list-shaped tools; pe
 // unstaged/staged/all, or the nav `cursor` = focused symbol) keeps its own
 // prose. Order is irrelevant — each parameter is matched independently.
 var sharedParamRewrites = []struct {
-	name    string
+	name     string
 	mustHave []string // lower-cased discriminator tokens; any match qualifies
-	terse   string
+	terse    string
 }{
 	{"format", []string{"gcx", "toon", "wire format"}, "Wire format: json|gcx|toon; see server instructions."},
 	{"max_bytes", []string{"byte"}, "Response byte cap (0/omit = none); see server instructions."},

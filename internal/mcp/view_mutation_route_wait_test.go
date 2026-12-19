@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -12,13 +14,6 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 )
-
-func shortenMutationRouteWait(t *testing.T, poll time.Duration) {
-	t.Helper()
-	previous := mutationRouteWaitPoll
-	mutationRouteWaitPoll = poll
-	t.Cleanup(func() { mutationRouteWaitPoll = previous })
-}
 
 func explicitWorktreeArgs() map[string]any {
 	return map[string]any{"view": map[string]any{"kind": "worktree", "checkout_id": viewTestWorktree}}

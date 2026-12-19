@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -12,22 +14,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/runtimeactivity"
 )
-
-// setAnalysisStageHook installs a checkpoint hook for one test.
-func setAnalysisStageHook(t *testing.T, hook func(stage string)) {
-	t.Helper()
-	previous := analysisStageHook
-	analysisStageHook = hook
-	t.Cleanup(func() { analysisStageHook = previous })
-}
-
-// writeOverlayNode commits one graph write to the analysed generation.
-func writeOverlayNode(t *testing.T, server *Server, id string) {
-	t.Helper()
-	server.graph.AddBatch([]*graph.Node{
-		{ID: "pkg/overlay.go::" + id, Kind: graph.KindFunction, Name: id, FilePath: "pkg/overlay.go", Language: "go"},
-	}, nil)
-}
 
 // analysisReads runs every reader of the analysis snapshot once and reports
 // whether each answered with a snapshot.
@@ -111,14 +97,6 @@ func TestAnalysisReadersNeverWaitForARunningPass(t *testing.T) {
 	}
 	require.True(t, analysisReads(server)["query"], "the pass after the write installs a matching snapshot")
 }
-
-type countingAnalysisStore struct {
-	graph.Store
-	counts atomic.Int64
-}
-
-func (c *countingAnalysisStore) NodeCount() int { c.counts.Add(1); return c.Store.NodeCount() }
-func (c *countingAnalysisStore) EdgeCount() int { c.counts.Add(1); return c.Store.EdgeCount() }
 
 // A pass over a graph the installed snapshot still matches does nothing: no
 // header load, no counting of the corpus, no new epoch. A write makes the next
@@ -233,15 +211,6 @@ func TestAWriteToAnotherGenerationLeavesTheAnalysisCurrent(t *testing.T) {
 	writeOverlayNode(t, server, "OwnView")
 	server.RunAnalysis()
 	require.Positive(t, stages, "a write to the analysed view did not make the pass compute")
-}
-
-// ViewGeneration keeps the wrapped handle's generation axis: the analysis is
-// keyed on the generation s.graph reads.
-func (c *countingAnalysisStore) ViewGeneration() int64 {
-	if scoped, ok := c.Store.(viewGenerationScoped); ok {
-		return scoped.ViewGeneration()
-	}
-	return 0
 }
 
 // A tool that changes the graph (index_repository, reindex_repository) asks

@@ -141,6 +141,7 @@ func (a *loopAgent) step(ctx context.Context, row *loopResult, r request) (time.
 	var resendAfter string
 	var backoff func(context.Context, time.Duration) error
 	resends := 0
+	var recovery loopReadRecovery
 	for n := 1; ; n++ {
 		attempt := loopAttempt{Agent: row.Agent, Iteration: row.Iteration, Step: r.name(), Try: n, Started: time.Now(), ResendAfter: resendAfter}
 		raw, err := a.client.call(stepCtx, "tools/call", params)
@@ -157,6 +158,9 @@ func (a *loopAgent) step(ctx context.Context, row *loopResult, r request) (time.
 			errors.As(err, &attempt.RPCError)
 		} else {
 			attempt.Outcome, body = a.assess(attempt.Step, row.Iteration, raw)
+			if loopWorktreeRead(attempt.Step) {
+				attempt.Outcome, body = a.worktreeRead(&attempt, body, &recovery)
+			}
 			if r.Tool == "edit" && attempt.Outcome == "correct" && body["graph_status"] == "pending" {
 				row.pendingACK = finished
 			}

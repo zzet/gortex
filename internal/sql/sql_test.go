@@ -53,9 +53,9 @@ func TestExtractTables_InsertUpdateDelete(t *testing.T) {
 
 func TestExtractTables_QuotedIdentifiers(t *testing.T) {
 	cases := []string{
-		`SELECT * FROM "users" WHERE id = 1`,    // ANSI
-		"SELECT * FROM `users` WHERE id = 1",    // MySQL backticks
-		`SELECT * FROM [users] WHERE id = 1`,    // T-SQL brackets
+		`SELECT * FROM "users" WHERE id = 1`, // ANSI
+		"SELECT * FROM `users` WHERE id = 1", // MySQL backticks
+		`SELECT * FROM [users] WHERE id = 1`, // T-SQL brackets
 	}
 	for _, q := range cases {
 		refs := ExtractTables(q)
@@ -126,7 +126,7 @@ func TestStripQuoting(t *testing.T) {
 
 func TestSplitSchemaTable(t *testing.T) {
 	cases := []struct {
-		in           string
+		in            string
 		schema, table string
 	}{
 		{"users", "", "users"},

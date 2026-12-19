@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -37,14 +39,6 @@ func TestEnclosingForRange(t *testing.T) {
 	// Degenerate range collapses to the start line.
 	got = ids(idx.enclosingForRange(25, 24))
 	require.Equal(t, []string{"f.go::Second"}, got)
-}
-
-func ids(nodes []*graph.Node) []string {
-	out := make([]string, 0, len(nodes))
-	for _, n := range nodes {
-		out = append(out, n.ID)
-	}
-	return out
 }
 
 func TestSymbolsForRangesHandler(t *testing.T) {

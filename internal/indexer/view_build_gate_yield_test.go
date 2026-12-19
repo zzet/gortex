@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -5,24 +7,6 @@ import (
 	"testing"
 	"time"
 )
-
-func openTestViewBuildGate() *ViewBuildGate {
-	g := NewViewBuildGate()
-	g.Open()
-	return g
-}
-
-func yieldFired(yield <-chan struct{}) bool {
-	if yield == nil {
-		return false
-	}
-	select {
-	case <-yield:
-		return true
-	default:
-		return false
-	}
-}
 
 // queueInteractive starts an interactive Acquire in the background and waits
 // until it is queued. The returned func waits for its grant and releases it.

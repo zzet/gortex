@@ -277,6 +277,10 @@ func mergeJSON(w io.Writer, path string, mutate func(root map[string]any, existe
 				// never touches disk.
 				backupPath, backupData = path+".bak", data
 				root = make(map[string]any)
+			} else if root == nil {
+				// A file holding only `null` decodes to a nil map, which
+				// mutate cannot write into: it is an empty object too.
+				root = make(map[string]any)
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {

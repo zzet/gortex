@@ -530,7 +530,7 @@ var (
 		"scope", "repo", "repo_root", "barrier_wait_ms", "by_depth_counts",
 		"by_depth_returned", "by_depth_truncated", "by_depth_offset",
 	}
-	detectEnvelopeFullAdded     = []string{"complete", "truncated", "lower_bound", "reach_mode", "enrichment", "counts", "timings_ms"}
+	detectEnvelopeFullAdded     = []string{"complete", "truncated", "lower_bound", "inferred_count", "reach_mode", "enrichment", "counts", "timings_ms"}
 	detectEnvelopeOptionalAdded = []string{"boundaries", "lowering_truncated", "unjoined_files"}
 	detectEnvelopeZeroLegacy    = []string{"changed_symbols", "changed_files", "file_changes", "risk", "summary", "note", "scope", "repo", "repo_root", "barrier_wait_ms"}
 	detectEnvelopeZeroAdded     = []string{"complete", "counts", "timings_ms"}

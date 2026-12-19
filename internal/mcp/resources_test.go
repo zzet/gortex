@@ -1,12 +1,11 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
-	"context"
-	"encoding/json"
 	"sync"
 	"testing"
 
-	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -35,22 +34,6 @@ func (r *recordingNotifier) snapshot() []recordedNotification {
 	out := make([]recordedNotification, len(r.calls))
 	copy(out, r.calls)
 	return out
-}
-
-func readResource(t *testing.T, handler func(context.Context, mcplib.ReadResourceRequest) ([]mcplib.ResourceContents, error), uri string) map[string]any {
-	t.Helper()
-	req := mcplib.ReadResourceRequest{}
-	req.Params.URI = uri
-	contents, err := handler(context.Background(), req)
-	require.NoError(t, err)
-	require.Len(t, contents, 1)
-	tr, ok := contents[0].(mcplib.TextResourceContents)
-	require.True(t, ok, "expected TextResourceContents")
-	require.Equal(t, "application/json", tr.MIMEType)
-	require.Equal(t, uri, tr.URI)
-	var payload map[string]any
-	require.NoError(t, json.Unmarshal([]byte(tr.Text), &payload))
-	return payload
 }
 
 func TestResourceStats_MatchesGraphStatsTool(t *testing.T) {

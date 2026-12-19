@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -60,22 +62,6 @@ func reopenedServedReadyRetirementFixture(t *testing.T) (*CheckoutLifecycle, *Vi
 	t.Cleanup(lease.Release)
 	require.Empty(t, c.pendingRetirementGenerations(), "no RAM debt survives reconstruction")
 	return l, gate, c, ids
-}
-
-func sweepUntilReadyOrphanRetired(t *testing.T, l *CheckoutLifecycle, id int64) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	for attempt := 0; attempt < 64 && ctx.Err() == nil; attempt++ {
-		_, _, err := l.SweepDeferredRetirements(ctx)
-		require.NoError(t, err)
-		_, found, err := l.catalog.GetViewGeneration(ctx, id)
-		require.NoError(t, err)
-		if !found {
-			return
-		}
-	}
-	t.Fatalf("served Ready orphan %d was not rediscovered and retired", id)
 }
 
 func TestDeferredRetirementRediscoversReadyOrphanAfterServedRestart(t *testing.T) {

@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -366,8 +368,6 @@ func readHeaderField(header, key string) string {
 	}
 	return ""
 }
-
-var reNextOffset = regexp.MustCompile(`offset:(\d+)`)
 
 // TestReadFileTextMode_WalkWindowsAndSpillUsability exercises AC-1 end-to-end:
 // 20 KB multiline TS/Vue fixture with <, >, &, quotes, literal \n, UTF-8, CRLF

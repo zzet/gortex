@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -48,16 +50,6 @@ func TestRunGreet(t *testing.T) {
 }
 `)
 	return dir
-}
-
-func countEdges(g graph.Store, kind graph.EdgeKind) int {
-	n := 0
-	for _, e := range g.AllEdges() {
-		if e.Kind == kind {
-			n++
-		}
-	}
-	return n
 }
 
 // TestMultiIndexer_IndexAll_GlobalPassesProduceEdges verifies the multi-

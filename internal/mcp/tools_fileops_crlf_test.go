@@ -1,23 +1,16 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// assertUniformCRLF fails when content carries any LF that is not part of a
-// CRLF pair (i.e. the edit introduced mixed line endings).
-func assertUniformCRLF(t *testing.T, content string) {
-	t.Helper()
-	assert.NotContains(t, strings.ReplaceAll(content, "\r\n", ""), "\n",
-		"file must not contain bare-LF terminators after the edit")
-}
 
 func TestEditFile_CRLFFileLFOldString(t *testing.T) {
 	srv, dir := setupTestServer(t)

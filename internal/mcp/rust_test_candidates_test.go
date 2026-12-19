@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -11,6 +13,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/textsafe"
 )
@@ -169,6 +172,29 @@ func TestRustCommandTestCandidates(t *testing.T) {
 	require.NotNil(t, linkedContract.EditStrategy)
 	require.Contains(t, linkedContract.EditStrategy.Safety, "1 test file(s) statically linked to the changed set")
 	require.Empty(t, linkedContract.InferredCandidates)
+}
+
+func TestRustInferenceScreensOnlyStructuralRunMethods(t *testing.T) {
+	seed := &graph.Node{ID: "api.rs::User", Name: "User", Kind: graph.KindType, FilePath: "api.rs", Language: "rust"}
+	changed := &graph.Node{ID: "cmd.rs::Changed.run", Name: "run", Kind: graph.KindMethod, Language: "rust"}
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		seed, changed,
+		{ID: "cmd.rs::Direct.run", Name: "run", Kind: graph.KindMethod, Language: "rust"},
+		{ID: "cmd.rs::Maybe.run", Name: "run", Kind: graph.KindMethod, Language: "rust"},
+		{ID: "arg", Name: "user", Kind: graph.KindParam, Language: "rust"},
+	}, []*graph.Edge{
+		{From: "cmd.rs::Direct.run", To: seed.ID, Kind: graph.EdgeReferences, Confidence: .7},
+		{From: "arg", To: seed.ID, Kind: graph.EdgeTypedAs, Origin: graph.OriginASTInferred},
+		{From: "arg", To: "cmd.rs::Maybe.run", Kind: graph.EdgeParamOf},
+	})
+	impact := analysis.AnalyzeImpact(g, []string{seed.ID, changed.ID}, nil, nil)
+	require.Equal(t, 1, impact.InferredCount)
+	require.Len(t, impact.ByDepth[1], 2)
+	inference := contractRustInference(&prediction{nodes: []*graph.Node{seed, changed}, impact: impact})
+	require.Contains(t, inference.runs, changed.ID)
+	require.Contains(t, inference.runs, "cmd.rs::Direct.run")
+	require.NotContains(t, inference.runs, "cmd.rs::Maybe.run")
 }
 
 func TestRustInferenceRejectsNonCommandsBeforeReading(t *testing.T) {

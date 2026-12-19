@@ -27,18 +27,43 @@ func (idx *Indexer) DecodeSourceSearchText(path string, src []byte) []byte {
 	return src
 }
 
-// CurrentSourceSearchFiles enumerates admitted current sources without a graph
-// route. Config/content/size exclusions are the indexer's, while ignore files
-// are read from this checkout rather than cached from its canonical sibling.
-// Scope is applied before reading sources and before any result limit.
+// SourceSearchFileEntry is one admitted current source: its slash-separated
+// path relative to the checkout root and the size the walk already observed.
+// The size is the admission decision's evidence, never authority to read past
+// the shared source-search byte bound; readers recheck it on the opened handle.
+type SourceSearchFileEntry struct {
+	Path string
+	Size int64
+}
+
+// CurrentSourceSearchFiles enumerates admitted current source paths. It is
+// CurrentSourceSearchFileEntries without the sizes, retained for callers that
+// only need the path list.
 func (idx *Indexer) CurrentSourceSearchFiles(ctx context.Context, root string, allow, allowDir func(string) bool, maxFiles int, patterns []string) ([]string, error) {
+	entries, err := idx.CurrentSourceSearchFileEntries(ctx, root, allow, allowDir, maxFiles, patterns)
+	if err != nil {
+		return nil, err
+	}
+	files := make([]string, len(entries))
+	for i, entry := range entries {
+		files[i] = entry.Path
+	}
+	return files, nil
+}
+
+// CurrentSourceSearchFileEntries enumerates admitted current sources without a
+// graph route, returning the size the walk already obtained for each. Config,
+// content and size exclusions are the indexer's, while ignore files are read
+// from this checkout rather than cached from its canonical sibling. Scope is
+// applied before reading sources and before any result limit.
+func (idx *Indexer) CurrentSourceSearchFileEntries(ctx context.Context, root string, allow, allowDir func(string) bool, maxFiles int, patterns []string) ([]SourceSearchFileEntry, error) {
 	ignores := excludes.NewHierarchicalWithDiagnostics(root, dirIgnoreFiles, func(dir string, m *excludes.Matcher) {
 		idx.warnExcludedNegationsAt(m, dir)
 	})
 	matcher := idx.sourceSearchMatcher(patterns)
 	content := idx.newContentAdmissionGate()
 	untracked := idx.newUntrackedAssetGate(ctx, root)
-	var files []string
+	var files []SourceSearchFileEntry
 	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -91,7 +116,7 @@ func (idx *Indexer) CurrentSourceSearchFiles(ctx context.Context, root string, a
 		if maxFiles > 0 && len(files) >= maxFiles {
 			return fmt.Errorf("%w: %d admitted files", ErrSourceSearchBudget, maxFiles)
 		}
-		files = append(files, filepath.ToSlash(rel))
+		files = append(files, SourceSearchFileEntry{Path: filepath.ToSlash(rel), Size: info.Size()})
 		return nil
 	})
 	return files, err
@@ -142,6 +167,24 @@ func (idx *Indexer) sourceSearchMatcher(patterns []string) *excludes.Matcher {
 		idx.sourceSearchCompiled = idx.newExcludeMatcher(patterns)
 	}
 	return idx.sourceSearchCompiled
+}
+
+// SourceSearchPolicyExcludes tests a spelling, not the existence of a file.
+// Use only the selected checkout's flat policy: loading per-directory ignores
+// for a caller-supplied path would probe directories the walk never admitted.
+func (idx *Indexer) SourceSearchPolicyExcludes(root, relPath string, patterns []string) bool {
+	abs, ok := absWithinRoot(root, relPath)
+	if !ok || idx == nil {
+		return false
+	}
+	matcher := idx.sourceSearchMatcher(patterns)
+	// Agent config exceptions distinguish allowed folders from allowed files.
+	if excludes.InAgentConfigDir(relPath) {
+		return sourceSearchExcluded(matcher, nil, root, abs, excludes.IsAgentConfigMCPDir(relPath))
+	}
+	// A scope can name a directory even without a trailing slash. Unlike a
+	// watcher deciding whether to suppress an event, either rule is relevant.
+	return sourceSearchExcluded(matcher, nil, root, abs, false) || sourceSearchExcluded(matcher, nil, root, abs, true)
 }
 
 // PendingSourceSearchPathFilter applies the source-search exclusion rules to

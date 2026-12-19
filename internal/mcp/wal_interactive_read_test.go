@@ -1,10 +1,11 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
 	"context"
 	"os"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,19 +15,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 )
-
-type interactiveReadStoreSpy struct {
-	graph.Store
-	active  atomic.Int32
-	entered chan struct{}
-	once    sync.Once
-}
-
-func (s *interactiveReadStoreSpy) AnnounceInteractiveRead() func() {
-	s.active.Add(1)
-	s.once.Do(func() { close(s.entered) })
-	return sync.OnceFunc(func() { s.active.Add(-1) })
-}
 
 func TestEditAcknowledgementMarksOnlyPostAwaitFormatting(t *testing.T) {
 	for _, cancelled := range []bool{false, true} {

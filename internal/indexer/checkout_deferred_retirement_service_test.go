@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -16,19 +18,6 @@ import (
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
-
-func agedRetirementFixture(t *testing.T) (*CheckoutLifecycle, *ViewBuildGate, int64) {
-	t.Helper()
-	store, id, started := failedRetirementFixture(t)
-	l := newGenerationRetirementLifecycle(store, started)
-	gate := NewViewBuildGate()
-	gate.Open()
-	l.SetBuildGate(gate)
-	l.foregroundWork = func() (string, time.Time) { return "refresh_ticket", time.Now() }
-	l.interactiveDemand = func() bool { return true }
-	l.deferredRetirementEligibleSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
-	return l, gate, id
-}
 
 func TestDeferredRetirementDiscoversAndAgesDebtDuringPendingRequests(t *testing.T) {
 	l, _, id := agedRetirementFixture(t)
@@ -238,20 +227,6 @@ func TestAgedRetirementCannotEnterAnActualHeldEditCycle(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("cleanup did not resume")
 	}
-}
-
-// agedRetirementLifecycle is agedRetirementFixture's lifecycle over a failed
-// generation the caller already built, so cases that leave the generation as
-// they found it can share one.
-func agedRetirementLifecycle(store *store_sqlite.Store, started time.Time) (*CheckoutLifecycle, *ViewBuildGate) {
-	l := newGenerationRetirementLifecycle(store, started)
-	gate := NewViewBuildGate()
-	gate.Open()
-	l.SetBuildGate(gate)
-	l.foregroundWork = func() (string, time.Time) { return "refresh_ticket", time.Now() }
-	l.interactiveDemand = func() bool { return true }
-	l.deferredRetirementEligibleSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
-	return l, gate
 }
 
 func TestAgedRetirementRefusalsDoNotInventProgressOrRefreshDebtAge(t *testing.T) {
@@ -644,4 +619,421 @@ func TestQueuedRetirementContinuesToActualWriterRefusal(t *testing.T) {
 	if l.hasDeferredRetirementWork() {
 		require.True(t, l.retirementDebtAged(time.Now()))
 	}
+}
+
+func TestDeferredRetirementSkipsAttachedContractAnalysisAndRetiresOnceDetached(t *testing.T) {
+	f := newContractWorkerFixture(t)
+	ctx := t.Context()
+	req := f.request(t, "repo-a", "attached-contract")
+	report, err := RunContractFollowup(ctx, req)
+	require.NoError(t, err)
+	require.True(t, report.Published)
+
+	l := newGenerationRetirementLifecycle(f.store, time.Now())
+	l.leases = f.leases
+	gate := NewViewBuildGate()
+	gate.Open()
+	l.SetBuildGate(gate)
+
+	retired, pending, err := l.SweepDeferredRetirements(ctx)
+	require.NoError(t, err)
+	require.Zero(t, retired)
+	require.False(t, pending)
+	require.Zero(t, l.retirementParkedCount())
+	requireCatalogGenerationPresent(t, f.store, report.PayloadGeneration)
+
+	// Advance repo-a to v2, publish v2's attachment, then advance to v3 so v1's
+	// historical attachment is no longer referenced by current or previous state.
+	prev := f.inputs[0].State
+	v2 := prev
+	v2.Accepted = false
+	v2.InputFingerprint = "repo-a-v2"
+	require.NoError(t, f.store.BeginContractInputMutationContext(ctx, &prev, v2, nil))
+	require.NoError(t, f.store.AcceptContractInputMutationContext(ctx, v2))
+	v2State, found, err := f.store.ContractInputStateContext(ctx, "repo-a", "")
+	require.NoError(t, err)
+	require.True(t, found)
+	f.inputs[0].State = v2State
+	delete(f.work, "repo-a")
+	req2 := f.request(t, "repo-a", "attached-contract-v2")
+	req2.Snapshot.Work = nil
+	report2, err := RunContractFollowup(ctx, req2)
+	require.NoError(t, err)
+	require.True(t, report2.Published)
+
+	v3 := v2State
+	v3.Accepted = false
+	v3.InputFingerprint = "repo-a-v3"
+	require.NoError(t, f.store.BeginContractInputMutationContext(ctx, &v2State, v3, nil))
+	require.NoError(t, f.store.AcceptContractInputMutationContext(ctx, v3))
+
+	l.deferredRetirementEligibleSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
+	for attempt := 0; attempt < 64; attempt++ {
+		_, _, err := l.SweepDeferredRetirements(ctx)
+		require.NoError(t, err)
+		_, found, err := f.store.Catalog().GetViewGeneration(ctx, report.PayloadGeneration)
+		require.NoError(t, err)
+		if !found {
+			requireCatalogGenerationPresent(t, f.store, report2.PayloadGeneration)
+			require.Zero(t, l.retirementParkedCount())
+			require.Empty(t, l.owedGenerations())
+			return
+		}
+	}
+	t.Fatalf("detached contract_analysis generation %d was not retired", report.PayloadGeneration)
+}
+
+func TestDeferredRetirementDropsFalsePositiveLiveContractAttachedDebt(t *testing.T) {
+	f := newContractWorkerFixture(t)
+	ctx := t.Context()
+	req := f.request(t, "repo-a", "live-attached-owed")
+	report, err := RunContractFollowup(ctx, req)
+	require.NoError(t, err)
+	require.True(t, report.Published)
+
+	l := newGenerationRetirementLifecycle(f.store, time.Now())
+	l.leases = f.leases
+	gate := NewViewBuildGate()
+	gate.Open()
+	l.SetBuildGate(gate)
+	l.foregroundWork = func() (string, time.Time) { return "", time.Time{} }
+	l.deferredRetirementEligibleSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
+	l.owed[report.PayloadGeneration] = struct{}{}
+
+	retired, pending, err := l.serveDeferredRetirementBurst(ctx, gate, []int64{report.PayloadGeneration}, nil, nil)
+	require.NoError(t, err)
+	require.Zero(t, retired)
+	require.False(t, pending)
+	require.Zero(t, l.retirementParkedCount())
+	require.NotContains(t, l.owedGenerations(), report.PayloadGeneration)
+	requireCatalogGenerationPresent(t, f.store, report.PayloadGeneration)
+
+	// Non-servable (retiring) contract_analysis generations must never be dropped.
+	retReq := f.request(t, "repo-a", "retiring-contract")
+	retID := retReq.Payload.ViewGeneration()
+	require.NoError(t, retReq.Payload.Close())
+	require.NoError(t, l.DeferContractReservationRetirement(ctx, f.store, retID, nil))
+	require.False(t, l.dropLiveContractAttachedDebt(ctx, retID, nil))
+	require.NoError(t, f.store.Catalog().SetViewGenerationState(ctx, report.PayloadGeneration, store_sqlite.ViewGenerationRetiring, store_sqlite.ViewGenerationReady))
+	require.False(t, l.dropLiveContractAttachedDebt(ctx, report.PayloadGeneration, nil))
+}
+
+func TestDeferredRetirementDropsFalsePositiveLiveDedicatedActiveDebt(t *testing.T) {
+	t.Run("ready active base dropped under lease and retired after advance", func(t *testing.T) {
+		f := newDedicatedChainFixture(t)
+		live := f.base(store_sqlite.ViewGenerationReady, 0)
+		f.activate(live)
+
+		l := f.lifecycle(-1)
+		gate := NewViewBuildGate()
+		gate.Open()
+		l.SetBuildGate(gate)
+		l.foregroundWork = func() (string, time.Time) { return "", time.Time{} }
+		l.deferredRetirementEligibleSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
+		l.owed[live] = struct{}{}
+
+		// Normal reader leases must not force false-positive parking of the active base.
+		lease := l.leases.Acquire(live)
+		retired, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{live}, nil, nil)
+		lease.Release()
+		require.NoError(t, err)
+		require.Zero(t, retired)
+		require.False(t, pending)
+		require.Zero(t, l.retirementParkedCount())
+		require.NotContains(t, l.owedGenerations(), live)
+		requireCatalogGenerationPresent(t, f.store, live)
+
+		// Advancing the active base beyond retention must allow rediscovery and retirement.
+		mid := f.base(store_sqlite.ViewGenerationReady, 0)
+		f.activate(mid)
+		head := f.base(store_sqlite.ViewGenerationReady, 0)
+		f.activate(head)
+		l.supersededChainRetention = -1
+		l.deferredRetirementEligibleSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
+		for attempt := 0; attempt < 64; attempt++ {
+			_, _, err := l.SweepDeferredRetirements(t.Context())
+			require.NoError(t, err)
+			_, found, err := f.store.Catalog().GetViewGeneration(t.Context(), live)
+			require.NoError(t, err)
+			if !found {
+				return
+			}
+		}
+		t.Fatalf("former active dedicated base %d was not retired after advancing", live)
+	})
+
+	t.Run("re-adopted superseded active base is dropped while retiring base is refused", func(t *testing.T) {
+		f := newDedicatedChainFixture(t)
+		sup := f.base(store_sqlite.ViewGenerationSuperseded, 0)
+		f.activate(sup)
+
+		l := f.lifecycle(-1)
+		gate := NewViewBuildGate()
+		gate.Open()
+		l.SetBuildGate(gate)
+		l.foregroundWork = func() (string, time.Time) { return "", time.Time{} }
+		l.deferredRetirementEligibleSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
+		l.owed[sup] = struct{}{}
+
+		retired, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{sup}, nil, nil)
+		require.NoError(t, err)
+		require.Zero(t, retired)
+		require.False(t, pending)
+		require.Zero(t, l.retirementParkedCount())
+		require.NotContains(t, l.owedGenerations(), sup)
+
+		ret := f.base(store_sqlite.ViewGenerationReady, 0)
+		require.NoError(t, f.catalog.BeginViewGenerationRetirement(t.Context(), ret))
+		require.False(t, l.dropLiveDedicatedActiveDebt(t.Context(), ret, nil))
+		require.NoError(t, f.catalog.SetViewGenerationState(t.Context(), sup, store_sqlite.ViewGenerationRetiring, store_sqlite.ViewGenerationSuperseded))
+		require.False(t, l.dropLiveDedicatedActiveDebt(t.Context(), sup, nil))
+	})
+}
+
+func TestDeferredRetirementDropsFalsePositiveParkedRoutedDebt(t *testing.T) {
+	t.Setenv("GORTEX_RETAINED_LAYER_TTL", "10m")
+	f := newCoordinatorFixture(t)
+	c := chainCoordinatorOn(t, f, CheckoutCoordinatorConfig{})
+	builderWriteFile(t, f.worktree, "helper.go", "package fixture\n\nfunc Helper() {\n\t_ = 2\n}\n")
+	baseNow := time.Now()
+	before := coordinatorReconcile(t, c)
+	require.Positive(t, before.CommitGenerationID)
+	require.Positive(t, before.DirtyGenerationID)
+
+	l := parkedLifecycle(t, f, c)
+	l.now = func() time.Time { return baseNow }
+	gate := NewViewBuildGate()
+	gate.Open()
+	l.SetBuildGate(gate)
+	l.foregroundWork = func() (string, time.Time) { return "", time.Time{} }
+	l.deferredRetirementEligibleSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
+
+	for _, genID := range []int64{before.CommitGenerationID, before.DirtyGenerationID} {
+		l.owed[genID] = struct{}{}
+		retired, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{genID}, nil, nil)
+		require.NoError(t, err)
+		require.Zero(t, retired)
+		require.False(t, pending)
+		require.Zero(t, l.retirementParkedCount())
+		require.NotContains(t, l.owedGenerations(), genID)
+	}
+	row, found := f.generation(before.DirtyGenerationID)
+	require.True(t, found)
+	require.Equal(t, store_sqlite.ViewGenerationReady, row.State)
+
+	// Once cached entries expire past TTL, allowRouted=false must NOT treat
+	// parked routed hints as retained (preventing stale route hints from
+	// dropping real ErrPayloadGenerationInUse or Based retirement debt).
+	future := baseNow.Add(time.Hour)
+	l.now = func() time.Time { return future }
+	require.False(t, l.dropCoordinatorOwnedRetainedDebt(t.Context(), before.DirtyGenerationID, nil, false))
+	require.True(t, l.dropCoordinatorOwnedRetainedDebt(t.Context(), before.DirtyGenerationID, nil, true))
+
+	// Releasing the idle parked checkout re-owes its layers for normal retirement.
+	releaseAt := future.Add(8 * 24 * time.Hour)
+	l.now = func() time.Time { return releaseAt }
+	l.idle.scanned = time.Time{}
+	_, err := l.ReleaseIdleCheckouts(t.Context())
+	require.NoError(t, err)
+	require.Contains(t, l.owedGenerations(), before.CommitGenerationID)
+	require.Contains(t, l.owedGenerations(), before.DirtyGenerationID)
+}
+
+func TestOrphanedGenerationsExcludesAttachedContractAnalysis(t *testing.T) {
+	f := newContractWorkerFixture(t)
+	ctx := t.Context()
+	req := f.request(t, "repo-a", "orphan-attached-contract")
+	report, err := RunContractFollowup(ctx, req)
+	require.NoError(t, err)
+	require.True(t, report.Published)
+
+	unattachedID := seedLifecycleListingGeneration(t, f.store, store_sqlite.PayloadGenerationRequest{
+		OwnerKind:      "dedicated_graph",
+		GraphID:        "contract-analysis:orphan-unattached",
+		LayerID:        "contract-analysis:orphan-unattached",
+		GenerationKind: "contract_analysis",
+		ConfigHash:     "worker-config",
+		CreatedAt:      1,
+	}, store_sqlite.ViewGenerationReady)
+
+	l := newGenerationRetirementLifecycle(f.store, time.Now())
+	l.leases = f.leases
+
+	candidateIDs := l.orphanedGenerations(ctx, nil, nil)
+	require.Contains(t, candidateIDs, unattachedID)
+	require.NotContains(t, candidateIDs, report.PayloadGeneration)
+
+	// Advance repo-a twice so report.PayloadGeneration is no longer referenced
+	// by current or previous input state, while v2's attachment remains live.
+	prev := f.inputs[0].State
+	v2 := prev
+	v2.Accepted = false
+	v2.InputFingerprint = "repo-a-orphan-v2"
+	require.NoError(t, f.store.BeginContractInputMutationContext(ctx, &prev, v2, nil))
+	require.NoError(t, f.store.AcceptContractInputMutationContext(ctx, v2))
+	v2State, found, err := f.store.ContractInputStateContext(ctx, "repo-a", "")
+	require.NoError(t, err)
+	require.True(t, found)
+	f.inputs[0].State = v2State
+	delete(f.work, "repo-a")
+	req2 := f.request(t, "repo-a", "orphan-attached-contract-v2")
+	req2.Snapshot.Work = nil
+	report2, err := RunContractFollowup(ctx, req2)
+	require.NoError(t, err)
+	require.True(t, report2.Published)
+
+	v3 := v2State
+	v3.Accepted = false
+	v3.InputFingerprint = "repo-a-orphan-v3"
+	require.NoError(t, f.store.BeginContractInputMutationContext(ctx, &v2State, v3, nil))
+	require.NoError(t, f.store.AcceptContractInputMutationContext(ctx, v3))
+
+	afterIDs := l.orphanedGenerations(ctx, nil, nil)
+	require.Contains(t, afterIDs, report.PayloadGeneration)
+	require.NotContains(t, afterIDs, report2.PayloadGeneration)
+}
+
+func TestDeferredRetirementBurstHandlesPayloadGenerationInUseWithParkedRetention(t *testing.T) {
+	t.Setenv("GORTEX_RETAINED_LAYER_TTL", "10m")
+	f := newCoordinatorFixture(t)
+	c := chainCoordinatorOn(t, f, CheckoutCoordinatorConfig{})
+	builderWriteFile(t, f.worktree, "helper.go", "package fixture\n\nfunc Helper() {\n\t_ = 2\n}\n")
+	baseNow := time.Now()
+	before := coordinatorReconcile(t, c)
+	require.Positive(t, before.DirtyGenerationID)
+
+	l := parkedLifecycle(t, f, c)
+	l.now = func() time.Time { return baseNow }
+	gate := NewViewBuildGate()
+	gate.Open()
+	l.SetBuildGate(gate)
+	l.foregroundWork = func() (string, time.Time) { return "", time.Time{} }
+	l.deferredRetirementEligibleSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
+	l.retireQuantum = func(context.Context, int64, func(int64) bool) (store_sqlite.PayloadRetirementProgress, error) {
+		return store_sqlite.PayloadRetirementProgress{}, store_sqlite.ErrPayloadGenerationInUse
+	}
+
+	// Active reader lease must block dropCoordinatorOwnedRetainedDebt on ErrPayloadGenerationInUse.
+	lease := l.leases.Acquire(before.DirtyGenerationID)
+	l.owed[before.DirtyGenerationID] = struct{}{}
+	retired, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{before.DirtyGenerationID}, nil, nil)
+	lease.Release()
+	require.NoError(t, err)
+	require.Zero(t, retired)
+	require.True(t, pending)
+	require.Contains(t, l.owedGenerations(), before.DirtyGenerationID)
+
+	// Within TTL with no lease, ErrPayloadGenerationInUse drops false-positive parked cache debt.
+	retired, pending, err = l.serveDeferredRetirementBurst(t.Context(), gate, []int64{before.DirtyGenerationID}, nil, nil)
+	require.NoError(t, err)
+	require.Zero(t, retired)
+	require.False(t, pending)
+	require.Zero(t, l.retirementParkedCount())
+	require.NotContains(t, l.owedGenerations(), before.DirtyGenerationID)
+
+	// Once cached TTL expires, ErrPayloadGenerationInUse passes allowRouted=false so a stale
+	// parked routed slot hint cannot suppress real ErrPayloadGenerationInUse debt.
+	future := baseNow.Add(time.Hour)
+	l.now = func() time.Time { return future }
+	l.owed[before.DirtyGenerationID] = struct{}{}
+	retired, pending, err = l.serveDeferredRetirementBurst(t.Context(), gate, []int64{before.DirtyGenerationID}, nil, nil)
+	require.NoError(t, err)
+	require.Zero(t, retired)
+	require.True(t, pending)
+	require.Contains(t, l.owedGenerations(), before.DirtyGenerationID)
+}
+
+func TestDropLiveCatalogDebtGuardsAndBurstCancellation(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("active build flight blocks drop even after generation becomes active", func(t *testing.T) {
+		f := newDedicatedChainFixture(t)
+		req := f.request
+		req.LayerID = "active-flight-base"
+		id, handle, err := f.store.BeginPayloadGeneration(ctx, req)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			if handle != nil {
+				_ = handle.Close()
+			}
+		})
+		flight, leader, _, err := f.store.JoinPayloadBuildFlight(ctx, id, false)
+		require.NoError(t, err)
+		require.True(t, leader)
+		defer flight.Complete(nil)
+		require.NoError(t, handle.Close())
+		handle = nil
+		require.NoError(t, f.catalog.SetViewGenerationState(ctx, id, store_sqlite.ViewGenerationReady, store_sqlite.ViewGenerationBuilding))
+		f.activate(id)
+
+		l := f.lifecycle(-1)
+		require.True(t, f.store.PayloadBuildFlightActive(id))
+		require.False(t, l.dropLiveDedicatedActiveDebt(ctx, id, nil))
+
+		flight.Complete(nil)
+		require.False(t, f.store.PayloadBuildFlightActive(id))
+		require.True(t, l.dropLiveDedicatedActiveDebt(ctx, id, nil))
+	})
+
+	t.Run("concurrent stillLive transition re-owes debt instead of dropping it", func(t *testing.T) {
+		f := newDedicatedChainFixture(t)
+		live := f.base(store_sqlite.ViewGenerationReady, 0)
+		f.activate(live)
+
+		l := f.lifecycle(-1)
+		l.owed[live] = struct{}{}
+		checks := 0
+		dropped := l.dropLiveCatalogDebt(ctx, live, nil, func(*store_sqlite.Catalog, store_sqlite.ViewGeneration) bool {
+			checks++
+			return checks == 1
+		})
+		require.True(t, dropped)
+		require.Equal(t, 2, checks)
+		require.Contains(t, l.owedGenerations(), live)
+	})
+
+	t.Run("wrong kind and non-active bases are refused", func(t *testing.T) {
+		f := newDedicatedChainFixture(t)
+		stale := f.base(store_sqlite.ViewGenerationReady, 0)
+		active := f.base(store_sqlite.ViewGenerationReady, 0)
+		f.activate(active)
+
+		wrongKind := f.request
+		wrongKind.LayerID = "dirty-not-dedicated"
+		wrongKind.GenerationKind = DirtyLayerGenerationKind
+		dirtyID := seedLifecycleListingGeneration(t, f.store, wrongKind, store_sqlite.ViewGenerationReady)
+
+		l := f.lifecycle(-1)
+		require.False(t, l.dropLiveDedicatedActiveDebt(ctx, stale, nil))
+		require.False(t, l.dropLiveDedicatedActiveDebt(ctx, dirtyID, nil))
+		require.False(t, l.dropLiveContractAttachedDebt(ctx, dirtyID, nil))
+	})
+
+	t.Run("burst context cancellation skips parkReferencedRetirement", func(t *testing.T) {
+		f := newDedicatedChainFixture(t)
+		live := f.base(store_sqlite.ViewGenerationReady, 0)
+		// Not active in dedicated_graphs so dropLiveDedicatedActiveDebt returns false.
+		l := f.lifecycle(-1)
+		gate := NewViewBuildGate()
+		gate.Open()
+		l.SetBuildGate(gate)
+		l.foregroundWork = func() (string, time.Time) { return "", time.Time{} }
+		l.deferredRetirementEligibleSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
+		l.owed[live] = struct{}{}
+
+		burstCtx, cancel := context.WithCancel(ctx)
+		l.retireQuantum = func(context.Context, int64, func(int64) bool) (store_sqlite.PayloadRetirementProgress, error) {
+			cancel()
+			return store_sqlite.PayloadRetirementProgress{}, &store_sqlite.GenerationReferencedError{
+				GenerationID: live,
+				Refs:         store_sqlite.ViewGenerationReferences{GraphActive: true},
+			}
+		}
+
+		retired, pending, err := l.serveDeferredRetirementBurst(burstCtx, gate, []int64{live}, nil, nil)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, retired)
+		require.True(t, pending)
+		require.Zero(t, l.retirementParkedCount())
+	})
 }

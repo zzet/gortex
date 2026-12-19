@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"slices"
 	"strings"
+
+	"github.com/zzet/gortex/internal/testpath"
 )
 
 // CrossLink represents a matched provider-consumer pair, possibly across repos.
@@ -166,6 +168,10 @@ func Match(reg *Registry) MatchResult {
 	joinRPCCanonical(&result)
 	joinTRPCCanonical(&result)
 
+	// Dropped only after the joins, so a contract in a test file still pairs.
+	result.OrphanProviders = slices.DeleteFunc(result.OrphanProviders, isTestContract)
+	result.OrphanConsumers = slices.DeleteFunc(result.OrphanConsumers, isTestContract)
+
 	// The buckets above are Go maps, so the orphans come out in a different
 	// order on every call. Callers that show a capped prefix of them (the
 	// end-of-turn hook briefing, compact output) would show a different
@@ -174,6 +180,24 @@ func Match(reg *Registry) MatchResult {
 	slices.SortStableFunc(result.OrphanConsumers, compareContracts)
 
 	return result
+}
+
+// isTestContract reports whether a contract is declared in a test file or under
+// testdata/, e.g. a route on an httptest mux that fakes a third-party API, or
+// comes from a fixture the indexer stamped is_test (bench/fixtures/,
+// __fixtures__/). Such contracts still pair and appear in Registry listings
+// (`contracts list`), but test code serves and sends no real traffic, so they
+// are omitted from orphan reports. The repo prefix is dropped first: a
+// repository named `spec` is not test code.
+func isTestContract(c Contract) bool {
+	if isTest, _ := c.Meta["is_test"].(bool); isTest {
+		return true
+	}
+	path := strings.ReplaceAll(c.FilePath, `\`, "/")
+	if c.RepoPrefix != "" {
+		path = strings.TrimPrefix(path, c.RepoPrefix+"/")
+	}
+	return testpath.IsTestFile(path) || strings.Contains("/"+path, "/testdata/")
 }
 
 // isExternalConsumer reports whether a consumer carries external-host metadata

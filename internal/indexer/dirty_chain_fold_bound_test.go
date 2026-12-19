@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -46,18 +48,6 @@ func (f stalledFold) Step(ctx context.Context) (bool, error) {
 		return false, ctx.Err()
 	case <-time.After(f.delay):
 		return false, nil
-	}
-}
-
-// mcpChainAtTheCap drives edits until the routed chain is at the physical cap.
-func mcpChainAtTheCap(t *testing.T, f *coordinatorFixture, l *CheckoutLifecycle) {
-	t.Helper()
-	var out CheckoutCycle
-	for i := 0; i < maxChainWalkDepth; i++ {
-		out = mcpEdit(t, l, f, func() { chainBurstEdit(t, f, i) })
-	}
-	if out.DirtyChainDepth != maxChainWalkDepth {
-		t.Fatalf("depth %d after %d edits (%s), want the cap", out.DirtyChainDepth, maxChainWalkDepth, out.DirtyChainReason)
 	}
 }
 
