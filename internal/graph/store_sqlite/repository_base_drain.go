@@ -70,6 +70,32 @@ func notifyBaseDrainChunk(prefix, phase string, count int) {
 // or failure mid-drain leaves every surviving consumer reference intact and
 // idempotent for the next retry without dropping parked Go calls.
 func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix string) error {
+	return s.drainUnreferencedBaseRepoRows(ctx, prefix, nil, nil, false)
+}
+
+// BaseDrainChunkGate admits one drain chunk. It runs before the chunk takes
+// writeMu, and the returned finish runs after the chunk's transaction ends,
+// with whether the chunk deleted rows. A caller uses it to give each chunk the
+// same reader exclusion a whole-repository removal holds for its full length.
+type BaseDrainChunkGate func(ctx context.Context) (finish func(changed bool), err error)
+
+// BaseDrainProgress receives the phase and committed row count outside the
+// SQLite write lock and topology gate.
+type BaseDrainProgress func(phase string, deleted int)
+
+// DrainUnreferencedBaseRepoRowsGatedContext drains an explicitly confirmed
+// untrack whose repository withdrawal is already durable. It admits each
+// chunk through gate and reports committed work. A nil gate admits every
+// chunk. Background retirement uses DrainUnreferencedBaseRepoRowsContext.
+func (s *Store) DrainUnreferencedBaseRepoRowsGatedContext(
+	ctx context.Context, prefix string, gate BaseDrainChunkGate, progress BaseDrainProgress,
+) error {
+	return s.drainUnreferencedBaseRepoRows(ctx, prefix, gate, progress, true)
+}
+
+func (s *Store) drainUnreferencedBaseRepoRows(
+	ctx context.Context, prefix string, gate BaseDrainChunkGate, progress BaseDrainProgress, confirmedUntrack bool,
+) error {
 	if prefix == "" || s.viewGen != baseViewGeneration || s.bulkWindowOpen.Load() {
 		return nil
 	}
@@ -84,16 +110,20 @@ func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		s.yieldToEditWriters(ctx)
-		if err := s.awaitWALUnderCeiling(ctx, baseViewGeneration, &walEpisode); err != nil {
+		if err := s.prepareBaseDrainChunk(ctx, confirmedUntrack, &walEpisode); err != nil {
 			return err
 		}
-		nextAfter, deleted, stop, err := s.drainBaseRepoOutgoingEdgesStep(ctx, prefix, afterID)
+		nextAfter, deleted, stop, err := gatedBaseDrainStep(ctx, gate, func() (string, int, bool, error) {
+			return s.drainBaseRepoOutgoingEdgesStep(ctx, prefix, afterID)
+		})
+		if deleted > 0 {
+			if progress != nil {
+				progress("outgoing_edges", deleted)
+			}
+			notifyBaseDrainChunk(prefix, "outgoing_edges", deleted)
+		}
 		if err != nil {
 			return err
-		}
-		if deleted > 0 {
-			notifyBaseDrainChunk(prefix, "outgoing_edges", deleted)
 		}
 		if stop {
 			break
@@ -107,16 +137,20 @@ func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		s.yieldToEditWriters(ctx)
-		if err := s.awaitWALUnderCeiling(ctx, baseViewGeneration, &walEpisode); err != nil {
+		if err := s.prepareBaseDrainChunk(ctx, confirmedUntrack, &walEpisode); err != nil {
 			return err
 		}
-		nextAfter, deleted, stop, err := s.drainBaseRepoUnreferencedNodesStep(ctx, prefix, afterID, keptFileSentinels)
+		nextAfter, deleted, stop, err := gatedBaseDrainStep(ctx, gate, func() (string, int, bool, error) {
+			return s.drainBaseRepoUnreferencedNodesStep(ctx, prefix, afterID, keptFileSentinels)
+		})
+		if deleted > 0 {
+			if progress != nil {
+				progress("unreferenced_nodes", deleted)
+			}
+			notifyBaseDrainChunk(prefix, "unreferenced_nodes", deleted)
+		}
 		if err != nil {
 			return err
-		}
-		if deleted > 0 {
-			notifyBaseDrainChunk(prefix, "unreferenced_nodes", deleted)
 		}
 		if stop {
 			break
@@ -124,6 +158,63 @@ func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix
 		afterID = nextAfter
 	}
 	return nil
+}
+
+// prepareBaseDrainChunk holds no gate. A confirmed withdrawal yields to one
+// real queued writer after the WAL wait and before reach admission. A broad
+// announcement can span many transactions, so waiting for it to clear at
+// each boundary can repeatedly delay this explicitly requested cleanup.
+func (s *Store) prepareBaseDrainChunk(ctx context.Context, confirmedUntrack bool, episode *retirementWALEpisode) error {
+	if !confirmedUntrack {
+		s.yieldToEditWriters(ctx)
+		return s.awaitWALUnderCeiling(ctx, baseViewGeneration, episode)
+	}
+	if err := s.awaitWALUnderCeiling(ctx, baseViewGeneration, episode); err != nil {
+		return err
+	}
+	s.yieldConfirmedUntrackToQueuedWriter(ctx)
+	return ctx.Err()
+}
+
+func (s *Store) yieldConfirmedUntrackToQueuedWriter(ctx context.Context) {
+	if ctx.Err() != nil || s.coreless() {
+		return
+	}
+	grants := s.writeMu.queuedForegroundGrants.Load()
+	waiting := func() bool {
+		return s.writeMu.waiting() > 0 && s.writeMu.queuedForegroundGrants.Load() == grants
+	}
+	if !waiting() {
+		return
+	}
+	s.walReclaim.cycle.retirementEditYields.Add(1)
+	if !yieldToEditWritersWhile(ctx, waiting, retirementEditYieldMax) {
+		s.walReclaim.cycle.retirementEditYieldTimeouts.Add(1)
+	}
+}
+
+// BaseRepoRowsDrainableContext reports whether DrainUnreferencedBaseRepoRows*
+// would do any work for prefix: a base payload, no bulk window, both edge
+// endpoint indexes, and more than one chunk of base nodes. A caller uses it to
+// keep a small repository's removal a single reversible transaction.
+func (s *Store) BaseRepoRowsDrainableContext(ctx context.Context, prefix string) (bool, error) {
+	if prefix == "" || s.viewGen != baseViewGeneration || s.bulkWindowOpen.Load() {
+		return false, nil
+	}
+	return s.shouldDrainBaseRepoRows(ctx, prefix)
+}
+
+func gatedBaseDrainStep(ctx context.Context, gate BaseDrainChunkGate, step func() (string, int, bool, error)) (string, int, bool, error) {
+	if gate == nil {
+		return step()
+	}
+	finish, err := gate(ctx)
+	if err != nil {
+		return "", 0, false, err
+	}
+	nextAfter, deleted, stop, err := step()
+	finish(deleted > 0)
+	return nextAfter, deleted, stop, err
 }
 
 func (s *Store) shouldDrainBaseRepoRows(ctx context.Context, prefix string) (bool, error) {

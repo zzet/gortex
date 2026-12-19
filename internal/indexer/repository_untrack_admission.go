@@ -140,10 +140,15 @@ func (a *repositoryUntrackAdmission) wait(ctx context.Context) error {
 	return a.verify(false)
 }
 
-// commit is called only after the actual durable transaction commits. It
-// permanently closes admission while keeping the untrack reservation held.
-// The caller must carry the same handle through owned finalization and release.
+// commit closes admission after the payload transaction commits.
 func (a *repositoryUntrackAdmission) commit() error {
+	return a.closeIrreversibleAdmission()
+}
+
+// closeIrreversibleAdmission permanently closes the exact reservation after
+// either a payload commit or a durable config withdrawal. Owned finalization
+// carries the same reservation through the publication of its continuation.
+func (a *repositoryUntrackAdmission) closeIrreversibleAdmission() error {
 	return a.verify(true)
 }
 

@@ -2368,6 +2368,11 @@ func renderDaemonRepos(w io.Writer, st daemon.StatusResponse) {
 // precisely because nothing in any view said it out loud.
 func repoStateLabel(r daemon.TrackedRepoStatus) string {
 	switch {
+	case r.Untracking:
+		if r.UntrackRowsLeft != nil {
+			return fmt.Sprintf("untracking (%s, ~%d rows left)", r.UntrackPhase, *r.UntrackRowsLeft)
+		}
+		return "untracking"
 	case r.Missing:
 		return "MISSING"
 	case r.Rebuilding:

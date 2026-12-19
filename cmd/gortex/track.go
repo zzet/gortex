@@ -731,12 +731,15 @@ func runUntrack(cmd *cobra.Command, args []string) error {
 
 	emitUntrackBanner(w, target, daemon.IsRunning())
 
-	index, reachable, err := untrackDaemonIndex(target)
+	index, route, err := untrackDaemonIndex(target)
 	if err != nil {
 		return err
 	}
-	if reachable {
+	switch route {
+	case untrackMCP:
 		return untrackViaDaemon(cmd, w, index, target)
+	case untrackPending:
+		return retryPendingUntrackViaDaemon(cmd, w, target)
 	}
 
 	// Standalone fallback.
@@ -758,59 +761,104 @@ func runUntrack(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// untrackDaemonIndex picks the repository the untrack tool call is routed
-// through, and reports false when no running daemon owns it.
-//
-// False is what keeps `gortex untrack` offline-safe: a repo the daemon never
-// loaded is still a line in the user's config, and removing that line is
-// exactly what the standalone fallback is for.
-func untrackDaemonIndex(target string) (string, bool, error) {
+type untrackRoute uint8
+
+const (
+	untrackStandalone untrackRoute = iota
+	untrackMCP
+	untrackPending
+)
+
+// untrackDaemonIndex selects the exact pending retry route or the regular MCP
+// relay. An unloaded configured root still uses standalone config removal.
+func untrackDaemonIndex(target string) (string, untrackRoute, error) {
 	if !daemon.IsRunning() {
-		return "", false, nil
+		return "", untrackStandalone, nil
 	}
-	// Prefixes and automatic checkouts keep the query routing path. An exact
-	// configured root instead needs proof that its own corpus was loaded:
-	// query containment may otherwise route a skipped child to its owner.
 	index := target
 	if !filepath.IsAbs(target) {
 		index = "."
 	}
 	abs, err := filepath.Abs(index)
 	if err != nil {
-		return "", false, err
+		return "", untrackStandalone, err
+	}
+	probe, probeErr := probeUntrackDaemon()
+	if probeErr == nil && pendingUntrackTarget(probe, target) {
+		return index, untrackPending, nil
 	}
 	if filepath.IsAbs(target) {
 		gc, err := config.LoadGlobal()
 		if err != nil {
-			return "", false, err
+			return "", untrackStandalone, err
 		}
+		// Containment can route a skipped child to a loaded parent. An exact
+		// configured root needs proof that its own corpus was loaded.
 		if gc.FindRepoByPath(abs) != nil {
-			c, err := daemon.Dial(daemon.Handshake{Mode: daemon.ModeControl, ClientName: "cli-untrack"})
-			if err != nil {
-				return "", false, fmt.Errorf("verify loaded root before untrack: %w", err)
+			if probeErr != nil {
+				return "", untrackStandalone, fmt.Errorf("verify loaded root before untrack: %w", probeErr)
 			}
-			defer c.Close()
-			resp, err := c.ControlWithTimeout(daemon.ControlProbe, nil, daemonRoutingProbeTimeout)
-			if err != nil {
-				return "", false, fmt.Errorf("verify loaded root before untrack: %w", err)
-			}
-			var probe daemon.ProbeResponse
-			if !resp.OK || json.Unmarshal(resp.Result, &probe) != nil || probe.LoadedRoots == nil {
-				return "", false, fmt.Errorf("daemon cannot verify loaded roots; restart the matching daemon before untracking %s", target)
+			if probe.LoadedRoots == nil {
+				return "", untrackStandalone, fmt.Errorf("daemon cannot verify loaded roots; restart the matching daemon before untracking %s", target)
 			}
 			root := pathkey.CanonicalPath(abs)
 			for _, loaded := range *probe.LoadedRoots {
 				if pathkey.SamePathIdentity(pathkey.CanonicalPath(loaded), root) {
-					return index, true, nil
+					return index, untrackMCP, nil
 				}
 			}
-			return "", false, nil
+			return "", untrackStandalone, nil
 		}
 	}
 	if !daemonOwnsRepo(abs) {
-		return "", false, nil
+		return "", untrackStandalone, nil
 	}
-	return index, true, nil
+	return index, untrackMCP, nil
+}
+
+func probeUntrackDaemon() (daemon.ProbeResponse, error) {
+	c, err := daemon.Dial(daemon.Handshake{Mode: daemon.ModeControl, ClientName: "cli-untrack"})
+	if err != nil {
+		return daemon.ProbeResponse{}, err
+	}
+	defer c.Close()
+	resp, err := c.ControlWithTimeout(daemon.ControlProbe, nil, daemonRoutingProbeTimeout)
+	if err != nil {
+		return daemon.ProbeResponse{}, err
+	}
+	if !resp.OK {
+		return daemon.ProbeResponse{}, fmt.Errorf("daemon probe rejected: %s", resp.ErrorMsg)
+	}
+	var probe daemon.ProbeResponse
+	err = json.Unmarshal(resp.Result, &probe)
+	return probe, err
+}
+
+func pendingUntrackTarget(probe daemon.ProbeResponse, target string) bool {
+	for _, repo := range probe.UntrackingRepos {
+		if target == repo.Prefix || filepath.IsAbs(target) && pathkey.SamePathIdentity(target, repo.Path) {
+			return true
+		}
+	}
+	return false
+}
+
+// A withdrawn root cannot open the normal scoped MCP relay. The pending-only
+// control request rechecks exact ownership instead of running a new untrack.
+func retryPendingUntrackViaDaemon(cmd *cobra.Command, w io.Writer, target string) error {
+	c, err := daemon.Dial(daemon.Handshake{Mode: daemon.ModeControl, ClientName: "cli-untrack"})
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	resp, err := c.Control(daemon.ControlUntrack, daemon.UntrackParams{PathOrPrefix: target, PendingOnly: true})
+	if err != nil {
+		return err
+	}
+	if !resp.OK {
+		return fmt.Errorf("untrack retry rejected: %s", resp.ErrorMsg)
+	}
+	return renderUntrackDaemonResult(cmd, w, target, resp.Result)
 }
 
 // untrackViaDaemon runs the untrack tool and renders what it decided: a
@@ -824,6 +872,10 @@ func untrackViaDaemon(cmd *cobra.Command, w io.Writer, index, target string) err
 	if err != nil {
 		return err
 	}
+	return renderUntrackDaemonResult(cmd, w, target, raw)
+}
+
+func renderUntrackDaemonResult(cmd *cobra.Command, w io.Writer, target string, raw json.RawMessage) error {
 	if untrackFormat == "json" {
 		return emitDaemonJSON(cmd, raw)
 	}
@@ -856,8 +908,7 @@ type untrackResult struct {
 	// demoted reports that the checkout kept its identity and moved to the
 	// family's automatic lane instead of being removed.
 	demoted bool
-	// pending reports that the daemon accepted the untrack but its cleanup is
-	// still running; the repository leaves the config when it finishes.
+	// pending reports that the daemon accepted the untrack and still owns cleanup.
 	pending   bool
 	repoCount int // tracked repo count *after* removal (configOnly path)
 }
@@ -870,7 +921,7 @@ func emitUntrackBanner(w io.Writer, target string, daemonUp bool) {
 	}
 	sub := "Removing repository from the workspace."
 	if daemonUp {
-		sub = "Removing repository — daemon will drop the index immediately."
+		sub = "Removing repository from the daemon."
 	}
 	banner := tui.Banner{
 		Title:    "gortex untrack",
@@ -888,7 +939,7 @@ func emitUntrackSummary(w io.Writer, target string, r untrackResult) {
 	if !progress.IsTTY(w) {
 		switch {
 		case r.pending:
-			fmt.Fprintf(w, "[gortex] untrack of %s accepted (via daemon); cleanup still running — it leaves the config when it finishes\n", target)
+			fmt.Fprintf(w, "[gortex] untrack of %s accepted (via daemon); cleanup pending\n", target)
 		case r.demoted:
 			fmt.Fprintf(w, "[gortex] demoted %s to its family's automatic lane (via daemon)\n", target)
 		case r.viaDaemon:
@@ -903,7 +954,7 @@ func emitUntrackSummary(w io.Writer, target string, r untrackResult) {
 	switch {
 	case r.pending:
 		stats = append(stats, progress.Stat("via daemon", "", progress.StatGood))
-		stats = append(stats, progress.Stat("cleanup", "still running", progress.StatWarn))
+		stats = append(stats, progress.Stat("cleanup", "pending", progress.StatWarn))
 	case r.demoted:
 		stats = append(stats, progress.Stat("via daemon", "", progress.StatGood))
 		stats = append(stats, progress.Stat("served from", "the family primary", progress.StatGood))
