@@ -7,7 +7,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -140,25 +139,24 @@ func (v viewPathRoot) graphPath(abs string) (string, bool) {
 	return gp, gp != ""
 }
 
-func (v viewPathRoot) worktreePrefixCandidates(cwd, primaryRoot string) (cands [3]string) {
+// File aliases must name the checkout relative to a known root. In particular,
+// from inside /x/feature, feature/new.go creates a real subdirectory; the
+// absence of that directory is not permission to overwrite /x/feature/new.go.
+func (v viewPathRoot) worktreePrefixCandidates(cwd, primaryRoot string) (cands [2]string) {
 	if v.root == "" {
 		return cands
 	}
-	raw := [3]string{"", "", filepath.Base(filepath.Clean(v.root))}
-	// These are lexical spellings, not containment checks. Resolving
-	// symlinks for unrelated roots would probe disk on every bare path.
 	if cwd != "" {
-		if rel, err := filepath.Rel(cwd, v.root); err == nil && filepath.IsLocal(rel) {
-			raw[0] = rel
+		if rel, err := filepath.Rel(cwd, v.root); err == nil && rel != "." && filepath.IsLocal(rel) {
+			cands[0] = filepath.ToSlash(rel)
 		}
 	}
-	if rel, err := filepath.Rel(primaryRoot, v.root); primaryRoot != "" && v.repoPrefix != "" && err == nil && rel != "." && filepath.IsLocal(rel) {
-		raw[1] = v.repoPrefix + "/" + rel
-	}
-	n := 0
-	for _, c := range raw {
-		if c = strings.Trim(filepath.ToSlash(c), "/"); c != "" && c != "." && !slices.ContainsFunc(cands[:n], func(p string) bool { return pathkey.EqualPaths(p, c) }) {
-			cands[n], n = c, n+1
+	if primaryRoot != "" && v.repoPrefix != "" {
+		if rel, err := filepath.Rel(primaryRoot, v.root); err == nil && rel != "." && filepath.IsLocal(rel) {
+			candidate := v.repoPrefix + "/" + filepath.ToSlash(rel)
+			if !pathkey.EqualPaths(candidate, cands[0]) {
+				cands[1] = candidate
+			}
 		}
 	}
 	return cands
@@ -318,7 +316,9 @@ func (s *Server) resolveViewRelativePath(ctx context.Context, view viewPathRoot,
 		return "", "", joinRepoPrefix(c.repoPrefix, c.rel), nil
 	default:
 		abs = filepath.Clean(filepath.Join(view.root, filepath.FromSlash(c.rel)))
-		if !view.contains(abs) {
+		// Only anchor here. Both file and overlay resolution check the
+		// physical target once after selecting the destination.
+		if !pathContainedIn(abs, view.root) {
 			return "", "", "", fmt.Errorf("%w: %q resolves to %q, outside checkout root %q", errPathEscape, raw, abs, view.root)
 		}
 		return abs, joinRepoPrefix(view.repoPrefix, c.rel), "", nil
@@ -337,12 +337,18 @@ func (s *Server) selectorMatchesViewRoot(ctx context.Context, view viewPathRoot,
 			(!allowAbsSubpath && pathkey.EqualPaths(canonicalWorktreeSelectorRoot(selector), canonicalWorktreeSelectorRoot(view.root)))
 	}
 	c := classifyViewPath(s.repoPrefixesSnapshot(), view, SessionCWDFromContext(ctx), s.primaryRootForView(view), selector, true, false)
-	return c.kind == viewPathWorktreeRelative && c.rel == ""
+	// A repo selector cannot name a new file, so an unclaimed basename
+	// remains an alias even when the session is inside the checkout.
+	return (c.kind == viewPathWorktreeRelative && c.rel == "") ||
+		(c.kind == viewPathBare && pathkey.EqualPaths(c.rel, filepath.Base(view.root)))
 }
 
+// A routed working copy is already an admitted root (guardRepoRootSet).
+// Resolve it and the target once, without walking every tracked root first.
+// A lexical match alone cannot authorize a link into another checkout.
 func (s *Server) guardViewPathConfinement(ctx context.Context, absPath string) error {
 	view := requestViewPathRoot(ctx)
-	if view.root == "" || requestReadsCommittedTree(ctx) || view.contains(absPath) {
+	if view.root == "" || requestReadsCommittedTree(ctx) {
 		return nil
 	}
 	if pathguard.IsNetworkOrDevicePath(absPath) {
@@ -350,12 +356,17 @@ func (s *Server) guardViewPathConfinement(ctx context.Context, absPath string) e
 			return err
 		}
 	}
-	pr := s.primaryRootForView(view)
-	if view.explicit || pathContainedIn(filepath.Clean(absPath), filepath.Clean(view.root)) ||
-		(pr != "" && pathContainedIn(resolveNearestExistingAncestor(absPath), resolveNearestExistingAncestor(pr))) {
-		return fmt.Errorf("%w: %q is outside the selected checkout %q", errPathEscape, absPath, view.root)
+	real := resolveNearestExistingAncestor(absPath)
+	if pathContainedIn(real, resolveNearestExistingAncestor(view.root)) {
+		return nil
 	}
-	return nil
+	// Never turn a link out of the selected working copy into a sibling
+	// read. Only an automatic view may address a separately tracked repo.
+	if !view.explicit && sourceRequestView(ctx) == nil && !pathContainedIn(absPath, view.root) &&
+		s.siblingRepoOwnsPath(ctx, absPath, real, view.repoPrefix) {
+		return s.guardResolvedPathWithinRepo(ctx, absPath, real)
+	}
+	return fmt.Errorf("%w: %q is outside the selected checkout %q", errPathEscape, absPath, view.root)
 }
 
 func (s *Server) normalizeGraphPathPrefix(ctx context.Context, raw string) string {

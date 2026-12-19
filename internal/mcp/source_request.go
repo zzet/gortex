@@ -15,6 +15,7 @@ import (
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathguard"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/search/rerank"
 )
 
@@ -206,11 +207,21 @@ func (s *Server) readsSiblingRepo(ctx context.Context, rawPath, checkoutRoot, ow
 	if err != nil {
 		return false
 	}
+	if pathContainedIn(abs, checkoutRoot) || pathContainedIn(resolved, resolveNearestExistingAncestor(checkoutRoot)) {
+		return false
+	}
+	return s.siblingRepoOwnsPath(ctx, abs, resolved, ownPrefix)
+}
+
+// A separately tracked repo can be nested under the primary. Check the
+// innermost owner of both spellings: a link back into the primary is not
+// permission to serve that checkout's bytes through a sibling.
+func (s *Server) siblingRepoOwnsPath(ctx context.Context, abs, resolved, ownPrefix string) bool {
+	if s.multiIndexer == nil || ownPrefix == "" {
+		return false
+	}
 	allowed, bound := s.sessionWorkspaceRepoSet(ctx)
 	for _, path := range []string{abs, resolved} {
-		if (viewPathRoot{root: checkoutRoot}).contains(path) {
-			return false
-		}
 		prefix := s.multiIndexer.RepoForFile(path)
 		if prefix == "" || prefix == ownPrefix || (bound && !allowed[prefix]) {
 			return false
@@ -244,10 +255,29 @@ func (s *Server) requestOverlayFile(ctx context.Context, absPath string) *daemon
 	if !ok || snapshot == nil || !snapshot.canonical {
 		return nil
 	}
-	for i, file := range snapshot.files {
+	absPath = filepath.Clean(absPath)
+	leaf := filepath.Base(absPath)
+	var targetKey string
+	for i := range snapshot.files {
+		file := &snapshot.files[i]
+		// MutationKey resolves parent directories only. Distinct leaf names
+		// can't match, so skip unrelated buffers before touching disk.
+		name := filepath.Base(file.Path)
+		if !strings.ContainsRune(name, '\\') && !pathkey.EqualPaths(name, leaf) {
+			continue
+		}
 		resolved, err := s.resolveOverlayRequestAbsPath(ctx, file.Path)
-		if err == nil && sameOverlayPath(filepath.Clean(resolved), filepath.Clean(absPath)) {
-			return &snapshot.files[i]
+		if err != nil || resolved == "" {
+			continue
+		}
+		if pathkey.EqualPaths(resolved, absPath) {
+			return file
+		}
+		if targetKey == "" {
+			targetKey = pathkey.MutationKey(absPath)
+		}
+		if pathkey.MutationKey(resolved) == targetKey {
+			return file
 		}
 	}
 	return nil

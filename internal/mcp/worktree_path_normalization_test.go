@@ -28,6 +28,7 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
+	"github.com/zzet/gortex/internal/search/trigram"
 )
 
 func decodeJSONToolResult(t testing.TB, res *mcplib.CallToolResult) map[string]any {
@@ -208,14 +209,14 @@ func TestWorktreePathNormalization_CoreGraphAndEditTools(t *testing.T) {
 	// Solo-repo worktree CWD + nested .worktrees/wt checkout prefix resolution.
 	solo := newViewStackWithRepos(t, false)
 	seedWorktreeGraphFiles(t, solo, map[string]string{"keep.go": "package repo\n\nfunc SoloWT() {}\n"})
-	res, err = solo.callHandler(t, solo.worktreeRoot, "read_file", map[string]any{"path": "wt/keep.go"}, solo.srv.handleReadFile)
+	res, err = solo.callHandler(t, solo.worktreeRoot, "read_file", map[string]any{"path": "keep.go"}, solo.srv.handleReadFile)
 	require.NoError(t, err)
 	require.False(t, res.IsError, viewResultText(t, res))
 	require.Contains(t, viewResultText(t, res), "func SoloWT()")
 
 	nested := newViewStackWithNestedWorktree(t)
 	seedWorktreeGraphFiles(t, nested, map[string]string{"keep.go": "package repo\n\nfunc NestedWT() {}\n"})
-	for _, p := range []string{".worktrees/wt/keep.go", "wt/keep.go"} {
+	for _, p := range []string{".worktrees/wt/keep.go", "keep.go"} {
 		ctxNested := withRequestView(WithSessionCWD(context.Background(), nested.otherRoot),
 			testWorktreeView(nested.worktreeRoot, "repo"))
 		abs, rel, err := nested.srv.resolveFilePath(ctxNested, p)
@@ -301,7 +302,7 @@ func TestWorktreePathNormalization_CoreGraphAndEditTools(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(inPrimaryWT, "pkg"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(inPrimaryWT, "pkg", "a.go"), []byte("package pkg\n\nfunc A() {}\n"), 0o644))
 	ctxInPrimary := withRequestView(WithSessionCWD(context.Background(), wsRoot), testWorktreeView(inPrimaryWT, "repo"))
-	for _, p := range []string{"repo/.worktrees/wt/pkg/a.go", "wt/pkg/a.go"} {
+	for _, p := range []string{"repo/.worktrees/wt/pkg/a.go", "repo/pkg/a.go"} {
 		abs, rel, err := stack.srv.resolveFilePath(ctxInPrimary, p)
 		require.NoError(t, err, p)
 		require.Equal(t, filepath.Clean(filepath.Join(inPrimaryWT, "pkg", "a.go")), abs)
@@ -519,6 +520,17 @@ func TestWorktreePathNormalization_PathFiltersAndRepoAlias(t *testing.T) {
 	require.Contains(t, viewResultText(t, explicitRepoForeignPath), "repo/sibling/helper.go::ForeignHijackWT")
 	require.NotContains(t, viewResultText(t, explicitRepoForeignPath), "ForeignHijackSibling")
 
+	// A qualified text filter selects exactly one side of the name collision.
+	for _, path := range []string{"repo/sibling", "wt/sibling", filepath.Join(stack.worktreeRoot, "sibling")} {
+		res, err := stack.callHandler(t, wsRoot, "search_text", cloneArgsWith(worktreeViewArgs(), map[string]any{
+			"query": "ForeignHijack", "path": path, "format": "json",
+		}), stack.srv.handleSearchText)
+		require.NoError(t, err)
+		hits := jsonFieldText(res, "matches")
+		require.Contains(t, hits, "repo/sibling/helper.go", path)
+		require.NotContains(t, hits, "ForeignHijackSibling", path)
+	}
+
 	// smart_context with foreign entry_point:"sibling/sibling.go" must not pin away the sibling entry point.
 	scForeign, err := stack.callHandler(t, wsRoot, "smart_context",
 		cloneArgsWith(worktreeViewArgs(), map[string]any{"task": "inspect sibling", "entry_point": "sibling/sibling.go", "format": "json"}),
@@ -571,6 +583,13 @@ func TestWorktreePathNormalization_PathFiltersAndRepoAlias(t *testing.T) {
 	}
 }
 
+func TestSearchText_PathFilterDistinguishesRepoFromDirectory(t *testing.T) {
+	repos := []string{"docs", "app"}
+	hits := []trigram.Match{{Path: "docs/index.md"}, {Path: "app/docs/index.md"}}
+	require.Equal(t, hits[:1], filterTextMatchesByPath(hits, []string{"docs"}, repos))
+	require.Equal(t, hits[1:], filterTextMatchesByPath(hits, []string{"app/docs"}, repos))
+}
+
 func TestWorktreePathNormalization_MixedTextSearch(t *testing.T) {
 	t.Setenv("GORTEX_TOOLS", "full")
 	f := newRealCheckoutMutationFixture(t)
@@ -603,18 +622,18 @@ func TestWorktreePathNormalization_PendingWithdrawnWindowLifecycle(t *testing.T)
 		l.SetBuildGate(gate)
 	})
 	f.srv.mutationReindexWait = 20 * time.Millisecond
-	wtBase := filepath.Base(f.worktree)
+	editPath := filepath.Join(f.worktree, "edit.go")
 	ctx := WithSessionCWD(guardE2ESession(t, f.srv, "ac3-pending"), f.worktree)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	t.Cleanup(cancel)
 
-	// 1. Hold background publication on build gate, then edit worktree file using worktree-prefixed path.
+	// 1. Hold background publication on build gate, then edit by absolute path inside the checkout.
 	releaseGate, err := gate.Acquire(ctx, indexer.ViewBuildInteractive)
 	require.NoError(t, err)
 	releaseGate = sync.OnceFunc(releaseGate)
 	t.Cleanup(releaseGate)
 	written := guardE2ECall(t, f.srv, ctx, 1, "edit_file", map[string]any{
-		"path": wtBase + "/edit.go", "old_string": "func New() {}",
+		"path": editPath, "old_string": "func New() {}",
 		"new_string": "func PendingBase() { Old() }\n\nfunc AddedPending() {}", "format": "json",
 	})
 	ack := lifecycleResultPayload(t, written)
@@ -627,7 +646,7 @@ func TestWorktreePathNormalization_PendingWithdrawnWindowLifecycle(t *testing.T)
 	require.Zero(t, pendingRoute.DirtyGenerationID)
 
 	// 2. mutation_status with a DIFFERENT path spelling matches the receipt and stays viewless.
-	for _, sp := range []string{filepath.Join(f.worktree, "edit.go"), "repo/edit.go", wtBase + "/edit.go"} {
+	for _, sp := range []string{editPath, "repo/edit.go", "edit.go"} {
 		res := guardE2ECall(t, f.srv, ctx, 2, "mutation_status", map[string]any{"path": sp, "format": "json"})
 		status := lifecycleResultPayload(t, res)
 		require.Equal(t, true, status["found"], "mutation_status(%q): %+v", sp, status)
@@ -636,7 +655,7 @@ func TestWorktreePathNormalization_PendingWithdrawnWindowLifecycle(t *testing.T)
 	var sawNilView bool
 	req := mcplib.CallToolRequest{}
 	req.Params.Name = "mutation_status"
-	req.Params.Arguments = map[string]any{"path": wtBase + "/edit.go"}
+	req.Params.Arguments = map[string]any{"path": "edit.go"}
 	_, err = f.srv.wrapToolHandler(func(hctx context.Context, _ mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 		sawNilView = requestViewFromContext(hctx) == nil && checkoutControlFromContext(hctx) != nil && requestViewPathRoot(hctx).root != ""
 		return mcplib.NewToolResultText(`{"ok":true}`), nil
@@ -645,7 +664,7 @@ func TestWorktreePathNormalization_PendingWithdrawnWindowLifecycle(t *testing.T)
 	require.True(t, sawNilView, "mutation_status must stay viewless while exposing checkout root")
 
 	// 3. Pending-window reads: get_file_summary (with projected freshness) and legacy get_symbol_source.
-	summaryRes := guardE2ECall(t, f.srv, ctx, 3, "get_file_summary", map[string]any{"path": wtBase + "/edit.go", "format": "json"})
+	summaryRes := guardE2ECall(t, f.srv, ctx, 3, "get_file_summary", map[string]any{"path": "edit.go", "format": "json"})
 	summaryPayload := decodeJSONToolResult(t, summaryRes)
 	require.Contains(t, viewResultText(t, summaryRes), "AddedPending")
 	freshnessMap, _ := summaryPayload["freshness"].(map[string]any)
@@ -653,16 +672,16 @@ func TestWorktreePathNormalization_PendingWithdrawnWindowLifecycle(t *testing.T)
 	require.Equal(t, "projected", freshnessMap["file_view"])
 	require.Equal(t, true, freshnessMap["readback_exact"])
 
-	for _, symID := range []string{wtBase + "/edit.go::AddedPending", filepath.Join(f.worktree, "edit.go") + "::AddedPending"} {
+	for _, symID := range []string{"edit.go::AddedPending", editPath + "::AddedPending"} {
 		srcRes := guardE2ECall(t, f.srv, ctx, 4, "get_symbol_source", map[string]any{"id": symID, "format": "json"})
 		src := lifecycleResultPayload(t, srcRes)
 		require.Equal(t, "repo/edit.go::AddedPending", src["id"])
 		require.Contains(t, src["source"], "func AddedPending()")
 	}
 
-	// 4. Real second edit_symbol with worktree-prefixed ID during pending window.
+	// 4. Real second edit_symbol with a bare ID during the pending window.
 	editSymRes := guardE2ECall(t, f.srv, ctx, 5, "edit_symbol", map[string]any{
-		"id": wtBase + "/edit.go::AddedPending", "old_source": "func AddedPending() {}", "new_source": "func AddedPendingV2() {}", "format": "json",
+		"id": "edit.go::AddedPending", "old_source": "func AddedPending() {}", "new_source": "func AddedPendingV2() {}", "format": "json",
 	})
 	require.False(t, editSymRes.IsError, viewResultText(t, editSymRes))
 
@@ -671,7 +690,7 @@ func TestWorktreePathNormalization_PendingWithdrawnWindowLifecycle(t *testing.T)
 	// (a) newly added pending symbol returns symbol_edit_pending with canonical repo/... ID, and
 	// (b) an existing indexed symbol with a lagging worktree receipt downgrades to provisional with canonical repo/... sites.
 	renameBuilding := guardE2ECall(t, f.srv, ctx, 6, "rename_symbol", map[string]any{
-		"id": wtBase + "/edit.go::AddedPendingV2", "new_name": "AddedPendingV3", "dry_run": true, "format": "json",
+		"id": "edit.go::AddedPendingV2", "new_name": "AddedPendingV3", "dry_run": true, "format": "json",
 	})
 	require.True(t, renameBuilding.IsError)
 	require.Contains(t, viewResultText(t, renameBuilding), "view_building")
@@ -680,7 +699,7 @@ func TestWorktreePathNormalization_PendingWithdrawnWindowLifecycle(t *testing.T)
 	reqRenamePending := mcplib.CallToolRequest{}
 	reqRenamePending.Params.Name = "rename_symbol"
 	reqRenamePending.Params.Arguments = map[string]any{
-		"id": wtBase + "/edit.go::AddedPendingV2", "new_name": "AddedPendingV3", "dry_run": true, "format": "json",
+		"id": "edit.go::AddedPendingV2", "new_name": "AddedPendingV3", "dry_run": true, "format": "json",
 	}
 	directPendingRes, err := f.srv.handleRenameSymbol(wtDirectCtx, reqRenamePending)
 	require.NoError(t, err)
@@ -689,16 +708,15 @@ func TestWorktreePathNormalization_PendingWithdrawnWindowLifecycle(t *testing.T)
 	require.NoError(t, json.Unmarshal([]byte(viewResultText(t, directPendingRes)), &pendingErrPayload))
 	require.Equal(t, string(ErrCodeSymbolEditPending), pendingErrPayload["error_code"])
 	require.Contains(t, viewResultText(t, directPendingRes), "repo/edit.go::AddedPendingV2")
-	require.NotContains(t, viewResultText(t, directPendingRes), wtBase+"/edit.go::AddedPendingV2")
+	require.NotContains(t, viewResultText(t, directPendingRes), editPath+"::AddedPendingV2")
 
 	// Existing indexed symbol with lagging worktree receipt downgrades to provisional with canonical repo/... sites.
-	wtEditAbs := filepath.Join(f.worktree, "edit.go")
-	f.srv.mutationReceipts.Store("r-rename-lag", &mutationReceipt{id: "r-rename-lag", path: wtEditAbs, repo: "repo", done: make(chan struct{})})
+	f.srv.mutationReceipts.Store("r-rename-lag", &mutationReceipt{id: "r-rename-lag", path: editPath, repo: "repo", done: make(chan struct{})})
 	t.Cleanup(func() { f.srv.mutationReceipts.Delete("r-rename-lag") })
 	reqRenameProv := mcplib.CallToolRequest{}
 	reqRenameProv.Params.Name = "rename_symbol"
 	reqRenameProv.Params.Arguments = map[string]any{
-		"id": wtBase + "/edit.go::Old", "new_name": "OldRenamed", "dry_run": true, "format": "json",
+		"id": "edit.go::Old", "new_name": "OldRenamed", "dry_run": true, "format": "json",
 	}
 	directProvRes, err := f.srv.handleRenameSymbol(wtDirectCtx, reqRenameProv)
 	require.NoError(t, err)
@@ -710,19 +728,19 @@ func TestWorktreePathNormalization_PendingWithdrawnWindowLifecycle(t *testing.T)
 	firstProv, _ := provEdits[0].(map[string]any)
 	require.Equal(t, "provisional", firstProv["confidence"])
 	require.Equal(t, "repo/edit.go", firstProv["file"])
-	require.NotContains(t, viewResultText(t, directProvRes), wtEditAbs)
+	require.NotContains(t, viewResultText(t, directProvRes), editPath)
 	f.srv.mutationReceipts.Delete("r-rename-lag")
 
 	// 6. Unblock publication and verify post-publication require_exact:true read returns exact worktree symbol.
 	releaseGate()
 	require.Eventually(t, func() bool {
 		res := guardE2ECall(t, f.srv, ctx, 7, "get_symbol_source", map[string]any{
-			"id": wtBase + "/edit.go::AddedPendingV2", "require_exact": true, "format": "json",
+			"id": "edit.go::AddedPendingV2", "require_exact": true, "format": "json",
 		})
 		return !res.IsError && strings.Contains(viewResultText(t, res), "func AddedPendingV2()")
 	}, 20*time.Second, 50*time.Millisecond)
 
-	// 7. Default facade-v1 surface: read(operation:"source", target:{symbol:"wt/edit.go::..."}) during pending window,
+	// 7. Default facade-v1 surface: read(operation:"source", target:{symbol:"edit.go::..."}) during pending window,
 	// asserting canonical id and isolation from a colliding symbol in primary s.graph.
 	t.Run("facade_v1_pending_read_source", func(t *testing.T) {
 		t.Setenv("GORTEX_TOOLS", "facade-v1")
@@ -740,19 +758,18 @@ func TestWorktreePathNormalization_PendingWithdrawnWindowLifecycle(t *testing.T)
 		ff.store.AddBatch([]*graph.Node{
 			viewRepoNode("repo/edit.go::FacadePending", "FacadePending", graph.KindFunction, "repo/edit.go", 1),
 		}, nil)
-		fWtBase := filepath.Base(ff.worktree)
 		fRelease, err := fgate.Acquire(t.Context(), indexer.ViewBuildInteractive)
 		require.NoError(t, err)
 		fRelease = sync.OnceFunc(fRelease)
 		t.Cleanup(fRelease)
 		fEdit := ff.facade(t, ff.worktree, "edit", map[string]any{
-			"operation": "file", "target": map[string]any{"file": fWtBase + "/edit.go"},
+			"operation": "file", "target": map[string]any{"file": "edit.go"},
 			"match": "func New() {}", "replacement": "func FacadeBase() {}\n\nfunc FacadePending() { /* worktree-only */ }",
 			"format": "json",
 		})
 		require.False(t, fEdit.IsError, viewResultText(t, fEdit))
 		facadeRes := ff.facade(t, ff.worktree, "read", map[string]any{
-			"operation": "source", "target": map[string]any{"symbol": fWtBase + "/edit.go::FacadePending"},
+			"operation": "source", "target": map[string]any{"symbol": "edit.go::FacadePending"},
 		})
 		facadePayload := decodeJSONToolResult(t, facadeRes)
 		require.Equal(t, "repo/edit.go::FacadePending", facadePayload["id"])
@@ -811,6 +828,37 @@ func TestWorktreePathNormalization_UnroutedIsolationPreserved(t *testing.T) {
 	require.Equal(t, string(wtEditBefore), string(wtEditAfter))
 }
 
+func TestWorktreePathNormalization_QualifiedSymbolMiss(t *testing.T) {
+	stack := newViewStackWithSibling(t)
+	const canonical = "repo/sibling/x.go::Local"
+	file := filepath.Join(stack.repoRoot, "sibling", "x.go")
+	require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o755))
+	require.NoError(t, os.WriteFile(file, []byte("package sibling\n\nfunc Local() {}\n"), 0o644))
+	_, err := stack.srv.multiIndexer.IncrementalReindexRepoObserved("repo", []string{file}, nil)
+	require.NoError(t, err)
+	res, err := stack.callHandler(t, stack.repoRoot, "get_symbol", map[string]any{"id": canonical, "format": "json"}, stack.srv.handleGetSymbol)
+	require.NoError(t, err)
+	require.Equal(t, canonical, decodeJSONToolResult(t, res)["id"])
+	// The CWD fallback must not turn a miss in sibling into a hit in repo.
+	const qualified = "sibling/x.go::Local"
+	res, err = stack.callHandler(t, stack.repoRoot, "get_symbol", map[string]any{"id": qualified, "format": "json"}, stack.srv.handleGetSymbol)
+	require.NoError(t, err)
+	missing := decodeJSONToolResult(t, res)
+	require.Equal(t, string(ErrCodeSymbolNotFound), missing["condition"])
+	require.Equal(t, qualified, missing["data"].(map[string]any)["id"])
+	require.NotContains(t, viewResultText(t, res), canonical)
+
+	res, err = stack.callHandler(t, filepath.Dir(stack.repoRoot), "get_symbol", cloneArgsWith(worktreeViewArgs(), map[string]any{
+		"id": "wt/keep.go::Absent", "format": "json",
+	}), stack.srv.handleGetSymbol)
+	require.NoError(t, err)
+	payload := decodeJSONToolResult(t, res)
+	data := payload["data"].(map[string]any)
+	require.Equal(t, "repo/keep.go::Absent", data["id"])
+	require.Equal(t, "wt/keep.go::Absent", data["requested_id"])
+	require.Contains(t, payload["message"], data["requested_id"])
+}
+
 func TestWorktreePathNormalization_SiblingAndDirectoryCollisions(t *testing.T) {
 	stack := newViewStackWithSibling(t)
 	seedWorktreeGraphFiles(t, stack, map[string]string{
@@ -842,8 +890,14 @@ func TestWorktreePathNormalization_SiblingAndDirectoryCollisions(t *testing.T) {
 	live := newRealCheckoutMutationFixture(t)
 	liveWTBase := filepath.Base(live.worktree)
 	require.NoError(t, os.WriteFile(filepath.Join(live.worktree, "README.md"), []byte("# root readme\n"), 0o644))
-	require.NoError(t, os.MkdirAll(filepath.Join(live.worktree, liveWTBase), 0o755))
+	require.NoDirExists(t, filepath.Join(live.worktree, liveWTBase))
 	ctxLive := WithSessionCWD(guardE2ESession(t, live.srv, "ac5-collision"), live.worktree)
+	// No such directory exists yet. An edit must not consume the matching
+	// text in the root file just because the checkout has the same name.
+	refused := guardE2ECall(t, live.srv, ctxLive, 2, "edit_file", map[string]any{
+		"path": liveWTBase + "/README.md", "old_string": "root readme", "new_string": "wrong file",
+	})
+	require.True(t, refused.IsError, viewResultText(t, refused))
 	res = guardE2ECall(t, live.srv, ctxLive, 1, "write_file", map[string]any{
 		"path": liveWTBase + "/README.md", "content": "# nested dir readme\n",
 	})
@@ -854,6 +908,33 @@ func TestWorktreePathNormalization_SiblingAndDirectoryCollisions(t *testing.T) {
 	nestedReadme, err := os.ReadFile(filepath.Join(live.worktree, liveWTBase, "README.md"))
 	require.NoError(t, err)
 	require.Equal(t, "# nested dir readme\n", string(nestedReadme))
+}
+
+func TestWorktreePathNormalization_AliasRequiresRelativeSpelling(t *testing.T) {
+	stack := newViewStackWithSibling(t)
+	root := stack.worktreeRoot
+	base := filepath.Dir(root)
+	sub := filepath.Join(root, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o755))
+	for _, cwd := range []string{root, sub, stack.siblingRoot, ""} {
+		ctx := withRequestView(WithSessionCWD(context.Background(), cwd), testWorktreeView(root, "repo"))
+		abs, rel, err := stack.srv.resolveFilePath(ctx, "wt/new.go")
+		require.NoError(t, err, cwd)
+		require.Equal(t, filepath.Join(root, "wt", "new.go"), abs, cwd)
+		require.Equal(t, "repo/wt/new.go", rel, cwd)
+		require.Equal(t, "repo", stack.srv.resolveRepoPrefixForRequest(ctx, "wt"), cwd)
+		ov, err := stack.srv.resolveOverlayRequestAbsPath(ctx, "wt/new.go")
+		require.NoError(t, err)
+		require.Equal(t, abs, ov)
+		require.Equal(t, "repo/wt/new.go::New", stack.srv.graphRelID(ctx, "wt/new.go::New"))
+		filter := stack.srv.resolvePathFilter(ctx, makeReq("find_files", map[string]any{"path": "wt/sub"}), fieldQuery{})
+		require.Equal(t, []string{"wt/sub"}, filter.paths)
+	}
+	ctx := withRequestView(WithSessionCWD(context.Background(), base), testWorktreeView(root, "repo"))
+	abs, rel, err := stack.srv.resolveFilePath(ctx, "wt/new.go")
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(root, "new.go"), abs)
+	require.Equal(t, "repo/new.go", rel)
 }
 
 func TestWorktreePathNormalization_ConfinementAndCommittedTreeViews(t *testing.T) {
@@ -907,7 +988,7 @@ func TestWorktreePathNormalization_ConfinementAndCommittedTreeViews(t *testing.T
 		require.Error(t, err, "reindex paths(%q) must refuse", p)
 	}
 	// Cross-checkout symlink refused by read_file under worktree view.
-	linkReadRes, err := stack.callHandler(t, stack.repoRoot, "read_file", cloneArgsWith(worktreeViewArgs(), map[string]any{"path": "wt/primary-link.go"}), stack.srv.handleReadFile)
+	linkReadRes, err := stack.callHandler(t, filepath.Dir(stack.repoRoot), "read_file", cloneArgsWith(worktreeViewArgs(), map[string]any{"path": "wt/primary-link.go"}), stack.srv.handleReadFile)
 	require.NoError(t, err)
 	require.True(t, linkReadRes.IsError, "cross-checkout symlink read_file must be refused")
 
@@ -1043,6 +1124,32 @@ func TestWorktreePathNormalization_OverlaySoloAndMultiRepo(t *testing.T) {
 				require.ErrorIs(t, err, errPathEscape)
 			}
 		})
+	}
+}
+
+func TestWorktreePathNormalization_NestedSibling(t *testing.T) {
+	stack := newViewStack(t)
+	nested := writeViewRepo(t, filepath.Join(stack.repoRoot, "libs", "b"), "main-ws", map[string]string{
+		"x.go": "package b\nfunc NestedSibling() {}\n",
+	})
+	_, err := stack.srv.multiIndexer.TrackRepoCtx(t.Context(), config.RepoEntry{Path: nested, Name: "b", Workspace: "main-ws"})
+	require.NoError(t, err)
+	require.NoError(t, os.Symlink(filepath.Join(stack.repoRoot, "keep.go"), filepath.Join(nested, "back.go")))
+	for _, p := range []string{"b/x.go", filepath.Join(nested, "x.go")} {
+		res, err := stack.callHandler(t, stack.worktreeRoot, "read_file", map[string]any{"path": p}, stack.srv.handleReadFile)
+		require.NoError(t, err)
+		require.False(t, res.IsError, viewResultText(t, res))
+		require.Contains(t, viewResultText(t, res), "func NestedSibling()")
+		res, err = stack.callHandler(t, stack.worktreeRoot, "read_file", cloneArgsWith(worktreeViewArgs(), map[string]any{"path": p}), stack.srv.handleReadFile)
+		require.NoError(t, err)
+		require.True(t, res.IsError, p)
+	}
+	for _, p := range []string{"b/back.go", filepath.Join(nested, "back.go"), filepath.Join(stack.repoRoot, "keep.go"), filepath.Join(stack.otherRoot, "other.go")} {
+		// keep selects the ordinary reader rather than the checkout-only source lane.
+		res, err := stack.callHandler(t, stack.worktreeRoot, "read_file", map[string]any{"path": p, "keep": "Keeper"}, stack.srv.handleReadFile)
+		require.NoError(t, err)
+		require.True(t, res.IsError, p)
+		require.Contains(t, viewResultText(t, res), "outside the selected checkout", p)
 	}
 }
 
@@ -1262,7 +1369,7 @@ func TestWorktreePathNormalization_UnnormalizedSymbolIDEntryPoints(t *testing.T)
 	require.Contains(t, viewResultText(t, resRefs), "TestCore")
 
 	// A whole-checkout prefix must not also match repo-tools/.
-	prefixCtx := withRequestView(context.Background(), testWorktreeView(stack.worktreeRoot, "repo"))
+	prefixCtx := withRequestView(WithSessionCWD(context.Background(), wsRoot), testWorktreeView(stack.worktreeRoot, "repo"))
 	require.Equal(t, "repo/", stack.srv.normalizeGraphPathPrefix(prefixCtx, "wt"))
 	require.Equal(t, "repo/pkg", stack.srv.normalizeGraphPathPrefix(prefixCtx, "pkg"))
 
@@ -1288,14 +1395,16 @@ func TestWorktreePathNormalization_UnnormalizedSymbolIDEntryPoints(t *testing.T)
 	}))
 	live.awaitMutation(t, live.worktree, seed)
 	// A missing qualified ID must not edit a same-named nested declaration.
-	for _, id := range []string{"repo/handlers.go::Handle", "wt/repo/handlers.go::Handle"} {
+	for _, id := range []string{"repo/handlers.go::Handle", "wt/handlers.go::Handle", "wt/repo/handlers.go::Handle"} {
 		res := guardE2ECall(t, live.srv, ctxLive, 11, "batch_edit", cloneArgsWith(liveSel, map[string]any{
 			"edits":   []any{map[string]any{"op": "edit_symbol", "id": id, "old_source": "func Handle() {}", "new_source": "func Handle2() {}"}},
 			"dry_run": true, "format": "json",
 		}))
 		item := decodeJSONToolResult(t, res)["plan"].([]any)[0].(map[string]any)
-		if id == "repo/handlers.go::Handle" {
-			require.Contains(t, item["status"], "symbol not found")
+		if id != "wt/repo/handlers.go::Handle" {
+			require.Equal(t, "repo/handlers.go::Handle", item["id"])
+			require.Contains(t, item["status"], "symbol not found: repo/handlers.go::Handle")
+			require.Contains(t, item["status"], id)
 		} else {
 			require.Equal(t, "planned", item["status"])
 			require.Equal(t, "repo/repo/handlers.go::Handle", item["id"])
@@ -1471,6 +1580,25 @@ func BenchmarkResolvePathFilter_PrimaryNoOp(b *testing.B) {
 		if len(got) != 1 || got[0] != "internal/mcp" {
 			b.Fatalf("unexpected %v", got)
 		}
+	}
+}
+
+// These spellings resolve to the same physical file and graph ID on main
+// and on the alias-aware resolver. The normalized alias has its own benchmark.
+func BenchmarkResolveFilePath_WorktreeExisting(b *testing.B) {
+	srv, base, _, wtRoot := newPathNormalizationBenchServer(b)
+	ctx := withRequestView(WithSessionCWD(context.Background(), base), testWorktreeView(wtRoot, "repo"))
+	wantAbs := filepath.Join(wtRoot, "keep.go")
+	for _, input := range []string{"keep.go", "repo/keep.go"} {
+		b.Run(input, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				abs, rel, err := srv.resolveFilePath(ctx, input)
+				if err != nil || abs != wantAbs || rel != "repo/keep.go" {
+					b.Fatalf("unexpected (%q, %q, %v)", abs, rel, err)
+				}
+			}
+		})
 	}
 }
 

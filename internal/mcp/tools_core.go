@@ -701,6 +701,8 @@ func (s *Server) resolveRepoFilter(ctx context.Context, req mcp.CallToolRequest)
 				"workspace %q is outside the active workspace %q; cross-workspace queries are not permitted",
 				workspaceArg, sessWS)
 		}
+		// A parent spanning workspaces has no single slug. Its contained
+		// repos are the ceiling; a regular workspace binding keeps its peers.
 		wsRepos := s.sessionRepoCeiling(ctx)
 		if wsRepos == nil && s.multiIndexer != nil {
 			wsRepos = s.multiIndexer.ReposInWorkspace(sessWS)
@@ -1845,7 +1847,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 		if removed {
 			return removedProjectedSymbolGuidance(id), nil
 		}
-		return symbolNotFoundGuidance(id), nil
+		return symbolLookupMiss(rawID, id), nil
 	}
 
 	resolved, errResult := s.resolveScope(ctx, req, toolIntentForName(req.Params.Name))
@@ -1853,7 +1855,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 		return errResult, nil
 	}
 	if !s.contractScopeAllowsNode(ctx, resolved, node) {
-		return symbolNotFoundGuidance(id), nil
+		return symbolLookupMiss(rawID, id), nil
 	}
 
 	sess := s.sessionFor(ctx)

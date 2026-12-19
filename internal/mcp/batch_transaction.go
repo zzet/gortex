@@ -344,7 +344,7 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 					}
 				}
 				if plan.node == nil {
-					plan.err = "symbol not found: " + plan.edit.SymbolID
+					plan.err = "symbol not found: " + plan.edit.SymbolID + requestedIDNote(edit.SymbolID, plan.edit.SymbolID)
 					break
 				}
 				plan.edit.SymbolID = plan.node.ID

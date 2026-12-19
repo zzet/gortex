@@ -150,7 +150,7 @@ func TestChangeFileDetectWorktreeDeadline(t *testing.T) {
 		}
 		args["options"] = map[string]any{"repo": repo, "answer_deadline": time.Now().Add(budget).Format(time.RFC3339Nano)}
 		args["output"] = map[string]any{"format": "json"}
-		res, err := stack.callWithView(t, stack.repoRoot, "change", args, func(ctx context.Context) (*mcp.CallToolResult, error) {
+		res, err := stack.callWithView(t, filepath.Dir(root), "change", args, func(ctx context.Context) (*mcp.CallToolResult, error) {
 			return stack.srv.handleFacade(ctx, "change", makeReq("change", args))
 		})
 		require.NoError(t, err)

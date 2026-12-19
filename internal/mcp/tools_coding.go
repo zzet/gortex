@@ -2947,9 +2947,12 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	if node == nil {
 		if recovery := s.unindexedRenameRecovery(ctx, id, newName, dryRun); recovery != nil {
 			symID, _ := recovery["symbol_id"].(string)
+			if id != symID {
+				recovery["requested_id"] = id
+			}
 			return NewStructuredErrorResult(StructuredError{
 				ErrorCode: ErrCodeSymbolNotIndexed,
-				Message:   fmt.Sprintf("semantic rename cannot resolve %s because its file has no indexed symbols", symID),
+				Message:   fmt.Sprintf("semantic rename cannot resolve %s%s because its file has no indexed symbols", symID, requestedIDNote(id, symID)),
 				Data:      recovery,
 			}), nil
 		}
@@ -2959,7 +2962,8 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 		}
 	}
 	if node == nil {
-		return mcp.NewToolResultError("symbol not found: " + id), nil
+		canonical := s.graphRelID(ctx, id)
+		return mcp.NewToolResultError("symbol not found: " + canonical + requestedIDNote(id, canonical)), nil
 	}
 	id = node.ID
 

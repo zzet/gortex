@@ -85,15 +85,21 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 	// central choke point; no caller, read or write, may bypass it. It is a
 	// no-op for control clients that have no known roots (the same posture
 	// guardSymlinkWithinRepo takes on the read path).
+	activeView := requestViewPathRoot(ctx)
+	if requestReadsCommittedTree(ctx) {
+		activeView = viewPathRoot{}
+	}
 	defer func() {
-		if err == nil {
-			if guardErr := s.guardSymlinkWithinRepo(ctx, absPath); guardErr != nil {
-				absPath, relPath, err = "", "", guardErr
-				return
-			}
-			if guardErr := s.guardViewPathConfinement(ctx, absPath); guardErr != nil {
-				absPath, relPath, err = "", "", guardErr
-			}
+		if err != nil {
+			return
+		}
+		if activeView.root != "" {
+			err = s.guardViewPathConfinement(ctx, absPath)
+		} else {
+			err = s.guardSymlinkWithinRepo(ctx, absPath)
+		}
+		if err != nil {
+			absPath, relPath = "", ""
 		}
 	}()
 	if rawPath == "" {
@@ -110,13 +116,15 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 				return "", "", err
 			}
 		}
+		// Compute the graph spelling lexically on the common path. The
+		// deferred check still resolves links before releasing either path.
+		if activeView.root != "" && pathContainedIn(abs, activeView.root) {
+			rel, _ := filepath.Rel(activeView.root, abs)
+			return abs, joinRepoPrefix(activeView.repoPrefix, filepath.ToSlash(rel)), nil
+		}
 		return abs, s.repoRelativeForRequest(ctx, abs), nil
 	}
 
-	activeView := requestViewPathRoot(ctx)
-	if requestReadsCommittedTree(ctx) {
-		activeView = viewPathRoot{}
-	}
 	if activeView.root != "" && (s.multiIndexer != nil || s.indexer != nil) {
 		abs, rel, foreign, err := s.resolveViewRelativePath(ctx, activeView, rawPath)
 		if err != nil || foreign == "" {
@@ -146,12 +154,19 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 					return "", "", fmt.Errorf("%w: %q resolves to %q, outside repo root %q", errPathEscape, rawPath, abs, root)
 				}
 				var rootErr error
+				// An inferred repo is not an explicit checkout choice. Refuse
+				// ambiguity: otherwise an unprefixed edit can silently land in
+				// main when a linked worktree also has the file (2026-09-24).
 				abs, rootErr = s.checkoutRootedPath(ctx, abs, root, soleRepo, true)
 				if rootErr != nil {
 					return "", "", rootErr
 				}
+				// Return the graph spelling, not the caller's bare path, or
+				// downstream lookups report file_not_indexed for indexed bytes.
 				return abs, soleRepo + "/" + rawPath, nil
 			}
+			// Several repos: only one existing match can disambiguate a bare
+			// path. A new file needs an explicit prefix, never the daemon cwd.
 			abs, rel, matches, anchorErr := anchorUnprefixedExisting(inferredRepos, activeView, rawPath)
 			if anchorErr != nil {
 				return "", "", anchorErr
@@ -169,10 +184,15 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 		if !ok {
 			return "", "", fmt.Errorf("%w: repo prefix %q has no root path", errPathUnresolved, prefix)
 		}
+		// Tracked prefixes are graph identity. The old stat-based collision
+		// check could turn api/handlers.go into api/api/handlers.go when the
+		// repo also had an api directory. Only worktree aliases need that check.
 		abs := filepath.Clean(filepath.Join(root, strings.TrimPrefix(slashRaw, prefix+"/")))
 		if !pathContainedIn(abs, root) {
 			return "", "", fmt.Errorf("%w: %q resolves to %q, outside repo root %q", errPathEscape, rawPath, abs, root)
 		}
+		// An explicit prefix is not an inferred target: the same path in a
+		// linked checkout must not prevent a deliberate primary checkout edit.
 		var rootErr error
 		abs, rootErr = s.checkoutRootedPath(ctx, abs, root, prefix, false)
 		if rootErr != nil {
@@ -1829,18 +1849,12 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		if resolveErr != nil {
 			return mcp.NewToolResultError(resolveErr.Error()), nil
 		}
-		if guardErr := s.guardSymlinkWithinRepo(ctx, absPath); guardErr != nil {
-			return mcp.NewToolResultError(guardErr.Error()), nil
-		}
+		// resolveFilePath has already checked the selected checkout. Recheck
+		// against the opened file's identity below, not the same input again.
 		sourceView := sourceRequestView(ctx)
 		overlayContent, overlayPresent, overlayDeleted, overlayBaseSHA := s.sourceOverlayFile(ctx, absPath)
-		if sourceView != nil {
-			if !requestViewPathRoot(ctx).contains(absPath) {
-				return mcp.NewToolResultError("source path is outside the selected checkout"), nil
-			}
-			if overlayDeleted {
-				return mcp.NewToolResultError("file is deleted in the current editor buffer"), nil
-			}
+		if sourceView != nil && overlayDeleted {
+			return mcp.NewToolResultError("file is deleted in the current editor buffer"), nil
 		}
 		if !overlayPresent {
 			releaseInteractiveRead = s.beginEditedFileRead(ctx, absPath)
