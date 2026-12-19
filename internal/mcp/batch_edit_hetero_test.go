@@ -63,6 +63,9 @@ func TestBatchEditItemsSchemaOneOf(t *testing.T) {
 // one file edit) against the same file and asserts both land on disk.
 func TestBatchEditHeterogeneousApply(t *testing.T) {
 	srv, dir := setupTestServer(t)
+	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
+	// Join journal publication before restoring the environment or removing its directory.
+	t.Cleanup(srv.DrainBackground)
 	mainGo := filepath.Join(dir, "main.go")
 
 	edits := []any{
