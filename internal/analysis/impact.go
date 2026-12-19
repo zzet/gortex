@@ -1,7 +1,6 @@
 package analysis
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -407,22 +406,6 @@ func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, s
 	// A later tier can supersede an earlier inference, so append terminal
 	// rows only once the walk has settled every ordinary dependency.
 	hydrateImpactTiers(ctx, g, result, [3][]reach.Entry{}, status)
-}
-
-// compareImpactIncomingEdges orders a visible bucket for one target node.
-func compareImpactIncomingEdges(a, b *graph.Edge) int {
-	if a == nil || b == nil {
-		switch a {
-		case b:
-			return 0
-		case nil:
-			return 1
-		default:
-			return -1
-		}
-	}
-	return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.From, b.From),
-		cmp.Compare(a.FilePath, b.FilePath), cmp.Compare(a.Line, b.Line), cmp.Compare(b.Confidence, a.Confidence))
 }
 
 // impactReachReader is a request reader that hides part of a store's
