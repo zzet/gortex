@@ -605,6 +605,13 @@ type Edge struct {
 	Confidence      float64 `json:"-"`
 	ConfidenceLabel string  `json:"confidence_label,omitempty"`
 	Origin          string  `json:"origin,omitempty"`
+	// OriginUnstamped marks a response copy whose stored edge had no Origin
+	// and whose effective origin backfilled to text_matched. Such legacy
+	// bindings are indistinguishable from the archived false-positive shape
+	// (empty origin, zero confidence), so the wire keeps that uncertainty
+	// explicit instead of presenting the row as a known name-only match.
+	// Set only on response copies; never persisted and not part of identity.
+	OriginUnstamped bool `json:"origin_unstamped,omitempty"`
 	// Tier is the coarse provenance label derived from Origin
 	// (ast / lsp / heuristic). It is the agent-facing summary used by
 	// retrieval UIs and competitor-parity columns (tokensave's
@@ -991,11 +998,42 @@ func (e *Edge) EffectiveOrigin() string {
 	if e == nil {
 		return OriginASTResolved
 	}
-	if e.Origin != "" {
-		return e.Origin
+	return EffectiveOriginFor(e.Kind, e.Origin, e.Confidence, e.Meta)
+}
+
+// IsIndeterminateUsageEvidence reports whether e is an unstamped legacy
+// usage edge whose effective origin backfilled to text_matched. Its shape
+// (empty origin, zero confidence) matches both the archived false-positive
+// `Planner.Validate` edge and genuine pre-Origin resolver bindings, so it
+// cannot be treated as either confirmed evidence or a known name match.
+func (e *Edge) IsIndeterminateUsageEvidence() bool {
+	if e == nil {
+		return false
 	}
-	sem, _ := e.Meta["semantic_source"].(string)
-	return DefaultOriginFor(e.Kind, e.Confidence, sem)
+	if e.OriginUnstamped {
+		return true
+	}
+	if e.Origin != "" {
+		return false
+	}
+	if e.Meta != nil {
+		if sem, _ := e.Meta["semantic_source"].(string); sem != "" {
+			return false
+		}
+	}
+	return e.Confidence == 0 && e.EffectiveOrigin() == OriginTextMatched
+}
+
+// EffectiveOriginFor returns the provenance tier for explicit edge fields
+// using the same backfill rule as Edge.EffectiveOrigin. Callers that compare
+// or restore provenance without mutating a live Edge use this to avoid
+// duplicating the semantic_source/confidence fallback.
+func EffectiveOriginFor(kind EdgeKind, origin string, confidence float64, meta map[string]any) string {
+	if origin != "" {
+		return origin
+	}
+	sem, _ := meta["semantic_source"].(string)
+	return DefaultOriginFor(kind, confidence, sem)
 }
 
 // ProvenanceWeight returns the centrality weight for an edge based on

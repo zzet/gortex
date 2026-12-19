@@ -410,8 +410,9 @@ func TestMultiIndexer_GoModuleSameRepoProvenance(t *testing.T) {
 				}
 				require.Len(t, calls, 1)
 				assert.Equal(t, "a/util/u.go::Help", calls[0].To)
-				assert.Zero(t, calls[0].Confidence)
-				assert.Empty(t, calls[0].Origin)
+				assert.Equal(t, 0.9, calls[0].Confidence)
+				assert.Equal(t, graph.OriginASTResolved, calls[0].Origin,
+					"exact own-module package selector is proven")
 				assert.False(t, calls[0].CrossRepo)
 			})
 		}

@@ -328,17 +328,31 @@ func (b *DaemonBackend) GetCallers(ctx context.Context, id string, scope Scope, 
 	if err != nil {
 		return nil, err
 	}
+	return parseGetCallersPayload(raw, id)
+}
+
+// parseGetCallersPayload parses a get_callers tool payload. The response's
+// seed_id is the canonical symbol the server resolved the request to (bare
+// names and repo-relative ids may resolve to a different canonical id), so
+// edge direction is checked against it rather than the original request.
+func parseGetCallersPayload(raw []byte, requestedID string) ([]Caller, error) {
 	// Canonical gortex graph-tool payload: { "nodes":[...], "edges":[...],
-	// "total_nodes":N, "total_edges":M, ...}. Each edge has from→to;
-	// callers are the nodes that originate edges pointing to `id`.
+	// "total_nodes":N, "total_edges":M, "seed_id":"..." }. Each edge has
+	// from→to; callers are the nodes that originate edges pointing to the
+	// resolved seed.
 	var wrap struct {
-		Nodes []rawGraphNode `json:"nodes"`
-		Edges []rawGraphEdge `json:"edges"`
+		SeedID string         `json:"seed_id"`
+		Nodes  []rawGraphNode `json:"nodes"`
+		Edges  []rawGraphEdge `json:"edges"`
 		// legacy shapes
 		Callers []rawGraphNode `json:"callers"`
 	}
 	if err := json.Unmarshal(raw, &wrap); err != nil {
 		return nil, fmt.Errorf("get_callers: parse: %w", err)
+	}
+	seedID := wrap.SeedID
+	if seedID == "" {
+		seedID = requestedID
 	}
 
 	// Build node lookup for the from→Caller rendering step.
@@ -350,10 +364,10 @@ func (b *DaemonBackend) GetCallers(ctx context.Context, id string, scope Scope, 
 	var callerIDs []string
 	if len(wrap.Edges) > 0 {
 		// Edges from the get_callers tool point caller→callee; the
-		// callee is the queried `id`, the caller is `from`.
+		// callee is the resolved seed, the caller is `from`.
 		seen := make(map[string]struct{})
 		for _, e := range wrap.Edges {
-			if e.To != id && e.From == id {
+			if e.To != seedID && e.From == seedID {
 				// Some tool versions invert the direction; fall back.
 				if _, ok := seen[e.To]; ok {
 					continue
@@ -362,7 +376,7 @@ func (b *DaemonBackend) GetCallers(ctx context.Context, id string, scope Scope, 
 				callerIDs = append(callerIDs, e.To)
 				continue
 			}
-			if e.To != id {
+			if e.To != seedID {
 				continue
 			}
 			if _, ok := seen[e.From]; ok {
@@ -382,7 +396,7 @@ func (b *DaemonBackend) GetCallers(ctx context.Context, id string, scope Scope, 
 		// in the response except the queried one. Conservative
 		// fallback for tool versions that just list neighbours.
 		for _, n := range wrap.Nodes {
-			if n.ID == id {
+			if n.ID == seedID {
 				continue
 			}
 			callerIDs = append(callerIDs, n.ID)

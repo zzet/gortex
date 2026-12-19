@@ -146,6 +146,11 @@ func (f *Federator) Augment(ctx context.Context, tool string, body, localResult 
 		return annotateLocalOnlyFormat(localResult, wrapped, len(remotes),
 			respbudget.EffectiveFromArgs(argsMapFromBody(body)))
 	}
+	if payloadIsAmbiguous(probe) {
+		// The local lookup did not resolve a symbol; keep its candidate
+		// list intact instead of merging remote rows into an empty graph.
+		return localResult
+	}
 
 	results, meta := f.fanOut(ctx, tool, body, remotes)
 
@@ -264,6 +269,69 @@ func pruneOriginsToRows(m map[string]any) {
 			delete(origins, id)
 		}
 	}
+}
+
+// payloadIsAmbiguous reports whether a tool JSON is a symbol-disambiguation
+// response (e.g. a bare name matching several definitions). Such a payload
+// has no SubGraph shape and must pass through untouched instead of being
+// decoded into an empty subgraph.
+func payloadIsAmbiguous(raw []byte) bool {
+	var shape struct {
+		Ambiguous bool `json:"ambiguous"`
+	}
+	return json.Unmarshal(raw, &shape) == nil && shape.Ambiguous
+}
+
+// callerPageSeed identifies the canonical seed of one caller subgraph page.
+// It prefers the explicit SeedID produced by newer handlers, then an exact
+// matching id, then the unique sink of the edge graph (a node that appears as
+// an edge target and never as a source). Transitive edges and cycles are not
+// mistaken for a first-edge root; ambiguity returns ("", true).
+func callerPageSeed(sg *query.SubGraph, requestedID string) (seed string, ambiguous bool) {
+	if sg == nil {
+		return "", false
+	}
+	if sg.SeedID != "" {
+		return sg.SeedID, false
+	}
+	if requestedID != "" && nodeListContains(sg.Nodes, requestedID) {
+		return requestedID, false
+	}
+	if len(sg.Edges) == 0 {
+		switch len(sg.Nodes) {
+		case 0:
+			return "", false
+		case 1:
+			if sg.Nodes[0] != nil {
+				return sg.Nodes[0].ID, false
+			}
+			return "", false
+		default:
+			return "", true
+		}
+	}
+	fromSet := make(map[string]bool, len(sg.Edges))
+	toSet := make(map[string]bool, len(sg.Edges))
+	for _, e := range sg.Edges {
+		if e == nil {
+			continue
+		}
+		fromSet[e.From] = true
+		toSet[e.To] = true
+	}
+	if requestedID != "" && toSet[requestedID] && !fromSet[requestedID] {
+		return requestedID, false
+	}
+	sinks := make([]string, 0, 1)
+	for id := range toSet {
+		if !fromSet[id] {
+			sinks = append(sinks, id)
+		}
+	}
+	if len(sinks) == 1 {
+		return sinks[0], false
+	}
+	return "", true
 }
 
 // argsMapFromBody extracts the tool arguments map from the routed
@@ -527,8 +595,10 @@ func (f *Federator) merge(tool string, body, local []byte, remotes []remoteResul
 // subGraphMergeArgs are the request args the post-merge recap needs:
 // the queried node (kept through node pruning) and the caller's limit.
 type subGraphMergeArgs struct {
-	ID    string `json:"id"`
-	Limit *int   `json:"limit"`
+	ID                 string `json:"id"`
+	Limit              *int   `json:"limit"`
+	MinTier            string `json:"min_tier"`
+	IncludeSpeculative bool   `json:"include_speculative"`
 }
 
 // subGraphArgsFromBody extracts the tool args from the routed request
@@ -558,106 +628,343 @@ func groupByFileRequested(body []byte) bool {
 // serializes, so the merge round trip can never strip a field the
 // renderer added.
 type groupedUsagesWire struct {
-	GroupedBy  string                  `json:"grouped_by"`
-	FileCount  int                     `json:"file_count"`
-	TotalUses  int                     `json:"total_uses"`
-	Groups     []*query.UsageFileGroup `json:"groups"`
-	Truncated  bool                    `json:"truncated"`
-	TotalEdges int                     `json:"total_edges,omitempty"`
+	GroupedBy             string                    `json:"grouped_by"`
+	FileCount             int                       `json:"file_count"`
+	TotalUses             int                       `json:"total_uses"`
+	Groups                []*query.UsageFileGroup   `json:"groups"`
+	Truncated             bool                      `json:"truncated"`
+	TotalEdges            int                       `json:"total_edges,omitempty"`
+	HeuristicSuppressed   int                       `json:"heuristic_suppressed,omitempty"`
+	TextMatchedSuppressed int                       `json:"text_matched_suppressed,omitempty"`
+	NameOnlyCandidates    int                       `json:"name_only_candidates,omitempty"`
+	CountsLowerBound      bool                      `json:"counts_lower_bound,omitempty"`
+	Caveat                *graph.ZeroEdgeCaveat     `json:"caveat,omitempty"`
+	SuppressionCaveat     string                    `json:"suppression_caveat,omitempty"`
+	TierFiltered          *graph.TierFilteredCaveat `json:"tier_filtered,omitempty"`
+	UsageSummary          *query.UsageSummary       `json:"usage_summary,omitempty"`
 }
 
-// mergeGroupedUsages merges group_by:"file" find_usages responses
-// group-wise: rows dedupe on (file, line, kind, symbol), counts and
-// totals are recomputed over the union, the caller's limit is
-// reapplied once, globally, and every surviving row is attributed to
-// the daemon that contributed it — mirroring the flat merge's
-// contract.
+func usageGroupRowKey(file string, u query.UsageGroupItem) string {
+	return file + "\x00" + strconv.Itoa(u.Line) + "\x00" + u.EdgeKind + "\x00" + u.SymbolID + "\x00" + u.SymbolName + "\x00" + u.Context
+}
+
+func usageGroupItemClass(u query.UsageGroupItem) query.UsageEvidenceClass {
+	return query.ClassifyUsageEvidence(u.Origin, u.OriginUnstamped)
+}
+
+func usageGroupItemKnownClass(c query.UsageEvidenceClass) bool {
+	return c != query.UsageEvidenceUnknown
+}
+
+func usageGroupItemRank(u query.UsageGroupItem) int {
+	c := usageGroupItemClass(u)
+	switch c {
+	case query.UsageEvidenceConfirmed:
+		return graph.OriginRank(u.Origin)
+	case query.UsageEvidenceInferred:
+		return graph.OriginRank(graph.OriginASTInferred)
+	case query.UsageEvidenceNameMatch:
+		return graph.OriginRank(graph.OriginTextMatched)
+	case query.UsageEvidenceSpeculative:
+		return graph.OriginRank(graph.OriginSpeculative)
+	default:
+		return 0
+	}
+}
+
+func usageGroupItemStronger(candidate, current query.UsageGroupItem) bool {
+	cc, uc := usageGroupItemClass(candidate), usageGroupItemClass(current)
+	if ck, uk := usageGroupItemKnownClass(cc), usageGroupItemKnownClass(uc); ck != uk {
+		return ck // known evidence wins over unknown/missing provenance
+	}
+	if cc != uc {
+		return cc > uc
+	}
+	if cc != query.UsageEvidenceUnknown {
+		if cr, ur := usageGroupItemRank(candidate), usageGroupItemRank(current); cr != ur {
+			return cr > ur
+		}
+	}
+	cl, ul := graph.ConfidenceLabelRank(candidate.ConfidenceLabel), graph.ConfidenceLabelRank(current.ConfidenceLabel)
+	if cl != ul {
+		return cl > ul
+	}
+	if candidate.NameOnly != current.NameOnly {
+		return !candidate.NameOnly
+	}
+	return false
+}
+
+type groupedUsageSource struct {
+	slug                  string
+	raw                   []byte
+	wire                  groupedUsagesWire
+	truncated             bool
+	totalEdges            int
+	totalUses             int
+	summary               *query.UsageSummary
+	caveat                *graph.ZeroEdgeCaveat
+	suppressionCaveatSeen bool
+	tierFiltered          *graph.TierFilteredCaveat
+	heuristic             int
+	text                  int
+	nameOnly              int
+}
+
+type groupedUsageRow struct {
+	file   string
+	item   query.UsageGroupItem
+	source int
+}
+
+// mergeGroupedUsages merges group_by:"file" find_usages responses. Rows from
+// all peers are flattened, deduplicated by site (strongest evidence wins;
+// bound beats projected on ties), the caller's explicit/adaptive provenance
+// policy is reapplied, and rows are ranked globally before the limit cut.
+// Only then are rows regrouped by file, so group size cannot influence which
+// evidence survives the global page.
 func mergeGroupedUsages(body, local []byte, remotes []remoteResult) ([]byte, map[string]string) {
 	origins := map[string]string{}
+	if payloadIsAmbiguous(local) {
+		return local, origins
+	}
 	var lg groupedUsagesWire
 	if err := json.Unmarshal(local, &lg); err != nil || lg.GroupedBy == "" {
 		return local, origins
 	}
-	byFile := make(map[string]*query.UsageFileGroup, len(lg.Groups))
-	rowSeen := map[string]bool{}
-	// The key carries the name and context columns too: a row whose
-	// enclosing symbol was pruned (empty symbol_id) must not collapse
-	// into a different peer's row at the same site.
-	rowKey := func(file string, u query.UsageGroupItem) string {
-		return file + "\x00" + strconv.Itoa(u.Line) + "\x00" + u.EdgeKind + "\x00" + u.SymbolID + "\x00" + u.SymbolName + "\x00" + u.Context
-	}
-	addRows := func(g *query.UsageFileGroup, source string) {
-		dst := byFile[g.File]
-		if dst == nil {
-			dst = &query.UsageFileGroup{File: g.File}
-			byFile[g.File] = dst
-		}
-		for _, u := range g.Uses {
-			k := rowKey(g.File, u)
-			if rowSeen[k] {
-				continue
-			}
-			rowSeen[k] = true
-			dst.Uses = append(dst.Uses, u)
-			if u.SymbolID != "" {
-				if _, exists := origins[u.SymbolID]; !exists { // local wins
-					origins[u.SymbolID] = source
-				}
-			}
-		}
-	}
-	for _, g := range lg.Groups {
-		if g != nil {
-			addRows(g, "local")
-		}
-	}
-	// A source that already capped or trimmed its page makes the merged
-	// totals a floor; total_edges falls back to total_uses for sources
-	// that answered complete (they omit the explicit floor).
-	anyTruncated := lg.Truncated || respbudget.Trimmed(local)
-	totalEdgesFloor := max(lg.TotalEdges, lg.TotalUses)
+	sources := []groupedUsageSource{{slug: "local", raw: local, wire: lg}}
 	for _, rr := range remotes {
+		if payloadIsAmbiguous(rr.toolJSON) {
+			continue
+		}
 		var rg groupedUsagesWire
 		if err := json.Unmarshal(rr.toolJSON, &rg); err != nil || rg.GroupedBy == "" {
 			continue
 		}
-		anyTruncated = anyTruncated || rg.Truncated || respbudget.Trimmed(rr.toolJSON)
-		totalEdgesFloor = max(totalEdgesFloor, max(rg.TotalEdges, rg.TotalUses))
-		for _, g := range rg.Groups {
-			if g != nil {
-				addRows(g, "remote:"+rr.slug)
+		sources = append(sources, groupedUsageSource{slug: "remote:" + rr.slug, raw: rr.toolJSON, wire: rg})
+	}
+	args := subGraphArgsFromBody(body)
+	includeSpec := args.IncludeSpeculative
+	peerHeuristicFloor, peerTextFloor, peerNameOnlyFloor := 0, 0, 0
+	anySourceTruncated := false
+	suppressionCaveatSeen := false
+	var sourceTierFiltered *graph.TierFilteredCaveat
+	var sourceCaveats []*graph.ZeroEdgeCaveat
+	var sourceSummaries []*query.UsageSummary
+	compatibleTotalFloor := 0
+
+	rowByKey := map[string]int{} // row key -> index into allRows
+	var allRows []groupedUsageRow
+	for si := range sources {
+		src := &sources[si]
+		totalEdges, totalUses := src.wire.TotalEdges, src.wire.TotalUses
+		if totalEdges < totalUses {
+			totalEdges = totalUses
+		}
+		src.totalEdges, src.totalUses = totalEdges, totalUses
+		src.truncated = src.wire.Truncated || respbudget.Trimmed(src.raw)
+		src.summary = src.wire.UsageSummary
+		src.caveat = src.wire.Caveat
+		src.tierFiltered = src.wire.TierFiltered
+		src.heuristic = max(src.wire.HeuristicSuppressed, src.wire.TextMatchedSuppressed)
+		src.text = src.wire.TextMatchedSuppressed
+		src.nameOnly = src.wire.NameOnlyCandidates
+		src.suppressionCaveatSeen = src.wire.SuppressionCaveat != ""
+		peerHeuristicFloor = max(peerHeuristicFloor, src.heuristic)
+		peerTextFloor = max(peerTextFloor, src.text)
+		peerNameOnlyFloor = max(peerNameOnlyFloor, src.nameOnly)
+		anySourceTruncated = anySourceTruncated || src.truncated
+		suppressionCaveatSeen = suppressionCaveatSeen || src.suppressionCaveatSeen
+		sourceTierFiltered = mergeTierFiltered(sourceTierFiltered, src.tierFiltered)
+		if src.caveat != nil {
+			sourceCaveats = append(sourceCaveats, src.caveat)
+		}
+		if src.summary != nil {
+			sourceSummaries = append(sourceSummaries, src.summary)
+		}
+		for _, g := range src.wire.Groups {
+			if g == nil {
+				continue
+			}
+			for _, u := range g.Uses {
+				k := usageGroupRowKey(g.File, u)
+				if idx, exists := rowByKey[k]; exists {
+					if usageGroupItemStronger(u, allRows[idx].item) {
+						allRows[idx].item = u
+						allRows[idx].source = si
+					}
+					continue
+				}
+				rowByKey[k] = len(allRows)
+				allRows = append(allRows, groupedUsageRow{file: g.File, item: u, source: si})
 			}
 		}
 	}
-	// One deterministic global order before any cut: rows within a
-	// group by (line, kind, symbol), groups by count desc then path —
-	// the same order the local renderer emits. (Map iteration order
-	// upstream cannot leak through: both sorts are total orders.)
+
+	// Speculative rows are opt-in; do not let them trigger or inflate the
+	// adaptive decision.
+	if !includeSpec {
+		kept := allRows[:0]
+		for _, row := range allRows {
+			if usageGroupItemClass(row.item) == query.UsageEvidenceSpeculative {
+				continue
+			}
+			kept = append(kept, row)
+		}
+		allRows = kept
+	}
+	newHidden, newTextHidden := 0, 0
+	var explicitDropped int
+	var explicitMaxOrigin string
+	if args.MinTier != "" {
+		kept := allRows[:0]
+		for _, row := range allRows {
+			// Missing provenance from an older peer is unknown, not a
+			// name match. Respect the filtering that peer already applied
+			// instead of inventing a tier for its rows.
+			if row.item.Origin == "" {
+				kept = append(kept, row)
+				continue
+			}
+			if graph.MeetsMinTier(row.item.Origin, args.MinTier) {
+				kept = append(kept, row)
+				continue
+			}
+			explicitDropped++
+			if graph.OriginRank(row.item.Origin) > graph.OriginRank(explicitMaxOrigin) {
+				explicitMaxOrigin = row.item.Origin
+			}
+		}
+		allRows = kept
+	} else {
+		hasCorroborated := false
+		for _, row := range allRows {
+			if query.UsageEvidenceCorroborates(usageGroupItemClass(row.item)) {
+				hasCorroborated = true
+				break
+			}
+		}
+		if hasCorroborated {
+			kept := allRows[:0]
+			for _, row := range allRows {
+				c := usageGroupItemClass(row.item)
+				if includeSpec && c == query.UsageEvidenceSpeculative {
+					kept = append(kept, row)
+					continue
+				}
+				if query.UsageEvidenceSuppressibleNameMatch(c) {
+					newHidden++
+					newTextHidden++
+					continue
+				}
+				kept = append(kept, row)
+			}
+			allRows = kept
+		}
+	}
+	// Determine which sources still contribute a surviving row. A weak-only
+	// peer hidden by another peer's confirmed rows must not floor the merged
+	// totals or summary with its pre-selection counts.
+	survived := make([]bool, len(sources))
+	projectedBySource := make([]bool, len(sources))
+	projectedRows := 0
+	for _, row := range allRows {
+		survived[row.source] = true
+		if row.item.NameOnly {
+			projectedRows++
+			projectedBySource[row.source] = true
+		}
+	}
+	hiddenCountSources := 0
+	if newHidden > 0 {
+		hiddenCountSources++
+	}
+	for i := range sources {
+		if sources[i].heuristic > 0 {
+			hiddenCountSources++
+		}
+	}
+	candidateCountSources := 0
+	for i := range sources {
+		if sources[i].nameOnly > 0 || projectedBySource[i] {
+			candidateCountSources++
+		}
+	}
+	countsLowerBound := hiddenCountSources > 1 || candidateCountSources > 1
+	for i := range sources {
+		if survived[i] {
+			compatibleTotalFloor = max(compatibleTotalFloor, sources[i].totalEdges)
+		}
+	}
+
+	// Global evidence order before any regroup or cut.
+	sort.SliceStable(allRows, func(i, j int) bool {
+		a, b := allRows[i], allRows[j]
+		ae, be := a.item, b.item
+		ar, br := usageGroupItemRank(ae), usageGroupItemRank(be)
+		if ar != br {
+			return ar > br
+		}
+		al, bl := graph.ConfidenceLabelRank(ae.ConfidenceLabel), graph.ConfidenceLabelRank(be.ConfidenceLabel)
+		if al != bl {
+			return al > bl
+		}
+		if ae.NameOnly != be.NameOnly {
+			return !ae.NameOnly
+		}
+		if a.file != b.file {
+			return a.file < b.file
+		}
+		if ae.Line != be.Line {
+			return ae.Line < be.Line
+		}
+		if ae.EdgeKind != be.EdgeKind {
+			return ae.EdgeKind < be.EdgeKind
+		}
+		if ae.SymbolID != be.SymbolID {
+			return ae.SymbolID < be.SymbolID
+		}
+		if ae.SymbolName != be.SymbolName {
+			return ae.SymbolName < be.SymbolName
+		}
+		if ae.Context != be.Context {
+			return ae.Context < be.Context
+		}
+		return ae.ReturnUsage < be.ReturnUsage
+	})
+
+	preLimitRows := len(allRows)
+	preLimitFiles := make(map[string]struct{}, preLimitRows)
+	for _, row := range allRows {
+		preLimitFiles[row.file] = struct{}{}
+	}
+	limit := 50
+	if args.Limit != nil {
+		limit = *args.Limit
+	}
+	anyTruncated := anySourceTruncated
+	if limit > 0 && len(allRows) > limit {
+		allRows = allRows[:limit]
+		anyTruncated = true
+	}
+	// Regroup the selected page while preserving its evidence order.
+	byFile := make(map[string]*query.UsageFileGroup)
+	for _, row := range allRows {
+		g := byFile[row.file]
+		if g == nil {
+			g = &query.UsageFileGroup{File: row.file}
+			byFile[row.file] = g
+		}
+		g.Uses = append(g.Uses, row.item)
+		g.Count++
+		if row.item.SymbolID != "" {
+			if _, exists := origins[row.item.SymbolID]; !exists {
+				origins[row.item.SymbolID] = sources[row.source].slug
+			}
+		}
+	}
 	groups := make([]*query.UsageFileGroup, 0, len(byFile))
-	mergedRows := 0
 	for _, g := range byFile {
-		// The comparator is a total order over every field of the dedup
-		// identity (line, kind, symbol, name, context): two rows the
-		// dedup keeps apart must never compare equal, or the limit cut
-		// below picks its survivor by source arrival order.
-		sort.Slice(g.Uses, func(i, j int) bool {
-			a, b := g.Uses[i], g.Uses[j]
-			if a.Line != b.Line {
-				return a.Line < b.Line
-			}
-			if a.EdgeKind != b.EdgeKind {
-				return a.EdgeKind < b.EdgeKind
-			}
-			if a.SymbolID != b.SymbolID {
-				return a.SymbolID < b.SymbolID
-			}
-			if a.SymbolName != b.SymbolName {
-				return a.SymbolName < b.SymbolName
-			}
-			return a.Context < b.Context
-		})
-		g.Count = len(g.Uses)
-		mergedRows += g.Count
 		groups = append(groups, g)
 	}
 	sort.Slice(groups, func(i, j int) bool {
@@ -666,61 +973,634 @@ func mergeGroupedUsages(body, local []byte, remotes []remoteResult) ([]byte, map
 		}
 		return groups[i].File < groups[j].File
 	})
-	totalEdgesFloor = max(totalEdgesFloor, mergedRows)
 
-	args := subGraphArgsFromBody(body)
-	limit := 50
-	if args.Limit != nil {
-		limit = *args.Limit
+	// Suppression/candidate counters are maximum observed source counts, not
+	// sums or exact global counts: hidden identities are not transmitted.
+	// counts_lower_bound is set when more than one source contributed counts.
+	heuristicFloor := max(peerHeuristicFloor, newHidden)
+	textFloor := max(peerTextFloor, newTextHidden)
+	nameOnlyFloor := max(peerNameOnlyFloor, projectedRows)
+	tierFiltered := sourceTierFiltered
+	if args.MinTier != "" && len(allRows) == 0 && explicitDropped > 0 && tierFiltered == nil {
+		tierFiltered = &graph.TierFilteredCaveat{
+			Class:             graph.TierFilteredClass,
+			EdgesBelowMinTier: explicitDropped,
+			MaxAvailableTier:  explicitMaxOrigin,
+		}
 	}
-	if limit > 0 && mergedRows > limit {
-		remaining := limit
-		kept := groups[:0]
-		for _, g := range groups {
-			if remaining == 0 {
+	caveat := mergedUsageCaveat(sourceCaveats, len(allRows), tierFiltered, func() bool {
+		if len(allRows) == 0 {
+			return false
+		}
+		for _, row := range allRows {
+			if usageGroupItemClass(row.item) != query.UsageEvidenceNameMatch {
+				return false
+			}
+		}
+		return true
+	})
+	var summary *query.UsageSummary
+	if len(sourceSummaries) > 0 {
+		anySurvived := false
+		for _, ok := range survived {
+			if ok {
+				anySurvived = true
 				break
 			}
-			if len(g.Uses) > remaining {
-				g.Uses = g.Uses[:remaining]
-				g.Count = remaining
-			}
-			remaining -= g.Count
-			kept = append(kept, g)
 		}
-		groups = kept
-		anyTruncated = true
-		mergedRows = limit
-		// Origins annotate returned rows; re-derive from the cut page.
-		keep := map[string]bool{}
-		for _, g := range groups {
-			for _, u := range g.Uses {
-				if u.SymbolID != "" {
-					keep[u.SymbolID] = true
+		if anySurvived {
+			summary = &query.UsageSummary{NRefs: preLimitRows, NFiles: len(preLimitFiles)}
+			for i := range sources {
+				if sources[i].summary == nil || !survived[i] {
+					continue
 				}
-			}
-		}
-		for id := range origins {
-			if !keep[id] {
-				delete(origins, id)
+				summary.NRefs = max(summary.NRefs, sources[i].summary.NRefs)
+				summary.NFiles = max(summary.NFiles, sources[i].summary.NFiles)
+				summary.NTestRefs = max(summary.NTestRefs, sources[i].summary.NTestRefs)
 			}
 		}
 	}
-
+	totalEdgesFloor := max(preLimitRows, compatibleTotalFloor)
+	if anyTruncated {
+		totalEdgesFloor = max(totalEdgesFloor, preLimitRows)
+	}
 	out := groupedUsagesWire{
-		GroupedBy: "file",
-		FileCount: len(groups),
-		TotalUses: mergedRows,
-		Groups:    groups,
-		Truncated: anyTruncated,
+		GroupedBy:             "file",
+		FileCount:             len(groups),
+		TotalUses:             len(allRows),
+		Groups:                groups,
+		Truncated:             anyTruncated,
+		HeuristicSuppressed:   heuristicFloor,
+		TextMatchedSuppressed: textFloor,
+		NameOnlyCandidates:    nameOnlyFloor,
+		CountsLowerBound:      countsLowerBound,
+		Caveat:                caveat,
+		TierFiltered:          tierFiltered,
+		UsageSummary:          summary,
 	}
 	if anyTruncated {
 		out.TotalEdges = totalEdgesFloor
+	}
+	if suppressionCaveatSeen {
+		if heuristicFloor > 0 {
+			out.SuppressionCaveat = query.SuppressionCaveatMessage(heuristicFloor)
+		} else {
+			for _, src := range sources {
+				if src.wire.SuppressionCaveat != "" {
+					out.SuppressionCaveat = src.wire.SuppressionCaveat
+					break
+				}
+			}
+		}
 	}
 	b, err := json.Marshal(out)
 	if err != nil {
 		return local, origins
 	}
 	return b, origins
+}
+
+// mergedUsageCaveat picks the conservative caveat across sources after
+// selection. Non-empty rows clear zero-edge coverage caveats; a fully weak
+// row set keeps the weak-evidence warning.
+func mergedUsageCaveat(sourceCaveats []*graph.ZeroEdgeCaveat, rows int, tierFiltered *graph.TierFilteredCaveat, allWeak func() bool) *graph.ZeroEdgeCaveat {
+	if rows > 0 {
+		if allWeak() {
+			return graph.CaveatForWeakUsageEvidence()
+		}
+		return nil
+	}
+	var out *graph.ZeroEdgeCaveat
+	for _, c := range sourceCaveats {
+		if c == nil {
+			continue
+		}
+		if tierFiltered != nil && graph.ZeroEdgeClassRefutedByTierFilter(c.Class) {
+			continue
+		}
+		if out == nil || graph.ZeroEdgeClassConservatism(c.Class) > graph.ZeroEdgeClassConservatism(out.Class) {
+			out = c
+		}
+	}
+	return out
+}
+
+func usageEdgeStronger(candidate, current *graph.Edge) bool {
+	if candidate == nil {
+		return false
+	}
+	if current == nil {
+		return true
+	}
+	cc, uc := query.ClassifyUsageEdge(candidate), query.ClassifyUsageEdge(current)
+	ck, uk := cc != query.UsageEvidenceUnknown, uc != query.UsageEvidenceUnknown
+	if ck != uk {
+		return ck // known evidence wins over unknown/indeterminate evidence
+	}
+	if cc != uc {
+		return cc > uc
+	}
+	if cc != query.UsageEvidenceUnknown {
+		cr, ur := graph.OriginRank(candidate.Origin), graph.OriginRank(current.Origin)
+		if cr != ur {
+			return cr > ur
+		}
+	}
+	cl, ul := graph.ConfidenceLabelRank(candidate.ConfidenceLabel), graph.ConfidenceLabelRank(current.ConfidenceLabel)
+	if cl != ul {
+		return cl > ul
+	}
+	if candidate.NameOnly != current.NameOnly {
+		return !candidate.NameOnly
+	}
+	return false
+}
+
+func pruneOriginsForNodes(sg *query.SubGraph, origins map[string]string) {
+	if sg == nil {
+		return
+	}
+	present := make(map[string]bool, len(sg.Nodes))
+	for _, n := range sg.Nodes {
+		if n != nil {
+			present[n.ID] = true
+		}
+	}
+	for id := range origins {
+		if !present[id] {
+			delete(origins, id)
+		}
+	}
+	for id := range sg.CallerNotes {
+		if !present[id] {
+			delete(sg.CallerNotes, id)
+		}
+	}
+	if len(sg.CallerNotes) == 0 {
+		sg.CallerNotes = nil
+	}
+}
+
+func pruneUsageSubGraphNodes(sg *query.SubGraph, targetID string, origins map[string]string) {
+	if sg == nil {
+		return
+	}
+	referenced := make(map[string]bool, len(sg.Edges)*2+1)
+	if targetID != "" {
+		referenced[targetID] = true
+	}
+	for _, e := range sg.Edges {
+		if e == nil {
+			continue
+		}
+		referenced[e.From] = true
+		referenced[e.To] = true
+	}
+	nodes := sg.Nodes[:0]
+	for _, n := range sg.Nodes {
+		if n != nil && referenced[n.ID] {
+			nodes = append(nodes, n)
+		}
+	}
+	sg.Nodes = nodes
+	pruneOriginsForNodes(sg, origins)
+}
+
+// mergeUsageSubGraph merges find_usages/get_callers pages. Each daemon already
+// selected its own page, so a weak-only peer plus a confirmed peer would
+// recreate the mixing bug if rows were simply unioned. Deduplicate duplicate
+// sites in favor of the strongest evidence (bound over projected on ties),
+// reapply the request's explicit/adaptive provenance policy to the union, and
+// only then recompute totals, summaries, caveats and the global page cap.
+func mergeUsageSubGraph(tool string, body, local []byte, remotes []remoteResult) ([]byte, map[string]string) {
+	origins := map[string]string{}
+	var shape struct {
+		GroupedBy string `json:"grouped_by"`
+	}
+	if json.Unmarshal(local, &shape) == nil && shape.GroupedBy != "" {
+		return local, origins
+	}
+	if payloadIsAmbiguous(local) {
+		return local, origins
+	}
+	args := subGraphArgsFromBody(body)
+	var localSG query.SubGraph
+	if err := json.Unmarshal(local, &localSG); err != nil {
+		return local, origins
+	}
+	type usagePage struct {
+		slug                  string
+		raw                   []byte
+		sg                    query.SubGraph
+		truncated             bool
+		totalEdges            int
+		totalNodes            int
+		summary               *query.UsageSummary
+		caveat                *graph.ZeroEdgeCaveat
+		resolved              bool
+		heuristic             int
+		text                  int
+		nameOnly              int
+		suppressionCaveatSeen bool
+		tierFiltered          *graph.TierFilteredCaveat
+	}
+	type usageCaveatSource struct {
+		caveat   *graph.ZeroEdgeCaveat
+		resolved bool
+	}
+	pages := []usagePage{{slug: "local", raw: local, sg: localSG}}
+	for _, rr := range remotes {
+		if payloadIsAmbiguous(rr.toolJSON) {
+			continue
+		}
+		var rsg query.SubGraph
+		if err := json.Unmarshal(rr.toolJSON, &rsg); err != nil {
+			continue
+		}
+		pages = append(pages, usagePage{slug: "remote:" + rr.slug, raw: rr.toolJSON, sg: rsg})
+	}
+	canonicalSeed := ""
+	if tool == "get_callers" {
+		localSeed, localAmbiguous := callerPageSeed(&pages[0].sg, args.ID)
+		if localAmbiguous {
+			// Keep an unresolvable local identity answer as-is instead of
+			// guessing a root from one edge in a cycle/transitive graph.
+			return local, origins
+		}
+		if localSeed != "" {
+			canonicalSeed = localSeed
+		} else {
+			remoteSeeds := map[string]bool{}
+			for i := 1; i < len(pages); i++ {
+				if s, ambiguous := callerPageSeed(&pages[i].sg, args.ID); !ambiguous && s != "" {
+					remoteSeeds[s] = true
+				}
+			}
+			if len(remoteSeeds) == 1 {
+				for s := range remoteSeeds {
+					canonicalSeed = s
+				}
+			}
+		}
+		active := make([]usagePage, 0, len(pages))
+		active = append(active, pages[0])
+		for i := 1; i < len(pages); i++ {
+			s, ambiguous := callerPageSeed(&pages[i].sg, args.ID)
+			if ambiguous {
+				continue
+			}
+			if s != "" {
+				if canonicalSeed == "" || s != canonicalSeed {
+					// A remote matched a different canonical symbol (or no
+					// canonical seed could be established); never merge it.
+					continue
+				}
+			}
+			active = append(active, pages[i])
+		}
+		pages = active
+	}
+	merged := localSG
+	merged.Nodes = nil
+	merged.Edges = nil
+	merged.TotalNodes, merged.TotalEdges = 0, 0
+	merged.Truncated, merged.LowerBound = false, false
+	merged.Boundaries, merged.DynamicBoundaries = nil, nil
+	merged.CallerNotes = nil
+	merged.BudgetHit = false
+	merged.StoppedAtDepth = 0
+	merged.LastSynced = nil
+	merged.Caveat = nil
+	merged.TierFiltered = nil
+	merged.HeuristicSuppressed, merged.TextMatchedSuppressed, merged.NameOnlyCandidates = 0, 0, 0
+	merged.CountsLowerBound = false
+	merged.SuppressionCaveat = ""
+	merged.UsageSummary = nil
+	if tool == "get_callers" {
+		merged.SeedID = canonicalSeed
+	}
+
+	seenNodes := map[string]bool{}
+	edgeIndex := map[string]int{}
+	ownerByKey := map[string]int{}
+	var caveats []usageCaveatSource
+	anySourceTruncated := false
+	depthUnknown := false
+	peerHeuristicFloor, peerTextFloor, peerNameOnlyFloor := 0, 0, 0
+	suppressionCaveatSeen := false
+	var sourceTierFiltered *graph.TierFilteredCaveat
+	hadAnySourceEdges := false
+	for pi := range pages {
+		p := &pages[pi]
+		p.totalEdges, p.totalNodes = p.sg.TotalEdges, p.sg.TotalNodes
+		p.truncated = p.sg.Truncated || respbudget.Trimmed(p.raw)
+		p.summary = p.sg.UsageSummary
+		p.caveat = p.sg.Caveat
+		if tool == "get_callers" && canonicalSeed != "" {
+			p.resolved = nodeListContains(p.sg.Nodes, canonicalSeed)
+		} else {
+			p.resolved = nodeListContains(p.sg.Nodes, args.ID)
+		}
+		p.heuristic = max(p.sg.HeuristicSuppressed, p.sg.TextMatchedSuppressed)
+		p.text = p.sg.TextMatchedSuppressed
+		p.nameOnly = p.sg.NameOnlyCandidates
+		p.suppressionCaveatSeen = p.sg.SuppressionCaveat != ""
+		p.tierFiltered = p.sg.TierFiltered
+		anySourceTruncated = anySourceTruncated || p.truncated
+		peerHeuristicFloor = max(peerHeuristicFloor, p.heuristic)
+		peerTextFloor = max(peerTextFloor, p.text)
+		peerNameOnlyFloor = max(peerNameOnlyFloor, p.nameOnly)
+		suppressionCaveatSeen = suppressionCaveatSeen || p.suppressionCaveatSeen
+		sourceTierFiltered = mergeTierFiltered(sourceTierFiltered, p.tierFiltered)
+		if p.caveat != nil {
+			caveats = append(caveats, usageCaveatSource{p.caveat, p.resolved})
+		}
+		merged.LowerBound = merged.LowerBound || p.sg.LowerBound
+		merged.Boundaries = appendBoundaries(merged.Boundaries, p.sg.Boundaries)
+		merged.DynamicBoundaries = appendDynamicBoundaries(merged.DynamicBoundaries, p.sg.DynamicBoundaries)
+		merged.BudgetHit = merged.BudgetHit || p.sg.BudgetHit
+		if p.sg.BudgetHit && p.sg.StoppedAtDepth == 0 {
+			depthUnknown = true
+		}
+		if p.sg.StoppedAtDepth > 0 && (merged.StoppedAtDepth == 0 || p.sg.StoppedAtDepth < merged.StoppedAtDepth) {
+			merged.StoppedAtDepth = p.sg.StoppedAtDepth
+		}
+		if p.sg.LastSynced != nil && (merged.LastSynced == nil || p.sg.LastSynced.Before(*merged.LastSynced)) {
+			merged.LastSynced = p.sg.LastSynced
+		}
+		if len(p.sg.CallerNotes) > 0 {
+			if merged.CallerNotes == nil {
+				merged.CallerNotes = make(map[string]*graph.ConcurrencyAnnotation, len(p.sg.CallerNotes))
+			}
+			for id, note := range p.sg.CallerNotes {
+				if _, exists := merged.CallerNotes[id]; !exists { // local wins
+					merged.CallerNotes[id] = note
+				}
+			}
+		}
+		for _, n := range p.sg.Nodes {
+			if n == nil || seenNodes[n.ID] {
+				continue // local wins on collision
+			}
+			seenNodes[n.ID] = true
+			origins[n.ID] = p.slug
+			merged.Nodes = append(merged.Nodes, n)
+		}
+		if len(p.sg.Edges) > 0 {
+			hadAnySourceEdges = true
+		}
+		for _, e := range p.sg.Edges {
+			if e == nil {
+				continue
+			}
+			k := edgeKey(e)
+			if idx, exists := edgeIndex[k]; exists {
+				if usageEdgeStronger(e, merged.Edges[idx]) {
+					merged.Edges[idx] = e
+					ownerByKey[k] = pi
+				}
+				continue
+			}
+			edgeIndex[k] = len(merged.Edges)
+			ownerByKey[k] = pi
+			merged.Edges = append(merged.Edges, e)
+		}
+	}
+	if depthUnknown {
+		merged.StoppedAtDepth = 0
+	}
+
+	callerSeed := args.ID
+	if tool == "get_callers" && canonicalSeed != "" {
+		callerSeed = canonicalSeed
+	}
+	newHidden, newTextHidden := 0, 0
+	if tool == "get_callers" && callerSeed != "" {
+		newHidden, newTextHidden = query.SelectCallerGraph(&merged, callerSeed, args.MinTier, args.IncludeSpeculative)
+	} else {
+		if !args.IncludeSpeculative {
+			merged.FilterSpeculative(false)
+		}
+		if args.MinTier != "" {
+			merged.FilterByMinTier(args.MinTier)
+		} else if query.UsageEdgesHaveCorroboratedEvidence(merged.Edges) {
+			kept, h, th := query.CompactUsageNameMatches(merged.Edges)
+			merged.Edges = kept
+			newHidden, newTextHidden = h, th
+		}
+	}
+
+	eligibleEdges := len(merged.Edges)
+	if tool == "find_usages" || args.ID == "" {
+		if hadAnySourceEdges {
+			pruneUsageSubGraphNodes(&merged, args.ID, origins)
+		}
+	}
+	// Determine which sources contributed to the surviving pre-cap union.
+	survived := make([]bool, len(pages))
+	projectedBySource := make([]bool, len(pages))
+	projectedRows := 0
+	for _, e := range merged.Edges {
+		if e == nil {
+			continue
+		}
+		if e.NameOnly {
+			projectedRows++
+			if idx, ok := ownerByKey[edgeKey(e)]; ok {
+				projectedBySource[idx] = true
+			}
+		}
+		if idx, ok := ownerByKey[edgeKey(e)]; ok {
+			survived[idx] = true
+		}
+	}
+	if tool == "get_callers" && callerSeed != "" {
+		pruneOriginsForNodes(&merged, origins)
+	}
+
+	// Recompute visible totals from the surviving union. Compatible pre-cap
+	// floors (truncated sources that still contribute rows) are preserved;
+	// a weak-only peer hidden by confirmed rows contributes no floor.
+	totalEdgesFloor := eligibleEdges
+	totalNodesFloor := len(merged.Nodes)
+	for i := range pages {
+		p := &pages[i]
+		if survived[i] {
+			if p.truncated {
+				totalEdgesFloor = max(totalEdgesFloor, p.totalEdges)
+				totalNodesFloor = max(totalNodesFloor, p.totalNodes)
+			}
+		} else if !hadAnySourceEdges {
+			totalNodesFloor = max(totalNodesFloor, p.totalNodes)
+		}
+	}
+	if !hadAnySourceEdges {
+		for i := range pages {
+			totalEdgesFloor = max(totalEdgesFloor, pages[i].totalEdges)
+		}
+	}
+	merged.TotalEdges = max(totalEdgesFloor, len(merged.Edges))
+	merged.TotalNodes = max(totalNodesFloor, len(merged.Nodes))
+	merged.Truncated = anySourceTruncated
+	merged.LowerBound = merged.LowerBound || anySourceTruncated
+
+	// Warnings and caveats are derived from the surviving set. A tier_filtered
+	// marker is kept across sources and merged with any new explicit-emptiness
+	// marker FilterByMinTier produced on the union.
+	merged.TierFiltered = mergeTierFiltered(sourceTierFiltered, merged.TierFiltered)
+	if len(merged.Edges) > 0 {
+		weak := graph.WeakUsageEvidenceOnly(merged.Edges)
+		if tool == "get_callers" && callerSeed != "" {
+			// Caller weakness is judged on the seed's direct incoming edges,
+			// not on a strong edge two hops away.
+			direct := make([]*graph.Edge, 0, len(merged.Edges))
+			for _, e := range merged.Edges {
+				if e != nil && e.To == callerSeed {
+					direct = append(direct, e)
+				}
+			}
+			weak = len(direct) > 0 && graph.WeakUsageEvidenceOnly(direct)
+		}
+		if weak {
+			merged.Caveat = graph.CaveatForWeakUsageEvidence()
+		} else {
+			merged.Caveat = nil
+		}
+	} else {
+		resolvedClassified := false
+		for _, sc := range caveats {
+			if sc.resolved {
+				resolvedClassified = true
+			}
+		}
+		merged.Caveat = nil
+		for _, sc := range caveats {
+			if graph.ZeroEdgeClassDescribesOwnGraphOnly(sc.caveat.Class) && !sc.resolved && resolvedClassified {
+				continue
+			}
+			if merged.TierFiltered != nil && graph.ZeroEdgeClassRefutedByTierFilter(sc.caveat.Class) {
+				continue
+			}
+			if merged.Caveat == nil || graph.ZeroEdgeClassConservatism(sc.caveat.Class) > graph.ZeroEdgeClassConservatism(merged.Caveat.Class) {
+				merged.Caveat = sc.caveat
+			}
+		}
+	}
+
+	// Suppression counters are maximum observed source counts, never sums:
+	// hidden identities are not transmitted, so overlapping and disjoint peer
+	// evidence cannot be reconciled. Old peers may only send
+	// text_matched_suppressed, which floors total hidden evidence too. Mark
+	// the merged counts as a lower bound whenever more than one source
+	// contributed possible hidden/candidate identities.
+	hiddenCountSources := 0
+	if newHidden > 0 {
+		hiddenCountSources++
+	}
+	for i := range pages {
+		if pages[i].heuristic > 0 {
+			hiddenCountSources++
+		}
+	}
+	candidateCountSources := 0
+	for i := range pages {
+		if pages[i].nameOnly > 0 || projectedBySource[i] {
+			candidateCountSources++
+		}
+	}
+	merged.CountsLowerBound = hiddenCountSources > 1 || candidateCountSources > 1
+	heuristicFloor := max(peerHeuristicFloor, newHidden)
+	textFloor := max(peerTextFloor, newTextHidden)
+	merged.HeuristicSuppressed = heuristicFloor
+	merged.TextMatchedSuppressed = textFloor
+	merged.NameOnlyCandidates = max(peerNameOnlyFloor, projectedRows)
+	if suppressionCaveatSeen {
+		if heuristicFloor > 0 {
+			merged.SuppressionCaveat = query.SuppressionCaveatMessage(heuristicFloor)
+		} else {
+			for i := range pages {
+				if pages[i].sg.SuppressionCaveat != "" {
+					merged.SuppressionCaveat = pages[i].sg.SuppressionCaveat
+					break
+				}
+			}
+		}
+	}
+
+	// Summary is a rollup over the surviving selected set, floored only by
+	// compatible whole-set summaries. A weak-only peer's n_refs is not a
+	// floor for confirmed rows.
+	hasSummary := false
+	for i := range pages {
+		if pages[i].summary != nil {
+			hasSummary = true
+			break
+		}
+	}
+	if hasSummary {
+		nodeByID := make(mapNodeGetter, len(merged.Nodes))
+		for _, n := range merged.Nodes {
+			if n != nil {
+				nodeByID[n.ID] = n
+			}
+		}
+		summary := query.UsageSummaryOf(&merged, nodeByID)
+		compatibleSummary := false
+		for i := range pages {
+			src := pages[i].summary
+			if src == nil || (!survived[i] && hadAnySourceEdges) {
+				continue
+			}
+			compatibleSummary = true
+			if summary == nil {
+				summary = &query.UsageSummary{}
+			}
+			summary.NRefs = max(summary.NRefs, src.NRefs)
+			summary.NFiles = max(summary.NFiles, src.NFiles)
+			summary.NTestRefs = max(summary.NTestRefs, src.NTestRefs)
+		}
+		if summary == nil && compatibleSummary {
+			summary = &query.UsageSummary{}
+		}
+		merged.UsageSummary = summary
+	}
+
+	limit := 50
+	if args.Limit != nil {
+		limit = *args.Limit
+	}
+	if tool == "find_usages" {
+		if len(merged.Edges) > 1 {
+			query.SortEdgesForPage(merged.Edges)
+		}
+		if limit > 0 && len(merged.Edges) > limit {
+			merged.Edges = merged.Edges[:limit]
+			merged.Truncated = true
+			pruneUsageSubGraphNodes(&merged, args.ID, origins)
+		}
+	} else if limit > 0 && len(merged.Nodes) > limit {
+		keep := make(map[string]bool, limit)
+		merged.Nodes = merged.Nodes[:limit]
+		for _, n := range merged.Nodes {
+			if n != nil {
+				keep[n.ID] = true
+			}
+		}
+		keptEdges := merged.Edges[:0]
+		for _, e := range merged.Edges {
+			if e != nil && keep[e.From] && keep[e.To] {
+				keptEdges = append(keptEdges, e)
+			}
+		}
+		merged.Edges = keptEdges
+		merged.Truncated = true
+		pruneOriginsForNodes(&merged, origins)
+	}
+	out, err := json.Marshal(merged)
+	if err != nil {
+		return local, origins
+	}
+	return out, origins
 }
 
 // mergeSubGraph merges query.SubGraph responses: nodes deduped by string
@@ -735,6 +1615,9 @@ func mergeGroupedUsages(body, local []byte, remotes []remoteResult) ([]byte, map
 // exact deduplicated total unknowable — the merged totals are an
 // explicit floor (lower_bound) in that case.
 func mergeSubGraph(tool string, body, local []byte, remotes []remoteResult) ([]byte, map[string]string) {
+	if tool == "find_usages" || tool == "get_callers" {
+		return mergeUsageSubGraph(tool, body, local, remotes)
+	}
 	origins := map[string]string{}
 	// A JSON body outside the flat nodes/edges contract (a grouped
 	// variant this dispatch does not yet route) must pass through
