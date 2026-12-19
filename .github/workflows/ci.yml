@@ -396,6 +396,11 @@ jobs:
     if: always()
     needs: [plan, test, smoke, build-native, lint, build-linux-static, build-onnx, benchmark, parser-stress]
     runs-on: ubuntu-24.04
+    # actions: read lets the gate list this run's jobs, to tell a macOS row
+    # GitHub never gave a runner from one that ran and failed.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Skip a label that does not change CI
         if: ${{ !((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full') }}
@@ -411,4 +416,5 @@ jobs:
         if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:macos' || github.event.label.name == 'ci:full'
         env:
           CI_NEEDS: ${{ toJSON(needs) }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: go run ./scripts/ci-result

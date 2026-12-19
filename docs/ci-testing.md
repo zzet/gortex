@@ -359,6 +359,16 @@ scope and expected job outcomes. It rejects missing or contradictory decisions,
 failed, cancelled, or unexpectedly skipped work. It does not replace separate security
 checks or change administrative rulesets.
 
+One exception: when a `test` or `build-native` macOS row never ran because
+GitHub could not give it a runner, the gate does not count it as a failure.
+GitHub reports these rows as "The job was not acquired by Runner of type
+hosted" during macOS capacity shortages. The gate lists the run's jobs and
+accepts the need only when every row that did not succeed is a macOS row that
+was cancelled with no runner and no steps. It then prints a warning naming
+those rows. A macOS row that started and then failed or was cancelled still
+fails the gate, as does a row on any other OS or any other job. If the job list
+cannot be read, the gate stays strict.
+
 ## Validation and expected scope
 
 The gate and its workflow-policy tests live in the standalone Go tool
