@@ -36,25 +36,13 @@ permissions:
 env:
   CGO_CFLAGS: -O2 -g -fno-strict-aliasing
   CGO_CXXFLAGS: -O2 -g -fno-strict-aliasing
+  # PRs (including forks) and manual runs can restore, never publish.
+  CI_CACHE_WRITE: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule') }}
 
 # Keep Linux compiler/header behavior stable while forest/perl v1.9.9
 # still declares bsearch, which collides with the C23 glibc macro (#1114).
 # Upstream tree-sitter-perl PR220 fixes the name; forest has no fixed release yet.
 jobs:
-  parser-stress:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-
-      - name: Stress parser with release cgo flags
-        run: go test -race -count=50 -timeout=50m ./internal/parser/...
-
   plan:
     # Label gate: on a label event, only ci:macos and ci:full do work. The
     # product jobs need the plan, so they skip with it.
@@ -70,13 +58,36 @@ jobs:
       macos: ${{ steps.select.outputs.macos }}
       scope: ${{ steps.select.outputs.scope }}
       reason_json: ${{ steps.select.outputs.reason_json }}
+      benchmark: ${{ steps.select.outputs.benchmark }}
+      benchmark_reason: ${{ steps.select.outputs.benchmark_reason }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      # setup-go saves on a miss. Use separate restore and save steps instead.
+      - &setup-go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
+      - &locate-go-cache
+        name: Locate the Go build and module caches
+        id: gocache
+        shell: bash
+        run: |
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+          echo "go=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
+      # Keep the small planner cache off the product builds' key.
+      - name: Restore the planner cache
+        id: restore-go-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &go-cache-paths |
+            ${{ steps.gocache.outputs.build }}
+            ${{ steps.gocache.outputs.mod }}
+          key: go-plan-${{ runner.os }}-${{ runner.arch }}-${{ steps.gocache.outputs.go }}-${{ hashFiles('go.mod', 'go.sum') }}
       - name: Test selection and runner fixtures
         run: go test -count=1 ./internal/citest
       - name: Test workflow policy through the production gate
@@ -91,6 +102,13 @@ jobs:
         with:
           name: test-selection
           path: test-selection.json
+      - &save-go-cache
+        name: Save the Go cache
+        if: success() && env.CI_CACHE_WRITE == 'true' && steps.restore-go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *go-cache-paths
+          key: ${{ steps.restore-go-cache.outputs.cache-primary-key }}
 
   test:
     needs: plan
@@ -107,28 +125,14 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          # The test build cache is restored and saved below instead: one entry
-          # per OS, refreshed daily from main by the largest test build, never
-          # saved by a pull request.
-          cache: false
-      - name: Locate the Go build and module caches
-        id: gocache
-        shell: bash
-        run: |
-          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-          echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
-          echo "go=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
-      - name: Restore the test build cache
+      - *setup-go
+      - *locate-go-cache
+      - &restore-test-cache
+        name: Restore the test build cache
         id: restore-test-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ${{ steps.gocache.outputs.build }}
-            ${{ steps.gocache.outputs.mod }}
+          path: *go-cache-paths
           key: go-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.gocache.outputs.go }}-${{ hashFiles('go.sum') }}-${{ steps.gocache.outputs.day }}
           restore-keys: |
             go-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.gocache.outputs.go }}-${{ hashFiles('go.sum') }}-
@@ -165,13 +169,10 @@ jobs:
       - name: Save the test build cache
         if: >-
           !cancelled() && steps.test.outcome != 'skipped' && steps.restore-test-cache.outputs.cache-hit != 'true' &&
-          github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule') &&
-          matrix.partition == 'mcp'
+          env.CI_CACHE_WRITE == 'true' && matrix.partition == 'mcp'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ${{ steps.gocache.outputs.build }}
-            ${{ steps.gocache.outputs.mod }}
+          path: *go-cache-paths
           key: go-test-${{ runner.os }}-${{ runner.arch }}-${{ steps.gocache.outputs.go }}-${{ hashFiles('go.sum') }}-${{ steps.gocache.outputs.day }}
       - name: Upload test logs
         if: failure() || cancelled()
@@ -180,6 +181,18 @@ jobs:
           name: test-logs-${{ matrix.os }}-${{ strategy.job-index }}
           path: ${{ runner.temp }}/gt/*/logs/
           retention-days: 7
+
+  parser-stress:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *setup-go
+      - *locate-go-cache
+      - *restore-test-cache
+      - name: Stress parser with release cgo flags
+        run: go test -race -count=50 -timeout=50m ./internal/parser/...
 
   build-native:
     # Standard CI builds Windows and macOS even when macOS tests are omitted.
@@ -192,10 +205,19 @@ jobs:
         os: [macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - *setup-go
+      - *locate-go-cache
+      # One product cache per platform, not one per build tag. The native
+      # builds populate Windows and macOS; the static build populates Linux.
+      - &restore-build-cache
+        name: Restore the product build cache
+        id: restore-go-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          go-version-file: go.mod
+          path: *go-cache-paths
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ steps.gocache.outputs.go }}-${{ hashFiles('go.mod', 'go.sum') }}
       - run: go build -o gortex ./cmd/gortex/
+      - *save-go-cache
 
   smoke:
     needs: plan
@@ -204,9 +226,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
+      - *setup-go
+      - *locate-go-cache
+      - *restore-test-cache
       # Runtime handler/transport wiring is not fully described by imports.
       # These existing integration tests supplement complete selected packages.
       - name: Runtime integration smoke with race detection
@@ -233,9 +255,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
+      - *setup-go
+      - *locate-go-cache
+      - *restore-build-cache
 
       - name: Build with the release link flags
         env:
@@ -268,6 +290,7 @@ jobs:
             docker run --rm -v "$PWD/gortex-static:/gortex:ro" "$img" /gortex version
             docker run --rm -v "$PWD/gortex-static:/gortex:ro" "$img" /gortex daemon status || true
           done
+      - *save-go-cache
 
   lint:
     needs: plan
@@ -278,9 +301,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
+      - *setup-go
+      - *locate-go-cache
+      - *restore-build-cache
 
       - name: Cgo aliasing flags
         run: sh scripts/check-cgo-flags.sh
@@ -303,6 +326,8 @@ jobs:
         with:
           version: v2.14.0
           args: --timeout=15m
+          # Let PRs restore the lint cache without saving a PR-scoped entry on a miss.
+          skip-save-cache: ${{ env.CI_CACHE_WRITE != 'true' || job.status != 'success' }}
 
       # goreleaser used to run `go mod tidy` as a release before-hook, which
       # meant an untidy go.mod was silently rewritten inside the release
@@ -326,9 +351,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
+      - *setup-go
+      - *locate-go-cache
+      - *restore-build-cache
 
       # No ONNX Runtime install: yalue/onnxruntime_go ships the C headers and
       # loads libonnxruntime with dlopen at run time, so the build needs no
@@ -359,16 +384,16 @@ jobs:
   benchmark:
     needs: plan
     runs-on: ubuntu-24.04
-    if: github.event_name == 'pull_request' && needs.plan.outputs.scope != 'docs-only' && needs.plan.outputs.scope != 'bench-only'
+    if: github.event_name == 'pull_request' && needs.plan.outputs.benchmark == 'run'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
+      - *setup-go
+      - *locate-go-cache
+      - *restore-build-cache
 
       - name: Run benchmarks
-        run: go test -run '^$' -bench=. -benchmem -count=1 -benchtime=1x -timeout=20m ./internal/parser/languages/ ./internal/query/ ./internal/graph/
+        run: go run ./scripts/ci-test --benchmark
 
   ci-result:
     # A label unrelated to CI starts a run in which every other job skips.

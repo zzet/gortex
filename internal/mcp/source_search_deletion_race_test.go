@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,8 +13,12 @@ import (
 )
 
 func TestSourceSearchSnapshotRetriesWrappedDeletion(t *testing.T) {
-	for _, disappearOnRead := range []int{1, 2} {
-		t.Run(fmt.Sprintf("read_%d", disappearOnRead), func(t *testing.T) {
+	for _, mutateOnVerify := range []bool{false, true} {
+		name := "provisional_read"
+		if mutateOnVerify {
+			name = "verification_read"
+		}
+		t.Run(name, func(t *testing.T) {
 			stack := newViewStack(t)
 			dir := filepath.Join(stack.worktreeRoot, "retry")
 			require.NoError(t, os.MkdirAll(dir, 0755))
@@ -26,35 +29,41 @@ func TestSourceSearchSnapshotRetriesWrappedDeletion(t *testing.T) {
 			require.NoError(t, os.WriteFile(deleted, []byte("package retry\nfunc DeletedNeedle() {}\n"), 0644))
 			view := &requestView{sourceScope: "declarations", sourceRepoPrefix: "repo", viewRoot: stack.worktreeRoot}
 			ctx := withRequestView(t.Context(), view)
-			reads, survivorReads := 0, 0
-			var missing error
-			read := func(path string, maxBytes int64) ([]byte, physicalReadEvidence, error) {
-				if path == survivor {
-					survivorReads++
-				}
-				if path == deleted {
-					reads++
-					if reads == disappearOnRead {
-						// The initial Stat or the second inventory has already
-						// admitted this path. Delete before the real reader's Lstat.
+			mutated := false
+			provisionalSurvivorReads, verifySurvivorReads := 0, 0
+			hook := func(stage sourceSearchStage, target string) error {
+				switch stage {
+				case sourceSearchStageBeforeProvisionalRead:
+					if target == "retry/a.go" {
+						provisionalSurvivorReads++
+					}
+					if !mutateOnVerify && !mutated && target == "retry/z.go" {
+						mutated = true
+						require.NoError(t, os.WriteFile(survivor, after, 0644))
+						require.NoError(t, os.Remove(deleted))
+					}
+				case sourceSearchStageBeforeVerifyRead:
+					if target == "retry/a.go" {
+						verifySurvivorReads++
+					}
+					if mutateOnVerify && !mutated && target == "retry/z.go" {
+						mutated = true
 						require.NoError(t, os.WriteFile(survivor, after, 0644))
 						require.NoError(t, os.Remove(deleted))
 					}
 				}
-				content, evidence, err := readPhysicalFileEvidenceBounded(path, maxBytes)
-				if path == deleted && reads == disappearOnRead {
-					missing = err
-				}
-				return content, evidence, err
+				return nil
 			}
-			corpus, err := stack.srv.sourceSearchSnapshotWithReader(ctx, view, []string{"retry"}, ResolvedScope{}, read)
+			ctx = withSourceSearchHook(ctx, hook)
+			corpus, err := stack.srv.sourceSearchSnapshot(ctx, view, []string{"retry"}, ResolvedScope{})
 			require.NoError(t, err)
-			require.ErrorIs(t, missing, os.ErrNotExist)
-			require.False(t, os.IsNotExist(missing), "the real reader wraps the PathError")
 			require.Len(t, corpus.files, 1)
 			require.Equal(t, "retry/a.go", corpus.files[0].path)
 			require.Equal(t, after, corpus.files[0].content, "retry must resample earlier files, not omit only the disappeared path")
-			require.GreaterOrEqual(t, survivorReads, 3)
+			require.True(t, corpus.files[0].verified)
+			require.Equal(t, 2, provisionalSurvivorReads, "one provisional read per attempt")
+			require.GreaterOrEqual(t, verifySurvivorReads, 1)
+			require.True(t, mutated)
 			var req mcplib.CallToolRequest
 			req.Params.Arguments = map[string]any{"query": "Needle", "path": "retry"}
 			res, err := stack.srv.handleSourceSearchSymbols(ctx, req, view, "Needle", fieldQuery{}, ResolvedScope{})
@@ -83,25 +92,29 @@ func TestSourceSearchSnapshotDoesNotRetryOtherReadFailures(t *testing.T) {
 				require.NoError(t, os.Remove(probe))
 			}
 			view := &requestView{sourceScope: "declarations", viewRoot: root}
-			reads := 0
-			read := func(abs string, maxBytes int64) ([]byte, physicalReadEvidence, error) {
-				reads++
+			calls := 0
+			hook := func(stage sourceSearchStage, target string) error {
+				if stage != sourceSearchStageBeforeProvisionalRead || target != "target.go" {
+					return nil
+				}
+				calls++
 				switch failure {
 				case "permission":
-					return nil, physicalReadEvidence{}, fmt.Errorf("physical read: %w", &os.PathError{Op: "open", Path: abs, Err: os.ErrPermission})
+					return fmt.Errorf("physical read: %w", &os.PathError{Op: "open", Path: path, Err: os.ErrPermission})
 				case "nonregular":
-					require.NoError(t, os.Remove(abs))
-					require.NoError(t, os.Mkdir(abs, 0755))
+					require.NoError(t, os.Remove(path))
+					require.NoError(t, os.Mkdir(path, 0755))
 				case "escape":
-					require.NoError(t, os.Remove(abs))
-					require.NoError(t, os.Symlink(outside, abs))
+					require.NoError(t, os.Remove(path))
+					require.NoError(t, os.Symlink(outside, path))
 				}
-				return readPhysicalFileEvidenceBounded(abs, maxBytes)
+				return nil
 			}
-			files, err := srv.sourceSearchSnapshotWithReader(withRequestView(t.Context(), view), view, []string{"target.go"}, ResolvedScope{}, read)
+			ctx := withSourceSearchHook(withRequestView(t.Context(), view), hook)
+			files, err := srv.sourceSearchSnapshot(ctx, view, []string{"target.go"}, ResolvedScope{})
 			require.Error(t, err)
 			require.Nil(t, files)
-			require.Equal(t, 1, reads, "non-ENOENT and confinement failures must not become retry success")
+			require.Equal(t, 1, calls, "non-ENOENT and confinement failures must not become retry success")
 			require.NotErrorIs(t, err, errSourceSnapshotMoved)
 			if failure == "permission" {
 				require.ErrorIs(t, err, os.ErrPermission)
@@ -115,13 +128,16 @@ func TestSourceSearchSnapshotDeletionRetriesKeepOriginalDeadline(t *testing.T) {
 		srv, root := setupTestServer(t)
 		deadline := time.Now().Add(-time.Second)
 		view := &requestView{sourceScope: "declarations", viewRoot: root, freshness: &requestFreshnessOutcome{deadline: deadline}}
-		read := func(string, int64) ([]byte, physicalReadEvidence, error) {
-			t.Fatal("expired original budget was replaced before a physical read")
-			return nil, physicalReadEvidence{}, nil
-		}
-		files, err := srv.sourceSearchSnapshotWithReader(withRequestView(t.Context(), view), view, nil, ResolvedScope{}, read)
+		calls := 0
+		ctx := withRequestView(t.Context(), view)
+		ctx = withSourceSearchHook(ctx, func(sourceSearchStage, string) error {
+			calls++
+			return nil
+		})
+		files, err := srv.sourceSearchSnapshot(ctx, view, nil, ResolvedScope{})
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Nil(t, files)
+		require.Zero(t, calls, "expired original budget was replaced before a physical read")
 		require.Equal(t, deadline, view.freshness.deadline)
 	})
 	t.Run("canceled_deletion_retry", func(t *testing.T) {
@@ -133,16 +149,16 @@ func TestSourceSearchSnapshotDeletionRetriesKeepOriginalDeadline(t *testing.T) {
 		ctx, cancel := context.WithCancel(withRequestView(t.Context(), view))
 		defer cancel()
 		reads := 0
-		read := func(abs string, maxBytes int64) ([]byte, physicalReadEvidence, error) {
+		ctx = withSourceSearchHook(ctx, func(stage sourceSearchStage, target string) error {
+			if stage != sourceSearchStageBeforeProvisionalRead || target != "target.go" {
+				return nil
+			}
 			reads++
-			require.NoError(t, os.Remove(abs))
-			bytes, evidence, err := readPhysicalFileEvidenceBounded(abs, maxBytes)
-			require.True(t, errors.Is(err, os.ErrNotExist))
-			require.NoError(t, os.WriteFile(abs, content, 0644))
+			require.NoError(t, os.Remove(path))
 			cancel()
-			return bytes, evidence, err
-		}
-		files, err := srv.sourceSearchSnapshotWithReader(ctx, view, []string{"target.go"}, ResolvedScope{}, read)
+			return &os.PathError{Op: "open", Path: path, Err: os.ErrNotExist}
+		})
+		files, err := srv.sourceSearchSnapshot(ctx, view, []string{"target.go"}, ResolvedScope{})
 		require.ErrorIs(t, err, context.Canceled, "wrapped deletion must reach the cancelable resample wait")
 		require.Nil(t, files)
 		require.Equal(t, 1, reads)

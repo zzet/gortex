@@ -89,17 +89,17 @@ func TestLookupCoordinationDeadlineBoundsOnlyTheWait(t *testing.T) {
 			t.Cleanup(unblock)
 			ctx := WithCoordinationDeadline(t.Context(), time.Now().Add(50*time.Millisecond))
 			started := time.Now()
-			_, _, _, hit, truncated := LookupContext(ctx, g, ids[2])
+			_, _, _, hit, status := LookupContext(ctx, g, ids[2])
 			if elapsed := time.Since(started); elapsed >= lookupTimeout/2 {
 				t.Fatalf("held %s kept the lookup %v, past its coordination deadline", held, elapsed)
 			}
-			if hit || !truncated {
-				t.Fatalf("a lookup cut short at %s must be a bounded miss: hit=%v truncated=%v", held, hit, truncated)
+			if hit || !status.Truncated {
+				t.Fatalf("a lookup cut short at %s must be a bounded miss: hit=%v status=%+v", held, hit, status)
 			}
 			unblock()
-			d1, _, _, hit, truncated := LookupContext(ctx, g, ids[2])
-			if !hit || truncated || len(d1) != 1 {
-				t.Fatalf("a free %s refused a lookup past its coordination deadline: hit=%v truncated=%v d1=%v", held, hit, truncated, d1)
+			d1, _, _, hit, status := LookupContext(ctx, g, ids[2])
+			if !hit || status.Incomplete() || len(d1) != 1 {
+				t.Fatalf("a free %s refused a lookup past its coordination deadline: hit=%v status=%+v d1=%v", held, hit, status, d1)
 			}
 		})
 	}
@@ -112,9 +112,9 @@ func TestLookupCoordinationWaitReportsDetachedMutexAsNotAttempted(t *testing.T) 
 	defer mu.Unlock()
 	var events []CoordinationWait
 	ctx := WithCoordinationWaitObserver(t.Context(), func(wait CoordinationWait) { events = append(events, wait) })
-	_, _, _, hit, truncated := LookupContext(ctx, store, seedA)
-	if !hit || truncated {
-		t.Fatalf("detached lookup hit=%v truncated=%v", hit, truncated)
+	_, _, _, hit, status := LookupContext(ctx, store, seedA)
+	if !hit || status.Incomplete() {
+		t.Fatalf("detached lookup hit=%v status=%+v", hit, status)
 	}
 	found := false
 	for _, wait := range events {

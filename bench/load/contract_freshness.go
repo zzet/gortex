@@ -378,14 +378,19 @@ func validateContractFreshnessReport(r Report) error {
 		if phase.Name != contractFreshnessScenario || plan == nil || len(report.Observations) > plan.Edits {
 			return errors.New("contract witness report does not match its plan")
 		}
+		observed := make(map[string]int)
+		for _, observation := range report.Observations {
+			observed[observation.Outcome]++
+		}
 		total := 0
-		for _, count := range report.Outcomes {
-			if count < 0 {
-				return errors.New("negative contract witness outcome count")
+		for outcome, count := range report.Outcomes {
+			if count != observed[outcome] {
+				return fmt.Errorf("contract witness outcome %q reports %d edits, observed %d", outcome, count, observed[outcome])
 			}
 			total += count
 		}
-		if total != len(report.Observations) || r.Complete && report.Outcomes["fresh"] != plan.Edits {
+		fresh := observed["fresh"]
+		if total != len(report.Observations) || r.Complete && fresh != plan.Edits {
 			return errors.New("contract witness outcomes disagree with its observations")
 		}
 		for _, d := range []Distribution{report.Acknowledged, report.Fresh, report.FreshAfterAck, report.FreshRead} {
@@ -393,7 +398,7 @@ func validateContractFreshnessReport(r Report) error {
 				return err
 			}
 		}
-		if report.Fresh.Count != report.Outcomes["fresh"] {
+		if report.Fresh.Count != fresh || report.FreshAfterAck.Count != fresh || report.FreshRead.Count != fresh {
 			return errors.New("contract freshness distribution disagrees with its fresh outcomes")
 		}
 	}

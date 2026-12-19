@@ -53,8 +53,8 @@ func (d pendingHookDispatcher) Dispatch(ctx context.Context, session *daemon.Ses
 // publish. Both briefing hook entry points (the Stop enrich hook and the
 // apply_patch PostToolUse enrich hook) reach the daemon over its socket during
 // that same held interval. Each must return within the half-second hook budget with a
-// pending relations briefing: either the labelled partial that names the file,
-// or the bounded advisory when detect_changes did not answer in time.
+// pending relations briefing. The daemon can return the changed files,
+// name only the tree by answer_deadline, or miss the hook budget.
 func TestPendingWatchedEditReachesBothHookBriefings(t *testing.T) {
 	selectedProjectionRegistry(t)
 	home := t.TempDir()
@@ -160,12 +160,22 @@ func TestPendingWatchedEditReachesBothHookBriefings(t *testing.T) {
 		}
 		require.NoError(t, json.Unmarshal(raw, &reply), "%s", raw)
 		require.Equal(t, sample.event, reply.Output.Event)
-		if strings.Contains(reply.Output.Context, "relations: pending (detect_changes did not answer within 300ms)") {
-			t.Logf("%s hook returned the bounded pending advisory in %v", sample.event, elapsed)
-		} else {
-			require.Contains(t, reply.Output.Context, "relations: pending (1 files)")
-			require.Contains(t, reply.Output.Context, "main.go")
-			t.Logf("%s hook returned the labelled pending partial in %v", sample.event, elapsed)
+		briefing := reply.Output.Context
+		require.Contains(t, briefing, "symbol-level diagnostics are skipped")
+		switch {
+		case strings.Contains(briefing, "relations: pending (detect_changes did not answer within 300ms)"):
+			require.NotContains(t, briefing, "Changed files:")
+		case strings.Contains(briefing, "relations: pending (detect_changes answered within 300ms before listing the changed files)"):
+			// files_pending names the tree, not the diff. Only Stop has a
+			// session write to attribute before the file list is available.
+			if sample.event == "Stop" {
+				require.Contains(t, briefing, "- `main.go`")
+			} else {
+				require.NotContains(t, briefing, "Changed files:")
+			}
+		default:
+			require.Contains(t, briefing, "relations: pending (1 files)")
+			require.Contains(t, briefing, "main.go")
 		}
 	}
 

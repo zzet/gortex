@@ -28,10 +28,11 @@ func checkPlanOutputs(outputs map[string]string, event string) error {
 		}
 	}
 	var m citest.Manifest
-	m.Mode, m.Scope = outputs["mode"], outputs["scope"]
+	m.Event, m.Mode, m.Scope = event, outputs["mode"], outputs["scope"]
+	m.Benchmark = citest.BenchmarkPlan{Action: outputs["benchmark"], Reason: outputs["benchmark_reason"]}
 	m.Deep, m.EmptyOK = outputs["deep"] == "true", outputs["empty_ok"] == "true"
 	m.MacOS.Selected = outputs["macos"] == "true"
-	if len(outputs) != 8 || (m.Mode != "full" && m.Mode != "affected") || json.Unmarshal([]byte(outputs["reason_json"]), &m.Reason) != nil {
+	if len(outputs) != 10 || (m.Mode != "full" && m.Mode != "affected") || json.Unmarshal([]byte(outputs["reason_json"]), &m.Reason) != nil {
 		return fmt.Errorf("planning outputs are missing or invalid")
 	}
 	if event != "pull_request" && !m.MacOS.Selected {
@@ -58,6 +59,9 @@ func checkPlanOutputs(outputs map[string]string, event string) error {
 	}
 	if !m.ValidJobScope() {
 		return fmt.Errorf("invalid test selection scope")
+	}
+	if !m.ValidBenchmark() {
+		return fmt.Errorf("invalid microbenchmark decision")
 	}
 	return nil
 }
@@ -156,13 +160,11 @@ func checkCIResult(needs map[string]ciNeed, event string, jobs listJobs, notice 
 		for _, name := range []string{"smoke", "build-native", "build-linux-static", "build-onnx"} {
 			expected[name] = "skipped"
 		}
-	} else {
-		if outputs["mode"] == "full" {
-			expected["smoke"] = "skipped"
-		}
-		if event == "pull_request" {
-			expected["benchmark"] = "success"
-		}
+	} else if outputs["mode"] == "full" {
+		expected["smoke"] = "skipped"
+	}
+	if outputs["benchmark"] == "run" {
+		expected["benchmark"] = "success"
 	}
 	if event == "workflow_dispatch" {
 		expected["parser-stress"] = "success"
