@@ -144,7 +144,11 @@ func TestChangeFileDetectWorktreeDeadline(t *testing.T) {
 		args := worktreeViewArgs()
 		args["operation"] = "detect"
 		args["target"] = map[string]any{"file": file}
-		args["options"] = map[string]any{"repo": "repo", "answer_deadline": time.Now().Add(budget).Format(time.RFC3339Nano)}
+		repo := "repo"
+		if filepath.Dir(file) == "wt" {
+			repo = "wt"
+		}
+		args["options"] = map[string]any{"repo": repo, "answer_deadline": time.Now().Add(budget).Format(time.RFC3339Nano)}
 		args["output"] = map[string]any{"format": "json"}
 		res, err := stack.callWithView(t, stack.repoRoot, "change", args, func(ctx context.Context) (*mcp.CallToolResult, error) {
 			return stack.srv.handleFacade(ctx, "change", makeReq("change", args))
@@ -152,7 +156,7 @@ func TestChangeFileDetectWorktreeDeadline(t *testing.T) {
 		require.NoError(t, err)
 		return res
 	}
-	for _, path := range []string{"repo/edit.go", "edit.go", edit} {
+	for _, path := range []string{"repo/edit.go", "edit.go", "wt/edit.go", edit} {
 		res := call(path, 10*time.Second)
 		require.False(t, res.IsError, toolResultText(res))
 		p := decodeFileOpsResult(t, res)
@@ -163,7 +167,7 @@ func TestChangeFileDetectWorktreeDeadline(t *testing.T) {
 	require.True(t, call("other/other.go", time.Second).IsError)
 	require.True(t, call(filepath.Join(stack.repoRoot, "edit.go"), time.Second).IsError)
 	require.NoError(t, stack.store.Catalog().DeleteCheckoutRoute(t.Context(), viewTestWorktree))
-	p := decodeFileOpsResult(t, call("repo/edit.go", 10*time.Second))
+	p := decodeFileOpsResult(t, call("wt/edit.go", 10*time.Second))
 	require.Equal(t, []any{"edit.go"}, p["changed_files"])
 	require.Equal(t, "pending", p["graph_status"])
 	require.Empty(t, p["changed_symbols"])

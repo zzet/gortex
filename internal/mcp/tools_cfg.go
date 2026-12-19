@@ -90,9 +90,9 @@ func (s *Server) handleGetCFG(ctx context.Context, req mcp.CallToolRequest) (*mc
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}
-	preID := s.graphRelID(ctx, s.resolveSymbolID(ctx, rawID))
+	preID, diskFile := s.projectionTarget(ctx, rawID)
 	ctx = context.WithValue(ctx, indexedSymbolSourceTargetKey{}, preID)
-	if _, diskFile, _, _, ok := parsePhysicalSymbolID(preID); ok && diskFile != "ext" {
+	if diskFile != "" {
 		ctx, err = s.ensureProjected(ctx, []string{diskFile})
 		if err != nil {
 			return s.metadataReadError(ctx, req, err), nil

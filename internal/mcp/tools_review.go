@@ -350,10 +350,19 @@ func cleanRepoRelPath(p string) string {
 func (s *Server) resolveFocusFiles(ctx context.Context, req mcp.CallToolRequest, repoPrefix string) map[string]bool {
 	focus := map[string]bool{}
 	add := func(p string) {
-		if p = strings.TrimSpace(p); p != "" {
-			if p = cleanRepoRelPath(reviewRepoRelPath(s.graphRelPath(ctx, p), repoPrefix)); p != "" && p != "." {
-				focus[p] = true
-			}
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		// Git paths are relative to the diff target, which need not be
+		// the checkout selected for graph reads.
+		if view := requestViewPathRoot(ctx); view.serves(repoPrefix) {
+			p = s.graphRelPath(ctx, p)
+		} else if filepath.IsAbs(p) {
+			p = s.repoRelative(p)
+		}
+		if p = cleanRepoRelPath(reviewRepoRelPath(p, repoPrefix)); p != "" && p != "." {
+			focus[p] = true
 		}
 	}
 	for _, p := range strings.Split(req.GetString("focus_files", ""), ",") {

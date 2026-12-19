@@ -917,14 +917,14 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 			return linkedSymbolSourcePending(), nil
 		}
 	} else {
-		var err error
-		id, err = s.symbolIDArg(ctx, req)
+		rawID, err := req.RequireString("id")
 		if err != nil {
 			return mcp.NewToolResultError("id is required"), nil
 		}
-		id = s.graphRelID(ctx, id)
+		var diskFile string
+		id, diskFile = s.projectionTarget(ctx, rawID)
 		ctx = context.WithValue(ctx, indexedSymbolSourceTargetKey{}, id)
-		if _, diskFile, _, _, ok := parsePhysicalSymbolID(id); ok && diskFile != "ext" {
+		if diskFile != "" {
 			ctx, err = s.ensureProjected(ctx, []string{diskFile})
 			if err != nil {
 				if errors.Is(err, errProjectedSourceMoved) {
@@ -1320,8 +1320,9 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 	var files []string
 	seenFiles := make(map[string]bool, len(ids))
 	for i, id := range ids {
-		ids[i] = s.graphRelID(ctx, s.resolveSymbolID(ctx, id))
-		if _, diskFile, _, _, ok := parsePhysicalSymbolID(ids[i]); ok && diskFile != "ext" && !seenFiles[diskFile] {
+		var diskFile string
+		ids[i], diskFile = s.projectionTarget(ctx, id)
+		if diskFile != "" && !seenFiles[diskFile] {
 			seenFiles[diskFile] = true
 			files = append(files, diskFile)
 		}
@@ -2153,12 +2154,13 @@ func (s *Server) entryPointIsForeignRepo(ctx context.Context, entryPoint, ownRep
 	if node := s.engineFor(ctx).GetSymbol(s.resolveSymbolID(ctx, entryPoint)); node != nil {
 		return node.RepoPrefix != "" && node.RepoPrefix != ownRepo
 	}
+	if s.multiIndexer == nil {
+		return false
+	}
 	p := matchedRepoPrefix(s.multiIndexer, filepath.ToSlash(s.graphRelPath(ctx, entryPoint)))
 	return p != "" && p != ownRepo
 }
 
-// extractPrefix returns the common prefix of a camelCase/PascalCase name.
-// e.g. "handleGetSymbol" -> "handle", "TestNewServer" -> "Test"
 func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest) (toolResult *mcp.CallToolResult, retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -2189,7 +2191,7 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 
 	// Scope candidate retrieval itself: filtering the global search head after
 	// its limit both reads unrelated repositories and can hide the local match.
-	allowed, explicitRepoFilter, filterErr := s.resolveRepoFilter(ctx, req)
+	allowed, explicitRepoFilter, filterErr := s.resolveRepoFilter(ctx, requestWithInlineScopeClauses(req, taskFQ))
 	if filterErr != nil {
 		return mcp.NewToolResultError(filterErr.Error()), nil
 	}
@@ -2205,7 +2207,7 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 		allowed = narrowed
 	}
 	pathFilter := normalizePathPrefixes(pf.paths)
-	activeRepos := scopedRepoPrefixes(s.repoPrefixesSnapshot(), allowed)
+	activeRepos := scopedRepoPrefixes(pf.tracked, allowed)
 	searchScope := query.QueryOptions{RepoAllow: allowed}
 	applySearchPathFilter(&searchScope, pathFilter, activeRepos)
 	// Seed count defaults adaptively to repo size — req.GetInt can't
@@ -2282,7 +2284,11 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 		}
 	}
 
-	// 3. If entry point given, resolve it and prioritize.
+	// Explicit entries and feedback bypass retrieval, not its scope.
+	inScope := func(n *graph.Node) bool {
+		return n != nil && repoNarrowAdmits(allowed, n.RepoPrefix) && s.nodeInSessionScope(ctx, n) &&
+			(len(pathFilter) == 0 || nodeMatchesPathFilter(n, pathFilter, activeRepos))
+	}
 	var entryNode *graph.Node
 	if !disjoint && entryPoint != "" {
 		// Try as symbol ID first.
@@ -2302,7 +2308,9 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 				}
 			}
 		}
-		if entryNode != nil && !seen[entryNode.ID] {
+		if !inScope(entryNode) {
+			entryNode = nil
+		} else if !seen[entryNode.ID] {
 			relevantSymbols = append([]*graph.Node{entryNode}, relevantSymbols...)
 			seen[entryNode.ID] = true
 		}
@@ -2332,7 +2340,7 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 				continue
 			}
 			missedNode := s.readerFor(ctx).GetNode(missedID)
-			if missedNode == nil {
+			if !inScope(missedNode) {
 				continue
 			}
 			nameLower := strings.ToLower(missedNode.Name)

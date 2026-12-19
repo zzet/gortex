@@ -149,7 +149,7 @@ func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string
 		switch {
 		case filepath.IsAbs(file) && view.root != "":
 			if err = refuseUnrootedNetworkPath([]string{view.root}, true, file); err == nil {
-				if rel, ok := relativeWithinRoot(view.root, file); ok {
+				if rel, ok := relativeWithinRoot(view.root, file); ok && view.contains(file) {
 					file = analysis.GraphKey(view.repoPrefix, rel, analysis.RepoRelativePath)
 				} else {
 					err = fmt.Errorf("target.file is outside the selected working tree")

@@ -124,7 +124,7 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 		return s.respondScopedJSONOrTOON(ctx, req, map[string]any{"query": query, "glob": glob, "files": []fileHit{}, "count": 0, "truncated": false}, resolved)
 	}
 	pathFilter := normalizePathPrefixes(pf.paths)
-	activeRepos := scopedRepoPrefixes(s.repoPrefixesSnapshot(), resolved.RepoAllow)
+	activeRepos := scopedRepoPrefixes(pf.tracked, resolved.RepoAllow)
 	scopeOpts := querypkg.QueryOptions{
 		WorkspaceID: resolved.WorkspaceID,
 		ProjectID:   resolved.ProjectID,

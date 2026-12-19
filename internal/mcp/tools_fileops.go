@@ -105,6 +105,11 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 			return "", "", errViewHasNoWorkingCopy
 		}
 		abs := filepath.Clean(rawPath)
+		if pathguard.IsNetworkOrDevicePath(abs) {
+			if err := refuseUnrootedNetworkPath(s.guardRepoRoots(ctx), true, abs); err != nil {
+				return "", "", err
+			}
+		}
 		return abs, s.repoRelativeForRequest(ctx, abs), nil
 	}
 
@@ -121,20 +126,20 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 	}
 
 	if s.multiIndexer != nil {
-		prefixes := s.multiIndexer.RepoPrefixes()
 		slashRaw := filepath.ToSlash(rawPath)
-		prefix := matchedRepoPrefix(filePathRepoScope{s.multiIndexer, prefixes}, slashRaw)
+		prefix := matchedRepoPrefix(s.multiIndexer, slashRaw)
 		if prefix == "" {
-			inferredPrefixes := prefixes
+			// Infer bare paths only within the session's workspace.
+			var inferredRepos multiRepoLookup = s.multiIndexer
 			if allowed, bound := s.sessionWorkspaceRepoSet(ctx); bound {
-				inferredPrefixes = make([]string, 0, len(allowed))
-				for _, candidate := range prefixes {
+				prefixes := make([]string, 0, len(allowed))
+				for _, candidate := range s.multiIndexer.RepoPrefixes() {
 					if allowed[candidate] {
-						inferredPrefixes = append(inferredPrefixes, candidate)
+						prefixes = append(prefixes, candidate)
 					}
 				}
+				inferredRepos = filePathRepoScope{s.multiIndexer, prefixes}
 			}
-			inferredRepos := filePathRepoScope{s.multiIndexer, inferredPrefixes}
 			if soleRepo, root, ok := soleTrackedRepo(inferredRepos); ok {
 				abs := filepath.Clean(filepath.Join(root, rawPath))
 				if !pathContainedIn(abs, root) {
@@ -155,10 +160,10 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 				return abs, rel, nil
 			} else if matches > 1 {
 				return "", "", fmt.Errorf("%w: path %q names a file in multiple tracked repos; prefix it with one of: %s/",
-					errPathUnresolved, rawPath, strings.Join(inferredPrefixes, "/, "))
+					errPathUnresolved, rawPath, strings.Join(inferredRepos.RepoPrefixes(), "/, "))
 			}
 			return "", "", fmt.Errorf("%w: path %q does not start with a known repo prefix; expected one of: %s/, or an absolute path",
-				errPathUnresolved, rawPath, strings.Join(inferredPrefixes, "/, "))
+				errPathUnresolved, rawPath, strings.Join(inferredRepos.RepoPrefixes(), "/, "))
 		}
 		root, ok := s.multiIndexer.RepoRoot(prefix)
 		if !ok {
@@ -462,11 +467,20 @@ func refuseUnrootedNetworkPath(roots []string, known bool, absPath string) error
 // root set is resolved once instead of once per path.
 func (s *Server) symlinkGuardForRequest(ctx context.Context) func(absPath string) error {
 	roots, known := s.guardRepoRootSet(ctx)
+	view := requestViewPathRoot(ctx)
+	var realRoot string
+	if view.root != "" {
+		realRoot = guardRealPath(view.root)
+	}
 	return func(absPath string) error {
 		if err := refuseUnrootedNetworkPath(roots, known, absPath); err != nil {
 			return err
 		}
-		return s.guardResolvedPathWithinRoots(ctx, roots, known, absPath, guardRealPath(absPath))
+		real := guardRealPath(absPath)
+		if realRoot != "" && pathContainedIn(absPath, view.root) && !pathContainedIn(real, realRoot) {
+			return fmt.Errorf("%w: %q is outside the selected checkout %q", errPathEscape, absPath, view.root)
+		}
+		return s.guardResolvedPathWithinRoots(ctx, roots, known, absPath, real)
 	}
 }
 

@@ -717,8 +717,36 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	var perRepoPathPrefixes map[string][]string
 	var repoPrefixes []string
 	if s.multiIndexer != nil && len(pathFilter) > 0 {
-		repoPrefixes = scopedRepoPrefixes(s.multiIndexer.RepoPrefixes(), resolved.RepoAllow)
+		repoPrefixes = pf.tracked
+		if repoPrefixes == nil {
+			repoPrefixes = s.multiIndexer.RepoPrefixes()
+		} else {
+			repoPrefixes = scopedRepoPrefixes(repoPrefixes, resolved.RepoAllow)
+		}
 		sharedPathPrefixes, perRepoPathPrefixes = splitPathFilterForRepos(pathFilter, repoPrefixes)
+	}
+	// The checkout searcher owns its repository. Only explicitly named
+	// siblings may also be searched through the canonical searchers.
+	view := requestViewFromContext(ctx)
+	searchView := view.routed()
+	var siblings map[string]bool
+	if searchView && view.kind == requestViewKindWorktree && !viewReadsCommittedTree(view) && s.multiIndexer != nil {
+		own := viewRepoPrefix(view)
+		if own != "" && len(resolved.RepoAllow) != 0 && !resolved.RepoAllow[own] {
+			searchView = false
+		} else if pf.hasForeign && len(perRepoPathPrefixes) > 0 {
+			searchView = len(sharedPathPrefixes) > 0 || len(perRepoPathPrefixes[own]) > 0
+			if searchView {
+				for prefix := range perRepoPathPrefixes {
+					if prefix != own {
+						if siblings == nil {
+							siblings = make(map[string]bool)
+						}
+						siblings[prefix] = true
+					}
+				}
+			}
+		}
 	}
 	// search runs the trigram search with the searcher limit n. It is a
 	// closure so a search whose redaction filter dropped rows can be re-run
@@ -726,7 +754,6 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	search := func(n int) ([]trigram.Match, *mcp.CallToolResult) {
 		var matches []trigram.Match
 		var err error
-		foreignOnlyPath := pf.hasForeign && s.multiIndexer != nil && len(sharedPathPrefixes) == 0 && len(perRepoPathPrefixes) > 0
 		if len(pendingFiles) > 0 {
 			if s.multiIndexer != nil {
 				if useRegexp {
@@ -742,15 +769,23 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 			if err != nil {
 				return nil, mcp.NewToolResultError("search_text: " + err.Error())
 			}
-		} else if view := requestViewFromContext(ctx); view.routed() && !(view.kind == requestViewKindWorktree && !viewReadsCommittedTree(view) && foreignOnlyPath && len(perRepoPathPrefixes[viewRepoPrefix(view)]) == 0) {
-			// A request reading through a view answers out of that view's own
-			// working copy, or not at all. The canonical searchers below are built
-			// over a different tree.
+		} else if searchView {
 			viewMatches, refusal := s.searchTextInView(ctx, view, query, useRegexp, n)
 			if refusal != nil {
 				return nil, refusal
 			}
-			matches = viewMatches
+			if len(siblings) == 0 {
+				return viewMatches, nil
+			}
+			if useRegexp {
+				matches, err = s.multiIndexer.GrepRegexpForReposPaths(query, siblings, sharedPathPrefixes, perRepoPathPrefixes, n)
+				if err != nil {
+					return nil, mcp.NewToolResultError("search_text: " + err.Error())
+				}
+			} else {
+				matches = s.multiIndexer.GrepTextForReposPaths(query, siblings, sharedPathPrefixes, perRepoPathPrefixes, n)
+			}
+			matches = append(viewMatches, matches...)
 		} else if useRegexp {
 			if scopedMultiGrep {
 				matches, err = s.multiIndexer.GrepRegexpForReposPaths(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, n)

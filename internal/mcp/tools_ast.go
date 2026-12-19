@@ -165,9 +165,9 @@ func (s *Server) buildASTTargets(ctx context.Context, language, pathPrefix strin
 	// Repo / language / path filters compose AND, so they stay Go-
 	// side — they can't be projected onto the bucket index without
 	// duplicating the predicate set across both call sites.
-	// Base read on purpose: these nodes only supply absolute paths, and the
-	// engine re-parses each file from disk anyway.
-	for n := range s.graph.NodesByKind(graph.KindFile) {
+	// Enumerate the selected view so worktree additions and deletions
+	// agree with the checkout whose files the engine will parse.
+	for n := range s.readerFor(ctx).NodesByKind(graph.KindFile) {
 		if n == nil {
 			continue
 		}

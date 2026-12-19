@@ -354,7 +354,10 @@ func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *grap
 	if owner == nil {
 		return nil, "", nil
 	}
-	return nil, s.pendingPathReceipt(lockCtx, &graph.Node{ID: id, FilePath: graphPath, RepoPrefix: owner.RepoPrefix()}, absPath), nil
+	// The pending declaration has no graph row yet. Its owner supplies the
+	// real workspace, which need not have the same name as the repository.
+	target := physicalScopeNode(physicalSymbolTarget{canonicalID: id, graphPath: graphPath, owner: owner})
+	return nil, s.pendingPathReceipt(lockCtx, target, absPath), nil
 }
 
 // pendingReferenceTarget resolves the target of a refactor that also needs

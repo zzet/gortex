@@ -330,22 +330,21 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 			case edit.OldSource == edit.NewSource:
 				plan.err = "old_source and new_source are identical"
 			default:
-				symbolID := s.resolveSymbolID(ctx, edit.SymbolID)
-				plan.node = s.engineFor(ctx).GetSymbol(symbolID)
+				plan.edit.SymbolID, plan.node = s.lookupSymbolID(ctx, edit.SymbolID)
 				if plan.node == nil {
 					var waitErr error
-					plan.node, plan.pendingReceipt, waitErr = s.pendingSymbolTarget(ctx, symbolID)
+					plan.node, plan.pendingReceipt, waitErr = s.pendingSymbolTarget(ctx, plan.edit.SymbolID)
 					if waitErr != nil {
 						plan.err = mutationLockError("edit", waitErr)
 						break
 					}
 					if plan.pendingReceipt != "" {
-						plan.err = batchSymbolPendingMessage(s.graphRelID(ctx, symbolID))
+						plan.err = batchSymbolPendingMessage(plan.edit.SymbolID)
 						break
 					}
 				}
 				if plan.node == nil {
-					plan.err = "symbol not found: " + edit.SymbolID
+					plan.err = "symbol not found: " + plan.edit.SymbolID
 					break
 				}
 				plan.edit.SymbolID = plan.node.ID

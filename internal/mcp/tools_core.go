@@ -1820,12 +1820,12 @@ func reindexedReceiptPath(paths []string, root string, result *indexer.IndexResu
 }
 
 func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	rawID, err := req.RequireString("id")
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}
-	id = s.graphRelID(ctx, id)
-	if _, diskFile, _, _, ok := parsePhysicalSymbolID(id); ok && diskFile != "ext" {
+	id, diskFile := s.projectionTarget(ctx, rawID)
+	if diskFile != "" {
 		ctx, err = s.ensureProjected(ctx, []string{diskFile})
 		if err != nil {
 			if errors.Is(err, errProjectedSourceMoved) {
@@ -1916,7 +1916,7 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 		if short != nil || serr != nil {
 			return short, serr
 		}
-		return s.handleSourceSearchSymbols(ctx, req, view, pf.fq.Text, pf.fq, resolved, pf.paths)
+		return s.handleSourceSearchSymbols(ctx, req, view, pf.fq.Text, pf, resolved)
 	}
 	limit := req.GetInt("limit", 20)
 	offset, cursorTag := decodeTaggedCursor(req.GetString("cursor", ""))
@@ -1995,7 +1995,7 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	if offset == 0 && !isCompact(req) && !s.isGCX(ctx, req) && !s.isTOON(ctx, req) {
 		scope.SymbolSearchStats = &query.SymbolSearchStats{}
 	}
-	activeRepos := scopedRepoPrefixes(s.repoPrefixesSnapshot(), resolved.RepoAllow)
+	activeRepos := scopedRepoPrefixes(pf.tracked, resolved.RepoAllow)
 	if prefixes := normalizePathPrefixes(pathFilter); len(prefixes) > 0 {
 		scope.SymbolSearchStats = &query.SymbolSearchStats{}
 		applySearchPathFilter(&scope, prefixes, activeRepos)

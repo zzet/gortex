@@ -12,6 +12,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/pathguard"
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
@@ -25,11 +26,8 @@ import (
 // checkout the index was built from: a different branch, and different bytes,
 // from the one the request is reading through.
 //
-// The fix is one step at the end of resolution rather than a second resolver:
-// the anchoring rules (repo prefixes, containment, sole-repo inference) are
-// unchanged, and the checkout they land in is chosen last. That keeps a request
-// with no view byte-identical to what it was, and makes "which checkout" a
-// property of the request instead of a property of each call site.
+// Only a live routed checkout translates worktree aliases. Without one,
+// the ordinary repository anchoring and ambiguity rules still apply.
 
 // viewPathRoot is the working copy a request reads through, plus the repository
 // it serves. The zero value is what every request that is not routed to a
@@ -45,7 +43,10 @@ type viewPathRoot struct {
 // serves bytes through refViewFiles, which replaces path resolution rather than
 // re-rooting it. Viewless checkout-control scopes fall back to Checkout.RootPath.
 func requestViewPathRoot(ctx context.Context) viewPathRoot {
-	if view := requestViewFromContext(ctx); view != nil && view.viewRoot != "" {
+	if view := requestViewFromContext(ctx); view != nil {
+		if view.viewRoot == "" {
+			return viewPathRoot{}
+		}
 		return viewPathRoot{root: view.viewRoot, repoPrefix: viewRepoPrefix(view), explicit: !view.selectedAutomatically && (view.kind == "" || view.kind == requestViewKindWorktree)}
 	}
 	if c := checkoutControlFromContext(ctx); c != nil && c.CheckoutScoped && c.Checkout.RootPath != "" {
@@ -69,7 +70,7 @@ func (v viewPathRoot) serves(repoPrefix string) bool {
 // roots like /tmp -> /private/tmp and symlinks beneath the checkout that point
 // outside v.root).
 func (v viewPathRoot) contains(abs string) bool {
-	if v.root == "" || abs == "" {
+	if v.root == "" || abs == "" || pathguard.NetworkPathOutsideRoots(abs, []string{v.root}) {
 		return false
 	}
 	realRoot := resolveNearestExistingAncestor(v.root)
@@ -144,8 +145,14 @@ func (v viewPathRoot) worktreePrefixCandidates(cwd, primaryRoot string) (cands [
 		return cands
 	}
 	raw := [3]string{"", "", filepath.Base(filepath.Clean(v.root))}
-	raw[0], _ = relativeWithinRoot(cwd, v.root)
-	if rel, ok := relativeWithinRoot(primaryRoot, v.root); ok && v.repoPrefix != "" {
+	// These are lexical spellings, not containment checks. Resolving
+	// symlinks for unrelated roots would probe disk on every bare path.
+	if cwd != "" {
+		if rel, err := filepath.Rel(cwd, v.root); err == nil && filepath.IsLocal(rel) {
+			raw[0] = rel
+		}
+	}
+	if rel, err := filepath.Rel(primaryRoot, v.root); primaryRoot != "" && v.repoPrefix != "" && err == nil && rel != "." && filepath.IsLocal(rel) {
 		raw[1] = v.repoPrefix + "/" + rel
 	}
 	n := 0
@@ -230,7 +237,10 @@ func (s *Server) classifyViewPath(ctx context.Context, view viewPathRoot, raw st
 
 func classifyViewPath(prefixes []string, view viewPathRoot, cwd, primaryRoot, raw string, allowExact, statGuard bool) classifiedViewPath {
 	if trimmed := strings.TrimSpace(raw); filepath.IsAbs(trimmed) {
-		if rel, ok := relativeWithinRoot(view.root, trimmed); view.contains(trimmed) && (ok || allowExact) {
+		if !view.contains(trimmed) {
+			return classifiedViewPath{kind: viewPathEscaped}
+		}
+		if rel, ok := relativeWithinRoot(view.root, trimmed); ok || allowExact {
 			return classifiedViewPath{kind: viewPathWorktreeRelative, repoPrefix: view.repoPrefix, rel: filepath.ToSlash(rel)}
 		}
 		return classifiedViewPath{kind: viewPathEscaped}
@@ -256,7 +266,10 @@ func classifyViewPath(prefixes []string, view viewPathRoot, cwd, primaryRoot, ra
 				continue
 			}
 			if statGuard {
-				if _, err := os.Stat(filepath.Join(view.root, filepath.FromSlash(cand))); !errors.Is(err, os.ErrNotExist) {
+				// A real top-level entry wins even for new files below a
+				// nested alias. Do not follow a dangling link and mistake it for absence.
+				first, _, _ := strings.Cut(cand, "/")
+				if _, err := os.Lstat(filepath.Join(view.root, first)); !errors.Is(err, os.ErrNotExist) {
 					continue
 				}
 			}
@@ -317,6 +330,9 @@ func (s *Server) selectorMatchesViewRoot(ctx context.Context, view viewPathRoot,
 		return false
 	}
 	if filepath.IsAbs(selector) {
+		if pathguard.NetworkPathOutsideRoots(selector, []string{view.root}) {
+			return false
+		}
 		return (allowAbsSubpath && view.contains(selector)) ||
 			(!allowAbsSubpath && pathkey.EqualPaths(canonicalWorktreeSelectorRoot(selector), canonicalWorktreeSelectorRoot(view.root)))
 	}
@@ -328,6 +344,11 @@ func (s *Server) guardViewPathConfinement(ctx context.Context, absPath string) e
 	view := requestViewPathRoot(ctx)
 	if view.root == "" || requestReadsCommittedTree(ctx) || view.contains(absPath) {
 		return nil
+	}
+	if pathguard.IsNetworkOrDevicePath(absPath) {
+		if err := refuseUnrootedNetworkPath(s.guardRepoRoots(ctx), true, absPath); err != nil {
+			return err
+		}
 	}
 	pr := s.primaryRootForView(view)
 	if view.explicit || pathContainedIn(filepath.Clean(absPath), filepath.Clean(view.root)) ||
@@ -342,15 +363,19 @@ func (s *Server) normalizeGraphPathPrefix(ctx context.Context, raw string) strin
 	if raw == "" || view.root == "" || requestReadsCommittedTree(ctx) {
 		return raw
 	}
-	if c := s.classifyViewPath(ctx, view, raw, true); c.kind == viewPathWorktreeRelative || c.kind == viewPathTrackedOwn || c.kind == viewPathTrackedForeign {
-		if gp := joinRepoPrefix(c.repoPrefix, c.rel); gp != "" {
-			if (strings.HasSuffix(raw, "/") || strings.HasSuffix(raw, "\\")) && !strings.HasSuffix(gp, "/") {
-				return gp + "/"
-			}
-			return gp
-		}
+	c := s.classifyViewPath(ctx, view, raw, true)
+	if c.kind == viewPathEscaped {
+		return raw
 	}
-	return raw
+	if c.kind == viewPathBare {
+		c.repoPrefix = view.repoPrefix
+	}
+	gp := joinRepoPrefix(c.repoPrefix, c.rel)
+	// Graph consumers use string prefixes: "repo" also matches "repo-tools".
+	if gp != "" && (c.rel == "" || strings.HasSuffix(raw, "/") || strings.HasSuffix(raw, "\\")) && !strings.HasSuffix(gp, "/") {
+		return gp + "/"
+	}
+	return gp
 }
 
 // errViewHasNoWorkingCopy is what node and graph path resolution answers a

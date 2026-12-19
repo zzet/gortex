@@ -95,35 +95,56 @@ func (s *Server) symbolDisambiguationResult(ctx context.Context, req mcp.CallToo
 // Safe for any id: a non-symbol id (memory/note/overlay) never matches a
 // node, so it is returned unchanged.
 func (s *Server) resolveSymbolID(ctx context.Context, id string) string {
-	reader := s.readerFor(ctx)
-	if id == "" || reader == nil || reader.GetNode(id) != nil {
-		return id
-	}
-	// The cwd rung needs the multi-repo index to map a directory to a repo
-	// prefix; the graphRelID rung below does not. Returning early on a nil
-	// multiIndexer skipped both, which cost a server built without
-	// MultiRepoOptions (cmd/gortex eval_recall.go, eval_server.go) the
-	// path anchoring graphRelID exists to provide: an absolute-path id
-	// never matches a stored (repo-relative) one, and the tool answered
-	// "symbol not found" for an indexed symbol.
-	if s.multiIndexer != nil {
-		prefix := ""
-		if view := requestViewPathRoot(ctx); view.root != "" && !requestReadsCommittedTree(ctx) {
-			prefix = view.repoPrefix
-		} else if cwd := SessionCWDFromContext(ctx); cwd != "" {
-			prefix = s.cwdRepoPrefix(ctx, cwd)
-		}
-		if prefix != "" && reader.GetNode(prefix+"/"+id) != nil {
-			return prefix + "/" + id
-		}
-	}
-	// Fallback: anchor the id's file-path part against the repo that owns
-	// the file on disk, so a repo-relative id still resolves when the
-	// session cwd doesn't map to a tracked repo (e.g. a cross-repo edit).
-	if rel := s.graphRelID(ctx, id); rel != id && reader.GetNode(rel) != nil {
-		return rel
+	resolved, node := s.lookupSymbolID(ctx, id)
+	if node != nil {
+		return resolved
 	}
 	return id
+}
+
+// A projection may contain a new declaration missing from the reader. Keep
+// its canonical candidate on a miss, but never reinterpret an exact graph
+// identity (including synthetic nodes with no backing file) as a path.
+func (s *Server) projectionTarget(ctx context.Context, id string) (string, string) {
+	resolved, node := s.lookupSymbolID(ctx, id)
+	if node != nil {
+		if !graph.IsAuditableRepoSourceNode(node) {
+			return resolved, ""
+		}
+		file, _ := splitVirtualSymbolScope(node.FilePath)
+		return resolved, file
+	}
+	_, file, _, _, _ := parsePhysicalSymbolID(resolved)
+	if file == "ext" {
+		file = ""
+	}
+	return resolved, file
+}
+
+func (s *Server) lookupSymbolID(ctx context.Context, id string) (string, *graph.Node) {
+	reader := s.readerFor(ctx)
+	if id == "" || reader == nil {
+		return id, nil
+	}
+	if node := reader.GetNode(id); node != nil {
+		return id, node
+	}
+	// Only an unrouted bare ID needs CWD disambiguation. In a checkout
+	// the path resolver owns prefix precedence, including collisions.
+	if s.multiIndexer != nil && requestViewPathRoot(ctx).root == "" {
+		if cwd := SessionCWDFromContext(ctx); cwd != "" && matchedRepoPrefix(s.multiIndexer, id) == "" {
+			if prefix := s.cwdRepoPrefix(ctx, cwd); prefix != "" {
+				candidate := prefix + "/" + id
+				if node := reader.GetNode(candidate); node != nil {
+					return candidate, node
+				}
+			}
+		}
+	}
+	if rel := s.graphRelID(ctx, id); rel != id {
+		return rel, reader.GetNode(rel)
+	}
+	return id, nil
 }
 
 // graphRelID normalises the file-path part of a symbol id (path[#scope]::Name)

@@ -199,11 +199,12 @@ func applyPathFilter(nodes []*graph.Node, paths []string, trackedRepos ...string
 	return out
 }
 
+// scopedRepoPrefixes consumes a private RepoPrefixes snapshot.
 func scopedRepoPrefixes(tracked []string, allow map[string]bool) []string {
 	if len(tracked) == 0 || len(allow) == 0 {
 		return tracked
 	}
-	return slices.DeleteFunc(slices.Clone(tracked), func(rp string) bool { return !allow[rp] })
+	return slices.DeleteFunc(tracked, func(rp string) bool { return !allow[rp] })
 }
 
 func isRepoQualifiedPrefix(p string, repos []string) bool {
@@ -221,11 +222,14 @@ func applySearchPathFilter(scope *query.QueryOptions, prefixes, activeRepos []st
 }
 
 func nodeMatchesPathFilter(n *graph.Node, norm, trackedRepos []string) bool {
-	full, rel := strings.ReplaceAll(n.FilePath, "\\", "/"), repoRelativePath(n)
+	full := strings.ReplaceAll(n.FilePath, "\\", "/")
+	rel := full
+	if n.RepoPrefix != "" {
+		rel = strings.TrimPrefix(full, n.RepoPrefix+"/")
+	}
 	for _, pre := range norm {
 		target := rel
-		if (len(trackedRepos) > 0 && isRepoQualifiedPrefix(pre, trackedRepos)) ||
-			(len(trackedRepos) == 0 && n.RepoPrefix != "" && (pre == n.RepoPrefix || strings.HasPrefix(pre, n.RepoPrefix+"/"))) {
+		if isRepoQualifiedPrefix(pre, trackedRepos) {
 			target = full
 		}
 		if target == pre || strings.HasPrefix(target, pre+"/") {
@@ -315,6 +319,7 @@ func expandPathPrefixesWithRepos(norm, repoPrefixes []string) []string {
 
 type pathFilterResult struct {
 	paths      []string
+	tracked    []string
 	pinnedRepo string
 	hasForeign bool
 	fq         fieldQuery
@@ -340,7 +345,7 @@ func applyPinnedRepo(resolved *ResolvedScope, pinnedRepo string) bool {
 
 func (s *Server) resolvePathFilter(ctx context.Context, req mcp.CallToolRequest, fq fieldQuery) pathFilterResult {
 	var rawPaths []string
-	for _, p := range strings.Split(req.GetString("path", ""), ",") {
+	for p := range strings.SplitSeq(req.GetString("path", ""), ",") {
 		if p = strings.TrimSpace(p); p != "" {
 			rawPaths = append(rawPaths, p)
 		}
@@ -354,15 +359,17 @@ func (s *Server) resolvePathFilter(ctx context.Context, req mcp.CallToolRequest,
 			rawPaths = append(rawPaths, sc.Paths...)
 		}
 	}
+	view := requestViewPathRoot(ctx)
+	if view.root == "" || requestReadsCommittedTree(ctx) {
+		return pathFilterResult{paths: rawPaths, fq: fq}
+	}
 	if fq.Repo != "" && fq.Repo != "*" {
 		if p := s.resolveRepoPrefixForRequest(ctx, fq.Repo); p != "" {
 			fq.Repo = p
 		}
 	}
-	view := requestViewPathRoot(ctx)
-	if len(rawPaths) == 0 || view.root == "" || requestReadsCommittedTree(ctx) {
-		fq.Path = strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(fq.Path), "\\", "/"), "./")
-		return pathFilterResult{paths: rawPaths, fq: fq}
+	if len(rawPaths) == 0 {
+		return pathFilterResult{fq: fq}
 	}
 	prefixes, cwd, primaryRoot := s.repoPrefixesSnapshot(), SessionCWDFromContext(ctx), s.primaryRootForView(view)
 	actives := make([]bool, len(rawPaths))
@@ -396,7 +403,9 @@ func (s *Server) resolvePathFilter(ctx context.Context, req mcp.CallToolRequest,
 	}
 	out := rawPaths[:0]
 	for i, v := range rawPaths {
-		if !allActive && actives[i] && view.repoPrefix != "" {
+		// Preserve the distinction between an alias root and a literal
+		// directory with a tracked repository's name (wt/repo -> repo/repo).
+		if actives[i] && view.repoPrefix != "" && (!allActive || isRepoQualifiedPrefix(v, prefixes)) {
 			v = joinRepoPrefix(view.repoPrefix, v)
 		}
 		if v != "" {
@@ -407,7 +416,7 @@ func (s *Server) resolvePathFilter(ctx context.Context, req mcp.CallToolRequest,
 	if allActive {
 		pinned = view.repoPrefix
 	}
-	return pathFilterResult{paths: out, pinnedRepo: pinned, hasForeign: hasForeign, fq: fq}
+	return pathFilterResult{paths: out, tracked: prefixes, pinnedRepo: pinned, hasForeign: hasForeign, fq: fq}
 }
 
 // knownFlavorValues is the closed structural-flavor vocabulary that
