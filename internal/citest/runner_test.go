@@ -782,3 +782,17 @@ func TestRunnerIndexerFileShardsRunEachCompiledTestOnce(t *testing.T) {
 		t.Fatalf("shard binaries share a name: %v", binaries)
 	}
 }
+
+func TestSplitBatchedRunsSlowRestPackagesAsBatches(t *testing.T) {
+	const module = "example.com/m"
+	rest, batched := splitBatched([]string{module + "/a", module + "/internal/semantic/tstypes", module + "/internal/semantic/tstypes/sub", module + "/z"}, module)
+	if !slices.Equal(rest, []string{module + "/a", module + "/internal/semantic/tstypes/sub", module + "/z"}) {
+		t.Fatalf("rest = %v", rest)
+	}
+	if !slices.Equal(batched, []string{module + "/internal/semantic/tstypes"}) {
+		t.Fatalf("batched = %v", batched)
+	}
+	if rest, batched := splitBatched([]string{module + "/a"}, module); len(batched) != 0 || len(rest) != 1 {
+		t.Fatalf("no batched package expected: rest=%v batched=%v", rest, batched)
+	}
+}
