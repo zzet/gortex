@@ -136,6 +136,11 @@ func TestDaemonStatusReportsConfirmedUntrackDuringDrain(t *testing.T) {
 		t.Fatal("daemon untrack never reached a committed drain chunk")
 	}
 
+	// Startup can publish a fresh config snapshot while the drained
+	// repository is already withdrawn and its cleanup still owns progress.
+	require.Empty(t, f.state.configManager.Global().ReposSnapshot())
+	announceConfiguredRepos(f.state)
+
 	status, err := ctl.Status(ctx)
 	require.NoError(t, err)
 	require.Len(t, status.TrackedRepos, 1)
