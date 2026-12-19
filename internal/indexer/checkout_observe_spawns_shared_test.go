@@ -28,7 +28,8 @@ func installCountingGit(t testing.TB) *countingGit {
 	}
 	dir := t.TempDir()
 	log := filepath.Join(dir, "argv.log")
-	script := fmt.Sprintf("#!/bin/sh\nfor a in \"$@\"; do printf '%%s\\0' \"$a\"; done >> %q\nprintf '\\n' >> %q\nexec %q \"$@\"\n", log, log, real)
+	// Restore PATH so a Git wrapper searching for the real binary cannot re-enter the counter.
+	script := fmt.Sprintf("#!/bin/sh\nexport PATH=${PATH#*:}\nfor a in \"$@\"; do printf '%%s\\0' \"$a\"; done >> %q\nprintf '\\n' >> %q\nexec %q \"$@\"\n", log, log, real)
 	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
