@@ -7,6 +7,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/config"
@@ -33,6 +34,17 @@ func (s *coldCompletionOutcomeStore) SetRepoIndexState(state graph.RepoIndexStat
 	return s.Store.SetRepoIndexState(state)
 }
 
+// PublishRepoIndexState is the completion's publish on a store that keeps
+// work-outstanding records.
+func (s *coldCompletionOutcomeStore) PublishRepoIndexState(state graph.RepoIndexState, deferred []string) error {
+	if s.onPublish != nil {
+		if err := s.onPublish([]string{state.RepoPrefix}); err != nil {
+			return err
+		}
+	}
+	return s.Store.PublishRepoIndexState(state, deferred)
+}
+
 func TestFirstIndexCompletionReceiptRequiresPublication(t *testing.T) {
 	store, _ := newFirstIndexStore(t)
 	idx := newFirstIndexBulkIndexer(t, store, "repo")
@@ -47,6 +59,11 @@ func TestFirstIndexCompletionReceiptRequiresPublication(t *testing.T) {
 }
 
 func TestFirstIndexCompletionOutcomes(t *testing.T) {
+	// One publish attempt per repository: the publish retries are covered
+	// by the work-outstanding tests.
+	noRetries := []time.Duration{}
+	publishRetryBackoff.Store(&noRetries)
+	t.Cleanup(func() { publishRetryBackoff.Store(nil) })
 	for _, mode := range []string{"local_failure", "local_deadline", "caller_cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			store, _ := newFirstIndexStore(t)

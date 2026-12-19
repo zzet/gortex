@@ -4,7 +4,6 @@ package indexer
 
 import (
 	"context"
-	"database/sql"
 	"path/filepath"
 	"testing"
 
@@ -37,11 +36,7 @@ func TestFirstIndexDiskTargetResumeFTSFailure(t *testing.T) {
 			require.NoError(t, err)
 			prior := store.LoadFileMtimes("repo")
 			// Reproduce the killed store's graph+mtime/no-success/no-FTS boundary.
-			db, err := sql.Open("sqlite", store.Path())
-			require.NoError(t, err)
-			_, err = db.Exec("DELETE FROM repo_index_state WHERE repo_prefix='repo'")
-			require.NoError(t, err)
-			require.NoError(t, db.Close())
+			markInterruptedFirstIndex(t, store, "repo")
 			require.NoError(t, store.ResetSymbolFTS("repo"))
 			writeFile(t, filepath.Join(root, "b.go"), "package sample\nfunc B() {}\n")
 			ctx, cancel := context.WithCancel(t.Context())

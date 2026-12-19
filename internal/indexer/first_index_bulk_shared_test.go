@@ -18,6 +18,20 @@ import (
 	"github.com/zzet/gortex/internal/parser/languages"
 )
 
+// markInterruptedFirstIndex leaves store as a direct first index cut before
+// its publish does: no freshness row, and the first_index re-track record the
+// index wrote before its first destructive write.
+func markInterruptedFirstIndex(t *testing.T, store *store_sqlite.Store, prefix string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", store.Path()+"?_pragma=busy_timeout(5000)")
+	require.NoError(t, err)
+	_, err = db.Exec(`DELETE FROM repo_index_state WHERE repo_prefix = ?`, prefix)
+	require.NoError(t, db.Close())
+	require.NoError(t, err)
+	require.NoError(t, store.BeginRepoWork(graph.RepoWork{RepoPrefix: prefix, Kind: graph.RepoWorkRetrack,
+		Phase: graph.RetrackPhaseFirstIndex}))
+}
+
 // newFirstIndexStore opens a fresh on-disk store for the shadow route with a
 // read-only pool beside it for schema probes.
 func newFirstIndexStore(t *testing.T) (*store_sqlite.Store, *sql.DB) {

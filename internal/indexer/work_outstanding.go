@@ -29,9 +29,11 @@ import (
 // (markerRouteAtBoot).
 //
 // What the publish does not cover, and why that is safe. Several steps run
-// after it: the direct path's symbol FTS populate and the final mtime
-// replace, the failure ledger, the contract-journal acceptance, and the alias
-// digest stamped by indexCtxRaw's outermost defer. A kill there leaves no
+// after it: the final mtime replace, the failure ledger, the contract-journal
+// acceptance, and the alias digest stamped by indexCtxRaw's outermost defer.
+// (The direct path publishes only after its bulk window has sealed and its
+// symbol FTS is populated; a direct cold first index publishes at its cold
+// completion, first_index_recovery.go.) A kill there leaves no
 // record and a current freshness row. Symbol FTS keeps its own durable
 // pending sentinel, which the warm reconcile repairs, and a missing alias
 // digest routes the restart through the full-root incremental pass, so

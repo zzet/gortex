@@ -5,10 +5,7 @@ package indexer
 import (
 	"context"
 	"database/sql"
-	"os"
-	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/config"
@@ -19,12 +16,6 @@ import (
 	"github.com/zzet/gortex/internal/search"
 	"go.uber.org/zap"
 )
-
-func setRecoveryMtime(t *testing.T, path string, nanos int64) {
-	t.Helper()
-	stamp := time.Unix(0, nanos)
-	require.NoError(t, os.Chtimes(path, stamp, stamp))
-}
 
 type coldRecoveryCancelFinalFTS struct {
 	seen   int
@@ -41,7 +32,8 @@ func (r *coldRecoveryCancelFinalFTS) Report(stage string, done, _ int) {
 }
 
 func TestFirstIndexRecoveryFinalFailureLeavesNoState(t *testing.T) {
-	for _, mode := range []string{"state_write", "final_fts_cancel", "source_change", "superseded"} {
+	// Unproven retained inputs re-track instead (first_index_recovery_test.go).
+	for _, mode := range []string{"state_write", "final_fts_cancel", "superseded"} {
 		t.Run(mode, func(t *testing.T) {
 			store, _, root, prior := partialColdRecoveryFixture(t, false)
 			db, err := sql.Open("sqlite", store.Path())
@@ -70,13 +62,6 @@ func TestFirstIndexRecoveryFinalFailureLeavesNoState(t *testing.T) {
 					require.NoError(t, err)
 					require.NoError(t, next.Complete())
 				}})
-			}
-			if mode == "source_change" {
-				// A source changed without a matching accepted hash is not historical proof.
-				path := filepath.Join(root, "app.py")
-				writeFile(t, path, "def changed():\n    return 'changed'\n")
-				// Preserve the old mtime to exercise content identity rather than the census.
-				setRecoveryMtime(t, path, prior["app.py"])
 			}
 			_, err = mi.ReconcileRepoCtx(ctx, config.RepoEntry{Name: "repo", Path: root}, prior)
 			require.Error(t, err)

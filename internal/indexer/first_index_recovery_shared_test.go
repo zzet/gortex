@@ -3,8 +3,10 @@ package indexer
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/config"
@@ -77,4 +79,10 @@ func resumeColdRecoveryFixture(t *testing.T, store *store_sqlite.Store, root str
 	require.NoError(t, err)
 	require.True(t, found)
 	return mi
+}
+
+func setRecoveryMtime(t *testing.T, path string, nanos int64) {
+	t.Helper()
+	stamp := time.Unix(0, nanos)
+	require.NoError(t, os.Chtimes(path, stamp, stamp))
 }

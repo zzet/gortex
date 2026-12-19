@@ -49,18 +49,24 @@ func TestFirstIndexRecoveryGoConstantValidation(t *testing.T) {
 			if mode == "core_manifest" {
 				mi.SetContractCoreRuntime(ContractCoreRuntimeHooks{})
 			}
-			_, err = mi.ReconcileRepoCtx(t.Context(), config.RepoEntry{Name: "repo", Path: root}, prior)
+			result, err := mi.ReconcileRepoCtx(t.Context(), config.RepoEntry{Name: "repo", Path: root}, prior)
+			require.NoError(t, err)
 			complete := mode == "complete" || mode == "manifest" || mode == "core_manifest"
+			// Constant inputs the accepted source does not reproduce are not
+			// resumed: the repository is re-tracked from source.
+			require.Equal(t, !complete, result.FullRetrack)
 			if complete {
-				require.NoError(t, err)
+				require.Empty(t, counter.paths, "AST-only validation must not invoke the language extractor")
 			} else {
-				var refused *ColdRecoveryInputError
-				require.ErrorAs(t, err, &refused)
+				require.NotEmpty(t, counter.paths, "the re-track must extract from source")
+				values, err := graph.ConstantValuesByNodeIDsContext(t.Context(), store, []string{"repo/app.go::Queue"})
+				require.NoError(t, err)
+				require.Contains(t, values, "repo/app.go::Queue")
+				require.NotEqual(t, "wrong", values["repo/app.go::Queue"])
 			}
-			require.Empty(t, counter.paths, "AST-only validation must not invoke the language extractor")
 			_, found, stateErr := store.GetRepoIndexState("repo")
 			require.NoError(t, stateErr)
-			require.Equal(t, complete, found)
+			require.True(t, found)
 			if mode == "manifest" || mode == "core_manifest" {
 				current := store.LoadFileMtimes("repo")
 				require.Contains(t, current, "go.mod")

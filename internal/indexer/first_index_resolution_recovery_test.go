@@ -4,7 +4,6 @@ package indexer
 
 import (
 	"context"
-	"database/sql"
 	"path/filepath"
 	"testing"
 
@@ -31,11 +30,7 @@ func TestFirstIndexRecoveryChangedResolutionInputs(t *testing.T) {
 	require.NoError(t, err)
 	prior := first.FileMtimes("repo")
 	require.Equal(t, "repo/old/auth.ts::useRedirect", callTargetForName(t, store, "repo/pages/index.ts", "run"))
-	db, err := sql.Open("sqlite", store.Path())
-	require.NoError(t, err)
-	defer db.Close()
-	_, err = db.Exec("DELETE FROM repo_index_state WHERE repo_prefix='repo'")
-	require.NoError(t, err)
+	markInterruptedFirstIndex(t, store, "repo")
 	// The generated resolution input changes independently of the source census;
 	// a changed caller forces the interrupted scoped route, not a clean no-op.
 	bumpMtime(t, configPath, `{"compilerOptions":{"paths":{"~/*":["new/*"]}}}`)
