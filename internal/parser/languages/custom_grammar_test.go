@@ -29,9 +29,9 @@ func TestNormalizeGrammarExtensions(t *testing.T) {
 func TestRegisterCustomGrammars_SkipsInvalid(t *testing.T) {
 	reg := parser.NewRegistry()
 	RegisterCustomGrammars(reg, []config.GrammarSpec{
-		{Language: "", Library: "x.so", Extensions: []string{".x"}},        // no language
-		{Language: "x", Library: "", Extensions: []string{".x"}},           // no library
-		{Language: "x", Library: "x.so", Extensions: nil},                  // no extensions
+		{Language: "", Library: "x.so", Extensions: []string{".x"}}, // no language
+		{Language: "x", Library: "", Extensions: []string{".x"}},    // no library
+		{Language: "x", Library: "x.so", Extensions: nil},           // no extensions
 	}, nil)
 	// Nothing valid — registry stays empty.
 	assert.Empty(t, reg.SupportedLanguages())

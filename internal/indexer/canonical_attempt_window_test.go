@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -57,21 +59,6 @@ func TestCanonicalAttemptWindowFinishesAfterDoneAndCohortRelease(t *testing.T) {
 	require.Equal(t, *late.EditTimings().Window.PatchWallMS, fields["attempt_wall_ms"])
 	require.Equal(t, "accepted_physical_attempt_complete", fields["patch_lap_scope"])
 	require.Equal(t, "physical_attempt_before_receipt_validation", logs.FilterMessage("graph patch complete").All()[0].ContextMap()["patch_lap_scope"])
-}
-
-func attemptWindowFixture(t *testing.T) (*PublicationPhaseRecorder, *PublicationPhaseRecord, *PublicationStamps, time.Time) {
-	t.Helper()
-	origin := time.Now()
-	recorder := NewPublicationPhaseRecorder(1, 1)
-	record := recorder.Begin("", "original", PublicationSourceMCPEdit, origin)
-	require.True(t, record.bindCanonicalTicket(7, origin.Add(time.Millisecond)))
-	stamps := record.newCanonicalPatchStamps()
-	stamps.markAt(PublicationCycleStarted, origin.Add(3*time.Millisecond))
-	stamps.markAt(PublicationPatchExecutionStarted, origin.Add(4*time.Millisecond))
-	stamps.markAt(PublicationPatchExecutionFinished, origin.Add(5*time.Millisecond))
-	record.Absorb(stamps)
-	t.Cleanup(func() { runtime.KeepAlive(recorder) })
-	return recorder, record, stamps, origin
 }
 
 func TestCanonicalAttemptWindowRequiresMembershipExactWinnerAndOneShot(t *testing.T) {

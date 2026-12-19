@@ -1,12 +1,15 @@
 package hooks
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/gitstate"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // sessionScope is the caller identity a briefing builder needs in order to
@@ -206,6 +209,143 @@ func (st *sessionState) recordWrites(targets []string, subagent bool) (changed b
 	return changed
 }
 
+// hookRepoLookup shares local Git evidence within one hook event. Its entries
+// expire with the event so a later hook sees moved or removed worktrees.
+type hookRepoLookup struct {
+	repos         []daemon.TrackedRepoStatus
+	checkoutRoots map[string]string
+	checkouts     map[string]hookLinkedCheckout
+	families      map[string]daemon.TrackedRepoStatus
+}
+
+type hookLinkedCheckout struct {
+	root         string
+	commonDir    string
+	physicalPath string
+	candidate    bool
+}
+
+func newHookRepoLookup() *hookRepoLookup {
+	return &hookRepoLookup{repos: hookTrackedReposFn()}
+}
+
+func (lookup *hookRepoLookup) linkedCheckout(abs string) hookLinkedCheckout {
+	if checkout, ok := lookup.checkouts[abs]; ok {
+		return checkout
+	}
+	physicalPath := pathkey.CanonicalPath(abs)
+	dir := physicalPath
+	if info, err := os.Stat(physicalPath); os.IsNotExist(err) || (err == nil && !info.IsDir()) {
+		dir = filepath.Dir(physicalPath)
+	}
+	root, ok := lookup.checkoutRoots[dir]
+	if !ok {
+		root, _ = gitstate.CheckoutMarkerRoot(dir)
+		if lookup.checkoutRoots == nil {
+			lookup.checkoutRoots = make(map[string]string)
+		}
+		// Cache misses too so a Glob or Grep batch walks each directory once.
+		lookup.checkoutRoots[dir] = root
+	}
+	checkout, ok := lookup.checkouts[root]
+	if !ok && root != "" {
+		common, candidate := gitstate.ReadLinkedCheckoutMarker(root)
+		checkout = hookLinkedCheckout{root: root, commonDir: common, physicalPath: root, candidate: candidate}
+	}
+	if lookup.checkouts == nil {
+		lookup.checkouts = make(map[string]hookLinkedCheckout)
+	}
+	// Paths in the same checkout share its marker, even across
+	// directories in a single Grep or Glob result.
+	if root != "" {
+		lookup.checkouts[root] = checkout
+	}
+	checkout.physicalPath = physicalPath
+	lookup.checkouts[abs] = checkout
+	return checkout
+}
+
+// resolve returns both the tracked entry and the root for
+// relative file queries. An external checkout uses its own root for queries
+// so the daemon can select the view that holds the file.
+func (lookup *hookRepoLookup) resolve(abs string) (daemon.TrackedRepoStatus, string) {
+	if repo := configuredTrackedRepoForPath(abs, lookup.repos); repo.Path != "" {
+		return repo, repo.Path
+	}
+	if len(lookup.repos) == 0 || !filepath.IsAbs(abs) {
+		return daemon.TrackedRepoStatus{}, ""
+	}
+	checkout := lookup.linkedCheckout(abs)
+	if checkout.commonDir == "" {
+		return daemon.TrackedRepoStatus{}, ""
+	}
+	repo, ok := lookup.families[checkout.commonDir]
+	if !ok {
+		repo = trackedRepoForCommonDir(checkout.commonDir, lookup.repos)
+		if lookup.families == nil {
+			lookup.families = make(map[string]daemon.TrackedRepoStatus)
+		}
+		lookup.families[checkout.commonDir] = repo
+	}
+	if repo.Path == "" {
+		return repo, ""
+	}
+	return repo, checkout.root
+}
+
+func trackedRepoForCommonDir(common string, repos []daemon.TrackedRepoStatus) daemon.TrackedRepoStatus {
+	info, err := os.Stat(common)
+	if err != nil {
+		return daemon.TrackedRepoStatus{}
+	}
+	bare := gitstate.IsBareGitDir(common)
+	for _, repo := range repos {
+		if repo.Path == "" {
+			continue
+		}
+		if bare && sameCommonDir(repo.Path, common, info) {
+			return repo
+		}
+		// A configured directory inside a checkout only tracks that subtree.
+		// Inspect only that directory's marker, without a parent walk.
+		repoCommon := gitstate.CheckoutCommonDir(repo.Path)
+		if repoCommon == "" {
+			// A primary checkout can also have a .git symlink directly to
+			// the family's common directory. Compare the directory it names.
+			marker := filepath.Join(repo.Path, ".git")
+			if _, err := os.Readlink(marker); err != nil {
+				continue
+			}
+			repoCommon = marker
+		}
+		if sameCommonDir(repoCommon, common, info) {
+			return repo
+		}
+	}
+	return daemon.TrackedRepoStatus{}
+}
+
+func sameCommonDir(path, common string, commonInfo os.FileInfo) bool {
+	if path == "" {
+		return false
+	}
+	if path == common {
+		return true
+	}
+	info, err := os.Stat(path)
+	return err == nil && os.SameFile(info, commonInfo)
+}
+
+func configuredTrackedRepoForPath(abs string, repos []daemon.TrackedRepoStatus) daemon.TrackedRepoStatus {
+	var best daemon.TrackedRepoStatus
+	for _, repo := range repos {
+		if len(repo.Path) > len(best.Path) && (abs == repo.Path || strings.HasPrefix(abs, repo.Path+string(filepath.Separator))) {
+			best = repo
+		}
+	}
+	return best
+}
+
 // trackedRepoForPath returns the tracked repo containing abs, preferring the
 // longest matching root. Strictly containment-based: a path outside every
 // tracked repo matches nothing.
@@ -372,7 +512,11 @@ type attribution struct {
 	SubagentFiles []string
 	SharedFiles   []string
 	Unattributed  []string
-	Capped        bool
+	// OtherRepoFiles are the session's writes in tracked repos other than the
+	// diffed one, repo-prefixed. The diff does not cover those repos, so
+	// whether the files are still dirty is unknown.
+	OtherRepoFiles []string
+	Capped         bool
 }
 
 // addOwned appends file to OwnedFiles and, by who wrote it, to SubagentFiles
@@ -442,8 +586,14 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 		byMain[key] = byMain[key] || main
 		bySubagent[key] = bySubagent[key] || subagent
 	}
+	var otherRepoFiles []string
 	for _, raw := range st.WrittenPaths {
 		rel := repoRelativeForOwnership(raw, repoRoot)
+		if dirty[rel] == "" {
+			if f := otherRepoFile(raw, repoRoot); f != "" {
+				otherRepoFiles = append(otherRepoFiles, f)
+			}
+		}
 		if rel == "" {
 			continue
 		}
@@ -462,7 +612,7 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 		}
 	}
 
-	result := attribution{Attributed: true, Capped: st.WrittenPathsTruncated}
+	result := attribution{Attributed: true, OtherRepoFiles: otherRepoFiles, Capped: st.WrittenPathsTruncated}
 	for key, original := range dirty {
 		if !owned[key] {
 			result.Unattributed = append(result.Unattributed, original)
@@ -481,6 +631,35 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 		}
 	}
 	return result
+}
+
+// otherRepoFile maps a captured write target into the repo-prefixed spelling
+// the graph uses, when it belongs to a tracked repo other than the one at
+// diffedRoot. Returns "" otherwise.
+func otherRepoFile(raw, diffedRoot string) string {
+	path, _, _ := strings.Cut(strings.TrimSpace(raw), "::")
+	if path == "" {
+		return ""
+	}
+	path = filepath.Clean(path)
+	if filepath.IsAbs(path) {
+		repo, ok := trackedRepoForPath(path)
+		if !ok || repo.Prefix == "" || repo.Path == filepath.Clean(diffedRoot) {
+			return ""
+		}
+		rel := repoRelativeForOwnership(path, repo.Path)
+		if rel == "" {
+			return ""
+		}
+		return repo.Prefix + "/" + rel
+	}
+	path = filepath.ToSlash(path)
+	for _, repo := range hookTrackedReposFn() {
+		if repo.Prefix != "" && repo.Path != filepath.Clean(diffedRoot) && strings.HasPrefix(path, repo.Prefix+"/") {
+			return path
+		}
+	}
+	return ""
 }
 
 // symbolOwnerFile resolves a changed symbol to the repo-relative,

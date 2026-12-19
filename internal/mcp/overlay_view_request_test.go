@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -407,9 +409,9 @@ func overlayFilePaths(files []daemon.OverlayFile) []string {
 func TestOverlayLayerFallsBackToTheCorpusForANarrowedBaseReader(t *testing.T) {
 	f := newOverlayRequestFixture(t)
 	narrowed := newBaseGraphReader(f.srv.graph, viewRootRepo)
-	_, boundedFile := narrowed.(graph.BoundedFileNodeReader)
-	require.False(t, boundedFile,
-		"fixture is pointless unless the narrowed reader really lacks the bounded projection")
+	_, boundedName := narrowed.(graph.BoundedExactNameReader)
+	require.False(t, boundedName,
+		"fixture is pointless unless the narrowed reader really lacks the bounded exact-name projection")
 
 	ctx := withRequestView(context.Background(), &requestView{
 		reader:       narrowed,

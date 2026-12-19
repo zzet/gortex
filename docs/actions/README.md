@@ -12,37 +12,67 @@ pull requests:
   privacy-safe review receipt.
 - **`triage_prs`** — rank a repo's open PRs by graph-derived review priority
   (highest risk first, deterministic).
+- **`conflicts_prs`** — find PRs touching the same graph communities and
+  suggest a merge order.
 
 These tools are **read-only** — none of them edits code or posts to GitHub.
 
 ## Providing a GitHub token to the daemon
 
-The daemon **self-serves** PR data: it pairs a GitHub token with the repo
-identity it already indexed, so there is no CLI-versus-daemon auth split and
-no dependency on a `gh` CLI login. All it needs is a token in **the daemon's
-own environment**.
-
-The token resolves from, in order:
+The process fetching PR data uses the first available credential:
 
 1. `GH_TOKEN`
 2. `GITHUB_TOKEN`
+3. **Only with `GORTEX_USE_GH_AUTH=1`**, the GitHub CLI (`gh`) login for the
+   target host. Leave the setting unset to keep environment-token-only access.
 
-Set one of these in the environment the daemon process runs under — not in
-your interactive shell, unless the daemon inherits it. For example, when
-starting the daemon manually:
+The daemon uses **its own environment**, not the calling shell's. Run
+`gh auth login` if you aren't already signed in. Then opt in from the shell
+that starts the daemon.
+
+In Bash or Zsh:
 
 ```bash
-GH_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx gortex daemon start --detach
+export GORTEX_USE_GH_AUTH=1
+gortex daemon start --detach   # or: gortex daemon restart
 ```
 
-For a long-running daemon managed by a service supervisor, set the variable in
-that unit's environment (e.g. a systemd `Environment=` line, a launchd
-`EnvironmentVariables` entry, or your process manager's env file) so it is
-present every time the daemon starts.
+In PowerShell:
 
-GitHub Enterprise: when `GITHUB_API_URL` or `GH_HOST` names a non-`github.com`
-host, the forge client targets that Enterprise API base automatically. The
-same `GH_TOKEN` / `GITHUB_TOKEN` resolution applies.
+```powershell
+$env:GORTEX_USE_GH_AUTH = '1'
+gortex daemon start --detach   # or: gortex daemon restart
+```
+
+Use the same OS account and credential store as the CLI. For a managed
+service, set the variables in the service environment and restart it.
+Neither repository configuration nor MCP arguments can enable this lookup
+or select an executable.
+
+By default, Gortex rejects `gh` found on `PATH` if the executable or its
+symlink target is inside a Git checkout. This includes Homebrew prefixes
+and some dotfiles layouts. For a trusted installation, set an absolute path
+**before** starting or restarting the daemon, for example:
+
+```bash
+export GORTEX_GH_PATH=/opt/homebrew/bin/gh
+```
+
+The pin trusts that path and its symlink target. Do not point it at a
+location an untrusted repository can modify. It still requires
+`GORTEX_USE_GH_AUTH=1`. An invalid pin never falls back to `PATH`.
+Check daemon stderr for refusal reasons.
+
+For GitHub Enterprise, sign in with `gh auth login --hostname HOST` for the
+host selected by `GITHUB_API_URL` or `GH_HOST`. The same precedence applies.
+For data-residency API hosts such as `api.<tenant>.ghe.com`, use `GH_TOKEN`
+or `GITHUB_TOKEN` instead. CLI lookup is disabled for these subdomains.
+
+**Access:** clients allowed to call the daemon's forge tools can use the
+account's GitHub permissions. PR reads don't post anything. Explicit live
+`publish_review` (legacy `post_review` or `gortex review --post`) calls use the
+same credential and can write comments. Restrict access to trusted clients or
+prefer a scoped read-only token if you only need PR data.
 
 In CI, a per-PR Action's `GITHUB_TOKEN` is picked up automatically — no extra
 configuration is needed.
@@ -54,7 +84,7 @@ each tool degrades gracefully instead of failing:
 
 ```json
 { "error": "forge unavailable",
-  "hint": "set GH_TOKEN (or GITHUB_TOKEN) in the daemon environment" }
+  "hint": "set GH_TOKEN (or GITHUB_TOKEN) in the daemon environment, or run gh auth login and restart the daemon with GORTEX_USE_GH_AUTH=1; if already enabled, check daemon stderr for gh path or host refusals" }
 ```
 
 A GitHub rate-limit is surfaced as a typed degradation carrying the
@@ -71,12 +101,14 @@ front-end) that already fetched the PR data can avoid a refetch:
 
 - `list_prs` accepts `prs` — a JSON array of already-fetched PR objects.
 - `get_pr_impact` accepts `files` — a JSON array of changed file paths.
-- `triage_prs` accepts `prs` and/or `files` (a JSON object mapping a PR
-  number to its changed file paths).
+- For `triage_prs` and `conflicts_prs`, supply both `prs` and `files` (a JSON
+  object mapping each PR number to its changed file paths). Missing data
+  may still require a fetch.
+- For `suggest_reviewers`, use symbol `ids` or a local git `base` instead of
+  a PR `number`.
 
-When supplied data is present, the tool classifies / scores it directly and
-makes no network call. Triage additionally caches each fetched PR for a short
-window so a re-run within the window does not refetch the same PR.
+With all required inputs supplied, these paths need neither a GitHub request
+nor a `gh` credential lookup. Triage also reuses recently fetched PR files.
 
 ## Per-PR reviewer graph bundle
 

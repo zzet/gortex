@@ -284,6 +284,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	killpoint.ArmFromEnv(logger)
 	refreshInstructionProfilesOnStart(profiles.DefaultDir(), canonicalVersion(), logger, gc != nil && gc.Agents.AutoRefreshEnabled())
 	refreshAgentFilesOnStart(logger)
+	logPreviousDaemonState(logger)
 	startupReporter := newDaemonStartupReporter(logger)
 	defer startupReporter.Stop()
 
@@ -401,6 +402,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		lifecycle:     state.lifecycle,
 		buildGate:     viewBuilds,
 		logger:        logger,
+		health:        newHealthMonitor(cmd.Context(), state.graph, state.multiIndexer, logger),
 	}
 	if state.mcpServer != nil {
 		srv := state.mcpServer
@@ -432,6 +434,8 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	// wait on the retry backoff; shutdown cancels and joins it.
 	catchupTask := newDaemonWarmup(cmd.Context())
 	defer catchupTask.cancel()
+	unavailableRepoRetryTask := newDaemonWarmup(cmd.Context())
+	defer unavailableRepoRetryTask.cancel()
 	// compactionGate orders the boot compaction before the incremental
 	// reclamation the retirement worker runs after each retirement burst.
 	compactionGate := &daemonCompactionGate{}
@@ -469,6 +473,9 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	defer retirementWorker.Stop()
 	// Assigned before Listen/Serve can admit a control shutdown.
 	var cancelJanitor, stopJanitor func()
+	// stopLaneContention joins the lane contention test seam; a no-op unless
+	// GORTEX_TEST_LANE_CONTENTION was set at start.
+	stopLaneContention := func() {}
 	var joinStartupOnce sync.Once
 	joinStartupReporter := func() {
 		joinStartupOnce.Do(func() {
@@ -484,6 +491,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		warmupTask.cancel()
 		compactionTask.cancel()
 		catchupTask.cancel()
+		unavailableRepoRetryTask.cancel()
 		contractAnalysis.Cancel()
 		state.shared.BeginSemanticClose()
 		state.shared.BeginBackgroundClose()
@@ -503,6 +511,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// watcher stop waits for batches parked behind that gate. It is
 		// already canceled, and a warmup still running cannot start it.
 		joinDaemonTask(catchupTask, "warmup_catchup_retry", logger)
+		joinDaemonTask(unavailableRepoRetryTask, "unavailable_repo_retry", logger)
 		stopDaemonWarmup(warmupTask, controller, logger)
 		joinDaemonCompaction(compactionTask, logger)
 		if stopJanitor != nil {
@@ -512,6 +521,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			logger.Info("daemon: shutdown phase complete", zap.String("phase", "reconcile_janitor"), zap.Duration("elapsed", time.Since(started)))
 		}
 		retirementWorker.Stop()
+		stopLaneContention()
 	}
 	runTeardown := installDaemonTeardown(controller, stopBackground, func() error {
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
@@ -665,6 +675,12 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// manager, and federation router — so this is pure composition.
 		v1 := server.NewHandler(state.mcpServer.MCPServer(), state.graph, version, logger)
 		v1.SetToolPromoter(state.mcpServer.EnsureToolPromotedForSession)
+		v1.SetCWDAdmission(disp.restCWDAdmission)
+		// Direct store reads wait out a bare-root owner transfer like tool calls do.
+		v1.SetDirectReadAdmission(state.mcpServer.AdmitDirectRead)
+		// One health source for /v1/health, /healthz and daemon status.
+		v1.SetHealthSource(controller.healthSnapshot)
+		streamH.SetHealthSource(controller.healthSnapshot)
 
 		if state.configManager != nil {
 			v1.SetConfigManager(state.configManager)
@@ -675,6 +691,11 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		if state.overlays != nil {
 			v1.SetOverlayManager(state.overlays)
 		}
+		// An X-Gortex-Overlay-Session cohort is accepted only under a
+		// live session this daemon minted (socket or /mcp). GetByID
+		// neither creates nor refreshes a session.
+		sessions := srv.Sessions()
+		v1.SetSessionLookup(func(id string) bool { return sessions.GetByID(id) != nil })
 		if router != nil {
 			v1.SetRouter(router)
 		}
@@ -733,6 +754,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	// Set to "0" to disable.
 	cancelJanitor, stopJanitor = startReconcileJanitor(
 		state.multiIndexer, state.lifecycle, reconcileInterval(), logger)
+	stopLaneContention = indexer.StartLaneContentionSeam(state.multiIndexer, logger)
 
 	// Physical cleanup left by Seed runs only after the ready phase is
 	// published. Install and own the worker before enabling deferral so every
@@ -779,6 +801,10 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		defer func() {
 			runtimeactivity.End("warmup")
 			if ctx.Err() == nil {
+				// A warmup that never reached markReady still lets the
+				// untracks Seed held back finish (a repeat after markReady
+				// is a no-op).
+				state.lifecycle.ReleaseHeldRepositoryCleanups()
 				releaseMemoryToOS(logger, "warmup_complete")
 			}
 		}()
@@ -834,6 +860,14 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			}
 		})
 		mw, warmup := warmupDaemonStateContext(ctx, state, logger, markReady, controller.startAndAttachWatcher)
+		// Every repository's startup load has ended. Retry the failed or
+		// missing ones in the background whether or not warmup can finalize:
+		// a session in one of them is told the daemon is retrying it.
+		if ctx.Err() == nil && hasUnavailableRepoLoads(state, nil) {
+			unavailableRepoRetryTask.start(func(ctx context.Context) {
+				retryUnavailableReposLoop(ctx, state, controller, logger, unavailableRepoRetryDelays)
+			})
+		}
 		if !warmup.canFinalize(ctx) {
 			if warmup != nil && warmup.err != nil {
 				logger.Error("daemon: warmup incomplete; enrichment and view admission remain closed", zap.Error(warmup.err))
@@ -916,6 +950,11 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 			state.mcpServer.MigrateSymbolAnchors(logger)
 			migrationStep()
 		}
+		// Seed held back the physical cleanup of any untrack the last stop
+		// interrupted; release it now that warmup's own base publications and
+		// migrations have settled (the deferred call on warmup exit also
+		// releases it if warmup ends early).
+		state.lifecycle.ReleaseHeldRepositoryCleanups()
 		compactionScheduled = scheduleDaemonCompactionWithGate(compactionTask, warmupTask, compactionGate, state, logger)
 		if warmup != nil && warmup.resolveErr != nil {
 			catchupTask.start(func(ctx context.Context) {
@@ -930,6 +969,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	defer warmupTask.cancel()
 	defer compactionTask.cancel()
 	defer catchupTask.cancel()
+	defer unavailableRepoRetryTask.cancel()
 	<-serveDone
 	// Record a real error before deferred cleanup can complete both receipts.
 	// The watchdog must preserve normal error exit codes if an outer finalizer
@@ -1210,11 +1250,7 @@ func spawnDetachedDaemonFor(childArgs []string, automatic bool) error {
 		_ = logFile.Close()
 		return fmt.Errorf("spawn daemon: %w", err)
 	}
-	// Don't block on the child — it's detached and inherits the log
-	// file handle. Reap it in a background goroutine so a crash during
-	// startup surfaces on `exited` instead of stalling the poll loop.
-	exited := make(chan error, 1)
-	go func() { exited <- child.Wait() }()
+	exited := watchDetachedDaemon(child, logFile, automatic)
 
 	emitDaemonStartBanner(os.Stderr)
 	sp := newDaemonSpawnSpinner(os.Stderr)
@@ -1881,6 +1917,7 @@ func renderDaemonStatusTo(w io.Writer, st daemon.StatusResponse, format string) 
 		return renderDaemonStatusJSON(w, st)
 	}
 	renderDaemonHeader(w, st)
+	renderDaemonHealth(w, st)
 	renderDaemonWorkspaces(w, st)
 	renderDaemonRepos(w, st)
 	renderDaemonViews(w, st)
@@ -2028,6 +2065,13 @@ func renderDaemonHeader(w io.Writer, st daemon.StatusResponse) {
 		t.AppendRow(table.Row{"index", "degraded — index health unavailable"})
 	} else if !st.Ready && st.IndexDegraded {
 		t.AppendRow(table.Row{"index", fmt.Sprintf("degraded — %d failed files (%d unreadable)", st.FailedFiles, st.UnreadableFiles)})
+	}
+	if st.WatcherFallbackRepos > 0 {
+		noun := "repo"
+		if st.WatcherFallbackRepos > 1 {
+			noun = "repos"
+		}
+		t.AppendRow(table.Row{"watcher", fmt.Sprintf("degraded — %d %s on adaptive poller fallback (retrying live watcher)", st.WatcherFallbackRepos, noun)})
 	}
 	t.AppendRow(table.Row{"sessions", st.Sessions})
 	if st.MemoryBytes > 0 {
@@ -2204,16 +2248,10 @@ func formatEnrichmentProgress(e *daemon.EnrichmentProgress) string {
 // process-total memory and the sum of attributed per-repo memory —
 // embedder model weights, runtime heap headroom, semantic caches, etc.
 func renderDaemonRepos(w io.Writer, st daemon.StatusResponse) {
-	// A daemon that could not take its own controller mutex inside the
-	// request budget answers from the last table it computed. The heading
-	// carries that caveat: an unmarked snapshot is indistinguishable from
-	// the current inventory.
-	suffix := daemonAggregateSuffix(st, time.Now())
+	// The daemon builds the repo table on every pass without its controller
+	// mutex, so the table is current even while a track or reload runs.
 	if len(st.TrackedRepos) == 0 {
-		if suffix == "" {
-			suffix = " (none)"
-		}
-		fmt.Fprintln(w, "\ntracked repos:"+suffix)
+		fmt.Fprintln(w, "\ntracked repos: (none)")
 		return
 	}
 
@@ -2223,7 +2261,7 @@ func renderDaemonRepos(w io.Writer, st daemon.StatusResponse) {
 		return rows[i].Memory.TotalBytes > rows[j].Memory.TotalBytes
 	})
 
-	fmt.Fprintln(w, "\ntracked repos:"+suffix)
+	fmt.Fprintln(w, "\ntracked repos:")
 	t := table.NewWriter()
 	t.SetOutputMirror(w)
 	t.SetStyle(table.StyleLight)
@@ -2248,7 +2286,7 @@ func renderDaemonRepos(w io.Writer, st daemon.StatusResponse) {
 	// so it stays hidden.
 	showState := false
 	for _, r := range rows {
-		if r.Missing || r.Loading || r.Unloaded || r.FailedFiles > 0 || r.IndexHealthError != "" || repoIndexIsEmpty(r) {
+		if r.Missing || r.Loading || r.Unloaded || r.FailedFiles > 0 || r.IndexHealthError != "" || repoIndexIsEmpty(r) || r.WatcherFallback || r.WatchMode == string(indexer.WatchModeFailed) {
 			showState = true
 			break
 		}
@@ -2320,6 +2358,8 @@ func renderDaemonRepos(w io.Writer, st daemon.StatusResponse) {
 	renderMissingRepoWarning(w, rows)
 	renderEmptyIndexWarning(w, rows)
 	renderIndexFailureWarning(w, rows)
+	renderRepoLoadFailureWarning(w, rows)
+	renderWatcherFallbackWarning(w, rows)
 }
 
 // repoStateLabel names a tracked repo's inventory state for the status
@@ -2330,6 +2370,10 @@ func repoStateLabel(r daemon.TrackedRepoStatus) string {
 	switch {
 	case r.Missing:
 		return "MISSING"
+	case r.Rebuilding:
+		return fmt.Sprintf("rebuilding %d%%", r.RebuildPercent)
+	case r.State == daemon.RepoStateFailed:
+		return "FAILED"
 	case r.Loading:
 		return "loading"
 	case r.Unloaded:
@@ -2338,6 +2382,10 @@ func repoStateLabel(r daemon.TrackedRepoStatus) string {
 		return "DEGRADED"
 	case repoIndexIsEmpty(r):
 		return "EMPTY"
+	case r.WatcherFallback:
+		return "POLLER"
+	case r.WatchMode == string(indexer.WatchModeFailed):
+		return "UNWATCHED"
 	default:
 		return "ok"
 	}
@@ -2485,7 +2533,8 @@ func renderDaemonViews(w io.Writer, st daemon.StatusResponse) {
 		return
 	}
 	if v.Families == 0 && v.Coordinators == 0 && v.Leases == 0 &&
-		len(v.Counters) == 0 && len(v.CoordinatorStartFailures) == 0 && len(v.StorageFailures) == 0 {
+		len(v.Counters) == 0 && len(v.CoordinatorStartFailures) == 0 && len(v.StorageFailures) == 0 &&
+		v.RetirementBacklog == nil {
 		return
 	}
 	fmt.Fprintln(w, "\nviews:")
@@ -2502,6 +2551,9 @@ func renderDaemonViews(w io.Writer, st daemon.StatusResponse) {
 		if line := formatViewCounts(section.counts); line != "" {
 			fmt.Fprintf(w, "  %s: %s\n", section.label, line)
 		}
+	}
+	if rb := v.RetirementBacklog; rb != nil {
+		renderDaemonRetirementBacklog(w, rb)
 	}
 	if len(v.Counters) > 0 {
 		fmt.Fprintln(w, "  counters:")
@@ -2524,6 +2576,68 @@ func renderDaemonViews(w io.Writer, st daemon.StatusResponse) {
 		for _, f := range v.StorageFailures {
 			fmt.Fprintf(w, "    generation %d: %s\n", f.GenerationID, f.Reason)
 		}
+	}
+}
+
+func renderDaemonRetirementBacklog(w io.Writer, rb *daemon.RetirementBacklog) {
+	if rb.RetirementBacklogAccounting == nil || rb.Accounting == "" {
+		fmt.Fprintf(w, "  retirement backlog: generations=%d  parked=%d  retiring=%d  source=%s  indexed_est=unavailable\n",
+			rb.Generations, rb.Parked, rb.Retiring, formatBytes(nonNegative(rb.BytesEstimate)))
+		return
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "  retirement backlog: generations=%d", rb.Generations)
+	if rb.SplitAccounting == "unknown" || rb.Eligible == nil {
+		fmt.Fprintf(&b, "  split=unknown (pre-sweep)  retiring=%d  source=%s",
+			rb.Retiring, formatBytes(nonNegative(rb.SourceBytes)))
+	} else {
+		fmt.Fprintf(&b, "  eligible=%d  parked=%d  retiring=%d  source=%s",
+			*rb.Eligible, rb.Parked, rb.Retiring, formatBytes(nonNegative(rb.SourceBytes)))
+	}
+	switch rb.Accounting {
+	case "unknown":
+		if rb.AccountingError != "" {
+			fmt.Fprintf(&b, "  indexed_est=unknown (%s)  unknown=%d", rb.AccountingError, rb.UnknownGenerations)
+		} else {
+			fmt.Fprintf(&b, "  indexed_est=unknown  unknown=%d", rb.UnknownGenerations)
+		}
+	case "partial":
+		fmt.Fprintf(&b, "  indexed_est=%s (partial, unknown=%d)  nodes=%d  edges=%d",
+			formatBytes(nonNegative(derefInt64(rb.IndexedBytesEstimate))), rb.UnknownGenerations, derefInt64(rb.Nodes), derefInt64(rb.Edges))
+		if rb.GraphEmptyGenerations > 0 {
+			fmt.Fprintf(&b, "  graph_empty=%d", rb.GraphEmptyGenerations)
+		}
+	default:
+		fmt.Fprintf(&b, "  indexed_est=%s  nodes=%d  edges=%d",
+			formatBytes(nonNegative(derefInt64(rb.IndexedBytesEstimate))), derefInt64(rb.Nodes), derefInt64(rb.Edges))
+		if rb.GraphEmptyGenerations > 0 {
+			fmt.Fprintf(&b, "  graph_empty=%d", rb.GraphEmptyGenerations)
+		}
+	}
+	if rb.SplitAccounting != "unknown" && rb.Parked > 0 && rb.EligibleDebt != nil && rb.ParkedDebt != nil {
+		fmt.Fprintf(&b, "  eligible_indexed_est=%s  parked_indexed_est=%s",
+			formatDebtIndexedEstimate(*rb.EligibleDebt), formatDebtIndexedEstimate(*rb.ParkedDebt))
+	}
+	b.WriteByte('\n')
+	_, _ = io.WriteString(w, b.String())
+}
+
+func derefInt64(v *int64) int64 {
+	if v == nil {
+		return 0
+	}
+	return *v
+}
+
+func formatDebtIndexedEstimate(summary daemon.RetirementDebtSummary) string {
+	switch summary.Accounting {
+	case "unknown":
+		return "unknown"
+	case "partial":
+		return fmt.Sprintf("%s (partial, unknown=%d)",
+			formatBytes(nonNegative(derefInt64(summary.IndexedBytesEstimate))), summary.UnknownGenerations)
+	default:
+		return formatBytes(nonNegative(derefInt64(summary.IndexedBytesEstimate)))
 	}
 }
 
@@ -2801,29 +2915,6 @@ func tailLines(f io.Reader, n int) ([]string, error) {
 		out = out[len(out)-n:]
 	}
 	return out, nil
-}
-
-// daemonAggregateSuffix qualifies the repo-table heading when the daemon
-// served the aggregate half of its status from an earlier pass — the mutex
-// that guards it was held by a track / reload / enrichment for the whole
-// slice of the budget the wait was allowed. Empty for the ordinary case, so
-// an uncontended status prints exactly what it has always printed.
-func daemonAggregateSuffix(st daemon.StatusResponse, now time.Time) string {
-	if !st.AggregateBusy {
-		return ""
-	}
-	if st.AggregateCachedUnix <= 0 {
-		// No pass has ever computed one. Any rows below came from the
-		// tracked-repo registry, which is read without the mutex, so the
-		// caveat is the counts rather than the table.
-		return " (counts not computed — a track/reload is in progress)"
-	}
-	age := now.Sub(time.Unix(st.AggregateCachedUnix, 0))
-	if age < 0 {
-		age = 0 // clock skew must not print a negative age
-	}
-	return fmt.Sprintf(" (cached %s ago — a track/reload is in progress)",
-		formatDuration(age.Round(time.Second)))
 }
 
 func formatDuration(d time.Duration) string {

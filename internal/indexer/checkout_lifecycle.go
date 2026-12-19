@@ -122,6 +122,14 @@ type CheckoutLifecycleConfig struct {
 	// poll. The daemon's stack turns it on; GORTEX_CHECKOUT_WATCH=off turns it
 	// off again.
 	WatchCheckouts bool
+	// Idle configures parking and releasing idle checkouts
+	// (checkout_idle_release.go, checkout_park.go). The zero value runs no
+	// park loop; the daemon's stack enables it.
+	Idle IdleCheckoutConfig
+	// Coordinators caps live coordinators and checkout searchers
+	// (checkout_coordinator_cap.go). The zero value parks nothing; the
+	// daemon's stack enables it unless views.coordinator_parking is off.
+	Coordinators CoordinatorLimits
 
 	// indexBarrier is a test seam: it runs inside a promotion, between the
 	// sample the new corpus has to describe and the index that builds it,
@@ -198,15 +206,34 @@ type CheckoutLifecycle struct {
 	rec                         *reconcile.Reconciler
 	logger                      *zap.Logger
 	now                         func() time.Time
+	// repositoryCleanupHeld names the interrupted untracks (by graph ID)
+	// whose physical cleanup a deferring Seed holds back until
+	// ReleaseHeldRepositoryCleanups; repositoryCleanupReleased records that
+	// the release happened, so a later Seed holds nothing. Both are guarded by
+	// repositoryCleanupMu.
+	repositoryCleanupHeld     map[string]string
+	repositoryCleanupReleased bool
 	// buildingRecoveryCutoff is this lifecycle process's start. A building
 	// generation older than it cannot have been created by this process and is
 	// crash residue unless a process-local payload flight has adopted it.
 	buildingRecoveryCutoff int64
 	// idle records checkout use for the idle release (checkout_idle_release.go).
 	idle idleCheckoutState
+	// idleCfg is the idle work's configuration; parker is the loop that runs
+	// it (checkout_park.go).
+	idleCfg IdleCheckoutConfig
+	parker  parkLoop
+	// idleSample samples a checkout with no coordinator for the idle scan;
+	// a test seam, nil in production. idleScanBudget bounds one scan pass;
+	// zero takes idleScanBudget.
+	idleSample     func(context.Context, store_sqlite.Checkout) (gitstate.DirtySnapshot, error)
+	idleScanBudget time.Duration
 	// retainedSweep tracks the throttling state for evictRetainedCoordinatorLayers
 	// (checkout_retained_budget.go).
 	retainedSweep retainedLayerSweepState
+	// capState is the live coordinator cap and the checkout searcher limits
+	// (checkout_coordinator_cap.go, checkout_text_limits.go).
+	capState coordinatorCapState
 
 	// observationMu bounds and coalesces first-request metadata work. Jobs
 	// belong to this lifecycle, not whichever request first waits for them.
@@ -219,6 +246,8 @@ type CheckoutLifecycle struct {
 	// observationWorkTimeout is a test-only seam for a discovery's work budget;
 	// zero means checkoutObservationWorkTimeout. Set before any jobs.
 	observationWorkTimeout time.Duration
+	// observation holds the rest of the discovery state (checkout_observe.go).
+	observation checkoutObservationRegistry
 
 	// retryMu owns one deadline timer per family. Filesystem events start the
 	// grace; these timers guarantee its expiry is reconciled even when Git is
@@ -251,6 +280,18 @@ type CheckoutLifecycle struct {
 	coordMu          sync.Mutex
 	coordinators     map[string]*CheckoutCoordinator
 	coordinatorHeads map[string]checkoutHeadIdentity
+	textRestarts     map[string]*checkoutTextRestart
+	// parked and parking are the park primitive's registry (checkout_park.go),
+	// under coordMu with the coordinators they exclude. parkWG joins parks
+	// still closing their coordinator; parkBarrier is a test seam between that
+	// close and the parked record's install.
+	parked      map[string]*parkedCheckout
+	parking     map[string]*parkingCheckout
+	parkWG      sync.WaitGroup
+	parkBarrier func()
+	// textResumeWait overrides checkoutTextResumeWait (checkout_text_search.go)
+	// when positive; tests shorten or lengthen it.
+	textResumeWait time.Duration
 	// coordinatorActivating names the checkouts an on-demand activation is
 	// building a coordinator for right now, so a burst of selections spawns
 	// exactly one build. coordinatorClosing rejects new activations once Close
@@ -359,10 +400,13 @@ type CheckoutLifecycle struct {
 	// (checkout_deferred_retirement_parked.go). Guarded by coordMu.
 	retirementParked map[int64]retirementPark
 	// deferredRetirementLastRemoved is when (unix seconds) the deferred sweep
-	// last removed a generation's catalog row, and retirementWALPaused
+	// last removed a generation's catalog row, deferredRetirementSwept records
+	// that at least one discovery pass completed since startup (so the
+	// eligible/parked split is grounded in sweep state), and retirementWALPaused
 	// whether its bursts are currently held by the WAL pause
 	// (checkout_deferred_retirement_backlog.go).
 	deferredRetirementLastRemoved atomic.Int64
+	deferredRetirementSwept       atomic.Bool
 	retirementWALPaused           atomic.Bool
 	// retirementReleasedAged is, per parked generation a release brought
 	// back with the debt age its park kept, that generation's own debt clock
@@ -398,7 +442,8 @@ type CheckoutLifecycle struct {
 	// first pass is startup inventory and stays dormant until a session or
 	// query selects it; one minted in a later pass is a runtime addition,
 	// admitted eagerly unless cfgLazyWorktrees. In-memory, so a restart
-	// re-defers the inventory — a routed worktree resumes through its route.
+	// re-defers the inventory — a routed worktree is served from its route
+	// after a restart, with no coordinator until it is selected.
 	initialInventoryTaken map[string]bool
 	// cfgLazyWorktrees keeps runtime-discovered worktrees dormant as well, for
 	// worktree-heavy trees that never want an unselected view built. Off by
@@ -415,6 +460,9 @@ type CheckoutLifecycle struct {
 	refViewsClosed  bool
 	// refViewRetention bounds how much ref-view payload survives a sweep.
 	refViewRetention RefViewRetention
+	// refViewRetentionPageSize overrides the default 512-row discovery page
+	// size when positive (test seam; 0 uses defaultRefViewRetentionPageSize).
+	refViewRetentionPageSize int
 	// indexBarrier is the promotion's test seam; nil in production.
 	indexBarrier func()
 	// afterRegisterTrack is a test-only scheduling barrier, nil in production:
@@ -507,6 +555,7 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 		logger:                   logger,
 		now:                      now,
 		buildingRecoveryCutoff:   now().Unix(),
+		idleCfg:                  cfg.Idle,
 		leases:                   cfg.ViewLeases,
 		coordinators:             map[string]*CheckoutCoordinator{},
 		coordinatorHeads:         map[string]checkoutHeadIdentity{},
@@ -527,6 +576,7 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 	// out of it — without editing the file the daemon reads.
 	l.cfgLazyWorktrees = cfg.LazyWorktrees
 	l.cfgWatchCheckouts = cfg.WatchCheckouts
+	l.capState.limits = cfg.Coordinators
 	if value, ok := worktreeLazyActivationEnv(); ok {
 		l.cfgLazyWorktrees = value
 	}
@@ -572,6 +622,12 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 	// adopts against the same store, and a lifecycle that never publishes
 	// anything itself still serves the dependents a sibling's publication moves.
 	l.baseAdoptionRelease = l.catalog.ObserveDedicatedBaseAdoptions(l.dedicatedBaseAdopted)
+	if cfg.Idle.Enabled {
+		l.logIdleSettings()
+	}
+	if cfg.Idle.Enabled || cfg.Coordinators.Parking {
+		l.startParkLoop()
+	}
 	return l, nil
 }
 
@@ -677,8 +733,9 @@ func (l *CheckoutLifecycle) PropagateBaseAdvance(
 
 // NoteCheckoutUse tells a live coordinator that a request is reading its
 // checkout, so a base advance left pending for the next use is applied now.
-// It never starts a coordinator (ActivateCheckout does) and costs nothing when
-// nothing is pending.
+// It starts a coordinator only for a parked checkout, which a use resumes
+// (checkout_park.go); otherwise ActivateCheckout does, and this costs nothing
+// when nothing is pending.
 func (l *CheckoutLifecycle) NoteCheckoutUse(checkoutID, reason string) {
 	if l == nil || checkoutID == "" {
 		return
@@ -686,7 +743,15 @@ func (l *CheckoutLifecycle) NoteCheckoutUse(checkoutID, reason string) {
 	l.idle.noteUse(checkoutID, l.clock())
 	l.coordMu.Lock()
 	coordinator := l.coordinators[checkoutID]
+	_, parked := l.parked[checkoutID]
+	if parking := l.parking[checkoutID]; parking != nil {
+		parking.used = true
+	}
 	l.coordMu.Unlock()
+	if parked {
+		l.ActivateCheckout(checkoutID, "parked checkout used")
+		return
+	}
 	coordinator.wantRebase(reason, true)
 }
 
@@ -1057,6 +1122,8 @@ func (l *CheckoutLifecycle) upsertFamily(ctx context.Context, familyID, commonDi
 		family.PrimaryEpoch = existing.PrimaryEpoch
 		family.DisplayRemote = existing.DisplayRemote
 	}
+	// A remembered "unknown family" must not outlive the family's row.
+	defer l.invalidateCheckoutObservationVerdicts()
 	return l.catalog.UpsertRepositoryFamily(ctx, family)
 }
 
@@ -1413,6 +1480,8 @@ func (l *CheckoutLifecycle) Untrack(ctx context.Context, pathOrPrefix string) (U
 // replaced — so the confirm refuses rather than demoting or forgetting an
 // identity nobody was asked about. Nothing has been revoked at that point.
 func (l *CheckoutLifecycle) ApplyUntrack(ctx context.Context, preview UntrackPreview) (UntrackResult, error) {
+	// Untracking changes what discovery may answer for its paths.
+	defer l.invalidateCheckoutObservationVerdicts()
 	return l.applyUntrack(ctx, preview, true)
 }
 
@@ -1454,7 +1523,7 @@ func (l *CheckoutLifecycle) applyUntrack(
 	if preview.Incarnation != "" && checkout.Incarnation != preview.Incarnation {
 		return out, fmt.Errorf(
 			"%w: checkout %s was re-keyed between the preview and the confirm; preview the untrack again",
-			store_sqlite.ErrCatalogStaleGuard, preview.Prefix)
+			store_sqlite.ErrCatalogStaleGuard, untrackTargetLabel(preview.Prefix, &checkout))
 	}
 
 	if preview.Plan == UntrackPlanAlreadyAutomatic || preview.Plan == UntrackPlanDemote && automaticUntrackTarget(checkout) {
@@ -1552,6 +1621,9 @@ func (l *CheckoutLifecycle) applyUntrack(
 		return out, fmt.Errorf("indexer: unsupported untrack plan %q", preview.Plan)
 	}
 
+	if preview.Prefix == "" {
+		return out, nil
+	}
 	// Do not let the no-binding fallback bypass a still-owned cleanup lane.
 	// Prefix/owner reuse remains fenced through the enclosing saga journal
 	// and any demotion transition, not merely through graph-row deletion.
@@ -1732,7 +1804,7 @@ func demotableNow(
 		return nil
 	}
 	blockers = append(blockers, "preview the untrack again to see what it would do now")
-	return fmt.Errorf("%w: %s: %s", ErrUntrackBlocked, prefix, strings.Join(blockers, "; "))
+	return fmt.Errorf("%w: %s: %s", ErrUntrackBlocked, untrackTargetLabel(prefix, &checkout), strings.Join(blockers, "; "))
 }
 
 // --- reload -------------------------------------------------------------
@@ -1740,16 +1812,17 @@ func demotableNow(
 // ReloadResult counts what one configuration reload did.
 type ReloadResult struct {
 	Added int
-	// Removed counts entries retired from the tracked set, including one whose
-	// payload purge is still waiting for its readers and producers to drain.
+	// Removed counts entries retired from the tracked set.
 	Removed int
 	// Pending counts entries whose removal was recorded as an intent
-	// transition instead of being applied.
+	// transition instead of being applied, and retired entries whose payload
+	// purge is still waiting for its readers and producers to drain.
 	Pending int
 	// Refreshed is the number of tracked repositories whose per-repo config
 	// was re-read.
 	Refreshed int
-	// Errors lists registration and owner-transfer failures that did not abort the reload.
+	// Errors lists registration, owner-transfer, catalog-read and retirement
+	// failures that did not abort the reload.
 	Errors []string
 }
 
@@ -1864,6 +1937,7 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 		// after reload is not a removal request, so do not mint a retirement.
 		checkout, err := l.checkoutForPrefix(ctx, prefix)
 		if err != nil {
+			reloadErrs = append(reloadErrs, fmt.Errorf("read checkout of %s: %w", prefix, err))
 			l.logger.Warn("reload: read checkout failed",
 				zap.String("prefix", prefix), zap.Error(err))
 			continue
@@ -1871,6 +1945,7 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 		if checkout != nil {
 			intents, err := l.catalog.ListTrackingIntents(ctx, checkout.CheckoutID)
 			if err != nil {
+				reloadErrs = append(reloadErrs, fmt.Errorf("read tracking intents of %s: %w", prefix, err))
 				l.logger.Warn("reload: read tracking intents failed",
 					zap.String("prefix", prefix), zap.Error(err))
 				continue
@@ -1884,11 +1959,13 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 			// The checkout is withdrawn and its forget saga is journaled; a
 			// reader, or a producer the registration started, still owns
 			// payload, and the cleanup runtime finishes the purge once it
-			// drains — exactly the deferral Untrack reports as success.
-			out.Removed++
+			// drains. Until then the root is still being retired: the same
+			// deferral Untrack reports as Pending.
+			out.Pending++
 			continue
 		}
 		if err != nil {
+			reloadErrs = append(reloadErrs, fmt.Errorf("retire %s: %w", prefix, err))
 			l.logger.Warn("reload: retire failed",
 				zap.String("prefix", prefix), zap.Error(err))
 			continue
@@ -1899,6 +1976,12 @@ func (l *CheckoutLifecycle) ApplyReload(ctx context.Context) (ReloadResult, erro
 		default:
 			out.Removed++
 		}
+	}
+	// A failed or missing repository never entered AllMetadata, so the loop
+	// above cannot see its removal. Drop its unavailable load record once its
+	// root leaves configuration so sessions stop seeing repo_unavailable.
+	if l.mi.PruneUnconfiguredRepoLoads(configured) {
+		l.notifyTrackedSetChanged()
 	}
 	for _, err := range reloadErrs {
 		out.Errors = append(out.Errors, err.Error())
@@ -2339,17 +2422,17 @@ func (l *CheckoutLifecycle) applyCoordinators(ctx context.Context, report reconc
 			report.Checkouts[i].State = entry.State
 		}
 		if report.PrimaryGraphID == "" || entry.State != store_sqlite.CheckoutStateReady {
-			l.dropCoordinator(entry.CheckoutID)
+			l.stopCoordinator(entry.CheckoutID, "", false)
 			l.withdrawStaleRoute(ctx, entry.CheckoutID)
 			continue
 		}
 		checkout, found, err := l.catalog.GetCheckout(ctx, entry.CheckoutID)
 		if err != nil || !found {
-			l.dropCoordinator(entry.CheckoutID)
+			l.stopCoordinator(entry.CheckoutID, "", false)
 			continue
 		}
 		if checkout.EffectiveMode != store_sqlite.CheckoutModeAutomatic {
-			l.dropCoordinator(entry.CheckoutID)
+			l.stopCoordinator(entry.CheckoutID, checkout.Incarnation, false)
 			l.withdrawStaleRoute(ctx, entry.CheckoutID)
 			continue
 		}
@@ -2530,6 +2613,11 @@ func (l *CheckoutLifecycle) beginCheckoutActivation(checkoutID string) (started,
 	if l.coordinatorClosing {
 		return false, false
 	}
+	// A park in progress activates the checkout once it has finished.
+	if parking := l.parking[checkoutID]; parking != nil {
+		parking.used = true
+		return false, true
+	}
 	if _, running := l.coordinators[checkoutID]; running {
 		return false, true
 	}
@@ -2544,6 +2632,9 @@ func (l *CheckoutLifecycle) beginCheckoutActivation(checkoutID string) (started,
 	}
 	l.coordinatorActivating[checkoutID] = struct{}{}
 	l.coordinatorStartWG.Add(1)
+	// The park loop makes room while the coordinator is being built, so the
+	// install rarely lands over the cap. It never blocks this lock.
+	l.wakeParker()
 	return true, false
 }
 
@@ -2700,7 +2791,10 @@ func (l *CheckoutLifecycle) ensureCoordinator(
 	}
 	l.coordMu.Unlock()
 	if current != nil {
-		l.dropCoordinator(checkout.CheckoutID)
+		retainText := current.textOwner.incarnation == checkout.Incarnation
+		if !l.stopCheckoutCoordinator(checkout.CheckoutID, "", retainText, current) {
+			return
+		}
 	}
 	coordinator, err := l.buildCoordinator(ctx, primaryGraphID, checkout)
 	if err != nil {
@@ -2886,6 +2980,9 @@ func (l *CheckoutLifecycle) buildCoordinator(
 		PrewarmDeferred: l.prewarmDeferral.defers,
 	}
 	builder = l.installContractCoreBuilder(builder)
+	// A parked checkout's caches seed its next coordinator before its loop
+	// starts, so an unchanged tree builds nothing.
+	parked := l.claimParkedCheckout(checkout)
 	coordinator, err := NewCheckoutCoordinator(CheckoutCoordinatorConfig{
 		GitWork:          &l.gitWork,
 		PrewarmRoute:     l.routePrewarm.call,
@@ -2919,9 +3016,23 @@ func (l *CheckoutLifecycle) buildCoordinator(
 		// same event storms, and a checkout whose watch configuration says how
 		// long to wait means it for its views too.
 		Debounce: time.Duration(watch.DebounceMs) * time.Millisecond,
+		parked:   parked,
 	})
 	if err != nil {
+		l.oweRetirement(parked.generations()...)
 		return nil, err
+	}
+	if parked != nil {
+		viewmetrics.Count(viewmetrics.CheckoutUnparkedTotal)
+	}
+	if owners := ownerRead.Owners(); len(owners) == 1 {
+		if family, found, err := l.catalog.GetRepositoryFamily(ctx, checkout.FamilyID); err == nil && found {
+			root, _ := checkoutRootFileInfo(checkout.RootPath)
+			coordinator.textOwner = checkoutTextOwner{
+				incarnation: checkout.Incarnation, primary: owners[0],
+				primaryEpoch: family.PrimaryEpoch, root: root,
+			}
+		}
 	}
 	// Recorded here rather than at registration: the loop is already running
 	// when the constructor returns, and the transitions register only once the
@@ -3375,6 +3486,7 @@ func (l *CheckoutLifecycle) installCoordinatorWithHead(
 		_ = coordinator.Close()
 		return false
 	}
+	l.installCheckoutTextRestartLocked(checkoutID, coordinator)
 	l.coordinators[checkoutID] = coordinator
 	if rememberHead {
 		if l.coordinatorHeads == nil {
@@ -3390,23 +3502,55 @@ func (l *CheckoutLifecycle) installCoordinatorWithHead(
 	// the gauge stale until the next install or drop.
 	viewmetrics.SetGauge(viewmetrics.Coordinators, int64(len(l.coordinators)))
 	l.coordMu.Unlock()
+	// An install that did not come through an activation (an eager runtime
+	// worktree, a transition) can push the count over the cap too.
+	l.wakeParker()
 	return true
 }
 
-// dropCoordinator stops one checkout's coordinator and takes over what it was
-// still going to collect.
+// dropCoordinator stops a coordinator while its checkout and route may
+// survive for a replacement.
+func (l *CheckoutLifecycle) dropCoordinator(checkoutID string) {
+	l.stopCoordinator(checkoutID, "", true)
+}
+
+// stopCoordinator stops one checkout's coordinator and takes over what it was
+// still going to collect. A known incarnation fences a teardown of old rows.
 //
 // It waits for an in-flight cycle, so the generation that cycle is filling
 // reaches a terminal state before the checkout's rows are touched. The
 // handover matters just as much: a stopped coordinator is the last thing that
 // knows which generations were built for its checkout, and the sweep is what
 // keeps insisting on them once it is gone.
-func (l *CheckoutLifecycle) dropCoordinator(checkoutID string) {
+func (l *CheckoutLifecycle) stopCoordinator(checkoutID, incarnation string, retainText bool) {
+	l.stopCheckoutCoordinator(checkoutID, incarnation, retainText, nil)
+}
+
+func (l *CheckoutLifecycle) stopCheckoutCoordinator(checkoutID, incarnation string, retainText bool, expected *CheckoutCoordinator) bool {
 	if l == nil {
-		return
+		return false
 	}
 	l.coordMu.Lock()
 	coordinator := l.coordinators[checkoutID]
+	if expected != nil && coordinator != expected {
+		l.coordMu.Unlock()
+		return false
+	}
+	if coordinator != nil && incarnation != "" && coordinator.textOwner.incarnation != "" &&
+		coordinator.textOwner.incarnation != incarnation {
+		l.coordMu.Unlock()
+		return false
+	}
+	if parked := l.textRestarts[checkoutID]; !retainText && parked != nil &&
+		(incarnation == "" || parked.owner.incarnation == incarnation) {
+		l.revokeCheckoutTextRestartLocked(checkoutID)
+	}
+	var restart *checkoutTextRestart
+	if slot := l.textRestarts[checkoutID]; retainText && coordinator != nil && slot != nil && slot.actor == coordinator {
+		restart = slot
+	}
+	// Any stop also gives back a parked record (checkout_park.go).
+	parked := l.detachParkedLocked(checkoutID, incarnation)
 	delete(l.coordinators, checkoutID)
 	delete(l.coordinatorHeads, checkoutID)
 	// Under coordMu for the same reason as the install side: the level and
@@ -3422,10 +3566,15 @@ func (l *CheckoutLifecycle) dropCoordinator(checkoutID string) {
 	l.clearCoordinatorStartFailure(checkoutID)
 	l.forgetMutationRefusal(checkoutID)
 	if coordinator != nil {
-		_ = coordinator.Close()
+		err := coordinator.Close()
+		if restart != nil {
+			l.finishCheckoutTextStop(checkoutID, restart, err == nil)
+		}
 		l.oweRetirement(coordinator.DrainRetirements()...)
 		l.stopCheckoutWorkspaces(coordinator.root)
 	}
+	l.drainParkedCheckout(parked)
+	return true
 }
 
 // stopCheckoutWorkspaces stops the language servers a checkout's enrichment
@@ -3445,13 +3594,13 @@ func (l *CheckoutLifecycle) stopCheckoutWorkspaces(root string) {
 }
 
 // oweRetirement records generations the lifecycle has to collect because no
-// coordinator is left to offer them. New debt is counted owed and wakes an
-// idle retirement worker, as a coordinator's deferral does.
-func (l *CheckoutLifecycle) oweRetirement(generations ...int64) {
+// coordinator is left to offer them. It returns the number newly queued;
+// only new debt is counted owed and wakes the idle retirement worker.
+func (l *CheckoutLifecycle) oweRetirement(generations ...int64) int {
 	if l == nil || l.store == nil || len(generations) == 0 {
-		return
+		return 0
 	}
-	added := make([]int64, 0, len(generations))
+	var added []int64
 	l.coordMu.Lock()
 	if l.owed == nil {
 		l.owed = make(map[int64]struct{}, len(generations))
@@ -3460,9 +3609,13 @@ func (l *CheckoutLifecycle) oweRetirement(generations ...int64) {
 		if generationID <= 0 {
 			continue
 		}
-		if _, known := l.owed[generationID]; !known {
-			added = append(added, generationID)
+		if _, known := l.owed[generationID]; known {
+			continue
 		}
+		if added == nil {
+			added = make([]int64, 0, len(generations))
+		}
+		added = append(added, generationID)
 		l.owed[generationID] = struct{}{}
 	}
 	l.coordMu.Unlock()
@@ -3472,6 +3625,7 @@ func (l *CheckoutLifecycle) oweRetirement(generations ...int64) {
 	if len(added) > 0 {
 		notifyDeferredRetirementWork()
 	}
+	return len(added)
 }
 
 // oweRoutedGenerations remembers what a checkout's route names, so the payload
@@ -3549,6 +3703,7 @@ func (l *CheckoutLifecycle) Cancel() {
 		return
 	}
 	l.cancelOnce.Do(func() {
+		l.stopParkLoop()
 		if l.baseAdoptionRelease != nil {
 			l.baseAdoptionRelease()
 		}
@@ -3575,6 +3730,13 @@ func (l *CheckoutLifecycle) Cancel() {
 		l.retryMu.Unlock()
 		l.coordMu.Lock()
 		l.coordinatorClosing = true
+		for id := range l.textRestarts {
+			l.revokeCheckoutTextRestartLocked(id)
+		}
+		// Parked records are memory: shutdown discards them as it discards
+		// live coordinators' caches.
+		l.parked = nil
+		viewmetrics.SetGauge(viewmetrics.CheckoutsParked, 0)
 		actors := make(map[*CheckoutCoordinator]struct{})
 		for _, actor := range l.coordinators {
 			actors[actor] = struct{}{}
@@ -3598,6 +3760,16 @@ func (l *CheckoutLifecycle) Close() error {
 		return nil
 	}
 	l.Cancel()
+	l.joinParkLoop()
+	l.parkWG.Wait()
+	// The last minute of use reaches the store before it closes.
+	if l.catalog != nil {
+		flushCtx, cancelFlush := context.WithTimeout(context.Background(), idleCheckoutFinalFlush)
+		if err := l.flushCheckoutUse(flushCtx); err != nil && l.logger != nil {
+			l.logger.Debug("checkout lifecycle: final last-use flush failed", zap.Error(err))
+		}
+		cancelFlush()
+	}
 	l.closeAnalysisLane()
 	readersDrained := l.stopRepositoryAdmissions()
 	publishersDrained := l.stopRepositoryPublishers()
@@ -3938,10 +4110,11 @@ func (l *CheckoutLifecycle) orphanedGenerations(
 	var beforeGenerationID int64
 	for {
 		rows, scanErr := l.catalog.ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{
-			States:             []store_sqlite.ViewGenerationState{store_sqlite.ViewGenerationReady},
-			MissingGraph:       true,
-			BeforeGenerationID: beforeGenerationID,
-			Limit:              orphanedGraphPageSize,
+			States:                  []store_sqlite.ViewGenerationState{store_sqlite.ViewGenerationReady},
+			MissingGraph:            true,
+			ExcludeContractAttached: true,
+			BeforeGenerationID:      beforeGenerationID,
+			Limit:                   orphanedGraphPageSize,
 		})
 		if scanErr != nil {
 			l.logger.Debug("checkout lifecycle: could not scan deleted-graph generations", zap.Error(scanErr))
@@ -4513,6 +4686,13 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 		return seedErr
 	}
 	stageCompleted("restore_repository_admissions", started, nil)
+	// The cleanups just restored are untracks a stop interrupted. Their
+	// payload can be millions of rows; a daemon (which releases the hold
+	// once it is ready) keeps that delete off the startup path.
+	held := 0
+	if l.deferredSeedRetirementsEnabled() {
+		held = l.holdRestoredRepositoryCleanups()
+	}
 
 	// Finish cleanup that committed before a crash before reading config. A
 	// demotion may have flipped modes and journalled graph retirement while its
@@ -4521,10 +4701,10 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 	// A teardown still waiting on a reader is the cleanup runtime's to finish.
 	started = stageStarted("resume_reconciler")
 	if err := l.rec.Resume(ctx); err != nil && !onlyRepositoryCleanupPending(err) {
-		stageCompleted("resume_reconciler", started, err)
+		stageCompleted("resume_reconciler", started, err, zap.Int("held_repository_cleanups", held))
 		errs = append(errs, err)
 	} else {
-		stageCompleted("resume_reconciler", started, nil)
+		stageCompleted("resume_reconciler", started, nil, zap.Int("held_repository_cleanups", held))
 	}
 	// A crash can leave a populated generation in building state before any
 	// cleanup journal exists. Daemons install a post-ready worker before opting
@@ -4652,9 +4832,9 @@ type cleanupHooks struct{ l *CheckoutLifecycle }
 // checkout served from the corpus it is the live file watcher, so purging is
 // detaching it before the enclosing retirement saga removes the checkout's
 // identity and any dedicated corpus it owns.
-func (h cleanupHooks) PurgeCheckoutLayers(ctx context.Context, checkoutID, _ string) error {
+func (h cleanupHooks) PurgeCheckoutLayers(ctx context.Context, checkoutID, incarnation string) error {
 	h.l.oweRoutedGenerations(ctx, checkoutID)
-	h.l.dropCoordinator(checkoutID)
+	h.l.stopCoordinator(checkoutID, incarnation, false)
 	prefix := h.l.prefixForCheckout(ctx, checkoutID)
 	if prefix == "" {
 		return nil

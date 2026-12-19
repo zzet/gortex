@@ -414,7 +414,7 @@ func emitGoFunctionShapeWithCapturePlan(ownerID string, defNode *sitter.Node, pa
 		return
 	}
 	receiver, receiverType := emitGoReceiverNode(ownerID, defNode, src, filePath, result)
-	emitGoParamNodes(ownerID, paramsCap, src, filePath, declLine, result)
+	emitGoParamNodes(ownerID, paramsCap, src, filePath, imports, result)
 	emitGoReturnEdges(ownerID, resultCap, src, filePath, declLine, result)
 	results := emitGoResultNodes(ownerID, capturedGoNode(resultCap), src, filePath, result)
 	emitGoGenericParamNodes(ownerID, defNode, src, filePath, declLine, result)

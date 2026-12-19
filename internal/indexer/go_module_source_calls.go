@@ -65,11 +65,14 @@ func (idx *Indexer) storeGoModuleSource(rel string, entry goModuleSourceCacheEnt
 	idx.goModuleSourceCache[rel] = entry
 }
 
-func (mi *MultiIndexer) finishGoModuleCalls(cr *resolver.CrossRepoResolver) {
-	for _, file := range cr.TakeGoModuleSourceFiles() {
+func (mi *MultiIndexer) finishGoModuleCalls(cr *resolver.CrossRepoResolver) bool {
+	sourceFiles := cr.TakeGoModuleSourceFiles()
+	for _, file := range sourceFiles {
 		mi.restoreGoModuleSourceFile(cr, file)
 	}
-	mi.synthesizeDemotedGoModuleCalls(cr.TakeDemotedGoModuleCallFiles())
+	demotedFiles := cr.TakeDemotedGoModuleCallFiles()
+	mi.synthesizeDemotedGoModuleCalls(demotedFiles)
+	return len(sourceFiles) > 0 || len(demotedFiles) > 0
 }
 
 func (mi *MultiIndexer) restoreGoModuleSourceFile(cr *resolver.CrossRepoResolver, file string) {

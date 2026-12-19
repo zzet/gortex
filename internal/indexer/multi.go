@@ -92,10 +92,12 @@ type MultiIndexer struct {
 	// eviction and the end of its rebuild (structural_replace_gate.go). The
 	// rebuild runs on a fresh per-repository Indexer that is not installed
 	// yet, so its own gates are not visible to readers.
-	repositoryReindex   repositoryReindexGate
-	graph               graph.Store
-	relationsPending    atomic.Bool // restart batch has not published its shared resolver tail
-	contractCoreRuntime atomic.Pointer[ContractCoreRuntimeHooks]
+	repositoryReindex        repositoryReindexGate
+	graph                    graph.Store
+	relationsPending         atomic.Bool                        // restart batch has not published its shared resolver tail
+	recoveryRelationsPending atomic.Int32                       // recovered failed repos awaiting ResolveRecoveredRepo publication
+	boundRecoveryRelations   map[string]*boundRecoveryRelations // guarded by mu; releases pending debt on untrack or replacement
+	contractCoreRuntime      atomic.Pointer[ContractCoreRuntimeHooks]
 	// contractSources caches the accepted bytes each journal fingerprinted,
 	// by source fingerprint, for contract analysis reads.
 	contractSources      *contractAcceptedSourceCache
@@ -111,6 +113,7 @@ type MultiIndexer struct {
 	remoteHostsWorkspace func(string) bool // a workspace name hosted by a configured remote (operator-owned); guarded by remoteHostsMu
 	slugRec              slugReconciler    // coalesces name re-evaluation after tracking changes
 	slugEntries          sync.Map          // repoPrefix → config.RepoEntry the repo was tracked with (operator names when not in the global config)
+	contractWorkspaces   sync.Map          // repoPrefix → contractWorkspaceState; readable without re-entering mi.mu
 	configMgr            *config.ConfigManager
 	logger               *zap.Logger
 	loggedCollisions     sync.Map
@@ -237,6 +240,11 @@ type MultiIndexer struct {
 	// pass self-consistent without widening mi.mu's scope.
 	reconcileMu sync.Mutex
 
+	// resolveRecoveredRepoHook is installed only by tests via
+	// SetResolveRecoveredRepoHookForTest to pause ResolveRecoveredRepo at
+	// deterministic phase boundaries ("before_publish", "mid_publish").
+	resolveRecoveredRepoHook atomic.Pointer[func(phase, prefix string)]
+
 	// stitchProber / proxyBudget wire the cross-daemon proxy-edge feature:
 	// when set by the daemon entry point (flag on), every CrossRepoResolver
 	// this MultiIndexer builds mints proxy edges to remote-owned symbols
@@ -317,6 +325,12 @@ type MultiIndexer struct {
 	// cause of "enrich:0" in daemon mode. Set by the daemon via
 	// SetSemanticManager before TrackRepo.
 	semanticMgr *semantic.Manager
+
+	// defaultGroupCollisionWarned holds one entry per colliding repo pair
+	// ("cfgd\x00cfgdRoot\x00def\x00defRoot\x00ws\x00proj") so the
+	// default-group collision warning is logged once per daemon; bounded by the
+	// number of colliding pairs.
+	defaultGroupCollisionWarned sync.Map
 }
 
 // SetEmbedder installs the embedding provider every per-repo indexer
@@ -2328,8 +2342,13 @@ const (
 	goModGateHeld
 )
 
-func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[string]struct{}, onComputeDone func(), admission goModAdmission) error {
+func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[string]struct{}, onComputeDone func(), admission goModAdmission) (err error) {
 	pending := mi.warmResolutionPasses(scope)
+	defer func() {
+		if err != nil {
+			abandonWarmResolutions(pending)
+		}
+	}()
 	// Snapshot who owes the resolve before it starts: a repository that
 	// publishes an owed resolve while this one runs was not covered by it.
 	owing := mi.deferredPassOwners(scope, graph.DeferredPassResolve)
@@ -2370,8 +2389,13 @@ func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[strin
 // files unresolved. That frontier runs the whole-graph pass instead, chosen by
 // a preflight before the exact pass reads anything, or after it when the pass
 // itself reports the refusal.
-func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []string, onComputeDone func()) error {
+func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []string, onComputeDone func()) (err error) {
 	pending := mi.warmResolutionPasses(nil)
+	defer func() {
+		if err != nil {
+			abandonWarmResolutions(pending)
+		}
+	}()
 	for _, work := range pending {
 		if work.frontier == nil {
 			return mi.RunPreEnrichResolve(ctx, nil, onComputeDone)
@@ -3220,7 +3244,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 		// incremental edge sets diverge for any repo whose configured
 		// threshold differs from the workspace maximum.
 		detectStart := time.Now()
-		cs, cloneBaseline := detectClonesAndEmitEdgesWithBaselineCtx(ctx, mi.graph, idx.repoPrefix, idx.cloneThreshold())
+		cs, cloneBaseline := detectClonesAndEmitEdgesWithBaselineCtx(ctx, mi.graph, idx.repoPrefix, idx.cloneThreshold(), nil)
 		cloneDetectElapsed += time.Since(detectStart)
 		if cs.Items > 0 {
 			mi.logger.Info("clone edges emitted (global)",
@@ -3616,9 +3640,7 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	// purely additive.
 	idx.SetRepoPrefix(repoPrefix)
 	entry := mi.configMgr.RepoPathLookup()(meta.RootPath)
-	ws, proj := mi.resolveRepoSlugs(entry, cfg, repoPrefix, meta.RootPath)
-	idx.SetWorkspaceID(ws)
-	idx.SetProjectID(proj)
+	mi.applyRepoSlugGrants(idx, entry, cfg, repoPrefix, meta.RootPath)
 
 	if _, err := idx.beginInstalledContractCoreInputs(context.Background()); err != nil {
 		return nil, err
@@ -3681,6 +3703,8 @@ func (mi *MultiIndexer) indexRepoRaw(repoPrefix string, reporter progress.Report
 	// new one shares its fence, so a later untrack withdraws both passes.
 	idx.inheritDeferredEnrichFence(oldIdx)
 	mi.indexers[repoPrefix] = idx
+	mi.releaseBoundRecoveryRelationsLocked(repoPrefix, idx)
+	mi.setLiveContractWorkspace(repoPrefix, idx.contractWorkspace)
 	mi.mu.Unlock()
 	installed = true
 	if oldIdx != nil && oldIdx != idx {
@@ -4405,9 +4429,7 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 	// WorkspaceID-keyed contract registry and the boundary-enforced
 	// matcher both consume the result.
 	entryCopy := entry
-	ws, proj := mi.resolveRepoSlugs(&entryCopy, cfg, prefix, absPath)
-	idx.SetWorkspaceID(ws)
-	idx.SetProjectID(proj)
+	mi.applyRepoSlugGrants(idx, &entryCopy, cfg, prefix, absPath)
 
 	var result *IndexResult
 	installed := false
@@ -4432,7 +4454,7 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 		if err := checkConfigured(prefix, absPath); err != nil {
 			return err
 		}
-		if err := mi.checkTrackStoreSpace(ctx); err != nil {
+		if err := mi.checkTrackStoreSpace(ctx, idx, absPath, content); err != nil {
 			return err
 		}
 		finishRecovery, recoveryErr := idx.trackRecoveryStart(ctx)
@@ -4472,6 +4494,9 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 			IsWorktree: isWorktree,
 		}
 		mi.indexers[prefix] = idx
+		mi.releaseBoundRecoveryRelationsLocked(prefix, idx)
+		recordRecoveryOwnerCapture(ctx, prefix, idx)
+		mi.setLiveContractWorkspace(prefix, idx.contractWorkspace)
 		mi.mu.Unlock()
 		installed = true
 		// The exists check above holds the stable lane, so this is the
@@ -4505,9 +4530,8 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 	return result, nil
 }
 
-// awaitWarmupWAL is a restored indexer's warmup write boundary. A package
-// variable only so the in-package cases can inject a refusal; production never
-// assigns it.
+// awaitWarmupWAL is the WAL boundary for warmup and durable drains. Tests
+// inject a refusal here without having to pin a real reader for 30 seconds.
 var awaitWarmupWAL = (*store_sqlite.Store).AwaitWarmupWAL
 
 // ReconcileRepoCtx registers a repo that already has nodes in the graph
@@ -4602,9 +4626,7 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 	idx := mi.newPerRepoIndexerForMutation(ctx, cfg.Index)
 	idx.SetRepoPrefix(prefix)
 	entryCopy := entry
-	ws, proj := mi.resolveRepoSlugs(&entryCopy, cfg, prefix, absPath)
-	idx.SetWorkspaceID(ws)
-	idx.SetProjectID(proj)
+	mi.applyRepoSlugGrants(idx, &entryCopy, cfg, prefix, absPath)
 	idx.SetRootPath(absPath)
 	idx.SetFileMtimes(priorMtimes)
 	if store, ok := mi.graph.(*store_sqlite.Store); ok {
@@ -4675,7 +4697,14 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		// here) because the changed-file set is not enumerated on this path, so
 		// callers must key "did this repo change" off FullRetrack instead.
 		fullRetrack := func() (*IndexResult, error) {
-			r, e := idx.indexCtxRaw(withReplacementIndex(ctx), absPath)
+			retrackCtx := withReplacementIndex(ctx)
+			// Mark the repository rebuilding before the evict step, so its
+			// refusals name this rebuild and its progress for the whole
+			// evict-to-publish window. Publication or a failed job ends it.
+			if rebuild := mi.BeginRepoRebuild(absPath); rebuild != nil {
+				retrackCtx = progress.WithReporter(retrackCtx, teeReporter{rebuild, progress.FromContext(retrackCtx)})
+			}
+			r, e := idx.indexCtxRaw(retrackCtx, absPath)
 			if e == nil && r != nil {
 				r.FullRetrack = true
 			}
@@ -4808,6 +4837,9 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			IsWorktree: isWorktree,
 		}
 		mi.indexers[prefix] = idx
+		mi.releaseBoundRecoveryRelationsLocked(prefix, idx)
+		recordRecoveryOwnerCapture(ctx, prefix, idx)
+		mi.setLiveContractWorkspace(prefix, idx.contractWorkspace)
 		mi.mu.Unlock()
 		installed = true
 		mi.markRepoRegistered(prefix, absPath)
@@ -5685,6 +5717,10 @@ func (mi *MultiIndexer) attachInlinedShapes(cr *contracts.Registry, g graph.Stor
 							if n.Kind != graph.KindType && n.Kind != graph.KindInterface {
 								continue
 							}
+							// Callers hold mi.mu (read).
+							if !mi.contractTypeVisibleLocked(n, items[i].RepoPrefix) {
+								continue
+							}
 							resolved = n.ID
 							resolvedNodes[n.ID] = n
 							if items[i].RepoPrefix != "" && strings.HasPrefix(n.ID, items[i].RepoPrefix+"/") {
@@ -5823,8 +5859,13 @@ func (mi *MultiIndexer) wrapperSourceReader() contracts.SourceReader {
 // via the `contracts check` tool and traversals stop at each service's
 // boundary.
 func (mi *MultiIndexer) ReconcileContractEdges() int {
+	_, added := mi.reconcileContractEdgesTracked()
+	return added
+}
+
+func (mi *MultiIndexer) reconcileContractEdgesTracked() (changed bool, added int) {
 	if mi.contractCoreRuntime.Load() != nil {
-		return 0
+		return false, 0
 	}
 	// Serialise the whole pass: the evict-then-mint of EdgeMatches, topic
 	// edges, and the bridge subgraph spans many non-atomic store writes,
@@ -5834,7 +5875,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 
 	g := mi.Graph()
 	if g == nil {
-		return 0
+		return false, 0
 	}
 
 	// reconcileMu excludes other reconciles; it says nothing about a resolve.
@@ -5849,7 +5890,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 
 	// Replace the three derived edge generations with one backend delete. The
 	// old collect+RemoveEdge loops opened one SQLite mutation per relationship.
-	graph.EvictEdgesByKinds(g, []graph.EdgeKind{
+	evicted := graph.EvictEdgesByKinds(g, []graph.EdgeKind{
 		graph.EdgeMatches,
 		graph.EdgeProducesTopic,
 		graph.EdgeConsumesTopic,
@@ -5857,7 +5898,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 
 	merged := mi.MergedContractRegistry()
 	if merged == nil {
-		return 0
+		return evicted > 0, 0
 	}
 
 	// Inline HTTP wrapper callers (T2.4). Codebases that route every
@@ -5936,33 +5977,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 		for name := range bareTypeNames {
 			names = append(names, name)
 		}
-		matchesByName := mi.graph.FindNodesByNames(names)
-		lookup := func(name, repoHint string) []string {
-			matches := matchesByName[name]
-			if len(matches) == 0 {
-				return nil
-			}
-			ids := make([]string, 0, len(matches))
-			for _, n := range matches {
-				if n.Kind != graph.KindType && n.Kind != graph.KindInterface {
-					continue
-				}
-				ids = append(ids, n.ID)
-			}
-			// Prefer same-repo when multiple match.
-			if len(ids) > 1 && repoHint != "" {
-				var sameRepo []string
-				for _, id := range ids {
-					if strings.HasPrefix(id, repoHint+"/") {
-						sameRepo = append(sameRepo, id)
-					}
-				}
-				if len(sameRepo) > 0 {
-					return sameRepo
-				}
-			}
-			return ids
-		}
+		lookup := mi.contractTypeLookupLocked(mi.graph.FindNodesByNames(names))
 		for _, cr := range registries {
 			cr.UpgradeBareTypeRefs(lookup)
 		}
@@ -5994,7 +6009,6 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 	contracts.BindProviderSymbols(merged, g)
 
 	result := contracts.Match(merged)
-	added := 0
 	// Track which topic nodes we've already materialised so the loop
 	// emits one node per (broker, topic) bucket even when a topic has
 	// fan-out across many consumers. The dedupe key is the topic
@@ -6046,7 +6060,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 	// the participating contract nodes. The pass evicts the previous
 	// bridge generation internally, so it stays idempotent across
 	// reconciles and drops bridges whose contracts disappeared.
-	MaterializeContractBridges(g, result.Matched)
+	bridges := MaterializeContractBridges(g, result.Matched)
 
 	// Topic nodes whose producer and consumer edges all evaporated
 	// since the previous reconcile remain in the graph as leaf
@@ -6056,7 +6070,7 @@ func (mi *MultiIndexer) ReconcileContractEdges() int {
 	// neighbors). Worth revisiting if topic churn ever bloats the
 	// graph; in the meantime we lean on EvictRepo / EvictFile to
 	// reclaim memory when a whole repo's topic vocabulary changes.
-	return added
+	return evicted > 0 || len(reconcileEdges) > 0 || bridges > 0, added
 }
 
 // appendTopicEdges stages one topic match into the reconciliation generation.

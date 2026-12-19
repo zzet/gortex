@@ -459,6 +459,9 @@ func makeEditProbeTrafficPlanSized(c Corpus, seed int64, count, editors int, mea
 		declaration, call := false, false
 		for _, decl := range parsed.Decls {
 			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == probeMarker && fn.Body != nil {
+				if fn.Recv != nil {
+					return editProbePlan{}, errors.New("edit template for Go must declare the marker as a function without a receiver")
+				}
 				declaration = true
 				ast.Inspect(fn.Body, func(n ast.Node) bool {
 					if expr, ok := n.(*ast.CallExpr); ok {

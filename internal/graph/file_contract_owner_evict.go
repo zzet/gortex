@@ -47,75 +47,10 @@ func (g *Graph) evictFileNodesLocked(paths map[string]struct{}, bumpDeletedNodeR
 		return 0, 0, false
 	}
 
-	doomed := make(map[string]*Node, len(original))
-	touched := make(map[string]*Node)
-	liveOwners := make(map[string]int)
-	legacySurvives := make(map[string]bool)
-	dependents := make(map[string][]string)
-	var queue []string
-	for id, node := range original {
-		if node.Kind != KindContract {
-			doomed[id] = node
-		}
-	}
-	touch := func(node *Node) {
-		if node == nil || node.Kind != KindContract {
-			return
-		}
-		if _, seen := touched[node.ID]; seen {
-			return
-		}
-		touched[node.ID] = node
-		legacySurvives[node.ID] = contractFileLegacyScalarSurvives(node, paths)
-		shard := g.shardFor(node.ID)
-		for _, edge := range shard.inEdges[node.ID] {
-			if edge == nil {
-				continue
-			}
-			sourceID := edge.From
-			if g.contractFileOwnerSurvivesLocked(edge, sourceID, paths, doomed) {
-				liveOwners[node.ID]++
-				dependents[sourceID] = append(dependents[sourceID], node.ID)
-			}
-		}
-		if liveOwners[node.ID] == 0 && !legacySurvives[node.ID] {
-			queue = append(queue, node.ID)
-		}
-	}
-	touchOwnerTargets := func(id string) {
-		shard := g.shardFor(id)
-		for _, edge := range shard.outEdges[id] {
-			if edge != nil && contractFileOwnerKind(edge.Kind) {
-				targetID := edge.To
-				touch(g.shardFor(targetID).nodes[targetID])
-			}
-		}
-	}
-	for id, node := range original {
-		touch(node)
-		// A source record in the removed file is not a surviving owner even
-		// when that source happens to be a retained shared canonical node.
-		touchOwnerTargets(id)
-	}
-	for next := 0; next < len(queue); next++ {
-		id := queue[next]
-		if _, removed := doomed[id]; removed {
-			continue
-		}
-		doomed[id] = touched[id]
-		// Each live incoming owner was counted once when its target was
-		// discovered. Decrement only those dependent targets, without
-		// rescanning their adjacency for every newly doomed source.
-		for _, targetID := range dependents[id] {
-			liveOwners[targetID]--
-			if liveOwners[targetID] == 0 && !legacySurvives[targetID] {
-				queue = append(queue, targetID)
-			}
-		}
-		// Follow only newly doomed ownership sources, not the entire graph.
-		// Newly discovered targets exclude already-doomed incoming owners.
-		touchOwnerTargets(id)
-	}
+	doomed, touched := contractFileFrontier(paths, original,
+		func(id string) *Node { return g.shardFor(id).nodes[id] },
+		func(id string) []*Edge { return g.shardFor(id).inEdges[id] },
+		func(id string) []*Edge { return g.shardFor(id).outEdges[id] })
 
 	// A kept canonical may still describe the exact removed legacy scalar.
 	// Copy metadata under the held lock; do not overwrite a sibling snapshot or
@@ -152,7 +87,7 @@ func (g *Graph) evictFileNodesLocked(paths map[string]struct{}, bumpDeletedNodeR
 			}
 			key := shard.inEdgeKeys[id][i]
 			sourceID := edge.From
-			if _, removed := doomed[sourceID]; removed {
+			if _, removed := doomed[edge.From]; removed {
 				continue // normal source eviction removes this owner
 			}
 			if _, removed := paths[edge.FilePath]; removed {
@@ -205,6 +140,120 @@ func (g *Graph) evictFileNodesLocked(paths map[string]struct{}, bumpDeletedNodeR
 	return nodesRemoved, edgesRemoved, scalarInvalidated
 }
 
+// OffFileContractOrphans computes the additional identities that lose their
+// final owner when a private build withdraws whole files. The caller already
+// holds the generation snapshot. Index only ownership endpoints, never the
+// (potentially much larger) call graph, and freeze the answer before writes.
+func OffFileContractOrphans(nodes []*Node, edges []*Edge, paths map[string]struct{}) map[string]*Node {
+	incoming, outgoing := make(map[string][]*Edge), make(map[string][]*Edge)
+	byID := make(map[string]*Node)
+	for _, edge := range edges {
+		if edge == nil || !contractFileOwnerKind(edge.Kind) {
+			continue
+		}
+		incoming[edge.To] = append(incoming[edge.To], edge)
+		outgoing[edge.From] = append(outgoing[edge.From], edge)
+	}
+	if len(outgoing) == 0 {
+		return nil
+	}
+	original := make(map[string]*Node)
+	for _, n := range nodes {
+		if n == nil || (incoming[n.ID] == nil && outgoing[n.ID] == nil) {
+			continue
+		}
+		byID[n.ID] = n
+		if _, removed := paths[n.FilePath]; removed {
+			original[n.ID] = n
+		}
+	}
+	doomed, _ := contractFileFrontier(paths, original,
+		func(id string) *Node { return byID[id] },
+		func(id string) []*Edge { return incoming[id] },
+		func(id string) []*Edge { return outgoing[id] })
+	for id := range original {
+		delete(doomed, id)
+	}
+	return doomed
+}
+
+// contractFileFrontier is the shared owner closure for the live graph and a
+// frozen build snapshot. Only the live graph goes on to invalidate retained
+// scalars: withdrawal removes even a shared canonical at a withdrawn path,
+// after proving that its lower layer serves that identity.
+func contractFileFrontier(paths map[string]struct{}, original map[string]*Node,
+	nodeByID func(string) *Node, incoming, outgoing func(string) []*Edge,
+) (map[string]*Node, map[string]*Node) {
+	doomed := make(map[string]*Node, len(original))
+	touched := make(map[string]*Node)
+	liveOwners := make(map[string]int)
+	legacySurvives := make(map[string]bool)
+	dependents := make(map[string][]string)
+	var queue []string
+	for id, node := range original {
+		if node.Kind != KindContract {
+			doomed[id] = node
+		}
+	}
+	touch := func(node *Node) {
+		if node == nil || node.Kind != KindContract {
+			return
+		}
+		if _, seen := touched[node.ID]; seen {
+			return
+		}
+		touched[node.ID] = node
+		legacySurvives[node.ID] = contractFileLegacyScalarSurvives(node, paths)
+		for _, edge := range incoming(node.ID) {
+			if edge == nil || !contractFileOwnerKind(edge.Kind) {
+				continue
+			}
+			sourceID := edge.From
+			if contractFileOwnerSurvives(edge, nodeByID(sourceID), paths, doomed) {
+				liveOwners[node.ID]++
+				dependents[sourceID] = append(dependents[sourceID], node.ID)
+			}
+		}
+		if liveOwners[node.ID] == 0 && !legacySurvives[node.ID] {
+			queue = append(queue, node.ID)
+		}
+	}
+	touchOwnerTargets := func(id string) {
+		for _, edge := range outgoing(id) {
+			if edge != nil && contractFileOwnerKind(edge.Kind) {
+				targetID := edge.To
+				touch(nodeByID(targetID))
+			}
+		}
+	}
+	for id, node := range original {
+		touch(node)
+		// A source record in the removed file is not a surviving owner even
+		// when that source happens to be a retained shared canonical node.
+		touchOwnerTargets(id)
+	}
+	for next := 0; next < len(queue); next++ {
+		id := queue[next]
+		if _, removed := doomed[id]; removed {
+			continue
+		}
+		doomed[id] = touched[id]
+		// Each live incoming owner was counted once when its target was
+		// discovered. Decrement only those dependent targets, without
+		// rescanning their adjacency for every newly doomed source.
+		for _, targetID := range dependents[id] {
+			liveOwners[targetID]--
+			if liveOwners[targetID] == 0 && !legacySurvives[targetID] {
+				queue = append(queue, targetID)
+			}
+		}
+		// Follow only newly doomed ownership sources, not the entire graph.
+		// Newly discovered targets exclude already-doomed incoming owners.
+		touchOwnerTargets(id)
+	}
+	return doomed, touched
+}
+
 func contractFileOwnerKind(kind EdgeKind) bool {
 	return kind == EdgeProvides || kind == EdgeConsumes || kind == EdgeHandlesRoute
 }
@@ -221,17 +270,13 @@ func contractFileLegacyScalarSurvives(node *Node, paths map[string]struct{}) boo
 	return !removed && !backed
 }
 
-func (g *Graph) contractFileOwnerSurvivesLocked(edge *Edge, sourceID string, paths map[string]struct{}, doomed map[string]*Node) bool {
-	if edge == nil || !contractFileOwnerKind(edge.Kind) {
-		return false
-	}
+func contractFileOwnerSurvives(edge *Edge, source *Node, paths map[string]struct{}, doomed map[string]*Node) bool {
 	if _, removed := paths[edge.FilePath]; removed {
 		return false
 	}
-	if _, removed := doomed[sourceID]; removed {
+	if _, removed := doomed[edge.From]; removed {
 		return false
 	}
-	source := g.shardFor(sourceID).nodes[sourceID]
 	if source == nil {
 		return false
 	}

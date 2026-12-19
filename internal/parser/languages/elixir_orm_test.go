@@ -142,11 +142,11 @@ func TestElixirHEEx_DedupesRepeatedComponent(t *testing.T) {
 
 func TestParseHEExComponentRefs(t *testing.T) {
 	cases := map[string][]string{
-		"<.button>x</.button>":                 {".button"},
-		"<MyApp.Card />":                       {"MyApp.Card"},
-		"<.button /><MyApp.Card />":            {".button", "MyApp.Card"},
-		"<div><span></span></div>":             {},
-		"<.button /><.button />":               {".button"},
+		"<.button>x</.button>":      {".button"},
+		"<MyApp.Card />":            {"MyApp.Card"},
+		"<.button /><MyApp.Card />": {".button", "MyApp.Card"},
+		"<div><span></span></div>":  {},
+		"<.button /><.button />":    {".button"},
 		"<.button class=\"x\"><MyApp.UI.Card>y</MyApp.UI.Card></.button>": {".button", "MyApp.UI.Card"},
 	}
 	for input, want := range cases {

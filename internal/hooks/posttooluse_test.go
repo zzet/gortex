@@ -59,7 +59,7 @@ func stubBridge(
 
 	prev := fileSummaryFn
 	t.Cleanup(func() { fileSummaryFn = prev })
-	fileSummaryFn = func(_, path string) (*hookFileSummary, bool) {
+	fileSummaryFn = func(_, path string, _ *hookFileQuery) (*hookFileSummary, bool) {
 		s, ok := summaries[path]
 		if !ok || len(s.Symbols) == 0 {
 			return nil, false

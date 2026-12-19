@@ -24,11 +24,11 @@ import (
 // supported; callers should hold one DaemonBackend per goroutine if
 // they need it.
 type DaemonBackend struct {
-	cmd  *exec.Cmd
+	cmd   *exec.Cmd
 	stdin io.WriteCloser
-	out  *bufio.Reader
-	mu   sync.Mutex
-	id   int
+	out   *bufio.Reader
+	mu    sync.Mutex
+	id    int
 }
 
 // NewDaemonBackend spawns `gortex mcp` and performs the MCP handshake.

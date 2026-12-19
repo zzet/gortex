@@ -621,7 +621,7 @@ func scriptReadAnswer(scripts []analyzedScript, second bool, dirs commandDirs, c
 			reason.WriteString("  - text inside it: `search(operation:\"text\", query:\"<literal>\")`\n")
 			reason.WriteString(gcxTip)
 			reason.WriteString(toolref.MCPRequiredLine())
-			return enrichResult{deny: true, reason: reason.String()}, true
+			return enrichResult{deny: true, reason: reason.String(), onDowngrade: shellReadAdvice}, true
 		}
 	}
 
@@ -690,7 +690,11 @@ func enrichBashWalks(r enrichResult, candidates []walkCandidate, deadline time.T
 				continue // only the directory's own files are read
 			}
 			if hasSource, probeOK := scopeTrackedFn(c.cwd, at); hasSource && probeOK {
-				return enrichResult{deny: true, reason: walkDeny(w.root)}
+				return enrichResult{
+					deny:        true,
+					reason:      walkDeny(w.root),
+					onDowngrade: "[Gortex] Directory walk allowed. For indexed source, `search` supports text and symbol lookups.",
+				}
 			}
 		}
 	}

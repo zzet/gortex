@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -46,8 +48,6 @@ type ownedBudgetCarryStore struct {
 	armed    atomic.Bool
 	observed chan ownedBudgetCarryResult
 }
-
-var errOwnedBudgetRelease = errors.New("test-only reader lease released")
 
 func (s *ownedBudgetCarryStore) GetOutEdgesByNodeIDsWithMetadataContext(ctx context.Context, ids []string, limit int) (map[string][]*graph.Edge, bool, error) {
 	if _, marked := ctx.Value(checkedProjectionReadObserverKey{}).(checkedProjectionReadObserver); !marked || !s.armed.CompareAndSwap(true, false) {

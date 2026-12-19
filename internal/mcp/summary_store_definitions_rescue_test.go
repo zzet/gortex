@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -104,6 +106,15 @@ func TestFullAckSummaryServesOwnStoreDefinitionsWhenWindowExpires(t *testing.T) 
 	}
 }
 
+// Many editors on one file: another editor's write lands after this editor's
+// full ACK, so the next summary defers its projection of the file and holds no
+// content-match proof, and its 30ms store read expires too. The summary must
+// still carry the file's last published definitions, labelled pending with the
+// deferral and store_busy, rather than an empty node list.
+func TestFullAckSummaryServesPublishedDefinitionsWhenProjectionDeferred(t *testing.T) {
+	testFullAckSummaryStoreDefinitions(t, "deferred_other_editor_write")
+}
+
 func testFullAckSummaryStoreDefinitions(t *testing.T, scenario string) {
 	t.Helper()
 	selectedProjectionRegistry(t)
@@ -196,8 +207,17 @@ func testFullAckSummaryStoreDefinitions(t *testing.T, scenario string) {
 	if scenario == "editing_context_unchanged" {
 		operation = "editing_context"
 	}
+	read := base
+	const otherID = "main.go::OtherEditorEdit"
+	if scenario == "deferred_other_editor_write" {
+		// Another editor's write is on disk but not yet indexed, and the
+		// projection allowance is spent before this file is reached, as on a
+		// saturated host. The request defers the file with no proof.
+		require.NoError(t, os.WriteFile(path, bytes.Replace(raw, []byte("OwnRescueEdit"), []byte("OtherEditorEdit"), 1), 0600))
+		read = context.WithValue(base, projectedReadBudgetKey{}, time.Nanosecond)
+	}
 	backend.arm()
-	result := snapshotRegisteredCall(t, s, base, 3, "read", map[string]any{
+	result := snapshotRegisteredCall(t, s, read, 3, "read", map[string]any{
 		"operation": operation, "target": map[string]any{"file": path},
 		"output": map[string]any{"format": "json", "max_bytes": 0},
 	})
@@ -212,7 +232,11 @@ func testFullAckSummaryStoreDefinitions(t *testing.T, scenario string) {
 	require.True(t, scopes[0].hasWindow)
 	require.NotNil(t, backend.selected)
 	require.Empty(t, requestProjectionLayers(backend.selected), "no request-local layer can answer")
-	require.Empty(t, requestDeferredProjectionFiles(backend.selected))
+	if scenario == "deferred_other_editor_write" {
+		require.Equal(t, "external_write", requestDeferredProjectionFiles(backend.selected)["main.go"])
+	} else {
+		require.Empty(t, requestDeferredProjectionFiles(backend.selected))
+	}
 
 	freshness, ok := reply["freshness"].(map[string]any)
 	require.True(t, ok, "%v", reply)
@@ -243,6 +267,12 @@ func testFullAckSummaryStoreDefinitions(t *testing.T, scenario string) {
 		require.Empty(t, nodes)
 		return
 	}
+	if scenario == "deferred_other_editor_write" {
+		require.Contains(t, ids, ownID, "a deferred file must keep its last published definitions, not an empty summary: %v", reply)
+		require.NotContains(t, ids, otherID, "the unindexed bytes do not answer")
+		require.Equal(t, "external_write", freshness["file_reason"], "the published rows stay labelled with the deferral")
+		require.Contains(t, freshness["pending_files"], "main.go")
+	}
 	if scenario == "own_definition" {
 		require.Contains(t, ids, ownID, "the summary after a full ACK must contain the edited file's own definition: %v", reply)
 		require.Equal(t, "main.go", ids[ownID]["file_path"])
@@ -254,7 +284,7 @@ func testFullAckSummaryStoreDefinitions(t *testing.T, scenario string) {
 	require.LessOrEqual(t, rescue.budget, 100*time.Millisecond)
 	require.True(t, rescue.hasWindow)
 	require.LessOrEqual(t, rescue.windowLeft, time.Duration(0), "the rescue does not depend on the projection window")
-	if scenario == "own_definition" {
+	if scenario == "own_definition" || scenario == "deferred_other_editor_write" {
 		return
 	}
 	if scenario == "refused_stale_scope" {

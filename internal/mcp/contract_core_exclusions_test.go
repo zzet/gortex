@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -40,10 +42,6 @@ func openContractCoreExclusionStore(t *testing.T) *store_sqlite.Store {
 		{From: "a", To: "c", Kind: graph.EdgeReadsConfig},
 	})
 	return store
-}
-
-func contractCoreExclusionReader(reader graph.Reader, ctx context.Context, cache *contractCoreExclusionCache, timing *rerank.CoreEdgeTiming) graph.Reader {
-	return wrapContractCoreEdges(&contractCoreEdges{Reader: reader, ctx: ctx, edgeTiming: timing, exclusions: cache})
 }
 
 type contractCoreEdgeReads struct {

@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -10,31 +12,11 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/zzet/gortex/internal/search/trigram"
 )
 
 // The checkout searcher's tests run against the coordinator fixture, so the
 // worktree is a real linked one and the generations the searcher reads its
 // corpus from are the production builder's.
-
-// worktreeWrite replaces one file in a checkout without committing it.
-func worktreeWrite(t *testing.T, dir, name, body string) {
-	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
-		t.Fatalf("write %s: %v", name, err)
-	}
-}
-
-// grepPaths returns the paths a search matched, sorted by the searcher's own
-// order, so an assertion reads as a set of files rather than as line offsets.
-func grepPaths(matches []trigram.Match) []string {
-	out := make([]string, 0, len(matches))
-	for _, m := range matches {
-		out = append(out, m.Path)
-	}
-	return out
-}
 
 func fileContains(t *testing.T, path, want string) bool {
 	t.Helper()
@@ -59,7 +41,7 @@ func TestCheckoutSearcherReadsTheCheckoutRootNotTheCanonicalOne(t *testing.T) {
 		t.Fatalf("remove gone.go from the worktree: %v", err)
 	}
 
-	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
 	coordinatorReconcile(t, c)
 
 	searcher, err := c.textSearcher(context.Background())
@@ -97,7 +79,7 @@ func TestCheckoutSearcherServesTheRoutedCheckoutThroughTheLifecycle(t *testing.T
 	f := newCoordinatorFixture(t)
 	worktreeWrite(t, f.worktree, "island.go", "package fixture\n\nfunc Island() {\n\t// zephyr-marker\n}\n")
 
-	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
 	coordinatorReconcile(t, c)
 	l := &CheckoutLifecycle{coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
 

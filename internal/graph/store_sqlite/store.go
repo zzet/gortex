@@ -601,6 +601,9 @@ type storeCore struct {
 	denseIndexesMissing atomic.Pointer[[]bulkDroppableIndex]
 
 	// Prepared statements (compiled once in Open, closed in Close).
+	stmtRefViewAdmission    *sql.Stmt
+	stmtAdoptRefView        *sql.Stmt
+	stmtSupersedeRefView    *sql.Stmt
 	stmtInsertNode          *sql.Stmt
 	stmtGetNode             *sql.Stmt
 	stmtGetNodeByQual       *sql.Stmt
@@ -1018,6 +1021,10 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	if _, err := db.Exec(schemaSQL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite schema: %w", err)
+	}
+	if err := ensureBareOwnerTargetIntent(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite bare owner journal: %w", err)
 	}
 	// Add the promoted node columns to databases created before they
 	// existed (CREATE TABLE IF NOT EXISTS won't alter an existing table).
@@ -1656,15 +1663,16 @@ func (s *walCheckpointSchedule) attempt(now time.Time, walPath string, checkpoin
 
 // attemptYielding is attempt with the build lane consulted (see
 // checkpoint_cycle_yield.go): a due attempt is deferred — without backoff,
-// to the next poll — while a mutation cycle holds the lane, until the
-// deferral bound passes with the WAL above its threshold, when one forced
-// (non-yielding) PASSIVE runs. An attempt a cycle cut short counts toward the
-// same bound and does not back off either.
+// to the next poll — while a mutation cycle holds the lane, until the lane
+// has kept it off for the bound without WAL progress and the WAL is above its
+// threshold, when one forced (non-yielding, writer-free, paced) PASSIVE runs,
+// even over the reclaim's threshold. An attempt a cycle cut short counts
+// toward the same bound and does not back off either.
 func (s *walCheckpointSchedule) attemptYielding(now time.Time, walPath string, lane cycleLane, checkpoint func(forced bool) (complete, retry bool)) bool {
 	if now.Before(s.nextPeriodic) && !s.gate.due(now, walPath) {
 		return false
 	}
-	if owned, policyBytes, threshold := lane.reclaimOwner(walPath); owned {
+	if owned, policyBytes, threshold := lane.reclaimOwner(walPath); owned && !s.cycle.starvedPast(now, lane) {
 		if s.passive != nil {
 			s.passive.update(func(st *WALPassiveStats) { st.StoodAsideReclaim++; st.LastOutcome = "stood_aside_reclaim" })
 		}
@@ -1675,7 +1683,7 @@ func (s *walCheckpointSchedule) attemptYielding(now time.Time, walPath string, l
 		// the copy.
 		return false
 	}
-	run, forced := s.cycle.decide(now, lane.busy(), lane.maxDeferral, func() bool { return s.gate.over(walPath) })
+	run, forced := s.cycle.decide(now, lane.busy(), lane.maxDeferral, lane.progressMark, func() bool { return s.gate.over(walPath) })
 	if !run {
 		lane.noteDeferral()
 		if s.passive != nil {
@@ -2142,6 +2150,7 @@ func (s *Store) Close() (closeErr error) {
 		log.Printf("store_sqlite: close checkpoint skipped policy=skip wal_bytes=%d", walFileSize(s.dbPath+"-wal"))
 	}
 	stmts := []*sql.Stmt{
+		s.stmtRefViewAdmission, s.stmtAdoptRefView, s.stmtSupersedeRefView,
 		s.stmtInsertNode, s.stmtGetNode, s.stmtGetNodeByQual,
 		s.stmtFindByName, s.stmtFindByNameInRepo,
 		s.stmtFileNodes, s.stmtRepoNodes,
@@ -2257,6 +2266,10 @@ func (s *Store) prepare() error {
 		s.preparedSQL = append(s.preparedSQL, q)
 		prepOn(s.writerDB, out, q)
 	}
+
+	prepWrite(&s.stmtRefViewAdmission, refViewAdmissionSQL)
+	prepWrite(&s.stmtAdoptRefView, adoptRefViewSQL)
+	prepWrite(&s.stmtSupersedeRefView, supersedeRefViewSQL)
 
 	// The insert list leads with view_gen; the read list does not, because a
 	// scanned row becomes a graph.Node, which carries no generation.
@@ -4043,9 +4056,10 @@ func panicOnFatal(err error) {
 	if errors.Is(err, sql.ErrConnDone) || isStoreClosedErr(err) {
 		return
 	}
-	// Keep sealed lifecycle refusals and actual SQLite-full failures typed so
-	// index/build recovery recognizes them without absorbing other panics.
-	if errors.Is(err, ErrPayloadGenerationSealed) || isSQLiteFullFailure(err) {
+	// Keep sealed lifecycle refusals and actual SQLite full-volume and I/O
+	// failures typed so index/build and watcher recovery recognize them
+	// without absorbing other panics. A full disk can surface as either code.
+	if errors.Is(err, ErrPayloadGenerationSealed) || isSQLiteFullFailure(err) || isSQLiteIOFailure(err) {
 		panic(&StorageError{err: err})
 	}
 	panic(fmt.Errorf("store_sqlite: %w", err))

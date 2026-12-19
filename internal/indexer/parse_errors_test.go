@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -5,7 +7,6 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
-	"github.com/zzet/gortex/internal/parser/languages"
 	gosit "github.com/zzet/gortex/internal/parser/tsitter/golang"
 )
 
@@ -77,7 +78,3 @@ func TestStampParseErrors_NilTreeSafe(t *testing.T) {
 		}
 	}
 }
-
-// silence unused-import warning if golang.go doesn't ship with the
-// reference grammar in some build configurations.
-var _ = languages.NewGoExtractor

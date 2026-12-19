@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -14,31 +16,6 @@ import (
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 )
-
-// utf16LEWithBOM encodes s as UTF-16LE with the byte-order mark a Windows
-// tooling writer puts on the file.
-func utf16LEWithBOM(t *testing.T, s string) []byte {
-	t.Helper()
-	units := utf16.Encode([]rune(s))
-	out := make([]byte, 0, 2+len(units)*2)
-	out = append(out, 0xFF, 0xFE)
-	for _, u := range units {
-		out = append(out, byte(u), byte(u>>8))
-	}
-	return out
-}
-
-// utf16BEWithBOM encodes s as UTF-16BE with the byte-order mark.
-func utf16BEWithBOM(t *testing.T, s string) []byte {
-	t.Helper()
-	units := utf16.Encode([]rune(s))
-	out := make([]byte, 0, 2+len(units)*2)
-	out = append(out, 0xFE, 0xFF)
-	for _, u := range units {
-		out = append(out, byte(u>>8), byte(u))
-	}
-	return out
-}
 
 // utf16LENoBOM encodes s as UTF-16LE without a mark — the shape only the
 // alternating-NUL heuristic can recognise.
@@ -214,6 +191,28 @@ func TestSilentZeroLedgerLifecycle(t *testing.T) {
 	idx.noteFileIndexFailure(filepath.Join(dir, "broken.go"), nil)
 	idx.flushFileIndexFailures()
 	require.Empty(t, LoadFileIndexFailures(g, ""))
+}
+
+// TestIndexReportsDartFileTheGrammarCannotParse is the #2232 shape: a Dart
+// file whose only class sits in syntax the grammar can't parse used to index
+// with no symbols and no failure. It must land in the failure ledger, while a
+// clean sibling must not.
+func TestIndexReportsDartFileTheGrammarCannotParse(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "broken.dart"),
+		[]byte("final class X {\n  A get a => f(c;\n}\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "closed.dart"),
+		[]byte("final class Y {\n  A get a => f(c);\n}\n"), 0o644))
+
+	g := graph.New()
+	idx := newContentSourceIndexer(t, g)
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+
+	rows := LoadFileIndexFailures(g, "")
+	require.Len(t, rows, 1)
+	require.Equal(t, "broken.dart", filepath.Base(rows[0].Path))
+	require.Contains(t, rows[0].Error, "no symbols")
 }
 
 // TestSilentZeroExtraction pins the detector: only a partial-health file

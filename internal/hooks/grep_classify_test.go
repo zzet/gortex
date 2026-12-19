@@ -12,6 +12,9 @@ func TestClassifyGrepPattern(t *testing.T) {
 		{"snake_case", "find_usages", GrepPatternSymbol},
 		{"dotted qualified", "pkg.Handler", GrepPatternSymbol},
 		{"slash path", "internal/hooks", GrepPatternSymbol},
+		{"trailing dot", "pkg.", GrepPatternSkip},
+		{"trailing slash", "pkg/", GrepPatternSkip},
+		{"empty qualifier", "pkg..Handler", GrepPatternSkip},
 		{"leading underscore", "_internal", GrepPatternSymbol},
 		{"mixed camel", "HTTPClient", GrepPatternSymbol},
 

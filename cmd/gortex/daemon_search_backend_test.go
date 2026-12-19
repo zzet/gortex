@@ -124,12 +124,14 @@ func (stubVectorDelegate) SimilarTo([]float32, int) ([]graph.VectorHit, error) {
 // statusEmbedder satisfies embedding.Provider for hybrid construction.
 type statusEmbedder struct{}
 
-func (statusEmbedder) Embed(context.Context, string) ([]float32, error) { return []float32{1, 0, 0}, nil }
+func (statusEmbedder) Embed(context.Context, string) ([]float32, error) {
+	return []float32{1, 0, 0}, nil
+}
 func (statusEmbedder) EmbedBatch(context.Context, []string) ([][]float32, error) {
 	return nil, nil
 }
 func (statusEmbedder) Dimensions() int { return 3 }
-func (statusEmbedder) Close() error     { return nil }
+func (statusEmbedder) Close() error    { return nil }
 
 func TestResolveSearchBackend_ReportsHybridVectorChannel(t *testing.T) {
 	// #790 triage failure: the status row names only the peeled text backend,

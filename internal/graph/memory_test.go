@@ -91,7 +91,7 @@ func TestRepoMemoryEstimate_IdempotentAddDoesNotDoubleCount(t *testing.T) {
 	g.AddNode(n2)
 	e := &Edge{From: n1.ID, To: n2.ID, Kind: "CALLS", FilePath: "a", Line: 10}
 	g.AddEdge(e)
-	g.AddEdge(e) // same identity — must not double-count
+	g.AddEdge(e)  // same identity — must not double-count
 	g.AddNode(n1) // same identity — must not double-count nodes
 
 	est := g.RepoMemoryEstimate("r")

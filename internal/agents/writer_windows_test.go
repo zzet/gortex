@@ -3,12 +3,16 @@
 package agents
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/zzet/gortex/internal/platform"
 )
 
 // openExclusiveNoDelete opens path with a share mode that omits
@@ -87,8 +91,12 @@ func TestAtomicWriteFileFailsWhenHeldThroughout(t *testing.T) {
 	h := openExclusiveNoDelete(t, path)
 	defer func() { _ = syscall.CloseHandle(h) }()
 
-	if err := AtomicWriteFile(path, []byte("new"), 0o644); err == nil {
+	err := AtomicWriteFile(path, []byte("new"), 0o644)
+	if err == nil {
 		t.Fatal("expected AtomicWriteFile to fail while the file is held open throughout")
+	}
+	if !errors.Is(err, platform.ErrSharingViolation) && !strings.Contains(err.Error(), "access denied after retrying") {
+		t.Fatalf("expected sharing violation or retried access-denied error, got: %v", err)
 	}
 	if got, _ := os.ReadFile(path); string(got) != "old" {
 		t.Fatalf("a failed write must not corrupt the destination: got %q", got)

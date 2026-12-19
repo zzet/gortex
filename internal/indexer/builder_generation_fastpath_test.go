@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -55,23 +57,6 @@ func newFastPathTestBuilder(t *testing.T) (*SparseGenerationBuilder, *store_sqli
 		Config:   config.IndexConfig{},
 		Logger:   zap.NewNop(),
 	}, store
-}
-
-func fastPathGenerationIdentity(layerID string) GenerationIdentity {
-	return GenerationIdentity{
-		OwnerKind:            "dedicated_graph",
-		GraphID:              "graph",
-		LayerID:              layerID,
-		CheckoutID:           "checkout",
-		GenerationKind:       CommitLayerGenerationKind,
-		LowerViewFingerprint: "lower",
-		TreeOID:              "tree",
-		ProvenanceCommitOID:  "commit",
-		ConfigHash:           "config",
-		ExtractorVersions:    "extractors",
-		ResolverVersion:      "resolver",
-		CreatedAt:            1,
-	}
 }
 
 func fastPathBuildRequest(t *testing.T, store *store_sqlite.Store, target source.ContentSource, layerID string) BuildRequest {

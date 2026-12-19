@@ -698,8 +698,8 @@ func mergedImpact(impact map[string]*analysis.ImpactResult) *analysis.ImpactResu
 		if ir == nil {
 			continue
 		}
-		for depth, entries := range ir.ByDepth {
-			for _, e := range entries {
+		for depth := range ir.ByDepth {
+			for _, e := range ir.ScoredAtDepth(depth) {
 				key := fmt.Sprintf("%d|%s", depth, e.ID)
 				if seen[key] {
 					continue

@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -91,18 +93,6 @@ func TestDiversifyByFile_BreakdownStaysAligned(t *testing.T) {
 				i, gotBreakdown[i].Node.ID, gotNodes[i].ID)
 		}
 	}
-}
-
-func equalStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // TestDiversifyByFile_DeclarationsStayAboveBindings pins that a file's
