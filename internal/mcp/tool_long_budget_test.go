@@ -101,6 +101,19 @@ func TestFacadeCallsShareLegacyBudget(t *testing.T) {
 	}
 }
 
+func TestAnalyzeBudgetKindSelectionDoesNotAllocate(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	for _, args := range []map[string]any{
+		{"kind": "retrieval_log"},
+		{"options": map[string]any{"kind": "inspections"}},
+	} {
+		allocations := testing.AllocsPerRun(100, func() {
+			srv.ToolBudget("analyze", args)
+		})
+		assert.Zero(t, allocations, "%v", args)
+	}
+}
+
 // Every analyze kind the expensive-analysis gate admits one at a time is a
 // whole-graph pass, so it must also be long.
 func TestExpensiveAnalyzeKindsAreLongBudget(t *testing.T) {

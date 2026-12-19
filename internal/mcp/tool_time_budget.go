@@ -17,15 +17,22 @@ func (s *Server) ToolBudget(name string, arguments map[string]any) daemon.MCPToo
 	if !isFacadeToolName(name) || s == nil || s.facades == nil {
 		return daemon.ToolBudget(name, arguments)
 	}
+	if name == "analyze" {
+		kind := requestedAnalyzeKind(arguments)
+		if spec, known := s.facades.operation(name, kind); known && spec.Legacy != name {
+			// The registered analyze aliases have fixed per-tool budgets.
+			return daemon.ToolBudget(spec.Legacy, nil)
+		}
+		if daemon.IsLongBudgetAnalyzeKind(kind) {
+			return daemon.MCPToolBudgetLong
+		}
+		return daemon.MCPToolBudgetDefault
+	}
 	req := mcpgo.CallToolRequest{}
 	req.Params.Arguments = arguments
 	operation := facadeRequestOperation(name, req)
 	spec, known := s.facades.operation(name, operation)
 	if !known {
-		// Native analyze kinds do not all have facade registry entries.
-		if name == "analyze" && daemon.IsLongBudgetAnalyzeKind(operation) {
-			return daemon.MCPToolBudgetLong
-		}
 		return daemon.MCPToolBudgetDefault
 	}
 	return daemon.ToolBudget(spec.Legacy, normalizeFacadeArguments(spec, arguments))
