@@ -130,7 +130,11 @@ func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error
 		}
 	}
 	// A sampled idle pool has a known level even in the sparse status map.
-	for _, key := range [...]string{"store_reader_inuse{pool=interactive}", "store_reader_inuse{pool=background}"} {
+	for _, key := range [...]string{
+		"store_reader_inuse{pool=interactive}",
+		"store_reader_inuse{pool=background}",
+		"store_reader_inuse{pool=catalog}",
+	} {
 		if inUse, observed := metrics.Gauges[key]; observed && inUse == 0 {
 			out.Counters[key] = 0
 		}

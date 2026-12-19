@@ -23,6 +23,7 @@ import (
 func TestViewsHealthExportsObservedReaderPoolGauges(t *testing.T) {
 	const interactiveKey = "store_reader_inuse{pool=interactive}"
 	const backgroundKey = "store_reader_inuse{pool=background}"
+	const catalogKey = "store_reader_inuse{pool=catalog}"
 	for _, mode := range []string{"disk", "memory"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
@@ -97,8 +98,11 @@ func TestViewsHealthExportsObservedReaderPoolGauges(t *testing.T) {
 			if mode == "disk" {
 				assert.Contains(t, exported.Counters, backgroundKey)
 				assert.Zero(t, exported.Counters[backgroundKey])
+				assert.Contains(t, exported.Counters, catalogKey)
+				assert.Zero(t, exported.Counters[catalogKey])
 			} else {
 				assert.NotContains(t, exported.Counters, backgroundKey)
+				assert.NotContains(t, exported.Counters, catalogKey)
 			}
 			registry := viewmetrics.Read()
 			assert.NotContains(t, registry.Gauges, interactiveKey)
