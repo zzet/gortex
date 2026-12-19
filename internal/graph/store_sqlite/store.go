@@ -137,12 +137,18 @@ type storeCore struct {
 	// checkpoint before any of them touches the physical writer. It lives on
 	// the shared core so every AtGeneration handle sees one token.
 	backgroundCheckpoint backgroundCheckpointCoordination
-	// The interactive and background readers have separate connection limits.
+	// Interactive, background and catalog readers have separate connection limits.
 	// The writer remains capped at one. Memory stores share one max-one
 	// handle because independent :memory: connections see different databases.
 	db           *sql.DB
 	backgroundDB *sql.DB
+	catalogDB    *sql.DB
 	writerDB     *sql.DB
+	// Shared across the base handle and every generation.
+	catalogReadEpoch  atomic.Uint64
+	catalogRootCache  catalogReadCache[catalogRootKey, []Checkout]
+	catalogGraphCache catalogReadCache[string, []DedicatedGraph]
+	catalogRouteCache catalogReadCache[string, catalogRouteResult]
 	// previewRank is the long-lived graph-preview ranking connection
 	// (graph_preview_conn.go), opened on first use and closed with the store.
 	previewRank previewRankPool
@@ -894,11 +900,22 @@ var ErrSchemaRebuildRequired = errors.New("store_sqlite: on-disk schema is incom
 // defaults (currentSchemaVersion, schemaMigrations) and the WithRebuild flag.
 const (
 	// Each reader can map a SQLite window and grow its own page cache.
-	// Bound both classes and expire connections after a quiet period.
+	// Bound each pool and expire connections after a quiet period.
 	sqliteMaxOpenConns           = 8
 	sqliteBackgroundMaxOpenConns = 2
+	sqliteCatalogMaxOpenConns    = 2
 	sqliteReaderMaxIdleTime      = 5 * time.Minute
 )
+
+// catalogReadDB returns the dedicated metadata reader pool so checkout/catalog
+// lookups never queue behind long interactive graph queries. In-memory and
+// lightweight stores share one handle.
+func (s *Store) catalogReadDB() *sql.DB {
+	if s.catalogDB != nil {
+		return s.catalogDB
+	}
+	return s.db
+}
 
 func openWith(path string, current int, migrations []schemaMigration, allowRebuild bool) (*Store, error) {
 	return openStore(path, current, migrations, openOptions{allowRebuild: allowRebuild})
@@ -1129,11 +1146,11 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		}
 	}
 
-	readDB, backgroundDB := db, db
+	readDB, backgroundDB, catalogDB := db, db, db
 	opened := false
 	defer func() {
 		if !opened {
-			_ = closeSQLitePools(readDB, backgroundDB, db)
+			_ = closeSQLitePools(readDB, backgroundDB, catalogDB, db)
 		}
 	}()
 	var readGate *sqliteReadGate
@@ -1153,6 +1170,10 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		if err != nil {
 			return nil, fmt.Errorf("sqlite open background read pool: %w", err)
 		}
+		catalogDB, err = openReadPool(path, readGate, sqliteCatalogMaxOpenConns)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite open catalog read pool: %w", err)
+		}
 	}
 
 	// The handle openWith returns owns the core: it is the only one allowed to
@@ -1160,7 +1181,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// AtGeneration share this core and leave teardown to this one.
 	s := &Store{
 		storeCore: &storeCore{
-			db: readDB, backgroundDB: backgroundDB, writerDB: db,
+			db: readDB, backgroundDB: backgroundDB, catalogDB: catalogDB, writerDB: db,
 			readGate: readGate, dbPath: path, wiped: didWipe,
 		},
 		ownsCore: true,
@@ -1184,7 +1205,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	watchHolds(s.storeCore)
 	// A populated store opened without planner statistics would plan blind
 	// until its next cold bulk load; backfill sqlite_stat1 once here. The
-	// repair ran on a writer connection, so both reader pools are recycled
+	// repair ran on a writer connection, so all reader pools are recycled
 	// to see the new statistics (see recycleStatsReadPools), and the
 	// freshness ledger is stamped so the first runtime check does not pay a
 	// second ANALYZE for statistics that were just rebuilt.
@@ -2173,7 +2194,7 @@ func (s *Store) Close() (closeErr error) {
 			_ = st.Close()
 		}
 	}
-	return errors.Join(bulkErr, checkpointErr, previewErr, closeSQLitePools(s.db, s.backgroundDB, s.writerDB))
+	return errors.Join(bulkErr, checkpointErr, previewErr, closeSQLitePools(s.db, s.backgroundDB, s.catalogDB, s.writerDB))
 }
 
 const (

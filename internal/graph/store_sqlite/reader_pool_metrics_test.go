@@ -37,10 +37,14 @@ func TestReaderPoolMetricsReportOnDemandCheckoutStats(t *testing.T) {
 			pools := []readerPool{{label: "interactive", db: store.db}}
 			if path == "memory" {
 				require.Same(t, store.db, store.backgroundDB)
+				require.Same(t, store.db, store.catalogDB)
 				require.Same(t, store.db, store.writerDB)
 			} else {
 				require.NotSame(t, store.db, store.backgroundDB)
-				pools = append(pools, readerPool{label: "background", db: store.backgroundDB})
+				pools = append(pools,
+					readerPool{label: "background", db: store.backgroundDB},
+					readerPool{label: "catalog", db: store.catalogDB},
+				)
 			}
 
 			before := store.ReaderWaitMark()
