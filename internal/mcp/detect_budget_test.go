@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 // Phase budgets and the structured envelope of detect_changes (#1066 Part B,
