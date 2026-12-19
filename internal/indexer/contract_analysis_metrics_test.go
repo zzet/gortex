@@ -138,7 +138,13 @@ func TestContractAnalysisCountsRequestsAndJobs(t *testing.T) {
 	require.EqualValues(t, 1, fields["pp_runs"])
 	require.EqualValues(t, 0, fields["pp_reruns"])
 	require.Positive(t, yields.Load(), "the job yields to foreground work")
-	require.EqualValues(t, yields.Load(), fields["yields"], "the job line counts every call into the job's yield")
+	// The job line counts every call into the job's yield. A primary job's
+	// yield takes a bounded share of its time, so the shared yield behind it
+	// runs on at most that many calls: with a slow sleep (Windows timers) the
+	// bound skips some.
+	jobYields, ok := fields["yields"].(int64)
+	require.True(t, ok, "the job line counts the yield calls: %v", fields["yields"])
+	require.GreaterOrEqual(t, jobYields, yields.Load(), "the job line counts every call into the job's yield")
 	waited, ok := fields["yield"].(time.Duration)
 	require.True(t, ok, "the job line times the yield: %v", fields["yield"])
 	require.GreaterOrEqual(t, waited, time.Duration(yields.Load())*yieldWait, "the job line sums the time spent in the yield")

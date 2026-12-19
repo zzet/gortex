@@ -111,6 +111,10 @@ type contractAnalysisJob struct {
 	// strictWaiting reports whether a strict request waits on the job's
 	// actor now: the job's yield then takes a bounded share of its time.
 	strictWaiting func() bool
+	// primary marks a job of the primary checkout's actor. Contract reads of
+	// the primary checkout wait on its output after every edit, so its yield
+	// is always bounded, as a strict job's is.
+	primary bool
 	// linkedPolicy names the policy a linked actor's job ran under, empty
 	// for a primary actor; strict is set when a strict request started it,
 	// and gatedAt is when, on the wall clock, its policy let it start.
@@ -453,21 +457,29 @@ func (c *ContractAnalysisCoordinator) execute(job *contractAnalysisJob) string {
 }
 
 // jobYield is the yield a job's body runs with: the job's own or the
-// coordinator's, bounded while a strict request waits on the job.
+// coordinator's, bounded while a strict request waits on the job, and always
+// bounded for a primary actor's job. Contract freshness after an edit waits
+// on the primary job, and the shared yield meets foreground work at every
+// file while other agents read: unbounded, a job of about a thousand
+// checkpoints spent up to 25 s yielding. A linked job keeps its idle policy
+// and yields fully unless a strict request waits on it.
 func (c *ContractAnalysisCoordinator) jobYield(job *contractAnalysisJob) func(context.Context) error {
 	yield := c.options.Yield
 	if job.yield != nil {
 		yield = job.yield
 	}
-	if job.strictWaiting != nil {
+	switch {
+	case job.primary:
+		yield = contractStrictYield(yield, func() bool { return true }, c.now)
+	case job.strictWaiting != nil:
 		yield = contractStrictYield(yield, job.strictWaiting, c.now)
 	}
 	return yield
 }
 
 // contractStrictYieldShare is the largest share, in percent, of a job's time
-// since a strict request first waited on it that the job spends in its
-// foreground yield.
+// since a strict request first waited on it (for a primary job: since its
+// first yield) that the job spends in its foreground yield.
 const contractStrictYieldShare = 10
 
 // contractStrictYield bounds yield while strict reports a strict request

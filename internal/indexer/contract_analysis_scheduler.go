@@ -1843,6 +1843,7 @@ func (c *ContractAnalysisCoordinator) runActor(a *contractActor, want contractAc
 	}
 	c.linkJob(a, job)
 	job.strictWaiting = func() bool { return c.strict(a) }
+	job.primary = a.primary()
 	// Registered after capture succeeds and before the body starts. Returning
 	// cache custody precedes panic recovery; a panic discards its unproven state.
 	returnedCache := false
