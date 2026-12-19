@@ -129,7 +129,9 @@ func TestBackgroundScanDoesNotBlockInteractiveRead(t *testing.T) {
 		require.NotSame(t, interactive, background, "the reader classes need distinct owned pools")
 		require.Equal(t, min(8, runtime.NumCPU()), interactive.Stats().MaxOpenConnections)
 		require.Equal(t, 2, background.Stats().MaxOpenConnections)
-		pools := []*sql.DB{interactive, background}
+		require.NotSame(t, interactive, s.catalogDB)
+		require.NotSame(t, background, s.catalogDB)
+		pools := []*sql.DB{interactive, background, s.catalogDB}
 		for _, pool := range pools {
 			holdReaderPool(t, pool)()
 			require.Equal(t, pool.Stats().MaxOpenConnections, pool.Stats().Idle)
@@ -150,7 +152,10 @@ func TestBackgroundScanDoesNotBlockInteractiveRead(t *testing.T) {
 			require.Zero(t, s.readGate.activeCount())
 		}
 		reopen()
-		before := [2]sql.DBStats{interactive.Stats(), background.Stats()}
+		before := make([]sql.DBStats, len(pools))
+		for i, pool := range pools {
+			before[i] = pool.Stats()
+		}
 		s.recycleStatsReadPools()
 		for i, pool := range pools {
 			stats := pool.Stats()
