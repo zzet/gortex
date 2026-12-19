@@ -403,6 +403,9 @@ func (s *Server) handleGetEditingContext(ctx context.Context, req mcp.CallToolRe
 				return nil, errProjectedSourceMoved
 			}
 			bundle = s.canonicalEditingContext(ctx, fp, canonical)
+			if bundle == nil && ctx.Err() == nil && s.metadataReadRetryScope(req) {
+				return metadataTransientResult(ErrCodeProjectionSuperseded, "get_editing_context: "+bundleErr.Error(), ""), nil
+			}
 		}
 		if bundle == nil {
 			return mcp.NewToolResultError("get_editing_context: " + bundleErr.Error()), nil
