@@ -883,6 +883,7 @@ func (m *RefViewManager) runDetached(
 		defer releaseBuild()
 		stop := m.heartbeat(buildCtx, build)
 		defer stop()
+		buildCtx := m.gate.withAttempt(buildCtx, "ref_view", view.RefViewID, nil)
 		release, err := m.gate.Acquire(buildCtx, ViewBuildInteractive)
 		if err != nil {
 			waitErr := fmt.Errorf("indexer: wait for ref-view build admission: %w", err)
@@ -909,6 +910,7 @@ func (m *RefViewManager) runDetached(
 			Priority: viewBuildPriorityLabel(ViewBuildInteractive),
 		})()
 		result, err := m.runBuild(buildCtx, req, view, build, base, resolved, identity)
+		attemptFrom(buildCtx).finishRef(result, err)
 		done <- outcome{result: result, err: err}
 	}()
 

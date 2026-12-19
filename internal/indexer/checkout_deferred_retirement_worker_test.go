@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -183,4 +184,235 @@ func TestDeferredRetirementLoopOnDrainFiresOnRetireProgressOneShotAndContinuatio
 		<-done
 		require.Equal(t, int32(3), drains.Load(), "OnDrain must stop once it reports no more work")
 	})
+}
+
+func TestDeferredRetirementLoopPendingReclaimCadenceAndErrorBackoff(t *testing.T) {
+	t.Run("rate-limited pending cadence while pending stays true", func(t *testing.T) {
+		interval := testTimingSlack(25 * time.Millisecond)
+		var committed atomic.Int64
+		var sweeps atomic.Int32
+		var pendingAdmits atomic.Int32
+		var drains atomic.Int32
+		var drainNow atomic.Bool
+		admitTimes := make(chan time.Time, 8)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			DeferredRetirementLoop{
+				Sweep: func(context.Context) (int, bool, error) {
+					n := sweeps.Add(1)
+					if drainNow.Load() {
+						return 0, false, nil
+					}
+					committed.Add(1)
+					if n%3 == 0 {
+						return 1, true, nil
+					}
+					return 0, true, nil
+				},
+				Logger:                 zap.NewNop(),
+				BasePause:              time.Millisecond,
+				MaxBackoff:             10 * time.Millisecond,
+				Progress:               committed.Load,
+				PendingReclaimInterval: interval,
+				OnPendingReclaim: func(context.Context) bool {
+					if pendingAdmits.Add(1) <= 3 {
+						admitTimes <- time.Now()
+					}
+					return true
+				},
+				OnDrain: func(context.Context) bool {
+					drains.Add(1)
+					return false
+				},
+			}.Run(t.Context())
+		}()
+		var at [3]time.Time
+		for i := range at {
+			select {
+			case at[i] = <-admitTimes:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("pending reclaim admission %d never fired", i+1)
+			}
+		}
+		require.Zero(t, drains.Load(), "OnDrain must stay at 0 while pending stays true")
+		require.Greater(t, sweeps.Load(), int32(3), "many productive bursts must run between rate-limited admissions")
+		for i := 1; i < len(at); i++ {
+			require.GreaterOrEqual(t, at[i].Sub(at[i-1]), interval, "pending reclaim admission %d violated cooldown", i+1)
+		}
+		drainNow.Store(true)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("one-shot loop did not finish after queue drained")
+		}
+		require.Equal(t, int32(1), drains.Load(), "OnDrain must still run once pending becomes false")
+	})
+
+	t.Run("three-step drain preservation", func(t *testing.T) {
+		step := 0
+		pendingCalls := 0
+		drainCalls := 0
+		DeferredRetirementLoop{
+			Sweep: func(context.Context) (int, bool, error) {
+				step++
+				switch step {
+				case 1:
+					return 1, true, nil // productive pending burst
+				case 2:
+					return 0, true, nil // pending no-op after terminal pending reclaim
+				default:
+					return 0, false, nil // queue empties
+				}
+			},
+			Logger:    zap.NewNop(),
+			BasePause: time.Millisecond,
+			OnPendingReclaim: func(context.Context) bool {
+				pendingCalls++
+				return false
+			},
+			OnDrain: func(context.Context) bool {
+				drainCalls++
+				return false
+			},
+		}.Run(t.Context())
+		require.Equal(t, 1, pendingCalls, "terminal OnPendingReclaim must not re-probe on subsequent no-op pending sweep")
+		require.Equal(t, 1, drainCalls, "workSinceDrain must still trigger OnDrain once the queue empties")
+	})
+
+	t.Run("boot pass owed work before sweep progress", func(t *testing.T) {
+		var bootOwed atomic.Bool
+		bootOwed.Store(true)
+		step := 0
+		pendingCalls := 0
+		drainCalls := 0
+		DeferredRetirementLoop{
+			Sweep: func(context.Context) (int, bool, error) {
+				step++
+				if step <= 2 {
+					return 0, true, nil // pending without sweep progress
+				}
+				return 0, false, nil
+			},
+			Logger:          zap.NewNop(),
+			BasePause:       time.Millisecond,
+			HasPendingDrain: bootOwed.Load,
+			OnPendingReclaim: func(context.Context) bool {
+				pendingCalls++
+				bootOwed.Store(false)
+				return false
+			},
+			OnDrain: func(context.Context) bool {
+				drainCalls++
+				return false
+			},
+		}.Run(t.Context())
+		require.Equal(t, 1, pendingCalls, "externally owed boot work must trigger OnPendingReclaim before any sweep progress")
+		require.Zero(t, drainCalls, "cleared boot work with no sweep commits must not re-run OnDrain")
+	})
+
+	t.Run("HasPendingReclaim suppresses pending probes while HasPendingDrain keeps OnDrain", func(t *testing.T) {
+		step := 0
+		pendingCalls := 0
+		drainCalls := 0
+		DeferredRetirementLoop{
+			Sweep: func(context.Context) (int, bool, error) {
+				step++
+				if step <= 3 {
+					return 0, true, nil // pending backlog with only drain-only work (e.g. Windows truncation) owed
+				}
+				return 0, false, nil
+			},
+			Logger:            zap.NewNop(),
+			BasePause:         time.Millisecond,
+			HasPendingDrain:   func() bool { return true },
+			HasPendingReclaim: func() bool { return false },
+			OnPendingReclaim: func(context.Context) bool {
+				pendingCalls++
+				return false
+			},
+			OnDrain: func(context.Context) bool {
+				drainCalls++
+				return false
+			},
+		}.Run(t.Context())
+		require.Zero(t, pendingCalls, "HasPendingReclaim=false must suppress pending probes even when HasPendingDrain=true")
+		require.Equal(t, 1, drainCalls, "HasPendingDrain=true must still run OnDrain once the queue empties")
+	})
+
+	t.Run("error backoff never invokes OnPendingReclaim and preserves owed work", func(t *testing.T) {
+		step := 0
+		pendingCalls := 0
+		drainCalls := 0
+		var pendingDuringError bool
+		DeferredRetirementLoop{
+			Sweep: func(context.Context) (int, bool, error) {
+				step++
+				switch step {
+				case 1:
+					return 1, true, errors.New("transient error after partial commit")
+				case 2:
+					return 0, true, errors.New("still failing")
+				case 3:
+					return 0, true, nil // first successful pending sweep
+				default:
+					return 0, false, nil
+				}
+			},
+			Logger:     zap.NewNop(),
+			BasePause:  time.Millisecond,
+			MaxBackoff: 5 * time.Millisecond,
+			OnPendingReclaim: func(context.Context) bool {
+				if step <= 2 {
+					pendingDuringError = true
+				}
+				pendingCalls++
+				return false
+			},
+			OnDrain: func(context.Context) bool {
+				drainCalls++
+				return false
+			},
+		}.Run(t.Context())
+		require.False(t, pendingDuringError, "error sweeps must never invoke OnPendingReclaim")
+		require.Equal(t, 1, pendingCalls, "owed work must survive error backoff to the next successful pending sweep")
+		require.Equal(t, 1, drainCalls, "workSinceDrain must survive error backoff to OnDrain")
+	})
+}
+
+func BenchmarkDeferredRetirementLoopPendingNoOpBelowInterval(b *testing.B) {
+	var committed atomic.Int64
+	var admits atomic.Int64
+	i := 0
+	b.ReportAllocs()
+	DeferredRetirementLoop{
+		Sweep: func(context.Context) (int, bool, error) {
+			if i == 0 {
+				i++
+				committed.Add(1)
+				return 1, true, nil
+			}
+			if i == 1 {
+				b.ResetTimer()
+			}
+			if i <= b.N {
+				i++
+				committed.Add(1)
+				return 0, true, nil
+			}
+			b.StopTimer()
+			return 0, false, nil
+		},
+		Logger:                 zap.NewNop(),
+		BasePause:              time.Second,
+		Progress:               committed.Load,
+		PendingReclaimInterval: time.Hour,
+		OnPendingReclaim: func(context.Context) bool {
+			admits.Add(1)
+			return true
+		},
+	}.Run(b.Context())
+	if got := admits.Load(); got != 1 {
+		b.Fatalf("pending reclaim admissions = %d, want 1", got)
+	}
 }

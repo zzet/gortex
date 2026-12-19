@@ -198,6 +198,19 @@ const (
 	RetirementPassesTotal    = "views_retirement_passes_total"
 	RetirementStandDownTotal = "views_retirement_stand_down_total"
 
+	// IncrementalReclaimAttemptsTotal counts incremental freelist reclamation
+	// attempts by scheduling mode and terminal outcome.
+	IncrementalReclaimAttemptsTotal = "views_incremental_reclaim_attempts_total"
+	// IncrementalReclaimDeferralsTotal counts deferred incremental reclamation
+	// attempts by fixed deferral reason class.
+	IncrementalReclaimDeferralsTotal = "views_incremental_reclaim_deferrals_total"
+	// IncrementalReclaimPagesTotal counts logical SQLite pages removed by
+	// PRAGMA incremental_vacuum slices (distinct from physical file shrink).
+	IncrementalReclaimPagesTotal = "views_incremental_reclaim_pages_total"
+	// IncrementalReclaimPhysicalBytesTotal counts measured physical file bytes
+	// returned to the filesystem (os.Stat before - after, never inferred).
+	IncrementalReclaimPhysicalBytesTotal = "views_incremental_reclaim_physical_bytes_total"
+
 	// The committed-base (dedicated-base) publication family.
 	//
 	// These six are the measurement evidence for incremental advancement: the
@@ -747,6 +760,37 @@ const (
 	SweepRefView  = "ref_view"
 )
 
+// Incremental freelist reclamation scheduling modes.
+const (
+	ReclaimModeBoot    = "boot"
+	ReclaimModeDrain   = "drain"
+	ReclaimModePending = "pending"
+)
+
+// Incremental freelist reclamation terminal outcomes.
+const (
+	ReclaimOutcomeReclaimed = "reclaimed"
+	ReclaimOutcomeTruncated = "truncated"
+	ReclaimOutcomeDeferred  = "deferred"
+	ReclaimOutcomeSkipped   = "skipped"
+	ReclaimOutcomeCanceled  = "canceled"
+	ReclaimOutcomeError     = "error"
+)
+
+// Incremental freelist reclamation deferral reasons.
+const (
+	ReclaimDeferBootPending        = "boot_pending"
+	ReclaimDeferInFlight           = "in_flight"
+	ReclaimDeferForegroundPressure = "foreground_pressure"
+	ReclaimDeferQuietWindow        = "quiet_window"
+	ReclaimDeferBuildPressure      = "build_pressure"
+	ReclaimDeferPageReuse          = "page_reuse"
+	ReclaimDeferBusy               = "busy"
+	ReclaimDeferWALBudget          = "wal_budget"
+	ReclaimDeferTruncateBusy       = "truncate_busy"
+	ReclaimDeferProbeFailed        = "probe_failed"
+)
+
 // Ref-view selection outcomes. Every selection reports exactly one of ready,
 // adopted, building, deferred, coalesced or failed; reclaimed is the extra
 // note a selection makes when it took over a build claim a dead worker left
@@ -1006,6 +1050,23 @@ var catalog = map[string]spec{
 	RetirementStandDownTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelReason, values: retirementStandDownReasons},
 	}},
+	IncrementalReclaimAttemptsTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelMode, values: []string{ReclaimModeBoot, ReclaimModeDrain, ReclaimModePending}},
+		{name: LabelOutcome, values: []string{
+			ReclaimOutcomeReclaimed, ReclaimOutcomeTruncated, ReclaimOutcomeDeferred,
+			ReclaimOutcomeSkipped, ReclaimOutcomeCanceled, ReclaimOutcomeError,
+		}},
+	}},
+	IncrementalReclaimDeferralsTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelReason, values: []string{
+			ReclaimDeferBootPending, ReclaimDeferInFlight, ReclaimDeferForegroundPressure,
+			ReclaimDeferQuietWindow, ReclaimDeferBuildPressure, ReclaimDeferPageReuse,
+			ReclaimDeferBusy, ReclaimDeferWALBudget, ReclaimDeferTruncateBusy,
+			ReclaimDeferProbeFailed,
+		}},
+	}},
+	IncrementalReclaimPagesTotal:         {kind: kindCounter},
+	IncrementalReclaimPhysicalBytesTotal: {kind: kindCounter},
 
 	DedicatedBasePublishTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelShape, values: []string{DedicatedBaseRoot, DedicatedBaseDelta}},

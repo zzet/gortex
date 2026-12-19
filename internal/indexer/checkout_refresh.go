@@ -470,7 +470,7 @@ func (c *CheckoutCoordinator) enqueueCheckoutRefresh(request *checkoutRefreshReq
 	// background priority (a filesystem change the loop found first) now
 	// serves a waiting caller: promote it to the interactive queue rather
 	// than leave it behind other checkouts' background work.
-	c.PrioritizeSelection()
+	c.prioritizeSelection("refresh_ticket")
 	return request.ticket, nil
 }
 
@@ -494,6 +494,7 @@ func (c *CheckoutCoordinator) reportCheckoutCycle(ctx context.Context, through u
 				zap.String("checkout", c.checkoutID))
 		}
 	}
+	attemptFrom(ctx).finish(&out, out.Err)
 	c.completeCheckoutRefreshTickets(ctx, through, out)
 	finishObservedChangeRecord(ctx, out)
 	if c.cycleDone != nil {

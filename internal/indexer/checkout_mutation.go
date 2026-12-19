@@ -427,7 +427,7 @@ func checkoutMutationAdmissionError(ctx context.Context, stage string, err error
 // lock-then-lane order the coordinator's own builds use. A wait that runs out
 // reports the same busy identity and stage admission used to, and leaves the
 // withdrawn route for Close to retry.
-func (m *CheckoutMutation) Refresh(ctx context.Context) (CheckoutCycle, error) {
+func (m *CheckoutMutation) Refresh(ctx context.Context) (out CheckoutCycle, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed || !m.prepared || m.refreshQueued {
@@ -446,6 +446,7 @@ func (m *CheckoutMutation) Refresh(ctx context.Context) (CheckoutCycle, error) {
 	laneQueued := time.Now()
 	laneBefore := m.coordinator.gate.Stats()
 	finishWait := BeginPublicationWait(ctx, m.checkout.CheckoutID, "shared_build_lane")
+	ctx = m.coordinator.gate.withAttempt(ctx, "checkout_mutation", m.checkout.CheckoutID, nil)
 	releaseLane, err := m.coordinator.gate.AcquireForFamily(ctx, ViewBuildInteractive, m.coordinator.familyID)
 	finishWait()
 	if err != nil {
@@ -461,6 +462,7 @@ func (m *CheckoutMutation) Refresh(ctx context.Context) (CheckoutCycle, error) {
 		}
 	}
 	defer releaseLane()
+	defer func() { attemptFrom(ctx).finish(&out, err) }()
 	defer m.coordinator.gate.NoteHolder(ViewBuildLaneHolder{
 		Kind: "checkout_mutation", CheckoutID: m.checkout.CheckoutID,
 		Priority: viewBuildPriorityLabel(ViewBuildInteractive), Generation: m.route.DirtyGenerationID,
@@ -478,7 +480,7 @@ func (m *CheckoutMutation) Refresh(ctx context.Context) (CheckoutCycle, error) {
 	// An edit's republish: its build takes the interactive shadow-admission
 	// budget (shadowAdmissionWaitFor), which the lease's context does not
 	// otherwise announce (it carries no refresh ticket).
-	out := m.coordinator.reconcile(withInteractiveBuild(ctx))
+	out = m.coordinator.reconcile(withInteractiveBuild(ctx))
 	out.Admission = admission
 	recordCoordinatorCycle(out)
 	m.coordinator.logSlowAdmission("synchronous checkout mutation", 0, admission)

@@ -32,6 +32,7 @@ import (
 	"github.com/zzet/gortex/internal/search"
 	"github.com/zzet/gortex/internal/semantic"
 	"github.com/zzet/gortex/internal/semantic/lsp"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // realController is the production daemon.Controller implementation. It
@@ -1895,6 +1896,11 @@ func storageStatusFor(g graph.Store) *daemon.StorageStatus {
 		CloseCheckpointEstimateMS: estimate.Milliseconds(),
 		WALReclaim:                walReclaimStatus(reporter.WALReclaimStats()),
 	}
+	if sampler, ok := g.(interface {
+		CachedFreelist() *store_sqlite.FreelistSample
+	}); ok {
+		out.Freelist = sampler.CachedFreelist()
+	}
 	if reporter, ok := g.(interface {
 		SymbolSearchErrors() store_sqlite.SymbolSearchErrorCounts
 	}); ok {
@@ -1976,6 +1982,10 @@ func buildLaneStatusFor(gate *indexer.ViewBuildGate, now time.Time) *daemon.Buil
 		AdmittedBackground:   st.AdmittedBackground,
 		WaitSamples:          st.WaitSamples,
 		WaitMaxMS:            durationMS(st.MaxWait),
+	}
+	out.RecentAttempts = gate.RecentBuilds()
+	if refused, retry, ok := viewmetrics.CheckoutRefreshWALCounts(); ok {
+		out.RefreshWAL = &daemon.RefreshWALStatus{Refused: refused, Retry: retry}
 	}
 	if st.WaitSamples > 0 {
 		out.WaitAvgMS = durationMS(st.TotalWait / time.Duration(st.WaitSamples))
