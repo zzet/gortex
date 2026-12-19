@@ -176,34 +176,20 @@ func TestRunCodexPreToolUseWithoutTerminalPreservesBuiltins(t *testing.T) {
 	}
 }
 
-func TestRunCodexPreToolUseBashSoftAdditionalContext(t *testing.T) {
-	oldProbe := grepProbe
-	grepProbe = func(string, string, time.Duration) ([]grepSymbolHit, error) {
-		return nil, errDaemonUnreachable
-	}
-	t.Cleanup(func() { grepProbe = oldProbe })
-
+func TestRunCodexPreToolUseBashSymbolEvidence(t *testing.T) {
+	stubProbe(t, nil, errDaemonUnreachable)
 	data := codexBashPayload("rg Foo")
+	if out := captureStdout(t, func() { runCodex(data, 0) }); out != "" {
+		t.Fatalf("a search without evidence should be silent: %s", out)
+	}
+
+	stubProbe(t, []grepSymbolHit{{Name: "Foo", FilePath: "a.go", Line: 7}}, nil)
 	out := captureStdout(t, func() {
 		withStdin(t, data, func() { RunCodex(0) })
 	})
-	if out == "" {
-		t.Fatal("expected Codex Bash PreToolUse guidance, got empty output")
-	}
-	dec := decodeHookOutput(t, out)
-	if dec.HookSpecificOutput == nil {
-		t.Fatalf("missing hookSpecificOutput: %s", out)
-	}
-	hso := dec.HookSpecificOutput
-	if hso.HookEventName != "PreToolUse" {
-		t.Fatalf("hookEventName=%q want PreToolUse", hso.HookEventName)
-	}
-	if !strings.Contains(hso.AdditionalContext, "Do not Grep indexed source") ||
-		!strings.Contains(hso.AdditionalContext, `search(operation:"symbols"`) {
-		t.Fatalf("additionalContext missing graph guidance: %q", hso.AdditionalContext)
-	}
-	if hso.PermissionDecision != "" || hso.PermissionDecisionReason != "" {
-		t.Fatalf("Codex soft nudge must not deny: %#v", hso)
+	hso := decodeHookOutput(t, out).HookSpecificOutput
+	if hso == nil || hso.PermissionDecision != "" || !strings.Contains(hso.AdditionalContext, "Foo — a.go:7") {
+		t.Fatalf("expected non-blocking symbol evidence, got %s", out)
 	}
 }
 

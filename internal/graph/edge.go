@@ -1,5 +1,7 @@
 package graph
 
+import "slices"
+
 type EdgeKind string
 
 const (
@@ -515,6 +517,16 @@ const (
 	EdgeCrossRepoMotivates EdgeKind = "cross_repo_motivates"
 )
 
+// IsDataflowKind identifies value movement, not a dependency of the
+// source on the destination. EdgeReturns is instead a type relationship.
+func IsDataflowKind(k EdgeKind) bool {
+	switch k {
+	case EdgeValueFlow, EdgeArgOf, EdgeReturnsTo:
+		return true
+	}
+	return false
+}
+
 // CrossRepoKindFor maps a base edge kind to its parallel cross-repo
 // variant. Only the call / type-hierarchy kinds named in M3 have a
 // variant; every other kind returns ok == false. The mapping is the
@@ -558,6 +570,26 @@ func BaseKindForCrossRepo(cr EdgeKind) (EdgeKind, bool) {
 // CrossRepoKindFor over every edge.
 func BaseKindsForCrossRepo() []EdgeKind {
 	return []EdgeKind{EdgeCalls, EdgeImplements, EdgeExtends, EdgeMotivates}
+}
+
+var baseSymbolUseKinds = [...]EdgeKind{
+	EdgeCalls, EdgeImplements, EdgeExtends, EdgeReferences,
+	EdgeInstantiates, EdgeTypedAs, EdgeReturns,
+}
+
+// BaseSymbolUseKinds returns the code-level uses of a symbol, excluding
+// parallel cross-repo edges so traversals can follow each relation once.
+func BaseSymbolUseKinds() []EdgeKind {
+	return slices.Clone(baseSymbolUseKinds[:])
+}
+
+// IsSymbolUse reports whether an edge represents a use that blocks deletion,
+// including the cross-repo forms of the same relations.
+func IsSymbolUse(k EdgeKind) bool {
+	if base, ok := BaseKindForCrossRepo(k); ok {
+		k = base
+	}
+	return slices.Contains(baseSymbolUseKinds[:], k)
 }
 
 type Edge struct {

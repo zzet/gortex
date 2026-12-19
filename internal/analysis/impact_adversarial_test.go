@@ -169,6 +169,25 @@ func TestFillImpactLiveAdversarialFanInStaysBounded(t *testing.T) {
 	}
 }
 
+func TestFillImpactLiveBoundedRawPrefixPreservesEvidence(t *testing.T) {
+	g := newFanInChain(1)
+	for i := range 60 {
+		g.AddEdge(&graph.Edge{From: "helper", To: "sink", Kind: graph.EdgeValueFlow, Line: i + 1})
+	}
+	g.AddNode(&graph.Node{ID: "late", Kind: graph.KindFunction})
+	g.AddEdge(&graph.Edge{From: "late", To: "sink", Kind: graph.EdgeCalls, Confidence: 1})
+	store := &countingImpactStore{Store: g}
+	result := &ImpactResult{ByDepth: make(map[int][]ImpactEntry)}
+	fillImpactLive(t.Context(), store, result, []string{"sink"})
+	direct := result.ByDepth[1]
+	if !result.Truncated || len(direct) != 1 || direct[0].ID != "caller-0" {
+		t.Fatalf("raw prefix: direct=%v truncated=%v", direct, result.Truncated)
+	}
+	if store.inEdgeLegacyCalls != 0 || store.inEdgeContextCalls != 1 || store.maxEdgeLimit > adversarialImpactTierCap+1 {
+		t.Fatalf("raw prefix was replayed or widened: %+v", store)
+	}
+}
+
 func TestAnalyzeImpactContextAdversarialFanInIsConservative(t *testing.T) {
 	store := newAdversarialImpactStore(t, adversarialImpactFanIn)
 	ctx, cancel := context.WithTimeout(context.Background(), adversarialImpactCallTime)

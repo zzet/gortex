@@ -8240,7 +8240,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 					// consistently with fileMtimes for non-ASCII names.
 					relPath := idx.relKey(path)
 					diskFiles[relPath] = true
-					if !merkleMode && (idx.IsStale(relPath) || extractorLangStale(extractorStaleLangs, relPath)) {
+					if !merkleMode && (idx.IsStale(relPath) || idx.extractorLangStale(extractorStaleLangs, relPath)) {
 						staleFiles = append(staleFiles, path)
 					}
 					return nil
@@ -8262,7 +8262,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			relPath := idx.relKey(absPath)
 			diskFiles[relPath] = true
 			if mode.forceExplicitFiles ||
-				(!merkleMode && (idx.IsStale(relPath) || extractorLangStale(extractorStaleLangs, relPath))) {
+				(!merkleMode && (idx.IsStale(relPath) || idx.extractorLangStale(extractorStaleLangs, relPath))) {
 				staleFiles = append(staleFiles, absPath)
 			}
 		}
@@ -8460,7 +8460,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			forced[path] = struct{}{}
 		}
 		for _, path := range sourceStaleFiles {
-			if extractorLangStale(extractorRestateLangs, path) {
+			if idx.extractorLangStale(extractorRestateLangs, path) {
 				forced[filepath.Clean(path)] = struct{}{}
 			}
 		}
@@ -8600,7 +8600,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	// restage. Keep the language-wide fence for either, or for an unsafe ledger.
 	result.failuresRetryable = len(discoveryFailed) == 0 && idx.failedFilesSafelyRetryable(failedFiles)
 	if len(extractorStaleLangs) > 0 && result.mutationErr == nil && result.failuresRetryable {
-		idx.reconcileRepoIndexState(context.Background(), absRoot)
+		idx.reconcileRepoIndexState(context.Background(), absRoot, true)
 	}
 	// A restated language re-derives every stale file it holds, so its stamp
 	// must not wait on the repository-wide one above: a discovery failure
@@ -8610,7 +8610,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	if len(extractorRestateLangs) > 0 && result.mutationErr == nil && len(versionChangedFiles) == 0 {
 		for lang := range extractorRestateLangs {
 			only := map[string]struct{}{lang: {}}
-			if !slices.ContainsFunc(failedFiles, func(path string) bool { return extractorLangStale(only, path) }) {
+			if !slices.ContainsFunc(failedFiles, func(path string) bool { return idx.extractorLangStale(only, path) }) {
 				idx.persistExtractorVersion(lang)
 			}
 		}

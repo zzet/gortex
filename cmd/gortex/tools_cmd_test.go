@@ -97,8 +97,8 @@ func TestToolsList_FilterCategoryAndPreset(t *testing.T) {
 		toolsListPreset = "core"
 		require.NoError(t, runToolsList(cmd, nil))
 		out := buf.String()
-		require.Contains(t, out, "search_symbols") // core
-		require.Contains(t, out, "edit_file")       // core
+		require.Contains(t, out, "search_symbols")   // core
+		require.Contains(t, out, "edit_file")        // core
 		require.NotContains(t, out, "rename_symbol") // edit only, not core
 	})
 }

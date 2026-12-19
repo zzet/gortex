@@ -15,9 +15,9 @@ func TestHookEffectivenessRecordsSkippedDenominatorAndAlternation(t *testing.T) 
 	oldReachable := daemonReachableFn
 	daemonReachableFn = func() bool { return true }
 	t.Cleanup(func() { daemonReachableFn = oldReachable })
-	stubProbe(t, nil, nil)
+	stubProbe(t, []grepSymbolHit{{Name: "Alpha", FilePath: "a.go", Line: 7}}, nil)
 
-	withEffect := []byte(`{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"rg 'Alpha|two words|Beta'"}}`)
+	withEffect := []byte(`{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"rg 'Alpha|Gamma|Beta'"}}`)
 	captureStdout(t, func() { runPreToolUse(withEffect, 0, ModeEnrich) })
 	withoutEffect := []byte(`{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"go test ./..."}}`)
 	captureStdout(t, func() { runPreToolUse(withoutEffect, 0, ModeEnrich) })
@@ -26,7 +26,7 @@ func TestHookEffectivenessRecordsSkippedDenominatorAndAlternation(t *testing.T) 
 	if err != nil {
 		t.Fatalf("read effectiveness telemetry: %v", err)
 	}
-	if strings.Contains(string(data), "Alpha") || strings.Contains(string(data), "two words") {
+	if strings.Contains(string(data), "Alpha") || strings.Contains(string(data), "Gamma") {
 		t.Fatalf("effectiveness telemetry leaked command/query content: %s", data)
 	}
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")

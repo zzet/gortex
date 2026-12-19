@@ -13,9 +13,9 @@ type fakeRoutePass struct {
 	extract func(*RouteExtractCtx) []Contract
 }
 
-func (p fakeRoutePass) Name() string                          { return p.name }
-func (p fakeRoutePass) Languages() []string                   { return p.langs }
-func (p fakeRoutePass) Detect(fp string, src []byte) bool     { return p.detect(fp, src) }
+func (p fakeRoutePass) Name() string                            { return p.name }
+func (p fakeRoutePass) Languages() []string                     { return p.langs }
+func (p fakeRoutePass) Detect(fp string, src []byte) bool       { return p.detect(fp, src) }
 func (p fakeRoutePass) Extract(ctx *RouteExtractCtx) []Contract { return p.extract(ctx) }
 
 // saveRegistry snapshots and restores the global registry around a test that

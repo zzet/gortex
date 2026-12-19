@@ -46,6 +46,9 @@ import (
 // (e.g. different query strings) so the dispatch path isn't
 // trivially memoised by an upstream cache.
 type toolCall struct {
+	// Lane names the row when one tool runs with several argument shapes
+	// (the detect lanes); empty means the row is named after Tool.
+	Lane    string
 	Tool    string
 	ArgsFn  func(iter int) map[string]any
 	WarmupN int
@@ -53,6 +56,19 @@ type toolCall struct {
 	// SkipIfMissing lets a tool opt out when its substrate isn't
 	// in the indexed graph (e.g. nothing to call get_callers on).
 	SkipIfMissing func(g graph.Store) bool
+	// SkipIfMissingRepo opts out when the corpus repository lacks what the
+	// call needs (a parent commit for a compare lane).
+	SkipIfMissingRepo func() bool
+	// Detect marks a change.detect lane: it counts abandonments and collects
+	// the response's per-phase timings.
+	Detect bool
+}
+
+func (c toolCall) name() string {
+	if c.Lane != "" {
+		return c.Lane
+	}
+	return c.Tool
 }
 
 // result captures the per-tool aggregate the bench publishes.
@@ -67,6 +83,17 @@ type result struct {
 	ErrorRate float64   `json:"error_rate"`
 	Skipped   string    `json:"skipped,omitempty"`
 	Started   time.Time `json:"-"`
+	// Detect lanes only. Abandoned counts this row's calls that came back as
+	// the deadline wrapper's abandonment; AbandonedInFlightPeak is the highest
+	// process-wide count of abandoned handlers still running, sampled after
+	// each call. The phase maps aggregate the response's timings_ms and stay
+	// empty on a build that does not report them.
+	Abandoned             int64              `json:"abandoned,omitempty"`
+	AbandonedInFlightPeak int64              `json:"abandoned_in_flight_peak,omitempty"`
+	PhaseP50Ms            map[string]float64 `json:"phase_p50_ms,omitempty"`
+	PhaseP95Ms            map[string]float64 `json:"phase_p95_ms,omitempty"`
+	PhaseP99Ms            map[string]float64 `json:"phase_p99_ms,omitempty"`
+	detect                bool
 }
 
 func main() {
@@ -77,11 +104,34 @@ func main() {
 	csvOut := flag.String("csv", "", "companion CSV output")
 	format := flag.String("format", "markdown", "markdown | json | csv")
 	tools := flag.String("tools", "", "comma-separated subset (default: all known tools)")
+	detect := flag.Bool("detect", false, "add the change.detect lanes (implied by -dirty-fixture and -writers)")
+	dirtyFixture := flag.Bool("dirty-fixture", false, "index a scratch linked worktree of -repo with 10 modified files (4 hunks each) and 1 deleted file")
+	writers := flag.Int("writers", 0, "concurrent edit_file writers while the detect lanes run (needs -dirty-fixture)")
 	flag.Parse()
 
 	absRepo, err := filepath.Abs(*repo)
 	if err != nil {
 		die("repo path: %v", err)
+	}
+	if *writers < 0 {
+		die("-writers must be >= 0")
+	}
+	if *writers > 0 && !*dirtyFixture {
+		die("-writers edits fixture files; pass -dirty-fixture too")
+	}
+	runDetect := *detect || *dirtyFixture || *writers > 0
+	corpusRepo := absRepo
+	var fixture *detectFixture
+	if *dirtyFixture {
+		fixture, err = prepareDirtyFixture(absRepo, *writers)
+		if err != nil {
+			die("dirty fixture: %v", err)
+		}
+		defer fixture.cleanup()
+		cleanupOnDie = append(cleanupOnDie, fixture.cleanup)
+		absRepo = fixture.root
+		fmt.Fprintf(os.Stderr, "[daemon-latency] dirty fixture at %s: %d modified, deleted %s, %d writer files\n",
+			absRepo, len(fixture.modified), fixture.deleted, len(fixture.writerFiles))
 	}
 
 	fmt.Fprintf(os.Stderr, "[daemon-latency] indexing %s...\n", absRepo)
@@ -96,27 +146,53 @@ func main() {
 	// synthetic request has at least some structural validity (a
 	// real symbol id, an extant file path).
 	calls := defaultCalls(g, *iter)
+	var detectLanes []toolCall
+	if runDetect {
+		// The compare lanes read the corpus history; a linked worktree shares
+		// it, so either root answers rev-parse the same way.
+		detectLanes = detectCalls(corpusRepo, *iter)
+	}
 	if *tools != "" {
 		calls = filterCalls(calls, strings.Split(*tools, ","))
+		detectLanes = filterCalls(detectLanes, strings.Split(*tools, ","))
 	}
 
-	rows := make([]result, 0, len(calls))
-	for _, c := range calls {
-		if c.SkipIfMissing != nil && c.SkipIfMissing(g) {
-			rows = append(rows, result{Tool: c.Tool, Iters: 0, Skipped: "no eligible substrate in indexed graph"})
-			fmt.Fprintf(os.Stderr, "[daemon-latency] %-22s skipped (no substrate)\n", c.Tool)
-			continue
+	rows := make([]result, 0, len(calls)+len(detectLanes)+1)
+	runCalls := func(calls []toolCall) {
+		for _, c := range calls {
+			if (c.SkipIfMissing != nil && c.SkipIfMissing(g)) || (c.SkipIfMissingRepo != nil && c.SkipIfMissingRepo()) {
+				rows = append(rows, result{Tool: c.name(), Iters: 0, Skipped: "no eligible substrate in indexed graph or repository", detect: c.Detect})
+				fmt.Fprintf(os.Stderr, "[daemon-latency] %-22s skipped (no substrate)\n", c.name())
+				continue
+			}
+			row := runOne(handler, c)
+			rows = append(rows, row)
+			fmt.Fprintf(os.Stderr, "[daemon-latency] %-22s p50=%6.2fms p95=%6.2fms p99=%6.2fms iters=%d errs=%.0f%% abandoned=%d\n",
+				c.name(), row.P50Ms, row.P95Ms, row.P99Ms, row.Iters, row.ErrorRate*100, row.Abandoned)
 		}
-		row := runOne(handler, c)
-		rows = append(rows, row)
-		fmt.Fprintf(os.Stderr, "[daemon-latency] %-22s p50=%6.2fms p95=%6.2fms p99=%6.2fms iters=%d errs=%.0f%%\n",
-			c.Tool, row.P50Ms, row.P95Ms, row.P99Ms, row.Iters, row.ErrorRate*100)
+	}
+	runCalls(calls)
+	if len(detectLanes) > 0 {
+		var pool *writerPool
+		if fixture != nil && *writers > 0 {
+			pool = startWriters(handler, fixture.writerFiles)
+		}
+		runCalls(detectLanes)
+		if pool != nil {
+			row := pool.finish(*writers)
+			row.detect = true
+			rows = append(rows, row)
+		}
 	}
 
 	var primary []byte
 	switch strings.ToLower(*format) {
 	case "markdown", "md":
-		primary = []byte(renderMarkdown(rows, absRepo, g))
+		md := renderMarkdown(rows, absRepo, g)
+		if len(detectLanes) > 0 {
+			md += "\n" + renderDetectSection(rows, fixture, *writers)
+		}
+		primary = []byte(md)
 	case "csv":
 		primary = []byte(renderCSV(rows))
 	case "json":
@@ -293,7 +369,7 @@ func filterCalls(calls []toolCall, names []string) []toolCall {
 	}
 	out := make([]toolCall, 0, len(calls))
 	for _, c := range calls {
-		if want[c.Tool] {
+		if want[c.Tool] || want[c.name()] {
 			out = append(out, c)
 		}
 	}
@@ -312,17 +388,32 @@ func runOne(handler *internalserver.Handler, c toolCall) result {
 
 	latencies := make([]time.Duration, 0, c.IterN)
 	errors := 0
+	var abandoned, inFlightPeak int64
+	phases := map[string][]time.Duration{}
 	for i := range c.IterN {
 		t := time.Now()
-		_, err := handler.CallToolStrict(ctx, c.Tool, c.ArgsFn(i))
+		text, err := handler.CallToolStrict(ctx, c.Tool, c.ArgsFn(i))
 		latencies = append(latencies, time.Since(t))
 		if err != nil {
 			errors++
 		}
+		if c.Detect {
+			if isAbandoned(text, err) {
+				abandoned++
+			}
+			inFlightPeak = max(inFlightPeak, gortexmcp.AbandonedToolCalls())
+			collectPhases(text, phases)
+		}
 	}
 	r := result{
-		Tool:  c.Tool,
+		Tool:  c.name(),
 		Iters: c.IterN,
+	}
+	if c.Detect {
+		r.detect = true
+		r.Abandoned = abandoned
+		r.AbandonedInFlightPeak = inFlightPeak
+		r.PhaseP50Ms, r.PhaseP95Ms, r.PhaseP99Ms = phasePercentiles(phases)
 	}
 	if len(latencies) > 0 {
 		r.P50Ms = pctMs(latencies, 50)
@@ -455,8 +546,16 @@ func fmtMs(v float64) string {
 
 // --- helpers --------------------------------------------------------
 
+// cleanupOnDie runs before die exits: os.Exit skips deferred calls, and the
+// dirty fixture's linked worktree would otherwise stay registered in the
+// corpus repository.
+var cleanupOnDie []func()
+
 func die(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "daemon-latency: "+format+"\n", args...)
+	for i := len(cleanupOnDie) - 1; i >= 0; i-- {
+		cleanupOnDie[i]()
+	}
 	os.Exit(1)
 }
 

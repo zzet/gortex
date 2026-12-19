@@ -1,12 +1,11 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
-	"bytes"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,15 +16,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer/source"
 )
-
-func beginRealPatchObservation(t *testing.T) (*PublicationPhaseRecord, *PublicationStamps) {
-	t.Helper()
-	r := newPointPublication(t, "real-core")
-	require.True(t, r.bindCanonicalTicket(1, time.Now()))
-	s := &PublicationStamps{patchLaps: &canonicalPatchLaps{}}
-	s.markAt(PublicationPatchExecutionStarted, time.Now())
-	return r, s
-}
 
 func finishRealPatchObservation(r *PublicationPhaseRecord, s *PublicationStamps) PublicationPhaseSnapshot {
 	s.markAt(PublicationPatchExecutionFinished, time.Now())
@@ -113,34 +103,6 @@ func TestCanonicalPatchRealChunksAggregateWithoutChargingInterleavedWork(t *test
 	offsets := phaseOffsets(snapshot)
 	require.LessOrEqual(t, sum, offsets[PublicationPatchExecutionFinished]-offsets[PublicationPatchExecutionStarted])
 	require.NotNil(t, timings.Window.PublicationUnattributedWallMS)
-}
-
-// This controlled source changes both prepared refresh reads. It exhausts the
-// one bounded fresh preparation, forcing the real legacy combined fallback
-// without a production knob or timing-dependent filesystem race. All later
-// reads serve the actual owned file bytes again.
-type refreshMismatchSource struct {
-	source.ContentSource
-	reads atomic.Int32
-}
-
-func (s *refreshMismatchSource) Open(path string) (io.ReadCloser, source.FileMeta, error) {
-	rc, meta, err := s.ContentSource.Open(path)
-	if err != nil || path != "edit.go" {
-		return rc, meta, err
-	}
-	read := s.reads.Add(1)
-	if read != 2 {
-		return rc, meta, nil
-	}
-	data, err := io.ReadAll(rc)
-	_ = rc.Close()
-	if err != nil {
-		return nil, meta, err
-	}
-	data = append(data, []byte("\n// prepared refresh moved on\n")...)
-	meta.Size = int64(len(data))
-	return io.NopCloser(bytes.NewReader(data)), meta, nil
 }
 
 func TestCanonicalPatchRealCombinedFallbackObservesSuccessfulLapTotals(t *testing.T) {

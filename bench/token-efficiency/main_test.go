@@ -117,10 +117,10 @@ func TestMedianFloatFn(t *testing.T) {
 func TestRenderMarkdown_PopulatesAllColumns(t *testing.T) {
 	rows := []benchRow{
 		{Query: "AddObservation",
-			Expected:    []string{"internal/savings/store.go"},
-			RipgrepFull: pipelineResult{Tokens: 31530, Returned: []string{"internal/savings/store.go"}, PerFileTokens: []int{31530}},
-			RipgrepCtx:  pipelineResult{Tokens: 9020, Returned: []string{"internal/savings/store.go"}, PerFileTokens: []int{9020}},
-			Gortex:      pipelineResult{Tokens: 972, Returned: []string{"internal/savings/store.go"}, PerFileTokens: []int{972}},
+			Expected:         []string{"internal/savings/store.go"},
+			RipgrepFull:      pipelineResult{Tokens: 31530, Returned: []string{"internal/savings/store.go"}, PerFileTokens: []int{31530}},
+			RipgrepCtx:       pipelineResult{Tokens: 9020, Returned: []string{"internal/savings/store.go"}, PerFileTokens: []int{9020}},
+			Gortex:           pipelineResult{Tokens: 972, Returned: []string{"internal/savings/store.go"}, PerFileTokens: []int{972}},
 			RecallAt2kGortex: 1.0,
 		},
 	}

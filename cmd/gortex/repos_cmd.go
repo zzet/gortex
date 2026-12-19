@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/progress"
 	"github.com/zzet/gortex/internal/tui"
 )
@@ -44,6 +46,14 @@ Freshness is read straight out of the graph store. The store is located
 in this order: --backend-path if given, else the store a running daemon
 recorded at startup (so a daemon started with --backend-path is followed
 without repeating the flag here), else ~/.gortex/store/store.sqlite.
+When a daemon is running, gortex repos also makes a best-effort daemon
+probe to read each repository's tracked_repos[].restamp_state and renders
+"restamping" or "restamp failed" in the FRESHNESS column while a
+workspace/project re-stamp is in progress or failed (ahead of the
+re-track work record the re-stamp itself writes). When no daemon is
+reachable, freshness falls back to the store rows alone. A "restamp
+failed" state remains until the next gortex daemon reload, gortex track,
+gortex untrack, or gortex daemon restart.
 
 Scope: the freshness rows are the BASE corpus only. This command reads
 repo_index_state directly, restricted to the base view generation, and
@@ -108,6 +118,11 @@ type repoStatus struct {
 	// go fresh again, so it is reported as its own state rather than
 	// collapsing into "stale" behind an empty HEAD (#312).
 	Missing bool `json:"missing,omitempty"`
+	// RestampState mirrors the running daemon probe's
+	// tracked_repos[].restamp_state field: "restamping" while a
+	// workspace/project re-stamp is in progress, "failed" when re-stamping
+	// failed, or empty when idle or offline.
+	RestampState string `json:"restamp_state,omitempty"`
 	// FreshnessScope names which generation the Indexed* / Stale fields
 	// describe. It is always reposFreshnessScope ("base"): the door this
 	// command reads through is base-only by construction
@@ -161,10 +176,11 @@ func runRepos(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	restampStates := loadRepoRestampStates()
 
 	entries := make([]repoStatus, 0, len(repos))
 	for _, r := range repos {
-		entry := describeRepo(indexStates, len(repos), r)
+		entry := describeRepo(indexStates, restampStates, len(repos), r)
 		entry.WorkOutstanding = daemon.WorkOutstandingFromRows(work[config.ResolvePrefix(r)], nil)
 		entries = append(entries, entry)
 	}
@@ -232,6 +248,55 @@ func resolveReposBackendPath() string {
 	return resolveStoreBackendPath(reposBackendPath)
 }
 
+// reposDaemonProbeTimeout bounds the best-effort daemon probe used to read
+// tracked_repos[].restamp_state. ControlProbe takes neither the controller
+// mutex nor the store lock, so a healthy daemon answers in sub-millisecond
+// time even while a re-index is running; the cap only prevents hanging on a
+// wedged socket.
+const reposDaemonProbeTimeout = 500 * time.Millisecond
+
+// loadRepoRestampStates returns a map of repo cleaned path (and prefix) to the
+// daemon probe's live tracked_repos[].restamp_state value. Overridable in tests.
+var loadRepoRestampStates = fetchDaemonRestampStates
+
+func fetchDaemonRestampStates() map[string]string {
+	deadline := time.Now().Add(reposDaemonProbeTimeout)
+	c, err := daemon.DialToWithDeadline(
+		daemon.SocketPath(),
+		daemon.Handshake{Mode: daemon.ModeControl, ClientName: "repos"},
+		deadline,
+	)
+	if err != nil {
+		return nil
+	}
+	defer c.Close()
+
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return nil
+	}
+	resp, err := c.ControlWithTimeout(daemon.ControlProbe, nil, remaining)
+	if err != nil || !resp.OK || len(resp.Result) == 0 {
+		return nil
+	}
+	var probe daemon.ProbeResponse
+	if json.Unmarshal(resp.Result, &probe) != nil {
+		return nil
+	}
+	out := make(map[string]string, len(probe.TrackedRepos)*2)
+	for _, r := range probe.TrackedRepos {
+		if r.Path != "" {
+			// Record even empty state by cleaned path so a prefix-collision
+			// loser does not inherit the live owner's state via prefix lookup.
+			out[filepath.Clean(r.Path)] = r.RestampState
+		}
+		if r.RestampState != "" && r.Prefix != "" && r.State != daemon.RepoStatePrefixCollision {
+			out[r.Prefix] = r.RestampState
+		}
+	}
+	return out
+}
+
 // describeRepo resolves one RepoEntry into a repoStatus by reading the
 // repo's current git HEAD and looking up its recorded index freshness.
 //
@@ -240,8 +305,9 @@ func resolveReposBackendPath() string {
 // path basename); this is what the daemon writes when it tracks or warms up
 // a repo. When there is exactly one tracked repo, a lone-repo index keyed
 // under the empty prefix counts too. A repo is fresh when the recorded
-// commit matches HEAD.
-func describeRepo(indexStates map[string]graph.RepoIndexState, repoCount int, r config.RepoEntry) repoStatus {
+// commit matches HEAD. Live workspace/project re-stamp state (when the daemon
+// is reachable) is overlaid from tracked_repos[].restamp_state.
+func describeRepo(indexStates map[string]graph.RepoIndexState, restampStates map[string]string, repoCount int, r config.RepoEntry) repoStatus {
 	head := gitCommitHash(r.Path)
 	branch := gitBranch(r.Path)
 
@@ -264,6 +330,13 @@ func describeRepo(indexStates map[string]graph.RepoIndexState, repoCount int, r 
 
 	// The daemon's freshness row for this repo's prefix.
 	prefix := config.ResolvePrefix(r)
+	if restampStates != nil {
+		if rs, ok := restampStates[filepath.Clean(r.Path)]; r.Path != "" && ok {
+			entry.RestampState = rs
+		} else if rs := restampStates[prefix]; rs != "" {
+			entry.RestampState = rs
+		}
+	}
 	st, ok := indexStates[prefix]
 	if !ok && repoCount == 1 {
 		// A single-repo (lone) index is keyed under the empty prefix.
@@ -339,6 +412,7 @@ func renderReposTable(cmd *cobra.Command, entries []repoStatus) error {
 	t.Render()
 
 	emitReposMissingHint(stderr, entries)
+	emitReposRestampFailedHint(stderr, entries)
 	if tty {
 		emitReposSummary(stderr, entries)
 	}
@@ -373,6 +447,19 @@ func emitReposMissingHint(w interface{ Write([]byte) (int, error) }, entries []r
 	fmt.Fprintln(w, "   They can never be re-indexed. Drop each from the inventory with:")
 	for _, e := range gone {
 		fmt.Fprintf(w, "     gortex untrack %s\n", e.Path)
+	}
+}
+
+// emitReposRestampFailedHint tells the user how to retry and clear a failed
+// workspace/project re-stamp. Written to stderr (like emitReposMissingHint) so
+// stdout stays a parseable table.
+func emitReposRestampFailedHint(w interface{ Write([]byte) (int, error) }, entries []repoStatus) {
+	for _, e := range entries {
+		if !e.Missing && e.RestampState == indexer.SlugRestampFailed {
+			fmt.Fprintln(w, "\n!! workspace/project re-stamp failed after retries — "+
+				"run `gortex daemon reload` (or `gortex track` / `gortex daemon restart`) to retry and clear it.")
+			return
+		}
 	}
 }
 
@@ -411,13 +498,19 @@ func emitReposBanner(w interface{ Write([]byte) (int, error) }) {
 // emitReposSummary appends a stat strip below the table: total / fresh /
 // stale / never-indexed counts so the eye gets the headline at a glance.
 func emitReposSummary(w interface{ Write([]byte) (int, error) }, entries []repoStatus) {
-	fresh, stale, never, missing, outstanding := 0, 0, 0, 0, 0
+	fresh, stale, never, missing, outstanding, restamping, restampFailed := 0, 0, 0, 0, 0, 0, 0
 	for _, e := range entries {
 		switch {
 		// Missing wins over every freshness bucket: the entry has no
 		// checkout left to be fresh or stale about.
 		case e.Missing:
 			missing++
+		// Re-stamp state sits ahead of WorkOutstanding: a re-stamp runs
+		// IndexRepo, which records a durable re-track row before evicting.
+		case e.RestampState == indexer.SlugRestampFailed:
+			restampFailed++
+		case e.RestampState == indexer.SlugRestampPending:
+			restamping++
 		case len(e.WorkOutstanding) > 0:
 			outstanding++
 		case !e.Indexed:
@@ -431,6 +524,12 @@ func emitReposSummary(w interface{ Write([]byte) (int, error) }, entries []repoS
 	stats := []string{
 		progress.Stat(strconv.Itoa(len(entries)), "tracked", progress.StatNeutral),
 		progress.Stat(strconv.Itoa(fresh), "fresh", progress.StatGood),
+	}
+	if restamping > 0 {
+		stats = append(stats, progress.Stat(strconv.Itoa(restamping), "restamping", progress.StatWarn))
+	}
+	if restampFailed > 0 {
+		stats = append(stats, progress.Stat(strconv.Itoa(restampFailed), "restamp failed", progress.StatBad))
 	}
 	if stale > 0 {
 		stats = append(stats, progress.Stat(strconv.Itoa(stale), "stale", progress.StatWarn))
@@ -484,6 +583,15 @@ func freshnessCell(e repoStatus, tty bool) string {
 	case e.Missing:
 		label = "MISSING"
 		style = progress.StyleErr
+	case e.RestampState == indexer.SlugRestampFailed:
+		// Ahead of WorkOutstanding: a re-stamp runs IndexRepo, which writes a
+		// durable re-track row before evicting; while the re-stamp is active
+		// or failed we want to show the re-stamp cause, not generic recovery.
+		label = "restamp failed"
+		style = progress.StyleErr
+	case e.RestampState == indexer.SlugRestampPending:
+		label = "restamping"
+		style = progress.StyleHint
 	case len(e.WorkOutstanding) > 0:
 		// Ahead of the freshness row: a cut-short re-track leaves a row
 		// that still names the old commit, or none at all.

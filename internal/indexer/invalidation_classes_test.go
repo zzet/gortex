@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -29,16 +31,6 @@ func invalidationWithout(extra []string, drop ...string) []string {
 	}
 	return out
 }
-
-// dirtyD is a body-only edit of d: one local binding, no signature change.
-const invalidationDirtyD = `package d
-
-// D is the bottom of the chain.
-func D() int {
-	v := 1
-	return v
-}
-`
 
 func TestInvalidationSignatureChangeKeepsDependentsBound(t *testing.T) {
 	n := invalidationAccumulated(t)

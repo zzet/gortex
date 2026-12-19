@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -204,10 +206,6 @@ func TestDebtAfterAnIdleDrainStartsItsOwnClockBesideParkedWork(t *testing.T) {
 	debtAge := bursts[len(bursts)-1].ContextMap()["debt_age"].(time.Duration)
 	require.Greater(t, debtAge, 9*time.Minute, "released parked work restarted its clock")
 }
-
-// basedRefusal is a refusal held by nothing but generations built on the
-// generation.
-var basedRefusal = &store_sqlite.GenerationReferencedError{Refs: store_sqlite.ViewGenerationReferences{Based: true}}
 
 // A generation refused for a reference no write may name — a route slot, a
 // contract attachment, a refusal that did not say — is offered again on any

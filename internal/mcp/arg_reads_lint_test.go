@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 // A closed tool (its published schema says additionalProperties:false) must
@@ -93,10 +95,9 @@ package mcp
 //   - Reads by the dispatch middleware and the wrappers around a handler
 //     (wrapToolHandlerMode and what it calls, reconcileToolParams, the facade
 //     lowering path): no handler reaches them, so a key they honour on a
-//     closed tool raises no row. requestTargetsFile is one: it reads file on
-//     every call and turns off the removal-grace fallback, which get_callers,
-//     find_usages and get_dependencies honour with no row; search_symbols has
-//     its row only because a name merge happens to reach it.
+//     closed tool raises no row. requestTargetsFile reads file on every call,
+//     but on a legacy tool it acts only on a key the schema declares, so it is
+//     in argReadSkippedDecls.
 //   - Non-literal keys (argReadMaxNonLiteral): a computed key on an accessor,
 //     an index read or a forwarder call (a variable, a conversion such as
 //     string(k), a constant of another package such as otherpkg.Key), and a
@@ -169,110 +170,36 @@ type argReadBaselineRow struct {
 // can check. argReadBaselineRows pins the row count: a change that adds or
 // deletes rows moves it by as many.
 var argReadBaseline = []argReadBaselineRow{
-	{"api_impact", "scope", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
-	{"api_impact", "workspace", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
-	{"audit_health", "ref", "resolveScopeForRequest", 1, argReadReal, whyScopeRef},
-	{"contracts", "scope", "contractRepoAllowForRequest", 1, argReadReal, "handleCheckContracts reads scope here only " +
-		"when resolveScope left no repo allow-list (a saved scope as the sole selector is refused there or supplies " +
-		"one first): a scope it drops, a git-diff scope word, still turns on the resolveRepoFilter call"},
-	{"contracts", "scope", "resolveRepoFilter", 1, argReadReal, whyContractBridges},
-	{"contracts", "scope", "resolveScopeForRequest", 1, argReadReal, whyCheckContracts},
-	{"contracts", "workspace", "resolveRepoFilter", 1, argReadReal, whyContractBridges},
-	{"contracts", "workspace", "resolveScopeForRequest", 1, argReadReal, whyCheckContracts},
-	{"critique_review", "project", "resolveRepoFilter", 1, argReadReal, whyReviewPolicy},
-	{"critique_review", "ref", "resolveRepoFilter", 1, argReadReal, whyReviewPolicy},
-	{"critique_review", "workspace", "resolveRepoFilter", 1, argReadReal, whyReviewPolicy},
-	{"detect_changes", "compact", "isCompact", 1, argReadReal, whyCompact},
-	{"export_context", "delta_from", "handleSmartContext", 1, argReadReal, whyExportContext},
-	{"export_context", "estimate", "handleSmartContext", 1, argReadReal, whyExportContext},
-	{"export_context", "fidelity", "handleSmartContext", 1, argReadReal, whyExportContext},
-	{"export_context", "if_none_match", "handleSmartContext", 1, argReadReal, whyExportContext},
-	{"export_context", "path", "resolvePathFilter", 1, argReadReal, whyExportContext},
-	{"export_context", "project", "resolveRepoFilter", 1, argReadReal, whyExportContext},
-	{"export_context", "ref", "resolveRepoFilter", 1, argReadReal, whyExportContext},
-	{"export_context", "repo", "resolveRepoFilter", 1, argReadReal, whyExportContext},
-	{"export_context", "scope", "resolvePathFilter", 1, argReadReal, whyExportContext},
-	{"export_context", "scope", "resolveRepoFilter", 1, argReadReal, whyExportContext},
-	{"export_context", "workspace", "resolveRepoFilter", 1, argReadReal, whyExportContext},
-	{"find_clones", "ref", "resolveScopeForRequest", 1, argReadReal, whyScopeRef},
-	{"find_files", "ref", "resolveScopeForRequest", 1, argReadReal, whyScopeRef},
-	{"find_implementations", "compact", "isCompact", 1, argReadReal, whyCompact},
-	{"find_overrides", "compact", "isCompact", 1, argReadReal, whyCompact},
-	{"get_class_hierarchy", "compact", "isCompact", 1, argReadReal, whyCompact},
-	{"get_communities", "ref", "resolveScopeForRequest", 1, argReadReal, whyScopeRef},
-	{"get_communities", "ref", "scopeNarrowingRequested", 1, argReadReal, "in a bound session, workspaceScopeBlock " +
-		"asks scopeNarrowingRequested whether ref was passed and then adds a note that the requested narrowing was " +
-		"widened to the workspace"},
 	{"get_editing_context", "options", "auditedProjectionReadRetry", 1, argReadUndecided, whyOptionsEnvelope},
 	{"get_file_summary", "detail", "auditedProjectionReadRetry", 1, argReadOverApprox, whyOtherToolBranch},
 	{"get_file_summary", "options", "auditedProjectionReadRetry", 1, argReadOverApprox, whyOtherToolBranch},
-	{"get_processes", "ref", "resolveScopeForRequest", 1, argReadReal, whyScopeRef},
-	{"get_recent_changes", "ref", "resolveScopeForRequest", 1, argReadReal, whyScopeRef},
 	{"get_symbol_source", "options", "pendingSourceMiss", 1, argReadUndecided, whyOptionsEnvelope},
 	{"get_symbol_source", "project", "resolveScopeForRequest", 1, argReadReal, whyPendingProjection},
 	{"get_symbol_source", "ref", "resolveScopeForRequest", 1, argReadReal, whyPendingProjection},
 	{"get_symbol_source", "repo", "resolveScopeForRequest", 1, argReadReal, whyPendingProjection},
 	{"get_symbol_source", "scope", "resolveScopeForRequest", 1, argReadReal, whyPendingProjection},
 	{"get_symbol_source", "workspace", "resolveScopeForRequest", 1, argReadReal, whyPendingProjection},
-	{"graph_query", "compact", "isCompact", 1, argReadReal, "returnSubGraph honours compact"},
-	{"graph_query", "project", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
-	{"graph_query", "ref", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
-	{"graph_query", "repo", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
-	{"graph_query", "scope", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
-	{"graph_query", "workspace", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
 	{"list_repos", "repo", "handleListRepos", 1, argReadDeliberate, "read only to refuse it: list_repos returns an error when repo is passed with a non-null " +
 		"value; repo: null is accepted"},
-	{"post_review", "project", "resolveRepoFilter", 1, argReadReal, whyReviewPolicy},
-	{"post_review", "ref", "resolveRepoFilter", 1, argReadReal, whyReviewPolicy},
-	{"post_review", "workspace", "resolveRepoFilter", 1, argReadReal, whyReviewPolicy},
 	{"read_file", "project", "resolveScopeForRequest", 1, argReadReal, whyFileGrants},
 	{"read_file", "ref", "resolveScopeForRequest", 1, argReadReal, whyFileGrants},
 	{"read_file", "repo", "resolveScopeForRequest", 1, argReadReal, whyFileGrants},
 	{"read_file", "scope", "fileGrants", 1, argReadReal, whyFileGrants},
 	{"read_file", "scope", "resolveScopeForRequest", 1, argReadReal, whyFileGrants},
 	{"read_file", "workspace", "resolveScopeForRequest", 1, argReadReal, whyFileGrants},
-	{"rename_symbol", "compact", "isCompact", 1, argReadReal, whyCompact},
-	{"review_pack", "project", "resolveRepoFilter", 1, argReadReal, whyReviewPolicy},
-	{"review_pack", "ref", "resolveRepoFilter", 1, argReadReal, whyReviewPolicy},
-	{"review_pack", "workspace", "resolveRepoFilter", 1, argReadReal, whyReviewPolicy},
-	{"run_inspections", "ref", "resolveScopeForRequest", 1, argReadReal, whyScopeRef},
-	{"search_ast", "scope", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
-	{"search_ast", "workspace", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
-	{"search_symbols", "file", "requestTargetsFile", 1, argReadReal, whyTargetsFileGrace},
 	{"search_symbols", "operation", "capabilityToolName", 1, argReadOverApprox, whyFacadeOperation},
-	{"search_text", "file", "requestTargetsFile", 1, argReadOverApprox, whyTargetsFileInert},
 	{"search_text", "operation", "capabilityToolName", 1, argReadOverApprox, whyFacadeOperation},
-	{"search_text", "ref", "resolveScopeForRequest", 1, argReadReal, whyScopeRef},
-	{"smart_context", "ref", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
-	{"smart_context", "workspace", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
-	{"walk_graph", "compact", "isCompact", 1, argReadReal, whyCompact},
-	{"winnow_symbols", "scope", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
-	{"winnow_symbols", "workspace", "resolveRepoFilter", 1, argReadReal, whyRepoFilter},
 	{"workspace_info", "repo", "handleWorkspaceInfo", 1, argReadDeliberate, "read only to refuse it: workspace_info returns an error when repo is passed with a " +
 		"non-null value; repo: null is accepted"},
 }
 
 // Reasons shared by several baseline rows.
 const (
-	whyScopeRef        = "resolveScope -> resolveScopeForRequest honours ref; the tool declares repo but not ref"
-	whyRepoFilter      = "the handler calls resolveRepoFilter, which honours repo / project / ref / workspace / scope"
-	whyReviewPolicy    = "reviewAccessPolicy calls resolveRepoFilter unconditionally"
-	whyCompact         = "isCompact honours compact on this tool's response path"
-	whyContractBridges = "handleContractBridges filters by resolveRepoFilter"
-	whyCheckContracts  = "handleCheckContracts calls resolveScope -> resolveScopeForRequest, which honours scope and workspace"
-	whyExportContext   = "handleExportContext copies every argument into handleSmartContext's request, so " +
-		"smart_context keys change its execution; the result is forwarded whole only with format json, the Markdown " +
-		"briefing renders part of it"
 	whyPendingProjection = "removedByPendingProjection resolves scope from this tool's request (pending-projection path only)"
 	whyFileGrants        = "fileGrant -> fileGrants resolves scope from this request when file grants are configured"
 	whyOptionsEnvelope   = "reads the facade options envelope (compress_bodies) on the legacy tool; whether that is tolerance or accident needs a maintainer decision (#2289)"
 	whyOtherToolBranch   = "shared switch on the tool name; this tool's case returns before the read"
-	whyTargetsFileGrace  = "the dispatch middleware (wrapToolHandlerMode -> requestViewPolicy -> requestAllowsGraceBaseFallback) " +
-		"calls requestTargetsFile on every call: file present turns off the removal-grace base fallback for this grace-eligible " +
-		"tool, so the call fails strict; the walk reaches it only through the requestViewPolicy type / method name merge"
-	whyTargetsFileInert = "requestTargetsFile runs in the dispatch middleware on every call, but search_text is never " +
-		"grace-eligible, so its answer changes nothing; sent alone, file is renamed to path by reconcileToolParams before the guard"
-	whyFacadeOperation = "shared helper resolving a facade operation; on a non-facade tool name the lookup finds nothing whatever operation says"
+	whyFacadeOperation   = "shared helper resolving a facade operation; on a non-facade tool name the lookup finds nothing whatever operation says"
 )
 
 // argReadSkippedDecls are function declarations whose reads the scan ignores,
@@ -280,16 +207,8 @@ const (
 var argReadSkippedDecls = map[string]string{
 	"queryLogger.record": "reached only through the name merge (its callers are the dispatch middleware); " +
 		"its operation / kind reads sit behind isFacadeToolName, and a closed tool is never a facade name",
-}
-
-// argReadExemptKey reports whether every closed tool accepts key without
-// declaring it: the guard's own exempt sets, and nothing else.
-func argReadExemptKey(key string) bool {
-	if _, ok := toolArgShapingKeys[key]; ok {
-		return true
-	}
-	_, ok := requestFreshnessArgKeys[key]
-	return ok
+	"Server.requestTargetsFile": "dispatch middleware; on a legacy tool it acts on file (or a container) only when the " +
+		"schema declares it (#2289), so an undeclared file changes nothing",
 }
 
 // argReadPassNothing are the builtins that take a map and neither read a key
@@ -1362,7 +1281,7 @@ const (
 	// callee's reads are not attributed to the tool.
 	argReadMaxOnward = 44
 	// argReadBaselineRows is len(argReadBaseline), pinned.
-	argReadBaselineRows = 75
+	argReadBaselineRows = 19
 	// argReadMinScanned is the fewest closed tools the walk may cover.
 	argReadMinScanned = 150
 )

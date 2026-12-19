@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -107,16 +109,6 @@ func writeNonSourceTree(tb testing.TB, root string, files, sourcePct, vendorPct 
 		}
 		writeBenchFile(tb, filepath.Join(root, "node_modules", "dpack", "lib",
 			fmt.Sprintf(names[i%len(names)], i)), benchFileBody)
-	}
-}
-
-func writeBenchFile(tb testing.TB, path string, body []byte) {
-	tb.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		tb.Fatal(err)
-	}
-	if err := os.WriteFile(path, body, 0o644); err != nil {
-		tb.Fatal(err)
 	}
 }
 

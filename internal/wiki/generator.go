@@ -65,17 +65,17 @@ type Generator struct {
 	opts Options
 
 	// Derived state.
-	kept             []analysis.Community
-	nodeByID         map[string]*graph.Node
-	commLabelByNode  map[string]string
-	crossComm        map[string]map[string]int
-	confDist         map[string]int
-	nodeCount        int
-	edgeCount        int
-	fileCount        int
-	symbolCount      int
-	processCount     int
-	contractCount    int
+	kept            []analysis.Community
+	nodeByID        map[string]*graph.Node
+	commLabelByNode map[string]string
+	crossComm       map[string]map[string]int
+	confDist        map[string]int
+	nodeCount       int
+	edgeCount       int
+	fileCount       int
+	symbolCount     int
+	processCount    int
+	contractCount   int
 }
 
 // New constructs a Generator from the inputs and options. The opts are

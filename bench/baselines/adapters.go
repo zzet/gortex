@@ -39,11 +39,11 @@ type adapter interface {
 
 // queryResult is the per-query outcome from one adapter.
 type queryResult struct {
-	Query    string        `json:"query"`
-	Hits     []string      `json:"hits"`
-	Latency  time.Duration `json:"-"`
-	LatencyMs float64      `json:"latency_ms"`
-	Error    string        `json:"error,omitempty"`
+	Query     string        `json:"query"`
+	Hits      []string      `json:"hits"`
+	Latency   time.Duration `json:"-"`
+	LatencyMs float64       `json:"latency_ms"`
+	Error     string        `json:"error,omitempty"`
 }
 
 // allAdapters returns the canonical adapter set, in stable order.
