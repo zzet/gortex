@@ -3529,6 +3529,14 @@ func (c *CheckoutCoordinator) resolveCommitLayer(
 		c.abandonSuspendedCommit(ctx, "commit layer already reusable")
 		return stored, true, nil
 	}
+	// A pass started without withdrawal headroom can be abandoned after
+	// indexing and repeated on every poll. Defer before taking a parked
+	// flight or reserving a new generation. A background poll has no refresh
+	// ticket to request reclaim on its behalf.
+	if c.store != nil && !c.refreshWALReady() {
+		c.store.RequestWALReclaim()
+		return 0, false, fmt.Errorf("%w: commit layer build deferred for WAL headroom", store_sqlite.ErrWarmupWALPressure)
+	}
 	started := time.Now()
 	var baseReader LayerBase = c.store.AtGeneration(base.generationID)
 	if base.generationID > 0 {
