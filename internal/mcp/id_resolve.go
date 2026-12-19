@@ -107,13 +107,14 @@ func (s *Server) resolveSymbolID(ctx context.Context, id string) string {
 	// never matches a stored (repo-relative) one, and the tool answered
 	// "symbol not found" for an indexed symbol.
 	if s.multiIndexer != nil {
-		cwd := SessionCWDFromContext(ctx)
-		if cwd != "" {
-			if prefix := s.cwdRepoPrefix(ctx, cwd); prefix != "" {
-				if cand := prefix + "/" + id; reader.GetNode(cand) != nil {
-					return cand
-				}
-			}
+		prefix := ""
+		if view := requestViewPathRoot(ctx); view.root != "" && !requestReadsCommittedTree(ctx) {
+			prefix = view.repoPrefix
+		} else if cwd := SessionCWDFromContext(ctx); cwd != "" {
+			prefix = s.cwdRepoPrefix(ctx, cwd)
+		}
+		if prefix != "" && reader.GetNode(prefix+"/"+id) != nil {
+			return prefix + "/" + id
 		}
 	}
 	// Fallback: anchor the id's file-path part against the repo that owns
@@ -125,15 +126,18 @@ func (s *Server) resolveSymbolID(ctx context.Context, id string) string {
 	return id
 }
 
-// graphRelID normalises the file-path part of a symbol id (path::Name) to
-// the graph's stored repo-prefixed form, leaving the name part untouched.
-// An id without a "::" path part is returned unchanged.
+// graphRelID normalises the file-path part of a symbol id (path[#scope]::Name)
+// to the graph's stored repo-prefixed form, skipping synthetic ext:: ids and
+// preserving any virtual scope (#code, #script:N).
 func (s *Server) graphRelID(ctx context.Context, id string) string {
-	parts := strings.SplitN(id, "::", 2)
-	if len(parts) != 2 {
+	_, diskFile, virtualScope, localPart, ok := parsePhysicalSymbolID(id)
+	if !ok || diskFile == "ext" {
 		return id
 	}
-	return s.graphRelPath(ctx, parts[0]) + "::" + parts[1]
+	if graphFile := s.graphRelPath(ctx, diskFile); graphFile != "" && graphFile != diskFile {
+		return graphFile + virtualScope + "::" + localPart
+	}
+	return id
 }
 
 // symbolIDArg extracts the required "id" argument and normalizes it via

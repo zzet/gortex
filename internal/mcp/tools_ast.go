@@ -88,7 +88,7 @@ func (s *Server) handleSearchAST(ctx context.Context, req mcp.CallToolRequest) (
 		return mcp.NewToolResultError("search_ast: `language` is required when using a raw `pattern`"), nil
 	}
 
-	allowedRepos, err := s.resolveRepoFilter(ctx, req)
+	allowedRepos, _, err := s.resolveRepoFilter(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -153,6 +153,7 @@ func (s *Server) buildASTTargets(ctx context.Context, language, pathPrefix strin
 	if s.graph == nil {
 		return nil, fmt.Errorf("search_ast: no graph available")
 	}
+	pathPrefix = s.normalizeGraphPathPrefix(ctx, pathPrefix)
 	out := make([]astquery.Target, 0, 256)
 	// The engine re-reads every target from disk; confine each read to the
 	// indexed roots so a file swapped for a link out of the repository after

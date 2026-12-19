@@ -16,6 +16,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
 )
 
@@ -610,11 +611,26 @@ func (s *Server) resolveOverlayAbsPath(p string) (string, error) {
 // Returns ("", nil) exactly where resolveOverlayAbsPath does, and the legacy
 // answer unchanged for every request that is not routed to a working copy.
 func (s *Server) resolveOverlayRequestAbsPath(ctx context.Context, p string) (string, error) {
+	if p == "" {
+		return "", fmt.Errorf("overlay path is empty")
+	}
+	if filepath.IsAbs(p) {
+		abs := filepath.Clean(p)
+		return abs, s.guardViewPathConfinement(ctx, abs)
+	}
+	if view := requestViewPathRoot(ctx); view.root != "" && !requestReadsCommittedTree(ctx) {
+		abs, _, foreign, err := s.resolveViewRelativePath(ctx, view, p)
+		if err != nil || foreign == "" {
+			return abs, err
+		}
+		p = foreign
+	}
 	abs, err := s.resolveOverlayAbsPath(p)
 	if err != nil || abs == "" {
 		return abs, err
 	}
-	return s.overlayRequestAbsPath(ctx, abs), nil
+	abs = s.overlayRequestAbsPath(ctx, abs)
+	return abs, s.guardViewPathConfinement(ctx, abs)
 }
 
 // overlayRequestAbsPath moves one already-resolved absolute path into the view's
@@ -622,7 +638,7 @@ func (s *Server) resolveOverlayRequestAbsPath(ctx context.Context, p string) (st
 // of its own, and a repository the view does not serve are all identity.
 func (s *Server) overlayRequestAbsPath(ctx context.Context, abs string) string {
 	view := requestViewPathRoot(ctx)
-	if view.root == "" || abs == "" || view.contains(abs) {
+	if view.root == "" || abs == "" || view.contains(abs) || requestReadsCommittedTree(ctx) || s.guardViewPathConfinement(ctx, abs) != nil {
 		return abs
 	}
 	owner := s.pickIndexerForPath(abs)
@@ -704,15 +720,8 @@ func (s *Server) resolveOverlayGraphPath(p, absPath string) string {
 // registered MultiIndexer root, so the legacy owner lookup cannot derive this
 // identity from the absolute path alone.
 func (s *Server) resolveOverlayGraphPathForRequest(ctx context.Context, p, absPath string) string {
-	view := requestViewPathRoot(ctx)
-	if view.root != "" && view.contains(absPath) {
-		if rel, ok := relativeWithinRoot(view.root, absPath); ok {
-			rel = filepath.ToSlash(rel)
-			if view.repoPrefix != "" {
-				return path.Join(view.repoPrefix, rel)
-			}
-			return rel
-		}
+	if rel, ok := requestViewPathRoot(ctx).graphPath(absPath); ok {
+		return rel
 	}
 	return s.resolveOverlayGraphPath(p, absPath)
 }
@@ -1461,6 +1470,10 @@ func hashOverlayFiles(files []daemon.OverlayFile) string {
 // same way: resolving them against the registered root alone would miss under
 // every routed view, and a miss here is not "stale bytes" — it is the file's
 // on-disk text sliced at line numbers minted from the buffer's parse.
+func sameOverlayPath(a, b string) bool {
+	return pathkey.EqualPaths(a, b) || pathkey.MutationKey(a) == pathkey.MutationKey(b)
+}
+
 func (s *Server) overlayContentFor(ctx context.Context, absPath string) (string, bool) {
 	if s == nil || ctx == nil {
 		return "", false
@@ -1478,7 +1491,7 @@ func (s *Server) overlayContentFor(ctx context.Context, absPath string) (string,
 		if ovAbs == "" {
 			continue
 		}
-		if filepath.Clean(ovAbs) == cleanedAbs {
+		if sameOverlayPath(filepath.Clean(ovAbs), cleanedAbs) {
 			return ov.Content, true
 		}
 	}

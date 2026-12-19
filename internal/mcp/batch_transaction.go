@@ -330,16 +330,17 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 			case edit.OldSource == edit.NewSource:
 				plan.err = "old_source and new_source are identical"
 			default:
-				plan.node = s.engineFor(ctx).GetSymbol(edit.SymbolID)
+				symbolID := s.resolveSymbolID(ctx, edit.SymbolID)
+				plan.node = s.engineFor(ctx).GetSymbol(symbolID)
 				if plan.node == nil {
 					var waitErr error
-					plan.node, plan.pendingReceipt, waitErr = s.pendingSymbolTarget(ctx, edit.SymbolID)
+					plan.node, plan.pendingReceipt, waitErr = s.pendingSymbolTarget(ctx, symbolID)
 					if waitErr != nil {
 						plan.err = mutationLockError("edit", waitErr)
 						break
 					}
 					if plan.pendingReceipt != "" {
-						plan.err = batchSymbolPendingMessage(edit.SymbolID)
+						plan.err = batchSymbolPendingMessage(s.graphRelID(ctx, symbolID))
 						break
 					}
 				}
@@ -347,6 +348,7 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 					plan.err = "symbol not found: " + edit.SymbolID
 					break
 				}
+				plan.edit.SymbolID = plan.node.ID
 				plan.file = plan.node.FilePath
 				if plan.node.StartLine == 0 || plan.node.EndLine == 0 {
 					plan.err = externalRefusal(plan.node, edit.SymbolID, "symbol has no line range")

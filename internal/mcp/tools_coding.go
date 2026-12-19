@@ -670,6 +670,7 @@ func (s *Server) handleFindImportPath(ctx context.Context, req mcp.CallToolReque
 	if err != nil {
 		return mcp.NewToolResultError("path is required"), nil
 	}
+	targetFile = s.graphRelPath(ctx, targetFile)
 
 	// Accept qualified Go names ("graph.Node", "pkg.Sym") by splitting
 	// on the final dot. The first segment carries the package
@@ -759,7 +760,7 @@ func (s *Server) handleFindImportPath(ctx context.Context, req mcp.CallToolReque
 	// `/Users/...` import_path that confuses code generation.
 	importDir := filepath.Dir(best.FilePath)
 	if filepath.IsAbs(importDir) {
-		importDir = s.repoRelative(importDir)
+		importDir = s.repoRelativeForRequest(ctx, importDir)
 	}
 	return s.respondJSONOrTOON(ctx, req, map[string]any{
 		"symbol_id":        best.ID,
@@ -911,7 +912,8 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 		node = view.linkedSymbolSource.node
 		id = node.ID
 		snapshot, _ := overlayRequestSnapshotFromContext(ctx)
-		if req.GetString("id", "") != id || OverlayViewFromContext(ctx) != nil || (snapshot != nil && len(snapshot.files) != 0) {
+		reqID := strings.TrimSpace(req.GetString("id", ""))
+		if (reqID != id && reqID != view.linkedSymbolSource.requestedID) || OverlayViewFromContext(ctx) != nil || (snapshot != nil && len(snapshot.files) != 0) {
 			return linkedSymbolSourcePending(), nil
 		}
 	} else {
@@ -920,9 +922,10 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 		if err != nil {
 			return mcp.NewToolResultError("id is required"), nil
 		}
+		id = s.graphRelID(ctx, id)
 		ctx = context.WithValue(ctx, indexedSymbolSourceTargetKey{}, id)
-		if file, _, ok := strings.Cut(id, "::"); ok {
-			ctx, err = s.ensureProjected(ctx, []string{file})
+		if _, diskFile, _, _, ok := parsePhysicalSymbolID(id); ok && diskFile != "ext" {
+			ctx, err = s.ensureProjected(ctx, []string{diskFile})
 			if err != nil {
 				if errors.Is(err, errProjectedSourceMoved) {
 					return nil, err
@@ -930,6 +933,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 				return s.metadataReadError(ctx, req, err), nil
 			}
 		}
+		id = s.resolveSymbolID(ctx, id)
 		node = s.engineFor(ctx).GetSymbol(id)
 	}
 	if node == nil || !s.nodeInSessionScope(ctx, node) {
@@ -1316,11 +1320,10 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 	var files []string
 	seenFiles := make(map[string]bool, len(ids))
 	for i, id := range ids {
-		id = s.resolveSymbolID(ctx, id)
-		ids[i] = id
-		if file, _, ok := strings.Cut(id, "::"); ok && file != "" && !seenFiles[file] {
-			seenFiles[file] = true
-			files = append(files, file)
+		ids[i] = s.graphRelID(ctx, s.resolveSymbolID(ctx, id))
+		if _, diskFile, _, _, ok := parsePhysicalSymbolID(ids[i]); ok && diskFile != "ext" && !seenFiles[diskFile] {
+			seenFiles[diskFile] = true
+			files = append(files, diskFile)
 		}
 	}
 	if len(files) > 0 {
@@ -1332,6 +1335,9 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 			}
 			return s.metadataReadError(ctx, req, err), nil
 		}
+	}
+	for i, id := range ids {
+		ids[i] = s.resolveSymbolID(ctx, id)
 	}
 
 	includeSource := false
@@ -1644,6 +1650,9 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 	}
 
 	ids := splitSymbolIDField(idsStr)
+	for i := range ids {
+		ids[i] = s.resolveSymbolID(ctx, ids[i])
+	}
 
 	depth := req.GetInt("depth", 3)
 
@@ -1821,6 +1830,7 @@ func (s *Server) handleSuggestPattern(ctx context.Context, req mcp.CallToolReque
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}
+	exampleID = s.resolveSymbolID(ctx, exampleID)
 
 	node := s.engineFor(ctx).GetSymbol(exampleID)
 	if node == nil {
@@ -1977,7 +1987,7 @@ func (s *Server) handleGetEditPlan(ctx context.Context, req mcp.CallToolRequest)
 
 	ids := strings.Split(idsStr, ",")
 	for i := range ids {
-		ids[i] = strings.TrimSpace(ids[i])
+		ids[i] = s.resolveSymbolID(ctx, strings.TrimSpace(ids[i]))
 	}
 
 	if err := s.awaitConsumerFreshness(ctx, req, "relations", ids, nil, time.Time{}); err != nil {
@@ -2136,6 +2146,17 @@ func (s *Server) handleGetEditPlan(ctx context.Context, req mcp.CallToolRequest)
 	return label.decorate(res), err
 }
 
+func (s *Server) entryPointIsForeignRepo(ctx context.Context, entryPoint, ownRepo string) bool {
+	if entryPoint == "" || ownRepo == "" {
+		return false
+	}
+	if node := s.engineFor(ctx).GetSymbol(s.resolveSymbolID(ctx, entryPoint)); node != nil {
+		return node.RepoPrefix != "" && node.RepoPrefix != ownRepo
+	}
+	p := matchedRepoPrefix(s.multiIndexer, filepath.ToSlash(s.graphRelPath(ctx, entryPoint)))
+	return p != "" && p != ownRepo
+}
+
 // extractPrefix returns the common prefix of a camelCase/PascalCase name.
 // e.g. "handleGetSymbol" -> "handle", "TestNewServer" -> "Test"
 func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest) (toolResult *mcp.CallToolResult, retErr error) {
@@ -2160,26 +2181,33 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 	// caller can scope smart_context to a monorepo sub-path the
 	// same way search_symbols does. The residual text drives
 	// keyword extraction.
-	taskFQ := parseFieldQuery(task)
+	pf := s.resolvePathFilter(ctx, req, parseFieldQuery(task))
+	taskFQ := pf.fq
 	if taskFQ.Text != "" {
 		task = taskFQ.Text
 	}
 
 	// Scope candidate retrieval itself: filtering the global search head after
 	// its limit both reads unrelated repositories and can hide the local match.
-	allowed, filterErr := s.resolveRepoFilter(ctx, req)
+	allowed, explicitRepoFilter, filterErr := s.resolveRepoFilter(ctx, req)
 	if filterErr != nil {
 		return mcp.NewToolResultError(filterErr.Error()), nil
 	}
-	pathFilter := normalizePathPrefixes(s.resolvePathFilter(req, taskFQ))
-	searchScope := query.QueryOptions{RepoAllow: allowed, SearchPathPrefixes: pathFilter}
-	if len(pathFilter) > 0 {
-		searchScope.SearchNodeFilter = func(n *graph.Node) bool {
-			return pathMatchesAnyPrefix(repoRelativePath(n), pathFilter)
+	entryPoint := req.GetString("entry_point", "")
+	pinnedRepo := pf.pinnedRepo
+	if pinnedRepo == "" && !explicitRepoFilter && taskFQ.Repo == "" && !pf.hasForeign {
+		if view := requestViewPathRoot(ctx); view.root != "" && view.explicit && view.repoPrefix != "" && !requestReadsCommittedTree(ctx) && !s.entryPointIsForeignRepo(ctx, entryPoint, view.repoPrefix) {
+			pinnedRepo = view.repoPrefix
 		}
 	}
-
-	entryPoint := req.GetString("entry_point", "")
+	narrowed, disjoint := narrowRepoAllow(allowed, pinnedRepo)
+	if !disjoint {
+		allowed = narrowed
+	}
+	pathFilter := normalizePathPrefixes(pf.paths)
+	activeRepos := scopedRepoPrefixes(s.repoPrefixesSnapshot(), allowed)
+	searchScope := query.QueryOptions{RepoAllow: allowed}
+	applySearchPathFilter(&searchScope, pathFilter, activeRepos)
 	// Seed count defaults adaptively to repo size — req.GetInt can't
 	// tell an absent argument from an explicit value, so detect
 	// presence on the raw arguments map and only scale when the caller
@@ -2223,7 +2251,7 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 	var taskRanked []*rerank.Candidate
 	taskRankedKnown := false
 	for _, kw := range keywords {
-		if len(kw) < 3 {
+		if disjoint || len(kw) < 3 {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -2256,12 +2284,12 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 
 	// 3. If entry point given, resolve it and prioritize.
 	var entryNode *graph.Node
-	if entryPoint != "" {
+	if !disjoint && entryPoint != "" {
 		// Try as symbol ID first.
-		entryNode = s.engineFor(ctx).GetSymbol(entryPoint)
+		entryNode = s.engineFor(ctx).GetSymbol(s.resolveSymbolID(ctx, entryPoint))
 		if entryNode == nil {
 			// Try as file path — get the most important symbol in the file.
-			fileSym := s.engineFor(ctx).GetFileSymbols(entryPoint)
+			fileSym := s.engineFor(ctx).GetFileSymbols(s.graphRelPath(ctx, entryPoint))
 			if len(fileSym.Nodes) > 0 && !s.nodeInSessionScope(ctx, fileSym.Nodes[0]) {
 				fileSym = &query.SubGraph{}
 			}
@@ -2286,14 +2314,14 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 	// a scope's saved paths narrow smart_context to a monorepo
 	// service slice.
 	if len(pathFilter) > 0 {
-		relevantSymbols = applyPathFilter(relevantSymbols, pathFilter)
+		relevantSymbols = applyPathFilter(relevantSymbols, pathFilter, activeRepos...)
 	}
 
 	// 3c. Fold frequently-missed symbols (that match task keywords)
 	// into the working set before ranking, so feedback can pull a
 	// previously-dropped result back into the embedded slots — not
 	// just append it at the tail.
-	if s.feedback != nil && s.feedback.HasData() {
+	if !disjoint && s.feedback != nil && s.feedback.HasData() {
 		missed := s.feedback.MissedSymbolsForQuery(task, 3)
 		injected := 0
 		for _, missedID := range missed {
@@ -2910,9 +2938,10 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil {
 		if recovery := s.unindexedRenameRecovery(ctx, id, newName, dryRun); recovery != nil {
+			symID, _ := recovery["symbol_id"].(string)
 			return NewStructuredErrorResult(StructuredError{
 				ErrorCode: ErrCodeSymbolNotIndexed,
-				Message:   fmt.Sprintf("semantic rename cannot resolve %s because its file has no indexed symbols", id),
+				Message:   fmt.Sprintf("semantic rename cannot resolve %s because its file has no indexed symbols", symID),
 				Data:      recovery,
 			}), nil
 		}
@@ -2924,6 +2953,7 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	if node == nil {
 		return mcp.NewToolResultError("symbol not found: " + id), nil
 	}
+	id = node.ID
 
 	oldName := node.Name
 
@@ -2977,7 +3007,7 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	// line can have a different binding even when the spelling still matches.
 	pendingFiles := make(map[string]bool, len(gaps))
 	for _, gap := range gaps {
-		pendingFiles[s.repoRelative(gap.path)] = true
+		pendingFiles[s.repoRelativeForRequest(ctx, gap.path)] = true
 	}
 
 	// 1b. C++ methods: the in-class declaration (not a graph node) and, for a
@@ -3134,7 +3164,7 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 			verified = append(verified, edit)
 		}
 	}
-	for _, site := range s.provisionalSites(s.readerFor(ctx), gaps, node) {
+	for _, site := range s.provisionalSites(ctx, s.readerFor(ctx), gaps, node) {
 		key := fmt.Sprintf("%s:%d", site.File, site.Line)
 		if editSeen[key] {
 			continue
@@ -3322,12 +3352,13 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 				return mcp.NewToolResultError(mutationLockError("edit", waitErr)), nil
 			}
 			if receipt != "" {
-				return symbolEditPendingResult(id, receipt), nil
+				return symbolEditPendingResult(s.graphRelID(ctx, id), receipt), nil
 			}
 		}
 		if node == nil {
 			return mcp.NewToolResultError("symbol not found: " + id + s.suggestSymbolIDs(ctx, id)), nil
 		}
+		id = node.ID
 
 		if node.StartLine == 0 || node.EndLine == 0 {
 			return mcp.NewToolResultError(externalRefusal(node, id, "symbol has no line range: "+id)), nil

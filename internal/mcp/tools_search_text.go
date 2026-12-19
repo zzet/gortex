@@ -634,7 +634,8 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	if s.indexer == nil && s.multiIndexer == nil {
 		return mcp.NewToolResultError("search_text: no indexer available"), nil
 	}
-	resolved, errResult := s.resolveScope(ctx, req, IntentLocate)
+	pf := s.resolvePathFilter(ctx, req, fieldQuery{})
+	resolved, errResult := s.resolveScope(ctx, req, IntentLocate, pf.hasForeign)
 	if errResult != nil {
 		return errResult, nil
 	}
@@ -665,7 +666,14 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	// the results flow through the identical enclosing-symbol
 	// enrichment so callers get the same shape either way.
 	useRegexp := req.GetBool("regexp", false)
-	pathFilter := s.resolvePathFilter(req, fieldQuery{})
+	pathFilter := pf.paths
+	if applyPinnedRepo(&resolved, pf.pinnedRepo) {
+		resp := map[string]any{"query": query, "matches": []enrichedTextMatch{}, "count": 0}
+		if len(resolved.RepoAllow) > 0 {
+			resp["scope_note"] = scopeZeroNote(resolved, -1)
+		}
+		return s.respondScopedJSONOrTOON(ctx, req, resp, resolved)
+	}
 	if view := sourceRequestView(ctx); view != nil {
 		return s.handleSourceSearchText(ctx, req, view, query, useRegexp, limit, requestedLimit, resolved, pathFilter)
 	}
@@ -707,8 +715,10 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	// unqualified filters apply to every searched repo.
 	var sharedPathPrefixes []string
 	var perRepoPathPrefixes map[string][]string
+	var repoPrefixes []string
 	if s.multiIndexer != nil && len(pathFilter) > 0 {
-		sharedPathPrefixes, perRepoPathPrefixes = splitPathFilterForRepos(pathFilter, s.multiIndexer.RepoPrefixes())
+		repoPrefixes = scopedRepoPrefixes(s.multiIndexer.RepoPrefixes(), resolved.RepoAllow)
+		sharedPathPrefixes, perRepoPathPrefixes = splitPathFilterForRepos(pathFilter, repoPrefixes)
 	}
 	// search runs the trigram search with the searcher limit n. It is a
 	// closure so a search whose redaction filter dropped rows can be re-run
@@ -716,6 +726,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	search := func(n int) ([]trigram.Match, *mcp.CallToolResult) {
 		var matches []trigram.Match
 		var err error
+		foreignOnlyPath := pf.hasForeign && s.multiIndexer != nil && len(sharedPathPrefixes) == 0 && len(perRepoPathPrefixes) > 0
 		if len(pendingFiles) > 0 {
 			if s.multiIndexer != nil {
 				if useRegexp {
@@ -731,7 +742,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 			if err != nil {
 				return nil, mcp.NewToolResultError("search_text: " + err.Error())
 			}
-		} else if view := requestViewFromContext(ctx); view.routed() {
+		} else if view := requestViewFromContext(ctx); view.routed() && !(view.kind == requestViewKindWorktree && !viewReadsCommittedTree(view) && foreignOnlyPath && len(perRepoPathPrefixes[viewRepoPrefix(view)]) == 0) {
 			// A request reading through a view answers out of that view's own
 			// working copy, or not at all. The canonical searchers below are built
 			// over a different tree.
@@ -759,10 +770,6 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 			matches = s.indexer.GrepTextPaths(query, normalizePathPrefixes(pathFilter), n)
 		}
 		return matches, nil
-	}
-	var repoPrefixes []string
-	if len(pathFilter) > 0 && s.multiIndexer != nil {
-		repoPrefixes = s.multiIndexer.RepoPrefixes()
 	}
 	// filter applies the path and scope filters, then withholds rows whose
 	// line had secret values redacted and that the redacted text alone does

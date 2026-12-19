@@ -134,22 +134,25 @@ func (s *Server) resolveSourceRequestView(ctx context.Context, selector graphvie
 		}
 	}
 	graphPending := len(paths) > 0 || control.Route == nil || control.Route.State != store_sqlite.RouteActive || control.Route.DirtyGenerationID == 0
-	if scope != "file" && !graphPending && len(s.resolvePathFilter(*req, fq)) == 0 {
-		return nil, nil
-	}
 	view := &requestView{
 		sourceRootInfo: rootInfo, sourceResolvedRoot: resolvedRoot,
-		kind: requestViewKindWorktree, sourceRequestFreshness: freshness, sourceCapabilities: capabilities, rider: rider, viewRoot: checkout.RootPath,
+		kind: requestViewKindWorktree, selectedAutomatically: selector.Kind == graphview.SelectorAuto,
+		sourceRequestFreshness: freshness, sourceCapabilities: capabilities, rider: rider, viewRoot: checkout.RootPath,
 		sourceScope: scope, sourceCheckoutIncarnation: checkout.Incarnation, sourceRepoPrefix: control.RepoPrefix, sourcePendingPaths: paths,
 		sourceGraphPending: graphPending,
 		declared:           graphview.Completeness{graphview.CapSourceSnapshot: graphview.StateComplete},
 	}
+	viewCtx := withRequestView(ctx, view)
+	pf := s.resolvePathFilter(viewCtx, *req, fq)
+	if scope != "file" && !graphPending && len(pf.paths) == 0 {
+		return nil, nil
+	}
 	if scope != "file" {
-		resolved, err := s.resolveScopeForRequest(ctx, *req, IntentLocate)
+		resolved, err := s.resolveScopeForRequest(viewCtx, *req, IntentLocate, pf.hasForeign)
 		if err != nil {
 			return nil, err
 		}
-		if !s.sourceSearchDomainContained(view, resolved) {
+		if applyPinnedRepo(&resolved, pf.pinnedRepo) || !s.sourceSearchDomainContained(view, resolved) {
 			return nil, nil
 		}
 		if scope == "text" {
@@ -186,16 +189,15 @@ func (s *Server) readsSiblingRepo(ctx context.Context, rawPath, checkoutRoot, ow
 	}
 	abs := filepath.Clean(rawPath)
 	if !filepath.IsAbs(abs) {
-		slashPath := filepath.ToSlash(abs)
-		prefix := matchedRepoPrefix(s.multiIndexer, slashPath)
-		if prefix == "" || prefix == ownPrefix {
+		c := classifyViewPath(s.repoPrefixesSnapshot(), viewPathRoot{repoPrefix: ownPrefix}, "", "", filepath.ToSlash(abs), false, true)
+		if c.kind != viewPathTrackedForeign || c.repoPrefix == "" || c.repoPrefix == ownPrefix {
 			return false
 		}
-		root, ok := s.multiIndexer.RepoRoot(prefix)
+		root, ok := s.multiIndexer.RepoRoot(c.repoPrefix)
 		if !ok {
 			return false
 		}
-		abs = filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(slashPath, prefix+"/")))
+		abs = filepath.Join(root, filepath.FromSlash(c.rel))
 	}
 	// Ownership is the physical target's: an alias beneath a sibling that
 	// resolves into this checkout's family stays on the lane and its refusal.
@@ -244,7 +246,7 @@ func (s *Server) requestOverlayFile(ctx context.Context, absPath string) *daemon
 	}
 	for i, file := range snapshot.files {
 		resolved, err := s.resolveOverlayRequestAbsPath(ctx, file.Path)
-		if err == nil && filepath.Clean(resolved) == filepath.Clean(absPath) {
+		if err == nil && sameOverlayPath(filepath.Clean(resolved), filepath.Clean(absPath)) {
 			return &snapshot.files[i]
 		}
 	}

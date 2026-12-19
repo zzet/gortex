@@ -442,6 +442,9 @@ func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest)
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("source=symbols requires a comma-separated `symbols` list")
 	}
+	for i, id := range ids {
+		ids[i] = s.resolveSymbolID(ctx, id)
+	}
 	ids = dedupeStrings(ids)
 	nodes := s.nodesForIDs(ctx, ids)
 	changed := make([]changedSymbolRef, 0, len(nodes))
