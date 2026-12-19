@@ -2066,7 +2066,11 @@ func TestCommitBuildDefersBeforePassWithoutWALHeadroom(t *testing.T) {
 	builderGit(t, f.worktree, "add", "-A")
 	builderGit(t, f.worktree, "commit", "-m", "target")
 
-	// Pin a real read snapshot so the first poll cannot race a WAL reset.
+	// Join the base publication's maintenance before the fixture's second
+	// connection takes the writer lock and pins a read snapshot.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	require.NoError(t, f.store.AwaitMaintenanceIdle(ctx))
 	raw := parityOpenRaw(t, f.store)
 	_, err := raw.Exec("CREATE TABLE pressure(payload BLOB)")
 	require.NoError(t, err)

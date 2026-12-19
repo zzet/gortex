@@ -1380,6 +1380,13 @@ func TestCheckoutCommitRejectTruncatedClosureAbortsBeforeWrite(t *testing.T) {
 	identity.LowerViewFingerprint = identity.TreeOID
 	identity.ProvenanceCommitOID = ""
 
+	// WALWriteMark covers the whole store, including planner statistics
+	// scheduled by the fixture's base publication.
+	idleCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if err := f.builder.Store.AwaitMaintenanceIdle(idleCtx); err != nil {
+		t.Fatal(err)
+	}
 	beforeWAL := f.builder.Store.WALWriteMark()
 	id, report, err := f.builder.BuildCommitLayer(ctx, CommitLayerRequest{
 		closureBudgetChanges:   16,
