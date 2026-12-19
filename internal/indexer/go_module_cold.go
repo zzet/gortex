@@ -19,14 +19,6 @@ type goModuleSnapshotView struct {
 	replacementGeneration uint64
 }
 
-// goModuleColdKey identifies a cold repository's lookup cache entry by both
-// prefix and root: a re-track or path move must not reuse another root's
-// manifest identity.
-type goModuleColdKey struct {
-	prefix string
-	root   string
-}
-
 type goModuleColdModuleEntry struct {
 	stamp          goModuleFileStamp
 	stampedAt      time.Time
@@ -40,6 +32,48 @@ type goModuleColdReplacementEntry struct {
 	stampedAt             time.Time
 	replacementGeneration uint64
 	merged                map[string][]resolver.GoModuleReplacement
+}
+
+// goModuleColdCache owns the cold lookup state for one indexer's resolver.
+// A resolver lookup always describes one repository's current prefix and
+// root, so retention dies with that indexer rather than accumulating every
+// checkout ever seen in a long-lived MultiIndexer. Resolver.refreshGoModules
+// invokes both callbacks under the resolver lock; no extra lock is needed.
+type goModuleColdCache struct {
+	prefix        string
+	root          string
+	module        goModuleColdModuleEntry
+	moduleOK      bool
+	replacement   goModuleColdReplacementEntry
+	replacementOK bool
+}
+
+func (c *goModuleColdCache) reset(prefix, root string) {
+	if c.prefix == prefix && c.root == root {
+		return
+	}
+	*c = goModuleColdCache{prefix: prefix, root: root}
+}
+
+func (c *goModuleColdCache) clearModule() {
+	c.module = goModuleColdModuleEntry{}
+	c.moduleOK = false
+}
+
+func (c *goModuleColdCache) clearReplacement() {
+	c.replacement = goModuleColdReplacementEntry{}
+	c.replacementOK = false
+}
+
+func (c *goModuleColdCache) storeModule(stamp goModuleFileStamp, stampedAt time.Time, module string, baseGeneration uint64, merged map[string]string) {
+	c.module = goModuleColdModuleEntry{
+		stamp:          stamp,
+		stampedAt:      stampedAt,
+		module:         module,
+		baseGeneration: baseGeneration,
+		merged:         merged,
+	}
+	c.moduleOK = true
 }
 
 // goModuleRootStamp stats one repository's go.mod. Missing files get a zero
@@ -66,26 +100,26 @@ func coldMergedGoModules(base map[string]string, prefix, module string) map[stri
 	return merged
 }
 
-// coldGoModules supplies the Go module identity of an indexing checkout
+// lookupModules supplies the Go module identity of an indexing checkout
 // before publication without mutating the shared tracked-module snapshot.
 // The base map is returned directly once it owns the repository identity;
 // otherwise the merged immutable map is cached by base generation and file
 // stamp, and cold-file I/O happens outside goModuleMu.
-func (mi *MultiIndexer) coldGoModules(prefix, root string) map[string]string {
+func (c *goModuleColdCache) lookupModules(mi *MultiIndexer, prefix, root string) map[string]string {
 	view := mi.goModuleSnapshotView()
+	c.reset(prefix, root)
 	if prefix == "" || root == "" {
+		c.clearModule()
 		return view.modules
 	}
-	if _, known := view.modules[prefix]; known {
+	if _, owned := view.modules[prefix]; owned {
+		c.clearModule()
 		return view.modules
 	}
-	key := goModuleColdKey{prefix: prefix, root: root}
-	mi.goModuleMu.Lock()
-	entry, ok := mi.goModuleColdModules[key]
-	mi.goModuleMu.Unlock()
 
 	stamp := goModuleRootStamp(root)
-	if ok && entry.stamp == stamp && !goModuleStampRacy(entry.stamp, entry.stampedAt) {
+	entry := c.module
+	if c.moduleOK && entry.stamp == stamp && !goModuleStampRacy(entry.stamp, entry.stampedAt) {
 		if entry.module == "" {
 			return view.modules
 		}
@@ -93,60 +127,46 @@ func (mi *MultiIndexer) coldGoModules(prefix, root string) map[string]string {
 			return entry.merged
 		}
 		merged := coldMergedGoModules(view.modules, prefix, entry.module)
-		mi.storeColdModule(key, entry.stamp, entry.stampedAt, entry.module, view.generation, merged)
+		c.storeModule(stamp, entry.stampedAt, entry.module, view.generation, merged)
 		return merged
 	}
 
 	module := readGoModModule(root)
 	stampedAt := time.Now()
 	if module == "" {
-		mi.storeColdModule(key, stamp, stampedAt, "", view.generation, nil)
+		c.storeModule(stamp, stampedAt, "", view.generation, nil)
 		return view.modules
 	}
 	var merged map[string]string
-	if ok && entry.module == module && entry.baseGeneration == view.generation && entry.merged != nil {
+	if c.moduleOK && entry.module == module && entry.baseGeneration == view.generation && entry.merged != nil {
 		merged = entry.merged
 	} else {
 		merged = coldMergedGoModules(view.modules, prefix, module)
 	}
-	mi.storeColdModule(key, stamp, stampedAt, module, view.generation, merged)
+	c.storeModule(stamp, stampedAt, module, view.generation, merged)
 	return merged
 }
 
-func (mi *MultiIndexer) storeColdModule(key goModuleColdKey, stamp goModuleFileStamp, stampedAt time.Time, module string, baseGeneration uint64, merged map[string]string) {
-	mi.goModuleMu.Lock()
-	defer mi.goModuleMu.Unlock()
-	if mi.goModuleColdModules == nil {
-		mi.goModuleColdModules = make(map[goModuleColdKey]goModuleColdModuleEntry)
-	}
-	mi.goModuleColdModules[key] = goModuleColdModuleEntry{
-		stamp:          stamp,
-		stampedAt:      stampedAt,
-		module:         module,
-		baseGeneration: baseGeneration,
-		merged:         merged,
-	}
-}
-
-// coldGoModuleReplacements supplies replacement rules before publication
-// without re-reading every tracked manifest on each lookup. The cache key
-// includes the replacement generation (which advances when tracked provider
-// roots or replacement rules change) plus the cold go.mod stamp.
-func (mi *MultiIndexer) coldGoModuleReplacements(prefix, root string) map[string][]resolver.GoModuleReplacement {
+// lookupReplacements supplies replacement rules before publication without
+// re-reading every tracked manifest on each lookup. The cache retains one
+// replacement generation and cold go.mod stamp for this indexer's current
+// root. The shared snapshot owns the repository once it tracks this root, so
+// the cold entry is cleared then.
+func (c *goModuleColdCache) lookupReplacements(mi *MultiIndexer, prefix, root string) map[string][]resolver.GoModuleReplacement {
 	view := mi.goModuleSnapshotView()
+	c.reset(prefix, root)
 	if prefix == "" || root == "" {
+		c.clearReplacement()
 		return view.replacements
 	}
-	if trackedRoot, ok := view.roots[prefix]; ok && trackedRoot == root {
+	if trackedRoot, tracked := view.roots[prefix]; tracked && trackedRoot == root {
+		c.clearReplacement()
 		return view.replacements
 	}
-	key := goModuleColdKey{prefix: prefix, root: root}
-	mi.goModuleMu.Lock()
-	entry, ok := mi.goModuleColdReplacements[key]
-	mi.goModuleMu.Unlock()
 
 	stamp := goModuleRootStamp(root)
-	if ok && entry.stamp == stamp && !goModuleStampRacy(entry.stamp, entry.stampedAt) &&
+	entry := c.replacement
+	if c.replacementOK && entry.stamp == stamp && !goModuleStampRacy(entry.stamp, entry.stampedAt) &&
 		entry.replacementGeneration == view.replacementGeneration && entry.merged != nil {
 		return entry.merged
 	}
@@ -157,17 +177,12 @@ func (mi *MultiIndexer) coldGoModuleReplacements(prefix, root string) map[string
 	}
 	roots[prefix] = root
 	merged := mi.readGoModuleReplacements(roots)
-
-	mi.goModuleMu.Lock()
-	if mi.goModuleColdReplacements == nil {
-		mi.goModuleColdReplacements = make(map[goModuleColdKey]goModuleColdReplacementEntry)
-	}
-	mi.goModuleColdReplacements[key] = goModuleColdReplacementEntry{
+	c.replacement = goModuleColdReplacementEntry{
 		stamp:                 stamp,
 		stampedAt:             time.Now(),
 		replacementGeneration: view.replacementGeneration,
 		merged:                merged,
 	}
-	mi.goModuleMu.Unlock()
+	c.replacementOK = true
 	return merged
 }

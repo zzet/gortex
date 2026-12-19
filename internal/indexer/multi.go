@@ -143,8 +143,6 @@ type MultiIndexer struct {
 	goModuleStampedAt             time.Time
 	goModuleRules                 map[string][]resolver.CrossWorkspaceDepRule
 	goModuleRetry                 resolver.GoModuleDepRetry
-	goModuleColdModules           map[goModuleColdKey]goModuleColdModuleEntry
-	goModuleColdReplacements      map[goModuleColdKey]goModuleColdReplacementEntry
 	npmPackageMu                  sync.Mutex
 	npmPackageCache               *npmPackageSnapshot
 	// npmRequireChecked is the package snapshot the last complete
@@ -3383,18 +3381,22 @@ func (idx *Indexer) installGoResolverContext() {
 	if mi == nil {
 		return
 	}
+	// Cold lookup state belongs to this indexer's resolver lifetime. The
+	// resolver serializes both callbacks under its own lock, and the cache is
+	// dropped with the indexer instead of accumulating checkouts on mi.
+	var cold goModuleColdCache
 	idx.resolver.SetGoModuleLookup(func() map[string]string {
 		// idx.rootPath and idx.repoPrefix are initialized after construction,
 		// so read them at callback time. The cold cache uses the shared
 		// tracked snapshot once this repository owns its identity and avoids
 		// rereading/cloning the manifest on every resolution.
-		return mi.coldGoModules(idx.repoPrefix, idx.rootPath)
+		return cold.lookupModules(mi, idx.repoPrefix, idx.rootPath)
 	})
 	idx.resolver.SetGoModuleReplacementLookup(func() map[string][]resolver.GoModuleReplacement {
 		// Cold resolution precedes publication of this caller's root; the
 		// replacement cache reuses snapshot invalidation (including tracked
 		// provider-root changes) rather than rereading every manifest.
-		return mi.coldGoModuleReplacements(idx.repoPrefix, idx.rootPath)
+		return cold.lookupReplacements(mi, idx.repoPrefix, idx.rootPath)
 	})
 	// Construction can hold mi.mu. Initialize the cached lookup lazily at
 	// first resolution, after construction and caller config loading finish.
