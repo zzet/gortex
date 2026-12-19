@@ -204,6 +204,14 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `teamorouter` | `https://api.teamorouter.com/v1` | `deepseek-v4-flash` | `TEAMOROUTER_API_KEY` | `frontier` |
 | `uberllm` | `https://api.uberllm.dev/v1` | `deepseek/deepseek-v4-flash` | `UBERLLM_API_KEY` | `frontier` |
 | `worldrouter` | `https://inference-api.worldrouter.ai/v1` | `claude-sonnet-4-6:value-lite` | `WORLDROUTER_API_KEY` | `frontier` |
+| `xindu` | `https://xindu.xyz/v1` | `gpt-6.1-sol` | `XINDU_API_KEY` | `frontier` |
+
+For Xindu, use a [Chat Completions group](https://xindu.xyz/docs) and export
+`XINDU_API_KEY`. The default is the example in the Chat documentation.
+If the group uses another model, set `GORTEX_LLM_MODEL` to its exact ID
+from the authenticated `GET /v1/models` list. Image-only keys cannot
+serve these requests. The preset uses prompt-based JSON so it can work
+without a common structured-output schema across group models.
 
 The `kunavo` preset uses `schema_mode: prompt`. The tool-call response schema can leave the `args` object open, which [Claude structured outputs through Kunavo](https://kunavo.com/docs/chat#json-output) reject even with `strict: false`. Gortex puts the schema in the prompt and extracts JSON from the reply.
 

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/llm"
@@ -188,4 +189,96 @@ func TestNew_CustomEnvModelAndEffortReachRequest(t *testing.T) {
 	if body["model"] != "env-model" || body["reasoning_effort"] != "high" {
 		t.Errorf("model=%v reasoning_effort=%v, want env-model / high", body["model"], body["reasoning_effort"])
 	}
+}
+
+func TestNew_XinduPresetPromptModeAndRedirectRefusal(t *testing.T) {
+	t.Run("PromptModeAndEnvModelOverride", func(t *testing.T) {
+		var gotAuth string
+		var gotBody map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/chat/completions" {
+				t.Errorf("unexpected path %s", r.URL.Path)
+			}
+			gotAuth = r.Header.Get("authorization")
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &gotBody)
+			_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":"Here is JSON:\n{\"terms\":[\"xindu\"]}"}}]}`)
+		}))
+		defer srv.Close()
+
+		t.Setenv("XINDU_API_KEY", "fixture-xindu-key")
+		t.Setenv("GORTEX_LLM_PROVIDER", "xindu")
+		t.Setenv("GORTEX_LLM_MODEL", "group-a/deepseek-v4")
+
+		preset, ok := llm.Preset("xindu")
+		if !ok {
+			t.Fatal("missing xindu preset")
+		}
+		preset.BaseURL = srv.URL + "/v1"
+		cfg := llm.Config{
+			Custom: map[string]llm.CustomProvider{"xindu": preset},
+		}.MergeEnv()
+
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+
+		resp, err := p.Complete(context.Background(), llm.CompletionRequest{
+			Messages: []llm.Message{{Role: llm.RoleUser, Content: "find auth"}},
+			Shape:    llm.ShapeExpandTerms,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.Text != `{"terms":["xindu"]}` {
+			t.Errorf("unexpected extracted response: %q", resp.Text)
+		}
+		if gotAuth != "Bearer fixture-xindu-key" {
+			t.Errorf("gotAuth=%q, want Bearer fixture-xindu-key", gotAuth)
+		}
+		if gotBody["model"] != "group-a/deepseek-v4" {
+			t.Errorf("model=%v, want group-a/deepseek-v4", gotBody["model"])
+		}
+		if _, hasRF := gotBody["response_format"]; hasRF {
+			t.Error("xindu prompt schema mode must not send response_format")
+		}
+	})
+
+	t.Run("RefusesRedirectToProtectBearerKey", func(t *testing.T) {
+		redirectHit := false
+		trap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			redirectHit = true
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"leaked"}}]}`)
+		}))
+		defer trap.Close()
+
+		gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, trap.URL+"/v1/chat/completions", http.StatusTemporaryRedirect)
+		}))
+		defer gateway.Close()
+
+		t.Setenv("XINDU_API_KEY", "fixture-xindu-key")
+		preset, _ := llm.Preset("xindu")
+		preset.BaseURL = gateway.URL + "/v1"
+		p, err := New(llm.Config{
+			Provider: "xindu",
+			Custom:   map[string]llm.CustomProvider{"xindu": preset},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+
+		_, err = p.Complete(context.Background(), llm.CompletionRequest{
+			Messages: []llm.Message{{Role: llm.RoleUser, Content: "ping"}},
+		})
+		if err == nil || !strings.Contains(err.Error(), "status 307") {
+			t.Fatalf("expected 307 redirect error, got %v", err)
+		}
+		if redirectHit {
+			t.Fatal("custom provider HTTP client followed redirect and risked leaking Authorization header")
+		}
+	})
 }
