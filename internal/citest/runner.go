@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -480,6 +481,26 @@ func eventEvidence(events testEvents, pkg, raw string) string {
 	}
 	return raw
 }
+
+// restBatched are rest packages whose tests run serially for longer than the
+// rest of the job takes on its workers: one test process spends most of the
+// budget alone. They run after the other rest packages, split into batches
+// across the workers like the large packages.
+var restBatched = []string{"/internal/semantic/tstypes"}
+
+// splitBatched separates the restBatched packages from the others, keeping
+// the order of each.
+func splitBatched(packages []string, module string) (rest, batched []string) {
+	for _, pkg := range packages {
+		if slices.ContainsFunc(restBatched, func(suffix string) bool { return pkg == module+suffix }) {
+			batched = append(batched, pkg)
+		} else {
+			rest = append(rest, pkg)
+		}
+	}
+	return rest, batched
+}
+
 func (j *job) runRest(packages []string) error {
 	if j.cliPackage == "" || !slices.Contains(packages, j.cliPackage) {
 		return j.runRestGroup(packages, 0, "rest")
@@ -714,10 +735,20 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 	j.printf("partition %s: race=%t workers=%d scratch=%s\n", opts.Partition, opts.Race, opts.Workers, j.scratch)
 	for _, part := range parts {
 		if part.Group == "rest" {
-			rest := filter.restPackages(packages, large, selected, split)
+			rest, batched := splitBatched(filter.restPackages(packages, large, selected, split), module)
 			j.printSkipped(filter, packages, selected, func(pkg string) bool { return !split || !restCLIBenchOwns(module, pkg) })
 			if len(rest) > 0 {
 				if err := j.runRest(rest); err != nil {
+					return report, err
+				}
+			}
+			for _, pkg := range batched {
+				dir, err := planner.exec(ctx, planner.Env, "go", "list", "-f", "{{.Dir}}", pkg)
+				if err != nil {
+					return report, err
+				}
+				name := path.Base(pkg)
+				if err := j.runPackage(name, pkg, Partition{Group: name, Count: 1}, dir, opts.Race, nil); err != nil {
 					return report, err
 				}
 			}
