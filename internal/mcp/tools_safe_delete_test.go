@@ -176,6 +176,14 @@ func TestAnnotationOnlyUses(t *testing.T) {
 			from := "main.go::" + tc.source
 			s.graph.AddNode(&graph.Node{ID: from, Name: tc.source, Kind: tc.kind, FilePath: "main.go"})
 			s.graph.AddEdge(&graph.Edge{From: from, To: target, Kind: tc.edge})
+			// The annotation itself blocks deletion. Impact names the owning
+			// declaration, not the parameter carrying that annotation.
+			dependent := from
+			if tc.kind == graph.KindParam {
+				dependent = "main.go::run"
+				s.graph.AddNode(&graph.Node{ID: dependent, Name: "run", Kind: graph.KindFunction, FilePath: "main.go"})
+				s.graph.AddEdge(&graph.Edge{From: from, To: dependent, Kind: graph.EdgeParamOf})
+			}
 
 			del := callSafeDelete(t, s, map[string]any{"id": target, "dry_run": true})
 			assert.Equal(t, "rejected_has_references", del["status"])
@@ -191,11 +199,13 @@ func TestAnnotationOnlyUses(t *testing.T) {
 			assert.Len(t, deps["edges"], 1, "%v", deps)
 
 			impact := callEditHandlerJSON(t, s.handleEnhancedChangeImpact, map[string]any{"ids": target})
-			assert.Contains(t, impact["summary"], "1 direct dependents")
+			assert.EqualValues(t, 1, impact["total_affected"])
+			assert.Equal(t, true, impact["complete"])
 			direct := impact["by_depth"].(map[string]any)["1"]
-			if assert.Len(t, direct, 1) {
-				assert.Equal(t, from, direct.([]any)[0].(map[string]any)["id"])
-			}
+			require.Len(t, direct, 1)
+			row := direct.([]any)[0].(map[string]any)
+			assert.Equal(t, dependent, row["id"])
+			assert.Equal(t, tc.kind == graph.KindParam, row["inferred_parameter_type"] == true)
 		})
 	}
 }

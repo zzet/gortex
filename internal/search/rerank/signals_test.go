@@ -11,10 +11,10 @@ import (
 
 func TestBM25SignalRankToScore(t *testing.T) {
 	cases := map[int]float64{
-		-1: 0,
-		0:  1.0,            // top hit normalised to 1.0
-		1:  61.0 / 62.0,    // 1 / (60 + 2) over the top-norm
-		60: 61.0 / 121.0,   // half-decay at rank 60
+		-1:  0,
+		0:   1.0,           // top hit normalised to 1.0
+		1:   61.0 / 62.0,   // 1 / (60 + 2) over the top-norm
+		60:  61.0 / 121.0,  // half-decay at rank 60
 		999: 61.0 / 1060.0, // far tail still > 0
 	}
 	for rank, want := range cases {

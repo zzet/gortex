@@ -15,8 +15,8 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// slowImpactReader wraps a graph.Reader without implementing graph.Store so
-// AnalyzeImpactContext runs fillImpactLive and hits GetInEdgesByNodeIDsContext.
+// slowImpactReader forces a live walk and stalls incoming batches only.
+// Dispatch checks still read the selected graph without a synthetic delay.
 // When stallAt > 0, calls before stallAt return immediately and calls at or
 // after stallAt block until ctx expires. Otherwise each call sleeps for delay
 // (honoring ctx cancellation).
@@ -31,38 +31,26 @@ func (r *slowImpactReader) readReviewFileVersions(ctx context.Context, keys []gr
 	return readSelectedReviewFileVersions(ctx, r.Reader, keys)
 }
 
-func (r *slowImpactReader) GetInEdgesByNodeIDsContext(ctx context.Context, ids []string, limit int) (map[string][]*graph.Edge, bool, error) {
+func (r *slowImpactReader) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	if q.Outgoing {
+		return graph.ReadImpactEdges(ctx, r.Reader, ids, q)
+	}
 	n := r.calls.Add(1)
 	if r.stallAt > 0 {
 		if n >= r.stallAt {
 			<-ctx.Done()
-			return nil, true, ctx.Err()
+			return graph.ImpactEdgeBatch{Truncated: true}, ctx.Err()
 		}
 	} else if r.delay > 0 {
 		timer := time.NewTimer(r.delay)
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
-			return nil, true, ctx.Err()
+			return graph.ImpactEdgeBatch{Truncated: true}, ctx.Err()
 		case <-timer.C:
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, true, err
-	}
-	all := r.GetInEdgesByNodeIDs(ids)
-	out := make(map[string][]*graph.Edge, len(all))
-	count := 0
-	for _, id := range ids {
-		for _, edge := range all[id] {
-			if count >= limit {
-				return out, true, nil
-			}
-			out[id] = append(out[id], edge)
-			count++
-		}
-	}
-	return out, false, nil
+	return graph.ReadImpactEdges(ctx, r.Reader, ids, q)
 }
 
 func initDiffBudgetRepo(t *testing.T) (string, func(args ...string), func(rel, src string)) {

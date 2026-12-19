@@ -13,9 +13,9 @@ func TestExploreDistinctiveBareTokensMinesIdentifierShapes(t *testing.T) {
 		"when size is 0 and maxRedirects stays unset."
 	tokens := exploreDistinctiveBareTokens(task, "gin-4372")
 	want := map[string]bool{
-		"WriteHeaderNow":       true,
+		"WriteHeaderNow":        true,
 		"responseWriter.Hijack": true,
-		"maxRedirects":         true,
+		"maxRedirects":          true,
 	}
 	got := make(map[string]bool, len(tokens))
 	for _, token := range tokens {

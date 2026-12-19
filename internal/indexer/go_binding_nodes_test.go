@@ -139,8 +139,8 @@ func goBindingStale(r graph.Reader, want []string) []string {
 }
 
 const (
-	goBindingM       = "a.go::S.M"
-	goBindingF       = "a.go::F"
+	goBindingM = "a.go::S.M"
+	goBindingF = "a.go::F"
 )
 
 // Given an indexed file whose method M names its receiver and whose function

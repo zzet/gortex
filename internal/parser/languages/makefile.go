@@ -128,11 +128,11 @@ func (e *MakefileExtractor) Extract(filePath string, src []byte) (*parser.Extrac
 // EdgeCalls when a recipe invokes another target in the same file.
 // Recognised forms:
 //
-//   $(MAKE) <target>   →  emit edge to <target>
-//   ${MAKE} <target>   →  same
-//   make <target>      →  same
-//   <bare-cmd>         →  emit edge to <bare-cmd> when it matches
-//                          another target name
+//	$(MAKE) <target>   →  emit edge to <target>
+//	${MAKE} <target>   →  same
+//	make <target>      →  same
+//	<bare-cmd>         →  emit edge to <bare-cmd> when it matches
+//	                       another target name
 //
 // Recipe-line modifiers (`@`, `-`, `+`) are stripped. Subshell
 // interpolations like `$(shell …)` are skipped — they're command

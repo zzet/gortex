@@ -158,6 +158,45 @@ func TestBuildVerificationCommand(t *testing.T) {
 	}
 }
 
+func TestChangeContractRiskFloorPreservesStrongerEvidence(t *testing.T) {
+	srv := &Server{}
+	for _, tc := range []struct {
+		risk       analysis.RiskLevel
+		lowerBound bool
+		want       string
+	}{
+		{riskUnknown, false, "medium"},
+		{analysis.RiskLow, true, "medium"},
+		{analysis.RiskHigh, true, "high"},
+		{analysis.RiskCritical, true, "high"},
+	} {
+		p := &prediction{impact: &analysis.ImpactResult{Risk: tc.risk, LowerBound: tc.lowerBound}}
+		got := srv.scoreChangeRisk(p)
+		require.Equal(t, tc.want, got.Tier, "risk=%s lower_bound=%v", tc.risk, tc.lowerBound)
+		require.Zero(t, got.Score, "a tier floor is not evidence of more callers")
+	}
+}
+
+func TestChangeContractInferredSignaturesDoNotRaiseRisk(t *testing.T) {
+	srv := &Server{}
+	p := &prediction{source: "symbols", impact: &analysis.ImpactResult{
+		Risk: analysis.RiskLow, TotalAffected: 40, InferredCount: 40, UnverifiedParameterType: true,
+	}}
+	env := srv.assembleEnvelope(t.Context(), p, nil)
+	require.Equal(t, verdictAllow, env.Verdict)
+	require.Equal(t, "low", env.Risk.Tier)
+	require.False(t, env.Risk.LowerBound)
+	require.Zero(t, env.Risk.Score)
+	require.Zero(t, env.Risk.BlastSize)
+	require.Equal(t, 40, env.Blast["total_affected"])
+	require.Equal(t, 40, env.Blast["inferred_count"])
+	require.Equal(t, true, env.Blast["unverified_parameter_type"])
+	require.NotContains(t, env.StopCondition, "unverified parameter types")
+	require.Len(t, env.Reasons, 1)
+	require.Equal(t, "unverified_parameter_type", env.Reasons[0].Family)
+	require.Equal(t, "info", env.Reasons[0].Severity)
+}
+
 func TestAssembleEnvelopeKeepsSingleRepoVerificationWithCrossRepoImpact(t *testing.T) {
 	srv := &Server{}
 	p := &prediction{

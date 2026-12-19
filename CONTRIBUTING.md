@@ -152,7 +152,8 @@ Standard PRs run the following checks
   self-contained and smoke-tested inside `debian:11` and `alpine:3`
 - golangci-lint
 - builds with the ONNX and GoMLX embedding tags
-- benchmarks for the parser, query, and graph packages
+- [parser, query and graph microbenchmarks](docs/ci-testing.md#pr-microbenchmarks)
+  unless the plan verifies unrelated test-only edits; `ci:full` forces them
 
 See [CI test selection](docs/ci-testing.md) for full-suite fallbacks, the
 `ci:full` PR label, and the `CI_FULL_TESTS=true` repository rollback switch.

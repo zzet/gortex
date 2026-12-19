@@ -67,6 +67,17 @@ func TestSourceNameSearchPendingUsesCurrentDeclarations(t *testing.T) {
 	require.Empty(t, answer.Results, "disk deletion must remove the current declaration")
 }
 
+func TestSourceNameSearchShortCallerDeadline(t *testing.T) {
+	srv, root := setupTestServer(t)
+	view := &requestView{sourceScope: "declarations", viewRoot: root}
+	ctx, cancel := context.WithTimeout(withRequestView(context.Background(), view), time.Second)
+	defer cancel()
+	res, err := srv.handleSearchSymbols(ctx, makeReq("search_symbols", map[string]any{"query": "helper", "format": "json"}))
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	require.Contains(t, viewResultText(t, res), "main.go::helper")
+}
+
 func TestSourceNameSearchCoverage(t *testing.T) {
 	srv, root := setupTestServer(t)
 	require.NoError(t, os.WriteFile(filepath.Join(root, "hidden_test.go"), []byte("package main\nfunc TestHidden() {}\n"), 0o644))

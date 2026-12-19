@@ -31,9 +31,9 @@ func TestCrossRepoPatchInvalidatesBothRepos(t *testing.T) {
 	}
 	require.True(t, bound, "the patch must bind the cross-repository call")
 
-	d1, _, _, hit, truncated := reach.LookupContext(t.Context(), g, "lib/lib.go::Hello")
+	d1, _, _, hit, status := reach.LookupContext(t.Context(), g, "lib/lib.go::Hello")
 	require.True(t, hit)
-	require.False(t, truncated)
+	require.False(t, status.Incomplete())
 	require.ElementsMatch(t, []string{"lib/lib.go::Local", "app/main.go::Start"}, reachIDs(d1),
 		"the record published before the patch was served")
 }

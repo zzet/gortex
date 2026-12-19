@@ -215,6 +215,7 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 	result.Nodes = append(result.Nodes, fileNode)
 	recordJSExports(root, src, fileNode)
 	var scopes jsScopeCache
+	types := make(paramTypeDecls)
 
 	imports := map[string]string{}
 	arrowNames := map[string]bool{}
@@ -283,6 +284,7 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 			registerObjMember(e.emitArrowField(m, filePath, fileID, src, result))
 
 		case m.Captures["class.def"] != nil:
+			types.record(m.Captures["class.name"])
 			classID := e.emitClass(m, filePath, fileID, src, result)
 			def := m.Captures["class.def"]
 			if def.Node != nil && classID != "" {
@@ -291,12 +293,15 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 			}
 
 		case m.Captures["iface.def"] != nil:
+			types.record(m.Captures["iface.name"])
 			e.emitInterface(m, filePath, fileID, src, result, seenIDs)
 
 		case m.Captures["type.def"] != nil:
+			types.record(m.Captures["type.name"])
 			e.emitTypeAlias(m, filePath, fileID, src, result)
 
 		case m.Captures["enum.def"] != nil:
+			types.record(m.Captures["enum.name"])
 			e.emitEnum(m, filePath, fileID, src, result)
 
 		case m.Captures["import.def"] != nil:
@@ -359,6 +364,8 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 			})
 		}
 	})
+
+	types.bindParams(result, imports, "")
 
 	// Tier 0b: single per-class walk dispatching three concerns at
 	// once — @Inject consumer edges, NestJS dynamic-module factory

@@ -9,8 +9,12 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/reach"
 )
 
 // newImpactTestServer builds a server whose graph has one clear
@@ -200,6 +204,89 @@ func TestAnalyzeImpact_FacadeTargetReachesTheHandler(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(tc.Text), &out))
 	require.Equal(t, "target_closure", out["scope"])
 	require.Contains(t, impactRowIDs(t, out), "core.go::Hub")
+}
+
+func TestAnalyzeImpact_ExplicitBindingTargetsFailClosed(t *testing.T) {
+	s := newImpactTestServer(t)
+	const local = "core.go::binding"
+	const param = "core.go::input"
+	s.graph.AddNode(&graph.Node{ID: local, Kind: graph.KindLocal, Name: "binding", FilePath: "core.go"})
+	s.graph.AddNode(&graph.Node{ID: param, Kind: graph.KindParam, Name: "input", FilePath: "core.go"})
+
+	for _, id := range []string{local, param} {
+		res := rawAnalyzeImpact(t, s, map[string]any{"id": id})
+		require.True(t, res.IsError)
+		require.Contains(t, toolResultText(res), "unsupported_target")
+		require.Contains(t, toolResultText(res), id)
+	}
+	mixed := rawAnalyzeImpact(t, s, map[string]any{"ids": []any{"core.go::Hub", param, local}})
+	require.True(t, mixed.IsError)
+	require.Contains(t, toolResultText(mixed), local)
+	require.Contains(t, toolResultText(mixed), param)
+	require.NotContains(t, toolResultText(mixed), "core.go::Hub")
+}
+
+func TestAnalyzeImpact_CacheAndFanInExcludeBindings(t *testing.T) {
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		{ID: "core.go::Seed", Name: "Seed", Kind: graph.KindFunction, FilePath: "core.go"},
+		{ID: "caller", Name: "Caller", Kind: graph.KindFunction, FilePath: "caller.go"},
+		{ID: "outer", Name: "Outer", Kind: graph.KindFunction, FilePath: "outer.go"},
+		{ID: "input", Name: "input", Kind: graph.KindParam, FilePath: "core.go"},
+		{ID: "detail", Name: "detail", Kind: graph.KindLocal, FilePath: "core.go"},
+	}, []*graph.Edge{
+		{From: "caller", To: "core.go::Seed", Kind: graph.EdgeCalls, Confidence: 1},
+		{From: "caller", To: "core.go::Seed", Kind: graph.EdgeReferences, Confidence: 1},
+		{From: "outer", To: "caller", Kind: graph.EdgeCalls, Confidence: 1},
+		{From: "input", To: "core.go::Seed", Kind: graph.EdgeReferences, Confidence: 1},
+		{From: "detail", To: "core.go::Seed", Kind: graph.EdgeCalls, Confidence: 1},
+		{From: "core.go::Seed", To: "input", Kind: graph.EdgeReferences, Confidence: 1},
+	})
+	s := reviewFamilyServer(t, g)
+	communities := &analysis.CommunityResult{NodeToComm: map[string]string{
+		"caller": "main", "input": "params", "detail": "vars",
+	}}
+	s.cochangeOnce.Do(func() {})
+	assertSeed := func(args map[string]any, wantReach float64) {
+		t.Helper()
+		installCommunitiesForTest(s, communities)
+		out := callAnalyzeImpact(t, s, args)
+		require.NotContains(t, impactRowIDs(t, out), "input")
+		require.NotContains(t, impactRowIDs(t, out), "detail")
+		for _, raw := range out["symbols"].([]any) {
+			row := raw.(map[string]any)
+			if row["id"] == "core.go::Seed" {
+				require.Equal(t, float64(1), row["fan_in"])
+				require.Equal(t, wantReach, row["reach_count"])
+				require.Equal(t, float64(1), row["community_span"])
+				return
+			}
+		}
+		t.Fatal("seed not ranked")
+	}
+	// The cold ranking must stop at direct fan-in, not start a lazy walk.
+	assertSeed(map[string]any{"kinds": "all"}, 1)
+	reach.BuildIndex(g)
+	_, _, _, hit, status := reach.LookupCached(g, "core.go::Seed")
+	require.True(t, hit)
+	require.False(t, status.Truncated)
+	assertSeed(map[string]any{"kinds": "all"}, 2)
+	assertSeed(map[string]any{"id": "core.go::Seed"}, 2)
+}
+
+func TestAnalyzeImpact_ContractRankingCannotUseUnfilteredCache(t *testing.T) {
+	store := newImpactReachStore(t)
+	reach.BuildIndex(store)
+	d1, _, _, hit, _ := reach.LookupCached(store, impactReachSeed)
+	require.True(t, hit)
+	require.Greater(t, len(d1), 1, "the published base includes contract-hidden edges")
+	s := NewServer(query.NewEngine(store), store, nil, nil, zap.NewNop(), nil)
+	s.cochangeOnce.Do(func() {})
+	installContractCoreKindTestRuntime(t, s)
+	out := callAnalyzeImpact(t, s, map[string]any{"ids": impactReachSeed})
+	row := out["symbols"].([]any)[0].(map[string]any)
+	require.Equal(t, float64(1), row["fan_in"])
+	require.Equal(t, float64(1), row["reach_count"], "the masked reader can only supply direct fan-in")
 }
 
 // An unresolvable target fails closed. Falling back to the repo-wide

@@ -116,7 +116,7 @@ func (s *Server) resolveSourceRequestView(ctx context.Context, selector graphvie
 	if _, err := s.familyPrimary(ctx, checkout.FamilyID); err != nil {
 		return nil, err
 	}
-	resolvedRoot, err := filepath.EvalSymlinks(checkout.RootPath)
+	resolvedRoot, err := pathguard.EvalLinks(checkout.RootPath)
 	if err != nil {
 		return nil, err
 	}
@@ -251,12 +251,24 @@ func (s *Server) requestOverlayFile(ctx context.Context, absPath string) *daemon
 	return nil
 }
 
+type sourceSearchFallbackDeadlineKey struct{}
+
+func withSourceSearchFallbackDeadline(ctx context.Context, deadline time.Time) context.Context {
+	if deadline.IsZero() {
+		return ctx
+	}
+	return context.WithValue(ctx, sourceSearchFallbackDeadlineKey{}, deadline)
+}
+
 // Broad source queries that exceed the scanner's resource budget retain the
 // existing indexed path. Waiting here uses the original request budget.
 func (s *Server) fallbackSourceSearch(ctx context.Context, req mcp.CallToolRequest, source *requestView, handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error)) (*mcp.CallToolResult, error) {
 	freshness := source.sourceRequestFreshness
 	freshness.requireFresh = true
-	if source.freshness != nil {
+	if deadline, ok := ctx.Value(sourceSearchFallbackDeadlineKey{}).(time.Time); ok && !deadline.IsZero() {
+		freshness.deadline = deadline
+		freshness.hasDeadline = true
+	} else if source.freshness != nil {
 		freshness.deadline = source.freshness.deadline
 		freshness.hasDeadline = true
 	}

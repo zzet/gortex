@@ -1371,6 +1371,13 @@ func (s *spyGraphReader) snapshot() []string {
 	return out
 }
 
+func (s *spyGraphReader) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	for _, id := range ids {
+		s.record(id)
+	}
+	return graph.ReadImpactEdges(ctx, s.Reader, ids, q)
+}
+
 func (s *spyGraphReader) GetNode(id string) *graph.Node {
 	s.record(id)
 	return s.Reader.GetNode(id)

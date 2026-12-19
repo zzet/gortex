@@ -191,7 +191,7 @@ func TestLoadClientScopeRetainsBothNativeRows(t *testing.T) {
 		want = []MatrixRow{{"ubuntu-24.04", "rest"}, want[0], {"windows-latest", "rest"}, want[1]}
 		packages = append(packages, "example.org/fixture/internal/graph")
 	}
-	if m.Scope != ScopeBenchOnly || m.EmptyOK || m.Deep || m.MacOS.Selected || !slices.Equal(m.Matrix.Include, want) {
+	if m.Scope != ScopeBenchOnly || m.Benchmark != benchmarkExempt || m.EmptyOK || m.Deep || m.MacOS.Selected || !slices.Equal(m.Matrix.Include, want) {
 		t.Fatalf("unexpected client plan: %+v", m)
 	}
 	target := f.useLinuxValidationTarget()

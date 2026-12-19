@@ -107,7 +107,7 @@ func TestReconcileTopologyGenerationChangesOnlyForRealMutation(t *testing.T) {
 }
 
 type armableBlockingAddBatchStore struct {
-	graph.Store
+	topologyTestStore
 	mu        sync.Mutex
 	remaining int
 	entered   chan struct{}
@@ -136,7 +136,7 @@ func (s *armableBlockingAddBatchStore) AddBatch(nodes []*graph.Node, edges []*gr
 		entered <- struct{}{}
 		<-release
 	}
-	s.Store.AddBatch(nodes, edges)
+	s.topologyTestStore.AddBatch(nodes, edges)
 }
 
 func TestIndexAllHoldsEveryLaneAndTopologyThroughPublication(t *testing.T) {
@@ -149,7 +149,7 @@ func TestIndexAllHoldsEveryLaneAndTopologyThroughPublication(t *testing.T) {
 		writeFile(t, filepath.Join(root, "main.go"), "package sample\nfunc Existing() {}\n")
 		cm.Global().ReplaceRepos(append(cm.Global().ReposSnapshot(), config.RepoEntry{Path: root, Name: name}))
 	}
-	store := &armableBlockingAddBatchStore{Store: graph.New()}
+	store := &armableBlockingAddBatchStore{topologyTestStore: graph.New()}
 	mi := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
 	_, err := mi.IndexAll()
 	require.NoError(t, err)
