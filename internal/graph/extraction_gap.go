@@ -372,6 +372,11 @@ func WeakUsageEvidenceOnly(edges []*Edge) bool {
 		if e == nil || !usageEdgeKinds[e.Kind] {
 			continue
 		}
+		if e.IsIndeterminateUsageEvidence() {
+			// An unstamped legacy binding is unknown, not a known name-only
+			// match; it must not establish the all-name-match warning.
+			return false
+		}
 		if !IsWeakUsageEvidence(e) {
 			return false
 		}

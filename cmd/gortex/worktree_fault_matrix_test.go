@@ -258,6 +258,8 @@ func (f *faultMatrixFixture) runHook(t *testing.T, cwd, tool string, input map[s
 		"GORTEX_FAULT_MATRIX_HOOK_HELPER=1",
 		"GORTEX_FAULT_MATRIX_CONFIG_HOME="+f.configHome,
 		"GORTEX_FAULT_MATRIX_SOCKET="+f.socket,
+		// TestMain gives each child a fresh cache. Share session evidence within this fixture.
+		"GORTEX_HOOK_SESSION_DIR="+filepath.Join(f.home, "sessions"),
 	)
 	cmd.Stdin = bytes.NewReader(payload)
 	var stdout, stderr bytes.Buffer
@@ -374,6 +376,11 @@ func TestWorktreeFaultMatrixNeverBothRefuse(t *testing.T) {
 					require.False(t, served, "graph read must refuse %s: %v", target, reply)
 				}
 			}
+			if tc.hook == deny {
+				// The matrix has no registered MCP session. Under the #2405
+				// stand-down policy, deny cells must first show the hook a Gortex tool call.
+				f.runHook(t, cwd, "mcp__gortex__search_symbols", map[string]any{"query": "Value"})
+			}
 			allowed, out := f.runReadHook(t, cwd, target)
 			if tc.hook == allow {
 				require.True(t, allowed, "hook must allow a native Read: %s", out)
@@ -385,6 +392,12 @@ func TestWorktreeFaultMatrixNeverBothRefuse(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWorktreeFaultMatrixStandsDownWithoutMCPSession(t *testing.T) {
+	f := newFaultMatrixFixture(t, "ready")
+	allowed, out := f.runReadHook(t, f.primary, filepath.Join(f.primary, "fixture.go"))
+	require.True(t, allowed, "hook must allow a native Read without a Gortex MCP session: %s", out)
 }
 
 // TestWorktreeFaultMatrixFailedLoadAllowsEveryNativeDoor checks what the
