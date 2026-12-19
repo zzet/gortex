@@ -14,13 +14,18 @@ import (
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 const (
-	defaultRetainedLayerTTL      = 15 * time.Minute
-	defaultMaxRetainedLayers     = 8
-	defaultMaxRetainedLayerBytes = int64(256 << 20) // 256 MiB
+	defaultRetainedLayerTTL  = 15 * time.Minute
+	defaultMaxRetainedLayers = 8
+	// GORTEX_RETAINED_LAYERS_MAX_BYTES is one indexed-byte target shared by
+	// all checkouts' unrouted layers. 0/off disables it. Recently displaced
+	// layers may share 25% extra for one minute; count and TTL still apply.
+	defaultMaxRetainedLayerBytes = int64(2 << 30) // 2 GiB
 	retainedLayerSweepEvery      = 15 * time.Second
+	retainedLayerGrace           = time.Minute
 )
 
 // retainedLayerMutationSeq increments on coordinator-side retained cache
@@ -30,6 +35,7 @@ var retainedLayerMutationSeq atomic.Int64
 
 type retainedLayerMeta struct {
 	lastUsedAt      time.Time
+	graceUntil      time.Time
 	seq             uint64
 	commitID        int64 // root commit generation ID for retainedDirty entries; 0 otherwise
 	baseCommitID    int64 // BaseGenerationID parsed from key for retained commit entries (>= 0 when baseCommitKnown)
@@ -37,13 +43,15 @@ type retainedLayerMeta struct {
 }
 
 type retainedLayerSweepState struct {
-	mu              sync.Mutex
-	lastSweep       time.Time
-	lastMutationSeq int64
-	lastTTL         time.Duration
-	lastMaxCount    int
-	lastMaxBytes    int64
-	beforeApply     func() // test-only hook invoked right before Phase 6 outside all locks; nil in production
+	mu                             sync.Mutex
+	lastSweep                      time.Time
+	lastMutationSeq                int64
+	lastTTL                        time.Duration
+	lastMaxCount                   int
+	lastMaxBytes                   int64
+	lastDeferredByteBudgetNotReady bool
+	nextGraceExpiry                time.Time
+	beforeApply                    func() // test-only hook invoked right before Phase 6 outside all locks; nil in production
 }
 
 func retainedLayerTTL() time.Duration {
@@ -145,17 +153,40 @@ func (c *CheckoutCoordinator) touchRetainedMetaLocked(id, commitID, baseCommitID
 	c.retainedMeta[id] = meta
 }
 
-func (c *CheckoutCoordinator) syncRoutedHintsIfUnchanged(snapHintSeq uint64, commitID, dirtyID int64) (prevCommit, prevDirty int64, synced bool) {
+// Only a displaced route earns grace. Publishing or repeatedly touching a
+// cold entry must never extend its lifetime. When the sweep itself observes
+// the move, update its snapshot as well as future ones under the same lock.
+func (c *CheckoutCoordinator) noteDisplacedLocked(prev, next int64, now time.Time, snapshot []retainedSnapEntry) {
+	if prev == 0 || prev == next {
+		return
+	}
+	meta, held := c.retainedMeta[prev]
+	if !held {
+		return
+	}
+	meta.graceUntil = now.Add(retainedLayerGrace)
+	c.retainedMeta[prev] = meta
+	for i := range snapshot {
+		if snapshot[i].generationID == prev {
+			snapshot[i].graceUntil = meta.graceUntil
+			break
+		}
+	}
+}
+
+func (c *CheckoutCoordinator) syncRoutedHintsIfUnchanged(snap *coordinatorRetainedSnapshot, commitID, dirtyID int64, now time.Time) (prevCommit, prevDirty int64, synced bool) {
 	if c == nil {
 		return 0, 0, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.routedHintSeq != snapHintSeq {
+	if c.routedHintSeq != snap.routedHintSeq {
 		return 0, 0, false
 	}
 	prevCommit, prevDirty = c.routedCommit, c.routedDirty
 	if c.routedCommit != commitID || c.routedDirty != dirtyID {
+		c.noteDisplacedLocked(prevCommit, commitID, now, snap.retained)
+		c.noteDisplacedLocked(prevDirty, dirtyID, now, snap.retainedDirty)
 		c.routedCommit = commitID
 		c.routedDirty = dirtyID
 		c.routedHintSeq++
@@ -174,12 +205,14 @@ func (c *CheckoutCoordinator) syncSingleRoutedSlotIfUnchanged(snapHintSeq uint64
 	}
 	if isDirty {
 		if c.routedDirty != generationID {
+			c.noteDisplacedLocked(c.routedDirty, generationID, c.clock(), nil)
 			c.routedDirty = generationID
 			c.routedHintSeq++
 		}
 		return
 	}
 	if c.routedCommit != generationID {
+		c.noteDisplacedLocked(c.routedCommit, generationID, c.clock(), nil)
 		c.routedCommit = generationID
 		c.routedHintSeq++
 	}
@@ -371,10 +404,17 @@ func (l *CheckoutLifecycle) retainedEvictionBusy(coordinators []*CheckoutCoordin
 func dirtyChainMembersWith(
 	ctx context.Context, cat *store_sqlite.Catalog, top int64,
 ) (members []int64, rootCommitID int64, err error) {
-	if cat == nil || top <= 0 {
+	if cat == nil {
 		return nil, 0, nil
 	}
-	row, found, err := cat.GetViewGeneration(ctx, top)
+	return walkDirtyChain(ctx, cat.GetViewGeneration, top)
+}
+
+func walkDirtyChain(ctx context.Context, get func(context.Context, int64) (store_sqlite.ViewGeneration, bool, error), top int64) (members []int64, rootCommitID int64, err error) {
+	if top <= 0 {
+		return nil, 0, nil
+	}
+	row, found, err := get(ctx, top)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -385,7 +425,7 @@ func dirtyChainMembersWith(
 	seen := map[int64]struct{}{row.GenerationID: {}}
 	checkoutID, layerID := row.CheckoutID, row.LayerID
 	for row.BaseGenerationID > 0 {
-		next, found, err := cat.GetViewGeneration(ctx, row.BaseGenerationID)
+		next, found, err := get(ctx, row.BaseGenerationID)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -416,6 +456,7 @@ func dirtyChainMembersWith(
 type retainedSnapEntry struct {
 	generationID    int64
 	lastUsedAt      time.Time
+	graceUntil      time.Time
 	seq             uint64
 	commitID        int64
 	baseCommitID    int64
@@ -455,7 +496,7 @@ type retainedHolder struct {
 type globalRetainedCandidate struct {
 	generationID int64
 	lastUsedAt   time.Time
-	bytes        int64
+	graceUntil   time.Time
 	isDirty      bool
 	commitID     int64
 	baseCommitID int64
@@ -463,7 +504,12 @@ type globalRetainedCandidate struct {
 	evicted      bool
 }
 
-func candidateBefore(a, b *globalRetainedCandidate) bool {
+func candidateBefore(a, b *globalRetainedCandidate, bytePressure bool, now time.Time) bool {
+	// Count keeps its existing LRU order. Byte pressure sheds cold leaves
+	// first, then the earliest expiring displaced route.
+	if bytePressure && !a.graceUntil.Equal(b.graceUntil) && (now.Before(a.graceUntil) || now.Before(b.graceUntil)) {
+		return a.graceUntil.Before(b.graceUntil)
+	}
 	if !a.lastUsedAt.Equal(b.lastUsedAt) {
 		return a.lastUsedAt.Before(b.lastUsedAt)
 	}
@@ -471,6 +517,193 @@ func candidateBefore(a, b *globalRetainedCandidate) bool {
 		return a.isDirty
 	}
 	return a.generationID < b.generationID
+}
+
+// The count DAG collapses gaps, but indexed bytes also belong to uncached
+// layers in those gaps. Each physical child has one base, so a child count
+// suffices to tell when the last consumer of an uncached layer leaves.
+type retainedLayerCharge struct {
+	parent   int64
+	indexed  int64
+	known    bool
+	children int // remaining consumers, for uncached parents only
+}
+
+type retainedLayerByteBudget struct {
+	charges    map[int64]retainedLayerCharge
+	remaining  int64
+	accounting store_sqlite.PayloadCostState
+}
+
+func (b *retainedLayerByteBudget) tally() {
+	s := RetainedCostSummary{Accounting: store_sqlite.PayloadCostKnown}
+	for _, charge := range b.charges {
+		s.add(0, charge.indexed, charge.known)
+	}
+	b.remaining, b.accounting = s.IndexedBytesEstimate, s.Accounting
+}
+
+func (b *retainedLayerByteBudget) release(id int64) {
+	for {
+		charge := b.charges[id]
+		b.remaining -= min(b.remaining, charge.indexed)
+		id = charge.parent
+		parent := b.charges[id]
+		if parent.children == 0 {
+			return
+		} // boundary, protected or separately cached
+		parent.children--
+		b.charges[id] = parent
+		if parent.children != 0 {
+			return
+		}
+	}
+}
+
+func (l *CheckoutLifecycle) retainedLayerCosts(
+	ctx context.Context, rows *generationRowCache, candidates map[int64]*globalRetainedCandidate,
+	routed map[int64]bool, snaps []coordinatorRetainedSnapshot, now time.Time, maxBytes int64,
+) (retainedLayerByteBudget, error) {
+	scope := RetainedCostScope{OwnerKind: checkoutLayerOwnerKind}
+	b := retainedLayerByteBudget{charges: make(map[int64]retainedLayerCharge, len(candidates))}
+	for id := range candidates {
+		if shape := rows.layers[id]; independentCommit(shape) {
+			b.charges[id] = retainedLayerCharge{indexed: shape.Cost.IndexedBytesEstimate, known: shape.Cost.Accounting == store_sqlite.PayloadCostKnown}
+			continue
+		}
+		err := rows.walk(ctx, scope, id, false, func(row store_sqlite.ViewGeneration) bool {
+			cost := rows.layers[row.GenerationID].Cost
+			b.charges[row.GenerationID] = retainedLayerCharge{parent: row.BaseGenerationID, indexed: cost.IndexedBytesEstimate, known: cost.Accounting == store_sqlite.PayloadCostKnown}
+			return !routed[row.BaseGenerationID]
+		})
+		if err != nil {
+			return retainedLayerByteBudget{}, err
+		}
+	}
+	exclude := func(row store_sqlite.ViewGeneration) bool {
+		delete(b.charges, row.GenerationID)
+		return true
+	}
+	if len(b.charges) > len(candidates) {
+		// Phase 4 only had to protect cached ancestors of active routes.
+		for id := range routed {
+			if err := rows.walk(ctx, scope, id, false, exclude); err != nil {
+				return retainedLayerByteBudget{}, err
+			}
+		}
+		var missing []int64
+		for id := range b.charges {
+			if _, priced := rows.layers[id]; !priced {
+				missing = append(missing, id)
+			}
+		}
+		if len(missing) > 0 {
+			batch, err := rows.cat.GenerationPayloadCosts(ctx, missing)
+			if err != nil {
+				return retainedLayerByteBudget{}, err
+			}
+			for id, cost := range batch.Costs {
+				charge := b.charges[id]
+				charge.indexed, charge.known = cost.IndexedBytesEstimate, cost.Accounting == store_sqlite.PayloadCostKnown
+				b.charges[id] = charge
+			}
+		}
+	}
+	b.tally()
+	if b.remaining <= maxBytes {
+		return b, nil
+	}
+	// A leaf cannot be held via a routed descendant. Its indexed route
+	// probe already covers dormant siblings; only parked reuse caches
+	// can still pin it. Chains need the full sibling ancestry check.
+	charged := len(b.charges)
+	needRoutes := false
+	for id := range b.charges {
+		shape, found := rows.layers[id]
+		if !found || shape.HasChildren {
+			needRoutes = true
+		} else if shape.HasCommitRoute {
+			delete(b.charges, id)
+		}
+	}
+	var pins map[int64]struct{}
+	if needRoutes {
+		var err error
+		pins, err = l.retainedSiblingPins(ctx, rows.cat, snaps, candidates, now)
+		if err != nil {
+			return retainedLayerByteBudget{}, err
+		}
+	} else {
+		pins = l.addParkedRetained(nil, now)
+	}
+	for id := range pins {
+		if err := rows.walk(ctx, scope, id, false, exclude); err != nil {
+			return retainedLayerByteBudget{}, err
+		}
+	}
+	if len(b.charges) != charged {
+		b.tally()
+	}
+	if b.remaining > maxBytes {
+		// Count each physical edge once, including every child of a shared base.
+		for _, charge := range b.charges {
+			if parent, ok := b.charges[charge.parent]; ok && candidates[charge.parent] == nil {
+				parent.children++
+				b.charges[charge.parent] = parent
+			}
+		}
+	}
+	return b, nil
+}
+
+// Only projected excess warrants consulting parked caches and durable routes
+// of siblings without a live coordinator (including dormant checkouts).
+func (l *CheckoutLifecycle) retainedSiblingPins(
+	ctx context.Context, cat *store_sqlite.Catalog, snaps []coordinatorRetainedSnapshot,
+	candidates map[int64]*globalRetainedCandidate, now time.Time,
+) (map[int64]struct{}, error) {
+	holders := make([]bool, len(snaps))
+	for _, cand := range candidates {
+		for _, h := range cand.holders {
+			holders[h.coordIdx] = true
+		}
+	}
+	families, live := make(map[string]bool), make(map[string]bool, len(snaps))
+	for i := range snaps {
+		snap := &snaps[i]
+		live[snap.checkoutID] = true
+		if !holders[i] {
+			continue
+		}
+		family := snap.coordinator.familyID
+		if family == "" && snap.checkoutID != "" {
+			checkout, _, err := cat.GetCheckout(ctx, snap.checkoutID)
+			if err != nil {
+				return nil, err
+			}
+			family = checkout.FamilyID
+		}
+		if family != "" {
+			families[family] = true
+		}
+	}
+	pins := l.addParkedRetained(nil, now)
+	for family := range families {
+		routes, err := cat.FamilyCommitRoutes(ctx, family)
+		if err != nil {
+			return nil, err
+		}
+		for checkoutID, id := range routes {
+			if live[checkoutID] {
+				continue
+			}
+			if pins == nil {
+				pins = make(map[int64]struct{})
+			}
+			pins[id] = struct{}{}
+		}
+	}
+	return pins, nil
 }
 
 // evictRetainedCoordinatorLayers reconciles all registered coordinators'
@@ -499,6 +732,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 	}
 	mutSeq := retainedLayerMutationSeq.Load()
 	now := l.clock()
+	rowCountersReady := l.store != nil && l.store.RowCountersReady()
 
 	l.retainedSweep.mu.Lock()
 	due := l.retainedSweep.lastSweep.IsZero() ||
@@ -507,12 +741,17 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 		mutSeq != l.retainedSweep.lastMutationSeq ||
 		ttl != l.retainedSweep.lastTTL ||
 		maxCount != l.retainedSweep.lastMaxCount ||
-		maxBytes != l.retainedSweep.lastMaxBytes
+		maxBytes != l.retainedSweep.lastMaxBytes ||
+		(rowCountersReady && l.retainedSweep.lastDeferredByteBudgetNotReady) ||
+		(!l.retainedSweep.nextGraceExpiry.IsZero() && !now.Before(l.retainedSweep.nextGraceExpiry))
 	l.retainedSweep.mu.Unlock()
 	if !due {
 		return false
 	}
 
+	var deferredByteBudget bool
+	var graceBytes int64
+	var graceExpiry time.Time
 	recordSweep := func() {
 		l.retainedSweep.mu.Lock()
 		l.retainedSweep.lastSweep = now
@@ -520,7 +759,10 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 		l.retainedSweep.lastTTL = ttl
 		l.retainedSweep.lastMaxCount = maxCount
 		l.retainedSweep.lastMaxBytes = maxBytes
+		l.retainedSweep.lastDeferredByteBudgetNotReady = deferredByteBudget
+		l.retainedSweep.nextGraceExpiry = graceExpiry
 		l.retainedSweep.mu.Unlock()
+		viewmetrics.SetGauge(viewmetrics.RetainedLayerGraceBytes, graceBytes)
 	}
 
 	// Phase 1 — Snapshot under per-coordinator locks (no l.coordMu held;
@@ -566,6 +808,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 			snap.retained = append(snap.retained, retainedSnapEntry{
 				generationID:    entry.generationID,
 				lastUsedAt:      meta.lastUsedAt,
+				graceUntil:      meta.graceUntil,
 				seq:             meta.seq,
 				baseCommitID:    meta.baseCommitID,
 				baseCommitKnown: meta.baseCommitKnown,
@@ -593,6 +836,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 			snap.retainedDirty = append(snap.retainedDirty, retainedSnapEntry{
 				generationID: entry.generationID,
 				lastUsedAt:   meta.lastUsedAt,
+				graceUntil:   meta.graceUntil,
 				seq:          meta.seq,
 				commitID:     meta.commitID,
 			})
@@ -611,34 +855,21 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 		return false
 	}
 
-	// Phase 2 — Bounded batched catalog reads (zero locks held).
+	// Phase 2 — Read the live slots and all retained generations together.
+	// The catalog follows both slots even if our in-memory hints are stale.
 	sweepCtx, cancel := context.WithTimeout(ctx, deferredRetirementDiscoveryTimeout)
 	defer cancel()
-
 	checkoutIDs := make([]string, 0, len(snaps))
-	for i := range snaps {
-		if snaps[i].checkoutID != "" {
-			checkoutIDs = append(checkoutIDs, snaps[i].checkoutID)
-		}
-	}
-	var routes map[string]store_sqlite.CheckoutRoute
-	if len(checkoutIDs) > 0 {
-		var err error
-		routes, err = cat.GetCheckoutRoutes(sweepCtx, checkoutIDs)
-		if err != nil {
-			return false
-		}
-	}
-
+	uniqueIDs := make([]int64, 0, 2*len(snaps))
 	uniqueIDSet := make(map[int64]struct{})
 	phase1IDs := make([][]int64, len(snaps))
-	addGlobalID := func(id int64) {
-		if id > 0 {
-			uniqueIDSet[id] = struct{}{}
-		}
-	}
+	var hasRetained bool
 	for i := range snaps {
 		snap := &snaps[i]
+		if snap.checkoutID != "" {
+			checkoutIDs = append(checkoutIDs, snap.checkoutID)
+		}
+		hasRetained = hasRetained || len(snap.retained) > 0 || len(snap.retainedDirty) > 0
 		localSet := make(map[int64]struct{})
 		addLocal := func(id int64) {
 			if id <= 0 {
@@ -649,31 +880,38 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 			}
 			localSet[id] = struct{}{}
 			phase1IDs[i] = append(phase1IDs[i], id)
-			addGlobalID(id)
+			if _, dup := uniqueIDSet[id]; !dup {
+				uniqueIDSet[id] = struct{}{}
+				uniqueIDs = append(uniqueIDs, id)
+			}
 		}
+		addLocal(snap.routedCommit)
+		addLocal(snap.routedDirty)
+		addLocal(snap.basePinned)
+		addLocal(snap.preferred)
 		for _, e := range snap.retained {
 			addLocal(e.generationID)
 		}
 		for _, e := range snap.retainedDirty {
 			addLocal(e.generationID)
 		}
-		addLocal(snap.routedDirty)
-		addLocal(snap.routedCommit)
-		addLocal(snap.basePinned)
-		addLocal(snap.preferred)
 	}
-	for _, route := range routes {
-		addGlobalID(route.CommitGenerationID)
-		addGlobalID(route.DirtyGenerationID)
+	price := maxBytes > 0 && hasRetained && (rowCountersReady || l.store == nil)
+	reader := retainedCostCatalog(l.store, cat, sweepCtx)
+	snapshot, err := reader.RetainedLayerSnapshot(sweepCtx, checkoutIDs, uniqueIDs, price)
+	if err != nil && price && sweepCtx.Err() == nil {
+		// Retry the entire snapshot without pricing, never combine a newer
+		// set of generation states with older routes.
+		if l.logger != nil {
+			l.logger.Debug("indexer: skipping retained layer pricing", zap.Error(err))
+		}
+		price = false
+		snapshot, err = reader.RetainedLayerSnapshot(sweepCtx, checkoutIDs, uniqueIDs, false)
 	}
-	uniqueIDs := make([]int64, 0, len(uniqueIDSet))
-	for id := range uniqueIDSet {
-		uniqueIDs = append(uniqueIDs, id)
-	}
-	shapes, err := cat.RetirementCandidateShapes(sweepCtx, uniqueIDs)
 	if err != nil {
 		return false
 	}
+	shapes := snapshot.Layers
 
 	// Phase 3 — Sync servable DB route hints & prune non-servable entries across
 	// all 6 coordinator fields.
@@ -689,7 +927,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 		snap := &snaps[i]
 		if snap.checkoutID != "" {
 			var servableCommit, servableDirty int64
-			if route, ok := routes[snap.checkoutID]; ok {
+			if route, ok := snapshot.Routes[snap.checkoutID]; ok {
 				if isServable(route.CommitGenerationID) {
 					servableCommit = route.CommitGenerationID
 				}
@@ -698,7 +936,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 				}
 			}
 			prevCommit, prevDirty, synced := snap.coordinator.syncRoutedHintsIfUnchanged(
-				snap.routedHintSeq, servableCommit, servableDirty,
+				snap, servableCommit, servableDirty, now,
 			)
 			snap.routedCommit = servableCommit
 			snap.routedDirty = servableDirty
@@ -751,22 +989,339 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 		notifyDeferredRetirementWork()
 	}
 
-	// Phase 4 — Active chain & borrowed commit-parent protection, gap-collapsing
-	// unified DAG, orphan-root & leaf-first TTL eviction.
-	protected := make([]map[int64]bool, len(snaps))
-	aliveCommits := make([]map[int64]bool, len(snaps))
+	// Phase 4 — Prove that the set fits before allocating graph indexes.
 	routedGlobal := make(map[int64]bool)
-	routedCommits := make(map[int64]bool)
-	for idx := range snaps {
-		snap := &snaps[idx]
-		protected[idx] = make(map[int64]bool)
-		aliveCommits[idx] = make(map[int64]bool)
-		for _, id := range []int64{snap.routedCommit, snap.routedDirty, snap.preferred, snap.basePinned} {
+	for i := range snaps {
+		snap := &snaps[i]
+		for _, id := range [...]int64{snap.routedCommit, snap.routedDirty, snap.preferred, snap.basePinned} {
 			if id > 0 {
-				protected[idx][id] = true
 				routedGlobal[id] = true
 			}
 		}
+	}
+	var flat bool
+	if price {
+		var fits bool
+		flat, fits = flatRetainedBudget(snaps, shapes, routedGlobal, now, ttl, maxCount, maxBytes)
+		if fits && prunedNonServable == 0 {
+			recordSweep()
+			return true
+		}
+	}
+	var deps retainedLayerGraph
+	var costRows *generationRowCache
+	if price {
+		costRows = &generationRowCache{cat: reader, layers: shapes}
+	}
+	if !flat {
+		getLayer := reader.GetViewGeneration
+		if price {
+			getLayer = costRows.get
+		}
+		if !deps.build(sweepCtx, snaps, shapes, getLayer, routedGlobal, now, ttl) {
+			return true
+		}
+	}
+	evictOrder := deps.evictOrder
+	// Phase 5 — Global cross-checkout count + byte budget (unified leaf-first DAG
+	// over remaining globally unrouted entries).
+	globalCandidates := make(map[int64]*globalRetainedCandidate)
+	for idx := range snaps {
+		snap := &snaps[idx]
+		for _, cm := range snap.retained {
+			if routedGlobal[cm.generationID] || (!flat && deps.markedCommit[idx][cm.generationID]) {
+				continue
+			}
+			cand, ok := globalCandidates[cm.generationID]
+			if !ok {
+				cand = &globalRetainedCandidate{
+					generationID: cm.generationID,
+					lastUsedAt:   cm.lastUsedAt,
+					isDirty:      false,
+					baseCommitID: deps.commitBase[cm.generationID],
+				}
+				globalCandidates[cm.generationID] = cand
+			} else {
+				if cm.lastUsedAt.After(cand.lastUsedAt) {
+					cand.lastUsedAt = cm.lastUsedAt
+				}
+				if cand.baseCommitID == 0 && deps.commitBase[cm.generationID] > 0 {
+					cand.baseCommitID = deps.commitBase[cm.generationID]
+				}
+			}
+			if cm.graceUntil.After(cand.graceUntil) {
+				cand.graceUntil = cm.graceUntil
+			}
+			cand.holders = append(cand.holders, retainedHolder{coordIdx: idx, entry: cm})
+		}
+		for _, d := range snap.retainedDirty {
+			if routedGlobal[d.generationID] || deps.markedDirty[idx][d.generationID] {
+				continue
+			}
+			ancCommit := deps.dirtyCommitAncestor[coordGenKey{coordIdx: idx, genID: d.generationID}]
+			if ancCommit == 0 {
+				ancCommit = d.commitID
+			}
+			cand, ok := globalCandidates[d.generationID]
+			if !ok {
+				cand = &globalRetainedCandidate{
+					generationID: d.generationID,
+					lastUsedAt:   d.lastUsedAt,
+					isDirty:      true,
+					commitID:     ancCommit,
+				}
+				globalCandidates[d.generationID] = cand
+			} else {
+				if d.lastUsedAt.After(cand.lastUsedAt) {
+					cand.lastUsedAt = d.lastUsedAt
+				}
+				cand.isDirty = true
+				if cand.commitID == 0 && ancCommit > 0 {
+					cand.commitID = ancCommit
+				}
+			}
+			if d.graceUntil.After(cand.graceUntil) {
+				cand.graceUntil = d.graceUntil
+			}
+			cand.holders = append(cand.holders, retainedHolder{coordIdx: idx, entry: d})
+		}
+	}
+
+	budget := retainedLayerByteBudget{accounting: store_sqlite.PayloadCostUnknown}
+	if (maxCount > 0 || maxBytes > 0) && len(globalCandidates) > 0 {
+		globalChildren := make(map[int64]map[int64]struct{})
+		globalParents := make(map[int64][]int64)
+		addGlobalEdge := func(parent, child int64) {
+			if parent <= 0 || child <= 0 || parent == child {
+				return
+			}
+			if _, ok := globalCandidates[parent]; !ok {
+				return
+			}
+			if _, ok := globalCandidates[child]; !ok {
+				return
+			}
+			if globalChildren[parent] == nil {
+				globalChildren[parent] = make(map[int64]struct{})
+			}
+			if _, exists := globalChildren[parent][child]; !exists {
+				globalChildren[parent][child] = struct{}{}
+				globalParents[child] = append(globalParents[child], parent)
+			}
+		}
+		for _, group := range deps.retainedChildren {
+			for parent, children := range group {
+				for child := range children {
+					addGlobalEdge(parent, child)
+				}
+			}
+		}
+		for _, cand := range globalCandidates {
+			if cand.isDirty && cand.commitID > 0 {
+				addGlobalEdge(cand.commitID, cand.generationID)
+			}
+			if !cand.isDirty && cand.baseCommitID > 0 {
+				addGlobalEdge(cand.baseCommitID, cand.generationID)
+			}
+		}
+
+		deferredByteBudget = maxBytes > 0 && !rowCountersReady
+		if price {
+			costs, err := l.retainedLayerCosts(sweepCtx, costRows, globalCandidates, routedGlobal, snaps, now, maxBytes)
+			if sweepCtx.Err() != nil {
+				return true
+			}
+			if err == nil {
+				budget = costs
+			} else if l.logger != nil {
+				l.logger.Debug("indexer: skipping retained layer byte budget", zap.Error(err))
+			}
+		}
+		hardLimit := addSaturatingInt64(maxBytes, maxBytes/4)
+		for totalCount := len(globalCandidates); ; totalCount-- {
+			overCount := maxCount > 0 && totalCount > maxCount
+			if !overCount && budget.remaining <= maxBytes {
+				break
+			}
+			var best *globalRetainedCandidate
+			for _, cand := range globalCandidates {
+				if cand.evicted || len(globalChildren[cand.generationID]) > 0 {
+					continue
+				}
+				// Neither an external pin nor an unpriced row can pay down a byte excess.
+				if !overCount && !budget.charges[cand.generationID].known {
+					continue
+				}
+				if best == nil || candidateBefore(cand, best, !overCount, now) {
+					best = cand
+				}
+			}
+			if best == nil {
+				break
+			}
+			// Never grant slack on incomplete evidence. Hard pressure can
+			// evict a hot leaf, but cannot override any retirement guard.
+			if !overCount && now.Before(best.graceUntil) && budget.accounting == store_sqlite.PayloadCostKnown && budget.remaining <= hardLimit {
+				graceBytes, graceExpiry = budget.remaining-maxBytes, best.graceUntil
+				break
+			}
+			best.evicted = true
+			if budget.remaining > maxBytes {
+				budget.release(best.generationID)
+			}
+			for _, h := range best.holders {
+				evictOrder = append(evictOrder, retainedEvictItem{
+					coordIdx: h.coordIdx,
+					id:       best.generationID,
+					isDirty:  best.isDirty,
+					snapSeq:  h.entry.seq,
+					commitID: best.commitID,
+				})
+			}
+			for _, parent := range globalParents[best.generationID] {
+				delete(globalChildren[parent], best.generationID)
+			}
+		}
+	}
+
+	// Phase 6 — Apply global evictions leaf-first with resurrection propagation
+	// and deterministic sequence TOCTOU guard, then hand off truly unretained
+	// IDs to l.oweRetirement.
+	l.retainedSweep.mu.Lock()
+	hook := l.retainedSweep.beforeApply
+	l.retainedSweep.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+
+	resurrectedLocal := make([]map[int64]bool, len(snaps))
+	resurrectedGlobal := make(map[int64]bool)
+	markCommitResurrected := func(cid int64) {
+		visited := make(map[int64]bool)
+		for cur := cid; cur > 0 && !visited[cur]; cur = deps.commitBase[cur] {
+			visited[cur] = true
+			resurrectedGlobal[cur] = true
+		}
+	}
+	markResurrected := func(coordIdx int, id int64, isDirty bool, commitID int64) {
+		if isDirty {
+			if resurrectedLocal[coordIdx] == nil {
+				resurrectedLocal[coordIdx] = make(map[int64]bool)
+			}
+			visited := make(map[int64]bool)
+			for cur := id; cur > 0 && !visited[cur]; cur = deps.retainedParent[coordIdx][cur] {
+				visited[cur] = true
+				resurrectedLocal[coordIdx][cur] = true
+			}
+			if commitID > 0 {
+				markCommitResurrected(commitID)
+			}
+			return
+		}
+		markCommitResurrected(id)
+	}
+
+	actuallyEvicted := make(map[int64]struct{})
+	for _, item := range evictOrder {
+		if (item.isDirty && resurrectedLocal[item.coordIdx][item.id]) ||
+			(!item.isDirty && resurrectedGlobal[item.id]) {
+			markResurrected(item.coordIdx, item.id, item.isDirty, item.commitID)
+			continue
+		}
+		if snaps[item.coordIdx].coordinator.evictRetainedEntry(item.id, item.isDirty, item.snapSeq) {
+			actuallyEvicted[item.id] = struct{}{}
+		} else {
+			markResurrected(item.coordIdx, item.id, item.isDirty, item.commitID)
+		}
+	}
+
+	var toOwe []int64
+	for id := range actuallyEvicted {
+		if routedGlobal[id] {
+			continue
+		}
+		if l.anyRegisteredCoordinatorRetains(id) || l.anyRegisteredCoordinatorRoutedHint(id) {
+			continue
+		}
+		toOwe = append(toOwe, id)
+	}
+	if len(toOwe) > 0 {
+		l.oweRetirement(toOwe...)
+	}
+	recordSweep()
+	if (len(toOwe) > 0 || prunedNonServable > 0) && l.logger != nil {
+		l.logger.Info("indexer: reconciled retained coordinator layer budget",
+			zap.Int("evicted", len(toOwe)),
+			zap.Int("pruned_non_servable", prunedNonServable),
+			zap.Duration("ttl", ttl),
+			zap.Int("max_layers", maxCount),
+			zap.String("accounting", string(budget.accounting)),
+			zap.Int64("max_bytes", maxBytes))
+	}
+	return true
+}
+
+func independentCommit(s store_sqlite.RetainedLayerShape) bool {
+	return !s.HasChildren && s.OwnerKind == checkoutLayerOwnerKind && s.GenerationKind == CommitLayerGenerationKind &&
+		(s.BaseGenerationID == 0 || s.BaseGenerationKind == DedicatedBaseGenerationKind)
+}
+
+// A flat set has no hidden parent costs and needs no dependency ordering.
+// A TTL expiry is per holder, so check it before deduplicating physical IDs.
+// Parked reuse pins can only reduce the byte charge; resolve them on excess.
+func flatRetainedBudget(snaps []coordinatorRetainedSnapshot, shapes map[int64]store_sqlite.RetainedLayerShape, routed map[int64]bool,
+	now time.Time, ttl time.Duration, maxCount int, maxBytes int64) (flat, fits bool) {
+	var count int
+	var total int64
+	seen := make(map[int64]struct{})
+	for i := range snaps {
+		snap := &snaps[i]
+		if len(snap.retainedDirty) > 0 || snap.preferred > 0 {
+			return false, false
+		}
+		for _, cm := range snap.retained {
+			id := cm.generationID
+			if routed[id] {
+				continue
+			}
+			if ttl > 0 && now.Sub(cm.lastUsedAt) >= ttl {
+				return false, false
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			s := shapes[id]
+			if !independentCommit(s) || s.Cost.Accounting != store_sqlite.PayloadCostKnown {
+				return false, false
+			}
+			seen[id] = struct{}{}
+			count++
+			if !s.HasCommitRoute {
+				total = addSaturatingInt64(total, s.Cost.IndexedBytesEstimate)
+			}
+		}
+	}
+	return true, (maxCount <= 0 || count <= maxCount) && total <= maxBytes
+}
+
+// Only chains and per-holder TTL expiry need these intermediate indexes.
+// The zero value describes independent commits with no pending evictions.
+type retainedLayerGraph struct {
+	commitBase                map[int64]int64
+	retainedChildren          []map[int64]map[int64]struct{}
+	retainedParent            []map[int64]int64
+	dirtyCommitAncestor       map[coordGenKey]int64
+	markedCommit, markedDirty []map[int64]bool
+	evictOrder                []retainedEvictItem
+}
+
+func (g *retainedLayerGraph) build(sweepCtx context.Context, snaps []coordinatorRetainedSnapshot, shapes map[int64]store_sqlite.RetainedLayerShape,
+	getLayer func(context.Context, int64) (store_sqlite.ViewGeneration, bool, error), routedGlobal map[int64]bool, now time.Time, ttl time.Duration) bool {
+	aliveCommits := make([]map[int64]bool, len(snaps))
+	routedCommits := make(map[int64]bool)
+	for idx := range snaps {
+		snap := &snaps[idx]
+		aliveCommits[idx] = make(map[int64]bool)
 		if snap.routedCommit > 0 {
 			aliveCommits[idx][snap.routedCommit] = true
 			routedCommits[snap.routedCommit] = true
@@ -797,32 +1352,28 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 		}
 		if snap.routedDirty > 0 {
 			walkedRoutedDirty[idx] = true
-			members, rootCommit, err := dirtyChainMembersWith(sweepCtx, cat, snap.routedDirty)
+			members, rootCommit, err := walkDirtyChain(sweepCtx, getLayer, snap.routedDirty)
 			if err != nil {
-				return true
+				return false
 			}
 			for _, m := range members {
-				protected[idx][m] = true
 				routedGlobal[m] = true
 			}
 			if rootCommit > 0 {
-				protected[idx][rootCommit] = true
 				routedGlobal[rootCommit] = true
 				aliveCommits[idx][rootCommit] = true
 				routedCommits[rootCommit] = true
 			}
 		}
 		if snap.preferred > 0 {
-			members, rootCommit, err := dirtyChainMembersWith(sweepCtx, cat, snap.preferred)
+			members, rootCommit, err := walkDirtyChain(sweepCtx, getLayer, snap.preferred)
 			if err != nil {
-				return true
+				return false
 			}
 			for _, m := range members {
-				protected[idx][m] = true
 				routedGlobal[m] = true
 			}
 			if rootCommit > 0 {
-				protected[idx][rootCommit] = true
 				routedGlobal[rootCommit] = true
 				aliveCommits[idx][rootCommit] = true
 				routedCommits[rootCommit] = true
@@ -836,7 +1387,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 	for idx := range snaps {
 		for _, cm := range snaps[idx].retained {
 			survivingCommits[cm.generationID] = true
-			if !protected[idx][cm.generationID] && !routedGlobal[cm.generationID] {
+			if !routedGlobal[cm.generationID] {
 				survivingUnprotectedCommits[cm.generationID] = true
 			}
 		}
@@ -860,9 +1411,9 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 				continue
 			}
 			walkedRoutedDirty[idx] = true
-			_, rootCommit, err := dirtyChainMembersWith(sweepCtx, cat, snap.routedDirty)
+			_, rootCommit, err := walkDirtyChain(sweepCtx, getLayer, snap.routedDirty)
 			if err != nil {
-				return true
+				return false
 			}
 			if rootCommit > 0 {
 				routedCommits[rootCommit] = true
@@ -871,7 +1422,6 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 					for j := range snaps {
 						for _, cm := range snaps[j].retained {
 							if cm.generationID == rootCommit {
-								protected[j][rootCommit] = true
 								aliveCommits[j][rootCommit] = true
 								break
 							}
@@ -885,6 +1435,9 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 			for _, cm := range snaps[idx].retained {
 				if cm.baseCommitKnown {
 					knownCommitBase[cm.generationID] = cm.baseCommitID
+					if shape := shapes[cm.generationID]; shape.BaseGenerationKind == DedicatedBaseGenerationKind {
+						knownCommitBase[shape.BaseGenerationID] = 0
+					}
 				}
 			}
 		}
@@ -892,7 +1445,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 			if b, ok := knownCommitBase[id]; ok {
 				return b, nil
 			}
-			row, found, err := cat.GetViewGeneration(sweepCtx, id)
+			row, found, err := getLayer(sweepCtx, id)
 			if err != nil {
 				return 0, err
 			}
@@ -917,11 +1470,11 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 			queue = queue[1:]
 			d := depth[id]
 			if d >= graphview.MaxGenerationAncestryDepth {
-				return true
+				return false
 			}
 			base, err := resolveCommitBase(id)
 			if err != nil {
-				return true
+				return false
 			}
 			if base <= 0 {
 				continue
@@ -931,7 +1484,6 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 				for idx := range snaps {
 					for _, cm := range snaps[idx].retained {
 						if cm.generationID == base {
-							protected[idx][base] = true
 							aliveCommits[idx][base] = true
 							break
 						}
@@ -950,7 +1502,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 	allUnprotectedCommits := make(map[int64]bool)
 	for idx := range snaps {
 		for _, cm := range snaps[idx].retained {
-			if !protected[idx][cm.generationID] && !routedGlobal[cm.generationID] {
+			if !routedGlobal[cm.generationID] {
 				allUnprotectedCommits[cm.generationID] = true
 			}
 		}
@@ -999,7 +1551,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 				resolvedUnrouted[cm.generationID] = true
 				base, ok := nearestUnprotectedCommitAncestor(cm.generationID)
 				if !ok {
-					return true
+					return false
 				}
 				if base > 0 {
 					commitBase[cm.generationID] = base
@@ -1023,7 +1575,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 		hasAnyChainedDirty := false
 		for i := range snap.retainedDirty {
 			id := snap.retainedDirty[i].generationID
-			if protected[idx][id] || routedGlobal[id] {
+			if routedGlobal[id] {
 				continue
 			}
 			unprotectedDirtySet[id] = true
@@ -1039,9 +1591,9 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 			if !hasAnyChainedDirty && e.commitID > 0 && aliveCommits[idx][e.commitID] {
 				continue
 			}
-			members, rootCommit, err := dirtyChainMembersWith(sweepCtx, cat, e.generationID)
+			members, rootCommit, err := walkDirtyChain(sweepCtx, getLayer, e.generationID)
 			if err != nil {
-				return true
+				return false
 			}
 			if rootCommit > 0 {
 				e.commitID = rootCommit
@@ -1069,7 +1621,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 	for idx := range snaps {
 		totalSurvivingEntries += len(snaps[idx].retained) + len(snaps[idx].retainedDirty)
 		for _, e := range snaps[idx].retainedDirty {
-			if protected[idx][e.generationID] || routedGlobal[e.generationID] {
+			if routedGlobal[e.generationID] {
 				continue
 			}
 			if e.commitID <= 0 {
@@ -1083,7 +1635,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 				var ok bool
 				anc, ok = nearestUnprotectedCommitAncestor(anc)
 				if !ok {
-					return true
+					return false
 				}
 				if anc <= 0 {
 					continue
@@ -1111,7 +1663,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 		for idx := range snaps {
 			snap := &snaps[idx]
 			for _, e := range snap.retainedDirty {
-				if protected[idx][e.generationID] || routedGlobal[e.generationID] || markedDirty[idx][e.generationID] {
+				if routedGlobal[e.generationID] || markedDirty[idx][e.generationID] {
 					continue
 				}
 				if len(retainedChildren[idx][e.generationID]) > 0 {
@@ -1144,7 +1696,7 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 				progressed = true
 			}
 			for _, cm := range snap.retained {
-				if protected[idx][cm.generationID] || routedGlobal[cm.generationID] || markedCommit[idx][cm.generationID] {
+				if routedGlobal[cm.generationID] || markedCommit[idx][cm.generationID] {
 					continue
 				}
 				if len(globalCommitDirtyChildren[cm.generationID]) > 0 || len(globalCommitChildren[cm.generationID]) > 0 {
@@ -1179,220 +1731,9 @@ func (l *CheckoutLifecycle) evictRetainedCoordinatorLayers(
 		}
 	}
 
-	// Phase 5 — Global cross-checkout count + byte budget (unified leaf-first DAG
-	// over remaining globally unrouted entries).
-	globalCandidates := make(map[int64]*globalRetainedCandidate)
-	for idx := range snaps {
-		snap := &snaps[idx]
-		for _, cm := range snap.retained {
-			if protected[idx][cm.generationID] || routedGlobal[cm.generationID] || markedCommit[idx][cm.generationID] {
-				continue
-			}
-			cand, ok := globalCandidates[cm.generationID]
-			if !ok {
-				bytes := shapes[cm.generationID].StorageBytes
-				if bytes < 0 {
-					bytes = 0
-				}
-				cand = &globalRetainedCandidate{
-					generationID: cm.generationID,
-					lastUsedAt:   cm.lastUsedAt,
-					bytes:        bytes,
-					isDirty:      false,
-					baseCommitID: commitBase[cm.generationID],
-				}
-				globalCandidates[cm.generationID] = cand
-			} else {
-				if cm.lastUsedAt.After(cand.lastUsedAt) {
-					cand.lastUsedAt = cm.lastUsedAt
-				}
-				if cand.baseCommitID == 0 && commitBase[cm.generationID] > 0 {
-					cand.baseCommitID = commitBase[cm.generationID]
-				}
-			}
-			cand.holders = append(cand.holders, retainedHolder{coordIdx: idx, entry: cm})
-		}
-		for _, d := range snap.retainedDirty {
-			if protected[idx][d.generationID] || routedGlobal[d.generationID] || markedDirty[idx][d.generationID] {
-				continue
-			}
-			ancCommit := dirtyCommitAncestor[coordGenKey{coordIdx: idx, genID: d.generationID}]
-			if ancCommit == 0 {
-				ancCommit = d.commitID
-			}
-			cand, ok := globalCandidates[d.generationID]
-			if !ok {
-				bytes := shapes[d.generationID].StorageBytes
-				if bytes < 0 {
-					bytes = 0
-				}
-				cand = &globalRetainedCandidate{
-					generationID: d.generationID,
-					lastUsedAt:   d.lastUsedAt,
-					bytes:        bytes,
-					isDirty:      true,
-					commitID:     ancCommit,
-				}
-				globalCandidates[d.generationID] = cand
-			} else {
-				if d.lastUsedAt.After(cand.lastUsedAt) {
-					cand.lastUsedAt = d.lastUsedAt
-				}
-				cand.isDirty = true
-				if cand.commitID == 0 && ancCommit > 0 {
-					cand.commitID = ancCommit
-				}
-			}
-			cand.holders = append(cand.holders, retainedHolder{coordIdx: idx, entry: d})
-		}
-	}
-
-	if (maxCount > 0 || maxBytes > 0) && len(globalCandidates) > 0 {
-		globalChildren := make(map[int64]map[int64]struct{})
-		globalParents := make(map[int64][]int64)
-		addGlobalEdge := func(parent, child int64) {
-			if parent <= 0 || child <= 0 || parent == child {
-				return
-			}
-			if _, ok := globalCandidates[parent]; !ok {
-				return
-			}
-			if _, ok := globalCandidates[child]; !ok {
-				return
-			}
-			if globalChildren[parent] == nil {
-				globalChildren[parent] = make(map[int64]struct{})
-			}
-			if _, exists := globalChildren[parent][child]; !exists {
-				globalChildren[parent][child] = struct{}{}
-				globalParents[child] = append(globalParents[child], parent)
-			}
-		}
-		for idx := range snaps {
-			for parent, children := range retainedChildren[idx] {
-				for child := range children {
-					addGlobalEdge(parent, child)
-				}
-			}
-		}
-		for _, cand := range globalCandidates {
-			if cand.isDirty && cand.commitID > 0 {
-				addGlobalEdge(cand.commitID, cand.generationID)
-			}
-			if !cand.isDirty && cand.baseCommitID > 0 {
-				addGlobalEdge(cand.baseCommitID, cand.generationID)
-			}
-		}
-
-		totalCount := len(globalCandidates)
-		var totalBytes int64
-		for _, cand := range globalCandidates {
-			totalBytes += cand.bytes
-		}
-		for (maxCount > 0 && totalCount > maxCount) || (maxBytes > 0 && totalBytes > maxBytes) {
-			var best *globalRetainedCandidate
-			for _, cand := range globalCandidates {
-				if cand.evicted || len(globalChildren[cand.generationID]) > 0 {
-					continue
-				}
-				if best == nil || candidateBefore(cand, best) {
-					best = cand
-				}
-			}
-			if best == nil {
-				break
-			}
-			best.evicted = true
-			totalCount--
-			totalBytes -= best.bytes
-			for _, h := range best.holders {
-				evictOrder = append(evictOrder, retainedEvictItem{
-					coordIdx: h.coordIdx,
-					id:       best.generationID,
-					isDirty:  best.isDirty,
-					snapSeq:  h.entry.seq,
-					commitID: best.commitID,
-				})
-			}
-			for _, parent := range globalParents[best.generationID] {
-				delete(globalChildren[parent], best.generationID)
-			}
-		}
-	}
-
-	// Phase 6 — Apply global evictions leaf-first with resurrection propagation
-	// and deterministic sequence TOCTOU guard, then hand off truly unretained
-	// IDs to l.oweRetirement.
-	l.retainedSweep.mu.Lock()
-	hook := l.retainedSweep.beforeApply
-	l.retainedSweep.mu.Unlock()
-	if hook != nil {
-		hook()
-	}
-
-	resurrectedLocal := make([]map[int64]bool, len(snaps))
-	resurrectedGlobal := make(map[int64]bool)
-	markCommitResurrected := func(cid int64) {
-		visited := make(map[int64]bool)
-		for cur := cid; cur > 0 && !visited[cur]; cur = commitBase[cur] {
-			visited[cur] = true
-			resurrectedGlobal[cur] = true
-		}
-	}
-	markResurrected := func(coordIdx int, id int64, isDirty bool, commitID int64) {
-		if isDirty {
-			if resurrectedLocal[coordIdx] == nil {
-				resurrectedLocal[coordIdx] = make(map[int64]bool)
-			}
-			visited := make(map[int64]bool)
-			for cur := id; cur > 0 && !visited[cur]; cur = retainedParent[coordIdx][cur] {
-				visited[cur] = true
-				resurrectedLocal[coordIdx][cur] = true
-			}
-			if commitID > 0 {
-				markCommitResurrected(commitID)
-			}
-			return
-		}
-		markCommitResurrected(id)
-	}
-
-	actuallyEvicted := make(map[int64]struct{})
-	for _, item := range evictOrder {
-		if (item.isDirty && resurrectedLocal[item.coordIdx][item.id]) ||
-			(!item.isDirty && resurrectedGlobal[item.id]) {
-			markResurrected(item.coordIdx, item.id, item.isDirty, item.commitID)
-			continue
-		}
-		if snaps[item.coordIdx].coordinator.evictRetainedEntry(item.id, item.isDirty, item.snapSeq) {
-			actuallyEvicted[item.id] = struct{}{}
-		} else {
-			markResurrected(item.coordIdx, item.id, item.isDirty, item.commitID)
-		}
-	}
-
-	var toOwe []int64
-	for id := range actuallyEvicted {
-		if routedGlobal[id] {
-			continue
-		}
-		if l.anyRegisteredCoordinatorRetains(id) || l.anyRegisteredCoordinatorRoutedHint(id) {
-			continue
-		}
-		toOwe = append(toOwe, id)
-	}
-	if len(toOwe) > 0 {
-		l.oweRetirement(toOwe...)
-	}
-	recordSweep()
-	if (len(toOwe) > 0 || prunedNonServable > 0) && l.logger != nil {
-		l.logger.Info("indexer: reconciled retained coordinator layer budget",
-			zap.Int("evicted", len(toOwe)),
-			zap.Int("pruned_non_servable", prunedNonServable),
-			zap.Duration("ttl", ttl),
-			zap.Int("max_layers", maxCount),
-			zap.Int64("max_bytes", maxBytes))
-	}
+	g.commitBase, g.retainedChildren, g.retainedParent = commitBase, retainedChildren, retainedParent
+	g.dirtyCommitAncestor = dirtyCommitAncestor
+	g.markedCommit, g.markedDirty, g.evictOrder = markedCommit, markedDirty, evictOrder
 	return true
 }
 
