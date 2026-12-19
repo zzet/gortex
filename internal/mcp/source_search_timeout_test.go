@@ -1,8 +1,9 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,21 +11,11 @@ import (
 	"testing"
 	"time"
 
-	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 )
-
-func sourceSearchTextContext(root string) context.Context {
-	return withRequestView(context.Background(), &requestView{sourceScope: "text", viewRoot: root})
-}
-
-func callSourceSearchText(t *testing.T, srv *Server, ctx context.Context, args map[string]any) (*mcplib.CallToolResult, error) {
-	t.Helper()
-	return srv.handleSearchText(ctx, makeReq("search_text", args))
-}
 
 // TestSourceSearchTimeoutPendingAutomaticCheckoutLiteralRequest is the
 // original case through the real handler: a literal unscoped query on a
@@ -527,20 +518,6 @@ func TestSourceSearchTimeoutRedactionPlaceholderAndGuesses(t *testing.T) {
 	plain := callJSON(map[string]any{"query": "visible_marker"})
 	require.Equal(t, float64(1), plain["count"])
 	require.Equal(t, "PLAIN=visible_marker", plain["matches"].([]any)[0].(map[string]any)["text"])
-}
-
-func stripQueryJSON(t *testing.T, payload map[string]any) string {
-	t.Helper()
-	copy := make(map[string]any, len(payload))
-	for key, value := range payload {
-		if key == "query" {
-			continue
-		}
-		copy[key] = value
-	}
-	data, err := json.Marshal(copy)
-	require.NoError(t, err)
-	return string(data)
 }
 
 func TestSourceSearchTimeoutOverlayBaseSHADrift(t *testing.T) {

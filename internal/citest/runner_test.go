@@ -799,6 +799,127 @@ func TestRunnerIndexerShardsRunEachCensusTestOnce(t *testing.T) {
 	}
 }
 
+// shardFile is a test file for file shard k of the mcp group.
+func shardFile(k int, body string) string {
+	return fmt.Sprintf("//go:build !gortex_mcp_sharded || gortex_mcp_shard%d\n\npackage mcp\n\n%s", k, body)
+}
+
+func writeTestFiles(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// The scan finds the group's shard tags, counts the untagged test files this
+// platform compiles, and lists their top-level funcs. Another group's tags
+// are untagged files, and shards must be numbered from 1 without gaps.
+func TestReadFileShardsFindsTheShardsAndTheUntaggedTests(t *testing.T) {
+	files := map[string]string{
+		"helpers_shared_test.go": "package mcp\n\nfunc TestUntagged(t *testing.T) {}\n\nfunc helper() {}\n\ntype fixture struct{}\n\nfunc (fixture) TestMethod() {}\n",
+		"external_test.go":       "package mcp_test\n\nfunc TestExternal(t *testing.T) {}\n",
+		"ignored_test.go":        "//go:build ignore\n\npackage mcp\n\nfunc TestIgnored(t *testing.T) {}\n",
+		"one_test.go":            shardFile(1, "func TestOne(t *testing.T) {}\n"),
+		"two_test.go":            "// A comment before the constraint.\n\n" + shardFile(2, "func TestTwo(t *testing.T) {}\n"),
+	}
+	dir := writeTestFiles(t, files)
+	layout, err := readFileShards(dir, "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := slices.Sorted(maps.Keys(layout.names))
+	if layout.count != 2 || layout.untagged != 2 || !slices.Equal(names, []string{"TestExternal", "TestIgnored", "TestUntagged", "helper"}) {
+		t.Fatalf("got count=%d untagged=%d names=%v", layout.count, layout.untagged, names)
+	}
+	if layout, err := readFileShards(dir, "indexer"); err != nil || layout.count != 0 || !layout.names["TestOne"] {
+		t.Fatalf("another group's shard files are untagged files: %+v %v", layout, err)
+	}
+	for _, shards := range [][]int{{2}, {1, 3}} {
+		files := map[string]string{"helpers_shared_test.go": files["helpers_shared_test.go"]}
+		for _, k := range shards {
+			files[fmt.Sprintf("s%d_test.go", k)] = shardFile(k, "")
+		}
+		if _, err := readFileShards(writeTestFiles(t, files), "mcp"); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("split for shards %v, not 1..N", shards)) {
+			t.Fatalf("shards %v: %v", shards, err)
+		}
+	}
+	j, _ := fakeJob(t, nil)
+	if err := j.runPackage("mcp", "example.org/gortex/internal/mcp", Partition{Group: "mcp", Shard: 0, Count: 3}, dir, false, nil); err == nil || !strings.Contains(err.Error(), "split into 2 shards, not for the 3-way partition") || len(j.failures) != 1 {
+		t.Fatalf("two file shards under a 3-way partition: %v %+v", err, j.failures)
+	}
+}
+
+// Each file shard builds with its own tags, race flags included, into its own
+// binary, and runs every test that binary has, except that the second shard
+// leaves the untagged files' tests to the first. Every test runs once, both
+// when each shard is its own partition and when a single-shard partition runs
+// the file shards in turn.
+func TestRunnerFileShardsRunEachCompiledTestOnce(t *testing.T) {
+	dir := writeTestFiles(t, map[string]string{
+		"helpers_shared_test.go": "package mcp\n\nfunc TestUntagged(t *testing.T) {}\n",
+		"one_test.go":            shardFile(1, "func TestOne(t *testing.T) {}\n"),
+		"two_test.go":            shardFile(2, "func TestTwo(t *testing.T) {}\n\nfunc TestTwoMore(t *testing.T) {}\n"),
+	})
+	compiled := map[string][]string{"gortex_mcp_shard1": {"TestOne", "TestUntagged"}, "gortex_mcp_shard2": {"TestTwo", "TestTwoMore", "TestUntagged"}}
+	for _, parts := range [][]Partition{{{Group: "mcp", Shard: 0, Count: 2}, {Group: "mcp", Shard: 1, Count: 2}}, {{Group: "mcp", Count: 1}}} {
+		seen := map[string]int{}
+		binaries := []string{}
+		var mu sync.Mutex // fakeJob runs two workers
+		for _, part := range parts {
+			j, _ := fakeJob(t, nil)
+			census, logs := []string{}, map[string]bool{} // one job's logs
+
+			j.runOverride = func(args []string, _ int, tag, _ string) (processResult, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if logs[tag] {
+					t.Errorf("log %s written twice", tag)
+				}
+				logs[tag] = true
+				if slices.Contains(args, "-c") {
+					binaries = append(binaries, args[slices.Index(args, "-o")+1])
+					shard := fmt.Sprintf("gortex_mcp_shard%d", len(binaries))
+					for _, flag := range append([]string{"-tags=gortex_mcp_sharded," + shard}, raceFlags...) {
+						if !slices.Contains(args, flag) {
+							t.Errorf("build %d lost %s: %v", len(binaries), flag, args)
+						}
+					}
+					census = compiled[shard]
+					return processResult{0, ""}, nil
+				}
+				if slices.Contains(args, "-test.list") {
+					return processResult{0, strings.Join(census, "\n") + "\nBenchmarkNotRun\n"}, nil
+				}
+				re := regexp.MustCompile(args[slices.Index(args, "-test.run")+1])
+				var out strings.Builder
+				for _, name := range census {
+					if re.MatchString(name) {
+						seen[name]++
+						fmt.Fprintf(&out, "--- PASS: %s (0.01s)\n", name)
+					}
+				}
+				return processResult{0, out.String()}, nil
+			}
+			if err := j.runPackage("mcp", "example.org/gortex/internal/mcp", part, dir, true, nil); err != nil {
+				t.Fatal(err)
+			}
+			if len(j.failures) != 0 {
+				t.Fatalf("%+v failed: %+v", part, j.failures)
+			}
+		}
+		if !maps.Equal(seen, map[string]int{"TestOne": 1, "TestTwo": 1, "TestTwoMore": 1, "TestUntagged": 1}) {
+			t.Fatalf("%v: tests ran %v", parts, seen)
+		}
+		if len(binaries) != 2 || filepath.Base(binaries[0]) == filepath.Base(binaries[1]) {
+			t.Fatalf("%v: shard binaries %v", parts, binaries)
+		}
+	}
+}
+
 func TestSplitBatchedRunsSlowRestPackagesAsBatches(t *testing.T) {
 	const module = "example.com/m"
 	rest, batched := splitBatched([]string{module + "/a", module + "/internal/semantic/tstypes", module + "/internal/semantic/tstypes/sub", module + "/z"}, module)

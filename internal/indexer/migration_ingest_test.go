@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -20,15 +22,6 @@ func newSQLTestIndexer(g graph.Store) *Indexer {
 	cfg := config.Default().Index
 	cfg.Workers = 2
 	return New(g, reg, cfg, zap.NewNop())
-}
-
-func findKindNamed(g graph.Store, kind graph.NodeKind, name string) *graph.Node {
-	for _, n := range g.FindNodesByName(name) {
-		if n.Kind == kind {
-			return n
-		}
-	}
-	return nil
 }
 
 // TestIndex_MigrationDDLIngestedWithSQLDomainOff verifies migration DDL is

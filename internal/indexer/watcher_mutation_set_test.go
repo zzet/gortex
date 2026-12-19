@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -14,25 +16,6 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 )
-
-// These controls exercise admission without starting the fsnotify loop.
-func inertMutationSetWatcher(t *testing.T, name, content string) (string, *Indexer, *Watcher) {
-	t.Helper()
-	dir, idx, w := inertTestWatcher(t, name, content)
-	w.degradedNoFsnotify = true
-	return dir, idx, w
-}
-
-func awaitMutationSetTicket(t *testing.T, ticket *MutationTicket) MutationResult {
-	t.Helper()
-	select {
-	case result := <-ticket.Done:
-		return result
-	case <-time.After(5 * time.Second):
-		t.Fatal("mutation set ticket did not finish")
-		return MutationResult{}
-	}
-}
 
 func TestWatcherMutationSetParsesWholeFrontierBeforeResolution(t *testing.T) {
 	dir := t.TempDir()

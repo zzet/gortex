@@ -1,28 +1,14 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
-	"context"
-	"errors"
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"testing"
 )
 
-type endpointDeclarationReader struct {
-	*endpointReplayRowsReader
-	declarationCalls int
-	fullCalls        int
-}
-
-func (r *endpointDeclarationReader) VisitNodeDeclarationsByNamesContext(ctx context.Context, names []string, yield func(*graph.Node) bool) error {
-	r.declarationCalls++
-	return r.visit(ctx, names, yield)
-}
-func (r *endpointDeclarationReader) VisitNodesByNamesContext(context.Context, []string, func(*graph.Node) bool) error {
-	r.fullCalls++
-	return errors.New("endpoint replay requested unconsumed full metadata")
-}
 func TestContractEndpointReplayUsesCheckedDeclarationFacts(t *testing.T) {
 	r := &endpointReplayRowsReader{rows: []*graph.Node{
 		{ID: "repo/a.go::A", Name: "A", Kind: graph.KindConstant, FilePath: "repo/a.go", RepoPrefix: "repo"},

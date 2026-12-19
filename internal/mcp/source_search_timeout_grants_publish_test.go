@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -10,32 +12,10 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
-	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 )
-
-func sourceGrantView(repo string) *requestView {
-	return &requestView{
-		rider:                 graphview.NewViewRider(graphview.Selector{Kind: graphview.SelectorAuto}),
-		selectedAutomatically: true, sourceScope: "text", viewRoot: repo,
-	}
-}
-
-func configureTimeoutGrants(t *testing.T, server *Server, repo string, bodies ...string) {
-	t.Helper()
-	dir := t.TempDir()
-	grants := make([]config.FileGrant, 0, len(bodies))
-	for i, body := range bodies {
-		path := filepath.Join(dir, "note-"+string(rune('0'+i))+".md")
-		require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
-		grant, err := config.InspectFileGrant(path)
-		require.NoError(t, err)
-		grants = append(grants, grant)
-	}
-	configureTestFileGrants(t, server, repo, "notes", grants)
-}
 
 func TestSourceSearchTimeoutGrantInterruption(t *testing.T) {
 	t.Run("keeps verified grant prefix and reports partial coverage", func(t *testing.T) {

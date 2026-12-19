@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -508,23 +510,6 @@ func TestExtractorRestageLedgeredFailureDoesNotRestageSuccessfulFiles(t *testing
 // extractor kept serving the OLD extraction of mtime-unchanged files
 // forever. A full-tree pass must count those files stale and, once the
 // restage lands, re-stamp the stored versions so it happens only once.
-
-// indexStateStore wraps the in-memory graph with a durable-index-state
-// capability so the version comparison has a stored row to read.
-type indexStateStore struct {
-	graph.Store
-	st    graph.RepoIndexState
-	found bool
-}
-
-func (s *indexStateStore) GetRepoIndexState(string) (graph.RepoIndexState, bool, error) {
-	return s.st, s.found, nil
-}
-
-func (s *indexStateStore) SetRepoIndexState(st graph.RepoIndexState) error {
-	s.st, s.found = st, true
-	return nil
-}
 
 func TestIncrementalReindex_NonMerkleExtractorBumpRestagesLanguage(t *testing.T) {
 	dir := t.TempDir()

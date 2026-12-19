@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -13,19 +15,6 @@ import (
 	"github.com/zzet/gortex/internal/search"
 	"github.com/zzet/gortex/internal/search/rerank"
 )
-
-func resetRerankProviderForTest(t *testing.T) {
-	t.Helper()
-	// Pin the baked offline provider: these policy tests must not load or
-	// download user model assets. Reset publication without changing HOME.
-	t.Setenv("GORTEX_POTION", "0")
-	embedding.SetCodeEmbedderEnabled(false)
-	embedding.SetCodeEmbedderEnabled(true)
-	t.Cleanup(func() {
-		embedding.SetCodeEmbedderEnabled(false)
-		embedding.SetCodeEmbedderEnabled(true)
-	})
-}
 
 func TestSearchSymbolsSemanticLoadingUsesEffectiveClass(t *testing.T) {
 	for _, tc := range []struct {

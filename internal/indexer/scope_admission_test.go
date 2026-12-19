@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -5,20 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
-	"time"
 )
-
-const scopeTestBudget = 5 * time.Second
-
-// mustScope fails when the walk could not settle the scope.
-func mustScope(t *testing.T, idx *Indexer, rel string) bool {
-	t.Helper()
-	indexable, walked := idx.ScopeIndexability(rel, scopeTestBudget)
-	if !walked {
-		t.Fatalf("ScopeIndexability(%q) did not finish; expected a verdict", rel)
-	}
-	return indexable
-}
 
 // The finding this verb exists for. Every one of these is a language with a
 // first-class extractor and none carries an extension a hardcoded list would

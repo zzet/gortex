@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -12,18 +14,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/query"
 )
-
-func newTestNode(id, name string, kind graph.NodeKind, path string, line int) *graph.Node {
-	return &graph.Node{
-		ID:        id,
-		Name:      name,
-		Kind:      kind,
-		FilePath:  path,
-		StartLine: line,
-		EndLine:   line + 5,
-		Meta:      map[string]any{"signature": "func " + name + "()"},
-	}
-}
 
 func TestEncodeSearchSymbols_HeaderAndRows(t *testing.T) {
 	nodes := []*graph.Node{

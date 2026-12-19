@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -6,7 +8,6 @@ import (
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
-	"github.com/zzet/gortex/internal/graph"
 )
 
 func callAnalyzeEventEmitters(t *testing.T, srv *Server, args map[string]any) map[string]any {
@@ -28,23 +29,6 @@ func callAnalyzeEventEmitters(t *testing.T, srv *Server, args map[string]any) ma
 		t.Fatalf("json: %v\n%s", err, textBlock.Text)
 	}
 	return out
-}
-
-func addEventNode(g graph.Store, id, name, kind string) {
-	g.AddNode(&graph.Node{
-		ID:   id,
-		Kind: graph.KindEvent,
-		Name: name,
-		Meta: map[string]any{"event_kind": kind, "name": name},
-	})
-}
-
-func addEmitsEdge(g graph.Store, from, to, method string) {
-	e := &graph.Edge{From: from, To: to, Kind: graph.EdgeEmits}
-	if method != "" {
-		e.Meta = map[string]any{"method": method}
-	}
-	g.AddEdge(e)
 }
 
 func TestAnalyzeEventEmitters_GroupsByEvent(t *testing.T) {

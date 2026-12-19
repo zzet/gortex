@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 // A closed tool (its published schema says additionalProperties:false) must
@@ -207,16 +209,6 @@ var argReadSkippedDecls = map[string]string{
 		"its operation / kind reads sit behind isFacadeToolName, and a closed tool is never a facade name",
 	"Server.requestTargetsFile": "dispatch middleware; on a legacy tool it acts on file (or a container) only when the " +
 		"schema declares it (#2289), so an undeclared file changes nothing",
-}
-
-// argReadExemptKey reports whether every closed tool accepts key without
-// declaring it: the guard's own exempt sets, and nothing else.
-func argReadExemptKey(key string) bool {
-	if _, ok := toolArgShapingKeys[key]; ok {
-		return true
-	}
-	_, ok := requestFreshnessArgKeys[key]
-	return ok
 }
 
 // argReadPassNothing are the builtins that take a map and neither read a key

@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -53,15 +55,6 @@ func apiImpactTestServer(t *testing.T) *Server {
 	})
 	srv.contractRegistry = reg
 	return srv
-}
-
-func callAPIImpact(t *testing.T, srv *Server, args map[string]any) *mcplib.CallToolResult {
-	t.Helper()
-	req := mcplib.CallToolRequest{}
-	req.Params.Arguments = args
-	res, err := srv.handleAPIImpact(t.Context(), req)
-	require.NoError(t, err)
-	return res
 }
 
 func TestAPIImpact_ResolveByRoute(t *testing.T) {

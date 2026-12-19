@@ -1,9 +1,9 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,16 +11,6 @@ import (
 
 	"github.com/zzet/gortex/internal/gitstate"
 )
-
-func checkoutBatchHash(t *testing.T, path string) string {
-	t.Helper()
-	bytes, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256(bytes)
-	return hex.EncodeToString(sum[:])
-}
 
 func TestCheckoutBatchRefreshBindsWholeSetAndCompletesAfterLeaseRelease(t *testing.T) {
 	f, c, l := newCheckoutMutationFixture(t)

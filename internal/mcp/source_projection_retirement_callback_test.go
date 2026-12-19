@@ -1,7 +1,8 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
-	"context"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -76,14 +77,6 @@ func TestCanonicalPublicationRetirementRequiresActualBackendContent(t *testing.T
 			}
 		})
 	}
-}
-
-type projectionRetirementCoreOnlyStore struct{ graph.Store }
-
-// Withhold file metadata to control retirement, not the bounded relation
-// reads used to verify a settled receipt.
-func (s *projectionRetirementCoreOnlyStore) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
-	return graph.ReadImpactEdges(ctx, s.Store, ids, q)
 }
 
 func TestCanonicalRetirementKeepsEntryWithoutMetadataCapability(t *testing.T) {

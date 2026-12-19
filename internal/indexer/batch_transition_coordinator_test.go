@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -19,8 +21,6 @@ import (
 	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/search"
 )
-
-const batchTransitionTestTimeout = 5 * time.Second
 
 func newBatchTransitionTestMulti(g graph.Store) *MultiIndexer {
 	if g == nil {
@@ -220,12 +220,6 @@ func TestQueuedMutationReappliesModeAfterTransition(t *testing.T) {
 	assert.True(t, idx.deferGlobalPasses.Load())
 	assert.True(t, idx.deferResolve.Load())
 	mi.ResetBatch()
-}
-
-// Keep bounded reads available while intercepting the publication gates.
-type topologyTestStore interface {
-	graph.Store
-	graph.ImpactEdgeReader
 }
 
 type blockingBatchCheckpointStore struct {

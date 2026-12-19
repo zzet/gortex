@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -50,15 +52,6 @@ func gitMetadataFixture(t *testing.T, root string) {
 	require.NoError(t, os.Symlink(filepath.Join(root, ".git", "hooks"), filepath.Join(root, "hooklink")))
 	require.NoError(t, os.Symlink(filepath.Join(root, ".git", "config"), filepath.Join(root, "cfglink")))
 	require.NoError(t, os.Symlink(filepath.Join(".git", "hooks", "pre-push"), filepath.Join(root, "dangle")))
-}
-
-func callFileTool(t *testing.T, ctx context.Context, name string, handler func(context.Context, mcplib.CallToolRequest) (*mcplib.CallToolResult, error), args map[string]any) *mcplib.CallToolResult {
-	t.Helper()
-	req := mcplib.CallToolRequest{}
-	req.Params.Name, req.Params.Arguments = name, args
-	res, err := handler(ctx, req)
-	require.NoError(t, err)
-	return res
 }
 
 func readTree(t *testing.T, root string) map[string]string {

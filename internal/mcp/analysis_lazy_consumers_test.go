@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -90,18 +92,4 @@ func TestNormalAnalysisConsumersDoNotMaterializeWholeGraphMaps(t *testing.T) {
 		t.Fatalf("bounded centrality did not run: %+v", receipt)
 	}
 	assertNoMaterializedAnalysis(t, server)
-}
-
-func assertNoMaterializedAnalysis(t *testing.T, server *Server) {
-	t.Helper()
-	server.analysisMu.RLock()
-	defer server.analysisMu.RUnlock()
-	if server.communities != nil || server.processes != nil || server.pageRank != nil ||
-		server.hits != nil || server.adjacency != nil || server.autoConcepts != nil ||
-		server.leidenCache != nil {
-		t.Fatalf("normal consumer materialized compatibility analysis: communities=%t processes=%t pagerank=%t hits=%t adjacency=%t concepts=%t leiden=%t",
-			server.communities != nil, server.processes != nil, server.pageRank != nil,
-			server.hits != nil, server.adjacency != nil, server.autoConcepts != nil,
-			server.leidenCache != nil)
-	}
 }
