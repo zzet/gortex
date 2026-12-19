@@ -133,19 +133,21 @@ type MultiIndexer struct {
 	// trackDiskAvail allows a test to supply disk availability for this indexer.
 	trackDiskAvail func(dir string) (uint64, error)
 
-	goModuleMu           sync.Mutex
-	goModuleChecked      time.Time
-	goModuleRevision     uint64
-	goModuleGeneration   uint64
-	goModuleRepoCount    int
-	goModuleCache        map[string]string
-	goModuleReplacements map[string][]resolver.GoModuleReplacement
-	goModuleFiles        map[string]goModuleFileStamp
-	goModuleStampedAt    time.Time
-	goModuleRules        map[string][]resolver.CrossWorkspaceDepRule
-	goModuleRetry        resolver.GoModuleDepRetry
-	npmPackageMu         sync.Mutex
-	npmPackageCache      *npmPackageSnapshot
+	goModuleMu                    sync.Mutex
+	goModuleChecked               time.Time
+	goModuleRevision              uint64
+	goModuleGeneration            uint64
+	goModuleRepoCount             int
+	goModuleCache                 map[string]string
+	goModuleReplacements          map[string][]resolver.GoModuleReplacement
+	goModuleFiles                 map[string]goModuleFileStamp
+	goModuleRoots                 map[string]string
+	goModuleReplacementGeneration uint64
+	goModuleStampedAt             time.Time
+	goModuleRules                 map[string][]resolver.CrossWorkspaceDepRule
+	goModuleRetry                 resolver.GoModuleDepRetry
+	npmPackageMu                  sync.Mutex
+	npmPackageCache               *npmPackageSnapshot
 	// npmRequireChecked is the package snapshot the last complete
 	// whole-graph require re-check ran against; see npmPackageLookups.
 	npmRequireChecked atomic.Pointer[npmPackageSnapshot]
@@ -3392,21 +3394,22 @@ func (idx *Indexer) installGoResolverContext() {
 	if mi == nil {
 		return
 	}
-	idx.resolver.SetGoModuleLookup(mi.trackedGoModules)
+	// Cold lookup state belongs to this indexer's resolver lifetime. The
+	// resolver serializes both callbacks under its own lock, and the cache is
+	// dropped with the indexer instead of accumulating checkouts on mi.
+	var cold goModuleColdCache
+	idx.resolver.SetGoModuleLookup(func() map[string]string {
+		// idx.rootPath and idx.repoPrefix are initialized after construction,
+		// so read them at callback time. The cold cache uses the shared
+		// tracked snapshot once this repository owns its identity and avoids
+		// rereading/cloning the manifest on every resolution.
+		return cold.lookupModules(mi, idx.repoPrefix, idx.rootPath)
+	})
 	idx.resolver.SetGoModuleReplacementLookup(func() map[string][]resolver.GoModuleReplacement {
-		replacements := mi.trackedGoModuleReplacements()
-		if idx.rootPath == "" || mi.GetMetadata(idx.repoPrefix) != nil {
-			return replacements
-		}
-		// Cold resolution precedes publication of this caller's root.
-		mi.goModuleMu.Lock()
-		roots := make(map[string]string, len(mi.goModuleFiles)+1)
-		for repo, file := range mi.goModuleFiles {
-			roots[repo] = file.root
-		}
-		mi.goModuleMu.Unlock()
-		roots[idx.repoPrefix] = idx.rootPath
-		return mi.readGoModuleReplacements(roots)
+		// Cold resolution precedes publication of this caller's root; the
+		// replacement cache reuses snapshot invalidation (including tracked
+		// provider-root changes) rather than rereading every manifest.
+		return cold.lookupReplacements(mi, idx.repoPrefix, idx.rootPath)
 	})
 	// Construction can hold mi.mu. Initialize the cached lookup lazily at
 	// first resolution, after construction and caller config loading finish.
@@ -3431,11 +3434,43 @@ func (idx *Indexer) installGoResolverContext() {
 // trackedGoModules caches root identities by config revision and root go.mod
 // stat. Configured roots keep cold-shadow imports recognizable before publish.
 func (mi *MultiIndexer) trackedGoModules() map[string]string {
-	modules, _ := mi.goModuleSnapshot()
-	return modules
+	view := mi.goModuleSnapshotView()
+	return view.modules
 }
 
 func (mi *MultiIndexer) goModuleSnapshot() (map[string]string, uint64) {
+	view := mi.goModuleSnapshotView()
+	return view.modules, view.generation
+}
+
+func goModuleRootsEqual(files, old map[string]goModuleFileStamp) bool {
+	if len(files) != len(old) {
+		return false
+	}
+	for prefix, stamp := range files {
+		prev, ok := old[prefix]
+		if !ok || prev.root != stamp.root {
+			return false
+		}
+	}
+	return true
+}
+
+// goModuleSnapshotView is the single snapshot builder behind
+// goModuleSnapshot and the cold lookup caches. It returns the immutable
+// tracked map, its generation, replacement rules, tracked roots, and the
+// replacement/root invalidation generation.
+func (mi *MultiIndexer) currentGoModuleSnapshotViewLocked() goModuleSnapshotView {
+	return goModuleSnapshotView{
+		modules:               mi.goModuleCache,
+		generation:            mi.goModuleGeneration,
+		replacements:          mi.goModuleReplacements,
+		roots:                 mi.goModuleRoots,
+		replacementGeneration: mi.goModuleReplacementGeneration,
+	}
+}
+
+func (mi *MultiIndexer) goModuleSnapshotView() goModuleSnapshotView {
 	mi.goModuleMu.Lock()
 	defer mi.goModuleMu.Unlock()
 	var revision uint64
@@ -3445,7 +3480,7 @@ func (mi *MultiIndexer) goModuleSnapshot() (map[string]string, uint64) {
 	count := mi.crossWorkspaceRepoCount()
 	now := time.Now()
 	if mi.goModuleCache != nil && mi.goModuleRevision == revision && mi.goModuleRepoCount == count && now.Sub(mi.goModuleChecked) < time.Second {
-		return mi.goModuleCache, mi.goModuleGeneration
+		return mi.currentGoModuleSnapshotViewLocked()
 	}
 	mi.goModuleChecked = now
 	roots := make(map[string]string)
@@ -3461,20 +3496,23 @@ func (mi *MultiIndexer) goModuleSnapshot() (map[string]string, uint64) {
 	}
 	files := make(map[string]goModuleFileStamp, len(roots))
 	for prefix, root := range roots {
-		stamp := goModuleFileStamp{root: root}
-		if info, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
-			stamp.size, stamp.modified = info.Size(), info.ModTime().UnixNano()
-		}
-		files[prefix] = stamp
+		files[prefix] = goModuleRootStamp(root)
 	}
 	if mi.goModuleCache != nil && mi.goModuleRevision == revision && mi.goModuleRepoCount == count && maps.Equal(mi.goModuleFiles, files) && !goModuleStampsRacy(mi.goModuleFiles, mi.goModuleStampedAt) {
-		return mi.goModuleCache, mi.goModuleGeneration
+		return mi.currentGoModuleSnapshotViewLocked()
 	}
 	modules := readTrackedGoModules(roots)
 	replacements := mi.readGoModuleReplacements(roots)
 	sameReplacements := maps.EqualFunc(replacements, mi.goModuleReplacements, slices.Equal[[]resolver.GoModuleReplacement])
+	if !goModuleRootsEqual(files, mi.goModuleFiles) {
+		mi.goModuleReplacementGeneration++
+	}
+	if !sameReplacements {
+		mi.goModuleReplacementGeneration++
+	}
 	mi.goModuleReplacements = replacements
 	mi.goModuleFiles, mi.goModuleStampedAt = files, now
+	mi.goModuleRoots = roots
 	sameRules := true
 	if mi.configMgr != nil && (mi.goModuleCache == nil || mi.goModuleRevision != revision || mi.goModuleRepoCount != count) {
 		rules, _ := mi.collectCrossWorkspaceRules()
@@ -3487,11 +3525,11 @@ func (mi *MultiIndexer) goModuleSnapshot() (map[string]string, uint64) {
 	}
 	mi.goModuleRevision, mi.goModuleRepoCount = revision, count
 	if mi.goModuleCache != nil && maps.Equal(modules, mi.goModuleCache) && sameReplacements && sameRules {
-		return mi.goModuleCache, mi.goModuleGeneration
+		return mi.currentGoModuleSnapshotViewLocked()
 	}
 	mi.goModuleCache = modules
 	mi.goModuleGeneration++
-	return modules, mi.goModuleGeneration
+	return mi.currentGoModuleSnapshotViewLocked()
 }
 
 type goModuleFileStamp struct {

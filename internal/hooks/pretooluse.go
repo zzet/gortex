@@ -145,6 +145,9 @@ func runPreToolUseForHost(data []byte, gortexPort int, mode Mode, host preToolUs
 	}()
 
 	isGortexMCP := isGortexMCPToolName(input.ToolName)
+	if isGortexMCP {
+		markGortexMCPSeen(input.SessionID)
+	}
 
 	// Auto-approve: under a permissive permission mode the host has
 	// already granted blanket approval, so Gortex's own MCP tools
@@ -231,6 +234,32 @@ func runPreToolUseForHost(data []byte, gortexPort int, mode Mode, host preToolUs
 				UpdatedInput:  updatedInput,
 			}})
 		}
+		return
+	}
+
+	// Tools-absent stand-down (#2405): a session that likely started before
+	// Gortex was installed has no MCP tools registered, so the redirect names
+	// tools it cannot call. The stand-down requires the daemon's positive
+	// report that no agent MCP session is registered for this workspace (or a
+	// cached one), not mere absence of an observed call — a normal session
+	// that simply has not called a Gortex tool yet keeps full enforcement.
+	// Stand down instead of hard-denying its native read/search fallbacks,
+	// mirroring the daemon-outage branch.
+	if result.deny &&
+		(input.ToolName == "Read" || input.ToolName == "Grep" || input.ToolName == "Glob") &&
+		input.SessionID != "" && sessionToolsAbsent(input.SessionID, input.CWD) {
+		hso := &HookSpecificOutput{HookEventName: "PreToolUse"}
+		if notice := toolsAbsentNoticeOnce(input.SessionID); notice != "" {
+			hso.AdditionalContext = notice
+		}
+		if hso.AdditionalContext == "" && updatedInput == nil {
+			return
+		}
+		if updatedInput != nil {
+			hso.UpdatedInput = updatedInput
+		}
+		emitted = true
+		emitPreToolUseForHost(host, input.PermissionMode, HookOutput{HookSpecificOutput: hso})
 		return
 	}
 

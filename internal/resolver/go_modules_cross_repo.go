@@ -22,7 +22,7 @@ func (cr *CrossRepoResolver) resolveGoExtern(e *graph.Edge, spec string, stats *
 		return ""
 	}
 	match := cr.goModuleCandidate(spec[:sep], cr.cachedFindNodesByName(spec[sep+2:]), cr.callerRepoPrefix(e), cr.callerWorkspaceID(e))
-	if match == nil {
+	if match.node == nil {
 		if isStdlibLike(spec[:sep]) && !trackedGoImport(cr.goModulePaths, spec[:sep]) {
 			e.To = graph.StubID(cr.callerRepoPrefix(e), graph.StubKindStdlib, spec[:sep], spec[sep+2:])
 		} else {
@@ -43,11 +43,11 @@ func (cr *CrossRepoResolver) resolveGoExtern(e *graph.Edge, spec string, stats *
 	if e.Meta != nil {
 		e.Meta = maps.Clone(e.Meta)
 	}
-	bindGoModuleEdge(e, match, cr.callerRepoPrefix(e), cr.goModules[cr.callerRepoPrefix(e)], cr.goModuleReplacements)
+	bindGoModuleEdge(e, match.node, match.proven, cr.callerRepoPrefix(e), cr.goModules[cr.callerRepoPrefix(e)], cr.goModuleReplacements)
 	stats.Resolved++
 	if e.CrossRepo {
 		stats.CrossRepoEdges++
-		stats.ByRepo[match.RepoPrefix]++
+		stats.ByRepo[match.node.RepoPrefix]++
 	}
 	return ""
 }
@@ -208,7 +208,7 @@ func (cr *CrossRepoResolver) retryGoModuleDeps(ctx context.Context, stats *Cross
 			names[name] = candidates
 		}
 		match := cr.goModuleCandidate(spec[:sep], candidates, caller, candidateWorkspaceID(source))
-		if match != nil {
+		if match.node != nil {
 			original := *e
 			original.Meta = maps.Clone(e.Meta)
 			originals[graph.EdgeIdentityFor(e)] = &original
@@ -216,14 +216,14 @@ func (cr *CrossRepoResolver) retryGoModuleDeps(ctx context.Context, stats *Cross
 			restored.Meta = maps.Clone(e.Meta)
 			restoreByPtr[e] = restored
 			oldTo := e.To
-			bindGoModuleEdge(e, match, caller, cr.goModules[caller], cr.goModuleReplacements)
+			bindGoModuleEdge(e, match.node, match.proven, caller, cr.goModules[caller], cr.goModuleReplacements)
 			delete(e.Meta, "external_call")
 			delete(e.Meta, "go_extern_target")
 			batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 			stats.Resolved++
 			if e.CrossRepo {
 				stats.CrossRepoEdges++
-				stats.ByRepo[match.RepoPrefix]++
+				stats.ByRepo[match.node.RepoPrefix]++
 			}
 		}
 		if len(batch) >= externalCallMutationChunk || len(names) >= externalCallMutationChunk {
@@ -477,9 +477,9 @@ func (cr *CrossRepoResolver) resolveGoModuleEdgesLocked(edges []*graph.Edge, sta
 		match := cr.goModuleCandidate(spec[:sep], candidates, caller, candidateWorkspaceID(source))
 		copy := *e
 		copy.Meta = maps.Clone(e.Meta)
-		if match != nil {
-			targetRepos[match.ID] = match.RepoPrefix
-			bindGoModuleEdge(&copy, match, caller, cr.goModules[caller], cr.goModuleReplacements)
+		if match.node != nil {
+			targetRepos[match.node.ID] = match.node.RepoPrefix
+			bindGoModuleEdge(&copy, match.node, match.proven, caller, cr.goModules[caller], cr.goModuleReplacements)
 		} else {
 			if !graph.IsUnresolvedTarget(e.To) && e.Meta["go_import"] == nil {
 				continue
@@ -704,13 +704,13 @@ func (cr *CrossRepoResolver) SetGoModuleReplacements(replacements map[string][]G
 	cr.goModuleReplacements = replacements
 }
 
-func (cr *CrossRepoResolver) goModuleCandidate(importPath string, candidates []*graph.Node, caller, workspace string) *graph.Node {
+func (cr *CrossRepoResolver) goModuleCandidate(importPath string, candidates []*graph.Node, caller, workspace string) goModuleMatch {
 	replacement, replaced := goModuleReplacementFor(cr.goModuleReplacements, caller, importPath)
-	if match := goModulePreciseLocal(cr.goModules, importPath, candidates, caller, replacement.Directory); match != nil {
+	if match := goModulePreciseLocal(cr.goModules, importPath, candidates, caller, replacement.Directory); match.node != nil {
 		return match
 	}
 	if replaced {
-		return nil
+		return goModuleMatch{}
 	}
 	return goModuleCandidate(cr.goModules, importPath, candidates, caller, workspace, cr.crossWorkspaceLookup)
 }
@@ -925,14 +925,14 @@ func (cr *CrossRepoResolver) RestoreGoModuleSourceCalls(edges []*graph.Edge) {
 		}
 		match := cr.goModuleCandidate(spec[:sep], candidates, source.RepoPrefix, candidateWorkspaceID(source))
 		terminal := externalCallPrefix + "dep::" + spec[:sep]
-		if match == nil {
+		if match.node == nil {
 			site := graph.EdgeSite{From: e.From, Line: e.Line, Kind: e.Kind}
 			if _, affected := cr.goModuleSourceSites[site][terminal]; !affected {
 				continue
 			}
 			e.To = "dep::" + spec
 		} else {
-			bindGoModuleEdge(e, match, source.RepoPrefix, cr.goModules[source.RepoPrefix], cr.goModuleReplacements)
+			bindGoModuleEdge(e, match.node, match.proven, source.RepoPrefix, cr.goModules[source.RepoPrefix], cr.goModuleReplacements)
 		}
 		live := identities[e.From]
 		if live == nil {
@@ -946,7 +946,7 @@ func (cr *CrossRepoResolver) RestoreGoModuleSourceCalls(edges []*graph.Edge) {
 		if _, exists := live[identity]; exists {
 			continue
 		}
-		if match == nil {
+		if match.node == nil {
 			terminalID := identity
 			terminalID.To = terminal
 			if _, exists := live[terminalID]; exists {
@@ -954,7 +954,7 @@ func (cr *CrossRepoResolver) RestoreGoModuleSourceCalls(edges []*graph.Edge) {
 			}
 		}
 		live[identity] = struct{}{}
-		if match == nil {
+		if match.node == nil {
 			demoted := *e
 			demoted.Meta = maps.Clone(e.Meta)
 			if demoted.Meta == nil {

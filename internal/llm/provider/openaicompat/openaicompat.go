@@ -127,15 +127,19 @@ type apiMessage struct {
 
 type apiResponse struct {
 	Choices []struct {
-		Message struct {
+		FinishReason string `json:"finish_reason"`
+		Message      struct {
 			Content string `json:"content"`
 		} `json:"message"`
 	} `json:"choices"`
 	Usage *apiUsage `json:"usage"`
 	Error *struct {
 		Type    string `json:"type"`
+		Code    string `json:"code"`
 		Message string `json:"message"`
 	} `json:"error"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 // apiUsage is the Chat Completions token accounting. prompt_tokens
@@ -201,7 +205,7 @@ func (c *Client) Complete(ctx context.Context, req llm.CompletionRequest) (llm.C
 	}
 
 	text, usage, err := httpx.CompleteWithUsage(ctx, c.label(), func(ctx context.Context) httpx.Result {
-		return c.attempt(ctx, raw)
+		return c.attempt(ctx, raw, structured)
 	})
 	if err != nil {
 		return llm.CompletionResponse{}, err
@@ -236,7 +240,7 @@ func (c *Client) label() string {
 
 // attempt issues one Chat Completions request and extracts the reply.
 // A fresh body reader is built per call so httpx.Complete can retry.
-func (c *Client) attempt(ctx context.Context, raw []byte) httpx.Result {
+func (c *Client) attempt(ctx context.Context, raw []byte, structured bool) httpx.Result {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.URL, bytes.NewReader(raw))
 	if err != nil {
 		return httpx.Result{Err: fmt.Errorf("%s: build request: %w", c.label(), err)}
@@ -257,23 +261,52 @@ func (c *Client) attempt(ctx context.Context, raw []byte) httpx.Result {
 	}
 
 	var parsed apiResponse
-	if err := json.Unmarshal(payload, &parsed); err != nil {
-		return httpx.Result{Err: fmt.Errorf("%s: decode response (status %d): %w", c.label(), resp.StatusCode, err)}
-	}
 	if resp.StatusCode != http.StatusOK {
-		if parsed.Error != nil {
-			return httpx.Result{Err: fmt.Errorf("%s: API error (status %d): %s: %s", c.label(), resp.StatusCode, parsed.Error.Type, parsed.Error.Message)}
+		if err := json.Unmarshal(payload, &parsed); err == nil {
+			if parsed.Error != nil {
+				kind := strings.TrimSpace(parsed.Error.Type)
+				if kind == "" {
+					kind = parsed.Error.Code
+				}
+				if apiErr := formatAPIError(c.label(), resp.StatusCode, kind, parsed.Error.Message); apiErr != nil {
+					return httpx.Result{Err: apiErr}
+				}
+			}
+			if apiErr := formatAPIError(c.label(), resp.StatusCode, parsed.Code, parsed.Message); apiErr != nil {
+				return httpx.Result{Err: apiErr}
+			}
 		}
 		return httpx.Result{Err: fmt.Errorf("%s: API error (status %d): %s", c.label(), resp.StatusCode, snippet(payload))}
+	}
+	if err := json.Unmarshal(payload, &parsed); err != nil {
+		return httpx.Result{Err: fmt.Errorf("%s: decode response (status %d): %w", c.label(), resp.StatusCode, err)}
 	}
 	if len(parsed.Choices) == 0 {
 		return httpx.Result{Hollow: true}
 	}
 	text := strings.TrimSpace(parsed.Choices[0].Message.Content)
+	if strings.EqualFold(strings.TrimSpace(parsed.Choices[0].FinishReason), "length") && (structured || text == "") {
+		return httpx.Result{Err: fmt.Errorf("%s: response truncated (finish_reason=length)", c.label())}
+	}
 	if text == "" {
 		return httpx.Result{Hollow: true}
 	}
 	return httpx.Result{Text: text, Usage: usageFrom(parsed.Usage)}
+}
+
+func formatAPIError(label string, status int, kind, msg string) error {
+	kind = strings.TrimSpace(kind)
+	msg = strings.TrimSpace(msg)
+	switch {
+	case kind != "" && msg != "":
+		return fmt.Errorf("%s: API error (status %d): %s: %s", label, status, kind, msg)
+	case msg != "":
+		return fmt.Errorf("%s: API error (status %d): %s", label, status, msg)
+	case kind != "":
+		return fmt.Errorf("%s: API error (status %d): %s", label, status, kind)
+	default:
+		return nil
+	}
 }
 
 // usageFrom maps the Chat Completions usage block onto httpx.Usage. The
