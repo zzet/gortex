@@ -159,6 +159,21 @@ func OverlayViewFromContext(ctx context.Context) *graph.OverlaidView {
 // the helper is cheap but the indirection still matters at million-
 // edge scales.
 func (s *Server) readerFor(ctx context.Context) graph.Reader {
+	reader := s.unboundReaderFor(ctx)
+	if _, bound := ctx.Value(boundAnalysisReadsKey{}).(struct{}); bound {
+		return graph.BindReadContext(reader, ctx)
+	}
+	return reader
+}
+
+type boundAnalysisReadsKey struct{}
+
+// withBoundAnalysisReads makes readerFor bind to ctx so whole-graph scans stop when ctx ends.
+func withBoundAnalysisReads(ctx context.Context) context.Context {
+	return context.WithValue(ctx, boundAnalysisReadsKey{}, struct{}{})
+}
+
+func (s *Server) unboundReaderFor(ctx context.Context) graph.Reader {
 	if status := contractConsumerStatusFromContext(ctx); status != nil && status.navigate {
 		if reader, err := contractAnalysisFromContext(ctx).composedReader(ctx, s.requestBaseReader(ctx)); err == nil {
 			return reader

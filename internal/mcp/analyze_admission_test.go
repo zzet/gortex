@@ -5,23 +5,16 @@ package mcp
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
-func resetExpensiveAnalysisSlots(t *testing.T) {
-	t.Helper()
-	for {
-		select {
-		case <-expensiveAnalysisSlots:
-		default:
-			return
-		}
-	}
-}
-
 func TestAcquireAnalyzeAdmissionRejectsConcurrentExpensiveWork(t *testing.T) {
-	resetExpensiveAnalysisSlots(t)
-	t.Cleanup(func() { resetExpensiveAnalysisSlots(t) })
 
 	s := &Server{}
 	release, err := s.acquireAnalyzeAdmission(context.Background(), "dead_code")
@@ -36,8 +29,6 @@ func TestAcquireAnalyzeAdmissionRejectsConcurrentExpensiveWork(t *testing.T) {
 }
 
 func TestAcquireAnalyzeAdmissionDoesNotGateLightweightKinds(t *testing.T) {
-	resetExpensiveAnalysisSlots(t)
-	t.Cleanup(func() { resetExpensiveAnalysisSlots(t) })
 
 	s := &Server{}
 	release, err := s.acquireAnalyzeAdmission(context.Background(), "dead_code")
@@ -59,5 +50,111 @@ func TestAcquireAnalyzeAdmissionHonorsCancelledContext(t *testing.T) {
 
 	if _, err := (&Server{}).acquireAnalyzeAdmission(ctx, "dead_code"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("admission error = %v, want %v", err, context.Canceled)
+	}
+}
+
+func TestAbandonedExpensiveAnalysisReleasesAdmission(t *testing.T) {
+
+	s := &Server{ToolCallTimeout: 50 * time.Millisecond}
+	scanFinished := make(chan struct{})
+	t.Cleanup(func() { close(scanFinished) })
+	handler := s.boundToolHandler(func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		release, err := s.acquireAnalyzeAdmission(ctx, "cycles")
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		<-scanFinished // a whole-graph scan that does not observe ctx
+		return mcp.NewToolResultText("done"), nil
+	})
+
+	result, err := handler(context.Background(), mcp.CallToolRequest{})
+	if err != nil || result == nil || !result.IsError {
+		t.Fatalf("abandoned call = %v, %v; want a deadline tool error", result, err)
+	}
+	release, err := s.acquireAnalyzeAdmission(context.Background(), "wcc")
+	if err != nil {
+		t.Fatalf("admission after the caller's deadline: %v", err)
+	}
+	release()
+}
+
+func TestAnalysisBusyReplyNamesARetryTime(t *testing.T) {
+
+	s := &Server{}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	release, err := s.acquireAnalyzeAdmission(ctx, "cycles")
+	if err != nil {
+		t.Fatalf("first admission: %v", err)
+	}
+	defer release()
+
+	_, err = s.acquireAnalyzeAdmission(context.Background(), "wcc")
+	if !errors.Is(err, errAnalysisBusy) {
+		t.Fatalf("second admission error = %v, want %v", err, errAnalysisBusy)
+	}
+	if !strings.Contains(err.Error(), `"cycles"`) || !strings.Contains(err.Error(), "retry after 30s") {
+		t.Fatalf("busy reply = %q; want the running kind and a retry time bounded by its deadline", err)
+	}
+}
+
+type cancellingScanStore struct {
+	graph.Store
+	cancel context.CancelFunc
+	bound  context.Context
+}
+
+func (s *cancellingScanStore) BindReadContext(ctx context.Context) graph.Reader {
+	s.bound = ctx
+	return s
+}
+
+func (s *cancellingScanStore) AllNodes() []*graph.Node {
+	s.cancel() // the caller's deadline fires mid-scan; a bound store returns what it read so far
+	return nil
+}
+
+func TestExpensiveAnalyzeBindsReadsAndRefusesACancelledScan(t *testing.T) {
+
+	srv, _ := setupTestServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := &cancellingScanStore{Store: srv.graph, cancel: cancel}
+	srv.graph = store
+
+	result, err := srv.handleAnalyze(ctx, makeReq("analyze", map[string]any{"kind": "drupal_hooks"}))
+	if err != nil {
+		t.Fatalf("handleAnalyze: %v", err)
+	}
+	if store.bound == nil {
+		t.Fatal("expensive analysis read through an unbound reader")
+	}
+	if !result.IsError || !strings.Contains(toolResultText(result), context.Canceled.Error()) {
+		t.Fatalf("result = %s; want a cancellation error, not a partial scan", toolResultText(result))
+	}
+}
+
+func TestCancelledHolderCannotReleaseSuccessor(t *testing.T) {
+	s := &Server{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first, err := s.acquireAnalyzeAdmission(ctx, "cycles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first()
+	cancel()
+	second, err := s.acquireAnalyzeAdmission(context.Background(), "wcc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second()
+	first()
+	if release, err := s.acquireAnalyzeAdmission(context.Background(), "cycles"); !errors.Is(err, errAnalysisBusy) {
+		if release != nil {
+			release()
+		}
+		t.Fatalf("late release lost the successor: %v", err)
 	}
 }

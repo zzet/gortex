@@ -3311,7 +3311,7 @@ func (s *Store) AllNodes() []*graph.Node {
 	if s.viewGen > baseViewGeneration {
 		stmt = s.stmtGenerationAllNodes
 	}
-	return s.queryNodes(stmt, s.viewGen)
+	return s.queryNodesContext(s.readContext(), stmt, s.viewGen)
 }
 
 func (s *Store) queryNodes(stmt *sql.Stmt, args ...any) []*graph.Node {
@@ -3367,8 +3367,12 @@ func (s *Store) GetRepoNonContentNodes(repoPrefix string) []*graph.Node {
 // projection only. Whole-graph analyses avoid both the opaque metadata blob and
 // promoted docs/signatures, so returned nodes always have nil Meta.
 func (s *Store) AllNodesLight() []*graph.Node {
-	rows, err := s.db.Query(`SELECT `+lookupNodeSummaryCols+` FROM nodes WHERE view_gen = ?`, s.viewGen)
+	ctx := s.readContext()
+	rows, err := s.db.QueryContext(ctx, `SELECT `+lookupNodeSummaryCols+` FROM nodes WHERE view_gen = ?`, s.viewGen)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		panicOnFatal(err)
 		return nil
 	}
@@ -3377,12 +3381,15 @@ func (s *Store) AllNodesLight() []*graph.Node {
 	for rows.Next() {
 		n, err := scanNodeSummary(rows)
 		if err != nil {
+			if ctx.Err() != nil {
+				return out
+			}
 			panicOnFatal(err)
 			return out
 		}
 		out = append(out, n)
 	}
-	if err := rows.Err(); err != nil {
+	if err := rows.Err(); err != nil && ctx.Err() == nil {
 		panicOnFatal(err)
 	}
 	return out
@@ -3514,7 +3521,7 @@ func (s *Store) AllEdges() []*graph.Edge {
 	if s.viewGen > baseViewGeneration {
 		stmt = s.stmtGenerationAllEdges
 	}
-	return s.queryEdges(stmt, s.viewGen)
+	return s.queryEdgesContext(s.readContext(), stmt, s.viewGen)
 }
 
 // GetRepoEdges returns every edge whose source node has the given
@@ -3532,8 +3539,15 @@ func (s *Store) GetRepoEdges(repoPrefix string) []*graph.Edge {
 }
 
 func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
-	rows, err := stmt.Query(args...)
+	return s.queryEdgesContext(context.Background(), stmt, args...)
+}
+
+func (s *Store) queryEdgesContext(ctx context.Context, stmt *sql.Stmt, args ...any) []*graph.Edge {
+	rows, err := stmt.QueryContext(ctx, args...)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		panicOnFatal(err)
 		return nil
 	}
@@ -3542,6 +3556,9 @@ func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
 	for rows.Next() {
 		e, err := s.scanEdgeCursor(rows)
 		if err != nil {
+			if ctx.Err() != nil {
+				return out
+			}
 			panicOnFatal(err)
 			return out
 		}
@@ -3553,7 +3570,7 @@ func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
 	// A driver failure part-way through the cursor ends the loop exactly like
 	// a clean exhaust. Without this check the caller would receive a silently
 	// truncated slice and treat it as the complete result.
-	if err := rows.Err(); err != nil {
+	if err := rows.Err(); err != nil && ctx.Err() == nil {
 		panicOnFatal(err)
 	}
 	return out
