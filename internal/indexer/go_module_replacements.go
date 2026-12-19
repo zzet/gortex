@@ -14,10 +14,7 @@ import (
 )
 
 func (mi *MultiIndexer) trackedGoModuleReplacements() map[string][]resolver.GoModuleReplacement {
-	mi.goModuleSnapshot()
-	mi.goModuleMu.Lock()
-	defer mi.goModuleMu.Unlock()
-	return mi.goModuleReplacements // immutable until the next snapshot replaces it
+	return mi.goModuleSnapshotView().replacements // immutable until the next snapshot replaces it
 }
 
 func (mi *MultiIndexer) readGoModuleReplacements(roots map[string]string) map[string][]resolver.GoModuleReplacement {
