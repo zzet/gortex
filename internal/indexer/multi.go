@@ -2342,8 +2342,13 @@ const (
 	goModGateHeld
 )
 
-func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[string]struct{}, onComputeDone func(), admission goModAdmission) error {
+func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[string]struct{}, onComputeDone func(), admission goModAdmission) (err error) {
 	pending := mi.warmResolutionPasses(scope)
+	defer func() {
+		if err != nil {
+			abandonWarmResolutions(pending)
+		}
+	}()
 	// Snapshot who owes the resolve before it starts: a repository that
 	// publishes an owed resolve while this one runs was not covered by it.
 	owing := mi.deferredPassOwners(scope, graph.DeferredPassResolve)
@@ -2384,8 +2389,13 @@ func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[strin
 // files unresolved. That frontier runs the whole-graph pass instead, chosen by
 // a preflight before the exact pass reads anything, or after it when the pass
 // itself reports the refusal.
-func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []string, onComputeDone func()) error {
+func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []string, onComputeDone func()) (err error) {
 	pending := mi.warmResolutionPasses(nil)
+	defer func() {
+		if err != nil {
+			abandonWarmResolutions(pending)
+		}
+	}()
 	for _, work := range pending {
 		if work.frontier == nil {
 			return mi.RunPreEnrichResolve(ctx, nil, onComputeDone)
