@@ -222,6 +222,93 @@ func TestResolveFunctionCall_UniqueBareCallTier(t *testing.T) {
 		assert.Equal(t, graph.OriginTextMatched, e.Origin,
 			"an ambiguous same-file pick must be a known suppressible name match")
 	})
+	t.Run("unique same-file value read stays unstamped", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "pkg/a.go", Kind: graph.KindFile, Name: "a.go", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Baz", Kind: graph.KindFunction, Name: "Baz", FilePath: "pkg/a.go", Language: "go"})
+		e := &graph.Edge{From: "pkg/a.go::Baz", To: "unresolved::Foo", Kind: graph.EdgeReads, FilePath: "pkg/a.go", Line: 3}
+		g.AddEdge(e)
+
+		New(g).ResolveAll()
+
+		assert.Equal(t, "pkg/a.go::Foo", e.To)
+		assert.Equal(t, graph.EdgeReferences, e.Kind, "resolved function values are references")
+		assert.Empty(t, e.Origin, "a unique bare value read must stay indeterminate")
+		assert.Zero(t, e.Confidence)
+	})
+	t.Run("unique same-package value read stays unstamped", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/c.go::Baz", Kind: graph.KindFunction, Name: "Baz", FilePath: "pkg/c.go", Language: "go"})
+		e := &graph.Edge{From: "pkg/c.go::Baz", To: "unresolved::Foo", Kind: graph.EdgeReads, FilePath: "pkg/c.go", Line: 3}
+		g.AddEdge(e)
+
+		New(g).ResolveAll()
+
+		assert.Equal(t, "pkg/a.go::Foo", e.To)
+		assert.Equal(t, graph.EdgeReferences, e.Kind, "resolved function values are references")
+		assert.Empty(t, e.Origin, "a unique same-package value read must stay indeterminate")
+		assert.Zero(t, e.Confidence)
+	})
+	t.Run("ambiguous same-file value read is stamped text_matched", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/a.go::T.Foo", Kind: graph.KindMethod, Name: "Foo", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Baz", Kind: graph.KindFunction, Name: "Baz", FilePath: "pkg/a.go", Language: "go"})
+		e := &graph.Edge{From: "pkg/a.go::Baz", To: "unresolved::Foo", Kind: graph.EdgeReads, FilePath: "pkg/a.go", Line: 3}
+		g.AddEdge(e)
+
+		New(g).ResolveAll()
+
+		assert.Equal(t, graph.EdgeReferences, e.Kind)
+		assert.Equal(t, graph.OriginTextMatched, e.Origin)
+	})
+	t.Run("ambiguous same-package value read is stamped text_matched", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/b.go::T.Foo", Kind: graph.KindMethod, Name: "Foo", FilePath: "pkg/b.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/c.go::Baz", Kind: graph.KindFunction, Name: "Baz", FilePath: "pkg/c.go", Language: "go"})
+		e := &graph.Edge{From: "pkg/c.go::Baz", To: "unresolved::Foo", Kind: graph.EdgeReads, FilePath: "pkg/c.go", Line: 3}
+		g.AddEdge(e)
+
+		New(g).ResolveAll()
+
+		assert.Equal(t, graph.EdgeReferences, e.Kind)
+		assert.Equal(t, graph.OriginTextMatched, e.Origin)
+	})
+	t.Run("unique same-package direct call is ast_resolved", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/c.go::Baz", Kind: graph.KindFunction, Name: "Baz", FilePath: "pkg/c.go", Language: "go"})
+		e := &graph.Edge{From: "pkg/c.go::Baz", To: "unresolved::Foo", Kind: graph.EdgeCalls, FilePath: "pkg/c.go", Line: 3}
+		g.AddEdge(e)
+
+		New(g).ResolveAll()
+
+		assert.Equal(t, "pkg/a.go::Foo", e.To)
+		assert.Equal(t, graph.EdgeCalls, e.Kind)
+		assert.Equal(t, graph.OriginASTResolved, e.Origin)
+		assert.Equal(t, 0.9, e.Confidence)
+	})
+	t.Run("existing stronger provenance is preserved", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Foo", Kind: graph.KindFunction, Name: "Foo", FilePath: "pkg/a.go", Language: "go"})
+		g.AddNode(&graph.Node{ID: "pkg/a.go::Baz", Kind: graph.KindFunction, Name: "Baz", FilePath: "pkg/a.go", Language: "go"})
+		call := &graph.Edge{From: "pkg/a.go::Baz", To: "unresolved::Foo", Kind: graph.EdgeCalls, FilePath: "pkg/a.go", Line: 3,
+			Origin: graph.OriginLSPResolved, Confidence: 1}
+		value := &graph.Edge{From: "pkg/a.go::Baz", To: "unresolved::Foo", Kind: graph.EdgeReads, FilePath: "pkg/a.go", Line: 4,
+			Origin: graph.OriginASTInferred, Confidence: 0.7}
+		g.AddEdge(call)
+		g.AddEdge(value)
+
+		New(g).ResolveAll()
+
+		assert.Equal(t, graph.OriginLSPResolved, call.Origin)
+		assert.Equal(t, 1.0, call.Confidence)
+		assert.Equal(t, graph.OriginASTInferred, value.Origin)
+		assert.Equal(t, 0.7, value.Confidence)
+	})
 }
 
 func TestResolveAll_ExternalImport(t *testing.T) {

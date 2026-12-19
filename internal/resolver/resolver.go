@@ -6255,6 +6255,23 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	stats.External++
 }
 
+// stampLocalFunctionPick assigns provenance for a bare-name local pick. A
+// unique direct call is structurally grounded; an ambiguous pick is a known
+// name match; a unique non-call (for example a function value read) stays
+// unstamped so indeterminate evidence is not promoted by name uniqueness.
+func stampLocalFunctionPick(e *graph.Edge, count int) {
+	if e == nil || e.Origin != "" {
+		return
+	}
+	switch {
+	case count > 1:
+		e.Origin = graph.OriginTextMatched
+	case count == 1 && e.Kind == graph.EdgeCalls:
+		e.Origin = graph.OriginASTResolved
+		e.Confidence = 0.9
+	}
+}
+
 func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *ResolveStats) {
 	// A restubbed C# using-static bind keeps its tag through the restub;
 	// the tier re-stamps it on a rebind, and nothing else may inherit it.
@@ -6422,24 +6439,14 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	}
 	if sameFile != nil {
 		e.To = sameFile.ID
-		// A bare-name call to the sole same-file definition is structurally
-		// unambiguous — grammar-grounded, no type system needed — so stamp it
-		// ast_resolved rather than leaving it to backfill to the name-only
-		// tier that find_usages suppresses by default. This is what keeps a
-		// freshly-added same-file call site (the common edit) visible instead
-		// of silently hidden. When the resolver knows the pick was ambiguous
-		// (multiple same-name same-file definitions) or the edge is a
-		// bare-value read rather than a call, stamp it explicitly as
-		// text_matched so it stays a known suppressible name match instead of
-		// masquerading as an indeterminate legacy binding.
-		if e.Origin == "" {
-			if sameFileCount == 1 && e.Kind == graph.EdgeCalls {
-				e.Origin = graph.OriginASTResolved
-				e.Confidence = 0.9
-			} else {
-				e.Origin = graph.OriginTextMatched
-			}
-		}
+		// A unique direct call to the sole same-file definition is
+		// grammar-grounded and structurally unambiguous, so stamp
+		// ast_resolved to keep a fresh local call visible. Ambiguous picks
+		// become known suppressible name matches. A unique bare function
+		// value stays unstamped: the extractor saw a value read, not a
+		// direct call, so uniqueness alone must not promote it to confirmed
+		// or inferred provenance.
+		stampLocalFunctionPick(e, sameFileCount)
 		stats.Resolved++
 		return
 	}
@@ -6461,16 +6468,14 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 
-	// Prefer same-package (same directory) match. When exactly one
-	// same-package function/method carries this name, a bare-name call to the
-	// sole same-package definition is structurally unambiguous, so stamp it
+	// Prefer same-package (same directory) match. A unique direct call to the
+	// sole same-package definition is structurally unambiguous and gets
 	// ast_resolved (same rationale as the same-file pick above). Multiple
-	// same-name same-package candidates are explicitly stamped text_matched:
-	// the resolver knows it made an ambiguous name-only choice, so adaptive
-	// selection can drop it as a known name match when corroborated evidence
-	// exists. Method-name fan-out (x.Get()) never reaches here — it resolves
-	// in resolveMethodCall and stays text_matched, preserving that precision
-	// guard.
+	// same-name same-package candidates become known suppressible
+	// text_matched picks. A unique bare function value stays unstamped, like
+	// the same-file value read. Method-name fan-out (x.Get()) never reaches
+	// here — it resolves in resolveMethodCall and stays text_matched,
+	// preserving that precision guard.
 	callerDir := r.dirFor(e.FilePath)
 	var samePkg *graph.Node
 	samePkgCount := 0
@@ -6488,14 +6493,7 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	}
 	if samePkg != nil {
 		e.To = samePkg.ID
-		if e.Origin == "" {
-			if samePkgCount == 1 && e.Kind == graph.EdgeCalls {
-				e.Origin = graph.OriginASTResolved
-				e.Confidence = 0.9
-			} else {
-				e.Origin = graph.OriginTextMatched
-			}
-		}
+		stampLocalFunctionPick(e, samePkgCount)
 		stats.Resolved++
 		return
 	}
@@ -6504,9 +6502,10 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// name-only guess (no directory/import evidence), so tag it text_matched
 	// — the weakest tier — so the redundant-text suppression drops it when a
 	// language server later confirms the real target, and the cross-package
-	// guard can revert it when unreachable. Same-file / same-directory
-	// picks above are already stamped ast_resolved (unique call) or
-	// text_matched (ambiguous/non-call).
+	// guard can revert it when unreachable. Same-file / same-directory picks
+	// above use stampLocalFunctionPick: unique calls are ast_resolved,
+	// ambiguous picks are text_matched, and unique bare function values
+	// remain unstamped indeterminate evidence.
 	for _, c := range candidates {
 		if csharpMember && isCSharpExtension(c) {
 			continue

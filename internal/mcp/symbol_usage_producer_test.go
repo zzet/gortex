@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"path/filepath"
+	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,6 +14,234 @@ import (
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/resolver"
 )
+
+func goProducerGraph(t *testing.T, files map[string]string) graph.Store {
+	t.Helper()
+	ext := languages.NewGoExtractor()
+	paths := make([]string, 0, len(files))
+	for path := range files {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	g := graph.New()
+	for _, path := range paths {
+		res, err := ext.Extract(path, []byte(files[path]))
+		require.NoError(t, err, "go extract %s", path)
+		g.AddBatch(res.Nodes, res.Edges)
+		if res.Tree != nil {
+			res.Tree.Release()
+		}
+	}
+	resolver.New(g).ResolveAll()
+	return g
+}
+
+func goValueProducerFiles(prodSource string) map[string]string {
+	return map[string]string{
+		"cmd/clean.go": prodSource,
+		"cmd/clean_test.go": `package cmd
+
+func TestClean() {
+	runClean()
+}
+`,
+	}
+}
+
+func assertGoValueUsageRows(t *testing.T, step string, resp map[string]any, testCallerID string) {
+	t.Helper()
+	edges := edgeRowsOf(t, resp)
+	require.Len(t, edges, 2, step)
+	foundProd, foundTest := false, false
+	for _, e := range edges {
+		if e["from"] == testCallerID {
+			foundTest = true
+			assert.Equal(t, graph.OriginASTResolved, e["origin"], "%s: direct call", step)
+			continue
+		}
+		foundProd = true
+		assert.EqualValues(t, true, e["origin_unstamped"], "%s: production registration", step)
+		assert.Equal(t, graph.OriginTextMatched, e["origin"], "%s: production wire origin", step)
+		assert.Equal(t, "heuristic", e["tier"], "%s: production tier", step)
+	}
+	assert.True(t, foundProd, "%s: production registration must stay visible", step)
+	assert.True(t, foundTest, "%s: confirmed test call must stay visible", step)
+	for _, key := range []string{"heuristic_suppressed", "text_matched_suppressed"} {
+		if got, ok := resp[key]; ok {
+			assert.Zero(t, got, "%s: %s must not hide the registration", step, key)
+		}
+	}
+}
+
+func TestFindUsages_GoUniqueFunctionValuesStayIndeterminate(t *testing.T) {
+	cases := []struct {
+		name string
+		prod string
+	}{
+		{
+			name: "struct_field_value",
+			prod: `package cmd
+
+type Command struct {
+	RunE func()
+}
+
+func runClean() {}
+
+var cleanCmd = Command{
+	RunE: runClean,
+}
+`,
+		},
+		{
+			name: "argument_value",
+			prod: `package cmd
+
+func runClean() {}
+
+func register(fn func()) {}
+
+func registerClean() {
+	register(runClean)
+}
+`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := goProducerGraph(t, goValueProducerFiles(tc.prod))
+			target := findNodeByNameKind(g, "runClean", graph.KindFunction)
+			require.NotNil(t, target)
+			testCaller := findNodeByNameKind(g, "TestClean", graph.KindFunction)
+			require.NotNil(t, testCaller)
+			srv := adaptiveServer(t, g)
+
+			def := decodeJSONResult(t, callTool(t, srv, "find_usages", map[string]any{
+				"id": target.ID, "limit": 0, "max_bytes": 0,
+			}))
+			assertGoValueUsageRows(t, "find_usages default", def, testCaller.ID)
+
+			callers := decodeJSONResult(t, callTool(t, srv, "get_callers", map[string]any{
+				"id": target.ID, "limit": 0, "max_bytes": 0,
+			}))
+			assertGoValueUsageRows(t, "get_callers default", callers, testCaller.ID)
+
+			excluded := decodeJSONResult(t, callTool(t, srv, "find_usages", map[string]any{
+				"id": target.ID, "exclude_tests": true, "limit": 0, "max_bytes": 0,
+			}))
+			excludedEdges := edgeRowsOf(t, excluded)
+			require.Len(t, excludedEdges, 1)
+			assert.NotEqual(t, testCaller.ID, excludedEdges[0]["from"])
+			assert.EqualValues(t, true, excludedEdges[0]["origin_unstamped"])
+			assert.Equal(t, graph.OriginTextMatched, excludedEdges[0]["origin"])
+
+			confirmed := decodeJSONResult(t, callTool(t, srv, "find_usages", map[string]any{
+				"id": target.ID, "min_tier": graph.OriginASTResolved, "limit": 0, "max_bytes": 0,
+			}))
+			confirmedEdges := edgeRowsOf(t, confirmed)
+			require.Len(t, confirmedEdges, 1)
+			assert.Equal(t, testCaller.ID, confirmedEdges[0]["from"])
+			assert.Equal(t, graph.OriginASTResolved, confirmedEdges[0]["origin"])
+		})
+	}
+}
+
+// A restubbed incoming function-value edge must re-resolve to the same
+// unstamped provenance as a fresh extraction, even though
+// graph.RestoreRestubProvenance preserves some previously stamped
+// provenance on equal-rank rebinds.
+func TestFindUsages_GoFunctionValueIncrementalRebindMatchesFresh(t *testing.T) {
+	prodSources := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "struct_field_value",
+			src: `package cmd
+
+type Command struct {
+	RunE func()
+}
+
+func runClean() {}
+
+var cleanCmd = Command{
+	RunE: runClean,
+}
+`,
+		},
+		{
+			name: "argument_value",
+			src: `package cmd
+
+func runClean() {}
+
+func register(fn func()) {}
+
+func registerClean() {
+	register(runClean)
+}
+`,
+		},
+	}
+	for _, tc := range prodSources {
+		t.Run(tc.name, func(t *testing.T) {
+			files := goValueProducerFiles(tc.src)
+			fresh := goProducerGraph(t, files)
+			freshTarget := findNodeByNameKind(fresh, "runClean", graph.KindFunction)
+			require.NotNil(t, freshTarget)
+
+			inc := goProducerGraph(t, files)
+			incTarget := findNodeByNameKind(inc, "runClean", graph.KindFunction)
+			require.NotNil(t, incTarget)
+			testCaller := findNodeByNameKind(inc, "TestClean", graph.KindFunction)
+			require.NotNil(t, testCaller)
+
+			var prod *graph.Edge
+			for _, e := range inc.GetInEdges(incTarget.ID) {
+				if e != nil && e.Kind == graph.EdgeReferences && e.From != testCaller.ID {
+					prod = e
+					break
+				}
+			}
+			require.NotNil(t, prod)
+			prevTo := prod.To
+			require.Equal(t, incTarget.ID, prevTo)
+			require.Empty(t, prod.Origin)
+			prodFrom := prod.From
+			graph.StashRestubProvenance(prod)
+			prod.To = "unresolved::runClean"
+			inc.ReindexEdges([]graph.EdgeReindex{{Edge: prod, OldTo: prevTo}})
+
+			resolver.New(inc).ResolveIncomingForFile("cmd/clean.go")
+			var rebound *graph.Edge
+			for _, e := range inc.GetInEdges(incTarget.ID) {
+				if e != nil && e.From == prodFrom && e.Kind == graph.EdgeReferences {
+					rebound = e
+					break
+				}
+			}
+			require.NotNil(t, rebound, "incremental incoming resolution must rebind the value")
+			assert.Equal(t, incTarget.ID, rebound.To)
+			assert.Equal(t, graph.EdgeReferences, rebound.Kind)
+			assert.Empty(t, rebound.Origin, "incremental rebind must not restore stale provenance")
+			assert.Zero(t, rebound.Confidence)
+			assert.False(t, graph.HasRestubProvenance(rebound))
+
+			freshSrv := adaptiveServer(t, fresh)
+			incSrv := adaptiveServer(t, inc)
+			freshResp := decodeJSONResult(t, callTool(t, freshSrv, "find_usages", map[string]any{
+				"id": freshTarget.ID, "limit": 0, "max_bytes": 0,
+			}))
+			incResp := decodeJSONResult(t, callTool(t, incSrv, "find_usages", map[string]any{
+				"id": incTarget.ID, "limit": 0, "max_bytes": 0,
+			}))
+			for _, resp := range []map[string]any{freshResp, incResp} {
+				assertGoValueUsageRows(t, "incremental parity", resp, testCaller.ID)
+			}
+		})
+	}
+}
 
 func rustProducerGraph(t *testing.T, files map[string]string) graph.Store {
 	t.Helper()
