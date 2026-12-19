@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/zzet/gortex/internal/citest"
 )
 
 // A push to main whose macOS rows GitHub never handed a runner.
@@ -15,6 +17,8 @@ func mainPushNeeds() map[string]ciNeed {
 	needs := affectedPRNeeds()
 	needs["plan"].Outputs["mode"] = "full"
 	needs["plan"].Outputs["macos"] = "true"
+	needs["plan"].Outputs["benchmark"] = "skip"
+	needs["plan"].Outputs["benchmark_reason"] = citest.BenchmarkNonPRReason
 	needs["smoke"] = ciNeed{Result: "skipped"}
 	needs["benchmark"] = ciNeed{Result: "skipped"}
 	return needs
