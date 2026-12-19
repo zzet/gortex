@@ -5561,6 +5561,9 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 	}
 
 	switch {
+	case r.tryResolvePreservedGoSelector(e, target, stats):
+		// A proven same-module selector restored from restub metadata re-enters
+		// the module binder with the same proof a cold index records.
 	case e.Kind == graph.EdgeCalls && phpEdgeMetaString(e, "eloquent_model") != "" && r.resolvePHPDeclaredStatic(e, stats):
 		// A PHP class's declared method wins over the Eloquent shortcut.
 	case strings.HasPrefix(target, "grpc::"):

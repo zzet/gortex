@@ -5,7 +5,10 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"go.uber.org/zap"
 )
+
+const goSelectorMeta = "go_selector"
 
 // SetGoModules supplies root go.mod identities keyed by tracked repository
 // prefix. Graph paths are relative to these roots, not to the module name.
@@ -276,6 +279,18 @@ func bindGoModuleEdge(e *graph.Edge, match *graph.Node, proven bool, callerRepo,
 			}
 			e.Meta["go_import"] = spec
 		}
+		// Preserve the package-qualified selector behind a proven same-repo
+		// binding. Eviction restubs the edge to a bare unresolved name; the
+		// genuine import path must survive so restoring the provider can
+		// re-enter the module binder and earn the same proof as a cold index.
+		if proven && !e.CrossRepo && !replaced {
+			if e.Meta == nil {
+				e.Meta = make(map[string]any)
+			}
+			e.Meta[goSelectorMeta] = spec
+		} else if e.Meta != nil {
+			delete(e.Meta, goSelectorMeta)
+		}
 	}
 	e.To = match.ID
 	e.Tier = ""
@@ -307,6 +322,32 @@ func bindGoModuleEdge(e *graph.Edge, match *graph.Node, proven bool, callerRepo,
 		e.ConfidenceLabel = oldLabel
 		e.Tier = oldTier
 	}
+}
+
+func (r *Resolver) tryResolvePreservedGoSelector(e *graph.Edge, funcName string, stats *ResolveStats) bool {
+	if e == nil || e.Meta == nil || !strings.HasSuffix(e.FilePath, ".go") {
+		return false
+	}
+	spec, _ := e.Meta[goSelectorMeta].(string)
+	sep := strings.LastIndex(spec, "::")
+	if sep < 0 || spec[sep+2:] != funcName {
+		return false
+	}
+	importPath := spec[:sep]
+	candidates, err := r.cachedFindExternNodesByName(funcName, e)
+	if err != nil {
+		r.logger.Warn("resolver: preserved Go selector candidate lookup failed",
+			zap.String("selector", spec), zap.Error(err))
+		return false
+	}
+	probe := *e
+	probe.To = graph.UnresolvedMarker + "extern::" + spec
+	gate := r.goImportGateForEdge(&probe, importPath)
+	if !r.resolveGoModuleExtern(&probe, importPath, r.callerRepoPrefix(e), gate.filterNodes(candidates), stats) {
+		return false
+	}
+	*e = probe
+	return true
 }
 
 // Index module paths once per snapshot; import lookups depend only on path depth.
