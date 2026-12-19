@@ -1,8 +1,10 @@
 package graph
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 )
 
 // ImpactEdgeQuery has two independent, batch-wide limits. Limit counts visible
@@ -180,7 +182,7 @@ func readLegacyImpactEdges(ctx context.Context, r Reader, ids []string, q Impact
 	}
 	ids = uniqueNonEmpty(ids)
 	rows, truncated, err := read(ctx, ids, limit)
-	batch, scanErr := q.Collect(ctx, func(_ int, yield func(*Edge) bool) (bool, error) {
+	stream := func(_ int, yield func(*Edge) bool) (bool, error) {
 		for _, id := range ids {
 			for _, edge := range rows[id] {
 				if !yield(edge) {
@@ -189,7 +191,37 @@ func readLegacyImpactEdges(ctx context.Context, r Reader, ids []string, q Impact
 			}
 		}
 		return false, nil
-	})
+	}
+	// Equivalent readers can return the same rows in different storage
+	// orders. When every row fits, keep the reader's encounter order, so a
+	// caller still sees its first edge per source. When admission may be
+	// cut, admit in a fixed order instead: sorted anchors, each bucket in
+	// compareImpactEdges order. A read that fills the limit exactly counts
+	// as cut, because it leaves the caller at its budget, where a
+	// downstream cap can still drop the last row.
+	withheld := false
+	if accepted := acceptedImpactRows(rows, q.Accept); truncated || accepted >= limit {
+		stream = func(_ int, yield func(*Edge) bool) (bool, error) {
+			// Collect needs at most one accepted row past the limit, to
+			// report the overflow.
+			selected, left := 0, limit+1
+			defer func() { withheld = selected < accepted }()
+			for _, id := range slices.Sorted(slices.Values(ids)) {
+				edges := smallestImpactEdges(rows[id], left, q.Accept)
+				selected += len(edges)
+				for _, edge := range edges {
+					if !yield(edge) {
+						return false, nil
+					}
+				}
+				if left -= len(edges); left == 0 {
+					break
+				}
+			}
+			return false, nil
+		}
+	}
+	batch, scanErr := q.Collect(ctx, stream)
 	// All rows from the legacy call have already crossed the boundary,
 	// including on cancellation during classification of its raw prefix.
 	batch.Scanned = 0
@@ -199,9 +231,60 @@ func readLegacyImpactEdges(ctx context.Context, r Reader, ids []string, q Impact
 	if truncated && err == nil {
 		batch.Scanned++
 	}
-	batch.Truncated = batch.Truncated || truncated || err != nil
+	batch.Truncated = batch.Truncated || truncated || withheld || err != nil
 	if err != nil {
 		return batch, err
 	}
 	return batch, scanErr
+}
+
+func acceptedImpactRows(rows map[string][]*Edge, accept func(EdgeKind) bool) int {
+	n := 0
+	for _, edges := range rows {
+		for _, edge := range edges {
+			if edge != nil && (accept == nil || accept(edge.Kind)) {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// smallestImpactEdges returns a bucket's n smallest accepted edges in
+// compareImpactEdges order, in a new slice. The reader's slice keeps its
+// order, and a hub's bucket is scanned once rather than sorted whole.
+func smallestImpactEdges(edges []*Edge, n int, accept func(EdgeKind) bool) []*Edge {
+	out := make([]*Edge, 0, min(n, len(edges))+1)
+	for _, edge := range edges {
+		if edge == nil || (accept != nil && !accept(edge.Kind)) {
+			continue
+		}
+		if len(out) == n && compareImpactEdges(edge, out[n-1]) >= 0 {
+			continue
+		}
+		i, _ := slices.BinarySearchFunc(out, edge, compareImpactEdges)
+		out = slices.Insert(out, i, edge)
+		if len(out) > n {
+			out = out[:n]
+		}
+	}
+	return out
+}
+
+// compareImpactEdges is the admission order of a capped legacy read. A
+// bucket shares its anchor endpoint, so edges order by kind, the other
+// endpoint and the recording site. Confidence (highest first), origin and
+// label settle rows that would otherwise tie but that a caller can tell
+// apart.
+func compareImpactEdges(a, b *Edge) int {
+	return cmp.Or(
+		cmp.Compare(a.Kind, b.Kind),
+		cmp.Compare(a.From, b.From),
+		cmp.Compare(a.To, b.To),
+		cmp.Compare(a.FilePath, b.FilePath),
+		cmp.Compare(a.Line, b.Line),
+		cmp.Compare(b.Confidence, a.Confidence),
+		cmp.Compare(a.Origin, b.Origin),
+		cmp.Compare(a.ConfidenceLabel, b.ConfidenceLabel),
+	)
 }
