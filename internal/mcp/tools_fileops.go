@@ -52,6 +52,7 @@ var errPathAmbiguousCheckout = errors.New("path exists in more than one active c
 // path the write should target. Accepts:
 //   - absolute paths (still confined: refused if outside every repo root)
 //   - repo-prefixed paths (e.g. "gortex/internal/foo.go" in multi-repo mode)
+//   - repo-prefixed paths into a sibling linked worktree, read from the session directory
 //   - paths relative to the single indexer's root (single-repo mode only)
 //
 // Returns the absolute path, the repo-relative form for session
@@ -77,6 +78,7 @@ var errPathAmbiguousCheckout = errors.New("path exists in more than one active c
 // routed to a worktree view reads that checkout's working copy, every other
 // request the canonical one. An absolute input names a location outright and is
 // never moved between checkouts.
+// Exception: a prefixed path into a sibling linked worktree resolves from the session directory.
 func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, relPath string, err error) {
 	// Post-resolution confinement (the SECURITY.md "confined to indexed
 	// repository roots" invariant): whatever path the body resolves below —
@@ -186,6 +188,11 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 		if !pathContainedIn(abs, root) {
 			return "", "", fmt.Errorf("%w: %q resolves to %q, outside repo root %q", errPathEscape, rawPath, abs, root)
 		}
+		if !requestViewPathRoot(ctx).serves(prefix) {
+			if literal, ok := siblingCheckoutPath(ctx, rawPath, prefix, abs, root); ok {
+				return literal, s.repoRelative(literal), nil
+			}
+		}
 		// Re-root the write into the linked worktree the file belongs
 		// to when the resolved root is a main checkout that shares its
 		// index identity with one. relPath stays the repo-prefixed form
@@ -216,6 +223,47 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 	}
 
 	return "", "", fmt.Errorf("%w: no indexer is attached and path %q is not absolute", errPathUnresolved, rawPath)
+}
+
+// siblingCheckoutPath picks the sibling linked worktree a session-relative prefixed path enters, by folder, not by file existence.
+func siblingCheckoutPath(ctx context.Context, rawPath, prefix, rootJoined, root string) (string, bool) {
+	cwd := SessionCWDFromContext(ctx)
+	if cwd == "" {
+		return "", false
+	}
+	base := filepath.Join(cwd, prefix)
+	literal := filepath.Clean(filepath.Join(cwd, rawPath))
+	if literal == rootJoined || !pathContainedIn(literal, base) {
+		return "", false
+	}
+	for dir := filepath.Dir(literal); pathContainedIn(dir, base); dir = filepath.Dir(dir) {
+		info, err := os.Lstat(filepath.Join(dir, ".git"))
+		if err != nil {
+			if dir == base {
+				break
+			}
+			continue
+		}
+		// A .git directory is a main checkout or bare repository, which the tracked root already answers for.
+		if info.IsDir() || !sameGitFamily(dir, root) {
+			return "", false
+		}
+		return literal, true
+	}
+	return "", false
+}
+
+// Bare-clone worktrees each report themselves as MainRepoPath, so compare the common Git directory.
+func sameGitFamily(a, b string) bool {
+	common := func(p string) string {
+		c := indexer.ResolveWorktree(p).GitCommonDir
+		if real, err := filepath.EvalSymlinks(c); err == nil {
+			return real
+		}
+		return filepath.Clean(c)
+	}
+	ca := common(a)
+	return ca != "." && ca == common(b)
 }
 
 // matchedRepoPrefix returns the longest repo prefix that prefixes rawPath
