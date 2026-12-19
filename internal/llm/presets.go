@@ -266,6 +266,16 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_object",
 		PromptProfile: "frontier",
 	},
+	// Xindu exposes a different model set for each key group. Use the
+	// documented Chat example and prompt-based JSON so changing groups
+	// does not assume support for a particular response_format.
+	"xindu": {
+		BaseURL:       "https://xindu.xyz/v1",
+		Model:         "gpt-6.1-sol",
+		APIKeyEnv:     "XINDU_API_KEY",
+		SchemaMode:    "prompt",
+		PromptProfile: "frontier",
+	},
 }
 
 // Preset returns the named gateway preset (matched case-insensitively
