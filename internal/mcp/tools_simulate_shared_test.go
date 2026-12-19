@@ -1,6 +1,9 @@
 package mcp
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"os"
+)
 
 // buildSingleFileEdit constructs a WorkspaceEdit that replaces the
 // full body of `path` with `newContent`. The range spans (0,0) ..
@@ -26,4 +29,10 @@ func buildSingleFileEdit(path, newContent string) string {
 	}
 	b, _ := json.Marshal(edit)
 	return string(b)
+}
+
+// writeSeedFile is a thin os.WriteFile wrapper kept local to this
+// test file so the test imports don't grow.
+func writeSeedFile(path, content string) error {
+	return os.WriteFile(path, []byte(content), 0o644)
 }

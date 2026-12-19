@@ -3,7 +3,6 @@
 package mcp
 
 import (
-	"context"
 	"path/filepath"
 	"sync"
 	"testing"

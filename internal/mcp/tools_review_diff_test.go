@@ -39,16 +39,6 @@ func callReviewCtx(t *testing.T, ctx context.Context, srv *Server, args map[stri
 	return res
 }
 
-func callReviewPackCtx(t *testing.T, ctx context.Context, srv *Server, args map[string]any) *mcplib.CallToolResult {
-	t.Helper()
-	req := mcplib.CallToolRequest{}
-	req.Params.Name = "review_pack"
-	req.Params.Arguments = args
-	res, err := srv.handleReviewPack(ctx, req)
-	require.NoError(t, err)
-	return res
-}
-
 func TestReviewDiff_ReproFixtureTiersAndSingleParse(t *testing.T) {
 	t.Run("brand_new_file_single_parse_repro", func(t *testing.T) {
 		srv := critiqueTestServer(t)

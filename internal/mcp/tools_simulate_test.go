@@ -9,7 +9,6 @@ package mcp
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -98,12 +97,6 @@ func TestPreviewEdit_RenameSymbol(t *testing.T) {
 	require.Contains(t, body, "symbols_renamed", "rename surface must be present")
 	require.Contains(t, body, "encoder.go::Marshal", "renamed-to symbol must surface")
 	require.Contains(t, body, "encoder.go::Encode", "renamed-from symbol must surface")
-}
-
-// writeSeedFile is a thin os.WriteFile wrapper kept local to this
-// test file so the test imports don't grow.
-func writeSeedFile(path, content string) error {
-	return os.WriteFile(path, []byte(content), 0o644)
 }
 
 // TestPreviewEdit_RemoveSymbol simulates a true removal: Target() is

@@ -222,12 +222,6 @@ func TestQueuedMutationReappliesModeAfterTransition(t *testing.T) {
 	mi.ResetBatch()
 }
 
-// Keep bounded reads available while intercepting the publication gates.
-type topologyTestStore interface {
-	graph.Store
-	graph.ImpactEdgeReader
-}
-
 type blockingBatchCheckpointStore struct {
 	topologyTestStore
 	entered chan struct{}

@@ -67,14 +67,6 @@ func runSearchTextCtx(t *testing.T, srv *Server, ctx context.Context, q string) 
 	return out
 }
 
-func decodePRReviewFull(t *testing.T, res *mcplib.CallToolResult) prReviewContext {
-	t.Helper()
-	require.False(t, res.IsError, "pr_review_context failed: %s", toolText(res))
-	var out prReviewContext
-	require.NoError(t, json.Unmarshal([]byte(toolText(res)), &out), toolText(res))
-	return out
-}
-
 func attrGateStatus(out prReviewContext, name string) (string, bool) {
 	for _, g := range out.Gates {
 		if g.Name == name {
@@ -95,17 +87,6 @@ func runDiffContextCtx(t *testing.T, srv *Server, ctx context.Context, args map[
 	var out diffContextResponse
 	require.NoError(t, json.Unmarshal([]byte(toolText(res)), &out), toolText(res))
 	return out
-}
-
-func indexSingleRepoServer(t *testing.T, dir string, cfg config.IndexConfig) (*Server, *graph.Graph, *indexer.Indexer) {
-	t.Helper()
-	g := graph.New()
-	idx := indexer.New(g, testRegistry(), cfg, zap.NewNop())
-	t.Cleanup(idx.Close)
-	_, err := idx.Index(dir)
-	require.NoError(t, err)
-	srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
-	return srv, g, idx
 }
 
 func TestSearchTextWithholdsSymbolWhenDiskShiftedAheadOfGraph(t *testing.T) {

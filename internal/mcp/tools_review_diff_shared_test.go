@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -8,7 +9,6 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
-
 	"github.com/zzet/gortex/internal/review"
 )
 
@@ -73,4 +73,14 @@ func initReviewDiffGitRepo(t *testing.T, files map[string]string) string {
 	runGitT(t, dir, "commit", "-m", "base")
 	runGitT(t, dir, "tag", "base-ref")
 	return dir
+}
+
+func callReviewPackCtx(t *testing.T, ctx context.Context, srv *Server, args map[string]any) *mcplib.CallToolResult {
+	t.Helper()
+	req := mcplib.CallToolRequest{}
+	req.Params.Name = "review_pack"
+	req.Params.Arguments = args
+	res, err := srv.handleReviewPack(ctx, req)
+	require.NoError(t, err)
+	return res
 }

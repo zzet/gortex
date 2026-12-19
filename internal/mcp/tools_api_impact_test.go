@@ -57,15 +57,6 @@ func apiImpactTestServer(t *testing.T) *Server {
 	return srv
 }
 
-func callAPIImpact(t *testing.T, srv *Server, args map[string]any) *mcplib.CallToolResult {
-	t.Helper()
-	req := mcplib.CallToolRequest{}
-	req.Params.Arguments = args
-	res, err := srv.handleAPIImpact(t.Context(), req)
-	require.NoError(t, err)
-	return res
-}
-
 func TestAPIImpact_ResolveByRoute(t *testing.T) {
 	srv := apiImpactTestServer(t)
 	res := callAPIImpact(t, srv, map[string]any{"route": "/v1/users"})
