@@ -14,14 +14,18 @@ import (
 // firewall bound a facade call exactly like its legacy tool. It runs no
 // handler and touches no session state.
 func (s *Server) ToolBudget(name string, arguments map[string]any) daemon.MCPToolBudget {
-	// Native and facade analyze both carry the kind in `kind`.
-	if name == "analyze" || !isFacadeToolName(name) || s == nil || s.facades == nil {
+	if !isFacadeToolName(name) || s == nil || s.facades == nil {
 		return daemon.ToolBudget(name, arguments)
 	}
 	req := mcpgo.CallToolRequest{}
 	req.Params.Arguments = arguments
-	spec, known := s.facades.operation(name, facadeRequestOperation(name, req))
+	operation := facadeRequestOperation(name, req)
+	spec, known := s.facades.operation(name, operation)
 	if !known {
+		// Native analyze kinds do not all have facade registry entries.
+		if name == "analyze" && daemon.IsLongBudgetAnalyzeKind(operation) {
+			return daemon.MCPToolBudgetLong
+		}
 		return daemon.MCPToolBudgetDefault
 	}
 	return daemon.ToolBudget(spec.Legacy, normalizeFacadeArguments(spec, arguments))
