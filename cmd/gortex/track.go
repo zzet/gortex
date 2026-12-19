@@ -50,6 +50,7 @@ var (
 	trackNotifyDaemonTrackFn = notifyDaemonTrack
 	trackInventoryFn         = gitstate.Inventory
 	trackRollbackSaveFn      = (*config.GlobalConfig).Save
+	trackFamilyOverviewFn    = trackedFamilyOverview
 )
 
 // trackPollInterval is how often --wait re-queries the daemon. A package var so
@@ -339,6 +340,7 @@ func runTrack(cmd *cobra.Command, args []string) error {
 				prefix:         prefix,
 				alreadyTracked: already,
 			})
+			emitPrimaryBranchWarning(w, absPath)
 			return nil
 		}
 		var configErr *trackConfigPersistenceError
@@ -615,6 +617,35 @@ func notifyDaemonTrack(absPath, name string, deadline time.Time) error {
 		return fmt.Errorf("track rejected: %s %s", resp.ErrorCode, resp.ErrorMsg)
 	}
 	return nil
+}
+
+// trackedFamilyOverview reads the tracked checkout's family from the daemon,
+// the same listing `gortex repos families --family <path>` renders.
+func trackedFamilyOverview(absPath string) (json.RawMessage, error) {
+	return checkoutsDaemonTool(absPath, "list_checkouts", map[string]any{"family": absPath})
+}
+
+// emitPrimaryBranchWarning tells the user, after a track, that the family's
+// primary is not on its default branch. A track never moves an existing
+// primary, so tracking the default-branch checkout after a feature branch
+// leaves the feature branch as the base every automatic worktree composes
+// over; the warning names the set-primary command that moves it. A family the
+// daemon cannot describe right now is skipped: the warning is advice, and
+// the track itself has already succeeded.
+func emitPrimaryBranchWarning(w io.Writer, absPath string) {
+	raw, err := trackFamilyOverviewFn(absPath)
+	if err != nil {
+		return
+	}
+	var payload familiesPayload
+	if json.Unmarshal(raw, &payload) != nil {
+		return
+	}
+	for _, family := range payload.Families {
+		if warning := primaryBranchWarning(family); warning != "" {
+			fmt.Fprintf(w, "[gortex] warning: %s\n", warning)
+		}
+	}
 }
 
 func emitTrackBanner(w io.Writer, absPath string, daemonUp bool) {

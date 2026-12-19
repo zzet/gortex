@@ -47,6 +47,15 @@ type FamilyOverview struct {
 	// empty when the family has none.
 	PrimaryGraphID    string `json:"primary_graph_id,omitempty"`
 	PrimaryRepoPrefix string `json:"primary_repo_prefix,omitempty"`
+	// DefaultBranch is the family's default branch ("main"): the bare
+	// repository's HEAD, else origin/HEAD. PrimaryBranch is the branch the
+	// primary corpus's own checkout has checked out. PrimaryOffDefaultBranch
+	// reports a primary on another branch, so every automatic checkout
+	// composes over that branch's corpus; `gortex repos set-primary` moves it.
+	// All three are empty when the family has no primary or no known default.
+	DefaultBranch           string `json:"default_branch,omitempty"`
+	PrimaryBranch           string `json:"primary_branch,omitempty"`
+	PrimaryOffDefaultBranch bool   `json:"primary_off_default_branch,omitempty"`
 
 	Graphs    []GraphOverview    `json:"graphs,omitempty"`
 	Checkouts []CheckoutOverview `json:"checkouts,omitempty"`
@@ -314,12 +323,14 @@ func (l *CheckoutLifecycle) populateFamilyGraphs(
 		return out, nil, err
 	}
 	ownedBy := make(map[string]string, len(graphs))
+	primaryOwner := ""
 	for _, dedicated := range graphs {
 		if dedicated.OwnerCheckoutID != "" {
 			ownedBy[dedicated.OwnerCheckoutID] = dedicated.GraphID
 		}
 		if dedicated.IsPrimaryBase {
 			out.PrimaryGraphID, out.PrimaryRepoPrefix = dedicated.GraphID, dedicated.RepoPrefix
+			primaryOwner = dedicated.OwnerCheckoutID
 		}
 		out.Graphs = append(out.Graphs, GraphOverview{
 			GraphID:            dedicated.GraphID,
@@ -341,6 +352,9 @@ func (l *CheckoutLifecycle) populateFamilyGraphs(
 		for _, view := range views {
 			out.RefViews = append(out.RefViews, refViewOverview(view))
 		}
+	}
+	if err := l.describePrimaryBranch(ctx, family, primaryOwner, &out); err != nil {
+		return out, nil, err
 	}
 	return out, ownedBy, nil
 }
