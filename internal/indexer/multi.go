@@ -4805,6 +4805,7 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		// records, its first_index re-track record is what selects this route;
 		// a replacement record, a stopped recovery, a failed census and a
 		// forced re-track keep the routes below.
+		var coldResolution *resolutionCompletion
 		coldRecovery := interrupted && !forceFull && censusErr == nil && !marker.fullRetrack && !marker.exhausted &&
 			(marker.resumeFirstIndex || idx.repoWorkStoreFor(idx.graph) == nil)
 		if coldRecovery {
@@ -4875,6 +4876,22 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			if churn == 0 {
 				nodes, edges := idx.repoNodeEdgeCount()
 				result = &IndexResult{FileCount: detected, NodeCount: nodes, EdgeCount: edges}
+				// The interrupted index fenced the resolution certificate and
+				// nothing here reparses, so no pass would certify it again: a
+				// clean restart would then re-check the whole tree. Refresh the
+				// inputs as a full index does; they certify after the recovery's
+				// resolve below.
+				scopeHasJSTS := false
+				for rel := range idx.FileMtimes() {
+					if closureJSTSPath(rel) {
+						scopeHasJSTS = true
+						break
+					}
+				}
+				var inputs *resolutionInputs
+				if inputs, err = idx.refreshResolutionInputsFor(absPath, scopeHasJSTS, ""); err == nil {
+					coldResolution = &resolutionCompletion{inputs: inputs, success: true, alwaysSuppressRefusal: true}
+				}
 			} else {
 				result, receipt, batch, err = idx.incrementalReindexPathsWithReceiptMode(absPath, append(changed, deleted...), incrementalPathMode{detectDeletions: true, forceExplicitFiles: true})
 			}
@@ -5029,6 +5046,14 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		if batch != nil {
 			batch.resolution.warm = batchMode.deferResolve && (result.StaleFileCount > 0 || result.DeletedFileCount > 0)
 			if err := idx.finishResolutionPass(batch.resolution); err != nil {
+				return err
+			}
+		}
+		if batch == nil && coldResolution != nil {
+			// A batch defers the recovery's resolve to its shared warmup, which
+			// certifies a pending warm pass; a direct recovery resolved above.
+			coldResolution.warm = batchMode.deferResolve
+			if err := idx.finishResolutionPass(*coldResolution); err != nil {
 				return err
 			}
 		}

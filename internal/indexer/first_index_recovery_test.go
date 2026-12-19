@@ -106,7 +106,7 @@ func TestFirstIndexRecoveryUnprovenProgressRetracks(t *testing.T) {
 // A cold first index that completed, directly or through a recovered batch,
 // leaves nothing outstanding: the next start is a census no-op.
 func TestFirstIndexColdCompletionCleanRestartIsNoop(t *testing.T) {
-	for _, mode := range []string{"direct", "recovered_batch"} {
+	for _, mode := range []string{"direct", "recovered_direct", "recovered_batch"} {
 		t.Run(mode, func(t *testing.T) {
 			var (
 				store *store_sqlite.Store
@@ -127,9 +127,9 @@ func TestFirstIndexColdCompletionCleanRestartIsNoop(t *testing.T) {
 				require.NoError(t, err)
 				require.False(t, result.ColdCompletionPending)
 				prior = store.LoadFileMtimes("repo")
-			case "recovered_batch":
+			case "recovered_direct", "recovered_batch":
 				store, _, root, prior = partialColdRecoveryFixture(t, false)
-				resumeColdRecoveryFixture(t, store, root, prior, false, true)
+				resumeColdRecoveryFixture(t, store, root, prior, false, mode == "recovered_batch")
 				prior = store.LoadFileMtimes("repo")
 			}
 			require.Empty(t, store.RepoWork("repo"), "a completed cold first index left work outstanding")
