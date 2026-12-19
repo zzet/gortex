@@ -168,21 +168,32 @@ func TestChangeFileDetectWorktreeDeadline(t *testing.T) {
 	require.True(t, call(filepath.Join(stack.repoRoot, "edit.go"), time.Second).IsError)
 	t.Run("caller-deadline-before-scoped-answer", func(t *testing.T) {
 		args := worktreeViewArgs()
+		args["operation"] = "detect"
+		args["target"] = map[string]any{"file": "repo/edit.go"}
+		args["options"] = map[string]any{"repo": "repo"}
+		args["output"] = map[string]any{"format": "json"}
 		res, err := stack.callWithView(t, stack.repoRoot, "change", args, func(ctx context.Context) (*mcp.CallToolResult, error) {
 			control := checkoutControlFromContext(ctx)
-			require.NotNil(t, control)
-			require.True(t, control.CheckoutScoped)
+			if control == nil || !control.CheckoutScoped {
+				return nil, fmt.Errorf("detect request did not enter the checkout control path")
+			}
 			answer := time.Now().Add(10 * time.Second)
 			req := makeReq("detect_changes", map[string]any{
 				"repo": "repo", "path": "repo/edit.go", "answer_deadline": answer.Format(time.RFC3339Nano),
 			})
 			target, err := stack.srv.resolveDetectTarget(ctx, req)
-			require.NoError(t, err)
-			require.Equal(t, "edit.go", target.file)
+			if err != nil {
+				return nil, err
+			}
+			if target.file != "edit.go" || target.root != root {
+				return nil, fmt.Errorf("detect target = %q in %q, want edit.go in %q", target.file, target.root, root)
+			}
 			ctx, cancel := context.WithDeadline(ctx, answer)
 			cancel()
 			_, answered := stack.srv.detectChangesByDeadline(ctx, req, target)
-			require.False(t, answered, "the answer timer must defer to the caller's deadline")
+			if answered {
+				return nil, fmt.Errorf("the answer timer must defer to the caller's deadline")
+			}
 			return stack.srv.handleDetectChanges(ctx, req)
 		})
 		require.NoError(t, err)
