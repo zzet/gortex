@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -7,17 +9,6 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
-
-// promptText concatenates the text content of a prompt result.
-func promptText(res *mcp.GetPromptResult) string {
-	var b strings.Builder
-	for _, m := range res.Messages {
-		if tc, ok := m.Content.(mcp.TextContent); ok {
-			b.WriteString(tc.Text)
-		}
-	}
-	return b.String()
-}
 
 // TestPrompts_EmptyArgs proves every prompts/get handler survives a
 // request with no `arguments` object (mcp-go leaves Params.Arguments

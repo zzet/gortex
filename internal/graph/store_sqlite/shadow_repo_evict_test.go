@@ -76,7 +76,7 @@ func TestShadowReplacementAdmitsForegroundWriter(t *testing.T) {
 					case <-releaseFirst:
 					case <-evictCtx.Done():
 					}
-				case shadowEvictBatchRows + 1:
+				case int64(shadowEvictBatchRows) + 1:
 					// A bounded delete has released the writer gate before
 					// this row. An unbounded delete still holds it: retain
 					// that hold until the foreground attempt has returned.

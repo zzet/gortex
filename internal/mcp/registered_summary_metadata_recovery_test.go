@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -310,13 +312,6 @@ func testRegisteredSummaryMetadataPoolDeadline(t *testing.T, scenario string) {
 	require.Empty(t, reply["edges"])
 	require.Empty(t, reply["dependents"])
 	require.NotContains(t, resultText(result), beforeID)
-	if scenario != "unchanged" {
-		require.Empty(t, reply["nodes"], "late recovery cannot borrow a moved selection")
-		return
-	}
-
-	quiet := snapshotRegisteredCall(t, s, caller, 4, "read", args)
-	require.Contains(t, resultText(quiet), ownID, "the acknowledged file must remain normally readable after recovery")
 	nodes, ok := reply["nodes"].([]any)
 	require.True(t, ok, "%v", reply)
 	ids := make([]string, 0, len(nodes))
@@ -327,6 +322,17 @@ func testRegisteredSummaryMetadataPoolDeadline(t *testing.T, scenario string) {
 		require.True(t, ok, "%v", node)
 		ids = append(ids, id)
 	}
+	if scenario != "unchanged" {
+		// Late recovery cannot borrow a moved selection. Only the last
+		// published rows answer, labelled with the deferred projection.
+		require.Equal(t, "external_write", freshness["file_reason"])
+		require.Contains(t, ids, ownID, "a deferred file keeps its last published definitions")
+		require.NotContains(t, resultText(result), "main.go::OtherCurrentSummary", "unindexed bytes do not answer")
+		return
+	}
+
+	quiet := snapshotRegisteredCall(t, s, caller, 4, "read", args)
+	require.Contains(t, resultText(quiet), ownID, "the acknowledged file must remain normally readable after recovery")
 	assert.Contains(t, ids, ownID,
 		"same-request checked own definition missing after real metadata and bundle waits ended; scopes=%d freshness=%v",
 		scopes, freshness)

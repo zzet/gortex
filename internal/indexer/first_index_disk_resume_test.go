@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -9,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
@@ -67,19 +68,6 @@ func TestFirstIndexDiskTargetKilledChild(t *testing.T) {
 	_, err = idx.IndexCtx(t.Context(), os.Getenv("GORTEX_TEST_COLD_ROOT"))
 	require.NoError(t, err)
 	t.Fatal("child reached end instead of kill barrier")
-}
-
-type diskBulkCountingExtractor struct {
-	parser.Extractor
-	mu    sync.Mutex
-	paths map[string]int
-}
-
-func (e *diskBulkCountingExtractor) Extract(path string, src []byte) (*parser.ExtractionResult, error) {
-	e.mu.Lock()
-	e.paths[path]++
-	e.mu.Unlock()
-	return e.Extractor.Extract(path, src)
 }
 
 func TestFirstIndexDiskTargetKilledResume(t *testing.T) {

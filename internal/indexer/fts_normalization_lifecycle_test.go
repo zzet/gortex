@@ -1,9 +1,10 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
 	"bytes"
 	"context"
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,11 +18,6 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/search"
 )
-
-var errFTSLifecycleWrite = errors.New("injected FTS replacement failure")
-var errFTSLifecycleReset = errors.New("injected FTS reset failure")
-var errFTSLifecycleBatch = errors.New("injected FTS batch failure")
-var errFTSLifecycleFinalize = errors.New("injected FTS finalization failure")
 
 type ftsLifecycleProbeStore struct {
 	*store_sqlite.Store

@@ -328,10 +328,10 @@ func A() {
 }
 `
 	cases := []struct {
-		fn    string
-		line  int
-		want  string
-		varN  string
+		fn   string
+		line int
+		want string
+		varN string
 	}{
 		{"F", 2, "BodyParser", "f"},
 		{"G", 6, "ShouldBindJSON", "g"},

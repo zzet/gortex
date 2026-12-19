@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 // Integration tests for preview_edit and simulate_chain. These hit the
@@ -6,9 +8,7 @@ package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,32 +18,6 @@ import (
 
 	"github.com/zzet/gortex/internal/daemon"
 )
-
-// buildSingleFileEdit constructs a WorkspaceEdit that replaces the
-// full body of `path` with `newContent`. The range spans (0,0) ..
-// (very-far-end), which lspPositionToByteOffset clamps to len(content).
-// Used by every test below so the WorkspaceEdit JSON is constructed
-// in one place.
-func buildSingleFileEdit(path, newContent string) string {
-	edit := map[string]any{
-		"documentChanges": []any{
-			map[string]any{
-				"textDocument": map[string]any{"uri": path, "version": 0},
-				"edits": []any{
-					map[string]any{
-						"range": map[string]any{
-							"start": map[string]any{"line": 0, "character": 0},
-							"end":   map[string]any{"line": 100000, "character": 0},
-						},
-						"newText": newContent,
-					},
-				},
-			},
-		},
-	}
-	b, _ := json.Marshal(edit)
-	return string(b)
-}
 
 // TestPreviewEdit_ToolRegistered confirms the tool wired up correctly
 // after NewServer + SetOverlayManager. Without registration every
@@ -123,12 +97,6 @@ func TestPreviewEdit_RenameSymbol(t *testing.T) {
 	require.Contains(t, body, "symbols_renamed", "rename surface must be present")
 	require.Contains(t, body, "encoder.go::Marshal", "renamed-to symbol must surface")
 	require.Contains(t, body, "encoder.go::Encode", "renamed-from symbol must surface")
-}
-
-// writeSeedFile is a thin os.WriteFile wrapper kept local to this
-// test file so the test imports don't grow.
-func writeSeedFile(path, content string) error {
-	return os.WriteFile(path, []byte(content), 0o644)
 }
 
 // TestPreviewEdit_RemoveSymbol simulates a true removal: Target() is

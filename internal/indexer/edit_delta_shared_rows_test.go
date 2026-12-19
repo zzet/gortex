@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -16,40 +18,6 @@ import (
 // several files emit (a shared string literal) must be served as the copy of
 // the smallest file that still emits it, and a builtin sentinel must exist
 // exactly while something refers to it — as in a whole index of the tree.
-
-const sharedRowsModule = "example.com/shared"
-
-func sharedRowsTree() map[string]string {
-	return map[string]string{
-		"go.mod": "module " + sharedRowsModule + "\n\ngo 1.22\n",
-		"a/a.go": `package a
-
-import "errors"
-
-func A() error {
-	return errors.New("boom")
-}
-
-func Size(xs []int) int {
-	return len(xs)
-}
-`,
-		"b/b.go": `package b
-
-import "errors"
-
-func B() error {
-	return errors.New("boom")
-}
-`,
-		"c/c.go": `package c
-
-func C() int {
-	return 3
-}
-`,
-	}
-}
 
 // sharedRowsStep is one working-tree edit of the shared-rows fixture.
 type sharedRowsStep struct {

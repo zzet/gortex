@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -6,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/savings"
@@ -92,18 +93,6 @@ func TestReadFamilyToolsRecordSavings(t *testing.T) {
 	require.NoError(t, lerr)
 	require.NotNil(t, ledger.PerRepo["myrepo"], "events must land in the lone repo's per-repo bucket, got %v", ledger.PerRepo)
 	require.Equal(t, calls(), ledger.PerRepo["myrepo"].CallsCounted)
-}
-
-// textOfResult extracts the first text content of a tool result.
-func textOfResult(t *testing.T, res *mcplib.CallToolResult) string {
-	t.Helper()
-	for _, c := range res.Content {
-		if tc, ok := c.(mcplib.TextContent); ok {
-			return tc.Text
-		}
-	}
-	t.Fatal("tool result has no text content")
-	return ""
 }
 
 // TestExportContextSavingsBookedUnderExportContext pins the per-tool

@@ -436,7 +436,7 @@ func antigravityPreToolUse(in antigravityInput, cwd string, port int, mode Mode)
 	// read advisory only denies under GORTEX_HOOK_FORCE_COMPRESS. PreToolUse
 	// has no soft-context channel, so advisory context is dropped.
 	if daemonUp {
-		if result := applyMode(input, isGortexTool, mode, enrich(input, port)); result.deny {
+		if result := mode.evaluateToolCall(input, isGortexTool, port); result.deny {
 			emitted = true
 			out = marshalAntigravity(antigravityDecisionResponse{
 				Decision: "deny",
@@ -471,7 +471,7 @@ func antigravityLocalizationTerminalDeny(input HookInput, started time.Time) (st
 		return "", false
 	}
 	marker, marked := localizationTerminalMarkerFor(terminalTurn.Identity)
-	if !marked {
+	if !marked || localizationContinuationRequested(input) {
 		return "", false
 	}
 

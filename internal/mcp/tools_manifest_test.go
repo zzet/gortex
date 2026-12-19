@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -24,14 +26,6 @@ func manifestEntries(t *testing.T, m map[string]any) (map[string]any, []map[stri
 		entries = append(entries, e)
 	}
 	return mani, entries
-}
-
-func keysOf(m map[string]any) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	return out
 }
 
 func TestSmartContext_GradedFidelity(t *testing.T) {

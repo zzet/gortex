@@ -24,6 +24,17 @@ func TestRegistryRecordsDeclaredSeries(t *testing.T) {
 	}
 }
 
+func TestViewMetricsRefViewDisplacementVocabulary(t *testing.T) {
+	r := New()
+	r.Count(RefViewDisplacementTotal, RefViewDisplaced)
+	r.Count(RefViewDisplacementTotal, RefViewHeldByReference)
+	got := r.Snapshot().Counters
+	if got["views_ref_view_displacement_total{outcome=displaced}"] != 1 ||
+		got["views_ref_view_displacement_total{outcome=held_by_reference}"] != 1 {
+		t.Fatalf("displacement outcomes must be distinct and not clamped: %v", got)
+	}
+}
+
 func TestRegistryDropsAnUndeclaredSeries(t *testing.T) {
 	r := New()
 	r.Count("views_not_a_series", "whatever")
@@ -121,6 +132,26 @@ func TestSnapshotFlatOmitsZeroSeries(t *testing.T) {
 	}
 	if flat[FamilyDiscoveryLagSeconds+"|count"] != 1 {
 		t.Fatalf("a zero-length observation is still an observation: %v", flat)
+	}
+}
+
+// TestRequestServedCountsEveryDeclaredViewKind records one request per view
+// kind. A kind missing from the vocabulary lands in the other bucket, which is
+// how a pending linked read would stop being visible as itself.
+func TestRequestServedCountsEveryDeclaredViewKind(t *testing.T) {
+	r := New()
+	kinds := []string{ViewBase, ViewWorktree, ViewRef, ViewWorktreePending}
+	for _, kind := range kinds {
+		r.Count(RequestServedTotal, kind)
+	}
+	got := r.Snapshot().Counters
+	if len(got) != len(kinds) {
+		t.Fatalf("%d kinds made %d series, want one each: %v", len(kinds), len(got), got)
+	}
+	for _, kind := range kinds {
+		if got[RequestServedTotal+"{kind="+kind+"}"] != 1 {
+			t.Errorf("kind %q was not counted as itself: %v", kind, got)
+		}
 	}
 }
 

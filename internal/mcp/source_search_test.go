@@ -1,8 +1,11 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,6 +20,111 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"go.uber.org/zap"
 )
+
+func TestSourceSearchCoverage(t *testing.T) {
+	srv, root := setupTestServer(t)
+	const query = "func Test|go:embed"
+	const target = "internal/citest/selection_test.go"
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "internal/citest"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "vendor"), 0o755))
+	for name, body := range map[string]string{
+		target:                  "package citest\nfunc TestPrivateSelection() {}\n",
+		"internal/citest/a.go":  "package citest\n//go:embed one\n//go:embed two\n",
+		"internal/citest/b.go":  "package citest\nfunc TestVisibleSelection() {}\n",
+		"internal/citest/no.go": "package citest\nfunc Selection() {}\n",
+		"vendor/hidden.go":      "package dep\nfunc TestPrivateSelection() {}\n",
+		"binary.go":             "a\x00b\x01func TestBinary",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(body), 0o644))
+	}
+	srv.indexer.SetExcludePatterns([]string{"**/*_test.go", "vendor/"})
+	ctx := withRequestView(t.Context(), &requestView{sourceScope: "text", viewRoot: root})
+	for _, tc := range []struct {
+		path, coverage string
+		limit, count   int
+		scanned        int
+		verified       bool
+	}{
+		{target, "excluded_by_policy", 10, 0, 0, false},
+		{"vendor", "excluded_by_policy", 10, 0, 0, false},
+		{"internal/citest/absent_test.go", "excluded_by_policy", 10, 0, 0, false},
+		{"internal/citest/absent.go", "no_eligible_files", 10, 0, 0, false},
+		{target + ",missing", "no_eligible_files", 10, 0, 0, false},
+		{"binary.go", "no_eligible_files", 10, 0, 0, true},
+		{"internal/citest/no.go", "complete", 10, 0, 1, true},
+		{"internal/citest", "limit_reached", 1, 1, 1, true},
+		{"internal/citest", "complete", 10, 3, 3, true},
+	} {
+		t.Run(tc.path+"/"+tc.coverage, func(t *testing.T) {
+			args := map[string]any{"query": query, "regexp": true, "path": tc.path, "limit": tc.limit, "format": "json"}
+			res, err := srv.handleSearchText(ctx, makeReq("search_text", args))
+			require.NoError(t, err)
+			require.False(t, res.IsError, viewResultText(t, res))
+			got := resultJSON(t, res)
+			require.Equal(t, float64(tc.count), got["count"])
+			evidence := got["source_evidence"].(map[string]any)
+			require.Equal(t, tc.verified, evidence["verified"])
+			require.Equal(t, tc.coverage, evidence["coverage"])
+			require.Equal(t, tc.coverage == "complete", evidence["corpus_complete"])
+			require.Equal(t, float64(tc.scanned), evidence["files_scanned"])
+			require.NotContains(t, viewResultText(t, res), "TestPrivateSelection")
+			if tc.coverage == "limit_reached" {
+				require.Equal(t, true, got["_truncated_by_limit"])
+				require.Equal(t, false, got["count_is_exact"])
+			}
+
+			args["format"] = "text"
+			res, err = srv.handleSearchText(ctx, makeReq("search_text", args))
+			require.NoError(t, err)
+			require.False(t, res.IsError, viewResultText(t, res))
+			text := viewResultText(t, res)
+			require.Contains(t, text, "coverage="+tc.coverage)
+			require.Contains(t, text, fmt.Sprintf("corpus_complete=%t files_scanned=%d", tc.coverage == "complete", tc.scanned))
+			require.NotContains(t, text, "TestPrivateSelection")
+		})
+	}
+}
+
+func TestSourceSearchEmptyPythonPackage(t *testing.T) {
+	srv, root := setupTestServer(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "pkg/sub"), 0o755))
+	for _, path := range []string{"pkg/__init__.py", "pkg/sub/__init__.py"} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, path), nil, 0o644))
+	}
+	ctx := withRequestView(t.Context(), &requestView{sourceScope: "text", viewRoot: root})
+	res, err := srv.handleSearchText(ctx, makeReq("search_text", map[string]any{"path": "pkg", "query": "^$", "regexp": true}))
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	text := resultJSON(t, res)
+	require.Empty(t, text["matches"], "zero bytes do not form a blank line")
+
+	ctx = withRequestView(t.Context(), &requestView{sourceScope: "declarations", viewRoot: root})
+	res, err = srv.handleSearchSymbols(ctx, makeReq("search_symbols", map[string]any{"path": "pkg", "query": "MissingName"}))
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	symbols := resultJSON(t, res)
+	require.Empty(t, symbols["results"])
+	for _, answer := range []map[string]any{text, symbols} {
+		evidence := answer["source_evidence"].(map[string]any)
+		require.Equal(t, float64(2), evidence["files_scanned"])
+		require.Equal(t, "complete", evidence["coverage"])
+		require.Equal(t, true, evidence["corpus_complete"])
+	}
+}
+
+func TestSourceSearchTombstoneIsNotNegativeEvidence(t *testing.T) {
+	srv, root := setupTestServer(t)
+	ctx := withRequestView(t.Context(), &requestView{sourceScope: "text", viewRoot: root})
+	ctx = withOverlayRequestSnapshot(ctx, &overlayRequestSnapshot{canonical: true, files: []daemon.OverlayFile{
+		{Path: filepath.Join(root, "main.go"), Deleted: true},
+	}})
+	res, err := srv.handleSearchText(ctx, makeReq("search_text", map[string]any{"path": "main.go", "query": "helper"}))
+	require.NoError(t, err)
+	require.Empty(t, searchTextMatchPaths(t, res))
+	evidence := resultJSON(t, res)["source_evidence"].(map[string]any)
+	require.Equal(t, "no_eligible_files", evidence["coverage"])
+	require.Equal(t, false, evidence["corpus_complete"])
+}
 
 func TestSourceSearchPendingScopePrecedesLimit(t *testing.T) {
 	stack := newViewStack(t)
@@ -50,10 +158,10 @@ func TestSourceSearchUTF16UsesDecodedTextAndRawEvidence(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(root, "binary.go"), append([]byte{'a', 0, 'b', 1}, []byte("encodingneedle")...), 0644))
 	view := &requestView{sourceScope: "text", viewRoot: root}
 	ctx := withRequestView(t.Context(), view)
-	files, err := srv.sourceSearchSnapshot(ctx, view, nil, ResolvedScope{})
+	corpus, err := srv.sourceSearchSnapshot(ctx, view, nil, ResolvedScope{})
 	require.NoError(t, err)
 	var captured []byte
-	for _, file := range files {
+	for _, file := range corpus.files {
 		if file.path == "current.go" {
 			captured = file.content
 		}
@@ -219,4 +327,10 @@ func TestSourceSearchWorktreeKeepsRepoEntryExclude(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, res.IsError, viewResultText(t, res))
 	require.Equal(t, []string{"repo/selected/public.go"}, searchTextMatchPaths(t, res))
+	res, err = stack.callHandler(t, stack.worktreeRoot, "search_text", freshArgs(map[string]any{"query": "excludedneedle", "path": "repo/selected/secrets/key.go", requireExactArgName: true}, time.Second), stack.srv.handleSearchText)
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	require.Empty(t, searchTextMatchPaths(t, res))
+	require.Equal(t, "excluded_by_policy", resultJSON(t, res)["source_evidence"].(map[string]any)["coverage"])
+	require.Equal(t, "pending", resultFreshness(t, res)["graph_freshness"])
 }

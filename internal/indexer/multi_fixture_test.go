@@ -287,6 +287,9 @@ func (mi *MultiIndexer) indexFixtureRepos(repos []config.RepoEntry) (map[string]
 				var grants map[string]slugPair
 				if mi.configMgr != nil {
 					grants = mi.assignSlugs(nil, fixtureRoots, false)
+					for prefix, grant := range grants {
+						mi.seedWarmContractWorkspace(prefix, grant.contractWorkspace())
+					}
 				}
 				for _, rr := range resolved {
 					wg.Add(1)
@@ -295,13 +298,10 @@ func (mi *MultiIndexer) indexFixtureRepos(repos []config.RepoEntry) (map[string]
 
 						idx := mi.newPerRepoIndexerGuardedWithMode(r.cfg.Index, batchMode)
 						idx.SetRepoPrefix(r.prefix)
-						entryCopy := r.entry
 						if g, ok := grants[r.prefix]; ok {
-							idx.SetWorkspaceID(g.ws)
-							idx.SetProjectID(g.proj)
+							idx.applyRepoSlugGrant(g)
 						} else {
-							idx.SetWorkspaceID(resolveWorkspaceID(&entryCopy, r.cfg, r.prefix))
-							idx.SetProjectID(resolveProjectID(&entryCopy, r.cfg, r.prefix))
+							mi.applyRepoSlugGrants(idx, &r.entry, r.cfg, r.prefix, r.absPath)
 						}
 						idx.SetTrackedRepoModules(trackedModules)
 						// Defer the per-repo cross-cutting passes (ResolveAll,
@@ -373,6 +373,7 @@ func (mi *MultiIndexer) indexFixtureRepos(repos []config.RepoEntry) (map[string]
 					}
 					mi.repos[rr.prefix] = rr.meta
 					mi.indexers[rr.prefix] = rr.idx
+					mi.setLiveContractWorkspace(rr.prefix, rr.idx.contractWorkspace)
 				}
 				mi.mu.Unlock()
 				for _, old := range oldIndexers {

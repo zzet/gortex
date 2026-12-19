@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -48,7 +50,7 @@ func TestServedEditSelectsZeroDebounceAdmission(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "edited.go")
 			var outcome mutationReindexOutcome
 			if batch {
-				outcome = s.beginBatchGraphRefresh(t.Context(), path, batchTransactionReceipt{})
+				outcome = s.admitBatchGraphRefresh(t.Context(), path, batchTransactionReceipt{})
 			} else {
 				outcome = s.mutationReindexState(t.Context(), path)
 			}

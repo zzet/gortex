@@ -665,6 +665,11 @@ func TestContractFreshnessReportValidation(t *testing.T) {
 		"plan altered":        func(r *Report) { r.Workload.ContractFreshness.ReadIntervalMS = 50 },
 		"report missing":      func(r *Report) { r.Phases[0].ContractFreshness = nil },
 		"outcomes miscounted": func(r *Report) { r.Phases[0].ContractFreshness.Outcomes["fresh"] = 2 },
+		"stale observation": func(r *Report) {
+			r.Phases[0].ContractFreshness.Observations[0].Outcome = "never_fresh"
+		},
+		"after-ack count": func(r *Report) { r.Phases[0].ContractFreshness.FreshAfterAck.Count++ },
+		"read count":      func(r *Report) { r.Phases[0].ContractFreshness.FreshRead.Count++ },
 		"complete while stale": func(r *Report) {
 			r.Phases[0].ContractFreshness.Observations[0].Outcome = "never_fresh"
 			r.Phases[0].ContractFreshness.finish()
@@ -677,8 +682,28 @@ func TestContractFreshnessReportValidation(t *testing.T) {
 		}
 		data, _ := json.Marshal(broken)
 		if err := validateReport(data, broken); err == nil {
-			t.Fatalf("%s accepted", name)
+			t.Errorf("%s accepted", name)
 		}
+	}
+}
+
+func TestContractFreshnessPartialOutcomes(t *testing.T) {
+	r := sampleContractFreshnessReport(t, 40)
+	plan := newContractFreshnessPlan(2)
+	r.Complete, r.Workload.ContractFreshness = false, &plan
+	witness := r.Phases[0].ContractFreshness
+	witness.Observations = append(witness.Observations, ContractFreshnessObservation{
+		Identity: plan.witness(1).Identity, Symbol: plan.witness(1).Symbol, Outcome: "never_fresh", AcknowledgedMS: measured(3, "ms"),
+	})
+	witness.finish()
+	// Both edits were acknowledged. Only one read back fresh. Zero counts may be omitted.
+	witness.Outcomes = map[string]int{"fresh": 1, "never_fresh": 1}
+	if err := validateContractFreshnessReport(r); err != nil {
+		t.Fatal(err)
+	}
+	witness.Observations[1].Outcome = "phase_censored"
+	if err := validateContractFreshnessReport(r); err == nil {
+		t.Fatal("mismatched non-fresh outcome accepted")
 	}
 }
 

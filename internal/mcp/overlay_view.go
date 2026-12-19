@@ -759,6 +759,12 @@ func (s *Server) pickIndexerForPath(absPath string) *indexer.Indexer {
 // function calls, method calls in the same file, intra-package
 // references.
 func (s *Server) constructOverlayLayer(ctx context.Context, files []daemon.OverlayFile) (*graph.OverlayLayer, []string, error) {
+	return s.constructOverlayLayerWithInventory(ctx, files, nil)
+}
+
+// A simulation needs the same pre-edit identities as the removal markers,
+// not a second file read that could disagree with the staged snapshot.
+func (s *Server) constructOverlayLayerWithInventory(ctx context.Context, files []daemon.OverlayFile, before map[string]*graph.Node) (*graph.OverlayLayer, []string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -942,6 +948,11 @@ func (s *Server) constructOverlayLayer(ctx context.Context, files []daemon.Overl
 		if index&15 == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, nil, err
+			}
+		}
+		if before != nil {
+			for _, node := range file.baseNodes {
+				before[node.ID] = node
 			}
 		}
 		if file.deleted {
@@ -1514,6 +1525,20 @@ func (s *Server) overlayCacheInvalidate(sessID string) {
 		return
 	}
 	s.overlayLayerCache.Delete(sessID)
+}
+
+// overlayCacheInvalidatePrefix drops every memoised overlay layer whose
+// store key starts with prefix — the cohorts a released session owned.
+func (s *Server) overlayCacheInvalidatePrefix(prefix string) {
+	if s == nil || prefix == "" {
+		return
+	}
+	s.overlayLayerCache.Range(func(k, _ any) bool {
+		if key, ok := k.(string); ok && strings.HasPrefix(key, prefix) {
+			s.overlayLayerCache.Delete(k)
+		}
+		return true
+	})
 }
 
 // Compile-time sanity: a sync.Mutex usage placeholder so future

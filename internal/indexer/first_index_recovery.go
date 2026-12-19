@@ -220,7 +220,7 @@ func (idx *Indexer) publishColdCompletion(ctx context.Context) error {
 	}
 
 	nodes, edges := idx.repoNodeEdgeCount()
-	if err := idx.persistRepoIndexStateChecked(nil, idx.rootPath, idx.coldCompletionWorkspaceFP, nodes, edges); err != nil {
+	if err := idx.publishColdCompletionIndexState(ctx, nodes, edges); err != nil {
 		return err
 	}
 	idx.coldCompletionPending.Store(false)

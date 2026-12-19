@@ -3,10 +3,12 @@ package mcp
 import (
 	"context"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/reach"
 )
 
 // analysisMembershipsForNodes reuses current full views, but never hydrates them.
@@ -77,21 +79,193 @@ func (s *Server) analysisMembershipsForNodes(ctx context.Context, nodeIDs []stri
 	return communities, processes, nil
 }
 
-// Keep the legacy traversal's three-second budget, inside the request lifetime.
+const (
+	// defaultDiffImpactBudget caps total impact-walk time for one diff-based
+	// review or detect call so per-file walks cannot multiply past one budget.
+	defaultDiffImpactBudget = 3 * time.Second
+	// diffImpactSerializeReserve leaves headroom before a caller's request
+	// deadline so callers, memberships, and response serialization finish
+	// before the outer MCP tool deadline expires.
+	diffImpactSerializeReserve = 500 * time.Millisecond
+	// riskUnknown labels unscored symbols, files and changesets, never LOW.
+	riskUnknown = "UNKNOWN"
+)
+
+// diffImpactBudgetCap returns the per-call cap for shared impact walks,
+// falling back to defaultDiffImpactBudget in production.
+func (s *Server) diffImpactBudgetCap() time.Duration {
+	if s != nil && s.diffImpactBudget > 0 {
+		return s.diffImpactBudget
+	}
+	return defaultDiffImpactBudget
+}
+
+// diffImpactPhaseBudget derives one shared impact-walk budget from the request
+// deadline minus a serialization reserve, capped at maxBudget. When ctx has no
+// deadline, maxBudget is returned unchanged.
+func diffImpactPhaseBudget(ctx context.Context, maxBudget time.Duration) time.Duration {
+	if maxBudget <= 0 {
+		return 0
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return maxBudget
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return 0
+	}
+	reserve := min(diffImpactSerializeReserve, remaining/4)
+	budget := remaining - reserve
+	if budget <= 0 {
+		return 0
+	}
+	return min(budget, maxBudget)
+}
+
+// withDiffImpactBudget derives one deadline-bounded context shared across all
+// impact walks in a single tool call, capped at maxBudget.
+func withDiffImpactBudget(ctx context.Context, maxBudget time.Duration) (context.Context, context.CancelFunc) {
+	budget := diffImpactPhaseBudget(ctx, maxBudget)
+	if budget <= 0 {
+		walkCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		return walkCtx, cancel
+	}
+	return context.WithTimeout(ctx, budget)
+}
+
+// reviewSymbolIDs projects the deduplicated diff without losing inventory
+// needed by guards, contracts and the security scanner.
+func reviewSymbolIDs(changed []analysis.ChangedSymbol) (all, structural []string) {
+	for _, cs := range changed {
+		if cs.ID == "" {
+			continue
+		}
+		all = append(all, cs.ID)
+		if !reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
+			structural = append(structural, cs.ID)
+		}
+	}
+	return all, structural
+}
+
+// File walks can encounter different limits in the same request. Keep all
+// observed reasons, independent of file order and response pagination.
+type diffImpactIssues uint8
+
+const (
+	diffImpactDispatch diffImpactIssues = 1 << iota
+	diffImpactUnverifiedParameterType
+	diffImpactTruncated
+	diffImpactBudgetHit
+	diffImpactSkipped
+	diffImpactBindingsOnly
+)
+
+// A walk can have informational evidence alongside blocking issues. An unstarted
+// walk has no observed count and is handled separately by the budget gate.
+func impactResultIssues(imp *analysis.ImpactResult) diffImpactIssues {
+	var issues diffImpactIssues
+	if graph.LowerBoundCaveat(imp.Boundaries) {
+		issues |= diffImpactDispatch
+	}
+	if imp.UnverifiedParameterType {
+		issues |= diffImpactUnverifiedParameterType
+	}
+	if imp.Truncated {
+		issues |= diffImpactTruncated
+	}
+	return issues
+}
+
+func (issues diffImpactIssues) incomplete() bool {
+	return issues&^diffImpactUnverifiedParameterType != 0
+}
+
+func (issues diffImpactIssues) lowerBound() bool {
+	return issues&(diffImpactDispatch|diffImpactTruncated|diffImpactBudgetHit) != 0
+}
+
+// Truncation belongs to the enclosing response: in diff_context it describes
+// the page, not the impact walk.
+func (issues diffImpactIssues) applyLowerBound(payload map[string]any) {
+	if issues.lowerBound() {
+		payload["lower_bound"] = true
+	}
+	if issues&diffImpactUnverifiedParameterType != 0 {
+		payload["unverified_parameter_type"] = true
+	}
+	if issues&diffImpactDispatch != 0 {
+		payload["unresolved_dispatch"] = true
+	}
+}
+
+func (issues diffImpactIssues) note() string {
+	if issues.incomplete() {
+		return "incomplete: " + issues.detail()
+	}
+	return issues.detail()
+}
+
+func (issues diffImpactIssues) detail() string {
+	if issues.lowerBound() {
+		return "lower bound; " + issues.reasons()
+	}
+	return issues.reasons()
+}
+
+func (issues diffImpactIssues) reasons() string {
+	var reasons []string
+	if issues&diffImpactDispatch != 0 {
+		reasons = append(reasons, "unresolved dispatch may add callers")
+	}
+	if issues&diffImpactUnverifiedParameterType != 0 {
+		reasons = append(reasons, "unverified_parameter_type: signature evidence only; callers not followed")
+	}
+	if issues&diffImpactTruncated != 0 {
+		reasons = append(reasons, "impact walk truncated")
+	}
+	if issues&(diffImpactBudgetHit|diffImpactSkipped) != 0 {
+		reasons = append(reasons, "impact budget exhausted")
+	}
+	if issues&diffImpactBindingsOnly != 0 {
+		reasons = append(reasons, "locals and parameters are not scored")
+	}
+	if issues&(diffImpactSkipped|diffImpactBindingsOnly) != 0 {
+		reasons = append(reasons, "unscored risks marked UNKNOWN")
+	}
+	return strings.Join(reasons, "; ")
+}
+
+// diffImpactWithinBudget returns nil only for an unstarted walk. A started
+// walk retains its observed risk and counts even when they are a lower bound.
+func diffImpactWithinBudget(walkCtx context.Context, reader graph.Reader, ids []string, communities *analysis.CommunityResult, processes *analysis.ProcessResult) (*analysis.ImpactResult, diffImpactIssues) {
+	if len(ids) == 0 {
+		return nil, diffImpactBindingsOnly
+	}
+	if walkCtx.Err() != nil {
+		return nil, diffImpactSkipped
+	}
+	imp := analysis.AnalyzeImpactContext(walkCtx, reader, ids, communities, processes)
+	issues := impactResultIssues(imp)
+	if walkCtx.Err() != nil {
+		issues |= diffImpactBudgetHit
+	}
+	return imp, issues
+}
+
+// Keep the legacy traversal's three-second cap, derived from the request
+// deadline minus a serialization reserve.
 func diffImpactContext(ctx context.Context, reader graph.Reader, ids []string, communities *analysis.CommunityResult, processes *analysis.ProcessResult) *analysis.ImpactResult {
-	walkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	walkCtx, cancel := withDiffImpactBudget(ctx, defaultDiffImpactBudget)
 	defer cancel()
 	return analysis.AnalyzeImpactContext(walkCtx, reader, ids, communities, processes)
 }
 
 func (s *Server) analyzeDiffImpact(ctx context.Context, symbolIDs []string) (*analysis.ImpactResult, error) {
 	result := diffImpactContext(ctx, s.readerFor(ctx), symbolIDs, nil, nil)
-	ids := append([]string(nil), symbolIDs...)
-	for depth := 1; depth <= 3; depth++ {
-		for _, entry := range result.ByDepth[depth] {
-			ids = append(ids, entry.ID)
-		}
-	}
+	ids := impactMembershipIDs(symbolIDs, result)
 	communities, processes, err := s.analysisMembershipsForNodes(ctx, ids)
 	if err != nil {
 		return nil, err

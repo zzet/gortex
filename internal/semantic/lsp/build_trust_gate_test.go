@@ -180,7 +180,11 @@ func spawnSpec(t *testing.T, spec, root string) error {
 	p.spec = SpecByName(spec)
 	c, err := p.dialOrSpawn(root)
 	if c != nil {
-		_ = c.Shutdown() // the stand-in child is not a real server; only the start matters
+		// dialOrSpawn returns before the re-exec'd child finishes startup, so on
+		// a loaded runner Shutdown's 500ms handshake budget can expire before
+		// the child reads stdin; Shutdown still closes stdin and reaps it.
+		_ = c.Shutdown()
+		require.NotNil(t, c.transport.(*SpawnTransport).cmd.ProcessState, "spawned helper must be reaped")
 	}
 	return err
 }
@@ -190,24 +194,28 @@ func spawnSpec(t *testing.T, spec, root string) error {
 // turns it on — globally or for the project, in the user config, or through
 // the environment. Trust for another project does not count.
 func TestBuildRunningServersOffByDefault(t *testing.T) {
-	useHelper(t, helperCat, 0)
-	repos := map[string]map[string]string{
-		"sourcekit-lsp":           {"Package.swift": testManifest, "Sources/App/a.swift": testSource},
-		"kotlin-language-server":  {"settings.gradle.kts": "rootProject.name = \"app\"\n", "src/main/kotlin/A.kt": "fun a() = 1\n"},
-		"omnisharp":               {"App.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\" />\n", "A.cs": "class A {}\n"},
-		"ruby-lsp":                {"Gemfile": "source \"https://rubygems.org\"\n", "a.rb": "1\n"},
-		"zls":                     {"build.zig": "pub fn build() void {}\n", "a.zig": "const a = 1;\n"},
-		"ocamllsp":                {"dune-project": "(lang dune 3.0)\n", "a.ml": "let a = 1\n"},
-		"lua-language-server":     {"a.lua": "local a = 1\n"},
-		"haskell-language-server": {"a.hs": "main = pure ()\n"},
-		"elixir-ls":               {"mix.exs": "defmodule App.MixProject do\nend\n", "lib/app.ex": "defmodule App do\nend\n"},
-		"pyrefly":                 {"a.py": "a = 1\n"},
+	useHelper(t, helperLSPGraceful, 0)
+	other := gitRepo(t, map[string]string{"README.md": "x\n"})
+	repos := []struct {
+		name  string
+		files map[string]string
+	}{
+		{"sourcekit-lsp", map[string]string{"Package.swift": testManifest, "Sources/App/a.swift": testSource}},
+		{"kotlin-language-server", map[string]string{"settings.gradle.kts": "rootProject.name = \"app\"\n", "src/main/kotlin/A.kt": "fun a() = 1\n"}},
+		{"omnisharp", map[string]string{"App.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\" />\n", "A.cs": "class A {}\n"}},
+		{"ruby-lsp", map[string]string{"Gemfile": "source \"https://rubygems.org\"\n", "a.rb": "1\n"}},
+		{"zls", map[string]string{"build.zig": "pub fn build() void {}\n", "a.zig": "const a = 1;\n"}},
+		{"ocamllsp", map[string]string{"dune-project": "(lang dune 3.0)\n", "a.ml": "let a = 1\n"}},
+		{"lua-language-server", map[string]string{"a.lua": "local a = 1\n"}},
+		{"haskell-language-server", map[string]string{"a.hs": "main = pure ()\n"}},
+		{"elixir-ls", map[string]string{"mix.exs": "defmodule App.MixProject do\nend\n", "lib/app.ex": "defmodule App do\nend\n"}},
+		{"pyrefly", map[string]string{"a.py": "a = 1\n"}},
 	}
-	for name, files := range repos {
+	for _, tc := range repos {
+		name, files := tc.name, tc.files
 		t.Run(name, func(t *testing.T) {
 			cfg := clearBuildTrustEnv(t)
 			root := gitRepo(t, files)
-			other := gitRepo(t, map[string]string{"README.md": "x\n"})
 
 			err := spawnSpec(t, name, root)
 			require.Error(t, err, "%s must be off by default", name)
@@ -235,7 +243,7 @@ func TestBuildRunningServersOffByDefault(t *testing.T) {
 // they are.
 func TestBuildTrustSpawnGateAfterOptIn(t *testing.T) {
 	clearBuildTrustEnv(t)
-	useHelper(t, helperCat, 0)
+	useHelper(t, helperLSPGraceful, 0)
 	t.Setenv(swiftTrustEnvName, "1")
 	t.Setenv(kotlinTrustEnvName, "1")
 
@@ -261,7 +269,7 @@ func TestBuildTrustSpawnGateAfterOptIn(t *testing.T) {
 // carrying a build trust block changes nothing; only the user config counts.
 func TestRepositoryConfigCannotTrustBuild(t *testing.T) {
 	clearBuildTrustEnv(t)
-	useHelper(t, helperCat, 0)
+	useHelper(t, helperLSPGraceful, 0)
 	root := gitRepo(t, map[string]string{
 		"Package.swift": testManifest, "Sources/App/a.swift": testSource,
 		".gortex.yaml": "lsp:\n  build_trust:\n    global: [all]\n",

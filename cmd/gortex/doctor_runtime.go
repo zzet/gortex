@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -59,10 +61,14 @@ type doctorAgentRuntime struct {
 // doctorAgentInstall is the shape both adapters' Inspect calls lower into, so
 // the renderer does not branch per agent.
 type doctorAgentInstall struct {
-	ConfigPath    string         `json:"config_path"`
-	ConfigPresent bool           `json:"config_present"`
-	MCPServer     bool           `json:"mcp_server"`
-	Hooks         map[string]int `json:"hooks"`
+	ConfigPath    string `json:"config_path"`
+	ConfigPresent bool   `json:"config_present"`
+	MCPServer     bool   `json:"mcp_server"`
+	// MCPStanza is whether the agent's gortex MCP entry is what this binary
+	// installs (current, stale, stale_command_missing, missing or foreign),
+	// for the agents whose entry doctor can check.
+	MCPStanza string         `json:"mcp_stanza,omitempty"`
+	Hooks     map[string]int `json:"hooks"`
 	// HookSources is the per-file breakdown behind Hooks. An agent that reads
 	// hooks from more than one file needs it: the merged count alone cannot
 	// say which file a hook came from, nor that two of them declare the same
@@ -158,12 +164,12 @@ func doctorAgentProbes(home string) []agentProbe {
 	return []agentProbe{
 		{agent: codex.Name, run: func(since time.Time, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
 			state := codex.Inspect(home)
-			return buildAgentRuntime(agentRuntimeInput{
+			report := buildAgentRuntime(agentRuntimeInput{
 				agent:      codex.Name,
 				hookEvents: codex.HookEvents,
 				install: doctorAgentInstall{
 					ConfigPath: state.ConfigPath, ConfigPresent: state.ConfigPresent,
-					MCPServer: state.MCPServer, Hooks: state.Hooks,
+					MCPServer: state.MCPServer, MCPStanza: state.MCPStanza, Hooks: state.Hooks,
 					HookSources: codexHookSources(state), HooksDisabled: state.HooksDisabled,
 					InstructionsPath: state.InstructionsPath, InstructionsWired: state.InstructionsWired,
 					ShadowedBy: state.ShadowedBy,
@@ -175,23 +181,47 @@ func doctorAgentProbes(home string) []agentProbe {
 				hooksDisabledRemedy: codex.HooksDisabledRemedy,
 				adoption:            doctor.ScanCodexSessions(doctor.CodexHome(), since, 10),
 			}, activity, now)
+			if finding, ok := codexMCPStanzaFinding(state.MCPStanza); ok {
+				report.Findings = append(report.Findings, finding)
+			}
+			return report
 		}},
 		{agent: hooks.AgentClaudeCode, run: func(since time.Time, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
 			state := claudecode.Inspect(home)
-			return buildAgentRuntime(agentRuntimeInput{
+			root, _ := os.Getwd()
+			plugin, duplicates := claudecode.PluginDuplicates(home, root)
+			if plugin != "" {
+				// `gortex install` leaves the hooks to an enabled plugin, so
+				// the plugin's hooks are the configured ones.
+				for _, event := range claudecode.HookEvents {
+					state.Hooks[event]++
+				}
+			}
+			var stopDiagnosticsEnv *string
+			if value, ok := claudecode.UserSettingsEnv(home, hooks.StopDiagnosticsEnvVar); ok {
+				stopDiagnosticsEnv = &value
+			}
+			report := buildAgentRuntime(agentRuntimeInput{
 				agent:      hooks.AgentClaudeCode,
 				hookEvents: claudecode.HookEvents,
 				install: doctorAgentInstall{
 					ConfigPath: state.ConfigPath, ConfigPresent: state.ConfigPresent,
 					MCPServer: state.MCPServer, Hooks: state.Hooks,
+					HookSources:      claudeHookSources(home),
 					InstructionsPath: state.InstructionsPath, InstructionsWired: state.InstructionsWired,
 				},
 				// Deny-posture installs never expect PostToolUse context
 				// injections (its matcher only watches Gortex tools); the
 				// flag keeps Diagnose from warning on that steady state.
-				postToolUseDeny: state.PostToolUseDenyPosture,
-				adoption:        doctor.ScanClaudeSessions(doctor.ClaudeHome(), since, 10),
+				postToolUseDeny:    state.PostToolUseDenyPosture,
+				stopDiagnosticsEnv: stopDiagnosticsEnv,
+				stopScopeSources:   claudeStopScopeSources(home),
+				adoption:           doctor.ScanClaudeSessions(doctor.ClaudeHome(), since, 10),
 			}, activity, now)
+			if finding, ok := claudePluginFinding(plugin, duplicates, claudecode.PluginDuplicatesRemedy(home, root, plugin, duplicates)); ok {
+				report.Findings = append(report.Findings, finding)
+			}
+			return report
 		}},
 		{agent: copilotcli.Name, run: func(since time.Time, activity hooks.EffectivenessSummary, now time.Time) doctorAgentRuntime {
 			state := copilotcli.Inspect(home)
@@ -282,6 +312,51 @@ func doctorAgentProbes(home string) []agentProbe {
 	}
 }
 
+// codexMCPStanzaFinding turns a Codex MCP entry that is not what this binary
+// installs into a finding. A missing entry is already reported by the
+// "mcp server registered" line.
+func codexMCPStanzaFinding(stanza string) (doctor.Finding, bool) {
+	switch stanza {
+	case codex.MCPStanzaStale:
+		return doctor.Finding{
+			Severity: doctor.SeverityWarn,
+			Summary:  "the gortex entry in ~/.codex/config.toml differs from what this binary installs",
+			Remedy:   codex.MCPStanzaRemedy,
+		}, true
+	case codex.MCPStanzaStaleCommandMissing:
+		return doctor.Finding{
+			Severity: doctor.SeverityBlocker,
+			Summary:  "the gortex entry in ~/.codex/config.toml runs a command that no longer exists, so Codex cannot start the server",
+			Remedy:   codex.MCPStanzaRemedy,
+		}, true
+	case codex.MCPStanzaForeign:
+		return doctor.Finding{
+			Severity: doctor.SeverityInfo,
+			Summary:  "the gortex entry in ~/.codex/config.toml was not written by Gortex; it is left as it is",
+		}, true
+	}
+	return doctor.Finding{}, false
+}
+
+// claudePluginFinding reports Gortex registered with Claude Code twice: by
+// the gortex plugin and, in the duplicates, by `gortex install` or
+// `gortex init` (#962).
+func claudePluginFinding(plugin string, duplicates []string, remedy string) (doctor.Finding, bool) {
+	if len(duplicates) == 0 {
+		return doctor.Finding{}, false
+	}
+	paths := make([]string, len(duplicates))
+	for i, p := range duplicates {
+		paths[i] = doctorPath(p)
+	}
+	return doctor.Finding{
+		Severity: doctor.SeverityWarn,
+		Summary: fmt.Sprintf("the %s Claude Code plugin is enabled and Gortex is also installed for Claude Code in %s, so Claude Code registers Gortex twice",
+			plugin, strings.Join(paths, ", ")),
+		Remedy: remedy,
+	}, true
+}
+
 // codexHookSources lowers the adapter's per-file hook breakdown into the
 // renderer's shape.
 func codexHookSources(state codex.InstallState) []doctorHookSource {
@@ -290,6 +365,30 @@ func codexHookSources(state codex.InstallState) []doctorHookSource {
 		out = append(out, doctorHookSource{Path: src.Path, Hooks: src.Hooks, Total: src.Total})
 	}
 	return out
+}
+
+// claudeHookSources lowers the user and current-project settings files into
+// the renderer's shape. Claude Code merges both scopes, so an event declared
+// in each (e.g. Stop installed by both `gortex install` and `gortex init`) runs
+// twice.
+func claudeHookSources(home string) []doctorHookSource {
+	root, _ := os.Getwd()
+	var out []doctorHookSource
+	for _, src := range claudecode.HookSources(home, root) {
+		out = append(out, doctorHookSource{Path: src.Path, Hooks: src.Hooks, Total: src.Total})
+	}
+	return out
+}
+
+// claudeStopScopeSources returns the settings files declaring a live Gortex
+// Stop hook when both the user and the current project scope do, else nil.
+func claudeStopScopeSources(home string) []string {
+	root, _ := os.Getwd()
+	user, project := claudecode.StopScopes(home, root)
+	if len(user) == 0 || len(project) == 0 {
+		return nil
+	}
+	return append(user, project...)
 }
 
 // duplicateHookDeclarations reports the lifecycle events declared in more than
@@ -330,6 +429,8 @@ type agentRuntimeInput struct {
 	hookEvents          []string
 	install             doctorAgentInstall
 	postToolUseDeny     bool
+	stopDiagnosticsEnv  *string
+	stopScopeSources    []string
 	requiresTrust       bool
 	trustRemedy         string
 	hooksDisabledRemedy string
@@ -346,6 +447,12 @@ func buildAgentRuntime(in agentRuntimeInput, activity hooks.EffectivenessSummary
 		for i := range in.install.HookSources {
 			in.install.HookSources[i].Path = doctorPath(in.install.HookSources[i].Path)
 		}
+		// A fresh slice: the caller's sources stay as built.
+		redacted := make([]string, len(in.stopScopeSources))
+		for i, p := range in.stopScopeSources {
+			redacted[i] = doctorPath(p)
+		}
+		in.stopScopeSources = redacted
 	}
 	out := doctorAgentRuntime{
 		Agent:      in.agent,
@@ -355,10 +462,19 @@ func buildAgentRuntime(in agentRuntimeInput, activity hooks.EffectivenessSummary
 		Adoption:   in.adoption,
 	}
 	duplicateEvents, duplicateFiles := duplicateHookDeclarations(in.install.HookSources)
+	if in.agent == hooks.AgentClaudeCode {
+		// Claude Code gets the Stop-specific check instead.
+		duplicateEvents, duplicateFiles = nil, nil
+	}
+	stopDiagnosticsOff := hooks.StopDiagnosticsDisabled()
+	if in.stopDiagnosticsEnv != nil {
+		stopDiagnosticsOff = hooks.IsStopDiagnosticsOff(*in.stopDiagnosticsEnv)
+	}
 	out.Findings = doctor.Diagnose(doctor.AgentHooks{
 		Agent:                  in.agent,
 		Configured:             in.install.Hooks,
 		PostToolUseDenyPosture: in.postToolUseDeny,
+		StopDiagnosticsOff:     stopDiagnosticsOff,
 		RequiresTrust:          in.requiresTrust,
 		TrustRemedy:            in.trustRemedy,
 		HooksDisabled:          in.install.HooksDisabled,
@@ -366,6 +482,7 @@ func buildAgentRuntime(in agentRuntimeInput, activity hooks.EffectivenessSummary
 		HooksMissingRemedy:     in.hooksMissingRemedy,
 		DuplicateHookEvents:    duplicateEvents,
 		DuplicateHookSources:   duplicateFiles,
+		StopHookSources:        in.stopScopeSources,
 		InstructionsPath:       in.install.InstructionsPath,
 		InstructionsWired:      in.install.InstructionsWired,
 		InstructionsShadowed:   in.install.ShadowedBy,
@@ -478,6 +595,9 @@ func printAgentRuntime(w io.Writer, a doctorAgentRuntime, summary hooks.Effectiv
 	fmt.Fprintf(w, "\n  %s — install\n", a.Agent)
 	if a.Install.ConfigPresent {
 		fmt.Fprintf(w, "    %s mcp server registered\n", mark(a.Install.MCPServer))
+		if a.Install.MCPServer && a.Install.MCPStanza != "" && a.Install.MCPStanza != codex.MCPStanzaCurrent {
+			fmt.Fprintf(w, "    %s mcp server entry %s\n", glyphWarn, a.Install.MCPStanza)
+		}
 	} else {
 		fmt.Fprintf(w, "    %s %s missing\n", glyphAbsent, a.Install.ConfigPath)
 	}

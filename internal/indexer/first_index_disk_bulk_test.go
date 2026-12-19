@@ -1,9 +1,10 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -17,15 +18,6 @@ import (
 	"github.com/zzet/gortex/internal/search"
 	"go.uber.org/zap"
 )
-
-func diskBulkRepo(t *testing.T, count int) string {
-	t.Helper()
-	dir := t.TempDir()
-	for i := range count {
-		writeFile(t, filepath.Join(dir, fmt.Sprintf("file%04d.py", i)), fmt.Sprintf("def fetch%d(url):\n    return url\n", i))
-	}
-	return dir
-}
 
 func TestFirstIndexDiskTargetEngagesBulk(t *testing.T) {
 	for _, route := range []string{"direct", "multi", "bytes", "budget"} {

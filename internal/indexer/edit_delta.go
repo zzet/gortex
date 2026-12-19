@@ -494,6 +494,11 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 	}
 	report.GenerationID = generationID
 	flight, leader, ready, err := b.Store.JoinPayloadBuildFlight(ctx, generationID, adopted)
+	if errors.Is(err, store_sqlite.ErrInterruptedWithdrawal) {
+		// A previous sparse fallback owned this identity. Re-enter the
+		// ordinary fallback instead of writing a delta over its remnants.
+		return generationID, report, &editDeltaRefusedError{reason: err.Error()}
+	}
 	if err != nil {
 		report.Coalesced = adopted
 		report.Duration = time.Since(started)
@@ -1205,29 +1210,26 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		out.DeclarationDiff = measureDeclarationDiff(dw, fixedPaths)
 		lap("declaration_diff")
 	}
-	extracted := make(map[string]struct{}, len(fixed)+len(out.SharedRowEmitters))
-	for p := range fixed {
-		extracted[p] = struct{}{}
-	}
-	for _, rel := range append(append([]string(nil), out.SharedRowEmitters...), out.Dependents...) {
-		extracted[builderGraphPath(req.RepoPrefix, rel)] = struct{}{}
-	}
-	if err := editDeltaResolverRowFTS(idx, handle, payload.Nodes, extracted); err != nil {
-		return nil, fmt.Errorf("indexer: write resolver-minted symbol documents: %w", err)
+	if err := editDeltaResolverRowFTS(idx, handle, payload.Nodes, dw.WrittenSymbolFTS()); err != nil {
+		return nil, fmt.Errorf("indexer: write missing symbol documents: %w", err)
 	}
 	lap("write_fts")
 	// The generation's own freshness provenance: the sample's HEAD and dirty
 	// bit (req.headProvenance), as every generation a pass builds records
 	// it. The Merkle baseline is the view below's; the counts are what the
 	// generation carries.
+	// The delta re-extracted only its own files, so the generation keeps the
+	// view's stale extractor versions for the next whole-root pass (#2526).
 	workspaceFP := ""
+	var prev graph.RepoIndexState
+	found := false
 	if r, ok := req.Base.(graph.RepoIndexStateReader); ok {
-		if prev, found, _ := r.GetRepoIndexState(req.RepoPrefix); found {
+		if prev, found, _ = r.GetRepoIndexState(req.RepoPrefix); found {
 			workspaceFP = prev.WorkspaceFP
 		}
 	}
 	if absRoot, err := filepath.Abs(req.RootPath); err == nil {
-		idx.persistRepoIndexState(handle, absRoot, workspaceFP, len(payload.Nodes), len(payload.Edges))
+		idx.persistRepoIndexStateOver(prev, found, handle, absRoot, workspaceFP, len(payload.Nodes), len(payload.Edges))
 	}
 	lap("write_state")
 	// The store materializes a builtin sentinel lazily, per generation, for
@@ -1456,21 +1458,22 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	return out, nil
 }
 
-// editDeltaResolverRowFTS writes the symbol search document of every row the
-// delta carries that no file it re-derived extracted — the dependency, module
-// and external-call rows the resolver mints. The per-save engine writes
-// documents only for the rows it extracts from a file, while a whole index
-// writes one for every node it searches, minted rows included; without this a
-// row the delta introduces (the dependency stub a deleted package's importers
-// now bind to, say) is served with no document. extracted holds the graph
-// paths the engine re-derived from source.
-func editDeltaResolverRowFTS(idx *Indexer, handle *store_sqlite.Store, nodes []*graph.Node, extracted map[string]struct{}) error {
+// editDeltaResolverRowFTS writes the symbol search document of every searchable
+// node the delta carries whose document was not already written to the sidecar
+// during the per-save pass — resolver-minted dependency/module/external rows as
+// well as non-AST rows attached to an edited file (such as generated contract
+// routes). The per-save engine writes documents only for the rows it extracts
+// from a file, while a whole index writes one for every searchable node;
+// without this a row carried by the delta (and masked in lower layers) is
+// served with no search document. written holds the node IDs already written
+// through the delta's FTS sidecar.
+func editDeltaResolverRowFTS(idx *Indexer, handle *store_sqlite.Store, nodes []*graph.Node, written map[string]struct{}) error {
 	var items []graph.SymbolFTSItem
 	for _, node := range nodes {
 		if node == nil || !idx.shouldIndexForSearch(node) {
 			continue
 		}
-		if _, fromSource := extracted[node.FilePath]; fromSource {
+		if _, ok := written[node.ID]; ok {
 			continue
 		}
 		items = append(items, graph.SymbolFTSItem{NodeID: node.ID, Tokens: ftsTokensFor(node, idx.projectName)})

@@ -195,7 +195,7 @@ func (s *Server) refreshCheckoutBatchGraph(ctx context.Context, state *batchTran
 						if err != nil {
 							pin.release()
 						} else {
-							tracked := s.trackCheckoutRefreshTicket(ticket)
+							tracked := s.trackSessionCheckoutRefreshTicket(ticket, SessionIDFromContext(ctx))
 							tracked.pinView(pin)
 							outcome = tracked.outcome(true)
 						}

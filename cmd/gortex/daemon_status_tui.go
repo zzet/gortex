@@ -128,6 +128,8 @@ func repoItemState(r daemon.TrackedRepoStatus) string {
 		return fmt.Sprintf("DEGRADED — %d failed, %d unreadable", r.FailedFiles, r.UnreadableFiles)
 	case repoIndexIsEmpty(r):
 		return "EMPTY — 0 files indexed"
+	case r.WatcherFallback:
+		return "POLLER — adaptive poller fallback"
 	default:
 		return ""
 	}

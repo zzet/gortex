@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -11,8 +13,6 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 )
-
-type commitLayerNameContextKey struct{}
 
 type commitLayerNameContextReader struct {
 	LayerBase

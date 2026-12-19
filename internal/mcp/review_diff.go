@@ -273,6 +273,12 @@ func (c *reviewDiskConfine) Close() error {
 // and reads from that same descriptor. A 0-byte regular file yields a non-nil
 // []byte{}.
 func (c *reviewDiskConfine) readRegularBoundedWithinRoot(rel string) ([]byte, error) {
+	return c.readRegularWithinLimit(rel, astquery.DefaultMaxFileSize)
+}
+
+// Check the open descriptor before allocating, then limit the read too in
+// case the file grows between Stat and Read.
+func (c *reviewDiskConfine) readRegularWithinLimit(rel string, limit int64) ([]byte, error) {
 	if c == nil || c.root == nil {
 		return nil, fmt.Errorf("%w: no repository root", errPathEscape)
 	}
@@ -296,17 +302,17 @@ func (c *reviewDiskConfine) readRegularBoundedWithinRoot(rel string) ([]byte, er
 	if !st.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: %s (%s)", errNotRegularFile, rel, st.Mode().Type())
 	}
-	if st.Size() > astquery.DefaultMaxFileSize {
+	if st.Size() > limit {
 		return nil, errOversized
 	}
 	var buf bytes.Buffer
 	if sz := st.Size(); sz > 0 {
 		buf.Grow(int(sz) + bytes.MinRead)
 	}
-	if _, err := buf.ReadFrom(io.LimitReader(f, astquery.DefaultMaxFileSize+1)); err != nil {
+	if _, err := buf.ReadFrom(io.LimitReader(f, limit+1)); err != nil {
 		return nil, err
 	}
-	if int64(buf.Len()) > astquery.DefaultMaxFileSize {
+	if int64(buf.Len()) > limit {
 		return nil, errOversized
 	}
 	data := buf.Bytes()
@@ -1001,6 +1007,7 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 	// Ground surviving on-disk matches with graph metadata, setting m.File to
 	// graphKey strictly around enrichment+grounding and restoring relPath.
 	var matches []astquery.Match
+	groundingWithheld := 0
 	if len(runner.matches) > 0 {
 		ground := make([]astquery.Match, len(runner.matches))
 		gkToRel := make(map[string]string, len(runner.matches))
@@ -1011,7 +1018,8 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 			ground[i] = m
 		}
 		s.enrichASTMatchesContext(ctx, ground)
-		kept := review.GroundReviewMatches(graphReader, ground)
+		kept, withheld := review.GroundReviewMatchesDetailed(graphReader, ground)
+		groundingWithheld = withheld
 		for i := range kept {
 			if rel, ok := gkToRel[kept[i].File]; ok {
 				kept[i].File = rel
@@ -1023,11 +1031,12 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 	}
 
 	checks := s.buildReviewChecks(opts, graphReader, repoAllowed, fileStates, lookedUpIndexed, indexedCache)
+	markIncompleteRulepackGrounding(checks, groundingWithheld)
 
 	var impact map[string]*analysis.ImpactResult
 	var coverageKnown bool
 	if opts.needImpact {
-		impact = s.reviewImpact(ctx, diffResult.ChangedSymbols)
+		impact = s.reviewImpact(ctx, diffResult.ChangedSymbols, checks)
 		if repoAllowed && len(diffResult.ChangedSymbols) > 0 {
 			coverageKnown = s.coverageKnownForDiff(ctx, opts.repoPrefix, diffResult.ChangedFiles)
 		}
@@ -1719,6 +1728,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 	processBatchMatches(pass1.matches)
 	processBatchMatches(pass2.matches)
 
+	groundingWithheld := 0
 	if len(tier2bMatches) > 0 {
 		ground := make([]astquery.Match, len(tier2bMatches))
 		gkToRel := make(map[string]string, len(tier2bMatches))
@@ -1730,7 +1740,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 		}
 		if graphReader != nil {
 			s.enrichASTMatchesContext(ctx, ground)
-			ground = review.GroundReviewMatches(graphReader, ground)
+			ground, groundingWithheld = review.GroundReviewMatchesDetailed(graphReader, ground)
 		}
 		for i := range ground {
 			if rel, ok := gkToRel[ground[i].File]; ok {
@@ -1764,11 +1774,12 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 	}
 
 	checks := s.buildReviewChecks(opts, graphReader, repoAllowed, fileStates, lookedUpIndexed, indexedCache)
+	markIncompleteRulepackGrounding(checks, groundingWithheld)
 
 	var impact map[string]*analysis.ImpactResult
 	var coverageKnown bool
 	if opts.needImpact && repoAllowed {
-		impact = s.reviewImpact(ctx, diffResult.ChangedSymbols)
+		impact = s.reviewImpact(ctx, diffResult.ChangedSymbols, checks)
 		if len(diffResult.ChangedSymbols) > 0 {
 			coverageKnown = s.coverageKnownForDiff(ctx, opts.repoPrefix, diffResult.ChangedFiles)
 		}
@@ -1806,6 +1817,21 @@ func isCompleteAddedFile(f analysis.UnifiedFileDiff) bool {
 	}
 	h := f.Hunks[0]
 	return !h.Malformed && h.OldCount == 0 && h.NewStart == 1 && h.NewLinesSeen == h.NewCount
+}
+
+func markIncompleteRulepackGrounding(checks *review.ReviewChecks, withheld int) {
+	if checks == nil || withheld <= 0 {
+		return
+	}
+	const reason = "graph grounding incomplete: attribution withheld"
+	if checks.Rulepack.Status == review.CheckRan {
+		checks.Rulepack.Status = review.CheckPartial
+	}
+	if checks.Rulepack.Reason == "" {
+		checks.Rulepack.Reason = reason
+	} else if !strings.Contains(checks.Rulepack.Reason, reason) {
+		checks.Rulepack.Reason += "; " + reason
+	}
 }
 
 func (s *Server) buildReviewChecks(

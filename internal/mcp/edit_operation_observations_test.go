@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -10,15 +12,6 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 )
-
-func editOperationRequest(name, operation string) mcp.CallToolRequest {
-	var req mcp.CallToolRequest
-	req.Params.Name = name
-	if operation != "" {
-		req.Params.Arguments = map[string]any{"operation": operation}
-	}
-	return req
-}
 
 func TestEditOperationMeasuredSurfaces(t *testing.T) {
 	for _, pair := range [][2]string{

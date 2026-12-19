@@ -87,9 +87,13 @@ func (h *HTTPExtractor) detectClientAliasConsumers(
 	fileNodes []*graph.Node,
 	lang string,
 	tree *parser.ParseTree,
+	fileConsts *sameFileURLConsts,
 ) []Contract {
 	var out []Contract
 	seen := make(map[string]bool) // de-dupe (contractID, line) within the file
+	if fileConsts == nil {
+		fileConsts = &sameFileURLConsts{text: text}
+	}
 
 	for _, alias := range h.ClientAliases {
 		alias = strings.TrimSpace(alias)
@@ -123,7 +127,15 @@ func (h *HTTPExtractor) detectClientAliasConsumers(
 			if !ok {
 				continue
 			}
+			path, unresolvedBase := resolveLeadingTemplateURL(path, fileConsts)
+			host := extractHTTPURLHost(path)
+			if hasUnresolvedURLHost(path) {
+				unresolvedBase = true
+			}
 			normPath, origNames := NormalizeHTTPPathWithParams(path)
+			if shouldDropUnresolvedDynamicConsumer(host, normPath, unresolvedBase) {
+				continue
+			}
 			contractID := fmt.Sprintf("http::%s::%s", method, normPath)
 
 			lineNum := lineAtOffset(lines, m[0])
@@ -139,6 +151,7 @@ func (h *HTTPExtractor) detectClientAliasConsumers(
 				"framework": "client-alias",
 				"alias":     alias,
 			}
+			stampHTTPClientHost(meta, host)
 			if len(origNames) > 0 {
 				meta["path_param_names"] = origNames
 			}

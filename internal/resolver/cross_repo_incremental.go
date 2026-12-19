@@ -165,7 +165,9 @@ func (cr *CrossRepoResolver) resolveMutationFrontiersBounded(resolutionFiles, ed
 	if stats.WriteRefused {
 		return stats, admission
 	}
-	DetectCrossRepoEdgesForMutationFiles(cr.graph, edgeSourceFiles, definitionFiles)
+	if DetectCrossRepoEdgesForMutationFiles(cr.graph, edgeSourceFiles, definitionFiles) > 0 {
+		stats.mutated = true
+	}
 
 	// Step 2: Fail-closed direct-probe flush of deferred repoints matching this
 	// pass's frontier (resolutionFiles ∪ edgeSourceFiles ∪ definitionFiles).
@@ -186,14 +188,18 @@ func (cr *CrossRepoResolver) resolveMutationFrontiersBounded(resolutionFiles, ed
 				frontierSet[fp] = struct{}{}
 			}
 		}
-		if _, ok := cr.placeholderSrcIdx.flushMatchingDirectApplied(
+		flushed, ok := cr.placeholderSrcIdx.flushMatchingDirectApplied(
 			cr.graph,
 			func(rp graph.PlaceholderRepoint) bool {
 				_, ok := frontierSet[rp.FilePath]
 				return ok
 			},
 			cr.passReindexMaxWait,
-		); !ok {
+		)
+		if flushed > 0 {
+			stats.mutated = true
+		}
+		if !ok {
 			stats.WriteRefused = true
 			return stats, admission
 		}
@@ -201,7 +207,9 @@ func (cr *CrossRepoResolver) resolveMutationFrontiersBounded(resolutionFiles, ed
 
 	// Step 3: Opportunistic bounded non-frontier same-repo drain under isolated
 	// local drainRefused (50ms fast-fail) so unrelated backlog never fails this save.
-	cr.drainNonFrontierRepointsLocked(allowedRepoint, &drainRefused)
+	if cr.drainNonFrontierRepointsLocked(allowedRepoint, &drainRefused) > 0 {
+		stats.mutated = true
+	}
 	return stats, admission
 }
 

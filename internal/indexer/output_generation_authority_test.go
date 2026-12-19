@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -462,6 +464,7 @@ func outputMutationEntryValue(identifier string) (string, bool) {
 		"OutputEntryEnrichmentCorpus":        OutputEntryEnrichmentCorpus,
 		"OutputEntryContractBaseline":        OutputEntryContractBaseline,
 		"OutputEntryContractRepair":          OutputEntryContractRepair,
+		"OutputEntryLaneContentionSeam":      OutputEntryLaneContentionSeam,
 	}
 	value, ok := known[identifier]
 	return string(value), ok
