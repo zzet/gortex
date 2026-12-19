@@ -870,7 +870,7 @@ func FallbackReasonCode(reason string) string {
 // records nothing.
 var dispatchLaneLabel = labelSpec{name: "lane", values: []string{"mutating", "fast", "slow"}}
 var gitClassLabel = labelSpec{name: "class", values: []string{"interactive", "background"}}
-var storeReaderPoolLabel = labelSpec{name: "pool", values: []string{"interactive", "background"}}
+var storeReaderPoolLabel = labelSpec{name: "pool", values: []string{"interactive", "background", "catalog"}}
 var dispatchWaitOutcomeLabel = labelSpec{name: "outcome", values: []string{"admitted", "refused", "cancelled"}}
 var buildPriorityLabel = labelSpec{name: LabelPriority, values: []string{BuildPriorityInteractive, BuildPriorityBackground}}
 var laneClassLabel = labelSpec{name: LabelClass, values: []string{LaneClassInteractive, LaneClassBackground}}

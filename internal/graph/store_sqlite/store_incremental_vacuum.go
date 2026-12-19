@@ -501,6 +501,9 @@ func (s *Store) readerPools() []*sql.DB {
 	if s.backgroundDB != nil && s.backgroundDB != s.db {
 		pools = append(pools, s.backgroundDB)
 	}
+	if s.catalogDB != nil && s.catalogDB != s.db && s.catalogDB != s.backgroundDB {
+		pools = append(pools, s.catalogDB)
+	}
 	return pools
 }
 

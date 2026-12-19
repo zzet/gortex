@@ -53,6 +53,8 @@ func (c *Catalog) exec(ctx context.Context, query string, args ...any) (sql.Resu
 		return nil, err
 	}
 	defer c.store.writeMu.Unlock()
+	// Autocommit may succeed even if the driver reports late cancellation.
+	defer c.store.beginCatalogWrite()()
 	return c.store.execActiveWriteLocked(ctx, query, args...)
 }
 
@@ -136,6 +138,7 @@ func (c *Catalog) withTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	if err := fn(tx); err != nil {
 		return err
 	}
+	defer c.store.beginCatalogWrite()()
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -1556,7 +1559,14 @@ SELECT graph_id, repo_prefix, family_id, is_primary_base, active_generation_id, 
 // caller finds the family's primary base and the graph a given checkout owns,
 // neither of which is addressable by a graph id it does not know yet.
 func (c *Catalog) ListDedicatedGraphs(ctx context.Context, familyID string) ([]DedicatedGraph, error) {
-	rows, err := c.store.db.QueryContext(ctx, `
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cached, epoch, hit := c.store.catalogGraphCache.get(c.store, familyID)
+	if hit {
+		return slices.Clone(cached), nil
+	}
+	rows, err := c.store.catalogReadDB().QueryContext(ctx, `
 SELECT graph_id, owner_checkout_id, repo_prefix, is_primary_base, active_generation_id, state
   FROM dedicated_graphs WHERE family_id = ? ORDER BY graph_id`, familyID)
 	if err != nil {
@@ -1583,6 +1593,7 @@ SELECT graph_id, owner_checkout_id, repo_prefix, is_primary_base, active_generat
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	c.store.catalogGraphCache.put(c.store, familyID, epoch, slices.Clone(out))
 	return out, nil
 }
 
@@ -2433,16 +2444,24 @@ ON CONFLICT(checkout_id) DO UPDATE SET
 
 // GetCheckoutRoute returns one checkout's route.
 func (c *Catalog) GetCheckoutRoute(ctx context.Context, checkoutID string) (CheckoutRoute, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return CheckoutRoute{}, false, err
+	}
+	cached, epoch, hit := c.store.catalogRouteCache.get(c.store, checkoutID)
+	if hit {
+		return cached.route, cached.present, nil
+	}
 	route := CheckoutRoute{CheckoutID: checkoutID}
 	var (
 		commitGen, dirtyGen sql.NullInt64
 		state               string
 	)
-	err := c.store.db.QueryRowContext(ctx, `
+	err := c.store.catalogReadDB().QueryRowContext(ctx, `
 SELECT graph_id, commit_generation_id, dirty_generation_id, route_epoch, state
   FROM checkout_routes WHERE checkout_id = ?`, checkoutID).Scan(
 		&route.GraphID, &commitGen, &dirtyGen, &route.RouteEpoch, &state)
 	if err == sql.ErrNoRows {
+		c.store.catalogRouteCache.put(c.store, checkoutID, epoch, catalogRouteResult{})
 		return CheckoutRoute{}, false, nil
 	}
 	if err != nil {
@@ -2451,6 +2470,7 @@ SELECT graph_id, commit_generation_id, dirty_generation_id, route_epoch, state
 	route.CommitGenerationID = commitGen.Int64
 	route.DirtyGenerationID = dirtyGen.Int64
 	route.State = RouteState(state)
+	c.store.catalogRouteCache.put(c.store, checkoutID, epoch, catalogRouteResult{route: route, present: true})
 	return route, true, nil
 }
 
