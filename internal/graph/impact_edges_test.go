@@ -3,6 +3,8 @@ package graph
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -148,6 +150,32 @@ func TestReadImpactEdgesLegacyPrefixAndRefusal(t *testing.T) {
 	batch, err = ReadImpactEdges(t.Context(), struct{ Reader }{}, []string{"seed"}, q)
 	require.ErrorIs(t, err, ErrImpactEdgesUnsupported)
 	require.True(t, batch.Truncated)
+}
+
+func TestSmallestImpactEdgesMatchesSortedPrefix(t *testing.T) {
+	var edges []*Edge
+	for i := range 200 {
+		// Repeated sources exercise ties; nil and rejected kinds are skipped.
+		edges = append(edges, &Edge{From: fmt.Sprintf("f-%03d", (i*37)%150), To: "t", Kind: EdgeCalls, Line: i % 7})
+	}
+	edges = append(edges, nil, &Edge{From: "f-000", To: "t", Kind: EdgeReferences}, &Edge{From: "p", To: "t", Kind: EdgeParamOf})
+	accept := func(k EdgeKind) bool { return k != EdgeParamOf }
+	var sorted []*Edge
+	for _, e := range edges {
+		if e != nil && accept(e.Kind) {
+			sorted = append(sorted, e)
+		}
+	}
+	slices.SortFunc(sorted, compareImpactEdges)
+	descending := slices.Clone(edges)
+	slices.Reverse(descending)
+	for _, input := range [][]*Edge{edges, descending} {
+		before := slices.Clone(input)
+		for _, n := range []int{1, 2, 51, len(sorted) - 1, len(sorted), len(sorted) + 1} {
+			require.Equal(t, sorted[:min(n, len(sorted))], smallestImpactEdges(input, n, accept), "n=%d", n)
+		}
+		require.Equal(t, before, input, "must not reorder reader-owned edges")
+	}
 }
 
 func TestReadImpactEdgesMaskFailureIsNotAnExactEmpty(t *testing.T) {
