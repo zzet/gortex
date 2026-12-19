@@ -283,11 +283,11 @@ func setRequestType(h *schemaHints, ident, body string, fileNodes []*graph.Node,
 // spec-contract-extraction.md). This function only handles the cases
 // the AST overlay can't override safely:
 //
-//	1. ident is itself a type name (e.g. `JSON(http.StatusOK, ErrResp{...})`)
-//	2. ident is a compound literal expression — record as ResponseExpr
-//	   for the post-pass to chase
-//	3. ident is a bare identifier — record as ResponseExpr; the AST
-//	   overlay will replace it if it can resolve the var binding
+//  1. ident is itself a type name (e.g. `JSON(http.StatusOK, ErrResp{...})`)
+//  2. ident is a compound literal expression — record as ResponseExpr
+//     for the post-pass to chase
+//  3. ident is a bare identifier — record as ResponseExpr; the AST
+//     overlay will replace it if it can resolve the var binding
 //
 // The body parameter is retained for signature symmetry; it's no
 // longer consulted (the AST overlay reads from the parse tree).

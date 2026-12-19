@@ -1,96 +1,17 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
-	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/indexer"
-	"go.uber.org/zap"
 )
-
-// newSafeDeleteTestServer builds a server with one indexed file
-// containing two symbols: Live (called by Caller) and DeadCode
-// (unused). The absolute graph-path fixture has a real parser-owning indexer
-// so current-byte declaration resolution does not trust its manual spans.
-func newSafeDeleteTestServer(t *testing.T) (*Server, string) {
-	t.Helper()
-
-	dir := t.TempDir()
-	src := `package foo
-
-// DeadCode is an unused helper.
-func DeadCode() int {
-	return 42
-}
-
-// Live is used by Caller.
-func Live() int {
-	return 1
-}
-
-func Caller() int {
-	return Live()
-}
-`
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "foo.go"), []byte(src), 0o644))
-
-	g := graph.New()
-	// We use absolute paths in FilePath so resolveFilePath takes the
-	// absolute branch and skips indexer dependency.
-	abs := filepath.Join(dir, "foo.go")
-	g.AddNode(&graph.Node{
-		ID: abs + "::DeadCode", Name: "DeadCode", Kind: graph.KindFunction,
-		FilePath: abs, StartLine: 4, EndLine: 6,
-	})
-	g.AddNode(&graph.Node{
-		ID: abs + "::Live", Name: "Live", Kind: graph.KindFunction,
-		FilePath: abs, StartLine: 9, EndLine: 11,
-	})
-	g.AddNode(&graph.Node{
-		ID: abs + "::Caller", Name: "Caller", Kind: graph.KindFunction,
-		FilePath: abs, StartLine: 13, EndLine: 15,
-	})
-	g.AddEdge(&graph.Edge{From: abs + "::Caller", To: abs + "::Live", Kind: graph.EdgeCalls})
-
-	idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
-	idx.SetRootPath(dir)
-	s := &Server{
-		indexer:    idx,
-		graph:      g,
-		session:    newSessionState(),
-		tokenStats: &tokenStats{},
-		symHistory: &symbolHistory{entries: make(map[string][]SymbolModification)},
-		sessions:   newSessionMap(),
-		toolScopes: newScopeRegistry(),
-	}
-	return s, dir
-}
-
-func callSafeDelete(t *testing.T, s *Server, args map[string]any) map[string]any {
-	t.Helper()
-	req := mcp.CallToolRequest{}
-	req.Params.Arguments = args
-	res, err := s.handleSafeDeleteSymbol(context.Background(), req)
-	require.NoError(t, err)
-	require.NotNil(t, res)
-	if res.IsError {
-		return map[string]any{"is_error": true, "content": res.Content}
-	}
-	tc, ok := res.Content[0].(mcp.TextContent)
-	require.True(t, ok)
-	var m map[string]any
-	require.NoError(t, json.Unmarshal([]byte(tc.Text), &m))
-	return m
-}
 
 func TestSafeDelete_DryRunReturnsPreview(t *testing.T) {
 	s, dir := newSafeDeleteTestServer(t)
@@ -255,6 +176,14 @@ func TestAnnotationOnlyUses(t *testing.T) {
 			from := "main.go::" + tc.source
 			s.graph.AddNode(&graph.Node{ID: from, Name: tc.source, Kind: tc.kind, FilePath: "main.go"})
 			s.graph.AddEdge(&graph.Edge{From: from, To: target, Kind: tc.edge})
+			// The annotation itself blocks deletion. Impact names the owning
+			// declaration, not the parameter carrying that annotation.
+			dependent := from
+			if tc.kind == graph.KindParam {
+				dependent = "main.go::run"
+				s.graph.AddNode(&graph.Node{ID: dependent, Name: "run", Kind: graph.KindFunction, FilePath: "main.go"})
+				s.graph.AddEdge(&graph.Edge{From: from, To: dependent, Kind: graph.EdgeParamOf})
+			}
 
 			del := callSafeDelete(t, s, map[string]any{"id": target, "dry_run": true})
 			assert.Equal(t, "rejected_has_references", del["status"])
@@ -270,11 +199,13 @@ func TestAnnotationOnlyUses(t *testing.T) {
 			assert.Len(t, deps["edges"], 1, "%v", deps)
 
 			impact := callEditHandlerJSON(t, s.handleEnhancedChangeImpact, map[string]any{"ids": target})
-			assert.Contains(t, impact["summary"], "1 direct dependents")
+			assert.EqualValues(t, 1, impact["total_affected"])
+			assert.Equal(t, true, impact["complete"])
 			direct := impact["by_depth"].(map[string]any)["1"]
-			if assert.Len(t, direct, 1) {
-				assert.Equal(t, from, direct.([]any)[0].(map[string]any)["id"])
-			}
+			require.Len(t, direct, 1)
+			row := direct.([]any)[0].(map[string]any)
+			assert.Equal(t, dependent, row["id"])
+			assert.Equal(t, tc.kind == graph.KindParam, row["inferred_parameter_type"] == true)
 		})
 	}
 }

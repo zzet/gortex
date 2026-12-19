@@ -35,7 +35,7 @@ func TestDocumentationOnlySelectionIsExplicitSealedAndValidated(t *testing.T) {
 	f.write("docs/cli.md", "# CLI\n\nOrdinary prose.\n")
 	m := f.plan(f.commit())
 	requireAffected(t, m)
-	if m.Scope != ScopeDocsOnly || !m.EmptyOK || len(m.Matrix.Include) != 0 || m.SHA256 != m.Seal() {
+	if m.Scope != ScopeDocsOnly || m.Benchmark != benchmarkExempt || !m.EmptyOK || len(m.Matrix.Include) != 0 || m.SHA256 != m.Seal() {
 		t.Fatalf("documentation was not an explicit sealed empty selection: %+v", m)
 	}
 	for target, names := range m.Packages {

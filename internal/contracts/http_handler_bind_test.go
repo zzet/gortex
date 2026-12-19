@@ -132,13 +132,13 @@ func TestRailsResourcesExpansion(t *testing.T) {
 		src := "Rails.application.routes.draw do\n  resources :photos\nend\n"
 		got := providerByMethodPath(h.Extract(cf, []byte(src), nodes, nil))
 		want := map[string]string{
-			"GET /photos":          "index",
-			"POST /photos":         "create",
-			"GET /photos/new":      "new",
+			"GET /photos":           "index",
+			"POST /photos":          "create",
+			"GET /photos/new":       "new",
 			"GET /photos/{p1}/edit": "edit",
-			"GET /photos/{p1}":     "show",
-			"PATCH /photos/{p1}":   "update",
-			"DELETE /photos/{p1}":  "destroy",
+			"GET /photos/{p1}":      "show",
+			"PATCH /photos/{p1}":    "update",
+			"DELETE /photos/{p1}":   "destroy",
 		}
 		if len(got) != len(want) {
 			t.Fatalf("resources :photos produced %d routes, want %d: %v", len(got), len(want), keysOf(got))

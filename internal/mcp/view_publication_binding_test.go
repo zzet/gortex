@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -23,14 +25,6 @@ import (
 // miss every mark that cycle made in between (cycle_started, admitted). The
 // tests below make the "in between" deterministic: the fake admission plays
 // the coordinator's demand-woken cycle before it returns.
-
-func publicationOffsets(snapshot indexer.PublicationPhaseSnapshot) map[indexer.PublicationPhase]int64 {
-	out := map[indexer.PublicationPhase]int64{}
-	for _, phase := range snapshot.Phases {
-		out[phase.Phase] = phase.OffsetNS
-	}
-	return out
-}
 
 // wakingCheckoutMutation admits like the coordinator: it binds the context's
 // record to the ticket, then — before returning — runs the cycle the demand

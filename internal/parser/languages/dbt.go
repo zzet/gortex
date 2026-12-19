@@ -19,14 +19,14 @@ import (
 // extractor that already owns the file extension:
 //
 //   - dbt SQL models       — Jinja-templated `.sql` under a dbt
-//                            project's models/ tree. Dispatched from
-//                            SQLExtractor.Extract via classifySQLFile.
+//     project's models/ tree. Dispatched from
+//     SQLExtractor.Extract via classifySQLFile.
 //   - SQLMesh SQL models   — `.sql` files that open with a `MODEL (…)`
-//                            block. Same dispatch point.
+//     block. Same dispatch point.
 //   - dbt schema YAML      — `schema.yml` / properties files declaring
-//                            `models:` / `sources:` / `seeds:` /
-//                            `snapshots:` with their columns. Dispatched
-//                            from YAMLExtractor.Extract.
+//     `models:` / `sources:` / `seeds:` /
+//     `snapshots:` with their columns. Dispatched
+//     from YAMLExtractor.Extract.
 //
 // Graph shape. Every model / seed / snapshot / source becomes a
 // KindTable node; every declared or projected column becomes a
@@ -37,13 +37,13 @@ import (
 // and name-derived so lineage edges resolve through node identity
 // without a resolver pass:
 //
-//   dbt::model::<name>             model, seed, or snapshot (the dbt
-//                                  `ref()` namespace is flat across
-//                                  all three resource types)
-//   dbt::source::<source>.<table>  dbt source (the `source()` namespace)
-//   sqlmesh::model::<qualified>    SQLMesh model, keyed by its declared
-//                                  (schema-qualified) name
-//   <model-id>::<column>           a column of the model above
+//	dbt::model::<name>             model, seed, or snapshot (the dbt
+//	                               `ref()` namespace is flat across
+//	                               all three resource types)
+//	dbt::source::<source>.<table>  dbt source (the `source()` namespace)
+//	sqlmesh::model::<qualified>    SQLMesh model, keyed by its declared
+//	                               (schema-qualified) name
+//	<model-id>::<column>           a column of the model above
 var (
 	// sqlmeshModelRe matches a SQLMesh model file: a `MODEL (` block
 	// at the start of the file, tolerating leading line / block
@@ -691,7 +691,7 @@ func ensureDbtSourceNode(filePath, srcID, sourceName, tableName string, line int
 
 // dbtModelID / dbtSourceID / sqlmeshModelID centralise the synthetic
 // node-ID conventions documented at the top of this file.
-func dbtModelID(name string) string    { return "dbt::model::" + name }
+func dbtModelID(name string) string     { return "dbt::model::" + name }
 func sqlmeshModelID(name string) string { return "sqlmesh::model::" + strings.ToLower(name) }
 
 func dbtSourceID(source, table string) string {

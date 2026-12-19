@@ -22,7 +22,7 @@ const cannedReviewJSON = `{
     {"file":"internal/svc/loop.go","line":12,"severity":"warning","message":"query in loop","rule":"go-loop-query-call","category":"go-loop-query-call","source":"rulepack"}
   ],
   "file_risk": [
-    {"file":"internal/svc/handler.go","risk":"high","findings":1},
+    {"file":"internal/svc/handler.go","risk":"high","findings":1,"affected":8,"inferred_count":2,"unverified_parameter_type":true},
     {"file":"internal/svc/loop.go","risk":"medium","findings":1}
   ],
   "stats": {"rulepack":2,"llm":0,"total":2}
@@ -81,6 +81,7 @@ func TestReviewCLI_RendersVerdictAndFindings(t *testing.T) {
 	require.Contains(t, out, "File risk:")
 	require.Contains(t, out, "high")
 	require.Contains(t, out, "internal/svc/handler.go")
+	require.Contains(t, out, "8 affected (2 inferred from parameter types; callers not followed)")
 	// Line-anchored findings, grouped per file.
 	require.Contains(t, out, "L7")
 	require.Contains(t, out, "inverted error check")

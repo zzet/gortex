@@ -1,23 +1,14 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/zzet/gortex/internal/indexer/source"
 )
-
-type admissionOpenRecorder struct {
-	source.ContentSource
-	opens int
-}
-
-func (s *admissionOpenRecorder) Open(path string) (io.ReadCloser, source.FileMeta, error) {
-	s.opens++
-	return s.ContentSource.Open(path)
-}
 
 func TestAdmitWalkFileKnownType_ExclusionPrecedesSniff(t *testing.T) {
 	root := t.TempDir()

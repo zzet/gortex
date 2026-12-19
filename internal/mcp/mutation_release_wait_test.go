@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -12,17 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/indexer"
 )
-
-type pathReleaseWatcher struct {
-	mutationTestWatcher
-	admitted chan struct{}
-}
-
-func (w pathReleaseWatcher) EnqueueToolMutation(ctx context.Context, path string) (*indexer.MutationTicket, error) {
-	ticket, err := w.mutationTestWatcher.EnqueueToolMutation(ctx, path)
-	close(w.admitted)
-	return ticket, err
-}
 
 func TestEditFileReleasesPathLockBeforeGraphWait(t *testing.T) {
 	for _, tool := range []string{"edit_file", "write_file"} {

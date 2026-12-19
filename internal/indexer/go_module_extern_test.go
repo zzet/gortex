@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -790,22 +792,6 @@ func TestMultiIndexer_GoModuleDeferredBeforeCancelledGlobalPass(t *testing.T) {
 	}
 	require.Len(t, calls, 1)
 	assert.Equal(t, "b/lib.go::Fn", calls[0].To, "a global pass must resolve receipts it drains, even if its later scan is cancelled")
-}
-
-type goModulePublishScanCountingStore struct {
-	graph.Store
-	scans int
-}
-
-func (s *goModulePublishScanCountingStore) ExternalCallCandidateEdgesSeq() iter.Seq[*graph.Edge] {
-	return func(yield func(*graph.Edge) bool) {
-		s.scans++
-		for e := range s.Store.(graph.ExternalCallCandidateIterator).ExternalCallCandidateEdgesSeq() {
-			if !yield(e) {
-				return
-			}
-		}
-	}
 }
 
 func TestMultiIndexer_GoModuleNonModulePublishRetries(t *testing.T) {

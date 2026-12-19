@@ -1,10 +1,11 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"runtime"
 	"testing"
 
@@ -351,19 +352,4 @@ func writeBracketProbeRows(store *store_sqlite.Store, repoPrefix, tag string) er
 		})
 	}
 	return store.AtGeneration(0).AddBatchChecked(nodes, nil)
-}
-
-// walBytes is the size of the store's write-ahead log. A TRUNCATE checkpoint
-// resets it to zero; a PASSIVE one copies frames back and leaves the file
-// where it is, which is the whole difference this file measures.
-func walBytes(t *testing.T, path string) int64 {
-	t.Helper()
-	info, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0
-	}
-	if err != nil {
-		t.Fatalf("stat the write-ahead log %s: %v", path, err)
-	}
-	return info.Size()
 }

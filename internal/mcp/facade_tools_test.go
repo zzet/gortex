@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -577,14 +579,6 @@ func TestFacadeGateRecoveryGuidanceUsesCallableSurface(t *testing.T) {
 	legacySess.mu.Unlock()
 	require.Contains(t, toolResultText(srv.checkPlanningModeGate(legacyCtx, "edit_file")), "Call set_planning_mode")
 	require.Contains(t, toolResultText(srv.checkWorkflowGate(legacyCtx, "edit_file")), `workflow action=\"advance\"`)
-}
-
-func mapKeysAsSet(names []string) map[string]bool {
-	out := make(map[string]bool, len(names))
-	for _, name := range names {
-		out[name] = true
-	}
-	return out
 }
 
 func TestCodingAgentInstructionsStayTerseAndDirective(t *testing.T) {

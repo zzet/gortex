@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -7,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,40 +28,6 @@ import (
 // store-free liveness call and says base_scoped under a view; the speculative
 // editor resolves its paths and diffs its impact in the checkout the request
 // reads, and declares exactly the two parts of its answer that stay base-scoped.
-
-// readBoundResource drives one resources/read through the production wrapper —
-// the same wrapper addResource installs — and hands the leaf handler back what
-// it read through.
-func (v *viewStack) readBoundResource(
-	t *testing.T,
-	cwd, uri string,
-	leaf func(ctx context.Context) ([]mcplib.ResourceContents, error),
-) ([]mcplib.ResourceContents, error) {
-	t.Helper()
-	handler := v.srv.boundResourceHandler(uri, func(ctx context.Context, _ mcplib.ReadResourceRequest) ([]mcplib.ResourceContents, error) {
-		return leaf(ctx)
-	})
-	req := mcplib.ReadResourceRequest{}
-	req.Params.URI = uri
-	ctx := WithSessionCWD(WithSessionID(context.Background(), viewTestSession), cwd)
-	return handler(ctx, req)
-}
-
-// getBoundPrompt is readBoundResource for prompts/get.
-func (v *viewStack) getBoundPrompt(
-	t *testing.T,
-	cwd, name string,
-	leaf func(ctx context.Context) (*mcplib.GetPromptResult, error),
-) (*mcplib.GetPromptResult, error) {
-	t.Helper()
-	handler := v.srv.boundPromptHandler(name, func(ctx context.Context, _ mcplib.GetPromptRequest) (*mcplib.GetPromptResult, error) {
-		return leaf(ctx)
-	})
-	req := mcplib.GetPromptRequest{}
-	req.Params.Name = name
-	ctx := WithSessionCWD(WithSessionID(context.Background(), viewTestSession), cwd)
-	return handler(ctx, req)
-}
 
 // TestResourceReadBindsTheSessionView is the production-entrypoint trace for
 // the resource half: nothing outside the tools/call middleware ever called
@@ -359,26 +326,6 @@ func TestIndexHealthProbeTouchesNoStore(t *testing.T) {
 			n, viewResultText(t, res))
 	}
 }
-
-// countingReader counts the two whole-generation COUNT(*) reads a corpus
-// identity would make, so the probe's cost is a pinned property and not a
-// claim in a comment.
-type countingReader struct {
-	graph.Store
-	n atomic.Int64
-}
-
-func (c *countingReader) NodeCount() int {
-	c.n.Add(1)
-	return c.Store.NodeCount()
-}
-
-func (c *countingReader) EdgeCount() int {
-	c.n.Add(1)
-	return c.Store.EdgeCount()
-}
-
-func (c *countingReader) counts() int64 { return c.n.Load() }
 
 // TestSimulationResolvesEditPathsInTheRoutedCheckout covers the speculative
 // editor's path half. Every registered indexer root is a repository's canonical

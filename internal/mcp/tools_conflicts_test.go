@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -189,6 +191,36 @@ func TestConflictsPRs_SuppliedDataYieldsCluster(t *testing.T) {
 	require.Equal(t, []int{1, 2}, c.PRs)
 	require.Len(t, c.SuggestedOrder, 2)
 	require.Greater(t, c.Risk, 0.0)
+}
+
+func TestPRRisk_ConflictsIgnoreBindingOverlapAndCallers(t *testing.T) {
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		{ID: "a", Kind: graph.KindFunction, Name: "A", FilePath: "a.go"},
+		{ID: "b", Kind: graph.KindFunction, Name: "B", FilePath: "b.go"},
+		{ID: "arg", Kind: graph.KindParam, Name: "x", FilePath: "a.go"},
+		{ID: "local", Kind: graph.KindLocal, Name: "y", FilePath: "b.go"},
+		{ID: "extra", Kind: graph.KindFunction, Name: "Use", FilePath: "c.go"},
+	}, []*graph.Edge{
+		{From: "arg", To: "a", Kind: graph.EdgeCalls},
+		{From: "extra", To: "arg", Kind: graph.EdgeReferences},
+	})
+	srv := reviewFamilyServer(t, g)
+	installCommunitiesForTest(srv, &analysis.CommunityResult{
+		Communities: []analysis.Community{{ID: "real", Size: 2}, {ID: "bindings", Size: 2}},
+		NodeToComm:  map[string]string{"a": "real", "b": "real", "arg": "bindings", "local": "bindings"},
+	})
+	res := callPRTool(t, srv, "conflicts_prs", srv.handleConflictsPRs, map[string]any{
+		"prs": `[{"number":1},{"number":2}]`, "files": `{"1":["a.go"],"2":["b.go"]}`,
+	})
+	require.False(t, res.IsError, toolResultText(res))
+	var out struct {
+		Conflicts []ConflictGroup `json:"conflicts"`
+	}
+	unmarshalPRResult(t, res, &out)
+	require.Len(t, out.Conflicts, 1)
+	require.Equal(t, "real", out.Conflicts[0].Community)
+	require.Equal(t, []int{1, 2}, out.Conflicts[0].SuggestedOrder, "equal structural risk ties by PR number")
 }
 
 func TestConflictsPRs_DisjointPRsNoCluster(t *testing.T) {

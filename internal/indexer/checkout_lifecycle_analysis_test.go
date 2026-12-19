@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -42,13 +44,6 @@ func (n *laneRecordingNotifier) runs() ([]bool, []bool, int) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return append([]bool(nil), n.onLane...), append([]bool(nil), n.duringEdit...), n.invalidated
-}
-
-func shortAnalysisQuiet(t *testing.T) {
-	t.Helper()
-	oldQuiet, oldPoll := analysisQuiet, analysisEditCyclePoll
-	analysisQuiet, analysisEditCyclePoll = 20*time.Millisecond, 5*time.Millisecond
-	t.Cleanup(func() { analysisQuiet, analysisEditCyclePoll = oldQuiet, oldPoll })
 }
 
 // TestTrackedSetAnalysisRunsOnTheLaneAndWaitsOutEditCycles: a tracked-set

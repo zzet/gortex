@@ -64,6 +64,10 @@ type kindProjectionStore struct {
 	projected int
 }
 
+func (s *kindProjectionStore) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	return graph.ReadImpactEdges(ctx, s.Store, ids, q)
+}
+
 func (s *kindProjectionStore) GetNodeKindsByIDsContext(_ context.Context, ids []string) (map[string]graph.NodeKindRow, error) {
 	s.projected++
 	out := make(map[string]graph.NodeKindRow)
@@ -93,8 +97,8 @@ func TestComputeClassifiesReachedNodesFromTheKindProjection(t *testing.T) {
 		ids[1]: graph.KindImport,
 	}}
 
-	tiers, truncated := compute(context.Background(), store, ids[2], nil)
-	if truncated {
+	tiers, status := compute(context.Background(), store, ids[2], nil)
+	if status.Incomplete() {
 		t.Fatal("compute truncated an unbounded three-node chain")
 	}
 	if store.projected == 0 {
@@ -112,6 +116,10 @@ type blockingContextNodesStore struct {
 	graph.Store
 }
 
+func (s *blockingContextNodesStore) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	return graph.ReadImpactEdges(ctx, s.Store, ids, q)
+}
+
 func (s *blockingContextNodesStore) GetNodesByIDsContext(ctx context.Context, _ []string) (map[string]*graph.Node, error) {
 	<-ctx.Done()
 	return nil, ctx.Err()
@@ -124,9 +132,9 @@ func TestComputeCancellationBoundsNodeHydration(t *testing.T) {
 	defer cancel()
 
 	started := time.Now()
-	_, truncated := compute(ctx, store, ids[1], nil)
+	_, status := compute(ctx, store, ids[1], nil)
 	elapsed := time.Since(started)
-	if !truncated {
+	if !status.Truncated {
 		t.Fatal("compute must mark a cancelled node hydration as truncated")
 	}
 	if elapsed > 250*time.Millisecond {

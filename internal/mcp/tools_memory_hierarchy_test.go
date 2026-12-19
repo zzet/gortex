@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -8,15 +10,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func newHierarchyTestServer(t *testing.T) *Server {
-	t.Helper()
-	s := newMemoryTestServer(t)
-	// Mount an in-memory global store. newMemoryManager with empty
-	// args returns a no-disk manager — sufficient for tests.
-	s.globalMemories = newMemoryManager("", "")
-	return s
-}
 
 // edit_memory ---------------------------------------------------------
 

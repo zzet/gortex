@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -5,7 +7,6 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/daemon"
@@ -23,29 +23,6 @@ import (
 // jsonUnmarshal is a test-local thin wrapper that hides the import
 // from the per-call sites and keeps file-top imports tidy.
 func jsonUnmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }
-
-// branchBootstrap is the minimal setup for branch tests: an overlay
-// server with a single registered MCP session and a context wired
-// with the session ID. The returned helpers wrap the verbose
-// callToolByName + JSON-text plumbing into a tighter, intention-
-// revealing surface.
-func branchBootstrap(t *testing.T) (srv *Server, sessID, dir, targetFile, callerFile string, ctx context.Context) {
-	t.Helper()
-	srv, dir, targetFile, callerFile = setupOverlayServer(t)
-	sessID = fmt.Sprintf("branch-test-%d", time.Now().UnixNano())
-	require.NoError(t, srv.OverlayManager().RegisterWithID(sessID, ""))
-	ctx = WithSessionID(context.Background(), sessID)
-	return srv, sessID, dir, targetFile, callerFile, ctx
-}
-
-// invokeTool is the cousin of callToolByName that returns both the
-// raw body and the textual content joined into one string — exactly
-// what every branch test wants for substring assertions.
-func invokeTool(t *testing.T, srv *Server, ctx context.Context, name string, args map[string]any) (*mcplib.CallToolResult, string) {
-	t.Helper()
-	res := callToolByName(t, srv, ctx, name, args)
-	return res, toolText(res)
-}
 
 // TestOverlayBranch_ForkPreservesFiles is requirement 1: pushing a
 // file on `main`, then forking, leaves both branches seeing the
@@ -726,16 +703,6 @@ func gitBlobSHAForTest(data []byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// jsonEscape returns the JSON-string-safe form of s. Used in test
-// assertions where the file path embedded in the response carries
-// a slash (no escaping needed on POSIX) but the test wants to be
-// robust against future shell-path quirks.
-func jsonEscape(s string) string {
-	// JSON-encoding a string adds quote characters; strip them.
-	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
-	return r.Replace(s)
-}
-
 // listForActiveRowMatches checks whether the overlay_branches JSON
 // payload `body` has its `active:true` entry pointing at the named
 // branch. JSON-key order is not stable across encoders, so we parse
@@ -771,8 +738,3 @@ func SessionScopeForTest(srv *Server, ctx context.Context) (string, string) {
 	}
 	return id, ""
 }
-
-// _ daemon.ErrOverlayDrift links the import even if a refactor
-// elides the only direct reference; the test file imports the
-// daemon package for the OverlayFile / OverlayManager surface.
-var _ = errors.Is

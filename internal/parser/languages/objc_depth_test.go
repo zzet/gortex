@@ -36,7 +36,7 @@ typedef NS_ENUM(NSInteger, Mode) {
 	for _, n := range res.Nodes {
 		nodesByName[n.Name] = n
 	}
-	refs := map[string]bool{}      // selector references from any method
+	refs := map[string]bool{} // selector references from any method
 	var sawProperty, sawPropMember bool
 	for _, e := range res.Edges {
 		if e.Kind == graph.EdgeReferences && e.From == "Calculator.m::addValue:" {

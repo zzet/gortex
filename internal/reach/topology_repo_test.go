@@ -74,8 +74,8 @@ func lookupWithin(t *testing.T, g graph.Store, seed string, within time.Duration
 	t.Helper()
 	done := make(chan bool, 1)
 	go func() {
-		_, _, _, hit, truncated := LookupContext(context.Background(), g, seed)
-		done <- hit && !truncated
+		_, _, _, hit, status := LookupContext(context.Background(), g, seed)
+		done <- hit && !status.Incomplete()
 	}()
 	select {
 	case exact := <-done:
@@ -116,8 +116,8 @@ func TestRepoTopologyMutationsHoldOnlyTheirRepository(t *testing.T) {
 
 	blocked := make(chan bool, 1)
 	go func() {
-		_, _, _, hit, truncated := LookupContext(context.Background(), store, seedA)
-		blocked <- hit && !truncated
+		_, _, _, hit, status := LookupContext(context.Background(), store, seedA)
+		blocked <- hit && !status.Incomplete()
 	}()
 	whole := make(chan func(bool), 1)
 	go func() { whole <- BeginTopologyMutation(store) }()

@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	adaforest "github.com/alexaandru/go-sitter-forest/ada"
+	alforest "github.com/alexaandru/go-sitter-forest/al"
 	apexforest "github.com/alexaandru/go-sitter-forest/apex"
 	bladeforest "github.com/alexaandru/go-sitter-forest/blade"
 	clojureforest "github.com/alexaandru/go-sitter-forest/clojure"
@@ -31,7 +32,6 @@ import (
 	moveforest "github.com/alexaandru/go-sitter-forest/move"
 	nimforest "github.com/alexaandru/go-sitter-forest/nim"
 	nixforest "github.com/alexaandru/go-sitter-forest/nix"
-	alforest "github.com/alexaandru/go-sitter-forest/al"
 	objcforest "github.com/alexaandru/go-sitter-forest/objc"
 	odinforest "github.com/alexaandru/go-sitter-forest/odin"
 	pascalforest "github.com/alexaandru/go-sitter-forest/pascal"

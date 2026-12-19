@@ -222,44 +222,50 @@ func ClassifyZeroEdge(g ZeroEdgeReader, symbolID string) ZeroEdgeClass {
 	if g == nil || symbolID == "" {
 		return ZeroEdgePossibleExtractionGap
 	}
-	if g.GetNode(symbolID) == nil {
+	n := g.GetNode(symbolID)
+	if n == nil {
 		return ZeroEdgePossibleExtractionGap
 	}
 
 	in := g.GetInEdges(symbolID)
-	out := g.GetOutEdges(symbolID)
-
-	if len(in) == 0 && len(out) == 0 {
+	if len(in) == 0 && len(g.GetOutEdges(symbolID)) == 0 {
 		return ZeroEdgePossibleExtractionGap
 	}
-	weakUsage := false
-	for _, e := range in {
-		if !usageEdgeKinds[e.Kind] {
-			continue
-		}
-		if !IsWeakUsageEvidence(e) {
-			return ZeroEdgeNone
-		}
-		weakUsage = true
+	if class := incomingUsageClass(in); class != ZeroEdgeLikelyUnused {
+		return class
 	}
-	if importConsumerCount(g, symbolID) > 0 {
+	if file := importConsumerFile(n); file != "" && hasImportEdge(g.GetInEdges(file)) {
 		return ZeroEdgeCoverageIncomplete
 	}
-	// The graph still carries unresolved call candidates that name this
-	// symbol — `unresolved::*.<name>` call edges the resolver / enrichment
-	// pass never bound to it. Their existence is direct evidence that call
-	// sites reference this name; an empty usage set is a resolution/coverage
-	// gap, not proof the symbol is unused.
-	if hasUnresolvedSameNameCandidates(g, symbolID) {
-		return ZeroEdgeCoverageIncomplete
-	}
-	// Name-only usage edges are evidence of a consumer, just not
-	// trustworthy evidence. They rule out likely_unused (something does
-	// name this symbol) without earning ZeroEdgeNone.
-	if weakUsage {
+	if hasUnresolvedSameNameCandidates(g, n) {
 		return ZeroEdgeCoverageIncomplete
 	}
 	return ZeroEdgeLikelyUnused
+}
+
+// A direct import or a name-only usage rules out likely_unused, but only
+// strong usage evidence can dismiss the caveat altogether. A likely_unused
+// candidate still needs the file, unresolved-name and indexing checks.
+func incomingUsageClass(in []*Edge) ZeroEdgeClass {
+	class := ZeroEdgeLikelyUnused
+	for _, e := range in {
+		if usageEdgeKinds[e.Kind] {
+			if !IsWeakUsageEvidence(e) {
+				return ZeroEdgeNone
+			}
+			class = ZeroEdgeCoverageIncomplete
+		} else if e.Kind == EdgeImports || e.Kind == EdgeReExports {
+			class = ZeroEdgeCoverageIncomplete
+		}
+	}
+	return class
+}
+
+func unresolvedUsageKeys(n *Node) []string {
+	if n.Kind != KindFunction && n.Kind != KindMethod {
+		return nil
+	}
+	return UnresolvedNameCandidateIDs(n)
 }
 
 // hasUnresolvedSameNameCandidates reports whether the graph holds any
@@ -277,15 +283,8 @@ func ClassifyZeroEdge(g ZeroEdgeReader, symbolID string) ZeroEdgeClass {
 // yes/no question is the expensive way to ask it. Backends that can count
 // server-side answer every candidate in one round-trip; the rest fall back to
 // the direct edge read.
-func hasUnresolvedSameNameCandidates(g ZeroEdgeReader, symbolID string) bool {
-	n := g.GetNode(symbolID)
-	if n == nil {
-		return false
-	}
-	if n.Kind != KindFunction && n.Kind != KindMethod {
-		return false
-	}
-	candidates := UnresolvedNameCandidateIDs(n)
+func hasUnresolvedSameNameCandidates(g ZeroEdgeReader, n *Node) bool {
+	candidates := unresolvedUsageKeys(n)
 	if len(candidates) == 0 {
 		return false
 	}
@@ -305,41 +304,25 @@ func hasUnresolvedSameNameCandidates(g ZeroEdgeReader, symbolID string) bool {
 	return false
 }
 
-// importConsumerCount counts the import-level consumer evidence for a
-// symbol: inbound `imports` / `re_exports` edges on the symbol itself
-// (any language — a per-binding import that resolved onto the symbol is
-// direct proof a consumer names it), plus, for a public JS/TS symbol,
-// inbound module-level import edges on its file node (a module-level
-// `import ... from './file'` lands on the file, but still proves the
-// file's exports have consumers).
-func importConsumerCount(g ZeroEdgeReader, symbolID string) int {
-	count := 0
-	for _, e := range g.GetInEdges(symbolID) {
-		if e.Kind == EdgeImports || e.Kind == EdgeReExports {
-			count++
-		}
-	}
-	if count > 0 {
-		return count
-	}
-	n := g.GetNode(symbolID)
-	if n == nil || n.FilePath == "" || n.FilePath == symbolID {
-		return 0
-	}
+// For public JS/TS symbols, a module-level import on the file is also
+// evidence of potential consumers of its exports.
+func importConsumerFile(n *Node) string {
 	switch n.Language {
 	case "typescript", "tsx", "javascript", "jsx":
-	default:
-		return 0 // module-level file imports imply consumers only for JS/TS
-	}
-	if vis, _ := n.Meta["visibility"].(string); vis != "public" {
-		return 0
-	}
-	for _, e := range g.GetInEdges(n.FilePath) {
-		if e.Kind == EdgeImports || e.Kind == EdgeReExports {
-			count++
+		if n.Meta["visibility"] == "public" && n.FilePath != n.ID {
+			return n.FilePath
 		}
 	}
-	return count
+	return ""
+}
+
+func hasImportEdge(edges []*Edge) bool {
+	for _, e := range edges {
+		if e.Kind == EdgeImports || e.Kind == EdgeReExports {
+			return true
+		}
+	}
+	return false
 }
 
 // zeroEdgeMessages maps each classification to its human-readable

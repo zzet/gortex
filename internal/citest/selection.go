@@ -34,7 +34,7 @@ type PullRequest struct {
 }
 
 const (
-	manifestSchema   = 2
+	manifestSchema   = 3
 	ScopeStandard    = "standard"
 	ScopeDocsOnly    = "docs-only"
 	ScopeBenchOnly   = "bench-only"
@@ -46,6 +46,7 @@ const (
 
 type Manifest struct {
 	Schema    int                 `json:"schema"`
+	Event     string              `json:"event"`
 	Head      string              `json:"head"`
 	Base      string              `json:"base"`
 	Mode      string              `json:"mode"`
@@ -60,6 +61,7 @@ type Manifest struct {
 	Targets   []Target            `json:"targets"`
 	Matrix    Matrix              `json:"matrix"`
 	MacOS     MacOSSelection      `json:"macos"`
+	Benchmark BenchmarkPlan       `json:"benchmark"`
 	SHA256    string              `json:"sha256,omitempty"`
 }
 
@@ -75,7 +77,7 @@ func DecodeManifest(data []byte) (Manifest, error) {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return m, err
 	}
-	keys := []string{"schema", "head", "base", "mode", "scope", "deep", "reason", "empty_ok", "toolchain", "module", "packages", "census", "targets", "matrix", "macos", "sha256"}
+	keys := []string{"schema", "event", "head", "base", "mode", "scope", "deep", "reason", "empty_ok", "toolchain", "module", "packages", "census", "targets", "matrix", "macos", "benchmark", "sha256"}
 	if len(fields) != len(keys) {
 		return m, fmt.Errorf("incomplete test selection manifest")
 	}
@@ -592,9 +594,9 @@ func (g Graph) Select(root string, changes []Change) (map[string][]string, error
 	// with no importers. The daemon log audit only applies at a test boundary.
 	var sourceAudits []string
 	if len(selected) > len(production) {
-		sourceAudits = []string{g.Module + "/internal/graph", g.Module + "/internal/daemon"}
+		sourceAudits = []string{g.Module + graphPackageSuffix, g.Module + "/internal/daemon"}
 	} else if hasGoInput {
-		sourceAudits = []string{g.Module + "/internal/graph"}
+		sourceAudits = []string{g.Module + graphPackageSuffix}
 	}
 	for owner := range tests {
 		selected.add(owner)
@@ -658,7 +660,7 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 	// Every full plan is deep except a plain push to main, which leaves the
 	// deep-only work (the macOS watcher race job and the bench harness
 	// packages) to nightly, manual and ci:full runs.
-	m := Manifest{Schema: manifestSchema, Head: event.Head, Base: event.Base, Mode: "full", Scope: ScopeStandard, Deep: true, Packages: map[string][]string{}, Census: map[string][]string{}, Targets: policy.Targets, Matrix: policy.FullMatrix()}
+	m := Manifest{Schema: manifestSchema, Event: event.Name, Head: event.Head, Base: event.Base, Mode: "full", Scope: ScopeStandard, Deep: true, Packages: map[string][]string{}, Census: map[string][]string{}, Targets: policy.Targets, Matrix: policy.FullMatrix()}
 	var g Graph
 	var changes []Change
 	var comparisonBase string
@@ -752,7 +754,7 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 		m.Scope = ScopeDocsOnly
 		m.Reason = DocsOnlyReason
 	} else if m.Mode == "affected" && !m.MacOS.Selected && len(m.MacOS.Matched) == 0 {
-		audit := slices.Contains(m.Packages[policy.Targets[0].Runner], m.Module+"/internal/graph")
+		audit := slices.Contains(m.Packages[policy.Targets[0].Runner], m.Module+graphPackageSuffix)
 		if policy.loadTestJobs(m.Matrix, audit) && m.onlyLoadPackages(audit) && p.onlyLoadInputs(ctx, &g, &m, changes) {
 			m.Scope = ScopeBenchOnly
 			m.Reason = BenchOnlyReason
@@ -761,6 +763,7 @@ func (p *Planner) Plan(ctx context.Context, event Event) (Manifest, error) {
 			}
 		}
 	}
+	m.Benchmark = p.planBenchmark(ctx, &m, &g, changes)
 	if err := ctx.Err(); err != nil {
 		return Manifest{}, err
 	}
@@ -792,19 +795,26 @@ func (p *Planner) onlyLoadInputs(ctx context.Context, g *Graph, m *Manifest, cha
 		if p.checkTrackedBlob(ctx, m.Head, name) != nil {
 			return false
 		}
-		// Check both sides: dropping a build tag is still a build change.
-		for _, old := range []bool{false, true} {
-			if old && change.Status == "A" {
-				continue
-			}
-			data, err := p.changedContent(ctx, m.Base, name, old)
-			if err != nil || buildConstraint(data) != nil || specialDirective.Match(data) {
-				return false
-			}
+		if !p.ordinaryGoHeaders(ctx, m.Base, change) {
+			return false
 		}
 	}
 	_, err := p.exec(ctx, p.Env, "git", "--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", m.Head, "--", loadClientDir)
 	return err == nil
+}
+
+// Check both sides: dropping a build tag is still a build change.
+func (p *Planner) ordinaryGoHeaders(ctx context.Context, base string, change Change) bool {
+	for _, old := range []bool{false, true} {
+		if old && change.Status == "A" {
+			continue
+		}
+		data, err := p.changedContent(ctx, base, change.Paths[0], old)
+		if err != nil || buildConstraint(data) != nil || specialDirective.Match(data) {
+			return false
+		}
+	}
+	return true
 }
 
 // TestSchemaParityAudit can add internal/graph as a terminal source reader.
@@ -812,7 +822,7 @@ func (p *Planner) onlyLoadInputs(ctx context.Context, g *Graph, m *Manifest, cha
 func (m Manifest) onlyLoadPackages(audit bool) bool {
 	want := []string{m.Module + "/" + loadClientDir}
 	if audit {
-		want = append(want, m.Module+"/internal/graph")
+		want = append(want, m.Module+graphPackageSuffix)
 	}
 	for _, target := range m.Targets {
 		if !slices.Equal(m.Packages[target.Runner], want) {
@@ -841,6 +851,9 @@ func (p *Planner) Validate(ctx context.Context, m Manifest, target string, packa
 	}
 	if !slices.Equal(m.Targets, policy.Targets) {
 		return nil, fmt.Errorf("selection policy does not match checkout")
+	}
+	if !m.ValidBenchmark() || m.Benchmark == benchmarkUnrelated && !m.benchmarkRootsUnaffected() {
+		return nil, fmt.Errorf("invalid microbenchmark decision")
 	}
 	head, err := p.exec(ctx, p.Env, "git", "rev-parse", "HEAD")
 	if err != nil {
@@ -970,6 +983,7 @@ func (m Manifest) ValidJobScope() bool {
 func (m Manifest) Summary() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## Test selection\n\nMode: **%s**\n\nScope: **%s**\n\n%s\n\nTest jobs: **%d**\n\n", m.Mode, m.Scope, m.Reason, len(m.Matrix.Include))
+	fmt.Fprintf(&b, "PR microbenchmarks: **%s** — %s\n\n", m.Benchmark.Action, m.Benchmark.Reason)
 	if m.Mode == "full" {
 		deep := "included"
 		if !m.Deep {
@@ -1010,9 +1024,9 @@ func (m Manifest) Summary() string {
 	}
 	switch m.Scope {
 	case ScopeBenchOnly:
-		b.WriteString("Product builds, CLI wiring smoke and microbenchmarks are skipped. The complete bench/load tests, lint and separate workflows remain enabled.\n")
+		b.WriteString("Product builds and CLI wiring smoke are skipped. The complete bench/load tests, lint and separate workflows remain enabled.\n")
 	case ScopeDocsOnly:
-		b.WriteString("Product builds, lint, runtime smoke and benchmarks are skipped. Planning, CI result and separate security checks remain enabled.\n")
+		b.WriteString("Product builds, lint and runtime smoke are skipped. Planning, CI result and separate security checks remain enabled.\n")
 	default:
 		b.WriteString("Full lint, builds, the macOS build and security checks remain enabled.\nAffected-run coverage is partial and is not uploaded as whole-repository coverage.\n")
 	}

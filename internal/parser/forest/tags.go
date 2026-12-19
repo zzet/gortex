@@ -162,4 +162,3 @@ func emitDefinition(
 		FilePath: filePath, Line: startLine,
 	})
 }
-

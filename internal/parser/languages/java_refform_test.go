@@ -89,6 +89,9 @@ public class Worker extends Base implements Runnable, Closeable {
 			t.Errorf("expected EdgeReferences -> %s (ref_context=inherit)", want)
 			continue
 		}
+		if e.From != "app/Worker.java::Worker" {
+			t.Errorf("inherit -> %s attributed to %s, want the declaring class", want, e.From)
+		}
 		if e.Origin != graph.OriginASTResolved {
 			t.Errorf("inherit -> %s Origin = %q, want OriginASTResolved (else cross_pkg_guard reverts it)", want, e.Origin)
 		}
