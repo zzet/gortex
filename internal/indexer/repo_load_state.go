@@ -343,9 +343,9 @@ func (mi *MultiIndexer) DeclareRepos(entries []config.RepoEntry) {
 // Called off the serving path before checkout seeding and again when warmup
 // takes its own snapshot of the config. DeclareRepos publishes lexical roots
 // before the socket serves; this enriches those declarations without resetting
-// progress or a registration that raced with warmup. A repository already recorded keeps its record;
-// one that is no longer configured and not registered is dropped, so a stale
-// entry can never read as loading forever.
+// progress or a registration that raced with warmup. Keep records for live
+// registrations and durable withdrawals. Drop other records absent from the
+// config so a stale entry can never read as loading forever.
 func (mi *MultiIndexer) ExpectRepos(entries []config.RepoEntry) {
 	mi.expectRepos(entries, true)
 }
@@ -377,7 +377,7 @@ func (mi *MultiIndexer) expectRepos(entries []config.RepoEntry, inspect bool) {
 		}
 		next := make([]RepoLoad, 0, len(records)+len(added))
 		for i, rec := range records {
-			if wanted[i] || rec.State.Ready() {
+			if wanted[i] || rec.State.Ready() || rec.State == RepoLoadUntracking {
 				next = append(next, rec)
 			}
 		}
