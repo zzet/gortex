@@ -85,7 +85,7 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		var waitErr error
 		node, receipt, waitErr = s.pendingSymbolTarget(ctx, id)
 		if waitErr != nil {
-			return mcp.NewToolResultError(mutationLockError("move", waitErr)), nil
+			return mutationLockToolResult("move", waitErr), nil
 		}
 		if receipt != "" {
 			return symbolEditPendingResult(id, receipt), nil
@@ -393,8 +393,12 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	for _, edit := range callerEdits {
 		plans = append(plans, plannedSource{path: edit.absPath, before: edit.origContent, existed: true})
 	}
+	ctx = s.withMutationLockMeta(ctx, "move_symbol", "")
 	ctx, release, lockErr := lockPlannedSources(ctx, plans)
 	if lockErr != nil {
+		if busy := mutationLockBusyResult("move", lockErr); busy != nil {
+			return busy, nil
+		}
 		return mcp.NewToolResultError(lockErr.Error()), nil
 	}
 	defer release()
@@ -1387,8 +1391,12 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 	if calleeDeleted && !calleeInCaller {
 		plans = append(plans, plannedSource{path: calleeAbs, before: calleeContent, existed: true})
 	}
+	ctx = s.withMutationLockMeta(ctx, "inline_symbol", "")
 	ctx, release, lockErr := lockPlannedSources(ctx, plans)
 	if lockErr != nil {
+		if busy := mutationLockBusyResult("inline", lockErr); busy != nil {
+			return busy, nil
+		}
 		return mcp.NewToolResultError(lockErr.Error()), nil
 	}
 	defer release()

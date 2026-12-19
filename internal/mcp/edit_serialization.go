@@ -25,6 +25,9 @@ const (
 )
 
 var mutationReceiptSequence = epochMutationSequence()
+var mutationLockSequence atomic.Uint64
+
+var errMutationLockBusy = errors.New("exclusive file lock busy: held past half its max hold")
 
 // mutationPathLocks serializes read-modify-write tool calls per on-disk path.
 // MCP requests can run concurrently, and atomic rename only makes each write
@@ -37,9 +40,145 @@ var mutationPathLocks = struct {
 }{byPath: make(map[string]*mutationPathLock)}
 
 type mutationPathLock struct {
-	token chan struct{}
-	refs  int
+	mu          sync.Mutex
+	held        bool
+	operation   string
+	mutationID  string
+	mutationSeq uint64
+	acquiredAt  time.Time
+	maxHold     time.Duration
+	changed     chan struct{}
+	refs        int
 }
+
+func (l *mutationPathLock) isHeld() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.held
+}
+
+func (l *mutationPathLock) holderSnapshotLocked() mutationLockHolderSnapshot {
+	return mutationLockHolderSnapshot{
+		Operation:   l.operation,
+		MutationID:  l.mutationID,
+		MutationSeq: l.mutationSeq,
+		AcquiredAt:  l.acquiredAt,
+		MaxHold:     l.maxHold,
+	}
+}
+
+type mutationLockMetaKey struct{}
+
+type mutationLockMeta struct {
+	operation   string
+	mutationID  string
+	mutationSeq uint64
+	maxHold     time.Duration
+}
+
+func mutationLockMetaFrom(ctx context.Context) mutationLockMeta {
+	meta, _ := ctx.Value(mutationLockMetaKey{}).(mutationLockMeta)
+	return meta
+}
+
+func (s *Server) withMutationLockMeta(ctx context.Context, operation, mutationID string) context.Context {
+	existing := mutationLockMetaFrom(ctx)
+	if operation != "" {
+		existing.operation = operation
+	}
+	if mutationID != "" {
+		existing.mutationID = mutationID
+		existing.mutationSeq = 0
+	}
+	if existing.maxHold <= 0 {
+		if timeout := s.toolCallTimeout(); timeout > 0 {
+			existing.maxHold = timeout
+		} else if deadline, ok := ctx.Deadline(); ok {
+			if remaining := time.Until(deadline); remaining > 0 {
+				existing.maxHold = remaining
+			}
+		}
+	}
+	return context.WithValue(ctx, mutationLockMetaKey{}, existing)
+}
+
+func effectiveMutationLockMaxHold(ctx context.Context, meta mutationLockMeta, now time.Time) time.Duration {
+	maxHold := meta.maxHold
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := deadline.Sub(now); remaining > 0 && (maxHold <= 0 || remaining < maxHold) {
+			maxHold = remaining
+		}
+	}
+	return maxHold
+}
+
+type mutationLockHolderSnapshot struct {
+	Operation   string
+	MutationID  string
+	MutationSeq uint64
+	AcquiredAt  time.Time
+	MaxHold     time.Duration
+}
+
+func (h mutationLockHolderSnapshot) operationLabel() string {
+	if h.Operation == "" {
+		return "unknown"
+	}
+	return h.Operation
+}
+
+func (h mutationLockHolderSnapshot) mutationIDLabel() string {
+	if h.MutationID != "" {
+		return h.MutationID
+	}
+	if h.MutationSeq > 0 {
+		return fmt.Sprintf("lock-%d", h.MutationSeq)
+	}
+	return "none"
+}
+
+func formatHoldDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d == 0 {
+		return "0s"
+	}
+	if d < time.Millisecond {
+		return d.Round(time.Microsecond).String()
+	}
+	if d < time.Second {
+		return d.Round(time.Millisecond).String()
+	}
+	return d.Round(10 * time.Millisecond).String()
+}
+
+type mutationLockWaitError struct {
+	err     error
+	holder  mutationLockHolderSnapshot
+	elapsed time.Duration
+}
+
+func (e *mutationLockWaitError) Error() string {
+	return fmt.Sprintf("%s (held by operation=%s mutation_id=%s for %s)",
+		e.err.Error(), e.holder.operationLabel(), e.holder.mutationIDLabel(), formatHoldDuration(e.elapsed))
+}
+
+func (e *mutationLockWaitError) Unwrap() error { return e.err }
+
+type mutationLockBusyError struct {
+	path    string
+	holder  mutationLockHolderSnapshot
+	elapsed time.Duration
+}
+
+func (e *mutationLockBusyError) Error() string {
+	return fmt.Sprintf("%s (operation=%s mutation_id=%s held_for=%s max_hold=%s)",
+		errMutationLockBusy.Error(), e.holder.operationLabel(), e.holder.mutationIDLabel(),
+		formatHoldDuration(e.elapsed), formatHoldDuration(e.holder.MaxHold))
+}
+
+func (e *mutationLockBusyError) Unwrap() error { return errMutationLockBusy }
 
 // mutationReindexOutcome is the complete freshness state produced after a disk
 // mutation. A receipt identifies admitted publication work that can outlive the
@@ -193,35 +332,107 @@ func acquireMutationPath(ctx context.Context, path string) (context.Context, fun
 // Keeping that key through acquisition also keeps release independent of any
 // later symlink change.
 func acquireMutationPathKey(ctx context.Context, path string) (func(), error) {
+	return acquireMutationPathKeyWithMeta(ctx, path, mutationLockMetaFrom(ctx))
+}
+
+func acquireMutationPathKeyWithMeta(ctx context.Context, path string, meta mutationLockMeta) (func(), error) {
 	mutationPathLocks.Lock()
 	entry := mutationPathLocks.byPath[path]
 	if entry == nil {
-		entry = &mutationPathLock{token: make(chan struct{}, 1)}
-		entry.token <- struct{}{}
+		entry = &mutationPathLock{}
 		mutationPathLocks.byPath[path] = entry
 	}
 	entry.refs++
 	mutationPathLocks.Unlock()
 
-	select {
-	case <-entry.token:
-		if err := ctx.Err(); err != nil {
-			entry.token <- struct{}{}
-			releaseMutationPathRef(path, entry)
-			return nil, err
-		}
-	case <-ctx.Done():
-		releaseMutationPathRef(path, entry)
-		return nil, ctx.Err()
-	}
+	seq := meta.mutationSeq
 
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			entry.token <- struct{}{}
+	for {
+		entry.mu.Lock()
+		if !entry.held {
+			if err := ctx.Err(); err != nil {
+				entry.mu.Unlock()
+				releaseMutationPathRef(path, entry)
+				return nil, err
+			}
+			now := time.Now()
+			if meta.mutationID == "" && seq == 0 {
+				seq = mutationLockSequence.Add(1)
+			}
+			entry.held = true
+			entry.operation = meta.operation
+			entry.mutationID = meta.mutationID
+			entry.mutationSeq = seq
+			entry.acquiredAt = now
+			entry.maxHold = effectiveMutationLockMaxHold(ctx, meta, now)
+			entry.mu.Unlock()
+
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					entry.mu.Lock()
+					entry.held = false
+					entry.operation = ""
+					entry.mutationID = ""
+					entry.mutationSeq = 0
+					entry.acquiredAt = time.Time{}
+					entry.maxHold = 0
+					if entry.changed != nil {
+						close(entry.changed)
+						entry.changed = nil
+					}
+					entry.mu.Unlock()
+					releaseMutationPathRef(path, entry)
+				})
+			}, nil
+		}
+
+		now := time.Now()
+		elapsed := now.Sub(entry.acquiredAt)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		if err := ctx.Err(); err != nil {
+			snap := entry.holderSnapshotLocked()
+			entry.mu.Unlock()
 			releaseMutationPathRef(path, entry)
-		})
-	}, nil
+			return nil, &mutationLockWaitError{err: err, holder: snap, elapsed: elapsed}
+		}
+		if entry.maxHold > 0 && elapsed >= entry.maxHold/2 {
+			snap := entry.holderSnapshotLocked()
+			entry.mu.Unlock()
+			releaseMutationPathRef(path, entry)
+			return nil, &mutationLockBusyError{path: path, holder: snap, elapsed: elapsed}
+		}
+		if entry.changed == nil {
+			entry.changed = make(chan struct{})
+		}
+		changed := entry.changed
+		entry.mu.Unlock()
+
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			waitErr := ctx.Err()
+			entry.mu.Lock()
+			var snap mutationLockHolderSnapshot
+			var heldFor time.Duration
+			hasHolder := entry.held
+			if hasHolder {
+				snap = entry.holderSnapshotLocked()
+				heldFor = time.Since(entry.acquiredAt)
+				if heldFor < 0 {
+					heldFor = 0
+				}
+			}
+			entry.mu.Unlock()
+			releaseMutationPathRef(path, entry)
+			if hasHolder {
+				return nil, &mutationLockWaitError{err: waitErr, holder: snap, elapsed: heldFor}
+			}
+			return nil, waitErr
+		}
+	}
 }
 
 // acquireMutationPaths locks a mutation set in lexical path order. A stable
@@ -251,9 +462,13 @@ func acquireMutationPaths(ctx context.Context, paths []string) (context.Context,
 	}
 	sort.Strings(ordered)
 
+	meta := mutationLockMetaFrom(ctx)
+	if meta.mutationID == "" && meta.mutationSeq == 0 && len(ordered) > 0 {
+		meta.mutationSeq = mutationLockSequence.Add(1)
+	}
 	releases := make([]func(), 0, len(ordered))
 	for _, key := range ordered {
-		release, err := acquireMutationPathKey(ctx, key)
+		release, err := acquireMutationPathKeyWithMeta(ctx, key, meta)
 		if err != nil {
 			for i := len(releases) - 1; i >= 0; i-- {
 				releases[i]()

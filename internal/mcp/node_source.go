@@ -325,7 +325,10 @@ func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *grap
 	}
 	lockCtx, release, err := acquireMutationPath(ctx, absPath)
 	if err != nil {
-		return nil, "", ctx.Err()
+		if ctx.Err() != nil || errors.Is(err, errMutationLockBusy) {
+			return nil, "", err
+		}
+		return nil, "", nil
 	}
 	defer release()
 	if live := s.readerFor(ctx).GetNode(id); live != nil {
@@ -364,7 +367,7 @@ func (s *Server) pendingSymbolTarget(ctx context.Context, id string) (node *grap
 func (s *Server) pendingReferenceTarget(ctx context.Context, id, op string) (*graph.Node, *mcp.CallToolResult) {
 	node, receipt, waitErr := s.pendingSymbolTarget(ctx, id)
 	if waitErr != nil {
-		return nil, mcp.NewToolResultError(mutationLockError(op, waitErr))
+		return nil, mutationLockToolResult(op, waitErr)
 	}
 	if receipt != "" {
 		return nil, symbolEditPendingResult(id, receipt)
