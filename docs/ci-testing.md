@@ -223,6 +223,32 @@ successful tests and lint, and the exact skips. Use `ci:full` and rerun the
 whole workflow if an input was missed. To remove the exemption, restore
 standard scheduling and gate requirements together, leaving selection intact.
 
+### PR microbenchmarks
+
+The `benchmark` job runs one iteration of every benchmark in
+`internal/parser/languages`, `internal/query` and `internal/graph` together.
+Run it locally with `go run ./scripts/ci-test --benchmark`. It is not a
+performance measurement or a release gate.
+
+On a standard affected PR, CI can omit this job only for verified test-only
+edits outside those packages. The Linux package census must cover every
+benchmark package. The graph schema audit still runs in the test matrix;
+it is not itself a benchmark input. Changes to graph's own tests, any other
+benchmark package, shared code or test helpers keep the whole command.
+
+Query benchmarks index the checkout itself, not just imported packages.
+Even unrelated production Go and Markdown can change their input. The
+audited `.gortex.yaml` excludes `**/*_test.go`; recheck that exclusion and
+any overriding includes before accepting a new configuration for skips.
+An unrecognized configuration, changed build constraints, an empty diff,
+macOS selection or a full PR keeps the job. The `docs-only` and `bench-only`
+exemptions above take precedence. Non-PR events still omit the job.
+
+The summary and sealed manifest record the decision and reason. **CI result**
+requires exactly success or an authorized skip. If in doubt, use `ci:full`
+and rerun the whole workflow. To roll back, restore the standard PR job and
+the corresponding result requirement together.
+
 ### Comparison and package discovery
 
 `scripts/ci-select` (using the shared `internal/citest` package) selects changes
@@ -255,14 +281,35 @@ legitimate zero-package plan is explicit. It still gets builds, lint and runtime
 smoke checks unless its scope is `docs-only`. It cannot substitute for a failed
 plan.
 
-## Test build cache
+## Go caches
+
+In `ci.yml`, pull requests (including forks) and manual runs restore caches
+but never save them. A miss runs the same commands from scratch. Only pushes
+and scheduled runs on `main` can populate caches. Other workflows have their
+own policies.
+
+- `plan` saves a small `go-plan-` cache, separate from product builds. The
+  final `CI result` tool uses no cache.
+- `build-native` saves `go-build-` on Windows and macOS. `build-linux-static`
+  saves it on Linux, where lint, tagged builds and microbenchmarks also
+  restore it. Build tags share one archive; Go checks individual build inputs.
+- Both keys include OS, architecture, the running Go version and a hash of
+  `go.mod` and `go.sum`. Only a successful producer saves on a miss. The
+  linter's own cache uses its action's refresh interval and the same trusted
+  runs; the PR formatting pass does not manage a second cache.
+
+The race smoke and manual parser stress jobs read the Linux `go-test-`
+cache without refreshing it.
 
 Test jobs restore one Go build and module cache per OS. Only `main` saves it:
 the `mcp` job, which compiles the most test code on every OS, saves a new entry
 on the first push or nightly run of each day (key: OS, architecture, Go
 version, `go.sum` hash and UTC date). A run that was cancelled or never reached
 the test step does not save. Pull requests restore it and never save their own,
-so PR entries cannot evict `main`'s cache.
+so these jobs do not compete with `main` for cache space.
+
+If cold builds regress, revert the affected cache steps in `ci.yml` and
+their policy check. A full test selection does not change cache behavior.
 
 ## Test partitions
 
@@ -332,6 +379,20 @@ globals, environment or files) passes when it reruns alone, so it shows up as
 flaky rather than as a failure. Treat a recurring flaky title as a bug: its
 first-attempt output names the batch it failed in.
 
+The **Isolated reruns** section appears only when a partition attempts a
+retry, even if it cannot start. It shows the total number of rerun processes,
+elapsed time and the ten most expensive attempts. The job log lists every
+attempt. Each row identifies a single test, a whole batch by its
+original log tag, or a whole package by its rerun log tag. Time includes process
+startup and, for a package, any build work in `go test`. The budget left is
+measured when the process finishes. A cancelled process counts up to its exit;
+an attempt blocked before launch costs zero. Neither first attempts nor the
+individual test durations inside a rerun are added to the total.
+
+Use these costs to prioritize investigation. Passing alone does not establish
+whether the defect is in the test or the product. Reverting the reporting change
+leaves retry policy, deadlines and the CI result gate unchanged.
+
 The job log line `runs N tests (Xs by the duration table; M tests not in it)`
 says how many tests the table does not know yet; regenerate the table when M
 grows.
@@ -350,7 +411,7 @@ For standard affected PRs, a small Linux race smoke uses the existing production
 `TestComposeWiresTheLeaseManagerIntoTheRESTSurface` to supplement imports with
 runtime handler/transport coverage. Standard CI retains all-OS default builds
 (Linux in `build-onnx`), static/tagged builds, complete lint, module tidiness,
-CGO flag checks and the PR benchmarks.
+CGO flag checks and [input-dependent PR microbenchmarks](#pr-microbenchmarks).
 
 Only full-suite Linux coverage goes to Codecov. Affected-run coverage is kept in
 explicitly named `affected-coverage-*` artifacts and is never presented as
@@ -358,6 +419,16 @@ whole-repository coverage. The stable **CI result** job checks the planner,
 scope and expected job outcomes. It rejects missing or contradictory decisions,
 failed, cancelled, or unexpectedly skipped work. It does not replace separate security
 checks or change administrative rulesets.
+
+One exception: when a `test` or `build-native` macOS row never ran because
+GitHub could not give it a runner, the gate does not count it as a failure.
+GitHub reports these rows as "The job was not acquired by Runner of type
+hosted" during macOS capacity shortages. The gate lists the run's jobs and
+accepts the need only when every row that did not succeed is a macOS row that
+was cancelled with no runner and no steps. It then prints a warning naming
+those rows. A macOS row that started and then failed or was cancelled still
+fails the gate, as does a row on any other OS or any other job. If the job list
+cannot be read, the gate stays strict.
 
 ## Validation and expected scope
 

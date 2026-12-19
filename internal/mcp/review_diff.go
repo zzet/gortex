@@ -1036,7 +1036,7 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 	var impact map[string]*analysis.ImpactResult
 	var coverageKnown bool
 	if opts.needImpact {
-		impact = s.reviewImpact(ctx, diffResult.ChangedSymbols)
+		impact = s.reviewImpact(ctx, diffResult.ChangedSymbols, checks)
 		if repoAllowed && len(diffResult.ChangedSymbols) > 0 {
 			coverageKnown = s.coverageKnownForDiff(ctx, opts.repoPrefix, diffResult.ChangedFiles)
 		}
@@ -1779,7 +1779,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 	var impact map[string]*analysis.ImpactResult
 	var coverageKnown bool
 	if opts.needImpact && repoAllowed {
-		impact = s.reviewImpact(ctx, diffResult.ChangedSymbols)
+		impact = s.reviewImpact(ctx, diffResult.ChangedSymbols, checks)
 		if len(diffResult.ChangedSymbols) > 0 {
 			coverageKnown = s.coverageKnownForDiff(ctx, opts.repoPrefix, diffResult.ChangedFiles)
 		}

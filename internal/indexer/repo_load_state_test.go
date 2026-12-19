@@ -659,14 +659,14 @@ func TestResolveRecoveredRepoGuardsPublicationAndInvalidatesReach(t *testing.T) 
 	releaseLane()
 
 	type reachRes struct {
-		d1        []reach.Entry
-		hit       bool
-		truncated bool
+		d1     []reach.Entry
+		hit    bool
+		status reach.Status
 	}
 	lookupCh := make(chan reachRes, 1)
 	go func() {
-		d1, _, _, hit, truncated := reach.LookupContext(t.Context(), g, "provider/lib.go::SharedProviderFunc")
-		lookupCh <- reachRes{d1: d1, hit: hit, truncated: truncated}
+		d1, _, _, hit, status := reach.LookupContext(t.Context(), g, "provider/lib.go::SharedProviderFunc")
+		lookupCh <- reachRes{d1: d1, hit: hit, status: status}
 	}()
 	select {
 	case res := <-lookupCh:
@@ -681,7 +681,7 @@ func TestResolveRecoveredRepoGuardsPublicationAndInvalidatesReach(t *testing.T) 
 	select {
 	case res := <-lookupCh:
 		require.True(t, res.hit)
-		require.False(t, res.truncated)
+		require.False(t, res.status.Incomplete())
 		assert.ElementsMatch(t, []string{"provider/lib.go::LocalCaller", "recovered/main.go::RecoveredCaller"}, reachIDs(res.d1))
 	case <-time.After(5 * time.Second):
 		t.Fatal("reach lookup stayed blocked after ResolveRecoveredRepo released")
@@ -783,10 +783,13 @@ func TestResolveRecoveredRepoInvalidatesReachOnPartialWriteRefusal(t *testing.T)
 		}
 		mi.savePendingCrossRepoRepoints(resolver.CrossRepoRetryState{Repoints: repoints}, resolver.RetryBridgeSaveMeta{})
 
+		const caller = file + "::Caller"
+		base.AddNode(&graph.Node{ID: caller, Name: "Caller", Kind: graph.KindFunction, FilePath: file, RepoPrefix: "recovered"})
+		base.AddEdge(&graph.Edge{From: caller, To: file + "::Sink", Kind: graph.EdgeCalls, FilePath: file, Line: 3})
 		reach.BuildIndex(store)
 		d1, _, _, hit, _ := reach.LookupCached(store, file+"::Sink")
 		require.True(t, hit, "fixture must start from a cached reach record")
-		require.Empty(t, d1, "placeholder sources are not function nodes in reach tiers")
+		require.Equal(t, []string{caller}, reachIDs(d1), "only the real caller belongs in reach")
 
 		// Accept repoint batch 1 (256 rows), refuse repoint batch 2 (4 rows).
 		repointCalls := 0
@@ -804,11 +807,20 @@ func TestResolveRecoveredRepoInvalidatesReachOnPartialWriteRefusal(t *testing.T)
 		_, _, _, hit, _ = reach.LookupCached(store, file+"::Sink")
 		assert.False(t, hit, "committed first repoint batch must invalidate cached reach records despite second-batch refusal")
 
-		d1, _, _, hit, truncated := reach.LookupContext(t.Context(), store, file+"::Sink")
+		d1, _, _, hit, status := reach.LookupContext(t.Context(), store, file+"::Sink")
 		require.True(t, hit)
-		require.False(t, truncated)
-		assert.Contains(t, reachIDs(d1), "recovered/main.go::Sym0",
-			"fresh reach lookup must observe the committed first repoint batch")
+		require.False(t, status.Incomplete())
+		assert.Equal(t, []string{caller}, reachIDs(d1), "repointed value producers are not callers")
+
+		// Verify the committed prefix and refused tail on the dataflow graph.
+		for _, from := range []string{repoints[0].NewFrom, repoints[total-1].OldFrom} {
+			edges := store.GetOutEdges(from)
+			require.Len(t, edges, 1, "expected a value flow from %s", from)
+			assert.Equal(t, graph.EdgeValueFlow, edges[0].Kind)
+			assert.Equal(t, file+"::Sink", edges[0].To)
+		}
+		assert.Empty(t, store.GetOutEdges(repoints[0].OldFrom))
+		assert.Empty(t, store.GetOutEdges(repoints[total-1].NewFrom))
 	})
 
 	t.Run("npm restub committed before import refusal invalidates reach", func(t *testing.T) {
@@ -903,9 +915,9 @@ func TestResolveRecoveredRepoInvalidatesReachOnPartialWriteRefusal(t *testing.T)
 		_, _, _, hit, _ = reach.LookupCached(store, "oldlib/index.ts::f")
 		assert.False(t, hit, "committed caller restub must invalidate cached reach records despite refused import update")
 
-		d1, _, _, hit, truncated := reach.LookupContext(t.Context(), store, "oldlib/index.ts::f")
+		d1, _, _, hit, status := reach.LookupContext(t.Context(), store, "oldlib/index.ts::f")
 		require.True(t, hit)
-		require.False(t, truncated)
+		require.False(t, status.Incomplete())
 		assert.Empty(t, reachIDs(d1), "oldlib/index.ts::f must no longer report restubbed app/app.ts::run as a caller")
 	})
 

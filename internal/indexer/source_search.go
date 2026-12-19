@@ -27,18 +27,43 @@ func (idx *Indexer) DecodeSourceSearchText(path string, src []byte) []byte {
 	return src
 }
 
-// CurrentSourceSearchFiles enumerates admitted current sources without a graph
-// route. Config/content/size exclusions are the indexer's, while ignore files
-// are read from this checkout rather than cached from its canonical sibling.
-// Scope is applied before reading sources and before any result limit.
+// SourceSearchFileEntry is one admitted current source: its slash-separated
+// path relative to the checkout root and the size the walk already observed.
+// The size is the admission decision's evidence, never authority to read past
+// the shared source-search byte bound; readers recheck it on the opened handle.
+type SourceSearchFileEntry struct {
+	Path string
+	Size int64
+}
+
+// CurrentSourceSearchFiles enumerates admitted current source paths. It is
+// CurrentSourceSearchFileEntries without the sizes, retained for callers that
+// only need the path list.
 func (idx *Indexer) CurrentSourceSearchFiles(ctx context.Context, root string, allow, allowDir func(string) bool, maxFiles int, patterns []string) ([]string, error) {
+	entries, err := idx.CurrentSourceSearchFileEntries(ctx, root, allow, allowDir, maxFiles, patterns)
+	if err != nil {
+		return nil, err
+	}
+	files := make([]string, len(entries))
+	for i, entry := range entries {
+		files[i] = entry.Path
+	}
+	return files, nil
+}
+
+// CurrentSourceSearchFileEntries enumerates admitted current sources without a
+// graph route, returning the size the walk already obtained for each. Config,
+// content and size exclusions are the indexer's, while ignore files are read
+// from this checkout rather than cached from its canonical sibling. Scope is
+// applied before reading sources and before any result limit.
+func (idx *Indexer) CurrentSourceSearchFileEntries(ctx context.Context, root string, allow, allowDir func(string) bool, maxFiles int, patterns []string) ([]SourceSearchFileEntry, error) {
 	ignores := excludes.NewHierarchicalWithDiagnostics(root, dirIgnoreFiles, func(dir string, m *excludes.Matcher) {
 		idx.warnExcludedNegationsAt(m, dir)
 	})
 	matcher := idx.sourceSearchMatcher(patterns)
 	content := idx.newContentAdmissionGate()
 	untracked := idx.newUntrackedAssetGate(ctx, root)
-	var files []string
+	var files []SourceSearchFileEntry
 	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -91,7 +116,7 @@ func (idx *Indexer) CurrentSourceSearchFiles(ctx context.Context, root string, a
 		if maxFiles > 0 && len(files) >= maxFiles {
 			return fmt.Errorf("%w: %d admitted files", ErrSourceSearchBudget, maxFiles)
 		}
-		files = append(files, filepath.ToSlash(rel))
+		files = append(files, SourceSearchFileEntry{Path: filepath.ToSlash(rel), Size: info.Size()})
 		return nil
 	})
 	return files, err

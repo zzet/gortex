@@ -278,10 +278,10 @@ func TestLookupNotStarvedByOtherRepoWriters(t *testing.T) {
 		"package app\nfunc Run() {}\nfunc Start() { Run() }\nfunc Extra() { Run() }\n")
 
 	started := time.Now()
-	d1, _, _, hit, truncated := reach.LookupContext(t.Context(), g, "lib/lib.go::Hello")
+	d1, _, _, hit, status := reach.LookupContext(t.Context(), g, "lib/lib.go::Hello")
 	elapsed := time.Since(started)
 	require.True(t, hit)
-	require.False(t, truncated, "impact on lib degraded to a lower bound after %s behind a patch of app", elapsed)
+	require.False(t, status.Incomplete(), "impact on lib degraded to a lower bound after %s behind a patch of app", elapsed)
 	require.Less(t, elapsed, time.Second)
 	require.Equal(t, []string{"lib/lib.go::Local"}, reachIDs(d1))
 	require.NoError(t, finishApp())
@@ -388,9 +388,9 @@ func TestConcurrentRepoPatchTails(t *testing.T) {
 				}
 			}()
 			wg.Wait()
-			d1, _, _, hit, truncated := reach.LookupContext(t.Context(), g, "lib/lib.go::Local")
-			if !hit || truncated {
-				t.Fatalf("final lookup hit=%v truncated=%v", hit, truncated)
+			d1, _, _, hit, status := reach.LookupContext(t.Context(), g, "lib/lib.go::Local")
+			if !hit || status.Incomplete() {
+				t.Fatalf("final lookup hit=%v status=%+v", hit, status)
 			}
 			if got := reachIDs(d1); len(got) != 3 {
 				t.Fatalf("callers of Local after the last patch = %v, want Extra0..Extra2", got)

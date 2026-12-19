@@ -51,7 +51,7 @@ func TestSQLiteHasLanguageEmptyStore(t *testing.T) {
 }
 
 // TestSQLiteHasLanguageNarrowsToNamedNodes pins the documented boundary:
-// the `name <> ''` predicate is what makes the partial index eligible, so
+// the predicate that excludes empty names is what makes the partial index eligible, so
 // the probe answers "are there NAMED nodes in this language". A language
 // present only as unnamed nodes reads as absent. Every caller gates a
 // pass over symbols, so that is the intended question — but it is a real

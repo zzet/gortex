@@ -430,6 +430,7 @@ func TestBarrelEditThatMovesNoBindingLeavesItsImportersAlone(t *testing.T) {
 		t.Errorf("caller.ts is re-derived although the barrel moved no binding (dependents %v)", report.ClosureDependentPaths)
 	}
 }
+
 // TestProviderEdgeYieldsOnlyToARebindingOfTheSameCall pins what counts as the
 // current source contradicting a provider's edge below: the pass binds the
 // same call (same caller, kind, line and called name) to another target that

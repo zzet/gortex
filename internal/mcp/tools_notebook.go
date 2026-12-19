@@ -20,12 +20,13 @@ const notebookTimeFormat = time.RFC3339Nano
 // they can be committed to git and reviewed in PRs.
 //
 // Surface:
-//   notebook_save  — create or update an entry
-//   notebook_find  — case-insensitive substring search over
-//                    title / body / tags
-//   notebook_list  — every entry sorted Updated DESC
-//   notebook_show  — return a single entry by ID
-//   notebook_used  — bump UsedCount + LastUsed (resets TTL)
+//
+//	notebook_save  — create or update an entry
+//	notebook_find  — case-insensitive substring search over
+//	                 title / body / tags
+//	notebook_list  — every entry sorted Updated DESC
+//	notebook_show  — return a single entry by ID
+//	notebook_used  — bump UsedCount + LastUsed (resets TTL)
 //
 // 30-day TTL pruner runs at every save: entries unused (or never
 // touched after Updated) for longer than that age out.

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"os"
 	"path/filepath"
 	"sort"
@@ -52,7 +53,7 @@ func (s *Server) registerCodingTools() {
 
 	s.addTool(
 		mcp.NewTool("explain_change_impact",
-			mcp.WithDescription("Given a list of symbols you plan to modify, returns risk-tiered blast radius: d=1 will break, d=2 likely affected, d=3 needs testing. Includes affected processes and communities."),
+			mcp.WithDescription("Estimate the blast radius of changing declarations. Total affected includes direct dependents (depth 1) and indirect dependents (depths 2 and 3), counted once at the nearest depth. Locals and parameters are not dependents or supported targets; select their enclosing declaration. Verified parameter types count through the declaring callable. Totals include inferred parameter-type users (inferred_count); inspect these signatures separately. Their callers are not followed and they do not raise risk. Aliases without a resolved type edge can be missed. Includes affected processes and communities."),
 			mcp.WithString("ids", mcp.Required(), mcp.Description("Comma-separated list of symbol IDs to modify")),
 			mcp.WithBoolean("summary_only", mcp.Description("Return only by_depth_counts (e.g. {1:3, 2:12}) and drop the per-depth row lists — the cheapest blast-radius shape when you only need the headline counts.")),
 			mcp.WithNumber("offset", mcp.Description("Skip this many affected rows (in depth order) before returning by_depth — pairs with limit to page a large blast radius.")),
@@ -2715,6 +2716,22 @@ func (s *Server) buildBlastRadius(ctx context.Context, workingSet []*graph.Node)
 			set[cn.ID] = true
 		}
 	}
+	return formatBlastRadius(callersByFile, func(yield func(*graph.Node) bool) {
+		for _, sym := range workingSet {
+			if sym == nil {
+				continue
+			}
+			for _, tn := range eng.GetTesters(sym.ID) {
+				if !yield(tn) {
+					return
+				}
+			}
+		}
+	})
+}
+
+// formatBlastRadius presents the selected evidence without doing another walk.
+func formatBlastRadius(callersByFile map[string]map[string]bool, testers iter.Seq[*graph.Node]) map[string]any {
 	callerFiles := make([]string, 0, len(callersByFile))
 	for f := range callersByFile {
 		callerFiles = append(callerFiles, f)
@@ -2737,23 +2754,16 @@ func (s *Server) buildBlastRadius(ctx context.Context, workingSet []*graph.Node)
 	type testRef struct{ file, function string }
 	testSeen := make(map[string]bool)
 	var tests []testRef
-	anyTesters := false
-	for _, sym := range workingSet {
-		if sym == nil {
+	for tn := range testers {
+		if tn == nil {
 			continue
 		}
-		for _, tn := range eng.GetTesters(sym.ID) {
-			if tn == nil {
-				continue
-			}
-			anyTesters = true
-			key := tn.FilePath + "\x1f" + tn.Name
-			if testSeen[key] {
-				continue
-			}
-			testSeen[key] = true
-			tests = append(tests, testRef{file: tn.FilePath, function: tn.Name})
+		key := tn.FilePath + "\x1f" + tn.Name
+		if testSeen[key] {
+			continue
 		}
+		testSeen[key] = true
+		tests = append(tests, testRef{file: tn.FilePath, function: tn.Name})
 	}
 	sort.Slice(tests, func(i, j int) bool {
 		if tests[i].file != tests[j].file {
@@ -2781,7 +2791,7 @@ func (s *Server) buildBlastRadius(ctx context.Context, workingSet []*graph.Node)
 		br["covering_tests_total"] = totalTests
 		br["covering_tests_truncated"] = true
 	}
-	if !anyTesters {
+	if totalTests == 0 {
 		br["warning"] = "no covering tests found"
 	}
 	return br

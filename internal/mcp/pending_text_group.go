@@ -73,7 +73,10 @@ func (r *pendingTextRoot) walkGrouped(ctx context.Context, relative string, expe
 	var stamps []pendingTextPathStamp
 	for i, part := range parts {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, false, r.refuseGroup(err)
+			// Cancellation is a property of this walk, not of the borrowed
+			// directory group. Storing it would turn a later verification
+			// under a fresh context into a permanent error.
+			return nil, nil, false, err
 		}
 		path = filepath.Join(path, part)
 		info, err := r.lstat(dir, part)

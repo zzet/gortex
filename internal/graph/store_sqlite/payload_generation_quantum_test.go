@@ -319,7 +319,7 @@ func TestPayloadRetirementQuantumSerializesConcurrentResumeHints(t *testing.T) {
 }
 
 func TestPayloadRetirementQuantumRejectsInvalidAndMaintenanceHandles(t *testing.T) {
-	for _, s := range []*Store{nil, &Store{}} {
+	for _, s := range []*Store{nil, {}} {
 		progress, err := s.RetirePayloadGenerationQuantum(t.Context(), 1, nil)
 		require.ErrorIs(t, err, ErrCatalogInvalidValue)
 		require.Equal(t, PayloadRetirementProgress{}, progress)
