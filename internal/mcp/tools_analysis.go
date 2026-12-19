@@ -722,7 +722,10 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		return mcp.NewToolResultError("ids is required"), nil
 	}
 
-	ids := splitSymbolIDField(idsStr)
+	ids, ambiguous := s.resolveImpactTargets(ctx, splitSymbolIDField(idsStr))
+	if ambiguous != nil {
+		return s.symbolDisambiguationResult(ctx, req, "explain_change_impact", ambiguous.name, ambiguous.candidates)
+	}
 
 	// Wait briefly for the edits these symbols' relations depend on, then
 	// answer; whatever is still lagging is labelled, not refused.
@@ -741,6 +744,12 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	communities, processes := s.tryImpactAnalysisSnapshots()
 	walkCtx := impactWalkContext(impactCtx, freshness)
 	impactReader := s.readerFor(walkCtx)
+	// An id still waiting on a pending edit is labelled by the barrier, not
+	// reported as unknown.
+	var unresolved []string
+	if label.state == "" {
+		ids, unresolved = splitUnresolvedImpactIDs(impactReader, ids)
+	}
 	if impactTargetFileFromContext(ctx) == "" {
 		if refusal := refuseBindingImpactTargets(walkCtx, impactReader, ids); refusal != nil {
 			return refusal, nil
@@ -768,6 +777,12 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	}
 	applyImpactStatus(result, impact)
 	label.apply(result)
+	if len(unresolved) > 0 {
+		// The ids that didn't resolve have an unknown blast radius, so the
+		// answer covers only part of the change.
+		result["unresolved_ids"] = unresolved
+		result["complete"] = false
+	}
 
 	// GNX-3: by_depth_counts is the headline; the heavy by_depth rows are
 	// paged (offset / limit) or dropped (summary_only) so the agent gets the
@@ -820,6 +835,11 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 				result["contract_risk_upgrade"] = "risk raised to HIGH — type is a contract boundary with breaking drift"
 			}
 		}
+	}
+	if len(unresolved) > 0 && impact.Risk == analysis.RiskLow {
+		impact.Risk = analysis.RiskMedium
+		impact.RefreshSummary()
+		result["unresolved_risk_upgrade"] = "risk raised to MEDIUM — some ids could not be resolved, so their impact is unknown"
 	}
 	result["risk"] = impact.Risk
 	result["summary"] = impact.Summary
