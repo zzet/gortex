@@ -89,6 +89,168 @@ func seedCostTestGeneration(
 	return genID
 }
 
+func TestRetainedLayerShapesParityAndPaging(t *testing.T) {
+	store, req := payloadLifecycleRaceStore(t, "retained-shapes")
+	stopStoreBackgroundReaders(store)
+	ctx := t.Context()
+	require.NoError(t, store.EnsureRowCounters(ctx))
+	catalog := store.Catalog()
+	base, err := catalog.CreateViewGeneration(ctx, ViewGeneration{
+		OwnerKind: req.OwnerKind, GraphID: req.GraphID, GenerationKind: "dedicated", State: ViewGenerationReady,
+	})
+	require.NoError(t, err)
+	req.BaseGenerationID = base
+	commit := seedCostTestGeneration(t, store, req, "commit-layer", 4096, 3, 5, true, ViewGenerationReady)
+	req.BaseGenerationID = commit
+	req.GenerationKind = "dirty"
+	dirty := seedCostTestGeneration(t, store, req, "dirty-layer", 1024, 2, 1, true, ViewGenerationSuperseded)
+
+	// Neither the base nor the child is in the commit's page. Missing and
+	// duplicate IDs must not create additional entries.
+	ids := make([]int64, retirementShapesBatch+2)
+	for i := range ids {
+		ids[i] = dirty + 1 + int64(i)
+	}
+	ids[0], ids[1] = commit, commit
+	ids[retirementShapesBatch], ids[retirementShapesBatch+1] = dirty, base
+	retirement, err := catalog.RetirementCandidateShapes(ctx, ids)
+	require.NoError(t, err)
+	costs, err := catalog.GenerationPayloadCosts(ctx, ids)
+	require.NoError(t, err)
+
+	// Both projections must honor the bound reader pool.
+	release := holdReaderPool(t, store.db)
+	defer release()
+	bg, cancel := context.WithTimeout(graph.WithBackgroundReadPool(ctx), 5*time.Second)
+	defer cancel()
+	bound := graph.BindReadContext(store, bg).(*Store).Catalog()
+	plain, err := bound.RetainedLayerSnapshot(bg, nil, ids, false)
+	require.NoError(t, err)
+	priced, err := bound.RetainedLayerSnapshot(bg, nil, ids, true)
+	require.NoError(t, err)
+	require.Len(t, plain.Layers, 3)
+	require.Len(t, priced.Layers, 3)
+	for _, id := range []int64{base, commit, dirty} {
+		want := retirement[id]
+		require.Equal(t, RetainedLayerShape{State: want.State, HasChildren: want.HasChildren}, plain.Layers[id])
+		require.Equal(t, want.State, priced.Layers[id].State)
+		require.Equal(t, want.HasChildren, priced.Layers[id].HasChildren)
+		require.Equal(t, costs.Costs[id], priced.Layers[id].Cost)
+	}
+	require.Equal(t, EstimateIndexedPayloadBytes(3, 5), priced.Layers[commit].Cost.IndexedBytesEstimate)
+	require.True(t, priced.Layers[commit].HasChildren)
+	require.False(t, priced.Layers[dirty].HasChildren)
+	require.Equal(t, req.OwnerKind, priced.Layers[commit].OwnerKind)
+	require.Equal(t, "commit", priced.Layers[commit].GenerationKind)
+	require.Equal(t, base, priced.Layers[commit].BaseGenerationID)
+	require.Equal(t, "dedicated", priced.Layers[commit].BaseGenerationKind)
+	require.Equal(t, commit, priced.Layers[dirty].BaseGenerationID)
+	require.Equal(t, "commit", priced.Layers[dirty].BaseGenerationKind)
+	require.Equal(t, req.CheckoutID, priced.Layers[dirty].CheckoutID)
+	require.Equal(t, "dirty-layer", priced.Layers[dirty].LayerID)
+	require.Empty(t, priced.Layers[base].CheckoutID)
+	require.Empty(t, priced.Layers[base].LayerID)
+	require.Zero(t, priced.Layers[base].BaseGenerationID)
+	require.Empty(t, priced.Layers[base].BaseGenerationKind)
+	require.Equal(t, PayloadCostKnown, priced.Layers[base].Cost.Accounting)
+	require.Zero(t, priced.Layers[base].Cost.IndexedBytesEstimate)
+}
+
+func TestRetainedLayerPointReadsHonorBoundPool(t *testing.T) {
+	store, req := payloadLifecycleRaceStore(t, "retained-point-reads")
+	stopStoreBackgroundReaders(store)
+	cat := store.Catalog()
+	const family = "retained-point-family"
+	require.NoError(t, cat.UpsertRepositoryFamily(t.Context(), RepositoryFamily{FamilyID: family, CommonDirIdentity: "common", State: "ready"}))
+	require.NoError(t, cat.UpsertCheckout(t.Context(), Checkout{
+		CheckoutID: req.CheckoutID, FamilyID: family, Incarnation: "first", State: CheckoutStateReady,
+		DesiredMode: CheckoutModeAutomatic, EffectiveMode: CheckoutModeAutomatic,
+	}))
+	parent := seedCostTestGeneration(t, store, req, "gap", 100, 2, 1, true, ViewGenerationReady)
+	req.BaseGenerationID = parent
+	tip := seedCostTestGeneration(t, store, req, "tip", 100, 2, 1, true, ViewGenerationReady)
+	for _, tc := range []struct {
+		name       string
+		held       *sql.DB
+		background bool
+	}{
+		{"interactive occupied", store.db, true},
+		{"background occupied", store.backgroundDB, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := holdReaderPool(t, tc.held)
+			defer release()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			reader := cat
+			if tc.background {
+				reader = store.WithReadContext(graph.WithBackgroundReadPool(ctx)).Catalog()
+			}
+			snapshot, err := reader.RetainedLayerSnapshot(ctx, nil, []int64{tip}, true)
+			require.NoError(t, err)
+			require.NotContains(t, snapshot.Layers, parent)
+			row, found, err := reader.GetViewGeneration(ctx, snapshot.Layers[tip].BaseGenerationID)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, parent, row.GenerationID)
+			checkout, found, err := reader.GetCheckout(ctx, row.CheckoutID)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, family, checkout.FamilyID)
+		})
+	}
+}
+
+func TestRetainedLayerShapesUnknownCounters(t *testing.T) {
+	store, req := payloadLifecycleRaceStore(t, "retained-counters")
+	stopStoreBackgroundReaders(store)
+	ctx := t.Context()
+	require.NoError(t, store.EnsureRowCounters(ctx))
+	catalog := store.Catalog()
+	base := seedListedGeneration(t, store, req, req.GraphID, "base")
+	req.BaseGenerationID = base
+	layer := seedCostTestGeneration(t, store, req, "layer", 2048, 3, 4, true, ViewGenerationReady)
+	ids := []int64{base, layer}
+
+	// Unseeded counters cannot price even a physically present counter row.
+	store.rowCountersReady.Store(false)
+	unseeded, err := catalog.RetainedLayerSnapshot(ctx, nil, ids, true)
+	require.NoError(t, err)
+	require.Equal(t, PayloadCostUnknown, unseeded.Layers[base].Cost.Accounting)
+	require.Equal(t, PayloadCostUnknown, unseeded.Layers[layer].Cost.Accounting)
+	require.Equal(t, int64(2048), unseeded.Layers[layer].Cost.SourceBytes)
+	require.Zero(t, unseeded.Layers[layer].Cost.IndexedBytesEstimate)
+	store.rowCountersReady.Store(true)
+
+	_, err = store.writerDB.ExecContext(ctx, `UPDATE `+rowCountsTable+` SET nodes = ? WHERE view_gen = ?`, int64(math.MaxInt64), layer)
+	require.NoError(t, err)
+	saturated, err := catalog.RetainedLayerSnapshot(ctx, nil, []int64{layer}, true)
+	require.NoError(t, err)
+	require.Equal(t, int64(math.MaxInt64), saturated.Layers[layer].Cost.IndexedBytesEstimate)
+
+	_, err = store.writerDB.ExecContext(ctx, `UPDATE `+rowCountsTable+` SET edges = -1 WHERE view_gen = ?`, layer)
+	require.NoError(t, err)
+	partial, err := catalog.GenerationPayloadCosts(ctx, ids)
+	require.NoError(t, err)
+	require.Equal(t, PayloadCostPartial, partial.Accounting)
+	priced, err := catalog.RetainedLayerSnapshot(ctx, nil, ids, true)
+	require.NoError(t, err)
+	require.Equal(t, partial.Costs[base], priced.Layers[base].Cost)
+	require.Equal(t, partial.Costs[layer], priced.Layers[layer].Cost)
+	require.Equal(t, unseeded.Layers[layer].Cost, priced.Layers[layer].Cost)
+
+	_, err = store.writerDB.ExecContext(ctx, `DROP TABLE `+rowCountsTable)
+	require.NoError(t, err)
+	plain, err := catalog.RetainedLayerSnapshot(ctx, nil, ids, false)
+	require.NoError(t, err)
+	require.True(t, plain.Layers[base].HasChildren)
+	require.True(t, store.RowCountersReady(), "unpriced lookups must not probe counters")
+	fallback, err := catalog.RetainedLayerSnapshot(ctx, nil, ids, true)
+	require.NoError(t, err)
+	require.False(t, store.RowCountersReady())
+	require.Equal(t, unseeded, fallback)
+}
+
 func TestGenerationPayloadCostsShapesAndStates(t *testing.T) {
 	store, req := payloadLifecycleRaceStore(t, "gen-costs-shapes")
 	ctx := context.Background()

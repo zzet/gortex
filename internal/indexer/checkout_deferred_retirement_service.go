@@ -260,7 +260,9 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 			l.deferredRetirementLastRemoved.Store(time.Now().Unix())
 			l.forgetDeferredRetirement(generationID, owners[generationID], true)
 			l.unparkRetirement(generationID)
-			// The Store reported the base the removal released.
+			if progress.ReleasedSupersededBase > 0 {
+				l.oweRetirement(progress.ReleasedSupersededBase)
+			}
 		} else if errors.Is(retireErr, store_sqlite.ErrCatalogNotFound) {
 			l.forgetDeferredRetirement(generationID, owners[generationID], false)
 		} else if retirementStillReferenced(retireErr) {
