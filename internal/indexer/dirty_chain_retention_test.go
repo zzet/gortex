@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -27,33 +29,6 @@ import (
 // body the background goroutine runs), off the edit's measured build: the
 // coordinator schedules one after every publication at the soft depth, and a
 // quiet interval between edits is exactly when it would run.
-
-// chainCoordinatorOn is an inert chained coordinator over f. Its
-// compactions start without waiting for a quiet interval: the harness runs
-// them between edits, when nothing else runs.
-func chainCoordinatorOn(t *testing.T, f *coordinatorFixture, cfg CheckoutCoordinatorConfig) *CheckoutCoordinator {
-	t.Helper()
-	c := f.inertCoordinator(t, cfg)
-	c.compaction.quiet = -1
-	return c
-}
-
-// chainDirtyGenerations lists every working-tree generation the catalog holds
-// for the fixture's checkout, whatever its state.
-func chainDirtyGenerations(t *testing.T, f *coordinatorFixture) []store_sqlite.ViewGeneration {
-	t.Helper()
-	rows, err := f.catalog.ListViewGenerations(context.Background(), store_sqlite.ViewGenerationFilter{CheckoutID: f.checkoutID})
-	if err != nil {
-		t.Fatalf("list generations: %v", err)
-	}
-	var out []store_sqlite.ViewGeneration
-	for _, row := range rows {
-		if row.GenerationKind == DirtyLayerGenerationKind {
-			out = append(out, row)
-		}
-	}
-	return out
-}
 
 // chainRetainedRows sums the physical payload rows of the given generations,
 // and returns the largest single generation's count.
@@ -87,20 +62,6 @@ func chainStoreUsedBytes(t *testing.T, f *coordinatorFixture) int64 {
 	_ = db.QueryRow(`PRAGMA page_size`).Scan(&size)
 	return (pages - free) * size
 }
-
-// retentionTree is 20 one-file packages and 20 files of one package, plus the
-// module file: independent and same-package edits in one checkout.
-func retentionTree() map[string]string {
-	tree := map[string]string{"go.mod": "module " + accumulatedDirtyModule + "\n\ngo 1.22\n"}
-	for i := 0; i < retentionUnits; i++ {
-		for _, layout := range []accumulatedDirtyLayout{accumulatedDirtyIndependent, accumulatedDirtySamePackage} {
-			tree[accumulatedDirtyUnitPath(layout, i)] = accumulatedDirtyUnitSource(layout, i, false, false)
-		}
-	}
-	return tree
-}
-
-const retentionUnits = 20
 
 // retentionEditRecord is one edit of the retention sequence.
 type retentionEditRecord struct {

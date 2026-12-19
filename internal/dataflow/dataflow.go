@@ -107,16 +107,6 @@ func (e *Engine) WithRefiner(r *Refiner) *Engine {
 	return e
 }
 
-// IsDataflowKind returns true for the three edge kinds the BFS
-// traverses.
-func IsDataflowKind(k graph.EdgeKind) bool {
-	switch k {
-	case graph.EdgeValueFlow, graph.EdgeArgOf, graph.EdgeReturnsTo:
-		return true
-	}
-	return false
-}
-
 // FlowBetween returns up to maxPaths shortest paths from sourceID
 // to sinkID, walking forward over dataflow edges. Returns nil when
 // no path exists within maxDepth hops.
@@ -168,7 +158,7 @@ func (e *Engine) FlowBetweenWithTier(sourceID, sinkID string, maxDepth, maxPaths
 		}
 		out := e.g.GetOutEdges(nodeID)
 		for _, ed := range out {
-			if !IsDataflowKind(ed.Kind) {
+			if !graph.IsDataflowKind(ed.Kind) {
 				continue
 			}
 			if visited[ed.To] {

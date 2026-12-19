@@ -512,7 +512,11 @@ type attribution struct {
 	SubagentFiles []string
 	SharedFiles   []string
 	Unattributed  []string
-	Capped        bool
+	// OtherRepoFiles are the session's writes in tracked repos other than the
+	// diffed one, repo-prefixed. The diff does not cover those repos, so
+	// whether the files are still dirty is unknown.
+	OtherRepoFiles []string
+	Capped         bool
 }
 
 // addOwned appends file to OwnedFiles and, by who wrote it, to SubagentFiles
@@ -582,8 +586,14 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 		byMain[key] = byMain[key] || main
 		bySubagent[key] = bySubagent[key] || subagent
 	}
+	var otherRepoFiles []string
 	for _, raw := range st.WrittenPaths {
 		rel := repoRelativeForOwnership(raw, repoRoot)
+		if dirty[rel] == "" {
+			if f := otherRepoFile(raw, repoRoot); f != "" {
+				otherRepoFiles = append(otherRepoFiles, f)
+			}
+		}
 		if rel == "" {
 			continue
 		}
@@ -602,7 +612,7 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 		}
 	}
 
-	result := attribution{Attributed: true, Capped: st.WrittenPathsTruncated}
+	result := attribution{Attributed: true, OtherRepoFiles: otherRepoFiles, Capped: st.WrittenPathsTruncated}
 	for key, original := range dirty {
 		if !owned[key] {
 			result.Unattributed = append(result.Unattributed, original)
@@ -621,6 +631,35 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 		}
 	}
 	return result
+}
+
+// otherRepoFile maps a captured write target into the repo-prefixed spelling
+// the graph uses, when it belongs to a tracked repo other than the one at
+// diffedRoot. Returns "" otherwise.
+func otherRepoFile(raw, diffedRoot string) string {
+	path, _, _ := strings.Cut(strings.TrimSpace(raw), "::")
+	if path == "" {
+		return ""
+	}
+	path = filepath.Clean(path)
+	if filepath.IsAbs(path) {
+		repo, ok := trackedRepoForPath(path)
+		if !ok || repo.Prefix == "" || repo.Path == filepath.Clean(diffedRoot) {
+			return ""
+		}
+		rel := repoRelativeForOwnership(path, repo.Path)
+		if rel == "" {
+			return ""
+		}
+		return repo.Prefix + "/" + rel
+	}
+	path = filepath.ToSlash(path)
+	for _, repo := range hookTrackedReposFn() {
+		if repo.Prefix != "" && repo.Path != filepath.Clean(diffedRoot) && strings.HasPrefix(path, repo.Prefix+"/") {
+			return path
+		}
+	}
+	return ""
 }
 
 // symbolOwnerFile resolves a changed symbol to the repo-relative,

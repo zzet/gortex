@@ -812,8 +812,19 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 			physicalErr = closeErr
 		}()
 		passClock := newPhaseClock(&report.PassSteps)
-		if err := window.openSettling(ctx); err != nil {
-			return err
+		// A layer with no file to index, no file to delete, and no recovered
+		// payload writes no node, edge, mask, or tombstone rows — only layer
+		// metadata — so it has no use for the bulk window's cache shape.
+		// Opening one would still take the store's pinned writer and
+		// checkpoint lease, and wait out (or fail on) another build's open or
+		// a running checkpoint. Deletion-only layers still write delete masks
+		// and orphaned pathless-stub tombstones proportional to the deletion,
+		// and a prepared build learns its plan inside prepare, so both keep
+		// the window.
+		if prepare != nil || adopted || len(plan.indexed) > 0 || len(plan.deleted) > 0 {
+			if err := window.openSettling(ctx); err != nil {
+				return err
+			}
 		}
 		passClock.lap("window_open")
 		if prepare != nil {
@@ -2284,6 +2295,7 @@ func (p *builderPathPayload) semanticCarryOver(
 	}
 	carriedEdges := p.edgesByPath[graphPath]
 	taken := make([]bool, len(carriedEdges))
+	candidates := builderEdgeCandidates{edges: carriedEdges, taken: taken}
 	baseAtPath := p.baseEdgesAt(graphPath, baseNodes, baseOutEdges, baseInEdges)
 	var rebound *builderReboundSites // built on the first provider edge the pass did not derive
 	for _, below := range baseAtPath {
@@ -2291,10 +2303,7 @@ func (p *builderPathPayload) semanticCarryOver(
 			continue
 		}
 		found := false
-		for i, edge := range carriedEdges {
-			if taken[i] {
-				continue
-			}
+		for i, edge := range candidates.forEdge(below) {
 			if builderEdgeEquivalent(edge, below) {
 				taken[i], found = true, true
 				break
@@ -2481,11 +2490,12 @@ func (p *builderPathPayload) matchesBase(
 	carriedEdges := p.edgesByPath[graphPath]
 	baseAtPath := p.baseEdgesAt(graphPath, baseNodes, baseOutEdges, baseInEdges)
 	matched := make([]bool, len(baseAtPath))
+	candidates := builderEdgeCandidates{edges: baseAtPath, taken: matched}
 	var leftover []*graph.Edge
 	for _, edge := range carriedEdges {
 		found := false
-		for i, candidate := range baseAtPath {
-			if matched[i] || !builderEdgeEquivalent(edge, candidate) {
+		for i, candidate := range candidates.forEdge(edge) {
+			if !builderEdgeEquivalent(edge, candidate) {
 				continue
 			}
 			matched[i], found = true, true
@@ -2497,24 +2507,30 @@ func (p *builderPathPayload) matchesBase(
 	}
 	// Second pass: an edge a semantic provider confirmed in the layer below.
 	// See builderEdgeEquivalentBelow.
-	remaining := leftover[:0]
-	for _, edge := range leftover {
-		found := false
-		for i, candidate := range baseAtPath {
-			if matched[i] || !providerBelow || !builderEdgeEquivalentBelow(edge, candidate, changed, p.survivors) {
-				continue
+	if providerBelow {
+		remaining := leftover[:0]
+		for _, edge := range leftover {
+			found := false
+			for i, candidate := range candidates.forEdge(edge) {
+				if !builderEdgeEquivalentBelow(edge, candidate, changed, p.survivors) {
+					continue
+				}
+				matched[i], found = true, true
+				break
 			}
-			matched[i], found = true, true
-			break
+			if !found {
+				remaining = append(remaining, edge)
+			}
 		}
-		if !found {
-			remaining = append(remaining, edge)
-		}
+		leftover = remaining
 	}
-	leftover = remaining
 	// Third pass over what is left: one import statement, two spellings of
-	// the same fact. See builderSameImportRelation.
+	// the same fact. The representative may have a different To, so this
+	// pass cannot use the exact/provider index.
 	for _, edge := range leftover {
+		if edge.Kind != graph.EdgeImports {
+			return false
+		}
 		found := false
 		for i, candidate := range baseAtPath {
 			if matched[i] || !builderSameImportRelation(edge, candidate, changed) {
@@ -2562,7 +2578,7 @@ func builderSameImportRelation(carried, base *graph.Edge, changed map[string]str
 	if carried == nil || base == nil {
 		return false
 	}
-	if carried.Kind != graph.EdgeImports || base.Kind != graph.EdgeImports {
+	if carried.Kind != graph.EdgeImports || base.Kind != graph.EdgeImports || carried.From != base.From || carried.Line != base.Line {
 		return false
 	}
 	if carried.To == base.To || carried.To == "" || base.To == "" {
@@ -2902,7 +2918,9 @@ func builderEdgeEquivalent(carried, base *graph.Edge) bool {
 	if carried == nil || base == nil {
 		return carried == base
 	}
-	return reflect.DeepEqual(*carried, *base)
+	// A provider-confirmed row often shares its key with an AST edge
+	// but has a different origin. Leave it for the provider pass.
+	return carried.Origin == base.Origin && reflect.DeepEqual(*carried, *base)
 }
 
 // builderSemanticEdgeBelow reports whether an edge of the layer below was
@@ -2953,24 +2971,30 @@ func builderEdgeEquivalentBelow(carried, base *graph.Edge, changed, survivors ma
 	left.Confidence, right.Confidence = 0, 0
 	left.ConfidenceLabel, right.ConfidenceLabel = "", ""
 	left.Tier, right.Tier = "", ""
-	left.Meta, right.Meta = builderWithoutSemanticMeta(left.Meta), builderWithoutSemanticMeta(right.Meta)
-	return reflect.DeepEqual(left, right)
+	left.Meta, right.Meta = nil, nil
+	return reflect.DeepEqual(left, right) && builderSameNonSemanticMeta(carried.Meta, base.Meta)
 }
 
-// builderWithoutSemanticMeta returns meta without the keys semantic
-// confirmation adds, or nil when nothing else is left.
-func builderWithoutSemanticMeta(meta map[string]any) map[string]any {
-	out := make(map[string]any, len(meta))
-	for key, value := range meta {
-		if key == "semantic_source" || key == "confirmed_from_origin" {
+// Only the provider pass normalizes empty and nil metadata. Compare the
+// remaining entries without copying either map or treating a missing key as nil.
+func builderSameNonSemanticMeta(left, right map[string]any) bool {
+	provenance := func(key string) bool {
+		return key == "semantic_source" || key == "confirmed_from_origin"
+	}
+	for key, value := range left {
+		if provenance(key) {
 			continue
 		}
-		out[key] = value
+		if other, ok := right[key]; !ok || !reflect.DeepEqual(value, other) {
+			return false
+		}
 	}
-	if len(out) == 0 {
-		return nil
+	for key := range right {
+		if _, ok := left[key]; !ok && !provenance(key) {
+			return false
+		}
 	}
-	return out
+	return true
 }
 
 // builderIDGoneFromChange reports whether a node identity lives in a path of

@@ -52,12 +52,9 @@ type ReviewPack struct {
 //     hunk text, sliced from the ChangeView by the symbol's [StartLine,EndLine]
 //     span (graph node range), falling back to a unified diff of the symbol's
 //     old/new source when the view carries no hunk lines for it.
-//   - Tier 2 (Callers): the direct callers of the changed symbols
-//     (impact.ByDepth[1]) rendered as full source, so the reviewer sees how the
-//     change is used.
-//   - Tier 3 (Outline): the broader neighbourhood (further callers /
-//     containing-file siblings, impact.ByDepth[2..]) as a compact outline —
-//     signatures only.
+//   - Tier 2 (Callers): direct structural dependents as full source.
+//   - Tier 3 (Outline): the deeper structural neighbourhood, signatures only.
+//     Inferred parameter types are not evidence of calls at either tier.
 //
 // The single token budget is filled tier 1 first, then tier 2, then tier 3. As
 // it fills, the lower tiers are demoted/truncated first: tier 3 is dropped before
@@ -160,7 +157,7 @@ func buildImpactEntries(g graph.Reader, view *ChangeView, impact *analysis.Impac
 
 	seen := map[string]bool{}
 
-	for _, e := range impact.ByDepth[1] {
+	for _, e := range impact.ScoredAtDepth(1) {
 		if changed[e.ID] || seen[e.ID] {
 			continue
 		}
@@ -196,7 +193,7 @@ func buildImpactEntries(g graph.Reader, view *ChangeView, impact *analysis.Impac
 	}
 	sort.Ints(depths)
 	for _, d := range depths {
-		for _, e := range impact.ByDepth[d] {
+		for _, e := range impact.ScoredAtDepth(d) {
 			if changed[e.ID] || seen[e.ID] {
 				continue
 			}

@@ -1,8 +1,9 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
 	"context"
-	"iter"
 	"os"
 	"path/filepath"
 	"testing"
@@ -94,16 +95,6 @@ func TestGoModuleBatchHonorsUntrackedReplace(t *testing.T) {
 			require.Contains(t, []string{"external-call::dep::example.org/library", "unresolved::extern::example.org/library::Hello"}, goModuleLifecycleCall(t, g).To)
 		})
 	}
-}
-
-type goModuleRetryScanStore struct {
-	goModulePublishScanCountingStore
-	definitions int
-}
-
-func (s *goModuleRetryScanStore) RepoNodeIdentitiesSeq(repos []string, kinds ...graph.NodeKind) iter.Seq[graph.RepoNodeIdentity] {
-	s.definitions++
-	return graph.RepoNodeIdentitiesSeq(s.Store, repos, kinds...)
 }
 
 func TestGoModuleRetrySkipsUnrelatedWorkspaceChanges(t *testing.T) {

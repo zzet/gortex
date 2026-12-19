@@ -92,6 +92,9 @@ const (
 	CoordinatorCycleTotal = "views_coordinator_cycle_total"
 	// CheckoutRefreshWALTotal counts coalesced interactive refresh attempts, not tickets or writes.
 	CheckoutRefreshWALTotal = "views_checkout_refresh_wal_total"
+	// CheckoutByteHandoffTotal counts checkout coordinator cycles interrupted or
+	// deferred by physical single-file byte mutations.
+	CheckoutByteHandoffTotal = "views_checkout_byte_handoff_total"
 	// CoordinatorBuildSeconds is how long one slot's build took.
 	CoordinatorBuildSeconds = "views_coordinator_build_seconds"
 	// ViewBuildAdmissionTotal counts admissions by priority and terminal outcome.
@@ -245,9 +248,20 @@ const (
 	// RefViewSelectionTotal counts ref-view selections by what serving the
 	// selector took.
 	RefViewSelectionTotal = "views_ref_view_selection_total"
-	// RefViewEvictedTotal counts ref-view generations the retention bounds
-	// collected, by which bound decided it.
+	// RefViewEvictedTotal counts bound-driven evictions by reason. Detaching a
+	// selector counts even if its payload survives; without a selector, count
+	// the generation when it is retired or queued for retirement.
 	RefViewEvictedTotal = "views_ref_view_evicted_total"
+	// RefViewProtectedOverBudgetBytes sums per-graph excess indexed bytes
+	// protected by warm selectors, their ancestors or durable holds.
+	RefViewProtectedOverBudgetBytes = "views_ref_view_protected_over_budget_bytes"
+	// RetainedLayerGraceBytes is the indexed excess permitted for recently
+	// displaced checkout layers in the last completed retained-layer sweep.
+	RetainedLayerGraceBytes = "views_retained_layer_grace_bytes"
+	// RefViewDisplacementTotal counts selector moves that displace a payload
+	// and moves or detachments that leave it held by another reference.
+	// Recovery and child deletion are not selector events.
+	RefViewDisplacementTotal = "views_ref_view_displacement_total"
 
 	// MaterializationTotal counts attempts to turn a route or a ref-view
 	// generation into a readable view.
@@ -605,6 +619,12 @@ const (
 	RefreshWALRetry   = "retry"
 )
 
+// Physical byte-mutation handoff events on a checkout coordinator.
+const (
+	ByteHandoffInterrupted    = "interrupted"
+	ByteHandoffDemandDeferred = "demand_deferred"
+)
+
 // Coordinator cycle outcomes.
 const (
 	OutcomeBuiltCommit   = "built_commit"
@@ -755,6 +775,12 @@ const (
 	RefViewCoalesced = "coalesced"
 	RefViewReclaimed = "reclaimed"
 	RefViewFailed    = "failed"
+)
+
+// Ref-view payload disposition after a selector moves or is detached.
+const (
+	RefViewDisplaced       = "displaced"
+	RefViewHeldByReference = "held_by_reference"
 )
 
 // Ref-view eviction reasons: which retention bound decided it.
@@ -920,6 +946,9 @@ var catalog = map[string]spec{
 	CheckoutRefreshWALTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelEvent, values: []string{RefreshWALRefused, RefreshWALRetry}},
 	}},
+	CheckoutByteHandoffTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelEvent, values: []string{ByteHandoffInterrupted, ByteHandoffDemandDeferred}},
+	}},
 	CoordinatorBuildSeconds: {kind: kindDuration, labels: []labelSpec{
 		{name: LabelSlot, values: []string{SlotCommit, SlotDirty}},
 	}},
@@ -1026,9 +1055,15 @@ var catalog = map[string]spec{
 			RefViewCoalesced, RefViewReclaimed, RefViewFailed,
 		}},
 	}},
+	RefViewDisplacementTotal: {kind: kindCounter, labels: []labelSpec{
+		{name: LabelOutcome, values: []string{RefViewDisplaced, RefViewHeldByReference}},
+	}},
 	RefViewEvictedTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelReason, values: []string{EvictedStale, EvictedOverCount, EvictedOverBytes}},
 	}},
+
+	RefViewProtectedOverBudgetBytes: {kind: kindGauge},
+	RetainedLayerGraceBytes:         {kind: kindGauge},
 
 	MaterializationTotal: {kind: kindCounter, labels: []labelSpec{
 		{name: LabelKind, values: []string{ViewWorktree, ViewRef}},

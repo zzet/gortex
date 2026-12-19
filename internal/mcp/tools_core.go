@@ -1356,6 +1356,7 @@ func (s *Server) registerCoreTools() {
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — restricts results to that scope's repositories. Ignored when an explicit repo / project / ref is also given.")),
 			mcp.WithString("min_tier", mcp.Description(minTierParamDescription)),
 			mcp.WithBoolean("include_speculative", mcp.Description(includeSpeculativeParamDescription)),
+			withCompactParam(),
 		),
 		s.handleFindImplementations,
 	)
@@ -1374,6 +1375,7 @@ func (s *Server) registerCoreTools() {
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — restricts results to that scope's repositories. Ignored when an explicit repo / project / ref is also given.")),
 			mcp.WithString("min_tier", mcp.Description(minTierParamDescription)),
 			mcp.WithBoolean("include_speculative", mcp.Description(includeSpeculativeParamDescription)),
+			withCompactParam(),
 		),
 		s.handleFindOverrides,
 	)
@@ -1394,6 +1396,7 @@ func (s *Server) registerCoreTools() {
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — restricts results to that scope's repositories. Ignored when an explicit repo / project / ref is also given.")),
 			mcp.WithString("min_tier", mcp.Description(minTierParamDescription)),
 			mcp.WithBoolean("include_speculative", mcp.Description(includeSpeculativeParamDescription)),
+			withCompactParam(),
 		),
 		s.handleGetClassHierarchy,
 	)
@@ -3010,9 +3013,13 @@ func (s *Server) handleGetFileSummary(ctx context.Context, req mcp.CallToolReque
 }
 
 func (s *Server) handleGetDependencies(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	target, err := req.RequireString("id")
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
+	}
+	id, candidates := s.resolveSymbolTarget(ctx, target)
+	if len(candidates) > 0 {
+		return s.symbolDisambiguationResult(ctx, req, "get_dependencies", target, candidates)
 	}
 	minTier := req.GetString("min_tier", "")
 	resolved, errResult := s.resolveScope(ctx, req, IntentReach)
@@ -3020,7 +3027,8 @@ func (s *Server) handleGetDependencies(ctx context.Context, req mcp.CallToolRequ
 		return errResult, nil
 	}
 	eng := s.engineFor(ctx)
-	if node := eng.GetSymbol(id); node != nil && !resolvedScopeAllowsNode(resolved, node) {
+	node := eng.GetSymbol(id)
+	if node != nil && !resolvedScopeAllowsNode(resolved, node) {
 		return symbolNotFoundGuidance(id), nil
 	}
 	opts := query.QueryOptions{
@@ -3033,6 +3041,11 @@ func (s *Server) handleGetDependencies(ctx context.Context, req mcp.CallToolRequ
 		RepoAllow:   resolved.RepoAllow,
 	}
 	sg := eng.GetDependencies(id, opts)
+	if node == nil && len(sg.Edges) == 0 {
+		// Nothing in the index answers to this id: an empty traversal would
+		// read as a real "none" rather than "unknown symbol".
+		return symbolNotFoundGuidance(id), nil
+	}
 	sg = filterSubGraphByResolvedScope(sg, resolved)
 	sg.FilterByMinTier(minTier)
 	sg.FilterSpeculative(req.GetBool("include_speculative", false))
@@ -3041,9 +3054,13 @@ func (s *Server) handleGetDependencies(ctx context.Context, req mcp.CallToolRequ
 }
 
 func (s *Server) handleGetDependents(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	target, err := req.RequireString("id")
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
+	}
+	id, candidates := s.resolveSymbolTarget(ctx, target)
+	if len(candidates) > 0 {
+		return s.symbolDisambiguationResult(ctx, req, "get_dependents", target, candidates)
 	}
 	minTier := req.GetString("min_tier", "")
 	resolved, errResult := s.resolveScope(ctx, req, IntentReach)
@@ -3051,7 +3068,8 @@ func (s *Server) handleGetDependents(ctx context.Context, req mcp.CallToolReques
 		return errResult, nil
 	}
 	eng := s.engineFor(ctx)
-	if node := eng.GetSymbol(id); node != nil && !resolvedScopeAllowsNode(resolved, node) {
+	node := eng.GetSymbol(id)
+	if node != nil && !resolvedScopeAllowsNode(resolved, node) {
 		return symbolNotFoundGuidance(id), nil
 	}
 	opts := query.QueryOptions{
@@ -3064,6 +3082,11 @@ func (s *Server) handleGetDependents(ctx context.Context, req mcp.CallToolReques
 		RepoAllow:   resolved.RepoAllow,
 	}
 	sg := eng.GetDependents(id, opts)
+	if node == nil && len(sg.Edges) == 0 {
+		// Nothing in the index answers to this id: an empty traversal would
+		// read as a real "none" rather than "unknown symbol".
+		return symbolNotFoundGuidance(id), nil
+	}
 	sg = filterSubGraphByResolvedScope(sg, resolved)
 	sg.FilterByMinTier(minTier)
 	sg.FilterSpeculative(req.GetBool("include_speculative", false))
@@ -3394,9 +3417,13 @@ func (s *Server) handleGetClassHierarchy(ctx context.Context, req mcp.CallToolRe
 }
 
 func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	target, err := req.RequireString("id")
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
+	}
+	id, candidates := s.resolveSymbolTarget(ctx, target)
+	if len(candidates) > 0 {
+		return s.symbolDisambiguationResult(ctx, req, "find_usages", target, candidates)
 	}
 	minTier := req.GetString("min_tier", "")
 
@@ -3440,6 +3467,11 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 		ExcludeTests: req.GetBool("exclude_tests", false),
 	}
 	sg := eng.FindUsagesScoped(id, opts)
+	if node == nil && len(sg.Edges) == 0 {
+		// Nothing in the index answers to this id: an empty result would
+		// read as "unused" rather than "unknown symbol".
+		return symbolNotFoundGuidance(id), nil
+	}
 	// Barrel re-export binding: a query on the public façade node
 	// (`src/middleware.ts::persist`) returns its own direct refs — consumer
 	// imports that bind to it — plus the canonical declaration's usages,

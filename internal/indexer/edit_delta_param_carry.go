@@ -71,3 +71,70 @@ func argOfIntoSurvivingOwner(frontier restubFrontier, param *graph.Node, edge *g
 	}
 	return &moved
 }
+
+// unchangedLocalArgumentReplay uses the fresh extraction of a re-derived Go
+// file to restore a bound same-file argument. Scoped dataflow starts at file
+// nodes, so it can miss the fresh arg_of from a node-less source.
+type unchangedLocalArgumentReplay struct {
+	prepared bool
+	local    map[string]string
+	raw      map[localArgumentSite]*graph.Edge
+}
+
+type localArgumentSite struct {
+	from, to       string
+	line, position int
+}
+
+// bind requires the same extraction and a surviving top-level function in the
+// recording file. A short spelling at the same line cannot establish either:
+// a changed receiver or import can emit a different argument at that line.
+// The caller has already checked the target parameter's owner and contract.
+func (r *unchangedLocalArgumentReplay) bind(stage *incrementalBatchStage, param *graph.Node, prior *graph.Edge) *graph.Edge {
+	if prior.Kind != graph.EdgeArgOf || prior.FilePath != stage.graphPath ||
+		!strings.HasSuffix(stage.graphPath, ".go") || !strings.Contains(prior.From, graph.UnresolvedMarker) {
+		return nil
+	}
+	if !r.prepared {
+		r.prepared = true
+		// The presentation fingerprint includes every raw edge and its site.
+		// The semantic fingerprint also checks the extracted declaration and
+		// lexical evidence. Missing or changed stamps cannot authorize replay.
+		if stage.result == nil || stage.resolutionStale || stage.legacyPath != "" ||
+			stage.storedGraph.metadata == "" || stage.storedGraph.semantic == "" ||
+			stage.storedGraph.metadata != stage.probe.fingerprints.metadata ||
+			stage.storedGraph.semantic != stage.probe.fingerprints.semantic {
+			return nil
+		}
+		r.local = make(map[string]string)
+		for _, n := range stage.result.Nodes {
+			if n != nil && n.Kind == graph.KindFunction && n.FilePath == stage.graphPath &&
+				n.ID == stage.graphPath+"::"+n.Name {
+				r.local[n.ID] = n.Name
+			}
+		}
+		r.raw = make(map[localArgumentSite]*graph.Edge)
+		for _, edge := range stage.result.Edges {
+			if edge == nil || edge.Kind != graph.EdgeArgOf || edge.FilePath != stage.graphPath {
+				continue
+			}
+			if pos, ok := argPositionFromMeta(edge.Meta); ok {
+				r.raw[localArgumentSite{edge.From, edge.To, edge.Line, pos}] = edge
+			}
+		}
+	}
+	owner, _, _ := strings.Cut(param.ID, "#param:")
+	name := r.local[owner]
+	position, ok := argPositionFromMeta(prior.Meta)
+	if name == "" || !ok {
+		return nil
+	}
+	edge := r.raw[localArgumentSite{prior.From, graph.UnresolvedMarker + name, prior.Line, position}]
+	if edge == nil {
+		return nil
+	}
+	// The unchanged extraction proves the site, but its raw row lacks the
+	// resolution provenance. Keep the prior complete bound row.
+	bound := *prior
+	return &bound
+}

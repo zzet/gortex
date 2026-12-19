@@ -1225,14 +1225,18 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	// bit (req.headProvenance), as every generation a pass builds records
 	// it. The Merkle baseline is the view below's; the counts are what the
 	// generation carries.
+	// The delta re-extracted only its own files, so the generation keeps the
+	// view's stale extractor versions for the next whole-root pass (#2526).
 	workspaceFP := ""
+	var prev graph.RepoIndexState
+	found := false
 	if r, ok := req.Base.(graph.RepoIndexStateReader); ok {
-		if prev, found, _ := r.GetRepoIndexState(req.RepoPrefix); found {
+		if prev, found, _ = r.GetRepoIndexState(req.RepoPrefix); found {
 			workspaceFP = prev.WorkspaceFP
 		}
 	}
 	if absRoot, err := filepath.Abs(req.RootPath); err == nil {
-		idx.persistRepoIndexState(handle, absRoot, workspaceFP, len(payload.Nodes), len(payload.Edges))
+		idx.persistRepoIndexStateOver(prev, found, handle, absRoot, workspaceFP, len(payload.Nodes), len(payload.Edges))
 	}
 	lap("write_state")
 	// The store materializes a builtin sentinel lazily, per generation, for

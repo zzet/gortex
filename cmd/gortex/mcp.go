@@ -31,6 +31,7 @@ import (
 
 var (
 	mcpIndex           string
+	mcpPrivateNotebook bool
 	mcpTransport       string
 	mcpPort            int
 	mcpBind            string
@@ -64,6 +65,7 @@ var mcpCmd = &cobra.Command{
 
 func init() {
 	mcpCmd.Flags().StringVar(&mcpIndex, "index", "", "repository path to index on startup")
+	mcpCmd.Flags().BoolVar(&mcpPrivateNotebook, "private-notebook", false, "use the user notebook cache instead of the repository notebook for embedded --index")
 	mcpCmd.Flags().StringVar(&mcpTransport, "transport", "stdio", "transport: stdio")
 	mcpCmd.Flags().IntVar(&mcpPort, "port", 8765, "port for HTTP server API when --server is set")
 	mcpCmd.Flags().BoolVar(&mcpWatch, "watch", false, "keep graph in sync with filesystem changes")
@@ -294,7 +296,7 @@ func prepareEmbeddedMCP(ctx context.Context, configPath, flagIndex string, logge
 	if cwdErr != nil {
 		launchCWD = ""
 	}
-	plan := resolveEmbeddedIndex(flagIndex, launchCWD, global)
+	plan := resolveEmbeddedIndex(flagIndex, launchCWD, mcpPrivateNotebook, global)
 	// The chosen root is checked as a served root, and so is the worktree a
 	// bare root maps to. The launch directory counts only when it is that
 	// root (an inferred index): a refused one serves nothing, and a host that
@@ -504,10 +506,7 @@ func serveEmbeddedMCP(cmd *cobra.Command, logger *zap.Logger, start embeddedMCPS
 	// stack reads (flag overrides config; GORTEX_TOOLS still overrides).
 	applyToolPresetFlags(cfg, mcpTools, mcpToolsMode)
 
-	// Side-store layout for the embedded path: every store partitions
-	// per-repo under the indexed repo path, and the notebook is repo-local
-	// (committed to git). When --cache-dir is unset, notes / memories still
-	// persist via the shared cache dir's sidecar.
+	// The notebook root comes from the index plan, independently of --cache-dir.
 	sideStoreCacheDir := mcpCacheDir
 	if sideStoreCacheDir == "" {
 		sideStoreCacheDir = platform.CacheDir()

@@ -1,10 +1,10 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
-	"encoding/json"
 	"testing"
 
-	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -18,17 +18,6 @@ func addOrphanSymbol(srv *Server, id string) {
 	srv.graph.AddNode(&graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: id, FilePath: "orphan.go",
 	})
-}
-
-// decodeJSONResult unmarshals a tool's JSON text content into a map.
-func decodeJSONResult(t *testing.T, res *mcplib.CallToolResult) map[string]any {
-	t.Helper()
-	require.False(t, res.IsError)
-	tc, ok := res.Content[0].(mcplib.TextContent)
-	require.True(t, ok)
-	var m map[string]any
-	require.NoError(t, json.Unmarshal([]byte(tc.Text), &m))
-	return m
 }
 
 // TestFindUsages_ZeroEdgeCaveat asserts find_usages attaches the

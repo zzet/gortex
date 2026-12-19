@@ -29,8 +29,8 @@ func TestResolveCSharp_VerbatimTypeReferencesBind(t *testing.T) {
 	New(g).ResolveAll()
 
 	wants := map[string]graph.EdgeKind{
-		"V.cs::Flow._e":            graph.EdgeTypedAs,
-		"V.cs::Flow.Make":          graph.EdgeReturns,
+		"V.cs::Flow._e":             graph.EdgeTypedAs,
+		"V.cs::Flow.Make":           graph.EdgeReturns,
 		"V.cs::Flow.Take#param:e@0": graph.EdgeTypedAs,
 	}
 	for from, kind := range wants {

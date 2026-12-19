@@ -12,6 +12,7 @@ import (
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/reach"
 )
 
 // detectDiffError gives failed repository discovery its own code and points
@@ -39,6 +40,7 @@ func (s *Server) registerAnalysisTools() {
 			mcp.WithString("project", mcp.Description("Narrow to the repositories in a project. Clamped and widened to the session workspace like repo.")),
 			mcp.WithString("workspace", mcp.Description("Restrict to the active workspace slug; daemon sessions may only name their own workspace.")),
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope). Clamped and widened to the session workspace like repo.")),
+			withScopeParams("ref"),
 		),
 		s.handleGetCommunities,
 	)
@@ -53,20 +55,23 @@ func (s *Server) registerAnalysisTools() {
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — its repositories narrow the flows, clamped to the session workspace.")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes; truncation metadata rides on the response.")),
+			withScopeParams("ref"),
 		),
 		s.handleGetProcesses,
 	)
 
 	s.addTool(
 		mcp.NewTool("detect_changes",
-			mcp.WithDescription("Maps uncommitted git changes to symbols in the graph and runs blast radius analysis. The key pre-commit review tool. changed_files and file_changes are the file-granular view (added/modified/deleted/renamed/untracked) and stay populated for changes that carry no indexed symbol, so an empty changed_symbols never means 'nothing changed'. Ignored files are not observed; staged and compare scopes read tracked git diff entries only."),
+			mcp.WithDescription("Map Git changes to symbols and analyze impact. Check changed_files and file_changes even when changed_symbols is empty. Ignored files are excluded; only unstaged and all include untracked files."),
 			mcp.WithString("scope", mcp.Description("unstaged (default), staged, all, or compare")),
+			mcp.WithString("path", mcp.Description("One literal file in the selected working tree (either path of a rename).")),
 			mcp.WithString("base_ref", mcp.Description("Branch/commit for compare scope (default: main)")),
 			mcp.WithString("repo", mcp.Description("Repository prefix or path (multi-repo mode); defaults to the lone tracked repo or the session's cwd-bound repo")),
 			mcp.WithBoolean("summary_only", mcp.Description("Return only by_depth_counts and drop the per-depth row lists — the cheapest blast-radius shape.")),
 			mcp.WithNumber("offset", mcp.Description("Skip this many affected rows (depth order) before returning by_depth — pairs with limit to page a large blast radius.")),
 			mcp.WithNumber("limit", mcp.Description("Max affected rows to return in by_depth (default 100). by_depth_counts always reports the full per-depth totals.")),
 			mcp.WithString("answer_deadline", mcp.Description("Opt-in RFC3339 deadline: past it, return a partial (complete:false, files_pending:true) and cancel. Set after wait_deadline.")),
+			withCompactParam(),
 		),
 		s.handleDetectChanges,
 	)
@@ -91,7 +96,8 @@ func (s *Server) registerAnalysisTools() {
 			mcp.WithString("project", mcp.Description("Restrict matches to repositories in a specific project.")),
 			mcp.WithString("workspace", mcp.Description("Restrict matches to the active workspace slug; daemon sessions may only name their own workspace.")),
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) -- its repositories and paths narrow the matches. Ignored for repositories when an explicit repo / project / ref is also given.")),
-			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
+			mcp.WithString("format", mcp.Description("Output format: json (default), text (line-addressable), gcx, or toon")),
+			withScopeParams("ref"),
 		),
 		s.handleSearchText,
 	)
@@ -379,36 +385,25 @@ func detectFreshnessKeys(repoPrefix string, diff *analysis.DiffResult) []string 
 }
 
 func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if result, answered := s.detectChangesByDeadline(ctx, req); answered {
+	target, err := s.resolveDetectTarget(ctx, req)
+	if err != nil {
+		return NewStructuredErrorResult(StructuredError{ErrorCode: ErrCodeInvalidArgument, Message: err.Error()}), nil
+	}
+	if result, answered := s.detectChangesByDeadline(ctx, req, target); answered {
 		return result, nil
 	}
+	return s.detectChanges(ctx, req, target)
+}
+
+func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, target detectTarget) (*mcp.CallToolResult, error) {
 	scope := req.GetString("scope", "unstaged")
 	baseRef := req.GetString("base_ref", "main")
-
-	// Resolve the working tree: explicit repo selector, lone tracked repo,
-	// or the session's cwd-bound repo. The "." fallback keeps the standalone
-	// (indexer-less) server working from its own cwd.
-	repoSelector := strings.TrimSpace(req.GetString("repo", ""))
+	repoRoot, repoPrefix := target.root, target.prefix
 	control := checkoutControlFromContext(ctx)
-	var repoRoot, repoPrefix string
-	var rootErr error
-	if control != nil && control.CheckoutScoped {
-		rootErr = control.validateRepoSelector(repoSelector)
-		repoRoot, repoPrefix = control.Checkout.RootPath, control.RepoPrefix
-	} else {
-		repoRoot, repoPrefix, rootErr = s.resolveDiffRoot(ctx, repoSelector)
-	}
-	if rootErr != nil {
-		return mcp.NewToolResultError(rootErr.Error()), nil
-	}
-	if scopeErr := s.repoPrefixInSessionScope(ctx, repoPrefix, repoPrefix); scopeErr != nil {
-		return mcp.NewToolResultError(scopeErr.Error()), nil
-	}
 	checkoutScoped := control != nil && control.CheckoutScoped
 	var pending bool
 	var freshnessErr error
 	var label relationFreshness
-	var diff *analysis.DiffResult
 	var freshness requestFreshness
 	var keys []string
 	var deadline time.Time
@@ -421,16 +416,23 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		// impact walk below, which would then wait its own 3 s budget at a
 		// held topology gate.
 		freshness = takeRequestFreshness(&req)
-		// Diff the files first: they are the relation scope the wait below
-		// is bounded to, so an edit elsewhere in the repository neither
-		// delays nor labels this answer.
-		files, err := analysis.MapGitWorktreeChangesContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
-		if err != nil {
-			return detectDiffError(err, repoRoot), nil
-		}
+	}
+	// Select files before freshness, projection, symbol lowering and impact.
+	// Even a checkout whose graph is pending can answer at file granularity.
+	var diff *analysis.DiffResult
+	var err error
+	if target.file != "" {
+		diff, err = analysis.MapGitFileChangesContext(ctx, repoRoot, scope, baseRef, target.file)
+	} else {
+		diff, err = analysis.MapGitWorktreeChangesContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
+	}
+	if err != nil {
+		return detectDiffError(err, repoRoot), nil
+	}
+	if !checkoutScoped {
 		// Keep untracked paths out of relation-freshness wait keys while
 		// preserving every tracked path (including both sides of a rename).
-		keys = detectFreshnessKeys(repoPrefix, files)
+		keys = detectFreshnessKeys(repoPrefix, diff)
 		deadline = relationWaitDeadline(ctx, freshness)
 		if len(keys) > 0 {
 			label = s.awaitRelationFreshness(ctx, nil, keys, deadline)
@@ -438,9 +440,11 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 				return label.requireFreshError(), nil
 			}
 		}
-		diff = files
 	}
 	respond := func(result map[string]any) (*mcp.CallToolResult, error) {
+		if target.file != "" {
+			result["target_file"] = target.file
+		}
 		if !checkoutScoped {
 			result["barrier_wait_ms"] = label.waited.Milliseconds()
 			label.apply(result)
@@ -475,13 +479,6 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		reader = nil
 	}
 
-	var err error
-	if diff == nil {
-		diff, err = analysis.MapGitWorktreeChangesContext(ctx, nil, repoRoot, repoPrefix, scope, baseRef)
-		if err != nil {
-			return detectDiffError(err, repoRoot), nil
-		}
-	}
 	if graphStatus == "ready" {
 		ctx, reader = s.projectUntrackedDetectFiles(ctx, reader, repoPrefix, diff.FileChanges)
 		diff, err = analysis.JoinDiffSymbolsContext(ctx, reader, repoPrefix, diff)
@@ -518,6 +515,10 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	}
 
 	if len(diff.ChangedSymbols) == 0 {
+		summary := detectEmptySymbolSummary(len(changedFiles), diff.UntrackedTruncated)
+		if target.file != "" && len(changedFiles) == 0 {
+			summary = fmt.Sprintf("no changes detected for %q in this scope", target.file)
+		}
 		return respond(applyUntrackedTruncation(map[string]any{
 			"changed_symbols": []any{},
 			"changed_files":   changedFiles,
@@ -526,7 +527,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 			// An empty symbol set has two very different causes, and calling
 			// both of them "no changes" is what makes a delete-only or
 			// docs-only change look like a clean tree.
-			"summary": detectEmptySymbolSummary(len(changedFiles), diff.UntrackedTruncated),
+			"summary": summary,
 			"note":    detectUnobservedNote,
 			// Echo the resolved scope so a caller can name the tree it got
 			// answered about. diffRepoScope prefers an explicit selector, then
@@ -538,12 +539,11 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		}))
 	}
 
-	// Run impact analysis strictly on tracked changed symbols: untracked files
-	// are reported in changed_files/file_changes/changed_symbols but never
-	// seed impact traversal or relation-freshness waits.
+	// Keep the full inventory, but do not wait or walk for untracked
+	// symbols or implementation bindings.
 	symbolIDs := make([]string, 0, len(diff.ChangedSymbols))
 	for _, cs := range diff.ChangedSymbols {
-		if !cs.Untracked {
+		if !cs.Untracked && !reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
 			symbolIDs = append(symbolIDs, cs.ID)
 		}
 	}
@@ -553,12 +553,13 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 			"changed_files":        changedFiles,
 			"file_changes":         fileChanges,
 			"risk":                 "NONE",
-			"summary":              "0 direct dependents, 0 transitively affected, 0 test files, risk: NONE",
+			"summary":              "no tracked structural symbols to assess — 0 direct dependents, 0 indirect dependents, 0 total affected, 0 test files, risk: NONE",
 			"by_depth":             map[int][]analysis.ImpactEntry{},
 			"affected_processes":   []string{},
 			"affected_communities": []string{},
 			"test_files":           []string{},
 			"total_affected":       0,
+			"inferred_count":       0,
 			"note":                 detectUnobservedNote,
 			"scope":                scope,
 			"repo":                 repoPrefix,
@@ -592,7 +593,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		"changed_symbols":      diff.ChangedSymbols,
 		"changed_files":        changedFiles,
 		"file_changes":         fileChanges,
-		"risk":                 impact.Risk,
+		"risk":                 string(impact.Risk),
 		"summary":              impact.Summary,
 		"by_depth":             impact.ByDepth,
 		"affected_processes":   impact.AffectedProcesses,
@@ -605,6 +606,7 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 		"repo":      repoPrefix,
 		"repo_root": repoRoot,
 	})
+	applyImpactStatus(detectResult, impact)
 	applyImpactDepthPaging(detectResult, impact.ByDepth,
 		req.GetBool("summary_only", false),
 		req.GetInt("offset", 0),
@@ -720,9 +722,9 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		return mcp.NewToolResultError("ids is required"), nil
 	}
 
-	ids := strings.Split(idsStr, ",")
-	for i := range ids {
-		ids[i] = strings.TrimSpace(ids[i])
+	ids, ambiguous := s.resolveImpactTargets(ctx, splitSymbolIDField(idsStr))
+	if ambiguous != nil {
+		return s.symbolDisambiguationResult(ctx, req, "explain_change_impact", ambiguous.name, ambiguous.candidates)
 	}
 
 	// Wait briefly for the edits these symbols' relations depend on, then
@@ -741,7 +743,18 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	defer cancelImpact()
 	communities, processes := s.tryImpactAnalysisSnapshots()
 	walkCtx := impactWalkContext(impactCtx, freshness)
-	impactReader := s.readerFor(ctx)
+	impactReader := s.readerFor(walkCtx)
+	// An id still waiting on a pending edit is labelled by the barrier, not
+	// reported as unknown.
+	var unresolved []string
+	if label.state == "" {
+		ids, unresolved = splitUnresolvedImpactIDs(impactReader, ids)
+	}
+	if impactTargetFileFromContext(ctx) == "" {
+		if refusal := refuseBindingImpactTargets(walkCtx, impactReader, ids); refusal != nil {
+			return refusal, nil
+		}
+	}
 	impact := analysis.AnalyzeImpactContext(walkCtx, impactReader, ids, communities, processes)
 	if targetFile := impactTargetFileFromContext(ctx); targetFile != "" && strings.HasSuffix(strings.ToLower(targetFile), ".vue") {
 		analysis.IncludeFileImporterTestsContext(walkCtx, impactReader, impact, targetFile)
@@ -754,10 +767,6 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	}
 
 	result := map[string]any{
-		"risk":                 impact.Risk,
-		"summary":              impact.Summary,
-		"complete":             impactComplete(impact),
-		"truncated":            impact.Truncated,
 		"by_depth":             impact.ByDepth,
 		"affected_processes":   impact.AffectedProcesses,
 		"affected_communities": impact.AffectedCommunities,
@@ -766,7 +775,14 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		"cross_repo_impact":    impact.CrossRepoImpact,
 		"barrier_wait_ms":      label.waited.Milliseconds(),
 	}
+	applyImpactStatus(result, impact)
 	label.apply(result)
+	if len(unresolved) > 0 {
+		// The ids that didn't resolve have an unknown blast radius, so the
+		// answer covers only part of the change.
+		result["unresolved_ids"] = unresolved
+		result["complete"] = false
+	}
 
 	// GNX-3: by_depth_counts is the headline; the heavy by_depth rows are
 	// paged (offset / limit) or dropped (summary_only) so the agent gets the
@@ -776,55 +792,13 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		req.GetInt("offset", 0),
 		req.GetInt("limit", 100))
 
-	// Include per-repo grouping when cross-repo impact is detected.
-	if impact.CrossRepoImpact {
-		result["by_repo"] = impact.ByRepo
-	}
-
-	// Epistemic lower bound: the affected count is a floor when the blast
-	// radius crosses a dynamic-dispatch / interface site the resolver could
-	// not bind. Surface the flag + the boundary list so an agent knows
-	// ">=N, could be more" and can act on each named site.
-	if impact.LowerBound {
-		result["lower_bound"] = true
-	}
-	if len(impact.Boundaries) > 0 {
-		result["boundaries"] = impact.Boundaries
-	}
-
-	// When the blast radius is empty, an agent cannot tell genuinely
-	// safe-to-change symbols apart from symbols the extractor never
-	// wired up. Classify each input so a safety gate is not disarmed
-	// by a false "0 affected".
-	if impact.TotalAffected == 0 && !impact.Truncated {
-		// The classifier costs a handful of indexed point lookups per input
-		// symbol (node fetch plus its in/out edges), which every backend serves
-		// cheaply — so the safety gate is armed everywhere, not only on small
-		// embedded graphs.
-		var caveats []graph.ZeroImpactCaveat
-		reader := s.readerFor(ctx)
-		for _, id := range ids {
-			if id == "" {
-				continue
-			}
-			if c := graph.CaveatForZeroEdge(reader, id); c != nil {
-				caveats = append(caveats, graph.ZeroImpactCaveat{
-					ID:      id,
-					Class:   c.Class,
-					Message: c.Message,
-				})
-			}
+	// Repo groups must not reveal rows omitted by summary_only or paging.
+	if page, ok := result["by_depth"].(map[int][]analysis.ImpactEntry); ok && impact.CrossRepoImpact {
+		byRepo := impact.ByRepo
+		if _, paged := result["by_depth_offset"]; paged {
+			byRepo = analysis.ImpactByRepo(page)
 		}
-		if len(caveats) > 0 {
-			result["zero_impact_caveat"] = caveats
-		} else {
-			// Every input classified as "has real incoming usage edges", so no
-			// per-symbol caveat fired. A zero blast radius must never reach an
-			// agent unannotated — the classifier reasons about the edges the
-			// graph holds, not about the ones extraction or resolution missed —
-			// so state the residual uncertainty plainly.
-			result["zero_impact_warning"] = "zero observed dependents is not proof of zero impact; extraction or resolution gaps may exist"
-		}
+		result["by_repo"] = byRepo
 	}
 
 	// Cross-community warning
@@ -833,10 +807,12 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		result["cross_community_warning"] = warning
 	} else {
 		result["cross_community_warning"] = nil
-		if len(impact.AffectedCommunities) == 1 && !impact.LowerBound {
-			result["community_note"] = "change is community-local"
-		} else if len(impact.AffectedCommunities) == 1 {
-			result["community_scope"] = "incomplete — the bounded impact result cannot prove community locality"
+		if len(impact.AffectedCommunities) == 1 {
+			if result["complete"] == true && knownImpactCommunities(ids, impact, communities) {
+				result["community_note"] = "change is community-local"
+			} else {
+				result["community_scope"] = "community locality is unknown — membership evidence is incomplete"
+			}
 		}
 	}
 
@@ -853,10 +829,34 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		}
 		if ci != nil {
 			result["contract_impact"] = ci
-			if impact.Risk == analysis.RiskLow && ci.Breaking > 0 {
-				result["risk"] = analysis.RiskHigh
+			if ci.Breaking > 0 && (impact.Risk == analysis.RiskLow || impact.Risk == analysis.RiskMedium) {
+				impact.Risk = analysis.RiskHigh
+				impact.RefreshSummary()
 				result["contract_risk_upgrade"] = "risk raised to HIGH — type is a contract boundary with breaking drift"
 			}
+		}
+	}
+	if len(unresolved) > 0 && impact.Risk == analysis.RiskLow {
+		impact.Risk = analysis.RiskMedium
+		impact.RefreshSummary()
+		result["unresolved_risk_upgrade"] = "risk raised to MEDIUM — some ids could not be resolved, so their impact is unknown"
+	}
+	result["risk"] = impact.Risk
+	result["summary"] = impact.Summary
+
+	// Only diagnose an exact zero, after any contract upgrade. Optional
+	// evidence can strengthen the warning but cannot change completeness.
+	if impact.TotalAffected == 0 {
+		var caveats []graph.ZeroImpactCaveat
+		var diagnosed bool
+		if result["complete"] == true && !impact.UnverifiedParameterType {
+			caveats, diagnosed = graph.CaveatsForZeroImpactContext(walkCtx, impactReader, ids)
+		}
+		if len(caveats) > 0 {
+			result["zero_impact_caveat"] = caveats
+		}
+		if !diagnosed {
+			result["zero_impact_warning"] = zeroDependentsCaveat
 		}
 	}
 
@@ -874,6 +874,38 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		res, err = s.respondJSONOrTOON(ctx, req, result)
 	}
 	return label.decorate(res), err
+}
+
+// A single observed community proves locality only when every member is
+// accounted for. Inferred signatures are not part of community expansion.
+func knownImpactCommunities(ids []string, impact *analysis.ImpactResult, communities *analysis.CommunityResult) bool {
+	if impact.UnverifiedParameterType {
+		return false
+	}
+	for _, id := range ids {
+		if communities.NodeToComm[id] == "" {
+			return false
+		}
+	}
+	for _, tier := range impact.ByDepth {
+		for _, entry := range tier {
+			if communities.NodeToComm[entry.ID] == "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Apply before freshness can independently mark a response incomplete.
+func applyImpactStatus(result map[string]any, impact *analysis.ImpactResult) {
+	result["inferred_count"] = impact.InferredCount
+	result["complete"] = impactComplete(impact)
+	result["truncated"] = impact.Truncated
+	impactResultIssues(impact).applyLowerBound(result)
+	if len(impact.Boundaries) > 0 {
+		result["boundaries"] = impact.Boundaries
+	}
 }
 
 func impactComplete(impact *analysis.ImpactResult) bool {

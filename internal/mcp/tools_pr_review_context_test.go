@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -12,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
@@ -19,13 +22,6 @@ import (
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
 )
-
-// callPRReviewContext invokes the registered pr_review_context tool through
-// the full dispatch path and asserts no transport error.
-func callPRReviewContext(t *testing.T, srv *Server, ctx context.Context, args map[string]any) *mcplib.CallToolResult {
-	t.Helper()
-	return callToolByName(t, srv, ctx, "pr_review_context", args)
-}
 
 // prReviewOut is the decoded JSON envelope.
 type prReviewOut struct {
@@ -288,6 +284,23 @@ func TestPRReviewContext_VerifyBrokenImplementor(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, prReviewBlock, status)
 	require.Equal(t, prReviewBlock, out.Verdict, "a broken implementor blocks")
+}
+
+func TestPRReviewVerifyGate_GoReceiverWithoutCallers(t *testing.T) {
+	const id = "server.go::Server.M"
+	g := graph.New()
+	g.AddNode(&graph.Node{
+		ID: id, Name: "M", Kind: graph.KindMethod, Language: "go", FilePath: "server.go",
+		Meta: map[string]any{"signature": "func (s Server) M(x int)"},
+	})
+	r := analysis.VerifyChanges(g, query.NewEngine(g), []analysis.SignatureChange{{
+		SymbolID: id, NewSignature: "func (s *Server) M(x int)",
+	}})
+	require.Zero(t, r.CheckedCallers)
+	gate := prReviewVerifyGate(r)
+	require.Equal(t, prReviewBlock, gate.Status)
+	require.Contains(t, gate.Detail, "signature violation")
+	require.NotContains(t, gate.Detail, "broken caller")
 }
 
 // TestPRReviewContext_SimulateOmittedWithoutSession: edits supplied but no

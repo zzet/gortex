@@ -601,6 +601,9 @@ type storeCore struct {
 	denseIndexesMissing atomic.Pointer[[]bulkDroppableIndex]
 
 	// Prepared statements (compiled once in Open, closed in Close).
+	stmtRefViewAdmission    *sql.Stmt
+	stmtAdoptRefView        *sql.Stmt
+	stmtSupersedeRefView    *sql.Stmt
 	stmtInsertNode          *sql.Stmt
 	stmtGetNode             *sql.Stmt
 	stmtGetNodeByQual       *sql.Stmt
@@ -1018,6 +1021,10 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	if _, err := db.Exec(schemaSQL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite schema: %w", err)
+	}
+	if err := ensureBareOwnerTargetIntent(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite bare owner journal: %w", err)
 	}
 	// Add the promoted node columns to databases created before they
 	// existed (CREATE TABLE IF NOT EXISTS won't alter an existing table).
@@ -2143,6 +2150,7 @@ func (s *Store) Close() (closeErr error) {
 		log.Printf("store_sqlite: close checkpoint skipped policy=skip wal_bytes=%d", walFileSize(s.dbPath+"-wal"))
 	}
 	stmts := []*sql.Stmt{
+		s.stmtRefViewAdmission, s.stmtAdoptRefView, s.stmtSupersedeRefView,
 		s.stmtInsertNode, s.stmtGetNode, s.stmtGetNodeByQual,
 		s.stmtFindByName, s.stmtFindByNameInRepo,
 		s.stmtFileNodes, s.stmtRepoNodes,
@@ -2258,6 +2266,10 @@ func (s *Store) prepare() error {
 		s.preparedSQL = append(s.preparedSQL, q)
 		prepOn(s.writerDB, out, q)
 	}
+
+	prepWrite(&s.stmtRefViewAdmission, refViewAdmissionSQL)
+	prepWrite(&s.stmtAdoptRefView, adoptRefViewSQL)
+	prepWrite(&s.stmtSupersedeRefView, supersedeRefViewSQL)
 
 	// The insert list leads with view_gen; the read list does not, because a
 	// scanned row becomes a graph.Node, which carries no generation.

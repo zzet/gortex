@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/daemon"
@@ -121,6 +122,70 @@ func TestNormalizeOMPEvent(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestOhMyPiIndexedReadAdvisesWithoutClaimingABlock(t *testing.T) {
+	withDaemonReachable(t, true)
+	stubFileIndexScope(t, indexedStatus(14))
+	stubFileOutline(t, &hookFileSummary{Symbols: []summaryNode{
+		{Name: "runtimeConfig", Kind: "variable", StartLine: 24},
+	}}, true)
+	payload := []byte(`{"event":"tool_call","tool_name":"read","tool_input":{"path":"nuxt.config.ts"},"cwd":"/repo"}`)
+
+	allowed := handleOhMyPi(payload, 0, ModeEnrich)
+	if allowed.Block || allowed.Reason != "" {
+		t.Fatalf("enrich refused the native read: %+v", allowed)
+	}
+	for _, want := range []string{"Read allowed", "14 symbols indexed", "runtimeConfig — nuxt.config.ts:24"} {
+		if !strings.Contains(allowed.AdditionalContext, want) {
+			t.Errorf("missing %q in advisory: %q", want, allowed.AdditionalContext)
+		}
+	}
+	for _, unwanted := range []string{"BLOCKED", "Call `explore` first", "restart the session"} {
+		if strings.Contains(allowed.AdditionalContext, unwanted) {
+			t.Errorf("allowed read got a denial instruction: %q", allowed.AdditionalContext)
+		}
+	}
+
+	denied := handleOhMyPi(payload, 0, ModeDeny)
+	if !denied.Block || !strings.Contains(denied.Reason, "BLOCKED") || denied.AdditionalContext != "" {
+		t.Fatalf("deny mode lost the real refusal: %+v", denied)
+	}
+}
+
+func TestOhMyPiConsultUnlockSearch(t *testing.T) {
+	withSessionDir(t)
+	withDaemonReachable(t, true)
+	stubTrackedRepos(t, trackedFixtureRoot)
+	stubTrackedScope(t, true)
+	probe := stubProbe(t, []grepSymbolHit{{Name: "Parse", FilePath: "parser.go", Line: 7}}, nil)
+	call := func(mode Mode, name string, input map[string]any) BridgeDecision {
+		return handleOhMyPi(mustJSON(t, BridgeEvent{
+			Event: "tool_call", SessionID: "consult-search", CWD: trackedFixtureRoot,
+			ToolName: name, ToolInput: input,
+		}), 0, mode)
+	}
+
+	grep := map[string]any{"pattern": "Parse"}
+	if got := call(ModeConsultUnlock, "grep", grep); !got.Block || !strings.Contains(got.Reason, "consult-unlock") {
+		t.Fatalf("tracked Grep before consultation: %+v", got)
+	}
+	call(ModeConsultUnlock, "mcp__gortex_explore", map[string]any{"operation": "task", "task": "Find Parse"})
+	got := call(ModeConsultUnlock, "grep", grep)
+	if got.Block || got.Reason != "" || !strings.Contains(got.AdditionalContext, "Grep allowed") ||
+		strings.Contains(got.AdditionalContext, "BLOCKED") || len(probe.calls) != 0 {
+		t.Fatalf("expected tracked-scope advice after consultation, got %+v, probes %v", got, probe.calls)
+	}
+
+	// A shell search uses the symbol probe even in consult-unlock. Its
+	// softened result should be the same evidence as a direct enrichment.
+	shell := map[string]any{"command": "rg Parse"}
+	unlocked := call(ModeConsultUnlock, "bash", shell)
+	enriched := call(ModeEnrich, "bash", shell)
+	if unlocked != enriched || enriched.Block || enriched.Reason != "" ||
+		!strings.Contains(enriched.AdditionalContext, "Parse — parser.go:7") || strings.Contains(enriched.AdditionalContext, "BLOCKED") {
+		t.Fatalf("inconsistent search advice: consult-unlock=%+v enrich=%+v", unlocked, enriched)
 	}
 }
 

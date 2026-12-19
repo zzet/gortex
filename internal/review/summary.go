@@ -142,6 +142,9 @@ func renderHumanSummary(report *ReviewReport) string {
 			// at all — whether tests stand behind the change.
 			if fr.Affected > 0 || fr.Symbols > 0 {
 				fmt.Fprintf(&b, " — %d affected", fr.Affected)
+				if fr.InferredCount > 0 {
+					fmt.Fprintf(&b, " (%d inferred from parameter types; callers not followed)", fr.InferredCount)
+				}
 				if fr.Symbols > 0 {
 					if fr.Uncovered > 0 {
 						fmt.Fprintf(&b, ", %d/%d changed symbols untested", fr.Uncovered, fr.Symbols)
@@ -212,6 +215,9 @@ func renderHumanSummary(report *ReviewReport) string {
 			} else {
 				notes = append(notes, fmt.Sprintf("Note: deterministic rulepack %s.", report.Checks.Rulepack.Status))
 			}
+		}
+		if report.Checks.Impact.Status == CheckRan && report.Checks.Impact.Reason != "" {
+			notes = append(notes, "Note: "+report.Checks.Impact.Reason)
 		}
 		if isIncompleteCheck(report.Checks.Impact.Status) {
 			if r := strings.TrimSpace(report.Checks.Impact.Reason); r != "" {
