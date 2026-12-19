@@ -48,6 +48,8 @@ By default, an explicit `--index` stores the embedded notebook in the repository
 
 The embedded server is an agent session like any other MCP client: its working directory is the launch directory when that lies inside the indexed tree, caller-named paths stay confined to the indexed repository, and out-of-repository writes or `track_repository force` are refused. Use the `gortex` CLI against a running daemon for those.
 
+In embedded mode, `gortex mcp --index /path/to/worktree` binds `change(operation:"detect")` to that Git working tree, even if the client starts elsewhere. Omit the repository selector or pass the same absolute root. A different selector or a subdirectory index is refused so Git cannot report changes from another checkout or an enclosing repository. If the client inherits `GIT_INDEX_FILE`, detection refuses to run unless it can verify that file is the selected checkout’s own Git index. Unset the variable when launching the client to use the default index.
+
 ## When the daemon is down or restarts
 
 `gortex mcp` keeps the MCP host's stdio connection open whether or not a daemon is up: at startup, and when the daemon exits, restarts, or is replaced by an incompatible version. It connects in the background (the first attempt at once, then every 250 ms, doubling to 1 s, with no cutoff) and answers the host itself in the meantime. It exits only when stdin closes, when its parent process is gone (Unix), or when writing to stdout fails. A daemon that stops reading counts as gone once 5 s pass with no part of a frame written; a large frame on a slow but live daemon does not trip it.
