@@ -314,7 +314,7 @@ Environment variables:
 - `GORTEX_EDIT_DELTA_CACHE_MAX_MB` — total byte ceiling across all edit-delta per-stack caches (projection, prior-view, below-rows, provides, callee parameter index, dependency contracts, contract registry, and Go file inventory; default `512` MiB). Each stack's `BaseProjectionCache` ceiling is uniformly half the total budget (`limit / 2`) across all positive values so sibling caches and at least two active worktrees stay warm concurrently without ping-pong eviction. Interactive edits evict the stack's own least-recently-used entries when a per-stack or edge sub-cap is reached, while speculative background pre-warming never evicts cached entries. When positive, `ChainLayerRows` retains its independent 64-layer / 300k-row (~150 MiB/store) cap; setting `GORTEX_EDIT_DELTA_CACHE_MAX_MB <= 0` disables all edit-delta stack caching including `ChainLayerRows`, prior-fingerprint, and Go ownership lookup caches, as well as background stack pre-warming.
 - `GORTEX_TRIGRAM_MAX_LIVE` — how many repos may hold a built trigram index at once (default `3`). `0` means never build one: every text search then streams over the repo's known file list, holding no index state at the cost of scan latency. Binary files are excluded from the index and from literal search regardless of these settings.
 - `GORTEX_TRIGRAM_IDLE_TTL` — how long an unused trigram index is kept before it is dropped (default `10m`, any Go duration string). A repo being actively grepped re-touches its entry on every query, so the TTL only reclaims repos that have gone quiet.
-- `GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT` — how long a macOS watcher waits at startup for FSEvents to hand back its own handshake marker, proving the stream is live and its replay has been ordered. Default `5s`; any Go duration string. Raise it if `daemon: some repositories are not being watched` appears on a very large tree or a busy machine. Exceeding it no longer stops the repo from being watched — the watcher continues in a degraded state, backed by the adaptive poller, and reports the reason.
+- `GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT` — how long a repository watcher waits at startup for its native backend to become ready (and, on macOS, for FSEvents to hand back its handshake marker proving the stream is live and ordered). Default is a flat `5s` at startup regardless of repository count so a degraded repository never stretches daemon startup; any positive Go duration string overrides it verbatim. On timeout the watcher falls back to the adaptive poller, surfaces the fallback in `gortex daemon status` and `/v1/health`, and retries promoting back to the live watcher in the background with jittered exponential backoff and an adaptive promotion budget scaled by promotion concurrency and repository file count (up to `30s`).
 - `GORTEX_CONTRACT_LINKED_POLICY` — when the daemon spends CPU on contract analysis for linked git worktrees: `idle` (default), `throttled` or `eager`. Overrides `contract_analysis.linked_policy`; see [Contract analysis in linked worktrees](#contract-analysis-in-linked-worktrees).
 - `GORTEX_DAEMON_MEMRELEASE=0` — disable the post-burst heap-to-OS release. By default the daemon calls `debug.FreeOSMemory()` at allocation-burst boundaries (warmup completion, a reconcile-janitor tick that reindexed something, the close of a cold-index window, and a whole-graph analysis pass) so a burst's high-water footprint is returned to the OS promptly instead of pinning resident memory at the peak. It only ever fires at those boundaries, never on a timer. On Linux builds against glibc the same quiet window also runs `malloc_trim(0)`, which returns memory freed by the C side of the process (tree-sitter parse buffers) to the OS; the setting disables that too.
 
@@ -328,9 +328,16 @@ from a graph that stopped advancing. The daemon reports it in three places:
 - **Startup.** `daemon: watching` logs `repos` (live) alongside `configured`.
   When they differ, a `daemon: some repositories are not being watched` warning
   names the first reason.
+- **Daemon status & health.** `gortex daemon status` (text and `--format json`)
+  marks any repository that fell back to the adaptive poller (`POLLER` state,
+  `watcher_fallback: true`, and retry schedule), and `/v1/health` includes a
+  non-terminal `watcher_poller_fallback` reason until background retry promotes
+  the repository back to live watching.
 - **Health push.** Subscribers receive a `degraded` readiness phase carrying
   `watch_degraded`, both for a watcher that never started and for one that
-  degraded later. The phase keeps the warmup state already reached
+  degraded later. The phase keeps the warmup state already reached, and clears
+  back to that warmup phase automatically once background retry promotes live
+  watching back.
   (`warmup_phase`, `enriched`), so a degradation after warmup does not defer
   whole-graph analyses again.
 - **Read tools.** `read_file`, `get_symbol_source` and friends attach
@@ -342,10 +349,14 @@ Causes worth knowing:
   daemon, or a root the daemon cannot write a startup marker into. The repo is
   not watched at all until the daemon restarts.
 - **A degraded watcher** — inotify or file-descriptor exhaustion (raise
-  `fs.inotify.max_user_watches` / `ulimit -n`), a slow mount, or a macOS
-  startup barrier that did not complete within
-  `GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT`. Live watching continues, with the
-  adaptive poller covering what the native backend misses.
+  `fs.inotify.max_user_watches` / `ulimit -n`), a slow mount, or a startup
+  readiness / ordering barrier that did not complete within
+  `GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT`. When the native backend falls back
+  to the adaptive poller due to transient startup load or exhaustion, the
+  daemon surfaces it in `gortex daemon status` and automatically retries
+  promoting back to the live watcher in the background (with exponential
+  backoff up to 10 minutes), clearing the fallback state once live watching
+  recovers.
 
 `GORTEX_RECONCILE_INTERVAL` bounds how long any of this can hide drift: the
 janitor walks every tracked repo against disk on that tick regardless of

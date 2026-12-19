@@ -173,3 +173,52 @@ func TestRegisterReadinessTools_Wiring(t *testing.T) {
 	require.NotNil(t, res)
 	assert.Equal(t, 0, srv.readinessBroadcaster.subscriberCount())
 }
+
+// TestServer_ClearWatchDegraded_PushesRecoveryToSubscribers verifies that
+// clearing watcher degradation restores the prior warmup phase and immediately
+// pushes the recovery transition to every subscribed client, and that late
+// subscribers replay the recovered phase rather than stale `degraded`.
+func TestServer_ClearWatchDegraded_PushesRecoveryToSubscribers(t *testing.T) {
+	fake := &fakeSpecificSender{}
+	srv := &Server{readinessBroadcaster: newReadinessBroadcaster(fake, zap.NewNop())}
+	srv.readinessBroadcaster.subscribe("session-1")
+
+	srv.PublishReadiness("enrichment_complete", true, map[string]any{"enriched": true})
+	srv.PublishReadiness("degraded", true, map[string]any{"watch_degraded": "backend timed out"})
+
+	calls := fake.snapshot()
+	require.Len(t, calls, 2)
+	assert.Equal(t, "degraded", calls[1].params["phase"])
+	assert.Equal(t, "enrichment_complete", calls[1].params["warmup_phase"])
+	assert.Equal(t, "backend timed out", calls[1].params["watch_degraded"])
+
+	// Promotion clears degraded -> subscriber immediately receives recovery push.
+	srv.ClearWatchDegraded()
+	calls = fake.snapshot()
+	require.Len(t, calls, 3, "ClearWatchDegraded must push recovery immediately to subscribers")
+	assert.Equal(t, "enrichment_complete", calls[2].params["phase"])
+	assert.Equal(t, true, calls[2].params["ready"])
+	assert.Equal(t, true, calls[2].params["enriched"])
+	_, hasDegraded := calls[2].params["watch_degraded"]
+	assert.False(t, hasDegraded, "recovered payload must clear watch_degraded")
+	_, hasWarmupPhase := calls[2].params["warmup_phase"]
+	assert.False(t, hasWarmupPhase, "recovered payload must restore phase instead of keeping warmup_phase")
+
+	phase, ready := srv.ReadinessPhase()
+	assert.Equal(t, "enrichment_complete", phase)
+	assert.True(t, ready)
+
+	// Calling ClearWatchDegraded when already healthy is a no-op.
+	srv.ClearWatchDegraded()
+	assert.Len(t, fake.snapshot(), 3)
+
+	// A late subscriber replays the recovered phase, not stale degraded.
+	require.True(t, srv.readinessBroadcaster.subscribe("session-2"))
+	calls = fake.snapshot()
+	require.Len(t, calls, 4)
+	assert.Equal(t, "session-2", calls[3].sessionID)
+	assert.Equal(t, true, calls[3].params["initial_replay"])
+	assert.Equal(t, "enrichment_complete", calls[3].params["phase"])
+	_, hasDegraded = calls[3].params["watch_degraded"]
+	assert.False(t, hasDegraded)
+}
