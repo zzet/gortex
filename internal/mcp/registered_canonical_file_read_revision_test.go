@@ -22,7 +22,8 @@ import (
 // An unrelated SQL write moves the store revision while a file read holds its
 // checked rows. Both file metadata reads may answer only with definitions
 // proven again from the request's unchanged canonical bytes, and must keep
-// the refusal when those bytes, their checkout or their owner moved. Another
+// the refusal when those bytes, their checkout or their owner moved, as a
+// typed retryable projection_superseded result. Another
 // file's edit is not a move of this file: the projection registry is
 // process-wide, so under concurrent editing in any repository its snapshot
 // is replaced while nearly every read holds its rows.
@@ -201,6 +202,9 @@ func testRegisteredCanonicalFileReadAfterUnrelatedSQLRevision(t *testing.T, tool
 	if transition != "same_file" && !strings.HasPrefix(transition, "other_file_owner") {
 		require.True(t, result.IsError, "unproved canonical data must keep the refusal: %s", resultText(result))
 		require.Contains(t, resultText(result), graph.ErrContractProjectionStale.Error())
+		// The refused read served nothing, so both tools tell the caller
+		// it may retry rather than ending the read with an untyped error.
+		requireReadFreshnessContract(t, result, string(ErrCodeProjectionSuperseded))
 		return
 	}
 	requireCanonicalDefinitionRows(t, tool, result, physical)
