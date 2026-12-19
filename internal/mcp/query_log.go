@@ -31,6 +31,12 @@ import (
 //   - GORTEX_QUERY_LOG_MAX_MB=<n>  rotation threshold (default 64 MiB)
 //
 // Default location: <CacheDir>/query-log.jsonl (disposable telemetry).
+//
+// Every tool call, not only retrieval, also gets one latency row: the tool
+// firewall writes it with the call's outcome (ok / error / timeout /
+// abandoned / refused) and budget class, so per-tool p50/p95/max exist for
+// the whole surface. Retrieval calls keep their question and result fields on
+// that same row; there is still one row per call.
 
 // queryLogRecord is one JSONL line. Field order/names are stable wire —
 // downstream tooling (analyze kind:"retrieval_log", offline scripts)
@@ -55,6 +61,11 @@ type queryLogRecord struct {
 	Error         string  `json:"error,omitempty"`
 	Session       string  `json:"session,omitempty"`
 	Response      string  `json:"response,omitempty"`
+	// Outcome, Budget and BudgetMS are written for every tool call (see
+	// toolCallRecord). Rows from older builds carry none of them.
+	Outcome  string `json:"outcome,omitempty"`
+	Budget   string `json:"budget,omitempty"`
+	BudgetMS int64  `json:"budget_ms,omitempty"`
 }
 
 // queryToolSpec describes how to extract a logged tool's "question"
@@ -237,6 +248,9 @@ func (q *queryLogger) record(s *Server, ctx context.Context, req mcp.CallToolReq
 			}
 		}
 	}
+	if rec.Operation == "" && tool == "analyze" {
+		rec.Operation = normalizeFacadeOperation(stringArg(args, "kind"))
+	}
 	if !okCall {
 		if hErr != nil {
 			rec.Error = truncateRunes(hErr.Error(), 512)
@@ -247,12 +261,163 @@ func (q *queryLogger) record(s *Server, ctx context.Context, req mcp.CallToolReq
 	if q.logResponses {
 		rec.Response = text
 	}
+	// Inside the tool firewall the row is written once, by the frame that
+	// knows the call's outcome; this frame only contributes its fields.
+	if call := toolCallRecordFrom(ctx); call != nil {
+		call.adopt(&rec)
+		return
+	}
 
 	line, err := json.Marshal(&rec)
 	if err != nil {
 		return
 	}
 	q.append(line)
+}
+
+// toolCallRecordKey carries one call's toolCallRecord down the middleware.
+type toolCallRecordKey struct{}
+
+// toolCallRecord is one tools/call's latency row in the making. The tool
+// firewall (runBoundToolHandler) owns it and writes it exactly once; the
+// retrieval middleware deeper in the call adds its question and result
+// fields, and the firewall's own arms name a timeout or a refusal.
+type toolCallRecord struct {
+	mu        sync.Mutex
+	written   bool
+	retrieval *queryLogRecord
+	outcome   string
+}
+
+func toolCallRecordFrom(ctx context.Context) *toolCallRecord {
+	if ctx == nil {
+		return nil
+	}
+	call, _ := ctx.Value(toolCallRecordKey{}).(*toolCallRecord)
+	return call
+}
+
+// adopt keeps the retrieval fields for the row. A handler that finishes after
+// the firewall already wrote its row (timeout, abandonment) adds nothing.
+func (c *toolCallRecord) adopt(rec *queryLogRecord) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.written {
+		return
+	}
+	kept := *rec
+	c.retrieval = &kept
+}
+
+// setOutcome names a firewall outcome; the first one set wins.
+func (c *toolCallRecord) setOutcome(outcome string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.outcome == "" {
+		c.outcome = outcome
+	}
+}
+
+// beginToolCall installs the call's record when logging is on.
+func (q *queryLogger) beginToolCall(ctx context.Context) (context.Context, *toolCallRecord) {
+	if q == nil || !q.enabled {
+		return ctx, nil
+	}
+	call := &toolCallRecord{}
+	return context.WithValue(ctx, toolCallRecordKey{}, call), call
+}
+
+// finishToolCall writes the call's single row: its outcome, budget class and
+// duration, plus the retrieval fields when the middleware supplied them.
+func (q *queryLogger) finishToolCall(s *Server, ctx context.Context, req mcp.CallToolRequest, call *toolCallRecord, res *mcp.CallToolResult, hErr error, start time.Time, budget daemon.MCPToolBudget, limit time.Duration) {
+	if q == nil || call == nil {
+		return
+	}
+	call.mu.Lock()
+	call.written = true
+	retrieval, outcome := call.retrieval, call.outcome
+	call.mu.Unlock()
+
+	okCall := hErr == nil && (res == nil || !res.IsError)
+	if outcome == "" {
+		switch {
+		case okCall:
+			outcome = daemon.MCPToolOutcomeOK
+		case hErr != nil && ctx.Err() != nil:
+			outcome = daemon.MCPToolOutcomeAbandoned
+		default:
+			outcome = daemon.MCPToolOutcomeError
+		}
+	}
+	var rec queryLogRecord
+	if retrieval != nil && (outcome == daemon.MCPToolOutcomeOK || outcome == daemon.MCPToolOutcomeError) {
+		rec = *retrieval
+	} else {
+		rec = queryLogRecord{Tool: req.Params.Name, OK: okCall}
+		args := req.GetArguments()
+		if s != nil {
+			rec.Workspace = sessionWorkspaceIDOrEmpty(s, ctx)
+			rec.Session = daemon.StatusSessionID(SessionIDFromContext(ctx))
+			if legacy, known := s.legacyToolName(&req); known && legacy != "" && legacy != rec.Tool {
+				rec.CanonicalTool = legacy
+			}
+		}
+		if rec.Tool == "analyze" || rec.CanonicalTool == "analyze" {
+			kind := stringArg(args, "kind")
+			if kind == "" {
+				kind = stringArg(args, "operation")
+			}
+			rec.Operation = normalizeFacadeOperation(kind)
+		}
+		if !okCall {
+			if hErr != nil {
+				rec.Error = truncateRunes(hErr.Error(), 512)
+			} else {
+				rec.Error = truncateRunes(strings.TrimSpace(toolResultText(res)), 512)
+			}
+		}
+	}
+	rec.TS = time.Now().UTC().Format(time.RFC3339Nano)
+	rec.DurationMS = float64(time.Since(start).Microseconds()) / 1000.0
+	rec.Outcome = outcome
+	rec.Budget = budget.String()
+	if limit > 0 {
+		rec.BudgetMS = limit.Milliseconds()
+	}
+	line, err := json.Marshal(&rec)
+	if err != nil {
+		return
+	}
+	q.append(line)
+}
+
+// RecordDaemonToolOutcome records a tools/call the daemon ended before any
+// tool handler ran (daemon.SetMCPToolOutcomeSink), so refusals and early
+// expiries appear in the same per-tool table as firewall outcomes.
+func (s *Server) RecordDaemonToolOutcome(outcome daemon.MCPToolOutcome) {
+	if s == nil || s.queryLog == nil || !s.queryLog.enabled {
+		return
+	}
+	rec := queryLogRecord{
+		TS:         time.Now().UTC().Format(time.RFC3339Nano),
+		Tool:       outcome.Tool,
+		DurationMS: float64(outcome.Elapsed.Microseconds()) / 1000.0,
+		Error:      "ended by the daemon before a tool handler ran",
+		Session:    outcome.Session,
+		Outcome:    outcome.Outcome,
+		Budget:     outcome.Budget.String(),
+	}
+	if outcome.Limit > 0 {
+		rec.BudgetMS = outcome.Limit.Milliseconds()
+	}
+	line, err := json.Marshal(&rec)
+	if err != nil {
+		return
+	}
+	s.queryLog.append(line)
 }
 
 func nestedFacadeQuestion(args map[string]any) string {

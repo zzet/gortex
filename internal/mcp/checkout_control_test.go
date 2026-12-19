@@ -247,9 +247,19 @@ func TestCheckoutAdmissionContentionIsRetryableWithoutInventingScope(t *testing.
 	ctx := WithSessionCWD(WithSessionID(context.Background(), "real-checkout-lifecycle"), root)
 	rec := f.srv.lifecycle.Reconciler()
 	release := make(chan struct{})
-	var releaseOnce sync.Once
+	samplerEntered := make(chan struct{})
+	samplerFinished := make(chan struct{})
+	var releaseOnce, samplerOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	reconcile.WithHEADSampler(func(ctx context.Context, root string) (gitstate.HEADState, error) {
+		first := false
+		samplerOnce.Do(func() {
+			first = true
+			close(samplerEntered)
+		})
+		if first {
+			defer close(samplerFinished)
+		}
 		select {
 		case <-ctx.Done():
 			return gitstate.HEADState{}, errors.New("injected Git subprocess killed")
@@ -272,12 +282,20 @@ func TestCheckoutAdmissionContentionIsRetryableWithoutInventingScope(t *testing.
 	// Exercise the same session's scope cache during the failed observation.
 	// It must not remain unresolved once a retry can establish the checkout.
 	for _, exact := range []bool{false, true} {
-		started := time.Now()
 		before := f.facade(t, root, "search", map[string]any{
 			"operation": "symbols", "query": "Old", "require_exact": exact,
 		})
 		assertToolError(t, before, graphview.CodeViewBuilding)
-		require.Less(t, time.Since(started), time.Second, "pending discovery must not become a successful empty search or wait on the job")
+	}
+	select {
+	case <-samplerEntered:
+	default:
+		t.Fatal("the controlled discovery never entered the blocked Git sampler")
+	}
+	select {
+	case <-samplerFinished:
+		t.Fatal("the facade must finish both requests while the discovery sampler is still blocked")
+	default:
 	}
 	unblock()
 	awaitCheckoutAdmission(t, f.srv, ctx, root, time.Now().Add(2*time.Second))
