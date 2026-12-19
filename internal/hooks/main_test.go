@@ -52,8 +52,8 @@ func TestMain(m *testing.M) {
 	fileIndexScopeFn = func(_, _ string, _ time.Duration) fileIndexStatus {
 		return fileIndexStatus{Tracked: true, ProbeOK: true}
 	}
-	fileSummaryFn = func(_, _ string) (*hookFileSummary, bool) { return nil, false }
-	callServerToolDaemonFn = func(string, string, map[string]any) string { return "" }
+	fileSummaryFn = func(_, _ string, _ *hookFileQuery) (*hookFileSummary, bool) { return nil, false }
+	callServerToolDaemonFn = func(string, string, map[string]any) (string, bool) { return "", false }
 	// Same reason: attribution resolves the diffed repo through the daemon's
 	// tracked-repo list. Tests that want a resolved repo stub this.
 	hookTrackedReposFn = func() []daemon.TrackedRepoStatus { return nil }

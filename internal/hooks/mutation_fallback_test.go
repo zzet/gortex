@@ -156,7 +156,7 @@ func TestReadOnlyFallbackNativeDoorsAndCodexRewriteUseOneProbe(t *testing.T) {
 			return enrichReadWithProbe(map[string]any{"file_path": "a.go"}, root, p)
 		},
 		func(p fileScopeProbe) enrichResult {
-			return enrichBashWithProbe(map[string]any{"command": "cat a.go"}, root, p)
+			return ModeDeny.enrichBashWithProbe(map[string]any{"command": "cat a.go"}, root, p)
 		},
 		func(p fileScopeProbe) enrichResult {
 			return enrichEditWithProbe(map[string]any{"file_path": "a.go"}, root, p)

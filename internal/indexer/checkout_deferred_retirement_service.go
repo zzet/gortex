@@ -66,6 +66,18 @@ func (l *CheckoutLifecycle) retirementClockAged(since int64, now time.Time) bool
 	return since != 0 && (limit < 0 || now.Sub(time.Unix(0, since)) >= limit)
 }
 
+// Refuse before queueing as well as between quanta: never reserve the lane
+// waiting for a reset. A pass with no progress gets the worker's base pause.
+func (l *CheckoutLifecycle) retirementWALBlocked() bool {
+	wal := l.walSinceReset()
+	if wal <= deferredRetirementWALPause {
+		return false
+	}
+	l.noteRetirementWALPause(wal)
+	l.store.RequestWALReclaim()
+	return true
+}
+
 // serveDeferredRetirementBurst is the permit-backed daemon path. Waiting for
 // the fair background lane consumes no cycle lock or writer; the one shared
 // active deadline bounds every quantum, catalog fence and cursor advance.
@@ -76,9 +88,11 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 	ctx context.Context, gate *ViewBuildGate, ordered []int64,
 	owners map[int64]*CheckoutCoordinator, discoveryErr error,
 ) (retired int, pending bool, err error) {
+	if l.retirementWALBlocked() {
+		return 0, true, discoveryErr
+	}
 	// Read the candidates' shapes before taking the lane: the burst's time
 	// is for deleting.
-	ordered = append([]int64(nil), ordered...)
 	shapes := l.retirementShapes(ctx, ordered)
 	queuedAt := time.Now()
 	debtAge := time.Duration(0)
@@ -94,38 +108,26 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 	debtSince := l.retirementDebtSince(ordered)
 	clearHolder := gate.NoteHolder(ViewBuildLaneHolder{Kind: "payload_retirement", Priority: "background"})
 	defer clearHolder()
-	// With the checkout quiet and nobody waiting — no build of either
-	// priority queued for the lane
-	// (a watcher-driven edit cycle and a chain fold queue as background), no
-	// foreground work or chain fold in flight, no writer on the gate, no
-	// refresh or mutation pending, no synchronous sweep waiting for the sweep
-	// mutex — the burst runs toward the idle slice with wide quanta, and gives
-	// the lane back at the first quantum boundary after its bounded budget
-	// once anybody does.
+	// A queued background build rules out the long idle slice, not wide
+	// transactions. Foreground demand (including recent edits), a fold or a
+	// synchronous sweep still gets the short budget and narrow transactions.
 	coordinators := l.registeredCoordinators()
-	nobodyWaits := func() bool {
-		stats := gate.Stats()
-		if stats.InteractiveQueued > 0 || stats.BackgroundQueued > 0 || l.retirementSweepWaiting.Load() > 0 {
-			return false
+	pace := func() (wide, background bool) {
+		interactive, background := gate.retirementDemand()
+		if interactive || l.retirementSweepWaiting.Load() > 0 ||
+			!l.retirementPaceNow(time.Now(), false).idleFor(deferredRetirementStarvedIdle) ||
+			l.chainFoldInFlight() || l.interactiveWriteWanted(coordinators) {
+			return false, background
 		}
-		if busy, _ := l.retirementForegroundWork(); busy != "" {
-			return false
-		}
-		return !l.chainFoldInFlight() && !l.interactiveWriteWanted(coordinators)
+		return true, background
 	}
-	// The long slice is for a quiet checkout: foreground work seen within
-	// deferredRetirementStarvedIdle (between the saves of a steady stream,
-	// say) keeps the burst to its bounded budget and narrow quanta, however
-	// old the debt.
-	_, lastForeground := l.retirementForegroundWork()
-	quiet := lastForeground.IsZero() || admittedAt.Sub(lastForeground) >= deferredRetirementStarvedIdle
-	extended := quiet && nobodyWaits()
+	wide, background := pace()
 	bounded := deferredRetirementBurstDuration
 	if l.retirementBurst > 0 {
 		bounded = l.retirementBurst
 	}
 	budget, maxAttempts := bounded, deferredRetirementBurstChunks
-	if extended {
+	if wide && !background {
 		budget, maxAttempts = deferredRetirementIdleBurstDuration, deferredRetirementIdleBurstChunks
 		if l.retirementIdleBurst > 0 {
 			budget = l.retirementIdleBurst
@@ -147,21 +149,17 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 		noteRetirementStandDown("edit_cycle")
 		return 0, true, discoveryErr
 	}
-	if wal := l.walSinceReset(); wal > deferredRetirementWALPause {
-		l.noteRetirementWALPause(wal)
-		l.store.RequestWALReclaim()
-		return 0, true, discoveryErr
-	}
 	mark := l.store.WALWriteMark()
 	var committed store_sqlite.PayloadRetirementProgress
 	var touched []int64
 	defer func() {
-		if committed.ChunksCommitted == 0 && !committed.CatalogRemoved {
+		// A no-op commit before a refused catalog delete is not progress:
+		// it must not buy an immediate retry from the worker.
+		if committed.RowsDeleted == 0 && committed.StepsAdvanced == 0 && !committed.CatalogRemoved {
 			return
 		}
 		deferredRetirementCommitted.Add(committed.ChunksCommitted + int64(retired))
 		l.noteRetirementProgress(time.Now())
-		l.retirementWALPaused.Store(false)
 		if l.logger != nil {
 			wal := store_sqlite.WALWrittenBetween(mark, l.store.WALWriteMark())
 			l.logger.Info("indexer: deferred retirement committed a bounded burst",
@@ -190,16 +188,26 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 		if burstCtx.Err() != nil {
 			break
 		}
-		wide := extended && nobodyWaits()
-		if extended && !wide && time.Since(admittedAt) >= bounded {
-			break
+		// Return a contested turn after a productive transaction, even if
+		// an edit arrived during it. Do not spend the remaining budget on
+		// narrow deletes. Empty-table proofs may continue up to the cap.
+		if attempts > 0 {
+			wasWide := wide
+			if wide {
+				wide, background = pace()
+			}
+			if (background || wasWide && !wide) && (committed.RowsDeleted > 0 || committed.CatalogRemoved) {
+				break
+			}
+			if (!wide || background) && time.Since(admittedAt) >= bounded {
+				break
+			}
 		}
 		if l.editCycleHoldsBuildLane() {
 			noteRetirementStandDown("edit_cycle")
 			break
 		}
-		if wal := l.walSinceReset(); wal > deferredRetirementWALPause {
-			l.noteRetirementWALPause(wal)
+		if l.retirementWALBlocked() {
 			break
 		}
 		quantumCtx := burstCtx
@@ -236,6 +244,9 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 		if errors.Is(retireErr, sql.ErrTxDone) && burstCtx.Err() != nil {
 			retireErr = burstCtx.Err()
 		}
+		if l.retirementWALPaused.Load() && (progress.RowsDeleted > 0 || progress.StepsAdvanced > 0 || progress.CatalogRemoved) {
+			l.retirementWALPaused.Store(false)
+		}
 		committed.RowsDeleted += progress.RowsDeleted
 		committed.ChunksCommitted += progress.ChunksCommitted
 		committed.StepsAdvanced += progress.StepsAdvanced
@@ -249,7 +260,9 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 			l.deferredRetirementLastRemoved.Store(time.Now().Unix())
 			l.forgetDeferredRetirement(generationID, owners[generationID], true)
 			l.unparkRetirement(generationID)
-			// The Store reported the base the removal released.
+			if progress.ReleasedSupersededBase > 0 {
+				l.oweRetirement(progress.ReleasedSupersededBase)
+			}
 		} else if errors.Is(retireErr, store_sqlite.ErrCatalogNotFound) {
 			l.forgetDeferredRetirement(generationID, owners[generationID], false)
 		} else if retirementStillReferenced(retireErr) {
@@ -259,8 +272,13 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 			// inUseNow(), drop live coordinator-owned servable entries before
 			// falling back to parking.
 			var referenced *store_sqlite.GenerationReferencedError
-			allowRouted := errors.As(retireErr, &referenced) && referenced.Refs.Routed
-			if l.dropCoordinatorOwnedRetainedDebt(burstCtx, generationID, owners[generationID], allowRouted) {
+			hasRefs := errors.As(retireErr, &referenced)
+			allowRouted := hasRefs && referenced.Refs.Routed
+			allowGraphActive := hasRefs && referenced.Refs.GraphActive
+			allowContractAttached := hasRefs && referenced.Refs.ContractAttached
+			if l.dropCoordinatorOwnedRetainedDebt(burstCtx, generationID, owners[generationID], allowRouted) ||
+				(allowGraphActive && l.dropLiveDedicatedActiveDebt(burstCtx, generationID, owners[generationID])) ||
+				(allowContractAttached && l.dropLiveContractAttachedDebt(burstCtx, generationID, owners[generationID])) {
 				dropped = true
 			} else if burstCtx.Err() != nil {
 				// Burst deadline/preemption expired while checking servability; stop
@@ -345,7 +363,8 @@ func (l *CheckoutLifecycle) dropCoordinatorOwnedRetainedDebt(
 		return false
 	}
 	inMem := l.anyRegisteredCoordinatorRetains(generationID) ||
-		(allowRouted && l.anyRegisteredCoordinatorRoutedHint(generationID))
+		(allowRouted && l.anyRegisteredCoordinatorRoutedHint(generationID)) ||
+		l.anyParkedCheckoutRetains(generationID, l.clock(), allowRouted)
 	if !inMem && !allowRouted {
 		return false
 	}
@@ -370,8 +389,76 @@ func (l *CheckoutLifecycle) dropCoordinatorOwnedRetainedDebt(
 	l.unparkRetirement(generationID)
 
 	if !l.anyRegisteredCoordinatorRetains(generationID) &&
-		(!allowRouted || !l.anyRegisteredCoordinatorRoutedHint(generationID)) {
+		(!allowRouted || !l.anyRegisteredCoordinatorRoutedHint(generationID)) &&
+		!l.anyParkedCheckoutRetains(generationID, l.clock(), allowRouted) {
 		l.oweRetirement(generationID)
 	}
 	return true
+}
+
+// dropLiveCatalogDebt clears false-positive retirement debt when generationID
+// is servable, outside any build flight, and still satisfies stillLive. The
+// second stillLive check is a plain read to re-owe an immediate concurrent
+// pointer advance or detach; if one lands after it, rediscovery (each sweep
+// pass, and orphanedGenerations at startup) is the safety net.
+func (l *CheckoutLifecycle) dropLiveCatalogDebt(
+	ctx context.Context,
+	generationID int64,
+	owner *CheckoutCoordinator,
+	stillLive func(*store_sqlite.Catalog, store_sqlite.ViewGeneration) bool,
+) bool {
+	if l == nil || generationID <= 0 {
+		return false
+	}
+	if l.store != nil && l.store.PayloadBuildFlightActive(generationID) {
+		return false
+	}
+	cat := l.catalogHandle()
+	if cat == nil {
+		return false
+	}
+	row, found, err := cat.GetViewGeneration(ctx, generationID)
+	if err != nil || !found || !servableGeneration(row.State) || !stillLive(cat, row) {
+		return false
+	}
+	l.forgetDeferredRetirement(generationID, owner, false)
+	for _, coordinator := range l.registeredCoordinators() {
+		coordinator.mu.Lock()
+		delete(coordinator.backlog, generationID)
+		coordinator.mu.Unlock()
+	}
+	l.unparkRetirement(generationID)
+	if !stillLive(cat, row) {
+		l.oweRetirement(generationID)
+	}
+	return true
+}
+
+// dropLiveDedicatedActiveDebt clears false-positive retirement debt for a
+// dedicated graph's current active base generation (including re-adopted
+// pre-floor superseded bases).
+func (l *CheckoutLifecycle) dropLiveDedicatedActiveDebt(
+	ctx context.Context, generationID int64, owner *CheckoutCoordinator,
+) bool {
+	return l.dropLiveCatalogDebt(ctx, generationID, owner, func(cat *store_sqlite.Catalog, row store_sqlite.ViewGeneration) bool {
+		if !dedicatedBaseGenerationRow(row) {
+			return false
+		}
+		dg, found, err := cat.GetDedicatedGraph(ctx, row.GraphID)
+		return err == nil && found && dg.ActiveGenerationID == generationID
+	})
+}
+
+// dropLiveContractAttachedDebt clears false-positive retirement debt for a
+// live contract_analysis generation still referenced by contract attachments.
+func (l *CheckoutLifecycle) dropLiveContractAttachedDebt(
+	ctx context.Context, generationID int64, owner *CheckoutCoordinator,
+) bool {
+	return l.dropLiveCatalogDebt(ctx, generationID, owner, func(cat *store_sqlite.Catalog, row store_sqlite.ViewGeneration) bool {
+		if row.GenerationKind != "contract_analysis" {
+			return false
+		}
+		refs, err := cat.ViewGenerationReferences(ctx, generationID)
+		return err == nil && refs.ContractAttached
+	})
 }

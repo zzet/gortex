@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -7,53 +9,16 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
-
-func queueCheckoutSourceEdit(t *testing.T, f *coordinatorFixture, l *CheckoutLifecycle, text string) *CheckoutRefreshTicket {
-	t.Helper()
-	m, err := l.BeginCheckoutMutation(context.Background(), f.checkoutID, f.worktree, f.route().RouteEpoch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer m.Close()
-	if err := m.Prepare(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	builderWriteFile(t, f.worktree, "helper.go", text)
-	ticket, err := m.EnqueueRefresh(context.Background(), filepath.Join(f.worktree, "helper.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return ticket
-}
-
-func assertCheckoutRefreshPending(t testing.TB, ticket *CheckoutRefreshTicket) {
-	t.Helper()
-	select {
-	case result := <-ticket.Ticket.Done:
-		t.Fatalf("ticket completed before requested publication: %+v", result)
-	default:
-	}
-}
-
-func awaitCheckoutRefresh(t testing.TB, ticket *CheckoutRefreshTicket) MutationResult {
-	t.Helper()
-	select {
-	case result, ok := <-ticket.Ticket.Done:
-		if !ok {
-			t.Fatal("ticket closed without a result")
-		}
-		return result
-	case <-time.After(10 * time.Second):
-		t.Fatal("refresh ticket never completed")
-		return MutationResult{}
-	}
-}
 
 func TestCheckoutRefreshEnqueueOutlivesRequestAndPublishesExactGeneration(t *testing.T) {
 	f, c, l := newCheckoutMutationFixture(t)
@@ -180,62 +145,156 @@ func TestCheckoutRefreshDeferralAndTimeoutRemainPending(t *testing.T) {
 	}
 }
 
+// A ticket whose first cycle ended without serving it (deferred at lane
+// admission, rescheduled because the tree moved under its sample, or failed
+// with a retryable error) is carried: the cycle that serves it is not its
+// first try, so the receipt records no P and B reads no_accepted_witness. That
+// holds whether the cycles start a tick apart or in the same tick, as they can
+// on a clock that steps in ticks, however many cycles carried the ticket, and
+// when a later request raises the serving cycle's range above it. Each case
+// runs in a bubble, whose clock moves only when the test sleeps. A ticket
+// served by its first cycle keeps that cycle's P, its first try, on the same
+// clock, even when its record was open through a cycle that served another
+// ticket.
 func TestCheckoutRefreshCarriedTicketDoesNotReportFinalCycleAsFirstTry(t *testing.T) {
-	f := newCoordinatorFixture(t)
-	gate := newViewBuildGateWithLimits(0, defaultBackgroundViewBuildQueueLimit)
-	gate.Open()
-	c := f.coordinator(t, CheckoutCoordinatorConfig{Gate: gate, Debounce: time.Hour, debounceDemand: true})
-	if out := c.reconcile(t.Context()); out.Err != nil || out.DirtyGenerationID == 0 {
-		t.Fatalf("initial reconcile: %+v", out)
-	}
-	l := &CheckoutLifecycle{catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+	for _, tc := range []struct {
+		name    string
+		first   []string      // how each cycle before the serving one ended; none when the first served the ticket
+		gap     time.Duration // how far the clock moves between the ticket's first cycle and the serving one
+		later   bool          // a fresh request is admitted after the ticket's first cycle, before the serving one
+		foreign bool          // the record is open, unbound, through a cycle serving another ticket
+	}{
+		{name: "deferred cycle a tick earlier", first: []string{"deferred"}, gap: windowsClockTick},
+		{name: "deferred cycle in the same tick, a later request joining the serving one", first: []string{"deferred"}, later: true},
+		{name: "rescheduled cycle a tick earlier", first: []string{"rescheduled"}, gap: windowsClockTick},
+		{name: "rescheduled cycle in the same tick", first: []string{"rescheduled"}},
+		{name: "deferred, rescheduled and retried cycles in the same tick", first: []string{"deferred", "rescheduled", "retried"}},
+		{name: "served by its first cycle, after a cycle serving another ticket", foreign: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCoordinatorFixture(t)
+			synctest.Test(t, func(t *testing.T) {
+				gate := newViewBuildGateWithLimits(0, defaultBackgroundViewBuildQueueLimit)
+				gate.Open()
+				c := f.coordinator(t, CheckoutCoordinatorConfig{Gate: gate, Debounce: time.Hour, debounceDemand: true})
+				if out := c.reconcile(t.Context()); out.Err != nil || out.DirtyGenerationID == 0 {
+					t.Fatalf("initial reconcile: %+v", out)
+				}
+				l := &CheckoutLifecycle{catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
 
-	origin := time.Now()
-	record := DefaultPublicationPhases().Begin(f.checkoutID, fmt.Sprintf("carried-edit-%d", origin.UnixNano()), PublicationSourceMCPEdit, origin)
-	m, err := l.BeginCheckoutMutation(t.Context(), f.checkoutID, f.worktree, f.route().RouteEpoch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Prepare(t.Context()); err != nil {
-		m.Close()
-		t.Fatal(err)
-	}
-	builderWriteFile(t, f.worktree, "helper.go", "package fixture\nfunc CarriedHelper() {}\n")
-	ticket, err := m.EnqueueRefresh(WithPublicationRecord(t.Context(), record), filepath.Join(f.worktree, "helper.go"))
-	if err != nil {
-		m.Close()
-		t.Fatal(err)
-	}
-	m.Close()
+				origin := time.Now()
+				// The key names this run's own worktree: every bubble's clock
+				// starts at the same instant, and the recorder is the daemon's.
+				record := DefaultPublicationPhases().Begin(f.checkoutID, "carried-edit-"+f.worktree, PublicationSourceMCPEdit, origin)
+				if tc.foreign {
+					other, err := l.RequestBoundCheckoutRefresh(t.Context(), f.checkoutID, f.worktree)
+					if err != nil {
+						t.Fatal(err)
+					}
+					c.cycle(t.Context())
+					if result := awaitCheckoutRefresh(t, other); result.Err != nil {
+						t.Fatalf("the other ticket's cycle did not serve it: %+v", result)
+					}
+				}
+				m, err := l.BeginCheckoutMutation(t.Context(), f.checkoutID, f.worktree, f.route().RouteEpoch)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := m.Prepare(t.Context()); err != nil {
+					m.Close()
+					t.Fatal(err)
+				}
+				builderWriteFile(t, f.worktree, "helper.go", "package fixture\nfunc CarriedHelper() {}\n")
+				// The ticket is queued a tick after the write: a sample that started
+				// at the instant asked from is reused, and Prepare's, taken before
+				// the write, would not hold the edit.
+				time.Sleep(windowsClockTick)
+				ticket, err := m.EnqueueRefresh(WithPublicationRecord(t.Context(), record), filepath.Join(f.worktree, "helper.go"))
+				if err != nil {
+					m.Close()
+					t.Fatal(err)
+				}
+				m.Close()
 
-	blocker, err := gate.Acquire(t.Context(), ViewBuildBackground)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer blocker()
-	var outcomes []CheckoutCycle
-	c.cycleDone = func(out CheckoutCycle) { outcomes = append(outcomes, out) }
-	c.cycle(t.Context())
-	assertCheckoutRefreshPending(t, ticket)
-	if len(outcomes) != 1 || !outcomes[0].Deferred {
-		t.Fatalf("first cycle outcomes = %+v, want one deferred cycle", outcomes)
-	}
-	if _, found := phaseOffsets(record.Snapshot())[PublicationCycleStarted]; !found {
-		t.Fatalf("the deferred cycle did not mark cycle_started: %+v", record.Snapshot().Phases)
-	}
+				var outcomes []CheckoutCycle
+				c.cycleDone = func(out CheckoutCycle) { outcomes = append(outcomes, out) }
+				for i, how := range tc.first {
+					switch how {
+					case "deferred":
+						blocker, err := gate.Acquire(t.Context(), ViewBuildBackground)
+						if err != nil {
+							t.Fatal(err)
+						}
+						c.cycle(t.Context())
+						blocker()
+					case "rescheduled":
+						moved := fmt.Errorf("gitstate: fingerprint dirty content in %s: %w: %w", f.worktree, gitstate.ErrDirtyUnavailable,
+							fmt.Errorf("dirty path %q changed while sampling: %w", "helper.go", gitstate.ErrDirtyMoved))
+						c.cycleSampleHook = func(context.Context) error { return moved }
+						c.cycle(t.Context())
+						c.cycleSampleHook = nil
+					case "retried":
+						busy := fmt.Errorf("checkout cycle: %w", ErrViewBuildQueueFull)
+						c.cycleSampleHook = func(context.Context) error { return busy }
+						c.cycle(t.Context())
+						c.cycleSampleHook = nil
+					}
+					assertCheckoutRefreshPending(t, ticket)
+					if len(outcomes) != i+1 || outcomes[i].Deferred != (how == "deferred") || outcomes[i].Rescheduled != (how == "rescheduled") ||
+						(how == "retried" && outcomes[i].Err == nil) {
+						t.Fatalf("cycle %d outcomes = %+v, want a %s cycle", i+1, outcomes, how)
+					}
+					if _, found := phaseOffsets(record.Snapshot())[PublicationCycleStarted]; !found {
+						t.Fatalf("the %s cycle did not mark cycle_started: %+v", how, record.Snapshot().Phases)
+					}
+				}
+				time.Sleep(tc.gap)
+				var later *CheckoutRefreshTicket
+				if tc.later {
+					if later, err = l.RequestBoundCheckoutRefresh(t.Context(), f.checkoutID, f.worktree); err != nil {
+						t.Fatal(err)
+					}
+					if later.Ticket.Generation <= ticket.Ticket.Generation {
+						t.Fatalf("the later request's ticket %d is not above the edit's %d", later.Ticket.Generation, ticket.Ticket.Generation)
+					}
+				}
 
-	blocker()
-	c.cycle(t.Context())
-	result := awaitCheckoutRefresh(t, ticket)
-	if result.Err != nil || !result.Reindexed {
-		t.Fatalf("carried ticket did not publish: %+v", result)
+				c.cycle(t.Context())
+				result := awaitCheckoutRefresh(t, ticket)
+				if result.Err != nil || !result.Reindexed {
+					t.Fatalf("ticket did not publish: %+v", result)
+				}
+				if later != nil {
+					if result := awaitCheckoutRefresh(t, later); result.Err != nil {
+						t.Fatalf("the later request was not served with the edit: %+v", result)
+					}
+				}
+				snapshot := record.Snapshot()
+				firstStarted := origin.Add(time.Duration(phaseOffsets(snapshot)[PublicationCycleStarted]))
+				served := outcomes[len(outcomes)-1].cycleStarted
+				if gap := served.Sub(firstStarted); gap != tc.gap {
+					t.Fatalf("the serving cycle started %v after the ticket's first cycle, want %v", gap, tc.gap)
+				}
+				window := snapshot.EditTimings().Window
+				if len(tc.first) == 0 {
+					if why := owedCycleWindowRefusal(snapshot); why != "" {
+						t.Fatalf("the first cycle's P was refused: %s; window %+v, phases %+v", why, window, snapshot.Phases)
+					}
+					if p := window.PatchAccounting; p.AttemptRetry != 0 || p.AttemptTicket != ticket.Ticket.Generation {
+						t.Fatalf("the first cycle's P is attempt %d retry %d, want the ticket's first try: attempt %d retry 0",
+							p.AttemptTicket, p.AttemptRetry, ticket.Ticket.Generation)
+					}
+					requireCheckoutBackgroundRefusal(t, tc.name, record, ticket.Ticket.Generation, "physical_window_retained")
+					return
+				}
+				if window.PatchWallMS != nil || window.PatchAccounting != nil {
+					t.Fatalf("a ticket carried from %v cycles %v before the serving one was reported as a first-try P: accounting %+v, phases %+v",
+						tc.first, tc.gap, window.PatchAccounting, snapshot.Phases)
+				}
+				requireCheckoutBackgroundRefusal(t, tc.name, record, ticket.Ticket.Generation, "no_accepted_witness")
+			})
+		})
 	}
-	snapshot := record.Snapshot()
-	window := snapshot.EditTimings().Window
-	if window.PatchWallMS != nil || window.PatchAccounting != nil {
-		t.Fatalf("the completing cycle was reported as a first-try P: %+v", window)
-	}
-	requireCheckoutBackgroundRefusal(t, "carried ticket", record, ticket.Ticket.Generation, "no_accepted_witness")
 }
 
 type checkoutRefreshTestCodedError int
@@ -246,6 +305,314 @@ func (e checkoutRefreshTestCodedError) Code() int     { return int(e) }
 type checkoutRefreshTestCommittedError struct{ checkoutRefreshTestCodedError }
 
 func (checkoutRefreshTestCommittedError) Committed() bool { return true }
+
+// A pending refresh owns one retry clock, even across a burst of tickets,
+// polls and filesystem wakes. No real timer or SQLite call drives this test.
+func TestCheckoutRefreshWALBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		before := viewmetrics.Read()
+		var attempts, announced atomic.Int32
+		terminal := errors.New("terminal checkout failure")
+		c := &CheckoutCoordinator{checkoutID: "wal-backoff", root: ".", lifetime: t.Context(), quiet: 10 * time.Millisecond, poll: 100 * time.Millisecond,
+			signal: make(chan struct{}, 1), demand: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
+		refused := fmt.Errorf("%w: %w", store_sqlite.ErrWarmupWALPressure, context.DeadlineExceeded)
+		c.cyclePreflight = func(context.Context) (CheckoutCycle, bool) {
+			if announced.Load() == 0 {
+				t.Error("attempt without write intent")
+			}
+			if attempts.Add(1) == 8 {
+				return CheckoutCycle{Err: terminal}, true
+			}
+			return CheckoutCycle{Err: refused}, true
+		}
+		enqueue := func() *CheckoutRefreshTicket {
+			done := make(chan MutationResult, 1)
+			r := &checkoutRefreshRequest{ticket: &CheckoutRefreshTicket{Ticket: &MutationTicket{Done: done}}, done: done}
+			ticket, err := c.enqueueCheckoutRefresh(r, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			return ticket
+		}
+		if checkoutCycleFailureClass(refused) != "wal_pressure" {
+			t.Fatal("wrong refusal cause")
+		}
+		start := time.Now()
+		c.announceWrite = func() func() { announced.Add(1); return func() { announced.Add(-1) } }
+		go c.run()
+		defer c.Close()
+		first := enqueue()
+		time.Sleep(150 * time.Millisecond)
+		second := enqueue()
+		// The first attempt was at t=0. End each interval with a competing
+		// signal to catch both shortening and extension of the timer.
+		due := start
+		for i, delay := range []time.Duration{300, 600, 1200, 2400, 4800, 5000, 5000} {
+			due = due.Add(delay * time.Millisecond)
+			time.Sleep(time.Until(due) - time.Millisecond)
+			c.Signal("filesystem")
+			c.SignalDemand("another freshness check")
+			synctest.Wait()
+			if announced := announced.Load(); announced != 0 {
+				t.Fatalf("waiting tickets still announce %d writes", announced)
+			}
+			if attempts := attempts.Load(); attempts != int32(i+1) {
+				t.Fatalf("attempts before retry %d: %v", i+1, attempts)
+			}
+			assertCheckoutRefreshPending(t, first)
+			assertCheckoutRefreshPending(t, second)
+			time.Sleep(time.Millisecond)
+			synctest.Wait()
+			if attempts := attempts.Load(); attempts != int32(i+2) {
+				t.Fatalf("want retry %d at %v, got %d attempts", i+1, due, attempts)
+			}
+		}
+		for _, ticket := range []*CheckoutRefreshTicket{first, second} {
+			if got := awaitCheckoutRefresh(t, ticket); !errors.Is(got.Err, terminal) {
+				t.Fatalf("ticket result: %+v", got)
+			}
+		}
+		third := enqueue()
+		time.Sleep(299 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, int32(9), attempts.Load())
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, int32(10), attempts.Load(), "new refresh inherited backoff")
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if announced := announced.Load(); announced != 0 {
+			t.Fatalf("shutdown leaked %d writes", announced)
+		}
+		if got := awaitCheckoutRefresh(t, third); !errors.Is(got.Err, ErrCheckoutRefreshStopped) {
+			t.Fatalf("pending retry on shutdown: %+v", got)
+		}
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		after := viewmetrics.Read()
+		for event, want := range map[string]int64{"refused": 9, "retry": 8} {
+			key := viewmetrics.CheckoutRefreshWALTotal + "{event=" + event + "}"
+			if got := counterDeltaKey(before, after, key); got != want {
+				t.Fatalf("%s: got %d, want %d", key, got, want)
+			}
+		}
+	})
+}
+
+// The retry publishes for the first ticket. A request arriving after its
+// sample keeps the queue nonempty, but starts a new run of WAL refusals.
+func TestCheckoutRefreshWALPublicationResetsBackoffWithLateTicket(t *testing.T) {
+	f := newCoordinatorFixture(t)
+	synctest.Test(t, func(t *testing.T) {
+		c := f.coordinator(t, CheckoutCoordinatorConfig{})
+		l := &CheckoutLifecycle{catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+		var attempts atomic.Int32
+		c.cyclePreflight = func(ctx context.Context) (CheckoutCycle, bool) {
+			switch attempts.Add(1) {
+			case 1, 3:
+				return CheckoutCycle{Err: store_sqlite.ErrWarmupWALPressure}, true
+			default:
+				return c.settledWithoutBuild(ctx)
+			}
+		}
+		var late *CheckoutRefreshTicket
+		c.refreshSample = func(ctx context.Context, since time.Time) (gitstate.DirtySnapshot, time.Time, error) {
+			sample, at, err := c.sampler.SampleSinceStarted(ctx, since)
+			if err == nil && attempts.Load() == 2 {
+				// Enqueue before the first receipt is delivered, but too late
+				// to be covered by this publication's completion sample.
+				late, err = l.requestBoundCheckoutRefresh(ctx, f.checkoutID, f.worktree)
+			}
+			return sample, at, err
+		}
+		first, err := l.requestBoundCheckoutRefresh(t.Context(), f.checkoutID, f.worktree)
+		require.NoError(t, err)
+		published := awaitCheckoutRefresh(t, first)
+		require.NoError(t, published.Err)
+		require.Equal(t, uint64(f.route().DirtyGenerationID), published.AppliedGeneration)
+		require.NotNil(t, late)
+		synctest.Wait()
+		require.Equal(t, int32(3), attempts.Load())
+		assertCheckoutRefreshPending(t, late)
+		start := time.Now()
+		next := awaitCheckoutRefresh(t, late)
+		require.NoError(t, next.Err)
+		require.Equal(t, 300*time.Millisecond, time.Since(start), "late ticket inherited the previous publication's delay")
+	})
+}
+
+// Four refusals grow the clock to 2.4 s (next retry at 4.5 s). A ticket that
+// arrives at 2.2 s is answered by the next cycle:
+//   - a background ticket waits for the clock, even with headroom back;
+//   - an edit runs at once when headroom is back;
+//   - an edit under a pinned WAL is retried within 1 s, and its cycle runs at
+//     the first retry after headroom returns;
+//   - a background ticket under a pinned WAL keeps doubling the clock.
+func TestCheckoutRefreshWALBackoffAnswersWaitingEdit(t *testing.T) {
+	const ms = time.Millisecond
+	for _, tc := range []struct {
+		name         string
+		edit         bool
+		unpinAt      time.Duration   // WAL over the mark from the late ticket until then; 0 never pinned
+		wantChecks   []time.Duration // headroom checks from the late ticket on
+		wantAnswered time.Duration
+	}{
+		{name: "background_with_headroom", wantChecks: []time.Duration{4500 * ms}, wantAnswered: 4500 * ms},
+		{name: "edit_with_headroom", edit: true, wantChecks: []time.Duration{2200 * ms, 2200 * ms}, wantAnswered: 2200 * ms},
+		{name: "edit_under_pinned_wal", edit: true, unpinAt: 3500 * ms, wantChecks: []time.Duration{2200 * ms, 3200 * ms, 4200 * ms}, wantAnswered: 4200 * ms},
+		{name: "background_under_pinned_wal", unpinAt: 5000 * ms, wantChecks: []time.Duration{4500 * ms, 9300 * ms}, wantAnswered: 9300 * ms},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				terminal := errors.New("answered")
+				refused := fmt.Errorf("%w: %w", store_sqlite.ErrWarmupWALPressure, context.DeadlineExceeded)
+				var mu sync.Mutex
+				var attempts []time.Duration
+				var checks []time.Duration
+				var late atomic.Bool
+				var pinned atomic.Bool
+				start := time.Now()
+				c := &CheckoutCoordinator{checkoutID: "wal-edit-" + tc.name, root: ".", lifetime: t.Context(), quiet: 10 * ms,
+					signal: make(chan struct{}, 1), demand: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
+				c.announceWrite = func() func() { return func() {} }
+				c.refreshWALReadyCheck = func() bool {
+					if late.Load() {
+						mu.Lock()
+						checks = append(checks, time.Since(start))
+						mu.Unlock()
+					}
+					return !pinned.Load()
+				}
+				c.cyclePreflight = func(context.Context) (CheckoutCycle, bool) {
+					mu.Lock()
+					attempts = append(attempts, time.Since(start))
+					n := len(attempts)
+					mu.Unlock()
+					if n <= 4 {
+						return CheckoutCycle{Err: refused}, true
+					}
+					return CheckoutCycle{Err: terminal}, true
+				}
+				enqueue := func(edit bool) *CheckoutRefreshTicket {
+					done := make(chan MutationResult, 1)
+					r := &checkoutRefreshRequest{ticket: &CheckoutRefreshTicket{Ticket: &MutationTicket{Done: done}}, done: done, interactiveEdit: edit}
+					ticket, err := c.enqueueCheckoutRefresh(r, false)
+					require.NoError(t, err)
+					synctest.Wait()
+					return ticket
+				}
+				go c.run()
+				defer c.Close()
+				first := enqueue(false)
+				time.Sleep(time.Until(start.Add(2200 * ms)))
+				synctest.Wait()
+				mu.Lock()
+				require.Equal(t, []time.Duration{0, 300 * ms, 900 * ms, 2100 * ms}, attempts, "refusals before the late ticket")
+				mu.Unlock()
+				pinned.Store(tc.unpinAt > 0)
+				late.Store(true)
+				second := enqueue(tc.edit)
+				if tc.unpinAt > 0 {
+					time.Sleep(time.Until(start.Add(tc.unpinAt)))
+					pinned.Store(false)
+				}
+				for _, ticket := range []*CheckoutRefreshTicket{second, first} {
+					got := awaitCheckoutRefresh(t, ticket)
+					require.ErrorIs(t, got.Err, terminal)
+				}
+				require.Equal(t, tc.wantAnswered, time.Since(start), "late ticket answered")
+				mu.Lock()
+				defer mu.Unlock()
+				require.Equal(t, tc.wantAnswered, attempts[len(attempts)-1], "answering cycle")
+				require.Len(t, attempts, 5, "retries under a pinned WAL entered a cycle")
+				require.Equal(t, tc.wantChecks, checks, "headroom checks")
+			})
+		})
+	}
+}
+
+// Force the sparse manifest path. Once it has written real payload, pin the
+// WAL over the withdrawal mark. Count private writes separately from retries.
+func TestCheckoutRefreshWALPressureSkipsPrivatePass(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "8")
+	t.Setenv("GORTEX_SHADOW_MAX_FILES", "0")
+	gate := NewViewBuildGate()
+	gate.Open()
+	other := newCoordinatorFixture(t)
+	sibling := other.coordinator(t, CheckoutCoordinatorConfig{Gate: gate})
+	require.NoError(t, sibling.reconcile(t.Context()).Err)
+	f := newCoordinatorFixtureWithTree(t, builderContextScaleTree(12, false))
+	outcomes := make(chan CheckoutCycle, 1)
+	c := f.coordinator(t, CheckoutCoordinatorConfig{Gate: gate, cycleDone: func(out CheckoutCycle) {
+		select {
+		case outcomes <- out:
+		default:
+		}
+	}})
+	require.NoError(t, c.reconcile(t.Context()).Err)
+	l := &CheckoutLifecycle{catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+	raw := parityOpenRaw(t, f.store)
+	_, err := raw.Exec("CREATE TABLE pressure(payload BLOB)")
+	require.NoError(t, err)
+	pin, err := raw.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer func() { _ = pin.Rollback() }()
+	var rows int
+	require.NoError(t, pin.QueryRow("SELECT count(*) FROM pressure").Scan(&rows))
+	var starts, batches, interrupted atomic.Int64
+	c.cyclePreflight = func(ctx context.Context) (CheckoutCycle, bool) { starts.Add(1); return c.settledWithoutBuild(ctx) }
+	defer f.store.SetBatchWriteHookForTest(func(nodes, edges int) error { batches.Add(1); return nil })()
+	c.builder.withdrawalCommitted = func(h *store_sqlite.Store) error {
+		if !interrupted.CompareAndSwap(0, h.ViewGeneration()) {
+			return nil
+		}
+		if _, err := raw.Exec("INSERT INTO pressure VALUES (zeroblob(9 << 20))"); err != nil {
+			return err
+		}
+		if h.RefreshWALReady() {
+			return errors.New("pinned WAL did not cross the mark")
+		}
+		return fmt.Errorf("%w: %w", store_sqlite.ErrWarmupWALPressure, context.DeadlineExceeded)
+	}
+	builderWriteFile(t, f.worktree, ".gitignore", "# force manifest fallback\n")
+	builderWriteFile(t, f.worktree, "hub.go", builderContextScaleTree(12, true)["hub.go"])
+	before := viewmetrics.Read()
+	ticket, err := l.RequestCheckoutRefresh(t.Context(), f.checkoutID, f.worktree)
+	require.NoError(t, err)
+	select {
+	case out := <-outcomes:
+		require.ErrorIs(t, out.Err, store_sqlite.ErrWarmupWALPressure)
+	case <-time.After(10 * time.Second):
+		t.Fatal("no withdrawal refusal")
+	}
+	first := batches.Load()
+	require.Positive(t, first)
+	require.Positive(t, interrupted.Load())
+	require.False(t, f.store.WriteWanted(), "the paused checkout would block its own reclaim")
+	// The blocked checkout has released the shared build lane.
+	otherLife := &CheckoutLifecycle{catalog: other.catalog, store: other.store, coordinators: map[string]*CheckoutCoordinator{other.checkoutID: sibling}}
+	unrelated := queueCheckoutSourceEdit(t, other, otherLife, "package fixture\nfunc UnrelatedEdit() {}\n")
+	require.NoError(t, awaitCheckoutRefresh(t, unrelated).Err)
+	require.Eventually(t, func() bool {
+		return counterDeltaKey(before, viewmetrics.Read(), viewmetrics.CheckoutRefreshWALTotal+"{event=refused}") >= 3
+	}, 5*time.Second, 10*time.Millisecond)
+	assertCheckoutRefreshPending(t, ticket)
+	require.Equal(t, int64(1), starts.Load(), "retry entered a new checkout cycle while pinned")
+	require.Equal(t, first, batches.Load(), "retries rewrote private payload while WAL was pinned")
+	require.NotEqual(t, interrupted.Load(), f.route().DirtyGenerationID)
+	require.NoError(t, pin.Rollback())
+	result := awaitCheckoutRefresh(t, ticket)
+	require.NoError(t, result.Err)
+	route := f.route()
+	require.Equal(t, uint64(route.DirtyGenerationID), result.AppliedGeneration)
+	require.NotEqual(t, interrupted.Load(), route.DirtyGenerationID)
+	require.Greater(t, batches.Load(), first)
+	flat := builderOpenStore(t, "after-reclaim")
+	builderIndex(t, flat, f.worktree)
+	builderAssertReadersAgree(t, coordinatorComposedReader(t, f, route.CommitGenerationID, route.DirtyGenerationID), flat)
+}
 
 func TestCheckoutRefreshDoesNotRetryPermanentSQLiteFailures(t *testing.T) {
 	if retryableCheckoutRefreshError(fmt.Errorf("committed: %w", checkoutRefreshTestCommittedError{checkoutRefreshTestCodedError(5)})) {

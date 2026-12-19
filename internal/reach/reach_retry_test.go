@@ -35,13 +35,13 @@ func TestLookupRetriesOnceThenReportsALowerBound(t *testing.T) {
 	store := &churningStore{Store: base, seed: "seed"}
 
 	started := time.Now()
-	d1, _, _, hit, truncated := LookupContext(t.Context(), store, "seed")
+	d1, _, _, hit, status := LookupContext(t.Context(), store, "seed")
 	elapsed := time.Since(started)
 	if got := store.computes.Load(); got != 2 {
 		t.Fatalf("lookup computed %d times in %s, want one retry", got, elapsed)
 	}
-	if !hit || !truncated {
-		t.Fatalf("hit=%v truncated=%v, want a lower-bound hit", hit, truncated)
+	if !hit || !status.Truncated {
+		t.Fatalf("hit=%v status=%+v, want a lower-bound hit", hit, status)
 	}
 	if got := joinIDs(d1); got != "caller" {
 		t.Fatalf("d1 = %q, want the callers read as lower-bound evidence", got)

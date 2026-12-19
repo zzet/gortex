@@ -122,13 +122,13 @@ func (s *Server) handleAnalyzeRetrievalLog(ctx context.Context, req mcp.CallTool
 
 	// Build per-tool rows.
 	type toolRow struct {
-		Tool      string  `json:"tool"`
-		Count     int     `json:"count"`
-		Zero      int     `json:"zero_result"`
-		ZeroRate  float64 `json:"zero_rate"`
-		AvgNodes  float64 `json:"avg_nodes"`
-		P50MS     float64 `json:"p50_ms"`
-		P95MS     float64 `json:"p95_ms"`
+		Tool     string  `json:"tool"`
+		Count    int     `json:"count"`
+		Zero     int     `json:"zero_result"`
+		ZeroRate float64 `json:"zero_rate"`
+		AvgNodes float64 `json:"avg_nodes"`
+		P50MS    float64 `json:"p50_ms"`
+		P95MS    float64 `json:"p95_ms"`
 	}
 	toolRows := make([]toolRow, 0, len(byTool))
 	totalQueries, totalZero := 0, 0
@@ -189,16 +189,16 @@ func (s *Server) handleAnalyzeRetrievalLog(ctx context.Context, req mcp.CallTool
 	}
 
 	out := map[string]any{
-		"enabled":                true,
-		"log_path":               path,
-		"scanned":                scanned,
-		"total":                  totalQueries,
-		"zero_results":           totalZero,
-		"zero_rate":              zeroRate,
-		"first_ts":               firstTS,
-		"last_ts":                lastTS,
-		"by_tool":                toolRows,
-		"zero_result_questions":  zeroRows,
+		"enabled":               true,
+		"log_path":              path,
+		"scanned":               scanned,
+		"total":                 totalQueries,
+		"zero_results":          totalZero,
+		"zero_rate":             zeroRate,
+		"first_ts":              firstTS,
+		"last_ts":               lastTS,
+		"by_tool":               toolRows,
+		"zero_result_questions": zeroRows,
 	}
 	if !operator {
 		delete(out, "log_path")

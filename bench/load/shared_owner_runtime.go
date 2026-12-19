@@ -21,7 +21,7 @@ func editProbeHasSharedOwnerFields(status map[string]any) bool {
 func (r *editProbeRuntime) accountingForStatus(ctx context.Context, status map[string]any, receipt, tool string, countedNoWait bool) editProbeAccounting {
 	if !editProbeHasSharedOwnerFields(status) {
 		if countedNoWait {
-			return checkEditProbeAccountingWithWaitDisposition(status, receipt, "reindex_generation", nil, false, true)
+			return checkEditProbeAccountingWithWaitDisposition(status, receipt, "reindex_generation", nil, tool == "edit.symbol", true)
 		}
 		return checkEditProbeAccountingForTool(status, receipt, tool)
 	}

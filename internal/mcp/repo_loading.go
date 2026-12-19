@@ -39,6 +39,19 @@ func ServerInstructionsLoading(repo, phase string, percent int) string {
 		"the repository is already configured.", repo, loadingPhaseLabel(phase), percent)
 }
 
+// ServerInstructionsRebuilding is the LOADING preamble for a repository whose
+// warmup is running a whole-repo re-track, with that rebuild's own progress.
+func ServerInstructionsRebuilding(repo, phase string, percent int) string {
+	if strings.TrimSpace(repo) == "" {
+		repo = "this repository"
+	}
+	repo = instructionLabel(repo)
+	return fmt.Sprintf("Gortex is LOADING %s after a restart: its index is being rebuilt (%s, %d%%). "+
+		"Graph tools return repo_rebuilding (retryable) until the rebuild publishes; they start working in place, "+
+		"no reconnect is needed. Until then, retry shortly, continue with work that does not need the graph, "+
+		"or subscribe to workspace_readiness. Do not re-track it: that restarts the rebuild.", repo, loadingPhaseLabel(phase), percent)
+}
+
 // ServerInstructionsIdentityPending describes uncertainty, not ownership of
 // the caller's path. It is shared by initialization and modern discovery.
 func ServerInstructionsIdentityPending() string {
@@ -64,12 +77,28 @@ func ServerInstructionsUnavailable(repo, reason string) string {
 	if strings.TrimSpace(repo) == "" {
 		repo = "this repository"
 	}
-	repoArg := textsafe.ShellArg(repo, "<path>")
 	repo, reason = instructionLabel(repo), instructionLabel(reason)
 	return fmt.Sprintf("Gortex is connected but could not load %s after the restart: %s.\n\n"+
-		"Graph tools return repo_unavailable for it. To repair, run `gortex track %s` to index it again, "+
-		"or `gortex doctor` to diagnose. Until then fall back to your own file reads and text search.",
-		repo, reason, repoArg)
+		"Graph tools return repo_unavailable (not retryable) until the daemon's background retry loads it "+
+		"(a missing path is retried once it exists again); "+
+		"native file reads and text search are allowed until then. Do not run `gortex track` — the repository is already configured. "+
+		"Inspect `gortex repos explain-view` or `gortex doctor` for details.",
+		repo, reason)
+}
+
+// ServerInstructionsUnavailableStopped is the initialize variant once
+// background retries have stopped for an unavailable repository (after a crash
+// or repeated non-transient failures).
+func ServerInstructionsUnavailableStopped(repo, reason string) string {
+	if strings.TrimSpace(repo) == "" {
+		repo = "this repository"
+	}
+	repo, reason = instructionLabel(repo), instructionLabel(reason)
+	return fmt.Sprintf("Gortex is connected but could not load %s after the restart: %s.\n\n"+
+		"Graph tools return repo_unavailable (not retryable); background retries have stopped for this failure. "+
+		"Native file reads and text search are allowed. "+
+		"Inspect `gortex repos explain-view` or `gortex doctor` for details.",
+		repo, reason)
 }
 
 // RepoLoadingSuggestion is the remedy text a repo_loading refusal carries. It
@@ -78,6 +107,14 @@ func RepoLoadingSuggestion(repo string) string {
 	repo = instructionLabel(repo)
 	return fmt.Sprintf("Gortex is still loading %s after a restart; tools start working in place, no reconnect needed. "+
 		"Retry shortly. Do not change tracking configuration.", repo)
+}
+
+// RepoRebuildingSuggestion is the remedy text a repo_rebuilding refusal
+// carries.
+func RepoRebuildingSuggestion(repo string) string {
+	repo = instructionLabel(repo)
+	return fmt.Sprintf("Gortex is rebuilding %s's index after a restart; tools start working in place once it publishes, "+
+		"no reconnect needed. Retry shortly. Do not re-track it: that restarts the rebuild.", repo)
 }
 
 // RepoUnavailableSuggestion is the remedy text a repo_unavailable refusal
@@ -89,9 +126,12 @@ func RepoUnavailableSuggestion(rec indexer.RepoLoad) string {
 	arg := textsafe.ShellArg(rec.Root, "<path>")
 	rec.Root, rec.OwnerPath = instructionLabel(rec.Root), instructionLabel(rec.OwnerPath)
 	if rec.State == indexer.RepoLoadMissing {
-		return fmt.Sprintf("The configured path %s does not exist. Restore it, or remove it with `gortex untrack %s`.", rec.Root, arg)
+		return fmt.Sprintf("The configured path %s does not exist. Restore it, or remove it with `gortex untrack %s`. Native file reads remain allowed.", rec.Root, arg)
 	}
-	return fmt.Sprintf("Gortex could not load %s after the restart. Run `gortex track %s` to index it again, or `gortex doctor` to diagnose.", rec.Root, arg)
+	if rec.RetryStopped {
+		return fmt.Sprintf("Gortex could not load %s after the restart (%s). Background retries have stopped for this failure; native file reads remain allowed. Inspect `gortex repos explain-view` or `gortex doctor` for details.", rec.Root, instructionLabel(rec.Reason))
+	}
+	return fmt.Sprintf("Gortex could not load %s after the restart (%s). The daemon will retry loading it in the background; native file reads remain allowed. Inspect `gortex repos explain-view` or `gortex doctor` for details.", rec.Root, instructionLabel(rec.Reason))
 }
 
 // PrefixCollisionSuggestion uses only the captured owner evidence. Missing
@@ -211,6 +251,9 @@ func (s *Server) configuredRepoStillLoading(ctx context.Context, req mcp.CallToo
 		return nil, false
 	}
 	phase, percent := s.WarmupProgress()
+	if stage, _, _, rebuildPercent, rebuilding := rec.RebuildProgress(); rebuilding {
+		phase, percent = stage, rebuildPercent
+	}
 	res, err := s.respondJSONOrTOON(ctx, req, map[string]any{
 		"status":  "already_configured",
 		"state":   "loading",

@@ -1,10 +1,11 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"iter"
 	"path/filepath"
 	"testing"
 
@@ -14,19 +15,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
-
-// Hide only the new summary capability, retaining the existing scoped fallback.
-type findFilesFullProjectionStore struct {
-	graph.Store
-	selected graph.ScopedNodeProjectionSequencer
-}
-
-func (s findFilesFullProjectionStore) NodesInScopeSeq(repos, files []string, kinds ...graph.NodeKind) iter.Seq[*graph.Node] {
-	return s.selected.NodesInScopeSeq(repos, files, kinds...)
-}
-func (s findFilesFullProjectionStore) NodesLightInScopeSeq(repos, files []string) iter.Seq[*graph.Node] {
-	return s.selected.NodesLightInScopeSeq(repos, files)
-}
 
 func TestFindFilesKindSummaryPreservesPublicResultsAndSelectedFallback(t *testing.T) {
 	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "summary.sqlite"))

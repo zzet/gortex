@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -119,13 +121,4 @@ func TestRecoverableNotTrackedReturnsSuccessGuidance(t *testing.T) {
 			}
 		})
 	}
-}
-
-func containsString(s []string, want string) bool {
-	for _, v := range s {
-		if v == want {
-			return true
-		}
-	}
-	return false
 }

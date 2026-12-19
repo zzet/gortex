@@ -22,23 +22,23 @@ type RankerFunc func(query string, topK int) []string
 
 // PerQueryDelta is one query's outcome from a replay run.
 type PerQueryDelta struct {
-	Query        string   `json:"query"`
-	Baseline     []string `json:"baseline"`
-	Candidate    []string `json:"candidate"`
-	Kendall      float64  `json:"kendall_tau"`     // -1..+1; 1 = identical order
-	Top1Changed  bool     `json:"top1_changed"`
-	Top5Changes  int      `json:"top5_changes"`    // |baseline[:5] △ candidate[:5]|
-	RecallBase   float64  `json:"recall_baseline,omitempty"`
-	RecallCand   float64  `json:"recall_candidate,omitempty"`
+	Query       string   `json:"query"`
+	Baseline    []string `json:"baseline"`
+	Candidate   []string `json:"candidate"`
+	Kendall     float64  `json:"kendall_tau"` // -1..+1; 1 = identical order
+	Top1Changed bool     `json:"top1_changed"`
+	Top5Changes int      `json:"top5_changes"` // |baseline[:5] △ candidate[:5]|
+	RecallBase  float64  `json:"recall_baseline,omitempty"`
+	RecallCand  float64  `json:"recall_candidate,omitempty"`
 }
 
 // ReplayResult is the aggregate output of a replay run.
 type ReplayResult struct {
-	PerQuery       []PerQueryDelta `json:"per_query"`
-	MeanKendall    float64         `json:"mean_kendall_tau"`
-	Top1ChurnPct   float64         `json:"top1_churn_pct"`   // % of queries with top1 changed
-	MeanTop5Churn  float64         `json:"mean_top5_changes"`
-	RecallDelta    float64         `json:"recall_delta"`     // candidate - baseline mean recall (when ground truth exists)
+	PerQuery      []PerQueryDelta `json:"per_query"`
+	MeanKendall   float64         `json:"mean_kendall_tau"`
+	Top1ChurnPct  float64         `json:"top1_churn_pct"` // % of queries with top1 changed
+	MeanTop5Churn float64         `json:"mean_top5_changes"`
+	RecallDelta   float64         `json:"recall_delta"` // candidate - baseline mean recall (when ground truth exists)
 }
 
 // Replay walks the query log, scores each query against baseline +

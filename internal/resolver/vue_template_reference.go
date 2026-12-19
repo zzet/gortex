@@ -51,7 +51,7 @@ func (r *Resolver) resolveVueTemplateImport(e *graph.Edge, name string, stats *R
 			// the legacy search to Vue candidates whose path has the imported tail.
 			tail := strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(path, "./"), "@/"), "~/")
 			tail = strings.TrimSuffix(tail, ".vue") + ".vue"
-			for _, n := range r.cachedFindNodesByNameInRepoForEdge(importPathBasename(path), r.callerRepoPrefix(e), e) {
+			for _, n := range r.cachedFindVueNodesByNameInRepo(importPathBasename(path), r.callerRepoPrefix(e)) {
 				if n.Language != "vue" || n.Meta["component"] != true || (n.FilePath != tail && !strings.HasSuffix(n.FilePath, "/"+tail)) {
 					continue
 				}
@@ -84,4 +84,24 @@ func (r *Resolver) resolveVueTemplateImport(e *graph.Edge, name string, stats *R
 	e.Meta["resolution"] = "import_binding"
 	stats.Resolved++
 	return true
+}
+
+func (r *Resolver) cachedFindVueNodesByNameInRepo(name, repo string) []*graph.Node {
+	if name == "" {
+		return nil
+	}
+	scope := resolverNameLookupScope{repo: repo, languageKey: "language:vue"}
+	if r.nodesByRepoLanguageName != nil {
+		if byName, ok := r.nodesByRepoLanguageName[scope]; ok {
+			if hits, warmed := byName[name]; warmed {
+				return withoutAttributedTerminals(hits)
+			}
+		}
+		if byName, ok := r.nodesByRepoLanguageName[resolverNameLookupScope{repo: repo, languageKey: "unclassified"}]; ok {
+			if hits, warmed := byName[name]; warmed {
+				return withoutAttributedTerminals(hits)
+			}
+		}
+	}
+	return withoutAttributedTerminals(r.namesInScopeMiss(scope, []string{"vue"}, name))
 }

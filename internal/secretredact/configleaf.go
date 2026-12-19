@@ -1,6 +1,7 @@
 package secretredact
 
 import (
+	"bytes"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -160,11 +161,134 @@ func ConfigLeaf(path, body string) (string, int) {
 		out = replaceGroup(ppkPrivatePattern, out, 2, count)
 	}
 	if isKeyMaterialPath(base) && hits == 0 && looksLikeBareKeyMaterial(out) {
-		// Unarmored key material (base64 DER): withhold it all.
-		return Placeholder + "\n", 1
+		// Unarmored key material (base64 DER): withhold every non-empty line
+		// while keeping the file's line count so windowed offsets stay aligned.
+		return redactBareKeyMaterialLines(out), 1
 	}
 	out, n := redactFollowingLines(out, kubeSecretPattern.MatchString(out))
 	return out, hits + n
+}
+
+// NeedsWholeFileRedaction reports whether a full non-binary file buffer may
+// carry multi-line secret context that a per-window redaction pass alone could
+// miss: PEM/PGP private-key blocks, PuTTY private blocks, triple-quoted TOML
+// assignments, bare base64 key-material files, netrc/tfstate multi-line entries,
+// Kubernetes Secret manifests, or YAML/JSON credential keys whose values span
+// following lines.
+//
+// When configLeaf is false (ordinary source/doc files), only PEM/PGP armor can
+// cross line boundaries in Values + URLPasswordsStrict, so files without a
+// "-----BEGIN" marker return false after a single bytes.Contains scan with zero
+// string copies or allocations.
+func NeedsWholeFileRedaction(path string, raw []byte, configLeaf bool) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if bytes.Contains(raw, []byte("-----BEGIN")) {
+		return true
+	}
+	if !configLeaf {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(filepath.ToSlash(path)))
+	if isKeyMaterialPath(base) || isNetrcPath(base) ||
+		strings.HasSuffix(base, ".tfstate") || strings.HasSuffix(base, ".tfstate.backup") {
+		return true
+	}
+	if bytes.Contains(raw, []byte("PuTTY-User-Key-File")) || bytes.Contains(raw, []byte(`"""`)) {
+		return true
+	}
+	if bytes.IndexByte(raw, ':') < 0 {
+		return false
+	}
+	if bytes.Contains(raw, []byte("kind:")) && kubeSecretPattern.Match(raw) {
+		return true
+	}
+	return hasMultilineCredentialKey(raw)
+}
+
+var credentialKeyStemsASCII = [...]string{
+	"pass", "pwd", "secret", "key", "token", "auth", "credential",
+}
+
+func hasMultilineCredentialKey(raw []byte) bool {
+	for len(raw) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(raw, '\n'); nl >= 0 {
+			line, raw = raw[:nl], raw[nl+1:]
+		} else {
+			line, raw = raw, nil
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		colon := bytes.IndexByte(line, ':')
+		if colon <= 0 || !isYAMLKeyOnlySuffix(line[colon+1:]) {
+			continue
+		}
+		if !containsAnyCredentialStemASCII(line[:colon]) {
+			continue
+		}
+		if m := yamlKeyOnlyPattern.FindSubmatch(line); m != nil && KeyIsCredential(string(m[2])) {
+			return true
+		}
+	}
+	return false
+}
+
+func isYAMLKeyOnlySuffix(after []byte) bool {
+	i := 0
+	for i < len(after) && (after[i] == ' ' || after[i] == '\t') {
+		i++
+	}
+	if i < len(after) {
+		switch after[i] {
+		case '{', '[':
+			i++
+		case '|', '>':
+			i++
+			for i < len(after) && (after[i] == '-' || after[i] == '+' || (after[i] >= '0' && after[i] <= '9')) {
+				i++
+			}
+		}
+	}
+	for i < len(after) && (after[i] == ' ' || after[i] == '\t') {
+		i++
+	}
+	return i == len(after) || after[i] == '#'
+}
+
+func containsAnyCredentialStemASCII(b []byte) bool {
+	for _, stem := range credentialKeyStemsASCII {
+		if containsFoldASCII(b, stem) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsFoldASCII(haystack []byte, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 || len(haystack) < n {
+		return false
+	}
+	for i := 0; i <= len(haystack)-n; i++ {
+		match := true
+		for j := 0; j < n; j++ {
+			c := haystack[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 // looksLikeBareKeyMaterial reports text that is only base64 lines of key
@@ -186,7 +310,18 @@ func looksLikeBareKeyMaterial(s string) bool {
 
 var base64LinePattern = regexp.MustCompile(`^[A-Za-z0-9+/]{16,}={0,2}$`)
 
-// replaceGroup replaces capture group g of every match of re with Placeholder.
+func redactBareKeyMaterialLines(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) != "" {
+			lines[i] = Placeholder
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// replaceGroup replaces capture group g of every match of re with Placeholder,
+// keeping a multi-line match's newline count so line numbers stay valid.
 func replaceGroup(re *regexp.Regexp, s string, g int, count func(int)) string {
 	return re.ReplaceAllStringFunc(s, func(m string) string {
 		idx := re.FindStringSubmatchIndex(m)
@@ -198,7 +333,7 @@ func replaceGroup(re *regexp.Regexp, s string, g int, count func(int)) string {
 			return m
 		}
 		count(1)
-		return m[:idx[2*g]] + Placeholder + m[idx[2*g+1]:]
+		return m[:idx[2*g]] + Placeholder + strings.Repeat("\n", strings.Count(value, "\n")) + m[idx[2*g+1]:]
 	})
 }
 
@@ -236,16 +371,21 @@ func redactFollowingLines(s string, kubeSecret bool) (string, int) {
 		// manifest; a ConfigMap's data is ordinary configuration. (A
 		// Secret's data entries served one at a time are handled by the
 		// node-aware read sink.)
+		line, _ := strings.CutSuffix(lines[i], "\r")
 		indent, data := "", false
-		if m := yamlKeyOnlyPattern.FindStringSubmatch(lines[i]); m != nil && KeyIsCredential(m[2]) {
+		if m := yamlKeyOnlyPattern.FindStringSubmatch(line); m != nil && KeyIsCredential(m[2]) {
 			indent = m[1]
-		} else if m := yamlDataPattern.FindStringSubmatch(lines[i]); kubeSecret && m != nil {
+		} else if m := yamlDataPattern.FindStringSubmatch(line); kubeSecret && m != nil {
 			indent, data = m[1], true
 		} else {
 			continue
 		}
 		for j := i + 1; j < len(lines); j++ {
-			line := lines[j]
+			line, hadCR := strings.CutSuffix(lines[j], "\r")
+			cr := ""
+			if hadCR {
+				cr = "\r"
+			}
 			trimmed := strings.TrimSpace(line)
 			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 				continue
@@ -272,8 +412,8 @@ func redactFollowingLines(s string, kubeSecret bool) (string, int) {
 					marker, body = "- ", body[2:]
 				}
 				if anyKeyAssignPattern.MatchString(body) || structuredValue(body) {
-					red, n := redactAssignments(body, false, false, 1, true)
-					lines[j] = lineIndent + marker + red
+					red, n := redactAssignments(body, false, false, true)
+					lines[j] = lineIndent + marker + red + cr
 					hits += n
 					continue
 				}
@@ -287,7 +427,7 @@ func redactFollowingLines(s string, kubeSecret bool) (string, int) {
 			if value == "" || value == Placeholder || IsNonSecretValue(value) {
 				continue
 			}
-			lines[j] = e[1] + e[2] + Placeholder
+			lines[j] = e[1] + e[2] + Placeholder + cr
 			hits++
 		}
 	}

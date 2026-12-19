@@ -182,17 +182,20 @@ func sessionStartStatusFromProbe(probe daemon.ProbeResponse) *daemon.StatusRespo
 	status.EnrichmentPartial = probe.EnrichmentPartial
 	for _, r := range probe.TrackedRepos {
 		status.TrackedRepos = append(status.TrackedRepos, daemon.TrackedRepoStatus{
-			Path:       r.Path,
-			Prefix:     r.Prefix,
-			Name:       r.Name,
-			Workspace:  r.Workspace,
-			Project:    r.Project,
-			Loading:    r.State == daemon.RepoStateLoading,
-			Unloaded:   r.State == daemon.RepoStateLoading || r.State == daemon.RepoStateFailed || r.State == daemon.RepoStateMissing || r.State == daemon.RepoStatePrefixCollision,
-			Missing:    r.State == daemon.RepoStateMissing,
-			ErrorCode:  r.ErrorCode,
-			OwnerPath:  r.OwnerPath,
-			OwnerState: r.OwnerState,
+			Path:         r.Path,
+			Prefix:       r.Prefix,
+			Name:         r.Name,
+			Workspace:    r.Workspace,
+			Project:      r.Project,
+			Loading:      r.State == daemon.RepoStateLoading,
+			Unloaded:     r.State == daemon.RepoStateLoading || r.State == daemon.RepoStateFailed || r.State == daemon.RepoStateMissing || r.State == daemon.RepoStatePrefixCollision,
+			Missing:      r.State == daemon.RepoStateMissing,
+			LoadState:    unavailableLoadState(r.State),
+			LoadReason:   r.StateReason,
+			RetryStopped: r.RetryStopped,
+			ErrorCode:    r.ErrorCode,
+			OwnerPath:    r.OwnerPath,
+			OwnerState:   r.OwnerState,
 		})
 	}
 	return status
@@ -338,6 +341,9 @@ func renderLeanReadiness(cwd string, s *daemon.StatusResponse) string {
 		if collision := prefixCollisionCoverage(abs, s.TrackedRepos); collision != "" {
 			return line + "\n\n" + collision
 		}
+		if unavailable := unavailableRepoCoverage(abs, s.TrackedRepos); unavailable != "" {
+			return line + "\n\n" + unavailable
+		}
 		if exact, _ := classifyCwd(abs, s.TrackedRepos); exact != nil {
 			return fmt.Sprintf("%s cwd tracked as `%s` — enforcement active.\n", line, trackedRepoName(*exact))
 		}
@@ -402,6 +408,9 @@ func renderCwdCoverage(cwd string, s *daemon.StatusResponse) string {
 	}
 	if collision := prefixCollisionCoverage(abs, s.TrackedRepos); collision != "" {
 		return collision
+	}
+	if unavailable := unavailableRepoCoverage(abs, s.TrackedRepos); unavailable != "" {
+		return unavailable
 	}
 
 	exact, contained := classifyCwd(abs, s.TrackedRepos)
@@ -479,6 +488,69 @@ func prefixCollisionCoverage(cwd string, repos []daemon.TrackedRepoStatus) strin
 		remedy = fmt.Sprintf("The owner no longer exists; inspect `gortex untrack %s` for that owner before retrying.", textsafe.ShellArg(collision.OwnerPath, "<owner path>"))
 	}
 	return fmt.Sprintf("Gortex cannot admit `%s`: prefix_collision for `%s`, owned by `%s`. %s Native file reads and edits remain available.\n", hookLabel(collision.Path), hookLabel(collision.Prefix), hookLabel(collision.OwnerPath), remedy)
+}
+
+// unavailableLoadState keeps a probe state only when it is a load that ended
+// failed or missing.
+func unavailableLoadState(state string) string {
+	if state == daemon.RepoStateFailed || state == daemon.RepoStateMissing {
+		return state
+	}
+	return ""
+}
+
+// unavailableRepoCoverage explains a cwd whose repository's load ended failed
+// or missing: cwd is in that repository (and no deeper live one), or in a
+// checkout of its Git family when no live family member could serve it. It
+// returns "" for any other cwd.
+func unavailableRepoCoverage(cwd string, repos []daemon.TrackedRepoStatus) string {
+	var deepest *daemon.TrackedRepoStatus
+	var unavailableRoots, liveRoots []string
+	for i := range repos {
+		rec := &repos[i]
+		if rec.LoadState != "" {
+			unavailableRoots = append(unavailableRoots, rec.Path)
+		} else if !rec.Unloaded || rec.Loading {
+			liveRoots = append(liveRoots, rec.Path)
+		}
+		if (pathkey.EqualPaths(cwd, rec.Path) || hasPathPrefix(cwd, rec.Path)) &&
+			(deepest == nil || len(rec.Path) > len(deepest.Path)) {
+			deepest = rec
+		}
+	}
+	if len(unavailableRoots) == 0 {
+		return ""
+	}
+	hit := deepest
+	if hit == nil {
+		if _, live := agents.AutomaticCheckoutFamily(cwd, liveRoots); live != "" {
+			return ""
+		}
+		_, root := agents.AutomaticCheckoutFamily(cwd, unavailableRoots)
+		for i := range repos {
+			if root != "" && repos[i].LoadState != "" && pathkey.EqualPaths(repos[i].Path, root) {
+				hit = &repos[i]
+				break
+			}
+		}
+	}
+	if hit == nil || hit.LoadState == "" {
+		return ""
+	}
+	reason := hit.LoadReason
+	if reason == "" {
+		reason = "no reason recorded"
+	}
+	if hit.RetryStopped {
+		return fmt.Sprintf("⚠\ufe0f  **Gortex could not load repo `%s` for cwd `%s` (%s: %s).** "+
+			"Graph tools return `repo_unavailable` (not retryable); background retries have stopped for this failure. "+
+			"Native Read/Grep/Glob/Bash are allowed. Inspect `gortex repos explain-view` or `gortex doctor` for details.\n",
+			trackedRepoName(*hit), hookLabel(cwd), hit.LoadState, hookLabel(reason))
+	}
+	return fmt.Sprintf("⚠\ufe0f  **Gortex could not load repo `%s` for cwd `%s` (%s: %s).** "+
+		"Graph tools return `repo_unavailable` (not retryable) until the daemon's background retry loads it. "+
+		"Native Read/Grep/Glob/Bash are allowed meanwhile. Do not run `gortex track`.\n",
+		trackedRepoName(*hit), hookLabel(cwd), hit.LoadState, hookLabel(reason))
 }
 
 // trackedRepoName labels a tracked repo for display. The daemon leaves Name
@@ -575,12 +647,11 @@ func hasPathPrefix(path, prefix string) bool {
 // to reach for graph tools first.
 func rulePreamble() string {
 	return "**Rule:** When Gortex can serve the step: For an explicitly named file that the user asks you to read, review, or summarize, on the first direct file read caused by a new user request call `read(operation:\"file\", target:{file:\"<path>\"}, options:{new_user_task:true})`; do not start localization. " +
-		"Otherwise choose by requested output: when the requested output is files, symbols, or supporting evidence, call the mounted tool `mcp__gortex__explore` (never a bare `explore`) with `operation:\"localize\"`; it returns terminal evidence. " +
+		"For other requests, choose by requested output. For diagnosis, relationship analysis, fixes, or implementation, start with the mounted tool `mcp__gortex__explore` (never a bare `explore`) and `operation:\"task\"` even when the location is unknown. For a location-only answer, when the requested output is files, symbols, or supporting evidence, call `mcp__gortex__explore` (never a bare `explore`) with `operation:\"localize\"`. " +
 		"Its localize task may be concise, but must faithfully preserve the issue title and every user-supplied technical identifier, path, literal, error, symptom, and stated hypothesis; never invent a causal hypothesis. " +
 		"A clearly framed problem section may be restored exactly at execution only for a clearly lossy model task, so evidence can reflect details beyond a concise tool argument. " +
-		"Use `mcp__gortex__explore` with `operation:\"task\"` only when work will actually continue beyond localization into diagnosis, relationship analysis, or implementation. " +
-		"After starting localization, obey `completion.required_action`. For `needs_recovery`, make one accepted, bounded Gortex MCP `search` or `read` call. If Gortex explicitly rejects an overbroad request and preserves the recovery allowance, correct it using only Gortex MCP `search` or `read`; the rejected request does not count as the accepted recovery. Do not call host Read, Grep, Glob, or Bash. At `answer_ready`, respond from `completion.final_response` and make no further tool calls. In that final response, each PRIMARY or SUPPORTING row is one aligned file/symbol tuple; preserve the PRIMARY file and symbol identities in the answer, while SUPPORTING rows are optional context. " +
-		"Any later Gortex navigation call for that same task is intentionally not executed and replays the same retained terminal payload; identical output is expected, not stale or canned output or an integration failure. " +
+		"After starting localization, obey `completion.required_action`. For `needs_recovery`, make one accepted, bounded Gortex MCP `search` or `read` call. If Gortex explicitly rejects an overbroad request and preserves the recovery allowance, correct it using only Gortex MCP `search` or `read`; the rejected request does not count as the accepted recovery. Do not call host Read, Grep, Glob, or Bash. At `answer_ready`, respond from `completion.final_response` and stop when the user requested locations only. " + localizationHookContinuation + " Each PRIMARY or SUPPORTING row is one aligned file/symbol tuple; preserve the PRIMARY file and symbol identities in the answer, while SUPPORTING rows are optional context. " +
+		"After `answer_ready`, an ordinary Gortex navigation call for the same task without explicit continuation is intentionally not executed and replays the same retained terminal payload; identical output is expected, not stale or canned output or an integration failure. " +
 		"Inspect indexed code with `search`, `read`, `relations`, or `trace`. " +
 		"Before mutation call `change(operation:\"impact\")`; " +
 		"for a signature change also call `change(operation:\"verify\")` with the proposed signature. " +

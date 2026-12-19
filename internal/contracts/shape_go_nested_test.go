@@ -64,3 +64,50 @@ func TestExtractGoShape_NestedAnonymousStruct(t *testing.T) {
 		t.Errorf("inner Stats.TotalNodes leaked into outer shape (hoisting regression)")
 	}
 }
+
+// TestExtractGoShape_OneLineTypesHaveNoShape guards the fallback brace
+// walk: a one-line declaration such as `type Status string` has no `{`
+// in its own slice, and the walk used to run on into the next struct
+// and return that struct's fields as the shape of the one-line type.
+func TestExtractGoShape_OneLineTypesHaveNoShape(t *testing.T) {
+	const tail = "\ntype Other struct {\n\tX int `json:\"x\"`\n}\n"
+	for name, decl := range map[string]string{
+		"named string": "type Status string",
+		"alias":        "type A = B",
+		"generic":      "type L[T any] []T",
+	} {
+		src := []byte("package api\n\n" + decl + "\n" + tail)
+		if got := ExtractShape("api/x.go", src, 3, 3); got != nil {
+			t.Errorf("%s: got shape %+v, want nil", name, got)
+		}
+	}
+
+	// A struct whose end line was not recorded still yields its shape.
+	src := []byte("package api\n\ntype Other struct {\n\tX int `json:\"x\"`\n}\n")
+	got := ExtractShape("api/x.go", src, 3, 0)
+	if got == nil || len(got.Fields) != 1 || got.Fields[0].Name != "x" {
+		t.Errorf("struct with unrecorded end line: got %+v, want field x", got)
+	}
+}
+
+// TestExtractGoShape_GroupedTypeBlock pins the shapes of types declared in
+// one `type ( ... )` block when each is sliced by its own lines.
+func TestExtractGoShape_GroupedTypeBlock(t *testing.T) {
+	src := []byte("package api\n\ntype (\n\tStatus string\n\tReq struct {\n\t\tA int `json:\"a\"`\n\t}\n\tResp struct {\n\t\tB int `json:\"b\"`\n\t}\n)\n")
+	if got := ExtractShape("api/x.go", src, 4, 4); got != nil {
+		t.Errorf("Status: got %+v, want nil", got)
+	}
+	if got := ExtractShape("api/x.go", src, 8, 10); got == nil || len(got.Fields) != 1 || got.Fields[0].Name != "b" {
+		t.Errorf("Resp: got %+v, want field b", got)
+	}
+}
+
+// TestExtractGoShape_BraceOnNextLine reaches the forward-walk fallback: the
+// declaration line opens a struct but its brace sits on the next line.
+func TestExtractGoShape_BraceOnNextLine(t *testing.T) {
+	src := []byte("package api\n\ntype Other struct\n{\n\tX int `json:\"x\"`\n}\n")
+	got := ExtractShape("api/x.go", src, 3, 3)
+	if got == nil || len(got.Fields) != 1 || got.Fields[0].Name != "x" {
+		t.Errorf("got %+v, want field x", got)
+	}
+}

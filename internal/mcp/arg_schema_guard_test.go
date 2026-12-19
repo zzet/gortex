@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -53,16 +55,6 @@ func callGuarded(t *testing.T, tool mcp.Tool, calls *int, args map[string]any) *
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	return res
-}
-
-func guardResultText(res *mcp.CallToolResult) string {
-	var sb strings.Builder
-	for _, c := range res.Content {
-		if tc, ok := c.(mcp.TextContent); ok {
-			sb.WriteString(tc.Text)
-		}
-	}
-	return sb.String()
 }
 
 // The default is warn: first-party surfaces inject undeclared keys into
@@ -247,39 +239,6 @@ func TestPrepareToolStampsClosedSchema(t *testing.T) {
 	require.NoError(t, json.Unmarshal(out, &m))
 	assert.Equal(t, false, m.InputSchema.AdditionalProperties,
 		"an unset structured schema is published closed, matching enforcement")
-}
-
-// guardE2ECall drives one tools/call frame through the real MCP dispatch
-// path (initialize + HandleMessage), returning the decoded result.
-func guardE2ECall(t *testing.T, srv *Server, ctx context.Context, id int, name string, arguments map[string]any) *mcp.CallToolResult {
-	t.Helper()
-	frame, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      id,
-		"method":  "tools/call",
-		"params":  map[string]any{"name": name, "arguments": arguments},
-	})
-	require.NoError(t, err)
-	reply := srv.MCPServer().HandleMessage(ctx, frame)
-	require.NotNil(t, reply)
-	raw, err := json.Marshal(reply)
-	require.NoError(t, err)
-	var envelope struct {
-		Error  any                 `json:"error"`
-		Result *mcp.CallToolResult `json:"result"`
-	}
-	require.NoError(t, json.Unmarshal(raw, &envelope))
-	require.Nil(t, envelope.Error, "protocol error: %v", envelope.Error)
-	require.NotNil(t, envelope.Result)
-	return envelope.Result
-}
-
-func guardE2ESession(t *testing.T, srv *Server, session string) context.Context {
-	t.Helper()
-	ctx := WithSessionID(context.Background(), session)
-	initFrame := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"integration-harness","version":"1.0"}}}`)
-	require.NotNil(t, srv.MCPServer().HandleMessage(ctx, initFrame))
-	return ctx
 }
 
 // The issue's measured shape, end to end through real MCP frames on the

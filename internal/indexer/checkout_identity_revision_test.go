@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -24,16 +26,6 @@ import (
 //  3. a cohort that cannot be described fails CLOSED — onto a revision nothing
 //     can reuse, never onto the empty revision the reuse guards read as
 //     "matches anything".
-
-// cohortCoordinatorConfig is what a coordinator the lifecycle built looks like:
-// a frozen index configuration plus the named configuration domains. A
-// coordinator missing the sections is refused by the producer, which is the
-// refusal TestRefusedCheckoutCohortIsNotReusable drives on purpose.
-func cohortCoordinatorConfig() CheckoutCoordinatorConfig {
-	return CheckoutCoordinatorConfig{
-		ConfigSections: dedicatedBaseConfigSections(config.Default()),
-	}
-}
 
 // TestCheckoutLayerIdentitiesCarryTheDependencyCohortRevision is the wiring
 // claim: a real reconcile cycle, through the production entrypoint, stores both

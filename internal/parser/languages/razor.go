@@ -171,7 +171,9 @@ func (e *RazorExtractor) delegateRazorCode(content []byte, lineOffset int, wrapP
 	}
 	virtual := filePath + "#code"
 	wrapped := []byte(wrapPrefix + string(content) + wrapSuffix)
-	sub, err := e.cs.Extract(virtual, wrapped)
+	// Razor preserves literal form feeds. Host directives can rename types
+	// or add members outside the block, so it cannot supply member types.
+	sub, err := e.cs.extractWithDirectives(virtual, wrapped, false)
 	if err != nil || sub == nil {
 		return
 	}

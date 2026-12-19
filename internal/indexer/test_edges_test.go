@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -404,16 +406,6 @@ func TestMarkTestSymbolsAndEmitEdgesScoped_SkipsUnresolvedCallTargets(t *testing
 			t.Fatalf("scoped sweep cloned an unresolved call: %+v", e)
 		}
 	}
-}
-
-// findEdge returns the first edge with the given kind, from, and to.
-func findEdge(g graph.Store, kind graph.EdgeKind, from, to string) *graph.Edge {
-	for _, e := range g.AllEdges() {
-		if e != nil && e.Kind == kind && e.From == from && e.To == to {
-			return e
-		}
-	}
-	return nil
 }
 
 // The rebind sibling of the declaration-only test below: the subject moved

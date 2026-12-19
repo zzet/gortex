@@ -105,7 +105,7 @@ func TestMacOSLabelSelectsPartitions(t *testing.T) {
 	if !m.MacOS.Selected || m.MacOS.Label != macOSLabel || len(m.MacOS.Matched) != 0 || !strings.Contains(m.MacOS.Reason, macOSLabel) {
 		t.Fatalf("label did not select macOS: %+v", m.MacOS)
 	}
-	if !slices.Equal(macOSRows(m), []string{"indexer:1/2", "indexer:2/2", "indexer-race"}) {
+	if !slices.Equal(macOSRows(m), []string{"indexer:1/2", "indexer:2/2", "rest", "indexer-race"}) {
 		t.Fatal(macOSRows(m))
 	}
 }

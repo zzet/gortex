@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -13,9 +15,6 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 )
-
-// Legacy file repair is a write on the composed delta, never a base-store fallback.
-var _ graph.FileIdentityBatchEvicter = (*graph.DeltaWriter)(nil)
 
 // The DeltaWriter capability checklist.
 //
@@ -34,6 +33,10 @@ var _ graph.FileIdentityBatchEvicter = (*graph.DeltaWriter)(nil)
 // deliberately does not implement, with the reason. The reason names what
 // the engine does instead.
 var editDeltaAbsentCapabilities = map[string]string{
+	"anonymous{GetInEdgesByNodeIDsContext}":         "legacy incoming impact prefix; DeltaWriter.ReadImpactEdges reads the composed view with its own scan budget",
+	"anonymous{GetInEdgesByNodeIDsWithMetaContext}": "legacy incoming metadata prefix; DeltaWriter.ReadImpactEdges honors WithMeta and visibility on its composed view",
+	"anonymous{GetOutEdgesByNodeIDsContext}":        "legacy outgoing impact prefix; DeltaWriter.ReadImpactEdges reads ownership through its composed view, not the base",
+
 	"indexer.aliasStateStore":           "the delta pins the build's resolution inputs and refuses a base digest that differs; a per-file delta cannot certify a repository-wide rebind or write a receipt to its base",
 	"indexer.resolutionInputStore":      "inputs are persisted only beside a certified digest, which a per-file delta never writes; the delta reuses the inputs the build pinned",
 	"indexer.resolutionCallerInventory": "resolutionPassNeeded is skipped for a DeltaWriter; deltaMayUseAliases asks the base store for the same inventory",
@@ -71,6 +74,8 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.RefFactsChainSplitter":                          "asserted by a delta on the view below it (its base) to split the chain's facts from the kept stack, never on the delta itself",
 	"anonymous{EdgesByKindKindFirst}":                      "asserted by the delta on the store at the bottom of its own stack (the kind-first scan of a whole corpus), never on the delta",
 	"graph.OverlayLayerProjectionReader":                   "a capability of an immutable overlay layer the delta composes over, asserted on the layers below, never on the delta",
+	"graph.OverlayLayerCheckedNameReader":                  "a capability of an immutable overlay layer the delta composes over (its checked name reads), asserted on the layers below, never on the delta",
+	"graph.CheckedNameReader":                              "asserted by the delta on the store at the bottom of its own stack (its checked name reads), never on the delta; the delta's checked name read is FindNodesByResolverNameScopes",
 	"graph.OverlayLayerConstantValueReader":                "checked physical-layer constant projection; DeltaWriter is the composed reader that resolves accepted file ownership, not a physical ancestry layer",
 	"graph.OverlayLayerSemanticBindingTypeReader":          "checked physical-layer compiler bindings; the selected OverlaidView composes accepted file ownership, while DeltaWriter is not a persisted ancestry layer",
 	"graph.OverlayLayerSemanticBindingFileReader":          "checked physical-layer compiler binding inventory; committed context comparison reads immutable ancestry layers, not a mutable per-file delta",
@@ -183,6 +188,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.RepoCapabilityEdgeScanner":                      "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.RepoFilePathReader":                             "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.RepoIndexStateReader":                           "per-repository ledger read (index state, file metadata, mtimes, failures, receipts): absent, the engine treats nothing as recorded and takes its conservative path; a delta forces its explicit paths",
+	"graph.RepoWorkStore":                                  "durable work-outstanding records for whole-repository replacements, deferred passes and warmup global passes; a file delta starts none of them and owes nothing on restart",
 	"graph.RepoIndexStateWriter":                           "whole-repository or administrative operation (full index, repository reset, untrack or cleanup, warm start, vector corpus, bulk load windows, WAL maintenance); not on a file delta's per-save path",
 	"graph.RepoLanguageCountReader":                        "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.RepoLanguageFileCountReader":                    "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
@@ -248,6 +254,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"indexer.refFactsByTargetsContextReader":               "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"indexer.repoSemanticStateReleaser":                    "semantic (go/types) state: the enrichment stage runs over the generation handle after the delta (runEnrichment), not over the DeltaWriter",
 	"indexer.repoSemanticStateRetainer":                    "semantic (go/types) state: the enrichment stage runs over the generation handle after the delta (runEnrichment), not over the DeltaWriter",
+	"indexer.repositoryCleanupBaseDrainer":                 "whole-repository or administrative operation (full index, repository reset, untrack or cleanup, warm start, vector corpus, bulk load windows, WAL maintenance); not on a file delta's per-save path",
 	"indexer.repositoryCleanupPayload":                     "whole-repository or administrative operation (full index, repository reset, untrack or cleanup, warm start, vector corpus, bulk load windows, WAL maintenance); not on a file delta's per-save path",
 	"indexer.repositoryPayloadSQLite":                      "atomic confirmed untrack of an uncataloged repository on the native base SQLite store; unsupported backends and derived views retain ApplyUntrack",
 	"indexer.drainCheckedWriter":                           "checked write of the whole-repository shadow drain into the durable store (full index, shadow replacement); not on a file delta's per-save path, and a store without it takes the void AddBatch",
