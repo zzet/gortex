@@ -451,9 +451,14 @@ func (r *mutationCommitRecord) markSourceRecoveredForReceipt(expectedReceipt str
 	}
 }
 
-// A missing bound ticket is terminal failure, never publication evidence. The
-// identity/state recheck avoids overriding a concurrent rebind or completion.
+// A missing bound ticket is terminal failure unless disk and graph
+// reconciliation prove the committed bytes are indexed. The identity/state
+// recheck avoids overriding a concurrent rebind or completion.
 func (r *mutationCommitRecord) markReceiptLost(id string) {
+	r.markReceiptLostWithDetail(id, "")
+}
+
+func (r *mutationCommitRecord) markReceiptLostWithDetail(id, detail string) {
 	if !r.isPhysicalCommit() {
 		return
 	}
@@ -467,6 +472,51 @@ func (r *mutationCommitRecord) markReceiptLost(id string) {
 	r.graphRecorded = true
 	r.graphReason = "receipt_lost"
 	r.errText = "graph freshness receipt " + id + " is no longer retained"
+	if detail != "" {
+		r.errText += "; " + detail
+	}
+}
+
+func (r *mutationCommitRecord) markReconciledFromGraph(id string) {
+	if !r.isPhysicalCommit() {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if id == "" || r.reindexReceipt != id ||
+		(r.graph != mutationGraphPending && (r.graph != mutationGraphStale || r.graphRecorded)) {
+		return
+	}
+	r.graph = mutationGraphFresh
+	r.graphRecorded = true
+	r.graphReason = "reconciled_from_graph"
+	r.errText = ""
+}
+
+func commitRecordMatchesDisk(record *mutationCommitRecord, snap mutationCommitSnapshot) ([]byte, bool, string) {
+	if snap.DiskStatus != mutationDiskCommitted {
+		return nil, false, "disk commit was not confirmed"
+	}
+	if snap.NewSHA == "" && snap.ContentSHA256 == "" {
+		return nil, false, "record has no committed content SHA"
+	}
+	record.mu.RLock()
+	absPath := record.absPath
+	record.mu.RUnlock()
+	if absPath == "" {
+		return nil, false, "record has no file path"
+	}
+	data, err := readRegularFile(absPath)
+	if err != nil {
+		return nil, false, "on-disk file unreadable: " + err.Error()
+	}
+	if snap.NewSHA != "" && gitBlobSHA(data) != snap.NewSHA {
+		return nil, false, "on-disk SHA differs from committed record"
+	}
+	if snap.ContentSHA256 != "" && sha256Hex(data) != snap.ContentSHA256 {
+		return nil, false, "on-disk SHA-256 differs from committed record"
+	}
+	return data, true, ""
 }
 
 // retainResponse stores the successful payload for idempotent replay. Only
