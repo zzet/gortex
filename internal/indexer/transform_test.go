@@ -20,7 +20,7 @@ func TestStripBOM(t *testing.T) {
 	// never reaches this transform with its mark; the strip here covers
 	// the residue the decoder's heuristic declined, matching the
 	// historical behavior for everything else.
-	require.Equal(t, body, stripBOM(append([]byte{0xEF, 0xBB, 0xBF}, body...)))  // UTF-8
+	require.Equal(t, body, stripBOM(append([]byte{0xEF, 0xBB, 0xBF}, body...))) // UTF-8
 	require.Equal(t, body, stripBOM(append([]byte{0xFF, 0xFE}, body...)))       // UTF-16LE
 	require.Equal(t, body, stripBOM(append([]byte{0xFE, 0xFF}, body...)))       // UTF-16BE
 	require.Equal(t, body, stripBOM(body))                                      // no BOM

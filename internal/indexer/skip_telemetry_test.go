@@ -284,7 +284,6 @@ func TestIndexFile_BinarySkip(t *testing.T) {
 	require.Equal(t, before, ext.calls.Load())
 }
 
-
 // csExtractor claims the .cs extension so the UTF-16 fixture reaches the
 // admission path like a real C# source would.
 type csExtractor struct{ countingExtractor }

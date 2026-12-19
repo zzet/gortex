@@ -80,7 +80,7 @@ func TestLocalizationExactReadSatisfiedOnlyByPackedAlignedBody(t *testing.T) {
 
 func TestExploreLocalizationTestLaneNodeExemptsTestIntentAndExplicitAnchor(t *testing.T) {
 	pathOnlyTest := &graph.Node{
-		ID: "repo/Storage.Tests.Shared/LoadCases.cs::LoadCases.Truncated",
+		ID:   "repo/Storage.Tests.Shared/LoadCases.cs::LoadCases.Truncated",
 		Name: "LoadCases.Truncated", Kind: graph.KindMethod,
 		FilePath: "Storage.Tests.Shared/LoadCases.cs",
 	}

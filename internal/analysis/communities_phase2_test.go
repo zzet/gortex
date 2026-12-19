@@ -28,13 +28,13 @@ func TestAssignDirectoryParents_StripsAllDisambiguators(t *testing.T) {
 	// disambiguation cascade can produce: " · sample", " +N dirs",
 	// " (N)", " #N".
 	cases := map[string]string{
-		"parser/languages":                            "parser/languages",
-		"parser/languages +5 dirs":                    "parser/languages",
-		"parser/languages · GoExtractor":              "parser/languages",
-		"parser/languages +5 dirs · GoExtractor":      "parser/languages",
-		"parser/languages · GoExtractor (152)":        "parser/languages",
-		"parser/languages · GoExtractor (152) #3":     "parser/languages",
-		"contracts · resolve":                         "contracts",
+		"parser/languages":                        "parser/languages",
+		"parser/languages +5 dirs":                "parser/languages",
+		"parser/languages · GoExtractor":          "parser/languages",
+		"parser/languages +5 dirs · GoExtractor":  "parser/languages",
+		"parser/languages · GoExtractor (152)":    "parser/languages",
+		"parser/languages · GoExtractor (152) #3": "parser/languages",
+		"contracts · resolve":                     "contracts",
 	}
 	for input, want := range cases {
 		got := labelHead(input)
