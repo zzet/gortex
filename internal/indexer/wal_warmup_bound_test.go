@@ -244,14 +244,7 @@ func TestColdIndexAndResolveKeepWALUnderBound(t *testing.T) {
 	// peak stays under a hard ceiling, and the log is back under the bound
 	// after the cold index (checked above).
 	//
-	// The cold phase's cycles are flat (about 17-22 MB, the index seal's
-	// last one about 33 MB), so its second half must not sit wholly above
-	// twice the bound and its first half. The generation build's
-	// do climb today, on every platform: each hold that crosses the bound
-	// writes more log than the one before, from about 18 to 52 MB over some
-	// 23 cycles, which is what put its peak a few percent over the old 3x
-	// limit. That is a known product behaviour (#2364), so the generation
-	// build gets the ceiling, the resets and the misses, not the climb check.
+	// Apply the same sustained climb check to cold indexing and generation builds.
 	if st.BoundMisses != 0 {
 		t.Fatalf("%d bound waits missed their reset (parks=%d resets=%d): a writer outlasted the bound and the log grew past it", st.BoundMisses, st.BoundParks, st.BoundResets)
 	}
@@ -262,7 +255,7 @@ func TestColdIndexAndResolveKeepWALUnderBound(t *testing.T) {
 		if n := len(sampler.cycles[phase]); n < 2 {
 			t.Fatalf("phase %s: the log was reset %d times while it wrote %d bytes, want at least 2", phase, n, sampler.written[phase])
 		}
-		if climbed, earlyMax, lateMin := walCycleClimb(sampler.cycles[phase], walClimbLine*bound); climbed && phase == "cold_index_resolve" {
+		if climbed, earlyMax, lateMin := walCycleClimb(sampler.cycles[phase], walClimbLine*bound); climbed {
 			t.Fatalf("phase %s: the log cycles climbed: every cycle in the second half peaked at %d or more, over twice the bound %d and the first half's largest peak %d", phase, lateMin, walClimbLine*bound, earlyMax)
 		}
 		if p := sampler.peak[phase]; p > 4*bound {
