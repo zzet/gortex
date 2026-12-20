@@ -127,7 +127,10 @@ func runRegisteredCanonicalDetect(t *testing.T, blockAdmission, recoverPublicati
 		watchStart := time.Now()
 		err := watcher.Start([]string{root})
 		t.Logf("native storm watcher start: elapsed=%s degradation=%q error=%v", time.Since(watchStart), watcher.DegradedReason(), err)
-		require.NoError(t, err)
+		if err != nil {
+			t.Cleanup(func() { require.NoError(t, watcher.Stop()) })
+			t.Fatal(err)
+		}
 	} else if blockAdmission {
 		releaseFault = indexer.HoldPointAdmissionForTest(watcher, path, observeAttempt)
 		t.Cleanup(releaseFault)
@@ -138,6 +141,14 @@ func runRegisteredCanonicalDetect(t *testing.T, blockAdmission, recoverPublicati
 		gortexmcp.MultiRepoOptions{EditAckMode: config.EditAckLocal})
 	t.Cleanup(server.DrainBackground)
 	t.Cleanup(func() { require.NoError(t, watcher.Stop()) })
+	if nativeStorm {
+		status := watcher.WatchStatus()
+		if status.Mode == indexer.WatchModePollerPermanent {
+			t.Skipf("native storm requires native file events; slow mount uses permanent polling: %s", status.Reason)
+		}
+		require.Equal(t, indexer.WatchModeLive, status.Mode, "native storm watcher did not start live: %+v", status)
+		t.Logf("native storm watcher mode: %s", status.Mode)
+	}
 	const session = "detect-point-deadline"
 	require.NoError(t, server.ConnectSession(session, func([]byte) error { return nil }))
 	t.Cleanup(func() { server.DisconnectSession(session) })
