@@ -144,6 +144,7 @@ func TestDaemonTCPAuthRotationPreservesLiveness(t *testing.T) {
 		{http.MethodGet, "/healthz/extra", "", "", http.StatusUnauthorized},
 		{http.MethodGet, "/mcp", "", "Bearer synthetic", http.StatusUnauthorized},
 		{http.MethodGet, "/mcp", "rotated", "Bearer rotated", http.StatusNoContent},
+		{http.MethodGet, "/mcp", "rotated", "Bearer synthetic", http.StatusUnauthorized},
 	} {
 		token = tc.token
 		req := newLoopbackRequest(tc.method, tc.path, nil)
