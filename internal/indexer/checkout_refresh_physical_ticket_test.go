@@ -15,6 +15,80 @@ import (
 	"github.com/zzet/gortex/internal/gitstate"
 )
 
+func TestCheckoutPhysicalBatchCoalescesOnlyCoveredTickets(t *testing.T) {
+	old := importInteractivePaths
+	importInteractivePaths = 4
+	t.Cleanup(func() { importInteractivePaths = old })
+	for _, tc := range []struct {
+		name        string
+		batches     int
+		late, extra bool
+	}{
+		{name: "covered", batches: 2},
+		{name: "late_rider", batches: 2, late: true},
+		{name: "unrelated_dirty_path", batches: 2, extra: true},
+		{name: "over_budget", batches: 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f, c, l := newCheckoutMutationFixture(t)
+			var tickets []*CheckoutRefreshTicket
+			var through uint64
+			for batch := range tc.batches {
+				m, _ := beginTestPhysicalBatch(t, f, l)
+				if err := m.Prepare(ctx); err != nil {
+					t.Fatal(err)
+				}
+				var files []CheckoutBatchFile
+				for i := range 3 {
+					name := fmt.Sprintf("part%d_%d.go", batch, i)
+					builderWriteFile(t, f.worktree, name, fmt.Sprintf("package fixture\nfunc Part%d_%d() {}\n", batch, i))
+					path := filepath.Join(f.worktree, name)
+					files = append(files, CheckoutBatchFile{Path: path, SHA256: checkoutBatchHash(t, path)})
+				}
+				ticket, err := m.EnqueueBatchRefresh(ctx, files)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.Close()
+				tickets = append(tickets, ticket)
+				if !tc.late || batch == 0 {
+					through = c.checkoutRefreshHighWater()
+				}
+			}
+			if tc.extra {
+				builderWriteFile(t, f.worktree, "other.go", "package fixture\nfunc Other() {}\n")
+			}
+			out := c.reconcile(withPublicationTarget(ctx, f.checkoutID, through))
+			c.completeCheckoutRefreshTickets(ctx, through, out)
+			if out.Err != nil || !out.DirtyBuilt {
+				t.Fatalf("first build: %+v", out)
+			}
+			if tc.name != "covered" {
+				if !out.Rescheduled || out.DirtyBatchRemaining == 0 {
+					t.Fatalf("unexpected full publication: %+v", out)
+				}
+				for _, ticket := range tickets {
+					select {
+					case result := <-ticket.Ticket.Done:
+						t.Fatalf("partial publication completed a ticket: %+v", result)
+					default:
+					}
+				}
+				return
+			}
+			if out.Rescheduled || out.DirtyBatchRemaining != 0 {
+				t.Fatalf("covered burst built in multiple generations: %+v", out)
+			}
+			for _, ticket := range tickets {
+				if result := awaitCheckoutRefresh(t, ticket); result.Err != nil || !result.Reindexed || result.AppliedGeneration != uint64(out.DirtyGenerationID) {
+					t.Fatalf("ticket did not verify against the shared generation: %+v", result)
+				}
+			}
+		})
+	}
+}
+
 func TestCheckoutPhysicalBatchPublishesLargeChangeWithoutQuietWindows(t *testing.T) {
 	ctx := t.Context()
 	f := newCoordinatorFixture(t)

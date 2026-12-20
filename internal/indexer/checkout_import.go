@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 
 	"go.uber.org/zap"
@@ -9,25 +10,54 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
-// A working-tree delta past importInteractivePaths is imported in chained
-// generations. Each link hands the build lane back, and progress survives a
-// yield, abort or restart. The chain is folded by copy at the compaction
-// depth. Only the last generation describes the entire working tree.
+// A large working-tree delta is imported in chained generations. Each link
+// hands the build lane back, and progress survives a yield, abort or restart.
+// The chain is folded by copy at the compaction depth. Only the last
+// generation describes the entire working tree.
 // A HEAD move's committed half is still one build of diff(base, new tree).
 
 // Background imports (branch switches, restores, startup) yield between files.
 var importBatchFiles = 1
 
-// importInteractivePaths bounds one interactive delta and each foreground link.
+// importInteractivePaths bounds one interactive delta. A group of small
+// committed batches may share a publication, but not an unbounded lane hold.
 var importInteractivePaths = 32
 
-func workingTreeImportSize(ctx context.Context) int {
+func (c *CheckoutCoordinator) workingTreeImportSize(ctx context.Context, changes []LayerPathChange) int {
 	// Use the ticket cohort that took the lane, not a rider that arrived
 	// during a background build. The rider can accelerate the next cycle.
-	if _, ok := ctx.Value(publicationTargetKey{}).(publicationTarget); ok {
-		return importInteractivePaths
+	target, ok := ctx.Value(publicationTargetKey{}).(publicationTarget)
+	if !ok {
+		return importBatchFiles
 	}
-	return importBatchFiles
+	// Avoid routing a chain of partial generations for one burst of edits.
+	// Bound the burst to four ordinary chunks; a larger import or a delta
+	// containing unrelated work still yields at the ordinary limit. The
+	// incremental parser keeps its own chunk caps.
+	limit := importInteractivePaths
+	if target.checkoutID != c.checkoutID || len(changes) <= limit || len(changes) > 4*limit {
+		return limit
+	}
+	remaining := make(map[string]struct{}, len(changes))
+	for _, change := range changes {
+		remaining[filepath.Join(c.root, change.Path)] = struct{}{}
+	}
+	// This selects a scheduling budget only. Neither ticket membership nor
+	// a path match is evidence for publication or ticket completion.
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	for seq, request := range c.refreshWaiters {
+		if seq > target.through || request.physicalBatch == nil || len(request.batchFiles) > limit {
+			continue
+		}
+		for _, file := range request.batchFiles {
+			delete(remaining, file.Path)
+		}
+		if len(remaining) == 0 {
+			return len(changes)
+		}
+	}
+	return limit
 }
 
 // foldImportChain folds the chain an import cycle just extended when it has

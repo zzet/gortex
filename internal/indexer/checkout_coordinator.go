@@ -4104,7 +4104,7 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 			semanticMotion: func(before gitstate.DirtySnapshot) func(error) {
 				return c.armSemanticMotion(motion, before, attemptStarted)
 			},
-			importBatchSize:         workingTreeImportSize(ctx),
+			importBatchSize:         c.workingTreeImportSize,
 			priorPartialFingerprint: parent.partialFingerprint,
 			// Enrichment after publication (enrichment_followup.go).
 			deferEnrichment: c.defersEnrichment(),

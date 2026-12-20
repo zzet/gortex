@@ -147,10 +147,9 @@ type DirtyLayerRequest struct {
 	// reported as the plan's first preparation stage.
 	baseOpen time.Duration
 
-	// importBatchSize bounds each link of a large working-tree import.
-	// Zero requests a single generation, even for a large delta. The import
-	// threshold applies to changes over the parent, not the whole dirty set.
-	importBatchSize int
+	// importBatchSize bounds each link by the actual delta over the parent,
+	// not the whole dirty set. Nil requests a single generation.
+	importBatchSize func(context.Context, []LayerPathChange) int
 	// priorPartialFingerprint identifies the previous import batch even if the planner refused its parent.
 	priorPartialFingerprint string
 	// narrowMotion, when set, is told the paths a batched build actually
@@ -329,7 +328,7 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 	// under the interactive threshold.
 	remaining := 0
 	continueImport := req.priorPartialFingerprint != "" && (req.parent > 0 || req.chainFallbackReason == dirtyChainFallbackDependencyManifestChanged)
-	importBatch := req.importBatchSize > 0 && (len(changes) > importInteractivePaths || continueImport)
+	importBatch := req.importBatchSize != nil && (len(changes) > importInteractivePaths || continueImport)
 	if importBatch && req.parent == 0 {
 		// Git still reports staged paths whose working bytes match HEAD.
 		changes = slices.DeleteFunc(changes, func(change LayerPathChange) bool {
@@ -337,11 +336,15 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 			return !dirty
 		})
 	}
+	var batchSize int
+	if importBatch {
+		batchSize = req.importBatchSize(ctx, changes)
+	}
 	proof := newBuildContentProof(req.CheckoutRoot, before)
 	var resolution *resolutionInputs
 	var importPrefix string
 	partialParent := req.parent > 0 && strings.HasPrefix(req.parentManifest.fingerprint, "partial:")
-	if partialParent || (importBatch && len(changes) > req.importBatchSize) {
+	if partialParent || (importBatch && len(changes) > batchSize) {
 		resolution, err = importResolutionInputs(ctx, req, changes, before, proof)
 		if err != nil {
 			return 0, BuildReport{}, err
@@ -356,7 +359,7 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 		}
 	}
 	if importBatch {
-		if batch := selectWorkingTreeBatch(changes, req.importBatchSize); len(batch) < len(changes) {
+		if batch := selectWorkingTreeBatch(changes, batchSize); len(batch) < len(changes) {
 			remaining = len(changes) - len(batch)
 			changes = batch
 			// A direct restart on the same sample and policy would replay the import from its first file.
