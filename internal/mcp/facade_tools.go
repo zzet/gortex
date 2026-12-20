@@ -1878,8 +1878,8 @@ func (s *Server) validateFacadeInput(spec facadeOperationSpec, input map[string]
 	return nil
 }
 
-// validateFacadeRequestFields refuses any top-level or container field the
-// selected operation can neither advertise nor consume.
+// validateFacadeRequestFields checks repository selectors across facades and
+// rejects unknown search fields before an unintended broader search can run.
 //
 // The published per-operation schema closes every container, so a field outside
 // it reaches no handler: normalization copies it into the legacy arguments and
@@ -1897,6 +1897,11 @@ func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map
 	_, fileTarget := target["file"]
 	fileOperation := spec.Facade == "change" && (spec.Operation == "detect" || changeResolvesFileSymbols(spec.Operation))
 	canonicalPath := s.facadePublicRepositoryField(spec)
+	var searchFields map[string]any
+	if spec.Facade == "search" {
+		legacy, _ := s.facades.legacy(spec.Legacy)
+		searchFields = legacy.tool.InputSchema.Properties
+	}
 	return forEachFacadeRequestField(input, func(containerName, field, path string, value any) *mcpgo.CallToolResult {
 		if spec.Legacy == "search_text" && field == "regex" {
 			return NewStructuredErrorResult(StructuredError{
@@ -1906,6 +1911,21 @@ func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map
 			})
 		}
 		if !facadeRepositorySelectorLike(field) {
+			// Search forwards fields by name except for query, which also
+			// selects the AST pattern or winnow text. Shared request and
+			// output controls need not appear in the handler's schema.
+			if searchFields != nil && field != "query" {
+				_, declared := searchFields[field]
+				_, shaping := toolArgShapingKeys[field]
+				_, freshness := requestFreshnessArgKeys[field]
+				if !declared && !shaping && !freshness {
+					return NewStructuredErrorResult(StructuredError{
+						ErrorCode: ErrCodeInvalidArgument,
+						Message:   fmt.Sprintf(`unknown field %q for search.%s; see capabilities(domain:"search",operation:%q,detail:"schema")`, path, spec.Operation, spec.Operation),
+						Data:      map[string]any{"field": path},
+					})
+				}
+			}
 			if !fileOperation {
 				return nil
 			}

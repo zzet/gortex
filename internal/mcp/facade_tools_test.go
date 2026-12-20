@@ -150,6 +150,44 @@ func TestCompactToolsListIsStaticAndBudgeted(t *testing.T) {
 	require.True(t, foundRead, "runtime tools/list omitted read")
 }
 
+func TestFacadeSearchRejectsUnknownFields(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	call := facadeFrameCaller(t, srv, WithSessionID(t.Context(), "search-fields"))
+	for i, tc := range []struct{ operation, query, field string }{
+		{"text", "func helper", "file_pattern"},
+		{"files", "main.go", "file_pattern"},
+		{"symbols", "helper", "file_pattern"},
+		{"text", "func helper", "glob"}, // Valid for files, not text.
+	} {
+		for j, nested := range []bool{false, true} {
+			args := map[string]any{"operation": tc.operation, "query": tc.query}
+			path := tc.field
+			if nested {
+				args["options"] = map[string]any{tc.field: "*.py"}
+				path = "options." + tc.field
+			} else {
+				args[tc.field] = "*.py"
+			}
+			result := call(2+2*i+j, "search", args)
+			require.True(t, result.IsError, "search.%s accepted %s: %s", tc.operation, path, toolResultText(result))
+			var refusal StructuredError
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(result)), &refusal))
+			require.Equal(t, ErrCodeInvalidArgument, refusal.ErrorCode)
+			require.Equal(t, path, refusal.Data["field"])
+		}
+	}
+
+	files := call(10, "search", map[string]any{
+		"operation": "files", "query": "main.go",
+		"options": map[string]any{"glob": "*.py", "require_exact": false},
+		"output":  map[string]any{"format": "json", "max_bytes": 4096},
+	})
+	require.False(t, files.IsError, toolResultText(files))
+	var found findFilesResult
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(files)), &found))
+	require.Empty(t, found.Files, "the supported glob must exclude main.go")
+}
+
 func TestFacadeDiscoveryCorrections(t *testing.T) {
 	srv, _ := setupTestServer(t)
 	call := facadeFrameCaller(t, srv, WithSessionID(t.Context(), "discovery"))
@@ -784,8 +822,9 @@ func TestFacadeOperationAliasesMatchLegacyContracts(t *testing.T) {
 	captureArguments := func(_ context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
 		return mcpgo.NewToolResultJSON(req.GetArguments())
 	}
+	srv.facades.capture(mcpgo.NewTool("find_files", mcpgo.WithString("glob")), captureArguments)
 	for _, legacy := range []string{
-		"search_ast", "winnow_symbols", "find_files", "search_symbols", "find_declaration",
+		"search_ast", "winnow_symbols", "search_symbols", "find_declaration",
 		"flow_between", "trace_path", "taint_paths", "move_symbol", "batch_edit", "subscribe_diagnostics",
 		"explain_change_impact", "get_test_targets", "check_guards", "get_edit_plan", "suggest_pattern",
 		"verify_change", "get_diagnostics", "get_code_actions", "symbols_for_ranges", "preview_edit",
@@ -951,7 +990,7 @@ func TestFacadeReadOnlyOperationsCannotEnablePersistence(t *testing.T) {
 	srv.facades.capture(mcpgo.NewTool("overlay_merge"), captureArguments)
 	srv.facades.capture(mcpgo.NewTool("generate_wiki"), captureArguments)
 	srv.facades.capture(mcpgo.NewTool("surface_memories"), captureArguments)
-	srv.facades.capture(mcpgo.NewTool("search_symbols"), captureArguments)
+	srv.facades.capture(mcpgo.NewTool("search_symbols", mcpgo.WithString("assist")), captureArguments)
 	srv.facades.capture(mcpgo.NewTool("change_contract"), captureArguments)
 	srv.facades.capture(mcpgo.NewTool("find_co_changing_symbols"), captureArguments)
 
