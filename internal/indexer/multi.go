@@ -106,6 +106,16 @@ func (s *repositoryUntrackState) setWithdrawalRelease(release func()) {
 	s.withdrawalMu.Unlock()
 }
 
+func (s *repositoryUntrackState) hasWithdrawal() bool {
+	if s == nil {
+		return false
+	}
+	s.withdrawalMu.Lock()
+	has := s.releaseWithdrawal != nil
+	s.withdrawalMu.Unlock()
+	return has
+}
+
 func (s *repositoryUntrackState) releaseRepoWithdrawal() {
 	if s == nil {
 		return

@@ -50,13 +50,20 @@ func (w *withdrawnRepoSet) cacheKey() string {
 	return sb.String()
 }
 
-// spliceWithdrawnSQL replaces the first occurrence of anchor in query with
-// replacement and panics loudly if anchor is missing, preventing a future SQL
-// edit from silently dropping a withdrawn-repository predicate.
+// spliceWithdrawnSQL replaces the single occurrence of anchor in query with
+// replacement and panics loudly if anchor is empty, missing, or occurs more
+// than once, preventing a future SQL edit from silently dropping or misplacing
+// a withdrawn-repository predicate.
 func spliceWithdrawnSQL(query, anchor, replacement string) string {
+	if anchor == "" {
+		panic("store_sqlite: empty withdrawn-repo SQL anchor in query: " + query)
+	}
 	idx := strings.Index(query, anchor)
 	if idx < 0 {
 		panic("store_sqlite: missing withdrawn-repo SQL anchor " + strconv.Quote(anchor) + " in query: " + query)
+	}
+	if strings.Contains(query[idx+len(anchor):], anchor) {
+		panic("store_sqlite: duplicate withdrawn-repo SQL anchor " + strconv.Quote(anchor) + " in query: " + query)
 	}
 	return query[:idx] + replacement + query[idx+len(anchor):]
 }

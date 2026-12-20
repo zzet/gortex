@@ -252,12 +252,12 @@ func (s *Server) requestBaseReader(ctx context.Context) graph.Reader {
 	if view := requestViewFromContext(ctx); view.routed() {
 		reader = view.reader
 	}
-	if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
-		reader = graph.AllowingWithdrawnReader(reader, allowed...)
-	}
 	layers := requestProjectionLayers(ctx)
 	if prepared, _ := ctx.Value(preparedSymbolReaderKey{}).(*preparedSymbolReader); prepared != nil && prepared.matches(s, ctx, reader, layers) {
 		return prepared.reader
+	}
+	if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
+		reader = graph.AllowingWithdrawnReader(reader, allowed...)
 	}
 	if len(layers) > 1 {
 		composed := graph.NewOverlaidViewWithLayers(reader, layers)
@@ -341,6 +341,20 @@ func (s *Server) engineFor(ctx context.Context) *query.Engine {
 		return finish(s.engine.WithComposedView(view.reader, requestSearchCandidates(ctx), ctx, view.excludesBaseCorpus()).WithLayers(s.requestLayers(ctx)))
 	}
 	return finish(s.engine)
+}
+
+// baseEngineFor returns s.engine with any per-request withdrawn-repo
+// allowances applied, without swapping in session overlays or routed views.
+// Used by cross-project reads that intentionally read the base corpus while
+// honoring pre-withdrawal repository admission.
+func (s *Server) baseEngineFor(ctx context.Context) *query.Engine {
+	if s == nil || s.engine == nil {
+		return nil
+	}
+	if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
+		return s.engine.WithAllowedWithdrawnRepos(allowed...)
+	}
+	return s.engine
 }
 
 // overlayLayerCacheEntry is one (sessionID, view identity, content-hash sum)

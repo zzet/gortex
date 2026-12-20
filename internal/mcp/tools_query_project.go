@@ -61,9 +61,10 @@ func (s *Server) handleQueryProject(ctx context.Context, req mcp.CallToolRequest
 	}
 
 	// Search the base graph unscoped, then confine to the target's
-	// repos. Using s.engine (not engineFor) keeps this off the session
-	// overlay and clamp — query_project is an explicit cross-project read.
-	nodes := s.engine.SearchSymbolsScoped(q, limit*5, query.QueryOptions{})
+	// repos. Using baseEngineFor (not engineFor) keeps this off the session
+	// overlay and routed view while still honoring pre-withdrawal repository
+	// admission — query_project is an explicit cross-project read.
+	nodes := s.baseEngineFor(ctx).SearchSymbolsScoped(q, limit*5, query.QueryOptions{})
 	nodes = filterNodes(nodes, allowed)
 	if len(nodes) > limit {
 		nodes = nodes[:limit]

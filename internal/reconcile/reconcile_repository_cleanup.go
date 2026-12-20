@@ -27,6 +27,25 @@ type repositoryCleanupAttemptHooks interface {
 	BeginGraphCleanupAttempt(context.Context, string, ...string) (func(), error)
 }
 
+// repositoryCleanupCancelHooks notifies the lifecycle owner when an automatic
+// cleanup is refused and its journal entry is deleted so any unpurged
+// withdrawal hold can be released and the intact repository becomes visible
+// again.
+type repositoryCleanupCancelHooks interface {
+	CancelGraphCleanup(context.Context, string) error
+}
+
+func (r *Reconciler) cancelRepositoryCleanup(ctx context.Context, graphID string) error {
+	if graphID == "" {
+		return nil
+	}
+	hook, ok := r.hooks.(repositoryCleanupCancelHooks)
+	if !ok {
+		return nil
+	}
+	return hook.CancelGraphCleanup(ctx, graphID)
+}
+
 func (r *Reconciler) repositoryCleanupAttempt(ctx context.Context, graphID string) (context.Context, func()) {
 	if current, ok := ctx.Value(repositoryCleanupAttemptKey{}).(*repositoryCleanupAttempt); ok && current.owner == r {
 		current.add(graphID)

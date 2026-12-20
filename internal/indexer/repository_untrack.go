@@ -69,12 +69,22 @@ func (mi *MultiIndexer) purgeRepoOwnedChecked(ctx context.Context, expected pref
 // removal. Go-module impact and the contract frontier must be sampled before
 // deleting the provider.
 type committedRepositoryUntrack struct {
-	admission        *repositoryUntrackAdmission
-	nodesRemoved     int
-	edgesRemoved     int
-	goModuleAffected bool
-	parkedGoCalls    []graph.EdgeIdentity
-	contract         DerivedInvalidationPlan
+	admission         *repositoryUntrackAdmission
+	nodesRemoved      int
+	edgesRemoved      int
+	goModuleAffected  bool
+	parkedGoCalls     []graph.EdgeIdentity
+	contract          DerivedInvalidationPlan
+	releaseWithdrawal func()
+}
+
+func (c *committedRepositoryUntrack) releaseRepoWithdrawal() {
+	if c == nil || c.releaseWithdrawal == nil {
+		return
+	}
+	fn := c.releaseWithdrawal
+	c.releaseWithdrawal = nil
+	fn()
 }
 
 func (mi *MultiIndexer) untrackRepoWithOwner(
@@ -297,9 +307,12 @@ func (mi *MultiIndexer) untrackRepoWithOwner(
 			if mi.isClosed() {
 				return errMultiIndexerClosed
 			}
-			// Legacy teardown has already withdrawn the repository. Keep its
-			// withdrawal held continuously across rollback retries until either
-			// the purge commits or MultiIndexer.Close tears down.
+			// Legacy teardown withdraws the repository on creation and keeps the
+			// hold continuously across rollback retries until either the purge
+			// commits, the pending untrack is explicitly abandoned, or Close runs.
+			if !state.hasWithdrawal() {
+				state.setWithdrawalRelease(graph.WithdrawRepoPrefix(mi.graph, repoPrefix))
+			}
 			result, purgeErr := mi.purgeRepositoryPayloadStorage(context.Background(), repoPrefix, state.metadata)
 			if result.committed {
 				state.nodesRemoved = result.nodesRemoved
@@ -479,4 +492,81 @@ func (mi *MultiIndexer) finalizeUntrackedGoModuleCalls(parked []graph.EdgeIdenti
 	mi.finishGoModuleCalls(cr)
 	mi.reconcileRetargetedTestCalls(cr.TakeRetargetedTestCallFiles())
 	return nil
+}
+
+// AbandonPendingUntrack cancels a rolled-back, unpurged repository untrack
+// continuation with no further retry pending, releasing its withdrawal hold so
+// unscoped serving reads see the intact repository again. Returns false if no
+// pending untrack exists or if the physical payload purge has already committed.
+func (mi *MultiIndexer) AbandonPendingUntrack(repoPrefix string) bool {
+	if mi == nil || repoPrefix == "" {
+		return false
+	}
+	return mi.abandonUnpurgedRepositoryUntrack(repoPrefix, nil)
+}
+
+func (mi *MultiIndexer) abandonUnpurgedRepositoryUntrack(repoPrefix string, lane *repositoryCleanupLane) bool {
+	if mi == nil || repoPrefix == "" {
+		return false
+	}
+	mi.mu.RLock()
+	state := mi.pendingRepositoryUntracks[repoPrefix]
+	mi.mu.RUnlock()
+	if state != nil {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if state.payloadPurged || state.completed {
+			return false
+		}
+		state.releaseRepoWithdrawal()
+		mi.mu.Lock()
+		mi.repositoryMutationMu.Lock()
+		coord := state.coordinator
+		if coord != nil {
+			coord.mu.Lock()
+		}
+		if mi.pendingRepositoryUntracks[repoPrefix] == state {
+			delete(mi.pendingRepositoryUntracks, repoPrefix)
+			if coord != nil {
+				if lane != nil && coord.cleanupReservation == lane.reservation {
+					coord.cleanupReservation = nil
+				}
+				if mi.repositoryMutations[repoPrefix] == coord &&
+					coord.bareOwner == nil &&
+					coord.untrackAdmission == nil &&
+					coord.cleanupReservation == nil {
+					delete(mi.repositoryMutations, repoPrefix)
+				}
+			}
+		}
+		if coord != nil {
+			coord.mu.Unlock()
+		}
+		mi.repositoryMutationMu.Unlock()
+		mi.mu.Unlock()
+		return true
+	}
+	if lane != nil && lane.coordinator != nil {
+		coord := lane.coordinator
+		mi.mu.Lock()
+		mi.repositoryMutationMu.Lock()
+		coord.mu.Lock()
+		released := false
+		if coord.cleanupReservation == lane.reservation {
+			coord.cleanupReservation = nil
+			released = true
+		}
+		if mi.pendingRepositoryUntracks[repoPrefix] == nil &&
+			mi.repositoryMutations[repoPrefix] == coord &&
+			coord.bareOwner == nil &&
+			coord.untrackAdmission == nil &&
+			coord.cleanupReservation == nil {
+			delete(mi.repositoryMutations, repoPrefix)
+		}
+		coord.mu.Unlock()
+		mi.repositoryMutationMu.Unlock()
+		mi.mu.Unlock()
+		return released
+	}
+	return false
 }

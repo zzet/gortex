@@ -2021,7 +2021,9 @@ func NewServer(engine *query.Engine, g graph.Store, idx *indexer.Indexer, watche
 	filteredGraph := graph.WithWithdrawnRepoFilter(g)
 	if engine != nil {
 		if r := engine.Reader(); r != nil {
-			engine = engine.WithReader(graph.WithWithdrawnRepoFilterReader(r))
+			if filtered := graph.WithWithdrawnRepoFilterReader(r); !sameSymbolReaderBase(filtered, r) {
+				engine = engine.WithReader(filtered)
+			}
 		}
 	}
 	s := &Server{

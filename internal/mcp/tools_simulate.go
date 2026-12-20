@@ -936,6 +936,9 @@ func (s *Server) analyzeSimulationStep(ctx context.Context, step *simulationStep
 		// (view_request.go) before GetCallers ever sees them.
 		baseEng = s.engine.WithViewLayers(requested.reader, requested.candidateLayers())
 	}
+	if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
+		baseEng = baseEng.WithAllowedWithdrawnRepos(allowed...)
+	}
 	if requested.routed() && !requested.readsOwnCheckout() {
 		// Routed, but reading the shared corpus: the layer's removal markers,
 		// the diff, the callers and the impact rollup below all describe the

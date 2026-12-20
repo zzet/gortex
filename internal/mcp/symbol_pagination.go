@@ -231,13 +231,18 @@ func (s *Server) symbolPageIdentity(ctx context.Context, req mcplib.CallToolRequ
 		}
 	}
 	identity := map[string]any{
-		"args":            args,
-		"scope":           scope,
-		"cwd":             SessionCWDFromContext(ctx),
-		"view":            requestOverlayViewCacheKey(ctx),
-		"gcx":             s.isGCX(ctx, req),
-		"toon":            s.isTOON(ctx, req),
-		"compact":         isCompact(req),
+		"args":    args,
+		"scope":   scope,
+		"cwd":     SessionCWDFromContext(ctx),
+		"view":    requestOverlayViewCacheKey(ctx),
+		"gcx":     s.isGCX(ctx, req),
+		"toon":    s.isTOON(ctx, req),
+		"compact": isCompact(req),
+		// Cursor epoch is intentionally global across the store rather than
+		// per-scope: cursors are short-lived in-memory per-session handles, so
+		// invalidating live cursors when an unrelated repo withdraws is an
+		// acceptable trade-off that keeps cursor identity simple and prevents
+		// any cursor from replaying a pre-withdrawal page.
 		"withdrawn_epoch": graph.WithdrawnRepoEpoch(s.graph),
 	}
 	if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {

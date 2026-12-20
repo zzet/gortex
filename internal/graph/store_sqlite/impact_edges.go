@@ -33,19 +33,39 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 	}
 	var afterID int64
 	var afterKind graph.EdgeKind
+	w := s.effectiveWithdrawn()
+	var (
+		edgePred string
+		edgeArgs []any
+	)
+	chunkSize := lookupChunkSize
+	if w != nil {
+		edgePred, edgeArgs = w.edgeNotWithdrawnSQL("from_id", "to_id", "0")
+		if avail := s.edgeIdentityVariableLimit() - 3*len(edgeArgs) - 16; avail < chunkSize {
+			chunkSize = max(1, avail)
+		}
+	}
 	return q.Collect(ctx, func(remaining int, yield func(*graph.Edge) bool) (bool, error) {
 		if len(ids) == 0 {
 			return false, nil
 		}
-		chunk := ids[:min(len(ids), lookupChunkSize)]
+		chunk := ids[:min(len(ids), chunkSize)]
 		var sql strings.Builder
-		args := make([]any, 0, len(chunk)+9)
+		args := make([]any, 0, len(chunk)+9+3*len(edgeArgs))
 		// Resume the first bucket with two disjoint index seeks. OFFSET or
 		// re-reading a larger prefix would charge the same rows repeatedly.
 		if afterID != 0 {
 			prefix := `SELECT ` + cols + ` FROM edges INDEXED BY ` + index + ` WHERE view_gen = ? AND ` + column + ` = ? AND kind `
-			sql.WriteString(prefix + `= ? AND id > ? UNION ALL ` + prefix + `> ?`)
-			args = append(args, s.viewGen, chunk[0], afterKind, afterID, s.viewGen, chunk[0], afterKind)
+			if w != nil {
+				sql.WriteString(prefix + `= ? AND id > ? AND ` + edgePred + ` UNION ALL ` + prefix + `> ? AND ` + edgePred)
+				args = append(args, s.viewGen, chunk[0], afterKind, afterID)
+				args = append(args, edgeArgs...)
+				args = append(args, s.viewGen, chunk[0], afterKind)
+				args = append(args, edgeArgs...)
+			} else {
+				sql.WriteString(prefix + `= ? AND id > ? UNION ALL ` + prefix + `> ?`)
+				args = append(args, s.viewGen, chunk[0], afterKind, afterID, s.viewGen, chunk[0], afterKind)
+			}
 			chunk = chunk[1:]
 			if len(chunk) != 0 {
 				sql.WriteString(` UNION ALL `)
@@ -60,6 +80,10 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 				args = append(args, id)
 			}
 			args = append(args, s.viewGen)
+			if w != nil {
+				sql.WriteString(` WHERE ` + edgePred)
+				args = append(args, edgeArgs...)
+			}
 		}
 		sql.WriteString(` LIMIT ?`)
 		rows, err := s.readPool().QueryContext(ctx, sql.String(), append(args, remaining)...)
@@ -97,7 +121,7 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 			_ = rows.Close()
 			return false, err
 		}
-		ids = ids[min(len(ids), lookupChunkSize):]
+		ids = ids[min(len(ids), chunkSize):]
 		afterID = 0
 		return len(ids) != 0, rows.Close()
 	})
@@ -108,9 +132,31 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 // must carry that repository, matching the ordinary reader's decision.
 func (s *Store) ImpactSitesInRepoContext(ctx context.Context, paths []string, repo string) (map[string]bool, error) {
 	local := make(map[string]bool)
-	for chunk := range slices.Chunk(paths, lookupChunkSize) {
-		query := `SELECT file_path FROM nodes INDEXED BY nodes_by_file WHERE file_path IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ? GROUP BY file_path HAVING MIN(repo_prefix = ?) = 1`
-		rows, err := s.readPool().QueryContext(ctx, query, append(toAnyArgs(chunk), s.viewGen, repo)...)
+	w := s.effectiveWithdrawn()
+	if w != nil && w.has(repo) {
+		return local, ctx.Err()
+	}
+	var (
+		notInSQL  string
+		notInArgs []any
+	)
+	chunkSize := lookupChunkSize
+	if w != nil {
+		notInSQL, notInArgs = w.notInSQL("repo_prefix")
+		if avail := s.edgeIdentityVariableLimit() - len(notInArgs) - 8; avail < chunkSize {
+			chunkSize = max(1, avail)
+		}
+	}
+	for chunk := range slices.Chunk(paths, chunkSize) {
+		query := `SELECT file_path FROM nodes INDEXED BY nodes_by_file WHERE file_path IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ?`
+		args := append(toAnyArgs(chunk), s.viewGen)
+		if w != nil {
+			query += ` AND ` + notInSQL
+			args = append(args, notInArgs...)
+		}
+		query += ` GROUP BY file_path HAVING MIN(repo_prefix = ?) = 1`
+		args = append(args, repo)
+		rows, err := s.readPool().QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, err
 		}

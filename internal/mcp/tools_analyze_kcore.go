@@ -133,7 +133,7 @@ func (s *Server) handleAnalyzeKCore(ctx context.Context, req mcp.CallToolRequest
 // already sorted — normalise both here so the handler doesn't
 // have to re-sort).
 func (s *Server) runKCore(ctx context.Context, opts graph.KCoreOpts) []graph.KCoreHit {
-	if store := s.backendStore(); store != nil {
+	if store := s.backendStoreFor(ctx); store != nil {
 		if kc, ok := store.(graph.KCorer); ok {
 			hits, err := kc.KCoreDecomposition(opts)
 			if err == nil {

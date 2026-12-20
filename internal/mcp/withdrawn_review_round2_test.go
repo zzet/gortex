@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -166,11 +168,11 @@ func TestRound2PinnedRequestSeesWithdrawnRepoThroughDirectSGraphTools(t *testing
 	assert.NotContains(t, string(prJSONB), "alpha/main.go::AlphaServe",
 		"post-withdrawal pagerank must exclude withdrawn alpha symbols")
 
-	// 6. Sibling direct s.graph callers: simulationBaseReader, requestSelectedBaseReader, handleTracePath
-	assert.NotNil(t, s.simulationBaseReader(ctxA).GetNode("alpha/main.go::AlphaServe"),
-		"pre-withdrawal simulationBaseReader must see alpha")
-	assert.Nil(t, s.simulationBaseReader(ctxB).GetNode("alpha/main.go::AlphaServe"),
-		"post-withdrawal simulationBaseReader must hide alpha")
+	// 6. Sibling direct s.graph callers: overlayBaseReaderFor, requestSelectedBaseReader, handleTracePath
+	assert.NotNil(t, s.overlayBaseReaderFor(ctxA).GetNode("alpha/main.go::AlphaServe"),
+		"pre-withdrawal overlayBaseReaderFor must see alpha")
+	assert.Nil(t, s.overlayBaseReaderFor(ctxB).GetNode("alpha/main.go::AlphaServe"),
+		"post-withdrawal overlayBaseReaderFor must hide alpha")
 	assert.NotNil(t, s.requestSelectedBaseReader(ctxA).GetNode("alpha/main.go::AlphaServe"),
 		"pre-withdrawal requestSelectedBaseReader must see alpha")
 	assert.Nil(t, s.requestSelectedBaseReader(ctxB).GetNode("alpha/main.go::AlphaServe"),

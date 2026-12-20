@@ -2607,7 +2607,7 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 	}
 
 	// Opt-in in-pack enrichment sections (off by default).
-	inPackSections := s.smartContextSections(req.GetArguments(), entryPoint)
+	inPackSections := s.smartContextSections(ctx, req.GetArguments(), entryPoint)
 	s.attachInPackSections(ctx, result, inPackSections, relevantSymbols)
 	if inPackSections.Confidence {
 		if v := s.inPackConfidence(ctx, task); v != nil {

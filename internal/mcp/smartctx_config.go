@@ -19,12 +19,14 @@ import (
 // smartContextSections resolves which in-pack enrichment sections a
 // smart_context call should attach. Per-call include_* params override the
 // project's smart_context config; every section is off by default.
-func (s *Server) smartContextSections(args map[string]any, relPath string) config.SmartContextSections {
+func (s *Server) smartContextSections(ctx context.Context, args map[string]any, relPath string) config.SmartContextSections {
 	cfg := config.SmartContextConfig{}
 	if s.configManager != nil {
 		// Base read: the repo prefix keys a config lookup, and config is a
 		// property of the indexed repo, not of a session's edits.
-		cfg = s.configManager.GetRepoConfig(repoPrefixForPath(s.graph, relPath)).MCP.SmartContext
+		if prefix := repoPrefixForPath(s.requestBaseStore(ctx), relPath); prefix != "" && !s.isRepoWithdrawnForCtx(ctx, prefix) {
+			cfg = s.configManager.GetRepoConfig(prefix).MCP.SmartContext
+		}
 	}
 	return cfg.Resolve(
 		boolPtrArg(args, "include_call_paths"),

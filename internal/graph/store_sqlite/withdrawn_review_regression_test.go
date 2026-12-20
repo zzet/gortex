@@ -603,9 +603,16 @@ func TestWithdrawnRepoStringsReplaceSplicesInjectPredicate(t *testing.T) {
 		})
 	}
 
-	// Verify spliceWithdrawnSQL panics loudly if a future SQL edit breaks an anchor.
+	// Verify spliceWithdrawnSQL panics loudly if a future SQL edit breaks,
+	// duplicates, or empties an anchor.
 	assert.PanicsWithValue(t, `store_sqlite: missing withdrawn-repo SQL anchor "MISSING_ANCHOR" in query: SELECT 1`, func() {
 		_ = spliceWithdrawnSQL("SELECT 1", "MISSING_ANCHOR", "REPLACEMENT")
+	})
+	assert.PanicsWithValue(t, `store_sqlite: duplicate withdrawn-repo SQL anchor "ORDER BY" in query: SELECT 1 ORDER BY a UNION SELECT 2 ORDER BY b`, func() {
+		_ = spliceWithdrawnSQL("SELECT 1 ORDER BY a UNION SELECT 2 ORDER BY b", "ORDER BY", "AND x ORDER BY")
+	})
+	assert.PanicsWithValue(t, `store_sqlite: empty withdrawn-repo SQL anchor in query: SELECT 1`, func() {
+		_ = spliceWithdrawnSQL("SELECT 1", "", "REPLACEMENT")
 	})
 
 	// Verify empty prefix withdrawal is an intentional no-op.
@@ -686,4 +693,101 @@ func TestSymbolSearchCoreKeyKeepsRawKeyForDerivedGenerations(t *testing.T) {
 	// Once nothing is withdrawn, filtered base handle shares rawKey again.
 	assert.Equal(t, rawKey, serving.SymbolSearchCoreKey(),
 		"filtered base handle must share rawKey again once withdrawal ends")
+}
+
+// TestReadImpactEdgesAndImpactSitesFilterWithdrawnRepos verifies that the
+// impact_edges.go SQL readers exclude withdrawn repositories on filtered
+// serving handles (without consuming LIMIT slots) while raw and
+// AllowingWithdrawn handles still observe them.
+func TestReadImpactEdgesAndImpactSitesFilterWithdrawnRepos(t *testing.T) {
+	store := openWithdrawnTestStore(t)
+	require.NoError(t, store.AddBatchChecked([]*graph.Node{
+		{ID: "alpha/a.go::Caller", Name: "Caller", Kind: graph.KindFunction, FilePath: "alpha/a.go", RepoPrefix: "alpha"},
+		{ID: "alpha/a.go::Target", Name: "Target", Kind: graph.KindFunction, FilePath: "alpha/a.go", RepoPrefix: "alpha"},
+		{ID: "beta/b.go::Caller", Name: "Caller", Kind: graph.KindFunction, FilePath: "beta/b.go", RepoPrefix: "beta"},
+		{ID: "beta/b.go::Target", Name: "Target", Kind: graph.KindFunction, FilePath: "beta/b.go", RepoPrefix: "beta"},
+	}, []*graph.Edge{
+		{From: "alpha/a.go::Caller", To: "beta/b.go::Target", Kind: graph.EdgeCalls, FilePath: "alpha/a.go", Line: 10, CrossRepo: true},
+		{From: "beta/b.go::Caller", To: "beta/b.go::Target", Kind: graph.EdgeCalls, FilePath: "beta/b.go", Line: 20},
+		{From: "beta/b.go::Caller", To: "alpha/a.go::Target", Kind: graph.EdgeCalls, FilePath: "beta/b.go", Line: 30, CrossRepo: true},
+	}))
+
+	serving := store.WithWithdrawnFilter()
+	release := store.WithdrawRepoPrefix("alpha")
+	defer release()
+
+	// Incoming edges to beta/b.go::Target with Limit=1: alpha's edge must NOT
+	// leak or consume the LIMIT slot, so beta/b.go::Caller is still returned.
+	inBatch, err := serving.ReadImpactEdges(t.Context(), []string{"beta/b.go::Target"}, graph.ImpactEdgeQuery{
+		Outgoing:  false,
+		Limit:     1,
+		ScanLimit: 10,
+	})
+	require.NoError(t, err)
+	require.Len(t, inBatch.Rows["beta/b.go::Target"], 1)
+	assert.Equal(t, "beta/b.go::Caller", inBatch.Rows["beta/b.go::Target"][0].From)
+
+	// Resumable multi-page ReadImpactEdges (exercises afterID != 0 UNION ALL path):
+	// add a second non-matching edge kind before EdgeCalls so the first page
+	// rejects it and resumes with afterID != 0.
+	require.NoError(t, store.AddBatchChecked([]*graph.Node{
+		{ID: "beta/b.go::Caller2", Name: "Caller2", Kind: graph.KindFunction, FilePath: "beta/b.go", RepoPrefix: "beta"},
+	}, []*graph.Edge{
+		{From: "beta/b.go::Caller2", To: "beta/b.go::Target", Kind: graph.EdgeImports, FilePath: "beta/b.go", Line: 1},
+		{From: "alpha/a.go::Caller", To: "beta/b.go::Target", Kind: graph.EdgeReferences, FilePath: "alpha/a.go", Line: 11, CrossRepo: true},
+		{From: "beta/b.go::Caller2", To: "beta/b.go::Target", Kind: graph.EdgeReferences, FilePath: "beta/b.go", Line: 21},
+	}))
+	resumableBatch, err := serving.ReadImpactEdges(t.Context(), []string{"beta/b.go::Target"}, graph.ImpactEdgeQuery{
+		Outgoing:  false,
+		Limit:     2,
+		ScanLimit: 20,
+		Accept:    func(k graph.EdgeKind) bool { return k == graph.EdgeReferences || k == graph.EdgeCalls },
+	})
+	require.NoError(t, err)
+	for _, e := range resumableBatch.Rows["beta/b.go::Target"] {
+		assert.NotEqual(t, "alpha/a.go::Caller", e.From, "resumable ReadImpactEdges must never leak withdrawn alpha")
+	}
+	assert.Len(t, resumableBatch.Rows["beta/b.go::Target"], 2)
+
+	// Outgoing edges from beta/b.go::Caller must exclude the edge into withdrawn alpha.
+	outBatch, err := serving.ReadImpactEdges(t.Context(), []string{"beta/b.go::Caller"}, graph.ImpactEdgeQuery{
+		Outgoing:  true,
+		Limit:     10,
+		ScanLimit: 10,
+	})
+	require.NoError(t, err)
+	require.Len(t, outBatch.Rows["beta/b.go::Caller"], 1)
+	assert.Equal(t, "beta/b.go::Target", outBatch.Rows["beta/b.go::Caller"][0].To)
+
+	// AllowingWithdrawn("alpha") sees all 5 incoming edges (3 beta + 2 alpha),
+	// while filtered serving without allowance sees only the 3 beta edges.
+	filteredAllBatch, err := serving.ReadImpactEdges(t.Context(), []string{"beta/b.go::Target"}, graph.ImpactEdgeQuery{
+		Outgoing:  false,
+		Limit:     10,
+		ScanLimit: 10,
+	})
+	require.NoError(t, err)
+	assert.Len(t, filteredAllBatch.Rows["beta/b.go::Target"], 3)
+
+	allowedBatch, err := serving.AllowingWithdrawn("alpha").ReadImpactEdges(t.Context(), []string{"beta/b.go::Target"}, graph.ImpactEdgeQuery{
+		Outgoing:  false,
+		Limit:     10,
+		ScanLimit: 10,
+	})
+	require.NoError(t, err)
+	assert.Len(t, allowedBatch.Rows["beta/b.go::Target"], 5)
+
+	// ImpactSitesInRepoContext must not report withdrawn alpha sites on filtered handle,
+	// while AllowingWithdrawn("alpha") and beta still answer true.
+	alphaSites, err := serving.ImpactSitesInRepoContext(t.Context(), []string{"alpha/a.go"}, "alpha")
+	require.NoError(t, err)
+	assert.Empty(t, alphaSites)
+
+	betaSites, err := serving.ImpactSitesInRepoContext(t.Context(), []string{"beta/b.go"}, "beta")
+	require.NoError(t, err)
+	assert.True(t, betaSites["beta/b.go"])
+
+	allowedSites, err := serving.AllowingWithdrawn("alpha").ImpactSitesInRepoContext(t.Context(), []string{"alpha/a.go"}, "alpha")
+	require.NoError(t, err)
+	assert.True(t, allowedSites["alpha/a.go"])
 }

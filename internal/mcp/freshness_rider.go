@@ -71,7 +71,7 @@ func (s *Server) freshnessRiderForCtx(ctx context.Context, toolName string, req 
 	// implicitly carries, so a bumped language is "behind" in every
 	// repository indexed by an older binary, Go-only ones included.
 	var staleLangs []string
-	if r, ok := graph.Store(s.graph).(graph.RepoIndexStateReader); ok {
+	if r, ok := graph.Store(s.requestBaseStore(ctx)).(graph.RepoIndexStateReader); ok {
 		if st, found, _ := r.GetRepoIndexState(owner.RepoPrefix()); found {
 			indexState, haveState = st, true
 			staleLangs = owner.StaleExtractorLangsForFile(repoRel, st.ExtractorVersions)
@@ -429,9 +429,9 @@ func (s *Server) decorateListResultWithFreshnessCtx(ctx context.Context, res *mc
 		}
 		switch owner.TrackedFileState(repoRel) {
 		case indexer.FileStale:
-			staleFiles = append(staleFiles, s.freshFileProvenance(owner, repoRel, true))
+			staleFiles = append(staleFiles, s.freshFileProvenance(ctx, owner, repoRel, true))
 		case indexer.FileMissing:
-			missingFiles = append(missingFiles, s.freshFileProvenance(owner, repoRel, false))
+			missingFiles = append(missingFiles, s.freshFileProvenance(ctx, owner, repoRel, false))
 		}
 	}
 	if len(staleFiles) == 0 && len(missingFiles) == 0 {
@@ -458,13 +458,13 @@ func (s *Server) decorateListResultWithFreshnessCtx(ctx context.Context, res *mc
 // its owning repo prefix, and — when withSHA — the repo's indexed SHA and
 // working-tree-dirty flag. This per-repo provenance is the multi-repo upgrade
 // over a single flat staleness banner.
-func (s *Server) freshFileProvenance(owner *indexer.Indexer, repoRel string, withSHA bool) map[string]any {
+func (s *Server) freshFileProvenance(ctx context.Context, owner *indexer.Indexer, repoRel string, withSHA bool) map[string]any {
 	entry := map[string]any{"file": repoRel}
 	if p := owner.RepoPrefix(); p != "" {
 		entry["repo"] = p
 	}
 	if withSHA {
-		if r, ok := graph.Store(s.graph).(graph.RepoIndexStateReader); ok {
+		if r, ok := graph.Store(s.requestBaseStore(ctx)).(graph.RepoIndexStateReader); ok {
 			if st, found, _ := r.GetRepoIndexState(owner.RepoPrefix()); found {
 				if st.IndexedSHA != "" {
 					entry["indexed_sha"] = shortFreshSHA(st.IndexedSHA)
