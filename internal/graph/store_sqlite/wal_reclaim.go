@@ -1771,11 +1771,16 @@ func (s *Store) announceWrite(blocksFold bool) (release func()) {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			if s.writeIntents.Add(-1) == 0 {
+			last := s.writeIntents.Add(-1) == 0
+			if last {
 				s.intentsSince.Store(0)
 			}
 			if blocksFold {
 				s.foldWriteIntents.Add(-1)
+			}
+			if last && s.confirmedDrainWALWaiters.Load() > 0 {
+				s.confirmedDrainWALGap.Store(true)
+				s.wakeConfirmedDrainWALReclaim()
 			}
 		})
 	}

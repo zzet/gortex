@@ -169,7 +169,7 @@ func (s *Store) prepareBaseDrainChunk(ctx context.Context, confirmedUntrack bool
 		s.yieldToEditWriters(ctx)
 		return s.awaitWALUnderCeiling(ctx, baseViewGeneration, episode)
 	}
-	if err := s.awaitWALUnderCeiling(ctx, baseViewGeneration, episode); err != nil {
+	if err := s.awaitRetirementWAL(ctx, baseViewGeneration, episode, true); err != nil {
 		return err
 	}
 	s.yieldConfirmedUntrackToQueuedWriter(ctx)

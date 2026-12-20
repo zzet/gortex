@@ -226,6 +226,9 @@ type storeCore struct {
 	// walReclaimWake wakes the reclaim loop at a request (RequestWALReclaim)
 	// instead of at its next poll; nil while no loop runs.
 	walReclaimWake atomic.Pointer[chan struct{}]
+	// A confirmed drain waiting at the soft mark can reuse an idle writer gap.
+	confirmedDrainWALWaiters atomic.Int32
+	confirmedDrainWALGap     atomic.Bool
 	// writeIntents counts all announced mutations, including checkout refresh
 	// tickets. WAL cooperation and retirement use this full demand.
 	writeIntents atomic.Int32
@@ -1193,6 +1196,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// inert (every lookup a miss) until the daemon supplies fingerprints.
 	s.bundles = newBundleCache()
 	s.installWriterCacheCounters()
+	s.writeMu.afterRelease = s.wakeConfirmedDrainWALReclaim
 	if err := s.initAnalysisGenerationState(); err != nil {
 		return nil, fmt.Errorf("sqlite analysis generation state: %w", err)
 	}

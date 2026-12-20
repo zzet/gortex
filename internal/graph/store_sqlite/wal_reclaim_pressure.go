@@ -93,6 +93,20 @@ func (s *Store) RequestWALReclaim() {
 	}
 }
 
+// wakeConfirmedDrainWALReclaim retries an existing request when the last
+// announcement and its writer hold are both gone. This only wakes the loop;
+// the checkpoint still rechecks all existing foreground and reader guards.
+func (s *Store) wakeConfirmedDrainWALReclaim() {
+	if !s.confirmedDrainWALGap.Load() || s.confirmedDrainWALWaiters.Load() == 0 ||
+		s.writeIntents.Load() != 0 || s.writeDemandCause() != nil ||
+		s.writeMu.held() || s.walReclaim.interactive.active.Load() != 0 {
+		return
+	}
+	if s.confirmedDrainWALGap.CompareAndSwap(true, false) {
+		s.RequestWALReclaim()
+	}
+}
+
 // walReclaimRequested reports a request inside its window with the log over
 // the reclaim threshold.
 func (s *Store) walReclaimRequested(now time.Time, size int64, cfg walReclaimConfig) bool {

@@ -100,6 +100,10 @@ func WithRetirementWALYield(ctx context.Context) context.Context {
 // A timeout or a cancelled context only ends the wait (the caller checks ctx
 // itself); only a WithRetirementWALYield caller's timeout is an error.
 func (s *Store) awaitWALUnderCeiling(ctx context.Context, generationID int64, episode *retirementWALEpisode) error {
+	return s.awaitRetirementWAL(ctx, generationID, episode, false)
+}
+
+func (s *Store) awaitRetirementWAL(ctx context.Context, generationID int64, episode *retirementWALEpisode, confirmedDrain bool) error {
 	threshold, ceiling := s.walReclaimBounds()
 	ceiling = retirementWALMark(threshold, ceiling)
 	if ceiling <= 0 || s.dbPath == "" {
@@ -118,6 +122,10 @@ func (s *Store) awaitWALUnderCeiling(ctx context.Context, generationID int64, ep
 		*episode = retirementWALEpisode{active: true, started: time.Now()}
 		log.Printf("store_sqlite: retirement waiting for the wal reclaim generation=%d wal_bytes=%d ceiling=%d max_wait=%s",
 			generationID, size, ceiling, retirementWALWaitMax)
+	}
+	if confirmedDrain {
+		s.confirmedDrainWALWaiters.Add(1)
+		defer s.confirmedDrainWALWaiters.Add(-1)
 	}
 	s.walReclaim.cycle.retirementWaits.Add(1)
 	s.RequestWALReclaim()

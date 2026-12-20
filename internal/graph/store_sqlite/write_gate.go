@@ -29,6 +29,9 @@ type sqliteWriteGate struct {
 	// onRelease runs at every Unlock while the gate is still held (the
 	// writer connection's page-cache counters; writer_cache_counters.go).
 	onRelease atomic.Pointer[func()]
+	// afterRelease is installed before publishing the gate. It runs only
+	// after returning the token, so observers can detect an idle gap.
+	afterRelease func()
 	// writerTLS is the libc TLS of the store's writer connection, set only on
 	// a store's writer gate (writer_cache_counters.go); owned is the current
 	// hold when a writer attribution owns it (writer_attribution.go).
@@ -223,6 +226,9 @@ func (g *sqliteWriteGate) Unlock() {
 	case g.token <- struct{}{}:
 	default:
 		panic("store_sqlite: unlock of unlocked write gate")
+	}
+	if g.afterRelease != nil {
+		g.afterRelease()
 	}
 }
 
