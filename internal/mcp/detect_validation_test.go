@@ -116,8 +116,30 @@ func TestDetectUnknownRepoReceiptReturnsCheckoutFileOnly(t *testing.T) {
 	checkoutMutationGit(t, stack.worktreeRoot, "commit", "-m", "before")
 	require.NoError(t, os.WriteFile(edit, []byte("package repo\n\nfunc New() { println(\"changed\") }\n"), 0o644))
 
+	checkout, found, err := stack.store.Catalog().GetCheckout(t.Context(), viewTestWorktree)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, stack.worktreeRoot, checkout.RootPath)
+	require.NotEmpty(t, checkout.Incarnation)
 	otherPath := filepath.Join(stack.otherRoot, "other.go")
-	failedFreshnessReceipt(stack.srv, "receipt-known-other", "other", otherPath, 1)
+	failCheckoutReceipt := func(id, repo string, generation uint64) {
+		receipt := &mutationReceipt{
+			id:                  id,
+			repo:                repo,
+			path:                otherPath,
+			generation:          generation,
+			done:                make(chan struct{}),
+			checkoutScoped:      true,
+			checkoutID:          checkout.CheckoutID,
+			checkoutIncarnation: checkout.Incarnation,
+		}
+		stack.srv.mutationReceipts.Store(id, receipt)
+		completeFreshnessReceipt(receipt, indexer.MutationResult{
+			RequestedGeneration: generation,
+			Err:                 errors.New("context deadline exceeded"),
+		})
+	}
+	failCheckoutReceipt("receipt-known-other", "other", 1)
 	detect := func() map[string]any {
 		t.Helper()
 		return lifecycleResultPayload(t, stack.callRegisteredWithView(t, "detect_changes",
@@ -128,7 +150,7 @@ func TestDetectUnknownRepoReceiptReturnsCheckoutFileOnly(t *testing.T) {
 	require.Equal(t, stack.worktreeRoot, ready["repo_root"])
 	require.NotEmpty(t, ready["changed_symbols"], "a known failure in the other repo must leave the exact checkout usable")
 
-	failedFreshnessReceipt(stack.srv, "receipt-unknown-other", "", otherPath, 2)
+	failCheckoutReceipt("receipt-unknown-other", "", 2)
 	blocked := detect()
 	require.Equal(t, "repo", blocked["repo"])
 	require.Equal(t, stack.worktreeRoot, blocked["repo_root"])
