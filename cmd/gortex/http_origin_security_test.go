@@ -339,7 +339,7 @@ func TestHTTPBrowserOriginPolicy(t *testing.T) {
 								h.ServeHTTP(rec, req)
 								want := tc.want
 								if surface != "eval-server" && want == http.StatusOK && tc.token == "" &&
-									!(path == "/healthz" && method == http.MethodGet) {
+									(path != "/healthz" || method != http.MethodGet) {
 									want = http.StatusUnauthorized
 								}
 								if method == http.MethodOptions && tc.cors != "" && want != http.StatusForbidden {
