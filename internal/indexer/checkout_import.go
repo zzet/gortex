@@ -9,30 +9,26 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
-// The file-by-file import of a large working-tree change.
-//
-// A working tree whose change set exceeds importInteractivePaths — a `git
-// checkout <branch> -- <paths>`, a restore, a mass edit, the first cycle after
-// a restart that found hundreds of edited files — is not built as one direct
-// generation, nor in a handful of large batches. Each cycle imports ONE file as
-// a chained generation over the previous one and hands the build lane back:
-// an interactive build waits at most for one file, and progress survives every
-// yield, abort and restart. Whenever the chain reaches the compaction depth it
-// is folded by copy (dirty_chain_flatten.go), so the next file always chains
-// and nothing already imported is ever re-parsed. The last file's generation
-// describes the working tree and completes the import like any other cycle.
-//
-// A change set of at most importInteractivePaths is one delta.
-//
-// A HEAD move's committed half is not imported this way yet: the commit layer
-// of the new tree is still one build of diff(base, new tree).
+// A working-tree delta past importInteractivePaths is imported in chained
+// generations. Each link hands the build lane back, and progress survives a
+// yield, abort or restart. The chain is folded by copy at the compaction
+// depth. Only the last generation describes the entire working tree.
+// A HEAD move's committed half is still one build of diff(base, new tree).
 
-// importBatchFiles is how many working-tree files one import cycle builds.
+// Background imports (branch switches, restores, startup) yield between files.
 var importBatchFiles = 1
 
-// importInteractivePaths is the largest working-tree change built as one
-// delta; a larger one is imported file by file.
+// importInteractivePaths bounds one interactive delta and each foreground link.
 var importInteractivePaths = 32
+
+func workingTreeImportSize(ctx context.Context) int {
+	// Use the ticket cohort that took the lane, not a rider that arrived
+	// during a background build. The rider can accelerate the next cycle.
+	if _, ok := ctx.Value(publicationTargetKey{}).(publicationTarget); ok {
+		return importInteractivePaths
+	}
+	return importBatchFiles
+}
 
 // foldImportChain folds the chain an import cycle just extended when it has
 // reached the compaction depth, and routes the fold in the cycle's own route

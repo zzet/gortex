@@ -5,6 +5,7 @@ package indexer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,67 @@ import (
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/gitstate"
 )
+
+func TestCheckoutPhysicalBatchPublishesLargeChangeWithoutQuietWindows(t *testing.T) {
+	ctx := t.Context()
+	f := newCoordinatorFixture(t)
+	gate := NewViewBuildGate()
+	gate.Open()
+	built := make(chan CheckoutCycle, 3)
+	c := f.coordinator(t, CheckoutCoordinatorConfig{
+		Gate: gate, Debounce: time.Hour, // Only ticket demand can advance this import.
+		cycleDone: func(out CheckoutCycle) {
+			if out.DirtyBuilt {
+				select {
+				case built <- out:
+				case <-ctx.Done():
+				}
+			}
+		},
+	})
+	coordinatorReconcile(t, c)
+	l := &CheckoutLifecycle{catalog: f.catalog, store: f.store, coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+	m, _ := beginTestPhysicalBatch(t, f, l)
+	if err := m.Prepare(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Two full interactive deltas and a smaller tail, all on one ticket.
+	files := make([]CheckoutBatchFile, 2*importInteractivePaths+importInteractivePaths/2)
+	for i := range files {
+		name := fmt.Sprintf("batch%d.go", i)
+		builderWriteFile(t, f.worktree, name, fmt.Sprintf("package fixture\n\nfunc Batch%d() {}\n", i))
+		path := filepath.Join(f.worktree, name)
+		files[i] = CheckoutBatchFile{Path: path, SHA256: checkoutBatchHash(t, path)}
+	}
+	ticket, err := m.EnqueueBatchRefresh(ctx, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Close()
+	var last CheckoutCycle
+	for remaining := len(files); remaining > 0; {
+		select {
+		case last = <-built:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("import stalled with %d paths remaining", remaining)
+		}
+		remaining = max(0, remaining-importInteractivePaths)
+		if last.Err != nil || last.DirtyBatchRemaining != remaining || last.Rescheduled != (remaining > 0) {
+			t.Fatalf("want %d paths remaining, got %+v", remaining, last)
+		}
+	}
+	result := awaitCheckoutRefresh(t, ticket)
+	if result.Err != nil || !result.Reindexed || result.AppliedGeneration != uint64(last.DirtyGenerationID) {
+		t.Fatalf("ticket = %+v, want the final generation %d", result, last.DirtyGenerationID)
+	}
+	sample, err := c.sampler.Sample(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row, ok := f.generation(f.route().DirtyGenerationID); !ok || row.LowerViewFingerprint != sample.Fingerprint {
+		t.Fatalf("published fingerprint %q, want full working tree %q", row.LowerViewFingerprint, sample.Fingerprint)
+	}
+}
 
 func TestCheckoutPhysicalBatchCompletesAfterSingleFileRider(t *testing.T) {
 	ctx := t.Context()

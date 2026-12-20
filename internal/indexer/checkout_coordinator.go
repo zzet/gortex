@@ -382,7 +382,7 @@ type CheckoutCycle struct {
 	// committed tree over either base, so the chain's payload is still exact
 	// (checkout_propagation.go). DirtyBuilt is false when it is set.
 	DirtyReparented bool
-	// ImportFolded reports that a file-by-file import cycle folded the chain
+	// ImportFolded reports that an import cycle folded the chain
 	// it extended into one generation by copy (checkout_import.go); the
 	// route names the fold and DirtyChainDepth is 1.
 	ImportFolded bool
@@ -3909,21 +3909,16 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 	c.releaseImportPublicationLane(ctx)
 	c.releaseDirtyChain(ctx, previous, generationID)
 	if out.DirtyBatchRemaining > 0 {
-		// One batch of a large working tree: routed (it is a state closer to
-		// the working tree than what the route named, and the next batch
-		// stands on it), but not the working tree, so no ticket completes on
-		// it and no compaction folds a chain that is still growing.
+		// A partial layer advances the route, but cannot complete a ticket.
+		// Fold in this cycle so the next batch can chain without rebuilding.
 		out.Rescheduled = true
-		// An import folds its own chain by copy whenever it reaches the
-		// compaction depth, so the next file always chains and the import
-		// never falls back to a direct build of what it already imported.
 		c.foldImportChain(ctx, commitGeneration, route, out)
 		c.logger.Info("checkout coordinator: working tree built in batches",
 			zap.String("checkout", c.checkoutID),
 			zap.Int64("generation", generationID),
 			zap.Int("chain_depth", out.DirtyChainDepth),
 			zap.Int("remaining_paths", out.DirtyBatchRemaining))
-		c.Signal("the next batch of the working tree")
+		c.signalDirtyContinuation("the next batch of the working tree")
 		return nil
 	}
 	out.CompactionScheduled = c.dirtyChainCompactionDue(*out) || (out.DirtyBuilt && c.foldDue(ctx, *out))
@@ -3939,12 +3934,17 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 // samples after the ticket), so a waiting ticket's cycle runs at once instead
 // of after the window.
 func (c *CheckoutCoordinator) signalDirtyOutpaced(out CheckoutCycle) {
-	if !out.DirtyOutpaced {
-		return
+	if out.DirtyOutpaced {
+		c.signalDirtyContinuation(dirtyOutpacedReason)
 	}
-	c.Signal(dirtyOutpacedReason)
+}
+
+// Keep the background wake and its sample bound, but don't charge a waiting
+// ticket a watcher quiet window for work we already know remains.
+func (c *CheckoutCoordinator) signalDirtyContinuation(reason string) {
+	c.Signal(reason)
 	if c.checkoutRefreshHighWater() != 0 {
-		c.SignalDemand(dirtyOutpacedReason)
+		c.SignalDemand(reason)
 	}
 }
 
@@ -4104,11 +4104,7 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 			semanticMotion: func(before gitstate.DirtySnapshot) func(error) {
 				return c.armSemanticMotion(motion, before, attemptStarted)
 			},
-			// A large working-tree change is imported file by file
-			// (checkout_import.go); the builder judges that by the change set
-			// it carries, so a delta over a parent that covers the dirty set
-			// stays one delta.
-			importLarge:             true,
+			importBatchSize:         workingTreeImportSize(ctx),
 			priorPartialFingerprint: parent.partialFingerprint,
 			// Enrichment after publication (enrichment_followup.go).
 			deferEnrichment: c.defersEnrichment(),
