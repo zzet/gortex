@@ -97,6 +97,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"anonymous{PurgeRepo}":                                 "whole-repository or administrative operation (full index, repository reset, untrack or cleanup, warm start, vector corpus, bulk load windows, WAL maintenance); not on a file delta's per-save path",
 	"anonymous{RepoHasLanguageContext}":                    "read accelerator: without it the caller takes the composed file-count fallback; forwarding the base EXISTS would miss delta additions and shadows",
 	"anonymous{SearchMutationRevision}":                    "composition contract of an overlay layer, a composed view or a reader wrapper; asserted on those objects, never on the store the engine writes",
+	"anonymous{StartupOrphanPending}":                      "startup whole-repository admission reads the durable cleanup claim before tracking or catalog recovery; a file delta neither owns nor fences that claim",
 	"anonymous{TokensUsed}":                                "embedder usage probe, asserted on the embedding provider",
 	"anonymous{Unwrap}":                                    "error or wrapper unwrapping, asserted on errors and cleanup wrappers",
 	"anonymous{ViewGeneration}":                            "generation-handle identity probe of the sparse builder's derived-target check; the delta writes its generation through the handle directly",

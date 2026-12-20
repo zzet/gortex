@@ -6,13 +6,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphview"
 )
 
 func TestStartupOrphanCleanupSettlesRootlessOutputReceipt(t *testing.T) {
 	f := newLifecycleFixture(t)
 	defer f.close()
 	ctx := t.Context()
-	authority := NewOutputGenerationAuthority(nil)
+	authority := NewOutputGenerationAuthority(graphview.NewLeaseManager())
 	f.mi.SetOutputGenerationAuthority(authority)
 	const prefix = "gone"
 	const oldID = "gone/old.go::Old"
@@ -26,6 +27,11 @@ func TestStartupOrphanCleanupSettlesRootlessOutputReceipt(t *testing.T) {
 		require.EqualValues(t, 1, live.LiveOwners)
 		require.Zero(t, live.Settled)
 		require.Zero(t, live.Witnessed)
+		target := legacyOutputTargetFor(outputStoreIdentity(f.mi.graph), prefix, "", "")
+		authority.mu.Lock()
+		_, found := authority.owners[target.OwnerKey]
+		authority.mu.Unlock()
+		require.True(t, found, "the admitted receipt uses the exact rootless store/prefix owner")
 		require.NoError(t, f.store.ClaimStartupOrphan(ctx, prefix))
 		return f.store.AdvanceStartupOrphan(ctx, prefix, nil)
 	}))
