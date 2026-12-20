@@ -51,11 +51,12 @@ func freezePhysicalBatchRoute(t testing.TB, f *realCheckoutMutationFixture, rout
 	t.Cleanup(f.srv.DrainBackground)
 	f.srv.lifecycle = fresh
 	require.NoError(t, fresh.RegisterRepositoryOwner(ctx, active.GraphID))
-	checkout, found, err := catalog.GetCheckout(ctx, f.checkoutID)
-	require.NoError(t, err)
-	require.True(t, found)
 	require.True(t, fresh.ActivateCheckout(f.checkoutID, "physical batch fixture"))
-	require.Eventually(t, func() bool { return fresh.LiveCoordinators(checkout.FamilyID) > 0 }, 10*time.Second, time.Millisecond)
+	// LiveCoordinators counts started loops before mutation admission can find them.
+	require.Eventually(t, func() bool {
+		_, registered := fresh.CheckoutPropagationStats(f.checkoutID)
+		return registered
+	}, 10*time.Second, time.Millisecond)
 	current, found, err := catalog.GetCheckoutRoute(ctx, f.checkoutID)
 	require.NoError(t, err)
 	require.Equal(t, route != "cold", found)
