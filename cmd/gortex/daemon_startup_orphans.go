@@ -20,7 +20,6 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 	store, ok := state.graph.(interface {
 		OrphanRepoPrefixesContext(context.Context, []string) []string
 		DrainStartupOrphanBaseRowsContext(context.Context, string, func(string, int)) error
-		PurgeStartupOrphanContext(context.Context, string) error
 	})
 	if !ok {
 		return
@@ -40,7 +39,7 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 		AllRepoWork() []graph.RepoWork
 		StartupOrphanPending(string) bool
 		ClaimStartupOrphan(context.Context, string) error
-		AdvanceStartupOrphan(context.Context, string, func(string, int)) error
+		ResumeStartupOrphan(context.Context, string, *store_sqlite.StartupOrphanResume, func(string, int)) error
 	})
 	if !ok {
 		return
@@ -54,6 +53,8 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 	slices.Sort(prefixes)
 	prefixes = slices.Compact(prefixes)
 	progress := make(map[string]daemon.OrphanPurgeStatus)
+	resumes := make(map[string]*store_sqlite.StartupOrphanResume)
+	baseDone := make(map[string]bool)
 	backoff := 100 * time.Millisecond
 	for len(prefixes) > 0 && ctx.Err() == nil {
 		retry := make([]string, 0, len(prefixes))
@@ -98,24 +99,33 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 						row.EdgesRemoved += count
 					case "unreferenced_nodes", "residual_nodes":
 						row.NodesRemoved += count
-					case "sidecars":
+					case "sidecars", "fts":
 						row.SidecarsRemoved += count
 					}
 					reach.InvalidateIndex()
 					publish(phase)
 				}
-				err := store.DrainStartupOrphanBaseRowsContext(ctx, prefix, committed)
-				if err == nil {
-					publish("finalizing")
-					err = store.PurgeStartupOrphanContext(ctx, prefix)
-					if errors.Is(err, store_sqlite.ErrStartupOrphanDeferred) {
-						err = work.AdvanceStartupOrphan(ctx, prefix, committed)
+				var err error
+				if !baseDone[prefix] {
+					err = store.DrainStartupOrphanBaseRowsContext(ctx, prefix, committed)
+					if err == nil {
+						baseDone[prefix] = true
 					}
+				}
+				if err == nil {
+					resume := resumes[prefix]
+					if resume == nil {
+						resume = &store_sqlite.StartupOrphanResume{}
+						resumes[prefix] = resume
+					}
+					err = work.ResumeStartupOrphan(ctx, prefix, resume, committed)
 				}
 				if err != nil {
 					finish(zap.String("outcome", "incomplete"), zap.Error(err))
 					return err
 				}
+				delete(resumes, prefix)
+				delete(baseDone, prefix)
 				reach.InvalidateIndex()
 				publish("completed")
 				finish(zap.String("outcome", "purged"))

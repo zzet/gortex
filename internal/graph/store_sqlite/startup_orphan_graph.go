@@ -78,6 +78,9 @@ func (s *Store) advanceStartupOrphanGraphBatch(parent context.Context, prefix st
 		return "", 0, err
 	}
 	defer owner.finish(&err)
+	if _, err := startupOrphanClaimTx(ctx, owner.tx, prefix); err != nil {
+		return "", 0, err
+	}
 	if err := rejectBareOwnerPrefixRemoval(ctx, owner.tx, prefix); err != nil {
 		return "", 0, err
 	}
@@ -132,15 +135,97 @@ func deleteStartupOrphanGraphRows(ctx context.Context, tx *sql.Tx, prefix string
 	if err != nil || n != 0 {
 		return "residual_nodes", int(n), err
 	}
-	result, err = tx.ExecContext(ctx, `DELETE FROM edges WHERE id IN (
-		SELECT id FROM edges
-		WHERE from_id >= ? AND from_id < ? AND file_path >= ? AND file_path < ?
-			AND kind IN ('arg_of', 'value_flow') LIMIT ?
-	)`, prefix+"/unresolved::", prefix+"/unresolved:;", prefix+"/", prefix+"0", purgeEdgeChunkRows)
+	return "residual_nodes", 0, nil
+}
+
+func (s *Store) advanceStartupOrphanPlaceholderChunk(parent context.Context, prefix string, cursor startupOrphanFTSCursor) (next startupOrphanFTSCursor, n int, done bool, err error) {
+	ctx, cancel := context.WithTimeout(parent, time.Second)
+	defer cancel()
+	defer func() {
+		if err != nil && parent.Err() == nil && ctx.Err() == context.DeadlineExceeded {
+			err = fmt.Errorf("%w: placeholder step: %w", ErrStartupOrphanDeferred, err)
+		}
+	}()
+	s.yieldToEditWriters(ctx)
+	if err := s.writeMu.LockContext(ctx); err != nil {
+		return cursor, 0, false, err
+	}
+	defer s.writeMu.Unlock()
+	if s.bulkWindowOpen.Load() {
+		return cursor, 0, false, fmt.Errorf("%w: bulk window active", ErrStartupOrphanDeferred)
+	}
+	owner, err := s.beginOwnedWrite(ctx)
+	if err != nil {
+		return cursor, 0, false, err
+	}
+	defer owner.finish(&err)
+	tx := owner.tx
+	if _, err := startupOrphanClaimTx(ctx, tx, prefix); err != nil {
+		return cursor, 0, false, err
+	}
+	if err := rejectBareOwnerPrefixRemoval(ctx, tx, prefix); err != nil {
+		return cursor, 0, false, err
+	}
+	if !cursor.through.Valid {
+		if err := tx.QueryRowContext(ctx, `SELECT MAX(id) FROM edges`).Scan(&cursor.through); err != nil {
+			return cursor, 0, false, err
+		}
+		if !cursor.through.Valid {
+			return cursor, 0, true, nil
+		}
+	}
+	query := `SELECT id FROM edges NOT INDEXED WHERE id <= ?`
+	args := []any{cursor.through.Int64}
+	if cursor.after.Valid {
+		query += ` AND id > ?`
+		args = append(args, cursor.after.Int64)
+	}
+	var last sql.NullInt64
+	err = tx.QueryRowContext(ctx, `SELECT MAX(id) FROM (`+query+` ORDER BY id LIMIT ?)`,
+		append(args, basePurgeNodeChunkSize)...).Scan(&last)
+	if err != nil || !last.Valid {
+		return cursor, 0, err == nil, err
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM edges NOT INDEXED WHERE id <= ?
+		AND from_id >= ? AND from_id < ? AND file_path >= ? AND file_path < ?
+		AND kind IN ('arg_of', 'value_flow')`+startupOrphanAfterEdgeID(cursor),
+		startupOrphanPlaceholderArgs(prefix, cursor, last.Int64)...)
 	noteTableRows("edges", result, err)
 	if err != nil {
-		return "", 0, err
+		return cursor, 0, false, err
 	}
-	n, err = result.RowsAffected()
-	return "incident_edges", int(n), err
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return cursor, 0, false, err
+	}
+	if affected > 0 {
+		if s.analysisGenerationPresent {
+			if err := invalidateAnalysisGenerationTxContext(ctx, tx); err != nil {
+				return cursor, 0, false, err
+			}
+		}
+		if err := owner.commit(ctx); err != nil {
+			return cursor, 0, false, err
+		}
+		s.analysisGenerationPresent = false
+		s.analysisLatchRemaining = false
+		s.noteRepositoryPurgeCommitLocked(prefix, true, true)
+	}
+	cursor.after = last
+	return cursor, int(affected), last == cursor.through, nil
+}
+
+func startupOrphanAfterEdgeID(cursor startupOrphanFTSCursor) string {
+	if cursor.after.Valid {
+		return " AND id > ?"
+	}
+	return ""
+}
+
+func startupOrphanPlaceholderArgs(prefix string, cursor startupOrphanFTSCursor, last int64) []any {
+	args := []any{last, prefix + "/unresolved::", prefix + "/unresolved:;", prefix + "/", prefix + "0"}
+	if cursor.after.Valid {
+		args = append(args, cursor.after.Int64)
+	}
+	return args
 }

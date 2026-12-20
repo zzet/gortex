@@ -22,22 +22,23 @@ func (s *Store) advanceStartupOrphanFTS(ctx context.Context, prefix string, comm
 	if s.viewGen != baseViewGeneration || prefix == "" {
 		return fmt.Errorf("store_sqlite: invalid startup orphan FTS prefix %q", prefix)
 	}
-	for _, docids := range generationFTSDocidMaps {
-		for _, mapped := range []bool{true, false} {
-			var cursor startupOrphanFTSCursor
-			for {
-				next, n, done, err := s.advanceStartupOrphanFTSChunk(ctx, prefix, docids, mapped, cursor)
-				if err != nil {
-					return err
-				}
-				if n > 0 && committed != nil {
-					committed("fts", n)
-				}
-				if done {
-					break
-				}
-				cursor = next
-			}
+	return s.resumeStartupOrphanFTS(ctx, prefix, &StartupOrphanResume{}, committed)
+}
+
+func (s *Store) resumeStartupOrphanFTS(ctx context.Context, prefix string, resume *StartupOrphanResume, committed func(string, int)) error {
+	for resume.ftsPass < 2*len(generationFTSDocidMaps) {
+		docids := generationFTSDocidMaps[resume.ftsPass/2]
+		next, n, done, err := s.advanceStartupOrphanFTSChunk(ctx, prefix, docids, resume.ftsPass%2 == 0, resume.ftsScan)
+		if err != nil {
+			return err
+		}
+		resume.ftsScan = next
+		if done {
+			resume.ftsPass++
+			resume.ftsScan = startupOrphanFTSCursor{}
+		}
+		if n > 0 && committed != nil {
+			committed("fts", n)
 		}
 	}
 	return nil

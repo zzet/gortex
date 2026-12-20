@@ -2,6 +2,7 @@ package store_sqlite
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -57,4 +58,16 @@ VALUES (?, ?, ?, ?)`, baseViewGeneration, prefix, string(work.Kind), work.Starte
 	}
 	s.repoWorkPut(work)
 	return nil
+}
+
+// startupOrphanClaimTx reads the exact durable claim under the SQLite writer.
+func startupOrphanClaimTx(ctx context.Context, tx *sql.Tx, prefix string) (int64, error) {
+	var started int64
+	err := tx.QueryRowContext(ctx, `SELECT started_at FROM repo_work_outstanding
+		WHERE view_gen = ? AND repo_prefix = ? COLLATE BINARY AND kind = ?`,
+		baseViewGeneration, prefix, string(graph.RepoWorkStartupOrphan)).Scan(&started)
+	if err != nil {
+		return 0, fmt.Errorf("store_sqlite: read durable startup orphan claim for %q: %w", prefix, err)
+	}
+	return started, nil
 }

@@ -116,10 +116,8 @@ func (s *Store) purgeRepoContext(ctx context.Context, prefix string, startup boo
 		return err
 	}
 	defer s.writeMu.Unlock()
-	if !startup {
-		if s.StartupOrphanPending(prefix) {
-			return fmt.Errorf("%w: prefix has a startup orphan claim", ErrStartupOrphanDeferred)
-		}
+	if s.StartupOrphanPending(prefix) {
+		return fmt.Errorf("%w: prefix has a startup orphan claim", ErrStartupOrphanDeferred)
 	}
 	if startup && s.bulkWindowOpen.Load() {
 		return fmt.Errorf("%w: bulk window active", ErrStartupOrphanDeferred)
