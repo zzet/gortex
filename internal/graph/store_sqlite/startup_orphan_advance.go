@@ -118,7 +118,7 @@ func (s *Store) finishStartupOrphan(parent context.Context, resume *StartupOrpha
 		return err
 	}
 	if _, err := owner.tx.ExecContext(ctx, `DELETE FROM repo_work_outstanding
-		WHERE repo_prefix = ? COLLATE BINARY`, resume.prefix); err != nil {
+		WHERE view_gen = ? AND repo_prefix = ? COLLATE BINARY`, baseViewGeneration, resume.prefix); err != nil {
 		return err
 	}
 	if err := owner.commit(ctx); err != nil {
