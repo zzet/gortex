@@ -9,28 +9,20 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// Use the generation-leading indexes to find incident physical rows without
-// a full edges scan on each chunk. A logical node ID can have edge rows in
-// several generations. Match every generation, as in the final legacy purge.
+// One generation and a stable bounded target node set define the incident
+// census. A foreground graph commit invalidates previous empty probes before
+// node deletion; ordinary non-graph commits do not rewind this frontier.
 const startupOrphanGraphTargets = `target(id, view_gen) AS MATERIALIZED (
 	SELECT id, view_gen FROM nodes INDEXED BY nodes_by_repo_kind
 	WHERE repo_prefix = ? ORDER BY kind, id, view_gen LIMIT ?
 )`
 
 func startupOrphanIncidentDelete(index, endpoint string) string {
-	return `WITH RECURSIVE ` + startupOrphanGraphTargets + `,
-		generations(gen) AS (
-			SELECT MIN(view_gen) FROM edges INDEXED BY ` + index + `
-			UNION ALL
-			SELECT (SELECT MIN(view_gen) FROM edges INDEXED BY ` + index + ` WHERE view_gen > gen)
-			FROM generations WHERE gen IS NOT NULL
-		)
+	return `WITH ` + startupOrphanGraphTargets + `
 		DELETE FROM edges WHERE id IN (
-			SELECT e.id FROM generations AS g
-			CROSS JOIN target AS n
+			SELECT e.id FROM target AS n
 			CROSS JOIN edges AS e INDEXED BY ` + index + `
-			WHERE g.gen IS NOT NULL AND e.view_gen = g.gen AND e.` + endpoint + ` = n.id
-			LIMIT ?
+			WHERE e.view_gen = ? AND e.` + endpoint + ` = n.id LIMIT ?
 		)`
 }
 
@@ -39,22 +31,22 @@ var startupOrphanIncidentDeletes = [...]string{
 	startupOrphanIncidentDelete("edges_by_to", "to_id"),
 }
 
-func (s *Store) advanceStartupOrphanGraph(ctx context.Context, prefix string, committed func(string, int)) error {
+func (s *Store) advanceStartupOrphanGraph(ctx context.Context, prefix string, resume *StartupOrphanResume, committed func(string, int)) error {
 	for {
-		phase, n, err := s.advanceStartupOrphanGraphBatch(ctx, prefix)
+		phase, n, done, err := s.advanceStartupOrphanGraphBatch(ctx, prefix, resume)
 		if err != nil {
 			return err
 		}
-		if n == 0 {
-			return nil
-		}
-		if committed != nil {
+		if n > 0 && committed != nil {
 			committed(phase, n)
+		}
+		if done {
+			return nil
 		}
 	}
 }
 
-func (s *Store) advanceStartupOrphanGraphBatch(parent context.Context, prefix string) (phase string, n int, err error) {
+func (s *Store) advanceStartupOrphanGraphBatch(parent context.Context, prefix string, resume *StartupOrphanResume) (phase string, n int, done bool, err error) {
 	ctx, cancel := context.WithTimeout(parent, time.Second)
 	defer cancel()
 	defer func() {
@@ -64,78 +56,114 @@ func (s *Store) advanceStartupOrphanGraphBatch(parent context.Context, prefix st
 	}()
 	s.yieldToEditWriters(ctx)
 	if err := s.writeMu.LockContext(ctx); err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
 	defer s.writeMu.Unlock()
 	if s.bulkWindowOpen.Load() {
-		return "", 0, fmt.Errorf("%w: bulk window active", ErrStartupOrphanDeferred)
-	}
-	if _, ok := s.repoWorkGet(prefix, graph.RepoWorkStartupOrphan); !ok {
-		return "", 0, fmt.Errorf("store_sqlite: startup orphan claim disappeared for %q", prefix)
+		return "", 0, false, fmt.Errorf("%w: bulk window active", ErrStartupOrphanDeferred)
 	}
 	owner, err := s.beginOwnedWrite(ctx)
 	if err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
 	defer owner.finish(&err)
-	if _, err := startupOrphanClaimTx(ctx, owner.tx, prefix); err != nil {
-		return "", 0, err
-	}
-	if err := rejectBareOwnerPrefixRemoval(ctx, owner.tx, prefix); err != nil {
-		return "", 0, err
-	}
-	hasIndexes, err := hasBasePurgeEdgeIndexesTx(ctx, owner.tx)
+	tx := owner.tx
+	started, err := startupOrphanClaimTx(ctx, tx, prefix)
 	if err != nil {
-		return "", 0, err
+		return "", 0, false, err
+	}
+	if started != resume.started {
+		return "", 0, false, fmt.Errorf("store_sqlite: startup orphan claim changed for %q", prefix)
+	}
+	if err := rejectBareOwnerPrefixRemoval(ctx, tx, prefix); err != nil {
+		return "", 0, false, err
+	}
+	hasIndexes, err := hasBasePurgeEdgeIndexesTx(ctx, tx)
+	if err != nil {
+		return "", 0, false, err
 	}
 	if !hasIndexes {
-		return "", 0, fmt.Errorf("%w: edge indexes unavailable", ErrStartupOrphanDeferred)
+		return "", 0, false, fmt.Errorf("%w: edge indexes unavailable", ErrStartupOrphanDeferred)
 	}
-	// The covering target query is identical for both probes and the node
-	// delete. No node is removed unless both directions are empty in this
-	// writer transaction. The next batch may start at the first remaining key
-	// after any cancellation or restart.
-	phase, n, err = deleteStartupOrphanGraphRows(ctx, owner.tx, prefix)
-	if err != nil || n == 0 {
-		return phase, n, err
+	current := s.edgeMutationRevision.Load()
+	if resume.graphRevision != current || !resume.graphTarget {
+		resume.graphGeneration = sql.NullInt64{}
+		resume.graphRevision = current
+		var found bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM nodes
+			INDEXED BY nodes_by_repo_kind WHERE repo_prefix = ? LIMIT 1)`, prefix).Scan(&found); err != nil {
+			return "", 0, false, err
+		}
+		if !found {
+			return "", 0, true, nil
+		}
+		resume.graphTarget = true
+	}
+
+	next := sql.NullInt64{}
+	query := `SELECT MIN(view_gen) FROM edges INDEXED BY edges_by_to`
+	var args []any
+	if resume.graphGeneration.Valid {
+		query += " WHERE view_gen > ?"
+		args = append(args, resume.graphGeneration.Int64)
+	}
+	if err := tx.QueryRowContext(ctx, query, args...).Scan(&next); err != nil {
+		return "", 0, false, err
+	}
+	if next.Valid {
+		n, err = deleteStartupOrphanIncidentEdges(ctx, tx, prefix, next.Int64)
+		if err != nil {
+			return "", 0, false, err
+		}
+		if n == 0 {
+			resume.graphGeneration = next
+			return "", 0, false, nil
+		}
+		phase = "incident_edges"
+	} else {
+		result, err := countNodeWrite(tx.ExecContext(ctx, `WITH `+startupOrphanGraphTargets+`
+			DELETE FROM nodes WHERE (id, view_gen) IN (SELECT id, view_gen FROM target)`,
+			prefix, basePurgeNodeChunkSize))
+		if err != nil {
+			return "", 0, false, err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil || affected == 0 {
+			return "", 0, false, fmt.Errorf("store_sqlite: startup orphan graph target vanished: %v", err)
+		}
+		n, phase = int(affected), "residual_nodes"
 	}
 	if s.analysisGenerationPresent {
-		if err := invalidateAnalysisGenerationTxContext(ctx, owner.tx); err != nil {
-			return "", 0, err
+		if err := invalidateAnalysisGenerationTxContext(ctx, tx); err != nil {
+			return "", 0, false, err
 		}
 	}
 	if err := owner.commit(ctx); err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
 	s.analysisGenerationPresent = false
 	s.analysisLatchRemaining = false
 	s.noteRepositoryPurgeCommitLocked(prefix, true, true)
-	return phase, n, nil
+	resume.graphRevision = s.edgeMutationRevision.Load()
+	if phase == "residual_nodes" {
+		resume.graphTarget = false
+	}
+	return phase, n, false, nil
 }
 
-func deleteStartupOrphanGraphRows(ctx context.Context, tx *sql.Tx, prefix string) (string, int, error) {
+func deleteStartupOrphanIncidentEdges(ctx context.Context, tx *sql.Tx, prefix string, gen int64) (int, error) {
 	for _, query := range startupOrphanIncidentDeletes {
-		result, err := tx.ExecContext(ctx, query, prefix, basePurgeNodeChunkSize, purgeEdgeChunkRows)
+		result, err := tx.ExecContext(ctx, query, prefix, basePurgeNodeChunkSize, gen, purgeEdgeChunkRows)
 		noteTableRows("edges", result, err)
 		if err != nil {
-			return "", 0, err
+			return 0, err
 		}
 		n, err := result.RowsAffected()
 		if err != nil || n != 0 {
-			return "incident_edges", int(n), err
+			return int(n), err
 		}
 	}
-	result, err := countNodeWrite(tx.ExecContext(ctx, `WITH `+startupOrphanGraphTargets+`
-		DELETE FROM nodes WHERE (id, view_gen) IN (SELECT id, view_gen FROM target)`,
-		prefix, basePurgeNodeChunkSize))
-	if err != nil {
-		return "", 0, err
-	}
-	n, err := result.RowsAffected()
-	if err != nil || n != 0 {
-		return "residual_nodes", int(n), err
-	}
-	return "residual_nodes", 0, nil
+	return 0, nil
 }
 
 func (s *Store) advanceStartupOrphanPlaceholderChunk(parent context.Context, prefix string, cursor startupOrphanFTSCursor) (next startupOrphanFTSCursor, n int, done bool, err error) {

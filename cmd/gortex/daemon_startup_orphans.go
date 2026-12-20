@@ -19,7 +19,6 @@ import (
 func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.Logger, resolved []config.RepoEntry, protected, held map[string]bool) {
 	store, ok := state.graph.(interface {
 		OrphanRepoPrefixesContext(context.Context, []string) []string
-		DrainStartupOrphanBaseRowsContext(context.Context, string, func(string, int)) error
 	})
 	if !ok {
 		return
@@ -54,7 +53,6 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 	prefixes = slices.Compact(prefixes)
 	progress := make(map[string]daemon.OrphanPurgeStatus)
 	resumes := make(map[string]*store_sqlite.StartupOrphanResume)
-	baseDone := make(map[string]bool)
 	backoff := 100 * time.Millisecond
 	for len(prefixes) > 0 && ctx.Err() == nil {
 		retry := make([]string, 0, len(prefixes))
@@ -105,37 +103,23 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 					reach.InvalidateIndex()
 					publish(phase)
 				}
-				var err error
-				if !baseDone[prefix] {
-					err = store.DrainStartupOrphanBaseRowsContext(ctx, prefix, committed)
-					if err == nil {
-						baseDone[prefix] = true
-					}
+				resume := resumes[prefix]
+				if resume == nil {
+					resume = &store_sqlite.StartupOrphanResume{}
+					resumes[prefix] = resume
 				}
-				if err == nil {
-					resume := resumes[prefix]
-					if resume == nil {
-						resume = &store_sqlite.StartupOrphanResume{}
-						resumes[prefix] = resume
-					}
-					err = work.ResumeStartupOrphan(ctx, prefix, resume, committed)
-				}
+				err := work.ResumeStartupOrphan(ctx, prefix, resume, committed)
 				if err != nil {
 					finish(zap.String("outcome", "incomplete"), zap.Error(err))
 					return err
 				}
 				delete(resumes, prefix)
-				delete(baseDone, prefix)
 				reach.InvalidateIndex()
 				publish("completed")
 				finish(zap.String("outcome", "purged"))
 				return nil
 			})
 			switch {
-			case errors.Is(err, store_sqlite.ErrStartupOrphanResidueLarge):
-				// Retain the claim when the final population still exceeds its cap.
-				publish("deferred")
-				logger.Warn("daemon: startup orphan has oversized residual work", zap.String("prefix", prefix), zap.Error(err))
 			case errors.Is(err, store_sqlite.ErrStartupOrphanDeferred), errors.Is(err, indexer.ErrStartupOrphanAdmissionBusy):
 				publish("deferred")
 				retry = append(retry, prefix)

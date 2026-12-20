@@ -4,9 +4,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
-	"github.com/stretchr/testify/require"
 )
 
 func TestStartupOrphanAdmissionFencesEquivalentTrack(t *testing.T) {

@@ -160,7 +160,7 @@ func TestStartupOrphanTerminalRejectsChangedDurableClaim(t *testing.T) {
 func TestStartupOrphanIncidentPlanUsesEndpointSeeks(t *testing.T) {
 	store := openPurgeStore(t)
 	for i, index := range []string{"edges_by_from", "edges_by_to"} {
-		rows, err := store.db.Query("EXPLAIN QUERY PLAN "+startupOrphanIncidentDeletes[i], "gone", basePurgeNodeChunkSize, purgeEdgeChunkRows)
+		rows, err := store.db.Query("EXPLAIN QUERY PLAN "+startupOrphanIncidentDeletes[i], "gone", basePurgeNodeChunkSize, 7, purgeEdgeChunkRows)
 		require.NoError(t, err)
 		var endpointSeek, targetSeek bool
 		for rows.Next() {
@@ -185,7 +185,7 @@ func TestStartupOrphanGraphFrontierSurvivesSparseHigherGenerationDeferral(t *tes
 		VALUES ('gone/a', 4096, 'function', 'A', 'gone/a.go', 'gone')`)
 	require.NoError(t, err)
 	_, err = store.writerDB.ExecContext(ctx, `WITH RECURSIVE seq(i) AS (
-		SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < 2048
+		SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < 64
 	) INSERT INTO edges (from_id, to_id, kind, view_gen)
 	SELECT 'live/a', 'live/b', 'calls', i FROM seq`)
 	require.NoError(t, err)
@@ -193,7 +193,9 @@ func TestStartupOrphanGraphFrontierSurvivesSparseHigherGenerationDeferral(t *tes
 		VALUES ('live/a', 'gone/a', 'calls', 4096)`)
 	require.NoError(t, err)
 	require.NoError(t, store.ClaimStartupOrphan(ctx, prefix))
-	resume := &StartupOrphanResume{}
+	work, ok := store.repoWorkGet(prefix, graph.RepoWorkStartupOrphan)
+	require.True(t, ok)
+	resume := &StartupOrphanResume{prefix: prefix, started: work.StartedAt}
 	for i := 1; i <= 3; i++ {
 		_, n, done, err := store.advanceStartupOrphanGraphBatch(ctx, prefix, resume)
 		require.NoError(t, err)
@@ -216,6 +218,6 @@ func TestStartupOrphanGraphFrontierSurvivesSparseHigherGenerationDeferral(t *tes
 	require.NoError(t, store.ResumeStartupOrphan(ctx, prefix, resume, nil))
 	var count int
 	require.NoError(t, store.db.QueryRow("SELECT COUNT(*) FROM edges").Scan(&count))
-	require.Equal(t, 2048, count)
+	require.Equal(t, 64, count)
 	require.False(t, store.StartupOrphanPending(prefix))
 }

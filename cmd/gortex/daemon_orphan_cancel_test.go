@@ -30,6 +30,8 @@ type admittedOrphanPurge struct {
 	release      chan struct{}
 	once         sync.Once
 	legacy       atomic.Int32
+	pauseAtStart bool
+	onProgress   func(string, int)
 	drainEntered chan struct{}
 	drainRelease chan struct{}
 }
@@ -51,22 +53,20 @@ func (p *admittedOrphanPurge) PurgeRepoContext(ctx context.Context, prefix strin
 func (p *admittedOrphanPurge) ResumeStartupOrphan(ctx context.Context, prefix string, resume *store_sqlite.StartupOrphanResume, committed func(string, int)) error {
 	return p.Store.ResumeStartupOrphan(ctx, prefix, resume, func(phase string, n int) {
 		committed(phase, n)
-		if phase == "finalizing" {
+		if p.onProgress != nil {
+			p.onProgress(phase, n)
+		}
+		if phase == "draining" && p.drainEntered != nil {
+			close(p.drainEntered)
+			select {
+			case <-p.drainRelease:
+			case <-ctx.Done():
+			}
+		}
+		if (phase == "draining" && p.pauseAtStart) || (phase == "finalizing" && !p.pauseAtStart && p.entered != nil) {
 			p.admit()
 		}
 	})
-}
-
-func (p *admittedOrphanPurge) DrainStartupOrphanBaseRowsContext(ctx context.Context, prefix string, committed func(string, int)) error {
-	if p.drainEntered != nil {
-		close(p.drainEntered)
-		select {
-		case <-p.drainRelease:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return p.Store.DrainStartupOrphanBaseRowsContext(ctx, prefix, committed)
 }
 
 func TestWarmupOrphanPurgeRetainsCancellationAtAdmission(t *testing.T) {
@@ -83,7 +83,7 @@ func TestWarmupOrphanPurgeRetainsCancellationAtAdmission(t *testing.T) {
 	registry := parser.NewRegistry()
 	mi := indexer.NewMultiIndexer(store, registry, nil, cm, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
-	purger := &admittedOrphanPurge{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
+	purger := &admittedOrphanPurge{Store: store, entered: make(chan struct{}), release: make(chan struct{}), pauseAtStart: true}
 	state := &daemonState{graph: purger, multiIndexer: mi, configManager: cm}
 	task := newDaemonWarmup(context.Background())
 	var releaseOnce sync.Once
@@ -121,8 +121,7 @@ func TestWarmupServesConfiguredRepoWhileOrphanPurgeIsPending(t *testing.T) {
 			FilePath: "gone/main.go", RepoPrefix: orphan,
 		}
 	}
-	// A file sentinel is retained by the base drain and removed by the
-	// residue walker before the marker-only final transaction.
+	// A file sentinel must disappear before the marker-only final transaction.
 	f.g.AddNode(&graph.Node{ID: "gone/main.go", Name: "main.go", Kind: graph.KindFile, FilePath: "gone/main.go", RepoPrefix: orphan, Language: "go"})
 	f.g.AddBatch(nodes, nil)
 	require.Equal(t, []string{orphan}, f.g.OrphanRepoPrefixes([]string{"survivor"}))
@@ -281,14 +280,14 @@ type deferredStartupOrphanStore struct {
 	cancel    context.CancelFunc
 }
 
-func (s *deferredStartupOrphanStore) DrainStartupOrphanBaseRowsContext(context.Context, string, func(string, int)) error {
+func (s *deferredStartupOrphanStore) ResumeStartupOrphan(context.Context, string, *store_sqlite.StartupOrphanResume, func(string, int)) error {
 	s.cancel()
 	return store_sqlite.ErrStartupOrphanDeferred
 }
 
-func (s *deferredStartupOrphanStore) ResumeStartupOrphan(ctx context.Context, prefix string, resume *store_sqlite.StartupOrphanResume, committed func(string, int)) error {
+func (s *deferredStartupOrphanStore) PurgeStartupOrphanContext(ctx context.Context, prefix string) error {
 	s.finalized = true
-	return s.Store.ResumeStartupOrphan(ctx, prefix, resume, committed)
+	return s.Store.PurgeStartupOrphanContext(ctx, prefix)
 }
 
 func TestStartupOrphanDeferralSkipsFinalSweep(t *testing.T) {
@@ -328,12 +327,11 @@ func TestStartupOrphanCancellationKeepsCommittedProgress(t *testing.T) {
 		close(entered)
 		<-release
 	})
-	restore := store_sqlite.SetBaseDrainChunkHookForTest(func(repo, phase string, _ int) {
-		if repo == prefix && phase == "unreferenced_nodes" {
+	f.state.graph = &admittedOrphanPurge{Store: f.g, onProgress: func(phase string, n int) {
+		if phase == "residual_nodes" && n > 0 {
 			pause()
 		}
-	})
-	t.Cleanup(restore)
+	}}
 	t.Cleanup(func() {
 		cancel()
 		unblock()
@@ -349,7 +347,7 @@ func TestStartupOrphanCancellationKeepsCommittedProgress(t *testing.T) {
 	}
 	progress := f.state.orphanPurge.Load()
 	require.NotNil(t, progress)
-	require.Equal(t, "unreferenced_nodes", progress.Phase)
+	require.Equal(t, "residual_nodes", progress.Phase)
 	require.Positive(t, progress.NodesRemoved)
 	remaining := len(f.g.GetRepoNodes(prefix))
 	require.Positive(t, remaining)

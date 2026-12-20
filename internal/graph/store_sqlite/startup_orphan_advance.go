@@ -14,14 +14,18 @@ import (
 // StartupOrphanResume holds bounded scan frontiers while one daemon owns a
 // prefix. Restart starts fresh scans over rows left by committed work.
 type StartupOrphanResume struct {
-	started   int64
-	prefix    string
-	graphDone bool
-	edgeScan  startupOrphanFTSCursor
-	edgesDone bool
-	ftsPass   int
-	ftsScan   startupOrphanFTSCursor
-	sidecar   int
+	started         int64
+	prefix          string
+	graphDone       bool
+	graphGeneration sql.NullInt64
+	graphRevision   uint64
+	graphTarget     bool
+	edgeScan        startupOrphanFTSCursor
+	edgesDone       bool
+	ftsPass         int
+	ftsScan         startupOrphanFTSCursor
+	sidecar         int
+	sidecarScan     startupOrphanSidecarCursor
 }
 
 func (s *Store) AdvanceStartupOrphan(ctx context.Context, prefix string, committed func(string, int)) error {
@@ -44,7 +48,8 @@ func (s *Store) ResumeStartupOrphan(ctx context.Context, prefix string, resume *
 		}
 	}
 	if !resume.graphDone {
-		if err := s.advanceStartupOrphanGraph(ctx, prefix, committed); err != nil {
+		notify("draining", 0)
+		if err := s.advanceStartupOrphanGraph(ctx, prefix, resume, committed); err != nil {
 			return err
 		}
 		resume.graphDone = true
@@ -69,13 +74,16 @@ func (s *Store) ResumeStartupOrphan(ctx context.Context, prefix string, resume *
 			resume.sidecar++
 			continue
 		}
-		n, err := s.advanceStartupOrphanSidecar(ctx, prefix, table)
+		next, n, done, err := s.advanceStartupOrphanSidecar(ctx, prefix, table, resume.sidecarScan)
 		if err != nil {
 			return err
 		}
-		if n == 0 {
+		resume.sidecarScan = next
+		if done {
 			resume.sidecar++
-		} else {
+			resume.sidecarScan = startupOrphanSidecarCursor{}
+		}
+		if n > 0 {
 			notify("sidecars", n)
 		}
 	}
@@ -129,63 +137,128 @@ func (s *Store) finishStartupOrphan(parent context.Context, resume *StartupOrpha
 	return nil
 }
 
-func (s *Store) advanceStartupOrphanSidecar(parent context.Context, prefix, table string) (n int, err error) {
+type startupOrphanSidecarCursor struct {
+	after, through []any
+}
+
+func (s *Store) advanceStartupOrphanSidecar(parent context.Context, prefix, table string, cursor startupOrphanSidecarCursor) (next startupOrphanSidecarCursor, n int, done bool, err error) {
 	ctx, cancel := context.WithTimeout(parent, time.Second)
 	defer cancel()
 	defer func() {
-		if errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if err != nil && parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			err = fmt.Errorf("%w: sidecar step exceeded its time budget: %w", ErrStartupOrphanDeferred, err)
 		}
 	}()
 	s.yieldToEditWriters(ctx)
 	if err := s.writeMu.LockContext(ctx); err != nil {
-		return 0, err
+		return cursor, 0, false, err
 	}
 	defer s.writeMu.Unlock()
 	if s.bulkWindowOpen.Load() {
-		return 0, fmt.Errorf("%w: bulk window active", ErrStartupOrphanDeferred)
-	}
-	if _, ok := s.repoWorkGet(prefix, graph.RepoWorkStartupOrphan); !ok {
-		return 0, fmt.Errorf("store_sqlite: startup orphan claim disappeared for %q", prefix)
+		return cursor, 0, false, fmt.Errorf("%w: bulk window active", ErrStartupOrphanDeferred)
 	}
 	owner, err := s.beginOwnedWrite(ctx)
 	if err != nil {
-		return 0, err
+		return cursor, 0, false, err
 	}
 	defer owner.finish(&err)
-	if _, err := startupOrphanClaimTx(ctx, owner.tx, prefix); err != nil {
-		return 0, err
+	tx := owner.tx
+	if _, err := startupOrphanClaimTx(ctx, tx, prefix); err != nil {
+		return cursor, 0, false, err
 	}
-	if err := rejectBareOwnerPrefixRemoval(ctx, owner.tx, prefix); err != nil {
-		return 0, err
+	if err := rejectBareOwnerPrefixRemoval(ctx, tx, prefix); err != nil {
+		return cursor, 0, false, err
 	}
-	keys, err := startupOrphanSidecarKeys(ctx, owner.tx, table)
+	keys, err := startupOrphanSidecarKeys(ctx, tx, table)
 	if err != nil {
-		return 0, err
+		return cursor, 0, false, err
 	}
 	list := strings.Join(keys, ", ")
-	key := list
+	key, bind := list, "?"
 	if len(keys) > 1 {
 		key = "(" + list + ")"
+		bind = "(" + strings.Repeat("?, ", len(keys)-1) + "?)"
 	}
-	result, err := owner.tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE repo_prefix = ? AND `+key+
-		` IN (SELECT `+list+` FROM `+table+` WHERE repo_prefix = ? LIMIT ?)`, prefix, prefix, basePurgeNodeChunkSize)
+	if len(cursor.through) == 0 {
+		values, dest := startupOrphanKeyDestination(len(keys))
+		err := tx.QueryRowContext(ctx, `SELECT `+list+` FROM `+table+` NOT INDEXED ORDER BY `+
+			strings.Join(keys, " DESC, ")+` DESC LIMIT 1`).Scan(dest...)
+		if errors.Is(err, sql.ErrNoRows) {
+			return cursor, 0, true, nil
+		}
+		if err != nil {
+			return cursor, 0, false, err
+		}
+		cursor.through = values
+	}
+
+	where := key + " <= " + bind
+	args := append([]any(nil), cursor.through...)
+	if len(cursor.after) > 0 {
+		where += " AND " + key + " > " + bind
+		args = append(args, cursor.after...)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT `+list+` FROM `+table+` NOT INDEXED WHERE `+where+
+		` ORDER BY `+list+` LIMIT ?`, append(args, basePurgeNodeChunkSize)...)
+	if err != nil {
+		return cursor, 0, false, err
+	}
+	last, dest := startupOrphanKeyDestination(len(keys))
+	var visited int
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			_ = rows.Close()
+			return cursor, 0, false, err
+		}
+		visited++
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return cursor, 0, false, err
+	}
+	if visited == 0 {
+		return cursor, 0, true, nil
+	}
+	args = append([]any(nil), last...)
+	if len(cursor.after) > 0 {
+		args = append(args, cursor.after...)
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM `+table+` NOT INDEXED WHERE `+where+
+		` AND repo_prefix = ? COLLATE BINARY`, append(args, prefix)...)
 	noteTableRows(table, result, err)
 	if err != nil {
-		return 0, err
+		return cursor, 0, false, err
 	}
 	affected, err := result.RowsAffected()
-	if err != nil || affected == 0 {
-		return 0, err
+	if err != nil {
+		return cursor, 0, false, err
 	}
-	if err := owner.commit(ctx); err != nil {
-		return 0, err
+	if affected > 0 {
+		if err := owner.commit(ctx); err != nil {
+			return cursor, 0, false, err
+		}
+		s.noteRepositoryPurgeCommitLocked(prefix, false, true)
 	}
-	s.noteRepositoryPurgeCommitLocked(prefix, false, true)
-	return int(affected), nil
+	cursor.after = last
+	return cursor, int(affected), visited < basePurgeNodeChunkSize, nil
+}
+
+func startupOrphanKeyDestination(size int) ([]any, []any) {
+	values, dest := make([]any, size), make([]any, size)
+	for i := range values {
+		dest[i] = &values[i]
+	}
+	return values, dest
 }
 
 func startupOrphanSidecarKeys(ctx context.Context, tx *sql.Tx, table string) ([]string, error) {
+	var withoutRowID bool
+	err := tx.QueryRowContext(ctx, `SELECT wr FROM pragma_table_list(?) WHERE schema = 'main' AND name = ?`, table, table).Scan(&withoutRowID)
+	if err != nil {
+		return nil, err
+	}
+	if !withoutRowID {
+		return []string{"rowid"}, nil
+	}
 	rows, err := tx.QueryContext(ctx, "SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk", table)
 	if err != nil {
 		return nil, err
@@ -198,9 +271,6 @@ func startupOrphanSidecarKeys(ctx context.Context, tx *sql.Tx, table string) ([]
 			return nil, err
 		}
 		keys = append(keys, key)
-	}
-	if len(keys) == 0 {
-		keys = append(keys, "rowid")
 	}
 	return keys, rows.Err()
 }
