@@ -75,6 +75,7 @@ func walkImpact(ctx context.Context, r graph.Reader, seeds []string, remaining i
 			status.Truncated = true
 			break
 		}
+		slices.Sort(current)
 		batch, err := graph.ReadImpactEdges(ctx, r, current, graph.ImpactEdgeQuery{
 			Accept: ReachableEdge, Limit: min(remaining, scan), ScanLimit: scan, WithMeta: keep != nil,
 		})
