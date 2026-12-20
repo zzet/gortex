@@ -65,3 +65,26 @@ func TestStartupOrphanGraphResidueResumesAfterCommittedEdgeBatch(t *testing.T) {
 	require.Equal(t, 2, retained)
 	require.Equal(t, retained, edges)
 }
+
+func TestStartupOrphanGraphResidueDeletesMultipleNonBaseNodeBatches(t *testing.T) {
+	store := openPurgeStore(t)
+	ctx := t.Context()
+	const prefix = "gone"
+	const total = 2*basePurgeNodeChunkSize + 1
+	_, err := store.writerDB.ExecContext(ctx, `WITH RECURSIVE seq(i) AS (
+		SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < ?
+	) INSERT INTO nodes (id, view_gen, kind, name, file_path, repo_prefix)
+	SELECT 'gone/' || i, 9, 'function', 'A', 'gone/a.go', 'gone' FROM seq`, total)
+	require.NoError(t, err)
+	require.NoError(t, store.ClaimStartupOrphan(ctx, prefix))
+	var batches []int
+	require.NoError(t, store.AdvanceStartupOrphan(ctx, prefix, func(phase string, n int) {
+		if phase == "residual_nodes" {
+			require.True(t, store.StartupOrphanPending(prefix))
+			batches = append(batches, n)
+		}
+	}))
+	require.Equal(t, []int{basePurgeNodeChunkSize, basePurgeNodeChunkSize, 1}, batches)
+	require.Zero(t, countByPrefix(t, store.db, "nodes", prefix))
+	require.False(t, store.StartupOrphanPending(prefix))
+}
