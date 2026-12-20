@@ -477,18 +477,18 @@ func isRepoOrAnchor(dir string, anchors []string) bool {
 	return err == nil
 }
 
-// componentsEqualFold compares path components a against pattern b, case
-// insensitively; a component of b with glob characters is matched with
-// path.Match ("*" matches any one component).
+// componentsEqualFold compares path components a against pattern b, case and
+// full Unicode case-fold equivalently; a component of b with glob characters
+// is matched with path.Match ("*" matches any one component).
 func componentsEqualFold(a, b []string) bool {
 	for i := range a {
 		if strings.ContainsAny(b[i], "*?[") {
-			if ok, _ := path.Match(strings.ToLower(b[i]), strings.ToLower(a[i])); !ok {
+			if ok, _ := path.Match(pathkey.FoldCase(b[i]), pathkey.FoldCase(a[i])); !ok {
 				return false
 			}
 			continue
 		}
-		if !strings.EqualFold(a[i], b[i]) {
+		if pathkey.FoldCase(a[i]) != pathkey.FoldCase(b[i]) {
 			return false
 		}
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/daemon"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // gitMetadataFixture lays out, inside one tracked repository, every shape of
@@ -702,6 +703,61 @@ func TestAgentWritesRefuseLanguageServerBuildConfig(t *testing.T) {
 		"Package.swift", "tools/gen/Package.swift", "rs/Cargo.toml", "rs/build.rs", "Gemfile",
 		"docs/rust-toolchain.md", "docs/build-notes.md", ".github/workflows/ci.yml", "src/node_modules.go",
 		"pyproject.toml", "requirements.txt", "src/venv_utils.py", "docs/pth.md", "docs/pyvenv.cfg.md",
+	} {
+		refused, txt := write(path)
+		require.False(t, refused, "%s must stay writable: %s", path, txt)
+	}
+}
+
+// TestAgentWritesRefuseFullCaseLookAlikeProtectedPaths covers the APFS-style
+// spellings the reporter found: full Unicode case folding makes a protected
+// name's look-alike resolve to the same entry, so the lexical guard has to
+// fold those equivalents too rather than only simple case.
+func TestAgentWritesRefuseFullCaseLookAlikeProtectedPaths(t *testing.T) {
+	srv, _, repoRoot := newSingleRepoServer(t)
+	root, err := filepath.EvalSymlinks(repoRoot)
+	require.NoError(t, err)
+	gitMetadataFixture(t, root)
+
+	previous := pathkey.CaseInsensitivePaths
+	pathkey.CaseInsensitivePaths = true
+	t.Cleanup(func() { pathkey.CaseInsensitivePaths = previous })
+
+	require.NoError(t, os.MkdirAll(filepath.Join(root, ".githooks"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".gitconfig"), []byte("[user]\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".git", "config"), []byte(
+		"[core]\n\tbare = false\n\thooksPath = .githooks\n[include]\n\tpath = ../.gitconfig\n"), 0o644))
+
+	ctx := WithSessionCWD(context.Background(), root)
+	write := func(path string) (bool, string) {
+		res := callFileTool(t, ctx, "write_file", srv.handleWriteFile, map[string]any{"path": path, "content": "{}\n"})
+		txt, _ := singleTextContent(res)
+		return res.IsError, txt
+	}
+	for _, path := range []string{
+		".githook\u017f/pre-commit",
+		".gitcon\ufb01g",
+		".vibe/con\ufb01g.toml",
+		".idea/runCon\ufb01gurations/x.xml",
+		".github/hooks/x.j\u017fon",
+		"app.code-work\u017fpace",
+		".cargo/con\ufb01g.toml",
+		"ru\ufb06-toolchain.toml",
+		"ru\ufb06-project.json",
+	} {
+		refused, txt := write(path)
+		require.True(t, refused, "%s must be refused: %s", path, txt)
+	}
+	for _, path := range []string{
+		".githookx/pre-commit",
+		".gitcon\ufb01gx",
+		".vibe/notes.md",
+		".idea/notes.md",
+		".github/hooks/README.md",
+		"app.code-workspace.txt",
+		".cargo/checksum.txt",
+		"rust-toolchain.md",
+		"rust-project.json.txt",
 	} {
 		refused, txt := write(path)
 		require.False(t, refused, "%s must stay writable: %s", path, txt)

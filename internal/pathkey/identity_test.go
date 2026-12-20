@@ -59,12 +59,56 @@ func TestFoldPath_CleansRedundantSegments(t *testing.T) {
 }
 
 func TestFoldPath_FoldsNFDBeforeCasing(t *testing.T) {
-	// The NFC fold runs before case folding, so an NFD macOS spelling
+	// NFD decomposition plus full case folding makes an NFD macOS spelling
 	// and an NFC git spelling of the same accented path converge.
 	a := foldPath("/x/"+cafeNFD, true)
 	b := foldPath("/x/"+cafeNFC, true)
 	if a != b {
 		t.Fatalf("foldPath did not reconcile NFD vs NFC: %q vs %q", a, b)
+	}
+}
+
+func TestFoldCase_FoldsFullCaseLookAlikes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"long-s", ".hu\u017fky", ".husky"},
+		{"fi ligature", ".cargo/con\ufb01g.toml", ".cargo/config.toml"},
+		{"fl ligature", "\ufb02ag.go", "flag.go"},
+		{"ff ligature", "\ufb00y.go", "ffy.go"},
+		{"ffi ligature", "\ufb03le.go", "ffile.go"},
+		{"ffl ligature", "\ufb04c.go", "fflc.go"},
+		{"st ligature", "ru\ufb06-toolchain", "rust-toolchain"},
+		{"sharp-s", "\u00dftrasse.go", "sstrasse.go"},
+		{"capital sharp-s", "\u1e9etrasse.go", "sstrasse.go"},
+		{"kelvin", "K.go", "k.go"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FoldCase(tc.got); got != tc.want {
+				t.Fatalf("FoldCase(%q) = %q, want %q", tc.got, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFoldPath_FoldsFullCaseLookAlikes(t *testing.T) {
+	withCaseInsensitive(t, true)
+	for _, tc := range []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"long-s", "/repo/.hu\u017fky/_/h", "/repo/.husky/_/h"},
+		{"fi ligature", "/repo/.cargo/con\ufb01g.toml", "/repo/.cargo/config.toml"},
+		{"st ligature", "/repo/ru\ufb06-toolchain.toml", "/repo/rust-toolchain.toml"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, want := foldPath(tc.got, true), foldPath(tc.want, true); got != want {
+				t.Fatalf("foldPath(%q) = %q, want %q", tc.got, got, want)
+			}
+		})
 	}
 }
 
@@ -138,6 +182,25 @@ func TestHasPathPrefix_TrailingSeparatorRoot(t *testing.T) {
 	// still matches.
 	if !HasPathPrefix("/Users/me/Repo/x", "/Users/me/repo/") {
 		t.Fatal("trailing-separator root should still match its children")
+	}
+}
+
+func TestHasPathPrefix_FoldsFullCaseLookAlikes(t *testing.T) {
+	withCaseInsensitive(t, true)
+	for _, tc := range []struct {
+		name string
+		path string
+		root string
+	}{
+		{"long-s hook", "/repo/.hu\u017fky/_/h", "/repo/.husky/_"},
+		{"long-s git hooks", "/repo/.githook\u017f/pre-commit", "/repo/.githooks"},
+		{"fi config include", "/repo/.gitcon\ufb01g", "/repo/.gitconfig"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !HasPathPrefix(tc.path, tc.root) {
+				t.Fatalf("HasPathPrefix(%q, %q) = false, want true", tc.path, tc.root)
+			}
+		})
 	}
 }
 
