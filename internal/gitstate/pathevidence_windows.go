@@ -48,6 +48,15 @@ func OpenFileIdentity(f *os.File) string {
 	return fmt.Sprintf("%s:%d:%d", id, stat.CreationTime.HighDateTime, stat.CreationTime.LowDateTime)
 }
 
+// OpenDirectoryIdentity binds a directory to its file ID and creation time.
+func OpenDirectoryIdentity(f *os.File) string {
+	info, err := f.Stat()
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	return OpenFileIdentity(f)
+}
+
 func handleIdentity(handle windows.Handle) (volumeKind, volumeToken, identity string) {
 	var info windowsFileIDInfo
 	if err := windows.GetFileInformationByHandleEx(handle, windows.FileIdInfo,

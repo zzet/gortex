@@ -65,6 +65,16 @@ func (s *DirtySampler) captureHeadEvidence() headEvidence {
 	if !ok {
 		return headEvidence{}
 	}
+	return captureHeadEvidenceIn(gitDir, commonDir)
+}
+
+// CaptureHeadEvidence checks this resolved pair, not a long-lived sampler's
+// cached choice of Git directories.
+func (m FamilyMarker) CaptureHeadEvidence() HeadEvidence {
+	return HeadEvidence{e: captureHeadEvidenceIn(m.GitDir, m.CommonDir)}
+}
+
+func captureHeadEvidenceIn(gitDir, commonDir string) headEvidence {
 	if _, err := os.Lstat(filepath.Join(commonDir, "reftable")); err == nil {
 		return headEvidence{}
 	}

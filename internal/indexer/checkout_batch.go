@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -60,10 +61,18 @@ func (m *CheckoutMutation) EnqueueBatchRefresh(ctx context.Context, files []Chec
 	ctx, lifetimeCancel := checkoutMutationContext(ctx, m.coordinator.lifetimeContext())
 	defer lifetimeCancel()
 	if err := m.validateCheckout(ctx); err != nil {
+		if m.physicalBatch != nil {
+			return nil, physicalBatchAdmissionError(err)
+		}
 		return nil, err
 	}
 	if err := validateCheckoutBatchFiles(ctx, m.checkout.RootPath, m.rootInfo, files); err != nil {
 		return nil, err
+	}
+	if m.physicalBatch != nil {
+		if err := m.validatePhysicalBatchLocked(ctx); err != nil {
+			return nil, err
+		}
 	}
 	request := m.committedRefreshRequest(ctx, m.checkout.RootPath)
 	StampPublicationPhase(ctx, PublicationTicketCaptured)
@@ -168,6 +177,12 @@ func (m *CheckoutMutation) BatchAuthority() (generation int64, headRef, headComm
 func (m *CheckoutMutation) PrepareRecovery(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.physicalBatch != nil {
+		if !m.recovery {
+			return ErrCheckoutMutationStale
+		}
+		return m.prepareLocked(ctx)
+	}
 	if m.prepared {
 		return nil
 	}
@@ -207,5 +222,116 @@ func (m *CheckoutMutation) PrepareRecovery(ctx context.Context) error {
 		c.setPreferredDirtyParent(withdrawn, "durable batch recovery")
 	}
 	m.prepared = true
+	return nil
+}
+
+// BeginCheckoutPhysicalBatch pins a physical checkout before the caller reads
+// any target. The output receipt, if present, still belongs to the lease.
+func (l *CheckoutLifecycle) BeginCheckoutPhysicalBatch(ctx context.Context, id, root, incarnation string) (*CheckoutMutation, error) {
+	return l.beginPhysicalBatch(ctx, id, root, incarnation, nil)
+}
+
+// BeginPhysicalBatchRecovery reacquires the live physical lane, not the
+// journal's old dirty slot. It permits restore or publication, never execution.
+func (l *CheckoutLifecycle) BeginPhysicalBatchRecovery(ctx context.Context, p CheckoutBatchProof) (*CheckoutMutation, error) {
+	if !p.Valid() {
+		return nil, fmt.Errorf("%w: incomplete journal proof", ErrPhysicalBatchConflict)
+	}
+	return l.beginPhysicalBatch(ctx, p.CheckoutID, p.Root, p.Incarnation, &p)
+}
+
+func (l *CheckoutLifecycle) beginPhysicalBatch(ctx context.Context, id, root, incarnation string, expected *CheckoutBatchProof) (lease *CheckoutMutation, err error) {
+	if l == nil || l.catalog == nil {
+		return nil, ErrCheckoutRefreshStopped
+	}
+	m, err := l.beginCheckoutPhysicalMutation(ctx, id, root, incarnation, true)
+	if err != nil {
+		return nil, physicalBatchAdmissionError(err)
+	}
+	defer func() {
+		if lease == nil {
+			m.Close()
+		}
+	}()
+	ctx, cancel := checkoutMutationContext(ctx, m.coordinator.lifetimeContext())
+	defer cancel()
+	captured, err := m.coordinator.capturePhysicalBatch(ctx, m.checkout, m.rootInfo, nil)
+	if err != nil {
+		return nil, err
+	}
+	if expected != nil && captured.proof != *expected {
+		return nil, ErrPhysicalBatchConflict
+	}
+	if err := m.validatePhysicalRoute(ctx); err != nil {
+		return nil, physicalBatchAdmissionError(err)
+	}
+	if err := m.receiptStillCurrent(); err != nil {
+		return nil, physicalBatchAdmissionError(err)
+	}
+	m.physicalBatch = &captured
+	m.recovery = expected != nil
+	m.headRef, m.headCommit, m.headTree = captured.proof.HeadRef, captured.proof.HeadCommit, captured.proof.HeadTree
+	return m, nil
+}
+
+func physicalBatchAdmissionError(err error) error {
+	if errors.Is(err, ErrCheckoutMutationStale) || errors.Is(err, ErrOutputMutationReceiptSuperseded) {
+		return fmt.Errorf("%w: %w", ErrPhysicalBatchConflict, err)
+	}
+	return err
+}
+
+// PhysicalBatchAuthority reports the explicit lease kind, independently of
+// whether any dirty generation existed. The caller receives a value copy.
+func (m *CheckoutMutation) PhysicalBatchAuthority() (CheckoutBatchProof, bool) {
+	if m == nil || m.physicalBatch == nil {
+		return CheckoutBatchProof{}, false
+	}
+	return m.physicalBatch.proof, true
+}
+
+// PhysicalBatchRecovery identifies leases that must not run a forward edit.
+func (m *CheckoutMutation) PhysicalBatchRecovery() bool {
+	return m != nil && m.physicalBatch != nil && m.recovery
+}
+
+// ValidatePhysicalBatch is a new fence on every call, even after Prepare.
+func (m *CheckoutMutation) ValidatePhysicalBatch(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.physicalBatch == nil || m.closed || m.refreshQueued {
+		return ErrCheckoutMutationStale
+	}
+	ctx, cancel := checkoutMutationContext(ctx, m.coordinator.lifetimeContext())
+	defer cancel()
+	return m.validatePhysicalBatchLocked(ctx)
+}
+
+func (m *CheckoutMutation) validatePhysicalBatchLocked(ctx context.Context) error {
+	c := m.coordinator
+	checkout, found, err := c.catalog.GetCheckout(ctx, m.checkout.CheckoutID)
+	if err != nil {
+		return err
+	}
+	if !found || !physicalCheckoutEligible(checkout, m.checkout.RootPath, m.checkout.Incarnation) {
+		return ErrPhysicalBatchConflict
+	}
+	if err := m.physicalBatch.validate(ctx, c, checkout, m.rootInfo); err != nil {
+		return err
+	}
+	if err := m.validatePhysicalRoute(ctx); err != nil {
+		return physicalBatchAdmissionError(err)
+	}
+	return m.receiptStillCurrent()
+}
+
+func (b *physicalBatchLease) validate(ctx context.Context, c *CheckoutCoordinator, checkout store_sqlite.Checkout, rootInfo os.FileInfo) error {
+	current, err := c.capturePhysicalBatch(ctx, checkout, rootInfo, b)
+	if err != nil {
+		return err
+	}
+	if current.proof != b.proof {
+		return ErrPhysicalBatchConflict
+	}
 	return nil
 }

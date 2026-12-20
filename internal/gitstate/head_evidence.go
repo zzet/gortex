@@ -1,6 +1,7 @@
 package gitstate
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io/fs"
@@ -70,10 +71,44 @@ func (s *DirtySampler) routeHeadMatches(last DirtySnapshot) bool {
 	if !ok {
 		return false
 	}
+	return headFilesMatch(gitDir, commonDir, last.HeadRef, last.HeadCommit)
+}
+
+// ConfirmsPinnedHead checks a previously sampled Git result, not a discovery
+// request. The caller must independently verify the checkout and marker pair.
+// A direct ref plus its immutable commit identifies the same tree only without
+// object replacement. Unknown layouts fall back to fresh Git samples.
+func (m FamilyMarker) ConfirmsPinnedHead(ref, commit string) bool {
+	if !isOID(commit) || isZeroOID(commit) || m.GitDir == "" || m.CommonDir == "" {
+		return false
+	}
+	for _, key := range discoveryEnv {
+		if _, set := os.LookupEnv(key); set {
+			return false
+		}
+	}
+	if _, set := os.LookupEnv("GIT_REPLACE_REF_BASE"); set ||
+		configRedirectsDiscovery(filepath.Join(m.CommonDir, "config")) ||
+		configRedirectsDiscovery(filepath.Join(m.GitDir, "config.worktree")) {
+		return false
+	}
+	for _, name := range [...]string{"reftable", "refs/replace"} {
+		if _, err := os.Lstat(filepath.Join(m.CommonDir, name)); !errors.Is(err, fs.ErrNotExist) {
+			return false
+		}
+	}
+	packed, err := readWorktreeMarkerBytes(filepath.Join(m.CommonDir, "packed-refs"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) || bytes.Contains(packed, []byte(" refs/replace/")) {
+		return false
+	}
+	return headFilesMatch(m.GitDir, m.CommonDir, ref, commit)
+}
+
+func headFilesMatch(gitDir, commonDir, headRef, commit string) bool {
 	headPath := filepath.Join(gitDir, "HEAD")
-	wantHead := last.HeadCommit
-	if last.HeadRef != "" {
-		ref := last.HeadRef
+	wantHead := commit
+	if headRef != "" {
+		ref := headRef
 		local := filepath.FromSlash(ref)
 		if _, err := os.Lstat(filepath.Join(commonDir, "reftable")); !errors.Is(err, fs.ErrNotExist) {
 			return false
@@ -88,7 +123,7 @@ func (s *DirtySampler) routeHeadMatches(last DirtySnapshot) bool {
 		if marker := readWorktreeMarker(headPath); marker != wantHead {
 			return false
 		}
-		if last.HeadRef != "" && routeBranchOID(commonDir, last.HeadRef) != last.HeadCommit {
+		if headRef != "" && routeBranchOID(commonDir, headRef) != commit {
 			return false
 		}
 	}
