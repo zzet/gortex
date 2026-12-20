@@ -398,9 +398,19 @@ const (
 	RepoStatePrefixCollision = "prefix_collision"
 )
 
+// OrphanPurgeStatus reports the current or most recent generic startup purge.
+// Row counters cover committed bounded chunks, excluding the final sweep.
+type OrphanPurgeStatus struct {
+	Prefix       string `json:"prefix"`
+	Phase        string `json:"phase"`
+	EdgesRemoved int    `json:"edges_removed"`
+	NodesRemoved int    `json:"nodes_removed"`
+}
+
 // StatusResponse is the payload returned under Result on a successful
 // ControlStatus call.
 type StatusResponse struct {
+	OrphanPurge   *OrphanPurgeStatus  `json:"orphan_purge,omitempty"`
 	MCPDispatch   *MCPDispatchStatus  `json:"mcp_dispatch,omitempty"`
 	Version       string              `json:"version"`
 	PID           int                 `json:"pid"`

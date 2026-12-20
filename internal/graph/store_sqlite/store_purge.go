@@ -217,6 +217,11 @@ var orphanScanTables = []string{
 // never flag a still-tracked repo as an orphan (the #270 failure mode).
 // Startup warmup feeds the result to PurgeRepo.
 func (s *Store) OrphanRepoPrefixes(known []string) []string {
+	return s.OrphanRepoPrefixesContext(context.Background(), known)
+}
+
+// OrphanRepoPrefixesContext binds startup discovery to the daemon lifetime.
+func (s *Store) OrphanRepoPrefixesContext(ctx context.Context, known []string) []string {
 	knownFold := make(map[string]struct{}, len(known))
 	for _, k := range known {
 		if k == "" {
@@ -232,7 +237,10 @@ func (s *Store) OrphanRepoPrefixes(known []string) []string {
 		// and lets the nodes scan ride the partial nodes_by_repo index
 		// (defined WHERE repo_prefix <> ''). A table absent on an older
 		// schema simply contributes nothing.
-		rows, err := s.db.Query(`SELECT DISTINCT repo_prefix FROM ` + table + ` WHERE repo_prefix <> ''`)
+		if ctx.Err() != nil {
+			return out
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT repo_prefix FROM `+table+` WHERE repo_prefix <> ''`)
 		if err != nil {
 			continue
 		}

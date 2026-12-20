@@ -83,8 +83,8 @@ func TestWarmupOrphanPurgeRetainsCancellationAtAdmission(t *testing.T) {
 	require.Zero(t, purger.legacy.Load(), "context-aware maintenance must receive the producer lifetime")
 }
 
-// Hold the real generic purge before its first SQL write. A configured
-// survivor must become queryable while all orphan rows are still present.
+// Hold the final sweep after real bounded chunks have committed. A configured
+// survivor must be queryable while the generic purge is still pending.
 func TestWarmupServesConfiguredRepoWhileOrphanPurgeIsPending(t *testing.T) {
 	f := newWarmupWALRetryFixture(t, "survivor")
 	const orphan = "gone"
@@ -96,12 +96,16 @@ func TestWarmupServesConfiguredRepoWhileOrphanPurgeIsPending(t *testing.T) {
 			FilePath: "gone/main.go", RepoPrefix: orphan,
 		}
 	}
+	// A file sentinel is retained by the base drain and removed only by the
+	// final sweep, so the status check observes positive progress and residue.
+	f.g.AddNode(&graph.Node{ID: "gone/main.go", Name: "main.go", Kind: graph.KindFile, FilePath: "gone/main.go", RepoPrefix: orphan, Language: "go"})
 	f.g.AddBatch(nodes, nil)
 	require.Equal(t, []string{orphan}, f.g.OrphanRepoPrefixes([]string{"survivor"}))
 
 	purger := &admittedOrphanPurge{Store: f.g, entered: make(chan struct{}), release: make(chan struct{})}
 	f.state.graph = purger
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	f.state.orphanTask = newDaemonWarmup(ctx)
 	release := sync.OnceFunc(func() { close(purger.release) })
 	ready := make(chan struct{})
 	markReady := sync.OnceFunc(func() { close(ready) })
@@ -117,6 +121,7 @@ func TestWarmupServesConfiguredRepoWhileOrphanPurgeIsPending(t *testing.T) {
 		cancel()
 		release()
 		<-done
+		f.state.orphanTask.wait()
 	})
 	select {
 	case <-purger.entered:
@@ -129,16 +134,30 @@ func TestWarmupServesConfiguredRepoWhileOrphanPurgeIsPending(t *testing.T) {
 		t.Fatal("configured survivor did not reach readiness before generic orphan purge completed")
 	}
 	require.NotNil(t, f.g.GetNode("survivor/main.go::A"))
-	require.Len(t, f.g.GetRepoNodes(orphan), len(nodes), "orphan must remain pending at the survivor boundary")
+	ctl := &realController{
+		graph: f.g, multiIndexer: f.mi, configManager: f.state.configManager,
+		orphanPurge: f.state.orphanPurge.Load,
+	}
+	status, err := ctl.Status(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, status.OrphanPurge)
+	require.Equal(t, orphan, status.OrphanPurge.Prefix)
+	require.Equal(t, "finalizing", status.OrphanPurge.Phase)
+	require.Positive(t, status.OrphanPurge.NodesRemoved, "status must count committed chunks")
+	require.Len(t, f.g.GetRepoNodes(orphan), 1, "final sweep must still own the file sentinel")
 	release()
 	select {
 	case <-done:
 	case <-ctx.Done():
 		t.Fatal("warmup did not join after releasing the generic purge")
 	}
-	require.Eventually(t, func() bool {
-		return len(f.g.OrphanRepoPrefixes([]string{"survivor"})) == 0
-	}, time.Second, 10*time.Millisecond, "generic orphan residue survived")
+	f.state.orphanTask.wait()
+	status, err = ctl.Status(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, status.OrphanPurge)
+	require.Equal(t, "completed", status.OrphanPurge.Phase)
+	require.Equal(t, len(nodes), status.OrphanPurge.NodesRemoved)
+	require.Empty(t, f.g.OrphanRepoPrefixes([]string{"survivor"}))
 	require.NotNil(t, f.g.GetNode("survivor/main.go::A"))
 }
 
@@ -158,6 +177,7 @@ func TestWarmupOrphanPurgePreservesRetrackedPrefix(t *testing.T) {
 	purger := &admittedOrphanPurge{Store: f.g, entered: make(chan struct{}), release: make(chan struct{})}
 	f.state.graph = purger
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	f.state.orphanTask = newDaemonWarmup(ctx)
 	release := sync.OnceFunc(func() { close(purger.release) })
 	warmup := make(chan struct{})
 	go func() {
@@ -171,6 +191,7 @@ func TestWarmupOrphanPurgePreservesRetrackedPrefix(t *testing.T) {
 		cancel()
 		release()
 		<-warmup
+		f.state.orphanTask.wait()
 	})
 	select {
 	case <-purger.entered:
@@ -178,27 +199,40 @@ func TestWarmupOrphanPurgePreservesRetrackedPrefix(t *testing.T) {
 		t.Fatal("generic orphan purge was never admitted")
 	}
 
-	trackCtx, cancelTrack := context.WithTimeout(ctx, 3*time.Second)
-	_, trackErr := f.mi.TrackRepoCtx(trackCtx, entry)
-	cancelTrack()
-	if trackErr == nil {
-		require.NotNil(t, f.g.GetNode(newID), "successful early re-track did not publish the new row")
-	} else {
-		require.Nil(t, f.g.GetNode(newID), "fenced re-track published a row before completion")
-	}
+	tracked := make(chan error, 1)
+	trackDone := make(chan struct{})
+	go func() {
+		defer close(trackDone)
+		_, err := f.mi.TrackRepoCtx(ctx, entry)
+		tracked <- err
+	}()
+	t.Cleanup(func() {
+		cancel()
+		release()
+		<-trackDone
+	})
+	require.Eventually(t, func() bool {
+		lane, ok := f.mi.RepositoryLane(prefix)
+		return ok && lane.LaneWaiting > 0
+	}, 3*time.Second, 10*time.Millisecond, "real track did not wait for the pending purge lane")
+	require.Nil(t, f.g.GetNode(newID), "waiting track published a row before cleanup")
 	release()
+	select {
+	case err := <-tracked:
+		require.NoError(t, err, "same-prefix track did not succeed after the purge released its lane")
+	case <-ctx.Done():
+		t.Fatal("same-prefix track did not finish")
+	}
+	<-trackDone
 	select {
 	case <-warmup:
 	case <-ctx.Done():
-		t.Fatal("warmup did not join after releasing the generic purge")
+		t.Fatal("old generic purge did not join")
 	}
-	if trackErr != nil {
-		require.Eventually(t, func() bool {
-			return f.g.GetNode(oldID) == nil
-		}, time.Second, 10*time.Millisecond, "generic orphan purge did not finish")
-		_, err := f.mi.TrackRepoCtx(ctx, entry)
-		require.NoError(t, err, "same-prefix track stayed fenced after purge completion")
-	}
+	f.state.orphanTask.wait()
+	purge := f.state.orphanPurge.Load()
+	require.NotNil(t, purge)
+	require.Equal(t, "completed", purge.Phase)
 	require.Nil(t, f.g.GetNode(oldID))
 	require.NotNil(t, f.g.GetNode(newID), "generic purge erased the newly tracked row")
 }

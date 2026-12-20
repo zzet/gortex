@@ -70,6 +70,22 @@ func notifyBaseDrainChunk(prefix, phase string, count int) {
 // or failure mid-drain leaves every surviving consumer reference intact and
 // idempotent for the next retry without dropping parked Go calls.
 func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix string) error {
+	return s.drainUnreferencedBaseRepoRows(ctx, prefix, nil)
+}
+
+// DrainStartupOrphanBaseRowsContext reports the existing bounded base drain's
+// committed chunks. The caller must fence the prefix through the final purge.
+func (s *Store) DrainStartupOrphanBaseRowsContext(ctx context.Context, prefix string, committed func(string, int)) error {
+	return s.drainUnreferencedBaseRepoRows(ctx, prefix, committed)
+}
+
+func (s *Store) drainUnreferencedBaseRepoRows(ctx context.Context, prefix string, committed func(string, int)) error {
+	report := func(phase string, count int) {
+		if committed != nil {
+			committed(phase, count)
+		}
+		notifyBaseDrainChunk(prefix, phase, count)
+	}
 	if prefix == "" || s.viewGen != baseViewGeneration || s.bulkWindowOpen.Load() {
 		return nil
 	}
@@ -93,7 +109,7 @@ func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix
 			return err
 		}
 		if deleted > 0 {
-			notifyBaseDrainChunk(prefix, "outgoing_edges", deleted)
+			report("outgoing_edges", deleted)
 		}
 		if stop {
 			break
@@ -116,7 +132,7 @@ func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix
 			return err
 		}
 		if deleted > 0 {
-			notifyBaseDrainChunk(prefix, "unreferenced_nodes", deleted)
+			report("unreferenced_nodes", deleted)
 		}
 		if stop {
 			break

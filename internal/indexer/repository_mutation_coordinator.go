@@ -976,7 +976,7 @@ func (mi *MultiIndexer) detachRepositoryMutationCoordinator(
 	}
 	expected.mu.Lock()
 	defer expected.mu.Unlock()
-	if expected.bareOwner != nil {
+	if expected.bareOwner != nil || expected.cleanupReservation != nil {
 		return false
 	}
 	delete(mi.repositoryMutations, repoPrefix)
