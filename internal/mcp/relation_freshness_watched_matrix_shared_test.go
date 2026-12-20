@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -84,6 +85,7 @@ type watchedMatrixFixture struct {
 func newWatchedMatrixFixture(t *testing.T, files map[string]string, file string, hold watchedMatrixHold, facade bool) *watchedMatrixFixture {
 	t.Helper()
 	selectedProjectionRegistry(t)
+	t.Setenv("GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT", "30s")
 	t.Setenv("GORTEX_QUERY_LOG", filepath.Join(t.TempDir(), "query-log.jsonl"))
 	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -105,10 +107,12 @@ func newWatchedMatrixFixture(t *testing.T, files map[string]string, file string,
 	f.s = NewServer(query.NewEngine(store), store, idx, nil, logger, nil)
 	t.Cleanup(func() { f.s.DrainBackground(); f.s.queryLog.Close() })
 	f.s.editAckMode = config.EditAckLocal
-	f.watcher, err = indexer.NewWatcher(idx, config.WatchConfig{Enabled: true, DebounceMs: 5}, logger)
+	// A background poller can consume the hold without admitting a watcher generation.
+	f.watcher, err = indexer.NewWatcher(idx, config.WatchConfig{Enabled: false, DebounceMs: 5}, logger)
 	require.NoError(t, err)
 	require.NoError(t, f.watcher.Start([]string{root}))
 	t.Cleanup(func() { f.unblock(); require.NoError(t, f.watcher.Stop()) })
+	require.Empty(t, f.watcher.DegradedReason())
 	f.relations = newRelationGenerationWitness(f.path)
 	f.s.SetWatcher(&sharedReceiptWatcher{Watcher: f.watcher, relations: f.relations})
 
@@ -120,7 +124,7 @@ func newWatchedMatrixFixture(t *testing.T, files map[string]string, file string,
 	} else {
 		f.s.NoteSessionToolPolicy(session, "all", "defer")
 	}
-	ctx, cancel := context.WithTimeout(f.s.WithClientSession(WithSessionID(t.Context(), session), session), 15*time.Second)
+	ctx, cancel := context.WithTimeout(f.s.WithClientSession(WithSessionID(t.Context(), session), session), 2*time.Minute)
 	t.Cleanup(cancel)
 	f.ctx = ctx
 	require.NotNil(t, f.s.MCPServer().HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"watched-matrix","version":"1"}}}`)))
@@ -147,13 +151,47 @@ func (f *watchedMatrixFixture) edit(t *testing.T, id int, args map[string]any) (
 	return sharedReceiptFreshContractPublication(t, editCtx, &sharedReceiptFixture{server: f.s}, offer)
 }
 
+const watchedMatrixHoldTimeout = time.Minute
+
 func (f *watchedMatrixFixture) awaitHold(t *testing.T) {
 	t.Helper()
+	require.NoError(t, f.waitForHold(watchedMatrixHoldTimeout))
+}
+
+func (f *watchedMatrixFixture) waitForHold(timeout time.Duration) error {
+	start := time.Now()
 	select {
 	case <-f.store.entered:
+		return nil
 	case <-f.ctx.Done():
-		t.Fatal("watched publication did not reach its real pause")
+		return fmt.Errorf("waiting for watched publication for %q: %w", f.file, f.ctx.Err())
+	case <-time.After(timeout):
+		return fmt.Errorf("watched publication for %q did not reach its real pause after %s", f.file, time.Since(start))
 	}
+}
+
+func TestWatchedMatrixHoldDeadline(t *testing.T) {
+	f := newWatchedMatrixFixture(t, map[string]string{
+		"caller.go": "package main\nfunc Caller() {}\n",
+	}, "caller.go", holdBeforeEviction, false)
+	deadline, ok := f.ctx.Deadline()
+	require.True(t, ok)
+	require.Greater(t, time.Until(deadline), watchedMatrixHoldTimeout)
+
+	// With no publication, either the hold timer or cancellation must end the wait.
+	require.ErrorContains(t, f.waitForHold(time.Millisecond), f.file)
+	canceled := *f
+	ctx, cancel := context.WithCancel(f.ctx)
+	canceled.ctx = ctx
+	cancel()
+	require.ErrorIs(t, canceled.waitForHold(time.Second), context.Canceled)
+
+	// A subsequent native write must reach the hold with an admitted generation.
+	f.store.armed.Store(true)
+	require.NoError(t, os.WriteFile(f.path, []byte("package main\nfunc Changed() {}\n"), 0o600))
+	f.awaitHold(t)
+	require.NotZero(t, f.watcher.TierState(f.path).Generation)
+	f.release(t, nil)
 }
 
 // release lets the held publication finish and waits for its receipt.
