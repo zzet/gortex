@@ -1918,7 +1918,10 @@ func (s *Server) validateFacadeRequestFields(spec facadeOperationSpec, input map
 				_, declared := searchFields[field]
 				_, shaping := toolArgShapingKeys[field]
 				_, freshness := requestFreshnessArgKeys[field]
-				if !declared && !shaping && !freshness {
+				// Clients can reuse an output envelope across operations that
+				// implement different subsets of the presentation hints.
+				presentation := containerName == "output" && facadeFallbackPublicPath(spec, field).container == "output"
+				if !declared && !shaping && !freshness && !presentation {
 					return NewStructuredErrorResult(StructuredError{
 						ErrorCode: ErrCodeInvalidArgument,
 						Message:   fmt.Sprintf(`unknown field %q for search.%s; see capabilities(domain:"search",operation:%q,detail:"schema")`, path, spec.Operation, spec.Operation),

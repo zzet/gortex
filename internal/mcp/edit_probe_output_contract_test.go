@@ -253,9 +253,9 @@ func TestEditProbeTOONSignatureFollowingCallerWireWitness(t *testing.T) {
 
 // Pin the actual compact text an edit probe may request. Compact is one line
 // per symbol with no node IDs, edge rows, signatures or freshness fields, so it
-// can prove only presence, and only where the operation offers it. The harness
-// keeps the other requests JSON: search.text rejects output.compact, while
-// the read probes below and the edit ACK ignore it.
+// can prove only presence, and only where the operation offers it. The other
+// probe operations and the edit ACK ignore output.compact and answer JSON,
+// which is pinned too: the harness keeps those requests JSON.
 func TestEditProbeActualCompactTextContracts(t *testing.T) {
 	original := "package main\n\nfunc Example() int { return 1 }\nfunc Caller() int { return Example() }\n"
 	s, _ := setupMoveInlineRepo(t, map[string]string{"main.go": original})
@@ -315,18 +315,16 @@ func TestEditProbeActualCompactTextContracts(t *testing.T) {
 	rows, edges = lines(callEditOperationFrame(t, s, ctx, "trace", map[string]any{"operation": "call_chain", "target": map[string]any{"symbol": "main.go::Added"}, "options": map[string]any{"depth": 1, "limit": 1000}, "output": compact}))
 	require.Contains(t, rows, callee)
 	require.NotEmpty(t, edges)
-	text := callEditOperationFrame(t, s, ctx, "search", map[string]any{"operation": "text", "query": "Added", "output": plain})
-	require.False(t, text.IsError, "%s", first(text))
-	var body map[string]any
-	require.NoError(t, json.Unmarshal([]byte(first(text)), &body))
-	require.NotEmpty(t, body["matches"])
 
-	refused := callEditOperationFrame(t, s, ctx, "search", map[string]any{"operation": "text", "query": "Added", "output": compact})
-	require.True(t, refused.IsError, "%s", first(refused))
-	var problem StructuredError
-	require.NoError(t, json.Unmarshal([]byte(first(refused)), &problem))
-	require.Equal(t, ErrCodeInvalidArgument, problem.ErrorCode)
-	require.Equal(t, "output.compact", problem.Data["field"])
+	// Presentation hints from other operations must not turn a text
+	// search into an error or suppress its JSON matches.
+	for _, output := range []map[string]any{compact, {"format": "json", "summary_only": true}} {
+		text := callEditOperationFrame(t, s, ctx, "search", map[string]any{"operation": "text", "query": "Added", "output": output})
+		require.False(t, text.IsError, "%s", first(text))
+		var body map[string]any
+		require.NoError(t, json.Unmarshal([]byte(first(text)), &body))
+		require.NotEmpty(t, body["matches"], "output: %v", output)
+	}
 
 	// Read operations without a compact producer, and the edit ACK.
 	outcome := func(result *mcpgo.CallToolResult) string {
