@@ -87,7 +87,7 @@ func TestStartupOrphanWaiterReplaysConfiguredSeedAfterRestart(t *testing.T) {
 		_, err = f.mi.TrackRepoCtx(ctx, entry)
 		require.NoError(t, err)
 	}()
-	f.assertRegistered(entry.Name, root, store_sqlite.IntentSourceConfig)
+	f.assertRegistered(entry.Name, root, TrackSourceConfig)
 	release, err = f.lc.PrepareStartupOrphanWaiter(ctx, entry)
 	require.NoError(t, err)
 	require.Nil(t, release)

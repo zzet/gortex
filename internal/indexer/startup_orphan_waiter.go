@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	"github.com/zzet/gortex/internal/config"
-	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
@@ -59,7 +58,7 @@ func (l *CheckoutLifecycle) PrepareStartupOrphanWaiter(ctx context.Context, entr
 			if err := l.repairLegacyConfiguredBinding(ctx, fresh); err != nil {
 				return err
 			}
-			if _, err := l.recordCheckout(ctx, prefix, root, store_sqlite.IntentSourceConfig, true); err != nil {
+			if _, err := l.recordCheckout(ctx, prefix, root, TrackSourceConfig, true); err != nil {
 				return err
 			}
 			l.startupOrphanWaiters.CompareAndDelete(key, expected)
