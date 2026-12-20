@@ -68,9 +68,9 @@ func (s *Server) analysisMembershipsForNodes(ctx context.Context, nodeIDs []stri
 			}
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
+	// Every batch was read: rows that arrived before a cancel or a deadline
+	// are complete, so they are returned and the caller decides whether its
+	// own caller is still waiting for them.
 	// Do not return rows from a generation invalidated during the query.
 	_, current, ok := s.activeAnalysisQuery()
 	if !ok || current.GenerationID != header.GenerationID {
@@ -255,6 +255,14 @@ func diffImpactWithinBudget(walkCtx context.Context, reader graph.Reader, ids []
 	return imp, issues
 }
 
+// Enrichment states of a diff impact answer: the community and process
+// labels its affected symbols carry.
+const (
+	enrichmentComplete    = "complete"
+	enrichmentPartial     = "partial"
+	enrichmentUnavailable = "unavailable"
+)
+
 // Keep the legacy traversal's three-second cap, derived from the request
 // deadline minus a serialization reserve.
 func diffImpactContext(ctx context.Context, reader graph.Reader, ids []string, communities *analysis.CommunityResult, processes *analysis.ProcessResult) *analysis.ImpactResult {
@@ -263,12 +271,55 @@ func diffImpactContext(ctx context.Context, reader graph.Reader, ids []string, c
 	return analysis.AnalyzeImpactContext(walkCtx, reader, ids, communities, processes)
 }
 
-func (s *Server) analyzeDiffImpact(ctx context.Context, symbolIDs []string) (*analysis.ImpactResult, error) {
-	result := diffImpactContext(ctx, s.readerFor(ctx), symbolIDs, nil, nil)
+// diffEnrichment is how much of the membership enrichment an answer carries.
+// cut is set when the membership phase ran out of budget (or the request's
+// deadline passed) before it finished, which makes the answer partial; labels
+// that are missing because no analysis exists, or because the store could not
+// read them, do not.
+type diffEnrichment struct {
+	state string
+	cut   bool
+}
+
+// analyzeDiffImpactBudget walks the impact of symbolIDs and enriches it with
+// community and process memberships, each phase bounded by budget (nil: a
+// budget derived from ctx). A phase that runs out returns what it has: impact
+// as a truncated lower bound, memberships as no enrichment. Only a caller's
+// cancel turns into an error; a result that finished is returned even when
+// the deadline passed after it did.
+func (s *Server) analyzeDiffImpactBudget(ctx context.Context, budget *detectBudget, symbolIDs []string) (*analysis.ImpactResult, diffEnrichment, error) {
+	if budget == nil {
+		budget = newDetectBudget(ctx)
+	}
+	impactCtx, cancelImpact := budget.phaseContext(ctx, detectImpactCap, detectImpactShare)
+	started := time.Now()
+	result := detectImpactFn(impactCtx, s.readerFor(ctx), symbolIDs, nil, nil)
+	if softExpired(impactCtx, ctx) {
+		budget.hit(detectPhaseImpact)
+	}
+	cancelImpact()
+	budget.record(detectPhaseImpact, started)
+	if callerCancelled(ctx) {
+		return nil, diffEnrichment{}, ctx.Err()
+	}
+
 	ids := impactMembershipIDs(symbolIDs, result)
-	communities, processes, err := s.analysisMembershipsForNodes(ctx, ids)
+	membershipCtx, cancelMemberships := budget.phaseContext(ctx, 0, detectMembershipShare)
+	started = time.Now()
+	communities, processes, err := s.analysisMembershipsForNodes(membershipCtx, ids)
+	membershipsExpired := softExpired(membershipCtx, ctx)
+	cancelMemberships()
+	budget.record(detectPhaseMemberships, started)
+	var enrichment diffEnrichment
 	if err != nil {
-		return nil, err
+		if callerCancelled(ctx) {
+			return nil, diffEnrichment{}, err
+		}
+		communities, processes = nil, nil
+		enrichment.cut = true
+		if membershipsExpired {
+			budget.hit(detectPhaseMemberships)
+		}
 	}
 	commSet, procSet := make(map[string]bool), make(map[string]bool)
 	for _, id := range ids {
@@ -291,5 +342,21 @@ func (s *Server) analyzeDiffImpact(ctx context.Context, symbolIDs []string) (*an
 	}
 	sort.Strings(result.AffectedCommunities)
 	sort.Strings(result.AffectedProcesses)
-	return result, ctx.Err()
+	switch {
+	case communities != nil && processes != nil:
+		enrichment.state = enrichmentComplete
+	case communities != nil || processes != nil:
+		enrichment.state = enrichmentPartial
+	default:
+		enrichment.state = enrichmentUnavailable
+	}
+	if callerCancelled(ctx) {
+		return nil, enrichment, ctx.Err()
+	}
+	return result, enrichment, nil
+}
+
+func (s *Server) analyzeDiffImpact(ctx context.Context, symbolIDs []string) (*analysis.ImpactResult, error) {
+	result, _, err := s.analyzeDiffImpactBudget(ctx, nil, symbolIDs)
+	return result, err
 }
