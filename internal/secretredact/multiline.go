@@ -77,7 +77,7 @@ func redactQuotedConfig(body string, dotenv bool) (string, int) {
 		}
 
 		quote := body[i]
-		if quote != '\'' && quote != '"' && !(dotenv && quote == '`') {
+		if quote != '\'' && quote != '"' && (!dotenv || quote != '`') {
 			i++
 			continue
 		}
