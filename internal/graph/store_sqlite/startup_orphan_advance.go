@@ -12,11 +12,14 @@ import (
 )
 
 // AdvanceStartupOrphan resumes a durably claimed prefix. The regular final
-// transaction stays capped. If larger residue is found, remove sidecars in
-// bounded turns before retrying the capped existing all-view final sweep.
+// transaction stays capped. If larger residue is found, remove graph rows and
+// sidecars in bounded turns before retrying the capped existing all-view final sweep.
 func (s *Store) AdvanceStartupOrphan(ctx context.Context, prefix string, committed func(string, int)) error {
 	if _, ok := s.repoWorkGet(prefix, graph.RepoWorkStartupOrphan); !ok {
 		return fmt.Errorf("store_sqlite: no startup orphan claim for %q", prefix)
+	}
+	if err := s.advanceStartupOrphanGraph(ctx, prefix, committed); err != nil {
+		return err
 	}
 	err := s.PurgeStartupOrphanContext(ctx, prefix)
 	if !errors.Is(err, ErrStartupOrphanResidueLarge) {

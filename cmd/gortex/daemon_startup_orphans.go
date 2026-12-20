@@ -88,9 +88,9 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 				finish := startWarmupStep(logger, "orphan_prefix_purge", zap.String("repo", prefix))
 				committed := func(phase string, count int) {
 					switch phase {
-					case "outgoing_edges":
+					case "outgoing_edges", "incident_edges":
 						row.EdgesRemoved += count
-					case "unreferenced_nodes":
+					case "unreferenced_nodes", "residual_nodes":
 						row.NodesRemoved += count
 					case "sidecars":
 						row.SidecarsRemoved += count
@@ -102,7 +102,7 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 				if err == nil {
 					publish("finalizing")
 					err = store.PurgeStartupOrphanContext(ctx, prefix)
-					if errors.Is(err, store_sqlite.ErrStartupOrphanResidueLarge) {
+					if errors.Is(err, store_sqlite.ErrStartupOrphanDeferred) {
 						err = work.AdvanceStartupOrphan(ctx, prefix, committed)
 					}
 				}
@@ -117,7 +117,7 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 			})
 			switch {
 			case errors.Is(err, store_sqlite.ErrStartupOrphanResidueLarge):
-				// Remaining graph or FTS work needs its own bounded walker.
+				// Retain the claim when the final population still exceeds its cap.
 				publish("deferred")
 				logger.Warn("daemon: startup orphan has oversized residual work", zap.String("prefix", prefix), zap.Error(err))
 			case errors.Is(err, store_sqlite.ErrStartupOrphanDeferred):
