@@ -308,6 +308,36 @@ func (j *contractCoreInputJournal) hasBegun(path string) bool {
 	return begun
 }
 
+// A negative lookup over the whole chunk proves every producer has no
+// consumers in this view. A hit cannot be attributed from the returned rows:
+// staged receipts can retain earlier memberships. On hits, lookup errors or
+// oversized frontiers keep the individual queries and their exact debt.
+func (j *contractCoreInputJournal) noBoundaryDependents(changes []contractCoreInputChange) bool {
+	if len(changes) < 2 {
+		return false
+	}
+	producers, count := 0, 0
+	for i := range changes {
+		if n := len(changes[i].Delta.ChangedProducedKeys); n > 0 {
+			producers++
+			count += n
+			if count > contractCoreReceiptKeyLimit {
+				return false
+			}
+		}
+	}
+	if producers < 2 {
+		return false
+	}
+	keys := make([]string, 1, count+1)
+	keys[0] = contractOverflowLookupKey
+	for i := range changes {
+		keys = append(keys, changes[i].Delta.ChangedProducedKeys...)
+	}
+	deps, err := j.backend.BoundaryDependents(j.ctx, keys)
+	return err == nil && len(deps) == 0
+}
+
 // begin prepares exact pending work for the new chunks before applying any core
 // writes, including a later accepted reparse of an already-staged file.
 // Dependency failures are conservative async debt. A failed pending
@@ -319,13 +349,24 @@ func (j *contractCoreInputJournal) begin(paths []string) error {
 	if err := j.ctx.Err(); err != nil {
 		return err
 	}
-	var pending []contractCoreInputChange
-	for _, path := range appendUniqueSorted(nil, paths...) {
+	paths = appendUniqueSorted(nil, paths...)
+	if len(paths) == 0 {
+		return nil
+	}
+	pending := make([]contractCoreInputChange, 0, len(paths))
+	for _, path := range paths {
 		change, ok := j.changes[path]
 		if !ok {
 			return fmt.Errorf("contract core inputs: missing accepted boundary input for %s", path)
 		}
-		if len(change.Delta.ChangedProducedKeys) > 0 {
+		pending = append(pending, change)
+	}
+	if !j.noBoundaryDependents(pending) {
+		for i := range pending {
+			change := &pending[i]
+			if len(change.Delta.ChangedProducedKeys) == 0 {
+				continue
+			}
 			// A bounded opaque receipt cannot list its real memberships. Include
 			// its indexed uncertainty sentinel without scanning any registry.
 			keys := appendUniqueSorted([]string{contractOverflowLookupKey}, change.Delta.ChangedProducedKeys...)
@@ -340,10 +381,9 @@ func (j *contractCoreInputJournal) begin(paths []string) error {
 				change.Dependents = append(change.Dependents, dependents...)
 			}
 		}
-		pending = append(pending, change)
 	}
-	if len(pending) == 0 {
-		return nil
+	if err := j.ctx.Err(); err != nil {
+		return err
 	}
 	if err := j.backend.BeginBoundaryMutation(j.ctx, pending); err != nil {
 		if ctxErr := j.ctx.Err(); ctxErr != nil {
