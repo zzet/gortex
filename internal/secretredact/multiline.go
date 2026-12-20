@@ -151,12 +151,13 @@ func configQuoteEnd(body string, start int, delim string, dotenv bool) (end, nex
 func redactHCLHeredocs(body string) (string, int) {
 	lines := strings.Split(body, "\n")
 	hits := 0
+	inBlockComment := false
 	for i := 0; i < len(lines); i++ {
-		line := strings.TrimSpace(lines[i])
-		if !strings.Contains(line, "<<") || strings.HasPrefix(line, "//") || strings.HasPrefix(line, "#") {
+		code := hclLineCode(lines[i], &inBlockComment)
+		if !strings.Contains(code, "<<") {
 			continue
 		}
-		match := hclHeredoc.FindStringSubmatch(line)
+		match := hclHeredoc.FindStringSubmatch(code)
 		if match == nil {
 			continue
 		}
@@ -188,4 +189,44 @@ func redactHCLHeredocs(body string) (string, int) {
 		return body, 0
 	}
 	return strings.Join(lines, "\n"), hits
+}
+
+// hclLineCode removes comments from the recognition input only. Heredoc
+// bodies bypass this scanner, since their comment markers are literal text.
+func hclLineCode(line string, inBlock *bool) string {
+	if !*inBlock && !strings.ContainsAny(line, "#/") {
+		return line
+	}
+	var code strings.Builder
+	start := 0
+	for i := 0; i < len(line); {
+		if *inBlock {
+			end := strings.Index(line[i:], "*/")
+			if end < 0 {
+				return code.String()
+			}
+			i += end + 2
+			start = i
+			*inBlock = false
+			continue
+		}
+		switch {
+		case line[i] == '"':
+			_, i = configQuoteEnd(line, i+1, `"`, false)
+		case strings.HasPrefix(line[i:], "/*"):
+			code.WriteString(line[start:i])
+			code.WriteByte(' ')
+			*inBlock = true
+			i += 2
+		case line[i] == '#' || strings.HasPrefix(line[i:], "//"):
+			code.WriteString(line[start:i])
+			return code.String()
+		default:
+			i++
+		}
+	}
+	if !*inBlock {
+		code.WriteString(line[start:])
+	}
+	return code.String()
 }

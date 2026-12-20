@@ -37,11 +37,40 @@ func TestConfigLeafMultilineCredentialSyntax(t *testing.T) {
 func TestConfigLeafKeepsBenignMultilineValues(t *testing.T) {
 	for path, in := range map[string]string{
 		"config.toml": "notes = '''\nordinary text\n'''\n# api_token = '''\nPORT=8080\n",
-		"config.tf":   "notes = <<VALUE\nordinary text\nVALUE\n// api_token = <<VALUE\nPORT=8080\n",
+		"config.tf":   "notes = <<VALUE\nordinary text\nVALUE\n// notes = <<VALUE\nPORT=8080\n",
 		".env":        "NOTES=\"ordinary\ntext\"\nPORT=8080\n",
 	} {
 		if out, hits := ConfigLeaf(path, in); out != in || hits != 0 {
 			t.Errorf("%s: benign text changed: %q", path, out)
 		}
+	}
+}
+
+func TestConfigLeafHCLHeredocsIgnoreBlockComments(t *testing.T) {
+	const input = `/* header
+api_token = <<NEVER
+*/
+region = "fixture-before"
+note = "/* literal comment marker"
+api_token = <<VALUE
+first inert value
+/* literal heredoc text
+VALUE
+region_after = "fixture-after"
+`
+	const want = `/* header
+api_token = <<NEVER
+*/
+region = "fixture-before"
+note = "/* literal comment marker"
+api_token = <<VALUE
+` + Placeholder + `
+
+VALUE
+region_after = "fixture-after"
+`
+	got, hits := redactHCLHeredocs(input)
+	if got != want || hits != 1 {
+		t.Errorf("got %d redactions and %q, want one and %q", hits, got, want)
 	}
 }

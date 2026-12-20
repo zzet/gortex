@@ -1848,3 +1848,24 @@ func TestReadFileMultilineCredentialConfig(t *testing.T) {
 		require.NotContains(t, fmt.Sprint(result.Content), marker)
 	})
 }
+
+func TestReadFileHCLMultilineCredentialOutsideBlockComment(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	const marker = "inert fixture value B71"
+	const raw = "/* fixture-comment\napi_token = <<NEVER\n*/\nregion = \"fixture-before\"\n" +
+		"api_token = <<VALUE\n" + marker + "\nVALUE\nregion_after = \"fixture-after\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "fixture.tf"), []byte(raw), 0o600))
+	full := extractTextResult(t, callTool(t, srv, "read_file", map[string]any{"path": "fixture.tf"}))
+	require.Equal(t, true, full["secrets_redacted"])
+	require.NotContains(t, full["content"], marker)
+	require.Contains(t, full["content"], "fixture-comment")
+	require.Contains(t, full["content"], "fixture-before")
+	require.Contains(t, full["content"], "fixture-after")
+
+	window := extractTextResult(t, callTool(t, srv, "read_file", map[string]any{
+		"path": "fixture.tf", "offset": 6, "limit": 3,
+	}))
+	require.Equal(t, true, window["secrets_redacted"])
+	require.NotContains(t, window["content"], marker)
+	require.Contains(t, window["content"], "fixture-after")
+}
