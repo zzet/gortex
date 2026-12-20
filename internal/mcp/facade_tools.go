@@ -1423,6 +1423,11 @@ func decorateFacadeResultIdentity(result *mcpgo.CallToolResult, spec facadeOpera
 }
 
 func (s *Server) resolveFacadeSymbolShorthand(ctx context.Context, id string) (string, []string) {
+	if view := requestViewFromContext(ctx); view != nil && view.linkedSymbolSource != nil && view.linkedSymbolSource.node != nil {
+		if id == view.linkedSymbolSource.requestedID || id == view.linkedSymbolSource.node.ID {
+			return view.linkedSymbolSource.node.ID, nil
+		}
+	}
 	resolved := s.resolveSymbolID(ctx, id)
 	reader := s.readerFor(ctx)
 	if reader == nil || reader.GetNode(resolved) != nil || strings.Contains(id, "::") {
