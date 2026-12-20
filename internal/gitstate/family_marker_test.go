@@ -141,6 +141,50 @@ func TestResolveFamilyDirsFromMarkerAgreesWithGitOrFallsBack(t *testing.T) {
 	})
 }
 
+func TestFamilyMarkerNumberedConfig(t *testing.T) {
+	root := tempRoot(t)
+	primary := initRepo(t, filepath.Join(root, "primary"))
+	wt := addWorktree(t, primary, filepath.Join(root, "wt"), "--detach")
+	marker, err := ResolveFamilyMarker(t.Context(), wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit := git(t, wt, "rev-parse", "HEAD")
+	t.Setenv("GIT_CONFIG_KEY_0", "maintenance.auto")
+	t.Setenv("GIT_CONFIG_VALUE_0", "false")
+	for _, tc := range []struct {
+		name, count, key, value string
+		safe                    bool
+	}{
+		{"none", "0", "include.path", "elsewhere", true},
+		{"maintenance", "2", "gc.auto", "0", true},
+		{"redirect", "2", "core.worktree", primary, false},
+		{"include", "2", "include.path", "elsewhere", false},
+		{"conditional include", "2", "includeIf.gitdir:**.path", "elsewhere", false},
+		{"replacement", "2", "core.useReplaceRefs", "false", false},
+		{"unknown", "2", "gc.other", "0", false},
+		{"empty count", "", "gc.auto", "0", false},
+		{"negative count", "-1", "gc.auto", "0", false},
+		{"bad count", "2x", "gc.auto", "0", false},
+		{"missing key", "2", "", "0", false},
+		{"missing value", "2", "gc.auto", "", false},
+		{"bad boolean", "2", "maintenance.auto", "maybe", false},
+		{"bad integer", "2", "gc.auto", "0x", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GIT_CONFIG_COUNT", tc.count)
+			t.Setenv("GIT_CONFIG_KEY_1", tc.key)
+			t.Setenv("GIT_CONFIG_VALUE_1", tc.value)
+			if got, ok := ResolveFamilyDirsFromMarker(wt); ok != (tc.safe && markerResolutionSupported) || ok && got != marker {
+				t.Fatalf("marker = %+v, ok = %v, safe = %v", got, ok, tc.safe)
+			}
+			if got := marker.ConfirmsPinnedHead("", commit); got != tc.safe {
+				t.Fatalf("confirmed cached HEAD = %v, want %v", got, tc.safe)
+			}
+		})
+	}
+}
+
 // ResolveFamilyMarker falls back to one Git process whenever the marker
 // declines, and returns the same answer Git gives.
 func TestResolveFamilyMarkerFallsBackToOneGitCall(t *testing.T) {

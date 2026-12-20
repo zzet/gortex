@@ -80,13 +80,8 @@ func (s *DirtySampler) routeHeadMatches(last DirtySnapshot) bool {
 // commit. It is not a HEAD proof: callers must also confirm the pinned ref
 // and either scan packed-refs or hold its unchanged, previously checked stamp.
 func (m FamilyMarker) HeadPinAllowed() bool {
-	if m.GitDir == "" || m.CommonDir == "" {
+	if m.GitDir == "" || m.CommonDir == "" || !markerEnvSafe() {
 		return false
-	}
-	for _, key := range discoveryEnv {
-		if _, set := os.LookupEnv(key); set {
-			return false
-		}
 	}
 	if _, set := os.LookupEnv("GIT_REPLACE_REF_BASE"); set {
 		return false

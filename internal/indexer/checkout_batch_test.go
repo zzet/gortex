@@ -826,6 +826,40 @@ func TestCheckoutPhysicalBatchRejectsReplacedHeadTree(t *testing.T) {
 	}
 }
 
+func TestCheckoutPhysicalBatchMaintenanceOverridesKeepFencesGitFree(t *testing.T) {
+	t.Setenv("GIT_DEFAULT_REF_FORMAT", "files")
+	t.Setenv("GIT_CONFIG_COUNT", "2")
+	t.Setenv("GIT_CONFIG_KEY_0", "maintenance.auto")
+	t.Setenv("GIT_CONFIG_VALUE_0", "false")
+	t.Setenv("GIT_CONFIG_KEY_1", "gc.auto")
+	t.Setenv("GIT_CONFIG_VALUE_1", "0")
+	f, _, l := newCheckoutMutationFixture(t)
+	m, _ := beginTestPhysicalBatch(t, f, l)
+	// Initial discovery and HEAD sampling differ by platform. Once pinned,
+	// neither the stamped nor the by-value path should fork Git per rename.
+	var spawns atomic.Int64
+	ctx := gitcmd.WithSpawnCounter(t.Context(), &spawns)
+	if err := m.Prepare(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for range 10 {
+		if err := m.ValidatePhysicalBatch(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := spawns.Load(); n != 0 {
+		t.Fatalf("unchanged lease spawned Git %d times", n)
+	}
+	// A later override invalidates the shortcut even with unchanged refs.
+	t.Setenv("GIT_CONFIG_KEY_1", "core.useReplaceRefs")
+	if err := m.ValidatePhysicalBatch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if spawns.Load() == 0 {
+		t.Fatal("reused a pinned HEAD after replacement configuration changed")
+	}
+}
+
 func TestCheckoutPhysicalBatchRefreshesHeadEvidence(t *testing.T) {
 	t.Setenv("GIT_DEFAULT_REF_FORMAT", "files")
 	f, _, l := newCheckoutMutationFixture(t)

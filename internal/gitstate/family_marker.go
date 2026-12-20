@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/zzet/gortex/internal/gitcmd"
@@ -34,7 +35,47 @@ type FamilyMarker struct {
 // doing so. When any is set the marker files alone cannot predict Git.
 var discoveryEnv = [...]string{
 	"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES",
-	"GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+	"GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_CONFIG_PARAMETERS",
+}
+
+// markerEnvSafe is checked at discovery and again before reusing a pinned
+// HEAD. Numbered Git overrides can redirect discovery or alter the tree a
+// commit names. Allow only known maintenance settings with plain values;
+// leave all other keys, missing entries and ambiguous syntax to Git.
+func markerEnvSafe() bool {
+	for _, key := range discoveryEnv {
+		if _, set := os.LookupEnv(key); set {
+			return false
+		}
+	}
+	raw, set := os.LookupEnv("GIT_CONFIG_COUNT")
+	if !set {
+		return true
+	}
+	// Bound the scan at each lease fence. Git handles larger lists.
+	count, err := strconv.ParseUint(raw, 10, 8)
+	if err != nil {
+		return false
+	}
+	for i := range count {
+		suffix := strconv.FormatUint(i, 10)
+		value := os.Getenv("GIT_CONFIG_VALUE_" + suffix)
+		switch os.Getenv("GIT_CONFIG_KEY_" + suffix) {
+		case "maintenance.auto":
+			switch value {
+			case "true", "false", "on", "off", "yes", "no", "1", "0":
+			default:
+				return false
+			}
+		case "gc.auto":
+			if _, err := strconv.ParseInt(value, 10, 32); err != nil {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // maxMarkerConfigBytes bounds a config file the marker resolver will scan.
@@ -51,13 +92,8 @@ const maxMarkerConfigBytes = 1 << 20
 // owned by another user, an oversized marker, and always on Windows, whose
 // path spellings (drive letters, short names) only Git can settle.
 func ResolveFamilyDirsFromMarker(dir string) (FamilyMarker, bool) {
-	if !markerResolutionSupported {
+	if !markerResolutionSupported || !markerEnvSafe() {
 		return FamilyMarker{}, false
-	}
-	for _, key := range discoveryEnv {
-		if _, set := os.LookupEnv(key); set {
-			return FamilyMarker{}, false
-		}
 	}
 	root, ok := checkoutMarkerRoot(dir)
 	if !ok {
