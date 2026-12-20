@@ -1,0 +1,191 @@
+package secretredact
+
+import (
+	"bytes"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+// Multiline redaction is limited to config leaves. Keep their newline count
+// so a window or another line-based read can use the original coordinates.
+func redactMultiline(base, body string) (string, int) {
+	switch {
+	case isDotenv(base):
+		return redactQuotedConfig(body, true)
+	case filepath.Ext(base) == ".toml":
+		return redactQuotedConfig(body, false)
+	case isHCLConfig(base):
+		return redactHCLHeredocs(body)
+	default:
+		return body, 0
+	}
+}
+
+func isDotenv(base string) bool {
+	return base == ".env" || base == ".envrc" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env")
+}
+
+func isHCLConfig(base string) bool {
+	switch filepath.Ext(base) {
+	case ".tf", ".tofu", ".tfvars", ".hcl":
+		return true
+	default:
+		return false
+	}
+}
+
+// MayContainMultilineConfig reports when clipping a config can remove
+// the delimiters needed to classify its credential values.
+func MayContainMultilineConfig(path string, body []byte) bool {
+	base := strings.ToLower(filepath.Base(filepath.ToSlash(path)))
+	switch {
+	case isDotenv(base):
+		return bytes.ContainsAny(body, "\"'`")
+	case filepath.Ext(base) == ".toml":
+		return bytes.Contains(body, []byte(`"""`)) || bytes.Contains(body, []byte("'''"))
+	case isHCLConfig(base):
+		return bytes.Contains(body, []byte("<<"))
+	default:
+		return false
+	}
+}
+
+var (
+	tomlAssignment = regexp.MustCompile(`([A-Za-z0-9_.-]+|"[^"\n]+"|'[^'\n]+')[ \t]*=[ \t]*$`)
+	envAssignment  = regexp.MustCompile(`^[ \t]*(?:export[ \t]+)?([A-Za-z0-9_.-]+)[ \t]*=[ \t]*$`)
+	hclHeredoc     = regexp.MustCompile(`(?:^|[,{])[ \t]*([A-Za-z0-9_.-]+|"[^"\n]+")[ \t]*[=:][ \t]*(?:[A-Za-z0-9_]+\([ \t]*)*<<(-?)([A-Za-z_][A-Za-z0-9_-]*)[ \t\r]*$`)
+)
+
+func redactQuotedConfig(body string, dotenv bool) (string, int) {
+	var out strings.Builder
+	lineStart, copied, hits := 0, 0, 0
+	for i := 0; i < len(body); {
+		switch body[i] {
+		case '\n':
+			i++
+			lineStart = i
+			continue
+		case '#':
+			next := strings.IndexByte(body[i:], '\n')
+			if next < 0 {
+				i = len(body)
+			} else {
+				i += next
+			}
+			continue
+		}
+
+		quote := body[i]
+		if quote != '\'' && quote != '"' && !(dotenv && quote == '`') {
+			i++
+			continue
+		}
+		assignment := tomlAssignment
+		if dotenv {
+			assignment = envAssignment
+		}
+		var key []string
+		prefix := strings.TrimRight(body[lineStart:i], " \t")
+		if strings.HasSuffix(prefix, "=") {
+			key = assignment.FindStringSubmatch(prefix)
+		}
+		if dotenv && key == nil {
+			i++
+			continue
+		}
+		delim := body[i : i+1]
+		if !dotenv && strings.HasPrefix(body[i:], strings.Repeat(delim, 3)) {
+			delim = strings.Repeat(delim, 3)
+		}
+		start := i + len(delim)
+		end, next := configQuoteEnd(body, start, delim, dotenv)
+		value := body[start:end]
+		if (dotenv || len(delim) == 3) && len(key) == 2 &&
+			KeyIsCredential(strings.ReplaceAll(strings.Trim(key[1], "\"'"), " ", "_")) &&
+			(!dotenv || strings.Contains(value, "\n")) && strings.TrimSpace(value) != "" {
+			out.WriteString(body[copied:start])
+			out.WriteString(Placeholder)
+			for line := range strings.SplitAfterSeq(value, "\n") {
+				if strings.HasSuffix(line, "\r\n") {
+					out.WriteString("\r\n")
+				} else if strings.HasSuffix(line, "\n") {
+					out.WriteByte('\n')
+				}
+			}
+			copied = end
+			hits++
+		}
+		if last := strings.LastIndexByte(body[i:next], '\n'); last >= 0 {
+			lineStart = i + last + 1
+		}
+		i = next
+	}
+	if hits == 0 {
+		return body, 0
+	}
+	out.WriteString(body[copied:])
+	return out.String(), hits
+}
+
+func configQuoteEnd(body string, start int, delim string, dotenv bool) (end, next int) {
+	for i := start; i < len(body); i++ {
+		switch {
+		case body[i] == '\n' && !dotenv && len(delim) == 1:
+			return i, i
+		case body[i] == '\\' && (dotenv || delim[0] == '"'):
+			i++
+		case strings.HasPrefix(body[i:], delim):
+			end, next = i, i+len(delim)
+			// TOML allows one or two value quotes before the delimiter.
+			for len(delim) == 3 && next < len(body) && body[next] == delim[0] && next < i+5 {
+				end++
+				next++
+			}
+			return end, next
+		}
+	}
+	return len(body), len(body)
+}
+
+func redactHCLHeredocs(body string) (string, int) {
+	lines := strings.Split(body, "\n")
+	hits := 0
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimSpace(lines[i])
+		if !strings.Contains(line, "<<") || strings.HasPrefix(line, "//") || strings.HasPrefix(line, "#") {
+			continue
+		}
+		match := hclHeredoc.FindStringSubmatch(line)
+		if match == nil {
+			continue
+		}
+		start, end := i+1, i+1
+		for end < len(lines) {
+			line := strings.TrimRight(lines[end], " \t\r")
+			if match[2] == "-" {
+				line = strings.TrimLeft(line, " \t")
+			}
+			if line == match[3] {
+				break
+			}
+			end++
+		}
+		if KeyIsCredential(strings.Trim(match[1], "\"")) && end > start {
+			for j := start; j < end; j++ {
+				if strings.HasSuffix(lines[j], "\r") {
+					lines[j] = "\r"
+				} else {
+					lines[j] = ""
+				}
+			}
+			lines[start] = Placeholder + lines[start]
+			hits++
+		}
+		i = end
+	}
+	if hits == 0 {
+		return body, 0
+	}
+	return strings.Join(lines, "\n"), hits
+}

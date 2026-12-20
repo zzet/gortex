@@ -1808,3 +1808,43 @@ func TestReadFileTextMode_MaxCharsCutInsideLastLineMarksPartial(t *testing.T) {
 	require.Contains(t, hdr, "warning: [content_truncated]")
 	require.Equal(t, "line1\nline2\nline3_", body)
 }
+
+func TestReadFileMultilineCredentialConfig(t *testing.T) {
+	const marker = "inert fixture value B71"
+	for _, tc := range []struct {
+		path, opener, closer string
+	}{
+		{"fixture.toml", "api_token = '''", "'''"},
+		{"fixture.tf", "api_token = <<VALUE", "VALUE"},
+		{".env", "API_TOKEN=\"", "\""},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			srv, dir := setupTestServer(t)
+			raw := tc.opener + "\nfirst value\n" + marker + "\n" + tc.closer + "\nPORT=8080\n"
+			require.NoError(t, os.WriteFile(filepath.Join(dir, tc.path), []byte(raw), 0o600))
+			full := extractTextResult(t, callTool(t, srv, "read_file", map[string]any{"path": tc.path}))
+			require.Equal(t, true, full["secrets_redacted"])
+			require.NotContains(t, full["content"], marker)
+			require.Contains(t, full["content"], "PORT=8080")
+
+			window := extractTextResult(t, callTool(t, srv, "read_file", map[string]any{
+				"path": tc.path, "offset": 3, "limit": 3,
+			}))
+			require.Equal(t, true, window["secrets_redacted"])
+			require.NotContains(t, window["content"], marker)
+			require.Contains(t, window["content"], "PORT=8080")
+		})
+	}
+
+	t.Run("withholds partial read when full context exceeds the bound", func(t *testing.T) {
+		old := maxReadFileWholeFileRedactionBytes
+		maxReadFileWholeFileRedactionBytes = 32
+		t.Cleanup(func() { maxReadFileWholeFileRedactionBytes = old })
+		srv, dir := setupTestServer(t)
+		raw := "api_token = '''\n" + strings.Repeat("padding\n", 8) + marker + "\n'''\n"
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "fixture.toml"), []byte(raw), 0o600))
+		result := callTool(t, srv, "read_file", map[string]any{"path": "fixture.toml", "offset": 10, "limit": 1})
+		require.True(t, result.IsError)
+		require.NotContains(t, fmt.Sprint(result.Content), marker)
+	})
+}

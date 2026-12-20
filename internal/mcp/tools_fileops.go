@@ -2068,10 +2068,13 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// before scanning or copying rawFull (maybeRedactConfigLeaf enforces both too).
 	if !granted && !isBinary && !allowSecrets && s.redactConfigSecretsEnabled(relPath) {
 		configLeaf := isConfigLeafContent(language, relPath, "")
-		if windowed && !bodiesElided && !salienceTruncated &&
-			int64(len(rawFull)) <= readFileWholeFileRedactionLimit() &&
-			!looksBinary(rawFull) &&
-			secretredact.NeedsWholeFileRedaction(relPath, rawFull, configLeaf) {
+		wholeFileWindow := windowed && !bodiesElided && !salienceTruncated &&
+			int64(len(rawFull)) <= readFileWholeFileRedactionLimit() && !looksBinary(rawFull)
+		if configLeaf && (windowed || bodiesElided || salienceTruncated) && !wholeFileWindow &&
+			secretredact.MayContainMultilineConfig(relPath, rawFull) {
+			return mcp.NewToolResultError("cannot safely redact multiline credentials in this partial file read"), nil
+		}
+		if wholeFileWindow && secretredact.NeedsWholeFileRedaction(relPath, rawFull, configLeaf) {
 			if redFull, did := s.maybeRedactConfigLeaf(language, relPath, allowSecrets, string(rawFull)); did {
 				redWin, _, _, _, _ := windowFileLines([]byte(redFull), requestedOffset, requestedLimit)
 				if !bytes.Equal(redWin, content) {
