@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -79,4 +80,63 @@ func TestWarmupOrphanPurgeRetainsCancellationAtAdmission(t *testing.T) {
 	}
 	require.NotNil(t, store.GetNode(id), "canceled admission must not delete a real orphan row")
 	require.Zero(t, purger.legacy.Load(), "context-aware maintenance must receive the producer lifetime")
+}
+
+// Hold the real generic purge before its first SQL write. A configured
+// survivor must become queryable while all orphan rows are still present.
+func TestWarmupServesConfiguredRepoWhileOrphanPurgeIsPending(t *testing.T) {
+	f := newWarmupWALRetryFixture(t, "survivor")
+	const orphan = "gone"
+	nodes := make([]*graph.Node, 1100)
+	for i := range nodes {
+		name := fmt.Sprintf("Old%04d", i)
+		nodes[i] = &graph.Node{
+			ID: "gone/main.go::" + name, Name: name, Kind: graph.KindFunction,
+			FilePath: "gone/main.go", RepoPrefix: orphan,
+		}
+	}
+	f.g.AddBatch(nodes, nil)
+	require.Equal(t, []string{orphan}, f.g.OrphanRepoPrefixes([]string{"survivor"}))
+
+	purger := &admittedOrphanPurge{Store: f.g, entered: make(chan struct{}), release: make(chan struct{})}
+	f.state.graph = purger
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	release := sync.OnceFunc(func() { close(purger.release) })
+	ready := make(chan struct{})
+	markReady := sync.OnceFunc(func() { close(ready) })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watcher, _ := warmupDaemonStateContext(ctx, f.state, zap.NewNop(), markReady, nil)
+		if watcher != nil {
+			_ = watcher.Stop()
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		release()
+		<-done
+	})
+	select {
+	case <-purger.entered:
+	case <-ctx.Done():
+		t.Fatal("generic orphan purge was never admitted")
+	}
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatal("configured survivor did not reach readiness before generic orphan purge completed")
+	}
+	require.NotNil(t, f.g.GetNode("survivor/main.go::A"))
+	require.Len(t, f.g.GetRepoNodes(orphan), len(nodes), "orphan must remain pending at the survivor boundary")
+	release()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("warmup did not join after releasing the generic purge")
+	}
+	require.Eventually(t, func() bool {
+		return len(f.g.OrphanRepoPrefixes([]string{"survivor"})) == 0
+	}, time.Second, 10*time.Millisecond, "generic orphan residue survived")
+	require.NotNil(t, f.g.GetNode("survivor/main.go::A"))
 }
