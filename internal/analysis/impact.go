@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -531,7 +532,11 @@ func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResul
 	for i, tier := range tiers {
 		if len(tier) > maxImpactEntriesPerTier {
 			result.Truncated = true
-			tiers[i] = tier[:maxImpactEntriesPerTier]
+			sorted := slices.Clone(tier)
+			slices.SortStableFunc(sorted, func(a, b reach.Entry) int {
+				return cmp.Compare(a.ID, b.ID)
+			})
+			tiers[i] = sorted[:maxImpactEntriesPerTier]
 		}
 		// Live ordinary entries may already have been delivered. Neither
 		// duplicate parameters nor terminal users can displace them.
