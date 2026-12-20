@@ -80,17 +80,21 @@ func TestEditProbeActualJSONAndTOONWireContracts(t *testing.T) {
 				name, operation string
 				target          map[string]any
 				query           string
+				options         map[string]any
 			}{
-				{"read", "source", map[string]any{"symbol": "main.go::Added"}, ""},
-				{"read", "summary", map[string]any{"file": "main.go"}, ""},
-				{"read", "editing_context", map[string]any{"file": "main.go"}, ""},
-				{"search", "symbols", nil, "Added"},
-				{"search", "text", nil, "Added"},
-				{"relations", "callers", map[string]any{"symbol": "main.go::Example"}, ""},
-				{"trace", "call_chain", map[string]any{"symbol": "main.go::Added"}, ""},
+				{"read", "source", map[string]any{"symbol": "main.go::Added"}, "", map[string]any{"context_lines": 0}},
+				{"read", "summary", map[string]any{"file": "main.go"}, "", nil},
+				{"read", "editing_context", map[string]any{"file": "main.go"}, "", nil},
+				{"search", "symbols", nil, "Added", map[string]any{"query_class": "symbol", "expand": "off", "limit": 1000, "max_per_file": 0}},
+				{"search", "text", nil, "Added", map[string]any{"limit": 1000}},
+				{"relations", "callers", map[string]any{"symbol": "main.go::Example"}, "", map[string]any{"depth": 1, "limit": 1000}},
+				{"trace", "call_chain", map[string]any{"symbol": "main.go::Added"}, "", map[string]any{"depth": 1, "limit": 1000}},
 			}
 			for _, call := range calls {
-				args := map[string]any{"operation": call.operation, "output": output, "options": map[string]any{"limit": 1000, "max_per_file": 0, "expand": "off", "depth": 1, "context_lines": 0}}
+				args := map[string]any{"operation": call.operation, "output": output}
+				if call.options != nil {
+					args["options"] = call.options
+				}
 				if call.target != nil {
 					args["target"] = call.target
 				}
@@ -249,9 +253,9 @@ func TestEditProbeTOONSignatureFollowingCallerWireWitness(t *testing.T) {
 
 // Pin the actual compact text an edit probe may request. Compact is one line
 // per symbol with no node IDs, edge rows, signatures or freshness fields, so it
-// can prove only presence, and only where the operation offers it. The other
-// probe operations and the edit ACK ignore output.compact and answer JSON,
-// which is pinned too: the harness keeps those requests JSON.
+// can prove only presence, and only where the operation offers it. The harness
+// keeps the other requests JSON: search.text rejects output.compact, while
+// the read probes below and the edit ACK ignore it.
 func TestEditProbeActualCompactTextContracts(t *testing.T) {
 	original := "package main\n\nfunc Example() int { return 1 }\nfunc Caller() int { return Example() }\n"
 	s, _ := setupMoveInlineRepo(t, map[string]string{"main.go": original})
@@ -311,7 +315,20 @@ func TestEditProbeActualCompactTextContracts(t *testing.T) {
 	rows, edges = lines(callEditOperationFrame(t, s, ctx, "trace", map[string]any{"operation": "call_chain", "target": map[string]any{"symbol": "main.go::Added"}, "options": map[string]any{"depth": 1, "limit": 1000}, "output": compact}))
 	require.Contains(t, rows, callee)
 	require.NotEmpty(t, edges)
-	// Operations without a compact producer, and the edit ACK.
+	text := callEditOperationFrame(t, s, ctx, "search", map[string]any{"operation": "text", "query": "Added", "output": plain})
+	require.False(t, text.IsError, "%s", first(text))
+	var body map[string]any
+	require.NoError(t, json.Unmarshal([]byte(first(text)), &body))
+	require.NotEmpty(t, body["matches"])
+
+	refused := callEditOperationFrame(t, s, ctx, "search", map[string]any{"operation": "text", "query": "Added", "output": compact})
+	require.True(t, refused.IsError, "%s", first(refused))
+	var problem StructuredError
+	require.NoError(t, json.Unmarshal([]byte(first(refused)), &problem))
+	require.Equal(t, ErrCodeInvalidArgument, problem.ErrorCode)
+	require.Equal(t, "output.compact", problem.Data["field"])
+
+	// Read operations without a compact producer, and the edit ACK.
 	outcome := func(result *mcpgo.CallToolResult) string {
 		text := first(result)
 		switch {
@@ -327,7 +344,6 @@ func TestEditProbeActualCompactTextContracts(t *testing.T) {
 		"read.source":          outcome(callEditOperationFrame(t, s, ctx, "read", map[string]any{"operation": "source", "target": map[string]any{"symbol": "main.go::Added"}, "output": compact})),
 		"read.editing_context": outcome(callEditOperationFrame(t, s, ctx, "read", map[string]any{"operation": "editing_context", "target": map[string]any{"file": "main.go"}, "output": compact})),
 		"read.file":            outcome(callEditOperationFrame(t, s, ctx, "read", map[string]any{"operation": "file", "target": map[string]any{"file": "main.go"}, "output": compact})),
-		"search.text":          outcome(callEditOperationFrame(t, s, ctx, "search", map[string]any{"operation": "text", "query": "Added", "output": compact})),
 		"edit.file":            outcome(edit("AddedCompact", compact)),
 	}
 	for operation, got := range observed {
