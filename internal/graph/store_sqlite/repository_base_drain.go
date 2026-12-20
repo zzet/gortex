@@ -74,6 +74,9 @@ func notifyBaseDrainChunk(prefix, phase string, count int) {
 // or failure mid-drain leaves every surviving consumer reference intact and
 // idempotent for the next retry without dropping parked Go calls.
 func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix string) error {
+	if s.bulkWindowOpen.Load() {
+		return nil
+	}
 	return s.drainUnreferencedBaseRepoRows(ctx, prefix, nil, false)
 }
 

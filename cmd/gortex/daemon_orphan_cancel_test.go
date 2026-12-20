@@ -24,10 +24,12 @@ import (
 // from an expensive purge already in progress; no large fixture is needed.
 type admittedOrphanPurge struct {
 	*store_sqlite.Store
-	entered chan struct{}
-	release chan struct{}
-	once    sync.Once
-	legacy  atomic.Int32
+	entered      chan struct{}
+	release      chan struct{}
+	once         sync.Once
+	legacy       atomic.Int32
+	drainEntered chan struct{}
+	drainRelease chan struct{}
 }
 
 func (p *admittedOrphanPurge) admit() { p.once.Do(func() { close(p.entered) }); <-p.release }
@@ -47,6 +49,18 @@ func (p *admittedOrphanPurge) PurgeRepoContext(ctx context.Context, prefix strin
 func (p *admittedOrphanPurge) PurgeStartupOrphanContext(ctx context.Context, prefix string) error {
 	p.admit()
 	return p.Store.PurgeStartupOrphanContext(ctx, prefix)
+}
+
+func (p *admittedOrphanPurge) DrainStartupOrphanBaseRowsContext(ctx context.Context, prefix string, committed func(string, int)) error {
+	if p.drainEntered != nil {
+		close(p.drainEntered)
+		select {
+		case <-p.drainRelease:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return p.Store.DrainStartupOrphanBaseRowsContext(ctx, prefix, committed)
 }
 
 func TestWarmupOrphanPurgeRetainsCancellationAtAdmission(t *testing.T) {
@@ -107,11 +121,15 @@ func TestWarmupServesConfiguredRepoWhileOrphanPurgeIsPending(t *testing.T) {
 	f.g.AddBatch(nodes, nil)
 	require.Equal(t, []string{orphan}, f.g.OrphanRepoPrefixes([]string{"survivor"}))
 
-	purger := &admittedOrphanPurge{Store: f.g, entered: make(chan struct{}), release: make(chan struct{})}
+	purger := &admittedOrphanPurge{
+		Store: f.g, entered: make(chan struct{}), release: make(chan struct{}),
+		drainEntered: make(chan struct{}), drainRelease: make(chan struct{}),
+	}
 	f.state.graph = purger
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	f.state.orphanTask = newDaemonWarmup(ctx)
 	release := sync.OnceFunc(func() { close(purger.release) })
+	releaseDrain := sync.OnceFunc(func() { close(purger.drainRelease) })
 	ready := make(chan struct{})
 	markReady := sync.OnceFunc(func() { close(ready) })
 	done := make(chan struct{})
@@ -124,14 +142,15 @@ func TestWarmupServesConfiguredRepoWhileOrphanPurgeIsPending(t *testing.T) {
 	}()
 	t.Cleanup(func() {
 		cancel()
+		releaseDrain()
 		release()
 		<-done
 		f.state.orphanTask.wait()
 	})
 	select {
-	case <-purger.entered:
+	case <-purger.drainEntered:
 	case <-ctx.Done():
-		t.Fatal("generic orphan purge was never admitted")
+		t.Fatal("generic orphan drain was never admitted")
 	}
 	select {
 	case <-ready:
@@ -139,6 +158,13 @@ func TestWarmupServesConfiguredRepoWhileOrphanPurgeIsPending(t *testing.T) {
 		t.Fatal("configured survivor did not reach readiness before generic orphan purge completed")
 	}
 	require.NotNil(t, f.g.GetNode("survivor/main.go::A"))
+	require.Len(t, f.g.GetRepoNodes(orphan), len(nodes)+1, "readiness must precede the first orphan delete")
+	releaseDrain()
+	select {
+	case <-purger.entered:
+	case <-ctx.Done():
+		t.Fatal("generic orphan drain did not reach the final sweep")
+	}
 	ctl := &realController{
 		graph: f.g, multiIndexer: f.mi, configManager: f.state.configManager,
 		orphanPurge: f.state.orphanPurge.Load,
