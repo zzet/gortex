@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -19,17 +21,6 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 )
-
-func callFacadeThroughMiddleware(t *testing.T, srv *Server, ctx context.Context, facade string, args map[string]any) *mcp.CallToolResult {
-	t.Helper()
-	h := srv.wrapToolHandler(func(callCtx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return srv.handleFacade(callCtx, facade, req)
-	})
-	res, err := h(ctx, makeReq(facade, args))
-	require.NoError(t, err)
-	require.NotNil(t, res)
-	return res
-}
 
 func TestExploreTaskExplicitJSONReturnsStructuredEnvelope(t *testing.T) {
 	srv, _ := setupTestServer(t)

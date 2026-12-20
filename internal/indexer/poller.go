@@ -103,6 +103,11 @@ const (
 	pollMtimePageMaxRows    = 4096
 	pollContentPageRows     = 128
 	pollContentPageBytes    = int64(4 << 20)
+
+	// defaultPollerHeadSHATimeout bounds `git rev-parse HEAD` in newPoller and
+	// observeGitHead so a hung git subprocess (e.g. wedged network mount)
+	// cannot stall poller creation or polling indefinitely.
+	defaultPollerHeadSHATimeout = 3 * time.Second
 )
 
 type fileReceiptRotation struct {
@@ -175,7 +180,11 @@ func newPoller(w *Watcher, idx *Indexer, logger *zap.Logger) *Poller {
 	// directory yields an empty SHA and the HEAD check stays a no-op.
 	lastSHA := ""
 	if root != "" {
-		lastSHA, _ = pollerHeadSHA(root)
+		headTimeout := defaultPollerHeadSHATimeout
+		if w != nil && w.pollerHeadSHATimeout > 0 {
+			headTimeout = w.pollerHeadSHATimeout
+		}
+		lastSHA, _ = pollerHeadSHAWithTimeout(root, headTimeout)
 	}
 	return &Poller{
 		watcher:    w,
@@ -391,8 +400,15 @@ type pollGitObservation struct {
 	diffSucceeded bool
 }
 
+func (p *Poller) headSHATimeout() time.Duration {
+	if p.watcher != nil && p.watcher.pollerHeadSHATimeout > 0 {
+		return p.watcher.pollerHeadSHATimeout
+	}
+	return defaultPollerHeadSHATimeout
+}
+
 func (p *Poller) observeGitHead() pollGitObservation {
-	newSHA, err := pollerHeadSHA(p.rootPath)
+	newSHA, err := pollerHeadSHAWithTimeout(p.rootPath, p.headSHATimeout())
 	if err != nil || newSHA == "" {
 		return pollGitObservation{}
 	}
@@ -522,7 +538,7 @@ func (p *Poller) finalizeGitHead(observation pollGitObservation) error {
 			return nil
 		}
 
-		idx.reconcileRepoIndexState(context.Background(), p.rootPath)
+		idx.reconcileRepoIndexState(context.Background(), p.rootPath, false)
 		p.mu.Lock()
 		// Singleflight owns Git observations, but keep this conditional so a test
 		// or future explicit reset cannot be overwritten by an older completion.
@@ -816,7 +832,16 @@ func (p *Poller) receiptStat(path string) (os.FileInfo, error) {
 // with no .git directory yields an empty string and no error from the
 // caller's perspective — the poller simply skips the HEAD check.
 func pollerHeadSHA(repoPath string) (string, error) {
-	return gitcmd.Output(context.Background(), repoPath, "rev-parse", "HEAD")
+	return pollerHeadSHAWithTimeout(repoPath, defaultPollerHeadSHATimeout)
+}
+
+func pollerHeadSHAWithTimeout(repoPath string, timeout time.Duration) (string, error) {
+	if timeout <= 0 {
+		timeout = defaultPollerHeadSHATimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return gitcmd.Output(ctx, repoPath, "rev-parse", "HEAD")
 }
 
 // pollerDiffNameStatus runs `git diff --name-status -M -C -z` between

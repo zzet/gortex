@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -10,24 +12,6 @@ import (
 	"github.com/zzet/gortex/internal/parser/languages"
 )
 
-// The graph is intentionally absent. Collection must remain a pure accepted
-// parse operation even with unresolved constants and nonempty real routes.
-func boundaryTestReceipt(t *testing.T, source string) contractBoundaryReceipt {
-	t.Helper()
-	idx := newTestIndexer(graph.New())
-	idx.graph = nil
-	idx.SetRepoPrefix("fixture")
-	t.Cleanup(idx.Close)
-	parsed, err := languages.NewGoExtractor().Extract("fixture/routes.go", []byte(source))
-	require.NoError(t, err)
-	if parsed.Tree != nil {
-		defer parsed.Tree.Release()
-	}
-	receipt, err := idx.collectContractBoundaryReceipt(context.Background(), "fixture/routes.go", "go", []byte(source), parsed)
-	require.NoError(t, err)
-	return receipt
-}
-
 func TestContractBoundaryReceiptOrdinaryEditsOweNothing(t *testing.T) {
 	before := boundaryTestReceipt(t, "package fixture\nfunc Value() int { return 1 }\n")
 	after := boundaryTestReceipt(t, "package fixture\n// An ordinary comment.\nfunc Value() int { return 2 }\nfunc Additional() { Value() }\n")
@@ -38,16 +22,6 @@ func TestContractBoundaryReceiptOrdinaryEditsOweNothing(t *testing.T) {
 	require.NotEqual(t, before.Source, after.Source, "source provenance remains exact independently of contract inputs")
 	require.Empty(t, diffContractBoundaryReceipts(nil, &after).Scope.Causes, "new contract-free function must not create repo-wide debt")
 }
-
-const receiptHandlerSource = `package fixture
-import "net/http"
-func register(r Router) { r.GET("/users", users) }
-func users(w http.ResponseWriter,r *http.Request) {
- calculation := 1
- _ = calculation
- WriteJSON(w,200,map[string]any{"name":"Ada"})
-}
-`
 
 func TestContractBoundaryReceiptHandlerFactsIgnoreUnrelatedCalculation(t *testing.T) {
 	before := boundaryTestReceipt(t, receiptHandlerSource)

@@ -1,7 +1,8 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
-	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,23 +18,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/search"
 )
-
-func runGit(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	// Disable any global gpg signing or templates that might be
-	// configured on the dev's machine — the test needs reproducible
-	// commit behaviour.
-	cmd.Env = append(os.Environ(),
-		"GIT_CONFIG_GLOBAL=/dev/null",
-		"GIT_CONFIG_SYSTEM=/dev/null",
-	)
-	out, err := cmd.CombinedOutput()
-	require.NoErrorf(t, err, "git %v: %s", args, string(out))
-}
-
-func testCtx() context.Context { return context.Background() }
 
 // TestGitWatcher_BranchSwitchReconciles is the end-to-end proof that
 // the .git/HEAD watcher catches branch switches and dispatches the

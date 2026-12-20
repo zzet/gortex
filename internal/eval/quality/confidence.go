@@ -21,14 +21,14 @@ import (
 // top-1 with a long tail is a high-confidence answer; a flat
 // distribution is the ranker shrugging.
 type ConfidenceRecord struct {
-	TS       time.Time `json:"ts"`
-	Query    string    `json:"query"`
-	Top1     float64   `json:"top1"`
-	Top2     float64   `json:"top2,omitempty"`
-	Mean     float64   `json:"mean"`
-	StdDev   float64   `json:"std_dev"`
-	Ratio12  float64   `json:"ratio_top1_top2,omitempty"` // top1 / top2; >>1 = confident
-	K        int       `json:"k"`                          // number of scored candidates
+	TS      time.Time `json:"ts"`
+	Query   string    `json:"query"`
+	Top1    float64   `json:"top1"`
+	Top2    float64   `json:"top2,omitempty"`
+	Mean    float64   `json:"mean"`
+	StdDev  float64   `json:"std_dev"`
+	Ratio12 float64   `json:"ratio_top1_top2,omitempty"` // top1 / top2; >>1 = confident
+	K       int       `json:"k"`                         // number of scored candidates
 }
 
 // ConfidenceFromScores derives a ConfidenceRecord from a slice of
@@ -159,11 +159,11 @@ func LoadConfidenceLog(path string, since time.Time) ([]ConfidenceRecord, error)
 // ConfidenceSummary aggregates a slice of records into the headline
 // statistics the `gortex eval quality confidence` subcommand emits.
 type ConfidenceSummary struct {
-	Count            int     `json:"count"`
-	MedianTop1       float64 `json:"median_top1"`
-	MedianRatio12    float64 `json:"median_ratio_top1_top2"`
-	MedianStdDev     float64 `json:"median_std_dev"`
-	LowConfidenceCount int   `json:"low_confidence_count"` // records with Ratio12 < 1.25
+	Count              int     `json:"count"`
+	MedianTop1         float64 `json:"median_top1"`
+	MedianRatio12      float64 `json:"median_ratio_top1_top2"`
+	MedianStdDev       float64 `json:"median_std_dev"`
+	LowConfidenceCount int     `json:"low_confidence_count"` // records with Ratio12 < 1.25
 }
 
 // SummarizeConfidence reduces a slice of records into the summary.

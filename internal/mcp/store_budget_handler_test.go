@@ -1,35 +1,16 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
-	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/query"
 )
-
-type handlerBudgetStore struct {
-	graph.Store
-	budgetRead  bool
-	legacyReads int
-}
-
-func (s *handlerBudgetStore) WithFileEditingContextReader(ctx context.Context, _ func(context.Context, graph.FileEditingContextRows) error) error {
-	deadline, ok := ctx.Deadline()
-	s.budgetRead = ok && time.Until(deadline) <= 30*time.Millisecond
-	<-ctx.Done()
-	return ctx.Err()
-}
-
-func (s *handlerBudgetStore) GetFileNodes(path string) []*graph.Node {
-	s.legacyReads++
-	return s.Store.GetFileNodes(path)
-}
 
 func TestEditingContextStoreDeadlineKeepsProjectedLocalRowsPending(t *testing.T) {
 	for _, fileReason := range []string{"", "storm", "external_write"} {

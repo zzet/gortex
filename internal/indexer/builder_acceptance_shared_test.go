@@ -1,0 +1,581 @@
+package indexer
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
+)
+
+const builderRepoPrefix = "repo"
+
+// Every signature in the fixture is typed by a repository-local type. That is
+// not decoration: a builtin type would make the resolver materialise a
+// repo-scoped stub, which lives at no file and is therefore the one class of
+// payload a file-granular mask cannot reach. It has a claim of its own and a
+// test of its own — TestSparseGenerationClaimsPathlessIdentities — and keeping
+// it out of this fixture is what lets the differential below be exhaustive
+// rather than qualified.
+func builderTreeA() map[string]string {
+	return map[string]string{
+		"core.go": `package fixture
+
+type Options struct{}
+
+func Compute(o Options) {
+	Helper()
+}
+`,
+		"caller.go": `package fixture
+
+func Run() {
+	Compute(Options{})
+}
+`,
+		"helper.go": `package fixture
+
+func Helper() {
+}
+`,
+		"island.go": `package fixture
+
+func Island() {
+}
+`,
+		"gone.go": `package fixture
+
+func Gone() {
+}
+`,
+		"oldname.go": `package fixture
+
+func Renamed() {
+}
+`,
+	}
+}
+
+func builderTreeB() map[string]string {
+	tree := builderTreeA()
+	delete(tree, "gone.go")
+	renamed := tree["oldname.go"]
+	delete(tree, "oldname.go")
+	tree["newname.go"] = renamed
+	tree["core.go"] = `package fixture
+
+type Options struct{}
+
+func Calculate(o Options, again Options) {
+	Helper()
+}
+`
+	tree["added.go"] = `package fixture
+
+func Added() {
+	Calculate(Options{}, Options{})
+}
+`
+	return tree
+}
+
+// builderIsolateGit pins the git environment for the whole test: no user or
+// system config, fixed identity, no prompts. A developer's ~/.gitconfig must
+// not be able to change what the fixture commits.
+func builderIsolateGit(t testing.TB) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("git not on PATH: %v", err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_AUTHOR_NAME", "builder test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "builder@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "builder test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "builder@example.invalid")
+	t.Setenv("GIT_TERMINAL_PROMPT", "0")
+}
+
+// builderTempDir returns a temp directory with every symlink resolved. On
+// macOS t.TempDir() sits under /var, which is a symlink to /private/var, and
+// git reports the resolved spelling.
+func builderTempDir(t testing.TB, name string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return dir
+	}
+	return resolved
+}
+
+func builderGit(t testing.TB, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// builderWriteTree replaces dir's contents with tree, leaving any .git alone.
+func builderWriteTree(t testing.TB, dir string, tree map[string]string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	for _, entry := range entries {
+		if entry.Name() == ".git" {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+			t.Fatalf("remove %s: %v", entry.Name(), err)
+		}
+	}
+	for name, body := range tree {
+		full := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir for %s: %v", name, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+}
+
+func builderOpenStore(t testing.TB, name string) *store_sqlite.Store {
+	t.Helper()
+	store := builderOpenStoreAt(t, filepath.Join(t.TempDir(), name+".sqlite"))
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+// builderOpenStoreAt opens a private, writable store, seeding only a new path.
+//
+// store_sqlite.Open on a path that does not exist yet has to run the whole
+// schema creation, which costs a few hundred milliseconds under -race, and
+// this package's fixtures do it hundreds of times for the same empty
+// database. builderStoreTemplate pays for that once and hands back the bytes;
+// writing them out first means Open finds a file already at
+// currentSchemaVersion and reconciles nothing. The store that comes back is a
+// separate file with its own connections — nothing is shared but the initial
+// bytes — so a caller may write to it exactly as before.
+//
+// The caller owns the returned store and must close it; builderOpenStore is
+// the variant that registers the close for you.
+func builderOpenStoreAt(t testing.TB, path string) *store_sqlite.Store {
+	t.Helper()
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		if seed, err := builderStoreTemplate(); err == nil {
+			// Never truncate an existing database or follow a symlink while
+			// seeding, including one created after the Lstat above.
+			file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			if err == nil {
+				_, writeErr := file.Write(seed)
+				closeErr := file.Close()
+				if writeErr != nil {
+					t.Fatalf("seed the store at %s: %v", path, writeErr)
+				}
+				if closeErr != nil {
+					t.Fatalf("close the seeded store at %s: %v", path, closeErr)
+				}
+			} else if !errors.Is(err, os.ErrExist) {
+				t.Fatalf("create the store at %s: %v", path, err)
+			}
+		}
+	} else if err != nil {
+		t.Fatalf("lstat the store at %s: %v", path, err)
+	}
+	store, err := store_sqlite.Open(path)
+	if err != nil {
+		t.Fatalf("open the store at %s: %v", path, err)
+	}
+	return store
+}
+
+var (
+	builderStoreTemplateOnce  sync.Once
+	builderStoreTemplateBytes []byte
+	builderStoreTemplateErr   error
+)
+
+// builderStoreTemplate returns the bytes of an empty database that has already
+// been through store_sqlite.Open. A failure is not fatal — builderOpenStoreAt
+// falls back to letting Open build the schema itself — so the helper degrades
+// into exactly the behaviour it replaced rather than failing a test.
+func builderStoreTemplate() ([]byte, error) {
+	builderStoreTemplateOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "gortex-indexer-store-template")
+		if err != nil {
+			builderStoreTemplateErr = err
+			return
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+		path := filepath.Join(dir, "template.sqlite")
+		store, err := store_sqlite.Open(path)
+		if err != nil {
+			builderStoreTemplateErr = err
+			return
+		}
+		if err := store.Close(); err != nil {
+			builderStoreTemplateErr = err
+			return
+		}
+		// A close that left a write-ahead log behind would make the bytes an
+		// incomplete database; refuse the template rather than seed one.
+		for _, sidecar := range []string{path + "-wal", path + "-shm"} {
+			if info, err := os.Stat(sidecar); err == nil && info.Size() > 0 {
+				builderStoreTemplateErr = fmt.Errorf("store template left %s behind", filepath.Base(sidecar))
+				return
+			}
+		}
+		builderStoreTemplateBytes, builderStoreTemplateErr = os.ReadFile(path)
+	})
+	return builderStoreTemplateBytes, builderStoreTemplateErr
+}
+
+// builderRegistry returns a fully populated registry owned by its caller.
+// Extractors have mutable configuration and lifetimes even when the registry's
+// lookup maps are read-only, so fixtures must not share them across tests or
+// independent indexers.
+func builderRegistry() *parser.Registry {
+	reg := parser.NewRegistry()
+	languages.RegisterAll(reg)
+	return reg
+}
+
+// builderGoRegistry is for fixtures whose complete source inventory is Go.
+// It owns a fresh Go extractor and does not narrow generic fixture coverage.
+func builderGoRegistry() *parser.Registry {
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	return reg
+}
+
+// builderIndex runs one plain whole index of dir into store — the reference
+// half of every differential below.
+func builderIndex(t testing.TB, store *store_sqlite.Store, dir string) {
+	t.Helper()
+	idx := New(store, builderRegistry(), config.Default().Index, zap.NewNop())
+	defer idx.Close()
+	idx.SetRepoPrefix(builderRepoPrefix)
+	idx.SetWorkspaceID(builderRepoPrefix)
+	idx.SetProjectID(builderRepoPrefix)
+	if _, err := idx.Index(dir); err != nil {
+		t.Fatalf("index %s: %v", dir, err)
+	}
+}
+
+func builderNewBuilder(store *store_sqlite.Store) *SparseGenerationBuilder {
+	b := &SparseGenerationBuilder{
+		Store:    store,
+		Registry: builderRegistry(),
+		Config:   config.Default().Index,
+		Logger:   zap.NewNop(),
+	}
+	return b
+}
+
+// builderComposed stacks one published generation over the base corpus, the
+// same way MaterializeCheckout composes a checkout's commit generation.
+func builderComposed(t *testing.T, store *store_sqlite.Store, generationID int64) graph.Reader {
+	t.Helper()
+	layer, err := graphview.NewGenerationLayer(store.AtGeneration(generationID))
+	if err != nil {
+		t.Fatalf("NewGenerationLayer(%d): %v", generationID, err)
+	}
+	id, err := graphview.NewRepoViewID(builderRepoPrefix, "graph-fixture", generationID)
+	if err != nil {
+		t.Fatalf("NewRepoViewID: %v", err)
+	}
+	reader, _, err := graphview.ComposeRepoView(
+		graph.NewOverlaidViewWithLayer(store.AtGeneration(0), layer), nil, id)
+	if err != nil {
+		t.Fatalf("ComposeRepoView: %v", err)
+	}
+	return reader
+}
+
+// builderAssertMasksValidate checks a published generation's ownership claims
+// against the payload it carries.
+//
+// PublishPayloadGeneration already runs this check, so a build that reached
+// publish has passed it once. Restating it here is the pin: the invariant
+// currently holds by construction — writeMasks derives replace masks from
+// exactly the files-rows-or-node-paths set the validator probes, and refuses
+// payload at a deleted path — and nothing in this package would notice if
+// either the derivation or the store's publish-time guard stopped agreeing.
+func builderAssertMasksValidate(t *testing.T, store *store_sqlite.Store, generationID int64) {
+	t.Helper()
+	if err := store.AtGeneration(generationID).ValidateGenerationMasks(); err != nil {
+		t.Errorf("generation %d carries payload its own masks do not speak for: %v", generationID, err)
+	}
+}
+
+// builderRenderNode prints every field of a node except the one the graph
+// never persists: AbsoluteFilePath is stamped on per-response copies by the
+// MCP layer, so it is view-only metadata rather than content.
+func builderRenderNode(n *graph.Node) string {
+	if n == nil {
+		return "<nil>"
+	}
+	copied := *n
+	copied.AbsoluteFilePath = ""
+	// Metadata is rendered as JSON: %+v prints a pointer held in Meta (a
+	// contract type's shape snapshot, say) as its address, which differs
+	// between two readers of equal rows; json.Marshal follows pointers and
+	// orders map keys. The per-file extraction fingerprints are compared
+	// like any other metadata: a whole index writes them too.
+	meta := copied.Meta
+	copied.Meta = nil
+	return fmt.Sprintf("%+v", copied) + " meta=" + builderRenderMeta(meta)
+}
+
+// builderRenderMeta renders node or edge metadata as JSON (see
+// builderRenderNode).
+func builderRenderMeta(meta map[string]any) string {
+	if len(meta) == 0 {
+		return "{}"
+	}
+	data, err := json.Marshal(meta)
+	if err != nil {
+		return fmt.Sprintf("%v", meta)
+	}
+	return string(data)
+}
+
+// builderRenderEdge prints every field of an edge except the ones response
+// encoders fill in on demand and the store never writes.
+func builderRenderEdge(e *graph.Edge) string {
+	if e == nil {
+		return "<nil>"
+	}
+	copied := *e
+	copied.Context = ""
+	copied.ReturnUsage = ""
+	copied.Via = ""
+	copied.Alias = ""
+	copied.NameOnly = false
+	meta := copied.Meta
+	copied.Meta = nil
+	return fmt.Sprintf("%+v", copied) + " meta=" + builderRenderMeta(meta)
+}
+
+func builderRenderNodes(nodes []*graph.Node) []string {
+	out := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		out = append(out, builderRenderNode(n))
+	}
+	slices.Sort(out)
+	return out
+}
+
+func builderRenderEdges(edges []*graph.Edge) []string {
+	out := make([]string, 0, len(edges))
+	for _, e := range edges {
+		out = append(out, builderRenderEdge(e))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// builderNodeIDs is a reader's identity set, sorted.
+func builderNodeIDs(r graph.Reader) []string {
+	nodes := r.AllNodes()
+	ids := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		if n != nil {
+			ids = append(ids, n.ID)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func builderCollectNodes(seq func(func(*graph.Node) bool)) []*graph.Node {
+	var out []*graph.Node
+	for n := range seq {
+		out = append(out, n)
+	}
+	return out
+}
+
+func builderCollectEdges(seq func(func(*graph.Edge) bool)) []*graph.Edge {
+	var out []*graph.Edge
+	for e := range seq {
+		out = append(out, e)
+	}
+	return out
+}
+
+func builderSameStrings(t *testing.T, what string, got, want []string) {
+	t.Helper()
+	if slices.Equal(got, want) {
+		return
+	}
+	t.Errorf("%s\n composed: %s\n     flat: %s",
+		what, strings.Join(got, "\n           "), strings.Join(want, "\n           "))
+}
+
+// builderProbes is every identity, path, name and kind either graph could
+// answer for. Building it from the union of both sides is what makes the
+// comparison exhaustive: an identity only one side carries is probed on both,
+// so a row that should have vanished and did not is caught by name and not
+// only as a set difference.
+type builderProbes struct {
+	ids       []string
+	files     []string
+	names     []string
+	qualNames []string
+	kinds     []graph.NodeKind
+	edgeKinds []graph.EdgeKind
+}
+
+func builderProbesFor(readers ...graph.Reader) builderProbes {
+	var p builderProbes
+	ids := map[string]struct{}{}
+	files := map[string]struct{}{}
+	names := map[string]struct{}{}
+	quals := map[string]struct{}{}
+	kinds := map[graph.NodeKind]struct{}{}
+	edgeKinds := map[graph.EdgeKind]struct{}{}
+	for _, r := range readers {
+		for _, n := range r.AllNodes() {
+			if n == nil {
+				continue
+			}
+			ids[n.ID] = struct{}{}
+			if n.FilePath != "" {
+				files[n.FilePath] = struct{}{}
+			}
+			if n.Name != "" {
+				names[n.Name] = struct{}{}
+			}
+			if n.QualName != "" {
+				quals[n.QualName] = struct{}{}
+			}
+			kinds[n.Kind] = struct{}{}
+		}
+		for _, e := range r.AllEdges() {
+			if e == nil {
+				continue
+			}
+			ids[e.From] = struct{}{}
+			ids[e.To] = struct{}{}
+			edgeKinds[e.Kind] = struct{}{}
+		}
+	}
+	for id := range ids {
+		p.ids = append(p.ids, id)
+	}
+	for f := range files {
+		p.files = append(p.files, f)
+	}
+	for n := range names {
+		p.names = append(p.names, n)
+	}
+	for q := range quals {
+		p.qualNames = append(p.qualNames, q)
+	}
+	for k := range kinds {
+		p.kinds = append(p.kinds, k)
+	}
+	for k := range edgeKinds {
+		p.edgeKinds = append(p.edgeKinds, k)
+	}
+	slices.Sort(p.ids)
+	slices.Sort(p.files)
+	slices.Sort(p.names)
+	slices.Sort(p.qualNames)
+	slices.Sort(p.kinds)
+	slices.Sort(p.edgeKinds)
+	return p
+}
+
+// builderAssertReadersAgree drives every read on the graph.Reader surface
+// through both graphs and compares the answers.
+func builderAssertReadersAgree(t *testing.T, composed, flat graph.Reader) {
+	t.Helper()
+	probes := builderProbesFor(composed, flat)
+
+	builderSameStrings(t, "AllNodes",
+		builderRenderNodes(composed.AllNodes()), builderRenderNodes(flat.AllNodes()))
+	builderSameStrings(t, "AllEdges",
+		builderRenderEdges(composed.AllEdges()), builderRenderEdges(flat.AllEdges()))
+	if got, want := composed.NodeCount(), flat.NodeCount(); got != want {
+		t.Errorf("NodeCount = %d, flat corpus has %d", got, want)
+	}
+	if got, want := composed.EdgeCount(), flat.EdgeCount(); got != want {
+		t.Errorf("EdgeCount = %d, flat corpus has %d", got, want)
+	}
+
+	for _, id := range probes.ids {
+		builderSameStrings(t, "GetNode("+id+")",
+			[]string{builderRenderNode(composed.GetNode(id))},
+			[]string{builderRenderNode(flat.GetNode(id))})
+		builderSameStrings(t, "GetOutEdges("+id+")",
+			builderRenderEdges(composed.GetOutEdges(id)), builderRenderEdges(flat.GetOutEdges(id)))
+		builderSameStrings(t, "GetInEdges("+id+")",
+			builderRenderEdges(composed.GetInEdges(id)), builderRenderEdges(flat.GetInEdges(id)))
+	}
+
+	composedOut, flatOut := composed.GetOutEdgesByNodeIDs(probes.ids), flat.GetOutEdgesByNodeIDs(probes.ids)
+	composedIn, flatIn := composed.GetInEdgesByNodeIDs(probes.ids), flat.GetInEdgesByNodeIDs(probes.ids)
+	composedNodes, flatNodes := composed.GetNodesByIDs(probes.ids), flat.GetNodesByIDs(probes.ids)
+	for _, id := range probes.ids {
+		builderSameStrings(t, "GetOutEdgesByNodeIDs["+id+"]",
+			builderRenderEdges(composedOut[id]), builderRenderEdges(flatOut[id]))
+		builderSameStrings(t, "GetInEdgesByNodeIDs["+id+"]",
+			builderRenderEdges(composedIn[id]), builderRenderEdges(flatIn[id]))
+		builderSameStrings(t, "GetNodesByIDs["+id+"]",
+			[]string{builderRenderNode(composedNodes[id])}, []string{builderRenderNode(flatNodes[id])})
+	}
+
+	for _, path := range probes.files {
+		builderSameStrings(t, "GetFileNodes("+path+")",
+			builderRenderNodes(composed.GetFileNodes(path)), builderRenderNodes(flat.GetFileNodes(path)))
+	}
+	builderSameStrings(t, "GetRepoNodes",
+		builderRenderNodes(composed.GetRepoNodes(builderRepoPrefix)),
+		builderRenderNodes(flat.GetRepoNodes(builderRepoPrefix)))
+
+	for _, name := range probes.names {
+		builderSameStrings(t, "FindNodesByName("+name+")",
+			builderRenderNodes(composed.FindNodesByName(name)), builderRenderNodes(flat.FindNodesByName(name)))
+	}
+	for _, qual := range probes.qualNames {
+		builderSameStrings(t, "GetNodeByQualName("+qual+")",
+			[]string{builderRenderNode(composed.GetNodeByQualName(qual))},
+			[]string{builderRenderNode(flat.GetNodeByQualName(qual))})
+	}
+	for _, kind := range probes.kinds {
+		builderSameStrings(t, "NodesByKind("+string(kind)+")",
+			builderRenderNodes(builderCollectNodes(composed.NodesByKind(kind))),
+			builderRenderNodes(builderCollectNodes(flat.NodesByKind(kind))))
+	}
+	for _, kind := range probes.edgeKinds {
+		builderSameStrings(t, "EdgesByKind("+string(kind)+")",
+			builderRenderEdges(builderCollectEdges(composed.EdgesByKind(kind))),
+			builderRenderEdges(builderCollectEdges(flat.EdgesByKind(kind))))
+	}
+}

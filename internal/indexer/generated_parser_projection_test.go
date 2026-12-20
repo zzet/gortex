@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -410,13 +412,6 @@ func (e *generatedParserSpyExtractor) Extensions() []string { return []string{".
 func (e *generatedParserSpyExtractor) Extract(string, []byte) (*parser.ExtractionResult, error) {
 	e.calls++
 	return nil, nil
-}
-
-func generatedParserTestSource(tail string) []byte {
-	header := []byte("#include \"tree_sitter/parser.h\"\n#define LANGUAGE_VERSION 14\n#define STATE_COUNT 321\n")
-	src := make([]byte, 0, len(header)+len(tail))
-	src = append(src, header...)
-	return append(src, tail...)
 }
 
 func paddedGeneratedParserTestSource(tail string, size int) []byte {

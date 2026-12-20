@@ -70,7 +70,7 @@ export const api = {
 	reg.Add(Contract{
 		ID: "http::GET::/{p1}", Type: ContractHTTP, Role: RoleConsumer,
 		SymbolID: wrapper.ID, FilePath: wrapper.FilePath, Line: wrapper.StartLine,
-		Meta:     map[string]any{"path": "/{p1}", "method": "GET"},
+		Meta: map[string]any{"path": "/{p1}", "method": "GET"},
 	})
 	read := func(n *graph.Node) ([]byte, bool) {
 		if n.FilePath == "web/src/lib/api.ts" {

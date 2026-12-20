@@ -139,9 +139,9 @@ func TestJupyterExtractor_IPYNB_NBFormat3Legacy(t *testing.T) {
 
 func TestJupyterExtractor_IPYNB_EmptyAndMalformed(t *testing.T) {
 	cases := map[string][]byte{
-		"empty":     []byte(""),
+		"empty":      []byte(""),
 		"whitespace": []byte("   \n\t\n"),
-		"malformed": []byte(`{ "cells": [ broken `),
+		"malformed":  []byte(`{ "cells": [ broken `),
 	}
 	for name, src := range cases {
 		t.Run(name, func(t *testing.T) {

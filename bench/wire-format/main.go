@@ -16,8 +16,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/zzet/gortex/internal/tokens"
 	wire "github.com/gortexhq/gcx-go"
+	"github.com/zzet/gortex/internal/tokens"
 )
 
 type caseFile struct {
@@ -29,14 +29,14 @@ type caseFile struct {
 }
 
 type metrics struct {
-	Case         string
-	Tool         string
-	JSONBytes    int
-	GCXBytes     int
-	JSONTokens   int
-	GCXTokens    int
-	JSONGzip     int
-	GCXGzip      int
+	Case       string
+	Tool       string
+	JSONBytes  int
+	GCXBytes   int
+	JSONTokens int
+	GCXTokens  int
+	JSONGzip   int
+	GCXGzip    int
 	// Opus 4.7 input-token counts. Populated when --tokenizer is
 	// opus47 or both. ExactOpus47 distinguishes API-backed / cached
 	// counts (true) from inflation-factor estimates (false) — the
@@ -44,8 +44,8 @@ type metrics struct {
 	JSONTokensOpus47 int  `json:",omitempty"`
 	GCXTokensOpus47  int  `json:",omitempty"`
 	ExactOpus47      bool `json:",omitempty"`
-	RoundTripOK     bool
-	RoundTripErr    string
+	RoundTripOK      bool
+	RoundTripErr     string
 }
 
 func main() {

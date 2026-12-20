@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
 package indexer
 
 import (
@@ -18,13 +20,6 @@ import (
 	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/search"
 )
-
-func absRootForTest(t *testing.T, root string) string {
-	t.Helper()
-	abs, err := filepath.Abs(root)
-	require.NoError(t, err)
-	return abs
-}
 
 // A repository with no JS/TS file never walks for resolution inputs: not on
 // the full index, not on a file save, and not on a whole-root rescan.

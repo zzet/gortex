@@ -147,6 +147,7 @@ const (
 )
 
 type workflowJobs struct {
+	Env         map[string]string `yaml:"env"`
 	Concurrency struct {
 		Group string `yaml:"group"`
 	} `yaml:"concurrency"`
@@ -155,12 +156,15 @@ type workflowJobs struct {
 		If    string    `yaml:"if"`
 		Needs yaml.Node `yaml:"needs"`
 		Steps []struct {
-			If string `yaml:"if"`
+			If   string            `yaml:"if"`
+			Uses string            `yaml:"uses"`
+			With map[string]string `yaml:"with"`
 		} `yaml:"steps"`
 	} `yaml:"jobs"`
 }
 
-func TestUnrelatedLabelsDoNoCIWorkAndCannotCancelOrMaskTheRun(t *testing.T) {
+func readCIJobs(t *testing.T) workflowJobs {
+	t.Helper()
 	data, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "ci.yml"))
 	if err != nil {
 		t.Fatal(err)
@@ -169,6 +173,57 @@ func TestUnrelatedLabelsDoNoCIWorkAndCannotCancelOrMaskTheRun(t *testing.T) {
 	if err := yaml.Unmarshal(data, &workflow); err != nil {
 		t.Fatal(err)
 	}
+	return workflow
+}
+
+func TestCICacheWriters(t *testing.T) {
+	workflow := readCIJobs(t)
+	const trusted = "${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule') }}"
+	if got := workflow.Env["CI_CACHE_WRITE"]; got != trusted {
+		t.Errorf("cache writes must be restricted to pushes and schedules on main, got %q", got)
+	}
+
+	// Inspect every action after resolving YAML aliases. A guarded save in one
+	// job does not prevent setup-go or another job from saving on a PR miss.
+	writers := make(map[string]string)
+	for name, job := range workflow.Jobs {
+		var restoreKey string
+		for _, step := range job.Steps {
+			action, _, _ := strings.Cut(step.Uses, "@")
+			switch action {
+			case "actions/setup-go":
+				if step.With["cache"] != "false" {
+					t.Errorf("%s: setup-go can save a PR cache on a miss", name)
+				}
+			case "actions/cache":
+				t.Errorf("%s: combined restore/save can publish a PR cache", name)
+			case "actions/cache/restore":
+				restoreKey = step.With["key"]
+			case "actions/cache/save":
+				family, _, _ := strings.Cut(restoreKey, "${{")
+				writers[name] = family
+				want := "success() && env.CI_CACHE_WRITE == 'true' && steps.restore-go-cache.outputs.cache-hit != 'true'"
+				if name == "test" {
+					want = "!cancelled() && steps.test.outcome != 'skipped' && steps.restore-test-cache.outputs.cache-hit != 'true' && env.CI_CACHE_WRITE == 'true' && matrix.partition == 'mcp'"
+				}
+				if step.If != want {
+					t.Errorf("%s: unsafe cache save condition %q", name, step.If)
+				}
+			case "golangci/golangci-lint-action":
+				if step.With["skip-cache"] != "true" && step.With["skip-save-cache"] != "${{ env.CI_CACHE_WRITE != 'true' || job.status != 'success' }}" {
+					t.Errorf("%s: lint can publish from an untrusted or unsuccessful job", name)
+				}
+			}
+		}
+	}
+	want := map[string]string{"plan": "go-plan-", "build-native": "go-build-", "build-linux-static": "go-build-", "test": "go-test-"}
+	if !maps.Equal(writers, want) {
+		t.Errorf("Go cache producers = %v, want %v", writers, want)
+	}
+}
+
+func TestUnrelatedLabelsDoNoCIWorkAndCannotCancelOrMaskTheRun(t *testing.T) {
+	workflow := readCIJobs(t)
 	// An unrelated label runs in a group of its own: it neither cancels the
 	// PR's running CI nor replaces its pending run.
 	wantGroup := "${{ github.workflow }}-${{ " + ciUnrelatedLabel + " && format('label-{0}', github.run_id) || github.event.pull_request.number || github.event_name == 'schedule' && format('nightly-{0}', github.ref) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.ref }}"

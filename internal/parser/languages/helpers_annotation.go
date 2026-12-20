@@ -54,7 +54,7 @@ func EmitAnnotationEdge(
 			EndLine:   line,
 			Language:  lang,
 			Meta: map[string]any{
-				"kind":     "annotation",
+				"kind":      "annotation",
 				"synthetic": true,
 			},
 		})

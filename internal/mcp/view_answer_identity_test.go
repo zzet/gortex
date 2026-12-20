@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -7,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -340,19 +341,6 @@ func TestBaseRiderCarriesNoAnswerIdentity(t *testing.T) {
 	for _, field := range answerIdentityFields {
 		require.NotContains(t, rider, field, "a base answer carries worktree identity %s: %v", field, rider)
 	}
-}
-
-// provingFreshnessWaiter is the lifecycle's two halves: the proof and the
-// ticket.
-type provingFreshnessWaiter struct {
-	*fakeFreshnessWaiter
-	proofs atomic.Int32
-	prove  func(checkoutID, root string) (indexer.CheckoutFreshProof, error)
-}
-
-func (p *provingFreshnessWaiter) ProveCheckoutFresh(_ context.Context, checkoutID, root string) (indexer.CheckoutFreshProof, error) {
-	p.proofs.Add(1)
-	return p.prove(checkoutID, root)
 }
 
 // A route the proof shows current answers fresh without a ticket, and the

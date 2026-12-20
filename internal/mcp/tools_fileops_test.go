@@ -1,7 +1,8 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,15 +12,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func decodeFileOpsResult(t *testing.T, result *mcplib.CallToolResult) map[string]any {
-	t.Helper()
-	require.NotEmpty(t, result.Content)
-	text := result.Content[0].(mcplib.TextContent).Text
-	var resp map[string]any
-	require.NoError(t, json.Unmarshal([]byte(text), &resp))
-	return resp
-}
 
 func TestWriteFile_CreatesNewFile(t *testing.T) {
 	srv, dir := setupTestServer(t)

@@ -32,15 +32,15 @@ func TestIsSymbolQuery_NegativeCases(t *testing.T) {
 	cases := []string{
 		"",
 		"   ",
-		"validate user token",  // multi-word NL
-		"the user manager",     // multi-word NL
-		"what does this do",    // multi-word NL
-		"http server",          // multi-word despite identifier-shaped tokens
-		"single",               // single lowercase word — too ambiguous
-		"a",                    // single letter
-		"A",                    // single uppercase letter (still too ambiguous)
-		"42",                   // pure digits
-		"...",                  // pure punctuation
+		"validate user token", // multi-word NL
+		"the user manager",    // multi-word NL
+		"what does this do",   // multi-word NL
+		"http server",         // multi-word despite identifier-shaped tokens
+		"single",              // single lowercase word — too ambiguous
+		"a",                   // single letter
+		"A",                   // single uppercase letter (still too ambiguous)
+		"42",                  // pure digits
+		"...",                 // pure punctuation
 	}
 	for _, q := range cases {
 		if IsSymbolQuery(q) {

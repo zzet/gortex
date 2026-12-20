@@ -52,8 +52,8 @@ func stateDir() (string, bool) {
 //
 // AF_UNIX socket paths have a length limit (~104 bytes on macOS, 108 on Linux
 // and Windows). An auto-computed path that would exceed it — a deeply-nested
-// home directory, a long $XDG_RUNTIME_DIR — is replaced by a short, stable
-// temp-dir fallback (clampSocketPath) so the listener binds instead of failing.
+// home directory, a long $XDG_RUNTIME_DIR — is shortened in the temp directory.
+// On Unix, if TMPDIR is also too long, try the user's default Gortex cache.
 // An explicit $GORTEX_DAEMON_SOCKET override is honoured verbatim: the user
 // chose that path and gets a loud failure if it's too long, never a silent
 // redirect.
@@ -88,16 +88,30 @@ func socketAddrMax() int {
 	return 108
 }
 
-// clampSocketPath returns p unchanged when it is short enough to bind, else a
-// short temp-dir fallback derived from a stable hash of p — so two daemons that
-// would have used different over-long paths still get distinct sockets.
+// clampSocketPath keeps short paths unchanged and hashes longer ones so
+// daemons with different automatic paths still get distinct sockets.
 func clampSocketPath(p string) string {
 	if len(p) < socketAddrMax() {
 		return p
 	}
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(p))
-	return filepath.Join(os.TempDir(), fmt.Sprintf("gx-%08x.sock", h.Sum32()))
+	fallback := filepath.Join(os.TempDir(), fmt.Sprintf("gx-%08x.sock", h.Sum32()))
+	if len(fallback) < socketAddrMax() || runtime.GOOS == "windows" {
+		return fallback
+	}
+
+	// Keep all 32 hash bits in a shorter filename. Scope these new names
+	// to the user even if two users share the same temporary directory.
+	_, _ = fmt.Fprintf(h, "\x00%d", os.Geteuid())
+	name := fmt.Sprintf("g%08x.sock", h.Sum32())
+	for _, dir := range []string{os.TempDir(), filepath.Join(platform.Home(), "cache")} {
+		if path := filepath.Join(dir, name); filepath.IsAbs(path) && len(path) < socketAddrMax() {
+			return path
+		}
+	}
+	// If neither location fits, the user can set GORTEX_DAEMON_SOCKET.
+	return fallback
 }
 
 // PIDFilePath returns the path of the daemon PID file. The daemon writes

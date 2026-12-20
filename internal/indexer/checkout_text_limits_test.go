@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -51,18 +53,6 @@ func TestChooseSearcherReleases(t *testing.T) {
 	assert.Empty(t, chooseSearcherReleases(recent, 1, idle, protect, now),
 		"indexes in active use are never dropped: the cap is soft")
 	assert.Empty(t, chooseSearcherReleases(slots[2:4], 4, idle, protect, now), "under the cap nothing goes")
-}
-
-// searcherCoordinator registers a bare coordinator holding a built index
-// last used `ago` before the lifecycle's clock.
-func (tl *capTestLifecycle) searcherCoordinator(t *testing.T, id string, ago time.Duration) *CheckoutCoordinator {
-	t.Helper()
-	c := tl.add(id, ago)
-	c.textIndex = trigram.Build(t.TempDir(), nil)
-	c.textKey = "key"
-	c.textLive.Store(true)
-	c.noteTextUse(tl.clockNow.Add(-ago))
-	return c
 }
 
 func TestCheckoutSearcherIdleRelease(t *testing.T) {

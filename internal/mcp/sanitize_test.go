@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -136,15 +138,4 @@ func TestSanitizeEnabledFromEnv(t *testing.T) {
 	if !sanitizeEnabledFromEnv() {
 		t.Error("GORTEX_MCP_SANITIZE=1 should enable")
 	}
-}
-
-// resultText concatenates a tool result's text content.
-func resultText(res *mcp.CallToolResult) string {
-	var b strings.Builder
-	for _, c := range res.Content {
-		if tc, ok := c.(mcp.TextContent); ok {
-			b.WriteString(tc.Text)
-		}
-	}
-	return b.String()
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"os"
 	"path/filepath"
 	"sort"
@@ -52,7 +53,7 @@ func (s *Server) registerCodingTools() {
 
 	s.addTool(
 		mcp.NewTool("explain_change_impact",
-			mcp.WithDescription("Given a list of symbols you plan to modify, returns risk-tiered blast radius: d=1 will break, d=2 likely affected, d=3 needs testing. Includes affected processes and communities."),
+			mcp.WithDescription("Estimate the blast radius of changing declarations. Total affected includes direct dependents (depth 1) and indirect dependents (depths 2 and 3), counted once at the nearest depth. Locals and parameters are not dependents or supported targets; select their enclosing declaration. Verified parameter types count through the declaring callable. Totals include inferred parameter-type users (inferred_count); inspect these signatures separately. Their callers are not followed and they do not raise risk. Aliases without a resolved type edge can be missed. Includes affected processes and communities."),
 			mcp.WithString("ids", mcp.Required(), mcp.Description("Comma-separated list of symbol IDs to modify")),
 			mcp.WithBoolean("summary_only", mcp.Description("Return only by_depth_counts (e.g. {1:3, 2:12}) and drop the per-depth row lists — the cheapest blast-radius shape when you only need the headline counts.")),
 			mcp.WithNumber("offset", mcp.Description("Skip this many affected rows (in depth order) before returning by_depth — pairs with limit to page a large blast radius.")),
@@ -207,6 +208,7 @@ func (s *Server) registerCodingTools() {
 			mcp.WithString("new_name", mcp.Required(), mcp.Description("New name for the symbol")),
 			mcp.WithBoolean("dry_run", mcp.Description("Preview only: compute and verify every edit but write nothing. Returns status \"would_apply\" with the same edits and per-file new_sha the real call would produce. Default false — the call writes.")),
 			mcp.WithBoolean("allow_parse_errors", mcp.Description("Bypass the pre-write parse gate. By default a rename that would leave any affected file with new tree-sitter parse errors is refused before anything is written; set true to rename anyway.")),
+			withCompactParam(),
 		),
 		s.handleRenameSymbol,
 	)
@@ -217,20 +219,17 @@ func (s *Server) registerCodingTools() {
 			mcp.WithString("task", mcp.Required(), mcp.Description("Natural language description of what you want to do (e.g. 'add a new MCP tool called list_files')")),
 			mcp.WithString("entry_point", mcp.Description("Optional symbol ID or file path to start from")),
 			mcp.WithNumber("max_symbols", mcp.Description("Max symbols to include source for (default: 5)")),
-			mcp.WithString("fidelity", mcp.Description("Set to \"graded\" to add a context_manifest: focus symbols at full source, their caller/callee adjacency ring as elided signature stubs, and the keyword-match remainder as outline-only entries — all packed under one token budget. Default \"flat\" keeps the legacy relevant_symbols shape.")),
 			mcp.WithNumber("token_budget", mcp.Description("Token ceiling for the graded-fidelity manifest (default 8000). Entries are demoted full → compressed → outline as the budget fills. Ignored unless fidelity is \"graded\".")),
-			mcp.WithBoolean("estimate", mcp.Description("Dry-run: skip assembling the payload and return only a token-cost projection (projected_tokens plus per-tier counts) for the task at the chosen fidelity, so the caller can budget before fetching the real context.")),
-			mcp.WithString("if_none_match", mcp.Description("Pack-root etag from a previous smart_context response. When the recomputed pack root matches — nothing the pack covers has changed — the tool returns not_modified instead of resending the payload, turning a repeated call on an unchanged repo into a near-zero-token no-op.")),
-			mcp.WithString("delta_from", mcp.Description("Pack root (etag) of a prior smart_context pack the caller still holds. Instead of re-emitting the full pack, the tool returns a `pack_delta` block — symbols/files/edges added, removed, or changed vs that prior pack — so an incrementally-shifted working set re-delivers only the diff. When the delta is materially smaller than the full pack the bulky symbol lists are dropped (merge the delta into your held pack); the response's `etag` still identifies the full pack for the next delta_from. If the prior pack is no longer cached the full pack is returned with `pack_delta.available=false`.")),
 			mcp.WithString("format", mcp.Description("Output format: json (default), gcx (GCX1 compact wire format), or toon")),
 			mcp.WithNumber("max_bytes", mcp.Description("Cap the marshaled response at this many bytes. The longest list is trimmed; truncation metadata rides on the response. Omit for no cap.")),
 			mcp.WithString("repo", mcp.Description("Filter results to a specific repository prefix")),
 			mcp.WithString("project", mcp.Description("Filter results to repositories in a specific project")),
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — restricts results to that scope's repositories.")),
-			mcp.WithString("path", mcp.Description("Restrict the assembled context to one or more sub-paths (comma-separated) -- a monorepo-service slice. Anchored, slash-segment-boundary prefixes relative to the repo root. Unions with an inline path: clause in the task and a scope's saved paths.")),
 			mcp.WithBoolean("include_call_paths", mcp.Description("Opt in to the in-pack anchored call-paths section (off by default). Overrides the project's smart_context.in_pack config for this call.")),
 			mcp.WithBoolean("include_flows", mcp.Description("Opt in to the in-pack flow-spine and dynamic-boundary section (off by default). Overrides the project's smart_context.in_pack config for this call.")),
 			mcp.WithBoolean("include_confidence", mcp.Description("Opt in to the in-pack retrieval-confidence verdict (off by default). Overrides the project's smart_context.in_pack config for this call.")),
+			withSmartContextPackParams(""),
+			withScopeParams("ref", "workspace"),
 		),
 		s.handleSmartContext,
 	)
@@ -262,6 +261,7 @@ func (s *Server) registerCodingTools() {
 			mcp.WithString("project", mcp.Description("Narrow to the repositories in a project, clamped to the session workspace.")),
 			mcp.WithString("workspace", mcp.Description("Restrict to the active workspace slug; daemon sessions may only name their own workspace.")),
 			mcp.WithString("scope", mcp.Description("Name of a saved scope (see save_scope) — its repositories narrow the feed, clamped to the session workspace.")),
+			withScopeParams("ref"),
 		),
 		s.handleGetRecentChanges,
 	)
@@ -403,6 +403,9 @@ func (s *Server) handleGetEditingContext(ctx context.Context, req mcp.CallToolRe
 				return nil, errProjectedSourceMoved
 			}
 			bundle = s.canonicalEditingContext(ctx, fp, canonical)
+			if bundle == nil && ctx.Err() == nil && s.metadataReadRetryScope(req) {
+				return metadataTransientResult(ErrCodeProjectionSuperseded, "get_editing_context: "+bundleErr.Error(), ""), nil
+			}
 		}
 		if bundle == nil {
 			return mcp.NewToolResultError("get_editing_context: " + bundleErr.Error()), nil
@@ -1297,6 +1300,18 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 	if !ok {
 		return mcp.NewToolResultError("ids is required"), nil
 	}
+	// allow_secrets serves withheld values verbatim, so only a JSON boolean
+	// turns it on: GetBool would also take the string "true" (#2289). An
+	// explicit null counts as absent, because clients send null for unset
+	// optional parameters, and it never turns secrets on.
+	allowSecrets := false
+	if raw, present := req.GetArguments()["allow_secrets"]; present && raw != nil {
+		value, isBool := raw.(bool)
+		if !isBool {
+			return mcp.NewToolResultError("allow_secrets must be a boolean"), nil
+		}
+		allowSecrets = value
+	}
 
 	var files []string
 	seenFiles := make(map[string]bool, len(ids))
@@ -1443,7 +1458,7 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 				} else {
 					source, fromLine, totalFileChars, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, contextLines)
 					entry["start_line"], entry["end_line"] = ns.startLine, ns.endLine
-					if red, did := s.maybeRedactNodeSource(node, req.GetBool("allow_secrets", false), source); did {
+					if red, did := s.maybeRedactNodeSource(node, allowSecrets, source); did {
 						source = red
 					}
 					entry["source"] = source
@@ -1628,10 +1643,7 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 		return mcp.NewToolResultError("ids is required"), nil
 	}
 
-	ids := strings.Split(idsStr, ",")
-	for i := range ids {
-		ids[i] = strings.TrimSpace(ids[i])
-	}
+	ids := splitSymbolIDField(idsStr)
 
 	depth := req.GetInt("depth", 3)
 
@@ -2460,8 +2472,10 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 	// and the keyword-match remainder as an outline — all packed
 	// under one token budget.
 	if graded {
-		result["context_manifest"] = s.buildContextManifest(
+		var manifestPending []pendingSavings
+		result["context_manifest"], manifestPending = s.buildContextManifestWithSavings(
 			ctx, relevantSymbols, outlineCandidates, tokenBudget)
+		pending = append(pending, manifestPending...)
 	}
 
 	// 5b. Include cross-repo dependencies when in multi-repo mode.
@@ -2707,6 +2721,22 @@ func (s *Server) buildBlastRadius(ctx context.Context, workingSet []*graph.Node)
 			set[cn.ID] = true
 		}
 	}
+	return formatBlastRadius(callersByFile, func(yield func(*graph.Node) bool) {
+		for _, sym := range workingSet {
+			if sym == nil {
+				continue
+			}
+			for _, tn := range eng.GetTesters(sym.ID) {
+				if !yield(tn) {
+					return
+				}
+			}
+		}
+	})
+}
+
+// formatBlastRadius presents the selected evidence without doing another walk.
+func formatBlastRadius(callersByFile map[string]map[string]bool, testers iter.Seq[*graph.Node]) map[string]any {
 	callerFiles := make([]string, 0, len(callersByFile))
 	for f := range callersByFile {
 		callerFiles = append(callerFiles, f)
@@ -2729,23 +2759,16 @@ func (s *Server) buildBlastRadius(ctx context.Context, workingSet []*graph.Node)
 	type testRef struct{ file, function string }
 	testSeen := make(map[string]bool)
 	var tests []testRef
-	anyTesters := false
-	for _, sym := range workingSet {
-		if sym == nil {
+	for tn := range testers {
+		if tn == nil {
 			continue
 		}
-		for _, tn := range eng.GetTesters(sym.ID) {
-			if tn == nil {
-				continue
-			}
-			anyTesters = true
-			key := tn.FilePath + "\x1f" + tn.Name
-			if testSeen[key] {
-				continue
-			}
-			testSeen[key] = true
-			tests = append(tests, testRef{file: tn.FilePath, function: tn.Name})
+		key := tn.FilePath + "\x1f" + tn.Name
+		if testSeen[key] {
+			continue
 		}
+		testSeen[key] = true
+		tests = append(tests, testRef{file: tn.FilePath, function: tn.Name})
 	}
 	sort.Slice(tests, func(i, j int) bool {
 		if tests[i].file != tests[j].file {
@@ -2773,7 +2796,7 @@ func (s *Server) buildBlastRadius(ctx context.Context, workingSet []*graph.Node)
 		br["covering_tests_total"] = totalTests
 		br["covering_tests_truncated"] = true
 	}
-	if !anyTesters {
+	if totalTests == 0 {
 		br["warning"] = "no covering tests found"
 	}
 	return br
@@ -3552,4 +3575,27 @@ func extractPrefix(name string) string {
 		}
 	}
 	return name
+}
+
+// withSmartContextPackParams declares the smart_context options that
+// export_context also honours: handleExportContext forwards its whole request
+// to handleSmartContext, so both tools declare them from one definition.
+//
+// resultNote is appended to the options whose effect shows up as result
+// fields (projected_tokens, not_modified, pack_delta / etag). smart_context
+// passes "". export_context passes a note, because it renders Markdown by
+// default and those fields appear only with format: json.
+func withSmartContextPackParams(resultNote string) mcp.ToolOption {
+	opts := []mcp.ToolOption{
+		mcp.WithString("fidelity", mcp.Description("Set to \"graded\" to add a context_manifest: focus symbols at full source, their caller/callee adjacency ring as elided signature stubs, and the keyword-match remainder as outline-only entries — all packed under one token budget. Default \"flat\" keeps the legacy relevant_symbols shape.")),
+		mcp.WithBoolean("estimate", mcp.Description("Dry-run: skip assembling the payload and return only a token-cost projection (projected_tokens plus per-tier counts) for the task at the chosen fidelity, so the caller can budget before fetching the real context."+resultNote)),
+		mcp.WithString("if_none_match", mcp.Description("Pack-root etag from a previous smart_context response. When the recomputed pack root matches — nothing the pack covers has changed — the tool returns not_modified instead of resending the payload, turning a repeated call on an unchanged repo into a near-zero-token no-op."+resultNote)),
+		mcp.WithString("delta_from", mcp.Description("Pack root (etag) of a prior smart_context pack the caller still holds. Instead of re-emitting the full pack, the tool returns a `pack_delta` block — symbols/files/edges added, removed, or changed vs that prior pack — so an incrementally-shifted working set re-delivers only the diff. When the delta is materially smaller than the full pack the bulky symbol lists are dropped (merge the delta into your held pack); the response's `etag` still identifies the full pack for the next delta_from. If the prior pack is no longer cached the full pack is returned with `pack_delta.available=false`."+resultNote)),
+		mcp.WithString("path", mcp.Description("Restrict the assembled context to one or more sub-paths (comma-separated) -- a monorepo-service slice. Anchored, slash-segment-boundary prefixes relative to the repo root. Unions with an inline path: clause in the task and a scope's saved paths.")),
+	}
+	return func(t *mcp.Tool) {
+		for _, opt := range opts {
+			opt(t)
+		}
+	}
 }
