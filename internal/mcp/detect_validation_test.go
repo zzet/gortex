@@ -106,6 +106,42 @@ func TestUnknownRepoReceiptBlocksOtherRepo(t *testing.T) {
 	require.NotEmpty(t, detect["changed_symbols"])
 }
 
+func TestDetectUnknownRepoReceiptReturnsCheckoutFileOnly(t *testing.T) {
+	stack := newViewStack(t)
+	require.NotEmpty(t, stack.otherRoot)
+	edit := filepath.Join(stack.worktreeRoot, "edit.go")
+	require.NoError(t, os.WriteFile(edit, []byte(primitiveWorktreeSource), 0o644))
+	checkoutMutationGit(t, stack.worktreeRoot, "init", "--initial-branch=main")
+	checkoutMutationGit(t, stack.worktreeRoot, "add", "-A")
+	checkoutMutationGit(t, stack.worktreeRoot, "commit", "-m", "before")
+	require.NoError(t, os.WriteFile(edit, []byte("package repo\n\nfunc New() { println(\"changed\") }\n"), 0o644))
+
+	otherPath := filepath.Join(stack.otherRoot, "other.go")
+	failedFreshnessReceipt(stack.srv, "receipt-known-other", "other", otherPath, 1)
+	detect := func() map[string]any {
+		t.Helper()
+		return lifecycleResultPayload(t, stack.callRegisteredWithView(t, "detect_changes",
+			map[string]any{"scope": "unstaged", "format": "json"}))
+	}
+	ready := detect()
+	require.Equal(t, "repo", ready["repo"])
+	require.Equal(t, stack.worktreeRoot, ready["repo_root"])
+	require.NotEmpty(t, ready["changed_symbols"], "a known failure in the other repo must leave the exact checkout usable")
+
+	failedFreshnessReceipt(stack.srv, "receipt-unknown-other", "", otherPath, 2)
+	blocked := detect()
+	require.Equal(t, "repo", blocked["repo"])
+	require.Equal(t, stack.worktreeRoot, blocked["repo_root"])
+	require.Equal(t, ready["changed_files"], blocked["changed_files"])
+	require.Equal(t, ready["file_changes"], blocked["file_changes"])
+	require.NotEmpty(t, blocked["changed_files"])
+	require.Empty(t, blocked["changed_symbols"])
+	require.Equal(t, false, blocked["complete"])
+	require.Equal(t, "failed", blocked["graph_status"])
+	require.Equal(t, "UNKNOWN", blocked["risk"])
+	require.Contains(t, blocked["detail"], "receipt-unknown-other")
+}
+
 // The zero-symbol arm answers risk NONE even while the only changed file has a
 // terminally failed receipt: the label says the graph never read the file, the
 // risk says nothing changed. #1068 makes this risk UNKNOWN; that change flips
