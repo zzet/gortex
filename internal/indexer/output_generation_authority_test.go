@@ -492,6 +492,7 @@ func outputMutationEntryValue(identifier string) (string, bool) {
 		"OutputEntryReresolveFileScoped":     OutputEntryReresolveFileScoped,
 		"OutputEntryDeferredPasses":          OutputEntryDeferredPasses,
 		"OutputEntryRepositoryTopology":      OutputEntryRepositoryTopology,
+		"OutputEntryStartupOrphanPurge":      OutputEntryStartupOrphanPurge,
 		"OutputEntryIndexRepo":               OutputEntryIndexRepo,
 		"OutputEntryIncrementalDiscoverRepo": OutputEntryIncrementalDiscoverRepo,
 		"OutputEntryGitWatcherFinalize":      OutputEntryGitWatcherFinalize,
