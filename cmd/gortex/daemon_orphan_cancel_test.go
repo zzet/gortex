@@ -18,6 +18,8 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/search"
 )
 
 // Admission is held before real SQL work. This distinguishes lost cancellation
@@ -271,9 +273,11 @@ func TestWarmupOrphanPurgePreservesRetrackedPrefix(t *testing.T) {
 type deferredStartupOrphanStore struct {
 	*store_sqlite.Store
 	finalized bool
+	cancel    context.CancelFunc
 }
 
 func (s *deferredStartupOrphanStore) DrainStartupOrphanBaseRowsContext(context.Context, string, func(string, int)) error {
+	s.cancel()
 	return store_sqlite.ErrStartupOrphanDeferred
 }
 
@@ -286,9 +290,11 @@ func TestStartupOrphanDeferralSkipsFinalSweep(t *testing.T) {
 	f := newWarmupWALRetryFixture(t)
 	const oldID = "gone/main.go::Old"
 	f.g.AddNode(&graph.Node{ID: oldID, Kind: graph.KindFunction, RepoPrefix: "gone", FilePath: "gone/main.go"})
-	store := &deferredStartupOrphanStore{Store: f.g}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store := &deferredStartupOrphanStore{Store: f.g, cancel: cancel}
 	f.state.graph = store
-	f.state.purgeStartupOrphans(t.Context(), zap.NewNop(), nil, nil, nil)
+	f.state.purgeStartupOrphans(ctx, zap.NewNop(), nil, nil, nil)
 	require.False(t, store.finalized)
 	require.NotNil(t, f.g.GetNode(oldID))
 	status := f.state.orphanPurge.Load()
@@ -353,4 +359,44 @@ func TestStartupOrphanCancellationKeepsCommittedProgress(t *testing.T) {
 	require.Equal(t, progress.NodesRemoved, terminal.NodesRemoved)
 	require.Len(t, f.g.GetRepoNodes(prefix), remaining)
 	require.Equal(t, []string{prefix}, f.g.OrphanRepoPrefixes([]string{"survivor"}))
+}
+
+func TestStartupOrphanRestartKeepsConfiguredTrackPending(t *testing.T) {
+	const prefix = "gone"
+	const oldID = "gone/old.go::Old"
+	const newID = "gone/main.go::Fresh"
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.sqlite")
+	first, err := store_sqlite.Open(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = first.Close() })
+	first.AddNode(&graph.Node{ID: oldID, Kind: graph.KindFunction, Name: "Old", FilePath: "gone/old.go", RepoPrefix: prefix})
+	require.NoError(t, first.ClaimStartupOrphan(t.Context(), prefix))
+	require.NoError(t, first.Close())
+
+	reopened, err := store_sqlite.Open(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "main.go"), []byte("package fresh\nfunc Fresh() {}\n"), 0o600))
+	entry := config.RepoEntry{Path: root, Name: prefix}
+	cm, err := config.NewConfigManager(filepath.Join(dir, "config.yaml"))
+	require.NoError(t, err)
+	cm.Global().ReplaceRepos([]config.RepoEntry{entry})
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	mi := indexer.NewMultiIndexer(reopened, reg, search.NewNull(), cm, zap.NewNop())
+	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+	state := &daemonState{graph: reopened, multiIndexer: mi, configManager: cm}
+
+	_, err = mi.TrackRepoCtx(t.Context(), entry)
+	require.ErrorIs(t, err, indexer.ErrStartupOrphanPending)
+	require.Nil(t, reopened.GetNode(newID))
+	require.NotNil(t, reopened.GetNode(oldID))
+	state.purgeStartupOrphans(t.Context(), zap.NewNop(), []config.RepoEntry{entry}, nil, nil)
+	require.False(t, reopened.StartupOrphanPending(prefix))
+	require.Nil(t, reopened.GetNode(oldID))
+	_, err = mi.TrackRepoCtx(t.Context(), entry)
+	require.NoError(t, err)
+	require.NotNil(t, reopened.GetNode(newID))
 }
