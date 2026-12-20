@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -8,12 +10,6 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
-
-	"github.com/zzet/gortex/internal/config"
-	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/indexer"
-	"github.com/zzet/gortex/internal/query"
 )
 
 // symlinkSecretMarker is the canary written to the out-of-repo file. No
@@ -121,14 +117,4 @@ func TestSearchTextStillFollowsInRepoSymlink(t *testing.T) {
 	}
 	require.Contains(t, paths, filepath.ToSlash(filepath.Join("pkg", "linked.go")),
 		"an in-repo symlink must stay indexed and searchable; got %v", paths)
-}
-
-func newSymlinkTestServer(t *testing.T, repo string) *Server {
-	t.Helper()
-	g := graph.New()
-	cfg := config.Default()
-	idx := indexer.New(g, testRegistry(), cfg.Index, zap.NewNop())
-	_, err := idx.Index(repo)
-	require.NoError(t, err)
-	return NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
 }

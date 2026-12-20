@@ -19,10 +19,14 @@ type hidingImpactReader struct {
 	probes int
 }
 
-func (r *hidingImpactReader) ImpactReachContext(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit, truncated bool) {
+func (r *hidingImpactReader) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	return graph.ReadImpactEdges(ctx, r.Reader, ids, q)
+}
+
+func (r *hidingImpactReader) ImpactReachContext(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status) {
 	r.probes++
 	if r.miss {
-		return nil, nil, nil, false, false
+		return nil, nil, nil, false, reach.Status{}
 	}
 	return reach.LookupFilteredContext(ctx, r.store, seedID, func(rows map[string][]*graph.Edge) map[string][]*graph.Edge {
 		out := make(map[string][]*graph.Edge, len(rows))
@@ -96,5 +100,20 @@ func TestAnalyzeImpactReaderReachMissWalksLive(t *testing.T) {
 	}
 	if got := idSet(result.ByDepth[1]); !setsEqual(got, []string{"b.go::Direct", "e.go::Hidden"}) {
 		t.Fatalf("depth 1 = %v, want the live walk's Direct and Hidden", got)
+	}
+}
+
+func TestAnalyzeImpactOmitsReachModeBeforeTraversal(t *testing.T) {
+	g := newHidingImpactGraph()
+	empty := AnalyzeImpactContext(t.Context(), g, nil, nil, nil)
+	if empty.ReachMode != "" {
+		t.Fatalf("no seeds: reach mode = %q", empty.ReachMode)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	canceled := AnalyzeImpactContext(ctx, g, []string{"a.go::Seed"}, nil, nil)
+	if canceled.ReachMode != "" || !canceled.Truncated {
+		t.Fatalf("canceled before traversal: reach mode = %q, truncated = %t", canceled.ReachMode, canceled.Truncated)
 	}
 }

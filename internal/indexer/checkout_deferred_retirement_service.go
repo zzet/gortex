@@ -260,7 +260,9 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 			l.deferredRetirementLastRemoved.Store(time.Now().Unix())
 			l.forgetDeferredRetirement(generationID, owners[generationID], true)
 			l.unparkRetirement(generationID)
-			// The Store reported the base the removal released.
+			if progress.ReleasedSupersededBase > 0 {
+				l.oweRetirement(progress.ReleasedSupersededBase)
+			}
 		} else if errors.Is(retireErr, store_sqlite.ErrCatalogNotFound) {
 			l.forgetDeferredRetirement(generationID, owners[generationID], false)
 		} else if retirementStillReferenced(retireErr) {
@@ -270,8 +272,13 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 			// inUseNow(), drop live coordinator-owned servable entries before
 			// falling back to parking.
 			var referenced *store_sqlite.GenerationReferencedError
-			allowRouted := errors.As(retireErr, &referenced) && referenced.Refs.Routed
-			if l.dropCoordinatorOwnedRetainedDebt(burstCtx, generationID, owners[generationID], allowRouted) {
+			hasRefs := errors.As(retireErr, &referenced)
+			allowRouted := hasRefs && referenced.Refs.Routed
+			allowGraphActive := hasRefs && referenced.Refs.GraphActive
+			allowContractAttached := hasRefs && referenced.Refs.ContractAttached
+			if l.dropCoordinatorOwnedRetainedDebt(burstCtx, generationID, owners[generationID], allowRouted) ||
+				(allowGraphActive && l.dropLiveDedicatedActiveDebt(burstCtx, generationID, owners[generationID])) ||
+				(allowContractAttached && l.dropLiveContractAttachedDebt(burstCtx, generationID, owners[generationID])) {
 				dropped = true
 			} else if burstCtx.Err() != nil {
 				// Burst deadline/preemption expired while checking servability; stop
@@ -356,7 +363,8 @@ func (l *CheckoutLifecycle) dropCoordinatorOwnedRetainedDebt(
 		return false
 	}
 	inMem := l.anyRegisteredCoordinatorRetains(generationID) ||
-		(allowRouted && l.anyRegisteredCoordinatorRoutedHint(generationID))
+		(allowRouted && l.anyRegisteredCoordinatorRoutedHint(generationID)) ||
+		l.anyParkedCheckoutRetains(generationID, l.clock(), allowRouted)
 	if !inMem && !allowRouted {
 		return false
 	}
@@ -381,8 +389,76 @@ func (l *CheckoutLifecycle) dropCoordinatorOwnedRetainedDebt(
 	l.unparkRetirement(generationID)
 
 	if !l.anyRegisteredCoordinatorRetains(generationID) &&
-		(!allowRouted || !l.anyRegisteredCoordinatorRoutedHint(generationID)) {
+		(!allowRouted || !l.anyRegisteredCoordinatorRoutedHint(generationID)) &&
+		!l.anyParkedCheckoutRetains(generationID, l.clock(), allowRouted) {
 		l.oweRetirement(generationID)
 	}
 	return true
+}
+
+// dropLiveCatalogDebt clears false-positive retirement debt when generationID
+// is servable, outside any build flight, and still satisfies stillLive. The
+// second stillLive check is a plain read to re-owe an immediate concurrent
+// pointer advance or detach; if one lands after it, rediscovery (each sweep
+// pass, and orphanedGenerations at startup) is the safety net.
+func (l *CheckoutLifecycle) dropLiveCatalogDebt(
+	ctx context.Context,
+	generationID int64,
+	owner *CheckoutCoordinator,
+	stillLive func(*store_sqlite.Catalog, store_sqlite.ViewGeneration) bool,
+) bool {
+	if l == nil || generationID <= 0 {
+		return false
+	}
+	if l.store != nil && l.store.PayloadBuildFlightActive(generationID) {
+		return false
+	}
+	cat := l.catalogHandle()
+	if cat == nil {
+		return false
+	}
+	row, found, err := cat.GetViewGeneration(ctx, generationID)
+	if err != nil || !found || !servableGeneration(row.State) || !stillLive(cat, row) {
+		return false
+	}
+	l.forgetDeferredRetirement(generationID, owner, false)
+	for _, coordinator := range l.registeredCoordinators() {
+		coordinator.mu.Lock()
+		delete(coordinator.backlog, generationID)
+		coordinator.mu.Unlock()
+	}
+	l.unparkRetirement(generationID)
+	if !stillLive(cat, row) {
+		l.oweRetirement(generationID)
+	}
+	return true
+}
+
+// dropLiveDedicatedActiveDebt clears false-positive retirement debt for a
+// dedicated graph's current active base generation (including re-adopted
+// pre-floor superseded bases).
+func (l *CheckoutLifecycle) dropLiveDedicatedActiveDebt(
+	ctx context.Context, generationID int64, owner *CheckoutCoordinator,
+) bool {
+	return l.dropLiveCatalogDebt(ctx, generationID, owner, func(cat *store_sqlite.Catalog, row store_sqlite.ViewGeneration) bool {
+		if !dedicatedBaseGenerationRow(row) {
+			return false
+		}
+		dg, found, err := cat.GetDedicatedGraph(ctx, row.GraphID)
+		return err == nil && found && dg.ActiveGenerationID == generationID
+	})
+}
+
+// dropLiveContractAttachedDebt clears false-positive retirement debt for a
+// live contract_analysis generation still referenced by contract attachments.
+func (l *CheckoutLifecycle) dropLiveContractAttachedDebt(
+	ctx context.Context, generationID int64, owner *CheckoutCoordinator,
+) bool {
+	return l.dropLiveCatalogDebt(ctx, generationID, owner, func(cat *store_sqlite.Catalog, row store_sqlite.ViewGeneration) bool {
+		if row.GenerationKind != "contract_analysis" {
+			return false
+		}
+		refs, err := cat.ViewGenerationReferences(ctx, generationID)
+		return err == nil && refs.ContractAttached
+	})
 }

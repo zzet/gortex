@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -6,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -64,6 +65,61 @@ func TestSourceNameSearchPendingUsesCurrentDeclarations(t *testing.T) {
 	require.False(t, res.IsError, viewResultText(t, res))
 	require.NoError(t, json.Unmarshal([]byte(viewResultText(t, res)), &answer))
 	require.Empty(t, answer.Results, "disk deletion must remove the current declaration")
+}
+
+func TestSourceNameSearchShortCallerDeadline(t *testing.T) {
+	srv, root := setupTestServer(t)
+	view := &requestView{sourceScope: "declarations", viewRoot: root}
+	ctx, cancel := context.WithTimeout(withRequestView(context.Background(), view), time.Second)
+	defer cancel()
+	res, err := srv.handleSearchSymbols(ctx, makeReq("search_symbols", map[string]any{"query": "helper", "format": "json"}))
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	require.Contains(t, viewResultText(t, res), "main.go::helper")
+}
+
+func TestSourceNameSearchCoverage(t *testing.T) {
+	srv, root := setupTestServer(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "hidden_test.go"), []byte("package main\nfunc TestHidden() {}\n"), 0o644))
+	srv.indexer.SetExcludePatterns([]string{"**/*_test.go"})
+	ctx := withRequestView(t.Context(), &requestView{sourceScope: "declarations", viewRoot: root})
+	for _, tc := range []struct {
+		path, coverage string
+		scanned        int
+	}{
+		{"main.go", "complete", 1},
+		{"absent.go", "no_eligible_files", 0},
+		{"hidden_test.go", "excluded_by_policy", 0},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			res, err := srv.handleSearchSymbols(ctx, makeReq("search_symbols", map[string]any{"query": "TestHidden", "path": tc.path}))
+			require.NoError(t, err)
+			require.False(t, res.IsError, viewResultText(t, res))
+			got := resultJSON(t, res)
+			require.Empty(t, got["results"])
+			evidence := got["source_evidence"].(map[string]any)
+			require.Equal(t, tc.coverage, evidence["coverage"])
+			require.Equal(t, tc.coverage == "complete", evidence["corpus_complete"])
+			require.Equal(t, float64(tc.scanned), evidence["files_scanned"])
+			require.Equal(t, float64(0), evidence["files_parsed"])
+		})
+	}
+}
+
+func TestSourceNameSearchPaginationKeepsCompletedCoverage(t *testing.T) {
+	srv, root := setupTestServer(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "other.go"), []byte("package main\nfunc helperTwo() {}\n"), 0o644))
+	ctx := withRequestView(t.Context(), &requestView{sourceScope: "declarations", viewRoot: root})
+	res, err := srv.handleSearchSymbols(ctx, makeReq("search_symbols", map[string]any{"query": "helper", "limit": 1}))
+	require.NoError(t, err)
+	require.False(t, res.IsError, viewResultText(t, res))
+	got := resultJSON(t, res)
+	require.Equal(t, true, got["truncated"])
+	require.NotEmpty(t, got["next_cursor"])
+	evidence := got["source_evidence"].(map[string]any)
+	require.Equal(t, float64(2), evidence["files_scanned"])
+	require.Equal(t, true, evidence["corpus_complete"])
+	require.Equal(t, "complete", evidence["coverage"])
 }
 
 func TestSourceNameSearchQualifiedNamePrefilter(t *testing.T) {
@@ -137,31 +193,6 @@ func TestSourceNameSearchRetainsGraphDispatchForGraphRequirements(t *testing.T) 
 	require.Nil(t, resolve(map[string]any{"query": "how request validation works", "query_class": "symbol"}, capabilityRequest{}), "pinning symbol class cannot turn a concept into literal declaration lookup")
 	require.Nil(t, resolve(map[string]any{"query": "Keeper"}, capabilityRequest{required: []graphview.CapabilityID{graphview.CapSyntaxGraph}}))
 	require.Nil(t, resolve(map[string]any{"query": "Keeper"}, capabilityRequest{requireComplete: true}))
-}
-
-type sourceNameCountingExtractor struct {
-	parser.Extractor
-	mu    sync.Mutex
-	paths []string
-}
-
-func (e *sourceNameCountingExtractor) Extract(path string, content []byte) (*parser.ExtractionResult, error) {
-	e.mu.Lock()
-	e.paths = append(e.paths, path)
-	e.mu.Unlock()
-	return e.Extractor.Extract(path, content)
-}
-
-func (e *sourceNameCountingExtractor) snapshotPaths() []string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return append([]string(nil), e.paths...)
-}
-
-func (e *sourceNameCountingExtractor) resetPaths() {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.paths = nil
 }
 
 func TestSourceNameGoEscapesDoNotParseUnrelatedFiles(t *testing.T) {

@@ -30,6 +30,22 @@ type scopedFileGrant struct {
 	overlay *daemon.OverlayFile
 }
 
+// fileGrantDiscoveryInterrupted distinguishes an incomplete grant enumeration
+// from an error inspecting a grant that was reached. Unwrap keeps errors.Is
+// usable for callers that treat context expiry as the cause.
+type fileGrantDiscoveryInterrupted struct {
+	err error
+}
+
+func (e fileGrantDiscoveryInterrupted) Error() string {
+	if e.err == nil {
+		return "file grant discovery interrupted"
+	}
+	return e.err.Error()
+}
+
+func (e fileGrantDiscoveryInterrupted) Unwrap() error { return e.err }
+
 func (s *Server) fileGrants(ctx context.Context, req mcp.CallToolRequest, scope ResolvedScope, exact string, pathFilter []string) iter.Seq2[scopedFileGrant, error] {
 	return func(yield func(scopedFileGrant, error) bool) {
 		if s.configManager == nil {
@@ -39,8 +55,19 @@ func (s *Server) fileGrants(ctx context.Context, req mcp.CallToolRequest, scope 
 			return
 		}
 		entries := s.configManager.Global().GrantedFileRepos()
+		if err := ctx.Err(); err != nil {
+			yield(scopedFileGrant{}, fileGrantDiscoveryInterrupted{err: err})
+			return
+		}
 		if len(entries) == 0 {
 			return
+		}
+		yieldInterrupted := func() bool {
+			if err := ctx.Err(); err != nil {
+				yield(scopedFileGrant{}, fileGrantDiscoveryInterrupted{err: err})
+				return false
+			}
+			return true
 		}
 		if exact != "" {
 			var err error
@@ -64,6 +91,9 @@ func (s *Server) fileGrants(ctx context.Context, req mcp.CallToolRequest, scope 
 		session, sessionBound := s.sessionScopeOptions(ctx)
 		seen := make(map[string]bool)
 		for _, entry := range entries {
+			if !yieldInterrupted() {
+				return
+			}
 			if entry.Path == "" {
 				continue
 			}
@@ -84,7 +114,7 @@ func (s *Server) fileGrants(ctx context.Context, req mcp.CallToolRequest, scope 
 				continue
 			}
 			for _, grant := range entry.FileGrants {
-				if ctx.Err() != nil {
+				if !yieldInterrupted() {
 					return
 				}
 				if exact != "" && exact != grant.Path {
@@ -279,56 +309,204 @@ func (s *Server) grantFileNodes(ctx context.Context, req mcp.CallToolRequest, sc
 	}
 }
 
+type grantTextOutcome struct {
+	matches       []enrichedTextMatch
+	scanned       int
+	sawGrant      bool
+	interrupted   bool
+	partialReason string
+}
+
+// grantTextMatches keeps the indexed and canonical pending-file paths'
+// existing error and verification behavior.
 func (s *Server) grantTextMatches(ctx context.Context, req mcp.CallToolRequest, scope ResolvedScope, pathFilter []string, query string, useRegexp bool, limit int, usage *sourceTextUsage) ([]enrichedTextMatch, error) {
-	var matches []enrichedTextMatch
-	var expression *regexp.Regexp
-	for grant, err := range s.fileGrants(ctx, req, scope, "", pathFilter) {
-		if err != nil {
+	outcome, err := s.grantTextMatchesPhase(ctx, ctx, false, req, scope, pathFilter, query, useRegexp, limit, usage)
+	if err != nil {
+		return nil, err
+	}
+	if outcome.interrupted {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		return nil, context.DeadlineExceeded
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return outcome.matches, nil
+}
+
+// grantTextMatchesSource stops starting new grant work at the finalization
+// cutoff while keeping completed, per-file verified rows and reporting the
+// interrupted grant coverage separately.
+func (s *Server) grantTextMatchesSource(parent, phase context.Context, req mcp.CallToolRequest, scope ResolvedScope, pathFilter []string, query string, useRegexp bool, limit int, usage *sourceTextUsage) (grantTextOutcome, error) {
+	return s.grantTextMatchesPhase(parent, phase, true, req, scope, pathFilter, query, useRegexp, limit, usage)
+}
+
+func (s *Server) grantTextMatchesPhase(parent, phase context.Context, partialAllowed bool, req mcp.CallToolRequest, scope ResolvedScope, pathFilter []string, query string, useRegexp bool, limit int, usage *sourceTextUsage) (grantTextOutcome, error) {
+	var outcome grantTextOutcome
+	startScanned := usage.scanned
+	if perr := parent.Err(); perr != nil {
+		return outcome, perr
+	}
+	if phase.Err() != nil {
+		if !partialAllowed {
+			return outcome, phase.Err()
+		}
+		outcome.interrupted = true
+		outcome.partialReason = "deadline_exceeded"
+		return outcome, nil
+	}
+	var expression *regexp.Regexp
+	for grant, err := range s.fileGrants(phase, req, scope, "", pathFilter) {
+		if err != nil {
+			if perr := parent.Err(); perr != nil {
+				return outcome, perr
+			}
+			var interrupted fileGrantDiscoveryInterrupted
+			if errors.As(err, &interrupted) {
+				if partialAllowed {
+					outcome.interrupted = true
+					outcome.partialReason = "deadline_exceeded"
+					break
+				}
+				if interrupted.err != nil {
+					return outcome, interrupted.err
+				}
+				return outcome, phase.Err()
+			}
+			return outcome, err
+		}
+		outcome.sawGrant = true
+		if perr := parent.Err(); perr != nil {
+			return outcome, perr
+		}
+		if phase.Err() != nil {
+			if partialAllowed {
+				outcome.interrupted = true
+				outcome.partialReason = "deadline_exceeded"
+				break
+			}
+			return outcome, phase.Err()
+		}
+		if err := runSourceSearchHook(phase, sourceSearchStageBeforeGrantRead, grant.node.FilePath); err != nil {
+			if perr := parent.Err(); perr != nil {
+				return outcome, perr
+			}
+			if sourceSearchPhaseCutoff(parent, phase, err) || errors.Is(err, errSourceSearchCutoff) {
+				if partialAllowed {
+					outcome.interrupted = true
+					outcome.partialReason = "deadline_exceeded"
+					break
+				}
+				if phase.Err() != nil {
+					return outcome, phase.Err()
+				}
+				return outcome, context.DeadlineExceeded
+			}
+			return outcome, err
+		}
 		if useRegexp && expression == nil {
-			var err error
-			expression, err = regexp.Compile(query)
-			if err != nil {
-				return nil, err
+			var compileErr error
+			expression, compileErr = regexp.Compile(query)
+			if compileErr != nil {
+				return outcome, compileErr
 			}
 		}
 		bound, err := usage.nextReadLimit()
 		if err != nil {
-			return nil, err
+			return outcome, err
 		}
 		raw, _, err := grant.read(bound)
 		if err != nil {
+			if perr := parent.Err(); perr != nil {
+				return outcome, perr
+			}
 			if grant.revokedAfterReadError(err) {
 				continue
 			}
-			return nil, err
+			if !errors.Is(err, indexer.ErrSourceSearchBudget) && sourceSearchPhaseCutoff(parent, phase, err) {
+				if partialAllowed {
+					outcome.interrupted = true
+					outcome.partialReason = "deadline_exceeded"
+					break
+				}
+				if phase.Err() != nil {
+					return outcome, phase.Err()
+				}
+				return outcome, context.DeadlineExceeded
+			}
+			return outcome, err
 		}
 		if grant.overlay != nil && int64(len(grant.overlay.Content)) > bound {
-			return nil, fmt.Errorf("%w: grant overlay byte bound", indexer.ErrSourceSearchBudget)
+			return outcome, fmt.Errorf("%w: grant overlay byte bound", indexer.ErrSourceSearchBudget)
 		}
 		diskSize := len(raw)
 		raw, err = grant.currentContent(raw)
 		if err != nil {
-			return nil, err
+			return outcome, err
 		}
 		usage.files++
 		usage.bytes += int64(max(diskSize, len(raw)))
 		raw, _ = decodedSourceForRead(raw)
 		source := grant.idx.DecodeSourceSearchText(grant.Path, raw)
 		if len(source) > 64<<20 {
-			return nil, fmt.Errorf("%w: decoded grant byte bound", indexer.ErrSourceSearchBudget)
+			return outcome, fmt.Errorf("%w: decoded grant byte bound", indexer.ErrSourceSearchBudget)
 		}
-		if len(matches) >= limit || len(source) == 0 || trigram.IsBinary(source) {
+		if len(outcome.matches) >= limit {
+			continue
+		}
+		if phase.Err() != nil {
+			if partialAllowed {
+				outcome.interrupted = true
+				outcome.partialReason = "deadline_exceeded"
+				break
+			}
+			return outcome, phase.Err()
+		}
+		if trigram.IsBinary(source) {
+			continue
+		}
+		if len(source) == 0 {
+			usage.scanned++
 			continue
 		}
 		red, _ := grant.redact(s, source, false)
 		body := string(source)
-		rows, err := scanSourceLines(ctx, grant.node.FilePath, body, compareFileRedaction(body, red), query, expression, limit-len(matches))
-		if err != nil {
-			return nil, err
+		rows, scanErr := scanSourceLines(phase, grant.node.FilePath, body, compareFileRedaction(body, red), query, expression, limit-len(outcome.matches))
+		if scanErr != nil {
+			if perr := parent.Err(); perr != nil {
+				return outcome, perr
+			}
+			if sourceSearchPhaseCutoff(parent, phase, scanErr) || (phase.Err() != nil && (errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded))) {
+				if partialAllowed {
+					outcome.interrupted = true
+					outcome.partialReason = "deadline_exceeded"
+					break
+				}
+				if phase.Err() != nil {
+					return outcome, phase.Err()
+				}
+				return outcome, context.DeadlineExceeded
+			}
+			return outcome, scanErr
 		}
-		matches = append(matches, rows...)
+		usage.scanned++
+		outcome.matches = append(outcome.matches, rows...)
 	}
-	return matches, ctx.Err()
+	outcome.scanned = usage.scanned - startScanned
+	if perr := parent.Err(); perr != nil {
+		return outcome, perr
+	}
+	if phase.Err() != nil {
+		if !partialAllowed {
+			return outcome, phase.Err()
+		}
+		// Any expired phase means grant enumeration did not complete. Keep
+		// sawGrant false when no eligible grant was established, so callers
+		// report incomplete work without claiming grant existence.
+		outcome.interrupted = true
+		outcome.partialReason = "deadline_exceeded"
+	}
+	return outcome, nil
 }

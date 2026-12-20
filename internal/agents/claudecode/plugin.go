@@ -215,11 +215,11 @@ Then add the marketplace and install the plugin:
 ` + "```sh\nclaude plugin marketplace add gortexhq/claude-plugin\nclaude plugin install gortex@gortex\n```" + `
 
 The plugin covers Claude Code's MCP server, workflow skills, sub-agents and
-hooks. Running ` + "`gortex install`" + ` and ` + "`gortex init`" + ` for Claude Code as well
-registers Gortex twice, which duplicates them. To avoid that, pass
-` + "`--agents-skip claude-code`" + ` to both. This also skips the CLAUDE.md blocks and
-the per-repo community skills under ` + "`.claude/skills/generated/`" + `, which the
-plugin does not provide.
+hooks. While it is enabled, ` + "`gortex install`" + ` and ` + "`gortex init`" + ` leave those to
+it and write only what a plugin cannot: the permission rule for the plugin's
+read-only tools, the CLAUDE.md blocks and the per-repo community skills under
+` + "`.claude/skills/generated/`" + `. ` + "`gortex doctor`" + ` reports a setup that registers
+Gortex twice.
 
 ## Hook posture
 

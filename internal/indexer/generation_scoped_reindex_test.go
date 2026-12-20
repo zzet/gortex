@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -186,12 +188,6 @@ func requireReadyReindexPayload(t *testing.T, payload readyReindexPayload) {
 		t.Fatalf("ready generation %d semantic sidecars = %+v err=%v", payload.generationID, bindings, err)
 	}
 }
-
-type allGenerationCapabilityHidingStore struct {
-	graph.Store
-}
-
-var _ graph.Store = allGenerationCapabilityHidingStore{}
 
 func TestEvictRepoAllGenerationsFailsClosedForCapabilityHidingStore(t *testing.T) {
 	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "capability-hiding.sqlite"))

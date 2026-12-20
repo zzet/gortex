@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -13,9 +15,6 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 )
-
-// Legacy file repair is a write on the composed delta, never a base-store fallback.
-var _ graph.FileIdentityBatchEvicter = (*graph.DeltaWriter)(nil)
 
 // The DeltaWriter capability checklist.
 //
@@ -34,6 +33,10 @@ var _ graph.FileIdentityBatchEvicter = (*graph.DeltaWriter)(nil)
 // deliberately does not implement, with the reason. The reason names what
 // the engine does instead.
 var editDeltaAbsentCapabilities = map[string]string{
+	"anonymous{GetInEdgesByNodeIDsContext}":         "legacy incoming impact prefix; DeltaWriter.ReadImpactEdges reads the composed view with its own scan budget",
+	"anonymous{GetInEdgesByNodeIDsWithMetaContext}": "legacy incoming metadata prefix; DeltaWriter.ReadImpactEdges honors WithMeta and visibility on its composed view",
+	"anonymous{GetOutEdgesByNodeIDsContext}":        "legacy outgoing impact prefix; DeltaWriter.ReadImpactEdges reads ownership through its composed view, not the base",
+
 	"indexer.aliasStateStore":           "the delta pins the build's resolution inputs and refuses a base digest that differs; a per-file delta cannot certify a repository-wide rebind or write a receipt to its base",
 	"indexer.resolutionInputStore":      "inputs are persisted only beside a certified digest, which a per-file delta never writes; the delta reuses the inputs the build pinned",
 	"indexer.resolutionCallerInventory": "resolutionPassNeeded is skipped for a DeltaWriter; deltaMayUseAliases asks the base store for the same inventory",

@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -10,18 +12,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
-
-// diskSHA256 hashes the file the way an operator would — an independent read,
-// not the buffer the handler happened to keep. Every assertion below compares
-// the receipt against this, so a receipt that merely echoes the handler's own
-// intent cannot pass.
-func diskSHA256(t *testing.T, path string) string {
-	t.Helper()
-	content, err := os.ReadFile(path)
-	require.NoError(t, err)
-	sum := sha256.Sum256(content)
-	return hex.EncodeToString(sum[:])
-}
 
 // The point of the receipt is that after_sha256 describes bytes on disk, so it
 // is checked against an independent read of the file rather than against the

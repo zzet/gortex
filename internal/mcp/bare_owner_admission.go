@@ -148,6 +148,30 @@ func (s *Server) checkBareOwnerSelection(ctx context.Context, selector graphview
 	return excluded, nil
 }
 
+// checkBareOwnerAggregate protects readers that cannot actually apply a
+// repository exclusion to all their counts and summaries. A session scope
+// alone is not proof: some aggregates still read the shared corpus.
+func checkBareOwnerAggregate(ctx context.Context, fences []store_sqlite.BareOwnerTransition, stats bool) error {
+	if len(fences) == 0 {
+		return nil
+	}
+	view := requestViewFromContext(ctx)
+	if stats && OverlayViewFromContext(ctx) == nil && view.routed() &&
+		view.rider != nil && view.rider.GraphID != "" &&
+		(view.baseNarrowed || view.excludesBaseCorpus()) {
+		for _, fence := range fences {
+			if view.rider.GraphID == fence.Graph.GraphID {
+				return graphview.NewViewError(graphview.CodeViewBuilding, "graph statistics are pending repository owner recovery")
+			}
+		}
+		return nil
+	}
+	if excluded := bareOwnerExclusions(ctx); len(excluded) != 0 {
+		return bareOwnerPending(excluded[0])
+	}
+	return graphview.NewViewError(graphview.CodeViewBuilding, "shared graph statistics are pending repository owner recovery")
+}
+
 type bareOwnerExclusionKey struct{}
 
 // withBareOwnerExclusions records the pending graphs a multi-repository request answers without.

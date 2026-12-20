@@ -3,6 +3,7 @@ package daemon
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 // passes through, an over-long one is replaced by a short, stable, distinct
 // temp-dir socket.
 func TestSocketPathClampFallback(t *testing.T) {
+	t.Setenv("TMPDIR", "/tmp")
 	short := filepath.Join(os.TempDir(), "gortex.sock")
 	if got := clampSocketPath(short); got != short {
 		t.Errorf("a short path must pass through unchanged; got %q", got)
@@ -31,6 +33,47 @@ func TestSocketPathClampFallback(t *testing.T) {
 	long2 := "/" + strings.Repeat("b", 200) + "/daemon.sock"
 	if clampSocketPath(long2) == got {
 		t.Error("different over-long paths must map to distinct sockets")
+	}
+}
+
+func TestSocketPathWithLongTempDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix TMPDIR and HOME")
+	}
+	const home = "/home/test"
+	long := "/" + strings.Repeat("x", socketAddrMax())
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", long)
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	t.Setenv("GORTEX_DAEMON_SOCKET", "")
+
+	// The usual hashed name reaches the limit at this TMPDIR length.
+	near := "/" + strings.Repeat("t", socketAddrMax()-len("//gx-00000000.sock"))
+	fits := near[:len(near)-1]
+	cache := filepath.Join(home, ".gortex", "cache")
+	for _, tc := range []struct{ tmp, wantDir string }{
+		{fits, fits},
+		{near, near},
+		{near + "t", near + "t"},
+		{near + "é", cache}, // Two bytes put even the compact name at the limit.
+		{long, cache},
+	} {
+		t.Setenv("TMPDIR", tc.tmp)
+		got := SocketPath()
+		if len(got) >= socketAddrMax() || filepath.Dir(got) != tc.wantDir {
+			t.Errorf("TMPDIR %q: want a short socket in %q, got %q", tc.tmp, tc.wantDir, got)
+		}
+		if tc.tmp == fits && !strings.HasPrefix(filepath.Base(got), "gx-") {
+			t.Errorf("changed a usable legacy socket name: %q", got)
+		}
+		if got != SocketPath() || got == clampSocketPath(autoSocketPath()+"2") {
+			t.Errorf("socket %q must be stable and distinct per path", got)
+		}
+	}
+
+	t.Setenv("GORTEX_DAEMON_SOCKET", long)
+	if got := SocketPath(); got != long {
+		t.Errorf("explicit override was changed to %q", got)
 	}
 }
 

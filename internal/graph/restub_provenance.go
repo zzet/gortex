@@ -63,16 +63,25 @@ func RestoreRestubProvenance(e *Edge) bool {
 	}
 	restored := false
 	if to, isStr := prevTo.(string); isStr && to == e.To && !IsUnresolvedTarget(e.To) {
-		if o, ok := e.Meta[metaRestubPrevOrigin].(string); ok {
-			e.Origin = o
+		prevOrigin, _ := e.Meta[metaRestubPrevOrigin].(string)
+		prevTier, _ := e.Meta[metaRestubPrevTier].(string)
+		prevConf, _ := e.Meta[metaRestubPrevConf].(float64)
+		// Restore only when the stashed provenance is at least as strong as
+		// the fresh tier the resolver assigned. An idempotent rebind keeps a
+		// stashed compiler-grade tier over a fresh heuristic one, while a
+		// fresh proof is never discarded in favor of weaker stashed text
+		// evidence. A different target never reaches this branch.
+		stashRank := OriginRank(EffectiveOriginFor(e.Kind, prevOrigin, prevConf, e.Meta))
+		curRank := OriginRank(e.EffectiveOrigin())
+		restore := stashRank > curRank ||
+			(stashRank == curRank && prevConf > e.Confidence) ||
+			(stashRank == curRank && prevConf == e.Confidence && (prevOrigin != "" || e.Origin == ""))
+		if restore {
+			e.Origin = prevOrigin
+			e.Tier = prevTier
+			e.Confidence = prevConf
+			restored = true
 		}
-		if tr, ok := e.Meta[metaRestubPrevTier].(string); ok {
-			e.Tier = tr
-		}
-		if c, ok := e.Meta[metaRestubPrevConf].(float64); ok {
-			e.Confidence = c
-		}
-		restored = true
 	}
 	delete(e.Meta, metaRestubPrevTo)
 	delete(e.Meta, metaRestubPrevOrigin)

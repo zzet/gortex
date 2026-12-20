@@ -138,6 +138,9 @@ func withWorktreeView(result enrichResult, root string) enrichResult {
 	if result.context != "" {
 		result.context += note
 	}
+	if result.onDowngrade != "" {
+		result.onDowngrade += note
+	}
 	return result
 }
 

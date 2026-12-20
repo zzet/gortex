@@ -142,3 +142,13 @@ func TestMarkdownProse_InlineSyntaxStripped(t *testing.T) {
 	assert.NotContains(t, body, "**")
 	assert.Contains(t, body, "make build")
 }
+
+func TestMarkdownProse_TableOnlySection(t *testing.T) {
+	doc := "# Decisions\n\n| Topic | Decision |\n| --- | --- |\n| Dates | Keep the [selected range](guide.md) |\n"
+	result, err := NewMarkdownExtractor().Extract("notes.md", []byte(doc))
+	require.NoError(t, err)
+	docs := docNodes(result.Nodes)
+	require.Len(t, docs, 1)
+	assert.Equal(t, "Topic Decision Dates Keep the selected range", docs[0].Meta["section_text"])
+	assert.Equal(t, 5, docs[0].EndLine)
+}

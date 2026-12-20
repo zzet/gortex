@@ -23,6 +23,7 @@ Every file is parsed on top of the compiled-in defaults: omitting a key keeps it
 - [`index`](#index), except `index.grammars`, `index.extractor_plugins` and `index.fallback_chunkers`, which are daemon-only (see below)
 - [`watch`](#watch)
 - [`review`](#review)
+- [`contracts`](#contracts)
 - `mcp.tools` (deny entries and narrowing only), [`mcp.smart_context`](#mcp)
 - `semantic.skip_embed`, `semantic.skip_search`
 - `search.index_prose`
@@ -65,7 +66,7 @@ A tracked repository's `.gortex.yaml` goes through the same filter, but most of 
 
 ## Applying changes
 
-`gortex daemon reload` re-reads `~/.gortex/config.yaml` and every tracked repository's `.gortex.yaml`, pushes the refreshed `exclude` / `include` lists into each repository's live indexer, and re-evaluates workspace/project slugs. It also adds and removes tracked repositories to match `repos` in `~/.gortex/config.yaml`. Guard rules are read from the reloaded config on the next `check_guards` call, and the per-repository `review`, `mcp.tools` and `mcp.smart_context` settings take effect on the next tool call, because they are read through the config manager on every call. Other repository keys (`index.*`, `watch.*`) are not pushed into running indexers or watchers; run `gortex daemon restart` to apply them.
+`gortex daemon reload` re-reads `~/.gortex/config.yaml` and every tracked repository's `.gortex.yaml`, pushes the refreshed `exclude` / `include` lists into each repository's live indexer, and re-evaluates workspace/project slugs. It also adds and removes tracked repositories to match `repos` in `~/.gortex/config.yaml`. Guard rules are read from the reloaded config on the next `check_guards` call, and the per-repository `review`, `contracts`, `mcp.tools` and `mcp.smart_context` settings take effect on the next tool call, because they are read through the config manager on every call. Other repository keys (`index.*`, `watch.*`) are not pushed into running indexers or watchers; run `gortex daemon restart` to apply them.
 
 `gortex config exclude add` / `remove` trigger a reload automatically after writing the file.
 
@@ -463,7 +464,7 @@ Tunes `search_symbols` / `winnow_symbols`. See [semantic-search.md](semantic-sea
 | --- | --- | --- | --- |
 | `search.weights` | `map[string]float64` | built-in | Per-signal rerank weights; `0` disables a signal. Signals: `bm25`, `semantic`, `semantic_cosine`, `fan_in`, `hits`, `fan_out`, `churn`, `co_change`, `community`, `minhash`, `api_signature`, `type_signature`, `recency`, `feedback`, `file_coherence`, `path_penalty`, `definition_bias`, `source_bias`, `provenance`, `proximity`, `overload`. |
 | `search.keyword_soup_rewrite` | `string` | `split` | Handling of boolean/OR-soup queries: `split` (BM25 OR-merge plus a `query_advice` nudge), `nudge` (nudge only) or `off`. |
-| `search.rerank_embedder` | `bool` | `true` | Load the bundled static code-embedding model for rerank scoring, independent of `embedding:`. Set `false` on memory-constrained machines. |
+| `search.rerank_embedder` | `bool` | unset | Controls the rerank semantic-cosine channel and on-demand download of `minishlab/potion-code-16M-v2` (~32 MB from Hugging Face; not bundled in the binary). Unset: uses the baked GloVe vectors (or an already-installed local `potion-code-16M-v2` model) with no network request unless using the `local` embeddings provider (`embedding.provider: local`), in which case `potion-code-16M-v2` downloads on first use (`static` and `api` providers do not trigger a download). `true`: opt into downloading and using `potion-code-16M-v2` regardless of `embedding.provider`. `false`: disable the rerank semantic-cosine channel completely (no potion load or download even when using the `local` embeddings provider; use on memory-constrained machines). See also `GORTEX_POTION=0` and `GORTEX_POTION_DOWNLOAD=0`. |
 | `search.equivalence_classes` | `bool` | `true` | Deterministic synonym expansion from curated and repository-mined concept classes. |
 | `search.equivalence_extra` | `map[string][]string` | `{}` | Extra synonym classes (label → member words); a label naming a curated word extends that class. |
 | `search.index_prose` | `bool` | `true` | Feed Markdown prose-section (`doc`) nodes into BM25 search (`corpus: "docs"` / `"all"`). |
@@ -592,7 +593,7 @@ Retention of pinned ref views (branches, tags, commits), linked-worktree activat
 | --- | --- | --- | --- |
 | `views.retain_inactive` | `string` | `""` (built-in `168h`) | Go duration a generation survives after its view was last selected. |
 | `views.max_cached_generations` | `int` | `0` (built-in `32`) | Cached ref-view generations per graph. |
-| `views.max_bytes_per_graph` | `int64` | `0` (built-in 5 GiB) | Payload budget in bytes per graph. |
+| `views.max_bytes_per_graph` | `int64` | `0` (built-in 24 GiB) | Estimated SQLite indexed payload in bytes per graph, based on maintained node and edge counts, not source file sizes. |
 | `views.superseded_chain_retention` | `int` | `0` (built-in `2`) | Replaced dedicated base chains kept per graph; `< 0` keeps none. |
 | `views.lazy_worktree_activation` | `bool` | `false` | Keep linked worktrees discovered while the daemon runs dormant until a session or query selects them. Env: `GORTEX_WORKTREE_LAZY_ACTIVATION`. |
 | `views.coordinator_parking` | `string` | `""` (`on`) | `on` parks idle and over-cap linked-worktree coordinators; `off` keeps every coordinator and worktree text index live. |
@@ -600,6 +601,33 @@ Retention of pinned ref views (branches, tags, commits), linked-worktree activat
 | `views.max_live_coordinators` | `int` | `0` (derived) | Cap on live linked-worktree coordinators; past it the least recently used parkable one is parked. Honoured as written. |
 | `views.coordinator_memory_budget` | `int64` | `0` (derived) | Memory in bytes the live coordinators may use together; the cap is this divided by 512 MiB, clamped to 2–16. Zero takes half the daemon's memory limit. |
 | `views.idle_checkout_days` | `int` | unset (built-in `7`) | Days with no use and no uncommitted edit before a linked worktree's layers are released; the next use rebuilds them. `0` disables the release. Env: `GORTEX_IDLE_CHECKOUT_MINUTES`, `GORTEX_IDLE_CHECKOUT_DAYS` (override, in that order). |
+
+By default, unrouted layers across all checkouts share a single **2 GiB**
+target. A physical generation counts once, even if several checkouts retain
+it. Set `GORTEX_RETAINED_LAYERS_MAX_BYTES` to a byte count to change this
+target, or to `0` or `off` to disable it.
+The separate global count cap (`GORTEX_RETAINED_LAYERS_MAX`) defaults to 8.
+
+To avoid rebuilding on a quick switch back, checkout layers that just left
+an active route may exceed this target by up to 25% **in total** for 60
+seconds. The sweep evicts cold layers first and enforces the ceiling even
+on recently displaced layers. Count and age limits still apply. The gauge
+`views_retained_layer_grace_bytes` reports this temporary excess at the last
+sweep. Ref-view budgets don’t get this allowance.
+
+Both byte limits count shared ancestors once per budget and exclude dedicated
+bases. They estimate indexed payload, not immediately recoverable disk space.
+**Review custom byte limits on upgrade.** The same number can evict eligible
+layers sooner: in one sample of 12 ref views, indexed size was about 58 times
+the source size. This ratio varies by repository. See the [upgrade guide](upgrade-v0.64.15.md#retained-cache-byte-limits).
+
+**When row counts are unavailable, neither byte limit is enforced.** Unlike
+previous versions, the daemon does not fall back to source file sizes. Only
+count and age limits apply during initial seeding, with
+`GORTEX_SQLITE_ROW_COUNTERS=0`, or on a new store with
+`GORTEX_SQLITE_LAZY_INDEXES=off`. If only some counts are available, the
+sweep can evict priced entries when their known total alone exceeds the
+budget. It never evicts an unpriced entry for its byte cost.
 
 ---
 
@@ -612,6 +640,16 @@ When the daemon spends CPU on contract analysis of linked git worktrees. Daemon 
 | `contract_analysis.linked_policy` | `string` | `idle` | `idle`, `throttled` or `eager`. Env: `GORTEX_CONTRACT_LINKED_POLICY`. |
 | `contract_analysis.linked_idle_window` | `string` | `""` (built-in `5s`) | Go duration the daemon must be idle before a linked job starts under `idle`. |
 | `contract_analysis.linked_throttle_interval` | `string` | `""` (built-in `30s`) | Minimum Go duration between starts of one worktree's job under `throttled`. |
+
+---
+
+## `contracts`
+
+Per-repository contract settings, read from each tracked repository's own `.gortex.yaml`. See [contracts.md](contracts.md#ignoring-expected-orphans).
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `contracts.ignore` | `[]string` | `[]` | Contract-ID globs whose orphans `contracts check` and `contracts validate` leave out, for this repository's contracts only. Each response reports the number hidden as `ignored`. `*` and `?` stay within one `/` segment, `**` crosses segments; an entry that can't be compiled is skipped. |
 
 ---
 

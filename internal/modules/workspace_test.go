@@ -202,11 +202,11 @@ func TestDetectAndResolveWorkspace(t *testing.T) {
 			name: "npm workspace, glob plus explicit member",
 			files: map[string]string{
 				"package.json":               `{"name":"root","workspaces":["packages/*","apps/web"]}`,
-				"packages/ui/package.json":    `{"name":"ui"}`,
-				"packages/core/package.json":  `{"name":"core"}`,
-				"packages/notes.md":           "not a package",
-				"apps/web/package.json":       `{"name":"web"}`,
-				"apps/admin/package.json":     `{"name":"admin"}`, // not matched — not under a pattern
+				"packages/ui/package.json":   `{"name":"ui"}`,
+				"packages/core/package.json": `{"name":"core"}`,
+				"packages/notes.md":          "not a package",
+				"apps/web/package.json":      `{"name":"web"}`,
+				"apps/admin/package.json":    `{"name":"admin"}`, // not matched — not under a pattern
 			},
 			wantEco: WorkspaceNPM,
 			wantMembers: []string{
@@ -218,10 +218,10 @@ func TestDetectAndResolveWorkspace(t *testing.T) {
 		{
 			name: "pnpm workspace, glob members",
 			files: map[string]string{
-				"pnpm-workspace.yaml":         "packages:\n  - 'packages/*'\n",
-				"packages/a/package.json":     `{"name":"a"}`,
-				"packages/b/package.json":     `{"name":"b"}`,
-				"package.json":                `{"name":"root"}`,
+				"pnpm-workspace.yaml":     "packages:\n  - 'packages/*'\n",
+				"packages/a/package.json": `{"name":"a"}`,
+				"packages/b/package.json": `{"name":"b"}`,
+				"package.json":            `{"name":"root"}`,
 			},
 			wantEco: WorkspacePnpm,
 			wantMembers: []string{
@@ -233,10 +233,10 @@ func TestDetectAndResolveWorkspace(t *testing.T) {
 			name: "cargo workspace, glob plus explicit, exclude honoured",
 			files: map[string]string{
 				"Cargo.toml":               "[workspace]\nmembers = [\"crates/*\", \"tools/gen\"]\nexclude = [\"crates/legacy\"]\n",
-				"crates/engine/Cargo.toml":  "[package]\nname = \"engine\"\n",
-				"crates/cli/Cargo.toml":     "[package]\nname = \"cli\"\n",
-				"crates/legacy/Cargo.toml":  "[package]\nname = \"legacy\"\n", // excluded
-				"tools/gen/Cargo.toml":      "[package]\nname = \"gen\"\n",
+				"crates/engine/Cargo.toml": "[package]\nname = \"engine\"\n",
+				"crates/cli/Cargo.toml":    "[package]\nname = \"cli\"\n",
+				"crates/legacy/Cargo.toml": "[package]\nname = \"legacy\"\n", // excluded
+				"tools/gen/Cargo.toml":     "[package]\nname = \"gen\"\n",
 			},
 			wantEco: WorkspaceCargo,
 			wantMembers: []string{
@@ -289,9 +289,9 @@ func TestDetectAndResolveWorkspace(t *testing.T) {
 func TestBuildWorkspaceArtifacts(t *testing.T) {
 	root := t.TempDir()
 	writeFiles(t, root, map[string]string{
-		"package.json":              `{"name":"root","workspaces":["packages/*"]}`,
-		"packages/a/package.json":   `{"name":"a"}`,
-		"packages/b/package.json":   `{"name":"b"}`,
+		"package.json":            `{"name":"root","workspaces":["packages/*"]}`,
+		"packages/a/package.json": `{"name":"a"}`,
+		"packages/b/package.json": `{"name":"b"}`,
 	})
 	manifest := DetectWorkspace(root)
 	if manifest == nil {

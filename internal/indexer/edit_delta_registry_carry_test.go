@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -6,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -143,17 +144,4 @@ func TestEditDeltaRegistryIsCarriedForwardExactly(t *testing.T) {
 		t.Fatal("fixture precondition: the chain carried no contract at all")
 	}
 	t.Logf("contracts compared over %d depths: %d", len(edits), contractsSeen)
-}
-
-// renderIdentity renders a registry by record identity: ID, type, role, file
-// and line. The symbol of a record whose ID two files share is the registry's
-// pick among them, which differs between two loads of the same graph (a
-// clean index included), so it is not part of the identity.
-func renderIdentity(list []contracts.Contract) string {
-	lines := make([]string, 0, len(list))
-	for _, c := range list {
-		lines = append(lines, strings.Join([]string{c.ID, string(c.Type), string(c.Role), c.FilePath, strconv.Itoa(c.Line)}, "|"))
-	}
-	sort.Strings(lines)
-	return strings.Join(lines, "\n")
 }

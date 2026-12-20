@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -314,18 +316,6 @@ func TestIndexMemoryAdmissionClampsDefaultToCgroup(t *testing.T) {
 			t.Fatalf("%s: clamp(%d, %d) = %d, want %d", tc.name, tc.budget, tc.cgroupLimit, got, tc.want)
 		}
 	}
-}
-
-func waitForIndexMemoryWaiters(t *testing.T, budget *indexMemoryAdmissionBudget, want int) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if budget.snapshot().waiters == want {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("waiters = %d, want %d", budget.snapshot().waiters, want)
 }
 
 func BenchmarkIndexMemoryAdmissionUncontended(b *testing.B) {

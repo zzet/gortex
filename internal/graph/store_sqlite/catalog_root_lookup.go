@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"slices"
 	"strings"
 
 	"modernc.org/sqlite"
@@ -52,11 +53,21 @@ func (c *Catalog) CheckoutsByRootPaths(ctx context.Context, roots []string) ([]C
 	if len(roots) == 0 {
 		return nil, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Filesystem paths cannot contain NUL. Keep the common single-root
+	// cache key allocation-free and separate the two SQLite collations.
+	key := catalogRootKey{paths: strings.Join(roots, "\x00"), folded: pathkey.CaseInsensitivePaths}
+	cached, epoch, hit := c.store.catalogRootCache.get(c.store, key)
+	if hit {
+		return slices.Clone(cached), nil
+	}
 	args := make([]any, len(roots))
 	for i, root := range roots {
 		args[i] = root
 	}
-	rows, err := c.store.db.QueryContext(ctx, checkoutRootsQuery(len(roots), pathkey.CaseInsensitivePaths), args...)
+	rows, err := c.store.catalogReadDB().QueryContext(ctx, checkoutRootsQuery(len(roots), key.folded), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -74,5 +85,6 @@ func (c *Catalog) CheckoutsByRootPaths(ctx context.Context, roots []string) ([]C
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	c.store.catalogRootCache.put(c.store, key, epoch, slices.Clone(out))
 	return out, nil
 }

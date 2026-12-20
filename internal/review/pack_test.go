@@ -78,6 +78,31 @@ func newPackFixture(t *testing.T) (graph.Store, *ChangeView, *analysis.DiffResul
 	return g, view, diff, impact, repoRoot
 }
 
+func TestBuildReviewPack_InferredSignaturesAreNotCallers(t *testing.T) {
+	g, view, diff, impact, _ := newPackFixture(t)
+	impact.ByDepth[1][0].InferredParameterType = true
+	impact.ByDepth[2][0].InferredParameterType = true
+	impact.TotalAffected, impact.InferredCount = 2, 2
+	pack := BuildReviewPack(g, view, diff, impact, 0)
+	require.Empty(t, pack.Callers)
+	require.Empty(t, pack.Outline)
+
+	// A second changed symbol reaches the same caller normally. Confidence
+	// alone must not demote that edge or let the tentative path mask it.
+	ordinary := impact.ByDepth[1][0]
+	ordinary.InferredParameterType = false
+	ordinary.ConfidenceLabel = "INFERRED"
+	merged := MergeImpact(map[string]*analysis.ImpactResult{
+		"one": impact,
+		"two": {ByDepth: map[int][]analysis.ImpactEntry{1: {ordinary}}},
+	})
+	pack = BuildReviewPack(g, view, diff, merged, 0)
+	require.Len(t, pack.Callers, 1)
+	require.Equal(t, ordinary.ID, pack.Callers[0].ID)
+	require.Contains(t, pack.Callers[0].Source, "func Caller()")
+	require.Empty(t, pack.Outline)
+}
+
 func TestBuildReviewPack_Tiers(t *testing.T) {
 	g, view, diff, impact, _ := newPackFixture(t)
 

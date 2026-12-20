@@ -1,3 +1,5 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
 package indexer
 
 import (
@@ -60,10 +62,6 @@ func buildReadSetLayer(t *testing.T, store *store_sqlite.Store, repoDir string, 
 		buildBarrier: barrier,
 	})
 	return generationID, err
-}
-
-func readSetCounts() (confirmed, fallback uint64) {
-	return readSetConfirmations.confirmed.Load(), readSetConfirmations.fallback.Load()
 }
 
 // A file the build read but did not parse that changes between the build's

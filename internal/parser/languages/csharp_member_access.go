@@ -205,11 +205,14 @@ func csharpAccessNamesValue(a csharpDeferredAccess, src []byte,
 }
 
 // emitCSharpMemberAccesses turns the buffered access sites into
-// EdgeReads/EdgeWrites once the type environments exist.
+// EdgeReads/EdgeWrites once the type environments exist. A receiver that
+// names the enclosing type's own member is typed by receivers; every
+// other shape, and every site receivers leaves undecided, goes through
+// csharpAccessReceiverType.
 func emitCSharpMemberAccesses(accesses []csharpDeferredAccess, src []byte,
 	filePath string, funcRanges *csharpFuncLookup,
 	tenvByOwner map[string]typeEnv, builtinsByOwner map[string]map[string]string,
-	result *parser.ExtractionResult) {
+	result *parser.ExtractionResult, receivers *csharpMemberReceivers) {
 	paramsByOwner := csharpParamNamesByOwner(result)
 	for _, a := range accesses {
 		if a.node == nil || csharpAccessInCallPosition(a.node) {
@@ -219,17 +222,32 @@ func emitCSharpMemberAccesses(accesses []csharpDeferredAccess, src []byte,
 		if callerID == "" {
 			continue
 		}
-		recvType := csharpAccessReceiverType(a, src, callerID,
-			tenvByOwner[callerID], builtinsByOwner[callerID], result)
+		tenv, builtins := tenvByOwner[callerID], builtinsByOwner[callerID]
+		// evidence is what the ladder alone finds. It decides whether an
+		// inner link is worth emitting, also where the member step or a
+		// type parameter takes a type-name guess back: the stamp goes,
+		// the read stays.
+		recvType, decided := receivers.receiverType(a)
+		evidence := recvType
+		if !decided {
+			evidence = csharpAccessReceiverType(a, src, callerID, tenv, builtins, result)
+			if recvType = evidence; receivers.guessNamesTypeParameter(a, evidence, tenv, paramsByOwner[callerID]) {
+				recvType = ""
+			}
+		}
 		if recvType == "" && !a.conditional && csharpAccessIsInnerLink(a.node) &&
-			!csharpAccessNamesValue(a, src, paramsByOwner[callerID],
-				tenvByOwner[callerID], builtinsByOwner[callerID]) {
-			// Evidence-less inner link — almost always a namespace or
-			// static-qualification prefix; emitting it would shower the
-			// graph with reads of `Threading`/`Tasks`. A receiver that
-			// names a declared param/local is a value, not a namespace,
-			// so its chained reads survive even untyped.
-			continue
+			!csharpAccessNamesValue(a, src, paramsByOwner[callerID], tenv, builtins) {
+			if decided {
+				evidence = csharpAccessReceiverType(a, src, callerID, tenv, builtins, result)
+			}
+			if evidence == "" {
+				// Evidence-less inner link — almost always a namespace or
+				// static-qualification prefix; emitting it would shower the
+				// graph with reads of `Threading`/`Tasks`. A receiver that
+				// names a declared param/local is a value, not a namespace,
+				// so its chained reads survive even untyped.
+				continue
+			}
 		}
 		kind := graph.EdgeReads
 		if !a.conditional && csharpAccessIsWrite(a.node) {

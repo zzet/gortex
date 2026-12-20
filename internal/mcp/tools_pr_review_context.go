@@ -14,6 +14,7 @@ import (
 	"github.com/zzet/gortex/internal/audit"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/semantic/lsp"
 )
 
@@ -108,9 +109,13 @@ type diffContextSymbol struct {
 // prReviewImpact is the composite blast-radius summary over the whole
 // changeset — the worst risk tier and the total affected count.
 type prReviewImpact struct {
-	Risk          string `json:"risk"`
-	TotalAffected int    `json:"total_affected"`
-	Summary       string `json:"summary,omitempty"`
+	Risk                    string `json:"risk"`
+	TotalAffected           int    `json:"total_affected"`
+	InferredCount           int    `json:"inferred_count,omitempty"`
+	Summary                 string `json:"summary,omitempty"`
+	LowerBound              bool   `json:"lower_bound,omitempty"`
+	Truncated               bool   `json:"truncated,omitempty"`
+	UnverifiedParameterType bool   `json:"unverified_parameter_type,omitempty"`
 }
 
 // prReviewSimulation carries the simulation section. When the section could
@@ -119,6 +124,7 @@ type prReviewImpact struct {
 // than a panic or a silent drop.
 type prReviewSimulation struct {
 	Ran            bool             `json:"ran"`
+	Complete       bool             `json:"complete"`
 	Note           string           `json:"note,omitempty"`
 	SessionID      string           `json:"session_id,omitempty"`
 	TotalSteps     int              `json:"total_steps,omitempty"`
@@ -275,6 +281,9 @@ func survivingFilePaths(diff *analysis.DiffResult, reader graph.Reader) []string
 	seen := make(map[string]struct{}, len(diff.ChangedSymbols))
 	out := make([]string, 0, len(diff.ChangedSymbols))
 	for _, cs := range diff.ChangedSymbols {
+		if reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
+			continue
+		}
 		fp := cs.FilePath
 		if fp == "" && cs.ID != "" && reader != nil {
 			if n := reader.GetNode(cs.ID); n != nil {
@@ -311,9 +320,10 @@ func applyCriticalImpactLowerBound(out *prReviewContext, summary string) {
 		out.Impact = &prReviewImpact{}
 	}
 	out.Impact.Risk = string(analysis.RiskCritical)
+	out.Impact.LowerBound = true
 	out.Impact.Summary = summary
 	critGate := prReviewImpactGate(analysis.RiskCritical)
-	critGate.Detail += " (incomplete: lower bound)"
+	critGate.Detail = summary
 	replaced := false
 	for i := range out.Gates {
 		if out.Gates[i].Name == "impact" {
@@ -349,15 +359,12 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 	baseReader := s.readerFor(ctx)
 	reader := baseReader
 	var (
-		diff     *analysis.DiffResult
-		verified *verifiedGitDiff
-		ids      []string
+		diff       *analysis.DiffResult
+		verified   *verifiedGitDiff
+		unresolved int
 	)
 	if idsArg := strings.TrimSpace(req.GetString("ids", "")); idsArg != "" {
-		diff = s.prReviewDiffFromIDs(ctx, idsArg)
-		for _, cs := range diff.ChangedSymbols {
-			ids = append(ids, cs.ID)
-		}
+		diff, unresolved = s.prReviewDiffFromIDs(ctx, idsArg)
 	} else {
 		if rootErr != nil {
 			return mcp.NewToolResultError(rootErr.Error()), nil
@@ -372,19 +379,16 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 		}
 		diff = verified.diff
 		reader = verified.reader
-		for _, cs := range diff.ChangedSymbols {
-			if cs.ID != "" {
-				ids = append(ids, cs.ID)
-			}
-		}
 	}
 
+	ids, impactIDs := reviewSymbolIDs(diff.ChangedSymbols)
 	out := prReviewContext{
 		Complete:       true,
 		ChangedFiles:   diff.ChangedFiles,
 		ChangedSymbols: len(diff.ChangedSymbols),
 	}
 
+	// Enrich the raw diff rows; only impactIDs seed the risk walks.
 	communities, processes, err := s.analysisMembershipsForNodes(ctx, ids)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -403,7 +407,14 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 		preVerify = precomputePRReviewVerify(reader, s.engineForReader(ctx, reader), diff.ChangedSymbols)
 	}
 
-	pass1FileRisk, _ := s.populatePRReviewSections(ctx, impactCtx, reader, diff, ids, preVerify, wantVerify, wantDiffCtx, communities, processes, &out)
+	pass1FileRisk, _ := s.populatePRReviewSections(ctx, impactCtx, reader, diff, ids, impactIDs, preVerify, wantVerify, wantDiffCtx, communities, processes, &out)
+	if unresolved > 0 {
+		out.Complete = false
+		out.Gates = append(out.Gates, reviewGate{
+			Name: "diff_attribution", Status: prReviewWarn,
+			Detail: detailf("%d changed symbol(s) not found in the selected graph; file attribution is incomplete", unresolved),
+		})
+	}
 
 	// Post-section per-file witness and metadata validation before independent
 	// simulate_chain / audit_agent_config sections append. Loops to a bounded
@@ -421,7 +432,7 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 		// only the CRITICAL file does not force a false-positive BLOCK, while an
 		// unscored surviving file still preserves CRITICAL fail-closed.
 		if !wantDiffCtx && prevCompositeCritical && len(curIDs) > 0 && impactCtx.Err() == nil && len(survivingFilePaths(curDiff, reader)) > 1 {
-			perFile, _, _ := computePerFileRisk(ctx, impactCtx, reader, curDiff, communities, processes)
+			perFile, _ := computePerFileRisk(ctx, impactCtx, reader, curDiff, communities, processes)
 			mergeKnownFileRisk(knownFileRisk, perFile)
 		}
 
@@ -437,16 +448,12 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 				FileChanges:  curDiff.FileChanges,
 				Hunks:        curDiff.Hunks,
 			}
-			var nextIDs []string
 			for _, cs := range curDiff.ChangedSymbols {
-				if dropped[cs.FilePath] {
-					continue
-				}
-				nextDiff.ChangedSymbols = append(nextDiff.ChangedSymbols, cs)
-				if cs.ID != "" {
-					nextIDs = append(nextIDs, cs.ID)
+				if !dropped[cs.FilePath] {
+					nextDiff.ChangedSymbols = append(nextDiff.ChangedSymbols, cs)
 				}
 			}
+			nextIDs, nextImpactIDs := reviewSymbolIDs(nextDiff.ChangedSymbols)
 
 			if len(out.DiffContext) > 0 {
 				keptDC := out.DiffContext[:0]
@@ -518,12 +525,12 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 				ChangedFiles:   curDiff.ChangedFiles,
 				ChangedSymbols: len(curDiff.ChangedSymbols),
 			}
-			reFileRisk, reImpactComplete := s.populatePRReviewSections(ctx, impactCtx, reader, curDiff, curIDs, preVerify, wantVerify, wantDiffCtx, communities, processes, &recomputed)
+			reFileRisk, reIssues := s.populatePRReviewSections(ctx, impactCtx, reader, curDiff, curIDs, nextImpactIDs, preVerify, wantVerify, wantDiffCtx, communities, processes, &recomputed)
 			mergeKnownFileRisk(knownFileRisk, reFileRisk)
 
-			if !reImpactComplete && recomputed.Impact != nil && recomputed.Impact.Risk != string(analysis.RiskCritical) &&
+			if reIssues.incomplete() && recomputed.Impact != nil && recomputed.Impact.Risk != string(analysis.RiskCritical) &&
 				shouldPreserveCriticalImpact(survivingFiles, knownFileRisk, prevCompositeCritical) {
-				applyCriticalImpactLowerBound(&recomputed, "blast radius CRITICAL (verified lower bound; impact budget exhausted on recompute)")
+				applyCriticalImpactLowerBound(&recomputed, "blast radius CRITICAL (verified lower bound; recomputation incomplete: "+reIssues.reasons()+")")
 			}
 			for i := range recomputed.DiffContext {
 				if prev, ok := knownFileRisk[recomputed.DiffContext[i].File]; ok {
@@ -599,6 +606,9 @@ func (s *Server) handlePRReviewContext(ctx context.Context, req mcp.CallToolRequ
 			return nil, simErr
 		}
 		out.Simulation = sim
+		if sim.Ran && !sim.Complete {
+			out.Complete = false
+		}
 		out.Gates = append(out.Gates, gate)
 	}
 
@@ -634,15 +644,18 @@ func (s *Server) prReviewRepoRoot(ctx context.Context, req mcp.CallToolRequest) 
 // prReviewDiffFromIDs synthesises a DiffResult from caller-supplied symbol
 // IDs so the rollup can run without a working tree. Each ID resolves to its
 // graph node for the name / kind / file, and the file set is unioned.
-func (s *Server) prReviewDiffFromIDs(ctx context.Context, idsArg string) *analysis.DiffResult {
+func (s *Server) prReviewDiffFromIDs(ctx context.Context, idsArg string) (*analysis.DiffResult, int) {
 	diff := &analysis.DiffResult{}
+	unresolved := 0
 	reader := s.readerFor(ctx)
 	fileSet := map[string]bool{}
+	seen := map[string]bool{}
 	for _, raw := range strings.Split(idsArg, ",") {
 		id := strings.TrimSpace(raw)
-		if id == "" {
+		if id == "" || seen[id] {
 			continue
 		}
+		seen[id] = true
 		cs := analysis.ChangedSymbol{ID: id}
 		if node := reader.GetNode(id); node != nil {
 			cs.Name = node.Name
@@ -653,29 +666,32 @@ func (s *Server) prReviewDiffFromIDs(ctx context.Context, idsArg string) *analys
 				fileSet[node.FilePath] = true
 				diff.ChangedFiles = append(diff.ChangedFiles, node.FilePath)
 			}
+		} else {
+			// A deleted declaration may still have indexed consumers.
+			unresolved++
 		}
 		diff.ChangedSymbols = append(diff.ChangedSymbols, cs)
 	}
 	sort.Strings(diff.ChangedFiles)
-	return diff
+	return diff, unresolved
 }
 
 // populatePRReviewSections populates Verify, Impact, DiffContext, Contracts,
 // Guards, and Gates directly on out from reader and diff. Verify results are
 // assembled from preVerify (computed once before Pass 1 while node.Meta is
-// intact). Returns the per-file risk map (when diff_context ran) and whether
-// the composite impact walk completed within budget.
+// intact). Returns the per-file risk map (when diff_context ran) and any
+// limits on the composite impact walk.
 func (s *Server) populatePRReviewSections(
 	ctx, impactCtx context.Context,
 	reader graph.Reader,
 	diff *analysis.DiffResult,
-	ids []string,
+	ids, impactIDs []string,
 	preVerify *precomputedPRReviewVerify,
 	wantVerify, wantDiffCtx bool,
 	communities *analysis.CommunityResult,
 	processes *analysis.ProcessResult,
 	out *prReviewContext,
-) (map[string]string, bool) {
+) (map[string]string, diffImpactIssues) {
 	var verifyGate *reviewGate
 	if wantVerify {
 		verifyResult, g := assemblePRReviewVerify(preVerify, diff.ChangedSymbols)
@@ -684,51 +700,50 @@ func (s *Server) populatePRReviewSections(
 	}
 
 	// --- composite impact (verdict input; also exposed) ---
-	impactComplete := true
+	var impactIssues diffImpactIssues
 	if len(ids) > 0 {
-		imp, complete := diffImpactWithinBudget(impactCtx, reader, ids, communities, processes)
-		impactComplete = complete
-		if !complete {
-			out.Complete = false
-		}
+		imp, issues := diffImpactWithinBudget(impactCtx, reader, impactIDs, communities, processes)
+		impactIssues = issues
 		if imp == nil {
-			out.Impact = &prReviewImpact{
-				Risk:          riskUnknown,
-				TotalAffected: 0,
-				Summary:       "impact budget exhausted; blast radius not scored",
-			}
-			out.Gates = append(out.Gates, prReviewImpactGate(analysis.RiskLevel(riskUnknown)))
+			out.Impact = &prReviewImpact{Risk: riskUnknown, Summary: issues.detail()}
 		} else {
 			out.Impact = &prReviewImpact{
-				Risk:          string(imp.Risk),
-				TotalAffected: imp.TotalAffected,
-				Summary:       imp.Summary,
+				Risk:                    string(imp.Risk),
+				TotalAffected:           imp.TotalAffected,
+				InferredCount:           imp.InferredCount,
+				Summary:                 imp.Summary,
+				LowerBound:              imp.LowerBound,
+				Truncated:               imp.Truncated,
+				UnverifiedParameterType: imp.UnverifiedParameterType,
 			}
-			impactGate := prReviewImpactGate(imp.Risk)
-			if !complete && impactGate.Status == prReviewPass {
-				impactGate.Status = prReviewWarn
-				impactGate.Detail += " (incomplete: lower bound)"
-			}
-			out.Gates = append(out.Gates, impactGate)
 		}
+		gate := prReviewImpactGate(analysis.RiskLevel(out.Impact.Risk))
+		if issues.incomplete() {
+			out.Complete = false
+			if gate.Status == prReviewPass {
+				gate.Status = prReviewWarn
+			}
+		}
+		if issues != 0 {
+			gate.Detail += " (" + issues.note() + ")"
+		}
+		out.Gates = append(out.Gates, gate)
 	}
 
 	// --- section: diff_context ---
 	var fileRisk map[string]string
 	if wantDiffCtx {
-		dcSyms, dcFileRisk, dcComplete, dcHasUnknown := s.buildDiffContextSection(ctx, impactCtx, reader, diff, communities, processes)
+		dcSyms, dcFileRisk, dcIssues := s.buildDiffContextSection(ctx, impactCtx, reader, diff, communities, processes)
 		fileRisk = dcFileRisk
 		out.DiffContext = dcSyms
 		dcStatus := prReviewPass
 		dcDetail := detailf("%d changed symbol(s) across %d file(s)", len(out.DiffContext), len(diff.ChangedFiles))
-		if !dcComplete {
+		if dcIssues.incomplete() {
 			out.Complete = false
 			dcStatus = prReviewWarn
-			if dcHasUnknown {
-				dcDetail += " (incomplete: impact budget exhausted; unscored files marked UNKNOWN)"
-			} else {
-				dcDetail += " (incomplete: impact walk truncated; partial risks are lower bounds)"
-			}
+		}
+		if dcIssues != 0 {
+			dcDetail += " (" + dcIssues.note() + ")"
 		}
 		out.Gates = append(out.Gates, reviewGate{
 			Name: "diff_context", Status: dcStatus, Detail: dcDetail,
@@ -754,23 +769,32 @@ func (s *Server) populatePRReviewSections(
 		out.Guards = guards
 		out.Gates = append(out.Gates, prReviewGuardGate(guards))
 	}
-	return fileRisk, impactComplete
+	return fileRisk, impactIssues
 }
 
-func computePerFileRisk(ctx, impactCtx context.Context, reader graph.Reader, diff *analysis.DiffResult, communities *analysis.CommunityResult, processes *analysis.ProcessResult) (map[string]string, bool, bool) {
+func computePerFileRisk(ctx, impactCtx context.Context, reader graph.Reader, diff *analysis.DiffResult, communities *analysis.CommunityResult, processes *analysis.ProcessResult) (map[string]string, diffImpactIssues) {
 	fileIDs := map[string][]string{}
 	for _, cs := range diff.ChangedSymbols {
 		if ctx.Err() != nil {
-			return nil, false, false
+			return nil, diffImpactSkipped
 		}
 		if cs.ID == "" {
 			continue
 		}
-		node := reader.GetNode(cs.ID)
-		if node == nil || node.FilePath == "" {
+		fp := cs.FilePath
+		if fp == "" {
+			if node := reader.GetNode(cs.ID); node != nil {
+				fp = node.FilePath
+			}
+		}
+		if fp == "" {
 			continue
 		}
-		fileIDs[node.FilePath] = append(fileIDs[node.FilePath], cs.ID)
+		ids := fileIDs[fp]
+		if !reach.IsImpactBinding(graph.NodeKind(cs.Kind)) {
+			ids = append(ids, cs.ID)
+		}
+		fileIDs[fp] = ids
 	}
 	filePaths := make([]string, 0, len(fileIDs))
 	for fp := range fileIDs {
@@ -779,24 +803,20 @@ func computePerFileRisk(ctx, impactCtx context.Context, reader graph.Reader, dif
 	sort.Strings(filePaths)
 
 	fileRisk := make(map[string]string, len(filePaths))
-	complete := true
-	hasUnknown := false
+	var issues diffImpactIssues
 	for _, fp := range filePaths {
 		if ctx.Err() != nil {
-			return fileRisk, false, hasUnknown
+			return fileRisk, issues | diffImpactSkipped
 		}
-		imp, walkComplete := diffImpactWithinBudget(impactCtx, reader, fileIDs[fp], communities, processes)
-		if !walkComplete {
-			complete = false
-		}
+		imp, fileIssues := diffImpactWithinBudget(impactCtx, reader, fileIDs[fp], communities, processes)
+		issues |= fileIssues
 		if imp == nil {
 			fileRisk[fp] = riskUnknown
-			hasUnknown = true
 			continue
 		}
 		fileRisk[fp] = string(imp.Risk)
 	}
-	return fileRisk, complete, hasUnknown
+	return fileRisk, issues
 }
 
 // buildDiffContextSection builds the graph-enriched changed-symbol context —
@@ -804,22 +824,18 @@ func computePerFileRisk(ctx, impactCtx context.Context, reader graph.Reader, dif
 // callers/callees, community, processes) plus the per-file blast-radius risk
 // tier, capped to keep the section bounded. Returns the full uncapped per-file
 // risk map alongside the capped symbol list.
-func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, reader graph.Reader, diff *analysis.DiffResult, communities *analysis.CommunityResult, processes *analysis.ProcessResult) ([]diffContextSymbol, map[string]string, bool, bool) {
+func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, reader graph.Reader, diff *analysis.DiffResult, communities *analysis.CommunityResult, processes *analysis.ProcessResult) ([]diffContextSymbol, map[string]string, diffImpactIssues) {
 	const cap = 50
 	if reader == nil {
 		reader = s.readerFor(ctx)
 	}
 	engine := s.engineForReader(ctx, reader)
 
-	fileRisk, complete, hasUnknown := computePerFileRisk(ctx, impactCtx, reader, diff, communities, processes)
-	if ctx.Err() != nil {
-		return nil, fileRisk, false, hasUnknown
-	}
-
+	fileRisk, issues := computePerFileRisk(ctx, impactCtx, reader, diff, communities, processes)
 	var syms []diffContextSymbol
 	for _, cs := range diff.ChangedSymbols {
 		if ctx.Err() != nil {
-			return nil, fileRisk, false, hasUnknown
+			return nil, fileRisk, issues | diffImpactSkipped
 		}
 		if len(syms) >= cap {
 			break
@@ -861,7 +877,7 @@ func (s *Server) buildDiffContextSection(ctx, impactCtx context.Context, reader 
 		}
 		syms = append(syms, info)
 	}
-	return syms, fileRisk, complete, hasUnknown
+	return syms, fileRisk, issues
 }
 
 // buildConfigAuditSection runs the agent-config drift audit over the repo's
@@ -969,13 +985,15 @@ func (s *Server) buildPRReviewSimulation(ctx context.Context, req mcp.CallToolRe
 	steps := make([]map[string]any, 0, len(sim.steps))
 	brokenAny := false
 	for i, step := range sim.steps {
-		steps = append(steps, map[string]any{
+		entry := map[string]any{
 			"index":               i,
 			"touched_files":       step.touchedFiles,
 			"broken_callers":      step.brokenCallers,
 			"broken_implementors": step.brokenImplementors,
 			"summary":             step.summary,
-		})
+		}
+		step.issues.apply(entry)
+		steps = append(steps, entry)
 		if len(step.brokenCallers) > 0 || len(step.brokenImplementors) > 0 {
 			brokenAny = true
 		}
@@ -983,6 +1001,7 @@ func (s *Server) buildPRReviewSimulation(ctx context.Context, req mcp.CallToolRe
 
 	out := &prReviewSimulation{
 		Ran:            true,
+		Complete:       sim.issues == 0,
 		SessionID:      sessionID,
 		TotalSteps:     len(sim.steps),
 		Steps:          steps,
@@ -994,6 +1013,9 @@ func (s *Server) buildPRReviewSimulation(ctx context.Context, req mcp.CallToolRe
 	if brokenAny {
 		status = prReviewBlock
 		detail = detailf("%d step(s) introduce broken callers / implementors", len(sim.steps))
+	} else if sim.issues != 0 {
+		status = prReviewWarn
+		detail = "partial simulation: " + strings.Join(sim.issues.reasons(), "; ")
 	}
 	return out, reviewGate{Name: "simulate_chain", Status: status, Detail: detail}, nil
 }
@@ -1095,8 +1117,7 @@ func prReviewContractGate(c *contractImpact) reviewGate {
 	return g
 }
 
-// prReviewVerifyGate flags any contract violation (broken caller / implementor)
-// as BLOCK.
+// prReviewVerifyGate flags any signature violation as BLOCK.
 func prReviewVerifyGate(r *analysis.VerifyResult) reviewGate {
 	g := reviewGate{Name: "verify_change", Status: prReviewPass}
 	if r != nil && len(r.Violations) == 0 && len(r.Errors) != 0 {
@@ -1105,11 +1126,11 @@ func prReviewVerifyGate(r *analysis.VerifyResult) reviewGate {
 		return g
 	}
 	if r == nil || len(r.Violations) == 0 {
-		g.Detail = "no broken callers or implementors"
+		g.Detail = "no signature violations"
 		return g
 	}
 	g.Status = prReviewBlock
-	g.Detail = detailf("%d broken caller(s) / implementor(s)", len(r.Violations))
+	g.Detail = detailf("%d signature violation(s)", len(r.Violations))
 	return g
 }
 

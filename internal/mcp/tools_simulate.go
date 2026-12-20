@@ -34,6 +34,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -48,6 +50,7 @@ import (
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/lspuri"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/semantic/lsp"
 )
 
@@ -119,45 +122,24 @@ func (s *Server) handlePreviewEdit(ctx context.Context, req mcp.CallToolRequest)
 	}
 	step := sim.steps[0]
 
-	result := map[string]any{
-		"touched_files":       step.touchedFiles,
-		"new_files":           step.newFiles,
-		"deleted_files":       step.deletedFiles,
-		"missing_files":       step.missingFiles,
-		"symbols_added":       step.symbolsAdded,
-		"symbols_removed":     step.symbolsRemoved,
-		"symbols_renamed":     step.symbolsRenamed,
-		"broken_callers":      step.brokenCallers,
-		"broken_implementors": step.brokenImplementors,
-		"impact":              step.impact,
-		"test_targets":        step.testTargets,
-		"overlay_paths":       sim.coveredPaths,
-		"summary":             step.summary,
-	}
+	result := step.report()
+	result["overlay_paths"] = sim.coveredPaths
 
 	if wantDiag {
 		diags := s.simulateDiagnostics(ctx, sim, step.touchedFiles, diagTimeout)
 		result["diagnostics"] = diags
 		result["diagnostics_summary"] = summariseDiagnostics(diags)
 	}
-
-	// broken_callers walks the callers of the removed and renamed symbols.
-	seeds := append([]string{}, step.symbolsRemoved...)
-	for _, renamed := range step.symbolsRenamed {
-		seeds = append(seeds, renamed["from"])
-	}
-	// touched_files keeps each path as the client spelled it; the scope
-	// takes graph keys.
-	var touched []string
-	for _, path := range step.touchedFiles {
-		if abs, err := s.resolveOverlayAbsPath(path); err == nil && abs != "" {
-			touched = append(touched, s.repoRelative(abs))
-		}
-	}
-	if err := s.awaitConsumerFreshness(ctx, req, "relations", seeds, touched, time.Time{}); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	s.labelRelations(ctx, gaps, seeds, touched).apply(result)
+
+	// Scope both the wait and its label to the same pre-edit declarations
+	// we walked, never the spelling of a removed binding.
+	if err := s.awaitConsumerFreshness(ctx, req, "relations", step.impactSeeds, step.graphPaths, time.Time{}); err != nil {
+		return nil, err
+	}
+	s.labelRelations(ctx, gaps, step.impactSeeds, step.graphPaths).apply(result)
 	return mcp.NewToolResultText(jsonOK(result)), nil
 }
 
@@ -204,7 +186,13 @@ func (s *Server) handleSimulateChain(ctx context.Context, req mcp.CallToolReques
 	stopOnError := req.GetBool("stop_on_error", true)
 	diagTimeout := time.Duration(req.GetInt("diagnostics_timeout_ms", 1500)) * time.Millisecond
 
-	sim, simErr := s.buildSimulation(ctx, edits, inherit)
+	chain := simulationChainReport{stopOnError: stopOnError, stoppedAt: -1}
+	if wantDiag {
+		chain.diagnose = func(sim *simulation, i int) []map[string]any {
+			return s.simulateDiagnosticsAtStep(ctx, sim, i, sim.steps[i].touchedFiles, diagTimeout)
+		}
+	}
+	sim, simErr := s.simulateSteps(ctx, edits, inherit, &chain)
 	if simErr != nil {
 		if ctxErr := requestContextError(ctx, simErr); ctxErr != nil {
 			return nil, ctxErr
@@ -212,70 +200,28 @@ func (s *Server) handleSimulateChain(ctx context.Context, req mcp.CallToolReques
 		return mcp.NewToolResultError(simErr.Error()), nil
 	}
 
-	stepsOut := make([]map[string]any, 0, len(sim.steps))
-	var prevDiagBySeverity = map[string]int{}
-	stoppedAt := -1
-	for i, step := range sim.steps {
-		stepView := map[string]any{
-			"index":               i,
-			"touched_files":       step.touchedFiles,
-			"new_files":           step.newFiles,
-			"deleted_files":       step.deletedFiles,
-			"missing_files":       step.missingFiles,
-			"symbols_added":       step.symbolsAdded,
-			"symbols_removed":     step.symbolsRemoved,
-			"symbols_renamed":     step.symbolsRenamed,
-			"broken_callers":      step.brokenCallers,
-			"broken_implementors": step.brokenImplementors,
-			"impact":              step.impact,
-			"test_targets":        step.testTargets,
-			"summary":             step.summary,
-		}
-		if wantDiag {
-			diags := s.simulateDiagnosticsAtStep(ctx, sim, i, step.touchedFiles, diagTimeout)
-			stepView["diagnostics"] = diags
-			summ := summariseDiagnostics(diags)
-			stepView["diagnostics_summary"] = summ
-			if prevDiagBySeverity != nil {
-				delta := map[string]int{}
-				for sev, n := range summ {
-					delta[sev] = n - prevDiagBySeverity[sev]
-				}
-				for sev, n := range prevDiagBySeverity {
-					if _, ok := summ[sev]; !ok {
-						delta[sev] = -n
-					}
-				}
-				stepView["diagnostics_delta"] = delta
-				if stopOnError && delta["error"] > 0 {
-					stoppedAt = i
-					stepsOut = append(stepsOut, stepView)
-					break
-				}
-			}
-			prevDiagBySeverity = summ
-		}
-		stepsOut = append(stepsOut, stepView)
-	}
-
 	result := map[string]any{
-		"steps":           stepsOut,
-		"total_steps":     len(sim.steps),
-		"applied_steps":   len(stepsOut),
-		"stopped_at":      stoppedAt,
+		"steps":           chain.steps,
+		"total_steps":     len(edits),
+		"applied_steps":   len(sim.steps),
+		"stopped_at":      chain.stoppedAt,
 		"overlay_paths":   sim.coveredPaths,
 		"cumulative":      sim.cumulative,
 		"inherit_overlay": inherit,
 		"kept":            false,
 	}
+	sim.issues.apply(result)
 
 	if keep {
 		sessID, keepErr := s.persistSimulationOverlay(ctx, sim)
-		if keepErr != nil {
-			result["keep_error"] = keepErr.Error()
-		} else if sessID != "" {
+		if sessID != "" {
+			// The snapshot is committed. A late cancellation must not hide it.
 			result["kept"] = true
 			result["overlay_session_id"] = sessID
+		} else if err := ctx.Err(); err != nil {
+			return nil, err
+		} else if keepErr != nil {
+			result["keep_error"] = keepErr.Error()
 		}
 	}
 
@@ -311,29 +257,118 @@ type simulation struct {
 	// cumulative is the post-final-step rollup of touched / added /
 	// removed symbols across the whole chain.
 	cumulative map[string]any
+	issues     simulationIssues
 }
 
 type simulationStep struct {
 	touchedFiles       []string
+	graphPaths         []string // selected graph keys, including inherited buffers
+	impactSeeds        []string // pre-edit declarations, not the raw inventory
 	newFiles           []string
 	deletedFiles       []string
 	missingFiles       []string
 	symbolsAdded       []string
 	symbolsRemoved     []string
 	symbolsRenamed     []map[string]string
+	bindings           map[string]changedSymbolRef
 	brokenCallers      []map[string]any
 	brokenImplementors []map[string]any
-	impact             map[string]any
+	impact             *analysis.ImpactResult
+	issues             simulationIssues
+	deadline           time.Time
 	testTargets        []string
 	summary            string
 }
 
-// buildSimulation runs the full chain of edits and returns the
-// resulting simulation. It does NOT take any locks on the
-// OverlayManager — each step computes (or reuses) overlay file
-// contents from prior steps' snapshots and never persists them
-// unless the caller asks for `keep`.
+// Keep added bindings in the change inventory even though they have no base node.
+func (step *simulationStep) recordBinding(n *graph.Node) {
+	if step.bindings == nil {
+		step.bindings = make(map[string]changedSymbolRef)
+	}
+	step.bindings[n.ID] = refFromNode(n)
+}
+
+// Only steps that pass through this report can reach the cumulative result
+// or keep. In particular, never build a later edit after a diagnostic stop.
+type simulationChainReport struct {
+	steps       []map[string]any
+	diagnose    func(*simulation, int) []map[string]any
+	previous    map[string]int
+	stopOnError bool
+	stoppedAt   int
+}
+
+func (r *simulationChainReport) record(sim *simulation, i int) bool {
+	out := sim.steps[i].report()
+	out["index"] = i
+	r.steps = append(r.steps, out)
+	if r.diagnose == nil {
+		return false
+	}
+	diags := r.diagnose(sim, i)
+	summary := summariseDiagnostics(diags)
+	delta := make(map[string]int, len(summary))
+	for sev, n := range r.previous {
+		delta[sev] = -n
+	}
+	for sev, n := range summary {
+		delta[sev] += n
+	}
+	r.previous = summary
+	out["diagnostics"] = diags
+	out["diagnostics_summary"] = summary
+	out["diagnostics_delta"] = delta
+	if r.stopOnError && delta["error"] > 0 {
+		r.stoppedAt = i
+		return true
+	}
+	return false
+}
+
+func (step *simulationStep) report() map[string]any {
+	out := map[string]any{
+		"touched_files":       step.touchedFiles,
+		"new_files":           step.newFiles,
+		"deleted_files":       step.deletedFiles,
+		"missing_files":       step.missingFiles,
+		"symbols_added":       step.symbolsAdded,
+		"symbols_removed":     step.symbolsRemoved,
+		"symbols_renamed":     step.symbolsRenamed,
+		"broken_callers":      step.brokenCallers,
+		"broken_implementors": step.brokenImplementors,
+		"test_targets":        step.testTargets,
+		"summary":             step.summary,
+	}
+	step.issues.apply(out)
+	var impact map[string]any
+	if result := step.impact; result != nil {
+		impact = map[string]any{
+			"assessed":          true,
+			"risk":              result.Risk,
+			"summary":           result.Summary,
+			"total_affected":    result.TotalAffected,
+			"by_depth":          result.ByDepth,
+			"test_files":        result.TestFiles,
+			"cross_repo_impact": result.CrossRepoImpact,
+		}
+		applyImpactStatus(impact, result)
+	} else if step.issues != 0 {
+		impact = map[string]any{"assessed": false, "risk": riskUnknown, "summary": "Impact not assessed"}
+	}
+	if step.issues != 0 {
+		step.issues.apply(impact)
+		impact["summary"] = fmt.Sprintf("%s — partial: %s", impact["summary"], strings.Join(step.issues.reasons(), "; "))
+	}
+	out["impact"] = impact
+	return out
+}
+
+// buildSimulation runs every step without diagnostics or promotion.
 func (s *Server) buildSimulation(ctx context.Context, edits []lsp.WorkspaceEdit, inherit bool) (*simulation, error) {
+	return s.simulateSteps(ctx, edits, inherit, nil)
+}
+
+func (s *Server) simulateSteps(ctx context.Context, edits []lsp.WorkspaceEdit, inherit bool, report *simulationChainReport) (*simulation, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -365,9 +400,21 @@ func (s *Server) buildSimulation(ctx context.Context, edits []lsp.WorkspaceEdit,
 				}
 			} else {
 				for _, f := range files {
-					current[filepath.Clean(f.Path)] = f
+					abs, err := s.resolveOverlayRequestAbsPath(ctx, f.Path)
+					if err != nil {
+						return nil, fmt.Errorf("inherit overlay path: %w", err)
+					}
+					if abs == "" && !filepath.IsLocal(f.Path) {
+						return nil, fmt.Errorf("inherit overlay path: %w", errPathEscape)
+					}
+					if abs != "" {
+						if err := s.guardSymlinkWithinRepo(ctx, abs); err != nil {
+							return nil, fmt.Errorf("inherit overlay path: %w", err)
+						}
+					}
+					current[simulationPathKey(abs, f.Path)] = f
 				}
-				sim.initial = append(sim.initial, files...)
+				sim.initial = files
 			}
 		}
 	}
@@ -392,11 +439,21 @@ func (s *Server) buildSimulation(ctx context.Context, edits []lsp.WorkspaceEdit,
 			// present, otherwise the on-disk file. Missing files
 			// are treated as empty (the edit's new content seeds
 			// a fresh file).
-			pre, hadPre := s.contentForSim(ctx, current, fe.absPath, fe.overlayPath)
+			key := simulationPathKey(fe.absPath, fe.overlayPath)
+			// Keep the inherited spelling so keep=true replaces that buffer
+			// even when a later edit addresses it by a different URI.
+			path := fe.overlayPath
+			if prior, ok := current[key]; ok {
+				path = prior.Path
+			}
+			pre, hadPre, err := s.contentForSim(ctx, current, fe.absPath, key)
+			if err != nil {
+				return nil, fmt.Errorf("step %d: read pre-edit file %s: %w", stepIdx, fe.overlayPath, err)
+			}
 
 			if fe.deleted {
-				current[filepath.Clean(fe.overlayPath)] = daemon.OverlayFile{
-					Path:    fe.overlayPath,
+				current[key] = daemon.OverlayFile{
+					Path:    path,
 					Deleted: true,
 				}
 				step.touchedFiles = append(step.touchedFiles, fe.overlayPath)
@@ -414,8 +471,8 @@ func (s *Server) buildSimulation(ctx context.Context, edits []lsp.WorkspaceEdit,
 				for _, te := range fe.edits {
 					b.WriteString(te.NewText)
 				}
-				current[filepath.Clean(fe.overlayPath)] = daemon.OverlayFile{
-					Path:    fe.overlayPath,
+				current[key] = daemon.OverlayFile{
+					Path:    path,
 					Content: b.String(),
 				}
 				step.touchedFiles = append(step.touchedFiles, fe.overlayPath)
@@ -432,8 +489,8 @@ func (s *Server) buildSimulation(ctx context.Context, edits []lsp.WorkspaceEdit,
 			if applyErr != nil {
 				return nil, fmt.Errorf("step %d: apply edits to %s: %w", stepIdx, fe.overlayPath, applyErr)
 			}
-			current[filepath.Clean(fe.overlayPath)] = daemon.OverlayFile{
-				Path:    fe.overlayPath,
+			current[key] = daemon.OverlayFile{
+				Path:    path,
 				Content: string(next),
 			}
 			step.touchedFiles = append(step.touchedFiles, fe.overlayPath)
@@ -463,24 +520,18 @@ func (s *Server) buildSimulation(ctx context.Context, edits []lsp.WorkspaceEdit,
 		// 3. Compute graph impact for this step: build the layer,
 		//    diff vs base, surface broken callers / implementors,
 		//    rank test targets.
-		layer, _, layerErr := s.constructOverlayLayer(ctx, snap)
+		before := make(map[string]*graph.Node)
+		layer, paths, layerErr := s.constructOverlayLayerWithInventory(ctx, snap, before)
 		if layerErr != nil {
 			return nil, fmt.Errorf("step %d: overlay parse: %w", stepIdx, layerErr)
 		}
-		// The shadow view composes the step's layer onto the same reader the
-		// layer's own removal markers were read through (simulationBaseReader).
-		//
-		// This line alone changes nothing observable today, and the comment
-		// must not claim otherwise: every read through this view is a
-		// GetFileNodes on a path the layer covers, and OverlaidView answers
-		// those from the layer without consulting the base at all
-		// (graph/overlay.go, GetFileNodes). What actually fixed the phantom
-		// removals and the phantom broken callers under a worktree view is the
-		// base reader inside fillStepImpact below. The reader is passed here so
-		// the composed view cannot silently revert to the corpus the first time
-		// a read through it does reach the base.
-		view := graph.NewOverlaidView(s.simulationBaseReader(ctx), layer)
-		s.fillStepImpact(ctx, &step, layer, view, step.touchedFiles)
+		step.graphPaths = paths
+		if len(paths) < len(snap) || layer == nil {
+			step.issues |= simulationCoverage
+		}
+		if err := s.fillStepImpact(ctx, &step, layer, before); err != nil {
+			return nil, err
+		}
 
 		for _, id := range step.symbolsAdded {
 			cumulativeAdded[id] = struct{}{}
@@ -494,7 +545,15 @@ func (s *Server) buildSimulation(ctx context.Context, edits []lsp.WorkspaceEdit,
 			}
 		}
 
+		sim.issues |= step.issues
 		sim.steps = append(sim.steps, step)
+		stop := report != nil && report.record(sim, stepIdx)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if stop {
+			break
+		}
 	}
 
 	sim.coveredPaths = make([]string, 0, len(coveredSet))
@@ -509,37 +568,8 @@ func (s *Server) buildSimulation(ctx context.Context, edits []lsp.WorkspaceEdit,
 		"symbols_renamed": renameMapToSlice(cumulativeRenamed),
 		"files_touched":   sim.coveredPaths,
 	}
-
+	sim.issues.apply(sim.cumulative)
 	return sim, nil
-}
-
-// simulationBaseReader is the pre-edit state a simulation is diffed against.
-//
-// The invariant it exists to hold: this MUST be the same reader the step's
-// overlay layer read its base identities through, because those identities are
-// the layer's removal markers. Minting the markers off one corpus and taking
-// the diff against another produces removals for symbols the answer never
-// contained and misses the ones it did — a mixed-view answer.
-//
-// The layer build reads through overlayBaseReaderFor (overlay_view.go), which
-// hands back the request's own reader only when it serves BOTH bounded
-// localization projections, and the indexed corpus otherwise. A routed
-// checkout's reader is a composed OverlaidView and serves both. The one
-// request reader that does not is the narrowed filter a labelled `base`
-// selector installs — and that is exactly the view readsOwnCheckout()
-// (view_request.go) reports false for, because its bytes and its corpus are
-// the ones an unrouted request reads. So readsOwnCheckout is the predicate
-// that keeps the two sides in step, and it says what it means rather than
-// re-deriving the layer build's capability probe here.
-func (s *Server) simulationBaseReader(ctx context.Context) graph.Reader {
-	var base graph.Reader = s.graph
-	if view := requestViewFromContext(ctx); view.readsOwnCheckout() {
-		base = view.reader
-	}
-	if allowed := s.requestAllowedWithdrawnPrefixes(ctx); len(allowed) > 0 {
-		base = graph.AllowingWithdrawnReader(base, allowed...)
-	}
-	return base
 }
 
 // simulationLSPAnchorPath is the spelling of a simulated file that the
@@ -565,25 +595,326 @@ func (s *Server) simulationLSPAnchorPath(ctx context.Context, absPath string) st
 	return absPath
 }
 
-// fillStepImpact computes the per-step impact summary against the
-// overlay layer built for that step. The graph diff is between base
-// (for the touched file paths) and the overlay layer's view of those
-// paths — added / removed names, plus heuristic rename detection
-// (same kind + similar signature). Broken callers / implementors are
-// detected by replaying the relevant query against the overlay view
-// and comparing to base; any caller that exists in base but whose
-// target symbol is gone from overlay (or whose signature changed
-// incompatibly) is flagged.
-func (s *Server) fillStepImpact(ctx context.Context, step *simulationStep, layer *graph.OverlayLayer, view *graph.OverlaidView, _ []string) {
-	if layer == nil || view == nil {
-		step.summary = "simulation: no overlay layer constructed (no covered paths)"
+// These are gaps in the assessment, not errors constructing the edit. Keep
+// uncertainty about which declarations changed separate from checks that
+// stopped after the targets were already known.
+type simulationIssues uint16
+
+const (
+	simulationCoverage simulationIssues = 1 << iota
+	simulationInventory
+	simulationOwnership
+	simulationOwnershipCut
+	simulationCallerCut
+	simulationImplementors
+	simulationImplementorCut
+	simulationBudget
+	simulationImpactCut
+	simulationDispatch
+)
+
+func (issues simulationIssues) unknownTargets() bool {
+	return issues&(simulationCoverage|simulationInventory|simulationOwnership|simulationOwnershipCut) != 0
+}
+
+func (issues simulationIssues) truncated() bool {
+	return issues&(simulationOwnershipCut|simulationCallerCut|simulationImplementorCut|simulationBudget|simulationImpactCut) != 0
+}
+
+func (issues simulationIssues) reasons() []string {
+	var reasons []string
+	for _, reason := range []struct {
+		flag simulationIssues
+		text string
+	}{
+		{simulationCoverage, "some overlay paths could not be analyzed"},
+		{simulationInventory, "pre-edit symbol metadata unavailable for some comparisons"},
+		{simulationOwnership, "parameter ownership missing, ambiguous or unavailable"},
+		{simulationOwnershipCut, "parameter ownership scan limit reached"},
+		{simulationCallerCut, "broken caller check truncated"},
+		{simulationImplementors, "implementor evidence unavailable"},
+		{simulationImplementorCut, "implementor scan limit reached"},
+		{simulationBudget, "step analysis deadline reached"},
+		{simulationImpactCut, "impact walk truncated"},
+		{simulationDispatch, "unresolved dispatch may add callers"},
+	} {
+		if issues&reason.flag != 0 {
+			reasons = append(reasons, reason.text)
+		}
+	}
+	return reasons
+}
+
+func (issues simulationIssues) apply(out map[string]any) {
+	out["complete"] = issues == 0
+	out["truncated"] = issues.truncated()
+	if issues != 0 {
+		out["lower_bound"] = true
+		out["incomplete_reasons"] = issues.reasons()
+	}
+}
+
+func (issues simulationIssues) markImpact(result *analysis.ImpactResult) {
+	if issues == 0 {
 		return
 	}
-	// "base" here is the pre-edit state every verdict below is taken against,
-	// and it must be the reader the LAYER's removal markers were minted from
-	// or the answer mixes two corpora. simulationBaseReader is that reader;
-	// its doc comment carries the rule and the one case that is not the view.
-	base := s.simulationBaseReader(ctx)
+	result.LowerBound = true
+	if result.Risk == analysis.RiskLow {
+		result.Risk = analysis.RiskMedium
+		result.RefreshSummary()
+	}
+	result.Truncated = result.Truncated || issues.truncated()
+}
+
+func (issues *simulationIssues) observeImpact(result *analysis.ImpactResult) {
+	if result.Truncated {
+		*issues |= simulationImpactCut
+	}
+	if graph.LowerBoundCaveat(result.Boundaries) {
+		*issues |= simulationDispatch
+	}
+}
+
+// Read only the metadata needed for comparisons or endpoint visibility.
+// A missing body says nothing about membership in the staged snapshot.
+func (step *simulationStep) readBodies(ctx context.Context, reader graph.Reader, ids []string, gap simulationIssues) map[string]*graph.Node {
+	const batchSize = 128
+	var bodies map[string]*graph.Node
+	for batch := range slices.Chunk(ids, batchSize) {
+		if ctx.Err() != nil {
+			step.issues |= gap | simulationBudget
+			break
+		}
+		nodes, err := graph.GetNodesByIDsContext(ctx, reader, batch)
+		if err != nil {
+			step.issues |= gap
+		}
+		for _, id := range batch {
+			if nodes[id] == nil {
+				step.issues |= gap
+				break
+			}
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			step.issues |= simulationBudget
+		}
+		if len(ids) <= batchSize {
+			return nodes
+		}
+		if bodies == nil {
+			bodies = make(map[string]*graph.Node, len(ids))
+		}
+		maps.Copy(bodies, nodes)
+	}
+	return bodies
+}
+
+func simulationCallable(n *graph.Node) bool {
+	return n != nil && (n.Kind == graph.KindFunction || n.Kind == graph.KindMethod || n.Kind == graph.KindClosure)
+}
+
+// Named Go receivers and results are bindings too, but are linked by
+// member_of, not param_of, and have no argument position.
+func simulationParameter(n *graph.Node) bool {
+	return n != nil && n.Kind == graph.KindParam && n.Meta["receiver"] != true && n.Meta["result"] != true
+}
+
+func parameterShapeChanged(before, after *graph.Node) bool {
+	return before.Name != after.Name ||
+		metaString(before, "type") != metaString(after, "type") ||
+		metaInt(before, "position") != metaInt(after, "position") ||
+		(before.Meta["variadic"] == true) != (after.Meta["variadic"] == true) ||
+		(before.Meta["optional"] == true) != (after.Meta["optional"] == true)
+}
+
+// Each side has one batch. Only a completed read proves uniqueness, but
+// an invalid owner within a completed batch invalidates just that mapping.
+func simulationOwners(ctx context.Context, reader graph.Reader, params []string, scan int) ([]string, int, simulationIssues) {
+	if len(params) == 0 {
+		return nil, 0, 0
+	}
+	sort.Strings(params)
+	batch, err := graph.ReadImpactEdges(ctx, reader, params, graph.ImpactEdgeQuery{
+		Outgoing: true, Accept: func(k graph.EdgeKind) bool { return k == graph.EdgeParamOf },
+		Limit: scan, ScanLimit: scan,
+	})
+	if err != nil {
+		issue := simulationOwnership
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+			issue |= simulationBudget
+		}
+		return nil, batch.Scanned, issue
+	}
+	if batch.Truncated {
+		return nil, batch.Scanned, simulationOwnershipCut
+	}
+	var issues simulationIssues
+	owners := params[:0]
+	for _, id := range params {
+		var owner string
+		for _, edge := range batch.Rows[id] {
+			if edge.To == "" || owner != "" && owner != edge.To {
+				owner = ""
+				break
+			}
+			owner = edge.To
+		}
+		if owner == "" {
+			issues |= simulationOwnership
+			continue
+		}
+		owners = append(owners, owner)
+	}
+	return owners, batch.Scanned, issues
+}
+
+// diffSymbols compares every cumulative snapshot with the selected base,
+// never with the preceding step. Only actual removals can break callers;
+// signature changes and rename sources still contribute to impact.
+func (step *simulationStep) diffSymbols(ctx context.Context, base graph.Reader, layer *graph.OverlayLayer, before map[string]*graph.Node) []*graph.Node {
+	// Identities suffice for membership. Hydrate only signature comparisons,
+	// potential rename sources and parameter shapes, in deterministic order.
+	var ids []string
+	for id, n := range before {
+		if n.Kind == graph.KindParam || simulationCallable(n) || !reach.IsImpactBinding(n.Kind) && layer.NodeByID(id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	bodies := step.readBodies(ctx, base, ids, simulationInventory)
+	var removed []*graph.Node
+	var changedParams, addedParams []string
+	seeds := make(map[string]struct{})
+	renamedFrom := make(map[string]string)
+	for id, n := range before {
+		after := layer.NodeByID(id)
+		body := bodies[id]
+		if simulationParameter(body) && (!simulationParameter(after) || parameterShapeChanged(body, after)) {
+			changedParams = append(changedParams, id)
+		}
+		if after != nil {
+			// Some declared types lose information on the parameter node
+			// (e.g. Go's *pkg.T and T), and unnamed arguments have no node.
+			if simulationCallable(body) {
+				oldSig, newSig := metaString(body, "signature"), metaString(after, "signature")
+				if oldSig != "" && newSig != "" && oldSig != newSig {
+					seeds[id] = struct{}{}
+				}
+			}
+			continue
+		}
+		if reach.IsImpactBinding(n.Kind) {
+			step.recordBinding(n)
+		} else {
+			seeds[id] = struct{}{}
+			if to, ok := matchRename(body, layer.FileNodes(n.FilePath)); ok && before[to] == nil {
+				renamedFrom[to] = id
+				step.symbolsRenamed = append(step.symbolsRenamed, map[string]string{"from": id, "to": to})
+				continue
+			}
+			removed = append(removed, n)
+		}
+		step.symbolsRemoved = append(step.symbolsRemoved, id)
+	}
+	for n := range layer.Nodes() {
+		if simulationParameter(n) {
+			prior := before[n.ID]
+			// An unreadable pre-edit parameter is not proof of an addition.
+			if prior == nil || prior.Kind != graph.KindParam || bodies[n.ID] != nil && !simulationParameter(bodies[n.ID]) {
+				addedParams = append(addedParams, n.ID)
+			}
+		}
+		if before[n.ID] != nil || renamedFrom[n.ID] != "" ||
+			n.Kind == graph.KindField || n.Kind == graph.KindImport || n.Kind == graph.KindFile {
+			continue
+		}
+		if reach.IsImpactBinding(n.Kind) {
+			step.recordBinding(n)
+		}
+		step.symbolsAdded = append(step.symbolsAdded, n.ID)
+	}
+
+	sort.Strings(step.symbolsAdded)
+	sort.Strings(step.symbolsRemoved)
+	sort.Slice(step.symbolsRenamed, func(i, j int) bool {
+		return step.symbolsRenamed[i]["from"] < step.symbolsRenamed[j]["from"]
+	})
+	sort.Slice(removed, func(i, j int) bool { return removed[i].ID < removed[j].ID })
+
+	// All edits in the step share one physical ownership budget. The node
+	// inventories above already contain both sides' visible declarations.
+	owners, scanned, issues := simulationOwners(ctx, base, changedParams, analysis.ImpactNeighborLimit)
+	step.issues |= issues
+	for _, id := range owners {
+		if !simulationCallable(before[id]) {
+			step.issues |= simulationOwnership
+			continue
+		}
+		seeds[id] = struct{}{}
+	}
+	if len(addedParams) != 0 {
+		view := graph.NewOverlaidView(base, layer)
+		owners, _, issues := simulationOwners(ctx, view, addedParams, analysis.ImpactNeighborLimit-scanned)
+		step.issues |= issues
+		for _, id := range owners {
+			if !simulationCallable(layer.NodeByID(id)) {
+				step.issues |= simulationOwnership
+				continue
+			}
+			if from := renamedFrom[id]; from != "" {
+				id = from
+			}
+			if simulationCallable(before[id]) {
+				seeds[id] = struct{}{}
+			}
+		}
+	}
+	step.impactSeeds = sortedSetKeys(seeds)
+	return removed
+}
+
+// A mapped buffer without an extractor isn't staged. It can only hide a
+// pre-edit target if the selected reader has an identity for that path.
+// A missing projection or an incomplete read cannot prove absence.
+func (s *Server) skippedSimulationFilesEmpty(ctx context.Context, paths []string, layer *graph.OverlayLayer) bool {
+	var reader graph.BoundedFileNodeReader
+	for _, path := range paths {
+		if layer.HasFile(path) {
+			continue
+		}
+		if reader == nil {
+			reader, _ = s.requestBaseReader(ctx).(graph.BoundedFileNodeReader)
+		}
+		if reader == nil || !filepath.IsLocal(path) {
+			return false
+		}
+		rows, err := reader.FindFileNodesBounded(ctx, path, graph.LocalizationNodeScope{}, 1)
+		if err != nil || rows.Truncated || rows.Total != 0 || len(rows.Nodes) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) fillStepImpact(ctx context.Context, step *simulationStep, layer *graph.OverlayLayer, before map[string]*graph.Node) error {
+	if layer == nil {
+		step.summary = "partial simulation: no covered paths"
+		return ctx.Err()
+	}
+	impactCtx, cancel := withDiffImpactBudget(ctx, s.diffImpactBudgetCap())
+	defer cancel()
+	step.deadline, _ = impactCtx.Deadline()
+	if step.issues&simulationCoverage == 0 && !s.skippedSimulationFilesEmpty(impactCtx, step.graphPaths, layer) {
+		step.issues |= simulationCoverage
+	}
+	s.analyzeSimulationStep(impactCtx, step, layer, before)
+	// Only the parent can invalidate an otherwise valid snapshot.
+	return ctx.Err()
+}
+
+func (s *Server) analyzeSimulationStep(ctx context.Context, step *simulationStep, layer *graph.OverlayLayer, before map[string]*graph.Node) {
+	base := s.overlayBaseReaderFor(ctx)
+	removed := step.diffSymbols(ctx, base, layer, before)
 	requested := requestViewFromContext(ctx)
 	baseEng := s.engine
 	if requested.readsOwnCheckout() {
@@ -612,164 +943,62 @@ func (s *Server) fillStepImpact(ctx context.Context, step *simulationStep, layer
 		// Say so — this is the one arm on which CapResolutionLocal is true.
 		annotateBaseScoped(ctx, graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
 	}
-	overlayEng := s.engine.WithReader(view)
-
-	addedSet := map[string]struct{}{}
-	removedSet := map[string]struct{}{}
-	renameByOldID := map[string]string{}
 	brokenCallers := map[string]map[string]any{}
-	brokenImpls := map[string]map[string]any{}
 	testTargetSet := map[string]struct{}{}
+	var methods []string
 
-	for _, graphPath := range layer.FilePaths() {
-		baseNodes := base.GetFileNodes(graphPath)
-		overlayNodes := view.GetFileNodes(graphPath)
-
-		baseByID := map[string]*graph.Node{}
-		overlayByID := map[string]*graph.Node{}
-		baseByNameKind := map[string][]*graph.Node{}
-		overlayByNameKind := map[string][]*graph.Node{}
-		for _, n := range baseNodes {
-			if n == nil {
-				continue
-			}
-			baseByID[n.ID] = n
-			key := string(n.Kind) + ":" + n.Name
-			baseByNameKind[key] = append(baseByNameKind[key], n)
+	for _, n := range removed {
+		if ctx.Err() != nil {
+			break
 		}
-		for _, n := range overlayNodes {
-			if n == nil {
-				continue
-			}
-			overlayByID[n.ID] = n
-			key := string(n.Kind) + ":" + n.Name
-			overlayByNameKind[key] = append(overlayByNameKind[key], n)
+		id := n.ID
+		// Broken-caller pass: every base caller of `id` whose
+		// edge target is no longer reachable. Note: a caller
+		// that lives in an overlaid file may have been re-
+		// emitted by the user's edit, but the *edge* to the
+		// removed target is still gone — so we flag
+		// regardless, leaving it to the agent to verify.
+		callerSG := baseEng.GetCallers(id, query.QueryOptions{Context: ctx, Depth: 1, Limit: 200})
+		if callerSG.Truncated {
+			step.issues |= simulationCallerCut
 		}
-
-		for id, n := range baseByID {
-			if _, ok := overlayByID[id]; ok {
-				continue // survived intact (same ID)
-			}
-			// Try to spot a rename: same (kind, signature) under a
-			// different name in overlay nodes for this file. Costs
-			// O(overlay) per missing-base node; bounded by file
-			// size in practice.
-			if newID, ok := matchRename(n, overlayNodes); ok {
-				renameByOldID[id] = newID
+		for _, c := range callerSG.Nodes {
+			if c == nil || c.ID == id {
 				continue
 			}
-			removedSet[id] = struct{}{}
-			// Broken-caller pass: every base caller of `id` whose
-			// edge target is no longer reachable. Note: a caller
-			// that lives in an overlaid file may have been re-
-			// emitted by the user's edit, but the *edge* to the
-			// removed target is still gone — so we flag
-			// regardless, leaving it to the agent to verify.
-			callerSG := baseEng.GetCallers(id, query.QueryOptions{Depth: 1, Limit: 200})
-			for _, c := range callerSG.Nodes {
-				if c == nil || c.ID == id {
-					continue
-				}
-				brokenCallers[c.ID+"->"+id] = map[string]any{
-					"caller_id":   c.ID,
-					"caller_name": c.Name,
-					"caller_path": c.FilePath,
-					"caller_line": c.StartLine,
-					"target_id":   id,
-					"target_name": n.Name,
-					"target_kind": string(n.Kind),
-					"reason":      "target removed or renamed",
-				}
-				if isTestNode(c) {
-					testTargetSet[c.FilePath] = struct{}{}
-				}
+			brokenCallers[c.ID+"->"+id] = map[string]any{
+				"caller_id":   c.ID,
+				"caller_name": c.Name,
+				"caller_path": c.FilePath,
+				"caller_line": c.StartLine,
+				"target_id":   id,
+				"target_name": n.Name,
+				"target_kind": string(n.Kind),
+				"reason":      "target removed or renamed",
 			}
-			// Broken-implementor pass: if the removed node is a
-			// method of an interface, surface every other
-			// implementor that may now drift.
-			if n.Kind == graph.KindMethod {
-				for _, e := range base.GetInEdges(id) {
-					if e.Kind == graph.EdgeImplements {
-						brokenImpls[e.From+"->"+id] = map[string]any{
-							"implementor_id": e.From,
-							"target_id":      id,
-							"target_name":    n.Name,
-							"reason":         "interface contract changed",
-						}
-					}
-				}
+			if isTestNode(c) {
+				testTargetSet[c.FilePath] = struct{}{}
 			}
 		}
-		for id, n := range overlayByID {
-			if _, ok := baseByID[id]; ok {
-				continue
-			}
-			// Filter out rename receivers — those already show up
-			// in renameByOldID as `to`.
-			isRenameTarget := false
-			for _, to := range renameByOldID {
-				if to == id {
-					isRenameTarget = true
-					break
-				}
-			}
-			if isRenameTarget {
-				continue
-			}
-			// Filter out structural noise: param / field / closure
-			// nodes generally aren't useful as "added" highlights.
-			if n.Kind == graph.KindParam || n.Kind == graph.KindField || n.Kind == graph.KindImport || n.Kind == graph.KindFile {
-				continue
-			}
-			addedSet[id] = struct{}{}
+		if n.Kind == graph.KindMethod {
+			methods = append(methods, id)
 		}
 	}
-
-	for id := range addedSet {
-		step.symbolsAdded = append(step.symbolsAdded, id)
-	}
-	sort.Strings(step.symbolsAdded)
-	for id := range removedSet {
-		step.symbolsRemoved = append(step.symbolsRemoved, id)
-	}
-	sort.Strings(step.symbolsRemoved)
-	for oldID, newID := range renameByOldID {
-		step.symbolsRenamed = append(step.symbolsRenamed, map[string]string{
-			"from": oldID,
-			"to":   newID,
-		})
-	}
-	sort.Slice(step.symbolsRenamed, func(i, j int) bool {
-		return step.symbolsRenamed[i]["from"] < step.symbolsRenamed[j]["from"]
-	})
-
 	for _, bc := range brokenCallers {
 		step.brokenCallers = append(step.brokenCallers, bc)
 	}
 	sort.Slice(step.brokenCallers, func(i, j int) bool {
-		return fmt.Sprint(step.brokenCallers[i]["caller_id"]) < fmt.Sprint(step.brokenCallers[j]["caller_id"])
+		a, b := step.brokenCallers[i], step.brokenCallers[j]
+		if a["caller_id"] == b["caller_id"] {
+			return a["target_id"].(string) < b["target_id"].(string)
+		}
+		return a["caller_id"].(string) < b["caller_id"].(string)
 	})
-	for _, bi := range brokenImpls {
-		step.brokenImplementors = append(step.brokenImplementors, bi)
+	if len(methods) != 0 && ctx.Err() == nil {
+		step.checkImplementors(ctx, base, methods, before)
 	}
-	sort.Slice(step.brokenImplementors, func(i, j int) bool {
-		return fmt.Sprint(step.brokenImplementors[i]["implementor_id"]) < fmt.Sprint(step.brokenImplementors[j]["implementor_id"])
-	})
 
-	for p := range testTargetSet {
-		step.testTargets = append(step.testTargets, p)
-	}
-	sort.Strings(step.testTargets)
-
-	// Risk rollup via the production impact analyser. Seed with the
-	// union of removed + renamed-from IDs because those are the
-	// most likely contract breakers; added IDs don't have a base
-	// dependency surface to walk.
-	seedIDs := append([]string{}, step.symbolsRemoved...)
-	for _, ren := range step.symbolsRenamed {
-		seedIDs = append(seedIDs, ren["from"])
-	}
-	if len(seedIDs) > 0 {
+	if len(step.impactSeeds) > 0 && ctx.Err() == nil {
 		s.analysisMu.RLock()
 		comms := s.communities
 		procs := s.processes
@@ -782,23 +1011,18 @@ func (s *Server) fillStepImpact(ctx context.Context, step *simulationStep, layer
 		if comms != nil || procs != nil {
 			annotateBaseScoped(ctx, graphview.CapSyntaxGraph)
 		}
-		impact := analysis.AnalyzeImpact(base, seedIDs, comms, procs)
-		step.impact = map[string]any{
-			"risk":              string(impact.Risk),
-			"summary":           impact.Summary,
-			"total_affected":    impact.TotalAffected,
-			"test_files":        impact.TestFiles,
-			"cross_repo_impact": impact.CrossRepoImpact,
+		step.impact = analysis.AnalyzeImpactContext(ctx, base, step.impactSeeds, comms, procs)
+		step.issues.observeImpact(step.impact)
+		for _, p := range step.impact.TestFiles {
+			testTargetSet[p] = struct{}{}
 		}
-		for _, p := range impact.TestFiles {
-			if _, ok := testTargetSet[p]; !ok {
-				step.testTargets = append(step.testTargets, p)
-			}
-		}
-		sort.Strings(step.testTargets)
 	}
-	_ = overlayEng // reserved for downstream queries; impact analyser uses base graph
-
+	if len(testTargetSet) > 0 {
+		step.testTargets = sortedSetKeys(testTargetSet)
+	}
+	if ctx.Err() != nil {
+		step.issues |= simulationBudget
+	}
 	step.summary = fmt.Sprintf(
 		"touched=%d added=%d removed=%d renamed=%d broken_callers=%d broken_implementors=%d",
 		len(step.touchedFiles),
@@ -808,6 +1032,55 @@ func (s *Server) fillStepImpact(ctx context.Context, step *simulationStep, layer
 		len(step.brokenCallers),
 		len(step.brokenImplementors),
 	)
+	if step.impact != nil {
+		step.issues.markImpact(step.impact)
+	}
+	if step.issues != 0 {
+		step.summary += " (partial: " + strings.Join(step.issues.reasons(), "; ") + ")"
+	}
+}
+
+// Check method removals together. Only expose endpoints the selected
+// reader can hydrate; a failed check isn't proof of zero implementors.
+func (step *simulationStep) checkImplementors(ctx context.Context, base graph.Reader, methods []string, before map[string]*graph.Node) {
+	batch, err := graph.ReadImpactEdges(ctx, base, methods, graph.ImpactEdgeQuery{
+		Accept: func(k graph.EdgeKind) bool { return k == graph.EdgeImplements },
+		Limit:  analysis.ImpactNeighborLimit, ScanLimit: analysis.ImpactNeighborLimit,
+	})
+	if err != nil {
+		step.issues |= simulationImplementors
+		if errors.Is(err, context.DeadlineExceeded) {
+			step.issues |= simulationBudget
+		}
+	} else if batch.Truncated {
+		step.issues |= simulationImplementorCut
+	}
+	var ids []string
+	for _, id := range methods {
+		for _, edge := range batch.Rows[id] {
+			ids = append(ids, edge.From)
+		}
+	}
+	sort.Strings(ids)
+	nodes := step.readBodies(ctx, base, slices.Compact(ids), simulationImplementors)
+	for _, id := range methods {
+		seen := make(map[string]bool)
+		for _, edge := range batch.Rows[id] {
+			if nodes[edge.From] == nil || seen[edge.From] {
+				continue
+			}
+			seen[edge.From] = true
+			step.brokenImplementors = append(step.brokenImplementors, map[string]any{
+				"implementor_id": edge.From,
+				"target_id":      id,
+				"target_name":    before[id].Name,
+				"reason":         "interface contract changed",
+			})
+		}
+	}
+	sort.SliceStable(step.brokenImplementors, func(i, j int) bool {
+		return step.brokenImplementors[i]["implementor_id"].(string) < step.brokenImplementors[j]["implementor_id"].(string)
+	})
 }
 
 // matchRename heuristically pairs a removed base node with an added
@@ -926,13 +1199,6 @@ type simulationFileEdit struct {
 	deleted     bool
 }
 
-// groupEditByFile is groupEditByFileCtx for a caller with no request context.
-// It anchors every edit in the repository's canonical checkout, which is what
-// the whole surface did before views existed.
-func (s *Server) groupEditByFile(edit lsp.WorkspaceEdit) ([]simulationFileEdit, error) {
-	return s.groupEditByFileCtx(context.Background(), edit)
-}
-
 // groupEditByFileCtx resolves a WorkspaceEdit's TextEdits into per-file
 // tuples keyed by absolute path. URI scheme is recognised; otherwise
 // the path is taken verbatim. Files that don't resolve to any
@@ -964,19 +1230,25 @@ func (s *Server) groupEditByFileCtx(ctx context.Context, edit lsp.WorkspaceEdit)
 		// result into the session overlay. A caller-supplied absolute path
 		// outside every indexed root, or an indexed file since replaced by an
 		// outward link, is refused before any of its bytes are read.
+		if abs == "" && !filepath.IsLocal(path) {
+			return errPathEscape
+		}
 		if abs != "" {
 			if err := s.guardSymlinkWithinRepo(ctx, abs); err != nil {
 				return err
 			}
 		}
-		key := abs
-		if key == "" {
-			key = path
-		}
+		key := simulationPathKey(abs, path)
 		fe, ok := bucket[key]
 		if !ok {
 			fe = &simulationFileEdit{absPath: abs, overlayPath: path}
 			bucket[key] = fe
+		}
+		for _, edit := range edits {
+			start, end := edit.Range.Start, edit.Range.End
+			if start.Line < 0 || start.Character < 0 || end.Character < 0 || end.Line < start.Line || end.Line == start.Line && end.Character < start.Character {
+				return fmt.Errorf("invalid edit range for %s", path)
+			}
 		}
 		fe.edits = append(fe.edits, edits...)
 		return nil
@@ -1003,45 +1275,38 @@ func (s *Server) groupEditByFileCtx(ctx context.Context, edit lsp.WorkspaceEdit)
 	return out, nil
 }
 
-// normaliseEditURI converts the various URI / path shapes a client
-// might send into a single normalised form the overlay path
-// resolver understands. `file://` is stripped; everything else is
-// returned verbatim. URL-encoded paths are decoded.
+// normaliseEditURI accepts native paths and file URIs only. A malformed
+// URI must not fall through as a new, relative filename on keep.
 func normaliseEditURI(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	if strings.HasPrefix(raw, "file://") {
-		// lspuri.URIToAbsPath parses the URI: drops a localhost host
-		// (keeping a UNC server), decodes %xx, and fixes the Windows
-		// drive-letter / separator shape. Any parse failure falls back
-		// to the raw string.
-		if p := lspuri.URIToAbsPath(raw); p != "" {
-			return p
+	if i := strings.IndexByte(raw, ':'); i > 0 && !strings.ContainsAny(raw[:i], "/\\") && filepath.VolumeName(raw) == "" {
+		if !strings.HasPrefix(raw, "file://") {
+			return ""
 		}
+		return lspuri.URIToAbsPath(raw)
 	}
 	return raw
 }
 
-// contentForSim returns (content, hadPriorContent) for the overlay
-// path. Prior overlay state (from earlier steps or from
-// inherit_overlay) wins; otherwise we read from disk. Deleted-overlay
-// markers fall through as ("", false) so the caller treats them as
-// the file being absent.
-func (s *Server) contentForSim(ctx context.Context, current map[string]daemon.OverlayFile, absPath, overlayPath string) (string, bool) {
-	key := filepath.Clean(overlayPath)
+func simulationPathKey(abs, path string) string {
+	if abs != "" {
+		return abs
+	}
+	return filepath.Clean(path)
+}
+
+// Only a genuinely absent file (or a deletion marker) is a new buffer.
+func (s *Server) contentForSim(ctx context.Context, current map[string]daemon.OverlayFile, absPath, key string) (string, bool, error) {
 	if cur, ok := current[key]; ok {
-		if cur.Deleted {
-			return "", false
-		}
-		return cur.Content, true
+		return cur.Content, !cur.Deleted, nil
 	}
-	if absPath != "" {
-		if b, err := s.readSimFile(ctx, absPath); err == nil {
-			return b, true
-		}
+	if absPath == "" {
+		return "", false, nil
 	}
-	return "", false
+	b, err := s.readSimFile(ctx, absPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", false, nil
+	}
+	return b, err == nil, err
 }
 
 // applySimulationEdits is a thin wrapper around lsp.ApplyEditsToContent
@@ -1310,6 +1575,9 @@ func toInt(v any) (int, bool) {
 // reports `kept: false` and the simulation result is otherwise
 // complete.
 func (s *Server) persistSimulationOverlay(ctx context.Context, sim *simulation) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if sim == nil || len(sim.snapshots) == 0 {
 		return "", nil
 	}
@@ -1320,17 +1588,14 @@ func (s *Server) persistSimulationOverlay(ctx context.Context, sim *simulation) 
 	if sessID == "" {
 		return "", nil
 	}
-	// Idempotent register; matches handleOverlayPush's implicit-
-	// register fallback.
+	var registerWorkspace *string
 	if !s.overlays.Has(sessID) {
 		workspace, _, _ := s.sessionScope(ctx)
-		_ = s.overlays.RegisterWithID(sessID, workspace)
+		registerWorkspace = &workspace
 	}
 	final := sim.snapshots[len(sim.snapshots)-1]
-	for _, f := range final {
-		if err := s.overlays.Push(sessID, f, nil); err != nil {
-			return sessID, err
-		}
+	if err := s.overlays.PromoteSnapshot(ctx, sessID, final, registerWorkspace); err != nil {
+		return "", err
 	}
 	s.overlayCacheInvalidate(sessID)
 	return sessID, nil
