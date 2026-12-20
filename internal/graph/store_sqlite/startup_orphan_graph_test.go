@@ -3,9 +3,12 @@ package store_sqlite
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 func TestStartupOrphanGraphResidueResumesAfterCommittedEdgeBatch(t *testing.T) {
@@ -87,4 +90,89 @@ func TestStartupOrphanGraphResidueDeletesMultipleNonBaseNodeBatches(t *testing.T
 	require.Equal(t, []int{basePurgeNodeChunkSize, basePurgeNodeChunkSize, 1}, batches)
 	require.Zero(t, countByPrefix(t, store.db, "nodes", prefix))
 	require.False(t, store.StartupOrphanPending(prefix))
+}
+
+func TestStartupOrphanPlaceholderFrontierSkipsForeignWindows(t *testing.T) {
+	store := openPurgeStore(t)
+	ctx := t.Context()
+	const prefix = "gone"
+	_, err := store.writerDB.ExecContext(ctx, `WITH RECURSIVE seq(i) AS (
+		SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < ?
+	) INSERT INTO edges (id, from_id, to_id, kind, file_path, line)
+	SELECT i*3, 'live/a', 'live/b', 'calls', 'live/a.go', i FROM seq`, 2*basePurgeNodeChunkSize)
+	require.NoError(t, err)
+	_, err = store.writerDB.ExecContext(ctx, `INSERT INTO edges (from_id, to_id, kind, file_path)
+		VALUES ('gone/unresolved::x', 'live/b', 'arg_of', 'gone/a.go')`)
+	require.NoError(t, err)
+	require.NoError(t, store.ClaimStartupOrphan(ctx, prefix))
+	cursor, n, done, err := store.advanceStartupOrphanPlaceholderChunk(ctx, prefix, startupOrphanFTSCursor{})
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.False(t, done)
+	require.EqualValues(t, 3*basePurgeNodeChunkSize, cursor.after.Int64)
+
+	store.bulkWindowOpen.Store(true)
+	next, n, done, err := store.advanceStartupOrphanPlaceholderChunk(ctx, prefix, cursor)
+	store.bulkWindowOpen.Store(false)
+	require.ErrorIs(t, err, ErrStartupOrphanDeferred)
+	require.Equal(t, cursor, next)
+	require.Zero(t, n)
+	require.False(t, done)
+
+	next, n, done, err = store.advanceStartupOrphanPlaceholderChunk(ctx, prefix, cursor)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.False(t, done)
+	require.EqualValues(t, 6*basePurgeNodeChunkSize, next.after.Int64)
+	_, n, done, err = store.advanceStartupOrphanPlaceholderChunk(ctx, prefix, next)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.True(t, done)
+	require.True(t, store.StartupOrphanPending(prefix))
+	var count int
+	require.NoError(t, store.db.QueryRow("SELECT COUNT(*) FROM edges").Scan(&count))
+	require.Equal(t, 2*basePurgeNodeChunkSize, count)
+}
+
+func TestStartupOrphanTerminalRejectsChangedDurableClaim(t *testing.T) {
+	store := openPurgeStore(t)
+	ctx := t.Context()
+	const prefix = "gone"
+	require.NoError(t, store.ClaimStartupOrphan(ctx, prefix))
+	work, ok := store.repoWorkGet(prefix, graph.RepoWorkStartupOrphan)
+	require.True(t, ok)
+	resume := &StartupOrphanResume{
+		started:   work.StartedAt,
+		prefix:    prefix,
+		graphDone: true,
+		edgesDone: true,
+		ftsPass:   2 * len(generationFTSDocidMaps),
+		sidecar:   len(purgeSidecarTables),
+	}
+	_, err := store.writerDB.ExecContext(ctx, `UPDATE repo_work_outstanding
+		SET started_at = started_at + 1 WHERE repo_prefix = ? AND kind = ?`, prefix, graph.RepoWorkStartupOrphan)
+	require.NoError(t, err)
+	require.ErrorContains(t, store.finishStartupOrphan(ctx, resume), "startup orphan claim changed")
+	require.True(t, store.StartupOrphanPending(prefix))
+	require.Equal(t, 1, countByPrefix(t, store.db, "repo_work_outstanding", prefix))
+}
+
+func TestStartupOrphanIncidentPlanUsesEndpointSeeks(t *testing.T) {
+	store := openPurgeStore(t)
+	for i, index := range []string{"edges_by_from", "edges_by_to"} {
+		rows, err := store.db.Query("EXPLAIN QUERY PLAN "+startupOrphanIncidentDeletes[i], "gone", basePurgeNodeChunkSize, purgeEdgeChunkRows)
+		require.NoError(t, err)
+		var endpointSeek, targetSeek bool
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			require.NoError(t, rows.Scan(&id, &parent, &unused, &detail))
+			endpointSeek = endpointSeek || strings.Contains(detail, "SEARCH e USING COVERING INDEX "+index+" (view_gen=? AND ")
+			targetSeek = targetSeek || strings.Contains(detail, "SEARCH nodes USING COVERING INDEX nodes_by_repo_kind (repo_prefix=?)")
+		}
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+		require.True(t, endpointSeek, "missing two-column seek on %s", index)
+		require.True(t, targetSeek, "missing exact-prefix covering seek")
+	}
 }

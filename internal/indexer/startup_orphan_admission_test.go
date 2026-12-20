@@ -75,7 +75,7 @@ func TestStartupOrphanWaiterReplaysConfiguredSeedAfterRestart(t *testing.T) {
 	require.ErrorIs(t, f.store.RekeyRepoPrefix("waiter", "other"), store_sqlite.ErrStartupOrphanDeferred)
 
 	require.NoError(t, f.mi.PurgeUnownedStartupPrefix(ctx, entry.Name, func() bool { return false }, func() error {
-		return f.store.PurgeStartupOrphanContext(ctx, entry.Name)
+		return f.store.AdvanceStartupOrphan(ctx, entry.Name, nil)
 	}))
 	require.Empty(t, f.store.LoadFileMtimes(entry.Name))
 	func() {

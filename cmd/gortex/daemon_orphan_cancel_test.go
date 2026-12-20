@@ -48,9 +48,13 @@ func (p *admittedOrphanPurge) PurgeRepoContext(ctx context.Context, prefix strin
 	return p.Store.PurgeRepo(prefix)
 }
 
-func (p *admittedOrphanPurge) PurgeStartupOrphanContext(ctx context.Context, prefix string) error {
-	p.admit()
-	return p.Store.PurgeStartupOrphanContext(ctx, prefix)
+func (p *admittedOrphanPurge) ResumeStartupOrphan(ctx context.Context, prefix string, resume *store_sqlite.StartupOrphanResume, committed func(string, int)) error {
+	return p.Store.ResumeStartupOrphan(ctx, prefix, resume, func(phase string, n int) {
+		committed(phase, n)
+		if phase == "finalizing" {
+			p.admit()
+		}
+	})
 }
 
 func (p *admittedOrphanPurge) DrainStartupOrphanBaseRowsContext(ctx context.Context, prefix string, committed func(string, int)) error {
@@ -117,8 +121,8 @@ func TestWarmupServesConfiguredRepoWhileOrphanPurgeIsPending(t *testing.T) {
 			FilePath: "gone/main.go", RepoPrefix: orphan,
 		}
 	}
-	// A file sentinel is retained by the base drain and removed only by the
-	// final sweep, so the status check observes positive progress and residue.
+	// A file sentinel is retained by the base drain and removed by the
+	// residue walker before the marker-only final transaction.
 	f.g.AddNode(&graph.Node{ID: "gone/main.go", Name: "main.go", Kind: graph.KindFile, FilePath: "gone/main.go", RepoPrefix: orphan, Language: "go"})
 	f.g.AddBatch(nodes, nil)
 	require.Equal(t, []string{orphan}, f.g.OrphanRepoPrefixes([]string{"survivor"}))
@@ -177,7 +181,8 @@ func TestWarmupServesConfiguredRepoWhileOrphanPurgeIsPending(t *testing.T) {
 	require.Equal(t, orphan, status.OrphanPurge.Prefix)
 	require.Equal(t, "finalizing", status.OrphanPurge.Phase)
 	require.Positive(t, status.OrphanPurge.NodesRemoved, "status must count committed chunks")
-	require.Len(t, f.g.GetRepoNodes(orphan), 1, "final sweep must still own the file sentinel")
+	require.Empty(t, f.g.GetRepoNodes(orphan), "residue walker must remove the sentinel before the final cut")
+	require.True(t, f.g.StartupOrphanPending(orphan), "the final cut still owns the durable fence")
 	release()
 	select {
 	case <-done:
@@ -281,9 +286,9 @@ func (s *deferredStartupOrphanStore) DrainStartupOrphanBaseRowsContext(context.C
 	return store_sqlite.ErrStartupOrphanDeferred
 }
 
-func (s *deferredStartupOrphanStore) PurgeStartupOrphanContext(ctx context.Context, prefix string) error {
+func (s *deferredStartupOrphanStore) ResumeStartupOrphan(ctx context.Context, prefix string, resume *store_sqlite.StartupOrphanResume, committed func(string, int)) error {
 	s.finalized = true
-	return s.Store.PurgeStartupOrphanContext(ctx, prefix)
+	return s.Store.ResumeStartupOrphan(ctx, prefix, resume, committed)
 }
 
 func TestStartupOrphanDeferralSkipsFinalSweep(t *testing.T) {
