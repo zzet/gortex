@@ -154,7 +154,8 @@ type Match struct {
 	SourceHash          [32]byte          `json:"-"`
 	AttributionWithheld bool              `json:"-"`
 
-	CaptureSpans map[string]LineSpan `json:"-"`
+	// CaptureSpans includes every occurrence, even when Captures collapses repeated names.
+	CaptureSpans []LineSpan `json:"-"`
 }
 
 // Result wraps the match list with summary counts. `Truncated` is set
@@ -555,17 +556,18 @@ func matchPrepared(
 			capCount--
 		}
 		var caps map[string]string
-		var spans map[string]LineSpan
 		if capCount > 0 {
 			caps = make(map[string]string, capCount)
-			spans = make(map[string]LineSpan, capCount)
 			for name, cn := range h.Captures {
 				if name == "match" {
 					continue
 				}
 				caps[name] = truncateRune(cn.Text, maxMatchText)
-				spans[name] = LineSpan{Start: cn.StartLine + 1, End: cn.EndLine + 1}
 			}
+		}
+		spans := make([]LineSpan, len(h.CaptureNodes))
+		for i, cn := range h.CaptureNodes {
+			spans[i] = LineSpan{Start: cn.StartLine + 1, End: cn.EndLine + 1}
 		}
 		m := Match{
 			File:       t.GraphPath,

@@ -592,7 +592,7 @@ def run(cursor, user_id, expr):
 		// bytes 21..23: `本` (3 bytes -> 24); cutting at 23 walks back to 21.
 		assert.Equal(t, `fmt.Println("café日…`, m0.Text)
 		assert.Equal(t, map[string]string{"pkg": "fmt", "fn": "Println"}, m0.Captures)
-		assert.Equal(t, map[string]LineSpan{"pkg": {Start: 6, End: 6}, "fn": {Start: 6, End: 6}}, m0.CaptureSpans)
+		assert.Equal(t, []LineSpan{{Start: 6, End: 6}, {Start: 6, End: 6}, {Start: 6, End: 6}}, m0.CaptureSpans)
 		_, hasMatchKey := m0.Captures["match"]
 		assert.False(t, hasMatchKey, "@match must not be duplicated into Captures")
 

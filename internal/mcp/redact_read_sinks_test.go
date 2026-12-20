@@ -215,7 +215,7 @@ func TestReadSinksWithholdConfigSecrets(t *testing.T) {
 	sensitive := astquery.Match{File: ".env", Line: 1, EndLine: 1, SourceHash: hash, Text: "inert matched snippet"}
 	require.False(t, filter(&sensitive), "a match on the redacted line is withheld")
 	withCapture := clean
-	withCapture.CaptureSpans = map[string]astquery.LineSpan{"other": {Start: 1, End: 1}}
+	withCapture.CaptureSpans = []astquery.LineSpan{{Start: 1, End: 1}, {Start: 2, End: 2}}
 	require.False(t, filter(&withCapture), "all non-anchor capture spans must be safe")
 	stale := clean
 	stale.SourceHash = blake3.Sum256([]byte("unrelated synthetic bytes"))
