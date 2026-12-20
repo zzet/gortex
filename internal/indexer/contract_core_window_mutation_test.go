@@ -5,6 +5,7 @@ package indexer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -246,6 +247,76 @@ func TestContractLandedOvertakenPatchWithNoOpSuccessorLeavesNoPendingHeader(t *t
 	}
 }
 
+// TestContractLandedOvertakenPatchNoContractChangeLeavesNoUnacceptedReceipt:
+// an overtaken patch that touches a file with a contract change (moving the
+// namespace header pending) and a file with no contract change (which adds no
+// pending-work row) settles both receipts and closes their windows. When a
+// no-op successor then accepts the settled pending header, it must leave no
+// unaccepted receipt row for the repository and checkout (Regression: #2418).
+func TestContractLandedOvertakenPatchNoContractChangeLeavesNoUnacceptedReceipt(t *testing.T) {
+	const unchangedContractFile = "fixture/helper.go"
+	for _, lane := range []string{"indexer", "multi_indexer"} {
+		t.Run(lane, func(t *testing.T) {
+			f := newRouteConstantFixture(t)
+			initial, err := f.job(nil, nil)
+			require.NoError(t, err)
+			require.True(t, initial.Published)
+			m := newContractLaneMutation(t, f, lane)
+			_, applyConsts := m.patch(t, "consts.go", jobConsts+"// landed, then overtaken by a no-op\n")
+			_, applyHelper := m.patch(t, "helper.go", jobHelper+"// no contract change, landed then overtaken\n")
+			err = m.run(t.Context(), func(func(*OutputSourceContent)) error {
+				if err := applyConsts(); err != nil {
+					return err
+				}
+				if err := applyHelper(); err != nil {
+					return err
+				}
+				journal := m.idx.contractCoreInputs
+				require.NotNil(t, journal)
+				journal.settle()
+				journal.written()
+				return errPatchLandedSuperseded
+			})
+			require.ErrorIs(t, err, errMutationSuperseded)
+
+			pending, found, err := f.store.ContractInputStateContext(t.Context(), "fixture", "")
+			require.NoError(t, err)
+			require.True(t, found)
+			require.False(t, pending.Accepted, "the landed, overtaken pass leaves the header pending")
+			work, err := f.store.PendingContractWorkForScopeContext(t.Context(), "fixture", "")
+			require.NoError(t, err)
+			var paths []string
+			for _, row := range work {
+				require.NotEqual(t, "fixture/", row.FilePath, "no namespace-wide work is pending")
+				paths = append(paths, row.FilePath)
+			}
+			require.Contains(t, paths, "fixture/consts.go")
+			require.NotContains(t, paths, unchangedContractFile, "a file with no contract change adds no pending work")
+			writes := f.store.ContractReceiptWriteStates("fixture", "", []string{"fixture/consts.go", unchangedContractFile})
+			require.True(t, writes["fixture/consts.go"].Settled)
+			require.False(t, writes["fixture/consts.go"].Writing)
+			require.True(t, writes[unchangedContractFile].Settled)
+			require.False(t, writes[unchangedContractFile].Writing)
+
+			// The overtaking generation: persisted receipts match disk, so its
+			// body writes nothing and accepts the settled pending header.
+			require.NoError(t, m.run(t.Context(), func(func(*OutputSourceContent)) error { return nil }))
+
+			state, found, err := f.store.ContractInputStateContext(t.Context(), "fixture", "")
+			require.NoError(t, err)
+			require.True(t, found)
+			require.True(t, state.Accepted, "the namespace header is accepted")
+			require.Empty(t, f.store.OpenContractCoreWindows("fixture"))
+			stamps, err := f.store.ContractBoundaryReceiptStampsContext(t.Context(), "fixture", "", nil)
+			require.NoError(t, err)
+			require.Contains(t, stamps, unchangedContractFile)
+			for path, stamp := range stamps {
+				require.True(t, stamp.Accepted, "receipt %s must be accepted once the header is accepted", path)
+			}
+		})
+	}
+}
+
 // TestContractSettledReceiptIsNotAcceptedPastANewerMutation: the no-op
 // successor's accept of a settled header is guarded. An older pass on one file
 // landed and was overtaken (its receipt settled, never accepted); a newer
@@ -310,4 +381,136 @@ func TestContractSettledReceiptIsNotAcceptedPastANewerMutation(t *testing.T) {
 			require.False(t, receipt.Accepted, "the older settled receipt is not accepted past the newer mutation")
 		})
 	}
+}
+
+func TestContractSettledHeaderAcceptRefusesWideOrIncompleteReceipts(t *testing.T) {
+	setupPendingHeader := func(t *testing.T, applyBody func(*contractLaneMutation) error) (*contractJobFixture, *contractLaneMutation, graph.ContractBoundaryReceipt) {
+		t.Helper()
+		f := newRouteConstantFixture(t)
+		initial, err := f.job(nil, nil)
+		require.NoError(t, err)
+		require.True(t, initial.Published)
+		m := newContractLaneMutation(t, f, "indexer")
+		err = m.run(t.Context(), func(func(*OutputSourceContent)) error {
+			if err := applyBody(m); err != nil {
+				return err
+			}
+			journal := m.idx.contractCoreInputs
+			require.NotNil(t, journal)
+			journal.settle()
+			journal.written()
+			return errPatchLandedSuperseded
+		})
+		require.ErrorIs(t, err, errMutationSuperseded)
+		return f, m, f.stagedReceipt("fixture/helper.go", "template")
+	}
+
+	setupConsts := func(t *testing.T) (*contractJobFixture, graph.ContractBoundaryReceipt) {
+		t.Helper()
+		f, _, row := setupPendingHeader(t, func(m *contractLaneMutation) error {
+			_, apply := m.patch(t, "consts.go", jobConsts+"// landed, then overtaken\n")
+			return apply()
+		})
+		return f, row
+	}
+
+	settleAndClose := func(t *testing.T, f *contractJobFixture, rows []graph.ContractBoundaryReceipt) []string {
+		t.Helper()
+		require.NoError(t, f.store.SetContractBoundaryReceiptsContext(t.Context(), rows))
+		paths := make([]string, len(rows))
+		for i, row := range rows {
+			paths[i] = row.FilePath
+		}
+		seqs := f.store.ContractReceiptWriteSeqs("fixture", "", paths)
+		f.store.SettleContractReceiptWrites("fixture", "", seqs)
+		f.store.EndContractCoreWrites("fixture", "", seqs)
+		return paths
+	}
+
+	acceptHeader := func(t *testing.T, f *contractJobFixture, wantOutcome string) {
+		t.Helper()
+		backend, err := newPrimaryContractCoreStorageBackend(t.Context(), f.store, "fixture")
+		require.NoError(t, err)
+		outcome, err := backend.acceptSettledPendingHeader(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, wantOutcome, outcome)
+	}
+
+	requireAcceptedState := func(t *testing.T, f *contractJobFixture, want bool, paths ...string) {
+		t.Helper()
+		state, found, err := f.store.ContractInputStateContext(t.Context(), "fixture", "")
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, want, state.Accepted)
+		for _, p := range paths {
+			stored, _, err := f.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", p)
+			require.NoError(t, err)
+			require.Equal(t, want, stored.Accepted, "receipt %s accepted=%v, want %v", p, stored.Accepted, want)
+		}
+	}
+
+	t.Run("wide_receipts", func(t *testing.T) {
+		f, template := setupConsts(t)
+		extras := make([]graph.ContractBoundaryReceipt, 64)
+		for i := range extras {
+			extras[i] = template
+			extras[i].FilePath = fmt.Sprintf("fixture/extra_%02d.go", i)
+		}
+		settleAndClose(t, f, extras)
+		acceptHeader(t, f, "wide_receipts")
+		requireAcceptedState(t, f, false, "fixture/consts.go")
+	})
+
+	t.Run("restart_left_non_work_receipt", func(t *testing.T) {
+		f, row := setupConsts(t)
+		require.NoError(t, f.store.SetContractBoundaryReceiptsContext(t.Context(), []graph.ContractBoundaryReceipt{row}))
+		f.store.ForgetContractReceiptWritesForTest("fixture", "", []string{row.FilePath})
+		acceptHeader(t, f, "path_unsettled")
+		requireAcceptedState(t, f, false, row.FilePath)
+	})
+
+	t.Run("failure_envelope_receipt", func(t *testing.T) {
+		f, row := setupConsts(t)
+		row.SourceFingerprint = contractFailureEnvelopeSource(row.FilePath)
+		row.Scope = graph.ContractWorkScope{Unknown: true, Causes: []string{contractFileIndexFailed}}
+		settleAndClose(t, f, []graph.ContractBoundaryReceipt{row})
+		acceptHeader(t, f, "failure_envelope")
+		requireAcceptedState(t, f, false, row.FilePath)
+		helper, _, err := f.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", row.FilePath)
+		require.NoError(t, err)
+		require.True(t, contractReceiptRowIsFailureEnvelope(helper))
+	})
+
+	t.Run("64_paths_accepted", func(t *testing.T) {
+		f, template := setupConsts(t)
+		extras := make([]graph.ContractBoundaryReceipt, 63)
+		for i := range extras {
+			extras[i] = template
+			extras[i].FilePath = fmt.Sprintf("fixture/extra_%02d.go", i)
+		}
+		paths := append([]string{"fixture/consts.go"}, settleAndClose(t, f, extras)...)
+		acceptHeader(t, f, "accepted")
+		requireAcceptedState(t, f, true, paths...)
+	})
+
+	t.Run("pending_work_failure_envelope_accepted", func(t *testing.T) {
+		f, m, _ := setupPendingHeader(t, func(m *contractLaneMutation) error {
+			return m.idx.contractCoreInputs.stageFailureEnvelopes(t.Context(), []string{"fixture/consts.go"})
+		})
+		requireAcceptedState(t, f, false)
+		work, err := f.store.PendingContractWorkForScopeContext(t.Context(), "fixture", "")
+		require.NoError(t, err)
+		var workPaths []string
+		for _, row := range work {
+			workPaths = append(workPaths, row.FilePath)
+		}
+		require.Contains(t, workPaths, "fixture/consts.go")
+
+		require.NoError(t, m.run(t.Context(), func(func(*OutputSourceContent)) error { return nil }))
+		requireAcceptedState(t, f, true, "fixture/consts.go")
+		consts, _, err := f.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", "fixture/consts.go")
+		require.NoError(t, err)
+		require.True(t, contractReceiptIsFailureEnvelope(consts))
+		require.Empty(t, f.store.OpenContractCoreWindows("fixture"))
+	})
 }
