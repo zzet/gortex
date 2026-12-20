@@ -96,8 +96,8 @@ func (s *Store) PurgeStartupOrphanContext(ctx context.Context, prefix string) er
 	budget, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	err := s.purgeRepoContext(budget, prefix, true)
-	if err != nil && ctx.Err() == nil && budget.Err() != nil {
-		return fmt.Errorf("%w: final sweep exceeded its time budget", ErrStartupOrphanDeferred)
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && errors.Is(budget.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("%w: final sweep exceeded its time budget: %w", ErrStartupOrphanDeferred, err)
 	}
 	return err
 }
@@ -117,7 +117,7 @@ func (s *Store) purgeRepoContext(ctx context.Context, prefix string, startup boo
 	}
 	defer s.writeMu.Unlock()
 	if !startup {
-		if _, claimed := s.repoWorkGet(prefix, graph.RepoWorkStartupOrphan); claimed {
+		if s.StartupOrphanPending(prefix) {
 			return fmt.Errorf("%w: prefix has a startup orphan claim", ErrStartupOrphanDeferred)
 		}
 	}
@@ -391,6 +391,9 @@ func (s *Store) RekeyRepoPrefix(oldPrefix, newPrefix string) error {
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if s.StartupOrphanPending(oldPrefix) || s.StartupOrphanPending(newPrefix) {
+		return ErrStartupOrphanDeferred
+	}
 
 	tx, err := s.beginWrite()
 	if err != nil {

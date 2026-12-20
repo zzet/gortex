@@ -61,15 +61,21 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 			if ctx.Err() != nil {
 				return
 			}
-			folded := strings.ToLower(prefix)
 			configured := func() bool {
-				if protected[prefix] || held[prefix] {
-					return true
+				for _, group := range []map[string]bool{protected, held} {
+					for name, active := range group {
+						if active && strings.EqualFold(name, prefix) {
+							return true
+						}
+					}
 				}
 				// A later configuration is a waiter's intent once the durable
 				// claim exists. A live owner is still excluded by the lane guard.
-				return !work.StartupOrphanPending(prefix) && slices.ContainsFunc(known(), func(name string) bool {
-					return strings.ToLower(name) == folded
+				claimed := slices.ContainsFunc(work.AllRepoWork(), func(row graph.RepoWork) bool {
+					return row.Kind == graph.RepoWorkStartupOrphan && row.RepoPrefix == prefix
+				})
+				return !claimed && slices.ContainsFunc(known(), func(name string) bool {
+					return strings.EqualFold(name, prefix)
 				})
 			}
 			row := progress[prefix]
@@ -120,7 +126,7 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 				// Remaining graph or FTS work needs its own bounded walker.
 				publish("deferred")
 				logger.Warn("daemon: startup orphan has oversized residual work", zap.String("prefix", prefix), zap.Error(err))
-			case errors.Is(err, store_sqlite.ErrStartupOrphanDeferred):
+			case errors.Is(err, store_sqlite.ErrStartupOrphanDeferred), errors.Is(err, indexer.ErrStartupOrphanAdmissionBusy):
 				publish("deferred")
 				retry = append(retry, prefix)
 			case err != nil:
