@@ -3,8 +3,11 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 )
+
+var ErrStartupOrphanResidueLarge = errors.New("startup orphan final residue exceeds its row budget")
 
 // The final cut needs the existing all-generation deletes and cross-prefix
 // edge handling. Check a combined row ceiling in the same writer transaction
@@ -19,7 +22,7 @@ func checkStartupOrphanResidue(ctx context.Context, tx *sql.Tx, prefix string) e
 			return err
 		}
 		if n > remaining {
-			return fmt.Errorf("%w: final residue exceeds %d rows", ErrStartupOrphanDeferred, purgeEdgeChunkRows)
+			return fmt.Errorf("%w: %w (%d rows)", ErrStartupOrphanDeferred, ErrStartupOrphanResidueLarge, purgeEdgeChunkRows)
 		}
 		remaining -= n
 		return nil

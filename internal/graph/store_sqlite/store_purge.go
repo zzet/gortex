@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // This file adds the repo-scoped store hygiene the base eviction path lacks.
@@ -114,6 +116,11 @@ func (s *Store) purgeRepoContext(ctx context.Context, prefix string, startup boo
 		return err
 	}
 	defer s.writeMu.Unlock()
+	if !startup {
+		if _, claimed := s.repoWorkGet(prefix, graph.RepoWorkStartupOrphan); claimed {
+			return fmt.Errorf("%w: prefix has a startup orphan claim", ErrStartupOrphanDeferred)
+		}
+	}
 	if startup && s.bulkWindowOpen.Load() {
 		return fmt.Errorf("%w: bulk window active", ErrStartupOrphanDeferred)
 	}
@@ -167,6 +174,9 @@ func (s *Store) purgeRepoContext(ctx context.Context, prefix string, startup boo
 		s.analysisLatchRemaining = false
 	}
 	s.noteRepositoryPurgeCommitLocked(prefix, graphChanged, changed)
+	if startup {
+		s.repoWorkDelete(prefix, graph.RepoWorkStartupOrphan)
+	}
 	return nil
 }
 
@@ -210,7 +220,7 @@ func (s *Store) noteRepositoryPurgeCommitLocked(prefix string, graphChanged, cha
 	s.firstIndexDrainsMu.Lock()
 	delete(s.firstIndexDrains, prefix)
 	s.firstIndexDrainsMu.Unlock()
-	s.repoWorkDeletePrefix(prefix)
+	s.repoWorkDeletePrefixExcept(prefix, graph.RepoWorkStartupOrphan)
 	s.finishAnalysisMutationLocked(graphChanged)
 	if changed {
 		s.payloadInputAdminRevision.Add(1)
