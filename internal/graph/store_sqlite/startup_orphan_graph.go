@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"time"
-
-	"github.com/zzet/gortex/internal/graph"
 )
 
 // One generation and a stable bounded target node set define the incident
