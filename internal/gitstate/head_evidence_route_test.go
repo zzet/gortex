@@ -92,6 +92,35 @@ func TestPhysicalBatchHeadEvidenceRejectsNestedSymref(t *testing.T) {
 	}
 }
 
+func TestConfirmsPinnedHeadRejectsReplacementOverrides(t *testing.T) {
+	dir := t.TempDir()
+	marker := FamilyMarker{GitDir: dir, CommonDir: dir}
+	commit := strings.Repeat("a", 40)
+	writeIn(t, dir, "HEAD", commit+"\n")
+	if !marker.ConfirmsPinnedHead("", commit) {
+		t.Fatal("plain detached HEAD did not confirm")
+	}
+	for _, key := range []string{"GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_CONFIG_COUNT"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, "1")
+			if marker.ConfirmsPinnedHead("", commit) {
+				t.Fatalf("confirmed cached tree with %s set", key)
+			}
+		})
+	}
+	for _, config := range []string{"config", "config.worktree"} {
+		t.Run(config, func(t *testing.T) {
+			path := writeIn(t, dir, config, "[include]\n\tpath = elsewhere\n")
+			if marker.ConfirmsPinnedHead("", commit) {
+				t.Fatalf("confirmed cached tree with include in %s", config)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestConfirmsPinnedHeadRejectsAmbiguousMarkers(t *testing.T) {
 	const branch = "refs/heads/topic"
 	commit := strings.Repeat("a", 64)

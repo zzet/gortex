@@ -763,6 +763,69 @@ func TestCheckoutPhysicalBatchRechecksPinnedHeadByValue(t *testing.T) {
 	}
 }
 
+func TestCheckoutPhysicalBatchRejectsReplacedHeadTree(t *testing.T) {
+	for _, change := range []string{"add", "remove", "packed-disabled", "custom-base", "config-disabled"} {
+		t.Run(change, func(t *testing.T) {
+			t.Setenv("GIT_DEFAULT_REF_FORMAT", "files")
+			f, _, l := newCheckoutMutationFixture(t)
+			git := func(args ...string) string { return builderGit(t, f.worktree, args...) }
+			commit := git("rev-parse", "HEAD")
+			tree := git("mktree")
+			other := git("commit-tree", tree, "-m", "different tree")
+			switch change {
+			case "remove", "packed-disabled", "config-disabled":
+				git("replace", commit, other)
+				if change == "packed-disabled" {
+					git("pack-refs", "--all", "--prune")
+					// Only the packed entry can rule out caching this sample.
+					if err := os.Remove(filepath.Join(f.primary, ".git", "refs", "replace")); err != nil && !os.IsNotExist(err) {
+						t.Fatal(err)
+					}
+				}
+			case "custom-base":
+				git("update-ref", "refs/alternate/"+commit, other)
+			}
+			m, pinned := beginTestPhysicalBatch(t, f, l)
+			// Confirm the fixture can supply unchanged stamps on platforms
+			// that support them, independently of the lease's cache policy.
+			marker := gitstate.FamilyMarker{GitDir: pinned.GitDir, CommonDir: pinned.CommonDir}
+			stamps := marker.CaptureHeadEvidence()
+			switch change {
+			case "add":
+				git("replace", commit, other)
+			case "remove":
+				// Remove the directory too: checking only the current layout
+				// would now make the previously replaced tree look reusable.
+				dir := filepath.Join(pinned.CommonDir, "refs", "replace")
+				if err := os.Remove(filepath.Join(dir, commit)); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(dir); err != nil {
+					t.Fatal(err)
+				}
+			case "packed-disabled":
+				t.Setenv("GIT_NO_REPLACE_OBJECTS", "1")
+			case "custom-base":
+				t.Setenv("GIT_REPLACE_REF_BASE", "refs/alternate/")
+			case "config-disabled":
+				git("config", "core.useReplaceRefs", "false")
+			}
+			if stamps.Usable() && !stamps.Unchanged() {
+				t.Fatal("replacement change unexpectedly disturbed HEAD stamps")
+			}
+			fresh, err := gitstate.SampleHEAD(t.Context(), f.worktree)
+			if err != nil || fresh.Ref != pinned.HeadRef || fresh.CommitOID != pinned.HeadCommit || fresh.TreeOID == "" || fresh.TreeOID == pinned.HeadTree {
+				t.Fatalf("expected the same HEAD with a different tree: pinned=%+v fresh=%+v err=%v", pinned, fresh, err)
+			}
+			for range 2 {
+				if err := m.ValidatePhysicalBatch(t.Context()); !errors.Is(err, ErrPhysicalBatchConflict) {
+					t.Fatalf("accepted stale HEAD tree %s instead of detecting %s: %v", pinned.HeadTree, fresh.TreeOID, err)
+				}
+			}
+		})
+	}
+}
+
 func TestCheckoutPhysicalBatchRefreshesHeadEvidence(t *testing.T) {
 	t.Setenv("GIT_DEFAULT_REF_FORMAT", "files")
 	f, _, l := newCheckoutMutationFixture(t)

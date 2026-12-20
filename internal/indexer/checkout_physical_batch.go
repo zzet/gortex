@@ -122,7 +122,10 @@ func (c *CheckoutCoordinator) capturePhysicalBatch(ctx context.Context, checkout
 	if err := p.readAdministration(rootInfo); err != nil {
 		return lease, physicalBatchWitnessError(ctx, err)
 	}
-	if previous != nil && (lease.byValue || previous.head.Unchanged()) {
+	// The stamp covers the packed-refs scan, not loose replacements, Git
+	// configuration or the environment. Recheck those on every stamped fence.
+	canPin := lease.byValue || dirs.HeadPinAllowed()
+	if previous != nil && canPin && (lease.byValue || previous.head.Unchanged()) {
 		lease.head = previous.head
 		p.HeadRef, p.HeadDetached = previous.proof.HeadRef, previous.proof.HeadDetached
 		p.HeadCommit, p.HeadTree = previous.proof.HeadCommit, previous.proof.HeadTree
@@ -141,8 +144,10 @@ func (c *CheckoutCoordinator) capturePhysicalBatch(ctx context.Context, checkout
 		if again != head {
 			return lease, fmt.Errorf("%w: inconsistent HEAD samples", ErrPhysicalBatchConflict)
 		}
-		lease.byValue = dirs.ConfirmsPinnedHead(head.Ref, head.CommitOID)
 	}
+	// Never cache a tree sampled under replacement semantics: even removing
+	// a loose replacement can change that tree without changing HEAD's stamps.
+	confirmed := canPin && dirs.ConfirmsPinnedHead(head.Ref, head.CommitOID)
 	after := *p
 	if err := after.readAdministration(rootInfo); err != nil {
 		return lease, physicalBatchWitnessError(ctx, err)
@@ -155,6 +160,11 @@ func (c *CheckoutCoordinator) capturePhysicalBatch(ctx context.Context, checkout
 	}
 	if ctx.Err() != nil {
 		return lease, ctx.Err()
+	}
+	if !confirmed {
+		lease.head = gitstate.HeadEvidence{}
+	} else {
+		lease.byValue = !lease.head.Usable()
 	}
 	p.HeadRef, p.HeadDetached, p.HeadCommit, p.HeadTree = head.Ref, head.Detached, head.CommitOID, head.TreeOID
 	if !p.Valid() {

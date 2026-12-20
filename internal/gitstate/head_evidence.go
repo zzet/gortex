@@ -76,12 +76,11 @@ func (s *DirtySampler) routeHeadMatches(last DirtySnapshot) bool {
 	return headFilesMatch(gitDir, commonDir, last.HeadRef, last.HeadCommit, false)
 }
 
-// ConfirmsPinnedHead checks a previously sampled Git result, not a discovery
-// request. The caller must independently verify the checkout and marker pair.
-// A direct ref plus its immutable commit identifies the same tree only without
-// object replacement. Unknown layouts fall back to fresh Git samples.
-func (m FamilyMarker) ConfirmsPinnedHead(ref, commit string) bool {
-	if (len(commit) != 40 && len(commit) != 64) || !isOID(commit) || isZeroOID(commit) || m.GitDir == "" || m.CommonDir == "" {
+// HeadPinAllowed rules out unstamped changes to Git's interpretation of a
+// commit. It is not a HEAD proof: callers must also confirm the pinned ref
+// and either scan packed-refs or hold its unchanged, previously checked stamp.
+func (m FamilyMarker) HeadPinAllowed() bool {
+	if m.GitDir == "" || m.CommonDir == "" {
 		return false
 	}
 	for _, key := range discoveryEnv {
@@ -89,9 +88,32 @@ func (m FamilyMarker) ConfirmsPinnedHead(ref, commit string) bool {
 			return false
 		}
 	}
-	if _, set := os.LookupEnv("GIT_REPLACE_REF_BASE"); set ||
-		configRedirectsDiscovery(filepath.Join(m.CommonDir, "config")) ||
-		configRedirectsDiscovery(filepath.Join(m.GitDir, "config.worktree")) {
+	if _, set := os.LookupEnv("GIT_REPLACE_REF_BASE"); set {
+		return false
+	}
+	if _, set := os.LookupEnv("GIT_NO_REPLACE_OBJECTS"); set {
+		return false
+	}
+	return noReplacementDirs(m.CommonDir) &&
+		!configRedirectsDiscovery(filepath.Join(m.CommonDir, "config")) &&
+		!configRedirectsDiscovery(filepath.Join(m.GitDir, "config.worktree"))
+}
+
+func noReplacementDirs(commonDir string) bool {
+	for _, name := range [...]string{"refs/replace", "reftable"} {
+		if _, err := os.Lstat(filepath.Join(commonDir, name)); !errors.Is(err, fs.ErrNotExist) {
+			return false
+		}
+	}
+	return true
+}
+
+// ConfirmsPinnedHead checks a previously sampled Git result, not a discovery
+// request. The caller must independently verify the checkout and marker pair.
+// A direct ref plus its immutable commit identifies the same tree only without
+// object replacement. Unknown layouts fall back to fresh Git samples.
+func (m FamilyMarker) ConfirmsPinnedHead(ref, commit string) bool {
+	if (len(commit) != 40 && len(commit) != 64) || !isOID(commit) || isZeroOID(commit) || !m.HeadPinAllowed() {
 		return false
 	}
 	return headFilesMatch(m.GitDir, m.CommonDir, ref, commit, true)
@@ -117,13 +139,8 @@ func headFilesMatch(gitDir, commonDir, headRef, commit string, pinned bool) bool
 		if readWorktreeMarker(headPath) != wantHead {
 			return false, false
 		}
-		if pinned || loosePath != "" {
+		if !pinned && loosePath != "" {
 			if _, err := os.Lstat(filepath.Join(commonDir, "reftable")); !errors.Is(err, fs.ErrNotExist) {
-				return false, false
-			}
-		}
-		if pinned {
-			if _, err := os.Lstat(filepath.Join(commonDir, "refs/replace")); !errors.Is(err, fs.ErrNotExist) {
 				return false, false
 			}
 		}
@@ -147,7 +164,7 @@ func headFilesMatch(gitDir, commonDir, headRef, commit string, pinned bool) bool
 		}
 	}
 	again, ok := checkMarkers()
-	return ok && again == needPacked
+	return ok && again == needPacked && (!pinned || noReplacementDirs(commonDir))
 }
 
 // Read-side route observations keep the small-marker budget. Only a pinned
