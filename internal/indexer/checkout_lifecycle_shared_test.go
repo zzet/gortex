@@ -316,6 +316,13 @@ func (f *lifecycleFixture) configPaths() []string {
 // behind, whichever surface asked for it.
 func (f *lifecycleFixture) assertRegistered(prefix, root string, source store_sqlite.IntentSourceKind) {
 	f.t.Helper()
+	f.assertIndexedRegistration(prefix, root, source)
+	assert.True(f.t, f.watcher.isAttached(prefix), "the watcher follows a tracked repo")
+}
+
+// The indexer and catalog publication do not own daemon watcher attachment.
+func (f *lifecycleFixture) assertIndexedRegistration(prefix, root string, source store_sqlite.IntentSourceKind) {
+	f.t.Helper()
 	ctx := context.Background()
 
 	binding := f.familyOf(prefix)
@@ -345,7 +352,6 @@ func (f *lifecycleFixture) assertRegistered(prefix, root string, source store_sq
 	require.NoError(f.t, err)
 	assert.True(f.t, present, "the removal test needs a stored sample of the root")
 
-	assert.True(f.t, f.watcher.isAttached(prefix), "the watcher follows a tracked repo")
 	assert.Contains(f.t, f.configPaths(), root, "the tracked set is persisted")
 	assert.NotNil(f.t, f.mi.GetMetadata(prefix), "the repo is in the corpus")
 }
