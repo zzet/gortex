@@ -45,7 +45,7 @@ func init() {
 	evalServerCmd.Flags().IntVar(&evalPort, "port", 4747, "HTTP port to listen on")
 	evalServerCmd.Flags().StringVar(&evalBind, "bind", "127.0.0.1", "bind address; a non-loopback bind requires --auth-token")
 	evalServerCmd.Flags().StringVar(&evalAuthToken, "auth-token", "", "bearer token required for every request; prefer $GORTEX_EVAL_TOKEN, since a flag value is visible to other local users in the process list")
-	evalServerCmd.Flags().StringSliceVar(&evalAllowedHosts, "http-allowed-host", nil, "extra Host name the token-less listener answers to (localhost, 127.0.0.1, [::1] and host.docker.internal always work); repeatable")
+	evalServerCmd.Flags().StringSliceVar(&evalAllowedHosts, "http-allowed-host", nil, "extra Host name the token-less listener answers to (localhost, 127.0.0.1 and [::1] always work); repeatable")
 	evalServerCmd.Flags().StringVar(&evalIndex, "index", "", "repository path to index on startup")
 	rootCmd.AddCommand(evalServerCmd)
 }
