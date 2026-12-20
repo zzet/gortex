@@ -41,7 +41,7 @@ func TestStartupOrphanAdmissionFencesEquivalentTrack(t *testing.T) {
 		cleanupRan = true
 		return nil
 	}
-	require.ErrorIs(t, f.mi.PurgeUnownedStartupPrefix(ctx, "keep", func() bool { return false }, cleanup), ErrStartupOrphanAdmissionBusy)
+	require.ErrorIs(t, f.mi.PurgeUnownedStartupPrefix(ctx, "keep", func() bool { return false }, cleanup, nil), ErrStartupOrphanAdmissionBusy)
 	require.False(t, cleanupRan)
 	unblock()
 	require.NoError(t, <-done)
@@ -51,7 +51,7 @@ func TestStartupOrphanAdmissionFencesEquivalentTrack(t *testing.T) {
 		require.ErrorIs(t, err, ErrStartupOrphanPending)
 		require.Nil(t, admit)
 		return nil
-	}))
+	}, nil))
 }
 
 func TestStartupOrphanWaiterReplaysConfiguredSeedAfterRestart(t *testing.T) {
@@ -83,7 +83,7 @@ func TestStartupOrphanWaiterReplaysConfiguredSeedAfterRestart(t *testing.T) {
 
 	require.NoError(t, f.mi.PurgeUnownedStartupPrefix(ctx, entry.Name, func() bool { return false }, func() error {
 		return f.store.AdvanceStartupOrphan(ctx, entry.Name, nil)
-	}))
+	}, nil))
 	require.Empty(t, f.store.LoadFileMtimes(entry.Name))
 	func() {
 		release, err = f.lc.PrepareStartupOrphanWaiter(ctx, entry)

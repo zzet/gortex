@@ -68,8 +68,9 @@ func (mi *MultiIndexer) startupOrphanOwnsPrefixLocked(prefix string) bool {
 
 // PurgeUnownedStartupPrefix reserves the same mutation lane used by track and
 // reconcile. Discovery is advisory: current config and owners are rechecked
-// after lane acquisition. The reservation spans every chunk and the final cut.
-func (mi *MultiIndexer) PurgeUnownedStartupPrefix(ctx context.Context, prefix string, configured func() bool, purge func() error) error {
+// after lane acquisition. The reservation spans every chunk, the final cut,
+// and completed, which runs only after the output receipt has settled.
+func (mi *MultiIndexer) PurgeUnownedStartupPrefix(ctx context.Context, prefix string, configured func() bool, purge func() error, completed func()) error {
 	if prefix == "" {
 		return nil
 	}
@@ -143,6 +144,12 @@ func (mi *MultiIndexer) PurgeUnownedStartupPrefix(ctx context.Context, prefix st
 		if err != nil {
 			return err
 		}
-		return runUnderOutputReceipt(receipt, purge)
+		if err := runUnderOutputReceipt(receipt, purge); err != nil {
+			return err
+		}
+		if completed != nil {
+			completed()
+		}
+		return nil
 	})
 }

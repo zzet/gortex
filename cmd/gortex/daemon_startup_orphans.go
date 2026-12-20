@@ -86,13 +86,14 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 				state.orphanPurge.Store(&snapshot)
 				progress[prefix] = row
 			}
+			var finish func(...zap.Field) time.Duration
 			purged := false
 			err := state.multiIndexer.PurgeUnownedStartupPrefix(ctx, prefix, configured, func() error {
 				if err := work.ClaimStartupOrphan(ctx, prefix); err != nil {
 					return err
 				}
 				publish("draining")
-				finish := startWarmupStep(logger, "orphan_prefix_purge", zap.String("repo", prefix))
+				finish = startWarmupStep(logger, "orphan_prefix_purge", zap.String("repo", prefix))
 				committed := func(phase string, count int) {
 					switch phase {
 					case "outgoing_edges", "incident_edges":
@@ -110,15 +111,17 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 					resume = &store_sqlite.StartupOrphanResume{}
 					resumes[prefix] = resume
 				}
-				err := work.ResumeStartupOrphan(ctx, prefix, resume, committed)
-				if err != nil {
-					finish(zap.String("outcome", "incomplete"), zap.Error(err))
-					return err
-				}
+				return work.ResumeStartupOrphan(ctx, prefix, resume, committed)
+			}, func() {
 				purged = true
+				delete(resumes, prefix)
+				reach.InvalidateIndex()
+				publish("completed")
 				finish(zap.String("outcome", "purged"))
-				return nil
 			})
+			if err != nil && finish != nil {
+				finish(zap.String("outcome", "incomplete"), zap.Error(err))
+			}
 			switch {
 			case errors.Is(err, store_sqlite.ErrStartupOrphanDeferred), errors.Is(err, indexer.ErrStartupOrphanAdmissionBusy):
 				publish("deferred")
@@ -128,12 +131,7 @@ func (state *daemonState) purgeStartupOrphans(ctx context.Context, logger *zap.L
 				if ctx.Err() == nil {
 					logger.Warn("daemon: purging orphaned repo prefix failed", zap.String("prefix", prefix), zap.Error(err))
 				}
-			case purged:
-				// The output receipt has also settled successfully.
-				delete(resumes, prefix)
-				reach.InvalidateIndex()
-				publish("completed")
-			case work.StartupOrphanPending(prefix):
+			case !purged && work.StartupOrphanPending(prefix):
 				// We never entered the callback: preserve the old fence rather
 				// than discarding it in the presence of a conflicting owner.
 				publish("incomplete")
