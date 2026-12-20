@@ -716,15 +716,26 @@ func TestMigrateSchemaAddsContractBoundaryUnacceptedIndex(t *testing.T) {
 		})
 
 		var sawStarted, sawFinished bool
+		var indexPresentBeforeStep bool
 		migrated, err := Open(path, WithMigrationObserver(func(p MigrationProgress) {
-			if p.Version == contractBoundaryUnacceptedIndexSchemaVersion {
-				sawStarted = sawStarted || p.Phase == MigrationStarted
-				sawFinished = sawFinished || p.Phase == MigrationFinished
+			if p.Version != contractBoundaryUnacceptedIndexSchemaVersion {
+				return
+			}
+			switch p.Phase {
+			case MigrationStarted:
+				sawStarted = true
+				ro, roErr := sql.Open("sqlite", sqliteDSN(path, "mode=ro"))
+				require.NoError(t, roErr)
+				indexPresentBeforeStep = indexNames(t, ro)["contract_boundary_receipt_unaccepted"]
+				_ = ro.Close()
+			case MigrationFinished:
+				sawFinished = true
 			}
 		}))
 		require.NoError(t, err)
-		require.True(t, sawStarted)
-		require.True(t, sawFinished)
+		require.True(t, sawStarted, "expected v%d MigrationStarted event", contractBoundaryUnacceptedIndexSchemaVersion)
+		require.True(t, sawFinished, "expected v%d MigrationFinished event", contractBoundaryUnacceptedIndexSchemaVersion)
+		require.False(t, indexPresentBeforeStep, "index must not be built by schemaSQL before v%d runs", contractBoundaryUnacceptedIndexSchemaVersion)
 		require.False(t, migrated.NeedsRebuild())
 		version, err := readUserVersion(migrated.db)
 		require.NoError(t, err)

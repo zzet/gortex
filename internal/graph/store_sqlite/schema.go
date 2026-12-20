@@ -1714,7 +1714,12 @@ func buildGenerationMaskSchemaSQL() string {
 	b.WriteString(contractAttachmentInputsSchemaSQL)
 	b.WriteString(contractBoundaryKeysFileIndexDDL)
 	b.WriteString(contractBoundaryStampIndexDDL)
-	b.WriteString(contractBoundaryUnacceptedIndexDDL)
+	// contractBoundaryUnacceptedIndexDDL is intentionally omitted from
+	// generationMaskSchemaSQL: Open runs schemaSQL before the migration
+	// registry, so including it here would build the index on existing v50
+	// stores outside the v51 transaction and observer. Fresh, rebuilt, and
+	// in-memory stores and the v51 migration step call
+	// createContractBoundaryUnacceptedIndex explicitly.
 	return b.String()
 }
 

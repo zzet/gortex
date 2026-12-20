@@ -1495,6 +1495,15 @@ func applyInPlaceMigrations(db *sql.DB, steps []schemaMigration, observers ...Mi
 
 // applyInPlaceMigrationsWith is applyInPlaceMigrations with the crash-test
 // hook threaded through.
+func planHasInPlaceVersion(steps []schemaMigration, version int) bool {
+	for _, step := range steps {
+		if step.version == version {
+			return true
+		}
+	}
+	return false
+}
+
 func applyInPlaceMigrationsWith(db *sql.DB, steps []schemaMigration, observe MigrationObserver, hook upgradeHook) error {
 	if len(steps) == 0 {
 		return nil
