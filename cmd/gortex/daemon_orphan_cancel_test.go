@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -139,4 +140,65 @@ func TestWarmupServesConfiguredRepoWhileOrphanPurgeIsPending(t *testing.T) {
 		return len(f.g.OrphanRepoPrefixes([]string{"survivor"})) == 0
 	}, time.Second, 10*time.Millisecond, "generic orphan residue survived")
 	require.NotNil(t, f.g.GetNode("survivor/main.go::A"))
+}
+
+// A pending generic purge must either fence same-prefix tracking until its
+// last write or yield authority. It must never erase a newly published row.
+func TestWarmupOrphanPurgePreservesRetrackedPrefix(t *testing.T) {
+	f := newWarmupWALRetryFixture(t, "survivor")
+	const prefix = "gone"
+	const oldID = "gone/old.go::Old"
+	const newID = "gone/main.go::Fresh"
+	f.g.AddNode(&graph.Node{ID: oldID, Kind: graph.KindFunction, Name: "Old", FilePath: "gone/old.go", RepoPrefix: prefix})
+	require.Equal(t, []string{prefix}, f.g.OrphanRepoPrefixes([]string{"survivor"}))
+
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "main.go"), []byte("package fresh\nfunc Fresh() {}\n"), 0o600))
+	entry := config.RepoEntry{Path: root, Name: prefix}
+	purger := &admittedOrphanPurge{Store: f.g, entered: make(chan struct{}), release: make(chan struct{})}
+	f.state.graph = purger
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	release := sync.OnceFunc(func() { close(purger.release) })
+	warmup := make(chan struct{})
+	go func() {
+		defer close(warmup)
+		watcher, _ := warmupDaemonStateContext(ctx, f.state, zap.NewNop(), func() {}, nil)
+		if watcher != nil {
+			_ = watcher.Stop()
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		release()
+		<-warmup
+	})
+	select {
+	case <-purger.entered:
+	case <-ctx.Done():
+		t.Fatal("generic orphan purge was never admitted")
+	}
+
+	trackCtx, cancelTrack := context.WithTimeout(ctx, 3*time.Second)
+	_, trackErr := f.mi.TrackRepoCtx(trackCtx, entry)
+	cancelTrack()
+	if trackErr == nil {
+		require.NotNil(t, f.g.GetNode(newID), "successful early re-track did not publish the new row")
+	} else {
+		require.Nil(t, f.g.GetNode(newID), "fenced re-track published a row before completion")
+	}
+	release()
+	select {
+	case <-warmup:
+	case <-ctx.Done():
+		t.Fatal("warmup did not join after releasing the generic purge")
+	}
+	if trackErr != nil {
+		require.Eventually(t, func() bool {
+			return f.g.GetNode(oldID) == nil
+		}, time.Second, 10*time.Millisecond, "generic orphan purge did not finish")
+		_, err := f.mi.TrackRepoCtx(ctx, entry)
+		require.NoError(t, err, "same-prefix track stayed fenced after purge completion")
+	}
+	require.Nil(t, f.g.GetNode(oldID))
+	require.NotNil(t, f.g.GetNode(newID), "generic purge erased the newly tracked row")
 }
