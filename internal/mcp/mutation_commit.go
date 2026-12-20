@@ -1021,11 +1021,13 @@ func (s *Server) commitFileMutation(
 		if !mutationPathAdmitted(ctx, pathkey.MutationKey(absPath)) {
 			return nil, fmt.Errorf("%w: batch source path is not held for mutation", errMutationNotApplied)
 		}
+		if scope, _ := ctx.Value(physicalBatchScopeKey{}).(*physicalBatchScope); scope != nil {
+			// guardPhysicalAttempt rechecks confinement, symlink spelling and
+			// Git metadata before the rename itself.
+			return nil, s.commitPhysicalBatchFile(ctx, scope, operation, absPath, data, perm)
+		}
 		if err := guardCheckoutMutationPath(ctx, absPath); err != nil {
 			return nil, err
-		}
-		if scope, _ := ctx.Value(physicalBatchScopeKey{}).(*physicalBatchScope); scope != nil {
-			return nil, s.commitPhysicalBatchFile(ctx, scope, operation, absPath, data, perm)
 		}
 		if _, _, physical := physicalBatchLease(ctx); physical {
 			return nil, fmt.Errorf("%w: no authorized physical batch journal", errMutationNotApplied)

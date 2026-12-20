@@ -118,6 +118,8 @@ func (c *CheckoutCoordinator) capturePhysicalBatch(ctx context.Context, checkout
 	p := &lease.proof
 	p.CheckoutID, p.Incarnation, p.Root = checkout.CheckoutID, checkout.Incarnation, root
 	p.FamilyID, p.AdminName = checkout.FamilyID, checkout.AdminName
+	// Re-resolve by-value witnesses too: a parent symlink can change the
+	// canonical paths a recovered lease will compare without changing file IDs.
 	p.GitDir, p.CommonDir = pathkey.CanonicalExistingRoot(dirs.GitDir), pathkey.CanonicalExistingRoot(dirs.CommonDir)
 	if err := p.readAdministration(rootInfo); err != nil {
 		return lease, physicalBatchWitnessError(ctx, err)

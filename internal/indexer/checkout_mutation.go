@@ -616,6 +616,9 @@ func sameMutationRoot(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
+	if pathkey.EqualPaths(a, b) {
+		return true
+	}
 	if resolved, err := filepath.EvalSymlinks(a); err == nil {
 		a = resolved
 	}

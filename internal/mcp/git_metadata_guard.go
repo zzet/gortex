@@ -41,15 +41,18 @@ func guardGitMetadataMutation(ctx context.Context, path string) error {
 	if path == "" || IsOperatorRole(ctx) {
 		return nil
 	}
+	return guardResolvedWriteTarget(ctx, path, resolveWriteGuardPath(path))
+}
+
+func guardResolvedWriteTarget(ctx context.Context, path string, target writeGuardPath) error {
 	// The session's own checkout is an anchor too: a linked worktree's gitdir
 	// and common dir live outside the worktree, so walking up from the target
 	// alone cannot find the .git file that names them.
-	target := resolveWriteGuardPath(path)
 	cwd := SessionCWDFromContext(ctx)
 	var anchorBuf [2]string
 	anchors := anchorBuf[:0]
 	for _, anchor := range [...]string{cwd, requestViewPathRoot(ctx).root} {
-		if anchor != "" {
+		if anchor != "" && !slices.Contains(anchors, anchor) {
 			anchors = append(anchors, anchor)
 		}
 	}
@@ -115,12 +118,36 @@ func (s *Server) withGuardRepoRoots(ctx context.Context) context.Context {
 // writeGuardPath is shared only inside one authorization check. The final
 // write guard samples the filesystem again after admission and locking.
 type writeGuardPath struct {
-	clean, resolved, lenient string
+	clean, resolved, lenient, entry string
+	walk                            *gitMetadataWalk
+}
+
+// A read-only authorization pass may cover sibling files. Walk the Git
+// pointers and referenced configs once for identical resolved start directories.
+// Discard the walk before hashing any payload or doing any writes.
+type gitMetadataWalk struct {
+	dirs, pointed []string
+}
+
+func (w *gitMetadataWalk) targets(dirs []string) []string {
+	if w == nil {
+		return gitDirPointerTargets(dirs)
+	}
+	if !slices.Equal(w.dirs, dirs) {
+		w.dirs = append(w.dirs[:0], dirs...)
+		w.pointed = gitDirPointerTargets(dirs)
+	}
+	return w.pointed
 }
 
 func resolveWriteGuardPath(path string) writeGuardPath {
 	clean := filepath.Clean(path)
-	return writeGuardPath{clean, resolveNearestExistingAncestor(clean), resolveLinksLenient(clean)}
+	return writeGuardPath{
+		clean:    clean,
+		resolved: resolveNearestExistingAncestor(clean),
+		lenient:  resolveLinksLenient(clean),
+		entry:    filepath.Join(resolveNearestExistingAncestor(filepath.Dir(clean)), filepath.Base(clean)),
+	}
 }
 
 func (p writeGuardPath) appendSpellings(dst []string) []string {
@@ -164,9 +191,8 @@ func gitMetadataTarget(path writeGuardPath, anchors ...string) (string, bool) {
 	clean := path.clean
 	candidateBuf := [4]string{clean}
 	candidates := candidateBuf[:1]
-	entry := filepath.Join(resolveNearestExistingAncestor(filepath.Dir(clean)), filepath.Base(clean))
-	if entry != clean {
-		candidates = append(candidates, entry)
+	if path.entry != clean {
+		candidates = append(candidates, path.entry)
 	}
 	candidates = path.appendSpellings(candidates)
 	var dirBuf [6]string
@@ -175,11 +201,13 @@ func gitMetadataTarget(path writeGuardPath, anchors ...string) (string, bool) {
 		dirs = append(dirs, filepath.Dir(c))
 	}
 	for _, anchor := range anchors {
-		if anchor != "" && filepath.IsAbs(anchor) {
+		// The entry spelling already resolved this exact parent. Other
+		// anchors, including aliases into a different checkout, still walk.
+		if anchor != "" && filepath.IsAbs(anchor) && (path.entry != clean || anchor != filepath.Dir(clean)) {
 			dirs = append(dirs, resolveNearestExistingAncestor(anchor))
 		}
 	}
-	pointed := gitDirPointerTargets(dirs)
+	pointed := path.walk.targets(dirs)
 	for _, c := range candidates {
 		if hasGitComponent(c) || underGitDirectory(c) || completesGitDirectory(c) {
 			return c, true
@@ -441,6 +469,8 @@ func readFirstLine(path string) (string, bool) {
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
+	// .git and commondir are typically single short pointer lines.
+	sc.Buffer(make([]byte, 256), bufio.MaxScanTokenSize)
 	if !sc.Scan() {
 		return "", false
 	}

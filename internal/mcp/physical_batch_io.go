@@ -103,6 +103,49 @@ func (d *physicalBatchDirectory) checkParent(expected string) error {
 	return nil
 }
 
+func openPhysicalBatchParent(path, parentID string) (*physicalBatchDirectory, error) {
+	dir, err := openPhysicalBatchDirectory(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := dir.checkParent(parentID); err != nil {
+		dir.root.Close()
+		return nil, err
+	}
+	return dir, nil
+}
+
+// physicalBatchDirCache reuses one verified parent handle across the files of
+// a single proof while still rechecking the named parent around each entry.
+type physicalBatchDirCache struct {
+	path, parentID string
+	dir            *physicalBatchDirectory
+}
+
+func (c *physicalBatchDirCache) close() {
+	if c.dir != nil {
+		_ = c.dir.root.Close()
+	}
+	c.path, c.parentID, c.dir = "", "", nil
+}
+
+func (c *physicalBatchDirCache) open(path, parentID string) (*physicalBatchDirectory, error) {
+	dirPath := filepath.Dir(path)
+	if c.dir != nil && c.path == dirPath && c.parentID == parentID {
+		if err := c.dir.checkParent(parentID); err != nil {
+			return nil, err
+		}
+		return c.dir, nil
+	}
+	c.close()
+	dir, err := openPhysicalBatchParent(path, parentID)
+	if err != nil {
+		return nil, err
+	}
+	c.path, c.parentID, c.dir = dirPath, parentID, dir
+	return dir, nil
+}
+
 type physicalBatchSnapshotPurpose uint8
 
 const (
@@ -242,15 +285,7 @@ func openPhysicalBatchStageParent(path, parentID, name string) (*physicalBatchDi
 	if !validPhysicalStageName(name) || strings.EqualFold(name, filepath.Base(path)) {
 		return nil, errors.New("invalid batch stage name")
 	}
-	dir, err := openPhysicalBatchDirectory(path)
-	if err != nil {
-		return nil, err
-	}
-	if err := dir.checkParent(parentID); err != nil {
-		dir.root.Close()
-		return nil, err
-	}
-	return dir, nil
+	return openPhysicalBatchParent(path, parentID)
 }
 
 func openPhysicalBatchStage(path, parentID string, stage physicalBatchStage) (*physicalBatchDirectory, error) {
@@ -268,6 +303,13 @@ func reservePhysicalBatchStage(path, parentID, name string, mode os.FileMode) (p
 		return physicalBatchStage{}, nil, err
 	}
 	defer dir.root.Close()
+	return reservePhysicalBatchStageIn(dir, path, parentID, name, mode)
+}
+
+func reservePhysicalBatchStageIn(dir *physicalBatchDirectory, path, parentID, name string, mode os.FileMode) (physicalBatchStage, *os.File, error) {
+	if !validPhysicalStageName(name) || strings.EqualFold(name, filepath.Base(path)) {
+		return physicalBatchStage{}, nil, errors.New("invalid batch stage name")
+	}
 	file, err := dir.root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
 		return physicalBatchStage{}, nil, err
@@ -310,6 +352,13 @@ func fillPhysicalBatchStage(path, parentID string, stage physicalBatchStage, fil
 		return err
 	}
 	defer dir.root.Close()
+	return fillPhysicalBatchStageIn(dir, parentID, stage, file, data, mode)
+}
+
+func fillPhysicalBatchStageIn(dir *physicalBatchDirectory, parentID string, stage physicalBatchStage, file *os.File, data []byte, mode os.FileMode) error {
+	if strings.TrimSpace(stage.Identity) == "" || !validPhysicalStageName(stage.Name) {
+		return errors.New("invalid batch stage identity")
+	}
 	if gitstate.OpenFileIdentity(file) != stage.Identity {
 		return fmt.Errorf("batch reservation identity changed: %s", stage.Name)
 	}

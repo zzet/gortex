@@ -372,11 +372,16 @@ func replacePhysicalBatchMarker(t *testing.T, path string) {
 }
 
 func TestCheckoutPhysicalBatchRejectsDriftBeforePrepareAndOnRestart(t *testing.T) {
-	for _, kind := range []string{"sibling-at-identical-detached-HEAD", "gitfile-identity", "commondir-identity", "commondir-content", "root", "git-dir", "common-dir", "same-commit-branch", "same-tree-commit", "new-tree", "unborn", "missing-HEAD"} {
+	for _, kind := range []string{"sibling-at-identical-detached-HEAD", "gitfile-identity", "commondir-identity", "commondir-content", "root", "git-dir", "common-dir", "by-value-primary-moved", "same-commit-branch", "symbolic-branch-retargeted", "same-tree-commit", "new-tree", "unborn", "missing-HEAD"} {
 		t.Run(kind, func(t *testing.T) {
 			f, c, l := newCheckoutMutationFixture(t)
 			ctx := t.Context()
 			before := f.route()
+			if kind == "symbolic-branch-retargeted" {
+				builderGit(t, f.worktree, "branch", "other", "HEAD")
+				builderGit(t, f.worktree, "symbolic-ref", "refs/heads/alias", "refs/heads/feature")
+				builderGit(t, f.worktree, "symbolic-ref", "HEAD", "refs/heads/alias")
+			}
 			var sibling string
 			if kind == "sibling-at-identical-detached-HEAD" {
 				builderGit(t, f.worktree, "checkout", "--detach")
@@ -411,6 +416,17 @@ func TestCheckoutPhysicalBatchRejectsDriftBeforePrepareAndOnRestart(t *testing.T
 				replacePhysicalBatchDirectory(t, p.GitDir)
 			case "common-dir":
 				replacePhysicalBatchDirectory(t, p.CommonDir)
+			case "by-value-primary-moved":
+				usePhysicalBatchByValue(t, m)
+				moved := f.primary + "-moved"
+				if err := os.Rename(f.primary, moved); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(moved, f.primary); err != nil {
+					t.Skipf("directory symlinks unavailable: %v", err)
+				}
+			case "symbolic-branch-retargeted":
+				builderGit(t, f.worktree, "symbolic-ref", "refs/heads/alias", "refs/heads/other")
 			case "same-commit-branch":
 				builderGit(t, f.worktree, "checkout", "-b", "different")
 			case "same-tree-commit":

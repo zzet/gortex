@@ -723,12 +723,9 @@ func (s *Server) readBatchBuffers(ctx context.Context, plans []plannedBatchEdit,
 		if _, exists := buffers[path]; exists {
 			return nil
 		}
-		if err := guardCheckoutMutationPath(ctx, path); err != nil {
-			return err
-		}
 		buffer := &batchFileBuffer{absPath: path, relPath: relPath, mode: 0o644, existenceSet: true}
 		if physical != nil {
-			if err := s.guardPhysicalBatchPath(ctx, path); err != nil {
+			if err := s.guardPhysicalBatchPath(ctx, path, nil); err != nil {
 				return err
 			}
 			content, info, id, err := readPhysicalBatchFile(path)
@@ -743,6 +740,9 @@ func (s *Server) readBatchBuffers(ctx context.Context, plans []plannedBatchEdit,
 			buffers[path] = buffer
 			paths = append(paths, path)
 			return nil
+		}
+		if err := guardCheckoutMutationPath(ctx, path); err != nil {
+			return err
 		}
 		info, content, err := batchPathBytes(path, relPath)
 		if err != nil {
@@ -1329,8 +1329,10 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 			continue
 		}
 		var commitErr error
-		if err := guardCheckoutMutationPath(ctx, path); err != nil {
-			return finishCommitFailure(buffer.relPath, err), nil
+		if physical == nil {
+			if err := guardCheckoutMutationPath(ctx, path); err != nil {
+				return finishCommitFailure(buffer.relPath, err), nil
+			}
 		}
 		if !buffer.existsBefore {
 			if targetErr := s.validateBatchCreateTarget(ctx, path, buffer.relPath); targetErr != nil {

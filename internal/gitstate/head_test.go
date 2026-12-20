@@ -3,8 +3,12 @@ package gitstate
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+
+	"github.com/zzet/gortex/internal/gitcmd"
 )
 
 func TestSampleHEADAttached(t *testing.T) {
@@ -98,6 +102,48 @@ func TestSampleHEADUnavailable(t *testing.T) {
 	missing := filepath.Join(dir, "does", "not", "exist")
 	if _, err := SampleHEAD(context.Background(), missing); !errors.Is(err, ErrHEADUnavailable) {
 		t.Fatalf("err on missing dir = %v, want ErrHEADUnavailable", err)
+	}
+}
+
+func TestSampleHEADDetachedMissingTree(t *testing.T) {
+	repo := initRepo(t, filepath.Join(tempRoot(t), "repo"))
+	git(t, repo, "checkout", "-q", "--detach")
+	commit := git(t, repo, "rev-parse", "HEAD")
+	tree := git(t, repo, "rev-parse", "HEAD^{tree}")
+	// Keep the detached commit but make its nonempty tree unavailable.
+	object := filepath.Join(repo, ".git", "objects", tree[:2], tree[2:])
+	if err := os.Chmod(object, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(object); err != nil {
+		t.Fatal(err)
+	}
+	state, err := SampleHEAD(t.Context(), repo)
+	if err != nil || state != (HEADState{Detached: true, CommitOID: commit}) {
+		t.Fatalf("detached commit lost without its tree: %+v, %v", state, err)
+	}
+}
+
+func TestSampleHEADUsesOneGitProcess(t *testing.T) {
+	// Git handles discovery itself; no file-only marker shortcut is required.
+	t.Setenv("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0")
+	root := tempRoot(t)
+	repo := initRepo(t, filepath.Join(root, "repo"))
+	detached := addWorktree(t, repo, filepath.Join(root, "detached"), "--detach")
+	for name, dir := range map[string]string{"attached": repo, "detached": detached} {
+		t.Run(name, func(t *testing.T) {
+			var spawns atomic.Int64
+			state, err := SampleHEAD(gitcmd.WithSpawnCounter(context.Background(), &spawns), dir)
+			if err != nil {
+				t.Fatalf("SampleHEAD: %v", err)
+			}
+			if !isOID(state.CommitOID) || !isOID(state.TreeOID) || state.Unborn {
+				t.Fatalf("unresolved HEAD: %+v", state)
+			}
+			if got := spawns.Load(); got != 1 {
+				t.Fatalf("SampleHEAD spawned %d Git processes, want 1", got)
+			}
+		})
 	}
 }
 
