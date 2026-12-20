@@ -179,7 +179,7 @@ func TestWarmupServesConfiguredRepoWhileOrphanPurgeIsPending(t *testing.T) {
 	require.NotNil(t, status.OrphanPurge)
 	require.Equal(t, orphan, status.OrphanPurge.Prefix)
 	require.Equal(t, "finalizing", status.OrphanPurge.Phase)
-	require.Positive(t, status.OrphanPurge.NodesRemoved, "status must count committed chunks")
+	require.Equal(t, len(nodes)+1, status.OrphanPurge.NodesRemoved, "status must include the committed sentinel delete")
 	require.Empty(t, f.g.GetRepoNodes(orphan), "residue walker must remove the sentinel before the final cut")
 	require.True(t, f.g.StartupOrphanPending(orphan), "the final cut still owns the durable fence")
 	release()
@@ -193,7 +193,7 @@ func TestWarmupServesConfiguredRepoWhileOrphanPurgeIsPending(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, status.OrphanPurge)
 	require.Equal(t, "completed", status.OrphanPurge.Phase)
-	require.Equal(t, len(nodes), status.OrphanPurge.NodesRemoved)
+	require.Equal(t, len(nodes)+1, status.OrphanPurge.NodesRemoved)
 	require.Empty(t, f.g.OrphanRepoPrefixes([]string{"survivor"}))
 	require.NotNil(t, f.g.GetNode("survivor/main.go::A"))
 }

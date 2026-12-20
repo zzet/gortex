@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -168,4 +169,43 @@ func TestStartupOrphanReopensAfterCommittedGraphAndFTSProgress(t *testing.T) {
 	require.NoError(t, reopened.AdvanceStartupOrphan(ctx, prefix, nil))
 	require.Zero(t, countByPrefix(t, reopened.db, "symbol_fts", prefix))
 	require.False(t, reopened.StartupOrphanPending(prefix))
+}
+
+func TestStartupOrphanWaitsForWALHeadroomOutsideWriter(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", "0")
+	store := openPurgeStore(t)
+	ctx := t.Context()
+	const prefix = "gone"
+	store.AddNode(&graph.Node{ID: "gone/a", Kind: graph.KindFunction, Name: "A", FilePath: "gone/a.go", RepoPrefix: prefix})
+	require.NoError(t, store.ClaimStartupOrphan(ctx, prefix))
+	require.Positive(t, store.retirementLogBytes(), "fixture must have a real WAL frame")
+	store.walReclaim.mu.Lock()
+	store.walReclaim.stats.ThresholdBytes = 1
+	store.walReclaim.stats.CeilingBytes = 1
+	store.walReclaim.mu.Unlock()
+
+	step, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	var result error
+	before := store.WALReclaimStats().RetirementWaits
+	go func() {
+		defer close(done)
+		result = store.AdvanceStartupOrphan(step, prefix, nil)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	require.Eventually(t, func() bool {
+		return store.WALReclaimStats().RetirementWaits > before
+	}, 2*time.Second, time.Millisecond, "generic cleanup never reached the retirement WAL wait")
+	require.True(t, store.writeMu.TryLock(), "WAL headroom wait must leave the SQLite writer available")
+	store.writeMu.Unlock()
+	require.NotNil(t, store.GetNode("gone/a"))
+	require.True(t, store.StartupOrphanPending(prefix))
+	cancel()
+	<-done
+	require.ErrorIs(t, result, context.Canceled)
+	require.NotNil(t, store.GetNode("gone/a"))
+	require.True(t, store.StartupOrphanPending(prefix))
 }
