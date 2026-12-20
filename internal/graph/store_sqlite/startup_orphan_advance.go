@@ -26,6 +26,7 @@ type StartupOrphanResume struct {
 	ftsScan         startupOrphanFTSCursor
 	sidecar         int
 	sidecarScan     startupOrphanSidecarCursor
+	walEpisode      retirementWALEpisode
 }
 
 func (s *Store) AdvanceStartupOrphan(ctx context.Context, prefix string, committed func(string, int)) error {
@@ -55,6 +56,9 @@ func (s *Store) ResumeStartupOrphan(ctx context.Context, prefix string, resume *
 		resume.graphDone = true
 	}
 	for !resume.edgesDone {
+		if err := s.awaitStartupOrphanWrite(ctx, resume); err != nil {
+			return err
+		}
 		next, n, done, err := s.advanceStartupOrphanPlaceholderChunk(ctx, prefix, resume.edgeScan)
 		if err != nil {
 			return err
@@ -74,6 +78,9 @@ func (s *Store) ResumeStartupOrphan(ctx context.Context, prefix string, resume *
 			resume.sidecar++
 			continue
 		}
+		if err := s.awaitStartupOrphanWrite(ctx, resume); err != nil {
+			return err
+		}
 		next, n, done, err := s.advanceStartupOrphanSidecar(ctx, prefix, table, resume.sidecarScan)
 		if err != nil {
 			return err
@@ -87,8 +94,25 @@ func (s *Store) ResumeStartupOrphan(ctx context.Context, prefix string, resume *
 			notify("sidecars", n)
 		}
 	}
+	if err := s.awaitStartupOrphanWrite(ctx, resume); err != nil {
+		return err
+	}
 	notify("finalizing", 0)
 	return s.finishStartupOrphan(ctx, resume)
+}
+
+// Keep the retirement mark and wait policy outside the per-transaction clock
+// and writer gate. Check cancellation again because the wait can return nil
+// when the caller's lifetime ends.
+func (s *Store) awaitStartupOrphanWrite(ctx context.Context, resume *StartupOrphanResume) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.yieldToEditWriters(ctx)
+	if err := s.awaitWALUnderCeiling(ctx, baseViewGeneration, &resume.walEpisode); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 func (s *Store) finishStartupOrphan(parent context.Context, resume *StartupOrphanResume) (err error) {
@@ -149,7 +173,6 @@ func (s *Store) advanceStartupOrphanSidecar(parent context.Context, prefix, tabl
 			err = fmt.Errorf("%w: sidecar step exceeded its time budget: %w", ErrStartupOrphanDeferred, err)
 		}
 	}()
-	s.yieldToEditWriters(ctx)
 	if err := s.writeMu.LockContext(ctx); err != nil {
 		return cursor, 0, false, err
 	}

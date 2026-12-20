@@ -27,6 +27,9 @@ func (s *Store) advanceStartupOrphanFTS(ctx context.Context, prefix string, comm
 
 func (s *Store) resumeStartupOrphanFTS(ctx context.Context, prefix string, resume *StartupOrphanResume, committed func(string, int)) error {
 	for resume.ftsPass < 2*len(generationFTSDocidMaps) {
+		if err := s.awaitStartupOrphanWrite(ctx, resume); err != nil {
+			return err
+		}
 		docids := generationFTSDocidMaps[resume.ftsPass/2]
 		next, n, done, err := s.advanceStartupOrphanFTSChunk(ctx, prefix, docids, resume.ftsPass%2 == 0, resume.ftsScan)
 		if err != nil {
@@ -55,7 +58,6 @@ func (s *Store) advanceStartupOrphanFTSChunk(
 		}
 	}()
 
-	s.yieldToEditWriters(step)
 	if err = s.writeMu.LockContext(step); err != nil {
 		return cursor, 0, false, err
 	}

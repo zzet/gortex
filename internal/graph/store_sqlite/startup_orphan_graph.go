@@ -33,6 +33,9 @@ var startupOrphanIncidentDeletes = [...]string{
 
 func (s *Store) advanceStartupOrphanGraph(ctx context.Context, prefix string, resume *StartupOrphanResume, committed func(string, int)) error {
 	for {
+		if err := s.awaitStartupOrphanWrite(ctx, resume); err != nil {
+			return err
+		}
 		phase, n, done, err := s.advanceStartupOrphanGraphBatch(ctx, prefix, resume)
 		if err != nil {
 			return err
@@ -54,7 +57,6 @@ func (s *Store) advanceStartupOrphanGraphBatch(parent context.Context, prefix st
 			err = fmt.Errorf("%w: graph residue chunk: %w", ErrStartupOrphanDeferred, err)
 		}
 	}()
-	s.yieldToEditWriters(ctx)
 	if err := s.writeMu.LockContext(ctx); err != nil {
 		return "", 0, false, err
 	}
@@ -174,7 +176,6 @@ func (s *Store) advanceStartupOrphanPlaceholderChunk(parent context.Context, pre
 			err = fmt.Errorf("%w: placeholder step: %w", ErrStartupOrphanDeferred, err)
 		}
 	}()
-	s.yieldToEditWriters(ctx)
 	if err := s.writeMu.LockContext(ctx); err != nil {
 		return cursor, 0, false, err
 	}
