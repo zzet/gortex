@@ -3,9 +3,11 @@
 package indexer
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -168,7 +170,7 @@ func TestCheckoutBatchRecoveryAdmissionPanicReleasesResources(t *testing.T) {
 	}
 }
 
-func beginTestPhysicalBatch(t *testing.T, f *coordinatorFixture, l *CheckoutLifecycle) (*CheckoutMutation, CheckoutBatchProof) {
+func beginTestPhysicalBatch(t testing.TB, f *coordinatorFixture, l *CheckoutLifecycle) (*CheckoutMutation, CheckoutBatchProof) {
 	t.Helper()
 	checkout, ok, err := f.catalog.GetCheckout(t.Context(), f.checkoutID)
 	if err != nil || !ok {
@@ -681,28 +683,145 @@ func TestCheckoutPhysicalBatchMainMarkerAbsence(t *testing.T) {
 	}
 }
 
+// Use a real packed-only HEAD plus enough ordinary tags to exercise streaming.
+func packPhysicalBatchRefs(t testing.TB, f *coordinatorFixture, size int64) {
+	t.Helper()
+	builderGit(t, f.worktree, "pack-refs", "--all", "--prune")
+	common := filepath.Join(f.primary, ".git")
+	ref := builderGit(t, f.worktree, "symbolic-ref", "HEAD")
+	if _, err := os.Lstat(filepath.Join(common, ref)); !os.IsNotExist(err) {
+		t.Fatalf("HEAD still has a loose ref: %v", err)
+	}
+	if size == 0 {
+		return
+	}
+	commit := builderGit(t, f.worktree, "rev-parse", "HEAD")
+	file, err := os.OpenFile(filepath.Join(common, "packed-refs"), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	w := bufio.NewWriter(file)
+	for i := 0; size > 0; i++ {
+		n, err := fmt.Fprintf(w, "%s refs/tags/tag-%08d\n", commit, i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		size -= int64(n)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Exercise the no-change-stamp path even on filesystems with reliable ctime.
+// On Windows the real acquisition must have established it without assistance.
+func usePhysicalBatchByValue(t testing.TB, m *CheckoutMutation) {
+	t.Helper()
+	if m.physicalBatch.head.Usable() {
+		m.physicalBatch.head = gitstate.HeadEvidence{}
+		m.physicalBatch.byValue = true
+	} else if !m.physicalBatch.byValue {
+		t.Fatal("acquisition failed to establish HEAD evidence by value")
+	}
+}
+
 func TestCheckoutPhysicalBatchRechecksPinnedHeadByValue(t *testing.T) {
+	for _, kind := range []string{"loose-branch-switch", "packed-branch-commit", "detached-commit"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Setenv("GIT_DEFAULT_REF_FORMAT", "files")
+			f, _, l := newCheckoutMutationFixture(t)
+			if kind == "packed-branch-commit" {
+				packPhysicalBatchRefs(t, f, 1<<20)
+			}
+			if kind == "detached-commit" {
+				builderGit(t, f.worktree, "checkout", "--detach")
+			}
+			m, p := beginTestPhysicalBatch(t, f, l)
+			usePhysicalBatchByValue(t, m)
+			var spawns atomic.Int64
+			ctx := gitcmd.WithSpawnCounter(t.Context(), &spawns)
+			if err := m.ValidatePhysicalBatch(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if n := spawns.Load(); n != 0 {
+				t.Fatalf("unchanged pinned ref spawned Git %d times", n)
+			}
+			if kind == "loose-branch-switch" {
+				builderGit(t, f.worktree, "branch", "same-commit", p.HeadCommit)
+				builderGit(t, f.worktree, "symbolic-ref", "HEAD", "refs/heads/same-commit")
+			} else {
+				builderGit(t, f.worktree, "commit", "--allow-empty", "-m", "same tree, new commit")
+			}
+			// A failed fence must not cache the changed HEAD under the old proof.
+			for range 2 {
+				if err := m.ValidatePhysicalBatch(ctx); !errors.Is(err, ErrPhysicalBatchConflict) {
+					t.Fatalf("HEAD drift accepted: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestCheckoutPhysicalBatchRefreshesHeadEvidence(t *testing.T) {
 	t.Setenv("GIT_DEFAULT_REF_FORMAT", "files")
 	f, _, l := newCheckoutMutationFixture(t)
-	m, p := beginTestPhysicalBatch(t, f, l)
-	dirs := gitstate.FamilyMarker{GitDir: p.GitDir, CommonDir: p.CommonDir}
-	if !dirs.ConfirmsPinnedHead(p.HeadRef, p.HeadCommit) {
-		t.Fatal("plain files-backend fixture could not confirm the pinned HEAD")
+	// Initially prevent by-value confirmation on no-stamp platforms. After
+	// repacking, the first successful guard must acquire the new shortcut.
+	replace := filepath.Join(f.primary, ".git", "refs", "replace")
+	if err := os.MkdirAll(replace, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	m.physicalBatch.head = gitstate.HeadEvidence{}
-	m.physicalBatch.byValue = true
+	m, p := beginTestPhysicalBatch(t, f, l)
+	if err := os.Remove(replace); err != nil {
+		t.Fatal(err)
+	}
+	packPhysicalBatchRefs(t, f, 1<<20)
+	if m.physicalBatch.head.Unchanged() {
+		t.Fatal("repack did not invalidate the original witness")
+	}
+	if err := m.ValidatePhysicalBatch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	var spawns atomic.Int64
 	ctx := gitcmd.WithSpawnCounter(t.Context(), &spawns)
 	if err := m.ValidatePhysicalBatch(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if n := spawns.Load(); n != 0 {
-		t.Fatalf("unchanged pinned ref spawned Git %d times", n)
+		t.Fatalf("unchanged repacked HEAD still spawned Git %d times", n)
 	}
-	builderGit(t, f.worktree, "branch", "same-commit", p.HeadCommit)
-	builderGit(t, f.worktree, "symbolic-ref", "HEAD", "refs/heads/same-commit")
-	if err := m.ValidatePhysicalBatch(ctx); !errors.Is(err, ErrPhysicalBatchConflict) {
-		t.Fatalf("same-commit ref switch accepted: %v", err)
+	if got, ok := m.PhysicalBatchAuthority(); !ok || got != p {
+		t.Fatalf("repack changed durable proof: %+v", got)
+	}
+}
+
+func BenchmarkCheckoutPhysicalBatchPackedRefs(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int64
+	}{{"small", 0}, {"1MiB", 1 << 20}, {"10MiB", 10 << 20}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.Setenv("GIT_DEFAULT_REF_FORMAT", "files")
+			f, _, l := newCheckoutMutationFixture(b)
+			packPhysicalBatchRefs(b, f, tc.size)
+			m, _ := beginTestPhysicalBatch(b, f, l)
+			for _, mode := range []string{"default", "no-stamps"} {
+				b.Run(mode, func(b *testing.B) {
+					if mode == "no-stamps" {
+						usePhysicalBatchByValue(b, m)
+					}
+					var spawns atomic.Int64
+					ctx := gitcmd.WithSpawnCounter(b.Context(), &spawns)
+					b.ReportAllocs()
+					for b.Loop() {
+						if err := m.ValidatePhysicalBatch(ctx); err != nil {
+							b.Fatal(err)
+						}
+					}
+					b.ReportMetric(float64(spawns.Load())/float64(b.N), "git-spawns/guard")
+				})
+			}
+		})
 	}
 }

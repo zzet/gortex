@@ -30,9 +30,17 @@ type physicalBatchStage struct {
 
 const physicalBatchStagePrefix = ".gortex-batch-"
 
+func newPhysicalStageName() string {
+	return physicalBatchStagePrefix + rand.Text()[:26]
+}
+
 func (s physicalBatchStage) valid() bool {
-	suffix, ok := strings.CutPrefix(s.Name, physicalBatchStagePrefix)
-	if !ok || len(suffix) != 26 || strings.TrimSpace(s.Identity) == "" {
+	return validPhysicalStageName(s.Name) && strings.TrimSpace(s.Identity) != ""
+}
+
+func validPhysicalStageName(name string) bool {
+	suffix, ok := strings.CutPrefix(name, physicalBatchStagePrefix)
+	if !ok || len(suffix) != 26 {
 		return false
 	}
 	for _, c := range suffix {
@@ -95,6 +103,14 @@ func (d *physicalBatchDirectory) checkParent(expected string) error {
 	return nil
 }
 
+type physicalBatchSnapshotPurpose uint8
+
+const (
+	physicalBatchInspect physicalBatchSnapshotPurpose = iota
+	physicalBatchCapture
+	physicalBatchUnlink
+)
+
 type physicalBatchSnapshot struct {
 	id   string
 	info os.FileInfo
@@ -131,7 +147,7 @@ func (d *physicalBatchDirectory) checkName(name string, opened os.FileInfo) erro
 
 // Require the named regular entry both before opening and after I/O. Capture
 // identity and bytes from the same descriptor, never by reopening the path.
-func (d *physicalBatchDirectory) snapshot(name string, capture bool) (physicalBatchSnapshot, error) {
+func (d *physicalBatchDirectory) snapshot(name string, purpose physicalBatchSnapshotPurpose) (physicalBatchSnapshot, error) {
 	named, err := d.root.Lstat(name)
 	if err != nil {
 		return physicalBatchSnapshot{}, err
@@ -155,7 +171,7 @@ func (d *physicalBatchDirectory) snapshot(name string, capture bool) (physicalBa
 	if s.id == "" {
 		return physicalBatchSnapshot{}, fmt.Errorf("batch file identity unavailable: %s", name)
 	}
-	if capture {
+	if purpose == physicalBatchCapture {
 		s.data, err = readAllSizedBounded(f, info.Size(), 0)
 		if err == nil && int64(len(s.data)) != info.Size() {
 			err = errPhysicalFileMoved
@@ -169,16 +185,21 @@ func (d *physicalBatchDirectory) snapshot(name string, capture bool) (physicalBa
 	if err := d.checkName(name, info); err != nil {
 		return physicalBatchSnapshot{}, err
 	}
+	// A consumed stage can reappear as a hard link to the installed file.
+	// Its identity and bytes would match, but the new alias is not ours.
+	if purpose == physicalBatchUnlink && !platform.HasSingleLink(f) {
+		return physicalBatchSnapshot{}, fmt.Errorf("cannot prove exclusive batch stage: %s", name)
+	}
 	return s, nil
 }
 
-func observePhysicalBatchFile(path string, capture bool) (physicalBatchSnapshot, physicalBatchID, error) {
+func observePhysicalBatchFile(path string, purpose physicalBatchSnapshotPurpose) (physicalBatchSnapshot, physicalBatchID, error) {
 	dir, err := openPhysicalBatchDirectory(path)
 	if err != nil {
 		return physicalBatchSnapshot{}, physicalBatchID{}, err
 	}
 	defer dir.root.Close()
-	s, err := dir.snapshot(filepath.Base(path), capture)
+	s, err := dir.snapshot(filepath.Base(path), purpose)
 	if err != nil {
 		return physicalBatchSnapshot{}, physicalBatchID{}, err
 	}
@@ -189,80 +210,37 @@ func observePhysicalBatchFile(path string, capture bool) (physicalBatchSnapshot,
 }
 
 func readPhysicalBatchFile(path string) ([]byte, os.FileInfo, physicalBatchID, error) {
-	s, id, err := observePhysicalBatchFile(path, true)
+	s, id, err := observePhysicalBatchFile(path, physicalBatchCapture)
 	return s.data, s.info, id, err
 }
 
 func inspectPhysicalBatchFile(path string) (physicalBatchID, string, os.FileMode, error) {
-	s, id, err := observePhysicalBatchFile(path, false)
+	s, id, err := observePhysicalBatchFile(path, physicalBatchInspect)
 	if err != nil {
 		return physicalBatchID{}, "", 0, err
 	}
 	return id, s.hash, s.info.Mode().Perm(), nil
 }
 
+func (s physicalBatchSnapshot) matches(identity, hash string, mode os.FileMode, allowEmpty bool) bool {
+	return s.id == identity && s.info.Mode().Perm() == mode &&
+		(s.hash == hash || (allowEmpty && s.info.Size() == 0))
+}
+
 func (d *physicalBatchDirectory) verify(name, identity, hash string, mode os.FileMode) (os.FileInfo, error) {
-	s, err := d.snapshot(name, false)
+	s, err := d.snapshot(name, physicalBatchInspect)
 	if err != nil {
 		return nil, err
 	}
-	if s.id != identity || s.hash != hash || s.info.Mode().Perm() != mode {
+	if !s.matches(identity, hash, mode, false) {
 		return nil, fmt.Errorf("batch entry identity, contents or permissions changed: %s", name)
 	}
 	return s.info, nil
 }
 
-// Stage exclusively in the pinned, existing parent. The transaction syncs
-// distinct directories together before making the stage records durable.
-func stagePhysicalBatchFile(path, parentID string, data []byte, mode os.FileMode) (physicalBatchStage, error) {
-	dir, err := openPhysicalBatchDirectory(path)
-	if err != nil {
-		return physicalBatchStage{}, err
-	}
-	defer dir.root.Close()
-	if err := dir.checkParent(parentID); err != nil {
-		return physicalBatchStage{}, err
-	}
-	name := physicalBatchStagePrefix + rand.Text()[:26]
-	f, err := dir.root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
-	if err != nil {
-		return physicalBatchStage{}, err
-	}
-	stage := physicalBatchStage{Name: name, Identity: gitstate.OpenFileIdentity(f)}
-	if !stage.valid() {
-		f.Close()
-		return physicalBatchStage{}, errors.New("batch stage identity unavailable")
-	}
-	var n int
-	if err = f.Chmod(mode); err == nil {
-		n, err = f.Write(data)
-		if err == nil && n != len(data) {
-			err = io.ErrShortWrite
-		}
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	err = errors.Join(err, f.Close())
-	hash := digestBatchBytes(data[:n])
-	if err != nil {
-		// A failed write is not a license to unlink by name. A partial
-		// stage whose identity, mode or written prefix cannot be proved stays.
-		cleanupErr := dir.cleanup(stage, parentID, hash, mode)
-		return physicalBatchStage{}, errors.Join(err, cleanupErr)
-	}
-	if _, err := dir.verify(name, stage.Identity, hash, mode); err != nil {
-		return physicalBatchStage{}, err
-	}
-	if err := dir.checkParent(parentID); err != nil {
-		return physicalBatchStage{}, err
-	}
-	return stage, nil
-}
-
-func openPhysicalBatchStage(path, parentID string, stage physicalBatchStage) (*physicalBatchDirectory, error) {
-	if !stage.valid() || strings.EqualFold(stage.Name, filepath.Base(path)) {
-		return nil, errors.New("invalid batch stage")
+func openPhysicalBatchStageParent(path, parentID, name string) (*physicalBatchDirectory, error) {
+	if !validPhysicalStageName(name) || strings.EqualFold(name, filepath.Base(path)) {
+		return nil, errors.New("invalid batch stage name")
 	}
 	dir, err := openPhysicalBatchDirectory(path)
 	if err != nil {
@@ -273,6 +251,81 @@ func openPhysicalBatchStage(path, parentID string, stage physicalBatchStage) (*p
 		return nil, err
 	}
 	return dir, nil
+}
+
+func openPhysicalBatchStage(path, parentID string, stage physicalBatchStage) (*physicalBatchDirectory, error) {
+	if strings.TrimSpace(stage.Identity) == "" {
+		return nil, errors.New("invalid batch stage identity")
+	}
+	return openPhysicalBatchStageParent(path, parentID, stage.Name)
+}
+
+// Keep the exclusive create handle until the empty identities are durable.
+// A stage with a read-only final mode can still be filled through this handle.
+func reservePhysicalBatchStage(path, parentID, name string, mode os.FileMode) (physicalBatchStage, *os.File, error) {
+	dir, err := openPhysicalBatchStageParent(path, parentID, name)
+	if err != nil {
+		return physicalBatchStage{}, nil, err
+	}
+	defer dir.root.Close()
+	file, err := dir.root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return physicalBatchStage{}, nil, err
+	}
+	stage := physicalBatchStage{Name: name, Identity: gitstate.OpenFileIdentity(file)}
+	if stage.Identity == "" {
+		return physicalBatchStage{}, nil, errors.Join(errors.New("batch stage identity unavailable"), file.Close())
+	}
+	if err = file.Chmod(mode); err == nil {
+		err = dir.checkReservation(parentID, name, file, mode)
+	}
+	if err != nil {
+		// A failed reservation never authorizes removing an entry by name.
+		closeErr := file.Close()
+		cleanupErr := cleanupPhysicalBatchStage(path, parentID, stage, digestBatchBytes(nil), mode)
+		return physicalBatchStage{}, nil, errors.Join(err, closeErr, cleanupErr)
+	}
+	return stage, file, nil
+}
+
+func (d *physicalBatchDirectory) checkReservation(parentID, name string, file *os.File, mode os.FileMode) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	// A hard link added after creation would expose the payload at another name.
+	if !info.Mode().IsRegular() || info.Size() != 0 || info.Mode().Perm() != mode || !platform.HasSingleLink(file) {
+		return fmt.Errorf("batch reservation changed: %s", name)
+	}
+	if err := d.checkName(name, info); err != nil {
+		return err
+	}
+	return d.checkParent(parentID)
+}
+
+// The caller closes file on every exit. Never reopen the stage for writing.
+func fillPhysicalBatchStage(path, parentID string, stage physicalBatchStage, file *os.File, data []byte, mode os.FileMode) error {
+	dir, err := openPhysicalBatchStage(path, parentID, stage)
+	if err != nil {
+		return err
+	}
+	defer dir.root.Close()
+	if gitstate.OpenFileIdentity(file) != stage.Identity {
+		return fmt.Errorf("batch reservation identity changed: %s", stage.Name)
+	}
+	if err := dir.checkReservation(parentID, stage.Name, file, mode); err != nil {
+		return err
+	}
+	if _, err := file.WriteAt(data, 0); err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	if _, err := dir.verify(stage.Name, stage.Identity, digestBatchBytes(data), mode); err != nil {
+		return err
+	}
+	return dir.checkParent(parentID)
 }
 
 func checkPhysicalBatchStage(path, parentID string, stage physicalBatchStage, hash string, mode os.FileMode) error {
@@ -287,26 +340,35 @@ func checkPhysicalBatchStage(path, parentID string, stage physicalBatchStage, ha
 	return dir.checkParent(parentID)
 }
 
-func (d *physicalBatchDirectory) cleanup(stage physicalBatchStage, parentID, hash string, mode os.FileMode) error {
-	err := platform.RemoveFileGuarded(d.root, stage.Name, func() error {
-		if _, err := d.verify(stage.Name, stage.Identity, hash, mode); err != nil {
-			return err
-		}
-		return d.checkParent(parentID)
-	})
-	if errors.Is(err, os.ErrNotExist) {
-		return d.checkParent(parentID)
-	}
-	return err
+func cleanupPhysicalBatchStage(path, parentID string, stage physicalBatchStage, hash string, mode os.FileMode) error {
+	return removePhysicalBatchStage(path, parentID, stage, hash, mode, false)
 }
 
-func cleanupPhysicalBatchStage(path, parentID string, stage physicalBatchStage, hash string, mode os.FileMode) error {
+// Only before authorization can an owned stage legitimately still be empty.
+func cleanupPhysicalBatchReservation(path, parentID string, stage physicalBatchStage, hash string, mode os.FileMode) error {
+	return removePhysicalBatchStage(path, parentID, stage, hash, mode, true)
+}
+
+func removePhysicalBatchStage(path, parentID string, stage physicalBatchStage, hash string, mode os.FileMode, allowEmpty bool) error {
 	dir, err := openPhysicalBatchStage(path, parentID, stage)
 	if err != nil {
 		return err
 	}
 	defer dir.root.Close()
-	return dir.cleanup(stage, parentID, hash, mode)
+	err = platform.RemoveFileGuarded(dir.root, stage.Name, func() error {
+		s, err := dir.snapshot(stage.Name, physicalBatchUnlink)
+		if err != nil {
+			return err
+		}
+		if !s.matches(stage.Identity, hash, mode, allowEmpty) {
+			return fmt.Errorf("batch stage identity, contents or permissions changed: %s", stage.Name)
+		}
+		return dir.checkParent(parentID)
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return dir.checkParent(parentID)
+	}
+	return err
 }
 
 // Forward and restore differ only in which proven object must occupy each

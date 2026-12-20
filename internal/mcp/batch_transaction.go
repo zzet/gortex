@@ -105,14 +105,15 @@ type batchTransactionReceipt struct {
 type batchTransactionState struct {
 	// Only the executing owner, then recoveryMu, advances this proof. After
 	// commitment it is immutable, including during graph settlement.
-	physical    *physicalBatchJournal
-	fingerprint string
-	done        chan struct{}
-	doneOnce    sync.Once
-	graphMu     sync.Mutex
-	recoveryMu  sync.Mutex
-	mu          sync.RWMutex
-	receipt     batchTransactionReceipt
+	physical      *physicalBatchJournal
+	stagesCleaned atomic.Bool
+	fingerprint   string
+	done          chan struct{}
+	doneOnce      sync.Once
+	graphMu       sync.Mutex
+	recoveryMu    sync.Mutex
+	mu            sync.RWMutex
+	receipt       batchTransactionReceipt
 	// A scalar reference only: the bounded mutation ledger owns timing data.
 	// This is neither durable journal metadata nor a pointer to an RPC history.
 	acknowledgementReceipt string
@@ -1395,6 +1396,12 @@ func waitBatchTransaction(ctx context.Context, state *batchTransactionState) bat
 // A replay may recover graph publication, but never repeats forward writes.
 func (s *Server) joinBatchTransaction(ctx context.Context, state *batchTransactionState) batchTransactionReceipt {
 	receipt := batchPublicationSnapshot(waitBatchTransaction(ctx, state), state.ownsPublication(), s.mutationReceiptState)
+	if state.physical != nil && (receipt.Status == "aborted" || receipt.Status == "recovery_conflict") && !state.stagesCleaned.Load() {
+		state.recoveryMu.Lock()
+		defer state.recoveryMu.Unlock()
+		s.resumePhysicalCleanup(ctx, state, receipt)
+		return receipt
+	}
 	if receipt.GraphStatus != "untracked" || ctx.Err() != nil {
 		return receipt
 	}

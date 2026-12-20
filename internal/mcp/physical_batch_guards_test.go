@@ -37,6 +37,7 @@ func TestPhysicalBatchChecksEntireSetBeforeWriting(t *testing.T) {
 			require.NotEqual(t, "committed", result.Status)
 			require.Equal(t, "not_started", result.GraphStatus)
 			require.Empty(t, effects)
+			requireNoPhysicalStages(t, f.worktree)
 			requireWorktreeBatchFile(t, f.worktree, "edit.go", "user save", 0o600)
 			requireWorktreeBatchFile(t, f.worktree, "caller.go", "package repo\n\nfunc CallerNew() { New() }\n", 0o640)
 			if at == "prepared" {
@@ -99,11 +100,19 @@ func TestPhysicalBatchRefusesUnownedAfterImage(t *testing.T) {
 				}
 			}}
 			reply := replayPhysicalChanges(t, fresh, changes, "v2")
-			require.Equal(t, "recovery_conflict", reply["status"], "%+v", reply)
+			backup := filepath.Join(batchTransactionDir(physicalTestID), "before-0000.bin")
+			if tc == "before_authorization" {
+				require.Equal(t, "aborted", reply["status"], "%+v", reply)
+				require.Equal(t, "unchanged", reply["disk_status"])
+				require.NoFileExists(t, backup)
+			} else {
+				require.Equal(t, "recovery_conflict", reply["status"], "%+v", reply)
+				require.FileExists(t, backup)
+			}
 			require.Equal(t, "not_started", reply["graph_status"])
 			requireWorktreeBatchFile(t, f.worktree, "caller.go", external, 0o640)
 			requireWorktreeBatchFile(t, f.worktree, "edit.go", primitiveWorktreeSource, 0o600)
-			require.FileExists(t, filepath.Join(batchTransactionDir(physicalTestID), "before-0000.bin"))
+			requireNoPhysicalStages(t, f.worktree)
 		})
 	}
 }

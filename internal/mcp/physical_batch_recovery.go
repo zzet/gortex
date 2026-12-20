@@ -23,9 +23,11 @@ func lockPhysicalBatch(ctx context.Context, files []batchTransactionFile) (conte
 	return context.WithoutCancel(locked), release, err
 }
 
-func (s *Server) physicalRecoveryError(state *batchTransactionState, r batchTransactionReceipt, err error) batchTransactionReceipt {
+func (s *Server) physicalRecoveryError(ctx context.Context, state *batchTransactionState, r batchTransactionReceipt, err error) batchTransactionReceipt {
 	if errors.Is(err, indexer.ErrPhysicalBatchConflict) {
-		return s.finishBatchTransaction(state, r, "recovery_conflict", "conflict", "not_started", err.Error())
+		// In particular a HEAD change revokes authority to restore even an
+		// otherwise proven prefix. Preserve the backups for manual recovery.
+		return s.finishPhysicalBatch(ctx, state, r, "recovery_conflict", "conflict", err.Error())
 	}
 	return state.physicalRetry(err)
 }
@@ -51,7 +53,7 @@ func (s *Server) recoverPhysicalBatch(ctx context.Context, state *batchTransacti
 			state.physicalRetry(errors.New("physical transaction journal missing or changed"))
 			return
 		}
-		p.Phase, p.Entries, p.Installed = proof.Phase, proof.Entries, proof.Installed
+		p.Phase, p.Entries, p.Installed, p.Reservations = proof.Phase, proof.Entries, proof.Installed, proof.Reservations
 		r = disk
 		if r.Status != "prepared" {
 			if err := s.syncPhysicalManifest(r.TransactionID); err != nil {
@@ -61,8 +63,8 @@ func (s *Server) recoverPhysicalBatch(ctx context.Context, state *batchTransacti
 			state.publish(r, true)
 			if r.Status == "committed" && r.GraphStatus == "pending" {
 				s.refreshBatchGraph(ctx, state)
-			} else if batchReceiptCleanupSafe(r) {
-				_ = s.cleanupBatchBackups(r)
+			} else {
+				s.resumePhysicalCleanup(ctx, state, r)
 			}
 			return
 		}
@@ -71,19 +73,29 @@ func (s *Server) recoverPhysicalBatch(ctx context.Context, state *batchTransacti
 	r.Recovered = true
 	ctx, release, err := s.acquireBatchRecovery(ctx, r, p)
 	if err != nil {
-		s.physicalRecoveryError(state, r, err)
+		s.physicalRecoveryError(ctx, state, r, err)
 		return
 	}
 	defer release()
 	ctx, unlock, err := lockPhysicalBatch(ctx, r.Files)
 	if err != nil {
-		s.physicalRecoveryError(state, r, err)
+		s.physicalRecoveryError(ctx, state, r, err)
 		return
 	}
 	defer unlock()
+	if p.Phase == physicalPrepared {
+		// No rename was authorized. Target drift here is a user's edit,
+		// not an ambiguous partial commit. Verify the lease, not old bytes.
+		if err := p.validateLease(ctx); err != nil {
+			s.physicalRecoveryError(ctx, state, r, err)
+			return
+		}
+		s.abortPhysicalBatch(ctx, state, r, "unchanged", "recovered before write authorization")
+		return
+	}
 	prefix, err := s.physicalPrefix(ctx, p, r.Files)
 	if err != nil {
-		s.physicalRecoveryError(state, r, err)
+		s.physicalRecoveryError(ctx, state, r, err)
 		return
 	}
 	switch {
@@ -95,6 +107,14 @@ func (s *Server) recoverPhysicalBatch(ctx context.Context, state *batchTransacti
 			return
 		}
 		s.rollbackPhysicalBatch(ctx, state, r, prefix, "resumed interrupted physical rollback")
+	case len(p.Reservations) > 0:
+		// A live directory-sync failure may have selected rollback even
+		// when every target was installed. Do not promote it to a commit.
+		if prefix != len(p.Reservations) {
+			s.physicalRecoveryError(ctx, state, r, physicalConflict(errors.New("rollback reservation prefix changed")))
+			return
+		}
+		s.rollbackPhysicalBatch(ctx, state, r, prefix, "resumed staging physical rollback")
 	case prefix == 0:
 		s.abortPhysicalBatch(ctx, state, r, "unchanged", "recovered physical transaction before the first replacement")
 	case prefix == len(r.Files):
@@ -107,44 +127,31 @@ func (s *Server) recoverPhysicalBatch(ctx context.Context, state *batchTransacti
 }
 
 func (s *Server) stagePhysicalRollback(ctx context.Context, r batchTransactionReceipt, p *physicalBatchJournal, prefix int) error {
-	// Before publishing the intent, only unused private restore stages are
-	// disposable. Forward evidence is still needed by the authorized journal.
-	defer func() {
-		if p.Phase != physicalAuthorized {
-			return
+	if len(p.Reservations) > 0 {
+		// We cannot reuse a writer handle across restart. Dispose of the
+		// previous attempt's proven reservations before planning new names.
+		if err := s.removePhysicalStages(ctx, r, p, true); err != nil {
+			return physicalConflict(err)
 		}
-		for i, f := range r.Files[:prefix] {
-			e := &p.Entries[i]
-			if e.Restore.valid() && s.guardPhysicalBatchPath(ctx, f.Path) == nil {
-				_ = cleanupPhysicalBatchStage(f.Path, e.Original.Parent, e.Restore, f.BeforeSHA256, f.Mode)
-			}
-			e.Restore = physicalBatchStage{}
-		}
-	}()
-	for i, f := range r.Files[:prefix] {
+	}
+	p.planPhysicalStages(prefix)
+	if err := s.persistBatchJournal(r, p); err != nil {
+		return err
+	}
+	if err := s.stagePhysicalFiles(ctx, r, p, func(f batchTransactionFile) ([]byte, error) {
 		backup, err := physicalBackupPath(r, f)
 		if err != nil {
-			return physicalConflict(err)
+			return nil, physicalConflict(err)
 		}
 		data, _, _, err := readPhysicalBatchFile(backup)
 		if err != nil {
-			return physicalConflict(err)
+			return nil, physicalConflict(err)
 		}
 		if digestBatchBytes(data) != f.BeforeSHA256 {
-			return physicalConflict(fmt.Errorf("rollback backup changed: %s", f.RelativePath))
+			return nil, physicalConflict(fmt.Errorf("rollback backup changed: %s", f.RelativePath))
 		}
-		if err := s.guardPhysicalBatchPath(ctx, f.Path); err != nil {
-			return physicalConflict(err)
-		}
-		e := &p.Entries[i]
-		stage, err := stagePhysicalBatchFile(f.Path, e.Original.Parent, data, f.Mode)
-		if err != nil {
-			return err
-		}
-		e.Restore = stage
-		s.physicalStep("restore_staged", f.Path)
-	}
-	if err := s.syncBatchDirectories(batchFileDirectories(r.Files[:prefix])...); err != nil {
+		return data, nil
+	}); err != nil {
 		return err
 	}
 	if err := s.requirePhysicalPrefix(ctx, p, r.Files, prefix); err != nil {
@@ -153,6 +160,10 @@ func (s *Server) stagePhysicalRollback(ctx context.Context, r batchTransactionRe
 	if err := checkPhysicalRestores(r, p, prefix); err != nil {
 		return err
 	}
+	for i, stage := range p.Reservations {
+		p.Entries[i].Restore = stage
+	}
+	p.Reservations = nil
 	p.Phase, p.Installed = physicalRollingBack, prefix
 	if err := s.persistBatchJournal(r, p); err != nil {
 		return err
@@ -167,7 +178,11 @@ func checkPhysicalRestores(r batchTransactionReceipt, p *physicalBatchJournal, p
 		if err := verifyPhysicalBackup(r, f); err != nil {
 			return physicalConflict(err)
 		}
-		if err := checkPhysicalBatchStage(f.Path, e.Original.Parent, e.Restore, f.BeforeSHA256, f.Mode); err != nil {
+		stage := e.Restore
+		if p.Phase == physicalAuthorized {
+			stage = p.Reservations[i]
+		}
+		if err := checkPhysicalBatchStage(f.Path, e.Original.Parent, stage, f.BeforeSHA256, f.Mode); err != nil {
 			return physicalConflict(err)
 		}
 	}
@@ -201,7 +216,7 @@ func (s *Server) preparePhysicalRollback(ctx context.Context, r batchTransaction
 func (s *Server) rollbackPhysicalBatch(ctx context.Context, state *batchTransactionState, r batchTransactionReceipt, prefix int, message string) batchTransactionReceipt {
 	p := state.physical
 	if err := s.preparePhysicalRollback(ctx, r, p, prefix); err != nil {
-		return s.physicalRecoveryError(state, r, err)
+		return s.physicalRecoveryError(ctx, state, r, err)
 	}
 	for i := prefix - 1; i >= 0; i-- {
 		f := r.Files[i]
@@ -219,12 +234,12 @@ func (s *Server) rollbackPhysicalBatch(ctx context.Context, state *batchTransact
 			if checkErr != nil {
 				err = checkErr
 			}
-			return s.physicalRecoveryError(state, r, err)
+			return s.physicalRecoveryError(ctx, state, r, err)
 		}
 		s.physicalStep("restored", f.Path)
 	}
 	if err := s.requirePhysicalPrefix(ctx, p, r.Files, 0); err != nil {
-		return s.physicalRecoveryError(state, r, err)
+		return s.physicalRecoveryError(ctx, state, r, err)
 	}
 	// The durability frontier is the entire journal, not just this process's
 	// suffix of restores. In particular it remains nonempty after the last one.

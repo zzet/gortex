@@ -27,3 +27,9 @@ func OpenRootLeaf(dir *os.Root, name string) (*os.File, error) {
 	}
 	return os.NewFile(uintptr(fd), name), nil
 }
+
+// HasSingleLink reports whether the open file has exactly one directory entry.
+func HasSingleLink(f *os.File) bool {
+	var stat unix.Stat_t
+	return unix.Fstat(int(f.Fd()), &stat) == nil && stat.Nlink == 1
+}

@@ -90,6 +90,14 @@ func TestPhysicalBatchJournalCodec(t *testing.T) {
 			m.Receipt.DiskStatus = "committed"
 			m.Receipt.GraphStatus = "pending"
 		}},
+		{"reservation reuses installed stage", func(m *physicalBatchEnvelope) { m.Reservations = []physicalBatchStage{forward} }},
+		{"reservation escape", func(m *physicalBatchEnvelope) { m.Reservations = []physicalBatchStage{{Name: "../file"}} }},
+		{"reservation overflow", func(m *physicalBatchEnvelope) { m.Reservations = []physicalBatchStage{restore, restore} }},
+		{"reservation during rollback", func(m *physicalBatchEnvelope) {
+			m.Phase, m.Installed = physicalRollingBack, 1
+			m.Entries[0].Restore = restore
+			m.Reservations = []physicalBatchStage{{Name: newPhysicalStageName()}}
+		}},
 		{"missing prefix", func(m *physicalBatchEnvelope) { m.Phase = physicalRollingBack }},
 		{"prefix overflow", func(m *physicalBatchEnvelope) { m.Phase = physicalRollingBack; m.Installed = 2 }},
 		{"missing restore evidence", func(m *physicalBatchEnvelope) { m.Phase = physicalRollingBack; m.Installed = 1 }},

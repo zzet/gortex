@@ -3,11 +3,16 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"testing"
+	"time"
 
+	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graphview"
 )
 
 // A v2 journal opts recovery into physical authority even when the generation
@@ -24,6 +29,30 @@ func TestNewTextBatchKeepsRoutedAuthority(t *testing.T) {
 				f = restartPhysicalBatch(t, f)
 				args = map[string]any{"edits": changes, "transaction_id": physicalTestID}
 			}
+			// With no route, a physical admission regression would install both
+			// changes here. Leave the caller time to return the routed refusal.
+			open := freezePhysicalBatchRoute(t, f, "cold")
+			cold := mcplib.CallToolRequest{}
+			cold.Params.Name = shape
+			args["view"] = map[string]any{"kind": "worktree", "checkout_id": f.checkoutID}
+			cold.Params.Arguments = args
+			ctx, cancel := context.WithTimeout(WithSessionCWD(WithSessionID(t.Context(), "cold-"+shape), f.worktree), mutationRouteWaitMargin)
+			defer cancel()
+			tool := f.srv.mcpServer.GetTool(shape)
+			require.NotNil(t, tool)
+			refused, err := tool.Handler(ctx, cold)
+			require.NoError(t, err)
+			require.True(t, refused.IsError, "%+v", refused.Content)
+			require.Contains(t, viewResultText(t, refused), "view_building")
+			require.NoFileExists(t, batchManifestPath(physicalTestID))
+			requireWorktreeBatchFile(t, f.worktree, "edit.go", primitiveWorktreeSource, 0o600)
+			requireNoPhysicalStages(t, f.worktree)
+			open()
+			require.Eventually(t, func() bool {
+				route, found, err := f.store.Catalog().GetCheckoutRoute(t.Context(), f.checkoutID)
+				return err == nil && found && graphview.RouteReady(route)
+			}, 15*time.Second, 20*time.Millisecond)
+			delete(args, "view")
 			written := f.facade(t, f.worktree, shape, args)
 			require.Equal(t, "committed", lifecycleResultPayload(t, written)["disk_status"])
 			data, err := os.ReadFile(batchManifestPath(physicalTestID))

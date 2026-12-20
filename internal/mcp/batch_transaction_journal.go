@@ -102,7 +102,7 @@ func readBatchJournal(transactionID string) (batchTransactionReceipt, *physicalB
 	var physical *physicalBatchJournal
 	switch disk.Version {
 	case batchTransactionVersion:
-		if disk.Authority != "" || disk.Receipt != nil || disk.Phase != "" || disk.Entries != nil || disk.Installed != 0 || disk.Proof.CheckoutID != "" {
+		if disk.Authority != "" || disk.Receipt != nil || disk.Phase != "" || disk.Entries != nil || disk.Reservations != nil || disk.Installed != 0 || disk.Proof.CheckoutID != "" {
 			return batchTransactionReceipt{}, nil, false, errors.New("unexpected authority in v1 transaction manifest")
 		}
 	case physicalBatchVersion:

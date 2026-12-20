@@ -78,6 +78,7 @@ func batchHex(s string, size int) bool {
 
 // The file witness is only a shortcut on this live lease. It never substitutes
 // for a fresh checkout and marker check, and is never restored from disk.
+// The mutation owns its witness under m.mu; a queued ticket owns a copy.
 type physicalBatchLease struct {
 	proof   CheckoutBatchProof
 	head    gitstate.HeadEvidence

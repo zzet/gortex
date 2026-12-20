@@ -151,11 +151,18 @@ func (m *CheckoutMutation) EnqueueRefresh(ctx context.Context, path string) (*Ch
 // admission covering the checkout identity and committed bytes (plus the pinned
 // HEAD for routed leases and physical batches) before completing it successfully.
 func (m *CheckoutMutation) committedRefreshRequest(ctx context.Context, path string) *checkoutRefreshRequest {
+	batch := m.physicalBatch
+	if batch != nil {
+		// The live lease can refresh its HEAD witness under m.mu. The
+		// coordinator validates its own snapshot without taking that lock.
+		snapshot := *batch
+		batch = &snapshot
+	}
 	done := make(chan MutationResult, 1)
 	return &checkoutRefreshRequest{
 		checkout: m.checkout, rootInfo: m.rootInfo,
 		headRef: m.headRef, headCommit: m.headCommit, headTree: m.headTree,
-		bindAtCompletion: true, headUnbound: m.physicalOnly && m.physicalBatch == nil, physicalBatch: m.physicalBatch, record: publicationRecordFrom(ctx), done: done,
+		bindAtCompletion: true, headUnbound: m.physicalOnly && batch == nil, physicalBatch: batch, record: publicationRecordFrom(ctx), done: done,
 		interactiveEdit: true,
 		ticket: &CheckoutRefreshTicket{
 			CheckoutID: m.checkout.CheckoutID, Incarnation: m.checkout.Incarnation,
@@ -720,7 +727,16 @@ func (c *CheckoutCoordinator) completeCheckoutRefreshTickets(ctx context.Context
 	// callers are waiting for the same content.
 	type fileHashes struct{ raw, blob string }
 	hashes := make(map[string]fileHashes)
-	for _, request := range requests {
+	// Physical batch fences can spawn Git. Move those tickets to the back
+	// of this cycle-local slice as we go, without a second pass or queue.
+	// Generation, not position, still decides who rode the cycle.
+	last := len(requests) - 1
+	for i, request := range requests {
+		for request.physicalBatch != nil && i < last {
+			requests[i], requests[last] = requests[last], request
+			request = requests[i]
+			last--
+		}
 		if current.Incarnation != request.checkout.Incarnation || !os.SameFile(request.rootInfo, rootInfo) {
 			c.finishCheckoutRefresh(request, 0, ErrCheckoutRefreshSuperseded)
 			continue
@@ -756,9 +772,11 @@ func (c *CheckoutCoordinator) completeCheckoutRefreshTickets(ctx context.Context
 				continue
 			}
 		}
-		if err := validateCheckoutBatchFiles(ctx, current.RootPath, rootInfo, request.batchFiles); err != nil {
-			c.finishCheckoutRefresh(request, 0, err)
-			continue
+		if len(request.batchFiles) != 0 {
+			if err := validateCheckoutBatchFiles(ctx, current.RootPath, rootInfo, request.batchFiles); err != nil {
+				c.finishCheckoutRefresh(request, 0, err)
+				continue
+			}
 		}
 		var batchErr error
 		for _, file := range request.batchFiles {

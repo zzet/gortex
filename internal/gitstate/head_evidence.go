@@ -1,9 +1,11 @@
 package gitstate
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -71,7 +73,7 @@ func (s *DirtySampler) routeHeadMatches(last DirtySnapshot) bool {
 	if !ok {
 		return false
 	}
-	return headFilesMatch(gitDir, commonDir, last.HeadRef, last.HeadCommit)
+	return headFilesMatch(gitDir, commonDir, last.HeadRef, last.HeadCommit, false)
 }
 
 // ConfirmsPinnedHead checks a previously sampled Git result, not a discovery
@@ -79,7 +81,7 @@ func (s *DirtySampler) routeHeadMatches(last DirtySnapshot) bool {
 // A direct ref plus its immutable commit identifies the same tree only without
 // object replacement. Unknown layouts fall back to fresh Git samples.
 func (m FamilyMarker) ConfirmsPinnedHead(ref, commit string) bool {
-	if !isOID(commit) || isZeroOID(commit) || m.GitDir == "" || m.CommonDir == "" {
+	if (len(commit) != 40 && len(commit) != 64) || !isOID(commit) || isZeroOID(commit) || m.GitDir == "" || m.CommonDir == "" {
 		return false
 	}
 	for _, key := range discoveryEnv {
@@ -92,91 +94,165 @@ func (m FamilyMarker) ConfirmsPinnedHead(ref, commit string) bool {
 		configRedirectsDiscovery(filepath.Join(m.GitDir, "config.worktree")) {
 		return false
 	}
-	for _, name := range [...]string{"reftable", "refs/replace"} {
-		if _, err := os.Lstat(filepath.Join(m.CommonDir, name)); !errors.Is(err, fs.ErrNotExist) {
-			return false
-		}
-	}
-	packed, err := readWorktreeMarkerBytes(filepath.Join(m.CommonDir, "packed-refs"))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) || bytes.Contains(packed, []byte(" refs/replace/")) {
-		return false
-	}
-	return headFilesMatch(m.GitDir, m.CommonDir, ref, commit)
+	return headFilesMatch(m.GitDir, m.CommonDir, ref, commit, true)
 }
 
-func headFilesMatch(gitDir, commonDir, headRef, commit string) bool {
+// Bracket one packed-refs scan with the small markers. A loose ref wins, but
+// a pinned tree also needs to rule out replacements, even for detached HEAD.
+// Route observations alone don't need that extra scan.
+func headFilesMatch(gitDir, commonDir, headRef, commit string, pinned bool) bool {
 	headPath := filepath.Join(gitDir, "HEAD")
 	wantHead := commit
+	var loosePath string
 	if headRef != "" {
-		ref := headRef
-		local := filepath.FromSlash(ref)
-		if _, err := os.Lstat(filepath.Join(commonDir, "reftable")); !errors.Is(err, fs.ErrNotExist) {
+		local := filepath.FromSlash(headRef)
+		if !strings.HasPrefix(headRef, "refs/heads/") || !validPackedRefName([]byte(headRef)) ||
+			!filepath.IsLocal(local) || filepath.ToSlash(filepath.Clean(local)) != headRef {
 			return false
 		}
-		if !strings.HasPrefix(ref, "refs/heads/") || strings.ContainsAny(ref, "\\:") ||
-			!filepath.IsLocal(local) || filepath.ToSlash(filepath.Clean(local)) != ref {
-			return false
-		}
-		wantHead = "ref: " + ref
+		wantHead = "ref: " + headRef
+		loosePath = filepath.Join(commonDir, local)
 	}
-	for range 2 {
-		if marker := readWorktreeMarker(headPath); marker != wantHead {
+	checkMarkers := func() (needPacked, ok bool) {
+		if readWorktreeMarker(headPath) != wantHead {
+			return false, false
+		}
+		if pinned || loosePath != "" {
+			if _, err := os.Lstat(filepath.Join(commonDir, "reftable")); !errors.Is(err, fs.ErrNotExist) {
+				return false, false
+			}
+		}
+		if pinned {
+			if _, err := os.Lstat(filepath.Join(commonDir, "refs/replace")); !errors.Is(err, fs.ErrNotExist) {
+				return false, false
+			}
+		}
+		if loosePath == "" {
+			return false, true
+		}
+		raw, err := readWorktreeMarkerBytes(loosePath)
+		if errors.Is(err, fs.ErrNotExist) {
+			return true, true
+		}
+		return false, err == nil && string(bytes.TrimSpace(raw)) == commit
+	}
+	needPacked, ok := checkMarkers()
+	if !ok {
+		return false
+	}
+	if pinned || needPacked {
+		oid, ok := packedHeadOID(filepath.Join(commonDir, "packed-refs"), headRef, len(commit), pinned)
+		if !ok || needPacked && oid != commit {
 			return false
 		}
-		if headRef != "" && routeBranchOID(commonDir, headRef) != commit {
+	}
+	again, ok := checkMarkers()
+	return ok && again == needPacked
+}
+
+// Limit the scan to the size we opened, not the size of an ordinary marker.
+// Git rewrites packed-refs by rename; an unchanged open file alone isn't proof
+// that its name still refers to the bytes we read.
+func packedHeadOID(path, ref string, oidSize int, pinned bool) (string, bool) {
+	named, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", true
+	}
+	if err != nil || !named.Mode().IsRegular() {
+		return "", false
+	}
+	file, err := openIdentityFile(path)
+	if err != nil {
+		return "", false
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(opened, named) || dirtyVersion(opened) != dirtyVersion(named) {
+		return "", false
+	}
+	limited := &io.LimitedReader{R: file, N: opened.Size()}
+	reader := bufio.NewReaderSize(limited, int(min(limited.N, maxWorktreeMarkerBytes)))
+	oid, ok := routePackedRefOID(reader, ref, oidSize, pinned)
+	if !ok || limited.N != 0 {
+		return "", false
+	}
+	current, err := os.Lstat(path)
+	return oid, err == nil && os.SameFile(opened, current) && dirtyVersion(opened) == dirtyVersion(current)
+}
+
+// ReadSlice bounds individual records and borrows the reader's buffer. Even
+// after finding ref, a duplicate, a replacement or a broken tail can veto it.
+func routePackedRefOID(reader *bufio.Reader, ref string, oidSize int, pinned bool) (string, bool) {
+	var result string
+	var canPeel bool
+	for {
+		line, err := reader.ReadSlice('\n')
+		if err == io.EOF {
+			return result, len(line) == 0
+		}
+		if err != nil {
+			return "", false
+		}
+		line = bytes.TrimSuffix(line[:len(line)-1], []byte("\r"))
+		if bytes.HasPrefix(line, []byte("#")) {
+			if pinned && bytes.Contains(line, []byte(" refs/replace/")) {
+				return "", false
+			}
+			canPeel = false
+			continue
+		}
+		if peeled, ok := bytes.CutPrefix(line, []byte("^")); ok {
+			if !canPeel || !validPackedOID(peeled, oidSize) {
+				return "", false
+			}
+			canPeel = false
+			continue
+		}
+		oid, name, ok := bytes.Cut(line, []byte(" "))
+		if !ok || !validPackedOID(oid, oidSize) || !validPackedRefName(name) ||
+			pinned && bytes.HasPrefix(name, []byte("refs/replace/")) {
+			return "", false
+		}
+		canPeel = true
+		if string(name) == ref {
+			if result != "" {
+				return "", false
+			}
+			result = string(oid)
+		}
+	}
+}
+
+func validPackedOID(oid []byte, size int) bool {
+	if len(oid) != size {
+		return false
+	}
+	var nonzero bool
+	for _, b := range oid {
+		if (b < '0' || b > '9') && (b < 'a' || b > 'f') {
 			return false
+		}
+		nonzero = nonzero || b != '0'
+	}
+	return nonzero
+}
+
+func validPackedRefName(name []byte) bool {
+	if !bytes.HasPrefix(name, []byte("refs/")) || name[len(name)-1] == '.' ||
+		bytes.Contains(name, []byte("..")) || bytes.Contains(name, []byte("@{")) {
+		return false
+	}
+	for part := range bytes.SplitSeq(name[len("refs/"):], []byte("/")) {
+		if len(part) == 0 || part[0] == '.' || bytes.HasSuffix(part, []byte(".lock")) {
+			return false
+		}
+		for _, b := range part {
+			if b <= ' ' || b == 0x7f || strings.IndexByte(refRejectedBytes, b) >= 0 {
+				return false
+			}
 		}
 	}
 	return true
-}
-
-// routeBranchOID prefers the loose ref. A missing loose ref can be packed;
-// readWorktreeMarkerBytes bounds the packed lookup just like a HEAD lookup.
-func routeBranchOID(commonDir, ref string) string {
-	raw, err := readWorktreeMarkerBytes(filepath.Join(commonDir, filepath.FromSlash(ref)))
-	if err == nil {
-		return strings.TrimSpace(string(raw))
-	}
-	if !errors.Is(err, fs.ErrNotExist) {
-		return ""
-	}
-	raw, err = readWorktreeMarkerBytes(filepath.Join(commonDir, "packed-refs"))
-	if err != nil {
-		return ""
-	}
-	return routePackedRefOID(string(raw), ref)
-}
-
-func routePackedRefOID(contents, ref string) string {
-	var result string
-	previousOIDLength := 0
-	for line := range strings.SplitSeq(strings.TrimSuffix(contents, "\n"), "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		if strings.HasPrefix(line, "#") {
-			previousOIDLength = 0
-			continue
-		}
-		if peeled, ok := strings.CutPrefix(line, "^"); ok {
-			if len(peeled) != previousOIDLength || !isOID(peeled) || isZeroOID(peeled) {
-				return ""
-			}
-			previousOIDLength = 0
-			continue
-		}
-		oid, name, ok := strings.Cut(line, " ")
-		if !ok || !isOID(oid) || isZeroOID(oid) || !strings.HasPrefix(name, "refs/") ||
-			len(name) == len("refs/") || strings.ContainsAny(name, " \t\r\x00") {
-			return ""
-		}
-		previousOIDLength = len(oid)
-		if name == ref {
-			if result != "" {
-				return ""
-			}
-			result = oid
-		}
-	}
-	return result
 }
 
 // headFileDetached reads the worktree's HEAD file without running git:

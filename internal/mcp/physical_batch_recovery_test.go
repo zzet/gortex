@@ -71,7 +71,7 @@ func replayPhysicalChanges(t *testing.T, f *realCheckoutMutationFixture, changes
 	require.NotContains(t, result.Meta.AdditionalFields, batchHandoffMeta)
 	payload := lifecycleResultPayload(t, result)
 	require.EqualValues(t, 1, payload["version"])
-	for _, key := range []string{"phase", "authority", "entries", "proof"} {
+	for _, key := range []string{"phase", "authority", "entries", "proof", "reservations"} {
 		require.NotContains(t, payload, key)
 	}
 	return payload
@@ -143,6 +143,7 @@ func TestPhysicalBatchRestartMatrix(t *testing.T) {
 					}
 				}
 				require.Zero(t, writes, "replay may never complete forward replacements")
+				requireNoPhysicalStages(t, f.worktree)
 				if tc.wantDisk == "rolled_back" {
 					require.Equal(t, 1, restores)
 				} else {
@@ -235,6 +236,7 @@ func TestPhysicalBatchInterruptedRollbackSyncsAllDirectories(t *testing.T) {
 			for _, dir := range dirs {
 				require.True(t, synced[dir])
 				requireWorktreeBatchFile(t, dir, "item.txt", "old", 0o600)
+				requireNoPhysicalStages(t, dir)
 			}
 			for _, file := range journal.Files {
 				require.NoFileExists(t, filepath.Join(batchTransactionDir(physicalTestID), file.Backup))

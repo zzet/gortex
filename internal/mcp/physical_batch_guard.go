@@ -113,7 +113,9 @@ func (s *Server) guardPhysicalBatchPath(ctx context.Context, path string) error 
 
 // A legal state is F* O* or, after durable rollback intent, F* R* O* with
 // F+R exactly Installed. Each identity is unique in the validated envelope,
-// so matching the whole sequence also excludes newly aliased targets.
+// so matching the whole sequence also excludes newly aliased targets. A power
+// loss can persist different directories out of order. Such a non-prefix is
+// a conflict with backups retained, never permission to guess a rollback set.
 func (s *Server) physicalPrefix(ctx context.Context, p *physicalBatchJournal, files []batchTransactionFile) (int, error) {
 	if err := p.validateLease(ctx); err != nil {
 		return 0, err

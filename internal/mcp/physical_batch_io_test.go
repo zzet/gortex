@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard2
+
 package mcp
 
 import (
@@ -9,6 +11,15 @@ import (
 
 	"github.com/zzet/gortex/internal/gitstate"
 )
+
+func stagePhysicalBatchFile(path, parentID string, data []byte, mode os.FileMode) (physicalBatchStage, error) {
+	stage, file, err := reservePhysicalBatchStage(path, parentID, newPhysicalStageName(), mode)
+	if err != nil {
+		return physicalBatchStage{}, err
+	}
+	err = fillPhysicalBatchStage(path, parentID, stage, file, data, mode)
+	return stage, errors.Join(err, file.Close())
+}
 
 type physicalBatchIOCase struct {
 	path, before, after string
@@ -41,7 +52,7 @@ func (c physicalBatchIOCase) stageNext(t *testing.T) physicalBatchStage {
 	return stage
 }
 
-func newPhysicalBatchIOCase(t *testing.T, restore bool) physicalBatchIOCase {
+func newPhysicalBatchIOTarget(t *testing.T) physicalBatchIOCase {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "subdir")
 	if err := os.Mkdir(dir, 0o755); err != nil {
@@ -76,6 +87,12 @@ func newPhysicalBatchIOCase(t *testing.T, restore bool) physicalBatchIOCase {
 		t.Fatalf("initial capture = %q, %+v", data, id)
 	}
 	c.expected, c.mode = id, info.Mode().Perm()
+	return c
+}
+
+func newPhysicalBatchIOCase(t *testing.T, restore bool) physicalBatchIOCase {
+	t.Helper()
+	c := newPhysicalBatchIOTarget(t)
 	c.stage = c.stageNext(t)
 	if restore {
 		// Restore tests start with a genuine installed forward object.
@@ -94,6 +111,136 @@ func (c physicalBatchIOCase) assertEntry(t *testing.T, identity, data string) {
 	id, hash, mode, err := inspectPhysicalBatchFile(c.path)
 	if err != nil || id.File != identity || id.Parent != c.expected.Parent || hash != digestBatchBytes([]byte(data)) || mode != c.mode {
 		t.Fatalf("entry: id=%+v, hash=%q, mode=%o, err=%v; want %s containing %q, mode=%o", id, hash, mode, err, identity, data, c.mode)
+	}
+}
+
+func (c *physicalBatchIOCase) withReservation(t *testing.T, run func(*os.File)) {
+	t.Helper()
+	stage, file, err := reservePhysicalBatchStage(c.path, c.expected.Parent, newPhysicalStageName(), c.mode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := file.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	c.stage = stage
+	run(file)
+}
+
+func (c physicalBatchIOCase) cleanupReservation() error {
+	return cleanupPhysicalBatchReservation(c.path, c.expected.Parent, c.stage, digestBatchBytes([]byte(c.after)), c.mode)
+}
+
+func TestPhysicalBatchReservationCleanup(t *testing.T) {
+	for _, state := range []string{"empty", "filled"} {
+		t.Run(state, func(t *testing.T) {
+			c := newPhysicalBatchIOTarget(t)
+			c.mode = 0o444
+			c.withReservation(t, func(file *os.File) {
+				if err := checkPhysicalBatchStage(c.path, c.expected.Parent, c.stage, digestBatchBytes(nil), c.mode); err != nil {
+					t.Fatalf("empty reservation: %v", err)
+				}
+				if state == "filled" {
+					if err := fillPhysicalBatchStage(c.path, c.expected.Parent, c.stage, file, []byte(c.after), c.mode); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+			if state == "empty" && c.cleanup() == nil {
+				t.Fatal("strict cleanup accepted an unfilled reservation")
+			}
+			if err := c.cleanupReservation(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(c.temp()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("reservation not removed: %v", err)
+			}
+		})
+	}
+}
+
+func TestPhysicalBatchReservationPreservesExistingEntry(t *testing.T) {
+	c := newPhysicalBatchIOCase(t, false)
+	if _, file, err := reservePhysicalBatchStage(c.path, c.expected.Parent, c.stage.Name, c.mode); err == nil {
+		file.Close()
+		t.Fatal("reserved an occupied name")
+	}
+	if err := checkPhysicalBatchStage(c.path, c.expected.Parent, c.stage, digestBatchBytes([]byte(c.after)), c.mode); err != nil {
+		t.Fatalf("failed reservation disturbed the existing entry: %v", err)
+	}
+}
+
+func TestPhysicalBatchReservationRefusesDrift(t *testing.T) {
+	faults := []string{"identity", "replacement", "bytes", "symlink", "hardlink"}
+	if runtime.GOOS != "windows" {
+		faults = append(faults, "mode")
+	}
+	for _, fault := range faults {
+		t.Run(fault, func(t *testing.T) {
+			c := newPhysicalBatchIOTarget(t)
+			var external os.FileInfo
+			c.withReservation(t, func(file *os.File) {
+				switch fault {
+				case "identity":
+					c.stage.Identity = c.expected.File
+				case "hardlink":
+					if err := os.Link(c.temp(), c.temp()+".alias"); err != nil {
+						t.Fatal(err)
+					}
+				default:
+					disturbPhysicalBatchEntry(t, c.temp(), fault, "", c.mode)
+				}
+				var err error
+				external, err = os.Lstat(c.temp())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := fillPhysicalBatchStage(c.path, c.expected.Parent, c.stage, file, []byte(c.after), c.mode); err == nil {
+					t.Fatal("filled a changed reservation")
+				}
+				if held, err := file.Stat(); err != nil || (fault != "bytes" && held.Size() != 0) {
+					t.Fatalf("retained file changed: %v, %v", held, err)
+				}
+			})
+			if err := c.cleanupReservation(); err == nil {
+				t.Fatal("removed an unproven reservation")
+			}
+			want := ""
+			if fault == "bytes" {
+				want = "external"
+			}
+			assertPhysicalBatchEntryUnchanged(t, c.temp(), external, want)
+			c.assertEntry(t, c.expected.File, c.before)
+		})
+	}
+}
+
+func TestPhysicalBatchCleanupRefusesInstalledAlias(t *testing.T) {
+	c := newPhysicalBatchIOCase(t, false)
+	if err := c.install(func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(c.path, c.temp()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.cleanup(); err == nil {
+		t.Fatal("unlinked a new alias of the installed target")
+	}
+	c.assertEntry(t, c.stage.Identity, c.after)
+	c.path = c.temp()
+	c.assertEntry(t, c.stage.Identity, c.after)
+}
+
+func assertPhysicalBatchEntryUnchanged(t *testing.T, path string, external os.FileInfo, content string) {
+	t.Helper()
+	named, err := os.Lstat(path)
+	if err != nil || named.Mode() != external.Mode() || !os.SameFile(named, external) {
+		t.Fatalf("external entry changed: %v, %v", named, err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != content {
+		t.Fatalf("external bytes = %q, %v", data, err)
 	}
 }
 
@@ -226,16 +373,10 @@ func TestPhysicalBatchInstallRefusesDrift(t *testing.T) {
 							t.Fatalf("unused owned stage survived: %v", err)
 						}
 					}
-					named, err := os.Lstat(path)
-					if err != nil || named.Mode() != external.Mode() || !os.SameFile(named, external) {
-						t.Fatalf("external entry changed: %v, %v", named, err)
-					}
 					if fault == "bytes" {
 						content = "external"
 					}
-					if data, err := os.ReadFile(path); err != nil || string(data) != content {
-						t.Fatalf("external bytes = %q, %v", data, err)
-					}
+					assertPhysicalBatchEntryUnchanged(t, path, external, content)
 				})
 			}
 		}

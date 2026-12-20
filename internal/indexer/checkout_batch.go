@@ -333,5 +333,8 @@ func (b *physicalBatchLease) validate(ctx context.Context, c *CheckoutCoordinato
 	if current.proof != b.proof {
 		return ErrPhysicalBatchConflict
 	}
+	// A ref repack can invalidate a stamp without changing HEAD. Keep the
+	// new witness only after proving the entire immutable journal authority.
+	b.head, b.byValue = current.head, current.byValue
 	return nil
 }

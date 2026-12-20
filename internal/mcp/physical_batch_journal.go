@@ -30,6 +30,9 @@ type physicalBatchJournal struct {
 	Phase   string                     `json:"phase"`
 	Proof   indexer.CheckoutBatchProof `json:"proof"`
 	Entries []physicalBatchEntry       `json:"entries,omitempty"`
+	// Reservations are not write authority. Prepared records reserve forward
+	// stages; authorized records can reserve restores for an installed prefix.
+	Reservations []physicalBatchStage `json:"reservations,omitempty"`
 	// Length of the installed prefix when rollback was authorized. It stays
 	// fixed as the reverse replacements progress, including after the last.
 	Installed int `json:"installed,omitempty"`
@@ -69,6 +72,12 @@ func (p *physicalBatchJournal) validate(r batchTransactionReceipt) error {
 	default:
 		return errors.New("invalid physical transaction phase")
 	}
+	if count := len(p.Reservations); count != 0 {
+		if count > n || p.Phase == physicalRollingBack || r.Status == "committed" ||
+			(p.Phase == physicalPrepared && count != n) {
+			return errors.New("invalid physical batch reservations")
+		}
+	}
 	if !p.validStatus(r) {
 		return errors.New("invalid physical transaction verdict")
 	}
@@ -94,21 +103,31 @@ func (p *physicalBatchJournal) validate(r batchTransactionReceipt) error {
 		}
 		delete(results, f.RelativePath)
 		names[f.Path], identities[entry.Original.File] = true, true
-		checkStage := func(stage physicalBatchStage, required bool) bool {
+		checkStage := func(stage physicalBatchStage, required, reservation bool) bool {
 			if !required {
 				return stage == (physicalBatchStage{})
 			}
-			if !stage.valid() {
+			// A planned name can be durable before its exclusive create. Such
+			// a record can never authorize an install or even an unlink.
+			if !validPhysicalStageName(stage.Name) {
 				return false
 			}
 			path := filepath.Join(filepath.Dir(f.Path), stage.Name)
-			if names[path] || identities[stage.Identity] {
+			if names[path] {
 				return false
 			}
-			names[path], identities[stage.Identity] = true, true
+			names[path] = true
+			if reservation && stage.Identity == "" {
+				return true
+			}
+			if !stage.valid() || identities[stage.Identity] {
+				return false
+			}
+			identities[stage.Identity] = true
 			return true
 		}
-		if !checkStage(entry.Forward, p.Phase != physicalPrepared) || !checkStage(entry.Restore, i < p.Installed) {
+		if !checkStage(entry.Forward, p.Phase != physicalPrepared, false) || !checkStage(entry.Restore, i < p.Installed, false) ||
+			(i < len(p.Reservations) && !checkStage(p.Reservations[i], true, true)) {
 			return fmt.Errorf("invalid physical transaction stage %d", i)
 		}
 	}

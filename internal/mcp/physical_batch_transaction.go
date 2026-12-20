@@ -67,27 +67,15 @@ func (s *Server) preparePhysicalBatch(ctx context.Context, state *batchTransacti
 			return err
 		}
 	}
+	p.planPhysicalStages(len(r.Files))
 	r.Status, r.DiskStatus = "prepared", "unknown"
 	if err := s.persistBatchJournal(*r, p); err != nil {
 		return err
 	}
 	state.publish(*r, false)
-	for i, f := range r.Files {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := s.guardPhysicalBatchPath(ctx, f.Path); err != nil {
-			return err
-		}
-		e := &p.Entries[i]
-		stage, err := stagePhysicalBatchFile(f.Path, e.Original.Parent, buffers[f.Path].content, f.Mode)
-		if err != nil {
-			return err
-		}
-		e.Forward = stage
-		s.physicalStep("staged", f.Path)
-	}
-	if err := s.syncBatchDirectories(batchFileDirectories(r.Files)...); err != nil {
+	if err := s.stagePhysicalFiles(ctx, *r, p, func(f batchTransactionFile) ([]byte, error) {
+		return buffers[f.Path].content, nil
+	}); err != nil {
 		return err
 	}
 	s.physicalStep("prepared", "")
@@ -104,6 +92,10 @@ func (s *Server) preparePhysicalBatch(ctx context.Context, state *batchTransacti
 	if err := s.verifyPhysicalOriginals(ctx, p, r.Files); err != nil {
 		return err
 	}
+	for i, stage := range p.Reservations {
+		p.Entries[i].Forward = stage
+	}
+	p.Reservations = nil
 	p.Phase = physicalAuthorized
 	if err := s.persistBatchJournal(*r, p); err != nil {
 		return err
@@ -121,34 +113,15 @@ func (s *Server) verifyPhysicalOriginals(ctx context.Context, p *physicalBatchJo
 	}
 	for i, f := range files {
 		e := p.Entries[i]
-		if err := checkPhysicalBatchStage(f.Path, e.Original.Parent, e.Forward, f.AfterSHA256, f.Mode); err != nil {
+		stage := e.Forward
+		if p.Phase == physicalPrepared {
+			stage = p.Reservations[i]
+		}
+		if err := checkPhysicalBatchStage(f.Path, e.Original.Parent, stage, f.AfterSHA256, f.Mode); err != nil {
 			return physicalConflict(err)
 		}
 	}
 	return nil
-}
-
-// A pre-authorization failure can leave verified sibling stages that are
-// not in the durable prepared record. Never unlink an unproven replacement.
-func (s *Server) discardPhysicalStages(ctx context.Context, p *physicalBatchJournal, files []batchTransactionFile) {
-	for i, f := range files {
-		if i >= len(p.Entries) {
-			break
-		}
-		e := p.Entries[i]
-		if !e.Forward.valid() && !e.Restore.valid() {
-			continue
-		}
-		if s.guardPhysicalBatchPath(ctx, f.Path) != nil {
-			continue
-		}
-		if e.Forward.valid() {
-			_ = cleanupPhysicalBatchStage(f.Path, e.Original.Parent, e.Forward, f.AfterSHA256, f.Mode)
-		}
-		if e.Restore.valid() {
-			_ = cleanupPhysicalBatchStage(f.Path, e.Original.Parent, e.Restore, f.BeforeSHA256, f.Mode)
-		}
-	}
 }
 
 func (s *Server) refusePhysicalBatch(ctx context.Context, state *batchTransactionState, r batchTransactionReceipt, err error) batchTransactionReceipt {
@@ -164,13 +137,8 @@ func (s *Server) refusePhysicalBatch(ctx context.Context, state *batchTransactio
 		}
 		return result
 	}
-	if p.Phase == physicalPrepared {
-		s.discardPhysicalStages(ctx, p, r.Files)
-		for i := range p.Entries {
-			p.Entries[i].Forward = physicalBatchStage{}
-		}
-	} else if errors.Is(err, indexer.ErrPhysicalBatchConflict) {
-		return s.physicalRecoveryError(state, r, err)
+	if p.Phase != physicalPrepared && errors.Is(err, indexer.ErrPhysicalBatchConflict) {
+		return s.physicalRecoveryError(ctx, state, r, err)
 	}
 	return s.abortPhysicalBatch(ctx, state, r, "unchanged", err.Error())
 }
@@ -181,11 +149,7 @@ func (s *Server) abortPhysicalBatch(ctx context.Context, state *batchTransaction
 			return state.physicalRetry(err)
 		}
 	}
-	result := s.finishBatchTransaction(state, r, "aborted", disk, "not_started", message)
-	if result.Status == "aborted" {
-		s.discardPhysicalStages(ctx, state.physical, r.Files)
-	}
-	return result
+	return s.finishPhysicalBatch(ctx, state, r, "aborted", disk, message)
 }
 
 // A failed rename may nevertheless have installed its stage. Only this one
@@ -195,19 +159,19 @@ func (s *Server) physicalWriteFailure(ctx context.Context, state *batchTransacti
 	p := state.physical
 	prefix, err := s.physicalPrefix(ctx, p, r.Files)
 	if err != nil {
-		return s.physicalRecoveryError(state, r, err)
+		return s.physicalRecoveryError(ctx, state, r, err)
 	}
 	if prefix < completed || prefix > completed+1 {
-		return s.physicalRecoveryError(state, r, physicalConflict(cause))
+		return s.physicalRecoveryError(ctx, state, r, physicalConflict(cause))
 	}
 	if prefix == completed && prefix < len(r.Files) {
 		f, e := r.Files[prefix], p.Entries[prefix]
 		if err := checkPhysicalBatchStage(f.Path, e.Original.Parent, e.Forward, f.AfterSHA256, f.Mode); err != nil {
-			return s.physicalRecoveryError(state, r, physicalConflict(err))
+			return s.physicalRecoveryError(ctx, state, r, physicalConflict(err))
 		}
 	}
 	if errors.Is(cause, indexer.ErrPhysicalBatchConflict) {
-		return s.physicalRecoveryError(state, r, cause)
+		return s.physicalRecoveryError(ctx, state, r, cause)
 	}
 	if prefix == 0 {
 		return s.abortPhysicalBatch(ctx, state, r, "unchanged", cause.Error())
@@ -221,7 +185,7 @@ func (s *Server) physicalWriteFailure(ctx context.Context, state *batchTransacti
 // no longer an option until replay has reconciled the actual durable record.
 func (s *Server) recordPhysicalCommit(ctx context.Context, state *batchTransactionState, r *batchTransactionReceipt) bool {
 	if err := s.requirePhysicalPrefix(ctx, state.physical, r.Files, len(r.Files)); err != nil {
-		s.physicalRecoveryError(state, *r, err)
+		s.physicalRecoveryError(ctx, state, *r, err)
 		return false
 	}
 	dirs := batchFileDirectories(r.Files)

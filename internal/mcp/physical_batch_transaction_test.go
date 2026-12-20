@@ -218,6 +218,7 @@ func TestPhysicalBatchFinalGuardDoesNotReplaceNewEntry(t *testing.T) {
 	}}
 	result := runPhysicalChanges(t, f, ctx, worktreeBatchChanges("New"))
 	require.True(t, swapped)
+	requireNoPhysicalStages(t, f.worktree)
 	require.NotEqual(t, "committed", result.DiskStatus)
 	requireWorktreeBatchFile(t, f.worktree, "caller.go", "editor save", 0o640)
 	requireWorktreeBatchFile(t, f.worktree, "edit.go", primitiveWorktreeSource, 0o600)
